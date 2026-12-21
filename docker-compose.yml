@@ -1,12 +1,20 @@
 services:
   api:
     build: .
+    image: ${API_IMAGE:-hearts-api:local}
+    restart: ${RESTART_POLICY:-no}
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2); assert r.status == 200 and json.load(r)['status'] == 'ok'"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
 
   db:
     profiles: ["db"]
     image: postgres:16-alpine
+    restart: ${RESTART_POLICY:-no}
     environment:
       POSTGRES_USER: agent
       POSTGRES_DB: agent
