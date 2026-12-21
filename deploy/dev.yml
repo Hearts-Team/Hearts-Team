@@ -57,7 +57,7 @@ Resources:
     Properties:
       GroupDescription: SSM only, no inbound connections
       VpcId: !Ref VpcId
-  Host:
+  DevHost:
     Type: AWS::EC2::Instance
     Properties:
       InstanceType: t3.small
@@ -78,7 +78,7 @@ Resources:
         - DeviceName: /dev/sda1
           Ebs:
             VolumeType: gp3
-            VolumeSize: 30
+            VolumeSize: 8
             Encrypted: true
       UserData:
         Fn::Base64: |
@@ -165,9 +165,9 @@ Resources:
                 Action: ssm:SendCommand
                 Resource:
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${DeployCommand}
-                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Host}
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${DevHost}
 Outputs:
   InstanceId:
-    Value: !Ref Host
+    Value: !Ref DevHost
   DeployRoleArn:
     Value: !GetAtt DeployRole.Arn
