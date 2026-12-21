@@ -36,7 +36,9 @@ uv run --locked pytest -q
 
 의존성을 추가할 때는 `uv add`를 사용하고 `pyproject.toml`과 `uv.lock`을 함께 반영합니다.
 
-`dev`와 `main`에 병합하려면 `check`와 `Gitleaks`가 모두 통과해야 합니다.
+`dev`와 `main`에 병합하려면 `check`, `Gitleaks`, `Docker`가 모두 통과해야 합니다.
+`Docker`는 이미지를 빌드하고 `/health` 응답과 PostgreSQL의 `SELECT 1`을 따로 확인합니다.
+API에서 DB로 연결하는 검사는 아닙니다.
 `Gitleaks`는 PR의 각 커밋을 검사하므로 마지막 커밋에서만 키를 삭제해도 검사는 실패합니다.
 실제 키를 올렸다면 즉시 폐기하고 재발급한 뒤 PR의 커밋 이력에서도 제거합니다.
 
@@ -50,3 +52,41 @@ uv run --locked pytest -q
 4. `docker compose --profile db down`으로 종료합니다. 데이터는 볼륨에 남습니다.
 
 .env 파일과 실계정 인증 정보는 Git에 추가하지 않습니다.
+
+## 개발 서버 배포
+
+`dev`에 푸시하면 검사를 다시 실행합니다. AWS 설정 후에는 세 검사를 통과한 이미지가
+서울 리전의 비공개 ECR에 올라갑니다. SSM이 이미지 다이제스트로 API를 교체합니다.
+`main`과 PR은 배포하지 않습니다. 최신 `dev`를 다시 배포하려면 Actions에서
+`Backend CI` → `Run workflow` → `dev`를 선택합니다.
+
+API 기동이나 상태 확인에 실패하면 이전 이미지가 있는 경우 복구를 시도하고 배포는 실패로 표시합니다.
+PostgreSQL은 교체하지 않습니다. 볼륨은 같은 서버에서 유지되지만 백업이 아니므로
+서버를 교체하거나 삭제하기 전에 데이터를 따로 보존합니다. 서버에서 `down --volumes`를 실행하지 않습니다.
+
+인프라 담당자는 서울 리전의 인터넷 연결이 가능한 서브넷과 해당 VPC를 지정합니다.
+계정에 GitHub OIDC 공급자가 있으면 `ExistingOidcProviderArn`에 해당 ARN을 지정합니다.
+Compose 파일이나 배포 스크립트가 바뀌면 이 명령으로 SSM 문서도 갱신합니다.
+기존 스택은 변경 세트에서 서버 교체 여부를 먼저 확인합니다.
+
+```bash
+aws cloudformation deploy --region ap-northeast-2 --stack-name hearts-dev \
+  --template-file deploy/dev.yml --capabilities CAPABILITY_IAM --no-execute-changeset \
+  --parameter-overrides VpcId="$VPC_ID" SubnetId="$SUBNET_ID" \
+    ExistingOidcProviderArn="${OIDC_ARN:-}" \
+    ComposeFile="$(cat docker-compose.yml)" RolloutScript="$(cat deploy/rollout.sh)"
+```
+
+변경 세트를 검토하고 실행한 뒤 SSM에서 서버의 `cloud-init status --wait` 성공을 확인합니다.
+GitHub Actions 저장소 변수에 스택 출력 `InstanceId`를 `DEV_INSTANCE_ID`로,
+마지막으로 `DeployRoleArn`을 `AWS_DEPLOY_ROLE_ARN`으로 설정하면 배포가 활성화됩니다.
+저장소를 이전하면 먼저 `deploy/dev.yml`의 OIDC `sub` 조건을 새 소유자와 저장소에 맞춥니다.
+
+SSM 포트 전달 권한과 Session Manager 플러그인이 있는 팀원은 아래 터널을 열고
+다른 터미널에서 `curl http://127.0.0.1:18000/health`로 확인합니다.
+
+```bash
+aws ssm start-session --region ap-northeast-2 --target "$DEV_INSTANCE_ID" \
+  --document-name AWS-StartPortForwardingSession \
+  --parameters 'portNumber=8000,localPortNumber=18000'
+```
