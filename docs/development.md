@@ -36,6 +36,10 @@ uv run --locked pytest -q
 
 의존성을 추가할 때는 `uv add`를 사용하고 `pyproject.toml`과 `uv.lock`을 함께 반영합니다.
 
+`dev`와 `main`에 병합하려면 `check`와 `Gitleaks`가 모두 통과해야 합니다.
+`Gitleaks`는 PR의 각 커밋을 검사하므로 마지막 커밋에서만 키를 삭제해도 검사는 실패합니다.
+실제 키를 올렸다면 즉시 폐기하고 재발급한 뒤 PR의 커밋 이력에서도 제거합니다.
+
 ## 선택 사항인 PostgreSQL
 
 현재 상태 확인 API에는 DB가 필요하지 않습니다. 로컬 DB가 필요한 경우에만 다음 절차로 시작합니다.
