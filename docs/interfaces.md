@@ -1,15 +1,57 @@
-# 공통 규격 설계 범위
+# 공통 데이터 모델
 
-현재는 각 파일의 책임만 정했습니다. 필드, 타입, 함수 시그니처와 검증 코드는 다음 단계에서 정의합니다.
+Python 모듈에서 `from app.contracts import Task, Scope` 형태로 가져옵니다.
+이 단계에서는 Pydantic 모델로 데이터 형식만 검증합니다. 호출 인터페이스는 다음 단계에서 정의합니다.
 
-| app/contracts 파일 | 담을 내용 | 연동 대상 |
-| --- | --- | --- |
-| task.py | 사용자 요청 또는 선제 제안에서 시작하는 업무와 제약 | interaction, proactivity → runtime |
-| event.py | 원본 변경 사건과 출처 | integration → memory, proactivity |
-| action.py | 실행할 개별 도구 호출과 대상 | runtime → interaction, memory, integration |
-| context.py | 범위에 맞는 기억과 근거 | memory → interaction, proactivity, runtime |
-| approval.py | 승인 대상과 유효 범위, 처리 상태 | interaction ↔ runtime |
-| result.py | 도구 호출 결과와 업무 전체의 상태 | integration, runtime, interaction |
-| interfaces.py | 각 모듈이 다른 모듈에 제공할 메서드 | 전체 |
+| 파일 | 모델 | 주요 필드 | 연동 대상 |
+| --- | --- | --- | --- |
+| [task.py](../app/contracts/task.py) | Scope | user_id, assistant_id, account_id(선택) | 전체 |
+| [task.py](../app/contracts/task.py) | Task | task_id, scope, source, goal, constraints | interaction, proactivity → runtime |
+| [event.py](../app/contracts/event.py) | Event | event_id, scope, source, event_type, resource_id, revision, occurred_at, payload | integration → memory, proactivity |
+| [action.py](../app/contracts/action.py) | Action | operation_id, task_id, scope, tool_name, arguments, expected_revision(선택) | runtime → interaction, memory, integration |
+| [context.py](../app/contracts/context.py) | Context, Memory | scope, memories, preferences, recent_messages | memory → interaction, proactivity, runtime |
+| [approval.py](../app/contracts/approval.py) | Approval | approval_id, action, status, expires_at | interaction ↔ runtime |
+| [result.py](../app/contracts/result.py) | ToolResult | operation_id, outcome, data, error | integration → runtime, interaction |
+| [result.py](../app/contracts/result.py) | TaskResult | task_id, status, message | runtime → interaction, proactivity |
 
-먼저 사용자와 비서, 연결 계정의 식별 범위를 정합니다. 다음으로 같은 업무와 같은 외부 변경을 구별할 식별자, 승인 후 변경된 요청의 처리 방식, 결과가 불확실할 때의 상태를 합의합니다.
+## 같은 업무를 주고받는 예시
+
+```python
+from uuid import uuid4
+
+from app.contracts import Action, Context, Memory, Scope, Task
+
+scope = Scope(user_id=uuid4(), assistant_id=uuid4(), account_id=uuid4())
+task = Task(
+    task_id=uuid4(),
+    scope=scope,
+    source="user",
+    goal="내일 오후 2시에 면접 일정 잡아 줘",
+    constraints=["초대 메일 발송 금지"],
+)
+context = Context(
+    scope=scope,
+    memories=[Memory(text="면접은 한 시간으로 잡아 줘", source="chat:example")],
+)
+action = Action(
+    task_id=task.task_id,
+    scope=task.scope,
+    operation_id=uuid4(),
+    tool_name="calendar.create",
+    arguments={"title": "면접", "send_invites": False},
+)
+assert Task.model_validate_json(task.model_dump_json()) == task
+```
+
+위 예시의 UUID는 가상 값입니다. 실제 Scope에는 서버가 확인한 식별자를 넣습니다.
+도구별 필수 인자 검증과 외부 호출은 이 예시에 포함하지 않습니다.
+
+## 모듈 간 약속
+
+- Task.source는 직접 요청 `user`, 선제 제안 `proactive`, 예약 업무 `scheduled` 중 하나입니다.
+- 하나의 task_id 아래 여러 행동이 있을 수 있습니다. 같은 변경을 재확인할 때 operation_id를 유지하고, 대상이나 변경값이 달라지면 새 ID를 씁니다.
+- 기억마다 text와 source를 전달합니다. expires_at은 선택입니다. 이벤트 발생 시각과 만료 시각은 모두 시간대를 포함합니다.
+- Approval은 생성 시 Action의 중첩 인자까지 복사하며 기본 상태는 `pending`입니다. 실행 전에 서버에서 원래 승인한 값과 현재 권한, 만료, 일회성 소비 여부를 확인해야 합니다.
+- ToolResult.outcome은 `succeeded`, `failed`, `unknown`입니다. 응답이 유실되면 `unknown`으로 기록하고 업무 상태를 `verification_pending`으로 표현합니다. 원본 확인과 재실행 결정은 실행 모듈이 맡습니다.
+
+[핵심 예제와 검증 테스트](../tests/test_contracts.py)
