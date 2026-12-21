@@ -1,0 +1,36 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage*
+htmlcov/
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.aws/
+secrets/
+credentials*.json
+client_secret*.json
+token*.json
+
+# Local data and tooling
+*.db
+*.sqlite*
+*.log
+data/
+artifacts/
+browser-profile/
+.DS_Store
+.idea/
+.vscode/
