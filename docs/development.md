@@ -135,8 +135,10 @@ aws ssm start-session --region ap-northeast-2 --target "$DEV_INSTANCE_ID" \
 ### 서버 설정
 
 1. [Nginx 예시](../deploy/playground.nginx.conf.example)의 문서용 IP와 인증서 경로를 교체합니다.
-   서버 IP 인증서와 자동 갱신을 준비하고 방화벽에서 팀의 접속 범위에 HTTPS를 허용합니다.
-   API 8000과 DB 5432는 외부에 열지 않습니다. 호스트의 API 포트를 바꾸면 `proxy_pass`도 맞춥니다.
+   서버 IP 인증서와 자동 갱신을 준비합니다. [개발 스택](../deploy/dev.yml)의 `PublicHttpsIngress`는
+   모든 IPv4 주소에서 TCP 443 접속을 허용합니다. 적용 전에 Playground의 Basic 인증과
+   API 키 검증을 확인하세요. `/health`는 인증 없이 조회할 수 있습니다.
+   SSH, HTTP, API 8000과 DB 포트는 외부에 열지 않습니다. 호스트의 API 포트를 바꾸면 `proxy_pass`도 맞춥니다.
 2. [Nginx Basic 인증](https://nginx.org/en/docs/http/ngx_http_auth_basic_module.html) 파일 `/etc/nginx/hearts.htpasswd`에
    팀원별로 다른 계정을 등록합니다. 이름은 영문, 숫자, 점, 밑줄, @, +, - 조합으로 최대 128자입니다.
    예를 들어 첫 계정은 `htpasswd -cB /etc/nginx/hearts.htpasswd dev1`로 만들고 이후 계정은 `-c`를 빼고 추가합니다.

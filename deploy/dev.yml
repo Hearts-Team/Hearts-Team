@@ -80,8 +80,18 @@ Resources:
   HostSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
+      # Keep the original description to avoid replacing the attached security group.
       GroupDescription: SSM only, no inbound connections
       VpcId: !Ref VpcId
+  PublicHttpsIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt HostSecurityGroup.GroupId
+      Description: Hearts dev HTTPS for Playground and API
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      CidrIp: 0.0.0.0/0
   DevHost:
     Type: AWS::EC2::Instance
     Properties:
