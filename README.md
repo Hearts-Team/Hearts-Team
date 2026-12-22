@@ -100,3 +100,20 @@ Task → reason ── 최종 답변 또는 실패 ──→ TaskResult
 - 한 업무에서 모델 호출은 기본 3회, 도구 호출은 총 2회까지입니다. 마지막 모델 호출에서 추가 도구를 요청하면 실행 전에 중단합니다.
 - 호출자가 업무 범위에 맞는 읽기 전용 도구만 등록해야 합니다. 도구 이름을 확인하지만 실제 계정 권한 판정과 쓰기 승인은 아직 구현하지 않았습니다.
 - 실행 상태는 한 번의 호출 동안만 유지됩니다. `completed`는 모델이 최종 답변을 반환했다는 뜻입니다.
+
+### Agent 실행 추적
+
+오프라인에서 가상 일정을 조회하며 실행 이벤트를 확인합니다. 데모 내용은 표준 출력에, 이벤트는 표준 오류에 JSON 한 줄씩 표시됩니다.
+
+```bash
+uv run --locked python -m examples.trace "화요일에 뭐 있어?"
+```
+
+```text
+task_started → model_started → model_completed
+             → tool_started  → tool_completed  (get_schedule)
+             → model_started → model_completed → task_completed
+```
+
+코드에서는 `result = await runtime.run(task, on_event=events.append)`로 빈 리스트에 [실행 이벤트](docs/interfaces.md#agent-실행-이벤트)를 모을 수 있습니다.
+마지막 이벤트에서 전체 소요 시간, 모델·도구 호출 횟수, 모델이 제공한 토큰 합계를 확인합니다. 오프라인 모델은 토큰 사용량을 제공하지 않습니다.

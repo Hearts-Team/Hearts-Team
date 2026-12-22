@@ -1,5 +1,6 @@
 """조회용 Agent Loop. 모델이 도구를 요청하면 실행 결과를 받아 다시 판단한다."""
 
+import asyncio
 import logging
 from collections.abc import Sequence
 from typing import Literal
@@ -10,11 +11,13 @@ from langchain_core.tools import BaseTool
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt import ToolNode
+from langgraph.runtime import Runtime
 
 from app.contracts import Task, TaskResult, TaskStatus
 from app.core.config import MAX_MODEL_CALLS, MAX_TOOL_CALLS
 
 from .state import AgentState
+from .trace import EventHandler, RunTrace, trace_tool
 
 logger = logging.getLogger(__name__)
 
@@ -51,9 +54,12 @@ class AgentRuntime:
 
     def _build_graph(self, read_tools: Sequence[BaseTool]) -> CompiledStateGraph:
         """START → reason → END. 도구가 필요하면 reason → tools → reason을 반복한다."""
-        builder = StateGraph(AgentState)
+        builder = StateGraph(AgentState, context_schema=RunTrace)
         builder.add_node("reason", self._reason)
-        builder.add_node("tools", ToolNode(read_tools, handle_tool_errors="도구 실행 실패"))
+        builder.add_node(
+            "tools",
+            ToolNode(read_tools, handle_tool_errors="도구 실행 실패", awrap_tool_call=trace_tool),
+        )
 
         builder.add_edge(START, "reason")
         builder.add_conditional_edges(
@@ -64,8 +70,8 @@ class AgentRuntime:
         builder.add_edge("tools", "reason")
         return builder.compile()
 
-    async def run(self, task: Task) -> TaskResult:
-        """업무 하나를 실행하고 마지막 답변이나 실패 사유를 반환한다."""
+    async def run(self, task: Task, *, on_event: EventHandler | None = None) -> TaskResult:
+        """실행 중 선택적으로 동기 콜백에 이벤트를 전달하고 마지막에 TaskResult를 반환한다."""
         request = task.goal
         if task.constraints:
             request += "\n업무 제약\n" + "\n".join(task.constraints)
@@ -76,20 +82,31 @@ class AgentRuntime:
             "tool_calls": 0,
         }
 
-        # LangGraph는 모델 호출뿐 아니라 tools 노드 실행도 한 단계로 센다.
-        final_state = await self.graph.ainvoke(
-            initial_state,
-            config={"recursion_limit": 2 * self.max_model_calls + 1},
-        )
+        trace = RunTrace(task.task_id, on_event)
+        try:
+            # LangGraph는 모델 호출뿐 아니라 tools 노드 실행도 한 단계로 센다.
+            final_state = await self.graph.ainvoke(
+                initial_state,
+                config={"recursion_limit": 2 * self.max_model_calls + 1},
+                context=trace,
+            )
+            failure = final_state.get("failure")
+            result = TaskResult(
+                task_id=task.task_id,
+                status=TaskStatus.FAILED if failure else TaskStatus.COMPLETED,
+                message=failure or final_state["messages"][-1].text,
+            )
+        except asyncio.CancelledError:
+            trace.finish(cancelled=True)
+            raise
+        except Exception:
+            trace.finish(failure="업무 실행 중 내부 오류가 발생했습니다.")
+            raise
 
-        failure = final_state.get("failure")
-        if failure:
-            return TaskResult(task_id=task.task_id, status=TaskStatus.FAILED, message=failure)
+        trace.finish(failure=failure)
+        return result
 
-        final_answer = final_state["messages"][-1].text
-        return TaskResult(task_id=task.task_id, status=TaskStatus.COMPLETED, message=final_answer)
-
-    async def _reason(self, state: AgentState) -> dict:
+    async def _reason(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
         """첫 호출에는 질문을, 이후에는 도구 결과까지 포함한 대화를 모델에 보낸다."""
         messages = state["messages"]
         for message in messages:
@@ -97,7 +114,7 @@ class AgentRuntime:
                 return {"failure": "도구 실행에 실패해 작업을 중단했습니다."}
 
         try:
-            reply = await self.model.ainvoke(messages)
+            reply = await runtime.context.invoke_model(self.model.ainvoke(messages))
         except Exception as exc:
             # 외부 모델 오류의 본문에 입력이나 인증 정보가 포함될 수 있다.
             logger.warning("모델 호출 실패 (%s)", type(exc).__name__)
