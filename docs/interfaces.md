@@ -11,7 +11,7 @@ Python 모듈에서 `from app.contracts import Task, Scope` 형태로 가져옵�
 | [action.py](../app/contracts/action.py) | Action | operation_id, task_id, scope, tool_name, arguments, expected_revision(선택) | runtime → interaction, memory, integration |
 | [context.py](../app/contracts/context.py) | Context, Memory | scope, memories, preferences, recent_messages | memory → interaction, proactivity, runtime |
 | [approval.py](../app/contracts/approval.py) | Approval | approval_id, action, status, expires_at | interaction ↔ runtime |
-| [result.py](../app/contracts/result.py) | ToolResult | operation_id, outcome, data, error | integration → runtime, interaction |
+| [result.py](../app/contracts/result.py) | ToolResult | operation_id, outcome, data, error | integration(외부 API), interaction(기기 조작) → runtime |
 | [result.py](../app/contracts/result.py) | TaskResult | task_id, status, message | runtime → interaction, proactivity |
 
 ## 같은 업무를 주고받는 예시
@@ -52,6 +52,6 @@ assert Task.model_validate_json(task.model_dump_json()) == task
 - 하나의 task_id 아래 여러 행동이 있을 수 있습니다. 같은 변경을 재확인할 때 operation_id를 유지하고, 대상이나 변경값이 달라지면 새 ID를 씁니다.
 - 기억마다 text와 source를 전달합니다. expires_at은 선택입니다. 이벤트 발생 시각과 만료 시각은 모두 시간대를 포함합니다.
 - Approval은 생성 시 Action의 중첩 인자까지 복사하며 기본 상태는 `pending`입니다. 실행 전에 서버에서 원래 승인한 값과 현재 권한, 만료, 일회성 소비 여부를 확인해야 합니다.
-- ToolResult.outcome은 `succeeded`, `failed`, `unknown`입니다. 응답이 유실되면 `unknown`으로 기록하고 업무 상태를 `verification_pending`으로 표현합니다. 원본 확인과 재실행 결정은 실행 모듈이 맡습니다.
+- ToolResult.outcome은 `succeeded`, `failed`, `unknown`입니다. 응답이 유실되면 `unknown`으로 기록하고 업무 상태를 `verification_pending`으로 표현합니다. integration이 원본을 재조회해 결과를 검증하고 runtime이 재실행 여부를 결정합니다.
 
 [핵심 예제와 검증 테스트](../tests/test_contracts.py)
