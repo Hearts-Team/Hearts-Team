@@ -1,0 +1,43 @@
+"""한 업무를 실행하는 중에 발생하는 이벤트. 외부 서비스의 Event와 구분한다."""
+
+from enum import StrEnum
+from uuid import UUID
+
+from pydantic import AwareDatetime, NonNegativeFloat, NonNegativeInt, PositiveInt
+
+from ._base import Contract, NonBlank
+
+
+class AgentEventType(StrEnum):
+    TASK_STARTED = "task_started"
+    TASK_COMPLETED = "task_completed"
+    TASK_FAILED = "task_failed"
+    TASK_CANCELLED = "task_cancelled"
+    MODEL_STARTED = "model_started"
+    MODEL_COMPLETED = "model_completed"
+    MODEL_FAILED = "model_failed"
+    MODEL_CANCELLED = "model_cancelled"
+    TOOL_STARTED = "tool_started"
+    TOOL_COMPLETED = "tool_completed"
+    TOOL_FAILED = "tool_failed"
+    TOOL_CANCELLED = "tool_cancelled"
+
+
+class AgentEvent(Contract, frozen=True):
+    task_id: UUID
+    run_id: UUID
+    sequence: PositiveInt
+    event_type: AgentEventType
+    occurred_at: AwareDatetime
+    duration_ms: NonNegativeFloat | None = None
+
+    # 모델과 도구 각각의 호출 순번. 병렬 도구도 시작과 종료를 짝지을 수 있다.
+    call_index: PositiveInt | None = None
+    tool_name: NonBlank | None = None
+    input_tokens: NonNegativeInt | None = None
+    output_tokens: NonNegativeInt | None = None
+
+    # 업무 종료 시점의 요약
+    model_calls: NonNegativeInt | None = None
+    tool_calls: NonNegativeInt | None = None
+    failure: NonBlank | None = None
