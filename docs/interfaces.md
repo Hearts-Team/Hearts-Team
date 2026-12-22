@@ -83,7 +83,8 @@ result = await runtime.run(task, on_event=events.append)
 `uv run --locked uvicorn app.playground:app --host 127.0.0.1 --port 8010 --no-proxy-headers`로 실행합니다.
 위 로컬 진입점은 인증이 없으므로 외부에 공개하거나 프록시로 연결하지 마세요.
 [공용 개발 모드](development.md#공용-playground)에서는 `app.main:app`이 같은 API를 등록합니다.
-공용 요청은 HTTPS 인증 프록시를 거쳐야 하며 POST는 서버와 같은 Origin을 요구합니다.
+Playground 요청은 HTTPS 인증 프록시를 거쳐야 하며 POST는 서버와 같은 Origin을 요구합니다.
+[개발자 API](developer-api.md)는 아래 경로 앞에 `/api`를 붙이고 `X-API-Key`로 인증합니다. 키 관리 경로는 관리자 전용입니다.
 다른 사용자의 실행을 조회·구독·취소하면 존재하지 않는 실행과 동일하게 404를 반환합니다.
 
 | 요청 | 동작 |

@@ -53,7 +53,7 @@ Mock과 Bedrock 모두 가상 일정을 사용합니다. 위 로컬 실행 명�
 팀원은 브라우저에서 `https://<서버의 공인 IPv4>`에 접속해 개인별 개발 계정으로 로그인합니다.
 AWS CLI와 개인 AWS 프로필은 필요하지 않습니다. 각자 시작한 실행만 조회하거나 중지할 수 있습니다.
 
-[실행 API와 보관 범위](docs/interfaces.md#playground-실행-api)
+[실행 API와 보관 범위](docs/interfaces.md#playground-실행-api) · [개발자별 API 키 발급과 호출](docs/developer-api.md)
 
 ## Agent Loop 실행
 

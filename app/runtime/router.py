@@ -24,7 +24,7 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(*(run.cancel() for run in runs.values() if not run.worker.done()))
 
 
-router = APIRouter(prefix="/runs", tags=["Agent runs"], lifespan=lifespan)
+router = APIRouter(prefix="/runs", tags=["Agent runs"])
 
 
 class StartRun(BaseModel):

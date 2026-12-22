@@ -1,0 +1,8 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "hearts-developer-key"
+description = "Hearts developer API key"
+regex = '''hearts_dev_[A-Za-z0-9_-]{43}'''
+keywords = ["hearts_dev_"]

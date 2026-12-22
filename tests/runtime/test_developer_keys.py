@@ -1,0 +1,194 @@
+"""공용 서버의 프록시·웹·API 인증 경계와 키 수명 주기를 확인한다."""
+
+import secrets
+from datetime import UTC, datetime, timedelta
+
+import pytest
+import sqlalchemy as sa
+from alembic import command
+from alembic.config import Config
+from fastapi.testclient import TestClient
+
+from app.core.developer_keys import digest, keys
+from app.main import create_app
+from deploy.issue_keys import prepare
+
+HOST = "192.0.2.10"
+MANAGE = "/developer/keys"
+
+
+@pytest.fixture
+def proxy(monkeypatch):
+    secret = secrets.token_hex(32)
+    monkeypatch.setenv("PLAYGROUND_MODE", "shared")
+    monkeypatch.setenv("DEVELOPER_KEYS_ADMIN", "dev1")
+    monkeypatch.setenv("PLAYGROUND_HOST", HOST)
+    monkeypatch.setenv("PLAYGROUND_PROXY_KEY", secret)
+    monkeypatch.delenv("DEVELOPER_KEYS_DATABASE_URL", raising=False)
+    return {"X-Forwarded-Proto": "https", "X-Hearts-Proxy-Key": secret}
+
+
+@pytest.fixture
+def engine(monkeypatch, tmp_path):
+    url = f"sqlite:///{tmp_path}/keys.db"
+    monkeypatch.setenv("MIGRATION_DATABASE_URL", url)
+    command.upgrade(Config("alembic.ini"), "head")
+    store = sa.create_engine(url)
+    monkeypatch.setattr("app.playground.key_database", lambda: store)
+    return store
+
+
+@pytest.fixture
+def client(proxy, engine):
+    with TestClient(create_app(), base_url=f"http://{HOST}", headers=proxy) as client:
+        yield client
+
+
+def web(user="dev1"):
+    return {"Origin": f"https://{HOST}", "X-Hearts-User": user}
+
+
+def issue(client, user="dev1"):
+    response = client.post(MANAGE, headers=web(), json={"developer": user})
+    assert response.status_code == 201
+    assert response.headers["cache-control"] == "no-store"
+    return response.json()
+
+
+def test_disabled_without_key_store(proxy):
+    with TestClient(create_app(), base_url=f"http://{HOST}", headers=proxy) as client:
+        assert client.get("/config", headers=web()).json()["developer_keys"] is False
+        assert client.get(MANAGE, headers=web()).status_code == 404
+        assert client.get("/api/config", headers=web()).status_code == 404
+
+
+def test_management_requires_web_identity_and_same_origin(client):
+    body = {"developer": "test"}
+    assert client.post(MANAGE, json=body).status_code == 403
+    assert client.post(MANAGE, headers={"X-Hearts-User": "dev1"}, json=body).status_code == 403
+    assert client.post(MANAGE, headers=web(), json=body | {"owner": "dev2"}).status_code == 422
+    assert client.post(MANAGE, headers=web(), json={"developer": " "}).status_code == 422
+    item = issue(client)
+    headers = {"X-API-Key": item["api_key"]}
+    assert client.get(MANAGE, headers=headers).status_code == 403
+    assert client.post(MANAGE, headers=headers, json=body).status_code == 403
+    assert client.get("/api/developer/keys", headers=headers).status_code == 404
+    path = MANAGE + "/" + item["id"]
+    assert client.delete(path, headers=web() | {"Origin": "https://example.org"}).status_code == 403
+    assert client.delete(path, headers={"X-Hearts-User": "dev1"}).status_code == 403
+    assert client.delete(path, headers=web("dev2")).status_code == 403
+    assert client.get(MANAGE, headers=web("dev2")).status_code == 403
+    assert client.post(MANAGE, headers=web("dev2"), json=body).status_code == 403
+    assert client.get("/config", headers=web("dev2")).json()["developer_keys"] is False
+    assert client.get("/config", headers=web()).json()["developer_keys"] is True
+
+
+def test_secret_only_once_and_revocation(client, engine, proxy):
+    item = issue(client)
+    token = item["api_key"]
+    header = {"X-API-Key": token}
+    with engine.connect() as conn:
+        row = conn.execute(sa.select(keys)).mappings().one()
+        assert row.digest == digest(token) and token not in str(row)
+    assert client.get("/api/config", headers=header).json()["developer_keys"] is False
+    listing = client.get(MANAGE, headers=web())
+    assert token not in listing.text and digest(token) not in listing.text
+    assert listing.json()[0]["developer"] == "dev1"
+    assert listing.json()[0]["last_used_at"] is not None
+    assert listing.json()[0]["id"] == item["id"]
+    with TestClient(create_app(), base_url=f"http://{HOST}", headers=proxy) as restarted:
+        assert restarted.get("/api/config", headers=header).status_code == 200
+        assert restarted.delete(MANAGE + "/" + item["id"], headers=web()).status_code == 204
+    assert client.get("/api/config", headers=header).status_code == 401
+    assert client.get(MANAGE, headers=web()).json()[0]["revoked_at"] is not None
+
+
+def test_expiration_and_limit_per_developer(client, engine):
+    first, *others = [issue(client) for _ in range(5)]
+    assert client.post(MANAGE, headers=web(), json={"developer": "dev1"}).status_code == 409
+    issue(client, "dev2")
+    with engine.begin() as conn:
+        conn.execute(
+            keys.update()
+            .where(keys.c.digest == digest(first["api_key"]))
+            .values(expires_at=datetime.now(UTC) - timedelta(minutes=1))
+        )
+    assert client.get("/api/config", headers={"X-API-Key": first["api_key"]}).status_code == 401
+    issue(client)
+
+
+def test_authenticated_api_runs_and_isolation(client):
+    owner = {"X-API-Key": issue(client)["api_key"]}
+    other = {"X-API-Key": issue(client, "dev2")["api_key"], "X-Hearts-User": "dev1"}
+    body = {"message": "월요일 일정"}
+    for headers in [{}, web(), {"X-API-Key": "invalid"}]:
+        assert client.post("/api/runs", headers=headers, json=body).status_code == 401
+    assert client.get("/api/config", headers=list(owner.items()) * 2).status_code == 401
+    for override in [
+        {"X-Hearts-Proxy-Key": "wrong"},
+        {"Host": "example.org"},
+        {"X-Forwarded-Proto": "http"},
+        {"Origin": "https://example.org"},
+    ]:
+        assert client.post("/api/runs", headers=owner | override, json=body).status_code == 403
+    run = client.post("/api/runs", headers=owner, json=body)
+    assert run.status_code == 202
+    path = "/runs/" + run.json()["run_id"]
+    assert client.get(path, headers=web()).status_code == 404
+    path = "/api" + path
+    assert client.get(path, headers=other).status_code == 404
+    assert client.get(path + "/events", headers=other).status_code == 404
+    assert client.post(path + "/cancel", headers=other).status_code == 404
+    assert "task_completed" in client.get(path + "/events", headers=owner).text
+    rotated = {"X-API-Key": issue(client)["api_key"]}
+    assert client.get(path, headers=rotated).json()["status"] == "completed"
+    assert client.post(path + "/cancel", headers=owner).status_code == 200
+
+
+def test_unavailable_store_fails_closed_without_breaking_playground(client, engine):
+    token = issue(client)["api_key"]
+    keys.drop(engine)
+    denied = client.get("/api/config", headers={"X-API-Key": token})
+    assert denied.status_code == 503 and token not in denied.text
+    assert client.get(MANAGE, headers=web()).status_code == 503
+    assert client.get("/config", headers=web()).status_code == 200
+    assert client.get("/health").status_code == 200
+
+
+def test_batch_keys_outside_git_and_separate_from_web(tmp_path, monkeypatch, proxy, engine):
+    directory = tmp_path / "private"
+    prepare(directory, ["팀원1", "팀원2"])
+    assert directory.stat().st_mode & 0o077 == 0
+    sql = (directory / "register.hearts-keys.sql").read_text()
+    for file in directory.glob("*.hearts-key"):
+        token = file.read_text().strip()
+        assert file.stat().st_mode & 0o077 == 0
+        assert digest(token) in sql and token not in sql
+    with pytest.raises(FileExistsError):
+        prepare(directory, ["팀원1"])
+    git_root = tmp_path / "repo"
+    git_root.mkdir()
+    (git_root / ".git").mkdir()
+    with pytest.raises(ValueError):
+        prepare(git_root / "private", ["팀원1"])
+    with pytest.raises(ValueError):
+        prepare(tmp_path / "bad", ["../bad"])
+
+    # 날짜와 UUID만 SQLite에 맞춰 실제 등록 SQL을 실행한다.
+    with engine.begin() as conn:
+        statement = sql.replace(
+            "now() + interval '30 days'", "datetime('now', '+30 days')"
+        ).replace("now()", "datetime('now')")
+        conn.exec_driver_sql(statement)
+        conn.exec_driver_sql(statement)
+        assert conn.scalar(sa.select(sa.func.count()).select_from(keys)) == 2
+    monkeypatch.delenv("DEVELOPER_KEYS_ADMIN")
+    with TestClient(create_app(), base_url=f"http://{HOST}", headers=proxy) as client:
+        assert client.get("/config", headers=web()).json()["developer_keys"] is False
+        assert client.post(MANAGE, headers=web(), json={"developer": "other"}).status_code == 405
+        first, second = [
+            {"X-API-Key": file.read_text().strip()} for file in directory.glob("*.hearts-key")
+        ]
+        run = client.post("/api/runs", headers=first, json={"message": "월요일 일정"})
+        assert run.status_code == 202
+        assert client.get("/api/runs/" + run.json()["run_id"], headers=second).status_code == 404

@@ -3,11 +3,13 @@ services:
     build: .
     image: ${API_IMAGE:-hearts-api:local}
     restart: ${RESTART_POLICY:-no}
-    # EC2에서는 인스턴스 역할을 사용한다. 개발자 프로필이나 DB 비밀번호는 전달하지 않는다.
+    # EC2에서는 인스턴스 역할을 사용한다. 개발자 프로필이나 DB 관리자 비밀번호는 전달하지 않는다.
     environment:
       PLAYGROUND_MODE: "${PLAYGROUND_MODE:-off}"
       PLAYGROUND_HOST: "${PLAYGROUND_HOST:-}"
       PLAYGROUND_PROXY_KEY: "${PLAYGROUND_PROXY_KEY:-}"
+      DEVELOPER_KEYS_ADMIN: "${DEVELOPER_KEYS_ADMIN:-}"
+      DEVELOPER_KEYS_DATABASE_URL: "${DEVELOPER_KEYS_DATABASE_URL:-}"
       BEDROCK_PROJECT_ID: "${BEDROCK_PROJECT_ID:-}"
       AWS_REGION: "${AWS_REGION:-ap-northeast-2}"
       BEDROCK_MODEL_ID: "${BEDROCK_MODEL_ID:-global.amazon.ergo-1.0}"

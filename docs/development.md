@@ -163,6 +163,11 @@ proxy_set_header X-Hearts-Proxy-Key "<동일한 키>";
    서버의 `.env`만 바꿨을 때도 Actions에서 최신 `dev`를 다시 배포해 변경한 환경 변수를 적용합니다.
    `GET /health`는 기존 Docker 상태 검사를 위해 앱 내부에서 인증을 생략합니다. 프록시를 통과하지 않은 Playground 요청은 403입니다.
 
+### 개발자별 API 키
+
+브라우저는 기존 로그인을 유지합니다. [개발자 API 설정](developer-api.md)에 따라 전용 DB 연결과
+Nginx 경로를 구성하면 앱과 Postman은 `/api`에 키로 접근할 수 있습니다.
+
 ### 운영 범위
 
 - 서버 모드 기본값은 `off`입니다. `shared`에서 IP나 키 형식이 잘못되면 기동을 중단합니다.
