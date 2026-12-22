@@ -63,17 +63,23 @@ def active():
     return sa.and_(keys.c.revoked_at.is_(None), keys.c.expires_at > sa.func.now())
 
 
-def authenticate(engine: sa.Engine, headers: list[str]) -> str | None:
+def authenticate(engine: sa.Engine, headers: list[str]) -> sa.Row[tuple[UUID, str]] | None:
     if len(headers) != 1 or not re.fullmatch(r"hearts_dev_[A-Za-z0-9_-]{43}", headers[0]):
         return None
     # 검증과 사용 시각 갱신을 같은 문장에서 수행한다. 폐기된 키는 캐시하지 않는다.
     with engine.begin() as conn:
-        return conn.scalar(
+        return conn.execute(
             keys.update()
             .where(keys.c.digest == digest(headers[0]), active())
             .values(last_used_at=sa.func.now())
-            .returning(keys.c.owner)
-        )
+            .returning(keys.c.id, keys.c.owner)
+        ).one_or_none()
+
+
+def session_owner(engine: sa.Engine, key_id: UUID) -> str | None:
+    # 같은 소유자의 다른 활성 키가 있어도 로그인에 사용한 키만 검사한다.
+    with engine.connect() as conn:
+        return conn.scalar(sa.select(keys.c.owner).where(keys.c.id == key_id, active()))
 
 
 def install_key_management(app: FastAPI, engine: sa.Engine) -> None:

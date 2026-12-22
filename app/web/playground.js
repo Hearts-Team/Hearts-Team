@@ -1,5 +1,6 @@
 const $ = selector => document.querySelector(selector);
 const form = $("form");
+const base = location.pathname === "/admin/" ? "/admin" : "";
 const input = $("#question");
 const mode = $("#mode");
 const send = $("#send");
@@ -24,7 +25,12 @@ function append(parent, tag, text, className = "") {
 }
 
 async function api(path, options) {
-  const response = await fetch(path, options);
+  const response = await fetch(base + path, options);
+  if (response.status === 401 && !base) {
+    current?.stream?.close();
+    location.replace("/");
+    throw new Error("다시 로그인해 주세요.");
+  }
   if (response.status === 204) return;
   const data = await response.json();
   if (!response.ok) {
@@ -138,7 +144,7 @@ function finish(run, result) {
 }
 
 function subscribe(run) {
-  const stream = new EventSource(run.path + "/events");
+  const stream = new EventSource(base + run.path + "/events");
   run.stream = stream;
   stream.onmessage = event => record(run, JSON.parse(event.data));
   stream.addEventListener("result", event => finish(run, JSON.parse(event.data)));
@@ -387,6 +393,7 @@ document.addEventListener("keydown", event => {
 });
 try {
   config = await api("/config");
+  $("#logout").hidden = !config.web_session;
   $("#connection").textContent = config.shared ? "공용 개발 서버 연결됨" : "로컬 서버 연결됨";
   $("#connection").classList.add("ready");
 } catch {
@@ -395,3 +402,16 @@ try {
 }
 showHint();
 updateControls();
+
+$("#logout").onclick = async () => {
+  try {
+    await api("/logout", {method:"POST"});
+    current?.stream?.close();
+    location.replace("/");
+  } catch {
+    showHint("로그아웃하지 못했습니다. 연결을 확인하고 다시 시도하세요.");
+  }
+};
+window.addEventListener("pageshow", event => {
+  if (event.persisted && config?.web_session) location.reload();
+});
