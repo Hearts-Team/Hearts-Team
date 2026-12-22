@@ -14,6 +14,7 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | [approval.py](../app/contracts/approval.py) | Approval | approval_id, action, status, expires_at | interaction ↔ runtime |
 | [result.py](../app/contracts/result.py) | ToolResult | operation_id, outcome, data, error | integration(외부 API), interaction(기기 조작) → runtime |
 | [result.py](../app/contracts/result.py) | TaskResult | task_id, status, message | runtime → interaction, proactivity |
+| [verification.py](../app/contracts/verification.py) | Verification | operation_id, verdict, checked_at, evidence, reason(선택) | integration → runtime |
 
 ## 같은 업무를 주고받는 예시
 
@@ -54,6 +55,7 @@ assert Task.model_validate_json(task.model_dump_json()) == task
 - 기억마다 text와 source를 전달합니다. expires_at은 선택입니다. 이벤트 발생 시각과 만료 시각은 모두 시간대를 포함합니다.
 - Approval은 생성 시 Action의 중첩 인자까지 복사하며 기본 상태는 `pending`입니다. 실행 전에 서버에서 원래 승인한 값과 현재 권한, 만료, 일회성 소비 여부를 확인해야 합니다.
 - ToolResult.outcome은 `succeeded`, `failed`, `unknown`입니다. 응답이 유실되면 `unknown`으로 기록하고 업무 상태를 `verification_pending`으로 표현합니다. integration이 원본을 재조회해 결과를 검증하고 runtime이 재실행 여부를 결정합니다.
+- Verification.verdict는 `applied`, `not_applied`, `unknown`입니다. 원본이 승인한 값과 같으면 `applied`, 다르지만 revision이 Action.expected_revision 그대로면 `not_applied`, 승인 뒤 다른 변경이 있었거나 원본을 읽지 못하면 `unknown`입니다. `unknown`에서 다시 실행하면 같은 변경이 두 번 적용될 수 있습니다.
 
 [핵심 예제와 검증 테스트](../tests/test_contracts.py)
 
