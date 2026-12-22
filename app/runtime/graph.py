@@ -4,6 +4,7 @@ import asyncio
 import logging
 from collections.abc import Sequence
 from typing import Literal
+from uuid import UUID
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolCall, ToolMessage
@@ -70,7 +71,9 @@ class AgentRuntime:
         builder.add_edge("tools", "reason")
         return builder.compile()
 
-    async def run(self, task: Task, *, on_event: EventHandler | None = None) -> TaskResult:
+    async def run(
+        self, task: Task, *, on_event: EventHandler | None = None, run_id: UUID | None = None
+    ) -> TaskResult:
         """실행 중 선택적으로 동기 콜백에 이벤트를 전달하고 마지막에 TaskResult를 반환한다."""
         request = task.goal
         if task.constraints:
@@ -82,7 +85,7 @@ class AgentRuntime:
             "tool_calls": 0,
         }
 
-        trace = RunTrace(task.task_id, on_event)
+        trace = RunTrace(task.task_id, on_event, run_id=run_id)
         try:
             # LangGraph는 모델 호출뿐 아니라 tools 노드 실행도 한 단계로 센다.
             final_state = await self.graph.ainvoke(

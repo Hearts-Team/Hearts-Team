@@ -20,9 +20,9 @@ EventHandler = Callable[[AgentEvent], None]
 class RunTrace:
     """한 번의 run에서만 공유한다. 같은 이벤트 루프에서 순번을 붙여 즉시 전달한다."""
 
-    def __init__(self, task_id: UUID, on_event: EventHandler | None):
+    def __init__(self, task_id: UUID, on_event: EventHandler | None, *, run_id: UUID | None = None):
         self.task_id = task_id
-        self.run_id = uuid4()
+        self.run_id = run_id or uuid4()
         self.on_event = on_event
         self.sequence = 0
         self.model_calls = 0

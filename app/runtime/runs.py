@@ -1,0 +1,128 @@
+"""로컬 개발 서버의 실행 단위. 한 프로세스에서만 유지한다."""
+
+import asyncio
+from collections.abc import AsyncIterator
+from typing import Literal
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel
+
+from app.contracts import AgentEvent, Scope, Task, TaskResult, TaskStatus
+from app.core.config import BedrockConfigError
+
+from .demo import DemoModel, schedule_tool
+from .graph import AgentRuntime
+from .trace import RunTrace
+
+Mode = Literal["mock", "bedrock"]
+
+
+class Lookup(BaseModel):
+    input: dict[str, str]
+    output: str
+
+
+class RunView(BaseModel):
+    run_id: UUID
+    task_id: UUID
+    mode: Mode
+    status: TaskStatus
+    message: str | None
+    lookups: list[Lookup]
+    summary: AgentEvent | None
+
+
+def build_model(mode: Mode):
+    if mode == "mock":
+        return DemoModel()
+
+    from app.core.llm import create_bedrock_model
+
+    return create_bedrock_model()
+
+
+class Run:
+    """실행을 먼저 시작하고 늦게 연결된 SSE 구독자에게도 처음부터 전달한다."""
+
+    def __init__(self, message: str, mode: Mode):
+        self.id = uuid4()
+        self.task = Task(
+            task_id=uuid4(),
+            scope=Scope(user_id=uuid4(), assistant_id=uuid4()),
+            source="user",
+            goal=message,
+        )
+        self.mode = mode
+        self.events: list[AgentEvent] = []
+        self.lookups: list[Lookup] = []
+        self.result: TaskResult | None = None
+        self.changed = asyncio.Event()
+        self.worker = asyncio.create_task(self._execute())
+
+    def view(self) -> RunView:
+        return RunView(
+            run_id=self.id,
+            task_id=self.task.task_id,
+            mode=self.mode,
+            status=self.result.status if self.result else TaskStatus.RUNNING,
+            message=self.result.message if self.result else None,
+            lookups=self.lookups if self.result else [],
+            summary=self.events[-1] if self.result and self.events else None,
+        )
+
+    def _record(self, event: AgentEvent) -> None:
+        self.events.append(event)
+        self.changed.set()
+
+    def _lookup(self, day: str, result: str) -> None:
+        self.lookups.append(Lookup(input={"day": day}, output=result))
+
+    def _finish(self, status: TaskStatus, message: str) -> None:
+        # SDK 초기화 중 오류나 시작 직후 취소에는 그래프가 아직 없다.
+        if not self.events:
+            trace = RunTrace(self.task.task_id, self._record, run_id=self.id)
+            trace.finish(
+                cancelled=status == TaskStatus.CANCELLED,
+                failure=message if status == TaskStatus.FAILED else None,
+            )
+        self.result = TaskResult(task_id=self.task.task_id, status=status, message=message)
+        self.changed.set()
+
+    async def _execute(self) -> None:
+        try:
+            # SDK 인증 확인 중에도 다른 요청과 취소를 처리할 수 있게 한다.
+            model = await asyncio.to_thread(build_model, self.mode)
+            agent = AgentRuntime(model, read_tools=[schedule_tool(self._lookup)])
+            self.result = await agent.run(self.task, on_event=self._record, run_id=self.id)
+            self.changed.set()
+        except asyncio.CancelledError:
+            self._finish(TaskStatus.CANCELLED, "실행을 중지했습니다.")
+        except BedrockConfigError as exc:
+            self._finish(TaskStatus.FAILED, str(exc))
+        except Exception:
+            error = "Agent 실행에 실패했습니다."
+            if self.mode == "bedrock" and not self.events:
+                error = "Bedrock을 시작할 수 없습니다. AWS 프로필과 로그인 상태를 확인하세요."
+            self._finish(TaskStatus.FAILED, error)
+
+    async def cancel(self) -> None:
+        if not self.worker.done() and not self.worker.cancelling():
+            self.worker.cancel()
+        await asyncio.gather(self.worker, return_exceptions=True)
+        if self.result is None:  # 코루틴 진입 전 취소
+            self._finish(TaskStatus.CANCELLED, "실행을 중지했습니다.")
+
+    async def stream(self, offset: int) -> AsyncIterator[str]:
+        while True:
+            while offset < len(self.events):
+                event = self.events[offset]
+                offset += 1
+                yield f"id: {offset}\ndata: {event.model_dump_json(exclude_none=True)}\n\n"
+            if self.result is not None:
+                yield f"event: result\ndata: {self.view().model_dump_json()}\n\n"
+                return
+            self.changed.clear()
+            try:
+                await asyncio.wait_for(self.changed.wait(), timeout=15)
+            except TimeoutError:
+                yield ": keep-alive\n\n"

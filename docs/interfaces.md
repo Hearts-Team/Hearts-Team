@@ -77,3 +77,22 @@ result = await runtime.run(task, on_event=events.append)
 
 `on_event`는 실행과 같은 이벤트 루프에서 호출하는 선택적 동기 함수입니다. 느린 처리는 큐로 넘기세요.
 콜백 예외가 발생하면 해당 실행의 구독만 중단합니다. 런타임에서 기록을 따로 저장하지 않으며 반환값은 기존과 같은 `TaskResult`입니다.
+
+## 로컬 실행 API
+
+`uv run --locked uvicorn app.playground:app --host 127.0.0.1 --port 8010 --no-proxy-headers`로 실행합니다.
+로컬 단일 프로세스의 개발용 API입니다. 배포 진입점 `app.main:app`에는 등록하지 않습니다.
+인증과 사용자 분리가 없으므로 외부에 공개하거나 프록시로 연결하지 마세요.
+
+| 요청 | 동작 |
+| --- | --- |
+| `POST /runs` | `{"message":"화요일 일정 알려 줘","mode":"mock"}`를 보내면 202와 서버가 발급한 run_id, task_id를 반환합니다. |
+| `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. |
+| `GET /runs/{run_id}/events` | SSE로 AgentEvent를 순서대로 보내고 마지막에 이름이 result인 이벤트로 조회 응답을 보냅니다. |
+| `POST /runs/{run_id}/cancel` | 실행을 중지합니다. 이미 종료된 요청은 기존 결과를 반환합니다. 이미 전송된 추론은 과금될 수 있습니다. |
+| `GET /config` | 모델 ID, 시스템 프롬프트, 등록된 도구, 호출 한도를 확인합니다. |
+
+- 질문은 1~4,000자, mode는 기본 `mock` 또는 유료 `bedrock`입니다. 요청마다 독립된 Task와 실행 ID를 만들며, 런타임에 같은 실행 ID를 전달합니다.
+- SSE의 id는 sequence입니다. 늦게 연결해도 처음부터 전달하고 재접속 시 Last-Event-ID 이후를 보냅니다. 연결을 닫아도 실행은 계속됩니다.
+- 동시에 최대 4개까지 실행하고 초과하면 429를 반환합니다. 50개를 넘으면 이미 끝난 가장 오래된 요청부터 제거합니다. 서버 재시작 시 기록이 사라집니다.
+- 이벤트에는 원문을 넣지 않습니다. 별도 결과에 포함하는 도구 입출력은 데모용 가상 일정으로 한정합니다.
