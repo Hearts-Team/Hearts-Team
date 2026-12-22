@@ -12,6 +12,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt import ToolNode
 
 from app.contracts import Task, TaskResult, TaskStatus
+from app.core.config import MAX_MODEL_CALLS, MAX_TOOL_CALLS
 
 from .state import AgentState
 
@@ -31,8 +32,8 @@ class AgentRuntime:
         model: BaseChatModel,
         *,
         read_tools: Sequence[BaseTool] = (),
-        max_model_calls: int = 3,
-        max_tool_calls: int = 2,
+        max_model_calls: int = MAX_MODEL_CALLS,
+        max_tool_calls: int = MAX_TOOL_CALLS,
     ):
         if max_model_calls < 1 or max_tool_calls < 0:
             raise ValueError("모델 호출은 최소 1회, 도구 호출은 0회 이상이어야 합니다.")
@@ -104,6 +105,13 @@ class AgentRuntime:
 
         if not isinstance(reply, AIMessage) or reply.invalid_tool_calls:
             return {"failure": "모델의 도구 호출 형식이 올바르지 않습니다."}
+
+        # Converse는 출력이 잘리거나 차단된 경우에도 본문을 반환할 수 있다.
+        stop_reason = reply.response_metadata.get("stopReason")
+        if stop_reason is not None:
+            expected = {"tool_use"} if reply.tool_calls else {"end_turn", "stop_sequence"}
+            if stop_reason not in expected:
+                return {"failure": "모델 응답이 중단되어 작업을 완료하지 못했습니다."}
 
         model_calls = state["model_calls"] + 1
         tool_calls = state["tool_calls"] + len(reply.tool_calls)
