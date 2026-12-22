@@ -51,12 +51,18 @@ async def main(question: str, *, bedrock: bool = False) -> int:
         model = DemoModel()
 
     runtime = AgentRuntime(model, read_tools=[get_schedule])
+    # LangChain이 원본 응답에서 usage를 꺼내므로 변환된 메시지의 사용량을 집계한다.
     with get_usage_metadata_callback() as usage:
         result = await runtime.run(task)
 
     print(f"최종 응답    [{result.status}] {result.message}")
+    if bedrock and not usage.usage_metadata:
+        print("토큰 사용량  확인 불가")
     for tokens in usage.usage_metadata.values():
-        print(f"토큰 사용량  입력 {tokens['input_tokens']} / 출력 {tokens['output_tokens']}")
+        print(
+            f"토큰 사용량  입력 {tokens['input_tokens']} / 출력 {tokens['output_tokens']}"
+            f" / 합계 {tokens['total_tokens']}"
+        )
     return 0 if result.status == TaskStatus.COMPLETED else 1
 
 

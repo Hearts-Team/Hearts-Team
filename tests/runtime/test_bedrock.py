@@ -41,7 +41,9 @@ def test_default_demo_does_not_create_aws_client(aws_client, monkeypatch, capsys
     monkeypatch.delenv("BEDROCK_PROJECT_ID")
     assert asyncio.run(main("화요일에 뭐 있어?")) == 0
     aws_client.assert_not_called()
-    assert "오전 10시 팀 회의" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "오전 10시 팀 회의" in output
+    assert "토큰 사용량" not in output
 
 
 def test_bedrock_defaults_only_need_project_id(aws_client):
@@ -96,7 +98,14 @@ def test_bedrock_tool_round_trip(aws_client, monkeypatch, capsys):
         requests.append(json.loads(params["body"]))
         return AWSResponse(params["url"], 200, {}, None), next(replies)
 
+    usage = []
+
+    def capture_usage(parsed, **kwargs):
+        # 변환 후에는 원본 응답에 usage가 남아 있지 않을 수 있다.
+        usage.append(parsed["usage"].copy())
+
     client.meta.events.register("before-call.bedrock-runtime.Converse", capture_request)
+    client.meta.events.register("after-call.bedrock-runtime.Converse", capture_usage)
 
     assert asyncio.run(main("화요일에 뭐 있어?", bedrock=True)) == 0
     first, second = requests
@@ -108,7 +117,11 @@ def test_bedrock_tool_round_trip(aws_client, monkeypatch, capsys):
     assert result["content"] == [{"text": "오전 10시 팀 회의"}]
     output = capsys.readouterr().out
     assert "[completed] 화요일 오전 10시" in output
-    assert "입력 20 / 출력 10" in output
+    assert len(usage) == 2
+    inputs = sum(call["inputTokens"] for call in usage)
+    outputs = sum(call["outputTokens"] for call in usage)
+    total = sum(call["totalTokens"] for call in usage)
+    assert f"입력 {inputs} / 출력 {outputs} / 합계 {total}" in output
 
 
 def test_bedrock_denied_does_not_fall_back_or_print_error_body(aws_client, capsys, caplog):
@@ -119,6 +132,7 @@ def test_bedrock_denied_does_not_fall_back_or_print_error_body(aws_client, capsy
     aws_client.return_value.converse.assert_called_once()
     out, err = capsys.readouterr()
     assert "[failed]" in out
+    assert "토큰 사용량  확인 불가" in out
     assert "private-detail" not in out + err + caplog.text
 
 
