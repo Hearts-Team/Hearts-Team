@@ -57,18 +57,25 @@ jobs:
       - name: Build and verify API and PostgreSQL
         run: |
           export POSTGRES_PASSWORD="$(openssl rand -hex 32)"
-          trap 'docker compose --profile db down --volumes' EXIT
-          docker compose --profile db up --build --wait --wait-timeout 120
+          docker compose build api
+          mkdir -p "$RUNNER_TEMP/hearts/stage"
+          cp docker-compose.yml "$RUNNER_TEMP/hearts/stage/"
+          cd "$RUNNER_TEMP/hearts"
+          trap 'docker compose --project-directory "$PWD" -f "$GITHUB_WORKSPACE/docker-compose.yml" --profile db down --volumes' EXIT
+          bash "$GITHUB_WORKSPACE/deploy/rollout.sh" "$API_IMAGE" stage/docker-compose.yml
           curl -fsS http://127.0.0.1:8000/health | jq -e '.status == "ok"'
           docker compose exec -T db sh -ec 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U agent -d agent -Atc "SELECT 1"' | grep -qx 1
-      - name: Save tested image for dev
+      - name: Save tested image and Compose source for dev
         if: github.ref == 'refs/heads/dev' && vars.AWS_DEPLOY_ROLE_ARN != ''
-        run: docker save "$API_IMAGE" -o "$RUNNER_TEMP/api.tar"
+        run: docker save "$API_IMAGE" -o "$RUNNER_TEMP/hearts/api.tar"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.ref == 'refs/heads/dev' && vars.AWS_DEPLOY_ROLE_ARN != ''
         with:
           name: dev-api
-          path: ${{ runner.temp }}/api.tar
+          # Only the source file, never the resolved config or .env.
+          path: |
+            ${{ runner.temp }}/hearts/api.tar
+            ${{ runner.temp }}/hearts/docker-compose.yml
           if-no-files-found: error
           retention-days: 1
 
@@ -95,11 +102,15 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ap-northeast-2
-      - name: Publish the tested image and deploy by digest
+      - name: Deploy the tested image and Compose file together
         env:
           INSTANCE: ${{ vars.DEV_INSTANCE_ID }}
         run: |
-          set -eu
+          set -euo pipefail
+          compose="$RUNNER_TEMP/docker-compose.yml"
+          test -s "$compose"
+          compose_sha=$(sha256sum "$compose" | cut -d' ' -f1)
+          compose_b64=$(base64 -w 0 "$compose")
           account=$(aws sts get-caller-identity --query Account --output text)
           registry="$account.dkr.ecr.$AWS_REGION.amazonaws.com"
           tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -109,14 +120,16 @@ jobs:
           docker tag "hearts-api:$GITHUB_SHA" "$image"
           docker push "$image"
           digest=$(aws ecr describe-images --repository-name hearts-dev --image-ids "imageTag=$tag" --query 'imageDetails[0].imageDigest' --output text)
+          parameters=$(jq -cn --arg image "$digest" --arg yaml "$compose_b64" --arg sha "$compose_sha" \
+            '{Digest:[$image], ComposeBase64:[$yaml], ComposeSha256:[$sha]}')
           command=$(aws ssm send-command --document-name HeartsDevDeploy --instance-ids "$INSTANCE" \
-            --parameters "Digest=$digest" --timeout-seconds 120 --query Command.CommandId --output text)
+            --parameters "$parameters" --timeout-seconds 120 --query Command.CommandId --output text)
           for attempt in {1..90}; do
             sleep 5
             status=$(aws ssm list-command-invocations --command-id "$command" --instance-id "$INSTANCE" \
               --query 'CommandInvocations[0].Status' --output text)
             case "$status" in
-              Success) echo "Deployed $digest"; exit 0 ;;
+              Success) echo "Deployed $digest with Compose SHA-256 $compose_sha"; exit 0 ;;
               Pending|InProgress|Delayed|None) ;;
               *) echo "SSM command $command: $status"; exit 1 ;;
             esac

@@ -11,8 +11,6 @@ Parameters:
   ExistingOidcProviderArn:
     Type: String
     Default: ''
-  ComposeFile:
-    Type: String
   RolloutScript:
     Type: String
 Conditions:
@@ -102,11 +100,17 @@ Resources:
       UpdateMethod: NewVersion
       Content:
         schemaVersion: '2.2'
-        description: Deploy one Hearts API image without replacing the database
+        description: Deploy the tested Hearts API image and Compose file together
         parameters:
           Digest:
             type: String
             allowedPattern: '^sha256:[0-9a-f]{64}$'
+          ComposeBase64:
+            type: String
+            allowedPattern: '^[A-Za-z0-9+/]+={0,2}$'
+          ComposeSha256:
+            type: String
+            allowedPattern: '^[0-9a-f]{64}$'
         mainSteps:
           - action: aws:runShellScript
             name: deploy
@@ -115,21 +119,23 @@ Resources:
               runCommand:
                 - !Sub |
                     set -eu
+                    umask 077
                     cd /opt/hearts
                     test -s .env
-                    cat >docker-compose.yml <<'COMPOSE'
-                    ${ComposeFile}
-                    COMPOSE
-                    cat >rollout.sh <<'SCRIPT'
+                    stage=$(mktemp -d "$PWD/.deploy.XXXXXXXX")
+                    trap 'rm -rf -- "$stage"' EXIT
+                    printf '%s' '{{ ComposeBase64 }}' | base64 -d > "$stage/docker-compose.yml"
+                    echo "{{ ComposeSha256 }}  $stage/docker-compose.yml" | sha256sum -c -
+                    cat > "$stage/rollout.sh" <<'SCRIPT'
                     ${RolloutScript}
                     SCRIPT
                     registry=${AWS::AccountId}.dkr.ecr.${AWS::Region}.${AWS::URLSuffix}
                     image="$registry/${Images}@{{ Digest }}"
-                    export DOCKER_CONFIG=$(mktemp -d)
-                    trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+                    export DOCKER_CONFIG="$stage/docker"
+                    mkdir "$DOCKER_CONFIG"
                     /snap/bin/aws ecr get-login-password --region ${AWS::Region} | docker login --username AWS --password-stdin "$registry"
                     docker pull "$image"
-                    RESTART_POLICY=unless-stopped bash rollout.sh "$image"
+                    RESTART_POLICY=unless-stopped bash "$stage/rollout.sh" "$image" "$stage/docker-compose.yml"
   GitHub:
     Type: AWS::IAM::OIDCProvider
     Condition: CreateProvider
