@@ -14,7 +14,7 @@
 
 ## 개발 시작
 
-기본 서버(`app.main:app`)에서는 `GET /health`로 상태를 확인합니다. 브라우저에서 Agent를 실행하려면 아래의 로컬 Playground를 사용하세요.
+기본 서버(`app.main:app`)에서는 `GET /health`로 상태를 확인합니다. 브라우저에서 Agent를 실행할 때는 아래의 로컬 또는 공용 개발 모드를 사용합니다.
 API 키나 데이터베이스 없이 서버를 실행할 수 있습니다.
 
 ```bash
@@ -47,8 +47,15 @@ uv run --locked --env-file .env uvicorn app.playground:app --host 127.0.0.1 --po
 ```
 
 각 질문은 독립 실행입니다. **새 대화**는 화면만 비웁니다. 실행 중에는 전송 버튼이 중지 버튼으로 바뀝니다.
-두 모드 모두 가상 일정을 사용합니다. 인증 없는 개발 도구이므로 로컬에서만 사용하세요.
-[실행 API와 보관 범위](docs/interfaces.md#로컬-실행-api)
+Mock과 Bedrock 모두 가상 일정을 사용합니다. 위 로컬 실행 명령은 인증이 없으므로 외부에 공개하지 마세요.
+
+### 공용 개발 서버
+
+기본 배포는 Playground를 끈 상태입니다. 팀 테스트용 EC2에서만 [공용 모드 설정](docs/development.md#공용-playground)을 적용합니다.
+팀원은 브라우저에서 `https://<서버의 공인 IPv4>`에 접속해 개인별 개발 계정으로 로그인합니다.
+AWS CLI와 개인 AWS 프로필은 필요하지 않습니다. 각자 시작한 실행만 조회하거나 중지할 수 있습니다.
+
+[실행 API와 보관 범위](docs/interfaces.md#playground-실행-api)
 
 ## Agent Loop 실행
 

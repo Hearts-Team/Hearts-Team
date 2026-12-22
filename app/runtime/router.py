@@ -35,7 +35,7 @@ class StartRun(BaseModel):
 
 def get_run(request: Request, run_id: UUID) -> Run:
     run = request.state.runs.get(run_id)
-    if run is None:
+    if run is None or run.task.scope != request.state.scope:
         raise HTTPException(404, "실행 기록이 없거나 만료되었습니다.")
     return run
 
@@ -51,7 +51,7 @@ async def start_run(body: StartRun, request: Request) -> RunView:
     if len(runs) >= MAX_RUNS:
         oldest = next(key for key, run in runs.items() if run.result is not None)
         del runs[oldest]
-    run = Run(body.message, body.mode)
+    run = Run(body.message, body.mode, request.state.scope)
     runs[run.id] = run
     return run.view()
 

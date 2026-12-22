@@ -1,4 +1,4 @@
-"""로컬 개발 서버의 실행 단위. 한 프로세스에서만 유지한다."""
+"""개발 서버의 실행 단위. 한 프로세스에서만 유지한다."""
 
 import asyncio
 from collections.abc import AsyncIterator
@@ -44,11 +44,11 @@ def build_model(mode: Mode):
 class Run:
     """실행을 먼저 시작하고 늦게 연결된 SSE 구독자에게도 처음부터 전달한다."""
 
-    def __init__(self, message: str, mode: Mode):
+    def __init__(self, message: str, mode: Mode, scope: Scope):
         self.id = uuid4()
         self.task = Task(
             task_id=uuid4(),
-            scope=Scope(user_id=uuid4(), assistant_id=uuid4()),
+            scope=scope,
             source="user",
             goal=message,
         )
@@ -102,7 +102,7 @@ class Run:
         except Exception:
             error = "Agent 실행에 실패했습니다."
             if self.mode == "bedrock" and not self.events:
-                error = "Bedrock을 시작할 수 없습니다. AWS 프로필과 로그인 상태를 확인하세요."
+                error = "Bedrock을 시작할 수 없습니다. 서버의 AWS 인증 설정을 확인하세요."
             self._finish(TaskStatus.FAILED, error)
 
     async def cancel(self) -> None:

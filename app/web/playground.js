@@ -159,10 +159,15 @@ function subscribe(run) {
   };
 }
 
+function bedrockHint() {
+  return config?.shared ? "공용 서버에 Bedrock 설정이 필요합니다. 서버 담당자에게 문의하세요."
+    : ".env에서 BEDROCK_PROJECT_ID와 모델 설정을 확인하고 서버를 다시 시작하세요.";
+}
+
 async function start(message) {
   if (!message || busy) return;
   if (mode.value === "bedrock" && !config?.bedrock_model) {
-    showHint("BEDROCK_PROJECT_ID와 모델 설정을 확인하고 .env를 불러와 서버를 다시 시작하세요.");
+    showHint(bedrockHint());
     return;
   }
   busy = true;
@@ -251,7 +256,7 @@ $("#settings").onclick = () => {
     append(panel, "p", content);
   };
   section("선택한 모델", mode.value === "mock" ? "Mock · 오프라인 가상 일정" :
-    config.bedrock_model || ".env에서 BEDROCK_PROJECT_ID를 설정하고 서버를 다시 시작하세요.");
+    config.bedrock_model || bedrockHint());
   section("시스템 프롬프트", config.system_prompt);
   section("조회 도구", config.tools.map(t => t.name + " · " + t.description).join("\n"));
   section("요청별 호출 한도", "모델 " + config.max_model_calls + "회 · 도구 " + config.max_tool_calls + "회");
@@ -275,7 +280,7 @@ document.addEventListener("keydown", event => {
 });
 try {
   config = await api("/config");
-  $("#connection").textContent = "로컬 서버 연결됨";
+  $("#connection").textContent = config.shared ? "공용 개발 서버 연결됨" : "로컬 서버 연결됨";
   $("#connection").classList.add("ready");
 } catch {
   $("#connection").textContent = "연결 실패";
