@@ -5,8 +5,8 @@ FastAPI 앱 한 개에서 다섯 모듈을 연결합니다. 진입점은 [app/ma
 
 | 담당 | 모듈 | 구현 범위 |
 | --- | --- | --- |
-| 안도현 | [interaction](../app/interaction/) | 대화와 의도 파악, 승인 및 목표 달성 판정 |
-| 윤진훈 | [integration](../app/integration/) | 외부 계정 연결, 변경 수집, 기기 조작과 실제 원본 재조회 |
+| 안도현 | [interaction](../app/interaction/) | 대화와 의도 파악, 업무 위임과 승인, [브라우저와 기기 조작 및 실행 환경 격리](../app/interaction/computer_use/) |
+| 윤진훈 | [integration](../app/integration/) | 외부 계정 연결, 변경 수집과 동기화, 원본 재조회와 [목표 달성 판정](../app/integration/verification.py) |
 | 조진근 | [memory](../app/memory/) | 기억과 선호 검색, 중복 실행과 동시 변경 방지 |
 | 유종건 | [proactivity](../app/proactivity/) | 개입 시점 판단, 알림, 여러 업무 사이의 우선순위와 워커 배정 |
 | 김현광 | [runtime](../app/runtime/) | 한 업무의 계획, 단계별 도구 호출, 중단과 복구 |
@@ -23,4 +23,5 @@ FastAPI 앱 한 개에서 다섯 모듈을 연결합니다. 진입점은 [app/ma
 
 면접 시간이 바뀌었다는 메일을 integration이 발견합니다. proactivity는 memory에서 선호를 읽고 회의 종료 후 제안을 띄웁니다.
 interaction에서 사용자가 변경안을 승인하면 runtime은 integration을 통해 일정을 변경합니다.
-응답을 잃으면 runtime이 실행 기록과 원본 재조회를 요청하고 interaction이 변경 결과를 확인합니다.
+응답을 잃으면 runtime이 실행 기록을 확인하고 integration에 결과 검증을 요청합니다.
+integration은 캘린더를 다시 조회해 실제 면접 시간이 사용자가 승인한 시간과 일치하는지 확인합니다.
