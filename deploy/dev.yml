@@ -149,7 +149,7 @@ Resources:
             Condition:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
-                token.actions.githubusercontent.com:sub: repo:benjohnbill@250684347/Hearts-Team@1505605642:ref:refs/heads/dev
+                token.actions.githubusercontent.com:sub: repo:Hearts-Team@372142691/Hearts-Team@1505605642:ref:refs/heads/dev
       Policies:
         - PolicyName: DeployDev
           PolicyDocument:
