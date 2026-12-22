@@ -168,13 +168,32 @@ proxy_set_header X-Hearts-Proxy-Key "<동일한 키>";
 브라우저는 기존 로그인을 유지합니다. [개발자 API 설정](developer-api.md)에 따라 전용 DB 연결과
 Nginx 경로를 구성하면 앱과 Postman은 `/api`에 키로 접근할 수 있습니다.
 
+### 기존 공용 서버에서 Bedrock 활성화
+
+서울 리전의 팀 프로젝트 ID를 로컬 `.env`에 `BEDROCK_PROJECT_ID=proj_...` 형식으로 저장합니다.
+저장소 루트에서 아래 명령을 실행하면 기존 스택 파라미터를 유지하고 변경 세트만 생성합니다.
+
+```bash
+(
+  set -eu
+  project_id=$(sed -nE 's/^BEDROCK_PROJECT_ID=(proj_[A-Za-z0-9_-]+)$/\1/p' .env)
+  test -n "$project_id" || { echo 'Check BEDROCK_PROJECT_ID in .env' >&2; exit 1; }
+  aws cloudformation deploy --profile hearts --region ap-northeast-2 --stack-name hearts-dev \
+    --template-file deploy/dev.yml --capabilities CAPABILITY_IAM --no-execute-changeset \
+    --parameter-overrides BedrockProjectId="$project_id"
+)
+```
+
+- `HostRole`에 지정한 프로젝트와 [Ergo 글로벌 추론 프로필](https://docs.aws.amazon.com/bedrock/latest/userguide/global-cross-region-inference.html)용 `bedrock:InvokeModel` 권한이 추가됩니다. 글로벌 추론은 해외에서 처리될 수 있습니다.
+- `DevHost`는 IMDSv2를 유지하고 [컨테이너용 응답 홉 제한](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html)을 2로 조정합니다. 같은 EC2에서 메타데이터에 접근할 수 있는 다른 컨테이너도 호스트 역할을 사용할 수 있습니다.
+- 실행 전에 변경 세트에서 `DevHost`의 변경이 `MetadataOptions`에 한정되는지 확인합니다. AMI 변경이나 인스턴스 교체가 보이면 실행을 보류합니다.
+- `UPDATE_COMPLETE` 이후 EC2의 `/opt/hearts/.env`에 같은 `BEDROCK_PROJECT_ID`를 지정하고 최신 `dev`를 다시 배포합니다. CloudFormation은 서버의 환경 파일을 수정하지 않습니다. 개인 AWS 키나 프로필은 전달하지 않습니다.
+- `BedrockProjectId`를 빈 값으로 지정하면 이 템플릿의 Bedrock 권한이 제거되고 홉 제한이 1로 복원됩니다. 새 스택의 기본값도 빈 값입니다.
+
 ### 운영 범위
 
 - 서버 모드 기본값은 `off`입니다. `shared`에서 IP나 키 형식이 잘못되면 기동을 중단합니다.
   끌 때는 `PLAYGROUND_MODE=off`로 변경하고 API 컨테이너를 재생성합니다.
-- Playground의 기본 선택은 Bedrock입니다. 처음에 `BEDROCK_PROJECT_ID`를 비워 두었다면 화면에서 Mock을 선택해 확인합니다. 실제 모델을 쓰려면 EC2 역할에 선택한 모델의 호출 권한을 부여하고
-  컨테이너가 역할을 사용할 수 있는지 확인한 뒤 서버에 프로젝트 ID를 설정합니다. 개인 AWS 키와 프로필은 전달하지 않습니다.
-  [현재 인프라 템플릿](../deploy/dev.yml)의 IMDSv2 응답 홉 제한은 1입니다.
-  [AWS의 컨테이너 환경 안내](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html)를 참고해 별도로 검토합니다.
+- Playground의 기본 선택은 Bedrock입니다. `BEDROCK_PROJECT_ID`를 비워 두었다면 화면에서 Mock을 선택해 확인합니다.
 - 프로세스가 사용자별 Scope와 실행 이력을 메모리에 보관합니다. 워커 1개로 실행하세요. 재시작하면 이력이 사라집니다.
   팀원이 같은 계정을 공유하면 실행 권한도 공유됩니다. 서버 전체 동시 실행 한도는 4개이며 비용 상한은 없습니다.

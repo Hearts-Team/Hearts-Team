@@ -13,8 +13,14 @@ Parameters:
     Default: ''
   RolloutScript:
     Type: String
+  BedrockProjectId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^(proj_[A-Za-z0-9_-]+)?$'
+    Description: Bedrock project ID for the shared API. Leave empty to disable Bedrock access.
 Conditions:
   CreateProvider: !Equals [!Ref ExistingOidcProviderArn, '']
+  EnableBedrock: !Not [!Equals [!Ref BedrockProjectId, '']]
 Resources:
   Images:
     Type: AWS::ECR::Repository
@@ -46,6 +52,27 @@ Resources:
               - Effect: Allow
                 Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability]
                 Resource: !GetAtt Images.Arn
+        - !If
+          - EnableBedrock
+          - PolicyName: InvokePlaygroundErgo
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action: bedrock:InvokeModel
+                  Resource:
+                    - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:project/${BedrockProjectId}
+                    - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.amazon.ergo-1.0
+                # Global inference checks both the source Region and the global model ARN.
+                - Effect: Allow
+                  Action: bedrock:InvokeModel
+                  Resource:
+                    - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/amazon.ergo-1.0
+                    - !Sub arn:${AWS::Partition}:bedrock:::foundation-model/amazon.ergo-1.0
+                  Condition:
+                    StringEquals:
+                      bedrock:InferenceProfileArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.amazon.ergo-1.0
+          - !Ref AWS::NoValue
   HostProfile:
     Type: AWS::IAM::InstanceProfile
     Properties:
@@ -66,7 +93,7 @@ Resources:
         - {Key: Name, Value: hearts-dev}
       MetadataOptions:
         HttpTokens: required
-        HttpPutResponseHopLimit: 1
+        HttpPutResponseHopLimit: !If [EnableBedrock, 2, 1]
       NetworkInterfaces:
         - DeviceIndex: '0'
           AssociatePublicIpAddress: true
