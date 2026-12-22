@@ -126,25 +126,25 @@ aws ssm start-session --region ap-northeast-2 --target "$DEV_INSTANCE_ID" \
 ## 공용 Playground
 
 현재 구성은 EC2 한 대에서 HTTPS를 처리하는 Nginx와 Docker API 한 프로세스를 사용합니다.
-팀원은 `https://<공인 IPv4>`에서 팀용 계정으로 로그인합니다. 로컬용 `app.playground:app`은 그대로 유지합니다.
+팀원은 `https://<공인 IPv4>`에서 개인 API 키로 로그인합니다. 로컬용 `app.playground:app`은 그대로 유지합니다.
 
 ```text
-팀원 브라우저 → HTTPS 443 → Nginx 사용자 인증 → 127.0.0.1:8000 → app.main:app
+팀원 브라우저 → HTTPS 443 → Nginx → 127.0.0.1:8000 → FastAPI 키 검증 및 세션 발급
 ```
 
 ### 서버 설정
 
 1. [Nginx 예시](../deploy/playground.nginx.conf.example)의 문서용 IP와 인증서 경로를 교체합니다.
    서버 IP 인증서와 자동 갱신을 준비합니다. [개발 스택](../deploy/dev.yml)의 `PublicHttpsIngress`는
-   모든 IPv4 주소에서 TCP 443 접속을 허용합니다. 적용 전에 Playground의 Basic 인증과
+   모든 IPv4 주소에서 TCP 443 접속을 허용합니다. 적용 전에 관리자 경로의 Basic 인증과
    API 키 검증을 확인하세요. `/health`는 인증 없이 조회할 수 있습니다.
    SSH, HTTP, API 8000과 DB 포트는 외부에 열지 않습니다. 호스트의 API 포트를 바꾸면 `proxy_pass`도 맞춥니다.
 2. [Nginx Basic 인증](https://nginx.org/en/docs/http/ngx_http_auth_basic_module.html) 파일 `/etc/nginx/hearts.htpasswd`에
-   팀원별로 다른 계정을 등록합니다. 이름은 영문, 숫자, 점, 밑줄, @, +, - 조합으로 최대 128자입니다.
-   예를 들어 첫 계정은 `htpasswd -cB /etc/nginx/hearts.htpasswd dev1`로 만들고 이후 계정은 `-c`를 빼고 추가합니다.
+   관리자 계정을 등록합니다. 일반 팀원에게는 Basic 계정이 필요하지 않습니다. 이름은 영문, 숫자, 점, 밑줄, @, +, - 조합으로 최대 128자입니다.
+   파일이 없을 때만 `htpasswd -cB /etc/nginx/hearts.htpasswd dev1`로 만듭니다. 기존 관리자는 그대로 사용할 수 있습니다.
    비밀번호 파일은 Nginx만 읽을 수 있도록 제한합니다. AWS 계정 비밀번호를 사용하지 마세요.
 3. 서버에서 `openssl rand -hex 32`로 프록시 키를 한 번 생성합니다. 아래 두 파일의 키 자리에 같은 값을 넣습니다.
-   기존 `/opt/hearts/.env`의 DB 설정은 보존하고 두 파일 모두 root만 읽을 수 있게 관리합니다.
+   개인 키 로그인에는 [키 DB 설정](developer-api.md#서버에-처음-적용할-때)이 필요합니다. 기존 `/opt/hearts/.env`의 DB 설정은 보존하고 두 파일 모두 root만 읽을 수 있게 관리합니다.
    실제 키를 저장소, 브라우저, 공유 문서에 넣지 않습니다.
 
 ```dotenv
@@ -159,7 +159,7 @@ PLAYGROUND_PROXY_KEY=<생성한 소문자 64자리 hex 값>
 proxy_set_header X-Hearts-Proxy-Key "<동일한 키>";
 ```
 
-4. `nginx -t`로 설정을 검사합니다. 인증 후 프록시가 사용자, HTTPS 여부와 키를 덮어쓰며 브라우저 비밀번호는 앱에 전달하지 않습니다.
+4. `nginx -t`로 설정을 검사합니다. 프록시는 관리자 경로에서만 Basic 사용자 이름을 전달합니다. 팀원 경로에서는 사용자 헤더를 제거하고 세션 쿠키를 전달합니다.
    앱은 지정한 Host와 프록시 정보, POST의 Origin을 검사합니다. SSE는 프록시 버퍼링을 끕니다.
 5. [기존 서버 전환](#기존-서버-전환)을 마친 뒤 `dev`를 배포하고 Nginx 설정을 적용합니다.
    서버의 `.env`만 바꿨을 때도 Actions에서 최신 `dev`를 다시 배포해 변경한 환경 변수를 적용합니다.
@@ -167,8 +167,10 @@ proxy_set_header X-Hearts-Proxy-Key "<동일한 키>";
 
 ### 개발자별 API 키
 
-브라우저는 기존 로그인을 유지합니다. [개발자 API 설정](developer-api.md)에 따라 전용 DB 연결과
-Nginx 경로를 구성하면 앱과 Postman은 `/api`에 키로 접근할 수 있습니다.
+[개발자 API 설정](developer-api.md)에 따라 키를 등록합니다. 기존 키를 그대로 사용하며 DB 변경은 필요 없습니다.
+이미 운영 중인 서버에서는 새 API를 먼저 배포하고 [Nginx 예시](../deploy/playground.nginx.conf.example)를 반영하세요.
+Nginx는 CI/CD 배포 대상에서 제외되어 있습니다. 기존 설정으로는 브라우저에 Basic 로그인 창이 계속 표시됩니다.
+앱과 Postman은 기존대로 `/api`에 키를 전달합니다.
 
 ### 기존 공용 서버에서 Bedrock 활성화
 
@@ -197,5 +199,5 @@ Nginx 경로를 구성하면 앱과 Postman은 `/api`에 키로 접근할 수 �
 - 서버 모드 기본값은 `off`입니다. `shared`에서 IP나 키 형식이 잘못되면 기동을 중단합니다.
   끌 때는 `PLAYGROUND_MODE=off`로 변경하고 API 컨테이너를 재생성합니다.
 - Playground의 기본 선택은 Bedrock입니다. `BEDROCK_PROJECT_ID`를 비워 두었다면 화면에서 Mock을 선택해 확인합니다.
-- 프로세스가 사용자별 Scope와 실행 이력을 메모리에 보관합니다. 워커 1개로 실행하세요. 재시작하면 이력이 사라집니다.
+- 프로세스가 사용자별 Scope와 실행 이력을 메모리에 보관합니다. 워커 1개로 실행하세요. 재시작하면 이력과 웹 세션이 사라집니다.
   팀원이 같은 계정을 공유하면 실행 권한도 공유됩니다. 서버 전체 동시 실행 한도는 4개이며 비용 상한은 없습니다.

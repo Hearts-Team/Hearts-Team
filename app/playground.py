@@ -10,7 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
@@ -19,10 +19,14 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from app.contracts import Scope
 from app.core.config import MAX_MODEL_CALLS, MAX_TOOL_CALLS, BedrockConfig, BedrockConfigError
 from app.core.database import key_database
-from app.core.developer_keys import authenticate, install_key_management
+from app.core.developer_keys import authenticate, install_key_management, session_owner
+from app.core.playground_sessions import PlaygroundSessions
 from app.runtime.demo import get_schedule
 from app.runtime.graph import SYSTEM_PROMPT
 from app.runtime.router import lifespan, router
+
+WEB = Path(__file__).with_name("web")
+PUBLIC_ASSETS = {"/style.css", "/heart.svg", "/mascot.svg", "/login.js", "/playground.js"}
 
 
 def shared_access() -> Callable[[Request, bool], bool]:
@@ -41,7 +45,7 @@ def shared_access() -> Callable[[Request, bool], bool]:
             return False
         if not secrets.compare_digest(headers.get("x-hearts-proxy-key", "").encode(), key.encode()):
             return False
-        # Basic 인증은 브라우저가 자동으로 보내므로 상태 변경 요청에는 Origin도 필요하다.
+        # Basic 인증과 세션 쿠키는 브라우저가 자동으로 보내므로 상태 변경 요청에는 Origin도 필요하다.
         origins = headers.getlist("origin")
         if origins or (not api and request.method not in {"GET", "HEAD"}):
             return origins == [f"https://{host}"]
@@ -73,37 +77,69 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
     if not shared:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
 
-    # 인증된 팀원별 Scope는 실행 기록과 마찬가지로 프로세스 수명 동안 유지한다.
-    scopes: dict[tuple[bool, str], Scope] = {}
+    sessions = PlaygroundSessions()
+    scopes: dict[tuple[str, str], Scope] = {}
+
+    async def shared_request(request: Request, call_next):
+        path = request.url.path
+        api = path.startswith("/api/")
+        if not trusted(request, api):
+            return JSONResponse({"detail": "인증 프록시를 확인하세요."}, status_code=403)
+        if path in PUBLIC_ASSETS and request.method in {"GET", "HEAD"}:
+            return await call_next(request)
+
+        if path == "/logout" and request.method == "POST":
+            return sessions.logout(request)
+        if api or (path == "/login" and request.method == "POST"):
+            if engine is None:
+                return JSONResponse({"detail": "키 인증이 설정되지 않았습니다."}, status_code=404)
+            key = await run_in_threadpool(
+                authenticate, engine, request.headers.getlist("x-api-key")
+            )
+            if key is None:
+                return JSONResponse(
+                    {"detail": "유효한 API 키가 필요합니다."},
+                    status_code=401,
+                    headers={"WWW-Authenticate": "ApiKey"},
+                )
+            if not api:
+                return sessions.login(request, key.id)
+            identity = ("api", key.owner)
+        elif user := request.headers.get("x-hearts-user"):
+            # Nginx는 Basic 인증을 거친 경로에만 이 헤더를 설정한다.
+            if not re.fullmatch(r"[a-zA-Z0-9._@+-]{1,128}", user):
+                return JSONResponse({"detail": "팀원 인증이 필요합니다."}, status_code=403)
+            identity = ("basic", user)
+        else:
+            if path.startswith("/developer/keys") or engine is None:
+                return JSONResponse({"detail": "팀원 인증이 필요합니다."}, status_code=403)
+            key_id = sessions.key_id(request)
+            owner = await run_in_threadpool(session_owner, engine, key_id) if key_id else None
+            if owner is None:
+                if path in {"/", "/index.html"} and request.method in {"GET", "HEAD"}:
+                    return FileResponse(WEB / "login.html")
+                return JSONResponse({"detail": "다시 로그인해 주세요."}, status_code=401)
+            identity = ("session", owner)
+        return await authenticated(request, call_next, identity)
+
+    async def authenticated(request: Request, call_next, identity: tuple[str, str]):
+        # 키 소유자와 Basic 관리자의 이름이 같아도 권한과 실행 기록은 분리한다.
+        if identity not in scopes:
+            scopes[identity] = Scope(user_id=uuid4(), assistant_id=uuid4())
+        request.state.can_manage_keys = bool(admin) and identity == ("basic", admin)
+        request.state.web_session = identity[0] == "session"
+        request.state.scope = scopes[identity]
+        return await call_next(request)
 
     @app.middleware("http")
     async def check_access(request: Request, call_next):
         if shared and request.scope["path"] == "/health" and request.method == "GET":
             return await call_next(request)
-
-        api = request.scope["path"].startswith("/api/")
         if trusted is not None:
-            if not trusted(request, api):
-                return JSONResponse({"detail": "인증 프록시를 확인하세요."}, status_code=403)
-            if api:
-                if engine is None:
-                    return JSONResponse({"detail": "Not Found"}, status_code=404)
-                try:
-                    user = await run_in_threadpool(
-                        authenticate, engine, request.headers.getlist("x-api-key")
-                    )
-                except SQLAlchemyError:
-                    return unavailable()
-                if user is None:
-                    return JSONResponse(
-                        {"detail": "유효한 API 키가 필요합니다."},
-                        status_code=401,
-                        headers={"Cache-Control": "no-store", "WWW-Authenticate": "ApiKey"},
-                    )
-            else:
-                user = request.headers.get("x-hearts-user", "")
-                if not re.fullmatch(r"[a-zA-Z0-9._@+-]{1,128}", user):
-                    return JSONResponse({"detail": "팀원 인증이 필요합니다."}, status_code=403)
+            try:
+                response = await shared_request(request, call_next)
+            except SQLAlchemyError:
+                return unavailable()
         else:
             if not request.client or request.client.host not in {"127.0.0.1", "::1"}:
                 return JSONResponse({"detail": "로컬 접속만 허용합니다."}, status_code=403)
@@ -112,15 +148,7 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
                 return JSONResponse(
                     {"detail": "같은 출처에서만 요청할 수 있습니다."}, status_code=403
                 )
-            user = "local"
-
-        # 키 교체 후에도 같은 개발자의 API 기록은 유지하고 웹 기록과는 분리한다.
-        identity = (api, user)
-        if identity not in scopes:
-            scopes[identity] = Scope(user_id=uuid4(), assistant_id=uuid4())
-        request.state.can_manage_keys = bool(admin) and not api and user == admin
-        request.state.scope = scopes[identity]
-        response = await call_next(request)
+            response = await authenticated(request, call_next, ("local", "local"))
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Frame-Options"] = "DENY"
         return response
@@ -135,6 +163,7 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
             model_id = None
         return {
             "shared": shared,
+            "web_session": request.state.web_session,
             "developer_keys": request.state.can_manage_keys,
             "bedrock_model": model_id,
             "system_prompt": SYSTEM_PROMPT,
@@ -160,7 +189,7 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
     if engine is not None:
         routes.include_router(endpoints, prefix="/api")
     app.include_router(routes)
-    app.mount("/", StaticFiles(directory=Path(__file__).with_name("web"), html=True), name="web")
+    app.mount("/", StaticFiles(directory=WEB, html=True), name="web")
 
 
 app = FastAPI(title="Hearts Agent Playground")

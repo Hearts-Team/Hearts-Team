@@ -10,6 +10,7 @@ from alembic.config import Config
 from fastapi.testclient import TestClient
 
 from app.core.developer_keys import digest, keys
+from app.core.playground_sessions import COOKIE, SESSION_SECONDS
 from app.main import create_app
 from deploy.issue_keys import prepare
 
@@ -40,7 +41,7 @@ def engine(monkeypatch, tmp_path):
 
 @pytest.fixture
 def client(proxy, engine):
-    with TestClient(create_app(), base_url=f"http://{HOST}", headers=proxy) as client:
+    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as client:
         yield client
 
 
@@ -194,3 +195,86 @@ def test_batch_keys_outside_git_and_separate_from_web(tmp_path, monkeypatch, pro
         )
         assert run.status_code == 202
         assert client.get("/api/runs/" + run.json()["run_id"], headers=second).status_code == 404
+
+
+def test_playground_key_login_and_logout(client):
+    key = issue(client)["api_key"]
+    auth = {"X-API-Key": key}
+    origin = {"Origin": f"https://{HOST}"}
+    assert 'id="apiKey"' in client.get("/").text
+    assert client.get("/login.js").status_code == 200
+    assert client.get("/config", headers=auth).status_code == 401
+    assert client.post("/login", headers=auth).status_code == 403
+    assert (
+        client.post("/login", headers=auth | {"Origin": "https://example.org"}).status_code == 403
+    )
+    assert client.post("/login", headers=origin | {"X-API-Key": "wrong"}).status_code == 401
+    assert (
+        client.post("/login", headers=origin | auth | {"X-Hearts-Proxy-Key": ""}).status_code == 403
+    )
+
+    login = client.post("/login", headers=origin | auth)
+    assert login.status_code == 204 and login.headers["cache-control"] == "no-store"
+    cookie = login.headers["set-cookie"]
+    assert all(
+        flag in cookie for flag in [COOKIE, "Secure", "HttpOnly", "SameSite=strict", "Path=/"]
+    )
+    assert key not in cookie and digest(key) not in cookie
+    assert 'id="question"' in client.get("/").text
+    config = client.get("/config").json()
+    assert config["web_session"] and not config["developer_keys"]
+    assert client.get(MANAGE).status_code == 403
+    assert client.get("/api/config").status_code == 401
+    assert client.post("/logout").status_code == 403
+    stolen = client.cookies[COOKIE]
+    assert client.post("/logout", headers=origin).status_code == 204
+    assert COOKIE not in client.cookies
+    assert client.get("/config", headers={"Cookie": f"{COOKIE}={stolen}"}).status_code == 401
+    assert client.get("/api/config", headers=auth).status_code == 200
+
+
+def test_web_session_run_isolation_and_revocation(client, engine):
+    first = issue(client)
+    other = issue(client, "dev2")
+    origin = {"Origin": f"https://{HOST}"}
+
+    def login(item):
+        headers = origin | {"X-API-Key": item["api_key"]}
+        assert client.post("/login", headers=headers).status_code == 204
+
+    login(first)
+    body = {"message": "월요일 일정", "mode": "mock"}
+    assert client.post("/runs", json=body).status_code == 403
+    run = client.post("/runs", json=body, headers=origin)
+    assert run.status_code == 202
+    path = "/runs/" + run.json()["run_id"]
+    assert "task_completed" in client.get(path + "/events").text
+    assert client.get(path, headers=web()).status_code == 404
+    assert client.get("/api" + path, headers={"X-API-Key": first["api_key"]}).status_code == 404
+    login(other)
+    assert client.get(path + "/events").status_code == 404
+    assert client.post(path + "/cancel", headers=origin).status_code == 404
+    with engine.begin() as conn:
+        conn.execute(
+            keys.update()
+            .where(keys.c.owner == "dev2")
+            .values(expires_at=datetime.now(UTC) - timedelta(days=1))
+        )
+    assert client.get("/config").status_code == 401
+    login(first)
+    issue(client)
+    assert client.delete(MANAGE + "/" + first["id"], headers=web()).status_code == 204
+    assert client.get(path + "/events").status_code == 401
+    assert 'id="apiKey"' in client.get("/").text
+
+
+def test_session_timeout_does_not_revoke_key(client, monkeypatch):
+    header = {"X-API-Key": issue(client)["api_key"]}
+    now = 0
+    monkeypatch.setattr("app.core.playground_sessions.monotonic", lambda: now)
+    assert client.post("/login", headers=header | {"Origin": f"https://{HOST}"}).status_code == 204
+    now = SESSION_SECONDS - 1
+    assert client.get("/config").status_code == 200
+    now += 1
+    assert client.get("/config").status_code == 401
+    assert client.get("/api/config", headers=header).status_code == 200

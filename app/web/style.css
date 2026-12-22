@@ -157,3 +157,19 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#eef1f6; border-r
 .keys-secret:not(:empty) { padding:14px; margin-bottom:16px; border-radius:12px; background:#fff3f5; font-size:14px }
 .keys-secret code { display:block; overflow-wrap:anywhere; user-select:all; margin:10px 0 }
 .keys-secret button { display:inline-flex; margin:4px 8px 0 0 }
+
+.login main { display:block; overflow:auto; background:var(--panel) }
+.login section { margin:auto; min-height:100%; width:min(400px,100% - 40px); padding:36px 0; justify-content:center; text-align:center }
+.login h2 { justify-content:center; font-size:28px; letter-spacing:-.05em; margin-bottom:6px }
+.login form { display:grid; text-align:left; gap:10px; padding:24px; margin:26px 0 18px; background:white }
+.login label { font-size:14px; font-weight:600 }
+.login input { min-width:0; width:100%; font:inherit; font-size:16px; padding:12px; border:1px solid #cdd2dd; border-radius:10px }
+.login input:focus { outline:2px solid #ffbec7; border-color:var(--accent) }
+.login form button { background:#cf3048; color:white; height:46px; font-size:16px; font-weight:600; margin-top:6px }
+.login form button:hover:not(:disabled) { background:#b8243c }
+#loginError { color:#b42336; font-size:14px }
+#loginError:empty { display:none }
+@media (max-width:480px) {
+  header:has(#logout:not([hidden])) h1 { display:none }
+  #logout { padding:0 9px }
+}
