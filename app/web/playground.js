@@ -34,8 +34,7 @@ async function api(path, options) {
 
 function showHint(error = "") {
   hint.className = error ? "error" : "";
-  hint.textContent = error || (mode.value === "mock" ? defaultHint
-    : "질문과 가상 일정이 AWS로 전송되며 추론 요금이 발생합니다.");
+  hint.textContent = error || (mode.value === "mock" ? defaultHint : bedrockHint());
 }
 
 function updateControls() {
@@ -160,6 +159,8 @@ function subscribe(run) {
 }
 
 function bedrockHint() {
+  if (!config) return "서버 설정을 불러올 수 없습니다. 연결을 확인하고 새로고침하세요.";
+  if (config.bedrock_model) return "질문과 가상 일정이 AWS로 전송되며 추론 요금이 발생합니다.";
   return config?.shared ? "공용 서버에 Bedrock 설정이 필요합니다. 서버 담당자에게 문의하세요."
     : ".env에서 BEDROCK_PROJECT_ID와 모델 설정을 확인하고 서버를 다시 시작하세요.";
 }
@@ -286,4 +287,5 @@ try {
   $("#connection").textContent = "연결 실패";
   $("#connection").classList.add("failed");
 }
+showHint();
 updateControls();

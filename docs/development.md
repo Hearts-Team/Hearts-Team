@@ -136,7 +136,7 @@ proxy_set_header X-Hearts-Proxy-Key "<동일한 키>";
 
 - 서버 모드 기본값은 `off`입니다. `shared`에서 IP나 키 형식이 잘못되면 기동을 중단합니다.
   끌 때는 `PLAYGROUND_MODE=off`로 변경하고 API 컨테이너를 재생성합니다.
-- 처음에는 `BEDROCK_PROJECT_ID`를 비워 Mock으로 확인합니다. 실제 모델을 쓰려면 EC2 역할에 선택한 모델의 호출 권한을 부여하고
+- Playground의 기본 선택은 Bedrock입니다. 처음에 `BEDROCK_PROJECT_ID`를 비워 두었다면 화면에서 Mock을 선택해 확인합니다. 실제 모델을 쓰려면 EC2 역할에 선택한 모델의 호출 권한을 부여하고
   컨테이너가 역할을 사용할 수 있는지 확인한 뒤 서버에 프로젝트 ID를 설정합니다. 개인 AWS 키와 프로필은 전달하지 않습니다.
   [현재 인프라 템플릿](../deploy/dev.yml)의 IMDSv2 응답 홉 제한은 1입니다.
   [AWS의 컨테이너 환경 안내](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html)를 참고해 별도로 검토합니다.
