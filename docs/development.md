@@ -91,3 +91,54 @@ aws ssm start-session --region ap-northeast-2 --target "$DEV_INSTANCE_ID" \
   --document-name AWS-StartPortForwardingSession \
   --parameters 'portNumber=8000,localPortNumber=18000'
 ```
+
+## 공용 Playground
+
+현재 구성은 EC2 한 대에서 HTTPS를 처리하는 Nginx와 Docker API 한 프로세스를 사용합니다.
+팀원은 `https://<공인 IPv4>`에서 팀용 계정으로 로그인합니다. 로컬용 `app.playground:app`은 그대로 유지합니다.
+
+```text
+팀원 브라우저 → HTTPS 443 → Nginx 사용자 인증 → 127.0.0.1:8000 → app.main:app
+```
+
+### 서버 설정
+
+1. [Nginx 예시](../deploy/playground.nginx.conf.example)의 문서용 IP와 인증서 경로를 교체합니다.
+   서버 IP 인증서와 자동 갱신을 준비하고 방화벽에서 팀의 접속 범위에 HTTPS를 허용합니다.
+   API 8000과 DB 5432는 외부에 열지 않습니다. 호스트의 API 포트를 바꾸면 `proxy_pass`도 맞춥니다.
+2. [Nginx Basic 인증](https://nginx.org/en/docs/http/ngx_http_auth_basic_module.html) 파일 `/etc/nginx/hearts.htpasswd`에
+   팀원별로 다른 계정을 등록합니다. 이름은 영문, 숫자, 점, 밑줄, @, +, - 조합으로 최대 128자입니다.
+   예를 들어 첫 계정은 `htpasswd -cB /etc/nginx/hearts.htpasswd dev1`로 만들고 이후 계정은 `-c`를 빼고 추가합니다.
+   비밀번호 파일은 Nginx만 읽을 수 있도록 제한합니다. AWS 계정 비밀번호를 사용하지 마세요.
+3. 서버에서 `openssl rand -hex 32`로 프록시 키를 한 번 생성합니다. 아래 두 파일의 키 자리에 같은 값을 넣습니다.
+   기존 `/opt/hearts/.env`의 DB 설정은 보존하고 두 파일 모두 root만 읽을 수 있게 관리합니다.
+   실제 키를 저장소, 브라우저, 공유 문서에 넣지 않습니다.
+
+```dotenv
+# /opt/hearts/.env
+PLAYGROUND_MODE=shared
+PLAYGROUND_HOST=192.0.2.10
+PLAYGROUND_PROXY_KEY=<생성한 소문자 64자리 hex 값>
+```
+
+```nginx
+# /etc/nginx/hearts-proxy-key.conf
+proxy_set_header X-Hearts-Proxy-Key "<동일한 키>";
+```
+
+4. `nginx -t`로 설정을 검사합니다. 인증 후 프록시가 사용자, HTTPS 여부와 키를 덮어쓰며 브라우저 비밀번호는 앱에 전달하지 않습니다.
+   앱은 지정한 Host와 프록시 정보, POST의 Origin을 검사합니다. SSE는 프록시 버퍼링을 끕니다.
+5. [개발 서버 배포](#개발-서버-배포) 절차대로 변경한 Compose 파일을 CloudFormation의 SSM 문서에 반영합니다.
+   이미지 배포만으로는 서버의 Compose 파일이 갱신되지 않습니다. 새 이미지와 설정이 모두 준비되면 API를 재생성하고 Nginx 설정을 적용합니다.
+   `GET /health`는 기존 Docker 상태 검사를 위해 앱 내부에서 인증을 생략합니다. 프록시를 통과하지 않은 Playground 요청은 403입니다.
+
+### 운영 범위
+
+- 서버 모드 기본값은 `off`입니다. `shared`에서 IP나 키 형식이 잘못되면 기동을 중단합니다.
+  끌 때는 `PLAYGROUND_MODE=off`로 변경하고 API 컨테이너를 재생성합니다.
+- Playground의 기본 선택은 Bedrock입니다. 처음에 `BEDROCK_PROJECT_ID`를 비워 두었다면 화면에서 Mock을 선택해 확인합니다. 실제 모델을 쓰려면 EC2 역할에 선택한 모델의 호출 권한을 부여하고
+  컨테이너가 역할을 사용할 수 있는지 확인한 뒤 서버에 프로젝트 ID를 설정합니다. 개인 AWS 키와 프로필은 전달하지 않습니다.
+  [현재 인프라 템플릿](../deploy/dev.yml)의 IMDSv2 응답 홉 제한은 1입니다.
+  [AWS의 컨테이너 환경 안내](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html)를 참고해 별도로 검토합니다.
+- 프로세스가 사용자별 Scope와 실행 이력을 메모리에 보관합니다. 워커 1개로 실행하세요. 재시작하면 이력이 사라집니다.
+  팀원이 같은 계정을 공유하면 실행 권한도 공유됩니다. 서버 전체 동시 실행 한도는 4개이며 비용 상한은 없습니다.

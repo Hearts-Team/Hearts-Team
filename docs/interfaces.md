@@ -1,13 +1,14 @@
 # 공통 데이터 모델
 
 Python 모듈에서 `from app.contracts import Task, Scope` 형태로 가져옵니다.
-이 단계에서는 Pydantic 모델로 데이터 형식만 검증합니다. 호출 인터페이스는 다음 단계에서 정의합니다.
+Pydantic 모델로 데이터 형식을 검증합니다.
 
 | 파일 | 모델 | 주요 필드 | 연동 대상 |
 | --- | --- | --- | --- |
 | [task.py](../app/contracts/task.py) | Scope | user_id, assistant_id, account_id(선택) | 전체 |
 | [task.py](../app/contracts/task.py) | Task | task_id, scope, source, goal, constraints | interaction, proactivity → runtime |
 | [event.py](../app/contracts/event.py) | Event | event_id, scope, source, event_type, resource_id, revision, occurred_at, payload | integration → memory, proactivity |
+| [agent_event.py](../app/contracts/agent_event.py) | AgentEvent | task_id, run_id, sequence, event_type, occurred_at | runtime → 실행 관찰자 |
 | [action.py](../app/contracts/action.py) | Action | operation_id, task_id, scope, tool_name, arguments, expected_revision(선택) | runtime → interaction, memory, integration |
 | [context.py](../app/contracts/context.py) | Context, Memory | scope, memories, preferences, recent_messages | memory → interaction, proactivity, runtime |
 | [approval.py](../app/contracts/approval.py) | Approval | approval_id, action, status, expires_at | interaction ↔ runtime |
@@ -55,3 +56,46 @@ assert Task.model_validate_json(task.model_dump_json()) == task
 - ToolResult.outcome은 `succeeded`, `failed`, `unknown`입니다. 응답이 유실되면 `unknown`으로 기록하고 업무 상태를 `verification_pending`으로 표현합니다. integration이 원본을 재조회해 결과를 검증하고 runtime이 재실행 여부를 결정합니다.
 
 [핵심 예제와 검증 테스트](../tests/test_contracts.py)
+
+## Agent 실행 이벤트
+
+`Event`는 외부 서비스의 변경을 전달합니다. `AgentEvent`는 한 번의 `AgentRuntime.run`이 진행되는 동안 호출자가 받는 읽기 전용 기록입니다.
+
+```python
+from app.contracts import AgentEvent
+
+events: list[AgentEvent] = []
+result = await runtime.run(task, on_event=events.append)
+```
+
+- 같은 `task_id`로 다시 실행해도 매번 새 `run_id`가 생깁니다. 실행 안에서 `sequence`는 1부터 증가하며 `occurred_at`은 UTC입니다.
+- 업무(`task`), 모델(`model`), 도구(`tool`)마다 `_started` 이후 `_completed`, `_failed`, `_cancelled` 중 하나가 옵니다. 종료 이벤트의 `duration_ms`는 해당 시작부터 잰 경과 시간입니다.
+- 모델과 도구는 각자 1부터 시작하는 `call_index`로 시작과 종료를 연결합니다. 같은 도구가 병렬로 호출되면 종료 순서가 바뀔 수 있습니다. 실행 전에 거부된 도구에는 이벤트가 없습니다.
+- `model_completed`는 응답을 받은 시점입니다. 응답 검증이나 호출 한도 검사에서 실패하면 이어서 `task_failed`와 실패 사유가 전달됩니다.
+- 업무 종료 이벤트는 `model_calls`, `tool_calls`를 담습니다. `input_tokens`와 `output_tokens`는 모델 응답별로 기록하고 모든 호출의 사용량을 알 때만 합계를 제공합니다.
+- 질문, 제약, 답변, 도구 인자와 결과, 외부 예외 본문은 기록하지 않습니다. 도구 이름은 등록된 이름만 사용합니다.
+
+`on_event`는 실행과 같은 이벤트 루프에서 호출하는 선택적 동기 함수입니다. 느린 처리는 큐로 넘기세요.
+콜백 예외가 발생하면 해당 실행의 구독만 중단합니다. 런타임에서 기록을 따로 저장하지 않으며 반환값은 기존과 같은 `TaskResult`입니다.
+
+## Playground 실행 API
+
+`uv run --locked uvicorn app.playground:app --host 127.0.0.1 --port 8010 --no-proxy-headers`로 실행합니다.
+위 로컬 진입점은 인증이 없으므로 외부에 공개하거나 프록시로 연결하지 마세요.
+[공용 개발 모드](development.md#공용-playground)에서는 `app.main:app`이 같은 API를 등록합니다.
+공용 요청은 HTTPS 인증 프록시를 거쳐야 하며 POST는 서버와 같은 Origin을 요구합니다.
+다른 사용자의 실행을 조회·구독·취소하면 존재하지 않는 실행과 동일하게 404를 반환합니다.
+
+| 요청 | 동작 |
+| --- | --- |
+| `POST /runs` | `{"message":"화요일 일정 알려 줘","mode":"mock"}`를 보내면 202와 서버가 발급한 run_id, task_id를 반환합니다. |
+| `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. |
+| `GET /runs/{run_id}/events` | SSE로 AgentEvent를 순서대로 보내고 마지막에 이름이 result인 이벤트로 조회 응답을 보냅니다. |
+| `POST /runs/{run_id}/cancel` | 실행을 중지합니다. 이미 종료된 요청은 기존 결과를 반환합니다. 이미 전송된 추론은 과금될 수 있습니다. |
+| `GET /config` | 모델 ID, 시스템 프롬프트, 등록된 도구, 호출 한도를 확인합니다. |
+
+- Playground는 기본으로 `mode: "bedrock"`을 보내며, Mock을 선택하면 `mode: "mock"`을 보냅니다. API를 직접 호출할 때 `mode`를 생략하면 기존처럼 `mock`으로 실행됩니다.
+- 질문은 1~4,000자입니다. 요청마다 독립된 Task와 실행 ID를 만들며, 런타임에 같은 실행 ID를 전달합니다.
+- SSE의 id는 sequence입니다. 늦게 연결해도 처음부터 전달하고 재접속 시 Last-Event-ID 이후를 보냅니다. 연결을 닫아도 실행은 계속됩니다.
+- 서버 전체에서 동시에 최대 4개까지 실행하고 초과하면 429를 반환합니다. 50개를 넘으면 이미 끝난 가장 오래된 요청부터 제거합니다. 서버 재시작 시 기록이 사라집니다.
+- 이벤트에는 원문을 넣지 않습니다. 별도 결과에 포함하는 도구 입출력은 데모용 가상 일정으로 한정합니다.

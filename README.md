@@ -14,7 +14,7 @@
 
 ## 개발 시작
 
-현재 HTTP API는 `GET /health`입니다. Agent Loop는 아래의 Python 예제로 별도 실행합니다.
+기본 서버(`app.main:app`)에서는 `GET /health`로 상태를 확인합니다. 브라우저에서 Agent를 실행할 때는 아래의 로컬 또는 공용 개발 모드를 사용합니다.
 API 키나 데이터베이스 없이 서버를 실행할 수 있습니다.
 
 ```bash
@@ -28,6 +28,32 @@ docker compose up --build api
 - [담당 영역과 디렉터리](docs/architecture.md)
 - [공통 데이터와 인터페이스 설계 범위](docs/interfaces.md)
 - [Python 개발 환경, 테스트, 브랜치 사용법](docs/development.md)
+
+## Hearts Agent Playground
+
+저장소 루트에서 개발 서버를 한 프로세스로 시작하고 [Playground](http://127.0.0.1:8010/) 또는 [API 문서](http://127.0.0.1:8010/docs)를 엽니다.
+기본 선택은 **Bedrock**입니다. 페이지를 여는 것만으로는 모델을 호출하지 않습니다.
+Bedrock에서 메시지를 보내거나 예시 질문을 클릭하면 AWS 추론 요금이 발생합니다.
+[Bedrock 설정](#bedrock으로-가상-일정-조회)을 마친 뒤 Python 3.12 이상과 uv로 실행하세요.
+
+```bash
+uv run --locked --env-file .env uvicorn app.playground:app --host 127.0.0.1 --port 8010 --no-proxy-headers
+```
+
+1. **월요일과 화요일 일정을 보여줘**를 선택하면 오른쪽에서 모델과 도구 호출을 확인할 수 있습니다. 좁은 화면에서는 새 대화 옆 파형 아이콘으로 추적을 엽니다.
+2. **가상 일정 도구 입출력**에서 조회 내용을, **JSON**에서 단계별 원본 이벤트를 확인합니다. **실행 설정**에서 시스템 프롬프트와 도구, 호출 한도를 확인합니다.
+3. AWS 인증이나 과금 없이 테스트하려면 왼쪽 상단에서 **Mock**을 선택합니다. 이 경우 서버 실행 명령에서 `--env-file .env`를 생략할 수 있습니다.
+
+각 질문은 독립 실행입니다. **새 대화**는 화면만 비웁니다. 실행 중에는 전송 버튼이 중지 버튼으로 바뀝니다.
+Mock과 Bedrock 모두 가상 일정을 사용합니다. 위 로컬 실행 명령은 인증이 없으므로 외부에 공개하지 마세요.
+
+### 공용 개발 서버
+
+기본 배포는 Playground를 끈 상태입니다. 팀 테스트용 EC2에서만 [공용 모드 설정](docs/development.md#공용-playground)을 적용합니다.
+팀원은 브라우저에서 `https://<서버의 공인 IPv4>`에 접속해 개인별 개발 계정으로 로그인합니다.
+AWS CLI와 개인 AWS 프로필은 필요하지 않습니다. 각자 시작한 실행만 조회하거나 중지할 수 있습니다.
+
+[실행 API와 보관 범위](docs/interfaces.md#playground-실행-api)
 
 ## Agent Loop 실행
 
@@ -44,7 +70,8 @@ uv run --locked python -m app.runtime.demo "화요일에 뭐 있어?"
 ① 모델 판단  화요일 일정 조회 필요
 ② 도구 실행  get_schedule(day='화요일')
 ③ 도구 결과  오전 10시 팀 회의
-최종 응답    [completed] 조회한 일정은 다음과 같습니다. 오전 10시 팀 회의
+최종 응답    [completed] 조회한 일정은 다음과 같습니다.
+화요일 오전 10시 팀 회의
 ```
 
 ### Bedrock으로 가상 일정 조회
@@ -100,3 +127,20 @@ Task → reason ── 최종 답변 또는 실패 ──→ TaskResult
 - 한 업무에서 모델 호출은 기본 3회, 도구 호출은 총 2회까지입니다. 마지막 모델 호출에서 추가 도구를 요청하면 실행 전에 중단합니다.
 - 호출자가 업무 범위에 맞는 읽기 전용 도구만 등록해야 합니다. 도구 이름을 확인하지만 실제 계정 권한 판정과 쓰기 승인은 아직 구현하지 않았습니다.
 - 실행 상태는 한 번의 호출 동안만 유지됩니다. `completed`는 모델이 최종 답변을 반환했다는 뜻입니다.
+
+### Agent 실행 추적
+
+오프라인에서 가상 일정을 조회하며 실행 이벤트를 확인합니다. 데모 내용은 표준 출력에, 이벤트는 표준 오류에 JSON 한 줄씩 표시됩니다.
+
+```bash
+uv run --locked python -m examples.trace "화요일에 뭐 있어?"
+```
+
+```text
+task_started → model_started → model_completed
+             → tool_started  → tool_completed  (get_schedule)
+             → model_started → model_completed → task_completed
+```
+
+코드에서는 `result = await runtime.run(task, on_event=events.append)`로 빈 리스트에 [실행 이벤트](docs/interfaces.md#agent-실행-이벤트)를 모을 수 있습니다.
+마지막 이벤트에서 전체 소요 시간, 모델·도구 호출 횟수, 모델이 제공한 토큰 합계를 확인합니다. 오프라인 모델은 토큰 사용량을 제공하지 않습니다.

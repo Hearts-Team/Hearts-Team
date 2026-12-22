@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import sys
+from collections.abc import Callable
 from typing import Literal
 from uuid import uuid4
 
@@ -74,7 +75,14 @@ class DemoModel(BaseChatModel):
 
         if isinstance(last_message, ToolMessage):
             # 도구 실행 후에는 조회 결과를 사용해 답변한다.
-            reply = AIMessage(content=f"조회한 일정은 다음과 같습니다. {last_message.text}")
+            calls = next(m.tool_calls for m in reversed(messages) if isinstance(m, AIMessage))
+            days = {c["id"]: c["args"]["day"] for c in calls}
+            rows = [
+                f"{days[m.tool_call_id]} {m.text}"
+                for m in messages[-len(calls) :]
+                if isinstance(m, ToolMessage)
+            ]
+            reply = AIMessage(content="조회한 일정은 다음과 같습니다.\n" + "\n".join(rows))
         else:
             reply = self._request_schedule(last_message.text)
 
@@ -82,15 +90,13 @@ class DemoModel(BaseChatModel):
 
     @staticmethod
     def _request_schedule(question: str) -> AIMessage:
+        calls = []
         for day in SCHEDULE:
             if day in question:
                 print(f"① 모델 판단  {day} 일정 조회 필요")
-                tool_call = {
-                    "name": "get_schedule",
-                    "args": {"day": day},
-                    "id": "demo-call",
-                }
-                return AIMessage(content="", tool_calls=[tool_call])
+                calls.append({"name": "get_schedule", "args": {"day": day}, "id": f"demo-{day}"})
+        if calls:
+            return AIMessage(content="", tool_calls=calls)
 
         return AIMessage(content="월요일과 화요일 중 언제의 일정을 확인할까요?")
 
@@ -102,11 +108,23 @@ class DemoModel(BaseChatModel):
         return self.bind(tools=tools, **kwargs)
 
 
-@tool
-def get_schedule(day: Literal["월요일", "화요일"]) -> str:
-    """월요일 또는 화요일의 가상 일정을 조회한다. 다른 요일은 조회할 수 없다."""
-    print(f"② 도구 실행  get_schedule(day={day!r})\n③ 도구 결과  {SCHEDULE[day]}")
-    return SCHEDULE[day]
+def schedule_tool(on_lookup: Callable[[str, str], None] | None = None):
+    """개발 화면에서만 가상 일정의 입출력을 별도로 표시한다."""
+
+    @tool
+    def get_schedule(day: Literal["월요일", "화요일"]) -> str:
+        """월요일 또는 화요일의 가상 일정을 조회한다. 다른 요일은 조회할 수 없다."""
+        result = SCHEDULE[day]
+        if on_lookup is not None:
+            on_lookup(day, result)
+        else:
+            print(f"② 도구 실행  get_schedule(day={day!r})\n③ 도구 결과  {result}")
+        return result
+
+    return get_schedule
+
+
+get_schedule = schedule_tool()
 
 
 if __name__ == "__main__":

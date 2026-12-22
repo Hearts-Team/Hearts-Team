@@ -1,7 +1,11 @@
 # 프로젝트 구조
 
 FastAPI 앱 한 개에서 다섯 모듈을 연결합니다. 진입점은 [app/main.py](../app/main.py)입니다.
-현재 HTTP 상태 확인과 [일정 조회 데모](../app/runtime/demo.py)를 실행할 수 있습니다.
+기본 배포는 HTTP 상태 확인만 제공합니다. [Playground](../app/playground.py)는 로컬에서 별도로 실행하며,
+[공용 개발 모드](development.md#공용-playground)에서는 배포 앱에 같은 화면과 실행 API를 등록합니다.
+공용 모드에서는 호스트의 HTTPS 프록시가 팀원을 인증하고 서버가 인증된 사용자별로 Scope를 발급합니다.
+[웹 UI](../app/web/) → [실행 API](../app/runtime/router.py) → [실행 관리](../app/runtime/runs.py) → [Agent Loop](../app/runtime/graph.py) 순으로 연결합니다.
+[일정 조회 데모](../app/runtime/demo.py)의 모델과 가상 일정 도구를 CLI와 Playground에서 공유합니다.
 데모는 기본적으로 오프라인에서 실행하며 `--bedrock`을 지정하면 실제 모델과 가상 일정 도구를 연결합니다.
 아래 표는 팀에서 구현할 기능의 위치를 나타냅니다.
 
