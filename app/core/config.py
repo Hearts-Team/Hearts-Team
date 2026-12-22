@@ -1,1 +1,39 @@
-"""환경 설정과 환경변수 검증."""
+"""Agent Loop의 공통 한도와 Bedrock 실행 설정."""
+
+import os
+import re
+from dataclasses import dataclass
+
+MAX_MODEL_CALLS = 3
+MAX_TOOL_CALLS = 2
+
+
+class BedrockConfigError(ValueError):
+    """사용자에게 표시할 수 있는 설정 오류."""
+
+
+@dataclass(frozen=True)
+class BedrockConfig:
+    project_id: str
+    region: str
+    model_id: str
+    max_tokens: int = 1024
+    connect_timeout: int = 5
+    read_timeout: int = 60
+    # 한 번의 모델 호출에서 SDK가 추가로 추론을 요청하지 않도록 한다.
+    total_max_attempts: int = 1
+
+    @classmethod
+    def from_env(cls) -> "BedrockConfig":
+        """오프라인 실행에는 AWS 설정이 필요 없으므로 모델 생성 시점에만 읽는다."""
+        project_id = os.getenv("BEDROCK_PROJECT_ID", "").strip()
+        if not re.fullmatch(r"proj_[A-Za-z0-9_-]+", project_id):
+            raise BedrockConfigError(
+                "BEDROCK_PROJECT_ID에 proj_로 시작하는 프로젝트 ID를 설정하세요."
+            )
+
+        model_id = os.getenv("BEDROCK_MODEL_ID", "global.amazon.ergo-1.0").strip()
+        if not model_id:
+            raise BedrockConfigError("BEDROCK_MODEL_ID가 비어 있습니다.")
+        region = os.getenv("AWS_REGION", "").strip() or "ap-northeast-2"
+        return cls(project_id=project_id, region=region, model_id=model_id)

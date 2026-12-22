@@ -1,15 +1,18 @@
-"""오프라인 일정 조회 예시. python -m app.runtime.demo 로 실행한다."""
+"""가상 일정 조회 예시. --bedrock을 지정할 때만 실제 모델을 호출한다."""
 
 import argparse
 import asyncio
+import sys
+from typing import Literal
 from uuid import uuid4
 
+from langchain_core.callbacks import get_usage_metadata_callback
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 
-from app.contracts import Scope, Task, TaskSource
+from app.contracts import Scope, Task, TaskSource, TaskStatus
 
 from .graph import AgentRuntime
 
@@ -19,7 +22,7 @@ SCHEDULE = {
 }
 
 
-async def main(question: str) -> None:
+async def main(question: str, *, bedrock: bool = False) -> int:
     task = Task(
         task_id=uuid4(),
         scope=Scope(user_id=uuid4(), assistant_id=uuid4()),
@@ -28,10 +31,39 @@ async def main(question: str) -> None:
     )
     print("사용자 요청 ", task.goal)
 
-    runtime = AgentRuntime(DemoModel(), read_tools=[get_schedule])
-    result = await runtime.run(task)
+    model: BaseChatModel
+    if bedrock:
+        from botocore.exceptions import BotoCoreError, ClientError
+
+        from app.core.config import BedrockConfigError
+        from app.core.llm import create_bedrock_model
+
+        try:
+            model = create_bedrock_model()
+        except BedrockConfigError as exc:
+            print(f"Bedrock 설정 오류. {exc}", file=sys.stderr)
+            return 1
+        except (ValueError, BotoCoreError, ClientError):
+            print("Bedrock 초기화 실패. AWS 프로필과 리전, 모델 ID를 확인하세요.", file=sys.stderr)
+            return 1
+        print(f"① Bedrock    {model.model_id} ({model.client.meta.region_name})")
+    else:
+        model = DemoModel()
+
+    runtime = AgentRuntime(model, read_tools=[get_schedule])
+    # LangChain이 원본 응답에서 usage를 꺼내므로 변환된 메시지의 사용량을 집계한다.
+    with get_usage_metadata_callback() as usage:
+        result = await runtime.run(task)
 
     print(f"최종 응답    [{result.status}] {result.message}")
+    if bedrock and not usage.usage_metadata:
+        print("토큰 사용량  확인 불가")
+    for tokens in usage.usage_metadata.values():
+        print(
+            f"토큰 사용량  입력 {tokens['input_tokens']} / 출력 {tokens['output_tokens']}"
+            f" / 합계 {tokens['total_tokens']}"
+        )
+    return 0 if result.status == TaskStatus.COMPLETED else 1
 
 
 class DemoModel(BaseChatModel):
@@ -42,7 +74,6 @@ class DemoModel(BaseChatModel):
 
         if isinstance(last_message, ToolMessage):
             # 도구 실행 후에는 조회 결과를 사용해 답변한다.
-            print(f"③ 도구 결과  {last_message.text}")
             reply = AIMessage(content=f"조회한 일정은 다음과 같습니다. {last_message.text}")
         else:
             reply = self._request_schedule(last_message.text)
@@ -72,13 +103,19 @@ class DemoModel(BaseChatModel):
 
 
 @tool
-def get_schedule(day: str) -> str:
-    """테스트 일정에서 해당 요일의 약속을 조회한다."""
-    print(f"② 도구 실행  get_schedule(day={day!r})")
-    return SCHEDULE.get(day, "일정 없음")
+def get_schedule(day: Literal["월요일", "화요일"]) -> str:
+    """월요일 또는 화요일의 가상 일정을 조회한다. 다른 요일은 조회할 수 없다."""
+    print(f"② 도구 실행  get_schedule(day={day!r})\n③ 도구 결과  {SCHEDULE[day]}")
+    return SCHEDULE[day]
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="테스트용 월요일·화요일 일정 조회")
+    parser.add_argument(
+        "--bedrock",
+        action="store_true",
+        help="질문과 가상 일정을 AWS Bedrock으로 전송합니다(유료).",
+    )
     parser.add_argument("question", nargs="?", default="월요일에 무슨 일정이 있어?")
-    asyncio.run(main(parser.parse_args().question))
+    args = parser.parse_args()
+    sys.exit(asyncio.run(main(args.question, bedrock=args.bedrock)))

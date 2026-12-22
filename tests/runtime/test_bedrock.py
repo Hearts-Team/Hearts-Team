@@ -1,0 +1,144 @@
+import asyncio
+import json
+import os
+from unittest.mock import Mock
+
+import boto3
+import pytest
+from botocore import UNSIGNED
+from botocore.awsrequest import AWSResponse
+from botocore.config import Config
+from botocore.exceptions import ClientError
+from botocore.session import Session
+
+from app.core.llm import create_bedrock_model
+from app.runtime.demo import main
+
+
+@pytest.fixture
+def aws_client(monkeypatch):
+    # LangChain의 도구 및 메시지 변환은 그대로 실행하고 AWS SDK 경계에서만 대체한다.
+    client = Mock()
+    client.meta.region_name = "ap-northeast-2"
+    factory = Mock(return_value=client)
+    monkeypatch.setattr(boto3.Session, "client", factory)
+    for name in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_REGION", "BEDROCK_MODEL_ID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("BEDROCK_PROJECT_ID", "proj_test")
+    return factory
+
+
+def response(block, stop_reason):
+    return {
+        "output": {"message": {"role": "assistant", "content": [block]}},
+        "stopReason": stop_reason,
+        "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+        "metrics": {"latencyMs": 1},
+    }
+
+
+def test_default_demo_does_not_create_aws_client(aws_client, monkeypatch, capsys):
+    monkeypatch.delenv("BEDROCK_PROJECT_ID")
+    assert asyncio.run(main("화요일에 뭐 있어?")) == 0
+    aws_client.assert_not_called()
+    output = capsys.readouterr().out
+    assert "오전 10시 팀 회의" in output
+    assert "토큰 사용량" not in output
+
+
+def test_bedrock_defaults_only_need_project_id(aws_client):
+    model = create_bedrock_model()
+    assert model.region_name == "ap-northeast-2"
+    assert model.model_id == "global.amazon.ergo-1.0"
+    assert model.max_tokens == 1024
+    assert model.config.connect_timeout == 5
+    assert model.config.read_timeout == 60
+    assert model.config.retries["total_max_attempts"] == 1
+
+
+def test_bedrock_region_and_model_overrides(aws_client, monkeypatch):
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("BEDROCK_MODEL_ID", "amazon.nova-lite-v1:0")
+    model = create_bedrock_model()
+    assert model.region_name == "us-east-1"
+    assert model.model_id == "amazon.nova-lite-v1:0"
+
+
+@pytest.mark.parametrize("project_id", [None, "  ", "default", "hearts-dev", "proj_"])
+def test_invalid_project_stops_before_aws(aws_client, monkeypatch, capsys, project_id):
+    if project_id is None:
+        monkeypatch.delenv("BEDROCK_PROJECT_ID")
+    else:
+        monkeypatch.setenv("BEDROCK_PROJECT_ID", project_id)
+    assert asyncio.run(main("화요일에 뭐 있어?", bedrock=True)) == 1
+    aws_client.assert_not_called()
+    assert "BEDROCK_PROJECT_ID" in capsys.readouterr().err
+
+
+def test_bedrock_tool_round_trip(aws_client, monkeypatch, capsys):
+    # 실제 SDK가 직렬화한 요청 본문을 검사하고 네트워크 전송 직전에 가상 응답을 반환한다.
+    monkeypatch.setenv("AWS_CONFIG_FILE", os.devnull)
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", os.devnull)
+    monkeypatch.setenv("BEDROCK_PROJECT_ID", "  proj_roundtrip  ")
+    client = Session().create_client(
+        "bedrock-runtime", region_name="ap-northeast-2", config=Config(signature_version=UNSIGNED)
+    )
+    aws_client.return_value = client
+    requests = []
+    tool_use = {"toolUseId": "call-1", "name": "get_schedule", "input": {"day": "화요일"}}
+    replies = iter(
+        [
+            response({"toolUse": tool_use}, "tool_use"),
+            response({"text": "화요일 오전 10시에 팀 회의가 있습니다."}, "end_turn"),
+        ]
+    )
+
+    def capture_request(params, **kwargs):
+        assert "global.amazon.ergo-1.0" in params["url"]
+        requests.append(json.loads(params["body"]))
+        return AWSResponse(params["url"], 200, {}, None), next(replies)
+
+    usage = []
+
+    def capture_usage(parsed, **kwargs):
+        # 변환 후에는 원본 응답에 usage가 남아 있지 않을 수 있다.
+        usage.append(parsed["usage"].copy())
+
+    client.meta.events.register("before-call.bedrock-runtime.Converse", capture_request)
+    client.meta.events.register("after-call.bedrock-runtime.Converse", capture_usage)
+
+    assert asyncio.run(main("화요일에 뭐 있어?", bedrock=True)) == 0
+    first, second = requests
+    assert first["projectIdentifier"] == second["projectIdentifier"] == "proj_roundtrip"
+    assert first["inferenceConfig"]["maxTokens"] == 1024
+    assert first["toolConfig"]["tools"][0]["toolSpec"]["name"] == "get_schedule"
+    result = second["messages"][-1]["content"][0]["toolResult"]
+    assert result["toolUseId"] == "call-1"
+    assert result["content"] == [{"text": "오전 10시 팀 회의"}]
+    output = capsys.readouterr().out
+    assert "[completed] 화요일 오전 10시" in output
+    assert len(usage) == 2
+    inputs = sum(call["inputTokens"] for call in usage)
+    outputs = sum(call["outputTokens"] for call in usage)
+    total = sum(call["totalTokens"] for call in usage)
+    assert f"입력 {inputs} / 출력 {outputs} / 합계 {total}" in output
+
+
+def test_bedrock_denied_does_not_fall_back_or_print_error_body(aws_client, capsys, caplog):
+    aws_client.return_value.converse.side_effect = ClientError(
+        {"Error": {"Code": "AccessDeniedException", "Message": "private-detail"}}, "Converse"
+    )
+    assert asyncio.run(main("화요일에 뭐 있어?", bedrock=True)) == 1
+    aws_client.return_value.converse.assert_called_once()
+    out, err = capsys.readouterr()
+    assert "[failed]" in out
+    assert "토큰 사용량  확인 불가" in out
+    assert "private-detail" not in out + err + caplog.text
+
+
+def test_bedrock_truncated_reply_is_not_completed(aws_client, capsys):
+    aws_client.return_value.converse.return_value = response({"text": "미완성 답변"}, "max_tokens")
+    assert asyncio.run(main("화요일에 뭐 있어?", bedrock=True)) == 1
+    output = capsys.readouterr().out
+    assert "[failed]" in output
+    assert "미완성 답변" not in output

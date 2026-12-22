@@ -31,7 +31,8 @@ docker compose up --build api
 
 ## Agent Loop 실행
 
-저장소 루트에서 Python 3.12 이상과 uv로 실행합니다. 테스트용 모델과 가상 일정만 사용하므로 API 키, DB, Google 계정 없이 동작합니다.
+저장소 루트에서 Python 3.12 이상과 uv로 실행합니다. 기본값은 오프라인 모드입니다.
+테스트용 모델과 가상 일정만 사용하므로 API 키, DB, Google 계정 없이 동작합니다.
 
 ```bash
 uv sync --locked
@@ -46,7 +47,47 @@ uv run --locked python -m app.runtime.demo "화요일에 뭐 있어?"
 최종 응답    [completed] 조회한 일정은 다음과 같습니다. 오전 10시 팀 회의
 ```
 
-[데모](app/runtime/demo.py)는 월요일과 화요일을 구분하는 규칙 기반 모델을 씁니다.
+### Bedrock으로 가상 일정 조회
+
+`--bedrock`을 붙이면 실제 모델이 월요일과 화요일 중 어떤 일정을 조회할지 결정합니다.
+질문과 도구 결과가 AWS로 전송되고 추론 요금이 발생하므로 가상 데이터만 사용하세요.
+기본 모델은 [Amazon Ergo 1.0](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html)입니다.
+글로벌 추론 프로필은 서울 리전에서 요청해도 다른 국가에서 처리될 수 있습니다.
+
+**처음 설정할 때** 각자 [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sign-in.html) 2.32.0 이상으로 팀 계정에 로그인합니다.
+브라우저에서 본인의 IAM 사용자를 선택하고 터미널에 표시된 계정을 확인합니다.
+
+```bash
+aws login --profile hearts --region ap-northeast-2
+aws sts get-caller-identity --profile hearts
+test -f .env || cp .env.example .env
+```
+
+저장소 루트의 `.env`에서 다음 두 항목을 설정합니다. 기존 파일이 있다면 누락된 항목만 추가하세요.
+
+| 항목 | 설정할 값 |
+| --- | --- |
+| `AWS_PROFILE` | 위에서 로그인한 로컬 프로필 이름. 예시에서는 `hearts` |
+| `BEDROCK_PROJECT_ID` | 팀 내부에서 공유한 서울 리전 `hearts-dev`의 ID(`proj_`로 시작) |
+
+실제 프로젝트 ID와 `.env`는 Git에 올리지 않습니다. 인증은 AWS SDK가 처리하므로 키나 세션 토큰을 공유할 필요가 없습니다.
+세션이 만료되면 `aws login --profile hearts`를 다시 실행하세요.
+
+**실행할 때** `--env-file .env`로 로컬 설정을 읽습니다. 셸이나 배포 환경에 변수를 직접 지정했다면 이 옵션을 생략할 수 있습니다.
+
+```bash
+uv run --locked --env-file .env python -m app.runtime.demo --bedrock \
+  "월요일과 화요일 일정을 각각 조회하고, 시작 시각이 더 이른 약속을 알려 줘."
+```
+
+- [공통 설정](app/core/config.py)에 서울 리전, Ergo 모델, 출력 토큰 및 호출 횟수 한도, 타임아웃과 재시도 설정을 둡니다. 리전과 모델은 `AWS_REGION`, `BEDROCK_MODEL_ID`로 변경할 수 있습니다.
+- [모델 생성](app/core/llm.py) 시 프로젝트 ID가 없거나 `default`이면 AWS 호출 전에 중단합니다. 모든 모델 요청에 같은 `projectIdentifier`를 전달합니다.
+- AWS SDK의 기본 인증을 사용합니다. [Bedrock 프로젝트](https://docs.aws.amazon.com/bedrock/latest/userguide/projects.html)와 선택한 추론 프로필 및 모델에 대한 `bedrock:InvokeModel` 권한이 필요합니다.
+- 모델 호출당 출력 한도는 1,024토큰입니다. 마지막 줄에 도구 조회 전후의 모델 호출을 합산해 입력·출력·전체 토큰 수를 표시합니다. 사용량을 받지 못하면 `확인 불가`로 표시합니다. 호출이 실패하면 다른 모델로 전환하지 않고 종료 코드 1을 반환합니다.
+
+### 실행 흐름
+
+[데모](app/runtime/demo.py)의 기본 모델은 월요일과 화요일을 구분하는 규칙 기반 모델입니다.
 [AgentRuntime.run(task)](app/runtime/graph.py)은 전달받은 모델과 조회 도구로 LangGraph를 실행합니다.
 
 ```text
