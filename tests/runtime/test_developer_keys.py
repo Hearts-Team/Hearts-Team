@@ -120,7 +120,7 @@ def test_expiration_and_limit_per_developer(client, engine):
 def test_authenticated_api_runs_and_isolation(client):
     owner = {"X-API-Key": issue(client)["api_key"]}
     other = {"X-API-Key": issue(client, "dev2")["api_key"], "X-Hearts-User": "dev1"}
-    body = {"message": "월요일 일정"}
+    body = {"message": "월요일 일정", "mode": "mock"}
     for headers in [{}, web(), {"X-API-Key": "invalid"}]:
         assert client.post("/api/runs", headers=headers, json=body).status_code == 401
     assert client.get("/api/config", headers=list(owner.items()) * 2).status_code == 401
@@ -189,6 +189,8 @@ def test_batch_keys_outside_git_and_separate_from_web(tmp_path, monkeypatch, pro
         first, second = [
             {"X-API-Key": file.read_text().strip()} for file in directory.glob("*.hearts-key")
         ]
-        run = client.post("/api/runs", headers=first, json={"message": "월요일 일정"})
+        run = client.post(
+            "/api/runs", headers=first, json={"message": "월요일 일정", "mode": "mock"}
+        )
         assert run.status_code == 202
         assert client.get("/api/runs/" + run.json()["run_id"], headers=second).status_code == 404

@@ -19,7 +19,9 @@ def client():
 
 
 def test_mock_trace_replay_and_result(client):
-    response = client.post("/runs", json={"message": "월요일과 화요일 일정 알려 줘"})
+    response = client.post(
+        "/runs", json={"message": "월요일과 화요일 일정 알려 줘", "mode": "mock"}
+    )
     assert response.status_code == 202
     run_id = response.json()["run_id"]
     path = f"/runs/{run_id}"
@@ -47,7 +49,7 @@ def test_cancel_during_model_call(client, monkeypatch):
         await asyncio.Future()
 
     monkeypatch.setattr(DemoModel, "ainvoke", block)
-    run_id = client.post("/runs", json={"message": "월요일 일정"}).json()["run_id"]
+    run_id = client.post("/runs", json={"message": "월요일 일정", "mode": "mock"}).json()["run_id"]
     assert started.wait(2)
     path = f"/runs/{run_id}"
     assert client.get(path).json()["status"] == "running"
@@ -55,7 +57,7 @@ def test_cancel_during_model_call(client, monkeypatch):
     assert "task_cancelled" in client.get(path + "/events").text
 
 
-def test_dev_only_and_invalid_requests(client, monkeypatch):
+def test_dev_only_and_invalid_requests(client):
     assert "/runs" not in service.openapi()["paths"]
     assert client.post("/runs", json={"message": " "}).status_code == 422
     assert (
@@ -64,8 +66,11 @@ def test_dev_only_and_invalid_requests(client, monkeypatch):
         ).status_code
         == 403
     )
+
+
+def test_default_bedrock_requires_project_id(client, monkeypatch):
     monkeypatch.delenv("BEDROCK_PROJECT_ID", raising=False)
     assert client.get("/config").json()["bedrock_model"] is None
-    run_id = client.post("/runs", json={"message": "테스트", "mode": "bedrock"}).json()["run_id"]
+    run_id = client.post("/runs", json={"message": "테스트"}).json()["run_id"]
     stream = client.get(f"/runs/{run_id}/events")
     assert "task_failed" in stream.text and "BEDROCK_PROJECT_ID" in stream.text

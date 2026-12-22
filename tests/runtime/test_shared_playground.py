@@ -62,7 +62,7 @@ def test_proxy_boundary_and_health(shared):
 def test_only_owner_can_read_stream_or_cancel(shared):
     client, owner = shared
     other = owner | {"X-Hearts-User": "dev2"}
-    start = client.post("/runs", json={"message": "월요일 일정"}, headers=owner)
+    start = client.post("/runs", json={"message": "월요일 일정", "mode": "mock"}, headers=owner)
     assert start.status_code == 202
     path = "/runs/" + start.json()["run_id"]
     assert client.get(path, headers=other).status_code == 404
