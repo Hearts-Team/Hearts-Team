@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Hearts Agent Playground</title>
+  <link rel="icon" href="/heart.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/playground.js"></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+    <symbol id="gear" viewBox="0 0 24 24"><path d="M4 7h7m4 0h5M4 17h3m4 0h9"/><circle cx="13" cy="7" r="2.5"/><circle cx="9" cy="17" r="2.5"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+    <symbol id="cube" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7l9-5Zm0 20V12l9-5m-9 5L3 7m4.5-2.5 9 5"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="calendar" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18M8 15h2"/></symbol>
+    <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="list" viewBox="0 0 24 24"><path d="m3 6 1 1 3-3m-4 8 1 1 3-3m-4 8 1 1 3-3M11 6h10m-10 6h10m-10 6h10"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+    <symbol id="send" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+    <symbol id="pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+    <symbol id="code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5M17 7l5 5-5 5m-3-13-4 16"/></symbol>
+    <symbol id="tool" viewBox="0 0 24 24"><path d="M21 7a6 6 0 0 1-8 7L6 21a2.2 2.2 0 0 1-3-3l7-7a6 6 0 0 1 7-8l-4 4 4 4Z"/></symbol>
+    <symbol id="tokens" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3.5"/><path d="M4 6v12c0 4.6 16 4.6 16 0V6M4 12c0 4.6 16 4.6 16 0"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+  </svg>
+  <header>
+    <div class="brand"><img width="34" height="34" src="/heart.svg" alt="">Hearts</div>
+    <h1>Agent Playground</h1>
+    <span id="connection" class="dot">연결 중</span>
+    <button id="settings" class="outline" aria-label="실행 설정"><svg><use href="#gear"/></svg><span>실행 설정</span></button>
+  </header>
+  <main>
+    <section id="chat" aria-label="에이전트 대화">
+      <div class="toolbar">
+        <label class="picker">
+          <svg><use href="#cube"/></svg>
+          <select id="mode" aria-label="모델 선택">
+            <option value="mock">Mock</option>
+            <option value="bedrock">Bedrock</option>
+          </select>
+          <svg><use href="#down"/></svg>
+        </label>
+        <span id="modeNote">오프라인</span>
+        <button id="reset" class="outline"><svg><use href="#plus"/></svg>새 대화</button>
+        <button class="mobile outline" id="openTrace" aria-label="실행 추적 열기"><svg><use href="#pulse"/></svg></button>
+      </div>
+      <div id="messages">
+        <div id="welcome">
+          <div class="hero"><img src="/mascot.svg" alt="" width="184"></div>
+          <h2>무엇을 테스트할까요?</h2>
+          <p>가상 일정을 조회하고 에이전트의 실행 과정을 확인해 보세요.</p>
+          <div class="prompts">
+            <button><svg><use href="#calendar"/></svg>월요일에 무슨 일정이 있어?<svg><use href="#arrow"/></svg></button>
+            <button><svg><use href="#clock"/></svg>화요일 팀 회의는 몇 시야?<svg><use href="#arrow"/></svg></button>
+            <button><svg><use href="#list"/></svg>월요일과 화요일 일정을 보여줘<svg><use href="#arrow"/></svg></button>
+          </div>
+        </div>
+        <div id="history" role="log" aria-live="polite"></div>
+      </div>
+      <footer>
+        <form>
+          <textarea id="question" aria-label="메시지" rows="1" maxlength="4000" placeholder="Hearts에게 메시지를 보내세요"></textarea>
+          <button id="send" aria-label="전송" disabled><svg><use href="#send"/></svg></button>
+        </form>
+        <small id="hint">각 요청은 독립적으로 실행됩니다. Shift + Enter로 줄바꿈</small>
+      </footer>
+    </section>
+    <aside aria-label="실행 추적">
+      <div class="toolbar">
+        <h2><svg><use href="#pulse"/></svg>실행 추적</h2>
+        <span class="dot" id="status">대기 중</span>
+        <button class="outline" id="json" disabled><svg><use href="#code"/></svg>JSON</button>
+        <button class="mobile" id="closeTrace" aria-label="실행 추적 닫기"><svg><use href="#close"/></svg></button>
+      </div>
+      <div id="trace">
+        <div id="idle">
+          <svg viewBox="0 0 124 78" width="124" height="78" aria-hidden="true">
+            <path fill="none" stroke="#c1c6d1" stroke-width="1.5" stroke-dasharray="4 4" d="M22 38h16c15 0 12-20 26-20h30M38 38c15 0 12 22 26 22h30"/>
+            <g fill="white" stroke="#d5d9e2" stroke-width="1.4">
+              <rect x="5" y="23" width="31" height="31" rx="10"/>
+              <rect x="84" y="4" width="29" height="28" rx="9"/>
+              <rect x="84" y="46" width="29" height="28" rx="9"/>
+            </g>
+            <g stroke="#989faf" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m17 33 9 5.5-9 5.5zM94 18l3 3 6-6M94 60h9"/>
+            </g>
+          </svg>
+          <h3>아직 실행 기록이 없습니다</h3>
+          <p>메시지를 보내면 모델과 도구 호출이<br>여기에 순서대로 표시됩니다.</p>
+        </div>
+        <ol id="steps"></ol>
+        <details id="lookups" hidden><summary>가상 일정 도구 입출력</summary><pre></pre></details>
+      </div>
+      <div class="stats">
+        <h3>실행 요약</h3>
+        <dl>
+          <div><dt><svg><use href="#cube"/></svg>모델 호출</dt><dd id="models">—</dd></div>
+          <div><dt><svg><use href="#tool"/></svg>도구 호출</dt><dd id="tools">—</dd></div>
+          <div><dt><svg><use href="#tokens"/></svg>토큰 사용량</dt><dd id="tokens">—</dd></div>
+          <div><dt><svg><use href="#clock"/></svg>실행 시간</dt><dd id="duration">—</dd></div>
+        </dl>
+        <p id="usage" hidden></p>
+      </div>
+    </aside>
+  </main>
+  <dialog aria-labelledby="dialogTitle">
+    <div class="toolbar"><h2 id="dialogTitle"></h2><button id="close" aria-label="닫기"><svg><use href="#close"/></svg></button></div>
+    <div id="detail"></div>
+  </dialog>
+</body>
+</html>

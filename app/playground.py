@@ -1,7 +1,10 @@
 """개발 전용 진입점. 배포용 app.main:app에는 실행 API를 등록하지 않는다."""
 
+from pathlib import Path
+
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.core.config import MAX_MODEL_CALLS, MAX_TOOL_CALLS, BedrockConfig, BedrockConfigError
@@ -39,3 +42,6 @@ async def config():
         "max_model_calls": MAX_MODEL_CALLS,
         "max_tool_calls": MAX_TOOL_CALLS,
     }
+
+
+app.mount("/", StaticFiles(directory=Path(__file__).with_name("web"), html=True), name="web")
