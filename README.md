@@ -14,7 +14,7 @@
 
 ## 개발 시작
 
-현재 구현된 API는 `GET /health`입니다. 모듈별 파일에는 각 파일이 맡을 역할을 기록했습니다.
+현재 HTTP API는 `GET /health`입니다. Agent Loop는 아래의 Python 예제로 별도 실행합니다.
 API 키나 데이터베이스 없이 서버를 실행할 수 있습니다.
 
 ```bash
@@ -28,3 +28,34 @@ docker compose up --build api
 - [담당 영역과 디렉터리](docs/architecture.md)
 - [공통 데이터와 인터페이스 설계 범위](docs/interfaces.md)
 - [Python 개발 환경, 테스트, 브랜치 사용법](docs/development.md)
+
+## Agent Loop 실행
+
+저장소 루트에서 Python 3.12 이상과 uv로 실행합니다. 테스트용 모델과 가상 일정만 사용하므로 API 키, DB, Google 계정 없이 동작합니다.
+
+```bash
+uv sync --locked
+uv run --locked python -m app.runtime.demo "화요일에 뭐 있어?"
+```
+
+```text
+사용자 요청  화요일에 뭐 있어?
+① 모델 판단  화요일 일정 조회 필요
+② 도구 실행  get_schedule(day='화요일')
+③ 도구 결과  오전 10시 팀 회의
+최종 응답    [completed] 조회한 일정은 다음과 같습니다. 오전 10시 팀 회의
+```
+
+[데모](app/runtime/demo.py)는 월요일과 화요일을 구분하는 규칙 기반 모델을 씁니다.
+[AgentRuntime.run(task)](app/runtime/graph.py)은 전달받은 모델과 조회 도구로 LangGraph를 실행합니다.
+
+```text
+Task → reason ── 최종 답변 또는 실패 ──→ TaskResult
+         │  ↑
+         ↓  │ 도구 결과
+        tools
+```
+
+- 한 업무에서 모델 호출은 기본 3회, 도구 호출은 총 2회까지입니다. 마지막 모델 호출에서 추가 도구를 요청하면 실행 전에 중단합니다.
+- 호출자가 업무 범위에 맞는 읽기 전용 도구만 등록해야 합니다. 도구 이름을 확인하지만 실제 계정 권한 판정과 쓰기 승인은 아직 구현하지 않았습니다.
+- 실행 상태는 한 번의 호출 동안만 유지됩니다. `completed`는 모델이 최종 답변을 반환했다는 뜻입니다.
