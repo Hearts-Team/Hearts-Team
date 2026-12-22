@@ -32,7 +32,7 @@ class AgentRuntime:
         *,
         read_tools: Sequence[BaseTool] = (),
         max_model_calls: int = 3,
-        max_tool_calls: int = 1,
+        max_tool_calls: int = 2,
     ):
         if max_model_calls < 1 or max_tool_calls < 0:
             raise ValueError("모델 호출은 최소 1회, 도구 호출은 0회 이상이어야 합니다.")

@@ -50,7 +50,7 @@ def test_direct_answer_preserves_task_and_constraints(task):
 
 def test_each_observation_goes_back_to_model(task):
     model = model_with(lookup("a"), lookup("b"), AIMessage(content="오후 2시에 면접이 있습니다."))
-    runtime = AgentRuntime(model, read_tools=[read_calendar], max_tool_calls=2)
+    runtime = AgentRuntime(model, read_tools=[read_calendar])
     result = asyncio.run(runtime.run(task))
     assert result.status == TaskStatus.COMPLETED
     assert result.message == "오후 2시에 면접이 있습니다."
@@ -82,7 +82,7 @@ def test_tool_failure_is_not_reported_as_success(task):
     assert "내부 오류" not in result.message
 
 
-@pytest.mark.parametrize("limits", [{"max_model_calls": 2, "max_tool_calls": 2}, {}])
+@pytest.mark.parametrize("limits", [{"max_model_calls": 2}, {"max_tool_calls": 1}])
 def test_loop_stops_before_another_tool_call(task, limits):
     model = model_with(lookup("a"), lookup("b"))
     runtime = AgentRuntime(model, read_tools=[read_calendar], **limits)
