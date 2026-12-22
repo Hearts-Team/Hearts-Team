@@ -56,26 +56,57 @@ API에서 DB로 연결하는 검사는 아닙니다.
 
 ## 개발 서버 배포
 
-`dev`에 푸시하면 검사를 다시 실행합니다. AWS 설정 후에는 세 검사를 통과한 이미지가
-서울 리전의 비공개 ECR에 올라갑니다. SSM이 이미지 다이제스트로 API를 교체합니다.
+`dev`에 푸시하면 Docker 검사에서 같은 커밋의 API 이미지와 `docker-compose.yml`로
+배포 스크립트를 실행합니다. 세 검사가 통과하면 이미지를 서울 리전의 비공개 ECR에 올리고
+이미지 다이제스트, Compose 원본(Base64), 파일의 SHA-256을 SSM `HeartsDevDeploy`에 전달합니다.
+Compose만 바뀌어도 이 절차를 거치며 SSM 문서를 매번 수정할 필요는 없습니다.
 `main`과 PR은 배포하지 않습니다. 최신 `dev`를 다시 배포하려면 Actions에서
 `Backend CI` → `Run workflow` → `dev`를 선택합니다.
 
-API 기동이나 상태 확인에 실패하면 이전 이미지가 있는 경우 복구를 시도하고 배포는 실패로 표시합니다.
+EC2에서 파일 해시와 Compose 구성, API 이미지 일치 여부를 확인하고 `/opt/hearts/docker-compose.yml`을 교체합니다.
+환경 변수는 서버의 `/opt/hearts/.env`에서 읽습니다. 이 파일과 Nginx 설정은 배포 대상에서 제외합니다.
+Compose 원본은 Actions 아티팩트와 SSM 명령에 남습니다. 비밀값은 변수로 참조하고,
+호스트에 영향을 주는 볼륨 마운트, 포트, 실행 권한 변경은 머지 전에 검토합니다.
+API 기동이나 상태 확인에 실패하면 이전 Compose 파일과 이미지로 복구를 시도하고 배포는 실패로 표시합니다.
 PostgreSQL은 교체하지 않습니다. 볼륨은 같은 서버에서 유지되지만 백업이 아니므로
 서버를 교체하거나 삭제하기 전에 데이터를 따로 보존합니다. 서버에서 `down --volumes`를 실행하지 않습니다.
 
+### 기존 서버 전환
+
+기존 문서가 `Digest`만 받는 서버는 첫 배포 전에 한 번 변경 세트를 만듭니다.
+기존 VPC, 서브넷, OIDC 설정은 유지합니다. 배포가 진행 중일 때는 전환하지 않습니다.
+
+```bash
+aws cloudformation deploy --region ap-northeast-2 --stack-name hearts-dev \
+  --template-file deploy/dev.yml --capabilities CAPABILITY_IAM --no-execute-changeset \
+  --parameter-overrides RolloutScript="$(cat deploy/rollout.sh)"
+```
+
+CloudFormation에서 `DeployCommand`의 문서 내용 변경을 확인합니다. 이 문서를 참조하는
+`DeployRole`이 함께 표시되면 참조 외에 권한이 추가되거나 역할이 교체되는지 확인합니다.
+예상 밖의 변경이 있으면 실행을 보류합니다. EC2 교체가 표시되면 `UbuntuImage`가 기존 AMI와 같은지 확인합니다.
+PR 검사를 통과하고 `dev` 배포가 끝난 뒤, 머지 직전에 변경 세트를 실행하고 `UPDATE_COMPLETE`를 확인합니다.
+아래 명령으로 기본 문서에 `Digest`, `ComposeBase64`, `ComposeSha256`이 모두 있는지 확인한 뒤
+새 워크플로를 `dev`에서 실행합니다. 기존 워크플로와 새 문서는 입력이 달라 함께 사용할 수 없습니다.
+
+```bash
+aws ssm describe-document --region ap-northeast-2 --name HeartsDevDeploy \
+  --document-version '$DEFAULT' --query 'Document.Parameters[].Name'
+```
+
+이후 `deploy/rollout.sh`나 `deploy/dev.yml`을 수정하면 변경 세트를 다시 검토합니다.
+
+### 새 서버 생성
+
 인프라 담당자는 서울 리전의 인터넷 연결이 가능한 서브넷과 해당 VPC를 지정합니다.
 계정에 GitHub OIDC 공급자가 있으면 `ExistingOidcProviderArn`에 해당 ARN을 지정합니다.
-Compose 파일이나 배포 스크립트가 바뀌면 이 명령으로 SSM 문서도 갱신합니다.
-기존 스택은 변경 세트에서 서버 교체 여부를 먼저 확인합니다.
 
 ```bash
 aws cloudformation deploy --region ap-northeast-2 --stack-name hearts-dev \
   --template-file deploy/dev.yml --capabilities CAPABILITY_IAM --no-execute-changeset \
   --parameter-overrides VpcId="$VPC_ID" SubnetId="$SUBNET_ID" \
     ExistingOidcProviderArn="${OIDC_ARN:-}" \
-    ComposeFile="$(cat docker-compose.yml)" RolloutScript="$(cat deploy/rollout.sh)"
+    RolloutScript="$(cat deploy/rollout.sh)"
 ```
 
 변경 세트를 검토하고 실행한 뒤 SSM에서 서버의 `cloud-init status --wait` 성공을 확인합니다.
@@ -128,8 +159,8 @@ proxy_set_header X-Hearts-Proxy-Key "<동일한 키>";
 
 4. `nginx -t`로 설정을 검사합니다. 인증 후 프록시가 사용자, HTTPS 여부와 키를 덮어쓰며 브라우저 비밀번호는 앱에 전달하지 않습니다.
    앱은 지정한 Host와 프록시 정보, POST의 Origin을 검사합니다. SSE는 프록시 버퍼링을 끕니다.
-5. [개발 서버 배포](#개발-서버-배포) 절차대로 변경한 Compose 파일을 CloudFormation의 SSM 문서에 반영합니다.
-   이미지 배포만으로는 서버의 Compose 파일이 갱신되지 않습니다. 새 이미지와 설정이 모두 준비되면 API를 재생성하고 Nginx 설정을 적용합니다.
+5. [기존 서버 전환](#기존-서버-전환)을 마친 뒤 `dev`를 배포하고 Nginx 설정을 적용합니다.
+   서버의 `.env`만 바꿨을 때도 Actions에서 최신 `dev`를 다시 배포해 변경한 환경 변수를 적용합니다.
    `GET /health`는 기존 Docker 상태 검사를 위해 앱 내부에서 인증을 생략합니다. 프록시를 통과하지 않은 Playground 요청은 403입니다.
 
 ### 운영 범위
