@@ -1,0 +1,173 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Hearts dev API and PostgreSQL on a single SSM-managed host
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+  UbuntuImage:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+  ExistingOidcProviderArn:
+    Type: String
+    Default: ''
+  ComposeFile:
+    Type: String
+  RolloutScript:
+    Type: String
+Conditions:
+  CreateProvider: !Equals [!Ref ExistingOidcProviderArn, '']
+Resources:
+  Images:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: hearts-dev
+      ImageTagMutability: IMMUTABLE
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {"rules":[{"rulePriority":1,"description":"Keep ten recent releases","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},"action":{"type":"expire"}}]}
+  HostRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: PullDevImage
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability]
+                Resource: !GetAtt Images.Arn
+  HostProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref HostRole]
+  HostSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: SSM only, no inbound connections
+      VpcId: !Ref VpcId
+  DevHost:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.small
+      CreditSpecification: {CPUCredits: standard}
+      ImageId: !Ref UbuntuImage
+      IamInstanceProfile: !Ref HostProfile
+      Tags:
+        - {Key: Name, Value: hearts-dev}
+      MetadataOptions:
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          AssociatePublicIpAddress: true
+          SubnetId: !Ref SubnetId
+          GroupSet: [!Ref HostSecurityGroup]
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeType: gp3
+            VolumeSize: 8
+            Encrypted: true
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -eu
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y docker.io docker-compose-v2 jq
+          snap install aws-cli --classic
+          systemctl enable --now docker
+          install -d -m 700 /opt/hearts
+          umask 077
+          if [ ! -s /opt/hearts/.env ]; then
+            echo "POSTGRES_PASSWORD=$(openssl rand -hex 32)" > /opt/hearts/.env
+          fi
+  DeployCommand:
+    Type: AWS::SSM::Document
+    Properties:
+      Name: HeartsDevDeploy
+      DocumentType: Command
+      UpdateMethod: NewVersion
+      Content:
+        schemaVersion: '2.2'
+        description: Deploy one Hearts API image without replacing the database
+        parameters:
+          Digest:
+            type: String
+            allowedPattern: '^sha256:[0-9a-f]{64}$'
+        mainSteps:
+          - action: aws:runShellScript
+            name: deploy
+            inputs:
+              timeoutSeconds: '360'
+              runCommand:
+                - !Sub |
+                    set -eu
+                    cd /opt/hearts
+                    test -s .env
+                    cat >docker-compose.yml <<'COMPOSE'
+                    ${ComposeFile}
+                    COMPOSE
+                    cat >rollout.sh <<'SCRIPT'
+                    ${RolloutScript}
+                    SCRIPT
+                    registry=${AWS::AccountId}.dkr.ecr.${AWS::Region}.${AWS::URLSuffix}
+                    image="$registry/${Images}@{{ Digest }}"
+                    export DOCKER_CONFIG=$(mktemp -d)
+                    trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+                    /snap/bin/aws ecr get-login-password --region ${AWS::Region} | docker login --username AWS --password-stdin "$registry"
+                    docker pull "$image"
+                    RESTART_POLICY=unless-stopped bash rollout.sh "$image"
+  GitHub:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If [CreateProvider, !Ref GitHub, !Ref ExistingOidcProviderArn]
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: repo:benjohnbill@250684347/Hearts-Team@1505605642:ref:refs/heads/dev
+      Policies:
+        - PolicyName: DeployDev
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [ecr:GetAuthorizationToken, ssm:ListCommandInvocations]
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:InitiateLayerUpload, ecr:UploadLayerPart, ecr:CompleteLayerUpload, ecr:PutImage, ecr:DescribeImages, ecr:BatchGetImage]
+                Resource: !GetAtt Images.Arn
+              - Effect: Allow
+                Action: ssm:SendCommand
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${DeployCommand}
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${DevHost}
+Outputs:
+  InstanceId:
+    Value: !Ref DevHost
+  DeployRoleArn:
+    Value: !GetAtt DeployRole.Arn
