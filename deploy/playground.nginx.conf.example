@@ -1,30 +1,57 @@
-# EC2 호스트의 nginx http 블록에 포함. 예시 IP와 인증서 경로를 실제 값으로 변경한다.
+# EC2 호스트의 nginx http 블록에 포함. 예시 IP와 인증서 경로를 교체합니다.
 limit_req_zone $binary_remote_addr zone=hearts_dev:1m rate=10r/s;
 
 server {
     listen 443 ssl;
     server_name 192.0.2.10;
-    ssl_certificate /etc/letsencrypt/live/192.0.2.10/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/192.0.2.10/privkey.pem;
+    ssl_certificate /etc/nginx/ssl/hearts/fullchain.pem;
+    ssl_certificate_key /etc/nginx/ssl/hearts/hearts.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    if ($host != 192.0.2.10) { return 404; }
+    client_max_body_size 64k;
+    limit_req_status 429;
+    proxy_http_version 1.1;
+    proxy_buffering off;
+    proxy_read_timeout 180s;
 
-    location / {
+    location = /health {
+        limit_except GET { deny all; }
+        proxy_pass http://127.0.0.1:8000/health;
+        proxy_pass_request_headers off;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+
+    # X-API-Key만 클라이언트 인증에 사용합니다. 키 관리 경로는 포함하지 않습니다.
+    location ~ "^/api/(?:config|runs(?:/[0-9a-fA-F-]{36}(?:/(?:events|cancel))?)?)$" {
+        auth_basic off;
         limit_req zone=hearts_dev burst=30 nodelay;
-        auth_basic "Hearts dev";
-        auth_basic_user_file /etc/nginx/hearts.htpasswd;
-        client_max_body_size 64k;
-
         proxy_pass http://127.0.0.1:8000;
-        proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Hearts-User $remote_user;
-        proxy_set_header Authorization "";
-        # 이 파일은 서버에서만 생성한다. X-Hearts-Proxy-Key를 덮어쓴다.
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
         include /etc/nginx/hearts-proxy-key.conf;
-
-        # SSE 이벤트를 모아 두지 않고 즉시 전달한다.
-        proxy_buffering off;
-        proxy_read_timeout 90s;
+        proxy_set_header Authorization "";
+        proxy_set_header Cookie "";
     }
+
+    # Playground와 키 발급·목록·폐기는 항상 Basic 인증을 통과해야 합니다.
+    location ~ "^/(?:index[.]html|style[.]css|playground[.]js|heart[.]svg|mascot[.]svg|config|developer/keys(?:/[0-9a-fA-F-]{36})?|runs(?:/[0-9a-fA-F-]{36}(?:/(?:events|cancel))?)?)?$" {
+        auth_basic "Hearts dev";
+        auth_basic_user_file /etc/nginx/hearts.htpasswd;
+        limit_req zone=hearts_dev burst=30 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User $remote_user;
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header X-API-Key "";
+        proxy_set_header Authorization "";
+        proxy_set_header Cookie "";
+    }
+    location / { return 404; }
 }

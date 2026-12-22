@@ -25,6 +25,7 @@ function append(parent, tag, text, className = "") {
 
 async function api(path, options) {
   const response = await fetch(path, options);
+  if (response.status === 204) return;
   const data = await response.json();
   if (!response.ok) {
     throw new Error(typeof data.detail === "string" ? data.detail : "요청을 확인해 주세요.");
@@ -252,6 +253,9 @@ function openDialog(title) {
 $("#settings").onclick = () => {
   const panel = openDialog("실행 설정");
   if (!config) return append(panel, "p", "설정을 불러올 수 없습니다. 서버 연결을 확인하세요.");
+  if (config.developer_keys) {
+    append(panel, "button", "팀 API 키 관리 →", "outline keys-link").onclick = openKeys;
+  }
   const section = (name, content) => {
     append(panel, "h3", name);
     append(panel, "p", content);
@@ -263,10 +267,112 @@ $("#settings").onclick = () => {
   section("요청별 호출 한도", "모델 " + config.max_model_calls + "회 · 도구 " + config.max_tool_calls + "회");
   section("대화 범위", "각 질문은 독립적으로 실행됩니다. 새 대화는 화면의 기록을 비웁니다.");
 };
+function openKeys() {
+  const panel = openDialog("팀 API 키");
+  const root = append(panel, "div", "", "keys");
+  append(root, "p", "개발자별로 30일간 유효한 키를 최대 5개 발급할 수 있습니다. 같은 이름으로 발급한 키는 실행 기록을 공유합니다.");
+  const create = append(root, "form", "");
+  const label = append(create, "input", "");
+  label.setAttribute("aria-label", "개발자 이름");
+  label.placeholder = "개발자 이름 또는 고유 ID";
+  label.maxLength = 40;
+  label.required = true;
+  label.autocomplete = "off";
+  const issue = append(create, "button", "키 발급", "outline");
+  const error = append(root, "div", "", "keys-error");
+  error.setAttribute("role", "alert");
+  const secret = append(root, "div", "", "keys-secret");
+  const list = append(root, "div", "목록을 불러오는 중…");
+  const date = value => new Date(value).toLocaleString("ko-KR", {dateStyle:"medium", timeStyle:"short"});
+
+  async function refresh() {
+    const rows = await api("/developer/keys");
+    list.replaceChildren();
+    if (!rows.length) append(list, "p", "발급한 키가 없습니다.");
+    for (const key of rows) {
+      const row = append(list, "div", "", "keys-row");
+      const info = append(row, "div", "");
+      append(info, "strong", key.developer);
+      append(info, "small", key.id.slice(0, 8) + " · " + date(key.created_at) + " 발급");
+      if (key.revoked_at) {
+        append(info, "small", date(key.revoked_at) + " 폐기");
+      } else {
+        const expired = Date.parse(key.expires_at) <= Date.now();
+        append(info, "small", date(key.expires_at) + (expired ? " 만료됨" : " 만료 예정"));
+        if (!expired) {
+          const revoke = append(row, "button", "폐기", "outline");
+          revoke.onclick = async () => {
+            if (!confirm(key.developer + " (" + key.id.slice(0, 8) + ") 키를 폐기할까요? 이 키로 새 요청을 보낼 수 없게 됩니다.")) return;
+            revoke.disabled = true;
+            error.textContent = "";
+            try {
+              await api("/developer/keys/" + key.id, {method:"DELETE"});
+              if (secret.dataset.id === key.id) {
+                secret.replaceChildren();
+                issue.disabled = false;
+              }
+              await refresh();
+            } catch (err) {
+              error.textContent = err.message;
+              revoke.disabled = false;
+            }
+          };
+        }
+      }
+      append(info, "small", key.last_used_at ? "마지막 사용 " + date(key.last_used_at) : "사용 기록 없음");
+    }
+  }
+
+  create.onsubmit = async event => {
+    event.preventDefault();
+    if (issue.disabled) return;
+    if (!/^[가-힣A-Za-z0-9_-]{1,40}$/.test(label.value.trim())) {
+      error.textContent = "개발자 이름은 한글, 영문, 숫자, 밑줄, 하이픈으로 입력하세요.";
+      label.focus();
+      return;
+    }
+    issue.disabled = true;
+    error.textContent = "";
+    try {
+      const key = await api("/developer/keys", {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({developer:label.value.trim()}),
+      });
+      if (!root.isConnected) return;
+      label.value = "";
+      secret.dataset.id = key.id;
+      secret.replaceChildren();
+      append(secret, "strong", "지금만 확인할 수 있습니다. 안전한 곳에 저장하세요.");
+      const value = append(secret, "code", key.api_key);
+      const copy = append(secret, "button", "키 복사", "outline");
+      copy.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(value.textContent);
+          copy.textContent = "복사 완료";
+        } catch {
+          error.textContent = "키를 직접 선택해서 복사하세요.";
+        }
+      };
+      append(secret, "button", "저장했어요", "outline").onclick = () => {
+        secret.replaceChildren();
+        issue.disabled = false;
+      };
+      await refresh();
+    } catch (err) {
+      error.textContent = err.message;
+    } finally {
+      issue.disabled = !!secret.childElementCount;
+    }
+  };
+  issue.disabled = true;
+  refresh().then(() => { issue.disabled = false; }).catch(err => { list.textContent = err.message; });
+}
+
 $("#json").onclick = () => {
   const panel = openDialog("실행 기록 JSON");
   append(panel, "pre", JSON.stringify({events:current.events, lookups:current.result?.lookups}, null, 2));
 };
+$("dialog").onclose = () => $("#detail").replaceChildren();
 $("#close").onclick = () => $("dialog").close();
 function toggleTrace(open) {
   $("aside").classList.toggle("open", open);

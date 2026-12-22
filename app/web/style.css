@@ -147,3 +147,13 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#eef1f6; border-r
   #modeNote { display:none }
   h1 { font-size:12px }
 }
+.keys-link { width:100%; margin-bottom:18px }
+.keys form { padding:8px 10px 8px 14px; min-height:54px; border-radius:12px; margin-bottom:16px }
+.keys input { flex:1; min-width:0; font:inherit; border:0; outline:0 }
+.keys-row { display:flex; align-items:center; justify-content:space-between; gap:10px; border-top:1px solid var(--line); padding:14px 0; overflow-wrap:anywhere }
+.keys-row small { display:block; font-size:12px; margin-top:3px; color:var(--muted) }
+.keys-row button { flex:none; color:#bb3041 }
+.keys-error:not(:empty) { margin-bottom:12px; color:#b42336; font-size:14px }
+.keys-secret:not(:empty) { padding:14px; margin-bottom:16px; border-radius:12px; background:#fff3f5; font-size:14px }
+.keys-secret code { display:block; overflow-wrap:anywhere; user-select:all; margin:10px 0 }
+.keys-secret button { display:inline-flex; margin:4px 8px 0 0 }
