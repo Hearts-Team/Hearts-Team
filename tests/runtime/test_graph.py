@@ -63,6 +63,28 @@ def test_each_observation_goes_back_to_model(task):
     ]
 
 
+@pytest.mark.parametrize("voice", [False, True])
+def test_default_budget_leaves_room_for_an_answer_after_20_sequential_tools(task, voice):
+    model = model_with(
+        *(lookup(str(i)) for i in range(20)),
+        AIMessage(content="READY" if voice else "done"),
+    )
+
+    async def stream(messages, *, max_tokens):
+        yield AIMessageChunk(content="done")
+
+    model.astream = Mock(side_effect=stream)
+    output = Mock(finish=AsyncMock()) if voice else None
+    events = []
+    runtime = AgentRuntime(model, read_tools=[read_calendar])
+    result = asyncio.run(runtime.run(task, on_event=events.append, answer_stream=output))
+    assert result.status == TaskStatus.COMPLETED and result.message == "done"
+    assert events[-1].tool_calls == 20
+    assert events[-1].model_calls == (22 if voice else 21)
+    if voice:
+        output.finish.assert_awaited_once()
+
+
 @pytest.mark.parametrize("count", [20, 21])
 def test_default_tool_budget_is_cumulative_and_rejects_overflow_before_dispatch(task, count):
     def batch(start, end):

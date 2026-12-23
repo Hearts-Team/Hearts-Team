@@ -4,11 +4,12 @@ import os
 import re
 from dataclasses import dataclass
 
-MAX_MODEL_CALLS = 10
+# 도구를 한 번씩 20회 요청해도 음성 모드의 READY 판단과 최종 답변을 마칠 수 있다.
+MAX_MODEL_CALLS = 22
 MAX_TOOL_CALLS = 20
 VOICE_ANSWER_MAX_TOKENS = 4096
-MAX_BROWSER_STEPS = 10
-MAX_BROWSER_MODEL_CALLS = 7
+MAX_BROWSER_STEPS = 30
+MAX_BROWSER_MODEL_CALLS = 20
 BROWSER_TIMEOUT = 120
 # 같은 단계의 재시도 간격(초). 일시적인 요청 제한이 한 분을 넘어가도 다시 시도한다.
 BEDROCK_THROTTLE_DELAYS = (1, 2, 4, 8, 16, 16, 16)
