@@ -26,5 +26,7 @@ class ToolSpec:
     needs_approval: bool
     # 승인안을 만들기 전에 인자를 검사하고 정리한다. ValueError의 문구는 모델에 전달된다.
     prepare: Callable[[Arguments], Arguments] | None = None
+    # 승인 시 사용자 수정이 허용되는 도구만 등록한다. 허용 항목과 최종 값을 함께 검사한다.
+    revise: Callable[[Arguments, dict[str, str]], Arguments] | None = None
     # 실행 도중 서버가 재시작됐을 때 다시 실행하지 않고 결과만 확인한다. 없으면 unknown으로 처리한다.
     recover: Callable[[Action], Awaitable[ToolResult]] | None = None

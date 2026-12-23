@@ -181,7 +181,13 @@ class AgentRuntime:
                 and "approve" in saved.next
                 and saved.values["approval"]["approval_id"] == str(decision.approval_id)
             ):
-                graph_input = Command(resume=decision.status.value)
+                # 저장된 초안의 식별자와 권한은 유지한다. 서버에서 확정한 인자만 재개 시 반영한다.
+                graph_input = Command(
+                    resume={
+                        "status": decision.status.value,
+                        "arguments": decision.action.arguments,
+                    }
+                )
         # 다음 단계로 넘어가기 전에 저장을 마쳐야 재시작 후 어디까지 했는지 알 수 있다.
         return await self.graph.ainvoke(
             graph_input, config=config, context=trace, durability="sync"
@@ -453,8 +459,13 @@ class AgentRuntime:
     @staticmethod
     async def _approve(state: AgentState) -> dict:
         """여기서 실행을 멈춘다. 재개할 때 받은 결정만 기록한다."""
-        decision = ApprovalStatus(interrupt(state["approval"]))
-        return {"approval": {**state["approval"], "status": decision.value}}
+        draft = state["approval"]
+        decision = interrupt(draft)
+        status = ApprovalStatus(decision["status"])
+        action = draft["action"]
+        if status == ApprovalStatus.APPROVED:
+            action = {**action, "arguments": decision["arguments"]}
+        return {"approval": {**draft, "status": status.value, "action": action}}
 
     async def _execute(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
         """승인한 값으로 한 번만 실행하고, 거절과 만료도 같은 형식으로 모델에 돌려준다."""

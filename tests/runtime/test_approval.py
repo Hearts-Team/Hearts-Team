@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import timedelta
 from typing import Annotated
 from unittest.mock import AsyncMock, Mock
@@ -151,6 +152,9 @@ def test_restart_while_waiting_then_approve(reopen, monkeypatch, bank):
             restored = (await runs.restore_runs(storage, None))[run.id]
             assert restored.view() == first
             assert model.ainvoke.await_count == 1 and not bank.sent
+            with pytest.raises(ValueError):
+                restored.decide(ApprovalStatus.APPROVED, {"memo": "변경"})
+            assert restored.view() == first
             assert restored.decide(ApprovalStatus.APPROVED)
             assert not restored.decide(ApprovalStatus.APPROVED)
             await until(lambda: restored.result)
@@ -201,7 +205,13 @@ def test_restart_during_execution_never_repeats_it(reopen, monkeypatch, bank, re
 def test_crash_after_decision_keeps_the_decision(reopen, monkeypatch, bank):
     """정상 종료 절차 없이 죽어도 결정은 이미 저장돼 있다."""
     model = script([call(amount=3)], "보냈어요")
-    use(monkeypatch, model, bank.spec())
+
+    def revise(arguments, edits):
+        if edits.keys() != {"memo"}:
+            raise ValueError("메모만 수정할 수 있습니다.")
+        return arguments | edits
+
+    use(monkeypatch, model, replace(bank.spec(), revise=revise))
 
     async def scenario():
         async with reopen() as storage:
@@ -215,7 +225,7 @@ def test_crash_after_decision_keeps_the_decision(reopen, monkeypatch, bank):
             run.suspending = True  # 종료 처리를 건너뛰어 강제 종료를 재현한다.
             with monkeypatch.context() as patch:
                 patch.setattr(runs, "build_model", die)
-                run.decide(ApprovalStatus.APPROVED)
+                run.decide(ApprovalStatus.APPROVED, {"memo": "수정한 메모"})
                 await asyncio.gather(run.worker, return_exceptions=True)
             assert not bank.sent
 
@@ -226,6 +236,7 @@ def test_crash_after_decision_keeps_the_decision(reopen, monkeypatch, bank):
 
     asyncio.run(scenario())
     assert len(bank.sent) == 1
+    assert bank.sent[0].arguments == {"amount": 3, "memo": "수정한 메모"}
 
 
 @pytest.mark.parametrize("status", ["rejected", "expired"])

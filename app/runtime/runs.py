@@ -309,13 +309,22 @@ class Run:
             max(0, seconds), self.decide, ApprovalStatus.EXPIRED
         )
 
-    def decide(self, status: ApprovalStatus) -> bool:
+    def decide(self, status: ApprovalStatus, edits: dict[str, str] | None = None) -> bool:
         """기다리던 승인안에 결정을 한 번만 적용하고 실행을 이어 간다."""
         if not self.waiting:
             return False
+        action = self.approval.action
+        if edits is not None:
+            tools, _ = self._tools()
+            spec = next((s for s in tools if s.tool.name == action.tool_name), None)
+            if status != ApprovalStatus.APPROVED or not spec or not spec.revise:
+                raise ValueError("이 요청은 수정할 수 없습니다.")
+            # 검증 실패 시 원래 초안과 만료 타이머를 유지한다.
+            arguments = spec.revise(action.model_copy(deep=True).arguments, edits)
+            action = action.model_copy(update={"arguments": arguments})
         self.expiry.cancel()
         self.waiting = False
-        self.approval = self.approval.model_copy(update={"status": status})
+        self.approval = self.approval.model_copy(update={"status": status, "action": action})
         previous = self.worker
 
         async def resume():

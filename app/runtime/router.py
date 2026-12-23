@@ -63,6 +63,7 @@ class DecideRun(BaseModel):
     model_config = ConfigDict(extra="forbid")
     approval_id: UUID = Field(description="사용자가 확인한 승인안의 ID")
     approve: bool = Field(strict=True)
+    edits: dict[str, str] | None = Field(default=None, description="승인할 때 수정할 도구 인자")
 
 
 def check_capacity(runs: dict[UUID, Run]) -> None:
@@ -165,7 +166,10 @@ async def decide_run(body: DecideRun, run: CurrentRun, request: Request) -> RunV
         run.decide(ApprovalStatus.EXPIRED)
         raise HTTPException(409, "이미 처리했거나 만료된 요청입니다.")
     check_capacity(request.state.runs)
-    run.decide(ApprovalStatus.APPROVED if body.approve else ApprovalStatus.REJECTED)
+    try:
+        run.decide(ApprovalStatus.APPROVED if body.approve else ApprovalStatus.REJECTED, body.edits)
+    except ValueError:
+        raise HTTPException(422, "수정할 수 있는 항목과 입력 내용을 확인하세요.") from None
     return run.view()
 
 
