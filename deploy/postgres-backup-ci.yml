@@ -22,13 +22,15 @@ Resources:
         Statement:
           - Sid: InspectBackupStack
             Effect: Allow
-            Action: cloudformation:DescribeStacks
+            # The change set waiter needs read access scoped to this backup stack.
+            Action:
+              - cloudformation:DescribeStacks
+              - cloudformation:DescribeChangeSet
             Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/hearts-dev-postgres-backup/*
           - Sid: BackupChangeSetsOnly
             Effect: Allow
             Action:
               - cloudformation:CreateChangeSet
-              - cloudformation:DescribeChangeSet
               - cloudformation:ExecuteChangeSet
               - cloudformation:DeleteChangeSet
             Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/hearts-dev-postgres-backup/*
