@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from app.contracts import AgentEvent, Scope, Task, TaskResult, TaskStatus
 from app.core.config import BedrockConfigError
 from app.interaction.computer_use import transport
-from app.interaction.computer_use.agent import WEB_RULES, browser_tool
+from app.interaction.computer_use.agent import WEB_RULES, browser_tool, build_browser_model
 
 from .demo import DemoModel, schedule_tool
 from .graph import AgentRuntime
@@ -113,7 +113,9 @@ class Run:
             if self.mode == "bedrock" and transport.enabled():
                 self.task.constraints.append(WEB_RULES)
                 tools.append(
-                    browser_tool(model, self.task, self._browser_progress, transport.SOCKET_DIR)
+                    browser_tool(
+                        build_browser_model, self.task, self._browser_progress, transport.SOCKET_DIR
+                    )
                 )
             agent = AgentRuntime(model, read_tools=tools)
             self.result = await agent.run(self.task, on_event=self._record, run_id=self.id)

@@ -8,7 +8,7 @@ import sys
 from contextlib import asynccontextmanager, suppress
 from functools import partial
 from pathlib import Path
-from urllib.parse import quote_plus, urlsplit
+from urllib.parse import parse_qsl, quote_plus, urlsplit
 
 from playwright.async_api import BrowserContext, Page, Route, async_playwright
 from playwright.async_api import Error as PlaywrightError
@@ -16,38 +16,13 @@ from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from app.core.config import MAX_BROWSER_STEPS
 
+from .actions import FORM_ACTIONS, NextStep
+from .observation import Observation, StaleTarget
 from .transport import SOCKET_DIR, https, tunnel
+from .waiting import SAMPLE, settle
 
 VIEWPORT = {"width": 960, "height": 600}
 
-
-# Only extract text and ordinary anchors. No instructions, selectors or JS from the model.
-OBSERVE = """() => {
-  const visible = node => {
-    const rect = node.getBoundingClientRect();
-    return rect.width && rect.height && rect.bottom >= 0 && rect.top <= 4 * innerHeight;
-  };
-  const root = document.body || document.documentElement;
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  const lines = [];
-  let size = 0, scanned = 0;
-  while (walker.nextNode() && size < 4800 && ++scanned < 12000) {
-    const node = walker.currentNode;
-    const line = node.textContent.trim();
-    if (line && node.parentElement && visible(node.parentElement)) {
-      lines.push(line);
-      size += line.length;
-    }
-  }
-  return {
-    text: lines.join(" ").slice(0, 4800),
-    at_end: window.scrollY + innerHeight + 5 >= document.documentElement.scrollHeight,
-    links: [...document.querySelectorAll('a[href]')].slice(0, 2000)
-      .filter(a => visible(a) && a.innerText.trim() && !a.hasAttribute("download"))
-      .slice(0, 100)
-      .map(a => ({title: a.innerText.trim().slice(0, 100), url: a.href.slice(0, 2049)}))
-  };
-}"""
 
 # Show a real result rather than the search engine's still-loading introductory panel.
 FIRST_RESULT = """() => {
@@ -73,18 +48,118 @@ async def guard(route: Route) -> None:
 
 
 class Browser:
-    def __init__(self, page: Page):
+    def __init__(self, page: Page, *, public: bool = True):
         self.page = page
-        self.links: list[str] = []
+        self.public = public
+        self.origin = None
+        self.snapshot: Observation | None = None
+        self.revision = 0
+        self.query = None
+        self.endpoint = None
+        self.denied = False
+        self.pending = None
+        self.document_status = 0
+        page.on("response", self._status)
+
+    async def _guard_search(self, route: Route):
+        """Check the actual request too. A submit handler can change the form's action."""
+        if self.endpoint is None:
+            return await route.fallback()
+        request = route.request
+        parts = urlsplit(request.url)
+        if (
+            request.method == "GET"
+            and parts._replace(query="", fragment="").geturl() == self.endpoint
+            and self.query
+        ):
+            fields = parse_qsl(parts.query, keep_blank_values=True)
+            terms = [
+                v
+                for k, v in fields
+                if k.lower() in {"q", "query", "keyword", "search", "search_query"}
+            ]
+            extras = {
+                "sort",
+                "sortby",
+                "sort_by",
+                "order",
+                "stock",
+                "in_stock",
+                "instock",
+                "available",
+            }
+            if (
+                terms == [self.query]
+                and sum(k.lower() in extras for k, _ in fields) == len(fields) - 1
+            ):
+                return await route.fallback()
+        if request.is_navigation_request():
+            self.denied = True
+        await route.abort()
+
+    def _status(self, response):
+        if response.request.resource_type == "document" and response.frame == self.page.main_frame:
+            self.document_status = response.status
+
+    async def _navigate(self, url: str):
+        if not https(url):
+            raise ValueError("unsupported destination")
+        self.query = self.pending = self.endpoint = None
+        await self.page.goto(url, wait_until="domcontentloaded")
+
+    async def _apply(self, command: dict) -> str:
+        kind = command["action"]
+        if command.get("revision") != self.revision:
+            raise StaleTarget
+        current = await Observation.read(self.page, self.origin)
+        try:
+            target = await self.snapshot.resolve(current, command)
+            if kind == "follow":
+                await self._navigate(target)
+                return "ready"
+
+            try:
+                value = command.get("value")
+                self.endpoint = current.endpoints[command["index"]]
+                if kind == "click":
+                    # Never submit a prefilled value, including one replaced by page script.
+                    if not self.query or not await current.handle.evaluate(
+                        "(s, [i,q]) => s.controls[i].query.value === q",
+                        [command["index"], self.query],
+                    ):
+                        raise StaleTarget
+                    self.pending = await self.page.evaluate(SAMPLE)
+                    await target.click(timeout=2500)
+                    return "submitted"
+
+                if self.pending is None:
+                    self.pending = await self.page.evaluate(SAMPLE)
+                if kind == "fill":
+                    self.query = value
+                    await target.fill(value, timeout=2500)
+                    if await target.input_value() != value:
+                        raise StaleTarget
+                elif kind == "select":
+                    await target.select_option(label=value, timeout=2500)
+                    if not await target.evaluate(
+                        "(el,v) => el.selectedOptions[0]?.label === v", value
+                    ):
+                        raise StaleTarget
+                elif kind == "check":
+                    await target.set_checked(value == "on", timeout=2500)
+                    if await target.is_checked() != (value == "on"):
+                        raise StaleTarget
+                return "editing"
+            finally:
+                await target.dispose()
+        finally:
+            await current.handle.dispose()
 
     async def step(self, action: dict) -> dict:
         kind = action["action"]
         page = self.page
-        if kind == "scroll":
-            await page.mouse.wheel(0, 485)
-        elif kind == "back":
-            await page.go_back(wait_until="domcontentloaded")
-        else:
+        state = "ready"
+        if self.snapshot is None:
             if kind == "open":
                 url = action["url"]
             elif kind == "search":
@@ -92,47 +167,84 @@ class Browser:
                 if not 1 <= len(query) <= 200:
                     raise ValueError("empty or oversized search")
                 url = "https://search.naver.com/search.naver?query=" + quote_plus(query)
-            elif kind == "follow" and 0 <= action["index"] < len(self.links):
-                url = self.links[action["index"]]
             else:
-                raise ValueError("invalid action or stale link")
-            if not https(url):
-                raise ValueError("unsupported destination")
-            response = await page.goto(url, wait_until="domcontentloaded")
-            if response and response.status >= 400:
-                raise ValueError("site refused navigation")
+                raise ValueError("expected open or search")
+            if self.public:
+                self.origin = urlsplit(url).netloc
+                await page.route("**/*", self._guard_search)
+            await self._navigate(url)
+            if kind == "search" and urlsplit(page.url).hostname == "search.naver.com":
+                with suppress(PlaywrightTimeout):
+                    await page.wait_for_function(FIRST_RESULT, timeout=2000)
+        else:
+            args = {k: v for k, v in action.items() if k != "revision"}
+            choice = NextStep.model_validate(args)
+            choice.command(self.snapshot.view)
+            if kind in FORM_ACTIONS or kind == "follow":
+                try:
+                    state = await self._apply(action)
+                except StaleTarget:
+                    state = "stale"
+            elif kind == "scroll":
+                await page.evaluate("window.scrollBy(0, 485)")
+            elif kind == "back":
+                self.query = self.pending = self.endpoint = None
+                if not await page.go_back(wait_until="domcontentloaded"):
+                    raise ValueError("no previous page")
+            elif kind != "wait":
+                raise ValueError("unsupported worker action")
 
-        # Render dynamic results without waiting on trackers or streaming connections.
-        await page.wait_for_timeout(450)
+        if self.denied:
+            return {"error": "invalid_action"}
+        if self.document_status >= 400:
+            return {
+                "error": "site_blocked"
+                if self.document_status in (401, 403, 429, 451)
+                else "http_error"
+            }
         if not https(page.url):
             raise ValueError("unsupported destination")
-        if kind == "search" and urlsplit(page.url).hostname == "search.naver.com":
-            with suppress(PlaywrightTimeout):
-                await page.wait_for_function(FIRST_RESULT, timeout=2000)
-        snapshot = await page.evaluate(OBSERVE)
-        self.links = []
-        seen = set()
-        titles = []
-        for link in snapshot["links"]:
-            url = link["url"]
-            # The same destination can have several visible link names on a page.
-            pair = (url, link["title"])
-            if https(url) and pair not in seen and url != page.url:
-                seen.add(pair)
-                self.links.append(url)
-                titles.append(link["title"])
-            if len(titles) == 32:
-                break
-        # A failed capture should not discard a page we already read.
+        if state not in {"editing", "stale"}:
+            state = await settle(page, self.pending)
+            if state != "loading":
+                self.pending = self.endpoint = self.query = None
+        if self.denied:
+            return {"error": "invalid_action"}
+        if self.snapshot:
+            await self.snapshot.handle.dispose()
+        self.revision += 1
+        self.snapshot = await Observation.read(page, self.origin)
+        view = self.snapshot.view
+        view["state"] = state
+        # A staged filter, an unchanged list or a stale target is not new evidence.
+        if state in {"editing", "loading", "stale"}:
+            view["text"] = ""
+        if state in {"editing", "loading"} or self.pending is not None:
+            view["links"] = []
+        if state == "empty":
+            view["text"] = "검색 결과가 없습니다."
+        for control in view["controls"]:
+            if control.get("action") == "click" and not self.query:
+                control.pop("action")
+            if control.get("action") == "fill" and self.query and control["filled"]:
+                control.pop("action")
         jpeg = b""
         with suppress(PlaywrightError):
-            jpeg = await page.screenshot(type="jpeg", quality=58, timeout=5000)
+            jpeg = await page.screenshot(
+                type="jpeg",
+                quality=58,
+                timeout=5000,
+                mask=[
+                    page.locator(
+                        "input:not([type=checkbox]):not([type=radio]),textarea,[contenteditable]"
+                    )
+                ],
+            )
         return {
+            **view,
             "url": page.url,
-            "title": (await page.title())[:200],
-            "text": snapshot["text"],
-            "links": titles,
-            "at_end": snapshot["at_end"],
+            "title": (await page.title())[:200] if state == "ready" else "",
+            "revision": self.revision,
             "jpeg": base64.b64encode(jpeg).decode("ascii"),
         }
 
@@ -171,7 +283,7 @@ async def operate(context: BrowserContext, reader, writer, line: bytes):
     page = await context.new_page()
     context.on("page", lambda other: asyncio.create_task(other.close()))
     page.set_default_timeout(15_000)
-    session = Browser(page)
+    session = Browser(page, public="scope" not in json.loads(line))
     for _ in range(MAX_BROWSER_STEPS):
         if not line:
             return
@@ -200,7 +312,14 @@ async def handle(reader, writer, *, lock: asyncio.Lock, port: int, store=None):
             line = await reader.readline()
         if not line:
             return
+        queued = lock.locked()
+        if queued:
+            writer.write(b'{"queue":"waiting"}\n')
+            await writer.drain()
         async with asyncio.timeout(130), lock, async_playwright() as playwright:
+            if queued:
+                writer.write(b'{"queue":"acquired"}\n')
+                await writer.drain()
             first = json.loads(line)
             browser = await playwright.chromium.launch(
                 chromium_sandbox=sys.platform.startswith("linux"),
@@ -221,7 +340,12 @@ async def handle(reader, writer, *, lock: asyncio.Lock, port: int, store=None):
         # Do not log navigation URLs or the contents of a browser error.
         print(f"browser stopped ({type(exc).__name__})", flush=True)
         with suppress(OSError):
-            writer.write(b'{"error":"navigation_failed"}\n')
+            code = (
+                "navigation_timeout"
+                if isinstance(exc, (PlaywrightTimeout, TimeoutError))
+                else "navigation_failed"
+            )
+            writer.write(json.dumps({"error": code}).encode() + b"\n")
             await writer.drain()
     finally:
         writer.close()

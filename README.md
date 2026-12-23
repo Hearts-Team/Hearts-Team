@@ -154,4 +154,6 @@ task_started → model_started → model_completed
 
 Bedrock 모드에서 `browser_use`가 실행 설정에 보이면 “https://playwright.dev/python/ 에서 Get started 링크를 열고 설치 방법을 알려줘”처럼 요청합니다. 일반 질문과 가상 일정 조회에는 브라우저가 필요 없습니다. Mock은 기존 일정 도구만 사용합니다.
 
+공용 Agent는 기본적으로 Ergo 1.0으로 도구를 선택하고 답변합니다. 웹 탐색 도중 다음 행동을 판단할 때만 Nova Lite를 호출합니다. 사이트를 지정한 검색 요청에서는 지원하는 공개 검색 양식에 한해 검색어 입력, 정렬, 재고 필터와 검색 버튼을 사용할 수 있습니다. [지원 조건과 검증 방법](docs/development.md#공용-브라우저-배포)을 참고하세요.
+
 공개 HTTPS 자료 조회만 지원합니다. 페이지 본문과 URL은 모델에 전달되고 검색어는 외부 검색 서비스에 전송될 수 있습니다. 개인정보나 인증 링크는 입력하지 마세요. [한도와 배포 조건](docs/development.md#공용-브라우저-배포)을 확인하세요.

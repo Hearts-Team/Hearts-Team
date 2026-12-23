@@ -109,13 +109,17 @@ def test_inner_actions_and_images_stay_inside_browser_budget(finish_step):
             writer.close()
 
         model = Script(
-            tool("browser_use", target="https://example.com"),
-            tool("NextStep", action="follow", index=0),
-            finish_step,
-            AIMessage(content="읽었습니다."),
+            tool("browser_use", target="https://example.com"), AIMessage(content="읽었습니다.")
         )
+        inner = Script(tool("NextStep", action="follow", index=0), finish_step)
         async with await asyncio.start_unix_server(worker, directory / "worker.sock"):
-            result = await agent.run(model, task(), lambda *args: frames.append(args), directory)
+            result = await agent.run(
+                model,
+                task(),
+                lambda *args: frames.append(args),
+                directory,
+                browser_factory=lambda: inner,
+            )
         assert result.status == "completed"
         assert actions == [
             {"action": "open", "url": "https://example.com"},
@@ -127,6 +131,7 @@ def test_inner_actions_and_images_stay_inside_browser_budget(finish_step):
         assert isinstance(last, ToolMessage)
         assert "다음 페이지" in last.text
         assert "test-image" not in str(model.calls)
+        assert "test-image" not in str(inner.calls)
 
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         asyncio.run(scenario(Path(tmp)))
