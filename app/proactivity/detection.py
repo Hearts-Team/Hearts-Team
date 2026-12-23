@@ -1,7 +1,7 @@
 """도움이 필요한 사건 탐지."""
 
 import json
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass
 
 from pydantic import JsonValue
@@ -78,3 +78,66 @@ def read_all(events: Iterable[Event]) -> tuple[list[Notice], list[Unreadable]]:
         except Exception as error:
             failures.append(Unreadable(event, type(error).__name__))
     return notices, failures
+
+
+# 광고를 보낼 때 함께 적는 수신거부 안내. 본문에 흔히 쓰는 표현만 둔다.
+OPT_OUT = ("수신거부", "수신 거부", "unsubscribe")
+
+
+@dataclass(frozen=True)
+class Mute:
+    """사용자가 보지 않겠다고 정한 소식.
+
+    value가 없으면 그 서비스 전체다. 있으면 어느 필드든 값이 value와 똑같은 소식만이다.
+    서비스마다 보낸 사람의 필드 이름이 달라서 이름 대신 값으로 비교한다.
+    """
+
+    source: str
+    value: str | None = None
+
+
+@dataclass(frozen=True)
+class Skipped:
+    """LLM에 넘기지 않은 소식. 잘못 걸렀는지 나중에 확인할 수 있게 이유를 남긴다."""
+
+    notice: Notice
+    reason: str
+
+
+def _declared_ad(event: Event) -> bool:
+    """보낸 쪽이 광고라고 밝혔는가. 단어가 들어 있는 것만으로는 판단하지 않는다."""
+    texts = [value for _, value in _fields(event.payload) if isinstance(value, str)]
+    return any(text.lstrip().startswith("(광고)") for text in texts) and any(
+        phrase in text.lower() for text in texts for phrase in OPT_OUT
+    )
+
+
+def skip_reason(notice: Notice, mutes: Collection[Mute] = ()) -> str | None:
+    """분명히 필요 없는 소식이면 이유를, 조금이라도 애매하면 None을 돌려준다.
+
+    mutes에는 이 소식을 받은 사용자가 정한 것만 넣는다.
+    """
+    event = notice.event
+    for mute in mutes:
+        if mute.source == event.source and (
+            mute.value is None or any(v == mute.value for _, v in _fields(event.payload))
+        ):
+            return "사용자가 끔"
+    if _declared_ad(event):
+        return "보낸 쪽이 광고라고 밝힘"
+    return None
+
+
+def screen(
+    notices: Iterable[Notice], mutes: Collection[Mute] = ()
+) -> tuple[list[Notice], list[Skipped]]:
+    """LLM에 넘길 소식과 거른 소식으로 나눈다."""
+    passed: list[Notice] = []
+    skipped: list[Skipped] = []
+    for notice in notices:
+        reason = skip_reason(notice, mutes)
+        if reason is None:
+            passed.append(notice)
+        else:
+            skipped.append(Skipped(notice, reason))
+    return passed, skipped

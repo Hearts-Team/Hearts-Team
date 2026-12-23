@@ -4,7 +4,7 @@ import pytest
 
 from app.contracts import Event, Scope
 from app.proactivity import detection
-from app.proactivity.detection import MAX_TEXT, MAX_VALUE, read, read_all
+from app.proactivity.detection import MAX_TEXT, MAX_VALUE, Mute, read, read_all, screen, skip_reason
 
 
 def make_event(payload, source="delivery"):
@@ -88,3 +88,51 @@ def test_one_failure_does_not_stop_the_rest(monkeypatch):
     notices, failures = read_all([first, broken, last])
     assert [notice.event for notice in notices] == [first, last]
     assert [(failure.event, failure.reason) for failure in failures] == [(broken, "RuntimeError")]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"subject": "(광고) 겨울 신상 할인", "body": "수신거부는 아래를 누르세요."},
+        {"message": "(광고) 오늘만 무료 배송 / 수신거부: 설정"},
+        {"subject": "(광고) Winter sale", "body": "Unsubscribe here"},
+    ],
+)
+def test_ad_declared_by_sender_is_skipped(payload):
+    assert skip_reason(read(make_event(payload))) == "보낸 쪽이 광고라고 밝힘"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"subject": "광고 시안 검토 요청", "body": "오늘 18시까지"},
+        {"subject": "Re: (광고) 문구 확인 부탁", "body": "수신거부 문구도 봐 주세요."},
+        {"subject": "(광고) 표시 문구 검토 요청", "body": "오늘까지"},
+        {"status": "주소 오류로 반송 예정", "footer": "알림 수신거부는 설정에서"},
+        {},
+    ],
+)
+def test_uncertain_notice_goes_to_the_next_step(payload):
+    assert skip_reason(read(make_event(payload))) is None
+
+
+def test_ad_is_found_even_when_the_text_was_truncated():
+    body = "상품 안내 " * MAX_VALUE + "수신거부"
+    notice = read(make_event({"subject": "(광고) 할인", "body": body}))
+    assert notice.truncated
+    assert skip_reason(notice) == "보낸 쪽이 광고라고 밝힘"
+
+
+def test_mute_applies_only_to_what_the_user_chose():
+    shop = read(make_event({"from": "shop@example.com", "subject": "새 소식"}, "gmail"))
+    coworker = read(
+        make_event({"from": "lee@example.com", "body": "shop@example.com에 답장했나요?"}, "gmail")
+    )
+    delivery = read(make_event({"from": "shop@example.com", "status": "도착"}, "delivery"))
+
+    passed, skipped = screen([shop, coworker, delivery], [Mute("gmail", "shop@example.com")])
+    assert passed == [coworker, delivery]
+    assert [(item.notice, item.reason) for item in skipped] == [(shop, "사용자가 끔")]
+
+    passed, _ = screen([shop, coworker, delivery], [Mute("gmail")])
+    assert passed == [delivery]
