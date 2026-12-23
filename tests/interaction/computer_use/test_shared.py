@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, ToolMessage
 
-from app.core.config import MAX_BROWSER_STEPS, MAX_MODEL_CALLS, MAX_TOOL_CALLS
+from app.core.config import MAX_BROWSER_STEPS
 from app.interaction.computer_use import agent, transport
 from app.playground import app
 from app.runtime import runs
@@ -58,7 +58,8 @@ def test_schedule_and_browser_share_one_loop(web_client, monkeypatch):
         config = web_client.get("/config").json()
         assert [t["name"] for t in config["tools"]] == ["get_schedule", "browser_use"]
         assert config["browser"] == {"max_steps": 10, "max_model_calls": 7, "timeout": 120}
-        assert MAX_MODEL_CALLS == MAX_TOOL_CALLS == 10
+        assert config["max_model_calls"] == 8
+        assert config["max_tool_calls"] == 6
         assert MAX_BROWSER_STEPS == 10
         start_run = web_client.post(
             "/runs", json={"message": "월요일 일정과 https://example.com 확인"}
