@@ -114,7 +114,9 @@
         const opts = [...panel.querySelectorAll('[role=option]')].filter(n=>usable(n) &&
             n.closest('[role=listbox]')===panel && local(n) &&
             (n.matches("li,div,span") || safeButton(n))).slice(0,32);
+        const count = controls.length;
         options(owner,label,opts,opts.map(n=>clean(n.innerText)),"option");
+        if (linkedQuery && controls.length > count) controls.at(-1).info.autocomplete = true;
       }
     }
   }

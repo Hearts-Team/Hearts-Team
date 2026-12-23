@@ -34,10 +34,10 @@ def page(state="ready", text="old", controls=FORM):
     )
 
 
-def exercise(responses, *choices):
+def exercise(responses, *choices, model=None):
     actions = []
     updates = []
-    model = Script(*(tool("NextStep", **choice) for choice in choices))
+    model = model or Script(*(tool("NextStep", **choice) for choice in choices))
 
     async def worker(reader, writer):
         for revision, response in enumerate(responses, 1):
@@ -96,6 +96,7 @@ def test_query_requires_the_requested_host_and_search_intent():
 
 def test_automatic_filter_needs_an_unambiguous_positive_label():
     editing = page("editing", controls=[{**FORM[0], "filled": True}, *FORM[1:]])
+    editing["form"] = {"fill": 0, "click": 1, "select": 2}
     goal = GOAL + ", 가격순"
     assert explicit_filter(editing, goal) == {"action": "select", "index": 2, "value": "가격순"}
     assert explicit_filter(editing, goal + " 말고 인기순") is None

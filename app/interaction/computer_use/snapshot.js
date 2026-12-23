@@ -126,9 +126,17 @@
     }
     controls.unshift(...extra);
   }
+  // Expose only the field kind and its position, never the input value.
+  const approved = [...forms.values()].filter(Boolean);
+  const overlay = roots.some(tree => [...tree.querySelectorAll(
+    'dialog[open],[aria-modal=true],[role=dialog],[role=alertdialog],:popover-open'
+  )].some(visible));
+  const form = !overlay && approved.length === 1 && [...approved[0]].map(([key, node]) =>
+    [key, controls.findIndex(c => c.node === node && c.action && !c.mode)]);
   return {
     links, controls,
     view: {
+      form,
       text: lines.join(" ").slice(0, 4800),
       at_end: window.scrollY + innerHeight + 5 >= document.documentElement.scrollHeight,
       links: links.map(({title,url,tab}) => ({title,url,tab})),

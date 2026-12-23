@@ -78,7 +78,8 @@ def test_bedrock_region_and_model_overrides(aws_client, monkeypatch):
     assert create_bedrock_model().model_id == "amazon.nova-lite-v1:0"
 
 
-def test_nova_planner_serializes_only_next_step(aws_client, monkeypatch):
+@pytest.mark.parametrize("form", [False, True])
+def test_nova_planner_serializes_one_tool(aws_client, monkeypatch, form):
     from app.interaction.computer_use.agent import Planner
     from app.runtime.runs import build_browser_model, build_model
 
@@ -90,17 +91,22 @@ def test_nova_planner_serializes_only_next_step(aws_client, monkeypatch):
     aws_client.return_value = client
     requests = []
 
+    name = "NextPlan" if form else "NextStep"
+    first = dict(action="fill", index=0, value="연필") if form else dict(action="follow", index=0)
+
     def capture(params, **kwargs):
         requests.append(params)
         step = {
             "toolUseId": "call-1",
-            "name": "NextStep",
-            "input": {"action": "follow", "index": 0},
+            "name": name,
+            "input": {"actions": [first, dict(action="check", index=1, value="on")]}
+            if form
+            else first,
         }
         return AWSResponse(params["url"], 200, {}, None), response({"toolUse": step}, "tool_use")
 
     client.meta.events.register("before-call.bedrock-runtime.Converse", capture)
-    planner = Planner(build_browser_model, "상품을 찾아줘")
+    planner = Planner(build_browser_model, "example.com에서 연필 찾아줘. 재고 있는 것만")
     page = dict(
         url="https://example.com/?secret=redacted",
         title="Shop",
@@ -108,11 +114,18 @@ def test_nova_planner_serializes_only_next_step(aws_client, monkeypatch):
         links=["상품"],
         revision=1,
     )
-    assert asyncio.run(planner.choose(page, [], "open")) == {
-        "action": "follow",
-        "index": 0,
-        "revision": 1,
-    }
+    if form:
+        page.update(
+            state="ready",
+            form=dict(fill=0, check=1, click=2),
+            controls=[
+                dict(role="searchbox", name="검색", action="fill", filled=False),
+                dict(role="checkbox", name="재고 있음", action="check", checked=False),
+                dict(role="button", name="검색"),
+            ],
+        )
+    assert asyncio.run(planner.choose(page, [], "open")) == {**first, "revision": 1}
+    assert bool(planner.pending) is form
     (request,) = requests
     assert "apac.amazon.nova-lite-v1" in request["url"]
     body = json.loads(request["body"])
@@ -120,10 +133,15 @@ def test_nova_planner_serializes_only_next_step(aws_client, monkeypatch):
     assert body["projectIdentifier"] == "proj_test"
     assert body["inferenceConfig"]["maxTokens"] == 1024
     assert body["inferenceConfig"]["temperature"] == 0
-    assert body["toolConfig"]["toolChoice"] == {"tool": {"name": "NextStep"}}
+    assert body["toolConfig"]["toolChoice"] == {"tool": {"name": name}}
     (spec,) = body["toolConfig"]["tools"]
-    assert spec["toolSpec"]["name"] == "NextStep"
-    assert set(spec["toolSpec"]["inputSchema"]["json"]) == {"type", "required", "properties"}
+    assert spec["toolSpec"]["name"] == name
+    schema = spec["toolSpec"]["inputSchema"]["json"]
+    assert set(schema) == {"type", "required", "properties"}
+    if form:
+        actions = schema["properties"]["actions"]
+        assert actions["type"] == "array" and actions["items"]["required"] == ["action"]
+        assert "click" not in actions["items"]["properties"]["action"]["enum"]
     assert build_model("bedrock").model_id == "global.amazon.ergo-1.0"
 
 

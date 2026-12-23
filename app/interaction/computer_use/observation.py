@@ -70,6 +70,7 @@ class Observation:
         self.controls: list[Target] = []
         self.links: list[Target] = []
         self.view = {"links": [], "controls": [], "frames": []}
+        self.forms = []
         self.blocked = False
 
     async def dispose(self):
@@ -131,6 +132,8 @@ class Observation:
         for i, link in enumerate(view["links"]):
             if https(link["url"]) and link["url"] != url:
                 self.links.append(Target(frame, url, handle, i, link))
+        if writable and view.get("form"):
+            self.forms.append((handle, view["form"]))
         for i, info in enumerate(view["controls"]):
             endpoint = info.pop("endpoint", None)
             mode = info.pop("mode", None)
@@ -179,8 +182,53 @@ class Observation:
         if len(self.controls) > 32:
             self.controls.sort(key=lambda t: not t.info.get("action"))
         self.controls = self.controls[:32]
+        # Remap after deduplication, frame merging and truncation. A missing or
+        # disabled field disqualifies the whole form from automatic execution.
+        if len(self.forms) == 1:
+            handle, fields = self.forms[0]
+            positions = {
+                t.position: i
+                for i, t in enumerate(self.controls)
+                if t.handle is handle and t.info.get("action") and not t.mode
+            }
+            if all(pos in positions for _, pos in fields):
+                self.view["form"] = {key: positions[pos] for key, pos in fields}
         # The planner may narrow its copy of the controls. Retain the original fingerprint.
         self.view["controls"] = [t.info.copy() for t in self.controls]
+
+    async def continues_form(self, current: "Observation", action: dict) -> bool:
+        """Verify the edit itself and every other field across the two real DOM snapshots."""
+        form, updated = self.view["form"], current.view.get("form")
+        index = action["index"]
+        if self.url != current.url or not updated or form.keys() != updated.keys():
+            return False
+        # An autocomplete list can shift indices. Match by field, then prove node
+        # identity below. A queued plan additionally requires unchanged indices.
+        field = next((key for key, pos in form.items() if pos == index), None)
+        if field is None:
+            return False
+        before, after = self.controls[index], current.controls[updated[field]]
+        if before.frame is not after.frame or before.url != after.url:
+            return False
+        try:
+            return await before.handle.evaluate(
+                """(s,[t,i,j,kind,value])=>{
+                  const a=s.controls[i], b=t.controls[j];
+                  if (a.node!==b.node || a.endpoint!==b.endpoint || a.state.length!==b.state.length)
+                    return false;
+                  return a.state.every(([node,old,checked],k)=>{
+                    const [next,actual,on]=b.state[k];
+                    if (node!==next || !node.isConnected) return false;
+                    if (node!==a.node) return actual===old && on===checked;
+                    if (kind==="check") return on===(value==="on") && actual===old;
+                    if (kind==="select") return next.selectedOptions[0]?.label===value;
+                    return actual===value;
+                  });
+                }""",
+                [after.handle, before.position, after.position, action["action"], action["value"]],
+            )
+        except PlaywrightError:
+            return False
 
     async def resolve(self, current: "Observation", action: dict):
         """Reject replaced frames, moved options and targets covered by other elements."""
@@ -188,6 +236,9 @@ class Observation:
         follow = action["action"] == "follow"
         old, new = (self.links, current.links) if follow else (self.controls, current.controls)
         if self.url != current.url or i >= len(old):
+            raise StaleTarget
+        if not follow and i in self.view.get("form", {}).values() and not current.view.get("form"):
+            # A modal, second form or hidden field appeared since approval.
             raise StaleTarget
         a = old[i]
         # Inserting a sibling can move an otherwise identical node. Match the
