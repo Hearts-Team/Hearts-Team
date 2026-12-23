@@ -1,0 +1,90 @@
+from uuid import uuid4
+
+import pytest
+
+from app.contracts import Event, Scope
+from app.proactivity import detection
+from app.proactivity.detection import MAX_TEXT, MAX_VALUE, read, read_all
+
+
+def make_event(payload, source="delivery"):
+    return Event(
+        event_id=uuid4(),
+        scope=Scope(user_id=uuid4(), assistant_id=uuid4(), account_id=uuid4()),
+        source=source,
+        event_type="updated",
+        resource_id="r1",
+        revision="1",
+        occurred_at="2030-04-08T11:10:00+09:00",
+        payload=payload,
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "payload"),
+    [
+        ("gmail", {"subject": "안내드립니다", "body": "신청 서류는 오늘 18시까지"}),
+        ("calendar", {"title": "치과", "starts_at": "2030-04-10T15:00+09:00"}),
+        ("calendar", {"summary": "치과", "starts_at": "2030-04-10T15:00+09:00"}),
+        ("처음 보는 서비스", {"아무 이름": "값", "count": 3, "ok": False}),
+    ],
+)
+def test_any_source_keeps_every_field(source, payload):
+    event = make_event(payload, source)
+    notice = read(event)
+    for name, value in payload.items():
+        assert name in notice.text
+        assert (value if isinstance(value, str) else str(value).lower()) in notice.text
+    assert notice.event is event
+    assert not notice.truncated
+
+
+def test_nested_and_empty_values_are_not_dropped():
+    notice = read(make_event({"order": {"items": [{"name": "운동화"}], "eta": None}, "tags": []}))
+    assert notice.text.splitlines() == [
+        'order.items[0].name: "운동화"',
+        "order.eta: null",
+        "tags: []",
+    ]
+
+
+def test_empty_payload_is_empty_text():
+    assert read(make_event({})).text == ""
+
+
+def test_long_value_does_not_push_out_other_fields():
+    """첨부 파일이 앞에 있어도 뒤의 제목은 남고, 잘렸다는 표시가 남는다."""
+    notice = read(make_event({"attachment": "A" * 400_000, "subject": "사진"}))
+    assert 'subject: "사진"' in notice.text
+    assert "원래 400000자" in notice.text
+    assert notice.truncated
+    assert len(notice.text) < MAX_VALUE + 100
+
+
+def test_too_many_fields_stop_at_the_limit():
+    notice = read(make_event({f"field{i}": "값" * 100 for i in range(1_000)}))
+    assert notice.truncated
+    assert notice.text.endswith("(이후 필드 생략)")
+    assert len(notice.text) < MAX_TEXT + 100
+
+
+def test_value_cannot_pretend_to_be_another_field():
+    """본문에 줄을 바꿔 'status: ...'를 적어도 진짜 필드처럼 보이지 않는다."""
+    notice = read(make_event({"body": "안녕하세요\nstatus: 배송 완료", "status": "반송 예정"}))
+    assert [line for line in notice.text.splitlines() if line.startswith("status:")] == [
+        'status: "반송 예정"'
+    ]
+
+
+def test_one_failure_does_not_stop_the_rest(monkeypatch):
+    first, broken, last = (make_event({"n": n}) for n in range(3))
+
+    def fail_on_broken(event):
+        if event is broken:
+            raise RuntimeError("읽기 실패")
+        return read(event)
+
+    monkeypatch.setattr(detection, "read", fail_on_broken)
+    notices, failures = read_all([first, broken, last])
+    assert [notice.event for notice in notices] == [first, last]
+    assert [(failure.event, failure.reason) for failure in failures] == [(broken, "RuntimeError")]
