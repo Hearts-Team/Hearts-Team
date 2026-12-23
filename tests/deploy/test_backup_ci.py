@@ -1,6 +1,6 @@
 """Exercise the deployment boundary without AWS credentials or network calls."""
 
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import pytest
 from botocore.exceptions import WaiterError
@@ -150,7 +150,11 @@ def test_only_the_reviewed_update_runs_and_restore_is_checked(aws, bucket_only):
     request = cfn.create_change_set.call_args.kwargs
     assert request["ChangeSetType"] == "UPDATE"
     assert request["Parameters"][0] == {"ParameterKey": "InstanceId", "UsePreviousValue": True}
-    cfn.execute_change_set.assert_called_once_with(StackName="stack", ChangeSetName="plan")
+    assert request["ChangeSetName"].startswith("backup-ci-")
+    ref = {"StackName": "stack", "ChangeSetName": request["ChangeSetName"]}
+    cfn.get_waiter.return_value.wait.assert_any_call(**ref, WaiterConfig=ANY)
+    cfn.describe_change_set.assert_called_once_with(**ref)
+    cfn.execute_change_set.assert_called_once_with(**ref)
     if bucket_only:
         ssm.start_associations_once.assert_called_once_with(AssociationIds=["association"])
     else:
@@ -166,13 +170,48 @@ def test_no_change_checks_restore_without_executing(aws):
         name="ChangeSetCreateComplete",
         reason="FAILED",
         last_response={
+            "StackId": "stack",
+            "ChangeSetId": "plan",
             "Status": "FAILED",
             "StatusReason": "The submitted information didn't contain changes.",
         },
     )
     backup_ci.deploy(cfn, ssm, "host")
+    name = cfn.create_change_set.call_args.kwargs["ChangeSetName"]
+    cfn.delete_change_set.assert_called_once_with(StackName="stack", ChangeSetName=name)
     cfn.execute_change_set.assert_not_called()
     ssm.list_command_invocations.assert_called_once()
+
+
+def test_no_change_never_deletes_an_unrelated_plan(aws):
+    cfn, ssm = aws
+    cfn.get_waiter.return_value.wait.side_effect = WaiterError(
+        name="ChangeSetCreateComplete",
+        reason="FAILED",
+        last_response={
+            "StackId": "stack",
+            "ChangeSetId": "other",
+            "Status": "FAILED",
+            "StatusReason": "The submitted information didn't contain changes.",
+        },
+    )
+    with pytest.raises(WaiterError):
+        backup_ci.deploy(cfn, ssm, "host")
+    cfn.delete_change_set.assert_not_called()
+    cfn.execute_change_set.assert_not_called()
+
+
+def test_access_denied_is_not_an_empty_change_set(aws):
+    cfn, ssm = aws
+    cfn.get_waiter.return_value.wait.side_effect = WaiterError(
+        name="ChangeSetCreateComplete",
+        reason="AccessDenied",
+        last_response={"Error": {"Code": "AccessDenied"}},
+    )
+    with pytest.raises(WaiterError):
+        backup_ci.deploy(cfn, ssm, "host")
+    cfn.delete_change_set.assert_not_called()
+    cfn.execute_change_set.assert_not_called()
 
 
 def test_failed_restore_blocks_deployment_even_if_ssm_reports_success(aws):

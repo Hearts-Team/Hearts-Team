@@ -128,9 +128,11 @@ def deploy(cfn, ssm, instance):
     script = (DEPLOY / "postgres-backup.sh").read_text()
     if not 0 < len(script.encode()) <= 4096:
         raise ValueError("BackupScript must be 1–4096 bytes")
+    # Keep the short name for IAM's cloudformation:ChangeSetName condition.
+    # Check the immutable change set ARN separately before acting on a plan.
+    ref = {"StackName": stack_id, "ChangeSetName": f"backup-ci-{uuid4().hex}"}
     created = cfn.create_change_set(
-        StackName=stack_id,
-        ChangeSetName=f"backup-ci-{uuid4().hex}",
+        **ref,
         ChangeSetType="UPDATE",
         TemplateBody=(DEPLOY / "postgres-backup.yml").read_text(),
         Parameters=[
@@ -140,7 +142,6 @@ def deploy(cfn, ssm, instance):
         ],
         ResourceTypes=["AWS::SSM::Association", "AWS::S3::Bucket", "AWS::S3::BucketPolicy"],
     )
-    ref = {"StackName": stack_id, "ChangeSetName": created["Id"]}
     print(f"Reviewing {created['Id']}", flush=True)
     try:
         cfn.get_waiter("change_set_create_complete").wait(
@@ -148,8 +149,13 @@ def deploy(cfn, ssm, instance):
         )
     except WaiterError as exc:
         failure = exc.last_response or {}
-        if failure.get("Status") != "FAILED" or not failure.get("StatusReason", "").startswith(
-            "The submitted information didn't contain changes"
+        if (
+            failure.get("StackId") != stack_id
+            or failure.get("ChangeSetId") != created["Id"]
+            or failure.get("Status") != "FAILED"
+            or not failure.get("StatusReason", "").startswith(
+                "The submitted information didn't contain changes"
+            )
         ):
             raise
         cfn.delete_change_set(**ref)
