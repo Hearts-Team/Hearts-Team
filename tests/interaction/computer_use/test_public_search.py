@@ -47,6 +47,67 @@ document.querySelector('form').onsubmit = event => {
 """
 
 
+def test_warm_worker_resets_storage_and_restarts_after_a_disconnect(monkeypatch):
+    from playwright.async_api import BrowserContext, BrowserType
+
+    from app.interaction.computer_use import agent, worker
+
+    launches = []
+    launch = BrowserType.launch
+    new_page = BrowserContext.new_page
+
+    async def tracked_launch(self, **kwargs):
+        browser = await launch(self, **kwargs)
+        launches.append(browser)
+        return browser
+
+    async def isolated_page(context):
+        async def fixture(route):
+            if route.request.url != SHOP:
+                return await route.abort()
+            await route.fulfill(
+                content_type="text/html",
+                body="""<main></main><script>
+              document.querySelector("main").textContent =
+                localStorage.test || document.cookie ? "leaked" : "clean";
+              document.cookie="test=1"; localStorage.test="1";
+            </script>""",
+            )
+
+        await context.route("**/*", fixture)
+        return await new_page(context)
+
+    monkeypatch.setattr(BrowserType, "launch", tracked_launch)
+    monkeypatch.setattr(BrowserContext, "new_page", isolated_page)
+
+    async def scenario(d):
+        service = asyncio.create_task(worker.serve(d))
+        try:
+            async with asyncio.timeout(20):
+                while not (d / "worker.sock").exists():
+                    if service.done():
+                        await service
+                    await asyncio.sleep(0.01)
+                assert len(launches) == 1
+                for i in range(3):
+                    if i == 2:
+                        await launches[0].close()
+                    answer = await agent.browser_tool(
+                        lambda: None, task(), lambda *_: None, d
+                    ).ainvoke({"target": SHOP})
+                    assert json.loads(answer)["pages"][0]["text"] == "clean"
+                    while launches[-1].contexts:
+                        await asyncio.sleep(0.01)
+                    assert len(launches) == (2 if i == 2 else 1)
+        finally:
+            service.cancel()
+            await asyncio.gather(service, return_exceptions=True)
+        assert not launches[-1].is_connected()
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as d:
+        asyncio.run(scenario(Path(d)))
+
+
 def test_run_uses_separate_planner_and_verifies_delayed_results(monkeypatch):
     from playwright.async_api import BrowserContext
 

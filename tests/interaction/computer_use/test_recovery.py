@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from botocore.exceptions import ClientError
 
 from app.interaction.computer_use import agent
 from app.interaction.computer_use.actions import NextStep, explicit_filter
@@ -142,9 +143,109 @@ def test_new_target_after_stale_and_no_old_result_on_model_failure():
     assert not result["pages"] and result["reason"] == "model_error"
 
 
+def test_unrequested_deep_link_is_explained_without_opening_worker(tmp_path):
+    browser = agent.browser_tool(lambda: None, task(), lambda *_: None, tmp_path)
+    result = asyncio.run(browser.ainvoke({"target": URL + "not-requested"}))
+    assert json.loads(result)["reason"] == "invalid_target"
+    assert "not-requested" not in result
+
+
 def test_worker_queue_timeout_and_refusal_are_distinct(monkeypatch):
     refused, *_ = exercise([{"error": "site_blocked"}])
     assert refused["status"] == "failed" and refused["reason"] == "site_blocked"
     monkeypatch.setattr(agent, "BROWSER_TIMEOUT", 0.2)
     queue, *_ = exercise(["queue"])
     assert queue["reason"] == "worker_busy"
+
+
+def test_link_failure_can_recover_but_never_reissues_the_same_move():
+    results = dict(page(controls=[]), links=["첫 번째", "두 번째"])
+    answer = dict(page(text="정답", controls=[]), url=URL + "answer")
+    broken = {"error": "http_error"}
+    first = {"action": "follow", "index": 0}
+    data, actions, _ = exercise(
+        [results, broken, results, answer], first, {"action": "follow", "index": 1}
+    )
+    assert [a["action"] for a in actions] == ["open", "follow", "back", "follow"]
+    assert data["status"] == "observed"
+    assert [p["text"] for p in data["pages"]] == ["old", "정답"]
+    repeated, actions, _ = exercise([results, broken, results, answer], first, first)
+    assert repeated["reason"] == "repeated"
+    assert len(actions) == 3
+    blocked, actions, _ = exercise([results, {"error": "site_blocked"}, results], first)
+    assert blocked["reason"] == "site_blocked" and len(actions) == 2
+
+
+def test_same_scroll_can_change_course_but_cannot_spin():
+    screen = dict(page(controls=[]), at_end=False, links=["다음"])
+    scroll = {"action": "scroll"}
+    ok, actions, _ = exercise(
+        [screen, screen, page(controls=[], text="found")], scroll, {"action": "follow", "index": 0}
+    )
+    assert ok["status"] == "observed" and len(actions) == 3
+    failed, actions, _ = exercise([screen, screen, screen], scroll, scroll)
+    assert failed["reason"] == "repeated" and len(actions) == 2
+
+
+def test_broken_link_stays_blocked_after_results_move_and_no_false_success():
+    results = dict(page(controls=[]), links=["오류", "다른 링크"])
+    reordered = dict(results, links=["다른 링크", "오류"])
+    responses = [results, {"error": "http_error"}, reordered]
+    first = {"action": "follow", "index": 0}
+    failed, actions, _ = exercise(responses, first, {"action": "follow", "index": 1})
+    assert failed["reason"] == "repeated" and len(actions) == 3
+    partial, _, _ = exercise(responses, first, {"action": "done"})
+    assert partial["status"] == "partial" and partial["reason"] == "http_error"
+
+
+def test_retry_counts_against_planner_budget_and_never_retries_iam():
+    async def scenario():
+        busy = ClientError({"Error": {"Code": "ThrottlingException"}}, "Converse")
+        denied = ClientError({"Error": {"Code": "AccessDeniedException"}}, "Converse")
+        model = Script(
+            busy, tool("NextStep", action="done"), denied, busy, tool("NextStep", action="done")
+        )
+        planner = agent.Planner(lambda: model, GOAL)
+        assert (await planner.choose(page(), [], "open"))["action"] == "done"
+        assert planner.calls == 2
+        with pytest.raises(agent.StopBrowsing, match="model_denied"):
+            await planner.choose(page(), [], "open")
+        assert planner.calls == 3
+        planner.calls = agent.MAX_BROWSER_MODEL_CALLS - 1
+        with pytest.raises(agent.StopBrowsing, match="model_busy"):
+            await planner.choose(page(), [], "open")
+        assert planner.calls == agent.MAX_BROWSER_MODEL_CALLS and len(model.replies) == 1
+
+    asyncio.run(scenario())
+
+
+def test_metrics_allow_only_durations_and_known_outcomes(caplog):
+    caplog.set_level("INFO", logger="uvicorn.error.hearts.browser")
+    data, _, _ = exercise(
+        [
+            dict(
+                page(text="fixture content", controls=[]),
+                timings_ms={
+                    "wait": 11,
+                    "capture": 2,
+                    "action": "private payload",
+                    "untrusted": "unknown key",
+                },
+            )
+        ]
+    )
+    assert data["status"] == "observed" and "timings_ms" not in str(data)
+    record = json.loads(caplog.records[-1].message)
+    assert record["steps"] == 1 and record["model_calls"] == 0
+    assert record["ms"]["wait"] == 11 and set(record["ms"]) == {"wait", "capture", "total"}
+    for token in (URL, "연필", "fixture content", "private payload", "unknown key"):
+        assert token not in caplog.text
+
+
+def test_compact_control_list_keeps_worker_indices():
+    noise = {"role": "combobox", "name": "menu", "options": ["unrelated"]}
+    screen = page(controls=[noise] * 10 + FORM)
+    model = Script(tool("NextStep", action="fill", index=10, value="연필"))
+    planner = agent.Planner(lambda: model, GOAL)
+    assert asyncio.run(planner.choose(screen, [], "open"))["index"] == 10
+    assert "unrelated" not in model.calls[-1][-1].text

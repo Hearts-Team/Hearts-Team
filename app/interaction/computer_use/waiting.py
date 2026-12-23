@@ -7,12 +7,17 @@ from playwright.async_api import Frame, Page
 
 SAMPLE = r"""() => {
   const visible = el => el && el.getClientRects().length && el.checkVisibility({visibilityProperty:true});
-  const find = selector => [...document.querySelectorAll(selector)].find(visible);
-  const results = find('[data-results],#results,#search-results,#main_pack,[role=list],output');
+  const find = (selector, root=document) => [...root.querySelectorAll(selector)].find(visible);
+  const primary = find('[data-results],#results,#search-results,#main_pack');
+  const results = primary || find('[role=list],output');
   const text = (results || document.body || document.documentElement).innerText.trim().slice(0, 12000);
-  const empty = !!find('[data-empty=true],.no-results,#no-results') ||
+  // A sidebar can keep loading after the answer is ready. A generic list alone
+  // isn't enough to scope loading indicators (it could be the page navigation).
+  const scope = primary || document;
+  const empty = !!find('[data-empty=true],.no-results,#no-results',scope) ||
     /^(검색\s*)?결과(가|를)?\s*(없|찾을 수 없)|^no (matching )?results\b/im.test(text);
-  const busy = !!find('[aria-busy=true],[role=progressbar],[data-loading=true],.loading,#loading') ||
+  const loading = '[aria-busy=true],[role=progressbar],[data-loading=true],.loading,#loading';
+  const busy = !!primary?.closest(loading) || !!find(loading,scope) ||
     /^(loading[.… ]*|로딩 중[.… ]*|검색 중[.… ]*)$/i.test(text);
   return {text, empty, busy, present:!!results};
 }"""

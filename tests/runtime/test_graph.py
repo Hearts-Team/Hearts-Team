@@ -63,6 +63,25 @@ def test_each_observation_goes_back_to_model(task):
     ]
 
 
+@pytest.mark.parametrize("count", [20, 21])
+def test_default_tool_budget_is_cumulative_and_rejects_overflow_before_dispatch(task, count):
+    def batch(start, end):
+        return AIMessage(
+            content="", tool_calls=[lookup(str(i)).tool_calls[0] for i in range(start, end)]
+        )
+
+    model = model_with(batch(0, 10), batch(10, count), AIMessage(content="done"))
+    events = []
+    runtime = AgentRuntime(model, read_tools=[read_calendar])
+    result = asyncio.run(runtime.run(task, on_event=events.append))
+    if count == 20:
+        assert result.status == TaskStatus.COMPLETED
+        assert events[-1].tool_calls == 20
+    else:
+        assert result.status == TaskStatus.FAILED
+        assert events[-1].tool_calls == 10
+
+
 def test_unknown_tool_stops_before_execution(task):
     model = model_with(lookup("a", "calendar_delete"))
     events = []
