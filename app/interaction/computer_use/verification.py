@@ -9,6 +9,7 @@ REASONS = {
     "worker_busy": "다른 웹 조회가 끝나기를 기다리다 시간이 지났어요",
     "worker_unavailable": "브라우저 연결이 끊겼어요",
     "site_blocked": "사이트에서 접근을 제한했어요",
+    "site_unavailable": "사이트의 오류 또는 점검 화면이 열려 결과를 확인하지 못했어요",
     "http_error": "사이트가 오류를 반환했어요",
     "navigation_timeout": "페이지를 여는 시간이 초과됐어요",
     "navigation_failed": "페이지를 열지 못했어요",
@@ -48,6 +49,13 @@ class Evidence:
 
     def observe(self, page: dict, action: str):
         state = page.get("state", "ready")
+        # Naver Shopping redirects to a static error page with HTTP 200.
+        url = urlsplit(page["url"])
+        if (
+            url.hostname == "shopv.pstatic.net"
+            and url.path == "/web/maintenance/internal-error.html"
+        ):
+            raise StopBrowsing("site_unavailable")
         if state in {"loading", "stale"}:
             return
         if state not in {"editing", "ready", "empty"}:
