@@ -23,6 +23,8 @@ jobs:
       - run: uv run --locked ruff check .
       - run: uv run --locked ruff format --check .
       - run: uv run --locked pytest -q
+      - name: Check PostgreSQL backup and isolated restore without AWS
+        run: uv run --locked bash tests/deploy/postgres-backup.sh
 
   gitleaks:
     name: Gitleaks
@@ -105,11 +107,12 @@ jobs:
   deploy:
     name: Deploy dev
     needs: [check, gitleaks, docker]
-    if: github.ref == 'refs/heads/dev' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/dev' && vars.AWS_DEPLOY_ROLE_ARN != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     concurrency: hearts-dev
     permissions:
+      actions: read
       contents: read
       id-token: write
     steps:
@@ -117,6 +120,34 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: test "$(gh api "repos/$GITHUB_REPOSITORY/branches/dev" --jq .commit.sha)" = "$GITHUB_SHA"
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect pending backup changes since the last successful dev push
+        id: backup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=dev&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty')
+          required=true
+          if [[ "$GITHUB_EVENT_NAME" == push && -n "$base" ]] && git merge-base --is-ancestor "$base" HEAD; then
+            # Reconcile on first installation too, even if the backup script merged earlier.
+            changed=$(git rev-list -1 --full-history "$base..HEAD" -- \
+              deploy/postgres-backup.yml deploy/postgres-backup.sh deploy/backup_ci.py)
+            if [[ -z "$changed" ]]; then required=false; fi
+          fi
+          echo "required=$required" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v7
+        if: steps.backup.outputs.required == 'true'
+        with:
+          python-version: "3.13"
+      - name: Install locked AWS SDK
+        if: steps.backup.outputs.required == 'true'
+        run: |
+          python -m pip install uv==0.14.0
+          uv sync --locked --no-dev
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dev-api
@@ -125,6 +156,16 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ap-northeast-2
+      - name: Update backup policy and verify restore before API rollout
+        if: steps.backup.outputs.required == 'true'
+        env:
+          DEV_INSTANCE_ID: ${{ vars.DEV_INSTANCE_ID }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/dev" --jq .commit.sha)" = "$GITHUB_SHA"
+          env -u GH_TOKEN .venv/bin/python deploy/backup_ci.py
+          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/dev" --jq .commit.sha)" = "$GITHUB_SHA"
       - name: Deploy the tested image and Compose file together
         env:
           INSTANCE: ${{ vars.DEV_INSTANCE_ID }}
