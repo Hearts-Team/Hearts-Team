@@ -1,51 +1,86 @@
 #!/usr/bin/env bash
 # Run from the project directory. Stage the verified file on the same filesystem.
 set -euo pipefail
-candidate=${1:?expected a local API image}
+candidate=${1:?expected an API image}
 incoming=${2:?expected a staged Compose file}
 exec 9>.deploy.lock
 flock -n 9 || { echo 'Another deployment is running' >&2; exit 1; }
 
-docker image inspect "$candidate" >/dev/null
-# Resolve variables from the project directory without printing the server's secrets.
-API_IMAGE="$candidate" docker compose --project-directory "$PWD" -f "$incoming" --profile db config --format json |
-  jq -e --arg image "$candidate" '.services.api.image == $image and .services.db != null' >/dev/null
+stage=$(dirname "$incoming")
+backup="$stage/previous.yml"
+has_browser() { grep -q '^  browser:$' "$1"; }
 
 previous=
-backup="$(dirname "$incoming")/previous.yml"
+previous_health=
 if [[ -f docker-compose.yml ]]; then
   previous=$(docker compose ps -a -q api)
   if [[ -n $previous ]]; then
-    previous=$(docker inspect "$previous" | jq -er '.[0].Config.Image')
+    info=$(docker inspect "$previous" | jq -er '.[0] | [.Config.Image, .State.Health.Status] | @tsv')
+    IFS=$'\t' read -r previous previous_health <<< "$info"
   fi
   cp -p docker-compose.yml "$backup"
 fi
 
-start_api() {
-  API_IMAGE=$1 docker compose up -d --no-build --pull never --no-deps --wait --wait-timeout 60 api
+# CI uses a locally built tag. Only the SSM document supplies the retention script.
+new_image=0
+if [[ $# == 3 ]]; then
+  source "$3"
+  prepare_image
+fi
+docker image inspect "$candidate" >/dev/null
+if has_browser "$incoming"; then
+  # Never run the worker unsandboxed. Pin the host profile before Compose reads it.
+  profile="$stage/chromium-v1.json"
+  docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --entrypoint cat "$candidate" /service/chromium-v1.json > "$profile"
+  echo "86590fc975e401a658beebd590ce31c1bf675f6a806c3775333a6d87c3e8fe34  $profile" | sha256sum -c -
+  mv -f "$profile" chromium-v1.json
+fi
+API_IMAGE="$candidate" docker compose --project-directory "$PWD" -f "$incoming" --profile db --profile browser config --format json |
+  jq -e --arg image "$candidate" '.services.api.image == $image and .services.db != null and
+    (.services.browser == null or (.services.browser.image == $image and .services.browser.network_mode == "none"))' >/dev/null
+
+start_services() {
+  local services=(api) enabled=0
+  if has_browser docker-compose.yml; then
+    services+=(browser)
+    enabled=1
+  fi
+  HEARTS_BROWSER="$enabled" API_IMAGE="$1" docker compose --profile browser up -d \
+    --no-build --pull never --no-deps --wait --wait-timeout 90 "${services[@]}"
 }
 
 rollback() {
   echo 'Deployment failed. Restoring previous Compose configuration.' >&2
+  if [[ $started == 1 ]]; then
+    if has_browser docker-compose.yml && ! has_browser "$backup"; then
+      docker compose --profile browser rm -sf browser || true
+    fi
+    if [[ -z $previous ]]; then
+      docker compose rm -sf api || true
+    fi
+  fi
   if [[ -f $backup ]]; then
     mv -f "$backup" docker-compose.yml
   else
     rm -f docker-compose.yml
   fi
-  if [[ -n $previous && $api_started == 1 ]]; then
-    start_api "$previous"
+  if [[ -n $previous && $started == 1 ]]; then
+    start_services "$previous"
   fi
+  if [[ $new_image == 1 ]]; then discard_failed; fi
 }
 
-api_started=0
+started=0
 mv -f "$incoming" docker-compose.yml
 trap rollback EXIT
 docker compose --profile db up -d --no-recreate --wait --wait-timeout 90 db
-api_started=1
-if ! start_api "$candidate"; then
-  if [[ -z $previous ]]; then
-    docker compose rm -sf api
-  fi
-  exit 1
+started=1
+start_services "$candidate"
+if [[ -f $backup ]] && has_browser "$backup" && ! has_browser docker-compose.yml; then
+  docker compose --project-directory "$PWD" -f "$backup" --profile browser rm -sf browser
 fi
 trap - EXIT
+if [[ $# == 3 ]]; then
+  retain_releases || echo 'Warning: image retention incomplete, deployment remains healthy' >&2
+fi

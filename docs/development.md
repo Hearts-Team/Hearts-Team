@@ -71,33 +71,74 @@ API 기동이나 상태 확인에 실패하면 이전 Compose 파일과 이미�
 PostgreSQL은 교체하지 않습니다. 볼륨은 같은 서버에서 유지되지만 백업이 아니므로
 서버를 교체하거나 삭제하기 전에 데이터를 따로 보존합니다. 서버에서 `down --volumes`를 실행하지 않습니다.
 
+### 개발 이미지 자동 정리
+
+- ECR `hearts-dev`는 태그가 있는 이미지 중 최근에 푸시한 5개를 보관합니다.
+  한 번의 배포에 여러 매니페스트가 생성될 수 있어 태그 없는 항목은 별도로 집계합니다.
+  푸시한 지 하루가 지난 태그 없는 이미지는 참조가 해제되면 정리 대상이 됩니다.
+  [ECR 수명 주기 정책](https://docs.aws.amazon.com/AmazonECR/latest/userguide/LifecyclePolicies.html)은 비동기로 실행됩니다.
+  콘솔에서 전체 개수 대신 태그가 있는 이미지와 정책 미리보기의 만료 대상을 확인합니다.
+- EC2는 API와 브라우저 워커가 공유하는 이미지 중 현재와 직전 정상 버전 두 개를 보관합니다.
+  Compose 상태 검사 통과 후 두 다이제스트와 직전 Compose 원본을
+  `/opt/hearts/.hearts-releases.json`에 함께 저장합니다. 같은 이미지로 재배포하면 이전 기록을 유지합니다.
+- 새 브라우저 이미지 다운로드 전에 `/var/lib/containerd`의 여유 공간이 2,200MiB 미만이면
+  실행 중인 API와 보관 기록이 일치할 때만 미사용 이미지를 먼저 정리합니다.
+  그래도 부족하면 서비스를 교체하기 전에 중단합니다. 첫 적용 때 이력이 없으면 선제 삭제하지 않습니다.
+- 배포 실패 시 먼저 복구를 시도하고 이번에 새로 받은 미사용 이미지 하나만 정리합니다.
+  실행 중이거나 중지된 컨테이너가 참조하는 이미지, 별도 태그가 붙은 이미지, 다른 저장소,
+  PostgreSQL과 볼륨은 정리 대상에서 제외합니다. 정리 오류는 SSM에 경고를 남기며 정상 배포를 되돌리지 않습니다.
+
 ### 기존 서버 전환
 
-기존 문서가 `Digest`만 받는 서버는 첫 배포 전에 한 번 변경 세트를 만듭니다.
+자동 정리를 적용하려면 아래와 같이 두 스크립트를 전달해 CloudFormation 변경 세트를 만듭니다.
+GitHub Actions로 앱을 배포해도 스택과 SSM 문서는 자동 갱신되지 않습니다.
 기존 VPC, 서브넷, OIDC 설정은 유지합니다. 배포가 진행 중일 때는 전환하지 않습니다.
 
+#### 기존 8GiB 루트 디스크를 20GiB로 확장할 때
+
+이 절차는 원래 8GiB로 생성한 Ubuntu 호스트에 적용합니다. 새 서버는 아래 새 서버 생성 절차를 사용합니다.
+기존 인스턴스의 [시작 디스크 설정 변경](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-ec2-instance-ebs.html)은
+인스턴스 교체로 이어질 수 있습니다. 기존 호스트에는 반드시 `ExistingRootVolumeId`를 지정해 시작 설정을 8GiB로 유지합니다.
+**확장 후에도 해당 값을 유지합니다.** 이 값을 비우면 인스턴스가 교체될 수 있습니다.
+
+1. 배포를 멈춘 상태에서 복구 가능한 DB 백업 또는 스냅샷을 확인합니다. 아래 작업은 백업을 생성하지 않습니다.
+2. 변경 세트에서 `DevHost` 교체·삭제가 없는지 확인합니다. `RootExpansionRole`과 `RootExpansionFunction`은 현재 인스턴스의 `/dev/sda1`에 연결된 gp3 볼륨만 확장합니다. EC2 앱 역할에는 권한을 추가하지 않습니다.
+3. 실행 시 `ExpandRootDisk`가 EBS를 확장하고 `ExpandRootFilesystem`이 SSM에서 볼륨 일련번호와 루트 마운트를 검사한 뒤 `growpart`, `resize2fs`를 실행합니다. 대상은 `/dev/nvme0n1p1`의 ext4입니다.
+4. 스택 완료 후 `lsblk`, `df -h /`로 디스크 20GiB 및 부팅 파티션 등을 제외한 실제 용량을 확인합니다.
+   스택이 롤백돼도 [늘린 EBS 용량은 줄어들지 않습니다](https://docs.aws.amazon.com/ebs/latest/userguide/ebs-modify-volume.html).
+   파일시스템 확장만 실패한 경우 SSM 실행 결과를 점검하고 같은 볼륨 ID로 다시 진행합니다.
+
 ```bash
+instance=$(aws cloudformation describe-stack-resource --region ap-northeast-2 \
+  --stack-name hearts-dev --logical-resource-id DevHost \
+  --query StackResourceDetail.PhysicalResourceId --output text)
+root_volume=$(aws ec2 describe-instances --region ap-northeast-2 --instance-ids "$instance" \
+  --query "Reservations[0].Instances[0].BlockDeviceMappings[?DeviceName=='/dev/sda1'].Ebs.VolumeId | [0]" \
+  --output text)
+[[ "$root_volume" =~ ^vol-[0-9a-f]{17}$ ]] &&
 aws cloudformation deploy --region ap-northeast-2 --stack-name hearts-dev \
   --template-file deploy/dev.yml --capabilities CAPABILITY_IAM --no-execute-changeset \
-  --parameter-overrides RolloutScript="$(cat deploy/rollout.sh)"
+  --parameter-overrides ExistingRootVolumeId="$root_volume" RolloutScript="$(cat deploy/rollout.sh)" \
+    RetentionScript="$(cat deploy/retention.sh)"
 ```
 
-CloudFormation에서 `DeployCommand`의 문서 내용 변경을 확인합니다. 이 문서를 참조하는
+CloudFormation에서 `Images`의 수명 주기 정책과 `DeployCommand`의 문서 내용 변경을 확인합니다. 이 문서를 참조하는
 `DeployRole`이 함께 표시되면 참조 외에 권한이 추가되거나 역할이 교체되는지 확인합니다.
 예상 밖의 변경이 있으면 실행을 보류합니다. EC2 교체가 표시되면 `UbuntuImage`가 기존 AMI와 같은지 확인합니다.
 PR 검사를 통과하고 `dev` 배포가 끝난 뒤, 머지 직전에 변경 세트를 실행하고 `UPDATE_COMPLETE`를 확인합니다.
 아래 명령으로 기본 문서에 `Digest`, `ComposeBase64`, `ComposeSha256`이 모두 있는지 확인한 뒤
-새 워크플로를 `dev`에서 실행합니다. 기존 워크플로와 새 문서는 입력이 달라 함께 사용할 수 없습니다.
+새 워크플로를 `dev`에서 실행합니다. 자동 정리 도입으로 SSM 호출 인자가 바뀌지는 않습니다.
 
 ```bash
 aws ssm describe-document --region ap-northeast-2 --name HeartsDevDeploy \
   --document-version '$DEFAULT' --query 'Document.Parameters[].Name'
 ```
 
-이후 `deploy/rollout.sh`나 `deploy/dev.yml`을 수정하면 변경 세트를 다시 검토합니다.
+이후 `deploy/rollout.sh`, `deploy/retention.sh`, `deploy/dev.yml` 중 하나를 수정하면 변경 세트를 다시 검토합니다.
 
 ### 새 서버 생성
 
+새 스택은 `ExistingRootVolumeId`를 비워 처음부터 20GiB gp3로 생성합니다. 확장용 리소스는 생성되지 않습니다.
 인프라 담당자는 서울 리전의 인터넷 연결이 가능한 서브넷과 해당 VPC를 지정합니다.
 계정에 GitHub OIDC 공급자가 있으면 `ExistingOidcProviderArn`에 해당 ARN을 지정합니다.
 
@@ -106,7 +147,7 @@ aws cloudformation deploy --region ap-northeast-2 --stack-name hearts-dev \
   --template-file deploy/dev.yml --capabilities CAPABILITY_IAM --no-execute-changeset \
   --parameter-overrides VpcId="$VPC_ID" SubnetId="$SUBNET_ID" \
     ExistingOidcProviderArn="${OIDC_ARN:-}" \
-    RolloutScript="$(cat deploy/rollout.sh)"
+    RolloutScript="$(cat deploy/rollout.sh)" RetentionScript="$(cat deploy/retention.sh)"
 ```
 
 변경 세트를 검토하고 실행한 뒤 SSM에서 서버의 `cloud-init status --wait` 성공을 확인합니다.
@@ -190,6 +231,7 @@ Nginx는 CI/CD 배포 대상에서 제외되어 있습니다. 기존 설정으�
 
 ### 기존 공용 서버에서 Bedrock 활성화
 
+아래 명령은 두 배포 스크립트가 이미 등록된 스택을 기준으로 합니다. 이전 스택에 이 템플릿을 사용하면 이미지 보관 정책도 변경되므로 [기존 서버 전환](#기존-서버-전환)의 스크립트 인자와 변경 범위를 함께 확인하세요.
 서울 리전의 팀 프로젝트 ID를 로컬 `.env`에 `BEDROCK_PROJECT_ID=proj_...` 형식으로 저장합니다.
 저장소 루트에서 아래 명령을 실행하면 기존 스택 파라미터를 유지하고 변경 세트만 생성합니다.
 
