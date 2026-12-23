@@ -16,6 +16,62 @@ QUERY = '<input type="search" name="q" aria-label="검색">'
 SEARCH = '<form action="/search" method="get">' + QUERY + "<button>검색</button></form>"
 
 
+@chromium
+def test_large_navigation_does_not_crowd_out_results():
+    async def scenario():
+        nav = "".join(f'<a href="/n/{i}">메뉴{i}</a> ' for i in range(130))
+        html = (
+            f'<nav>{nav}{"메뉴 " * 2200}</nav><main id="results"><a href="/answer">정답</a></main>'
+        )
+        async with session({HOME: html}) as (b, view):
+            assert view["text"].startswith("정답") and view["text"].count("정답") == 1
+            assert view["links"][0] == "정답" and len(view["links"]) <= 32
+
+    asyncio.run(scenario())
+
+
+@chromium
+def test_ignore_unrelated_spinner_but_wait_for_busy_result_and_handle_internal_links():
+    from app.interaction.computer_use import worker
+
+    async def scenario():
+        async with session({HOME: "<main>start</main>"}) as (b, _):
+            page = b.page
+            await page.set_content("""
+                <aside class="loading">배너</aside>
+                <section id="main_pack"><a href="https://blog.naver.com/item">행사 안내</a></section>
+            """)
+            assert await worker.settle(page, timeout=0.9) == "ready"
+            assert await page.evaluate(worker.FIRST_RESULT)
+            await page.locator("#main_pack").evaluate("e => e.setAttribute('aria-busy','true')")
+            assert await worker.settle(page, timeout=0.45) == "loading"
+            await page.evaluate("""() => {
+              document.querySelector('section').removeAttribute('aria-busy');
+              document.body.setAttribute('aria-busy', 'true');
+            }""")
+            assert await worker.settle(page, timeout=0.45) == "loading"
+
+    asyncio.run(scenario())
+
+
+@chromium
+def test_reordered_live_node_keeps_identity_and_replacement_is_not_clicked():
+    async def scenario():
+        async with session({HOME: SEARCH}) as (b, v):
+            await b.page.evaluate("""document.body.insertAdjacentHTML('afterbegin',
+                '<button type="button">도움말</button>')""")
+            edited = await act(b, v, "fill", "검색", "연필")
+            assert edited["state"] == "editing"
+            assert await b.page.locator("input").input_value() == "연필"
+            await b.page.evaluate("""document.querySelector('form').outerHTML =
+                document.querySelector('form').outerHTML""")
+            result = await act(b, edited, "click", "검색")
+            assert result["state"] == "stale"
+            assert b.page.url == HOME
+
+    asyncio.run(scenario())
+
+
 @asynccontextmanager
 async def session(routes, home=HOME):
     from playwright.async_api import async_playwright

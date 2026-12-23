@@ -1,4 +1,4 @@
-"""Single-use, read-only Chromium sessions. This process has no credentials or direct network."""
+"""One warm Chromium, one isolated context per request, no credentials or direct network."""
 
 import asyncio
 import base64
@@ -8,6 +8,7 @@ import sys
 from contextlib import asynccontextmanager, suppress
 from functools import partial
 from pathlib import Path
+from time import monotonic
 from urllib.parse import parse_qsl, quote_plus, urlsplit
 
 from playwright.async_api import BrowserContext, Page, Route, async_playwright
@@ -27,11 +28,11 @@ VIEWPORT = {"width": 960, "height": 600}
 
 # Show a real result rather than the search engine's still-loading introductory panel.
 FIRST_RESULT = """() => {
-    const result = [...document.querySelectorAll('#main_pack a[href^="https://"]')]
-        .find(a => a.innerText.trim() && a.getClientRects().length &&
-                   a.hostname !== 'naver.com' && !a.hostname.endsWith('.naver.com'));
-    if (!result) return false;
-    result.scrollIntoView({block: 'center', behavior: 'instant'});
+    const root = document.querySelector('#main_pack');
+    if (!root?.innerText.trim() || !root.getClientRects().length) return false;
+    const result = [...root.querySelectorAll('a[href]')]
+        .find(a => a.protocol === 'https:' && a.innerText.trim() && a.getClientRects().length);
+    result?.scrollIntoView({block: 'center', behavior: 'instant'});
     return true;
 }"""
 
@@ -220,7 +221,7 @@ class Browser:
             raise StaleTarget
         current = await Observation.read(self.page, self.origin, quick=self.quick)
         try:
-            target = await self.snapshot.resolve(current, command)
+            ref, target = await self.snapshot.resolve(current, command)
             if kind == "follow":
                 if target["tab"] and self.public:
                     await self._child()
@@ -229,7 +230,6 @@ class Browser:
 
             try:
                 value = command.get("value")
-                ref = current.controls[command["index"]]
                 if ref.mode:
                     return await self._widget(ref, target, value)
                 if self.pending_frame and (
@@ -282,6 +282,7 @@ class Browser:
             await current.dispose()
 
     async def step(self, action: dict) -> dict:
+        started = monotonic()
         kind = action["action"]
         page = self.page
         state = "ready"
@@ -316,15 +317,16 @@ class Browser:
                 await page.evaluate("window.scrollBy(0, 485)")
             elif kind == "back":
                 self._clear()
+                self.document_status = 0
                 if self.tabs.stack:
                     self.page = await self.tabs.back()
-                    self.document_status = 0
                 elif not await page.go_back(wait_until="domcontentloaded"):
                     raise ValueError("no previous page")
             elif kind != "wait":
                 raise ValueError("unsupported worker action")
 
         page = self.page
+        acted = monotonic()
         if self.denied:
             return {"error": "invalid_action"}
         if self.document_status >= 400:
@@ -355,6 +357,7 @@ class Browser:
                 self._clear()
         if self.denied:
             return {"error": "invalid_action"}
+        settled = monotonic()
         if self.snapshot:
             await self.snapshot.dispose()
         self.revision += 1
@@ -411,6 +414,7 @@ class Browser:
                 control.pop("action")
             if control.get("action") == "fill" and self.query and control["filled"]:
                 control.pop("action")
+        observed = monotonic()
         jpeg = b""
         with suppress(PlaywrightError):
             jpeg = await page.screenshot(
@@ -424,6 +428,12 @@ class Browser:
                     for frame in page.frames
                 ],
             )
+        self.timings_ms = {
+            "action": round((acted - started) * 1000),
+            "wait": round((settled - acted) * 1000),
+            "observe": round((observed - settled) * 1000),
+            "capture": round((monotonic() - observed) * 1000),
+        }
         return {
             **view,
             "url": page.url,
@@ -461,13 +471,14 @@ async def session_context(browser, first: dict, store):
         yield context
 
 
-async def operate(context: BrowserContext, reader, writer, line: bytes):
+async def operate(context: BrowserContext, reader, writer, line: bytes, *, started=None):
     await context.route("**/*", guard)
     await context.route_web_socket("**/*", lambda ws: ws.close())
     page = await context.new_page()
     page.set_default_timeout(15_000)
     session = Browser(page, public="scope" not in json.loads(line))
     context.on("page", session.tabs.guard)
+    setup = round((monotonic() - started) * 1000) if started is not None else 0
     for _ in range(MAX_BROWSER_STEPS):
         if not line:
             return
@@ -479,6 +490,12 @@ async def operate(context: BrowserContext, reader, writer, line: bytes):
             if next_request.done():
                 return
             snapshot = step.result()
+            snapshot["timings_ms"] = (
+                {"setup": setup, **session.timings_ms}
+                if "error" not in snapshot
+                else {"setup": setup}
+            )
+            setup = 0
             writer.write(json.dumps(snapshot, ensure_ascii=False).encode() + b"\n")
             await writer.drain()
             line = await next_request
@@ -490,45 +507,81 @@ async def operate(context: BrowserContext, reader, writer, line: bytes):
             await asyncio.gather(step, next_request, return_exceptions=True)
 
 
-async def handle(reader, writer, *, lock: asyncio.Lock, port: int, store=None):
+class Chromium:
+    """The worker holds the lock through context teardown, including interrupted runs."""
+
+    def __init__(self, playwright, port: int):
+        self.playwright = playwright
+        self.port = port
+        self.browser = None
+        self.lock = asyncio.Lock()
+
+    async def ready(self):
+        if self.browser and self.browser.is_connected() and not self.browser.contexts:
+            return self.browser
+        # A crashed process or an incomplete cleanup must not carry over to the next run.
+        await self.close()
+        started = monotonic()
+        self.browser = await self.playwright.chromium.launch(
+            chromium_sandbox=sys.platform.startswith("linux"),
+            proxy={"server": f"http://127.0.0.1:{self.port}", "bypass": "<-loopback>"},
+            args=["--disable-quic", "--disable-background-networking"],
+        )
+        print(json.dumps({"chromium_start_ms": round((monotonic() - started) * 1000)}), flush=True)
+        return self.browser
+
+    async def close(self):
+        if self.browser is not None:
+            with suppress(PlaywrightError):
+                await self.browser.close()
+            self.browser = None
+
+
+async def handle(reader, writer, *, engine: Chromium, store=None):
     try:
         async with asyncio.timeout(5):
             line = await reader.readline()
         if not line:
             return
-        queued = lock.locked()
+        queued = engine.lock.locked()
         if queued:
             writer.write(b'{"queue":"waiting"}\n')
             await writer.drain()
-        async with asyncio.timeout(130), lock, async_playwright() as playwright:
+        async with asyncio.timeout(130), engine.lock:
+            if reader.at_eof():
+                return
             if queued:
                 writer.write(b'{"queue":"acquired"}\n')
                 await writer.drain()
             first = json.loads(line)
-            browser = await playwright.chromium.launch(
-                chromium_sandbox=sys.platform.startswith("linux"),
-                proxy={"server": f"http://127.0.0.1:{port}", "bypass": "<-loopback>"},
-                args=["--disable-quic", "--disable-background-networking"],
-            )
+            started = monotonic()
+            browser = await engine.ready()
             try:
                 async with session_context(browser, first, store) as context:
-                    finished = await operate(context, reader, writer, line)
+                    finished = await operate(context, reader, writer, line, started=started)
                     if "scope" in first and not finished:
                         raise ConnectionAbortedError("do not persist an interrupted task")
                 if finished:
                     writer.write(b'{"saved":true}\n')
                     await writer.drain()
             finally:
-                await browser.close()
+                # Private preview profiles retain their original process boundary.
+                if store is not None or browser.contexts:
+                    await engine.close()
     except Exception as exc:
         # Do not log navigation URLs or the contents of a browser error.
         print(f"browser stopped ({type(exc).__name__})", flush=True)
         with suppress(OSError):
-            code = (
-                "navigation_timeout"
-                if isinstance(exc, (PlaywrightTimeout, TimeoutError))
-                else "navigation_failed"
-            )
+            if isinstance(exc, StaleTarget):
+                code = "stale"
+            elif isinstance(exc, (PlaywrightTimeout, TimeoutError)):
+                code = "navigation_timeout"
+            elif isinstance(exc, ValueError):
+                code = "invalid_action"
+            elif not engine.browser or not engine.browser.is_connected():
+                code = "browser_closed"
+            else:
+                code = "navigation_failed"
             writer.write(json.dumps({"error": code}).encode() + b"\n")
             await writer.drain()
     finally:
@@ -541,13 +594,17 @@ async def serve(directory=SOCKET_DIR, store=None):
         partial(tunnel, upstream=directory / "egress.sock"), "127.0.0.1", 0
     )
     port = proxy.sockets[0].getsockname()[1]
-    worker = await asyncio.start_unix_server(
-        partial(handle, lock=asyncio.Lock(), port=port, store=store),
-        directory / "worker.sock",
-        limit=8192,
-    )
-    async with proxy, worker:
-        await worker.serve_forever()
+    async with proxy, async_playwright() as playwright:
+        engine = Chromium(playwright, port)
+        try:
+            await engine.ready()
+            worker = await asyncio.start_unix_server(
+                partial(handle, engine=engine, store=store), directory / "worker.sock", limit=8192
+            )
+            async with worker:
+                await worker.serve_forever()
+        finally:
+            await engine.close()
 
 
 if __name__ == "__main__":

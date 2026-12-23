@@ -58,7 +58,8 @@ def test_schedule_and_browser_share_one_loop(web_client, monkeypatch):
         config = web_client.get("/config").json()
         assert [t["name"] for t in config["tools"]] == ["get_schedule", "browser_use"]
         assert config["browser"] == {"max_steps": 10, "max_model_calls": 7, "timeout": 120}
-        assert MAX_MODEL_CALLS == MAX_TOOL_CALLS == 10
+        assert config["max_model_calls"] == MAX_MODEL_CALLS == 10
+        assert config["max_tool_calls"] == MAX_TOOL_CALLS == 20
         assert MAX_BROWSER_STEPS == 10
         start_run = web_client.post(
             "/runs", json={"message": "월요일 일정과 https://example.com 확인"}

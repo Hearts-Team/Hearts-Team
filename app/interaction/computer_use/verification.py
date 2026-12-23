@@ -8,6 +8,8 @@ from .actions import FORM_ACTIONS
 REASONS = {
     "worker_busy": "다른 웹 조회가 끝나기를 기다리다 시간이 지났어요",
     "worker_unavailable": "브라우저 연결이 끊겼어요",
+    "browser_closed": "브라우저가 예기치 않게 닫혔어요",
+    "invalid_target": "요청에 포함된 공개 HTTPS 주소나 짧은 검색어가 필요해요",
     "site_blocked": "사이트에서 접근을 제한했어요",
     "site_unavailable": "사이트의 오류 또는 점검 화면이 열려 결과를 확인하지 못했어요",
     "http_error": "사이트가 오류를 반환했어요",
@@ -19,6 +21,8 @@ REASONS = {
     "model_limit": "브라우저 판단 횟수 한도에 도달했어요",
     "model_error": "브라우저 모델이 응답하지 못했어요",
     "model_denied": "브라우저 모델 호출 권한을 확인해 주세요",
+    "model_busy": "브라우저 모델의 요청이 일시적으로 제한됐어요",
+    "model_timeout": "다음 동작을 판단하는 시간이 초과됐어요",
     "invalid_action": "허용된 동작인지 확인하지 못했어요",
     "stale": "화면이 바뀌어 조작 대상을 확인하지 못했어요",
     "repeated": "같은 화면이 반복되어 탐색을 멈췄어요",
@@ -39,7 +43,8 @@ def source(url: str) -> str:
 class Evidence:
     def __init__(self):
         self.pages = []
-        self.seen = set()
+        self.seen = {}
+        self.attempted = []
         self.editing = False
         self.empty = False
         self.last_start = 0
@@ -53,6 +58,7 @@ class Evidence:
             self.pages = [p for p in self.pages if p["url"] != source(url)]
 
     def observe(self, page: dict, action: str):
+        self.attempted = []
         state = page.get("state", "ready")
         # Naver Shopping redirects to a static error page with HTTP 200.
         url = urlsplit(page["url"])
@@ -72,9 +78,19 @@ class Evidence:
             state,
             json.dumps([page["links"], page.get("controls"), page.get("frames")], sort_keys=True),
         )
-        if marker in self.seen and action != "back":
-            raise StopBrowsing("repeated")
-        self.seen.add(marker)
+        # A return to an earlier result can legitimately lead to another link.
+        # Keep its tried moves, but do not duplicate evidence or resubmit a form.
+        revisiting = marker in self.seen
+        self.attempted = self.seen.setdefault(marker, [])
+        if revisiting:
+            if (
+                self.editing
+                or state != "ready"
+                or action not in {"follow", "back", "scroll", "wait"}
+            ):
+                raise StopBrowsing("repeated")
+            self.last_start = len(self.pages)
+            return
         if state == "editing":
             return
         self.empty = state == "empty"
@@ -95,11 +111,25 @@ class Evidence:
                 for f in page.get("frames", [])
             )
 
-    def result(self, reason: str | None, report) -> str:
+    def remember(self, command: dict):
+        # Indices are comparable only within the identical observation above.
+        # Never put query values or URLs into recovery instructions.
+        if command["action"] in FORM_ACTIONS:
+            return
+        move = {k: command[k] for k in ("action", "index") if k in command}
+        if move in self.attempted:
+            raise StopBrowsing("repeated")
+        self.attempted.append(move)
+
+    def conclude(self, reason: str | None) -> str | None:
         if not reason and (self.editing or not self.pages):
-            reason = "unverified"
+            return "unverified"
         if not reason and self.conditions_only:
-            reason = "conditions_only"
+            return "conditions_only"
+        return reason
+
+    def result(self, reason: str | None, report) -> str:
+        reason = self.conclude(reason)
         for page in self.pages[:-1]:
             page["text"] = page["text"][:900]
         data = {"pages": self.pages, "status": "empty" if self.empty else "observed"}

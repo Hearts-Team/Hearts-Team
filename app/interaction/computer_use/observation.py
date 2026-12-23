@@ -187,32 +187,37 @@ class Observation:
         i = action["index"]
         follow = action["action"] == "follow"
         old, new = (self.links, current.links) if follow else (self.controls, current.controls)
-        if self.url != current.url or i >= len(old) or i >= len(new):
+        if self.url != current.url or i >= len(old):
             raise StaleTarget
-        a, b = old[i], new[i]
-        if (
-            a.frame is not b.frame
-            or a.url != b.url
-            or a.position != b.position
-            or a.info != b.info
-            or a.endpoint != b.endpoint
-            or a.mode != b.mode
-        ):
+        a = old[i]
+        # Inserting a sibling can move an otherwise identical node. Match the
+        # descriptor first, then prove DOM identity across the two snapshots.
+        matches = [
+            ref
+            for ref in new
+            if ref.frame is a.frame
+            and ref.url == a.url
+            and ref.info == a.info
+            and ref.endpoint == a.endpoint
+            and ref.mode == a.mode
+        ]
+        if len(matches) != 1:
             raise StaleTarget
+        b = matches[0]
         try:
             if follow:
                 if not await a.handle.evaluate(
-                    "(s,[t,i]) => s.links[i].node===t.links[i].node && s.links[i].node.isConnected",
-                    [b.handle, a.position],
+                    "(s,[t,i,j]) => s.links[i].node===t.links[j].node && s.links[i].node.isConnected",
+                    [b.handle, a.position, b.position],
                 ):
                     raise StaleTarget
-                return b.info
+                return b, b.info
             choice = -1
             if a.mode in {"option", "day", "popup-day"}:
                 choice = a.info["options"].index(action["value"])
             node = await a.handle.evaluate_handle(
-                """(s,[t,i,k])=>{
-              const a=s.controls[i], b=t.controls[i];
+                """(s,[t,i,j,k])=>{
+              const a=s.controls[i], b=t.controls[j];
               if (!a.node.isConnected || a.node!==b.node || a.endpoint!==b.endpoint ||
                   a.state.length!==b.state.length ||
                   a.state.some((v,j)=>v.some((x,p)=>x!==b.state[j][p]))) return null;
@@ -225,11 +230,11 @@ class Observation:
               const hit=el.getRootNode().elementFromPoint(box.x+box.width/2,box.y+box.height/2);
               return el.contains(hit) ? el : null;
             }""",
-                [b.handle, a.position, choice],
+                [b.handle, a.position, b.position, choice],
             )
             if not node.as_element():
                 await node.dispose()
                 raise StaleTarget
-            return node.as_element()
+            return b, node.as_element()
         except PlaywrightError:
             raise StaleTarget from None
