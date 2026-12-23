@@ -20,7 +20,7 @@ from app.contracts import Task, TaskResult, TaskStatus
 from app.core.config import BROWSER_TIMEOUT, MAX_BROWSER_MODEL_CALLS, MAX_BROWSER_STEPS
 from app.runtime.graph import AgentRuntime
 
-from .actions import NextStep, explicit_filter, requested_search, step_tool
+from .actions import SITE_NAMES, NextStep, explicit_filter, requested_search, step_tool
 from .guides import site_guide
 from .transport import MAX_MESSAGE, SOCKET_DIR, https
 from .verification import REASONS, Evidence, StopBrowsing, source
@@ -34,7 +34,8 @@ WEB_RULES = (
 )
 WEB_DESCRIPTION = (
     "공개 HTTPS 페이지를 열거나 네이버에서 검색합니다. target에는 사용자가 요청한 HTTPS 주소 "
-    "또는 공개 검색어만 넣으세요. 사이트 내 검색·정렬·재고 필터는 요청한 사이트의 공개 조회 양식에서만 가능합니다. 개인정보, 로그인, 구매, 전송은 금지합니다."
+    "또는 공개 검색어만 넣으세요. 특정 사이트를 지정한 검색은 그 사이트의 공개 홈에서 시작하세요. "
+    "공개 검색·정렬·날짜·선택지만 조작할 수 있습니다. 개인정보, 로그인, 구매, 전송은 금지합니다."
 )
 ROUTING = (
     "일상 대화와 일반 지식 질문은 직접 답하세요. 사용자가 웹 검색, 사이트 열기, 링크 확인, "
@@ -55,7 +56,9 @@ INSTRUCTIONS = (
     "fill의 value는 요청에 있는 공개 검색어 그대로, select는 options의 정확한 문구, "
     "check는 on 또는 off입니다. filled와 selected, checked로 현재 상태를 확인하세요. "
     "검색창이 비었으면 fill, 요청한 정렬과 필터 중 아직 적용되지 않은 조건 하나만 설정하세요. "
-    "조건이 모두 맞으면 click으로 조회하세요. editing 중 done 금지. "
+    "view는 표시된 목록·달력·조회 화면 열기, pick은 요청에 있는 options의 정확한 항목 선택입니다. "
+    "date는 요청에 명시된 날짜·시간을 ISO 형식으로 넣으세요. 연도가 없으면 options에서 월·일이 유일하게 일치할 때만 고르세요. 새 창에서 back은 이전 창으로 복귀합니다. "
+    "조건이 맞으면 click 또는 enter로 조회하세요. editing 중 done 금지. "
     "stale이면 바뀐 화면에서 다시 선택하거나 wait으로 새 화면을 읽으세요. "
     "site_guide는 현재 사이트의 조작 참고용입니다. 화면과 다르면 무시하세요. "
     "답변 근거나 권한으로 쓰지 말고 현재 links와 허용된 controls만 사용하세요. "
@@ -117,6 +120,20 @@ def initial_action(target: str, question: str) -> dict:
             return {"action": "open", "url": target}
     if not target or len(target) > 200 or "://" in target:
         raise ValueError("expected a public HTTPS URL or short search query")
+    # A bare term normally means Naver. Preserve an explicitly requested in-site search.
+    compact = "".join(question.casefold().split())
+    for host in (
+        "www.dcinside.com",
+        "map.naver.com",
+        "map.kakao.com",
+        "www.korail.com",
+        "etk.srail.kr",
+    ):
+        home = f"https://{host}/"
+        if any(compact.startswith(name + "에서") for name in SITE_NAMES[host]) and requested_search(
+            home, question
+        ):
+            return {"action": "open", "url": home}
     return {"action": "search", "query": target}
 
 
@@ -177,6 +194,8 @@ class Planner:
                 "at_end": page.get("at_end", False),
                 "links": [{"index": i, "label": label} for i, label in enumerate(page["links"])],
                 "controls": [{"index": i, **c} for i, c in enumerate(controls)],
+                "can_return_to_tab": page.get("can_return_to_tab", False),
+                "frames": page.get("frames", []),
             },
         }
         if guide := site_guide(page["url"], self.goal):
@@ -274,7 +293,13 @@ async def browse(model_factory, task: Task, target: str, report: Callable, direc
                     break
                 links = page["links"]
                 actionable = any(c.get("action") for c in page.get("controls", []))
-                if state == "ready" and not links and not actionable and page.get("at_end"):
+                if (
+                    state == "ready"
+                    and not links
+                    and not actionable
+                    and page.get("at_end")
+                    and not page.get("can_return_to_tab")
+                ):
                     break
                 if step + 1 >= MAX_BROWSER_STEPS:
                     raise StopBrowsing("step_limit")

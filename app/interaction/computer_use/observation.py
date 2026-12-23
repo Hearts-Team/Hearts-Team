@@ -1,93 +1,235 @@
-"""Short-lived element references bound to one page revision in the worker."""
+"""Short-lived element references bound to one page revision and one frame."""
 
+import asyncio
 from collections import Counter
+from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from playwright.async_api import JSHandle, Page
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import Frame, JSHandle, Page
 
 from .actions import SEARCH_PATHS
 from .transport import https
+from .verification import source
 
-SNAPSHOT = Path(__file__).with_name("snapshot.js").read_text(encoding="utf-8")
+_DOM = Path(__file__).with_name("snapshot.js").read_text(encoding="utf-8")
+_WIDGETS = Path(__file__).with_name("widgets.js").read_text(encoding="utf-8")
+SNAPSHOT = f"enhance => ({_DOM})(enhance, {_WIDGETS})"
 
 
 class StaleTarget(Exception):
     """Re-observe instead of resolving an old number against a new node."""
 
 
+@dataclass
+class Target:
+    frame: Frame
+    url: str
+    handle: JSHandle
+    position: int
+    info: dict
+    mode: str | None = None
+    endpoint: str | None = None
+
+    async def query_matches(self, query):
+        return await self.handle.evaluate(
+            "(s,[i,q]) => s.controls[i].query?.value === q", [self.position, query]
+        )
+
+
+# The frame tree and the host element can both change during an action. Playwright
+# enters the frame's own context, including out-of-process frames (no CDP session IDs).
+async def visible_frame(frame: Frame) -> bool:
+    while frame.parent_frame:
+        if not https(frame.url):
+            return False
+        node = await frame.frame_element()
+        try:
+            if not await node.evaluate("""el => {
+                const r = el.getBoundingClientRect();
+                const x = (Math.max(r.left,0)+Math.min(r.right,innerWidth))/2;
+                const y = (Math.max(r.top,0)+Math.min(r.bottom,innerHeight))/2;
+                return el.isConnected && r.width>1 && r.height>1 &&
+                  !el.closest('[hidden],[inert],[aria-hidden=true]') &&
+                  el.checkVisibility({opacityProperty:true,visibilityProperty:true}) &&
+                  el.getRootNode().elementFromPoint(x,y)===el;
+            }"""):
+                return False
+        finally:
+            await node.dispose()
+        frame = frame.parent_frame
+    return True
+
+
 class Observation:
-    def __init__(self, handle: JSHandle, url: str, view: dict, origin: str | None):
-        self.handle = handle
+    def __init__(self, url: str):
         self.url = url
-        self.view = view
-        self.links = []
-        seen = set()
-        for index, link in enumerate(view["links"]):
-            pair = (link["url"], link["title"])
-            if https(link["url"]) and link["url"] != url and pair not in seen:
-                self.links.append((index, link))
-                seen.add(pair)
-                if len(self.links) == 32:
-                    break
-        view["links"] = [link["title"] for _, link in self.links]
-        controls = view["controls"]
-        self.endpoints = [c.get("endpoint") for c in controls]
-        counts = Counter((c["role"], c["name"]) for c in controls)
-        for control in controls:
-            endpoint = control.pop("endpoint", None)
-            if (
-                not origin
-                or not endpoint
-                or not https(endpoint)
-                or urlsplit(endpoint).netloc != origin
-                or urlsplit(url).netloc != origin
-                or urlsplit(endpoint).path not in SEARCH_PATHS
-                or urlsplit(endpoint).query
-                or urlsplit(endpoint).fragment
-                or counts[control["role"], control["name"]] != 1
-            ):
-                control.pop("action", None)
-        view["controls"] = controls[:32]
+        self.handles = []
+        self.controls: list[Target] = []
+        self.links: list[Target] = []
+        self.view = {"links": [], "controls": [], "frames": []}
+        self.blocked = False
+
+    async def dispose(self):
+        for handle in self.handles:
+            with suppress(PlaywrightError):
+                await handle.dispose()
 
     @classmethod
-    async def read(cls, page: Page, origin: str | None):
-        handle = await page.evaluate_handle(SNAPSHOT)
+    async def read(cls, page: Page, origin: str | None, *, quick=False):
+        # History.replaceState can normalize a route while the frame tree is
+        # being collected. Discard the torn snapshot, never replay the action.
+        try:
+            return await cls._capture(page, origin, quick)
+        except StaleTarget:
+            await asyncio.sleep(0.1)
+            return await cls._capture(page, origin, quick)
+
+    @classmethod
+    async def _capture(cls, page, origin, quick):
+        snapshot = cls(page.url)
+        try:
+            await snapshot._read_frame(page.main_frame, origin, quick, main=True)
+            if origin:
+                # Keep child frames isolated. Never inherit a parent's input permissions.
+                for frame in page.frames[1:17]:
+                    if len(snapshot.view["frames"]) >= 6:
+                        break
+                    with suppress(PlaywrightError):
+                        if await visible_frame(frame):
+                            await snapshot._read_frame(frame, origin, quick, main=False)
+            if page.url != snapshot.url:
+                raise StaleTarget
+            snapshot._finish()
+            return snapshot
+        except BaseException:
+            await snapshot.dispose()
+            raise
+
+    async def _read_frame(self, frame: Frame, origin: str | None, quick: bool, *, main: bool):
+        url = frame.url
+        writable = bool(origin and urlsplit(self.url).netloc == urlsplit(url).netloc == origin)
+        handle = await frame.evaluate_handle(SNAPSHOT, writable)
+        self.handles.append(handle)
         view = await handle.evaluate("s => s.view")
-        return cls(handle, page.url, view, origin)
+        if frame.url != url:
+            if main:
+                raise StaleTarget
+            return
+        host = urlsplit(url).hostname
+        if main:
+            self.view.update(text=view["text"], at_end=view["at_end"])
+        elif host == "pcmap.place.naver.com" and "서비스 이용이 제한" in view["text"]:
+            # The restriction panel can include a client address. Do not export it.
+            self.blocked = urlsplit(self.url).hostname == "map.naver.com"
+            return
+        elif view["text"]:
+            self.view["frames"].append({"url": source(url), "text": view["text"][:900]})
+
+        for i, link in enumerate(view["links"]):
+            if https(link["url"]) and link["url"] != url:
+                self.links.append(Target(frame, url, handle, i, link))
+        for i, info in enumerate(view["controls"]):
+            endpoint = info.pop("endpoint", None)
+            mode = info.pop("mode", None)
+            if not writable or not (mode or self._search_endpoint(endpoint, origin)):
+                info.pop("action", None)
+            if mode == "quick" and quick and info.get("action"):
+                info["action"] = "enter"
+            if not main:
+                info["frame"] = host
+            self.controls.append(Target(frame, url, handle, i, info, mode, endpoint))
+
+    @staticmethod
+    def _search_endpoint(endpoint, origin):
+        if not endpoint or not https(endpoint):
+            return False
+        parts = urlsplit(endpoint)
+        return (
+            parts.netloc == origin
+            and parts.path in SEARCH_PATHS
+            and not parts.query
+            and not parts.fragment
+        )
+
+    def _finish(self):
+        # Keep space for child results on pages with dozens of navigation links.
+        links = {}
+        for ref in self.links:
+            links.setdefault((ref.info["url"], ref.info["title"]), ref)
+        ordered = list(links.values())
+        if len(ordered) > 32:
+            main, children = [], []
+            for ref in ordered:
+                (children if ref.frame.parent_frame else main).append(ref)
+            split = min(len(main), max(16, 32 - len(children)))
+            ordered = main[:split] + children + main[split:]
+        self.links = ordered[:32]
+        self.view["links"] = [
+            (f"[{urlsplit(ref.url).hostname}] " if ref.frame.parent_frame else "")
+            + ref.info["title"]
+            for ref in self.links
+        ]
+        counts = Counter((t.info["role"], t.info["name"]) for t in self.controls)
+        for t in self.controls:
+            if counts[t.info["role"], t.info["name"]] != 1:
+                t.info.pop("action", None)
+        if len(self.controls) > 32:
+            self.controls.sort(key=lambda t: not t.info.get("action"))
+        self.controls = self.controls[:32]
+        # The planner may narrow its copy of the controls. Retain the original fingerprint.
+        self.view["controls"] = [t.info.copy() for t in self.controls]
 
     async def resolve(self, current: "Observation", action: dict):
-        """Re-check identity, semantics and visibility immediately before using a handle."""
-        index = action["index"]
-        if self.url != current.url:
+        """Reject replaced frames, moved options and targets covered by other elements."""
+        i = action["index"]
+        follow = action["action"] == "follow"
+        old, new = (self.links, current.links) if follow else (self.controls, current.controls)
+        if self.url != current.url or i >= len(old) or i >= len(new):
             raise StaleTarget
-        if action["action"] == "follow":
-            if index >= len(current.links) or self.links[index] != current.links[index]:
-                raise StaleTarget
-            position, link = self.links[index]
-            if not await self.handle.evaluate(
-                "(s, [t,i]) => s.links[i].node === t.links[i].node && s.links[i].node.isConnected",
-                [current.handle, position],
-            ):
-                raise StaleTarget
-            return link["url"]
-
-        controls = current.view["controls"]
-        if index >= len(controls) or controls[index] != self.view["controls"][index]:
+        a, b = old[i], new[i]
+        if (
+            a.frame is not b.frame
+            or a.url != b.url
+            or a.position != b.position
+            or a.info != b.info
+            or a.endpoint != b.endpoint
+            or a.mode != b.mode
+        ):
             raise StaleTarget
-        node = await self.handle.evaluate_handle(
-            """(s, [t,i]) => {
-              const a = s.controls[i], b = t.controls[i], el = a.node;
-              if (!el.isConnected || el !== b.node || a.endpoint !== b.endpoint ||
-                  a.state.length !== b.state.length ||
-                  a.state.some((v,j) => v.some((x,k) => x !== b.state[j][k]))) return null;
-              const r = el.getBoundingClientRect();
-              const hit = el.getRootNode().elementFromPoint(r.x + r.width/2, r.y + r.height/2);
+        try:
+            if follow:
+                if not await a.handle.evaluate(
+                    "(s,[t,i]) => s.links[i].node===t.links[i].node && s.links[i].node.isConnected",
+                    [b.handle, a.position],
+                ):
+                    raise StaleTarget
+                return b.info
+            choice = -1
+            if a.mode in {"option", "day", "popup-day"}:
+                choice = a.info["options"].index(action["value"])
+            node = await a.handle.evaluate_handle(
+                """(s,[t,i,k])=>{
+              const a=s.controls[i], b=t.controls[i];
+              if (!a.node.isConnected || a.node!==b.node || a.endpoint!==b.endpoint ||
+                  a.state.length!==b.state.length ||
+                  a.state.some((v,j)=>v.some((x,p)=>x!==b.state[j][p]))) return null;
+              const el=k<0?a.node:a.choices[k];
+              if (!el.isConnected || el.matches(":disabled,[readonly]") ||
+                  el.closest("[inert],[aria-disabled=true]")) return null;
+              const r=el.getBoundingClientRect();
+              if (r.top>=innerHeight || r.bottom<=0) el.scrollIntoView({block:"center",behavior:"instant"});
+              const box=el.getBoundingClientRect();
+              const hit=el.getRootNode().elementFromPoint(box.x+box.width/2,box.y+box.height/2);
               return el.contains(hit) ? el : null;
             }""",
-            [current.handle, index],
-        )
-        if not node.as_element():
-            await node.dispose()
-            raise StaleTarget
-        return node.as_element()
+                [b.handle, a.position, choice],
+            )
+            if not node.as_element():
+                await node.dispose()
+                raise StaleTarget
+            return node.as_element()
+        except PlaywrightError:
+            raise StaleTarget from None
