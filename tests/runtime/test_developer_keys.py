@@ -329,3 +329,31 @@ def test_schema_follows_router_changes(monkeypatch, proxy, engine):
         get = paths["/api/runs/added"]["get"]
         assert get["parameters"][0]["name"] == "limit"
         assert get["responses"]["200"]["content"]["application/json"]["schema"]["type"] == "array"
+
+
+def test_phone_schema_stable_and_approval_is_private(monkeypatch, proxy, engine):
+    for name in ("KAT_API_KEY", "KAT_RESULT_URL", "KAT_RESULT_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+    draft = {"phone_number": "01000000000", "objective": "영업시간 문의"}
+    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as api:
+        schema = api.get("/_hearts/openapi.json").json()
+        owner = {"X-API-Key": issue(api)["api_key"]}
+        assert not api.get("/api/config", headers=owner).json()["phone_enabled"]
+        assert api.post("/api/phone-calls", json=draft, headers=owner).status_code == 404
+
+    monkeypatch.setenv("KAT_API_KEY", "fake")
+    monkeypatch.setenv("KAT_RESULT_URL", f"https://{HOST}/kat/result")
+    monkeypatch.setenv("KAT_RESULT_SECRET", secrets.token_hex(32))
+    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as api:
+        assert api.get("/_hearts/openapi.json").json() == schema
+        assert "/kat/result" not in schema["paths"]
+        assert api.post("/kat/result", json={}).status_code == 401
+        assert api.get("/api/config", headers=owner).json()["phone_enabled"]
+        other = {"X-API-Key": issue(api, "dev2")["api_key"]}
+        call = api.post("/api/phone-calls", json=draft, headers=owner).json()
+        assert call["reporting"]
+        path = f"/api/phone-calls/{call['id']}"
+        assert api.get(path, headers=other).status_code == 404
+        decision = path + "/decision"
+        assert api.post(decision, json={"approve": True}, headers=other).status_code == 404
+        assert api.post(decision, json={"approve": False}, headers=owner).json()["finished"]

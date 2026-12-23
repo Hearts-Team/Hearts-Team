@@ -30,6 +30,8 @@ from app.core.database import key_database
 from app.core.developer_keys import authenticate, install_key_management, session_owner
 from app.core.playground_sessions import PlaygroundSessions
 from app.developer_openapi import SCHEMA_PATH, Config, developer_schema
+from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
+from app.interaction import phone
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_DESCRIPTION
 from app.runtime.demo import get_schedule
@@ -74,6 +76,10 @@ def unavailable() -> JSONResponse:
 
 
 def install_playground(app: FastAPI, *, shared: bool) -> None:
+    settings = KatSettings.from_env()
+    app.state.phone = phone.PhoneService(KatClient(settings)) if settings else None
+    if settings and settings.result_url:
+        app.post(RESULT_PATH, include_in_schema=False)(app.state.phone.receive)
     trusted = shared_access() if shared else None
     engine = key_database() if shared else None
     admin = os.getenv("DEVELOPER_KEYS_ADMIN", "").strip() if engine is not None else ""
@@ -144,6 +150,14 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
 
     @app.middleware("http")
     async def check_access(request: Request, call_next):
+        if (
+            settings
+            and settings.result_url
+            and request.scope["path"] == RESULT_PATH
+            and request.method == "POST"
+        ):
+            # 이 단일 경로만 KAT 전용 인증을 거치며 일반 세션을 생성하지 않는다.
+            return await call_next(request)
         if shared and request.scope["path"] == "/health" and request.method == "GET":
             return await call_next(request)
         if trusted is not None:
@@ -176,6 +190,7 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
         if transport.enabled():
             tools.append({"name": "browser_use", "description": WEB_DESCRIPTION})
         return {
+            "phone_enabled": settings is not None,
             "shared": shared,
             "web_session": request.state.web_session,
             "developer_keys": request.state.can_manage_keys,
@@ -193,6 +208,8 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
             "max_tool_calls": MAX_TOOL_CALLS,
         }
 
+    # CI와 서버의 공개 명세는 KAT 키 설정 여부와 무관하게 같아야 한다.
+    endpoints.include_router(phone.router)
     endpoints.include_router(router)
 
     # 두 경로가 동일한 실행 개수 제한과 종료 처리를 공유한다.

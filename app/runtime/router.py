@@ -77,7 +77,13 @@ async def start_run(body: StartRun, request: Request) -> RunView:
     if len(runs) >= MAX_RUNS:
         oldest = next(key for key, run in runs.items() if run.result is not None)
         del runs[oldest]
-    run = Run(body.message, body.mode, request.state.scope, voice=body.voice)
+    run = Run(
+        body.message,
+        body.mode,
+        request.state.scope,
+        voice=body.voice,
+        phone=getattr(request.app.state, "phone", None),
+    )
     runs[run.id] = run
     return run.view()
 
