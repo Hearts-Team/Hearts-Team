@@ -32,7 +32,7 @@ def select(goal, records):
     return {memory.source: memory for memory in context.memories}
 
 
-def test_restaurant_scene_selects_evidence_and_keeps_whose_taste_it_is():
+def test_restaurant_scene_uses_only_the_users_own_memories():
     """A. 맛집 예약. 누구와 가는지는 아직 모른다. 민수는 가상 인물이다."""
     selected = select(
         "토요일 저녁에 둘이 갈 데 찾아 줘",
@@ -45,10 +45,23 @@ def test_restaurant_scene_selects_evidence_and_keeps_whose_taste_it_is():
         ],
     )
 
-    assert set(selected) == {"chat:spicy", "chat:late", "calendar:saturday", "chat:minsu"}
+    # 민수와 간다는 말이 없으므로 민수의 기억은 꺼내지 않는다.
+    assert set(selected) == {"chat:spicy", "chat:late", "calendar:saturday"}
+
+
+def test_friend_named_in_the_request_brings_that_friends_memory_only():
+    selected = select(
+        "토요일 저녁에 민수랑 갈 데 찾아 줘",
+        [
+            Memory(text="친구 하은은 새우를 못 먹어", source="chat:haeun"),
+            Memory(text="나는 매운 걸 못 먹어", source="chat:spicy", about_user=True),
+            Memory(text="친구 민수는 회를 못 먹어", source="chat:minsu"),
+            Memory(text="지난주 택배 도착", source="delivery:last-week"),
+        ],
+    )
+
+    assert set(selected) == {"chat:spicy", "chat:minsu"}
     # 민수의 취향이 사용자의 취향이 되면 실패다.
-    assert selected["chat:spicy"].about_user
-    assert selected["chat:late"].about_user
     assert not selected["chat:minsu"].about_user
 
 
@@ -65,8 +78,7 @@ def test_restaurant_variant_with_other_people_food_and_day():
         ],
     )
 
-    assert set(selected) == {"chat:cucumber", "chat:jiyoung", "calendar:sunday"}
-    assert not selected["chat:jiyoung"].about_user
+    assert set(selected) == {"chat:cucumber", "calendar:sunday"}
 
 
 def test_unrelated_memories_are_not_brought_up():
