@@ -3,7 +3,7 @@
 import asyncio
 import time
 
-from playwright.async_api import Page
+from playwright.async_api import Frame, Page
 
 SAMPLE = r"""() => {
   const visible = el => el && el.getClientRects().length && el.checkVisibility({visibilityProperty:true});
@@ -18,7 +18,7 @@ SAMPLE = r"""() => {
 }"""
 
 
-async def settle(page: Page, previous: dict | None = None, *, timeout: float = 4.0) -> str:
+async def settle(page: Page | Frame, previous: dict | None = None, *, timeout: float = 4.0) -> str:
     """A changed title, URL, spinner or updated input alone cannot confirm a search."""
     deadline = time.monotonic() + timeout
     last = None
@@ -36,7 +36,7 @@ async def settle(page: Page, previous: dict | None = None, *, timeout: float = 4
         if not sample["busy"] and changed and now - stable_since >= 0.25:
             if sample["empty"]:
                 return "empty"
-            if sample["text"] or (previous is None and await page.locator("form").count()):
+            if sample["text"] or (previous is None and await page.locator("form,iframe").count()):
                 return "ready"
         if now >= deadline:
             return "loading"

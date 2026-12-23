@@ -1,5 +1,5 @@
 // Evaluated in Chromium. The worker keeps the handles and sends only the public view.
-() => {
+(enhance, widgets) => {
   const clean = s => (s || "").replace(/\s+/g, " ").trim().slice(0, 100);
   const visible = el => {
     if (!el || el.closest("[hidden],[inert],[aria-hidden=true]")) return false;
@@ -19,7 +19,7 @@
   // Never treat the page's button name alone as permission to submit a form.
   function searchForm(form) {
     if (!form || form.method !== "get" || (form.target && form.target !== "_self") ||
-        form.elements.length > 4 || document.querySelector("base[target]")) return null;
+        form.elements.length > 7 || document.querySelector("base[target]")) return null;
     const fields = new Map();
     for (const el of form.elements) {
       if (!visible(el) || el.matches(":disabled, [readonly], [aria-disabled=true]") ||
@@ -39,6 +39,10 @@
       else if (el.matches("input[type=checkbox]") && /^(stock|in_stock|instock|available)$/i.test(el.name)
                && /재고|품절 제외|in stock|available/i.test(label))
         action = "check";
+      else if (el.matches("input") && /^(date|time|month|week|datetime-local)$/.test(el.type) &&
+               /^(date|start_date|end_date|time|month|week|datetime)$/i.test(el.name) &&
+               /날짜|시작일|종료일|출발일|시간|주차|date|time|week|month/i.test(label) &&
+               !/생년|birth/i.test(label)) action = "date:"+el.name;
       else return null;
       if (fields.has(action)) return null;
       fields.set(action, el);
@@ -71,16 +75,19 @@
       if (el.matches("a[href]")) {
         const title = clean(el.innerText || el.getAttribute("aria-label"));
         if (title && typeof el.href === "string" && !el.hasAttribute("download") && links.length < 100)
-          links.push({node:el, title, url:el.href.slice(0, 2049)});
+          links.push({node:el, title, url:el.href.slice(0, 2049),tab:el.target==="_blank"});
         continue;
       }
-      if (el.matches("input") && !["text","search","checkbox","submit"].includes(el.type)) continue;
+      const date = el.matches("input") && /^(date|time|month|week|datetime-local)$/.test(el.type);
+      if (el.matches("input") && !date && !["text","search","checkbox","submit"].includes(el.type)) continue;
       if (controls.length >= 64) continue;
       const label = name(el);
-      if (!label || /비밀번호|인증번호|password|one.time.code|email|이메일|전화번호/i.test(label)) continue;
-      const role = el.matches("select") ? "combobox" : el.type === "checkbox" ? "checkbox"
+      if (!label || /비밀번호|인증번호|password|one.time.code|email|이메일|전화번호|생년|birth/i.test(label)) continue;
+      const role = date ? "date" : el.matches("select") ? "combobox" : el.type === "checkbox" ? "checkbox"
         : el.matches("input") && ["text","search"].includes(el.type) ? "searchbox" : "button";
       const info = {role, name:label};
+      if (date) {info.format=el.type;info.filled=!!el.value;}
+      if (role === "searchbox" && el.hasAttribute("aria-controls")) info.dynamic = true;
       if (role === "combobox") {
         info.options = [...el.options].slice(0, 32).filter(o => !o.matches(":disabled")).map(o => clean(o.label));
         info.selected = clean(el.selectedOptions[0]?.label);
@@ -90,19 +97,29 @@
       const form = el.form;
       if (form && !forms.has(form)) forms.set(form, searchForm(form));
       const fields = forms.get(form);
-      const action = fields && [...fields].find(([, node]) => node === el)?.[0];
+      const key = fields && [...fields].find(([, node]) => node === el)?.[0];
+      const action = date && key ? "date" : key;
       // This state stays inside the JSHandle, never in view, logs or the model request.
       const state = fields && [...fields.values()].map(n => [n,n.value,n.checked]);
       controls.push({node:el, info, action, endpoint:action && form.action, query:fields?.get("fill"), state});
     }
+  }
+  if (enhance) {
+    const extra = [];
+    widgets({visible, clean, name, controls:extra, roots, forms, searchForm});
+    for (const item of extra) {
+      const i = controls.findIndex(c => c.node===item.node && !c.action);
+      if (i>=0) controls.splice(i,1);
+    }
+    controls.unshift(...extra);
   }
   return {
     links, controls,
     view: {
       text: lines.join(" ").slice(0, 4800),
       at_end: window.scrollY + innerHeight + 5 >= document.documentElement.scrollHeight,
-      links: links.map(({title,url}) => ({title,url})),
-      controls: controls.map(({info,action,endpoint}) => ({...info,action,endpoint}))
+      links: links.map(({title,url,tab}) => ({title,url,tab})),
+      controls: controls.map(({info,action,endpoint,mode}) => ({...info,action,endpoint,mode}))
     }
   };
 }

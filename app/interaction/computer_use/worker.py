@@ -17,6 +17,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeout
 from app.core.config import MAX_BROWSER_STEPS
 
 from .actions import FORM_ACTIONS, NextStep
+from .interactions import NATIVE_DATE, Tabs, search_url, type_query
 from .observation import Observation, StaleTarget
 from .transport import SOCKET_DIR, https, tunnel
 from .waiting import SAMPLE, settle
@@ -50,6 +51,13 @@ async def guard(route: Route) -> None:
 class Browser:
     def __init__(self, page: Page, *, public: bool = True):
         self.page = page
+        self.tabs = Tabs(page)
+        self.quick = False
+        self.pending_frame = None
+        self.editing = False
+        self.post_blocked = False
+        self.dates = {}
+        self.local_widget = False
         self.public = public
         self.origin = None
         self.snapshot: Observation | None = None
@@ -63,10 +71,28 @@ class Browser:
 
     async def _guard_search(self, route: Route):
         """Check the actual request too. A submit handler can change the form's action."""
-        if self.endpoint is None:
-            return await route.fallback()
         request = route.request
         parts = urlsplit(request.url)
+        if self.local_widget:
+            if request.is_navigation_request():
+                self.denied = True
+            return await route.abort()
+        if request.method == "POST" and (
+            (parts.hostname == "map.kakao.com" and parts.path.startswith("/api/v1/"))
+            or (parts.hostname == "www.korail.com" and request.resource_type == "xhr")
+        ):
+            self.post_blocked = True
+        if self.endpoint is None:
+            return await route.fallback()
+        if self.quick and self.endpoint == "kakao":
+            if (
+                request.method == "GET"
+                and parts.hostname == "map.kakao.com"
+                and parts.path == "/api/v1/mapsearch/map"
+            ):
+                if self.query in [v for _, v in parse_qsl(parts.query)]:
+                    return await route.fallback()
+            return await route.abort()
         if (
             request.method == "GET"
             and parts._replace(query="", fragment="").geturl() == self.endpoint
@@ -88,9 +114,19 @@ class Browser:
                 "instock",
                 "available",
             }
+            optional = sum(
+                k.lower() in extras
+                or (k in self.dates and v == self.dates[k])
+                or (
+                    k in {"date", "time", "week", "month", "datetime", "start_date", "end_date"}
+                    and not v
+                )
+                for k, v in fields
+            )
             if (
                 terms == [self.query]
-                and sum(k.lower() in extras for k, _ in fields) == len(fields) - 1
+                and optional == len(fields) - 1
+                and all(fields.count(item) == 1 for item in self.dates.items())
             ):
                 return await route.fallback()
         if request.is_navigation_request():
@@ -104,41 +140,130 @@ class Browser:
     async def _navigate(self, url: str):
         if not https(url):
             raise ValueError("unsupported destination")
-        self.query = self.pending = self.endpoint = None
+        self._clear()
+        self.document_status = 0
+        self.post_blocked = False
         await self.page.goto(url, wait_until="domcontentloaded")
+
+    def _clear(self):
+        self.query = self.pending = self.endpoint = self.pending_frame = None
+        self.quick = self.editing = False
+        self.dates.clear()
+
+    async def _child(self, calendar=None):
+        self.page = await self.tabs.open(calendar)
+        self._clear()
+        self.document_status = 0
+        await self.page.route("**/*", self._guard_search)
+        self.page.on("response", self._status)
+
+    async def _widget(self, ref, target, value):
+        mode = ref.mode
+        if mode == "quick":
+            if not self.quick:
+                self.query = value
+                self.endpoint = "typing"
+                self.quick = True
+                await type_query(target, value)
+                return "editing"
+            if not self.query or not await ref.query_matches(self.query):
+                raise StaleTarget
+            host = urlsplit(ref.url).hostname
+            if host == "map.kakao.com":
+                self.post_blocked = False
+                self.endpoint = "kakao"
+                self.pending = await self.page.evaluate(SAMPLE)
+                await target.press("Enter", timeout=2000)
+            else:
+                await self._navigate(search_url(host, self.query))
+            return "submitted"
+        if mode == "station":
+            await target.select_option(label=value, timeout=2200)
+            if not await target.evaluate("(n,v)=>n.selectedOptions[0]?.label===v", value):
+                raise StaleTarget
+        elif mode == "popup":
+            await self._child(target)
+        elif mode == "popup-day":
+            self.page = await self.tabs.select_day(target, value)
+            self.document_status = 0
+        elif mode in {"directions", "timetable"}:
+            self.post_blocked = False
+            await target.click(timeout=2200)
+        elif mode in {"expand", "month", "option", "day", "native"}:
+            self.local_widget = True
+            try:
+                if mode == "native":
+                    if not await target.evaluate(NATIVE_DATE, value):
+                        raise StaleTarget
+                else:
+                    await target.click(timeout=2200)
+                    if mode == "expand":
+                        with suppress(PlaywrightTimeout):
+                            await ref.frame.wait_for_function(
+                                """owner => {
+                                  const panel = owner.getRootNode().getElementById(owner.getAttribute('aria-controls'));
+                                  return !owner.isConnected || (panel?.checkVisibility({visibilityProperty:true}) &&
+                                    panel.querySelector('[role=option],[role=gridcell],button')!==null);
+                                }""",
+                                arg=target,
+                                timeout=1200,
+                            )
+            finally:
+                self.local_widget = False
+        else:
+            raise StaleTarget
+        return "editing" if self.editing else "ready"
 
     async def _apply(self, command: dict) -> str:
         kind = command["action"]
         if command.get("revision") != self.revision:
             raise StaleTarget
-        current = await Observation.read(self.page, self.origin)
+        current = await Observation.read(self.page, self.origin, quick=self.quick)
         try:
             target = await self.snapshot.resolve(current, command)
             if kind == "follow":
-                await self._navigate(target)
+                if target["tab"] and self.public:
+                    await self._child()
+                await self._navigate(target["url"])
                 return "ready"
 
             try:
                 value = command.get("value")
-                self.endpoint = current.endpoints[command["index"]]
+                ref = current.controls[command["index"]]
+                if ref.mode:
+                    return await self._widget(ref, target, value)
+                if self.pending_frame and (
+                    self.pending_frame != ref.frame or self.endpoint != ref.endpoint
+                ):
+                    raise StaleTarget
+                self.endpoint = ref.endpoint
+                self.pending_frame = ref.frame
                 if kind == "click":
                     # Never submit a prefilled value, including one replaced by page script.
-                    if not self.query or not await current.handle.evaluate(
-                        "(s, [i,q]) => s.controls[i].query.value === q",
-                        [command["index"], self.query],
+                    if not self.query or not await ref.query_matches(self.query):
+                        raise StaleTarget
+                    if not await target.evaluate(
+                        """(node,dates)=>{
+                        const fields=[...node.form.elements].filter(el=>['date','time','datetime-local','month','week'].includes(el.type));
+                        return fields.every(el=>el.value===(dates[el.name]||'')) &&
+                            Object.keys(dates).every(key=>fields.some(el=>el.name===key));
+                    }""",
+                        self.dates,
                     ):
                         raise StaleTarget
-                    self.pending = await self.page.evaluate(SAMPLE)
+                    self.pending = await ref.frame.evaluate(SAMPLE)
                     await target.click(timeout=2500)
                     return "submitted"
 
                 if self.pending is None:
-                    self.pending = await self.page.evaluate(SAMPLE)
+                    self.pending = await ref.frame.evaluate(SAMPLE)
                 if kind == "fill":
                     self.query = value
-                    await target.fill(value, timeout=2500)
-                    if await target.input_value() != value:
+                    await type_query(target, value)
+                elif kind == "date":
+                    if not await target.evaluate(NATIVE_DATE, value):
                         raise StaleTarget
+                    self.dates[await target.get_attribute("name")] = value
                 elif kind == "select":
                     await target.select_option(label=value, timeout=2500)
                     if not await target.evaluate(
@@ -151,9 +276,10 @@ class Browser:
                         raise StaleTarget
                 return "editing"
             finally:
-                await target.dispose()
+                with suppress(PlaywrightError):
+                    await target.dispose()
         finally:
-            await current.handle.dispose()
+            await current.dispose()
 
     async def step(self, action: dict) -> dict:
         kind = action["action"]
@@ -183,17 +309,22 @@ class Browser:
             if kind in FORM_ACTIONS or kind == "follow":
                 try:
                     state = await self._apply(action)
+                    self.editing = state == "editing"
                 except StaleTarget:
                     state = "stale"
             elif kind == "scroll":
                 await page.evaluate("window.scrollBy(0, 485)")
             elif kind == "back":
-                self.query = self.pending = self.endpoint = None
-                if not await page.go_back(wait_until="domcontentloaded"):
+                self._clear()
+                if self.tabs.stack:
+                    self.page = await self.tabs.back()
+                    self.document_status = 0
+                elif not await page.go_back(wait_until="domcontentloaded"):
                     raise ValueError("no previous page")
             elif kind != "wait":
                 raise ValueError("unsupported worker action")
 
+        page = self.page
         if self.denied:
             return {"error": "invalid_action"}
         if self.document_status >= 400:
@@ -204,26 +335,78 @@ class Browser:
             }
         if not https(page.url):
             raise ValueError("unsupported destination")
+        if state == "submitted" and urlsplit(page.url).hostname == "map.naver.com":
+            # Naver changes its route before the actual result document appears.
+            with suppress(PlaywrightTimeout):
+                await (
+                    page.frame_locator("iframe#searchIframe")
+                    .locator("body")
+                    .wait_for(state="visible", timeout=4500)
+                )
         if state not in {"editing", "stale"}:
-            state = await settle(page, self.pending)
-            if state != "loading":
-                self.pending = self.endpoint = self.query = None
+            state = (
+                "editing"
+                if self.editing
+                else await settle(self.pending_frame or page, self.pending)
+            )
+            if self.post_blocked and urlsplit(page.url).hostname == "map.kakao.com" and self.quick:
+                return {"error": "unsupported_request"}
+            if state not in {"loading", "editing"}:
+                self._clear()
         if self.denied:
             return {"error": "invalid_action"}
         if self.snapshot:
-            await self.snapshot.handle.dispose()
+            await self.snapshot.dispose()
         self.revision += 1
-        self.snapshot = await Observation.read(page, self.origin)
+        self.snapshot = await Observation.read(page, self.origin, quick=self.quick)
+        if self.snapshot.blocked:
+            return {"error": "site_blocked"}
+        if (
+            urlsplit(page.url).hostname == "map.naver.com"
+            and urlsplit(page.url).path.startswith("/p/search/")
+            and state == "ready"
+            and not any(
+                urlsplit(f["url"]).hostname == "pcmap.place.naver.com"
+                for f in self.snapshot.view["frames"]
+            )
+        ):
+            state = "loading"
+        if (
+            self.post_blocked
+            and urlsplit(page.url).hostname == "www.korail.com"
+            and urlsplit(page.url).path == "/ticket/search/list"
+        ):
+            return {"error": "unsupported_request"}
         view = self.snapshot.view
+        if page.url.split("?")[0] == "https://etk.srail.kr/main.do" and state == "ready":
+            # Export only the two public station labels and the displayed date.
+            choices = [
+                c["selected"]
+                for c in view["controls"]
+                if c.get("action") == "pick" and c["name"] in {"출발역 선택", "도착역 선택"}
+            ]
+            day = await page.evaluate(
+                r"""()=>document.getElementById("cal")?.value.match(/^\d{4}[-.]?\d{2}[-.]?\d{2}/)?.[0]"""
+            )
+            if len(choices) == 2 and day:
+                view["text"] = (
+                    f"조회 조건 {' → '.join(choices)} {day}. 시간표·좌석 미확인. " + view["text"]
+                )
+                view["conditions_only"] = True
+        if self.tabs.stack:
+            view["can_return_to_tab"] = True
         view["state"] = state
         # A staged filter, an unchanged list or a stale target is not new evidence.
         if state in {"editing", "loading", "stale"}:
             view["text"] = ""
+            view["frames"] = []
         if state in {"editing", "loading"} or self.pending is not None:
             view["links"] = []
         if state == "empty":
             view["text"] = "검색 결과가 없습니다."
         for control in view["controls"]:
+            if self.quick and control.get("action") != "enter":
+                control.pop("action", None)
             if control.get("action") == "click" and not self.query:
                 control.pop("action")
             if control.get("action") == "fill" and self.query and control["filled"]:
@@ -235,9 +418,10 @@ class Browser:
                 quality=58,
                 timeout=5000,
                 mask=[
-                    page.locator(
+                    frame.locator(
                         "input:not([type=checkbox]):not([type=radio]),textarea,[contenteditable]"
                     )
+                    for frame in page.frames
                 ],
             )
         return {
@@ -281,9 +465,9 @@ async def operate(context: BrowserContext, reader, writer, line: bytes):
     await context.route("**/*", guard)
     await context.route_web_socket("**/*", lambda ws: ws.close())
     page = await context.new_page()
-    context.on("page", lambda other: asyncio.create_task(other.close()))
     page.set_default_timeout(15_000)
     session = Browser(page, public="scope" not in json.loads(line))
+    context.on("page", session.tabs.guard)
     for _ in range(MAX_BROWSER_STEPS):
         if not line:
             return

@@ -1,22 +1,80 @@
 """The planner selects a candidate. Only the worker holds its DOM handle."""
 
 import re
+from datetime import date, datetime, time
 from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
-FORM_ACTIONS = {"fill", "select", "check", "click"}
+FORM_ACTIONS = {"fill", "select", "check", "click", "date", "pick", "enter", "view"}
+SITE_NAMES = {
+    "search.naver.com": ("네이버",),
+    "www.naver.com": ("네이버",),
+    "www.dcinside.com": ("디시인사이드", "디시"),
+    "map.naver.com": ("네이버지도",),
+    "map.kakao.com": ("카카오맵", "카카오지도"),
+    "www.korail.com": ("코레일", "ktx"),
+    "etk.srail.kr": ("srt", "에스알티"),
+}
 SEARCH_PATHS = {"/search", "/search/", "/search.html", "/3/search.html", "/search.naver"}
 PUBLIC_QUERY = re.compile(r"[\w가-힣 .,+()-]{1,100}")
 PRIVATE = re.compile(r"\d(?:[- .]?\d){8,}|[a-z0-9_-]{28,}|password|token|비밀번호|인증번호", re.I)
+
+
+def valid_date(value: str, kind: str) -> bool:
+    """Use the same canonical values as native HTML controls. Never guess a year."""
+    try:
+        if kind == "date":
+            return date.fromisoformat(value).isoformat() == value
+        if kind == "month":
+            return date.fromisoformat(value + "-01").isoformat() == value + "-01"
+        if kind == "week":
+            return bool(re.fullmatch(r"\d{4}-W\d{2}", value) and date.fromisoformat(value + "-1"))
+        if kind in {"time", "datetime-local"}:
+            parsed = (time if kind == "time" else datetime).fromisoformat(value)
+            return parsed.tzinfo is None and parsed.isoformat(timespec="minutes") == value
+    except ValueError:
+        pass
+    return False
+
+
+def requested_date(value: str, goal: str, options: list[str]) -> bool:
+    if value in goal:
+        return True
+    if not valid_date(value, "date"):
+        return False
+    day = date.fromisoformat(value)
+    month_day = rf"0?{day.month}\s*월\s*0?{day.day}\s*일"
+    if re.search(rf"(?<!\d){day.year}\s*년\s*{month_day}", goal):
+        return True
+    # A missing year can only be resolved from one currently available day.
+    return (
+        not re.search(r"\d{4}\s*년", goal)
+        and sum(o.endswith(value[4:]) for o in options) == 1
+        and bool(re.search(rf"(?<!\d){month_day}", goal))
+    )
 
 
 class NextStep(BaseModel):
     """One operation using only the current page's links or enabled controls."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
-    action: Literal["follow", "scroll", "back", "wait", "fill", "select", "check", "click", "done"]
+    action: Literal[
+        "follow",
+        "scroll",
+        "back",
+        "wait",
+        "fill",
+        "select",
+        "check",
+        "click",
+        "done",
+        "view",
+        "pick",
+        "date",
+        "enter",
+    ]
     index: int | None = Field(default=None, ge=0, lt=32)
     value: str | None = Field(default=None, min_length=1, max_length=100)
 
@@ -27,7 +85,7 @@ class NextStep(BaseModel):
         indexed = self.action in FORM_ACTIONS or self.action == "follow"
         if indexed != (self.index is not None):
             raise ValueError("unexpected index")
-        if (self.action in {"fill", "select", "check"}) != (self.value is not None):
+        if (self.action in {"fill", "select", "check", "pick", "date"}) != (self.value is not None):
             raise ValueError("unexpected value")
         if self.action == "follow" and self.index >= len(page["links"]):
             raise ValueError("unknown link")
@@ -46,8 +104,18 @@ class NextStep(BaseModel):
                     or (goal is not None and self.value not in goal)
                 ):
                     raise ValueError("expected a public term from the request")
-            if self.action == "select" and control["options"].count(self.value) != 1:
+            if self.action in {"select", "pick"} and control["options"].count(self.value) != 1:
                 raise ValueError("unknown or ambiguous option")
+            if self.action == "date":
+                options = control.get("options", [])
+                if (
+                    not valid_date(self.value, control.get("format", "date"))
+                    or ("options" in control and options.count(self.value) != 1)
+                    or (goal is not None and not requested_date(self.value, goal, options))
+                ):
+                    raise ValueError("unknown or invalid date")
+            if self.action == "pick" and goal is not None and self.value not in goal:
+                raise ValueError("option must be requested")
             if self.action == "check" and self.value not in ("on", "off"):
                 raise ValueError("invalid checkbox state")
         command = self.model_dump(exclude_none=True)
@@ -62,12 +130,16 @@ def requested_search(url: str, goal: str) -> bool:
     if (
         not host
         or re.search(r"검색하지|조회하지|입력하지|전송하지|do not search|don't search", goal, re.I)
-        or not re.search(r"검색|찾아|조회|정렬|필터|재고|search|filter|sort|find", goal, re.I)
+        or not re.search(
+            r"검색|찾아|조회|정렬|필터|재고|길찾기|경로|시간표|달력|날짜|search|filter|sort|find|calendar",
+            goal,
+            re.I,
+        )
     ):
         return False
     return bool(
         re.search(rf"(?<![a-z0-9_.-]){re.escape(host)}(?![a-z0-9_.-])", goal, re.I)
-        or (host == "search.naver.com" and "네이버" in goal)
+        or any(name in "".join(goal.casefold().split()) for name in SITE_NAMES.get(host, ()))
     )
 
 
@@ -84,6 +156,10 @@ def explicit_filter(page: dict, goal: str) -> dict | None:
     ):
         return None
     controls = page.get("controls", [])
+    if any(
+        c.get("action") in {"view", "date", "pick", "enter"} or c.get("dynamic") for c in controls
+    ):
+        return None
     submit = [i for i, c in enumerate(controls) if c.get("action") == "click"]
     if len(submit) != 1 or not any(c.get("filled") for c in controls):
         return None
@@ -136,7 +212,7 @@ def step_tool(page: dict) -> dict:
                 },
                 "value": {
                     "type": "string",
-                    "description": "fill: user's search term, select: exact option label, check: on or off",
+                    "description": "fill: user term, select/pick: exact label, date: requested ISO value, check: on/off",
                 },
             },
         },
