@@ -207,8 +207,12 @@ def test_bedrock_truncated_reply_is_not_completed(aws_client, capsys):
     assert "미완성 답변" not in output
 
 
-@pytest.mark.parametrize("busy", [False, True])
-def test_voice_uses_v4_only_for_streamed_final_sentences(aws_client, monkeypatch, elevenlabs, busy):
+@pytest.mark.parametrize(
+    ("busy", "stop_reason"), [(False, "end_turn"), (True, "end_turn"), (False, "max_tokens")]
+)
+def test_voice_uses_v4_only_for_streamed_final_sentences(
+    aws_client, monkeypatch, elevenlabs, busy, stop_reason
+):
     monkeypatch.setenv("AWS_CONFIG_FILE", os.devnull)
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", os.devnull)
     monkeypatch.delenv("HEARTS_BROWSER", raising=False)
@@ -239,16 +243,19 @@ def test_voice_uses_v4_only_for_streamed_final_sentences(aws_client, monkeypatch
         if model.name == "Converse":
             reply = next(decisions)
         elif model.name == "ConverseStream":
+            parts = ["화요일 오전 ", "10시입니다.", " 팀 회의예요!"]
+            if stop_reason == "max_tokens":
+                parts.append(" 미완성")
             reply = {
                 "stream": iter(
                     [
                         {"messageStart": {"role": "assistant"}},
                         *[
                             {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": text}}}
-                            for text in ["화요일 오전 ", "10시입니다.", " 팀 회의예요!"]
+                            for text in parts
                         ],
                         {"contentBlockStop": {"contentBlockIndex": 0}},
-                        {"messageStop": {"stopReason": "end_turn"}},
+                        {"messageStop": {"stopReason": stop_reason}},
                         {
                             "metadata": {
                                 "usage": {"inputTokens": 12, "outputTokens": 4, "totalTokens": 16}
@@ -272,7 +279,9 @@ def test_voice_uses_v4_only_for_streamed_final_sentences(aws_client, monkeypatch
         raw = client.get(path + "/events").text
         assert client.get(path + "/events").text == raw
         result = client.get(path).json()
-    assert result["message"] == "화요일 오전 10시입니다. 팀 회의예요!"
+    notice = "\n\n(답변 길이 제한으로 여기까지 표시했어요.)" if stop_reason == "max_tokens" else ""
+    assert result["message"] == "화요일 오전 10시입니다. 팀 회의예요!" + notice
+    assert "미완성" not in raw and result["status"] == "completed"
     assert result["summary"]["model_calls"] == 3
     assert result["summary"]["input_tokens"] == 32
     assert result["summary"]["output_tokens"] == 14
@@ -288,6 +297,7 @@ def test_voice_uses_v4_only_for_streamed_final_sentences(aws_client, monkeypatch
         "ConverseStream",
     ]
     final = requests[2][1]
+    assert [body["inferenceConfig"]["maxTokens"] for _, body in requests] == [1024, 1024, 4096]
     assert "toolConfig" not in final and final["projectIdentifier"] == "proj_test"
     assert "오전 10시 팀 회의" in final["messages"][-1]["content"][0]["text"]
     assert [json.loads(call.args[0].content) for call in elevenlabs.await_args_list] == [

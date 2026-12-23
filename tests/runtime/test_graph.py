@@ -296,7 +296,7 @@ def test_throttle_after_first_chunk_never_replays_speech(task, monkeypatch):
     monkeypatch.setattr(graph, "sleep", wait)
     model = model_with()
 
-    async def partial(messages):
+    async def partial(messages, *, max_tokens):
         yield AIMessageChunk(content="첫 문장.")
         raise rejected(operation="ConverseStream")
 

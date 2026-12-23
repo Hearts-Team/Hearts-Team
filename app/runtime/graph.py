@@ -26,7 +26,12 @@ from langgraph.prebuilt import ToolNode
 from langgraph.runtime import Runtime
 
 from app.contracts import Task, TaskResult, TaskStatus
-from app.core.config import MAX_MODEL_CALLS, MAX_THROTTLE_WAIT, MAX_TOOL_CALLS
+from app.core.config import (
+    MAX_MODEL_CALLS,
+    MAX_THROTTLE_WAIT,
+    MAX_TOOL_CALLS,
+    VOICE_ANSWER_MAX_TOKENS,
+)
 
 from .state import AgentState
 from .trace import EventHandler, RunTrace, trace_tool
@@ -61,6 +66,8 @@ ANSWER_PROMPT = (
 
 class AnswerStream(Protocol):
     def feed(self, delta: str) -> None: ...
+
+    def discard_incomplete(self, text: str) -> str: ...
 
     async def finish(self) -> None: ...
 
@@ -155,12 +162,20 @@ class AgentRuntime:
                             )
                         )
                         answer = reply.text
+                        if reply.response_metadata.get("stopReason") == "max_tokens":
+                            logger.warning("음성 답변 길이 한도 도달 (max_tokens)")
+                            answer = answer_stream.discard_incomplete(answer)
+                            if answer:
+                                # 안내는 최종 텍스트에만 남기고 완성된 문장까지 재생한다.
+                                answer += "\n\n(답변 길이 제한으로 여기까지 표시했어요.)"
+                            else:
+                                failure = "길이 제한으로 첫 문장을 완성하지 못했어요."
                     except Exception as exc:
                         logger.warning("최종 답변 생성 실패 (%s)", type(exc).__name__)
                         failure = (
                             BUSY_MESSAGE if _throttled(exc) else "최종 답변 생성이 중단되었습니다."
                         )
-                    else:
+                    if not failure:
                         # 마지막 문장의 출력까지 끝나야 실행을 완료한다.
                         await answer_stream.finish()
             result = TaskResult(
@@ -210,11 +225,13 @@ class AgentRuntime:
             try:
                 if emit is None:
                     return await self.model.ainvoke(messages)
-                async for chunk in self.answer_model.astream(messages):
+                async for chunk in self.answer_model.astream(
+                    messages, max_tokens=VOICE_ANSWER_MAX_TOKENS
+                ):
                     if not isinstance(chunk, AIMessageChunk) or chunk.tool_call_chunks:
                         raise ValueError("잘못된 답변 스트림")
                     reason = chunk.response_metadata.get("stopReason")
-                    if reason not in (None, "end_turn", "stop_sequence"):
+                    if reason not in (None, "end_turn", "stop_sequence", "max_tokens"):
                         raise ValueError("답변 중단")
                     chunks.append(chunk)
                     if chunk.text:
@@ -233,7 +250,7 @@ class AgentRuntime:
         if not chunks:
             raise ValueError("빈 답변 스트림")
         reply = chunks[0] + chunks[1:]
-        if not reply.text.strip():
+        if not reply.text.strip() and reply.response_metadata.get("stopReason") != "max_tokens":
             raise ValueError("빈 답변")
         return reply
 
