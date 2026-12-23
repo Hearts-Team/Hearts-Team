@@ -38,6 +38,11 @@ class StartRun(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     message: str = Field(min_length=1, max_length=4000)
     mode: Mode = "bedrock"
+    voice: bool = Field(
+        default=False,
+        strict=True,
+        description="최종 답변을 문장별로 전송합니다. Bedrock 모드에서는 Polly 신경망 음성도 전송합니다.",
+    )
 
 
 def get_run(request: Request, run_id: UUID) -> Run:
@@ -72,7 +77,7 @@ async def start_run(body: StartRun, request: Request) -> RunView:
     if len(runs) >= MAX_RUNS:
         oldest = next(key for key, run in runs.items() if run.result is not None)
         del runs[oldest]
-    run = Run(body.message, body.mode, request.state.scope)
+    run = Run(body.message, body.mode, request.state.scope, voice=body.voice)
     runs[run.id] = run
     return run.view()
 
@@ -90,7 +95,7 @@ async def get_status(run: CurrentRun, after: int | None = None) -> RunView:
         **NOT_FOUND,
         400: {"description": "Last-Event-ID가 실행 이벤트 범위를 벗어났습니다."},
         200: {
-            "description": "실행 이벤트와 최종 결과",
+            "description": "실행 이벤트와 최종 result. voice 요청은 sentence, audio, audio_end, audio_error를 추가로 전송합니다.",
             "content": {"text/event-stream": {"schema": {"type": "string"}}},
         },
     },

@@ -118,10 +118,11 @@ def test_expiration_and_limit_per_developer(client, engine):
     issue(client)
 
 
-def test_authenticated_api_runs_and_isolation(client):
+@pytest.mark.parametrize("voice", [False, True])
+def test_authenticated_api_runs_and_isolation(client, voice):
     owner = {"X-API-Key": issue(client)["api_key"]}
     other = {"X-API-Key": issue(client, "dev2")["api_key"], "X-Hearts-User": "dev1"}
-    body = {"message": "월요일 일정", "mode": "mock"}
+    body = {"message": "월요일 일정", "mode": "mock", "voice": voice}
     for headers in [{}, web(), {"X-API-Key": "invalid"}]:
         assert client.post("/api/runs", headers=headers, json=body).status_code == 401
     assert client.get("/api/config", headers=list(owner.items()) * 2).status_code == 401
@@ -140,7 +141,9 @@ def test_authenticated_api_runs_and_isolation(client):
     assert client.get(path, headers=other).status_code == 404
     assert client.get(path + "/events", headers=other).status_code == 404
     assert client.post(path + "/cancel", headers=other).status_code == 404
-    assert "task_completed" in client.get(path + "/events", headers=owner).text
+    events = client.get(path + "/events", headers=owner).text
+    assert "task_completed" in events
+    assert ("event: sentence" in events) is voice
     rotated = {"X-API-Key": issue(client)["api_key"]}
     assert client.get(path, headers=rotated).json()["status"] == "completed"
     assert client.post(path + "/cancel", headers=owner).status_code == 200
@@ -300,6 +303,8 @@ def test_public_schema_only_describes_developer_routes(client, proxy):
     assert client.get("/api/config").status_code == 401
     post = public["/api/runs"]["post"]
     assert post["requestBody"]["content"]["application/json"]["example"]["mode"] == "mock"
+    voice = doc["components"]["schemas"]["StartRun"]["properties"]["voice"]
+    assert voice["type"] == "boolean" and voice["default"] is False
     assert "browser" in doc["components"]["schemas"]["Config"]["properties"]
     status = public["/api/runs/{run_id}"]["get"]
     assert any(p["name"] == "after" and p["in"] == "query" for p in status["parameters"])

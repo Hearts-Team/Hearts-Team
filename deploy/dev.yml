@@ -70,19 +70,25 @@ Resources:
               Version: '2012-10-17'
               Statement:
                 - Effect: Allow
-                  Action: bedrock:InvokeModel
+                  Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
                   Resource:
                     - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:project/${BedrockProjectId}
                     - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.amazon.ergo-1.0
                 # Global inference checks both the source Region and the global model ARN.
                 - Effect: Allow
-                  Action: bedrock:InvokeModel
+                  Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
                   Resource:
                     - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/amazon.ergo-1.0
                     - !Sub arn:${AWS::Partition}:bedrock:::foundation-model/amazon.ergo-1.0
                   Condition:
                     StringEquals:
                       bedrock:InferenceProfileArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.amazon.ergo-1.0
+                - Effect: Allow
+                  Action: polly:SynthesizeSpeech
+                  Resource: '*'
+                  Condition:
+                    StringEquals:
+                      aws:RequestedRegion: !Ref AWS::Region
           - !Ref AWS::NoValue
   HostProfile:
     Type: AWS::IAM::InstanceProfile
