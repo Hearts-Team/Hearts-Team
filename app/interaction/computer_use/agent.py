@@ -364,7 +364,7 @@ async def browse(model_factory, task: Task, target: str, report: Callable, direc
                     action = NextStep(action="follow", index=index).command(page)
                     evidence.remember(action)
                     continue
-                action = explicit_filter(page, task.goal)
+                action = explicit_filter(page, task.goal, action)
                 if not action:
                     # Ads or reordered results can change the page fingerprint after back.
                     # Do not follow the broken label again at its new index.

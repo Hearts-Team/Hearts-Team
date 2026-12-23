@@ -458,6 +458,15 @@ class Browser:
             view["links"] = []
         if state == "empty":
             view["text"] = "검색 결과가 없습니다."
+        if any(t.mode == "quick" and t.info.get("action") for t in self.snapshot.controls):
+            view["quick_search"] = True
+        for key, i in view.get("form", {}).items():
+            field = key.removeprefix("date:")
+            if field in self.dates:
+                ref = self.snapshot.controls[i]
+                view["controls"][i]["verified"] = await ref.handle.evaluate(
+                    "(s,[i,v])=>s.controls[i].node.value===v", [ref.position, self.dates[field]]
+                )
         for control in view["controls"]:
             if self.quick and control.get("action") != "enter":
                 control.pop("action", None)

@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import intent
+
 FORM_ACTIONS = {"fill", "select", "check", "click", "date", "pick", "enter", "view"}
 SITE_NAMES = {
     "search.naver.com": ("네이버",),
@@ -143,45 +145,105 @@ def requested_search(url: str, goal: str) -> bool:
     )
 
 
-def explicit_filter(page: dict, goal: str) -> dict | None:
-    """Resolve only literal, positive filter labels after the query was filled."""
-    if (
-        page.get("state") != "editing"
-        or not requested_search(page["url"], goal)
-        or re.search(
-            r"없이|제외|말고|빼|하지|지\s*마|해제|아닌|없음|또는|혹은|\b(no|not|without|or|off|except)\b",
-            goal,
-            re.I,
-        )
-    ):
+def explicit_filter(page: dict, goal: str, previous: dict | None = None) -> dict | None:
+    """Propose one operation from the current view, subject to normal NextStep checks."""
+    state = page.get("state")
+    if state not in {"ready", "editing"} or not requested_search(page["url"], goal):
+        return None
+    host = urlsplit(page["url"]).hostname
+    term = intent.query(goal, host, SITE_NAMES.get(host, ()))
+    text = goal.split("검색", 1)[-1] if term else goal
+    if intent.uncertain(text):
         return None
     controls = page.get("controls", [])
-    if any(
-        c.get("action") in {"view", "date", "pick", "enter"} or c.get("dynamic") for c in controls
-    ):
-        return None
-    submit = [i for i, c in enumerate(controls) if c.get("action") == "click"]
-    if len(submit) != 1 or not any(c.get("filled") for c in controls):
+    form = page.get("form", {})
+    previous = previous or {}
+
+    def command(action, index, value=None):
+        try:
+            return NextStep(action=action, index=index, value=value).command(page, goal)
+        except ValueError:
+            return None
+
+    if state == "ready":
+        calendars = [
+            i
+            for i, c in enumerate(controls)
+            if c.get("action") == "date" and c.get("role") == "grid"
+        ]
+        if len(calendars) == 1 and previous.get("action") in (None, "open", "view"):
+            options = controls[calendars[0]]["options"]
+            matches = [day for day in options if requested_date(day, text, options)]
+            if len(matches) == 1:
+                return command("date", calendars[0], matches[0])
+            return None
+        if not term or previous.get("action") != "open" or page.get("revision") != 1:
+            return None
+        fields = [i for i, c in enumerate(controls) if c.get("action") == "fill"]
+        if len(fields) == 1 and (form.get("fill") == fields[0] or page.get("quick_search")):
+            if not controls[fields[0]].get("filled"):
+                return command("fill", fields[0], term)
         return None
 
-    def named(label):
-        return len(label) >= 2 and re.search(rf"(?<!\w){re.escape(label)}(?!\w)", goal, re.I)
+    if (
+        page.get("quick_search")
+        and term
+        and previous.get("action") == "fill"
+        and previous["value"] == term
+    ):
+        entries = [i for i, c in enumerate(controls) if c.get("action") == "enter"]
+        if len(entries) == 1:
+            return command("enter", entries[0])
+    if not form or not controls[form["fill"]].get("filled"):
+        return None
+    extras = [i for i, c in enumerate(controls) if c.get("action") and i not in form.values()]
+    if extras:
+        # Only the list attached to our own input may be selected automatically.
+        option = controls[extras[0]]
+        if (
+            len(extras) == 1
+            and option.get("autocomplete")
+            and option["action"] == "pick"
+            and previous.get("action") == "fill"
+            and previous.get("value") in option["options"]
+        ):
+            return command("pick", extras[0], previous["value"])
+        return None
+    if controls[form["fill"]].get("dynamic") and previous.get("action") == "fill":
+        return None
+    return _form_filter(form, controls, text, command)
+
+
+def _form_filter(form, controls, text, command):
+    date_fields = [k for k in form if k.startswith("date:")]
+    days = intent.dates(text, date_fields)
+    if date_fields and not days:
+        return None
+    for field, value in days.items():
+        index = form[field]
+        if not controls[index].get("filled"):
+            return command("date", index, value)
+        if not controls[index].get("verified"):
+            return None
 
     confirmed = True
-    for index, control in enumerate(controls):
-        if control.get("action") == "select":
-            matches = [label for label in control["options"] if named(label)]
-            if len(matches) != 1:
-                confirmed = False
-            elif matches[0] != control["selected"]:
-                return NextStep(action="select", index=index, value=matches[0]).command(page, goal)
-        if control.get("action") == "check":
-            if not named(control["name"]):
-                confirmed = False
-            elif not control["checked"]:
-                return NextStep(action="check", index=index, value="on").command(page, goal)
+    if "select" in form:
+        index = form["select"]
+        control = controls[index]
+        matches = [label for label in control["options"] if intent.matches_sort(text, label)]
+        if len(matches) != 1:
+            confirmed = False
+        elif matches[0] != control["selected"]:
+            return command("select", index, matches[0])
+    if "check" in form:
+        index = form["check"]
+        control = controls[index]
+        if not intent.stock_requested(text, control["name"]):
+            confirmed = False
+        elif not control["checked"]:
+            return command("check", index, "on")
     if confirmed:
-        return NextStep(action="click", index=submit[0]).command(page, goal)
+        return command("click", form["click"])
     return None
 
 

@@ -96,6 +96,7 @@ def test_query_requires_the_requested_host_and_search_intent():
 
 def test_automatic_filter_needs_an_unambiguous_positive_label():
     editing = page("editing", controls=[{**FORM[0], "filled": True}, *FORM[1:]])
+    editing["form"] = {"fill": 0, "click": 1, "select": 2}
     goal = GOAL + ", 가격순"
     assert explicit_filter(editing, goal) == {"action": "select", "index": 2, "value": "가격순"}
     assert explicit_filter(editing, goal + " 말고 인기순") is None

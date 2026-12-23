@@ -70,6 +70,7 @@ class Observation:
         self.controls: list[Target] = []
         self.links: list[Target] = []
         self.view = {"links": [], "controls": [], "frames": []}
+        self.forms = []
         self.blocked = False
 
     async def dispose(self):
@@ -131,6 +132,8 @@ class Observation:
         for i, link in enumerate(view["links"]):
             if https(link["url"]) and link["url"] != url:
                 self.links.append(Target(frame, url, handle, i, link))
+        if writable and view.get("form"):
+            self.forms.append((handle, view["form"]))
         for i, info in enumerate(view["controls"]):
             endpoint = info.pop("endpoint", None)
             mode = info.pop("mode", None)
@@ -179,6 +182,17 @@ class Observation:
         if len(self.controls) > 32:
             self.controls.sort(key=lambda t: not t.info.get("action"))
         self.controls = self.controls[:32]
+        # Remap after deduplication, frame merging and truncation. A missing or
+        # disabled field disqualifies the whole form from automatic execution.
+        if len(self.forms) == 1:
+            handle, fields = self.forms[0]
+            positions = {
+                t.position: i
+                for i, t in enumerate(self.controls)
+                if t.handle is handle and t.info.get("action") and not t.mode
+            }
+            if all(pos in positions for _, pos in fields):
+                self.view["form"] = {key: positions[pos] for key, pos in fields}
         # The planner may narrow its copy of the controls. Retain the original fingerprint.
         self.view["controls"] = [t.info.copy() for t in self.controls]
 
