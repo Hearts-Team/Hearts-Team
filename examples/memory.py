@@ -11,6 +11,7 @@ from uuid import uuid4
 from langchain_core.tools import tool
 
 from app.contracts import Memory, Scope, Task, TaskResult
+from app.contracts.interfaces import ToolSpec
 from app.core.config import BEDROCK_THROTTLE_DELAYS
 from app.core.llm import create_bedrock_model
 from app.memory.retrieval import build_context
@@ -47,9 +48,11 @@ async def answer(goal: str, records: list[Memory]) -> tuple[TaskResult, list[str
         goal=goal,
     )
     model = create_bedrock_model()
-    context = await build_context(task, records, model)
+    context = await build_context(task, records, model, throttle_delays=BEDROCK_THROTTLE_DELAYS)
     runtime = AgentRuntime(
-        model, read_tools=[find_restaurants], throttle_delays=BEDROCK_THROTTLE_DELAYS
+        model,
+        tools=[ToolSpec(tool=find_restaurants, needs_approval=False)],
+        throttle_delays=BEDROCK_THROTTLE_DELAYS,
     )
     return await runtime.run(task, context=context), searches
 

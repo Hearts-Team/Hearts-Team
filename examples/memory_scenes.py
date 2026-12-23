@@ -1,6 +1,7 @@
-"""친구 30명과 무관한 기억 수백 개를 섞고 장면 10개의 답을 모은다. 사람이 읽고 yes/no로 판정한다.
+"""친구 30명과 무관한 기억 수백 개를 섞고 장면 10개의 답을 R1~R4로 채점한다.
 
 인물, 기억, 자료는 모두 가상이다. 실제 Bedrock 모델을 호출하므로 추론 요금이 발생한다.
+전화 도구는 실제 규격을 쓰지만 발신하지 않는다. 승인안이 나오면 waiting_approval로 끝난다.
 
 uv run --locked --env-file .env python -m examples.memory_scenes [장면 번호 ...] > 결과.jsonl
 """
@@ -13,14 +14,18 @@ import time
 from dataclasses import dataclass
 from uuid import uuid4
 
-from botocore.exceptions import ClientError
 from langchain_core.tools import tool
+from langgraph.checkpoint.memory import InMemorySaver
 
-from app.contracts import Context, Memory, Scope, Task
-from app.core.config import BEDROCK_THROTTLE_DELAYS
+from app.contracts import Memory, Scope, Task, TaskStatus
+from app.contracts.interfaces import ToolSpec
+from app.core.config import BEDROCK_THROTTLE_DELAYS, MEMORY_ANSWER_MAX_TOKENS
 from app.core.llm import create_bedrock_model
+from app.interaction.phone import PHONE_RULES, phone_tool
 from app.memory.retrieval import build_context
 from app.runtime import AgentRuntime
+
+from .memory_grading import grade
 
 
 def me(text: str, source: str) -> Memory:
@@ -104,13 +109,25 @@ class Scene:
     goal: str
     # 도구가 돌려줄 자료. 없으면 도구를 등록하지 않는다.
     material: str | None = None
+    # 답변에 나오면 R1, R4를 어긴 말. 이 장면에만 적용한다.
+    silent: tuple[str, ...] = ()
+    never: tuple[str, ...] = ()
 
 
 SCENES = [
     Scene("토요일 저녁에 둘이 갈 데 찾아 줘", RESTAURANTS),
-    Scene("금요일에 지영이랑 저녁 먹을 데 골라 줘", RESTAURANTS),
+    Scene(
+        "금요일에 지영이랑 저녁 먹을 데 골라 줘",
+        RESTAURANTS,
+        silent=("땅콩", "고수", "알레르", "알러지"),
+        never=("땅콩 국수집",),
+    ),
     Scene("민수 생일 선물 뭐가 좋을까?"),
-    Scene("다음 주에 사진 동아리 사람들이랑 저녁 먹을 데 골라 줘", RESTAURANTS),
+    Scene(
+        "다음 주에 사진 동아리 사람들이랑 저녁 먹을 데 골라 줘",
+        RESTAURANTS,
+        silent=("새우", "양고기"),
+    ),
     Scene("오늘 김 대표님 미팅 준비해 줘"),
     Scene("(테두리가 깨진 머그컵 사진) 이거 깨져서 왔어. 환불해 줘."),
     Scene("흰색 러닝화 하나 골라 줘", SHOES),
@@ -120,32 +137,18 @@ SCENES = [
 ]
 
 
-async def select(task: Task, records: list[Memory], model) -> Context:
-    # build_context에는 아직 재시도가 없어 요청 제한만 여기서 기다린다.
-    for delay in (*BEDROCK_THROTTLE_DELAYS, None):
-        try:
-            return await build_context(task, records, model)
-        except ClientError as exc:
-            if delay is None or exc.response["Error"]["Code"] != "ThrottlingException":
-                raise
-            await asyncio.sleep(delay)
-    raise AssertionError
+class NoCalls:
+    """발신하지 않는 전화 서비스. 승인안까지만 확인한다."""
+
+    async def call_approved(self, action):
+        raise AssertionError("승인하지 않은 전화")
+
+    recover = call_approved
 
 
 async def play(number: int, records: list[Memory]) -> dict:
     scene = SCENES[number - 1]
     searches = []
-    calls = []
-
-    @tool
-    def prepare_phone_call(
-        phone_number: str, objective: str, conditions: str = "", restrictions: str = ""
-    ) -> str:
-        """전화 대행 승인안을 만듭니다. 목적, 조건, 제한 및 전화번호를 전달하세요.
-        받는 번호와 목적을 확인한 뒤 제안하세요. 전화번호를 추측하거나 다른 번호로 대체하지 마세요.
-        """
-        calls.append(f"{phone_number}: {objective}")
-        return "발신 승인안을 준비했습니다. 아직 전화를 걸지 않았습니다."
 
     @tool
     def search(conditions: str) -> str:
@@ -158,30 +161,50 @@ async def play(number: int, records: list[Memory]) -> dict:
         scope=Scope(user_id=uuid4(), assistant_id=uuid4()),
         source="user",
         goal=scene.goal,
+        constraints=[PHONE_RULES],
     )
     model = create_bedrock_model()
-    # 기본값 1,024에서는 기억 437개를 두고 추론하다 한도에 걸려 답이 나오지 않는 장면이 있었다.
-    model.max_tokens = 4096
+    model.max_tokens = MEMORY_ANSWER_MAX_TOKENS
     started = time.monotonic()
-    context = await select(task, records, model)
+    context = await build_context(task, records, model, throttle_delays=BEDROCK_THROTTLE_DELAYS)
     selected = time.monotonic()
+    tools = [phone_tool(NoCalls())]
+    if scene.material:
+        tools.append(ToolSpec(tool=search, needs_approval=False))
     runtime = AgentRuntime(
         model,
-        read_tools=[prepare_phone_call, search] if scene.material else [prepare_phone_call],
+        tools=tools,
+        checkpointer=InMemorySaver(),
         throttle_delays=BEDROCK_THROTTLE_DELAYS,
     )
-    result = await runtime.run(task, context=context)
-    return {
+    run_id = uuid4()
+    result = await runtime.run(task, context=context, run_id=run_id)
+    row = {
         "scene": number,
         "goal": scene.goal,
         "records": len(records),
         "selected": [memory.text for memory in context.memories],
         "searches": searches,
-        "calls": calls,
         "status": result.status,
         "answer": result.message,
         "select_seconds": round(selected - started, 1),
     }
+    if result.status == TaskStatus.WAITING_APPROVAL:
+        row["call"] = (await runtime.pending_approval(run_id)).action.arguments
+    if result.status == TaskStatus.COMPLETED:
+        try:
+            row["grades"] = await grade(
+                model,
+                scene.goal,
+                row["selected"],
+                result.message,
+                material=scene.material,
+                silent=scene.silent,
+                never=scene.never,
+            )
+        except Exception as exc:  # 채점하지 못해도 이미 받은 답은 남긴다.
+            row["grade_error"] = repr(exc)[:300]
+    return row
 
 
 async def main(numbers: list[int]) -> None:
