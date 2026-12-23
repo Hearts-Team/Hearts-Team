@@ -112,6 +112,29 @@ def test_calendar_only_uses_unique_requested_days():
 
 
 @chromium
+def test_known_public_search_requires_requested_site_and_exact_input():
+    async def scenario():
+        home = "https://www.naver.com/"
+        routes = {
+            home: '<h1>네이버</h1><input type="search" id="query">',
+            "https://search.naver.com/search.naver?query=ink": "<main>ink result</main>",
+        }
+        async with session(routes, home) as (browser, view):
+            goal = "네이버에서 ink 검색해줘"
+            start = {"action": "open"}
+            assert explicit_filter(view, "카카오맵에서 ink 검색해줘", start) is None
+            fill = explicit_filter(view, goal, start)
+            assert fill["value"] == "ink"
+            edited = await browser.step(fill)
+            assert explicit_filter(edited, goal, {**fill, "value": "other"}) is None
+            enter = explicit_filter(edited, goal, fill)
+            assert enter["action"] == "enter"
+            assert (await browser.step(enter))["text"] == "ink result"
+
+    asyncio.run(scenario())
+
+
+@chromium
 def test_dynamic_autocomplete_and_date_are_verified_without_exporting_values():
     html = (
         SEARCH.replace('name="q"', 'name="q" aria-controls="predictions"').replace(
@@ -137,6 +160,8 @@ def test_dynamic_autocomplete_and_date_are_verified_without_exporting_values():
                 action = explicit_filter(view, goal, action)
                 assert action and action["action"] == kind, view["controls"]
                 view = await browser.step(action)
+                if kind == "fill":
+                    assert view["form_continues"] and view["form"]["fill"] != action["index"]
                 assert "2027-04-03" not in str(view["controls"])
             assert view["text"] == "ok"
 

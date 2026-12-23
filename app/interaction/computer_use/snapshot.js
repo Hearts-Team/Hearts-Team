@@ -128,7 +128,10 @@
   }
   // Expose only the field kind and its position, never the input value.
   const approved = [...forms.values()].filter(Boolean);
-  const form = approved.length === 1 && [...approved[0]].map(([key, node]) =>
+  const overlay = roots.some(tree => [...tree.querySelectorAll(
+    'dialog[open],[aria-modal=true],[role=dialog],[role=alertdialog],:popover-open'
+  )].some(visible));
+  const form = !overlay && approved.length === 1 && [...approved[0]].map(([key, node]) =>
     [key, controls.findIndex(c => c.node === node && c.action && !c.mode)]);
   return {
     links, controls,

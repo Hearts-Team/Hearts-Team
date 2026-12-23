@@ -196,12 +196,49 @@ class Observation:
         # The planner may narrow its copy of the controls. Retain the original fingerprint.
         self.view["controls"] = [t.info.copy() for t in self.controls]
 
+    async def continues_form(self, current: "Observation", action: dict) -> bool:
+        """Verify the edit itself and every other field across the two real DOM snapshots."""
+        form, updated = self.view["form"], current.view.get("form")
+        index = action["index"]
+        if self.url != current.url or not updated or form.keys() != updated.keys():
+            return False
+        # An autocomplete list can shift indices. Match by field, then prove node
+        # identity below. A queued plan additionally requires unchanged indices.
+        field = next((key for key, pos in form.items() if pos == index), None)
+        if field is None:
+            return False
+        before, after = self.controls[index], current.controls[updated[field]]
+        if before.frame is not after.frame or before.url != after.url:
+            return False
+        try:
+            return await before.handle.evaluate(
+                """(s,[t,i,j,kind,value])=>{
+                  const a=s.controls[i], b=t.controls[j];
+                  if (a.node!==b.node || a.endpoint!==b.endpoint || a.state.length!==b.state.length)
+                    return false;
+                  return a.state.every(([node,old,checked],k)=>{
+                    const [next,actual,on]=b.state[k];
+                    if (node!==next || !node.isConnected) return false;
+                    if (node!==a.node) return actual===old && on===checked;
+                    if (kind==="check") return on===(value==="on") && actual===old;
+                    if (kind==="select") return next.selectedOptions[0]?.label===value;
+                    return actual===value;
+                  });
+                }""",
+                [after.handle, before.position, after.position, action["action"], action["value"]],
+            )
+        except PlaywrightError:
+            return False
+
     async def resolve(self, current: "Observation", action: dict):
         """Reject replaced frames, moved options and targets covered by other elements."""
         i = action["index"]
         follow = action["action"] == "follow"
         old, new = (self.links, current.links) if follow else (self.controls, current.controls)
         if self.url != current.url or i >= len(old):
+            raise StaleTarget
+        if not follow and i in self.view.get("form", {}).values() and not current.view.get("form"):
+            # A modal, second form or hidden field appeared since approval.
             raise StaleTarget
         a = old[i]
         # Inserting a sibling can move an otherwise identical node. Match the

@@ -117,7 +117,17 @@ def test_run_uses_separate_planner_and_verifies_delayed_results(monkeypatch, aut
     outer = Script(tool("browser_use", target=SHOP), AIMessage(content="450원"))
     inner = Script(tool("NextStep", action="done"))
     if not automatic:
-        inner.replies.insert(0, tool("NextStep", action="fill", index=0, value="연필"))
+        inner.replies.insert(
+            0,
+            tool(
+                "NextPlan",
+                actions=[
+                    dict(action="fill", index=0, value="연필"),
+                    dict(action="select", index=2, value="낮은 가격순"),
+                    dict(action="check", index=3, value="on"),
+                ],
+            ),
+        )
     monkeypatch.setenv("HEARTS_BROWSER", "1")
     monkeypatch.setattr(runs, "build_model", lambda _: outer)
     monkeypatch.setattr(runs, "build_browser_model", lambda: inner)
@@ -146,7 +156,7 @@ def test_run_uses_separate_planner_and_verifies_delayed_results(monkeypatch, aut
                     + (
                         " 에서 연필 검색, 품절 제외, 제일 싼 순으로"
                         if automatic
-                        else " 에서 검색할 상품은 연필, 재고 있음, 낮은 가격순"
+                        else " 에서 검색할 상품은 연필, 품절 제외하고 제일 싼 순으로"
                     ),
                     "bedrock",
                     task().scope,

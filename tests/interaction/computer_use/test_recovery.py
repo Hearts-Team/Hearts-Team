@@ -34,10 +34,10 @@ def page(state="ready", text="old", controls=FORM):
     )
 
 
-def exercise(responses, *choices):
+def exercise(responses, *choices, model=None):
     actions = []
     updates = []
-    model = Script(*(tool("NextStep", **choice) for choice in choices))
+    model = model or Script(*(tool("NextStep", **choice) for choice in choices))
 
     async def worker(reader, writer):
         for revision, response in enumerate(responses, 1):

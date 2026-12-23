@@ -409,10 +409,22 @@ class Browser:
         if self.denied:
             return {"error": "invalid_action"}
         settled = monotonic()
-        if self.snapshot:
-            await self.snapshot.dispose()
+        previous = self.snapshot
         self.revision += 1
-        self.snapshot = await Observation.read(page, self.origin, quick=self.quick)
+        try:
+            self.snapshot = await Observation.read(page, self.origin, quick=self.quick)
+            if (
+                previous
+                and state == "editing"
+                and previous.view.get("form")
+                and kind in {"fill", "select", "check", "date"}
+            ):
+                self.snapshot.view["form_continues"] = await previous.continues_form(
+                    self.snapshot, action
+                )
+        finally:
+            if previous:
+                await previous.dispose()
         if self.snapshot.blocked:
             return {"error": "site_blocked"}
         if (

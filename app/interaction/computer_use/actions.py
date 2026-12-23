@@ -194,7 +194,7 @@ def explicit_filter(page: dict, goal: str, previous: dict | None = None) -> dict
         entries = [i for i, c in enumerate(controls) if c.get("action") == "enter"]
         if len(entries) == 1:
             return command("enter", entries[0])
-    if not form or not controls[form["fill"]].get("filled"):
+    if page.get("form_continues") is False or not form or not controls[form["fill"]].get("filled"):
         return None
     extras = [i for i, c in enumerate(controls) if c.get("action") and i not in form.values()]
     if extras:
@@ -204,6 +204,8 @@ def explicit_filter(page: dict, goal: str, previous: dict | None = None) -> dict
             len(extras) == 1
             and option.get("autocomplete")
             and option["action"] == "pick"
+            and option["name"] == controls[form["fill"]]["name"]
+            and option.get("frame") == controls[form["fill"]].get("frame")
             and previous.get("action") == "fill"
             and previous.get("value") in option["options"]
         ):

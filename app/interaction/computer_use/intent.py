@@ -4,7 +4,7 @@ import re
 from datetime import date
 
 # Require word boundaries on both sides, including the end of a Korean particle.
-_END = r"(?:으로|로|만|을|를|인|에|이고|으로만)?(?!\w)"
+_END = r"(?:으로|로|만|을|를|인|에|이고|하고|으로만)?(?!\w)"
 _SORT = {
     "asc": r"낮은\s*가격\s*순|가격\s*낮은\s*순|(?:가장\s*|제일\s*)?(?:싼|저렴한)\s*순|최저가\s*순|가격\s*오름차순|price\s*low\s*to\s*high",
     "desc": r"높은\s*가격\s*순|가격\s*높은\s*순|비싼\s*순|최고가\s*순|가격\s*내림차순|price\s*high\s*to\s*low",
