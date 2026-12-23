@@ -73,12 +73,10 @@ def test_reordered_live_node_keeps_identity_and_replacement_is_not_clicked():
 
 
 @asynccontextmanager
-async def session(routes, home=HOME):
-    from playwright.async_api import async_playwright
-
+async def session(routes, home=HOME, *, public=True):
     from app.interaction.computer_use import worker
 
-    async with async_playwright() as pw:
+    async with worker.browser_driver() as pw:
         browser = await pw.chromium.launch()
         try:
             async with worker.session_context(browser, {}, None) as ctx:
@@ -94,7 +92,7 @@ async def session(routes, home=HOME):
                 await ctx.route("**/*", worker.guard)
                 p = await ctx.new_page()
                 p.set_default_timeout(3500)
-                s = worker.Browser(p)
+                s = worker.Browser(p, public=public)
                 ctx.on("page", s.tabs.guard)
                 result = await s.step(dict(action="open", url=home))
                 assert result.get("state") == "ready", result.get("error")

@@ -24,6 +24,57 @@ from .transport import SOCKET_DIR, https, tunnel
 from .waiting import SAMPLE, settle
 
 VIEWPORT = {"width": 960, "height": 600}
+MASK_COLOR = "#CDD2DA"
+MASK_FIELDS = (
+    "input:not([type=checkbox]):not([type=radio]),textarea,select,"
+    "[contenteditable],[role=textbox],[role=searchbox]"
+)
+# The opaque Playwright mask always covers the full rectangle. Extend its edge
+# by 2px with a 3px inner radius so the 5px outer corners reveal no source pixels.
+MASK_EDGE = """(fields, color) => {
+    const edge = {borderRadius: "3px", boxShadow: "0 0 0 2px " + color};
+    for (const field of fields) {
+        field.animate([edge, edge], {id: "hearts-mask-edge", duration: 5000});
+    }
+}"""
+CLEAR_EDGE = """() => {
+    for (const effect of document.getAnimations()) {
+        if (effect.id === "hearts-mask-edge") effect.cancel();
+    }
+}"""
+
+
+async def capture(page: Page, public: bool) -> bytes:
+    selector = MASK_FIELDS + " >> heartsMask=private" if public else MASK_FIELDS
+    frames = page.frames
+    try:
+        # The decorative edge is optional. Always resolve the opaque mask afresh,
+        # including frames that appeared while preparing the screenshot.
+        await asyncio.gather(
+            *(frame.locator(selector).evaluate_all(MASK_EDGE, MASK_COLOR) for frame in frames),
+            return_exceptions=True,
+        )
+        return await page.screenshot(
+            type="jpeg",
+            quality=58,
+            timeout=5000,
+            mask_color=MASK_COLOR,
+            mask=[frame.locator(selector) for frame in page.frames],
+        )
+    finally:
+        await asyncio.gather(
+            *(frame.evaluate(CLEAR_EDGE) for frame in frames), return_exceptions=True
+        )
+
+
+@asynccontextmanager
+async def browser_driver():
+    async with async_playwright() as playwright:
+        # Resolve each field at screenshot time in Playwright's isolated world.
+        await playwright.selectors.register(
+            "heartsMask", path=Path(__file__).with_name("mask.js"), content_script=True
+        )
+        yield playwright
 
 
 # Show a real result rather than the search engine's still-loading introductory panel.
@@ -416,18 +467,9 @@ class Browser:
                 control.pop("action")
         observed = monotonic()
         jpeg = b""
-        with suppress(PlaywrightError):
-            jpeg = await page.screenshot(
-                type="jpeg",
-                quality=58,
-                timeout=5000,
-                mask=[
-                    frame.locator(
-                        "input:not([type=checkbox]):not([type=radio]),textarea,[contenteditable]"
-                    )
-                    for frame in page.frames
-                ],
-            )
+        with suppress(PlaywrightError, TimeoutError):
+            async with asyncio.timeout(5):
+                jpeg = await capture(page, self.public)
         self.timings_ms = {
             "action": round((acted - started) * 1000),
             "wait": round((settled - acted) * 1000),
@@ -594,7 +636,7 @@ async def serve(directory=SOCKET_DIR, store=None):
         partial(tunnel, upstream=directory / "egress.sock"), "127.0.0.1", 0
     )
     port = proxy.sockets[0].getsockname()[1]
-    async with proxy, async_playwright() as playwright:
+    async with proxy, browser_driver() as playwright:
         engine = Chromium(playwright, port)
         try:
             await engine.ready()
