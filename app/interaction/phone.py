@@ -1,7 +1,9 @@
 """Hearts 발신 제안, 일회성 승인, 통화 상태와 업무 결과를 분리한다."""
 
 import asyncio
+import json
 import secrets
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -22,6 +24,9 @@ from app.integration.connectors.kat import (
 )
 
 FINAL = {"COMPLETED", "NO_ANSWER", "BUSY", "REJECTED", "CANCELED", "FAILED"}
+POLL_SECONDS = 2.5
+RESULT_GRACE_SECONDS = 5
+CALL_WAIT_SECONDS = MAX_SECONDS + 120  # 발신 설정, 연결 대기 및 상태 조회 여유
 
 
 async def require_phone(request: Request):
@@ -64,9 +69,17 @@ class Call:
     history_id: str | None = None
     error: str | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    waiting: bool = False
 
     def decide(self, status: ApprovalStatus):
         self.approval = self.approval.model_copy(update={"status": status})
+        self.changed.set()
+
+    async def wait_for_change(self, seconds: float) -> None:
+        self.changed.clear()
+        with suppress(TimeoutError):
+            await asyncio.wait_for(self.changed.wait(), seconds)
 
     def expire(self):
         if (
@@ -119,7 +132,7 @@ class PhoneService:
         if len(self.calls) >= 100:
             for key, call in self.calls.items():
                 call.expire()
-                if call.finished:
+                if call.finished and not call.waiting:
                     del self.calls[key]
                     break
             else:
@@ -186,9 +199,56 @@ class PhoneService:
                     if updated.requestId != call.receipt.requestId:
                         raise KatError("KAT 통화 ID 불일치")
                     call.receipt = updated
+                    if call.finished:
+                        call.changed.set()
                 except KatError as exc:
                     raise HTTPException(502, str(exc)) from None
             return call.view(self.client)
+
+    async def wait_for_result(self, call: Call) -> str:
+        """한 번의 도구 호출을 유지한다. 승인과 통화 대기 중에는 잠금을 잡지 않는다."""
+        call.waiting = True
+        try:
+            while call.approval.status == ApprovalStatus.PENDING:
+                remaining = (call.approval.expires_at - datetime.now(UTC)).total_seconds()
+                await call.wait_for_change(remaining)
+                call.expire()
+
+            if call.approval.status != ApprovalStatus.CONSUMED:
+                # 거절·만료된 요청으로 후속 작업을 실행하지 않는다.
+                raise asyncio.CancelledError
+
+            # 화면을 닫아도 서버가 조회한다. 발신은 decide()에서만 한 번 수행한다.
+            async with asyncio.timeout(CALL_WAIT_SECONDS):
+                while not call.finished:
+                    try:
+                        await self.refresh(call)
+                    except HTTPException as exc:
+                        if exc.status_code != 502:
+                            raise
+                    if not call.finished:
+                        await call.wait_for_change(POLL_SECONDS)
+
+            view = call.view(self.client)
+            if view.status == "COMPLETED" and view.reporting and not view.result:
+                # 종료 상태가 결과 콜백보다 먼저 도착할 수 있다.
+                await call.wait_for_change(RESULT_GRACE_SECONDS)
+                view = call.view(self.client)
+            report = view.result if view.status == "COMPLETED" else None
+            return json.dumps(
+                {
+                    "status": view.status,
+                    "outcome": report.outcome if report else "UNKNOWN",
+                    "summary": report.summary if report else None,
+                },
+                ensure_ascii=False,
+            )
+        except TimeoutError:
+            return '{"status":"TIMEOUT","outcome":"UNKNOWN","summary":null}'
+        finally:
+            call.waiting = False
+            if call.approval.status == ApprovalStatus.PENDING:
+                call.decide(ApprovalStatus.REJECTED)
 
     async def receive(self, request: Request):
         # KAT HTTP 도구는 웹훅 서명 대신 별도 Bearer 인증을 쓴다.
@@ -220,6 +280,7 @@ class PhoneService:
             raise HTTPException(409, "이미 결과를 받았습니다.")
         call.report = report
         call.history_id = history
+        call.changed.set()
         return {"ok": True}
 
 
@@ -228,13 +289,14 @@ def proposal_tool(run):
     async def prepare_phone_call(
         phone_number: str, objective: str, conditions: str = "", restrictions: str = ""
     ) -> str:
-        """전화 대행 승인안을 만듭니다. 목적, 조건, 제한 및 전화번호를 전달하세요.
+        """전화 승인과 통화 종료를 기다리고 통화 상태와 확인한 결과를 반환합니다.
+        이 도구만 단독으로 호출한 뒤 결과를 보고 다음 작업을 판단하세요.
         받는 번호와 목적을 확인한 뒤 제안하세요. 전화번호를 추측하거나 다른 번호로 대체하지 마세요.
         """
-        if run.phone_spec is not None:
-            return "이미 제안한 전화가 있습니다. 아직 발신하지 않았습니다."
+        if run.phone_id is not None:
+            return "이미 처리한 전화 요청입니다. 이전 결과를 사용하세요. 다시 발신하지 않습니다."
         try:
-            run.phone_spec = CallSpec(
+            spec = CallSpec(
                 phone_number=phone_number,
                 objective=objective,
                 conditions=conditions,
@@ -242,7 +304,10 @@ def proposal_tool(run):
             )
         except ValidationError:
             return "발신 가능한 국내 번호와 요청 내용을 사용자에게 다시 확인하세요."
-        return "발신 승인안을 준비했습니다. 아직 전화를 걸지 않았습니다."
+        draft = run.phone.prepare(run.task.scope, spec, run.task.task_id)
+        run.phone_id = draft.id
+        run.notify_phone_approval(draft.id)
+        return await run.phone.wait_for_result(run.phone.owned(run.task.scope, draft.id))
 
     return prepare_phone_call
 
