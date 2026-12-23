@@ -19,6 +19,39 @@
 세션은 발급 후 8시간이 지나거나 API가 재시작되면 만료된다. 한 프로세스에서 512개를 넘기면 가장 오래된 세션부터 제거한다.
 웹 요청마다 로그인에 쓴 키의 유효성을 확인한다. 웹과 직접 API 호출의 실행 기록은 서로 분리된다.
 
+## Python 클라이언트
+
+저장소 루트의 `.env`에 아래 한 줄을 추가한다. 등호 뒤에는 발급받은 개인 키 원문만 넣는다.
+실제 키는 `.env.example`이나 Git에 저장하지 않는다.
+
+```dotenv
+HEARTS_API_KEY=
+```
+
+저장소 루트에서 다음 명령으로 호출한다. 첫 번째는 인증만 확인하고 두 번째는 Mock으로 실행한다.
+질문을 넣고 `--mock`을 생략하면 Bedrock 추론 비용이 발생할 수 있다.
+
+```bash
+uv run --locked python -m examples.hearts_api
+uv run --locked python -m examples.hearts_api --mock "화요일 팀 회의는 몇 시야?"
+```
+
+Python 코드에서도 같은 클라이언트를 사용할 수 있다.
+
+```python
+from examples.hearts_api import hearts_client
+
+with hearts_client() as client:
+    body = {"message": "화요일 팀 회의는 몇 시야?", "mode": "mock"}
+    run = client.post("/api/runs", json=body).raise_for_status().json()
+    result = client.get(f"/api/runs/{run['run_id']}").raise_for_status().json()
+    print(result["status"])
+```
+
+클라이언트를 만들 때 환경 변수 `HEARTS_API_KEY`를 우선하고, 없으면 저장소 루트의 `.env`에서 읽는다.
+실행, 조회, SSE 구독, 취소 요청에 모두 `X-API-Key`를 자동으로 넣는다. 키를 교체하면 클라이언트를 다시 만든다.
+이 설정은 로컬 Python 클라이언트에만 적용된다. 공용 Playground 로그인과 Preview의 Bearer 인증은 별도다.
+
 ## 호출 예시
 
 Postman에서는 Authorization의 API Key 유형에 이름 `X-API-Key`를 지정하고 Header에 추가한다.

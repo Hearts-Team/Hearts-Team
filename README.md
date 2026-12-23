@@ -54,6 +54,10 @@ Mock과 Bedrock 모두 가상 일정을 사용합니다. 위 로컬 실행 명�
 로그인은 최대 8시간 유지되며 서버를 재시작하면 다시 로그인해야 합니다. 사용 후 우측 상단 **로그아웃**을 누르세요.
 AWS CLI와 개인 AWS 프로필은 필요하지 않습니다. 각자 시작한 실행만 조회하거나 중지할 수 있습니다.
 
+Python에서 직접 호출하려면 저장소 루트의 `.env`에 `HEARTS_API_KEY`를 넣고
+`uv run --locked python -m examples.hearts_api`로 인증을 확인합니다.
+[공용 API 클라이언트](docs/developer-api.md#python-클라이언트)가 매 요청에 키를 붙입니다.
+
 [실행 API와 보관 범위](docs/interfaces.md#playground-실행-api) · [개발자별 API 키 발급과 호출](docs/developer-api.md)
 
 ## Agent Loop 실행

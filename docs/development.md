@@ -165,6 +165,22 @@ proxy_set_header X-Hearts-Proxy-Key "<동일한 키>";
    서버의 `.env`만 바꿨을 때도 Actions에서 최신 `dev`를 다시 배포해 변경한 환경 변수를 적용합니다.
    `GET /health`는 기존 Docker 상태 검사를 위해 앱 내부에서 인증을 생략합니다. 프록시를 통과하지 않은 Playground 요청은 403입니다.
 
+### Swagger 자동 갱신
+
+공용 개발 서버의 `/docs`에서 **Authorize**에 개인 키를 입력합니다. 문서 조회에는 키가 필요 없습니다.
+Nginx는 기존 Swagger UI 정적 파일을 제공하고 `/openapi.json` 요청을 API 컨테이너의
+`/_hearts/openapi.json`으로 전달합니다. 프록시 설정은 [Nginx 예시](../deploy/playground.nginx.conf.example)를 따릅니다.
+구버전 이미지로 복귀하면 기존 정적 명세를 제공하며 응답에 `X-Hearts-Schema: legacy`가 표시됩니다.
+
+공용 앱은 시작할 때 개발자 키로 보호하는 `/api` 라우터에서만 명세를 생성합니다.
+요청·응답 모델과 경로를 수정하면 다음 배포부터 반영됩니다. 새 URL을 추가할 때는
+Nginx의 외부 호출 허용 목록도 함께 검토하세요. 관리자 경로는 공개 명세에 포함하지 않습니다.
+
+GitHub Actions 저장소 변수 `DEV_PUBLIC_HOST`에는 인증서와 일치하는 공인 IPv4만 지정합니다.
+Docker 작업이 빌드한 이미지에서 명세를 읽고, Deploy dev 작업은 SSM 배포 후 `/docs`와
+`/openapi.json`을 확인합니다. 키 순서를 정렬한 JSON의 SHA-256이 다르면 작업이 실패합니다.
+배포 후 비교 실패는 자동 롤백을 실행하지 않습니다. 이때는 Nginx 경로와 구버전 응답 헤더를 확인하세요.
+
 ### 개발자별 API 키
 
 [개발자 API 설정](developer-api.md)에 따라 키를 등록합니다. 기존 키를 그대로 사용하며 DB 변경은 필요 없습니다.

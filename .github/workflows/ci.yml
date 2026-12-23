@@ -46,6 +46,8 @@ jobs:
 
   docker:
     name: Docker
+    outputs:
+      openapi_sha: ${{ steps.swagger.outputs.sha }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -81,6 +83,11 @@ jobs:
           PY
           curl -fsS http://127.0.0.1:8000/health | jq -e '.status == "ok"'
           docker compose exec -T db sh -ec 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U agent -d agent -Atc "SELECT 1"' | grep -qx 1
+      - name: Verify developer OpenAPI from the tested image
+        id: swagger
+        run: |
+          bash deploy/check-openapi.sh "$API_IMAGE" > "$RUNNER_TEMP/openapi.json"
+          echo "sha=$(sha256sum "$RUNNER_TEMP/openapi.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Save tested image and Compose source for dev
         if: github.ref == 'refs/heads/dev' && vars.AWS_DEPLOY_ROLE_ARN != ''
         run: docker save "$API_IMAGE" -o "$RUNNER_TEMP/hearts/api.tar"
@@ -152,3 +159,15 @@ jobs:
           done
           echo "Timed out waiting for SSM command $command"
           exit 1
+      - name: Verify live Swagger and OpenAPI match the deployed image
+        env:
+          HOST: ${{ vars.DEV_PUBLIC_HOST }}
+          EXPECTED: ${{ needs.docker.outputs.openapi_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$HOST" =~ ^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$ ]]
+          curl -fsS --retry 3 --max-time 10 "https://$HOST/docs" -o "$RUNNER_TEMP/docs.html"
+          grep -q 'id="swagger"' "$RUNNER_TEMP/docs.html"
+          curl -fsS --retry 3 --max-time 10 "https://$HOST/openapi.json" |
+            jq -ceS . > "$RUNNER_TEMP/live.json"
+          echo "$EXPECTED  $RUNNER_TEMP/live.json" | sha256sum -c -
