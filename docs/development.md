@@ -54,6 +54,33 @@ API에서 DB로 연결하는 검사는 아닙니다.
 
 .env 파일과 실계정 인증 정보는 Git에 추가하지 않습니다.
 
+### 실행 상태 저장
+
+승인을 기다리는 실행과 통화 기록을 PostgreSQL에 저장해 서버 재시작 후 이어 갑니다.
+`RUNTIME_DATABASE_URL`이 비어 있으면 메모리에만 저장합니다. API에는 관리자 계정 대신 `runtime` 스키마만 소유한 전용 계정을 전달합니다.
+
+1. DB 관리자 계정으로 접속해 역할과 스키마를 만듭니다. 비밀번호는 URL에 안전한 난수로 설정합니다.
+
+```sql
+CREATE ROLE hearts_runtime LOGIN;
+\password hearts_runtime
+CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
+```
+
+2. `.env`에 `RUNTIME_DATABASE_URL=postgresql://hearts_runtime:<비밀번호>@<주소>/agent`를 추가합니다. 공용 서버의 주소는 `db`, 로컬은 `127.0.0.1:5433`입니다.
+3. 서버를 시작하면 LangGraph가 `runtime` 스키마에 테이블을 만들고 갱신합니다. Alembic으로 관리하지 않습니다.
+
+- 저장하는 값에는 대화, 도구 결과, 전화번호와 통화 요약이 포함됩니다. 실행 상태는 실행이 끝나면 지우고, 통화 기록은 마지막 변경 후 48시간이 지나면 지웁니다.
+- 옛 상태를 복원하면 이미 처리한 승인을 다시 실행할 수 있으므로 [백업](postgres-backup.md)에서 `runtime` 스키마를 제외합니다.
+- 한 DB에는 API 서버를 하나만 연결합니다. 두 서버가 연결되면 같은 실행을 동시에 이어 갈 수 있습니다.
+- 재시작 시나리오를 실제 DB에서 확인하려면 로컬 테스트용 DB 주소를 `HEARTS_TEST_DATABASE_URL`에 넣고 `uv run --locked pytest -q tests/runtime/test_approval.py`를 실행합니다.
+
+공용 서버에 처음 적용할 때는 다음 순서를 지킵니다.
+
+1. `bash deploy/plan-postgres-backup.sh UPDATE`로 백업 스택을 먼저 갱신합니다. 갱신하지 않고 `runtime` 스키마를 만들면 매일 하는 복원 검증이 실패합니다.
+2. [Nginx 예시](../deploy/playground.nginx.conf.example)대로 세 `runs` 경로에 `decision`을 추가하고 재로드합니다. 추가하지 않으면 승인 요청이 404로 실패합니다.
+3. 위 절차로 역할과 스키마를 만들고 `.env`를 설정한 뒤 배포합니다.
+
 ## 개발 서버 배포
 
 `dev`에 푸시하면 Docker 검사에서 같은 커밋의 API 이미지와 `docker-compose.yml`로
@@ -62,6 +89,9 @@ API에서 DB로 연결하는 검사는 아닙니다.
 Compose만 바뀌어도 이 절차를 거치며 SSM 문서를 매번 수정할 필요는 없습니다.
 `main`과 PR은 배포하지 않습니다. 최신 `dev`를 다시 배포하려면 Actions에서
 `Backend CI` → `Run workflow` → `dev`를 선택합니다.
+
+백업 스크립트나 일정·보관 정책을 변경하면 API 배포 전에 [백업 스택 갱신과 복구 검증](postgres-backup.md#백업-정책-자동-배포)을
+진행합니다. 첫 적용 전에는 해당 문서의 IAM 권한 설정을 완료합니다. 수동 재배포 때도 백업 구성을 확인합니다.
 
 EC2에서 파일 해시와 Compose 구성, API 이미지 일치 여부를 확인하고 `/opt/hearts/docker-compose.yml`을 교체합니다.
 환경 변수는 서버의 `/opt/hearts/.env`에서 읽습니다. 이 파일과 Nginx 설정은 배포 대상에서 제외합니다.
@@ -91,7 +121,7 @@ PostgreSQL은 교체하지 않습니다. 볼륨은 같은 서버에서 유지되
 ### 기존 서버 전환
 
 자동 정리를 적용하려면 아래와 같이 두 스크립트를 전달해 CloudFormation 변경 세트를 만듭니다.
-GitHub Actions로 앱을 배포해도 스택과 SSM 문서는 자동 갱신되지 않습니다.
+GitHub Actions로 앱을 배포해도 `hearts-dev` 스택과 `HeartsDevDeploy` SSM 문서는 자동 갱신되지 않습니다.
 기존 VPC, 서브넷, OIDC 설정은 유지합니다. 배포가 진행 중일 때는 전환하지 않습니다.
 
 #### 기존 8GiB 루트 디스크를 20GiB로 확장할 때

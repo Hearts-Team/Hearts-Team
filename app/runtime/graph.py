@@ -1,13 +1,16 @@
-"""조회용 Agent Loop. 모델이 도구를 요청하면 실행 결과를 받아 다시 판단한다."""
+"""Agent Loop. 모델이 도구를 요청하면 실행 결과를 받아 다시 판단한다.
+
+승인이 필요한 도구는 interrupt로 멈추고, 사용자가 결정하면 저장된 상태에서 이어 간다.
+"""
 
 import json
 import logging
 import random
 from asyncio import CancelledError, sleep
 from collections.abc import Callable, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Literal, Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from botocore.exceptions import ClientError
@@ -21,14 +24,29 @@ from langchain_core.messages import (
     ToolCall,
     ToolMessage,
 )
-from langchain_core.tools import BaseTool
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt import ToolNode
 from langgraph.runtime import Runtime
+from langgraph.types import Command, interrupt
+from pydantic import ValidationError
 
-from app.contracts import Context, Task, TaskResult, TaskStatus
+from app.contracts import (
+    Action,
+    Approval,
+    ApprovalStatus,
+    Context,
+    Task,
+    TaskResult,
+    TaskStatus,
+    ToolOutcome,
+    ToolResult,
+)
+from app.contracts.interfaces import ToolSpec
 from app.core.config import (
+    APPROVAL_TTL,
     MAX_MODEL_CALLS,
     MAX_THROTTLE_WAIT,
     MAX_TOOL_CALLS,
@@ -111,13 +129,17 @@ class AnswerStream(Protocol):
 
 
 class AgentRuntime:
-    """그래프는 한 번 만들고, 대화 기록과 호출 횟수는 업무마다 새로 시작한다."""
+    """그래프는 한 번 만들고, 대화 기록과 호출 횟수는 업무마다 새로 시작한다.
+
+    checkpointer가 있으면 단계마다 상태를 저장하고, 같은 run_id로 다시 부르면 이어서 실행한다.
+    """
 
     def __init__(
         self,
         model: BaseChatModel,
         *,
-        read_tools: Sequence[BaseTool] = (),
+        tools: Sequence[ToolSpec] = (),
+        checkpointer: BaseCheckpointSaver | None = None,
         max_model_calls: int = MAX_MODEL_CALLS,
         max_tool_calls: int = MAX_TOOL_CALLS,
         throttle_delays: tuple[float, ...] = (),
@@ -129,32 +151,88 @@ class AgentRuntime:
         self.max_tool_calls = max_tool_calls
         self.throttle_delays = throttle_delays
 
-        self.tool_names = {tool.name for tool in read_tools}
-        if len(self.tool_names) != len(read_tools):
+        self.specs = {spec.tool.name: spec for spec in tools}
+        if len(self.specs) != len(tools):
             raise ValueError("도구 이름이 중복됩니다.")
+        if checkpointer is None and any(spec.needs_approval for spec in tools):
+            raise ValueError("승인이 필요한 도구에는 상태를 저장할 checkpointer가 필요합니다.")
 
-        # 모델에는 도구 명세를 전달하고, 실제 실행은 그래프의 ToolNode가 맡는다.
+        # 모델에는 도구 명세를 전달하고, 실제 실행은 그래프의 노드가 맡는다.
         self.answer_model = model
-        self.model = model.bind_tools(read_tools) if read_tools else model
-        self.graph = self._build_graph(read_tools)
+        self.model = model.bind_tools([spec.tool for spec in tools]) if tools else model
+        self.checkpointer = checkpointer
+        self.graph = self._build_graph()
 
-    def _build_graph(self, read_tools: Sequence[BaseTool]) -> CompiledStateGraph:
-        """START → reason → END. 도구가 필요하면 reason → tools → reason을 반복한다."""
+    def _build_graph(self) -> CompiledStateGraph:
+        """START → reason → END. 도구가 필요하면 reason → tools → reason을 반복한다.
+
+        승인이 필요한 도구는 reason → propose → approve(중단) → execute → reason으로 처리한다.
+        재개하면 중단된 노드가 처음부터 다시 실행되므로 approve에는 부수 효과를 두지 않는다.
+        """
         builder = StateGraph(AgentState, context_schema=RunTrace)
         builder.add_node("reason", self._reason)
         builder.add_node(
             "tools",
-            ToolNode(read_tools, handle_tool_errors="도구 실행 실패", awrap_tool_call=trace_tool),
+            ToolNode(
+                [spec.tool for spec in self.specs.values() if not spec.needs_approval],
+                handle_tool_errors="도구 실행 실패",
+                awrap_tool_call=trace_tool,
+            ),
         )
+        builder.add_node("propose", self._propose)
+        builder.add_node("approve", self._approve)
+        builder.add_node("execute", self._execute)
 
         builder.add_edge(START, "reason")
         builder.add_conditional_edges(
             "reason",
             self._route,
-            {"call": "tools", "stop": END},
+            {"call": "tools", "ask": "propose", "stop": END},
         )
         builder.add_edge("tools", "reason")
-        return builder.compile()
+        builder.add_conditional_edges(
+            "propose",
+            lambda state: "ask" if state.get("approval") else "skip",
+            {"ask": "approve", "skip": "reason"},
+        )
+        builder.add_edge("approve", "execute")
+        builder.add_edge("execute", "reason")
+        return builder.compile(checkpointer=self.checkpointer)
+
+    async def _invoke(
+        self, initial_state: AgentState, trace: RunTrace, decision: Approval | None
+    ) -> dict:
+        # LangGraph는 노드 실행을 각각 한 단계로 센다. 승인 도구는 모델 호출당 최대 네 단계다.
+        config: RunnableConfig = {"recursion_limit": 4 * self.max_model_calls + 1}
+        if self.checkpointer is None:
+            return await self.graph.ainvoke(initial_state, config=config, context=trace)
+
+        config |= self._thread(trace.run_id)
+        graph_input: AgentState | Command | None = initial_state
+        saved = await self.graph.aget_state(config)
+        if saved.values:
+            graph_input = None
+            trace.recovering = "execute" in saved.next
+            # 이전 승인안에 대한 결정을 지금 기다리는 승인안에 적용하지 않는다.
+            if (
+                decision is not None
+                and "approve" in saved.next
+                and saved.values["approval"]["approval_id"] == str(decision.approval_id)
+            ):
+                graph_input = Command(resume=decision.status.value)
+        # 다음 단계로 넘어가기 전에 저장을 마쳐야 재시작 후 어디까지 했는지 알 수 있다.
+        return await self.graph.ainvoke(
+            graph_input, config=config, context=trace, durability="sync"
+        )
+
+    @staticmethod
+    def _thread(run_id: UUID) -> RunnableConfig:
+        return {"configurable": {"thread_id": str(run_id)}}
+
+    async def pending_approval(self, run_id: UUID) -> Approval:
+        """WAITING_APPROVAL로 멈춘 실행의 승인안."""
+        saved = await self.graph.aget_state(self._thread(run_id))
+        return Approval.model_validate(saved.values["approval"])
 
     async def run(
         self,
@@ -164,8 +242,14 @@ class AgentRuntime:
         run_id: UUID | None = None,
         answer_stream: AnswerStream | None = None,
         context: Context | None = None,
+        trace: RunTrace | None = None,
+        decision: Approval | None = None,
     ) -> TaskResult:
-        """실행 중 선택적으로 동기 콜백에 이벤트를 전달하고 마지막에 TaskResult를 반환한다."""
+        """실행 중 선택적으로 동기 콜백에 이벤트를 전달하고 마지막에 TaskResult를 반환한다.
+
+        승인이 필요하면 WAITING_APPROVAL을 반환한다. 같은 trace와 사용자가 결정한 승인안으로
+        다시 부르면 이어서 실행한다. 재시작 뒤에도 같은 방법으로 마지막 저장 지점부터 계속한다.
+        """
         if context is not None and context.scope != task.scope:
             raise ValueError("업무와 기억의 Scope가 다릅니다.")
         request = task.goal
@@ -181,16 +265,17 @@ class AgentRuntime:
             "tool_calls": 0,
         }
 
-        trace = RunTrace(task.task_id, on_event, run_id=run_id)
+        trace = trace or RunTrace(task, on_event, run_id=run_id)
         try:
-            # LangGraph는 모델 호출뿐 아니라 tools 노드 실행도 한 단계로 센다.
             final_state = initial_state
-            if self.tool_names or answer_stream is None:
-                final_state = await self.graph.ainvoke(
-                    initial_state,
-                    config={"recursion_limit": 2 * self.max_model_calls + 1},
-                    context=trace,
-                )
+            if self.specs or answer_stream is None:
+                final_state = await self._invoke(initial_state, trace, decision)
+                if "__interrupt__" in final_state:
+                    return TaskResult(
+                        task_id=task.task_id,
+                        status=TaskStatus.WAITING_APPROVAL,
+                        message="사용자의 승인을 기다리고 있습니다.",
+                    )
             failure = final_state.get("failure")
             answer = final_state["messages"][-1].text
             if answer_stream is not None and not failure:
@@ -338,16 +423,128 @@ class AgentRuntime:
             "tool_calls": tool_calls,
         }
 
-    @staticmethod
-    def _route(state: AgentState) -> Literal["call", "stop"]:
-        """모델이 도구를 요청한 경우에만 tools로 이동한다."""
+    def _route(self, state: AgentState) -> Literal["call", "ask", "stop"]:
+        """모델이 도구를 요청한 경우에만 이동한다. 승인이 필요하면 먼저 승인안을 만든다."""
         if state.get("failure"):
             return "stop"
 
-        last_reply = state["messages"][-1]
-        if last_reply.tool_calls:
-            return "call"
-        return "stop"
+        calls = state["messages"][-1].tool_calls
+        if any(self.specs[call["name"]].needs_approval for call in calls):
+            return "ask"
+        return "call" if calls else "stop"
+
+    def _approval_call(self, state: AgentState) -> ToolCall:
+        """한 번에 하나만 승인받는다. 같은 응답에서 먼저 요청한 도구를 고른다."""
+        reply = next(m for m in reversed(state["messages"]) if isinstance(m, AIMessage))
+        return next(c for c in reply.tool_calls if self.specs[c["name"]].needs_approval)
+
+    async def _propose(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
+        """승인안을 만들어 저장한다. 외부 작업은 하지 않는다."""
+        call = self._approval_call(state)
+        name = call["name"]
+        spec = self.specs[name]
+        # 승인 결과에 의존할 수 있는 나머지 요청은 결과를 받은 모델이 인자를 다시 결정한다.
+        messages = [
+            ToolMessage(
+                "승인이 필요한 작업과 함께 요청되어 실행을 보류했습니다. "
+                "그 결과를 보고 다시 요청하세요.",
+                tool_call_id=other["id"],
+                name=other["name"],
+            )
+            for other in state["messages"][-1].tool_calls
+            if other["id"] != call["id"]
+        ]
+
+        def refuse(reason: str) -> dict:
+            return {
+                "messages": [*messages, ToolMessage(reason, tool_call_id=call["id"], name=name)]
+            }
+
+        requested = state.get("requested", [])
+        if name in requested:
+            return refuse("이미 처리한 요청입니다. 이전 결과를 사용하세요. 다시 실행하지 않습니다.")
+        try:
+            # 승인한 뒤에 인자 오류가 드러나지 않도록 먼저 검사한다.
+            checked = spec.tool.tool_call_schema.model_validate(call["args"])
+            arguments = checked.model_dump(mode="json")
+            if spec.prepare:
+                arguments = spec.prepare(arguments)
+        except ValidationError as exc:
+            fields = ", ".join(".".join(map(str, e["loc"])) for e in exc.errors())
+            return refuse(f"도구 인자를 확인하세요. {fields}")
+        except ValueError as exc:
+            return refuse(str(exc))
+
+        task = runtime.context.task
+        approval = Approval(
+            approval_id=uuid4(),
+            action=Action(
+                operation_id=uuid4(),
+                task_id=task.task_id,
+                scope=task.scope,
+                tool_name=name,
+                arguments=arguments,
+            ),
+            expires_at=datetime.now(UTC) + APPROVAL_TTL,
+        )
+        return {
+            "messages": messages,
+            "approval": approval.model_dump(mode="json"),
+            "requested": [*requested, name],
+        }
+
+    @staticmethod
+    async def _approve(state: AgentState) -> dict:
+        """여기서 실행을 멈춘다. 재개할 때 받은 결정만 기록한다."""
+        decision = ApprovalStatus(interrupt(state["approval"]))
+        return {"approval": {**state["approval"], "status": decision.value}}
+
+    async def _execute(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
+        """승인한 값으로 한 번만 실행하고, 거절과 만료도 같은 형식으로 모델에 돌려준다."""
+        approval = Approval.model_validate(state["approval"])
+        action = approval.action
+        trace = runtime.context
+        if approval.status == ApprovalStatus.APPROVED:
+            recovering, trace.recovering = trace.recovering, False
+            result = await trace.invoke_tool(
+                action.tool_name,
+                self._run_approved(self.specs[action.tool_name], action, recovering),
+                failed=lambda result: result.outcome != ToolOutcome.SUCCEEDED,
+            )
+        else:
+            reason = (
+                "승인 시간이 지났습니다."
+                if approval.status == ApprovalStatus.EXPIRED
+                else "사용자가 거절했습니다."
+            )
+            result = ToolResult(
+                operation_id=action.operation_id,
+                outcome=ToolOutcome.FAILED,
+                data={"approval": approval.status.value},
+                error=reason + " 실행하지 않았습니다.",
+            )
+        message = ToolMessage(
+            result.model_dump_json(exclude={"operation_id"}),
+            tool_call_id=self._approval_call(state)["id"],
+            name=action.tool_name,
+        )
+        return {"messages": [message], "approval": None}
+
+    @staticmethod
+    async def _run_approved(spec: ToolSpec, action: Action, recovering: bool) -> ToolResult:
+        unknown = ToolResult(
+            operation_id=action.operation_id,
+            outcome=ToolOutcome.UNKNOWN,
+            error="실행됐는지 확인하지 못했습니다. 다시 실행하지 않습니다.",
+        )
+        try:
+            if not recovering:
+                return await spec.tool.ainvoke({**action.arguments, "action": action})
+            return await spec.recover(action) if spec.recover else unknown
+        except Exception as exc:
+            # 외부에 반영된 뒤 실패했을 수 있으므로 failed로 단정하지 않는다.
+            logger.warning("승인된 도구 결과 미확인 %s (%s)", action.tool_name, type(exc).__name__)
+            return unknown
 
     def _tool_call_error(
         self, calls: list[ToolCall], model_calls: int, tool_calls: int
@@ -358,7 +555,7 @@ class AgentRuntime:
             return "호출 한도에 도달해 추가 도구를 실행하지 않았습니다."
 
         for call in calls:
-            if call["name"] not in self.tool_names:
+            if call["name"] not in self.specs:
                 return "등록되지 않은 도구가 요청되었습니다."
 
         # 한 응답에서 여러 도구를 요청하면 ID로 각각의 결과를 연결한다.

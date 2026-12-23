@@ -10,7 +10,7 @@ ReadEvent = Callable[[str], dict[str, JsonValue]]
 
 
 def read_event_tool(read_event: ReadEvent) -> BaseTool:
-    """runtime의 read_tools에 넣을 일정 조회 도구를 만든다.
+    """runtime에 ToolSpec으로 등록할 일정 조회 도구를 만든다.
 
     read_event는 지금은 mocks.integration.FakeCalendar.get이고, 나중에 Google Calendar 조회로 바뀐다.
     """

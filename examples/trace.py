@@ -6,6 +6,7 @@ import sys
 from uuid import uuid4
 
 from app.contracts import AgentEvent, Scope, Task
+from app.contracts.interfaces import ToolSpec
 from app.runtime import AgentRuntime
 from app.runtime.demo import DemoModel, get_schedule
 
@@ -21,7 +22,7 @@ async def main(question: str) -> None:
         source="user",
         goal=question,
     )
-    runtime = AgentRuntime(DemoModel(), read_tools=[get_schedule])
+    runtime = AgentRuntime(DemoModel(), tools=[ToolSpec(tool=get_schedule, needs_approval=False)])
     result = await runtime.run(task, on_event=print_event)
     print(f"최종 응답    [{result.status}] {result.message}")
 
