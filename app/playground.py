@@ -17,10 +17,20 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.contracts import Scope
-from app.core.config import MAX_MODEL_CALLS, MAX_TOOL_CALLS, BedrockConfig, BedrockConfigError
+from app.core.config import (
+    BROWSER_TIMEOUT,
+    MAX_BROWSER_MODEL_CALLS,
+    MAX_BROWSER_STEPS,
+    MAX_MODEL_CALLS,
+    MAX_TOOL_CALLS,
+    BedrockConfig,
+    BedrockConfigError,
+)
 from app.core.database import key_database
 from app.core.developer_keys import authenticate, install_key_management, session_owner
 from app.core.playground_sessions import PlaygroundSessions
+from app.interaction.computer_use import transport
+from app.interaction.computer_use.agent import WEB_DESCRIPTION
 from app.runtime.demo import get_schedule
 from app.runtime.graph import SYSTEM_PROMPT
 from app.runtime.router import lifespan, router
@@ -161,13 +171,23 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
             model_id = BedrockConfig.from_env().model_id
         except BedrockConfigError:
             model_id = None
+        tools = [{"name": get_schedule.name, "description": get_schedule.description}]
+        if transport.enabled():
+            tools.append({"name": "browser_use", "description": WEB_DESCRIPTION})
         return {
             "shared": shared,
             "web_session": request.state.web_session,
             "developer_keys": request.state.can_manage_keys,
             "bedrock_model": model_id,
             "system_prompt": SYSTEM_PROMPT,
-            "tools": [{"name": get_schedule.name, "description": get_schedule.description}],
+            "tools": tools,
+            "browser": {
+                "max_steps": MAX_BROWSER_STEPS,
+                "max_model_calls": MAX_BROWSER_MODEL_CALLS,
+                "timeout": BROWSER_TIMEOUT,
+            }
+            if transport.enabled()
+            else None,
             "max_model_calls": MAX_MODEL_CALLS,
             "max_tool_calls": MAX_TOOL_CALLS,
         }

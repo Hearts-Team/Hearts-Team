@@ -4,8 +4,11 @@ import os
 import re
 from dataclasses import dataclass
 
-MAX_MODEL_CALLS = 3
-MAX_TOOL_CALLS = 2
+MAX_MODEL_CALLS = 10
+MAX_TOOL_CALLS = 10
+MAX_BROWSER_STEPS = 10
+MAX_BROWSER_MODEL_CALLS = 7
+BROWSER_TIMEOUT = 120
 
 
 class BedrockConfigError(ValueError):

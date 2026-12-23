@@ -99,6 +99,30 @@ function summarize(event) {
 function record(run, event) {
   if (event.sequence <= run.events.length) return;
   run.events.push(event);
+  if (event.tool_name === "browser_use" && event.event_type === "tool_started" && !run.preview) {
+    run.preview = document.createElement("figure");
+    run.answer.before(run.preview);
+    const caption = append(run.preview, "figcaption", "브라우저를 여는 중…");
+    const image = append(run.preview, "img", "");
+    image.alt = "공개 웹페이지 탐색 화면";
+    image.hidden = true;
+    let frame = 0;
+    const poll = async () => {
+      if (current !== run || !busy) return;
+      try {
+        const data = await api(run.path + "?after=" + frame);
+        if (current !== run || !busy || data.status !== "running") return;
+        if (data.browser_progress) caption.textContent = data.browser_progress;
+        if (data.jpeg) {
+          image.src = "data:image/jpeg;base64," + data.jpeg;
+          image.hidden = false;
+          frame = data.frame;
+        }
+      } catch { /* The event stream still delivers the final answer. */ }
+      if (current === run && busy) setTimeout(poll, 700);
+    };
+    poll();
+  }
   $("#idle").hidden = true;
   $("#json").disabled = false;
   const [kind, phase] = event.event_type.split("_");
@@ -127,6 +151,7 @@ function finish(run, result) {
   if (current !== run || !busy) return;
   run.stream?.close();
   run.result = result;
+  run.preview?.remove();
   busy = false;
   run.answer.textContent = result.message;
   run.answer.classList.add(result.status);
@@ -167,6 +192,7 @@ function subscribe(run) {
 
 function bedrockHint() {
   if (!config) return "서버 설정을 불러올 수 없습니다. 연결을 확인하고 새로고침하세요.";
+  if (config.bedrock_model && config.browser) return "공개 웹 조회 가능 · 질문과 웹 자료가 AWS로 전송됩니다. 개인 정보와 비공개 링크는 입력하지 마세요. 모델 통계는 상위 호출만 집계합니다.";
   if (config.bedrock_model) return "질문과 가상 일정이 AWS로 전송되며 추론 요금이 발생합니다.";
   return config?.shared ? "공용 서버에 Bedrock 설정이 필요합니다. 서버 담당자에게 문의하세요."
     : ".env에서 BEDROCK_PROJECT_ID와 모델 설정을 확인하고 서버를 다시 시작하세요.";
@@ -270,6 +296,7 @@ $("#settings").onclick = () => {
     config.bedrock_model || bedrockHint());
   section("시스템 프롬프트", config.system_prompt);
   section("조회 도구", config.tools.map(t => t.name + " · " + t.description).join("\n"));
+  if (config.browser) section("웹 탐색 1회 한도", "행동 " + config.browser.max_steps + "단계 · 내부 모델 " + config.browser.max_model_calls + "회 · " + config.browser.timeout + "초");
   section("요청별 호출 한도", "모델 " + config.max_model_calls + "회 · 도구 " + config.max_tool_calls + "회");
   section("대화 범위", "각 질문은 독립적으로 실행됩니다. 새 대화는 화면의 기록을 비웁니다.");
 };
