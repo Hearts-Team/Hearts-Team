@@ -174,11 +174,9 @@ def test_run_uses_separate_planner_and_verifies_delayed_results(monkeypatch):
 
 
 async def in_browser(check):
-    from playwright.async_api import async_playwright
+    from app.interaction.computer_use.worker import Browser, browser_driver
 
-    from app.interaction.computer_use.worker import Browser
-
-    async with async_playwright() as pw:
+    async with browser_driver() as pw:
         browser = await pw.chromium.launch()
         try:
             page = await browser.new_page()
