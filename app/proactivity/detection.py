@@ -1,12 +1,19 @@
 """도움이 필요한 사건 탐지."""
 
 import json
-from collections.abc import Collection, Iterable, Iterator
+import logging
+import time
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 
-from pydantic import JsonValue
+from botocore.exceptions import ClientError, HTTPClientError
+from botocore.exceptions import ConnectionError as BotoConnectionError
+from langchain_core.language_models import BaseChatModel
+from pydantic import BaseModel, Field, JsonValue
 
 from app.contracts import Event
+
+logger = logging.getLogger(__name__)
 
 # LLM 비용을 재기 전까지 쓰는 임시 한도. 단위는 글자 수다.
 MAX_VALUE = 4_000
@@ -141,3 +148,124 @@ def screen(
         else:
             skipped.append(Skipped(notice, reason))
     return passed, skipped
+
+
+# 기다리면 나아질 수 있는 실패를 다시 시도하는 간격(초)과, 형식이 틀린 답을 다시 받는 횟수.
+RETRY_DELAYS = (1, 2, 4)
+FORMAT_RETRIES = 1
+
+TRANSIENT_CODES = {
+    "ThrottlingException",
+    "ServiceUnavailableException",
+    "InternalServerException",
+    "ModelTimeoutException",
+    "ModelNotReadyException",
+}
+
+
+class Meaning(BaseModel):
+    """소식을 읽고 판단한 결과."""
+
+    needed: bool = Field(description="사용자가 알아야 하는 일인가")
+    what: str = Field(description="무슨 일인지 한 문장")
+    deadline: str | None = Field(description="기한. 없으면 null")
+
+
+@dataclass(frozen=True)
+class Understood:
+    notice: Notice
+    meaning: Meaning
+
+
+@dataclass(frozen=True)
+class Unknown:
+    """판단하지 못한 소식. 필요 없는 소식과 섞이지 않게 이유와 함께 따로 남긴다."""
+
+    notice: Notice
+    reason: str
+
+
+class ModelUnavailable(Exception):
+    """로그인 만료나 권한 문제처럼 사람이 고칠 때까지 모델을 부를 수 없다."""
+
+
+PROMPT = """사용자에게 온 소식을 읽고 사용자가 알아야 하는 일인지 판단하세요.
+
+서비스: {source}
+변화의 종류: {event_type}
+발생 시각: {occurred_at}
+내용:
+{text}"""
+
+
+def _error_code(error: Exception) -> str:
+    if isinstance(error, ClientError):
+        return error.response.get("Error", {}).get("Code", "")
+    return type(error).__name__
+
+
+def _is_transient(error: Exception) -> bool:
+    return isinstance(error, (HTTPClientError, BotoConnectionError)) or (
+        _error_code(error) in TRANSIENT_CODES
+    )
+
+
+def understand(
+    notice: Notice, model: BaseChatModel, sleep: Callable[[float], None] = time.sleep
+) -> Meaning | Unknown:
+    """소식 하나의 뜻을 LLM에 물어본다. 답을 쓸 수 없으면 Unknown을 돌려준다.
+
+    사람이 고쳐야 하는 실패는 다른 소식도 모두 실패하므로 ModelUnavailable을 낸다.
+    """
+    event = notice.event
+    prompt = PROMPT.format(
+        source=event.source,
+        event_type=event.event_type,
+        occurred_at=event.occurred_at.isoformat(),
+        text=notice.text,
+    )
+    asker = model.with_structured_output(Meaning, include_raw=True)
+    delays = iter(RETRY_DELAYS)
+    format_retries = FORMAT_RETRIES
+    while True:
+        try:
+            reply = asker.invoke(prompt)
+        except Exception as error:
+            if _error_code(error) == "ValidationException":
+                # 이 소식의 입력만 거절된 것일 수 있어 다른 소식까지 멈추지 않는다.
+                return Unknown(notice, "모델이 입력을 거절함")
+            if not _is_transient(error):
+                raise ModelUnavailable(_error_code(error)) from error
+            delay = next(delays, None)
+            if delay is None:
+                return Unknown(notice, "모델이 응답하지 않음")
+            sleep(delay)
+            continue
+
+        if reply["raw"].response_metadata.get("stopReason") == "max_tokens":
+            return Unknown(notice, "답이 출력 한도에서 끊김")
+        if reply["parsed"] is not None:
+            return reply["parsed"]
+        if format_retries == 0:
+            return Unknown(notice, "답의 형식이 틀림")
+        format_retries -= 1
+
+
+def understand_all(
+    notices: Sequence[Notice], model: BaseChatModel, sleep: Callable[[float], None] = time.sleep
+) -> tuple[list[Understood], list[Unknown], list[Notice]]:
+    """뜻을 파악한 소식, 모르는 소식, 모델을 부를 수 없어 남겨 둔 소식으로 나눈다."""
+    understood: list[Understood] = []
+    unknown: list[Unknown] = []
+    for index, notice in enumerate(notices):
+        try:
+            result = understand(notice, model, sleep)
+        except ModelUnavailable as error:
+            pending = list(notices[index:])
+            logger.error("모델을 부를 수 없어 소식 %d개를 남겨 둠: %s", len(pending), error)
+            return understood, unknown, pending
+        if isinstance(result, Unknown):
+            unknown.append(result)
+        else:
+            understood.append(Understood(notice, result))
+    return understood, unknown, []

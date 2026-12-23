@@ -1,10 +1,25 @@
 from uuid import uuid4
 
 import pytest
+from botocore.exceptions import ClientError, ReadTimeoutError
+from langchain_core.messages import AIMessage
 
 from app.contracts import Event, Scope
 from app.proactivity import detection
-from app.proactivity.detection import MAX_TEXT, MAX_VALUE, Mute, read, read_all, screen, skip_reason
+from app.proactivity.detection import (
+    MAX_TEXT,
+    MAX_VALUE,
+    Meaning,
+    ModelUnavailable,
+    Mute,
+    Unknown,
+    read,
+    read_all,
+    screen,
+    skip_reason,
+    understand,
+    understand_all,
+)
 
 
 def make_event(payload, source="delivery"):
@@ -136,3 +151,88 @@ def test_mute_applies_only_to_what_the_user_chose():
 
     passed, _ = screen([shop, coworker, delivery], [Mute("gmail")])
     assert passed == [delivery]
+
+
+GOOD = Meaning(needed=True, what="반송 예정", deadline=None)
+
+
+class ScriptedModel:
+    """정해 둔 결과를 차례로 돌려주는 모델 대역. 예외면 그대로 낸다."""
+
+    def __init__(self, *results):
+        self.results = list(results)
+        self.prompts = []
+
+    def with_structured_output(self, schema, include_raw):
+        assert schema is Meaning and include_raw
+        return self
+
+    def invoke(self, prompt):
+        self.prompts.append(prompt)
+        result = self.results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        parsed, stop = result
+        return {"parsed": parsed, "raw": AIMessage("", response_metadata={"stopReason": stop})}
+
+
+def aws_error(code):
+    return ClientError({"Error": {"Code": code, "Message": ""}}, "Converse")
+
+
+OK = (GOOD, "tool_use")
+BROKEN = (None, "tool_use")
+TIMEOUT = ReadTimeoutError(endpoint_url="https://example.com")
+
+
+@pytest.mark.parametrize(
+    ("results", "waits"),
+    [
+        ([OK], []),
+        ([aws_error("ThrottlingException"), OK], [1]),
+        ([TIMEOUT, aws_error("ServiceUnavailableException"), TIMEOUT, OK], [1, 2, 4]),
+        ([BROKEN, OK], []),
+    ],
+)
+def test_recoverable_failure_is_retried(results, waits):
+    model, slept = ScriptedModel(*results), []
+    assert understand(read(make_event({"status": "반송 예정"})), model, slept.append) == GOOD
+    assert slept == waits
+    assert "반송 예정" in model.prompts[-1]
+
+
+@pytest.mark.parametrize(
+    ("results", "calls", "reason"),
+    [
+        ([aws_error("ThrottlingException")] * 9, 4, "모델이 응답하지 않음"),
+        ([BROKEN] * 9, 2, "답의 형식이 틀림"),
+        ([(None, "max_tokens")] * 9, 1, "답이 출력 한도에서 끊김"),
+        ([(GOOD, "max_tokens")] * 9, 1, "답이 출력 한도에서 끊김"),
+        ([aws_error("ValidationException")] * 9, 1, "모델이 입력을 거절함"),
+    ],
+)
+def test_failure_ends_as_unknown_after_limited_calls(results, calls, reason):
+    model, notice = ScriptedModel(*results), read(make_event({}))
+    assert understand(notice, model, lambda _: None) == Unknown(notice, reason)
+    assert len(model.prompts) == calls
+
+
+@pytest.mark.parametrize("code", ["AccessDeniedException", "ExpiredTokenException"])
+def test_failure_that_needs_a_person_is_not_retried(code):
+    model = ScriptedModel(aws_error(code), OK)
+    with pytest.raises(ModelUnavailable, match=code):
+        understand(read(make_event({})), model, lambda _: None)
+    assert len(model.prompts) == 1
+
+
+def test_no_notice_disappears_when_the_model_becomes_unavailable(caplog):
+    notices = [read(make_event({"비밀": n})) for n in range(4)]
+    model = ScriptedModel(OK, (None, "max_tokens"), aws_error("ExpiredTokenException"))
+
+    understood, unknown, pending = understand_all(notices, model, lambda _: None)
+
+    assert [item.notice for item in understood] == notices[:1]
+    assert [item.notice for item in unknown] == notices[1:2]
+    assert pending == notices[2:]
+    assert "소식 2개를 남겨 둠: ExpiredTokenException" in caplog.text
+    assert "비밀" not in caplog.text
