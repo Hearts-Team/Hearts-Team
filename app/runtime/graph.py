@@ -7,7 +7,7 @@ import json
 import logging
 import random
 from asyncio import CancelledError, sleep
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from typing import Literal, Protocol
 from uuid import UUID, uuid4
@@ -29,6 +29,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt import ToolNode
+from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 from pydantic import ValidationError
@@ -52,20 +53,13 @@ from app.core.config import (
     MAX_TOOL_CALLS,
     VOICE_ANSWER_MAX_TOKENS,
 )
+from app.core.throttling import throttled
 
 from .state import AgentState
 from .trace import EventHandler, RunTrace, trace_tool
 
 logger = logging.getLogger(__name__)
 BUSY_MESSAGE = "모델 요청이 많아 답변을 마치지 못했어요. 잠시 후 다시 시도해 주세요."
-
-
-def _throttled(exc: Exception) -> bool:
-    return (
-        isinstance(exc, ClientError)
-        and exc.operation_name in {"Converse", "ConverseStream"}
-        and exc.response.get("Error", {}).get("Code") == "ThrottlingException"
-    )
 
 
 SYSTEM_PROMPT = (
@@ -118,6 +112,28 @@ def _with_memories(request: str, context: Context) -> str:
         f"{request}\n\n{MEMORY_RULES}\n오늘은 {today}입니다.\n"
         f"{json.dumps(memories, ensure_ascii=False)}"
     )
+
+
+def _argument_error(exc: ValidationError) -> str:
+    fields = ", ".join(".".join(map(str, e["loc"])) for e in exc.errors())
+    return f"도구 인자를 확인하세요. {fields}"
+
+
+async def _call_tool(
+    request: ToolCallRequest,
+    execute: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
+) -> ToolMessage | Command:
+    """인자가 틀린 조회는 실행하지 않고 모델이 고쳐 다시 요청하게 한다. 도구 안의 실패와 구분한다."""
+    if request.tool is not None:
+        try:
+            request.tool.tool_call_schema.model_validate(request.tool_call["args"])
+        except ValidationError as exc:
+            return ToolMessage(
+                _argument_error(exc),
+                tool_call_id=request.tool_call["id"],
+                name=request.tool_call["name"],
+            )
+    return await trace_tool(request, execute)
 
 
 class AnswerStream(Protocol):
@@ -176,7 +192,7 @@ class AgentRuntime:
             ToolNode(
                 [spec.tool for spec in self.specs.values() if not spec.needs_approval],
                 handle_tool_errors="도구 실행 실패",
-                awrap_tool_call=trace_tool,
+                awrap_tool_call=_call_tool,
             ),
         )
         builder.add_node("propose", self._propose)
@@ -301,7 +317,7 @@ class AgentRuntime:
                     except Exception as exc:
                         logger.warning("최종 답변 생성 실패 (%s)", type(exc).__name__)
                         failure = (
-                            BUSY_MESSAGE if _throttled(exc) else "최종 답변 생성이 중단되었습니다."
+                            BUSY_MESSAGE if throttled(exc) else "최종 답변 생성이 중단되었습니다."
                         )
                     if not failure:
                         # 마지막 문장의 출력까지 끝나야 실행을 완료한다.
@@ -366,7 +382,7 @@ class AgentRuntime:
                         emit(chunk.text)
                 break
             except ClientError as exc:
-                if chunks or not _throttled(exc) or attempt == len(self.throttle_delays):
+                if chunks or not throttled(exc) or attempt == len(self.throttle_delays):
                     raise
                 remaining = MAX_THROTTLE_WAIT - trace.throttle_wait
                 if remaining <= 0:
@@ -394,7 +410,7 @@ class AgentRuntime:
         except Exception as exc:
             # 외부 모델 오류의 본문에 입력이나 인증 정보가 포함될 수 있다.
             logger.warning("모델 호출 실패 (%s)", type(exc).__name__)
-            return {"failure": BUSY_MESSAGE if _throttled(exc) else "모델 호출에 실패했습니다."}
+            return {"failure": BUSY_MESSAGE if throttled(exc) else "모델 호출에 실패했습니다."}
 
         if not isinstance(reply, AIMessage) or reply.invalid_tool_calls:
             return {"failure": "모델의 도구 호출 형식이 올바르지 않습니다."}
@@ -470,8 +486,7 @@ class AgentRuntime:
             if spec.prepare:
                 arguments = spec.prepare(arguments)
         except ValidationError as exc:
-            fields = ", ".join(".".join(map(str, e["loc"])) for e in exc.errors())
-            return refuse(f"도구 인자를 확인하세요. {fields}")
+            return refuse(_argument_error(exc))
         except ValueError as exc:
             return refuse(str(exc))
 
