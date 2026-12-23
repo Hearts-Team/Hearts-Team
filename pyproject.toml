@@ -6,6 +6,7 @@ requires-python = ">=3.12"
 dependencies = [
     "boto3[crt]>=1.44.10,<2",
     "fastapi>=0.115,<1",
+    "httpx>=0.27,<0.29",
     "langchain-aws>=1,<2",
     "langchain-core>=1,<2",
     "langgraph>=1,<2",
@@ -24,7 +25,6 @@ browser = [
 [dependency-groups]
 dev = [
     "alembic>=1.14,<2",
-    "httpx>=0.27,<0.29",
     "pytest>=8,<10",
     "ruff>=0.9,<1",
 ]

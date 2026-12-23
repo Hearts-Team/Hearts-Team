@@ -110,13 +110,15 @@ result = await runtime.run(task, on_event=events.append)
 기기에서 음성 인식을 끝내고 `POST /api/runs` 또는 `POST /runs`에 텍스트를 보냅니다.
 
 ```json
-{"message":"화요일 일정 알려 줘","voice":true}
+{"message":"화요일 일정 알려 줘","voice":true,"voice_character":"man"}
 ```
 
-`voice`는 JSON 불리언입니다. 생략하거나 `false`로 보내면 기존 실행 이벤트와 `result`만 받고 Polly를 호출하지 않습니다.
-`true`이면 최종 답변의 첫 문장이 완성되는 대로 전송하고, 다음 문장을 생성하는 동안 Polly로 합성합니다.
+`voice`는 JSON 불리언입니다. 생략하거나 `false`로 보내면 기존 실행 이벤트와 `result`만 받고 음성을 합성하지 않습니다.
+`true`이면 최종 답변의 첫 문장이 완성되는 대로 전송하고, 다음 문장을 생성하는 동안 ElevenLabs에서 음성을 스트리밍합니다.
+앱은 전체화면 대화에서 전송할 때 저장된 캐릭터를 `voice_character`에 담습니다. `woman`과 `man`만 허용하며, 생략하면 기본 캐릭터인 `woman`을 사용합니다.
+서버가 캐릭터별 Voice ID를 선택하며 모든 문장에 [Eleven v4](https://elevenlabs.io/docs/eleven-api/guides/how-to/text-to-speech/streaming)의 `eleven_v4`를 지정합니다. 요청에 `voice_id`나 `model_id`를 직접 넣으면 422를 반환합니다.
 Bedrock은 도구 판단과 최종 답변 생성을 분리하므로 모델 호출이 1회 늘며 기존 호출 한도에 포함됩니다.
-도구 판단 중 문구와 도구 출력은 합성하지 않습니다. `mode: "mock"`은 AWS 호출 없이 문장 이벤트만 추가합니다.
+ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니다. `mode: "mock"`은 외부 호출 없이 문장 이벤트만 추가합니다.
 
 음성 출력 이벤트의 `data`는 모두 `run_id`와 1부터 시작하는 `sentence_id`를 담은 JSON입니다.
 
@@ -127,9 +129,9 @@ Bedrock은 도구 판단과 최종 답변 생성을 분리하므로 모델 호�
 | `audio_end` | 해당 문장의 음성 전송이 끝났습니다. 다음 문장의 텍스트는 먼저 도착할 수 있습니다. |
 | `audio_error` | 합성 실패나 한도 초과로 해당 문장부터 음성 전송을 중단합니다. 텍스트와 최종 결과는 계속 보냅니다. |
 
-- 음성은 Amazon Polly의 한국어 서연(`Seoyeon`), 신경망 엔진(`neural`)으로 합성합니다. 한 문장에 최대 3,000자, 한 실행에 최대 32회, PCM 4 MiB까지 지원합니다.
+- 키가 없거나 합성이 실패하면 `audio_error` 이후 텍스트 답변만 계속합니다. 다른 모델로 전환하지 않습니다. 한 문장에 최대 3,000자, 한 실행에 최대 32회, PCM 4 MiB까지 지원합니다.
 - 재접속 시 마지막으로 처리한 SSE `id`를 보냅니다. `AgentEvent.sequence`는 실행 추적만 세므로 음성 모드에서는 `id`와 달라질 수 있습니다. 재전송할 때 다시 합성하지 않습니다.
-- 마지막 `result`에는 전체 답변이 들어 있습니다. 이미 재생한 문장을 다시 읽지 마세요. 실행을 취소하면 남은 합성도 중단합니다. 이미 보낸 AWS 요청에는 비용이 발생할 수 있습니다.
+- 마지막 `result`에는 전체 답변이 들어 있습니다. 이미 재생한 문장을 다시 읽지 마세요. 실행을 취소하면 남은 합성도 중단합니다. 이미 보낸 Bedrock 및 ElevenLabs 요청에는 비용이 발생할 수 있습니다.
 
 ### 공용 웹 탐색
 

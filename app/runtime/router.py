@@ -10,6 +10,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.interaction.computer_use import transport
+from app.interaction.voice import VoiceCharacter
 
 from .runs import Mode, Run, RunView
 
@@ -41,7 +42,11 @@ class StartRun(BaseModel):
     voice: bool = Field(
         default=False,
         strict=True,
-        description="최종 답변을 문장별로 전송합니다. Bedrock 모드에서는 Polly 신경망 음성도 전송합니다.",
+        description="최종 답변을 문장별로 전송합니다. Bedrock 모드에서는 Eleven v4 음성도 전송합니다.",
+    )
+    voice_character: VoiceCharacter = Field(
+        default="woman",
+        description="음성 출력에 사용할 캐릭터입니다. voice가 false이면 합성하지 않습니다.",
     )
 
 
@@ -77,7 +82,13 @@ async def start_run(body: StartRun, request: Request) -> RunView:
     if len(runs) >= MAX_RUNS:
         oldest = next(key for key, run in runs.items() if run.result is not None)
         del runs[oldest]
-    run = Run(body.message, body.mode, request.state.scope, voice=body.voice)
+    run = Run(
+        body.message,
+        body.mode,
+        request.state.scope,
+        voice=body.voice,
+        voice_character=body.voice_character,
+    )
     runs[run.id] = run
     return run.view()
 

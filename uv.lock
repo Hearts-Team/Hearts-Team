@@ -525,6 +525,7 @@ source = { virtual = "." }
 dependencies = [
     { name = "boto3", extra = ["crt"] },
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "langchain-aws" },
     { name = "langchain-core" },
     { name = "langgraph" },
@@ -543,7 +544,6 @@ browser = [
 [package.dev-dependencies]
 dev = [
     { name = "alembic" },
-    { name = "httpx" },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -553,6 +553,7 @@ requires-dist = [
     { name = "boto3", extras = ["crt"], specifier = ">=1.44.10,<2" },
     { name = "cryptography", marker = "extra == 'browser'", specifier = ">=46,<50" },
     { name = "fastapi", specifier = ">=0.115,<1" },
+    { name = "httpx", specifier = ">=0.27,<0.29" },
     { name = "langchain-aws", specifier = ">=1,<2" },
     { name = "langchain-core", specifier = ">=1,<2" },
     { name = "langgraph", specifier = ">=1,<2" },
@@ -567,7 +568,6 @@ provides-extras = ["browser"]
 [package.metadata.requires-dev]
 dev = [
     { name = "alembic", specifier = ">=1.14,<2" },
-    { name = "httpx", specifier = ">=0.27,<0.29" },
     { name = "pytest", specifier = ">=8,<10" },
     { name = "ruff", specifier = ">=0.9,<1" },
 ]
