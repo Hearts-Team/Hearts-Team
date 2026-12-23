@@ -9,6 +9,8 @@ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.interaction.computer_use import transport
+
 from .runs import Mode, Run, RunView
 
 MAX_RUNS = 50
@@ -19,9 +21,13 @@ NOT_FOUND = {404: {"description": "실행 기록이 없거나 만료되었습니
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     runs: dict[UUID, Run] = {}
+    server = await transport.start_egress(transport.SOCKET_DIR) if transport.enabled() else None
     try:
         yield {"runs": runs}
     finally:
+        if server:
+            server.close()
+            await server.wait_closed()
         await asyncio.gather(*(run.cancel() for run in runs.values() if not run.worker.done()))
 
 
@@ -72,8 +78,8 @@ async def start_run(body: StartRun, request: Request) -> RunView:
 
 
 @router.get("/{run_id}", summary="실행 결과 조회", responses=NOT_FOUND)
-async def get_status(run: CurrentRun) -> RunView:
-    return run.view()
+async def get_status(run: CurrentRun, after: int | None = None) -> RunView:
+    return run.view(after)
 
 
 @router.get(

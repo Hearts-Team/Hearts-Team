@@ -1,9 +1,27 @@
 FROM python:3.13-slim
 WORKDIR /service
-
-RUN python -m pip install --no-cache-dir uv==0.14.0
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright PYTHONDONTWRITEBYTECODE=1
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-cache --no-python-downloads
+RUN python -m pip install --no-cache-dir uv==0.14.0 \
+    && uv sync --frozen --no-dev --extra browser --no-cache --no-python-downloads \
+    && python -m pip uninstall -y uv
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 fonts-noto-cjk \
+    && .venv/bin/playwright install --with-deps --only-shell chromium \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -m 0700 -o 10001 -g 10001 /run/hearts-browser/ipc
+# Same pinned sandbox profile as the isolated browser preview.
+ADD --checksum=sha256:cc3e61cabda6bbc1e53e54d27ba4d55a9d3be829b6dd1a596f4a7b31b1cc7849 https://raw.githubusercontent.com/microsoft/playwright/v1.66.1/utils/docker/seccomp_profile.json /tmp/playwright.json
+RUN python - <<'PY'
+import json
+profile = json.load(open("/tmp/playwright.json"))
+profile["syscalls"].extend([
+    {"names": ["chroot"], "action": "SCMP_ACT_ALLOW"},
+    {"names": ["clone3"], "action": "SCMP_ACT_ERRNO", "errnoRet": 38},
+])
+with open("/service/chromium-v1.json", "w") as f:
+    json.dump(profile, f)
+PY
 
 COPY app/ ./app/
 USER 10001:10001

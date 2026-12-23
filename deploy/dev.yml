@@ -171,6 +171,10 @@ Resources:
                     export DOCKER_CONFIG="$stage/docker"
                     mkdir "$DOCKER_CONFIG"
                     /snap/bin/aws ecr get-login-password --region ${AWS::Region} | docker login --username AWS --password-stdin "$registry"
+                    if grep -q '^  browser:$' "$stage/docker-compose.yml" && ! docker image inspect "$image" >/dev/null 2>&1; then
+                      free=$(df -Pm /var/lib/containerd | awk 'NR==2 {print $4}')
+                      test "$free" -ge 2200 || { echo "Browser deployment needs 2200 MiB free before pull" >&2; exit 1; }
+                    fi
                     docker pull "$image"
                     RESTART_POLICY=unless-stopped bash "$stage/rollout.sh" "$image" "$stage/docker-compose.yml"
   GitHub:

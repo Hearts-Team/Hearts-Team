@@ -300,6 +300,9 @@ def test_public_schema_only_describes_developer_routes(client, proxy):
     assert client.get("/api/config").status_code == 401
     post = public["/api/runs"]["post"]
     assert post["requestBody"]["content"]["application/json"]["example"]["mode"] == "mock"
+    assert "browser" in doc["components"]["schemas"]["Config"]["properties"]
+    status = public["/api/runs/{run_id}"]["get"]
+    assert any(p["name"] == "after" and p["in"] == "query" for p in status["parameters"])
     stream = public["/api/runs/{run_id}/events"]["get"]
     assert "text/event-stream" in stream["responses"]["200"]["content"]
     assert "202" in post["responses"] and "401" in post["responses"]
