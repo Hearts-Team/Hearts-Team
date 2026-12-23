@@ -138,3 +138,8 @@ ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니�
 - `GET /config`의 `browser`가 설정되면 Bedrock 모드에서 `browser_use(target)`를 선택할 수 있습니다. Mock은 일정 조회 전용입니다.
 - 기존 실행 소유자만 `GET /runs/{run_id}?after=0`으로 실행 중인 화면을 확인합니다. `frame`이 마지막으로 받은 번호보다 크면 `jpeg`에 Base64 JPEG가 포함됩니다. 다음 요청은 받은 번호를 `after`에 지정합니다. `browser_progress`는 최근 진행 문구입니다.
 - 서버는 실행 중 최신 한 장만 보관합니다. 종료 또는 취소 시 폐기합니다. SSE와 기본 조회에는 이미지가 포함되지 않습니다. 결과의 호출 수와 토큰은 상위 루프 기준이며 웹 탐색 내부 모델 호출은 별도 과금될 수 있습니다.
+
+## 선택 기능 · KAT 전화 대행
+
+`GET /config`의 `phone_enabled`가 참이면 [전화 승인 및 상태 API](kat-calls.md)를 쓸 수 있다.
+Bedrock이 전화 대행을 제안하면 `RunView.phone_call`에 승인안이 담긴다. 실행 완료는 제안 생성까지이며 실제 발신은 별도 승인 요청으로만 시작한다. 기존 `Action`과 `Approval`을 그대로 사용한다.

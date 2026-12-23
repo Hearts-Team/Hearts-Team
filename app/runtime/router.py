@@ -88,6 +88,7 @@ async def start_run(body: StartRun, request: Request) -> RunView:
         request.state.scope,
         voice=body.voice,
         voice_character=body.voice_character,
+        phone=getattr(request.app.state, "phone", None),
     )
     runs[run.id] = run
     return run.view()

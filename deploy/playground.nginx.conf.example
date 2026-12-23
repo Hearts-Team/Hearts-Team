@@ -61,6 +61,18 @@ server {
         add_header X-Content-Type-Options nosniff;
     }
 
+    # KAT 결과 보고 전용. 앱에서 별도 Bearer 인증과 통화 ID를 확인한다.
+    location = /kat/result {
+        auth_basic off;
+        limit_except POST { deny all; }
+        limit_req zone=hearts_dev burst=30 nodelay;
+        proxy_pass http://127.0.0.1:8000/kat/result;
+        proxy_set_header Host $host;
+        proxy_set_header X-Hearts-User "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Cookie "";
+    }
+
     location = /health {
         limit_except GET { deny all; }
         proxy_pass http://127.0.0.1:8000/health;
@@ -70,7 +82,7 @@ server {
     }
 
     # X-API-Key만 클라이언트 인증에 사용합니다. 키 관리 경로는 포함하지 않습니다.
-    location ~ "^/api/(?:config|runs(?:/[0-9a-fA-F-]{36}(?:/(?:events|cancel))?)?)$" {
+    location ~ "^/api/(?:config|phone-calls(?:/[0-9a-fA-F-]{36}(?:/(?:decision|end))?)?|runs(?:/[0-9a-fA-F-]{36}(?:/(?:events|cancel))?)?)$" {
         auth_basic off;
         limit_req zone=hearts_dev burst=30 nodelay;
         proxy_pass http://127.0.0.1:8000;
@@ -100,7 +112,7 @@ server {
     }
 
     # FastAPI가 로그인 화면을 제공하고 세션 쿠키를 검사한다.
-    location ~ "^/(?:index[.]html|style[.]css|login[.]js|playground[.]js|heart[.]svg|mascot[.]svg|config|logout|runs(?:/[0-9a-fA-F-]{36}(?:/(?:events|cancel))?)?)?$" {
+    location ~ "^/(?:index[.]html|style[.]css|login[.]js|playground[.]js|heart[.]svg|mascot[.]svg|config|logout|phone-calls(?:/[0-9a-fA-F-]{36}(?:/(?:decision|end))?)?|runs(?:/[0-9a-fA-F-]{36}(?:/(?:events|cancel))?)?)?$" {
         auth_basic off;
         limit_req zone=hearts_dev burst=30 nodelay;
         proxy_pass http://127.0.0.1:8000;
@@ -115,7 +127,7 @@ server {
     }
 
     # 관리자 화면과 기존 키 관리 API는 Basic 인증만 사용한다.
-    location ~ "^/(?:admin/(?:config|runs(?:/[0-9a-fA-F-]{36}(?:/(?:events|cancel))?)?)?|(?:admin/)?developer/keys(?:/[0-9a-fA-F-]{36})?)$" {
+    location ~ "^/(?:admin/(?:config|phone-calls(?:/[0-9a-fA-F-]{36}(?:/(?:decision|end))?)?|runs(?:/[0-9a-fA-F-]{36}(?:/(?:events|cancel))?)?)?|(?:admin/)?developer/keys(?:/[0-9a-fA-F-]{36})?)$" {
         rewrite ^/admin(/.*)$ $1 break;
         auth_basic "Hearts dev";
         auth_basic_user_file /etc/nginx/hearts.htpasswd;

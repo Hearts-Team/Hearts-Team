@@ -10,8 +10,10 @@ from pydantic import BaseModel
 
 from app.contracts import AgentEvent, Scope, Task, TaskResult, TaskStatus
 from app.core.config import BedrockConfigError
+from app.integration.connectors.kat import CallSpec
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_RULES, browser_tool
+from app.interaction.phone import CallView, PhoneService, proposal_tool
 from app.interaction.voice import VoiceCharacter, VoiceOutput
 
 from .demo import DemoModel, schedule_tool
@@ -34,6 +36,7 @@ class RunView(BaseModel):
     message: str | None
     lookups: list[Lookup]
     summary: AgentEvent | None
+    phone_call: CallView | None = None
     frame: int = 0
     jpeg: str | None = None
     browser_progress: str | None = None
@@ -59,6 +62,7 @@ class Run:
         *,
         voice: bool = False,
         voice_character: VoiceCharacter = "woman",
+        phone: PhoneService | None = None,
     ):
         self.id = uuid4()
         self.task = Task(
@@ -67,6 +71,9 @@ class Run:
             source="user",
             goal=message,
         )
+        self.phone = phone
+        self.phone_spec: CallSpec | None = None
+        self.phone_id: UUID | None = None
         self.mode = mode
         self.events: list[str] = []
         self.summary: AgentEvent | None = None
@@ -86,7 +93,9 @@ class Run:
             self.jpeg = jpeg
 
     def view(self, after: int | None = None) -> RunView:
+        call = self.phone.calls.get(self.phone_id) if self.phone and self.phone_id else None
         return RunView(
+            phone_call=call.view(self.phone.client) if call else None,
             run_id=self.id,
             task_id=self.task.task_id,
             mode=self.mode,
@@ -136,6 +145,11 @@ class Run:
             # SDK 인증 확인 중에도 다른 요청과 취소를 처리할 수 있게 한다.
             model = await asyncio.to_thread(build_model, self.mode)
             tools = [schedule_tool(self._lookup)]
+            if self.mode == "bedrock" and self.phone:
+                self.task.constraints.append(
+                    "전화 대행을 요청하면 prepare_phone_call로 승인안만 제안하세요. 대상 번호를 확인할 수 없으면 사용자에게 먼저 물어보세요. 번호를 추측하거나 대체하지 마세요."
+                )
+                tools.append(proposal_tool(self))
             if self.mode == "bedrock" and transport.enabled():
                 self.task.constraints.append(WEB_RULES)
                 tools.append(
@@ -151,6 +165,11 @@ class Run:
             if output and self.mode == "mock" and result.status == TaskStatus.COMPLETED:
                 output.feed(result.message)
                 await output.finish()
+            if self.phone and self.phone_spec and result.status == TaskStatus.COMPLETED:
+                self.phone_id = self.phone.prepare(
+                    self.task.scope, self.phone_spec, self.task.task_id
+                ).id
+                result.message = "발신 전에 번호와 내용을 확인하세요."
             self.result = result
             self.changed.set()
         except asyncio.CancelledError:

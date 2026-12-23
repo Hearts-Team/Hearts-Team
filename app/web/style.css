@@ -177,3 +177,23 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#eef1f6; border-r
 #history figure { margin: 12px 0; }
 #history figcaption { font-size: 13px; margin-bottom: 6px; }
 #history figure img { max-width: 100%; max-height: 36vh; border-radius: 12px; }
+
+#phone { flex:none; padding:0 10px; font-size:13px }
+.phone-card { padding:18px; border:1px solid var(--line); border-radius:16px; background:var(--panel); display:grid; gap:8px; overflow-wrap:anywhere }
+.phone-card small { margin-top:0; color:#596174; text-align:left; line-height:1.6 }
+.phone-card p { white-space:pre-wrap }
+.phone-card p { color:var(--ink) }
+.phone-actions { display:flex; flex-wrap:wrap; gap:8px }
+.phone-actions:has(button:not([hidden])) { margin-top:6px }
+.phone-actions .dial { background:#c83249; border-color:transparent; color:white }
+.phone-actions .dial:not(:disabled):hover { background:#ad243a }
+
+.phone-form:focus-within { box-shadow:none }
+.phone-form { display:grid; padding:0; border:0; box-shadow:none; gap:16px }
+.phone-form label { display:grid; gap:6px; font-size:14px; font-weight:600; min-width:0 }
+.phone-form input,.phone-form textarea { width:100%; min-width:0; padding:12px; font:inherit; font-size:16px; font-weight:400; border:1px solid #dcdfe6; border-radius:12px }
+.phone-form input:focus,.phone-form textarea:focus { outline:2px solid #ffbec7; border-color:var(--accent) }
+.phone-form small { margin:0 }
+.phone-form [role=alert]:empty { display:none }
+.phone-form button { height:44px; background:var(--panel) }
+.phone-destination { font-size:20px; font-variant-numeric:tabular-nums }
