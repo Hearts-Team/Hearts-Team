@@ -305,6 +305,8 @@ def test_public_schema_only_describes_developer_routes(client, proxy):
     assert post["requestBody"]["content"]["application/json"]["example"]["mode"] == "mock"
     voice = doc["components"]["schemas"]["StartRun"]["properties"]["voice"]
     assert voice["type"] == "boolean" and voice["default"] is False
+    character = doc["components"]["schemas"]["StartRun"]["properties"]["voice_character"]
+    assert character["enum"] == ["woman", "man"] and character["default"] == "woman"
     assert "browser" in doc["components"]["schemas"]["Config"]["properties"]
     status = public["/api/runs/{run_id}"]["get"]
     assert any(p["name"] == "after" and p["in"] == "query" for p in status["parameters"])

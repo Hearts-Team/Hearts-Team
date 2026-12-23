@@ -247,7 +247,7 @@ Nginx는 CI/CD 배포 대상에서 제외되어 있습니다. 기존 설정으�
 ```
 
 - `HostRole`에 지정한 프로젝트와 [Ergo 글로벌 추론 프로필](https://docs.aws.amazon.com/bedrock/latest/userguide/global-cross-region-inference.html)용 `bedrock:InvokeModel`, `bedrock:InvokeModelWithResponseStream` 권한이 추가됩니다. 글로벌 추론은 해외에서 처리될 수 있습니다.
-- [음성 출력](interfaces.md#음성-출력)에는 스트리밍 추론 권한과 같은 리전의 `polly:SynthesizeSpeech` 권한이 필요합니다. 기존 스택에도 `deploy/dev.yml`의 역할 변경을 반영해야 합니다. 로컬에서는 `AWS_REGION`(기본 `ap-northeast-2`)과 AWS SDK의 기본 인증 설정을 사용합니다.
+- [음성 출력](interfaces.md#음성-출력)에는 Bedrock 스트리밍 추론 권한과 [ElevenLabs API 키](https://elevenlabs.io/app/developers/api-keys)가 필요합니다. Text to Speech 권한을 부여하고 서버의 `.env`(공용 서버는 `/opt/hearts/.env`)에 `ELEVENLABS_API_KEY`를 설정합니다. 키는 API 컨테이너에만 전달합니다. 새 앱에서 보내는 `voice_character` 필드를 처리할 수 있도록 서버를 먼저 업데이트합니다.
 - `DevHost`는 IMDSv2를 유지하고 [컨테이너용 응답 홉 제한](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html)을 2로 조정합니다. 같은 EC2에서 메타데이터에 접근할 수 있는 다른 컨테이너도 호스트 역할을 사용할 수 있습니다.
 - 실행 전에 변경 세트에서 `DevHost`의 변경이 `MetadataOptions`에 한정되는지 확인합니다. AMI 변경이나 인스턴스 교체가 보이면 실행을 보류합니다.
 - `UPDATE_COMPLETE` 이후 EC2의 `/opt/hearts/.env`에 같은 `BEDROCK_PROJECT_ID`를 지정하고 최신 `dev`를 다시 배포합니다. CloudFormation은 서버의 환경 파일을 수정하지 않습니다. 개인 AWS 키나 프로필은 전달하지 않습니다.
