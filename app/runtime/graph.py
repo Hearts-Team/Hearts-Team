@@ -20,6 +20,7 @@ from langchain_core.messages import (
     ToolMessage,
 )
 from langchain_core.tools import BaseTool
+from langgraph.errors import NodeCancelledError
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt import ToolNode
@@ -102,11 +103,26 @@ class AgentRuntime:
 
     def _build_graph(self, read_tools: Sequence[BaseTool]) -> CompiledStateGraph:
         """START → reason → END. 도구가 필요하면 reason → tools → reason을 반복한다."""
+
+        async def dispatch(request, execute):
+            # ToolNode는 한 응답의 요청들을 병렬 실행한다. 통화에 의존하는 조회는
+            # 승인 전에 실행하지 않고, 통화 결과를 받은 모델이 인자를 다시 결정한다.
+            calls = request.state["messages"][-1].tool_calls
+            if request.tool_call["name"] != "prepare_phone_call" and any(
+                call["name"] == "prepare_phone_call" for call in calls
+            ):
+                return ToolMessage(
+                    tool_call_id=request.tool_call["id"],
+                    name=request.tool_call["name"],
+                    content="통화와 함께 요청되어 실행을 보류했습니다. 통화 결과를 보고 다시 요청하세요.",
+                )
+            return await trace_tool(request, execute)
+
         builder = StateGraph(AgentState, context_schema=RunTrace)
         builder.add_node("reason", self._reason)
         builder.add_node(
             "tools",
-            ToolNode(read_tools, handle_tool_errors="도구 실행 실패", awrap_tool_call=trace_tool),
+            ToolNode(read_tools, handle_tool_errors="도구 실행 실패", awrap_tool_call=dispatch),
         )
 
         builder.add_edge(START, "reason")
@@ -183,6 +199,10 @@ class AgentRuntime:
                 status=TaskStatus.FAILED if failure else TaskStatus.COMPLETED,
                 message=failure or answer,
             )
+        except NodeCancelledError as exc:
+            # LangGraph는 도구 내부의 취소(승인 거절·만료)를 별도 예외로 감싼다.
+            trace.finish(cancelled=True)
+            raise CancelledError from exc
         except CancelledError:
             trace.finish(cancelled=True)
             raise

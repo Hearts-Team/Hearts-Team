@@ -7,6 +7,7 @@ const send = $("#send");
 const hint = $("#hint");
 const defaultHint = hint.textContent;
 const statusText = {
+  waiting_approval: "발신 승인 대기",
   idle: "대기 중", running: "실행 중", completed: "완료", failed: "실패", cancelled: "중지됨",
 };
 const taskText = {
@@ -56,7 +57,7 @@ function updateControls() {
   input.disabled = busy || phoneActive;
   send.classList.toggle("stop", busy);
   send.setAttribute("aria-label", busy ? "실행 중지" : "전송");
-  send.disabled = phoneActive || (busy ? !current?.path : !input.value.trim());
+  send.disabled = busy ? !current?.path : phoneActive || !input.value.trim();
   $("#modeNote").textContent = mode.value === "mock" ? "오프라인" : config?.bedrock_model || "설정 필요";
 }
 
@@ -117,7 +118,7 @@ function record(run, event) {
       if (current !== run || !busy) return;
       try {
         const data = await api(run.path + "?after=" + frame);
-        if (current !== run || !busy || data.status !== "running") return;
+        if (current !== run || !busy || !["running", "waiting_approval"].includes(data.status)) return;
         if (data.browser_progress) caption.textContent = data.browser_progress;
         if (data.jpeg) {
           image.src = "data:image/jpeg;base64," + data.jpeg;
@@ -167,11 +168,14 @@ const outcomes = {
   DECLINED:"요청 거절", NEEDS_USER:"추가 확인 필요", UNKNOWN:"결과 미확인",
 };
 const savedCall = "hearts-call" + base;
+const savedPhoneRun = "hearts-phone-run" + base;
 let phoneActive = false;
 
-function showPhone(call) {
+function showPhone(call, run = null) {
+  if (run?.refreshPhone) return run.refreshPhone(call);
   $("#welcome").hidden = true;
   const card = append($("#history"), "article", "", "phone-card");
+  if (run) run.answer.before(card);
   const path = "/phone-calls/" + call.id;
   const state = append(card, "strong", "");
   state.setAttribute("role", "status");
@@ -196,9 +200,17 @@ function showPhone(call) {
       state.textContent = suffix === "/end" ? "종료 요청 중" : body.approve ? "발신 요청 중" : "취소 중";
     }
     try {
-      const next = await api(path + suffix, suffix ? {
-        method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body),
-      } : undefined);
+      // 실행 중에는 서버가 KAT를 조회하므로 같은 통화에 대한 중복 조회를 피한다.
+      let next;
+      if (suffix) {
+        next = await api(path + suffix, {
+          method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body),
+        });
+      } else if (run && current === run && busy) {
+        next = (await api(run.path)).phone_call;
+      } else {
+        next = await api(path);
+      }
       if (seq === version) render(next);
     } catch (err) {
       if (seq !== version) return;
@@ -210,6 +222,11 @@ function showPhone(call) {
   }
   function render(c) {
     const pending = c.approval === "pending";
+    if (run && busy && current === run) {
+      setStatus(pending ? "waiting_approval" : "running");
+      run.answer.textContent = pending ? "번호와 내용을 확인해 주세요." :
+        c.finished ? "다음 작업을 확인하고 있어요…" : "통화가 끝날 때까지 기다리고 있어요…";
+    }
     phoneActive = !c.finished;
     if (phoneActive) sessionStorage.setItem(savedCall, c.id);
     else sessionStorage.removeItem(savedCall);
@@ -224,10 +241,12 @@ function showPhone(call) {
     if (c.end_reason === "MAX_DURATION") state.textContent += " · 시간 제한";
     if (c.end_reason === "CUSTOMER_TERMINATED") state.textContent += " · 직접 종료";
     note.textContent = c.error || (c.result ? outcomes[c.result.outcome] + " · " + c.result.summary :
-      pending ? "승인하면 위 내용이 KAT와 Gemini에 전달되고 실제 전화가 걸립니다. 요금이 발생할 수 있습니다." :
+      pending ? "승인하면 위 내용이 KAT와 Gemini에 전달되고 실제 전화가 걸립니다. 요금이 발생할 수 있습니다." +
+        (run ? " 통화 결과는 Bedrock에 전달되어 다음 작업에 사용됩니다." : "") :
       c.status === "COMPLETED" ? "통화가 끝났습니다. 업무 결과는 확인되지 않았습니다." :
       c.finished ? "자동으로 다시 걸지 않습니다." : "통화 상태를 확인하고 있습니다.");
     if (!c.reporting && pending) note.textContent += " 현재 통화 상태만 수신합니다.";
+    if (run && !pending && !c.finished) note.textContent += " 실행을 중지해도 발신된 전화는 별도로 끊어야 합니다.";
     if (pending) timer = setTimeout(() => update(), Math.max(1000, Date.parse(c.expires_at) - Date.now() + 500));
     else if (!c.finished) timer = setTimeout(() => update(), 2500);
   }
@@ -235,6 +254,11 @@ function showPhone(call) {
   decline.onclick = () => update("/decision", {approve:false});
   end.onclick = () => update("/end");
   retry.onclick = () => update();
+  if (run) run.refreshPhone = next => {
+    version++;
+    clearTimeout(timer);
+    render(next);
+  };
   render(call);
   autoScroll();
 }
@@ -296,6 +320,7 @@ $("#phone").onclick = () => {
 
 function finish(run, result) {
   if (current !== run || !busy) return;
+  if (result.run_id) sessionStorage.removeItem(savedPhoneRun);
   run.stream?.close();
   run.result = result;
   run.preview?.remove();
@@ -304,7 +329,7 @@ function finish(run, result) {
   run.answer.classList.add(result.status);
   setStatus(result.status);
   summarize(result.summary);
-  if (result.phone_call) showPhone(result.phone_call);
+  if (result.phone_call) showPhone(result.phone_call, run);
   if (result.lookups?.length) {
     $("#lookups").hidden = false;
     $("#lookups pre").textContent = JSON.stringify(result.lookups, null, 2);
@@ -320,6 +345,23 @@ function subscribe(run) {
   const stream = new EventSource(base + run.path + "/events");
   run.stream = stream;
   stream.onmessage = event => record(run, JSON.parse(event.data));
+  stream.addEventListener("phone_approval", event => {
+    if (current !== run || !busy || run.refreshPhone) return;
+    const {run_id} = JSON.parse(event.data);
+    sessionStorage.setItem(savedPhoneRun, run_id);
+    const load = async () => {
+      if (current !== run || !busy || run.refreshPhone) return;
+      try {
+        const {phone_call} = await api(run.path);
+        if (current === run && busy && !run.refreshPhone && phone_call) showPhone(phone_call, run);
+      } catch {
+        if (current !== run || !busy || run.refreshPhone) return;
+        showHint("전화 승인안을 다시 불러오고 있습니다.");
+        setTimeout(load, 2500);
+      }
+    };
+    load();
+  });
   stream.addEventListener("result", event => finish(run, JSON.parse(event.data)));
   stream.onopen = () => showHint();
   stream.onerror = async () => {
@@ -328,7 +370,8 @@ function subscribe(run) {
     showHint("연결이 끊겼습니다. 실행 상태를 확인 중입니다.");
     try {
       const state = await api(run.path);
-      if (state.status !== "running") return finish(run, state);
+      if (!["running", "waiting_approval"].includes(state.status)) return finish(run, state);
+      if (current === run && busy && state.phone_call) showPhone(state.phone_call, run);
     } catch {
       // 일시적인 네트워크 단절은 자동 재접속으로 복구한다.
     }
@@ -347,19 +390,14 @@ function bedrockHint() {
     : ".env에서 BEDROCK_PROJECT_ID와 모델 설정을 확인하고 서버를 다시 시작하세요.";
 }
 
-async function start(message) {
-  if (!message || busy || phoneActive) return;
-  if (mode.value === "bedrock" && !config?.bedrock_model) {
-    showHint(bedrockHint());
-    return;
-  }
+function beginRun(message) {
   busy = true;
   clearTrace();
   setStatus("running");
   showHint();
   $("#welcome").hidden = true;
   $("#idle").hidden = true;
-  append($("#history"), "div", message, "question");
+  if (message) append($("#history"), "div", message, "question");
   const answer = append($("#history"), "div", "실행 중…", "answer");
   const run = {answer, mode:mode.value, rows:new Map(), events:[], retries:0};
   current = run;
@@ -367,6 +405,16 @@ async function start(message) {
   input.style.height = "";
   updateControls();
   autoScroll();
+  return run;
+}
+
+async function start(message) {
+  if (!message || busy || phoneActive) return;
+  if (mode.value === "bedrock" && !config?.bedrock_model) {
+    showHint(bedrockHint());
+    return;
+  }
+  const run = beginRun(message);
   try {
     const data = await api("/runs", {
       method:"POST", headers:{"Content-Type":"application/json"},
@@ -570,7 +618,23 @@ document.addEventListener("keydown", event => {
 try {
   config = await api("/config");
   $("#phone").hidden = !config.phone_enabled;
-  if (config.phone_enabled && sessionStorage.getItem(savedCall)) {
+  const previousRun = sessionStorage.getItem(savedPhoneRun);
+  if (config.phone_enabled && previousRun) {
+    // 같은 탭을 새로고침한 경우 기존 실행만 구독한다. 메시지와 전화번호는 저장하지 않는다.
+    try {
+      const state = await api("/runs/" + encodeURIComponent(previousRun));
+      if (!busy && !phoneActive && state.phone_call) {
+        mode.value = state.mode;
+        const run = beginRun();
+        run.path = "/runs/" + state.run_id;
+        showPhone(state.phone_call, run);
+        subscribe(run);
+      }
+    } catch {
+      sessionStorage.removeItem(savedPhoneRun);
+    }
+  }
+  if (!busy && config.phone_enabled && sessionStorage.getItem(savedCall)) {
     try { showPhone(await api("/phone-calls/" + sessionStorage.getItem(savedCall))); }
     catch { sessionStorage.removeItem(savedCall); showHint("이전 전화 상태는 KAT 콘솔에서 확인하세요."); }
   }
