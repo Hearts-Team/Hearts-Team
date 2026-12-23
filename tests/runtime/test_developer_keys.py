@@ -278,3 +278,46 @@ def test_session_timeout_does_not_revoke_key(client, monkeypatch):
     now += 1
     assert client.get("/config").status_code == 401
     assert client.get("/api/config", headers=header).status_code == 200
+
+
+def test_public_schema_only_describes_developer_routes(client, proxy):
+    response = client.get("/_hearts/openapi.json")
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert proxy["X-Hearts-Proxy-Key"] not in response.text
+    assert (
+        client.get("/_hearts/openapi.json", headers={"X-Hearts-Proxy-Key": "bad"}).status_code
+        == 403
+    )
+
+    doc = response.json()
+    public = doc["paths"]
+    assert set(public) == {p for p in client.app.openapi()["paths"] if p.startswith("/api/")}
+    assert doc["security"] == [{"HeartsKey": []}]
+    scheme = doc["components"]["securitySchemes"]["HeartsKey"]
+    assert (scheme["type"], scheme["in"], scheme["name"]) == ("apiKey", "header", "X-API-Key")
+    assert not any("key" in name.lower() for name in doc["components"]["schemas"])
+    assert client.get("/api/config").status_code == 401
+    post = public["/api/runs"]["post"]
+    assert post["requestBody"]["content"]["application/json"]["example"]["mode"] == "mock"
+    stream = public["/api/runs/{run_id}/events"]["get"]
+    assert "text/event-stream" in stream["responses"]["200"]["content"]
+    assert "202" in post["responses"] and "401" in post["responses"]
+
+
+def test_schema_follows_router_changes(monkeypatch, proxy, engine):
+    from fastapi import APIRouter
+
+    extra = APIRouter(prefix="/runs")
+
+    @extra.get("/added")
+    def added(limit: int) -> list[int]:
+        return [limit]
+
+    monkeypatch.setattr("app.playground.router", extra)
+    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as api:
+        paths = api.get("/_hearts/openapi.json").json()["paths"]
+        assert "/api/runs" not in paths
+        get = paths["/api/runs/added"]["get"]
+        assert get["parameters"][0]["name"] == "limit"
+        assert get["responses"]["200"]["content"]["application/json"]["schema"]["type"] == "array"

@@ -15,6 +15,52 @@ server {
     proxy_buffering off;
     proxy_read_timeout 180s;
 
+    # Hearts Swagger UI. Only published assets and the developer API schema.
+    location = /docs/ { return 302 /docs; }
+    location = /docs {
+        auth_basic off;
+        limit_except GET { deny all; }
+        alias /var/www/hearts-swagger/index.html;
+        default_type text/html;
+        charset utf-8;
+        add_header Cache-Control "no-store";
+        add_header X-Content-Type-Options nosniff;
+        add_header X-Frame-Options DENY;
+        add_header Referrer-Policy no-referrer;
+        add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+    }
+    location = /openapi.json {
+        auth_basic off;
+        limit_except GET { deny all; }
+        proxy_pass http://127.0.0.1:8000/_hearts/openapi.json;
+        proxy_pass_request_headers off;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_intercept_errors on;
+        error_page 401 403 404 502 503 504 = @hearts_legacy_schema;
+        add_header X-Content-Type-Options nosniff;
+    }
+    # Images predating the schema route use the original static document.
+    location @hearts_legacy_schema {
+        root /var/www/hearts-swagger;
+        default_type application/json;
+        add_header Cache-Control "no-store";
+        add_header X-Content-Type-Options nosniff;
+        add_header X-Hearts-Schema legacy;
+    }
+    location ~ "^/docs/(swagger-ui-bundle[.]js|swagger-ui[.]css|init[.]js|LICENSE|NOTICE|swagger-ui-bundle[.]js[.]LICENSE[.]txt)$" {
+        auth_basic off;
+        limit_except GET { deny all; }
+        alias /var/www/hearts-swagger/$1;
+        types { application/javascript js; text/css css; }
+        default_type text/plain;
+        add_header Cache-Control "no-cache";
+        add_header X-Content-Type-Options nosniff;
+    }
+
     location = /health {
         limit_except GET { deny all; }
         proxy_pass http://127.0.0.1:8000/health;
