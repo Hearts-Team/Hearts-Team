@@ -76,6 +76,10 @@ function clearTrace() {
   $("#lookups").open = false;
   $("#lookups pre").textContent = "";
   $("#usage").hidden = true;
+  $("#modelLabel").textContent = "모델 호출";
+  $("#bedrockUsage").hidden = true;
+  $("#bedrockUsage details").open = false;
+  $("#modelBreakdown").replaceChildren();
   $("#json").disabled = true;
   for (const cell of document.querySelectorAll("dd")) cell.textContent = "—";
   setStatus("idle");
@@ -87,18 +91,42 @@ function duration(ms) {
   return ms < 1000 ? Math.round(ms) + " ms" : (ms / 1000).toFixed(2) + " s";
 }
 
+function showBedrockUsage(usage) {
+  const usd = value => value == null ? "확인 불가" :
+    "$" + value.toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 9});
+  $("#modelLabel").textContent = "Bedrock 요청";
+  $("#models").textContent = usage.total_requests.toLocaleString();
+  $("#requestCounts").textContent =
+    `Agent ${usage.agent_calls}회 · 브라우저 ${usage.browser_calls}회 · 재시도 ${usage.retries}회`;
+  $("#estimatedCost").textContent = usd(usage.estimated_cost_usd);
+  const list = $("#modelBreakdown");
+  list.replaceChildren();
+  for (const model of usage.models) {
+    const row = append(list, "div", "");
+    append(row, "strong", model.model_id);
+    append(row, "span", usd(model.estimated_cost_usd));
+    const tokens = model.input_tokens == null || model.output_tokens == null
+      ? "토큰 확인 불가"
+      : `입력 ${model.input_tokens.toLocaleString()} · 출력 ${model.output_tokens.toLocaleString()} 토큰`;
+    append(row, "p", `${model.requests}회 · ${tokens}`);
+  }
+  $("#bedrockUsage").hidden = false;
+}
+
 function summarize(event) {
   if (!event) return;
   const count = (n, max) => max == null ? String(n) : n + " / " + max;
-  $("#models").textContent = count(event.model_calls, config?.max_model_calls);
+  if (event.bedrock) showBedrockUsage(event.bedrock);
+  else $("#models").textContent = count(event.model_calls, config?.max_model_calls);
   $("#tools").textContent = count(event.tool_calls, config?.max_tool_calls);
   $("#duration").textContent = duration(event.duration_ms);
-  const {input_tokens: inCount, output_tokens: outCount} = event;
+  const {input_tokens: inCount, output_tokens: outCount} = event.bedrock ?? event;
   $("#usage").hidden = false;
   if (inCount != null && outCount != null) {
     $("#tokens").textContent = (inCount + outCount).toLocaleString();
     $("#usage").textContent = "입력 " + inCount + " · 출력 " + outCount + " 토큰";
   } else {
+    $("#tokens").textContent = "—";
     $("#usage").textContent = current.mode === "mock"
       ? "Mock은 토큰을 사용하지 않습니다." : "토큰 사용량을 확인할 수 없습니다.";
   }

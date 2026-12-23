@@ -20,6 +20,7 @@ from app.contracts import Task, TaskResult, TaskStatus
 from app.contracts.interfaces import ToolSpec
 from app.core.bedrock_limiter import BedrockQueueTimeout, is_throttled
 from app.core.config import BROWSER_TIMEOUT, MAX_BROWSER_MODEL_CALLS, MAX_BROWSER_STEPS
+from app.core.usage import model_step
 from app.runtime.graph import AgentRuntime
 
 from .actions import SITE_NAMES, NextStep, explicit_filter, requested_search, step_tool
@@ -403,7 +404,7 @@ async def browse(model_factory, task: Task, target: str, report: Callable, direc
                             move = {"action": "follow", "index": i}
                             if label == failed_link[1] and move not in evidence.attempted:
                                 evidence.remember(move)
-                    with timings.measure("plan"):
+                    with timings.measure("plan"), model_step(browser=True):
                         action = await planner.choose(
                             page, evidence.pages, kind, tried=evidence.attempted
                         )

@@ -5,6 +5,7 @@ from langchain_aws import ChatBedrockConverse
 
 from .bedrock_limiter import shared_limiter
 from .config import BedrockConfig
+from .usage import track_request
 
 
 class _LimitedBedrock(ChatBedrockConverse):
@@ -12,13 +13,19 @@ class _LimitedBedrock(ChatBedrockConverse):
 
     async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
         async with shared_limiter().request(self.model_id) as wait:
-            return await wait(super()._agenerate(messages, stop, run_manager, **kwargs))
+            with track_request(self.region_name, self.model_id) as usage:
+                result = await wait(super()._agenerate(messages, stop, run_manager, **kwargs))
+                if result.generations:
+                    usage.observe(result.generations[0].message)
+                return result
 
     async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
         async with shared_limiter().request(self.model_id) as wait:
-            chunks = super()._astream(messages, stop, run_manager, **kwargs)
-            while (chunk := await wait(anext(chunks, None))) is not None:
-                yield chunk
+            with track_request(self.region_name, self.model_id) as usage:
+                chunks = super()._astream(messages, stop, run_manager, **kwargs)
+                while (chunk := await wait(anext(chunks, None))) is not None:
+                    usage.observe(chunk.message)
+                    yield chunk
 
 
 def create_bedrock_model(*, browser: bool = False) -> ChatBedrockConverse:

@@ -3,6 +3,8 @@ import base64
 import json
 import os
 import threading
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, Mock
 
 import boto3
@@ -196,6 +198,146 @@ def test_bedrock_region_and_model_overrides(aws_client, monkeypatch):
     monkeypatch.setenv("BEDROCK_BROWSER_MODEL_ID", "amazon.nova-micro-v1:0")
     assert create_bedrock_model(browser=True).model_id == "amazon.nova-micro-v1:0"
     assert create_bedrock_model().model_id == "amazon.nova-lite-v1:0"
+
+
+def test_usage_survives_approval_restore_without_recounting(aws_client, monkeypatch):
+    from uuid import uuid4
+
+    from app.contracts import ApprovalStatus, Scope
+    from app.runtime import checkpoint, runs
+
+    from .test_approval import Bank
+
+    bank = Bank()
+    monkeypatch.setattr(runs.Run, "_tools", lambda self: ([bank.spec()], []))
+    call = {"toolUse": {"toolUseId": "p1", "name": "pay", "input": {"amount": 3}}}
+    aws_client.return_value.converse.side_effect = [
+        response(call, "tool_use"),
+        response({"text": "ok"}, "end_turn"),
+    ]
+
+    async def scenario():
+        storage = checkpoint.memory_storage()
+        scope = Scope(user_id=uuid4(), assistant_id=uuid4())
+        run = runs.Run("test", "bedrock", scope, storage=storage)
+        await run.worker
+        assert run.waiting
+        await run.suspend()
+        restored = (await runs.restore_runs(storage, None))[run.id]
+        assert restored.decide(ApprovalStatus.APPROVED)
+        await restored.worker
+        assert len(bank.sent) == 1
+        usage = restored.view().summary.bedrock
+        assert usage.total_requests == usage.agent_calls == 2
+        assert (usage.input_tokens, usage.output_tokens) == (20, 10)
+        assert usage.estimated_cost_usd == 0.00005
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_runs_isolate_usage_and_unknown_prices(aws_client, monkeypatch):
+    from uuid import uuid4
+
+    from app.contracts import Scope
+    from app.runtime import runs
+
+    monkeypatch.setenv("BEDROCK_MODEL_ID", "amazon.nova-micro-v1:0")
+    aws_client.return_value.converse.side_effect = lambda **kw: response({"text": "ok"}, "end_turn")
+
+    async def scenario():
+        shared_limiter().interval = 0
+        scope = Scope(user_id=uuid4(), assistant_id=uuid4())
+        batch = [runs.Run("test", "bedrock", scope) for _ in range(2)]
+        await asyncio.gather(*(run.worker for run in batch))
+        for run in batch:
+            usage = run.view().summary.bedrock
+            assert usage.total_requests == usage.agent_calls == 1
+            assert (usage.input_tokens, usage.output_tokens) == (10, 5)
+            assert usage.estimated_cost_usd is usage.models[0].estimated_cost_usd is None
+
+    asyncio.run(scenario())
+
+
+def test_missing_usage_never_shows_partial_total_or_cost():
+    from app.core.usage import UsageTracker, active_usage, model_step, track_request
+
+    tracker = UsageTracker()
+    token = active_usage.set(tracker)
+    try:
+        with model_step(), track_request("ap-northeast-2", "global.amazon.ergo-1.0") as call:
+            call.observe(Mock(usage_metadata={"input_tokens": 10, "output_tokens": 5}))
+        with (
+            pytest.raises(ClientError),
+            model_step(browser=True),
+            track_request("ap-northeast-2", "global.amazon.ergo-1.0") as call,
+        ):
+            call.observe(Mock(usage_metadata=None))
+            raise ClientError({"Error": {"Code": "ThrottlingException"}}, "ConverseStream")
+    finally:
+        active_usage.reset(token)
+    usage = tracker.summary()
+    assert len(usage.models) == 1 and usage.models[0].requests == 2
+    assert usage.input_tokens is usage.output_tokens is usage.estimated_cost_usd is None
+
+
+def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(aws_client, monkeypatch):
+    from app.interaction.computer_use import transport
+
+    def tool(name, **args):
+        block = {"toolUse": {"toolUseId": name, "name": name, "input": args}}
+        return response(block, "tool_use")
+
+    async def worker(reader, writer):
+        await reader.readline()
+        page = dict(
+            title="test",
+            text="data",
+            url="https://example.com",
+            links=["a", "b"],
+            at_end=False,
+            jpeg="",
+        )
+        writer.write(json.dumps(page).encode() + b"\n")
+        await writer.drain()
+        await reader.read()
+        writer.close()
+
+    async def start():
+        return await asyncio.start_unix_server(worker, transport.SOCKET_DIR / "worker.sock")
+
+    client = aws_client.return_value
+    client.converse.side_effect = [
+        ClientError({"Error": {"Code": "ThrottlingException"}}, "Converse"),
+        tool("browser_use", target="https://example.com"),
+        ClientError({"ResponseMetadata": {"HTTPStatusCode": 429}}, "Converse"),
+        tool("NextStep", action="done"),
+        response({"text": "ok"}, "end_turn"),
+    ]
+    monkeypatch.setenv("HEARTS_BROWSER", "1")
+    with TemporaryDirectory(dir="/tmp") as tmp:
+        monkeypatch.setattr(transport, "SOCKET_DIR", Path(tmp))
+        with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1)) as web:
+            server = web.portal.call(start)
+            try:
+                run = web.post("/runs", json={"message": "https://example.com 확인"}).json()
+                path = "/runs/" + run["run_id"]
+                raw = web.get(path + "/events").text
+                result = web.get(path).json()
+            finally:
+                web.portal.call(server.close)
+    assert result["status"] == "completed"
+    summary = result["summary"]
+    assert (summary["model_calls"], summary["tool_calls"]) == (2, 1)
+    usage = summary["bedrock"]
+    assert json.loads(raw.split("event: result\ndata: ")[-1])["summary"]["bedrock"] == usage
+    assert (usage["agent_calls"], usage["browser_calls"], usage["retries"]) == (2, 1, 2)
+    assert usage["total_requests"] == client.converse.call_count == 5
+    assert (usage["input_tokens"], usage["output_tokens"]) == (30, 15)
+    assert usage["estimated_cost_usd"] == 0.00005213
+    assert [(m["model_id"], m["requests"], m["estimated_cost_usd"]) for m in usage["models"]] == [
+        ("global.amazon.ergo-1.0", 3, 0.00005),
+        ("apac.amazon.nova-lite-v1:0", 2, 0.00000213),
+    ]
 
 
 @pytest.mark.parametrize("form", [False, True])
@@ -423,6 +565,11 @@ def test_voice_uses_v4_only_for_streamed_final_sentences(
     assert result["summary"]["model_calls"] == 3
     assert result["summary"]["input_tokens"] == 32
     assert result["summary"]["output_tokens"] == 14
+    usage = result["summary"]["bedrock"]
+    assert usage["agent_calls"] == 3 and usage["browser_calls"] == 0
+    assert usage["retries"] == (2 if busy else 0)
+    assert usage["total_requests"] == 3 + usage["retries"]
+    assert (usage["input_tokens"], usage["output_tokens"]) == (32, 14)
     assert result["summary"]["tool_calls"] == 1
     assert len(result["lookups"]) == 1
     assert wait.await_count == (2 if busy else 0)

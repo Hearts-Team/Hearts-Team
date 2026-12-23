@@ -51,6 +51,7 @@ from app.core.config import (
     MAX_TOOL_CALLS,
     VOICE_ANSWER_MAX_TOKENS,
 )
+from app.core.usage import active_usage
 
 from .state import AgentState
 from .trace import EventHandler, RunTrace, trace_tool
@@ -226,6 +227,7 @@ class AgentRuntime:
         }
 
         trace = trace or RunTrace(task, on_event, run_id=run_id)
+        token = active_usage.set(trace.usage)
         try:
             final_state = initial_state
             if self.specs or answer_stream is None:
@@ -275,6 +277,8 @@ class AgentRuntime:
         except Exception:
             trace.finish(failure="업무 실행 중 내부 오류가 발생했습니다.")
             raise
+        finally:
+            active_usage.reset(token)
 
         trace.finish(failure=failure)
         return result
