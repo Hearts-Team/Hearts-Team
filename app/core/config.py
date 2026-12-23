@@ -27,7 +27,7 @@ class BedrockConfig:
     total_max_attempts: int = 1
 
     @classmethod
-    def from_env(cls) -> "BedrockConfig":
+    def from_env(cls, *, browser: bool = False) -> "BedrockConfig":
         """오프라인 실행에는 AWS 설정이 필요 없으므로 모델 생성 시점에만 읽는다."""
         project_id = os.getenv("BEDROCK_PROJECT_ID", "").strip()
         if not re.fullmatch(r"proj_[A-Za-z0-9_-]+", project_id):
@@ -35,8 +35,10 @@ class BedrockConfig:
                 "BEDROCK_PROJECT_ID에 proj_로 시작하는 프로젝트 ID를 설정하세요."
             )
 
-        model_id = os.getenv("BEDROCK_MODEL_ID", "global.amazon.ergo-1.0").strip()
+        key = "BEDROCK_BROWSER_MODEL_ID" if browser else "BEDROCK_MODEL_ID"
+        default = "apac.amazon.nova-lite-v1:0" if browser else "global.amazon.ergo-1.0"
+        model_id = os.getenv(key, default).strip()
         if not model_id:
-            raise BedrockConfigError("BEDROCK_MODEL_ID가 비어 있습니다.")
+            raise BedrockConfigError(f"{key}가 비어 있습니다.")
         region = os.getenv("AWS_REGION", "").strip() or "ap-northeast-2"
         return cls(project_id=project_id, region=region, model_id=model_id)

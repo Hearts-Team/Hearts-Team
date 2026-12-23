@@ -12,7 +12,7 @@ from app.contracts import AgentEvent, Scope, Task, TaskResult, TaskStatus
 from app.core.config import BedrockConfigError
 from app.integration.connectors.kat import CallSpec
 from app.interaction.computer_use import transport
-from app.interaction.computer_use.agent import WEB_RULES, browser_tool
+from app.interaction.computer_use.agent import WEB_RULES, browser_tool, build_browser_model
 from app.interaction.phone import CallView, PhoneService, proposal_tool
 from app.interaction.voice import VoiceCharacter, VoiceOutput
 
@@ -153,7 +153,9 @@ class Run:
             if self.mode == "bedrock" and transport.enabled():
                 self.task.constraints.append(WEB_RULES)
                 tools.append(
-                    browser_tool(model, self.task, self._browser_progress, transport.SOCKET_DIR)
+                    browser_tool(
+                        build_browser_model, self.task, self._browser_progress, transport.SOCKET_DIR
+                    )
                 )
             agent = AgentRuntime(model, read_tools=tools)
             result = await agent.run(

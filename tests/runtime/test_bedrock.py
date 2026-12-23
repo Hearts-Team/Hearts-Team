@@ -25,7 +25,13 @@ def aws_client(monkeypatch):
     client.meta.region_name = "ap-northeast-2"
     factory = Mock(return_value=client)
     monkeypatch.setattr(boto3.Session, "client", factory)
-    for name in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_REGION", "BEDROCK_MODEL_ID"):
+    for name in (
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+        "AWS_REGION",
+        "BEDROCK_MODEL_ID",
+        "BEDROCK_BROWSER_MODEL_ID",
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("BEDROCK_PROJECT_ID", "proj_test")
     return factory
@@ -65,6 +71,59 @@ def test_bedrock_region_and_model_overrides(aws_client, monkeypatch):
     model = create_bedrock_model()
     assert model.region_name == "us-east-1"
     assert model.model_id == "amazon.nova-lite-v1:0"
+    assert create_bedrock_model(browser=True).model_id == "apac.amazon.nova-lite-v1:0"
+    monkeypatch.setenv("BEDROCK_BROWSER_MODEL_ID", "amazon.nova-micro-v1:0")
+    assert create_bedrock_model(browser=True).model_id == "amazon.nova-micro-v1:0"
+    assert create_bedrock_model().model_id == "amazon.nova-lite-v1:0"
+
+
+def test_nova_planner_serializes_only_next_step(aws_client, monkeypatch):
+    from app.interaction.computer_use.agent import Planner
+    from app.runtime.runs import build_browser_model, build_model
+
+    monkeypatch.setenv("AWS_CONFIG_FILE", os.devnull)
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", os.devnull)
+    client = Session().create_client(
+        "bedrock-runtime", region_name="ap-northeast-2", config=Config(signature_version=UNSIGNED)
+    )
+    aws_client.return_value = client
+    requests = []
+
+    def capture(params, **kwargs):
+        requests.append(params)
+        step = {
+            "toolUseId": "call-1",
+            "name": "NextStep",
+            "input": {"action": "follow", "index": 0},
+        }
+        return AWSResponse(params["url"], 200, {}, None), response({"toolUse": step}, "tool_use")
+
+    client.meta.events.register("before-call.bedrock-runtime.Converse", capture)
+    planner = Planner(build_browser_model, "상품을 찾아줘")
+    page = dict(
+        url="https://example.com/?secret=redacted",
+        title="Shop",
+        text="상품",
+        links=["상품"],
+        revision=1,
+    )
+    assert asyncio.run(planner.choose(page, [], "open")) == {
+        "action": "follow",
+        "index": 0,
+        "revision": 1,
+    }
+    (request,) = requests
+    assert "apac.amazon.nova-lite-v1" in request["url"]
+    body = json.loads(request["body"])
+    assert "redacted" not in str(body)
+    assert body["projectIdentifier"] == "proj_test"
+    assert body["inferenceConfig"]["maxTokens"] == 1024
+    assert body["inferenceConfig"]["temperature"] == 0
+    assert body["toolConfig"]["toolChoice"] == {"tool": {"name": "NextStep"}}
+    (spec,) = body["toolConfig"]["tools"]
+    assert spec["toolSpec"]["name"] == "NextStep"
+    assert set(spec["toolSpec"]["inputSchema"]["json"]) == {"type", "required", "properties"}
+    assert build_model("bedrock").model_id == "global.amazon.ergo-1.0"
 
 
 @pytest.mark.parametrize("project_id", [None, "  ", "default", "hearts-dev", "proj_"])

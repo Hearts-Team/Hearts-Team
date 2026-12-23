@@ -1,0 +1,258 @@
+"""The model proposes actions. Chromium renders local, synthetic responses only."""
+
+import asyncio
+import json
+import os
+import tempfile
+from pathlib import Path
+
+import pytest
+from langchain_core.messages import AIMessage
+
+from app.interaction.computer_use import transport
+from app.runtime import runs
+
+from .test_preview import Script, task, tool
+
+pytestmark = pytest.mark.skipif(
+    not os.environ.get("HEARTS_CHROMIUM_TESTS"), reason="needs the optional Chromium install"
+)
+
+SHOP = "https://shop.example.invalid/"
+FORM = """
+<form action="/search" method="get">
+  <input aria-label="상품 검색" type="search" name="q">
+  <button>검색</button>
+  <select name="sort" aria-label="정렬">
+    <option>기본</option><option value="price">낮은 가격순</option>
+  </select>
+  <label><input type="checkbox" name="stock">재고 있음</label>
+</form>
+<div id="results">이전 가격 999원</div>
+<a href="/item">상품 상세</a>
+"""
+DYNAMIC = """
+<script>
+document.querySelector('form').onsubmit = event => {
+  event.preventDefault();
+  const f = event.target.elements;
+  const results = document.querySelector('#results');
+  results.setAttribute('aria-busy', 'true');
+  setTimeout(() => {
+    results.textContent = [f.q.value, f.sort.selectedOptions[0].label, f.stock.checked, '450원'].join(' / ');
+    results.removeAttribute('aria-busy');
+  }, 750);
+}
+</script>
+"""
+
+
+def test_run_uses_separate_planner_and_verifies_delayed_results(monkeypatch):
+    from playwright.async_api import BrowserContext
+
+    from app.interaction.computer_use import worker
+
+    outer = Script(tool("browser_use", target=SHOP), AIMessage(content="450원"))
+    inner = Script(
+        tool("NextStep", action="fill", index=0, value="연필"),
+        tool("NextStep", action="done"),
+    )
+    monkeypatch.setenv("HEARTS_BROWSER", "1")
+    monkeypatch.setattr(runs, "build_model", lambda _: outer)
+    monkeypatch.setattr(runs, "build_browser_model", lambda: inner)
+    original = BrowserContext.new_page
+
+    async def new_page(context):
+        async def fixture(route):
+            if route.request.url != SHOP:
+                return await route.abort()
+            await route.fulfill(content_type="text/html; charset=utf-8", body=FORM + DYNAMIC)
+
+        await context.route("**/*", fixture)
+        return await original(context)
+
+    monkeypatch.setattr(BrowserContext, "new_page", new_page)
+
+    async def scenario(directory):
+        monkeypatch.setattr(transport, "SOCKET_DIR", directory)
+        server = asyncio.create_task(worker.serve(directory))
+        try:
+            async with asyncio.timeout(15):
+                while not (directory / "worker.sock").exists():
+                    await asyncio.sleep(0.02)
+                run = runs.Run(
+                    SHOP + " 에서 연필 검색, 재고 있음, 낮은 가격순", "bedrock", task().scope
+                )
+                await run.worker
+            assert run.result.message == "450원"
+            result = json.loads(outer.calls[-1][-1].text)
+            assert result["status"] == "observed", result
+            assert "연필 / 낮은 가격순 / true / 450원" in result["pages"][-1]["text"]
+            assert "999원" not in str(result)
+            assert len(outer.calls) == 3 and not inner.replies
+            assert len(inner.calls) == 4  # bind + fill, bind + done. Matched options use no LLM.
+            assert run.frame == 5
+            page = json.loads(inner.calls[1][-1].text.split("조회 자료\n")[1].splitlines()[0])[
+                "page"
+            ]
+            assert [c["role"] for c in page["controls"]] == [
+                "searchbox",
+                "button",
+                "combobox",
+                "checkbox",
+            ]
+            assert page["links"] == [{"index": 0, "label": "상품 상세"}]
+            assert "jpeg" not in str(inner.calls)
+        finally:
+            server.cancel()
+            await asyncio.gather(server, return_exceptions=True)
+            await asyncio.sleep(0.3)
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as d:
+        asyncio.run(scenario(Path(d)))
+
+
+async def in_browser(check):
+    from playwright.async_api import async_playwright
+
+    from app.interaction.computer_use.worker import Browser
+
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch()
+        try:
+            page = await browser.new_page()
+            page.set_default_timeout(3000)
+
+            async def open_shop(html=FORM, status=200, public=True):
+                async def fixture(route):
+                    if route.request.url.startswith(SHOP + "search?"):
+                        return await route.fulfill(
+                            content_type="text/html", body='<div id="results">Pencil 450</div>'
+                        )
+                    if route.request.url != SHOP:
+                        return await route.abort()
+                    await route.fulfill(
+                        content_type="text/html; charset=utf-8", body=html, status=status
+                    )
+
+                await page.unroute_all()
+                await page.route("**/*", fixture)
+                session = Browser(page, public=public)
+                return session, await session.step({"action": "open", "url": SHOP})
+
+            await check(page, open_shop)
+        finally:
+            await browser.close()
+
+
+def test_fresh_identity_overlay_and_real_get():
+    async def scenario(page, open_shop):
+        browser, view = await open_shop()
+        fill = {"action": "fill", "index": 0, "value": "연필"}
+        click = {"action": "click", "index": 1}
+        await page.evaluate(
+            "document.querySelector('input').outerHTML = document.querySelector('input').outerHTML"
+        )
+        stale = await browser.step({**fill, "revision": view["revision"]})
+        assert stale["state"] == "stale" and not stale["text"]
+        assert not await page.locator("input[type=search]").input_value()
+        edited = await browser.step({**fill, "revision": stale["revision"]})
+        assert edited["state"] == "editing"
+        assert "연필" not in str(edited)
+        await page.evaluate("""document.body.insertAdjacentHTML("beforeend",
+          '<div id="overlay" style="position:fixed;inset:0;background:white"></div>')""")
+        covered = await browser.step({**click, "revision": edited["revision"]})
+        assert covered["state"] == "stale" and page.url == SHOP
+        await page.locator("#overlay").evaluate("el=>el.remove()")
+        old = await browser.step({**click, "revision": edited["revision"]})
+        assert old["state"] == "stale"
+        result = await browser.step({**click, "revision": old["revision"]})
+        assert result["state"] == "ready" and result["text"] == "Pencil 450"
+
+    asyncio.run(in_browser(scenario))
+
+
+def test_sensitive_unknown_and_ambiguous_forms_are_never_executable():
+    async def scenario(page, open_shop):
+        html = (
+            FORM.replace('name="q"', 'name="q" value="PRIVATE_TEXT"')
+            + """
+        <button disabled>목록 변경</button><input type="password" value="PRIVATE_PASS">
+        <textarea>PRIVATE_NOTE</textarea><button hidden>숨김</button>
+        <button>결제하기</button><button>검색</button>"""
+        )
+        browser, view = await open_shop(html)
+        assert "PRIVATE_" not in str(view) and "숨김" not in str(view)
+        assert "목록 변경" not in str(view["controls"])
+        view = await browser.step(
+            {"action": "fill", "index": 0, "value": "연필", "revision": view["revision"]}
+        )
+        assert all(c.get("action") != "click" for c in view["controls"])
+        with pytest.raises(ValueError):
+            await browser.step({"action": "click", "index": 4, "revision": view["revision"]})
+        for unsafe in (
+            FORM.replace("get", "post"),
+            FORM.replace("/search", "/delete"),
+            FORM.replace("/search", "https://other.example.invalid/search"),
+            FORM.replace("<button>", '<button formaction="/checkout">'),
+            FORM.replace("</form>", '<input type="hidden" name="confirm" value="1"></form>'),
+            FORM.replace(">검색<", ">결제하기<"),
+        ):
+            _, view = await open_shop(unsafe)
+            assert not any(c.get("action") for c in view["controls"])
+        _, view = await open_shop(public=False)
+        assert not any(c.get("action") for c in view["controls"])
+
+    asyncio.run(in_browser(scenario))
+
+
+def test_busy_empty_unchanged_results_and_blocked(monkeypatch):
+    from app.interaction.computer_use import waiting, worker
+
+    async def shortened(page, previous):
+        return await waiting.settle(page, previous, timeout=0.55)
+
+    monkeypatch.setattr(worker, "settle", shortened)
+
+    async def scenario(page, open_shop):
+        _, blocked = await open_shop(status=403)
+        assert blocked == {"error": "site_blocked"}
+        browser, view = await open_shop(
+            FORM + "<script>document.forms[0].onsubmit=()=>false</script>"
+        )
+        await browser.step(
+            {"action": "fill", "index": 0, "value": "연필", "revision": view["revision"]}
+        )
+        pending = await browser.step({"action": "click", "index": 1, "revision": 2})
+        assert pending["state"] == "loading" and not pending["text"]
+        await page.evaluate(
+            "document.querySelector('#results').textContent='검색 결과가 없습니다.'"
+        )
+        done = await browser.step({"action": "wait"})
+        assert done["state"] == "empty" and "999" not in done["text"]
+        _, busy = await open_shop(FORM.replace('id="results"', 'id="results" aria-busy="true"'))
+        assert busy["state"] == "loading" and not busy["text"]
+
+    asyncio.run(in_browser(scenario))
+
+
+def test_submit_handler_cannot_change_the_destination():
+    async def scenario(page, open_shop):
+        browser, view = await open_shop(
+            FORM.replace("<button>", """<button onclick="this.form.action='/delete'">""")
+        )
+        requests = []
+
+        async def record(route):
+            requests.append(route.request.url)
+            await route.abort()
+
+        await page.context.route("**/delete**", record)
+        filled = await browser.step(
+            {"action": "fill", "index": 0, "value": "연필", "revision": view["revision"]}
+        )
+        result = await browser.step({"action": "click", "index": 1, "revision": filled["revision"]})
+        assert result == {"error": "invalid_action"}
+        assert browser.denied and not requests
+
+    asyncio.run(in_browser(scenario))

@@ -6,13 +6,14 @@ from langchain_aws import ChatBedrockConverse
 from .config import BedrockConfig
 
 
-def create_bedrock_model() -> ChatBedrockConverse:
+def create_bedrock_model(*, browser: bool = False) -> ChatBedrockConverse:
     """로컬에서는 AWS_PROFILE을, 배포 환경에서는 실행 역할을 사용할 수 있다."""
-    settings = BedrockConfig.from_env()
+    settings = BedrockConfig.from_env(browser=browser)
     model = ChatBedrockConverse(
         model_id=settings.model_id,
         region_name=settings.region,
         max_tokens=settings.max_tokens,
+        **({"temperature": 0, "disable_streaming": True} if browser else {}),
         config=Config(
             connect_timeout=settings.connect_timeout,
             read_timeout=settings.read_timeout,
