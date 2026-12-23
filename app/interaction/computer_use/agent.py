@@ -17,6 +17,7 @@ from langchain_core.runnables import RunnableLambda
 from langchain_core.tools import tool
 
 from app.contracts import Task, TaskResult, TaskStatus
+from app.contracts.interfaces import ToolSpec
 from app.core.config import BROWSER_TIMEOUT, MAX_BROWSER_MODEL_CALLS, MAX_BROWSER_STEPS
 from app.runtime.graph import AgentRuntime
 
@@ -474,7 +475,12 @@ async def run(
         """
         return await browse(browser_factory, task, target, report, directory)
 
-    agent = AgentRuntime(preview, read_tools=[browser_use], max_tool_calls=1, max_model_calls=2)
+    agent = AgentRuntime(
+        preview,
+        tools=[ToolSpec(tool=browser_use, needs_approval=False)],
+        max_tool_calls=1,
+        max_model_calls=2,
+    )
     result = await agent.run(task.model_copy(update={"constraints": [*task.constraints, ROUTING]}))
     if result.status == TaskStatus.FAILED and "도구 실행에 실패" in result.message:
         return TaskResult(

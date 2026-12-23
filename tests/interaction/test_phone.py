@@ -3,6 +3,7 @@
 import asyncio
 import json
 import time
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
@@ -13,13 +14,13 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, ToolMessage
 
-from app.contracts import Scope
+from app.contracts import ApprovalStatus, Scope
 from app.integration.connectors.kat import CallSpec, KatClient, KatSettings, normalize
 from app.interaction import phone
 from app.interaction.computer_use import agent
 from app.interaction.phone import PhoneService
 from app.playground import install_playground
-from app.runtime import runs
+from app.runtime import checkpoint, runs
 
 
 class FakeKat:
@@ -217,7 +218,9 @@ def test_api_key_only_and_concurrent_approval(fake):
     async def check():
         service = PhoneService(KatClient(KatSettings("fake"), httpx.MockTransport(fake)))
         scope = Scope(user_id=uuid4(), assistant_id=uuid4())
-        draft = service.prepare(scope, CallSpec(phone_number="070-0000-0000", objective="안내"))
+        draft = await service.prepare(
+            scope, CallSpec(phone_number="070-0000-0000", objective="안내")
+        )
         call = service.owned(scope, draft.id)
         results = await asyncio.gather(
             service.decide(call, True), service.decide(call, True), return_exceptions=True
@@ -243,7 +246,7 @@ def start_phone_run(client, monkeypatch, *, browser=False, mixed=False):
     model.bind_tools.return_value = model
     calls = [
         {
-            "name": "prepare_phone_call",
+            "name": "make_phone_call",
             "args": {"phone_number": "02-000-0000", "objective": "영업시간 문의"},
             "id": "call1",
         }
@@ -262,20 +265,42 @@ def start_phone_run(client, monkeypatch, *, browser=False, mixed=False):
     path = "/runs/" + run["run_id"]
     waiting = wait_run(client, path, "waiting_approval")
     assert waiting["message"] is None and waiting["summary"] is None
-    assert waiting["phone_call"]["status"] == "PENDING"
+    approval = waiting["approval"]
+    assert approval["status"] == "pending"
+    assert approval["action"]["arguments"]["phone_number"] == "020000000"
     assert model.ainvoke.await_count == 1
-    return model, path, "/phone-calls/" + waiting["phone_call"]["id"]
+    return model, path, approval
+
+
+def decide_run(client, path, approval, approve):
+    body = {"approval_id": approval["approval_id"], "approve": approve}
+    return client.post(path + "/decision", json=body)
+
+
+def wait_call(client, approval):
+    path = "/phone-calls/" + approval["action"]["operation_id"]
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        response = client.get(path)
+        if response.status_code == 200 and response.json()["status"] != "CONSUMED":
+            return path
+        time.sleep(0.01)
+    pytest.fail("통화가 시작되지 않았습니다.")
 
 
 @pytest.mark.parametrize("mixed", [False, True])
 def test_phone_resumes_into_browser(client, monkeypatch, fake, mixed):
     browse = AsyncMock(return_value="공개 웹 결과")
     monkeypatch.setattr(agent, "browse", browse)
-    model, path, call = start_phone_run(client, monkeypatch, browser=True, mixed=mixed)
+    model, path, approval = start_phone_run(client, monkeypatch, browser=True, mixed=mixed)
     assert not fake.events
     browse.assert_not_awaited()
-    assert client.post(call + "/decision", json={"approve": True}).status_code == 200
-    assert client.post(call + "/decision", json={"approve": True}).status_code == 409
+    other = {"approval_id": str(uuid4())}
+    assert decide_run(client, path, other, True).status_code == 409
+    assert decide_run(client, path, approval, "true").status_code == 422
+    assert decide_run(client, path, approval, True).status_code == 200
+    assert decide_run(client, path, approval, True).status_code == 409
+    call = wait_call(client, approval)
     headers, report = sample_report(call)
     for _ in range(2):
         assert client.post("/kat/result", json=report, headers=headers).status_code == 200
@@ -285,55 +310,126 @@ def test_phone_resumes_into_browser(client, monkeypatch, fake, mixed):
     # 클라이언트가 전화 상태를 폴링하지 않아도 서버가 종료를 확인한다.
     fake.state = "COMPLETED"
     view = wait_run(client, path, "completed")
-    assert view["phone_call"]["result"] == report
+    assert client.get(call).json()["result"] == report
     assert view["message"] == "최종 답변"
     assert view["summary"]["tool_calls"] == 2
     assert view["summary"]["model_calls"] == 3
     assert len(fake.dials) == 1
     browse.assert_awaited_once()
-    messages = model.ainvoke.await_args_list[1].args[0]
-    response = next(m for m in messages if isinstance(m, ToolMessage) and m.tool_call_id == "call1")
-    assert json.loads(response.content) == {
-        "status": "COMPLETED",
-        "outcome": "ANSWERED",
-        "summary": "오후 6시까지",
+    assert phone_result(model) == {
+        "outcome": "succeeded",
+        "data": {"status": "COMPLETED", "outcome": "ANSWERED", "summary": "오후 6시까지"},
+        "error": None,
     }
     assert model.ainvoke.await_args.args[0][-1].text == "공개 웹 결과"
     stream = client.get(path + "/events").text
-    assert stream.count("event: phone_approval") == stream.count("event: result") == 1
-    assert stream.index("event: phone_approval") < stream.index("browser_use")
+    assert stream.count("event: approval") == stream.count("event: result") == 1
+    assert stream.index("event: approval") < stream.index("browser_use")
     assert "020000000" not in stream.split("event: result")[0]
 
 
-@pytest.mark.parametrize("action", ["reject", "cancel", "expire"])
-def test_waiting_phone_stops_without_dial(client, monkeypatch, fake, action):
-    model, path, call = start_phone_run(client, monkeypatch)
-    if action == "cancel":
-        client.post(path + "/cancel")
-    elif action == "expire":
-        pending = client.app.state.phone.calls[UUID(call.split("/")[-1])]
-        pending.approval = pending.approval.model_copy(update={"expires_at": datetime.now(UTC)})
-        client.get(call)
-    else:
-        client.post(call + "/decision", json={"approve": False})
-    wait_run(client, path, "cancelled")
-    assert client.post(call + "/decision", json={"approve": True}).status_code == 409
+def phone_result(model):
+    messages = model.ainvoke.await_args_list[1].args[0]
+    return json.loads(
+        next(m for m in messages if isinstance(m, ToolMessage) and m.tool_call_id == "call1").text
+    )
+
+
+def test_rejected_phone_returns_to_model_without_dial(client, monkeypatch, fake):
+    model, path, approval = start_phone_run(client, monkeypatch)
+    assert decide_run(client, path, approval, False).status_code == 200
+    assert wait_run(client, path, "completed")["message"] == "최종 답변"
+    assert phone_result(model)["data"] == {"approval": "rejected"}
+    assert not fake.events
+
+
+def test_cancelled_phone_never_dials(client, monkeypatch, fake):
+    model, path, approval = start_phone_run(client, monkeypatch)
+    assert client.post(path + "/cancel").json()["status"] == "cancelled"
+    assert decide_run(client, path, approval, True).status_code == 409
     assert not fake.events and model.ainvoke.await_count == 1
 
 
+def test_waiting_runs_do_not_use_capacity(client, monkeypatch, fake):
+    for _ in range(5):
+        start_phone_run(client, monkeypatch)
+    assert not fake.events
+
+
 @pytest.mark.parametrize(
-    ("state", "expected"), [("COMPLETED", "COMPLETED"), ("IN_PROGRESS", "TIMEOUT")]
+    ("state", "expected"),
+    [("COMPLETED", "unknown"), ("IN_PROGRESS", "unknown"), ("NO_ANSWER", "failed")],
 )
-def test_phone_no_report_is_unknown(client, monkeypatch, fake, state, expected):
+def test_phone_without_report_is_not_success(client, monkeypatch, fake, state, expected):
     monkeypatch.setattr(phone, "RESULT_GRACE_SECONDS", 0.01)
     monkeypatch.setattr(phone, "CALL_WAIT_SECONDS", 0.1)
-    model, path, call = start_phone_run(client, monkeypatch)
+    model, path, approval = start_phone_run(client, monkeypatch)
     fake.state = state
-    client.post(call + "/decision", json={"approve": True})
+    decide_run(client, path, approval, True)
     wait_run(client, path, "completed")
-    result = json.loads(model.ainvoke.await_args.args[0][-1].text)
-    assert result == {"status": expected, "outcome": "UNKNOWN", "summary": None}
+    result = phone_result(model)
+    assert result["outcome"] == expected and result["error"]
     assert len(fake.dials) == 1
+
+
+def test_restart_during_call_reports_result_without_redial(monkeypatch, fake):
+    """통화 중 서버가 재시작돼도 기존 통화의 결과를 받아 이어 간다."""
+    storage = checkpoint.memory_storage()
+
+    @asynccontextmanager
+    async def same():
+        yield storage
+
+    monkeypatch.setattr("app.runtime.router.open_storage", same)
+    monkeypatch.setenv("KAT_API_KEY", "fake")
+    monkeypatch.setenv("KAT_RESULT_URL", "https://example.org/kat/result")
+    monkeypatch.setenv("KAT_RESULT_SECRET", "z" * 40)
+
+    @contextmanager
+    def server():
+        app = FastAPI()
+        install_playground(app, shared=False)
+        app.state.phone.client.transport = httpx.MockTransport(fake)
+        with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1234)) as c:
+            yield c
+
+    with server() as client:
+        model, path, approval = start_phone_run(client, monkeypatch)
+        decide_run(client, path, approval, True)
+        call = wait_call(client, approval)
+    with server() as client:
+        assert client.get(path).json()["status"] == "running"
+        headers, report = sample_report(call)
+        assert client.post("/kat/result", json=report, headers=headers).status_code == 200
+        fake.state = "COMPLETED"
+        assert wait_run(client, path, "completed")["message"] == "최종 답변"
+    assert phone_result(model)["data"]["summary"] == "오후 6시까지"
+    assert len(fake.dials) == 1
+
+
+@pytest.mark.parametrize("agent_known", [False, True])
+def test_restart_before_receipt_never_redials(fake, agent_known):
+    """발신 응답을 저장하기 전에 죽으면 다시 걸지 않는다."""
+
+    async def check():
+        store = checkpoint.memory_storage().store
+        client = KatClient(KatSettings("fake"), httpx.MockTransport(fake))
+        before = PhoneService(client)
+        await before.restore(store)
+        scope = Scope(user_id=uuid4(), assistant_id=uuid4())
+        spec = CallSpec(phone_number="070-0000-0000", objective="안내")
+        call = before.owned(scope, (await before.prepare(scope, spec)).id)
+        call.decide(ApprovalStatus.CONSUMED)
+        call.agent = 3 if agent_known else None
+        await before._save(call)
+
+        after = PhoneService(client)
+        await after.restore(store)
+        result = await after.recover(call.approval.action)
+        assert result.outcome == ("unknown" if agent_known else "failed")
+        assert not fake.events
+
+    asyncio.run(check())
 
 
 def test_disabled_and_validation(monkeypatch):

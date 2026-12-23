@@ -43,6 +43,9 @@ docker compose up --wait -d db
 {
   python -m alembic upgrade head --sql
   cat <<'SQL'
+CREATE ROLE hearts_runtime NOLOGIN;
+CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
+CREATE TABLE runtime.store (value text);
 CREATE ROLE hearts_keys NOLOGIN;
 GRANT SELECT, INSERT, UPDATE (last_used_at, revoked_at) ON developer_keys TO hearts_keys;
 INSERT INTO developer_keys VALUES (gen_random_uuid(), 'demo', repeat('0',64), now(), now()+interval '1 day');

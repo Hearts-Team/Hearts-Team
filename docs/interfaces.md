@@ -15,6 +15,7 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | [result.py](../app/contracts/result.py) | ToolResult | operation_id, outcome, data, error | integration(외부 API), interaction(기기 조작) → runtime |
 | [result.py](../app/contracts/result.py) | TaskResult | task_id, status, message | runtime → interaction, proactivity |
 | [verification.py](../app/contracts/verification.py) | Verification | operation_id, verdict, checked_at, evidence, reason(선택) | integration → runtime |
+| [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), recover(선택) | interaction, integration → runtime |
 
 ## 같은 업무를 주고받는 예시
 
@@ -60,6 +61,47 @@ assert Task.model_validate_json(task.model_dump_json()) == task
 
 [핵심 예제와 검증 테스트](../tests/test_contracts.py)
 
+## 도구 추가
+
+runtime은 도구 이름을 보지 않고 `ToolSpec`만 보고 처리합니다. 새 도구를 추가할 때 [graph.py](../app/runtime/graph.py)는 고치지 않습니다.
+도구를 만들고 [runs.py](../app/runtime/runs.py)의 `Run._tools`에 등록합니다.
+
+```python
+from typing import Annotated
+
+from langchain_core.tools import InjectedToolArg, tool
+
+from app.contracts import Action, ToolResult
+from app.contracts.interfaces import ToolSpec
+
+
+@tool
+async def pay(amount: int, *, action: Annotated[Action, InjectedToolArg]) -> ToolResult:
+    """돈을 보냅니다."""
+    receipt = await bank.send(amount, idempotency_key=str(action.operation_id))
+    return ToolResult(
+        operation_id=action.operation_id, outcome="succeeded", data={"receipt": receipt}
+    )
+
+
+ToolSpec(tool=pay, needs_approval=True)
+```
+
+- `needs_approval`은 반드시 적습니다. 빠뜨리면 등록할 때 오류가 납니다. 조회처럼 외부에 영향이 없는 도구만 `False`로 등록합니다.
+- 승인이 필요한 도구는 `action` 인자를 받고 `ToolResult`를 반환합니다. `action`은 모델에 보이지 않으며 사용자가 승인한 값과 `operation_id`가 담깁니다. 예외가 나면 외부에 반영됐을 수 있으므로 `unknown`으로 처리합니다.
+- `prepare`는 승인안을 만들기 전에 인자를 검사하고 정리합니다. `ValueError`의 문구는 모델에 전달됩니다.
+- `recover`는 도구를 실행하던 중 서버가 재시작됐을 때 결과만 확인합니다. 외부 작업을 다시 실행하면 안 됩니다. 없으면 결과를 `unknown`으로 처리합니다.
+- 조회 도구는 지금처럼 문자열을 반환할 수 있습니다. 결과의 출처를 표현하는 공통 형식은 아직 정하지 않았습니다.
+
+승인이 필요한 도구는 다음 순서로 실행합니다.
+
+```text
+reason → propose(승인안 저장) → approve(interrupt로 중단) ··· 사용자의 결정 ··· → execute → reason
+```
+
+- 거절과 만료도 `failed` 결과로 모델에 돌려줍니다. 한 실행에서 같은 도구의 승인은 한 번만 요청합니다.
+- 같은 응답에서 함께 요청한 다른 도구는 실행하지 않습니다. 승인한 작업의 결과를 받은 모델이 다시 요청합니다.
+
 ## Agent 실행 이벤트
 
 `Event`는 외부 서비스의 변경을 전달합니다. `AgentEvent`는 한 번의 `AgentRuntime.run`이 진행되는 동안 호출자가 받는 읽기 전용 기록입니다.
@@ -95,18 +137,21 @@ result = await runtime.run(task, on_event=events.append)
 | 요청 | 동작 |
 | --- | --- |
 | `POST /runs` | `{"message":"화요일 일정 알려 줘","mode":"mock"}`를 보내면 202와 서버가 발급한 run_id, task_id를 반환합니다. |
-| `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. 발신 승인 대기 중에는 `status`가 `waiting_approval`이고 `phone_call`에 승인안이 있습니다. |
-| `GET /runs/{run_id}/events` | SSE로 AgentEvent, 발신 승인 요청, 요청한 음성 출력을 보내고 마지막에 `result`로 조회 응답을 보냅니다. |
+| `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. 승인 대기 중에는 `status`가 `waiting_approval`이고 `approval`에 승인안이 있습니다. |
+| `GET /runs/{run_id}/events` | SSE로 AgentEvent, 승인 요청, 요청한 음성 출력을 보내고 마지막에 `result`로 조회 응답을 보냅니다. |
+| `POST /runs/{run_id}/decision` | `{"approval_id":"…","approve":true}`로 승인하거나 `false`로 거절합니다. 이미 처리했거나 만료된 승인안은 409를 반환합니다. |
 | `POST /runs/{run_id}/cancel` | 실행을 중지합니다. 이미 종료된 요청은 기존 결과를 반환합니다. 이미 전송된 추론은 과금될 수 있습니다. |
 | `GET /config` | 모델 ID, 시스템 프롬프트, 등록된 도구, 호출 한도를 확인합니다. |
 
 - Playground와 실행 API의 기본 모델은 Bedrock입니다. `POST /runs`와 `POST /api/runs`에서 `mode`를 생략하면 서버의 AWS 설정으로 Bedrock을 호출하며 추론 요금이 발생할 수 있습니다. 설정이 없으면 실행이 실패합니다. 오프라인 테스트는 `"mode": "mock"`을 지정하세요.
 - 질문은 1~4,000자입니다. 요청마다 독립된 Task와 실행 ID를 만들며, 런타임에 같은 실행 ID를 전달합니다.
 - SSE의 `id`는 실행 안에서 1부터 증가합니다. 늦게 연결해도 처음부터 전달하고 재접속 시 `Last-Event-ID` 이후를 보냅니다. 연결을 닫아도 실행은 계속됩니다.
-- 서버 전체에서 동시에 최대 4개까지 실행하고 초과하면 429를 반환합니다. 50개를 넘으면 이미 끝난 가장 오래된 요청부터 제거합니다. 서버 재시작 시 기록이 사라집니다.
+- 서버 전체에서 동시에 최대 4개까지 실행하고 초과하면 429를 반환합니다. 50개를 넘으면 이미 끝난 가장 오래된 요청부터 제거합니다. 승인을 기다리는 실행은 4개에 포함하지 않습니다.
+- `RUNTIME_DATABASE_URL`을 설정하면 끝나지 않은 실행을 DB에 저장하고 서버 재시작 후 이어 갑니다. 설정하지 않으면 재시작 시 사라집니다. 끝난 실행의 결과는 저장하지 않으므로 재시작 후 조회하면 404입니다. [설정 방법](development.md#실행-상태-저장)
+- 재시작된 서버에 `Last-Event-ID`로 재접속하면 남아 있는 이벤트부터 이어 보냅니다. 갑자기 종료된 경우 마지막 저장 이후의 이벤트는 다시 만들어질 수 있습니다.
 - 실행을 접수한 뒤 Bedrock이 `ThrottlingException`으로 요청을 거절하면 서버가 같은 모델 단계만 최대 7회 재시도합니다. 실행 전체에서 재시도로 기다리는 시간은 최대 90초입니다. 클라이언트는 새 실행을 만들지 않고 기존 SSE를 계속 구독합니다.
 - 재시도 중에는 같은 `model_started`와 호출 번호를 유지합니다. 이미 실행한 도구를 반복하지 않으며, 최종 답변 스트림의 첫 조각을 받은 뒤에는 다시 시작하지 않습니다. 실행을 취소하면 대기도 중단됩니다.
-- `AgentEvent`에는 원문을 넣지 않습니다. 실행 소유자의 조회 응답과 최종 `result`에는 가상 일정 입출력(`lookups`)과 전화 승인안 및 통화 결과(`phone_call`)가 포함될 수 있습니다.
+- `AgentEvent`에는 원문을 넣지 않습니다. 실행 소유자의 조회 응답과 최종 `result`에는 가상 일정 입출력(`lookups`)과 승인안(`approval`)이 포함될 수 있습니다.
 
 ### 음성 출력
 
@@ -135,7 +180,7 @@ ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니�
 | `audio_error` | 합성 실패나 한도 초과로 해당 묶음부터 음성 전송을 중단합니다. 텍스트와 최종 결과는 계속 보냅니다. |
 
 - 키가 없거나 합성이 실패하면 `audio_error` 이후 텍스트 답변만 계속합니다. 다른 모델로 전환하지 않습니다. 합성 요청당 최대 3,000자, 한 실행에 최대 32회, PCM 4 MiB까지 지원합니다.
-- 재접속 시 마지막으로 처리한 SSE `id`를 보냅니다. `AgentEvent.sequence`는 실행 추적만 세므로 음성 출력이나 발신 승인 요청이 있으면 `id`와 달라질 수 있습니다. 재전송할 때 다시 합성하지 않습니다.
+- 재접속 시 마지막으로 처리한 SSE `id`를 보냅니다. `AgentEvent.sequence`는 실행 추적만 세므로 음성 출력이나 승인 요청이 있으면 `id`와 달라질 수 있습니다. 재전송할 때 다시 합성하지 않습니다.
 - 정상 종료 시 마지막 `result`에는 전체 답변이 들어 있습니다. 이미 재생한 문장을 다시 읽지 마세요. 실행을 취소하면 남은 합성도 중단합니다. 이미 보낸 Bedrock 및 ElevenLabs 요청에는 비용이 발생할 수 있습니다.
 - Bedrock이 `max_tokens`로 멈추면 완성된 문장까지 재생하고 `completed`로 마칩니다. 미완성 부분은 버리고 `result.message`에만 길이 제한 안내를 덧붙입니다. 완성된 문장이 없으면 `failed`로 마칩니다.
 
@@ -152,7 +197,8 @@ ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니�
 
 `GET /config`의 `phone_enabled`가 참이면 [전화 승인 및 상태 API](kat-calls.md)를 쓸 수 있습니다.
 
-1. Bedrock이 `prepare_phone_call`을 요청하면 실행은 `waiting_approval`이 됩니다. SSE의 `phone_approval` 이벤트에는 `run_id`와 `call_id`만 담깁니다.
-2. 같은 사용자로 `GET /phone-calls/{call_id}`에서 번호와 내용을 확인합니다. 사용자가 결정한 뒤 별도 요청으로 `POST /phone-calls/{call_id}/decision`에 `{"approve":true}` 또는 `{"approve":false}`를 보냅니다.
+1. Bedrock이 `make_phone_call`을 요청하면 실행은 `waiting_approval`이 됩니다. SSE의 `approval` 이벤트에는 `run_id`와 `approval_id`만 담깁니다.
+2. 같은 사용자로 `GET /runs/{run_id}`의 `approval.action.arguments`에서 번호와 내용을 확인합니다. 사용자가 결정한 뒤 `POST /runs/{run_id}/decision`에 `approval_id`와 `approve`를 보냅니다.
 3. 승인하면 `running`으로 돌아갑니다. 통화 종료 후 모델이 상태와 업무 결과를 받아 후속 도구 호출 여부를 판단합니다. 같은 실행의 SSE에서 마지막 `result`까지 기다리세요. 새 실행을 생성하거나 발신을 반복할 필요가 없습니다.
-4. 승인 거절, 5분 만료, 승인 대기 중 실행 중지는 발신 없이 `cancelled`로 끝납니다. 이미 발신한 통화는 실행 중지와 별도로 `POST /phone-calls/{call_id}/end`를 통해 종료를 요청합니다.
+4. 거절하거나 24시간이 지나면 발신하지 않고 모델이 그 사실을 받아 답변합니다. 승인 대기 중에 실행을 중지하면 `cancelled`로 끝납니다.
+5. 통화 상태는 `GET /phone-calls/{operation_id}`로 조회합니다. `operation_id`는 `approval.action`에 있으며 발신을 시작한 뒤부터 조회할 수 있습니다. 이미 발신한 통화는 실행 중지와 별도로 `POST /phone-calls/{operation_id}/end`를 통해 종료를 요청합니다.

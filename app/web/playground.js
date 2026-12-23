@@ -7,7 +7,7 @@ const send = $("#send");
 const hint = $("#hint");
 const defaultHint = hint.textContent;
 const statusText = {
-  waiting_approval: "발신 승인 대기",
+  waiting_approval: "승인 대기",
   idle: "대기 중", running: "실행 중", completed: "완료", failed: "실패", cancelled: "중지됨",
 };
 const taskText = {
@@ -35,7 +35,9 @@ async function api(path, options) {
   if (response.status === 204) return;
   const data = await response.json();
   if (!response.ok) {
-    throw new Error(typeof data.detail === "string" ? data.detail : "요청을 확인해 주세요.");
+    const error = new Error(typeof data.detail === "string" ? data.detail : "요청을 확인해 주세요.");
+    error.status = response.status;
+    throw error;
   }
   return data;
 }
@@ -154,7 +156,89 @@ function autoScroll() {
   $("#messages").scrollTop = $("#messages").scrollHeight;
 }
 
-// 모델은 승인안만 제안한다. 발신은 사용자가 이 카드에서 직접 승인할 때만 요청한다.
+// 승인이 필요한 도구는 모두 이 카드를 사용한다. 서버는 사용자가 승인한 값으로만 실행한다.
+const savedRun = "hearts-run" + base;
+const toolNames = {make_phone_call:"전화 걸기"};
+const argumentNames = {phone_number:"받는 번호", objective:"목적", conditions:"조건", restrictions:"제한"};
+const toolNotes = {
+  make_phone_call:"승인하면 위 내용이 KAT와 Gemini에 전달되고 실제 전화가 걸립니다. 요금이 발생할 수 있습니다. 최대 3분, 녹음하지 않습니다. 통화 결과는 Bedrock에 전달되어 다음 작업에 사용됩니다.",
+};
+
+function showApproval(run, approval) {
+  if (run.approvals.has(approval.approval_id)) return;
+  run.approvals.add(approval.approval_id);
+  const {tool_name, arguments: values, operation_id} = approval.action;
+  const card = document.createElement("article");
+  card.className = "phone-card";
+  run.answer.before(card);
+  const state = append(card, "strong", "승인 대기 · " + (toolNames[tool_name] || tool_name));
+  state.setAttribute("role", "status");
+  // DB에서 다시 읽으면 순서가 바뀔 수 있으므로 아는 항목은 정해진 순서로 표시한다.
+  for (const name of new Set([...Object.keys(argumentNames), ...Object.keys(values)])) {
+    const value = values[name];
+    if (value === "" || value == null) continue;
+    append(card, "p", (argumentNames[name] || name) + "  " + (typeof value === "string" ? value : JSON.stringify(value)));
+  }
+  const note = append(card, "small", "");
+  const buttons = append(card, "div", "", "phone-actions");
+  const approve = append(buttons, "button", "승인하고 실행", "outline dial");
+  const decline = append(buttons, "button", "거절", "outline");
+  const settle = (text, approved) => {
+    buttons.remove();
+    state.textContent = text;
+    note.textContent = "";
+    if (approved && tool_name === "make_phone_call") followCall(run, operation_id);
+  };
+  run.settleApproval = next => {
+    if (next.approval_id !== approval.approval_id || next.status === "pending" || !buttons.isConnected) return;
+    settle({approved:"승인함", rejected:"거절함", expired:"승인 시간 만료"}[next.status], next.status === "approved");
+  };
+  const decide = async approved => {
+    approve.disabled = decline.disabled = true;
+    try {
+      const next = await api(run.path + "/decision", {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({approval_id:approval.approval_id, approve:approved}),
+      });
+      run.settleApproval(next.approval);
+      if (current !== run || !busy) return;
+      setStatus("running");
+      run.answer.textContent = "다음 작업을 진행하고 있어요…";
+    } catch (err) {
+      note.textContent = err.message;
+      approve.disabled = decline.disabled = false;
+      // 다른 화면에서 이미 결정했을 수 있다.
+      if (err.status === 409) api(run.path).then(next => run.settleApproval(next.approval)).catch(() => {});
+    }
+  };
+  approve.onclick = () => decide(true);
+  decline.onclick = () => decide(false);
+  if (approval.status === "pending") {
+    note.textContent = (toolNotes[tool_name] ? toolNotes[tool_name] + " " : "") +
+      new Date(approval.expires_at).toLocaleString("ko-KR") + "까지 승인할 수 있습니다. 화면을 닫아도 유지됩니다.";
+    setStatus("waiting_approval");
+    run.answer.textContent = "내용을 확인하고 승인 여부를 알려 주세요.";
+  } else run.settleApproval(approval);
+  autoScroll();
+}
+
+// 승인한 전화는 발신을 시작한 뒤에 통화 기록이 생긴다. 끊기 버튼을 위해 통화 카드도 표시한다.
+async function followCall(run, id) {
+  for (let i = 0; i < 20 && !run.calls.has(id); i++) {
+    try {
+      const call = await api("/phone-calls/" + id);
+      if (current === run && !run.calls.has(id)) {
+        run.calls.add(id);
+        showPhone(call, run);
+      }
+      return;
+    } catch {
+      if (current !== run) return;
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+  }
+}
+
 const phoneStates = {
   PENDING:"발신 승인 대기", EXPIRED:"승인 시간 만료", REJECTED:"거절됨",
   CONSUMED:"발신 요청 중", ACCEPTED:"발신 접수", QUEUED:"발신 대기",
@@ -168,11 +252,9 @@ const outcomes = {
   DECLINED:"요청 거절", NEEDS_USER:"추가 확인 필요", UNKNOWN:"결과 미확인",
 };
 const savedCall = "hearts-call" + base;
-const savedPhoneRun = "hearts-phone-run" + base;
 let phoneActive = false;
 
 function showPhone(call, run = null) {
-  if (run?.refreshPhone) return run.refreshPhone(call);
   $("#welcome").hidden = true;
   const card = append($("#history"), "article", "", "phone-card");
   if (run) run.answer.before(card);
@@ -200,17 +282,9 @@ function showPhone(call, run = null) {
       state.textContent = suffix === "/end" ? "종료 요청 중" : body.approve ? "발신 요청 중" : "취소 중";
     }
     try {
-      // 실행 중에는 서버가 KAT를 조회하므로 같은 통화에 대한 중복 조회를 피한다.
-      let next;
-      if (suffix) {
-        next = await api(path + suffix, {
-          method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body),
-        });
-      } else if (run && current === run && busy) {
-        next = (await api(run.path)).phone_call;
-      } else {
-        next = await api(path);
-      }
+      const next = await api(path + suffix, suffix ? {
+        method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body),
+      } : undefined);
       if (seq === version) render(next);
     } catch (err) {
       if (seq !== version) return;
@@ -218,14 +292,14 @@ function showPhone(call, run = null) {
       note.textContent = err.message + " · 재발신 없이 상태만 확인합니다.";
       approve.hidden = decline.hidden = true;
       retry.disabled = end.disabled = retry.hidden = false;
+      // 서버가 재시작되는 동안의 실패는 조회만 다시 시도한다. 승인과 종료 요청은 반복하지 않는다.
+      if (!err.status || err.status >= 500) timer = setTimeout(() => update(), 2500);
     }
   }
   function render(c) {
     const pending = c.approval === "pending";
     if (run && busy && current === run) {
-      setStatus(pending ? "waiting_approval" : "running");
-      run.answer.textContent = pending ? "번호와 내용을 확인해 주세요." :
-        c.finished ? "다음 작업을 확인하고 있어요…" : "통화가 끝날 때까지 기다리고 있어요…";
+      run.answer.textContent = c.finished ? "다음 작업을 확인하고 있어요…" : "통화가 끝날 때까지 기다리고 있어요…";
     }
     phoneActive = !c.finished;
     if (phoneActive) sessionStorage.setItem(savedCall, c.id);
@@ -241,8 +315,7 @@ function showPhone(call, run = null) {
     if (c.end_reason === "MAX_DURATION") state.textContent += " · 시간 제한";
     if (c.end_reason === "CUSTOMER_TERMINATED") state.textContent += " · 직접 종료";
     note.textContent = c.error || (c.result ? outcomes[c.result.outcome] + " · " + c.result.summary :
-      pending ? "승인하면 위 내용이 KAT와 Gemini에 전달되고 실제 전화가 걸립니다. 요금이 발생할 수 있습니다." +
-        (run ? " 통화 결과는 Bedrock에 전달되어 다음 작업에 사용됩니다." : "") :
+      pending ? "승인하면 위 내용이 KAT와 Gemini에 전달되고 실제 전화가 걸립니다. 요금이 발생할 수 있습니다." :
       c.status === "COMPLETED" ? "통화가 끝났습니다. 업무 결과는 확인되지 않았습니다." :
       c.finished ? "자동으로 다시 걸지 않습니다." : "통화 상태를 확인하고 있습니다.");
     if (!c.reporting && pending) note.textContent += " 현재 통화 상태만 수신합니다.";
@@ -254,11 +327,6 @@ function showPhone(call, run = null) {
   decline.onclick = () => update("/decision", {approve:false});
   end.onclick = () => update("/end");
   retry.onclick = () => update();
-  if (run) run.refreshPhone = next => {
-    version++;
-    clearTimeout(timer);
-    render(next);
-  };
   render(call);
   autoScroll();
 }
@@ -320,7 +388,7 @@ $("#phone").onclick = () => {
 
 function finish(run, result) {
   if (current !== run || !busy) return;
-  if (result.run_id) sessionStorage.removeItem(savedPhoneRun);
+  if (result.run_id) localStorage.removeItem(savedRun);
   run.stream?.close();
   run.result = result;
   run.preview?.remove();
@@ -329,7 +397,11 @@ function finish(run, result) {
   run.answer.classList.add(result.status);
   setStatus(result.status);
   summarize(result.summary);
-  if (result.phone_call) showPhone(result.phone_call, run);
+  if (result.approval) {
+    showApproval(run, result.approval);
+    run.settleApproval(result.status === "cancelled" && result.approval.status === "pending"
+      ? {...result.approval, status:"rejected"} : result.approval);
+  }
   if (result.lookups?.length) {
     $("#lookups").hidden = false;
     $("#lookups pre").textContent = JSON.stringify(result.lookups, null, 2);
@@ -345,39 +417,49 @@ function subscribe(run) {
   const stream = new EventSource(base + run.path + "/events");
   run.stream = stream;
   stream.onmessage = event => record(run, JSON.parse(event.data));
-  stream.addEventListener("phone_approval", event => {
-    if (current !== run || !busy || run.refreshPhone) return;
+  stream.addEventListener("approval", event => {
     const {run_id} = JSON.parse(event.data);
-    sessionStorage.setItem(savedPhoneRun, run_id);
+    // 나중에 같은 브라우저로 돌아와 승인할 수 있게 실행 ID만 저장한다.
+    localStorage.setItem(savedRun, run_id);
     const load = async () => {
-      if (current !== run || !busy || run.refreshPhone) return;
+      if (current !== run || !busy || run.stream !== stream) return;
       try {
-        const {phone_call} = await api(run.path);
-        if (current === run && busy && !run.refreshPhone && phone_call) showPhone(phone_call, run);
+        const {approval} = await api(run.path);
+        if (current === run && busy && approval) showApproval(run, approval);
       } catch {
-        if (current !== run || !busy || run.refreshPhone) return;
-        showHint("전화 승인안을 다시 불러오고 있습니다.");
+        showHint("승인안을 다시 불러오고 있습니다.");
         setTimeout(load, 2500);
       }
     };
     load();
   });
   stream.addEventListener("result", event => finish(run, JSON.parse(event.data)));
-  stream.onopen = () => showHint();
+  stream.onopen = () => { run.retries = 0; showHint(); };
   stream.onerror = async () => {
-    if (current !== run || !busy) return;
-    // EventSource의 자동 재접속은 Last-Event-ID를 보낸다. POST는 반복하지 않는다.
+    if (current !== run || !busy || run.stream !== stream) return;
+    // 서버가 재시작되는 동안에는 연결이 거절된다. 이벤트를 처음부터 다시 받고 POST는 반복하지 않는다.
+    stream.close();
     showHint("연결이 끊겼습니다. 실행 상태를 확인 중입니다.");
     try {
       const state = await api(run.path);
+      if (current !== run || !busy) return;
       if (!["running", "waiting_approval"].includes(state.status)) return finish(run, state);
-      if (current === run && busy && state.phone_call) showPhone(state.phone_call, run);
-    } catch {
-      // 일시적인 네트워크 단절은 자동 재접속으로 복구한다.
+    } catch (err) {
+      if (err.status === 404) {
+        localStorage.removeItem(savedRun);
+        return finish(run, {status:"failed", message:"서버에 실행 기록이 없습니다. 다시 요청해 주세요."});
+      }
     }
-    if (stream.readyState === EventSource.CLOSED || ++run.retries > 3) {
-      finish(run, {status:"failed", message:"연결이 끊겨 결과를 확인할 수 없습니다. 서버에서 실행이 계속될 수 있습니다."});
+    if (++run.retries > 20) {
+      return finish(run, {status:"failed", message:"연결이 끊겨 결과를 확인할 수 없습니다. 서버에서 실행이 계속될 수 있습니다."});
     }
+    setTimeout(() => {
+      if (current !== run || !busy) return;
+      run.events = [];
+      run.rows.clear();
+      $("#steps").replaceChildren();
+      subscribe(run);
+    }, 3000);
   };
 }
 
@@ -399,7 +481,9 @@ function beginRun(message) {
   $("#idle").hidden = true;
   if (message) append($("#history"), "div", message, "question");
   const answer = append($("#history"), "div", "실행 중…", "answer");
-  const run = {answer, mode:mode.value, rows:new Map(), events:[], retries:0};
+  const run = {
+    answer, mode:mode.value, rows:new Map(), events:[], retries:0, approvals:new Set(), calls:new Set(),
+  };
   current = run;
   input.value = "";
   input.style.height = "";
@@ -618,20 +702,20 @@ document.addEventListener("keydown", event => {
 try {
   config = await api("/config");
   $("#phone").hidden = !config.phone_enabled;
-  const previousRun = sessionStorage.getItem(savedPhoneRun);
-  if (config.phone_enabled && previousRun) {
-    // 같은 탭을 새로고침한 경우 기존 실행만 구독한다. 메시지와 전화번호는 저장하지 않는다.
+  const previousRun = localStorage.getItem(savedRun);
+  if (previousRun) {
+    // 승인을 요청했던 실행을 다시 구독한다. 메시지와 승인 내용은 브라우저에 저장하지 않는다.
     try {
       const state = await api("/runs/" + encodeURIComponent(previousRun));
-      if (!busy && !phoneActive && state.phone_call) {
+      if (!busy && !phoneActive) {
         mode.value = state.mode;
         const run = beginRun();
         run.path = "/runs/" + state.run_id;
-        showPhone(state.phone_call, run);
+        updateControls();
         subscribe(run);
       }
-    } catch {
-      sessionStorage.removeItem(savedPhoneRun);
+    } catch (err) {
+      if (err.status === 404) localStorage.removeItem(savedRun);
     }
   }
   if (!busy && config.phone_enabled && sessionStorage.getItem(savedCall)) {

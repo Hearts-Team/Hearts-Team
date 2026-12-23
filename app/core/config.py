@@ -3,6 +3,7 @@
 import os
 import re
 from dataclasses import dataclass
+from datetime import timedelta
 
 # 도구를 한 번씩 20회 요청해도 음성 모드의 READY 판단과 최종 답변을 마칠 수 있다.
 MAX_MODEL_CALLS = 22
@@ -14,6 +15,8 @@ BROWSER_TIMEOUT = 120
 # 같은 단계의 재시도 간격(초). 일시적인 요청 제한이 한 분을 넘어가도 다시 시도한다.
 BEDROCK_THROTTLE_DELAYS = (1, 2, 4, 8, 16, 16, 16)
 MAX_THROTTLE_WAIT = 90
+# 실행 상태를 저장하고 멈추므로 사용자가 나중에 돌아와 승인할 수 있다.
+APPROVAL_TTL = timedelta(hours=24)
 
 
 class BedrockConfigError(ValueError):

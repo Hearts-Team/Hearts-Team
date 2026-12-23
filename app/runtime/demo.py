@@ -14,6 +14,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 
 from app.contracts import Scope, Task, TaskSource, TaskStatus
+from app.contracts.interfaces import ToolSpec
 
 from .graph import AgentRuntime
 
@@ -51,7 +52,7 @@ async def main(question: str, *, bedrock: bool = False) -> int:
     else:
         model = DemoModel()
 
-    runtime = AgentRuntime(model, read_tools=[get_schedule])
+    runtime = AgentRuntime(model, tools=[ToolSpec(tool=get_schedule, needs_approval=False)])
     # LangChain이 원본 응답에서 usage를 꺼내므로 변환된 메시지의 사용량을 집계한다.
     with get_usage_metadata_callback() as usage:
         result = await runtime.run(task)

@@ -73,7 +73,7 @@ SSE는 헤더를 보낼 수 있는 클라이언트로 구독한다. 브라우저
 API 클라이언트는 Origin을 생략할 수 있으며, 전송한다면 서버와 같은 HTTPS Origin이어야 한다.
 `mode`를 생략하면 기본값인 `bedrock`으로 실행한다. 서버에 Bedrock 설정이 필요하며 추론 비용이 발생할 수 있다. AWS 호출 없이 테스트하려면 예시처럼 `"mode": "mock"`을 명시한다.
 
-SSE에서 `phone_approval`을 받으면 같은 키로 [발신 승인 절차](interfaces.md#선택-기능--kat-전화-대행)를 진행한다. 사용자가 번호와 내용을 확인한 뒤 별도 요청으로 `POST /api/phone-calls/{call_id}/decision`에 결정을 보낸다. 기존 SSE 연결에서 후속 도구 실행과 최종 답변을 받는다.
+SSE에서 `approval`을 받으면 같은 키로 [승인 절차](interfaces.md#선택-기능--kat-전화-대행)를 진행한다. 사용자가 내용을 확인한 뒤 `POST /api/runs/{run_id}/decision`에 `approval_id`와 `approve`를 보낸다. 기존 SSE 연결에서 후속 도구 실행과 최종 답변을 받는다.
 
 앱에서 음성 출력을 켜려면 `POST /api/runs`에 `{"message":"화요일 일정 알려줘","voice":true,"voice_character":"woman"}`을 보내고
 `GET /api/runs/{run_id}/events`를 구독한다. 음성 인식은 기기에서 처리한다.
@@ -83,7 +83,7 @@ Bedrock 모드에서는 [자막과 Eleven v4 음성](interfaces.md#음성-출력
 
 - 키 누락, 오류, 만료, 폐기는 401이다. 프록시 또는 Origin 검증 실패는 403이다.
 - 다른 개발자나 Playground에서 시작한 실행은 404다. 같은 개발자 식별자로 발급한 키는 API 기록을 공유한다.
-- 모든 실행은 기존 프로세스의 동시 실행 한도와 보관 정책을 공유한다. DB에는 실행 원문을 저장하지 않는다.
+- 모든 실행은 기존 프로세스의 동시 실행 한도와 보관 정책을 공유한다. [실행 상태 저장](development.md#실행-상태-저장)을 설정하면 끝나지 않은 실행의 대화와 도구 결과를 DB에 저장하고, 실행이 끝나면 지운다.
 - DB 오류는 503으로 응답한다. 상태 확인과 Basic 인증을 거친 관리자 화면의 실행 기능은 키 DB를 조회하지 않는다.
 
 ## 서버에 처음 적용할 때
