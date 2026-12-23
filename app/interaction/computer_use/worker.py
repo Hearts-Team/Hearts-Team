@@ -409,10 +409,22 @@ class Browser:
         if self.denied:
             return {"error": "invalid_action"}
         settled = monotonic()
-        if self.snapshot:
-            await self.snapshot.dispose()
+        previous = self.snapshot
         self.revision += 1
-        self.snapshot = await Observation.read(page, self.origin, quick=self.quick)
+        try:
+            self.snapshot = await Observation.read(page, self.origin, quick=self.quick)
+            if (
+                previous
+                and state == "editing"
+                and previous.view.get("form")
+                and kind in {"fill", "select", "check", "date"}
+            ):
+                self.snapshot.view["form_continues"] = await previous.continues_form(
+                    self.snapshot, action
+                )
+        finally:
+            if previous:
+                await previous.dispose()
         if self.snapshot.blocked:
             return {"error": "site_blocked"}
         if (
@@ -458,6 +470,15 @@ class Browser:
             view["links"] = []
         if state == "empty":
             view["text"] = "검색 결과가 없습니다."
+        if any(t.mode == "quick" and t.info.get("action") for t in self.snapshot.controls):
+            view["quick_search"] = True
+        for key, i in view.get("form", {}).items():
+            field = key.removeprefix("date:")
+            if field in self.dates:
+                ref = self.snapshot.controls[i]
+                view["controls"][i]["verified"] = await ref.handle.evaluate(
+                    "(s,[i,v])=>s.controls[i].node.value===v", [ref.position, self.dates[field]]
+                )
         for control in view["controls"]:
             if self.quick and control.get("action") != "enter":
                 control.pop("action", None)
