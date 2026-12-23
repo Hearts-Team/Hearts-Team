@@ -60,6 +60,20 @@ assert Task.model_validate_json(task.model_dump_json()) == task
 
 [핵심 예제와 검증 테스트](../tests/test_contracts.py)
 
+## 기억을 답변에 반영하기
+
+```python
+from app.memory.retrieval import build_context
+
+context = await build_context(task, records, model)
+result = await runtime.run(task, context=context)
+```
+
+- `context`는 선택입니다. 생략하거나 고른 기억이 없으면 기존과 똑같이 실행합니다.
+- `context.scope`가 `task.scope`와 다르면 모델을 호출하기 전에 `ValueError`가 발생합니다.
+- 모델에는 `memories`의 `text`, `source`, `about_user`만 전달합니다. `preferences`와 `recent_messages`는 아직 사용하지 않습니다.
+- 기억 저장소가 없어 실행 API와 Playground에는 아직 연결하지 않았습니다. [예제](../examples/memory.py)로 가상 기억의 유무에 따른 답변을 비교합니다.
+
 ## Agent 실행 이벤트
 
 `Event`는 외부 서비스의 변경을 전달합니다. `AgentEvent`는 한 번의 `AgentRuntime.run`이 진행되는 동안 호출자가 받는 읽기 전용 기록입니다.
