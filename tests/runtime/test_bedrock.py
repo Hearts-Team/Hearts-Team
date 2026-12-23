@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import os
+import threading
 from unittest.mock import AsyncMock, Mock
 
 import boto3
@@ -13,6 +14,7 @@ from botocore.exceptions import ClientError
 from botocore.session import Session
 from fastapi.testclient import TestClient
 
+from app.core.bedrock_limiter import BedrockLimiter, BedrockQueueTimeout, shared_limiter
 from app.core.llm import create_bedrock_model
 from app.playground import app
 from app.runtime import graph
@@ -64,6 +66,124 @@ def test_bedrock_defaults_only_need_project_id(aws_client):
     assert model.config.connect_timeout == 5
     assert model.config.read_timeout == 60
     assert model.config.retries["total_max_attempts"] == 1
+
+
+def test_chat_browser_and_open_stream_share_two_slots_even_after_cancellation(aws_client):
+    async def scenario():
+        limiter = shared_limiter()
+        limiter.interval = 0
+        limiter.timeout = 0.05
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        finish = threading.Event()
+
+        def converse(**kwargs):
+            loop.call_soon_threadsafe(started.set)
+            assert finish.wait(3)
+            return response({"text": "ok"}, "end_turn")
+
+        client = aws_client.return_value
+        client.converse.side_effect = converse
+        client.converse_stream.return_value = {
+            "stream": iter(
+                [
+                    {"messageStart": {"role": "assistant"}},
+                    {"messageStop": {"stopReason": "end_turn"}},
+                ]
+            )
+        }
+        stream = create_bedrock_model().astream("voice")
+        await anext(stream)
+        browser = asyncio.create_task(create_bedrock_model(browser=True).ainvoke("plan"))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            browser.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await browser
+            with pytest.raises(BedrockQueueTimeout):
+                await create_bedrock_model().ainvoke("chat")
+            client.converse.assert_called_once()
+        finally:
+            finish.set()
+        async for _ in stream:
+            pass
+        assert (await create_bedrock_model().ainvoke("chat")).text == "ok"
+
+    asyncio.run(scenario())
+
+
+def test_model_rate_is_independent_and_spreads_waiters():
+    async def scenario():
+        limiter = BedrockLimiter(interval=0.02)
+        order = []
+
+        async def record(model_id):
+            async with limiter.request(model_id):
+                order.append(model_id)
+                return asyncio.get_running_loop().time()
+
+        first, second, third, _ = await asyncio.gather(
+            record("a"), record("a"), record("a"), record("b")
+        )
+        assert order == ["a", "b", "a", "a"]
+        assert min(second - first, third - second) >= 0.019
+
+    asyncio.run(scenario())
+
+
+def test_429_retry_after_applies_to_other_clients_for_only_that_model(aws_client, monkeypatch):
+    # Retry-After의 대기가 기본 재시도 지연보다 길어도 새 모델 객체에서 공유한다.
+    monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_THROTTLE_DELAYS", (0,))
+    client = aws_client.return_value
+    client.converse.side_effect = [
+        ClientError(
+            {"ResponseMetadata": {"HTTPStatusCode": 429, "HTTPHeaders": {"retry-after": "5"}}},
+            "Converse",
+        ),
+        response({"text": "ok"}, "end_turn"),
+    ]
+
+    async def scenario():
+        limiter = shared_limiter()
+        limiter.interval = 0
+        limiter.timeout = 0.05
+        chat = create_bedrock_model()
+        async with limiter.request("other"):
+            with pytest.raises(ClientError):
+                await chat.ainvoke("chat")
+            with pytest.raises(BedrockQueueTimeout):
+                await anext(create_bedrock_model().astream("voice"))
+            client.converse_stream.assert_not_called()
+            assert (await create_bedrock_model(browser=True).ainvoke("plan")).text == "ok"
+
+    asyncio.run(scenario())
+
+
+def test_waiter_rechecks_cooldown_after_getting_a_slot():
+    async def rejected():
+        raise ClientError({"Error": {"Code": "ThrottlingException"}}, "ConverseStream")
+
+    async def scenario():
+        limiter = BedrockLimiter(interval=0, timeout=0.05)
+
+        async def queued():
+            async with limiter.request("a"):
+                pytest.fail("앞선 호출의 429 이후 대기 없이 시작함")
+
+        async with limiter.request("b"):
+            with pytest.raises(ClientError):
+                async with limiter.request("a") as wait:
+                    waiter = asyncio.create_task(queued())
+                    await asyncio.sleep(0)
+                    assert not waiter.done()
+                    await wait(rejected())
+            # 대기 중인 a가 429 대기 시간 동안 자리를 점유하지 않는다.
+            await asyncio.sleep(0)
+            async with limiter.request("c"):
+                with pytest.raises(BedrockQueueTimeout):
+                    await waiter
+
+    asyncio.run(scenario())
 
 
 def test_bedrock_region_and_model_overrides(aws_client, monkeypatch):

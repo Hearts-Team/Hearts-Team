@@ -3,13 +3,28 @@
 from botocore.config import Config
 from langchain_aws import ChatBedrockConverse
 
+from .bedrock_limiter import shared_limiter
 from .config import BedrockConfig
+
+
+class _LimitedBedrock(ChatBedrockConverse):
+    """도구 바인딩 후에도 채팅, 음성, 브라우저의 각 추론 시도에 같은 제한을 적용한다."""
+
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+        async with shared_limiter().request(self.model_id) as wait:
+            return await wait(super()._agenerate(messages, stop, run_manager, **kwargs))
+
+    async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+        async with shared_limiter().request(self.model_id) as wait:
+            chunks = super()._astream(messages, stop, run_manager, **kwargs)
+            while (chunk := await wait(anext(chunks, None))) is not None:
+                yield chunk
 
 
 def create_bedrock_model(*, browser: bool = False) -> ChatBedrockConverse:
     """로컬에서는 AWS_PROFILE을, 배포 환경에서는 실행 역할을 사용할 수 있다."""
     settings = BedrockConfig.from_env(browser=browser)
-    model = ChatBedrockConverse(
+    model = _LimitedBedrock(
         model_id=settings.model_id,
         region_name=settings.region,
         max_tokens=settings.max_tokens,
