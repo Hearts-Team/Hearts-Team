@@ -10,6 +10,8 @@ class Memory(Contract):
     text: NonBlank
     source: NonBlank
     expires_at: AwareDatetime | None = None
+    # 사용자 본인에 관한 내용으로 확인됐을 때만 True. 다른 사람 이야기, 일반 사실, 불명은 False다.
+    about_user: bool = False
 
 
 class Context(Contract):
