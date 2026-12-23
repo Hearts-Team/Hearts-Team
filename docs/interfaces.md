@@ -95,8 +95,8 @@ result = await runtime.run(task, on_event=events.append)
 | 요청 | 동작 |
 | --- | --- |
 | `POST /runs` | `{"message":"화요일 일정 알려 줘","mode":"mock"}`를 보내면 202와 서버가 발급한 run_id, task_id를 반환합니다. |
-| `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. |
-| `GET /runs/{run_id}/events` | SSE로 AgentEvent와 요청한 음성 출력을 보내고 마지막에 `result`로 조회 응답을 보냅니다. |
+| `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. 발신 승인 대기 중에는 `status`가 `waiting_approval`이고 `phone_call`에 승인안이 있습니다. |
+| `GET /runs/{run_id}/events` | SSE로 AgentEvent, 발신 승인 요청, 요청한 음성 출력을 보내고 마지막에 `result`로 조회 응답을 보냅니다. |
 | `POST /runs/{run_id}/cancel` | 실행을 중지합니다. 이미 종료된 요청은 기존 결과를 반환합니다. 이미 전송된 추론은 과금될 수 있습니다. |
 | `GET /config` | 모델 ID, 시스템 프롬프트, 등록된 도구, 호출 한도를 확인합니다. |
 
@@ -106,7 +106,7 @@ result = await runtime.run(task, on_event=events.append)
 - 서버 전체에서 동시에 최대 4개까지 실행하고 초과하면 429를 반환합니다. 50개를 넘으면 이미 끝난 가장 오래된 요청부터 제거합니다. 서버 재시작 시 기록이 사라집니다.
 - 실행을 접수한 뒤 Bedrock이 `ThrottlingException`으로 요청을 거절하면 서버가 같은 모델 단계만 최대 7회 재시도합니다. 실행 전체에서 재시도로 기다리는 시간은 최대 90초입니다. 클라이언트는 새 실행을 만들지 않고 기존 SSE를 계속 구독합니다.
 - 재시도 중에는 같은 `model_started`와 호출 번호를 유지합니다. 이미 실행한 도구를 반복하지 않으며, 최종 답변 스트림의 첫 조각을 받은 뒤에는 다시 시작하지 않습니다. 실행을 취소하면 대기도 중단됩니다.
-- `AgentEvent`에는 원문을 넣지 않습니다. 별도 결과에 포함하는 도구 입출력은 데모용 가상 일정으로 한정합니다.
+- `AgentEvent`에는 원문을 넣지 않습니다. 실행 소유자의 조회 응답과 최종 `result`에는 가상 일정 입출력(`lookups`)과 전화 승인안 및 통화 결과(`phone_call`)가 포함될 수 있습니다.
 
 ### 음성 출력
 
@@ -135,7 +135,7 @@ ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니�
 | `audio_error` | 합성 실패나 한도 초과로 해당 묶음부터 음성 전송을 중단합니다. 텍스트와 최종 결과는 계속 보냅니다. |
 
 - 키가 없거나 합성이 실패하면 `audio_error` 이후 텍스트 답변만 계속합니다. 다른 모델로 전환하지 않습니다. 합성 요청당 최대 3,000자, 한 실행에 최대 32회, PCM 4 MiB까지 지원합니다.
-- 재접속 시 마지막으로 처리한 SSE `id`를 보냅니다. `AgentEvent.sequence`는 실행 추적만 세므로 음성 모드에서는 `id`와 달라질 수 있습니다. 재전송할 때 다시 합성하지 않습니다.
+- 재접속 시 마지막으로 처리한 SSE `id`를 보냅니다. `AgentEvent.sequence`는 실행 추적만 세므로 음성 출력이나 발신 승인 요청이 있으면 `id`와 달라질 수 있습니다. 재전송할 때 다시 합성하지 않습니다.
 - 정상 종료 시 마지막 `result`에는 전체 답변이 들어 있습니다. 이미 재생한 문장을 다시 읽지 마세요. 실행을 취소하면 남은 합성도 중단합니다. 이미 보낸 Bedrock 및 ElevenLabs 요청에는 비용이 발생할 수 있습니다.
 - Bedrock이 `max_tokens`로 멈추면 완성된 문장까지 재생하고 `completed`로 마칩니다. 미완성 부분은 버리고 `result.message`에만 길이 제한 안내를 덧붙입니다. 완성된 문장이 없으면 `failed`로 마칩니다.
 
@@ -150,5 +150,9 @@ ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니�
 
 ## 선택 기능 · KAT 전화 대행
 
-`GET /config`의 `phone_enabled`가 참이면 [전화 승인 및 상태 API](kat-calls.md)를 쓸 수 있다.
-Bedrock이 전화 대행을 제안하면 `RunView.phone_call`에 승인안이 담긴다. 실행 완료는 제안 생성까지이며 실제 발신은 별도 승인 요청으로만 시작한다. 기존 `Action`과 `Approval`을 그대로 사용한다.
+`GET /config`의 `phone_enabled`가 참이면 [전화 승인 및 상태 API](kat-calls.md)를 쓸 수 있습니다.
+
+1. Bedrock이 `prepare_phone_call`을 요청하면 실행은 `waiting_approval`이 됩니다. SSE의 `phone_approval` 이벤트에는 `run_id`와 `call_id`만 담깁니다.
+2. 같은 사용자로 `GET /phone-calls/{call_id}`에서 번호와 내용을 확인합니다. 사용자가 결정한 뒤 별도 요청으로 `POST /phone-calls/{call_id}/decision`에 `{"approve":true}` 또는 `{"approve":false}`를 보냅니다.
+3. 승인하면 `running`으로 돌아갑니다. 통화 종료 후 모델이 상태와 업무 결과를 받아 후속 도구 호출 여부를 판단합니다. 같은 실행의 SSE에서 마지막 `result`까지 기다리세요. 새 실행을 생성하거나 발신을 반복할 필요가 없습니다.
+4. 승인 거절, 5분 만료, 승인 대기 중 실행 중지는 발신 없이 `cancelled`로 끝납니다. 이미 발신한 통화는 실행 중지와 별도로 `POST /phone-calls/{call_id}/end`를 통해 종료를 요청합니다.
