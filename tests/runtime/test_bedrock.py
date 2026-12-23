@@ -1,6 +1,5 @@
 import asyncio
 import base64
-import io
 import json
 import os
 from unittest.mock import Mock
@@ -148,8 +147,7 @@ def test_bedrock_truncated_reply_is_not_completed(aws_client, capsys):
     assert "미완성 답변" not in output
 
 
-def test_voice_uses_neural_polly_only_for_streamed_final_sentences(aws_client, monkeypatch):
-    # 두 SDK 모두 요청 직렬화까지 수행하고, HTTP 전송 직전에만 가로챈다.
+def test_voice_uses_v4_only_for_streamed_final_sentences(aws_client, monkeypatch, elevenlabs):
     monkeypatch.setenv("AWS_CONFIG_FILE", os.devnull)
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", os.devnull)
     monkeypatch.delenv("HEARTS_BROWSER", raising=False)
@@ -158,7 +156,7 @@ def test_voice_uses_neural_polly_only_for_streamed_final_sentences(aws_client, m
         name: session.create_client(
             name, region_name="ap-northeast-2", config=Config(signature_version=UNSIGNED)
         )
-        for name in ("bedrock", "bedrock-runtime", "polly")
+        for name in ("bedrock", "bedrock-runtime")
     }
     aws_client.side_effect = lambda service_name, **kw: clients[service_name]
     tool = {"toolUseId": "demo", "name": "get_schedule", "input": {"day": "화요일"}}
@@ -192,7 +190,7 @@ def test_voice_uses_neural_polly_only_for_streamed_final_sentences(aws_client, m
                 )
             }
         else:
-            reply = {"AudioStream": io.BytesIO(b"\x11\x22")}
+            pytest.fail(f"예상하지 않은 AWS 호출: {model.name}")
         return AWSResponse(params["url"], 200, {}, None), reply
 
     for client in clients.values():
@@ -214,22 +212,12 @@ def test_voice_uses_neural_polly_only_for_streamed_final_sentences(aws_client, m
         "Converse",
         "Converse",
         "ConverseStream",
-        "SynthesizeSpeech",
-        "SynthesizeSpeech",
     ]
     final = requests[2][1]
     assert "toolConfig" not in final and final["projectIdentifier"] == "proj_test"
     assert "오전 10시 팀 회의" in final["messages"][-1]["content"][0]["text"]
-    assert [body for _, body in requests[3:]] == [
-        dict(
-            Engine="neural",
-            VoiceId="Seoyeon",
-            LanguageCode="ko-KR",
-            TextType="text",
-            Text=text,
-            OutputFormat="pcm",
-            SampleRate="16000",
-        )
+    assert [json.loads(call.args[0].content) for call in elevenlabs.await_args_list] == [
+        {"text": text, "model_id": "eleven_v4"}
         for text in ("화요일 오전 10시입니다.", "팀 회의예요!")
     ]
     assert raw.count("event: audio\n") == raw.count(base64.b64encode(b"\x11\x22").decode()) == 2

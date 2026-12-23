@@ -14,7 +14,7 @@ from app.integration.connectors.kat import CallSpec
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_RULES, browser_tool
 from app.interaction.phone import CallView, PhoneService, proposal_tool
-from app.interaction.voice import VoiceOutput
+from app.interaction.voice import VoiceCharacter, VoiceOutput
 
 from .demo import DemoModel, schedule_tool
 from .graph import AgentRuntime
@@ -61,6 +61,7 @@ class Run:
         scope: Scope,
         *,
         voice: bool = False,
+        voice_character: VoiceCharacter = "woman",
         phone: PhoneService | None = None,
     ):
         self.id = uuid4()
@@ -76,7 +77,7 @@ class Run:
         self.mode = mode
         self.events: list[str] = []
         self.summary: AgentEvent | None = None
-        self.voice = voice
+        self.voice_character = voice_character if voice else None
         self.lookups: list[Lookup] = []
         self.result: TaskResult | None = None
         self.frame = 0
@@ -134,7 +135,11 @@ class Run:
 
     async def _execute(self) -> None:
         output = (
-            VoiceOutput(self._output, synthesize=self.mode == "bedrock") if self.voice else None
+            VoiceOutput(
+                self._output, synthesize=self.mode == "bedrock", character=self.voice_character
+            )
+            if self.voice_character is not None
+            else None
         )
         try:
             # SDK 인증 확인 중에도 다른 요청과 취소를 처리할 수 있게 한다.

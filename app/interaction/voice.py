@@ -1,4 +1,4 @@
-"""최종 답변만 문장 단위로 내보내고, 같은 순서로 신경망 음성을 합성한다."""
+"""최종 답변만 문장 단위로 내보내고, 선택한 캐릭터의 Eleven v4 음성을 합성한다."""
 
 import asyncio
 import base64
@@ -6,12 +6,16 @@ import logging
 import os
 import re
 from collections.abc import Callable
-from contextlib import closing
+from typing import Literal
 
-import boto3
-from botocore.config import Config
+import httpx
 
 logger = logging.getLogger(__name__)
+VoiceCharacter = Literal["woman", "man"]
+VOICE_IDS: dict[VoiceCharacter, str] = {
+    "woman": "uyVNoMrnUku1dZyVEXwD",
+    "man": "PDoCXqBQFGsvfO0hNkEs",
+}
 SAMPLE_RATE = 16_000
 CHUNK_BYTES = 3_200  # 16비트 모노 PCM 100ms
 # 늦은 구독자에게도 재생하는 개발 서버의 실행별 메모리와 요청 수를 제한한다.
@@ -20,44 +24,23 @@ MAX_SYNTHESIS_CALLS = 32
 BOUNDARY = re.compile(r"""[\r\n]+|[.!?。！？…]+["'”’」』)]*(?=\s|$|[가-힣])""")
 
 
-def _polly_client():
-    return boto3.Session().client(
-        "polly",
-        region_name=os.getenv("AWS_REGION", "").strip() or "ap-northeast-2",
-        config=Config(connect_timeout=3, read_timeout=10, retries={"total_max_attempts": 1}),
+def _speech_client() -> httpx.AsyncClient:
+    key = os.getenv("ELEVENLABS_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("ElevenLabs API 키가 설정되지 않았습니다.")
+    return httpx.AsyncClient(
+        base_url="https://api.elevenlabs.io/v1/text-to-speech/",
+        headers={"xi-api-key": key},
+        timeout=httpx.Timeout(20, connect=3),
+        trust_env=False,
     )
 
 
-def _speech_stream(client, text: str):
-    return client.synthesize_speech(
-        Engine="neural",
-        VoiceId="Seoyeon",
-        LanguageCode="ko-KR",
-        TextType="text",
-        Text=text,
-        OutputFormat="pcm",
-        SampleRate=str(SAMPLE_RATE),
-    )["AudioStream"]
-
-
-async def _open_resource(factory: Callable, *args):
-    # 코루틴이 취소돼도 동기 SDK 호출은 계속될 수 있다. 뒤늦게 열린 연결도 닫는다.
-    def close_late(future):
-        if not future.cancelled() and future.exception() is None:
-            future.result().close()
-
-    opening = asyncio.get_running_loop().run_in_executor(None, factory, *args)
-    try:
-        return await asyncio.shield(opening)
-    except asyncio.CancelledError:
-        opening.add_done_callback(close_late)
-        raise
-
-
 class VoiceOutput:
-    def __init__(self, emit: Callable, *, synthesize: bool):
+    def __init__(self, emit: Callable, *, synthesize: bool, character: VoiceCharacter = "woman"):
         self.emit = emit
         self.synthesize = synthesize
+        self.voice_id = VOICE_IDS[character]
         self.buffer = ""
         self.number = 0
         self.pending: asyncio.Queue[tuple[int, str] | None] = asyncio.Queue()
@@ -106,14 +89,23 @@ class VoiceOutput:
         number = 1
         remaining = MAX_AUDIO_BYTES
         try:
-            with closing(await _open_resource(_polly_client)) as client:
+            async with _speech_client() as client:
                 while item := await self.pending.get():
                     number, text = item
                     if number > MAX_SYNTHESIS_CALLS or len(text) > 3000:
                         raise ValueError("음성 합성 한도 초과")
                     before = remaining
-                    with closing(await _open_resource(_speech_stream, client, text)) as body:
-                        while data := await asyncio.to_thread(body.read, CHUNK_BYTES):
+                    async with client.stream(
+                        "POST",
+                        f"{self.voice_id}/stream",
+                        params={"output_format": f"pcm_{SAMPLE_RATE}"},
+                        json={"text": text, "model_id": "eleven_v4"},
+                    ) as response:
+                        response.raise_for_status()
+                        # 네트워크 청크는 16비트 샘플 중간에서도 끊길 수 있다.
+                        async for data in response.aiter_bytes(chunk_size=CHUNK_BYTES):
+                            if len(data) % 2:
+                                raise ValueError("잘못된 PCM 음성 응답")
                             remaining -= len(data)
                             if remaining < 0:
                                 raise ValueError("음성 크기 한도 초과")
@@ -128,6 +120,6 @@ class VoiceOutput:
                         raise ValueError("빈 음성 응답")
                     self.emit("audio_end", sentence_id=number)
         except Exception as exc:
-            # 음성이 중단돼도 텍스트 생성은 계속한다. AWS 오류 본문은 노출하지 않는다.
+            # 다른 모델로 재시도하지 않고 텍스트 생성만 계속한다. 오류 본문은 노출하지 않는다.
             logger.warning("음성 합성 중단 (%s)", type(exc).__name__)
             self.emit("audio_error", sentence_id=number)
