@@ -9,6 +9,8 @@ from pydantic import BaseModel
 
 from app.contracts import AgentEvent, Scope, Task, TaskResult, TaskStatus
 from app.core.config import BedrockConfigError
+from app.interaction.computer_use import transport
+from app.interaction.computer_use.agent import WEB_RULES, browser_tool
 
 from .demo import DemoModel, schedule_tool
 from .graph import AgentRuntime
@@ -30,6 +32,9 @@ class RunView(BaseModel):
     message: str | None
     lookups: list[Lookup]
     summary: AgentEvent | None
+    frame: int = 0
+    jpeg: str | None = None
+    browser_progress: str | None = None
 
 
 def build_model(mode: Mode):
@@ -56,14 +61,26 @@ class Run:
         self.events: list[AgentEvent] = []
         self.lookups: list[Lookup] = []
         self.result: TaskResult | None = None
+        self.frame = 0
+        self.jpeg: str | None = None
+        self.browser_progress: str | None = None
         self.changed = asyncio.Event()
         self.worker = asyncio.create_task(self._execute())
 
-    def view(self) -> RunView:
+    def _browser_progress(self, progress, jpeg, url):
+        self.browser_progress = progress
+        if jpeg:
+            self.frame += 1
+            self.jpeg = jpeg
+
+    def view(self, after: int | None = None) -> RunView:
         return RunView(
             run_id=self.id,
             task_id=self.task.task_id,
             mode=self.mode,
+            frame=self.frame,
+            jpeg=self.jpeg if after is not None and after < self.frame else None,
+            browser_progress=self.browser_progress,
             status=self.result.status if self.result else TaskStatus.RUNNING,
             message=self.result.message if self.result else None,
             lookups=self.lookups if self.result else [],
@@ -92,7 +109,13 @@ class Run:
         try:
             # SDK 인증 확인 중에도 다른 요청과 취소를 처리할 수 있게 한다.
             model = await asyncio.to_thread(build_model, self.mode)
-            agent = AgentRuntime(model, read_tools=[schedule_tool(self._lookup)])
+            tools = [schedule_tool(self._lookup)]
+            if self.mode == "bedrock" and transport.enabled():
+                self.task.constraints.append(WEB_RULES)
+                tools.append(
+                    browser_tool(model, self.task, self._browser_progress, transport.SOCKET_DIR)
+                )
+            agent = AgentRuntime(model, read_tools=tools)
             self.result = await agent.run(self.task, on_event=self._record, run_id=self.id)
             self.changed.set()
         except asyncio.CancelledError:
@@ -104,6 +127,9 @@ class Run:
             if self.mode == "bedrock" and not self.events:
                 error = "Bedrock을 시작할 수 없습니다. 서버의 AWS 인증 설정을 확인하세요."
             self._finish(TaskStatus.FAILED, error)
+
+        finally:
+            self.jpeg = None
 
     async def cancel(self) -> None:
         if not self.worker.done() and not self.worker.cancelling():

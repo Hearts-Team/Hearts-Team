@@ -11,12 +11,15 @@ from pathlib import Path
 from urllib.parse import quote_plus, urlsplit
 
 from playwright.async_api import BrowserContext, Page, Route, async_playwright
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeout
+
+from app.core.config import MAX_BROWSER_STEPS
 
 from .transport import SOCKET_DIR, https, tunnel
 
 VIEWPORT = {"width": 960, "height": 600}
-MAX_STEPS = 6
+
 
 # Only extract text and ordinary anchors. No instructions, selectors or JS from the model.
 OBSERVE = """() => {
@@ -120,7 +123,10 @@ class Browser:
                 titles.append(link["title"])
             if len(titles) == 32:
                 break
-        jpeg = await page.screenshot(type="jpeg", quality=58, timeout=5000)
+        # A failed capture should not discard a page we already read.
+        jpeg = b""
+        with suppress(PlaywrightError):
+            jpeg = await page.screenshot(type="jpeg", quality=58, timeout=5000)
         return {
             "url": page.url,
             "title": (await page.title())[:200],
@@ -166,7 +172,7 @@ async def operate(context: BrowserContext, reader, writer, line: bytes):
     context.on("page", lambda other: asyncio.create_task(other.close()))
     page.set_default_timeout(15_000)
     session = Browser(page)
-    for _ in range(MAX_STEPS):
+    for _ in range(MAX_BROWSER_STEPS):
         if not line:
             return
         step = asyncio.create_task(session.step(json.loads(line)))
@@ -190,10 +196,11 @@ async def operate(context: BrowserContext, reader, writer, line: bytes):
 
 async def handle(reader, writer, *, lock: asyncio.Lock, port: int, store=None):
     try:
-        async with asyncio.timeout(130), lock, async_playwright() as playwright:
+        async with asyncio.timeout(5):
             line = await reader.readline()
-            if not line:
-                return
+        if not line:
+            return
+        async with asyncio.timeout(130), lock, async_playwright() as playwright:
             first = json.loads(line)
             browser = await playwright.chromium.launch(
                 chromium_sandbox=sys.platform.startswith("linux"),

@@ -33,3 +33,5 @@ FastAPI 앱 한 개에서 다섯 모듈을 연결합니다. 진입점은 [app/ma
 interaction에서 사용자가 변경안을 승인하면 runtime은 integration을 통해 일정을 변경합니다.
 응답을 잃으면 runtime이 실행 기록을 확인하고 integration에 결과 검증을 요청합니다.
 integration은 캘린더를 다시 조회해 실제 면접 시간이 사용자가 승인한 시간과 일치하는지 확인합니다.
+
+공용 Bedrock 실행은 설정에 따라 `app/interaction/computer_use/agent.py`의 조회 도구를 일정 도구와 함께 등록합니다. 공용 워커는 네트워크가 없는 별도 컨테이너에서 새 Chromium 세션을 열고 Unix 소켓을 통해 API의 공개 HTTPS 프록시에 연결합니다. 개인 테스트 서버의 인증 키, 계정 프로필, 별도 API Gateway는 사용하지 않습니다.

@@ -19,6 +19,12 @@ class ToolInfo(BaseModel):
     description: str
 
 
+class BrowserConfig(BaseModel):
+    max_steps: int
+    max_model_calls: int
+    timeout: int
+
+
 class Config(BaseModel):
     shared: bool
     web_session: bool
@@ -26,6 +32,7 @@ class Config(BaseModel):
     bedrock_model: str | None
     system_prompt: str
     tools: list[ToolInfo]
+    browser: BrowserConfig | None
     max_model_calls: int
     max_tool_calls: int
 

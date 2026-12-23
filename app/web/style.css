@@ -173,3 +173,7 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#eef1f6; border-r
   header:has(#logout:not([hidden])) h1 { display:none }
   #logout { padding:0 9px }
 }
+
+#history figure { margin: 12px 0; }
+#history figcaption { font-size: 13px; margin-bottom: 6px; }
+#history figure img { max-width: 100%; max-height: 36vh; border-radius: 12px; }

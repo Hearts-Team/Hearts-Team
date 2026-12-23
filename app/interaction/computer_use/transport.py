@@ -91,3 +91,20 @@ async def tunnel(reader, writer, *, upstream: Path | None = None):
         if remote:
             remote.close()
         writer.close()
+
+
+def enabled() -> bool:
+    return os.getenv("HEARTS_BROWSER") == "1"
+
+
+async def start_egress(directory: Path):
+    slots = asyncio.Semaphore(48)
+
+    async def connect(reader, writer):
+        if slots.locked():
+            writer.close()
+            return
+        async with slots:
+            await tunnel(reader, writer)
+
+    return await asyncio.start_unix_server(connect, directory / "egress.sock", limit=8192)

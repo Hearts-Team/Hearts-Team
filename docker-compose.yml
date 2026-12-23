@@ -5,6 +5,8 @@ services:
     restart: ${RESTART_POLICY:-no}
     # EC2에서는 인스턴스 역할을 사용한다. 개발자 프로필이나 DB 관리자 비밀번호는 전달하지 않는다.
     environment:
+      HEARTS_BROWSER: "${HEARTS_BROWSER:-0}"
+      PREVIEW_SOCKET_DIR: /run/hearts-browser/ipc
       PLAYGROUND_MODE: "${PLAYGROUND_MODE:-off}"
       PLAYGROUND_HOST: "${PLAYGROUND_HOST:-}"
       PLAYGROUND_PROXY_KEY: "${PLAYGROUND_PROXY_KEY:-}"
@@ -13,6 +15,8 @@ services:
       BEDROCK_PROJECT_ID: "${BEDROCK_PROJECT_ID:-}"
       AWS_REGION: "${AWS_REGION:-ap-northeast-2}"
       BEDROCK_MODEL_ID: "${BEDROCK_MODEL_ID:-global.amazon.ergo-1.0}"
+    volumes:
+      - browser-ipc:/run/hearts-browser
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
     healthcheck:
@@ -20,6 +24,39 @@ services:
       interval: 3s
       timeout: 3s
       retries: 10
+
+  browser:
+    profiles: ["browser"]
+    image: ${API_IMAGE:-hearts-api:local}
+    restart: ${RESTART_POLICY:-no}
+    command: ["/service/.venv/bin/python", "-m", "app.interaction.computer_use.worker"]
+    init: true
+    user: "10001:10001"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./chromium-v1.json
+    environment:
+      HOME: /tmp
+      PREVIEW_SOCKET_DIR: /run/hearts-browser/ipc
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=96m,mode=1777
+    volumes:
+      - browser-ipc:/run/hearts-browser
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 0.65
+    pids_limit: 160
+    shm_size: 128m
+    logging:
+      options: {max-size: "1m", max-file: "2"}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('/run/hearts-browser/ipc/worker.sock')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 
   db:
     profiles: ["db"]
@@ -41,3 +78,4 @@ services:
 
 volumes:
   pgdata:
+  browser-ipc:
