@@ -9,6 +9,9 @@ MAX_TOOL_CALLS = 10
 MAX_BROWSER_STEPS = 10
 MAX_BROWSER_MODEL_CALLS = 7
 BROWSER_TIMEOUT = 120
+# 같은 단계의 재시도 간격(초). 일시적인 요청 제한이 한 분을 넘어가도 다시 시도한다.
+BEDROCK_THROTTLE_DELAYS = (1, 2, 4, 8, 16, 16, 16)
+MAX_THROTTLE_WAIT = 90
 
 
 class BedrockConfigError(ValueError):

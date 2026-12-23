@@ -1,16 +1,19 @@
 """조회용 Agent Loop. 모델이 도구를 요청하면 실행 결과를 받아 다시 판단한다."""
 
-import asyncio
 import json
 import logging
+import random
+from asyncio import CancelledError, sleep
 from collections.abc import Callable, Sequence
 from typing import Literal, Protocol
 from uuid import UUID
 
+from botocore.exceptions import ClientError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
+    BaseMessage,
     HumanMessage,
     SystemMessage,
     ToolCall,
@@ -23,12 +26,22 @@ from langgraph.prebuilt import ToolNode
 from langgraph.runtime import Runtime
 
 from app.contracts import Task, TaskResult, TaskStatus
-from app.core.config import MAX_MODEL_CALLS, MAX_TOOL_CALLS
+from app.core.config import MAX_MODEL_CALLS, MAX_THROTTLE_WAIT, MAX_TOOL_CALLS
 
 from .state import AgentState
 from .trace import EventHandler, RunTrace, trace_tool
 
 logger = logging.getLogger(__name__)
+BUSY_MESSAGE = "모델 요청이 많아 답변을 마치지 못했어요. 잠시 후 다시 시도해 주세요."
+
+
+def _throttled(exc: Exception) -> bool:
+    return (
+        isinstance(exc, ClientError)
+        and exc.operation_name in {"Converse", "ConverseStream"}
+        and exc.response.get("Error", {}).get("Code") == "ThrottlingException"
+    )
+
 
 SYSTEM_PROMPT = (
     "질문에 답하거나 등록된 조회 도구를 사용하세요. "
@@ -62,12 +75,14 @@ class AgentRuntime:
         read_tools: Sequence[BaseTool] = (),
         max_model_calls: int = MAX_MODEL_CALLS,
         max_tool_calls: int = MAX_TOOL_CALLS,
+        throttle_delays: tuple[float, ...] = (),
     ):
         if max_model_calls < 1 or max_tool_calls < 0:
             raise ValueError("모델 호출은 최소 1회, 도구 호출은 0회 이상이어야 합니다.")
 
         self.max_model_calls = max_model_calls
         self.max_tool_calls = max_tool_calls
+        self.throttle_delays = throttle_delays
 
         self.tool_names = {tool.name for tool in read_tools}
         if len(self.tool_names) != len(read_tools):
@@ -135,12 +150,16 @@ class AgentRuntime:
                 else:
                     try:
                         reply = await trace.invoke_model(
-                            self._stream_answer(final_state, answer_stream.feed)
+                            self._reply(
+                                trace, self._answer_messages(final_state), answer_stream.feed
+                            )
                         )
                         answer = reply.text
                     except Exception as exc:
                         logger.warning("최종 답변 생성 실패 (%s)", type(exc).__name__)
-                        failure = "최종 답변 생성이 중단되었습니다."
+                        failure = (
+                            BUSY_MESSAGE if _throttled(exc) else "최종 답변 생성이 중단되었습니다."
+                        )
                     else:
                         # 마지막 문장의 출력까지 끝나야 실행을 완료한다.
                         await answer_stream.finish()
@@ -149,7 +168,7 @@ class AgentRuntime:
                 status=TaskStatus.FAILED if failure else TaskStatus.COMPLETED,
                 message=failure or answer,
             )
-        except asyncio.CancelledError:
+        except CancelledError:
             trace.finish(cancelled=True)
             raise
         except Exception:
@@ -159,7 +178,8 @@ class AgentRuntime:
         trace.finish(failure=failure)
         return result
 
-    async def _stream_answer(self, state: AgentState, emit: Callable[[str], None]) -> AIMessage:
+    @staticmethod
+    def _answer_messages(state: AgentState) -> list[BaseMessage]:
         # 도구 없는 ConverseStream에는 toolUse/toolResult 블록을 넣을 수 없다.
         # 판단 중 생성한 문구는 빼고 원래 질문과 실제 조회 자료만 전달한다.
         messages = state["messages"]
@@ -176,17 +196,40 @@ class AgentRuntime:
         question = messages[1].text
         if observations:
             question += "\n\n조회 자료:\n" + json.dumps(observations, ensure_ascii=False)
+        return [SystemMessage(ANSWER_PROMPT), HumanMessage(question)]
+
+    async def _reply(
+        self,
+        trace: RunTrace,
+        messages: Sequence[BaseMessage],
+        emit: Callable[[str], None] | None = None,
+    ) -> AIMessage:
+        # 판단 또는 최종 답변 한 단계만 재시도한다. 도구나 이미 시작한 스트림은 반복하지 않는다.
         chunks = []
-        async for chunk in self.answer_model.astream(
-            [SystemMessage(ANSWER_PROMPT), HumanMessage(question)]
-        ):
-            if not isinstance(chunk, AIMessageChunk) or chunk.tool_call_chunks:
-                raise ValueError("잘못된 답변 스트림")
-            if chunk.response_metadata.get("stopReason") not in (None, "end_turn", "stop_sequence"):
-                raise ValueError("답변 중단")
-            chunks.append(chunk)
-            if chunk.text:
-                emit(chunk.text)
+        for attempt in range(len(self.throttle_delays) + 1):
+            try:
+                if emit is None:
+                    return await self.model.ainvoke(messages)
+                async for chunk in self.answer_model.astream(messages):
+                    if not isinstance(chunk, AIMessageChunk) or chunk.tool_call_chunks:
+                        raise ValueError("잘못된 답변 스트림")
+                    reason = chunk.response_metadata.get("stopReason")
+                    if reason not in (None, "end_turn", "stop_sequence"):
+                        raise ValueError("답변 중단")
+                    chunks.append(chunk)
+                    if chunk.text:
+                        emit(chunk.text)
+                break
+            except ClientError as exc:
+                if chunks or not _throttled(exc) or attempt == len(self.throttle_delays):
+                    raise
+                remaining = MAX_THROTTLE_WAIT - trace.throttle_wait
+                if remaining <= 0:
+                    raise
+                delay = min(remaining, self.throttle_delays[attempt] + random.random())
+                trace.throttle_wait += delay
+                logger.info("Bedrock %s 요청 제한, %.1f초 뒤 재시도", exc.operation_name, delay)
+                await sleep(delay)
         if not chunks:
             raise ValueError("빈 답변 스트림")
         reply = chunks[0] + chunks[1:]
@@ -202,11 +245,11 @@ class AgentRuntime:
                 return {"failure": "도구 실행에 실패해 작업을 중단했습니다."}
 
         try:
-            reply = await runtime.context.invoke_model(self.model.ainvoke(messages))
+            reply = await runtime.context.invoke_model(self._reply(runtime.context, messages))
         except Exception as exc:
             # 외부 모델 오류의 본문에 입력이나 인증 정보가 포함될 수 있다.
             logger.warning("모델 호출 실패 (%s)", type(exc).__name__)
-            return {"failure": "모델 호출에 실패했습니다."}
+            return {"failure": BUSY_MESSAGE if _throttled(exc) else "모델 호출에 실패했습니다."}
 
         if not isinstance(reply, AIMessage) or reply.invalid_tool_calls:
             return {"failure": "모델의 도구 호출 형식이 올바르지 않습니다."}

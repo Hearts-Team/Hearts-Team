@@ -30,6 +30,7 @@ class RunTrace:
         self.input_tokens = 0
         self.output_tokens = 0
         self.measured_calls = 0
+        self.throttle_wait = 0.0
         self.started = monotonic()
         self.emit(AgentEventType.TASK_STARTED)
 
