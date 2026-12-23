@@ -60,3 +60,38 @@ class FakeCalendar:
             outcome=ToolOutcome.SUCCEEDED,
             data=self.get(event_id),
         )
+
+
+class FakeMailbox:
+    """Gmail 메일함의 변경 이력 대역. 실제 메일과 계정을 쓰지 않는다.
+
+    Gmail처럼 이력 번호는 커지기만 하고 1씩 오르지 않는다. 메일을 읽어도 이력이 남는다.
+    """
+
+    def __init__(self, start_history_id: int = 1000):
+        self._history_id = start_history_id
+        self._records: list[dict[str, JsonValue]] = []
+
+    def _record(self, kind: str, body: dict[str, JsonValue]) -> None:
+        self._history_id += 7  # 일부러 건너뛴다. 다음 번호를 계산하는 코드를 잡아내기 위해서다.
+        self._records.append({"id": self._history_id, "type": kind} | body)
+
+    def deliver(self, message_id: str, subject: str, sender: str, internal_date: int) -> None:
+        """새 메일 도착. internal_date는 받은 시각(UTC 밀리초)이다."""
+        message = {
+            "id": message_id,
+            "subject": subject,
+            "from": sender,
+            "internal_date": str(internal_date),
+        }
+        self._record("message_added", {"message": message})
+
+    def mark_read(self, message_id: str) -> None:
+        """메일을 열어 '안 읽음' 라벨이 빠진 상황."""
+        self._record("labels_removed", {"message_id": message_id, "labels": ["UNREAD"]})
+
+    def latest_history_id(self) -> int:
+        return self._history_id
+
+    def history(self, start_history_id: int) -> list[dict[str, JsonValue]]:
+        return deepcopy([r for r in self._records if int(r["id"]) > start_history_id])
