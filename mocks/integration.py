@@ -1,1 +1,62 @@
 """외부 서비스 연동, 원본 재조회와 결과 검증에 사용할 테스트 대역."""
+
+from copy import deepcopy
+
+from pydantic import JsonValue
+
+from app.contracts import Action, ToolOutcome, ToolResult
+
+
+class FakeCalendar:
+    """메모리 안의 일정표. 실제 계정과 네트워크를 쓰지 않는다.
+
+    실제 캘린더처럼 같은 변경 요청을 두 번 받으면 두 번 적용한다.
+    중복 실행을 막는 책임은 호출하는 쪽에 있다.
+    """
+
+    def __init__(self, events: dict[str, dict[str, JsonValue]]):
+        self._events = {event_id: dict(fields) for event_id, fields in events.items()}
+        self._revisions = {event_id: 1 for event_id in events}
+        self.update_calls = 0
+        self.offline = False
+        self._lose_next: str | None = None
+
+    def revision(self, event_id: str) -> str:
+        return f"r{self._revisions[event_id]}"
+
+    def get(self, event_id: str) -> dict[str, JsonValue]:
+        """원본 일정을 읽는다. 없는 일정은 KeyError, 연결 끊김은 ConnectionError."""
+        if self.offline:
+            raise ConnectionError("캘린더에 연결할 수 없음")
+        return deepcopy(self._events[event_id]) | {"revision": self.revision(event_id)}
+
+    def lose_next_response(self, *, applied: bool) -> None:
+        """다음 변경 요청의 응답을 잃는다. applied면 변경은 실제로 적용된다."""
+        self._lose_next = "after" if applied else "before"
+
+    def edit(self, event_id: str, **changes: JsonValue) -> None:
+        """사용자가 다른 기기에서 일정을 직접 바꾼 상황을 재현한다."""
+        self._events[event_id] |= changes
+        self._revisions[event_id] += 1
+
+    def update(self, action: Action) -> ToolResult:
+        """action.arguments의 event_id 일정에 changes를 적용한다."""
+        self.update_calls += 1
+        lose, self._lose_next = self._lose_next, None
+        lost = ToolResult(
+            operation_id=action.operation_id, outcome=ToolOutcome.UNKNOWN, error="응답 유실"
+        )
+        if lose == "before":
+            return lost
+
+        event_id = str(action.arguments["event_id"])
+        changes = action.arguments["changes"]
+        assert isinstance(changes, dict)
+        self.edit(event_id, **changes)
+        if lose == "after":
+            return lost
+        return ToolResult(
+            operation_id=action.operation_id,
+            outcome=ToolOutcome.SUCCEEDED,
+            data=self.get(event_id),
+        )

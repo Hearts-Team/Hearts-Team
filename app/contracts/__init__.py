@@ -7,6 +7,7 @@ from .context import Context, Memory
 from .event import Event
 from .result import TaskResult, TaskStatus, ToolOutcome, ToolResult
 from .task import Scope, Task, TaskSource
+from .verification import Verdict, Verification
 
 __all__ = [
     "Action",
@@ -24,4 +25,6 @@ __all__ = [
     "TaskStatus",
     "ToolOutcome",
     "ToolResult",
+    "Verdict",
+    "Verification",
 ]
