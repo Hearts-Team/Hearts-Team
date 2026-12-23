@@ -23,7 +23,9 @@ if [[ -n ${3:-} ]]; then
   [[ $key =~ ^agent/[a-zA-Z0-9-]+[.]dump$ ]]
 else
   key="agent/$(date -u +%Y-%m-%dT%H%M%SZ)-${work##*.}.dump"
-  docker exec "$db" pg_dump -U agent -d agent -Fc --lock-wait-timeout=10s > "$work/local.dump"
+  # Restoring old run state could repeat an approved action. It also holds conversations.
+  docker exec "$db" pg_dump -U agent -d agent -Fc --lock-wait-timeout=10s --exclude-schema=runtime \
+    > "$work/local.dump"
   test -s "$work/local.dump"
   digest=$(openssl dgst -sha256 -binary "$work/local.dump" | openssl base64 -A)
   aws s3api put-object --bucket "$bucket" --key "$key" --body "$work/local.dump" \

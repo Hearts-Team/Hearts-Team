@@ -5,7 +5,7 @@ SSM State Manager로 [백업 스크립트](../deploy/postgres-backup.sh)를 실�
 생성·변경 직후에도 실행합니다. EC2가 꺼져 있거나 SSM이 연결되지 않으면 백업이 누락될 수 있습니다.
 정상 실행 간격은 하루이며, 마지막 성공 이후의 데이터는 복구할 수 없습니다.
 
-- `agent` DB 전체를 PostgreSQL 16의 `pg_dump -Fc`로 저장합니다. DB 계정 자체와 비밀번호, 서버의
+- `agent` DB에서 [실행 상태](development.md#실행-상태-저장)를 담은 `runtime` 스키마를 빼고 PostgreSQL 16의 `pg_dump -Fc`로 저장합니다. DB 계정 자체와 비밀번호, 서버의
   `.env`, Nginx 설정은 포함되지 않습니다. 파일에는 개인 키 해시가 있으므로 외부에 공유하지 않습니다.
 - 비공개 S3 버킷의 `agent/` 아래에 UTC 시각과 임의 접미사를 붙여 저장합니다.
   SSE-S3 암호화와 HTTPS를 사용합니다. EC2 역할에는 새 덤프 생성과 읽기만 허용합니다.
