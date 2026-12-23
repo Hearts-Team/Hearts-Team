@@ -153,6 +153,12 @@ ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니�
 `GET /config`의 `phone_enabled`가 참이면 [전화 승인 및 상태 API](kat-calls.md)를 쓸 수 있습니다.
 
 1. Bedrock이 `prepare_phone_call`을 요청하면 실행은 `waiting_approval`이 됩니다. SSE의 `phone_approval` 이벤트에는 `run_id`와 `call_id`만 담깁니다.
-2. 같은 사용자로 `GET /phone-calls/{call_id}`에서 번호와 내용을 확인합니다. 사용자가 결정한 뒤 별도 요청으로 `POST /phone-calls/{call_id}/decision`에 `{"approve":true}` 또는 `{"approve":false}`를 보냅니다.
-3. 승인하면 `running`으로 돌아갑니다. 통화 종료 후 모델이 상태와 업무 결과를 받아 후속 도구 호출 여부를 판단합니다. 같은 실행의 SSE에서 마지막 `result`까지 기다리세요. 새 실행을 생성하거나 발신을 반복할 필요가 없습니다.
+2. 같은 사용자로 `GET /phone-calls/{call_id}`에서 번호와 내용을 확인합니다. 목적, 조건, 제한은 화면에서만 수정합니다. **전화 걸기**를 누르면 같은 `POST /phone-calls/{call_id}/decision`에 아래처럼 전체 내용을 보냅니다. 취소할 때는 `{"approve":false}`만 보냅니다.
+
+   ```json
+   {"approve":true,"details":{"phone_number":"0200001234","objective":"세 명 예약 문의","conditions":"오후 8시","restrictions":"선결제 금지"}}
+   ```
+
+   번호는 초안의 수신 번호와 같아야 합니다. `details`를 보낼 때는 네 필드 모두 필수이며 조건과 제한은 빈 문자열로 지울 수 있습니다. 유효하지 않은 수정은 422로 거절하고 초안을 유지합니다. 기존 클라이언트가 `details` 없이 승인하면 원래 초안을 사용합니다.
+3. 승인하면 `running`으로 돌아갑니다. 통화 종료 후 모델이 확정한 `details`, 상태와 업무 결과를 받아 후속 도구 호출 여부를 판단합니다. 같은 실행의 SSE에서 마지막 `result`까지 기다리세요. 새 실행을 생성하거나 발신을 반복할 필요가 없습니다.
 4. 승인 거절, 5분 만료, 승인 대기 중 실행 중지는 발신 없이 `cancelled`로 끝납니다. 이미 발신한 통화는 실행 중지와 별도로 `POST /phone-calls/{call_id}/end`를 통해 종료를 요청합니다.

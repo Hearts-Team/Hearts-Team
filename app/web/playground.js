@@ -7,7 +7,7 @@ const send = $("#send");
 const hint = $("#hint");
 const defaultHint = hint.textContent;
 const statusText = {
-  waiting_approval: "발신 승인 대기",
+  waiting_approval: "전화 초안",
   idle: "대기 중", running: "실행 중", completed: "완료", failed: "실패", cancelled: "중지됨",
 };
 const taskText = {
@@ -156,7 +156,7 @@ function autoScroll() {
 
 // 모델은 승인안만 제안한다. 발신은 사용자가 이 카드에서 직접 승인할 때만 요청한다.
 const phoneStates = {
-  PENDING:"발신 승인 대기", EXPIRED:"승인 시간 만료", REJECTED:"거절됨",
+  PENDING:"전화 초안", EXPIRED:"초안 만료", REJECTED:"거절됨",
   CONSUMED:"발신 요청 중", ACCEPTED:"발신 접수", QUEUED:"발신 대기",
   DIALING:"전화 거는 중", RINGING:"연결 중", CONNECTED:"전화 연결됨",
   IN_PROGRESS:"통화 중", COMPLETED:"통화 종료", NO_ANSWER:"받지 않음",
@@ -182,12 +182,19 @@ function showPhone(call, run = null) {
   const number = call.destination.replace(/^(02|0[0-9]{2})([0-9]{3,4})([0-9]{4})$/, "$1-$2-$3");
   append(card, "b", number, "phone-destination");
   append(card, "small", "최대 3분 · 녹음 안 함");
-  for (const [name, value] of [["목적", call.details.objective], ["조건", call.details.conditions], ["제한", call.details.restrictions]]) {
-    if (value) append(card, "p", name + "  " + value);
+  const editor = append(card, "div", "", "phone-form");
+  const fields = {};
+  for (const [key, label, limit] of [["objective", "목적", 1000], ["conditions", "조건", 600], ["restrictions", "제한", 600]]) {
+    const field = append(append(editor, "label", label), "textarea", "");
+    field.rows = key === "objective" ? 2 : 1;
+    field.maxLength = limit;
+    field.value = call.details[key];
+    fields[key] = field;
   }
+  const confirmed = append(card, "div", "");
   const note = append(card, "small", "");
   const buttons = append(card, "div", "", "phone-actions");
-  const approve = append(buttons, "button", "승인하고 전화 걸기", "outline dial");
+  const approve = append(buttons, "button", "전화 걸기", "outline dial");
   const decline = append(buttons, "button", "취소", "outline");
   const end = append(buttons, "button", "전화 끊기", "outline");
   const retry = append(buttons, "button", "상태 다시 조회", "outline");
@@ -197,6 +204,7 @@ function showPhone(call, run = null) {
     clearTimeout(timer);
     if (suffix) {
       for (const b of buttons.children) b.disabled = true;
+      for (const field of Object.values(fields)) field.disabled = true;
       state.textContent = suffix === "/end" ? "종료 요청 중" : body.approve ? "발신 요청 중" : "취소 중";
     }
     try {
@@ -234,6 +242,16 @@ function showPhone(call, run = null) {
     showHint();
     for (const b of buttons.children) b.disabled = false;
     retry.hidden = true;
+    editor.hidden = !pending;
+    confirmed.hidden = pending;
+    if (pending) {
+      for (const field of Object.values(fields)) field.disabled = false;
+    } else {
+      confirmed.replaceChildren();
+      for (const [key, label] of [["objective", "목적"], ["conditions", "조건"], ["restrictions", "제한"]]) {
+        if (c.details[key]) append(confirmed, "p", label + "  " + c.details[key]);
+      }
+    }
     approve.hidden = decline.hidden = !pending;
     end.hidden = pending || c.finished || c.status === "CONSUMED";
     state.textContent = phoneStates[c.status] || c.status;
@@ -241,8 +259,8 @@ function showPhone(call, run = null) {
     if (c.end_reason === "MAX_DURATION") state.textContent += " · 시간 제한";
     if (c.end_reason === "CUSTOMER_TERMINATED") state.textContent += " · 직접 종료";
     note.textContent = c.error || (c.result ? outcomes[c.result.outcome] + " · " + c.result.summary :
-      pending ? "승인하면 위 내용이 KAT와 Gemini에 전달되고 실제 전화가 걸립니다. 요금이 발생할 수 있습니다." +
-        (run ? " 통화 결과는 Bedrock에 전달되어 다음 작업에 사용됩니다." : "") :
+      pending ? "전화 걸기를 누르면 위 내용이 KAT와 Gemini에 전달되고 실제 전화가 걸립니다. 요금이 발생할 수 있습니다." +
+        (run ? " 확정한 내용과 통화 결과는 Bedrock에 전달되어 다음 작업에 사용됩니다." : "") :
       c.status === "COMPLETED" ? "통화가 끝났습니다. 업무 결과는 확인되지 않았습니다." :
       c.finished ? "자동으로 다시 걸지 않습니다." : "통화 상태를 확인하고 있습니다.");
     if (!c.reporting && pending) note.textContent += " 현재 통화 상태만 수신합니다.";
@@ -250,7 +268,16 @@ function showPhone(call, run = null) {
     if (pending) timer = setTimeout(() => update(), Math.max(1000, Date.parse(c.expires_at) - Date.now() + 500));
     else if (!c.finished) timer = setTimeout(() => update(), 2500);
   }
-  approve.onclick = () => update("/decision", {approve:true});
+  approve.onclick = () => {
+    const details = {phone_number: call.destination};
+    for (const [key, field] of Object.entries(fields)) details[key] = field.value.trim();
+    if (!details.objective) {
+      note.textContent = "통화 목적을 입력해 주세요.";
+      fields.objective.focus();
+      return;
+    }
+    update("/decision", {approve:true, details});
+  };
   decline.onclick = () => update("/decision", {approve:false});
   end.onclick = () => update("/end");
   retry.onclick = () => update();
@@ -283,8 +310,8 @@ $("#phone").onclick = () => {
   const error = append(draft, "div", "", "keys-error");
   error.setAttribute("role", "alert");
   draft.oninput = () => { error.textContent = ""; };
-  append(draft, "small", "다음 화면에서 번호와 내용을 승인해야 전화가 걸립니다.");
-  const submit = append(draft, "button", "승인안 확인", "outline");
+  append(draft, "small", "다음 화면에서 초안을 수정한 뒤 전화 걸기를 누르면 발신합니다.");
+  const submit = append(draft, "button", "초안 만들기", "outline");
   number.focus();
   draft.onsubmit = async event => {
     event.preventDefault();
@@ -356,7 +383,7 @@ function subscribe(run) {
         if (current === run && busy && !run.refreshPhone && phone_call) showPhone(phone_call, run);
       } catch {
         if (current !== run || !busy || run.refreshPhone) return;
-        showHint("전화 승인안을 다시 불러오고 있습니다.");
+        showHint("전화 초안을 다시 불러오고 있습니다.");
         setTimeout(load, 2500);
       }
     };
@@ -385,7 +412,7 @@ function bedrockHint() {
   if (!config) return "서버 설정을 불러올 수 없습니다. 연결을 확인하고 새로고침하세요.";
   if (config.bedrock_model && config.browser) return "공개 웹 조회 가능 · 질문과 웹 자료가 AWS로 전송됩니다. 개인 정보와 비공개 링크는 입력하지 마세요. 모델 통계는 상위 호출만 집계합니다.";
   if (config.bedrock_model) return "질문과 가상 일정이 AWS로 전송되며 추론 요금이 발생합니다.";
-  if (config?.phone_enabled) return "전화 준비에서 번호와 내용을 입력하세요. 승인 후에만 발신합니다.";
+  if (config?.phone_enabled) return "전화 준비에서 번호와 내용을 입력하세요. 전화 걸기를 눌러야 발신합니다.";
   return config?.shared ? "공용 서버에 Bedrock 설정이 필요합니다. 서버 담당자에게 문의하세요."
     : ".env에서 BEDROCK_PROJECT_ID와 모델 설정을 확인하고 서버를 다시 시작하세요.";
 }

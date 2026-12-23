@@ -160,11 +160,18 @@ class PhoneService:
             raise HTTPException(404, "전화 요청이 없습니다.")
         return call
 
-    async def decide(self, call: Call, approved: bool) -> CallView:
+    async def decide(self, call: Call, approved: bool, details: CallSpec | None = None) -> CallView:
         async with call.lock:
             call.expire()
             if call.approval.status != ApprovalStatus.PENDING:
                 raise HTTPException(409, "이미 처리했거나 만료된 요청입니다.")
+            if details is not None:
+                action = call.approval.action
+                if not approved or details.phone_number != action.arguments["phone_number"]:
+                    raise HTTPException(422, "발신할 때만 같은 번호의 초안을 확정할 수 있습니다.")
+                # 대기 중인 Call과 operation_id는 유지하고 확정한 인자만 새로 저장한다.
+                final = action.model_copy(update={"arguments": details.model_dump()})
+                call.approval = call.approval.model_copy(update={"action": final})
             if not approved:
                 call.decide(ApprovalStatus.REJECTED)
                 return call.view(self.client)
@@ -237,6 +244,7 @@ class PhoneService:
             report = view.result if view.status == "COMPLETED" else None
             return json.dumps(
                 {
+                    "details": view.details.model_dump(),
                     "status": view.status,
                     "outcome": report.outcome if report else "UNKNOWN",
                     "summary": report.summary if report else None,
@@ -244,7 +252,15 @@ class PhoneService:
                 ensure_ascii=False,
             )
         except TimeoutError:
-            return '{"status":"TIMEOUT","outcome":"UNKNOWN","summary":null}'
+            return json.dumps(
+                {
+                    "status": "TIMEOUT",
+                    "outcome": "UNKNOWN",
+                    "summary": None,
+                    "details": call.approval.action.arguments,
+                },
+                ensure_ascii=False,
+            )
         finally:
             call.waiting = False
             if call.approval.status == ApprovalStatus.PENDING:
@@ -312,9 +328,16 @@ def proposal_tool(run):
     return prepare_phone_call
 
 
+class FinalDetails(CallSpec):
+    # 수정본은 전체를 보낸다. 선택 항목을 비우려면 빈 문자열을 명시한다.
+    conditions: str = Field(max_length=600)
+    restrictions: str = Field(max_length=600)
+
+
 class Decision(BaseModel):
     model_config = ConfigDict(extra="forbid")
     approve: bool = Field(strict=True)
+    details: FinalDetails | None = None
 
 
 @router.post("", status_code=201)
@@ -325,7 +348,9 @@ async def prepare_call(spec: CallSpec, request: Request) -> CallView:
 @router.post("/{call_id}/decision")
 async def decide_call(call_id: UUID, body: Decision, request: Request) -> CallView:
     service = request.app.state.phone
-    return await service.decide(service.owned(request.state.scope, call_id), body.approve)
+    return await service.decide(
+        service.owned(request.state.scope, call_id), body.approve, body.details
+    )
 
 
 @router.get("/{call_id}")

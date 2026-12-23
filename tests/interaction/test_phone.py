@@ -161,6 +161,26 @@ def test_no_bypass(client, fake):
     assert not fake.events
 
 
+def test_bad_edits_leave_draft_pending(client, fake):
+    path = prepare(client)
+    original = client.get(path).json()["details"]
+    for body in [
+        {"approve": False, "details": original},
+        {"approve": True, "details": {**original, "phone_number": "0200000000"}},
+        {"approve": True, "details": {**original, "objective": " "}},
+        {"approve": True, "details": {**original, "restrictions": "가" * 601}},
+        {"approve": True, "details": {**original, "extra": "invalid"}},
+        {
+            "approve": True,
+            "details": {"phone_number": original["phone_number"], "objective": "문의"},
+        },
+    ]:
+        assert client.post(path + "/decision", json=body).status_code == 422
+    draft = client.get(path).json()
+    assert draft["approval"] == "pending" and draft["details"] == original
+    assert not fake.events
+
+
 def sample_report(path):
     headers = {
         "Authorization": "Bearer " + "z" * 40,
@@ -274,8 +294,21 @@ def test_phone_resumes_into_browser(client, monkeypatch, fake, mixed):
     model, path, call = start_phone_run(client, monkeypatch, browser=True, mixed=mixed)
     assert not fake.events
     browse.assert_not_awaited()
-    assert client.post(call + "/decision", json={"approve": True}).status_code == 200
+    details = {
+        "phone_number": "020000000",
+        "objective": "세 명 예약 문의",
+        "conditions": "오후 8시",
+        "restrictions": "선결제 금지",
+    }
+    body = {"approve": True, "details": details}
+    decision = client.post(call + "/decision", json=body)
+    assert decision.status_code == 200
+    assert decision.json()["details"] == details
     assert client.post(call + "/decision", json={"approve": True}).status_code == 409
+    inputs = fake.dials[0]["inputs"]
+    assert inputs["operationId"] == call.split("/")[-1]
+    for key in ("objective", "conditions", "restrictions"):
+        assert inputs[key] == details[key]
     headers, report = sample_report(call)
     for _ in range(2):
         assert client.post("/kat/result", json=report, headers=headers).status_code == 200
@@ -297,6 +330,7 @@ def test_phone_resumes_into_browser(client, monkeypatch, fake, mixed):
         "status": "COMPLETED",
         "outcome": "ANSWERED",
         "summary": "오후 6시까지",
+        "details": details,
     }
     assert model.ainvoke.await_args.args[0][-1].text == "공개 웹 결과"
     stream = client.get(path + "/events").text
@@ -332,7 +366,12 @@ def test_phone_no_report_is_unknown(client, monkeypatch, fake, state, expected):
     client.post(call + "/decision", json={"approve": True})
     wait_run(client, path, "completed")
     result = json.loads(model.ainvoke.await_args.args[0][-1].text)
-    assert result == {"status": expected, "outcome": "UNKNOWN", "summary": None}
+    assert result == {
+        "status": expected,
+        "outcome": "UNKNOWN",
+        "summary": None,
+        "details": client.get(call).json()["details"],
+    }
     assert len(fake.dials) == 1
 
 
