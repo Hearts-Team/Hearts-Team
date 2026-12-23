@@ -75,7 +75,7 @@ API 클라이언트는 Origin을 생략할 수 있으며, 전송한다면 서버
 
 앱에서 음성 출력을 켜려면 `POST /api/runs`에 `{"message":"화요일 일정 알려줘","voice":true,"voice_character":"woman"}`을 보내고
 `GET /api/runs/{run_id}/events`를 구독한다. 음성 인식은 기기에서 처리한다.
-Bedrock 모드에서는 [문장과 Eleven v4 음성](interfaces.md#음성-출력)이 순서대로 오며 추가 추론 및 합성 비용이 발생할 수 있다.
+Bedrock 모드에서는 [자막과 Eleven v4 음성](interfaces.md#음성-출력)을 받는다. 첫 문장은 바로 보내고 이후에는 최대 세 문장씩 묶는다. 추가 추론 및 합성 비용이 발생할 수 있다.
 `voice_character`는 `woman`(기본값) 또는 `man`이다. ElevenLabs 키는 서버에서만 관리한다.
 `voice`를 생략하거나 `false`로 보내면 기존 텍스트 응답을 받는다.
 

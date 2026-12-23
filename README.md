@@ -115,7 +115,7 @@ uv run --locked --env-file .env python -m app.runtime.demo --bedrock \
 - [공통 설정](app/core/config.py)에 서울 리전, Ergo 모델, 출력 토큰 및 호출 횟수 한도, 타임아웃과 재시도 설정을 둡니다. 리전과 모델은 `AWS_REGION`, `BEDROCK_MODEL_ID`로 변경할 수 있습니다.
 - [모델 생성](app/core/llm.py) 시 프로젝트 ID가 없거나 `default`이면 AWS 호출 전에 중단합니다. 모든 모델 요청에 같은 `projectIdentifier`를 전달합니다.
 - AWS SDK의 기본 인증을 사용합니다. [Bedrock 프로젝트](https://docs.aws.amazon.com/bedrock/latest/userguide/projects.html)와 선택한 추론 프로필 및 모델에 대한 `bedrock:InvokeModel` 권한이 필요합니다.
-- 모델 호출당 출력 한도는 1,024토큰입니다. 마지막 줄에 도구 조회 전후의 모델 호출을 합산해 입력·출력·전체 토큰 수를 표시합니다. 사용량을 받지 못하면 `확인 불가`로 표시합니다. 호출이 실패하면 다른 모델로 전환하지 않고 종료 코드 1을 반환합니다.
+- 모델 호출당 기본 출력 한도는 1,024토큰입니다. 서버의 [음성 모드](docs/interfaces.md#음성-출력)에서 최종 답변을 생성할 때만 4,096토큰입니다. 마지막 줄에 도구 조회 전후의 모델 호출을 합산해 입력·출력·전체 토큰 수를 표시합니다. 사용량을 받지 못하면 `확인 불가`로 표시합니다. 호출이 실패하면 다른 모델로 전환하지 않고 종료 코드 1을 반환합니다.
 
 ### 실행 흐름
 
