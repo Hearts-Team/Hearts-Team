@@ -98,12 +98,20 @@
       <div class="stats">
         <h3>실행 요약</h3>
         <dl>
-          <div><dt><svg><use href="#cube"/></svg>모델 호출</dt><dd id="models">—</dd></div>
+          <div><dt><svg><use href="#cube"/></svg><span id="modelLabel">모델 호출</span></dt><dd id="models">—</dd></div>
           <div><dt><svg><use href="#tool"/></svg>도구 호출</dt><dd id="tools">—</dd></div>
           <div><dt><svg><use href="#icon-tokens"/></svg>토큰 사용량</dt><dd id="tokens">—</dd></div>
           <div><dt><svg><use href="#clock"/></svg>실행 시간</dt><dd id="duration">—</dd></div>
         </dl>
         <p id="usage" hidden></p>
+        <div id="bedrockUsage" hidden>
+          <p id="requestCounts"></p>
+          <details>
+            <summary>모델별 예상 비용 <strong id="estimatedCost"></strong></summary>
+            <div id="modelBreakdown"></div>
+            <p>표준 추론 단가 기준입니다. 단가나 사용량이 불확실하면 합계를 표시하지 않습니다.</p>
+          </details>
+        </div>
       </div>
     </aside>
   </main>

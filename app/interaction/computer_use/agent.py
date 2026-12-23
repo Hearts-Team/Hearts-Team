@@ -18,7 +18,9 @@ from langchain_core.tools import tool
 
 from app.contracts import Task, TaskResult, TaskStatus
 from app.contracts.interfaces import ToolSpec
+from app.core.bedrock_limiter import BedrockQueueTimeout, is_throttled
 from app.core.config import BROWSER_TIMEOUT, MAX_BROWSER_MODEL_CALLS, MAX_BROWSER_STEPS
+from app.core.usage import model_step
 from app.runtime.graph import AgentRuntime
 
 from .actions import SITE_NAMES, NextStep, explicit_filter, requested_search, step_tool
@@ -76,6 +78,13 @@ INSTRUCTIONS = (
 )
 
 
+def _retryable(exc: ClientError) -> bool:
+    return is_throttled(exc) or exc.response.get("Error", {}).get("Code") in {
+        "ServiceUnavailableException",
+        "ModelNotReadyException",
+    }
+
+
 class PreviewModel:
     """Retry only a rejected Converse request, never the graph or a browser action."""
 
@@ -91,16 +100,7 @@ class PreviewModel:
                 try:
                     return await bound.ainvoke(messages)
                 except ClientError as exc:
-                    code = exc.response["Error"]["Code"]
-                    if (
-                        code
-                        not in {
-                            "ThrottlingException",
-                            "ServiceUnavailableException",
-                            "ModelNotReadyException",
-                        }
-                        or attempt == 5
-                    ):
+                    if not _retryable(exc) or attempt == 5:
                         raise
                     delay = min(24, 2 ** (attempt + 1)) + random.random()
                     logger.info("Bedrock busy, retry %d", attempt + 1)
@@ -256,17 +256,15 @@ class Planner:
                     reply = await bound.ainvoke(messages)
                     break
                 except ClientError as exc:
-                    if exc.response["Error"]["Code"] not in {
-                        "ThrottlingException",
-                        "ServiceUnavailableException",
-                        "ModelNotReadyException",
-                    }:
+                    if not _retryable(exc):
                         raise
                     if attempt or self.calls >= MAX_BROWSER_MODEL_CALLS:
                         raise StopBrowsing("model_busy") from None
                     await asyncio.sleep(0.5 + random.random() * 0.5)
         except StopBrowsing:
             raise
+        except BedrockQueueTimeout:
+            raise StopBrowsing("model_busy") from None
         except (ReadTimeoutError, TimeoutError):
             raise StopBrowsing("model_timeout") from None
         except Exception as exc:
@@ -406,7 +404,7 @@ async def browse(model_factory, task: Task, target: str, report: Callable, direc
                             move = {"action": "follow", "index": i}
                             if label == failed_link[1] and move not in evidence.attempted:
                                 evidence.remember(move)
-                    with timings.measure("plan"):
+                    with timings.measure("plan"), model_step(browser=True):
                         action = await planner.choose(
                             page, evidence.pages, kind, tried=evidence.attempted
                         )
