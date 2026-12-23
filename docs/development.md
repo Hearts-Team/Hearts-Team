@@ -63,6 +63,9 @@ Compose만 바뀌어도 이 절차를 거치며 SSM 문서를 매번 수정할 �
 `main`과 PR은 배포하지 않습니다. 최신 `dev`를 다시 배포하려면 Actions에서
 `Backend CI` → `Run workflow` → `dev`를 선택합니다.
 
+백업 스크립트나 일정·보관 정책을 변경하면 API 배포 전에 [백업 스택 갱신과 복구 검증](postgres-backup.md#백업-정책-자동-배포)을
+진행합니다. 첫 적용 전에는 해당 문서의 IAM 권한 설정을 완료합니다. 수동 재배포 때도 백업 구성을 확인합니다.
+
 EC2에서 파일 해시와 Compose 구성, API 이미지 일치 여부를 확인하고 `/opt/hearts/docker-compose.yml`을 교체합니다.
 환경 변수는 서버의 `/opt/hearts/.env`에서 읽습니다. 이 파일과 Nginx 설정은 배포 대상에서 제외합니다.
 Compose 원본은 Actions 아티팩트와 SSM 명령에 남습니다. 비밀값은 변수로 참조하고,
@@ -91,7 +94,7 @@ PostgreSQL은 교체하지 않습니다. 볼륨은 같은 서버에서 유지되
 ### 기존 서버 전환
 
 자동 정리를 적용하려면 아래와 같이 두 스크립트를 전달해 CloudFormation 변경 세트를 만듭니다.
-GitHub Actions로 앱을 배포해도 스택과 SSM 문서는 자동 갱신되지 않습니다.
+GitHub Actions로 앱을 배포해도 `hearts-dev` 스택과 `HeartsDevDeploy` SSM 문서는 자동 갱신되지 않습니다.
 기존 VPC, 서브넷, OIDC 설정은 유지합니다. 배포가 진행 중일 때는 전환하지 않습니다.
 
 #### 기존 8GiB 루트 디스크를 20GiB로 확장할 때

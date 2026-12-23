@@ -56,12 +56,63 @@ docker exec "$target" psql -X -U agent -d agent -v ON_ERROR_STOP=1 \
    백업 이후 폐기된 키가 다시 활성화되지 않도록 대조한 뒤 연결 정보를 갱신합니다.
    API 인증까지 검증한 뒤 전환합니다. 자동 검증은 실제 서비스 전환이나 비밀번호 검사를 수행하지 않습니다.
 
-## 설정 변경
+## 백업 정책 자동 배포
 
-[전용 스택](../deploy/postgres-backup.yml)은 앱 배포와 독립적입니다. EC2 인스턴스나 역할 교체 시에도
-저장소 루트에서 `bash deploy/plan-postgres-backup.sh UPDATE`로 변경 세트를 만들고 내용을 검토한 뒤
-실행합니다. 처음 설치할 때만 CREATE를 사용합니다. 백업 스크립트는 스택의 문자열 파라미터로 전달하므로
-4,096바이트 이내로 유지하고 비밀값을 넣지 않습니다.
+[Backend CI](../.github/workflows/ci.yml)는 PR에서 임시 PostgreSQL과 가짜 S3로 정상 복구와
+손상된 파일 거부를 검사합니다. PR과 `main`에서는 AWS를 변경하지 않습니다.
 
-로컬 검증은 프로젝트의 Python 가상환경을 활성화하고 `bash tests/deploy/postgres-backup.sh`를 실행합니다.
-임시 PostgreSQL과 가짜 S3를 사용해 정상 복구와 손상된 파일 거부를 확인합니다.
+`dev` 배포 시 마지막 성공한 `dev` 푸시 이후 `deploy/postgres-backup.sh`, `deploy/postgres-backup.yml`,
+[자동 적용 코드](../deploy/backup_ci.py) 중 하나라도 바뀌면 앱 배포 전에 기존
+`hearts-dev-postgres-backup` 스택에 UPDATE 변경 세트를 만듭니다. 이전 성공 기록이 없거나
+비교할 수 없는 경우와 `Backend CI → Run workflow → dev`로 수동 실행한 경우에도 확인합니다.
+
+- 기존 `DailyBackup`의 실행 명령·일정과 `Backups`의 수명 주기만 제자리에서 수정할 수 있습니다.
+  만료 기간을 줄이면 기존 덤프도 더 빨리 만료될 수 있습니다. SSM 명령은 호스트에서 높은 권한으로
+  실행되므로 두 파일 모두 머지 전에 검토합니다. 스크립트는 4,096바이트 이내로 유지하고 비밀값을 넣지 않습니다.
+- 버킷 삭제·교체, 교체 여부가 불확실한 변경, 버킷 정책 또는 대상 변경이 하나라도 포함되면
+  전체 변경 세트를 실행하지 않고 앱 배포도 중지합니다. Actions 로그의 `Reviewing` 뒤에 있는
+  변경 세트 ARN으로 확인합니다. 의도하지 않은 변경은 코드를 수정해 다시 배포합니다.
+- 변경 적용 후 현재 SSM 연결 버전과 대상 EC2에 해당하는 새 실행에서 지정된 버킷으로 업로드하고
+  `Restore verified`로 끝나는지 확인합니다. 수명 주기만 변경된 경우에는 백업을 한 번 시작합니다.
+  적용할 변경이 없으면 현재 구성의 최근 실행 결과를 확인합니다.
+- 복구 검증이 실패하면 API 배포를 중단합니다. 이미 완료된 스택 업데이트는 자동으로 되돌리지 않습니다.
+  원인 해결 후 필요하면 State Manager에서 해당 연결을 한 번 실행하고 최신 `dev`를 다시 배포합니다.
+
+### 최초 1회 권한 설정
+
+자동화가 포함된 첫 `dev` 배포 전에 관리 권한으로 저장소 루트에서 아래 명령을 실행합니다.
+[별도 권한 스택](../deploy/postgres-backup-ci.yml)은 기존 GitHub 배포 역할에 정책 하나를 연결합니다.
+아래 명령은 검토할 변경 세트만 생성합니다. CloudFormation 콘솔에서 변경 대상이
+`BackupUpdates` IAM 관리형 정책 하나인지 확인한 뒤 실행하고 스택 완료를 기다립니다.
+
+```bash
+(
+  set -euo pipefail
+  export AWS_PROFILE=hearts AWS_REGION=ap-northeast-2 AWS_PAGER=""
+  dev=$(aws cloudformation describe-stack-resources --stack-name hearts-dev --output json)
+  backup=$(aws cloudformation describe-stacks --stack-name hearts-dev-postgres-backup \
+    --query 'Stacks[0].Outputs' --output json)
+  role=$(jq -er '.StackResources[] | select(.LogicalResourceId=="DeployRole").PhysicalResourceId' <<< "$dev")
+  host=$(jq -er '.StackResources[] | select(.LogicalResourceId=="DevHost").PhysicalResourceId' <<< "$dev")
+  bucket=$(jq -er '.[] | select(.OutputKey=="BackupBucket").OutputValue' <<< "$backup")
+  association=$(jq -er '.[] | select(.OutputKey=="AssociationId").OutputValue' <<< "$backup")
+  aws cloudformation deploy --stack-name hearts-dev-postgres-backup-ci \
+    --template-file deploy/postgres-backup-ci.yml --capabilities CAPABILITY_IAM \
+    --parameter-overrides DeployRoleName="$role" InstanceId="$host" \
+      BackupBucket="$bucket" AssociationId="$association" --no-execute-changeset
+)
+```
+
+기존 GitHub 변수 `AWS_DEPLOY_ROLE_ARN`, `DEV_INSTANCE_ID`를 사용합니다. 이 정책은 배포 역할의
+S3 버킷 생성과 삭제를 명시적으로 거부합니다. 별도 CloudFormation 서비스 역할이 연결된
+백업 스택은 자동 실행 대상에서 제외합니다.
+
+### 수동 작업과 로컬 검사
+
+[백업 스택](../deploy/postgres-backup.yml)의 최초 생성은 `bash deploy/plan-postgres-backup.sh CREATE`,
+EC2 인스턴스나 역할 교체 등은 `bash deploy/plan-postgres-backup.sh UPDATE`로 변경 세트를 만들어
+관리자가 검토하고 실행합니다. 배포 역할, 대상 EC2, 버킷 또는 SSM 연결 ID가 바뀌면
+위 권한 설정도 갱신합니다.
+
+로컬에서는 `uv run --locked pytest -q tests/deploy/test_backup_ci.py`와
+`uv run --locked bash tests/deploy/postgres-backup.sh`로 검사합니다.
