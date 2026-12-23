@@ -20,7 +20,14 @@ from app.contracts import Task, TaskResult, TaskStatus
 from app.core.config import BROWSER_TIMEOUT, MAX_BROWSER_MODEL_CALLS, MAX_BROWSER_STEPS
 from app.runtime.graph import AgentRuntime
 
-from .actions import SITE_NAMES, NextStep, explicit_filter, requested_search, step_tool
+from .actions import (
+    SITE_NAMES,
+    NextStep,
+    explicit_filter,
+    requested_search,
+    requested_timetable,
+    step_tool,
+)
 from .guides import site_guide
 from .transport import MAX_MESSAGE, SOCKET_DIR, https
 from .verification import REASONS, Evidence, StopBrowsing, source
@@ -122,6 +129,12 @@ def initial_action(target: str, question: str) -> dict:
         raise ValueError("expected a public HTTPS URL or short search query")
     # A bare term normally means Naver. Preserve an explicitly requested in-site search.
     compact = "".join(question.casefold().split())
+    if (
+        re.match(r"^\s*(srt|에스알티)\s+", question, re.I)
+        and re.search(r"열차|시간표|잔여석|기차|운행", question)
+        and requested_search("https://etk.srail.kr/", question)
+    ):
+        return {"action": "open", "url": "https://etk.srail.kr/"}
     for host in (
         "www.dcinside.com",
         "map.naver.com",
@@ -183,6 +196,11 @@ class Planner:
         if controls and not requested_search(page["url"], self.goal):
             for control in controls:
                 control.pop("action", None)
+        for control in controls:
+            if control.get("action") == "lookup" and not requested_timetable(
+                control["trip"], self.goal
+            ):
+                control.pop("action")
         data = {
             "visited": [p["title"] for p in pages],
             "last_action": previous,

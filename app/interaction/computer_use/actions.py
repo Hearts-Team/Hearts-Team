@@ -7,7 +7,8 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
-FORM_ACTIONS = {"fill", "select", "check", "click", "date", "pick", "enter", "view"}
+FORM_ACTIONS = {"fill", "select", "check", "click", "date", "pick", "enter", "view", "lookup"}
+SRT_HOME = "https://etk.srail.kr/main.do"
 SITE_NAMES = {
     "search.naver.com": ("네이버",),
     "www.naver.com": ("네이버",),
@@ -56,6 +57,34 @@ def requested_date(value: str, goal: str, options: list[str]) -> bool:
     )
 
 
+def requested_timetable(trip: dict, goal: str) -> bool:
+    """Only a requested, directional public timetable query can enable the submit."""
+    departure, arrival = trip.get("from"), trip.get("to")
+    day = trip.get("day", "").replace(".", "-")
+    if not departure or not arrival or departure == arrival or not valid_date(day, "date"):
+        return False
+
+    # A substring of another station and a reversed route are both ambiguous.
+    def mentions(station):
+        return list(re.finditer(rf"(?<![가-힣]){re.escape(station)}(?:역)?", goal))
+
+    start, end = mentions(departure), mentions(arrival)
+    return bool(
+        requested_search(SRT_HOME, goal)
+        and re.search(r"시간표|조회|잔여석|열차|기차|운행|schedule|timetable", goal, re.I)
+        and not re.search(
+            r"예매|예약|구매|결제|취소|환불|변경|로그인|말고|하지|지\s*마|왕복|\b(book|buy|pay|cancel|not|don't)\b",
+            goal,
+            re.I,
+        )
+        and len(start) == len(end) == 1
+        and start[0].start() < end[0].start()
+        and not re.match(r"\s*(도착|행|까지|←)", goal[start[0].end() :])
+        and not re.match(r"\s*(출발|에서|부터)", goal[end[0].end() :])
+        and requested_date(day, goal, [day])
+    )
+
+
 class NextStep(BaseModel):
     """One operation using only the current page's links or enabled controls."""
 
@@ -74,6 +103,7 @@ class NextStep(BaseModel):
         "pick",
         "date",
         "enter",
+        "lookup",
     ]
     index: int | None = Field(default=None, ge=0, lt=32)
     value: str | None = Field(default=None, min_length=1, max_length=100)
@@ -96,6 +126,14 @@ class NextStep(BaseModel):
             if goal is not None and not requested_search(page["url"], goal):
                 raise ValueError("search outside user request")
             control = controls[self.index]
+            if self.action == "lookup" and (
+                page.get("url") != SRT_HOME
+                or page.get("state") != "ready"
+                or control.get("frame")
+                or not control.get("trip")
+                or (goal is not None and not requested_timetable(control["trip"], goal))
+            ):
+                raise ValueError("unconfirmed timetable query")
             if self.action == "fill":
                 if (
                     not self.value.strip()

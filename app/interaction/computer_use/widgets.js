@@ -50,6 +50,21 @@
     for (const n of document.querySelectorAll("button[type=button]")) {
       if (usable(n) && name(n)==="달력 열기") button(n,name(n),"popup");
     }
+    const form = document.getElementById("search-form");
+    if (form instanceof HTMLFormElement && form.method === "post" &&
+        form.action === "https://etk.srail.kr/hpg/hra/01/selectScheduleList.do?pageId=TK0101010000") {
+      const field = key => form.elements.namedItem(key);
+      const dep = field("dptRsStnCd"), arr = field("arvRsStnCd");
+      const submit = [...form.querySelectorAll("button[type=button]")]
+        .filter(n=>n.form===form && usable(n) && clean(n.innerText)==="조회" &&
+          !n.matches("[formaction],[formmethod],[formtarget],[formenctype]"));
+      if (submit.length===1 && dep?.selectedOptions?.length===1 && arr?.selectedOptions?.length===1) {
+        const trip = {departure:dep.value, arrival:arr.value,
+          from:clean(dep.selectedOptions[0].label), to:clean(arr.selectedOptions[0].label),
+          day:field("dptDt")?.value, time:field("dptTm")?.value};
+        add(submit[0],{role:"button",name:"열차 조회",trip},"lookup","schedule");
+      }
+    }
   }
   // A rendered SRT day has a distinct full date even if several months show "25".
   // Read the date only. Never evaluate inline handlers from a page.

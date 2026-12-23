@@ -8,7 +8,7 @@ naver-map/route	map.naver.com	길찾기 가는법 가는길 경로 소요시간 
 kakao-map/place	map.kakao.com m.map.kakao.com place.map.kakao.com	장소 지점 주소 식당 맛집 카페 영업 근처 가게 위치 상호 place	지도 검색에서 ‘장소’와 ‘주소’ 결과를 구분한다. 지점명과 지역을 대조한다. ‘검색 결과가 없어요’는 이번 조회에 한정하며 실제 장소가 없다는 근거가 되지 않는다.
 kakao-map/route	map.kakao.com	길찾기 경유지 가는법 가는길 경로 소요시간 환승 대중교통 버스 도보 자동차 자전거 route directions	길찾기에서 ‘출발지 입력’과 ‘도착지 입력’을 구분한다. 경유지 추가 및 출발·도착 순서 바꾸기로 조건이 달라질 수 있다. 실제 경로가 없으면 거리나 소요 시간을 추정하지 않는다.
 korail/timetable	korail.com www.korail.com	기차 열차 코레일 승차권 시간 좌석 운임 요금 예매 ktx itx train	열차조회에서 날짜·출발 시각·두 역·인원을 확인한 뒤 직통과 열차 종류를 대조한다. 해당 스케줄에 열차가 없다는 표시는 매진이나 종일 운휴를 의미하지 않는다. 예매 전 중단한다.
-srt/timetable	etk.srail.kr	수서 열차 기차 승차권 시간 좌석 운임 요금 예매 srt train	‘출발역 선택’과 ‘도착역 선택’을 맞춘 뒤 ‘달력 열기’의 별도 창에서 날짜를 확인한다. 조회 양식은 POST라 제출할 수 없다. 공개 시간표와 실시간 잔여 좌석을 구분한다.
+srt/timetable	etk.srail.kr	수서 열차 기차 승차권 시간 좌석 운임 요금 예매 srt train 에스알티	기본값이 맞아도 출발역과 도착역을 각각 한 번 pick한다. confirmed가 true면 이미 선택했다. ‘달력 열기’와 date로 출발일을 정한 뒤 ‘열차 조회’에 lookup이 표시되면 value 없이 index로 한 번 조회한다. 시간표는 확인한 범위만 답한다.
 nol/stay	nol.yanolja.com	호텔 숙박 숙소 리조트 객실 가격 예약 야놀자 펜션 찾아 hotel	숙소 카테고리에서 목적지와 숙박일, 객실 수와 인원 조건을 대조한다. 광고 할인율을 제외하고 실제 표시된 동일 객실의 총액과 취소 조건만 비교한다.
 yeogi/stay	yeogi.com www.yeogi.com	호텔 숙박 숙소 객실 리조트 예약 가격 펜션 찾아 hotel	국내 숙소와 해외 숙소를 구분해 지역을 좁힌다. 대실과 숙박을 분리하고 날짜·인원·객실이 같은 경우에만 요금을 비교한다.
 catchtable/restaurant	catchtable.net www.catchtable.net app.catchtable.co.kr catchtable.co.kr www.catchtable.co.kr	식당 맛집 예약 웨이팅 매장 자리 영업 메뉴 가격 찾아 시간 restaurant	매장명과 지점을 맞추고 영업 안내와 날짜·인원별 예약 가능 시간을 구분한다. 실제 시간이 보이지 않으면 예약 가능 여부는 미확인이다. 예약·대기 등록 전 중단한다.

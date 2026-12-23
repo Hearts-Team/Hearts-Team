@@ -16,9 +16,10 @@ from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from app.core.config import MAX_BROWSER_STEPS
 
-from .actions import FORM_ACTIONS, NextStep
+from .actions import FORM_ACTIONS, SRT_HOME, NextStep
 from .interactions import NATIVE_DATE, Tabs, search_url, type_query
 from .observation import Observation, StaleTarget
+from .timetable import Timetable, TimetableError
 from .transport import SOCKET_DIR, https, tunnel
 from .waiting import SAMPLE, settle
 
@@ -56,6 +57,7 @@ class Browser:
         self.pending_frame = None
         self.editing = False
         self.post_blocked = False
+        self.timetable = Timetable()
         self.dates = {}
         self.local_widget = False
         self.public = public
@@ -77,6 +79,8 @@ class Browser:
             if request.is_navigation_request():
                 self.denied = True
             return await route.abort()
+        if request.method == "POST" and self.public and self.timetable.active:
+            return await self.timetable.intercept(route, self.page)
         if request.method == "POST" and (
             (parts.hostname == "map.kakao.com" and parts.path.startswith("/api/v1/"))
             or (parts.hostname == "www.korail.com" and request.resource_type == "xhr")
@@ -181,10 +185,26 @@ class Browser:
             await target.select_option(label=value, timeout=2200)
             if not await target.evaluate("(n,v)=>n.selectedOptions[0]?.label===v", value):
                 raise StaleTarget
+            field = {"dptRsStnCd": "departure", "arvRsStnCd": "arrival"}.get(
+                await target.get_attribute("name")
+            )
+            if field and ref.url == SRT_HOME and ref.frame == self.page.main_frame:
+                self.timetable.stations[field] = (await target.input_value(), value)
+        elif mode == "schedule":
+            if (
+                not self.public
+                or self.origin != "etk.srail.kr"
+                or ref.frame != self.page.main_frame
+            ):
+                raise TimetableError("unsupported_request")
+            await self.timetable.submit(self.page, target, ref.info)
+            return "submitted"
         elif mode == "popup":
             await self._child(target)
         elif mode == "popup-day":
             self.page = await self.tabs.select_day(target, value)
+            if self.page.url == SRT_HOME:
+                self.timetable.day = value
             self.document_status = 0
         elif mode in {"directions", "timetable"}:
             self.post_blocked = False
@@ -282,6 +302,8 @@ class Browser:
             await current.dispose()
 
     async def step(self, action: dict) -> dict:
+        if self.timetable.used:
+            return {"error": "unsupported_request"}
         kind = action["action"]
         page = self.page
         state = "ready"
@@ -298,6 +320,9 @@ class Browser:
             if self.public:
                 self.origin = urlsplit(url).netloc
                 await page.route("**/*", self._guard_search)
+                # The SRT desktop form places its query button beyond x=1070.
+                if self.origin == "etk.srail.kr":
+                    await page.set_viewport_size({"width": 1280, "height": 800})
             await self._navigate(url)
             if kind == "search" and urlsplit(page.url).hostname == "search.naver.com":
                 with suppress(PlaywrightTimeout):
@@ -305,13 +330,15 @@ class Browser:
         else:
             args = {k: v for k, v in action.items() if k != "revision"}
             choice = NextStep.model_validate(args)
-            choice.command(self.snapshot.view)
+            choice.command({**self.snapshot.view, "url": self.snapshot.url})
             if kind in FORM_ACTIONS or kind == "follow":
                 try:
                     state = await self._apply(action)
                     self.editing = state == "editing"
                 except StaleTarget:
                     state = "stale"
+                except TimetableError as exc:
+                    return {"error": str(exc)}
             elif kind == "scroll":
                 await page.evaluate("window.scrollBy(0, 485)")
             elif kind == "back":
@@ -358,6 +385,24 @@ class Browser:
         if self.snapshot:
             await self.snapshot.dispose()
         self.revision += 1
+        if self.timetable.used:
+            # Do not expose the temporary URL or any further actions on a booking site.
+            try:
+                text = await self.timetable.result(page)
+            except TimetableError as exc:
+                return {"error": str(exc)}
+            return {
+                "state": "ready",
+                "url": SRT_HOME,
+                "title": "SRT 열차 조회",
+                "text": text,
+                "at_end": True,
+                "links": [],
+                "controls": [],
+                "frames": [],
+                "revision": self.revision,
+                "jpeg": "",
+            }
         self.snapshot = await Observation.read(page, self.origin, quick=self.quick)
         if self.snapshot.blocked:
             return {"error": "site_blocked"}
@@ -378,7 +423,7 @@ class Browser:
         ):
             return {"error": "unsupported_request"}
         view = self.snapshot.view
-        if page.url.split("?")[0] == "https://etk.srail.kr/main.do" and state == "ready":
+        if page.url.split("?")[0] == SRT_HOME and state == "ready":
             # Export only the two public station labels and the displayed date.
             choices = [
                 c["selected"]
@@ -405,6 +450,21 @@ class Browser:
         if state == "empty":
             view["text"] = "검색 결과가 없습니다."
         for control in view["controls"]:
+            if control.get("action") == "lookup" and (
+                not self.public
+                or page.url != SRT_HOME
+                or state != "ready"
+                or control.get("frame")
+                or not self.timetable.ready(control)
+            ):
+                control.pop("action")
+                control.pop("trip", None)
+            if page.url == SRT_HOME and control.get("action") == "pick":
+                key = {"출발역 선택": "departure", "도착역 선택": "arrival"}.get(control["name"])
+                if key in self.timetable.stations:
+                    control["confirmed"] = self.timetable.stations[key][1] == control.get(
+                        "selected"
+                    )
             if self.quick and control.get("action") != "enter":
                 control.pop("action", None)
             if control.get("action") == "click" and not self.query:
