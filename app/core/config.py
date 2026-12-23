@@ -9,6 +9,8 @@ from datetime import timedelta
 MAX_MODEL_CALLS = 22
 MAX_TOOL_CALLS = 20
 VOICE_ANSWER_MAX_TOKENS = 4096
+# 기억을 함께 읽으면 추론이 길어져 기본값 1,024에서는 답을 쓰기 전에 끊길 수 있다.
+MEMORY_ANSWER_MAX_TOKENS = 4096
 MAX_BROWSER_STEPS = 30
 MAX_BROWSER_MODEL_CALLS = 20
 BROWSER_TIMEOUT = 120

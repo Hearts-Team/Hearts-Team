@@ -70,7 +70,7 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 2. `.env`에 `RUNTIME_DATABASE_URL=postgresql://hearts_runtime:<비밀번호>@<주소>/agent`를 추가합니다. 공용 서버의 주소는 `db`, 로컬은 `127.0.0.1:5433`입니다.
 3. 서버를 시작하면 LangGraph가 `runtime` 스키마에 테이블을 만들고 갱신합니다. Alembic으로 관리하지 않습니다.
 
-- 저장하는 값에는 대화, 도구 결과, 전화번호와 통화 요약이 포함됩니다. 실행 상태는 실행이 끝나면 지우고, 통화 기록은 마지막 변경 후 48시간이 지나면 지웁니다.
+- 저장하는 값에는 대화, 도구 결과, 전화번호와 통화 요약이 포함됩니다. 실행 상태는 실행이 끝나면 지우고, 통화 기록은 마지막 변경 후 48시간이 지나면 지웁니다. `HEARTS_MEMORY=1`이면 사용자가 말한 기억도 저장하며, 사용자가 잊어 달라고 할 때까지 남습니다.
 - 옛 상태를 복원하면 이미 처리한 승인을 다시 실행할 수 있으므로 [백업](postgres-backup.md)에서 `runtime` 스키마를 제외합니다.
 - 한 DB에는 API 서버를 하나만 연결합니다. 두 서버가 연결되면 같은 실행을 동시에 이어 갈 수 있습니다.
 - 재시작 시나리오를 실제 DB에서 확인하려면 로컬 테스트용 DB 주소를 `HEARTS_TEST_DATABASE_URL`에 넣고 `uv run --locked pytest -q tests/runtime/test_approval.py`를 실행합니다.

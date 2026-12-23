@@ -9,6 +9,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
 from app.contracts import Context, Memory, Task
+from app.core.throttling import retry_throttled
 
 # 기억이 수백 개면 고르기 전 추론만으로 4,096토큰을 넘기도 한다. Ergo는 추론량을 줄일 수 없다.
 SELECT_MAX_TOKENS = 16384
@@ -34,7 +35,13 @@ class Selection(BaseModel):
     ids: list[int] = Field(description="고른 기억의 id. 없으면 빈 목록")
 
 
-async def build_context(task: Task, records: Sequence[Memory], model: BaseChatModel) -> Context:
+async def build_context(
+    task: Task,
+    records: Sequence[Memory],
+    model: BaseChatModel,
+    *,
+    throttle_delays: Sequence[float] = (),
+) -> Context:
     """task에 필요한 기억만 골라 원본 그대로 담는다.
 
     records는 호출자가 task.scope로 이미 조회한 기억이어야 한다. 만료된 기억은 모델에 보내지 않는다.
@@ -52,9 +59,10 @@ async def build_context(task: Task, records: Sequence[Memory], model: BaseChatMo
             for i, m in enumerate(usable, 1)
         ],
     }
-    selection = await model.with_structured_output(Selection).ainvoke(
-        [SystemMessage(SELECT_PROMPT), HumanMessage(json.dumps(request, ensure_ascii=False))],
-        max_tokens=SELECT_MAX_TOKENS,
+    messages = [SystemMessage(SELECT_PROMPT), HumanMessage(json.dumps(request, ensure_ascii=False))]
+    structured = model.with_structured_output(Selection)
+    selection = await retry_throttled(
+        lambda: structured.ainvoke(messages, max_tokens=SELECT_MAX_TOKENS), throttle_delays
     )
     if selection is None:
         # 고르지 못한 것을 "관련된 기억 없음"으로 바꾸지 않는다.

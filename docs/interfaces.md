@@ -66,14 +66,32 @@ assert Task.model_validate_json(task.model_dump_json()) == task
 ```python
 from app.memory.retrieval import build_context
 
-context = await build_context(task, records, model)
+context = await build_context(task, records, model, throttle_delays=BEDROCK_THROTTLE_DELAYS)
 result = await runtime.run(task, context=context)
 ```
 
 - `context`는 선택입니다. 생략하거나 고른 기억이 없으면 기존과 똑같이 실행합니다.
 - `context.scope`가 `task.scope`와 다르면 모델을 호출하기 전에 `ValueError`가 발생합니다.
 - 모델에는 `memories`의 `text`, `source`, `about_user`만 전달합니다. `preferences`와 `recent_messages`는 아직 사용하지 않습니다.
-- 기억 저장소가 없어 실행 API와 Playground에는 아직 연결하지 않았습니다. [예제](../examples/memory.py)로 가상 기억의 유무에 따른 답변을 비교합니다.
+- `throttle_delays`는 Bedrock 요청 제한일 때 다시 부르는 간격입니다. 생략하면 재시도하지 않습니다.
+- [예제](../examples/memory.py)로 가상 기억의 유무에 따른 답변을 비교합니다.
+
+### 대화에서 들은 말 기억하기
+
+`HEARTS_MEMORY=1`이면 실행 API와 Playground가 Bedrock 모드에서 사용자의 말을 기억해 새 대화에 씁니다. 기본값은 꺼짐입니다.
+
+```text
+POST /runs → 저장된 기억 조회 ┬ 필요한 기억 고르기 ─────────┬→ Agent Loop → 답변
+                              └ 이번 말에서 저장, 삭제할 것 고르기 ┘
+```
+
+- 모델은 남길 부분만 고르고, 저장하는 글은 사용자가 쓴 그대로에 말한 날짜를 붙입니다. 메시지에 없는 문장과 비밀번호, 인증번호, 카드 번호, 주민등록번호 형식은 코드가 버립니다.
+- "이번 주만"처럼 기간이 있는 말에는 `expires_at`이 붙습니다. 예전 말과 다른 말은 덮어쓰지 않고 함께 남깁니다.
+- 사용자가 잊어 달라고 하면 바로 지우고 그 답변부터 쓰지 않습니다. 목록 조회와 삭제 API는 아직 없습니다.
+- 기억은 Scope의 user_id, assistant_id, account_id가 모두 같을 때만 읽습니다. 공용 서버에서는 웹 로그인과 API 호출의 Scope가 달라 기억도 따로 저장됩니다.
+- 기억을 고르지 못하면 알레르기 같은 조건이 빠질 수 있으므로 답하지 않고 `failed`로 마칩니다. 저장만 실패하면 답변은 계속합니다.
+- 기억은 [실행 상태와 같은 DB](development.md#실행-상태-저장)에 저장합니다. 실행 기록과 달리 48시간이 지나도 지우지 않습니다. `runtime` 스키마는 백업에서 제외되므로 DB를 잃으면 기억도 복구할 수 없습니다.
+- 고르기와 저장은 동시에 실행하며, 요청 제한이면 Agent Loop와 별도로 각각 최대 90초까지 기다립니다. 이 모델 호출 최대 2회는 실행 이벤트와 토큰 합계에 포함하지 않습니다. 기억을 켜면 도구 판단과 일반 채팅의 출력 한도는 1,024토큰에서 4,096토큰으로 늘어납니다.
 
 ## 도구 추가
 
@@ -105,6 +123,7 @@ ToolSpec(tool=pay, needs_approval=True)
 - 승인이 필요한 도구는 `action` 인자를 받고 `ToolResult`를 반환합니다. `action`은 모델에 보이지 않으며 사용자가 승인한 값과 `operation_id`가 담깁니다. 예외가 나면 외부에 반영됐을 수 있으므로 `unknown`으로 처리합니다.
 - `prepare`는 승인안을 만들기 전에 인자를 검사하고 정리합니다. `ValueError`의 문구는 모델에 전달됩니다.
 - `recover`는 도구를 실행하던 중 서버가 재시작됐을 때 결과만 확인합니다. 외부 작업을 다시 실행하면 안 됩니다. 없으면 결과를 `unknown`으로 처리합니다.
+- 조회 도구의 인자가 형식에 맞지 않으면 실행하지 않고 틀린 항목을 모델에 돌려줍니다. 도구 안에서 난 오류는 실행을 실패로 끝냅니다.
 - 조회 도구는 지금처럼 문자열을 반환할 수 있습니다. 결과의 출처를 표현하는 공통 형식은 아직 정하지 않았습니다.
 
 승인이 필요한 도구는 다음 순서로 실행합니다.

@@ -34,6 +34,7 @@ from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
 from app.interaction import phone
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_DESCRIPTION
+from app.memory import conversation
 from app.runtime.demo import get_schedule
 from app.runtime.graph import SYSTEM_PROMPT
 from app.runtime.router import lifespan, router
@@ -197,6 +198,7 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
             tools.append({"name": "browser_use", "description": WEB_DESCRIPTION})
         return {
             "phone_enabled": settings is not None,
+            "memory_enabled": conversation.enabled(),
             "shared": shared,
             "web_session": request.state.web_session,
             "developer_keys": request.state.can_manage_keys,

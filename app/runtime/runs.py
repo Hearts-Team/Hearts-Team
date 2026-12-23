@@ -21,15 +21,17 @@ from app.contracts import (
     TaskStatus,
 )
 from app.contracts.interfaces import ToolSpec
-from app.core.config import BEDROCK_THROTTLE_DELAYS, BedrockConfigError
+from app.core.config import BEDROCK_THROTTLE_DELAYS, MEMORY_ANSWER_MAX_TOKENS, BedrockConfigError
+from app.core.throttling import throttled
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_RULES, browser_tool, build_browser_model
 from app.interaction.phone import PHONE_RULES, PhoneService, phone_tool
 from app.interaction.voice import VoiceCharacter, VoiceOutput
+from app.memory import conversation
 
 from .checkpoint import Storage, memory_storage
 from .demo import DemoModel, schedule_tool
-from .graph import AgentRuntime
+from .graph import BUSY_MESSAGE, AgentRuntime
 from .trace import RunTrace
 
 logger = logging.getLogger(__name__)
@@ -73,6 +75,8 @@ class RunRecord(BaseModel):
     events: list[str]
     lookups: list[Lookup]
     trace: dict[str, Any] | None
+    # 이번 말의 기억 처리 결과. None이면 아직 처리하지 않았다.
+    memory_note: str | None = None
 
 
 def build_model(mode: Mode):
@@ -122,6 +126,7 @@ class Run:
         self.events: list[str] = []
         self.summary: AgentEvent | None = None
         self.trace: RunTrace | None = None
+        self.memory_note: str | None = None
         self.voice_character = voice_character
         self.lookups: list[Lookup] = []
         self.approval: Approval | None = None
@@ -144,6 +149,7 @@ class Run:
         run.events = record.events
         run.lookups = record.lookups
         run.approval = record.approval
+        run.memory_note = record.memory_note
         if record.trace is not None:
             run.trace = RunTrace(run.task, run._record, run_id=run.id, saved=record.trace)
         if record.waiting:
@@ -209,6 +215,7 @@ class Run:
             events=self.events[: next(voice, None)],
             lookups=self.lookups,
             trace=self.trace.snapshot() if self.trace else None,
+            memory_note=self.memory_note,
         )
         await self.storage.store.aput(RUNS, str(self.id), record.model_dump(mode="json"))
 
@@ -261,6 +268,27 @@ class Run:
             # SDK 인증 확인 중에도 다른 요청과 취소를 처리할 수 있게 한다.
             model = await asyncio.to_thread(build_model, self.mode)
             tools, rules = self._tools()
+            context = None
+            # 승인을 받은 뒤에는 고른 기억이 저장된 대화에 이미 들어 있다.
+            if self.mode == "bedrock" and conversation.enabled() and self.approval is None:
+                try:
+                    context, self.memory_note = await conversation.use_memory(
+                        self.task,
+                        self.id,
+                        model,
+                        self.storage.store,
+                        note=self.memory_note,
+                        throttle_delays=BEDROCK_THROTTLE_DELAYS,
+                    )
+                except Exception as exc:
+                    logger.warning("기억 조회 실패 (%s)", type(exc).__name__)
+                    error = "기억을 확인하지 못해 답변을 멈췄어요. 다시 시도해 주세요."
+                    await self._finish(TaskStatus.FAILED, BUSY_MESSAGE if throttled(exc) else error)
+                    return
+                await self._save()
+                if self.memory_note:
+                    rules.append(self.memory_note)
+                model.max_tokens = MEMORY_ANSWER_MAX_TOKENS
             agent = AgentRuntime(
                 model,
                 tools=tools,
@@ -271,6 +299,7 @@ class Run:
             result = await agent.run(
                 self.task.model_copy(update={"constraints": [*self.task.constraints, *rules]}),
                 trace=self.trace,
+                context=context,
                 answer_stream=output if self.mode == "bedrock" else None,
                 decision=self.approval,
             )
