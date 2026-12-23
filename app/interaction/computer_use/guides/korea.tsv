@@ -1,0 +1,18 @@
+id	scopes	terms	hint
+naver/search	naver.com www.naver.com search.naver.com m.search.naver.com	*	통합검색 결과에서 검색어를 확인하고 광고를 제외한다. 기관 이름과 도메인이 맞는 공식 링크를 열어 원문 날짜와 본문을 확인한다. ‘새 창 열림’은 링크 설명이다.
+naver-shopping/price	shopping.naver.com search.shopping.naver.com smartstore.naver.com brand.naver.com	가격 최저가 쇼핑 상품 비교 배송 검색 찾아 재고 price	같은 모델·옵션·수량의 판매처만 묶는다. 배송비와 쿠폰 조건이 확인될 때만 총액으로 비교한다. 오류 화면은 상품 목록으로 쓰지 않는다.
+coupang/compare	coupang.com www.coupang.com m.coupang.com	가격 최저가 상품 로켓 배송 와우 비교 검색 찾아 재고 price	검색 목록과 상세의 판매자·옵션·묶음 수를 맞춘다. 와우 전용가와 일반가, 로켓배송과 판매자 배송을 구분한다. 접근 제한 시 확인을 중단한다.
+danawa/price	danawa.com www.danawa.com search.danawa.com prod.danawa.com	가격 최저가 비교 상품 모델 검색 찾아 배송 재고 price	정확한 모델명과 용량을 확인한다. ‘낮은가격순’과 ‘배송비포함’의 적용 상태를 따로 읽고 단위가격과 구매 총액을 구분한다.
+naver-map/place	map.naver.com m.place.naver.com pcmap.place.naver.com	장소 지점 주소 식당 맛집 카페 가게 영업 휴무 매장 근처 위치 상호 place	지역과 상호로 검색한 뒤 장소 목록에서 지점명과 도로명 주소를 대조한다. 목록 프레임이 제한되거나 읽히지 않으면 제목만으로 영업 여부나 결과 수를 확정하지 않는다.
+naver-map/route	map.naver.com	길찾기 가는법 가는길 경로 소요시간 환승 대중교통 도보 자동차 자전거 route directions	길찾기에서 출발지와 도착지 순서, 대중교통·자동차·도보·자전거 중 선택된 수단을 확인한다. 서버 위치를 쓰지 않는다. 실제 경로가 보여야 시간과 환승을 비교할 수 있다.
+kakao-map/place	map.kakao.com m.map.kakao.com place.map.kakao.com	장소 지점 주소 식당 맛집 카페 영업 근처 가게 위치 상호 place	지도 검색에서 ‘장소’와 ‘주소’ 결과를 구분한다. 지점명과 지역을 대조한다. ‘검색 결과가 없어요’는 이번 조회에 한정하며 실제 장소가 없다는 근거가 되지 않는다.
+kakao-map/route	map.kakao.com	길찾기 경유지 가는법 가는길 경로 소요시간 환승 대중교통 버스 도보 자동차 자전거 route directions	길찾기에서 ‘출발지 입력’과 ‘도착지 입력’을 구분한다. 경유지 추가 및 출발·도착 순서 바꾸기로 조건이 달라질 수 있다. 실제 경로가 없으면 거리나 소요 시간을 추정하지 않는다.
+korail/timetable	korail.com www.korail.com	기차 열차 코레일 승차권 시간 좌석 운임 요금 예매 ktx itx train	열차조회에서 날짜·출발 시각·두 역·인원을 확인한 뒤 직통과 열차 종류를 대조한다. 해당 스케줄에 열차가 없다는 표시는 매진이나 종일 운휴를 의미하지 않는다. 예매 전 중단한다.
+srt/timetable	etk.srail.kr	수서 열차 기차 승차권 시간 좌석 운임 요금 예매 srt train	‘출발역 선택’과 ‘도착역 선택’을 맞춘 뒤 ‘달력 열기’의 별도 창에서 날짜를 확인한다. 조회 양식은 POST라 제출할 수 없다. 공개 시간표와 실시간 잔여 좌석을 구분한다.
+nol/stay	nol.yanolja.com	호텔 숙박 숙소 리조트 객실 가격 예약 야놀자 펜션 찾아 hotel	숙소 카테고리에서 목적지와 숙박일, 객실 수와 인원 조건을 대조한다. 광고 할인율을 제외하고 실제 표시된 동일 객실의 총액과 취소 조건만 비교한다.
+yeogi/stay	yeogi.com www.yeogi.com	호텔 숙박 숙소 객실 리조트 예약 가격 펜션 찾아 hotel	국내 숙소와 해외 숙소를 구분해 지역을 좁힌다. 대실과 숙박을 분리하고 날짜·인원·객실이 같은 경우에만 요금을 비교한다.
+catchtable/restaurant	catchtable.net www.catchtable.net app.catchtable.co.kr catchtable.co.kr www.catchtable.co.kr	식당 맛집 예약 웨이팅 매장 자리 영업 메뉴 가격 찾아 시간 restaurant	매장명과 지점을 맞추고 영업 안내와 날짜·인원별 예약 가능 시간을 구분한다. 실제 시간이 보이지 않으면 예약 가능 여부는 미확인이다. 예약·대기 등록 전 중단한다.
+baemin/app	baemin.com www.baemin.com	배민 배달 메뉴 가게 가격 주문 맛집 앱 다운로드	공개 홈페이지의 앱스토어·구글플레이·QR은 앱 다운로드 안내다. 가게 목록과 메뉴, 배달 가능 지역을 확인한 근거로 쓰지 않는다. 외부 앱 실행 없이 종료한다.
+everytime/public	everytime.kr www.everytime.kr	게시판 글 학교 학점 강의 시간표 검색 찾아 에타	공개 안내와 학교 인증이 필요한 게시판을 구분한다. 로그인이나 학교 인증 화면에서 중단한다. 비공개 게시글과 강의평을 추정하지 않는다.
+dcinside/search	dcinside.com www.dcinside.com search.dcinside.com gall.dcinside.com	갤러리 디시 게시물 게시글 글 검색 찾아 최신 반응 gallery post	통합검색에서 글은 ‘게시물’, 커뮤니티는 ‘갤러리’ 링크를 고른다. 파워링크를 제외하고 최신순·정확도순 상태와 실제 글의 날짜, 갤러리 이름을 확인한다.
+blind/public	teamblind.com/kr www.teamblind.com/kr	회사 직장 리뷰 기업 연봉 블라인드 검색 게시글 이직 찾아 review	회사 평가는 기업 리뷰, 공개 게시글은 채널이나 검색 결과로 구분한다. 동일 회사와 작성일을 대조하고 로그인 안내나 검색 일부만으로 본문을 추정하지 않는다.
