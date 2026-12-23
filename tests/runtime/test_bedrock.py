@@ -2,7 +2,7 @@ import asyncio
 import base64
 import json
 import os
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import boto3
 import pytest
@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from app.core.llm import create_bedrock_model
 from app.playground import app
+from app.runtime import graph
 from app.runtime.demo import main
 
 
@@ -206,7 +207,8 @@ def test_bedrock_truncated_reply_is_not_completed(aws_client, capsys):
     assert "미완성 답변" not in output
 
 
-def test_voice_uses_v4_only_for_streamed_final_sentences(aws_client, monkeypatch, elevenlabs):
+@pytest.mark.parametrize("busy", [False, True])
+def test_voice_uses_v4_only_for_streamed_final_sentences(aws_client, monkeypatch, elevenlabs, busy):
     monkeypatch.setenv("AWS_CONFIG_FILE", os.devnull)
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", os.devnull)
     monkeypatch.delenv("HEARTS_BROWSER", raising=False)
@@ -223,9 +225,16 @@ def test_voice_uses_v4_only_for_streamed_final_sentences(aws_client, monkeypatch
     first["output"]["message"]["content"].insert(0, {"text": "내부 조회 문구."})
     decisions = iter([first, response({"text": "READY"}, "end_turn")])
     requests = []
+    wait = AsyncMock()
+    monkeypatch.setattr(graph, "sleep", wait)
+    rejected = set()
 
     def intercept(model, params, **kwargs):
         body = json.loads(params["body"])
+        # 이미 조회한 자료가 있는 판단과 첫 스트림 요청만 한 번씩 거절한다.
+        if busy and requests and model.name not in rejected:
+            rejected.add(model.name)
+            raise ClientError({"Error": {"Code": "ThrottlingException"}}, model.name)
         requests.append((model.name, body))
         if model.name == "Converse":
             reply = next(decisions)
@@ -256,7 +265,9 @@ def test_voice_uses_v4_only_for_streamed_final_sentences(aws_client, monkeypatch
         client.meta.events.register("before-call.*.*", intercept)
 
     with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1)) as client:
-        response_data = client.post("/runs", json={"message": "화요일 일정", "voice": True})
+        response_data = client.post(
+            "/runs", json={"message": "화요일 일정", "voice": True, "voice_character": "man"}
+        )
         path = "/runs/" + response_data.json()["run_id"]
         raw = client.get(path + "/events").text
         assert client.get(path + "/events").text == raw
@@ -266,6 +277,10 @@ def test_voice_uses_v4_only_for_streamed_final_sentences(aws_client, monkeypatch
     assert result["summary"]["input_tokens"] == 32
     assert result["summary"]["output_tokens"] == 14
     assert result["summary"]["tool_calls"] == 1
+    assert len(result["lookups"]) == 1
+    assert wait.await_count == (2 if busy else 0)
+    assert rejected == ({"Converse", "ConverseStream"} if busy else set())
+    assert "model_failed" not in raw
     assert "내부 조회 문구" not in raw and "READY" not in raw
     assert [name for name, _ in requests] == [
         "Converse",
@@ -279,4 +294,8 @@ def test_voice_uses_v4_only_for_streamed_final_sentences(aws_client, monkeypatch
         {"text": text, "model_id": "eleven_v4"}
         for text in ("화요일 오전 10시입니다.", "팀 회의예요!")
     ]
+    assert all(
+        call.args[0].url.path.endswith("/PDoCXqBQFGsvfO0hNkEs/stream")
+        for call in elevenlabs.await_args_list
+    )
     assert raw.count("event: audio\n") == raw.count(base64.b64encode(b"\x11\x22").decode()) == 2

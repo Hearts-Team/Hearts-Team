@@ -103,6 +103,8 @@ result = await runtime.run(task, on_event=events.append)
 - 질문은 1~4,000자입니다. 요청마다 독립된 Task와 실행 ID를 만들며, 런타임에 같은 실행 ID를 전달합니다.
 - SSE의 `id`는 실행 안에서 1부터 증가합니다. 늦게 연결해도 처음부터 전달하고 재접속 시 `Last-Event-ID` 이후를 보냅니다. 연결을 닫아도 실행은 계속됩니다.
 - 서버 전체에서 동시에 최대 4개까지 실행하고 초과하면 429를 반환합니다. 50개를 넘으면 이미 끝난 가장 오래된 요청부터 제거합니다. 서버 재시작 시 기록이 사라집니다.
+- 실행을 접수한 뒤 Bedrock이 `ThrottlingException`으로 요청을 거절하면 서버가 같은 모델 단계만 최대 7회 재시도합니다. 실행 전체에서 재시도로 기다리는 시간은 최대 90초입니다. 클라이언트는 새 실행을 만들지 않고 기존 SSE를 계속 구독합니다.
+- 재시도 중에는 같은 `model_started`와 호출 번호를 유지합니다. 이미 실행한 도구를 반복하지 않으며, 최종 답변 스트림의 첫 조각을 받은 뒤에는 다시 시작하지 않습니다. 실행을 취소하면 대기도 중단됩니다.
 - `AgentEvent`에는 원문을 넣지 않습니다. 별도 결과에 포함하는 도구 입출력은 데모용 가상 일정으로 한정합니다.
 
 ### 음성 출력
@@ -115,7 +117,7 @@ result = await runtime.run(task, on_event=events.append)
 
 `voice`는 JSON 불리언입니다. 생략하거나 `false`로 보내면 기존 실행 이벤트와 `result`만 받고 음성을 합성하지 않습니다.
 `true`이면 최종 답변의 첫 문장이 완성되는 대로 전송하고, 다음 문장을 생성하는 동안 ElevenLabs에서 음성을 스트리밍합니다.
-앱은 전체화면 대화에서 전송할 때 저장된 캐릭터를 `voice_character`에 담습니다. `woman`과 `man`만 허용하며, 생략하면 기본 캐릭터인 `woman`을 사용합니다.
+앱은 전체화면 대화에 표시된 캐릭터를 `voice_character`에 담습니다. `woman`과 `man`만 허용하며, 생략하면 기본 캐릭터인 `woman`을 사용합니다.
 서버가 캐릭터별 Voice ID를 선택하며 모든 문장에 [Eleven v4](https://elevenlabs.io/docs/eleven-api/guides/how-to/text-to-speech/streaming)의 `eleven_v4`를 지정합니다. 요청에 `voice_id`나 `model_id`를 직접 넣으면 422를 반환합니다.
 Bedrock은 도구 판단과 최종 답변 생성을 분리하므로 모델 호출이 1회 늘며 기존 호출 한도에 포함됩니다.
 ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니다. `mode: "mock"`은 외부 호출 없이 문장 이벤트만 추가합니다.

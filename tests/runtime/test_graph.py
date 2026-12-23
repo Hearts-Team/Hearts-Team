@@ -3,12 +3,14 @@ from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
+from botocore.exceptions import ClientError
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from langchain_core.tools import tool
 
 from app.contracts import AgentEvent, Scope, Task, TaskStatus
-from app.runtime import AgentRuntime
+from app.core.config import BEDROCK_THROTTLE_DELAYS, MAX_THROTTLE_WAIT
+from app.runtime import AgentRuntime, graph
 
 
 @pytest.fixture
@@ -229,6 +231,107 @@ def test_failed_model_and_observer_keep_exception_text_private(task, caplog):
     assert result.status == TaskStatus.COMPLETED
     observer.assert_called_once()
     assert "private-" not in caplog.text
+
+
+def rejected(code="ThrottlingException", operation="Converse"):
+    return ClientError({"Error": {"Code": code, "Message": "private-model"}}, operation)
+
+
+def test_throttle_retries_span_a_minute_then_stop(task, monkeypatch, caplog):
+    wait = AsyncMock()
+    monkeypatch.setattr(graph, "sleep", wait)
+    model = model_with()
+    model.ainvoke.side_effect = rejected()
+    runtime = AgentRuntime(model, throttle_delays=BEDROCK_THROTTLE_DELAYS)
+    events = []
+    result = asyncio.run(runtime.run(task, on_event=events.append))
+    assert result.status == TaskStatus.FAILED
+    assert result.message == graph.BUSY_MESSAGE
+    assert model.ainvoke.await_count == 8
+    waits = [c.args[0] for c in wait.await_args_list]
+    assert 60 < sum(waits) <= 70
+    for delay, base in zip(waits, BEDROCK_THROTTLE_DELAYS, strict=True):
+        assert base <= delay < base + 1
+    assert [e.event_type for e in events] == [
+        "task_started",
+        "model_started",
+        "model_failed",
+        "task_failed",
+    ]
+    assert "private-model" not in caplog.text + str(events)
+
+
+def test_wait_budget_is_shared_across_steps_but_not_runs(task, monkeypatch):
+    wait = AsyncMock()
+    monkeypatch.setattr(graph, "sleep", wait)
+    replies = [rejected(), lookup("once"), rejected(), rejected()]
+    model = model_with(*replies, *replies)
+    runtime = AgentRuntime(model, read_tools=[read_calendar], throttle_delays=(60, 60))
+    for _ in range(2):
+        events = []
+        result = asyncio.run(runtime.run(task, on_event=events.append))
+        assert result.message == graph.BUSY_MESSAGE
+        assert events[-1].tool_calls == 1
+        assert events[-1].model_calls == 2
+    assert wait.await_count == 4
+    assert sum(c.args[0] for c in wait.await_args_list) == pytest.approx(2 * MAX_THROTTLE_WAIT)
+
+
+@pytest.mark.parametrize(
+    "error", [rejected("AccessDeniedException"), rejected("ValidationException"), TimeoutError()]
+)
+def test_unrelated_failures_are_not_retried(task, monkeypatch, error):
+    wait = AsyncMock()
+    monkeypatch.setattr(graph, "sleep", wait)
+    model = model_with(error)
+    runtime = AgentRuntime(model, throttle_delays=BEDROCK_THROTTLE_DELAYS)
+    result = asyncio.run(runtime.run(task))
+    assert result.message == "모델 호출에 실패했습니다."
+    model.ainvoke.assert_awaited_once()
+    wait.assert_not_awaited()
+
+
+def test_throttle_after_first_chunk_never_replays_speech(task, monkeypatch):
+    wait = AsyncMock()
+    monkeypatch.setattr(graph, "sleep", wait)
+    model = model_with()
+
+    async def partial(messages):
+        yield AIMessageChunk(content="첫 문장.")
+        raise rejected(operation="ConverseStream")
+
+    model.astream = Mock(side_effect=partial)
+    output = Mock()
+    runtime = AgentRuntime(model, throttle_delays=BEDROCK_THROTTLE_DELAYS)
+    result = asyncio.run(runtime.run(task, answer_stream=output))
+    assert result.status == TaskStatus.FAILED
+    output.feed.assert_called_once_with("첫 문장.")
+    model.astream.assert_called_once()
+    wait.assert_not_awaited()
+
+
+def test_cancel_while_throttled_stops_pending_retry(task, monkeypatch):
+    events = []
+    model = model_with(rejected(), AIMessage(content="늦은 답변"))
+    runtime = AgentRuntime(model, throttle_delays=BEDROCK_THROTTLE_DELAYS)
+
+    async def scenario():
+        started = asyncio.Event()
+
+        async def wait(delay):
+            started.set()
+            await asyncio.Future()
+
+        monkeypatch.setattr(graph, "sleep", wait)
+        running = asyncio.create_task(runtime.run(task, on_event=events.append))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+
+    asyncio.run(scenario())
+    model.ainvoke.assert_awaited_once()
+    assert [e.event_type for e in events[-2:]] == ["model_cancelled", "task_cancelled"]
 
 
 @pytest.mark.parametrize("stage", ["model", "tool"])

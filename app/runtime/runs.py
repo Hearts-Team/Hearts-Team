@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel
 
 from app.contracts import AgentEvent, Scope, Task, TaskResult, TaskStatus
-from app.core.config import BedrockConfigError
+from app.core.config import BEDROCK_THROTTLE_DELAYS, BedrockConfigError
 from app.integration.connectors.kat import CallSpec
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_RULES, browser_tool, build_browser_model
@@ -157,7 +157,11 @@ class Run:
                         build_browser_model, self.task, self._browser_progress, transport.SOCKET_DIR
                     )
                 )
-            agent = AgentRuntime(model, read_tools=tools)
+            agent = AgentRuntime(
+                model,
+                read_tools=tools,
+                throttle_delays=BEDROCK_THROTTLE_DELAYS if self.mode == "bedrock" else (),
+            )
             result = await agent.run(
                 self.task,
                 on_event=self._record,
