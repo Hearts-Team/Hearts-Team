@@ -95,15 +95,43 @@ result = await runtime.run(task, on_event=events.append)
 | --- | --- |
 | `POST /runs` | `{"message":"화요일 일정 알려 줘","mode":"mock"}`를 보내면 202와 서버가 발급한 run_id, task_id를 반환합니다. |
 | `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. |
-| `GET /runs/{run_id}/events` | SSE로 AgentEvent를 순서대로 보내고 마지막에 이름이 result인 이벤트로 조회 응답을 보냅니다. |
+| `GET /runs/{run_id}/events` | SSE로 AgentEvent와 요청한 음성 출력을 보내고 마지막에 `result`로 조회 응답을 보냅니다. |
 | `POST /runs/{run_id}/cancel` | 실행을 중지합니다. 이미 종료된 요청은 기존 결과를 반환합니다. 이미 전송된 추론은 과금될 수 있습니다. |
 | `GET /config` | 모델 ID, 시스템 프롬프트, 등록된 도구, 호출 한도를 확인합니다. |
 
 - Playground와 실행 API의 기본 모델은 Bedrock입니다. `POST /runs`와 `POST /api/runs`에서 `mode`를 생략하면 서버의 AWS 설정으로 Bedrock을 호출하며 추론 요금이 발생할 수 있습니다. 설정이 없으면 실행이 실패합니다. 오프라인 테스트는 `"mode": "mock"`을 지정하세요.
 - 질문은 1~4,000자입니다. 요청마다 독립된 Task와 실행 ID를 만들며, 런타임에 같은 실행 ID를 전달합니다.
-- SSE의 id는 sequence입니다. 늦게 연결해도 처음부터 전달하고 재접속 시 Last-Event-ID 이후를 보냅니다. 연결을 닫아도 실행은 계속됩니다.
+- SSE의 `id`는 실행 안에서 1부터 증가합니다. 늦게 연결해도 처음부터 전달하고 재접속 시 `Last-Event-ID` 이후를 보냅니다. 연결을 닫아도 실행은 계속됩니다.
 - 서버 전체에서 동시에 최대 4개까지 실행하고 초과하면 429를 반환합니다. 50개를 넘으면 이미 끝난 가장 오래된 요청부터 제거합니다. 서버 재시작 시 기록이 사라집니다.
-- 이벤트에는 원문을 넣지 않습니다. 별도 결과에 포함하는 도구 입출력은 데모용 가상 일정으로 한정합니다.
+- `AgentEvent`에는 원문을 넣지 않습니다. 별도 결과에 포함하는 도구 입출력은 데모용 가상 일정으로 한정합니다.
+
+### 음성 출력
+
+기기에서 음성 인식을 끝내고 `POST /api/runs` 또는 `POST /runs`에 텍스트를 보냅니다.
+
+```json
+{"message":"화요일 일정 알려 줘","voice":true,"voice_character":"man"}
+```
+
+`voice`는 JSON 불리언입니다. 생략하거나 `false`로 보내면 기존 실행 이벤트와 `result`만 받고 음성을 합성하지 않습니다.
+`true`이면 최종 답변의 첫 문장이 완성되는 대로 전송하고, 다음 문장을 생성하는 동안 ElevenLabs에서 음성을 스트리밍합니다.
+앱은 전체화면 대화에서 전송할 때 저장된 캐릭터를 `voice_character`에 담습니다. `woman`과 `man`만 허용하며, 생략하면 기본 캐릭터인 `woman`을 사용합니다.
+서버가 캐릭터별 Voice ID를 선택하며 모든 문장에 [Eleven v4](https://elevenlabs.io/docs/eleven-api/guides/how-to/text-to-speech/streaming)의 `eleven_v4`를 지정합니다. 요청에 `voice_id`나 `model_id`를 직접 넣으면 422를 반환합니다.
+Bedrock은 도구 판단과 최종 답변 생성을 분리하므로 모델 호출이 1회 늘며 기존 호출 한도에 포함됩니다.
+ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니다. `mode: "mock"`은 외부 호출 없이 문장 이벤트만 추가합니다.
+
+음성 출력 이벤트의 `data`는 모두 `run_id`와 1부터 시작하는 `sentence_id`를 담은 JSON입니다.
+
+| SSE 이벤트 | 추가 필드와 처리 |
+| --- | --- |
+| `sentence` | `text`는 완성된 문장입니다. 줄바꿈도 경계로 사용하며 정상 종료 시 문장부호가 없는 마지막 부분도 보냅니다. |
+| `audio` | `audio`를 Base64 디코딩해 도착 순서대로 재생합니다. `format`은 `pcm_s16le`, `sample_rate`는 `16000`입니다. 헤더 없는 모노 PCM이며 한 문장에 여러 조각이 올 수 있습니다. |
+| `audio_end` | 해당 문장의 음성 전송이 끝났습니다. 다음 문장의 텍스트는 먼저 도착할 수 있습니다. |
+| `audio_error` | 합성 실패나 한도 초과로 해당 문장부터 음성 전송을 중단합니다. 텍스트와 최종 결과는 계속 보냅니다. |
+
+- 키가 없거나 합성이 실패하면 `audio_error` 이후 텍스트 답변만 계속합니다. 다른 모델로 전환하지 않습니다. 한 문장에 최대 3,000자, 한 실행에 최대 32회, PCM 4 MiB까지 지원합니다.
+- 재접속 시 마지막으로 처리한 SSE `id`를 보냅니다. `AgentEvent.sequence`는 실행 추적만 세므로 음성 모드에서는 `id`와 달라질 수 있습니다. 재전송할 때 다시 합성하지 않습니다.
+- 마지막 `result`에는 전체 답변이 들어 있습니다. 이미 재생한 문장을 다시 읽지 마세요. 실행을 취소하면 남은 합성도 중단합니다. 이미 보낸 Bedrock 및 ElevenLabs 요청에는 비용이 발생할 수 있습니다.
 
 ### 공용 웹 탐색
 

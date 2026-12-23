@@ -1,0 +1,96 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Hearts dev PostgreSQL nightly backup and isolated restore check
+Parameters:
+  InstanceId:
+    Type: AWS::EC2::Instance::Id
+  HostRoleArn:
+    Type: String
+    AllowedPattern: 'arn:aws:iam::[0-9]{12}:role/hearts-dev-HostRole-[a-zA-Z0-9]+'
+  BackupScript:
+    Type: String
+    MaxLength: 4096
+
+Resources:
+  Backups:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireAgentBackups
+            Status: Enabled
+            Prefix: agent/
+            ExpirationInDays: 7
+  BackupPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Backups
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: RequireTLS
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt Backups.Arn
+              - !Sub '${Backups.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+          - Sid: UploadNewDumps
+            Effect: Allow
+            Principal: {AWS: !Ref HostRoleArn}
+            Action: s3:PutObject
+            Resource: !Sub '${Backups.Arn}/agent/*.dump'
+            Condition:
+              StringEquals:
+                s3:if-none-match: '*'
+          - Sid: ReadForRestoreCheck
+            Effect: Allow
+            Principal: {AWS: !Ref HostRoleArn}
+            Action: s3:GetObject
+            Resource: !Sub '${Backups.Arn}/agent/*.dump'
+  DailyBackup:
+    Type: AWS::SSM::Association
+    DependsOn: BackupPolicy
+    Properties:
+      Name: AWS-RunShellScript
+      AssociationName: hearts-dev-postgres-backup
+      ScheduleExpression: 'cron(0 18 * * ? *)'
+      ApplyOnlyAtCronInterval: false
+      WaitForSuccessTimeoutSeconds: 600
+      Targets:
+        - Key: InstanceIds
+          Values: [!Ref InstanceId]
+      Parameters:
+        executionTimeout: ['480']
+        commands:
+          - !Sub |
+            set -eu
+            cd /opt/hearts
+            export PATH=/snap/bin:/usr/local/bin:/usr/bin:/bin
+            script=$(cat <<'HEARTS_BACKUP'
+            ${BackupScript}
+            HEARTS_BACKUP
+            )
+            # Keep the program separate from stdin consumed by docker exec -i.
+            flock -n .postgres-backup.lock bash -c "$script" hearts-backup '${Backups}' '${AWS::Region}' </dev/null
+Outputs:
+  BackupBucket:
+    Value: !Ref Backups
+  AssociationId:
+    Value: !GetAtt DailyBackup.AssociationId

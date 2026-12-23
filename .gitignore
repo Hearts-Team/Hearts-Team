@@ -38,3 +38,7 @@ browser-profile/
 # 로컬에서 개발자에게 전달할 원문과 서버 등록용 해시 목록
 *.hearts-key
 *.hearts-keys.sql
+
+# Local PostgreSQL backup scratch files
+.pg-backup.*/
+*.dump

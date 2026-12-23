@@ -73,6 +73,12 @@ SSE는 헤더를 보낼 수 있는 클라이언트로 구독한다. 브라우저
 API 클라이언트는 Origin을 생략할 수 있으며, 전송한다면 서버와 같은 HTTPS Origin이어야 한다.
 `mode`를 생략하면 기본값인 `bedrock`으로 실행한다. 서버에 Bedrock 설정이 필요하며 추론 비용이 발생할 수 있다. AWS 호출 없이 테스트하려면 예시처럼 `"mode": "mock"`을 명시한다.
 
+앱에서 음성 출력을 켜려면 `POST /api/runs`에 `{"message":"화요일 일정 알려줘","voice":true,"voice_character":"woman"}`을 보내고
+`GET /api/runs/{run_id}/events`를 구독한다. 음성 인식은 기기에서 처리한다.
+Bedrock 모드에서는 [문장과 Eleven v4 음성](interfaces.md#음성-출력)이 순서대로 오며 추가 추론 및 합성 비용이 발생할 수 있다.
+`voice_character`는 `woman`(기본값) 또는 `man`이다. ElevenLabs 키는 서버에서만 관리한다.
+`voice`를 생략하거나 `false`로 보내면 기존 텍스트 응답을 받는다.
+
 - 키 누락, 오류, 만료, 폐기는 401이다. 프록시 또는 Origin 검증 실패는 403이다.
 - 다른 개발자나 Playground에서 시작한 실행은 404다. 같은 개발자 식별자로 발급한 키는 API 기록을 공유한다.
 - 모든 실행은 기존 프로세스의 동시 실행 한도와 보관 정책을 공유한다. DB에는 실행 원문을 저장하지 않는다.

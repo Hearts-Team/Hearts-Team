@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import os
 from unittest.mock import Mock
@@ -10,8 +11,10 @@ from botocore.awsrequest import AWSResponse
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from botocore.session import Session
+from fastapi.testclient import TestClient
 
 from app.core.llm import create_bedrock_model
+from app.playground import app
 from app.runtime.demo import main
 
 
@@ -201,3 +204,79 @@ def test_bedrock_truncated_reply_is_not_completed(aws_client, capsys):
     output = capsys.readouterr().out
     assert "[failed]" in output
     assert "미완성 답변" not in output
+
+
+def test_voice_uses_v4_only_for_streamed_final_sentences(aws_client, monkeypatch, elevenlabs):
+    monkeypatch.setenv("AWS_CONFIG_FILE", os.devnull)
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", os.devnull)
+    monkeypatch.delenv("HEARTS_BROWSER", raising=False)
+    session = Session()
+    clients = {
+        name: session.create_client(
+            name, region_name="ap-northeast-2", config=Config(signature_version=UNSIGNED)
+        )
+        for name in ("bedrock", "bedrock-runtime")
+    }
+    aws_client.side_effect = lambda service_name, **kw: clients[service_name]
+    tool = {"toolUseId": "demo", "name": "get_schedule", "input": {"day": "화요일"}}
+    first = response({"toolUse": tool}, "tool_use")
+    first["output"]["message"]["content"].insert(0, {"text": "내부 조회 문구."})
+    decisions = iter([first, response({"text": "READY"}, "end_turn")])
+    requests = []
+
+    def intercept(model, params, **kwargs):
+        body = json.loads(params["body"])
+        requests.append((model.name, body))
+        if model.name == "Converse":
+            reply = next(decisions)
+        elif model.name == "ConverseStream":
+            reply = {
+                "stream": iter(
+                    [
+                        {"messageStart": {"role": "assistant"}},
+                        *[
+                            {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": text}}}
+                            for text in ["화요일 오전 ", "10시입니다.", " 팀 회의예요!"]
+                        ],
+                        {"contentBlockStop": {"contentBlockIndex": 0}},
+                        {"messageStop": {"stopReason": "end_turn"}},
+                        {
+                            "metadata": {
+                                "usage": {"inputTokens": 12, "outputTokens": 4, "totalTokens": 16}
+                            }
+                        },
+                    ]
+                )
+            }
+        else:
+            pytest.fail(f"예상하지 않은 AWS 호출: {model.name}")
+        return AWSResponse(params["url"], 200, {}, None), reply
+
+    for client in clients.values():
+        client.meta.events.register("before-call.*.*", intercept)
+
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1)) as client:
+        response_data = client.post("/runs", json={"message": "화요일 일정", "voice": True})
+        path = "/runs/" + response_data.json()["run_id"]
+        raw = client.get(path + "/events").text
+        assert client.get(path + "/events").text == raw
+        result = client.get(path).json()
+    assert result["message"] == "화요일 오전 10시입니다. 팀 회의예요!"
+    assert result["summary"]["model_calls"] == 3
+    assert result["summary"]["input_tokens"] == 32
+    assert result["summary"]["output_tokens"] == 14
+    assert result["summary"]["tool_calls"] == 1
+    assert "내부 조회 문구" not in raw and "READY" not in raw
+    assert [name for name, _ in requests] == [
+        "Converse",
+        "Converse",
+        "ConverseStream",
+    ]
+    final = requests[2][1]
+    assert "toolConfig" not in final and final["projectIdentifier"] == "proj_test"
+    assert "오전 10시 팀 회의" in final["messages"][-1]["content"][0]["text"]
+    assert [json.loads(call.args[0].content) for call in elevenlabs.await_args_list] == [
+        {"text": text, "model_id": "eleven_v4"}
+        for text in ("화요일 오전 10시입니다.", "팀 회의예요!")
+    ]
+    assert raw.count("event: audio\n") == raw.count(base64.b64encode(b"\x11\x22").decode()) == 2

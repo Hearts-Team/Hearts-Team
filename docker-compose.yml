@@ -16,6 +16,7 @@ services:
       AWS_REGION: "${AWS_REGION:-ap-northeast-2}"
       BEDROCK_MODEL_ID: "${BEDROCK_MODEL_ID:-global.amazon.ergo-1.0}"
       BEDROCK_BROWSER_MODEL_ID: "${BEDROCK_BROWSER_MODEL_ID:-apac.amazon.nova-lite-v1:0}"
+      ELEVENLABS_API_KEY: "${ELEVENLABS_API_KEY:-}"
     volumes:
       - browser-ipc:/run/hearts-browser
     ports:

@@ -1,6 +1,7 @@
 """개발 서버의 실행 단위. 한 프로세스에서만 유지한다."""
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from typing import Literal
 from uuid import UUID, uuid4
@@ -11,6 +12,7 @@ from app.contracts import AgentEvent, Scope, Task, TaskResult, TaskStatus
 from app.core.config import BedrockConfigError
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_RULES, browser_tool, build_browser_model
+from app.interaction.voice import VoiceCharacter, VoiceOutput
 
 from .demo import DemoModel, schedule_tool
 from .graph import AgentRuntime
@@ -49,7 +51,15 @@ def build_model(mode: Mode):
 class Run:
     """실행을 먼저 시작하고 늦게 연결된 SSE 구독자에게도 처음부터 전달한다."""
 
-    def __init__(self, message: str, mode: Mode, scope: Scope):
+    def __init__(
+        self,
+        message: str,
+        mode: Mode,
+        scope: Scope,
+        *,
+        voice: bool = False,
+        voice_character: VoiceCharacter = "woman",
+    ):
         self.id = uuid4()
         self.task = Task(
             task_id=uuid4(),
@@ -58,7 +68,9 @@ class Run:
             goal=message,
         )
         self.mode = mode
-        self.events: list[AgentEvent] = []
+        self.events: list[str] = []
+        self.summary: AgentEvent | None = None
+        self.voice_character = voice_character if voice else None
         self.lookups: list[Lookup] = []
         self.result: TaskResult | None = None
         self.frame = 0
@@ -84,11 +96,18 @@ class Run:
             status=self.result.status if self.result else TaskStatus.RUNNING,
             message=self.result.message if self.result else None,
             lookups=self.lookups if self.result else [],
-            summary=self.events[-1] if self.result and self.events else None,
+            summary=self.summary if self.result else None,
         )
 
     def _record(self, event: AgentEvent) -> None:
-        self.events.append(event)
+        self.summary = event
+        self.events.append(f"data: {event.model_dump_json(exclude_none=True)}")
+        self.changed.set()
+
+    def _output(self, name: str, **fields) -> None:
+        # 답변과 음성은 실행 추적(AgentEvent)에 넣지 않는다.
+        data = json.dumps({"run_id": str(self.id), **fields}, ensure_ascii=False)
+        self.events.append(f"event: {name}\ndata: {data}")
         self.changed.set()
 
     def _lookup(self, day: str, result: str) -> None:
@@ -106,6 +125,13 @@ class Run:
         self.changed.set()
 
     async def _execute(self) -> None:
+        output = (
+            VoiceOutput(
+                self._output, synthesize=self.mode == "bedrock", character=self.voice_character
+            )
+            if self.voice_character is not None
+            else None
+        )
         try:
             # SDK 인증 확인 중에도 다른 요청과 취소를 처리할 수 있게 한다.
             model = await asyncio.to_thread(build_model, self.mode)
@@ -118,7 +144,16 @@ class Run:
                     )
                 )
             agent = AgentRuntime(model, read_tools=tools)
-            self.result = await agent.run(self.task, on_event=self._record, run_id=self.id)
+            result = await agent.run(
+                self.task,
+                on_event=self._record,
+                run_id=self.id,
+                answer_stream=output if self.mode == "bedrock" else None,
+            )
+            if output and self.mode == "mock" and result.status == TaskStatus.COMPLETED:
+                output.feed(result.message)
+                await output.finish()
+            self.result = result
             self.changed.set()
         except asyncio.CancelledError:
             self._finish(TaskStatus.CANCELLED, "실행을 중지했습니다.")
@@ -132,6 +167,8 @@ class Run:
 
         finally:
             self.jpeg = None
+            if output:
+                await output.cancel()
 
     async def cancel(self) -> None:
         if not self.worker.done() and not self.worker.cancelling():
@@ -145,7 +182,7 @@ class Run:
             while offset < len(self.events):
                 event = self.events[offset]
                 offset += 1
-                yield f"id: {offset}\ndata: {event.model_dump_json(exclude_none=True)}\n\n"
+                yield f"id: {offset}\n{event}\n\n"
             if self.result is not None:
                 yield f"event: result\ndata: {self.view().model_dump_json()}\n\n"
                 return

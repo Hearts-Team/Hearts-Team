@@ -69,7 +69,7 @@ Compose 원본은 Actions 아티팩트와 SSM 명령에 남습니다. 비밀값�
 호스트에 영향을 주는 볼륨 마운트, 포트, 실행 권한 변경은 머지 전에 검토합니다.
 API 기동이나 상태 확인에 실패하면 이전 Compose 파일과 이미지로 복구를 시도하고 배포는 실패로 표시합니다.
 PostgreSQL은 교체하지 않습니다. 볼륨은 같은 서버에서 유지되지만 백업이 아니므로
-서버를 교체하거나 삭제하기 전에 데이터를 따로 보존합니다. 서버에서 `down --volumes`를 실행하지 않습니다.
+서버를 교체하거나 삭제하기 전에 [공용 PostgreSQL 백업과 복구](postgres-backup.md)에서 마지막 성공 시각과 복구 결과를 확인합니다. 서버에서 `down --volumes`를 실행하지 않습니다.
 
 ### 개발 이미지 자동 정리
 
@@ -246,11 +246,12 @@ Nginx는 CI/CD 배포 대상에서 제외되어 있습니다. 기존 설정으�
 )
 ```
 
-- `HostRole`에 지정한 프로젝트와 [Ergo 글로벌 추론 프로필](https://docs.aws.amazon.com/bedrock/latest/userguide/global-cross-region-inference.html)용 `bedrock:InvokeModel` 권한이 추가됩니다. 글로벌 추론은 해외에서 처리될 수 있습니다.
+- `HostRole`에 지정한 프로젝트와 [Ergo 글로벌 추론 프로필](https://docs.aws.amazon.com/bedrock/latest/userguide/global-cross-region-inference.html)용 `bedrock:InvokeModel`, `bedrock:InvokeModelWithResponseStream` 권한이 추가됩니다. 글로벌 추론은 해외에서 처리될 수 있습니다.
+- [음성 출력](interfaces.md#음성-출력)에는 Bedrock 스트리밍 추론 권한과 [ElevenLabs API 키](https://elevenlabs.io/app/developers/api-keys)가 필요합니다. Text to Speech 권한을 부여하고 서버의 `.env`(공용 서버는 `/opt/hearts/.env`)에 `ELEVENLABS_API_KEY`를 설정합니다. 키는 API 컨테이너에만 전달합니다. 새 앱에서 보내는 `voice_character` 필드를 처리할 수 있도록 서버를 먼저 업데이트합니다.
 - `DevHost`는 IMDSv2를 유지하고 [컨테이너용 응답 홉 제한](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html)을 2로 조정합니다. 같은 EC2에서 메타데이터에 접근할 수 있는 다른 컨테이너도 호스트 역할을 사용할 수 있습니다.
 - 실행 전에 변경 세트에서 `DevHost`의 변경이 `MetadataOptions`에 한정되는지 확인합니다. AMI 변경이나 인스턴스 교체가 보이면 실행을 보류합니다.
 - `UPDATE_COMPLETE` 이후 EC2의 `/opt/hearts/.env`에 같은 `BEDROCK_PROJECT_ID`를 지정하고 최신 `dev`를 다시 배포합니다. CloudFormation은 서버의 환경 파일을 수정하지 않습니다. 개인 AWS 키나 프로필은 전달하지 않습니다.
-- `BedrockProjectId`를 빈 값으로 지정하면 이 템플릿의 Bedrock 권한이 제거되고 홉 제한이 1로 복원됩니다. 새 스택의 기본값도 빈 값입니다.
+- `BedrockProjectId`를 빈 값으로 지정하면 이 템플릿의 Bedrock과 Polly 권한이 제거되고 홉 제한이 1로 복원됩니다. 새 스택의 기본값도 빈 값입니다.
 
 ### 운영 범위
 
