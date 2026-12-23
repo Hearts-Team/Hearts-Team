@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
@@ -9,10 +10,12 @@ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.contracts import ApprovalStatus
 from app.interaction.computer_use import transport
 from app.interaction.voice import VoiceCharacter
 
-from .runs import Mode, Run, RunView
+from .checkpoint import open_storage
+from .runs import Mode, Run, RunView, restore_runs
 
 MAX_RUNS = 50
 MAX_ACTIVE = 4
@@ -21,15 +24,21 @@ NOT_FOUND = {404: {"description": "실행 기록이 없거나 만료되었습니
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    runs: dict[UUID, Run] = {}
-    server = await transport.start_egress(transport.SOCKET_DIR) if transport.enabled() else None
-    try:
-        yield {"runs": runs}
-    finally:
-        if server:
-            server.close()
-            await server.wait_closed()
-        await asyncio.gather(*(run.cancel() for run in runs.values() if not run.worker.done()))
+    phone = getattr(app.state, "phone", None)
+    async with open_storage() as storage:
+        if phone:
+            await phone.restore(storage.store)
+        server = await transport.start_egress(transport.SOCKET_DIR) if transport.enabled() else None
+        runs = await restore_runs(storage, phone)
+        try:
+            yield {"runs": runs, "storage": storage}
+        finally:
+            if server:
+                server.close()
+                await server.wait_closed()
+            await asyncio.gather(*(run.suspend() for run in runs.values()))
+            if phone:
+                await phone.drain()
 
 
 router = APIRouter(prefix="/runs", tags=["Agent Loop"])
@@ -48,6 +57,17 @@ class StartRun(BaseModel):
         default="woman",
         description="음성 출력에 사용할 캐릭터입니다. voice가 false이면 합성하지 않습니다.",
     )
+
+
+class DecideRun(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    approval_id: UUID = Field(description="사용자가 확인한 승인안의 ID")
+    approve: bool = Field(strict=True)
+
+
+def check_capacity(runs: dict[UUID, Run]) -> None:
+    if sum(run.active for run in runs.values()) >= MAX_ACTIVE:
+        raise HTTPException(429, "실행 중인 요청이 많습니다. 잠시 후 다시 시도하세요.")
 
 
 def get_run(request: Request, run_id: UUID) -> Run:
@@ -77,10 +97,11 @@ CurrentRun = Annotated[Run, Depends(get_run)]
 )
 async def start_run(body: StartRun, request: Request) -> RunView:
     runs: dict[UUID, Run] = request.state.runs
-    if sum(run.result is None for run in runs.values()) >= MAX_ACTIVE:
-        raise HTTPException(429, "실행 중인 요청이 많습니다. 잠시 후 다시 시도하세요.")
+    check_capacity(runs)
     if len(runs) >= MAX_RUNS:
-        oldest = next(key for key, run in runs.items() if run.result is not None)
+        oldest = next((key for key, run in runs.items() if run.result is not None), None)
+        if oldest is None:
+            raise HTTPException(429, "승인을 기다리는 요청이 많습니다. 먼저 처리해 주세요.")
         del runs[oldest]
     run = Run(
         body.message,
@@ -89,6 +110,7 @@ async def start_run(body: StartRun, request: Request) -> RunView:
         voice=body.voice,
         voice_character=body.voice_character,
         phone=getattr(request.app.state, "phone", None),
+        storage=request.state.storage,
     )
     runs[run.id] = run
     return run.view()
@@ -107,19 +129,44 @@ async def get_status(run: CurrentRun, after: int | None = None) -> RunView:
         **NOT_FOUND,
         400: {"description": "Last-Event-ID가 실행 이벤트 범위를 벗어났습니다."},
         200: {
-            "description": "실행 이벤트와 최종 result. voice 요청은 sentence, audio, audio_end, audio_error를 추가로 전송합니다.",
+            "description": (
+                "실행 이벤트와 최종 result를 전송합니다. 승인이 필요하면 approval을, "
+                "voice 요청 시 sentence, audio, audio_end, audio_error를 추가로 전송합니다."
+            ),
             "content": {"text/event-stream": {"schema": {"type": "string"}}},
         },
     },
 )
 async def events(run: CurrentRun, last_event_id: Annotated[int, Header(ge=0)] = 0):
-    if last_event_id > len(run.events):
+    if last_event_id > len(run.events) and not run.restored:
         raise HTTPException(400, "실행 이벤트 범위를 벗어났습니다.")
+    # 갑자기 재시작되면 마지막 저장 이후의 이벤트가 없을 수 있다. 남은 지점부터 이어 보낸다.
     return StreamingResponse(
-        run.stream(last_event_id),
+        run.stream(min(last_event_id, len(run.events))),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )
+
+
+@router.post(
+    "/{run_id}/decision",
+    summary="도구 실행 승인 또는 거절",
+    responses={
+        **NOT_FOUND,
+        409: {"description": "이미 처리했거나 만료된 승인안"},
+        429: {"description": "동시 실행 한도 초과"},
+    },
+)
+async def decide_run(body: DecideRun, run: CurrentRun, request: Request) -> RunView:
+    approval = run.approval
+    if not run.waiting or approval.approval_id != body.approval_id:
+        raise HTTPException(409, "이미 처리했거나 만료된 요청입니다.")
+    if datetime.now(UTC) >= approval.expires_at:
+        run.decide(ApprovalStatus.EXPIRED)
+        raise HTTPException(409, "이미 처리했거나 만료된 요청입니다.")
+    check_capacity(request.state.runs)
+    run.decide(ApprovalStatus.APPROVED if body.approve else ApprovalStatus.REJECTED)
+    return run.view()
 
 
 @router.post("/{run_id}/cancel", summary="실행 취소", responses=NOT_FOUND)

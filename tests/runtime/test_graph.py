@@ -9,6 +9,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from langchain_core.tools import tool
 
 from app.contracts import AgentEvent, Scope, Task, TaskStatus
+from app.contracts.interfaces import ToolSpec
 from app.core.config import BEDROCK_THROTTLE_DELAYS, MAX_THROTTLE_WAIT
 from app.runtime import AgentRuntime, graph
 
@@ -52,7 +53,7 @@ def test_direct_answer_preserves_task_and_constraints(task):
 
 def test_each_observation_goes_back_to_model(task):
     model = model_with(lookup("a"), lookup("b"), AIMessage(content="오후 2시에 면접이 있습니다."))
-    runtime = AgentRuntime(model, read_tools=[read_calendar])
+    runtime = AgentRuntime(model, tools=[ToolSpec(tool=read_calendar, needs_approval=False)])
     result = asyncio.run(runtime.run(task))
     assert result.status == TaskStatus.COMPLETED
     assert result.message == "오후 2시에 면접이 있습니다."
@@ -76,7 +77,7 @@ def test_default_budget_leaves_room_for_an_answer_after_20_sequential_tools(task
     model.astream = Mock(side_effect=stream)
     output = Mock(finish=AsyncMock()) if voice else None
     events = []
-    runtime = AgentRuntime(model, read_tools=[read_calendar])
+    runtime = AgentRuntime(model, tools=[ToolSpec(tool=read_calendar, needs_approval=False)])
     result = asyncio.run(runtime.run(task, on_event=events.append, answer_stream=output))
     assert result.status == TaskStatus.COMPLETED and result.message == "done"
     assert events[-1].tool_calls == 20
@@ -94,7 +95,7 @@ def test_default_tool_budget_is_cumulative_and_rejects_overflow_before_dispatch(
 
     model = model_with(batch(0, 10), batch(10, count), AIMessage(content="done"))
     events = []
-    runtime = AgentRuntime(model, read_tools=[read_calendar])
+    runtime = AgentRuntime(model, tools=[ToolSpec(tool=read_calendar, needs_approval=False)])
     result = asyncio.run(runtime.run(task, on_event=events.append))
     if count == 20:
         assert result.status == TaskStatus.COMPLETED
@@ -107,7 +108,7 @@ def test_default_tool_budget_is_cumulative_and_rejects_overflow_before_dispatch(
 def test_unknown_tool_stops_before_execution(task):
     model = model_with(lookup("a", "calendar_delete"))
     events = []
-    runtime = AgentRuntime(model, read_tools=[read_calendar])
+    runtime = AgentRuntime(model, tools=[ToolSpec(tool=read_calendar, needs_approval=False)])
     result = asyncio.run(runtime.run(task, on_event=events.append))
     assert events[-1].event_type == "task_failed"
     assert events[-1].tool_calls == 0
@@ -125,7 +126,7 @@ def test_tool_failure_is_not_reported_as_success(task):
 
     model = model_with(lookup("a", "unavailable"))
     events = []
-    runtime = AgentRuntime(model, read_tools=[unavailable])
+    runtime = AgentRuntime(model, tools=[ToolSpec(tool=unavailable, needs_approval=False)])
     result = asyncio.run(runtime.run(task, on_event=events.append))
     assert [e.event_type for e in events[-3:]] == ["tool_started", "tool_failed", "task_failed"]
     assert events[-1].failure == result.message
@@ -138,7 +139,9 @@ def test_tool_failure_is_not_reported_as_success(task):
 @pytest.mark.parametrize("limits", [{"max_model_calls": 2}, {"max_tool_calls": 1}])
 def test_loop_stops_before_another_tool_call(task, limits):
     model = model_with(lookup("a"), lookup("b"))
-    runtime = AgentRuntime(model, read_tools=[read_calendar], **limits)
+    runtime = AgentRuntime(
+        model, tools=[ToolSpec(tool=read_calendar, needs_approval=False)], **limits
+    )
     events = []
     result = asyncio.run(runtime.run(task, on_event=events.append))
     assert events[-1].tool_calls == 1
@@ -155,7 +158,9 @@ def test_trace_records_actual_steps_and_usage_without_content(task):
         content="최종 응답",
         usage_metadata={"input_tokens": 25, "output_tokens": 7, "total_tokens": 32},
     )
-    runtime = AgentRuntime(model_with(first, last), read_tools=[read_calendar])
+    runtime = AgentRuntime(
+        model_with(first, last), tools=[ToolSpec(tool=read_calendar, needs_approval=False)]
+    )
     events = []
     result = asyncio.run(runtime.run(task, on_event=events.append))
 
@@ -200,7 +205,10 @@ def test_trace_records_actual_steps_and_usage_without_content(task):
 def test_missing_usage_is_not_counted_as_zero(task):
     first = lookup("a")
     first.usage_metadata = {"input_tokens": 10, "output_tokens": 4, "total_tokens": 14}
-    runtime = AgentRuntime(model_with(first, AIMessage(content="완료")), read_tools=[read_calendar])
+    runtime = AgentRuntime(
+        model_with(first, AIMessage(content="완료")),
+        tools=[ToolSpec(tool=read_calendar, needs_approval=False)],
+    )
     events = []
     asyncio.run(runtime.run(task, on_event=events.append))
     assert events[2].input_tokens == 10
@@ -228,7 +236,7 @@ def test_parallel_tool_calls_are_paired_in_completion_order(task):
         for key in ("private-first", "private-second")
     ]
     model = model_with(AIMessage(content="", tool_calls=calls), AIMessage(content="완료"))
-    runtime = AgentRuntime(model, read_tools=[fetch])
+    runtime = AgentRuntime(model, tools=[ToolSpec(tool=fetch, needs_approval=False)])
     result = asyncio.run(runtime.run(task, on_event=observe))
     assert result.status == TaskStatus.COMPLETED
     assert [(e.event_type, e.call_index) for e in events if e.tool_name] == [
@@ -307,7 +315,9 @@ def test_wait_budget_is_shared_across_steps_but_not_runs(task, monkeypatch):
     monkeypatch.setattr(graph, "sleep", wait)
     replies = [rejected(), lookup("once"), rejected(), rejected()]
     model = model_with(*replies, *replies)
-    runtime = AgentRuntime(model, read_tools=[read_calendar], throttle_delays=(60, 60))
+    runtime = AgentRuntime(
+        model, tools=[ToolSpec(tool=read_calendar, needs_approval=False)], throttle_delays=(60, 60)
+    )
     for _ in range(2):
         events = []
         result = asyncio.run(runtime.run(task, on_event=events.append))
@@ -395,7 +405,7 @@ def test_cancellation_is_traced_and_propagated(task, stage):
         if stage == "model":
             model.ainvoke.side_effect = block
 
-        runtime = AgentRuntime(model, read_tools=[wait_for_cancel])
+        runtime = AgentRuntime(model, tools=[ToolSpec(tool=wait_for_cancel, needs_approval=False)])
         running = asyncio.create_task(runtime.run(task, on_event=events.append))
         await asyncio.wait_for(entered.wait(), timeout=2)
         running.cancel()
