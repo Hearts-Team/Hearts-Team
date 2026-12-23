@@ -21,6 +21,7 @@ from app.core.config import MAX_MODEL_CALLS, MAX_TOOL_CALLS, BedrockConfig, Bedr
 from app.core.database import key_database
 from app.core.developer_keys import authenticate, install_key_management, session_owner
 from app.core.playground_sessions import PlaygroundSessions
+from app.developer_openapi import SCHEMA_PATH, Config, developer_schema
 from app.runtime.demo import get_schedule
 from app.runtime.graph import SYSTEM_PROMPT
 from app.runtime.router import lifespan, router
@@ -85,7 +86,7 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
         api = path.startswith("/api/")
         if not trusted(request, api):
             return JSONResponse({"detail": "인증 프록시를 확인하세요."}, status_code=403)
-        if path in PUBLIC_ASSETS and request.method in {"GET", "HEAD"}:
+        if (path in PUBLIC_ASSETS or path == SCHEMA_PATH) and request.method in {"GET", "HEAD"}:
             return await call_next(request)
 
         if path == "/logout" and request.method == "POST":
@@ -155,7 +156,7 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
 
     endpoints = APIRouter()
 
-    @endpoints.get("/config")
+    @endpoints.get("/config", response_model=Config, tags=["설정"], summary="서버 설정 조회")
     async def config(request: Request):
         try:
             model_id = BedrockConfig.from_env().model_id
@@ -187,7 +188,23 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
     routes = APIRouter(lifespan=playground_lifespan)
     routes.include_router(endpoints)
     if engine is not None:
-        routes.include_router(endpoints, prefix="/api")
+        api = APIRouter(
+            prefix="/api",
+            responses={
+                401: {"description": "개인 API 키 누락, 오류, 만료 또는 폐기"},
+                403: {"description": "프록시 또는 Origin 확인 실패"},
+                503: {"description": "API 키 저장소 연결 실패"},
+            },
+        )
+        api.include_router(endpoints)
+        routes.include_router(api)
+        # 앱 시작 때 생성해 잘못된 명세는 배포 상태 검사 전에 실패시킨다.
+        schema = developer_schema(api)
+
+        @routes.api_route(SCHEMA_PATH, methods=["GET", "HEAD"], include_in_schema=False)
+        async def openapi_document():
+            return schema
+
     app.include_router(routes)
     app.mount("/", StaticFiles(directory=WEB, html=True), name="web")
 

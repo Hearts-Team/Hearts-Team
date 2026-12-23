@@ -13,6 +13,7 @@ from .runs import Mode, Run, RunView
 
 MAX_RUNS = 50
 MAX_ACTIVE = 4
+NOT_FOUND = {404: {"description": "실행 기록이 없거나 만료되었습니다."}}
 
 
 @asynccontextmanager
@@ -24,7 +25,7 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(*(run.cancel() for run in runs.values() if not run.worker.done()))
 
 
-router = APIRouter(prefix="/runs", tags=["Agent runs"])
+router = APIRouter(prefix="/runs", tags=["Agent Loop"])
 
 
 class StartRun(BaseModel):
@@ -43,7 +44,21 @@ def get_run(request: Request, run_id: UUID) -> Run:
 CurrentRun = Annotated[Run, Depends(get_run)]
 
 
-@router.post("", status_code=202)
+@router.post(
+    "",
+    status_code=202,
+    summary="Agent Loop 실행",
+    responses={429: {"description": "동시 실행 한도 초과"}},
+    openapi_extra={
+        "requestBody": {
+            "content": {
+                "application/json": {
+                    "example": {"message": "화요일 팀 회의는 몇 시야?", "mode": "mock"}
+                }
+            }
+        }
+    },
+)
 async def start_run(body: StartRun, request: Request) -> RunView:
     runs: dict[UUID, Run] = request.state.runs
     if sum(run.result is None for run in runs.values()) >= MAX_ACTIVE:
@@ -56,12 +71,24 @@ async def start_run(body: StartRun, request: Request) -> RunView:
     return run.view()
 
 
-@router.get("/{run_id}")
+@router.get("/{run_id}", summary="실행 결과 조회", responses=NOT_FOUND)
 async def get_status(run: CurrentRun) -> RunView:
     return run.view()
 
 
-@router.get("/{run_id}/events", response_class=StreamingResponse)
+@router.get(
+    "/{run_id}/events",
+    summary="실행 이벤트 구독 · SSE",
+    response_class=StreamingResponse,
+    responses={
+        **NOT_FOUND,
+        400: {"description": "Last-Event-ID가 실행 이벤트 범위를 벗어났습니다."},
+        200: {
+            "description": "실행 이벤트와 최종 결과",
+            "content": {"text/event-stream": {"schema": {"type": "string"}}},
+        },
+    },
+)
 async def events(run: CurrentRun, last_event_id: Annotated[int, Header(ge=0)] = 0):
     if last_event_id > len(run.events):
         raise HTTPException(400, "실행 이벤트 범위를 벗어났습니다.")
@@ -72,7 +99,7 @@ async def events(run: CurrentRun, last_event_id: Annotated[int, Header(ge=0)] = 
     )
 
 
-@router.post("/{run_id}/cancel")
+@router.post("/{run_id}/cancel", summary="실행 취소", responses=NOT_FOUND)
 async def cancel_run(run: CurrentRun) -> RunView:
     await run.cancel()
     return run.view()
