@@ -272,8 +272,13 @@ def start_phone_run(client, monkeypatch, *, browser=False, mixed=False):
     return model, path, approval
 
 
-def decide_run(client, path, approval, approve):
+EDITS = {"objective": "세 명 예약 문의", "conditions": "오후 8시", "restrictions": "선결제 금지"}
+
+
+def decide_run(client, path, approval, approve, edits=None):
     body = {"approval_id": approval["approval_id"], "approve": approve}
+    if edits is not None:
+        body["edits"] = edits
     return client.post(path + "/decision", json=body)
 
 
@@ -298,7 +303,14 @@ def test_phone_resumes_into_browser(client, monkeypatch, fake, mixed):
     other = {"approval_id": str(uuid4())}
     assert decide_run(client, path, other, True).status_code == 409
     assert decide_run(client, path, approval, "true").status_code == 422
-    assert decide_run(client, path, approval, True).status_code == 200
+    decision = decide_run(client, path, approval, True, EDITS)
+    assert decision.status_code == 200
+    final = decision.json()["approval"]
+    assert final["approval_id"] == approval["approval_id"]
+    assert final["action"] == approval["action"] | {
+        "arguments": approval["action"]["arguments"] | EDITS
+    }
+    assert final["status"] == "approved"
     assert decide_run(client, path, approval, True).status_code == 409
     call = wait_call(client, approval)
     headers, report = sample_report(call)
@@ -311,6 +323,8 @@ def test_phone_resumes_into_browser(client, monkeypatch, fake, mixed):
     fake.state = "COMPLETED"
     view = wait_run(client, path, "completed")
     assert client.get(call).json()["result"] == report
+    assert client.get(call).json()["details"] == final["action"]["arguments"]
+    assert fake.dials[0]["inputs"] == EDITS | {"operationId": approval["action"]["operation_id"]}
     assert view["message"] == "최종 답변"
     assert view["summary"]["tool_calls"] == 2
     assert view["summary"]["model_calls"] == 3
@@ -318,7 +332,12 @@ def test_phone_resumes_into_browser(client, monkeypatch, fake, mixed):
     browse.assert_awaited_once()
     assert phone_result(model) == {
         "outcome": "succeeded",
-        "data": {"status": "COMPLETED", "outcome": "ANSWERED", "summary": "오후 6시까지"},
+        "data": {
+            "status": "COMPLETED",
+            "outcome": "ANSWERED",
+            "summary": "오후 6시까지",
+            "details": final["action"]["arguments"],
+        },
         "error": None,
     }
     assert model.ainvoke.await_args.args[0][-1].text == "공개 웹 결과"
@@ -333,6 +352,44 @@ def phone_result(model):
     return json.loads(
         next(m for m in messages if isinstance(m, ToolMessage) and m.tool_call_id == "call1").text
     )
+
+
+def test_invalid_edits_do_not_consume_approval(client, monkeypatch, fake):
+    _, path, approval = start_phone_run(client, monkeypatch)
+    for edits in [
+        {"phone_number": "0200001234"},
+        {"objective": "   "},
+        {"conditions": "가" * 601},
+        {"restrictions": None},
+        {"operation_id": str(uuid4())},
+        {"tool_name": "other"},
+    ]:
+        assert decide_run(client, path, approval, True, edits).status_code == 422
+    assert decide_run(client, path, approval, False, EDITS).status_code == 422
+    assert decide_run(client, path, {"approval_id": str(uuid4())}, True, EDITS).status_code == 409
+    assert client.get(path).json()["approval"] == approval
+    assert not fake.events
+
+
+def test_manual_phone_edits_do_not_replace_number_or_call(client, fake):
+    path = prepare(client)
+    url = path + "/decision"
+    for edits in [{"phone_number": "0200001234"}, {"objective": " "}, {"conditions": "가" * 601}]:
+        assert client.post(url, json={"approve": True, "edits": edits}).status_code == 422
+    assert client.post(url, json={"approve": False, "edits": EDITS}).status_code == 422
+    assert not fake.events
+    changes = {"conditions": " 오후 8시 ", "restrictions": ""}
+    response = client.post(url, json={"approve": True, "edits": changes})
+    assert response.status_code == 200
+    assert response.json()["details"] == {
+        "phone_number": "01000000000",
+        "objective": "영업시간 문의",
+        "conditions": "오후 8시",
+        "restrictions": "",
+    }
+    assert client.post(url, json={"approve": True, "edits": EDITS}).status_code == 409
+    assert len(fake.dials) == 1
+    assert fake.dials[0]["inputs"]["operationId"] == path.split("/")[-1]
 
 
 def test_rejected_phone_returns_to_model_without_dial(client, monkeypatch, fake):
@@ -395,7 +452,9 @@ def test_restart_during_call_reports_result_without_redial(monkeypatch, fake):
 
     with server() as client:
         model, path, approval = start_phone_run(client, monkeypatch)
-        decide_run(client, path, approval, True)
+    with server() as client:
+        assert client.get(path).json()["approval"] == approval
+        assert decide_run(client, path, approval, True, EDITS).status_code == 200
         call = wait_call(client, approval)
     with server() as client:
         assert client.get(path).json()["status"] == "running"
@@ -404,6 +463,8 @@ def test_restart_during_call_reports_result_without_redial(monkeypatch, fake):
         fake.state = "COMPLETED"
         assert wait_run(client, path, "completed")["message"] == "최종 답변"
     assert phone_result(model)["data"]["summary"] == "오후 6시까지"
+    assert phone_result(model)["data"]["details"] == approval["action"]["arguments"] | EDITS
+    assert fake.dials[0]["inputs"]["objective"] == EDITS["objective"]
     assert len(fake.dials) == 1
 
 

@@ -73,7 +73,7 @@ SSE는 헤더를 보낼 수 있는 클라이언트로 구독한다. 브라우저
 API 클라이언트는 Origin을 생략할 수 있으며, 전송한다면 서버와 같은 HTTPS Origin이어야 한다.
 `mode`를 생략하면 기본값인 `bedrock`으로 실행한다. 서버에 Bedrock 설정이 필요하며 추론 비용이 발생할 수 있다. AWS 호출 없이 테스트하려면 예시처럼 `"mode": "mock"`을 명시한다.
 
-SSE에서 `approval`을 받으면 같은 키로 [승인 절차](interfaces.md#선택-기능--kat-전화-대행)를 진행한다. 사용자가 내용을 확인한 뒤 `POST /api/runs/{run_id}/decision`에 `approval_id`와 `approve`를 보낸다. 기존 SSE 연결에서 후속 도구 실행과 최종 답변을 받는다.
+SSE에서 `approval`을 받으면 같은 키로 [승인 절차](interfaces.md#선택-기능--kat-전화-대행)를 진행한다. 전화 초안은 화면에서 수정하고 **전화 걸기**를 누를 때 `POST /api/runs/{run_id}/decision`에 `approval_id`, `approve: true`와 선택 항목인 `edits`를 함께 보낸다. 취소할 때는 `approval_id`와 `approve: false`만 보낸다. 기존 SSE 연결에서 후속 도구 실행과 최종 답변을 받는다.
 
 앱에서 음성 출력을 켜려면 `POST /api/runs`에 `{"message":"화요일 일정 알려줘","voice":true,"voice_character":"woman"}`을 보내고
 `GET /api/runs/{run_id}/events`를 구독한다. 음성 인식은 기기에서 처리한다.

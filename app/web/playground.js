@@ -158,77 +158,135 @@ function autoScroll() {
 
 // 승인이 필요한 도구는 모두 이 카드를 사용한다. 서버는 사용자가 승인한 값으로만 실행한다.
 const savedRun = "hearts-run" + base;
-const toolNames = {make_phone_call:"전화 걸기"};
 const argumentNames = {phone_number:"받는 번호", objective:"목적", conditions:"조건", restrictions:"제한"};
 const toolNotes = {
-  make_phone_call:"승인하면 위 내용이 KAT와 Gemini에 전달되고 실제 전화가 걸립니다. 요금이 발생할 수 있습니다. 최대 3분, 녹음하지 않습니다. 통화 결과는 Bedrock에 전달되어 다음 작업에 사용됩니다.",
+  make_phone_call:"전화 걸기를 누르면 위 내용이 KAT와 Gemini에 전달되고 실제 전화가 걸립니다. 요금이 발생할 수 있습니다. 최대 3분, 녹음하지 않습니다. 확정한 내용과 통화 결과는 Bedrock에 전달되어 다음 작업에 사용됩니다.",
 };
 
+// 초안은 이 화면에서만 편집한다. 번호와 식별자는 edits에 넣지 않는다.
+function phoneEditor(card, values) {
+  const box = append(card, "div", "", "phone-form");
+  const fields = {};
+  for (const key of ["objective", "conditions", "restrictions"]) {
+    const field = append(append(box, "label", argumentNames[key]), "textarea", "");
+    field.rows = key === "objective" ? 2 : 1;
+    field.maxLength = key === "objective" ? 1000 : 600;
+    field.value = values[key] ?? "";
+    fields[key] = field;
+  }
+  return {
+    read() {
+      const edits = {};
+      for (const [key, field] of Object.entries(fields)) edits[key] = field.value.trim();
+      fields.objective.setCustomValidity(edits.objective ? "" : "통화 목적을 입력해 주세요.");
+      return fields.objective.reportValidity() ? edits : null;
+    },
+    disable(disabled) {
+      for (const field of Object.values(fields)) field.disabled = disabled;
+    },
+    settle(details) {
+      box.replaceChildren();
+      for (const key of Object.keys(fields)) {
+        if (details[key]) append(box, "p", argumentNames[key] + "  " + details[key]);
+      }
+    },
+  };
+}
+
 function showApproval(run, approval) {
-  if (run.approvals.has(approval.approval_id)) return;
+  if (run.approvals.has(approval.approval_id)) return run.settleApproval(approval);
   run.approvals.add(approval.approval_id);
   const {tool_name, arguments: values, operation_id} = approval.action;
   const card = document.createElement("article");
   card.className = "phone-card";
   run.answer.before(card);
-  const state = append(card, "strong", "승인 대기 · " + (toolNames[tool_name] || tool_name));
+  const phone = tool_name === "make_phone_call";
+  const state = append(card, "strong", phone ? "전화 초안" : "승인 대기 · " + tool_name);
   state.setAttribute("role", "status");
   // DB에서 다시 읽으면 순서가 바뀔 수 있으므로 아는 항목은 정해진 순서로 표시한다.
   for (const name of new Set([...Object.keys(argumentNames), ...Object.keys(values)])) {
+    if (phone && name !== "phone_number") continue;
     const value = values[name];
     if (value === "" || value == null) continue;
     append(card, "p", (argumentNames[name] || name) + "  " + (typeof value === "string" ? value : JSON.stringify(value)));
   }
+  const editor = phone ? phoneEditor(card, values) : null;
   const note = append(card, "small", "");
   const buttons = append(card, "div", "", "phone-actions");
-  const approve = append(buttons, "button", "승인하고 실행", "outline dial");
-  const decline = append(buttons, "button", "거절", "outline");
+  const approve = append(buttons, "button", phone ? "전화 걸기" : "승인하고 실행", "outline dial");
+  const decline = append(buttons, "button", phone ? "취소" : "거절", "outline");
   const settle = (text, approved) => {
     buttons.remove();
     state.textContent = text;
     note.textContent = "";
-    if (approved && tool_name === "make_phone_call") followCall(run, operation_id);
+    if (approved && phone) followCall(run, operation_id, card);
   };
   run.settleApproval = next => {
     if (next.approval_id !== approval.approval_id || next.status === "pending" || !buttons.isConnected) return;
+    editor?.settle(next.action.arguments);
     settle({approved:"승인함", rejected:"거절함", expired:"승인 시간 만료"}[next.status], next.status === "approved");
   };
+  // 응답 유실 시 다른 화면에서 이미 처리했을 수 있다. 결정을 다시 보내지 않고 상태를 확인한다.
+  const checkDecision = async () => {
+    if (!buttons.isConnected || current !== run || !busy) return;
+    try {
+      const {approval: next} = await api(run.path);
+      if (next?.approval_id !== approval.approval_id) return;
+      if (next.status !== "pending") return run.settleApproval(next);
+      note.textContent = "아직 처리되지 않았습니다. 내용을 다시 확인해 주세요.";
+      editor?.disable(false);
+      approve.disabled = decline.disabled = false;
+    } catch {
+      setTimeout(checkDecision, 2500);
+    }
+  };
   const decide = async approved => {
+    const body = {approval_id:approval.approval_id, approve:approved};
+    if (editor && approved) {
+      body.edits = editor.read();
+      if (!body.edits) return;
+    }
+    editor?.disable(true);
     approve.disabled = decline.disabled = true;
     try {
       const next = await api(run.path + "/decision", {
         method:"POST", headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({approval_id:approval.approval_id, approve:approved}),
+        body:JSON.stringify(body),
       });
       run.settleApproval(next.approval);
       if (current !== run || !busy) return;
       setStatus("running");
-      run.answer.textContent = "다음 작업을 진행하고 있어요…";
+      run.answer.textContent = phone && approved ? "전화를 준비하고 있어요…" : "다음 작업을 확인하고 있어요…";
     } catch (err) {
+      if (!err.status || err.status === 409 || err.status >= 500) {
+        note.textContent = "결정을 다시 보내지 않고 상태를 확인하고 있어요…";
+        return checkDecision();
+      }
       note.textContent = err.message;
+      editor?.disable(false);
       approve.disabled = decline.disabled = false;
-      // 다른 화면에서 이미 결정했을 수 있다.
-      if (err.status === 409) api(run.path).then(next => run.settleApproval(next.approval)).catch(() => {});
     }
   };
   approve.onclick = () => decide(true);
   decline.onclick = () => decide(false);
   if (approval.status === "pending") {
     note.textContent = (toolNotes[tool_name] ? toolNotes[tool_name] + " " : "") +
-      new Date(approval.expires_at).toLocaleString("ko-KR") + "까지 승인할 수 있습니다. 화면을 닫아도 유지됩니다.";
+      new Date(approval.expires_at).toLocaleString("ko-KR") +
+      (phone ? "까지 유효합니다. 수정 중인 내용은 화면을 닫으면 사라집니다." : "까지 승인할 수 있습니다.");
     setStatus("waiting_approval");
-    run.answer.textContent = "내용을 확인하고 승인 여부를 알려 주세요.";
+    run.answer.textContent = phone ? "초안을 확인하고 필요하면 수정해 주세요." : "내용을 확인하고 승인 여부를 알려 주세요.";
   } else run.settleApproval(approval);
   autoScroll();
 }
 
 // 승인한 전화는 발신을 시작한 뒤에 통화 기록이 생긴다. 끊기 버튼을 위해 통화 카드도 표시한다.
-async function followCall(run, id) {
+async function followCall(run, id, draftCard) {
   for (let i = 0; i < 20 && !run.calls.has(id); i++) {
     try {
       const call = await api("/phone-calls/" + id);
       if (current === run && !run.calls.has(id)) {
         run.calls.add(id);
+        draftCard.remove();
         showPhone(call, run);
       }
       return;
@@ -240,7 +298,7 @@ async function followCall(run, id) {
 }
 
 const phoneStates = {
-  PENDING:"발신 승인 대기", EXPIRED:"승인 시간 만료", REJECTED:"거절됨",
+  PENDING:"전화 초안", EXPIRED:"승인 시간 만료", REJECTED:"거절됨",
   CONSUMED:"발신 요청 중", ACCEPTED:"발신 접수", QUEUED:"발신 대기",
   DIALING:"전화 거는 중", RINGING:"연결 중", CONNECTED:"전화 연결됨",
   IN_PROGRESS:"통화 중", COMPLETED:"통화 종료", NO_ANSWER:"받지 않음",
@@ -264,12 +322,10 @@ function showPhone(call, run = null) {
   const number = call.destination.replace(/^(02|0[0-9]{2})([0-9]{3,4})([0-9]{4})$/, "$1-$2-$3");
   append(card, "b", number, "phone-destination");
   append(card, "small", "최대 3분 · 녹음 안 함");
-  for (const [name, value] of [["목적", call.details.objective], ["조건", call.details.conditions], ["제한", call.details.restrictions]]) {
-    if (value) append(card, "p", name + "  " + value);
-  }
+  const editor = phoneEditor(card, call.details);
   const note = append(card, "small", "");
   const buttons = append(card, "div", "", "phone-actions");
-  const approve = append(buttons, "button", "승인하고 전화 걸기", "outline dial");
+  const approve = append(buttons, "button", "전화 걸기", "outline dial");
   const decline = append(buttons, "button", "취소", "outline");
   const end = append(buttons, "button", "전화 끊기", "outline");
   const retry = append(buttons, "button", "상태 다시 조회", "outline");
@@ -278,6 +334,7 @@ function showPhone(call, run = null) {
     const seq = ++version;
     clearTimeout(timer);
     if (suffix) {
+      editor.disable(true);
       for (const b of buttons.children) b.disabled = true;
       state.textContent = suffix === "/end" ? "종료 요청 중" : body.approve ? "발신 요청 중" : "취소 중";
     }
@@ -299,7 +356,9 @@ function showPhone(call, run = null) {
   function render(c) {
     const pending = c.approval === "pending";
     if (run && busy && current === run) {
-      run.answer.textContent = c.finished ? "다음 작업을 확인하고 있어요…" : "통화가 끝날 때까지 기다리고 있어요…";
+      run.answer.textContent = c.finished
+        ? (c.status === "COMPLETED" ? "통화가 끝났어요. " : "") + "다음 작업을 확인하고 있어요…"
+        : "통화가 끝날 때까지 기다리고 있어요…";
     }
     phoneActive = !c.finished;
     if (phoneActive) sessionStorage.setItem(savedCall, c.id);
@@ -308,6 +367,8 @@ function showPhone(call, run = null) {
     showHint();
     for (const b of buttons.children) b.disabled = false;
     retry.hidden = true;
+    if (pending) editor.disable(false);
+    else editor.settle(c.details);
     approve.hidden = decline.hidden = !pending;
     end.hidden = pending || c.finished || c.status === "CONSUMED";
     state.textContent = phoneStates[c.status] || c.status;
@@ -315,7 +376,7 @@ function showPhone(call, run = null) {
     if (c.end_reason === "MAX_DURATION") state.textContent += " · 시간 제한";
     if (c.end_reason === "CUSTOMER_TERMINATED") state.textContent += " · 직접 종료";
     note.textContent = c.error || (c.result ? outcomes[c.result.outcome] + " · " + c.result.summary :
-      pending ? "승인하면 위 내용이 KAT와 Gemini에 전달되고 실제 전화가 걸립니다. 요금이 발생할 수 있습니다." :
+      pending ? "전화 걸기를 누르면 위 내용이 KAT와 Gemini에 전달되고 실제 전화가 걸립니다. 요금이 발생할 수 있습니다." :
       c.status === "COMPLETED" ? "통화가 끝났습니다. 업무 결과는 확인되지 않았습니다." :
       c.finished ? "자동으로 다시 걸지 않습니다." : "통화 상태를 확인하고 있습니다.");
     if (!c.reporting && pending) note.textContent += " 현재 통화 상태만 수신합니다.";
@@ -323,7 +384,10 @@ function showPhone(call, run = null) {
     if (pending) timer = setTimeout(() => update(), Math.max(1000, Date.parse(c.expires_at) - Date.now() + 500));
     else if (!c.finished) timer = setTimeout(() => update(), 2500);
   }
-  approve.onclick = () => update("/decision", {approve:true});
+  approve.onclick = () => {
+    const edits = editor.read();
+    if (edits) update("/decision", {approve:true, edits});
+  };
   decline.onclick = () => update("/decision", {approve:false});
   end.onclick = () => update("/end");
   retry.onclick = () => update();
@@ -351,8 +415,8 @@ $("#phone").onclick = () => {
   const error = append(draft, "div", "", "keys-error");
   error.setAttribute("role", "alert");
   draft.oninput = () => { error.textContent = ""; };
-  append(draft, "small", "다음 화면에서 번호와 내용을 승인해야 전화가 걸립니다.");
-  const submit = append(draft, "button", "승인안 확인", "outline");
+  append(draft, "small", "다음 화면에서 초안을 확인하고 전화 걸기를 누르면 발신합니다.");
+  const submit = append(draft, "button", "초안 만들기", "outline");
   number.focus();
   draft.onsubmit = async event => {
     event.preventDefault();
@@ -468,7 +532,7 @@ function bedrockHint() {
   if (config.bedrock_model && config.memory_enabled) return "말한 내용을 기억해 새 대화에도 씁니다. '잊어 줘'라고 하면 지웁니다. 질문과 기억이 AWS로 전송되며 추론 요금이 발생합니다. 실제 개인 정보는 입력하지 마세요.";
   if (config.bedrock_model && config.browser) return "공개 웹 조회 가능 · 질문과 웹 자료가 AWS로 전송됩니다. 개인 정보와 비공개 링크는 입력하지 마세요. 모델 통계는 상위 호출만 집계합니다.";
   if (config.bedrock_model) return "질문과 가상 일정이 AWS로 전송되며 추론 요금이 발생합니다.";
-  if (config?.phone_enabled) return "전화 준비에서 번호와 내용을 입력하세요. 승인 후에만 발신합니다.";
+  if (config?.phone_enabled) return "전화 준비에서 번호와 내용을 입력하세요. 전화 걸기를 눌러야 발신합니다.";
   return config?.shared ? "공용 서버에 Bedrock 설정이 필요합니다. 서버 담당자에게 문의하세요."
     : ".env에서 BEDROCK_PROJECT_ID와 모델 설정을 확인하고 서버를 다시 시작하세요.";
 }

@@ -15,7 +15,7 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | [result.py](../app/contracts/result.py) | ToolResult | operation_id, outcome, data, error | integration(외부 API), interaction(기기 조작) → runtime |
 | [result.py](../app/contracts/result.py) | TaskResult | task_id, status, message | runtime → interaction, proactivity |
 | [verification.py](../app/contracts/verification.py) | Verification | operation_id, verdict, checked_at, evidence, reason(선택) | integration → runtime |
-| [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), recover(선택) | interaction, integration → runtime |
+| [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), revise(선택), recover(선택) | interaction, integration → runtime |
 
 ## 같은 업무를 주고받는 예시
 
@@ -122,6 +122,7 @@ ToolSpec(tool=pay, needs_approval=True)
 - `needs_approval`은 반드시 적습니다. 빠뜨리면 등록할 때 오류가 납니다. 조회처럼 외부에 영향이 없는 도구만 `False`로 등록합니다.
 - 승인이 필요한 도구는 `action` 인자를 받고 `ToolResult`를 반환합니다. `action`은 모델에 보이지 않으며 사용자가 승인한 값과 `operation_id`가 담깁니다. 예외가 나면 외부에 반영됐을 수 있으므로 `unknown`으로 처리합니다.
 - `prepare`는 승인안을 만들기 전에 인자를 검사하고 정리합니다. `ValueError`의 문구는 모델에 전달됩니다.
+- `revise`는 승인할 때 사용자가 수정할 수 있는 항목을 검사하고 최종 인자를 반환합니다. 등록하지 않은 도구는 `edits`를 받지 않습니다. 검증에 실패하면 `ValueError`를 발생시키며 원래 승인안과 만료 시각을 유지합니다.
 - `recover`는 도구를 실행하던 중 서버가 재시작됐을 때 결과만 확인합니다. 외부 작업을 다시 실행하면 안 됩니다. 없으면 결과를 `unknown`으로 처리합니다.
 - 조회 도구의 인자가 형식에 맞지 않으면 실행하지 않고 틀린 항목을 모델에 돌려줍니다. 도구 안에서 난 오류는 실행을 실패로 끝냅니다.
 - 조회 도구는 지금처럼 문자열을 반환할 수 있습니다. 결과의 출처를 표현하는 공통 형식은 아직 정하지 않았습니다.
@@ -172,7 +173,7 @@ result = await runtime.run(task, on_event=events.append)
 | `POST /runs` | `{"message":"화요일 일정 알려 줘","mode":"mock"}`를 보내면 202와 서버가 발급한 run_id, task_id를 반환합니다. |
 | `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. 승인 대기 중에는 `status`가 `waiting_approval`이고 `approval`에 승인안이 있습니다. |
 | `GET /runs/{run_id}/events` | SSE로 AgentEvent, 승인 요청, 요청한 음성 출력을 보내고 마지막에 `result`로 조회 응답을 보냅니다. |
-| `POST /runs/{run_id}/decision` | `{"approval_id":"…","approve":true}`로 승인하거나 `false`로 거절합니다. 이미 처리했거나 만료된 승인안은 409를 반환합니다. |
+| `POST /runs/{run_id}/decision` | `{"approval_id":"…","approve":true}`로 승인하거나 `false`로 거절합니다. 승인 시 도구가 허용한 변경만 `edits`에 담을 수 있습니다. 유효하지 않은 수정은 422, 이미 처리했거나 만료된 승인안은 409를 반환합니다. |
 | `POST /runs/{run_id}/cancel` | 실행을 중지합니다. 이미 종료된 요청은 기존 결과를 반환합니다. 이미 전송된 추론은 과금될 수 있습니다. |
 | `GET /config` | 모델 ID, 시스템 프롬프트, 등록된 도구, 호출 한도를 확인합니다. |
 
@@ -231,7 +232,14 @@ ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니�
 `GET /config`의 `phone_enabled`가 참이면 [전화 승인 및 상태 API](kat-calls.md)를 쓸 수 있습니다.
 
 1. Bedrock이 `make_phone_call`을 요청하면 실행은 `waiting_approval`이 됩니다. SSE의 `approval` 이벤트에는 `run_id`와 `approval_id`만 담깁니다.
-2. 같은 사용자로 `GET /runs/{run_id}`의 `approval.action.arguments`에서 번호와 내용을 확인합니다. 사용자가 결정한 뒤 `POST /runs/{run_id}/decision`에 `approval_id`와 `approve`를 보냅니다.
-3. 승인하면 `running`으로 돌아갑니다. 통화 종료 후 모델이 상태와 업무 결과를 받아 후속 도구 호출 여부를 판단합니다. 같은 실행의 SSE에서 마지막 `result`까지 기다리세요. 새 실행을 생성하거나 발신을 반복할 필요가 없습니다.
+2. 같은 사용자로 `GET /runs/{run_id}`의 `approval.action.arguments`에서 전화 초안을 읽습니다. 목적, 조건, 제한은 화면에서 수정합니다. **전화 걸기**를 누를 때만 `POST /runs/{run_id}/decision`에 최종 내용을 한 번 보냅니다.
+
+   ```json
+   {"approval_id":"00000000-0000-4000-8000-000000000001","approve":true,"edits":{"objective":"세 명 예약 문의","conditions":"오후 8시","restrictions":""}}
+   ```
+
+   `edits`를 생략하면 초안 그대로 발신합니다. 생략한 항목은 유지하고, 조건과 제한은 빈 문자열로 지울 수 있습니다. 목적은 필수입니다. 번호 변경이나 거절 시 수정은 허용하지 않습니다.
+
+3. 승인하면 `running`으로 돌아갑니다. 통화가 끝나면 모델이 `ToolMessage`에서 확정한 내용(`data.details`), 통화 상태와 업무 결과를 받아 후속 도구 호출 여부를 판단합니다. 같은 실행의 SSE에서 마지막 `result`까지 기다리세요. 새 실행을 생성하거나 발신을 반복할 필요가 없습니다.
 4. 거절하거나 24시간이 지나면 발신하지 않고 모델이 그 사실을 받아 답변합니다. 승인 대기 중에 실행을 중지하면 `cancelled`로 끝납니다.
 5. 통화 상태는 `GET /phone-calls/{operation_id}`로 조회합니다. `operation_id`는 `approval.action`에 있으며 발신을 시작한 뒤부터 조회할 수 있습니다. 이미 발신한 통화는 실행 중지와 별도로 `POST /phone-calls/{operation_id}/end`를 통해 종료를 요청합니다.
