@@ -1,0 +1,116 @@
+"""Turn only settled observations into evidence for the outer agent."""
+
+import json
+from urllib.parse import urlsplit
+
+from .actions import FORM_ACTIONS
+
+REASONS = {
+    "worker_busy": "다른 웹 조회가 끝나기를 기다리다 시간이 지났어요",
+    "worker_unavailable": "브라우저 연결이 끊겼어요",
+    "site_blocked": "사이트에서 접근을 제한했어요",
+    "site_unavailable": "사이트의 오류 또는 점검 화면이 열려 결과를 확인하지 못했어요",
+    "http_error": "사이트가 오류를 반환했어요",
+    "navigation_timeout": "페이지를 여는 시간이 초과됐어요",
+    "navigation_failed": "페이지를 열지 못했어요",
+    "results_timeout": "새 검색 결과를 확인하지 못했어요",
+    "timeout": "웹 조회 시간이 초과됐어요",
+    "step_limit": "웹 조회 단계 한도에 도달했어요",
+    "model_limit": "브라우저 판단 횟수 한도에 도달했어요",
+    "model_error": "브라우저 모델이 응답하지 못했어요",
+    "model_denied": "브라우저 모델 호출 권한을 확인해 주세요",
+    "invalid_action": "허용된 동작인지 확인하지 못했어요",
+    "stale": "화면이 바뀌어 조작 대상을 확인하지 못했어요",
+    "repeated": "같은 화면이 반복되어 탐색을 멈췄어요",
+    "unverified": "조회 조건에 맞는 결과를 확인하지 못했어요",
+    "unsupported_request": "조회 화면에서 현재 허용되지 않는 전송 방식이 감지돼 결과를 확인하지 못했어요",
+    "conditions_only": "조회 조건만 확인했어요. 이 화면의 열차 조회는 POST 전송이 필요해 시간표와 잔여석을 확인하지 못했어요",
+}
+
+
+class StopBrowsing(Exception):
+    pass
+
+
+def source(url: str) -> str:
+    return urlsplit(url)._replace(query="", fragment="").geturl()
+
+
+class Evidence:
+    def __init__(self):
+        self.pages = []
+        self.seen = set()
+        self.editing = False
+        self.empty = False
+        self.last_start = 0
+        self.conditions_only = False
+
+    def before(self, action: str, url: str):
+        if action in FORM_ACTIONS:
+            # Discard the unfiltered listing even if the next action times out.
+            self.editing = True
+            del self.pages[self.last_start :]
+            self.pages = [p for p in self.pages if p["url"] != source(url)]
+
+    def observe(self, page: dict, action: str):
+        state = page.get("state", "ready")
+        # Naver Shopping redirects to a static error page with HTTP 200.
+        url = urlsplit(page["url"])
+        if (
+            url.hostname == "shopv.pstatic.net"
+            and url.path == "/web/maintenance/internal-error.html"
+        ):
+            raise StopBrowsing("site_unavailable")
+        if state in {"loading", "stale"}:
+            return
+        if state not in {"editing", "ready", "empty"}:
+            raise StopBrowsing("unverified")
+        marker = (
+            page["url"],
+            page["title"],
+            page["text"],
+            state,
+            json.dumps([page["links"], page.get("controls"), page.get("frames")], sort_keys=True),
+        )
+        if marker in self.seen and action != "back":
+            raise StopBrowsing("repeated")
+        self.seen.add(marker)
+        if state == "editing":
+            return
+        self.empty = state == "empty"
+        self.conditions_only = page.get("conditions_only", False)
+        self.editing = False
+        self.last_start = len(self.pages)
+        if page["text"] or self.empty:
+            self.pages.append(
+                {
+                    "url": source(page["url"]),
+                    "title": page["title"],
+                    "text": page["text"],
+                }
+            )
+        if not self.empty:
+            self.pages.extend(
+                {"url": f["url"], "title": "iframe", "text": f["text"]}
+                for f in page.get("frames", [])
+            )
+
+    def result(self, reason: str | None, report) -> str:
+        if not reason and (self.editing or not self.pages):
+            reason = "unverified"
+        if not reason and self.conditions_only:
+            reason = "conditions_only"
+        for page in self.pages[:-1]:
+            page["text"] = page["text"][:900]
+        data = {"pages": self.pages, "status": "empty" if self.empty else "observed"}
+        progress = "검색 결과가 없어요" if self.empty else "조회 결과를 정리하고 있어요"
+        if reason:
+            progress = REASONS[reason]
+            data.update(
+                status="partial" if self.pages else "failed",
+                reason=reason,
+                notice=progress
+                + ". 확인한 페이지만 근거로 답하고 미확인 항목은 확인 불가로 표시하세요.",
+            )
+        report(progress, None, None)
+        return json.dumps(data, ensure_ascii=False)

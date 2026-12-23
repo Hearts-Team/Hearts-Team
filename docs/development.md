@@ -270,3 +270,27 @@ Nginx는 CI/CD 배포 대상에서 제외되어 있습니다. 기존 설정으�
 - 워커는 별도 포트를 열지 않습니다. API가 제공하는 Unix 소켓에 공개 HTTPS 트래픽만 전달합니다. CI는 샌드박스에서 Chromium을 실행하고 화면을 캡처합니다. 배포 시 워커와 API 상태를 확인하고 실패하면 이전 Compose와 이미지로 복귀를 시도합니다.
 - 배포 후 Bedrock 모드에서 실행 설정의 `browser_use`와 웹 조회 예시를 확인합니다. 브라우저가 없어도 로컬 기본 모드와 Mock은 동작합니다.
 - 요청당 상위 모델 10회, 전체 도구 10회입니다. 최종 답변을 위한 모델 호출이 남아 있어야 도구를 실행합니다. 웹 도구 1회당 행동 10단계, 내부 모델 판단 7회, 대기 포함 120초입니다. 워커는 한 번에 세션 하나를 처리합니다. 한도는 `app/core/config.py`에서 관리합니다.
+
+#### 브라우저 모델 전환
+
+공용 API가 두 모델을 호출합니다. 기본값은 상위 `BEDROCK_MODEL_ID=global.amazon.ergo-1.0`과 내부 `BEDROCK_BROWSER_MODEL_ID=apac.amazon.nova-lite-v1:0`입니다. 둘 다 기존 프로젝트와 AWS 인증을 사용합니다. 브라우저 컨테이너에는 모델 설정이나 인증 정보를 전달하지 않습니다.
+
+1. 배포 전에 기존 [스택 갱신 절차](#기존-서버-전환)로 `deploy/dev.yml`의 역할 변경을 확인합니다. 공용 이미지 배포만으로 IAM은 갱신되지 않습니다. 기존 프로젝트는 유지하고, 다른 작업의 역할이나 배포 스크립트가 되돌아가지 않는지 확인합니다.
+2. 서울에서 [APAC 추론 프로필](https://docs.aws.amazon.com/bedrock/latest/userguide/geographic-cross-region-inference.html)을 사용하므로 해외에서 처리될 수 있습니다. `HostRole`은 해당 프로필과 `GetInferenceProfile`에 나온 6개 리전의 Nova Lite에 대해 프로필 경유 `bedrock:InvokeModel`을 허용합니다. 설정만 다른 모델로 바꾸면 별도 권한이 필요할 수 있습니다.
+3. 권한 적용 후 API와 워커를 같이 배포합니다. 명시적 링크로 바로 이동하면 내부 모델을 생략할 수 있으므로, 여러 후보 중에서 링크를 골라야 하는 요청으로 확인합니다. 모델 호출이 거절되면 확인한 페이지와 중단 사유를 반환합니다. 내부 모델만 되돌리려면 `BEDROCK_BROWSER_MODEL_ID=global.amazon.ergo-1.0`을 설정하고 API를 재생성합니다.
+
+#### 공개 검색 양식과 로컬 검증
+
+[사이트별 브라우저 안내](browser-guides.md)는 현재 주소와 사용자 요청에 맞는 안내를 최대 한 건 골라 내부 모델에 전달합니다. 안내를 추가해도 워커의 허용 동작과 도구 호출 한도는 유지됩니다.
+
+사용자가 사이트를 지정하면 시작 주소와 동일한 호스트의 [허용된 GET 조회 양식](../app/interaction/computer_use/actions.py)에서 검색창, 정렬 목록, 날짜와 재고 체크박스를 조작할 수 있습니다. [프레임·동적 입력·달력·탭과 국내 서비스별 지원 범위](browser-widgets.md)는 별도 문서에 정리했습니다. 이름이 중복되거나 가려진 요소, 비활성 필드, 숨은 입력, 계정 프로필, 임의의 전송 버튼에는 새 조작을 허용하지 않습니다.
+
+요청에 적힌 정렬 옵션과 재고 필터의 이름이 화면과 명확하게 일치하면 코드가 한 번에 하나씩 적용하고 다시 읽습니다. 입력과 조건이 확인되면 공개 검색 버튼을 누릅니다. 각 조작과 재관찰은 기존 단계 한도 안에서 처리합니다. 로딩이 계속되면 한 번 더 기다리며 제출을 반복하지 않습니다.
+
+아래 테스트는 가상 쇼핑몰의 응답과 모델 대역을 씁니다. 실제 Chromium에서 검색 조건을 적용하고 750ms 후 갱신된 가격만 상위 모델에 전달되는지 확인합니다. AWS 키와 실제 사이트 계정이 필요 없습니다.
+
+```bash
+uv sync --locked --extra browser
+uv run --locked --extra browser playwright install chromium --only-shell
+HEARTS_CHROMIUM_TESTS=1 uv run --locked --extra browser pytest -q tests/interaction/computer_use tests/runtime/test_bedrock.py
+```

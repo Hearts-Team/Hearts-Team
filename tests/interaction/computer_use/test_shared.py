@@ -27,6 +27,7 @@ def web_client(monkeypatch):
 
 
 def test_schedule_and_browser_share_one_loop(web_client, monkeypatch):
+    monkeypatch.setattr(runs, "build_browser_model", lambda: pytest.fail("no judgment needed"))
     model = Script(
         tool("get_schedule", day="월요일"),
         tool("browser_use", target="https://example.com"),
@@ -112,11 +113,13 @@ def test_planning_limit_and_partial_result(failed):
 
         model = Script(*(tool("NextStep", action="scroll") for _ in range(10)))
         async with await asyncio.start_unix_server(worker, directory / "worker.sock"):
-            result = await agent.browser_tool(model, task(), lambda *_: None, directory).ainvoke(
-                {"target": "https://example.com"}
-            )
+            result = await agent.browser_tool(
+                lambda: model, task(), lambda *_: None, directory
+            ).ainvoke({"target": "https://example.com"})
         evidence = json.loads(result)
         assert "notice" in evidence
+        assert evidence["status"] == "partial"
+        assert evidence["reason"] == ("navigation_failed" if failed else "model_limit")
         assert len(evidence["pages"]) == (1 if failed else 8)
         assert len(model.replies) == (9 if failed else 3)
 
