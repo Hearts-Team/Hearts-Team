@@ -1,15 +1,33 @@
 #!/usr/bin/env bash
 # Run from the project directory. Stage the verified file on the same filesystem.
 set -euo pipefail
-candidate=${1:?expected a local API image}
+candidate=${1:?expected an API image}
 incoming=${2:?expected a staged Compose file}
 exec 9>.deploy.lock
 flock -n 9 || { echo 'Another deployment is running' >&2; exit 1; }
 
-docker image inspect "$candidate" >/dev/null
 stage=$(dirname "$incoming")
 backup="$stage/previous.yml"
 has_browser() { grep -q '^  browser:$' "$1"; }
+
+previous=
+previous_health=
+if [[ -f docker-compose.yml ]]; then
+  previous=$(docker compose ps -a -q api)
+  if [[ -n $previous ]]; then
+    info=$(docker inspect "$previous" | jq -er '.[0] | [.Config.Image, .State.Health.Status] | @tsv')
+    IFS=$'\t' read -r previous previous_health <<< "$info"
+  fi
+  cp -p docker-compose.yml "$backup"
+fi
+
+# CI uses a locally built tag. Only the SSM document supplies the retention script.
+new_image=0
+if [[ $# == 3 ]]; then
+  source "$3"
+  prepare_image
+fi
+docker image inspect "$candidate" >/dev/null
 if has_browser "$incoming"; then
   # Never run the worker unsandboxed. Pin the host profile before Compose reads it.
   profile="$stage/chromium-v1.json"
@@ -21,15 +39,6 @@ fi
 API_IMAGE="$candidate" docker compose --project-directory "$PWD" -f "$incoming" --profile db --profile browser config --format json |
   jq -e --arg image "$candidate" '.services.api.image == $image and .services.db != null and
     (.services.browser == null or (.services.browser.image == $image and .services.browser.network_mode == "none"))' >/dev/null
-
-previous=
-if [[ -f docker-compose.yml ]]; then
-  previous=$(docker compose ps -a -q api)
-  if [[ -n $previous ]]; then
-    previous=$(docker inspect "$previous" | jq -er '.[0].Config.Image')
-  fi
-  cp -p docker-compose.yml "$backup"
-fi
 
 start_services() {
   local services=(api) enabled=0
@@ -59,6 +68,7 @@ rollback() {
   if [[ -n $previous && $started == 1 ]]; then
     start_services "$previous"
   fi
+  if [[ $new_image == 1 ]]; then discard_failed; fi
 }
 
 started=0
@@ -71,3 +81,6 @@ if [[ -f $backup ]] && has_browser "$backup" && ! has_browser docker-compose.yml
   docker compose --project-directory "$PWD" -f "$backup" --profile browser rm -sf browser
 fi
 trap - EXIT
+if [[ $# == 3 ]]; then
+  retain_releases || echo 'Warning: image retention incomplete, deployment remains healthy' >&2
+fi

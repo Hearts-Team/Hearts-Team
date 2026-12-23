@@ -13,12 +13,20 @@ Parameters:
     Default: ''
   RolloutScript:
     Type: String
+  RetentionScript:
+    Type: String
+  ExistingRootVolumeId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^vol-[0-9a-f]{17}$'
+    Description: For the original 8 GiB host only. Keep this value on subsequent updates.
   BedrockProjectId:
     Type: String
     Default: ''
     AllowedPattern: '^(proj_[A-Za-z0-9_-]+)?$'
     Description: Bedrock project ID for the shared API. Leave empty to disable Bedrock access.
 Conditions:
+  ExpandExistingRoot: !Not [!Equals [!Ref ExistingRootVolumeId, '']]
   CreateProvider: !Equals [!Ref ExistingOidcProviderArn, '']
   EnableBedrock: !Not [!Equals [!Ref BedrockProjectId, '']]
 Resources:
@@ -29,7 +37,10 @@ Resources:
       ImageTagMutability: IMMUTABLE
       LifecyclePolicy:
         LifecyclePolicyText: |
-          {"rules":[{"rulePriority":1,"description":"Keep ten recent releases","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},"action":{"type":"expire"}}]}
+          {"rules":[
+            {"rulePriority":1,"description":"Keep five recent tagged releases","selection":{"tagStatus":"tagged","tagPatternList":["*"],"countType":"imageCountMoreThan","countNumber":5},"action":{"type":"expire"}},
+            {"rulePriority":2,"description":"Expire unreferenced untagged images after one day","selection":{"tagStatus":"untagged","countType":"sinceImagePushed","countUnit":"days","countNumber":1},"action":{"type":"expire"}}
+          ]}
   HostRole:
     Type: AWS::IAM::Role
     Properties:
@@ -113,7 +124,8 @@ Resources:
         - DeviceName: /dev/sda1
           Ebs:
             VolumeType: gp3
-            VolumeSize: 8
+            # Never change the launch mapping on the original host: doing so replaces it.
+            VolumeSize: !If [ExpandExistingRoot, 8, 20]
             Encrypted: true
       UserData:
         Fn::Base64: |
@@ -129,6 +141,111 @@ Resources:
           if [ ! -s /opt/hearts/.env ]; then
             echo "POSTGRES_PASSWORD=$(openssl rand -hex 32)" > /opt/hearts/.env
           fi
+  # The original root disk belongs to DevHost, not a standalone AWS::EC2::Volume.
+  # Keep ModifyVolume off the instance profile and the GitHub deployment role.
+  RootExpansionRole:
+    Type: AWS::IAM::Role
+    Condition: ExpandExistingRoot
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ExpandOnlyExistingRoot
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ec2:DescribeVolumes
+                Resource: '*'
+              - Effect: Allow
+                Action: ec2:ModifyVolume
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/${ExistingRootVolumeId}
+  RootExpansionFunction:
+    Type: AWS::Lambda::Function
+    Condition: ExpandExistingRoot
+    Properties:
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt RootExpansionRole.Arn
+      Timeout: 120
+      Code:
+        ZipFile: |
+          import boto3
+          import cfnresponse
+          from botocore.config import Config
+
+          def handler(event, context):
+              props = event["ResourceProperties"]
+              volume = props["VolumeId"]
+              physical = event.get("PhysicalResourceId", volume)
+              try:
+                  # Never detach, delete, or shrink a root volume during rollback.
+                  if event["RequestType"] != "Delete":
+                      ec2 = boto3.client("ec2", config=Config(
+                          connect_timeout=3, read_timeout=10, retries={"total_max_attempts": 3}))
+                      disk, = ec2.describe_volumes(VolumeIds=[volume])["Volumes"]
+                      attachment, = disk["Attachments"]
+                      if (attachment["InstanceId"] != props["InstanceId"]
+                              or attachment["Device"] != "/dev/sda1"
+                              or attachment["State"] != "attached"
+                              or disk["VolumeType"] != "gp3" or disk["Size"] not in (8, 20)):
+                          raise ValueError("Unexpected root disk, attachment or size")
+                      if disk["Size"] == 8:
+                          ec2.modify_volume(VolumeId=volume, Size=20)
+              except Exception as exc:
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {}, physical, reason=str(exc))
+                  return
+              cfnresponse.send(event, context, cfnresponse.SUCCESS, {}, physical)
+  ExpandRootDisk:
+    Type: Custom::RootVolumeExpansion
+    Condition: ExpandExistingRoot
+    DependsOn: [Images, DeployCommand]
+    Properties:
+      ServiceToken: !GetAtt RootExpansionFunction.Arn
+      ServiceTimeout: '180'
+      VolumeId: !Ref ExistingRootVolumeId
+      InstanceId: !Ref DevHost
+  ExpandRootFilesystem:
+    Type: AWS::SSM::Association
+    Condition: ExpandExistingRoot
+    DependsOn: ExpandRootDisk
+    Properties:
+      Name: AWS-RunShellScript
+      Targets:
+        - Key: InstanceIds
+          Values: [!Ref DevHost]
+      WaitForSuccessTimeoutSeconds: 900
+      Parameters:
+        executionTimeout: ['720']
+        commands:
+          - !Sub |
+            set -eu
+            export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+            volume='${ExistingRootVolumeId}'
+            disk=/dev/nvme0n1
+            part=/dev/nvme0n1p1
+            test "$(findmnt -nro FSTYPE /)" = ext4
+            test "$(findmnt -nro MAJ:MIN /)" = "$(lsblk -dnro MAJ:MIN "$part")"
+            test "$(lsblk -dnro SERIAL "$disk")" = "$(echo "$volume" | tr -d '-')"
+            target=$((20 * 1024 * 1024 * 1024))
+            for attempt in $(seq 1 120); do
+              if [ "$(blockdev --getsize64 "$disk")" -ge "$target" ]; then break; fi
+              sleep 5
+            done
+            test "$(blockdev --getsize64 "$disk")" -eq "$target"
+            if [ "$(df -Pm / | awk 'NR==2 {print $2}')" -ge 18432 ]; then exit 0; fi
+            # The EFI and boot partitions take about 1 GiB on this Ubuntu AMI.
+            if [ "$(blockdev --getsize64 "$part")" -lt $((18 * 1024 * 1024 * 1024)) ]; then
+              growpart "$disk" 1
+              udevadm settle
+            fi
+            resize2fs "$part"
+            df -Pm /
+            test "$(df -Pm / | awk 'NR==2 {print $2}')" -ge 18432
   DeployCommand:
     Type: AWS::SSM::Document
     Properties:
@@ -166,17 +283,15 @@ Resources:
                     cat > "$stage/rollout.sh" <<'SCRIPT'
                     ${RolloutScript}
                     SCRIPT
+                    cat > "$stage/retention.sh" <<'SCRIPT'
+                    ${RetentionScript}
+                    SCRIPT
                     registry=${AWS::AccountId}.dkr.ecr.${AWS::Region}.${AWS::URLSuffix}
                     image="$registry/${Images}@{{ Digest }}"
                     export DOCKER_CONFIG="$stage/docker"
                     mkdir "$DOCKER_CONFIG"
                     /snap/bin/aws ecr get-login-password --region ${AWS::Region} | docker login --username AWS --password-stdin "$registry"
-                    if grep -q '^  browser:$' "$stage/docker-compose.yml" && ! docker image inspect "$image" >/dev/null 2>&1; then
-                      free=$(df -Pm /var/lib/containerd | awk 'NR==2 {print $4}')
-                      test "$free" -ge 2200 || { echo "Browser deployment needs 2200 MiB free before pull" >&2; exit 1; }
-                    fi
-                    docker pull "$image"
-                    RESTART_POLICY=unless-stopped bash "$stage/rollout.sh" "$image" "$stage/docker-compose.yml"
+                    RESTART_POLICY=unless-stopped bash "$stage/rollout.sh" "$image" "$stage/docker-compose.yml" "$stage/retention.sh"
   GitHub:
     Type: AWS::IAM::OIDCProvider
     Condition: CreateProvider
