@@ -13,7 +13,8 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 
-from app.contracts import Scope, Task, TaskSource, TaskStatus
+from app.contracts import Scope, Task, TaskSource, TaskStatus, ToolOutcome
+from app.contracts.interfaces import ToolSpec
 
 from .graph import AgentRuntime
 
@@ -51,7 +52,7 @@ async def main(question: str, *, bedrock: bool = False) -> int:
     else:
         model = DemoModel()
 
-    runtime = AgentRuntime(model, read_tools=[get_schedule])
+    runtime = AgentRuntime(model, tools=[ToolSpec(tool=get_schedule, needs_approval=False)])
     # LangChain이 원본 응답에서 usage를 꺼내므로 변환된 메시지의 사용량을 집계한다.
     with get_usage_metadata_callback() as usage:
         result = await runtime.run(task)
@@ -111,15 +112,15 @@ class DemoModel(BaseChatModel):
 def schedule_tool(on_lookup: Callable[[str, str], None] | None = None):
     """개발 화면에서만 가상 일정의 입출력을 별도로 표시한다."""
 
-    @tool
-    def get_schedule(day: Literal["월요일", "화요일"]) -> str:
+    @tool(response_format="content_and_artifact")
+    def get_schedule(day: Literal["월요일", "화요일"]) -> tuple[str, ToolOutcome]:
         """월요일 또는 화요일의 가상 일정을 조회한다. 다른 요일은 조회할 수 없다."""
         result = SCHEDULE[day]
         if on_lookup is not None:
             on_lookup(day, result)
         else:
             print(f"② 도구 실행  get_schedule(day={day!r})\n③ 도구 결과  {result}")
-        return result
+        return result, ToolOutcome.SUCCEEDED
 
     return get_schedule
 

@@ -3,16 +3,27 @@
 import os
 import re
 from dataclasses import dataclass
+from datetime import timedelta
 
-MAX_MODEL_CALLS = 10
-MAX_TOOL_CALLS = 10
+# 도구를 한 번씩 20회 요청해도 음성 모드의 READY 판단과 최종 답변을 마칠 수 있다.
+MAX_MODEL_CALLS = 22
+MAX_TOOL_CALLS = 20
 VOICE_ANSWER_MAX_TOKENS = 4096
-MAX_BROWSER_STEPS = 10
-MAX_BROWSER_MODEL_CALLS = 7
+SEARCH_ANSWER_MAX_TOKENS = 3072
+# 기억을 함께 읽으면 추론이 길어져 기본값 1,024에서는 답을 쓰기 전에 끊길 수 있다.
+MEMORY_ANSWER_MAX_TOKENS = 4096
+MAX_BROWSER_STEPS = 30
+MAX_BROWSER_MODEL_CALLS = 20
 BROWSER_TIMEOUT = 120
+# 단일 API 프로세스에서 모든 모델이 공유하는 동시 호출 수와 모델별 시작 간격(초).
+BEDROCK_CONCURRENCY = 2
+BEDROCK_MIN_INTERVAL = 1.0
+BEDROCK_QUEUE_TIMEOUT = 30.0
 # 같은 단계의 재시도 간격(초). 일시적인 요청 제한이 한 분을 넘어가도 다시 시도한다.
 BEDROCK_THROTTLE_DELAYS = (1, 2, 4, 8, 16, 16, 16)
 MAX_THROTTLE_WAIT = 90
+# 실행 상태를 저장하고 멈추므로 사용자가 나중에 돌아와 승인할 수 있다.
+APPROVAL_TTL = timedelta(hours=24)
 
 
 class BedrockConfigError(ValueError):

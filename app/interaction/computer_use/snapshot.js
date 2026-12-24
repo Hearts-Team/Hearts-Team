@@ -52,29 +52,38 @@
   }
 
   const root = document.body || document.documentElement;
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  // A long navigation menu must not consume the entire text and link budgets.
+  const results = [...root.querySelectorAll('[data-results],#results,#search-results,#main_pack')]
+    .find(visible);
   const lines = [];
   let size = 0, scanned = 0;
-  while (walker.nextNode() && size < 4800 && ++scanned < 12000) {
-    const node = walker.currentNode, el = node.parentElement;
-    if (!el || el.closest("script,style,noscript,textarea,select,[contenteditable]")) continue;
-    const text = node.textContent.trim();
-    if (text && visible(el)) {
-      lines.push(text);
-      size += text.length;
+  for (const section of results ? [results, root] : [root]) {
+    const walker = document.createTreeWalker(section, NodeFilter.SHOW_TEXT);
+    while (size < 4800 && ++scanned < 12000 && walker.nextNode()) {
+      const node = walker.currentNode, el = node.parentElement;
+      if (section === root && results?.contains(node)) continue;
+      if (!el || el.closest("script,style,noscript,textarea,select,[contenteditable]")) continue;
+      const text = node.textContent.trim().replace(/\s+/g, " ");
+      if (text && visible(el)) {
+        lines.push(text);
+        size += text.length;
+      }
     }
   }
 
   const links = [], controls = [], forms = new Map();
   const roots = [document];
   for (const tree of roots) {
-    for (const el of [...tree.querySelectorAll("*")].slice(0, 5000)) {
+    const nodes = tree.querySelectorAll("*");
+    for (let n=0; n<Math.min(nodes.length,5000); n++) {
+      const el = nodes[n];
       if (el.shadowRoot && roots.length < 24) roots.push(el.shadowRoot);
       if (!el.matches("a[href],button,input,select,[role=button]") || !visible(el) ||
           el.matches(":disabled,[readonly]") || el.closest("[aria-disabled=true]")) continue;
       if (el.matches("a[href]")) {
         const title = clean(el.innerText || el.getAttribute("aria-label"));
-        if (title && typeof el.href === "string" && !el.hasAttribute("download") && links.length < 100)
+        if (title && typeof el.href === "string" && !el.hasAttribute("download") &&
+            (links.length < 100 || (results?.contains(el) && links.length < 200)))
           links.push({node:el, title, url:el.href.slice(0, 2049),tab:el.target==="_blank"});
         continue;
       }
@@ -104,6 +113,10 @@
       controls.push({node:el, info, action, endpoint:action && form.action, query:fields?.get("fill"), state});
     }
   }
+  if (results) {
+    links.sort((a,b) => Number(results.contains(b.node)) - Number(results.contains(a.node)));
+    links.length = Math.min(links.length,100);
+  }
   if (enhance) {
     const extra = [];
     widgets({visible, clean, name, controls:extra, roots, forms, searchForm});
@@ -113,9 +126,17 @@
     }
     controls.unshift(...extra);
   }
+  // Expose only the field kind and its position, never the input value.
+  const approved = [...forms.values()].filter(Boolean);
+  const overlay = roots.some(tree => [...tree.querySelectorAll(
+    'dialog[open],[aria-modal=true],[role=dialog],[role=alertdialog],:popover-open'
+  )].some(visible));
+  const form = !overlay && approved.length === 1 && [...approved[0]].map(([key, node]) =>
+    [key, controls.findIndex(c => c.node === node && c.action && !c.mode)]);
   return {
     links, controls,
     view: {
+      form,
       text: lines.join(" ").slice(0, 4800),
       at_end: window.scrollY + innerHeight + 5 >= document.documentElement.scrollHeight,
       links: links.map(({title,url,tab}) => ({title,url,tab})),

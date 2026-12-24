@@ -9,6 +9,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 
 from app.contracts import Action, Scope, Task, TaskStatus, ToolOutcome, Verdict, Verification
+from app.contracts.interfaces import ToolSpec
 from app.integration.connectors.calendar import read_event_tool
 from app.integration.verification import verify
 from app.runtime import AgentRuntime
@@ -101,7 +102,9 @@ def test_read_tool_plugs_into_runtime(calendar):
         goal="면접 시간 알려 줘",
     )
 
-    runtime = AgentRuntime(model, read_tools=[read_event_tool(calendar.get)])
+    runtime = AgentRuntime(
+        model, tools=[ToolSpec(tool=read_event_tool(calendar.get), needs_approval=False)]
+    )
     result = asyncio.run(runtime.run(task))
 
     assert result.status == TaskStatus.COMPLETED

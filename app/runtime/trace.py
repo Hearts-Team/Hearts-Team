@@ -3,26 +3,68 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from time import monotonic
+from time import monotonic, time
+from typing import Any, TypeVar
 from uuid import UUID, uuid4
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
-from langgraph.prebuilt.tool_node import ToolCallRequest
-from langgraph.types import Command
 
-from app.contracts import AgentEvent, AgentEventType
+from app.contracts import AgentEvent, AgentEventType, Task, ToolOutcome, ToolResult
+from app.contracts.interfaces import StepDriver
+from app.core.usage import UsageTracker, model_step
+
+from .state import StepState
 
 logger = logging.getLogger(__name__)
 EventHandler = Callable[[AgentEvent], None]
+Result = TypeVar("Result")
+COUNTERS = (
+    "sequence",
+    "model_calls",
+    "tool_calls",
+    "input_tokens",
+    "output_tokens",
+    "measured_calls",
+    "throttle_wait",
+)
+
+
+@dataclass
+class StepSession:
+    """그래프 한 실행에서만 유효하다. snapshot에는 넣지 않는다."""
+
+    name: str
+    call_id: str
+    index: int
+    started: float
+    driver: StepDriver | None = None
 
 
 class RunTrace:
-    """한 번의 run에서만 공유한다. 같은 이벤트 루프에서 순번을 붙여 즉시 전달한다."""
+    """한 실행에서만 공유한다. 같은 이벤트 루프에서 순번을 붙여 즉시 전달한다.
 
-    def __init__(self, task_id: UUID, on_event: EventHandler | None, *, run_id: UUID | None = None):
-        self.task_id = task_id
+    승인을 기다렸다 재개해도 같은 순번과 합계를 이어 간다. saved는 재시작 전의 snapshot이다.
+    """
+
+    def __init__(
+        self,
+        task: Task,
+        on_event: EventHandler | None,
+        *,
+        run_id: UUID | None = None,
+        saved: dict[str, Any] | None = None,
+    ):
+        self.task = task
         self.run_id = run_id or uuid4()
+        # 재시작 전에 승인된 도구를 실행하던 중이었다면 다시 실행하지 않고 결과만 확인한다.
+        self.recovering = False
+        # 서버 종료로 멈춘 실행은 끝난 것이 아니므로 종료 이벤트를 보내지 않는다.
+        self.suspended = False
+        self.session: StepSession | None = None
+        # 계획 도중 정상 종료하면 마지막 체크포인트 이후 요청한 모델 호출도 보존한다.
+        self.step_model_calls = saved.get("step_model_calls", 0) if saved else 0
         self.on_event = on_event
         self.sequence = 0
         self.model_calls = 0
@@ -30,9 +72,28 @@ class RunTrace:
         self.input_tokens = 0
         self.output_tokens = 0
         self.measured_calls = 0
+        # 이전 버전이 저장한 승인 대기 실행은 앞선 Bedrock 요청 수를 복구할 수 없다.
+        self.usage = UsageTracker() if saved is None else None
         self.throttle_wait = 0.0
+        self.started_at = datetime.now(UTC)
         self.started = monotonic()
-        self.emit(AgentEventType.TASK_STARTED)
+        if saved is None:
+            self.emit(AgentEventType.TASK_STARTED)
+        else:
+            for name in COUNTERS:
+                setattr(self, name, saved[name])
+            if saved.get("bedrock") is not None:
+                self.usage = UsageTracker(saved["bedrock"])
+            now = self.started_at
+            self.started_at = datetime.fromisoformat(saved["started_at"])
+            self.started -= (now - self.started_at).total_seconds()
+
+    def snapshot(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in COUNTERS} | {
+            "started_at": self.started_at.isoformat(),
+            "bedrock": self.usage.snapshot() if self.usage else None,
+            "step_model_calls": self.step_model_calls,
+        }
 
     def emit(self, event_type: AgentEventType, *, started: float | None = None, **fields) -> None:
         if self.on_event is None:
@@ -42,7 +103,7 @@ class RunTrace:
         elapsed = round((monotonic() - started) * 1000, 3) if started is not None else None
         try:
             event = AgentEvent(
-                task_id=self.task_id,
+                task_id=self.task.task_id,
                 run_id=self.run_id,
                 sequence=self.sequence,
                 event_type=event_type,
@@ -57,6 +118,8 @@ class RunTrace:
             logger.warning("실행 이벤트 전달을 중단했습니다.")
 
     def finish(self, *, failure: str | None = None, cancelled: bool = False) -> None:
+        if self.suspended:
+            return
         event_type = AgentEventType.TASK_COMPLETED
         if cancelled:
             event_type = AgentEventType.TASK_CANCELLED
@@ -72,19 +135,22 @@ class RunTrace:
             tool_calls=self.tool_calls,
             input_tokens=self.input_tokens if complete else None,
             output_tokens=self.output_tokens if complete else None,
+            bedrock=self.usage.summary() if self.usage else None,
             failure=failure,
         )
 
     async def invoke_model(self, call: Awaitable[BaseMessage]) -> BaseMessage:
         if self.on_event is None:
-            return await call
+            with model_step():
+                return await call
 
         self.model_calls += 1
         index = self.model_calls
         started = monotonic()
         self.emit(AgentEventType.MODEL_STARTED, call_index=index)
         try:
-            reply = await call
+            with model_step():
+                reply = await call
         except asyncio.CancelledError:
             self.emit(AgentEventType.MODEL_CANCELLED, started=started, call_index=index)
             raise
@@ -108,29 +174,64 @@ class RunTrace:
         )
         return reply
 
+    def open_step(self, name: str, step: StepState) -> StepSession:
+        # 정상 중단 후 복원한 경우 기존 시작 이벤트와 순번을 그대로 사용한다.
+        index = step["call_index"]
+        if self.tool_calls < index:
+            self.step_model_calls = 0
+            self.tool_calls = index
+            self.emit(AgentEventType.TOOL_STARTED, call_index=index, tool_name=name)
+        started = monotonic() - max(0, time() - step["started_at"])
+        self.session = StepSession(name, step["call_id"], index, started)
+        return self.session
 
-async def trace_tool(
-    request: ToolCallRequest,
-    execute: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
-) -> ToolMessage | Command:
-    """ToolNode가 실행하는 각 호출을 감싼다. 거절된 요청은 호출 수에 포함하지 않는다."""
-    trace: RunTrace = request.runtime.context
-    if trace.on_event is None or request.tool is None:
-        return await execute(request)
+    async def close_step(
+        self, event_type: AgentEventType, *, tool_outcome: ToolOutcome = ToolOutcome.UNKNOWN
+    ) -> None:
+        session, self.session = self.session, None
+        if session is None:
+            return
+        try:
+            if session.driver is not None:
+                self.step_model_calls = session.driver.model_calls if self.suspended else 0
+                await session.driver.close()
+        except Exception as exc:
+            # 정리 중 발생한 예외가 원래 취소 신호나 실패 원인을 가리지 않게 한다.
+            logger.warning("단계 도구 세션 정리 실패 (%s)", type(exc).__name__)
+        finally:
+            if not self.suspended:
+                self.emit(
+                    event_type,
+                    started=session.started,
+                    call_index=session.index,
+                    tool_name=session.name,
+                    tool_outcome=tool_outcome,
+                )
 
-    trace.tool_calls += 1
-    fields = {"call_index": trace.tool_calls, "tool_name": request.tool.name}
-    started = monotonic()
-    trace.emit(AgentEventType.TOOL_STARTED, **fields)
-    outcome = AgentEventType.TOOL_FAILED
-    try:
-        result = await execute(request)
-        # ToolNode는 처리한 예외를 오류 상태의 ToolMessage로 반환한다.
-        if not isinstance(result, ToolMessage) or result.status != "error":
-            outcome = AgentEventType.TOOL_COMPLETED
-        return result
-    except asyncio.CancelledError:
-        outcome = AgentEventType.TOOL_CANCELLED
-        raise
-    finally:
-        trace.emit(outcome, started=started, **fields)
+    async def invoke_tool(self, name: str, call: Awaitable[Result]) -> Result:
+        """정상 반환과 업무 성공을 따로 기록한다. 본문에서 결과를 추측하지 않는다."""
+        if self.on_event is None:
+            return await call
+
+        self.tool_calls += 1
+        fields = {"call_index": self.tool_calls, "tool_name": name}
+        started = monotonic()
+        self.emit(AgentEventType.TOOL_STARTED, **fields)
+        event_type = AgentEventType.TOOL_FAILED
+        outcome = ToolOutcome.UNKNOWN
+        try:
+            result = await call
+            if isinstance(result, ToolMessage) and result.status == "error":
+                # ToolNode가 실행 예외를 오류 메시지로 변환한 경우다.
+                return result
+            event_type = AgentEventType.TOOL_COMPLETED
+            if isinstance(result, ToolResult):
+                outcome = result.outcome
+            elif isinstance(result, ToolMessage) and isinstance(result.artifact, ToolOutcome):
+                outcome = result.artifact
+            return result
+        except asyncio.CancelledError:
+            event_type = AgentEventType.TOOL_CANCELLED
+            raise
+        finally:
+            self.emit(event_type, started=started, tool_outcome=outcome, **fields)

@@ -10,6 +10,7 @@ from ._base import Contract
 
 class ToolOutcome(StrEnum):
     SUCCEEDED = "succeeded"
+    PARTIAL = "partial"
     FAILED = "failed"
     UNKNOWN = "unknown"
 

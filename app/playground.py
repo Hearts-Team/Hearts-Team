@@ -7,7 +7,7 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 from ipaddress import IPv4Address
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid5
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -30,15 +30,18 @@ from app.core.database import key_database
 from app.core.developer_keys import authenticate, install_key_management, session_owner
 from app.core.playground_sessions import PlaygroundSessions
 from app.developer_openapi import SCHEMA_PATH, Config, developer_schema
+from app.integration.connectors import exa
 from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
-from app.interaction import phone
+from app.interaction import phone, web_search
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_DESCRIPTION
+from app.memory import conversation
 from app.runtime.demo import get_schedule
 from app.runtime.graph import SYSTEM_PROMPT
 from app.runtime.router import lifespan, router
 
 WEB = Path(__file__).with_name("web")
+SCOPES = UUID("7d0f5c1e-5a0b-4f0e-9b57-3c1d6d1f2a84")
 PUBLIC_ASSETS = {"/style.css", "/heart.svg", "/mascot.svg", "/login.js", "/playground.js"}
 
 
@@ -65,6 +68,14 @@ def shared_access() -> Callable[[Request, bool], bool]:
         return True
 
     return trusted
+
+
+def scope_for(kind: str, owner: str) -> Scope:
+    """재시작 후에도 같은 사용자가 자신의 실행과 통화를 찾도록 항상 같은 값을 만든다."""
+    return Scope(
+        user_id=uuid5(SCOPES, f"user:{kind}:{owner}"),
+        assistant_id=uuid5(SCOPES, f"assistant:{kind}:{owner}"),
+    )
 
 
 def unavailable() -> JSONResponse:
@@ -95,7 +106,6 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
 
     sessions = PlaygroundSessions()
-    scopes: dict[tuple[str, str], Scope] = {}
 
     async def shared_request(request: Request, call_next):
         path = request.url.path
@@ -141,11 +151,9 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
 
     async def authenticated(request: Request, call_next, identity: tuple[str, str]):
         # 키 소유자와 Basic 관리자의 이름이 같아도 권한과 실행 기록은 분리한다.
-        if identity not in scopes:
-            scopes[identity] = Scope(user_id=uuid4(), assistant_id=uuid4())
         request.state.can_manage_keys = bool(admin) and identity == ("basic", admin)
         request.state.web_session = identity[0] == "session"
-        request.state.scope = scopes[identity]
+        request.state.scope = scope_for(*identity)
         return await call_next(request)
 
     @app.middleware("http")
@@ -187,10 +195,13 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
         except BedrockConfigError:
             model_id = None
         tools = [{"name": get_schedule.name, "description": get_schedule.description}]
+        if exa.enabled():
+            tools.append({"name": "web_search", "description": web_search.DESCRIPTION})
         if transport.enabled():
             tools.append({"name": "browser_use", "description": WEB_DESCRIPTION})
         return {
             "phone_enabled": settings is not None,
+            "memory_enabled": conversation.enabled(),
             "shared": shared,
             "web_session": request.state.web_session,
             "developer_keys": request.state.can_manage_keys,

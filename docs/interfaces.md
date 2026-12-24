@@ -15,6 +15,7 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | [result.py](../app/contracts/result.py) | ToolResult | operation_id, outcome, data, error | integration(외부 API), interaction(기기 조작) → runtime |
 | [result.py](../app/contracts/result.py) | TaskResult | task_id, status, message | runtime → interaction, proactivity |
 | [verification.py](../app/contracts/verification.py) | Verification | operation_id, verdict, checked_at, evidence, reason(선택) | integration → runtime |
+| [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), revise(선택), recover(선택), stepper(선택) | interaction, integration → runtime |
 
 ## 같은 업무를 주고받는 예시
 
@@ -52,13 +53,115 @@ assert Task.model_validate_json(task.model_dump_json()) == task
 
 - Task.source는 직접 요청 `user`, 선제 제안 `proactive`, 예약 업무 `scheduled` 중 하나입니다.
 - 하나의 task_id 아래 여러 행동이 있을 수 있습니다. 같은 변경을 재확인할 때 operation_id를 유지하고, 대상이나 변경값이 달라지면 새 ID를 씁니다.
-- 기억마다 text와 source를 전달합니다. expires_at은 선택입니다. 이벤트 발생 시각과 만료 시각은 모두 시간대를 포함합니다.
+- 기억마다 text와 source를 전달합니다. expires_at은 선택입니다. about_user는 사용자 본인에 관한 내용으로 확인된 기억에만 `true`이며 기본값은 `false`입니다. `false`인 기억을 사용자의 취향으로 단정하지 않습니다. 이벤트 발생 시각과 만료 시각은 모두 시간대를 포함합니다.
 - integration은 [수집기](../app/integration/collect.py)로 새로 생긴 변화만 Event로 만듭니다. 같은 계정, 출처, 변화에는 항상 같은 event_id를 쓰므로 받는 쪽은 event_id로 중복을 거릅니다. 같은 대상(resource_id)의 다른 변화는 event_id가 다릅니다.
+- Event.event_type은 `대상_과거형동사` 형식의 snake_case로 씁니다. 지금은 Gmail의 `message_received` 하나이며, 다른 출처는 수집기를 만들 때 같은 형식으로 정하고 이 문서에 추가합니다.
+- Event.payload에는 받는 쪽이 판단에 필요한 최소 항목만 넣고 본문은 넣지 않습니다. 본문이 필요하면 resource_id로 원본을 다시 읽습니다. Gmail `message_received`의 payload는 `subject`(제목)와 `from`(보낸 사람)입니다.
 - Approval은 생성 시 Action의 중첩 인자까지 복사하며 기본 상태는 `pending`입니다. 실행 전에 서버에서 원래 승인한 값과 현재 권한, 만료, 일회성 소비 여부를 확인해야 합니다.
-- ToolResult.outcome은 `succeeded`, `failed`, `unknown`입니다. 응답이 유실되면 `unknown`으로 기록하고 업무 상태를 `verification_pending`으로 표현합니다. integration이 원본을 재조회해 결과를 검증하고 runtime이 재실행 여부를 결정합니다.
+- ToolResult.outcome은 `succeeded`, `partial`, `failed`, `unknown`입니다. 응답이 유실되면 `unknown`으로 기록합니다. 외부 변경은 자동 반복하지 않고 원본을 재조회해 검증합니다.
 - Verification.verdict는 `applied`, `not_applied`, `unknown`입니다. 원본이 승인한 값과 같으면 `applied`, 다르지만 revision이 Action.expected_revision 그대로면 `not_applied`, 승인 뒤 다른 변경이 있었거나 원본을 읽지 못하면 `unknown`입니다. `unknown`에서 다시 실행하면 같은 변경이 두 번 적용될 수 있습니다.
 
 [핵심 예제와 검증 테스트](../tests/test_contracts.py)
+
+## 기억을 답변에 반영하기
+
+```python
+from app.memory.retrieval import build_context
+
+context = await build_context(task, records, model, throttle_delays=BEDROCK_THROTTLE_DELAYS)
+result = await runtime.run(task, context=context)
+```
+
+- `context`는 선택입니다. 생략하거나 고른 기억이 없으면 기존과 똑같이 실행합니다.
+- `context.scope`가 `task.scope`와 다르면 모델을 호출하기 전에 `ValueError`가 발생합니다.
+- 모델에는 `memories`의 `text`, `source`, `about_user`만 전달합니다. `preferences`와 `recent_messages`는 아직 사용하지 않습니다.
+- `throttle_delays`는 Bedrock 요청 제한일 때 다시 부르는 간격입니다. 생략하면 재시도하지 않습니다.
+- [예제](../examples/memory.py)로 가상 기억의 유무에 따른 답변을 비교합니다.
+
+### 대화에서 들은 말 기억하기
+
+`HEARTS_MEMORY=1`이면 실행 API와 Playground가 Bedrock 모드에서 사용자의 말을 기억해 새 대화에 씁니다. 기본값은 꺼짐입니다.
+
+```text
+POST /runs → 저장된 기억 조회 ┬ 필요한 기억 고르기 ─────────┬→ Agent Loop → 답변
+                              └ 이번 말에서 저장, 삭제할 것 고르기 ┘
+```
+
+- 모델은 남길 부분만 고르고, 저장하는 글은 사용자가 쓴 그대로에 말한 날짜를 붙입니다. 메시지에 없는 문장과 비밀번호, 인증번호, 카드 번호, 주민등록번호 형식은 코드가 버립니다.
+- "이번 주만"처럼 기간이 있는 말에는 `expires_at`이 붙습니다. 예전 말과 다른 말은 덮어쓰지 않고 함께 남깁니다.
+- 사용자가 잊어 달라고 하면 바로 지우고 그 답변부터 쓰지 않습니다. 목록 조회와 삭제 API는 아직 없습니다.
+- 기억은 Scope의 user_id, assistant_id, account_id가 모두 같을 때만 읽습니다. 공용 서버에서는 웹 로그인과 API 호출의 Scope가 달라 기억도 따로 저장됩니다.
+- 기억을 고르지 못하면 알레르기 같은 조건이 빠질 수 있으므로 답하지 않고 `failed`로 마칩니다. 저장만 실패하면 답변은 계속합니다.
+- 기억은 [실행 상태와 같은 DB](development.md#실행-상태-저장)에 저장합니다. 실행 기록과 달리 48시간이 지나도 지우지 않습니다. `runtime` 스키마는 백업에서 제외되므로 DB를 잃으면 기억도 복구할 수 없습니다.
+- 고르기와 저장은 동시에 실행하며, 요청 제한이면 Agent Loop와 별도로 각각 최대 90초까지 기다립니다. 이 모델 호출 최대 2회는 실행 이벤트와 토큰 합계에 포함하지 않습니다. 기억을 켜면 도구 판단과 일반 채팅의 출력 한도는 1,024토큰에서 4,096토큰으로 늘어납니다.
+
+## 도구 추가
+
+runtime은 도구 이름을 보지 않고 `ToolSpec`만 보고 처리합니다. 새 도구를 추가할 때 [graph.py](../app/runtime/graph.py)는 고치지 않습니다.
+도구를 만들고 [runs.py](../app/runtime/runs.py)의 `Run._tools`에 등록합니다.
+
+```python
+from typing import Annotated
+
+from langchain_core.tools import InjectedToolArg, tool
+
+from app.contracts import Action, ToolResult
+from app.contracts.interfaces import ToolSpec
+
+
+@tool
+async def pay(amount: int, *, action: Annotated[Action, InjectedToolArg]) -> ToolResult:
+    """돈을 보냅니다."""
+    receipt = await bank.send(amount, idempotency_key=str(action.operation_id))
+    return ToolResult(
+        operation_id=action.operation_id, outcome="succeeded", data={"receipt": receipt}
+    )
+
+
+ToolSpec(tool=pay, needs_approval=True)
+```
+
+- `needs_approval`은 반드시 적습니다. 빠뜨리면 등록할 때 오류가 납니다. 조회처럼 외부에 영향이 없는 도구만 `False`로 등록합니다.
+- 승인이 필요한 도구는 `action` 인자를 받고 `ToolResult`를 반환합니다. `action`은 모델에 보이지 않으며 사용자가 승인한 값과 `operation_id`가 담깁니다. 예외가 발생하거나 반환된 `operation_id`가 승인한 작업과 다르면 `tool_failed`와 `unknown`으로 기록하고 자동 재실행하지 않습니다.
+- `prepare`는 승인안을 만들기 전에 인자를 검사하고 정리합니다. `ValueError`의 문구는 모델에 전달됩니다.
+- `revise`는 승인할 때 사용자가 수정할 수 있는 항목을 검사하고 최종 인자를 반환합니다. 등록하지 않은 도구는 `edits`를 받지 않습니다. 검증에 실패하면 `ValueError`를 발생시키며 원래 승인안과 만료 시각을 유지합니다.
+- `recover`는 도구를 실행하던 중 서버가 재시작됐을 때 결과만 확인합니다. 외부 작업을 다시 실행하면 안 됩니다. 없으면 결과를 `unknown`으로 처리합니다.
+- 조회 도구의 인자가 형식에 맞지 않으면 실행하지 않고 틀린 항목을 모델에 돌려줍니다. 도구 안에서 난 오류는 실행을 실패로 끝냅니다.
+- 일반 조회는 `@tool(response_format="content_and_artifact")`로 등록하고 `(모델에 보낼 문자열, ToolOutcome)`을 반환합니다. Runtime은 `ToolMessage.artifact`의 열거형만 읽습니다. 문자열만 반환하는 기존 도구도 동작하며 결과는 `unknown`입니다. 본문이나 오류 문구에서 결과를 추측하지 않습니다.
+
+승인이 필요한 도구는 다음 순서로 실행합니다.
+
+```text
+reason → propose(승인안 저장) → approve(interrupt로 중단) ··· 사용자의 결정 ··· → execute → reason
+```
+
+- 거절과 만료도 `failed` 결과로 모델에 돌려줍니다. 한 실행에서 같은 도구의 승인은 한 번만 요청합니다.
+- 같은 응답에서 함께 요청한 다른 도구는 실행하지 않습니다. 승인한 작업의 결과를 받은 모델이 다시 요청합니다.
+
+### 여러 단계가 필요한 조회 도구
+
+한 번에 결과를 주는 일정 조회와 웹 검색은 기존 `ToolSpec(tool=..., needs_approval=False)`을 씁니다.
+다음 동작이 직전 관찰에 따라 달라지는 조회는 `stepper=StepSpec(...)`을 추가합니다.
+외부 변경이나 발신에 필요한 승인과 단계형 조회를 한 도구에 함께 등록하면 오류가 납니다.
+
+| [StepSpec과 StepDriver](../app/contracts/interfaces.py) | 구현할 동작 |
+| --- | --- |
+| `create(args, steps, model_calls)` | 검증한 인자와 이미 사용한 횟수로 호출마다 새 드라이버를 만듭니다. 이때 외부 요청을 보내지 않습니다. |
+| `plan_one()` | 실행할 명령 하나를 드라이버에 보관하고 공개 가능한 동작 이름만 반환합니다. 더 할 일이 없으면 `None`을 반환합니다. |
+| `act_one()`과 `verify_one()` | 명령을 한 번 보내고 결과를 검증합니다. 검증 결과가 `True`이면 종료하고 `False`이면 다시 계획합니다. |
+| `model_calls` | 이전 세션에서 사용한 횟수까지 포함한 내부 모델 호출 수를 반환합니다. |
+| `finish(reason)`과 `close()` | 정상 종료 시 `None`, 중단 시 `StepStop` 사유나 `step_limit`, `timeout`을 받아 `(모델에 보낼 문자열, ToolOutcome)`을 반환합니다. 문자열만 반환하면 `unknown`으로 기록합니다. 취소 시에도 `close`에서 자원을 해제합니다. |
+
+[Runtime](../app/runtime/steps.py)은 같은 그래프에서 `step_plan → step_execute`를 반복하고 `max_steps`와 전체 `timeout`을 적용합니다.
+한 호출이 끝날 때만 원래 호출 ID의 `ToolMessage` 하나를 반환합니다. 일반 조회끼리는 병렬 실행하고 단계형 조회가 섞이면 요청 순서대로 실행합니다. 승인 요청이 섞이면 기존 승인 규칙을 먼저 적용합니다.
+
+첫 적용 사례는 [브라우저 등록](../app/interaction/computer_use/agent.py)과 [BrowserDriver](../app/interaction/computer_use/driver.py)입니다.
+브라우저가 여러 동작을 한 번에 계획해도 한 동작씩 실행하고 화면이 달라지면 남은 계획을 버립니다. 상위 모델은 탐색 도중 다시 호출하지 않습니다.
+
+체크포인트의 `step`에는 호출 ID와 순번, 시작·마감 시각, 동작 이름, 횟수와 복구 여부만 기록합니다.
+소켓, 화면 이미지, 조작 인자, 남은 계획은 드라이버에만 둡니다. 기존 대화 기록에는 모델이 요청한 도구 인자와 최종 조회 결과가 포함됩니다.
+세션을 잃으면 기본적으로 중단합니다. 공용 브라우저처럼 다시 조회해도 안전한 도구만 `allow_reopen=True`로 등록합니다.
+이 경우 한 번만 원래 대상부터 새로 관찰합니다. 남은 시간과 행동 한도를 이어 쓰며, 응답을 받지 못한 클릭도 한도에 포함하고 이전 명령을 재전송하지 않습니다.
 
 ## Agent 실행 이벤트
 
@@ -75,11 +178,28 @@ result = await runtime.run(task, on_event=events.append)
 - 업무(`task`), 모델(`model`), 도구(`tool`)마다 `_started` 이후 `_completed`, `_failed`, `_cancelled` 중 하나가 옵니다. 종료 이벤트의 `duration_ms`는 해당 시작부터 잰 경과 시간입니다.
 - 모델과 도구는 각자 1부터 시작하는 `call_index`로 시작과 종료를 연결합니다. 같은 도구가 병렬로 호출되면 종료 순서가 바뀔 수 있습니다. 실행 전에 거부된 도구에는 이벤트가 없습니다.
 - `model_completed`는 응답을 받은 시점입니다. 응답 검증이나 호출 한도 검사에서 실패하면 이어서 `task_failed`와 실패 사유가 전달됩니다.
-- 업무 종료 이벤트는 `model_calls`, `tool_calls`를 담습니다. `input_tokens`와 `output_tokens`는 모델 응답별로 기록하고 모든 호출의 사용량을 알 때만 합계를 제공합니다.
-- 질문, 제약, 답변, 도구 인자와 결과, 외부 예외 본문은 기록하지 않습니다. 도구 이름은 등록된 이름만 사용합니다.
+- 업무 종료 이벤트의 `model_calls`, `tool_calls`, `input_tokens`, `output_tokens`는 기존 상위 Agent Loop 기준입니다. 도구 안에서 발생한 요청과 재시도를 포함한 합계는 아래 `bedrock`에서 확인합니다.
+- 질문, 제약, 답변, 도구 인자와 결과의 원문, 외부 예외 본문은 기록하지 않습니다. 도구 이름은 등록된 이름만 사용합니다.
 
 `on_event`는 실행과 같은 이벤트 루프에서 호출하는 선택적 동기 함수입니다. 느린 처리는 큐로 넘기세요.
 콜백 예외가 발생하면 해당 실행의 구독만 중단합니다. 런타임에서 기록을 따로 저장하지 않으며 반환값은 기존과 같은 `TaskResult`입니다.
+
+### 도구 실행과 업무 결과
+
+도구 종료 이벤트에서 `event_type`은 호출이 어떻게 끝났는지를, `tool_outcome`은 해당 도구가 확인한 결과를 나타냅니다. 예전 SSE 기록에 이 필드가 없으면 미확인으로 표시합니다. `task_completed`는 Agent가 최종 답변을 마쳤다는 뜻입니다.
+
+| 상황 | event_type | tool_outcome |
+| --- | --- | --- |
+| 일정이나 검색 결과를 확인함. 명시적인 빈 결과 포함 | `tool_completed` | `succeeded` |
+| 브라우저가 일부 자료를 얻고 한도에 도달함 | `tool_completed` | `partial` |
+| 브라우저가 자료를 얻지 못했거나 검색 서비스가 실패를 반환함 | `tool_completed` | `failed` |
+| 전화로 예약이 확정됨(`CONFIRMED`) 또는 문의에 답을 받음(`ANSWERED`) | `tool_completed` | `succeeded` |
+| 상대가 대안을 제시하거나 추가 확인을 요청함(`ALTERNATIVE`, `NEEDS_USER`) | `tool_completed` | `partial` |
+| 상대가 거절함(`DECLINED`) 또는 전화를 받지 않음 | `tool_completed` | `failed` |
+| 통화 종료 후 보고가 없거나 결과가 `UNKNOWN`임 | `tool_completed` | `unknown` |
+| 도구 실행 중 예외가 발생하거나 실행이 취소됨 | `tool_failed` 또는 `tool_cancelled` | `unknown` |
+
+예약 확정은 전화 결과의 `data.outcome`이 `CONFIRMED`일 때만 안내합니다. 사용자가 발신 전에 승인을 거절하거나 승인 시간이 지나면 도구가 실행되지 않아 도구 이벤트도 없습니다.
 
 ## Playground 실행 API
 
@@ -95,18 +215,36 @@ result = await runtime.run(task, on_event=events.append)
 | 요청 | 동작 |
 | --- | --- |
 | `POST /runs` | `{"message":"화요일 일정 알려 줘","mode":"mock"}`를 보내면 202와 서버가 발급한 run_id, task_id를 반환합니다. |
-| `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. |
-| `GET /runs/{run_id}/events` | SSE로 AgentEvent와 요청한 음성 출력을 보내고 마지막에 `result`로 조회 응답을 보냅니다. |
+| `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. 승인 대기 중에는 `status`가 `waiting_approval`이고 `approval`에 승인안이 있습니다. |
+| `GET /runs/{run_id}/events` | SSE로 AgentEvent, 공개 검색 진행 상황, 승인 요청, 요청한 음성 출력을 보내고 마지막에 `result`로 조회 응답을 보냅니다. |
+| `POST /runs/{run_id}/decision` | `{"approval_id":"…","approve":true}`로 승인하거나 `false`로 거절합니다. 승인 시 도구가 허용한 변경만 `edits`에 담을 수 있습니다. 유효하지 않은 수정은 422, 이미 처리했거나 만료된 승인안은 409를 반환합니다. |
 | `POST /runs/{run_id}/cancel` | 실행을 중지합니다. 이미 종료된 요청은 기존 결과를 반환합니다. 이미 전송된 추론은 과금될 수 있습니다. |
 | `GET /config` | 모델 ID, 시스템 프롬프트, 등록된 도구, 호출 한도를 확인합니다. |
 
 - Playground와 실행 API의 기본 모델은 Bedrock입니다. `POST /runs`와 `POST /api/runs`에서 `mode`를 생략하면 서버의 AWS 설정으로 Bedrock을 호출하며 추론 요금이 발생할 수 있습니다. 설정이 없으면 실행이 실패합니다. 오프라인 테스트는 `"mode": "mock"`을 지정하세요.
 - 질문은 1~4,000자입니다. 요청마다 독립된 Task와 실행 ID를 만들며, 런타임에 같은 실행 ID를 전달합니다.
 - SSE의 `id`는 실행 안에서 1부터 증가합니다. 늦게 연결해도 처음부터 전달하고 재접속 시 `Last-Event-ID` 이후를 보냅니다. 연결을 닫아도 실행은 계속됩니다.
-- 서버 전체에서 동시에 최대 4개까지 실행하고 초과하면 429를 반환합니다. 50개를 넘으면 이미 끝난 가장 오래된 요청부터 제거합니다. 서버 재시작 시 기록이 사라집니다.
+- 서버 전체에서 동시에 최대 4개까지 실행하고 초과하면 429를 반환합니다. 50개를 넘으면 이미 끝난 가장 오래된 요청부터 제거합니다. 승인을 기다리는 실행은 4개에 포함하지 않습니다.
+- `RUNTIME_DATABASE_URL`을 설정하면 끝나지 않은 실행을 DB에 저장하고 서버 재시작 후 이어 갑니다. 설정하지 않으면 재시작 시 사라집니다. 끝난 실행의 결과는 저장하지 않으므로 재시작 후 조회하면 404입니다. [설정 방법](development.md#실행-상태-저장)
+- 재시작된 서버에 `Last-Event-ID`로 재접속하면 남아 있는 이벤트부터 이어 보냅니다. 갑자기 종료된 경우 마지막 저장 이후의 이벤트는 다시 만들어질 수 있습니다.
 - 실행을 접수한 뒤 Bedrock이 `ThrottlingException`으로 요청을 거절하면 서버가 같은 모델 단계만 최대 7회 재시도합니다. 실행 전체에서 재시도로 기다리는 시간은 최대 90초입니다. 클라이언트는 새 실행을 만들지 않고 기존 SSE를 계속 구독합니다.
 - 재시도 중에는 같은 `model_started`와 호출 번호를 유지합니다. 이미 실행한 도구를 반복하지 않으며, 최종 답변 스트림의 첫 조각을 받은 뒤에는 다시 시작하지 않습니다. 실행을 취소하면 대기도 중단됩니다.
-- `AgentEvent`에는 원문을 넣지 않습니다. 별도 결과에 포함하는 도구 입출력은 데모용 가상 일정으로 한정합니다.
+- `AgentEvent`에는 원문을 넣지 않습니다. 실행 소유자의 조회 응답과 최종 `result`에는 가상 일정 입출력(`lookups`)과 승인안(`approval`)이 포함될 수 있습니다.
+
+### 실행별 Bedrock 사용량
+
+실행이 끝나면 `GET /api/runs/{run_id}`와 SSE의 최종 `result`에서 `summary.bedrock`을 확인합니다. Playground 실행 요약에도 같은 수치를 표시합니다. 모의 모델이나 이전 버전에서 저장한 승인 대기 기록 등 집계가 없는 경우 이 필드는 생략되거나 `null`입니다.
+
+| 필드 | 집계 기준 |
+| --- | --- |
+| `agent_calls`, `browser_calls` | 상위 모델과 브라우저 내부 모델의 단계별 첫 전송 횟수입니다. 음성 최종 답변 스트림은 한 번으로 셉니다. |
+| `retries` | 같은 단계에서 다시 전송한 횟수입니다. 대기 중 취소되거나 대기 한도를 초과하면 전송 횟수에 포함하지 않습니다. |
+| `total_requests` | 위 세 값의 합입니다. 예를 들어 상위 판단 2회, 브라우저 판단 1회, 양쪽 재시도 각 1회면 5건입니다. |
+| `input_tokens`, `output_tokens` | 두 루프에서 받은 사용량의 합입니다. 출력 전 429로 거절된 요청은 횟수만 셉니다. 응답 사용량이 누락되면 전체 토큰과 비용은 미확인으로 둡니다. |
+| `models[]` | 리전과 모델 ID별로 재시도를 포함한 `requests`, 입출력 토큰, `estimated_cost_usd`를 제공합니다. 두 루프가 같은 모델을 쓰면 한 행으로 합칩니다. |
+| `estimated_cost_usd` | 모델별 예상 비용의 합입니다. 단가를 모르거나 캐시 사용량이 섞이면 해당 모델과 전체 비용은 미확인으로 둡니다. |
+
+[AWS 서울 리전 공개 가격표](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261223182958/ap-northeast-2/index.json)의 2026-12-23 표준 추론 단가를 사용합니다. 100만 토큰당 입력·출력은 Global Ergo 1.0이 각각 1·3 USD, APAC Nova Lite가 각각 0.071·0.284 USD입니다. 단가 변경 시 [가격 설정](../app/core/usage.py)을 갱신하세요. 할인, 크레딧, 세금, 음성 합성 등 외부 서비스 비용은 포함하지 않습니다.
 
 ### 음성 출력
 
@@ -135,19 +273,58 @@ ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니�
 | `audio_error` | 합성 실패나 한도 초과로 해당 묶음부터 음성 전송을 중단합니다. 텍스트와 최종 결과는 계속 보냅니다. |
 
 - 키가 없거나 합성이 실패하면 `audio_error` 이후 텍스트 답변만 계속합니다. 다른 모델로 전환하지 않습니다. 합성 요청당 최대 3,000자, 한 실행에 최대 32회, PCM 4 MiB까지 지원합니다.
-- 재접속 시 마지막으로 처리한 SSE `id`를 보냅니다. `AgentEvent.sequence`는 실행 추적만 세므로 음성 모드에서는 `id`와 달라질 수 있습니다. 재전송할 때 다시 합성하지 않습니다.
+- 재접속 시 마지막으로 처리한 SSE `id`를 보냅니다. `AgentEvent.sequence`는 실행 추적만 세므로 검색, 음성 출력이나 승인 요청이 있으면 `id`와 달라질 수 있습니다. 재전송할 때 다시 합성하지 않습니다.
 - 정상 종료 시 마지막 `result`에는 전체 답변이 들어 있습니다. 이미 재생한 문장을 다시 읽지 마세요. 실행을 취소하면 남은 합성도 중단합니다. 이미 보낸 Bedrock 및 ElevenLabs 요청에는 비용이 발생할 수 있습니다.
 - Bedrock이 `max_tokens`로 멈추면 완성된 문장까지 재생하고 `completed`로 마칩니다. 미완성 부분은 버리고 `result.message`에만 길이 제한 안내를 덧붙입니다. 완성된 문장이 없으면 `failed`로 마칩니다.
 
 ### 공용 웹 탐색
 
+- `GET /config`의 `tools`에 `web_search`가 있으면 Bedrock에서 공개 검색어를 `web_search(query)`로 조회할 수 있습니다. 모델은 주제, 지역, 시점 등 필요한 조건을 짧은 핵심어로 정리합니다. Exa Lite에는 이 검색어와 검색 옵션만 보냅니다. 텍스트 채팅에서 모델은 최대 5건의 번호, 제목, 도메인, 발췌와 날짜를 받습니다. 전체 HTTPS 주소는 서버가 보관하고 음성 검색에서는 기존처럼 모델에도 전달합니다. 브라우저가 꺼져 있어도 동작합니다.
+- 공개 검색어 검사를 통과하면 Exa에 요청하기 직전과 결과를 받은 뒤에 실행 소유자에게 `search` SSE 이벤트를 보냅니다. 검색어가 거부되거나 호출 한도를 넘긴 경우에는 보내지 않습니다. `AgentEvent`에는 검색어나 출처를 기록하지 않습니다.
+
+```text
+event: search
+data: {"run_id":"…","search":{"query":"서울 날씨","sources":[],"status":"searching","acknowledgement":"찾아볼게요"}}
+
+event: search
+data: {"run_id":"…","search":{"query":"서울 날씨","sources":[{"title":"예보","url":"https://example.org/weather"}],"status":"ready","acknowledgement":"찾아볼게요"}}
+```
+
+- 텍스트 요청에서는 첫 `search` 이벤트부터 `search.acknowledgement`에 “찾아볼게요”를 담습니다. 재접속에 대비해 이후 이벤트와 조회 응답에도 같은 문구를 유지합니다. 앱은 실행당 한 번만 표시합니다. 음성 요청에서는 `null`입니다.
+- 서버는 안내 문구를 위해 모델을 추가로 호출하거나 최종 답변을 지연하지 않습니다. iOS는 텍스트 검색 안내를 표시하고 최소 5초가 지난 뒤 최종 답변을 표시합니다.
+- `search.status`는 요청 중 `searching`, 사용 가능한 출처가 있으면 `ready`, 없으면 `empty`, 검색 요청 실패 시 `failed`입니다. `ready`일 때만 `sources`에 제목과 HTTPS 주소가 담깁니다. 발췌와 날짜, 오류 본문은 보내지 않습니다.
+- `GET /runs/{run_id}`와 SSE의 마지막 `result`에는 최신 `search` 값이 들어갑니다. 검색하지 않았거나 검색 도중 취소했다면 `null`입니다. 앱은 `ready`를 받은 뒤에도 최종 답변을 기다리고, 실행이 종료되면 검색 화면의 진행 표시를 멈춥니다.
+
+텍스트 검색이 완료되면 조회와 SSE의 마지막 `result`에서 다음 필드를 사용합니다.
+
+```json
+{"message":"오후에는 우산을 챙기세요.","sources":[{"title":"예보","url":"https://example.org/weather"}],"preview_url":"https://example.org/weather"}
+```
+
+- `search.sources`는 검색 후보 전체이고, 최상위 `sources`는 답변에 사용한 출처만 담습니다. `preview_url`은 선택한 출처 중 모니터에서 열 주소입니다. 출처가 없으면 각각 `[]`, `null`입니다. 일반 대화와 음성은 두 필드를 사용하지 않습니다.
+- 첫 모델 호출에는 검색 도구 선택과 검색어 작성 규칙만 전달합니다. 실제 검색 요청이 끝난 뒤에만 해당 실행에 검색 답변 지침을 추가합니다. 빈 결과와 조회 실패도 포함합니다. 일반 대화나 다른 도구만 사용한 경우, 검색어가 거부된 경우에는 추가하지 않습니다.
+- 서버는 기존 마지막 모델 응답 `{"message":"…","source_ids":[2,4],"preview_id":4}`에서 1부터 시작하는 번호를 원래 검색 결과와 대조합니다. 중복과 범위 밖 번호는 제외하고 미리보기 번호가 유효하지 않으면 첫 출처를 사용합니다. 형식 오류는 모델을 다시 호출하지 않고 처리합니다.
+
 - `GET /config`의 `browser`가 설정되면 Bedrock 모드에서 `browser_use(target)`를 선택할 수 있습니다. Mock은 일정 조회 전용입니다.
 - 기존 실행 소유자만 `GET /runs/{run_id}?after=0`으로 실행 중인 화면을 확인합니다. `frame`이 마지막으로 받은 번호보다 크면 `jpeg`에 Base64 JPEG가 포함됩니다. 다음 요청은 받은 번호를 `after`에 지정합니다. `browser_progress`는 최근 진행 문구입니다.
-- 서버는 실행 중 최신 한 장만 보관합니다. 종료 또는 취소 시 폐기합니다. SSE와 기본 조회에는 이미지가 포함되지 않습니다. 결과의 호출 수와 토큰은 상위 루프 기준이며 웹 탐색 내부 모델 호출은 별도 과금될 수 있습니다.
-- 상위 도구는 `browser_use(target)` 하나입니다. API가 내부 모델에 현재 화면의 본문과 링크, 조작 대상의 역할·이름·선택 상태를 전달합니다. 입력창 값과 화면 이미지는 모델용 관찰 데이터에서 제외합니다. 공개 검색어는 사용자 요청과 사이트 결과 본문에 포함될 수 있습니다.
-- 내부 도구 결과의 `pages`에는 확인한 화면만 담습니다. `observed`는 읽은 자료가 있다는 뜻이며 전체 요청의 성공을 보장하지 않습니다. `empty`는 명시적 빈 결과, `partial`은 일부 자료를 얻은 뒤 중단, `failed`는 확인 자료가 없는 중단입니다. 중단 시 `reason`과 `notice`에 원인을 담습니다. 별도 HTTP 필드나 SSE 이벤트는 추가하지 않습니다.
+- 공개 세션의 캡처에는 검색창과 정렬·가격·날짜 등 용도가 확인된 필터가 보입니다. 비밀번호·카드·인증 관련 표시가 있거나 용도가 불분명한 입력란은 불투명한 회색으로 가립니다. 다른 출처의 프레임과 계정 프로필 세션에서는 검색창도 가립니다. 이 규칙은 캡처에만 적용되며 사이트가 본문에 표시한 검색어나 결과는 그대로 보일 수 있습니다.
+- 서버는 실행 중 최신 한 장만 보관합니다. 종료 또는 취소 시 폐기합니다. SSE와 기본 조회에는 이미지가 포함되지 않습니다. 웹 탐색 내부 모델 호출과 토큰은 [실행별 Bedrock 사용량](#실행별-bedrock-사용량)에 포함됩니다.
+- 특정 사이트 탐색과 화면 조작에는 `browser_use(target)`를 사용합니다. API가 내부 모델에 현재 화면의 본문과 링크, 조작 대상의 역할·이름·선택 상태를 전달합니다. 입력창 값과 화면 이미지는 모델용 관찰 데이터에서 제외합니다. 공개 검색어는 사용자 요청과 사이트 결과 본문에 포함될 수 있습니다.
+- 내부 도구 결과의 `pages`에는 확인한 화면만 담습니다. `observed`는 읽은 자료가 있다는 뜻이며 전체 요청의 성공을 보장하지 않습니다. `empty`는 명시적 빈 결과, `partial`은 일부 자료를 얻은 뒤 중단, `failed`는 확인 자료가 없는 중단입니다. 중단 시 `reason`과 `notice`에 원인을 담습니다. SSE의 기존 도구 종료 이벤트에는 결과 분류만 `tool_outcome`으로 전달합니다.
 
 ## 선택 기능 · KAT 전화 대행
 
-`GET /config`의 `phone_enabled`가 참이면 [전화 승인 및 상태 API](kat-calls.md)를 쓸 수 있다.
-Bedrock이 전화 대행을 제안하면 `RunView.phone_call`에 승인안이 담긴다. 실행 완료는 제안 생성까지이며 실제 발신은 별도 승인 요청으로만 시작한다. 기존 `Action`과 `Approval`을 그대로 사용한다.
+`GET /config`의 `phone_enabled`가 참이면 [전화 승인 및 상태 API](kat-calls.md)를 쓸 수 있습니다.
+
+1. Bedrock이 `make_phone_call`을 요청하면 실행은 `waiting_approval`이 됩니다. SSE의 `approval` 이벤트에는 `run_id`와 `approval_id`만 담깁니다.
+2. 같은 사용자로 `GET /runs/{run_id}`의 `approval.action.arguments`에서 전화 초안을 읽습니다. 목적, 조건, 제한은 화면에서 수정합니다. **전화 걸기**를 누를 때만 `POST /runs/{run_id}/decision`에 최종 내용을 한 번 보냅니다.
+
+   ```json
+   {"approval_id":"00000000-0000-4000-8000-000000000001","approve":true,"edits":{"objective":"세 명 예약 문의","conditions":"오후 8시","restrictions":""}}
+   ```
+
+   `edits`를 생략하면 초안 그대로 발신합니다. 생략한 항목은 유지하고, 조건과 제한은 빈 문자열로 지울 수 있습니다. 목적은 필수입니다. 번호 변경이나 거절 시 수정은 허용하지 않습니다.
+
+3. 승인하면 `running`으로 돌아갑니다. 통화가 끝나면 모델이 `ToolMessage`에서 확정한 내용(`data.details`), 통화 상태와 업무 결과를 받아 후속 도구 호출 여부를 판단합니다. 같은 실행의 SSE에서 마지막 `result`까지 기다리세요. 새 실행을 생성하거나 발신을 반복할 필요가 없습니다.
+4. 거절하거나 24시간이 지나면 발신하지 않고 모델이 그 사실을 받아 답변합니다. 승인 대기 중에 실행을 중지하면 `cancelled`로 끝납니다.
+5. 통화 상태는 `GET /phone-calls/{operation_id}`로 조회합니다. `operation_id`는 `approval.action`에 있으며 발신을 시작한 뒤부터 조회할 수 있습니다. 이미 발신한 통화는 실행 중지와 별도로 `POST /phone-calls/{operation_id}/end`를 통해 종료를 요청합니다.

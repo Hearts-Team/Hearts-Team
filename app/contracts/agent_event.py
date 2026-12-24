@@ -6,6 +6,7 @@ from uuid import UUID
 from pydantic import AwareDatetime, NonNegativeFloat, NonNegativeInt, PositiveInt
 
 from ._base import Contract, NonBlank
+from .result import ToolOutcome
 
 
 class AgentEventType(StrEnum):
@@ -23,6 +24,28 @@ class AgentEventType(StrEnum):
     TOOL_CANCELLED = "tool_cancelled"
 
 
+class ModelUsage(Contract, frozen=True):
+    model_id: NonBlank
+    region: NonBlank
+    requests: NonNegativeInt
+    input_tokens: NonNegativeInt | None
+    output_tokens: NonNegativeInt | None
+    estimated_cost_usd: NonNegativeFloat | None
+
+
+class BedrockUsage(Contract, frozen=True):
+    """agent_calls와 browser_calls는 최초 요청이며 retries는 두 경로의 추가 요청이다."""
+
+    agent_calls: NonNegativeInt
+    browser_calls: NonNegativeInt
+    retries: NonNegativeInt
+    total_requests: NonNegativeInt
+    input_tokens: NonNegativeInt | None
+    output_tokens: NonNegativeInt | None
+    estimated_cost_usd: NonNegativeFloat | None
+    models: tuple[ModelUsage, ...]
+
+
 class AgentEvent(Contract, frozen=True):
     task_id: UUID
     run_id: UUID
@@ -34,10 +57,13 @@ class AgentEvent(Contract, frozen=True):
     # 모델과 도구 각각의 호출 순번. 병렬 도구도 시작과 종료를 짝지을 수 있다.
     call_index: PositiveInt | None = None
     tool_name: NonBlank | None = None
+    # event_type은 실행 상태다. 도구 종료 시 확인한 업무 결과만 별도로 남긴다.
+    tool_outcome: ToolOutcome | None = None
     input_tokens: NonNegativeInt | None = None
     output_tokens: NonNegativeInt | None = None
 
     # 업무 종료 시점의 요약
     model_calls: NonNegativeInt | None = None
     tool_calls: NonNegativeInt | None = None
+    bedrock: BedrockUsage | None = None
     failure: NonBlank | None = None

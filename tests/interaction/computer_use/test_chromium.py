@@ -1,6 +1,7 @@
 """Real Chromium, synthetic sites only. Opt in after installing the browser extra."""
 
 import asyncio
+import json
 import os
 import tempfile
 from pathlib import Path
@@ -20,6 +21,63 @@ pytestmark = pytest.mark.skipif(
 )
 
 ORIGIN = "https://shop.example.invalid"
+
+
+def test_real_worker_recovers_from_a_broken_link_once(monkeypatch):
+    from playwright.async_api import BrowserContext
+
+    from app.interaction.computer_use import worker
+
+    from .test_preview import task
+
+    original = BrowserContext.new_page
+    requests = []
+
+    async def new_page(self):
+        async def fixture(route):
+            path = urlsplit(route.request.url).path
+            requests.append(path)
+            status, html = {
+                "/": (200, '<a href="/missing">A</a><a href="/second">B</a>'),
+                "/missing": (404, "<p>unavailable</p>"),
+                "/second": (200, "<p>verified</p>"),
+            }[path]
+            await route.fulfill(status=status, content_type="text/html", body=html)
+
+        await self.route("**/*", fixture)
+        return await original(self)
+
+    monkeypatch.setattr(BrowserContext, "new_page", new_page)
+
+    async def run(directory):
+        server = asyncio.create_task(worker.serve(directory))
+        try:
+            async with asyncio.timeout(20):
+                while not (directory / "worker.sock").exists():
+                    if server.done():
+                        await server
+                    await asyncio.sleep(0.01)
+                inner = Script(
+                    tool("NextStep", action="follow", index=0),
+                    tool("NextStep", action="follow", index=1),
+                )
+                answer = await agent.browser_tool(
+                    lambda: inner, task(), lambda *_: None, directory
+                ).ainvoke({"target": ORIGIN + "/"})
+                assert json.loads(answer)["status"] == "observed"
+                assert "verified" in answer and "unavailable" not in answer
+                assert requests.count("/missing") == requests.count("/second") == 1
+                prompt = json.loads(
+                    inner.calls[-1][-1].text.split("조회 자료\n")[1].splitlines()[0]
+                )
+                assert prompt["tried"] == [{"action": "follow", "index": 0}]
+                assert "timings_ms" not in str(inner.calls)
+        finally:
+            server.cancel()
+            await asyncio.gather(server, return_exceptions=True)
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        asyncio.run(run(Path(tmp)))
 
 
 def test_profile_isolation_and_fresh_pricing(tmp_path):

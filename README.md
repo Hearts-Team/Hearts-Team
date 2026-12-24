@@ -44,7 +44,7 @@ uv run --locked --env-file .env uvicorn app.playground:app --host 127.0.0.1 --po
 2. **가상 일정 도구 입출력**에서 조회 내용을, **JSON**에서 단계별 원본 이벤트를 확인합니다. **실행 설정**에서 시스템 프롬프트와 도구, 호출 한도를 확인합니다.
 3. AWS 인증이나 과금 없이 테스트하려면 왼쪽 상단에서 **Mock**을 선택합니다. 이 경우 서버 실행 명령에서 `--env-file .env`를 생략할 수 있습니다.
 
-각 질문은 독립 실행입니다. **새 대화**는 화면만 비웁니다. 실행 중에는 전송 버튼이 중지 버튼으로 바뀝니다.
+각 질문은 독립 실행입니다. `.env`에 `HEARTS_MEMORY=1`을 넣으면 Bedrock은 [들은 말을 기억해](docs/interfaces.md#대화에서-들은-말-기억하기) 다음 질문에도 씁니다. **새 대화**는 화면만 비웁니다. 실행 중에는 전송 버튼이 중지 버튼으로 바뀝니다.
 Mock과 Bedrock 모두 가상 일정을 사용합니다. 위 로컬 실행 명령은 인증이 없으므로 외부에 공개하지 마세요.
 
 ### 공용 개발 서버
@@ -123,15 +123,16 @@ uv run --locked --env-file .env python -m app.runtime.demo --bedrock \
 [AgentRuntime.run(task)](app/runtime/graph.py)은 전달받은 모델과 조회 도구로 LangGraph를 실행합니다.
 
 ```text
-Task → reason ── 최종 답변 또는 실패 ──→ TaskResult
-         │  ↑
-         ↓  │ 도구 결과
-        tools
+Task → reason ── 최종 답변 또는 실패 → TaskResult
+         ├─ 일반 조회 → tools → reason
+         ├─ 단계 조회 → tools → (step_plan → step_execute) 반복 → reason
+         └─ 승인 필요 → propose → approve(결정 대기) → execute → reason
 ```
 
-- 한 업무에서 상위 모델 호출은 기본 10회, 도구 호출은 웹 탐색을 포함해 총 10회까지입니다. 마지막 모델 호출에서 추가 도구를 요청하면 실행 전에 중단합니다.
-- 호출자가 업무 범위에 맞는 읽기 전용 도구만 등록해야 합니다. 도구 이름을 확인하지만 실제 계정 권한 판정과 쓰기 승인은 아직 구현하지 않았습니다.
-- 실행 상태는 한 번의 호출 동안만 유지됩니다. `completed`는 모델이 최종 답변을 반환했다는 뜻입니다.
+- 한 업무에서 상위 모델은 최대 22회, 도구는 웹 탐색을 포함해 총 20회까지 호출합니다. 도구를 한 번씩 20회 요청해도 일반 채팅은 21번째 호출에 답변할 수 있습니다. 음성 모드는 21번째 호출에서 조회 종료를 판단하고 22번째 호출에서 답변을 작성합니다.
+- 한 응답에 요청한 도구를 각각 셉니다. 묶음 전체가 남은 한도를 넘거나 마지막 모델 호출에서 도구를 요청하면 그 묶음은 실행하지 않습니다.
+- 도구는 [ToolSpec](docs/interfaces.md#도구-추가)으로 등록합니다. 외부에 영향을 주는 도구는 `needs_approval=True`로 등록해 사용자의 승인을 받습니다. 실제 계정 권한 판정은 아직 구현하지 않았습니다.
+- 데모의 실행 상태는 한 번의 호출 동안만 유지됩니다. 서버에서는 [DB에 저장해 재시작 후 이어 갈 수 있습니다](docs/development.md#실행-상태-저장). `completed`는 모델이 최종 답변을 반환했다는 뜻입니다.
 
 ### Agent 실행 추적
 
@@ -148,9 +149,13 @@ task_started → model_started → model_completed
 ```
 
 코드에서는 `result = await runtime.run(task, on_event=events.append)`로 빈 리스트에 [실행 이벤트](docs/interfaces.md#agent-실행-이벤트)를 모을 수 있습니다.
+도구 종료 이벤트의 `event_type`은 실행 상태를, `tool_outcome`은 도구가 확인한 업무 결과를 나타냅니다.
+예를 들어 전화는 정상적으로 끝났지만 상대방이 예약을 거절했다면 `tool_completed`와 `failed`가 함께 표시됩니다.
 마지막 이벤트에서 전체 소요 시간, 모델·도구 호출 횟수, 모델이 제공한 토큰 합계를 확인합니다. 오프라인 모델은 토큰 사용량을 제공하지 않습니다.
 
 ### 공용 Playground 웹 탐색
+
+API 서버의 `.env`에 `EXA_API_KEY`를 설정하고 API를 다시 시작하면 Bedrock에서 `web_search`를 사용할 수 있습니다. “용인 미용실 추천해줘”처럼 물으면 공개 검색어를 Exa Lite에 보내고 최대 5건의 발췌와 출처를 모델에 전달합니다. 키를 비워 두면 기존 브라우저 설정을 따릅니다.
 
 Bedrock 모드에서 `browser_use`가 실행 설정에 보이면 “https://playwright.dev/python/ 에서 Get started 링크를 열고 설치 방법을 알려줘”처럼 요청합니다. 일반 질문과 가상 일정 조회에는 브라우저가 필요 없습니다. Mock은 기존 일정 도구만 사용합니다.
 

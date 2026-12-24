@@ -70,6 +70,7 @@ class Observation:
         self.controls: list[Target] = []
         self.links: list[Target] = []
         self.view = {"links": [], "controls": [], "frames": []}
+        self.forms = []
         self.blocked = False
 
     async def dispose(self):
@@ -131,6 +132,8 @@ class Observation:
         for i, link in enumerate(view["links"]):
             if https(link["url"]) and link["url"] != url:
                 self.links.append(Target(frame, url, handle, i, link))
+        if writable and view.get("form"):
+            self.forms.append((handle, view["form"]))
         for i, info in enumerate(view["controls"]):
             endpoint = info.pop("endpoint", None)
             mode = info.pop("mode", None)
@@ -179,40 +182,93 @@ class Observation:
         if len(self.controls) > 32:
             self.controls.sort(key=lambda t: not t.info.get("action"))
         self.controls = self.controls[:32]
+        # Remap after deduplication, frame merging and truncation. A missing or
+        # disabled field disqualifies the whole form from automatic execution.
+        if len(self.forms) == 1:
+            handle, fields = self.forms[0]
+            positions = {
+                t.position: i
+                for i, t in enumerate(self.controls)
+                if t.handle is handle and t.info.get("action") and not t.mode
+            }
+            if all(pos in positions for _, pos in fields):
+                self.view["form"] = {key: positions[pos] for key, pos in fields}
         # The planner may narrow its copy of the controls. Retain the original fingerprint.
         self.view["controls"] = [t.info.copy() for t in self.controls]
+
+    async def continues_form(self, current: "Observation", action: dict) -> bool:
+        """Verify the edit itself and every other field across the two real DOM snapshots."""
+        form, updated = self.view["form"], current.view.get("form")
+        index = action["index"]
+        if self.url != current.url or not updated or form.keys() != updated.keys():
+            return False
+        # An autocomplete list can shift indices. Match by field, then prove node
+        # identity below. A queued plan additionally requires unchanged indices.
+        field = next((key for key, pos in form.items() if pos == index), None)
+        if field is None:
+            return False
+        before, after = self.controls[index], current.controls[updated[field]]
+        if before.frame is not after.frame or before.url != after.url:
+            return False
+        try:
+            return await before.handle.evaluate(
+                """(s,[t,i,j,kind,value])=>{
+                  const a=s.controls[i], b=t.controls[j];
+                  if (a.node!==b.node || a.endpoint!==b.endpoint || a.state.length!==b.state.length)
+                    return false;
+                  return a.state.every(([node,old,checked],k)=>{
+                    const [next,actual,on]=b.state[k];
+                    if (node!==next || !node.isConnected) return false;
+                    if (node!==a.node) return actual===old && on===checked;
+                    if (kind==="check") return on===(value==="on") && actual===old;
+                    if (kind==="select") return next.selectedOptions[0]?.label===value;
+                    return actual===value;
+                  });
+                }""",
+                [after.handle, before.position, after.position, action["action"], action["value"]],
+            )
+        except PlaywrightError:
+            return False
 
     async def resolve(self, current: "Observation", action: dict):
         """Reject replaced frames, moved options and targets covered by other elements."""
         i = action["index"]
         follow = action["action"] == "follow"
         old, new = (self.links, current.links) if follow else (self.controls, current.controls)
-        if self.url != current.url or i >= len(old) or i >= len(new):
+        if self.url != current.url or i >= len(old):
             raise StaleTarget
-        a, b = old[i], new[i]
-        if (
-            a.frame is not b.frame
-            or a.url != b.url
-            or a.position != b.position
-            or a.info != b.info
-            or a.endpoint != b.endpoint
-            or a.mode != b.mode
-        ):
+        if not follow and i in self.view.get("form", {}).values() and not current.view.get("form"):
+            # A modal, second form or hidden field appeared since approval.
             raise StaleTarget
+        a = old[i]
+        # Inserting a sibling can move an otherwise identical node. Match the
+        # descriptor first, then prove DOM identity across the two snapshots.
+        matches = [
+            ref
+            for ref in new
+            if ref.frame is a.frame
+            and ref.url == a.url
+            and ref.info == a.info
+            and ref.endpoint == a.endpoint
+            and ref.mode == a.mode
+        ]
+        if len(matches) != 1:
+            raise StaleTarget
+        b = matches[0]
         try:
             if follow:
                 if not await a.handle.evaluate(
-                    "(s,[t,i]) => s.links[i].node===t.links[i].node && s.links[i].node.isConnected",
-                    [b.handle, a.position],
+                    "(s,[t,i,j]) => s.links[i].node===t.links[j].node && s.links[i].node.isConnected",
+                    [b.handle, a.position, b.position],
                 ):
                     raise StaleTarget
-                return b.info
+                return b, b.info
             choice = -1
             if a.mode in {"option", "day", "popup-day"}:
                 choice = a.info["options"].index(action["value"])
             node = await a.handle.evaluate_handle(
-                """(s,[t,i,k])=>{
-              const a=s.controls[i], b=t.controls[i];
+                """(s,[t,i,j,k])=>{
+              const a=s.controls[i], b=t.controls[j];
               if (!a.node.isConnected || a.node!==b.node || a.endpoint!==b.endpoint ||
                   a.state.length!==b.state.length ||
                   a.state.some((v,j)=>v.some((x,p)=>x!==b.state[j][p]))) return null;
@@ -225,11 +281,11 @@ class Observation:
               const hit=el.getRootNode().elementFromPoint(box.x+box.width/2,box.y+box.height/2);
               return el.contains(hit) ? el : null;
             }""",
-                [b.handle, a.position, choice],
+                [b.handle, a.position, b.position, choice],
             )
             if not node.as_element():
                 await node.dispose()
                 raise StaleTarget
-            return node.as_element()
+            return b, node.as_element()
         except PlaywrightError:
             raise StaleTarget from None

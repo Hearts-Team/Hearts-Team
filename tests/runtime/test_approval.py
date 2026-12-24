@@ -1,0 +1,332 @@
+"""승인이 필요한 도구의 중단과 재개. 전화가 아닌 가상 도구로 runtime이 도구 이름을 모르는지 확인한다.
+
+HEARTS_TEST_DATABASE_URL이 있으면 같은 재시작 시나리오를 PostgreSQL에서도 실행한다.
+"""
+
+import asyncio
+import json
+import os
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from datetime import timedelta
+from typing import Annotated
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
+
+import pytest
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.tools import InjectedToolArg, tool
+
+from app.contracts import Action, ApprovalStatus, Scope, TaskStatus, ToolResult
+from app.contracts.interfaces import ToolSpec
+from app.runtime import AgentRuntime, checkpoint, graph, runs
+
+DATABASE = os.getenv("HEARTS_TEST_DATABASE_URL", "")
+
+
+@pytest.fixture(
+    params=[
+        "memory",
+        pytest.param("postgres", marks=pytest.mark.skipif(not DATABASE, reason="DB 주소 없음")),
+    ]
+)
+def reopen(request, monkeypatch):
+    """호출할 때마다 서버를 새로 시작한 것처럼 저장소를 다시 연다."""
+    if request.param == "postgres":
+        monkeypatch.setenv("RUNTIME_DATABASE_URL", DATABASE)
+        return checkpoint.open_storage
+    storage = checkpoint.memory_storage()
+
+    @asynccontextmanager
+    async def same():
+        yield storage
+
+    return same
+
+
+class Bank:
+    """외부 서비스 대역. 실제로 몇 번 보냈는지 센다."""
+
+    def __init__(self):
+        self.sent = []
+        self.block = False
+        self.error = None
+
+    def spec(self, *, recover=True, wrong_operation=False):
+        @tool
+        async def pay(
+            amount: int, memo: str = "", *, action: Annotated[Action, InjectedToolArg]
+        ) -> ToolResult:
+            """돈을 보낸다."""
+            self.sent.append(action)
+            if self.error:
+                raise self.error
+            if self.block:
+                await asyncio.Future()
+            return ToolResult(
+                operation_id=uuid4() if wrong_operation else action.operation_id,
+                outcome="succeeded",
+                data={"amount": amount},
+            )
+
+        async def check(action):
+            return ToolResult(
+                operation_id=action.operation_id, outcome="succeeded", data={"checked": True}
+            )
+
+        return ToolSpec(tool=pay, needs_approval=True, recover=check if recover else None)
+
+
+@tool
+def look() -> str:
+    """잔액을 조회한다."""
+    return "잔액 100원"
+
+
+def call(name="pay", id="p1", **args):
+    return {"name": name, "args": args, "id": id}
+
+
+def script(*replies):
+    model = Mock(spec=BaseChatModel)
+    model.bind_tools.return_value = model
+    model.ainvoke = AsyncMock(
+        side_effect=[
+            AIMessage(content=r) if isinstance(r, str) else AIMessage(content="", tool_calls=r)
+            for r in replies
+        ]
+    )
+    return model
+
+
+@pytest.fixture
+def bank():
+    return Bank()
+
+
+def use(monkeypatch, model, *specs):
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    tools = [*specs, ToolSpec(tool=look, needs_approval=False)]
+    monkeypatch.setattr(runs.Run, "_tools", lambda self: (tools, []))
+
+
+def start(storage):
+    return runs.Run(
+        "보내 줘", "mock", Scope(user_id=uuid4(), assistant_id=uuid4()), storage=storage
+    )
+
+
+async def until(condition):
+    async with asyncio.timeout(5):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+def tool_result(model, call_id="p1"):
+    messages = model.ainvoke.await_args_list[-1].args[0]
+    (message,) = [m for m in messages if isinstance(m, ToolMessage) and m.tool_call_id == call_id]
+    return json.loads(message.text)
+
+
+def test_approval_flag_is_required_and_needs_a_checkpointer(bank):
+    with pytest.raises(TypeError):
+        ToolSpec(tool=look)
+    with pytest.raises(ValueError, match="checkpointer"):
+        AgentRuntime(script(), tools=[bank.spec()])
+
+
+def test_restart_while_waiting_then_approve(reopen, monkeypatch, bank):
+    model = script([call(amount=3)], [call("look", "l1")], "보냈어요")
+    use(monkeypatch, model, bank.spec())
+
+    async def scenario():
+        async with reopen() as storage:
+            run = start(storage)
+            await until(lambda: run.waiting)
+            assert not run.active and not bank.sent
+            first = run.view()
+            assert first.status == TaskStatus.WAITING_APPROVAL
+            assert first.approval.action.arguments == {"amount": 3, "memo": ""}
+            await run.suspend()
+
+        async with reopen() as storage:
+            restored = (await runs.restore_runs(storage, None))[run.id]
+            assert restored.view() == first
+            assert model.ainvoke.await_count == 1 and not bank.sent
+            with pytest.raises(ValueError):
+                restored.decide(ApprovalStatus.APPROVED, {"memo": "변경"})
+            assert restored.view() == first
+            assert restored.decide(ApprovalStatus.APPROVED)
+            assert not restored.decide(ApprovalStatus.APPROVED)
+            await until(lambda: restored.result)
+            assert restored.result.message == "보냈어요"
+            # 재시작 전 이벤트와 순번이 그대로 이어진다.
+            events = [json.loads(e[6:]) for e in restored.events if e.startswith("data: ")]
+            assert [e["sequence"] for e in events] == list(range(1, len(events) + 1))
+            assert events[-1]["event_type"] == "task_completed"
+            assert (events[-1]["model_calls"], events[-1]["tool_calls"]) == (3, 2)
+            await until(lambda: restored.worker.done())
+            assert run.id not in await runs.restore_runs(storage, None)
+
+    asyncio.run(scenario())
+    assert [a.operation_id for a in bank.sent] == [bank.sent[0].operation_id]
+    assert tool_result(model)["data"] == {"amount": 3}
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_restart_during_execution_never_repeats_it(reopen, monkeypatch, bank, recover):
+    model = script([call(amount=3)], "확인했어요")
+    use(monkeypatch, model, bank.spec(recover=recover))
+    bank.block = True
+
+    async def scenario():
+        async with reopen() as storage:
+            run = start(storage)
+            await until(lambda: run.waiting)
+            run.decide(ApprovalStatus.APPROVED)
+            await until(lambda: bank.sent)
+            await run.suspend()
+            assert run.result is None
+
+        async with reopen() as storage:
+            restored = (await runs.restore_runs(storage, None))[run.id]
+            await until(lambda: restored.result)
+            await until(lambda: restored.worker.done())
+            assert restored.result.status == TaskStatus.COMPLETED
+
+    asyncio.run(scenario())
+    assert len(bank.sent) == 1
+    result = tool_result(model)
+    if recover:
+        assert result["outcome"] == "succeeded" and result["data"] == {"checked": True}
+    else:
+        assert result["outcome"] == "unknown"
+
+
+def test_crash_after_decision_keeps_the_decision(reopen, monkeypatch, bank):
+    """정상 종료 절차 없이 죽어도 결정은 이미 저장돼 있다."""
+    model = script([call(amount=3)], "보냈어요")
+
+    def revise(arguments, edits):
+        if edits.keys() != {"memo"}:
+            raise ValueError("메모만 수정할 수 있습니다.")
+        return arguments | edits
+
+    use(monkeypatch, model, replace(bank.spec(), revise=revise))
+
+    async def scenario():
+        async with reopen() as storage:
+            run = start(storage)
+            await until(lambda: run.waiting)
+            await until(lambda: run.worker.done())
+
+            def die(mode):
+                raise asyncio.CancelledError
+
+            run.suspending = True  # 종료 처리를 건너뛰어 강제 종료를 재현한다.
+            with monkeypatch.context() as patch:
+                patch.setattr(runs, "build_model", die)
+                run.decide(ApprovalStatus.APPROVED, {"memo": "수정한 메모"})
+                await asyncio.gather(run.worker, return_exceptions=True)
+            assert not bank.sent
+
+        async with reopen() as storage:
+            restored = (await runs.restore_runs(storage, None))[run.id]
+            await until(lambda: restored.result)
+            await until(lambda: restored.worker.done())
+
+    asyncio.run(scenario())
+    assert len(bank.sent) == 1
+    assert bank.sent[0].arguments == {"amount": 3, "memo": "수정한 메모"}
+
+
+@pytest.mark.parametrize("status", ["rejected", "expired"])
+def test_refusal_returns_to_the_model_without_running(reopen, monkeypatch, bank, status):
+    if status == "expired":
+        monkeypatch.setattr(graph, "APPROVAL_TTL", timedelta(seconds=0.05))
+    # 거절 뒤 모델이 같은 도구를 다시 요청해도 승인을 다시 묻지 않는다.
+    model = script([call(amount=3)], [call(id="p2", amount=3)], "보내지 않았어요")
+    use(monkeypatch, model, bank.spec())
+
+    async def scenario():
+        async with reopen() as storage:
+            run = start(storage)
+            if status == "rejected":
+                await until(lambda: run.waiting)
+                run.decide(ApprovalStatus.REJECTED)
+            await until(lambda: run.result)
+            await until(lambda: run.worker.done())
+            assert run.result.message == "보내지 않았어요"
+            assert run.view().approval.status == status
+
+    asyncio.run(scenario())
+    assert not bank.sent
+    result = tool_result(model)
+    assert result["outcome"] == "failed" and result["data"] == {"approval": status}
+    assert "이미 처리한 요청" in model.ainvoke.await_args.args[0][-1].text
+
+
+def test_other_calls_wait_for_the_approved_result(reopen, monkeypatch, bank):
+    model = script([call("look", "l1"), call(amount=3)], "완료")
+    use(monkeypatch, model, bank.spec())
+
+    async def scenario():
+        async with reopen() as storage:
+            run = start(storage)
+            await until(lambda: run.waiting)
+            run.decide(ApprovalStatus.APPROVED)
+            await until(lambda: run.result)
+            await until(lambda: run.worker.done())
+
+    asyncio.run(scenario())
+    held = next(
+        m
+        for m in model.ainvoke.await_args.args[0]
+        if isinstance(m, ToolMessage) and m.tool_call_id == "l1"
+    )
+    assert "보류" in held.text and len(bank.sent) == 1
+
+
+@pytest.mark.parametrize("wrong_operation", [False, True])
+def test_invalid_arguments_and_unverified_result(reopen, monkeypatch, bank, wrong_operation):
+    if not wrong_operation:
+        bank.error = RuntimeError("private-detail")
+    model = script([call(amount="많이")], [call(id="p2", amount=3)], "확인하지 못했어요")
+    use(monkeypatch, model, bank.spec(wrong_operation=wrong_operation))
+
+    async def scenario():
+        async with reopen() as storage:
+            run = start(storage)
+            await until(lambda: run.waiting)  # 잘못된 인자로는 승인을 묻지 않는다.
+            assert model.ainvoke.await_count == 2
+            run.decide(ApprovalStatus.APPROVED)
+            await until(lambda: run.result)
+            await until(lambda: run.worker.done())
+            events = [json.loads(e[6:]) for e in run.events if e.startswith("data: ")]
+            assert [
+                (e["event_type"], e["tool_outcome"]) for e in events if "tool_outcome" in e
+            ] == [("tool_failed", "unknown")]
+
+    asyncio.run(scenario())
+    result = tool_result(model, "p2")
+    assert result["outcome"] == "unknown" and "private-detail" not in str(result)
+    assert len(bank.sent) == 1
+
+
+def test_cancel_while_waiting(reopen, monkeypatch, bank):
+    model = script([call(amount=3)])
+    use(monkeypatch, model, bank.spec())
+
+    async def scenario():
+        async with reopen() as storage:
+            run = start(storage)
+            await until(lambda: run.waiting)
+            await run.cancel()
+            assert run.result.status == TaskStatus.CANCELLED
+            assert not run.decide(ApprovalStatus.APPROVED)
+            assert "task_cancelled" in run.events[-1]
+            assert run.id not in await runs.restore_runs(storage, None)
+
+    asyncio.run(scenario())
+    assert not bank.sent

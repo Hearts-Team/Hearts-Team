@@ -43,6 +43,9 @@ docker compose up --wait -d db
 {
   python -m alembic upgrade head --sql
   cat <<'SQL'
+CREATE ROLE hearts_runtime NOLOGIN;
+CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
+CREATE TABLE runtime.store (value text);
 CREATE ROLE hearts_keys NOLOGIN;
 GRANT SELECT, INSERT, UPDATE (last_used_at, revoked_at) ON developer_keys TO hearts_keys;
 INSERT INTO developer_keys VALUES (gen_random_uuid(), 'demo', repeat('0',64), now(), now()+interval '1 day');
@@ -51,6 +54,12 @@ SQL
 cd "$tmp"
 export PATH="$tmp:$PATH"
 bash "$root/deploy/postgres-backup.sh" mock ap-northeast-2 | grep -Fx 'active_keys=1'
+archive=$(docker compose exec -T db pg_restore --list < saved.dump)
+grep -Fq ' TABLE public developer_keys ' <<< "$archive"
+if grep -Eq ' SCHEMA - runtime | TABLE (DATA )?runtime ' <<< "$archive"; then
+  echo 'Unexpected runtime data in backup' >&2
+  exit 1
+fi
 if CORRUPT=yes bash "$root/deploy/postgres-backup.sh" mock ap-northeast-2; then
   echo 'Unexpected success on corrupt download' >&2
   exit 1

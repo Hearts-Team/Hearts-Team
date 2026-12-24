@@ -47,16 +47,87 @@ document.querySelector('form').onsubmit = event => {
 """
 
 
-def test_run_uses_separate_planner_and_verifies_delayed_results(monkeypatch):
+def test_warm_worker_resets_storage_and_restarts_after_a_disconnect(monkeypatch):
+    from playwright.async_api import BrowserContext, BrowserType
+
+    from app.interaction.computer_use import agent, worker
+
+    launches = []
+    launch = BrowserType.launch
+    new_page = BrowserContext.new_page
+
+    async def tracked_launch(self, **kwargs):
+        browser = await launch(self, **kwargs)
+        launches.append(browser)
+        return browser
+
+    async def isolated_page(context):
+        async def fixture(route):
+            if route.request.url != SHOP:
+                return await route.abort()
+            await route.fulfill(
+                content_type="text/html",
+                body="""<main></main><script>
+              document.querySelector("main").textContent =
+                localStorage.test || document.cookie ? "leaked" : "clean";
+              document.cookie="test=1"; localStorage.test="1";
+            </script>""",
+            )
+
+        await context.route("**/*", fixture)
+        return await new_page(context)
+
+    monkeypatch.setattr(BrowserType, "launch", tracked_launch)
+    monkeypatch.setattr(BrowserContext, "new_page", isolated_page)
+
+    async def scenario(d):
+        service = asyncio.create_task(worker.serve(d))
+        try:
+            async with asyncio.timeout(20):
+                while not (d / "worker.sock").exists():
+                    if service.done():
+                        await service
+                    await asyncio.sleep(0.01)
+                assert len(launches) == 1
+                for i in range(3):
+                    if i == 2:
+                        await launches[0].close()
+                    answer = await agent.browser_tool(
+                        lambda: None, task(), lambda *_: None, d
+                    ).ainvoke({"target": SHOP})
+                    assert json.loads(answer)["pages"][0]["text"] == "clean"
+                    while launches[-1].contexts:
+                        await asyncio.sleep(0.01)
+                    assert len(launches) == (2 if i == 2 else 1)
+        finally:
+            service.cancel()
+            await asyncio.gather(service, return_exceptions=True)
+        assert not launches[-1].is_connected()
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as d:
+        asyncio.run(scenario(Path(d)))
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+def test_run_uses_separate_planner_and_verifies_delayed_results(monkeypatch, automatic):
     from playwright.async_api import BrowserContext
 
     from app.interaction.computer_use import worker
 
     outer = Script(tool("browser_use", target=SHOP), AIMessage(content="450원"))
-    inner = Script(
-        tool("NextStep", action="fill", index=0, value="연필"),
-        tool("NextStep", action="done"),
-    )
+    inner = Script(tool("NextStep", action="done"))
+    if not automatic:
+        inner.replies.insert(
+            0,
+            tool(
+                "NextPlan",
+                actions=[
+                    dict(action="fill", index=0, value="연필"),
+                    dict(action="select", index=2, value="낮은 가격순"),
+                    dict(action="check", index=3, value="on"),
+                ],
+            ),
+        )
     monkeypatch.setenv("HEARTS_BROWSER", "1")
     monkeypatch.setattr(runs, "build_model", lambda _: outer)
     monkeypatch.setattr(runs, "build_browser_model", lambda: inner)
@@ -81,7 +152,14 @@ def test_run_uses_separate_planner_and_verifies_delayed_results(monkeypatch):
                 while not (directory / "worker.sock").exists():
                     await asyncio.sleep(0.02)
                 run = runs.Run(
-                    SHOP + " 에서 연필 검색, 재고 있음, 낮은 가격순", "bedrock", task().scope
+                    SHOP
+                    + (
+                        " 에서 연필 검색, 품절 제외, 제일 싼 순으로"
+                        if automatic
+                        else " 에서 검색할 상품은 연필, 품절 제외하고 제일 싼 순으로"
+                    ),
+                    "bedrock",
+                    task().scope,
                 )
                 await run.worker
             assert run.result.message == "450원"
@@ -90,8 +168,11 @@ def test_run_uses_separate_planner_and_verifies_delayed_results(monkeypatch):
             assert "연필 / 낮은 가격순 / true / 450원" in result["pages"][-1]["text"]
             assert "999원" not in str(result)
             assert len(outer.calls) == 3 and not inner.replies
-            assert len(inner.calls) == 4  # bind + fill, bind + done. Matched options use no LLM.
             assert run.frame == 5
+            assert len(inner.calls) == (2 if automatic else 4)  # bind + invoke per decision
+            assert "jpeg" not in str(inner.calls)
+            if automatic:
+                return
             page = json.loads(inner.calls[1][-1].text.split("조회 자료\n")[1].splitlines()[0])[
                 "page"
             ]
@@ -102,7 +183,6 @@ def test_run_uses_separate_planner_and_verifies_delayed_results(monkeypatch):
                 "checkbox",
             ]
             assert page["links"] == [{"index": 0, "label": "상품 상세"}]
-            assert "jpeg" not in str(inner.calls)
         finally:
             server.cancel()
             await asyncio.gather(server, return_exceptions=True)
@@ -113,11 +193,9 @@ def test_run_uses_separate_planner_and_verifies_delayed_results(monkeypatch):
 
 
 async def in_browser(check):
-    from playwright.async_api import async_playwright
+    from app.interaction.computer_use.worker import Browser, browser_driver
 
-    from app.interaction.computer_use.worker import Browser
-
-    async with async_playwright() as pw:
+    async with browser_driver() as pw:
         browser = await pw.chromium.launch()
         try:
             page = await browser.new_page()

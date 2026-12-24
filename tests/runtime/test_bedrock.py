@@ -2,6 +2,9 @@ import asyncio
 import base64
 import json
 import os
+import threading
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, Mock
 
 import boto3
@@ -13,6 +16,7 @@ from botocore.exceptions import ClientError
 from botocore.session import Session
 from fastapi.testclient import TestClient
 
+from app.core.bedrock_limiter import BedrockLimiter, BedrockQueueTimeout, shared_limiter
 from app.core.llm import create_bedrock_model
 from app.playground import app
 from app.runtime import graph
@@ -66,6 +70,124 @@ def test_bedrock_defaults_only_need_project_id(aws_client):
     assert model.config.retries["total_max_attempts"] == 1
 
 
+def test_chat_browser_and_open_stream_share_two_slots_even_after_cancellation(aws_client):
+    async def scenario():
+        limiter = shared_limiter()
+        limiter.interval = 0
+        limiter.timeout = 0.05
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        finish = threading.Event()
+
+        def converse(**kwargs):
+            loop.call_soon_threadsafe(started.set)
+            assert finish.wait(3)
+            return response({"text": "ok"}, "end_turn")
+
+        client = aws_client.return_value
+        client.converse.side_effect = converse
+        client.converse_stream.return_value = {
+            "stream": iter(
+                [
+                    {"messageStart": {"role": "assistant"}},
+                    {"messageStop": {"stopReason": "end_turn"}},
+                ]
+            )
+        }
+        stream = create_bedrock_model().astream("voice")
+        await anext(stream)
+        browser = asyncio.create_task(create_bedrock_model(browser=True).ainvoke("plan"))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            browser.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await browser
+            with pytest.raises(BedrockQueueTimeout):
+                await create_bedrock_model().ainvoke("chat")
+            client.converse.assert_called_once()
+        finally:
+            finish.set()
+        async for _ in stream:
+            pass
+        assert (await create_bedrock_model().ainvoke("chat")).text == "ok"
+
+    asyncio.run(scenario())
+
+
+def test_model_rate_is_independent_and_spreads_waiters():
+    async def scenario():
+        limiter = BedrockLimiter(interval=0.02)
+        order = []
+
+        async def record(model_id):
+            async with limiter.request(model_id):
+                order.append(model_id)
+                return asyncio.get_running_loop().time()
+
+        first, second, third, _ = await asyncio.gather(
+            record("a"), record("a"), record("a"), record("b")
+        )
+        assert order == ["a", "b", "a", "a"]
+        assert min(second - first, third - second) >= 0.019
+
+    asyncio.run(scenario())
+
+
+def test_429_retry_after_applies_to_other_clients_for_only_that_model(aws_client, monkeypatch):
+    # Retry-After의 대기가 기본 재시도 지연보다 길어도 새 모델 객체에서 공유한다.
+    monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_THROTTLE_DELAYS", (0,))
+    client = aws_client.return_value
+    client.converse.side_effect = [
+        ClientError(
+            {"ResponseMetadata": {"HTTPStatusCode": 429, "HTTPHeaders": {"retry-after": "5"}}},
+            "Converse",
+        ),
+        response({"text": "ok"}, "end_turn"),
+    ]
+
+    async def scenario():
+        limiter = shared_limiter()
+        limiter.interval = 0
+        limiter.timeout = 0.05
+        chat = create_bedrock_model()
+        async with limiter.request("other"):
+            with pytest.raises(ClientError):
+                await chat.ainvoke("chat")
+            with pytest.raises(BedrockQueueTimeout):
+                await anext(create_bedrock_model().astream("voice"))
+            client.converse_stream.assert_not_called()
+            assert (await create_bedrock_model(browser=True).ainvoke("plan")).text == "ok"
+
+    asyncio.run(scenario())
+
+
+def test_waiter_rechecks_cooldown_after_getting_a_slot():
+    async def rejected():
+        raise ClientError({"Error": {"Code": "ThrottlingException"}}, "ConverseStream")
+
+    async def scenario():
+        limiter = BedrockLimiter(interval=0, timeout=0.05)
+
+        async def queued():
+            async with limiter.request("a"):
+                pytest.fail("앞선 호출의 429 이후 대기 없이 시작함")
+
+        async with limiter.request("b"):
+            with pytest.raises(ClientError):
+                async with limiter.request("a") as wait:
+                    waiter = asyncio.create_task(queued())
+                    await asyncio.sleep(0)
+                    assert not waiter.done()
+                    await wait(rejected())
+            # 대기 중인 a가 429 대기 시간 동안 자리를 점유하지 않는다.
+            await asyncio.sleep(0)
+            async with limiter.request("c"):
+                with pytest.raises(BedrockQueueTimeout):
+                    await waiter
+
+    asyncio.run(scenario())
+
+
 def test_bedrock_region_and_model_overrides(aws_client, monkeypatch):
     monkeypatch.setenv("AWS_REGION", "us-east-1")
     monkeypatch.setenv("BEDROCK_MODEL_ID", "amazon.nova-lite-v1:0")
@@ -78,7 +200,148 @@ def test_bedrock_region_and_model_overrides(aws_client, monkeypatch):
     assert create_bedrock_model().model_id == "amazon.nova-lite-v1:0"
 
 
-def test_nova_planner_serializes_only_next_step(aws_client, monkeypatch):
+def test_usage_survives_approval_restore_without_recounting(aws_client, monkeypatch):
+    from uuid import uuid4
+
+    from app.contracts import ApprovalStatus, Scope
+    from app.runtime import checkpoint, runs
+
+    from .test_approval import Bank
+
+    bank = Bank()
+    monkeypatch.setattr(runs.Run, "_tools", lambda self: ([bank.spec()], []))
+    call = {"toolUse": {"toolUseId": "p1", "name": "pay", "input": {"amount": 3}}}
+    aws_client.return_value.converse.side_effect = [
+        response(call, "tool_use"),
+        response({"text": "ok"}, "end_turn"),
+    ]
+
+    async def scenario():
+        storage = checkpoint.memory_storage()
+        scope = Scope(user_id=uuid4(), assistant_id=uuid4())
+        run = runs.Run("test", "bedrock", scope, storage=storage)
+        await run.worker
+        assert run.waiting
+        await run.suspend()
+        restored = (await runs.restore_runs(storage, None))[run.id]
+        assert restored.decide(ApprovalStatus.APPROVED)
+        await restored.worker
+        assert len(bank.sent) == 1
+        usage = restored.view().summary.bedrock
+        assert usage.total_requests == usage.agent_calls == 2
+        assert (usage.input_tokens, usage.output_tokens) == (20, 10)
+        assert usage.estimated_cost_usd == 0.00005
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_runs_isolate_usage_and_unknown_prices(aws_client, monkeypatch):
+    from uuid import uuid4
+
+    from app.contracts import Scope
+    from app.runtime import runs
+
+    monkeypatch.setenv("BEDROCK_MODEL_ID", "amazon.nova-micro-v1:0")
+    aws_client.return_value.converse.side_effect = lambda **kw: response({"text": "ok"}, "end_turn")
+
+    async def scenario():
+        shared_limiter().interval = 0
+        scope = Scope(user_id=uuid4(), assistant_id=uuid4())
+        batch = [runs.Run("test", "bedrock", scope) for _ in range(2)]
+        await asyncio.gather(*(run.worker for run in batch))
+        for run in batch:
+            usage = run.view().summary.bedrock
+            assert usage.total_requests == usage.agent_calls == 1
+            assert (usage.input_tokens, usage.output_tokens) == (10, 5)
+            assert usage.estimated_cost_usd is usage.models[0].estimated_cost_usd is None
+
+    asyncio.run(scenario())
+
+
+def test_missing_usage_never_shows_partial_total_or_cost():
+    from app.core.usage import UsageTracker, active_usage, model_step, track_request
+
+    tracker = UsageTracker()
+    token = active_usage.set(tracker)
+    try:
+        with model_step(), track_request("ap-northeast-2", "global.amazon.ergo-1.0") as call:
+            call.observe(Mock(usage_metadata={"input_tokens": 10, "output_tokens": 5}))
+        with (
+            pytest.raises(ClientError),
+            model_step(browser=True),
+            track_request("ap-northeast-2", "global.amazon.ergo-1.0") as call,
+        ):
+            call.observe(Mock(usage_metadata=None))
+            raise ClientError({"Error": {"Code": "ThrottlingException"}}, "ConverseStream")
+    finally:
+        active_usage.reset(token)
+    usage = tracker.summary()
+    assert len(usage.models) == 1 and usage.models[0].requests == 2
+    assert usage.input_tokens is usage.output_tokens is usage.estimated_cost_usd is None
+
+
+def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(aws_client, monkeypatch):
+    from app.interaction.computer_use import transport
+
+    def tool(name, **args):
+        block = {"toolUse": {"toolUseId": name, "name": name, "input": args}}
+        return response(block, "tool_use")
+
+    async def worker(reader, writer):
+        await reader.readline()
+        page = dict(
+            title="test",
+            text="data",
+            url="https://example.com",
+            links=["a", "b"],
+            at_end=False,
+            jpeg="",
+        )
+        writer.write(json.dumps(page).encode() + b"\n")
+        await writer.drain()
+        await reader.read()
+        writer.close()
+
+    async def start():
+        return await asyncio.start_unix_server(worker, transport.SOCKET_DIR / "worker.sock")
+
+    client = aws_client.return_value
+    client.converse.side_effect = [
+        ClientError({"Error": {"Code": "ThrottlingException"}}, "Converse"),
+        tool("browser_use", target="https://example.com"),
+        ClientError({"ResponseMetadata": {"HTTPStatusCode": 429}}, "Converse"),
+        tool("NextStep", action="done"),
+        response({"text": "ok"}, "end_turn"),
+    ]
+    monkeypatch.setenv("HEARTS_BROWSER", "1")
+    with TemporaryDirectory(dir="/tmp") as tmp:
+        monkeypatch.setattr(transport, "SOCKET_DIR", Path(tmp))
+        with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1)) as web:
+            server = web.portal.call(start)
+            try:
+                run = web.post("/runs", json={"message": "https://example.com 확인"}).json()
+                path = "/runs/" + run["run_id"]
+                raw = web.get(path + "/events").text
+                result = web.get(path).json()
+            finally:
+                web.portal.call(server.close)
+    assert result["status"] == "completed"
+    summary = result["summary"]
+    assert (summary["model_calls"], summary["tool_calls"]) == (2, 1)
+    usage = summary["bedrock"]
+    assert json.loads(raw.split("event: result\ndata: ")[-1])["summary"]["bedrock"] == usage
+    assert (usage["agent_calls"], usage["browser_calls"], usage["retries"]) == (2, 1, 2)
+    assert usage["total_requests"] == client.converse.call_count == 5
+    assert (usage["input_tokens"], usage["output_tokens"]) == (30, 15)
+    assert usage["estimated_cost_usd"] == 0.00005213
+    assert [(m["model_id"], m["requests"], m["estimated_cost_usd"]) for m in usage["models"]] == [
+        ("global.amazon.ergo-1.0", 3, 0.00005),
+        ("apac.amazon.nova-lite-v1:0", 2, 0.00000213),
+    ]
+
+
+@pytest.mark.parametrize("form", [False, True])
+def test_nova_planner_serializes_one_tool(aws_client, monkeypatch, form):
     from app.interaction.computer_use.agent import Planner
     from app.runtime.runs import build_browser_model, build_model
 
@@ -90,17 +353,22 @@ def test_nova_planner_serializes_only_next_step(aws_client, monkeypatch):
     aws_client.return_value = client
     requests = []
 
+    name = "NextPlan" if form else "NextStep"
+    first = dict(action="fill", index=0, value="연필") if form else dict(action="follow", index=0)
+
     def capture(params, **kwargs):
         requests.append(params)
         step = {
             "toolUseId": "call-1",
-            "name": "NextStep",
-            "input": {"action": "follow", "index": 0},
+            "name": name,
+            "input": {"actions": [first, dict(action="check", index=1, value="on")]}
+            if form
+            else first,
         }
         return AWSResponse(params["url"], 200, {}, None), response({"toolUse": step}, "tool_use")
 
     client.meta.events.register("before-call.bedrock-runtime.Converse", capture)
-    planner = Planner(build_browser_model, "상품을 찾아줘")
+    planner = Planner(build_browser_model, "example.com에서 연필 찾아줘. 재고 있는 것만")
     page = dict(
         url="https://example.com/?secret=redacted",
         title="Shop",
@@ -108,11 +376,18 @@ def test_nova_planner_serializes_only_next_step(aws_client, monkeypatch):
         links=["상품"],
         revision=1,
     )
-    assert asyncio.run(planner.choose(page, [], "open")) == {
-        "action": "follow",
-        "index": 0,
-        "revision": 1,
-    }
+    if form:
+        page.update(
+            state="ready",
+            form=dict(fill=0, check=1, click=2),
+            controls=[
+                dict(role="searchbox", name="검색", action="fill", filled=False),
+                dict(role="checkbox", name="재고 있음", action="check", checked=False),
+                dict(role="button", name="검색"),
+            ],
+        )
+    assert asyncio.run(planner.choose(page, [], "open")) == {**first, "revision": 1}
+    assert bool(planner.pending) is form
     (request,) = requests
     assert "apac.amazon.nova-lite-v1" in request["url"]
     body = json.loads(request["body"])
@@ -120,10 +395,15 @@ def test_nova_planner_serializes_only_next_step(aws_client, monkeypatch):
     assert body["projectIdentifier"] == "proj_test"
     assert body["inferenceConfig"]["maxTokens"] == 1024
     assert body["inferenceConfig"]["temperature"] == 0
-    assert body["toolConfig"]["toolChoice"] == {"tool": {"name": "NextStep"}}
+    assert body["toolConfig"]["toolChoice"] == {"tool": {"name": name}}
     (spec,) = body["toolConfig"]["tools"]
-    assert spec["toolSpec"]["name"] == "NextStep"
-    assert set(spec["toolSpec"]["inputSchema"]["json"]) == {"type", "required", "properties"}
+    assert spec["toolSpec"]["name"] == name
+    schema = spec["toolSpec"]["inputSchema"]["json"]
+    assert set(schema) == {"type", "required", "properties"}
+    if form:
+        actions = schema["properties"]["actions"]
+        assert actions["type"] == "array" and actions["items"]["required"] == ["action"]
+        assert "click" not in actions["items"]["properties"]["action"]["enum"]
     assert build_model("bedrock").model_id == "global.amazon.ergo-1.0"
 
 
@@ -173,7 +453,7 @@ def test_bedrock_tool_round_trip(aws_client, monkeypatch, capsys):
     assert asyncio.run(main("화요일에 뭐 있어?", bedrock=True)) == 0
     first, second = requests
     assert first["projectIdentifier"] == second["projectIdentifier"] == "proj_roundtrip"
-    assert first["inferenceConfig"]["maxTokens"] == 1024
+    assert first["inferenceConfig"]["maxTokens"] == second["inferenceConfig"]["maxTokens"] == 1024
     assert first["toolConfig"]["tools"][0]["toolSpec"]["name"] == "get_schedule"
     result = second["messages"][-1]["content"][0]["toolResult"]
     assert result["toolUseId"] == "call-1"
@@ -285,6 +565,11 @@ def test_voice_uses_v4_only_for_streamed_final_sentences(
     assert result["summary"]["model_calls"] == 3
     assert result["summary"]["input_tokens"] == 32
     assert result["summary"]["output_tokens"] == 14
+    usage = result["summary"]["bedrock"]
+    assert usage["agent_calls"] == 3 and usage["browser_calls"] == 0
+    assert usage["retries"] == (2 if busy else 0)
+    assert usage["total_requests"] == 3 + usage["retries"]
+    assert (usage["input_tokens"], usage["output_tokens"]) == (32, 14)
     assert result["summary"]["tool_calls"] == 1
     assert len(result["lookups"]) == 1
     assert wait.await_count == (2 if busy else 0)
@@ -309,3 +594,24 @@ def test_voice_uses_v4_only_for_streamed_final_sentences(
         for call in elevenlabs.await_args_list
     )
     assert raw.count("event: audio\n") == raw.count(base64.b64encode(b"\x11\x22").decode()) == 2
+
+
+def test_web_search_answer_has_room_for_source_links(aws_client, monkeypatch):
+    monkeypatch.setenv("EXA_API_KEY", "fixture-only")
+    monkeypatch.delenv("HEARTS_BROWSER", raising=False)
+    search = AsyncMock(return_value=[])
+    monkeypatch.setattr("app.integration.connectors.exa.search", search)
+    call = {"toolUseId": "search-1", "name": "web_search", "input": {"query": "용인 미용실"}}
+    converse = aws_client.return_value.converse
+    converse.side_effect = [
+        response({"toolUse": call}, "tool_use"),
+        response({"text": "검색 결과가 없습니다."}, "end_turn"),
+    ]
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1234)) as client:
+        run = client.post("/runs", json={"message": "용인 미용실 추천해줘"}).json()
+        client.get("/runs/" + run["run_id"] + "/events")
+    search.assert_awaited_once_with("용인 미용실")
+    assert [c.kwargs["inferenceConfig"]["maxTokens"] for c in converse.call_args_list] == [
+        1024,
+        3072,
+    ]
