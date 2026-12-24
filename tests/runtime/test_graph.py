@@ -119,11 +119,16 @@ def test_stepper_requires_read_only_tool_and_valid_arguments(task):
     stepper = StepSpec(create=factory, max_steps=1, timeout=1)
     with pytest.raises(ValueError, match="승인"):
         ToolSpec(tool=read_pages, needs_approval=True, stepper=stepper)
+    model = model_with(lookup("bad", "read_pages"), AIMessage(content="쪽수를 알려 주세요."))
     runtime = AgentRuntime(
-        model_with(lookup("bad", "read_pages")),
+        model,
         tools=[ToolSpec(tool=read_pages, needs_approval=False, stepper=stepper)],
     )
-    assert asyncio.run(runtime.run(task)).status == TaskStatus.FAILED
+    events = []
+    assert asyncio.run(runtime.run(task, on_event=events.append)).status == TaskStatus.COMPLETED
+    feedback = model.ainvoke.await_args.args[0][-1]
+    assert feedback.tool_call_id == "bad" and "limit" in feedback.text
+    assert events[-1].tool_calls == 0
     factory.assert_not_called()
 
 
@@ -542,3 +547,28 @@ def test_unexpected_graph_error_closes_trace_and_propagates(task):
         asyncio.run(runtime.run(task, on_event=events.append))
     assert [e.event_type for e in events] == ["task_started", "task_failed"]
     assert "private-graph" not in str(events)
+
+
+def test_wrong_tool_arguments_go_back_to_the_model_instead_of_failing(task):
+    """인자가 틀린 조회는 실행하지 않고 모델이 고쳐 다시 요청한다."""
+    ran = []
+
+    @tool
+    def search(conditions: str) -> str:
+        """찾는다."""
+        ran.append(conditions)
+        return "결과"
+
+    def call(call_id, **args):
+        return AIMessage(content="", tool_calls=[{"name": "search", "args": args, "id": call_id}])
+
+    model = Mock(spec=BaseChatModel)
+    model.bind_tools.return_value = model
+    model.ainvoke = AsyncMock(
+        side_effect=[call("1", condition="a"), call("2", conditions="b"), AIMessage(content="완료")]
+    )
+    runtime = AgentRuntime(model, tools=[ToolSpec(tool=search, needs_approval=False)])
+    result = asyncio.run(runtime.run(task))
+    assert (result.status, result.message, ran) == ("completed", "완료", ["b"])
+    messages = model.ainvoke.await_args.args[0]
+    assert "conditions" in next(m for m in messages if isinstance(m, ToolMessage)).text

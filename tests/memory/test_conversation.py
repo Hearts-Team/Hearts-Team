@@ -1,0 +1,352 @@
+"""대화에서 들은 말의 저장, 재사용, 삭제. 모델의 판단은 대본으로 대신하고 실제 모델을 호출하지 않는다.
+
+HEARTS_TEST_DATABASE_URL이 있으면 같은 시나리오를 PostgreSQL에서도 실행한다.
+"""
+
+import asyncio
+import json
+import os
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from uuid import uuid4
+
+import pytest
+from botocore.exceptions import ClientError
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+
+from app.contracts import Memory, Scope, Task, TaskStatus
+from app.core import throttling
+from app.memory import conversation
+from app.memory.conversation import SEOUL, use_memory
+from app.memory.extraction import extract
+from app.memory.retrieval import build_context
+from app.memory.store import MemoryStore
+from app.runtime import checkpoint, runs
+
+DATABASE = os.getenv("HEARTS_TEST_DATABASE_URL", "")
+NOW = datetime(2026, 12, 24, 15, 0, tzinfo=SEOUL)
+BUSY = ClientError({"Error": {"Code": "ThrottlingException"}}, "Converse")
+
+
+class Script(BaseChatModel):
+    """말에서 고를 부분은 대본대로, 기억은 저장된 것을 모두 고른다. 받은 요청을 남긴다."""
+
+    remember: list = []
+    forget: list = []
+    asked: bool = False
+    errors: list = []
+    tool: str = ""
+    max_tokens: int = 1024
+    seen: list = []
+
+    def bind_tools(self, tools, **kwargs):
+        (schema,) = tools if len(tools) == 1 else (None,)
+        name = getattr(schema, "__name__", "")
+        return self.model_copy(update={"tool": name if isinstance(schema, type) else ""})
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.seen.append((self.tool, messages[-1].text))
+        if self.errors and (error := self.errors.pop(0)):
+            raise error
+        if self.tool == "Extraction":
+            args = {"remember": self.remember, "forget": self.forget, "asked": self.asked}
+        elif self.tool == "Selection":
+            args = {"ids": [m["id"] for m in json.loads(messages[-1].text)["memories"]]}
+        else:
+            return self._reply(AIMessage(content="답변"))
+        return self._reply(
+            AIMessage(content="", tool_calls=[{"name": self.tool, "args": args, "id": "c1"}])
+        )
+
+    @staticmethod
+    def _reply(message):
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+    @property
+    def _llm_type(self):
+        return "script"
+
+
+def said(quote, about_user=True, expires_on=None):
+    return {"quote": quote, "about_user": about_user, "expires_on": expires_on}
+
+
+def pick(message, *statements, records=(), **script):
+    model = Script(remember=list(statements), seen=[], **script)
+    return asyncio.run(extract(message, records, model, source="chat:1", now=NOW))
+
+
+def scope():
+    return Scope(user_id=uuid4(), assistant_id=uuid4())
+
+
+def task_for(owner, goal):
+    return Task(task_id=uuid4(), scope=owner, source="user", goal=goal)
+
+
+@pytest.fixture(
+    params=[
+        "memory",
+        pytest.param("postgres", marks=pytest.mark.skipif(not DATABASE, reason="DB 주소 없음")),
+    ]
+)
+def reopen(request, monkeypatch):
+    if request.param == "postgres":
+        monkeypatch.setenv("RUNTIME_DATABASE_URL", DATABASE)
+        return checkpoint.open_storage
+    storage = checkpoint.memory_storage()
+
+    @asynccontextmanager
+    async def same():
+        yield storage
+
+    return same
+
+
+def test_only_the_users_exact_words_are_kept():
+    message = "그 집은 전화 예약만 된대. 나 모르는 데 전화하는 거 진짜 싫어 ㅋㅋ"
+    changes = pick(message, said("나 모르는 데 전화하는 거 진짜 싫어"), said("전화 예약을 싫어함"))
+    (memory,) = changes.remember
+    assert memory.text == "나 모르는 데 전화하는 거 진짜 싫어 (2026-12-24 목요일에 한 말)"
+    assert memory.about_user and memory.source == "chat:1" and memory.expires_at is None
+
+
+@pytest.mark.parametrize(
+    ("message", "quote"),
+    [
+        ("와이파이 비밀번호는 hunter22야", "와이파이 비밀번호는 hunter22야"),
+        ("비번 hunter22야 기억해 줘", "hunter22야"),
+        ("인증번호 482913 왔어", "482913 왔어"),
+        ("내 카드는 4111 1111 1111 1111이야", "내 카드는 4111 1111 1111 1111이야"),
+        ("주민번호 900101-1234567", "주민번호 900101-1234567"),
+        ("키는 abcdEFGH1234abcdEFGH1234 이거야", "키는 abcdEFGH1234abcdEFGH1234 이거야"),
+    ],
+)
+def test_secrets_are_dropped_even_if_the_model_picks_them(message, quote):
+    assert pick(message, said(quote)).remember == []
+
+
+def test_ordinary_numbers_next_to_a_secret_are_kept():
+    message = "비번은 hunter22야. 그리고 내 운동화 사이즈는 265고, 암호화폐는 300만 원까지만 해"
+    kept = pick(message, said("내 운동화 사이즈는 265"), said("암호화폐는 300만 원까지만 해"))
+    assert len(kept.remember) == 2
+
+
+def test_expiry_is_the_end_of_the_day_and_past_days_are_dropped():
+    message = "이번 주만 10시에 해 줘. 어제는 9시였어"
+    changes = pick(
+        message, said("이번 주만 10시", True, "2026-12-27"), said("어제는 9시", True, "2026-12-23")
+    )
+    (memory,) = changes.remember
+    assert memory.expires_at.isoformat() == "2026-12-27T23:59:59.999999+09:00"
+
+
+def test_forgetting_needs_an_explicit_request():
+    old = Memory(text="커피 못 마셔", source="chat:0", about_user=True)
+    assert pick("요즘은 커피 마셔", records=[old], forget=[1]).forget == []
+    assert pick("커피 얘기 잊어 줘", records=[old], forget=[1, 1, 9, 0], asked=True).forget == [0]
+
+
+def test_words_from_one_conversation_reach_a_new_one_until_forgotten(reopen):
+    owner = scope()
+
+    async def scenario():
+        async with reopen() as storage:
+            model = Script(remember=[said("나는 매운 걸 못 먹어")], seen=[])
+            first = await use_memory(
+                task_for(owner, "나는 매운 걸 못 먹어"), uuid4(), model, storage.store
+            )
+            assert first.context.memories == [] and first.note == ""
+
+        async with reopen() as storage:  # 서버를 다시 시작한 뒤의 새 대화
+            second = await use_memory(
+                task_for(owner, "저녁 골라 줘"), uuid4(), Script(seen=[]), storage.store
+            )
+            (memory,) = second.context.memories
+            assert memory.text.startswith("나는 매운 걸 못 먹어") and memory.about_user
+
+            stranger = await use_memory(
+                task_for(scope(), "저녁 골라 줘"), uuid4(), Script(seen=[]), storage.store
+            )
+            assert stranger.context.memories == []
+
+            forget = Script(forget=[1], asked=True, seen=[])
+            third = await use_memory(
+                task_for(owner, "매운 거 얘기는 잊어 줘"), uuid4(), forget, storage.store
+            )
+            assert third.context.memories == [] and "나는 매운 걸 못 먹어" in third.note
+            assert await MemoryStore(storage.store, owner).load() == {}
+
+    asyncio.run(scenario())
+
+
+def test_scope_includes_assistant_and_account(reopen):
+    owner = scope()
+    others = [
+        owner.model_copy(update={"assistant_id": uuid4()}),
+        owner.model_copy(update={"account_id": uuid4()}),
+    ]
+
+    async def scenario():
+        async with reopen() as storage:
+            memory = Memory(text="비공개", source="chat:1")
+            await MemoryStore(storage.store, owner).remember(uuid4(), [memory])
+            for other in others:
+                assert await MemoryStore(storage.store, other).load() == {}
+
+    asyncio.run(scenario())
+
+
+def test_many_memories_load_in_order_and_repeats_are_stored_once(reopen):
+    owner, run_id = scope(), uuid4()
+    memories = [Memory(text=f"말 {i}", source="chat:1") for i in range(510)]
+
+    async def scenario():
+        async with reopen() as storage:
+            store = MemoryStore(storage.store, owner)
+            for _ in range(2):
+                await store.remember(run_id, memories)
+            loaded = [m.text for m in (await store.load()).values()]
+            assert sorted(loaded) == sorted(m.text for m in memories)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(not DATABASE, reason="DB 주소 없음")
+def test_memories_outlive_the_run_retention(monkeypatch):
+    monkeypatch.setenv("RUNTIME_DATABASE_URL", DATABASE)
+    owner = scope()
+
+    async def scenario():
+        async with checkpoint.open_storage() as storage:
+            memories = MemoryStore(storage.store, owner)
+            await memories.remember(uuid4(), [Memory(text="오래 남을 말", source="chat:1")])
+            async with storage.saver.conn.connection() as conn:
+                row = await conn.execute(
+                    "SELECT expires_at FROM store WHERE prefix = %s",
+                    (".".join(memories.namespace),),
+                )
+                assert (await row.fetchone())["expires_at"] is None
+
+    asyncio.run(scenario())
+
+
+def test_failed_saving_still_answers_and_failed_selection_does_not():
+    owner = scope()
+
+    async def scenario():
+        storage = checkpoint.memory_storage()
+        memory = Memory(text="지영이는 땅콩 알레르기가 있어", source="chat:0")
+        await MemoryStore(storage.store, owner).remember(uuid4(), [memory])
+        task = task_for(owner, "저녁 골라 줘")
+
+        class Broken(Script):
+            broken: str
+
+            def _generate(self, *args, **kwargs):
+                if self.tool == self.broken:
+                    raise RuntimeError("private-detail")
+                return super()._generate(*args, **kwargs)
+
+        turn = await use_memory(task, uuid4(), Broken(broken="Extraction"), storage.store)
+        assert turn == (turn.context, conversation.FAILED_NOTE)
+        assert turn.context.memories == [memory]
+        with pytest.raises(RuntimeError):
+            await use_memory(task, uuid4(), Broken(broken="Selection"), storage.store)
+
+    asyncio.run(scenario())
+
+
+def test_throttled_selection_is_retried_and_other_errors_are_not(monkeypatch):
+    waits = []
+
+    async def wait(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr(throttling, "sleep", wait)
+    task = task_for(scope(), "저녁 골라 줘")
+    records = [Memory(text="나는 매운 걸 못 먹어", source="chat:0", about_user=True)]
+
+    model = Script(errors=[BUSY, BUSY], seen=[])
+    context = asyncio.run(build_context(task, records, model, throttle_delays=(1, 2, 4)))
+    assert context.memories == records and len(waits) == 2
+
+    with pytest.raises(ClientError):
+        asyncio.run(build_context(task, records, Script(errors=[BUSY] * 3), throttle_delays=(1, 2)))
+    denied = ClientError({"Error": {"Code": "AccessDeniedException"}}, "Converse")
+    waits.clear()
+    with pytest.raises(ClientError):
+        asyncio.run(build_context(task, records, Script(errors=[denied]), throttle_delays=(1, 2)))
+    assert waits == []
+
+
+async def finish(run):
+    async with asyncio.timeout(5):
+        await run.worker
+    return run.result
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_run_api_uses_memory_only_when_enabled(monkeypatch, on):
+    monkeypatch.setenv("HEARTS_MEMORY", "1" if on else "0")
+    model = Script(remember=[said("나는 매운 걸 못 먹어")], seen=[])
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    storage, owner = checkpoint.memory_storage(), scope()
+
+    async def scenario():
+        for message in ("나는 매운 걸 못 먹어", "저녁 골라 줘"):
+            run = runs.Run(message, "bedrock", owner, storage=storage)
+            assert (await finish(run)).status == TaskStatus.COMPLETED
+            # 저장한 기억과 말은 실행 이벤트에 나오지 않는다.
+            assert "매운" not in "".join(run.events)
+        stranger = runs.Run("저녁 골라 줘", "bedrock", scope(), storage=storage)
+        await finish(stranger)
+
+    asyncio.run(scenario())
+    answers = [text for tool, text in model.seen if tool == ""]
+    assert ["나는 매운 걸 못 먹어 (" in text for text in answers] == [False, on, False]
+    assert any(tool for tool, _ in model.seen) == on
+
+
+def test_restart_does_not_save_the_same_words_twice(monkeypatch):
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    owner = scope()
+
+    async def scenario():
+        storage = checkpoint.memory_storage()
+        model = Script(remember=[said("나는 매운 걸 못 먹어")], seen=[])
+        monkeypatch.setattr(runs, "build_model", lambda mode: model)
+        started = asyncio.Event()
+
+        async def block(*args, **kwargs):
+            started.set()
+            await asyncio.Future()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runs.AgentRuntime, "run", block)
+            run = runs.Run("나는 매운 걸 못 먹어", "bedrock", owner, storage=storage)
+            await started.wait()
+            await run.suspend()
+        # 재시작 사이에 사용자가 지운 기억은 되살아나지 않는다.
+        store = MemoryStore(storage.store, owner)
+        await store.forget(await store.load())
+        restored = (await runs.restore_runs(storage, None))[run.id]
+        assert (await finish(restored)).status == TaskStatus.COMPLETED
+        assert await store.load() == {}
+
+    asyncio.run(scenario())
+
+
+def test_expired_exception_gives_way_to_the_usual_preference():
+    now = datetime.now(SEOUL)
+    usual = Memory(text="메일 요약은 9시에 해 줘", source="chat:0", about_user=True)
+    this_week = Memory(
+        text="이번 주만 10시에 해 줘", source="chat:1", about_user=True, expires_at=now
+    )
+    task = task_for(scope(), "메일 요약해 줘")
+    later = this_week.model_copy(update={"expires_at": now + timedelta(days=1)})
+    for exception, expected in ((later, [usual, later]), (this_week, [usual])):
+        context = asyncio.run(build_context(task, [usual, exception], Script(seen=[])))
+        assert context.memories == expected

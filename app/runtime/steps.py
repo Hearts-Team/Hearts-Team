@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from time import time
 from uuid import uuid4
 
@@ -9,7 +10,10 @@ from langchain_core.messages import AIMessage, ToolCall, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode
+from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
+from langgraph.types import Command
+from pydantic import ValidationError
 
 from app.contracts import AgentEventType, Task
 from app.contracts.interfaces import StepDriver, StepSpec, StepStop, ToolSpec
@@ -18,6 +22,28 @@ from .state import AgentState, StepState
 from .trace import RunTrace, trace_tool
 
 logger = logging.getLogger(__name__)
+
+
+def argument_error(exc: ValidationError) -> str:
+    fields = ", ".join(".".join(map(str, e["loc"])) for e in exc.errors())
+    return f"도구 인자를 확인하세요. {fields}"
+
+
+async def _call_tool(
+    request: ToolCallRequest,
+    execute: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
+) -> ToolMessage | Command:
+    """인자가 틀린 조회는 실행하지 않고 모델이 고쳐 다시 요청하게 한다. 도구 안의 실패와 구분한다."""
+    if request.tool is not None:
+        try:
+            request.tool.tool_call_schema.model_validate(request.tool_call["args"])
+        except ValidationError as exc:
+            return ToolMessage(
+                argument_error(exc),
+                tool_call_id=request.tool_call["id"],
+                name=request.tool_call["name"],
+            )
+    return await trace_tool(request, execute)
 
 
 def _pending(state: AgentState) -> list[ToolCall]:
@@ -37,7 +63,7 @@ class ToolDispatcher:
         self.plain = ToolNode(
             [s.tool for s in specs.values() if not s.needs_approval and s.stepper is None],
             handle_tool_errors="도구 실행 실패",
-            awrap_tool_call=trace_tool,
+            awrap_tool_call=_call_tool,
         )
         longest = max((s.stepper.max_steps for s in specs.values() if s.stepper), default=0)
         # 등록, 행동당 계획·실행, 종료 판단, 복원 시 재관찰 분기.
@@ -99,6 +125,20 @@ class ToolDispatcher:
     async def start(
         self, call: ToolCall, step: StepState, trace: RunTrace, policy: StepSpec, *, reopen=False
     ):
+        schema = self.specs[call["name"]].tool.tool_call_schema
+        try:
+            args = schema.model_validate(call["args"]).model_dump(mode="json")
+        except ValidationError as exc:
+            # 실행 전 인자 오류는 실제 도구 호출로 집계하지 않는다.
+            if not reopen:
+                message = ToolMessage(
+                    argument_error(exc), tool_call_id=call["id"], name=call["name"]
+                )
+                return {"step": None, "messages": [message]}
+            trace.open_step(call["name"], step)
+            await trace.close_step(AgentEventType.TOOL_FAILED)
+            return self.error(call, exc)
+
         session = trace.open_step(call["name"], step)
         if reopen:
             # 세션 유실 시 미확인 명령을 다시 보내지 않는다. 허용된 조회만 새로 관찰한다.
@@ -112,8 +152,6 @@ class ToolDispatcher:
                 "model_calls": max(step["model_calls"], trace.step_model_calls),
             }
         try:
-            schema = self.specs[call["name"]].tool.tool_call_schema
-            args = schema.model_validate(call["args"]).model_dump(mode="json")
             session.driver = policy.create(args, step["steps"], step["model_calls"])
         except Exception as exc:
             await trace.close_step(AgentEventType.TOOL_FAILED)
