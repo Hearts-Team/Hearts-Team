@@ -1,4 +1,4 @@
-"""한 번의 공개 조회에 서버가 선택한 검색 제공자 하나만 사용한다."""
+"""공개 검색은 기본으로 Tavily를 사용하고 호출 실패 시 Exa로 한 번 재시도한다."""
 
 import asyncio
 import os
@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 RESULT_LIMIT = 8
 EXCERPT_LIMIT = 1200
+Provider = Literal["tavily", "exa"]
 
 
 class Result(BaseModel):
@@ -38,8 +39,8 @@ class _TavilyResponse(BaseModel):
     results: list[_TavilyResult] = Field(max_length=RESULT_LIMIT)
 
 
-def provider() -> Literal["tavily", "exa"] | None:
-    """명시한 제공자의 키가 없으면 다른 제공자에게 요청을 보내지 않는다."""
+def provider() -> Provider | None:
+    """첫 요청을 보낼 제공자를 고른다. 명시한 제공자의 키가 없으면 검색을 끈다."""
     selected = os.getenv("WEB_SEARCH_PROVIDER", "").strip().lower()
     if selected in ("", "tavily") and os.getenv("TAVILY_API_KEY", "").strip():
         return "tavily"
@@ -49,11 +50,18 @@ def provider() -> Literal["tavily", "exa"] | None:
 
 
 async def search(query: str) -> list[Result] | None:
-    """빈 결과와 조회 실패를 구분하고 오류 본문은 모델이나 로그로 보내지 않는다."""
+    """빈 결과는 정상 응답이다. Tavily 호출 자체가 실패한 경우에만 Exa를 시도한다."""
     selected = provider()
     if selected is None:
         return None
+    results = await _request(selected, query)
+    if results is None and selected == "tavily" and os.getenv("EXA_API_KEY", "").strip():
+        return await _request("exa", query)
+    return results
 
+
+async def _request(selected: Provider, query: str) -> list[Result] | None:
+    """제공자별 요청을 독립적으로 구성하고 오류 본문은 모델이나 로그로 보내지 않는다."""
     if selected == "tavily":
         url = "https://api.tavily.com/search"
         headers = {"Authorization": "Bearer " + os.environ["TAVILY_API_KEY"].strip()}
