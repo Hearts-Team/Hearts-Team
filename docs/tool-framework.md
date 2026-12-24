@@ -57,12 +57,14 @@ from langchain_core.tools import tool
 from app.contracts import ToolOutcome
 from app.contracts.interfaces import ToolSpec
 
+
 @tool(response_format="content_and_artifact")
 async def room_hours(room: str) -> tuple[str, ToolOutcome]:
     """회의실 이름으로 오늘의 운영 시간을 조회합니다."""
     if room == "A":
         return "A 회의실은 09시부터 18시까지 운영합니다.", ToolOutcome.SUCCEEDED
     return "해당 회의실의 운영 시간을 확인할 수 없습니다.", ToolOutcome.UNKNOWN
+
 
 hours_spec = ToolSpec(tool=room_hours, needs_approval=False)
 ```
@@ -85,6 +87,7 @@ from app.contracts.interfaces import StepSpec, ToolSpec
 from app.runtime.steps import run_step_tool
 
 PAGES = ((), ("A", "B"))
+
 
 class RoomDriver:
     def __init__(self, room, steps, model_calls):
@@ -114,6 +117,7 @@ class RoomDriver:
     async def close(self):
         pass  # 이 예제에는 외부 세션이 없습니다.
 
+
 def room_spec(task):
     @tool
     async def find_room(room: str) -> str:
@@ -131,9 +135,14 @@ def room_spec(task):
     )
     return spec
 
+
 if __name__ == "__main__":
-    task = Task(task_id=uuid4(), scope=Scope(user_id=uuid4(), assistant_id=uuid4()),
-                source="user", goal="A 회의실이 비어 있나요?")
+    task = Task(
+        task_id=uuid4(),
+        scope=Scope(user_id=uuid4(), assistant_id=uuid4()),
+        source="user",
+        goal="A 회의실이 비어 있나요?",
+    )
     print(asyncio.run(room_spec(task).tool.ainvoke({"room": "A"})))
 ```
 
@@ -151,11 +160,10 @@ from langchain_core.tools import InjectedToolArg, tool
 from app.contracts import Action, ToolResult
 from app.contracts.interfaces import ToolSpec
 
+
 def reservation_spec(service):
     @tool
-    async def reserve_room(
-        room: str, *, action: Annotated[Action, InjectedToolArg]
-    ) -> ToolResult:
+    async def reserve_room(room: str, *, action: Annotated[Action, InjectedToolArg]) -> ToolResult:
         """승인한 회의실을 예약합니다."""
         return await service.reserve(action)
 
