@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from botocore.exceptions import ClientError, HTTPClientError
 from botocore.exceptions import ConnectionError as BotoConnectionError
 from langchain_core.language_models import BaseChatModel
-from pydantic import AwareDatetime, BaseModel, Field, JsonValue
+from pydantic import AwareDatetime, BaseModel, Field, JsonValue, ValidationError
 
 from app.contracts import Event
 
@@ -187,6 +187,13 @@ class Meaning(BaseModel):
         "판단하기 어려우면 null"
     )
     what: str = Field(description="무슨 일인지 한 문장")
+    # 다른 소식을 함께 보여 주지 않는 이 단계에서 뽑아야 다른 사건의 내용이 섞이지 않는다.
+    # 빠져도 판단은 쓸 수 있으므로 형식이 틀린 답으로 보지 않는다.
+    clues: str = Field(
+        default="",
+        description="나중에 온 다른 소식이 같은 일인지 알아볼 단서. 소식에 적힌 번호, 이름, 물건, "
+        "장소, 시각을 옮긴다. '내일' 같은 표현은 날짜로 바꾼다",
+    )
     # 시간대가 없으면 어느 순간인지 알 수 없으므로 형식이 틀린 답으로 본다.
     deadline: AwareDatetime | None = Field(
         description="소식에 적힌 기한. 예: 2030-04-09T18:00:00+09:00. 날짜만 있으면 그날 23:59. "
@@ -211,6 +218,10 @@ class UnknownReason(StrEnum):
     REJECTED = "모델이 입력을 거절함"
 
 
+# 입력은 온전하므로 나중에 똑같이 다시 물으면 답을 얻을 수 있는 이유.
+RETRYABLE = frozenset({UnknownReason.NO_RESPONSE, UnknownReason.BAD_FORMAT})
+
+
 @dataclass(frozen=True)
 class Unknown:
     """판단하지 못한 소식. 필요 없는 소식과 섞이지 않게 이유와 함께 따로 남긴다."""
@@ -221,7 +232,7 @@ class Unknown:
     @property
     def retryable(self) -> bool:
         """소식은 온전하므로 나중에 똑같이 다시 물으면 알 수 있는가."""
-        return self.reason in {UnknownReason.NO_RESPONSE, UnknownReason.BAD_FORMAT}
+        return self.reason in RETRYABLE
 
 
 class ModelUnavailable(Exception):
@@ -261,17 +272,25 @@ def _is_transient(error: Exception) -> bool:
     )
 
 
-def understand(
-    notice: Notice, model: BaseChatModel, sleep: Callable[[float], None] = time.sleep
-) -> Meaning | Unknown:
-    """소식 하나의 뜻을 LLM에 물어본다. 답을 쓸 수 없으면 Unknown을 돌려준다.
+def _format_problem(error: Exception | None) -> str:
+    """형식이 왜 틀렸는지. 소식의 내용이 로그에 남지 않게 필드 이름과 오류의 종류만 적는다."""
+    if isinstance(error, ValidationError):
+        found = error.errors(include_input=False, include_url=False, include_context=False)
+        return ", ".join(f"{'.'.join(map(str, e['loc'])) or '전체'}={e['type']}" for e in found)
+    return type(error).__name__ if error else "답이 없음"
+
+
+def ask[Answer: BaseModel](
+    model: BaseChatModel,
+    schema: type[Answer],
+    messages: list[tuple[str, str]],
+    sleep: Callable[[float], None] = time.sleep,
+) -> Answer | UnknownReason:
+    """LLM의 답을 schema로 받는다. 답을 쓸 수 없으면 그 이유를 돌려준다.
 
     사람이 고쳐야 하는 실패는 다른 소식도 모두 실패하므로 ModelUnavailable을 낸다.
     """
-    if not notice.text:
-        return Unknown(notice, UnknownReason.EMPTY)
-    messages = _messages(notice)
-    asker = model.with_structured_output(Meaning, include_raw=True)
+    asker = model.with_structured_output(schema, include_raw=True)
     delays = iter(RETRY_DELAYS)
     format_retries = FORMAT_RETRIES
     while True:
@@ -280,31 +299,44 @@ def understand(
         except Exception as error:
             if _error_code(error) == "ValidationException":
                 # 이 소식의 입력만 거절된 것일 수 있어 다른 소식까지 멈추지 않는다.
-                return Unknown(notice, UnknownReason.REJECTED)
+                return UnknownReason.REJECTED
             if not _is_transient(error):
                 raise ModelUnavailable(_error_code(error)) from error
             delay = next(delays, None)
             if delay is None:
-                return Unknown(notice, UnknownReason.NO_RESPONSE)
+                return UnknownReason.NO_RESPONSE
             sleep(delay)
             continue
 
         if reply["raw"].response_metadata.get("stopReason") == "max_tokens":
-            return Unknown(notice, UnknownReason.CUT_OFF)
-        meaning = reply["parsed"]
-        if meaning is not None:
-            if meaning.needed is None:
-                return Unknown(notice, UnknownReason.UNSURE)
-            if meaning.steering and not meaning.needed:
-                # 필요한 소식을 숨기려는 문장일 수 있어 조용히 버리지 않는다.
-                return Unknown(notice, UnknownReason.STEERED)
-            if notice.truncated and not meaning.needed:
-                # 모델은 보지 못한 부분에 무엇이 있었는지 모른 채 단정한다.
-                return Unknown(notice, UnknownReason.UNREAD)
-            return meaning
+            return UnknownReason.CUT_OFF
+        if reply["parsed"] is not None:
+            return reply["parsed"]
+        problem = _format_problem(reply.get("parsing_error"))
+        logger.warning("%s의 형식이 틀린 답: %s", schema.__name__, problem)
         if format_retries == 0:
-            return Unknown(notice, UnknownReason.BAD_FORMAT)
+            return UnknownReason.BAD_FORMAT
         format_retries -= 1
+
+
+def understand(
+    notice: Notice, model: BaseChatModel, sleep: Callable[[float], None] = time.sleep
+) -> Meaning | Unknown:
+    """소식 하나의 뜻을 LLM에 물어본다. 답을 쓸 수 없으면 Unknown을 돌려준다."""
+    if not notice.text:
+        return Unknown(notice, UnknownReason.EMPTY)
+    meaning = ask(model, Meaning, _messages(notice), sleep)
+    if isinstance(meaning, UnknownReason):
+        return Unknown(notice, meaning)
+    if meaning.needed is None:
+        return Unknown(notice, UnknownReason.UNSURE)
+    if meaning.steering and not meaning.needed:
+        # 필요한 소식을 숨기려는 문장일 수 있어 조용히 버리지 않는다.
+        return Unknown(notice, UnknownReason.STEERED)
+    if notice.truncated and not meaning.needed:
+        # 모델은 보지 못한 부분에 무엇이 있었는지 모른 채 단정한다.
+        return Unknown(notice, UnknownReason.UNREAD)
+    return meaning
 
 
 def understand_all(

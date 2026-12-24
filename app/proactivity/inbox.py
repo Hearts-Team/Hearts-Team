@@ -1,22 +1,32 @@
-"""받은 소식을 먼저 저장하고, 저장된 것을 하나씩 꺼내 판단한다.
+"""받은 소식을 먼저 저장하고, 저장된 것을 하나씩 꺼내 판단한 뒤 사건으로 묶는다.
 
-판단은 프로그램 하나가 맡는다고 본다. 여럿이 함께 꺼내면 같은 소식을 두 번 판단할 수 있다.
+판단과 묶기는 프로그램 하나가 맡는다고 본다. 여럿이 함께 꺼내면 같은 소식을 두 번 처리할 수 있다.
 """
 
 import logging
 import time
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import sqlalchemy as sa
 from langchain_core.language_models import BaseChatModel
 
 from app.contracts import Event, Scope
 
-from .detection import ModelUnavailable, Mute, Unknown, read, skip_reason, understand
+from .detection import (
+    RETRYABLE,
+    ModelUnavailable,
+    Mute,
+    Unknown,
+    UnknownReason,
+    read,
+    skip_reason,
+    understand,
+)
+from .grouping import Candidate, Entry, match
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +34,12 @@ logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
 # 원본에는 다른 사람의 개인정보도 들어 있다. 잘못된 판단을 찾아 고칠 동안만 둔다(임시값).
 PAYLOAD_RETENTION = timedelta(days=30)
+# 끝나지 않은 사건은 새 소식이 이 기간 동안 없으면 진행 중으로 보지 않는다. 기한이 남았으면 계속 본다.
+OPEN_FOR = timedelta(days=30)
+# 끝난 사건도 같은 소식이 다른 서비스에서 뒤늦게 올 수 있어 이 기간 동안은 함께 보여 준다.
+ENDED_FOR = timedelta(days=3)
+# LLM에 한 번에 보여 줄 사건의 수. 넘으면 최근 것만 보여 주고 로그로 알린다(임시값).
+MAX_CASES = 100
 
 
 class _UtcDateTime(sa.TypeDecorator):
@@ -62,8 +78,18 @@ notices = sa.Table(
     sa.Column("outcome", sa.String(16)),
     sa.Column("reason", sa.Text),
     sa.Column("what", sa.Text),
+    # 나중에 온 소식이 같은 일인지 알아볼 단서. 원본에서 옮긴 것이라 원본과 함께 지운다.
+    sa.Column("clues", sa.Text),
     sa.Column("deadline", _UtcDateTime),
     sa.Column("judged_at", _UtcDateTime),
+    # 사건은 따로 저장하지 않는다. 같은 case_id를 가진 소식들이 한 사건이다.
+    sa.Column("case_id", sa.Uuid),
+    # 확실하지 않아 묶지 않았지만 관련 있을 수 있는 사건.
+    sa.Column("maybe_case_id", sa.Uuid),
+    sa.Column("case_reason", sa.Text),
+    sa.Column("ended", sa.Boolean),
+    sa.Column("group_attempts", sa.Integer, nullable=False, server_default="0"),
+    sa.Index("ix_proactivity_notices_case", "user_id", "assistant_id", "case_id"),
     sa.Index(
         "ix_proactivity_notices_resource",
         "user_id",
@@ -87,6 +113,7 @@ class Record:
     """저장된 소식의 판단 결과. outcome이 없으면 아직 판단하지 않았다."""
 
     event_id: UUID
+    source: str
     occurred_at: datetime
     outcome: Outcome | None
     reason: str | None
@@ -94,14 +121,42 @@ class Record:
     deadline: datetime | None
 
 
+@dataclass(frozen=True)
+class Case:
+    """한 가지 일에 관한 소식들. 발생한 순서대로 있으므로 마지막 것이 지금 상태다."""
+
+    case_id: UUID
+    records: Sequence[Record]
+    ended: bool
+    # 같은 일일 수 있지만 확실하지 않아 묶지 않은 다른 사건들.
+    maybe_same_as: frozenset[UUID]
+
+
+# 뜻을 파악한 소식만 묶는다. 필요 없는 소식도 넣어야 그 일이 어디까지 진행됐고 끝났는지 알 수 있다.
+_GROUPED = (Outcome.NEEDED, Outcome.NOT_NEEDED)
+
+
+def _record(row) -> Record:
+    values = {name: row[name] for name in Record.__dataclass_fields__}
+    return Record(**values | {"outcome": row["outcome"] and Outcome(row["outcome"])})
+
+
+def _event(row) -> Event:
+    scope = Scope(**{name: row[name] for name in Scope.model_fields})
+    return Event(scope=scope, **{name: row[name] for name in Event.model_fields if name != "scope"})
+
+
 def _no_mutes(scope: Scope) -> Collection[Mute]:
     return ()
 
 
+def _same_person(user_id: UUID, assistant_id: UUID) -> sa.ColumnElement[bool]:
+    return sa.and_(notices.c.user_id == user_id, notices.c.assistant_id == assistant_id)
+
+
 def _belongs_to(scope: Scope) -> sa.ColumnElement[bool]:
     return sa.and_(
-        notices.c.user_id == scope.user_id,
-        notices.c.assistant_id == scope.assistant_id,
+        _same_person(scope.user_id, scope.assistant_id),
         notices.c.account_id == scope.account_id,
     )
 
@@ -177,9 +232,7 @@ class Inbox:
                 .mappings()
                 .one()
             )
-        scope = Scope(**{name: row[name] for name in Scope.model_fields})
-        fields = {name: row[name] for name in Event.model_fields if name != "scope"}
-        return Event(scope=scope, **fields), row["attempts"]
+        return _event(row), row["attempts"]
 
     def _judge_one(self, event, attempts, model, mutes_of, sleep) -> dict[str, object]:
         """저장할 값을 돌려준다. outcome이 없으면 다음 judge에서 다시 판단한다."""
@@ -199,8 +252,143 @@ class Inbox:
         return done | {
             "outcome": Outcome.NEEDED if result.needed else Outcome.NOT_NEEDED,
             "what": result.what,
+            "clues": result.clues,
             "deadline": result.deadline,
         }
+
+    def group(self, model: BaseChatModel, sleep: Callable[[float], None] = time.sleep) -> None:
+        """판단이 끝난 소식을 발생한 순서대로 사건에 넣는다.
+
+        하나가 끝날 때마다 저장하므로 도중에 멈춰도 이어서 한다. 소식의 판단 결과는 바꾸지 않는다.
+        """
+        with self._engine.connect() as conn:
+            pending = conn.scalars(
+                sa.select(notices.c.event_id)
+                .where(notices.c.outcome.in_(_GROUPED), notices.c.case_id.is_(None))
+                .order_by(notices.c.occurred_at, notices.c.received_at)
+            ).all()
+        for index, event_id in enumerate(pending):
+            with self._engine.connect() as conn:
+                row = (
+                    conn.execute(sa.select(notices).where(notices.c.event_id == event_id))
+                    .mappings()
+                    .one()
+                )
+                candidates = self._open_cases(conn, row)
+            try:
+                result = self._group_one(row, candidates, model, sleep)
+            except ModelUnavailable as error:
+                logger.error(
+                    "모델을 부를 수 없어 묶을 소식 %d개를 남겨 둠: %s", len(pending) - index, error
+                )
+                return
+            with self._engine.begin() as conn:
+                conn.execute(
+                    notices.update()
+                    .where(notices.c.event_id == event_id, notices.c.case_id.is_(None))
+                    .values(**result)
+                )
+
+    def _open_cases(self, conn: sa.Connection, new) -> list[Candidate]:
+        """그 사용자의 진행 중인 사건. 최근에 소식이 온 것부터 돌려준다.
+
+        한 가지 일의 소식이 여러 계정으로 올 수 있어 계정은 나누지 않는다.
+        """
+        now = self._now()
+        person = _same_person(new["user_id"], new["assistant_id"])
+        alive = (
+            sa.select(notices.c.case_id)
+            .where(person, notices.c.case_id.is_not(None))
+            .group_by(notices.c.case_id)
+            .having(
+                sa.or_(
+                    sa.func.max(notices.c.occurred_at) >= now - OPEN_FOR,
+                    sa.func.max(notices.c.deadline) >= now,
+                )
+            )
+        )
+        rows = conn.execute(
+            sa.select(notices)
+            .where(person, notices.c.case_id.in_(alive))
+            .order_by(notices.c.occurred_at, notices.c.received_at)
+        ).mappings()
+        cases: dict[UUID, list] = {}
+        for row in rows:
+            cases.setdefault(row["case_id"], []).append(row)
+        shown = sorted(
+            (
+                (case_id, found)
+                for case_id, found in cases.items()
+                if not found[-1]["ended"]
+                or found[-1]["occurred_at"] >= now - ENDED_FOR
+                # 기한이 남았는데 끝났다고 했으면 모델이 틀렸을 수 있어 계속 보여 준다.
+                or any(row["deadline"] and row["deadline"] >= now for row in found)
+            ),
+            key=lambda case: case[1][-1]["occurred_at"],
+            reverse=True,
+        )
+        if len(shown) > MAX_CASES:
+            logger.warning("진행 중인 사건 %d개 중 최근 %d개만 비교함", len(shown), MAX_CASES)
+        target = ("account_id", "source", "resource_id")
+        return [
+            Candidate(
+                case_id,
+                [
+                    Entry(
+                        source=row["source"],
+                        occurred_at=row["occurred_at"],
+                        what=row["what"],
+                        clues=row["clues"],
+                        same_resource=all(row[name] == new[name] for name in target),
+                    )
+                    for row in found
+                ],
+            )
+            for case_id, found in shown[:MAX_CASES]
+        ]
+
+    def _group_one(self, row, candidates, model, sleep) -> dict[str, object]:
+        """저장할 값을 돌려준다. case_id가 없으면 다음 group에서 다시 묶는다."""
+        attempts = row["group_attempts"] + 1
+        answer = match(
+            row["source"], row["occurred_at"], row["what"], row["clues"], candidates, model, sleep
+        )
+        alone = {"group_attempts": attempts, "case_id": uuid4()}
+        if isinstance(answer, UnknownReason):
+            if answer in RETRYABLE and attempts < MAX_ATTEMPTS:
+                return {"group_attempts": attempts}
+            # 잘못 묶으면 소식이 묻히므로 모르면 새 사건으로 둔다.
+            return alone | {"case_reason": f"묶지 못함: {answer.value}", "ended": False}
+        found = {"case_reason": answer.reason, "ended": answer.ended}
+        if answer.verdict == "same":
+            return alone | found | {"case_id": candidates[answer.case - 1].case_id}
+        if answer.verdict == "maybe":
+            return alone | found | {"maybe_case_id": candidates[answer.case - 1].case_id}
+        return alone | found
+
+    def cases(self, user_id: UUID, assistant_id: UUID) -> list[Case]:
+        """그 사용자의 모든 사건. 최근에 소식이 온 것부터 돌려준다."""
+        with self._engine.connect() as conn:
+            rows = conn.execute(
+                sa.select(notices)
+                .where(_same_person(user_id, assistant_id), notices.c.case_id.is_not(None))
+                .order_by(notices.c.occurred_at, notices.c.received_at)
+            ).mappings()
+            found: dict[UUID, list] = {}
+            for row in rows:
+                found.setdefault(row["case_id"], []).append(row)
+        cases = [
+            Case(
+                case_id=case_id,
+                records=[_record(row) for row in members],
+                ended=bool(members[-1]["ended"]),
+                maybe_same_as=frozenset(
+                    row["maybe_case_id"] for row in members if row["maybe_case_id"]
+                ),
+            )
+            for case_id, members in found.items()
+        ]
+        return sorted(cases, key=lambda case: case.records[-1].occurred_at, reverse=True)
 
     def latest(self, scope: Scope, source: str, resource_id: str) -> list[Record]:
         """한 대상에서 가장 나중에 일어난 소식. 도착한 순서와는 관계없다.
@@ -215,13 +403,10 @@ class Inbox:
             same, notices.c.occurred_at == newest
         )
         with self._engine.connect() as conn:
-            return [
-                Record(**row | {"outcome": row["outcome"] and Outcome(row["outcome"])})
-                for row in map(dict, conn.execute(query).mappings())
-            ]
+            return [_record(row) for row in conn.execute(query).mappings()]
 
     def purge(self) -> int:
-        """판단이 끝나고 보관 기간이 지난 소식의 원본을 지운다.
+        """판단이 끝나고 보관 기간이 지난 소식의 원본과, 원본에서 옮겨 적은 단서를 지운다.
 
         ID와 발생 시각은 남긴다. 함께 지우면 다시 온 소식을 새 소식으로 착각한다.
         """
@@ -230,12 +415,23 @@ class Inbox:
                 notices.update()
                 .where(
                     notices.c.judged_at <= self._now() - PAYLOAD_RETENTION,
-                    notices.c.payload.is_not(None),
+                    sa.or_(
+                        notices.c.payload.is_not(None),
+                        notices.c.clues.is_not(None),
+                        notices.c.case_reason.is_not(None),
+                    ),
                 )
-                .values(payload=sa.null())
+                .values(payload=sa.null(), clues=None, case_reason=None)
             ).rowcount
 
     def forget(self, scope: Scope) -> int:
         """연결을 끊은 계정의 원본, 결과, 기록을 모두 지운다."""
         with self._engine.begin() as conn:
-            return conn.execute(notices.delete().where(_belongs_to(scope))).rowcount
+            deleted = conn.execute(notices.delete().where(_belongs_to(scope))).rowcount
+            # 다른 계정의 소식을 묶은 이유에도 지운 소식의 내용이 적혀 있을 수 있다.
+            conn.execute(
+                notices.update()
+                .where(_same_person(scope.user_id, scope.assistant_id))
+                .values(case_reason=None)
+            )
+            return deleted

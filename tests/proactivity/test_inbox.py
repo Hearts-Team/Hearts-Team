@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -6,12 +6,12 @@ import sqlalchemy as sa
 
 from app.contracts import Event, Scope
 from app.proactivity.detection import Meaning, Mute
-from app.proactivity.inbox import MAX_ATTEMPTS, PAYLOAD_RETENTION, Inbox, Outcome, metadata, notices
+from app.proactivity.inbox import MAX_ATTEMPTS, PAYLOAD_RETENTION, Outcome, notices
 
+from .conftest import NOW
 from .test_detection import BROKEN, OK, ScriptedModel, aws_error
 
 SCOPE = Scope(user_id=uuid4(), assistant_id=uuid4(), account_id=uuid4())
-NOW = datetime(2030, 4, 8, 3, tzinfo=UTC)
 
 
 class Clock:
@@ -23,27 +23,6 @@ class Clock:
 
 class Stopped(BaseException):
     """프로그램이 도중에 꺼진 것을 흉내 낸다. 코드가 잡아서 처리하지 못한다."""
-
-
-@pytest.fixture
-def url(tmp_path):
-    return f"sqlite:///{tmp_path / 'inbox.db'}"
-
-
-@pytest.fixture
-def open_inbox(url):
-    """부를 때마다 프로그램을 다시 켠 것처럼 같은 파일을 새로 연다."""
-    engines = []
-
-    def _open(clock=Clock()):
-        engine = sa.create_engine(url)
-        engines.append(engine)
-        metadata.create_all(engine)
-        return Inbox(engine, clock)
-
-    yield _open
-    for engine in engines:
-        engine.dispose()
 
 
 def rows(url):
@@ -70,8 +49,9 @@ def make_event(what="운동화 반송 예정", at="2030-04-08T11:00:00+09:00", s
     )
 
 
-def says(what, needed=True):
-    return Meaning(steering=False, needed=needed, what=what, deadline=None), "tool_use"
+def says(what, needed=True, clues="", deadline=None):
+    meaning = Meaning(steering=False, needed=needed, what=what, clues=clues, deadline=deadline)
+    return meaning, "tool_use"
 
 
 def judge(inbox, *results, **kwargs):

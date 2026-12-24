@@ -180,12 +180,13 @@ GOOD = Meaning(steering=False, needed=True, what="반송 예정", deadline=None)
 class ScriptedModel:
     """정해 둔 결과를 차례로 돌려주는 모델 대역. 예외면 그대로 낸다."""
 
-    def __init__(self, *results):
+    def __init__(self, *results, schema=Meaning):
         self.results = list(results)
+        self.schema = schema
         self.prompts = []
 
     def with_structured_output(self, schema, include_raw):
-        assert schema is Meaning and include_raw
+        assert schema is self.schema and include_raw
         return self
 
     def invoke(self, prompt):
@@ -336,3 +337,16 @@ def test_only_failures_that_asking_again_can_fix_are_retryable():
     notice = read(make_event({"n": 1}))
     retryable = {reason for reason in UnknownReason if Unknown(notice, reason).retryable}
     assert retryable == {"모델이 응답하지 않음", "답의 형식이 틀림"}
+
+
+def test_wrong_format_is_logged_without_the_content(caplog):
+    with pytest.raises(ValidationError) as caught:
+        Meaning(steering=False, needed=True, what="비밀", deadline="비밀")
+
+    class Model(ScriptedModel):
+        def invoke(self, prompt):
+            return super().invoke(prompt) | {"parsing_error": caught.value}
+
+    understand(read(make_event({"n": 1})), Model(BROKEN, OK), lambda _: None)
+    assert "Meaning의 형식이 틀린 답: deadline=" in caplog.text
+    assert "비밀" not in caplog.text
