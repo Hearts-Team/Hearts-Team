@@ -214,7 +214,7 @@ result = await runtime.run(task, on_event=events.append)
 | --- | --- |
 | `POST /runs` | `{"message":"화요일 일정 알려 줘","mode":"mock"}`를 보내면 202와 서버가 발급한 run_id, task_id를 반환합니다. |
 | `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. 승인 대기 중에는 `status`가 `waiting_approval`이고 `approval`에 승인안이 있습니다. |
-| `GET /runs/{run_id}/events` | SSE로 AgentEvent, 승인 요청, 요청한 음성 출력을 보내고 마지막에 `result`로 조회 응답을 보냅니다. |
+| `GET /runs/{run_id}/events` | SSE로 AgentEvent, 공개 검색 진행 상황, 승인 요청, 요청한 음성 출력을 보내고 마지막에 `result`로 조회 응답을 보냅니다. |
 | `POST /runs/{run_id}/decision` | `{"approval_id":"…","approve":true}`로 승인하거나 `false`로 거절합니다. 승인 시 도구가 허용한 변경만 `edits`에 담을 수 있습니다. 유효하지 않은 수정은 422, 이미 처리했거나 만료된 승인안은 409를 반환합니다. |
 | `POST /runs/{run_id}/cancel` | 실행을 중지합니다. 이미 종료된 요청은 기존 결과를 반환합니다. 이미 전송된 추론은 과금될 수 있습니다. |
 | `GET /config` | 모델 ID, 시스템 프롬프트, 등록된 도구, 호출 한도를 확인합니다. |
@@ -271,13 +271,36 @@ ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니�
 | `audio_error` | 합성 실패나 한도 초과로 해당 묶음부터 음성 전송을 중단합니다. 텍스트와 최종 결과는 계속 보냅니다. |
 
 - 키가 없거나 합성이 실패하면 `audio_error` 이후 텍스트 답변만 계속합니다. 다른 모델로 전환하지 않습니다. 합성 요청당 최대 3,000자, 한 실행에 최대 32회, PCM 4 MiB까지 지원합니다.
-- 재접속 시 마지막으로 처리한 SSE `id`를 보냅니다. `AgentEvent.sequence`는 실행 추적만 세므로 음성 출력이나 승인 요청이 있으면 `id`와 달라질 수 있습니다. 재전송할 때 다시 합성하지 않습니다.
+- 재접속 시 마지막으로 처리한 SSE `id`를 보냅니다. `AgentEvent.sequence`는 실행 추적만 세므로 검색, 음성 출력이나 승인 요청이 있으면 `id`와 달라질 수 있습니다. 재전송할 때 다시 합성하지 않습니다.
 - 정상 종료 시 마지막 `result`에는 전체 답변이 들어 있습니다. 이미 재생한 문장을 다시 읽지 마세요. 실행을 취소하면 남은 합성도 중단합니다. 이미 보낸 Bedrock 및 ElevenLabs 요청에는 비용이 발생할 수 있습니다.
 - Bedrock이 `max_tokens`로 멈추면 완성된 문장까지 재생하고 `completed`로 마칩니다. 미완성 부분은 버리고 `result.message`에만 길이 제한 안내를 덧붙입니다. 완성된 문장이 없으면 `failed`로 마칩니다.
 
 ### 공용 웹 탐색
 
-- `GET /config`의 `tools`에 `web_search`가 있으면 Bedrock에서 공개 검색어를 `web_search(query)`로 조회할 수 있습니다. Exa Lite에는 검색어와 검색 옵션만 보냅니다. 도구는 최대 5건의 제목, HTTPS 주소, 발췌와 날짜를 모델에 반환합니다. 브라우저가 꺼져 있어도 동작합니다.
+- `GET /config`의 `tools`에 `web_search`가 있으면 Bedrock에서 공개 검색어를 `web_search(query)`로 조회할 수 있습니다. 모델은 주제, 지역, 시점 등 필요한 조건을 짧은 핵심어로 정리합니다. Exa Lite에는 이 검색어와 검색 옵션만 보냅니다. 텍스트 채팅에서 모델은 최대 5건의 번호, 제목, 도메인, 발췌와 날짜를 받습니다. 전체 HTTPS 주소는 서버가 보관하고 음성 검색에서는 기존처럼 모델에도 전달합니다. 브라우저가 꺼져 있어도 동작합니다.
+- 공개 검색어 검사를 통과하면 Exa에 요청하기 직전과 결과를 받은 뒤에 실행 소유자에게 `search` SSE 이벤트를 보냅니다. 검색어가 거부되거나 호출 한도를 넘긴 경우에는 보내지 않습니다. `AgentEvent`에는 검색어나 출처를 기록하지 않습니다.
+
+```text
+event: search
+data: {"run_id":"…","search":{"query":"서울 날씨","sources":[],"status":"searching","acknowledgement":"찾아볼게요"}}
+
+event: search
+data: {"run_id":"…","search":{"query":"서울 날씨","sources":[{"title":"예보","url":"https://example.org/weather"}],"status":"ready","acknowledgement":"찾아볼게요"}}
+```
+
+- 텍스트 요청에서는 첫 `search` 이벤트부터 `search.acknowledgement`에 “찾아볼게요”를 담습니다. 재접속에 대비해 이후 이벤트와 조회 응답에도 같은 문구를 유지합니다. 앱은 실행당 한 번만 표시합니다. 음성 요청에서는 `null`입니다.
+- 서버는 안내 문구를 위해 모델을 추가로 호출하거나 최종 답변을 지연하지 않습니다. iOS는 텍스트 검색 안내를 표시하고 최소 5초가 지난 뒤 최종 답변을 표시합니다.
+- `search.status`는 요청 중 `searching`, 사용 가능한 출처가 있으면 `ready`, 없으면 `empty`, 검색 요청 실패 시 `failed`입니다. `ready`일 때만 `sources`에 제목과 HTTPS 주소가 담깁니다. 발췌와 날짜, 오류 본문은 보내지 않습니다.
+- `GET /runs/{run_id}`와 SSE의 마지막 `result`에는 최신 `search` 값이 들어갑니다. 검색하지 않았거나 검색 도중 취소했다면 `null`입니다. 앱은 `ready`를 받은 뒤에도 최종 답변을 기다리고, 실행이 종료되면 검색 화면의 진행 표시를 멈춥니다.
+
+텍스트 검색이 완료되면 조회와 SSE의 마지막 `result`에서 다음 필드를 사용합니다.
+
+```json
+{"message":"오후에는 우산을 챙기세요.","sources":[{"title":"예보","url":"https://example.org/weather"}],"preview_url":"https://example.org/weather"}
+```
+
+- `search.sources`는 검색 후보 전체이고, 최상위 `sources`는 답변에 사용한 출처만 담습니다. `preview_url`은 선택한 출처 중 모니터에서 열 주소입니다. 출처가 없으면 각각 `[]`, `null`입니다. 일반 대화와 음성은 두 필드를 사용하지 않습니다.
+- 서버는 기존 마지막 모델 응답 `{"message":"…","source_ids":[2,4],"preview_id":4}`에서 1부터 시작하는 번호를 원래 검색 결과와 대조합니다. 중복과 범위 밖 번호는 제외하고 미리보기 번호가 유효하지 않으면 첫 출처를 사용합니다. 형식 오류는 모델을 다시 호출하지 않고 처리합니다.
 
 - `GET /config`의 `browser`가 설정되면 Bedrock 모드에서 `browser_use(target)`를 선택할 수 있습니다. Mock은 일정 조회 전용입니다.
 - 기존 실행 소유자만 `GET /runs/{run_id}?after=0`으로 실행 중인 화면을 확인합니다. `frame`이 마지막으로 받은 번호보다 크면 `jpeg`에 Base64 JPEG가 포함됩니다. 다음 요청은 받은 번호를 `after`에 지정합니다. `browser_progress`는 최근 진행 문구입니다.

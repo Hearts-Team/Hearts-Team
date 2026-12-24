@@ -63,6 +63,9 @@ class RunView(BaseModel):
     frame: int = 0
     jpeg: str | None = None
     browser_progress: str | None = None
+    search: web_search.SearchPreview | None = None
+    sources: list[web_search.SearchSource] | None = None
+    preview_url: str | None = None
 
 
 class RunRecord(BaseModel):
@@ -79,6 +82,7 @@ class RunRecord(BaseModel):
     trace: dict[str, Any] | None
     # 이번 말의 기억 처리 결과. None이면 아직 처리하지 않았다.
     memory_note: str | None = None
+    search: web_search.SearchPreview | None = None
 
 
 def build_model(mode: Mode):
@@ -140,6 +144,9 @@ class Run:
         self.frame = 0
         self.jpeg: str | None = None
         self.browser_progress: str | None = None
+        self.search: web_search.SearchPreview | None = None
+        self.sources: list[web_search.SearchSource] | None = None
+        self.preview_url: str | None = None
         self.changed = asyncio.Event()
         self.worker: asyncio.Task | None = None
 
@@ -150,6 +157,7 @@ class Run:
         run.restored = True
         run.events = record.events
         run.lookups = record.lookups
+        run.search = record.search
         run.approval = record.approval
         run.memory_note = record.memory_note
         if record.trace is not None:
@@ -162,6 +170,12 @@ class Run:
 
     def _launch(self) -> None:
         self.worker = asyncio.create_task(self._execute())
+
+    def _search_progress(self, preview: web_search.SearchPreview) -> None:
+        if self.voice_character is None:
+            preview = preview.model_copy(update={"acknowledgement": "찾아볼게요"})
+        self.search = preview
+        self._output("search", search=preview.model_dump())
 
     def _browser_progress(self, progress, jpeg, url):
         self.browser_progress = progress
@@ -184,6 +198,9 @@ class Run:
             frame=self.frame,
             jpeg=self.jpeg if after is not None and after < self.frame else None,
             browser_progress=self.browser_progress,
+            search=self.search,
+            sources=self.sources,
+            preview_url=self.preview_url,
             status=self.result.status if self.result else status,
             message=self.result.message if self.result else None,
             lookups=self.lookups if self.result else [],
@@ -196,7 +213,7 @@ class Run:
         self.changed.set()
 
     def _output(self, name: str, **fields) -> None:
-        # 답변과 음성은 실행 추적(AgentEvent)에 넣지 않는다.
+        # 검색 미리보기, 답변과 음성은 실행 추적(AgentEvent)에 넣지 않는다.
         data = json.dumps({"run_id": str(self.id), **fields}, ensure_ascii=False)
         self.events.append(f"event: {name}\ndata: {data}")
         self.changed.set()
@@ -216,6 +233,7 @@ class Run:
             waiting=self.waiting,
             events=self.events[: next(voice, None)],
             lookups=self.lookups,
+            search=self.search,
             trace=self.trace.snapshot() if self.trace else None,
             memory_note=self.memory_note,
         )
@@ -233,7 +251,14 @@ class Run:
 
     async def _complete(self, result: TaskResult) -> None:
         self.waiting = False
+        if self.search and self.voice_character is None and result.status == TaskStatus.COMPLETED:
+            message, self.sources, self.preview_url = web_search.resolve_answer(
+                result.message, self.search
+            )
+            result = result.model_copy(update={"message": message})
         self.result = result
+        if self.search and self.search.status == "searching":
+            self.search = None  # 검색 도중 취소되면 마지막 조회에서 진행 중으로 보이지 않게 한다.
         self.changed.set()
         try:
             await self.storage.saver.adelete_thread(str(self.id))
@@ -251,7 +276,16 @@ class Run:
         search = self.mode == "bedrock" and self.task.scope.account_id is None and exa.enabled()
         if search:
             rules.append(web_search.RULES)
-            tools.append(ToolSpec(tool=web_search.search_tool(), needs_approval=False))
+            text_search = self.voice_character is None
+            if text_search:
+                rules.append(web_search.TEXT_ANSWER_RULES)
+            else:
+                rules.append(
+                    "관련 있는 근거와 출처 URL만 간결하게 답하세요. "
+                    "개수를 지정하지 않은 업체 추천은 최대 3곳까지 이름, 이유 한 줄, 출처 링크만 적으세요."
+                )
+            tool = web_search.search_tool(self._search_progress, numbered=text_search)
+            tools.append(ToolSpec(tool=tool, needs_approval=False))
         if self.mode == "bedrock" and transport.enabled():
             rules.append(web_search.BROWSER_RULES if search else WEB_RULES)
             tools.append(
