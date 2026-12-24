@@ -1,13 +1,19 @@
 """Gmail 서비스 연동."""
 
+import json
+import sys
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
-from typing import Protocol
+from pathlib import Path
+from typing import Protocol, TextIO
+from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 from pydantic import JsonValue
 
-from ..collect import Change
+from app.contracts import Scope
+
+from ..collect import Change, collect
 
 API = "https://gmail.googleapis.com/gmail/v1/users/me"
 
@@ -150,31 +156,36 @@ class GmailApi:
         }
 
 
-if __name__ == "__main__":
-    # 개발자 컴퓨터에서 테스트 계정으로 실제 수집을 확인한다. 서버에서는 쓰지 않는다.
-    #   uv run --locked python -m app.integration.connectors.gmail
-    import json
-    import sys
-    from pathlib import Path
-    from uuid import NAMESPACE_URL, uuid5
+def run_local(mailbox: Mailbox, cursor_file: Path, out: TextIO = sys.stdout) -> None:
+    """개발자 컴퓨터에서 테스트 계정으로 실제 수집을 확인한다. 서버에서는 쓰지 않는다.
 
-    from app.contracts import Scope
-
-    from ..collect import collect
-    from ..oauth import SECRETS, GoogleToken, OAuthError
-
-    cursor_file = SECRETS / "gmail_cursor.txt"
+    새 Event를 모두 출력한 뒤에 수집 위치를 저장한다. 출력하다 실패하면 위치를 그대로 두어
+    다음 실행에서 같은 메일을 다시 본다.
+    """
     scope = Scope(
         user_id=uuid5(NAMESPACE_URL, "hearts:dev:user"),
         assistant_id=uuid5(NAMESPACE_URL, "hearts:dev:assistant"),
     )
     cursor = cursor_file.read_text().strip() if cursor_file.exists() else None
     try:
-        events, cursor = collect(GmailChanges(GmailApi(GoogleToken.load())), scope, cursor)
+        events, next_cursor = collect(GmailChanges(mailbox), scope, cursor)
+    except HistoryExpired:
+        raise HistoryExpired(
+            f"수집 위치가 너무 오래되어 Gmail이 이력을 지웠습니다. {cursor_file}을 지우고 다시"
+            " 실행하면 지금부터 수집합니다. 그 사이에 온 메일은 수집되지 않습니다."
+        ) from None
+    for event in events:
+        print(json.dumps(event.model_dump(mode="json"), ensure_ascii=False, indent=2), file=out)
+    if not events:
+        print(f"새 메일 없음. 수집 위치 {next_cursor}를 저장합니다.", file=out)
+    cursor_file.write_text(next_cursor)
+
+
+if __name__ == "__main__":
+    #   uv run --locked python -m app.integration.connectors.gmail
+    from ..oauth import SECRETS, GoogleToken, OAuthError
+
+    try:
+        run_local(GmailApi(GoogleToken.load()), SECRETS / "gmail_cursor.txt")
     except (OAuthError, GmailError) as error:
         sys.exit(str(error))
-    Path(cursor_file).write_text(cursor)
-    if not events and len(sys.argv) == 1:
-        print(f"새 메일 없음. 수집 위치 {cursor}를 저장했습니다.")
-    for event in events:
-        print(json.dumps(event.model_dump(mode="json"), ensure_ascii=False, indent=2))

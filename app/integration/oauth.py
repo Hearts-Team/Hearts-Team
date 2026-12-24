@@ -30,6 +30,8 @@ CLIENT_FILE = SECRETS / "google_oauth_client.json"
 TOKEN_FILE = SECRETS / "gmail_token.json"
 
 LOGIN_TIMEOUT = 300
+# 연결만 열고 요청을 보내지 않는 경우에도 기다림이 끝나게 한다.
+REQUEST_TIMEOUT = 5
 # 만료 직전에 쓰다가 거절당하지 않도록 조금 일찍 갱신한다.
 EXPIRY_MARGIN = 60
 
@@ -85,19 +87,21 @@ def _wait_for_code(server: HTTPServer, state: str, timeout: float) -> str:
     result: dict[str, str] = {}
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = REQUEST_TIMEOUT
+
         def do_GET(self):
             query = parse_qs(urlparse(self.path).query)
+            if "code" not in query and "error" not in query:
+                # 파비콘 요청 같은 다른 요청은 로그인 결과로 보지 않는다.
+                self.send_response(404)
+                self.end_headers()
+                return
             if query.get("state", [""])[0] != state:
                 result["error"] = "state"
             elif "error" in query:
                 result["error"] = query["error"][0]
-            elif "code" in query:
-                result["code"] = query["code"][0]
             else:
-                # 파비콘 요청 같은 다른 요청은 무시한다.
-                self.send_response(404)
-                self.end_headers()
-                return
+                result["code"] = query["code"][0]
             message = "로그인이 끝났습니다. 이 창을 닫아도 됩니다."
             if "error" in result:
                 message = "로그인하지 못했습니다. 터미널을 확인하세요."

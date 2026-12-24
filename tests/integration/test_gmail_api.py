@@ -1,6 +1,10 @@
 """실제 Gmail API 어댑터. 네트워크 대신 가짜 응답으로 확인한다. 실제 메일과 토큰은 쓰지 않는다."""
 
+import io
 import json
+import socket
+import threading
+import time
 from uuid import uuid4
 
 import httpx
@@ -189,3 +193,83 @@ def test_desktop_client_file_is_required(tmp_path):
     web.write_text(json.dumps({"web": {}}))
     with pytest.raises(OAuthError):
         Client.load(web)
+
+
+def test_run_local_keeps_cursor_when_printing_fails(tmp_path):
+    """출력에 실패하면 위치를 옮기지 않아 다음 실행에서 같은 메일을 다시 본다."""
+    from app.integration.connectors.gmail import run_local
+    from mocks.integration import FakeMailbox
+
+    box = FakeMailbox()
+    cursor_file = tmp_path / "cursor.txt"
+    run_local(box, cursor_file, io.StringIO())
+    before = cursor_file.read_text()
+    box.deliver("m1", "제목 🎉", "a@example.com", int(RECEIVED))
+
+    class Cp949(io.StringIO):
+        def write(self, text):
+            text.encode("cp949")
+            return super().write(text)
+
+    with pytest.raises(UnicodeEncodeError):
+        run_local(box, cursor_file, Cp949())
+    assert cursor_file.read_text() == before
+
+
+def test_run_local_explains_expired_cursor(tmp_path):
+    from app.integration.connectors.gmail import run_local
+
+    cursor_file = tmp_path / "cursor.txt"
+    cursor_file.write_text("1")
+    with pytest.raises(HistoryExpired) as error:
+        run_local(api(FakeGmail(status={"history": 404})), cursor_file, io.StringIO())
+    assert str(cursor_file) in str(error.value)
+    assert cursor_file.read_text() == "1"
+
+
+def callback_server():
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    server = HTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    return server, f"http://127.0.0.1:{server.server_port}"
+
+
+def wait_in_background(server, timeout):
+    from app.integration.oauth import _wait_for_code
+
+    result = {}
+
+    def run():
+        try:
+            result["code"] = _wait_for_code(server, "s1", timeout)
+        except OAuthError as error:
+            result["error"] = str(error)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread, result
+
+
+def test_login_ignores_favicon_before_callback():
+    server, url = callback_server()
+    thread, result = wait_in_background(server, 10)
+    with httpx.Client() as http:
+        assert http.get(f"{url}/favicon.ico").status_code == 404
+        http.get(f"{url}/?state=s1&code=c1")
+    thread.join(10)
+    server.server_close()
+    assert result == {"code": "c1"}
+
+
+def test_login_is_not_stuck_by_idle_connection(monkeypatch):
+    monkeypatch.setattr("app.integration.oauth.REQUEST_TIMEOUT", 0.3)
+    server, url = callback_server()
+    thread, result = wait_in_background(server, 1)
+    idle = socket.create_connection(server.server_address)
+    started = time.monotonic()
+    thread.join(5)
+    idle.close()
+    server.server_close()
+    assert not thread.is_alive()
+    assert time.monotonic() - started < 5
+    assert "시간이 지났습니다" in result["error"]
