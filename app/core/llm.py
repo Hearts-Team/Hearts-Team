@@ -2,14 +2,44 @@
 
 from botocore.config import Config
 from langchain_aws import ChatBedrockConverse
+from langchain_core.messages import ToolMessage
 
-from .config import BedrockConfig
+from .bedrock_limiter import shared_limiter
+from .config import SEARCH_ANSWER_MAX_TOKENS, BedrockConfig
+from .usage import track_request
+
+
+class _LimitedBedrock(ChatBedrockConverse):
+    """도구 바인딩 후에도 채팅, 음성, 브라우저의 각 추론 시도에 같은 제한을 적용한다."""
+
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+        # 검색 직후에만 긴 출처 링크를 포함할 여유를 둔다. 다른 단계의 기본값은 유지한다.
+        for message in reversed(messages):
+            if not isinstance(message, ToolMessage):
+                break
+            if message.name == "web_search":
+                kwargs.setdefault("max_tokens", SEARCH_ANSWER_MAX_TOKENS)
+                break
+        async with shared_limiter().request(self.model_id) as wait:
+            with track_request(self.region_name, self.model_id) as usage:
+                result = await wait(super()._agenerate(messages, stop, run_manager, **kwargs))
+                if result.generations:
+                    usage.observe(result.generations[0].message)
+                return result
+
+    async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+        async with shared_limiter().request(self.model_id) as wait:
+            with track_request(self.region_name, self.model_id) as usage:
+                chunks = super()._astream(messages, stop, run_manager, **kwargs)
+                while (chunk := await wait(anext(chunks, None))) is not None:
+                    usage.observe(chunk.message)
+                    yield chunk
 
 
 def create_bedrock_model(*, browser: bool = False) -> ChatBedrockConverse:
     """로컬에서는 AWS_PROFILE을, 배포 환경에서는 실행 역할을 사용할 수 있다."""
     settings = BedrockConfig.from_env(browser=browser)
-    model = ChatBedrockConverse(
+    model = _LimitedBedrock(
         model_id=settings.model_id,
         region_name=settings.region,
         max_tokens=settings.max_tokens,

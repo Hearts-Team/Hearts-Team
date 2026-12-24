@@ -23,6 +23,28 @@ class AgentEventType(StrEnum):
     TOOL_CANCELLED = "tool_cancelled"
 
 
+class ModelUsage(Contract, frozen=True):
+    model_id: NonBlank
+    region: NonBlank
+    requests: NonNegativeInt
+    input_tokens: NonNegativeInt | None
+    output_tokens: NonNegativeInt | None
+    estimated_cost_usd: NonNegativeFloat | None
+
+
+class BedrockUsage(Contract, frozen=True):
+    """agent_calls와 browser_calls는 최초 요청이며 retries는 두 경로의 추가 요청이다."""
+
+    agent_calls: NonNegativeInt
+    browser_calls: NonNegativeInt
+    retries: NonNegativeInt
+    total_requests: NonNegativeInt
+    input_tokens: NonNegativeInt | None
+    output_tokens: NonNegativeInt | None
+    estimated_cost_usd: NonNegativeFloat | None
+    models: tuple[ModelUsage, ...]
+
+
 class AgentEvent(Contract, frozen=True):
     task_id: UUID
     run_id: UUID
@@ -40,4 +62,5 @@ class AgentEvent(Contract, frozen=True):
     # 업무 종료 시점의 요약
     model_calls: NonNegativeInt | None = None
     tool_calls: NonNegativeInt | None = None
+    bedrock: BedrockUsage | None = None
     failure: NonBlank | None = None

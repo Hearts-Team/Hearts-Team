@@ -13,6 +13,7 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
 from app.contracts import AgentEvent, AgentEventType, Task
+from app.core.usage import UsageTracker, model_step
 
 logger = logging.getLogger(__name__)
 EventHandler = Callable[[AgentEvent], None]
@@ -55,6 +56,8 @@ class RunTrace:
         self.input_tokens = 0
         self.output_tokens = 0
         self.measured_calls = 0
+        # 이전 버전이 저장한 승인 대기 실행은 앞선 Bedrock 요청 수를 복구할 수 없다.
+        self.usage = UsageTracker() if saved is None else None
         self.throttle_wait = 0.0
         self.started_at = datetime.now(UTC)
         self.started = monotonic()
@@ -63,13 +66,16 @@ class RunTrace:
         else:
             for name in COUNTERS:
                 setattr(self, name, saved[name])
+            if saved.get("bedrock") is not None:
+                self.usage = UsageTracker(saved["bedrock"])
             now = self.started_at
             self.started_at = datetime.fromisoformat(saved["started_at"])
             self.started -= (now - self.started_at).total_seconds()
 
     def snapshot(self) -> dict[str, Any]:
         return {name: getattr(self, name) for name in COUNTERS} | {
-            "started_at": self.started_at.isoformat()
+            "started_at": self.started_at.isoformat(),
+            "bedrock": self.usage.snapshot() if self.usage else None,
         }
 
     def emit(self, event_type: AgentEventType, *, started: float | None = None, **fields) -> None:
@@ -112,19 +118,22 @@ class RunTrace:
             tool_calls=self.tool_calls,
             input_tokens=self.input_tokens if complete else None,
             output_tokens=self.output_tokens if complete else None,
+            bedrock=self.usage.summary() if self.usage else None,
             failure=failure,
         )
 
     async def invoke_model(self, call: Awaitable[BaseMessage]) -> BaseMessage:
         if self.on_event is None:
-            return await call
+            with model_step():
+                return await call
 
         self.model_calls += 1
         index = self.model_calls
         started = monotonic()
         self.emit(AgentEventType.MODEL_STARTED, call_index=index)
         try:
-            reply = await call
+            with model_step():
+                reply = await call
         except asyncio.CancelledError:
             self.emit(AgentEventType.MODEL_CANCELLED, started=started, call_index=index)
             raise

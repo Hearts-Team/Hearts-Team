@@ -46,6 +46,7 @@ from app.contracts import (
     ToolResult,
 )
 from app.contracts.interfaces import ToolSpec
+from app.core.bedrock_limiter import BedrockQueueTimeout, is_throttled
 from app.core.config import (
     APPROVAL_TTL,
     MAX_MODEL_CALLS,
@@ -53,13 +54,17 @@ from app.core.config import (
     MAX_TOOL_CALLS,
     VOICE_ANSWER_MAX_TOKENS,
 )
-from app.core.throttling import throttled
+from app.core.usage import active_usage
 
 from .state import AgentState
 from .trace import EventHandler, RunTrace, trace_tool
 
 logger = logging.getLogger(__name__)
 BUSY_MESSAGE = "모델 요청이 많아 답변을 마치지 못했어요. 잠시 후 다시 시도해 주세요."
+
+
+def _busy(exc: Exception) -> bool:
+    return isinstance(exc, BedrockQueueTimeout) or is_throttled(exc)
 
 
 SYSTEM_PROMPT = (
@@ -288,6 +293,7 @@ class AgentRuntime:
         }
 
         trace = trace or RunTrace(task, on_event, run_id=run_id)
+        token = active_usage.set(trace.usage)
         try:
             final_state = initial_state
             if self.specs or answer_stream is None:
@@ -322,9 +328,7 @@ class AgentRuntime:
                                 failure = "길이 제한으로 첫 문장을 완성하지 못했어요."
                     except Exception as exc:
                         logger.warning("최종 답변 생성 실패 (%s)", type(exc).__name__)
-                        failure = (
-                            BUSY_MESSAGE if throttled(exc) else "최종 답변 생성이 중단되었습니다."
-                        )
+                        failure = BUSY_MESSAGE if _busy(exc) else "최종 답변 생성이 중단되었습니다."
                     if not failure:
                         # 마지막 문장의 출력까지 끝나야 실행을 완료한다.
                         await answer_stream.finish()
@@ -339,6 +343,8 @@ class AgentRuntime:
         except Exception:
             trace.finish(failure="업무 실행 중 내부 오류가 발생했습니다.")
             raise
+        finally:
+            active_usage.reset(token)
 
         trace.finish(failure=failure)
         return result
@@ -388,7 +394,7 @@ class AgentRuntime:
                         emit(chunk.text)
                 break
             except ClientError as exc:
-                if chunks or not throttled(exc) or attempt == len(self.throttle_delays):
+                if chunks or not is_throttled(exc) or attempt == len(self.throttle_delays):
                     raise
                 remaining = MAX_THROTTLE_WAIT - trace.throttle_wait
                 if remaining <= 0:
@@ -416,7 +422,7 @@ class AgentRuntime:
         except Exception as exc:
             # 외부 모델 오류의 본문에 입력이나 인증 정보가 포함될 수 있다.
             logger.warning("모델 호출 실패 (%s)", type(exc).__name__)
-            return {"failure": BUSY_MESSAGE if throttled(exc) else "모델 호출에 실패했습니다."}
+            return {"failure": BUSY_MESSAGE if _busy(exc) else "모델 호출에 실패했습니다."}
 
         if not isinstance(reply, AIMessage) or reply.invalid_tool_calls:
             return {"failure": "모델의 도구 호출 형식이 올바르지 않습니다."}

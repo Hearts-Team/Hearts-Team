@@ -23,6 +23,8 @@ from app.contracts import (
 from app.contracts.interfaces import ToolSpec
 from app.core.config import BEDROCK_THROTTLE_DELAYS, MEMORY_ANSWER_MAX_TOKENS, BedrockConfigError
 from app.core.throttling import throttled
+from app.integration.connectors import exa
+from app.interaction import web_search
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_RULES, browser_tool, build_browser_model
 from app.interaction.phone import PHONE_RULES, PhoneService, phone_tool
@@ -246,8 +248,12 @@ class Run:
         if self.mode == "bedrock" and self.phone:
             rules.append(PHONE_RULES)
             tools.append(phone_tool(self.phone))
+        search = self.mode == "bedrock" and self.task.scope.account_id is None and exa.enabled()
+        if search:
+            rules.append(web_search.RULES)
+            tools.append(ToolSpec(tool=web_search.search_tool(), needs_approval=False))
         if self.mode == "bedrock" and transport.enabled():
-            rules.append(WEB_RULES)
+            rules.append(web_search.BROWSER_RULES if search else WEB_RULES)
             browser = browser_tool(
                 build_browser_model, self.task, self._browser_progress, transport.SOCKET_DIR
             )
