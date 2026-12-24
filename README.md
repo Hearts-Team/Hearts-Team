@@ -37,6 +37,7 @@ docker compose up --build api
 - [새 도구 만들기 · 공통 Tool 실행 프레임워크](docs/tool-framework.md)
 - [공공 API 134개 · 도구 검색과 Titan 임베딩](docs/public-api-catalog.md)
 - [공통 데이터와 인터페이스 설계 범위](docs/interfaces.md)
+- Memory & Consistency: [요구사항](docs/memory-requirements.md) · [실험 설계안](docs/memory-experiments.md) · [마일스톤과 이슈 초안](docs/memory-milestones.md) · [실험과 이슈 작성 사례](docs/goal-issue-research.md)
 - [저장하고 외부로 보내는 개인정보](docs/privacy.md)
 - [Python 개발 환경, 테스트, 브랜치 사용법](docs/development.md)
 
