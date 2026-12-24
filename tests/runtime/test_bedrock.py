@@ -89,7 +89,6 @@ async def occupy_slots(limiter, count):
 def test_chat_browser_and_open_stream_share_eight_slots_even_after_cancellation(aws_client):
     async def scenario():
         limiter = shared_limiter()
-        limiter.interval = 0
         limiter.timeout = 0.05
         loop = asyncio.get_running_loop()
         started = asyncio.Event()
@@ -118,7 +117,7 @@ def test_chat_browser_and_open_stream_share_eight_slots_even_after_cancellation(
             browser.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await browser
-            # 열린 스트림과 취소 후에도 실행 중인 SDK 호출까지 합쳐 8자리를 채운다.
+            # 기본 설정에서 같은 모델 요청 6건이 시작 간격 없이 남은 자리를 채운다.
             async with occupy_slots(limiter, 6):
                 with pytest.raises(BedrockQueueTimeout):
                     await create_bedrock_model().ainvoke("chat")
