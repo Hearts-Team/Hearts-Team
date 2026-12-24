@@ -24,6 +24,7 @@ from app.contracts import (
 from app.contracts.interfaces import ToolSpec
 from app.core.config import BEDROCK_THROTTLE_DELAYS, MEMORY_ANSWER_MAX_TOKENS, BedrockConfigError
 from app.core.throttling import throttled
+from app.integration import public_tools
 from app.integration.connectors import search as search_provider
 from app.interaction import web_search
 from app.interaction.computer_use import transport
@@ -374,6 +375,11 @@ class Run:
             # SDK 인증 확인 중에도 다른 요청과 취소를 처리할 수 있게 한다.
             model = await asyncio.to_thread(build_model, self.mode)
             tools, rules = self._tools()
+            if self.mode == "bedrock" and self.task.scope.account_id is None:
+                public = await public_tools.select(self.task.goal)
+                if public:
+                    tools.extend(public)
+                    rules.append(public_tools.RULES)
             context = None
             # 승인을 받은 뒤에는 고른 기억이 저장된 대화에 이미 들어 있다.
             if self.mode == "bedrock" and conversation.enabled() and self.approval is None:
