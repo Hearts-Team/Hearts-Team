@@ -55,6 +55,8 @@ assert Task.model_validate_json(task.model_dump_json()) == task
 - 하나의 task_id 아래 여러 행동이 있을 수 있습니다. 같은 변경을 재확인할 때 operation_id를 유지하고, 대상이나 변경값이 달라지면 새 ID를 씁니다.
 - 기억마다 text와 source를 전달합니다. expires_at은 선택입니다. about_user는 사용자 본인에 관한 내용으로 확인된 기억에만 `true`이며 기본값은 `false`입니다. `false`인 기억을 사용자의 취향으로 단정하지 않습니다. 이벤트 발생 시각과 만료 시각은 모두 시간대를 포함합니다.
 - integration은 [수집기](../app/integration/collect.py)로 새로 생긴 변화만 Event로 만듭니다. 같은 계정, 출처, 변화에는 항상 같은 event_id를 쓰므로 받는 쪽은 event_id로 중복을 거릅니다. 같은 대상(resource_id)의 다른 변화는 event_id가 다릅니다.
+- Event.event_type은 `대상_과거형동사` 형식의 snake_case로 씁니다. 지금은 Gmail의 `message_received` 하나이며, 다른 출처는 수집기를 만들 때 같은 형식으로 정하고 이 문서에 추가합니다.
+- Event.payload에는 받는 쪽이 판단에 필요한 최소 항목만 넣고 본문은 넣지 않습니다. 본문이 필요하면 resource_id로 원본을 다시 읽습니다. Gmail `message_received`의 payload는 `subject`(제목)와 `from`(보낸 사람)입니다.
 - Approval은 생성 시 Action의 중첩 인자까지 복사하며 기본 상태는 `pending`입니다. 실행 전에 서버에서 원래 승인한 값과 현재 권한, 만료, 일회성 소비 여부를 확인해야 합니다.
 - ToolResult.outcome은 `succeeded`, `failed`, `unknown`입니다. 응답이 유실되면 `unknown`으로 기록하고 업무 상태를 `verification_pending`으로 표현합니다. integration이 원본을 재조회해 결과를 검증하고 runtime이 재실행 여부를 결정합니다.
 - Verification.verdict는 `applied`, `not_applied`, `unknown`입니다. 원본이 승인한 값과 같으면 `applied`, 다르지만 revision이 Action.expected_revision 그대로면 `not_applied`, 승인 뒤 다른 변경이 있었거나 원본을 읽지 못하면 `unknown`입니다. `unknown`에서 다시 실행하면 같은 변경이 두 번 적용될 수 있습니다.
