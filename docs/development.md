@@ -81,6 +81,20 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 2. [Nginx 예시](../deploy/playground.nginx.conf.example)대로 세 `runs` 경로에 `decision`을 추가하고 재로드합니다. 추가하지 않으면 승인 요청이 404로 실패합니다.
 3. 위 절차로 역할과 스키마를 만들고 `.env`를 설정한 뒤 배포합니다.
 
+## 실제 Gmail 수집 확인 (로컬)
+
+개발자 컴퓨터에서 테스트 전용 Gmail 계정으로 새 메일이 Event가 되는지 확인합니다. 서버에는 아직 토큰을 저장하지 않습니다.
+
+1. Google Cloud `hearts-dev`에서 만든 데스크톱 앱 OAuth 클라이언트 JSON을 `secrets/google_oauth_client.json`에 둡니다. 동의 화면은 테스트 모드이고, 테스트 사용자로 등록한 계정만 로그인할 수 있습니다.
+2. `uv run --locked python -m app.integration.oauth login`을 실행하고 브라우저에서 테스트 계정으로 로그인합니다. 갱신 토큰은 `secrets/gmail_token.json`에 저장됩니다.
+3. `uv run --locked python -m app.integration.connectors.gmail`을 실행하면 지금 위치부터 수집을 시작합니다. 테스트 계정에 메일을 보낸 뒤 다시 실행하면 새 메일이 Event로 출력됩니다.
+
+- 권한은 `gmail.metadata`입니다. 제목과 보낸 사람 같은 머리글만 읽고 본문은 받지 않습니다.
+- 받은편지함에 새로 들어온 메일만 수집합니다. 처음 실행할 때 기존 메일은 가져오지 않습니다.
+- 테스트 모드의 토큰은 7일 뒤 만료됩니다. 만료되면 2번을 다시 실행합니다.
+- 오래 실행하지 않아 Gmail이 이력을 지우면 "수집 위치가 너무 오래되었습니다" 오류가 납니다. `secrets/gmail_cursor.txt`를 지우고 3번을 다시 실행하면 지금부터 수집하며, 그 사이에 온 메일은 수집되지 않습니다.
+- `secrets/`는 Git에 추가하지 않습니다. 출력에 실제 메일 주소가 있으므로 공유할 때 가립니다.
+
 ## 개발 서버 배포
 
 `dev`에 푸시하면 Docker 검사에서 같은 커밋의 API 이미지와 `docker-compose.yml`로
