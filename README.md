@@ -160,11 +160,11 @@ API 서버의 `.env`에서 `WEB_SEARCH_PROVIDER`로 Bedrock의 `web_search` 제�
 
 | WEB_SEARCH_PROVIDER | 서버에서 사용하는 키 | 검색 방식 |
 | --- | --- | --- |
-| 미지정 | `TAVILY_API_KEY` 우선, Exa 키만 있으면 `EXA_API_KEY` | Tavily Advanced 또는 Exa Auto |
-| `tavily` | `TAVILY_API_KEY` | Tavily Advanced |
+| 미지정 | `TAVILY_API_KEY` 우선, Exa 키만 있으면 `EXA_API_KEY` | Tavily Advanced 실패 시 Exa Auto |
+| `tavily` | `TAVILY_API_KEY` 필수, `EXA_API_KEY` 선택 | Tavily Advanced 실패 시 Exa Auto |
 | `exa` | `EXA_API_KEY` | Exa Auto |
 
-명시한 제공자의 키가 없거나 설정값이 잘못되면 `web_search`를 등록하지 않습니다. 검색 실패 시 다른 제공자로 재전송하지 않습니다. “용인 미용실 추천해줘”처럼 물으면 공개 검색어로 한 번 조회하고 최대 8건의 발췌(결과당 최대 1,200자)와 출처를 모델에 전달합니다. 최종 답변은 기존 에이전트가 작성합니다.
+명시한 제공자의 키가 없거나 설정값이 잘못되면 `web_search`를 등록하지 않습니다. Tavily 요청이 시간 초과, HTTP 오류, 응답 형식 오류로 실패하고 Exa 키가 있으면 같은 공개 검색어로 Exa에 한 번 요청합니다. 정상 응답이 0건이거나 사용자가 취소한 경우에는 재시도하지 않습니다. “용인 미용실 추천해줘”처럼 물으면 최대 8건의 발췌(결과당 최대 1,200자)와 출처를 모델에 전달합니다. 최종 답변은 기존 에이전트가 작성합니다.
 
 Bedrock 모드에서 `browser_use`가 실행 설정에 보이면 “https://playwright.dev/python/ 에서 Get started 링크를 열고 설치 방법을 알려줘”처럼 요청합니다. 일반 질문과 가상 일정 조회에는 브라우저가 필요 없습니다. Mock은 기존 일정 도구만 사용합니다.
 

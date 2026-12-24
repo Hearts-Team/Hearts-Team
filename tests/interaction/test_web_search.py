@@ -141,7 +141,7 @@ def test_no_search_answer_rules_without_a_search_request(client, send, monkeypat
     assert result["summary"]["model_calls"] == (2 if action else 1)
     assert "web_search" in model.calls[0][0]
     for messages in model.calls[1:]:
-        for marker in ("source_ids", "preview_id", "1~3문장", "마크다운", "발췌만으로"):
+        for marker in ("source_ids", "preview_id", "질문에 바로 답하는", "마크다운", "발췌만으로"):
             assert marker not in str(messages)
     send.assert_not_called()
 
@@ -269,7 +269,7 @@ def test_search_message_is_plain_text():
         ("tavily", True, True, "tavily"),
     ],
 )
-def test_server_selects_one_provider(
+def test_server_selects_primary_and_does_not_retry_empty_results(
     client, send, monkeypatch, setting, tavily_key, exa_key, expected
 ):
     monkeypatch.setenv("WEB_SEARCH_PROVIDER", setting)
@@ -333,6 +333,11 @@ def test_tavily_default_through_agent(client, send, monkeypatch):
     assert result["sources"] == [{"title": "달", "url": "https://example.org/a"}]
     assert result["preview_url"] == "https://example.org/a"
     assert result["search"]["acknowledgement"] == "찾아볼게요"
+    assert "질문에 바로 답하는" not in str(model.calls[1])
+    rules = model.calls[2][1].text
+    assert "질문에 바로 답하는 짧고 자연스러운 한 문장" in rules
+    assert "꼭 필요한 조건이나 이유가 있을 때만 한 문장을 더" in rules
+    assert "1~3문장" not in rules
     assert "fixture" not in events and "가" * 10 not in events
     assert "unused-answer" not in str(model.calls) and "fixture" not in str(model.calls)
     assert json.loads(model.calls[2][-1].text)["sources"] == [
@@ -358,6 +363,57 @@ def test_tavily_default_through_agent(client, send, monkeypatch):
         "include_answer": False,
         "include_raw_content": False,
         "language": "ko",
+    }
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx.ReadTimeout("fixture-error"),
+        TimeoutError(),
+        httpx.Response(429, text="fixture-error"),
+        httpx.Response(503, text="fixture-error"),
+        httpx.Response(200, json={"results": [{"content": "missing URL"}]}),
+    ],
+)
+def test_tavily_failure_uses_exa_within_same_search(client, send, monkeypatch, failure):
+    monkeypatch.setenv("TAVILY_API_KEY", "fixture-tavily")
+    query = "달 극지방 관측"
+    model = Script(
+        tool("web_search", query=query),
+        AIMessage(content='{"message":"얼음을 관측했어요.","source_ids":[1],"preview_id":1}'),
+    )
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    item = {
+        "url": "https://example.org/moon",
+        "title": "달 관측",
+        "highlights": ["극지방에서", "얼음을 관측했다."],
+        "publishedDate": "2026-01-02T00:00:00Z",
+    }
+    send.side_effect = [failure, httpx.Response(200, json={"results": [item]})]
+    run = client.post("/runs", json={"message": "달 극지방 관측 결과 찾아줘"}).json()
+    path = "/runs/" + run["run_id"]
+    events = client.get(path + "/events").text
+    result = client.get(path).json()
+    primary, backup = [call.args[0] for call in send.await_args_list]
+    assert primary.url.host == "api.tavily.com" and backup.url.host == "api.exa.ai"
+    assert json.loads(primary.content)["query"] == json.loads(backup.content)["query"] == query
+    assert "authorization" not in backup.headers and backup.headers["x-api-key"] == "fixture-only"
+    assert events.count("event: search") == 2 and result["search"]["status"] == "ready"
+    assert "fixture" not in events and "fixture" not in str(model.calls)
+    assert result["summary"]["model_calls"] == 2
+    assert result["preview_url"] == item["url"]
+    assert model.calls[2][1].text.count(web_search.TEXT_ANSWER_RULES) == 1
+    assert json.loads(model.calls[2][-1].text) == {
+        "sources": [
+            {
+                "title": "달 관측",
+                "excerpt": "극지방에서 얼음을 관측했다.",
+                "date": "2026-01-02",
+                "id": 1,
+                "domain": "example.org",
+            }
+        ]
     }
 
 
@@ -389,10 +445,19 @@ def test_guard_and_parallel_limit(send):
 
 
 @pytest.mark.parametrize("status", [200, 401, 429, 500, None])
-@pytest.mark.parametrize("provider", ["tavily", "exa"])
-def test_failure_has_no_raw_body_or_key(send, status, provider, monkeypatch):
+@pytest.mark.parametrize(
+    "provider,exa_key,hosts",
+    [
+        ("tavily", False, ["api.tavily.com"]),
+        ("exa", True, ["api.exa.ai"]),
+        ("tavily", True, ["api.tavily.com", "api.exa.ai"]),
+    ],
+)
+def test_failure_has_no_raw_body_or_key(send, status, provider, exa_key, hosts, monkeypatch):
     monkeypatch.setenv("TAVILY_API_KEY", "fixture-only")
     monkeypatch.setenv("WEB_SEARCH_PROVIDER", provider)
+    if not exa_key:
+        monkeypatch.delenv("EXA_API_KEY")
     if status:
         send.return_value = httpx.Response(status, text="fixture-only")
     else:
@@ -400,7 +465,7 @@ def test_failure_has_no_raw_body_or_key(send, status, provider, monkeypatch):
     updates = []
     call = {"type": "tool_call", "name": "web_search", "args": {"query": "서울 날씨"}, "id": "s"}
     result = asyncio.run(search_tool(updates.append).ainvoke(call))
-    send.assert_awaited_once()
+    assert [attempt.args[0].url.host for attempt in send.await_args_list] == hosts
     assert result.status == "success" and result.artifact == "failed"
     assert "실패" in result.text and "fixture-only" not in str(result)
     assert [u.status for u in updates] == ["searching", "failed"]
@@ -408,6 +473,7 @@ def test_failure_has_no_raw_body_or_key(send, status, provider, monkeypatch):
 
 
 def test_search_polling_before_results_and_cancel(client, send, monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "fixture-tavily")
     started = Event()
 
     async def pause(request):
@@ -430,12 +496,14 @@ def test_search_polling_before_results_and_cancel(client, send, monkeypatch):
     assert stopped["status"] == "cancelled" and stopped["search"] is None
     events = client.get(path + "/events").text
     assert events.count("event: search") == 1 and "tool_cancelled" in events
+    send.assert_awaited_once()
 
 
 def test_voice_search_has_no_text_acknowledgement(client, send, monkeypatch):
     class VoiceScript(Script):
         async def astream(self, messages, *, max_tokens):
             assert "출처 URL만" in messages[1].text
+            assert "질문에 바로 답하는" not in messages[1].text
             assert "source_ids" not in str(messages)
             yield AIMessageChunk(content="검색을 마쳤어요.")
 
