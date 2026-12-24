@@ -14,7 +14,7 @@ from uuid import UUID
 from langchain_core.language_models import BaseChatModel
 from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
-from .detection import USER_TIMEZONE, Sleep, UnknownReason, ask
+from .detection import USER_TIMEZONE, Sleep, UnknownReason, ask, plausible
 
 # 사건 하나에서 보여 줄 소식의 수. 처음 하나와 가장 최근 것들을 남긴다.
 MAX_ENTRIES = 5
@@ -33,6 +33,7 @@ class Entry:
     same_resource: bool = False
     starts: datetime | None = None
     place: str | None = None
+    deadline: datetime | None = None
     awaiting: str | None = None
     wait_until: datetime | None = None
 
@@ -61,7 +62,13 @@ class Match(BaseModel):
     )
     arrived: bool = Field(
         default=False,
-        description="same일 때, 그 사건에서 기다리던 것이 이 소식으로 왔는가",
+        description="same일 때, 그 사건에서 기다리던 것이 이 소식으로 왔는가. 새 소식이 사건의 다른 "
+        "소식보다 먼저 일어났으면, 새 소식이 기다리는 것이 그 뒤에 이미 왔는가",
+    )
+    done: bool = Field(
+        default=False,
+        description="same일 때, 사용자가 기한까지 해야 했던 일을 마쳤다고 이 소식이 말하는가. 새 "
+        "소식이 먼저 일어났으면, 새 소식이 부탁한 일을 그 뒤에 이미 마쳤는가",
     )
     # "집합을 6시 반으로 당깁니다"처럼 날짜가 빠진 소식은 앞의 소식을 함께 보아야 정확한 시각이 된다.
     starts: AwareDatetime | None = Field(
@@ -79,6 +86,7 @@ class Match(BaseModel):
     def _case_is_given(self):
         if self.verdict != "new" and self.case is None:
             raise ValueError("same이나 maybe에는 사건 번호가 필요하다")
+        self.starts = plausible(self.starts)
         return self
 
 
@@ -106,6 +114,8 @@ def _line(entry: Entry) -> str:
     if entry.starts:
         place = f", {_one_line(entry.place)}" if entry.place else ""
         line += f" (일정: {_time(entry.starts)}{place})"
+    if entry.deadline:
+        line += f" (기한: {_time(entry.deadline)})"
     if entry.awaiting:
         until = f", {_time(entry.wait_until)}까지" if entry.wait_until else ""
         line += f" (기다리는 것: {_one_line(entry.awaiting)}{until})"

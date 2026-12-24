@@ -7,6 +7,7 @@ import re
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from zoneinfo import ZoneInfo
 
@@ -199,6 +200,11 @@ OUTAGE_CODES = {"ThrottlingException", "ServiceUnavailableException", "ModelNotR
 UNCLEAR_CODES = {"InternalServerException", "ModelTimeoutException", "ModelErrorException"}
 
 
+def plausible(at: datetime | None) -> datetime | None:
+    """달력에 있을 법한 시각만 남긴다. 0001년 같은 값은 시간대를 바꾸다 오류가 나 뒤의 소식까지 막는다."""
+    return at if at and 2000 <= at.year <= 2100 else None
+
+
 class Meaning(BaseModel):
     """소식을 읽고 판단한 결과."""
 
@@ -254,6 +260,8 @@ class Meaning(BaseModel):
     @model_validator(mode="after")
     def _drop_impossible_values(self):
         # 말이 되지 않는 값으로 계산하지 않는다. 판단까지 버릴 문제는 아니므로 그 값만 비운다.
+        for name in ("deadline", "starts", "ends", "awaited_by"):
+            setattr(self, name, plausible(getattr(self, name)))
         if self.ends and (self.starts is None or self.ends <= self.starts):
             self.ends = None
         if not self.awaiting:

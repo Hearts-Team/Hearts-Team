@@ -6,9 +6,10 @@
 """
 
 import asyncio
+import hashlib
 import logging
 from collections.abc import Callable, Collection, Iterator, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from itertools import combinations
@@ -24,7 +25,6 @@ from app.core.usage import UsageTracker
 
 from .detection import (
     RETRYABLE,
-    USER_TIMEZONE,
     ModelUnavailable,
     Mute,
     Sleep,
@@ -32,11 +32,21 @@ from .detection import (
     ask,
     track_usage,
 )
-from .inbox import GROUPED, MAX_ATTEMPTS, Case, Inbox, Outcome, Record, notices, signals
+from .inbox import (
+    GROUPED,
+    MAX_ATTEMPTS,
+    STALE_AFTER,
+    Case,
+    Inbox,
+    Record,
+    notices,
+    signals,
+)
+from .state import local, read_case
 
 logger = logging.getLogger(__name__)
 
-# 아래 네 값은 모두 임시값이다.
+# 아래 세 값은 모두 임시값이다.
 # 끝나는 시각을 모르는 일정은 이만큼까지 이어질 수 있다고 보고 후보로 넣는다. 등산과 진료의 길이가
 # 다르다는 것은 값만으로 알 수 없으므로, 실제로 겹치는지는 LLM이 일의 뜻을 보고 정한다.
 POSSIBLE_LENGTH = timedelta(hours=3)
@@ -44,8 +54,6 @@ POSSIBLE_LENGTH = timedelta(hours=3)
 TRAVEL_TIME = timedelta(hours=1)
 # 기한이 이만큼 남았을 때 다시 알아차린다.
 DEADLINE_LEAD = timedelta(hours=24)
-# 프로그램이 오래 꺼져 있었을 때 이보다 전에 지난 일은 새로 꺼내지 않는다.
-STALE_AFTER = timedelta(days=7)
 
 
 class Kind(StrEnum):
@@ -69,10 +77,18 @@ class Problem:
     # 서비스에서 또 와도 새 문제가 되지 않는다.
     key: str
     kind: Kind
+    cases: tuple[UUID, ...]
     record: Record
     other: Record | None
     detail: str
     at: datetime | None = None
+    sure: bool = True
+
+    @property
+    def basis(self) -> str:
+        """판단에 쓴 값의 지문. 장소 같은 개인정보가 남지 않게 되돌릴 수 없는 값으로 바꾼다."""
+        used = [(r.event_id, r.starts, r.ends, r.place) for r in (self.record, self.other) if r]
+        return hashlib.sha256(repr(used).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -87,54 +103,8 @@ class Signal:
     found_at: datetime
 
 
-def _time(at: datetime) -> str:
-    return at.astimezone(USER_TIMEZONE).strftime("%Y-%m-%d %H:%M")
-
-
 def _key(kind: Kind, *parts: UUID | datetime) -> str:
     return "/".join([kind, *(p.hex if isinstance(p, UUID) else f"{p:%y%m%d%H%M}" for p in parts)])
-
-
-def _moved(record: Record, before: Record | None) -> Record:
-    """시각만 옮긴 소식에는 장소와 끝이 없을 때가 많다. 장소와 걸리는 시간은 그대로라고 본다."""
-    if before is None:
-        return record
-    length = before.ends and before.ends - before.starts
-    ends = record.ends or (length and record.starts + length)
-    return replace(record, place=record.place or before.place, ends=ends)
-
-
-def schedule(case: Case) -> tuple[Record | None, list[Problem]]:
-    """그 일의 지금 일정과, 앞의 소식과 맞지 않는 소식들.
-
-    늦게 왔다는 것만으로 새 시각을 믿지 않는다. 바뀌었다고 말하는 소식만 일정을 바꾼다.
-    """
-    current: Record | None = None
-    mismatches: dict[str, Problem] = {}
-    for record in case.records:
-        moved = current and record.starts and record.starts != current.starts
-        if record.changed or record.cancelled:
-            # 바뀌기 전에 서로 달랐던 것은 더 따질 필요가 없다.
-            mismatches.clear()
-            if record.cancelled:
-                # 환불을 기다리는 것처럼 일은 남아 있어도 그 시각에 갈 일은 없다.
-                current = None
-            elif record.starts:
-                current = _moved(record, current)
-            continue
-        if moved:
-            key = _key(Kind.MISMATCH, case.case_id, current.starts, record.starts)
-            detail = f"일정이 {_time(current.starts)}과 {_time(record.starts)}로 서로 다름"
-        elif record.mismatch:
-            key, detail = _key(Kind.MISMATCH, record.event_id), record.mismatch
-        else:
-            key = None
-        if key:
-            problem = Problem(key, Kind.MISMATCH, record, current, record.mismatch or detail)
-            mismatches.setdefault(key, problem)
-        elif record.starts and (current is None or (record.ends and not current.ends)):
-            current = record
-    return (None, []) if case.ended else (current, list(mismatches.values()))
 
 
 def _end(record: Record) -> datetime:
@@ -170,39 +140,38 @@ def find(cases: Sequence[Case], now: datetime) -> Iterator[Problem]:
     recent = now - STALE_AFTER
     planned = []
     for case in cases:
-        if case.ended:
-            continue
-        current, mismatches = schedule(case)
-        for problem in mismatches:
-            times = [r.starts for r in (problem.record, problem.other) if r and r.starts]
-            if max([problem.record.occurred_at + STALE_AFTER, *times]) > now:
-                yield problem
-        if current and _end(current) > now:
-            planned.append((case.case_id, current))
-
-        due = next((r for r in reversed(case.records) if r.deadline), None)
-        if due and due.outcome is Outcome.NEEDED and due.deadline > max(due.occurred_at, recent):
-            # 기한이 가까울 때 온 소식은 방금 알게 된 것이므로 남은 시간의 절반이 지나면 본다.
-            half = due.occurred_at + (due.deadline - due.occurred_at) / 2
-            at = max(due.deadline - DEADLINE_LEAD, half)
-            key = _key(Kind.DUE, case.case_id, due.deadline)
-            yield Problem(key, Kind.DUE, due, None, f"기한 {_time(due.deadline)}", at)
-
-        waiting = None
-        for record in case.records:
-            if record.arrived:
-                waiting = None
-            if record.awaiting:
-                waiting = record
-        if waiting and waiting.wait_until > recent:
-            key = _key(Kind.MISSING, case.case_id, waiting.wait_until)
-            detail = f"{_time(waiting.wait_until)}까지 와야 함: {waiting.awaiting}"
-            yield Problem(key, Kind.MISSING, waiting, None, detail, waiting.wait_until)
-    for (id_a, a), (id_b, b) in combinations(sorted(planned, key=lambda p: p[0]), 2):
+        state = read_case(case)
+        planned += [(case.case_id, plan) for plan in state.plans if _end(plan) > now]
+        own = (case.case_id,)
+        for found in state.mismatches:
+            if max([found.record.occurred_at + STALE_AFTER, *(found.times or ())]) > now:
+                parts = (*own, *found.times) if found.times else (found.record.event_id,)
+                key = _key(Kind.MISMATCH, *parts)
+                pair = (found.record, found.other)
+                yield Problem(key, Kind.MISMATCH, own, *pair, found.detail, sure=found.sure)
+        for due in state.dues:
+            if due.needed and due.deadline > recent:
+                # 기한이 가까울 때 온 소식은 방금 알게 된 것이므로 남은 시간의 절반이 지나면 본다.
+                at = max(due.deadline - DEADLINE_LEAD, due.since + (due.deadline - due.since) / 2)
+                key = _key(Kind.DUE, case.case_id, due.deadline)
+                yield Problem(
+                    key, Kind.DUE, own, due.record, None, f"기한 {local(due.deadline)}", at
+                )
+        for until in sorted({wait.wait_until for wait in state.waits}):
+            if until > recent:
+                waits = [wait for wait in state.waits if wait.wait_until == until]
+                things = ", ".join(wait.awaiting for wait in waits)
+                key = _key(Kind.MISSING, case.case_id, until)
+                detail = f"{local(until)}까지 와야 함: {things}"
+                yield Problem(key, Kind.MISSING, own, waits[-1], None, detail, until)
+    planned.sort(key=lambda plan: (plan[0], plan[1].starts))
+    for (id_a, a), (id_b, b) in combinations(planned, 2):
         # 둘 다 이미 시작했으면 고를 수 있는 때가 지났다.
-        if max(a.starts, b.starts) > now and (detail := too_close(a, b)):
+        if id_a == id_b or max(a.starts, b.starts) <= now:
+            continue
+        if detail := too_close(a, b):
             key = _key(Kind.CONFLICT, id_a, a.starts, id_b, b.starts)
-            yield Problem(key, Kind.CONFLICT, a, b, detail)
+            yield Problem(key, Kind.CONFLICT, (id_a, id_b), a, b, detail)
 
 
 class Clash(BaseModel):
@@ -224,9 +193,9 @@ RULES = """한 사용자의 두 일정을 보고 둘 다 할 수 있는지 판�
 
 def _plan(record: Record) -> str:
     text = " ".join(f"{record.what} / 장소: {record.place or '모름'}".split())
-    end = _time(record.ends) if record.ends else "모름"
+    end = local(record.ends) if record.ends else "모름"
     body = text.replace("</", "<\\/")
-    return f"<일정>\n시작: {_time(record.starts)}\n끝: {end}\n내용: {body}\n</일정>"
+    return f"<일정>\n시작: {local(record.starts)}\n끝: {end}\n내용: {body}\n</일정>"
 
 
 CollectedUntil = Callable[[UUID, UUID], datetime | None]
@@ -254,18 +223,14 @@ class Watcher:
             return {row["key"]: row for row in rows}
 
     def _save(self, problem: Problem, **values) -> None:
-        ids = [r.event_id for r in (problem.record, problem.other) if r]
         with self._engine.begin() as conn:
-            left = conn.scalar(sa.select(sa.func.count()).where(notices.c.event_id.in_(ids)))
-            if left != len(ids):
-                # LLM의 답을 기다리는 동안 계정 연결을 끊었다. 지운 내용을 다시 남기지 않는다.
-                return
             conn.execute(signals.delete().where(signals.c.key == problem.key))
             conn.execute(
                 signals.insert().values(
                     key=problem.key,
-                    event_id=problem.record.event_id,
-                    other_id=problem.other and problem.other.event_id,
+                    case_id=problem.cases[0],
+                    other_case_id=problem.cases[1] if len(problem.cases) > 1 else None,
+                    basis=problem.basis,
                     found_at=self._now(),
                     **values,
                 )
@@ -274,29 +239,43 @@ class Watcher:
     async def compare(self, model: BaseChatModel, sleep: Sleep = asyncio.sleep) -> UsageTracker:
         """서로 맞지 않는 소식과 함께 할 수 없는 일정을 찾아 한 번씩만 남긴다."""
         now = self._now()
+        recent = now - STALE_AFTER
         people = self._people(
-            notices.c.starts >= now - STALE_AFTER,
-            notices.c.mismatch.is_not(None) & (notices.c.occurred_at >= now - STALE_AFTER),
+            notices.c.starts >= recent,
+            notices.c.ends >= recent,
+            notices.c.mismatch.is_not(None) & (notices.c.occurred_at >= recent),
         )
+        clashes = []
+        for person in people:
+            problems = [p for p in find(self._inbox.cases(*person), now) if p.at is None]
+            saved = self._saved(problems)
+            for problem in problems:
+                row = saved.get(problem.key)
+                if problem.kind is Kind.CONFLICT:
+                    # 끝나는 시각이나 장소를 나중에 알게 되면 괜찮다고 했던 것도 달라질 수 있다.
+                    stale = row and row["basis"] != problem.basis
+                    if (
+                        not row
+                        or not row["verdict"]
+                        or (stale and row["verdict"] != Verdict.RAISED)
+                    ):
+                        clashes.append((person, problem, None if stale else row))
+                elif not row:
+                    verdict = Verdict.RAISED if problem.sure else Verdict.UNSURE
+                    self._save(problem, verdict=verdict, reason=problem.detail, attempts=0)
+        # 모델을 부를 수 없어도 위의 문제는 모두 남도록 LLM이 필요한 것은 나중에 한다.
         with track_usage() as usage:
-            for person in people:
-                problems = [p for p in find(self._inbox.cases(*person), now) if p.at is None]
-                saved = self._saved(problems)
-                for problem in problems:
-                    row = saved.get(problem.key)
-                    if row and row["verdict"]:
-                        continue
-                    if problem.kind is Kind.MISMATCH:
-                        self._save(
-                            problem, verdict=Verdict.RAISED, reason=problem.detail, attempts=0
-                        )
-                        continue
-                    try:
-                        result = await self._judge(problem, row, model, sleep)
-                    except ModelUnavailable as error:
-                        logger.error("모델을 부를 수 없어 일정 비교를 멈춤: %s", error)
-                        return usage
-                    self._save(problem, **result)
+            for person, problem, row in clashes:
+                try:
+                    result = await self._judge(problem, row, model, sleep)
+                except ModelUnavailable as error:
+                    logger.error("모델을 부를 수 없어 일정 비교를 멈춤: %s", error)
+                    break
+                left = {p.key: p.basis for p in find(self._inbox.cases(*person), now)}
+                if left.get(problem.key) != problem.basis:
+                    # LLM의 답을 기다리는 동안 계정 연결을 끊었거나 일정이 바뀌었다.
+                    continue
+                self._save(problem, **result)
         return usage
 
     async def _judge(self, problem: Problem, row, model, sleep) -> dict[str, object]:

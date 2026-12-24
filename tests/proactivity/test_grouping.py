@@ -8,7 +8,14 @@ from pydantic import ValidationError
 from app.contracts import Scope
 from app.proactivity import inbox as inbox_module
 from app.proactivity.grouping import MAX_ENTRIES, Match
-from app.proactivity.inbox import ENDED_FOR, MAX_ATTEMPTS, OPEN_FOR, PAYLOAD_RETENTION, Outcome
+from app.proactivity.inbox import (
+    ENDED_FOR,
+    MAX_ATTEMPTS,
+    OPEN_FOR,
+    PAYLOAD_RETENTION,
+    STALE_AFTER,
+    Outcome,
+)
 
 from .conftest import NOW
 from .test_detection import BROKEN, REJECTED, THROTTLED, ScriptedModel, aws_error, no_wait
@@ -257,7 +264,8 @@ def test_summary_is_kept_until_the_case_is_over(open_inbox):
     clock = Clock()
     inbox = open_inbox(clock)
     add(inbox, "석 달 뒤 공연", NEW, deadline=NOW + timedelta(days=90))
-    clock.now = NOW + timedelta(days=90)
+    # 막 지난 일은 아직 해결되는 중일 수 있어 조금 더 둔다.
+    clock.now = NOW + timedelta(days=90) + STALE_AFTER
     assert inbox.purge() == 1
     assert summary(inbox) == [["석 달 뒤 공연"]]
     clock.now += timedelta(seconds=1)
