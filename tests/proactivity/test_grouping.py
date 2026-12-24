@@ -15,8 +15,8 @@ from .test_detection import BROKEN, REJECTED, THROTTLED, ScriptedModel, aws_erro
 from .test_inbox import SCOPE, Clock, Stopped, judge, make_event, rows, says
 
 
-def answer(verdict="new", case=None, ended=False, reason="이유"):
-    match = Match(reason=reason, verdict=verdict, case=case, ended=ended)
+def answer(verdict="new", case=None, ended=False, reason="이유", **found):
+    match = Match(reason=reason, verdict=verdict, case=case, ended=ended, **found)
     return match, "tool_use"
 
 
@@ -31,9 +31,9 @@ def group(inbox, *results):
     return [prompt[1][1] for prompt in model.prompts]
 
 
-def add(inbox, what, *results, needed=True, clues="단서", deadline=None, **fields):
+def add(inbox, what, *results, needed=True, clues="단서", deadline=None, facts=None, **fields):
     inbox.receive([make_event(what, **fields)])
-    judge(inbox, says(what, needed, clues, deadline))
+    judge(inbox, says(what, needed, clues, deadline, **(facts or {})))
     return group(inbox, *results)
 
 
