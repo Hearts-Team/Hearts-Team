@@ -276,15 +276,9 @@ class Run:
         search = self.mode == "bedrock" and self.task.scope.account_id is None and exa.enabled()
         if search:
             rules.append(web_search.RULES)
-            text_search = self.voice_character is None
-            if text_search:
-                rules.append(web_search.TEXT_ANSWER_RULES)
-            else:
-                rules.append(
-                    "관련 있는 근거와 출처 URL만 간결하게 답하세요. "
-                    "개수를 지정하지 않은 업체 추천은 최대 3곳까지 이름, 이유 한 줄, 출처 링크만 적으세요."
-                )
-            tool = web_search.search_tool(self._search_progress, numbered=text_search)
+            tool = web_search.search_tool(
+                self._search_progress, numbered=self.voice_character is None
+            )
             tools.append(ToolSpec(tool=tool, needs_approval=False))
         if self.mode == "bedrock" and transport.enabled():
             rules.append(web_search.BROWSER_RULES if search else WEB_RULES)
@@ -294,6 +288,17 @@ class Run:
                 )
             )
         return tools, rules
+
+    def _search_answer_rules(self) -> str | None:
+        # 검색어 거부나 승인 대기로 보류된 호출에는 실제 검색 결과가 없다.
+        if self.search is None or self.search.status == "searching":
+            return None
+        style = (
+            web_search.TEXT_ANSWER_RULES
+            if self.voice_character is None
+            else web_search.VOICE_ANSWER_RULES
+        )
+        return f"{web_search.ANSWER_RULES}\n{style}"
 
     async def _execute(self) -> None:
         output = (
@@ -333,6 +338,7 @@ class Run:
             agent = AgentRuntime(
                 model,
                 tools=tools,
+                answer_rules=self._search_answer_rules,
                 checkpointer=self.storage.saver,
                 throttle_delays=BEDROCK_THROTTLE_DELAYS if self.mode == "bedrock" else (),
             )

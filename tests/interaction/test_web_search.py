@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 
+from app.interaction import web_search
 from app.interaction.web_search import SearchPreview, SearchSource, resolve_answer, search_tool
 from app.playground import app
 from app.runtime import runs
@@ -94,7 +95,10 @@ def test_public_search_through_agent(client, send, monkeypatch, browser):
     assert result["search"] == ready and result["message"] == "검색 완료"
     assert result["sources"] == ready["sources"]
     assert result["preview_url"] == "https://example.org/a"
-    assert "source_ids" in str(model.calls[2])
+    assert "source_ids" not in str(model.calls[1])
+    assert "2~6개 단어" in model.calls[1][1].text
+    assert model.calls[2][0] == model.calls[1][0]
+    assert model.calls[2][1].text.count(web_search.TEXT_ANSWER_RULES) == 1
     assert result["summary"]["model_calls"] == 2
     assert "찾아볼게요" not in str(model.calls)
 
@@ -118,6 +122,47 @@ def test_public_search_through_agent(client, send, monkeypatch, browser):
         "numResults": 5,
         "contents": {"highlights": True},
     }
+
+
+@pytest.mark.parametrize(
+    "action", [None, tool("get_schedule", day="월요일"), tool("web_search", query="")]
+)
+def test_no_search_answer_rules_without_an_exa_request(client, send, monkeypatch, action):
+    model = Script(*([action] if action else []), AIMessage(content="평소 답변"))
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    run = client.post("/runs", json={"message": "안녕"}).json()
+    path = "/runs/" + run["run_id"]
+    assert "event: search" not in client.get(path + "/events").text
+    result = client.get(path).json()
+    assert result["message"] == "평소 답변"
+    assert result["summary"]["model_calls"] == (2 if action else 1)
+    assert "web_search" in model.calls[0][0]
+    for messages in model.calls[1:]:
+        for marker in ("source_ids", "preview_id", "1~3문장", "마크다운", "발췌만으로"):
+            assert marker not in str(messages)
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("code,status", [(200, "empty"), (503, "failed")])
+def test_attempted_search_keeps_answer_rules_without_sources(
+    client, send, monkeypatch, code, status
+):
+    model = Script(
+        tool("web_search", query="달 얼음"),
+        AIMessage(content='{"message":"확인하지 못했어요.","source_ids":[],"preview_id":null}'),
+    )
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    send.return_value = httpx.Response(code, json={"results": []})
+    run = client.post("/runs", json={"message": "달 얼음 찾아줘"}).json()
+    path = "/runs/" + run["run_id"]
+    client.get(path + "/events")
+    result = client.get(path).json()
+    assert result["search"]["status"] == status
+    assert result["message"] == "확인하지 못했어요." and result["sources"] == []
+    assert result["summary"]["model_calls"] == 2
+    assert "source_ids" not in str(model.calls[1])
+    assert model.calls[2][1].text.count(web_search.TEXT_ANSWER_RULES) == 1
+    send.assert_awaited_once()
 
 
 def test_selected_sources_are_resolved_once(client, send, monkeypatch):
@@ -247,6 +292,8 @@ def test_search_polling_before_exa_returns_and_cancel(client, send, monkeypatch)
 def test_voice_search_has_no_text_acknowledgement(client, send, monkeypatch):
     class VoiceScript(Script):
         async def astream(self, messages, *, max_tokens):
+            assert "출처 URL만" in messages[1].text
+            assert "source_ids" not in str(messages)
             yield AIMessageChunk(content="검색을 마쳤어요.")
 
     monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
@@ -263,6 +310,7 @@ def test_voice_search_has_no_text_acknowledgement(client, send, monkeypatch):
     assert result["search"]["acknowledgement"] is None
     assert result.get("sources") is None and result.get("preview_url") is None
     assert "source_ids" not in str(model.calls)
+    assert "출처 URL만" not in str(model.calls[1])
     send.assert_awaited_once()
 
 
@@ -283,6 +331,7 @@ def test_restore_search_while_generating_answer(send, monkeypatch):
         restored = (await runs.restore_runs(run.storage, None))[run.id]
         await restored.worker
         assert restored.view().message == "완료" and restored.view().search == preview
+        assert model.calls[-1][1].text.count(web_search.TEXT_ANSWER_RULES) == 1
         assert sum(e.startswith("event: search") for e in restored.events) == 2
         send.assert_awaited_once()
 
