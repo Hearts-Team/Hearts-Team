@@ -4,7 +4,8 @@ from copy import deepcopy
 
 from pydantic import JsonValue
 
-from app.contracts import Action, ToolOutcome, ToolResult
+from app.contracts import Action, Scope, ToolOutcome, ToolResult, Verification
+from app.integration.verification import verify
 
 
 class FakeCalendar:
@@ -60,6 +61,31 @@ class FakeCalendar:
             outcome=ToolOutcome.SUCCEEDED,
             data=self.get(event_id),
         )
+
+
+class FakeCalendarIntegration:
+    """계정 확인과 버전 조건부 변경을 흉내 낸다. 실제 서비스는 원격 쓰기 자체에 조건을 건다."""
+
+    def __init__(self, scope: Scope, calendar: FakeCalendar):
+        self.scope = scope
+        self.calendar = calendar
+        self.can_write = True
+
+    async def update(self, action: Action) -> ToolResult:
+        event_id = str(action.arguments["event_id"])
+        if (
+            not self.can_write
+            or self.scope.account_id is None
+            or self.scope != action.scope
+            or action.expected_revision != self.calendar.revision(event_id)
+        ):
+            return ToolResult(operation_id=action.operation_id, outcome=ToolOutcome.FAILED)
+        return self.calendar.update(action)
+
+    async def verify(self, action: Action) -> Verification:
+        if self.scope.account_id is None or self.scope != action.scope:
+            raise PermissionError("일정을 조회할 수 없습니다.")
+        return verify(self.calendar.get, action)
 
 
 class FakeMailbox:
