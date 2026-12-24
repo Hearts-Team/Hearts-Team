@@ -34,9 +34,11 @@ from .grouping import Candidate, Entry, match
 
 logger = logging.getLogger(__name__)
 
-# 모델이 응답하지 않거나 형식이 틀린 답을 준 소식을 판단해 보는 횟수. judge 한 번에 1회씩 센다.
+# 모델이 그 소식에만 응답하지 않거나 형식이 틀린 답을 줄 때 판단해 보는 횟수. judge 한 번에 1회씩
+# 센다. 장애처럼 어떤 소식을 보내도 실패할 때는 세지 않는다.
 MAX_ATTEMPTS = 3
 # 원본에는 다른 사람의 개인정보도 들어 있다. 잘못된 판단을 찾아 고칠 동안만 둔다(임시값).
+# 요약(what)은 진행 중인 사건에 새 소식을 이어 붙이는 데 필요해 사건이 끝날 때까지 더 둔다.
 PAYLOAD_RETENTION = timedelta(days=30)
 # 끝나지 않은 사건은 새 소식이 이 기간 동안 없으면 진행 중으로 보지 않는다. 기한이 남았으면 계속 본다.
 OPEN_FOR = timedelta(days=30)
@@ -150,6 +152,21 @@ def _event(row) -> Event:
     return Event(scope=scope, **{name: row[name] for name in Event.model_fields if name != "scope"})
 
 
+def _in_progress(now: datetime) -> sa.Select:
+    """진행 중인 사건의 ID. 최근에 소식이 왔거나 기한이 남은 사건이다."""
+    return (
+        sa.select(notices.c.case_id)
+        .where(notices.c.case_id.is_not(None))
+        .group_by(notices.c.case_id)
+        .having(
+            sa.or_(
+                sa.func.max(notices.c.occurred_at) >= now - OPEN_FOR,
+                sa.func.max(notices.c.deadline) >= now,
+            )
+        )
+    )
+
+
 def _no_mutes(scope: Scope) -> Collection[Mute]:
     return ()
 
@@ -215,7 +232,9 @@ class Inbox:
         with track_usage() as usage:
             for index, event_id in enumerate(pending):
                 # 모델의 답을 기다리는 동안 DB 연결을 붙잡지 않도록 읽기와 저장을 따로 한다.
-                event, attempts = self._load(event_id)
+                if (loaded := self._load(event_id)) is None:
+                    continue
+                event, attempts = loaded
                 try:
                     result = await self._judge_one(event, attempts, model, mutes_of, sleep)
                 except ModelUnavailable as error:
@@ -231,14 +250,15 @@ class Inbox:
                     )
         return usage
 
-    def _load(self, event_id: UUID) -> tuple[Event, int]:
+    def _load(self, event_id: UUID) -> tuple[Event, int] | None:
+        """앞의 소식을 판단하는 동안 계정 연결을 끊어 지워졌으면 None을 돌려준다."""
         with self._engine.connect() as conn:
             row = (
                 conn.execute(sa.select(notices).where(notices.c.event_id == event_id))
                 .mappings()
-                .one()
+                .one_or_none()
             )
-        return _event(row), row["attempts"]
+        return row and (_event(row), row["attempts"])
 
     async def _judge_one(self, event, attempts, model, mutes_of, sleep) -> dict[str, object]:
         """저장할 값을 돌려준다. outcome이 없으면 다음 judge에서 다시 판단한다."""
@@ -279,8 +299,10 @@ class Inbox:
                     row = (
                         conn.execute(sa.select(notices).where(notices.c.event_id == event_id))
                         .mappings()
-                        .one()
+                        .one_or_none()
                     )
+                    if row is None:
+                        continue
                     candidates = self._open_cases(conn, row)
                 try:
                     result = await self._group_one(row, candidates, model, sleep)
@@ -292,6 +314,9 @@ class Inbox:
                     )
                     break
                 with self._engine.begin() as conn:
+                    if self._open_cases(conn, row) != candidates:
+                        # 기다리는 동안 지운 계정의 내용이 답의 이유에 남아 있을 수 있다.
+                        continue
                     conn.execute(
                         notices.update()
                         .where(notices.c.event_id == event_id, notices.c.case_id.is_(None))
@@ -306,20 +331,9 @@ class Inbox:
         """
         now = self._now()
         person = _same_person(new["user_id"], new["assistant_id"])
-        alive = (
-            sa.select(notices.c.case_id)
-            .where(person, notices.c.case_id.is_not(None))
-            .group_by(notices.c.case_id)
-            .having(
-                sa.or_(
-                    sa.func.max(notices.c.occurred_at) >= now - OPEN_FOR,
-                    sa.func.max(notices.c.deadline) >= now,
-                )
-            )
-        )
         rows = conn.execute(
             sa.select(notices)
-            .where(person, notices.c.case_id.in_(alive))
+            .where(person, notices.c.case_id.in_(_in_progress(now).where(person)))
             .order_by(notices.c.occurred_at, notices.c.received_at)
         ).mappings()
         cases: dict[UUID, list] = {}
@@ -416,22 +430,31 @@ class Inbox:
             return [_record(row) for row in conn.execute(query).mappings()]
 
     def purge(self) -> int:
-        """판단이 끝나고 보관 기간이 지난 소식의 원본과, 원본에서 옮겨 적은 단서를 지운다.
+        """판단이 끝나고 보관 기간이 지난 소식의 원본과, 원본에서 옮겨 적은 글을 지운다.
 
+        요약(what)에도 개인정보가 있을 수 있어, 그 사건이 진행 중이 아니게 되면 함께 지운다.
         ID와 발생 시각은 남긴다. 함께 지우면 다시 온 소식을 새 소식으로 착각한다.
         """
+        now = self._now()
+        over = notices.c.case_id.is_not(None) & notices.c.case_id.not_in(_in_progress(now))
         with self._engine.begin() as conn:
             return conn.execute(
                 notices.update()
                 .where(
-                    notices.c.judged_at <= self._now() - PAYLOAD_RETENTION,
+                    notices.c.judged_at <= now - PAYLOAD_RETENTION,
                     sa.or_(
                         notices.c.payload.is_not(None),
                         notices.c.clues.is_not(None),
                         notices.c.case_reason.is_not(None),
+                        notices.c.what.is_not(None) & over,
                     ),
                 )
-                .values(payload=sa.null(), clues=None, case_reason=None)
+                .values(
+                    payload=sa.null(),
+                    clues=None,
+                    case_reason=None,
+                    what=sa.case((over, None), else_=notices.c.what),
+                )
             ).rowcount
 
     def forget(self, scope: Scope) -> int:

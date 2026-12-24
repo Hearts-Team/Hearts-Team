@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
-from botocore.exceptions import ClientError, ReadTimeoutError
+from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
 from langchain_core.messages import AIMessage
 from pydantic import ValidationError
 
@@ -262,6 +262,16 @@ BROKEN = (None, "tool_use")
 TIMEOUT = ReadTimeoutError(endpoint_url="https://example.com")
 HTTP_429 = ClientError({"ResponseMetadata": {"HTTPStatusCode": 429}}, "Converse")
 REJECTED = aws_error("ValidationException")
+THROTTLED = aws_error("ThrottlingException")
+MODEL_ERROR = aws_error("ModelErrorException")
+# 어떤 소식을 보내도 똑같이 실패하는 장애.
+OUTAGES = [
+    THROTTLED,
+    HTTP_429,
+    aws_error("ServiceUnavailableException"),
+    BedrockQueueTimeout(),
+    EndpointConnectionError(endpoint_url="https://example.com"),
+]
 
 
 @pytest.mark.parametrize(
@@ -271,6 +281,7 @@ REJECTED = aws_error("ValidationException")
         ([aws_error("ThrottlingException"), OK], [1]),
         ([TIMEOUT, aws_error("ServiceUnavailableException"), TIMEOUT, OK], [1, 2, 4]),
         ([BedrockQueueTimeout(), HTTP_429, OK], [1, 2]),
+        ([MODEL_ERROR, OK], [1]),
         ([BROKEN, OK], []),
     ],
 )
@@ -288,14 +299,14 @@ def test_recoverable_failure_is_retried(results, waits):
 @pytest.mark.parametrize(
     ("results", "calls", "reason"),
     [
-        ([aws_error("ThrottlingException")] * 9, 4, "모델이 응답하지 않음"),
         ([BROKEN] * 9, 2, "답의 형식이 틀림"),
         ([(None, "max_tokens")] * 9, 1, "답이 출력 한도에서 끊김"),
         ([(GOOD, "max_tokens")] * 9, 1, "답이 출력 한도에서 끊김"),
         ([REJECTED, OK], 2, "모델이 입력을 거절함"),
         ([REJECTED, BROKEN], 2, "모델이 입력을 거절함"),
         ([REJECTED, HTTP_429, OK], 3, "모델이 입력을 거절함"),
-        ([REJECTED] + [HTTP_429] * 9, 5, "모델이 응답하지 않음"),
+        ([MODEL_ERROR] * 4 + [OK], 5, "모델이 응답하지 않음"),
+        ([TIMEOUT] * 4 + [THROTTLED, OK], 6, "모델이 응답하지 않음"),
     ],
 )
 def test_failure_ends_as_unknown_after_limited_calls(results, calls, reason):
@@ -312,15 +323,33 @@ def test_failure_that_needs_a_person_is_not_retried(code):
     assert len(model.prompts) == 1
 
 
+@pytest.mark.parametrize("error", OUTAGES)
+def test_outage_is_not_blamed_on_the_notice(error):
+    model = ScriptedModel(*[error] * 9)
+    with pytest.raises(ModelUnavailable):
+        ask_about(read(make_event({"n": 1})), model)
+    assert len(model.prompts) == 4
+    assert PROBE not in model.prompts
+
+
 @pytest.mark.parametrize(
-    "later", [[REJECTED], [HTTP_429, REJECTED], [aws_error("AccessDeniedException")]]
+    ("results", "calls"),
+    [
+        ([REJECTED, REJECTED], 2),
+        ([REJECTED, HTTP_429, REJECTED], 3),
+        ([REJECTED, aws_error("AccessDeniedException")], 2),
+        ([REJECTED] + [HTTP_429] * 4, 5),
+        ([TIMEOUT] * 8, 8),
+        ([MODEL_ERROR] * 8, 8),
+    ],
 )
-def test_wrong_model_setting_is_not_blamed_on_the_notice(later):
-    """짧은 입력까지 거절되면 소식이 아니라 설정이 틀린 것이다."""
-    model = ScriptedModel(REJECTED, *later)
-    with pytest.raises(ModelUnavailable, match="모델 설정 확인 필요"):
+def test_failure_is_not_blamed_on_the_notice_when_a_short_input_fails_too(results, calls):
+    """짧은 입력까지 실패하면 소식이 아니라 설정이 틀렸거나 장애가 난 것이다."""
+    model = ScriptedModel(*results)
+    with pytest.raises(ModelUnavailable, match="짧은 입력도 실패함"):
         ask_about(read(make_event({"비밀": 1})), model)
-    assert model.prompts[1] == PROBE
+    assert len(model.prompts) == calls
+    assert model.prompts[-1] == PROBE
     assert "비밀" not in str(PROBE)
 
 

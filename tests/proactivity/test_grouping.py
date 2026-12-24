@@ -11,7 +11,7 @@ from app.proactivity.grouping import MAX_ENTRIES, Match
 from app.proactivity.inbox import ENDED_FOR, MAX_ATTEMPTS, OPEN_FOR, PAYLOAD_RETENTION, Outcome
 
 from .conftest import NOW
-from .test_detection import BROKEN, REJECTED, ScriptedModel, aws_error, no_wait
+from .test_detection import BROKEN, REJECTED, THROTTLED, ScriptedModel, aws_error, no_wait
 from .test_inbox import SCOPE, Clock, Stopped, judge, make_event, rows, says
 
 
@@ -186,13 +186,14 @@ def test_unavailable_model_leaves_notices_for_later(open_inbox, url, caplog):
     assert "비밀" not in caplog.text
 
 
-def test_wrong_model_setting_leaves_notices_to_be_grouped_after_the_fix(open_inbox, url):
+@pytest.mark.parametrize("errors", [[REJECTED] * 2, [THROTTLED] * 4], ids=["설정", "장애"])
+def test_unusable_model_leaves_notices_to_be_grouped_after_the_fix(open_inbox, url, errors):
     inbox = open_inbox()
     add(inbox, "진료 예약", NEW, at="2030-04-08T09:00:00+09:00")
     inbox.receive([make_event("진료 시각 변경", at="2030-04-08T10:00:00+09:00")])
     judge(inbox, says("진료 시각 변경"))
     for _ in range(MAX_ATTEMPTS + 1):
-        group(inbox, REJECTED, REJECTED)
+        group(inbox, *errors)
     assert (rows(url)[1]["case_id"], rows(url)[1]["group_attempts"]) == (None, 0)
 
     group(inbox, answer("same", 1))
@@ -248,7 +249,21 @@ def test_copied_personal_data_is_deleted_with_the_content(open_inbox, url):
     assert inbox.purge() == 0
     [row] = rows(url)
     assert (row["payload"], row["clues"], row["case_reason"]) == (None, None, None)
-    assert summary(inbox) == [["예약"]]
+    assert row["what"] is None
+
+
+def test_summary_is_kept_until_the_case_is_over(open_inbox):
+    """요약까지 지우면 석 달 뒤 공연의 취소 소식을 이어 붙일 수 없다."""
+    clock = Clock()
+    inbox = open_inbox(clock)
+    add(inbox, "석 달 뒤 공연", NEW, deadline=NOW + timedelta(days=90))
+    clock.now = NOW + timedelta(days=90)
+    assert inbox.purge() == 1
+    assert summary(inbox) == [["석 달 뒤 공연"]]
+    clock.now += timedelta(seconds=1)
+    assert inbox.purge() == 1
+    assert inbox.purge() == 0
+    assert summary(inbox) == [[None]]
 
 
 def test_disconnected_account_leaves_no_trace_in_shared_cases(open_inbox, url):
@@ -259,3 +274,26 @@ def test_disconnected_account_leaves_no_trace_in_shared_cases(open_inbox, url):
     assert inbox.forget(SCOPE) == 1
     assert summary(inbox) == [["남길 소식"]]
     assert rows(url)[0]["case_reason"] is None
+
+
+def test_account_can_be_disconnected_while_waiting_for_the_model(open_inbox, url):
+    """지운 계정의 내용이 뒤늦게 온 답을 통해 다시 저장되지 않는다."""
+    inbox = open_inbox()
+    second_account = SCOPE.model_copy(update={"account_id": uuid4()})
+    add(inbox, "지울 소식", NEW)
+    for n, scope in enumerate([second_account, SCOPE, second_account]):
+        what = "지울 소식" if scope == SCOPE else "남길 소식"
+        inbox.receive([make_event(what, at=f"2030-04-08T1{n + 2}:00:00+09:00", scope=scope)])
+        judge(inbox, says(what))
+
+    class Model(ScriptedModel):
+        async def ainvoke(self, prompt):
+            inbox.forget(SCOPE)
+            return await super().ainvoke(prompt)
+
+    model = Model(answer("same", 1, reason="지울 소식과 같음"), NEW, schema=Match)
+    asyncio.run(inbox.group(model, sleep=no_wait))
+    assert [row["case_reason"] for row in rows(url)] == [None, "이유"]
+    group(inbox, NEW)
+    assert summary(inbox) == [["남길 소식"], ["남길 소식"]]
+    assert "지울 소식" not in str(rows(url))

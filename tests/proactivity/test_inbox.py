@@ -10,7 +10,16 @@ from app.proactivity.detection import Meaning, Mute
 from app.proactivity.inbox import MAX_ATTEMPTS, PAYLOAD_RETENTION, Outcome, notices
 
 from .conftest import NOW
-from .test_detection import BROKEN, OK, REJECTED, ScriptedModel, aws_error, no_wait
+from .test_detection import (
+    BROKEN,
+    MODEL_ERROR,
+    OK,
+    OUTAGES,
+    REJECTED,
+    ScriptedModel,
+    aws_error,
+    no_wait,
+)
 
 SCOPE = Scope(user_id=uuid4(), assistant_id=uuid4(), account_id=uuid4())
 
@@ -181,6 +190,50 @@ def test_wrong_model_setting_leaves_every_notice_to_be_judged_after_the_fix(
 
     judge(open_inbox(), OK, OK)
     assert [row["outcome"] for row in rows(url)] == [Outcome.NEEDED] * 2
+
+
+@pytest.mark.parametrize("error", OUTAGES)
+def test_long_outage_leaves_every_notice_to_be_judged_after_the_recovery(open_inbox, url, error):
+    open_inbox().receive([make_event(), make_event(at="2030-04-08T12:00:00+09:00")])
+    for _ in range(MAX_ATTEMPTS + 1):
+        assert judge(open_inbox(), *[error] * 4) == 4
+    assert [(row["outcome"], row["attempts"]) for row in rows(url)] == [(None, 0)] * 2
+
+    judge(open_inbox(), OK, OK)
+    assert [row["outcome"] for row in rows(url)] == [Outcome.NEEDED] * 2
+
+
+def test_notice_that_always_breaks_the_model_does_not_block_the_rest(open_inbox, url):
+    open_inbox().receive([make_event(), make_event(at="2030-04-08T12:00:00+09:00")])
+    assert judge(open_inbox(), *[MODEL_ERROR] * 4, OK, OK) == 6
+    assert [(row["outcome"], row["attempts"]) for row in rows(url)] == [
+        (None, 1),
+        (Outcome.NEEDED, 1),
+    ]
+    for _ in range(MAX_ATTEMPTS - 1):
+        judge(open_inbox(), *[MODEL_ERROR] * 4, OK)
+    assert (rows(url)[0]["outcome"], rows(url)[0]["reason"]) == (
+        Outcome.UNKNOWN,
+        "모델이 응답하지 않음",
+    )
+
+
+def test_account_can_be_disconnected_while_waiting_for_the_model(open_inbox, url):
+    other = Scope(user_id=uuid4(), assistant_id=uuid4(), account_id=uuid4())
+    inbox = open_inbox()
+    inbox.receive([make_event(at=f"2030-04-08T1{n}:00:00+09:00") for n in range(2)])
+    kept = make_event(at="2030-04-08T12:00:00+09:00", scope=other)
+    inbox.receive([kept])
+
+    class Model(ScriptedModel):
+        async def ainvoke(self, prompt):
+            inbox.forget(SCOPE)
+            return await super().ainvoke(prompt)
+
+    asyncio.run(inbox.judge(Model(OK, OK), sleep=no_wait))
+    assert [(row["event_id"], row["outcome"]) for row in rows(url)] == [
+        (kept.event_id, Outcome.NEEDED)
+    ]
 
 
 def test_one_rejected_notice_does_not_block_the_rest(open_inbox, url):

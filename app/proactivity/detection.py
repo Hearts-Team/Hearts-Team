@@ -186,13 +186,10 @@ def screen(
 RETRY_DELAYS = (1, 2, 4)
 FORMAT_RETRIES = 1
 
-TRANSIENT_CODES = {
-    "ThrottlingException",
-    "ServiceUnavailableException",
-    "InternalServerException",
-    "ModelTimeoutException",
-    "ModelNotReadyException",
-}
+# 어떤 소식을 보내도 똑같이 실패하는 장애.
+OUTAGE_CODES = {"ThrottlingException", "ServiceUnavailableException", "ModelNotReadyException"}
+# 장애일 수도, 그 소식을 처리하다 난 오류일 수도 있는 실패.
+UNCLEAR_CODES = {"InternalServerException", "ModelTimeoutException", "ModelErrorException"}
 
 
 class Meaning(BaseModel):
@@ -254,10 +251,10 @@ class Unknown:
 
 
 class ModelUnavailable(Exception):
-    """로그인 만료나 틀린 모델 설정처럼 사람이 고칠 때까지 모델을 부를 수 없다."""
+    """어떤 소식을 보내도 지금은 답을 받을 수 없다. 로그인 만료, 틀린 모델 설정, 이어지는 장애."""
 
 
-# 설정이 맞으면 거절될 이유가 없는 짧은 입력. 소식의 내용은 넣지 않는다.
+# 모델과 설정에 문제가 없으면 실패할 이유가 없는 짧은 입력. 소식의 내용은 넣지 않는다.
 PROBE = [("system", "정해진 형식으로 아무 답이나 하세요."), ("human", "확인")]
 
 
@@ -288,13 +285,18 @@ def _error_code(error: Exception) -> str:
     return type(error).__name__
 
 
-def _is_transient(error: Exception) -> bool:
+def _is_outage(error: Exception) -> bool:
     # BedrockQueueTimeout은 채팅과 브라우저가 자리를 모두 쓰고 있어 보내지 못한 것이다.
     return (
-        isinstance(error, (HTTPClientError, BotoConnectionError, BedrockQueueTimeout))
+        isinstance(error, (BotoConnectionError, BedrockQueueTimeout))
         or is_throttled(error)
-        or _error_code(error) in TRANSIENT_CODES
+        or _error_code(error) in OUTAGE_CODES
     )
+
+
+def _is_unclear(error: Exception) -> bool:
+    # HTTPClientError는 연결한 뒤에 답이 늦거나 끊긴 것이다.
+    return isinstance(error, HTTPClientError) or _error_code(error) in UNCLEAR_CODES
 
 
 def _format_problem(error: Exception | None) -> str:
@@ -319,33 +321,37 @@ def track_usage() -> Iterator[UsageTracker]:
         active_usage.reset(token)
 
 
-async def _send(asker: Runnable, messages, delays: Iterator[float], sleep: Sleep) -> dict | None:
-    """기다리면 나아질 수 있는 실패는 delays의 간격으로 다시 시도한다. 끝내 안 되면 None이다."""
+async def _send(asker: Runnable, messages, delays: Iterator[float], sleep: Sleep) -> dict:
+    """기다리면 나아질 수 있는 실패는 delays의 간격으로 다시 시도한다."""
     while True:
         try:
             return await asker.ainvoke(messages)
         except Exception as error:
-            if not _is_transient(error):
-                raise
-            delay = next(delays, None)
+            waitable = _is_outage(error) or _is_unclear(error)
+            delay = next(delays, None) if waitable else None
             if delay is None:
-                return None
+                raise
             await sleep(delay)
 
 
-async def _why_rejected(asker: Runnable, delays: Iterator[float], sleep: Sleep) -> UnknownReason:
-    """거절된 까닭이 그 입력인지 모델 설정인지 짧은 입력을 보내 가린다.
+async def _blame(asker: Runnable, error: Exception, sleep: Sleep) -> UnknownReason:
+    """실패한 까닭이 그 소식일 때만 이유를 돌려준다. 아니면 ModelUnavailable을 낸다.
 
     모델 ID가 틀려도, 입력이 너무 길어도 같은 ValidationException이 온다. 오류의 문구는 정해진
-    값이 아니어서 언제든 바뀔 수 있으므로 문구로 가리지 않는다.
+    값이 아니어서 언제든 바뀔 수 있으므로, 짧은 입력을 보내 그것도 실패하는지로 가린다.
     """
+    if _error_code(error) == "ValidationException":
+        reason = UnknownReason.REJECTED
+    elif _is_unclear(error):
+        reason = UnknownReason.NO_RESPONSE
+    else:
+        raise ModelUnavailable(_error_code(error)) from error
     try:
-        reply = await _send(asker, PROBE, delays, sleep)
-    except Exception as error:
-        code = _error_code(error)
-        raise ModelUnavailable(f"{code} (짧은 입력도 거절됨, 모델 설정 확인 필요)") from error
-    # 답이 없으면 아직 가리지 못한 것이므로 소식 탓으로 확정하지 않고 다음에 다시 묻는다.
-    return UnknownReason.NO_RESPONSE if reply is None else UnknownReason.REJECTED
+        await _send(asker, PROBE, iter(RETRY_DELAYS), sleep)
+    except Exception as probed:
+        codes = f"{_error_code(error)}, 짧은 입력도 실패함: {_error_code(probed)}"
+        raise ModelUnavailable(codes) from probed
+    return reason
 
 
 async def ask[Answer: BaseModel](
@@ -356,7 +362,7 @@ async def ask[Answer: BaseModel](
 ) -> Answer | UnknownReason:
     """LLM의 답을 schema로 받는다. 답을 쓸 수 없으면 그 이유를 돌려준다.
 
-    사람이 고쳐야 하는 실패는 다른 소식도 모두 실패하므로 ModelUnavailable을 낸다.
+    다른 소식을 보내도 실패할 상황이면 ModelUnavailable을 낸다.
     동시 호출 제한은 공통 모델(app/core/llm.py)이 비동기 호출에만 적용한다.
     """
     asker = model.with_structured_output(schema, include_raw=True)
@@ -368,11 +374,7 @@ async def ask[Answer: BaseModel](
             try:
                 reply = await _send(asker, messages, delays, sleep)
             except Exception as error:
-                if _error_code(error) == "ValidationException":
-                    return await _why_rejected(asker, delays, sleep)
-                raise ModelUnavailable(_error_code(error)) from error
-            if reply is None:
-                return UnknownReason.NO_RESPONSE
+                return await _blame(asker, error, sleep)
             if reply["raw"].response_metadata.get("stopReason") == "max_tokens":
                 return UnknownReason.CUT_OFF
             if reply["parsed"] is not None:
