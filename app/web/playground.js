@@ -13,6 +13,9 @@ const statusText = {
 const taskText = {
   started: "실행 시작", completed: "실행 완료", cancelled: "실행 중지", failed: "실행 실패",
 };
+const toolOutcomeText = {
+  succeeded: "성공", partial: "부분 성공", failed: "실패", unknown: "미확인",
+};
 let config;
 let current;
 let busy = false;
@@ -173,9 +176,17 @@ function record(run, event) {
   const pending = phase === "started" && !task;
   row.className = pending ? "running" : phase;
   row.replaceChildren();
-  append(row, "b", pending ? "…" : phase === "failed" ? "×" : phase === "cancelled" ? "■" : "✓");
+  const icon = append(row, "b", pending ? "…" : phase === "failed" ? "×" : phase === "cancelled" ? "■" : "✓");
   const label = (kind === "model" ? "모델 호출" : event.tool_name) + " #" + event.call_index;
-  append(row, "span", task ? taskText[phase] : label);
+  const title = append(row, "span", task ? taskText[phase] : label);
+  if (kind === "tool" && !pending) {
+    const outcome = Object.hasOwn(toolOutcomeText, event.tool_outcome) ? event.tool_outcome : "unknown";
+    append(title, "small", taskText[phase] + " · 결과 " + toolOutcomeText[outcome]);
+    if (phase === "completed") {
+      row.dataset.outcome = outcome;
+      icon.textContent = {succeeded:"✓", partial:"◐", failed:"×", unknown:"?"}[outcome];
+    }
+  }
   append(row, "time", event.duration_ms == null ? "" : duration(event.duration_ms));
   $("#trace").scrollTop = $("#trace").scrollHeight;
 }

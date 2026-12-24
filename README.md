@@ -26,6 +26,8 @@ docker compose up --build api
 서버를 종료한 뒤에는 `docker compose down`으로 정리합니다.
 
 - [담당 영역과 디렉터리](docs/architecture.md)
+- [새 도구 만들기 · 공통 Tool 실행 프레임워크](docs/tool-framework.md)
+- [공공 API 120개 · 도구 검색과 Titan 임베딩](docs/public-api-catalog.md)
 - [공통 데이터와 인터페이스 설계 범위](docs/interfaces.md)
 - [Python 개발 환경, 테스트, 브랜치 사용법](docs/development.md)
 
@@ -123,10 +125,10 @@ uv run --locked --env-file .env python -m app.runtime.demo --bedrock \
 [AgentRuntime.run(task)](app/runtime/graph.py)은 전달받은 모델과 조회 도구로 LangGraph를 실행합니다.
 
 ```text
-Task → reason ── 최종 답변 또는 실패 ──→ TaskResult
-         │  ↑
-         ↓  │ 도구 결과
-        tools   (승인이 필요한 도구는 사용자가 결정할 때까지 멈춘 뒤 실행)
+Task → reason ── 최종 답변 또는 실패 → TaskResult
+         ├─ 일반 조회 → tools → reason
+         ├─ 단계 조회 → tools → (step_plan → step_execute) 반복 → reason
+         └─ 승인 필요 → propose → approve(결정 대기) → execute → reason
 ```
 
 - 한 업무에서 상위 모델은 최대 22회, 도구는 웹 탐색을 포함해 총 20회까지 호출합니다. 도구를 한 번씩 20회 요청해도 일반 채팅은 21번째 호출에 답변할 수 있습니다. 음성 모드는 21번째 호출에서 조회 종료를 판단하고 22번째 호출에서 답변을 작성합니다.
@@ -149,11 +151,21 @@ task_started → model_started → model_completed
 ```
 
 코드에서는 `result = await runtime.run(task, on_event=events.append)`로 빈 리스트에 [실행 이벤트](docs/interfaces.md#agent-실행-이벤트)를 모을 수 있습니다.
+도구 종료 이벤트의 `event_type`은 실행 상태를, `tool_outcome`은 도구가 확인한 업무 결과를 나타냅니다.
+예를 들어 전화는 정상적으로 끝났지만 상대방이 예약을 거절했다면 `tool_completed`와 `failed`가 함께 표시됩니다.
 마지막 이벤트에서 전체 소요 시간, 모델·도구 호출 횟수, 모델이 제공한 토큰 합계를 확인합니다. 오프라인 모델은 토큰 사용량을 제공하지 않습니다.
 
 ### 공용 Playground 웹 탐색
 
-API 서버의 `.env`에 `EXA_API_KEY`를 설정하고 API를 다시 시작하면 Bedrock에서 `web_search`를 사용할 수 있습니다. “용인 미용실 추천해줘”처럼 물으면 공개 검색어를 Exa Lite에 보내고 최대 5건의 발췌와 출처를 모델에 전달합니다. 키를 비워 두면 기존 브라우저 설정을 따릅니다.
+API 서버의 `.env`에서 `WEB_SEARCH_PROVIDER`로 Bedrock의 `web_search` 제공자를 선택합니다. 변경한 뒤 API를 다시 시작합니다. 공용 서버는 `/opt/hearts/.env`를 사용하며 로컬 키는 배포하지 않습니다.
+
+| WEB_SEARCH_PROVIDER | 서버에서 사용하는 키 | 검색 방식 |
+| --- | --- | --- |
+| 미지정 | `TAVILY_API_KEY` 우선, Exa 키만 있으면 `EXA_API_KEY` | Tavily Advanced 실패 시 Exa Auto |
+| `tavily` | `TAVILY_API_KEY` 필수, `EXA_API_KEY` 선택 | Tavily Advanced 실패 시 Exa Auto |
+| `exa` | `EXA_API_KEY` | Exa Auto |
+
+명시한 제공자의 키가 없거나 설정값이 잘못되면 `web_search`를 등록하지 않습니다. Tavily 요청이 시간 초과, HTTP 오류, 응답 형식 오류로 실패하고 Exa 키가 있으면 같은 공개 검색어로 Exa에 한 번 요청합니다. 정상 응답이 0건이거나 사용자가 취소한 경우에는 재시도하지 않습니다. “용인 미용실 추천해줘”처럼 물으면 최대 8건의 발췌(결과당 최대 1,200자)와 출처를 모델에 전달합니다. 최종 답변은 기존 에이전트가 작성합니다.
 
 Bedrock 모드에서 `browser_use`가 실행 설정에 보이면 “https://playwright.dev/python/ 에서 Get started 링크를 열고 설치 방법을 알려줘”처럼 요청합니다. 일반 질문과 가상 일정 조회에는 브라우저가 필요 없습니다. Mock은 기존 일정 도구만 사용합니다.
 

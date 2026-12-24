@@ -1,14 +1,11 @@
-"""One LangGraph tool. The browser has its own bounded observation/action loop."""
+"""Browser planning and registration. Runtime drives one action at a time."""
 
 import asyncio
 import json
 import logging
 import random
-import re
 from collections.abc import Callable
-from contextlib import suppress
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
 
 from botocore.exceptions import ClientError, ReadTimeoutError
 from langchain_core.language_models import BaseChatModel
@@ -17,18 +14,20 @@ from langchain_core.runnables import RunnableLambda
 from langchain_core.tools import tool
 
 from app.contracts import Task, TaskResult, TaskStatus
-from app.contracts.interfaces import ToolSpec
+from app.contracts.interfaces import StepSpec, ToolSpec
 from app.core.bedrock_limiter import BedrockQueueTimeout, is_throttled
 from app.core.config import BROWSER_TIMEOUT, MAX_BROWSER_MODEL_CALLS, MAX_BROWSER_STEPS
-from app.core.usage import model_step
 from app.runtime.graph import AgentRuntime
+from app.runtime.steps import run_step_tool
 
-from .actions import SITE_NAMES, NextStep, explicit_filter, requested_search, step_tool
+from .actions import NextStep, requested_search, step_tool
+from .driver import BrowserDriver
+from .driver import initial_action as initial_action
+from .driver import named_link as named_link
 from .guides import site_guide
-from .metrics import BrowserTimings
 from .plans import MAX_PLAN, NextPlan, Pending, can_plan, plan_tool
-from .transport import MAX_MESSAGE, SOCKET_DIR, https
-from .verification import REASONS, Evidence, StopBrowsing, source
+from .transport import SOCKET_DIR
+from .verification import StopBrowsing, source
 
 logger = logging.getLogger(__name__)
 WEB_RULES = (
@@ -41,6 +40,12 @@ WEB_DESCRIPTION = (
     "공개 HTTPS 페이지를 열거나 네이버에서 검색합니다. target에는 사용자가 요청한 HTTPS 주소 "
     "또는 공개 검색어만 넣으세요. 특정 사이트를 지정한 검색은 그 사이트의 공개 홈에서 시작하세요. "
     "공개 검색·정렬·날짜·선택지만 조작할 수 있습니다. 개인정보, 로그인, 구매, 전송은 금지합니다."
+)
+PREVIEW_DESCRIPTION = (
+    "공개 사이트를 실제 브라우저로 열고 링크를 탐색해 최신 정보를 읽습니다. "
+    "사이트를 직접 열 때는 사용자가 준 HTTPS 주소를 그대로 넣으세요. "
+    "네이버 검색은 target에 짧은 검색어만 넣으세요. URL을 만들거나 개인정보를 포함하지 마세요. "
+    "일반 대화, 로그인, 공개 검색 이외의 양식 제출, 예약, 결제, 발송에는 사용할 수 없습니다."
 )
 ROUTING = (
     "일상 대화와 일반 지식 질문은 직접 답하세요. 사용자가 웹 검색, 사이트 열기, 링크 확인, "
@@ -108,67 +113,6 @@ class PreviewModel:
                     await asyncio.sleep(delay)
 
         return RunnableLambda(invoke)
-
-
-def initial_action(target: str, question: str) -> dict:
-    target = target.strip()
-    if https(target):
-        parts = urlsplit(target)
-        # A model can return a search URL instead of a query. Rebuild known searches
-        # from the single keyword field, never trust redirects or tracking parameters.
-        if (
-            parts.hostname in {"search.naver.com", "m.search.naver.com"}
-            and parts.path == "/search.naver"
-        ):
-            terms = parse_qs(parts.query, max_num_fields=25).get("query", [])
-            if len(terms) != 1:
-                raise ValueError("expected one search term")
-            target = terms[0].strip()
-        elif target.rstrip("/") not in question and (parts.path not in {"", "/"} or parts.query):
-            raise ValueError("only requested deep links are allowed")
-        else:
-            return {"action": "open", "url": target}
-    if not target or len(target) > 200 or "://" in target:
-        raise ValueError("expected a public HTTPS URL or short search query")
-    # A bare term normally means Naver. Preserve an explicitly requested in-site search.
-    compact = "".join(question.casefold().split())
-    for host in (
-        "www.dcinside.com",
-        "map.naver.com",
-        "map.kakao.com",
-        "www.korail.com",
-        "etk.srail.kr",
-    ):
-        home = f"https://{host}/"
-        if any(compact.startswith(name + "에서") for name in SITE_NAMES[host]) and requested_search(
-            home, question
-        ):
-            return {"action": "open", "url": home}
-    return {"action": "search", "query": target}
-
-
-def named_link(question: str, labels: list[str]) -> int | None:
-    """Resolve a single explicit navigation request without an extra planning call."""
-    if re.search(
-        r"결제|구매|삭제|전송|취소|예약|로그인|가입|하지\s*마|지\s*말|지\s*마|don't|do not",
-        question,
-        re.I,
-    ):
-        return None
-    matches = []
-    for index, label in enumerate(labels):
-        label = " ".join(label.split())
-        if not 3 <= len(label) <= 80:
-            continue
-        name = re.escape(label)
-        if re.search(
-            rf"""(?<!\w){name}['"’”]?\s*(?:링크|버튼)(?:를|을)?\s*(?:열|연\s|따라|클릭|눌|누르|이동)"""
-            rf"""|\b(?:follow|click|open)\s+(?:the\s+)?['"‘“]?{name}(?!\w)""",
-            question,
-            re.I,
-        ):
-            matches.append(index)
-    return matches[0] if len(matches) == 1 else None
 
 
 def build_browser_model():
@@ -293,165 +237,53 @@ class Planner:
             raise StopBrowsing("invalid_action") from None
 
 
-async def browse(model_factory, task: Task, target: str, report: Callable, directory: Path) -> str:
-    timings = BrowserTimings()
-    planner = Planner(model_factory, task.goal)
-    evidence = Evidence()
-    writer = None
-    reason = None
-    queued = False
-    failed_link = None
-    pending_link_error = False
-    links = []
-    url = ""
-    try:
-        try:
-            action = initial_action(target, task.goal)
-        except ValueError:
-            raise StopBrowsing("invalid_target") from None
-        if task.scope.account_id is not None:
-            action["scope"] = task.scope.model_dump(mode="json")
-        report("브라우저를 열고 있어요", None, None)
-        async with asyncio.timeout(BROWSER_TIMEOUT):
-            reader, writer = await asyncio.open_unix_connection(
-                directory / "worker.sock", limit=MAX_MESSAGE
-            )
-            for step in range(MAX_BROWSER_STEPS):
-                timings.steps = step + 1
-                kind = action["action"]
-                evidence.before(kind, url)
-                writer.write(json.dumps(action, ensure_ascii=False).encode() + b"\n")
-                await writer.drain()
-                while True:
-                    page = json.loads(await reader.readline())
-                    if "queue" not in page:
-                        break
-                    queued = page["queue"] == "waiting"
-                    timings.queue(queued)
-                    report(
-                        "브라우저 순서를 기다리고 있어요" if queued else "브라우저를 열고 있어요",
-                        None,
-                        None,
-                    )
-                timings.record(page)
-                if "error" in page:
-                    code = page["error"]
-                    if (
-                        code == "http_error"
-                        and kind == "follow"
-                        and failed_link is None
-                        and step + 2 < MAX_BROWSER_STEPS
-                        and planner.calls < MAX_BROWSER_MODEL_CALLS
-                    ):
-                        failed_link = (url, links[action["index"]])
-                        pending_link_error = True
-                        report("링크 오류로 이전 화면에서 다른 경로를 찾고 있어요", None, None)
-                        action = {"action": "back"}
-                        continue
-                    raise StopBrowsing(code if code in REASONS else "navigation_failed")
-                url = page["url"]
-                if not https(url):
-                    raise StopBrowsing("navigation_failed")
-                state = page.get("state", "ready")
-                progress = {
-                    "loading": "검색 결과를 기다리는 중이에요",
-                    "stale": "바뀐 화면에서 조작 대상을 다시 확인하고 있어요",
-                    "editing": "검색 조건을 설정하고 있어요",
-                }.get(state, f"{step + 1}단계 · {urlsplit(url).hostname}")
-                report(progress, page.pop("jpeg"), source(url))
-                evidence.observe(page, kind)
-                if (
-                    pending_link_error
-                    and kind == "follow"
-                    and state in {"ready", "empty", "loading"}
-                ):
-                    pending_link_error = False
-                if state == "loading":
-                    planner.pending = None
-                    if kind == "wait":
-                        raise StopBrowsing("results_timeout")
-                    action = {"action": "wait"}
-                    continue
-                if state == "empty":
-                    break
-                links = page["links"]
-                actionable = any(c.get("action") for c in page.get("controls", []))
-                if (
-                    state == "ready"
-                    and not links
-                    and not actionable
-                    and page.get("at_end")
-                    and not page.get("can_return_to_tab")
-                ):
-                    break
-                if step + 1 >= MAX_BROWSER_STEPS:
-                    raise StopBrowsing("step_limit")
-                if step == 0 and (index := named_link(task.goal, links)) is not None:
-                    action = NextStep(action="follow", index=index).command(page)
-                    evidence.remember(action)
-                    continue
-                # On any unexpected change discard the tail and re-plan from
-                # this observation. Never silently auto-submit a broken plan.
-                if planner.pending:
-                    action = planner.resume(page)
-                else:
-                    action = explicit_filter(page, task.goal, action)
-                if not action:
-                    # Ads or reordered results can change the page fingerprint after back.
-                    # Do not follow the broken label again at its new index.
-                    if failed_link and failed_link[0] == url:
-                        for i, label in enumerate(links):
-                            move = {"action": "follow", "index": i}
-                            if label == failed_link[1] and move not in evidence.attempted:
-                                evidence.remember(move)
-                    with timings.measure("plan"), model_step(browser=True):
-                        action = await planner.choose(
-                            page, evidence.pages, kind, tried=evidence.attempted
-                        )
-                if action["action"] == "done":
-                    if state != "ready":
-                        raise StopBrowsing("stale" if state == "stale" else "unverified")
-                    break
-                if action["action"] == "scroll" and page.get("at_end"):
-                    raise StopBrowsing("repeated")
-                evidence.remember(action)
-            else:
-                raise StopBrowsing("step_limit")
-            if pending_link_error:
-                raise StopBrowsing("http_error")
-            if task.scope.account_id is not None:
-                writer.write(b'{"action":"finish"}\n')
-                await writer.drain()
-                if json.loads(await reader.readline()) != {"saved": True}:
-                    raise StopBrowsing("worker_unavailable")
-    except StopBrowsing as exc:
-        reason = str(exc)
-    except asyncio.CancelledError:
-        reason = "cancelled"
-        raise
-    except TimeoutError:
-        reason = "worker_busy" if queued else "timeout"
-    except (OSError, EOFError, json.JSONDecodeError):
-        reason = "worker_unavailable"
-    finally:
-        timings.finish(task.task_id, planner.calls, evidence.conclude(reason))
-        if writer:
-            writer.close()
-            with suppress(OSError):
-                await writer.wait_closed()
-    return evidence.result(reason, report)
+def _browser_spec(model_factory, task: Task, report, directory: Path, *, preview: bool) -> ToolSpec:
+    """Bind the schema and a fresh driver factory to the current run."""
+
+    def create(args, steps, model_calls):
+        if task.scope.account_id is not None and not preview:
+            raise ValueError("public browser only")
+        planner = Planner(model_factory, task.goal)
+        planner.calls = model_calls
+        return BrowserDriver(
+            planner,
+            task,
+            args["target"],
+            report,
+            directory,
+            steps,
+            max_steps=MAX_BROWSER_STEPS,
+            max_calls=MAX_BROWSER_MODEL_CALLS,
+        )
+
+    @tool(description=PREVIEW_DESCRIPTION if preview else WEB_DESCRIPTION)
+    async def browser_use(target: str) -> str:
+        # Direct callers use the same nodes. AgentRuntime binds only the schema.
+        if task.scope.account_id is not None and not preview:
+            raise ValueError("public browser only")
+        return await run_step_tool(spec, task, {"target": target})
+
+    spec = ToolSpec(
+        tool=browser_use,
+        needs_approval=False,
+        stepper=StepSpec(
+            create=create,
+            max_steps=MAX_BROWSER_STEPS,
+            timeout=BROWSER_TIMEOUT,
+            allow_reopen=not preview and task.scope.account_id is None,
+        ),
+    )
+    return spec
+
+
+def browser_spec(model_factory, task: Task, report, directory: Path = SOCKET_DIR) -> ToolSpec:
+    """Register the public, read-only browser with the shared Runtime."""
+    return _browser_spec(model_factory, task, report, directory, preview=False)
 
 
 def browser_tool(model_factory, task: Task, report, directory: Path = SOCKET_DIR):
-    """Bind one public-only browser tool to this run, without a second AgentRuntime."""
-
-    @tool(description=WEB_DESCRIPTION)
-    async def browser_use(target: str) -> str:
-        if task.scope.account_id is not None:
-            raise ValueError("public browser only")
-        return await browse(model_factory, task, target, report, directory)
-
-    return browser_use
+    """Compatibility entry for direct, public-only tool calls."""
+    return browser_spec(model_factory, task, report, directory).tool
 
 
 async def run(
@@ -464,18 +296,9 @@ async def run(
 ) -> TaskResult:
     preview = PreviewModel(model, report)
 
-    @tool
-    async def browser_use(target: str) -> str:
-        """공개 사이트를 실제 브라우저로 열고 링크를 탐색해 최신 정보를 읽습니다.
-        사이트를 직접 열 때는 사용자가 준 HTTPS 주소를 그대로 넣으세요.
-        네이버 검색은 target에 짧은 검색어만 넣으세요. URL을 만들거나 개인정보를 포함하지 마세요.
-        일반 대화, 로그인, 공개 검색 이외의 양식 제출, 예약, 결제, 발송에는 사용할 수 없습니다.
-        """
-        return await browse(browser_factory, task, target, report, directory)
-
     agent = AgentRuntime(
         preview,
-        tools=[ToolSpec(tool=browser_use, needs_approval=False)],
+        tools=[_browser_spec(browser_factory, task, report, directory, preview=True)],
         max_tool_calls=1,
         max_model_calls=2,
     )

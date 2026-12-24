@@ -347,7 +347,8 @@ def test_sr_calendar_popup_returns_to_parent_with_verified_day():
             assert all(c.get("action") != "click" for c in v["controls"])
             evidence = Evidence()
             evidence.observe(v, "date")
-            assert "conditions_only" in evidence.result(None, lambda *_: None)
+            content, outcome = evidence.result(None, lambda *_: None)
+            assert "conditions_only" in content and outcome == "partial"
 
     asyncio.run(scenario())
 

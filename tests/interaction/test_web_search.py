@@ -8,6 +8,8 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 
+from app.integration.connectors import search as search_provider
+from app.interaction import web_search
 from app.interaction.web_search import SearchPreview, SearchSource, resolve_answer, search_tool
 from app.playground import app
 from app.runtime import runs
@@ -17,6 +19,8 @@ from .computer_use.test_preview import Script, task, tool
 
 @pytest.fixture
 def send(monkeypatch):
+    monkeypatch.delenv("WEB_SEARCH_PROVIDER", raising=False)
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
     monkeypatch.setenv("EXA_API_KEY", "fixture-only")
     mock = AsyncMock()
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", mock)
@@ -43,7 +47,7 @@ def test_public_search_through_agent(client, send, monkeypatch, browser):
         200,
         json={
             "results": [
-                {"url": "https://example.org/a", "title": "예시", "highlights": ["가" * 500]},
+                {"url": "https://example.org/a", "title": "예시", "highlights": ["가" * 1300]},
                 {"url": "javascript:alert(1)"},
                 {"url": "https://example.org/b?access_token=fixture-only"},
                 {"url": "https://example.org/c", "title": "bearer fixture-only"},
@@ -85,6 +89,7 @@ def test_public_search_through_agent(client, send, monkeypatch, browser):
     pos = events.index(searches[0])
     assert events[pos - 1]["event_type"] == "tool_started"
     assert events[pos + 2]["event_type"] == "tool_completed"
+    assert events[pos + 2]["tool_outcome"] == "succeeded"
     assert blocks[pos].startswith(f"id: {pos + 1}\nevent: search\n")
     replay = client.get(path + "/events", headers={"Last-Event-ID": str(pos + 1)})
     assert replay.text.startswith(f"id: {pos + 2}\nevent: search\n")
@@ -93,7 +98,10 @@ def test_public_search_through_agent(client, send, monkeypatch, browser):
     assert result["search"] == ready and result["message"] == "검색 완료"
     assert result["sources"] == ready["sources"]
     assert result["preview_url"] == "https://example.org/a"
-    assert "source_ids" in str(model.calls[2])
+    assert "source_ids" not in str(model.calls[1])
+    assert "2~6개 단어" in model.calls[1][1].text
+    assert model.calls[2][0] == model.calls[1][0]
+    assert model.calls[2][1].text.count(web_search.TEXT_ANSWER_RULES) == 1
     assert result["summary"]["model_calls"] == 2
     assert "찾아볼게요" not in str(model.calls)
 
@@ -105,7 +113,7 @@ def test_public_search_through_agent(client, send, monkeypatch, browser):
     result = model.calls[2][-1]
     assert isinstance(result, ToolMessage)
     assert json.loads(result.text)["sources"] == [
-        {"id": 1, "domain": "example.org", "title": "예시", "excerpt": "가" * 450, "date": ""}
+        {"id": 1, "domain": "example.org", "title": "예시", "excerpt": "가" * 1200, "date": ""}
     ]
     send.assert_awaited_once()
     request = send.await_args.args[0]
@@ -113,10 +121,74 @@ def test_public_search_through_agent(client, send, monkeypatch, browser):
     assert request.headers["x-api-key"] == "fixture-only"
     assert json.loads(request.content) == {
         "query": query,
-        "type": "lite",
-        "numResults": 5,
-        "contents": {"highlights": True},
+        "type": "auto",
+        "numResults": 8,
+        "contents": {"highlights": {"maxCharacters": 1200}},
     }
+
+
+@pytest.mark.parametrize(
+    "action", [None, tool("get_schedule", day="월요일"), tool("web_search", query="")]
+)
+def test_no_search_answer_rules_without_a_search_request(client, send, monkeypatch, action):
+    model = Script(*([action] if action else []), AIMessage(content="평소 답변"))
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    run = client.post("/runs", json={"message": "안녕"}).json()
+    path = "/runs/" + run["run_id"]
+    assert "event: search" not in client.get(path + "/events").text
+    result = client.get(path).json()
+    assert result["message"] == "평소 답변"
+    assert result["summary"]["model_calls"] == (2 if action else 1)
+    assert "web_search" in model.calls[0][0]
+    for messages in model.calls[1:]:
+        for marker in ("source_ids", "preview_id", "질문에 바로 답하는", "마크다운", "발췌만으로"):
+            assert marker not in str(messages)
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("code,status", [(200, "empty"), (503, "failed")])
+def test_attempted_search_keeps_answer_rules_without_sources(
+    client, send, monkeypatch, code, status
+):
+    model = Script(
+        tool("web_search", query="달 얼음"),
+        AIMessage(content='{"message":"확인하지 못했어요.","source_ids":[],"preview_id":null}'),
+    )
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    send.return_value = httpx.Response(code, json={"results": []})
+    run = client.post("/runs", json={"message": "달 얼음 찾아줘"}).json()
+    path = "/runs/" + run["run_id"]
+    client.get(path + "/events")
+    result = client.get(path).json()
+    assert result["search"]["status"] == status
+    assert result["message"] == "확인하지 못했어요." and result["sources"] == []
+    assert result["summary"]["model_calls"] == 2
+    assert "source_ids" not in str(model.calls[1])
+    assert model.calls[2][1].text.count(web_search.TEXT_ANSWER_RULES) == 1
+    send.assert_awaited_once()
+
+
+def test_all_eight_results_reach_model_and_last_can_be_cited(client, send, monkeypatch):
+    items = [
+        {"title": str(i), "url": f"https://example.org/{i}", "highlights": ["가" * 900, "나" * 600]}
+        for i in range(1, 9)
+    ]
+    send.return_value = httpx.Response(200, json={"results": items})
+    model = Script(
+        tool("web_search", query="달 얼음"),
+        AIMessage(content='{"message":"극지방에 있어요.","source_ids":[8],"preview_id":8}'),
+    )
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    run = client.post("/runs", json={"message": "달 얼음 찾아줘"}).json()
+    path = "/runs/" + run["run_id"]
+    client.get(path + "/events")
+    result = client.get(path).json()
+    sources = json.loads(model.calls[2][-1].text)["sources"]
+    assert [s["id"] for s in sources] == list(range(1, 9))
+    assert all(s["excerpt"] == "가" * 900 + " " + "나" * 299 for s in sources)
+    assert result["preview_url"] == items[-1]["url"]
+    assert result["sources"] == [{"title": "8", "url": items[-1]["url"]}]
+    send.assert_awaited_once()
 
 
 def test_selected_sources_are_resolved_once(client, send, monkeypatch):
@@ -183,13 +255,182 @@ def test_search_message_is_plain_text():
     assert sources == [source] and url == source.url
 
 
+@pytest.mark.parametrize(
+    "setting,tavily_key,exa_key,expected",
+    [
+        ("", True, True, "tavily"),
+        ("", True, False, "tavily"),
+        ("", False, True, "exa"),
+        ("", False, False, None),
+        ("tavily", False, True, None),
+        ("exa", True, False, None),
+        ("invalid", True, True, None),
+        (" EXA ", True, True, "exa"),
+        ("tavily", True, True, "tavily"),
+    ],
+)
+def test_server_selects_primary_and_does_not_retry_empty_results(
+    client, send, monkeypatch, setting, tavily_key, exa_key, expected
+):
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", setting)
+    monkeypatch.setenv("TAVILY_API_KEY", "fixture-t" if tavily_key else " ")
+    monkeypatch.setenv("EXA_API_KEY", "fixture-e" if exa_key else " ")
+    assert search_provider.provider() == expected
+    config = client.get("/config").json()
+    assert ("web_search" in [t["name"] for t in config["tools"]]) == bool(expected)
+    send.return_value = httpx.Response(200, json={"results": []})
+    results = asyncio.run(search_provider.search("moon ice"))
+    if expected is None:
+        assert results is None
+        send.assert_not_called()
+        return
+    assert results == []
+    send.assert_awaited_once()
+    request = send.await_args.args[0]
+    assert request.url.host == {"exa": "api.exa.ai", "tavily": "api.tavily.com"}[expected]
+    assert "language" not in json.loads(request.content)
+    if expected == "exa":
+        assert (
+            request.headers["x-api-key"] == "fixture-e" and "authorization" not in request.headers
+        )
+    else:
+        assert (
+            request.headers["authorization"] == "Bearer fixture-t"
+            and "x-api-key" not in request.headers
+        )
+
+
+def test_tavily_default_through_agent(client, send, monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "fixture-tavily")
+    model = Script(
+        tool("web_search", query="달 극지방 관측"),
+        AIMessage(content='{"message":"얼음을 관측했어요.","source_ids":[1],"preview_id":1}'),
+    )
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    send.return_value = httpx.Response(
+        200,
+        json={
+            "answer": "unused-answer",
+            "results": [
+                {
+                    "url": "https://example.org/a",
+                    "title": "달",
+                    "content": "가" * 1500,
+                    "published_date": "2026-01-02T00:00:00Z",
+                },
+                {"url": "javascript:alert(1)"},
+                {"url": "https://example.org/b?tavilyApiKey=fixture"},
+                {"url": "https://example.org/c", "content": "tvly-fixture"},
+            ],
+        },
+    )
+    run = client.post("/runs", json={"message": "달 극지방 관측 결과 찾아줘"}).json()
+    path = "/runs/" + run["run_id"]
+    events = client.get(path + "/events").text
+    result = client.get(path).json()
+    assert result["summary"]["model_calls"] == 2
+    assert result["message"] == "얼음을 관측했어요."
+    assert result["sources"] == [{"title": "달", "url": "https://example.org/a"}]
+    assert result["preview_url"] == "https://example.org/a"
+    assert result["search"]["acknowledgement"] == "찾아볼게요"
+    assert "질문에 바로 답하는" not in str(model.calls[1])
+    rules = model.calls[2][1].text
+    assert "질문에 바로 답하는 짧고 자연스러운 한 문장" in rules
+    assert "꼭 필요한 조건이나 이유가 있을 때만 한 문장을 더" in rules
+    assert "1~3문장" not in rules
+    assert "fixture" not in events and "가" * 10 not in events
+    assert "unused-answer" not in str(model.calls) and "fixture" not in str(model.calls)
+    assert json.loads(model.calls[2][-1].text)["sources"] == [
+        {
+            "id": 1,
+            "domain": "example.org",
+            "title": "달",
+            "excerpt": "가" * 1200,
+            "date": "2026-01-02",
+        }
+    ]
+    send.assert_awaited_once()
+    request = send.await_args.args[0]
+    assert str(request.url) == "https://api.tavily.com/search"
+    assert request.headers["authorization"] == "Bearer fixture-tavily"
+    assert "x-api-key" not in request.headers
+    assert json.loads(request.content) == {
+        "query": "달 극지방 관측",
+        "search_depth": "advanced",
+        "max_results": 8,
+        "chunks_per_source": 2,
+        "include_published_date": True,
+        "include_answer": False,
+        "include_raw_content": False,
+        "language": "ko",
+    }
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx.ReadTimeout("fixture-error"),
+        TimeoutError(),
+        httpx.Response(429, text="fixture-error"),
+        httpx.Response(503, text="fixture-error"),
+        httpx.Response(200, json={"results": [{"content": "missing URL"}]}),
+    ],
+)
+def test_tavily_failure_uses_exa_within_same_search(client, send, monkeypatch, failure):
+    monkeypatch.setenv("TAVILY_API_KEY", "fixture-tavily")
+    query = "달 극지방 관측"
+    model = Script(
+        tool("web_search", query=query),
+        AIMessage(content='{"message":"얼음을 관측했어요.","source_ids":[1],"preview_id":1}'),
+    )
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    item = {
+        "url": "https://example.org/moon",
+        "title": "달 관측",
+        "highlights": ["극지방에서", "얼음을 관측했다."],
+        "publishedDate": "2026-01-02T00:00:00Z",
+    }
+    send.side_effect = [failure, httpx.Response(200, json={"results": [item]})]
+    run = client.post("/runs", json={"message": "달 극지방 관측 결과 찾아줘"}).json()
+    path = "/runs/" + run["run_id"]
+    events = client.get(path + "/events").text
+    result = client.get(path).json()
+    primary, backup = [call.args[0] for call in send.await_args_list]
+    assert primary.url.host == "api.tavily.com" and backup.url.host == "api.exa.ai"
+    assert json.loads(primary.content)["query"] == json.loads(backup.content)["query"] == query
+    assert "authorization" not in backup.headers and backup.headers["x-api-key"] == "fixture-only"
+    assert events.count("event: search") == 2 and result["search"]["status"] == "ready"
+    assert "fixture" not in events and "fixture" not in str(model.calls)
+    assert result["summary"]["model_calls"] == 2
+    assert result["preview_url"] == item["url"]
+    assert model.calls[2][1].text.count(web_search.TEXT_ANSWER_RULES) == 1
+    assert json.loads(model.calls[2][-1].text) == {
+        "sources": [
+            {
+                "title": "달 관측",
+                "excerpt": "극지방에서 얼음을 관측했다.",
+                "date": "2026-01-02",
+                "id": 1,
+                "domain": "example.org",
+            }
+        ]
+    }
+
+
 def test_guard_and_parallel_limit(send):
     send.return_value = httpx.Response(200, json={"results": []})
 
     async def scenario():
         updates = []
         search = search_tool(updates.append)
-        for term in (" ", "https://example.org", "a" * 201, "010-0000-0000", "token=fixture"):
+        for term in (
+            " ",
+            "https://example.org",
+            "a" * 201,
+            "010-0000-0000",
+            "token=fixture",
+            "tvly-fixture",
+        ):
             assert "보내지 않았습니다" in await search.ainvoke({"query": term})
         assert not updates
         send.assert_not_called()
@@ -204,19 +445,35 @@ def test_guard_and_parallel_limit(send):
 
 
 @pytest.mark.parametrize("status", [200, 401, 429, 500, None])
-def test_failure_has_no_raw_body_or_key(send, status):
+@pytest.mark.parametrize(
+    "provider,exa_key,hosts",
+    [
+        ("tavily", False, ["api.tavily.com"]),
+        ("exa", True, ["api.exa.ai"]),
+        ("tavily", True, ["api.tavily.com", "api.exa.ai"]),
+    ],
+)
+def test_failure_has_no_raw_body_or_key(send, status, provider, exa_key, hosts, monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "fixture-only")
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", provider)
+    if not exa_key:
+        monkeypatch.delenv("EXA_API_KEY")
     if status:
         send.return_value = httpx.Response(status, text="fixture-only")
     else:
         send.side_effect = httpx.ReadTimeout("fixture-only")
     updates = []
-    result = asyncio.run(search_tool(updates.append).ainvoke({"query": "서울 날씨"}))
+    call = {"type": "tool_call", "name": "web_search", "args": {"query": "서울 날씨"}, "id": "s"}
+    result = asyncio.run(search_tool(updates.append).ainvoke(call))
+    assert [attempt.args[0].url.host for attempt in send.await_args_list] == hosts
+    assert result.status == "success" and result.artifact == "failed"
+    assert "실패" in result.text and "fixture-only" not in str(result)
     assert [u.status for u in updates] == ["searching", "failed"]
     assert not updates[-1].sources and "fixture-only" not in str(updates)
-    assert "실패" in result and "fixture-only" not in result
 
 
-def test_search_polling_before_exa_returns_and_cancel(client, send, monkeypatch):
+def test_search_polling_before_results_and_cancel(client, send, monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "fixture-tavily")
     started = Event()
 
     async def pause(request):
@@ -239,11 +496,15 @@ def test_search_polling_before_exa_returns_and_cancel(client, send, monkeypatch)
     assert stopped["status"] == "cancelled" and stopped["search"] is None
     events = client.get(path + "/events").text
     assert events.count("event: search") == 1 and "tool_cancelled" in events
+    send.assert_awaited_once()
 
 
 def test_voice_search_has_no_text_acknowledgement(client, send, monkeypatch):
     class VoiceScript(Script):
         async def astream(self, messages, *, max_tokens):
+            assert "출처 URL만" in messages[1].text
+            assert "질문에 바로 답하는" not in messages[1].text
+            assert "source_ids" not in str(messages)
             yield AIMessageChunk(content="검색을 마쳤어요.")
 
     monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
@@ -260,6 +521,7 @@ def test_voice_search_has_no_text_acknowledgement(client, send, monkeypatch):
     assert result["search"]["acknowledgement"] is None
     assert result.get("sources") is None and result.get("preview_url") is None
     assert "source_ids" not in str(model.calls)
+    assert "출처 URL만" not in str(model.calls[1])
     send.assert_awaited_once()
 
 
@@ -280,6 +542,7 @@ def test_restore_search_while_generating_answer(send, monkeypatch):
         restored = (await runs.restore_runs(run.storage, None))[run.id]
         await restored.worker
         assert restored.view().message == "완료" and restored.view().search == preview
+        assert model.calls[-1][1].text.count(web_search.TEXT_ANSWER_RULES) == 1
         assert sum(e.startswith("event: search") for e in restored.events) == 2
         send.assert_awaited_once()
 

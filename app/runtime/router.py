@@ -15,10 +15,9 @@ from app.interaction.computer_use import transport
 from app.interaction.voice import VoiceCharacter
 
 from .checkpoint import open_storage
-from .runs import Mode, Run, RunView, restore_runs
+from .runs import Mode, Run, RunView, restore_runs, run_capacity
 
 MAX_RUNS = 50
-MAX_ACTIVE = 4
 NOT_FOUND = {404: {"description": "실행 기록이 없거나 만료되었습니다."}}
 
 
@@ -66,8 +65,8 @@ class DecideRun(BaseModel):
     edits: dict[str, str] | None = Field(default=None, description="승인할 때 수정할 도구 인자")
 
 
-def check_capacity(runs: dict[UUID, Run]) -> None:
-    if sum(run.active for run in runs.values()) >= MAX_ACTIVE:
+def check_capacity() -> None:
+    if run_capacity().full:
         raise HTTPException(429, "실행 중인 요청이 많습니다. 잠시 후 다시 시도하세요.")
 
 
@@ -98,7 +97,7 @@ CurrentRun = Annotated[Run, Depends(get_run)]
 )
 async def start_run(body: StartRun, request: Request) -> RunView:
     runs: dict[UUID, Run] = request.state.runs
-    check_capacity(runs)
+    check_capacity()
     if len(runs) >= MAX_RUNS:
         oldest = next((key for key, run in runs.items() if run.result is not None), None)
         if oldest is None:
@@ -159,14 +158,14 @@ async def events(run: CurrentRun, last_event_id: Annotated[int, Header(ge=0)] = 
         429: {"description": "동시 실행 한도 초과"},
     },
 )
-async def decide_run(body: DecideRun, run: CurrentRun, request: Request) -> RunView:
+async def decide_run(body: DecideRun, run: CurrentRun) -> RunView:
     approval = run.approval
     if not run.waiting or approval.approval_id != body.approval_id:
         raise HTTPException(409, "이미 처리했거나 만료된 요청입니다.")
     if datetime.now(UTC) >= approval.expires_at:
         run.decide(ApprovalStatus.EXPIRED)
         raise HTTPException(409, "이미 처리했거나 만료된 요청입니다.")
-    check_capacity(request.state.runs)
+    check_capacity()
     try:
         run.decide(ApprovalStatus.APPROVED if body.approve else ApprovalStatus.REJECTED, body.edits)
     except ValueError:

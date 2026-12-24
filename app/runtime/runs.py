@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import UUID, uuid4
+from weakref import WeakKeyDictionary
 
 from pydantic import BaseModel
 
@@ -23,10 +24,11 @@ from app.contracts import (
 from app.contracts.interfaces import ToolSpec
 from app.core.config import BEDROCK_THROTTLE_DELAYS, MEMORY_ANSWER_MAX_TOKENS, BedrockConfigError
 from app.core.throttling import throttled
-from app.integration.connectors import exa
+from app.integration import public_tools
+from app.integration.connectors import search as search_provider
 from app.interaction import web_search
 from app.interaction.computer_use import transport
-from app.interaction.computer_use.agent import WEB_RULES, browser_tool, build_browser_model
+from app.interaction.computer_use.agent import WEB_RULES, browser_spec, build_browser_model
 from app.interaction.phone import PHONE_RULES, PhoneService, phone_tool
 from app.interaction.voice import VoiceCharacter, VoiceOutput
 from app.memory import conversation
@@ -39,11 +41,45 @@ from .trace import RunTrace
 logger = logging.getLogger(__name__)
 Mode = Literal["mock", "bedrock"]
 RUNS = ("runs",)
+MAX_ACTIVE = 8
 ENDED = {
     AgentEventType.TASK_COMPLETED,
     AgentEventType.TASK_FAILED,
     AgentEventType.TASK_CANCELLED,
 }
+
+
+class RunCapacity:
+    """단일 이벤트 루프에서 예약 순서대로 실행한다. 한도 확인과 예약 사이에는 양보하지 않는다."""
+
+    def __init__(self) -> None:
+        self._order: list[asyncio.Event] = []
+
+    @property
+    def full(self) -> bool:
+        return len(self._order) >= MAX_ACTIVE
+
+    def reserve(self) -> asyncio.Event:
+        slot = asyncio.Event()
+        if not self.full:
+            slot.set()
+        self._order.append(slot)
+        return slot
+
+    def release(self, slot: asyncio.Event) -> None:
+        self._order.remove(slot)
+        if slot.is_set() and self.full:
+            self._order[MAX_ACTIVE - 1].set()
+
+
+_capacities: WeakKeyDictionary[asyncio.AbstractEventLoop, RunCapacity] = WeakKeyDictionary()
+
+
+def run_capacity() -> RunCapacity:
+    loop = asyncio.get_running_loop()
+    if loop not in _capacities:
+        _capacities[loop] = RunCapacity()
+    return _capacities[loop]
 
 
 class Lookup(BaseModel):
@@ -149,6 +185,7 @@ class Run:
         self.preview_url: str | None = None
         self.changed = asyncio.Event()
         self.worker: asyncio.Task | None = None
+        self._slot: asyncio.Event | None = None
 
     @classmethod
     def restore(cls, record: RunRecord, phone: PhoneService | None, storage: Storage) -> "Run":
@@ -169,7 +206,27 @@ class Run:
         return run
 
     def _launch(self) -> None:
-        self.worker = asyncio.create_task(self._execute())
+        previous = self.worker
+        slot = self._slot = run_capacity().reserve()
+
+        async def execute():
+            # 승인안 저장이 결정보다 늦게 덮어쓰지 않도록 이전 작업을 먼저 끝낸다.
+            if previous is not None:
+                await asyncio.gather(previous, return_exceptions=True)
+                if self.result is not None:  # 이전 작업이 저장 중 실패하거나 취소됨
+                    return
+            await slot.wait()
+            await self._execute()
+
+        self.worker = asyncio.create_task(execute())
+        # 코루틴에 진입하기 전에 취소돼도 반환한다.
+        self.worker.add_done_callback(lambda _: self._release(slot))
+
+    def _release(self, slot: asyncio.Event) -> None:
+        # 승인 대기 직후 재개됐다면 이전 worker가 새 자리를 반환하면 안 된다.
+        if self._slot is slot:
+            self._slot = None
+            run_capacity().release(slot)
 
     def _search_progress(self, preview: web_search.SearchPreview) -> None:
         if self.voice_character is None:
@@ -186,7 +243,7 @@ class Run:
     @property
     def active(self) -> bool:
         """동시 실행 한도에 포함되는지. 승인을 기다리는 실행은 자리를 차지하지 않는다."""
-        return self.result is None and not self.waiting
+        return self._slot is not None and self._slot.is_set()
 
     def view(self, after: int | None = None) -> RunView:
         status = TaskStatus.WAITING_APPROVAL if self.waiting else TaskStatus.RUNNING
@@ -273,26 +330,36 @@ class Run:
         if self.mode == "bedrock" and self.phone:
             rules.append(PHONE_RULES)
             tools.append(phone_tool(self.phone))
-        search = self.mode == "bedrock" and self.task.scope.account_id is None and exa.enabled()
+        search = (
+            self.mode == "bedrock"
+            and self.task.scope.account_id is None
+            and search_provider.provider() is not None
+        )
         if search:
             rules.append(web_search.RULES)
-            text_search = self.voice_character is None
-            if text_search:
-                rules.append(web_search.TEXT_ANSWER_RULES)
-            else:
-                rules.append(
-                    "관련 있는 근거와 출처 URL만 간결하게 답하세요. "
-                    "개수를 지정하지 않은 업체 추천은 최대 3곳까지 이름, 이유 한 줄, 출처 링크만 적으세요."
-                )
-            tool = web_search.search_tool(self._search_progress, numbered=text_search)
+            tool = web_search.search_tool(
+                self._search_progress, numbered=self.voice_character is None
+            )
             tools.append(ToolSpec(tool=tool, needs_approval=False))
         if self.mode == "bedrock" and transport.enabled():
             rules.append(web_search.BROWSER_RULES if search else WEB_RULES)
-            browser = browser_tool(
-                build_browser_model, self.task, self._browser_progress, transport.SOCKET_DIR
+            tools.append(
+                browser_spec(
+                    build_browser_model, self.task, self._browser_progress, transport.SOCKET_DIR
+                )
             )
-            tools.append(ToolSpec(tool=browser, needs_approval=False))
         return tools, rules
+
+    def _search_answer_rules(self) -> str | None:
+        # 검색어 거부나 승인 대기로 보류된 호출에는 실제 검색 결과가 없다.
+        if self.search is None or self.search.status == "searching":
+            return None
+        style = (
+            web_search.TEXT_ANSWER_RULES
+            if self.voice_character is None
+            else web_search.VOICE_ANSWER_RULES
+        )
+        return f"{web_search.ANSWER_RULES}\n{style}"
 
     async def _execute(self) -> None:
         output = (
@@ -308,6 +375,11 @@ class Run:
             # SDK 인증 확인 중에도 다른 요청과 취소를 처리할 수 있게 한다.
             model = await asyncio.to_thread(build_model, self.mode)
             tools, rules = self._tools()
+            if self.mode == "bedrock" and self.task.scope.account_id is None:
+                public = await public_tools.select(self.task.goal)
+                if public:
+                    tools.extend(public)
+                    rules.append(public_tools.RULES)
             context = None
             # 승인을 받은 뒤에는 고른 기억이 저장된 대화에 이미 들어 있다.
             if self.mode == "bedrock" and conversation.enabled() and self.approval is None:
@@ -332,6 +404,7 @@ class Run:
             agent = AgentRuntime(
                 model,
                 tools=tools,
+                answer_rules=self._search_answer_rules,
                 checkpointer=self.storage.saver,
                 throttle_delays=BEDROCK_THROTTLE_DELAYS if self.mode == "bedrock" else (),
             )
@@ -373,6 +446,8 @@ class Run:
 
     def _wait_for_decision(self) -> None:
         self.waiting = True
+        if self._slot is not None:
+            self._release(self._slot)
         seconds = (self.approval.expires_at - datetime.now(UTC)).total_seconds()
         self.expiry = asyncio.get_running_loop().call_later(
             max(0, seconds), self.decide, ApprovalStatus.EXPIRED
@@ -394,18 +469,12 @@ class Run:
         self.expiry.cancel()
         self.waiting = False
         self.approval = self.approval.model_copy(update={"status": status, "action": action})
-        previous = self.worker
-
-        async def resume():
-            # 승인안 저장이 아직 끝나지 않았다면 결정보다 늦게 덮어쓰지 않도록 기다린다.
-            if previous is not None:
-                await asyncio.gather(previous, return_exceptions=True)
-            await self._execute()
-
-        self.worker = asyncio.create_task(resume())
+        self._launch()
         return True
 
     async def cancel(self) -> None:
+        # 이전 worker가 중단되는 사이에 새 결정이 실행을 재개하지 못하게 한다.
+        self.waiting = False
         if self.expiry:
             self.expiry.cancel()
         await self._stop()
