@@ -1,10 +1,11 @@
 """받은 소식을 먼저 저장하고, 저장된 것을 하나씩 꺼내 판단한 뒤 사건으로 묶는다.
 
-판단과 묶기는 프로그램 하나가 맡는다고 본다. 여럿이 함께 꺼내면 같은 소식을 두 번 처리할 수 있다.
+판단과 묶기는 한 번에 하나씩만 실행한다. 모델을 기다리는 동안 다른 실행이 시작되면, 같은 프로그램
+안에서도 같은 소식을 두 번 처리할 수 있다.
 """
 
+import asyncio
 import logging
-import time
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -15,15 +16,18 @@ import sqlalchemy as sa
 from langchain_core.language_models import BaseChatModel
 
 from app.contracts import Event, Scope
+from app.core.usage import UsageTracker
 
 from .detection import (
     RETRYABLE,
     ModelUnavailable,
     Mute,
+    Sleep,
     Unknown,
     UnknownReason,
     read,
     skip_reason,
+    track_usage,
     understand,
 )
 from .grouping import Candidate, Entry, match
@@ -192,13 +196,13 @@ class Inbox:
                 conn.execute(notices.insert(), rows)
         return len(rows)
 
-    def judge(
+    async def judge(
         self,
         model: BaseChatModel,
         mutes_of: Callable[[Scope], Collection[Mute]] = _no_mutes,
-        sleep: Callable[[float], None] = time.sleep,
-    ) -> None:
-        """아직 판단하지 않은 소식을 받은 순서대로 한 번씩 판단한다.
+        sleep: Sleep = asyncio.sleep,
+    ) -> UsageTracker:
+        """아직 판단하지 않은 소식을 받은 순서대로 한 번씩 판단하고 모델 사용량을 돌려준다.
 
         하나가 끝날 때마다 저장하므로 도중에 멈춰도 끝난 것은 다시 판단하지 않는다.
         """
@@ -208,22 +212,24 @@ class Inbox:
                 .where(notices.c.outcome.is_(None))
                 .order_by(notices.c.received_at, notices.c.occurred_at)
             ).all()
-        for index, event_id in enumerate(pending):
-            # 모델의 답을 기다리는 동안 DB 연결을 붙잡지 않도록 읽기와 저장을 따로 한다.
-            event, attempts = self._load(event_id)
-            try:
-                result = self._judge_one(event, attempts, model, mutes_of, sleep)
-            except ModelUnavailable as error:
-                logger.error(
-                    "모델을 부를 수 없어 소식 %d개를 남겨 둠: %s", len(pending) - index, error
-                )
-                return
-            with self._engine.begin() as conn:
-                conn.execute(
-                    notices.update()
-                    .where(notices.c.event_id == event_id, notices.c.outcome.is_(None))
-                    .values(**result)
-                )
+        with track_usage() as usage:
+            for index, event_id in enumerate(pending):
+                # 모델의 답을 기다리는 동안 DB 연결을 붙잡지 않도록 읽기와 저장을 따로 한다.
+                event, attempts = self._load(event_id)
+                try:
+                    result = await self._judge_one(event, attempts, model, mutes_of, sleep)
+                except ModelUnavailable as error:
+                    logger.error(
+                        "모델을 부를 수 없어 소식 %d개를 남겨 둠: %s", len(pending) - index, error
+                    )
+                    break
+                with self._engine.begin() as conn:
+                    conn.execute(
+                        notices.update()
+                        .where(notices.c.event_id == event_id, notices.c.outcome.is_(None))
+                        .values(**result)
+                    )
+        return usage
 
     def _load(self, event_id: UUID) -> tuple[Event, int]:
         with self._engine.connect() as conn:
@@ -234,7 +240,7 @@ class Inbox:
             )
         return _event(row), row["attempts"]
 
-    def _judge_one(self, event, attempts, model, mutes_of, sleep) -> dict[str, object]:
+    async def _judge_one(self, event, attempts, model, mutes_of, sleep) -> dict[str, object]:
         """저장할 값을 돌려준다. outcome이 없으면 다음 judge에서 다시 판단한다."""
         done = {"attempts": attempts + 1, "judged_at": self._now()}
         try:
@@ -244,7 +250,7 @@ class Inbox:
             return done | {"outcome": Outcome.UNKNOWN, "reason": reason}
         if reason := skip_reason(notice, mutes_of(event.scope)):
             return done | {"outcome": Outcome.SKIPPED, "reason": reason}
-        result = understand(notice, model, sleep)
+        result = await understand(notice, model, sleep)
         if isinstance(result, Unknown):
             if result.retryable and attempts + 1 < MAX_ATTEMPTS:
                 return {"attempts": attempts + 1}
@@ -256,8 +262,8 @@ class Inbox:
             "deadline": result.deadline,
         }
 
-    def group(self, model: BaseChatModel, sleep: Callable[[float], None] = time.sleep) -> None:
-        """판단이 끝난 소식을 발생한 순서대로 사건에 넣는다.
+    async def group(self, model: BaseChatModel, sleep: Sleep = asyncio.sleep) -> UsageTracker:
+        """판단이 끝난 소식을 발생한 순서대로 사건에 넣고 모델 사용량을 돌려준다.
 
         하나가 끝날 때마다 저장하므로 도중에 멈춰도 이어서 한다. 소식의 판단 결과는 바꾸지 않는다.
         """
@@ -267,27 +273,31 @@ class Inbox:
                 .where(notices.c.outcome.in_(_GROUPED), notices.c.case_id.is_(None))
                 .order_by(notices.c.occurred_at, notices.c.received_at)
             ).all()
-        for index, event_id in enumerate(pending):
-            with self._engine.connect() as conn:
-                row = (
-                    conn.execute(sa.select(notices).where(notices.c.event_id == event_id))
-                    .mappings()
-                    .one()
-                )
-                candidates = self._open_cases(conn, row)
-            try:
-                result = self._group_one(row, candidates, model, sleep)
-            except ModelUnavailable as error:
-                logger.error(
-                    "모델을 부를 수 없어 묶을 소식 %d개를 남겨 둠: %s", len(pending) - index, error
-                )
-                return
-            with self._engine.begin() as conn:
-                conn.execute(
-                    notices.update()
-                    .where(notices.c.event_id == event_id, notices.c.case_id.is_(None))
-                    .values(**result)
-                )
+        with track_usage() as usage:
+            for index, event_id in enumerate(pending):
+                with self._engine.connect() as conn:
+                    row = (
+                        conn.execute(sa.select(notices).where(notices.c.event_id == event_id))
+                        .mappings()
+                        .one()
+                    )
+                    candidates = self._open_cases(conn, row)
+                try:
+                    result = await self._group_one(row, candidates, model, sleep)
+                except ModelUnavailable as error:
+                    logger.error(
+                        "모델을 부를 수 없어 묶을 소식 %d개를 남겨 둠: %s",
+                        len(pending) - index,
+                        error,
+                    )
+                    break
+                with self._engine.begin() as conn:
+                    conn.execute(
+                        notices.update()
+                        .where(notices.c.event_id == event_id, notices.c.case_id.is_(None))
+                        .values(**result)
+                    )
+        return usage
 
     def _open_cases(self, conn: sa.Connection, new) -> list[Candidate]:
         """그 사용자의 진행 중인 사건. 최근에 소식이 온 것부터 돌려준다.
@@ -347,10 +357,10 @@ class Inbox:
             for case_id, found in shown[:MAX_CASES]
         ]
 
-    def _group_one(self, row, candidates, model, sleep) -> dict[str, object]:
+    async def _group_one(self, row, candidates, model, sleep) -> dict[str, object]:
         """저장할 값을 돌려준다. case_id가 없으면 다음 group에서 다시 묶는다."""
         attempts = row["group_attempts"] + 1
-        answer = match(
+        answer = await match(
             row["source"], row["occurred_at"], row["what"], row["clues"], candidates, model, sleep
         )
         alone = {"group_attempts": attempts, "case_id": uuid4()}

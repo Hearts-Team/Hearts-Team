@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta
 from uuid import uuid4
 
@@ -9,7 +10,7 @@ from app.proactivity.detection import Meaning, Mute
 from app.proactivity.inbox import MAX_ATTEMPTS, PAYLOAD_RETENTION, Outcome, notices
 
 from .conftest import NOW
-from .test_detection import BROKEN, OK, ScriptedModel, aws_error
+from .test_detection import BROKEN, OK, REJECTED, ScriptedModel, aws_error, no_wait
 
 SCOPE = Scope(user_id=uuid4(), assistant_id=uuid4(), account_id=uuid4())
 
@@ -56,7 +57,7 @@ def says(what, needed=True, clues="", deadline=None):
 
 def judge(inbox, *results, **kwargs):
     model = ScriptedModel(*results)
-    inbox.judge(model, sleep=lambda _: None, **kwargs)
+    asyncio.run(inbox.judge(model, sleep=no_wait, **kwargs))
     return len(model.prompts)
 
 
@@ -166,6 +167,29 @@ def test_unavailable_model_leaves_notices_without_using_up_attempts(open_inbox, 
 
     judge(open_inbox(), OK, OK)
     assert [row["outcome"] for row in rows(url)] == [Outcome.NEEDED] * 2
+
+
+def test_wrong_model_setting_leaves_every_notice_to_be_judged_after_the_fix(
+    open_inbox, url, caplog
+):
+    open_inbox().receive([make_event("비밀"), make_event("비밀", "2030-04-08T12:00:00+09:00")])
+    for _ in range(MAX_ATTEMPTS + 1):
+        assert judge(open_inbox(), REJECTED, REJECTED) == 2
+    assert [(row["outcome"], row["attempts"]) for row in rows(url)] == [(None, 0)] * 2
+    assert "소식 2개를 남겨 둠: ValidationException" in caplog.text
+    assert "비밀" not in caplog.text
+
+    judge(open_inbox(), OK, OK)
+    assert [row["outcome"] for row in rows(url)] == [Outcome.NEEDED] * 2
+
+
+def test_one_rejected_notice_does_not_block_the_rest(open_inbox, url):
+    open_inbox().receive([make_event(), make_event(at="2030-04-08T12:00:00+09:00")])
+    assert judge(open_inbox(), REJECTED, OK, OK) == 3
+    assert [(row["outcome"], row["reason"]) for row in rows(url)] == [
+        (Outcome.UNKNOWN, "모델이 입력을 거절함"),
+        (Outcome.NEEDED, None),
+    ]
 
 
 def test_result_and_deadline_are_stored(open_inbox, url):

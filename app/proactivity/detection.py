@@ -1,9 +1,11 @@
 """도움이 필요한 사건 탐지."""
 
+import asyncio
 import json
 import logging
-import time
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+import re
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from zoneinfo import ZoneInfo
@@ -11,11 +13,16 @@ from zoneinfo import ZoneInfo
 from botocore.exceptions import ClientError, HTTPClientError
 from botocore.exceptions import ConnectionError as BotoConnectionError
 from langchain_core.language_models import BaseChatModel
+from langchain_core.runnables import Runnable
 from pydantic import AwareDatetime, BaseModel, Field, JsonValue, ValidationError
 
 from app.contracts import Event
+from app.core.bedrock_limiter import BedrockQueueTimeout, is_throttled
+from app.core.usage import UsageTracker, active_usage, model_step
 
 logger = logging.getLogger(__name__)
+
+type Sleep = Callable[[float], Awaitable[None]]
 
 # 사용자가 모두 한국에 있다고 본다. '오늘'처럼 시간대가 없는 표현을 이 시간대로 해석한다.
 USER_TIMEZONE = ZoneInfo("Asia/Seoul")
@@ -23,8 +30,12 @@ USER_TIMEZONE = ZoneInfo("Asia/Seoul")
 # 단위는 글자 수다. 20,000자 글 하나를 Ergo 1.0으로 읽는 데 약 $0.012가 든다(2026-12-24).
 MAX_VALUE = 20_000
 MAX_TEXT = 30_000
-# 첨부 파일처럼 글이 아닌 데이터는 읽어도 뜻이 없고 비용만 들어 앞부분만 남긴다.
+# 첨부 파일처럼 글자로 바꿔 적은 데이터는 읽어도 뜻이 없고 비용만 들어 앞부분만 남긴다.
 DATA_PREVIEW = 100
+# base64에 쓰는 글자만 있는 값. JSON, CSV, 주소 목록은 다른 기호가 있어 글로 읽는다.
+ENCODED = re.compile(r"(?:data:[^,\s]{1,100},)?([A-Za-z0-9+/=_\-\s]+)")
+# base64로 적은 JPEG, PNG, GIF, WebP의 첫 글자들. 파일의 첫 바이트가 정해져 있어 늘 같다.
+PICTURES = ("/9j/", "_9j_", "iVBORw0KGgo", "R0lGOD", "UklGR")
 
 
 @dataclass(frozen=True)
@@ -61,9 +72,12 @@ def _quote(value: JsonValue) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _is_data(value: str) -> bool:
-    """base64처럼 띄어쓰기 없이 길게 이어진 값인가. 띄어쓰지 않는 언어의 글은 ASCII가 아니다."""
-    return len(value) > 500 and value.isascii() and len(value) / len(value.split() or [""]) > 50
+def _encoded(value: str) -> str | None:
+    """base64처럼 띄어쓰기 없이 길게 이어진 데이터면 그 내용을, 글이면 None을 돌려준다."""
+    if len(value) <= 500 or len(value) / len(value.split() or [""]) <= 50:
+        return None
+    found = ENCODED.fullmatch(value)
+    return found and found[1]
 
 
 def read(event: Event) -> Notice:
@@ -72,8 +86,12 @@ def read(event: Event) -> Notice:
     size = 0
     truncated = False
     for name, value in _fields(event.payload) if event.payload else ():
-        if isinstance(value, str) and _is_data(value):
-            line = f"{_quote(value[:DATA_PREVIEW])} (글이 아닌 데이터, 원래 {len(value)}자)"
+        if isinstance(value, str) and (data := _encoded(value)):
+            # 사진이라고 확인된 것만 다 읽은 것으로 본다. 나머지는 뒤에 글이 있을 수 있다.
+            picture = data.startswith(PICTURES)
+            kind = "사진 데이터" if picture else "앞부분만 적은 데이터"
+            line = f"{_quote(value[:DATA_PREVIEW])} ({kind}, 원래 {len(value)}자)"
+            truncated = truncated or not picture
         elif isinstance(value, str) and len(value) > MAX_VALUE:
             line = f"{_quote(value[:MAX_VALUE])} (잘림, 원래 {len(value)}자)"
             truncated = True
@@ -236,7 +254,11 @@ class Unknown:
 
 
 class ModelUnavailable(Exception):
-    """로그인 만료나 권한 문제처럼 사람이 고칠 때까지 모델을 부를 수 없다."""
+    """로그인 만료나 틀린 모델 설정처럼 사람이 고칠 때까지 모델을 부를 수 없다."""
+
+
+# 설정이 맞으면 거절될 이유가 없는 짧은 입력. 소식의 내용은 넣지 않는다.
+PROBE = [("system", "정해진 형식으로 아무 답이나 하세요."), ("human", "확인")]
 
 
 RULES = """사용자에게 온 소식을 읽고 사용자가 알아야 하는 일인지 판단하세요.
@@ -267,8 +289,11 @@ def _error_code(error: Exception) -> str:
 
 
 def _is_transient(error: Exception) -> bool:
-    return isinstance(error, (HTTPClientError, BotoConnectionError)) or (
-        _error_code(error) in TRANSIENT_CODES
+    # BedrockQueueTimeout은 채팅과 브라우저가 자리를 모두 쓰고 있어 보내지 못한 것이다.
+    return (
+        isinstance(error, (HTTPClientError, BotoConnectionError, BedrockQueueTimeout))
+        or is_throttled(error)
+        or _error_code(error) in TRANSIENT_CODES
     )
 
 
@@ -280,52 +305,85 @@ def _format_problem(error: Exception | None) -> str:
     return type(error).__name__ if error else "답이 없음"
 
 
-def ask[Answer: BaseModel](
+@contextmanager
+def track_usage() -> Iterator[UsageTracker]:
+    """안에서 부른 모델의 사용량을 모은다. 이미 모으고 있는 실행이 있으면 거기에 더한다."""
+    if (running := active_usage.get()) is not None:
+        yield running
+        return
+    usage = UsageTracker()
+    token = active_usage.set(usage)
+    try:
+        yield usage
+    finally:
+        active_usage.reset(token)
+
+
+async def _why_rejected(asker: Runnable) -> UnknownReason:
+    """거절된 까닭이 그 입력인지 모델 설정인지 짧은 입력을 보내 가린다.
+
+    모델 ID가 틀려도, 입력이 너무 길어도 같은 ValidationException이 온다. 오류의 문구는 정해진
+    값이 아니어서 언제든 바뀔 수 있으므로 문구로 가리지 않는다.
+    """
+    try:
+        await asker.ainvoke(PROBE)
+    except Exception as error:
+        if _is_transient(error):
+            # 아직 가리지 못했으므로 소식 탓으로 확정하지 않고 다음에 다시 묻는다.
+            return UnknownReason.NO_RESPONSE
+        code = _error_code(error)
+        raise ModelUnavailable(f"{code} (짧은 입력도 거절됨, 모델 설정 확인 필요)") from error
+    return UnknownReason.REJECTED
+
+
+async def ask[Answer: BaseModel](
     model: BaseChatModel,
     schema: type[Answer],
     messages: list[tuple[str, str]],
-    sleep: Callable[[float], None] = time.sleep,
+    sleep: Sleep = asyncio.sleep,
 ) -> Answer | UnknownReason:
     """LLM의 답을 schema로 받는다. 답을 쓸 수 없으면 그 이유를 돌려준다.
 
     사람이 고쳐야 하는 실패는 다른 소식도 모두 실패하므로 ModelUnavailable을 낸다.
+    동시 호출 제한은 공통 모델(app/core/llm.py)이 비동기 호출에만 적용한다.
     """
     asker = model.with_structured_output(schema, include_raw=True)
     delays = iter(RETRY_DELAYS)
     format_retries = FORMAT_RETRIES
-    while True:
-        try:
-            reply = asker.invoke(messages)
-        except Exception as error:
-            if _error_code(error) == "ValidationException":
-                # 이 소식의 입력만 거절된 것일 수 있어 다른 소식까지 멈추지 않는다.
-                return UnknownReason.REJECTED
-            if not _is_transient(error):
-                raise ModelUnavailable(_error_code(error)) from error
-            delay = next(delays, None)
-            if delay is None:
-                return UnknownReason.NO_RESPONSE
-            sleep(delay)
-            continue
+    # 처음 보낸 것과 다시 보낸 것을 모두 판단 한 번으로 센다.
+    with model_step():
+        while True:
+            try:
+                reply = await asker.ainvoke(messages)
+            except Exception as error:
+                if _error_code(error) == "ValidationException":
+                    return await _why_rejected(asker)
+                if not _is_transient(error):
+                    raise ModelUnavailable(_error_code(error)) from error
+                delay = next(delays, None)
+                if delay is None:
+                    return UnknownReason.NO_RESPONSE
+                await sleep(delay)
+                continue
 
-        if reply["raw"].response_metadata.get("stopReason") == "max_tokens":
-            return UnknownReason.CUT_OFF
-        if reply["parsed"] is not None:
-            return reply["parsed"]
-        problem = _format_problem(reply.get("parsing_error"))
-        logger.warning("%s의 형식이 틀린 답: %s", schema.__name__, problem)
-        if format_retries == 0:
-            return UnknownReason.BAD_FORMAT
-        format_retries -= 1
+            if reply["raw"].response_metadata.get("stopReason") == "max_tokens":
+                return UnknownReason.CUT_OFF
+            if reply["parsed"] is not None:
+                return reply["parsed"]
+            problem = _format_problem(reply.get("parsing_error"))
+            logger.warning("%s의 형식이 틀린 답: %s", schema.__name__, problem)
+            if format_retries == 0:
+                return UnknownReason.BAD_FORMAT
+            format_retries -= 1
 
 
-def understand(
-    notice: Notice, model: BaseChatModel, sleep: Callable[[float], None] = time.sleep
+async def understand(
+    notice: Notice, model: BaseChatModel, sleep: Sleep = asyncio.sleep
 ) -> Meaning | Unknown:
     """소식 하나의 뜻을 LLM에 물어본다. 답을 쓸 수 없으면 Unknown을 돌려준다."""
     if not notice.text:
         return Unknown(notice, UnknownReason.EMPTY)
-    meaning = ask(model, Meaning, _messages(notice), sleep)
+    meaning = await ask(model, Meaning, _messages(notice), sleep)
     if isinstance(meaning, UnknownReason):
         return Unknown(notice, meaning)
     if meaning.needed is None:
@@ -339,15 +397,18 @@ def understand(
     return meaning
 
 
-def understand_all(
-    notices: Sequence[Notice], model: BaseChatModel, sleep: Callable[[float], None] = time.sleep
+async def understand_all(
+    notices: Sequence[Notice], model: BaseChatModel, sleep: Sleep = asyncio.sleep
 ) -> tuple[list[Understood], list[Unknown], list[Notice]]:
-    """뜻을 파악한 소식, 모르는 소식, 모델을 부를 수 없어 남겨 둔 소식으로 나눈다."""
+    """뜻을 파악한 소식, 모르는 소식, 모델을 부를 수 없어 남겨 둔 소식으로 나눈다.
+
+    사용량을 보려면 track_usage() 안에서 부른다.
+    """
     understood: list[Understood] = []
     unknown: list[Unknown] = []
     for index, notice in enumerate(notices):
         try:
-            result = understand(notice, model, sleep)
+            result = await understand(notice, model, sleep)
         except ModelUnavailable as error:
             pending = list(notices[index:])
             logger.error("모델을 부를 수 없어 소식 %d개를 남겨 둠: %s", len(pending), error)

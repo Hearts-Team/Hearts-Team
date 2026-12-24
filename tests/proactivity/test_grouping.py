@@ -1,3 +1,4 @@
+import asyncio
 from datetime import timedelta
 from uuid import uuid4
 
@@ -10,7 +11,7 @@ from app.proactivity.grouping import MAX_ENTRIES, Match
 from app.proactivity.inbox import ENDED_FOR, MAX_ATTEMPTS, OPEN_FOR, PAYLOAD_RETENTION, Outcome
 
 from .conftest import NOW
-from .test_detection import BROKEN, ScriptedModel, aws_error
+from .test_detection import BROKEN, REJECTED, ScriptedModel, aws_error, no_wait
 from .test_inbox import SCOPE, Clock, Stopped, judge, make_event, rows, says
 
 
@@ -25,7 +26,7 @@ NEW = answer()
 def group(inbox, *results):
     """묶고 나서 모델이 받은 글을 돌려준다."""
     model = ScriptedModel(*results, schema=Match)
-    inbox.group(model, sleep=lambda _: None)
+    asyncio.run(inbox.group(model, sleep=no_wait))
     assert not model.results
     return [prompt[1][1] for prompt in model.prompts]
 
@@ -183,6 +184,19 @@ def test_unavailable_model_leaves_notices_for_later(open_inbox, url, caplog):
     assert [(row["case_id"], row["group_attempts"]) for row in rows(url)] == [(None, 0)] * 2
     assert "묶을 소식 2개를 남겨 둠: ExpiredTokenException" in caplog.text
     assert "비밀" not in caplog.text
+
+
+def test_wrong_model_setting_leaves_notices_to_be_grouped_after_the_fix(open_inbox, url):
+    inbox = open_inbox()
+    add(inbox, "진료 예약", NEW, at="2030-04-08T09:00:00+09:00")
+    inbox.receive([make_event("진료 시각 변경", at="2030-04-08T10:00:00+09:00")])
+    judge(inbox, says("진료 시각 변경"))
+    for _ in range(MAX_ATTEMPTS + 1):
+        group(inbox, REJECTED, REJECTED)
+    assert (rows(url)[1]["case_id"], rows(url)[1]["group_attempts"]) == (None, 0)
+
+    group(inbox, answer("same", 1))
+    assert summary(inbox) == [["진료 예약", "진료 시각 변경"]]
 
 
 def test_restart_continues_with_what_was_not_grouped(open_inbox):

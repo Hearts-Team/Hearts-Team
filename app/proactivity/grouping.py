@@ -4,8 +4,8 @@
 새 소식이 어느 사건에 이어지는지 고르게 한다.
 """
 
-import time
-from collections.abc import Callable, Sequence
+import asyncio
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
@@ -14,7 +14,7 @@ from uuid import UUID
 from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel, Field, model_validator
 
-from .detection import USER_TIMEZONE, UnknownReason, ask
+from .detection import USER_TIMEZONE, Sleep, UnknownReason, ask
 
 # 사건 하나에서 보여 줄 소식의 수. 처음 하나와 가장 최근 것들을 남긴다.
 MAX_ENTRIES = 5
@@ -95,14 +95,14 @@ def _describe(number: int, candidate: Candidate) -> str:
     return "\n".join(lines)
 
 
-def match(
+async def match(
     source: str,
     occurred_at: datetime,
     what: str,
     clues: str | None,
     candidates: Sequence[Candidate],
     model: BaseChatModel,
-    sleep: Callable[[float], None] = time.sleep,
+    sleep: Sleep = asyncio.sleep,
 ) -> Match | UnknownReason:
     """새 소식이 이어지는 사건을 고른다. case는 candidates의 1부터 센 순서다.
 
@@ -114,7 +114,7 @@ def match(
         f"<소식>\n서비스: {_one_line(source)}\n발생 시각: {_time(occurred_at)}\n"
         f"요점: {_one_line(what)}\n단서: {_one_line(clues or '')}\n</소식>"
     )
-    answer = ask(model, Match, [("system", RULES), ("human", human)], sleep)
+    answer = await ask(model, Match, [("system", RULES), ("human", human)], sleep)
     if isinstance(answer, Match) and answer.verdict != "new":
         if not 1 <= answer.case <= len(candidates):
             return UnknownReason.BAD_FORMAT
