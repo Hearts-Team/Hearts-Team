@@ -43,7 +43,7 @@ def message(event):
         return f"<@{slack_id}>" if login in targets else name
 
     lines = [
-        "• " + MENTION.sub(call, slack_text(line.strip().lstrip(" ->*")[:300]))
+        "• " + MENTION.sub(call, slack_text(line.strip().lstrip(" ->*")))
         for line in text.splitlines()
         if mentioned(line) & targets
     ]

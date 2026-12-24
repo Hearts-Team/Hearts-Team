@@ -35,6 +35,11 @@ def test_github_markup_is_rewritten_for_slack():
     assert text == TITLE + f"• {HYUNGWANG} (runtime) {link} &lt;!channel&gt;"
 
 
+def test_teammate_named_late_in_a_long_line_is_called():
+    text = message(pr_event("가" * 400 + " @YoonJinhoon 확인"))
+    assert text == TITLE + "• " + "가" * 400 + f" {JINHOON} 확인"
+
+
 @pytest.mark.parametrize(
     "event",
     [
