@@ -290,7 +290,8 @@ Nginx는 CI/CD 배포 대상에서 제외되어 있습니다. 기존 설정으�
 )
 ```
 
-- `HostRole`에 지정한 프로젝트와 [Ergo 글로벌 추론 프로필](https://docs.aws.amazon.com/bedrock/latest/userguide/global-cross-region-inference.html)용 `bedrock:InvokeModel`, `bedrock:InvokeModelWithResponseStream` 권한이 추가됩니다. 글로벌 추론은 해외에서 처리될 수 있습니다.
+- `HostRole` 정책은 Ergo, GPT-6.1 Terra, GPT-6 Luna, Nova 2 Lite의 일반 호출(`bedrock:InvokeModel`)과 스트리밍 호출(`bedrock:InvokeModelWithResponseStream`)을 각 모델의 [글로벌 추론 프로필](https://docs.aws.amazon.com/bedrock/latest/userguide/global-cross-region-inference.html) 경유로만 허용합니다. 글로벌 추론은 해외에서 처리될 수 있습니다. IAM이 허용해도 계정별로 모델 이용이 제한될 수 있으므로 전환 전에 실제 호출을 확인합니다.
+- 기존 공용 프로젝트를 유지하고 Terra와 Luna 호출에 필요한 기본 프로젝트(`project/default`) 접근도 허용합니다. IAM 권한을 추가해도 앱에서 사용하는 모델이나 프로젝트 설정은 그대로 유지됩니다. 두 GPT 모델을 연결할 때는 공용 프로젝트 ID를 보내지 않고 [기본 프로젝트](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html)를 사용합니다.
 - [음성 출력](interfaces.md#음성-출력)에는 Bedrock 스트리밍 추론 권한과 [ElevenLabs API 키](https://elevenlabs.io/app/developers/api-keys)가 필요합니다. Text to Speech 권한을 부여하고 서버의 `.env`(공용 서버는 `/opt/hearts/.env`)에 `ELEVENLABS_API_KEY`를 설정합니다. 키는 API 컨테이너에만 전달합니다. 새 앱에서 보내는 `voice_character` 필드를 처리할 수 있도록 서버를 먼저 업데이트합니다.
 - `DevHost`는 IMDSv2를 유지하고 [컨테이너용 응답 홉 제한](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html)을 2로 조정합니다. 같은 EC2에서 메타데이터에 접근할 수 있는 다른 컨테이너도 호스트 역할을 사용할 수 있습니다.
 - 실행 전에 변경 세트에서 `DevHost`의 변경이 `MetadataOptions`에 한정되는지 확인합니다. AMI 변경이나 인스턴스 교체가 보이면 실행을 보류합니다.
@@ -336,11 +337,11 @@ Nginx는 CI/CD 배포 대상에서 제외되어 있습니다. 기존 설정으�
 
 #### 브라우저 모델 전환
 
-공용 API가 두 모델을 호출합니다. 기본값은 상위 `BEDROCK_MODEL_ID=global.amazon.ergo-1.0`과 내부 `BEDROCK_BROWSER_MODEL_ID=apac.amazon.nova-lite-v1:0`입니다. 둘 다 기존 프로젝트와 AWS 인증을 사용합니다. 브라우저 컨테이너에는 모델 설정이나 인증 정보를 전달하지 않습니다.
+공용 API가 두 모델을 호출합니다. 기본값은 상위 `BEDROCK_MODEL_ID=global.amazon.ergo-1.0`과 브라우저 행동 판단용 `BEDROCK_BROWSER_MODEL_ID=global.amazon.nova-2-lite-v1:0`입니다. 둘 다 기존 프로젝트와 AWS 인증을 사용합니다. 브라우저 컨테이너에는 모델 설정이나 인증 정보를 전달하지 않습니다.
 
 1. 배포 전에 기존 [스택 갱신 절차](#기존-서버-전환)로 `deploy/dev.yml`의 역할 변경을 확인합니다. 공용 이미지 배포만으로 IAM은 갱신되지 않습니다. 기존 프로젝트는 유지하고, 다른 작업의 역할이나 배포 스크립트가 되돌아가지 않는지 확인합니다.
-2. 서울에서 [APAC 추론 프로필](https://docs.aws.amazon.com/bedrock/latest/userguide/geographic-cross-region-inference.html)을 사용하므로 해외에서 처리될 수 있습니다. `HostRole`은 해당 프로필과 `GetInferenceProfile`에 나온 6개 리전의 Nova Lite에 대해 프로필 경유 `bedrock:InvokeModel`을 허용합니다. 설정만 다른 모델로 바꾸면 별도 권한이 필요할 수 있습니다.
-3. 권한 적용 후 API와 워커를 같이 배포합니다. 명시적 링크로 바로 이동하면 내부 모델을 생략할 수 있으므로, 여러 후보 중에서 링크를 골라야 하는 요청으로 확인합니다. 모델 호출이 거절되면 확인한 페이지와 중단 사유를 반환합니다. 내부 모델만 되돌리려면 `BEDROCK_BROWSER_MODEL_ID=global.amazon.ergo-1.0`을 설정하고 API를 재생성합니다.
+2. 서울에서 [Nova 2 Lite](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-nova-2-lite.html)를 호출할 때는 글로벌 추론 프로필을 사용합니다. 아시아·태평양 이외의 리전에서도 처리될 수 있습니다. 기존 `.env`에 1세대 모델을 지정했다면 `BEDROCK_BROWSER_MODEL_ID` 항목을 삭제하거나 새 프로필 ID로 변경합니다. 명시한 값이 기본값보다 우선합니다.
+3. 권한 적용 후 API와 워커를 같이 배포합니다. 명시적 링크로 바로 이동하면 내부 모델을 생략할 수 있으므로, 여러 후보 중에서 링크를 골라야 하는 요청으로 확인합니다. 실행 결과의 `summary.bedrock.models`에서 브라우저 모델 ID와 호출 수를 확인합니다. 모델 호출이 거절되면 확인한 페이지와 중단 사유를 반환합니다. 1세대로 되돌리려면 `BEDROCK_BROWSER_MODEL_ID=apac.amazon.nova-lite-v1:0`을 설정하고 API를 재생성합니다.
 
 #### 공개 검색 양식과 로컬 검증
 

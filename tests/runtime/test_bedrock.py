@@ -473,9 +473,9 @@ def test_bedrock_region_and_model_overrides(aws_client, monkeypatch):
     model = create_bedrock_model()
     assert model.region_name == "us-east-1"
     assert model.model_id == "amazon.nova-lite-v1:0"
+    assert create_bedrock_model(browser=True).model_id == "global.amazon.nova-2-lite-v1:0"
+    monkeypatch.setenv("BEDROCK_BROWSER_MODEL_ID", "apac.amazon.nova-lite-v1:0")
     assert create_bedrock_model(browser=True).model_id == "apac.amazon.nova-lite-v1:0"
-    monkeypatch.setenv("BEDROCK_BROWSER_MODEL_ID", "amazon.nova-micro-v1:0")
-    assert create_bedrock_model(browser=True).model_id == "amazon.nova-micro-v1:0"
     assert create_bedrock_model().model_id == "amazon.nova-lite-v1:0"
 
 
@@ -619,10 +619,10 @@ def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(aws_client
     assert (usage["agent_calls"], usage["browser_calls"], usage["retries"]) == (2, 1, 2)
     assert usage["total_requests"] == client.converse.call_count == 5
     assert (usage["input_tokens"], usage["output_tokens"]) == (30, 15)
-    assert usage["estimated_cost_usd"] == 0.00005213
+    assert usage["estimated_cost_usd"] == 0.0000684
     assert [(m["model_id"], m["requests"], m["estimated_cost_usd"]) for m in usage["models"]] == [
         ("global.amazon.ergo-1.0", 3, 0.00005),
-        ("apac.amazon.nova-lite-v1:0", 2, 0.00000213),
+        ("global.amazon.nova-2-lite-v1:0", 2, 0.0000184),
     ]
 
 
@@ -675,7 +675,7 @@ def test_nova_planner_serializes_one_tool(aws_client, monkeypatch, form):
     assert asyncio.run(planner.choose(page, [], "open")) == {**first, "revision": 1}
     assert bool(planner.pending) is form
     (request,) = requests
-    assert "apac.amazon.nova-lite-v1" in request["url"]
+    assert "global.amazon.nova-2-lite-v1" in request["url"]
     body = json.loads(request["body"])
     assert "redacted" not in str(body)
     assert body["projectIdentifier"] == "proj_test"

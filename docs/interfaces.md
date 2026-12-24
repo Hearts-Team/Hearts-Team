@@ -250,7 +250,7 @@ result = await runtime.run(task, on_event=events.append)
 | `models[]` | 리전과 모델 ID별로 재시도를 포함한 `requests`, 입출력 토큰, `estimated_cost_usd`를 제공합니다. 두 루프가 같은 모델을 쓰면 한 행으로 합칩니다. |
 | `estimated_cost_usd` | 모델별 예상 비용의 합입니다. 단가를 모르거나 캐시 사용량이 섞이면 해당 모델과 전체 비용은 미확인으로 둡니다. |
 
-[AWS 서울 리전 공개 가격표](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261223182958/ap-northeast-2/index.json)의 2026-12-23 표준 추론 단가를 사용합니다. 100만 토큰당 입력·출력은 Global Ergo 1.0이 각각 1·3 USD, APAC Nova Lite가 각각 0.071·0.284 USD입니다. 단가 변경 시 [가격 설정](../app/core/usage.py)을 갱신하세요. 할인, 크레딧, 세금, 음성 합성 등 외부 서비스 비용은 포함하지 않습니다.
+[AWS 서울 리전 공개 가격표](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261223182958/ap-northeast-2/index.json)의 2026-12-23 표준 추론 단가를 사용합니다. 100만 토큰당 입력·출력은 Global Ergo 1.0이 각각 1·3 USD, Global Nova 2 Lite가 0.36·2.96 USD, APAC Nova Lite가 0.071·0.284 USD입니다. 단가 변경 시 [가격 설정](../app/core/usage.py)을 갱신하세요. 할인, 크레딧, 세금, 음성 합성 등 외부 서비스 비용은 포함하지 않습니다.
 
 ### 실행별 Bedrock 대기와 응답 시간
 
