@@ -79,7 +79,7 @@ class BedrockLimiter:
         try:
             async with asyncio.timeout(self.timeout), model.queue:
                 while True:
-                    # 같은 모델의 선두만 기다린다. 이때 다른 모델은 두 자리를 모두 쓸 수 있다.
+                    # 같은 모델의 선두만 기다린다. 이때 다른 모델은 빈자리를 모두 쓸 수 있다.
                     delay = max(model.next_start, model.cooldown_until) - now()
                     if delay > 0:
                         await asyncio.sleep(delay)
