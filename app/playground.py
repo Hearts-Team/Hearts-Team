@@ -30,7 +30,7 @@ from app.core.database import key_database
 from app.core.developer_keys import authenticate, install_key_management, session_owner
 from app.core.playground_sessions import PlaygroundSessions
 from app.developer_openapi import SCHEMA_PATH, Config, developer_schema
-from app.integration.connectors import exa
+from app.integration.connectors import search as search_provider
 from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
 from app.interaction import phone, web_search
 from app.interaction.computer_use import transport
@@ -195,7 +195,7 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
         except BedrockConfigError:
             model_id = None
         tools = [{"name": get_schedule.name, "description": get_schedule.description}]
-        if exa.enabled():
+        if search_provider.provider() is not None:
             tools.append({"name": "web_search", "description": web_search.DESCRIPTION})
         if transport.enabled():
             tools.append({"name": "browser_use", "description": WEB_DESCRIPTION})

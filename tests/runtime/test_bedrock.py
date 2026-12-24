@@ -597,10 +597,11 @@ def test_voice_uses_v4_only_for_streamed_final_sentences(
 
 
 def test_web_search_answer_has_room_for_source_links(aws_client, monkeypatch):
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", "exa")
     monkeypatch.setenv("EXA_API_KEY", "fixture-only")
     monkeypatch.delenv("HEARTS_BROWSER", raising=False)
     search = AsyncMock(return_value=[])
-    monkeypatch.setattr("app.integration.connectors.exa.search", search)
+    monkeypatch.setattr("app.integration.connectors.search.search", search)
     call = {"toolUseId": "search-1", "name": "web_search", "input": {"query": "용인 미용실"}}
     converse = aws_client.return_value.converse
     converse.side_effect = [
