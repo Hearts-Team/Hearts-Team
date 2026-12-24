@@ -19,7 +19,10 @@ BROWSER_TIMEOUT = 120
 BEDROCK_CONCURRENCY = 8
 BEDROCK_MIN_INTERVAL = 1.0
 BEDROCK_QUEUE_TIMEOUT = 30.0
-# 같은 단계의 재시도 간격(초). 일시적인 요청 제한이 한 분을 넘어가도 다시 시도한다.
+BEDROCK_IDLE_RESET = 60.0
+BEDROCK_FIRST_BURST = 4
+# 같은 모델 단계의 첫 대기와 재시도 대기는 위 30초를 나눠 쓴다.
+# MAX_THROTTLE_WAIT는 승인 후 재개를 포함한 상위 실행 전체의 누적 대기 상한이다.
 BEDROCK_THROTTLE_DELAYS = (1, 2, 4, 8, 16, 16, 16)
 MAX_THROTTLE_WAIT = 90
 # 실행 상태를 저장하고 멈추므로 사용자가 나중에 돌아와 승인할 수 있다.

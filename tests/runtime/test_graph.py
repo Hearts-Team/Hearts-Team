@@ -11,7 +11,8 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from app.contracts import AgentEvent, Scope, Task, TaskStatus, ToolOutcome
 from app.contracts.interfaces import StepDriver, StepSpec, ToolSpec
-from app.core.config import BEDROCK_THROTTLE_DELAYS, MAX_THROTTLE_WAIT
+from app.core import throttling
+from app.core.config import BEDROCK_THROTTLE_DELAYS
 from app.runtime import AgentRuntime, graph
 from app.runtime.trace import RunTrace
 
@@ -418,20 +419,21 @@ def rejected(code="ThrottlingException", operation="Converse"):
     return ClientError({"Error": {"Code": code, "Message": "private-model"}}, operation)
 
 
-def test_throttle_retries_span_a_minute_then_stop(task, monkeypatch, caplog):
+def test_throttle_retries_stop_before_step_wait_limit(task, monkeypatch, caplog):
     wait = AsyncMock()
-    monkeypatch.setattr(graph, "sleep", wait)
+    monkeypatch.setattr(throttling, "sleep", wait)
     model = model_with()
     model.ainvoke.side_effect = rejected()
     runtime = AgentRuntime(model, throttle_delays=BEDROCK_THROTTLE_DELAYS)
     events = []
     result = asyncio.run(runtime.run(task, on_event=events.append))
     assert result.status == TaskStatus.FAILED
-    assert result.message == graph.BUSY_MESSAGE
-    assert model.ainvoke.await_count == 8
+    assert events[-1].failure_code == "RETRY_EXHAUSTED"
+    assert events[-2].failure_code == "RETRY_EXHAUSTED"
+    assert model.ainvoke.await_count == 5
     waits = [c.args[0] for c in wait.await_args_list]
-    assert 60 < sum(waits) <= 70
-    for delay, base in zip(waits, BEDROCK_THROTTLE_DELAYS, strict=True):
+    assert sum(waits) < 30 <= sum(waits) + 16
+    for delay, base in zip(waits, (1, 2, 4, 8), strict=True):
         assert base <= delay < base + 1
     assert [e.event_type for e in events] == [
         "task_started",
@@ -444,20 +446,22 @@ def test_throttle_retries_span_a_minute_then_stop(task, monkeypatch, caplog):
 
 def test_wait_budget_is_shared_across_steps_but_not_runs(task, monkeypatch):
     wait = AsyncMock()
-    monkeypatch.setattr(graph, "sleep", wait)
-    replies = [rejected(), lookup("once"), rejected(), rejected()]
+    monkeypatch.setattr(throttling, "sleep", wait)
+    monkeypatch.setattr(graph, "MAX_THROTTLE_WAIT", 3)
+    replies = [rejected(), lookup("once"), rejected()]
     model = model_with(*replies, *replies)
     runtime = AgentRuntime(
-        model, tools=[ToolSpec(tool=read_calendar, needs_approval=False)], throttle_delays=(60, 60)
+        model, tools=[ToolSpec(tool=read_calendar, needs_approval=False)], throttle_delays=(2, 2)
     )
     for _ in range(2):
         events = []
         result = asyncio.run(runtime.run(task, on_event=events.append))
-        assert result.message == graph.BUSY_MESSAGE
+        assert result.status == TaskStatus.FAILED
+        assert events[-1].failure_code == "RETRY_EXHAUSTED"
         assert events[-1].tool_calls == 1
         assert events[-1].model_calls == 2
-    assert wait.await_count == 4
-    assert sum(c.args[0] for c in wait.await_args_list) == pytest.approx(2 * MAX_THROTTLE_WAIT)
+    assert wait.await_count == 2
+    assert all(2 <= c.args[0] < 3 for c in wait.await_args_list)
 
 
 @pytest.mark.parametrize(
@@ -465,7 +469,7 @@ def test_wait_budget_is_shared_across_steps_but_not_runs(task, monkeypatch):
 )
 def test_unrelated_failures_are_not_retried(task, monkeypatch, error):
     wait = AsyncMock()
-    monkeypatch.setattr(graph, "sleep", wait)
+    monkeypatch.setattr(throttling, "sleep", wait)
     model = model_with(error)
     runtime = AgentRuntime(model, throttle_delays=BEDROCK_THROTTLE_DELAYS)
     result = asyncio.run(runtime.run(task))
@@ -476,7 +480,7 @@ def test_unrelated_failures_are_not_retried(task, monkeypatch, error):
 
 def test_throttle_after_first_chunk_never_replays_speech(task, monkeypatch):
     wait = AsyncMock()
-    monkeypatch.setattr(graph, "sleep", wait)
+    monkeypatch.setattr(throttling, "sleep", wait)
     model = model_with()
 
     async def partial(messages, *, max_tokens):
@@ -486,8 +490,10 @@ def test_throttle_after_first_chunk_never_replays_speech(task, monkeypatch):
     model.astream = Mock(side_effect=partial)
     output = Mock()
     runtime = AgentRuntime(model, throttle_delays=BEDROCK_THROTTLE_DELAYS)
-    result = asyncio.run(runtime.run(task, answer_stream=output))
+    events = []
+    result = asyncio.run(runtime.run(task, answer_stream=output, on_event=events.append))
     assert result.status == TaskStatus.FAILED
+    assert events[-1].failure_code == "BEDROCK_THROTTLED"
     output.feed.assert_called_once_with("첫 문장.")
     model.astream.assert_called_once()
     wait.assert_not_awaited()
@@ -505,7 +511,7 @@ def test_cancel_while_throttled_stops_pending_retry(task, monkeypatch):
             started.set()
             await asyncio.Future()
 
-        monkeypatch.setattr(graph, "sleep", wait)
+        monkeypatch.setattr(throttling, "sleep", wait)
         running = asyncio.create_task(runtime.run(task, on_event=events.append))
         await asyncio.wait_for(started.wait(), timeout=2)
         running.cancel()

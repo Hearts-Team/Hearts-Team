@@ -13,6 +13,7 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
 from app.contracts import AgentEvent, AgentEventType, Task, ToolOutcome, ToolResult
 from app.contracts.interfaces import StepDriver
+from app.core.throttling import failure_code
 from app.core.usage import UsageTracker, model_step
 
 from .state import StepState
@@ -75,6 +76,7 @@ class RunTrace:
         # 이전 버전이 저장한 승인 대기 실행은 앞선 Bedrock 요청 수를 복구할 수 없다.
         self.usage = UsageTracker() if saved is None else None
         self.throttle_wait = 0.0
+        self.model_failure_code: str | None = None
         self.started_at = datetime.now(UTC)
         self.started = monotonic()
         if saved is None:
@@ -137,6 +139,7 @@ class RunTrace:
             output_tokens=self.output_tokens if complete else None,
             bedrock=self.usage.summary() if self.usage else None,
             failure=failure,
+            failure_code=self.model_failure_code if failure else None,
         )
 
     async def invoke_model(self, call: Awaitable[BaseMessage]) -> BaseMessage:
@@ -154,8 +157,14 @@ class RunTrace:
         except asyncio.CancelledError:
             self.emit(AgentEventType.MODEL_CANCELLED, started=started, call_index=index)
             raise
-        except Exception:
-            self.emit(AgentEventType.MODEL_FAILED, started=started, call_index=index)
+        except Exception as exc:
+            self.model_failure_code = failure_code(exc)
+            self.emit(
+                AgentEventType.MODEL_FAILED,
+                started=started,
+                call_index=index,
+                failure_code=self.model_failure_code,
+            )
             raise
 
         usage = reply.usage_metadata if isinstance(reply, AIMessage) else None
