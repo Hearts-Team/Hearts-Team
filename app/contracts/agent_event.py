@@ -67,3 +67,4 @@ class AgentEvent(Contract, frozen=True):
     tool_calls: NonNegativeInt | None = None
     bedrock: BedrockUsage | None = None
     failure: NonBlank | None = None
+    failure_code: NonBlank | None = None

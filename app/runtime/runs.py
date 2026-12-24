@@ -23,7 +23,7 @@ from app.contracts import (
 )
 from app.contracts.interfaces import ToolSpec
 from app.core.config import BEDROCK_THROTTLE_DELAYS, MEMORY_ANSWER_MAX_TOKENS, BedrockConfigError
-from app.core.throttling import throttled
+from app.core.throttling import failure_code
 from app.integration import public_tools
 from app.integration.connectors import search as search_provider
 from app.interaction import web_search
@@ -35,7 +35,7 @@ from app.memory import conversation
 
 from .checkpoint import Storage, memory_storage
 from .demo import DemoModel, schedule_tool
-from .graph import BUSY_MESSAGE, AgentRuntime
+from .graph import AgentRuntime, model_failure
 from .trace import RunTrace
 
 logger = logging.getLogger(__name__)
@@ -296,10 +296,11 @@ class Run:
         )
         await self.storage.store.aput(RUNS, str(self.id), record.model_dump(mode="json"))
 
-    async def _finish(self, status: TaskStatus, message: str) -> None:
+    async def _finish(self, status: TaskStatus, message: str, *, code: str | None = None) -> None:
         # 모델 초기화 오류나 승인 대기 중 취소는 AgentRuntime 밖에서 끝난다.
         if self.summary is None or self.summary.event_type not in ENDED:
             trace = self.trace or RunTrace(self.task, self._record, run_id=self.id)
+            trace.model_failure_code = code
             trace.finish(
                 cancelled=status == TaskStatus.CANCELLED,
                 failure=message if status == TaskStatus.FAILED else None,
@@ -395,7 +396,9 @@ class Run:
                 except Exception as exc:
                     logger.warning("기억 조회 실패 (%s)", type(exc).__name__)
                     error = "기억을 확인하지 못해 답변을 멈췄어요. 다시 시도해 주세요."
-                    await self._finish(TaskStatus.FAILED, BUSY_MESSAGE if throttled(exc) else error)
+                    await self._finish(
+                        TaskStatus.FAILED, model_failure(exc, error), code=failure_code(exc)
+                    )
                     return
                 await self._save()
                 if self.memory_note:

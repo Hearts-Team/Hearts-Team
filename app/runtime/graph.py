@@ -5,15 +5,13 @@
 
 import json
 import logging
-import random
-from asyncio import CancelledError, sleep
+from asyncio import CancelledError
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import Literal, Protocol
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
-from botocore.exceptions import ClientError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
@@ -45,14 +43,16 @@ from app.contracts import (
     ToolResult,
 )
 from app.contracts.interfaces import ToolSpec
-from app.core.bedrock_limiter import BedrockQueueTimeout, is_throttled
+from app.core.bedrock_limiter import WaitBudget
 from app.core.config import (
     APPROVAL_TTL,
+    BEDROCK_QUEUE_TIMEOUT,
     MAX_MODEL_CALLS,
     MAX_THROTTLE_WAIT,
     MAX_TOOL_CALLS,
     VOICE_ANSWER_MAX_TOKENS,
 )
+from app.core.throttling import failure_code, retry_throttled
 from app.core.usage import active_usage
 
 from .state import AgentState
@@ -63,8 +63,16 @@ logger = logging.getLogger(__name__)
 BUSY_MESSAGE = "모델 요청이 많아 답변을 마치지 못했어요. 잠시 후 다시 시도해 주세요."
 
 
-def _busy(exc: Exception) -> bool:
-    return isinstance(exc, BedrockQueueTimeout) or is_throttled(exc)
+def model_failure(exc: Exception, default: str) -> str:
+    match failure_code(exc):
+        case "QUEUE_TIMEOUT":
+            return "모델에 요청을 보낼 차례를 기다리다 대기 한도에 도달했어요. 잠시 후 다시 시도해 주세요."
+        case "RETRY_EXHAUSTED":
+            return "모델 요청 제한으로 더 이상 재시도할 수 없어요. 잠시 후 다시 시도해 주세요."
+        case "BEDROCK_THROTTLED":
+            return BUSY_MESSAGE
+        case _:
+            return default
 
 
 SYSTEM_PROMPT = (
@@ -305,7 +313,7 @@ class AgentRuntime:
                                 failure = "길이 제한으로 첫 문장을 완성하지 못했어요."
                     except Exception as exc:
                         logger.warning("최종 답변 생성 실패 (%s)", type(exc).__name__)
-                        failure = BUSY_MESSAGE if _busy(exc) else "최종 답변 생성이 중단되었습니다."
+                        failure = model_failure(exc, "최종 답변 생성이 중단되었습니다.")
                     if not failure:
                         # 마지막 문장의 출력까지 끝나야 실행을 완료한다.
                         await answer_stream.finish()
@@ -360,40 +368,38 @@ class AgentRuntime:
             content = f"{request.text}\n\n답변 지침\n{rules}"
             messages = [messages[0], request.model_copy(update={"content": content}), *messages[2:]]
 
-        # 판단 또는 최종 답변 한 단계만 재시도한다. 도구나 이미 시작한 스트림은 반복하지 않는다.
         chunks = []
-        for attempt in range(len(self.throttle_delays) + 1):
-            try:
-                if emit is None:
-                    return await self.model.ainvoke(messages)
-                async for chunk in self.answer_model.astream(
-                    messages, max_tokens=VOICE_ANSWER_MAX_TOKENS
-                ):
-                    if not isinstance(chunk, AIMessageChunk) or chunk.tool_call_chunks:
-                        raise ValueError("잘못된 답변 스트림")
-                    reason = chunk.response_metadata.get("stopReason")
-                    if reason not in (None, "end_turn", "stop_sequence", "max_tokens"):
-                        raise ValueError("답변 중단")
-                    chunks.append(chunk)
-                    if chunk.text:
-                        emit(chunk.text)
-                break
-            except ClientError as exc:
-                if chunks or not is_throttled(exc) or attempt == len(self.throttle_delays):
-                    raise
-                remaining = MAX_THROTTLE_WAIT - trace.throttle_wait
-                if remaining <= 0:
-                    raise
-                delay = min(remaining, self.throttle_delays[attempt] + random.random())
-                trace.throttle_wait += delay
-                logger.info("Bedrock %s 요청 제한, %.1f초 뒤 재시도", exc.operation_name, delay)
-                await sleep(delay)
-        if not chunks:
-            raise ValueError("빈 답변 스트림")
-        reply = chunks[0] + chunks[1:]
-        if not reply.text.strip() and reply.response_metadata.get("stopReason") != "max_tokens":
-            raise ValueError("빈 답변")
-        return reply
+
+        async def invoke() -> AIMessage:
+            if emit is None:
+                return await self.model.ainvoke(messages)
+            async for chunk in self.answer_model.astream(
+                messages, max_tokens=VOICE_ANSWER_MAX_TOKENS
+            ):
+                if not isinstance(chunk, AIMessageChunk) or chunk.tool_call_chunks:
+                    raise ValueError("잘못된 답변 스트림")
+                reason = chunk.response_metadata.get("stopReason")
+                if reason not in (None, "end_turn", "stop_sequence", "max_tokens"):
+                    raise ValueError("답변 중단")
+                chunks.append(chunk)
+                if chunk.text:
+                    emit(chunk.text)
+            if not chunks:
+                raise ValueError("빈 답변 스트림")
+            reply = chunks[0] + chunks[1:]
+            if not reply.text.strip() and reply.response_metadata.get("stopReason") != "max_tokens":
+                raise ValueError("빈 답변")
+            return reply
+
+        budget = WaitBudget(
+            limit=min(BEDROCK_QUEUE_TIMEOUT, MAX_THROTTLE_WAIT - trace.throttle_wait)
+        )
+        try:
+            return await retry_throttled(
+                invoke, self.throttle_delays, budget=budget, can_retry=lambda: not chunks
+            )
+        finally:
+            trace.throttle_wait += budget.waited
 
     async def _reason(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
         """첫 호출에는 질문을, 이후에는 도구 결과까지 포함한 대화를 모델에 보낸다."""
@@ -407,7 +413,7 @@ class AgentRuntime:
         except Exception as exc:
             # 외부 모델 오류의 본문에 입력이나 인증 정보가 포함될 수 있다.
             logger.warning("모델 호출 실패 (%s)", type(exc).__name__)
-            return {"failure": BUSY_MESSAGE if _busy(exc) else "모델 호출에 실패했습니다."}
+            return {"failure": model_failure(exc, "모델 호출에 실패했습니다.")}
 
         if not isinstance(reply, AIMessage) or reply.invalid_tool_calls:
             return {"failure": "모델의 도구 호출 형식이 올바르지 않습니다."}

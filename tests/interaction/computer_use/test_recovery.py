@@ -199,6 +199,14 @@ def test_broken_link_stays_blocked_after_results_move_and_no_false_success():
     assert partial["status"] == "partial" and partial["reason"] == "http_error"
 
 
+def test_browser_queue_timeout_stops_before_retry():
+    model = Script(agent.BedrockQueueTimeout())
+    planner = agent.Planner(lambda: model, GOAL)
+    with pytest.raises(agent.StopBrowsing, match="model_queue_timeout"):
+        asyncio.run(planner.choose(page(), [], "open"))
+    assert planner.calls == 1
+
+
 def test_retry_counts_against_planner_budget_and_never_retries_iam():
     async def scenario():
         busy = ClientError({"Error": {"Code": "ThrottlingException"}}, "Converse")
