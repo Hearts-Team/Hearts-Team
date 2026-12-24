@@ -35,7 +35,9 @@ TEXT_ANSWER_RULES = (
     '형식은 {"message":"사용자에게 보여 줄 답변","source_ids":[2,4],"preview_id":2} 입니다. '
     "message에는 질문의 답부터 자연스러운 말투로 간결하게 쓰세요. 기본은 1~3문장입니다. "
     "여러 개를 요청하지 않았다면 가장 적합한 답 하나와 그 이유를 제시하세요. "
-    "검색 결과 나열, URL, 출처 번호, 마크다운 링크와 코드 블록을 쓰지 마세요. "
+    "message는 서식 없는 일반 텍스트로 쓰세요. 설명이 길면 한 문단에 한 가지 내용만 쓰고 "
+    "문단 사이는 빈 줄로 구분하세요. 제목, 강조, 목록, 표, 코드 등 마크다운 문법과 "
+    "검색 결과 나열, URL, 출처 번호는 쓰지 마세요. "
     "source_ids에는 실제 근거로 쓴 검색 결과의 id만 넣고, preview_id는 그중 가장 관련 있는 id로 고르세요. "
     "근거가 없으면 확인하지 못한 점을 밝히고 source_ids는 [], preview_id는 null로 작성하세요."
 )
@@ -72,11 +74,32 @@ class SearchAnswer(BaseModel):
     preview_id: StrictInt | None
 
 
-_LINK = re.compile(r"\[([^\]\n]*)\]\(https?://[^\s)]*\)", re.I)
+_LINK = re.compile(r"!?\[([^\]\n]*)\]\(https?://[^\s)]*\)", re.I)
 _URL = re.compile(r"(?:https?://|www\.)[^\s<>\[\]]+", re.I)
 _ENVELOPE = re.compile(r'\{\s*"(?:message|source_ids|preview_id)"\s*:')
 _REFERENCE = re.compile(r"\[\d+(?:\s*,\s*\d+)*\]")
 _EMPTY_SOURCE = re.compile(r"^[ \t]*(?:[-*•]|\d+\.|출처\s*[:：]?|sources?:?)[ \t]*$", re.I | re.M)
+
+
+_BLOCK = re.compile(r"^(?:#{1,6}\s+|>\s*|[-+*]\s+|\d+[.)]\s+)+")
+_INLINE = re.compile(r"(\*{1,3}|~~|\x60{1,3}|(?<!\w)_{1,3})(\S(?:.*?\S)?)\1")
+_DIVIDER = re.compile(r"(?:[-=*_]{3,}|[|:\s-]*---[|:\s-]*)")
+
+
+def _plain_message(text: str) -> str:
+    prose = _URL.sub("", _LINK.sub(r"\1", text))
+    lines = []
+    for line in _EMPTY_SOURCE.sub("", _REFERENCE.sub("", prose)).splitlines():
+        line = line.strip()
+        if line.startswith(("\x60\x60\x60", "~~~")) or _DIVIDER.fullmatch(line):
+            continue
+        if line.startswith("|") and line.endswith("|"):
+            line = " · ".join(cell.strip() for cell in line.strip("|").split("|"))
+        line = _BLOCK.sub("", line)
+        line = _INLINE.sub(r"\2", line)
+        if line or (lines and lines[-1]):
+            lines.append(line)
+    return "\n".join(lines).strip()
 
 
 def resolve_answer(raw: str, preview: SearchPreview) -> tuple[str, list[SearchSource], str | None]:
@@ -113,8 +136,7 @@ def resolve_answer(raw: str, preview: SearchPreview) -> tuple[str, list[SearchSo
                 selected.setdefault(source.url, source)
                 if index == answer.preview_id:
                     preview_url = source.url
-    prose = _URL.sub("", _LINK.sub(r"\1", text))
-    message = _EMPTY_SOURCE.sub("", _REFERENCE.sub("", prose)).strip()
+    message = _plain_message(text)
     if not message:
         return "검색 결과에서 답변을 확인하지 못했어요.", [], None
     return message, list(selected.values()), preview_url or next(iter(selected), None)

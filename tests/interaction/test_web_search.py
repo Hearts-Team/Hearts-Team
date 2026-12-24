@@ -165,6 +165,24 @@ def test_local_format_recovery_never_invents_sources():
     assert resolve_answer(plain, ready) == ("본문", [b], b.url)
 
 
+def test_search_message_is_plain_text():
+    text = (
+        "## **달의 얼음**\n\n> - **극지방**에 있어요.\n"
+        "1. [관측 자료](https://example.org/a) [1]\n"
+        "2. \x60C++\x60, C#, ice_data_1, 3.14, 2 * 3, -5°C\n"
+        "|장소|관측|\n|---|---|\n|달|얼음|"
+    )
+    raw = json.dumps({"message": text, "source_ids": [1], "preview_id": 1})
+    source = SearchSource(title="예시", url="https://example.org/a")
+    ready = SearchPreview(query="달", status="ready", sources=[source])
+    message, sources, url = resolve_answer(raw, ready)
+    assert message == (
+        "달의 얼음\n\n극지방에 있어요.\n관측 자료\n"
+        "C++, C#, ice_data_1, 3.14, 2 * 3, -5°C\n장소 · 관측\n달 · 얼음"
+    )
+    assert sources == [source] and url == source.url
+
+
 def test_guard_and_parallel_limit(send):
     send.return_value = httpx.Response(200, json={"results": []})
 
