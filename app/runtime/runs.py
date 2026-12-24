@@ -23,7 +23,7 @@ from app.contracts import (
 from app.contracts.interfaces import ToolSpec
 from app.core.config import BEDROCK_THROTTLE_DELAYS, MEMORY_ANSWER_MAX_TOKENS, BedrockConfigError
 from app.core.throttling import throttled
-from app.integration.connectors import exa
+from app.integration.connectors import search as search_provider
 from app.interaction import web_search
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_RULES, browser_spec, build_browser_model
@@ -273,7 +273,11 @@ class Run:
         if self.mode == "bedrock" and self.phone:
             rules.append(PHONE_RULES)
             tools.append(phone_tool(self.phone))
-        search = self.mode == "bedrock" and self.task.scope.account_id is None and exa.enabled()
+        search = (
+            self.mode == "bedrock"
+            and self.task.scope.account_id is None
+            and search_provider.provider() is not None
+        )
         if search:
             rules.append(web_search.RULES)
             tool = web_search.search_tool(

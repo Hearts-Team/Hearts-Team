@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 
+from app.integration.connectors import search as search_provider
 from app.interaction import web_search
 from app.interaction.web_search import SearchPreview, SearchSource, resolve_answer, search_tool
 from app.playground import app
@@ -18,6 +19,8 @@ from .computer_use.test_preview import Script, task, tool
 
 @pytest.fixture
 def send(monkeypatch):
+    monkeypatch.delenv("WEB_SEARCH_PROVIDER", raising=False)
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
     monkeypatch.setenv("EXA_API_KEY", "fixture-only")
     mock = AsyncMock()
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", mock)
@@ -127,7 +130,7 @@ def test_public_search_through_agent(client, send, monkeypatch, browser):
 @pytest.mark.parametrize(
     "action", [None, tool("get_schedule", day="월요일"), tool("web_search", query="")]
 )
-def test_no_search_answer_rules_without_an_exa_request(client, send, monkeypatch, action):
+def test_no_search_answer_rules_without_a_search_request(client, send, monkeypatch, action):
     model = Script(*([action] if action else []), AIMessage(content="평소 답변"))
     monkeypatch.setattr(runs, "build_model", lambda mode: model)
     run = client.post("/runs", json={"message": "안녕"}).json()
@@ -252,13 +255,126 @@ def test_search_message_is_plain_text():
     assert sources == [source] and url == source.url
 
 
+@pytest.mark.parametrize(
+    "setting,tavily_key,exa_key,expected",
+    [
+        ("", True, True, "tavily"),
+        ("", True, False, "tavily"),
+        ("", False, True, "exa"),
+        ("", False, False, None),
+        ("tavily", False, True, None),
+        ("exa", True, False, None),
+        ("invalid", True, True, None),
+        (" EXA ", True, True, "exa"),
+        ("tavily", True, True, "tavily"),
+    ],
+)
+def test_server_selects_one_provider(
+    client, send, monkeypatch, setting, tavily_key, exa_key, expected
+):
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", setting)
+    monkeypatch.setenv("TAVILY_API_KEY", "fixture-t" if tavily_key else " ")
+    monkeypatch.setenv("EXA_API_KEY", "fixture-e" if exa_key else " ")
+    assert search_provider.provider() == expected
+    config = client.get("/config").json()
+    assert ("web_search" in [t["name"] for t in config["tools"]]) == bool(expected)
+    send.return_value = httpx.Response(200, json={"results": []})
+    results = asyncio.run(search_provider.search("moon ice"))
+    if expected is None:
+        assert results is None
+        send.assert_not_called()
+        return
+    assert results == []
+    send.assert_awaited_once()
+    request = send.await_args.args[0]
+    assert request.url.host == {"exa": "api.exa.ai", "tavily": "api.tavily.com"}[expected]
+    assert "language" not in json.loads(request.content)
+    if expected == "exa":
+        assert (
+            request.headers["x-api-key"] == "fixture-e" and "authorization" not in request.headers
+        )
+    else:
+        assert (
+            request.headers["authorization"] == "Bearer fixture-t"
+            and "x-api-key" not in request.headers
+        )
+
+
+def test_tavily_default_through_agent(client, send, monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "fixture-tavily")
+    model = Script(
+        tool("web_search", query="달 극지방 관측"),
+        AIMessage(content='{"message":"얼음을 관측했어요.","source_ids":[1],"preview_id":1}'),
+    )
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    send.return_value = httpx.Response(
+        200,
+        json={
+            "answer": "unused-answer",
+            "results": [
+                {
+                    "url": "https://example.org/a",
+                    "title": "달",
+                    "content": "가" * 1500,
+                    "published_date": "2026-01-02T00:00:00Z",
+                },
+                {"url": "javascript:alert(1)"},
+                {"url": "https://example.org/b?tavilyApiKey=fixture"},
+                {"url": "https://example.org/c", "content": "tvly-fixture"},
+            ],
+        },
+    )
+    run = client.post("/runs", json={"message": "달 극지방 관측 결과 찾아줘"}).json()
+    path = "/runs/" + run["run_id"]
+    events = client.get(path + "/events").text
+    result = client.get(path).json()
+    assert result["summary"]["model_calls"] == 2
+    assert result["message"] == "얼음을 관측했어요."
+    assert result["sources"] == [{"title": "달", "url": "https://example.org/a"}]
+    assert result["preview_url"] == "https://example.org/a"
+    assert result["search"]["acknowledgement"] == "찾아볼게요"
+    assert "fixture" not in events and "가" * 10 not in events
+    assert "unused-answer" not in str(model.calls) and "fixture" not in str(model.calls)
+    assert json.loads(model.calls[2][-1].text)["sources"] == [
+        {
+            "id": 1,
+            "domain": "example.org",
+            "title": "달",
+            "excerpt": "가" * 1200,
+            "date": "2026-01-02",
+        }
+    ]
+    send.assert_awaited_once()
+    request = send.await_args.args[0]
+    assert str(request.url) == "https://api.tavily.com/search"
+    assert request.headers["authorization"] == "Bearer fixture-tavily"
+    assert "x-api-key" not in request.headers
+    assert json.loads(request.content) == {
+        "query": "달 극지방 관측",
+        "search_depth": "advanced",
+        "max_results": 8,
+        "chunks_per_source": 2,
+        "include_published_date": True,
+        "include_answer": False,
+        "include_raw_content": False,
+        "language": "ko",
+    }
+
+
 def test_guard_and_parallel_limit(send):
     send.return_value = httpx.Response(200, json={"results": []})
 
     async def scenario():
         updates = []
         search = search_tool(updates.append)
-        for term in (" ", "https://example.org", "a" * 201, "010-0000-0000", "token=fixture"):
+        for term in (
+            " ",
+            "https://example.org",
+            "a" * 201,
+            "010-0000-0000",
+            "token=fixture",
+            "tvly-fixture",
+        ):
             assert "보내지 않았습니다" in await search.ainvoke({"query": term})
         assert not updates
         send.assert_not_called()
@@ -273,7 +389,10 @@ def test_guard_and_parallel_limit(send):
 
 
 @pytest.mark.parametrize("status", [200, 401, 429, 500, None])
-def test_failure_has_no_raw_body_or_key(send, status):
+@pytest.mark.parametrize("provider", ["tavily", "exa"])
+def test_failure_has_no_raw_body_or_key(send, status, provider, monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "fixture-only")
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", provider)
     if status:
         send.return_value = httpx.Response(status, text="fixture-only")
     else:
@@ -281,13 +400,14 @@ def test_failure_has_no_raw_body_or_key(send, status):
     updates = []
     call = {"type": "tool_call", "name": "web_search", "args": {"query": "서울 날씨"}, "id": "s"}
     result = asyncio.run(search_tool(updates.append).ainvoke(call))
+    send.assert_awaited_once()
     assert result.status == "success" and result.artifact == "failed"
     assert "실패" in result.text and "fixture-only" not in str(result)
     assert [u.status for u in updates] == ["searching", "failed"]
     assert not updates[-1].sources and "fixture-only" not in str(updates)
 
 
-def test_search_polling_before_exa_returns_and_cancel(client, send, monkeypatch):
+def test_search_polling_before_results_and_cancel(client, send, monkeypatch):
     started = Event()
 
     async def pause(request):
