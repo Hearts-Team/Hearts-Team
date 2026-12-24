@@ -97,6 +97,8 @@ POST /runs → 저장된 기억 조회 ┬ 필요한 기억 고르기 ───�
 
 ## 도구 추가
 
+처음 등록할 때는 [공통 Tool 실행 프레임워크](tool-framework.md)에서 유형을 고르고 실행 예제와 검증 절차를 따라가세요.
+
 runtime은 도구 이름을 보지 않고 `ToolSpec`만 보고 처리합니다. 새 도구를 추가할 때 [graph.py](../app/runtime/graph.py)는 고치지 않습니다.
 도구를 만들고 [runs.py](../app/runtime/runs.py)의 `Run._tools`에 등록합니다.
 

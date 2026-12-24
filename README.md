@@ -26,6 +26,7 @@ docker compose up --build api
 서버를 종료한 뒤에는 `docker compose down`으로 정리합니다.
 
 - [담당 영역과 디렉터리](docs/architecture.md)
+- [새 도구 만들기 · 공통 Tool 실행 프레임워크](docs/tool-framework.md)
 - [공통 데이터와 인터페이스 설계 범위](docs/interfaces.md)
 - [Python 개발 환경, 테스트, 브랜치 사용법](docs/development.md)
 
