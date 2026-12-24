@@ -191,7 +191,7 @@ class ScriptedModel:
     def invoke(self, prompt):
         self.prompts.append(prompt)
         result = self.results.pop(0)
-        if isinstance(result, Exception):
+        if isinstance(result, BaseException):
             raise result
         parsed, stop = result
         return {"parsed": parsed, "raw": AIMessage("", response_metadata={"stopReason": stop})}
