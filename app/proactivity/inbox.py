@@ -182,6 +182,7 @@ class Record:
     arrived: bool | None
     done: bool | None
     settled: bool | None
+    ended: bool | None
     mismatch: str | None
 
 
@@ -467,7 +468,9 @@ class Inbox:
         same = answer.verdict == "same" and candidates[answer.case - 1]
         # 사건에 더 나중에 일어난 소식이 있으면, 이 소식이 바라던 일은 이미 해결됐을 수 있다.
         late = same and same.entries[-1].occurred_at > row["occurred_at"]
-        settled = bool(late and (answer.arrived or answer.done or answer.ended))
+        # 바라는 것이 없는 소식이면, 늦게 처리한 도착이나 완료 소식일 뿐이다.
+        hopes = row["awaiting"] or row["deadline"]
+        settled = bool(late and hopes and (answer.arrived or answer.done or answer.ended))
         # 앞으로 있을 일정이나 기다릴 것을 알리는 소식으로 그 일이 끝날 수는 없다.
         upcoming = row["starts"] and row["starts"] > row["occurred_at"] and not row["cancelled"]
         ended = answer.ended and not upcoming and (settled or not row["awaiting"])
