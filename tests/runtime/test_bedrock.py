@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import threading
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, Mock
@@ -17,6 +18,7 @@ from botocore.session import Session
 from fastapi.testclient import TestClient
 
 from app.core.bedrock_limiter import BedrockLimiter, BedrockQueueTimeout, shared_limiter
+from app.core.config import BEDROCK_CONCURRENCY
 from app.core.llm import create_bedrock_model
 from app.playground import app
 from app.runtime import graph
@@ -70,7 +72,15 @@ def test_bedrock_defaults_only_need_project_id(aws_client):
     assert model.config.retries["total_max_attempts"] == 1
 
 
-def test_chat_browser_and_open_stream_share_two_slots_even_after_cancellation(aws_client):
+@asynccontextmanager
+async def occupy_slots(limiter, count):
+    async with AsyncExitStack() as stack:
+        for _ in range(count):
+            await stack.enter_async_context(limiter.request("other"))
+        yield
+
+
+def test_chat_browser_and_open_stream_share_eight_slots_even_after_cancellation(aws_client):
     async def scenario():
         limiter = shared_limiter()
         limiter.interval = 0
@@ -102,9 +112,11 @@ def test_chat_browser_and_open_stream_share_two_slots_even_after_cancellation(aw
             browser.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await browser
-            with pytest.raises(BedrockQueueTimeout):
-                await create_bedrock_model().ainvoke("chat")
-            client.converse.assert_called_once()
+            # 열린 스트림과 취소 후에도 실행 중인 SDK 호출까지 합쳐 8자리를 채운다.
+            async with occupy_slots(limiter, 6):
+                with pytest.raises(BedrockQueueTimeout):
+                    await create_bedrock_model().ainvoke("chat")
+                client.converse.assert_called_once()
         finally:
             finish.set()
         async for _ in stream:
@@ -172,7 +184,7 @@ def test_waiter_rechecks_cooldown_after_getting_a_slot():
             async with limiter.request("a"):
                 pytest.fail("앞선 호출의 429 이후 대기 없이 시작함")
 
-        async with limiter.request("b"):
+        async with occupy_slots(limiter, BEDROCK_CONCURRENCY - 1):
             with pytest.raises(ClientError):
                 async with limiter.request("a") as wait:
                     waiter = asyncio.create_task(queued())
