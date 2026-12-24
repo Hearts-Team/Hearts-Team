@@ -453,7 +453,7 @@ def test_bedrock_tool_round_trip(aws_client, monkeypatch, capsys):
     assert asyncio.run(main("화요일에 뭐 있어?", bedrock=True)) == 0
     first, second = requests
     assert first["projectIdentifier"] == second["projectIdentifier"] == "proj_roundtrip"
-    assert first["inferenceConfig"]["maxTokens"] == 1024
+    assert first["inferenceConfig"]["maxTokens"] == second["inferenceConfig"]["maxTokens"] == 1024
     assert first["toolConfig"]["tools"][0]["toolSpec"]["name"] == "get_schedule"
     result = second["messages"][-1]["content"][0]["toolResult"]
     assert result["toolUseId"] == "call-1"
@@ -594,3 +594,24 @@ def test_voice_uses_v4_only_for_streamed_final_sentences(
         for call in elevenlabs.await_args_list
     )
     assert raw.count("event: audio\n") == raw.count(base64.b64encode(b"\x11\x22").decode()) == 2
+
+
+def test_web_search_answer_has_room_for_source_links(aws_client, monkeypatch):
+    monkeypatch.setenv("EXA_API_KEY", "fixture-only")
+    monkeypatch.delenv("HEARTS_BROWSER", raising=False)
+    search = AsyncMock(return_value=[])
+    monkeypatch.setattr("app.integration.connectors.exa.search", search)
+    call = {"toolUseId": "search-1", "name": "web_search", "input": {"query": "용인 미용실"}}
+    converse = aws_client.return_value.converse
+    converse.side_effect = [
+        response({"toolUse": call}, "tool_use"),
+        response({"text": "검색 결과가 없습니다."}, "end_turn"),
+    ]
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1234)) as client:
+        run = client.post("/runs", json={"message": "용인 미용실 추천해줘"}).json()
+        client.get("/runs/" + run["run_id"] + "/events")
+    search.assert_awaited_once_with("용인 미용실")
+    assert [c.kwargs["inferenceConfig"]["maxTokens"] for c in converse.call_args_list] == [
+        1024,
+        3072,
+    ]
