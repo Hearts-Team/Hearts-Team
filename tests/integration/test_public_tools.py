@@ -68,6 +68,7 @@ def test_model_only_sees_selected_fields_and_no_credentials(configured, monkeypa
     assert path.endswith("/beauty_salons_v2/info_v2")
     assert params["serviceKey"] == "fixture-only+key"
     assert params["cond[ROAD_NM_ADDR::LIKE]"] == "가상동"
+    assert "cond[BPLC_NM::LIKE]" not in params and None not in params.values()
     assert "ignored" not in msg.text and "fixture-only" not in msg.text
     assert json.loads(msg.text)["rows"] == [{"BPLC_NM": "가상미용실"}]
     assert msg.artifact == ToolOutcome.SUCCEEDED
@@ -103,6 +104,7 @@ def test_transport_failure_and_unknown_response(configured):
         (401, b""),
         (200, b" " * (public_data.MAX_BYTES + 1)),
         (200, b"<xml>"),
+        (200, b'{"response":{"header":{"resultCode":"30"}}}'),
         (200, b"[]"),
     ],
 )
@@ -202,3 +204,112 @@ def test_agent_binds_union_once_without_executing_candidates(
     assert expected_tool in public and "get_schedule" in tools
     embed.assert_awaited_once_with(case["query"])
     configured.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"<!DOCTYPE root [<!ENTITY data 'test'>]><root>&data;</root>",
+        b"<html><body>fallback</body></html>",
+        b"<item>incomplete",
+        b"<response><resultCode>30</resultCode></response>",
+        b"<response><returnAuthMsg>invalid</returnAuthMsg></response>",
+        "<item/>".encode("utf-16-le"),
+    ],
+)
+def test_reject_xml_error_or_unsafe_payload(raw):
+    with pytest.raises(ValueError):
+        public_data._xml(raw)
+
+
+def test_parse_public_xml_and_exclude_header_or_private_fields(configured, monkeypatch):
+    monkeypatch.setenv("PUBLIC_DATA_API_IDS", "15090532")
+    raw = """<response xmlns="urn:test"><header><resultCode>00</resultCode></header>
+        <servList><servNm>가상지원</servNm><person>ignored</person></servList>
+        <item><servNm>두 번째</servNm><servDgst>fixture-only+key</servDgst></item>
+        </response>"""
+    configured.return_value = public_data._xml(raw.encode())
+    tool = public_tools.spec("kr_welfare").tool
+    msg = asyncio.run(tool.ainvoke(call(tool.name, searchWrd="지원")))
+    assert configured.call_args.kwargs == {"xml": True}
+    assert json.loads(msg.text)["rows"] == [{"servNm": "가상지원"}, {"servNm": "두 번째"}]
+    assert public_data._xml(b"<response><resultCode>03</resultCode></response>") == []
+    assert public_data._rows(
+        {"header": {"stdrYm": "202401"}, "body": [{"bizesNm": "가상 매장"}]},
+        {"stdrYm": "", "bizesNm": ""},
+        "key",
+    ) == [{"bizesNm": "가상 매장"}]
+
+
+def test_status_post_only_accepts_one_business_number(configured, monkeypatch):
+    monkeypatch.setenv("PUBLIC_DATA_API_IDS", "15081808")
+    tool = public_tools.spec("kr_business_status").tool
+    number = "1234567890"
+    configured.return_value = {"data": [{"b_no": number, "b_stt": "계속사업자"}]}
+    msg = asyncio.run(tool.ainvoke(call(tool.name, business_number=number)))
+    path, query = configured.call_args.args
+    assert path == "/api/nts-businessman/v1/status"
+    assert configured.call_args.kwargs["host"] == "api.odcloud.kr"
+    assert json.loads(configured.call_args.kwargs["body"]) == {"b_no": [number]}
+    assert number not in str(query) and "business_number" not in query
+    assert json.loads(msg.text)["rows"] == [{"b_stt": "계속사업자"}]
+    assert number not in msg.text and "fixture-only" not in msg.text
+    for bad in (["1234567890"], "123456789a", "12345678900"):
+        with pytest.raises(ValidationError):
+            asyncio.run(tool.ainvoke(call(tool.name, business_number=bad)))
+    entry = catalog()[tool.name]
+    for url in (
+        "https://api.odcloud.kr/api/nts-businessman/v1/validate",
+        "https://example.org/api/nts-businessman/v1/status",
+    ):
+        modified = {**entry, "request": {**entry["request"], "url": url}}
+        _, outcome = asyncio.run(public_data.lookup(modified, {"business_number": number}))
+        assert outcome == ToolOutcome.FAILED
+    configured.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("args", "operation"),
+    [({}, "getAPTLttotPblancDetail"), ({"supply": "remaining"}, "getRemndrLttotPblancDetail")],
+)
+def test_applyhome_operation_and_no_data(configured, monkeypatch, args, operation):
+    monkeypatch.setenv("PUBLIC_DATA_API_IDS", "15098547")
+    tool = public_tools.spec("kr_applyhome").tool
+    configured.return_value = {"currentCount": 0, "data": []}
+    msg = asyncio.run(tool.ainvoke(call(tool.name, address="가상동", **args)))
+    path, query = configured.call_args.args
+    assert configured.call_args.kwargs == {"host": "api.odcloud.kr"}
+    assert path == f"/api/ApplyhomeInfoDetailSvc/v1/{operation}"
+    assert query["cond[HSSPLY_ADRES::LIKE]"] == "가상동" and "supply" not in query
+    assert not any(v is None for v in query.values())
+    assert msg.artifact == ToolOutcome.UNKNOWN
+
+
+def test_public_text_is_whole_and_private_values_stay_out():
+    text = "안내 문구입니다. " * 45
+    row = {
+        "itemName": "가상약",
+        "atpnQesitm": text + "\r\n끝",
+        "atpnWarnQesitm": "경고\nfixture-only+key",
+        "depositMethodQesitm": "가" * 1501,
+    }
+    assert public_data._rows([row], row, "fixture-only+key") == [
+        {"itemName": "가상약", "atpnQesitm": text + " 끝"}
+    ]
+
+
+def test_intercity_bus_search_and_schedule_are_separate(configured, monkeypatch):
+    monkeypatch.setenv("PUBLIC_DATA_API_IDS", "15098541")
+    tool = public_tools.spec("kr_intercity_buses").tool
+    configured.return_value = {"items": [{"terminalId": "T1", "terminalNm": "가상터미널"}]}
+    result = asyncio.run(tool.ainvoke(call(tool.name, terminalNm="가상")))
+    assert configured.call_args.args[0].endswith("/GetSuberbsBusTrminlList")
+    assert json.loads(result.text)["rows"] == configured.return_value["items"]
+    configured.return_value = {"body": {"totalCount": 0, "items": []}}
+    trip = dict(depTerminalId="T1", arrTerminalId="T2")
+    result = asyncio.run(tool.ainvoke(call(tool.name, **trip)))
+    assert configured.call_args.args[0].endswith("/GetStrtpntAlocFndSuberbsBusInfo")
+    assert result.artifact == ToolOutcome.UNKNOWN
+    for args in ({}, {"depTerminalId": "T1"}, {**trip, "terminalNm": "가상"}):
+        assert asyncio.run(tool.ainvoke(call(tool.name, **args))).artifact == ToolOutcome.FAILED
+    assert configured.call_count == 2
