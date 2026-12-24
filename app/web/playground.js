@@ -557,6 +557,7 @@ function subscribe(run) {
 
 function bedrockHint() {
   if (!config) return "서버 설정을 불러올 수 없습니다. 연결을 확인하고 새로고침하세요.";
+  if (config.bedrock_model && config.memory_enabled) return "말한 내용을 기억해 새 대화에도 씁니다. '잊어 줘'라고 하면 지웁니다. 질문과 기억이 AWS로 전송되며 추론 요금이 발생합니다. 실제 개인 정보는 입력하지 마세요.";
   if (config.bedrock_model && config.browser) return "공개 웹 조회 가능 · 질문과 웹 자료가 AWS로 전송됩니다. 개인 정보와 비공개 링크는 입력하지 마세요. 모델 통계는 상위 호출만 집계합니다.";
   if (config.bedrock_model) return "질문과 가상 일정이 AWS로 전송되며 추론 요금이 발생합니다.";
   if (config?.phone_enabled) return "전화 준비에서 번호와 내용을 입력하세요. 전화 걸기를 눌러야 발신합니다.";
@@ -671,7 +672,9 @@ $("#settings").onclick = () => {
   section("조회 도구", config.tools.map(t => t.name + " · " + t.description).join("\n"));
   if (config.browser) section("웹 탐색 1회 한도", "행동 " + config.browser.max_steps + "단계 · 내부 모델 " + config.browser.max_model_calls + "회 · " + config.browser.timeout + "초");
   section("요청별 호출 한도", "모델 " + config.max_model_calls + "회 · 도구 " + config.max_tool_calls + "회");
-  section("대화 범위", "각 질문은 독립적으로 실행됩니다. 새 대화는 화면의 기록을 비웁니다.");
+  section("대화 범위", config.memory_enabled
+    ? "Bedrock은 기억한 내용을 다음 질문에도 씁니다. 새 대화는 화면의 기록만 비웁니다."
+    : "각 질문은 독립적으로 실행됩니다. 새 대화는 화면의 기록을 비웁니다.");
 };
 function openKeys() {
   const panel = openDialog("팀 API 키");

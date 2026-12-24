@@ -27,6 +27,7 @@ class BrowserConfig(BaseModel):
 
 class Config(BaseModel):
     phone_enabled: bool = False
+    memory_enabled: bool = False
     shared: bool
     web_session: bool
     developer_keys: bool

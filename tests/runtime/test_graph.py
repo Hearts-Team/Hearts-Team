@@ -429,3 +429,28 @@ def test_unexpected_graph_error_closes_trace_and_propagates(task):
         asyncio.run(runtime.run(task, on_event=events.append))
     assert [e.event_type for e in events] == ["task_started", "task_failed"]
     assert "private-graph" not in str(events)
+
+
+def test_wrong_tool_arguments_go_back_to_the_model_instead_of_failing(task):
+    """인자가 틀린 조회는 실행하지 않고 모델이 고쳐 다시 요청한다."""
+    ran = []
+
+    @tool
+    def search(conditions: str) -> str:
+        """찾는다."""
+        ran.append(conditions)
+        return "결과"
+
+    def call(call_id, **args):
+        return AIMessage(content="", tool_calls=[{"name": "search", "args": args, "id": call_id}])
+
+    model = Mock(spec=BaseChatModel)
+    model.bind_tools.return_value = model
+    model.ainvoke = AsyncMock(
+        side_effect=[call("1", condition="a"), call("2", conditions="b"), AIMessage(content="완료")]
+    )
+    runtime = AgentRuntime(model, tools=[ToolSpec(tool=search, needs_approval=False)])
+    result = asyncio.run(runtime.run(task))
+    assert (result.status, result.message, ran) == ("completed", "완료", ["b"])
+    messages = model.ainvoke.await_args.args[0]
+    assert "conditions" in next(m for m in messages if isinstance(m, ToolMessage)).text
