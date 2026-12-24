@@ -453,6 +453,44 @@ def test_waiting_runs_do_not_use_capacity(client, monkeypatch, fake):
     assert not fake.events
 
 
+@pytest.mark.parametrize("expired", [False, True])
+def test_full_capacity_preserves_valid_decisions_and_defers_expiry(
+    client, monkeypatch, fake, expired
+):
+    model, path, approval = start_phone_run(client, monkeypatch)
+    blocked = Mock()
+    blocked.bind_tools.return_value = blocked
+
+    async def hold(*args, **kwargs):
+        await asyncio.Future()
+
+    blocked.ainvoke = hold
+    monkeypatch.setattr(runs, "build_model", lambda mode: blocked if mode == "mock" else model)
+    body = {"message": "대기", "mode": "mock"}
+    busy = [client.post("/runs", json=body).json()["run_id"] for _ in range(4)]
+    assert client.post("/runs", json=body).status_code == 429
+    for approve in (True, False):
+        assert decide_run(client, path, approval, approve).status_code == 429
+    assert client.get(path).json()["approval"] == approval
+    if expired:
+        # 만료 타이머보다 HTTP 요청이 먼저 기한 경과를 발견한 경우
+        clock = Mock()
+        clock.now.return_value = datetime.fromisoformat(approval["expires_at"])
+        monkeypatch.setattr("app.runtime.router.datetime", clock)
+        assert decide_run(client, path, approval, True).status_code == 409
+        assert client.get(path).json()["approval"]["status"] == "expired"
+        assert model.ainvoke.await_count == 1
+
+    assert client.post(f"/runs/{busy[0]}/cancel").json()["status"] == "cancelled"
+    if not expired:
+        fake.state = "NO_ANSWER"
+        assert decide_run(client, path, approval, True).status_code == 200
+    assert decide_run(client, path, approval, True).status_code == 409
+    wait_run(client, path, "completed")
+    assert model.ainvoke.await_count == 2
+    assert len(fake.dials) == (0 if expired else 1)
+
+
 @pytest.mark.parametrize(
     ("state", "expected"),
     [("COMPLETED", "unknown"), ("IN_PROGRESS", "unknown"), ("NO_ANSWER", "failed")],

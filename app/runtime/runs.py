@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import UUID, uuid4
+from weakref import WeakKeyDictionary
 
 from pydantic import BaseModel
 
@@ -39,11 +40,45 @@ from .trace import RunTrace
 logger = logging.getLogger(__name__)
 Mode = Literal["mock", "bedrock"]
 RUNS = ("runs",)
+MAX_ACTIVE = 4
 ENDED = {
     AgentEventType.TASK_COMPLETED,
     AgentEventType.TASK_FAILED,
     AgentEventType.TASK_CANCELLED,
 }
+
+
+class RunCapacity:
+    """단일 이벤트 루프에서 앞의 4건만 실행한다. 확인과 예약 사이에는 양보하지 않는다."""
+
+    def __init__(self) -> None:
+        self._order: list[asyncio.Event] = []
+
+    @property
+    def full(self) -> bool:
+        return len(self._order) >= MAX_ACTIVE
+
+    def reserve(self) -> asyncio.Event:
+        slot = asyncio.Event()
+        if not self.full:
+            slot.set()
+        self._order.append(slot)
+        return slot
+
+    def release(self, slot: asyncio.Event) -> None:
+        self._order.remove(slot)
+        if slot.is_set() and self.full:
+            self._order[MAX_ACTIVE - 1].set()
+
+
+_capacities: WeakKeyDictionary[asyncio.AbstractEventLoop, RunCapacity] = WeakKeyDictionary()
+
+
+def run_capacity() -> RunCapacity:
+    loop = asyncio.get_running_loop()
+    if loop not in _capacities:
+        _capacities[loop] = RunCapacity()
+    return _capacities[loop]
 
 
 class Lookup(BaseModel):
@@ -149,6 +184,7 @@ class Run:
         self.preview_url: str | None = None
         self.changed = asyncio.Event()
         self.worker: asyncio.Task | None = None
+        self._slot: asyncio.Event | None = None
 
     @classmethod
     def restore(cls, record: RunRecord, phone: PhoneService | None, storage: Storage) -> "Run":
@@ -169,7 +205,27 @@ class Run:
         return run
 
     def _launch(self) -> None:
-        self.worker = asyncio.create_task(self._execute())
+        previous = self.worker
+        slot = self._slot = run_capacity().reserve()
+
+        async def execute():
+            # 승인안 저장이 결정보다 늦게 덮어쓰지 않도록 이전 작업을 먼저 끝낸다.
+            if previous is not None:
+                await asyncio.gather(previous, return_exceptions=True)
+                if self.result is not None:  # 이전 작업이 저장 중 실패하거나 취소됨
+                    return
+            await slot.wait()
+            await self._execute()
+
+        self.worker = asyncio.create_task(execute())
+        # 코루틴에 진입하기 전에 취소돼도 반환한다.
+        self.worker.add_done_callback(lambda _: self._release(slot))
+
+    def _release(self, slot: asyncio.Event) -> None:
+        # 승인 대기 직후 재개됐다면 이전 worker가 새 자리를 반환하면 안 된다.
+        if self._slot is slot:
+            self._slot = None
+            run_capacity().release(slot)
 
     def _search_progress(self, preview: web_search.SearchPreview) -> None:
         if self.voice_character is None:
@@ -186,7 +242,7 @@ class Run:
     @property
     def active(self) -> bool:
         """동시 실행 한도에 포함되는지. 승인을 기다리는 실행은 자리를 차지하지 않는다."""
-        return self.result is None and not self.waiting
+        return self._slot is not None and self._slot.is_set()
 
     def view(self, after: int | None = None) -> RunView:
         status = TaskStatus.WAITING_APPROVAL if self.waiting else TaskStatus.RUNNING
@@ -384,6 +440,8 @@ class Run:
 
     def _wait_for_decision(self) -> None:
         self.waiting = True
+        if self._slot is not None:
+            self._release(self._slot)
         seconds = (self.approval.expires_at - datetime.now(UTC)).total_seconds()
         self.expiry = asyncio.get_running_loop().call_later(
             max(0, seconds), self.decide, ApprovalStatus.EXPIRED
@@ -405,18 +463,12 @@ class Run:
         self.expiry.cancel()
         self.waiting = False
         self.approval = self.approval.model_copy(update={"status": status, "action": action})
-        previous = self.worker
-
-        async def resume():
-            # 승인안 저장이 아직 끝나지 않았다면 결정보다 늦게 덮어쓰지 않도록 기다린다.
-            if previous is not None:
-                await asyncio.gather(previous, return_exceptions=True)
-            await self._execute()
-
-        self.worker = asyncio.create_task(resume())
+        self._launch()
         return True
 
     async def cancel(self) -> None:
+        # 이전 worker가 중단되는 사이에 새 결정이 실행을 재개하지 못하게 한다.
+        self.waiting = False
         if self.expiry:
             self.expiry.cancel()
         await self._stop()
