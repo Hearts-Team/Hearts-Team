@@ -2,15 +2,27 @@
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
+from uuid import UUID
 
 from langchain_core.tools import BaseTool
 from pydantic import JsonValue
 
 from .action import Action
 from .result import ToolOutcome, ToolResult
+from .task import Scope
+from .verification import Verification
 
 Arguments = dict[str, JsonValue]
+
+
+@dataclass(frozen=True, kw_only=True)
+class PreparedChange:
+    """서버가 조회한 대상의 계정과 버전. 모델이 생성한 인자와 구분한다."""
+
+    arguments: Arguments
+    scope: Scope
+    expected_revision: str
 
 
 class StepStop(Exception):
@@ -71,7 +83,7 @@ class ToolSpec:
     tool: BaseTool
     needs_approval: bool
     # 승인안을 만들기 전에 인자를 검사하고 정리한다. ValueError의 문구는 모델에 전달된다.
-    prepare: Callable[[Arguments], Arguments] | None = None
+    prepare: Callable[[Arguments], Arguments | PreparedChange] | None = None
     # 승인 시 사용자 수정이 허용되는 도구만 등록한다. 허용 항목과 최종 값을 함께 검사한다.
     revise: Callable[[Arguments, dict[str, str]], Arguments] | None = None
     # 실행 도중 서버가 재시작됐을 때 다시 실행하지 않고 결과만 확인한다. 없으면 unknown으로 처리한다.
@@ -81,3 +93,50 @@ class ToolSpec:
     def __post_init__(self):
         if self.stepper is not None and self.needs_approval:
             raise ValueError("단계 실행은 승인 없이 가능한 조회 도구에만 지원합니다.")
+
+
+class ActionConflict(ValueError):
+    """이미 저장한 작업과 범위·대상·변경 내용이 다르거나 실행권이 일치하지 않는다."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class ExecutionClaim:
+    """최초 선점자만 받는다. 모델, 승인 화면, 로그에 노출하지 않는다."""
+
+    operation_id: UUID
+    claim_id: UUID
+
+
+type StoredOperation = Literal["in_progress"] | ToolResult | Verification
+
+
+class OperationStore(Protocol):
+    """Memory가 제공한다. 같은 ID에 다른 Action이면 기존 상태를 노출하지 않는다."""
+
+    async def try_claim(self, action: Action) -> ExecutionClaim | StoredOperation:
+        """한 번의 원자적 연산으로 최초 호출만 선점하고 나머지는 기존 상태를 받는다."""
+        ...
+
+    async def lookup(self, action: Action) -> StoredOperation | None:
+        """선점 없이 조회한다. 미등록만 None, 충돌은 ActionConflict, 장애는 예외다."""
+        ...
+
+    async def record_result(self, claim: ExecutionClaim, result: ToolResult) -> None:
+        """작업 ID와 선점자를 확인한다. 응답이 유실돼도 실행권을 다시 발급하지 않는다."""
+        ...
+
+    async def record_verification(self, action: Action, verification: Verification) -> None:
+        """같은 작업의 미확정 기록만 갱신한다. 확정 결과는 덮어쓰지 않는다."""
+        ...
+
+
+class CalendarIntegration(Protocol):
+    """Integration이 제공한다. 계정은 승인된 Action.scope에서 가져온다."""
+
+    async def update(self, action: Action) -> ToolResult:
+        """쓰기 권한 확인 후 expected_revision을 조건으로 변경한다. 자동 재전송 금지."""
+        ...
+
+    async def verify(self, action: Action) -> Verification:
+        """같은 계정의 원본을 읽고 승인 내용과 비교한다. 변경은 요청하지 않는다."""
+        ...
