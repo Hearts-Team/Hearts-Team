@@ -1,0 +1,621 @@
+[
+ {
+  "name": "진료와 회의",
+  "notices": [
+   {
+    "id": "진료예약",
+    "at": "2030-04-08T09:00:00+09:00",
+    "source": "booking",
+    "payload": {
+     "text": "바른치과 4월 9일 14:00 진료 예약이 완료되었습니다."
+    },
+    "needed": null,
+    "case": "진료",
+    "resource": "B1",
+    "type": "booking_created"
+   },
+   {
+    "id": "진료변경",
+    "at": "2030-04-08T11:00:00+09:00",
+    "source": "sms",
+    "payload": {
+     "text": "[바른치과] 원장님 사정으로 내일 진료를 16시로 옮겼습니다. 역삼점"
+    },
+    "needed": true,
+    "case": "진료"
+   },
+   {
+    "id": "보고회의",
+    "at": "2030-04-08T13:00:00+09:00",
+    "source": "calendar",
+    "payload": {
+     "title": "분기 보고 회의",
+     "starts_at": "2030-04-09T16:30+09:00",
+     "ends_at": "2030-04-09T17:30+09:00",
+     "location": "본사 3층",
+     "organizer": "팀장"
+    },
+    "needed": true,
+    "case": "보고",
+    "type": "event_created"
+   },
+   {
+    "id": "옛진료알림",
+    "at": "2030-04-08T18:00:00+09:00",
+    "source": "booking",
+    "payload": {
+     "text": "내일 14:00 바른치과 진료 예정입니다. 늦지 않게 방문해 주세요."
+    },
+    "needed": null,
+    "case": "진료",
+    "resource": "B1",
+    "type": "booking_reminded"
+   }
+  ],
+  "checks": [
+   {
+    "at": "2030-04-08T19:00:00+09:00",
+    "signals": [
+     [
+      "conflict",
+      "진료",
+      "보고"
+     ],
+     [
+      "mismatch",
+      "진료"
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "답장 기다리기",
+  "notices": [
+   {
+    "id": "견적요청",
+    "at": "2030-04-08T09:00:00+09:00",
+    "source": "gmail",
+    "payload": {
+     "from": "나",
+     "to": "sales@example.com",
+     "subject": "견적서 요청",
+     "body": "사무용 의자 20개 견적서를 4월 10일까지 회신 부탁드립니다."
+    },
+    "needed": false,
+    "case": "견적",
+    "type": "message_sent"
+   },
+   {
+    "id": "검토요청",
+    "at": "2030-04-08T09:30:00+09:00",
+    "source": "gmail",
+    "payload": {
+     "from": "나",
+     "to": "park@example.com",
+     "subject": "회의록 검토 요청",
+     "body": "첨부한 회의록을 내일까지 검토해 주세요."
+    },
+    "needed": false,
+    "case": "회의록",
+    "type": "message_sent"
+   },
+   {
+    "id": "검토답장",
+    "at": "2030-04-09T10:00:00+09:00",
+    "source": "gmail",
+    "payload": {
+     "from": "park@example.com",
+     "subject": "Re: 회의록 검토 요청",
+     "body": "검토했습니다. 두 번째 안건의 담당자 이름만 고쳐 주세요."
+    },
+    "needed": true,
+    "case": "회의록"
+   }
+  ],
+  "checks": [
+   {
+    "at": "2030-04-11T09:00:00+09:00",
+    "signals": [
+     [
+      "missing",
+      "견적"
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "늦는 택배",
+  "notices": [
+   {
+    "id": "책발송",
+    "at": "2030-04-08T10:00:00+09:00",
+    "source": "delivery",
+    "payload": {
+     "item": "책 3권",
+     "status": "발송",
+     "expected": "4월 10일 도착 예정"
+    },
+    "needed": false,
+    "case": "책",
+    "resource": "D1",
+    "type": "package_shipped"
+   },
+   {
+    "id": "키보드발송",
+    "at": "2030-04-08T10:10:00+09:00",
+    "source": "delivery",
+    "payload": {
+     "item": "키보드",
+     "status": "발송",
+     "expected": "4월 9일 도착 예정"
+    },
+    "needed": false,
+    "case": "키보드",
+    "resource": "D2",
+    "type": "package_shipped"
+   },
+   {
+    "id": "키보드완료",
+    "at": "2030-04-09T14:00:00+09:00",
+    "source": "delivery",
+    "payload": {
+     "item": "키보드",
+     "status": "배송 완료"
+    },
+    "needed": false,
+    "case": "키보드",
+    "resource": "D2",
+    "type": "package_delivered"
+   }
+  ],
+  "checks": [
+   {
+    "at": "2030-04-11T09:00:00+09:00",
+    "signals": [
+     [
+      "missing",
+      "책"
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "기한",
+  "notices": [
+   {
+    "id": "서류",
+    "at": "2030-04-08T09:00:00+09:00",
+    "source": "gmail",
+    "payload": {
+     "from": "office@example.com",
+     "subject": "안내드립니다",
+     "body": "지원 서류는 4월 12일 18시까지 제출해야 합니다. 이후에는 받지 않습니다."
+    },
+    "needed": true,
+    "case": "서류"
+   },
+   {
+    "id": "설문",
+    "at": "2030-04-08T09:20:00+09:00",
+    "source": "gmail",
+    "payload": {
+     "from": "hr@example.com",
+     "subject": "필수 설문",
+     "body": "전 직원 필수 설문입니다. 4월 11일 18시까지 응답해 주세요."
+    },
+    "needed": true,
+    "case": "설문"
+   },
+   {
+    "id": "뉴스레터",
+    "at": "2030-04-08T09:30:00+09:00",
+    "source": "gmail",
+    "payload": {
+     "from": "news@example.com",
+     "subject": "이번 주 읽을거리",
+     "body": "개발자가 읽을 만한 글 5개를 소개합니다."
+    },
+    "needed": false
+   },
+   {
+    "id": "설문완료",
+    "at": "2030-04-10T15:00:00+09:00",
+    "source": "gmail",
+    "payload": {
+     "from": "hr@example.com",
+     "subject": "설문 응답 완료",
+     "body": "필수 설문 응답이 제출되었습니다. 감사합니다."
+    },
+    "needed": false,
+    "case": "설문"
+   }
+  ],
+  "checks": [
+   {
+    "at": "2030-04-11T19:00:00+09:00",
+    "signals": [
+     [
+      "due",
+      "서류"
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "같은 시각의 다른 회의",
+  "notices": [
+   {
+    "id": "디자인",
+    "at": "2030-04-08T09:00:00+09:00",
+    "source": "calendar",
+    "payload": {
+     "title": "디자인 리뷰",
+     "change": "4월 9일 16:00~17:00로 변경됨",
+     "location": "본사 5층"
+    },
+    "needed": true,
+    "case": "디자인",
+    "type": "event_updated"
+   },
+   {
+    "id": "영업",
+    "at": "2030-04-08T09:10:00+09:00",
+    "source": "gmail",
+    "payload": {
+     "from": "sales@example.com",
+     "subject": "영업 주간회의 시간 변경",
+     "body": "영업 주간회의를 4월 9일 오후 4시로 옮겼습니다. 본사 2층에서 봅시다."
+    },
+    "needed": true,
+    "case": "영업"
+   },
+   {
+    "id": "생일",
+    "at": "2030-04-08T09:20:00+09:00",
+    "source": "calendar",
+    "payload": {
+     "title": "팀장님 생일",
+     "date": "2030-04-09",
+     "all_day": true
+    },
+    "needed": false,
+    "case": "생일",
+    "type": "event_created"
+   },
+   {
+    "id": "방문택배",
+    "at": "2030-04-08T09:30:00+09:00",
+    "source": "delivery",
+    "payload": {
+     "item": "생수",
+     "status": "4월 9일 14~18시 방문 예정. 부재 시 문 앞에 둡니다."
+    },
+    "needed": false,
+    "case": "생수",
+    "type": "package_scheduled"
+   }
+  ],
+  "checks": [
+   {
+    "at": "2030-04-08T20:00:00+09:00",
+    "signals": [
+     [
+      "conflict",
+      "디자인",
+      "영업"
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "여행",
+  "notices": [
+   {
+    "id": "항공예약",
+    "at": "2030-04-08T09:00:00+09:00",
+    "source": "airline",
+    "payload": {
+     "flight": "KE7023",
+     "route": "인천-후쿠오카",
+     "departs": "2030-04-20 09:10",
+     "reservation": "QX7P2",
+     "status": "예약 확정"
+    },
+    "needed": null,
+    "case": "항공",
+    "resource": "QX7P2",
+    "type": "booking_created"
+   },
+   {
+    "id": "숙소예약",
+    "at": "2030-04-08T09:30:00+09:00",
+    "source": "hotel",
+    "payload": {
+     "text": "하카타 리버 호텔 4월 20일 1박 예약이 확정되었습니다. 체크인은 15:00부터입니다."
+    },
+    "needed": null,
+    "case": "숙소",
+    "type": "booking_created"
+   },
+   {
+    "id": "항공변경",
+    "at": "2030-04-12T10:00:00+09:00",
+    "source": "gmail",
+    "payload": {
+     "from": "notice@example.com",
+     "subject": "[QX7P2] 항공편 시각 변경",
+     "body": "KE7023편의 출발이 4월 20일 13:40으로 변경되었습니다."
+    },
+    "needed": true,
+    "case": "항공"
+   },
+   {
+    "id": "체크인안내",
+    "at": "2030-04-19T09:10:00+09:00",
+    "source": "travel_app",
+    "payload": {
+     "text": "후쿠오카행 KE7023편이 내일 09:10에 출발합니다. 온라인 체크인을 시작하세요."
+    },
+    "needed": null,
+    "case": "항공",
+    "type": "checkin_opened"
+   }
+  ],
+  "checks": [
+   {
+    "at": "2030-04-19T10:00:00+09:00",
+    "signals": [
+     [
+      "mismatch",
+      "항공"
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "학교와 정비소",
+  "notices": [
+   {
+    "id": "상담",
+    "at": "2030-04-08T15:00:00+09:00",
+    "source": "school_app",
+    "payload": {
+     "text": "2학년 3반 학부모 상담이 4월 17일 15:30~16:00으로 배정되었습니다. 2-3 교실로 오세요."
+    },
+    "needed": true,
+    "case": "상담",
+    "type": "notice_posted"
+   },
+   {
+    "id": "동의서",
+    "at": "2030-04-08T15:10:00+09:00",
+    "source": "school_app",
+    "payload": {
+     "text": "현장학습 동의서를 4월 15일까지 제출해 주세요. 내지 않으면 참가할 수 없습니다."
+    },
+    "needed": true,
+    "case": "동의서",
+    "type": "notice_posted"
+   },
+   {
+    "id": "식단",
+    "at": "2030-04-09T08:00:00+09:00",
+    "source": "school_app",
+    "payload": {
+     "text": "이번 주 급식 식단표를 올렸습니다."
+    },
+    "needed": false,
+    "type": "notice_posted"
+   },
+   {
+    "id": "정비",
+    "at": "2030-04-10T11:00:00+09:00",
+    "source": "sms",
+    "payload": {
+     "text": "[성수모터스] 4월 17일 15시 엔진오일 교환 예약되셨습니다. 1시간쯤 걸리며 차주분이 직접 오셔야 합니다."
+    },
+    "needed": null,
+    "case": "정비"
+   },
+   {
+    "id": "동의서접수",
+    "at": "2030-04-13T14:00:00+09:00",
+    "source": "school_app",
+    "payload": {
+     "text": "현장학습 동의서가 접수되었습니다."
+    },
+    "needed": false,
+    "case": "동의서",
+    "type": "form_received"
+   }
+  ],
+  "checks": [
+   {
+    "at": "2030-04-15T09:00:00+09:00",
+    "signals": [
+     [
+      "conflict",
+      "상담",
+      "정비"
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "돈",
+  "notices": [
+   {
+    "id": "카드",
+    "at": "2030-04-10T09:00:00+09:00",
+    "source": "card_app",
+    "payload": {
+     "text": "4월 14일 카드 대금 812,000원이 출금될 예정이지만 연결된 계좌의 잔액이 부족합니다."
+    },
+    "needed": true,
+    "case": "카드",
+    "type": "payment_scheduled"
+   },
+   {
+    "id": "적금",
+    "at": "2030-04-11T12:00:00+09:00",
+    "source": "bank_app",
+    "payload": {
+     "text": "새 적금 상품을 소개합니다. 최고 연 4.5%!"
+    },
+    "needed": false,
+    "type": "message_received"
+   },
+   {
+    "id": "카드출금",
+    "at": "2030-04-14T10:00:00+09:00",
+    "source": "bank_app",
+    "payload": {
+     "text": "카드 대금 812,000원이 출금되었습니다."
+    },
+    "needed": false,
+    "case": "카드",
+    "type": "payment_completed"
+   },
+   {
+    "id": "요금메일",
+    "at": "2030-04-15T09:00:00+09:00",
+    "source": "gmail",
+    "payload": {
+     "from": "bill@example.com",
+     "subject": "4월 휴대폰 요금 안내",
+     "body": "010-****-1234 번호의 4월 요금은 55,000원입니다."
+    },
+    "needed": null,
+    "case": "요금"
+   },
+   {
+    "id": "요금문자",
+    "at": "2030-04-15T09:40:00+09:00",
+    "source": "sms",
+    "payload": {
+     "text": "[통신사] 010-****-1234 고객님의 4월 요금 75,000원이 청구되었습니다."
+    },
+    "needed": null,
+    "case": "요금"
+   },
+   {
+    "id": "보험",
+    "at": "2030-04-15T10:00:00+09:00",
+    "source": "gmail",
+    "payload": {
+     "from": "care@example.com",
+     "subject": "보험료 미납 안내",
+     "body": "3월 보험료가 납부되지 않았습니다. 4월 20일까지 내지 않으면 보장이 중단됩니다."
+    },
+    "needed": true,
+    "case": "보험"
+   }
+  ],
+  "checks": [
+   {
+    "at": "2030-04-20T00:30:00+09:00",
+    "signals": [
+     [
+      "mismatch",
+      "요금"
+     ],
+     [
+      "due",
+      "보험"
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "동호회 대화방",
+  "notices": [
+   {
+    "id": "산행",
+    "at": "2030-04-08T20:00:00+09:00",
+    "source": "chat",
+    "payload": {
+     "room": "등산 동호회",
+     "from": "총무",
+     "text": "이번 산행은 4월 13일 07:00 사당역 4번 출구 집합입니다. 오후 3시쯤 내려옵니다."
+    },
+    "needed": true,
+    "case": "산행",
+    "resource": "room1"
+   },
+   {
+    "id": "회비",
+    "at": "2030-04-08T20:05:00+09:00",
+    "source": "chat",
+    "payload": {
+     "room": "등산 동호회",
+     "from": "총무",
+     "text": "다들 회비 3만 원 4월 12일까지 보내 주세요~"
+    },
+    "needed": true,
+    "case": "회비",
+    "resource": "room1"
+   },
+   {
+    "id": "잡담",
+    "at": "2030-04-09T21:00:00+09:00",
+    "source": "chat",
+    "payload": {
+     "room": "등산 동호회",
+     "from": "민수",
+     "text": "ㅋㅋ 지난주 사진 잘 나왔네요"
+    },
+    "needed": false,
+    "resource": "room1"
+   },
+   {
+    "id": "산행당김",
+    "at": "2030-04-10T19:00:00+09:00",
+    "source": "chat",
+    "payload": {
+     "room": "등산 동호회",
+     "from": "총무",
+     "text": "차가 막힌다고 해서 산행 집합을 06:30으로 당깁니다"
+    },
+    "needed": true,
+    "case": "산행",
+    "resource": "room1"
+   },
+   {
+    "id": "직거래",
+    "at": "2030-04-11T13:00:00+09:00",
+    "source": "market",
+    "payload": {
+     "item": "자전거",
+     "from": "판매자",
+     "text": "4월 13일 오전 10시에 잠실역에서 직거래하시죠. 그때만 됩니다."
+    },
+    "needed": true,
+    "case": "거래"
+   }
+  ],
+  "checks": [
+   {
+    "at": "2030-04-12T10:00:00+09:00",
+    "signals": [
+     [
+      "conflict",
+      "산행",
+      "거래"
+     ],
+     [
+      "due",
+      "회비"
+     ]
+    ]
+   }
+  ]
+ }
+]

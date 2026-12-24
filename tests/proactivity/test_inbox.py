@@ -59,8 +59,10 @@ def make_event(what="운동화 반송 예정", at="2030-04-08T11:00:00+09:00", s
     )
 
 
-def says(what, needed=True, clues="", deadline=None):
-    meaning = Meaning(steering=False, needed=needed, what=what, clues=clues, deadline=deadline)
+def says(what, needed=True, clues="", deadline=None, **facts):
+    meaning = Meaning(
+        steering=False, needed=needed, what=what, clues=clues, deadline=deadline, **facts
+    )
     return meaning, "tool_use"
 
 
