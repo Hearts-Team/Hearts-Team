@@ -1,0 +1,232 @@
+"""소식 판단과 사건 묶기가 공통 Bedrock 경로의 제한과 사용량 집계를 지키는지 확인한다.
+
+모델은 app/core/llm.py의 것을 그대로 쓰고 AWS SDK의 전송만 대체한다.
+"""
+
+import asyncio
+import threading
+import time
+from unittest.mock import Mock
+
+import boto3
+import pytest
+import sqlalchemy as sa
+from botocore.exceptions import ClientError
+
+from app.core.bedrock_limiter import shared_limiter
+from app.core.llm import create_bedrock_model
+from app.core.usage import active_usage
+from app.proactivity.detection import track_usage
+from app.proactivity.inbox import Inbox, Outcome, metadata
+
+from .test_detection import no_wait
+from .test_inbox import Stopped, make_event, rows
+
+MEANING = {"steering": False, "needed": True, "what": "일", "clues": "", "deadline": None}
+MATCH = {"reason": "이유", "verdict": "new", "case": None, "ended": False}
+
+
+def answer(kwargs):
+    """요청한 형식에 맞는 답. 형식이 없는 채팅에는 글로 답한다."""
+    stop, block = "end_turn", {"text": "ok"}
+    if tools := kwargs.get("toolConfig"):
+        name = tools["tools"][0]["toolSpec"]["name"]
+        values = {"Meaning": MEANING, "Match": MATCH}[name]
+        stop, block = "tool_use", {"toolUse": {"toolUseId": "t1", "name": name, "input": values}}
+    return {
+        "output": {"message": {"role": "assistant", "content": [block]}},
+        "stopReason": stop,
+        "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+        "metrics": {"latencyMs": 1},
+    }
+
+
+def throttled():
+    return ClientError({"Error": {"Code": "ThrottlingException"}}, "Converse")
+
+
+@pytest.fixture
+def converse(monkeypatch):
+    """AWS로 보내는 함수의 대역. side_effect를 바꾸지 않으면 모두 성공한다."""
+    client = Mock()
+    client.meta.region_name = "ap-northeast-2"
+    client.converse.side_effect = lambda **kwargs: answer(kwargs)
+    monkeypatch.setattr(boto3.Session, "client", Mock(return_value=client))
+    for name in ("AWS_PROFILE", "AWS_REGION", "BEDROCK_MODEL_ID", "BEDROCK_BROWSER_MODEL_ID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("BEDROCK_PROJECT_ID", "proj_test")
+    return client.converse
+
+
+def fail_once(error):
+    """첫 전송만 실패하게 한다."""
+    errors = [error]
+
+    def send(**kwargs):
+        if errors:
+            raise errors.pop()
+        return answer(kwargs)
+
+    return send
+
+
+def inbox_with(open_inbox, count):
+    inbox = open_inbox()
+    inbox.receive([make_event(at=f"2030-04-08T1{n}:00:00+09:00") for n in range(count)])
+    return inbox
+
+
+def run(scenario):
+    async def with_limiter():
+        shared_limiter().interval = 0
+        await scenario()
+
+    asyncio.run(with_limiter())
+
+
+@pytest.mark.parametrize("work", ["judge", "group"])
+def test_waits_for_a_slot_while_chat_and_browser_use_both(open_inbox, converse, work):
+    inbox = inbox_with(open_inbox, 1)
+    release = threading.Event()
+
+    def send(**kwargs):
+        if "toolConfig" not in kwargs:
+            assert release.wait(5)
+        return answer(kwargs)
+
+    async def scenario():
+        if work == "group":
+            await inbox.judge(create_bedrock_model())
+        converse.reset_mock()
+        converse.side_effect = send
+        others = [
+            asyncio.create_task(create_bedrock_model(browser=browser).ainvoke("hi"))
+            for browser in (False, True)
+        ]
+        while converse.call_count < 2:
+            await asyncio.sleep(0.001)
+
+        ours = asyncio.create_task(getattr(inbox, work)(create_bedrock_model()))
+        # 우리가 기다리는 동안에도 다른 비동기 작업은 계속 진행된다.
+        for _ in range(20):
+            await asyncio.sleep(0.001)
+        assert converse.call_count == 2 and not ours.done()
+
+        release.set()
+        await asyncio.gather(*others, ours)
+        assert converse.call_count == 3
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("ours_first", [True, False])
+def test_429_on_either_side_makes_the_other_wait(open_inbox, converse, monkeypatch, ours_first):
+    monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_THROTTLE_DELAYS", (0.2,))
+    inbox = inbox_with(open_inbox, 1)
+    send, sent = fail_once(throttled()), []
+
+    def record(**kwargs):
+        sent.append(time.monotonic())
+        return send(**kwargs)
+
+    async def scenario():
+        converse.side_effect = record
+        chat = create_bedrock_model()
+        if ours_first:
+            rejected = asyncio.Event()
+
+            async def sleep(_):
+                rejected.set()
+
+            ours = asyncio.create_task(inbox.judge(create_bedrock_model(), sleep=sleep))
+            await rejected.wait()
+            await asyncio.gather(chat.ainvoke("hi"), ours)
+        else:
+            with pytest.raises(ClientError):
+                await chat.ainvoke("hi")
+            await inbox.judge(create_bedrock_model())
+
+    run(scenario)
+    assert len(sent) == (3 if ours_first else 2)
+    assert min(sent[1:]) - sent[0] >= 0.15
+
+
+def test_retry_is_not_counted_as_another_judgement(open_inbox, converse, monkeypatch, url):
+    monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_THROTTLE_DELAYS", (0,))
+    inbox = inbox_with(open_inbox, 2)
+    converse.side_effect = fail_once(throttled())
+
+    async def scenario():
+        judged = (await inbox.judge(create_bedrock_model(), sleep=no_wait)).summary()
+        assert (judged.agent_calls, judged.total_requests, judged.retries) == (2, 3, 1)
+        assert (judged.input_tokens, judged.output_tokens) == (20, 10)
+
+        grouped = (await inbox.group(create_bedrock_model())).summary()
+        assert (grouped.agent_calls, grouped.total_requests, grouped.retries) == (2, 2, 0)
+
+    run(scenario)
+    assert [row["outcome"] for row in rows(url)] == [Outcome.NEEDED] * 2
+
+
+def test_usage_goes_to_the_run_that_is_already_counting(open_inbox, converse):
+    inbox = inbox_with(open_inbox, 1)
+
+    async def scenario():
+        with track_usage() as usage:
+            assert await inbox.judge(create_bedrock_model()) is usage
+            assert await inbox.group(create_bedrock_model()) is usage
+            assert active_usage.get() is usage
+        assert usage.summary().agent_calls == 2
+        assert active_usage.get() is None
+
+    run(scenario)
+
+
+def test_usage_of_runs_at_the_same_time_is_not_mixed(tmp_path, converse):
+    engines = [sa.create_engine(f"sqlite:///{tmp_path / f'{n}.db'}") for n in range(2)]
+    inboxes = []
+    for count, engine in enumerate(engines, 1):
+        metadata.create_all(engine)
+        inboxes.append(inbox_with(lambda engine=engine: Inbox(engine), count))
+
+    async def scenario():
+        found = await asyncio.gather(*(inbox.judge(create_bedrock_model()) for inbox in inboxes))
+        assert [usage.summary().total_requests for usage in found] == [1, 2]
+        assert [usage.summary().input_tokens for usage in found] == [10, 20]
+
+    run(scenario)
+    for engine in engines:
+        engine.dispose()
+
+
+def test_usage_context_is_restored_when_the_work_is_cut_short(open_inbox, converse):
+    inbox = inbox_with(open_inbox, 1)
+
+    class Broken:
+        def with_structured_output(self, schema, include_raw):
+            raise Stopped
+
+    async def scenario():
+        with pytest.raises(Stopped):
+            await inbox.judge(Broken())
+        assert active_usage.get() is None
+
+    run(scenario)
+
+
+def test_database_connection_is_not_held_while_waiting_for_the_model(open_inbox, converse):
+    inbox = inbox_with(open_inbox, 1)
+    held = []
+
+    def send(**kwargs):
+        held.append(inbox._engine.pool.checkedout())
+        return answer(kwargs)
+
+    converse.side_effect = send
+
+    async def scenario():
+        await inbox.judge(create_bedrock_model())
+        await inbox.group(create_bedrock_model())
+
+    run(scenario)
+    assert held == [0, 0]
