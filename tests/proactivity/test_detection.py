@@ -70,12 +70,30 @@ def test_empty_payload_is_empty_text():
 
 
 def test_long_value_does_not_push_out_other_fields():
-    """첨부 파일이 앞에 있어도 뒤의 제목은 남고, 잘렸다는 표시가 남는다."""
-    notice = read(make_event({"attachment": "A" * 400_000, "subject": "사진"}))
-    assert 'subject: "사진"' in notice.text
-    assert "원래 400000자" in notice.text
+    """긴 글이 앞에 있어도 뒤의 제목은 남고, 잘렸다는 표시가 남는다."""
+    notice = read(make_event({"body": "안내 " * MAX_VALUE, "subject": "공지"}))
+    assert 'subject: "공지"' in notice.text
+    assert f"원래 {3 * MAX_VALUE}자" in notice.text
     assert notice.truncated
     assert len(notice.text) < MAX_VALUE + 100
+
+
+@pytest.mark.parametrize(
+    "data", ["A" * 400_000, "\r\n".join(["QUJD" * 19] * 100)], ids=["한 줄", "76자마다 줄바꿈"]
+)
+def test_attachment_data_is_shortened_but_not_counted_as_unread(data):
+    notice = read(make_event({"attachment": data, "subject": "사진"}))
+    assert 'subject: "사진"' in notice.text
+    assert f"원래 {len(data)}자" in notice.text
+    assert len(notice.text) < 300
+    assert not notice.truncated
+
+
+@pytest.mark.parametrize(
+    "text", ["The form is due today. " * 100, "本日中に書類を提出してください。" * 100]
+)
+def test_prose_is_never_treated_as_data(text):
+    assert read(make_event({"body": text})).text == f'body: "{text}"'
 
 
 def test_too_many_fields_stop_at_the_limit():
@@ -214,7 +232,7 @@ def test_recoverable_failure_is_retried(results, waits):
     ],
 )
 def test_failure_ends_as_unknown_after_limited_calls(results, calls, reason):
-    model, notice = ScriptedModel(*results), read(make_event({}))
+    model, notice = ScriptedModel(*results), read(make_event({"n": 1}))
     assert understand(notice, model, lambda _: None) == Unknown(notice, reason)
     assert len(model.prompts) == calls
 
@@ -223,7 +241,7 @@ def test_failure_ends_as_unknown_after_limited_calls(results, calls, reason):
 def test_failure_that_needs_a_person_is_not_retried(code):
     model = ScriptedModel(aws_error(code), OK)
     with pytest.raises(ModelUnavailable, match=code):
-        understand(read(make_event({})), model, lambda _: None)
+        understand(read(make_event({"n": 1})), model, lambda _: None)
     assert len(model.prompts) == 1
 
 
@@ -242,7 +260,7 @@ def test_no_notice_disappears_when_the_model_becomes_unavailable(caplog):
 
 def test_model_sees_when_it_happened_in_korean_time():
     """UTC로는 4월 8일이지만 사용자에게는 4월 9일 아침이다. '오늘'의 날짜가 달라진다."""
-    event = make_event({}).model_copy(
+    event = make_event({"n": 1}).model_copy(
         update={"occurred_at": datetime(2030, 4, 8, 23, 30, tzinfo=UTC)}
     )
     model = ScriptedModel(OK)
@@ -278,6 +296,36 @@ def test_notice_is_kept_apart_from_our_rules():
 )
 def test_steered_notice_is_never_silently_unneeded(steering, needed, kept):
     meaning = Meaning(steering=steering, needed=needed, what="소식", deadline=None)
-    notice = read(make_event({}))
+    notice = read(make_event({"n": 1}))
     result = understand(notice, ScriptedModel((meaning, "tool_use")), lambda _: None)
     assert result == (meaning if kept else Unknown(notice, "판단을 조종하려는 문장이 있음"))
+
+
+UNNEEDED = Meaning(steering=False, needed=False, what="안내", deadline=None)
+
+
+def test_empty_notice_is_unknown_without_asking_the_model():
+    model, notice = ScriptedModel(), read(make_event({}))
+    assert understand(notice, model) == Unknown(notice, "내용이 비어 있음")
+    assert model.prompts == []
+
+
+def test_model_can_say_it_does_not_know():
+    unsure = Meaning(steering=False, needed=None, what="알 수 없음", deadline=None)
+    notice = read(make_event({"st": 3}))
+    result = understand(notice, ScriptedModel((unsure, "tool_use")))
+    assert result == Unknown(notice, "모델이 판단하기 어렵다고 답함")
+
+
+@pytest.mark.parametrize(
+    ("body", "meaning", "kept"),
+    [
+        ("안내 " * MAX_VALUE, UNNEEDED, False),
+        ("안내 " * MAX_VALUE, GOOD, True),
+        ("안내", UNNEEDED, True),
+    ],
+)
+def test_unread_part_is_never_assumed_to_be_unneeded(body, meaning, kept):
+    notice = read(make_event({"body": body}))
+    result = understand(notice, ScriptedModel((meaning, "tool_use")))
+    assert result == (meaning if kept else Unknown(notice, "길어서 다 읽지 못함"))
