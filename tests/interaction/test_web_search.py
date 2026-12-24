@@ -44,7 +44,7 @@ def test_public_search_through_agent(client, send, monkeypatch, browser):
         200,
         json={
             "results": [
-                {"url": "https://example.org/a", "title": "예시", "highlights": ["가" * 500]},
+                {"url": "https://example.org/a", "title": "예시", "highlights": ["가" * 1300]},
                 {"url": "javascript:alert(1)"},
                 {"url": "https://example.org/b?access_token=fixture-only"},
                 {"url": "https://example.org/c", "title": "bearer fixture-only"},
@@ -110,7 +110,7 @@ def test_public_search_through_agent(client, send, monkeypatch, browser):
     result = model.calls[2][-1]
     assert isinstance(result, ToolMessage)
     assert json.loads(result.text)["sources"] == [
-        {"id": 1, "domain": "example.org", "title": "예시", "excerpt": "가" * 450, "date": ""}
+        {"id": 1, "domain": "example.org", "title": "예시", "excerpt": "가" * 1200, "date": ""}
     ]
     send.assert_awaited_once()
     request = send.await_args.args[0]
@@ -118,9 +118,9 @@ def test_public_search_through_agent(client, send, monkeypatch, browser):
     assert request.headers["x-api-key"] == "fixture-only"
     assert json.loads(request.content) == {
         "query": query,
-        "type": "lite",
-        "numResults": 5,
-        "contents": {"highlights": True},
+        "type": "auto",
+        "numResults": 8,
+        "contents": {"highlights": {"maxCharacters": 1200}},
     }
 
 
@@ -162,6 +162,29 @@ def test_attempted_search_keeps_answer_rules_without_sources(
     assert result["summary"]["model_calls"] == 2
     assert "source_ids" not in str(model.calls[1])
     assert model.calls[2][1].text.count(web_search.TEXT_ANSWER_RULES) == 1
+    send.assert_awaited_once()
+
+
+def test_all_eight_results_reach_model_and_last_can_be_cited(client, send, monkeypatch):
+    items = [
+        {"title": str(i), "url": f"https://example.org/{i}", "highlights": ["가" * 900, "나" * 600]}
+        for i in range(1, 9)
+    ]
+    send.return_value = httpx.Response(200, json={"results": items})
+    model = Script(
+        tool("web_search", query="달 얼음"),
+        AIMessage(content='{"message":"극지방에 있어요.","source_ids":[8],"preview_id":8}'),
+    )
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    run = client.post("/runs", json={"message": "달 얼음 찾아줘"}).json()
+    path = "/runs/" + run["run_id"]
+    client.get(path + "/events")
+    result = client.get(path).json()
+    sources = json.loads(model.calls[2][-1].text)["sources"]
+    assert [s["id"] for s in sources] == list(range(1, 9))
+    assert all(s["excerpt"] == "가" * 900 + " " + "나" * 299 for s in sources)
+    assert result["preview_url"] == items[-1]["url"]
+    assert result["sources"] == [{"title": "8", "url": items[-1]["url"]}]
     send.assert_awaited_once()
 
 

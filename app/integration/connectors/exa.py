@@ -1,4 +1,4 @@
-"""Exa Lite 공개 검색. 인증 정보는 API 서버에서만 읽는다."""
+"""Exa Auto 공개 검색. 인증 정보는 API 서버에서만 읽는다."""
 
 import asyncio
 import os
@@ -6,7 +6,8 @@ import os
 import httpx
 from pydantic import BaseModel, Field
 
-RESULT_LIMIT = 5
+RESULT_LIMIT = 8
+EXCERPT_LIMIT = 1200
 
 
 class Result(BaseModel):
@@ -33,9 +34,9 @@ async def search(query: str) -> list[Result] | None:
                 headers={"x-api-key": os.environ["EXA_API_KEY"].strip()},
                 json={
                     "query": query,
-                    "type": "lite",
+                    "type": "auto",
                     "numResults": RESULT_LIMIT,
-                    "contents": {"highlights": True},
+                    "contents": {"highlights": {"maxCharacters": EXCERPT_LIMIT}},
                 },
             )
             response.raise_for_status()

@@ -176,7 +176,7 @@ def search_tool(
             {
                 "title": (item.title or "")[:120],
                 "url": item.url,
-                "excerpt": " ".join(item.highlights or [])[:450],
+                "excerpt": " ".join(item.highlights or [])[: exa.EXCERPT_LIMIT],
                 "date": (item.publishedDate or "")[:10],
             }
             for item in results

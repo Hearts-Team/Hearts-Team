@@ -155,7 +155,7 @@ task_started → model_started → model_completed
 
 ### 공용 Playground 웹 탐색
 
-API 서버의 `.env`에 `EXA_API_KEY`를 설정하고 API를 다시 시작하면 Bedrock에서 `web_search`를 사용할 수 있습니다. “용인 미용실 추천해줘”처럼 물으면 공개 검색어를 Exa Lite에 보내고 최대 5건의 발췌와 출처를 모델에 전달합니다. 키를 비워 두면 기존 브라우저 설정을 따릅니다.
+API 서버의 `.env`에 `EXA_API_KEY`를 설정하고 API를 다시 시작하면 Bedrock에서 `web_search`를 사용할 수 있습니다. “용인 미용실 추천해줘”처럼 물으면 공개 검색어를 Exa Auto에 보내고 최대 8건의 발췌(결과당 최대 1,200자)와 출처를 모델에 전달합니다. 키를 비워 두면 기존 브라우저 설정을 따릅니다.
 
 Bedrock 모드에서 `browser_use`가 실행 설정에 보이면 “https://playwright.dev/python/ 에서 Get started 링크를 열고 설치 방법을 알려줘”처럼 요청합니다. 일반 질문과 가상 일정 조회에는 브라우저가 필요 없습니다. Mock은 기존 일정 도구만 사용합니다.
 
