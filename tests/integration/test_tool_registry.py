@@ -4,15 +4,16 @@ import asyncio
 import io
 import json
 import re
+from threading import Barrier
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
-from app.integration import public_tools
+from app.integration import public_tools, tool_registry
 from app.integration.connectors import titan
-from app.integration.tool_registry import catalog, rank, retrieve, vectors
-from tools.public_catalog import QUERIES
+from app.integration.tool_registry import catalog, merge_candidates, rank, retrieve, vectors
+from tools.public_catalog import CATALOG_QUERIES, QUERIES
 
 
 def test_catalog_distinct_sources_and_schemas():
@@ -47,17 +48,61 @@ def test_catalog_distinct_sources_and_schemas():
         assert "servicekey" not in json.dumps(model).lower()
 
 
-def test_saved_queries_cover_independent_tools():
-    cases = [json.loads(line) for line in QUERIES.read_text().splitlines()]
+@pytest.mark.parametrize("path", [QUERIES, CATALOG_QUERIES])
+def test_saved_queries_include_both_top_threes(path):
+    cases = [json.loads(line) for line in path.read_text().splitlines()]
+    names = set(catalog())
+    if path == CATALOG_QUERIES:
+        assert {c["expected"][0] for c in cases} == names
     for c in cases:
         vector = titan.validate(c["vector"])
-        assert set(c["expected"]) <= catalog().keys()
-        if len(c["expected"]) < 2:
-            continue
-        for mode in ("keyword", "titan", "hybrid"):
-            hits = rank(c["query"], set(catalog()), vector=vector, mode=mode)
-            assert set(c["expected"]) <= {r.tool["name"] for r in hits}
-            assert len(hits) <= 5
+        assert set(c["expected"]) <= names
+        keyword = rank(c["query"], names)
+        semantic = rank(c["query"], names, vector=vector, mode="titan")
+        merged = merge_candidates(keyword, semantic)
+        found = {m.tool["name"] for m in merged}
+        assert len(keyword) <= 3 and len(semantic) <= 3
+        assert len(merged) == len(found) <= 6
+        assert found == {m.tool["name"] for m in keyword + semantic}
+        if len(c["expected"]) > 1:
+            assert set(c["expected"]) <= found
+
+
+def test_parallel_retrieval_keeps_first_occurrence_without_backfill(monkeypatch):
+    rendezvous = Barrier(2, timeout=3)
+    names = set(catalog())
+    query = "용인에서 커트 잘하는 미용실 찾아줘"
+    vector = tuple(json.loads(QUERIES.read_text().splitlines()[0])["vector"])
+
+    def synchronized_rank(*args, **kwargs):
+        if kwargs["mode"] == "keyword":
+            rendezvous.wait()
+        return rank(*args, **kwargs)
+
+    async def embed(text):
+        assert text == query
+        await asyncio.to_thread(rendezvous.wait)
+        return vector, 1
+
+    monkeypatch.setattr(tool_registry, "rank", synchronized_rank)
+    monkeypatch.setattr(titan, "embed", embed)
+    results = asyncio.run(retrieve(query, names))
+    assert [m.tool["name"] for m in results] == [
+        "kr_nearby_shops",
+        "kr_yongin_tourism",
+        "kr_salons",
+        "kr_daegu_market_toilets",
+    ]
+
+
+def test_empty_keyword_results_keep_semantic_candidates(monkeypatch):
+    names = {"kr_salons"}
+    embed = AsyncMock(return_value=(vectors()["kr_salons"], 1))
+    monkeypatch.setattr(titan, "embed", embed)
+    assert not rank("털", names)
+    result = asyncio.run(retrieve("털", names))
+    assert [m.tool["name"] for m in result] == ["kr_salons"]
+    embed.assert_awaited_once_with("털")
 
 
 def test_titan_request_and_response(monkeypatch):
@@ -95,7 +140,9 @@ def test_greeting_and_missing_permissions_skip_titan(monkeypatch):
         assert not asyncio.run(public_tools.select(query))
     assert not asyncio.run(retrieve("기차", {"unknown"}, mode="hybrid"))
     assert (
-        asyncio.run(retrieve("안녕, 인천공항 주차장", set(catalog())))[0].tool["name"]
+        asyncio.run(retrieve("안녕, 인천공항 주차장", set(catalog()), mode="keyword"))[0].tool[
+            "name"
+        ]
         == "kr_icn_parking"
     )
     embed.assert_not_awaited()
@@ -109,8 +156,8 @@ def test_hybrid_only_approved_and_falls_back(monkeypatch, caplog):
     assert [m.tool["name"] for m in found] == list(names)
     embed.assert_awaited_once_with("주차")
     embed.side_effect = TimeoutError("private-contents")
-    result = asyncio.run(retrieve("인천공항", names, mode="hybrid"))
-    assert result == rank("인천공항", names) and result
+    result = asyncio.run(retrieve("인천공항", set(catalog()), mode="hybrid"))
+    assert result == rank("인천공항", set(catalog())) and len(result) == 3
     assert "private-contents" not in caplog.text
     with pytest.raises(TimeoutError):
         asyncio.run(retrieve("인천공항", names, mode="titan"))

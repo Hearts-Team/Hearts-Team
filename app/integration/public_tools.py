@@ -55,6 +55,7 @@ async def select(query: str) -> list[ToolSpec]:
     if not approved or skip_search(query):
         return []
     names = {name for name, item in catalog().items() if item["source"]["id"] in approved}
-    mode = "hybrid" if os.getenv("PUBLIC_DATA_SEARCH") == "hybrid" else "keyword"
+    setting = os.getenv("PUBLIC_DATA_SEARCH", "").strip().lower()
+    mode = "hybrid" if setting in ("", "hybrid") else "keyword"
     matches = await retrieve(query, names, mode=mode)
     return [spec(m.tool["name"]) for m in matches]

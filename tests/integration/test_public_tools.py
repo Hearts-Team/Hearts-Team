@@ -3,7 +3,7 @@
 import asyncio
 import json
 from threading import Barrier
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -12,10 +12,11 @@ from pydantic import ValidationError
 
 from app.contracts import ToolOutcome
 from app.integration import public_tools
-from app.integration.connectors import public_data
+from app.integration.connectors import public_data, titan
 from app.integration.tool_registry import catalog
 from app.runtime import runs
 from tests.interaction.computer_use.test_preview import Script, task
+from tools.public_catalog import CATALOG_QUERIES
 
 
 @pytest.fixture
@@ -25,9 +26,9 @@ def configured(monkeypatch):
         "TAVILY_API_KEY",
         "HEARTS_MEMORY",
         "HEARTS_BROWSER",
-        "PUBLIC_DATA_SEARCH",
     ):
         monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("PUBLIC_DATA_SEARCH", "keyword")
     monkeypatch.setenv("PUBLIC_DATA_SERVICE_KEY", "fixture-only+key")
     monkeypatch.setenv("PUBLIC_DATA_API_IDS", "15154918, 15095047")
     send = Mock()
@@ -168,4 +169,36 @@ def test_no_approval_or_arbitrary_url(configured):
     ):
         _, outcome = asyncio.run(public_data.lookup(item, {}))
         assert outcome == ToolOutcome.FAILED
+    configured.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("expected_tool", "count"),
+    [("kr_icn_arrival_details", 6), ("kr_bus_route", 5), ("kr_pet_grooming", 3)],
+)
+def test_agent_binds_union_once_without_executing_candidates(
+    monkeypatch, configured, expected_tool, count
+):
+    cases = [json.loads(line) for line in CATALOG_QUERIES.read_text().splitlines()]
+    case = next(c for c in cases if c["expected"] == [expected_tool])
+    embed = AsyncMock(return_value=(tuple(case["vector"]), 1))
+    monkeypatch.setattr(titan, "embed", embed)
+    monkeypatch.delenv("PUBLIC_DATA_SEARCH")
+    monkeypatch.setenv(
+        "PUBLIC_DATA_API_IDS", ",".join(t["source"]["id"] for t in catalog().values())
+    )
+    model = Script(AIMessage(content="확인했습니다."))
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+
+    async def run():
+        agent = runs.Run(case["query"], "bedrock", task().scope)
+        await agent.worker
+        assert agent.view().message == "확인했습니다."
+
+    asyncio.run(run())
+    tools = model.calls[0][0]
+    public = [name for name in tools if name.startswith("kr_")]
+    assert len(set(public)) == len(public) == count
+    assert expected_tool in public and "get_schedule" in tools
+    embed.assert_awaited_once_with(case["query"])
     configured.assert_not_called()

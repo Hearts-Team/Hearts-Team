@@ -4,22 +4,24 @@ import argparse
 import asyncio
 import json
 from pathlib import Path
-from statistics import median
+from statistics import mean
 from tempfile import NamedTemporaryFile
-from time import perf_counter
 
 from app.integration.connectors import titan
 from app.integration.tool_registry import (
+    TOP_K,
     VECTORS,
     catalog,
     digest,
     document,
+    merge_candidates,
     rank,
     retrieve,
     vectors,
 )
 
 QUERIES = Path(__file__).resolve().parents[1] / "tests/integration/tool_queries.jsonl"
+CATALOG_QUERIES = QUERIES.with_name("catalog_queries.jsonl")
 
 
 def compact(data) -> str:
@@ -44,25 +46,27 @@ async def rebuild():
 
 
 def evaluate():
-    cases = [json.loads(line) for line in QUERIES.read_text(encoding="utf-8").splitlines()]
     names = set(catalog())
     vectors()
-    total = sum(len(c["expected"]) for c in cases)
-    print(f"{len(cases)} queries, {total} target tools, local ranking only")
-    for mode in ("keyword", "titan", "hybrid"):
-        hits = {1: 0, 3: 0, 5: 0}
-        times = []
-        missed = []
-        for c in cases:
-            vector = titan.validate(c["vector"])
-            start = perf_counter()
-            matches = rank(c["query"], names, mode=mode, vector=vector)
-            times.append((perf_counter() - start) * 1000)
-            found = [m.tool["name"] for m in matches]
-            for k in hits:
-                hits[k] += len(set(c["expected"]) & set(found[:k]))
-            missed.extend(sorted(set(c["expected"]) - set(found)))
-        print(f"{mode}: hits@k {hits}, median {median(times):.3f} ms, missed@5 {missed}")
+    for path in (QUERIES, CATALOG_QUERIES):
+        cases = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        total = sum(len(c["expected"]) for c in cases)
+        print(f"{len(cases)} queries, {total} target tools, offline")
+        missed = {"keyword": [], "titan": [], "hybrid": []}
+        counts = []
+        for case in cases:
+            vector = titan.validate(case["vector"])
+            keyword = rank(case["query"], names)
+            semantic = rank(case["query"], names, mode="titan", vector=vector)
+            merged = merge_candidates(keyword, semantic)
+            counts.append(len(merged))
+            for mode, matches in (("keyword", keyword), ("titan", semantic), ("hybrid", merged)):
+                found = {m.tool["name"] for m in matches}
+                missed[mode].extend(sorted(set(case["expected"]) - found))
+        for mode, missing in missed.items():
+            k = f"{TOP_K}+{TOP_K}" if mode == "hybrid" else str(TOP_K)
+            print(f"{mode} top {k}: {total - len(missing)}/{total}, missed {missing}")
+        print(f"hybrid candidates: mean {mean(counts):.2f}, max {max(counts)}")
 
 
 async def main():
@@ -78,7 +82,7 @@ async def main():
         "--mode",
         choices=["keyword", "titan", "hybrid"],
         default="keyword",
-        help="titan과 hybrid는 AWS로 질문을 보내며 요금이 발생합니다.",
+        help="기본 keyword는 오프라인입니다. titan과 hybrid는 AWS 요금이 발생합니다.",
     )
     if (args := parser.parse_args()).action == "rebuild":
         await rebuild()

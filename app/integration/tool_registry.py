@@ -9,6 +9,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 from functools import cache
+from itertools import zip_longest
 from pathlib import Path
 from typing import Literal
 
@@ -18,6 +19,7 @@ from app.integration.connectors import titan
 
 CATALOG = Path(__file__).with_name("catalog")
 VECTORS = CATALOG / "titan-v2-512.jsonl"
+TOP_K = 3
 Mode = Literal["keyword", "titan", "hybrid"]
 logger = logging.getLogger(__name__)
 _SOCIAL = re.compile(
@@ -95,56 +97,71 @@ def rank(
     names: set[str],
     *,
     vector: tuple[float, ...] | None = None,
-    mode: Mode = "keyword",
-    limit: int = 5,
+    mode: Literal["keyword", "titan"] = "keyword",
+    limit: int = TOP_K,
 ) -> list[Match]:
-    """결과는 실행 후보일 뿐이다. 먼저 호출 권한을 받은 도구로 한정한다."""
+    """승인된 도구 안에서 한 가지 기준으로 순위를 매긴다."""
     if skip_search(query) or not names:
         return []
-    if mode not in ("keyword", "hybrid", "titan") or not 1 <= limit <= 20:
+    if mode not in ("keyword", "titan") or not 1 <= limit <= 20:
         raise ValueError("잘못된 검색 방식 또는 후보 수")
-    if mode == "titan" and vector is None:
-        raise ValueError("Titan 검색에는 질문 벡터가 필요합니다.")
     available = sorted(catalog().keys() & names)
     scores = Counter()
-    if mode != "titan":
+    if mode == "keyword":
         for term in terms(query):
             scores.update(_inverted().get(term, {}))
-    if mode != "keyword" and vector is not None:
+    else:
+        if vector is None:
+            raise ValueError("Titan 검색에는 질문 벡터가 필요합니다.")
         vectors_by_name = vectors()
         for name in available:
-            similarity = math.sumprod(vector, vectors_by_name[name])
-            if mode == "titan":
-                scores[name] = similarity
-            elif similarity >= 0.20:
-                # 혼합 검색은 유사도 0.2에 드문 키워드 1개 수준의 가중치를 부여한다.
-                scores[name] += 20 * similarity
+            scores[name] = math.sumprod(vector, vectors_by_name[name])
     results = [Match(catalog()[k], scores[k]) for k in available if scores[k] > 0]
     return sorted(results, key=lambda m: -m.score)[:limit]
 
 
-async def retrieve(
-    query: str, names: set[str], *, mode: Mode = "keyword", limit: int = 5
-) -> list[Match]:
+def merge_candidates(keyword: list[Match], semantic: list[Match]) -> list[Match]:
+    """각 검색의 상위 3개를 순위별로 번갈아 넣고 같은 도구의 첫 등장만 남긴다."""
+    unique = {}
+    for pair in zip_longest(keyword[:TOP_K], semantic[:TOP_K]):
+        for match in pair:
+            if match is not None:
+                unique.setdefault(match.tool["name"], match)
+    return list(unique.values())
+
+
+async def _semantic(query: str, names: set[str], *, fallback: bool) -> list[Match]:
+    try:
+        async with asyncio.timeout(2):
+            vector, _ = await titan.embed(query[:1000])
+            return await asyncio.to_thread(rank, query, names, mode="titan", vector=vector)
+    except (
+        BotoCoreError,
+        ClientError,
+        TimeoutError,
+        ValueError,
+        OSError,
+        KeyError,
+        TypeError,
+    ) as exc:
+        if not fallback:
+            raise
+        logger.warning("Titan 검색 실패, 키워드 후보만 사용 (%s)", type(exc).__name__)
+        return []
+
+
+async def retrieve(query: str, names: set[str], *, mode: Mode = "hybrid") -> list[Match]:
     if skip_search(query) or not (names & catalog().keys()):
         return []
-    if mode not in ("keyword", "hybrid", "titan") or not 1 <= limit <= 20:
-        raise ValueError("잘못된 검색 방식 또는 후보 수")
-    vector = None
-    if mode != "keyword":
-        try:
-            async with asyncio.timeout(2):
-                vector, _ = await titan.embed(query[:1000])
-        except (
-            BotoCoreError,
-            ClientError,
-            TimeoutError,
-            ValueError,
-            OSError,
-            KeyError,
-            TypeError,
-        ) as exc:
-            if mode == "titan":
-                raise
-            logger.warning("Titan 호출 실패, 키워드로 검색 (%s)", type(exc).__name__)
-    return rank(query, names, vector=vector, mode=mode, limit=limit)
+    if mode == "keyword":
+        return rank(query, names)
+    if mode == "titan":
+        return await _semantic(query, names, fallback=False)
+    if mode != "hybrid":
+        raise ValueError("잘못된 검색 방식")
+
+    keyword, semantic = await asyncio.gather(
+        asyncio.to_thread(rank, query, names, mode="keyword"),
+        _semantic(query, names, fallback=True),
+    )
+    return merge_candidates(keyword, semantic)
