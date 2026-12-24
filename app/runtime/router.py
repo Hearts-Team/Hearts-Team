@@ -11,6 +11,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.contracts import ApprovalStatus
+from app.core.config import default_mode
 from app.interaction.computer_use import transport
 from app.interaction.voice import VoiceCharacter
 
@@ -23,6 +24,7 @@ NOT_FOUND = {404: {"description": "실행 기록이 없거나 만료되었습니
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    default_mode()  # 잘못된 모델 선택은 실행을 복원하거나 요청을 받기 전에 알린다.
     phone = getattr(app.state, "phone", None)
     async with open_storage() as storage:
         if phone:
@@ -46,11 +48,14 @@ router = APIRouter(prefix="/runs", tags=["Agent Loop"])
 class StartRun(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     message: str = Field(min_length=1, max_length=4000)
-    mode: Mode = "bedrock"
+    mode: Mode = Field(
+        default_factory=default_mode,
+        description="생략하면 서버 설정을 따릅니다. GET /config에서 default_mode를 확인하세요.",
+    )
     voice: bool = Field(
         default=False,
         strict=True,
-        description="최종 답변을 문장별로 전송합니다. Bedrock 모드에서는 Eleven v4 음성도 전송합니다.",
+        description="최종 답변을 문장별로 전송합니다. OpenAI와 Bedrock 모드에서는 Eleven v4 음성도 전송합니다.",
     )
     voice_character: VoiceCharacter = Field(
         default="woman",

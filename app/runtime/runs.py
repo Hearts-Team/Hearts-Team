@@ -22,7 +22,14 @@ from app.contracts import (
     TaskStatus,
 )
 from app.contracts.interfaces import ToolSpec
-from app.core.config import BEDROCK_THROTTLE_DELAYS, MEMORY_ANSWER_MAX_TOKENS, BedrockConfigError
+from app.core.config import (
+    BEDROCK_THROTTLE_DELAYS,
+    MEMORY_ANSWER_MAX_TOKENS,
+    BedrockConfigError,
+    BedrockPreset,
+    OpenAIConfigError,
+    bedrock_preset,
+)
 from app.core.throttling import failure_code
 from app.integration import public_tools
 from app.integration.connectors import search as search_provider
@@ -39,7 +46,7 @@ from .graph import AgentRuntime, model_failure
 from .trace import RunTrace
 
 logger = logging.getLogger(__name__)
-Mode = Literal["mock", "bedrock"]
+Mode = Literal["mock", "openai", "bedrock"]
 RUNS = ("runs",)
 MAX_ACTIVE = 8
 ENDED = {
@@ -110,6 +117,8 @@ class RunRecord(BaseModel):
     run_id: UUID
     task: Task
     mode: Mode
+    # 기존 기록에는 선택값이 없으므로 기존 Bedrock 설정을 사용한다.
+    bedrock_preset: BedrockPreset | None = None
     voice_character: VoiceCharacter | None
     approval: Approval | None
     waiting: bool
@@ -121,13 +130,19 @@ class RunRecord(BaseModel):
     search: web_search.SearchPreview | None = None
 
 
-def build_model(mode: Mode):
+def build_model(mode: Mode | BedrockPreset):
     if mode == "mock":
         return DemoModel()
 
-    from app.core.llm import create_bedrock_model
+    from app.core.llm import create_bedrock_model, create_openai_model
 
-    return create_bedrock_model()
+    if mode == "openai":
+        return create_openai_model()
+    if mode in ("ergo", "nova"):
+        return create_bedrock_model(preset=mode)
+    if mode == "bedrock":
+        return create_bedrock_model()
+    raise ValueError("알 수 없는 모델 모드입니다.")
 
 
 class Run:
@@ -149,6 +164,7 @@ class Run:
     ):
         task = Task(task_id=uuid4(), scope=scope, source="user", goal=message)
         self._setup(uuid4(), task, mode, voice_character if voice else None, phone, storage)
+        self.bedrock_preset = bedrock_preset() if mode == "bedrock" else None
         self._launch()
 
     def _setup(
@@ -191,6 +207,7 @@ class Run:
     def restore(cls, record: RunRecord, phone: PhoneService | None, storage: Storage) -> "Run":
         run = cls.__new__(cls)
         run._setup(record.run_id, record.task, record.mode, record.voice_character, phone, storage)
+        run.bedrock_preset = record.bedrock_preset
         run.restored = True
         run.events = record.events
         run.lookups = record.lookups
@@ -285,6 +302,7 @@ class Run:
             run_id=self.id,
             task=self.task,
             mode=self.mode,
+            bedrock_preset=self.bedrock_preset,
             voice_character=self.voice_character,
             approval=self.approval,
             waiting=self.waiting,
@@ -328,11 +346,11 @@ class Run:
         """이 실행에 등록할 도구와 모델에 전달할 사용 규칙."""
         tools = [ToolSpec(tool=schedule_tool(self._lookup), needs_approval=False)]
         rules = []
-        if self.mode == "bedrock" and self.phone:
+        if self.mode != "mock" and self.phone:
             rules.append(PHONE_RULES)
             tools.append(phone_tool(self.phone))
         search = (
-            self.mode == "bedrock"
+            self.mode != "mock"
             and self.task.scope.account_id is None
             and search_provider.provider() is not None
         )
@@ -342,7 +360,7 @@ class Run:
                 self._search_progress, numbered=self.voice_character is None
             )
             tools.append(ToolSpec(tool=tool, needs_approval=False))
-        if self.mode == "bedrock" and transport.enabled():
+        if self.mode != "mock" and transport.enabled():
             rules.append(web_search.BROWSER_RULES if search else WEB_RULES)
             tools.append(
                 browser_spec(
@@ -365,7 +383,7 @@ class Run:
     async def _execute(self) -> None:
         output = (
             VoiceOutput(
-                self._output, synthesize=self.mode == "bedrock", character=self.voice_character
+                self._output, synthesize=self.mode != "mock", character=self.voice_character
             )
             if self.voice_character is not None
             else None
@@ -374,16 +392,16 @@ class Run:
             # 사용자의 결정을 먼저 저장해야 재시작해도 같은 결정으로 이어 간다.
             await self._save()
             # SDK 인증 확인 중에도 다른 요청과 취소를 처리할 수 있게 한다.
-            model = await asyncio.to_thread(build_model, self.mode)
+            model = await asyncio.to_thread(build_model, self.bedrock_preset or self.mode)
             tools, rules = self._tools()
-            if self.mode == "bedrock" and self.task.scope.account_id is None:
+            if self.mode != "mock" and self.task.scope.account_id is None:
                 public = await public_tools.select(self.task.goal)
                 if public:
                     tools.extend(public)
                     rules.append(public_tools.RULES)
             context = None
             # 승인을 받은 뒤에는 고른 기억이 저장된 대화에 이미 들어 있다.
-            if self.mode == "bedrock" and conversation.enabled() and self.approval is None:
+            if self.mode != "mock" and conversation.enabled() and self.approval is None:
                 try:
                     context, self.memory_note = await conversation.use_memory(
                         self.task,
@@ -409,14 +427,14 @@ class Run:
                 tools=tools,
                 answer_rules=self._search_answer_rules,
                 checkpointer=self.storage.saver,
-                throttle_delays=BEDROCK_THROTTLE_DELAYS if self.mode == "bedrock" else (),
+                throttle_delays=BEDROCK_THROTTLE_DELAYS if self.mode != "mock" else (),
             )
             self.trace = self.trace or RunTrace(self.task, self._record, run_id=self.id)
             result = await agent.run(
                 self.task.model_copy(update={"constraints": [*self.task.constraints, *rules]}),
                 trace=self.trace,
                 context=context,
-                answer_stream=output if self.mode == "bedrock" else None,
+                answer_stream=output if self.mode != "mock" else None,
                 decision=self.approval,
             )
             if result.status == TaskStatus.WAITING_APPROVAL:
@@ -433,12 +451,14 @@ class Run:
         except asyncio.CancelledError:
             if not self.suspending:
                 await self._finish(TaskStatus.CANCELLED, "실행을 중지했습니다.")
-        except BedrockConfigError as exc:
+        except (OpenAIConfigError, BedrockConfigError) as exc:
             await self._finish(TaskStatus.FAILED, str(exc))
         except Exception as exc:
             logger.warning("Agent 실행 실패 (%s)", type(exc).__name__)
             error = "Agent 실행에 실패했습니다."
-            if self.mode == "bedrock" and not self.events:
+            if self.mode == "openai" and not self.events:
+                error = "OpenAI를 시작할 수 없습니다. 서버 설정을 확인하세요."
+            elif self.mode == "bedrock" and not self.events:
                 error = "Bedrock을 시작할 수 없습니다. 서버의 AWS 인증 설정을 확인하세요."
             await self._finish(TaskStatus.FAILED, error)
 

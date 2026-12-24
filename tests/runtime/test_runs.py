@@ -73,9 +73,15 @@ def test_dev_only_and_invalid_requests(client):
     )
 
 
-def test_default_bedrock_requires_project_id(client, monkeypatch):
+def test_explicit_bedrock_requires_project_id(client, monkeypatch):
     monkeypatch.delenv("BEDROCK_PROJECT_ID", raising=False)
     assert client.get("/config").json()["bedrock_model"] is None
-    run_id = client.post("/runs", json={"message": "테스트"}).json()["run_id"]
+    run_id = client.post("/runs", json={"mode": "bedrock", "message": "테스트"}).json()["run_id"]
     stream = client.get(f"/runs/{run_id}/events")
     assert "task_failed" in stream.text and "BEDROCK_PROJECT_ID" in stream.text
+
+
+def test_invalid_default_is_rejected_at_startup(monkeypatch):
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "ergo-typo")
+    with pytest.raises(ValueError, match="HEARTS_MAIN_MODEL"), TestClient(app):
+        pass

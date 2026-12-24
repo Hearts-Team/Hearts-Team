@@ -1,0 +1,269 @@
+"""실제 OpenAI SDK가 생성하는 HTTP 요청을 네트워크 직전에서 확인한다."""
+
+import asyncio
+import json
+from functools import partial
+from uuid import uuid4
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core import llm
+from app.memory.retrieval import Selection
+from app.playground import app
+
+
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.delenv("HEARTS_MAIN_MODEL", raising=False)
+    monkeypatch.delenv("BEDROCK_PROJECT_ID", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1234)) as client:
+        yield client
+
+
+@pytest.fixture
+def api(monkeypatch):
+    sent, responses = [], []
+
+    async def send(request):
+        assert str(request.url) == "https://api.openai.com/v1/responses"
+        assert request.headers["Authorization"] == "Bearer offline-test"
+        sent.append(json.loads(request.content))
+        return httpx.Response(request=request, **responses.pop(0))
+
+    transport = httpx.MockTransport(send)
+    local = httpx.AsyncClient(transport=transport)
+    monkeypatch.setattr(llm, "_LimitedOpenAI", partial(llm._LimitedOpenAI, http_async_client=local))
+    yield sent, responses
+    asyncio.run(local.aclose())
+
+
+def response(*output, **kwargs):
+    return {
+        "status_code": 200,
+        "json": {
+            "id": f"resp_{uuid4().hex}",
+            "object": "response",
+            "created_at": 1,
+            "model": "gpt-6.1-terra",
+            "status": "completed",
+            "output": list(output),
+            "usage": {
+                "input_tokens": 12,
+                "output_tokens": 4,
+                "total_tokens": 16,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 0},
+            },
+            **kwargs,
+        },
+    }
+
+
+def call(name, **args):
+    return {
+        "type": "function_call",
+        "name": name,
+        "arguments": json.dumps(args),
+        "call_id": "call_1",
+        "id": "fc_1",
+        "status": "completed",
+    }
+
+
+def message(text):
+    return {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    }
+
+
+def run(client):
+    start = client.post("/runs", json={"message": "화요일 일정"})
+    assert start.status_code == 202
+    stream = client.get(f"/runs/{start.json()['run_id']}/events")
+    assert "offline-test" not in stream.text
+    return json.loads(stream.text.split("event: result\ndata: ")[-1])
+
+
+def test_default_requires_server_key_no_bedrock_fallback(client, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "  ")
+    monkeypatch.setenv("BEDROCK_PROJECT_ID", "proj_test")
+    assert client.get("/config").json()["openai_model"] is None
+    result = run(client)
+    assert result["status"] == "failed"
+    assert "OPENAI_API_KEY" in result["message"]
+
+
+def test_default_terra_round_trip_with_tool_and_usage(client, api):
+    sent, responses = api
+    info = client.get("/config")
+    assert "offline-test" not in info.text
+    assert info.json()["default_mode"] == "openai"
+    assert info.json()["openai_model"] == "gpt-6.1-terra"
+    assert info.json()["bedrock_model"] is None
+    responses.extend(
+        [
+            response(
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "opaque"},
+                call("get_schedule", day="화요일"),
+            ),
+            response(message("오전 10시 팀 회의")),
+        ]
+    )
+    result = run(client)
+    assert result["mode"] == "openai" and result["status"] == "completed"
+    assert result["message"] == "오전 10시 팀 회의"
+    first, second = sent
+    for body in sent:
+        assert body["model"] == "gpt-6.1-terra" and body["store"] is False
+        assert "previous_response_id" not in body
+        assert "reasoning.encrypted_content" in body["include"]
+        assert body["max_output_tokens"] == 1024
+    assert "get_schedule" in {t["name"] for t in first["tools"]}
+    assert any(item.get("encrypted_content") == "opaque" for item in second["input"])
+    outputs = [item for item in second["input"] if item.get("type") == "function_call_output"]
+    assert len(outputs) == 1 and outputs[0]["call_id"] == "call_1"
+    assert "오전 10시 팀 회의" in outputs[0]["output"]
+    usage = result["summary"]["bedrock"]
+    assert (usage["total_requests"], usage["input_tokens"], usage["output_tokens"]) == (2, 24, 8)
+    assert usage["models"][0]["model_id"] == "gpt-6.1-terra"
+    assert usage["estimated_cost_usd"] == pytest.approx(0.000064)
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "failure"),
+    [
+        (429, "rate_limit_exceeded", "RETRY_EXHAUSTED"),
+        (429, "insufficient_quota", "OPENAI_QUOTA"),
+        (401, "invalid_api_key", "OPENAI_ACCESS"),
+        (404, "model_not_found", "OPENAI_ACCESS"),
+    ],
+)
+def test_no_hanging_or_leaking_on_rejection(client, api, status, code, failure):
+    sent, responses = api
+    responses.append(
+        {
+            "status_code": status,
+            "headers": {"retry-after": "120"},
+            "json": {"error": {"code": code, "message": "offline-test", "type": code}},
+        }
+    )
+    result = run(client)
+    assert result["status"] == "failed" and result["summary"]["failure_code"] == failure
+    assert len(sent) == 1
+
+
+def test_transient_limit_retries_only_the_model_step(client, api, monkeypatch):
+    monkeypatch.setattr("app.runtime.runs.BEDROCK_THROTTLE_DELAYS", (0,))
+    monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_THROTTLE_DELAYS", (0,))
+    monkeypatch.setattr("app.core.throttling.random.random", lambda: 0.0)
+    sent, responses = api
+    responses.extend(
+        [
+            response(call("get_schedule", day="화요일")),
+            {
+                "status_code": 429,
+                "json": {"error": {"code": "rate_limit_exceeded", "message": "busy"}},
+            },
+            response(message("회의")),
+        ]
+    )
+    result = run(client)
+    assert result["status"] == "completed" and len(result["lookups"]) == 1
+    usage = result["summary"]["bedrock"]
+    assert usage["total_requests"] == len(sent) == 3
+    assert usage["retries"] == 1 and usage["agent_calls"] == 2
+    assert sent[1]["input"] == sent[2]["input"]
+
+
+def test_truncated_tool_is_never_executed(client, api):
+    sent, responses = api
+    responses.append(
+        response(
+            call("get_schedule", day="화요일"),
+            status="incomplete",
+            incomplete_details={"reason": "max_output_tokens"},
+        )
+    )
+    result = run(client)
+    assert result["status"] == "failed" and result["lookups"] == []
+    assert len(sent) == 1
+
+
+def test_structured_memory_uses_terra(client, api):
+    sent, responses = api
+    responses.append(response(call("Selection", ids=[2])))
+    chain = llm.create_openai_model().with_structured_output(Selection)
+    assert asyncio.run(chain.ainvoke("선택", max_tokens=2048)).ids == [2]
+    assert sent[0]["max_output_tokens"] == 2048
+
+
+def test_openai_resumes_after_approval_without_repeating_tool(client, api, monkeypatch):
+    from app.contracts import ApprovalStatus, Scope
+    from app.runtime import checkpoint, runs
+
+    from .test_approval import Bank
+
+    sent, responses = api
+    bank = Bank()
+    monkeypatch.setattr(runs.Run, "_tools", lambda self: ([bank.spec()], []))
+    responses.extend([response(call("pay", amount=3)), response(message("완료"))])
+
+    async def scenario():
+        storage = checkpoint.memory_storage()
+        scope = Scope(user_id=uuid4(), assistant_id=uuid4())
+        pending = runs.Run("test", "openai", scope, storage=storage)
+        await pending.worker
+        assert pending.waiting and not bank.sent
+        await pending.suspend()
+        restored = (await runs.restore_runs(storage, None))[pending.id]
+        assert restored.mode == "openai"
+        assert restored.decide(ApprovalStatus.APPROVED)
+        await restored.worker
+        assert restored.view().message == "완료" and len(bank.sent) == 1
+        assert restored.view().summary.bedrock.total_requests == len(sent) == 2
+
+    asyncio.run(scenario())
+
+
+def test_terra_voice_answer_stream(client, api):
+    sent, responses = api
+    text = "일정을 확인했어요."
+    completed = response(message(text))["json"]
+    events = [
+        {"type": "response.created", "response": dict(completed, status="in_progress", output=[])},
+        {
+            "type": "response.output_text.delta",
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": text,
+            "logprobs": [],
+        },
+        {"type": "response.completed", "response": completed},
+    ]
+    responses.append(
+        {
+            "status_code": 200,
+            "headers": {"content-type": "text/event-stream"},
+            "text": "".join(
+                f"event: {event['type']}\ndata: {json.dumps(dict(event, sequence_number=i))}\n\n"
+                for i, event in enumerate(events)
+            ),
+        }
+    )
+
+    async def scenario():
+        model = llm.create_openai_model()
+        chunks = [chunk async for chunk in model.astream("테스트", max_tokens=4096)]
+        assert "".join(chunk.text for chunk in chunks) == text
+        assert chunks[-1].usage_metadata["output_tokens"] == 4
+
+    asyncio.run(scenario())
+    assert sent[0]["stream"] is True and sent[0]["max_output_tokens"] == 4096

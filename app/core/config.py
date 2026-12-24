@@ -1,9 +1,10 @@
-"""Agent Loop의 공통 한도와 Bedrock 실행 설정."""
+"""Agent Loop의 공통 한도와 모델 실행 설정."""
 
 import os
 import re
 from dataclasses import dataclass
 from datetime import timedelta
+from typing import Literal
 
 # 도구를 한 번씩 20회 요청해도 음성 모드의 READY 판단과 최종 답변을 마칠 수 있다.
 MAX_MODEL_CALLS = 22
@@ -27,6 +28,37 @@ BEDROCK_THROTTLE_DELAYS = (1, 2, 4, 8, 16, 16, 16)
 MAX_THROTTLE_WAIT = 90
 # 실행 상태를 저장하고 멈추므로 사용자가 나중에 돌아와 승인할 수 있다.
 APPROVAL_TTL = timedelta(hours=24)
+OPENAI_MODEL_ID = "gpt-6.1-terra"
+BedrockPreset = Literal["ergo", "nova"]
+BEDROCK_PRESETS: dict[BedrockPreset, str] = {
+    "ergo": "global.amazon.ergo-1.0",
+    "nova": "global.amazon.nova-2-lite-v1:0",
+}
+
+
+def bedrock_preset() -> BedrockPreset | None:
+    """OpenAI가 기본일 때 명시적인 Bedrock 요청은 기존 BEDROCK_MODEL_ID를 따른다."""
+    choice = os.getenv("HEARTS_MAIN_MODEL", "openai").strip().lower()
+    if choice == "openai":
+        return None
+    if choice in ("ergo", "nova"):
+        return choice
+    raise ValueError("HEARTS_MAIN_MODEL에는 openai, ergo, nova 중 하나를 지정하세요.")
+
+
+def default_mode() -> Literal["openai", "bedrock"]:
+    return "bedrock" if bedrock_preset() else "openai"
+
+
+class OpenAIConfigError(ValueError):
+    """사용자에게 표시할 수 있는 설정 오류."""
+
+
+def openai_api_key() -> str:
+    key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not key:
+        raise OpenAIConfigError("서버에 OPENAI_API_KEY를 설정하세요.")
+    return key
 
 
 class BedrockConfigError(ValueError):
@@ -45,7 +77,9 @@ class BedrockConfig:
     total_max_attempts: int = 1
 
     @classmethod
-    def from_env(cls, *, browser: bool = False) -> "BedrockConfig":
+    def from_env(
+        cls, *, browser: bool = False, preset: BedrockPreset | None = None
+    ) -> "BedrockConfig":
         """오프라인 실행에는 AWS 설정이 필요 없으므로 모델 생성 시점에만 읽는다."""
         project_id = os.getenv("BEDROCK_PROJECT_ID", "").strip()
         if not re.fullmatch(r"proj_[A-Za-z0-9_-]+", project_id):
@@ -53,10 +87,13 @@ class BedrockConfig:
                 "BEDROCK_PROJECT_ID에 proj_로 시작하는 프로젝트 ID를 설정하세요."
             )
 
-        key = "BEDROCK_BROWSER_MODEL_ID" if browser else "BEDROCK_MODEL_ID"
-        default = "global.amazon.nova-2-lite-v1:0" if browser else "global.amazon.ergo-1.0"
-        model_id = os.getenv(key, default).strip()
-        if not model_id:
-            raise BedrockConfigError(f"{key}가 비어 있습니다.")
+        if preset and not browser:
+            model_id = BEDROCK_PRESETS[preset]
+        else:
+            key = "BEDROCK_BROWSER_MODEL_ID" if browser else "BEDROCK_MODEL_ID"
+            default = BEDROCK_PRESETS["nova" if browser else "ergo"]
+            model_id = os.getenv(key, default).strip()
+            if not model_id:
+                raise BedrockConfigError(f"{key}가 비어 있습니다.")
         region = os.getenv("AWS_REGION", "").strip() or "ap-northeast-2"
         return cls(project_id=project_id, region=region, model_id=model_id)

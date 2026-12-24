@@ -1,4 +1,4 @@
-"""가상 일정 조회 예시. --bedrock을 지정할 때만 실제 모델을 호출한다."""
+"""가상 일정 조회 예시. --openai 또는 --bedrock을 지정할 때만 실제 모델을 호출한다."""
 
 import argparse
 import asyncio
@@ -24,7 +24,7 @@ SCHEDULE = {
 }
 
 
-async def main(question: str, *, bedrock: bool = False) -> int:
+async def main(question: str, *, bedrock: bool = False, openai: bool = False) -> int:
     task = Task(
         task_id=uuid4(),
         scope=Scope(user_id=uuid4(), assistant_id=uuid4()),
@@ -34,14 +34,24 @@ async def main(question: str, *, bedrock: bool = False) -> int:
     print("사용자 요청 ", task.goal)
 
     model: BaseChatModel
-    if bedrock:
+    if openai:
+        from app.core.config import OPENAI_MODEL_ID, OpenAIConfigError
+        from app.core.llm import create_openai_model
+
+        try:
+            model = create_openai_model()
+        except OpenAIConfigError as exc:
+            print(f"OpenAI 설정 오류. {exc}", file=sys.stderr)
+            return 1
+        print(f"① OpenAI     {OPENAI_MODEL_ID}")
+    elif bedrock:
         from botocore.exceptions import BotoCoreError, ClientError
 
-        from app.core.config import BedrockConfigError
+        from app.core.config import BedrockConfigError, bedrock_preset
         from app.core.llm import create_bedrock_model
 
         try:
-            model = create_bedrock_model()
+            model = create_bedrock_model(preset=bedrock_preset())
         except BedrockConfigError as exc:
             print(f"Bedrock 설정 오류. {exc}", file=sys.stderr)
             return 1
@@ -58,7 +68,7 @@ async def main(question: str, *, bedrock: bool = False) -> int:
         result = await runtime.run(task)
 
     print(f"최종 응답    [{result.status}] {result.message}")
-    if bedrock and not usage.usage_metadata:
+    if (openai or bedrock) and not usage.usage_metadata:
         print("토큰 사용량  확인 불가")
     for tokens in usage.usage_metadata.values():
         print(
@@ -130,11 +140,17 @@ get_schedule = schedule_tool()
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="테스트용 월요일·화요일 일정 조회")
-    parser.add_argument(
+    provider = parser.add_mutually_exclusive_group()
+    provider.add_argument(
+        "--openai",
+        action="store_true",
+        help="질문과 가상 일정을 OpenAI GPT-6.1 Terra로 전송합니다(유료).",
+    )
+    provider.add_argument(
         "--bedrock",
         action="store_true",
         help="질문과 가상 일정을 AWS Bedrock으로 전송합니다(유료).",
     )
     parser.add_argument("question", nargs="?", default="월요일에 무슨 일정이 있어?")
     args = parser.parse_args()
-    sys.exit(asyncio.run(main(args.question, bedrock=args.bedrock)))
+    sys.exit(asyncio.run(main(args.question, bedrock=args.bedrock, openai=args.openai)))

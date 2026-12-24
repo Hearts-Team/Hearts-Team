@@ -52,7 +52,7 @@ function showHint(error = "") {
     return;
   }
   hint.className = error ? "error" : "";
-  hint.textContent = error || (mode.value === "mock" ? defaultHint : bedrockHint());
+  hint.textContent = error || (mode.value === "mock" ? defaultHint : modelHint());
 }
 
 function updateControls() {
@@ -63,7 +63,7 @@ function updateControls() {
   send.classList.toggle("stop", busy);
   send.setAttribute("aria-label", busy ? "실행 중지" : "전송");
   send.disabled = busy ? !current?.path : phoneActive || !input.value.trim();
-  $("#modeNote").textContent = mode.value === "mock" ? "오프라인" : config?.bedrock_model || "설정 필요";
+  $("#modeNote").textContent = mode.value === "mock" ? "오프라인" : selectedModel() || "설정 필요";
 }
 
 function setStatus(status) {
@@ -98,7 +98,7 @@ function duration(ms) {
 function showBedrockUsage(usage) {
   const usd = value => value == null ? "확인 불가" :
     "$" + value.toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 9});
-  $("#modelLabel").textContent = "Bedrock 요청";
+  $("#modelLabel").textContent = "모델 요청";
   $("#models").textContent = usage.total_requests.toLocaleString();
   $("#requestCounts").textContent =
     `Agent ${usage.agent_calls}회 · 브라우저 ${usage.browser_calls}회 · 재시도 ${usage.retries}회`;
@@ -207,7 +207,7 @@ function autoScroll() {
 const savedRun = "hearts-run" + base;
 const argumentNames = {phone_number:"받는 번호", objective:"목적", conditions:"조건", restrictions:"제한"};
 const toolNotes = {
-  make_phone_call:"전화 걸기를 누르면 위 내용이 KAT와 Gemini에 전달되고 실제 전화가 걸립니다. 요금이 발생할 수 있습니다. 최대 3분, 녹음하지 않습니다. 확정한 내용과 통화 결과는 Bedrock에 전달되어 다음 작업에 사용됩니다.",
+  make_phone_call:"전화 걸기를 누르면 위 내용이 KAT와 Gemini에 전달되고 실제 전화가 걸립니다. 요금이 발생할 수 있습니다. 최대 3분, 녹음하지 않습니다. 확정한 내용과 통화 결과는 선택한 대화 모델에 전달되어 다음 작업에 사용됩니다.",
 };
 
 // 초안은 이 화면에서만 편집한다. 번호와 식별자는 edits에 넣지 않는다.
@@ -574,14 +574,23 @@ function subscribe(run) {
   };
 }
 
-function bedrockHint() {
+function selectedModel() {
+  return mode.value === "openai" ? config?.openai_model : config?.bedrock_model;
+}
+
+function modelHint() {
   if (!config) return "서버 설정을 불러올 수 없습니다. 연결을 확인하고 새로고침하세요.";
-  if (config.bedrock_model && config.memory_enabled) return "말한 내용을 기억해 새 대화에도 씁니다. '잊어 줘'라고 하면 지웁니다. 질문과 기억이 AWS로 전송되며 추론 요금이 발생합니다. 실제 개인 정보는 입력하지 마세요.";
-  if (config.bedrock_model && config.browser) return "공개 웹 조회 가능 · 질문과 웹 자료가 AWS로 전송됩니다. 개인 정보와 비공개 링크는 입력하지 마세요. 모델 통계는 상위 호출만 집계합니다.";
-  if (config.bedrock_model) return "질문과 가상 일정이 AWS로 전송되며 추론 요금이 발생합니다.";
-  if (config?.phone_enabled) return "전화 준비에서 번호와 내용을 입력하세요. 전화 걸기를 눌러야 발신합니다.";
-  return config?.shared ? "공용 서버에 Bedrock 설정이 필요합니다. 서버 담당자에게 문의하세요."
-    : ".env에서 BEDROCK_PROJECT_ID와 모델 설정을 확인하고 서버를 다시 시작하세요.";
+  const openai = mode.value === "openai";
+  const provider = openai ? "OpenAI" : "AWS Bedrock";
+  if (!selectedModel()) {
+    const key = openai ? "OPENAI_API_KEY" : "BEDROCK_PROJECT_ID";
+    return config.shared ? "공용 서버에 " + provider + " 설정이 필요합니다. 서버 담당자에게 문의하세요."
+      : ".env에서 " + key + "와 모델 설정을 확인하고 서버를 다시 시작하세요.";
+  }
+  const memory = config.memory_enabled ? "기억을 다음 대화에도 씁니다. '잊어 줘'라고 하면 지웁니다. " : "";
+  const browser = config.browser ? "브라우저 판단에는 AWS를 사용합니다. " : "";
+  return memory + "질문과 도구 결과" + (config.memory_enabled ? ", 기억이 " : "가 ") + provider +
+    "에 전송되며 요금이 발생합니다. " + browser + "개인 정보와 비공개 링크는 입력하지 마세요.";
 }
 
 function beginRun(message) {
@@ -606,8 +615,8 @@ function beginRun(message) {
 
 async function start(message) {
   if (!message || busy || phoneActive) return;
-  if (mode.value === "bedrock" && !config?.bedrock_model) {
-    showHint(bedrockHint());
+  if (mode.value !== "mock" && !selectedModel()) {
+    showHint(modelHint());
     return;
   }
   const run = beginRun(message);
@@ -686,13 +695,13 @@ $("#settings").onclick = () => {
     append(panel, "p", content);
   };
   section("선택한 모델", mode.value === "mock" ? "Mock · 오프라인 가상 일정" :
-    config.bedrock_model || bedrockHint());
+    selectedModel() || modelHint());
   section("시스템 프롬프트", config.system_prompt);
   section("조회 도구", config.tools.map(t => t.name + " · " + t.description).join("\n"));
   if (config.browser) section("웹 탐색 1회 한도", "행동 " + config.browser.max_steps + "단계 · 내부 모델 " + config.browser.max_model_calls + "회 · " + config.browser.timeout + "초");
   section("요청별 호출 한도", "모델 " + config.max_model_calls + "회 · 도구 " + config.max_tool_calls + "회");
   section("대화 범위", config.memory_enabled
-    ? "Bedrock은 기억한 내용을 다음 질문에도 씁니다. 새 대화는 화면의 기록만 비웁니다."
+    ? "기억한 내용을 다음 질문에도 씁니다. 새 대화는 화면의 기록만 비웁니다."
     : "각 질문은 독립적으로 실행됩니다. 새 대화는 화면의 기록을 비웁니다.");
 };
 function openKeys() {
@@ -815,6 +824,7 @@ document.addEventListener("keydown", event => {
 });
 try {
   config = await api("/config");
+  mode.value = config.default_mode;
   $("#phone").hidden = !config.phone_enabled;
   const previousRun = localStorage.getItem(savedRun);
   if (previousRun) {

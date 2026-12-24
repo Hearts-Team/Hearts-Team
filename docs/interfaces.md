@@ -75,12 +75,12 @@ result = await runtime.run(task, context=context)
 - `context`는 선택입니다. 생략하거나 고른 기억이 없으면 기존과 똑같이 실행합니다.
 - `context.scope`가 `task.scope`와 다르면 모델을 호출하기 전에 `ValueError`가 발생합니다.
 - 모델에는 `memories`의 `text`, `source`, `about_user`만 전달합니다. `preferences`와 `recent_messages`는 아직 사용하지 않습니다.
-- `throttle_delays`는 Bedrock 요청 제한일 때 다시 부르는 간격입니다. 생략하면 재시도하지 않습니다.
+- `throttle_delays`는 OpenAI 또는 Bedrock 요청 제한일 때 다시 부르는 간격입니다. 생략하면 재시도하지 않습니다.
 - [예제](../examples/memory.py)로 가상 기억의 유무에 따른 답변을 비교합니다.
 
 ### 대화에서 들은 말 기억하기
 
-`HEARTS_MEMORY=1`이면 실행 API와 Playground가 Bedrock 모드에서 사용자의 말을 기억해 새 대화에 씁니다. 기본값은 꺼짐입니다.
+`HEARTS_MEMORY=1`이면 실행 API와 Playground가 OpenAI와 Bedrock 모드에서 사용자의 말을 기억해 새 대화에 씁니다. 기본값은 꺼짐입니다.
 
 ```text
 POST /runs → 저장된 기억 조회 ┬ 필요한 기억 고르기 ─────────┬→ Agent Loop → 답변
@@ -223,21 +223,25 @@ result = await runtime.run(task, on_event=events.append)
 | `POST /runs/{run_id}/cancel` | 실행을 중지합니다. 이미 종료된 요청은 기존 결과를 반환합니다. 이미 전송된 추론은 과금될 수 있습니다. |
 | `GET /config` | 모델 ID, 시스템 프롬프트, 등록된 도구, 호출 한도를 확인합니다. |
 
-- Playground와 실행 API의 기본 모델은 Bedrock입니다. `POST /runs`와 `POST /api/runs`에서 `mode`를 생략하면 서버의 AWS 설정으로 Bedrock을 호출하며 추론 요금이 발생할 수 있습니다. 설정이 없으면 실행이 실패합니다. 오프라인 테스트는 `"mode": "mock"`을 지정하세요.
+- Playground, `POST /runs` 및 `POST /api/runs`에서 `mode`를 생략하면 [서버 기본 모델](../README.md#hearts-agent-playground)을 사용합니다. `GET /config`의 `default_mode`가 `openai`면 `openai_model`, `bedrock`이면 `bedrock_model`을 확인하세요. `mode`를 명시하면 요청한 제공자를 사용하며 `mock`은 오프라인 가상 일정입니다.
+- `GET /config`의 `openai_model`은 서버 키가 설정되면 모델 ID를 반환하며 비어 있으면 `null`입니다. 키 유효성이나 모델 접근 권한은 실제 호출 시 확인됩니다. 설정 오류나 요청 제한 시 자동으로 다른 제공자에게 보내지 않습니다. 승인 대기 실행은 저장된 모드와 모델 선택을 복원합니다.
 - 질문은 1~4,000자입니다. 요청마다 독립된 Task와 실행 ID를 만들며, 런타임에 같은 실행 ID를 전달합니다.
 - SSE의 `id`는 실행 안에서 1부터 증가합니다. 늦게 연결해도 처음부터 전달하고 재접속 시 `Last-Event-ID` 이후를 보냅니다. 연결을 닫아도 실행은 계속됩니다.
-- 단일 서버 프로세스에서 Playground와 API를 합쳐 Agent를 최대 8건까지 동시에 실행합니다. 사용자 승인을 기다리는 동안에는 자리를 반환합니다. [Bedrock 동시 호출](development.md#bedrock-호출-제한)은 모든 모델을 합쳐 별도로 최대 8건까지 허용합니다.
+- 단일 서버 프로세스에서 Playground와 API를 합쳐 Agent를 최대 8건까지 동시에 실행합니다. 사용자 승인을 기다리는 동안에는 자리를 반환합니다. [모델 동시 호출](development.md#모델-호출-제한)은 모든 모델을 합쳐 별도로 최대 8건까지 허용합니다.
 - 8건이 실행 중이면 신규 요청과 유효한 승인·거절 요청에 HTTP 429와 `X-Error-Code: AGENT_BUSY` 헤더를 반환합니다. 이때 승인안과 만료 시각은 그대로 유지되므로 기한 안에 같은 승인 ID로 다시 요청할 수 있습니다. 이미 처리했거나 기한이 지난 승인안에는 409를 반환합니다.
 - 승인 만료 후 후속 처리와 서버 재시작으로 복원한 실행도 같은 8자리를 사용합니다. 자리가 없으면 서버가 내부에서 순서대로 기다렸다가 재개합니다. 이때 조회 상태는 `running`이며, 대기 중 취소하면 재개하지 않습니다. 만료된 승인안의 도구는 실행하지 않습니다.
 - 실행 기록이 50개에 도달하면 새 요청을 받을 때 끝난 요청 중 가장 오래된 기록부터 제거합니다. 제거할 기록이 없으면 429를 반환합니다.
 - `RUNTIME_DATABASE_URL`을 설정하면 끝나지 않은 실행을 DB에 저장하고 서버 재시작 후 이어 갑니다. 설정하지 않으면 재시작 시 사라집니다. 끝난 실행의 결과는 저장하지 않으므로 재시작 후 조회하면 404입니다. [설정 방법](development.md#실행-상태-저장)
 - 재시작된 서버에 `Last-Event-ID`로 재접속하면 남아 있는 이벤트부터 이어 보냅니다. 갑자기 종료된 경우 마지막 저장 이후의 이벤트는 다시 만들어질 수 있습니다.
-- 실행 접수 후 Bedrock이 HTTP 429 또는 `ThrottlingException`으로 요청을 거절하면 서버가 같은 모델 단계만 재시도합니다. [공용 대기열](development.md#bedrock-호출-제한)에서 단계별로 첫 전송과 재시도를 합해 최대 30초, 상위 Agent의 여러 단계를 합해 최대 90초까지 전송을 기다립니다. SDK 응답 시간은 별도입니다. 클라이언트는 기존 SSE를 계속 구독합니다.
-- 상위 모델 실패 시 SSE의 `model_failed`와 실행 결과의 `summary`에서 선택 필드 `failure_code`를 확인합니다. `QUEUE_TIMEOUT`은 해당 단계의 첫 전송 전 대기 한도 초과, `BEDROCK_THROTTLED`는 부분 출력 등으로 재시도하지 않은 요청 제한, `RETRY_EXHAUSTED`는 요청 제한 이후 재시도 횟수 또는 대기 한도 소진입니다. 기억 선택 실패는 실행 요약에만 표시합니다. 브라우저 판단의 대기 만료는 `model_queue_timeout`, 모델 혼잡은 `model_busy`입니다.
+- 실행 접수 후 OpenAI 또는 Bedrock이 일시적인 HTTP 429 또는 `ThrottlingException`으로 요청을 거절하면 서버가 같은 모델 단계만 재시도합니다. [공용 대기열](development.md#모델-호출-제한)에서 단계별로 첫 전송과 재시도를 합해 최대 30초, 상위 Agent의 여러 단계를 합해 최대 90초까지 전송을 기다립니다. SDK 응답 시간은 별도입니다. 클라이언트는 기존 SSE를 계속 구독합니다.
+- 상위 모델 실패 시 SSE의 `model_failed`와 실행 결과의 `summary`에서 선택 필드 `failure_code`를 확인합니다. `QUEUE_TIMEOUT`은 해당 단계의 첫 전송 전 대기 한도 초과, `OPENAI_THROTTLED`와 `BEDROCK_THROTTLED`는 부분 출력 등으로 재시도하지 않은 요청 제한, `RETRY_EXHAUSTED`는 요청 제한 이후 재시도 횟수 또는 대기 한도 소진입니다. 기억 선택 실패는 실행 요약에만 표시합니다. 브라우저 판단의 대기 만료는 `model_queue_timeout`, 모델 혼잡은 `model_busy`입니다.
+- `OPENAI_ACCESS`는 OpenAI 인증·모델 접근 오류, `OPENAI_QUOTA`는 결제 한도 또는 크레딧 부족입니다. 이 경우 재시도하지 않습니다.
 - 재시도 중에는 같은 `model_started`와 호출 번호를 유지합니다. 이미 실행한 도구를 반복하지 않으며, 최종 답변 스트림의 첫 조각을 받은 뒤에는 다시 시작하지 않습니다. 실행을 취소하면 대기도 중단됩니다.
 - `AgentEvent`에는 원문을 넣지 않습니다. 실행 소유자의 조회 응답과 최종 `result`에는 가상 일정 입출력(`lookups`)과 승인안(`approval`)이 포함될 수 있습니다.
 
-### 실행별 Bedrock 사용량
+### 실행별 모델 사용량
+
+호환성을 위해 `summary.bedrock`과 `summary.bedrock_timing` 필드명을 유지합니다. 여기에는 OpenAI와 Bedrock의 상위 Agent 및 브라우저 모델 호출이 포함됩니다. `models[]`에서 OpenAI는 `region="openai"`와 `model_id="gpt-6.1-terra"`로 구분합니다.
 
 실행이 끝나면 `GET /api/runs/{run_id}`와 SSE의 최종 `result`에서 `summary.bedrock`을 확인합니다. Playground 실행 요약에도 같은 수치를 표시합니다. 모의 모델이나 이전 버전에서 저장한 승인 대기 기록 등 집계가 없는 경우 이 필드는 생략되거나 `null`입니다.
 
@@ -250,9 +254,11 @@ result = await runtime.run(task, on_event=events.append)
 | `models[]` | 리전과 모델 ID별로 재시도를 포함한 `requests`, 입출력 토큰, `estimated_cost_usd`를 제공합니다. 두 루프가 같은 모델을 쓰면 한 행으로 합칩니다. |
 | `estimated_cost_usd` | 모델별 예상 비용의 합입니다. 단가를 모르거나 캐시 사용량이 섞이면 해당 모델과 전체 비용은 미확인으로 둡니다. |
 
+[OpenAI GPT-6.1 Terra 표준 단가](https://developers.openai.com/api/docs/models/gpt-6.1-terra)는 100만 토큰당 입력 1 USD, 출력 5 USD로 추정합니다. 장문 요율은 별도 반영하지 않습니다.
+
 [AWS 서울 리전 공개 가격표](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261223182958/ap-northeast-2/index.json)의 2026-12-23 표준 추론 단가를 사용합니다. 100만 토큰당 입력·출력은 Global Ergo 1.0이 각각 1·3 USD, Global Nova 2 Lite가 0.36·2.96 USD, APAC Nova Lite가 0.071·0.284 USD입니다. 단가 변경 시 [가격 설정](../app/core/usage.py)을 갱신하세요. 할인, 크레딧, 세금, 음성 합성 등 외부 서비스 비용은 포함하지 않습니다.
 
-### 실행별 Bedrock 대기와 응답 시간
+### 실행별 모델 대기와 응답 시간
 
 조회 API와 SSE의 최종 `result`에 있는 `summary.bedrock_timing`은 상위 Agent와 브라우저 모델이 각 전송 시도에서 기다린 시간을 밀리초로 합산합니다. Playground의 실행 요약에서도 볼 수 있습니다.
 
@@ -265,7 +271,7 @@ result = await runtime.run(task, on_event=events.append)
 
 공용 대기와 개별 대기가 겹치면 공용에 한 번만 기록합니다. 대기 취소나 한도 초과 시에는 실제 기다린 시간만 집계합니다. 첫 전송 전에 만료되면 `bedrock`은 비어 있어도 `bedrock_timing`에서 대기를 확인할 수 있습니다. 모의 실행과 시간 기록이 없는 구버전 체크포인트를 복원한 실행에서는 시간 필드를 생략하거나 `null`로 둡니다.
 
-SDK 응답 시간으로 AWS 내부의 추론 시간만 분리할 수는 없습니다. 병렬 호출은 각각 합산하고 도구 실행과 승인 대기는 제외하므로 네 항목의 합은 사용자가 답변을 받기까지 걸린 시간과 다를 수 있습니다.
+SDK 응답 시간으로 제공자 내부의 추론 시간만 분리할 수는 없습니다. 병렬 호출은 각각 합산하고 도구 실행과 승인 대기는 제외하므로 네 항목의 합은 사용자가 답변을 받기까지 걸린 시간과 다를 수 있습니다.
 
 ### 음성 출력
 
@@ -281,7 +287,7 @@ SDK 응답 시간으로 AWS 내부의 추론 시간만 분리할 수는 없습�
 다음 문장을 기다리는 시간은 묶음마다 최대 0.35초입니다. 답변 생성이 끝나면 기다리지 않고 남은 문장을 보냅니다.
 앱은 전체화면 대화에 표시된 캐릭터를 `voice_character`에 담습니다. `woman`과 `man`만 허용하며, 생략하면 기본 캐릭터인 `woman`을 사용합니다.
 서버가 캐릭터별 Voice ID를 선택하며 모든 문장에 [Eleven v4](https://elevenlabs.io/docs/eleven-api/guides/how-to/text-to-speech/streaming)의 `eleven_v4`를 지정합니다. 요청에 `voice_id`나 `model_id`를 직접 넣으면 422를 반환합니다.
-Bedrock은 도구 판단과 최종 답변 생성을 분리하므로 모델 호출이 1회 늘며 기존 호출 한도에 포함됩니다. 음성용 최종 답변의 출력 한도는 4,096토큰이며 도구 판단과 일반 채팅은 1,024토큰입니다.
+OpenAI와 Bedrock은 도구 판단과 최종 답변 생성을 분리하므로 모델 호출이 1회 늘며 기존 호출 한도에 포함됩니다. 음성용 최종 답변의 출력 한도는 4,096토큰이며 도구 판단과 일반 채팅은 1,024토큰입니다.
 ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니다. `mode: "mock"`은 외부 호출 없이 문장 이벤트만 추가합니다.
 
 음성 출력 이벤트의 `data`는 모두 `run_id`와 1부터 시작하는 `sentence_id`를 담은 JSON입니다. 한 묶음의 자막과 음성은 같은 `sentence_id`를 사용합니다.
@@ -295,12 +301,12 @@ ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니�
 
 - 키가 없거나 합성이 실패하면 `audio_error` 이후 텍스트 답변만 계속합니다. 다른 모델로 전환하지 않습니다. 합성 요청당 최대 3,000자, 한 실행에 최대 32회, PCM 4 MiB까지 지원합니다.
 - 재접속 시 마지막으로 처리한 SSE `id`를 보냅니다. `AgentEvent.sequence`는 실행 추적만 세므로 검색, 음성 출력이나 승인 요청이 있으면 `id`와 달라질 수 있습니다. 재전송할 때 다시 합성하지 않습니다.
-- 정상 종료 시 마지막 `result`에는 전체 답변이 들어 있습니다. 이미 재생한 문장을 다시 읽지 마세요. 실행을 취소하면 남은 합성도 중단합니다. 이미 보낸 Bedrock 및 ElevenLabs 요청에는 비용이 발생할 수 있습니다.
-- Bedrock이 `max_tokens`로 멈추면 완성된 문장까지 재생하고 `completed`로 마칩니다. 미완성 부분은 버리고 `result.message`에만 길이 제한 안내를 덧붙입니다. 완성된 문장이 없으면 `failed`로 마칩니다.
+- 정상 종료 시 마지막 `result`에는 전체 답변이 들어 있습니다. 이미 재생한 문장을 다시 읽지 마세요. 실행을 취소하면 남은 합성도 중단합니다. 이미 보낸 모델 및 ElevenLabs 요청에는 비용이 발생할 수 있습니다.
+- 대화 모델이 출력 한도에 도달하면 완성된 문장까지 재생하고 `completed`로 마칩니다. 미완성 부분은 버리고 `result.message`에만 길이 제한 안내를 덧붙입니다. 완성된 문장이 없으면 `failed`로 마칩니다.
 
 ### 공용 웹 탐색
 
-- `GET /config`의 `tools`에 `web_search`가 있으면 Bedrock에서 공개 검색어를 `web_search(query)`로 조회할 수 있습니다. 모델은 주제, 지역, 시점 등 필요한 조건을 짧은 핵심어로 정리합니다. 서버는 검색어와 검색 옵션만 보냅니다. 기본 제공자는 Tavily Advanced입니다. Tavily 호출이 실패하고 Exa 키가 있으면 같은 검색어로 Exa Auto를 한 번 호출합니다. 정상 응답이 0건이거나 요청을 취소하면 재시도하지 않습니다. Tavily에는 한글이 포함된 검색어에 한해 한국어 결과를 우선하도록 요청하며 자체 답변 생성은 끕니다. 텍스트 채팅에서 모델은 최대 8건의 번호, 제목, 도메인, 발췌(결과당 최대 1,200자)와 날짜를 받습니다. 전체 HTTPS 주소는 서버가 보관하고 음성 검색에서는 기존처럼 모델에도 전달합니다. 브라우저가 꺼져 있어도 동작합니다.
+- `GET /config`의 `tools`에 `web_search`가 있으면 대화 모델이 공개 검색어를 `web_search(query)`로 조회할 수 있습니다. 모델은 주제, 지역, 시점 등 필요한 조건을 짧은 핵심어로 정리합니다. 서버는 검색어와 검색 옵션만 보냅니다. 기본 제공자는 Tavily Advanced입니다. Tavily 호출이 실패하고 Exa 키가 있으면 같은 검색어로 Exa Auto를 한 번 호출합니다. 정상 응답이 0건이거나 요청을 취소하면 재시도하지 않습니다. Tavily에는 한글이 포함된 검색어에 한해 한국어 결과를 우선하도록 요청하며 자체 답변 생성은 끕니다. 텍스트 채팅에서 모델은 최대 8건의 번호, 제목, 도메인, 발췌(결과당 최대 1,200자)와 날짜를 받습니다. 전체 HTTPS 주소는 서버가 보관하고 음성 검색에서는 기존처럼 모델에도 전달합니다. 브라우저가 꺼져 있어도 동작합니다.
 - 공개 검색어 검사를 통과하면 첫 요청 직전과 최종 결과를 받은 뒤에 실행 소유자에게 `search` SSE 이벤트를 보냅니다. Exa 재시도 중에는 `searching`을 유지합니다. 검색어가 거부되거나 호출 한도를 넘긴 경우에는 보내지 않습니다. `AgentEvent`에는 검색어나 출처를 기록하지 않습니다.
 
 ```text
@@ -327,10 +333,10 @@ data: {"run_id":"…","search":{"query":"서울 날씨","sources":[{"title":"예
 - 텍스트 검색에서는 질문에 바로 답하는 한 문장을 쓰고 꼭 필요한 조건이나 이유가 있을 때만 한 문장을 더 쓰도록 모델에 요청합니다. 문장 수에 맞춰 응답을 잘라내지는 않습니다.
 - 서버는 기존 마지막 모델 응답 `{"message":"…","source_ids":[2,4],"preview_id":4}`에서 1부터 시작하는 번호를 원래 검색 결과와 대조합니다. 중복과 범위 밖 번호는 제외하고 미리보기 번호가 유효하지 않으면 첫 출처를 사용합니다. 형식 오류는 모델을 다시 호출하지 않고 처리합니다.
 
-- `GET /config`의 `browser`가 설정되면 Bedrock 모드에서 `browser_use(target)`를 선택할 수 있습니다. Mock은 일정 조회 전용입니다.
+- `GET /config`의 `browser`가 설정되면 OpenAI 또는 Bedrock 모드에서 `browser_use(target)`를 선택할 수 있습니다. Mock은 일정 조회 전용입니다.
 - 기존 실행 소유자만 `GET /runs/{run_id}?after=0`으로 실행 중인 화면을 확인합니다. `frame`이 마지막으로 받은 번호보다 크면 `jpeg`에 Base64 JPEG가 포함됩니다. 다음 요청은 받은 번호를 `after`에 지정합니다. `browser_progress`는 최근 진행 문구입니다.
 - 공개 세션의 캡처에는 검색창과 정렬·가격·날짜 등 용도가 확인된 필터가 보입니다. 비밀번호·카드·인증 관련 표시가 있거나 용도가 불분명한 입력란은 불투명한 회색으로 가립니다. 다른 출처의 프레임과 계정 프로필 세션에서는 검색창도 가립니다. 이 규칙은 캡처에만 적용되며 사이트가 본문에 표시한 검색어나 결과는 그대로 보일 수 있습니다.
-- 서버는 실행 중 최신 한 장만 보관합니다. 종료 또는 취소 시 폐기합니다. SSE와 기본 조회에는 이미지가 포함되지 않습니다. 웹 탐색 내부 모델 호출과 토큰은 [실행별 Bedrock 사용량](#실행별-bedrock-사용량)에 포함됩니다.
+- 서버는 실행 중 최신 한 장만 보관합니다. 종료 또는 취소 시 폐기합니다. SSE와 기본 조회에는 이미지가 포함되지 않습니다. 웹 탐색 내부 모델 호출과 토큰은 [실행별 모델 사용량](#실행별-모델-사용량)에 포함됩니다.
 - 특정 사이트 탐색과 화면 조작에는 `browser_use(target)`를 사용합니다. API가 내부 모델에 현재 화면의 본문과 링크, 조작 대상의 역할·이름·선택 상태를 전달합니다. 입력창 값과 화면 이미지는 모델용 관찰 데이터에서 제외합니다. 공개 검색어는 사용자 요청과 사이트 결과 본문에 포함될 수 있습니다.
 - 내부 도구 결과의 `pages`에는 확인한 화면만 담습니다. `observed`는 읽은 자료가 있다는 뜻이며 전체 요청의 성공을 보장하지 않습니다. `empty`는 명시적 빈 결과, `partial`은 일부 자료를 얻은 뒤 중단, `failed`는 확인 자료가 없는 중단입니다. 중단 시 `reason`과 `notice`에 원인을 담습니다. SSE의 기존 도구 종료 이벤트에는 결과 분류만 `tool_outcome`으로 전달합니다.
 
@@ -338,7 +344,7 @@ data: {"run_id":"…","search":{"query":"서울 날씨","sources":[{"title":"예
 
 `GET /config`의 `phone_enabled`가 참이면 [전화 승인 및 상태 API](kat-calls.md)를 쓸 수 있습니다.
 
-1. Bedrock이 `make_phone_call`을 요청하면 실행은 `waiting_approval`이 됩니다. SSE의 `approval` 이벤트에는 `run_id`와 `approval_id`만 담깁니다.
+1. 대화 모델이 `make_phone_call`을 요청하면 실행은 `waiting_approval`이 됩니다. SSE의 `approval` 이벤트에는 `run_id`와 `approval_id`만 담깁니다.
 2. 같은 사용자로 `GET /runs/{run_id}`의 `approval.action.arguments`에서 전화 초안을 읽습니다. 목적, 조건, 제한은 화면에서 수정합니다. **전화 걸기**를 누를 때만 `POST /runs/{run_id}/decision`에 최종 내용을 한 번 보냅니다.
 
    ```json

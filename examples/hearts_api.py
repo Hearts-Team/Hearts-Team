@@ -34,7 +34,7 @@ def hearts_client() -> httpx.Client:
 def main() -> int:
     parser = argparse.ArgumentParser(description="공용 서버 인증 확인 또는 Agent 실행")
     parser.add_argument("message", nargs="?", help="생략하면 GET /api/config만 호출")
-    parser.add_argument("--mock", action="store_true", help="Bedrock 대신 Mock 사용")
+    parser.add_argument("--mock", action="store_true", help="오프라인 Mock 사용")
     args = parser.parse_args()
     try:
         with hearts_client() as client:
@@ -42,7 +42,9 @@ def main() -> int:
                 client.get("/api/config").raise_for_status()
                 print("공용 서버 API 인증 성공")
                 return 0
-            body = {"message": args.message, "mode": "mock" if args.mock else "bedrock"}
+            body = {"message": args.message}
+            if args.mock:
+                body["mode"] = "mock"
             run = client.post("/api/runs", json=body).raise_for_status().json()
             with client.stream("GET", f"/api/runs/{run['run_id']}/events") as response:
                 response.raise_for_status()
