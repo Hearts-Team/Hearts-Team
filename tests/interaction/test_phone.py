@@ -448,7 +448,7 @@ def test_cancelled_phone_never_dials(client, monkeypatch, fake):
 
 
 def test_waiting_runs_do_not_use_capacity(client, monkeypatch, fake):
-    for _ in range(5):
+    for _ in range(runs.MAX_ACTIVE + 1):
         start_phone_run(client, monkeypatch)
     assert not fake.events
 
@@ -467,7 +467,11 @@ def test_full_capacity_preserves_valid_decisions_and_defers_expiry(
     blocked.ainvoke = hold
     monkeypatch.setattr(runs, "build_model", lambda mode: blocked if mode == "mock" else model)
     body = {"message": "대기", "mode": "mock"}
-    busy = [client.post("/runs", json=body).json()["run_id"] for _ in range(4)]
+    busy = []
+    for _ in range(8):
+        response = client.post("/runs", json=body)
+        assert response.status_code == 202
+        busy.append(response.json()["run_id"])
     assert client.post("/runs", json=body).status_code == 429
     for approve in (True, False):
         assert decide_run(client, path, approval, approve).status_code == 429

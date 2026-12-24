@@ -40,7 +40,7 @@ from .trace import RunTrace
 logger = logging.getLogger(__name__)
 Mode = Literal["mock", "bedrock"]
 RUNS = ("runs",)
-MAX_ACTIVE = 4
+MAX_ACTIVE = 8
 ENDED = {
     AgentEventType.TASK_COMPLETED,
     AgentEventType.TASK_FAILED,
@@ -49,7 +49,7 @@ ENDED = {
 
 
 class RunCapacity:
-    """단일 이벤트 루프에서 앞의 4건만 실행한다. 확인과 예약 사이에는 양보하지 않는다."""
+    """단일 이벤트 루프에서 예약 순서대로 실행한다. 한도 확인과 예약 사이에는 양보하지 않는다."""
 
     def __init__(self) -> None:
         self._order: list[asyncio.Event] = []

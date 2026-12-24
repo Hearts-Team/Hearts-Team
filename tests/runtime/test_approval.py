@@ -370,7 +370,7 @@ def test_expirations_wait_for_capacity_and_resume_once(monkeypatch, bank):
 
         monkeypatch.setattr(runs.Run, "_execute", track)
         expired = list((await runs.restore_runs(storage, None)).values())
-        busy = [start(storage) for _ in range(4)]
+        busy = [start(storage) for _ in range(runs.MAX_ACTIVE)]
         await until(lambda: all(not run.waiting for run in expired))
         assert entered == [run.id for run in busy]
         assert all(run.approval.status == ApprovalStatus.EXPIRED for run in expired)
@@ -379,7 +379,7 @@ def test_expirations_wait_for_capacity_and_resume_once(monkeypatch, bank):
         # 한 자리만 열어도 세 건이 차례로 끝난다.
         await busy[0].cancel()
         await until(lambda: all(run.worker.done() for run in expired))
-        assert sorted(entered[4:]) == sorted(run.id for run in expired)
+        assert sorted(entered[len(busy) :]) == sorted(run.id for run in expired)
         assert all(run.result.message == "만료" for run in expired)
         await asyncio.gather(*(run.cancel() for run in busy[1:]))
 
@@ -387,8 +387,9 @@ def test_expirations_wait_for_capacity_and_resume_once(monkeypatch, bank):
     assert model.ainvoke.await_count == 6 and not bank.sent
 
 
-def test_restart_shares_four_slots_and_preserves_pending_approval(reopen, monkeypatch, bank):
-    model = script([call(amount=3)], *(["완료"] * 6))
+def test_restart_respects_capacity_and_preserves_pending_approval(reopen, monkeypatch, bank):
+    total = runs.MAX_ACTIVE + 2
+    model = script([call(amount=3)], *(["완료"] * total))
     use(monkeypatch, model, bank.spec())
 
     async def scenario():
@@ -396,7 +397,7 @@ def test_restart_shares_four_slots_and_preserves_pending_approval(reopen, monkey
             pending = start(storage)
             await pending.worker
             await pending.suspend()
-            for _ in range(6):
+            for _ in range(total):
                 await start(storage).suspend()  # 첫 실행 직전 종료
 
         async with reopen() as storage:
@@ -413,9 +414,9 @@ def test_restart_shares_four_slots_and_preserves_pending_approval(reopen, monkey
             restored = await runs.restore_runs(storage, None)
             waiting = restored.pop(pending.id)
             assert waiting.waiting and not waiting.active
-            await until(lambda: len(entered) >= 4)
-            assert entered == list(restored)[:4]
-            assert sum(run.active for run in restored.values()) == 4
+            await until(lambda: len(entered) >= runs.MAX_ACTIVE)
+            assert entered == list(restored)[: runs.MAX_ACTIVE]
+            assert sum(run.active for run in restored.values()) == runs.MAX_ACTIVE
             release.set()
             await until(lambda: all(run.worker.done() for run in restored.values()))
             assert entered == list(restored)
@@ -430,31 +431,31 @@ def test_restart_shares_four_slots_and_preserves_pending_approval(reopen, monkey
 def test_cancel_queued_restore_and_reuse_slots_after_failure(monkeypatch):
     async def scenario():
         storage = checkpoint.memory_storage()
-        for _ in range(6):
+        for _ in range(runs.MAX_ACTIVE + 2):
             await start(storage).suspend()
         entered = []
         execute = runs.Run._execute
 
         async def hold(run):
             entered.append(run.id)
-            if len(entered) <= 4:
+            if len(entered) <= runs.MAX_ACTIVE:
                 await asyncio.Future()
             await execute(run)
 
         monkeypatch.setattr(runs.Run, "_execute", hold)
         monkeypatch.setattr(runs, "build_model", Mock(side_effect=RuntimeError))
         restored = list((await runs.restore_runs(storage, None)).values())
-        await until(lambda: len(entered) >= 4)
-        queued, last = restored[4:]
+        await until(lambda: len(entered) >= runs.MAX_ACTIVE)
+        queued, last = restored[runs.MAX_ACTIVE :]
         await queued.cancel()
         assert queued.result.status == TaskStatus.CANCELLED and not last.active
         await restored[0].cancel()
         await until(lambda: last.worker.done())
         assert last.result.status == TaskStatus.FAILED
         assert entered == [run.id for run in restored if run is not queued]
-        await asyncio.gather(*(run.cancel() for run in restored[1:4]))
+        await asyncio.gather(*(run.cancel() for run in restored[1 : runs.MAX_ACTIVE]))
 
-        batch = [start(storage) for _ in range(4)]
+        batch = [start(storage) for _ in range(runs.MAX_ACTIVE)]
         assert all(run.active for run in batch)
         await asyncio.gather(*(run.cancel() for run in batch))
         assert not await runs.restore_runs(storage, None)
