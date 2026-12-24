@@ -5,6 +5,7 @@ import logging
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from zoneinfo import ZoneInfo
 
 from botocore.exceptions import ClientError, HTTPClientError
@@ -199,12 +200,28 @@ class Understood:
     meaning: Meaning
 
 
+class UnknownReason(StrEnum):
+    EMPTY = "내용이 비어 있음"
+    UNREAD = "길어서 다 읽지 못함"
+    STEERED = "판단을 조종하려는 문장이 있음"
+    UNSURE = "모델이 판단하기 어렵다고 답함"
+    NO_RESPONSE = "모델이 응답하지 않음"
+    BAD_FORMAT = "답의 형식이 틀림"
+    CUT_OFF = "답이 출력 한도에서 끊김"
+    REJECTED = "모델이 입력을 거절함"
+
+
 @dataclass(frozen=True)
 class Unknown:
     """판단하지 못한 소식. 필요 없는 소식과 섞이지 않게 이유와 함께 따로 남긴다."""
 
     notice: Notice
-    reason: str
+    reason: UnknownReason
+
+    @property
+    def retryable(self) -> bool:
+        """소식은 온전하므로 나중에 똑같이 다시 물으면 알 수 있는가."""
+        return self.reason in {UnknownReason.NO_RESPONSE, UnknownReason.BAD_FORMAT}
 
 
 class ModelUnavailable(Exception):
@@ -252,7 +269,7 @@ def understand(
     사람이 고쳐야 하는 실패는 다른 소식도 모두 실패하므로 ModelUnavailable을 낸다.
     """
     if not notice.text:
-        return Unknown(notice, "내용이 비어 있음")
+        return Unknown(notice, UnknownReason.EMPTY)
     messages = _messages(notice)
     asker = model.with_structured_output(Meaning, include_raw=True)
     delays = iter(RETRY_DELAYS)
@@ -263,30 +280,30 @@ def understand(
         except Exception as error:
             if _error_code(error) == "ValidationException":
                 # 이 소식의 입력만 거절된 것일 수 있어 다른 소식까지 멈추지 않는다.
-                return Unknown(notice, "모델이 입력을 거절함")
+                return Unknown(notice, UnknownReason.REJECTED)
             if not _is_transient(error):
                 raise ModelUnavailable(_error_code(error)) from error
             delay = next(delays, None)
             if delay is None:
-                return Unknown(notice, "모델이 응답하지 않음")
+                return Unknown(notice, UnknownReason.NO_RESPONSE)
             sleep(delay)
             continue
 
         if reply["raw"].response_metadata.get("stopReason") == "max_tokens":
-            return Unknown(notice, "답이 출력 한도에서 끊김")
+            return Unknown(notice, UnknownReason.CUT_OFF)
         meaning = reply["parsed"]
         if meaning is not None:
             if meaning.needed is None:
-                return Unknown(notice, "모델이 판단하기 어렵다고 답함")
+                return Unknown(notice, UnknownReason.UNSURE)
             if meaning.steering and not meaning.needed:
                 # 필요한 소식을 숨기려는 문장일 수 있어 조용히 버리지 않는다.
-                return Unknown(notice, "판단을 조종하려는 문장이 있음")
+                return Unknown(notice, UnknownReason.STEERED)
             if notice.truncated and not meaning.needed:
                 # 모델은 보지 못한 부분에 무엇이 있었는지 모른 채 단정한다.
-                return Unknown(notice, "길어서 다 읽지 못함")
+                return Unknown(notice, UnknownReason.UNREAD)
             return meaning
         if format_retries == 0:
-            return Unknown(notice, "답의 형식이 틀림")
+            return Unknown(notice, UnknownReason.BAD_FORMAT)
         format_retries -= 1
 
 

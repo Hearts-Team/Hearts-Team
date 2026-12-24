@@ -15,6 +15,7 @@ from app.proactivity.detection import (
     ModelUnavailable,
     Mute,
     Unknown,
+    UnknownReason,
     read,
     read_all,
     screen,
@@ -329,3 +330,9 @@ def test_unread_part_is_never_assumed_to_be_unneeded(body, meaning, kept):
     notice = read(make_event({"body": body}))
     result = understand(notice, ScriptedModel((meaning, "tool_use")))
     assert result == (meaning if kept else Unknown(notice, "길어서 다 읽지 못함"))
+
+
+def test_only_failures_that_asking_again_can_fix_are_retryable():
+    notice = read(make_event({"n": 1}))
+    retryable = {reason for reason in UnknownReason if Unknown(notice, reason).retryable}
+    assert retryable == {"모델이 응답하지 않음", "답의 형식이 틀림"}
