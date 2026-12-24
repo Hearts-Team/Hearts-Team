@@ -79,6 +79,7 @@ function clearTrace() {
   $("#lookups").open = false;
   $("#lookups pre").textContent = "";
   $("#usage").hidden = true;
+  $("#bedrockTiming").hidden = true;
   $("#modelLabel").textContent = "모델 호출";
   $("#bedrockUsage").hidden = true;
   $("#bedrockUsage details").open = false;
@@ -121,6 +122,13 @@ function summarize(event) {
   const count = (n, max) => max == null ? String(n) : n + " / " + max;
   if (event.bedrock) showBedrockUsage(event.bedrock);
   else $("#models").textContent = count(event.model_calls, config?.max_model_calls);
+  const timing = event.bedrock_timing;
+  $("#bedrockTiming").hidden = !timing;
+  if (timing) {
+    $("#bedrockTiming").textContent =
+      `공용 대기 ${duration(timing.shared_wait_ms)} · 개별 재시도 대기 ${duration(timing.retry_wait_ms)}\n` +
+      `순서·자리 대기 ${duration(timing.queue_wait_ms)} · SDK 응답 ${duration(timing.sdk_response_ms)}`;
+  }
   $("#tools").textContent = count(event.tool_calls, config?.max_tool_calls);
   $("#duration").textContent = duration(event.duration_ms);
   const {input_tokens: inCount, output_tokens: outCount} = event.bedrock ?? event;

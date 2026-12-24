@@ -4,9 +4,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 
-from app.contracts.agent_event import BedrockUsage, ModelUsage
+from app.contracts.agent_event import BedrockTiming, BedrockUsage, ModelUsage
 
-from .bedrock_limiter import is_throttled
+from .bedrock_limiter import RequestTiming, is_throttled
 
 # 서울 리전 표준 추론의 토큰당 나노달러 (입력, 출력). 출처와 기준일은 docs/interfaces.md.
 _PRICES = {
@@ -53,6 +53,10 @@ class _Model:
 
 class UsageTracker:
     def __init__(self, saved: dict | None = None):
+        # 시간 집계 도입 전의 실행을 복원할 때는 일부 단계만 합산하지 않는다.
+        self.timing = RequestTiming() if saved is None else None
+        if saved and saved.get("timing") is not None:
+            self.timing = RequestTiming(**saved["timing"])
         saved = saved or {}
         self.agent_calls = saved.get("agent_calls", 0)
         self.browser_calls = saved.get("browser_calls", 0)
@@ -67,7 +71,19 @@ class UsageTracker:
             "browser_calls": self.browser_calls,
             "retries": self.retries,
             "models": [asdict(model) for model in self.models.values()],
+            "timing": asdict(self.timing) if self.timing else None,
         }
+
+    def timing_summary(self) -> BedrockTiming | None:
+        t = self.timing
+        if t is None or not t.observed:
+            return None
+        return BedrockTiming(
+            shared_wait_ms=round(t.shared_wait * 1000, 3),
+            retry_wait_ms=round(t.retry_wait * 1000, 3),
+            queue_wait_ms=round(t.queue_wait * 1000, 3),
+            sdk_response_ms=round(t.sdk_response * 1000, 3),
+        )
 
     def summary(self) -> BedrockUsage | None:
         if not self.models:
@@ -95,6 +111,11 @@ class _Step:
 
 active_usage: ContextVar[UsageTracker | None] = ContextVar("active_usage", default=None)
 _step: ContextVar[_Step | None] = ContextVar("model_step", default=None)
+
+
+def current_timing() -> RequestTiming | None:
+    tracker = active_usage.get()
+    return tracker.timing if tracker is not None and _step.get() is not None else None
 
 
 @contextmanager

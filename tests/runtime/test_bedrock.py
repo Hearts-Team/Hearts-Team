@@ -21,7 +21,9 @@ from app.core import throttling
 from app.core.bedrock_limiter import (
     BedrockLimiter,
     BedrockQueueTimeout,
+    RequestTiming,
     WaitBudget,
+    defer_retry,
     shared_limiter,
     wait_scope,
 )
@@ -178,6 +180,134 @@ def test_429_retry_after_applies_to_other_clients_for_only_that_model(aws_client
     asyncio.run(scenario())
 
 
+def test_parallel_rejections_raise_backoff_once_per_round():
+    async def scenario():
+        limiter = BedrockLimiter()
+        model = limiter._models["chat"]
+        loop = asyncio.get_running_loop()
+
+        async def reject(barrier):
+            await barrier.wait()
+            raise ClientError({"ResponseMetadata": {"HTTPStatusCode": 429}}, "Converse")
+
+        async def send(barrier):
+            with pytest.raises(ClientError):
+                async with limiter.request("chat") as wait:
+                    await wait(reject(barrier))
+
+        for step in (1, 2):
+            barrier = asyncio.Barrier(5)
+            async with limiter.request("chat") as late:
+                await asyncio.gather(*(send(barrier) for _ in range(5)))
+                until = model.cooldown_until
+                # 대기 시작 이전에 보낸 요청의 늦은 성공은 단계를 초기화하지 않는다.
+                await late(asyncio.sleep(0))
+            assert model.failures == step
+            assert model.cooldown_until == until
+            assert 0 < until - loop.time() <= step
+            model.cooldown_until = loop.time()  # 대기 종료
+
+        async with limiter.request("chat") as wait:
+            await wait(asyncio.sleep(0))
+        assert model.failures == 0
+
+    asyncio.run(scenario())
+
+
+def test_late_rejection_only_extends_an_explicit_retry_after():
+    async def scenario():
+        limiter = BedrockLimiter()
+        model = limiter._models["chat"]
+
+        async def reject(after):
+            metadata = {"HTTPStatusCode": 429, "HTTPHeaders": {"Retry-After": after}}
+            raise ClientError({"ResponseMetadata": metadata}, "Converse")
+
+        with pytest.raises(ClientError):
+            async with limiter.request("chat") as late:
+                with pytest.raises(ClientError):
+                    async with limiter.request("chat") as first:
+                        await first(reject("1"))
+                await late(reject("5"))
+        assert model.failures == 1
+        assert model.cooldown_until - model.last_finish == pytest.approx(5)
+
+    asyncio.run(scenario())
+
+
+def test_retry_jitter_moves_with_the_shared_deadline_without_resampling():
+    async def scenario():
+        limiter = BedrockLimiter()
+        model = limiter._models["chat"]
+        model.cooldown_until = asyncio.get_running_loop().time() + 4
+
+        async def submit(jitter):
+            with wait_scope(WaitBudget(sent=1, limit=10)):
+                await defer_retry(1, jitter=jitter, fallback=asyncio.sleep)
+                async with limiter.request("chat"):
+                    pytest.fail("전송 전에 한도가 끝나야 함")
+
+        tasks = [asyncio.create_task(submit(j)) for j in (0.1, 0.4, 0.8)]
+        await asyncio.sleep(0)
+        for _ in range(2):
+            offsets = [t.ready_at - model.cooldown_until for t in limiter._pending]
+            assert offsets == pytest.approx([0.1, 0.4, 0.8])
+            model.cooldown_until += 1
+            limiter._changed.set()
+            await asyncio.sleep(0)
+        # 공용 대기는 한도 안이지만 분산 시간까지 더하면 전송이 불가능하다.
+        model.cooldown_until = min(t.deadline for t in limiter._pending) - 0.01
+        limiter._changed.set()
+        for task in tasks:
+            with pytest.raises(BedrockQueueTimeout):
+                await task
+        assert not limiter._pending and limiter._active == 0
+
+    asyncio.run(scenario())
+
+
+def test_timing_splits_overlapping_waits_and_restores_old_snapshots():
+    from app.core.usage import UsageTracker
+
+    tracker = UsageTracker()
+    timing = tracker.timing
+    timing.observed = True
+    timing.record_wait(0, 3, cooldown=8, retry=8.5)
+    timing.record_wait(3, 9, cooldown=8, retry=8.5)
+    timing.record_wait(9, 10, cooldown=7, retry=11)
+    summary = tracker.timing_summary()
+    assert summary.shared_wait_ms == 8000
+    assert summary.retry_wait_ms == 1500
+    assert summary.queue_wait_ms == 500
+    assert summary.sdk_response_ms == 0
+    saved = tracker.snapshot()
+    assert UsageTracker(saved).timing_summary() == summary
+    del saved["timing"]
+    assert UsageTracker(saved).timing_summary() is None
+
+
+def test_cancelled_slot_wait_only_counts_time_spent_waiting():
+    async def scenario():
+        limiter = BedrockLimiter()
+        timing = RequestTiming()
+
+        async def queued():
+            async with limiter.request("chat", timing=timing):
+                pytest.fail("취소한 요청이 전송됨")
+
+        async with occupy_slots(limiter, BEDROCK_CONCURRENCY):
+            task = asyncio.create_task(queued())
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert timing.queue_wait > 0
+        assert timing.shared_wait == timing.retry_wait == timing.sdk_response == 0
+        assert not limiter._pending
+
+    asyncio.run(scenario())
+
+
 def test_waiter_rechecks_cooldown_after_getting_a_slot():
     async def rejected():
         raise ClientError({"Error": {"Code": "ThrottlingException"}}, "ConverseStream")
@@ -330,8 +460,10 @@ def test_long_retry_after_distinguishes_failed_retry_from_zero_sends_in_sse(aws_
             )
             if code == "QUEUE_TIMEOUT":
                 assert summary.get("bedrock") is None
+                assert summary["bedrock_timing"]["sdk_response_ms"] == 0
             else:
                 assert summary["bedrock"]["total_requests"] == 1
+                assert summary["bedrock_timing"]["sdk_response_ms"] > 0
     converse.assert_called_once()
 
 
@@ -476,7 +608,14 @@ def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(aws_client
     summary = result["summary"]
     assert (summary["model_calls"], summary["tool_calls"]) == (2, 1)
     usage = summary["bedrock"]
-    assert json.loads(raw.split("event: result\ndata: ")[-1])["summary"]["bedrock"] == usage
+    streamed = json.loads(raw.split("event: result\ndata: ")[-1])["summary"]
+    assert streamed["bedrock"] == usage
+    timing = summary["bedrock_timing"]
+    assert streamed["bedrock_timing"] == timing
+    assert timing["shared_wait_ms"] > 0
+    assert timing["retry_wait_ms"] > 0
+    assert timing["sdk_response_ms"] > 0
+    assert sum(timing.values()) <= summary["duration_ms"] + 0.01
     assert (usage["agent_calls"], usage["browser_calls"], usage["retries"]) == (2, 1, 2)
     assert usage["total_requests"] == client.converse.call_count == 5
     assert (usage["input_tokens"], usage["output_tokens"]) == (30, 15)
