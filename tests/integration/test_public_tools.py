@@ -310,6 +310,8 @@ def test_intercity_bus_search_and_schedule_are_separate(configured, monkeypatch)
     result = asyncio.run(tool.ainvoke(call(tool.name, **trip)))
     assert configured.call_args.args[0].endswith("/GetStrtpntAlocFndSuberbsBusInfo")
     assert result.artifact == ToolOutcome.UNKNOWN
+    outside = asyncio.run(tool.ainvoke(call(tool.name, **trip, depPlandTime="21000101")))
+    assert outside.artifact == ToolOutcome.UNKNOWN and "당일" in outside.text
     for args in ({}, {"depTerminalId": "T1"}, {**trip, "terminalNm": "가상"}):
         assert asyncio.run(tool.ainvoke(call(tool.name, **args))).artifact == ToolOutcome.FAILED
     assert configured.call_count == 2

@@ -17,7 +17,7 @@
 
 [공통 커넥터](../app/integration/connectors/public_data.py)는 고정된 HTTPS 경로만 사용한다. `apis.data.go.kr`은 GET으로 JSON 또는 지정한 8개 서비스의 XML을 읽는다. `api.odcloud.kr`은 정부24와 청약홈에 GET을 사용하고 국세청 사업자 상태 조회만 공개 사업자등록번호 한 건을 POST로 보낸다. 인증키, 사업자번호, 원본 응답은 모델의 도구 결과에 포함하지 않는다. 허용한 필드와 출처만 최대 5건 전달한다. 리디렉션, DTD가 있는 XML, 512 KiB 초과 응답은 거부한다.
 
-빈 응답으로 대상이 없다고 단정하지 않는다. 예를 들어 시외버스는 터미널명으로 ID를 확인한 뒤 두 ID로 시간표를 조회한다. 터미널 검색 성공만으로 운행 여부를 알 수 없다. 에어코리아는 영문 측정소명을 받는다. 시각과 농도가 확인되지 않으면 수치를 추정하지 않는다.
+빈 응답으로 대상이 없다고 단정하지 않는다. 예를 들어 시외버스는 터미널명으로 ID를 확인한 뒤 두 ID로 [당일 시간표](https://www.data.go.kr/data/15098541/openapi.do)를 조회한다. 터미널 검색 성공만으로 운행 여부를 알 수 없다. 에어코리아는 영문 측정소명을 받는다. 시각과 농도가 확인되지 않으면 수치를 추정하지 않는다.
 
 ## 실행
 
@@ -41,7 +41,7 @@ uv run --locked python -m tools.public_catalog evaluate
 3. 각 검색에서 양수 점수를 받은 상위 3개만 사용한다. 키워드 1위, 벡터 1위, 키워드 2위, 벡터 2위 순서로 번갈아 넣는다. 같은 도구 이름이 다시 나오면 건너뛴다. 4위 이하로 채우지 않는다. Titan 검색이 실패하거나 2초를 넘기면 이미 찾은 키워드 후보만 쓴다.
 4. [Runtime](../app/runtime/runs.py)이 도구 명세를 등록하고 [공통 실행 규칙](tool-framework.md)을 적용한다. 서로 독립적인 일반 조회는 병렬로 실행할 수 있다. 모델이 호출할 때 서비스 허용 목록을 다시 확인한다.
 
-서울에서 [Titan Text Embeddings V2](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-embed-text.html)로 분류, 설명, 예시를 임베딩했다. 총 6,944 입력 토큰으로 정규화한 512차원 벡터 134개를 생성했다. 벡터는 소수점 7자리까지 저장한다. 텍스트 해시와 벡터의 이름, 차원, 길이를 로드할 때 확인한다.
+서울에서 [Titan Text Embeddings V2](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-embed-text.html)로 분류, 설명, 예시를 임베딩했다. 총 6,948 입력 토큰으로 정규화한 512차원 벡터 134개를 생성했다. 벡터는 소수점 7자리까지 저장한다. 텍스트 해시와 벡터의 이름, 차원, 길이를 로드할 때 확인한다.
 
 혼합 검색이나 재생성에는 서울 `amazon.titan-embed-text-v2:0`에 대한 `bedrock:InvokeModel` 권한이 필요하다. [개발 서버 역할](../deploy/dev.yml)에 이 모델 호출 권한을 포함한다. 아래 명령은 실제 AWS 호출 비용이 든다. 재생성은 모든 항목이 성공한 뒤 벡터 파일을 교체한다.
 
@@ -56,10 +56,10 @@ uv run --locked --env-file .env python -m tools.public_catalog rebuild
 
 | 후보를 고르는 방식 | 서비스별 질문 | 기존 질문 |
 | --- | ---: | ---: |
-| 키워드 상위 3개 | 117/134 | 33/35 |
+| 키워드 상위 3개 | 116/134 | 33/35 |
 | Titan 벡터 상위 3개 | 127/134 | 31/35 |
 | 두 목록에서 중복 제거 | 132/134 | 34/35 |
-| 중복 제거 후 질문당 평균 후보 수 | 4.69개 | 4.38개 |
+| 중복 제거 후 질문당 평균 후보 수 | 4.69개 | 4.34개 |
 
 서비스별 질문에서는 야영장과 주변 상가, 기존 질문에서는 동물미용업을 놓쳤다. 대응하는 API가 없는 질문도 후보가 나올 수 있어 모델이 도구를 쓰지 않고 답하는 경로를 유지한다. 이 실험은 합성 질문으로 후보 포함 여부를 측정했다. 실제 API 호출 성공률과 최종 답변 정확도는 측정하지 않았다.
 
@@ -79,7 +79,7 @@ uv run --locked --env-file .env python -m tools.public_catalog rebuild
 | `kr_gyeonggi_routes` | 경기도 버스 번호로 노선 목록과 노선 ID 검색 | [15080662](https://www.data.go.kr/data/15080662/openapi.do) | 1,000 | 자동승인 |
 | **`kr_express_buses`** | 고속버스 출발지와 도착지 사이 시간표와 운임 | [15098522](https://www.data.go.kr/data/15098522/openapi.do) | 10,000 | 자동승인 |
 | **`kr_express_eta`** | 운행 중인 고속버스의 현재 위치와 도착 예상 시간 | [15098516](https://www.data.go.kr/data/15098516/openapi.do) | 10,000 | 자동승인 |
-| **`kr_intercity_buses`** | 시외버스 터미널명으로 ID 검색 또는 출발·도착 터미널 ID로 시외버스 시간표와 운임 조회 | [15098541](https://www.data.go.kr/data/15098541/openapi.do) | 10,000 | 자동승인 |
+| **`kr_intercity_buses`** | 시외버스 터미널명으로 ID 검색 또는 출발·도착 터미널 ID로 당일 시외버스 시간표와 운임 조회 | [15098541](https://www.data.go.kr/data/15098541/openapi.do) | 10,000 | 자동승인 |
 | **`kr_trains`** | 국내 기차역 간 열차 시간표와 요금 | [15098552](https://www.data.go.kr/data/15098552/openapi.do) | 10,000 | 자동승인 |
 | **`kr_subway_schedule`** | 지하철역 방향별 평일·주말 시간표와 첫차 막차 | [15098554](https://www.data.go.kr/data/15098554/openapi.do) | 10,000 | 자동승인 |
 | **`kr_metro_notices`** | 서울교통공사 지하철 장애 지연 및 운행 알림 | [15144070](https://www.data.go.kr/data/15144070/openapi.do) | 10,000 | 심의승인 |

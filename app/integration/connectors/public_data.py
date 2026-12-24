@@ -6,6 +6,7 @@ import math
 import os
 import re
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from http.client import HTTPException, HTTPSConnection
 from urllib.parse import urlencode, urlsplit
 from xml.etree import ElementTree as ET
@@ -200,6 +201,10 @@ async def lookup(item: dict, args: dict) -> tuple[str, ToolOutcome]:
     failure = ("공공데이터를 확인하지 못했습니다.", ToolOutcome.FAILED)
     if source["id"] not in approved_ids():
         return failure
+    if source["id"] == "15098541" and args.get("depPlandTime"):
+        today = datetime.now(timezone(timedelta(hours=9))).strftime("%Y%m%d")
+        if args["depPlandTime"] != today:
+            return "시외버스는 한국 시간 기준 당일 배차만 제공합니다.", ToolOutcome.UNKNOWN
     key = os.environ["PUBLIC_DATA_SERVICE_KEY"].strip()
     params = dict(req["defaults"])
     for name, value in args.items():
