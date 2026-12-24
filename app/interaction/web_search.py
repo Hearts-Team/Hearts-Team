@@ -5,6 +5,7 @@ import re
 
 from langchain_core.tools import tool
 
+from app.contracts import ToolOutcome
 from app.integration.connectors import exa
 
 from .computer_use.transport import https
@@ -33,19 +34,22 @@ PRIVATE = re.compile(
 def search_tool():
     used = False
 
-    @tool(description=DESCRIPTION)
-    async def web_search(query: str) -> str:
+    @tool(description=DESCRIPTION, response_format="content_and_artifact")
+    async def web_search(query: str) -> tuple[str, ToolOutcome]:
         nonlocal used
         query = query.strip()
         if not 1 <= len(query) <= 200 or PRIVATE.search(query):
-            return "검색을 보내지 않았습니다. 짧은 공개 검색어만 허용합니다."
+            return "검색을 보내지 않았습니다. 짧은 공개 검색어만 허용합니다.", ToolOutcome.FAILED
         if used:
-            return "이번 요청의 검색 한도에 도달했습니다. 앞선 조회 결과만 사용하세요."
+            return (
+                "이번 요청의 검색 한도에 도달했습니다. 앞선 조회 결과만 사용하세요.",
+                ToolOutcome.FAILED,
+            )
         # 병렬 도구 호출도 첫 await 전에 한 번만 허용한다.
         used = True
         results = await exa.search(query)
         if results is None:
-            return "웹 검색에 실패했습니다. 확인할 수 없습니다."
+            return "웹 검색에 실패했습니다. 확인할 수 없습니다.", ToolOutcome.FAILED
         sources = [
             {
                 "title": (item.title or "")[:120],
@@ -56,6 +60,6 @@ def search_tool():
             for item in results
             if https(item.url)
         ]
-        return json.dumps({"sources": sources}, ensure_ascii=False)
+        return json.dumps({"sources": sources}, ensure_ascii=False), ToolOutcome.SUCCEEDED
 
     return web_search

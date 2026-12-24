@@ -32,6 +32,11 @@ def test_mock_trace_replay_and_result(client):
     assert [e["sequence"] for e in events] == list(range(1, len(events) + 1))
     assert {e["run_id"] for e in events} == {run_id}
     assert events[-1]["event_type"] == "task_completed"
+    assert [e["tool_outcome"] for e in events if e["event_type"] == "tool_completed"] == [
+        "succeeded",
+        "succeeded",
+    ]
+    assert all("tool_outcome" not in e for e in events if e["event_type"] != "tool_completed")
     assert result == client.get(path).json() == client.post(path + "/cancel").json()
     assert result["summary"]["model_calls"] == result["summary"]["tool_calls"] == 2
     assert result["summary"]["input_tokens"] is None

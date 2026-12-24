@@ -93,5 +93,7 @@ def test_failure_has_no_raw_body_or_key(send, status):
         send.return_value = httpx.Response(status, text="fixture-only")
     else:
         send.side_effect = httpx.ReadTimeout("fixture-only")
-    result = asyncio.run(search_tool().ainvoke({"query": "서울 날씨"}))
-    assert "실패" in result and "fixture-only" not in result
+    call = {"type": "tool_call", "name": "web_search", "args": {"query": "서울 날씨"}, "id": "s"}
+    result = asyncio.run(search_tool().ainvoke(call))
+    assert result.status == "success" and result.artifact == "failed"
+    assert "실패" in result.text and "fixture-only" not in str(result)

@@ -10,10 +10,8 @@ from typing import Any, TypeVar
 from uuid import UUID, uuid4
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
-from langgraph.prebuilt.tool_node import ToolCallRequest
-from langgraph.types import Command
 
-from app.contracts import AgentEvent, AgentEventType, Task
+from app.contracts import AgentEvent, AgentEventType, Task, ToolOutcome, ToolResult
 from app.contracts.interfaces import StepDriver
 from app.core.usage import UsageTracker, model_step
 
@@ -187,7 +185,9 @@ class RunTrace:
         self.session = StepSession(name, step["call_id"], index, started)
         return self.session
 
-    async def close_step(self, outcome: AgentEventType) -> None:
+    async def close_step(
+        self, event_type: AgentEventType, *, tool_outcome: ToolOutcome = ToolOutcome.UNKNOWN
+    ) -> None:
         session, self.session = self.session, None
         if session is None:
             return
@@ -201,15 +201,15 @@ class RunTrace:
         finally:
             if not self.suspended:
                 self.emit(
-                    outcome,
+                    event_type,
                     started=session.started,
                     call_index=session.index,
                     tool_name=session.name,
+                    tool_outcome=tool_outcome,
                 )
 
-    async def invoke_tool(
-        self, name: str, call: Awaitable[Result], *, failed: Callable[[Result], bool]
-    ) -> Result:
+    async def invoke_tool(self, name: str, call: Awaitable[Result]) -> Result:
+        """정상 반환과 업무 성공을 따로 기록한다. 본문에서 결과를 추측하지 않는다."""
         if self.on_event is None:
             return await call
 
@@ -217,30 +217,21 @@ class RunTrace:
         fields = {"call_index": self.tool_calls, "tool_name": name}
         started = monotonic()
         self.emit(AgentEventType.TOOL_STARTED, **fields)
-        outcome = AgentEventType.TOOL_FAILED
+        event_type = AgentEventType.TOOL_FAILED
+        outcome = ToolOutcome.UNKNOWN
         try:
             result = await call
-            if not failed(result):
-                outcome = AgentEventType.TOOL_COMPLETED
+            if isinstance(result, ToolMessage) and result.status == "error":
+                # ToolNode가 실행 예외를 오류 메시지로 변환한 경우다.
+                return result
+            event_type = AgentEventType.TOOL_COMPLETED
+            if isinstance(result, ToolResult):
+                outcome = result.outcome
+            elif isinstance(result, ToolMessage) and isinstance(result.artifact, ToolOutcome):
+                outcome = result.artifact
             return result
         except asyncio.CancelledError:
-            outcome = AgentEventType.TOOL_CANCELLED
+            event_type = AgentEventType.TOOL_CANCELLED
             raise
         finally:
-            self.emit(outcome, started=started, **fields)
-
-
-async def trace_tool(
-    request: ToolCallRequest,
-    execute: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
-) -> ToolMessage | Command:
-    """ToolNode가 실행하는 각 호출을 감싼다. 거절된 요청은 호출 수에 포함하지 않는다."""
-    trace: RunTrace = request.runtime.context
-    if request.tool is None:
-        return await execute(request)
-    # ToolNode는 처리한 예외를 오류 상태의 ToolMessage로 반환한다.
-    return await trace.invoke_tool(
-        request.tool.name,
-        execute(request),
-        failed=lambda result: isinstance(result, ToolMessage) and result.status == "error",
-    )
+            self.emit(event_type, started=started, tool_outcome=outcome, **fields)

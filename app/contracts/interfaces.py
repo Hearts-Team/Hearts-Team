@@ -8,7 +8,7 @@ from langchain_core.tools import BaseTool
 from pydantic import JsonValue
 
 from .action import Action
-from .result import ToolResult
+from .result import ToolOutcome, ToolResult
 
 Arguments = dict[str, JsonValue]
 
@@ -35,7 +35,9 @@ class StepDriver(Protocol):
         """방금 받은 관찰을 검증한다. 더 실행할 필요가 없으면 True."""
         ...
 
-    async def finish(self, reason: str | None) -> str: ...
+    async def finish(self, reason: str | None) -> tuple[str, ToolOutcome] | str:
+        """모델에 보낼 내용과 확인된 결과를 반환한다. 문자열만 반환하면 결과는 미확인이다."""
+        ...
 
     async def close(self) -> None: ...
 
@@ -61,6 +63,7 @@ class ToolSpec:
 
     needs_approval에는 기본값이 없다. 승인 여부를 적지 않은 도구는 등록할 수 없다.
 
+    일반 조회는 content_and_artifact 형식으로 (내용, ToolOutcome)을 반환할 수 있다.
     승인이 필요한 도구는 `action: Annotated[Action, InjectedToolArg]` 인자를 받고 ToolResult를
     반환한다. 이 인자는 모델에 보이지 않으며, 사용자가 승인한 값과 operation_id가 담긴다.
     """

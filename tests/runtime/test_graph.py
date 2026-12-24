@@ -9,7 +9,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 
-from app.contracts import AgentEvent, Scope, Task, TaskStatus
+from app.contracts import AgentEvent, Scope, Task, TaskStatus, ToolOutcome
 from app.contracts.interfaces import StepDriver, StepSpec, ToolSpec
 from app.core.config import BEDROCK_THROTTLE_DELAYS, MAX_THROTTLE_WAIT
 from app.runtime import AgentRuntime, graph
@@ -76,7 +76,7 @@ def test_mixed_tools_share_a_turn_and_match_original_ids(task):
     driver = Mock(spec=StepDriver, model_calls=0)
     driver.plan_one.return_value = "next"
     driver.verify_one.return_value = False
-    driver.finish.return_value = "30쪽까지 확인"
+    driver.finish.return_value = "30쪽까지 확인", ToolOutcome.PARTIAL
     factory = Mock(return_value=driver)
     stepper = StepSpec(create=factory, max_steps=30, timeout=10)
     request = AIMessage(
@@ -106,6 +106,12 @@ def test_mixed_tools_share_a_turn_and_match_original_ids(task):
     driver.finish.assert_awaited_once_with("step_limit")
     driver.close.assert_awaited_once()
     assert events[-1].tool_calls == 3 and events[-1].model_calls == 2
+    assert [(e.call_index, e.tool_outcome) for e in events if e.event_type == "tool_completed"] == [
+        (1, "unknown"),
+        (2, "partial"),
+        (3, "unknown"),
+    ]
+    assert "30쪽까지 확인" not in str(events)
     messages = model.ainvoke.call_args.args[0]
     assert [(m.tool_call_id, m.text) for m in messages if isinstance(m, ToolMessage)] == [
         ("a", "14시 면접"),
@@ -247,6 +253,7 @@ def test_tool_failure_is_not_reported_as_success(task):
     runtime = AgentRuntime(model, tools=[ToolSpec(tool=unavailable, needs_approval=False)])
     result = asyncio.run(runtime.run(task, on_event=events.append))
     assert [e.event_type for e in events[-3:]] == ["tool_started", "tool_failed", "task_failed"]
+    assert events[-2].tool_outcome == "unknown"
     assert events[-1].failure == result.message
     assert "내부 오류" not in str(events)
     assert result.status == TaskStatus.FAILED
@@ -337,12 +344,13 @@ def test_parallel_tool_calls_are_paired_in_completion_order(task):
     events = []
     release = asyncio.Event()
 
-    @tool
-    async def fetch(key: str) -> str:
+    @tool(response_format="content_and_artifact")
+    async def fetch(key: str) -> tuple[str, ToolOutcome]:
         """첫 번째 요청은 두 번째 요청의 종료 이벤트가 올 때까지 기다린다."""
         if key == "private-first":
             await asyncio.wait_for(release.wait(), timeout=2)
-        return key
+            return key, ToolOutcome.SUCCEEDED
+        return key, ToolOutcome.FAILED
 
     def observe(event):
         events.append(event)
@@ -363,6 +371,12 @@ def test_parallel_tool_calls_are_paired_in_completion_order(task):
         ("tool_completed", 2),
         ("tool_completed", 1),
     ]
+    assert [e.tool_outcome for e in events if e.event_type == "tool_completed"] == [
+        "failed",
+        "succeeded",
+    ]
+    history = model.ainvoke.await_args.args[0]
+    assert all(m.artifact is None for m in history if isinstance(m, ToolMessage))
     assert events[-1].tool_calls == 2
     assert "private-" not in str(events)
 
@@ -536,6 +550,7 @@ def test_cancellation_is_traced_and_propagated(task, stage):
         f"{stage}_cancelled",
         "task_cancelled",
     ]
+    assert events[-2].tool_outcome == ("unknown" if stage == "tool" else None)
 
 
 def test_unexpected_graph_error_closes_trace_and_propagates(task):

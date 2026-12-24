@@ -70,6 +70,12 @@ def test_schedule_and_browser_share_one_loop(web_client, monkeypatch):
         assert result["message"] == "웹 조회 완료"
         assert result["summary"]["tool_calls"] == 2
         assert result["summary"]["model_calls"] == 3
+        records = [json.loads(s[6:]) for s in events.splitlines() if s.startswith("data: ")]
+        assert [(e["tool_name"], e["tool_outcome"]) for e in records if "tool_outcome" in e] == [
+            ("get_schedule", "succeeded"),
+            ("browser_use", "succeeded"),
+        ]
+        assert "fixture text" not in events
         assert result["frame"] == 1 and result["jpeg"] is None
         assert "private-frame" not in events and "private-frame" not in str(model.calls)
         assert model.calls[0][0] == ["get_schedule", "browser_use"]
@@ -77,6 +83,20 @@ def test_schedule_and_browser_share_one_loop(web_client, monkeypatch):
         assert "fixture text" in model.calls[-1][-1].text
     finally:
         web_client.portal.call(server.close)
+
+
+def test_unavailable_browser_returns_a_failed_lookup(web_client, monkeypatch):
+    model = Script(
+        tool("browser_use", target="https://example.com"), AIMessage(content="조회 불가")
+    )
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    run = web_client.post("/runs", json={"message": "https://example.com 확인"}).json()
+    stream = web_client.get("/runs/" + run["run_id"] + "/events").text
+    events = [json.loads(s[6:]) for s in stream.splitlines() if s.startswith("data: ")]
+    assert [(e["event_type"], e["tool_outcome"]) for e in events if "tool_outcome" in e] == [
+        ("tool_completed", "failed")
+    ]
+    assert json.loads(model.calls[-1][-1].text)["status"] == "failed"
 
 
 def test_no_worker_for_mock_or_when_disabled(web_client, monkeypatch):
@@ -146,7 +166,8 @@ def test_unconfirmed_click_is_never_replayed(monkeypatch, resume):
             await run.cancel()
             assert run.result.status == "cancelled"
             assert sessions[0].closed and len(sessions) == 1
-            assert sum("tool_cancelled" in e for e in run.events) == 1
+            cancelled = [json.loads(e[6:]) for e in run.events if "tool_cancelled" in e]
+            assert [e["tool_outcome"] for e in cancelled] == ["unknown"]
             return
 
         await run.suspend()
@@ -182,6 +203,8 @@ def test_unconfirmed_click_is_never_replayed(monkeypatch, resume):
         assert restored.summary.model_calls == 2 and restored.summary.tool_calls == 1
         for name in ("tool_started", "tool_completed"):
             assert sum(name in event for event in restored.events) == 1
+        complete = next(json.loads(e[6:]) for e in restored.events if "tool_completed" in e)
+        assert complete["tool_outcome"] == "succeeded"
         assert not any("tool_cancelled" in event for event in restored.events)
 
     monkeypatch.setattr(asyncio, "open_unix_connection", connect)

@@ -15,11 +15,11 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 from pydantic import ValidationError
 
-from app.contracts import AgentEventType, Task
+from app.contracts import AgentEventType, Task, ToolOutcome
 from app.contracts.interfaces import StepDriver, StepSpec, StepStop, ToolSpec
 
 from .state import AgentState, StepState
-from .trace import RunTrace, trace_tool
+from .trace import RunTrace
 
 logger = logging.getLogger(__name__)
 
@@ -34,16 +34,22 @@ async def _call_tool(
     execute: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
 ) -> ToolMessage | Command:
     """인자가 틀린 조회는 실행하지 않고 모델이 고쳐 다시 요청하게 한다. 도구 안의 실패와 구분한다."""
-    if request.tool is not None:
-        try:
-            request.tool.tool_call_schema.model_validate(request.tool_call["args"])
-        except ValidationError as exc:
-            return ToolMessage(
-                argument_error(exc),
-                tool_call_id=request.tool_call["id"],
-                name=request.tool_call["name"],
-            )
-    return await trace_tool(request, execute)
+    if request.tool is None:
+        return await execute(request)
+    try:
+        request.tool.tool_call_schema.model_validate(request.tool_call["args"])
+    except ValidationError as exc:
+        return ToolMessage(
+            argument_error(exc),
+            tool_call_id=request.tool_call["id"],
+            name=request.tool_call["name"],
+        )
+    trace: RunTrace = request.runtime.context
+    result = await trace.invoke_tool(request.tool.name, execute(request))
+    if isinstance(result, ToolMessage) and isinstance(result.artifact, ToolOutcome):
+        # 분류는 이벤트에 기록했다. 체크포인트에 사용자 정의 열거형을 저장하지 않는다.
+        return result.model_copy(update={"artifact": None})
+    return result
 
 
 def _pending(state: AgentState) -> list[ToolCall]:
@@ -189,14 +195,15 @@ class ToolDispatcher:
         if isinstance(result, dict):
             return {"step": result}
 
-        await trace.close_step(AgentEventType.TOOL_COMPLETED)
-        message = ToolMessage(result, tool_call_id=call["id"], name=call["name"])
+        content, outcome = result
+        message = ToolMessage(content, tool_call_id=call["id"], name=call["name"])
+        await trace.close_step(AgentEventType.TOOL_COMPLETED, tool_outcome=outcome)
         return {"step": None, "messages": [message]}
 
     @staticmethod
     async def tick(
         driver: StepDriver, step: StepState, policy: StepSpec, *, execute: bool
-    ) -> StepState | str:
+    ) -> StepState | tuple[str, ToolOutcome]:
         """계속할 때만 체크포인트를 갱신한다. 끝나면 상위 모델에 전달할 결과를 반환한다."""
         try:
             remaining = step["deadline"] - time()
@@ -219,10 +226,21 @@ class ToolDispatcher:
                             "steps": step["steps"] + 1,
                             "model_calls": driver.model_calls,
                         }
-                return await driver.finish(None)
+                result = await driver.finish(None)
         except (StepStop, TimeoutError) as exc:
             reason = "timeout" if isinstance(exc, TimeoutError) else str(exc)
-            return await driver.finish(reason)
+            result = await driver.finish(reason)
+
+        if isinstance(result, str):
+            return result, ToolOutcome.UNKNOWN
+        if (
+            not isinstance(result, tuple)
+            or len(result) != 2
+            or not isinstance(result[0], str)
+            or not isinstance(result[1], ToolOutcome)
+        ):
+            raise TypeError("도구 종료 결과 형식이 올바르지 않습니다.")
+        return result
 
     @staticmethod
     def error(call: ToolCall, exc: Exception | None = None):

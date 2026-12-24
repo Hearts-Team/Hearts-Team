@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
-from app.contracts import Task
+from app.contracts import Task, ToolOutcome
 from app.core.usage import model_step
 
 from .actions import SITE_NAMES, NextStep, explicit_filter, requested_search
@@ -243,7 +243,7 @@ class BrowserDriver:
             and not page.get("can_return_to_tab")
         )
 
-    async def finish(self, reason: str | None) -> str:
+    async def finish(self, reason: str | None) -> tuple[str, ToolOutcome]:
         if reason == "timeout" and self.queued:
             reason = "worker_busy"
         if reason is None and self.pending_link_error:

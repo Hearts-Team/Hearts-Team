@@ -149,6 +149,8 @@ task_started → model_started → model_completed
 ```
 
 코드에서는 `result = await runtime.run(task, on_event=events.append)`로 빈 리스트에 [실행 이벤트](docs/interfaces.md#agent-실행-이벤트)를 모을 수 있습니다.
+도구 종료 이벤트의 `event_type`은 실행 상태를, `tool_outcome`은 도구가 확인한 업무 결과를 나타냅니다.
+예를 들어 전화는 정상적으로 끝났지만 상대방이 예약을 거절했다면 `tool_completed`와 `failed`가 함께 표시됩니다.
 마지막 이벤트에서 전체 소요 시간, 모델·도구 호출 횟수, 모델이 제공한 토큰 합계를 확인합니다. 오프라인 모델은 토큰 사용량을 제공하지 않습니다.
 
 ### 공용 Playground 웹 탐색

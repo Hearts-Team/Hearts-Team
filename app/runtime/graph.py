@@ -515,11 +515,17 @@ class AgentRuntime:
         trace = runtime.context
         if approval.status == ApprovalStatus.APPROVED:
             recovering, trace.recovering = trace.recovering, False
-            result = await trace.invoke_tool(
-                action.tool_name,
-                self._run_approved(self.specs[action.tool_name], action, recovering),
-                failed=lambda result: result.outcome != ToolOutcome.SUCCEEDED,
-            )
+            spec = self.specs[action.tool_name]
+            try:
+                result = await trace.invoke_tool(
+                    action.tool_name, self._run_approved(spec, action, recovering)
+                )
+            except Exception as exc:
+                # 실행 오류는 추적에 남기되 외부 반영 여부는 모른다. 자동 재실행하지 않는다.
+                logger.warning(
+                    "승인된 도구 결과 미확인 %s (%s)", action.tool_name, type(exc).__name__
+                )
+                result = self._unknown_result(action)
         else:
             reason = (
                 "승인 시간이 지났습니다."
@@ -541,19 +547,23 @@ class AgentRuntime:
 
     @staticmethod
     async def _run_approved(spec: ToolSpec, action: Action, recovering: bool) -> ToolResult:
-        unknown = ToolResult(
+        if recovering:
+            if spec.recover is None:
+                return AgentRuntime._unknown_result(action)
+            result = await spec.recover(action)
+        else:
+            result = await spec.tool.ainvoke({**action.arguments, "action": action})
+        if not isinstance(result, ToolResult) or result.operation_id != action.operation_id:
+            raise ValueError("승인한 작업의 결과를 확인할 수 없습니다.")
+        return result
+
+    @staticmethod
+    def _unknown_result(action: Action) -> ToolResult:
+        return ToolResult(
             operation_id=action.operation_id,
             outcome=ToolOutcome.UNKNOWN,
             error="실행됐는지 확인하지 못했습니다. 다시 실행하지 않습니다.",
         )
-        try:
-            if not recovering:
-                return await spec.tool.ainvoke({**action.arguments, "action": action})
-            return await spec.recover(action) if spec.recover else unknown
-        except Exception as exc:
-            # 외부에 반영된 뒤 실패했을 수 있으므로 failed로 단정하지 않는다.
-            logger.warning("승인된 도구 결과 미확인 %s (%s)", action.tool_name, type(exc).__name__)
-            return unknown
 
     def _tool_call_error(
         self, calls: list[ToolCall], model_calls: int, tool_calls: int

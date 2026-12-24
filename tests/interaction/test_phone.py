@@ -362,6 +362,37 @@ def phone_result(model):
     )
 
 
+@pytest.mark.parametrize(
+    ("reported", "expected"),
+    [
+        ("CONFIRMED", "succeeded"),
+        ("DECLINED", "failed"),
+        ("ALTERNATIVE", "partial"),
+        ("NEEDS_USER", "partial"),
+        ("UNKNOWN", "unknown"),
+    ],
+)
+def test_finished_call_and_business_outcome_are_independent(
+    client, monkeypatch, fake, reported, expected
+):
+    model, path, approval = start_phone_run(client, monkeypatch)
+    assert decide_run(client, path, approval, True).status_code == 200
+    headers, report = sample_report(wait_call(client, approval))
+    report["outcome"] = reported
+    assert client.post("/kat/result", json=report, headers=headers).status_code == 200
+    fake.state = "COMPLETED"
+    wait_run(client, path, "completed")
+    assert len(fake.dials) == 1
+    result = phone_result(model)
+    assert result["outcome"] == expected and result["data"]["outcome"] == reported
+    stream = client.get(path + "/events").text
+    events = [json.loads(s[6:]) for s in stream.splitlines() if s.startswith("data: ")]
+    assert [(e["event_type"], e["tool_outcome"]) for e in events if "tool_outcome" in e] == [
+        ("tool_completed", expected)
+    ]
+    assert report["summary"] not in stream
+
+
 def test_invalid_edits_do_not_consume_approval(client, monkeypatch, fake):
     _, path, approval = start_phone_run(client, monkeypatch)
     for edits in [
@@ -405,6 +436,7 @@ def test_rejected_phone_returns_to_model_without_dial(client, monkeypatch, fake)
     assert decide_run(client, path, approval, False).status_code == 200
     assert wait_run(client, path, "completed")["message"] == "최종 답변"
     assert phone_result(model)["data"] == {"approval": "rejected"}
+    assert "tool_outcome" not in client.get(path + "/events").text.split("event: result")[0]
     assert not fake.events
 
 
