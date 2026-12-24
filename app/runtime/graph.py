@@ -138,6 +138,7 @@ class AgentRuntime:
         model: BaseChatModel,
         *,
         tools: Sequence[ToolSpec] = (),
+        answer_rules: Callable[[], str | None] | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
         max_model_calls: int = MAX_MODEL_CALLS,
         max_tool_calls: int = MAX_TOOL_CALLS,
@@ -149,6 +150,7 @@ class AgentRuntime:
         self.max_model_calls = max_model_calls
         self.max_tool_calls = max_tool_calls
         self.throttle_delays = throttle_delays
+        self.answer_rules = answer_rules
 
         self.specs = {spec.tool.name: spec for spec in tools}
         if len(self.specs) != len(tools):
@@ -352,6 +354,12 @@ class AgentRuntime:
         messages: Sequence[BaseMessage],
         emit: Callable[[str], None] | None = None,
     ) -> AIMessage:
+        # 이번 추론에만 적용한다. 체크포인트나 재시도에 지침을 누적하지 않는다.
+        if self.answer_rules and (rules := self.answer_rules()):
+            request = messages[1]
+            content = f"{request.text}\n\n답변 지침\n{rules}"
+            messages = [messages[0], request.model_copy(update={"content": content}), *messages[2:]]
+
         # 판단 또는 최종 답변 한 단계만 재시도한다. 도구나 이미 시작한 스트림은 반복하지 않는다.
         chunks = []
         for attempt in range(len(self.throttle_delays) + 1):
