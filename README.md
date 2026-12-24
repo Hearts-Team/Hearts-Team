@@ -153,6 +153,8 @@ task_started → model_started → model_completed
 
 ### 공용 Playground 웹 탐색
 
+API 서버의 `.env`에 `EXA_API_KEY`를 설정하고 API를 다시 시작하면 Bedrock에서 `web_search`를 사용할 수 있습니다. “용인 미용실 추천해줘”처럼 물으면 공개 검색어를 Exa Lite에 보내고 최대 5건의 발췌와 출처를 모델에 전달합니다. 키를 비워 두면 기존 브라우저 설정을 따릅니다.
+
 Bedrock 모드에서 `browser_use`가 실행 설정에 보이면 “https://playwright.dev/python/ 에서 Get started 링크를 열고 설치 방법을 알려줘”처럼 요청합니다. 일반 질문과 가상 일정 조회에는 브라우저가 필요 없습니다. Mock은 기존 일정 도구만 사용합니다.
 
 공용 Agent는 기본적으로 Ergo 1.0으로 도구를 선택하고 답변합니다. 웹 탐색 도중 다음 행동을 판단할 때만 Nova Lite를 호출합니다. 사이트를 지정한 검색 요청에서는 지원하는 공개 검색 양식에 한해 검색어 입력, 정렬, 재고 필터와 검색 버튼을 사용할 수 있습니다. [지원 조건과 검증 방법](docs/development.md#공용-브라우저-배포)을 참고하세요.
