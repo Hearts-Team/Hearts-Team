@@ -131,7 +131,8 @@ async def get_status(run: CurrentRun, after: int | None = None) -> RunView:
         400: {"description": "Last-Event-ID가 실행 이벤트 범위를 벗어났습니다."},
         200: {
             "description": (
-                "실행 이벤트와 최종 result를 전송합니다. 승인이 필요하면 approval을, "
+                "실행 이벤트와 최종 result를 전송합니다. 공개 검색 시 search를, "
+                "승인이 필요하면 approval을, "
                 "voice 요청 시 sentence, audio, audio_end, audio_error를 추가로 전송합니다."
             ),
             "content": {"text/event-stream": {"schema": {"type": "string"}}},
