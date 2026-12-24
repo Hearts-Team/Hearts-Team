@@ -36,8 +36,8 @@ uv run --locked pytest -q
 
 의존성을 추가할 때는 `uv add`를 사용하고 `pyproject.toml`과 `uv.lock`을 함께 반영합니다.
 
-`dev`와 `main`에는 직접 푸시하지 않고 PR을 엽니다. 비공개 저장소에서 GitHub Free 조직은
-이 규칙을 강제할 수 없으므로 병합 전에 `check`, `Gitleaks`, `Docker`가 모두 통과했는지 확인합니다.
+`dev`와 `main`에는 직접 푸시할 수 없습니다. PR에서 `check`, `Gitleaks`, `Docker`가 모두 통과해야
+머지할 수 있고, `dev`로 가는 PR은 최신 `dev`도 합쳐져 있어야 합니다.
 `Docker`는 이미지를 빌드하고 `/health` 응답과 PostgreSQL의 `SELECT 1`을 따로 확인합니다.
 API에서 DB로 연결하는 검사는 아닙니다.
 `Gitleaks`는 PR의 각 커밋을 검사하므로 마지막 커밋에서만 키를 삭제해도 검사는 실패합니다.
