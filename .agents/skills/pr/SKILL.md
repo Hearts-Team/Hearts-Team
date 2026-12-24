@@ -1,6 +1,6 @@
 ---
 name: pr
-description: "Use when writing a PR body."
+description: "Use when opening a PR or writing its body."
 metadata:
   credits:
     skill: show-me
@@ -15,6 +15,10 @@ Use this template for writing the PR body:
 ## Summary
 
 <diagram, diff-sketch, or tree>
+
+## For Teammates
+
+- @<login> <what to decide or change>
 
 ## Evidence
 
@@ -154,6 +158,14 @@ function expandSkill(command: string): string {
 Place each visual next to the short text it supports. Keep only the calls, files, props, states, and boundaries needed to answer the user's current question or the options to resolve the current discussion point.
 
 You may use one of these, you may use several, it is unlikely you will use all of them. Use your judgement and don't overwhelm the user.
+
+### For Teammates
+
+Name a teammate only when they have something to decide or change. Otherwise omit the section. Slack sends them only the line with their name, so make that line stand alone.
+
+interaction @heldeneye · integration @YoonJinhoon · memory @benjohnbill · proactivity @jonggeonyu · runtime @kimhyungwang
+
+If the door is one-way, wait for their reply before merging. Otherwise merge without waiting.
 
 ### Evidence
 
