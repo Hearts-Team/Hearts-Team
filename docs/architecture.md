@@ -8,7 +8,7 @@ FastAPI 앱 한 개에서 다섯 모듈을 연결합니다. 진입점은 [app/ma
 직접 API 호출의 실행 기록을 분리하고 각 범위 안에서 사용자별로 Scope를 발급합니다.
 [웹 UI](../app/web/) → [실행 API](../app/runtime/router.py) → [실행 관리](../app/runtime/runs.py) → [Agent Loop](../app/runtime/graph.py) 순으로 연결합니다.
 [일정 조회 데모](../app/runtime/demo.py)의 모델과 가상 일정 도구를 CLI와 Playground에서 공유합니다.
-데모는 기본적으로 오프라인에서 실행하며 `--bedrock`을 지정하면 실제 모델과 가상 일정 도구를 연결합니다.
+데모는 기본적으로 오프라인에서 실행하며 `--openai` 또는 `--bedrock`을 지정하면 실제 모델과 가상 일정 도구를 연결합니다.
 아래 표는 팀에서 구현할 기능의 위치를 나타냅니다.
 
 | 담당 | 모듈 | 구현 범위 |
@@ -35,6 +35,6 @@ interaction에서 사용자가 변경안을 승인하면 runtime은 integration�
 integration은 캘린더를 다시 조회해 실제 면접 시간이 사용자가 승인한 시간과 일치하는지 확인합니다.
 
 [Runtime](../app/runtime/steps.py)은 [ToolSpec](interfaces.md#도구-추가)에 따라 일반 조회와 단계형 조회를 실행합니다. 승인 도구는 별도 승인 경로를 거칩니다.
-공용 Bedrock 실행에서 웹 탐색이 활성화되면 [browser_use](../app/interaction/computer_use/agent.py)를 단계형 조회로 등록합니다. Runtime이 다음 단계와 종료·복구를 결정하고, [BrowserDriver](../app/interaction/computer_use/driver.py)가 호출별 세션, 행동 계획, 워커 명령과 화면 검증을 담당합니다.
+공용 OpenAI 또는 Bedrock 실행에서 웹 탐색이 활성화되면 [browser_use](../app/interaction/computer_use/agent.py)를 단계형 조회로 등록합니다. Runtime이 다음 단계와 종료·복구를 결정하고, [BrowserDriver](../app/interaction/computer_use/driver.py)가 호출별 세션, 행동 계획, 워커 명령과 화면 검증을 담당합니다.
 
 공용 워커는 네트워크가 없는 별도 컨테이너에서 새 Chromium 세션을 열고 Unix 소켓을 통해 API의 공개 HTTPS 프록시에 연결합니다. 개인 테스트 서버의 인증 키, 계정 프로필, 별도 API Gateway는 사용하지 않습니다.

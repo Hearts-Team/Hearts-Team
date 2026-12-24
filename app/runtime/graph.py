@@ -63,13 +63,32 @@ logger = logging.getLogger(__name__)
 BUSY_MESSAGE = "모델 요청이 많아 답변을 마치지 못했어요. 잠시 후 다시 시도해 주세요."
 
 
+def _stop_reason(message: AIMessage) -> str | None:
+    """불완전한 응답의 도구를 실행하지 않도록 Responses 종료 상태도 검사한다."""
+    metadata = message.response_metadata
+    if metadata.get("status") == "incomplete":
+        if (metadata.get("incomplete_details") or {}).get("reason") == "max_output_tokens":
+            return "max_tokens"
+        return "interrupted"
+    if (
+        metadata.get("status") in {"cancelled", "failed"}
+        or metadata.get("normalized_finish_reason") == "refusal"
+    ):
+        return "interrupted"
+    return metadata.get("stopReason")
+
+
 def model_failure(exc: Exception, default: str) -> str:
     match failure_code(exc):
         case "QUEUE_TIMEOUT":
             return "모델에 요청을 보낼 차례를 기다리다 대기 한도에 도달했어요. 잠시 후 다시 시도해 주세요."
         case "RETRY_EXHAUSTED":
             return "모델 요청 제한으로 더 이상 재시도할 수 없어요. 잠시 후 다시 시도해 주세요."
-        case "BEDROCK_THROTTLED":
+        case "OPENAI_ACCESS":
+            return "서버의 OpenAI API 키와 모델 사용 권한을 확인해 주세요."
+        case "OPENAI_QUOTA":
+            return "OpenAI 사용 한도에 도달했습니다. 서버 담당자에게 문의하세요."
+        case "BEDROCK_THROTTLED" | "OPENAI_THROTTLED":
             return BUSY_MESSAGE
         case _:
             return default
@@ -303,7 +322,7 @@ class AgentRuntime:
                             )
                         )
                         answer = reply.text
-                        if reply.response_metadata.get("stopReason") == "max_tokens":
+                        if _stop_reason(reply) == "max_tokens":
                             logger.warning("음성 답변 길이 한도 도달 (max_tokens)")
                             answer = answer_stream.discard_incomplete(answer)
                             if answer:
@@ -378,7 +397,7 @@ class AgentRuntime:
             ):
                 if not isinstance(chunk, AIMessageChunk) or chunk.tool_call_chunks:
                     raise ValueError("잘못된 답변 스트림")
-                reason = chunk.response_metadata.get("stopReason")
+                reason = _stop_reason(chunk)
                 if reason not in (None, "end_turn", "stop_sequence", "max_tokens"):
                     raise ValueError("답변 중단")
                 chunks.append(chunk)
@@ -387,7 +406,7 @@ class AgentRuntime:
             if not chunks:
                 raise ValueError("빈 답변 스트림")
             reply = chunks[0] + chunks[1:]
-            if not reply.text.strip() and reply.response_metadata.get("stopReason") != "max_tokens":
+            if not reply.text.strip() and _stop_reason(reply) != "max_tokens":
                 raise ValueError("빈 답변")
             return reply
 
@@ -418,8 +437,8 @@ class AgentRuntime:
         if not isinstance(reply, AIMessage) or reply.invalid_tool_calls:
             return {"failure": "모델의 도구 호출 형식이 올바르지 않습니다."}
 
-        # Converse는 출력이 잘리거나 차단된 경우에도 본문을 반환할 수 있다.
-        stop_reason = reply.response_metadata.get("stopReason")
+        # 출력이 잘리거나 차단된 경우에도 본문이 있을 수 있다.
+        stop_reason = _stop_reason(reply)
         if stop_reason is not None:
             expected = {"tool_use"} if reply.tool_calls else {"end_turn", "stop_sequence"}
             if stop_reason not in expected:

@@ -43,9 +43,17 @@ docker compose up --build api
 ## Hearts Agent Playground
 
 저장소 루트에서 개발 서버를 한 프로세스로 시작하고 [Playground](http://127.0.0.1:8010/) 또는 [API 문서](http://127.0.0.1:8010/docs)를 엽니다.
-기본 선택은 **Bedrock**입니다. 페이지를 여는 것만으로는 모델을 호출하지 않습니다.
-Bedrock에서 메시지를 보내거나 예시 질문을 클릭하면 AWS 추론 요금이 발생합니다.
-[Bedrock 설정](#bedrock으로-가상-일정-조회)을 마친 뒤 Python 3.12 이상과 uv로 실행하세요.
+서버의 `.env`에서 `HEARTS_MAIN_MODEL` 한 줄로 Playground와 실행 API의 기본 대화 모델을 고릅니다. 설정을 생략하면 `openai`를 사용합니다.
+
+| HEARTS_MAIN_MODEL | 대화 모델 | 서버에 필요한 인증 |
+| --- | --- | --- |
+| `openai` | OpenAI GPT-6.1 Terra | `OPENAI_API_KEY` |
+| `ergo` | Amazon Bedrock Ergo 1.0 | `BEDROCK_PROJECT_ID` 및 AWS 인증 |
+| `nova` | Amazon Bedrock Nova 2 Lite | `BEDROCK_PROJECT_ID` 및 AWS 인증 |
+
+예를 들어 `HEARTS_MAIN_MODEL=nova`로 저장한 후 API 서버를 다시 시작합니다. Docker에서는 API 컨테이너를 재생성하세요.
+메시지를 보내면 질문과 도구 결과가 선택한 제공자에게 전송되며 추론 요금이 발생합니다. [외부 전송 범위](docs/privacy.md#외부로-보내는-정보)를 확인하세요.
+브라우저 행동 판단에는 별도의 [Bedrock 설정](#bedrock으로-가상-일정-조회)을 사용합니다. Python 3.12 이상과 uv로 실행하세요.
 
 ```bash
 uv run --locked --env-file .env uvicorn app.playground:app --host 127.0.0.1 --port 8010 --no-proxy-headers
@@ -53,17 +61,17 @@ uv run --locked --env-file .env uvicorn app.playground:app --host 127.0.0.1 --po
 
 1. **월요일과 화요일 일정을 보여줘**를 선택하면 오른쪽에서 모델과 도구 호출을 확인할 수 있습니다. 좁은 화면에서는 새 대화 옆 파형 아이콘으로 추적을 엽니다.
 2. **가상 일정 도구 입출력**에서 조회 내용을, **JSON**에서 단계별 원본 이벤트를 확인합니다. **실행 설정**에서 시스템 프롬프트와 도구, 호출 한도를 확인합니다.
-3. AWS 인증이나 과금 없이 테스트하려면 왼쪽 상단에서 **Mock**을 선택합니다. 이 경우 서버 실행 명령에서 `--env-file .env`를 생략할 수 있습니다.
+3. 모델 키나 과금 없이 테스트하려면 왼쪽 상단에서 **Mock**을 선택합니다. 이 경우 서버 실행 명령에서 `--env-file .env`를 생략할 수 있습니다.
 
-각 질문은 독립 실행입니다. `.env`에 `HEARTS_MEMORY=1`을 넣으면 Bedrock은 [들은 말을 기억해](docs/interfaces.md#대화에서-들은-말-기억하기) 다음 질문에도 씁니다. **새 대화**는 화면만 비웁니다. 실행 중에는 전송 버튼이 중지 버튼으로 바뀝니다.
-Mock과 Bedrock 모두 가상 일정을 사용합니다. 위 로컬 실행 명령은 인증이 없으므로 외부에 공개하지 마세요.
+각 질문은 독립 실행입니다. `.env`에 `HEARTS_MEMORY=1`을 넣으면 OpenAI와 Bedrock 모드에서 [들은 말을 기억해](docs/interfaces.md#대화에서-들은-말-기억하기) 다음 질문에도 씁니다. **새 대화**는 화면만 비웁니다. 실행 중에는 전송 버튼이 중지 버튼으로 바뀝니다.
+세 모드 모두 가상 일정을 사용합니다. 위 로컬 실행 명령은 인증이 없으므로 외부에 공개하지 마세요.
 
 ### 공용 개발 서버
 
 기본 배포는 Playground를 끈 상태입니다. 팀 테스트용 EC2에서만 [공용 모드 설정](docs/development.md#공용-playground)을 적용합니다.
 팀원은 브라우저에서 `https://<서버의 공인 IPv4>`에 접속해 기존 개인 API 키로 로그인합니다.
 로그인은 최대 8시간 유지되며 서버를 재시작하면 다시 로그인해야 합니다. 사용 후 우측 상단 **로그아웃**을 누르세요.
-AWS CLI와 개인 AWS 프로필은 필요하지 않습니다. 각자 시작한 실행만 조회하거나 중지할 수 있습니다.
+공용 서버 사용자는 별도의 OpenAI 키나 AWS 인증이 필요하지 않습니다. 각자 시작한 실행만 조회하거나 중지할 수 있습니다.
 
 Python에서 직접 호출하려면 저장소 루트의 `.env`에 `HEARTS_API_KEY`를 넣고
 `uv run --locked python -m examples.hearts_api`로 인증을 확인합니다.
@@ -90,11 +98,19 @@ uv run --locked python -m app.runtime.demo "화요일에 뭐 있어?"
 화요일 오전 10시 팀 회의
 ```
 
+### OpenAI로 가상 일정 조회
+
+개인 개발용 OpenAI 키를 로컬 `.env`에 설정하고 가상 일정으로 Responses API의 도구 호출과 답변을 확인합니다. 실제 추론 요금이 발생합니다.
+
+```bash
+uv run --locked --env-file .env python -m app.runtime.demo --openai "화요일 일정 알려 줘"
+```
+
 ### Bedrock으로 가상 일정 조회
 
 `--bedrock`을 붙이면 실제 모델이 월요일과 화요일 중 어떤 일정을 조회할지 결정합니다.
 질문과 도구 결과가 AWS로 전송되고 추론 요금이 발생하므로 가상 데이터만 사용하세요.
-기본 모델은 [Amazon Ergo 1.0](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html)입니다.
+`--bedrock`은 `HEARTS_MAIN_MODEL`의 `ergo` 또는 `nova` 선택을 따릅니다. `openai`가 기본일 때 명시적으로 Bedrock을 선택하면 `BEDROCK_MODEL_ID`(기본 [Ergo 1.0](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html))를 사용합니다.
 글로벌 추론 프로필은 서울 리전에서 요청해도 다른 국가에서 처리될 수 있습니다.
 
 **처음 설정할 때** 각자 [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sign-in.html) 2.32.0 이상으로 팀 계정에 로그인합니다.
@@ -123,8 +139,8 @@ uv run --locked --env-file .env python -m app.runtime.demo --bedrock \
   "월요일과 화요일 일정을 각각 조회하고, 시작 시각이 더 이른 약속을 알려 줘."
 ```
 
-- [공통 설정](app/core/config.py)에 서울 리전, Ergo 모델, 출력 토큰 및 호출 횟수 한도, 타임아웃과 재시도 설정을 둡니다. 리전과 모델은 `AWS_REGION`, `BEDROCK_MODEL_ID`로 변경할 수 있습니다.
-- [모델 생성](app/core/llm.py) 시 프로젝트 ID가 없거나 `default`이면 AWS 호출 전에 중단합니다. 모든 모델 요청에 같은 `projectIdentifier`를 전달합니다.
+- [공통 설정](app/core/config.py)에서 모델 ID와 호출 한도, 타임아웃, 재시도를 관리합니다. AWS 리전은 `AWS_REGION`으로 변경할 수 있습니다.
+- [모델 생성](app/core/llm.py) 시 프로젝트 ID가 없거나 `default`이면 AWS 호출 전에 중단합니다. Bedrock 모델 요청에 같은 `projectIdentifier`를 전달합니다.
 - AWS SDK의 기본 인증을 사용합니다. [Bedrock 프로젝트](https://docs.aws.amazon.com/bedrock/latest/userguide/projects.html)와 선택한 추론 프로필 및 모델에 대한 `bedrock:InvokeModel` 권한이 필요합니다.
 - 모델 호출당 기본 출력 한도는 1,024토큰입니다. 서버의 [음성 모드](docs/interfaces.md#음성-출력)에서 최종 답변을 생성할 때만 4,096토큰입니다. 마지막 줄에 도구 조회 전후의 모델 호출을 합산해 입력·출력·전체 토큰 수를 표시합니다. 사용량을 받지 못하면 `확인 불가`로 표시합니다. 호출이 실패하면 다른 모델로 전환하지 않고 종료 코드 1을 반환합니다.
 
@@ -166,7 +182,7 @@ task_started → model_started → model_completed
 
 ### 공용 Playground 웹 탐색
 
-API 서버의 `.env`에서 `WEB_SEARCH_PROVIDER`로 Bedrock의 `web_search` 제공자를 선택합니다. 변경한 뒤 API를 다시 시작합니다. 공용 서버는 `/opt/hearts/.env`를 사용하며 로컬 키는 배포하지 않습니다.
+API 서버의 `.env`에서 `WEB_SEARCH_PROVIDER`로 대화 모델의 `web_search` 제공자를 선택합니다. 변경한 뒤 API를 다시 시작합니다. 공용 서버는 `/opt/hearts/.env`를 사용하며 로컬 키는 배포하지 않습니다.
 
 | WEB_SEARCH_PROVIDER | 서버에서 사용하는 키 | 검색 방식 |
 | --- | --- | --- |
@@ -176,8 +192,8 @@ API 서버의 `.env`에서 `WEB_SEARCH_PROVIDER`로 Bedrock의 `web_search` 제�
 
 명시한 제공자의 키가 없거나 설정값이 잘못되면 `web_search`를 등록하지 않습니다. Tavily 요청이 시간 초과, HTTP 오류, 응답 형식 오류로 실패하고 Exa 키가 있으면 같은 공개 검색어로 Exa에 한 번 요청합니다. 정상 응답이 0건이거나 사용자가 취소한 경우에는 재시도하지 않습니다. “용인 미용실 추천해줘”처럼 물으면 최대 8건의 발췌(결과당 최대 1,200자)와 출처를 모델에 전달합니다. 최종 답변은 기존 에이전트가 작성합니다.
 
-Bedrock 모드에서 `browser_use`가 실행 설정에 보이면 “https://playwright.dev/python/ 에서 Get started 링크를 열고 설치 방법을 알려줘”처럼 요청합니다. 일반 질문과 가상 일정 조회에는 브라우저가 필요 없습니다. Mock은 기존 일정 도구만 사용합니다.
+OpenAI 또는 Bedrock 모드에서 `browser_use`가 실행 설정에 보이면 “https://playwright.dev/python/ 에서 Get started 링크를 열고 설치 방법을 알려줘”처럼 요청합니다. 일반 질문과 가상 일정 조회에는 브라우저가 필요 없습니다. Mock은 기존 일정 도구만 사용합니다.
 
-기본 설정에서 공용 Agent는 Ergo 1.0으로 도구를 선택하고 답변합니다. 웹 탐색 중 다음 행동을 판단할 때는 Nova 2 Lite를 호출합니다. 사이트를 지정한 검색 요청에서는 지원하는 공개 검색 양식에 한해 검색어 입력, 정렬, 재고 필터와 검색 버튼을 사용할 수 있습니다. [지원 조건과 검증 방법](docs/development.md#공용-브라우저-배포)을 참고하세요.
+선택한 대화 모델이 도구를 고르고 답변합니다. 웹 탐색 중 다음 행동 판단은 `BEDROCK_BROWSER_MODEL_ID`(기본 Nova 2 Lite)를 따릅니다. 사이트를 지정한 검색 요청에서는 지원하는 공개 검색 양식에 한해 검색어 입력, 정렬, 재고 필터와 검색 버튼을 사용할 수 있습니다. [지원 조건과 검증 방법](docs/development.md#공용-브라우저-배포)을 참고하세요.
 
 공개 HTTPS 자료 조회만 지원합니다. 페이지 본문과 URL은 모델에 전달되고 검색어는 외부 검색 서비스에 전송될 수 있습니다. 개인정보나 인증 링크는 입력하지 마세요. [한도와 배포 조건](docs/development.md#공용-브라우저-배포)을 확인하세요.
