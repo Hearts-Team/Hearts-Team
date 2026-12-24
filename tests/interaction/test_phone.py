@@ -472,7 +472,8 @@ def test_full_capacity_preserves_valid_decisions_and_defers_expiry(
         response = client.post("/runs", json=body)
         assert response.status_code == 202
         busy.append(response.json()["run_id"])
-    assert client.post("/runs", json=body).status_code == 429
+    rejected = client.post("/runs", json=body)
+    assert rejected.status_code == 429 and rejected.headers["X-Error-Code"] == "AGENT_BUSY"
     for approve in (True, False):
         assert decide_run(client, path, approval, approve).status_code == 429
     assert client.get(path).json()["approval"] == approval

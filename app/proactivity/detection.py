@@ -25,7 +25,7 @@ from pydantic import (
 )
 
 from app.contracts import Event
-from app.core.bedrock_limiter import BedrockQueueTimeout, is_throttled
+from app.core.bedrock_limiter import BedrockQueueTimeout, defer_retry, is_throttled, wait_scope
 from app.core.usage import UsageTracker, active_usage, model_step
 
 logger = logging.getLogger(__name__)
@@ -385,7 +385,10 @@ async def _send(asker: Runnable, messages, delays: Iterator[float], sleep: Sleep
             delay = next(delays, None) if waitable else None
             if delay is None:
                 raise
-            await sleep(delay)
+            if sleep is asyncio.sleep:
+                await defer_retry(delay, fallback=sleep)
+            else:
+                await sleep(delay)
 
 
 async def _blame(asker: Runnable, error: Exception, sleep: Sleep) -> UnknownReason:
@@ -423,7 +426,7 @@ async def ask[Answer: BaseModel](
     delays = iter(RETRY_DELAYS)
     format_retries = FORMAT_RETRIES
     # 처음 보낸 것과 다시 보낸 것을 모두 판단 한 번으로 센다.
-    with model_step():
+    with model_step(), wait_scope():
         while True:
             try:
                 reply = await _send(asker, messages, delays, sleep)

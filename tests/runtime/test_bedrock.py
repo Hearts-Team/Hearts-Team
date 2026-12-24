@@ -17,11 +17,17 @@ from botocore.exceptions import ClientError
 from botocore.session import Session
 from fastapi.testclient import TestClient
 
-from app.core.bedrock_limiter import BedrockLimiter, BedrockQueueTimeout, shared_limiter
+from app.core import throttling
+from app.core.bedrock_limiter import (
+    BedrockLimiter,
+    BedrockQueueTimeout,
+    WaitBudget,
+    shared_limiter,
+    wait_scope,
+)
 from app.core.config import BEDROCK_CONCURRENCY
 from app.core.llm import create_bedrock_model
 from app.playground import app
-from app.runtime import graph
 from app.runtime.demo import main
 
 
@@ -198,6 +204,136 @@ def test_waiter_rechecks_cooldown_after_getting_a_slot():
                     await waiter
 
     asyncio.run(scenario())
+
+
+def test_first_sends_pass_retries_but_a_ready_retry_gets_every_fifth_turn():
+    async def scenario():
+        limiter = BedrockLimiter(interval=0, timeout=1)
+        order = []
+
+        async def submit(name, retry=False):
+            with wait_scope(WaitBudget(sent=int(retry))):
+                async with limiter.request("chat"):
+                    order.append(name)
+
+        async with occupy_slots(limiter, BEDROCK_CONCURRENCY):
+            tasks = [asyncio.create_task(submit("retry", retry=True))]
+            tasks += [asyncio.create_task(submit(i)) for i in range(7)]
+            await asyncio.sleep(0)
+            tasks[1].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await tasks[1]
+            assert not order
+        await asyncio.gather(tasks[0], *tasks[2:])
+        assert order == [1, 2, 3, 4, "retry", 5, 6]
+        assert not limiter._pending
+
+    asyncio.run(scenario())
+
+
+def test_five_callers_all_send_before_the_first_retry(monkeypatch):
+    monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_THROTTLE_DELAYS", (0.03,))
+    monkeypatch.setattr(throttling.random, "random", lambda: 0)
+    order = []
+
+    async def scenario():
+        limiter = BedrockLimiter(interval=0.01, timeout=2)
+
+        async def send(user):
+            order.append(user)
+            if len(order) == 1:
+                raise ClientError({"ResponseMetadata": {"HTTPStatusCode": 429}}, "Converse")
+            return user
+
+        async def call(user):
+            async with limiter.request("chat") as start:
+                return await start(send(user))
+
+        return await asyncio.gather(
+            *(
+                throttling.retry_throttled(lambda user=user: call(user), (0.01,))
+                for user in range(5)
+            )
+        )
+
+    assert asyncio.run(scenario()) == [0, 1, 2, 3, 4]
+    assert order == [0, 1, 2, 3, 4, 0]
+
+
+def test_idle_resets_backoff_but_not_an_unexpired_retry_after():
+    async def rejected():
+        raise ClientError({"Error": {"Code": "ThrottlingException"}}, "Converse")
+
+    async def scenario():
+        limiter = BedrockLimiter(interval=0)
+        model = limiter._models["chat"]
+        loop = asyncio.get_running_loop()
+        model.failures = 4
+        model.last_finish = loop.time() - 61
+        model.cooldown_until = loop.time() + 60
+        with pytest.raises(BedrockQueueTimeout):
+            async with limiter.request("chat"):
+                pytest.fail("Retry-After가 남아 있음")
+        model.cooldown_until = loop.time() - 1
+        with pytest.raises(ClientError):
+            async with limiter.request("chat") as wait:
+                await wait(rejected())
+        assert model.failures == 1
+        assert model.cooldown_until - model.last_finish == pytest.approx(1)
+
+    asyncio.run(scenario())
+
+
+def test_retry_uses_remaining_budget_and_does_not_sleep_outside_the_queue(monkeypatch):
+    monkeypatch.setattr(throttling.random, "random", lambda: 0)
+    wait = AsyncMock()
+    monkeypatch.setattr(throttling, "sleep", wait)
+
+    async def scenario():
+        limiter = BedrockLimiter(interval=0, timeout=2)
+        budget = WaitBudget(waited=1.5)
+        send = AsyncMock(
+            side_effect=ClientError({"ResponseMetadata": {"HTTPStatusCode": 429}}, "Converse")
+        )
+
+        async def call():
+            async with limiter.request("chat") as start:
+                return await start(send())
+
+        # 개별 재시도는 0.01초 뒤 가능해도 공용 대기 1초가 남은 시간보다 길다.
+        with pytest.raises(throttling.BedrockRetryExhausted):
+            await throttling.retry_throttled(call, (0.01,), budget=budget)
+        assert budget.sent == 1
+        send.assert_awaited_once()
+        wait.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_long_retry_after_distinguishes_failed_retry_from_zero_sends_in_sse(aws_client):
+    converse = aws_client.return_value.converse
+    converse.side_effect = ClientError(
+        {"ResponseMetadata": {"HTTPStatusCode": 429, "HTTPHeaders": {"Retry-After": "120"}}},
+        "Converse",
+    )
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1)) as web:
+        for code in ("RETRY_EXHAUSTED", "QUEUE_TIMEOUT"):
+            run = web.post("/runs", json={"message": "테스트"}).json()
+            path = "/runs/" + run["run_id"]
+            raw = web.get(path + "/events").text
+            result = web.get(path).json()
+            summary = result["summary"]
+            assert result["status"] == "failed"
+            assert summary["failure_code"] == code
+            assert (
+                json.loads(raw.split("event: result\ndata: ")[-1])["summary"]["failure_code"]
+                == code
+            )
+            if code == "QUEUE_TIMEOUT":
+                assert summary.get("bedrock") is None
+            else:
+                assert summary["bedrock"]["total_requests"] == 1
+    converse.assert_called_once()
 
 
 def test_bedrock_region_and_model_overrides(aws_client, monkeypatch):
@@ -522,7 +658,7 @@ def test_voice_uses_v4_only_for_streamed_final_sentences(
     decisions = iter([first, response({"text": "READY"}, "end_turn")])
     requests = []
     wait = AsyncMock()
-    monkeypatch.setattr(graph, "sleep", wait)
+    monkeypatch.setattr(throttling, "sleep", wait)
     rejected = set()
 
     def intercept(model, params, **kwargs):
@@ -584,7 +720,7 @@ def test_voice_uses_v4_only_for_streamed_final_sentences(
     assert (usage["input_tokens"], usage["output_tokens"]) == (32, 14)
     assert result["summary"]["tool_calls"] == 1
     assert len(result["lookups"]) == 1
-    assert wait.await_count == (2 if busy else 0)
+    wait.assert_not_awaited()
     assert rejected == ({"Converse", "ConverseStream"} if busy else set())
     assert "model_failed" not in raw
     assert "내부 조회 문구" not in raw and "READY" not in raw

@@ -15,7 +15,7 @@ from langchain_core.tools import tool
 
 from app.contracts import Task, TaskResult, TaskStatus
 from app.contracts.interfaces import StepSpec, ToolSpec
-from app.core.bedrock_limiter import BedrockQueueTimeout, is_throttled
+from app.core.bedrock_limiter import BedrockQueueTimeout, defer_retry, is_throttled, wait_scope
 from app.core.config import BROWSER_TIMEOUT, MAX_BROWSER_MODEL_CALLS, MAX_BROWSER_STEPS
 from app.runtime.graph import AgentRuntime
 from app.runtime.steps import run_step_tool
@@ -101,16 +101,17 @@ class PreviewModel:
         bound = self.model.bind_tools(tools, **options)
 
         async def invoke(messages):
-            for attempt in range(6):
-                try:
-                    return await bound.ainvoke(messages)
-                except ClientError as exc:
-                    if not _retryable(exc) or attempt == 5:
-                        raise
-                    delay = min(24, 2 ** (attempt + 1)) + random.random()
-                    logger.info("Bedrock busy, retry %d", attempt + 1)
-                    self.report("모델이 혼잡해 잠시 기다리고 있어요", None, None)
-                    await asyncio.sleep(delay)
+            with wait_scope():
+                for attempt in range(6):
+                    try:
+                        return await bound.ainvoke(messages)
+                    except ClientError as exc:
+                        if not _retryable(exc) or attempt == 5:
+                            raise
+                        delay = min(24, 2 ** (attempt + 1)) + random.random()
+                        logger.info("Bedrock busy, retry %d", attempt + 1)
+                        self.report("모델이 혼잡해 잠시 기다리고 있어요", None, None)
+                        await defer_retry(delay, fallback=asyncio.sleep)
 
         return RunnableLambda(invoke)
 
@@ -194,21 +195,22 @@ class Planner:
                 ),
             ]
             # Only a rejected planning call can be retried here. Never resend an action.
-            for attempt in range(2):
-                self.calls += 1
-                try:
-                    reply = await bound.ainvoke(messages)
-                    break
-                except ClientError as exc:
-                    if not _retryable(exc):
-                        raise
-                    if attempt or self.calls >= MAX_BROWSER_MODEL_CALLS:
-                        raise StopBrowsing("model_busy") from None
-                    await asyncio.sleep(0.5 + random.random() * 0.5)
+            with wait_scope():
+                for attempt in range(2):
+                    self.calls += 1
+                    try:
+                        reply = await bound.ainvoke(messages)
+                        break
+                    except ClientError as exc:
+                        if not _retryable(exc):
+                            raise
+                        if attempt or self.calls >= MAX_BROWSER_MODEL_CALLS:
+                            raise StopBrowsing("model_busy") from None
+                        await defer_retry(0.5 + random.random() * 0.5, fallback=asyncio.sleep)
         except StopBrowsing:
             raise
         except BedrockQueueTimeout:
-            raise StopBrowsing("model_busy") from None
+            raise StopBrowsing("model_queue_timeout") from None
         except (ReadTimeoutError, TimeoutError):
             raise StopBrowsing("model_timeout") from None
         except Exception as exc:

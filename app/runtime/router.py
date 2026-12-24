@@ -67,7 +67,11 @@ class DecideRun(BaseModel):
 
 def check_capacity() -> None:
     if run_capacity().full:
-        raise HTTPException(429, "실행 중인 요청이 많습니다. 잠시 후 다시 시도하세요.")
+        raise HTTPException(
+            429,
+            "실행 중인 요청이 많습니다. 잠시 후 다시 시도하세요.",
+            headers={"X-Error-Code": "AGENT_BUSY"},
+        )
 
 
 def get_run(request: Request, run_id: UUID) -> Run:
