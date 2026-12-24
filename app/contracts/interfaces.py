@@ -2,6 +2,7 @@
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import Protocol
 
 from langchain_core.tools import BaseTool
 from pydantic import JsonValue
@@ -10,6 +11,48 @@ from .action import Action
 from .result import ToolResult
 
 Arguments = dict[str, JsonValue]
+
+
+class StepStop(Exception):
+    """단계 실행을 마치고 도구가 알아볼 수 있는 중단 사유를 finish에 전달한다."""
+
+
+class StepDriver(Protocol):
+    """호출 하나의 임시 자원. 실제 명령과 관찰 자료는 이 객체에만 둔다."""
+
+    @property
+    def model_calls(self) -> int: ...
+
+    async def plan_one(self) -> str | None:
+        """명령 하나를 준비하고 공개 가능한 동작 종류만 반환한다. None이면 종료."""
+        ...
+
+    async def act_one(self) -> None:
+        """준비한 명령을 한 번만 보내고 관찰 결과를 보관한다."""
+        ...
+
+    def verify_one(self) -> bool:
+        """방금 받은 관찰을 검증한다. 더 실행할 필요가 없으면 True."""
+        ...
+
+    async def finish(self, reason: str | None) -> str: ...
+
+    async def close(self) -> None: ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class StepSpec:
+    """create(검증된 인자, 사용한 행동 수, 사용한 모델 호출 수)는 I/O 없이 생성한다."""
+
+    create: Callable[[Arguments, int, int], StepDriver]
+    max_steps: int
+    timeout: float
+    # 세션 유실 후 처음부터 재관찰해도 안전한 공개 조회만 허용한다.
+    allow_reopen: bool = False
+
+    def __post_init__(self):
+        if self.max_steps < 1 or self.timeout <= 0:
+            raise ValueError("단계 수와 제한 시간은 양수여야 합니다.")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -30,3 +73,8 @@ class ToolSpec:
     revise: Callable[[Arguments, dict[str, str]], Arguments] | None = None
     # 실행 도중 서버가 재시작됐을 때 다시 실행하지 않고 결과만 확인한다. 없으면 unknown으로 처리한다.
     recover: Callable[[Action], Awaitable[ToolResult]] | None = None
+    stepper: StepSpec | None = None
+
+    def __post_init__(self):
+        if self.stepper is not None and self.needs_approval:
+            raise ValueError("단계 실행은 승인 없이 가능한 조회 도구에만 지원합니다.")

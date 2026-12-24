@@ -15,7 +15,7 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | [result.py](../app/contracts/result.py) | ToolResult | operation_id, outcome, data, error | integration(외부 API), interaction(기기 조작) → runtime |
 | [result.py](../app/contracts/result.py) | TaskResult | task_id, status, message | runtime → interaction, proactivity |
 | [verification.py](../app/contracts/verification.py) | Verification | operation_id, verdict, checked_at, evidence, reason(선택) | integration → runtime |
-| [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), revise(선택), recover(선택) | interaction, integration → runtime |
+| [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), revise(선택), recover(선택), stepper(선택) | interaction, integration → runtime |
 
 ## 같은 업무를 주고받는 예시
 
@@ -102,6 +102,31 @@ reason → propose(승인안 저장) → approve(interrupt로 중단) ··· 사
 
 - 거절과 만료도 `failed` 결과로 모델에 돌려줍니다. 한 실행에서 같은 도구의 승인은 한 번만 요청합니다.
 - 같은 응답에서 함께 요청한 다른 도구는 실행하지 않습니다. 승인한 작업의 결과를 받은 모델이 다시 요청합니다.
+
+### 여러 단계가 필요한 조회 도구
+
+한 번에 결과를 주는 일정 조회와 웹 검색은 기존 `ToolSpec(tool=..., needs_approval=False)`을 씁니다.
+다음 동작이 직전 관찰에 따라 달라지는 조회는 `stepper=StepSpec(...)`을 추가합니다.
+외부 변경이나 발신에 필요한 승인과 단계형 조회를 한 도구에 함께 등록하면 오류가 납니다.
+
+| [StepSpec과 StepDriver](../app/contracts/interfaces.py) | 구현할 동작 |
+| --- | --- |
+| `create(args, steps, model_calls)` | 검증한 인자와 이미 사용한 횟수로 호출마다 새 드라이버를 만듭니다. 이때 외부 요청을 보내지 않습니다. |
+| `plan_one()` | 실행할 명령 하나를 드라이버에 보관하고 공개 가능한 동작 이름만 반환합니다. 더 할 일이 없으면 `None`을 반환합니다. |
+| `act_one()`과 `verify_one()` | 명령을 한 번 보내고 결과를 검증합니다. 검증 결과가 `True`이면 종료하고 `False`이면 다시 계획합니다. |
+| `model_calls` | 이전 세션에서 사용한 횟수까지 포함한 내부 모델 호출 수를 반환합니다. |
+| `finish(reason)`과 `close()` | 정상 종료 시 `None`, 중단 시 `StepStop` 사유나 `step_limit`, `timeout`을 받아 관찰 결과를 문자열로 정리합니다. 취소 시에도 `close`에서 자원을 해제합니다. |
+
+[Runtime](../app/runtime/steps.py)은 같은 그래프에서 `step_plan → step_execute`를 반복하고 `max_steps`와 전체 `timeout`을 적용합니다.
+한 호출이 끝날 때만 원래 호출 ID의 `ToolMessage` 하나를 반환합니다. 일반 조회끼리는 병렬 실행하고 단계형 조회가 섞이면 요청 순서대로 실행합니다. 승인 요청이 섞이면 기존 승인 규칙을 먼저 적용합니다.
+
+첫 적용 사례는 [브라우저 등록](../app/interaction/computer_use/agent.py)과 [BrowserDriver](../app/interaction/computer_use/driver.py)입니다.
+브라우저가 여러 동작을 한 번에 계획해도 한 동작씩 실행하고 화면이 달라지면 남은 계획을 버립니다. 상위 모델은 탐색 도중 다시 호출하지 않습니다.
+
+체크포인트의 `step`에는 호출 ID와 순번, 시작·마감 시각, 동작 이름, 횟수와 복구 여부만 기록합니다.
+소켓, 화면 이미지, 조작 인자, 남은 계획은 드라이버에만 둡니다. 기존 대화 기록에는 모델이 요청한 도구 인자와 최종 조회 결과가 포함됩니다.
+세션을 잃으면 기본적으로 중단합니다. 공용 브라우저처럼 다시 조회해도 안전한 도구만 `allow_reopen=True`로 등록합니다.
+이 경우 한 번만 원래 대상부터 새로 관찰합니다. 남은 시간과 행동 한도를 이어 쓰며, 응답을 받지 못한 클릭도 한도에 포함하고 이전 명령을 재전송하지 않습니다.
 
 ## Agent 실행 이벤트
 

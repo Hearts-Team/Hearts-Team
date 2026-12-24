@@ -7,11 +7,13 @@ from botocore.exceptions import ClientError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from langchain_core.tools import tool
+from langgraph.checkpoint.memory import InMemorySaver
 
 from app.contracts import AgentEvent, Scope, Task, TaskStatus
-from app.contracts.interfaces import ToolSpec
+from app.contracts.interfaces import StepDriver, StepSpec, ToolSpec
 from app.core.config import BEDROCK_THROTTLE_DELAYS, MAX_THROTTLE_WAIT
 from app.runtime import AgentRuntime, graph
+from app.runtime.trace import RunTrace
 
 
 @pytest.fixture
@@ -62,6 +64,117 @@ def test_each_observation_goes_back_to_model(task):
         ("a", "14시 면접"),
         ("b", "14시 면접"),
     ]
+
+
+@tool
+async def read_pages(limit: int) -> str:
+    """가상 문서를 한 장씩 조회한다."""
+    pytest.fail("단계형 도구는 일반 ToolNode에서 실행하지 않는다.")
+
+
+def test_mixed_tools_share_a_turn_and_match_original_ids(task):
+    driver = Mock(spec=StepDriver, model_calls=0)
+    driver.plan_one.return_value = "next"
+    driver.verify_one.return_value = False
+    driver.finish.return_value = "30쪽까지 확인"
+    factory = Mock(return_value=driver)
+    stepper = StepSpec(create=factory, max_steps=30, timeout=10)
+    request = AIMessage(
+        content="",
+        tool_calls=[
+            {"name": "read_calendar", "args": {}, "id": "a"},
+            {"name": "read_pages", "args": {"limit": 40}, "id": "b"},
+            {"name": "read_calendar", "args": {}, "id": "c"},
+        ],
+    )
+    model = model_with(request, AIMessage(content="완료"))
+    runtime = AgentRuntime(
+        model,
+        tools=[
+            ToolSpec(tool=read_calendar, needs_approval=False),
+            ToolSpec(tool=read_pages, needs_approval=False, stepper=stepper),
+        ],
+        max_model_calls=2,
+        max_tool_calls=3,
+    )
+    events = []
+    result = asyncio.run(runtime.run(task, on_event=events.append))
+    assert result.status == TaskStatus.COMPLETED
+    factory.assert_called_once_with({"limit": 40}, 0, 0)
+    assert driver.plan_one.await_count == driver.act_one.await_count == 30
+    assert driver.verify_one.call_count == 30
+    driver.finish.assert_awaited_once_with("step_limit")
+    driver.close.assert_awaited_once()
+    assert events[-1].tool_calls == 3 and events[-1].model_calls == 2
+    messages = model.ainvoke.call_args.args[0]
+    assert [(m.tool_call_id, m.text) for m in messages if isinstance(m, ToolMessage)] == [
+        ("a", "14시 면접"),
+        ("b", "30쪽까지 확인"),
+        ("c", "14시 면접"),
+    ]
+
+
+def test_stepper_requires_read_only_tool_and_valid_arguments(task):
+    factory = Mock()
+    stepper = StepSpec(create=factory, max_steps=1, timeout=1)
+    with pytest.raises(ValueError, match="승인"):
+        ToolSpec(tool=read_pages, needs_approval=True, stepper=stepper)
+    runtime = AgentRuntime(
+        model_with(lookup("bad", "read_pages")),
+        tools=[ToolSpec(tool=read_pages, needs_approval=False, stepper=stepper)],
+    )
+    assert asyncio.run(runtime.run(task)).status == TaskStatus.FAILED
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize("allow_reopen", [False, True])
+def test_stop_during_planning_preserves_attempts_and_reopen_policy(task, allow_reopen):
+    planning = asyncio.Event()
+
+    async def wait_for_model():
+        planning.set()
+        await asyncio.Event().wait()
+
+    first = Mock(spec=StepDriver, model_calls=1)
+    first.plan_one.side_effect = wait_for_model
+    second = Mock(spec=StepDriver, model_calls=1)
+    second.plan_one.return_value = None
+    second.finish.return_value = "종료"
+    factory = Mock(side_effect=[first, second])
+    policy = StepSpec(create=factory, max_steps=2, timeout=10, allow_reopen=allow_reopen)
+    model = model_with(
+        AIMessage(content="", tool_calls=[{"name": "read_pages", "args": {"limit": 2}, "id": "p"}]),
+        AIMessage(content="완료"),
+    )
+    runtime = AgentRuntime(
+        model,
+        tools=[ToolSpec(tool=read_pages, needs_approval=False, stepper=policy)],
+        checkpointer=InMemorySaver(),
+    )
+
+    async def scenario():
+        events = []
+        trace = RunTrace(task, events.append)
+        worker = asyncio.create_task(runtime.run(task, trace=trace))
+        await asyncio.wait_for(planning.wait(), 2)
+        trace.suspended = True
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+        first.close.assert_awaited_once()
+        restored = RunTrace(task, events.append, run_id=trace.run_id, saved=trace.snapshot())
+        result = await runtime.run(task, trace=restored)
+        if allow_reopen:
+            assert result.status == TaskStatus.COMPLETED
+            factory.assert_called_with({"limit": 2}, 0, 1)
+            second.act_one.assert_not_awaited()
+        else:
+            assert result.status == TaskStatus.FAILED
+            factory.assert_called_once()
+            assert events[-2].event_type == "tool_failed"
+        assert events[-1].tool_calls == 1
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("voice", [False, True])

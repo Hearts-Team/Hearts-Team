@@ -27,13 +27,13 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.prebuilt import ToolNode
 from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 from pydantic import ValidationError
 
 from app.contracts import (
     Action,
+    AgentEventType,
     Approval,
     ApprovalStatus,
     Task,
@@ -54,7 +54,8 @@ from app.core.config import (
 from app.core.usage import active_usage
 
 from .state import AgentState
-from .trace import EventHandler, RunTrace, trace_tool
+from .steps import ToolDispatcher
+from .trace import EventHandler, RunTrace
 
 logger = logging.getLogger(__name__)
 BUSY_MESSAGE = "모델 요청이 많아 답변을 마치지 못했어요. 잠시 후 다시 시도해 주세요."
@@ -121,24 +122,18 @@ class AgentRuntime:
         self.answer_model = model
         self.model = model.bind_tools([spec.tool for spec in tools]) if tools else model
         self.checkpointer = checkpointer
+        self.dispatcher = ToolDispatcher(self.specs)
         self.graph = self._build_graph()
 
     def _build_graph(self) -> CompiledStateGraph:
-        """START → reason → END. 도구가 필요하면 reason → tools → reason을 반복한다.
+        """조회는 tools에서 처리한다. 단계형 조회는 step_plan과 step_execute를 거친다.
 
         승인이 필요한 도구는 reason → propose → approve(중단) → execute → reason으로 처리한다.
         재개하면 중단된 노드가 처음부터 다시 실행되므로 approve에는 부수 효과를 두지 않는다.
         """
         builder = StateGraph(AgentState, context_schema=RunTrace)
         builder.add_node("reason", self._reason)
-        builder.add_node(
-            "tools",
-            ToolNode(
-                [spec.tool for spec in self.specs.values() if not spec.needs_approval],
-                handle_tool_errors="도구 실행 실패",
-                awrap_tool_call=trace_tool,
-            ),
-        )
+        self.dispatcher.register(builder, "reason")
         builder.add_node("propose", self._propose)
         builder.add_node("approve", self._approve)
         builder.add_node("execute", self._execute)
@@ -149,7 +144,6 @@ class AgentRuntime:
             self._route,
             {"call": "tools", "ask": "propose", "stop": END},
         )
-        builder.add_edge("tools", "reason")
         builder.add_conditional_edges(
             "propose",
             lambda state: "ask" if state.get("approval") else "skip",
@@ -162,8 +156,12 @@ class AgentRuntime:
     async def _invoke(
         self, initial_state: AgentState, trace: RunTrace, decision: Approval | None
     ) -> dict:
-        # LangGraph는 노드 실행을 각각 한 단계로 센다. 승인 도구는 모델 호출당 최대 네 단계다.
-        config: RunnableConfig = {"recursion_limit": 4 * self.max_model_calls + 1}
+        # 모델·승인 경로에 더해 단계형 조회의 계획과 실행 노드도 별도 단계로 센다.
+        config: RunnableConfig = {
+            "recursion_limit": 4 * self.max_model_calls
+            + self.max_tool_calls * self.dispatcher.extra_steps
+            + 1
+        }
         if self.checkpointer is None:
             return await self.graph.ainvoke(initial_state, config=config, context=trace)
 
@@ -272,9 +270,11 @@ class AgentRuntime:
                 message=failure or answer,
             )
         except CancelledError:
+            await trace.close_step(AgentEventType.TOOL_CANCELLED)
             trace.finish(cancelled=True)
             raise
         except Exception:
+            await trace.close_step(AgentEventType.TOOL_FAILED)
             trace.finish(failure="업무 실행 중 내부 오류가 발생했습니다.")
             raise
         finally:

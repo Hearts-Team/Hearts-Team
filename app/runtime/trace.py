@@ -3,8 +3,9 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from time import monotonic
+from time import monotonic, time
 from typing import Any, TypeVar
 from uuid import UUID, uuid4
 
@@ -13,7 +14,10 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
 from app.contracts import AgentEvent, AgentEventType, Task
+from app.contracts.interfaces import StepDriver
 from app.core.usage import UsageTracker, model_step
+
+from .state import StepState
 
 logger = logging.getLogger(__name__)
 EventHandler = Callable[[AgentEvent], None]
@@ -27,6 +31,17 @@ COUNTERS = (
     "measured_calls",
     "throttle_wait",
 )
+
+
+@dataclass
+class StepSession:
+    """그래프 한 실행에서만 유효하다. snapshot에는 넣지 않는다."""
+
+    name: str
+    call_id: str
+    index: int
+    started: float
+    driver: StepDriver | None = None
 
 
 class RunTrace:
@@ -49,6 +64,9 @@ class RunTrace:
         self.recovering = False
         # 서버 종료로 멈춘 실행은 끝난 것이 아니므로 종료 이벤트를 보내지 않는다.
         self.suspended = False
+        self.session: StepSession | None = None
+        # 계획 도중 정상 종료하면 마지막 체크포인트 이후 요청한 모델 호출도 보존한다.
+        self.step_model_calls = saved.get("step_model_calls", 0) if saved else 0
         self.on_event = on_event
         self.sequence = 0
         self.model_calls = 0
@@ -76,6 +94,7 @@ class RunTrace:
         return {name: getattr(self, name) for name in COUNTERS} | {
             "started_at": self.started_at.isoformat(),
             "bedrock": self.usage.snapshot() if self.usage else None,
+            "step_model_calls": self.step_model_calls,
         }
 
     def emit(self, event_type: AgentEventType, *, started: float | None = None, **fields) -> None:
@@ -156,6 +175,37 @@ class RunTrace:
             output_tokens=outputs,
         )
         return reply
+
+    def open_step(self, name: str, step: StepState) -> StepSession:
+        # 정상 중단 후 복원한 경우 기존 시작 이벤트와 순번을 그대로 사용한다.
+        index = step["call_index"]
+        if self.tool_calls < index:
+            self.step_model_calls = 0
+            self.tool_calls = index
+            self.emit(AgentEventType.TOOL_STARTED, call_index=index, tool_name=name)
+        started = monotonic() - max(0, time() - step["started_at"])
+        self.session = StepSession(name, step["call_id"], index, started)
+        return self.session
+
+    async def close_step(self, outcome: AgentEventType) -> None:
+        session, self.session = self.session, None
+        if session is None:
+            return
+        try:
+            if session.driver is not None:
+                self.step_model_calls = session.driver.model_calls if self.suspended else 0
+                await session.driver.close()
+        except Exception as exc:
+            # 정리 중 발생한 예외가 원래 취소 신호나 실패 원인을 가리지 않게 한다.
+            logger.warning("단계 도구 세션 정리 실패 (%s)", type(exc).__name__)
+        finally:
+            if not self.suspended:
+                self.emit(
+                    outcome,
+                    started=session.started,
+                    call_index=session.index,
+                    tool_name=session.name,
+                )
 
     async def invoke_tool(
         self, name: str, call: Awaitable[Result], *, failed: Callable[[Result], bool]

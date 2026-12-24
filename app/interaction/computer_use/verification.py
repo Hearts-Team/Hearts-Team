@@ -3,6 +3,8 @@
 import json
 from urllib.parse import urlsplit
 
+from app.contracts.interfaces import StepStop
+
 from .actions import FORM_ACTIONS
 
 REASONS = {
@@ -32,7 +34,7 @@ REASONS = {
 }
 
 
-class StopBrowsing(Exception):
+class StopBrowsing(StepStop):
     pass
 
 
