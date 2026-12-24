@@ -13,9 +13,13 @@ class _LimitedBedrock(ChatBedrockConverse):
     """도구 바인딩 후에도 채팅, 음성, 브라우저의 각 추론 시도에 같은 제한을 적용한다."""
 
     async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
-        # 검색 직후에만 긴 출처 링크를 포함할 여유를 둔다. 다른 단계의 기본값은 유지한다.
+        # 웹 검색과 공공 API 결과를 종합할 때만 답변과 출처를 담을 여유를 둔다.
         for message in reversed(messages):
             if not isinstance(message, ToolMessage):
+                break
+            if (message.name or "").startswith("kr_"):
+                if (self.max_tokens or 0) < SEARCH_ANSWER_MAX_TOKENS:
+                    kwargs.setdefault("max_tokens", SEARCH_ANSWER_MAX_TOKENS)
                 break
             if message.name == "web_search":
                 kwargs.setdefault("max_tokens", SEARCH_ANSWER_MAX_TOKENS)
