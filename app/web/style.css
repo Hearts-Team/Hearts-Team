@@ -103,8 +103,12 @@ ol { list-style:none; padding:0 }
 li { display:flex; align-items:center; gap:12px; padding-bottom:22px; position:relative; font-size:14px; font-weight:550 }
 li:not(:last-child)::before { content:""; position:absolute; background:#dce1e9; top:23px; bottom:0; left:11px; width:1px }
 li b { display:grid; place-items:center; width:23px; height:23px; background:#e1f5ee; color:#119568; border-radius:50%; font-size:13px }
-li.failed b { background:#ffdee1; color:#c43247 }
-li.running b,li.cancelled b { background:#e2e7f1; color:#586481 }
+li.failed b,li[data-outcome="failed"] b { background:#ffdee1; color:#c43247 }
+li.running b,li.cancelled b,li[data-outcome="unknown"] b { background:#e2e7f1; color:#586481 }
+li[data-outcome="partial"] b { background:#fff2d6; color:#845400 }
+#steps li b,#steps li time { flex-shrink:0 }
+#steps li span { overflow-wrap:anywhere }
+#steps li small { display:block; margin-top:4px; font-size:12px; color:var(--muted) }
 li time { margin-left:auto; font:12px ui-monospace,monospace; color:var(--muted) }
 details { margin-bottom:12px; font-size:14px }
 dialog { border:1px solid var(--line); color:inherit; border-radius:18px; padding:0; width:min(94vw,580px); max-height:84dvh; box-shadow:0 20px 80px #10142128 }

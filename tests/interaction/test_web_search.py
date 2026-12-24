@@ -85,6 +85,7 @@ def test_public_search_through_agent(client, send, monkeypatch, browser):
     pos = events.index(searches[0])
     assert events[pos - 1]["event_type"] == "tool_started"
     assert events[pos + 2]["event_type"] == "tool_completed"
+    assert events[pos + 2]["tool_outcome"] == "succeeded"
     assert blocks[pos].startswith(f"id: {pos + 1}\nevent: search\n")
     replay = client.get(path + "/events", headers={"Last-Event-ID": str(pos + 1)})
     assert replay.text.startswith(f"id: {pos + 2}\nevent: search\n")
@@ -210,10 +211,12 @@ def test_failure_has_no_raw_body_or_key(send, status):
     else:
         send.side_effect = httpx.ReadTimeout("fixture-only")
     updates = []
-    result = asyncio.run(search_tool(updates.append).ainvoke({"query": "서울 날씨"}))
+    call = {"type": "tool_call", "name": "web_search", "args": {"query": "서울 날씨"}, "id": "s"}
+    result = asyncio.run(search_tool(updates.append).ainvoke(call))
+    assert result.status == "success" and result.artifact == "failed"
+    assert "실패" in result.text and "fixture-only" not in str(result)
     assert [u.status for u in updates] == ["searching", "failed"]
     assert not updates[-1].sources and "fixture-only" not in str(updates)
-    assert "실패" in result and "fixture-only" not in result
 
 
 def test_search_polling_before_exa_returns_and_cancel(client, send, monkeypatch):

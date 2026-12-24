@@ -123,10 +123,10 @@ uv run --locked --env-file .env python -m app.runtime.demo --bedrock \
 [AgentRuntime.run(task)](app/runtime/graph.py)은 전달받은 모델과 조회 도구로 LangGraph를 실행합니다.
 
 ```text
-Task → reason ── 최종 답변 또는 실패 ──→ TaskResult
-         │  ↑
-         ↓  │ 도구 결과
-        tools   (승인이 필요한 도구는 사용자가 결정할 때까지 멈춘 뒤 실행)
+Task → reason ── 최종 답변 또는 실패 → TaskResult
+         ├─ 일반 조회 → tools → reason
+         ├─ 단계 조회 → tools → (step_plan → step_execute) 반복 → reason
+         └─ 승인 필요 → propose → approve(결정 대기) → execute → reason
 ```
 
 - 한 업무에서 상위 모델은 최대 22회, 도구는 웹 탐색을 포함해 총 20회까지 호출합니다. 도구를 한 번씩 20회 요청해도 일반 채팅은 21번째 호출에 답변할 수 있습니다. 음성 모드는 21번째 호출에서 조회 종료를 판단하고 22번째 호출에서 답변을 작성합니다.
@@ -149,6 +149,8 @@ task_started → model_started → model_completed
 ```
 
 코드에서는 `result = await runtime.run(task, on_event=events.append)`로 빈 리스트에 [실행 이벤트](docs/interfaces.md#agent-실행-이벤트)를 모을 수 있습니다.
+도구 종료 이벤트의 `event_type`은 실행 상태를, `tool_outcome`은 도구가 확인한 업무 결과를 나타냅니다.
+예를 들어 전화는 정상적으로 끝났지만 상대방이 예약을 거절했다면 `tool_completed`와 `failed`가 함께 표시됩니다.
 마지막 이벤트에서 전체 소요 시간, 모델·도구 호출 횟수, 모델이 제공한 토큰 합계를 확인합니다. 오프라인 모델은 토큰 사용량을 제공하지 않습니다.
 
 ### 공용 Playground 웹 탐색

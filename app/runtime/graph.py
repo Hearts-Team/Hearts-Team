@@ -7,7 +7,7 @@ import json
 import logging
 import random
 from asyncio import CancelledError, sleep
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import Literal, Protocol
 from uuid import UUID, uuid4
@@ -28,14 +28,13 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.prebuilt import ToolNode
-from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 from pydantic import ValidationError
 
 from app.contracts import (
     Action,
+    AgentEventType,
     Approval,
     ApprovalStatus,
     Context,
@@ -57,7 +56,8 @@ from app.core.config import (
 from app.core.usage import active_usage
 
 from .state import AgentState
-from .trace import EventHandler, RunTrace, trace_tool
+from .steps import ToolDispatcher, argument_error
+from .trace import EventHandler, RunTrace
 
 logger = logging.getLogger(__name__)
 BUSY_MESSAGE = "모델 요청이 많아 답변을 마치지 못했어요. 잠시 후 다시 시도해 주세요."
@@ -119,28 +119,6 @@ def _with_memories(request: str, context: Context) -> str:
     )
 
 
-def _argument_error(exc: ValidationError) -> str:
-    fields = ", ".join(".".join(map(str, e["loc"])) for e in exc.errors())
-    return f"도구 인자를 확인하세요. {fields}"
-
-
-async def _call_tool(
-    request: ToolCallRequest,
-    execute: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
-) -> ToolMessage | Command:
-    """인자가 틀린 조회는 실행하지 않고 모델이 고쳐 다시 요청하게 한다. 도구 안의 실패와 구분한다."""
-    if request.tool is not None:
-        try:
-            request.tool.tool_call_schema.model_validate(request.tool_call["args"])
-        except ValidationError as exc:
-            return ToolMessage(
-                _argument_error(exc),
-                tool_call_id=request.tool_call["id"],
-                name=request.tool_call["name"],
-            )
-    return await trace_tool(request, execute)
-
-
 class AnswerStream(Protocol):
     def feed(self, delta: str) -> None: ...
 
@@ -182,24 +160,18 @@ class AgentRuntime:
         self.answer_model = model
         self.model = model.bind_tools([spec.tool for spec in tools]) if tools else model
         self.checkpointer = checkpointer
+        self.dispatcher = ToolDispatcher(self.specs)
         self.graph = self._build_graph()
 
     def _build_graph(self) -> CompiledStateGraph:
-        """START → reason → END. 도구가 필요하면 reason → tools → reason을 반복한다.
+        """조회는 tools에서 처리한다. 단계형 조회는 step_plan과 step_execute를 거친다.
 
         승인이 필요한 도구는 reason → propose → approve(중단) → execute → reason으로 처리한다.
         재개하면 중단된 노드가 처음부터 다시 실행되므로 approve에는 부수 효과를 두지 않는다.
         """
         builder = StateGraph(AgentState, context_schema=RunTrace)
         builder.add_node("reason", self._reason)
-        builder.add_node(
-            "tools",
-            ToolNode(
-                [spec.tool for spec in self.specs.values() if not spec.needs_approval],
-                handle_tool_errors="도구 실행 실패",
-                awrap_tool_call=_call_tool,
-            ),
-        )
+        self.dispatcher.register(builder, "reason")
         builder.add_node("propose", self._propose)
         builder.add_node("approve", self._approve)
         builder.add_node("execute", self._execute)
@@ -210,7 +182,6 @@ class AgentRuntime:
             self._route,
             {"call": "tools", "ask": "propose", "stop": END},
         )
-        builder.add_edge("tools", "reason")
         builder.add_conditional_edges(
             "propose",
             lambda state: "ask" if state.get("approval") else "skip",
@@ -223,8 +194,12 @@ class AgentRuntime:
     async def _invoke(
         self, initial_state: AgentState, trace: RunTrace, decision: Approval | None
     ) -> dict:
-        # LangGraph는 노드 실행을 각각 한 단계로 센다. 승인 도구는 모델 호출당 최대 네 단계다.
-        config: RunnableConfig = {"recursion_limit": 4 * self.max_model_calls + 1}
+        # 모델·승인 경로에 더해 단계형 조회의 계획과 실행 노드도 별도 단계로 센다.
+        config: RunnableConfig = {
+            "recursion_limit": 4 * self.max_model_calls
+            + self.max_tool_calls * self.dispatcher.extra_steps
+            + 1
+        }
         if self.checkpointer is None:
             return await self.graph.ainvoke(initial_state, config=config, context=trace)
 
@@ -338,9 +313,11 @@ class AgentRuntime:
                 message=failure or answer,
             )
         except CancelledError:
+            await trace.close_step(AgentEventType.TOOL_CANCELLED)
             trace.finish(cancelled=True)
             raise
         except Exception:
+            await trace.close_step(AgentEventType.TOOL_FAILED)
             trace.finish(failure="업무 실행 중 내부 오류가 발생했습니다.")
             raise
         finally:
@@ -498,7 +475,7 @@ class AgentRuntime:
             if spec.prepare:
                 arguments = spec.prepare(arguments)
         except ValidationError as exc:
-            return refuse(_argument_error(exc))
+            return refuse(argument_error(exc))
         except ValueError as exc:
             return refuse(str(exc))
 
@@ -538,11 +515,17 @@ class AgentRuntime:
         trace = runtime.context
         if approval.status == ApprovalStatus.APPROVED:
             recovering, trace.recovering = trace.recovering, False
-            result = await trace.invoke_tool(
-                action.tool_name,
-                self._run_approved(self.specs[action.tool_name], action, recovering),
-                failed=lambda result: result.outcome != ToolOutcome.SUCCEEDED,
-            )
+            spec = self.specs[action.tool_name]
+            try:
+                result = await trace.invoke_tool(
+                    action.tool_name, self._run_approved(spec, action, recovering)
+                )
+            except Exception as exc:
+                # 실행 오류는 추적에 남기되 외부 반영 여부는 모른다. 자동 재실행하지 않는다.
+                logger.warning(
+                    "승인된 도구 결과 미확인 %s (%s)", action.tool_name, type(exc).__name__
+                )
+                result = self._unknown_result(action)
         else:
             reason = (
                 "승인 시간이 지났습니다."
@@ -564,19 +547,23 @@ class AgentRuntime:
 
     @staticmethod
     async def _run_approved(spec: ToolSpec, action: Action, recovering: bool) -> ToolResult:
-        unknown = ToolResult(
+        if recovering:
+            if spec.recover is None:
+                return AgentRuntime._unknown_result(action)
+            result = await spec.recover(action)
+        else:
+            result = await spec.tool.ainvoke({**action.arguments, "action": action})
+        if not isinstance(result, ToolResult) or result.operation_id != action.operation_id:
+            raise ValueError("승인한 작업의 결과를 확인할 수 없습니다.")
+        return result
+
+    @staticmethod
+    def _unknown_result(action: Action) -> ToolResult:
+        return ToolResult(
             operation_id=action.operation_id,
             outcome=ToolOutcome.UNKNOWN,
             error="실행됐는지 확인하지 못했습니다. 다시 실행하지 않습니다.",
         )
-        try:
-            if not recovering:
-                return await spec.tool.ainvoke({**action.arguments, "action": action})
-            return await spec.recover(action) if spec.recover else unknown
-        except Exception as exc:
-            # 외부에 반영된 뒤 실패했을 수 있으므로 failed로 단정하지 않는다.
-            logger.warning("승인된 도구 결과 미확인 %s (%s)", action.tool_name, type(exc).__name__)
-            return unknown
 
     def _tool_call_error(
         self, calls: list[ToolCall], model_calls: int, tool_calls: int

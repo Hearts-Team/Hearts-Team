@@ -3,6 +3,9 @@
 import json
 from urllib.parse import urlsplit
 
+from app.contracts import ToolOutcome
+from app.contracts.interfaces import StepStop
+
 from .actions import FORM_ACTIONS
 
 REASONS = {
@@ -32,7 +35,7 @@ REASONS = {
 }
 
 
-class StopBrowsing(Exception):
+class StopBrowsing(StepStop):
     pass
 
 
@@ -128,19 +131,22 @@ class Evidence:
             return "conditions_only"
         return reason
 
-    def result(self, reason: str | None, report) -> str:
+    def result(self, reason: str | None, report) -> tuple[str, ToolOutcome]:
         reason = self.conclude(reason)
         for page in self.pages[:-1]:
             page["text"] = page["text"][:900]
+        # 명시적인 빈 결과도 조회 자체는 성공한 것이다.
+        outcome = ToolOutcome.SUCCEEDED
         data = {"pages": self.pages, "status": "empty" if self.empty else "observed"}
         progress = "검색 결과가 없어요" if self.empty else "조회 결과를 정리하고 있어요"
         if reason:
             progress = REASONS[reason]
+            outcome = ToolOutcome.PARTIAL if self.pages else ToolOutcome.FAILED
             data.update(
-                status="partial" if self.pages else "failed",
+                status=outcome.value,
                 reason=reason,
                 notice=progress
                 + ". 확인한 페이지만 근거로 답하고 미확인 항목은 확인 불가로 표시하세요.",
             )
         report(progress, None, None)
-        return json.dumps(data, ensure_ascii=False)
+        return json.dumps(data, ensure_ascii=False), outcome

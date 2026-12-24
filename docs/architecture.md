@@ -34,4 +34,7 @@ interaction에서 사용자가 변경안을 승인하면 runtime은 integration�
 응답을 잃으면 runtime이 실행 기록을 확인하고 integration에 결과 검증을 요청합니다.
 integration은 캘린더를 다시 조회해 실제 면접 시간이 사용자가 승인한 시간과 일치하는지 확인합니다.
 
-공용 Bedrock 실행은 설정에 따라 `app/interaction/computer_use/agent.py`의 조회 도구를 일정 도구와 함께 등록합니다. 공용 워커는 네트워크가 없는 별도 컨테이너에서 새 Chromium 세션을 열고 Unix 소켓을 통해 API의 공개 HTTPS 프록시에 연결합니다. 개인 테스트 서버의 인증 키, 계정 프로필, 별도 API Gateway는 사용하지 않습니다.
+[Runtime](../app/runtime/steps.py)은 [ToolSpec](interfaces.md#도구-추가)에 따라 일반 조회와 단계형 조회를 실행합니다. 승인 도구는 별도 승인 경로를 거칩니다.
+공용 Bedrock 실행에서 웹 탐색이 활성화되면 [browser_use](../app/interaction/computer_use/agent.py)를 단계형 조회로 등록합니다. Runtime이 다음 단계와 종료·복구를 결정하고, [BrowserDriver](../app/interaction/computer_use/driver.py)가 호출별 세션, 행동 계획, 워커 명령과 화면 검증을 담당합니다.
+
+공용 워커는 네트워크가 없는 별도 컨테이너에서 새 Chromium 세션을 열고 Unix 소켓을 통해 API의 공개 HTTPS 프록시에 연결합니다. 개인 테스트 서버의 인증 키, 계정 프로필, 별도 API Gateway는 사용하지 않습니다.

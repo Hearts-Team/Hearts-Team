@@ -15,7 +15,7 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | [result.py](../app/contracts/result.py) | ToolResult | operation_id, outcome, data, error | integration(외부 API), interaction(기기 조작) → runtime |
 | [result.py](../app/contracts/result.py) | TaskResult | task_id, status, message | runtime → interaction, proactivity |
 | [verification.py](../app/contracts/verification.py) | Verification | operation_id, verdict, checked_at, evidence, reason(선택) | integration → runtime |
-| [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), revise(선택), recover(선택) | interaction, integration → runtime |
+| [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), revise(선택), recover(선택), stepper(선택) | interaction, integration → runtime |
 
 ## 같은 업무를 주고받는 예시
 
@@ -56,7 +56,7 @@ assert Task.model_validate_json(task.model_dump_json()) == task
 - 기억마다 text와 source를 전달합니다. expires_at은 선택입니다. about_user는 사용자 본인에 관한 내용으로 확인된 기억에만 `true`이며 기본값은 `false`입니다. `false`인 기억을 사용자의 취향으로 단정하지 않습니다. 이벤트 발생 시각과 만료 시각은 모두 시간대를 포함합니다.
 - integration은 [수집기](../app/integration/collect.py)로 새로 생긴 변화만 Event로 만듭니다. 같은 계정, 출처, 변화에는 항상 같은 event_id를 쓰므로 받는 쪽은 event_id로 중복을 거릅니다. 같은 대상(resource_id)의 다른 변화는 event_id가 다릅니다.
 - Approval은 생성 시 Action의 중첩 인자까지 복사하며 기본 상태는 `pending`입니다. 실행 전에 서버에서 원래 승인한 값과 현재 권한, 만료, 일회성 소비 여부를 확인해야 합니다.
-- ToolResult.outcome은 `succeeded`, `failed`, `unknown`입니다. 응답이 유실되면 `unknown`으로 기록하고 업무 상태를 `verification_pending`으로 표현합니다. integration이 원본을 재조회해 결과를 검증하고 runtime이 재실행 여부를 결정합니다.
+- ToolResult.outcome은 `succeeded`, `partial`, `failed`, `unknown`입니다. 응답이 유실되면 `unknown`으로 기록합니다. 외부 변경은 자동 반복하지 않고 원본을 재조회해 검증합니다.
 - Verification.verdict는 `applied`, `not_applied`, `unknown`입니다. 원본이 승인한 값과 같으면 `applied`, 다르지만 revision이 Action.expected_revision 그대로면 `not_applied`, 승인 뒤 다른 변경이 있었거나 원본을 읽지 못하면 `unknown`입니다. `unknown`에서 다시 실행하면 같은 변경이 두 번 적용될 수 있습니다.
 
 [핵심 예제와 검증 테스트](../tests/test_contracts.py)
@@ -120,12 +120,12 @@ ToolSpec(tool=pay, needs_approval=True)
 ```
 
 - `needs_approval`은 반드시 적습니다. 빠뜨리면 등록할 때 오류가 납니다. 조회처럼 외부에 영향이 없는 도구만 `False`로 등록합니다.
-- 승인이 필요한 도구는 `action` 인자를 받고 `ToolResult`를 반환합니다. `action`은 모델에 보이지 않으며 사용자가 승인한 값과 `operation_id`가 담깁니다. 예외가 나면 외부에 반영됐을 수 있으므로 `unknown`으로 처리합니다.
+- 승인이 필요한 도구는 `action` 인자를 받고 `ToolResult`를 반환합니다. `action`은 모델에 보이지 않으며 사용자가 승인한 값과 `operation_id`가 담깁니다. 예외가 발생하거나 반환된 `operation_id`가 승인한 작업과 다르면 `tool_failed`와 `unknown`으로 기록하고 자동 재실행하지 않습니다.
 - `prepare`는 승인안을 만들기 전에 인자를 검사하고 정리합니다. `ValueError`의 문구는 모델에 전달됩니다.
 - `revise`는 승인할 때 사용자가 수정할 수 있는 항목을 검사하고 최종 인자를 반환합니다. 등록하지 않은 도구는 `edits`를 받지 않습니다. 검증에 실패하면 `ValueError`를 발생시키며 원래 승인안과 만료 시각을 유지합니다.
 - `recover`는 도구를 실행하던 중 서버가 재시작됐을 때 결과만 확인합니다. 외부 작업을 다시 실행하면 안 됩니다. 없으면 결과를 `unknown`으로 처리합니다.
 - 조회 도구의 인자가 형식에 맞지 않으면 실행하지 않고 틀린 항목을 모델에 돌려줍니다. 도구 안에서 난 오류는 실행을 실패로 끝냅니다.
-- 조회 도구는 지금처럼 문자열을 반환할 수 있습니다. 결과의 출처를 표현하는 공통 형식은 아직 정하지 않았습니다.
+- 일반 조회는 `@tool(response_format="content_and_artifact")`로 등록하고 `(모델에 보낼 문자열, ToolOutcome)`을 반환합니다. Runtime은 `ToolMessage.artifact`의 열거형만 읽습니다. 문자열만 반환하는 기존 도구도 동작하며 결과는 `unknown`입니다. 본문이나 오류 문구에서 결과를 추측하지 않습니다.
 
 승인이 필요한 도구는 다음 순서로 실행합니다.
 
@@ -135,6 +135,31 @@ reason → propose(승인안 저장) → approve(interrupt로 중단) ··· 사
 
 - 거절과 만료도 `failed` 결과로 모델에 돌려줍니다. 한 실행에서 같은 도구의 승인은 한 번만 요청합니다.
 - 같은 응답에서 함께 요청한 다른 도구는 실행하지 않습니다. 승인한 작업의 결과를 받은 모델이 다시 요청합니다.
+
+### 여러 단계가 필요한 조회 도구
+
+한 번에 결과를 주는 일정 조회와 웹 검색은 기존 `ToolSpec(tool=..., needs_approval=False)`을 씁니다.
+다음 동작이 직전 관찰에 따라 달라지는 조회는 `stepper=StepSpec(...)`을 추가합니다.
+외부 변경이나 발신에 필요한 승인과 단계형 조회를 한 도구에 함께 등록하면 오류가 납니다.
+
+| [StepSpec과 StepDriver](../app/contracts/interfaces.py) | 구현할 동작 |
+| --- | --- |
+| `create(args, steps, model_calls)` | 검증한 인자와 이미 사용한 횟수로 호출마다 새 드라이버를 만듭니다. 이때 외부 요청을 보내지 않습니다. |
+| `plan_one()` | 실행할 명령 하나를 드라이버에 보관하고 공개 가능한 동작 이름만 반환합니다. 더 할 일이 없으면 `None`을 반환합니다. |
+| `act_one()`과 `verify_one()` | 명령을 한 번 보내고 결과를 검증합니다. 검증 결과가 `True`이면 종료하고 `False`이면 다시 계획합니다. |
+| `model_calls` | 이전 세션에서 사용한 횟수까지 포함한 내부 모델 호출 수를 반환합니다. |
+| `finish(reason)`과 `close()` | 정상 종료 시 `None`, 중단 시 `StepStop` 사유나 `step_limit`, `timeout`을 받아 `(모델에 보낼 문자열, ToolOutcome)`을 반환합니다. 문자열만 반환하면 `unknown`으로 기록합니다. 취소 시에도 `close`에서 자원을 해제합니다. |
+
+[Runtime](../app/runtime/steps.py)은 같은 그래프에서 `step_plan → step_execute`를 반복하고 `max_steps`와 전체 `timeout`을 적용합니다.
+한 호출이 끝날 때만 원래 호출 ID의 `ToolMessage` 하나를 반환합니다. 일반 조회끼리는 병렬 실행하고 단계형 조회가 섞이면 요청 순서대로 실행합니다. 승인 요청이 섞이면 기존 승인 규칙을 먼저 적용합니다.
+
+첫 적용 사례는 [브라우저 등록](../app/interaction/computer_use/agent.py)과 [BrowserDriver](../app/interaction/computer_use/driver.py)입니다.
+브라우저가 여러 동작을 한 번에 계획해도 한 동작씩 실행하고 화면이 달라지면 남은 계획을 버립니다. 상위 모델은 탐색 도중 다시 호출하지 않습니다.
+
+체크포인트의 `step`에는 호출 ID와 순번, 시작·마감 시각, 동작 이름, 횟수와 복구 여부만 기록합니다.
+소켓, 화면 이미지, 조작 인자, 남은 계획은 드라이버에만 둡니다. 기존 대화 기록에는 모델이 요청한 도구 인자와 최종 조회 결과가 포함됩니다.
+세션을 잃으면 기본적으로 중단합니다. 공용 브라우저처럼 다시 조회해도 안전한 도구만 `allow_reopen=True`로 등록합니다.
+이 경우 한 번만 원래 대상부터 새로 관찰합니다. 남은 시간과 행동 한도를 이어 쓰며, 응답을 받지 못한 클릭도 한도에 포함하고 이전 명령을 재전송하지 않습니다.
 
 ## Agent 실행 이벤트
 
@@ -152,10 +177,27 @@ result = await runtime.run(task, on_event=events.append)
 - 모델과 도구는 각자 1부터 시작하는 `call_index`로 시작과 종료를 연결합니다. 같은 도구가 병렬로 호출되면 종료 순서가 바뀔 수 있습니다. 실행 전에 거부된 도구에는 이벤트가 없습니다.
 - `model_completed`는 응답을 받은 시점입니다. 응답 검증이나 호출 한도 검사에서 실패하면 이어서 `task_failed`와 실패 사유가 전달됩니다.
 - 업무 종료 이벤트의 `model_calls`, `tool_calls`, `input_tokens`, `output_tokens`는 기존 상위 Agent Loop 기준입니다. 도구 안에서 발생한 요청과 재시도를 포함한 합계는 아래 `bedrock`에서 확인합니다.
-- 질문, 제약, 답변, 도구 인자와 결과, 외부 예외 본문은 기록하지 않습니다. 도구 이름은 등록된 이름만 사용합니다.
+- 질문, 제약, 답변, 도구 인자와 결과의 원문, 외부 예외 본문은 기록하지 않습니다. 도구 이름은 등록된 이름만 사용합니다.
 
 `on_event`는 실행과 같은 이벤트 루프에서 호출하는 선택적 동기 함수입니다. 느린 처리는 큐로 넘기세요.
 콜백 예외가 발생하면 해당 실행의 구독만 중단합니다. 런타임에서 기록을 따로 저장하지 않으며 반환값은 기존과 같은 `TaskResult`입니다.
+
+### 도구 실행과 업무 결과
+
+도구 종료 이벤트에서 `event_type`은 호출이 어떻게 끝났는지를, `tool_outcome`은 해당 도구가 확인한 결과를 나타냅니다. 예전 SSE 기록에 이 필드가 없으면 미확인으로 표시합니다. `task_completed`는 Agent가 최종 답변을 마쳤다는 뜻입니다.
+
+| 상황 | event_type | tool_outcome |
+| --- | --- | --- |
+| 일정이나 검색 결과를 확인함. 명시적인 빈 결과 포함 | `tool_completed` | `succeeded` |
+| 브라우저가 일부 자료를 얻고 한도에 도달함 | `tool_completed` | `partial` |
+| 브라우저가 자료를 얻지 못했거나 검색 서비스가 실패를 반환함 | `tool_completed` | `failed` |
+| 전화로 예약이 확정됨(`CONFIRMED`) 또는 문의에 답을 받음(`ANSWERED`) | `tool_completed` | `succeeded` |
+| 상대가 대안을 제시하거나 추가 확인을 요청함(`ALTERNATIVE`, `NEEDS_USER`) | `tool_completed` | `partial` |
+| 상대가 거절함(`DECLINED`) 또는 전화를 받지 않음 | `tool_completed` | `failed` |
+| 통화 종료 후 보고가 없거나 결과가 `UNKNOWN`임 | `tool_completed` | `unknown` |
+| 도구 실행 중 예외가 발생하거나 실행이 취소됨 | `tool_failed` 또는 `tool_cancelled` | `unknown` |
+
+예약 확정은 전화 결과의 `data.outcome`이 `CONFIRMED`일 때만 안내합니다. 사용자가 발신 전에 승인을 거절하거나 승인 시간이 지나면 도구가 실행되지 않아 도구 이벤트도 없습니다.
 
 ## Playground 실행 API
 
@@ -265,7 +307,7 @@ data: {"run_id":"…","search":{"query":"서울 날씨","sources":[{"title":"예
 - 공개 세션의 캡처에는 검색창과 정렬·가격·날짜 등 용도가 확인된 필터가 보입니다. 비밀번호·카드·인증 관련 표시가 있거나 용도가 불분명한 입력란은 불투명한 회색으로 가립니다. 다른 출처의 프레임과 계정 프로필 세션에서는 검색창도 가립니다. 이 규칙은 캡처에만 적용되며 사이트가 본문에 표시한 검색어나 결과는 그대로 보일 수 있습니다.
 - 서버는 실행 중 최신 한 장만 보관합니다. 종료 또는 취소 시 폐기합니다. SSE와 기본 조회에는 이미지가 포함되지 않습니다. 웹 탐색 내부 모델 호출과 토큰은 [실행별 Bedrock 사용량](#실행별-bedrock-사용량)에 포함됩니다.
 - 특정 사이트 탐색과 화면 조작에는 `browser_use(target)`를 사용합니다. API가 내부 모델에 현재 화면의 본문과 링크, 조작 대상의 역할·이름·선택 상태를 전달합니다. 입력창 값과 화면 이미지는 모델용 관찰 데이터에서 제외합니다. 공개 검색어는 사용자 요청과 사이트 결과 본문에 포함될 수 있습니다.
-- 내부 도구 결과의 `pages`에는 확인한 화면만 담습니다. `observed`는 읽은 자료가 있다는 뜻이며 전체 요청의 성공을 보장하지 않습니다. `empty`는 명시적 빈 결과, `partial`은 일부 자료를 얻은 뒤 중단, `failed`는 확인 자료가 없는 중단입니다. 중단 시 `reason`과 `notice`에 원인을 담습니다. 별도 HTTP 필드나 SSE 이벤트는 추가하지 않습니다.
+- 내부 도구 결과의 `pages`에는 확인한 화면만 담습니다. `observed`는 읽은 자료가 있다는 뜻이며 전체 요청의 성공을 보장하지 않습니다. `empty`는 명시적 빈 결과, `partial`은 일부 자료를 얻은 뒤 중단, `failed`는 확인 자료가 없는 중단입니다. 중단 시 `reason`과 `notice`에 원인을 담습니다. SSE의 기존 도구 종료 이벤트에는 결과 분류만 `tool_outcome`으로 전달합니다.
 
 ## 선택 기능 · KAT 전화 대행
 

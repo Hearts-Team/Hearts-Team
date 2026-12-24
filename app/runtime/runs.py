@@ -26,7 +26,7 @@ from app.core.throttling import throttled
 from app.integration.connectors import exa
 from app.interaction import web_search
 from app.interaction.computer_use import transport
-from app.interaction.computer_use.agent import WEB_RULES, browser_tool, build_browser_model
+from app.interaction.computer_use.agent import WEB_RULES, browser_spec, build_browser_model
 from app.interaction.phone import PHONE_RULES, PhoneService, phone_tool
 from app.interaction.voice import VoiceCharacter, VoiceOutput
 from app.memory import conversation
@@ -288,10 +288,11 @@ class Run:
             tools.append(ToolSpec(tool=tool, needs_approval=False))
         if self.mode == "bedrock" and transport.enabled():
             rules.append(web_search.BROWSER_RULES if search else WEB_RULES)
-            browser = browser_tool(
-                build_browser_model, self.task, self._browser_progress, transport.SOCKET_DIR
+            tools.append(
+                browser_spec(
+                    build_browser_model, self.task, self._browser_progress, transport.SOCKET_DIR
+                )
             )
-            tools.append(ToolSpec(tool=browser, needs_approval=False))
         return tools, rules
 
     async def _execute(self) -> None:

@@ -7,11 +7,13 @@ from botocore.exceptions import ClientError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from langchain_core.tools import tool
+from langgraph.checkpoint.memory import InMemorySaver
 
-from app.contracts import AgentEvent, Scope, Task, TaskStatus
-from app.contracts.interfaces import ToolSpec
+from app.contracts import AgentEvent, Scope, Task, TaskStatus, ToolOutcome
+from app.contracts.interfaces import StepDriver, StepSpec, ToolSpec
 from app.core.config import BEDROCK_THROTTLE_DELAYS, MAX_THROTTLE_WAIT
 from app.runtime import AgentRuntime, graph
+from app.runtime.trace import RunTrace
 
 
 @pytest.fixture
@@ -62,6 +64,128 @@ def test_each_observation_goes_back_to_model(task):
         ("a", "14시 면접"),
         ("b", "14시 면접"),
     ]
+
+
+@tool
+async def read_pages(limit: int) -> str:
+    """가상 문서를 한 장씩 조회한다."""
+    pytest.fail("단계형 도구는 일반 ToolNode에서 실행하지 않는다.")
+
+
+def test_mixed_tools_share_a_turn_and_match_original_ids(task):
+    driver = Mock(spec=StepDriver, model_calls=0)
+    driver.plan_one.return_value = "next"
+    driver.verify_one.return_value = False
+    driver.finish.return_value = "30쪽까지 확인", ToolOutcome.PARTIAL
+    factory = Mock(return_value=driver)
+    stepper = StepSpec(create=factory, max_steps=30, timeout=10)
+    request = AIMessage(
+        content="",
+        tool_calls=[
+            {"name": "read_calendar", "args": {}, "id": "a"},
+            {"name": "read_pages", "args": {"limit": 40}, "id": "b"},
+            {"name": "read_calendar", "args": {}, "id": "c"},
+        ],
+    )
+    model = model_with(request, AIMessage(content="완료"))
+    runtime = AgentRuntime(
+        model,
+        tools=[
+            ToolSpec(tool=read_calendar, needs_approval=False),
+            ToolSpec(tool=read_pages, needs_approval=False, stepper=stepper),
+        ],
+        max_model_calls=2,
+        max_tool_calls=3,
+    )
+    events = []
+    result = asyncio.run(runtime.run(task, on_event=events.append))
+    assert result.status == TaskStatus.COMPLETED
+    factory.assert_called_once_with({"limit": 40}, 0, 0)
+    assert driver.plan_one.await_count == driver.act_one.await_count == 30
+    assert driver.verify_one.call_count == 30
+    driver.finish.assert_awaited_once_with("step_limit")
+    driver.close.assert_awaited_once()
+    assert events[-1].tool_calls == 3 and events[-1].model_calls == 2
+    assert [(e.call_index, e.tool_outcome) for e in events if e.event_type == "tool_completed"] == [
+        (1, "unknown"),
+        (2, "partial"),
+        (3, "unknown"),
+    ]
+    assert "30쪽까지 확인" not in str(events)
+    messages = model.ainvoke.call_args.args[0]
+    assert [(m.tool_call_id, m.text) for m in messages if isinstance(m, ToolMessage)] == [
+        ("a", "14시 면접"),
+        ("b", "30쪽까지 확인"),
+        ("c", "14시 면접"),
+    ]
+
+
+def test_stepper_requires_read_only_tool_and_valid_arguments(task):
+    factory = Mock()
+    stepper = StepSpec(create=factory, max_steps=1, timeout=1)
+    with pytest.raises(ValueError, match="승인"):
+        ToolSpec(tool=read_pages, needs_approval=True, stepper=stepper)
+    model = model_with(lookup("bad", "read_pages"), AIMessage(content="쪽수를 알려 주세요."))
+    runtime = AgentRuntime(
+        model,
+        tools=[ToolSpec(tool=read_pages, needs_approval=False, stepper=stepper)],
+    )
+    events = []
+    assert asyncio.run(runtime.run(task, on_event=events.append)).status == TaskStatus.COMPLETED
+    feedback = model.ainvoke.await_args.args[0][-1]
+    assert feedback.tool_call_id == "bad" and "limit" in feedback.text
+    assert events[-1].tool_calls == 0
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize("allow_reopen", [False, True])
+def test_stop_during_planning_preserves_attempts_and_reopen_policy(task, allow_reopen):
+    planning = asyncio.Event()
+
+    async def wait_for_model():
+        planning.set()
+        await asyncio.Event().wait()
+
+    first = Mock(spec=StepDriver, model_calls=1)
+    first.plan_one.side_effect = wait_for_model
+    second = Mock(spec=StepDriver, model_calls=1)
+    second.plan_one.return_value = None
+    second.finish.return_value = "종료"
+    factory = Mock(side_effect=[first, second])
+    policy = StepSpec(create=factory, max_steps=2, timeout=10, allow_reopen=allow_reopen)
+    model = model_with(
+        AIMessage(content="", tool_calls=[{"name": "read_pages", "args": {"limit": 2}, "id": "p"}]),
+        AIMessage(content="완료"),
+    )
+    runtime = AgentRuntime(
+        model,
+        tools=[ToolSpec(tool=read_pages, needs_approval=False, stepper=policy)],
+        checkpointer=InMemorySaver(),
+    )
+
+    async def scenario():
+        events = []
+        trace = RunTrace(task, events.append)
+        worker = asyncio.create_task(runtime.run(task, trace=trace))
+        await asyncio.wait_for(planning.wait(), 2)
+        trace.suspended = True
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+        first.close.assert_awaited_once()
+        restored = RunTrace(task, events.append, run_id=trace.run_id, saved=trace.snapshot())
+        result = await runtime.run(task, trace=restored)
+        if allow_reopen:
+            assert result.status == TaskStatus.COMPLETED
+            factory.assert_called_with({"limit": 2}, 0, 1)
+            second.act_one.assert_not_awaited()
+        else:
+            assert result.status == TaskStatus.FAILED
+            factory.assert_called_once()
+            assert events[-2].event_type == "tool_failed"
+        assert events[-1].tool_calls == 1
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("voice", [False, True])
@@ -129,6 +253,7 @@ def test_tool_failure_is_not_reported_as_success(task):
     runtime = AgentRuntime(model, tools=[ToolSpec(tool=unavailable, needs_approval=False)])
     result = asyncio.run(runtime.run(task, on_event=events.append))
     assert [e.event_type for e in events[-3:]] == ["tool_started", "tool_failed", "task_failed"]
+    assert events[-2].tool_outcome == "unknown"
     assert events[-1].failure == result.message
     assert "내부 오류" not in str(events)
     assert result.status == TaskStatus.FAILED
@@ -219,12 +344,13 @@ def test_parallel_tool_calls_are_paired_in_completion_order(task):
     events = []
     release = asyncio.Event()
 
-    @tool
-    async def fetch(key: str) -> str:
+    @tool(response_format="content_and_artifact")
+    async def fetch(key: str) -> tuple[str, ToolOutcome]:
         """첫 번째 요청은 두 번째 요청의 종료 이벤트가 올 때까지 기다린다."""
         if key == "private-first":
             await asyncio.wait_for(release.wait(), timeout=2)
-        return key
+            return key, ToolOutcome.SUCCEEDED
+        return key, ToolOutcome.FAILED
 
     def observe(event):
         events.append(event)
@@ -245,6 +371,12 @@ def test_parallel_tool_calls_are_paired_in_completion_order(task):
         ("tool_completed", 2),
         ("tool_completed", 1),
     ]
+    assert [e.tool_outcome for e in events if e.event_type == "tool_completed"] == [
+        "failed",
+        "succeeded",
+    ]
+    history = model.ainvoke.await_args.args[0]
+    assert all(m.artifact is None for m in history if isinstance(m, ToolMessage))
     assert events[-1].tool_calls == 2
     assert "private-" not in str(events)
 
@@ -418,6 +550,7 @@ def test_cancellation_is_traced_and_propagated(task, stage):
         f"{stage}_cancelled",
         "task_cancelled",
     ]
+    assert events[-2].tool_outcome == ("unknown" if stage == "tool" else None)
 
 
 def test_unexpected_graph_error_closes_trace_and_propagates(task):

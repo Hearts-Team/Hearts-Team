@@ -6,6 +6,7 @@ from uuid import UUID
 from pydantic import AwareDatetime, NonNegativeFloat, NonNegativeInt, PositiveInt
 
 from ._base import Contract, NonBlank
+from .result import ToolOutcome
 
 
 class AgentEventType(StrEnum):
@@ -56,6 +57,8 @@ class AgentEvent(Contract, frozen=True):
     # 모델과 도구 각각의 호출 순번. 병렬 도구도 시작과 종료를 짝지을 수 있다.
     call_index: PositiveInt | None = None
     tool_name: NonBlank | None = None
+    # event_type은 실행 상태다. 도구 종료 시 확인한 업무 결과만 별도로 남긴다.
+    tool_outcome: ToolOutcome | None = None
     input_tokens: NonNegativeInt | None = None
     output_tokens: NonNegativeInt | None = None
 

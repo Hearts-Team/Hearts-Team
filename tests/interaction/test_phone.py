@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, ToolMessage
 
 from app.contracts import ApprovalStatus, Scope
+from app.contracts.interfaces import StepDriver
 from app.integration.connectors.kat import CallSpec, KatClient, KatSettings, normalize
 from app.interaction import phone
 from app.interaction.computer_use import agent
@@ -295,11 +296,15 @@ def wait_call(client, approval):
 
 @pytest.mark.parametrize("mixed", [False, True])
 def test_phone_resumes_into_browser(client, monkeypatch, fake, mixed):
-    browse = AsyncMock(return_value="공개 웹 결과")
-    monkeypatch.setattr(agent, "browse", browse)
+    driver = Mock(spec=StepDriver, model_calls=0)
+    driver.plan_one.return_value = "open"
+    driver.verify_one.return_value = True
+    driver.finish.return_value = "공개 웹 결과"
+    create = Mock(return_value=driver)
+    monkeypatch.setattr(agent, "BrowserDriver", create)
     model, path, approval = start_phone_run(client, monkeypatch, browser=True, mixed=mixed)
     assert not fake.events
-    browse.assert_not_awaited()
+    create.assert_not_called()
     other = {"approval_id": str(uuid4())}
     assert decide_run(client, path, other, True).status_code == 409
     assert decide_run(client, path, approval, "true").status_code == 422
@@ -318,7 +323,7 @@ def test_phone_resumes_into_browser(client, monkeypatch, fake, mixed):
         assert client.post("/kat/result", json=report, headers=headers).status_code == 200
     assert client.get(path).json()["status"] == "running"
     assert model.ainvoke.await_count == 1
-    browse.assert_not_awaited()
+    create.assert_not_called()
     # 클라이언트가 전화 상태를 폴링하지 않아도 서버가 종료를 확인한다.
     fake.state = "COMPLETED"
     view = wait_run(client, path, "completed")
@@ -329,7 +334,10 @@ def test_phone_resumes_into_browser(client, monkeypatch, fake, mixed):
     assert view["summary"]["tool_calls"] == 2
     assert view["summary"]["model_calls"] == 3
     assert len(fake.dials) == 1
-    browse.assert_awaited_once()
+    create.assert_called_once()
+    driver.act_one.assert_awaited_once()
+    driver.finish.assert_awaited_once_with(None)
+    driver.close.assert_awaited_once()
     assert phone_result(model) == {
         "outcome": "succeeded",
         "data": {
@@ -352,6 +360,37 @@ def phone_result(model):
     return json.loads(
         next(m for m in messages if isinstance(m, ToolMessage) and m.tool_call_id == "call1").text
     )
+
+
+@pytest.mark.parametrize(
+    ("reported", "expected"),
+    [
+        ("CONFIRMED", "succeeded"),
+        ("DECLINED", "failed"),
+        ("ALTERNATIVE", "partial"),
+        ("NEEDS_USER", "partial"),
+        ("UNKNOWN", "unknown"),
+    ],
+)
+def test_finished_call_and_business_outcome_are_independent(
+    client, monkeypatch, fake, reported, expected
+):
+    model, path, approval = start_phone_run(client, monkeypatch)
+    assert decide_run(client, path, approval, True).status_code == 200
+    headers, report = sample_report(wait_call(client, approval))
+    report["outcome"] = reported
+    assert client.post("/kat/result", json=report, headers=headers).status_code == 200
+    fake.state = "COMPLETED"
+    wait_run(client, path, "completed")
+    assert len(fake.dials) == 1
+    result = phone_result(model)
+    assert result["outcome"] == expected and result["data"]["outcome"] == reported
+    stream = client.get(path + "/events").text
+    events = [json.loads(s[6:]) for s in stream.splitlines() if s.startswith("data: ")]
+    assert [(e["event_type"], e["tool_outcome"]) for e in events if "tool_outcome" in e] == [
+        ("tool_completed", expected)
+    ]
+    assert report["summary"] not in stream
 
 
 def test_invalid_edits_do_not_consume_approval(client, monkeypatch, fake):
@@ -397,6 +436,7 @@ def test_rejected_phone_returns_to_model_without_dial(client, monkeypatch, fake)
     assert decide_run(client, path, approval, False).status_code == 200
     assert wait_run(client, path, "completed")["message"] == "최종 답변"
     assert phone_result(model)["data"] == {"approval": "rejected"}
+    assert "tool_outcome" not in client.get(path + "/events").text.split("event: result")[0]
     assert not fake.events
 
 

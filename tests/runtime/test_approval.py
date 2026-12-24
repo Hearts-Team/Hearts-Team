@@ -53,7 +53,7 @@ class Bank:
         self.block = False
         self.error = None
 
-    def spec(self, *, recover=True):
+    def spec(self, *, recover=True, wrong_operation=False):
         @tool
         async def pay(
             amount: int, memo: str = "", *, action: Annotated[Action, InjectedToolArg]
@@ -65,7 +65,9 @@ class Bank:
             if self.block:
                 await asyncio.Future()
             return ToolResult(
-                operation_id=action.operation_id, outcome="succeeded", data={"amount": amount}
+                operation_id=uuid4() if wrong_operation else action.operation_id,
+                outcome="succeeded",
+                data={"amount": amount},
             )
 
         async def check(action):
@@ -286,10 +288,12 @@ def test_other_calls_wait_for_the_approved_result(reopen, monkeypatch, bank):
     assert "보류" in held.text and len(bank.sent) == 1
 
 
-def test_invalid_arguments_and_lost_response(reopen, monkeypatch, bank):
-    bank.error = RuntimeError("private-detail")
+@pytest.mark.parametrize("wrong_operation", [False, True])
+def test_invalid_arguments_and_unverified_result(reopen, monkeypatch, bank, wrong_operation):
+    if not wrong_operation:
+        bank.error = RuntimeError("private-detail")
     model = script([call(amount="많이")], [call(id="p2", amount=3)], "확인하지 못했어요")
-    use(monkeypatch, model, bank.spec())
+    use(monkeypatch, model, bank.spec(wrong_operation=wrong_operation))
 
     async def scenario():
         async with reopen() as storage:
@@ -299,6 +303,10 @@ def test_invalid_arguments_and_lost_response(reopen, monkeypatch, bank):
             run.decide(ApprovalStatus.APPROVED)
             await until(lambda: run.result)
             await until(lambda: run.worker.done())
+            events = [json.loads(e[6:]) for e in run.events if e.startswith("data: ")]
+            assert [
+                (e["event_type"], e["tool_outcome"]) for e in events if "tool_outcome" in e
+            ] == [("tool_failed", "unknown")]
 
     asyncio.run(scenario())
     result = tool_result(model, "p2")
