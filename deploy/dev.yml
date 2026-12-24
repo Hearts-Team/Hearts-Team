@@ -100,6 +100,9 @@ Resources:
                     StringEquals:
                       bedrock:InferenceProfileArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/apac.amazon.nova-lite-v1:0
                 - Effect: Allow
+                  Action: bedrock:InvokeModel
+                  Resource: !Sub arn:${AWS::Partition}:bedrock:ap-northeast-2::foundation-model/amazon.titan-embed-text-v2:0
+                - Effect: Allow
                   Action: polly:SynthesizeSpeech
                   Resource: '*'
                   Condition:

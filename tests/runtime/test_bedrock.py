@@ -628,3 +628,31 @@ def test_web_search_answer_has_room_for_source_links(aws_client, monkeypatch):
         1024,
         3072,
     ]
+
+
+def test_public_data_answer_has_room_to_combine_results(aws_client, monkeypatch):
+    monkeypatch.setenv("PUBLIC_DATA_SEARCH", "keyword")
+    monkeypatch.setenv("PUBLIC_DATA_SERVICE_KEY", "fixture-only")
+    monkeypatch.setenv("PUBLIC_DATA_API_IDS", "15095047,15148225")
+    for name in ("HEARTS_MEMORY", "HEARTS_BROWSER", "EXA_API_KEY", "TAVILY_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    fetch = Mock(return_value=[{"parking": 4, "waitTime": 12}])
+    monkeypatch.setattr("app.integration.connectors.public_data._get", fetch)
+    calls = [
+        {"toolUse": {"toolUseId": name, "name": name, "input": {}}}
+        for name in ("kr_icn_parking", "kr_icn_departure_crowds")
+    ]
+    routing = response(calls[0], "tool_use")
+    routing["output"]["message"]["content"] = calls
+    converse = aws_client.return_value.converse
+    converse.side_effect = [routing, response({"text": "두 조회를 마쳤습니다."}, "end_turn")]
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1234)) as client:
+        run = client.post("/runs", json={"message": "인천공항 주차 현황과 출국장 혼잡도"}).json()
+        path = "/runs/" + run["run_id"]
+        client.get(path + "/events")
+        assert client.get(path).json()["status"] == "completed"
+    assert fetch.call_count == 2
+    assert [c.kwargs["inferenceConfig"]["maxTokens"] for c in converse.call_args_list] == [
+        1024,
+        3072,
+    ]
