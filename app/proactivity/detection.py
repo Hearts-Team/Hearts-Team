@@ -319,21 +319,33 @@ def track_usage() -> Iterator[UsageTracker]:
         active_usage.reset(token)
 
 
-async def _why_rejected(asker: Runnable) -> UnknownReason:
+async def _send(asker: Runnable, messages, delays: Iterator[float], sleep: Sleep) -> dict | None:
+    """기다리면 나아질 수 있는 실패는 delays의 간격으로 다시 시도한다. 끝내 안 되면 None이다."""
+    while True:
+        try:
+            return await asker.ainvoke(messages)
+        except Exception as error:
+            if not _is_transient(error):
+                raise
+            delay = next(delays, None)
+            if delay is None:
+                return None
+            await sleep(delay)
+
+
+async def _why_rejected(asker: Runnable, delays: Iterator[float], sleep: Sleep) -> UnknownReason:
     """거절된 까닭이 그 입력인지 모델 설정인지 짧은 입력을 보내 가린다.
 
     모델 ID가 틀려도, 입력이 너무 길어도 같은 ValidationException이 온다. 오류의 문구는 정해진
     값이 아니어서 언제든 바뀔 수 있으므로 문구로 가리지 않는다.
     """
     try:
-        await asker.ainvoke(PROBE)
+        reply = await _send(asker, PROBE, delays, sleep)
     except Exception as error:
-        if _is_transient(error):
-            # 아직 가리지 못했으므로 소식 탓으로 확정하지 않고 다음에 다시 묻는다.
-            return UnknownReason.NO_RESPONSE
         code = _error_code(error)
         raise ModelUnavailable(f"{code} (짧은 입력도 거절됨, 모델 설정 확인 필요)") from error
-    return UnknownReason.REJECTED
+    # 답이 없으면 아직 가리지 못한 것이므로 소식 탓으로 확정하지 않고 다음에 다시 묻는다.
+    return UnknownReason.NO_RESPONSE if reply is None else UnknownReason.REJECTED
 
 
 async def ask[Answer: BaseModel](
@@ -354,18 +366,13 @@ async def ask[Answer: BaseModel](
     with model_step():
         while True:
             try:
-                reply = await asker.ainvoke(messages)
+                reply = await _send(asker, messages, delays, sleep)
             except Exception as error:
                 if _error_code(error) == "ValidationException":
-                    return await _why_rejected(asker)
-                if not _is_transient(error):
-                    raise ModelUnavailable(_error_code(error)) from error
-                delay = next(delays, None)
-                if delay is None:
-                    return UnknownReason.NO_RESPONSE
-                await sleep(delay)
-                continue
-
+                    return await _why_rejected(asker, delays, sleep)
+                raise ModelUnavailable(_error_code(error)) from error
+            if reply is None:
+                return UnknownReason.NO_RESPONSE
             if reply["raw"].response_metadata.get("stopReason") == "max_tokens":
                 return UnknownReason.CUT_OFF
             if reply["parsed"] is not None:

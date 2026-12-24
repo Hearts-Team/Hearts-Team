@@ -294,7 +294,8 @@ def test_recoverable_failure_is_retried(results, waits):
         ([(GOOD, "max_tokens")] * 9, 1, "답이 출력 한도에서 끊김"),
         ([REJECTED, OK], 2, "모델이 입력을 거절함"),
         ([REJECTED, BROKEN], 2, "모델이 입력을 거절함"),
-        ([REJECTED, TIMEOUT], 2, "모델이 응답하지 않음"),
+        ([REJECTED, HTTP_429, OK], 3, "모델이 입력을 거절함"),
+        ([REJECTED] + [HTTP_429] * 9, 5, "모델이 응답하지 않음"),
     ],
 )
 def test_failure_ends_as_unknown_after_limited_calls(results, calls, reason):
@@ -311,10 +312,12 @@ def test_failure_that_needs_a_person_is_not_retried(code):
     assert len(model.prompts) == 1
 
 
-@pytest.mark.parametrize("second", [REJECTED, aws_error("AccessDeniedException")])
-def test_wrong_model_setting_is_not_blamed_on_the_notice(second):
+@pytest.mark.parametrize(
+    "later", [[REJECTED], [HTTP_429, REJECTED], [aws_error("AccessDeniedException")]]
+)
+def test_wrong_model_setting_is_not_blamed_on_the_notice(later):
     """짧은 입력까지 거절되면 소식이 아니라 설정이 틀린 것이다."""
-    model = ScriptedModel(REJECTED, second)
+    model = ScriptedModel(REJECTED, *later)
     with pytest.raises(ModelUnavailable, match="모델 설정 확인 필요"):
         ask_about(read(make_event({"비밀": 1})), model)
     assert model.prompts[1] == PROBE
