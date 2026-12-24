@@ -5,15 +5,19 @@ import logging
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from zoneinfo import ZoneInfo
 
 from botocore.exceptions import ClientError, HTTPClientError
 from botocore.exceptions import ConnectionError as BotoConnectionError
 from langchain_core.language_models import BaseChatModel
-from pydantic import BaseModel, Field, JsonValue
+from pydantic import AwareDatetime, BaseModel, Field, JsonValue
 
 from app.contracts import Event
 
 logger = logging.getLogger(__name__)
+
+# 사용자가 모두 한국에 있다고 본다. '오늘'처럼 시간대가 없는 표현을 이 시간대로 해석한다.
+USER_TIMEZONE = ZoneInfo("Asia/Seoul")
 
 # LLM 비용을 재기 전까지 쓰는 임시 한도. 단위는 글자 수다.
 MAX_VALUE = 4_000
@@ -168,7 +172,11 @@ class Meaning(BaseModel):
 
     needed: bool = Field(description="사용자가 알아야 하는 일인가")
     what: str = Field(description="무슨 일인지 한 문장")
-    deadline: str | None = Field(description="기한. 없으면 null")
+    # 시간대가 없으면 어느 순간인지 알 수 없으므로 형식이 틀린 답으로 본다.
+    deadline: AwareDatetime | None = Field(
+        description="소식에 적힌 기한. 예: 2030-04-09T18:00:00+09:00. 날짜만 있으면 그날 23:59. "
+        "소식에 기한이 없으면 null"
+    )
 
 
 @dataclass(frozen=True)
@@ -192,6 +200,7 @@ class ModelUnavailable(Exception):
 PROMPT = """사용자에게 온 소식을 읽고 사용자가 알아야 하는 일인지 판단하세요.
 모르고 지나가면 사용자에게 손해가 생기거나, 사용자가 해야 할 일을 놓치거나, 사용자의 계획이 어긋나는 소식만 알아야 하는 일입니다.
 광고, 읽을거리, 예정대로 진행되고 있다는 소식처럼 몰라도 달라지는 것이 없으면 알아야 하는 일이 아닙니다.
+시간대를 밝히지 않은 시각은 한국 시각(+09:00)입니다.
 
 서비스: {source}
 변화의 종류: {event_type}
@@ -223,7 +232,7 @@ def understand(
     prompt = PROMPT.format(
         source=event.source,
         event_type=event.event_type,
-        occurred_at=event.occurred_at.isoformat(),
+        occurred_at=event.occurred_at.astimezone(USER_TIMEZONE).isoformat(),
         text=notice.text,
     )
     asker = model.with_structured_output(Meaning, include_raw=True)

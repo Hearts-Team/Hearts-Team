@@ -1,8 +1,10 @@
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
 from botocore.exceptions import ClientError, ReadTimeoutError
 from langchain_core.messages import AIMessage
+from pydantic import ValidationError
 
 from app.contracts import Event, Scope
 from app.proactivity import detection
@@ -236,3 +238,24 @@ def test_no_notice_disappears_when_the_model_becomes_unavailable(caplog):
     assert pending == notices[2:]
     assert "소식 2개를 남겨 둠: ExpiredTokenException" in caplog.text
     assert "비밀" not in caplog.text
+
+
+def test_model_sees_when_it_happened_in_korean_time():
+    """UTC로는 4월 8일이지만 사용자에게는 4월 9일 아침이다. '오늘'의 날짜가 달라진다."""
+    event = make_event({}).model_copy(
+        update={"occurred_at": datetime(2030, 4, 8, 23, 30, tzinfo=UTC)}
+    )
+    model = ScriptedModel(OK)
+    understand(read(event), model, lambda _: None)
+    assert "2030-04-09T08:30:00+09:00" in model.prompts[0]
+
+
+@pytest.mark.parametrize("deadline", ["오늘 18시", "2030-04-09 18:00", "2030-04-09T18:00:00"])
+def test_deadline_without_timezone_is_rejected(deadline):
+    with pytest.raises(ValidationError):
+        Meaning(needed=True, what="서류 제출", deadline=deadline)
+
+
+def test_same_deadline_in_another_offset_is_the_same_moment():
+    seoul = Meaning(needed=True, what="제출", deadline="2030-04-09T18:00:00+09:00")
+    assert seoul.deadline == datetime(2030, 4, 9, 9, tzinfo=UTC)
