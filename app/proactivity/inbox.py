@@ -46,6 +46,11 @@ OPEN_FOR = timedelta(days=30)
 ENDED_FOR = timedelta(days=3)
 # LLM에 한 번에 보여 줄 사건의 수. 넘으면 최근 것만 보여 주고 로그로 알린다(임시값).
 MAX_CASES = 100
+# 언제까지 와야 하는지 적혀 있지 않은 답장이나 물건을 기다리는 기간(임시값).
+DEFAULT_WAIT = timedelta(days=3)
+# 기한이나 와야 할 시각이 지나도 이 기간 동안은 해결을 기다린다. 늦게 온 물건이나 답장을 그 일에
+# 이어 붙이고, 더 오래된 일은 새로 꺼내지 않는다(임시값).
+STALE_AFTER = timedelta(days=7)
 
 
 class _UtcDateTime(sa.TypeDecorator):
@@ -87,6 +92,18 @@ notices = sa.Table(
     # 나중에 온 소식이 같은 일인지 알아볼 단서. 원본에서 옮긴 것이라 원본과 함께 지운다.
     sa.Column("clues", sa.Text),
     sa.Column("deadline", _UtcDateTime),
+    # 사용자가 직접 가거나 참여하는 일정.
+    sa.Column("starts", _UtcDateTime),
+    sa.Column("ends", _UtcDateTime),
+    sa.Column("place", sa.Text),
+    # 앞서 정해진 것이 바뀌었다고 말하는 소식인가.
+    sa.Column("changed", sa.Boolean),
+    sa.Column("cancelled", sa.Boolean),
+    # 앞으로 와야 하는 것과, 오지 않으면 문제가 되는 시각.
+    sa.Column("awaiting", sa.Text),
+    sa.Column("wait_until", _UtcDateTime),
+    # 언제 오는지 적혀 있지 않아 DEFAULT_WAIT로 정했는가.
+    sa.Column("wait_guessed", sa.Boolean),
     sa.Column("judged_at", _UtcDateTime),
     # 사건은 따로 저장하지 않는다. 같은 case_id를 가진 소식들이 한 사건이다.
     sa.Column("case_id", sa.Uuid),
@@ -94,8 +111,20 @@ notices = sa.Table(
     sa.Column("maybe_case_id", sa.Uuid),
     sa.Column("case_reason", sa.Text),
     sa.Column("ended", sa.Boolean),
+    # 그 사건에서 기다리던 것이 이 소식으로 왔는가.
+    sa.Column("arrived", sa.Boolean),
+    # 기한까지 해야 했던 일을 마쳤다고 말하는가.
+    sa.Column("done", sa.Boolean),
+    # 늦게 처리한 소식의 기한이나 기다리는 것이, 뒤에 일어난 소식으로 이미 해결됐는가.
+    sa.Column("settled", sa.Boolean),
+    # 사건에 몇 번째로 넣었는가. 발생한 순서와 다를 수 있다.
+    sa.Column("case_order", sa.Integer),
+    # 그 사건의 앞 소식과 맞지 않는 내용.
+    sa.Column("mismatch", sa.Text),
     sa.Column("group_attempts", sa.Integer, nullable=False, server_default="0"),
     sa.Index("ix_proactivity_notices_case", "user_id", "assistant_id", "case_id"),
+    sa.Index("ix_proactivity_notices_deadline", "deadline"),
+    sa.Index("ix_proactivity_notices_wait_until", "wait_until"),
     sa.Index(
         "ix_proactivity_notices_resource",
         "user_id",
@@ -104,6 +133,23 @@ notices = sa.Table(
         "resource_id",
         "occurred_at",
     ),
+)
+# 소식 하나만 보아서는 알 수 없는 문제. 찾는 방법은 watch.py에 있다.
+signals = sa.Table(
+    "proactivity_signals",
+    metadata,
+    # 종류, 사건, 값으로 만든다. 같은 문제를 두 번 남기지 않는다.
+    sa.Column("key", sa.String(120), primary_key=True),
+    # 사건에 든 소식이 하나라도 지워지면 이유에 그 내용이 남지 않게 함께 지운다.
+    sa.Column("case_id", sa.Uuid, nullable=False),
+    sa.Column("other_case_id", sa.Uuid),
+    # 판단할 때 본 값. 달라지면 문제가 아니라고 했던 것을 다시 확인한다.
+    sa.Column("basis", sa.String(64)),
+    # 비어 있으면 LLM의 답을 아직 받지 못한 것이다.
+    sa.Column("verdict", sa.String(16)),
+    sa.Column("reason", sa.Text),
+    sa.Column("attempts", sa.Integer, nullable=False),
+    sa.Column("found_at", _UtcDateTime, nullable=False),
 )
 
 
@@ -125,6 +171,19 @@ class Record:
     reason: str | None
     what: str | None
     deadline: datetime | None
+    starts: datetime | None
+    ends: datetime | None
+    place: str | None
+    changed: bool | None
+    cancelled: bool | None
+    awaiting: str | None
+    wait_until: datetime | None
+    wait_guessed: bool | None
+    arrived: bool | None
+    done: bool | None
+    settled: bool | None
+    ended: bool | None
+    mismatch: str | None
 
 
 @dataclass(frozen=True)
@@ -139,7 +198,7 @@ class Case:
 
 
 # 뜻을 파악한 소식만 묶는다. 필요 없는 소식도 넣어야 그 일이 어디까지 진행됐고 끝났는지 알 수 있다.
-_GROUPED = (Outcome.NEEDED, Outcome.NOT_NEEDED)
+GROUPED = (Outcome.NEEDED, Outcome.NOT_NEEDED)
 
 
 def _record(row) -> Record:
@@ -152,8 +211,15 @@ def _event(row) -> Event:
     return Event(scope=scope, **{name: row[name] for name in Event.model_fields if name != "scope"})
 
 
+# 이 가운데 하나라도 앞으로 남아 있으면 그 일은 아직 끝나지 않았다고 본다.
+_AHEAD = ("deadline", "starts", "ends", "wait_until")
+
+
 def _in_progress(now: datetime) -> sa.Select:
-    """진행 중인 사건의 ID. 최근에 소식이 왔거나 기한이 남은 사건이다."""
+    """진행 중인 사건의 ID. 최근에 소식이 왔거나, 기한이나 일정이나 기다리는 것이 남은 사건이다.
+
+    남은 시각이 막 지난 사건도 넣는다. 늦게 온 물건이 바로 그때 도착한다.
+    """
     return (
         sa.select(notices.c.case_id)
         .where(notices.c.case_id.is_not(None))
@@ -161,10 +227,27 @@ def _in_progress(now: datetime) -> sa.Select:
         .having(
             sa.or_(
                 sa.func.max(notices.c.occurred_at) >= now - OPEN_FOR,
-                sa.func.max(notices.c.deadline) >= now,
+                *(sa.func.max(notices.c[name]) >= now - STALE_AFTER for name in _AHEAD),
             )
         )
     )
+
+
+def _ended(rows) -> bool:
+    """발생한 순서로 늘어놓은 소식들에서 그 일이 끝났는가.
+
+    마지막에 넣은 소식은 LLM이 사건 전체를 보고 답한 것이다. "납부 완료"가 독촉 문자보다 늦게
+    처리돼도 끝난 것을 알 수 있다.
+    """
+    return bool(rows[-1]["ended"] or max(rows, key=lambda row: row["case_order"])["ended"])
+
+
+def _entry(row, same_resource: bool = False) -> Entry:
+    names = (
+        *("source", "occurred_at", "what", "clues", "starts", "place", "deadline"),
+        *("awaiting", "wait_until"),
+    )
+    return Entry(**{name: row[name] for name in names}, same_resource=same_resource)
 
 
 def _no_mutes(scope: Scope) -> Collection[Mute]:
@@ -275,11 +358,17 @@ class Inbox:
             if result.retryable and attempts + 1 < MAX_ATTEMPTS:
                 return {"attempts": attempts + 1}
             return done | {"outcome": Outcome.UNKNOWN, "reason": result.reason.value}
+        wait_until = result.awaiting and (result.awaited_by or event.occurred_at + DEFAULT_WAIT)
         return done | {
             "outcome": Outcome.NEEDED if result.needed else Outcome.NOT_NEEDED,
-            "what": result.what,
-            "clues": result.clues,
-            "deadline": result.deadline,
+            "wait_until": wait_until,
+            "wait_guessed": bool(result.awaiting and not result.awaited_by),
+            **result.model_dump(
+                include={
+                    *("what", "clues", "deadline", "starts", "ends", "place", "changed"),
+                    *("cancelled", "awaiting"),
+                }
+            ),
         }
 
     async def group(self, model: BaseChatModel, sleep: Sleep = asyncio.sleep) -> UsageTracker:
@@ -290,7 +379,7 @@ class Inbox:
         with self._engine.connect() as conn:
             pending = conn.scalars(
                 sa.select(notices.c.event_id)
-                .where(notices.c.outcome.in_(_GROUPED), notices.c.case_id.is_(None))
+                .where(notices.c.outcome.in_(GROUPED), notices.c.case_id.is_(None))
                 .order_by(notices.c.occurred_at, notices.c.received_at)
             ).all()
         with track_usage() as usage:
@@ -317,6 +406,10 @@ class Inbox:
                     if self._open_cases(conn, row) != candidates:
                         # 기다리는 동안 지운 계정의 내용이 답의 이유에 남아 있을 수 있다.
                         continue
+                    if case_id := result.get("case_id"):
+                        last = sa.select(sa.func.max(notices.c.case_order))
+                        last = conn.scalar(last.where(notices.c.case_id == case_id))
+                        result["case_order"] = (last or 0) + 1
                     conn.execute(
                         notices.update()
                         .where(notices.c.event_id == event_id, notices.c.case_id.is_(None))
@@ -343,10 +436,10 @@ class Inbox:
             (
                 (case_id, found)
                 for case_id, found in cases.items()
-                if not found[-1]["ended"]
+                if not _ended(found)
                 or found[-1]["occurred_at"] >= now - ENDED_FOR
-                # 기한이 남았는데 끝났다고 했으면 모델이 틀렸을 수 있어 계속 보여 준다.
-                or any(row["deadline"] and row["deadline"] >= now for row in found)
+                # 남은 것이 있는데 끝났다고 했으면 모델이 틀렸을 수 있어 계속 보여 준다.
+                or any(row[name] and row[name] >= now for row in found for name in _AHEAD)
             ),
             key=lambda case: case[1][-1]["occurred_at"],
             reverse=True,
@@ -357,16 +450,7 @@ class Inbox:
         return [
             Candidate(
                 case_id,
-                [
-                    Entry(
-                        source=row["source"],
-                        occurred_at=row["occurred_at"],
-                        what=row["what"],
-                        clues=row["clues"],
-                        same_resource=all(row[name] == new[name] for name in target),
-                    )
-                    for row in found
-                ],
+                [_entry(row, all(row[name] == new[name] for name in target)) for row in found],
             )
             for case_id, found in shown[:MAX_CASES]
         ]
@@ -374,18 +458,36 @@ class Inbox:
     async def _group_one(self, row, candidates, model, sleep) -> dict[str, object]:
         """저장할 값을 돌려준다. case_id가 없으면 다음 group에서 다시 묶는다."""
         attempts = row["group_attempts"] + 1
-        answer = await match(
-            row["source"], row["occurred_at"], row["what"], row["clues"], candidates, model, sleep
-        )
+        answer = await match(_entry(row), candidates, model, sleep)
         alone = {"group_attempts": attempts, "case_id": uuid4()}
         if isinstance(answer, UnknownReason):
             if answer in RETRYABLE and attempts < MAX_ATTEMPTS:
                 return {"group_attempts": attempts}
             # 잘못 묶으면 소식이 묻히므로 모르면 새 사건으로 둔다.
             return alone | {"case_reason": f"묶지 못함: {answer.value}", "ended": False}
-        found = {"case_reason": answer.reason, "ended": answer.ended}
-        if answer.verdict == "same":
-            return alone | found | {"case_id": candidates[answer.case - 1].case_id}
+        same = answer.verdict == "same" and candidates[answer.case - 1]
+        # 사건에 더 나중에 일어난 소식이 있으면, 이 소식이 바라던 일은 이미 해결됐을 수 있다.
+        late = same and same.entries[-1].occurred_at > row["occurred_at"]
+        # 바라는 것이 없는 소식이면, 늦게 처리한 도착이나 완료 소식일 뿐이다.
+        hopes = row["awaiting"] or row["deadline"]
+        settled = bool(late and hopes and (answer.arrived or answer.done or answer.ended))
+        # 앞으로 있을 일정이나 기다릴 것을 알리는 소식으로 그 일이 끝날 수는 없다.
+        upcoming = row["starts"] and row["starts"] > row["occurred_at"] and not row["cancelled"]
+        ended = answer.ended and not upcoming and (settled or not row["awaiting"])
+        found = {"case_reason": answer.reason, "ended": ended}
+        if same:
+            found |= {
+                "case_id": same.case_id,
+                "arrived": answer.arrived and not settled,
+                "done": answer.done and not settled,
+                "settled": settled,
+                "mismatch": answer.mismatch,
+                # 서로 다른 내용이 남아 있으면 확인할 일이 있으므로 끝난 것이 아니다.
+                "ended": ended and not answer.mismatch,
+            }
+            if row["changed"] and row["starts"] is None and answer.starts:
+                found |= {"starts": answer.starts, "ended": False}
+            return alone | found
         if answer.verdict == "maybe":
             return alone | found | {"maybe_case_id": candidates[answer.case - 1].case_id}
         return alone | found
@@ -405,7 +507,7 @@ class Inbox:
             Case(
                 case_id=case_id,
                 records=[_record(row) for row in members],
-                ended=bool(members[-1]["ended"]),
+                ended=_ended(members),
                 maybe_same_as=frozenset(
                     row["maybe_case_id"] for row in members if row["maybe_case_id"]
                 ),
@@ -437,7 +539,14 @@ class Inbox:
         """
         now = self._now()
         over = notices.c.case_id.is_not(None) & notices.c.case_id.not_in(_in_progress(now))
+        # 진행 중인 사건에 새 소식을 이어 붙이고 문제를 찾는 데 쓰는 글.
+        kept = [notices.c[name] for name in ("what", "place", "awaiting", "mismatch")]
         with self._engine.begin() as conn:
+            conn.execute(
+                signals.update()
+                .where(signals.c.found_at <= now - PAYLOAD_RETENTION)
+                .values(reason=None)
+            )
             return conn.execute(
                 notices.update()
                 .where(
@@ -446,25 +555,41 @@ class Inbox:
                         notices.c.payload.is_not(None),
                         notices.c.clues.is_not(None),
                         notices.c.case_reason.is_not(None),
-                        notices.c.what.is_not(None) & over,
+                        sa.or_(*(column.is_not(None) for column in kept)) & over,
                     ),
                 )
                 .values(
                     payload=sa.null(),
                     clues=None,
                     case_reason=None,
-                    what=sa.case((over, None), else_=notices.c.what),
+                    **{column.name: sa.case((over, None), else_=column) for column in kept},
                 )
             ).rowcount
 
     def forget(self, scope: Scope) -> int:
         """연결을 끊은 계정의 원본, 결과, 기록을 모두 지운다."""
         with self._engine.begin() as conn:
+            touched = list(
+                conn.scalars(
+                    sa.select(notices.c.case_id)
+                    .where(_belongs_to(scope), notices.c.case_id.is_not(None))
+                    .distinct()
+                )
+            )
+            conn.execute(
+                signals.delete().where(
+                    signals.c.case_id.in_(touched) | signals.c.other_case_id.in_(touched)
+                )
+            )
             deleted = conn.execute(notices.delete().where(_belongs_to(scope))).rowcount
-            # 다른 계정의 소식을 묶은 이유에도 지운 소식의 내용이 적혀 있을 수 있다.
+            # 다른 계정의 소식을 묶은 이유에는 비교한 모든 사건의 내용이 있을 수 있고, 맞지 않는
+            # 점에는 같은 사건의 내용이 있다.
             conn.execute(
                 notices.update()
                 .where(_same_person(scope.user_id, scope.assistant_id))
                 .values(case_reason=None)
+            )
+            conn.execute(
+                notices.update().where(notices.c.case_id.in_(touched)).values(mismatch=None)
             )
             return deleted
