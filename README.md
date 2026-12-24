@@ -27,6 +27,7 @@ docker compose up --build api
 
 - [담당 영역과 디렉터리](docs/architecture.md)
 - [새 도구 만들기 · 공통 Tool 실행 프레임워크](docs/tool-framework.md)
+- [공공 API 120개 · 도구 검색과 Titan 임베딩](docs/public-api-catalog.md)
 - [공통 데이터와 인터페이스 설계 범위](docs/interfaces.md)
 - [Python 개발 환경, 테스트, 브랜치 사용법](docs/development.md)
 

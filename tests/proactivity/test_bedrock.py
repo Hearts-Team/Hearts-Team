@@ -6,6 +6,7 @@
 import asyncio
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
 import boto3
@@ -14,6 +15,7 @@ import sqlalchemy as sa
 from botocore.exceptions import ClientError
 
 from app.core.bedrock_limiter import shared_limiter
+from app.core.config import BEDROCK_CONCURRENCY
 from app.core.llm import create_bedrock_model
 from app.core.usage import active_usage
 from app.proactivity.detection import track_usage
@@ -85,7 +87,7 @@ def run(scenario):
 
 
 @pytest.mark.parametrize("work", ["judge", "group"])
-def test_waits_for_a_slot_while_chat_and_browser_use_both(open_inbox, converse, work):
+def test_waits_for_a_slot_while_chat_and_browser_fill_capacity(open_inbox, converse, work):
     inbox = inbox_with(open_inbox, 1)
     release = threading.Event()
 
@@ -99,22 +101,26 @@ def test_waits_for_a_slot_while_chat_and_browser_use_both(open_inbox, converse, 
             await inbox.judge(create_bedrock_model())
         converse.reset_mock()
         converse.side_effect = send
+        # CI에서도 SDK 대역을 실행할 스레드가 충분해야 공통 제한기의 대기를 검증할 수 있다.
+        limit = BEDROCK_CONCURRENCY
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=limit + 1))
         others = [
-            asyncio.create_task(create_bedrock_model(browser=browser).ainvoke("hi"))
-            for browser in (False, True)
+            asyncio.create_task(create_bedrock_model(browser=i % 2 == 1).ainvoke("hi"))
+            for i in range(limit)
         ]
-        while converse.call_count < 2:
-            await asyncio.sleep(0.001)
-
-        ours = asyncio.create_task(getattr(inbox, work)(create_bedrock_model()))
-        # 우리가 기다리는 동안에도 다른 비동기 작업은 계속 진행된다.
-        for _ in range(20):
-            await asyncio.sleep(0.001)
-        assert converse.call_count == 2 and not ours.done()
-
-        release.set()
+        try:
+            async with asyncio.timeout(3):
+                while converse.call_count < limit:
+                    await asyncio.sleep(0.001)
+            ours = asyncio.create_task(getattr(inbox, work)(create_bedrock_model()))
+            # 우리가 기다리는 동안에도 다른 비동기 작업은 계속 진행된다.
+            for _ in range(20):
+                await asyncio.sleep(0.001)
+            assert converse.call_count == limit and not ours.done()
+        finally:
+            release.set()
         await asyncio.gather(*others, ours)
-        assert converse.call_count == 3
+        assert converse.call_count == limit + 1
 
     run(scenario)
 
