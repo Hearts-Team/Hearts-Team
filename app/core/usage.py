@@ -11,6 +11,7 @@ from .bedrock_limiter import RequestTiming, is_throttled
 # 서울 리전 표준 추론의 토큰당 나노달러 (입력, 출력). 출처와 기준일은 docs/interfaces.md.
 _PRICES = {
     ("ap-northeast-2", "global.amazon.ergo-1.0"): (1000, 3000),
+    ("ap-northeast-2", "global.amazon.nova-2-lite-v1:0"): (360, 2960),
     ("ap-northeast-2", "apac.amazon.nova-lite-v1:0"): (71, 284),
 }
 

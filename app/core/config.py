@@ -54,7 +54,7 @@ class BedrockConfig:
             )
 
         key = "BEDROCK_BROWSER_MODEL_ID" if browser else "BEDROCK_MODEL_ID"
-        default = "apac.amazon.nova-lite-v1:0" if browser else "global.amazon.ergo-1.0"
+        default = "global.amazon.nova-2-lite-v1:0" if browser else "global.amazon.ergo-1.0"
         model_id = os.getenv(key, default).strip()
         if not model_id:
             raise BedrockConfigError(f"{key}가 비어 있습니다.")
