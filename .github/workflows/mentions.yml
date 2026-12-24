@@ -1,0 +1,33 @@
+name: Mentions
+
+on:
+  pull_request:
+    types: [opened, edited]
+  issue_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+  pull_request_review_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  slack:
+    # 포크에서 온 PR에는 비밀값이 전달되지 않으므로 실행하지 않는다.
+    if: >-
+      contains(github.event.comment.body || github.event.review.body || github.event.pull_request.body, '@')
+      && (github.event_name == 'issue_comment'
+      || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # PR의 코드가 아니라 dev의 스크립트를 실행한다.
+      - uses: actions/checkout@v7
+        with:
+          ref: dev
+          persist-credentials: false
+      - run: python3 tools/notify_mentions.py
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
