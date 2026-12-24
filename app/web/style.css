@@ -92,6 +92,7 @@ dt { font-size:13px; color:#686f7e; gap:7px }
 dt svg:not([viewBox]) { width:16px; height:16px }
 dd { font:600 19px/1.35 ui-monospace,monospace; margin-top:6px; letter-spacing:-.035em }
 #usage { font-size:12px; margin-top:8px }
+#bedrockTiming { font-size:12px; color:var(--muted); white-space:pre-line; font-variant-numeric:tabular-nums }
 #bedrockUsage { font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums }
 #bedrockUsage details { margin:10px 0 0; border-top:1px solid var(--line); font-size:12px }
 #bedrockUsage summary { padding:10px 0 4px; font-size:13px; color:var(--ink) }

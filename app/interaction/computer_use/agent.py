@@ -108,10 +108,10 @@ class PreviewModel:
                     except ClientError as exc:
                         if not _retryable(exc) or attempt == 5:
                             raise
-                        delay = min(24, 2 ** (attempt + 1)) + random.random()
+                        delay = min(24, 2 ** (attempt + 1))
                         logger.info("Bedrock busy, retry %d", attempt + 1)
                         self.report("모델이 혼잡해 잠시 기다리고 있어요", None, None)
-                        await defer_retry(delay, fallback=asyncio.sleep)
+                        await defer_retry(delay, jitter=random.random(), fallback=asyncio.sleep)
 
         return RunnableLambda(invoke)
 
@@ -206,7 +206,7 @@ class Planner:
                             raise
                         if attempt or self.calls >= MAX_BROWSER_MODEL_CALLS:
                             raise StopBrowsing("model_busy") from None
-                        await defer_retry(0.5 + random.random() * 0.5, fallback=asyncio.sleep)
+                        await defer_retry(0.5, jitter=random.random() * 0.5, fallback=asyncio.sleep)
         except StopBrowsing:
             raise
         except BedrockQueueTimeout:

@@ -46,6 +46,15 @@ class BedrockUsage(Contract, frozen=True):
     models: tuple[ModelUsage, ...]
 
 
+class BedrockTiming(Contract, frozen=True):
+    """실행 중 각 전송 시도에서 관측한 시간의 합계. 한 대기 구간은 한 번만 센다."""
+
+    shared_wait_ms: NonNegativeFloat
+    retry_wait_ms: NonNegativeFloat
+    queue_wait_ms: NonNegativeFloat
+    sdk_response_ms: NonNegativeFloat
+
+
 class AgentEvent(Contract, frozen=True):
     task_id: UUID
     run_id: UUID
@@ -66,5 +75,6 @@ class AgentEvent(Contract, frozen=True):
     model_calls: NonNegativeInt | None = None
     tool_calls: NonNegativeInt | None = None
     bedrock: BedrockUsage | None = None
+    bedrock_timing: BedrockTiming | None = None
     failure: NonBlank | None = None
     failure_code: NonBlank | None = None

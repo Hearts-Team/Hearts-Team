@@ -53,6 +53,25 @@ def retry_after(exc: ClientError) -> float:
 
 
 @dataclass
+class RequestTiming:
+    """같은 실행 안에서만 공유한다. 시간은 이벤트 루프의 단조 시계로 잰다."""
+
+    observed: bool = False
+    shared_wait: float = 0
+    retry_wait: float = 0
+    queue_wait: float = 0
+    sdk_response: float = 0
+
+    def record_wait(self, start: float, end: float, cooldown: float, retry: float) -> None:
+        # 공용 대기와 겹치는 개별 대기는 제외한다. 남은 시간은 전송 순서·자리 대기다.
+        shared_end = min(end, max(start, cooldown))
+        retry_end = min(end, max(shared_end, retry))
+        self.shared_wait += shared_end - start
+        self.retry_wait += retry_end - shared_end
+        self.queue_wait += end - retry_end
+
+
+@dataclass
 class WaitBudget:
     """한 모델 판단의 전송 전 대기만 누적한다. SDK 응답과 도구 실행 시간은 제외한다."""
 
@@ -60,6 +79,7 @@ class WaitBudget:
     waited: float = 0
     sent: int = 0
     retry_at: float = 0
+    retry_jitter: float = 0
 
     @property
     def remaining(self) -> float:
@@ -80,18 +100,21 @@ def wait_scope(budget: WaitBudget | None = None):
         _current.reset(token)
 
 
-async def defer_retry(delay: float, *, fallback: Callable[[float], Awaitable[None]]) -> None:
+async def defer_retry(
+    delay: float, *, jitter: float = 0, fallback: Callable[[float], Awaitable[None]]
+) -> None:
     """전송 시각만 예약한다. 공용 제한기를 거치지 않는 모델만 직접 기다린다."""
     budget = _current.get()
     if budget is not None:
-        if delay >= budget.remaining:
+        if delay + jitter >= budget.remaining:
             raise BedrockQueueTimeout
         if budget.sent:
             budget.retry_at = asyncio.get_running_loop().time() + delay
+            budget.retry_jitter = jitter
             return
-    await fallback(delay)
+    await fallback(delay + jitter)
     if budget is not None:
-        budget.waited += delay
+        budget.waited += delay + jitter
 
 
 @dataclass
@@ -117,10 +140,14 @@ class _Model:
         self.active -= 1
         self.last_finish = asyncio.get_running_loop().time()
         if is_throttled(error):
-            step = min(self.failures, len(BEDROCK_THROTTLE_DELAYS) - 1)
-            delay = max(BEDROCK_THROTTLE_DELAYS[step], retry_after(error))
-            self.cooldown_until = max(self.cooldown_until, self.last_finish + delay)
-            self.failures += 1
+            # 대기가 시작되기 전에 함께 보낸 요청들은 한 번만 단계를 올린다.
+            if started >= self.cooldown_until:
+                step = min(self.failures, len(BEDROCK_THROTTLE_DELAYS) - 1)
+                self.cooldown_until = self.last_finish + BEDROCK_THROTTLE_DELAYS[step]
+                self.failures += 1
+            # 늦게 도착한 거절도 AWS가 명시한 최소 대기 시각은 지킨다.
+            if after := retry_after(error):
+                self.cooldown_until = max(self.cooldown_until, self.last_finish + after)
         elif completed and error is None and started >= self.cooldown_until:
             # 먼저 시작했던 요청의 늦은 성공으로 새 대기를 해제하지 않는다.
             self.failures = 0
@@ -132,10 +159,16 @@ class _Ticket:
     retry: bool
     retry_at: float
     deadline: float
+    jitter: float
+
+    @property
+    def retry_ready_at(self) -> float:
+        # 공용 대기가 연장되어도 재시도마다 한 번 뽑은 분산 시간을 유지한다.
+        return max(self.retry_at, self.model.cooldown_until) + self.jitter
 
     @property
     def ready_at(self) -> float:
-        return max(self.retry_at, self.model.next_start, self.model.cooldown_until)
+        return max(self.retry_ready_at, self.model.next_start)
 
 
 class BedrockLimiter:
@@ -156,13 +189,15 @@ class BedrockLimiter:
         prefer_retry = model.first_streak >= BEDROCK_FIRST_BURST
         return next((t for t in ready if t.model is model and t.retry == prefer_retry), ready[0])
 
-    async def _acquire(self, model: _Model) -> float:
+    async def _acquire(self, model: _Model, timing: RequestTiming | None) -> float:
         loop = asyncio.get_running_loop()
         budget = _current.get() or WaitBudget(limit=self.timeout)
         entered = loop.time()
         budget.limit = min(self.timeout, budget.limit)
         deadline = entered + budget.remaining
-        ticket = _Ticket(model, budget.sent > 0, budget.retry_at, deadline)
+        ticket = _Ticket(model, budget.sent > 0, budget.retry_at, deadline, budget.retry_jitter)
+        if timing is not None:
+            timing.observed = True
         self._pending.append(ticket)
         try:
             while True:
@@ -184,31 +219,44 @@ class BedrockLimiter:
                     else:
                         model.first_streak = 0
                     budget.sent += 1
+                    budget.retry_at = budget.retry_jitter = 0
                     return now
                 # 다른 요청의 종료·취소 또는 내 전송 가능 시각 중 먼저 온 쪽에서 다시 판단한다.
                 self._changed.clear()
                 wake = ready_at if ready_at > now else deadline
+                # 깨어났을 때는 다른 요청의 429로 대기 종료 시각이 바뀌었을 수 있다.
+                cooldown, retry = model.cooldown_until, ticket.retry_ready_at
                 try:
                     async with asyncio.timeout_at(wake):
                         await self._changed.wait()
                 except TimeoutError:
                     pass
+                finally:
+                    if timing is not None:
+                        timing.record_wait(now, loop.time(), cooldown, retry)
         finally:
             budget.waited += loop.time() - entered
             self._pending.remove(ticket)
             self._changed.set()
 
     @asynccontextmanager
-    async def request(self, model_id: str):
+    async def request(self, model_id: str, *, timing: RequestTiming | None = None):
         """요청 하나의 응답 또는 스트림의 각 읽기를 반환된 wait로 기다린다."""
         model = self._models[model_id]
-        started = await self._acquire(model)
+        started = await self._acquire(model, timing)
+        loop = asyncio.get_running_loop()
         pending: asyncio.Future | None = None
 
         async def wait[T](call: Awaitable[T]) -> T:
             nonlocal pending
+            before = loop.time()
             pending = asyncio.ensure_future(call)
-            return await asyncio.shield(pending)
+            try:
+                return await asyncio.shield(pending)
+            finally:
+                # 스트림 조각 사이에 소비자가 처리한 시간은 응답 대기에 넣지 않는다.
+                if timing is not None:
+                    timing.sdk_response += loop.time() - before
 
         def release(task: asyncio.Future | None) -> None:
             self._active -= 1

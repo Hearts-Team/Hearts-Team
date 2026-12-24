@@ -52,9 +52,10 @@ async def retry_throttled[T](
                     raise
                 if attempt == len(delays):
                     raise BedrockRetryExhausted(exc.response, exc.operation_name) from exc
-                delay = max(delays[attempt] + random.random(), retry_after(exc))
-                if delay >= budget.remaining:
+                delay = max(delays[attempt], retry_after(exc))
+                jitter = random.random()
+                if delay + jitter >= budget.remaining:
                     raise BedrockRetryExhausted(exc.response, exc.operation_name) from exc
                 last_rejection = exc
                 logger.info("Bedrock %s 요청 제한, 재시도 %d", exc.operation_name, attempt + 1)
-                await defer_retry(delay, fallback=sleep)
+                await defer_retry(delay, jitter=jitter, fallback=sleep)

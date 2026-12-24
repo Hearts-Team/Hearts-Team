@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import random
 import re
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -386,7 +387,8 @@ async def _send(asker: Runnable, messages, delays: Iterator[float], sleep: Sleep
             if delay is None:
                 raise
             if sleep is asyncio.sleep:
-                await defer_retry(delay, fallback=sleep)
+                jitter = random.random() if is_throttled(error) else 0
+                await defer_retry(delay, jitter=jitter, fallback=sleep)
             else:
                 await sleep(delay)
 

@@ -6,7 +6,7 @@ from langchain_core.messages import ToolMessage
 
 from .bedrock_limiter import shared_limiter
 from .config import SEARCH_ANSWER_MAX_TOKENS, BedrockConfig
-from .usage import track_request
+from .usage import current_timing, track_request
 
 
 class _LimitedBedrock(ChatBedrockConverse):
@@ -24,7 +24,7 @@ class _LimitedBedrock(ChatBedrockConverse):
             if message.name == "web_search":
                 kwargs.setdefault("max_tokens", SEARCH_ANSWER_MAX_TOKENS)
                 break
-        async with shared_limiter().request(self.model_id) as wait:
+        async with shared_limiter().request(self.model_id, timing=current_timing()) as wait:
             with track_request(self.region_name, self.model_id) as usage:
                 result = await wait(super()._agenerate(messages, stop, run_manager, **kwargs))
                 if result.generations:
@@ -32,7 +32,7 @@ class _LimitedBedrock(ChatBedrockConverse):
                 return result
 
     async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
-        async with shared_limiter().request(self.model_id) as wait:
+        async with shared_limiter().request(self.model_id, timing=current_timing()) as wait:
             with track_request(self.region_name, self.model_id) as usage:
                 chunks = super()._astream(messages, stop, run_manager, **kwargs)
                 while (chunk := await wait(anext(chunks, None))) is not None:
