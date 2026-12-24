@@ -29,9 +29,12 @@ def test_catalog_distinct_sources_and_schemas():
         assert source["dev_approval"] == "자동승인" and source["dev_quota"] > 0
         assert source["url"] == f"https://www.data.go.kr/data/{source['id']}/openapi.do"
         req = t["request"]
-        assert req["method"] == "GET" and re.fullmatch(
-            r"https://apis\.data\.go\.kr/[\w./-]+", req["url"]
-        )
+        if source["id"] in {"15113968", "15098547", "15081808"}:
+            assert req["method"] == ("POST" if source["id"] == "15081808" else "GET")
+            assert re.fullmatch(r"https://api\.odcloud\.kr/api/[\w./-]+", req["url"])
+        else:
+            assert req["method"] == "GET"
+            assert re.fullmatch(r"https://apis\.data\.go\.kr/[\w./-]+", req["url"])
         schema = t["input_schema"]
         fields = schema["properties"].keys()
         assert req["aliases"].keys() <= fields and set(schema["required"]) <= fields

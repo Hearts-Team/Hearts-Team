@@ -1,19 +1,23 @@
-# 공공 API 120개와 도구 선택
+# 공공 API 134개와 도구 선택
 
 키워드 검색과 Titan 벡터 검색을 병렬로 실행한다. 각 검색에서 상위 3개씩 가져와 중복을 제거한 공공 API 명세를 기존 도구와 함께 모델에 전달한다. 한 질문에 추가되는 공공 API는 최대 6개다. 모델이 조회할 도구와 인자를 고른다. 후보에 들어도 모델이 선택하지 않으면 호출하지 않는다.
 
 예를 들어 “용인에서 커트 잘하는 미용실 찾아줘”로 전체 목록을 검색하면 두 방식 모두 상가 반경 조회와 미용업 인허가 조회를 찾는다. 겹친 두 도구를 한 번씩만 포함해 총 4개를 전달한다. 반경 조회에는 좌표와 반경, 인허가 조회에는 개방 자치단체 코드가 필요하다. 자료만으로 커트 실력이나 후기는 알 수 없다. 확인되지 않은 코드를 지어내지 않고 웹 검색이나 추가 질문을 활용한다.
 
 - [입력 명세, 요청 매핑과 출력 허용 필드](../app/integration/catalog/tools.jsonl) · [Titan 벡터](../app/integration/catalog/titan-v2-512.jsonl) · [검색 로직](../app/integration/tool_registry.py) · [도구 등록](../app/integration/public_tools.py)
-- [API별 원문과 개발계정 트래픽](#서비스-목록) · [서비스별 질문 120건](../tests/integration/catalog_queries.jsonl) · [기존 질문 32건](../tests/integration/tool_queries.jsonl)
+- [API별 원문과 개발계정 트래픽](#서비스-목록) · [서비스별 질문 134건](../tests/integration/catalog_queries.jsonl) · [기존 질문 32건](../tests/integration/tool_queries.jsonl)
 
 ## 사용 조건과 확인 범위
 
-2026-12-24 공공데이터포털에서 비용 무료, 이용허락범위 제한 없음, 개발계정 자동승인으로 표시된 서비스만 선별했다. 서비스 ID와 기본 경로가 각각 120개다. 각 서비스의 GET 기능 하나를 골라 70개는 Swagger, 50개는 상세 페이지의 요청·응답 표에서 명세를 작성했다. 개발용도 서비스별 활용 신청과 인증키가 필요하다. 운영계정은 89개가 자동승인, 31개가 심의승인이다. 최신 조건과 한도는 아래 서비스 링크에서 확인한다.
+2026-12-24 공공데이터포털에서 비용 무료, 이용허락범위 제한 없음, 개발계정 자동승인으로 표시된 서비스만 선별했다. 서비스 ID와 기본 경로가 각각 134개다. 79개는 Swagger, 55개는 상세 페이지의 요청·응답 표에서 명세를 작성했다. 개발용도 서비스별 활용 신청과 인증키가 필요하다. 운영계정은 100개가 자동승인, 34개가 심의승인이다. 최신 조건과 한도는 아래 서비스 링크에서 확인한다.
 
-공개 사실을 추려 답변 생성에 쓸 수 있다고 판단한 목록이다. 기관별 LLM 전송 승인을 따로 받지 않았다. [공공데이터포털 이용정책](https://www.data.go.kr/ugs/selectPortalPolicyView.do)에 따라 제3자 권리가 포함된 자료의 권리는 별도로 확인한다. 이미지, 대표자명, 연락처, 원문 문서 등은 출력 허용 목록에서 제외했다. 허용 필드 안에 개인정보나 권리 제한 자료가 섞이는지 실제 응답으로 확인한 서비스부터 활성화한다.
+공개 사실을 추려 답변 생성에 쓸 수 있다고 판단한 목록이다. 기관별 LLM 전송 승인을 따로 받지 않았다. [공공데이터포털 이용정책](https://www.data.go.kr/ugs/selectPortalPolicyView.do)에 따라 제3자 권리가 포함된 자료의 권리는 별도로 확인한다. 이미지, 대표자명, 연락처, 원문 문서 등은 출력 허용 목록에서 제외했다.
 
-포털의 명세와 모의 응답을 검증했다. 실제 인증키로 120개 서비스의 응답을 검증하지 않았다. [공통 커넥터](../app/integration/connectors/public_data.py)는 고정된 apis.data.go.kr HTTPS 경로로 GET을 보내고 JSON에서 허용한 필드와 출처만 최대 5건 전달한다. XML, 비정상 응답, 512 KiB 초과 응답은 사용하지 않는다. 결과가 비어도 실제로 대상이 없다고 단정하지 않는다.
+공용 dev에 선정한 50개는 개발계정으로 활용 승인을 받았다. 본문에서 **굵게 표시한 도구**가 대상이다. 아래 표는 선정 당시의 목록이며 실제 실행 범위는 서버 환경 변수로 제한한다. [활용신청 현황](https://www.data.go.kr/iim/api/selectAcountList.do)에서 승인 상태와 만료일을 확인한다. 운영 전환 시 별도로 조건을 확인한다.
+
+[공통 커넥터](../app/integration/connectors/public_data.py)는 고정된 HTTPS 경로만 사용한다. `apis.data.go.kr`은 GET으로 JSON 또는 지정한 8개 서비스의 XML을 읽는다. `api.odcloud.kr`은 정부24와 청약홈에 GET을 사용하고 국세청 사업자 상태 조회만 공개 사업자등록번호 한 건을 POST로 보낸다. 인증키, 사업자번호, 원본 응답은 모델의 도구 결과에 포함하지 않는다. 허용한 필드와 출처만 최대 5건 전달한다. 리디렉션, DTD가 있는 XML, 512 KiB 초과 응답은 거부한다.
+
+빈 응답으로 대상이 없다고 단정하지 않는다. 예를 들어 시외버스는 터미널명으로 ID를 확인한 뒤 두 ID로 [당일 시간표](https://www.data.go.kr/data/15098541/openapi.do)를 조회한다. 터미널 검색 성공만으로 운행 여부를 알 수 없다. 에어코리아는 영문 측정소명을 받는다. 시각과 농도가 확인되지 않으면 수치를 추정하지 않는다.
 
 ## 실행
 
@@ -24,7 +28,7 @@ uv run --locked python -m tools.public_catalog search '인천공항 주차 가�
 uv run --locked python -m tools.public_catalog evaluate
 ```
 
-[Playground](../README.md#hearts-agent-playground)의 Bedrock 실행에서는 기본으로 공공 조회가 꺼져 있다. 계정이 선택되지 않은 실행에 한해 다음 서버 환경 변수를 읽는다. 키를 소스나 대화에 넣지 않는다.
+[Playground](../README.md#hearts-agent-playground)의 Bedrock 실행에서는 인증키와 승인 ID를 모두 설정해야 공공 조회가 켜진다. 계정이 선택되지 않은 실행에 한해 다음 서버 환경 변수를 읽는다. 키를 소스나 대화에 넣지 않는다.
 
 | 변수 | 동작 |
 | --- | --- |
@@ -37,9 +41,9 @@ uv run --locked python -m tools.public_catalog evaluate
 3. 각 검색에서 양수 점수를 받은 상위 3개만 사용한다. 키워드 1위, 벡터 1위, 키워드 2위, 벡터 2위 순서로 번갈아 넣는다. 같은 도구 이름이 다시 나오면 건너뛴다. 4위 이하로 채우지 않는다. Titan 검색이 실패하거나 2초를 넘기면 이미 찾은 키워드 후보만 쓴다.
 4. [Runtime](../app/runtime/runs.py)이 도구 명세를 등록하고 [공통 실행 규칙](tool-framework.md)을 적용한다. 서로 독립적인 일반 조회는 병렬로 실행할 수 있다. 모델이 호출할 때 서비스 허용 목록을 다시 확인한다.
 
-서울에서 [Titan Text Embeddings V2](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-embed-text.html)로 분류, 설명, 예시를 임베딩했다. 총 5,958 입력 토큰으로 정규화한 512차원 벡터 120개를 생성했다. 벡터는 소수점 7자리까지 저장한다. 텍스트 해시와 벡터의 이름, 차원, 길이를 로드할 때 확인한다.
+서울에서 [Titan Text Embeddings V2](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-embed-text.html)로 분류, 설명, 예시를 임베딩했다. 총 6,948 입력 토큰으로 정규화한 512차원 벡터 134개를 생성했다. 벡터는 소수점 7자리까지 저장한다. 텍스트 해시와 벡터의 이름, 차원, 길이를 로드할 때 확인한다.
 
-혼합 검색이나 재생성에는 서울 `amazon.titan-embed-text-v2:0`에 대한 `bedrock:InvokeModel` 권한이 필요하다. 이 PR은 IAM을 변경하지 않는다. 아래 명령은 실제 AWS 호출 비용이 든다. 재생성은 모든 항목이 성공한 뒤 벡터 파일을 교체한다.
+혼합 검색이나 재생성에는 서울 `amazon.titan-embed-text-v2:0`에 대한 `bedrock:InvokeModel` 권한이 필요하다. [개발 서버 역할](../deploy/dev.yml)에 이 모델 호출 권한을 포함한다. 아래 명령은 실제 AWS 호출 비용이 든다. 재생성은 모든 항목이 성공한 뒤 벡터 파일을 교체한다.
 
 ```sh
 uv run --locked --env-file .env python -m tools.public_catalog search '휠체어 여행' --mode hybrid
@@ -48,41 +52,41 @@ uv run --locked --env-file .env python -m tools.public_catalog rebuild
 
 ## 후보 검색 평가
 
-전체 120개 명세에서 기대한 도구가 최종 후보에 포함되는지 확인했다. 서비스별 질문은 도구마다 새로 작성한 가상 질문 1개를 사용했다. 기존 질문 32건 중 정답을 지정한 30건에는 복수 도구가 필요한 5건이 있어 기대 도구가 총 35개다. 나머지 2건은 적중률에서 제외했다.
+전체 134개 명세에서 기대한 도구가 최종 후보에 포함되는지 확인했다. 서비스별 질문은 도구마다 새로 작성한 가상 질문 1개를 사용했다. 기존 질문 32건 중 정답을 지정한 30건에는 복수 도구가 필요한 5건이 있어 기대 도구가 총 35개다. 나머지 2건은 적중률에서 제외했다.
 
 | 후보를 고르는 방식 | 서비스별 질문 | 기존 질문 |
 | --- | ---: | ---: |
-| 키워드 상위 3개 | 102/120 | 32/35 |
-| Titan 벡터 상위 3개 | 114/120 | 31/35 |
-| 두 목록에서 중복 제거 | 118/120 | 33/35 |
-| 중복 제거 후 질문당 평균 후보 수 | 4.69개 | 4.38개 |
+| 키워드 상위 3개 | 116/134 | 33/35 |
+| Titan 벡터 상위 3개 | 127/134 | 31/35 |
+| 두 목록에서 중복 제거 | 132/134 | 34/35 |
+| 중복 제거 후 질문당 평균 후보 수 | 4.69개 | 4.34개 |
 
-서비스별 질문에서는 야영장과 주변 상가, 기존 질문에서는 부산 키즈카페와 동물미용업을 놓쳤다. 대응하는 API가 없는 질문도 후보가 나올 수 있어 모델이 도구를 쓰지 않고 답하는 경로를 유지한다. 이 실험은 합성 질문으로 후보 포함 여부를 측정했다. 실제 API 호출 성공률과 최종 답변 정확도는 측정하지 않았다.
+서비스별 질문에서는 야영장과 주변 상가, 기존 질문에서는 동물미용업을 놓쳤다. 대응하는 API가 없는 질문도 후보가 나올 수 있어 모델이 도구를 쓰지 않고 답하는 경로를 유지한다. 이 실험은 합성 질문으로 후보 포함 여부를 측정했다. 실제 API 호출 성공률과 최종 답변 정확도는 측정하지 않았다.
 
 ## 서비스 목록
 
-서비스 ID를 누르면 활용 신청 및 상세 명세 페이지로 이동한다. 개발 트래픽은 포털에 표시된 개발계정 신청 가능 수치다. 같은 서비스의 여러 기능을 중복 집계하지 않았다.
+서비스 ID를 누르면 활용 신청 및 상세 명세 페이지로 이동한다. 개발 트래픽은 포털에 표시된 개발계정 신청 가능 수치다. **굵은 도구명**은 dev에 선정한 50개다. 같은 서비스의 여러 기능을 중복 집계하지 않았다.
 
 ### 교통 27개
 
 | 도구 | 용도 | 서비스 ID | 개발 트래픽 | 운영 |
 | --- | --- | --- | ---: | --- |
-| `kr_bus_arrivals` | 정류장별 실시간 시내버스 도착 예정 시간과 남은 정류장 수 | [15098530](https://www.data.go.kr/data/15098530/openapi.do) | 10,000 | 자동승인 |
-| `kr_nearby_bus_stops` | 위도와 경도로 가까운 버스 정류소 이름과 ID 찾기 | [15098534](https://www.data.go.kr/data/15098534/openapi.do) | 10,000 | 자동승인 |
-| `kr_bus_route` | 시내버스 노선의 기점·종점과 첫차·막차 정보 | [15098529](https://www.data.go.kr/data/15098529/openapi.do) | 10,000 | 자동승인 |
+| **`kr_bus_arrivals`** | 정류장별 실시간 시내버스 도착 예정 시간과 남은 정류장 수 | [15098530](https://www.data.go.kr/data/15098530/openapi.do) | 10,000 | 자동승인 |
+| **`kr_nearby_bus_stops`** | 위도와 경도로 가까운 버스 정류소 이름과 ID 찾기 | [15098534](https://www.data.go.kr/data/15098534/openapi.do) | 10,000 | 자동승인 |
+| **`kr_bus_route`** | 시내버스 노선의 기점·종점과 첫차·막차 정보 | [15098529](https://www.data.go.kr/data/15098529/openapi.do) | 10,000 | 자동승인 |
 | `kr_bus_positions` | 노선별 운행 중인 버스의 현재 위치 | [15098533](https://www.data.go.kr/data/15098533/openapi.do) | 10,000 | 자동승인 |
 | `kr_gyeonggi_arrivals` | 경기도 정류장 버스 도착 예정 정보 | [15080346](https://www.data.go.kr/data/15080346/openapi.do) | 1,000 | 자동승인 |
 | `kr_gyeonggi_routes` | 경기도 버스 번호로 노선 목록과 노선 ID 검색 | [15080662](https://www.data.go.kr/data/15080662/openapi.do) | 1,000 | 자동승인 |
-| `kr_express_buses` | 고속버스 출발지와 도착지 사이 시간표와 운임 | [15098522](https://www.data.go.kr/data/15098522/openapi.do) | 10,000 | 자동승인 |
-| `kr_express_eta` | 운행 중인 고속버스의 현재 위치와 도착 예상 시간 | [15098516](https://www.data.go.kr/data/15098516/openapi.do) | 10,000 | 자동승인 |
-| `kr_intercity_buses` | 터미널 사이 시외버스 출발과 도착 시각 및 요금 | [15098541](https://www.data.go.kr/data/15098541/openapi.do) | 10,000 | 자동승인 |
-| `kr_trains` | 국내 기차역 간 열차 시간표와 요금 | [15098552](https://www.data.go.kr/data/15098552/openapi.do) | 10,000 | 자동승인 |
-| `kr_subway_schedule` | 지하철역 방향별 평일·주말 시간표와 첫차 막차 | [15098554](https://www.data.go.kr/data/15098554/openapi.do) | 10,000 | 자동승인 |
-| `kr_metro_notices` | 서울교통공사 지하철 장애 지연 및 운행 알림 | [15144070](https://www.data.go.kr/data/15144070/openapi.do) | 10,000 | 심의승인 |
+| **`kr_express_buses`** | 고속버스 출발지와 도착지 사이 시간표와 운임 | [15098522](https://www.data.go.kr/data/15098522/openapi.do) | 10,000 | 자동승인 |
+| **`kr_express_eta`** | 운행 중인 고속버스의 현재 위치와 도착 예상 시간 | [15098516](https://www.data.go.kr/data/15098516/openapi.do) | 10,000 | 자동승인 |
+| **`kr_intercity_buses`** | 시외버스 터미널명으로 ID 검색 또는 출발·도착 터미널 ID로 당일 시외버스 시간표와 운임 조회 | [15098541](https://www.data.go.kr/data/15098541/openapi.do) | 10,000 | 자동승인 |
+| **`kr_trains`** | 국내 기차역 간 열차 시간표와 요금 | [15098552](https://www.data.go.kr/data/15098552/openapi.do) | 10,000 | 자동승인 |
+| **`kr_subway_schedule`** | 지하철역 방향별 평일·주말 시간표와 첫차 막차 | [15098554](https://www.data.go.kr/data/15098554/openapi.do) | 10,000 | 자동승인 |
+| **`kr_metro_notices`** | 서울교통공사 지하철 장애 지연 및 운행 알림 | [15144070](https://www.data.go.kr/data/15144070/openapi.do) | 10,000 | 심의승인 |
 | `kr_korail_operations` | 코레일 여객열차 운행일과 정차역별 도착·출발 기록 | [15125762](https://www.data.go.kr/data/15125762/openapi.do) | 10,000 | 자동승인 |
 | `kr_station_shops` | 철도역 안 임대 매장 정보 | [15125773](https://www.data.go.kr/data/15125773/openapi.do) | 10,000 | 자동승인 |
-| `kr_ferries` | 국내 항구 간 여객선 운항 시각 | [15098523](https://www.data.go.kr/data/15098523/openapi.do) | 10,000 | 자동승인 |
-| `kr_domestic_flights` | 국내 공항 사이 항공편 운항 일정 | [15098526](https://www.data.go.kr/data/15098526/openapi.do) | 10,000 | 자동승인 |
+| **`kr_ferries`** | 국내 항구 간 여객선 운항 시각 | [15098523](https://www.data.go.kr/data/15098523/openapi.do) | 10,000 | 자동승인 |
+| **`kr_domestic_flights`** | 국내 공항 사이 항공편 운항 일정 | [15098526](https://www.data.go.kr/data/15098526/openapi.do) | 10,000 | 자동승인 |
 | `kr_car_sharing` | 좌표 주변 카셰어링 차고지 이름과 주소 | [15098557](https://www.data.go.kr/data/15098557/openapi.do) | 10,000 | 자동승인 |
 | `kr_scooter_operators` | 도시별 공유 전동킥보드 운영 업체 | [15117668](https://www.data.go.kr/data/15117668/openapi.do) | 10,000 | 자동승인 |
 | `kr_daejeon_bikes` | 대전 공공자전거 타슈 대여소 위치 | [15109253](https://www.data.go.kr/data/15109253/openapi.do) | 10,000 | 자동승인 |
@@ -99,14 +103,14 @@ uv run --locked --env-file .env python -m tools.public_catalog rebuild
 
 | 도구 | 용도 | 서비스 ID | 개발 트래픽 | 운영 |
 | --- | --- | --- | ---: | --- |
-| `kr_icn_parking` | 인천국제공항 여객 주차장별 주차 대수와 수용 규모 | [15095047](https://www.data.go.kr/data/15095047/openapi.do) | 1,000 | 자동승인 |
+| **`kr_icn_parking`** | 인천국제공항 여객 주차장별 주차 대수와 수용 규모 | [15095047](https://www.data.go.kr/data/15095047/openapi.do) | 1,000 | 자동승인 |
 | `kr_icn_arrival_crowds` | 인천공항 입국장별 혼잡도 | [15095061](https://www.data.go.kr/data/15095061/openapi.do) | 500 | 심의승인 |
-| `kr_icn_departure_crowds` | 인천공항 터미널별 출국장 혼잡도 | [15148225](https://www.data.go.kr/data/15148225/openapi.do) | 1,000 | 심의승인 |
+| **`kr_icn_departure_crowds`** | 인천공항 터미널별 출국장 혼잡도 | [15148225](https://www.data.go.kr/data/15148225/openapi.do) | 1,000 | 심의승인 |
 | `kr_icn_passenger_forecast` | 인천공항 시간대별 출입국 예상 승객 수 | [15095066](https://www.data.go.kr/data/15095066/openapi.do) | 1,000 | 자동승인 |
 | `kr_icn_airport_stats` | 인천공항과 상대 공항 간 항공 수송 실적 통계 | [15095069](https://www.data.go.kr/data/15095069/openapi.do) | 1,000 | 자동승인 |
 | `kr_icn_weekly_arrivals` | 인천공항 주간 도착 예정 항공편 | [15095074](https://www.data.go.kr/data/15095074/openapi.do) | 500 | 심의승인 |
 | `kr_icn_arrival_weather` | 인천공항 도착 여객편 관련 날씨 정보 | [15095086](https://www.data.go.kr/data/15095086/openapi.do) | 1,000 | 자동승인 |
-| `kr_icn_arrival_details` | 인천국제공항 도착 여객기 편명별 시각과 수하물 수취대 | [15112968](https://www.data.go.kr/data/15112968/openapi.do) | 500 | 심의승인 |
+| **`kr_icn_arrival_details`** | 인천국제공항 도착 여객기 편명별 시각과 수하물 수취대 | [15112968](https://www.data.go.kr/data/15112968/openapi.do) | 500 | 심의승인 |
 | `kr_icn_rail` | 인천공항 공항철도 운행 정보 | [15098226](https://www.data.go.kr/data/15098226/openapi.do) | 500 | 자동승인 |
 | `kr_regional_airport_crowds` | 김해·청주·대구공항 혼잡도 | [15159598](https://www.data.go.kr/data/15159598/openapi.do) | 5,000 | 자동승인 |
 | `kr_takeoff_forecast` | 국내 공항 항공기 이륙 기상 예보 | [15095109](https://www.data.go.kr/data/15095109/openapi.do) | 10,000 | 자동승인 |
@@ -115,13 +119,13 @@ uv run --locked --env-file .env python -m tools.public_catalog rebuild
 
 | 도구 | 용도 | 서비스 ID | 개발 트래픽 | 운영 |
 | --- | --- | --- | ---: | --- |
-| `kr_festivals` | 국내 지역별 행사 축제 공연과 개최 기간 검색 | [15101578](https://www.data.go.kr/data/15101578/openapi.do) | 1,000 | 심의승인 |
-| `kr_accessible_travel` | 키워드로 무장애 여행 관광지 찾기 | [15101897](https://www.data.go.kr/data/15101897/openapi.do) | 1,000 | 심의승인 |
+| **`kr_festivals`** | 국내 지역별 행사 축제 공연과 개최 기간 검색 | [15101578](https://www.data.go.kr/data/15101578/openapi.do) | 1,000 | 심의승인 |
+| **`kr_accessible_travel`** | 키워드로 무장애 여행 관광지 찾기 | [15101897](https://www.data.go.kr/data/15101897/openapi.do) | 1,000 | 심의승인 |
 | `kr_campsites` | 지역이나 이름으로 캠핑장과 야영장 시설 검색 | [15101933](https://www.data.go.kr/data/15101933/openapi.do) | 1,000 | 심의승인 |
 | `kr_walking_trails` | 두루누비 걷기 여행 코스와 거리 난이도 | [15101974](https://www.data.go.kr/data/15101974/openapi.do) | 1,000 | 심의승인 |
-| `kr_pet_travel` | 관광지별 반려동물 동반 조건과 준비물 | [15135102](https://www.data.go.kr/data/15135102/openapi.do) | 1,000 | 심의승인 |
+| **`kr_pet_travel`** | 관광지별 반려동물 동반 조건과 준비물 | [15135102](https://www.data.go.kr/data/15135102/openapi.do) | 1,000 | 심의승인 |
 | `kr_visitor_counts` | 광역시도별 관광 방문자 수 추이 | [15101972](https://www.data.go.kr/data/15101972/openapi.do) | 1,000 | 심의승인 |
-| `kr_travel_alerts` | 외교부 국가별 여행경보 단계와 적용 지역 | [15076237](https://www.data.go.kr/data/15076237/openapi.do) | 10,000 | 자동승인 |
+| **`kr_travel_alerts`** | 외교부 국가별 여행경보 단계와 적용 지역 | [15076237](https://www.data.go.kr/data/15076237/openapi.do) | 10,000 | 자동승인 |
 | `kr_busan_walks` | 부산 도보여행 코스와 명소 | [15063454](https://www.data.go.kr/data/15063454/openapi.do) | 10,000 | 심의승인 |
 | `kr_busan_festivals` | 부산 지역 축제 일정과 장소 | [15063500](https://www.data.go.kr/data/15063500/openapi.do) | 10,000 | 심의승인 |
 | `kr_busan_themes` | 부산 테마 여행 코스와 관광지 | [15063506](https://www.data.go.kr/data/15063506/openapi.do) | 10,000 | 심의승인 |
@@ -134,24 +138,24 @@ uv run --locked --env-file .env python -m tools.public_catalog rebuild
 
 | 도구 | 용도 | 서비스 ID | 개발 트래픽 | 운영 |
 | --- | --- | --- | ---: | --- |
-| `kr_air_quality` | 에어코리아 측정소별 실시간 미세먼지 초미세먼지 오존 농도 | [15156659](https://www.data.go.kr/data/15156659/openapi.do) | 10,000 | 심의승인 |
+| **`kr_air_quality`** | 에어코리아 측정소별 실시간 미세먼지 초미세먼지 오존 농도 | [15156659](https://www.data.go.kr/data/15156659/openapi.do) | 10,000 | 심의승인 |
 | `kr_busan_air` | 부산 지역 대기질 측정소별 대기오염 수치 | [15057173](https://www.data.go.kr/data/15057173/openapi.do) | 10,000 | 자동승인 |
 | `kr_dust_metals` | 미세먼지 금속 성분 실시간 측정 결과 | [15016368](https://www.data.go.kr/data/15016368/openapi.do) | 10,000 | 자동승인 |
-| `kr_uv_index` | 기상청 시간대별 자외선 지수 예보 | [15085288](https://www.data.go.kr/data/15085288/openapi.do) | 10,000 | 자동승인 |
+| **`kr_uv_index`** | 기상청 시간대별 자외선 지수 예보 | [15085288](https://www.data.go.kr/data/15085288/openapi.do) | 10,000 | 자동승인 |
 | `kr_beach_weather` | 기상청 해수욕장 초단기 날씨 예보 | [15102239](https://www.data.go.kr/data/15102239/openapi.do) | 10,000 | 자동승인 |
 | `kr_mountain_weather` | 산악 기상 관측값과 강수량 | [15084696](https://www.data.go.kr/data/15084696/openapi.do) | 10,000 | 자동승인 |
-| `kr_wildfire_index` | 전국 산불 위험지수와 예보 | [15084817](https://www.data.go.kr/data/15084817/openapi.do) | 1,000 | 자동승인 |
-| `kr_earthquakes` | 기상청 지진 통보문과 진앙 위치 규모 | [15000420](https://www.data.go.kr/data/15000420/openapi.do) | 10,000 | 자동승인 |
+| **`kr_wildfire_index`** | 전국 산불 위험지수와 예보 | [15084817](https://www.data.go.kr/data/15084817/openapi.do) | 1,000 | 자동승인 |
+| **`kr_earthquakes`** | 기상청 지진 통보문과 진앙 위치 규모 | [15000420](https://www.data.go.kr/data/15000420/openapi.do) | 10,000 | 자동승인 |
 
 ### 상권·생활 23개
 
 | 도구 | 용도 | 서비스 ID | 개발 트래픽 | 운영 |
 | --- | --- | --- | ---: | --- |
-| `kr_nearby_shops` | 주변 반경 내 업종별 상가 이름과 주소 검색. 미용실 음식점 카페 등 | [15012005](https://www.data.go.kr/data/15012005/openapi.do) | 10,000 | 자동승인 |
-| `kr_salons` | 지역과 상호로 미용업 인허가 및 영업 상태 조회 | [15154918](https://www.data.go.kr/data/15154918/openapi.do) | 1,000 | 자동승인 |
-| `kr_restaurants` | 일반음식점 인허가 현황과 식당 주소 | [15154916](https://www.data.go.kr/data/15154916/openapi.do) | 3,000 | 자동승인 |
+| **`kr_nearby_shops`** | 주변 반경 내 업종별 상가 이름과 주소 검색. 미용실 음식점 카페 등 | [15012005](https://www.data.go.kr/data/15012005/openapi.do) | 10,000 | 자동승인 |
+| **`kr_salons`** | 지역과 상호로 미용업 인허가 및 영업 상태 조회 | [15154918](https://www.data.go.kr/data/15154918/openapi.do) | 1,000 | 자동승인 |
+| **`kr_restaurants`** | 일반음식점 인허가 현황과 식당 주소 | [15154916](https://www.data.go.kr/data/15154916/openapi.do) | 3,000 | 자동승인 |
 | `kr_tourist_lodging` | 관광숙박업 등록 현황과 소재지 | [15155090](https://www.data.go.kr/data/15155090/openapi.do) | 500 | 자동승인 |
-| `kr_lodging` | 일반 숙박업 영업 상태와 주소 | [15155124](https://www.data.go.kr/data/15155124/openapi.do) | 500 | 자동승인 |
+| **`kr_lodging`** | 일반 숙박업 영업 상태와 주소 | [15155124](https://www.data.go.kr/data/15155124/openapi.do) | 500 | 자동승인 |
 | `kr_yongin_pay` | 용인 지역화폐 와이페이 결제 가능 가맹점 | [15097365](https://www.data.go.kr/data/15097365/openapi.do) | 10,000 | 자동승인 |
 | `kr_busan_business_change` | 부산 상권 변화지표 | [15095252](https://www.data.go.kr/data/15095252/openapi.do) | 10,000 | 자동승인 |
 | `kr_busan_shop_history` | 부산 상권 내 점포 이력 | [15095253](https://www.data.go.kr/data/15095253/openapi.do) | 10,000 | 자동승인 |
@@ -183,7 +187,7 @@ uv run --locked --env-file .env python -m tools.public_catalog rebuild
 | `kr_gyeongnam_libraries` | 경상남도 지역 도서관 목록 | [15062509](https://www.data.go.kr/data/15062509/openapi.do) | 10,000 | 자동승인 |
 | `kr_daegu_small_libraries` | 대구 서구 작은도서관 도서 목록 | [15110416](https://www.data.go.kr/data/15110416/openapi.do) | 10,000 | 자동승인 |
 | `kr_daegu_periodicals` | 대구 북구 도서관 정기간행물 | [15095974](https://www.data.go.kr/data/15095974/openapi.do) | 10,000 | 자동승인 |
-| `kr_kmooc` | 한국형 온라인 공개강좌 K-MOOC 강의와 수강 기간 | [15042355](https://www.data.go.kr/data/15042355/openapi.do) | 10,000 | 자동승인 |
+| **`kr_kmooc`** | 한국형 온라인 공개강좌 K-MOOC 강의와 수강 기간 | [15042355](https://www.data.go.kr/data/15042355/openapi.do) | 10,000 | 자동승인 |
 | `kr_busan_classes` | 부산 시민 대상 교육 강좌명과 개설 정보 | [15034069](https://www.data.go.kr/data/15034069/openapi.do) | 10,000 | 자동승인 |
 | `kr_gyeongnam_schools` | 경상남도 학교 수 및 교육 통계 | [15062926](https://www.data.go.kr/data/15062926/openapi.do) | 10,000 | 심의승인 |
 | `kr_yongin_daycare` | 용인 어린이집 유형과 야간 연장 휴일 보육 정보 | [15097863](https://www.data.go.kr/data/15097863/openapi.do) | 10,000 | 자동승인 |
@@ -192,16 +196,16 @@ uv run --locked --env-file .env python -m tools.public_catalog rebuild
 
 | 도구 | 용도 | 서비스 ID | 개발 트래픽 | 운영 |
 | --- | --- | --- | ---: | --- |
-| `kr_jeonse_rates` | 한국주택금융공사 전세자금대출 금리 정보 | [15082033](https://www.data.go.kr/data/15082033/openapi.do) | 1,000 | 자동승인 |
-| `kr_didimdol_rates` | 디딤돌 주택 구입 대출 기간별 금리 | [15082028](https://www.data.go.kr/data/15082028/openapi.do) | 1,000 | 자동승인 |
-| `kr_lh_housing` | LH 분양 및 임대주택 모집 공고 검색 | [15058530](https://www.data.go.kr/data/15058530/openapi.do) | 10,000 | 자동승인 |
+| **`kr_jeonse_rates`** | 한국주택금융공사 전세자금대출 금리 정보 | [15082033](https://www.data.go.kr/data/15082033/openapi.do) | 1,000 | 자동승인 |
+| **`kr_didimdol_rates`** | 디딤돌 주택 구입 대출 기간별 금리 | [15082028](https://www.data.go.kr/data/15082028/openapi.do) | 1,000 | 자동승인 |
+| **`kr_lh_housing`** | LH 분양 및 임대주택 모집 공고 검색 | [15058530](https://www.data.go.kr/data/15058530/openapi.do) | 10,000 | 자동승인 |
 | `kr_lh_notices` | LH 청약센터 공지사항 | [15058222](https://www.data.go.kr/data/15058222/openapi.do) | 10,000 | 자동승인 |
 | `kr_yongin_apartments` | 용인 아파트 단지별 세대수와 사용검사일 | [15097291](https://www.data.go.kr/data/15097291/openapi.do) | 10,000 | 자동승인 |
 | `kr_daegu_apartments` | 대구 동구 의무관리 대상 아파트와 주소 | [15110518](https://www.data.go.kr/data/15110518/openapi.do) | 10,000 | 자동승인 |
-| `kr_companies` | 법인명 또는 법인등록번호로 기업 개요와 주요 사업 확인 | [15043184](https://www.data.go.kr/data/15043184/openapi.do) | 10,000 | 자동승인 |
-| `kr_financial_firms` | 금융회사명으로 법인 기본정보 확인 | [15043232](https://www.data.go.kr/data/15043232/openapi.do) | 10,000 | 자동승인 |
-| `kr_income_statements` | 사업연도별 기업 손익계산서와 매출 영업이익 | [15043459](https://www.data.go.kr/data/15043459/openapi.do) | 10,000 | 자동승인 |
-| `kr_dividend_disclosures` | 금융위원회 배당 공시 내역 | [15059649](https://www.data.go.kr/data/15059649/openapi.do) | 10,000 | 자동승인 |
+| **`kr_companies`** | 법인명 또는 법인등록번호로 기업 개요와 주요 사업 확인 | [15043184](https://www.data.go.kr/data/15043184/openapi.do) | 10,000 | 자동승인 |
+| **`kr_financial_firms`** | 금융회사명으로 법인 기본정보 확인 | [15043232](https://www.data.go.kr/data/15043232/openapi.do) | 10,000 | 자동승인 |
+| **`kr_income_statements`** | 사업연도별 기업 손익계산서와 매출 영업이익 | [15043459](https://www.data.go.kr/data/15043459/openapi.do) | 10,000 | 자동승인 |
+| **`kr_dividend_disclosures`** | 금융위원회 배당 공시 내역 | [15059649](https://www.data.go.kr/data/15059649/openapi.do) | 10,000 | 자동승인 |
 | `kr_domestic_banks` | 국내 은행 일반 현황과 금융 통계 | [15061304](https://www.data.go.kr/data/15061304/openapi.do) | 10,000 | 자동승인 |
 
 ### 일자리·사업 6개
@@ -209,9 +213,9 @@ uv run --locked --env-file .env python -m tools.public_catalog rebuild
 | 도구 | 용도 | 서비스 ID | 개발 트래픽 | 운영 |
 | --- | --- | --- | ---: | --- |
 | `kr_yongin_jobs` | 용인시 채용 공고와 시험 접수 일정 | [15097328](https://www.data.go.kr/data/15097328/openapi.do) | 10,000 | 자동승인 |
-| `kr_startup_spaces` | 창업센터 입주 공간과 이용 조건 | [15125365](https://www.data.go.kr/data/15125365/openapi.do) | 10,000 | 자동승인 |
+| **`kr_startup_spaces`** | 창업센터 입주 공간과 이용 조건 | [15125365](https://www.data.go.kr/data/15125365/openapi.do) | 10,000 | 자동승인 |
 | `kr_startup_agencies` | 정부 창업 지원사업 주관기관 목록 | [15125366](https://www.data.go.kr/data/15125366/openapi.do) | 10,000 | 자동승인 |
-| `kr_franchise_costs` | 가맹 브랜드별 창업에 드는 초기 금액 | [15110265](https://www.data.go.kr/data/15110265/openapi.do) | 10,000 | 심의승인 |
+| **`kr_franchise_costs`** | 가맹 브랜드별 창업에 드는 초기 금액 | [15110265](https://www.data.go.kr/data/15110265/openapi.do) | 10,000 | 심의승인 |
 | `kr_food_franchise_costs` | 외식업종별 가맹점 창업 비용 현황 | [15110293](https://www.data.go.kr/data/15110293/openapi.do) | 10,000 | 심의승인 |
 | `kr_daejeon_employment` | 대전 여성취업넷 자치구별 업종 현황 | [15109436](https://www.data.go.kr/data/15109436/openapi.do) | 10,000 | 자동승인 |
 
@@ -227,3 +231,32 @@ uv run --locked --env-file .env python -m tools.public_catalog rebuild
 | `kr_haeundae_parks` | 부산 해운대구 공원명 검색 | [15070837](https://www.data.go.kr/data/15070837/openapi.do) | 10,000 | 심의승인 |
 | `kr_sejong_parks` | 세종시 도시공원과 공원 시설 | [15098369](https://www.data.go.kr/data/15098369/openapi.do) | 5,000 | 심의승인 |
 | `kr_busan_waste` | 부산 구군별 생활폐기물 발생량 | [15164344](https://www.data.go.kr/data/15164344/openapi.do) | 1,000 | 자동승인 |
+
+### 지원·주거 6개
+
+| 도구 | 용도 | 서비스 ID | 개발 트래픽 | 운영 |
+| --- | --- | --- | ---: | --- |
+| **`kr_gov_benefits`** | 정부24 공공서비스 지원금과 신청 대상, 신청 기한 및 신청 방법 조회 | [15113968](https://www.data.go.kr/data/15113968/openapi.do) | 10,000 | 자동승인 |
+| **`kr_apartment_rents`** | 아파트 전월세 실거래가 보증금과 월세 조회. 해당 시군구 계약월 일부 사례 | [15126474](https://www.data.go.kr/data/15126474/openapi.do) | 10,000 | 자동승인 |
+| **`kr_apartment_sales`** | 아파트 매매 실거래가와 거래 해제 여부 조회. 해당 시군구 계약월 일부 사례 | [15126469](https://www.data.go.kr/data/15126469/openapi.do) | 10,000 | 자동승인 |
+| **`kr_villa_rents`** | 빌라 연립 다세대 전월세 실거래가 보증금과 월세 조회. 해당 시군구 계약월 일부 사례 | [15126473](https://www.data.go.kr/data/15126473/openapi.do) | 10,000 | 자동승인 |
+| **`kr_welfare`** | 복지로 중앙부처 복지서비스 지원 대상과 사업 요약 검색 | [15090532](https://www.data.go.kr/data/15090532/openapi.do) | 100 | 자동승인 |
+| **`kr_applyhome`** | 청약홈 아파트 분양 공고와 무순위 잔여세대 청약 접수 일정 조회 | [15098547](https://www.data.go.kr/data/15098547/openapi.do) | 40,000 | 심의승인 |
+
+### 의료·안전 7개
+
+| 도구 | 용도 | 서비스 ID | 개발 트래픽 | 운영 |
+| --- | --- | --- | ---: | --- |
+| **`kr_clinics`** | 전국 병원·의원 진료과별 진료 요일과 운영시간, 주소 조회. 당일 접수·재고 확인 불가 | [15000736](https://www.data.go.kr/data/15000736/openapi.do) | 1,000 | 자동승인 |
+| **`kr_pharmacies`** | 전국 약국 영업 요일과 운영시간, 주소 조회. 당일 접수·재고 확인 불가 | [15000576](https://www.data.go.kr/data/15000576/openapi.do) | 1,000 | 자동승인 |
+| **`kr_emergency_beds`** | 응급실 병원별 보고된 가용 병상 수와 입력 시각 조회. 수용 보장 불가, 응급 시 119 우선 | [15000563](https://www.data.go.kr/data/15000563/openapi.do) | 1,000 | 자동승인 |
+| **`kr_otc_drugs`** | 식약처 e약은요 일반의약품 제품명으로 효능·주의사항·보관법 조회. 복용 판단 금지 | [15075057](https://www.data.go.kr/data/15075057/openapi.do) | 10,000 | 심의승인 |
+| **`kr_drug_recalls`** | 식약처 의약품 회수·판매중지 대상 제품과 사유 조회 | [15059114](https://www.data.go.kr/data/15059114/openapi.do) | 10,000 | 자동승인 |
+| **`kr_aed_locations`** | 전국 자동심장충격기 AED 설치 기관과 상세 위치 조회. 응급 시 119 우선 | [15000652](https://www.data.go.kr/data/15000652/openapi.do) | 1,000 | 자동승인 |
+| **`kr_food_recalls`** | 식약처 수입식품 리콜 회수·판매중지 제품과 사유 조회 | [15095378](https://www.data.go.kr/data/15095378/openapi.do) | 10,000 | 심의승인 |
+
+### 거래·사업 1개
+
+| 도구 | 용도 | 서비스 ID | 개발 트래픽 | 운영 |
+| --- | --- | --- | ---: | --- |
+| **`kr_business_status`** | 국세청 사업자등록번호로 계속사업·휴업·폐업 상태 조회. 사기 여부 판단 불가 | [15081808](https://www.data.go.kr/data/15081808/openapi.do) | 1,000,000 | 자동승인 |
