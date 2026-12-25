@@ -89,7 +89,7 @@ class ToolSpec:
     preview: Callable[[Action], ApprovalPreview] | None = None
     # 승인 시 사용자 수정이 허용되는 도구만 등록한다. 허용 항목과 최종 값을 함께 검사한다.
     revise: Callable[[Arguments, dict[str, str]], Arguments] | None = None
-    # 실행 도중 서버가 재시작됐을 때 다시 실행하지 않고 결과만 확인한다. 없으면 unknown으로 처리한다.
+    # 재시작·응답 유실·재시도 승인 시 기존 결과만 조회한다. 외부 변경은 수행하지 않는다.
     recover: Callable[[Action], Awaitable[ToolResult]] | None = None
     stepper: StepSpec | None = None
     # 단일 일반 조회가 업무 전체를 충족할 때만 정형 답변을 반환한다. 외부 호출 금지.

@@ -523,6 +523,90 @@ def test_cancel_while_throttled_stops_pending_retry(task, monkeypatch):
     assert [e.event_type for e in events[-2:]] == ["model_cancelled", "task_cancelled"]
 
 
+@pytest.mark.parametrize("late", ["model", "tool"])
+def test_stop_request_blocks_next_call_after_late_result(task, late):
+    events = []
+    trace = RunTrace(task, events.append)
+    model = model_with()
+    calls = []
+
+    async def reply(*args, **kwargs):
+        calls.append("model")
+        if len(calls) == 1:
+            if late == "model":
+                trace.stop_requested.set()
+            return lookup("a")
+        return AIMessage(content="완료")
+
+    @tool
+    async def read_calendar() -> str:
+        """일정을 조회한다."""
+        calls.append("tool")
+        trace.stop_requested.set()
+        return "조회 완료"
+
+    model.ainvoke.side_effect = reply
+    runtime = AgentRuntime(model, tools=[ToolSpec(tool=read_calendar, needs_approval=False)])
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(runtime.run(task, trace=trace))
+    assert calls == (["model"] if late == "model" else ["model", "tool"])
+    assert events[-1].event_type == "task_cancelled"
+
+
+@pytest.mark.parametrize("stage", ["plan", "done", "act", "timeout"])
+def test_stop_during_step_closes_driver_without_finishing(task, stage):
+    events = []
+    trace = RunTrace(task, events.append)
+    driver = Mock(spec=StepDriver, model_calls=1)
+
+    async def plan():
+        if stage == "act":
+            return "next"
+        trace.stop_requested.set()
+        if stage == "timeout":
+            raise TimeoutError
+        return None if stage == "done" else "next"
+
+    driver.plan_one.side_effect = plan
+    driver.act_one.side_effect = trace.stop_requested.set
+    driver.verify_one.return_value = True
+    driver.finish.return_value = "done"
+    policy = StepSpec(create=Mock(return_value=driver), max_steps=2, timeout=10)
+    request = AIMessage(
+        content="", tool_calls=[{"name": "read_pages", "args": {"limit": 2}, "id": "p"}]
+    )
+    runtime = AgentRuntime(
+        model_with(request), tools=[ToolSpec(tool=read_pages, needs_approval=False, stepper=policy)]
+    )
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(runtime.run(task, trace=trace))
+    assert driver.act_one.await_count == (1 if stage == "act" else 0)
+    driver.finish.assert_not_awaited()
+    driver.close.assert_awaited_once()
+    assert [e.event_type for e in events[-2:]] == ["tool_cancelled", "task_cancelled"]
+
+
+@pytest.mark.parametrize("late_chunk", [True, False])
+def test_stop_during_voice_stream_blocks_pending_speech(task, late_chunk):
+    events = []
+    trace = RunTrace(task, events.append)
+    model = model_with()
+    output = Mock(finish=AsyncMock())
+
+    async def stream(messages, *, max_tokens):
+        yield AIMessageChunk(content="first")
+        trace.stop_requested.set()
+        if late_chunk:
+            yield AIMessageChunk(content="late")
+
+    model.astream = Mock(side_effect=stream)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(AgentRuntime(model).run(task, trace=trace, answer_stream=output))
+    output.feed.assert_called_once_with("first")
+    output.finish.assert_not_awaited()
+    assert events[-1].event_type == "task_cancelled"
+
+
 @pytest.mark.parametrize("stage", ["model", "tool"])
 def test_cancellation_is_traced_and_propagated(task, stage):
     events = []

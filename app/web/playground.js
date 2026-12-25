@@ -596,24 +596,56 @@ function showQuestion(run, question) {
   autoScroll();
 }
 
+function approvalPreview(approval) {
+  const {tool_name, arguments: values} = approval.action;
+  const preview = approval.preview ?? legacyPreview(tool_name, values);
+  if (!approval.recovery_reason) return preview;
+  // 재확인은 기존 작업과 인자를 그대로 사용한다. 원래 승인 화면에서 허용한 항목만 표시한다.
+  const retry = approval.recovery_reason === "unknown_outcome";
+  const phone = tool_name === "make_phone_call";
+  const fields = (preview.inputs ?? []).map(({label, key}) => ({label, value:values[key] || "없음"}));
+  return {
+    ...preview,
+    title:"다시 확인 · " + preview.title,
+    fields:[...preview.fields, ...fields],
+    inputs:[],
+    approve_label:retry ? "재시도 승인" : phone ? "전화 걸기" : "확인 후 실행",
+    reject_label:retry ? "재시도 안 함" : "실행 안 함",
+  };
+}
+
 function showApproval(run, approval) {
   if (run.approvals.has(approval.approval_id)) return run.settleApproval(approval);
+  // 이전 결정의 응답을 받기 전에 새 승인안이 도착할 수 있다.
+  run.pendingCard?.remove();
   run.approvals.add(approval.approval_id);
   const {tool_name, arguments: values, operation_id} = approval.action;
   const phone = tool_name === "make_phone_call";
-  const preview = approval.preview ?? legacyPreview(tool_name, values);
+  const preview = approvalPreview(approval);
   const card = previewCard("approval", preview);
+  run.pendingCard = card;
   run.answer.before(card);
   const state = card.querySelector(".preview-heading strong");
   state.setAttribute("role", "status");
   const editor = preview.inputs?.length ? approvalEditor(card, values, preview.inputs) : null;
   if (editor && preview.notice) card.append(card.querySelector(".preview-notice"));
+  if (approval.recovery_reason && approval.status === "pending") {
+    let warning = "서버 재시작 전 이 작업을 취소했는지 확인할 수 없습니다. 계속 실행할지 다시 선택해 주세요.";
+    if (approval.recovery_reason === "unknown_outcome") {
+      warning = phone
+        ? "이미 발신됐을 수 있습니다. 통화 내역을 먼저 확인해 주세요. 재시도를 승인해도 등록된 통화는 다시 걸지 않고 결과만 조회합니다."
+        : "이미 처리됐을 수 있습니다. 다시 실행하면 중복될 수 있으니 외부 서비스에서 처리 내역을 먼저 확인해 주세요.";
+    }
+    append(card, "strong", warning).setAttribute("role", "alert");
+  }
   const note = append(card, "small", "");
   const buttons = append(card, "div", "", "phone-actions");
   const approve = append(buttons, "button", preview.approve_label, "outline dial");
   const decline = append(buttons, "button", preview.reject_label, "outline");
   const settle = (text, approved) => {
+    run.pendingCard = null;
     buttons.remove();
+    card.querySelector('[role="alert"]')?.remove();
     state.textContent = preview.title + " · " + text;
     note.textContent = "";
     if (approved && phone) followCall(run, operation_id, card);
@@ -628,13 +660,19 @@ function showApproval(run, approval) {
     settle(labels[next.status] ?? "처리 상태 확인 필요", next.status === "approved");
   };
   // 응답 유실 시 다른 화면에서 이미 처리했을 수 있다. 결정을 다시 보내지 않고 상태를 확인한다.
+  const active = () => current === run && busy && run.pendingCard === card;
   const checkDecision = async () => {
-    if (!buttons.isConnected || current !== run || !busy) return;
+    if (!active()) return;
     try {
       const view = await api(run.path);
+      if (!active()) return;
+      if (!activeStatuses.includes(view.status)) return finish(run, view);
+      showPreviews(run, view);
       const next = view.approval;
-      if (next?.approval_id !== approval.approval_id) return;
-      if (current === run && busy) showPreviews(run, view);
+      if (next?.approval_id !== approval.approval_id) {
+        if (view.status === "waiting_approval" && next) showApproval(run, next);
+        return;
+      }
       if (next.status !== "pending") return run.settleApproval(next);
       note.textContent = "아직 처리되지 않았습니다. 내용을 다시 확인해 주세요.";
       editor?.disable(false);
@@ -644,6 +682,7 @@ function showApproval(run, approval) {
     }
   };
   const decide = async approved => {
+    if (!active()) return;
     const body = {approval_id:approval.approval_id, approve:approved};
     if (editor && approved) {
       body.edits = editor.read();
@@ -656,12 +695,14 @@ function showApproval(run, approval) {
         method:"POST", headers:{"Content-Type":"application/json"},
         body:JSON.stringify(body),
       });
+      if (!active()) return;
       run.settleApproval(next.approval);
-      if (current !== run || !busy) return;
       showPreviews(run, next);
       setStatus("running");
-      run.answer.textContent = phone && approved ? "전화를 준비하고 있어요…" : "다음 작업을 확인하고 있어요…";
+      run.answer.textContent = phone && approved && approval.recovery_reason !== "unknown_outcome"
+        ? "전화를 준비하고 있어요…" : "다음 작업을 확인하고 있어요…";
     } catch (err) {
+      if (!active()) return;
       if (!err.status || err.status === 409 || err.status >= 500) {
         note.textContent = "결정을 다시 보내지 않고 상태를 확인하고 있어요…";
         return checkDecision();
@@ -929,6 +970,10 @@ function subscribe(run) {
       if (current !== run || !busy) return;
       if (!activeStatuses.includes(state.status)) return finish(run, state);
       showPreviews(run, state);
+      if (state.status === "waiting_approval" && state.approval) {
+        rememberRun(run.id, true);
+        showApproval(run, state.approval);
+      }
     } catch (err) {
       if (err.status === 404) {
         return finish(run, {run_id:run.id, status:"failed", message:"서버에 실행 기록이 없습니다. 다시 요청해 주세요."});
@@ -1029,9 +1074,11 @@ form.onsubmit = async event => {
     const result = await api(run.path + "/cancel", {method:"POST"});
     // SSE로 마지막 취소 이벤트까지 받은 다음 화면을 마무리한다.
     if (run.stream.readyState !== EventSource.OPEN) finish(run, result);
-  } catch {
+  } catch (err) {
     if (busy && run === current) {
-      showHint("중지하지 못했습니다. 다시 시도하세요.");
+      showHint(err.status === 503
+        ? "실행 중지 여부를 확인하지 못했습니다. 실행 상태를 확인한 뒤 필요하면 다시 중지해 주세요."
+        : "중지하지 못했습니다. 다시 시도하세요.");
       updateControls();
     }
   }

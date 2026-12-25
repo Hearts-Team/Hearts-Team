@@ -32,7 +32,7 @@ from app.contracts import (
     TaskStatus,
     ToolResult,
 )
-from app.contracts.interfaces import ToolSpec
+from app.contracts.interfaces import ActionConflict, ToolSpec
 from app.runtime import AgentRuntime, checkpoint, graph, runs
 from app.runtime.router import DecideRun, decide_run
 
@@ -319,10 +319,22 @@ def test_restart_while_waiting_then_approve(reopen, monkeypatch, bank):
     assert tool_result(model)["data"] == {"amount": 3}
 
 
-@pytest.mark.parametrize("recover", [True, False])
+@pytest.mark.parametrize("recover", ["succeeded", "failed", "unavailable", "error", "unknown"])
 def test_restart_during_execution_never_repeats_it(reopen, monkeypatch, bank, recover):
     model = script([call(amount=3)], "확인했어요")
-    use(monkeypatch, model, bank.spec(recover=recover))
+    checked = []
+
+    async def check(action):
+        checked.append(action)
+        if recover == "error":
+            raise OSError("private-detail")
+        return ToolResult(operation_id=action.operation_id, outcome=recover, data={"checked": True})
+
+    use(
+        monkeypatch,
+        model,
+        replace(bank.spec(), recover=None if recover == "unavailable" else check),
+    )
     bank.block = True
 
     async def scenario():
@@ -336,17 +348,58 @@ def test_restart_during_execution_never_repeats_it(reopen, monkeypatch, bank, re
 
         async with reopen() as storage:
             restored = (await runs.restore_runs(storage, None))[run.id]
-            await until(lambda: restored.result)
-            await until(lambda: restored.worker.done())
+            await until(lambda: restored.result or restored.waiting)
+            assert checked == ([] if recover == "unavailable" else [run.approval.action])
+            if recover not in {"succeeded", "failed"}:
+                assert restored.view().status == TaskStatus.WAITING_APPROVAL
+                assert restored.approval.recovery_reason == "unknown_outcome"
+                assert restored.approval.approval_id != run.approval.approval_id
+                assert restored.approval.action == run.approval.action
+                assert model.ainvoke.await_count == 1
+                assert "private-detail" not in restored.view().model_dump_json()
+                assert restored.decide(ApprovalStatus.REJECTED)
+            await restored.worker
             assert restored.result.status == TaskStatus.COMPLETED
+            if recover not in {"succeeded", "failed"}:
+                assert "이전 요청" in restored.view().result_preview.notice
 
     asyncio.run(scenario())
     assert len(bank.sent) == 1
     result = tool_result(model)
-    if recover:
-        assert result["outcome"] == "succeeded" and result["data"] == {"checked": True}
+    if recover in {"succeeded", "failed"}:
+        assert result["outcome"] == recover and result["data"] == {"checked": True}
     else:
         assert result["outcome"] == "unknown"
+
+
+def test_restart_during_approved_retry_never_offers_a_third_send(reopen, monkeypatch, bank):
+    model = script([call(amount=3)], "처리 여부를 확인할 수 없어요.")
+    use(monkeypatch, model, bank.spec(recover=False))
+    bank.error = TimeoutError()
+
+    async def scenario():
+        async with reopen() as storage:
+            run = start(storage)
+            await run.worker
+            action = run.approval.action
+            assert run.decide(ApprovalStatus.APPROVED)
+            await run.worker
+            assert run.waiting and run.approval.recovery_reason == "unknown_outcome"
+            bank.error = None
+            bank.block = True
+            assert run.decide(ApprovalStatus.APPROVED)
+            await until(lambda: len(bank.sent) == 2)
+            await run.suspend()
+
+        async with reopen() as storage:
+            restored = (await runs.restore_runs(storage, None))[run.id]
+            await restored.worker
+            assert restored.view().status == TaskStatus.COMPLETED
+            assert not restored.decide(ApprovalStatus.APPROVED)
+            assert bank.sent == [action, action]
+            assert tool_result(model)["outcome"] == "unknown"
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=15))
 
 
 @pytest.mark.parametrize("failure", [OSError, asyncio.CancelledError])
@@ -428,8 +481,11 @@ def test_disconnected_request_does_not_cancel_decision(monkeypatch, bank):
     asyncio.run(scenario())
 
 
-def test_crash_after_decision_keeps_the_decision(reopen, monkeypatch, bank):
-    """정상 종료 절차 없이 죽어도 결정은 이미 저장돼 있다."""
+@pytest.mark.parametrize("stage", ["before_resume", "in_approve"])
+def test_crash_after_decision_requires_fresh_approval_of_saved_edits(
+    reopen, monkeypatch, bank, stage
+):
+    """저장한 수정값을 다시 보여 주되 이전 승인만으로 실행하지 않는다."""
     model = script([call(amount=3)], "보냈어요")
 
     def revise(arguments, edits):
@@ -445,24 +501,82 @@ def test_crash_after_decision_keeps_the_decision(reopen, monkeypatch, bank):
             await until(lambda: run.waiting)
             await until(lambda: run.worker.done())
 
-            def die(mode):
-                raise asyncio.CancelledError
+            reached = asyncio.Event()
+            approve = AgentRuntime._approve
 
-            run.suspending = True  # 종료 처리를 건너뛰어 강제 종료를 재현한다.
+            async def interrupt(state=None):
+                # 그래프에 이전 결정이 기록됐지만 아직 execute에 넘어가지 않은 경우.
+                if stage == "in_approve":
+                    await approve(state)
+                reached.set()
+                await asyncio.Future()
+
             with monkeypatch.context() as patch:
-                patch.setattr(runs, "build_model", die)
-                run.decide(ApprovalStatus.APPROVED, {"memo": "수정한 메모"})
-                await asyncio.gather(run.worker, return_exceptions=True)
+                if stage == "in_approve":
+                    patch.setattr(AgentRuntime, "_approve", staticmethod(interrupt))
+                else:
+                    patch.setattr(run, "_unsafe_checkpoint", interrupt)
+                assert run.decide(ApprovalStatus.APPROVED, {"memo": "수정한 메모"})
+                await until(reached.is_set)
+                run.suspending = True  # 종료 처리를 건너뛰어 강제 종료를 재현한다.
+                run.worker.cancel()
+                await run.worker
+            assert await run.wait_saved()
             assert not bank.sent
 
         async with reopen() as storage:
             restored = (await runs.restore_runs(storage, None))[run.id]
-            await until(lambda: restored.result)
-            await until(lambda: restored.worker.done())
+            await until(lambda: restored.waiting or restored.result)
+            assert restored.view().status == TaskStatus.WAITING_APPROVAL
+            approval = restored.approval
+            assert approval.status == ApprovalStatus.PENDING
+            assert approval.recovery_reason == "unconfirmed_decision"
+            assert approval.approval_id != run.approval.approval_id
+            assert approval.action == run.approval.action
+            assert model.ainvoke.await_count == 1 and not bank.sent
+            await restored.suspend()
+
+        async with reopen() as storage:
+            pending = (await runs.restore_runs(storage, None))[run.id]
+            assert pending.waiting and pending.approval == approval and not bank.sent
+            for id_, edits, code in (
+                (run.approval.approval_id, None, 409),
+                (approval.approval_id, {"memo": "다른 메모"}, 422),
+            ):
+                with pytest.raises(HTTPException) as exc:
+                    await decide_run(DecideRun(approval_id=id_, approve=True, edits=edits), pending)
+                assert exc.value.status_code == code
+                assert pending.waiting and pending.approval == approval and not bank.sent
+            await decide_run(DecideRun(approval_id=approval.approval_id, approve=True), pending)
+            await pending.worker
+            assert pending.result.status == TaskStatus.COMPLETED
+            assert bank.sent == [approval.action]
 
     asyncio.run(scenario())
     assert len(bank.sent) == 1
     assert bank.sent[0].arguments == {"amount": 3, "memo": "수정한 메모"}
+
+
+def test_restored_edits_never_fall_back_to_the_old_draft(monkeypatch, bank):
+    model = script([call(amount=3)])
+    use(monkeypatch, model, replace(bank.spec(), revise=lambda args, edits: args | edits))
+
+    async def scenario():
+        storage = checkpoint.memory_storage()
+        run = start(storage)
+        await run.worker
+        monkeypatch.setattr(run, "_unsafe_checkpoint", asyncio.Event().wait)
+        assert run.decide(ApprovalStatus.APPROVED, {"memo": "수정한 메모"})
+        assert await run.wait_saved()
+        await run.suspend()
+        # 재기동한 버전의 도구가 수정 규격을 더 이상 지원하지 않는다.
+        use(monkeypatch, model, bank.spec())
+        restored = (await runs.restore_runs(storage, None))[run.id]
+        await restored.worker
+        assert restored.result.status == TaskStatus.FAILED
+        assert not bank.sent and model.ainvoke.await_count == 1
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("approve_first", [True, False], ids=["approve", "reject"])
@@ -616,16 +730,23 @@ def test_invalid_arguments_and_unverified_result(reopen, monkeypatch, bank, wron
     if not wrong_operation:
         bank.error = RuntimeError("private-detail")
     model = script([call(amount="많이")], [call(id="p2", amount=3)], "확인하지 못했어요")
-    use(monkeypatch, model, bank.spec(wrong_operation=wrong_operation))
+    use(monkeypatch, model, bank.spec(recover=False, wrong_operation=wrong_operation))
 
     async def scenario():
         async with reopen() as storage:
             run = start(storage)
             await until(lambda: run.waiting)  # 잘못된 인자로는 승인을 묻지 않는다.
             assert model.ainvoke.await_count == 2
-            run.decide(ApprovalStatus.APPROVED)
-            await until(lambda: run.result)
-            await until(lambda: run.worker.done())
+            original = run.approval
+            assert run.decide(ApprovalStatus.APPROVED)
+            await run.worker
+            assert run.waiting and run.approval.recovery_reason == "unknown_outcome"
+            assert run.approval.approval_id != original.approval_id
+            assert run.approval.action == original.action
+            assert bank.sent == [original.action] and model.ainvoke.await_count == 2
+            assert run.decide(ApprovalStatus.EXPIRED)
+            await run.worker
+            assert run.result.status == TaskStatus.COMPLETED
             events = [json.loads(e[6:]) for e in run.events if e.startswith("data: ")]
             assert [
                 (e["event_type"], e["tool_outcome"]) for e in events if "tool_outcome" in e
@@ -635,6 +756,66 @@ def test_invalid_arguments_and_unverified_result(reopen, monkeypatch, bank, wron
     result = tool_result(model, "p2")
     assert result["outcome"] == "unknown" and "private-detail" not in str(result)
     assert len(bank.sent) == 1
+
+
+@pytest.mark.parametrize("delayed", [False, True], ids=["immediate", "before-retry"])
+def test_known_result_after_lost_response_prevents_resend(monkeypatch, bank, delayed):
+    bank.error = TimeoutError()
+    checked = []
+
+    async def check(action):
+        checked.append(action)
+        if delayed and len(checked) == 1:
+            return ToolResult(operation_id=action.operation_id, outcome="unknown")
+        return ToolResult(operation_id=action.operation_id, outcome="succeeded")
+
+    model = script([call(amount=3)], "완료")
+    use(monkeypatch, model, replace(bank.spec(), recover=check))
+
+    async def scenario():
+        run = start(checkpoint.memory_storage())
+        await run.worker
+        action = run.approval.action
+        assert run.decide(ApprovalStatus.APPROVED)
+        await run.worker
+        assert checked == [action] and bank.sent == [action]
+        if delayed:
+            assert run.waiting and run.approval.recovery_reason == "unknown_outcome"
+            assert run.decide(ApprovalStatus.APPROVED)
+            await run.worker
+            assert checked == [action, action] and bank.sent == [action]
+        assert run.result.status == TaskStatus.COMPLETED
+        assert tool_result(model)["outcome"] == "succeeded"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mismatch", ["operation", "scope"])
+def test_conflicting_recovery_blocks_even_an_explicit_retry(monkeypatch, bank, mismatch):
+    bank.error = TimeoutError()
+    check = AsyncMock()
+    model = script([call(amount=3)])
+    use(monkeypatch, model, replace(bank.spec(), recover=check))
+
+    async def scenario():
+        run = start(checkpoint.memory_storage())
+        await run.worker
+        action = run.approval.action
+        check.return_value = ToolResult(operation_id=action.operation_id, outcome="unknown")
+        assert run.decide(ApprovalStatus.APPROVED)
+        await run.worker
+        assert run.approval.recovery_reason == "unknown_outcome"
+        if mismatch == "operation":
+            check.return_value = ToolResult(operation_id=uuid4(), outcome="succeeded")
+        else:
+            check.side_effect = ActionConflict("private-detail")
+        assert run.decide(ApprovalStatus.APPROVED)
+        await run.worker
+        assert bank.sent == [action]
+        assert run.result.status == TaskStatus.FAILED
+        assert "private-detail" not in run.view().model_dump_json()
+
+    asyncio.run(scenario())
 
 
 def test_cancel_while_waiting(reopen, monkeypatch, bank):

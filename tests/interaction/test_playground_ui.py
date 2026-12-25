@@ -154,6 +154,30 @@ def test_reload_can_cancel_the_original_run(playground):
     assert page.evaluate("sessionStorage.getItem('hearts-run')") is None
 
 
+def test_uncertain_cancellation_keeps_run_until_confirmed(playground):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    view["mode"] = "mock"
+    start(page, "중지 요청")
+    page.route(
+        "**/runs/r1/cancel",
+        lambda route: route.fulfill(status=503, json={"detail": "저장 미확인"}),
+        times=1,
+    )
+    stop = page.get_by_role("button", name="실행 중지")
+    stop.click()
+    expect(page.locator("#hint.error")).to_contain_text("중지 여부를 확인하지 못했습니다")
+    expect(stop).to_be_enabled()
+    expect(page.locator("#status")).to_have_text("실행 중")
+    assert page.evaluate("sessionStorage.getItem('hearts-run')") == "r1"
+    reload_playground(page)
+    assert page.evaluate("subscriptions") == ["/runs/r1/events"]
+    emit(page, "result", {"run_id": "r1", "status": "cancelled", "message": "실행 중지"})
+    expect(page.locator("#status")).to_have_text("중지됨")
+    assert page.evaluate("sessionStorage.getItem('hearts-run')") is None
+
+
 def test_reload_shows_finished_run_once_without_subscribing(playground):
     from playwright.sync_api import expect
 
@@ -552,6 +576,94 @@ def test_generic_approval_card(playground):
     expect(card).to_contain_text("팀 회의")
     expect(page.locator(".progress-preview")).to_contain_text("재개 중")
     assert decisions == [{"approval_id": "a1", "approve": True, "edits": {"memo": "팀 회의"}}]
+
+
+@pytest.mark.parametrize(
+    ("reason", "warning", "button", "approve"),
+    [
+        ("unconfirmed_decision", "취소했는지 확인할 수 없습니다", "확인 후 실행", True),
+        ("unknown_outcome", "다시 실행하면 중복", "재시도 안 함", False),
+        ("unknown_outcome", "다시 실행하면 중복", "재시도 승인", True),
+    ],
+)
+def test_recovery_requires_new_explicit_decision(playground, reason, warning, button, approve):
+    from playwright.sync_api import expect
+
+    page, view, decisions = playground
+    start(page, "회의실 변경")
+    preview = ApprovalPreview(
+        title="회의실 변경",
+        fields=(ApprovalField(label="회의실", value="B", before="A"),),
+        inputs=(ApprovalInput(key="memo", label="목적", max_length=20),),
+        notice="예약 내용을 확인하세요.",
+    )
+    view.update(
+        mode="mock",
+        status="waiting_approval",
+        approval={
+            "approval_id": "old",
+            "status": "pending",
+            "expires_at": "2030-04-08T12:00:00Z",
+            "action": {"tool_name": "move_room", "arguments": {"memo": "회의", "id": "hidden-id"}},
+            "preview": preview.model_dump(mode="json"),
+        },
+    )
+    emit(page, "approval", {"approval_id": "old"})
+    card = page.locator(".approval-preview")
+    expect(card.get_by_label("목적")).to_have_value("회의")
+    view["approval"].update(approval_id="fresh", recovery_reason=reason)
+    # SSE 재연결 중 새 승인안을 조회하면 이전 승인 버튼을 제거한다.
+    page.evaluate("() => stream.onerror()")
+    expect(card).to_have_count(1)
+    expect(card.get_by_role("alert")).to_contain_text(warning)
+    expect(card.locator("textarea")).to_have_count(0)
+    reload_playground(page)
+    with page.expect_response("**/runs/r1"):
+        emit(page, "approval", {"approval_id": "fresh"})
+    expect(card).to_have_count(1)
+    expect(card.get_by_role("alert")).to_contain_text(warning)
+    expect(card).to_contain_text("예약 내용을 확인하세요.")
+    expect(card.get_by_text("회의", exact=True)).to_be_visible()
+    expect(card).not_to_contain_text("hidden-id")
+    assert page.evaluate("({...localStorage})") == {"hearts-run": "r1"}
+    assert not decisions
+    card.get_by_role("button", name=button, exact=True).click()
+    expect(card).to_contain_text("승인함" if approve else "거절함")
+    expect(card.get_by_role("button")).to_have_count(0)
+    assert decisions == [{"approval_id": "fresh", "approve": approve}]
+
+
+def test_stale_phone_decision_refreshes_without_redial(playground):
+    from playwright.sync_api import expect
+
+    page, view, decisions = playground
+    start(page, "전화 요청")
+    view.update(
+        status="waiting_approval",
+        approval={
+            "approval_id": "old",
+            "status": "pending",
+            "expires_at": "2030-04-08T12:00:00Z",
+            "action": {
+                "tool_name": "make_phone_call",
+                "operation_id": "c1",
+                "arguments": {"phone_number": "020000000", "objective": "예약"},
+            },
+        },
+    )
+    emit(page, "approval", {"approval_id": "old"})
+    card = page.locator(".approval-preview")
+    dial = card.get_by_role("button", name="전화 걸기")
+    expect(dial).to_be_visible()
+    view["approval"].update(approval_id="fresh", recovery_reason="unknown_outcome")
+    page.route("**/runs/r1/decision", lambda route: route.fulfill(status=409, json={}), times=1)
+    dial.click()
+    expect(card.get_by_role("alert")).to_contain_text("등록된 통화는 다시 걸지 않고 결과만 조회")
+    expect(dial).to_have_count(0)
+    assert not decisions
+    card.get_by_role("button", name="재시도 안 함").click()
+    expect(card).to_contain_text("거절함")
+    assert decisions == [{"approval_id": "fresh", "approve": False}]
 
 
 @pytest.mark.parametrize("restore_run", [True, False])

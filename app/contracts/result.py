@@ -20,6 +20,8 @@ class ToolResult(Contract):
     outcome: ToolOutcome
     data: dict[str, JsonValue] = Field(default_factory=dict)
     error: str | None = None
+    # 발신 접수처럼 실행 자체는 확인됐지만 업무 결과만 모르는 경우.
+    execution_confirmed: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
 
 
 class TaskStatus(StrEnum):

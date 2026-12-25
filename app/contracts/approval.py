@@ -1,7 +1,7 @@
 """승인 대상과 유효 범위 및 사용자 결정."""
 
 from enum import StrEnum
-from typing import Self
+from typing import Literal, Self
 from uuid import UUID
 
 from pydantic import AwareDatetime, Field, field_validator, model_validator
@@ -65,6 +65,10 @@ class Approval(Contract, frozen=True):
     preview: ApprovalPreview | None = None
     status: ApprovalStatus = ApprovalStatus.PENDING
     expires_at: AwareDatetime
+    # 재확인에서는 새 승인 ID로 저장된 작업의 실행 여부만 결정한다.
+    recovery_reason: Literal["unconfirmed_decision", "unknown_outcome"] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
     @field_validator("action")
     @classmethod
