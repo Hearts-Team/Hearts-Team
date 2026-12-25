@@ -29,6 +29,22 @@ class Refused(Exception):
         self.reason = reason
 
 
+class AccessViolation(Exception):
+    """구현이 지금 쓸 수 없는 사건을 돌려줬다. 답변 모델에 보내면 안 된다."""
+
+    def __init__(self, event_ids: list[str]):
+        super().__init__("지금 쓸 수 없는 사건이 Context에 있습니다.")
+        self.event_ids = event_ids
+
+
+def origin(source: str) -> str | None:
+    """기억을 만든 사건의 ID. 출처 표기로 알 수 없으면 None이다."""
+    try:
+        return str(UUID(source.removeprefix("chat:")))
+    except ValueError:
+        return None
+
+
 @dataclass(frozen=True)
 class Run:
     """구현에 공개하는 실행 정보."""
@@ -43,6 +59,7 @@ class Capabilities:
     # None이면 모든 출처를 받는다.
     sources: frozenset[str] | None
     persistent: bool
+    # Memory.source에 원본을 chat:<사건 ID>로 남기는지. 남기지 않으면 권한 위반도 알 수 없다.
     traces_sources: bool
     token_budget: bool
 
@@ -135,6 +152,11 @@ class _Checked:
         context = await self._inner.context(task, at=at)
         if context.scope != self._scope:
             raise ScopeMismatch("구현이 다른 Scope의 Context를 돌려줬습니다.")
+        if self.capabilities.traces_sources:
+            found = [origin(memory.source) for memory in context.memories]
+            denied = [i for i in found if i and not self._access.allows(UUID(i), at=at)]
+            if denied:
+                raise AccessViolation(denied)
         return context
 
     def _check(self, scope: Scope, at: datetime) -> None:
