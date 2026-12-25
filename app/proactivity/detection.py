@@ -202,6 +202,17 @@ FORMAT_RETRIES = 1
 OUTAGE_CODES = {"ThrottlingException", "ServiceUnavailableException", "ModelNotReadyException"}
 # 장애일 수도, 그 소식을 처리하다 난 오류일 수도 있는 실패.
 UNCLEAR_CODES = {"InternalServerException", "ModelTimeoutException", "ModelErrorException"}
+DIAGNOSTIC_CODES = (
+    OUTAGE_CODES
+    | UNCLEAR_CODES
+    | {
+        "AccessDeniedException",
+        "ExpiredTokenException",
+        "ValidationException",
+        "ResourceNotFoundException",
+        "UnrecognizedClientException",
+    }
+)
 
 
 def plausible(at: datetime | None) -> datetime | None:
@@ -341,7 +352,8 @@ def _error_code(error: Exception) -> str:
     if isinstance(error, BudgetExceeded):
         return f"budget_{error}"
     if isinstance(error, ClientError):
-        return error.response.get("Error", {}).get("Code", "")
+        code = error.response.get("Error", {}).get("Code")
+        return code if isinstance(code, str) and code in DIAGNOSTIC_CODES else "ClientError"
     return type(error).__name__
 
 
@@ -359,11 +371,16 @@ def _is_unclear(error: Exception) -> bool:
     return isinstance(error, HTTPClientError) or _error_code(error) in UNCLEAR_CODES
 
 
-def _format_problem(error: Exception | None) -> str:
+def _format_problem(error: Exception | None, schema: type[BaseModel]) -> str:
     """형식이 왜 틀렸는지. 소식의 내용이 로그에 남지 않게 필드 이름과 오류의 종류만 적는다."""
     if isinstance(error, ValidationError):
         found = error.errors(include_input=False, include_url=False, include_context=False)
-        return ", ".join(f"{'.'.join(map(str, e['loc'])) or '전체'}={e['type']}" for e in found)
+        # 추가 필드와 중첩된 키에는 모델이 복사한 원문이 들어갈 수 있다.
+        fields = schema.model_fields
+        return ", ".join(
+            f"{e['loc'][0] if e['loc'] and e['loc'][0] in fields else '전체'}={e['type']}"
+            for e in found
+        )
     return type(error).__name__ if error else "답이 없음"
 
 
@@ -450,7 +467,7 @@ async def ask[Answer: BaseModel](
                 return UnknownReason.CUT_OFF
             if reply["parsed"] is not None:
                 return reply["parsed"]
-            problem = _format_problem(reply.get("parsing_error"))
+            problem = _format_problem(reply.get("parsing_error"), schema)
             logger.warning("%s의 형식이 틀린 답: %s", schema.__name__, problem)
             if format_retries == 0:
                 return UnknownReason.BAD_FORMAT

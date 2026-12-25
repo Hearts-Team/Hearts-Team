@@ -459,6 +459,19 @@ class Run:
             await self.storage.store.adelete(RUNS, str(self.id))
         except Exception as exc:
             logger.warning("끝난 실행의 기록을 지우지 못함 (%s)", type(exc).__name__)
+            return
+        # 복원 대상에서 빠진 뒤 한 번만 남긴다. 내역 저장 실패로 실행을 재시도하지 않는다.
+        try:
+            await self.storage.activities.record(
+                self.task.scope,
+                self.task.source,
+                result.status,
+                self.previews,
+                self.approval.status if self.approval else None,
+            )
+        except Exception:
+            if self.trace:
+                self.trace.log.event("activity", "failed", error_code="SAVE_FAILED")
 
     def _can_answer_directly(self) -> bool:
         return (

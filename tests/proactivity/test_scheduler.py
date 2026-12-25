@@ -445,3 +445,20 @@ def test_log_counts_only_new_notices(start, caplog):
     source.happen("가")
     tick(scheduler, times=2)
     assert [record.getMessage() for record in caplog.records] == ["delivery에서 새 소식 1개"]
+
+
+def test_console_counts_only_own_notice_without_text(start, url, caplog, capsys):
+    first, second = FakeSource(), FakeSource()
+    scheduler = start(AnyModel(), connect(first), connect(second, OTHER_ACCOUNT))
+    tick(scheduler)
+    first.happen("synthetic-private-one")
+    second.happen("synthetic-private-two")
+    tick(scheduler)
+    caplog.set_level(logging.INFO, logger="app.proactivity.scheduler")
+    engine = sa.create_engine(url)
+    try:
+        scheduler_module.show(engine, NOW, SCOPE)
+    finally:
+        engine.dispose()
+    assert "판단한 소식 1건" in caplog.text
+    assert "synthetic-private" not in caplog.text + capsys.readouterr().out

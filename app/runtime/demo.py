@@ -87,7 +87,7 @@ async def main(question: str, *, bedrock: bool = False, openai: bool = False) ->
             return 1
         print(f"① Bedrock    {model.model_id} ({model.client.meta.region_name})")
     else:
-        model = DemoModel()
+        model = DemoModel(verbose_demo=True)
 
     runtime = AgentRuntime(
         model,
@@ -117,6 +117,8 @@ async def main(question: str, *, bedrock: bool = False, openai: bool = False) ->
 
 class DemoModel(BaseChatModel):
     """요일만 인식하는 규칙 기반 대역. API 키나 네트워크를 사용하지 않는다."""
+
+    verbose_demo: bool = False
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
         last_message = messages[-1]
@@ -159,12 +161,12 @@ class DemoModel(BaseChatModel):
 
         return ChatResult(generations=[ChatGeneration(message=reply)])
 
-    @staticmethod
-    def _request_schedule(question: str) -> AIMessage:
+    def _request_schedule(self, question: str) -> AIMessage:
         calls = []
         for day in SCHEDULE:
             if day in question:
-                print(f"① 모델 판단  {day} 일정 조회 필요")
+                if self.verbose_demo:
+                    print(f"① 모델 판단  {day} 일정 조회 필요")
                 calls.append({"name": "get_schedule", "args": {"day": day}, "id": f"demo-{day}"})
         if calls:
             return AIMessage(content="", tool_calls=calls)

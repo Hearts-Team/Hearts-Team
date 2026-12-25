@@ -116,7 +116,7 @@ dd { font:600 19px/1.35 ui-monospace,monospace; margin-top:6px; letter-spacing:-
 ol { list-style:none; padding:0 }
 #steps:not(:empty) { padding:24px 3px 0 }
 li { display:flex; align-items:center; gap:12px; padding-bottom:22px; position:relative; font-size:14px; font-weight:550 }
-li:not(:last-child)::before { content:""; position:absolute; background:#dce1e9; top:23px; bottom:0; left:11px; width:1px }
+#steps li:not(:last-child)::before { content:""; position:absolute; background:#dce1e9; top:23px; bottom:0; left:11px; width:1px }
 li b { display:grid; place-items:center; width:23px; height:23px; background:#e1f5ee; color:#119568; border-radius:50%; font-size:13px }
 li.failed b,li[data-outcome="failed"] b { background:#ffdee1; color:#c43247 }
 li.running b,li.cancelled b,li[data-outcome="unknown"] b { background:#e2e7f1; color:#586481 }
@@ -128,11 +128,17 @@ li time { margin-left:auto; font:12px ui-monospace,monospace; color:var(--muted)
 details { margin-bottom:12px; font-size:14px }
 dialog { border:1px solid var(--line); color:inherit; border-radius:18px; padding:0; width:min(94vw,580px); max-height:84dvh; box-shadow:0 20px 80px #10142128 }
 dialog::backdrop { background:#191e2f55 }
-dialog .toolbar { height:62px; padding:0 24px; position:sticky; top:0; background:white; border-bottom:1px solid var(--line) }
+dialog .toolbar { height:62px; padding:0 24px; position:sticky; top:0; z-index:1; background:white; border-bottom:1px solid var(--line) }
 #close,#closeTrace { width:32px; height:32px }
 #detail { padding:20px 24px 26px }
 #detail p { font-size:14px; margin:5px 0 18px; overflow-wrap:anywhere }
 #detail p:last-child { margin-bottom:0 }
+.activities ol { padding:0; list-style:none }
+.activities li { display:flex; align-items:center; justify-content:space-between; gap:16px; padding:14px 0; border-top:1px solid var(--line); font-size:14px }
+.activities strong { display:block; font-size:15px; margin:3px 0 }
+.activities li button { color:#b42336; flex:none }
+.activities .activity-notice { font-size:14px; color:var(--muted); margin-bottom:10px }
+.activities > button { width:100% }
 pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#eef1f6; border-radius:10px; padding:14px; margin-top:10px; font:13px/1.6 ui-monospace,monospace }
 @media (max-height:790px) {
   header { height:60px }
@@ -151,11 +157,11 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#eef1f6; border-r
   aside { display:none; position:fixed; inset:0; z-index:1; padding-bottom:18px }
   aside.open { display:flex }
   header { padding:0 16px; height:60px; gap:10px }
-  #settings span { display:none }
+  #settings span,#activities span { display:none }
   .brand { font-size:19px; gap:6px }
   .brand img { width:27px; height:27px }
   h1 { padding-left:10px; font-size:14px }
-  #settings,#openTrace { padding:0 9px }
+  #settings,#activities,#openTrace { padding:0 9px }
   .toolbar { padding:0 16px; height:62px; gap:8px }
   aside .toolbar { padding:0 }
   #history,footer { width:calc(100% - 32px) }
@@ -168,6 +174,7 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#eef1f6; border-r
   small { font-size:11px }
 }
 @media (max-width:480px) {
+  header h1 { display:none }
   /* 키 버튼이 보이면 모델 이름을 빼고 새 대화는 아이콘만 남긴다. */
   #modeNote:has(+ #openaiKey:not([hidden])) { display:none }
   #openaiKey { padding:0 9px }

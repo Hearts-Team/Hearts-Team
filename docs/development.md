@@ -91,6 +91,14 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 2. [실행 경로 설정](#실행-경로-설정)을 적용합니다. 승인과 추가 질문의 답변도 같은 경로 그룹을 사용합니다.
 3. 위 절차로 역할과 스키마를 만들고 `.env`를 설정한 뒤 배포합니다.
 
+### 내 활동 보관
+
+기본값에서는 PostgreSQL을 사용해도 활동 내역을 DB에 쓰지 않습니다. 서버 메모리에 사용자·비서·계정 범위별 최근 50건만 유지하며 재시작하면 사라집니다.
+
+보관 기간을 정한 환경에서만 `RUNTIME_DATABASE_URL`과 `HEARTS_ACTIVITY_RETENTION_MINUTES`를 함께 지정하세요. 시간은 양의 정수(분)로 지정합니다. 시간을 설정하고 DB를 지정하지 않거나 잘못된 시간을 입력하면 시작하지 않습니다. 기존 `runtime` 저장소의 별도 영역을 이용하며 DB 변경 작업은 필요하지 않습니다.
+
+시간 설정은 새 항목에 적용됩니다. 설정을 비우면 기존 DB 항목은 활동 화면에서 보이지 않으며 최초 설정한 만료 시각까지 남을 수 있습니다. DB 보관을 중단하기 전 사용자 삭제 요청과 남은 항목을 확인하세요. [활동 API](interfaces.md#내-활동)와 [정보별 보관 범위](privacy.md#내-활동)를 참고하세요.
+
 ### Runtime 승인·복구 시험
 
 CI의 `Runtime DB`와 같은 명령입니다. Memory와 같은 시험 도구를 쓰며 실행할 때마다 독립된 PostgreSQL 컨테이너와 볼륨을 만들고 종료 시 정리합니다. 기존 DB와 `.env`는 변경하지 않습니다.
@@ -160,7 +168,7 @@ uv run --locked python -m tools.memory_lab db down --state "$STATE"
 
 ### 새 메일을 정해진 간격으로 확인하고 판단하기
 
-위의 1~2번으로 로그인한 뒤 [scheduler.py](../app/proactivity/scheduler.py)를 실행하면 1분마다 새 메일을 가져와 저장하고, 사용자가 알아야 하는 일인지 판단해 결과를 출력합니다. 서버에서는 아직 실행하지 않습니다.
+위의 1~2번으로 로그인한 뒤 [scheduler.py](../app/proactivity/scheduler.py)를 실행하면 1분마다 새 메일을 가져와 저장하고, 사용자가 알아야 하는 일인지 판단합니다. 콘솔에는 이 계정에서 판단한 소식과 확인한 문제의 건수만 요약합니다. 서버에서는 아직 실행하지 않습니다.
 
 ```bash
 AWS_PROFILE=<프로필> BEDROCK_PROJECT_ID=<프로젝트 ID> uv run --locked python -m app.proactivity.scheduler
