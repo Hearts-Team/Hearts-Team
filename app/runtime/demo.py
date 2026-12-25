@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import json
 import sys
 from collections.abc import Callable
 from typing import Literal
@@ -84,7 +85,12 @@ class DemoModel(BaseChatModel):
     def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
         last_message = messages[-1]
 
-        if isinstance(last_message, ToolMessage):
+        if isinstance(last_message, ToolMessage) and last_message.name == "ask_user":
+            day = json.loads(last_message.text)["answer"]
+            reply = self._request_schedule(day)
+            if not reply.tool_calls:
+                reply = AIMessage(content="가상 일정은 월요일과 화요일만 조회할 수 있어요.")
+        elif isinstance(last_message, ToolMessage):
             # 도구 실행 후에는 조회 결과를 사용해 답변한다.
             calls = next(m.tool_calls for m in reversed(messages) if isinstance(m, AIMessage))
             days = {c["id"]: c["args"]["day"] for c in calls}
@@ -96,6 +102,24 @@ class DemoModel(BaseChatModel):
             reply = AIMessage(content="조회한 일정은 다음과 같습니다.\n" + "\n".join(rows))
         else:
             reply = self._request_schedule(last_message.text)
+            if (
+                not reply.tool_calls
+                and "일정" in last_message.text
+                and any(t.name == "ask_user" for t in kwargs.get("tools", ()))
+            ):
+                reply = AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "ask_user",
+                            "id": "demo-day",
+                            "args": {
+                                "question": "어느 요일의 일정을 확인할까요?",
+                                "options": [] if "직접" in last_message.text else list(SCHEDULE),
+                            },
+                        }
+                    ],
+                )
 
         return ChatResult(generations=[ChatGeneration(message=reply)])
 

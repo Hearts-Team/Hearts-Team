@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import time
 from functools import partial
 from uuid import uuid4
 
@@ -90,6 +91,37 @@ def run(client):
     stream = client.get(f"/runs/{start.json()['run_id']}/events")
     assert "offline-test" not in stream.text
     return json.loads(stream.text.split("event: result\ndata: ")[-1])
+
+
+def test_clarification_round_trip_carries_text_as_tool_output(client, api):
+    sent, responses = api
+    responses.extend(
+        [
+            response(call("ask_user", question="어느 요일인가요?", options=[])),
+            response(message("확인했습니다.")),
+        ]
+    )
+    start = client.post("/runs", json={"message": "일정을 확인해 줘"}).json()
+    path = "/runs/" + start["run_id"]
+    until = time.monotonic() + 3
+    while time.monotonic() < until:
+        view = client.get(path).json()
+        if view["status"] != "running":
+            break
+        time.sleep(0.01)
+    assert view["status"] == "waiting_clarification"
+    assert "ask_user" in {t["name"] for t in sent[0]["tools"]}
+    qid = view["clarification"]["question_id"]
+    for invalid in ({"text": "  "}, {"text": "가" * 501}, {"option_id": "opt_1"}):
+        assert (
+            client.post(path + "/answer", json={"question_id": qid, **invalid}).status_code == 422
+        )
+    answer = {"question_id": qid, "text": "  화요일  "}
+    assert client.post(path + "/answer", json=answer).status_code == 200
+    stream = client.get(path + "/events").text
+    assert "화요일" not in stream and "확인했습니다." in stream
+    (output,) = [item for item in sent[1]["input"] if item["type"] == "function_call_output"]
+    assert output["call_id"] == "call_1" and json.loads(output["output"]) == {"answer": "화요일"}
 
 
 def test_default_requires_server_key_no_bedrock_fallback(client, monkeypatch):

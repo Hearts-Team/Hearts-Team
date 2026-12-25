@@ -1,6 +1,7 @@
 """공용 서버의 프록시·웹·API 인증 경계와 키 수명 주기를 확인한다."""
 
 import secrets
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -149,6 +150,54 @@ def test_authenticated_api_runs_and_isolation(client, voice):
     assert client.post(path + "/cancel", headers=owner).status_code == 200
 
 
+def test_answer_requires_owner_and_current_choice_and_capacity(client, monkeypatch):
+    owner = {"X-API-Key": issue(client)["api_key"]}
+    other = {"X-API-Key": issue(client, "dev2")["api_key"]}
+    first = client.post(
+        "/api/runs", headers=owner, json={"message": "일정 알려줘", "mode": "mock"}
+    ).json()
+    path = "/api/runs/" + first["run_id"]
+    until = time.monotonic() + 3
+    while time.monotonic() < until:
+        waiting = client.get(path, headers=owner).json()
+        if waiting["status"] != "running":
+            break
+        time.sleep(0.01)
+    assert waiting["status"] == "waiting_clarification"
+    q = waiting["clarification"]
+    assert q["preview"]["options"][1]["label"] == "화요일"
+    body = {"question_id": q["question_id"], "option_id": q["preview"]["options"][1]["id"]}
+
+    def submit(data, headers=owner):
+        return client.post(path + "/answer", json=data, headers=headers)
+
+    assert submit(body, {}).status_code == 401
+    assert submit(body, other).status_code == 404
+    decision = {"approve": True, "approval_id": q["question_id"]}
+    assert client.post(path + "/decision", headers=owner, json=decision).status_code == 409
+    assert submit(body | {"question_id": first["run_id"]}).status_code == 409
+    for fields in (
+        {"option_id": "forged"},
+        {"text": "화요일"},
+        {},
+        {"text": " ", "option_id": "opt_2"},
+        {"option_id": "opt_2", "text": "화요일"},
+        {"approve": True},
+    ):
+        assert submit({"question_id": q["question_id"], **fields}).status_code == 422
+    with monkeypatch.context() as patch:
+        patch.setattr("app.runtime.runs.MAX_ACTIVE", 0)
+        assert submit(body).status_code == 429
+    assert client.get(path, headers=owner).json()["clarification"] == q
+    assert submit(body).status_code == 200
+    assert submit(body).status_code == 409
+    final = client.get(path + "/events", headers=owner).text
+    assert final.count("event: clarification") == 1 and q["preview"]["title"] not in final
+    result = client.get(path, headers=owner).json()
+    assert result["status"] == "completed" and "화요일" in result["message"]
+    assert result["task_id"] == first["task_id"] and result["clarification"] is None
+
+
 def test_unavailable_store_fails_closed_without_breaking_playground(client, engine):
     token = issue(client)["api_key"]
     keys.drop(engine)
@@ -294,7 +343,17 @@ def test_public_schema_only_describes_developer_routes(client, proxy):
     )
 
     doc = response.json()
+    schemas = doc["components"]["schemas"]
+    view = schemas["RunView"]["properties"]
+    for model, key in (
+        ("TaskPreview", "task_preview"),
+        ("ProgressPreview", "progress_preview"),
+        ("ResultPreview", "result_preview"),
+    ):
+        assert model in schemas and key in view and key not in schemas["StartRun"]["properties"]
     public = doc["paths"]
+    assert "clarification" in view and "ClarificationPreview" in schemas
+    assert "post" in public["/api/runs/{run_id}/answer"]
     assert set(public) == {p for p in client.app.openapi()["paths"] if p.startswith("/api/")}
     assert doc["security"] == [{"HeartsKey": []}]
     scheme = doc["components"]["securitySchemes"]["HeartsKey"]

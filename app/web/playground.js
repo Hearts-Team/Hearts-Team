@@ -8,8 +8,11 @@ const hint = $("#hint");
 const defaultHint = hint.textContent;
 const statusText = {
   waiting_approval: "승인 대기",
+  waiting_clarification: "답변 대기",
+  partial_failed: "일부 작업 실패",
   idle: "대기 중", running: "실행 중", completed: "완료", failed: "실패", cancelled: "중지됨",
 };
+const activeStatuses = ["running", "waiting_approval", "waiting_clarification"];
 const taskText = {
   started: "실행 시작", completed: "실행 완료", cancelled: "실행 중지", failed: "실행 실패",
 };
@@ -26,6 +29,16 @@ function append(parent, tag, text, className = "") {
   el.className = className;
   parent.append(el);
   return el;
+}
+
+function icon(parent, name) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  const use = document.createElementNS(ns, "use");
+  use.setAttribute("href", "#" + name);
+  svg.setAttribute("aria-hidden", "true");
+  svg.append(use);
+  parent.append(svg);
 }
 
 async function api(path, options) {
@@ -150,6 +163,9 @@ function summarize(event) {
 function record(run, event) {
   if (event.sequence <= run.events.length) return;
   run.events.push(event);
+  if (event.event_type.startsWith("model_") || event.event_type.startsWith("tool_")) {
+    schedulePreviews(run);
+  }
   if (event.tool_name === "browser_use" && event.event_type === "tool_started" && !run.preview) {
     run.preview = document.createElement("figure");
     run.answer.before(run.preview);
@@ -162,7 +178,7 @@ function record(run, event) {
       if (current !== run || !busy) return;
       try {
         const data = await api(run.path + "?after=" + frame);
-        if (current !== run || !busy || !["running", "waiting_approval"].includes(data.status)) return;
+        if (current !== run || !busy || !activeStatuses.includes(data.status)) return;
         if (data.browser_progress) caption.textContent = data.browser_progress;
         if (data.jpeg) {
           image.src = "data:image/jpeg;base64," + data.jpeg;
@@ -206,82 +222,312 @@ function autoScroll() {
   $("#messages").scrollTop = $("#messages").scrollHeight;
 }
 
-// 승인이 필요한 도구는 모두 이 카드를 사용한다. 서버는 사용자가 승인한 값으로만 실행한다.
-const savedRun = "hearts-run" + base;
-const argumentNames = {phone_number:"받는 번호", objective:"목적", conditions:"조건", restrictions:"제한"};
-const toolNotes = {
-  make_phone_call:"전화 걸기를 누르면 위 내용이 KAT와 Gemini에 전달되고 실제 전화가 걸립니다. 요금이 발생할 수 있습니다. 최대 3분, 녹음하지 않습니다. 확정한 내용과 통화 결과는 선택한 대화 모델에 전달되어 다음 작업에 사용됩니다.",
+// 표시용 문자열만 렌더링한다. 승인 입력과 결정 전송은 showApproval에서 별도로 처리한다.
+const previewTypes = {
+  task: ["업무", "list"],
+  progress: ["진행", "pulse"],
+  approval: ["승인", "shield"],
+  clarification: ["추가 질문", "ask"],
+  result: ["결과", "report"],
 };
 
-// 초안은 이 화면에서만 편집한다. 번호와 식별자는 edits에 넣지 않는다.
-function phoneEditor(card, values) {
-  const box = append(card, "div", "", "phone-form");
-  const fields = {};
-  for (const key of ["objective", "conditions", "restrictions"]) {
-    const field = append(append(box, "label", argumentNames[key]), "textarea", "");
-    field.rows = key === "objective" ? 2 : 1;
-    field.maxLength = key === "objective" ? 1000 : 600;
-    field.value = values[key] ?? "";
-    fields[key] = field;
+function previewCard(kind, preview) {
+  const [label, symbol] = previewTypes[kind];
+  const card = document.createElement("article");
+  card.className = "preview-card " + kind + "-preview";
+  card.setAttribute("aria-label", label);
+  const heading = append(card, "div", "", "preview-heading");
+  icon(heading, symbol);
+  append(heading, "span", label);
+  append(heading, "strong", preview.title);
+  for (const field of preview.fields ?? []) {
+    const row = append(card, "div", "", "preview-field");
+    const key = append(row, "span", field.label);
+    if (kind === "task" && field.label === label) key.hidden = true;
+    if (field.call_index != null) append(key, "span", " #" + field.call_index, "preview-index");
+    if (field.before != null) append(row, "p", "변경 전  " + field.before, "preview-before");
+    const value = append(row, "p", field.before == null ? field.value : "변경 후  " + field.value);
+    if (field.outcome) value.dataset.outcome = field.outcome;
   }
+  if (preview.notice) append(card, "small", preview.notice, "preview-notice");
+  return card;
+}
+
+// 진행 상태를 제자리에서 교체한다. 별도 승인 카드에서 입력 중인 초안은 건드리지 않는다.
+function showPreviews(run, view) {
+  if (view.clarification && run.answered.has(view.clarification.question_id)) return;
+  run.viewVersion++;
+  if (run.question && run.question.id !== view.clarification?.question_id) {
+    run.answered.add(run.question.id);
+    run.question.card.remove();
+    run.question = null;
+    if (view.status === "running") setStatus("running");
+  }
+  if (view.status === "waiting_clarification" && view.clarification && !run.question) {
+    showQuestion(run, view.clarification);
+  }
+  const {task_preview: task, progress_preview: progress, result_preview: result} = view;
+  const snapshot = JSON.stringify([task, progress, result]);
+  if (snapshot === run.snapshot) return;
+  run.snapshot = snapshot;
+  const cards = [];
+  if (task) cards.push(previewCard("task", task));
+  if (progress) {
+    const card = previewCard("progress", progress);
+    card.dataset.stage = progress.stage;
+    cards.push(card);
+  }
+  if (result) {
+    const card = previewCard("result", result);
+    card.dataset.status = result.status;
+    cards.push(card);
+  }
+  run.overview.replaceChildren(...cards);
+  run.answer.hidden = Boolean(progress);
+}
+
+// 모델과 도구 전환이 연달아 오면 최신 RunView만 읽는다. 응답이 뒤늦게 오면 버린다.
+function schedulePreviews(run) {
+  if (run.refreshTimer || !run.overview.childElementCount) return;
+  run.refreshTimer = setTimeout(async () => {
+    run.refreshTimer = null;
+    if (!busy || run !== current) return;
+    const version = ++run.viewVersion;
+    try {
+      const view = await api(run.path);
+      if (busy && current === run && version === run.viewVersion && view.progress_preview) {
+        showPreviews(run, view);
+      }
+    } catch { /* 다음 단계 또는 SSE 최종 응답에서 갱신한다. */ }
+  }, 100);
+}
+
+function showSearch(run, search) {
+  if (!search || current !== run || !busy) return;
+  if (!run.search) {
+    run.search = document.createElement("div");
+    run.search.className = "search-state";
+    run.answer.before(run.search);
+  }
+  run.search.textContent = {
+    searching: search.acknowledgement || "웹에서 검색하고 있어요",
+    ready: "검색 결과를 확인하고 있어요",
+    empty: "검색 결과가 없습니다.",
+    failed: "웹 검색을 완료하지 못했습니다.",
+  }[search.status] ?? "";
+}
+
+// 검색 후보(search.sources)와 답변에 사용한 출처(sources)를 구분한다.
+function showSources(run, result) {
+  const list = document.createElement("div");
+  list.className = "source-list";
+  const seen = new Set();
+  for (const source of result.sources ?? []) {
+    let url;
+    try { url = new URL(source.url); } catch { continue; }
+    if (url.protocol !== "https:" || url.port || url.username || url.password || seen.has(url.href)) continue;
+    seen.add(url.href);
+    const link = append(list, "a", "");
+    link.href = url.href;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    const body = append(link, "span", "");
+    append(body, "strong", source.title || url.hostname);
+    append(body, "small", url.host);
+    if (source.url === result.preview_url) append(link, "span", "대표", "primary-source");
+    icon(link, "external");
+  }
+  if (!seen.size) return;
+  const sources = document.createElement("section");
+  sources.className = "sources";
+  sources.setAttribute("aria-label", "답변 출처");
+  append(sources, "h3", "답변 출처 " + seen.size);
+  sources.append(list);
+  run.answer.after(sources);
+}
+
+// 추가 질문 또는 승인 대기 중 새로고침하면 이 실행을 다시 조회한다.
+const savedRun = "hearts-run" + base;
+// 수동 전화 화면과 preview 도입 전에 저장된 승인안에만 쓴다.
+const phoneInputs = [
+  {key:"objective", label:"목적", max_length:1000, required:true},
+  {key:"conditions", label:"조건", max_length:600},
+  {key:"restrictions", label:"제한", max_length:600},
+];
+
+function legacyPreview(name, values) {
+  if (name === "make_phone_call") return {
+    title:"전화 초안", fields:[{label:"받는 번호", value:values.phone_number}],
+    inputs:phoneInputs, approve_label:"전화 걸기", reject_label:"취소",
+    notice:"전화 걸기를 누르면 위 내용이 KAT와 Gemini에 전달되고 실제 전화가 걸립니다. 요금이 발생할 수 있습니다. 최대 3분, 녹음하지 않습니다. 확정한 내용과 통화 결과는 선택한 대화 모델에 전달되어 다음 작업에 사용됩니다.",
+  };
+  const fields = Object.entries(values).filter(([, value]) => value !== "" && value != null)
+    .map(([label, value]) => ({label, value:typeof value === "string" ? value : JSON.stringify(value)}));
+  return {title:"승인 대기 · " + name, fields, inputs:[], approve_label:"승인하고 실행", reject_label:"거절"};
+}
+
+function approvalEditor(card, values, inputs) {
+  const box = append(card, "div", "", "phone-form");
+  const fields = inputs.map(({key, label, required, max_length}) => {
+    const field = append(append(box, "label", label), "textarea", "");
+    field.rows = required ? 2 : 1;
+    field.required = Boolean(required);
+    field.maxLength = max_length;
+    field.value = values[key] ?? "";
+    return {key, label, field};
+  });
   return {
     read() {
-      const edits = {};
-      for (const [key, field] of Object.entries(fields)) edits[key] = field.value.trim();
-      fields.objective.setCustomValidity(edits.objective ? "" : "통화 목적을 입력해 주세요.");
-      return fields.objective.reportValidity() ? edits : null;
+      const edits = Object.create(null);
+      for (const {key, field} of fields) {
+        edits[key] = field.value.trim();
+        field.setCustomValidity(field.required && !edits[key] ? "필수 항목을 입력해 주세요." : "");
+        if (!field.reportValidity()) return null;
+      }
+      return edits;
     },
     disable(disabled) {
-      for (const field of Object.values(fields)) field.disabled = disabled;
+      for (const {field} of fields) field.disabled = disabled;
     },
     settle(details) {
       box.replaceChildren();
-      for (const key of Object.keys(fields)) {
-        if (details[key]) append(box, "p", argumentNames[key] + "  " + details[key]);
+      for (const {key, label} of fields) {
+        if (details[key]) append(box, "p", label + "  " + details[key]);
       }
     },
   };
+}
+
+function showQuestion(run, question) {
+  const {question_id, preview} = question;
+  const card = previewCard("clarification", preview);
+  run.question = {id:question_id, card};
+  run.answer.before(card);
+  setStatus("waiting_clarification");
+  const box = append(card, "form", "", "clarification-form");
+  box.setAttribute("aria-label", preview.title);
+  box.autocomplete = "off";
+  const fields = append(box, "fieldset", "");
+  fields.setAttribute("aria-label", preview.title);
+  const choice = preview.kind === "single_choice";
+  if (choice) {
+    for (const option of preview.options) {
+      const label = append(fields, "label", "");
+      const radio = append(label, "input", "");
+      radio.type = "radio";
+      radio.name = "option_id";
+      radio.value = option.id;
+      radio.required = true;
+      const text = append(label, "span", option.label);
+      if (option.description) append(text, "small", option.description);
+    }
+  } else {
+    const text = append(fields, "textarea", "");
+    text.setAttribute("aria-label", "추가 질문 답변");
+    text.name = "text";
+    text.maxLength = 500;
+    text.required = true;
+    text.rows = 2;
+    text.placeholder = preview.placeholder || "답변을 입력하세요";
+  }
+  const until = new Date(question.expires_at).toLocaleString("ko-KR");
+  append(box, "small", until + "까지 답변할 수 있어요.");
+  const note = append(box, "small", "");
+  note.setAttribute("role", "status");
+  const actions = append(box, "div", "", "question-actions");
+  const submit = append(actions, "button", preview.submit_label, "outline");
+  const cancel = append(actions, "button", "작업 취소", "outline");
+  cancel.type = "button";
+  cancel.onclick = () => form.requestSubmit();
+  const value = () => new FormData(box).get(choice ? "option_id" : "text")?.trim();
+  const sync = () => { submit.disabled = fields.disabled || !value(); };
+  box.oninput = sync;
+  sync();
+
+  const received = view => {
+    if (current !== run || !busy || run.question?.card !== card) return;
+    if (view.clarification?.question_id === question_id) {
+      note.textContent = "아직 답변이 접수되지 않았습니다. 다시 확인해 주세요.";
+      fields.disabled = false;
+      sync();
+      return;
+    }
+    showPreviews(run, view);
+    if (view.status === "waiting_approval" && view.approval) showApproval(run, view.approval);
+    if (!activeStatuses.includes(view.status)) finish(run, view);
+  };
+  const check = async () => {
+    if (current !== run || !busy || run.question?.card !== card) return;
+    try {
+      received(await api(run.path));
+    } catch (err) {
+      if (err.status === 404) return finish(run, {status:"failed", message:"실행 기록이 없습니다."});
+      setTimeout(check, 2500);
+    }
+  };
+  box.onsubmit = async event => {
+    event.preventDefault();
+    if (fields.disabled || !value() || current !== run || !busy) return;
+    const body = {question_id, [choice ? "option_id" : "text"]:value()};
+    fields.disabled = true;
+    sync();
+    note.textContent = "답변을 보내고 있어요…";
+    try {
+      received(await api(run.path + "/answer", {
+        method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body),
+      }));
+    } catch (err) {
+      if (!err.status || err.status === 404 || err.status === 409 || err.status >= 500) {
+        note.textContent = "답변 접수 여부를 확인하고 있어요…";
+        return check();
+      }
+      note.textContent = err.message;
+      fields.disabled = false;
+      sync();
+    }
+  };
+  autoScroll();
 }
 
 function showApproval(run, approval) {
   if (run.approvals.has(approval.approval_id)) return run.settleApproval(approval);
   run.approvals.add(approval.approval_id);
   const {tool_name, arguments: values, operation_id} = approval.action;
-  const card = document.createElement("article");
-  card.className = "phone-card";
-  run.answer.before(card);
   const phone = tool_name === "make_phone_call";
-  const state = append(card, "strong", phone ? "전화 초안" : "승인 대기 · " + tool_name);
+  const preview = approval.preview ?? legacyPreview(tool_name, values);
+  const card = previewCard("approval", preview);
+  run.answer.before(card);
+  const state = card.querySelector(".preview-heading strong");
   state.setAttribute("role", "status");
-  // DB에서 다시 읽으면 순서가 바뀔 수 있으므로 아는 항목은 정해진 순서로 표시한다.
-  for (const name of new Set([...Object.keys(argumentNames), ...Object.keys(values)])) {
-    if (phone && name !== "phone_number") continue;
-    const value = values[name];
-    if (value === "" || value == null) continue;
-    append(card, "p", (argumentNames[name] || name) + "  " + (typeof value === "string" ? value : JSON.stringify(value)));
-  }
-  const editor = phone ? phoneEditor(card, values) : null;
+  const editor = preview.inputs?.length ? approvalEditor(card, values, preview.inputs) : null;
+  if (editor && preview.notice) card.append(card.querySelector(".preview-notice"));
   const note = append(card, "small", "");
   const buttons = append(card, "div", "", "phone-actions");
-  const approve = append(buttons, "button", phone ? "전화 걸기" : "승인하고 실행", "outline dial");
-  const decline = append(buttons, "button", phone ? "취소" : "거절", "outline");
+  const approve = append(buttons, "button", preview.approve_label, "outline dial");
+  const decline = append(buttons, "button", preview.reject_label, "outline");
   const settle = (text, approved) => {
     buttons.remove();
-    state.textContent = text;
+    state.textContent = preview.title + " · " + text;
     note.textContent = "";
     if (approved && phone) followCall(run, operation_id, card);
   };
   run.settleApproval = next => {
     if (next.approval_id !== approval.approval_id || next.status === "pending" || !buttons.isConnected) return;
     editor?.settle(next.action.arguments);
-    settle({approved:"승인함", rejected:"거절함", expired:"승인 시간 만료"}[next.status], next.status === "approved");
+    const labels = {
+      approved:"승인함", rejected:"거절함", expired:"승인 시간 만료",
+      consumed:"처리됨", cancelled:"실행 취소",
+    };
+    settle(labels[next.status] ?? "처리 상태 확인 필요", next.status === "approved");
   };
   // 응답 유실 시 다른 화면에서 이미 처리했을 수 있다. 결정을 다시 보내지 않고 상태를 확인한다.
   const checkDecision = async () => {
     if (!buttons.isConnected || current !== run || !busy) return;
     try {
-      const {approval: next} = await api(run.path);
+      const view = await api(run.path);
+      const next = view.approval;
       if (next?.approval_id !== approval.approval_id) return;
+      if (current === run && busy) showPreviews(run, view);
       if (next.status !== "pending") return run.settleApproval(next);
       note.textContent = "아직 처리되지 않았습니다. 내용을 다시 확인해 주세요.";
       editor?.disable(false);
@@ -305,6 +551,7 @@ function showApproval(run, approval) {
       });
       run.settleApproval(next.approval);
       if (current !== run || !busy) return;
+      showPreviews(run, next);
       setStatus("running");
       run.answer.textContent = phone && approved ? "전화를 준비하고 있어요…" : "다음 작업을 확인하고 있어요…";
     } catch (err) {
@@ -320,11 +567,10 @@ function showApproval(run, approval) {
   approve.onclick = () => decide(true);
   decline.onclick = () => decide(false);
   if (approval.status === "pending") {
-    note.textContent = (toolNotes[tool_name] ? toolNotes[tool_name] + " " : "") +
-      new Date(approval.expires_at).toLocaleString("ko-KR") +
-      (phone ? "까지 유효합니다. 수정 중인 내용은 화면을 닫으면 사라집니다." : "까지 승인할 수 있습니다.");
+    note.textContent = new Date(approval.expires_at).toLocaleString("ko-KR") +
+      (editor ? "까지 유효합니다. 수정 중인 내용은 화면을 닫으면 사라집니다." : "까지 승인할 수 있습니다.");
     setStatus("waiting_approval");
-    run.answer.textContent = phone ? "초안을 확인하고 필요하면 수정해 주세요." : "내용을 확인하고 승인 여부를 알려 주세요.";
+    run.answer.textContent = editor ? "초안을 확인하고 필요하면 수정해 주세요." : "내용을 확인하고 승인 여부를 알려 주세요.";
   } else run.settleApproval(approval);
   autoScroll();
 }
@@ -372,7 +618,7 @@ function showPhone(call, run = null) {
   const number = call.destination.replace(/^(02|0[0-9]{2})([0-9]{3,4})([0-9]{4})$/, "$1-$2-$3");
   append(card, "b", number, "phone-destination");
   append(card, "small", "최대 3분 · 녹음 안 함");
-  const editor = phoneEditor(card, call.details);
+  const editor = approvalEditor(card, call.details, phoneInputs);
   const note = append(card, "small", "");
   const buttons = append(card, "div", "", "phone-actions");
   const approve = append(buttons, "button", "전화 걸기", "outline dial");
@@ -504,17 +750,22 @@ function finish(run, result) {
   if (current !== run || !busy) return;
   if (result.run_id) localStorage.removeItem(savedRun);
   run.stream?.close();
+  clearTimeout(run.refreshTimer);
   run.result = result;
   run.preview?.remove();
+  run.search?.remove();
   busy = false;
+  showPreviews(run, result);
   run.answer.textContent = result.message;
   run.answer.classList.add(result.status);
+  showSources(run, result);
   setStatus(result.status);
   summarize(result.summary);
   if (result.approval) {
-    showApproval(run, result.approval);
-    run.settleApproval(result.status === "cancelled" && result.approval.status === "pending"
-      ? {...result.approval, status:"rejected"} : result.approval);
+    // 취소가 승인 화면을 불러오는 것보다 빨랐다면 종료 후 승인 버튼을 생성하지 않는다.
+    const approval = result.approval;
+    if (approval.status !== "pending") showApproval(run, approval);
+    else if (run.approvals.has(approval.approval_id)) run.settleApproval({...approval, status:"cancelled"});
   }
   if (result.lookups?.length) {
     $("#lookups").hidden = false;
@@ -531,22 +782,30 @@ function subscribe(run) {
   const stream = new EventSource(base + run.path + "/events");
   run.stream = stream;
   stream.onmessage = event => record(run, JSON.parse(event.data));
-  stream.addEventListener("approval", event => {
+  stream.addEventListener("search", event => showSearch(run, JSON.parse(event.data).search));
+  const onWaiting = event => {
+    if (current !== run || !busy || run.stream !== stream) return;
     const {run_id} = JSON.parse(event.data);
-    // 나중에 같은 브라우저로 돌아와 승인할 수 있게 실행 ID만 저장한다.
+    // 같은 브라우저에서 질문·승인을 이어 갈 수 있도록 실행 ID만 저장한다.
     localStorage.setItem(savedRun, run_id);
+    const request = ++run.waitVersion;
     const load = async () => {
-      if (current !== run || !busy || run.stream !== stream) return;
+      if (current !== run || !busy || run.stream !== stream || request !== run.waitVersion) return;
       try {
-        const {approval} = await api(run.path);
-        if (current === run && busy && approval) showApproval(run, approval);
+        const view = await api(run.path);
+        if (current === run && busy && run.stream === stream && request === run.waitVersion) {
+          showPreviews(run, view);
+          if (view.approval) showApproval(run, view.approval);
+        }
       } catch {
-        showHint("승인안을 다시 불러오고 있습니다.");
+        showHint("응답할 내용을 다시 불러오고 있습니다.");
         setTimeout(load, 2500);
       }
     };
     load();
-  });
+  };
+  stream.addEventListener("approval", onWaiting);
+  stream.addEventListener("clarification", onWaiting);
   stream.addEventListener("result", event => finish(run, JSON.parse(event.data)));
   stream.onopen = () => { run.retries = 0; showHint(); };
   stream.onerror = async () => {
@@ -557,7 +816,8 @@ function subscribe(run) {
     try {
       const state = await api(run.path);
       if (current !== run || !busy) return;
-      if (!["running", "waiting_approval"].includes(state.status)) return finish(run, state);
+      if (!activeStatuses.includes(state.status)) return finish(run, state);
+      showPreviews(run, state);
     } catch (err) {
       if (err.status === 404) {
         localStorage.removeItem(savedRun);
@@ -604,8 +864,10 @@ function beginRun(message) {
   $("#welcome").hidden = true;
   $("#idle").hidden = true;
   if (message) append($("#history"), "div", message, "question");
+  const overview = append($("#history"), "div", "", "run-previews");
   const answer = append($("#history"), "div", "실행 중…", "answer");
   const run = {
+    overview, viewVersion:0, waitVersion:0, answered:new Set(),
     answer, mode:mode.value, rows:new Map(), events:[], retries:0, approvals:new Set(), calls:new Set(),
   };
   current = run;
@@ -629,6 +891,7 @@ async function start(message) {
       body:JSON.stringify({message, mode:run.mode}),
     });
     run.path = "/runs/" + data.run_id;
+    showPreviews(run, data);
     updateControls();
     subscribe(run);
   } catch (err) {
@@ -882,13 +1145,15 @@ try {
   $("#phone").hidden = !config.phone_enabled;
   const previousRun = localStorage.getItem(savedRun);
   if (previousRun) {
-    // 승인을 요청했던 실행을 다시 구독한다. 메시지와 승인 내용은 브라우저에 저장하지 않는다.
+    // 사용자 응답을 기다리던 실행을 다시 구독한다. 작성한 내용은 저장하지 않는다.
     try {
       const state = await api("/runs/" + encodeURIComponent(previousRun));
       if (!busy && !phoneActive) {
         mode.value = state.mode;
         const run = beginRun();
         run.path = "/runs/" + state.run_id;
+        showPreviews(run, state);
+        if (state.status === "waiting_approval" && state.approval) showApproval(run, state.approval);
         updateControls();
         subscribe(run);
       }

@@ -1,0 +1,37 @@
+"""공개 실행 경로가 다른 인증 그룹과 겹치지 않는지 예시 설정으로 검사한다."""
+
+import re
+from pathlib import Path
+
+import pytest
+
+CONFIG = Path(__file__).resolve().parents[2] / "deploy" / "playground.nginx.conf.example"
+LOCATIONS = re.findall(r'location ~ "([^"]+)" \{', CONFIG.read_text())
+RUN_ID = "00000000-0000-4000-8000-000000000001"
+
+
+def matching(path):
+    return [pattern for pattern in LOCATIONS if re.fullmatch(pattern, path)]
+
+
+@pytest.mark.parametrize("prefix", ["", "/api", "/admin"])
+def test_runs_share_their_own_config_auth_group(prefix):
+    group = matching(prefix + "/config")
+    assert len(group) == 1
+    assert matching(prefix + "/runs") == group
+    run = f"{prefix}/runs/{RUN_ID}"
+    for suffix in ("", "/events", "/cancel", "/decision", "/answer", "/retry", "/steps/1"):
+        assert matching(run + suffix) == group
+
+    assert not matching(prefix + "/runs-other")
+    assert not matching(prefix + "/other/runs")
+    assert not matching(f"{prefix}/phone-calls/{RUN_ID}/answer")
+    assert matching(f"{prefix}/phone-calls/{RUN_ID}/decision") == group
+
+
+def test_key_management_stays_in_admin_group():
+    assert not matching("/api/developer/keys")
+    assert (
+        matching("/developer/keys") == matching("/admin/developer/keys") == matching("/admin/runs")
+    )
+    assert len({matching(prefix + "/runs")[0] for prefix in ("", "/api", "/admin")}) == 3

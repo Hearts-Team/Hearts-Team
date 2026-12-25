@@ -27,6 +27,8 @@ class AgentState(MessagesState):
     failure: NotRequired[str]
     # 처리 중인 Approval의 JSON. 결과를 모델에 돌려주면 비운다.
     approval: NotRequired[dict[str, JsonValue] | None]
+    clarification: NotRequired[dict[str, JsonValue] | None]
+    question_count: NotRequired[int]
     # 이미 승인을 요청한 도구. 거절하거나 결과를 모르는 요청을 모델이 반복하지 못하게 한다.
     requested: NotRequired[list[str]]
     step: NotRequired[StepState | None]

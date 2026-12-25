@@ -35,6 +35,8 @@ from app.contracts import (
     AgentEventType,
     Approval,
     ApprovalStatus,
+    Clarification,
+    ClarificationAnswer,
     Context,
     Task,
     TaskResult,
@@ -47,6 +49,7 @@ from app.core.bedrock_limiter import WaitBudget
 from app.core.config import (
     APPROVAL_TTL,
     BEDROCK_QUEUE_TIMEOUT,
+    MAX_CLARIFICATIONS,
     MAX_MODEL_CALLS,
     MAX_THROTTLE_WAIT,
     MAX_TOOL_CALLS,
@@ -55,6 +58,7 @@ from app.core.config import (
 from app.core.throttling import failure_code, retry_throttled
 from app.core.usage import active_usage
 
+from .clarification import QUESTION_RULES, QuestionInput, ask_user, clarify
 from .state import AgentState
 from .steps import ToolDispatcher, argument_error
 from .trace import EventHandler, RunTrace
@@ -167,6 +171,7 @@ class AgentRuntime:
         tools: Sequence[ToolSpec] = (),
         answer_rules: Callable[[], str | None] | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
+        allow_clarification: bool = False,
         max_model_calls: int = MAX_MODEL_CALLS,
         max_tool_calls: int = MAX_TOOL_CALLS,
         throttle_delays: tuple[float, ...] = (),
@@ -180,14 +185,20 @@ class AgentRuntime:
         self.answer_rules = answer_rules
 
         self.specs = {spec.tool.name: spec for spec in tools}
-        if len(self.specs) != len(tools):
+        self.allow_clarification = allow_clarification
+        if len(self.specs) != len(tools) or (allow_clarification and ask_user.name in self.specs):
             raise ValueError("도구 이름이 중복됩니다.")
+        if allow_clarification and checkpointer is None:
+            raise ValueError("추가 질문에는 상태를 저장할 checkpointer가 필요합니다.")
         if checkpointer is None and any(spec.needs_approval for spec in tools):
             raise ValueError("승인이 필요한 도구에는 상태를 저장할 checkpointer가 필요합니다.")
 
         # 모델에는 도구 명세를 전달하고, 실제 실행은 그래프의 노드가 맡는다.
         self.answer_model = model
-        self.model = model.bind_tools([spec.tool for spec in tools]) if tools else model
+        bindings = [spec.tool for spec in tools]
+        if allow_clarification:
+            bindings.append(ask_user)
+        self.model = model.bind_tools(bindings) if bindings else model
         self.checkpointer = checkpointer
         self.dispatcher = ToolDispatcher(self.specs)
         self.graph = self._build_graph()
@@ -200,6 +211,8 @@ class AgentRuntime:
         """
         builder = StateGraph(AgentState, context_schema=RunTrace)
         builder.add_node("reason", self._reason)
+        builder.add_node("clarify", clarify)
+        builder.add_edge("clarify", "reason")
         self.dispatcher.register(builder, "reason")
         builder.add_node("propose", self._propose)
         builder.add_node("approve", self._approve)
@@ -209,7 +222,7 @@ class AgentRuntime:
         builder.add_conditional_edges(
             "reason",
             self._route,
-            {"call": "tools", "ask": "propose", "stop": END},
+            {"call": "tools", "ask": "propose", "clarify": "clarify", "stop": END},
         )
         builder.add_conditional_edges(
             "propose",
@@ -221,7 +234,11 @@ class AgentRuntime:
         return builder.compile(checkpointer=self.checkpointer)
 
     async def _invoke(
-        self, initial_state: AgentState, trace: RunTrace, decision: Approval | None
+        self,
+        initial_state: AgentState,
+        trace: RunTrace,
+        decision: Approval | None,
+        answer: ClarificationAnswer | None,
     ) -> dict:
         # 모델·승인 경로에 더해 단계형 조회의 계획과 실행 노드도 별도 단계로 센다.
         config: RunnableConfig = {
@@ -238,6 +255,10 @@ class AgentRuntime:
         if saved.values:
             graph_input = None
             trace.recovering = "execute" in saved.next
+            if answer is not None and "clarify" in saved.next:
+                pending = Clarification.model_validate(saved.values["clarification"])
+                if answer.question_id == pending.question_id:
+                    graph_input = Command(resume=pending.resolve(answer))
             # 이전 승인안에 대한 결정을 지금 기다리는 승인안에 적용하지 않는다.
             if (
                 decision is not None
@@ -269,6 +290,10 @@ class AgentRuntime:
         saved = await self.graph.aget_state(self._thread(run_id))
         return Approval.model_validate(saved.values["approval"])
 
+    async def pending_clarification(self, run_id: UUID) -> Clarification:
+        saved = await self.graph.aget_state(self._thread(run_id))
+        return Clarification.model_validate(saved.values["clarification"])
+
     async def run(
         self,
         task: Task,
@@ -279,11 +304,12 @@ class AgentRuntime:
         context: Context | None = None,
         trace: RunTrace | None = None,
         decision: Approval | None = None,
+        clarification_answer: ClarificationAnswer | None = None,
     ) -> TaskResult:
         """실행 중 선택적으로 동기 콜백에 이벤트를 전달하고 마지막에 TaskResult를 반환한다.
 
-        승인이 필요하면 WAITING_APPROVAL을 반환한다. 같은 trace와 사용자가 결정한 승인안으로
-        다시 부르면 이어서 실행한다. 재시작 뒤에도 같은 방법으로 마지막 저장 지점부터 계속한다.
+        추가 질문이나 승인이 필요하면 해당 대기 상태를 반환한다. 같은 trace와 이번 질문의
+        답변 또는 승인 결정을 전달하면 재시작 뒤에도 마지막 저장 지점부터 계속한다.
         """
         if context is not None and context.scope != task.scope:
             raise ValueError("업무와 기억의 Scope가 다릅니다.")
@@ -294,6 +320,8 @@ class AgentRuntime:
             request = _with_memories(request, context)
 
         prompt = ROUTING_PROMPT if answer_stream is not None else SYSTEM_PROMPT
+        if self.allow_clarification:
+            prompt += QUESTION_RULES
         initial_state: AgentState = {
             "messages": [SystemMessage(prompt), HumanMessage(request)],
             "model_calls": 0,
@@ -304,9 +332,17 @@ class AgentRuntime:
         token = active_usage.set(trace.usage)
         try:
             final_state = initial_state
-            if self.specs or answer_stream is None:
-                final_state = await self._invoke(initial_state, trace, decision)
+            if self.specs or self.allow_clarification or answer_stream is None:
+                final_state = await self._invoke(
+                    initial_state, trace, decision, clarification_answer
+                )
                 if "__interrupt__" in final_state:
+                    if final_state.get("clarification"):
+                        return TaskResult(
+                            task_id=task.task_id,
+                            status=TaskStatus.WAITING_CLARIFICATION,
+                            message="사용자의 답변을 기다리고 있습니다.",
+                        )
                     return TaskResult(
                         task_id=task.task_id,
                         status=TaskStatus.WAITING_APPROVAL,
@@ -459,16 +495,33 @@ class AgentRuntime:
             return {"failure": "모델이 최종 답변을 반환하지 않았습니다."}
 
         # MessagesState가 기존 대화에 새 응답을 합치므로 이번 응답만 반환한다.
-        return {
+        update = {
             "messages": [reply],
             "model_calls": model_calls,
             "tool_calls": tool_calls,
         }
+        if self.allow_clarification:
+            for call in reply.tool_calls:
+                if call["name"] != ask_user.name:
+                    continue
+                count = state.get("question_count", 0) + 1
+                if count > MAX_CLARIFICATIONS:
+                    return {"failure": "추가 질문 한도에 도달했습니다. 요청을 구체화해 주세요."}
+                try:
+                    question = QuestionInput.model_validate(call["args"]).prepare()
+                except ValidationError:
+                    return {"failure": "모델의 추가 질문 형식이 올바르지 않습니다."}
+                update["clarification"] = question.model_dump(mode="json")
+                update["question_count"] = count
+                break
+        return update
 
-    def _route(self, state: AgentState) -> Literal["call", "ask", "stop"]:
+    def _route(self, state: AgentState) -> Literal["call", "ask", "clarify", "stop"]:
         """모델이 도구를 요청한 경우에만 이동한다. 승인이 필요하면 먼저 승인안을 만든다."""
         if state.get("failure"):
             return "stop"
+        if state.get("clarification"):
+            return "clarify"
 
         calls = state["messages"][-1].tool_calls
         if any(self.specs[call["name"]].needs_approval for call in calls):
@@ -630,6 +683,8 @@ class AgentRuntime:
             return "호출 한도에 도달해 추가 도구를 실행하지 않았습니다."
 
         for call in calls:
+            if self.allow_clarification and call["name"] == ask_user.name:
+                continue
             if call["name"] not in self.specs:
                 return "등록되지 않은 도구가 요청되었습니다."
 

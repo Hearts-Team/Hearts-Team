@@ -26,6 +26,7 @@ class TaskStatus(StrEnum):
     PENDING = "pending"
     RUNNING = "running"
     WAITING_APPROVAL = "waiting_approval"
+    WAITING_CLARIFICATION = "waiting_clarification"
     VERIFYING = "verifying"
     VERIFICATION_PENDING = "verification_pending"
     COMPLETED = "completed"

@@ -8,13 +8,12 @@ from pydantic import AwareDatetime, Field, field_validator, model_validator
 
 from ._base import Contract, NonBlank
 from .action import Action
+from .preview import PreviewField
 
 
-class ApprovalField(Contract, frozen=True):
+class ApprovalField(PreviewField):
     """읽기 전용 표시 행. 변경이면 before와 새 값인 value를 함께 보여준다."""
 
-    label: NonBlank = Field(max_length=80)
-    value: NonBlank = Field(max_length=4000)
     before: NonBlank | None = Field(default=None, max_length=4000)
 
 

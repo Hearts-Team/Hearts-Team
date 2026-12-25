@@ -210,6 +210,32 @@ def test_broken_preview_never_shows_raw_arguments_or_leaks_errors(monkeypatch, b
     assert "가상 원문" not in str(model.ainvoke.await_args) + caplog.text
 
 
+def test_restore_legacy_waiting_run_without_previews(monkeypatch, bank):
+    use(monkeypatch, script([call(amount=3)], "거절 확인"), bank.spec())
+
+    async def scenario():
+        storage = checkpoint.memory_storage()
+        run = start(storage)
+        await run.worker
+        await run.suspend()
+        item = await storage.store.aget(runs.RUNS, str(run.id))
+        previous = dict(item.value)
+        previous.pop("previews")
+        await storage.store.aput(runs.RUNS, str(run.id), previous)
+
+        restored = (await runs.restore_runs(storage, None))[run.id]
+        view = restored.view()
+        assert view.progress_preview.stage == "waiting_approval"
+        assert view.task_preview.fields == ()
+        assert view.approval == run.approval
+        assert restored.decide(ApprovalStatus.REJECTED)
+        await restored.worker
+        assert restored.view().result_preview.notice
+        assert not bank.sent
+
+    asyncio.run(scenario())
+
+
 def test_restart_while_waiting_then_approve(reopen, monkeypatch, bank):
     model = script([call(amount=3)], [call("look", "l1")], "보냈어요")
     use(monkeypatch, model, bank.spec())
@@ -221,6 +247,8 @@ def test_restart_while_waiting_then_approve(reopen, monkeypatch, bank):
             assert not run.active and not bank.sent
             first = run.view()
             assert first.status == TaskStatus.WAITING_APPROVAL
+            assert first.progress_preview.stage == "waiting_approval"
+            assert first.result_preview is None
             assert first.approval.action.arguments == {"amount": 3, "memo": ""}
             await run.suspend()
 
@@ -235,6 +263,10 @@ def test_restart_while_waiting_then_approve(reopen, monkeypatch, bank):
             assert not restored.decide(ApprovalStatus.APPROVED)
             await until(lambda: restored.result)
             assert restored.result.message == "보냈어요"
+            assert [field.outcome for field in restored.view().result_preview.fields] == [
+                "succeeded",
+                "unknown",
+            ]
             # 재시작 전 이벤트와 순번이 그대로 이어진다.
             events = [json.loads(e[6:]) for e in restored.events if e.startswith("data: ")]
             assert [e["sequence"] for e in events] == list(range(1, len(events) + 1))
@@ -333,6 +365,11 @@ def test_refusal_returns_to_the_model_without_running(reopen, monkeypatch, bank,
             await until(lambda: run.worker.done())
             assert run.result.message == "보내지 않았어요"
             assert run.view().approval.status == status
+            result = run.view().result_preview
+            assert (
+                result.fields == ()
+                and ("거절" if status == "rejected" else "만료") in result.notice
+            )
 
     asyncio.run(scenario())
     assert not bank.sent
@@ -409,6 +446,8 @@ def test_cancel_while_waiting(reopen, monkeypatch, bank):
             assert not run.decide(ApprovalStatus.APPROVED)
             await cancelling
             assert run.result.status == TaskStatus.CANCELLED
+            assert run.view().result_preview.status == "cancelled"
+            assert run.view().progress_preview is None
             assert not run.decide(ApprovalStatus.APPROVED)
             assert "task_cancelled" in run.events[-1]
             assert run.id not in await runs.restore_runs(storage, None)
@@ -449,6 +488,7 @@ def test_expirations_wait_for_capacity_and_resume_once(monkeypatch, bank):
         assert entered == [run.id for run in busy]
         assert all(run.approval.status == ApprovalStatus.EXPIRED for run in expired)
         assert all(not run.active and not run.decide(ApprovalStatus.APPROVED) for run in expired)
+        assert all(run.view().progress_preview.stage == "queued" for run in expired)
 
         # 한 자리만 열어도 세 건이 차례로 끝난다.
         await busy[0].cancel()
