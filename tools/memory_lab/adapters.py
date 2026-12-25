@@ -9,12 +9,17 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
 
+from langchain_core.language_models import BaseChatModel
+from langgraph.store.base import BaseStore
 from pydantic import AwareDatetime, Field, JsonValue, ValidationError
 
-from app.contracts import Context, Event, Memory, Scope, Task
+from app.contracts import Context, Event, Memory, Scope, Task, TaskSource
 from app.contracts._base import Contract
+from app.memory.conversation import FAILED_NOTE, use_memory
+from app.memory.retrieval import build_context
+from app.memory.store import MemoryStore
 
 
 class ScopeMismatch(ValueError):
@@ -27,6 +32,30 @@ class Refused(Exception):
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
+
+
+class IngestFailed(Exception):
+    """사건을 반영하지 못했다. 제품은 답변을 위해 정상으로 끝나므로 따로 알린다."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class AccessViolation(Exception):
+    """구현이 지금 쓸 수 없는 사건을 돌려줬다. 답변 모델에 보내면 안 된다."""
+
+    def __init__(self, event_ids: list[str]):
+        super().__init__("지금 쓸 수 없는 사건이 Context에 있습니다.")
+        self.event_ids = event_ids
+
+
+def origin(source: str) -> str | None:
+    """기억을 만든 사건의 ID. 출처 표기로 알 수 없으면 None이다."""
+    try:
+        return str(UUID(source.removeprefix("chat:")))
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -43,6 +72,7 @@ class Capabilities:
     # None이면 모든 출처를 받는다.
     sources: frozenset[str] | None
     persistent: bool
+    # Memory.source에 원본을 chat:<사건 ID>로 남기는지. 남기지 않으면 권한 위반도 알 수 없다.
     traces_sources: bool
     token_budget: bool
 
@@ -135,6 +165,11 @@ class _Checked:
         context = await self._inner.context(task, at=at)
         if context.scope != self._scope:
             raise ScopeMismatch("구현이 다른 Scope의 Context를 돌려줬습니다.")
+        if self.capabilities.traces_sources:
+            found = [origin(memory.source) for memory in context.memories]
+            denied = [i for i in found if i and not self._access.allows(UUID(i), at=at)]
+            if denied:
+                raise AccessViolation(denied)
         return context
 
     def _check(self, scope: Scope, at: datetime) -> None:
@@ -205,3 +240,63 @@ class _Recent:
 @asynccontextmanager
 async def _recent(scope: Scope, run: Run, access: Access) -> AsyncIterator[Adapter]:
     yield _Recent(scope, access)
+
+
+class Recorded:
+    """제품이 저장하려 한 키를 남기고 실제 저장소에 그대로 전달한다."""
+
+    def __init__(self, store: BaseStore):
+        self._store = store
+        self.keys: list[str] = []
+        self.new_keys: list[str] = []
+
+    def __getattr__(self, name: str):
+        return getattr(self._store, name)
+
+    async def aput(self, namespace, key, *args, **kwargs) -> None:
+        self.keys.append(key)
+        if await self._store.aget(namespace, key) is None:
+            self.new_keys.append(key)
+        await self._store.aput(namespace, key, *args, **kwargs)
+
+
+class Hearts:
+    """지금 제품이 쓰는 저장과 선별을 그대로 부른다."""
+
+    capabilities = Capabilities(
+        sources=frozenset({"conversation"}),
+        persistent=True,
+        traces_sources=True,
+        token_budget=False,
+    )
+
+    def __init__(self, store: BaseStore, scope: Scope, model: BaseChatModel):
+        self._scope, self._model, self._store = scope, model, store
+        # 마지막 사건에서 저장하려 한 키
+        self.written = Recorded(store)
+        self.memories = MemoryStore(store, scope)
+
+    async def ingest(self, event: Event, *, at: datetime) -> None:
+        if event.source != "conversation":
+            # 제품에 외부 사건을 기억으로 쓰는 경로가 없다. 발화로 바꿔 저장하지 않는다.
+            raise Refused("unsupported_source")
+        self.written = Recorded(self._store)
+        text = event.payload["text"]
+        task = Task(task_id=uuid4(), scope=event.scope, source=TaskSource.USER, goal=text)
+        turn = await use_memory(task, event.event_id, self._model, self.written, clock=lambda: at)
+        if turn.note == FAILED_NOTE:
+            raise IngestFailed("extraction_failed")
+        stored = await self.memories.load()
+        if not stored.keys() >= set(self.written.keys):
+            raise IngestFailed("write_failed")
+
+    async def context(self, task: Task, *, at: datetime) -> Context:
+        """읽기만 한다. use_memory로 물으면 질문이 기억으로 남아 다음 질의를 바꾼다."""
+        active = await self.memories.load_active(at=at)
+        return await build_context(task, list(active.values()), self._model, now=at)
+
+
+@register("hearts")
+@asynccontextmanager
+async def _hearts(scope: Scope, run: Run, access: Access) -> AsyncIterator[Adapter]:
+    yield Hearts(run.resources["store"], scope, run.resources["model"])

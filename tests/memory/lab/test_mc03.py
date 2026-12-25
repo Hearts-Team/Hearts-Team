@@ -5,6 +5,7 @@ memory_db 시험은 `python -m tools.memory_lab db test -- tests/memory/lab/test
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -118,7 +119,59 @@ def test_test_command_fails_on_skips_and_always_removes_the_database(monkeypatch
     assert len(removed) == 6
 
 
-def test_a_terminated_test_command_still_removes_the_database(tmp_path):
+def test_a_container_replaced_during_an_interrupted_start_can_be_removed(monkeypatch, tmp_path):
+    lab = db.Lab("hearts-lab-0123456789ab", SECRET, SECRET, SECRET, "old")
+    (tmp_path / "db.json").write_text(json.dumps(lab._asdict()))
+    live, downs = ["old"], []
+
+    def docker(*args, **options):
+        if args[0] == "context":
+            return "unix:///var/run/docker.sock"
+        if args[0] == "ps":
+            return live[0]
+        if args[0] == "inspect":
+            binding = {"5432/tcp": [{"HostIp": "127.0.0.1", "HostPort": "0"}]}
+            container = {
+                "Id": live[0],
+                "State": {"Running": False},
+                "Config": {"Labels": {"com.docker.compose.service": "db"}},
+                "Mounts": [{"Name": f"{lab.project}_pgdata"}],
+                "HostConfig": {"PortBindings": binding},
+            }
+            return json.dumps([container])
+        if "up" in args:
+            live[0] = "new"
+            raise KeyboardInterrupt
+        downs.append(args[-2:])
+        return ""
+
+    monkeypatch.setattr(db, "_docker", docker)
+    with pytest.raises(KeyboardInterrupt):
+        db.start(tmp_path)
+    assert db.remove(tmp_path) and downs == [("down", "--volumes")]
+
+
+def test_creating_twice_keeps_the_first_record(tmp_path):
+    db._create(tmp_path)
+    first = (tmp_path / "db.json").read_text()
+    with pytest.raises(db.LabError, match="만들고 있습니다"):
+        db._create(tmp_path)
+    assert (tmp_path / "db.json").read_text() == first
+
+
+def test_a_stuck_worker_times_out_even_when_it_reads_nothing(monkeypatch, tmp_path):
+    code = "import time\nprint('{}', flush=True)\nprint('{}', flush=True)\ntime.sleep(60)"
+    monkeypatch.setattr(replay, "WORKER", (sys.executable, "-c", code))
+    with open(tmp_path / "log", "w") as log:
+        worker = replay.Worker(URL, None, "run", log)
+        monkeypatch.setattr(replay, "REPLY_SECONDS", 0.5)
+        with pytest.raises(replay.ReplayError, match="worker_timeout"):
+            worker.ask({"text": "x" * 1_000_000})
+        worker.kill()
+
+
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_a_stopped_test_command_still_removes_the_database(tmp_path, number):
     test = tmp_path / "test_slow.py"
     test.write_text(
         "import pathlib, subprocess, time\n"
@@ -139,8 +192,9 @@ def test_a_terminated_test_command_still_removes_the_database(tmp_path):
         while not (tmp_path / "started").exists() or not (tmp_path / "started").read_text():
             assert process.poll() is None and time.monotonic() < deadline
             time.sleep(0.05)
-        process.terminate()
-        assert process.wait(30) == 143
+        process.send_signal(number)
+        process.send_signal(number)  # 두 번 받아도 정리를 마친다.
+        assert process.wait(30) == 128 + number
     finally:
         process.kill()
         process.wait()
@@ -264,9 +318,14 @@ def test_workers_never_receive_answers_or_future_events(play, monkeypatch):
 def test_the_same_event_on_two_days_leaves_two_keys(play):
     event = talk("A", ME, "저녁은 일찍 먹어", access=OPEN)
     days = [(event, "2026-12-28T23:59:00+09:00"), (event, "2026-12-29T00:01:00+09:00")]
-    ok, run = play(("midnight", days, []))
-    row = report(run)["midnight"]
-    assert ok and (row["stored_keys"], row["logical_duplicates"]) == (2, 1)
+    asked = [query("midnight", "q", ME, 2, "2026-12-29T00:01:00+09:00", "저녁 언제 먹을까?")]
+    found = []
+    for name, options in (("straight", {}), ("restarted", {"restart_after": ("midnight", 1)})):
+        ok, run = play(("midnight", days, asked), name=name, **options)
+        row = report(run)["midnight"]
+        assert ok and (row["stored_keys"], row["logical_duplicates"]) == (2, 1)
+        found.append(retrieved(run))
+    assert found[0] == found[1]
 
 
 @pytest.mark.memory_db
@@ -309,13 +368,14 @@ def test_a_failed_write_is_sent_again_in_a_new_process(play, monkeypatch, tmp_pa
         monkeypatch,
         f"""
 flag = pathlib.Path({str(tmp_path / "failed")!r})
-save = worker.MemoryStore.remember
-async def remember(self, run_id, memories):
-    if "둘째" in memories[0].text and not flag.exists():
+from langgraph.store.postgres.aio import AsyncPostgresStore as Store
+save = Store.aput
+async def aput(self, namespace, key, value, *args, **kwargs):
+    if "둘째" in value.get("text", "") and not flag.exists():
         flag.touch()
         raise ConnectionError
-    await save(self, run_id, memories)
-worker.MemoryStore.remember = remember
+    await save(self, namespace, key, value, *args, **kwargs)
+Store.aput = aput
 """,
     )
     events = [(talk("A", ME, "첫째 말"), T0), (talk("B", ME, "둘째 말"), T1)]
@@ -333,7 +393,12 @@ worker.MemoryStore.remember = remember
     ("patch", "rule"),
     [
         (
-            "async def fail(*a): raise ConnectionError\nworker.MemoryStore.remember = fail",
+            "from langgraph.store.postgres.aio import AsyncPostgresStore as Store\n"
+            "save = Store.aput\n"
+            "async def fail(self, namespace, *a, **k):\n"
+            "    if namespace[0] == 'memories': raise ConnectionError\n"
+            "    await save(self, namespace, *a, **k)\n"
+            "Store.aput = fail",
             "event_failed",
         ),
         (
@@ -344,7 +409,7 @@ worker.MemoryStore.remember = remember
             "not_postgres",
         ),
         (
-            "worker.collect_event = lambda e, seq, c: ([str(worker.uuid4())], str(seq))",
+            "worker.collect_event = lambda e, seq, c: (['0' * 32], str(seq))",
             "collected_id_mismatch",
         ),
     ],
@@ -363,13 +428,37 @@ def test_untrustworthy_replays_fail(play, monkeypatch, patch, rule):
 def test_a_failed_lookup_is_not_an_empty_answer(play, monkeypatch):
     faulty(
         monkeypatch,
-        "async def fail(*a, **k): raise TimeoutError\nworker.build_context = fail",
+        "async def fail(*a, **k): raise TimeoutError\nfrom tools.memory_lab import adapters\nadapters.build_context = fail",
     )
     ok, run = play(
         ("c", [(talk("A", ME, "첫째 말"), T0)], [query("c", "q", ME, 1, T1, "뭐라고 했지?")])
     )
     (row,) = traces(run, "context")
     assert not ok and (row.status, row.detail.reason) == ("failed", "TimeoutError")
+
+
+@pytest.mark.memory_db
+def test_each_query_has_one_result_when_a_later_one_stops_the_replay(play, monkeypatch):
+    faulty(
+        monkeypatch,
+        """
+query = worker.Product.query
+async def changed(self, task, at, answer):
+    if task.goal == "둘째":
+        await worker.MemoryStore(self.store, task.scope).remember(
+            task.task_id, [worker.Memory(text="질의가 쓴 말", source="chat:x")]
+        )
+    return await query(self, task, at, answer)
+worker.Product.query = changed
+""",
+    )
+    queries = [
+        query("c", f"q{i}", ME, 1, T1, text) for i, text in enumerate(["첫째", "둘째", "셋째"])
+    ]
+    ok, run = play(("c", [(talk("A", ME, "먼저 한 말"), T0)], queries))
+    assert not ok
+    results = [(row.query_id, row.status) for row in traces(run, "context")]
+    assert results == [("q0", "ok"), ("q1", "failed"), ("q2", "not_run")]
 
 
 @pytest.mark.memory_db
@@ -389,6 +478,66 @@ def test_registered_implementations_run_on_the_same_events(play):
     for options in ({"variant": "hearts2"}, {"variant": "none", "restart_after": ("c", 1)}):
         with pytest.raises(db.LabError):
             play(("c", events, queries), name="refused", **options)
+
+
+@pytest.mark.memory_db
+def test_untraced_and_careless_implementations_are_visible(play, monkeypatch):
+    faulty(
+        monkeypatch,
+        """
+from contextlib import asynccontextmanager
+from tools.memory_lab import adapters
+from app.contracts import Context
+def keep(traced):
+    @asynccontextmanager
+    async def factory(scope, run, access):
+        class Keep:
+            capabilities = adapters.Capabilities(
+                sources=None, persistent=False, traces_sources=traced, token_budget=False
+            )
+            kept = []
+            async def ingest(self, event, *, at):
+                source = f"chat:{event.event_id}" if traced else "outside"
+                self.kept = [*self.kept, worker.Memory(text=event.payload["text"], source=source)]
+            async def context(self, task, *, at):
+                return Context(scope=scope, memories=self.kept)
+        yield Keep()
+    return factory
+adapters.register("untraced")(keep(False))
+adapters.register("careless")(keep(True))
+""",
+    )
+    for name in ("untraced", "careless"):
+        monkeypatch.setitem(replay.FACTORIES, name, None)
+    events = [(talk("A", ME, "9시 10분까지만", access=OPEN | {"until": T1}), T0)]
+    queries = [query("c", "q", ME, 1, T1, "뭐라고 했지?")]
+
+    ok, run = play(("c", events, queries), name="untraced", variant="untraced")
+    (row,) = traces(run, "context")
+    assert ok and (row.ids, row.detail.reason) == ([], "unknown_source")
+    assert [m["text"] for m in row.detail.model_extra["memories"]] == ["9시 10분까지만"]
+
+    ok, run = play(("c", events, queries), name="careless", variant="careless")
+    (row,) = traces(run, "context")
+    assert ok and (row.status, row.detail.model_extra["memories"]) == ("failed", [])
+    (finding,) = report(run)["c"]["findings"]
+    assert (finding["rule"], finding["event_ids"]) == ("access_denied_returned", [uid("A")])
+
+
+@pytest.mark.memory_db
+def test_events_of_two_cases_may_be_interleaved(tmp_path, lab):
+    root = bundle(
+        tmp_path / "data",
+        *(
+            (name, [(talk("A", ME, "첫째"), T0), (talk("B", ME, "둘째"), T0)], [])
+            for name in ("x", "y")
+        ),
+    )
+    lines = (root / EVENTS).read_text().splitlines(keepends=True)
+    (root / EVENTS).write_text("".join(lines[i] for i in (0, 2, 1, 3)))
+    bundles.seal(root)
+    assert replay.replay(root, tmp_path / "run")
+    assert [row["stored_keys"] for row in report(tmp_path / "run").values()] == [2, 2]
 
 
 @pytest.mark.memory_db

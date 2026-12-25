@@ -77,6 +77,9 @@ function updateControls() {
   send.setAttribute("aria-label", busy ? "실행 중지" : "전송");
   send.disabled = busy ? !current?.path : phoneActive || !input.value.trim();
   $("#modeNote").textContent = mode.value === "mock" ? "오프라인" : selectedModel() || "설정 필요";
+  $("#openaiKey").hidden = !config || config.shared || mode.value !== "openai";
+  $("#openaiKey").disabled = busy;
+  $("#openaiKey").textContent = config?.openai_model ? "OpenAI 키 변경" : "OpenAI 키 입력";
 }
 
 function setStatus(status) {
@@ -843,9 +846,9 @@ function modelHint() {
   const openai = mode.value === "openai";
   const provider = openai ? "OpenAI" : "AWS Bedrock";
   if (!selectedModel()) {
-    const key = openai ? "OPENAI_API_KEY" : "BEDROCK_PROJECT_ID";
-    return config.shared ? "공용 서버에 " + provider + " 설정이 필요합니다. 서버 담당자에게 문의하세요."
-      : ".env에서 " + key + "와 모델 설정을 확인하고 서버를 다시 시작하세요.";
+    if (config.shared) return "공용 서버에 " + provider + " 설정이 필요합니다. 서버 담당자에게 문의하세요.";
+    return openai ? "위의 'OpenAI 키 입력'을 눌러 키를 넣으세요."
+      : ".env에서 BEDROCK_PROJECT_ID와 모델 설정을 확인하고 서버를 다시 시작하세요.";
   }
   const memory = config.memory_enabled ? "기억을 다음 대화에도 씁니다. '잊어 줘'라고 하면 지웁니다. " : "";
   const browser = config.browser ? "브라우저 판단에는 AWS를 사용합니다. " : "";
@@ -966,6 +969,57 @@ $("#settings").onclick = () => {
   section("대화 범위", config.memory_enabled
     ? "기억한 내용을 다음 질문에도 씁니다. 새 대화는 화면의 기록만 비웁니다."
     : "각 질문은 독립적으로 실행됩니다. 새 대화는 화면의 기록을 비웁니다.");
+};
+// 화면 밖에서 서버 설정을 바꾼 경우 안내를 다시 맞춘다.
+addEventListener("hearts:config", async () => {
+  try {
+    config = await api("/config");
+    showHint();
+    updateControls();
+  } catch (err) {
+    showHint(err.message);
+  }
+});
+$("#openaiKey").onclick = () => {
+  const root = append(openDialog("OpenAI API 키"), "div", "", "keys");
+  append(root, "p", "키는 켜져 있는 이 로컬 서버의 메모리에만 두고, 서버를 끄면 사라집니다. 파일, DB, 브라우저에는 저장하지 않습니다. OpenAI로 보내면 이 키의 계정에 요금이 청구됩니다.");
+  const entry = append(root, "form", "");
+  const key = append(entry, "input", "");
+  key.type = "password";
+  key.setAttribute("aria-label", "OpenAI API 키");
+  key.placeholder = "sk-…";
+  key.autocomplete = "off";
+  key.required = true;
+  const save = append(entry, "button", "저장", "outline");
+  const error = append(root, "div", "", "keys-error");
+  error.setAttribute("role", "alert");
+  const remove = append(root, "button", "서버에서 키 지우기", "outline");
+  remove.hidden = !config.openai_model;
+
+  async function change(options) {
+    save.disabled = remove.disabled = true;
+    error.textContent = "";
+    try {
+      await api("/openai-key", options);
+      config = await api("/config");
+      showHint();
+      updateControls();
+      if (root.isConnected) $("dialog").close();
+    } catch (err) {
+      error.textContent = err.message;
+      save.disabled = remove.disabled = false;
+    }
+  }
+  entry.onsubmit = event => {
+    event.preventDefault();
+    if (save.disabled) return;
+    change({
+      method:"PUT", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({key:key.value}),
+    });
+  };
+  remove.onclick = () => change({method:"DELETE"});
+  key.focus();
 };
 function openKeys() {
   const panel = openDialog("팀 API 키");

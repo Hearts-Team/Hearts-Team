@@ -44,6 +44,7 @@ from app.interaction.computer_use.agent import WEB_RULES, browser_spec, build_br
 from app.interaction.phone import PHONE_RULES, PhoneService, phone_tool
 from app.interaction.voice import VoiceCharacter, VoiceOutput
 from app.memory import conversation
+from app.memory.store import MemoryStore
 
 from .checkpoint import Storage, memory_storage
 from .demo import DemoModel, schedule_tool
@@ -373,9 +374,26 @@ class Run:
         )
         await self.storage.store.aput(RUNS, str(self.id), record.model_dump(mode="json"))
 
-    async def _save_memory_plan(self, plan: conversation.MemoryPlan) -> None:
-        self.memory_plan = plan
+    async def _save_memory(self, plan: conversation.MemoryPlan | None, note: str | None) -> None:
+        self.memory_plan, self.memory_note = plan, note
         await self._save()
+
+    async def _finish_memory_plan(self) -> None:
+        """중단되기 전에 고른 대로 마저 지우고 저장한다. 다른 준비가 실패해도 남지 않게 먼저 한다."""
+        plan = self.memory_plan
+        if plan is None:
+            return
+        if not conversation.enabled():
+            # 기억을 껐으면 새로 저장하지 않는다. 잊어 달라는 부탁은 지킨다.
+            plan = plan.model_copy(update={"remember": []})
+        memories = MemoryStore(self.storage.store, self.task.scope)
+        note, _ = await conversation.apply_plan(plan, self.id, memories)
+        await self._save_memory(None, note)
+
+    async def _memory_failed(self, exc: Exception) -> None:
+        logger.warning("기억 조회 실패 (%s)", type(exc).__name__)
+        error = "기억을 확인하지 못해 답변을 멈췄어요. 다시 시도해 주세요."
+        await self._finish(TaskStatus.FAILED, model_failure(exc, error), code=failure_code(exc))
 
     async def _finish(self, status: TaskStatus, message: str, *, code: str | None = None) -> None:
         # 모델 초기화 오류나 승인 대기 중 취소는 AgentRuntime 밖에서 끝난다.
@@ -398,6 +416,9 @@ class Run:
                 result.message, self.search
             )
             result = result.model_copy(update={"message": message})
+        if result.status != TaskStatus.COMPLETED:
+            notice = conversation.retry_notice(self.memory_note, self.memory_plan)
+            result = result.model_copy(update={"message": result.message + notice})
         self.result = result
         if self.search and self.search.status == "searching":
             self.search = None  # 검색 도중 취소되면 마지막 조회에서 진행 중으로 보이지 않게 한다.
@@ -491,6 +512,11 @@ class Run:
             if reason := await self._unsafe_checkpoint():
                 await self._finish(TaskStatus.FAILED, reason)
                 return
+            try:
+                await self._finish_memory_plan()
+            except Exception as exc:
+                await self._memory_failed(exc)
+                return
             # SDK 인증 확인 중에도 다른 요청과 취소를 처리할 수 있게 한다.
             model = await asyncio.to_thread(build_model, self.bedrock_preset or self.mode)
             tools, rules = self._tools()
@@ -509,28 +535,21 @@ class Run:
                 and self.clarification is None
             ):
                 try:
-                    context, self.memory_note = await conversation.use_memory(
+                    context, _ = await conversation.use_memory(
                         self.task,
                         self.id,
                         model,
                         self.storage.store,
                         note=self.memory_note,
-                        plan=self.memory_plan,
-                        save_plan=self._save_memory_plan,
+                        save=self._save_memory,
                         throttle_delays=BEDROCK_THROTTLE_DELAYS,
                     )
                 except Exception as exc:
-                    logger.warning("기억 조회 실패 (%s)", type(exc).__name__)
-                    error = "기억을 확인하지 못해 답변을 멈췄어요. 다시 시도해 주세요."
-                    await self._finish(
-                        TaskStatus.FAILED, model_failure(exc, error), code=failure_code(exc)
-                    )
+                    await self._memory_failed(exc)
                     return
-                self.memory_plan = None
-                await self._save()
-                if self.memory_note:
-                    rules.append(self.memory_note)
                 model.max_tokens = MEMORY_ANSWER_MAX_TOKENS
+            if self.memory_note:
+                rules.append(self.memory_note)
             agent = AgentRuntime(
                 model,
                 tools=tools,

@@ -1,5 +1,6 @@
 """프록시 뒤의 ASGI 앱에 가상 사용자 두 명으로 접속한다."""
 
+import os
 import secrets
 
 import pytest
@@ -57,6 +58,15 @@ def test_proxy_boundary_and_health(shared):
     config = client.get("/config", headers=headers)
     assert config.json()["shared"] is True
     assert headers["X-Hearts-Proxy-Key"] not in config.text
+
+
+def test_shared_server_does_not_accept_an_openai_key(shared, monkeypatch):
+    client, headers = shared
+    monkeypatch.setenv("OPENAI_API_KEY", "server-key")
+    body = {"key": "sk-synthetic-shared-server"}
+    assert client.put("/openai-key", json=body, headers=headers).status_code in {404, 405}
+    assert client.delete("/openai-key", headers=headers).status_code in {404, 405}
+    assert os.environ["OPENAI_API_KEY"] == "server-key"
 
 
 def test_only_owner_can_read_stream_or_cancel(shared):

@@ -23,6 +23,7 @@ h1 { font-size:17px; font-weight:550; color:#454b59; padding-left:20px; border-l
 #connection { margin-left:auto }
 #connection.ready::before,.dot.completed::before { background:#16ae7c; box-shadow:0 0 0 3px #e0f7ef }
 .outline,.picker { border:1px solid #dee1e7; height:36px; background:white; padding:0 13px; box-shadow:0 1px 2px #16254206 }
+.toolbar .outline { white-space:nowrap; flex:none }
 main { display:grid; grid-template-columns:minmax(0,1fr) clamp(365px,33%,540px); min-height:0 }
 section,aside { display:flex; flex-direction:column; min-height:0; min-width:0 }
 .toolbar { flex:none; height:78px; gap:12px; padding:0 clamp(20px,2.35vw,42px) }
@@ -157,6 +158,12 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#eef1f6; border-r
   #connection { font-size:0; gap:0 }
   .hero img { width:150px }
   small { font-size:11px }
+}
+@media (max-width:480px) {
+  /* 키 버튼이 보이면 모델 이름을 빼고 새 대화는 아이콘만 남긴다. */
+  #modeNote:has(+ #openaiKey:not([hidden])) { display:none }
+  #openaiKey { padding:0 9px }
+  #openaiKey:not([hidden]) + #reset { font-size:0; gap:0; padding:0 9px }
 }
 @media (max-width:380px) {
   .prompts { width:94% }
