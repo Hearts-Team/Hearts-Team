@@ -39,6 +39,7 @@ from app.core.config import (
     OpenAIConfigError,
     bedrock_preset,
 )
+from app.core.quota import QuotaSubject
 from app.core.throttling import failure_code
 from app.core.usage import UsageTracker, active_usage, using
 from app.integration import public_tools
@@ -280,8 +281,9 @@ class Run:
             self.trace = self.trace or self._trace()
             tracker = self.trace.usage or UsageTracker(log=self.trace.log)
             tracker.routes = self.routes
+            tracker.quotas = self.storage.quotas
             if self.usage_key_id is not None:
-                tracker.usage_key_id = self.usage_key_id
+                tracker.quota_subject = QuotaSubject.key(self.usage_key_id)
                 tracker.meter = partial(self.storage.usage.record, self.usage_key_id)
             with using(tracker):
                 await self._execute()

@@ -570,6 +570,38 @@ HEARTS_LLM_KEY_DAILY_OVERRIDES='{"00000000-0000-4000-8000-000000000001":"2"}'
 - 단가나 출력 상한을 모르거나 원장을 열지 못하면 한도가 적용되는 요청을 보내지 않습니다. 전송 후 사용량이 없거나 캐시 요금이 불확실하면 예약액을 유지합니다. 실제 사용량이 추정치를 넘으면 전액 반영하고 다음 전송부터 잔액을 검사합니다. **청구액을 보장하는 한도는 아닙니다.** 음성 합성, 실시간 전화, 임베딩과 외부 도구 요금은 제외합니다.
 - 상위 모델의 비용 확보 실패는 `BUDGET_EXCEEDED`로 종료합니다. 브라우저는 `model_budget`으로 탐색을 중단합니다. 메일은 처리 완료로 표시하지 않고 다음 점검 때 다시 확인합니다. [실행별 사용량](interfaces.md#실행별-모델-사용량)과 전송 보류 로그를 확인하세요.
 
+#### Quota Manager와 계정별 한도
+
+[QuotaManager](../app/core/quota.py)는 실행·서버·백그라운드 한도와 개인 한도를 함께 확인합니다. [Gateway 전송 경로](../app/core/usage.py)가 전송 전에 `reserve`, 응답 후에 `settle`을 호출합니다. 모듈에서는 같은 `UsageTracker`를 전달하세요. 각 모듈이 별도로 예약하면 한 호출이 두 번 차감됩니다.
+
+| 서버가 정한 개인 한도 대상 | 한도 출처 | 잔액을 함께 쓰는 범위 |
+| --- | --- | --- |
+| `QuotaSubject.key(usage_key_id)` | 위 환경 변수의 개별 설정 또는 기본값 | 같은 키로 인증한 웹과 API |
+| `QuotaSubject.user(user_id)` | `PlanProvider.daily_limit_nano(user_id)` | 같은 계정에서 시작한 모든 실행 |
+| `None` | 개인 한도 없음 | 실행·서버·백그라운드 한도는 계속 검사 |
+
+현재 Runtime은 실행을 시작한 키의 집계 가명을 복원합니다. 계정별 정책은 향후 회원 인증을 위한 연결 지점입니다. 지금은 회원 DB나 요금제 DB에 접속하지 않습니다. 웹과 API에서 각각 만든 `Scope.user_id`는 같은 사람도 다를 수 있습니다. 계정 연동 시 인증 서버에서 확인한 고정 UUID를 사용하고, 승인·추가 질문 후 재개할 때도 최초 실행의 계정으로 복원하세요. 클라이언트가 보낸 식별자나 소유자 표시 이름으로 한도를 정하지 않습니다.
+
+아래 예시는 계정 인증이 연결된 호출부에서 사용합니다. `plans`는 DB에서 해당 사용자의 현재 요금제를 조회하는 구현체입니다.
+
+```python
+from uuid import UUID
+
+from app.core.quota import PlanProvider, QuotaManager, QuotaSubject
+from app.core.usage import UsageTracker
+
+
+def account_context(user_id: UUID, plans: PlanProvider) -> UsageTracker:
+    return UsageTracker(
+        quotas=QuotaManager(plans=plans),
+        quota_subject=QuotaSubject.user(user_id),
+    )
+```
+
+- `daily_limit_nano`는 동기 함수이며 1달러를 정수 `1_000_000_000`으로 반환합니다. 전송 시 별도 스레드에서 조회하며 원장 쓰기 잠금은 조회 후에 잡습니다. 조회 실패·미등록·잘못된 금액은 전송을 보류합니다. 한도가 0인 요금제도 추가 전송을 차단합니다.
+- 계정 한도만 사용하는 경우에도 `HEARTS_LLM_BUDGET_PATH`가 필요합니다. 요금제를 바꾸면 다음 예약부터 새 한도를 적용하고 그날 정산액과 진행 중인 예약은 유지합니다. 사용자마다 잔액이 독립적입니다.
+- 인증한 대상의 오늘 예산은 `manager.daily_budgets([subject])`로 조회합니다. 동기 함수이므로 비동기 호출부에서는 `asyncio.to_thread`를 사용합니다. 기존 30일 키별 사용량 통계는 개인 한도와 별도로 유지합니다. [모의 연동 테스트](../tests/runtime/test_quota.py)에서 한 계정에 속한 두 키의 예산과 통계를 비교할 수 있습니다.
+
 ### 공통 실행 로그
 
 [모듈별 적용 범위와 사용 예시](run-logging.md)에서 기존 도구·모델 호출 확인, 새 단계 연결과 키별 사용량 집계 방법을 확인하세요.

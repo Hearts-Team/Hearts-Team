@@ -427,7 +427,7 @@ LangChain이 반환하는 `input_tokens`에는 캐시 토큰이 포함됩니다.
 
 - `limit_usd`는 한도, `spent_usd`는 정산한 예상 비용, `reserved_usd`는 진행 중이거나 정산할 수 없는 예약액입니다. `remaining_usd`는 한도에서 정산액과 예약액을 뺀 금액이며 최소 0입니다.
 - `status`는 정산액 기준 80% 미만이면 `ok`, 80% 이상이면 `warning`, 100% 이상이거나 한도가 0이면 `exhausted`입니다. 저장소를 읽지 못하면 조회는 503을 반환합니다.
-- 실행 조회와 SSE의 최종 `summary.budget_alerts[]`는 해당 실행에서 발생한 안내가 있을 때만 포함됩니다. `scope`는 `key` 또는 `server`입니다. `status`는 `warning`, `exhausted`, 또는 다음 호출의 예약액이 잔액보다 큰 `insufficient`입니다. 금액과 키 ID는 보내지 않습니다. 예산에 도달한 응답은 유지합니다. 상위 모델의 다음 호출을 차단하면 `summary.failure_code`는 `BUDGET_EXCEEDED`입니다.
+- 실행 조회와 SSE의 최종 `summary.budget_alerts[]`는 해당 실행에서 발생한 안내가 있을 때만 포함됩니다. `scope`는 현재 `key` 또는 `server`이며, [계정별 한도](development.md#quota-manager와-계정별-한도)를 연결한 실행은 `user`로 개인 한도를 표시합니다. `status`는 `warning`, `exhausted`, 또는 다음 호출의 예약액이 잔액보다 큰 `insufficient`입니다. 금액과 키·계정 ID는 보내지 않습니다. 예산에 도달한 응답은 유지합니다. 상위 모델의 다음 호출을 차단하면 `summary.failure_code`는 `BUDGET_EXCEEDED`입니다.
 
 ### 실행별 모델 대기와 응답 시간
 

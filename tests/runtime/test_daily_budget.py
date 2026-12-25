@@ -10,9 +10,10 @@ import pytest
 from botocore.exceptions import ClientError
 
 from app.core import budget
-from app.core.budget import BudgetExceeded, Limits, Reservation, daily_budgets
+from app.core.budget import NANO, BudgetExceeded, Reservation
 from app.core.config import OPENAI_MODEL_ID
-from app.core.key_usage import NANO, usage_id
+from app.core.key_usage import usage_id
+from app.core.quota import QuotaManager, QuotaSettings, QuotaSubject
 from app.core.usage import UsageTracker, transmission, using
 
 
@@ -34,24 +35,27 @@ def test_override_parsing_rejects_duplicates_and_invalid_amounts(key, monkeypatc
     ):
         monkeypatch.setenv(name, raw)
         with pytest.raises(ValueError, match=name) as error:
-            Limits.load()
+            QuotaSettings.load()
         assert str(key) not in str(error.value)
     monkeypatch.setenv(name, json.dumps({str(key): 0}))
-    limits = Limits.load()
+    limits = QuotaSettings.load()
     assert limits.for_key(usage_id(key)) == 0
-    assert limits.for_key(None) is None
+    assert QuotaManager().daily_budgets([None])[None].limit_usd == 2
     assert limits.for_key(uuid4()) == NANO
     with pytest.raises(BudgetExceeded, match="key_daily") as error:
-        Reservation.reserve(limits, uuid4(), False, 1, usage_id(key))
+        asyncio.run(
+            QuotaManager().reserve(QuotaSubject.key(usage_id(key)), run_id=uuid4(), amount=1)
+        )
     assert error.value.alert.status == "exhausted"
 
 
 def test_simultaneous_key_reservations_roll_back_server_debit_and_warn_once(key):
-    limits = Limits.load()
+    quotas = QuotaManager()
+    subject = QuotaSubject.key(key)
 
     async def compete():
         return await asyncio.gather(
-            *(budget.reserve(limits, uuid4(), False, 600_000_000, key) for _ in range(2)),
+            *(quotas.reserve(subject, run_id=uuid4(), amount=600_000_000) for _ in range(2)),
             return_exceptions=True,
         )
 
@@ -59,15 +63,15 @@ def test_simultaneous_key_reservations_roll_back_server_debit_and_warn_once(key)
     (first,) = [item for item in results if isinstance(item, Reservation)]
     (denied,) = [item for item in results if isinstance(item, BudgetExceeded)]
     assert denied.alert.scope == "key" and denied.alert.status == "insufficient"
-    second = Reservation.reserve(limits, uuid4(), False, 400_000_000, key)
+    second = asyncio.run(quotas.reserve(subject, run_id=uuid4(), amount=400_000_000))
     # 두 예약이 100%를 차지해도 아직 사용한 금액은 없다.
-    for row in daily_budgets([key, None]).values():
+    for row in quotas.daily_budgets([subject, None]).values():
         assert row.reserved_usd == 1 and row.spent_usd == 0 and row.status == "ok"
     assert not first.settle(550_000_000)
     (alert,) = second.settle(250_000_000)
     assert alert.scope == "key" and alert.status == "warning"
-    assert not Reservation.reserve(limits, uuid4(), False, 1, key).settle(1)
-    assert daily_budgets([key])[key].remaining_usd == 0.199999999
+    assert not asyncio.run(quotas.reserve(subject, run_id=uuid4(), amount=1)).settle(1)
+    assert quotas.daily_budgets([subject])[subject].remaining_usd == 0.199999999
 
 
 def test_midnight_settlement_and_restored_warnings(key, monkeypatch):
@@ -75,25 +79,28 @@ def test_midnight_settlement_and_restored_warnings(key, monkeypatch):
     monkeypatch.setattr(budget, "_now", lambda: now)
     monkeypatch.setattr("app.core.usage.today", lambda: now.date())
     tracker = UsageTracker()
-    first = Reservation.reserve(Limits.load(), uuid4(), False, NANO, key)
+    quotas = QuotaManager()
+    subject = QuotaSubject.key(key)
+    first = asyncio.run(quotas.reserve(subject, run_id=uuid4(), amount=NANO))
     (warning,) = first.settle(800_000_000)
     tracker.add_alert(warning, first.day)
     saved = tracker.snapshot()
     assert UsageTracker(saved).budget_alerts == (warning,)
-    last = Reservation.reserve(Limits.load(), uuid4(), False, 200_000_000, key)
+    last = asyncio.run(quotas.reserve(subject, run_id=uuid4(), amount=200_000_000))
     now += timedelta(minutes=1)
     (old,) = last.settle(200_000_000)
     tracker.add_alert(old, last.day)
     assert tracker.budget_alerts == UsageTracker(saved).budget_alerts == ()
-    assert daily_budgets([key])[key].remaining_usd == 1
-    assert daily_budgets([None])[None].remaining_usd == 2
+    assert quotas.daily_budgets([subject])[subject].remaining_usd == 1
+    assert quotas.daily_budgets([None])[None].remaining_usd == 2
 
 
 def test_rejected_unknown_and_unkeyed_sends(key, monkeypatch):
     monkeypatch.delenv("HEARTS_LLM_DAILY_USD")
     monkeypatch.setenv("HEARTS_LLM_KEY_DAILY_USD", "0.01")
-    tracker = UsageTracker()
-    tracker.usage_key_id = key
+    quotas = QuotaManager()
+    subject = QuotaSubject.key(key)
+    tracker = UsageTracker(quotas=quotas, quota_subject=subject)
     model = SimpleNamespace(region_name="openai", model_id=OPENAI_MODEL_ID, max_tokens=1024)
 
     async def send():
@@ -106,7 +113,7 @@ def test_rejected_unknown_and_unkeyed_sends(key, monkeypatch):
             with pytest.raises(ClientError):
                 async with transmission(model, [], {}):
                     raise ClientError({"Error": {"Code": "ThrottlingException"}}, "Converse")
-            assert daily_budgets([key])[key].reserved_usd == 0
+            assert quotas.daily_budgets([subject])[subject].reserved_usd == 0
             async with transmission(model, [], {}):
                 pass  # 사용량 미확인
             with pytest.raises(BudgetExceeded, match="key_daily"):
@@ -115,7 +122,7 @@ def test_rejected_unknown_and_unkeyed_sends(key, monkeypatch):
 
     asyncio.run(send())
     assert tracker.budget_alerts[0].status == "insufficient"
-    row = daily_budgets([key])[key]
+    row = quotas.daily_budgets([subject])[subject]
     assert row.spent_usd == 0 and row.reserved_usd > 0.005
     assert row.status == "ok"
 
@@ -124,8 +131,9 @@ def test_threshold_is_logged_once_and_visible_after_insufficient_balance(
     key, run_logs, monkeypatch
 ):
     monkeypatch.setenv("HEARTS_LLM_KEY_DAILY_USD", "0.01")
-    tracker = UsageTracker()
-    tracker.usage_key_id = key
+    quotas = QuotaManager()
+    subject = QuotaSubject.key(key)
+    tracker = UsageTracker(quotas=quotas, quota_subject=subject)
     model = SimpleNamespace(region_name="openai", model_id=OPENAI_MODEL_ID, max_tokens=1024)
 
     async def send():
@@ -142,3 +150,21 @@ def test_threshold_is_logged_once_and_visible_after_insufficient_balance(
     (notice,) = [r for r in run_logs() if r["stage"] == "budget"]
     assert notice["status"] == "warning" and notice["error_code"] == "key_daily"
     assert str(key) not in json.dumps(run_logs()) and key.hex not in json.dumps(run_logs())
+
+
+def test_legacy_key_balance_keeps_confirmed_spend_and_holds(key, tmp_path):
+    import sqlite3
+
+    day = budget._now().date()
+    bucket = f"key_daily:{day}:{key.hex}"
+    with sqlite3.connect(tmp_path / "budget.sqlite") as db:
+        db.execute("CREATE TABLE spend (bucket TEXT PRIMARY KEY, amount INTEGER, touched INTEGER)")
+        db.execute("CREATE TABLE daily_holds (bucket TEXT PRIMARY KEY, amount INTEGER)")
+        db.execute("INSERT INTO spend VALUES (?, ?, unixepoch())", (bucket, NANO))
+        db.execute("INSERT INTO daily_holds VALUES (?, ?)", (bucket, 200_000_000))
+    quotas = QuotaManager()
+    subject = QuotaSubject.key(key)
+    row = quotas.daily_budgets([subject])[subject]
+    assert (row.spent_usd, row.reserved_usd, row.remaining_usd) == (0.8, 0.2, 0)
+    with pytest.raises(BudgetExceeded, match="key_daily"):
+        asyncio.run(quotas.reserve(subject, run_id=uuid4(), amount=1))

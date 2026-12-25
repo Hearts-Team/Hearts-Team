@@ -53,7 +53,8 @@ LABELS = {
         (
             "BEDROCK_THROTTLED BUDGET_EXCEEDED OPENAI_ACCESS OPENAI_QUOTA OPENAI_THROTTLED "
             "QUEUE_TIMEOUT RETRY_EXHAUSTED SAVE_FAILED STEP_STOP TIMEOUT background daily "
-            "invalid_estimate key_daily ledger_unavailable other run unknown unknown_price_or_limit"
+            "invalid_estimate key_daily ledger_unavailable other policy_unavailable run unknown "
+            "unknown_price_or_limit user_daily"
         ).split()
     ),
 }

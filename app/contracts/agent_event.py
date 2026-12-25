@@ -70,9 +70,9 @@ class BedrockTiming(Contract, frozen=True):
 
 
 class BudgetAlert(Contract, frozen=True):
-    """업무 종료 안내에는 키 식별자나 팀 잔액을 포함하지 않는다."""
+    """업무 종료 안내에는 계정·키 식별자나 팀 잔액을 포함하지 않는다."""
 
-    scope: Literal["key", "server"]
+    scope: Literal["key", "user", "server"]
     status: Literal["warning", "exhausted", "insufficient"]
 
 

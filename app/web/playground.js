@@ -229,13 +229,13 @@ function summarize(run, event) {
   showAnswerUsage(run.answer, models, tokens, elapsed, cost, event.bedrock);
   // 첫 전송 전에 차단되면 모델별 사용량이 없어도 예산 안내를 남긴다.
   for (const alert of event.budget_alerts ?? []) {
-    const scope = alert.scope === "server" ? "서버 전체" : "이 API 키";
+    const scope = { key: "이 API 키", user: "내 계정", server: "서버 전체" }[alert.scope];
     const message = {
       warning: "오늘 예산을 80% 이상 사용했습니다.",
       exhausted: "오늘 예산 한도에 도달해 추가 모델 호출이 차단됩니다.",
       insufficient: "오늘 남은 예산으로 이번 모델 호출에 필요한 금액을 예약할 수 없습니다.",
     }[alert.status];
-    if (message) append(run.answer, "div", scope + " · " + message, "budget-alert");
+    if (scope && message) append(run.answer, "div", scope + " · " + message, "budget-alert");
   }
 }
 

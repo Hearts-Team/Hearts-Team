@@ -241,7 +241,8 @@ def test_answer_without_model_breakdown(playground, mode, calls, label, tokens, 
     expect(page.locator(".budget-alert")).to_have_count(0)
 
 
-def test_budget_alerts_stay_with_answers_even_when_blocked_before_send(playground):
+@pytest.mark.parametrize(("scope", "label"), [("key", "이 API 키"), ("user", "내 계정")])
+def test_budget_alerts_stay_with_answers_even_when_blocked_before_send(playground, scope, label):
     from playwright.sync_api import expect
 
     page, _, _ = playground
@@ -255,7 +256,7 @@ def test_budget_alerts_stay_with_answers_even_when_blocked_before_send(playgroun
             "message": "첫 답변",
             "summary": {
                 "model_calls": 1,
-                "budget_alerts": [{"scope": "key", "status": "warning"}],
+                "budget_alerts": [{"scope": scope, "status": "warning"}],
             },
         },
     )
@@ -271,15 +272,15 @@ def test_budget_alerts_stay_with_answers_even_when_blocked_before_send(playgroun
                 "failure_code": "BUDGET_EXCEEDED",
                 "budget_alerts": [
                     {"scope": "server", "status": "exhausted"},
-                    {"scope": "key", "status": "insufficient"},
+                    {"scope": scope, "status": "insufficient"},
                 ],
             },
         },
     )
     answers = page.locator(".answer")
-    expect(answers.first.locator(".budget-alert")).to_contain_text("이 API 키 · 오늘 예산을 80%")
+    expect(answers.first.locator(".budget-alert")).to_contain_text(f"{label} · 오늘 예산을 80%")
     expect(answers.last.locator(".budget-alert")).to_contain_text(
-        ["서버 전체 · 오늘 예산 한도에 도달", "이 API 키 · 오늘 남은 예산"]
+        ["서버 전체 · 오늘 예산 한도에 도달", f"{label} · 오늘 남은 예산"]
     )
     expect(answers.last.locator(".answer-cost")).to_have_text("예상 비용 $0.00")
     assert answers.evaluate_all("rows => rows.every(el => el.scrollWidth <= el.clientWidth)")

@@ -12,8 +12,9 @@ import sqlalchemy as sa
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from .budget import BudgetExceeded, daily_budgets
-from .key_usage import RETENTION_DAYS, Counts, DailyBudget, UsageReport, UsageTotals, usage_id
+from .budget import BudgetExceeded, DailyBudget
+from .key_usage import RETENTION_DAYS, Counts, UsageReport, UsageTotals, usage_id
+from .quota import QuotaSubject
 
 LIFETIME = timedelta(days=30)
 MAX_ACTIVE_KEYS = 5
@@ -117,9 +118,11 @@ def _report(
         raise HTTPException(503, "사용량 저장소에 연결할 수 없습니다.") from None
 
 
-def _budgets(subjects: list[UUID | None]) -> dict[UUID | None, DailyBudget]:
+def _budgets(
+    request: Request, subjects: list[QuotaSubject | None]
+) -> dict[QuotaSubject | None, DailyBudget]:
     try:
-        return daily_budgets(subjects)
+        return request.state.storage.quotas.daily_budgets(subjects)
     except BudgetExceeded:
         raise HTTPException(503, "예산 저장소에 연결할 수 없습니다.") from None
 
@@ -133,7 +136,8 @@ def personal_usage(request: Request, period: Annotated[UsagePeriod, Query()]) ->
     if subject is None:
         raise HTTPException(403, "개인 API 키로 로그인해 주세요.")
     report, _ = _report(request, period.days, subject)
-    report.daily_budget = _budgets([subject]).get(subject)
+    key = QuotaSubject.key(subject)
+    report.daily_budget = _budgets(request, [key]).get(key)
     return report
 
 
@@ -157,15 +161,15 @@ def install_key_management(app: FastAPI, engine: sa.Engine) -> None:
         if usage_days is None:
             return items
         report, amounts = _report(request, usage_days, None)
-        subjects = {item.id: usage_id(item.id) for item in items}
-        budgets = _budgets([None, *subjects.values()])
+        subjects = {item.id: QuotaSubject.key(usage_id(item.id)) for item in items}
+        budgets = _budgets(request, [None, *subjects.values()])
         report.daily_budget = budgets.get(None)
         # 이름이 같거나 재발급된 키도 서로 다른 행이다. 소유자 정보는 조회할 때만 합친다.
         summaries = [
             KeySummary(
                 id=item.id,
                 developer=item.developer,
-                usage=amounts.get(subjects[item.id], Counts()).totals(),
+                usage=amounts.get(subjects[item.id].id, Counts()).totals(),
                 daily_budget=budgets.get(subjects[item.id]),
             )
             for item in items

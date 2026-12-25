@@ -36,6 +36,8 @@ _CODES = {
     "run",
     "daily",
     "key_daily",
+    "user_daily",
+    "policy_unavailable",
     "background",
     "invalid_estimate",
     "ledger_unavailable",
