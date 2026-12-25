@@ -108,6 +108,24 @@ uv run --locked python -m tools.memory_lab.playground reset
 - 가상 정보만 입력합니다. OpenAI나 Bedrock 모드에서는 입력과 저장된 기억이 모델 제공자에게 전송되고 요금이 듭니다. Mock은 기억을 저장하지 않습니다.
 - DB 기록과 서버 로그는 작업 폴더의 `data/memory-playground/`에 남습니다. 작업 폴더를 지우기 전에 `reset`을 실행합니다.
 
+### 기억 실험 재생
+
+가상 사건 묶음을 시험 전용 PostgreSQL에서 도착 순서대로 재생합니다. 실제 모델 대신 발화를 그대로 인용하는 대역을 쓰므로 비용이 없고, 결과는 모델의 정확도가 아닙니다. 묶음의 형식은 [공통 실행 규격 v2](memory-milestones.md)에 있습니다.
+
+```bash
+uv run --locked python -m tools.memory_lab validate --input "$DATA"
+uv run --locked python -m tools.memory_lab db up --state "$STATE"
+source "$STATE/lab.env"
+uv run --locked python -m tools.memory_lab replay --input "$DATA" --run "$RUN" --restart-after CASE_ID:SEQ
+uv run --locked python -m tools.memory_lab db down --state "$STATE"
+```
+
+- `$STATE`와 비어 있는 `$RUN`은 저장소 밖에 둡니다. `$STATE`에는 시험 DB의 비밀번호가 있습니다.
+- `replay`는 사례마다 시험 DB의 `runtime` 스키마를 비웁니다. `db up`이 만든 DB가 아니면 접속하지 않습니다.
+- `--restart-after`는 그 사건을 저장한 뒤 작업 프로세스를 새로 띄웁니다. 생략하면 중단 없이 재생합니다. 제품 대신 등록한 구현을 재생하려면 `--variant recent`처럼 지정합니다.
+- 관측은 `$RUN/observed/trace.jsonl`, 사례별 결과는 `$RUN/report/mc03.json`에 남습니다. 재생에 문제가 있으면 1, 입력이나 DB가 잘못됐으면 2로 끝납니다.
+- DB가 필요한 시험은 `uv run --locked python -m tools.memory_lab db test -- tests/memory/lab`로 실행합니다. 새 DB를 켜고 시험이 끝나면 지웁니다. 건너뛴 시험이 있으면 실패합니다. 일반 `pytest`는 `memory_db` 표시가 있는 시험을 제외합니다.
+
 ## 실제 Gmail 수집 확인 (로컬)
 
 개발자 컴퓨터에서 테스트 전용 Gmail 계정으로 새 메일이 Event가 되는지 확인합니다. 서버에는 아직 토큰을 저장하지 않습니다.
