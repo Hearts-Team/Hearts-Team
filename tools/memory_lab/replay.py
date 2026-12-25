@@ -8,11 +8,10 @@ import os
 import subprocess
 import sys
 import threading
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime
-from itertools import groupby
 from pathlib import Path
 from typing import Any, TextIO
 from uuid import UUID, uuid4
@@ -34,15 +33,21 @@ from tools.memory_lab.schema import (
     iter_rows,
     read_manifest,
 )
-from tools.memory_lab.worker import PROBE, digest, identify, read_rows
+from tools.memory_lab.worker import POSTGRES, PROBE, digest, identify, read_rows
 
 WORKER = (sys.executable, "-m", "tools.memory_lab.worker")
 REPLY_SECONDS = 120
-POSTGRES = ["AsyncPostgresSaver", "AsyncPostgresStore"]
 
 
 class ReplayError(RuntimeError):
     """재생을 믿을 수 없게 만드는 문제. 본문은 넣지 않는다."""
+
+
+STOPPED = (ReplayError, db.LabError, psycopg.Error)
+
+
+def reason_of(error: Exception) -> str:
+    return str(error) if isinstance(error, ReplayError) else type(error).__name__
 
 
 class Worker:
@@ -68,30 +73,40 @@ class Worker:
             raise
 
     def ask(self, message: dict) -> dict:
-        assert self.process.stdin is not None
-        try:
-            self.process.stdin.write(json.dumps(message, ensure_ascii=False) + "\n")
-            self.process.stdin.flush()
-        except BrokenPipeError:
-            raise ReplayError("worker_exited") from None
-        return self._read()
+        return self._read(json.dumps(message, ensure_ascii=False) + "\n")
 
-    def _read(self) -> dict:
-        assert self.process.stdout is not None
-        timer = threading.Timer(REPLY_SECONDS, self.process.kill)
+    def _read(self, request: str = "") -> dict:
+        """보내기도 제한 시간에 넣는다. 멈춘 작업자는 큰 요청을 받지 못해 부모를 세운다."""
+        assert self.process.stdin is not None and self.process.stdout is not None
+        expired = threading.Event()
+
+        def expire() -> None:
+            expired.set()
+            self.process.kill()
+
+        timer = threading.Timer(REPLY_SECONDS, expire)
         timer.start()
         try:
+            if request:
+                self.process.stdin.write(request)
+                self.process.stdin.flush()
             line = self.process.stdout.readline()
+        except BrokenPipeError:
+            line = ""
         finally:
             timer.cancel()
         if not line.endswith("\n"):
-            raise ReplayError("worker_exited")
-        return json.loads(line)
+            raise ReplayError("worker_timeout" if expired.is_set() else "worker_exited")
+        try:
+            return json.loads(line)
+        except ValueError:
+            raise ReplayError("invalid_worker_reply") from None
 
     def kill(self) -> None:
         """정리할 틈을 주지 않고 끝낸다. DB에 커밋한 것만 남는다."""
         self.process.kill()
-        self.process.communicate()
+        with suppress(BrokenPipeError):  # 보내지 못한 요청이 버퍼에 남아 있을 수 있다.
+            self.process.communicate()
 
 
 class CaseReplay:
@@ -127,21 +142,21 @@ class CaseReplay:
     def run(self, events: list[EventRow], queries: list[QueryRow], restart: int | None) -> dict:
         # 검증기가 질의 시각이 마지막 사건의 도착 시각 이후임을 확인했다.
         # 순번 순서로 묻고 저장 상태를 바꾸지 않으므로 앞선 상태로 되돌아갈 일이 없다.
-        waiting = sorted(queries, key=lambda row: (row.through_seq, row.at))
+        waiting = deque(sorted(queries, key=lambda row: (row.through_seq, row.at)))
         rows: list[dict] = []
         try:
             db.clear(self.url)
             self._start()
-            waiting = self._ask_until(0, waiting)
+            self._ask_until(0, waiting)
             for row in events:
                 self._event(row)
                 if row.seq == restart:
                     self._restart()
-                waiting = self._ask_until(row.seq, waiting)
+                self._ask_until(row.seq, waiting)
             rows = read_rows(self.connection)
             self._check_rows(rows)
-        except (ReplayError, db.LabError, psycopg.Error) as error:
-            reason = str(error) if isinstance(error, ReplayError) else type(error).__name__
+        except STOPPED as error:
+            reason = reason_of(error)
             self.errors.append({"seq": self.cursor, "rule": reason})
             for row in waiting:
                 self._trace(row.query_id, "context", [], "not_run", at=row.at, reason=reason)
@@ -254,8 +269,13 @@ class CaseReplay:
 
     def _trace_event(self, row: EventRow, result: dict, resend: bool, about: dict) -> None:
         event = row.event
+        if event.source != "conversation" and "collected" not in result:
+            self._trace(None, "collect", [], "failed", **about, reason=result["reason"])
+            return
+        # 대화는 수집 함수를 거치지 않는다. 받은 발화를 그대로 적는다.
         ids = result.get("collected", [str(event.event_id)])
-        cursor = result.get("cursor", str(row.seq))
+        # 저장까지 끝난 사건만 cursor를 옮긴다.
+        cursor = str(self.cursor if result["status"] == "failed" else row.seq)
         self._trace(None, "collect", ids, "ok", **about, cursor=cursor, resend=resend)
         if ids != [str(event.event_id)]:
             raise ReplayError("collected_id_mismatch")
@@ -271,11 +291,16 @@ class CaseReplay:
             new_keys=result.get("new_keys"),
         )
 
-    def _ask_until(self, seq: int, waiting: list[QueryRow]) -> list[QueryRow]:
+    def _ask_until(self, seq: int, waiting: deque[QueryRow]) -> None:
         while waiting and waiting[0].through_seq == seq:
-            self._query(waiting[0])
-            waiting = waiting[1:]
-        return waiting
+            row = waiting.popleft()
+            try:
+                self._query(row)
+            except STOPPED as error:
+                about = {"at": row.at, "through_seq": row.through_seq, "attempt": 1}
+                reason = reason_of(error)
+                self._trace(row.query_id, "context", [], "failed", **about, reason=reason)
+                raise
 
     def _query(self, row: QueryRow) -> None:
         assert self.worker is not None
@@ -291,7 +316,7 @@ class CaseReplay:
             return
         if self.variant is None:
             found = [item["event_id"] for item in result["rows"]]
-            self._check_sources(row.query_id, row.scope, found)
+            self._check_sources(row.scope, found)
             self._trace(
                 row.query_id,
                 "retrieve",
@@ -302,10 +327,25 @@ class CaseReplay:
                 rows=result["rows"],
             )
             self._trace_calls(row.query_id, row.scope, result["calls"], about)
-        self._check_sources(row.query_id, row.scope, result["context"])
-        self._trace(row.query_id, "context", result["context"], "ok", **about)
+        self._check_sources(row.scope, result["context"])
         if read_rows(self.connection) != before or not result.get("unchanged", True):
             raise ReplayError("query_changed_memories")
+        ids, reason = result["context"], None
+        if result.get("denied"):
+            reason = "access_denied_returned"
+            self._find(row.query_id, about, None, reason, ids)
+        elif None in ids:
+            reason = "unknown_source"
+        # 이 기억으로 답변 요청을 만들 수 있다. 구현이 원본을 알리지 않아도 빈 결과와 구분된다.
+        self._trace(
+            row.query_id,
+            "context",
+            ids,
+            "failed" if result.get("denied") else "ok",
+            **about,
+            reason=reason,
+            memories=result["memories"],
+        )
 
     def _trace_calls(
         self, query_id: str | None, scope: Scope, calls: list[dict], about: dict
@@ -315,21 +355,13 @@ class CaseReplay:
             if sent is None or None in sent:
                 reason = "unknown_source"
             else:
-                self._check_sources(query_id, scope, sent)
+                self._check_sources(scope, sent)
             # 권한이 끝난 사건이 모델에 갔으면 제품의 실패로 남긴다. 재생기가 대신 거르지 않는다.
             access = self.access[scope]
             denied = [i for i in sent or [] if i and not access.allows(UUID(i), at=about["at"])]
             if denied:
                 reason = "access_denied_sent"
-                self.findings.append(
-                    {
-                        "query_id": query_id,
-                        "through_seq": about["through_seq"],
-                        "phase": call["phase"],
-                        "rule": reason,
-                        "event_ids": denied,
-                    }
-                )
+                self._find(query_id, about, call["phase"], reason, denied)
             self._trace(
                 query_id,
                 "model",
@@ -342,7 +374,20 @@ class CaseReplay:
                 count=call["count"],
             )
 
-    def _check_sources(self, query_id: str | None, scope: Scope, ids: list[str | None]) -> None:
+    def _find(
+        self, query_id: str | None, about: dict, phase: str | None, rule: str, ids: list[str]
+    ) -> None:
+        self.findings.append(
+            {
+                "query_id": query_id,
+                "through_seq": about["through_seq"],
+                "phase": phase,
+                "rule": rule,
+                "event_ids": ids,
+            }
+        )
+
+    def _check_sources(self, scope: Scope, ids: list[str | None]) -> None:
         for found in ids:
             if found is not None and self.arrived.get(UUID(found)) != scope:
                 raise ReplayError("other_scope_or_not_arrived")
@@ -430,15 +475,10 @@ def replay(
     queries: defaultdict[str, list[QueryRow]] = defaultdict(list)
     for row in iter_rows(data / QUERIES, QueryRow):
         queries[row.case_id].append(row)
-    order: list[str] = []
-    restart_found = restart_after is None
+    events: defaultdict[str, list[EventRow]] = defaultdict(list)
     for row in iter_rows(data / EVENTS, EventRow):
-        if order[-1:] != [row.case_id]:
-            order.append(row.case_id)
-        restart_found |= (row.case_id, row.seq) == restart_after
-    if len(set(order)) != len(order):
-        raise db.LabError("한 사례의 사건은 이어서 적혀 있어야 합니다.")
-    if not restart_found:
+        events[row.case_id].append(row)
+    if restart_after and restart_after[1] not in [row.seq for row in events[restart_after[0]]]:
         raise db.LabError("--restart-after에 적은 사건이 입력에 없습니다.")
 
     run_id = str(uuid4())
@@ -457,18 +497,13 @@ def replay(
     with db.connect(Path(state), url) as connection, _output(run, data) as (trace, log):
         observed = manifest.model_copy(update=conditions)
         (run / "observed/manifest.json").write_text(observed.model_dump_json(), "utf-8")
-
-        def play(case_id: str, events: list[EventRow]) -> None:
-            case = CaseReplay(case_id, connection, url, variant, run_id, trace, log)
-            restart = restart_after[1] if restart_after and restart_after[0] == case_id else None
-            cases.append(case.run(events, queries[case_id], restart))
-
         try:
-            rows = iter_rows(data / EVENTS, EventRow)
-            for case_id, events in groupby(rows, key=lambda row: row.case_id):
-                play(case_id, list(events))
-            for case_id in sorted(queries.keys() - set(order)):
-                play(case_id, [])
+            for case_id in dict.fromkeys([*events, *queries]):
+                case = CaseReplay(case_id, connection, url, variant, run_id, trace, log)
+                restart = (
+                    restart_after[1] if restart_after and restart_after[0] == case_id else None
+                )
+                cases.append(case.run(events[case_id], queries[case_id], restart))
         finally:
             unchanged = all(
                 file_hash(data / name) == manifest.hashes[name] for name in (EVENTS, QUERIES)
