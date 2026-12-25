@@ -183,9 +183,8 @@ Execution-based evidence is A-tier. Test results, console output. Show the exact
 
 A PR is a one-way door when it does any of these. Everything else is two-way.
 
-- Sends personal data to an external service that did not receive it before, or sends a new kind of personal data.
-- Deletes stored data.
-- Changes the database in a way that a revert cannot undo.
+- External transfer: the change adds a new external service that receives personal data by design, or adds a new kind of personal data to what an external service receives. Personal data that a user might happen to type into a search query does not count. A user's questions and conversations with the assistant are not search queries: treat them as personal data, even when the change uses them to search. Information that is already public does not count. Backups kept inside the team's own cloud account do not count.
+- Data loss: because of the deployment, user data that is already stored is lost or becomes unusable, and a revert does not bring it back. Deletion that a user asks for, temporary data, test data, and deployment images do not count.
 
 Judge what happens after the merge, not whether the commit can be reverted. Reverting the code does not bring back data that was already sent or deleted. CI fails when the body has no door.
 
