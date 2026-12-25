@@ -10,15 +10,16 @@ from uuid import uuid4
 
 from langchain_core.messages import AIMessage, ToolCall, ToolMessage
 from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import BaseTool
 from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError, create_model
 
 from app.contracts import AgentEventType, Task, ToolOutcome
-from app.contracts.interfaces import StepDriver, StepSpec, StepStop, ToolSpec
+from app.contracts.interfaces import Arguments, StepDriver, StepSpec, StepStop, ToolSpec
 from app.core.usage import active_usage, using
 
 from .state import AgentState, StepState
@@ -27,9 +28,31 @@ from .trace import RunTrace
 logger = logging.getLogger(__name__)
 
 
+def validate_arguments(tool: BaseTool, args: Arguments) -> BaseModel:
+    """실행 스키마의 입력 규칙을 적용하되 서버가 나중에 주입하는 값은 요구하지 않는다."""
+    schema = tool.get_input_schema()
+    injected = schema.model_fields.keys() - tool.tool_call_schema.model_fields.keys()
+    if injected:
+        # 공개 스키마로는 원본 설정과 검증 함수가 사라진다. 주입 필드만 검사·출력에서 뺀다.
+        schema = create_model(
+            f"{schema.__name__}Arguments",
+            __base__=schema,
+            **{
+                name: (type(None), Field(default=None, exclude=True, validate_default=False))
+                for name in injected
+            },
+        )
+        args = {key: value for key, value in args.items() if key not in injected}
+    # 사전 검증 함수가 입력을 수정해도 ToolNode는 원래 요청을 한 번만 변환해야 한다.
+    return schema.model_validate(deepcopy(args))
+
+
 def argument_error(exc: ValidationError) -> str:
-    fields = ", ".join(".".join(map(str, e["loc"])) for e in exc.errors())
-    return f"도구 인자를 확인하세요. {fields}"
+    fields = ", ".join(
+        "지원하지 않는 항목" if e["type"] == "extra_forbidden" else ".".join(map(str, e["loc"]))
+        for e in exc.errors()
+    )
+    return f"도구 인자를 확인하세요. {fields}".rstrip()
 
 
 async def _call_tool(
@@ -42,7 +65,7 @@ async def _call_tool(
     if request.tool is None:
         return await execute(request)
     try:
-        request.tool.tool_call_schema.model_validate(request.tool_call["args"])
+        validate_arguments(request.tool, request.tool_call["args"])
     except ValidationError as exc:
         return ToolMessage(
             argument_error(exc),
@@ -51,7 +74,9 @@ async def _call_tool(
         )
     trace: RunTrace = request.runtime.context
     trace.raise_if_stopped()
-    result = await trace.invoke_tool(request.tool.name, execute(request))
+    # ToolNode의 주입·검증 과정에서 모델 메시지와 체크포인트의 인자가 바뀌지 않게 한다.
+    execution = request.override(tool_call=deepcopy(request.tool_call))
+    result = await trace.invoke_tool(request.tool.name, execute(execution))
     if isinstance(result, ToolMessage) and isinstance(result.artifact, ToolOutcome):
         # 분류는 이벤트에 기록했다. 체크포인트에 사용자 정의 열거형을 저장하지 않는다.
         clean = result.model_copy(update={"artifact": None})
@@ -171,9 +196,9 @@ class ToolDispatcher:
         self, call: ToolCall, step: StepState, trace: RunTrace, policy: StepSpec, *, reopen=False
     ):
         trace.raise_if_stopped()
-        schema = self.specs[call["name"]].tool.tool_call_schema
         try:
-            args = schema.model_validate(call["args"]).model_dump(mode="json")
+            checked = validate_arguments(self.specs[call["name"]].tool, call["args"])
+            args = checked.model_dump(mode="json")
         except ValidationError as exc:
             # 실행 전 인자 오류는 실제 도구 호출로 집계하지 않는다.
             if not reopen:

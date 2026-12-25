@@ -64,7 +64,7 @@ from app.core.usage import active_usage
 from .clarification import QUESTION_RULES, QuestionInput, ask_user, clarify
 from .routing import history_for_turn, next_turn
 from .state import AgentState
-from .steps import ToolDispatcher, argument_error, pending_calls
+from .steps import ToolDispatcher, argument_error, pending_calls, validate_arguments
 from .trace import EventHandler, RunTrace
 
 logger = logging.getLogger(__name__)
@@ -642,7 +642,7 @@ class AgentRuntime:
         revision = None
         try:
             # 승인한 뒤에 인자 오류가 드러나지 않도록 먼저 검사한다.
-            checked = spec.tool.tool_call_schema.model_validate(call["args"])
+            checked = validate_arguments(spec.tool, call["args"])
             arguments = checked.model_dump(mode="json")
             if spec.prepare:
                 prepared = spec.prepare(arguments)
