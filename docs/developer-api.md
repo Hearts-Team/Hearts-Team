@@ -64,9 +64,13 @@ from examples.hearts_api import hearts_client
 with hearts_client() as client:
     usage = client.get("/api/runs/usage", params={"days": 7}).raise_for_status().json()
     print(usage["total"]["total_tokens"], usage["total"]["estimated_cost_usd"])
+    if budget := usage.get("daily_budget"):
+        print(budget["status"], budget["remaining_usd"])
     for model in usage["models"]:
         print(model["model_id"], model["input_tokens"], model["output_tokens"])
 ```
+
+일일 한도가 있으면 선택한 기간과 별도로 오늘의 예산을 확인할 수 있다. Playground는 해당 답변 아래에 [예산 경고와 차단 사유](interfaces.md#일일-예산-안내)를 표시한다.
 
 지정 관리자는 `/admin/`에서 **실행 설정 → 팀 API 키 사용량**을 연다.
 `GET /admin/developer/keys?usage_days=7`은 팀 합계, 모델 합계, 키 목록을 반환한다.

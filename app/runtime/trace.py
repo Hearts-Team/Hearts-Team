@@ -156,6 +156,7 @@ class RunTrace:
             output_tokens=self.output_tokens if complete else None,
             bedrock=self.usage.summary() if self.usage else None,
             bedrock_timing=self.usage.timing_summary() if self.usage else None,
+            budget_alerts=self.usage.budget_alerts if self.usage else (),
             failure=failure,
             failure_code=self.model_failure_code if failure else None,
         )

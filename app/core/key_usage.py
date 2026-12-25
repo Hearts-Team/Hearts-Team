@@ -3,15 +3,16 @@
 import os
 import sqlite3
 from dataclasses import asdict, dataclass, fields
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
+from typing import Literal
 from uuid import UUID, uuid5
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from .budget import KST, NANO
-
+KST = timezone(timedelta(hours=9))
+NANO = 1_000_000_000
 RETENTION_DAYS = 30
 
 
@@ -44,12 +45,21 @@ class ModelTotals(UsageTotals):
     model_id: str
 
 
+class DailyBudget(BaseModel):
+    limit_usd: float
+    spent_usd: float
+    reserved_usd: float
+    remaining_usd: float
+    status: Literal["ok", "warning", "exhausted"]
+
+
 class UsageReport(BaseModel):
     start_date: date
     end_date: date
     persistent: bool
     total: UsageTotals
     models: list[ModelTotals]
+    daily_budget: DailyBudget | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 @dataclass

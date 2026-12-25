@@ -12,7 +12,8 @@ import sqlalchemy as sa
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from .key_usage import RETENTION_DAYS, Counts, UsageReport, UsageTotals, usage_id
+from .budget import BudgetExceeded, daily_budgets
+from .key_usage import RETENTION_DAYS, Counts, DailyBudget, UsageReport, UsageTotals, usage_id
 
 LIFETIME = timedelta(days=30)
 MAX_ACTIVE_KEYS = 5
@@ -69,6 +70,7 @@ class KeySummary(BaseModel):
     id: UUID
     developer: str
     usage: UsageTotals
+    daily_budget: DailyBudget | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class TeamUsage(UsageReport):
@@ -115,6 +117,13 @@ def _report(
         raise HTTPException(503, "사용량 저장소에 연결할 수 없습니다.") from None
 
 
+def _budgets(subjects: list[UUID | None]) -> dict[UUID | None, DailyBudget]:
+    try:
+        return daily_budgets(subjects)
+    except BudgetExceeded:
+        raise HTTPException(503, "예산 저장소에 연결할 수 없습니다.") from None
+
+
 def personal_usage(request: Request, period: Annotated[UsagePeriod, Query()]) -> UsageReport:
     """같은 키로 시작한 웹·API 실행의 모델별 합계. 토큰 수는 확인된 수량이며
     missing_usage_requests는 사용량이 누락된 횟수입니다. 단가나 사용량이 불확실하면
@@ -123,7 +132,9 @@ def personal_usage(request: Request, period: Annotated[UsagePeriod, Query()]) ->
     subject = getattr(request.state, "usage_key_id", None)
     if subject is None:
         raise HTTPException(403, "개인 API 키로 로그인해 주세요.")
-    return _report(request, period.days, subject)[0]
+    report, _ = _report(request, period.days, subject)
+    report.daily_budget = _budgets([subject]).get(subject)
+    return report
 
 
 def install_key_management(app: FastAPI, engine: sa.Engine) -> None:
@@ -146,12 +157,16 @@ def install_key_management(app: FastAPI, engine: sa.Engine) -> None:
         if usage_days is None:
             return items
         report, amounts = _report(request, usage_days, None)
+        subjects = {item.id: usage_id(item.id) for item in items}
+        budgets = _budgets([None, *subjects.values()])
+        report.daily_budget = budgets.get(None)
         # 이름이 같거나 재발급된 키도 서로 다른 행이다. 소유자 정보는 조회할 때만 합친다.
         summaries = [
             KeySummary(
                 id=item.id,
                 developer=item.developer,
-                usage=amounts.get(usage_id(item.id), Counts()).totals(),
+                usage=amounts.get(subjects[item.id], Counts()).totals(),
+                daily_budget=budgets.get(subjects[item.id]),
             )
             for item in items
         ]

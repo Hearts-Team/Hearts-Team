@@ -35,6 +35,7 @@ _CODES = {
     "SAVE_FAILED",
     "run",
     "daily",
+    "key_daily",
     "background",
     "invalid_estimate",
     "ledger_unavailable",
@@ -56,6 +57,7 @@ type Stage = Literal[
     "checkpoint",
     "activity",
     "settlement",
+    "budget",
     "memory",
     "memory_load",
     "memory_write",
@@ -86,6 +88,8 @@ type Status = Literal[
     "recovering",
     "interrupted",
     "deferred",
+    "warning",
+    "exhausted",
     "queue_timeout",
     "throttled",
     "stopped",
@@ -194,7 +198,11 @@ class RunLog:
                 data.setdefault("error_code", "unknown")
             self.sequence += 1
             record = {"schema": SCHEMA, "at": datetime.now(UTC).isoformat(), **data}
-            level = logging.WARNING if status in {"failed", "deferred"} else logging.INFO
+            level = (
+                logging.WARNING
+                if status in {"failed", "deferred", "warning", "exhausted"}
+                else logging.INFO
+            )
             logger.log(level, "%s", json.dumps(record, separators=(",", ":"), allow_nan=False))
         except Exception:
             # 검증 예외에도 입력값이 들어갈 수 있다. 본문이나 traceback을 출력하지 않는다.

@@ -1,6 +1,7 @@
 """한 업무를 실행하는 중에 발생하는 이벤트. 외부 서비스의 Event와 구분한다."""
 
 from enum import StrEnum
+from typing import Literal
 from uuid import UUID
 
 from pydantic import AwareDatetime, Field, NonNegativeFloat, NonNegativeInt, PositiveInt
@@ -68,6 +69,13 @@ class BedrockTiming(Contract, frozen=True):
     sdk_response_ms: NonNegativeFloat
 
 
+class BudgetAlert(Contract, frozen=True):
+    """업무 종료 안내에는 키 식별자나 팀 잔액을 포함하지 않는다."""
+
+    scope: Literal["key", "server"]
+    status: Literal["warning", "exhausted", "insufficient"]
+
+
 class AgentEvent(Contract, frozen=True):
     task_id: UUID
     run_id: UUID
@@ -89,5 +97,6 @@ class AgentEvent(Contract, frozen=True):
     tool_calls: NonNegativeInt | None = None
     bedrock: BedrockUsage | None = None
     bedrock_timing: BedrockTiming | None = None
+    budget_alerts: tuple[BudgetAlert, ...] = Field(default=(), exclude_if=lambda v: not v)
     failure: NonBlank | None = None
     failure_code: NonBlank | None = None

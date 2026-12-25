@@ -281,6 +281,7 @@ class Run:
             tracker = self.trace.usage or UsageTracker(log=self.trace.log)
             tracker.routes = self.routes
             if self.usage_key_id is not None:
+                tracker.usage_key_id = self.usage_key_id
                 tracker.meter = partial(self.storage.usage.record, self.usage_key_id)
             with using(tracker):
                 await self._execute()
