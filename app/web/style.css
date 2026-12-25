@@ -46,11 +46,12 @@ p,small { color:var(--muted); word-break:keep-all }
 .prompts svg:first-child { width:32px; height:32px; padding:7px; border-radius:9px; background:#fff0f2; color:#ec4b60 }
 .prompts button:nth-child(2) svg:first-child { background:#f1eeff; color:#8264d9 }
 .prompts button:nth-child(3) svg:first-child { background:#e9f6f7; color:#13968e }
+.prompts button:nth-child(4) svg:first-child { background:#eaf1ff; color:#285ba9 }
 .prompts svg:last-child { margin-left:auto; color:#868e9d }
 #history:empty { display:none }
 #history,footer { width:min(100% - 72px,770px); margin:0 auto }
-#history { display:grid; gap:25px; padding:22px 0 }
-.question,.answer { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.75 }
+#history { display:grid; grid-template-columns:minmax(0,1fr); gap:25px; padding:22px 0 }
+.question,.answer { white-space:pre-wrap; word-break:keep-all; overflow-wrap:anywhere; line-height:1.75 }
 .question { background:#f3f4f7; justify-self:end; padding:12px 18px; border-radius:18px 18px 4px; max-width:85% }
 .answer { padding:0 0 12px 40px; position:relative }
 .answer::before { content:"Hearts"; display:block; font-weight:700; margin-bottom:6px }
@@ -76,6 +77,10 @@ h2 svg:not([viewBox]) { width:21px; height:21px }
 #status { border-radius:20px; background:#eceef3; font-size:12px; gap:6px; padding:3px 10px }
 #status.completed { background:#e1f6ed; color:#137759 }
 #status.running { background:#e8efff; color:#3765c0 }
+#status.waiting_approval,#status.partial_failed { background:#fff2d6; color:#845400 }
+#status.waiting_approval::before,#status.partial_failed::before { background:#d69220 }
+#status.waiting_clarification { background:#eaf1ff; color:#234f99 }
+#status.waiting_clarification::before { background:#3569c5 }
 .running::before { background:#5d8feb }
 #status.failed { background:#ffe7eb }
 .failed.dot::before { background:var(--accent) }
@@ -195,6 +200,86 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#eef1f6; border-r
 #history figure { margin: 12px 0; }
 #history figcaption { font-size: 13px; margin-bottom: 6px; }
 #history figure img { max-width: 100%; max-height: 36vh; border-radius: 12px; }
+
+/* 한 실행의 업무와 현재 단계, 종료 시에는 같은 위치에 도구별 결과를 표시한다. */
+.run-previews,.approval-preview,.clarification-preview {
+  min-width:0; border:1px solid var(--line); border-radius:16px;
+  box-shadow:0 2px 5px #16254205; overflow-wrap:anywhere;
+}
+.run-previews:empty { display:none }
+.preview-card { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; padding:15px 18px }
+.preview-card + .preview-card { border-top:1px solid var(--line) }
+.preview-heading { display:flex; align-items:center; gap:8px; line-height:1.45; font-size:14px }
+.preview-heading > span { color:#596174; font-size:13px; flex:none; margin-right:6px }
+.preview-heading svg { color:#687183 }
+.preview-heading strong { font-weight:640; word-break:keep-all }
+.preview-field { display:grid; grid-template-columns:minmax(5em,24%) minmax(0,1fr); gap:3px 12px; font-size:14px; align-items:baseline }
+.preview-field > span,.preview-index { color:#596174; font-size:13px }
+.preview-field p { grid-column:2; color:var(--ink); white-space:pre-wrap; unicode-bidi:plaintext }
+.preview-field .preview-before { color:var(--muted) }
+.preview-card small { color:#565e70; margin:0; line-height:1.6; font-size:13px }
+.preview-notice { white-space:pre-wrap }
+.task-preview { background:var(--panel); border-radius:16px 16px 0 0; padding-block:12px }
+.task-preview:only-child { border-radius:16px }
+.task-preview,.task-preview .preview-field { display:flex; flex-wrap:wrap; align-items:center; gap:6px 12px }
+.task-preview .preview-field { background:white; padding:2px 10px; border:1px solid var(--line); border-radius:9px; gap:6px; font-size:13px }
+.progress-preview .preview-heading svg { color:#3569c5 }
+.progress-preview[data-stage=waiting_approval] .preview-heading svg { color:#ad6900 }
+.result-preview[data-status=failed] .preview-heading { color:#b42336 }
+.result-preview .preview-field { grid-template-columns:minmax(0,1fr) auto; align-items:center }
+.result-preview .preview-field > span { color:var(--ink); font-size:14px }
+.result-preview [data-outcome] { padding:2px 10px; border-radius:8px; font-size:13px; color:#485778; background:#eef1f7 }
+.result-preview [data-outcome=succeeded] { background:#e1f6ed; color:#136b52 }
+.result-preview [data-outcome=failed] { background:#ffeaed; color:#b42336 }
+.result-preview [data-outcome=partial] { background:#fff2d6; color:#845400 }
+.approval-preview { border-color:#f2cdd3; gap:14px; padding:18px }
+.approval-preview .preview-heading { font-size:16px }
+.approval-preview .preview-heading svg,.approval-preview .preview-heading > span { color:#be3047 }
+.approval-preview .preview-notice { border-top:1px solid var(--line); padding-top:12px }
+.approval-preview small:empty { display:none }
+.approval-preview .phone-form { gap:10px }
+.approval-preview .phone-form p { white-space:pre-wrap; color:var(--ink) }
+.approval-preview .phone-actions button { min-height:40px; height:auto; padding-block:7px }
+.clarification-preview { border-color:#cadbf5; gap:14px; padding:18px }
+.clarification-preview .preview-heading { font-size:16px; align-items:baseline }
+.clarification-preview .preview-heading svg { align-self:flex-start }
+.clarification-preview .preview-heading svg,.clarification-preview .preview-heading > span { color:#285ba9 }
+.clarification-form,.clarification-form:focus-within,.clarification-form fieldset {
+  display:grid; gap:10px; min-width:0; padding:0; border:0; box-shadow:none; margin:0;
+}
+.clarification-form label {
+  display:flex; align-items:center; gap:10px; padding:12px; cursor:pointer; color:var(--ink);
+  border:1px solid #dce2eb; border-radius:12px; font-size:15px; line-height:1.5;
+}
+.clarification-form label:hover { background:#f7f9ff }
+.clarification-form label:has(:checked) { background:#f1f6ff; border-color:#6492dc }
+.clarification-form input { accent-color:#285ba9; flex:none; width:17px; height:17px; margin:0 }
+.clarification-form label small { display:block; margin-top:2px }
+.clarification-form textarea { padding:10px 12px; border-radius:12px; border:1px solid #dce2eb; width:100% }
+.clarification-form textarea:focus,.clarification-form label:has(:focus-visible) { outline:2px solid #6492dc }
+.clarification-form [role=status] { color:#934505 }
+.clarification-form [role=status]:empty { display:none }
+.question-actions { display:flex; flex-wrap:wrap; gap:8px }
+.question-actions button { min-height:44px; height:auto; padding-block:8px }
+.question-actions button:first-child { background:#285ba9; color:white; border-color:transparent }
+.question-actions button:first-child:hover:not(:disabled) { background:#204a8a }
+.search-state { color:#555e73; font-size:14px; margin-top:-10px }
+.sources { margin:-18px 0 8px 40px }
+.sources h3 { font-size:13px; color:#596174; margin-bottom:8px }
+.source-list { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,245px),1fr)); gap:8px }
+.source-list a { display:flex; align-items:center; gap:10px; padding:12px 14px; border-radius:12px; color:var(--ink); border:1px solid var(--line); text-decoration:none; font-size:14px; overflow-wrap:anywhere }
+.source-list a:hover,.source-list a:focus-visible { border-color:#f598a5; background:#fff9fa }
+.source-list a > span:first-child { flex:1; min-width:0 }
+.source-list strong { font-weight:600 }
+.source-list small { margin:2px 0 0; color:#596174; font-size:12px }
+.source-list svg { color:#697184 }
+.primary-source { background:#fff0f2; color:#b42336; font-weight:550; padding:2px 7px; font-size:12px; border-radius:6px; flex:none }
+@media (max-width:520px) {
+  .preview-card { padding:13px }
+  .approval-preview .preview-field { display:block }
+  .approval-preview .phone-actions button,.question-actions button { min-height:44px; flex:1 }
+  .sources { margin-left:0 }
+}
 
 #phone { flex:none; padding:0 10px; font-size:13px }
 .phone-card { padding:18px; border:1px solid var(--line); border-radius:16px; background:var(--panel); display:grid; gap:8px; overflow-wrap:anywhere }

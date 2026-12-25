@@ -29,6 +29,13 @@ def main(argv: list[str] | None = None) -> int:
     replay.add_argument("--restart-after", type=seq_of_case, metavar="CASE_ID:SEQ")
     replay.add_argument("--variant", help="제품 대신 재생할 등록된 구현")
 
+    pilot = commands.add_parser("pilot", help="가상 인물 세 명의 답을 구현별로 관측한다")
+    pilot.add_argument("--run", type=Path, required=True)
+
+    grade = commands.add_parser("grade", help="관측을 정답과 비교해 최초 실패 단계를 찾는다")
+    grade.add_argument("--input", type=Path, required=True)
+    grade.add_argument("--run", type=Path, required=True)
+
     database = commands.add_parser("db", help="시험 전용 PostgreSQL")
     actions = database.add_subparsers(dest="action", required=True)
     for name, text in (("up", "켜고 접속 정보를 저장한다"), ("down", "DB와 볼륨을 지운다")):
@@ -44,6 +51,16 @@ def main(argv: list[str] | None = None) -> int:
             from tools.memory_lab.replay import replay as run_replay
 
             return 0 if run_replay(args.input, args.run, args.restart_after, args.variant) else 1
+        elif args.command == "pilot":
+            from tools.memory_lab.pilot import pilot as run_pilot
+
+            return 0 if run_pilot(args.run) else 1
+        elif args.command == "grade":
+            from tools.memory_lab.grade import grade as run_grade
+
+            report = run_grade(args.input, args.run)
+            counts = ("planned", "pass", "fail", "not_run", "unjudged")
+            print(json.dumps({name: report[name] for name in counts}))
         elif args.action == "up":
             print(db.up(args.state))
         elif args.action == "down":

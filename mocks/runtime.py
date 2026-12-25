@@ -87,6 +87,7 @@ def calendar_change_spec(
 
     return ToolSpec(
         tool=update_calendar_event,
+        display_name="일정 변경",
         needs_approval=True,
         prepare=prepare,
         preview=preview,

@@ -11,8 +11,12 @@ from app.contracts import (
     Context,
     Event,
     Memory,
+    PreviewField,
+    ProgressPreview,
+    ResultPreview,
     Scope,
     Task,
+    TaskPreview,
     TaskResult,
     TaskStatus,
     ToolOutcome,
@@ -86,3 +90,23 @@ def test_unknown_tool_result_is_distinct_from_task_status():
     assert task.status == TaskStatus.VERIFICATION_PENDING
     with pytest.raises(ValidationError):
         TaskResult.model_validate(task.model_dump() | {"status": "succeeded"})
+
+
+def test_run_previews_are_read_only_and_do_not_accept_approval_inputs():
+    row = PreviewField(label="업무", value="일정 조회")
+    for preview in (
+        TaskPreview(title="예약 업무", source="scheduled", fields=[row]),
+        ProgressPreview(title="승인 대기", stage="waiting_approval"),
+        ResultPreview(title="답변 완료", status="completed"),
+    ):
+        cls = type(preview)
+        assert cls.model_validate_json(preview.model_dump_json()) == preview
+        with pytest.raises(ValidationError):
+            preview.title = "변경"
+        for invalid in ({"title": " "}, {"inputs": []}, {"action": {}}, {"fields": [row] * 33}):
+            with pytest.raises(ValidationError):
+                cls.model_validate(preview.model_dump() | invalid)
+    with pytest.raises(ValidationError):
+        ResultPreview(title="실행 중", status="running")
+    with pytest.raises(ValidationError):
+        ProgressPreview(title="종료", stage="completed")

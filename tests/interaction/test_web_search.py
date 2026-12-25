@@ -59,7 +59,7 @@ def test_public_search_through_agent(client, send, monkeypatch, browser):
     if browser:
         monkeypatch.setenv("HEARTS_BROWSER", "1")
     config = client.get("/config").json()
-    names = ["get_schedule", "web_search"] + (["browser_use"] if browser else [])
+    names = ["get_schedule", "web_search"] + (["browser_use"] if browser else []) + ["ask_user"]
     assert [item["name"] for item in config["tools"]] == names
     run_id = client.post("/runs", json={"message": query + " 추천해줘"}).json()["run_id"]
     path = f"/runs/{run_id}"
@@ -108,7 +108,7 @@ def test_public_search_through_agent(client, send, monkeypatch, browser):
     mock = client.post("/runs", json={"message": query + " 추천해줘", "mode": "mock"}).json()
     assert "event: search" not in client.get(f"/runs/{mock['run_id']}/events").text
     assert model.calls[0][0] == names
-    assert model.calls[3][0] == ["get_schedule"]
+    assert model.calls[3][0] == ["get_schedule", "ask_user"]
     assert "fixture-only" not in str((model.calls, config))
     result = model.calls[2][-1]
     assert isinstance(result, ToolMessage)
@@ -558,5 +558,5 @@ def test_browser_fallback_without_exa(client, send, monkeypatch):
     path = "/runs/" + run["run_id"]
     assert "event: search" not in client.get(path + "/events").text
     assert client.get(path).json()["search"] is None
-    assert model.calls[0][0] == ["get_schedule", "browser_use"]
+    assert model.calls[0][0] == ["get_schedule", "browser_use", "ask_user"]
     send.assert_not_called()

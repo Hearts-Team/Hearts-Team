@@ -1,0 +1,291 @@
+"""실제 Chromium에서 Playground의 카드와 링크를 검증한다. API와 이벤트는 모두 가상이다."""
+
+import os
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import pytest
+
+from app.contracts import ApprovalField, ApprovalInput, ApprovalPreview
+
+WEB = Path(__file__).resolve().parents[2] / "app" / "web"
+pytestmark = pytest.mark.skipif(not os.getenv("HEARTS_CHROMIUM_TESTS"), reason="needs Chromium")
+
+
+@pytest.fixture
+def playground():
+    from playwright.sync_api import sync_playwright
+
+    view = {"run_id": "r1", "status": "running"}
+    decisions = []
+    errors = []
+
+    def respond(route):
+        path = urlsplit(route.request.url).path
+        if path in {"/", "/style.css", "/playground.js", "/heart.svg", "/mascot.svg"}:
+            route.fulfill(path=WEB / (path[1:] or "index.html"))
+        elif path == "/config":
+            route.fulfill(json={"default_mode": "mock"})
+        elif path in {"/runs", "/runs/r1"}:
+            route.fulfill(json=view)
+        elif path == "/runs/r1/answer":
+            decisions.append(route.request.post_data_json)
+            view.update(
+                status="running",
+                clarification=None,
+                progress_preview={"stage": "resuming", "title": "재개 중"},
+            )
+            route.fulfill(json=view)
+        elif path == "/runs/r1/decision":
+            decision = route.request.post_data_json
+            decisions.append(decision)
+            approval = view["approval"]
+            approval["status"] = "approved" if decision["approve"] else "rejected"
+            approval["action"]["arguments"].update(decision.get("edits", {}))
+            view.update(
+                status="running", progress_preview={"stage": "resuming", "title": "재개 중"}
+            )
+            route.fulfill(json=view)
+        else:
+            route.abort()
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page(viewport={"width": 390, "height": 844})
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.route("**/*", respond)
+        # 테스트가 지정한 순서대로만 이벤트를 보낸다. 실제 서버나 외부 링크에 접속하지 않는다.
+        page.add_init_script("""
+            window.EventSource = class extends EventTarget {
+              constructor() { super(); window.stream = this; }
+              close() {}
+              send(name, value) {
+                const event = new MessageEvent(name, {data: JSON.stringify(value)});
+                if (name === 'message') this.onmessage(event);
+                else this.dispatchEvent(event);
+              }
+            }
+        """)
+        page.goto("https://playground.example.invalid/")
+        page.locator("#connection.ready").wait_for()
+        yield page, view, decisions
+        browser.close()
+    assert not errors
+
+
+def start(page, message):
+    page.locator("#question").fill(message)
+    page.locator("#send").click()
+    page.wait_for_function("() => !!window.stream")
+
+
+def emit(page, event, data):
+    page.evaluate("([name, value]) => stream.send(name, value)", [event, data])
+
+
+@pytest.mark.parametrize("choice", [True, False])
+def test_answer_card_restores_only_run_and_never_sends_approval(playground, choice):
+    from playwright.sync_api import expect
+
+    page, view, answers = playground
+    start(page, "일정 알려줘")
+    view.update(
+        mode="mock",
+        status="waiting_clarification",
+        progress_preview={"title": "답변 대기", "stage": "waiting_clarification"},
+        clarification={
+            "question_id": "q1",
+            "status": "pending",
+            "expires_at": "2030-04-08T12:00:00Z",
+            "preview": {
+                "title": "어느 요일인가요?",
+                "kind": "single_choice" if choice else "text",
+                "options": [
+                    {"id": "a", "label": "월요일"},
+                    {"id": "b", "label": "화요일", "description": "<b>추천</b>"},
+                ]
+                if choice
+                else [],
+                "submit_label": "답변",
+                "placeholder": "요일 입력" if not choice else None,
+            },
+        },
+    )
+    event = {"run_id": "r1", "question_id": "q1"}
+    emit(page, "clarification", event)
+    card = page.locator(".clarification-preview")
+    expect(card).to_contain_text("어느 요일인가요?")
+    page.reload()
+    expect(card).to_have_count(1)
+    expect(page.locator("#status")).to_have_text("답변 대기")
+    submit = card.get_by_role("button", name="답변")
+    expect(submit).to_be_disabled()
+    if choice:
+        expect(card).to_contain_text("<b>추천</b>")
+        expect(card.locator("b")).to_have_count(0)
+        card.get_by_label("화요일").check()
+    else:
+        text = card.get_by_placeholder("요일 입력")
+        text.fill("   ")
+        expect(submit).to_be_disabled()
+        text.fill(" 화요일 ")
+    with page.expect_response("**/runs/r1"):
+        emit(page, "clarification", event)
+    expect(card).to_have_count(1)
+    expect(submit).to_be_enabled()
+    assert page.evaluate("() => document.body.scrollWidth <= innerWidth")
+    assert "화요일" not in page.evaluate("() => JSON.stringify(localStorage)")
+    if not choice:
+        page.route(
+            "**/runs/r1/answer",
+            lambda route: route.fulfill(status=429, json={"detail": "실행 한도 초과"}),
+            times=1,
+        )
+        submit.click()
+        expect(card).to_contain_text("실행 한도 초과")
+        expect(text).to_have_value(" 화요일 ")
+        expect(submit).to_be_enabled()
+    submit.click()
+    expect(card).to_have_count(0)
+    expect(page.locator(".progress-preview")).to_contain_text("재개 중")
+    expected = {"option_id": "b"} if choice else {"text": "화요일"}
+    assert answers == [{"question_id": "q1", **expected}]
+
+
+def test_generic_approval_card(playground):
+    from playwright.sync_api import expect
+
+    page, view, decisions = playground
+    preview = ApprovalPreview(
+        title="회의실 변경",
+        fields=(ApprovalField(label="회의실", value="<b>B</b>", before="A"),),
+        inputs=(ApprovalInput(key="memo", label="목적", max_length=20, required=True),),
+        notice="예약 확정 전 내용을 확인하세요.",
+        approve_label="변경 승인",
+    )
+    start(page, "회의실 변경")
+    view.update(
+        status="waiting_approval",
+        progress_preview={"title": "승인 대기", "stage": "waiting_approval"},
+        approval={
+            "approval_id": "a1",
+            "status": "pending",
+            "expires_at": "2030-04-08T12:00:00Z",
+            "action": {"tool_name": "move_room", "arguments": {"memo": "초안", "id": "hidden-id"}},
+            "preview": preview.model_dump(mode="json"),
+        },
+    )
+    event = {"run_id": "r1", "approval_id": "a1"}
+    emit(page, "approval", event)
+    card = page.locator(".approval-preview")
+    expect(card).to_contain_text("변경 전 A")
+    expect(card).to_contain_text("변경 후 <b>B</b>")
+    expect(card).not_to_contain_text("hidden-id")
+    memo = card.get_by_label("목적")
+    expect(memo).to_have_value("초안")
+    memo.fill("   ")
+    approve = card.get_by_role("button", name="변경 승인")
+    approve.click()
+    assert not decisions
+    memo.fill("팀 회의")
+    with page.expect_response("**/runs/r1"):
+        emit(page, "approval", event)
+    expect(card).to_have_count(1)
+    expect(memo).to_have_value("팀 회의")
+    approve.click()
+    expect(card).to_contain_text("승인함")
+    expect(card).to_contain_text("팀 회의")
+    expect(page.locator(".progress-preview")).to_contain_text("재개 중")
+    assert decisions == [{"approval_id": "a1", "approve": True, "edits": {"memo": "팀 회의"}}]
+
+
+def test_old_phone_draft_can_be_rejected_without_edits(playground):
+    from playwright.sync_api import expect
+
+    page, view, decisions = playground
+    start(page, "전화 초안")
+    view["approval"] = {
+        "approval_id": "a2",
+        "status": "pending",
+        "expires_at": "2030-04-08T12:00:00Z",
+        "action": {
+            "tool_name": "make_phone_call",
+            "arguments": {"phone_number": "020000000", "objective": "테스트"},
+        },
+    }
+    emit(page, "approval", {"run_id": "r1", "approval_id": "a2"})
+    card = page.locator(".approval-preview")
+    expect(card).to_contain_text("요금")
+    card.get_by_label("목적").fill("수정한 초안")
+    card.get_by_role("button", name="취소").click()
+    expect(card).to_contain_text("거절함")
+    assert decisions == [{"approval_id": "a2", "approve": False}]
+
+
+def test_run_previews_and_cited_sources(playground):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    view.update(
+        task_preview={"title": "사용자 요청", "source": "user", "fields": []},
+        progress_preview={"title": "준비 중", "stage": "preparing"},
+    )
+    start(page, "공개 자료 조회")
+    progress = page.locator(".progress-preview")
+    expect(progress).to_contain_text("준비 중")
+    view["task_preview"]["fields"] = [{"label": "업무", "value": "웹 검색"}]
+    view["progress_preview"] = {
+        "title": "도구 실행",
+        "stage": "tool",
+        "fields": [{"label": "도구 1", "value": "웹 검색"}, {"label": "도구 2", "value": "조회"}],
+    }
+    emit(
+        page,
+        "message",
+        {"sequence": 1, "event_type": "tool_started", "call_index": 1, "tool_name": "web_search"},
+    )
+    expect(progress.locator(".preview-field")).to_have_count(2)
+    expect(page.locator(".task-preview")).to_contain_text("웹 검색")
+    search = {"status": "ready", "sources": [{"title": "후보", "url": "https://unused.invalid/"}]}
+    emit(page, "search", {"search": search})
+    expect(page.locator(".search-state")).to_contain_text("검색 결과")
+    source = {"title": "자료 <b>원문</b>", "url": "https://source.invalid/report"}
+    emit(
+        page,
+        "result",
+        {
+            "run_id": "r1",
+            "status": "completed",
+            "message": "조회 답변",
+            "task_preview": view["task_preview"],
+            "result_preview": {
+                "title": "답변 완료",
+                "status": "completed",
+                "fields": [
+                    {"label": "웹 검색", "value": "성공", "outcome": "succeeded", "call_index": 1},
+                    {
+                        "label": "조회",
+                        "value": "결과 미확인",
+                        "outcome": "unknown",
+                        "call_index": 2,
+                    },
+                ],
+                "notice": "도구별 처리 결과를 확인해 주세요.",
+            },
+            "search": search,
+            "preview_url": source["url"],
+            "sources": [source, source, {"title": "제외", "url": "javascript:alert(0)"}],
+        },
+    )
+    expect(progress).to_have_count(0)
+    expect(page.locator(".search-state")).to_have_count(0)
+    expect(page.locator(".answer")).to_have_text("조회 답변")
+    expect(page.locator(".result-preview")).to_contain_text("결과 미확인")
+    links = page.locator("#history a")
+    expect(links).to_have_count(1)
+    expect(links).to_have_attribute("href", source["url"])
+    expect(links).to_have_attribute("rel", "noopener noreferrer")
+    expect(links).to_contain_text(source["title"])
+    assert page.evaluate(
+        "document.querySelector('#messages').scrollWidth <= document.querySelector('#messages').clientWidth"
+    )

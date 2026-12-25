@@ -69,6 +69,12 @@ def test_calendar_approval(monkeypatch, change, case, outcome, updates):
         approved = run.approval.action
         preview = run.view().approval.preview
         assert preview.title == "일정 변경" and not preview.inputs
+        view = run.view()
+        assert view.task_preview.fields[0].value == "일정 변경"
+        assert view.progress_preview.stage == "waiting_approval" and view.result_preview is None
+        for card in (view.task_preview, view.progress_preview):
+            assert "가상 면접" not in card.model_dump_json()
+            assert "시험 계정" not in card.model_dump_json()
         assert [(row.label, row.before, row.value) for row in preview.fields] == [
             ("계정", None, "시험 계정"),
             ("일정", None, "가상 면접"),
@@ -94,6 +100,8 @@ def test_calendar_approval(monkeypatch, change, case, outcome, updates):
             run = (await runs.restore_runs(storage, None))[run.id]
             await until(lambda: run.waiting)
             assert run.approval.preview == preview
+            assert run.view().task_preview == view.task_preview
+            assert run.view().progress_preview == view.progress_preview
         elif case == "revoked":
             integration.can_write = False
         elif case == "response_lost":
@@ -108,6 +116,7 @@ def test_calendar_approval(monkeypatch, change, case, outcome, updates):
 
         decision = {"reject": ApprovalStatus.REJECTED, "expire": ApprovalStatus.EXPIRED}
         assert run.decide(decision.get(case, ApprovalStatus.APPROVED))
+        assert run.view().progress_preview.stage == "resuming"
         assert not run.decide(ApprovalStatus.APPROVED)
         if case == "restart_during_update":
             await until(lambda: calendar.update_calls == 1)
@@ -122,6 +131,12 @@ def test_calendar_approval(monkeypatch, change, case, outcome, updates):
         )
         result = tool_result(model)
         assert result["outcome"] == outcome
+        summary = run.view().result_preview
+        assert summary.status == "completed" and run.view().progress_preview is None
+        if case in decision:
+            assert not summary.fields and summary.notice
+        else:
+            assert [(f.label, f.outcome) for f in summary.fields] == [("일정 변경", outcome)]
         if case in decision:
             assert await store.lookup(approved) is None
         if case in {"response_lost", "restart_during_update"}:

@@ -13,7 +13,17 @@ from langgraph.store.base import BaseStore
 from langgraph.store.memory import InMemoryStore
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 
-from app.contracts import Action, Approval, ApprovalStatus, Scope, ToolOutcome, ToolResult
+from app.contracts import (
+    Action,
+    Approval,
+    ApprovalField,
+    ApprovalInput,
+    ApprovalPreview,
+    ApprovalStatus,
+    Scope,
+    ToolOutcome,
+    ToolResult,
+)
 from app.contracts.interfaces import Arguments, ToolSpec
 from app.integration.connectors.kat import (
     MAX_SECONDS,
@@ -420,6 +430,25 @@ def revise_call(arguments: Arguments, edits: dict[str, str]) -> Arguments:
     return check_call(arguments | edits)
 
 
+def preview_call(action: Action) -> ApprovalPreview:
+    return ApprovalPreview(
+        title="전화 초안",
+        fields=(ApprovalField(label="받는 번호", value=action.arguments["phone_number"]),),
+        inputs=(
+            ApprovalInput(key="objective", label="목적", max_length=1000, required=True),
+            ApprovalInput(key="conditions", label="조건", max_length=600),
+            ApprovalInput(key="restrictions", label="제한", max_length=600),
+        ),
+        notice=(
+            "전화 걸기를 누르면 위 내용이 KAT와 Gemini에 전달되고 실제 전화가 걸립니다. "
+            "요금이 발생할 수 있습니다. 최대 3분, 녹음하지 않습니다. "
+            "확정한 내용과 통화 결과는 선택한 대화 모델에 전달되어 다음 작업에 사용됩니다."
+        ),
+        approve_label="전화 걸기",
+        reject_label="취소",
+    )
+
+
 def phone_tool(service: PhoneService) -> ToolSpec:
     @tool
     async def make_phone_call(
@@ -438,8 +467,10 @@ def phone_tool(service: PhoneService) -> ToolSpec:
 
     return ToolSpec(
         tool=make_phone_call,
+        display_name="전화 발신",
         needs_approval=True,
         prepare=check_call,
+        preview=preview_call,
         revise=revise_call,
         recover=service.recover,
     )
