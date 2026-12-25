@@ -782,6 +782,14 @@ def test_key_usage_dialog(playground, viewer, team, path):
             remaining_usd=0.0004,
             status="warning",
         ),
+        # 응답에 실려 오더라도 관리자 화면에만 표시한다.
+        background_daily_budget=dict(
+            limit_usd=0.0012,
+            spent_usd=0.0004,
+            reserved_usd=0.0001,
+            remaining_usd=0.0007,
+            status="ok",
+        ),
     )
     if team:
         key_id = "12345678-test" if admin else "12345678"
@@ -836,15 +844,43 @@ def test_key_usage_dialog(playground, viewer, team, path):
         expect(budget).to_contain_text(("서버 전체" if admin else "내 API 키") + " · 오늘 예산")
         expect(budget).to_contain_text("한도 $0.0025 · 사용 $0.002 · 예약 $0.0001 · 잔액 $0.0004")
         expect(budget).to_contain_text("80% 이상")
+    background = panel.locator(".daily-budget").filter(has_text="백그라운드 · 오늘 예산")
     if admin:
+        expect(panel.locator(".usage-summary")).to_contain_text("개인 키 합산 예상 비용")
+        expect(panel.locator(".daily-budget").nth(1)).to_contain_text("백그라운드 · 오늘 예산")
+        expect(background).to_contain_text(
+            "한도 $0.0012 · 사용 $0.0004 · 예약 $0.0001 · 잔액 $0.0007"
+        )
+        expect(background).to_contain_text("서버 전체 예산에 포함")
+        expect(background).to_contain_text("최대 $0.0004")
         expect(panel.locator(".usage-item .daily-budget")).to_contain_text("오늘 한도 도달")
     else:
+        expect(background).to_have_count(0)
         expect(panel).not_to_contain_text("서버 전체")
     assert panel.evaluate("element => element.scrollWidth <= element.clientWidth")
     panel.get_by_role("button", name="최근 7일").click()
     expect(panel).to_contain_text("비용 미확인 1건")
     if admin or not team:
         expect(budget).to_contain_text("잔액 $0.0004")
+    if admin:
+        expect(background).to_contain_text("잔액 $0.0007")
     panel.get_by_role("button", name="오늘").click()
     expect(panel).to_contain_text("조회 실패")
-    expect(panel.locator(".usage-summary, .usage-item")).to_have_count(0)
+    expect(panel.locator(".usage-summary, .usage-item, .daily-budget")).to_have_count(0)
+
+    if admin:
+        report.pop("daily_budget")
+        report["background_daily_budget"].update(
+            spent_usd=0.0012, reserved_usd=0, remaining_usd=0, status="exhausted"
+        )
+        panel.get_by_role("button", name="최근 30일").click()
+        expect(background).to_contain_text("추가 백그라운드 모델 호출이 차단됩니다.")
+        expect(background).not_to_contain_text("서버 전체")
+        report["background_daily_budget"].update(limit_usd=0, spent_usd=0)
+        panel.get_by_role("button", name="최근 7일").click()
+        expect(background).to_contain_text("백그라운드 모델 호출이 꺼져 있습니다.")
+        expect(background).not_to_contain_text("오늘 한도 도달")
+        report.pop("background_daily_budget")
+        panel.get_by_role("button", name="최근 30일").click()
+        expect(panel).to_contain_text("1,400")
+        expect(background).to_have_count(0)

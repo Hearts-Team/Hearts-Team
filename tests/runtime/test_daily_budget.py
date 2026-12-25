@@ -95,6 +95,32 @@ def test_midnight_settlement_and_restored_warnings(key, monkeypatch):
     assert quotas.daily_budgets([None])[None].remaining_usd == 2
 
 
+def test_background_holds_and_limits_are_independent_of_key_usage(key, monkeypatch):
+    monkeypatch.setenv("HEARTS_LLM_BACKGROUND_USD", "1")
+    quotas = QuotaManager()
+
+    async def reserve(amount):
+        return await quotas.reserve(None, run_id=uuid4(), amount=amount, background=True)
+
+    # 기존 백그라운드 한도는 관리자 화면에서만 경고하고 실행에는 노출하지 않는다.
+    first = asyncio.run(reserve(NANO))
+    assert first.settle(800_000_000) == []
+    pending = asyncio.run(reserve(200_000_000))
+    asyncio.run(quotas.settle(pending, None))
+    row = quotas.daily_budgets(["background"])["background"]
+    assert (row.spent_usd, row.reserved_usd, row.remaining_usd) == (0.8, 0.2, 0)
+    assert row.status == "warning"
+    with pytest.raises(BudgetExceeded, match="^background$") as denied:
+        asyncio.run(reserve(1))
+    assert denied.value.alert is None
+    assert quotas.daily_budgets([None])[None].remaining_usd == 1
+
+    assert pending.settle(200_000_000) == []
+    assert quotas.daily_budgets(["background"])["background"].status == "exhausted"
+    personal = asyncio.run(quotas.reserve(QuotaSubject.key(key), run_id=uuid4(), amount=1))
+    assert personal.settle(1) == []
+
+
 def test_rejected_unknown_and_unkeyed_sends(key, monkeypatch):
     monkeypatch.delenv("HEARTS_LLM_DAILY_USD")
     monkeypatch.setenv("HEARTS_LLM_KEY_DAILY_USD", "0.01")

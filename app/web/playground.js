@@ -1159,7 +1159,7 @@ function openUsage(title, path) {
     }
   }
 
-  function dailyBudget(parent, budget, label) {
+  function dailyBudget(parent, budget, label, {background = false, server} = {}) {
     if (!budget) return;
     const box = append(parent, "div", "", "daily-budget");
     append(box, "b", label + " · 오늘 예산 (한국 시간)");
@@ -1167,9 +1167,23 @@ function openUsage(title, path) {
     if (budget.reserved_usd) amounts.push("예약 " + usd(budget.reserved_usd));
     amounts.push("잔액 " + usd(budget.remaining_usd));
     append(box, "small", amounts.join(" · "));
-    if (budget.reserved_usd) append(box, "small", "예약액에는 진행 중이거나 비용이 미확인된 호출이 포함됩니다.");
-    if (budget.status === "warning") append(box, "small", "오늘 예산을 80% 이상 사용했습니다.", "usage-warning");
-    if (budget.status === "exhausted") append(box, "small", "오늘 한도 도달 · 추가 모델 호출이 차단됩니다.", "usage-warning");
+    if (background && server) {
+      append(box, "small", "백그라운드 비용은 서버 전체 예산에 포함됩니다.");
+      if (server.remaining_usd < budget.remaining_usd) {
+        append(box, "small", "서버 잔액을 고려하면 지금 사용 가능한 금액은 최대 " + usd(server.remaining_usd) + "입니다.", "usage-warning");
+      }
+    }
+    if (budget.reserved_usd && !server?.reserved_usd) {
+      append(box, "small", "예약액에는 진행 중이거나 비용이 미확인된 호출이 포함됩니다.");
+    }
+    if (background && budget.limit_usd === 0) {
+      append(box, "small", "한도가 0으로 설정되어 백그라운드 모델 호출이 꺼져 있습니다.", "usage-warning");
+    } else if (budget.status === "warning") {
+      append(box, "small", "오늘 예산을 80% 이상 사용했습니다.", "usage-warning");
+    } else if (budget.status === "exhausted") {
+      const calls = background ? "추가 백그라운드 모델 호출" : "추가 모델 호출";
+      append(box, "small", "오늘 한도 도달 · " + calls + "이 차단됩니다.", "usage-warning");
+    }
   }
 
   function line(parent, label, row, budget) {
@@ -1191,14 +1205,20 @@ function openUsage(title, path) {
       if (!result.isConnected) return;
       result.replaceChildren();
       dailyBudget(result, data.daily_budget, data.keys ? "서버 전체" : "내 API 키");
+      if (config.developer_keys && data.keys) {
+        dailyBudget(result, data.background_daily_budget, "백그라운드", {
+          background: true, server: data.daily_budget,
+        });
+      }
       const dates = data.start_date === data.end_date ? data.start_date : data.start_date + " – " + data.end_date;
       append(result, "small", dates + " · 한국 시간");
       if (!data.persistent) append(result, "small", "서버를 시작한 이후의 사용량만 표시합니다.", "usage-warning");
       const total = data.total;
       const card = append(result, "div", "", "usage-summary");
       const values = append(card, "div", "");
+      const costLabel = data.keys ? "개인 키 합산 예상 비용" : "예상 비용";
       for (const [label, value] of [
-        ["예상 비용", usd(total.estimated_cost_usd)], ["확인된 토큰", number(total.total_tokens)],
+        [costLabel, usd(total.estimated_cost_usd)], ["확인된 토큰", number(total.total_tokens)],
       ]) {
         const metric = append(values, "div", "");
         append(metric, "small", label);
