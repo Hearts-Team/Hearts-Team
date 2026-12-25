@@ -1,12 +1,15 @@
-"""키별 일 한도와 서버 한도를 실제 인증·실행·사용량 조회 경로에서 확인한다."""
+"""개인 키·서버·백그라운드 일 한도를 인증·실행·사용량 조회 경로에서 확인한다."""
 
+import asyncio
 import json
 import time
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 
+from app.core.budget import NANO
 from app.core.key_usage import usage_id
+from app.core.quota import QuotaManager
 from app.main import create_app
 
 from .test_developer_keys import HOST, MANAGE, issue, web
@@ -38,6 +41,7 @@ def test_web_api_share_key_limit_and_all_keys_share_server_limit(
     monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(tmp_path / "budget.sqlite"))
     monkeypatch.setenv("HEARTS_LLM_KEY_DAILY_USD", "0.40")
     monkeypatch.setenv("HEARTS_LLM_DAILY_USD", "0.50")
+    monkeypatch.setenv("HEARTS_LLM_BACKGROUND_USD", "0.10")
     sent, replies = api
     replies.extend(_reply(cents) for cents in (20, 5, 15, 10))
     origin = {"Origin": f"https://{HOST}"}
@@ -84,12 +88,14 @@ def test_web_api_share_key_limit_and_all_keys_share_server_limit(
             "status": "ok",
         }
         assert "server" not in mine.text and "keys" not in mine.json()
+        assert "background_daily_budget" not in mine.json()
         for key in (first, second):
             assert key["id"] not in mine.text and key["api_key"] not in mine.text
             assert str(usage_id(UUID(key["id"]))) not in mine.text
 
         team = c.get(MANAGE + "?usage_days=1", headers=web()).json()
         assert team["daily_budget"]["status"] == "exhausted"
+        assert team["background_daily_budget"]["remaining_usd"] == 0.10
         assert team["daily_budget"]["spent_usd"] == team["total"]["estimated_cost_usd"] == 0.5
         assert team["total"]["requests"] == 4
         by_key = {row["id"]: row["daily_budget"] for row in team["keys"]}
@@ -99,8 +105,50 @@ def test_web_api_share_key_limit_and_all_keys_share_server_limit(
         assert c.post("/login", headers=origin | a).status_code == 204
         reader = c.get("/runs/usage/team?days=1").json()
         assert reader["total"] == team["total"] and "daily_budget" not in reader
+        assert "background_daily_budget" not in reader
         assert all("daily_budget" not in row for row in reader["keys"])
-        assert c.get("/runs/usage").json()["daily_budget"] == by_key[first["id"]]
+        personal = c.get("/runs/usage").json()
+        assert personal["daily_budget"] == by_key[first["id"]]
+        assert "background_daily_budget" not in personal
+
+
+def test_admin_background_budget_tracks_holds_and_settlement(proxy, engine, tmp_path, monkeypatch):
+    monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(tmp_path / "budget.sqlite"))
+    monkeypatch.setenv("HEARTS_LLM_DAILY_USD", "15")
+    monkeypatch.setenv("HEARTS_LLM_BACKGROUND_USD", "3")
+    quotas = QuotaManager()
+    hold = asyncio.run(quotas.reserve(None, run_id=uuid4(), amount=NANO, background=True))
+    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as c:
+        pending = c.get(MANAGE + "?usage_days=30", headers=web()).json()
+        assert pending["background_daily_budget"] == {
+            "limit_usd": 3,
+            "spent_usd": 0,
+            "reserved_usd": 1,
+            "remaining_usd": 2,
+            "status": "ok",
+        }
+        assert pending["daily_budget"]["remaining_usd"] == 14
+        asyncio.run(quotas.settle(hold, NANO // 4))
+        settled = c.get(MANAGE + "?usage_days=1", headers=web()).json()
+        background = settled["background_daily_budget"]
+        assert background["spent_usd"] == settled["daily_budget"]["spent_usd"] == 0.25
+        assert background["reserved_usd"] == 0
+        assert background["remaining_usd"] == 2.75
+        assert settled["daily_budget"]["remaining_usd"] == 14.75
+        assert settled["total"]["requests"] == 0  # 키별 합계에는 포함하지 않는다.
+
+
+def test_background_budget_unset_vs_disabled(proxy, engine, tmp_path, monkeypatch):
+    monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(tmp_path / "budget.sqlite"))
+    monkeypatch.delenv("HEARTS_LLM_DAILY_USD", raising=False)
+    monkeypatch.delenv("HEARTS_LLM_BACKGROUND_USD", raising=False)
+    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as c:
+        url = MANAGE + "?usage_days=1"
+        unset = c.get(url, headers=web())
+        assert unset.status_code == 200 and "background_daily_budget" not in unset.json()
+        monkeypatch.setenv("HEARTS_LLM_DAILY_USD", "15")
+        disabled = c.get(url, headers=web()).json()["background_daily_budget"]
+        assert disabled["limit_usd"] == disabled["remaining_usd"] == 0
 
 
 def test_answer_with_another_key_cannot_bypass_original_limit(

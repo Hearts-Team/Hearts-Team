@@ -83,13 +83,15 @@ def _balance(db: sqlite3.Connection, bucket: str) -> tuple[int, int]:
 class DailyLimit:
     """원장에는 가명만 전달한다. 기존 서버·키 버킷 이름은 변경하지 않는다."""
 
-    scope: Literal["server", "key", "user"]
+    scope: Literal["server", "background", "key", "user"]
     limit: int
     pseudonym: UUID | None = field(default=None, repr=False)
 
     def bucket(self, day: date) -> str:
         if self.scope == "server":
             return f"daily:{day}"
+        if self.scope == "background":
+            return f"background:{day}"
         if self.pseudonym is None:
             raise BudgetExceeded("policy_unavailable")
         return f"{self.scope}_daily:{day}:{self.pseudonym.hex}"
@@ -135,7 +137,6 @@ class Reservation:
         *,
         run_limit: int | None,
         background: bool,
-        background_limit: int | None,
         daily: list[DailyLimit],
     ) -> "Reservation":
         if type(amount) is not int or amount <= 0:
@@ -150,14 +151,16 @@ class Reservation:
             daily_limits = {cap.bucket(day): cap for cap in daily}
             checks.update({bucket: cap.limit for bucket, cap in daily_limits.items()})
             if background:
-                checks[f"background:{day}"] = background_limit
+                # 실행 한도만 켠 경우에도 기존 백그라운드 누적액을 유지한다.
+                checks.setdefault(f"background:{day}", None)
             for bucket, limit in checks.items():
                 total, held = _balance(db, bucket)
                 if limit is not None and total + amount > limit:
                     alert = None
-                    if bucket in daily_limits:
+                    cap = daily_limits.get(bucket)
+                    if cap is not None and cap.scope != "background":
                         alert = BudgetAlert(
-                            scope=daily_limits[bucket].scope,
+                            scope=cap.scope,
                             status="exhausted" if total - held >= limit else "insufficient",
                         )
                     raise BudgetExceeded(bucket.split(":")[0], alert)
@@ -178,6 +181,9 @@ class Reservation:
         alerts = []
         with _transaction(self.path) as db:
             for bucket, cap in self.daily_limits.items():
+                # 백그라운드 예산은 관리자 화면에서만 보여 주고 업무 응답에 넣지 않는다.
+                if cap.scope == "background":
+                    continue
                 limit = cap.limit
                 total, held = _balance(db, bucket)
                 # 동시 요청의 미정산 예약은 경고 기준에서 제외한다. 같은 경계는 한 번만 알린다.
@@ -185,9 +191,10 @@ class Reservation:
                 status = _status(before + actual, limit)
                 if status != _status(before, limit):
                     alerts.append(BudgetAlert(scope=cap.scope, status=status))
-                db.execute(
-                    "UPDATE daily_holds SET amount=amount-? WHERE bucket=?", (self.amount, bucket)
-                )
+            db.executemany(
+                "UPDATE daily_holds SET amount=amount-? WHERE bucket=?",
+                [(self.amount, key) for key in self.daily_limits],
+            )
             db.executemany(
                 "UPDATE spend SET amount=amount+? WHERE bucket=?",
                 [(actual - self.amount, key) for key in self.buckets],

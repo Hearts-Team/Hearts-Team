@@ -112,6 +112,10 @@ class QuotaSubject:
         return cls("user", user_id)
 
 
+# None은 기존 서버 합계다. 백그라운드는 개인 식별자가 없는 서버 예산의 일부다.
+BudgetTarget = QuotaSubject | None | Literal["background"]
+
+
 class PlanProvider(Protocol):
     def daily_limit_nano(self, user_id: UUID) -> int:
         """현재 요금제의 일 한도를 정수 나노달러로 반환한다. 조회 실패 시 예외를 낸다."""
@@ -130,11 +134,12 @@ class QuotaManager:
         except ValueError:
             raise BudgetExceeded("policy_unavailable") from None
 
-    def _daily_limit(
-        self, settings: QuotaSettings, subject: QuotaSubject | None
-    ) -> DailyLimit | None:
+    def _daily_limit(self, settings: QuotaSettings, subject: BudgetTarget) -> DailyLimit | None:
         if subject is None:
             return DailyLimit("server", settings.daily) if settings.daily is not None else None
+        if subject == "background":
+            limit = settings.background
+            return DailyLimit("background", limit) if limit is not None else None
         if subject.kind == "key":
             limit = settings.for_key(subject.id)
             return DailyLimit("key", limit, subject.id) if limit is not None else None
@@ -150,12 +155,12 @@ class QuotaManager:
             raise BudgetExceeded("policy_unavailable")
         return DailyLimit("user", limit, uuid5(subject.id, "hearts.quota.user.v1"))
 
-    def daily_budgets(
-        self, subjects: Iterable[QuotaSubject | None]
-    ) -> dict[QuotaSubject | None, DailyBudget]:
-        """동기 조회. 호출자가 인증한 대상만 전달하며 서버 합계(None)는 관리자 전용이다."""
+    def daily_budgets(self, subjects: Iterable[BudgetTarget]) -> dict[BudgetTarget, DailyBudget]:
+        """동기 조회. 서버 합계(None)와 백그라운드는 관리자만 함께 조회한다."""
         unique = dict.fromkeys(subjects)
-        settings = self._settings(for_user=any(s and s.kind == "user" for s in unique))
+        settings = self._settings(
+            for_user=any(isinstance(s, QuotaSubject) and s.kind == "user" for s in unique)
+        )
         if settings is None:
             return {}
         caps = {s: cap for s in unique if (cap := self._daily_limit(settings, s)) is not None}
@@ -185,11 +190,9 @@ class QuotaManager:
                 daily.append(server)
             if subject is not None and (personal := self._daily_limit(settings, subject)):
                 daily.append(personal)
-            if (
-                not daily
-                and settings.run is None
-                and not (background and settings.background is not None)
-            ):
+            if background and (cap := self._daily_limit(settings, "background")):
+                daily.append(cap)
+            if not daily and settings.run is None:
                 return None
             return Reservation.reserve(
                 settings.path,
@@ -197,7 +200,6 @@ class QuotaManager:
                 amount() if callable(amount) else amount,
                 run_limit=settings.run,
                 background=background,
-                background_limit=settings.background,
                 daily=daily,
             )
 

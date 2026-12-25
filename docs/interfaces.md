@@ -444,6 +444,7 @@ LangChain이 반환하는 `input_tokens`에는 캐시 토큰이 포함됩니다.
 
 [일일 한도](development.md#비용-상한)를 설정한 범위에만 `daily_budget`이 표시됩니다. 조회 기간과 관계없이 한국 시간 오늘 기준입니다. 개인 조회는 인증한 키만, 관리자 조회는 최상위에 서버 전체와 `keys[].daily_budget`에 해당 키의 예산을 반환합니다. 팀 사용량 조회 전용 웹 세션의 팀 응답에는 예산이 없습니다. 서버 예산은 키 없는 실행까지 포함해 키별 사용량 합계와 다를 수 있습니다.
 
+- [관리자 팀 조회](developer-api.md#basic-관리자)의 `background_daily_budget`은 같은 시점에 읽은 백그라운드 예산입니다. 서버 한도만 설정하면 백그라운드 한도는 0이고, 두 한도를 모두 설정하지 않으면 이 필드를 생략합니다. 백그라운드 잔액은 자체 한도를 기준으로 계산하며 서버 잔액이 더 적으면 그만큼만 사용할 수 있습니다. 별도 백그라운드 경고는 실행 응답이나 SSE에 추가하지 않습니다.
 - `limit_usd`는 한도, `spent_usd`는 정산한 예상 비용, `reserved_usd`는 진행 중이거나 정산할 수 없는 예약액입니다. `remaining_usd`는 한도에서 정산액과 예약액을 뺀 금액이며 최소 0입니다.
 - `status`는 정산액 기준 80% 미만이면 `ok`, 80% 이상이면 `warning`, 100% 이상이거나 한도가 0이면 `exhausted`입니다. 저장소를 읽지 못하면 조회는 503을 반환합니다.
 - 실행 조회와 SSE의 최종 `summary.budget_alerts[]`는 해당 실행에서 발생한 안내가 있을 때만 포함됩니다. `scope`는 현재 `key` 또는 `server`이며, [계정별 한도](development.md#quota-manager와-계정별-한도)를 연결한 실행은 `user`로 개인 한도를 표시합니다. `status`는 `warning`, `exhausted`, 또는 다음 호출의 예약액이 잔액보다 큰 `insufficient`입니다. 금액과 키·계정 ID는 보내지 않습니다. 예산에 도달한 응답은 유지합니다. 상위 모델의 다음 호출을 차단하면 `summary.failure_code`는 `BUDGET_EXCEEDED`입니다.

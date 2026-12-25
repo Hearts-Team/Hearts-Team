@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .budget import BudgetExceeded, DailyBudget
 from .key_usage import RETENTION_DAYS, Counts, UsageReport, UsageTotals, usage_id
-from .quota import QuotaSubject
+from .quota import BudgetTarget, QuotaSubject
 
 LIFETIME = timedelta(days=30)
 MAX_ACTIVE_KEYS = 5
@@ -76,6 +76,9 @@ class KeySummary(BaseModel):
 
 class TeamUsage(UsageReport):
     keys: list[KeySummary]
+    background_daily_budget: DailyBudget | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
 
 def generate_key() -> str:
@@ -118,9 +121,7 @@ def _report(
         raise HTTPException(503, "사용량 저장소에 연결할 수 없습니다.") from None
 
 
-def _budgets(
-    request: Request, subjects: list[QuotaSubject | None]
-) -> dict[QuotaSubject | None, DailyBudget]:
+def _budgets(request: Request, subjects: list[BudgetTarget]) -> dict[BudgetTarget, DailyBudget]:
     try:
         return request.state.storage.quotas.daily_budgets(subjects)
     except BudgetExceeded:
@@ -152,7 +153,7 @@ def _team_usage(request: Request, engine: sa.Engine, days: int) -> TeamUsage:
     # 팀 사용량 읽기 권한은 서버·타인 예산에 대한 조회 권한을 포함하지 않는다.
     budgets = {}
     if request.state.can_manage_keys:
-        budgets = _budgets(request, [None, *subjects.values()])
+        budgets = _budgets(request, [None, "background", *subjects.values()])
         report.daily_budget = budgets.get(None)
     summaries = [
         KeySummary(
@@ -165,6 +166,7 @@ def _team_usage(request: Request, engine: sa.Engine, days: int) -> TeamUsage:
     ]
     return TeamUsage(
         **report.model_dump(),
+        background_daily_budget=budgets.get("background"),
         keys=sorted(summaries, key=lambda row: row.usage.known_cost_usd, reverse=True),
     )
 
