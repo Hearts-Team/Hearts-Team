@@ -385,6 +385,52 @@ def test_answer_without_model_breakdown(playground, mode, calls, label, tokens, 
     expect(page.locator(".answer-usage span")).to_have_text(
         [label, tokens, "0 ms", f"예상 비용 {cost}"]
     )
+    expect(page.locator(".budget-alert")).to_have_count(0)
+
+
+@pytest.mark.parametrize(("scope", "label"), [("key", "이 API 키"), ("user", "내 계정")])
+def test_budget_alerts_stay_with_answers_even_when_blocked_before_send(playground, scope, label):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    page.locator("#mode").select_option("openai")
+    start(page, "첫 질문")
+    emit(
+        page,
+        "result",
+        {
+            "status": "completed",
+            "message": "첫 답변",
+            "summary": {
+                "model_calls": 1,
+                "budget_alerts": [{"scope": scope, "status": "warning"}],
+            },
+        },
+    )
+    start(page, "두 번째 질문")
+    emit(
+        page,
+        "result",
+        {
+            "status": "failed",
+            "message": "추가 호출을 중단했습니다.",
+            "summary": {
+                "model_calls": 0,
+                "failure_code": "BUDGET_EXCEEDED",
+                "budget_alerts": [
+                    {"scope": "server", "status": "exhausted"},
+                    {"scope": scope, "status": "insufficient"},
+                ],
+            },
+        },
+    )
+    answers = page.locator(".answer")
+    expect(answers.first.locator(".budget-alert")).to_contain_text(f"{label} · 오늘 예산을 80%")
+    expect(answers.last.locator(".budget-alert")).to_contain_text(
+        ["서버 전체 · 오늘 예산 한도에 도달", f"{label} · 오늘 남은 예산"]
+    )
+    expect(answers.last.locator(".answer-cost")).to_have_text("예상 비용 $0.00")
+    assert answers.evaluate_all("rows => rows.every(el => el.scrollWidth <= el.clientWidth)")
 
 
 @pytest.mark.parametrize("choice", [True, False])
@@ -729,11 +775,23 @@ def test_key_usage_dialog(playground, viewer, team, path):
         persistent=True,
         total=total,
         models=[dict(model_id="gpt-6.1-terra", **total)],
+        daily_budget=dict(
+            limit_usd=0.0025,
+            spent_usd=0.002,
+            reserved_usd=0.0001,
+            remaining_usd=0.0004,
+            status="warning",
+        ),
     )
     if team:
         key_id = "12345678-test" if admin else "12345678"
         report["keys"] = [dict(developer="개발자", id=key_id, usage=total)]
+        if not admin:
+            report.pop("daily_budget")
     if admin:
+        report["keys"][0]["daily_budget"] = dict(
+            limit_usd=0, spent_usd=0, reserved_usd=0, remaining_usd=0, status="exhausted"
+        )
         page.route("**/admin/", lambda route: route.fulfill(path=WEB / "index.html"))
     page.route("**" + base + "/config", lambda route: route.fulfill(json=config))
     page.route(origin + path + "30", lambda route: route.fulfill(json=report))
@@ -771,9 +829,22 @@ def test_key_usage_dialog(playground, viewer, team, path):
     expect(panel).to_contain_text("gpt-6.1-terra")
     expect(panel).to_contain_text("캐시 절감 $0.000475")
     expect(panel.get_by_text("개발자 · 12345678", exact=True)).to_have_count(int(team))
+    budget = panel.locator(".daily-budget").first
+    if team and not admin:
+        expect(budget).to_have_count(0)
+    else:
+        expect(budget).to_contain_text(("서버 전체" if admin else "내 API 키") + " · 오늘 예산")
+        expect(budget).to_contain_text("한도 $0.0025 · 사용 $0.002 · 예약 $0.0001 · 잔액 $0.0004")
+        expect(budget).to_contain_text("80% 이상")
+    if admin:
+        expect(panel.locator(".usage-item .daily-budget")).to_contain_text("오늘 한도 도달")
+    else:
+        expect(panel).not_to_contain_text("서버 전체")
     assert panel.evaluate("element => element.scrollWidth <= element.clientWidth")
     panel.get_by_role("button", name="최근 7일").click()
     expect(panel).to_contain_text("비용 미확인 1건")
+    if admin or not team:
+        expect(budget).to_contain_text("잔액 $0.0004")
     panel.get_by_role("button", name="오늘").click()
     expect(panel).to_contain_text("조회 실패")
     expect(panel.locator(".usage-summary, .usage-item")).to_have_count(0)

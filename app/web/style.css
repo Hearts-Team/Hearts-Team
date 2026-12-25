@@ -66,6 +66,7 @@ p,small { color:var(--muted); word-break:keep-all }
 .answer-cost,.answer-cache { font-variant-numeric:tabular-nums }
 .answer-cache.saved { color:#067452; font-weight:600 }
 .answer-cache.extra { color:#9b5107; font-weight:600 }
+.budget-alert { margin-top:8px; padding:9px 12px; border-radius:9px; background:#fff5e6; color:#884109; font-size:13px; line-height:1.55 }
 .answer-model { padding:3px 8px; border-radius:7px; background:#eef1f7; color:#394866; font-weight:600 }
 .failed,#hint.error { color:#c43247 }
 footer { padding:14px 0 22px; text-align:center }
@@ -196,6 +197,7 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#eef1f6; border-r
 .usage-period button[aria-pressed=true] { color:var(--ink); background:white; font-weight:650; box-shadow:0 1px 4px #16254220 }
 .usage-report small { display:block; color:#606878; margin-top:3px; font-size:13px }
 .usage-report .usage-warning { color:#a94a16 }
+.usage-report .daily-budget { display:block; margin:10px 0 14px; padding:10px 12px; border-left:3px solid #97a6c4; background:#f4f7fc; font-size:14px }
 .usage-summary { background:var(--panel); border-radius:14px; margin:12px 0 20px; padding:16px }
 .usage-summary > div,.usage-item > div { display:flex; flex-wrap:wrap; gap:4px 16px; justify-content:space-between }
 .usage-summary > div { margin-bottom:10px }

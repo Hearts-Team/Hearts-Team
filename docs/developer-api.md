@@ -65,9 +65,13 @@ from examples.hearts_api import hearts_client
 with hearts_client() as client:
     usage = client.get("/api/runs/usage", params={"days": 7}).raise_for_status().json()
     print(usage["total"]["total_tokens"], usage["total"]["estimated_cost_usd"])
+    if budget := usage.get("daily_budget"):
+        print(budget["status"], budget["remaining_usd"])
     for model in usage["models"]:
         print(model["model_id"], model["input_tokens"], model["output_tokens"])
 ```
+
+일일 한도가 있으면 선택한 기간과 별도로 오늘의 예산을 확인할 수 있다. Playground는 해당 답변 아래에 [예산 경고와 차단 사유](interfaces.md#일일-예산-안내)를 표시한다.
 
 ### 팀 사용량 읽기
 
@@ -77,7 +81,7 @@ with hearts_client() as client:
 
 웹 세션의 `GET /runs/usage/team?days=7`은 팀 집계와 함께 각 키의 표시 이름, 발급 ID 앞 8자, 사용량을 반환한다.
 `days`는 개인 조회와 같은 1~30일이고 기본값은 30일이다. 같은 키로 직접 호출하는 `/api`와 Swagger에는
-팀 조회 경로가 없다. 개인 조회 결과도 그대로 본인 키에 한정된다.
+팀 조회 경로가 없다. 개인 조회에서 본인 키의 예산을 확인할 수 있다. 팀 조회 전용 화면에는 서버와 각 키의 예산을 표시하지 않는다.
 
 ### Basic 관리자
 

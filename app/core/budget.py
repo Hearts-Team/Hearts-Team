@@ -1,16 +1,18 @@
-"""서버가 정한 비용 한도. 대화나 도구 인자는 저장하지 않는다."""
+"""비용 원장. 한 호출에 적용되는 모든 한도를 한 트랜잭션에서 예약한다."""
 
-import asyncio
 import json
-import os
-import re
 import sqlite3
+from collections.abc import Iterable
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 from uuid import UUID
+
+from pydantic import BaseModel
+
+from app.contracts.agent_event import BudgetAlert
 
 from .pricing import Price
 
@@ -18,42 +20,20 @@ KST = timezone(timedelta(hours=9))
 NANO = 1_000_000_000
 
 
+class DailyBudget(BaseModel):
+    limit_usd: float
+    spent_usd: float
+    reserved_usd: float
+    remaining_usd: float
+    status: Literal["ok", "warning", "exhausted"]
+
+
 class BudgetExceeded(RuntimeError):
     """모델에 보내기 전 보류. 외부 오류 본문이나 입력을 포함하지 않는다."""
 
-
-def _limit(name: str) -> int | None:
-    value = os.getenv(name, "").strip()
-    if not value:
-        return None
-    if not re.fullmatch(r"[0-9]{1,8}(\.[0-9]{1,9})?", value):
-        raise ValueError(f"{name}에는 0 이상 USD 금액을 소수점 9자리까지 지정하세요.")
-    return int(Decimal(value) * NANO)
-
-
-@dataclass(frozen=True)
-class Limits:
-    path: Path
-    run: int | None
-    daily: int | None
-    background: int | None
-
-    @classmethod
-    def load(cls) -> "Limits | None":
-        run = _limit("HEARTS_LLM_RUN_USD")
-        daily = _limit("HEARTS_LLM_DAILY_USD")
-        background = _limit("HEARTS_LLM_BACKGROUND_USD")
-        if run is None and daily is None and background is None:
-            return None
-        if daily is not None:
-            # 대화용 잔액을 보장한다. 일 한도만 설정했다면 별도 배정 전까지 메일을 보류한다.
-            background = background or 0
-            if background and background >= daily:
-                raise ValueError("백그라운드 한도는 일 한도보다 작아야 합니다.")
-        path = Path(os.getenv("HEARTS_LLM_BUDGET_PATH", ""))
-        if not path.is_absolute():
-            raise ValueError("HEARTS_LLM_BUDGET_PATH에 영속 저장소의 절대 경로를 지정하세요.")
-        return cls(path, run, daily, background)
+    def __init__(self, code: str, alert: BudgetAlert | None = None):
+        super().__init__(code)
+        self.alert = alert
 
 
 def estimate(messages, options: dict, max_tokens: int, rates: Price) -> int:
@@ -74,15 +54,68 @@ def _transaction(path: Path):
     try:
         path.touch(mode=0o600, exist_ok=True)
         with closing(sqlite3.connect(path, timeout=2)) as db, db:
+            db.execute("PRAGMA foreign_keys=ON")
             db.execute("BEGIN IMMEDIATE")
             db.execute(
                 "CREATE TABLE IF NOT EXISTS spend (bucket TEXT PRIMARY KEY, "
                 "amount INTEGER NOT NULL CHECK(amount >= 0), touched INTEGER NOT NULL)"
             )
             db.execute("CREATE INDEX IF NOT EXISTS spend_age ON spend(touched)")
+            # 기존 spend는 예약 포함 합계다. 구버전 장부의 금액은 그대로 보존한다.
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS daily_holds (bucket TEXT PRIMARY KEY "
+                "REFERENCES spend(bucket) ON DELETE CASCADE, amount INTEGER NOT NULL CHECK(amount >= 0))"
+            )
             yield db
-    except (OSError, sqlite3.Error) as exc:
+    except (OSError, sqlite3.Error, OverflowError) as exc:
         raise BudgetExceeded("ledger_unavailable") from exc
+
+
+def _balance(db: sqlite3.Connection, bucket: str) -> tuple[int, int]:
+    return db.execute(
+        "SELECT spend.amount, coalesce(daily_holds.amount, 0) FROM spend "
+        "LEFT JOIN daily_holds USING(bucket) WHERE bucket=?",
+        (bucket,),
+    ).fetchone() or (0, 0)
+
+
+@dataclass(frozen=True)
+class DailyLimit:
+    """원장에는 가명만 전달한다. 기존 서버·키 버킷 이름은 변경하지 않는다."""
+
+    scope: Literal["server", "key", "user"]
+    limit: int
+    pseudonym: UUID | None = field(default=None, repr=False)
+
+    def bucket(self, day: date) -> str:
+        if self.scope == "server":
+            return f"daily:{day}"
+        if self.pseudonym is None:
+            raise BudgetExceeded("policy_unavailable")
+        return f"{self.scope}_daily:{day}:{self.pseudonym.hex}"
+
+
+def _status(spent: int, limit: int) -> Literal["ok", "warning", "exhausted"]:
+    if spent >= limit:
+        return "exhausted"
+    return "warning" if spent * 5 >= limit * 4 else "ok"
+
+
+def read_daily_budgets(path: Path, caps: Iterable[DailyLimit]) -> dict[DailyLimit, DailyBudget]:
+    result = {}
+    with _transaction(path) as db:
+        day = _now().date()
+        for cap in caps:
+            limit = cap.limit
+            amount, held = _balance(db, cap.bucket(day))
+            result[cap] = DailyBudget(
+                limit_usd=limit / NANO,
+                spent_usd=(amount - held) / NANO,
+                reserved_usd=held / NANO,
+                remaining_usd=max(0, limit - amount) / NANO,
+                status=_status(amount - held, limit),
+            )
+    return result
 
 
 @dataclass(frozen=True)
@@ -90,50 +123,73 @@ class Reservation:
     path: Path
     buckets: tuple[str, ...]
     amount: int
+    day: date
+    daily_limits: dict[str, DailyLimit]
 
     @classmethod
-    def reserve(cls, limits: Limits, run_id: UUID, background: bool, amount: int) -> "Reservation":
-        if amount <= 0:
+    def reserve(
+        cls,
+        path: Path,
+        run_id: UUID,
+        amount: int,
+        *,
+        run_limit: int | None,
+        background: bool,
+        background_limit: int | None,
+        daily: list[DailyLimit],
+    ) -> "Reservation":
+        if type(amount) is not int or amount <= 0:
             raise BudgetExceeded("invalid_estimate")
-        with _transaction(limits.path) as db:
+        with _transaction(path) as db:
             now = _now()
-            day = now.date().isoformat()
+            day = now.date()
             stamp = int(now.timestamp())
             db.execute("DELETE FROM spend WHERE touched < ?", (stamp - 72 * 3600,))
-            checks = [(f"run:{run_id}", limits.run), (f"daily:{day}", limits.daily)]
+            # 기존 원장처럼 한도 설정 전에도 활성 실행의 서버 총액을 남긴다.
+            checks = {f"run:{run_id}": run_limit, f"daily:{day}": None}
+            daily_limits = {cap.bucket(day): cap for cap in daily}
+            checks.update({bucket: cap.limit for bucket, cap in daily_limits.items()})
             if background:
-                checks.append((f"background:{day}", limits.background))
-            for bucket, limit in checks:
-                row = db.execute("SELECT amount FROM spend WHERE bucket=?", (bucket,)).fetchone()
-                if limit is not None and (row[0] if row else 0) + amount > limit:
-                    raise BudgetExceeded(bucket.split(":")[0])
+                checks[f"background:{day}"] = background_limit
+            for bucket, limit in checks.items():
+                total, held = _balance(db, bucket)
+                if limit is not None and total + amount > limit:
+                    alert = None
+                    if bucket in daily_limits:
+                        alert = BudgetAlert(
+                            scope=daily_limits[bucket].scope,
+                            status="exhausted" if total - held >= limit else "insufficient",
+                        )
+                    raise BudgetExceeded(bucket.split(":")[0], alert)
                 db.execute(
                     "INSERT INTO spend VALUES (?, ?, ?) ON CONFLICT(bucket) DO UPDATE SET "
                     "amount=amount+excluded.amount, touched=excluded.touched",
                     (bucket, amount, stamp),
                 )
-        return cls(limits.path, tuple(key for key, _ in checks), amount)
+            db.executemany(
+                "INSERT INTO daily_holds VALUES (?, ?) ON CONFLICT(bucket) DO UPDATE SET "
+                "amount=amount+excluded.amount",
+                [(bucket, amount) for bucket in daily_limits],
+            )
+        return cls(path, tuple(checks), amount, day, daily_limits)
 
-    def settle(self, actual: int) -> None:
+    def settle(self, actual: int) -> list[BudgetAlert]:
         # 날짜가 넘어갔어도 예약한 날에 정산한다. 미확인 비용은 예약액을 유지한다.
+        alerts = []
         with _transaction(self.path) as db:
+            for bucket, cap in self.daily_limits.items():
+                limit = cap.limit
+                total, held = _balance(db, bucket)
+                # 동시 요청의 미정산 예약은 경고 기준에서 제외한다. 같은 경계는 한 번만 알린다.
+                before = total - held
+                status = _status(before + actual, limit)
+                if status != _status(before, limit):
+                    alerts.append(BudgetAlert(scope=cap.scope, status=status))
+                db.execute(
+                    "UPDATE daily_holds SET amount=amount-? WHERE bucket=?", (self.amount, bucket)
+                )
             db.executemany(
                 "UPDATE spend SET amount=amount+? WHERE bucket=?",
                 [(actual - self.amount, key) for key in self.buckets],
             )
-
-
-async def reserve(limits: Limits, run_id: UUID, background: bool, amount: int) -> Reservation:
-    # SQLite 쓰기가 진행되는 동안 취소되면 전송한 것이 없으므로 예약만 해제한다.
-    task = asyncio.create_task(
-        asyncio.to_thread(Reservation.reserve, limits, run_id, background, amount)
-    )
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        try:
-            reservation = await task
-            await asyncio.to_thread(reservation.settle, 0)
-        except BudgetExceeded:
-            pass
-        raise
+        return alerts

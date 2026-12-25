@@ -8,9 +8,9 @@ from pathlib import Path
 from threading import Lock
 from uuid import UUID, uuid5
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from .budget import KST, NANO
+from .budget import KST, NANO, DailyBudget
 
 RETENTION_DAYS = 30
 
@@ -50,6 +50,7 @@ class UsageReport(BaseModel):
     persistent: bool
     total: UsageTotals
     models: list[ModelTotals]
+    daily_budget: DailyBudget | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 @dataclass

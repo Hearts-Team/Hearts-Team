@@ -155,8 +155,8 @@ def main() -> None:
 
     실제 모델을 부르므로 새 메일이 올 때마다 요금이 들고, 제목과 보낸 사람이 역할별로 설정한 모델 제공자에게 간다.
     """
-    from app.core.budget import Limits
     from app.core.config import ModelRoutes
+    from app.core.quota import QuotaSettings
     from app.integration.connectors.gmail import GmailApi, GmailChanges, HistoryExpired
     from app.integration.oauth import SECRETS, GoogleToken, OAuthError
 
@@ -166,7 +166,7 @@ def main() -> None:
     try:
         source = GmailChanges(GmailApi(GoogleToken.load()))
         ModelRoutes.load()
-        Limits.load()
+        QuotaSettings.load()
     except (OAuthError, ValueError) as error:
         sys.exit(str(error))
     scope = Scope(

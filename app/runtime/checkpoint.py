@@ -15,6 +15,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
 from app.core.key_usage import UsageLedger
+from app.core.quota import QuotaManager
 
 from .activity import ActivityHistory
 
@@ -30,6 +31,7 @@ class Storage:
     store: BaseStore
     activities: ActivityHistory = field(default_factory=ActivityHistory)
     usage: UsageLedger = field(default_factory=UsageLedger)
+    quotas: QuotaManager = field(default_factory=QuotaManager)
 
 
 def memory_storage() -> Storage:

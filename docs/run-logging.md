@@ -71,7 +71,9 @@ async def check_once(read, classify):
 
 ## 로컬 확인
 
-Uvicorn과 기본 스케줄러에서는 `uvicorn.error.hearts.events` 로거가 JSON 한 줄씩 출력합니다. 별도 실행 파일은 Python 로깅 핸들러를 설정하고 이 로거의 INFO 수준을 켜세요. 일반 이벤트는 INFO, 실패와 예산 보류는 WARNING입니다.
+Uvicorn과 기본 스케줄러에서는 `uvicorn.error.hearts.events` 로거가 JSON 한 줄씩 출력합니다. 별도 실행 파일은 Python 로깅 핸들러를 설정하고 이 로거의 INFO 수준을 켜세요. 일반 이벤트는 INFO, 실패와 예산 보류·경고는 WARNING입니다.
+
+[일일 예산](development.md#비용-상한)을 설정하면 `budget` 단계에서 정산액이 80%에 도달할 때 `warning`, 100% 이상이 되면 `exhausted`를 기록합니다. 한 번에 소진되면 `exhausted`만 기록합니다. `error_code`는 개인 키에 `key_daily`, 서버에 `daily`, 계정별 정책을 연결한 경우 해당 계정에 `user_daily`를 사용합니다. 추가 전송 차단은 `llm.deferred`입니다. 계정 한도를 확인할 수 없으면 전송을 보류하고 `policy_unavailable`을 기록합니다. 계정 ID와 요금제 조회 오류 원문은 기록하지 않습니다. 호스트 전송기의 허용 목록도 갱신해야 CloudWatch에서 새 경고를 받을 수 있습니다.
 
 다음 명령은 모의 전송과 메모리 저장소를 사용합니다. 모델 키나 공용 서버 접근 없이 실행할 수 있습니다.
 
