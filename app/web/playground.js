@@ -707,6 +707,16 @@ $("#settings").onclick = () => {
     ? "기억한 내용을 다음 질문에도 씁니다. 새 대화는 화면의 기록만 비웁니다."
     : "각 질문은 독립적으로 실행됩니다. 새 대화는 화면의 기록을 비웁니다.");
 };
+// 화면 밖에서 서버 설정을 바꾼 경우 안내를 다시 맞춘다.
+addEventListener("hearts:config", async () => {
+  try {
+    config = await api("/config");
+    showHint();
+    updateControls();
+  } catch (err) {
+    showHint(err.message);
+  }
+});
 $("#openaiKey").onclick = () => {
   const root = append(openDialog("OpenAI API 키"), "div", "", "keys");
   append(root, "p", "키는 켜져 있는 이 로컬 서버의 메모리에만 두고, 서버를 끄면 사라집니다. 파일, DB, 브라우저에는 저장하지 않습니다. OpenAI로 보내면 이 키의 계정에 요금이 청구됩니다.");
