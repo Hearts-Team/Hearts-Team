@@ -56,6 +56,14 @@ p,small { color:var(--muted); word-break:keep-all }
 .answer { padding:0 0 12px 40px; position:relative }
 .answer::before { content:"Hearts"; display:block; font-weight:700; margin-bottom:6px }
 .answer::after { content:""; position:absolute; width:29px; height:29px; left:0; top:0; background:url(heart.svg) center/contain }
+.answer-usage,.answer-metrics { display:flex; flex-wrap:wrap; align-items:center; gap:6px 14px }
+.answer-usage {
+  margin-top:10px;
+  font-size:13px; line-height:1.5; color:#596174; font-variant-numeric:tabular-nums; white-space:normal;
+}
+.answer-usage span { display:inline-flex; align-items:center; gap:5px; min-width:0 }
+.answer-usage svg { width:14px; height:14px }
+.answer-model { padding:3px 8px; border-radius:7px; background:#eef1f7; color:#394866; font-weight:600 }
 .failed,#hint.error { color:#c43247 }
 footer { padding:14px 0 22px; text-align:center }
 form { min-height:68px; display:flex; gap:12px; align-items:center; padding:12px 14px 12px 21px; border:1px solid #dcdfe6; border-radius:20px; box-shadow:0 3px 16px #1b29430b,0 1px 3px #1b294308 }

@@ -25,7 +25,9 @@ def playground():
         if path in {"/", "/style.css", "/playground.js", "/heart.svg", "/mascot.svg"}:
             route.fulfill(path=WEB / (path[1:] or "index.html"))
         elif path == "/config":
-            route.fulfill(json={"default_mode": "mock"})
+            route.fulfill(
+                json={"default_mode": "mock", "openai_model": "gpt-6-luna", "openai_auto": True}
+            )
         elif path in {"/runs", "/runs/r1"}:
             route.fulfill(json=view)
         elif path == "/runs/r1/answer":
@@ -58,7 +60,7 @@ def playground():
         page.add_init_script("""
             window.EventSource = class extends EventTarget {
               constructor() { super(); window.stream = this; }
-              close() {}
+              close() { if (window.stream === this) window.stream = null; }
               send(name, value) {
                 const event = new MessageEvent(name, {data: JSON.stringify(value)});
                 if (name === 'message') this.onmessage(event);
@@ -81,6 +83,104 @@ def start(page, message):
 
 def emit(page, event, data):
     page.evaluate("([name, value]) => stream.send(name, value)", [event, data])
+
+
+def test_usage_stays_with_each_answer(playground):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    page.locator("#mode").select_option("openai")
+    rows = page.locator(".answer .answer-usage")
+    for index, (model, tokens, ms) in enumerate(
+        [("gpt-6-luna", 120, 850), ("gpt-6.1-terra", 1708, 3650)], start=1
+    ):
+        view["run_id"] = f"r{index}"
+        start(page, f"질문 {index}")
+        expect(rows).to_have_count(index - 1)
+        usage = {
+            "total_requests": 1,
+            "agent_calls": 1,
+            "browser_calls": 0,
+            "retries": 0,
+            "input_tokens": tokens,
+            "output_tokens": 78,
+            "models": [{"model_id": model, "requests": 1}],
+        }
+        emit(
+            page,
+            "result",
+            {
+                "run_id": view["run_id"],
+                "status": "completed",
+                "message": f"답변 {index}",
+                "summary": {"bedrock": usage, "duration_ms": ms, "tool_calls": 0},
+            },
+        )
+    expect(rows).to_have_count(2)
+    expect(rows.first.locator("span")).to_have_text(["gpt-6-luna", "198 토큰", "850 ms"])
+    expect(rows.last.locator("span")).to_have_text(["gpt-6.1-terra", "1,786 토큰", "3.65 s"])
+    expect(page.locator("#modelBreakdown strong")).to_have_text("gpt-6.1-terra")
+    page.locator("#reset").click()
+    expect(rows).to_have_count(0)
+
+
+def test_multiple_models_and_missing_usage(playground):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    page.locator("#mode").select_option("openai")
+    start(page, "여러 도구를 사용하는 요청")
+    models = ["gpt-6-luna", "gpt-6.1-terra", "global.amazon.nova-2-lite-v1:0"]
+    emit(
+        page,
+        "result",
+        {
+            "status": "completed",
+            "message": "답변",
+            "summary": {
+                "duration_ms": 2010,
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "bedrock": {
+                    "total_requests": 3,
+                    "agent_calls": 2,
+                    "browser_calls": 1,
+                    "retries": 0,
+                    "models": [{"model_id": model, "requests": 1} for model in models],
+                },
+            },
+        },
+    )
+    row = page.locator(".answer-usage")
+    expect(row.locator(".answer-model")).to_have_text(models)
+    expect(row).to_contain_text("토큰 미확인")
+    assert row.evaluate("el => el.scrollWidth <= el.clientWidth")
+
+
+@pytest.mark.parametrize(
+    ("mode", "calls", "label", "tokens"),
+    [
+        ("mock", 1, "Mock", "0 토큰"),
+        ("openai", 0, "모델 호출 없음", "0 토큰"),
+        ("openai", 1, "모델 미확인", "토큰 미확인"),
+    ],
+)
+def test_answer_without_model_breakdown(playground, mode, calls, label, tokens):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    page.locator("#mode").select_option(mode)
+    start(page, "질문")
+    emit(
+        page,
+        "result",
+        {
+            "status": "completed",
+            "message": "답변",
+            "summary": {"model_calls": calls, "duration_ms": 0},
+        },
+    )
+    expect(page.locator(".answer-usage span")).to_have_text([label, tokens, "0 ms"])
 
 
 @pytest.mark.parametrize("choice", [True, False])
