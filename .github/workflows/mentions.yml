@@ -11,7 +11,7 @@ on:
     types: [created]
 
 permissions:
-  contents: read
+  contents: write # 이미 부른 팀원을 refs/slack/에 기록한다.
 
 jobs:
   slack:
@@ -30,4 +30,5 @@ jobs:
           persist-credentials: false
       - run: python3 -m tools.notify_mentions
         env:
+          GH_TOKEN: ${{ github.token }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

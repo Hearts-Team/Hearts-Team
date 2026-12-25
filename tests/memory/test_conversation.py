@@ -146,12 +146,23 @@ def test_one_wrong_span_drops_the_whole_memory(spans):
     assert memory.text.startswith("이번 주만 8시에 해 줘 (")
 
 
-@pytest.mark.parametrize("spans", [["비번은", "내 거야"], ["내 거야", "hunter22"]])
-def test_a_secret_in_any_span_drops_the_whole_memory(spans):
-    message = (
-        "비번은 hunter22 내 거야, hunter22" if spans[0] == "비번은" else "내 거야 비번 hunter22"
-    )
-    assert pick(message, said(spans)).remember == []
+@pytest.mark.parametrize(
+    ("message", "spans"),
+    [
+        ("비번은 hunter22 내 거야", ["비번은", "내 거야"]),
+        ("내 거야 비번 hunter22", ["내 거야", "hunter22"]),
+        # 같은 값이 비밀번호라는 말과 떨어진 곳에 다시 나온다.
+        ("비번은 hunter22 내 거야, hunter22", ["내 거야", "hunter22"]),
+        ("비번은 hunter22 내 거야, Hunter22", ["내 거야", "Hunter22"]),
+        ("hunter22 이거 말이야, 비번이 hunter22야", ["hunter22 이거"]),
+        # 원문에서는 멀어서 비밀값으로 보이지 않지만 이으면 가까워진다.
+        ("비번은 내가 예전부터 계속 쓰던 바로 그걸로 할게 hunter22", ["비번은", "hunter22"]),
+    ],
+)
+def test_a_secret_in_any_span_drops_the_whole_memory(message, spans):
+    changes = pick(f"{message}. 창가 자리가 좋아", said(spans), said("창가 자리가 좋아"))
+    (memory,) = changes.remember
+    assert memory.text.startswith("창가 자리가 좋아 (")
 
 
 @pytest.mark.parametrize(

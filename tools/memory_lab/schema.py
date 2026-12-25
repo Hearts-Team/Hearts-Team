@@ -40,6 +40,7 @@ GOLD = "private/gold.jsonl"
 CASES = "private/cases.jsonl"
 STATES = "private/states.jsonl"
 REQUIRED_FILES = (EVENTS, QUERIES, GOLD, CASES, STATES)
+FOLDERS = ("input", "private", "observed", "report")
 
 # 제안을 채점할 때 함께 비교할 인자. 새 장면은 자료를 만들기 전에 여기에 등록한다.
 PROPOSALS: dict[tuple[str, str], frozenset[str]] = {
@@ -91,8 +92,8 @@ def _rule(name: str) -> PydanticCustomError:
 
 
 def _iso(value: object) -> object:
-    # Pydantic은 "1766880000" 같은 초 단위 숫자도 시각으로 읽는다.
-    if isinstance(value, str) and not re.match(r"\d{4}-\d{2}-\d{2}T", value):
+    # Pydantic은 1766880000이나 "1766880000" 같은 초 단위 숫자도 시각으로 읽는다.
+    if not isinstance(value, str) or not re.match(r"\d{4}-\d{2}-\d{2}T", value):
         raise _rule("invalid_time")
     return value
 
@@ -146,6 +147,30 @@ class Manifest(Row):
     hashes: dict[str, Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]]
 
 
+class AccessInfo(Row):
+    """사건에 붙인 권한. 빠지거나 null인 값은 실행할 때 미지원으로 다룬다."""
+
+    allowed: bool | None = None
+    from_: Time | None = Field(default=None, alias="from")
+    until: Time | None = None
+    revokes: EventIds | None = None
+
+
+def _access(event: Event) -> AccessInfo | None:
+    """정답 단서를 넣을 수 있는 모양이면 거부한다."""
+    if (value := event.payload.get("access")) is None:
+        return None
+    if isinstance(value, dict) and value.keys() - {"allowed", "from", "until", "revokes"}:
+        raise _rule("unknown_field")
+    try:
+        access = AccessInfo.model_validate_json(json.dumps(value))
+    except ValidationError:
+        raise _rule("invalid_access") from None
+    if access.from_ and access.until and access.until <= access.from_:
+        raise _rule("empty_period")
+    return access
+
+
 class EventRow(Row):
     case_id: NonBlank
     seq: Positive
@@ -155,17 +180,14 @@ class EventRow(Row):
     @field_validator("event", mode="before")
     @classmethod
     def _occurred_at_is_iso(cls, value: object) -> object:
-        if isinstance(value, dict):
-            _iso(value.get("occurred_at"))
+        if isinstance(value, dict) and "occurred_at" in value:
+            _iso(value["occurred_at"])
         return value
 
     @model_validator(mode="after")
     def _event_shape(self) -> "EventRow":
         event = self.event
-        # 권한 정보가 없거나 불명이면 실행할 때 미지원으로 다룬다. 정답 단서를 덧붙인 것만 거부한다.
-        access = event.payload.get("access")
-        if isinstance(access, dict) and access.keys() - {"allowed", "from", "until", "revokes"}:
-            raise _rule("unknown_field")
+        _access(event)
         if event.source == "conversation":
             text = event.payload.get("text")
             if event.event_type != "utterance" or not isinstance(text, str) or not text.strip():
@@ -298,6 +320,12 @@ class StateRow(Row):
     context_excluded: EventIds
     derivation: list[DerivationStep]
 
+    @field_validator("active")
+    @classmethod
+    def _one_row_per_fact(cls, value: list[ActiveRow]) -> list[ActiveRow]:
+        _unique([fact.fact_id for fact in value])
+        return value
+
 
 class TraceDetail(BaseModel):
     """공통 키는 모두 적고, 해당 없거나 모르는 값은 null이다. 이슈별 키를 더할 수 있다."""
@@ -408,6 +436,14 @@ class _Arrival(NamedTuple):
     body: bytes
 
 
+class _Answer(NamedTuple):
+    """상태와 맞춰 볼 정답."""
+
+    facts: list[str]
+    evidence: set[UUID]
+    forbidden: list[UUID]
+
+
 class _Case:
     """한 사례를 확인하는 데 필요한 키와 해시만 남긴다."""
 
@@ -415,6 +451,7 @@ class _Case:
         self.scene = scene
         self.arrivals: list[datetime] = []
         self.first: dict[UUID, _Arrival] = {}
+        self.revocations: list[tuple[int, Scope, list[UUID]]] = []
 
 
 def _check_files(root: Path) -> None:
@@ -435,7 +472,11 @@ def _check_files(root: Path) -> None:
             if not stat.S_ISREG(info.st_mode):
                 raise Violation(name, 0, "not_regular_file")
             relative = path.relative_to(root)
-            if relative.parts[0] in ("input", "private"):
+            top = relative.parts[0]
+            # observed와 report는 실행 결과다. 그 밖의 파일은 해시로 확인할 수 없다.
+            if relative.as_posix() != "manifest.json" and top not in FOLDERS:
+                raise Violation(name, 0, "unexpected_file")
+            if top in ("input", "private"):
                 active[relative.as_posix()] = (info.st_dev, info.st_ino)
 
     manifest = read_manifest(root)
@@ -484,6 +525,16 @@ def validate_run(root: Path) -> dict[str, int]:
         events += 1
         if rule := _check_event(cases.get(row.case_id), row):
             raise Violation("events.jsonl", line, rule)
+        if (access := _access(row.event)) and access.revokes:
+            cases[row.case_id].revocations.append((line, row.event.scope, access.revokes))
+    # 철회할 사건이 철회보다 늦게 도착할 수 있으므로 모두 읽은 뒤에 확인한다.
+    for case in cases.values():
+        for line, scope, revoked in case.revocations:
+            for event in revoked:
+                if (arrival := case.first.get(event)) is None:
+                    raise Violation("events.jsonl", line, "unknown_event")
+                if arrival.scope != scope:
+                    raise Violation("events.jsonl", line, "scope_mismatch")
 
     queries: dict[tuple[str, str], tuple[int, QueryRow]] = {}
     for line, row in _numbered(root / QUERIES, QueryRow):
@@ -495,6 +546,7 @@ def validate_run(root: Path) -> dict[str, int]:
         # 질문의 글은 확인에 쓰지 않는다.
         queries[key] = (line, row.model_copy(update={"text": ""}))
 
+    answers: dict[tuple[str, str], _Answer] = {}
     for path, model, check in ((GOLD, GoldRow, _check_gold), (STATES, StateRow, _check_state)):
         name = PurePosixPath(path).name
         seen = set()
@@ -506,6 +558,11 @@ def validate_run(root: Path) -> dict[str, int]:
                 raise Violation(name, line, "duplicate_query")
             seen.add(key)
             if rule := check(cases[row.case_id], queries[key][1], row):
+                raise Violation(name, line, rule)
+            if isinstance(row, GoldRow):
+                evidence = {event for group in row.evidence_sets for event in group}
+                answers[key] = _Answer(row.facts, evidence, row.forbidden)
+            elif rule := _check_answer(answers[key], row):
                 raise Violation(name, line, rule)
         for key, (line, _) in queries.items():
             if key not in seen:
@@ -588,3 +645,20 @@ def _check_state(case: _Case, query: QueryRow, row: StateRow) -> str | None:
     observed = {*row.collect_ids}
     observed.update(*row.store_sets, *(fact.source_ids for fact in row.active))
     return _check_observed(case, query, observed)
+
+
+def _check_answer(answer: _Answer, row: StateRow) -> str | None:
+    """정답과 상태가 같은 사건이나 주장을 한쪽에서만 금지하지 않는지 확인한다."""
+    if set(answer.facts) - {fact.fact_id for fact in row.active}:
+        return "unknown_fact"
+    # 주장 하나만 금지할 사건을 통째로 금지하면 남은 주장을 근거로 쓸 수 없다.
+    whole = {item.event_id for item in row.excluded if item.fact_id is None}
+    if set(answer.forbidden) - whole:
+        return "forbidden_not_excluded"
+    effective = [item for item in row.excluded if item.from_ <= row.at]
+    if answer.evidence.intersection(i.event_id for i in effective if i.fact_id is None):
+        return "excluded_evidence"
+    claims = {(source, fact.fact_id) for fact in row.active for source in fact.source_ids}
+    if claims.intersection((item.event_id, item.fact_id) for item in effective):
+        return "excluded_fact"
+    return None

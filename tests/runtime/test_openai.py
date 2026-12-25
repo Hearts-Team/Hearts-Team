@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 from functools import partial
 from uuid import uuid4
 
@@ -98,6 +99,51 @@ def test_default_requires_server_key_no_bedrock_fallback(client, monkeypatch):
     result = run(client)
     assert result["status"] == "failed"
     assert "OPENAI_API_KEY" in result["message"]
+
+
+def test_local_key_is_used_without_being_shown_and_keeps_bedrock(client, monkeypatch):
+    key, sent = "sk-proj-" + "synthetic_" * 3, []
+
+    async def send(request):
+        sent.append(request.headers["Authorization"])
+        return httpx.Response(request=request, **response(message("확인했어요")))
+
+    local = httpx.AsyncClient(transport=httpx.MockTransport(send))
+    monkeypatch.setattr(llm, "_LimitedOpenAI", partial(llm._LimitedOpenAI, http_async_client=local))
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    monkeypatch.setenv("BEDROCK_PROJECT_ID", "proj_test")
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "ergo")
+
+    assert client.put("/openai-key", json={"key": f" {key}\n"}).status_code == 204
+    info = client.get("/config")
+    assert key not in info.text
+    assert info.json()["openai_model"] == "gpt-6.1-terra"
+    assert info.json()["bedrock_model"] == "global.amazon.ergo-1.0"
+
+    start = client.post("/runs", json={"message": "안녕", "mode": "openai"})
+    stream = client.get(f"/runs/{start.json()['run_id']}/events")
+    assert "확인했어요" in stream.text and key not in stream.text
+    assert set(sent) == {f"Bearer {key}"}
+
+    assert client.delete("/openai-key").status_code == 204
+    assert client.get("/config").json()["openai_model"] is None
+    asyncio.run(local.aclose())
+
+
+@pytest.mark.parametrize("key", ["", "wrong-synthetic-key", "sk-synthetic\nX-Header: value"])
+def test_malformed_local_key_is_not_stored_or_echoed(client, key):
+    denied = client.put("/openai-key", json={"key": key})
+    assert denied.status_code == 422
+    assert "synthetic" not in denied.text
+    assert os.environ["OPENAI_API_KEY"] == "offline-test"
+
+
+def test_other_site_cannot_change_local_key(client):
+    origin = {"Origin": "https://example.org"}
+    body = {"key": "sk-synthetic-other-site"}
+    assert client.put("/openai-key", json=body, headers=origin).status_code == 403
+    assert client.delete("/openai-key", headers=origin).status_code == 403
+    assert os.environ["OPENAI_API_KEY"] == "offline-test"
 
 
 def test_default_terra_round_trip_with_tool_and_usage(client, api):

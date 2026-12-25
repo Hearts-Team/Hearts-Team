@@ -55,8 +55,9 @@ def stop_server(file: TextIO) -> None:
 
 
 def start_server(file: TextIO, url: str, port: int) -> None:
-    command = [sys.executable, "-m", "uvicorn", "app.playground:app", "--host", "127.0.0.1"]
-    command += ["--port", str(port), "--no-proxy-headers", "--timeout-graceful-shutdown", "5"]
+    command = [sys.executable, "-m", "uvicorn", "tools.memory_lab.panel:create_app", "--factory"]
+    command += ["--host", "127.0.0.1", "--port", str(port), "--no-proxy-headers"]
+    command += ["--timeout-graceful-shutdown", "5"]
     with open(STATE / "server.log", "w") as log:
         server = subprocess.Popen(
             command,

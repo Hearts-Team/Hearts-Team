@@ -12,7 +12,7 @@ permissions:
   actions: read
   contents: read
   id-token: write
-  pull-requests: write # one-way 라벨
+  pull-requests: read
   statuses: write
 
 jobs:
@@ -44,5 +44,4 @@ jobs:
       - run: uv run --locked --no-dev python -m tools.one_way
         env:
           GH_TOKEN: ${{ github.token }}
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           PR_NUMBER: ${{ inputs.pr }}

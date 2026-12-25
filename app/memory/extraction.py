@@ -56,7 +56,7 @@ EXTRACT_PROMPT = (
 # 모델이 놓쳐도 저장하지 않는다. 애매하면 저장하지 않는 쪽을 택한다.
 SECRET = re.compile(
     r"(?:비밀\s*번호|비번|암호(?!화)|패스워드|인증\s*(?:번호|코드|토큰)|password|passwd|passcode|otp|api[\s_-]*key|token|토큰)"
-    r"[^\n]{0,20}?[0-9A-Za-z!@#$%^&*]{3,}"
+    r"[^\n]{0,20}?(?P<value>[0-9A-Za-z!@#$%^&*]{3,})"
     r"|(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)"  # 카드 번호
     r"|(?<!\d)\d{6}\s*-?\s*[1-8]\d{6}(?!\d)"  # 주민등록번호
     r"|(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[A-Za-z0-9_-]{24,}",  # 키와 토큰
@@ -85,6 +85,16 @@ class Changes(NamedTuple):
     # extract에 전달한 records의 위치
     forget: list[int]
     asked: bool
+
+
+def secret_ranges(message: str) -> list[tuple[int, int]]:
+    """비밀값의 위치. 같은 값이 다른 곳에 다시 나오면 그 위치도 포함한다."""
+    found = []
+    for match in SECRET.finditer(message):
+        value = re.escape(match["value"] or match[0])
+        found.append(match.span())
+        found += [again.span() for again in re.finditer(value, message, re.IGNORECASE)]
+    return found
 
 
 def locate(spans: Sequence[str], message: str) -> list[tuple[int, int]] | None:
@@ -148,7 +158,7 @@ async def extract(
     if found is None:
         raise RuntimeError("모델이 기억할 말을 고른 결과를 반환하지 않았습니다.")
 
-    secrets = [match.span() for match in SECRET.finditer(message)]
+    secrets = secret_ranges(message)
     remember = []
     for statement in found.remember:
         # 사용자가 하지 않은 말과 비밀값이 든 말은 모델이 골랐어도 버린다.
@@ -157,6 +167,10 @@ async def extract(
         if ranges is None:
             continue
         if any(start < e and b < end for start, end in ranges for b, e in secrets):
+            continue
+        text = join(ranges, message)
+        # 떨어져 있던 말을 이으면 비밀값 형식이 될 수 있다.
+        if SECRET.search(text):
             continue
         expires_at = None
         if statement.expires_on is not None:
@@ -169,7 +183,7 @@ async def extract(
         remember.append(
             Memory(
                 # "토요일"이나 "요즘"이 언제인지, 어긋난 말 중 무엇이 최근인지 알 수 있게 날짜를 남긴다.
-                text=f"{join(ranges, message)} ({korean_day(now.date())}에 한 말)",
+                text=f"{text} ({korean_day(now.date())}에 한 말)",
                 source=source,
                 about_user=statement.about_user,
                 expires_at=expires_at,

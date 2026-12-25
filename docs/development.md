@@ -44,7 +44,8 @@ uv run --locked pytest -q
 
 `dev`와 `main`에는 직접 푸시할 수 없습니다. PR에서 `check`, `Gitleaks`, `Docker`가 모두 통과해야
 머지할 수 있고, `dev`로 가는 PR은 최신 `dev`도 합쳐져 있어야 합니다.
-작성자가 two-way로 적은 PR은 Bedrock의 Ergo 1.0이 바뀐 내용을 다시 판정합니다. one-way로 보거나 판단하지 못하면 Slack에서 작성자와 지목된 팀원을 한 번 부르고 `one-way` 라벨을 붙입니다. 머지는 막지 않습니다. 기준은 [PR 스킬](../.agents/skills/pr/SKILL.md)의 Merge Danger에 있습니다.
+작성자가 one-way로 적은 PR에서 팀원을 지목하면 Slack에 PR 번호와 멘션만 보냅니다. PR 하나에서 한 사람은 한 번만 부르며, 부른 기록은 `refs/slack/<PR 번호>/<로그인>`에 남습니다. one-way의 기준은 [PR 스킬](../.agents/skills/pr/SKILL.md)의 Merge Danger에 있습니다.
+Bedrock의 Ergo 1.0도 커밋마다 바뀐 내용을 판정해 PR 검사 목록의 `One-way`에 남깁니다. 참고용이라 Slack에 보내지 않고 머지도 막지 않습니다.
 머지 규칙 파일(`.github/` 등)을 바꾸는 PR은 조진근의 승인이 필요하며 `Merge rules`에 표시됩니다.
 `Docker`는 이미지를 빌드하고 `/health` 응답과 PostgreSQL의 `SELECT 1`을 따로 확인합니다.
 API에서 DB로 연결하는 검사는 아닙니다.
@@ -113,6 +114,10 @@ uv run --locked python -m tools.memory_lab.playground reset
 ```
 
 - `up`은 [시험용 Playground](http://127.0.0.1:8020/)를 켭니다. 포트는 `--port`로 바꿉니다. 모델 설정은 환경 변수를 그대로 쓰고, 전화 발신에 쓰는 `KAT_` 설정은 전달하지 않습니다.
+- 왼쪽 위에서 Bedrock과 OpenAI를 고릅니다. `.env`에 `OPENAI_API_KEY`가 없으면 OpenAI를 고른 뒤 **OpenAI 키 입력**에 키를 넣습니다. 이 키는 서버를 끄면 사라지므로 다시 켠 뒤에 다시 입력합니다.
+- **기억 보기**에서 저장된 기억, 만료일, 가장 최근 질문에서 모델에 보낸 기억과 글을 확인합니다. 보낸 글은 서버 메모리에만 두며 서버를 끄면 사라집니다.
+- **기억 사용**을 끄면 새로 저장하지도 꺼내 쓰지도 않습니다. 저장된 기억은 남고, 서버를 다시 켜면 기억도 다시 켜집니다.
+- **날짜 넘기기**로 기억의 저장, 선별, 답변에 쓰는 시각을 함께 옮깁니다. 옮긴 시각에 멈춰 있으며 승인 만료, 시간 제한, 공공 API 같은 조회 도구는 실제 시각을 씁니다. 모델에는 보낼 기억이 있을 때만 날짜를 보냅니다. 답변 중에는 바꿀 수 없고, 서버를 다시 켜면 실제 시각으로 돌아갑니다.
 - `down`은 서버와 DB를 끄고 기억을 남깁니다. `reset`은 켜진 서버를 먼저 끄고 시험 DB를 지웁니다. 다시 `up`을 실행하면 빈 상태로 시작합니다.
 - `RUNTIME_DATABASE_URL`에 다른 DB의 주소가 있으면 `up`과 `reset`을 거부합니다. `.env`에 값이 있으면 명령 앞에 `RUNTIME_DATABASE_URL=`를 붙여 비웁니다.
 - 가상 정보만 입력합니다. OpenAI나 Bedrock 모드에서는 입력과 저장된 기억이 모델 제공자에게 전송되고 요금이 듭니다. Mock은 기억을 저장하지 않습니다.
