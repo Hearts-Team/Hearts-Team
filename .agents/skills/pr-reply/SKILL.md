@@ -16,16 +16,46 @@ gh api --paginate "repos/{owner}/{repo}/pulls/<number>/comments"
 
 ## A PR asks me to check something
 
-1. Find the line that names me. Check how the related code works now on the latest `origin/dev`.
-2. Tell the user in three sentences or fewer: who asks what, what the code does now, and what you recommend.
-3. When the user decides, change the code if the decision needs it.
-4. Post the result on the PR that asked, in one line. Start the line with `@<login>` only when that person has something to do.
+Read the door in the PR body. If it is one-way, the user decides: tell them who asks what, what the code does now, and what you recommend. Post their answer on the PR.
+
+If it is two-way or missing, check it yourself on the latest `origin/dev`. Run the tests of the code it touches. It is a problem when any of these is true:
+
+- **깨짐:** a test fails, or my code still uses the old name, value, or response shape.
+- **약속과 다름:** the behavior differs from what `docs/` says.
+- **선택 필요:** user-visible behavior, cost, or personal data changes, and no document or agreement says which way is right.
+- **확인 못 함:** you cannot point to code or a test that settles it.
+
+### No problem
+
+Do not ask the user. Post one line that says what you checked. "문제없습니다" alone is not an answer.
 
 ```bash
-gh pr comment <number> --body "보낸 사람을 주소만 넘기도록 #70에서 바꿨습니다."
+gh pr comment <number> --body "확인했습니다. 화면은 model_queue_timeout을 model_busy와 다르게 안내합니다(tests/runtime/test_runs.py)."
 ```
 
-The request is done when the comment is on the PR. Without the comment, the same request comes back at the start of the next task.
+### A problem
+
+1. Tell the user in three sentences or fewer: which of the four it is, the evidence, and the fix you recommend.
+2. When the user decides, fix it where it belongs.
+   - My module: fix it in a new PR.
+   - Their module: leave the evidence on the PR that asked.
+   - A shared contract: agree with the other owner first. Then one person changes the contract and both sides in one PR.
+3. Post the result on the PR that asked, in one line that starts with the name of the problem. Add `@<login>` only when that person has something to do.
+
+```bash
+gh pr comment <number> --body "깨짐: 화면이 새 오류 사유를 몰라서 #90에서 고쳤습니다."
+```
+
+Turn what you found into a check, so that no agent has to judge it again.
+
+- If code can decide it, add the test in the PR that fixes it.
+- If it needs judgment, search the earlier answers. When the same problem came up before, propose a rule for `docs/` to the user, and a test for the part code can decide.
+
+```bash
+gh search prs --repo Hearts-Team/Hearts-Team --match comments "약속과 다름"
+```
+
+The request is done when the comment is on the PR. Without the comment, the same request comes back at the start of the next session.
 
 ## My PR has review comments
 

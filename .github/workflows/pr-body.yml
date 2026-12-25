@@ -1,0 +1,20 @@
+name: PR body
+
+on:
+  pull_request:
+    # 본문만 고쳐도 다시 검사한다.
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  door:
+    name: Door
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 -m tools.pr_body

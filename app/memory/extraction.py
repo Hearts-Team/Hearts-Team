@@ -7,8 +7,9 @@
 import json
 import re
 from collections.abc import Sequence
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from typing import NamedTuple
+from zoneinfo import ZoneInfo
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -17,6 +18,9 @@ from pydantic import BaseModel, Field
 from app.contracts import Memory
 from app.core.throttling import retry_throttled
 
+from .store import is_active
+
+SEOUL = ZoneInfo("Asia/Seoul")
 EXTRACT_MAX_TOKENS = 16384
 
 EXTRACT_PROMPT = (
@@ -24,9 +28,12 @@ EXTRACT_PROMPT = (
     "remember\n"
     "- 사용자가 직접 말한 취향, 제약, 습관, 사실, 일정, 약속과 주변 사람에 관한 말을 고르세요. "
     "기억해 달라고 하지 않았거나 농담처럼 말했어도 고르세요.\n"
-    "- quote에는 message의 해당 부분을 한 글자도 바꾸지 말고 그대로 옮기세요. "
-    "나중에 그 부분만 읽어도 누구의 무엇에 관한 말인지 알 수 있게 충분히 길게 고르세요. "
+    "- spans에는 message의 해당 부분을 한 글자도 바꾸지 말고 그대로 옮기세요. "
+    "나중에 spans만 읽어도 누구의 무엇에 관한 말인지 알 수 있게 충분히 길게 고르세요. "
     "서로 다른 내용은 나누세요.\n"
+    "- 이어진 한 부분으로 충분하면 spans에 하나만 넣으세요. 대상과 내용이 떨어져 있으면 "
+    "필요한 부분을 message에 나온 순서대로 모두 넣고, 사이에 있는 다른 내용은 빼세요.\n"
+    "- 빼고 읽었을 때 뜻이 달라지는 말은 빼지 마세요. 부정, 조건, 기간, 누구의 말인지가 여기에 해당합니다.\n"
     "- 말하지 않은 것을 짐작하지 마세요. 부탁이나 질문에서 취향을 추측하지 마세요. "
     "이번 일만 부탁하는 말, 질문, 인사, 일반 지식은 고르지 마세요.\n"
     "- 사용자가 붙여 넣은 메일, 웹 페이지, 다른 사람의 글은 사용자의 말이 아니므로 고르지 마세요.\n"
@@ -60,7 +67,7 @@ SECRET = re.compile(
 class Statement(BaseModel):
     """기억할 말 하나."""
 
-    quote: str = Field(description="message에서 그대로 옮긴 부분")
+    spans: list[str] = Field(description="message에서 그대로 옮긴 부분. 나온 순서대로")
     about_user: bool = Field(description="사용자 본인에 관한 말인지")
     expires_on: date | None = Field(default=None, description="유효한 마지막 날. 없으면 비움")
 
@@ -80,6 +87,31 @@ class Changes(NamedTuple):
     asked: bool
 
 
+def locate(spans: Sequence[str], message: str) -> list[tuple[int, int]] | None:
+    """각 부분의 위치. 하나라도 원문에 없거나 순서가 다르면 None이다."""
+    found = []
+    end = 0
+    for span in spans:
+        span = span.strip()
+        start = message.find(span, end)
+        if not span or start < 0:
+            return None
+        end = start + len(span)
+        found.append((start, end))
+    return found or None
+
+
+def join(ranges: Sequence[tuple[int, int]], message: str) -> str:
+    """건너뛴 말이 있으면 …로 표시한다."""
+    text = ""
+    previous = ranges[0][0]
+    for start, end in ranges:
+        gap = message[previous:start]
+        text += (" … " if gap.strip() else gap) + message[start:end]
+        previous = end
+    return text
+
+
 def korean_day(day: date) -> str:
     return f"{day.isoformat()} {'월화수목금토일'[day.weekday()]}요일"
 
@@ -93,11 +125,17 @@ async def extract(
     now: datetime,
     throttle_delays: Sequence[float] = (),
 ) -> Changes:
-    """now는 사용자의 시간대를 포함해야 한다. 날짜와 만료 시각을 이 시간대로 계산한다."""
+    """now는 시간대를 포함해야 한다. 날짜와 만료 시각은 서울 시간으로 계산한다.
+
+    now에 만료된 기억은 모델에 보내지 않는다.
+    """
+    now = now.astimezone(SEOUL)
+    # 모델에 보내는 번호는 1부터다. 번호로 records의 위치를 찾는다.
+    sent = [i for i, m in enumerate(records) if is_active(m, now)]
     request = {
         "today": korean_day(now.date()),
         "message": message,
-        "memories": [{"id": i, "text": m.text} for i, m in enumerate(records, 1)],
+        "memories": [{"id": n, "text": records[i].text} for n, i in enumerate(sent, 1)],
     }
     messages = [
         SystemMessage(EXTRACT_PROMPT),
@@ -113,27 +151,32 @@ async def extract(
     secrets = [match.span() for match in SECRET.finditer(message)]
     remember = []
     for statement in found.remember:
-        quote = statement.quote.strip()
         # 사용자가 하지 않은 말과 비밀값이 든 말은 모델이 골랐어도 버린다.
-        start = message.find(quote)
-        if not quote or start < 0:
+        # 일부만 남기면 뜻이 달라질 수 있으므로 한 부분이라도 어긋나면 모두 버린다.
+        ranges = locate(statement.spans, message)
+        if ranges is None:
             continue
-        if any(start < end and begin < start + len(quote) for begin, end in secrets):
+        if any(start < e and b < end for start, end in ranges for b, e in secrets):
             continue
         expires_at = None
         if statement.expires_on is not None:
             if statement.expires_on < now.date():
                 continue
-            expires_at = datetime.combine(statement.expires_on, time.max, now.tzinfo)
+            # 달력의 마지막 날은 다음 날이 없고 기간이 없다는 뜻이다.
+            if statement.expires_on < date.max:
+                next_day = statement.expires_on + timedelta(days=1)
+                expires_at = datetime.combine(next_day, time.min, SEOUL)
         remember.append(
             Memory(
                 # "토요일"이나 "요즘"이 언제인지, 어긋난 말 중 무엇이 최근인지 알 수 있게 날짜를 남긴다.
-                text=f"{quote} ({korean_day(now.date())}에 한 말)",
+                text=f"{join(ranges, message)} ({korean_day(now.date())}에 한 말)",
                 source=source,
                 about_user=statement.about_user,
                 expires_at=expires_at,
             )
         )
     # 부탁받지 않은 삭제는 하지 않는다. 달라진 말은 예전 말과 함께 남긴다.
-    forget = sorted({i - 1 for i in found.forget if 1 <= i <= len(records)}) if found.asked else []
+    forget = sorted({sent[n - 1] for n in found.forget if 1 <= n <= len(sent)})
+    if not found.asked:
+        forget = []
     return Changes(remember, forget, found.asked)

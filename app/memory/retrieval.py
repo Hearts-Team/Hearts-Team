@@ -11,6 +11,8 @@ from pydantic import BaseModel, Field
 from app.contracts import Context, Memory, Task
 from app.core.throttling import retry_throttled
 
+from .store import is_active
+
 # 기억이 수백 개면 고르기 전 추론만으로 4,096토큰을 넘기도 한다. Ergo는 추론량을 줄일 수 없다.
 SELECT_MAX_TOKENS = 16384
 
@@ -40,14 +42,15 @@ async def build_context(
     records: Sequence[Memory],
     model: BaseChatModel,
     *,
+    now: datetime | None = None,
     throttle_delays: Sequence[float] = (),
 ) -> Context:
     """task에 필요한 기억만 골라 원본 그대로 담는다.
 
-    records는 호출자가 task.scope로 이미 조회한 기억이어야 한다. 만료된 기억은 모델에 보내지 않는다.
+    records는 호출자가 task.scope로 이미 조회한 기억이어야 한다. now에 만료된 기억은 모델에 보내지 않는다.
     """
-    now = datetime.now(UTC)
-    usable = [m for m in records if m.expires_at is None or m.expires_at > now]
+    now = now or datetime.now(UTC)
+    usable = [m for m in records if is_active(m, now)]
     if not usable:
         return Context(scope=task.scope)
 

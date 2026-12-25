@@ -12,6 +12,12 @@ git pull --ff-only
 git switch -c feature/runtime
 ```
 
+처음 한 번 `gh auth login`으로 GitHub에 로그인하고, 쓰는 에이전트에서 이 저장소의 hook을 허용합니다. 세션을 시작하거나 대화가 압축될 때 나에게 온 PR 요청을 에이전트에게 보여주는 hook입니다.
+
+- **Claude Code:** 저장소 폴더를 신뢰합니다.
+- **Codex:** 저장소 폴더를 신뢰하고 `/hooks`에서 hook을 승인합니다. 승인하기 전에는 실행되지 않습니다.
+- **omp:** 저장소 루트에서 실행합니다.
+
 각 담당자는 `feature/interaction`, `feature/integration`, `feature/memory`, `feature/proactivity`, `feature/runtime` 중 자기 영역에 맞는 이름을 사용합니다. 작업 브랜치에서 dev로 PR을 열고 통합한 뒤 dev에서 main으로 반영합니다.
 
 ## Python으로 실행
@@ -73,7 +79,7 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 - 저장하는 값에는 대화, 도구 결과, 전화번호와 통화 요약이 포함됩니다. 실행 상태는 실행이 끝나면 지우고, 통화 기록은 마지막 변경 후 48시간이 지나면 지웁니다. `HEARTS_MEMORY=1`이면 사용자가 말한 기억도 저장하며, 사용자가 잊어 달라고 할 때까지 남습니다.
 - 옛 상태를 복원하면 이미 처리한 승인을 다시 실행할 수 있으므로 [백업](postgres-backup.md)에서 `runtime` 스키마를 제외합니다.
 - 한 DB에는 API 서버를 하나만 연결합니다. 두 서버가 연결되면 같은 실행을 동시에 이어 갈 수 있습니다.
-- 재시작 시나리오를 실제 DB에서 확인하려면 로컬 테스트용 DB 주소를 `HEARTS_TEST_DATABASE_URL`에 넣고 `uv run --locked pytest -q tests/runtime/test_approval.py`를 실행합니다.
+- 재시작 시나리오를 실제 DB에서 확인하려면 로컬 테스트용 DB 주소를 `HEARTS_TEST_DATABASE_URL`에 넣고 `uv run --locked pytest -q tests/runtime/test_approval.py tests/memory`를 실행합니다.
 
 공용 서버에 처음 적용할 때는 다음 순서를 지킵니다.
 

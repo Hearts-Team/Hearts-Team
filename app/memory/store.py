@@ -1,6 +1,7 @@
 """사용자별 기억 저장소. 실행 상태와 같은 LangGraph store를 쓰되 보관 기간을 두지 않는다."""
 
 from collections.abc import Iterable
+from datetime import datetime
 from uuid import UUID, uuid5
 
 from langgraph.store.base import BaseStore
@@ -8,6 +9,11 @@ from langgraph.store.base import BaseStore
 from app.contracts import Memory, Scope
 
 PAGE = 500
+
+
+def is_active(memory: Memory, at: datetime) -> bool:
+    """만료 시각이 되는 순간부터 쓰지 않는다."""
+    return memory.expires_at is None or at < memory.expires_at
 
 
 class MemoryStore:
@@ -22,7 +28,7 @@ class MemoryStore:
         )
 
     async def load(self) -> dict[str, Memory]:
-        """저장한 순서대로 모든 기억을 반환한다."""
+        """저장한 순서대로 모든 기억을 반환한다. 만료된 기억도 있으므로 모델에 보내지 않는다."""
         items = []
         while True:
             page = await self.store.asearch(self.namespace, limit=PAGE, offset=len(items))
@@ -31,6 +37,12 @@ class MemoryStore:
                 break
         items.sort(key=lambda item: item.created_at)
         return {item.key: Memory.model_validate(item.value) for item in items}
+
+    async def load_active(self, *, at: datetime) -> dict[str, Memory]:
+        """at에 유효한 기억만 저장한 순서대로 반환한다."""
+        if at.utcoffset() is None:
+            raise ValueError("조회 시각에는 시간대가 필요합니다.")
+        return {key: m for key, m in (await self.load()).items() if is_active(m, at)}
 
     async def remember(self, run_id: UUID, memories: Iterable[Memory]) -> None:
         """같은 실행에서 같은 말을 다시 저장해도 하나만 남는다."""
@@ -43,6 +55,15 @@ class MemoryStore:
                 ttl=None,
             )
 
-    async def forget(self, keys: Iterable[str]) -> None:
+    async def forget(self, keys: Iterable[str]) -> list[str]:
+        """지워진 것이 확인된 키만 반환한다. 지워졌는지 확인할 수 없으면 예외가 난다."""
+        forgotten = []
         for key in keys:
-            await self.store.adelete(self.namespace, key)
+            try:
+                await self.store.adelete(self.namespace, key)
+            except Exception:
+                # 응답만 잃고 실제로는 지워졌을 수 있다.
+                if await self.store.aget(self.namespace, key) is not None:
+                    continue
+            forgotten.append(key)
+        return forgotten

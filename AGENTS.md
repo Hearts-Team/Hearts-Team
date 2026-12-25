@@ -15,8 +15,8 @@
 
 ## 다른 담당자와 맞추기
 
-- 새 작업을 시작할 때 아래 명령으로 나에게 온 확인 요청을 찾는다. 나온 PR이 있으면 사용자에게 먼저 알리고 .agents/skills/pr-reply/SKILL.md를 따른다.
-  `gh pr list --state all --search "mentions:@me -commenter:@me -author:@me" --json number,title,url`
+- 세션을 시작하거나 대화가 압축되면 hook이 나에게 온 미처리 PR 요청을 보여준다. 요청이 있으면 .agents/skills/pr-reply/SKILL.md를 따른다. hook이 실행되지 않았으면 아래 명령으로 직접 찾는다.
+  `uv run --no-project python -m tools.pr_inbox`
 - 다른 담당자의 모듈을 고쳐도 된다. 그 담당자가 알아야 할 변화는 PR 본문에 `@이름`과 함께 적는다.
 - 열린 PR과 겹치면 나중에 머지하는 쪽이 먼저 들어간 동작을 유지하며 맞춘다.
 - 머지하기 전에 내 PR의 리뷰 댓글을 .agents/skills/pr-reply/SKILL.md에 따라 처리한다.

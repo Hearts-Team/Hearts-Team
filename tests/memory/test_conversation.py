@@ -69,8 +69,9 @@ class Script(BaseChatModel):
         return "script"
 
 
-def said(quote, about_user=True, expires_on=None):
-    return {"quote": quote, "about_user": about_user, "expires_on": expires_on}
+def said(spans, about_user=True, expires_on=None):
+    spans = [spans] if isinstance(spans, str) else spans
+    return {"spans": spans, "about_user": about_user, "expires_on": expires_on}
 
 
 def pick(message, *statements, records=(), **script):
@@ -113,6 +114,46 @@ def test_only_the_users_exact_words_are_kept():
     assert memory.about_user and memory.source == "chat:1" and memory.expires_at is None
 
 
+SPLIT = "메일 요약 10시에 해 달란 건 잊고, 이번 주만 8시에 해 줘"
+
+
+@pytest.mark.parametrize(
+    ("spans", "text"),
+    [
+        (["메일 요약", "이번 주만 8시에 해 줘"], "메일 요약 … 이번 주만 8시에 해 줘"),
+        ([" 이번 주만 ", "8시에 해 줘"], "이번 주만 8시에 해 줘"),  # 건너뛴 말이 없다.
+        (["해", "해"], "해 … 해"),  # 같은 말은 앞에서 고른 다음 위치에서 찾는다.
+    ],
+)
+def test_separate_spans_become_one_memory(spans, text):
+    (memory,) = pick(SPLIT, said(spans)).remember
+    assert memory.text == f"{text} (2026-12-24 목요일에 한 말)"
+
+
+@pytest.mark.parametrize(
+    "spans",
+    [
+        [],
+        ["메일 요약", " "],
+        ["메일 요약", "아침 8시에 해 줘"],
+        ["이번 주만 8시에 해 줘", "메일 요약"],
+        ["메일 요약 10시에", "10시에 해 달란"],
+    ],
+)
+def test_one_wrong_span_drops_the_whole_memory(spans):
+    good = said("이번 주만 8시에 해 줘")
+    (memory,) = pick(SPLIT, said(spans), good).remember
+    assert memory.text.startswith("이번 주만 8시에 해 줘 (")
+
+
+@pytest.mark.parametrize("spans", [["비번은", "내 거야"], ["내 거야", "hunter22"]])
+def test_a_secret_in_any_span_drops_the_whole_memory(spans):
+    message = (
+        "비번은 hunter22 내 거야, hunter22" if spans[0] == "비번은" else "내 거야 비번 hunter22"
+    )
+    assert pick(message, said(spans)).remember == []
+
+
 @pytest.mark.parametrize(
     ("message", "quote"),
     [
@@ -134,13 +175,13 @@ def test_ordinary_numbers_next_to_a_secret_are_kept():
     assert len(kept.remember) == 2
 
 
-def test_expiry_is_the_end_of_the_day_and_past_days_are_dropped():
+def test_expiry_is_the_next_midnight_and_past_days_are_dropped():
     message = "이번 주만 10시에 해 줘. 어제는 9시였어"
     changes = pick(
         message, said("이번 주만 10시", True, "2026-12-27"), said("어제는 9시", True, "2026-12-23")
     )
     (memory,) = changes.remember
-    assert memory.expires_at.isoformat() == "2026-12-27T23:59:59.999999+09:00"
+    assert memory.expires_at.isoformat() == "2026-12-28T00:00:00+09:00"
 
 
 def test_forgetting_needs_an_explicit_request():
@@ -176,7 +217,8 @@ def test_words_from_one_conversation_reach_a_new_one_until_forgotten(reopen):
             third = await use_memory(
                 task_for(owner, "매운 거 얘기는 잊어 줘"), uuid4(), forget, storage.store
             )
-            assert third.context.memories == [] and "나는 매운 걸 못 먹어" in third.note
+            assert third.context.memories == []
+            assert "1건을 삭제했습니다" in third.note and "매운" not in third.note
             assert await MemoryStore(storage.store, owner).load() == {}
 
     asyncio.run(scenario())
