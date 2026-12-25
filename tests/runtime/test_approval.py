@@ -494,6 +494,42 @@ def test_other_calls_wait_for_the_approved_result(reopen, monkeypatch, bank):
     assert "보류" in held.text and len(bank.sent) == 1
 
 
+@pytest.mark.parametrize(
+    "status", [ApprovalStatus.APPROVED, ApprovalStatus.REJECTED, ApprovalStatus.EXPIRED]
+)
+def test_approval_result_survives_missing_deferred_tool(reopen, monkeypatch, bank, status):
+    model = script([call("look", "query"), call("pay", "transfer", amount=3)], "완료")
+    use(monkeypatch, model, bank.spec())
+
+    async def scenario():
+        async with reopen() as storage:
+            run = start(storage)
+            await run.worker
+            assert run.waiting and not bank.sent
+            await run.suspend()
+
+        # 재개 시 조회 후보가 달라져도 보류했던 조회를 다시 찾거나 실행하지 않는다.
+        monkeypatch.setattr(runs.Run, "_tools", lambda self: ([bank.spec()], []))
+        async with reopen() as storage:
+            restored = (await runs.restore_runs(storage, None))[run.id]
+            assert restored.decide(status)
+            await restored.worker
+            assert restored.result.status == TaskStatus.COMPLETED
+            expected_calls = 1 if status == ApprovalStatus.APPROVED else 0
+            assert restored.summary.tool_calls == len(bank.sent) == expected_calls
+
+    asyncio.run(scenario())
+    assert model.ainvoke.await_count == 2
+    replies = [m for m in model.ainvoke.await_args.args[0] if isinstance(m, ToolMessage)]
+    assert [(m.tool_call_id, m.name) for m in replies] == [("query", "look"), ("transfer", "pay")]
+    assert "보류" in replies[0].text
+    result = tool_result(model, "transfer")
+    if status == ApprovalStatus.APPROVED:
+        assert result["outcome"] == "succeeded" and result["data"] == {"amount": 3}
+    else:
+        assert result["outcome"] == "failed" and result["data"] == {"approval": status.value}
+
+
 @pytest.mark.parametrize("wrong_operation", [False, True])
 def test_invalid_arguments_and_unverified_result(reopen, monkeypatch, bank, wrong_operation):
     if not wrong_operation:

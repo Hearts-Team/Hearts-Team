@@ -60,7 +60,7 @@ from app.core.usage import active_usage
 
 from .clarification import QUESTION_RULES, QuestionInput, ask_user, clarify
 from .state import AgentState
-from .steps import ToolDispatcher, argument_error
+from .steps import ToolDispatcher, argument_error, pending_calls
 from .trace import EventHandler, RunTrace
 
 logger = logging.getLogger(__name__)
@@ -528,14 +528,10 @@ class AgentRuntime:
             return "ask"
         return "call" if calls else "stop"
 
-    def _approval_call(self, state: AgentState) -> ToolCall:
-        """한 번에 하나만 승인받는다. 같은 응답에서 먼저 요청한 도구를 고른다."""
-        reply = next(m for m in reversed(state["messages"]) if isinstance(m, AIMessage))
-        return next(c for c in reply.tool_calls if self.specs[c["name"]].needs_approval)
-
     async def _propose(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
         """승인안을 만들어 저장한다. 외부 작업은 하지 않는다."""
-        call = self._approval_call(state)
+        calls = state["messages"][-1].tool_calls
+        call = next(c for c in calls if self.specs[c["name"]].needs_approval)
         name = call["name"]
         spec = self.specs[name]
         # 승인 결과에 의존할 수 있는 나머지 요청은 결과를 받은 모델이 인자를 다시 결정한다.
@@ -546,7 +542,7 @@ class AgentRuntime:
                 tool_call_id=other["id"],
                 name=other["name"],
             )
-            for other in state["messages"][-1].tool_calls
+            for other in calls
             if other["id"] != call["id"]
         ]
 
@@ -621,6 +617,11 @@ class AgentRuntime:
         """승인한 값으로 한 번만 실행하고, 거절과 만료도 같은 형식으로 모델에 돌려준다."""
         approval = Approval.model_validate(state["approval"])
         action = approval.action
+        # 보류한 호출에는 이미 응답했다. 재개 시 도구 목록이 달라져도 원래 호출 ID를 쓴다.
+        pending = pending_calls(state)
+        if len(pending) != 1 or pending[0]["name"] != action.tool_name:
+            raise ValueError("승인안과 응답을 기다리는 도구 호출이 일치하지 않습니다.")
+        call_id = pending[0]["id"]
         trace = runtime.context
         if approval.status == ApprovalStatus.APPROVED:
             recovering, trace.recovering = trace.recovering, False
@@ -649,7 +650,7 @@ class AgentRuntime:
             )
         message = ToolMessage(
             result.model_dump_json(exclude={"operation_id"}),
-            tool_call_id=self._approval_call(state)["id"],
+            tool_call_id=call_id,
             name=action.tool_name,
         )
         return {"messages": [message], "approval": None}
