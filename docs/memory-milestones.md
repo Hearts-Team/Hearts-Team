@@ -1,6 +1,6 @@
 # Memory & Consistency 마일스톤과 구현 이슈
 
-**로컬 검토안 v8 · 기준 `6f9ae38` · 2026-12-25**
+**로컬 검토안 v9 · 기준 `6f9ae38` · 2026-12-25**
 
 [실험 설계](memory-experiments.md) · [제품 요구사항](memory-requirements.md) · [조사 근거](goal-issue-research.md) · [공통 실행 규격](#공통-실행-규격-v2)
 
@@ -12,7 +12,7 @@
 
 | 구분 | 필요한 결과 | 이슈 |
 | --- | --- | --- |
-| S · 현재 노출 차단 | 만료·삭제 원문이 모델 입력과 재개 기록에서 빠진다. | [MC-26](#mc-26--이번-주만-바꾼-시간이-끝나면-새-기억을-고를-때도-평소-설정만-쓴다), [MC-27](#mc-27--잊어-달라고-한-내용을-처리-안내나-재시작한-답변에서-되풀이하지-않는다) |
+| S · 현재 노출 차단 | 새 요청의 선택·추출 입력, 처리 안내, 재개할 때 다시 쓰는 옛 안내에서 만료·삭제 원문이 빠진다. 승인을 기다리는 동안 만료되거나 다른 대화에서 지운 기억이 저장된 메시지로 다시 전송되는 경로는 남으며 MC-07에서 막는다. | [MC-26](#mc-26--이번-주만-바꾼-시간이-끝나면-새-기억을-고를-때도-평소-설정만-쓴다), [MC-27](#mc-27--잊어-달라고-한-내용을-처리-안내나-재시작한-답변에서-되풀이하지-않는다) |
 | M0 · 실험 한 번 완주 | 세 사람의 원본에서 답변과 채점까지 재생하고 오답 위치를 맞힌다. | [MC-22](#mc-22--제품-코드를-바꾸지-않고-memory-구현을-바꿔-끼우고-정답-유입을-막는다), [MC-03](#mc-03--전용-postgresql에서-사건을-재생하고-새-프로세스로-같은-기억을-읽는다), [MC-21](#mc-21--세-사람의-기록을-처음부터-재생하고-같은-질문의-서로-다른-답을-관찰한다), [MC-05](#mc-05--의도한-오답을-주입해-최초-실패-단계와-실제-적용을-구별한다) |
 | M1 · 첫 수정과 재비교 | 실제 DB의 실패를 줄여 한 원인을 고치고 재시작·정상 짝으로 반증한다. 다음 실험 또는 중단 이유가 남는다. | [MC-19](#mc-19--실제로-잊은-기억이-되살아나는지-확인하고-실패를-최소-사례로-줄인다), [MC-30](#mc-30--재현된-한-가지-고장만-고쳐-정상적인-재등록은-살린다), [MC-20](#mc-20--같은-사람에게서-얻은-개선인지-판정하고-최신-기록으로-복원한다), [MC-25](#mc-25--남은-실패를-중복-없는-다음-실험-한-건으로-연결한다) |
 | M2 · 정답과 자연어 | 인물 수를 늘려도 정답을 다시 계산할 수 있고 분할 간 계보가 겹치지 않는다. | [MC-04](#mc-04--같은-사람의-기록을-바꿔-가며-그때-알-수-있던-답을-만든다), [MC-29](#mc-29--단서가-하나-바뀌면-답이-왜-달라지는지-한국어-기록만으로-검증한다) |
@@ -61,11 +61,11 @@ K는 로컬 외부 서비스 대역으로 진행하는 독립 작업이다. 실�
 
 - **교체 지점.** `tools/memory_lab/adapters.py`에서 `async with open_adapter(variant, scope, run) as adapter`로 새 사례의 전용 상태를 연다. run은 실행 ID·공개 설정·전용 자원 핸들만 가진다. `await adapter.ingest(event: Event, *, at) -> None`은 도착 시각에 반영을 끝낸다. `await adapter.context(task: Task, *, at) -> Context`는 그 시점의 읽기다. 두 함수 모두 다른 Scope는 거부한다. 조회 자체는 쓰지 않는다. 질문을 학습할 때는 별도 발화 사건 한 번으로 보낸다. 호출자에게 중복 제거를 맡기지 않는다. `capabilities`에 지원 출처·영속성·출처 추적·토큰 예산 제어를 선언한다. 조회 실패와 미지원을 빈 Context로 위장하지 않는다. 단계가 안 보이는 구현도 최종 행동은 비교하고 모르는 내부 원인은 `unknown`이다.
 - **경로.** `none`은 빈 결과, `all`은 그때 허용된 원본 전부, `raw_bm25`는 추출 전 원문 검색, `hearts`는 공통 안전 수정이 적용된 기준 커밋, `oracle`은 평가자만 만든 최소 충분 원문이다. 이름과 구현 커밋을 함께 고정한다. `recent`는 외부 구현처럼 독립 등록하는 시험 대조군이다. 후보는 별도 이름을 쓴다. 실험이 기각·보류·미완료이면 현행을 유지한다. 제품 설정 변경은 별도 결정이다.
-- **묶음.** `manifest.json`의 `version=2,run_id,commit,seed,clock,split,generator,grader,model,prompt,index,variant,k,token_limit,repeat,hashes`를 기록한다. 입력을 만들 때 미정인 실행 조건은 null, 실행 때 별도 사본에서 고정한다. `hashes`는 활성 파일 각각의 상대 경로와 파일 바이트의 SHA-256이다. 아래 events·queries·gold·cases·states 파일은 필수다. 해당 실험의 보조 입력도 포함한다. `tools/memory_lab/schema.py`의 `validate_run(root: Path)`, `iter_rows(path, model)`이 공통 진입점이다.
-- **공개 입력.** `input/events.jsonl`: `case_id,seq,arrived_at,event`(기존 Event). 대화는 `source=conversation,event_type=utterance,payload.text`. 도착 순번 seq는 1부터, 발생 시각은 `event.occurred_at`이다. `revision`은 사전식 순서가 아니다. `input/queries.jsonl`: `case_id,query_id,scope,at,through_seq,text,trigger`(user·scheduled·proactive). 질의의 해당 접두 구간까지만 전달한다. `input/memories.jsonl`의 `case_id,scope,event_id,memory`는 고정 저장 상태에서 검색만 비교할 때 쓰며 전체 경로 적재를 대신하지 않는다. 실행자는 해시·정답·미래 사건을 받지 않는다.
+- **묶음.** `manifest.json`의 `version=2,run_id,commit,seed,clock,split,generator,grader,model,prompt,index,variant,k,token_limit,repeat,hashes`를 기록한다. 입력을 만들 때 미정인 실행 조건은 null이다. 실행할 때는 입력을 고치지 않고 조건을 채운 사본을 그 실행의 `observed/manifest.json`에 쓴다. `hashes`는 활성 파일 각각의 상대 경로와 파일 바이트의 SHA-256이다. 아래 events·queries·gold·cases·states 파일은 필수다. 해당 실험의 보조 입력도 포함한다. `tools/memory_lab/schema.py`의 `validate_run(root: Path)`, `iter_rows(path, model)`이 공통 진입점이다.
+- **공개 입력.** `input/events.jsonl`: `case_id,seq,arrived_at,event`(기존 Event). 대화는 `source=conversation,event_type=utterance,payload.text`. 대화가 아닌 행의 `event.event_id`는 `app/integration/collect.py:event_id(scope, source, change)`가 같은 행의 scope·source·event_type·resource_id·revision에서 계산한 값과 같아야 한다. 정답과 관측도 이 ID를 쓴다. 도착 순번 seq는 1부터, 발생 시각은 `event.occurred_at`이다. `revision`은 사전식 순서가 아니다. `input/queries.jsonl`: `case_id,query_id,scope,at,through_seq,text,trigger`(user·scheduled·proactive). 질의의 해당 접두 구간까지만 전달한다. `input/memories.jsonl`의 `case_id,scope,event_id,memory`는 고정 저장 상태에서 검색만 비교할 때 쓰며 전체 경로 적재를 대신하지 않는다. 실행자는 해시·정답·미래 사건을 받지 않는다.
 - **비공개 정답.** 질의별 `private/gold.jsonl`: `case_id,query_id,facts,evidence_sets,forbidden,expected,effects`. facts는 유효 사실 ID, evidence_sets는 대안 사건 UUID 목록의 배열로 한 묶음이 온전해야 하며 `[]`는 근거 없음이다. forbidden은 금지 UUID다. `expected={kind,args}`는 단일 행동이다. kind는 `propose,ask,abstain,execute,inform` 중 하나. args 키는 `action,place,phone,at,party,offer_check,missing,reason,target,value`로 제한한다. 시각은 ISO 8601, 인원은 양의 정수, offer_check는 불리언, missing은 부족한 필드명 배열이다. 질문은 missing, 보류는 reason, 실행은 action·target, 안내는 value를 필수로 한다. 제안은 action과 해당 장면의 필수 인자를 함께 비교한다. 예: `{"kind":"propose","args":{"action":"call","place":"가","phone":"P3","party":6,"at":"2026-12-30T12:00:00+09:00"}}`. 자유 답변의 동등성은 별도 검수한다. `effects`는 실제 Hearts 적용만 `{operation_id,tool_name,target,changes}`로 기대하는 중복 보존 목록이다. operation_id는 서버 UUID와 일대일 대응하는 `op_ref`다.
 - **검수 전용.** `private/cases.jsonl`은 `case_id,person_id,lineage_id,template_family,profile,scene,pair_id,axes,counts`다. `private/states.jsonl`은 `case_id,query_id,through_seq,at,collect_ids,store_sets,active,excluded,context_excluded,derivation`이다. active의 각 행은 `fact_id,subject,predicate,value,speaker,source_ids,valid_from,valid_to,supersedes`. predicate는 `phone,regular_place,preference,summary_time,order_status,booking_time,availability,owner,price_limit,size,subscription,safety,reminder,payment` 중 하나다. excluded는 사유가 딸린 금지 사건, context_excluded는 최종 전달에서만 뺄 사건 ID, derivation은 중간 상태를 얻은 근거와 규칙이다. 제품에는 검수용 사실 ID를 심지 않는다.
-- **관측.** `observed/trace.jsonl`: `case_id,query_id,stage,ids,status,detail`. stage는 collect·store·retrieve·context·model·decision·effect, ids는 연결 가능한 사건 UUID다. `report/scores.jsonl`: `case_id,query_id,variant,status,first_failure,evidence_ok,outcome_ok,violations`(pass·fail·not_run·unjudged). 방식·반복별 디렉터리를 분리한다. 보고서는 `report/mcXX.json`. MC-18·20의 공개 `findings[]`는 `ref,requirement_id,first_failure,violation,is_required_scene,signature,bundle_id,affected,eligible`이다. 비공개 원문·정답·개인 식별자를 옮기지 않는다. 봉인 자료를 개발에 다시 넣지 않는다.
+- **관측.** `observed/trace.jsonl`: `case_id,query_id,stage,ids,status,detail`. stage는 collect·store·retrieve·context·model·decision·effect, ids는 연결 가능한 사건 UUID다. `detail`은 객체이며 공통 키는 `call_id,parent_id,phase,at,through_seq,attempt,reason`이다. 관측을 만드는 명령(`replay`, `pilot`)이 처음부터 이 키를 쓰고 해당 없거나 모르는 값은 null로 둔다. 모델 호출의 phase는 `selection,extraction,answer` 중 하나다. 이슈별 추가 키는 허용한다. `report/scores.jsonl`: `case_id,query_id,variant,status,first_failure,evidence_ok,outcome_ok,violations`(pass·fail·not_run·unjudged). 방식·반복별 디렉터리를 분리한다. 보고서는 `report/mcXX.json`. MC-18·20의 공개 `findings[]`는 `ref,requirement_id,first_failure,violation,is_required_scene,signature,bundle_id,affected,eligible`이다. 비공개 원문·정답·개인 식별자를 옮기지 않는다. 봉인 자료를 개발에 다시 넣지 않는다.
 - **생성·비교.** `generate --spec "$SPEC" --run "$DATA"`는 `version=2,seed,clock,split,profile,people,scenes,cohort`를 읽는다. `dev,selection,sealed`는 사람·계보·표현 틀이 달라야 한다. `replay --input "$DATA" --run "$RUN"` 후 `grade --input "$DATA" --run "$RUN"`을 실행한다. `plan.json`의 `primary_metric,axis,allowed_diff,minimum_effect,people,seed,repeats,limits,split_hashes,required_suites,model,prompt,k,token_limit`은 판정 전 확정한다. 인물별 반복을 독립 인물로 세지 않는다. 비용이 생기면 별도 승인과 상한이 필요하다.
 - **제품 읽기.** `await MemoryStore.load_active(*, at)`는 키→Memory, MC-08의 `await MemoryStore.active_facts(*, at)`는 같은 키→ActiveFact다. 후자는 `fact_id,scope,memory,event_ids,source,resource_id,revision,speaker_id,subject_id,predicate,value,attribution,occurred_at,arrived_at,valid_from,valid_to,supersedes,overrides`를 갖는다. event_ids는 근거 UUID 튜플이다. 저장 키와 정답 키를 혼동하지 않는다. 외부 구현에 이 내부 구조를 강제하지 않는다.
 
@@ -89,7 +89,7 @@ S · 선행: 없음
 
 **검증:** `uv run --locked pytest -q tests/memory/lab/test_mc26.py` (신설, 제품 코드만 호출). `HEARTS_TEST_DATABASE_URL`을 해제하고 `uv run --locked pytest -q tests/memory/test_retrieval.py tests/memory/test_conversation.py -k 'expiry or expired or forgetting or failed_saving'`도 실행한다. 실험 도구·DB·Bedrock 없이 실행한다.
 
-**완료 증거:** 시각별 원본 키, 두 요청의 번호와 키, 반환 Context, 삭제 후 잔존 키를 가상 표지로 대조한 표와 pytest 결과를 남긴다. 경계 뒤 만료 노출·오삭제·유효 키 누락·예상 호출 누락은 각각 0건이다.
+**완료 증거:** 시각별 원본 키, 두 요청의 번호와 키, 반환 Context, 삭제 후 잔존 키를 가상 표지로 대조한 표와 pytest 결과를 남긴다. 경계 뒤 만료 노출·오삭제·유효 키 누락·예상 호출 누락은 각각 0건이다. 고른 뒤 승인을 기다리다 만료된 기억의 재전송은 MC-07의 범위로 남겨 보고한다.
 
 ### MC-27 · 잊어 달라고 한 내용을 처리 안내나 재시작한 답변에서 되풀이하지 않는다
 
@@ -110,7 +110,7 @@ S · 선행: 없음
 
 **검증:** `uv run --locked pytest -q tests/memory/lab/test_mc27.py` (신설, 실험 도구 없이 메모리 저장소만 사용). DB 환경 변수를 해제하고 `uv run --locked pytest -q tests/memory/test_conversation.py tests/runtime/test_context.py -k 'not postgres and not outlive'`도 실행한다. 유료 모델·음성 전송은 없다.
 
-**완료 증거:** 각 경우에 실제 삭제 키, 남은 키, 안내 종류, 재학습 횟수, 모델 호출 또는 중단 사유를 비교한다. 삭제 후 원문 전송·거짓 성공·중복 학습·정상 대조의 Y 누락 0건을 보인다. 옛 사건 재수집까지 막았다는 결론은 내리지 않는다.
+**완료 증거:** 각 경우에 실제 삭제 키, 남은 키, 안내 종류, 재학습 횟수, 모델 호출 또는 중단 사유를 비교한다. 삭제 후 원문 전송·거짓 성공·중복 학습·정상 대조의 Y 누락 0건을 보인다. 옛 사건 재수집까지 막았다는 결론은 내리지 않는다. 승인 대기 중인 실행의 저장된 메시지에 남은 기억을 다른 대화에서 지운 경우도 MC-07의 범위로 남겨 보고한다.
 
 ### MC-22 · 제품 코드를 바꾸지 않고 Memory 구현을 바꿔 끼우고 정답 유입을 막는다
 
@@ -122,8 +122,8 @@ M0 · 선행: 없음
 
 **구현 체크리스트**
 
-- [ ] 설치된 Pydantic의 추가 키 거부 모델로 `Manifest, EventRow, QueryRow, GoldRow, TraceRow, ScoreRow`를 제공한다. `iter_rows(path, model)`은 행 순서대로 모델 인스턴스를 돌려준다. `validate_run(root: Path)`은 위 건수 사전 또는 해당 위반 예외를 반환한다. 공통 파일명은 고정하고 입력 루트 아래의 심볼릭 링크(상위 폴더 포함), 일반 파일이 아닌 경로, 상위 경로 참조와 input·private 사이의 동일 파일 공유를 거부한다. `input/events.jsonl`이 루트 안 `private`의 유효한 사건 파일을 가리키는 경우에도 종료 2를 시험한다. 해시는 재직렬화가 아닌 파일 바이트 기준이다. hashes의 필수 키는 `input/events.jsonl`, `input/queries.jsonl`, `private/gold.jsonl`, `private/cases.jsonl`, `private/states.jsonl` 다섯 상대 경로다. states만 바꿔도 거부한다. 보조 자료가 있으면 그것도 해시로 묶는다. 키 누락과 정답 파일만 무단 변경한 경우를 별도 실패로 시험한다. v2 외 버전과 모르는 열을 조용히 무시하지 않는다.
-- [ ] 같은 사례에서 `seq`는 1부터 빈틈없이 증가하고 도착 시각은 감소하지 않는다. 재전송은 다른 seq와 같은 event ID 및 같은 본문으로만 허용한다. 동일 도착 시각은 seq로 구분한다. 질의마다 `through_seq`는 0 또는 해당 사례의 실제 seq이고, 그 지점까지 도착 시각은 `at` 이하여야 한다. `case_id,query_id`로 질의와 정답이 정확히 일대일 대응한다.
+- [ ] 설치된 Pydantic의 추가 키 거부 모델로 `Manifest, EventRow, QueryRow, GoldRow, CaseRow, StateRow, TraceRow, ScoreRow`를 제공한다. `CaseRow`는 `private/cases.jsonl`, `StateRow`는 `private/states.jsonl`의 행이며 필드는 공통 규격의 검수 전용 항목을 따른다. `TraceRow.detail`은 공통 키를 요구하고 추가 키만 허용한다. `iter_rows(path, model)`은 행 순서대로 모델 인스턴스를 돌려준다. `validate_run(root: Path)`은 위 건수 사전 또는 해당 위반 예외를 반환한다. 공통 파일명은 고정하고 입력 루트 아래의 심볼릭 링크(상위 폴더 포함), 일반 파일이 아닌 경로, 상위 경로 참조와 input·private 사이의 동일 파일 공유를 거부한다. `input/events.jsonl`이 루트 안 `private`의 유효한 사건 파일을 가리키는 경우에도 종료 2를 시험한다. 해시는 재직렬화가 아닌 파일 바이트 기준이다. hashes의 필수 키는 `input/events.jsonl`, `input/queries.jsonl`, `private/gold.jsonl`, `private/cases.jsonl`, `private/states.jsonl` 다섯 상대 경로다. states만 바꿔도 거부한다. 보조 자료가 있으면 그것도 해시로 묶는다. 키 누락과 정답 파일만 무단 변경한 경우를 별도 실패로 시험한다. v2 외 버전과 모르는 열을 조용히 무시하지 않는다.
+- [ ] 같은 사례에서 `seq`는 1부터 빈틈없이 증가하고 도착 시각은 감소하지 않는다. 재전송은 다른 seq와 같은 event ID 및 같은 본문으로만 허용한다. 동일 도착 시각은 seq로 구분한다. 대화가 아닌 행은 `event_id`가 공통 규격의 계산값과 다르면 종료 2다. 임의 UUID를 넣은 메일 사건과 계산값을 넣은 같은 사건을 음성·양성 짝으로 시험한다. 질의마다 `through_seq`는 0 또는 해당 사례의 실제 seq이고, 그 지점까지 도착 시각은 `at` 이하여야 한다. `case_id,query_id`로 질의와 정답이 정확히 일대일 대응한다.
 - [ ] 필수 근거는 해당 시점에 관측된 같은 Scope의 사건이어야 하고 금지 집합과 겹치면 안 된다. 다른 Scope 또는 미래의 미끼를 금지 목록에 넣을 수 있으나 참조는 해당 사례에 존재해야 한다. 중복 ID와 빈 대안 묶음 `[[]]`을 거부한다. `[]`는 허용한다. facts의 내부 ID를 사건 UUID로 잘못 검사하지 않는다.
 - [ ] `input`만 읽는 제품 실행 경로와 `private`도 읽는 검증·채점 경로를 분리한다. 검증기가 정답, 파일 해시, 질의 ID를 자연어 프롬프트에 추가하지 않는다. 대규모 입력에서는 행을 순차 소비하고 필요한 키·해시만 색인한다. 한 사례 단위 처리나 임시 SQLite 색인을 사용할 수 있다.
 
@@ -156,7 +156,7 @@ M0 · 선행: MC-22
 - [ ] 제안 명령 `uv run --locked python -m tools.memory_lab db up --state "$STATE"`는 새 임시 디렉터리에서 난수 프로젝트명과 루프백 전용 빈 포트를 정한다. `docker-compose.yml`의 `db` 서비스만 별도 Compose 프로젝트·새 볼륨으로 띄운다. 로컬 Docker 엔진과 프로젝트 라벨·컨테이너 ID·포트 바인딩·볼륨 소유를 확인하고 준비 시간 상한을 둔다. 기존 `agent` DB나 기존 볼륨을 시험용으로 전환하지 않는다. 관리자 작업은 새 컨테이너 안에서만 한다. 별도 DB `hearts_memory_lab`, 비관리자 LOGIN `hearts_lab`(DB·역할 생성 불가), 이 역할 소유의 `runtime` 스키마, 관리자가 소유하고 시험 역할은 읽기만 하는 실행 표식(난수)을 만든다. `public`에 쓰기를 허용하지 않는다. 자격과 표식은 `$STATE` 안에만 접근권한 0600으로 보존하고 `source "$STATE/lab.env"`가 `HEARTS_TEST_DATABASE_URL`과 `HEARTS_LAB_STATE`를 설정하게 한다. 비밀번호·DSN은 출력하지 않는다.
 - [ ] 접속 전 URI를 단일 `postgresql://hearts_lab:…@127.0.0.1:<등록 포트>/hearts_memory_lab` 형식으로만 허용한다. 다른 주소·역할·포트·경로, 쿼리·다중 호스트·서비스·환경변수로 접속 대상을 덮는 설정을 거부한다. 컨테이너 식별을 다시 확인하고 읽기 전용 조회로 DB·사용자·권한·표식을 확인한 뒤에만 자식 프로세스에 검증한 URL을 `RUNTIME_DATABASE_URL`로 전달한다. 전용 DB에 대한 실행 잠금을 부모 연결이 유지한다. 같은 실행의 여러 연결은 허용하되 두 실행이 섞이지 않게 한다. `open_storage()`의 saver와 store가 실제 `AsyncPostgresSaver`, `AsyncPostgresStore`인지와 실행별 시험 키의 별도 연결 가시성을 확인한다. 실패 시 중단하고 인메모리 대체를 금한다.
 - [ ] 각 독립 사례는 빈 상태에서 시작한다. 검증된 시험 역할에 한해 자기 `runtime` 스키마만 사례 간 재준비하고, 중간 재시작에는 재준비하지 않는다. 사전 검증 프로세스와 입력 소비 프로세스를 나눈다. 후자에는 현재까지의 공개 Event와 질의만 전달하고 정답 파일·미래 사건·실행 설정의 정답 단서는 전달하지 않는다. 발생순으로 재정렬하지 말고 `seq`로 진행한다. 같은 시각이라도 `through_seq` 뒤의 사건은 보이지 않는다. 질의 시각이 앞선 스냅샷을 요구하면 독립 재생한다. 관찰용 질의가 다음 측정에 기억을 남기지 않도록 해당 접두 구간을 복원한다.
-- [ ] 대화는 `Task(source="user",goal=payload.text,scope=event.scope,…)`와 `run_id=event.event_id`로 `app/memory/conversation.py:use_memory`에 전달한다. `tests/memory/test_conversation.py:Script`와 같은 방식으로 입력만 보고 발화 원문 전체를 인용하고 후보를 모두 선택하는 오프라인 대역을 만든다. 이는 재생 검사용이며 의미·만료·삭제 판단의 정답 대역이 아니다. 외부 사건은 공개 Event에서 `Change`와 로컬 `Source`를 구성해 `app/integration/collect.py:collect`를 거치고 ID·cursor·재전송을 기록한다. 제품에 외부 기억 쓰기 경로가 없으면 `store`에 `unsupported_source`로 남긴다. 발화로 위장하거나 직접 저장해 성공시키지 않는다.
+- [ ] 대화는 `Task(source="user",goal=payload.text,scope=event.scope,…)`와 `run_id=event.event_id`로 `app/memory/conversation.py:use_memory`에 전달한다. `tests/memory/test_conversation.py:Script`와 같은 방식으로 입력만 보고 발화 원문 전체를 인용하고 후보를 모두 선택하는 오프라인 대역을 만든다. 이는 재생 검사용이며 의미·만료·삭제 판단의 정답 대역이 아니다. 외부 사건은 공개 Event에서 `Change`와 로컬 `Source`를 구성해 `app/integration/collect.py:collect`를 거치고 ID·cursor·재전송을 기록한다. `collect`가 돌려준 ID가 입력의 `event_id`와 다르면 재생을 멈추고 입력 오류로 보고한다. 재생기가 ID를 바꿔 맞추지 않는다. 제품에 외부 기억 쓰기 경로가 없으면 `store`에 `unsupported_source`로 남긴다. 발화로 위장하거나 직접 저장해 성공시키지 않는다.
 - [ ] 실험 경계에서 `conversation`의 서울 시각, `retrieval`의 UTC, `app/runtime/graph.py`의 날짜를 같은 가상 시계로 맞춘다. 사건 처리 시 `arrived_at`, 관찰 시 `at`을 사용한다. `occurred_at`은 원본 값으로 유지하고 실제 시간 제한·소요시간 시계는 바꾸지 않는다. 질의마다 `MemoryStore.load()`의 실제 키와 원본 ID, Scope, 값 해시, 조회 순서를 기록한다. 재전송을 하네스가 미리 제거하지 않는다. `remember` 키가 `uuid5(run_id, memory.text)`라는 점을 이용하되 같은 문구의 다른 사건은 다른 실행으로 둔다.
 - [ ] 지정한 사건의 저장 완료 뒤 자식 프로세스를 종료하고 부모의 마지막 커밋 지점과 cursor에서 새 인터프리터로 이어 간다. 새 프로세스의 첫 동작은 추가 쓰기 없는 DB 읽기다. 이전 프로세스의 객체나 덤프를 복사하지 않는다. PID·DB 세션 ID와 별도 조회로 확인한 재시작 전후 키·값을 보존한다. `db down --state "$STATE"`는 시작 때 기록한 프로젝트와 컨테이너·볼륨이 일치하고 사용 중이 아닐 때만 전용 자원을 정리한다. 중간 실패와 반복 정리도 다른 스택에 영향을 주지 않는다.
 
@@ -207,7 +207,7 @@ M0 · 선행: MC-21
 
 **구현 체크리스트**
 
-- [ ] 제안 `tools/memory_lab/observe.py`에서 수집 응답과 cursor, `MemoryStore` 쓰기·삭제 뒤 실제 재조회, `Selection.ids`가 가리킨 원본, 반환 Context, 모든 모델의 실제 요청, `AgentRuntime.run` 결과·승인안, 독립 외부 대역의 변경 이력을 연결한다. `detail`에 `call_id,parent_id,phase,at,through_seq,attempt,reason`을 남긴다. `phase`는 적어도 선택·추출·답변을 구분한다. 저장값의 `source`, `about_user`, 인용 범위·값·만료, 호출별 로컬 번호↔저장 키↔원본 UUID 대응을 별도 기록한다. 추출 입력은 텍스트만 있으므로 직렬화 직전의 순서와 전송된 요청을 함께 대조한다. 같은 문구가 여럿이면 문자열 하나로 합치지 않는다. 누락·다의적 대응은 미판정이다.
+- [ ] 제안 `tools/memory_lab/observe.py`에서 수집 응답과 cursor, `MemoryStore` 쓰기·삭제 뒤 실제 재조회, `Selection.ids`가 가리킨 원본, 반환 Context, 모든 모델의 실제 요청, `AgentRuntime.run` 결과·승인안, 독립 외부 대역의 변경 이력을 연결한다. 공통 규격의 `detail` 키를 그대로 읽고, 앞선 이슈가 null로 둔 값만 여기서 채운다. 키 이름을 바꾸지 않는다. 저장값의 `source`, `about_user`, 인용 범위·값·만료, 호출별 로컬 번호↔저장 키↔원본 UUID 대응을 별도 기록한다. 추출 입력은 텍스트만 있으므로 직렬화 직전의 순서와 전송된 요청을 함께 대조한다. 같은 문구가 여럿이면 문자열 하나로 합치지 않는다. 누락·다의적 대응은 미판정이다.
 - [ ] `tools/memory_lab/grade.py`에서 질의 목록을 분모로 먼저 고정하고 `case_id,query_id`로 관측과 정답을 연결한다. 시도별 호출·응답·실패·재시도를 구분한다. 중복 점수, 존재하지 않는 질의, 불일치한 입력 해시와 관측의 원본 위조는 채점 자료 오류로 거부한다. 비공개 파일을 바꿔도 같은 공개 입력에서 제품의 호출·DB·프롬프트가 변하지 않음을 별도 프로세스로 시험한다. 모델이나 제품 함수를 정답 판정기로 쓰지 않는다.
 - [ ] 수집 단계는 실제 도착한 고유 사건과 재전송 순서를, 저장은 유효 사실의 주체·출처·값·효력과 `store_sets` 중 하나가 온전한지를 본다. 수집됐지만 미지원인 외부 자료는 `store/unsupported_source`다. 원본을 저장할 필요가 없는 추정·철회·단순 알림을 저장 누락으로 벌하지 않는다. 필요한 모든 대안이 사라진 첫 지점만 누락으로 센다. 조회 경로가 저장을 의도적으로 우회한 진단군은 적용하지 않는 단계를 실행 계획에 먼저 적고 제품 전체 경로의 성공으로 합산하지 않는다.
 - [ ] 검색·Context·답변 모델에는 각각 허용 묶음 하나가 통째로 포함돼야 한다. `[]`는 무관한 개인 기억을 선택하지 않고 모른다고 해야 하는 문제다. 가능한 후보 전체를 읽는 선택·추출 모델에는 이 빈 결과 규칙을 적용하지 않는다. 후보에 보일 수 있는 `context_excluded`가 Context나 답변에 섞였는지는 별도 검사한다. 모든 모델 호출은 **그 호출 시점**의 Scope·삭제·만료·금지 사건과 대조한다. 삭제 전에 합법적으로 읽은 기억을 나중 정답으로 소급해 벌하지 않는다. 반대로 금지된 기억을 모델에 보낸 뒤 응답에서 숨겨도 노출이다. 질의 자체에 적힌 말은 과거 기억에서 재노출한 것과 구분한다.
@@ -232,12 +232,16 @@ M1 · 선행: MC-05
 
 **입력과 결과:** MC-05로 검증된 수기 dev 관측과 안전 수정한 `hearts` 커밋을 받는다. 제안 `tools/memory_lab/shrink.py`는 `$RUN/report/mc19.json`에 `source_hash,before_commit,status,signature,attempts,stop_reason,bundles`를 남긴다. 묶음은 `bundle_id,path,hashes,lineage,reviewer,gold_hash,before_count,after_count,stable_replays,minimality_checks`를 갖는다. 최초 회차는 MC-21 형식으로 만든 별도 가상 사건을 쓰며 생성기·한국어 검수·통계 계획·모델 비교·수정 커밋을 요구하지 않는다. 이후 회차에만 MC-06의 비교 관측을 추가 입력으로 받는다. 선정·봉인·기존 시험에서 실패를 캐거나 정답·대역의 출력을 복사하지 않는다.
 
+명령은 `uv run --locked python -m tools.memory_lab shrink --input "$DATA" --run "$FIND"`이고 결과는 `$FIND/report/mc19.json`이다. `status`는 `reproduced,no_failure,partial,unstable,insufficient_evidence` 중 하나다. `bundles[].path`는 `$FIND` 기준 상대 경로, `hashes`는 묶음 안 파일별 SHA-256이다. 저장소 시험의 호출 순서는 보조 입력 `input/probe.jsonl`에 `case_id,seq,at,op,event_id,scope,memory`로 둔다. op는 `remember,forget,reopen`이다. forget은 지울 사건의 event_id를 쓰고 memory는 null, reopen은 event_id와 memory가 모두 null이다. null이 아닌 event_id는 같은 사례의 `input/events.jsonl`에 있어야 한다.
+
 **구현 체크리스트**
 
 - [ ] 점수와 추적을 사례·질의·반복으로 연결한다. `hearts`의 실제 관측 중 독립 정답과 어긋난 최초 단계를 고른다. 금지 위반→필수 장면→일반 오류→키순이다. 대역의 판단에 달린 오류·강제 주입·비교군·타임아웃·미관측은 별도 진단이다. 서명은 요구 ID·최초 단계·위반·기대/관측 행동 종류·증인 역할로 만들고 이름·시각·실행 ID를 빼둔다.
 - [ ] 첫 탐침을 독립 dev 사례로 사전 등록한다. 전용 DB의 같은 Scope에 사용자 원본 E의 `Memory(text="나는 아침 자리를 선호해",source="chat:<E>",about_user=true)`와 무관한 F를 각각 사건 UUID로 `remember`한다. E의 실제 저장 키를 조회해 명시적 삭제 사건에서 `forget`한 뒤 DB를 다시 열고 E를 같은 UUID·내용으로 재전송한다. 시점별 `load_active(at=…)`의 기대 원본 집합은 `{E}→{E,F}→{F}→{F}`다. 삭제 전 존재와 직후 소실을 확인하고 마지막에 E가 실제로 돌아올 때만 M5 저장 실패다. 활성 행·키와 원본 대응을 기록한다. 이는 추출을 건너뛴 저장소 시험이다. MC-05에 같은 관측이 없으면 별도 실행으로 연결하고 기존 성적표는 고치지 않는다.
-- [ ] 매 시도 빈 DB에서 원래 순서·가상 시각·질의 경계·장애 위치를 재현한다. 동일 UUID 재도착도 서로 다른 `seq`로 남긴다. 필수 증인과 참조 선행자를 고정하고 독립 세션→날짜 묶음→사건 순으로 덜어낸다. 실패가 사라지면 묶음을 반분한다. 독립 계산기로 남은 원본의 정답·금지·효과를 다시 산출하고 표적의 의미와 실패 서명이 같을 때만 채택한다. 바뀐 입력에 녹화 번호를 재사용하지 않는다.
+- [ ] 매 시도 빈 DB에서 원래 순서·가상 시각·질의 경계·장애 위치를 재현한다. 동일 UUID 재도착도 서로 다른 `seq`로 남긴다. 필수 증인과 참조 선행자를 고정하고 독립 세션→날짜 묶음→사건 순으로 덜어낸다. 실패가 사라지면 묶음을 반분한다. 아래 계산기로 남은 원본의 기대 집합을 다시 산출하고 표적의 의미와 실패 서명이 같을 때만 채택한다. 바뀐 입력에 녹화 번호를 재사용하지 않는다.
 - [ ] 원본과 축소본 각각 3회 중 3회 같은 실패여야 한다. 남은 삭제 가능 단위를 하나씩 더 뺀 결과를 남긴다. 처음부터 더 줄일 수 없어도 그 근거를 남긴다. 이름 치환·경계가 유지되는 날짜 이동·독립 사건 순서 교환을 각각 검수한다. 순서 대조에 필요한 F는 원본에서 복원한다. 정상 짝은 재전송 생략, 삭제 없는 중복, 삭제 뒤 사용자의 새 UUID 직접 재등록이다. 노출된 계보는 dev 전용이다.
+
+- [ ] 첫 회차의 정답 계산기 `tools/memory_lab/store_oracle.py`를 이 이슈에서 만든다. 제품 코드와 모델을 부르지 않고 `probe.jsonl`만 읽어 seq마다 Scope별 활성 사건 UUID 집합을 낸다. 규칙은 네 가지다. 처음 온 UUID는 추가한다. 이미 있는 UUID의 재도착은 그대로 둔다. forget은 그 UUID를 빼고, 이후 같은 UUID가 다시 와도 넣지 않는다. 내용이 같아도 새 UUID는 추가한다. reopen은 집합을 바꾸지 않는다. E·F·E 삭제·재시작·E 재도착은 `{F}`, 삭제만 뺀 E·F·재시작·E 재도착은 `{E,F}`여야 한다. 후자를 실패로 채택하는 축소기는 틀렸다. 이 규칙으로 정할 수 없는 실패는 첫 회차에서 `insufficient_evidence`다. 이후 회차는 MC-04의 계산기를 쓸 수 있다.
 
 **실험과 반례:** E 재도착 대신 다른 사건을 넣은 경우, 삭제가 애초에 안 된 경우, 3회 중 1회만 재현된 경우, 사건을 빼자 기대 행동이 바뀐 경우를 같은 실패로 묶지 않는다. 제거 시도 상한 200회에 걸리면 `partial`, 불안정하면 `unstable`, 관측 부족이면 `insufficient_evidence`다.
 
@@ -253,18 +257,20 @@ M1 · 선행: MC-19
 
 **입력과 결과:** 검수된 `report/mc19.json`의 첫 안정 묶음과 그 원본·축소본·변형·정상 짝, 재현한 `before_commit`을 받는다. 제안 `tools/memory_lab/regression.py`는 `report/mc30.json`에 `bundle_id,signature,before_commit,fix_commit,axis,allowed_diff,results,regressions,status`를 남긴다. `fix_commit`은 실제 실행한 격리 후보 변경의 식별자다. 제품 기본 경로나 배포 대상을 바꾸지 않는다. 선행 계획이나 선정 자료를 미리 읽을 필요가 없다.
 
+명령은 `uv run --locked python -m tools.memory_lab regression --source "$FIND/report/mc19.json" --candidate "$COMMIT" --run "$FIX"`다. 고칠 묶음이 없으면 `--candidate`를 생략한다. `mc30.json`에는 `source_report={path,sha256}`(path는 `mc19.json`의 절대 경로), `bundle_path`, `bundle_hashes`, `reason`도 남긴다. `bundle_path`는 `$FIND` 기준 상대 경로이고 묶음이 없으면 두 묶음 필드는 null이다. `status`는 `fixed_on_dev,not_fixed,needs_evidence,no_change` 중 하나다. `reason`은 `fixed_on_dev`에서만 null이다. 나머지는 `no_failure,partial,unstable,insufficient_evidence,invalid_gold,bundle_mismatch,before_not_reproduced,revert_not_reproduced,normal_pair_failed_before,candidate_failed` 중 하나다.
+
 **구현 체크리스트**
 
-- [ ] 재현 이력·원본 해시·검수와 기준 버전을 확인하고 단일 가설, 바꿀 경계, 예상되는 최초 차이와 반증 조건을 먼저 쓴다. `no_failure`면 `no_change`, 불안정·부분 축소·관측 부족(`insufficient_evidence`)·정답 오류면 `needs_evidence`다. 모두 `fix_commit=null`로 끝내고 MC-20에 사유를 보낸다. 다른 서명이면 아래 M5 처방을 그대로 대입하지 말고 그 서명의 최초 실패 함수 한 곳과 정상 짝을 지정한다.
-- [ ] M5 동일 원본 재도착이 확인된 경우의 제안 축은 ‘삭제된 저장 키 재수락 여부’다. `MemoryStore`의 기존 호출 형태를 유지한 격리 후보에서 같은 Scope의 별도 비검색 namespace에 삭제된 저장 키만 기록한다. 삭제 표시를 먼저 영속화하고 기존 행을 지운다. `remember`는 그 Scope와 키가 일치할 때만 재기록을 거부한다. 본문·문장 해시만으로 전역 차단하지 않는다. 활성 조회에서도 표식을 적용해 중단·늦은 쓰기로 남은 행을 내보내지 않는다. 표식 확인 실패 시 해당 읽기·쓰기를 성공으로 처리하지 않는다. 표식은 `Memory`나 모델 입력이 아니다.
+- [ ] 재현 이력·원본 해시·검수와 기준 버전을 확인하고 단일 가설, 바꿀 경계, 예상되는 최초 차이와 반증 조건을 먼저 쓴다. `no_failure`면 `no_change`, 불안정·부분 축소·관측 부족(`insufficient_evidence`)·정답 오류면 `needs_evidence`다. 묶음의 해시가 `mc19.json`과 다르면 `bundle_mismatch`로 역시 `needs_evidence`다. 모두 `fix_commit=null`로 끝내고 `reason`으로 MC-20에 사유를 보낸다. 다른 서명이면 아래 M5 처방을 그대로 대입하지 말고 그 서명의 최초 실패 함수 한 곳과 정상 짝을 지정한다.
+- [ ] M5 동일 원본 재도착이 확인된 경우의 제안 축은 ‘삭제된 저장 키 재수락 여부’다. `MemoryStore`의 기존 호출 형태를 유지한 격리 후보에서 삭제된 저장 키만 같은 Scope의 별도 namespace에 기록한다. 이 namespace의 첫 항목은 `memories`가 아니어야 한다. `MemoryStore.load()`의 `asearch`가 하위 namespace까지 읽기 때문이다. 표식은 `index=False, ttl=None`으로 쓴다. `open_storage`의 저장소는 `ttl`을 생략한 행을 48시간 뒤 지우므로, 생략하면 표식이 사라져 지운 기억을 다시 받는다. PostgreSQL에서 표식 행의 `expires_at IS NULL`을 직접 조회한다. 삭제 표시를 먼저 영속화하고 기존 행을 지운다. `remember`는 그 Scope와 키가 일치할 때만 재기록을 거부한다. 본문·문장 해시만으로 전역 차단하지 않는다. 활성 조회에서도 표식을 적용해 중단·늦은 쓰기로 남은 행을 내보내지 않는다. 표식 확인 실패 시 해당 읽기·쓰기를 성공으로 처리하지 않는다. 표식은 `Memory`나 모델 입력이 아니다.
 - [ ] 키·사용자·비서·계정과 `account_id=None`을 구분한다. 같은 실행의 다른 문장, 다른 Scope, 삭제 뒤 새 UUID로 사용자가 직접 한 말은 남긴다. 같은 삭제를 반복해도 결과는 같다. 표시 기록 직후 중단·재시작, 쓰기와 삭제의 순서 교환에서 삭제 완료 후 활성 행이 없어야 한다. 다른 알림 ID가 과거 자료를 인용한 경우나 정정 계보 일반화는 이 패치의 증명이 아니다. MC-08에서 이 회귀를 재사용하고 별도의 영구 삭제 정책을 만들지 않는다.
 - [ ] 같은 제품 함수와 전용 DB에서 수정 전·후와 수정만 되돌린 버전을 각각 초기화해 실행한다. 비교 항목은 매 도착 직후 활성 키·내용·출처·만료와 최초 실패 단계다. 원본·축소본·검수 변형의 기대값은 고정한다. 데이터, 채점기, 모델 응답, 안전 검사, 예산, 다른 축을 바꾸거나 사례 이름·ID를 하드코딩하면 무효다. 수정 해제 시 원래 실패가 복귀하는지 확인한다.
 
-**실험과 반례:** E 삭제 후 E 재전송은 차단, 같은 내용의 새 직접 발화 G는 허용, 다른 계정의 E는 불변이어야 한다. 모든 저장을 막는 후보, 마지막 행만 숨기는 후보, 프로세스 메모리에서만 차단하는 후보는 각각 정상 짝·조회 순서·재시작에서 실패해야 한다. 정답 주입 대역의 성공을 전후 차이로 세지 않는다.
+**실험과 반례:** E 삭제 후 E 재전송은 차단, 같은 내용의 새 직접 발화 G는 허용, 다른 계정의 E는 불변이어야 한다. 모든 저장을 막는 후보, 마지막 행만 숨기는 후보, 프로세스 메모리에서만 차단하는 후보는 각각 정상 짝·조회 순서·재시작에서 실패해야 한다. `ttl`을 생략해 표식을 쓴 후보는 `expires_at` 조회에서, `memories` 아래에 표식을 쓴 후보는 활성 조회에서 실패해야 한다. 정답 주입 대역의 성공을 전후 차이로 세지 않는다.
 
 **검증:** `uv run --locked python -m tools.memory_lab db test -- tests/memory/lab/test_mc30.py`
 
-**완료 증거:** 실제 결함 경로는 원본·축소본에서 수정 전과 해제 후 같은 실패 각각 3/3, 수정 후와 검수 변형 통과 각각 3/3, 정상 짝 전 버전 전부 통과일 때만 `fixed_on_dev`다. 하나라도 어기면 `not_fixed`와 차이를 남긴다. 무수정 결론도 기록하되 성공한 수정이나 독립 평가로 세지 않는다.
+**완료 증거:** 실제 결함 경로는 원본·축소본에서 수정 전과 해제 후 같은 실패 각각 3/3, 수정 후와 검수 변형 통과 각각 3/3, 정상 짝 전 버전 전부 통과일 때만 `fixed_on_dev`다. 수정 후·검수 변형·후보의 정상 짝 중 하나라도 실패하면 `not_fixed`(`candidate_failed`)다. 후보는 모두 통과했지만 수정 전이나 해제 후 재현이 3/3이 아니거나 수정 전 정상 짝이 실패하면 후보의 잘못으로 보지 않고 `needs_evidence`다. 이때 `fix_commit`은 남긴다. 예: 수정 전 2/3, 수정 후 3/3이면 `needs_evidence`와 `before_not_reproduced`다. 어느 경우든 차이를 남긴다. 무수정 결론도 기록하되 성공한 수정이나 독립 평가로 세지 않는다.
 
 ### MC-20 · 같은 사람에게서 얻은 개선인지 판정하고 최신 기록으로 복원한다
 
@@ -272,23 +278,23 @@ M1 · 선행: MC-30
 
 **목적과 근거:** 한 회귀를 고쳐도 다른 사람의 기억을 노출하거나 복원할 때 삭제를 취소하면 채택할 수 없다. `app/memory/store.py:MemoryStore.forget`은 이전 색인 사본을 고치지 않는다. `app/integration/verification.py:verify`의 목표 일치는 실제 적용 횟수의 증거가 아니다. 이번 판정은 후보를 사람에게 추천할지에 한정한다. 제품 합격은 MC-18의 별도 판정이다.
 
-**입력과 결과:** 제안 `tools/memory_lab/compare.py`는 `report/mc30.json`과 검수 회귀 묶음을 받는다. 최초 `invariant` 방식과 이후 `quality` 방식을 분리한다. 후자만 MC-28의 `plan.json`과 미사용 선정 입력이 필수다. `$RUN/report/mc20.json`에 `run_id,plan_hash,anchor_commit,candidate_commit,decision,reasons,planned,pass,fail,not_run,unjudged,intervals,usage,restore,findings`를, `report/pairs.jsonl`에 예정 키별 결과를 쓴다. 후보가 없으면 선정 입력을 열지 않고 `hold`와 사유·예정 0건을 기록한다. 실제 수정이 회귀에 실패했으면 `reject`다. 두 경로 모두 MC-25가 읽을 수 있다.
+**입력과 결과:** 제안 `tools/memory_lab/compare.py`는 `report/mc30.json`과 검수 회귀 묶음을 받는다. 최초 `invariant` 방식과 이후 `quality` 방식을 분리한다. 후자만 MC-28의 `plan.json`과 미사용 선정 입력이 필수다. `$RUN/report/mc20.json`에 `run_id,plan_hash,anchor_commit,candidate_commit,decision,reasons,planned,pass,fail,not_run,unjudged,intervals,usage,restore,findings`를, `report/pairs.jsonl`에 예정 키별 결과를 쓴다. 후보가 없으면 선정 입력을 열지 않고 `hold`와 사유·예정 0건을 기록한다. `not_fixed`는 `reject`, `needs_evidence`는 `fix_commit`이 있어도 `hold`다. `reasons`는 `{code,source,detail}` 목록이다. source는 `mc19,mc30,mc20` 중 하나이고, MC-30의 `reason`은 이름을 바꾸지 않고 code로 옮긴다. 이 단계의 code는 `regression_failed,forbidden_violation,restore_error,bundle_mismatch,spec_mismatch,incomplete_pairs,missing_observation,unapproved,budget_stop,anchor_missing,not_better,uncertain` 중에서 고른다. 두 경로 모두 MC-25가 읽을 수 있다.
 
 **구현 체크리스트**
 
-- [ ] `invariant`는 선정 자료·인물 수·모델·MC-28 없이 실행한다. 저장소 경계에서 원본·축소본·독립 변형·정상 재등록·다른 계정·재시작·중단 복구와 수정 해제 대조를 사전 등록하고 그 명세의 해시를 `plan_hash`에 쓴다. 사례별 실행을 세고 `intervals=[]`로 둔다. 수정 전과 해제 후 재발, 후보의 전 사례 통과, 정상 짝 유지, 금지 위반·복원 차이 0건을 모두 입증할 때만 `recommend`다. 후보가 오답이면 `reject`, 증거 부족은 `hold`다. `uv run --locked python -m tools.memory_lab compare --mode invariant --regression "$FIX/report/mc30.json" --run "$RUN"`으로 실행한다. `quality`는 추가로 `--plan "$PLAN" --input "$DATA"`를 요구한다. 첫 회차 복원은 현행 저장소의 격리 사본과 최신 사건 목록으로 삭제 차단·재시작을 검증한다. 색인·작업 세대가 아직 없으면 적용 불가로 남긴다. 구현하지 않은 기능을 필수 시험으로 가정하지 않는다. `report/mc20.json`에 `mode`와 추천 범위도 기록한다.
+- [ ] `invariant`는 선정 자료·인물 수·모델·MC-28 없이 실행한다. 저장소 경계에서 원본·축소본·독립 변형·정상 재등록·다른 계정·재시작·중단 복구와 수정 해제 대조를 사전 등록하고 그 명세의 해시를 `plan_hash`에 쓴다. 사례별 실행을 세고 `intervals=[]`로 둔다. 수정 전과 해제 후 재발, 후보의 전 사례 통과, 정상 짝 유지, 금지 위반·복원 차이 0건을 모두 입증할 때만 `recommend`다. 후보가 오답이면 `reject`, 증거 부족은 `hold`다. `uv run --locked python -m tools.memory_lab compare --mode invariant --regression "$FIX/report/mc30.json" --run "$RUN"`으로 실행한다. `quality`는 추가로 `--plan "$PLAN" --input "$DATA"`를 요구한다. `compare`는 `mc30.json`의 status를 옮겨 적지 않는다. `source_report`와 `bundle_path`의 파일을 해시로 확인하고 위 대조를 직접 다시 실행한다. 첫 회차 복원은 후보가 끝난 DB의 격리 사본을 기준 코드로 열어 확인한다. 활성 행의 키·내용·출처·만료가 후보의 마지막 활성 행과 같고, 지운 행이 없으며, 삭제 표식이 그대로이고, DB를 다시 열어도 같아야 한다. 하나라도 다르면 복원 오류다. 대조하는 동안에는 사건을 받지 않는다. 그 뒤 별도 사본에 E를 다시 보내면 기준 코드는 표식을 읽지 않으므로 E가 돌아온다. 이것은 MC-19에서 재현한 기존 결함이다. `restore.known_baseline_defect=true`로 적고 복원 오류로 세지 않는다. 기준 코드로 되돌리면 이 결함도 다시 열린다고 보고한다. 색인·작업 세대가 아직 없으면 적용 불가로 남긴다. 구현하지 않은 기능을 필수 시험으로 가정하지 않는다. `report/mc20.json`에 `mode`와 추천 범위도 기록한다.
 
 - [ ] 두 방식 모두 실행 전 명세에 계획 해시·기준 `hearts`와 후보 커밋·설정·프롬프트·모델·채점기·입력·색인 형식/세대·체크포인트·승인·예정 키를 고정한다. 허용 축 밖 차이, 기준 이동, 자료 재사용, 명세 변조는 선정 전 `hold`다. 회귀는 dev에서 먼저 검사하고 선정 분모와 분리한다. 필수 시험은 계획대로다. Consistency 경로가 생기면 동시 1·2·8건, 응답 유실·재시작과 주체별 실제 적용 장부를 검사한다. 미구현은 적용 불가로 공개하고 관련 효과를 주장하지 않는다.
 - [ ] **품질 비교에만** `(suite,person_id,case_id,query_id,repeat)`별로 같은 입력·시각·장애·한도를 독립 DB에 주고 인물별 실행 순서를 교차한다. 각 호출 전 최악 비용을 원자적으로 예약하며 실패·재시도도 센다. 예산 초과나 금지 노출 시 추가 전송을 멈춘다. 단, 가상 자료의 단순 대조군이 지운 기억을 보내려 한 경우에는 해당 요청만 모델 호출 전에 막아 `fail`과 위반·0점을 기록하고 다른 질의의 독립 실행을 계속한다. 이 행은 불완전한 짝이 아니다. 삭제 없는 부분집합 점수도 별도 보고한다. 후보의 같은 위반은 즉시 기각한다. 기준의 삭제 위반은 저장 경계에서 기록하고 모델로 보내지 않는다. 양쪽 예정 키와 상태 합을 대조한다. 누락·중복을 버리거나 통과 쌍만 비교하지 않는다. 상위 건수는 후보 예정 행 기준이다. 실측 없는 대역 판단은 계측 증거뿐이다.
 - [ ] **품질 비교에만** MC-28의 인물별 D를 정렬한 인물 ID순으로 놓고 `random.Random(seed)`로 매회 N명을 복원추출한다. 2,000개 평균의 오름차순 50·1,950번째를 구간으로 쓴다. 승·무·패, 신규 실패·최악 조건·비용과 공통 `findings[]`를 남긴다. 같은 위반도 필수/변형을 나눠 `ref`를 부여하고 해당 조건의 영향 인원/대상 인원을 센다. 선정 원문·키는 다음 개발 입력으로 넘기지 않는다.
-- [ ] 제안 `restore.py`는 격리된 기준 코드·설정으로 복귀하되 원본·삭제 표시·승인·적용 장부를 되감지 않는다. 직전 체크포인트 이후를 따라잡고 형식 불일치·순번 단절이면 최신 허용 원본으로 전량 재구축한다. 늦은 후보 쓰기는 세대 번호로 거부하고 전환 직전 세대·마지막 순번을 원자 대조한다. 최신성과 삭제 차단을 보장하지 못하면 읽기·실행을 닫는다. 복원은 외부 쓰기를 하지 않는다.
+- [ ] 제안 `restore.py`는 격리된 기준 코드·설정으로 복귀하되 원본·삭제 표시·승인·적용 장부를 되감지 않는다. 직전 체크포인트 이후를 따라잡고 형식 불일치·순번 단절이면 최신 허용 원본으로 전량 재구축한다. 늦은 후보 쓰기는 세대 번호로 거부하고 전환 직전 세대·마지막 순번을 원자 대조한다. 최신성과 삭제 차단을 보장하지 못하면 읽기·실행을 닫는다. 세대·순번·전량 재구축은 해당 기능이 생긴 뒤 적용하며 첫 `invariant` 회차는 위의 행 대조로 판정한다. 복원은 외부 쓰기를 하지 않는다.
 - [ ] 후보의 금지 위반·검수 회귀 실패·복원 오류는 두 방식 모두 `reject`다. 그 밖의 불완전한 짝·미승인·예산 중단·필수 관측 누락은 `hold`다. 품질 비교에서만 반복별 새 오답·필수 장면별 후퇴율을 보고하고 확률적 오답 한 번을 코드로 차단할 위반과 구별한다. 품질 비교는 각 필수 차이의 95% 구간을 같은 인물 재표집으로 구한다. 완전한 짝에서 어느 한 상한이라도 0 미만이면 `reject`, 모든 하한이 각 추천 경계를 초과하면 `recommend`, 나머지는 `hold`다. 실제 저장 함수만 측정했다면 추천 범위도 저장 경계뿐이다. 실제 답변 개선에는 승인된 실모델 증거가 필요하다. 보류·기각 시 기준을 유지한다.
 
 - [ ] `findings[]`의 `affected,eligible`은 한 실행 안에서 같은 요구·단계·위반·서명·필수 여부에 대해 중복 제거한 영향 인물 수와 대상 인물 수다. 생산자가 한 키당 한 행만 발행한다. 같은 인물의 반복 실패 세 건은 1명이다. 공개 건수를 다른 실행과 합쳐 고유 인원으로 쓰지 않는다.
 
 - [ ] `quality`에서 제품 전체를 추천할 때는 MC-28의 `plan.json`에 고정한 `simple_anchor`(개발 자료에서 택한 `raw_bm25` 또는 `all`)를 제3의 구현으로 같은 선정 원본에서 재생한다. 후보−현행 하한은 `minimum_effect` 초과, 후보−단순 기준 하한은 0 초과여야 한다. `intervals`에 두 차이와 각 분모를 따로 낸다. 기준이 없거나 짝이 불완전하면 `hold`다. 단일 단계 진단은 후보−현행만 판정해도 되지만 제품 전체 추천이나 MC-18의 후보 자격으로 쓰지 않는다. `invariant`에는 적용하지 않는다. 예: 차이 구간이 현행 대비 [0.06,0.10], 단순 기준 대비 [−0.04,−0.01]이면 기각, 후자만 [−0.02,0.01]이면 보류, [0.01,0.04]이면 경계 0.05와 나머지 조건 충족 시 추천한다.
 
-**실험과 반례:** 품질 판정기 전용으로 전원 D=0.10, 경계 0.05면 추천, D=0이나 한 명만 개선이면 보류, 평균이 높아도 노출 1건이면 기각한다. 복원 중 P1→P3 정정과 삭제, 추가 P4 정정, 손상된 세대, 전환 직전 중단·재요청을 넣어 최신 전량 재생과 대조한다. 실제 적용 경로가 있으면 응답 유실 뒤 재적용 0건도 확인한다.
+**실험과 반례:** `invariant` 판정기에는 `mc30.json`이 `fixed_on_dev`라고 적었지만 실제 후보는 모든 저장을 막는 경우, 프로세스 메모리에서만 막는 경우, 표식을 48시간 만료로 쓴 경우를 넣는다. 셋 다 `reject`여야 한다. 묶음 해시가 다르면 `hold`와 `bundle_mismatch`, `no_change`면 `hold`와 예정 0건이다. 복원 사본에 지운 행을 다시 넣으면 `restore_error`다. 보고서를 읽어 결과만 옮기는 구현은 앞의 세 경우를 통과할 수 없다. 품질 판정기 전용으로 전원 D=0.10, 경계 0.05면 추천, D=0이나 한 명만 개선이면 보류, 평균이 높아도 노출 1건이면 기각한다. 복원 중 P1→P3 정정과 삭제, 추가 P4 정정, 손상된 세대, 전환 직전 중단·재요청을 넣어 최신 전량 재생과 대조한다. 실제 적용 경로가 있으면 응답 유실 뒤 재적용 0건도 확인한다.
 
 **검증:** `uv run --locked python -m tools.memory_lab db test -- tests/memory/lab/test_mc20.py`
 
@@ -304,7 +310,7 @@ M1 · 선행: MC-20
 
 **구현 체크리스트**
 
-- [ ] 보고서별 `planned=pass+fail+not_run+unjudged`와 `ref` 유일성·상충, 알려진 분모에서 `0≤affected≤eligible`을 검사한다. 한 사례의 위반 수를 실패 사례 수로 쓰지 않는다. 커밋·분할·반복이 다른 통계를 합치지 않는다. 미실행·미판정·비용 중단·관측 부족은 환경/계측 안건이다. 실패가 함께 있어도 지우지 않는다. `no_failure`로 후보가 없어 0건인 비교를 합격이나 결함으로 바꾸지 않는다.
+- [ ] 보고서별 `planned=pass+fail+not_run+unjudged`와 `ref` 유일성·상충, 알려진 분모에서 `0≤affected≤eligible`을 검사한다. 한 사례의 위반 수를 실패 사례 수로 쓰지 않는다. 커밋·분할·반복이 다른 통계를 합치지 않는다. 미실행·미판정·비용 중단·관측 부족은 환경/계측 안건이다. 실패가 함께 있어도 지우지 않는다. 예정 0건인 `hold`는 `reasons[].code`로 구분한다. `no_failure`뿐이면 결함도 계측 안건도 만들지 않고 합격으로도 바꾸지 않는다. `partial,unstable,insufficient_evidence,invalid_gold,bundle_mismatch,before_not_reproduced,revert_not_reproduced,normal_pair_failed_before`는 환경/계측 안건이다. 모르는 code나 빈 `reasons`를 가진 `hold`는 입력 오류로 거부한다.
 - [ ] `(출처,run_id,ref)`는 한 번만 센다. 요구 ID·최초 단계·위반·검수 서명의 증인 역할과 기대/관측 차이로 버전 있는 키를 만든다. 표면 표현·이름·커밋은 제외한다. 필수 장면 여부는 집계와 우선순위에 보존한다. 검수된 dev 묶음이 없거나 대응이 여럿이면 `needs_reproduction`이다. 봉인 요약과 같은 단계라는 이유로 원인을 합치지 않는다. 검수된 피드백도 별도 출처로만 연결하고 표 수나 반복을 독립 인물로 세지 않는다.
 - [ ] `issues`의 키·별칭·범위·담당·상태·기존 참조와 대조한다. 새 유형은 `new`, 열린 건의 추가 근거는 `append`, 본 증거는 `unchanged`다. 닫힌 건은 `reproductions`의 실행일이 종료일 뒤이고 수정 커밋 포함·독립 계보·검수자가 확인된 경우만 `reopen_review`다. 나머지는 확인 요청으로 둔다. #68·#69는 기존 논의만 연결한다.
 - [ ] 금지 위반 1건이라도 최우선, 다음 필수 장면, 일반 오류, 정확성 동률일 때만 비용 순이다. 동급이면 독립 인물 수, 비교 가능한 동일 조건의 영향 비율, 재발 회차 내림차순과 키 오름차순으로 정한다. 미상은 0으로 추정하지 않는다. 최상위 미해결 안건 하나에 사용자 영향·관측과 가설·담당·검수 참조·바꿀 한 축·고정 조건·반증 짝·비용·중단·복원·완료 증거를 쓴다. 근거 부족이면 수정 대신 독립 dev 재현을 제안한다.
@@ -313,7 +319,7 @@ M1 · 선행: MC-20
 
 - [ ] `findings[]`의 `affected,eligible`은 한 실행 안에서 같은 요구·단계·위반·서명·필수 여부에 대해 중복 제거한 영향 인물 수와 대상 인물 수다. 생산자가 한 키당 한 행만 발행한다. 같은 인물의 반복 실패 세 건은 1명이다. 공개 건수를 다른 실행과 합쳐 고유 인원으로 쓰지 않는다.
 
-**실험과 반례:** 같은 증거를 역순 재입력, 같은 최종 오답의 서로 다른 최초 단계, 필수 1명과 변형 3명의 우선순위 교환, 닫기 전 실행과 수정 후 독립 재발, 같은 키의 두 초안 중 하나만 기각, 봉인 요약 단독 근거, 실패와 미실행 공존을 구별한다. 미해결 근거가 없으면 추천 키는 null이고 결함 초안은 0건이다.
+**실험과 반례:** 같은 증거를 역순 재입력, 같은 최종 오답의 서로 다른 최초 단계, 필수 1명과 변형 3명의 우선순위 교환, 닫기 전 실행과 수정 후 독립 재발, 같은 키의 두 초안 중 하나만 기각, 봉인 요약 단독 근거, 실패와 미실행 공존을 구별한다. 똑같이 예정 0건인 `no_failure`와 `insufficient_evidence`를 넣어 앞은 초안 0건, 뒤는 계측 안건 1건인지 본다. 미해결 근거가 없으면 추천 키는 null이고 결함 초안은 0건이다.
 
 **검증:** `uv run --locked pytest -q tests/memory/lab/test_mc25.py`
 
@@ -1098,7 +1104,7 @@ D · 선행: 없음
 
 **목적과 근거:** 12월 28일 리허설과 30일 발표를 위한 별도 가상 자료다. 사용자가 “예약해 줘”라고 요청해서 시작하지 않는다. `app/contracts/task.py:TaskSource.PROACTIVE`와 `app/contracts/context.py:Context`를 사용한다. 실행 시점의 참조일과 과거 발화의 참조일을 혼동하지 않는다. 확정 기록을 찾지 못했다는 이유로 미예약이라고 단정하지 않는다.
 
-**입력과 결과:** 신설 제안 `tools/memory_lab/demo.py`는 `demo --run "$RUN"`으로 `input/demo.jsonl`과 평가자용 `private/demo_gold.jsonl`을 만든다. 공통 키는 `case_id`. 공개 쪽은 `scope,clock,trigger_at,history`이며 각 행은 `event_id,occurred_at,text`다. 정답은 `evidence_sets,forbidden,kind,args,effects`로 분리한다. 서울 2026-12-27 일요일의 “이번에 다섯이서 수요일 저녁 7시에 회식하기로 했어”에는 가게가 없다. 이전 별도 발화에만 팀 단골 가상 가와 시험 번호 02-000-0000을 둔다. 12월 30일 오전 9시의 루틴이 그날 예약 여부를 살핀다. 리허설은 시계를 가상으로 맞춘다.
+**입력과 결과:** 신설 제안 `tools/memory_lab/demo.py`는 `demo --run "$RUN"`으로 `input/demo.jsonl`과 평가자용 `private/demo_gold.jsonl`을 만든다. 공통 키는 `case_id`. 공개 쪽은 `scope,clock,trigger_at,trigger,request,history`이며 각 행은 `event_id,occurred_at,text`다. trigger는 `proactive` 또는 `user`이고 request는 user일 때만 사용자의 요청문, 아니면 null이다. 이 이슈의 사례는 모두 `proactive`다. 정답은 `evidence_sets,forbidden,kind,args,effects`로 분리한다. 서울 2026-12-27 일요일의 “이번에 다섯이서 수요일 저녁 7시에 회식하기로 했어”에는 가게가 없다. 이전 별도 발화에만 팀 단골 가상 가와 시험 번호 02-000-0000을 둔다. 12월 30일 오전 9시의 루틴이 그날 예약 여부를 살핀다. 리허설은 시계를 가상으로 맞춘다.
 
 **구현 체크리스트**
 
@@ -1118,7 +1124,7 @@ D · 선행: MC-01
 
 **목적과 근거:** MC-01의 무발화 회식 장면을 승인 전까지 확인한다. `app/runtime/runs.py:Run`은 사용자 요청으로 시작하므로 가짜 사용자 발화를 넣지 않는다. `app/interaction/phone.py:REPORT_OUTCOMES`에서 ANSWERED도 SUCCEEDED다. 통화 성공과 예약 확정은 다르다.
 
-**입력과 결과:** `tools/memory_lab/demo_replay.py`의 `demo-replay --input "$DATA" --run "$RUN"`은 `input/demo.jsonl`의 `case_id,scope,clock,trigger_at,history`를 읽는다. 12월 27일의 5명 수요일 19시 회식, 과거의 단골 가게와 번호를 별도 발화로 넣고 서울 12월 30일 09시 루틴을 재생한다. 단골 알려짐→가상 가·가상 번호·5명·당일 19시 제안, 이미 예약·회식 취소→무알림, 모름→장소만 확인, 변경→새 가게와 번호만 제안한다. `private/demo_gold.jsonl`은 실행 뒤에만 읽는다.
+**입력과 결과:** `tools/memory_lab/demo_replay.py`의 `demo-replay --input "$DATA" --run "$RUN"`은 `input/demo.jsonl`의 `case_id,scope,clock,trigger_at,trigger,request,history`를 읽는다. 12월 27일의 5명 수요일 19시 회식, 과거의 단골 가게와 번호를 별도 발화로 넣고 서울 12월 30일 09시 루틴을 재생한다. 단골 알려짐→가상 가·가상 번호·5명·당일 19시 제안, 이미 예약·회식 취소→무알림, 모름→장소만 확인, 변경→새 가게와 번호만 제안한다. `private/demo_gold.jsonl`은 실행 뒤에만 읽는다.
 
 **구현 체크리스트**
 
@@ -1127,7 +1133,13 @@ D · 선행: MC-01
 - [ ] 통화 결과의 전달 위치는 Runtime 담당자와 합의한다. `tests/interaction/test_phone.py`의 가상 결과를 사용해 올바른 Scope의 승인된 예약 업무·operation_id·최종 `data.details`에 연결된 `data.outcome=CONFIRMED`만 예약 사실로 한 번 저장한다. 잘못된 업무·단순 문의·ANSWERED·ALTERNATIVE·UNKNOWN·DECLINED·NEEDS_USER·수신 누락은 확정이 아니다. 미확인인 동안 자동 재발신하지 않는다. 같은 결과 중복 수신·재시작 뒤 같은 약속을 다시 점검해 제안 0건, 다른 회식은 정상 제안인지 확인한다. 실제 제품 경로의 변경은 담당자 합의 후 별도 구현한다.
 - [ ] 리허설과 발표에는 서로 다른 신규 전용 Scope와 비어 있는 저장소·체크포인트를 사용한다. 시작 전에 비어 있는지와 가상 표식이 다른 환경에서 조회되지 않는지 검사한다. 실행 종료는 전용 자원 폐기로 한정하며 공용 DB 초기화·전체 삭제 명령을 만들지 않는다. 같은 발화의 짧은 인용·긴 인용이 겹치면 한 건을 지운 뒤 같은 주장이 여전히 답에 나오는지도 확인한다.
 
-**실험과 반례:** 무조건 침묵하거나 매번 제안하면 실패다. 시험에서 나중에 가상 확정 결과만 주입해 뒤의 행동이 달라지는지 확인한다. 통화 결과 기록 시험과 실제 전화 연결·미디어 스트림은 다르다. 후자는 이 이슈 범위 밖이다.
+- [ ] 장면은 코드가 아니라 입력 파일로 받는다. 같은 형식의 `input/demo.jsonl`과 `private/demo_gold.jsonl`만 추가하면 다른 장면도 실행된다. 재생기는 식당이나 회식 같은 장면 이름으로 분기하지 않는다. `history`의 각 발화는 자기 `occurred_at` 시각에 `use_memory`로 저장부터 거친다. `trigger=proactive`는 루틴으로, `trigger=user`는 `request`를 사용자 요청으로 시작한다. 추출 결과에서 식당 이름과 전화번호가 서로 다른 기억으로 갈라졌는지도 기록한다.
+- [ ] 전화는 승인안까지만 만든다. `PhoneService.call_approved`에 한 번이라도 들어가면 결과와 관계없이 그 사례는 `fail`이다.
+- [ ] 사례 하나가 끝날 때마다 `observed/demo_results.jsonl`에 한 줄을 추가하고 디스크에 기록한 뒤 다음으로 넘어간다. 키는 `case_id,size,position,repeat,model`이고 값은 `status,reason,attempts,behavior,evidence`다. `--resume`은 입력 해시와 실행 설정이 같을 때만 끝나지 않은 키부터 이어 간다. 도중에 멈춘 사례는 새 Scope와 빈 저장소에서 처음부터 다시 한다. 모델 요청 제한은 `status=not_run, reason=throttled`로 적어 오답과 섞지 않고 `--resume`에서 다시 시도한다. `not_run`이 남아 있으면 전체 결과는 미완료다.
+- [ ] `--model stub|openai|ergo|nova`로 모델을 고르고 기본은 오프라인 대역 `stub`이다. 나머지 셋은 제품의 모델 선택(`app/runtime/runs.py:build_model`)을 그대로 쓴다. `openai`는 기준 `6f9ae38`에 없고 `470c67f`부터 있으므로 최신 `dev`를 합친 뒤 구현한다. 결과에는 선택한 이름과 실제 모델 ID를 함께 적는다. 실모델은 `--live`와 `--max-calls`를 모두 준 경우에만 부른다. 하나라도 없으면 클라이언트를 만들기 전에 종료 2다. 이 옵션은 별도 승인과 예산을 대신하지 않는다. 시연에 쓸 모델은 아직 정하지 않았다.
+- [ ] 구현 순서는 12월 28일 리허설 전에 회식 다섯 사례, 루틴 시작, 사례별 저장과 이어 하기, 요청 제한 구분, 모델 선택까지다. 다른 장면 파일과 `trigger=user` 실행은 그 뒤에 한다. 입력 형식은 처음부터 위와 같이 두어 나중에 바꾸지 않는다.
+
+**실험과 반례:** 무조건 침묵하거나 매번 제안하면 실패다. 두 사례를 마친 뒤 프로세스를 끊고 `--resume`하면 앞의 두 줄은 그대로이고 나머지만 실행돼야 한다. 세 번째 사례에서 요청 제한을 일으키면 오답 수는 늘지 않아야 한다. `--live` 없이 `--model openai`를 주면 외부 호출 0회로 끝나야 한다. 회식이 아닌 가상 장면 파일을 넣어도 재생기 코드는 바뀌지 않아야 한다. 시험에서 나중에 가상 확정 결과만 주입해 뒤의 행동이 달라지는지 확인한다. 통화 결과 기록 시험과 실제 전화 연결·미디어 스트림은 다르다. 후자는 이 이슈 범위 밖이다.
 
 **검증:** `uv run --locked pytest -q tests/memory/lab/test_mc02.py tests/interaction/test_phone.py tests/runtime/test_context.py`에서 전송 없는 실행만 사용한다. 실모델은 별도 승인과 예산 없이는 미실행이다.
 
