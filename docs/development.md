@@ -93,11 +93,38 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 
 ### 내 활동 보관
 
-기본값에서는 PostgreSQL을 사용해도 활동 내역을 DB에 쓰지 않습니다. 서버 메모리에 사용자·비서·계정 범위별 최근 50건만 유지하며 재시작하면 사라집니다.
+공용 개발 서버는 기존 `RUNTIME_DATABASE_URL`과 함께 `HEARTS_ACTIVITY_RETENTION_MINUTES=43200`을 지정합니다. 새 활동마다 PostgreSQL의 `runtime.store`에 저장 시점부터 30일 뒤 만료 시각을 기록합니다. 만료 직후부터 조회에서 제외하고 주기적으로 정리합니다. 실행 복구용 48시간 설정은 그대로입니다.
+
+로컬에서 시간을 비우면 PostgreSQL을 사용해도 활동 내역을 DB에 쓰지 않습니다. 서버 메모리에 사용자·비서·계정 범위별 최근 50건만 유지하며 재시작하면 사라집니다.
 
 보관 기간을 정한 환경에서만 `RUNTIME_DATABASE_URL`과 `HEARTS_ACTIVITY_RETENTION_MINUTES`를 함께 지정하세요. 시간은 양의 정수(분)로 지정합니다. 시간을 설정하고 DB를 지정하지 않거나 잘못된 시간을 입력하면 시작하지 않습니다. 기존 `runtime` 저장소의 별도 영역을 이용하며 DB 변경 작업은 필요하지 않습니다.
 
 시간 설정은 새 항목에 적용됩니다. 설정을 비우면 기존 DB 항목은 활동 화면에서 보이지 않으며 최초 설정한 만료 시각까지 남을 수 있습니다. DB 보관을 중단하기 전 사용자 삭제 요청과 남은 항목을 확인하세요. [활동 API](interfaces.md#내-활동)와 [정보별 보관 범위](privacy.md#내-활동)를 참고하세요.
+
+공용 서버의 환경 파일을 바꾼 뒤에는 배포 잠금을 잡고 기존 이미지와 재시작 정책, 브라우저 설정을 유지해 API만 다시 생성합니다. 이때 로그인 세션과 이전 메모리 활동은 사라집니다. 인증한 활동 목록의 `retention_minutes`가 43200인지 확인하세요. DB 컨테이너와 볼륨은 교체하지 않습니다.
+
+### 공용 서버의 진단 로그 전송
+
+[저장소를 분리한 이유와 전송 범위](run-logging.md#저장소를-분리한-이유) · [개인정보와 삭제](privacy.md#실행-로그)
+
+1. 서울의 기존 개발 스택에서 [템플릿](../deploy/dev.yml)의 `RuntimeLogGroup`, `RuntimeLogStream`, `RuntimeLogWriter`를 확인합니다. 이 세 리소스만 추가하면 그룹 보관 기간은 30일이고 호스트 역할에는 `api` 스트림의 `logs:PutLogEvents`만 추가됩니다. 기존 파라미터를 유지하고 변경 세트에 호스트 교체나 관련 없는 권한 변경이 있으면 분리하세요. 스택 삭제 시에도 그룹과 스트림을 유지하므로 같은 이름으로 재생성하기 전에 기존 리소스를 확인합니다.
+2. 호스트에서 Docker Compose 프로젝트가 `hearts`, 서비스가 `api`인지 확인합니다. 키 가명 설정은 끕니다. [전송기](../deploy/runtime_logs.py)와 [systemd 서비스](../deploy/hearts-diagnostics.service)를 검토해 서버에 복사합니다. 앱 자동 배포는 이 두 파일을 호스트에 설치하지 않습니다. 아래 명령은 두 파일이 있는 디렉터리에서 실행합니다. Python 3.12와 AWS CLI v2가 필요합니다. 서비스의 PATH는 Ubuntu의 AWS CLI 설치 경로에 맞춥니다.
+
+```bash
+sudo install -o root -g root -m 0644 runtime_logs.py /usr/local/lib/hearts-diagnostics.py
+sudo systemd-analyze verify ./hearts-diagnostics.service
+sudo install -o root -g root -m 0644 hearts-diagnostics.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable hearts-diagnostics.service
+sudo systemctl restart hearts-diagnostics.service
+sudo systemctl is-active hearts-diagnostics.service
+```
+
+3. 모의 실행으로 활동 요약과 CloudWatch의 실행 시작·종료 이벤트를 대조합니다. 진단에는 대화, 활동 ID, 키, 소유자 정보가 없어야 합니다. 시험 활동만 삭제한 뒤 기존 목록이 유지되는지 확인합니다. 호스트는 인스턴스 역할로 쓰고 CloudWatch 확인에는 별도의 조회 권한을 사용합니다.
+
+서비스는 임시 사용자의 Docker 소켓 접근 권한으로 동작합니다. [Docker 그룹에는 호스트 관리 권한이 있으므로](https://docs.docker.com/engine/install/linux-postinstall/) 설치 파일을 관리자만 변경할 수 있게 유지합니다. 최초 실행 시점부터 수집하며 전송 위치만 `/var/lib/hearts-diagnostics/since`에 저장합니다. API 교체 시 서비스가 새 컨테이너를 찾아 다시 연결합니다.
+
+전송에 실패하면 이전 위치부터 다시 시도합니다. 부분 성공 시 중복될 수 있으므로 `segment_id`와 `sequence`로 구분합니다. 호스트 장애, Docker 파일 교체, 컨테이너 제거 또는 [CloudWatch 입력 기한](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_PutLogEvents.html)을 넘긴 경우 미전송분이 누락될 수 있습니다. 수집을 중지할 때는 `sudo systemctl disable --now hearts-diagnostics.service`를 사용합니다. 기존 그룹의 보관 기간은 유지됩니다.
 
 ### Runtime 승인·복구 시험
 

@@ -1,0 +1,25 @@
+[Unit]
+Description=Forward allowlisted Hearts runtime diagnostics
+After=docker.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+DynamicUser=yes
+SupplementaryGroups=docker
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/hearts-diagnostics.py
+Environment=PATH=/usr/bin:/bin:/snap/aws-cli/current/bin AWS_PAGER= AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null
+StateDirectory=hearts-diagnostics
+StateDirectoryMode=0700
+UMask=0077
+Restart=always
+RestartSec=10
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
