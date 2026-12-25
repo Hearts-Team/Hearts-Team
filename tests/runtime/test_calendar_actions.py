@@ -13,7 +13,7 @@ from app.runtime.executor import execute_change
 from app.runtime.recovery import recover_change
 from mocks.integration import FakeCalendar, FakeCalendarIntegration
 from mocks.memory import FakeOperationStore
-from mocks.runtime import calendar_change_spec
+from mocks.runtime import CalendarSnapshot, calendar_change_spec
 
 from .test_approval import call, script, tool_result, until, use
 
@@ -53,7 +53,10 @@ def change():
 def test_calendar_approval(monkeypatch, change, case, outcome, updates):
     template, store, integration = change
     calendar = integration.calendar
-    spec = calendar_change_spec(template.scope, {"e1": "r1"}, store, integration)
+    event = CalendarSnapshot(
+        revision="r1", account_name="시험 계정", title="가상 면접", start=BEFORE
+    )
+    spec = calendar_change_spec(template.scope, {"e1": event}, store, integration)
     assert set(spec.tool.tool_call_schema.model_fields) == {"event_id", "changes"}
     model = script([call(spec.tool.name, **template.arguments)], "확인했습니다.")
     use(monkeypatch, model, spec)
@@ -64,6 +67,14 @@ def test_calendar_approval(monkeypatch, change, case, outcome, updates):
         run = runs.Run("면접을 3시로 옮겨 줘", "mock", template.scope, storage=storage)
         await until(lambda: run.waiting)
         approved = run.approval.action
+        preview = run.view().approval.preview
+        assert preview.title == "일정 변경" and not preview.inputs
+        assert [(row.label, row.before, row.value) for row in preview.fields] == [
+            ("계정", None, "시험 계정"),
+            ("일정", None, "가상 면접"),
+            ("시작 시각", "2030년 4월 8일 14:00 (한국 시간)", "2030년 4월 8일 15:00 (한국 시간)"),
+        ]
+        assert all("preview" not in event for event in run.events)
         assert approved.arguments == template.arguments and approved.expected_revision == "r1"
         assert await store.lookup(approved) is None and calendar.update_calls == 0
         with pytest.raises(ValueError):
@@ -82,6 +93,7 @@ def test_calendar_approval(monkeypatch, change, case, outcome, updates):
             )
             run = (await runs.restore_runs(storage, None))[run.id]
             await until(lambda: run.waiting)
+            assert run.approval.preview == preview
         elif case == "revoked":
             integration.can_write = False
         elif case == "response_lost":

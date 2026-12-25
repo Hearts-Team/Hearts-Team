@@ -527,16 +527,24 @@ class AgentRuntime:
         except ValueError as exc:
             return refuse(str(exc))
 
+        action = Action(
+            operation_id=uuid4(),
+            task_id=task.task_id,
+            scope=task.scope,
+            tool_name=name,
+            arguments=arguments,
+            expected_revision=revision,
+        )
+        try:
+            preview = spec.build_preview(action)
+        except Exception as exc:
+            # 검증 오류에 원본 값이 들어갈 수 있다. 표시 실패 시 인자 전체로 대체하지 않는다.
+            logger.warning("승인 화면 구성 실패 %s (%s)", name, type(exc).__name__)
+            return refuse("승인할 내용을 확인할 수 없어 실행하지 않았습니다.")
         approval = Approval(
             approval_id=uuid4(),
-            action=Action(
-                operation_id=uuid4(),
-                task_id=task.task_id,
-                scope=task.scope,
-                tool_name=name,
-                arguments=arguments,
-                expected_revision=revision,
-            ),
+            action=action,
+            preview=preview,
             expires_at=datetime.now(UTC) + APPROVAL_TTL,
         )
         return {

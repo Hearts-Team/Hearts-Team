@@ -52,7 +52,7 @@
 
 ## Interaction
 
-**할 일** · [기존 승인 UI](../app/web/playground.js)의 `showApproval(run, approval)`에 `update_calendar_event` 표시를 추가합니다. 승인용 백엔드 함수나 별도 승인 API를 만들 필요는 없습니다.
+**Interaction 담당 작업** · [기존 승인 UI](../app/web/playground.js)의 `showApproval(run, approval)`에서 [공통 승인 데이터](interfaces.md#공통-승인-카드)를 읽어 표시하는 작업이 남았습니다. Runtime은 실행 조회 응답의 `approval.preview`에 데이터를 제공합니다. 승인과 거절은 기존 API를 그대로 사용합니다.
 
 | 기존 함수 | 입력 | 반환과 동작 |
 |---|---|---|
@@ -78,7 +78,7 @@
 | 422 | 본문의 ID·불리언 타입과 허용하지 않은 수정 필드를 확인합니다. |
 | 429 `AGENT_BUSY` | 기존 승인 ID와 만료 시각을 유지하고 만료 전에 다시 시도할 수 있게 합니다. |
 
-**연동 전 합의** · 현재 `Action`에는 계정 ID·일정 ID와 새 시각이 있습니다. 계정 표시명·일정 제목·기존 시각은 포함되지 않습니다. Runtime·Integration과 동일 계정 및 버전의 조회 결과를 화면에 전달할 방법을 정해야 합니다. 모델이 생성한 문장으로 원래 시각을 채우지 않습니다.
+**표시 데이터** · [가상 일정 도구](../mocks/runtime.py)는 같은 계정에서 조회한 `CalendarSnapshot`의 계정 표시명, 일정 제목과 기존 시작 시각을 사용합니다. `approval.preview.fields`에 계정·일정·시작 시각을 순서대로 넣습니다. 시작 시각의 `before`는 원본에서, `value`는 `Action.arguments.changes.start`에서 가져와 한국 시간으로 표시합니다. 버전만 제공하는 기존 시험에서는 일정 ID와 새 시각만 표시합니다. 실제 연동에는 같은 버전에서 읽은 표시 정보가 필요합니다.
 
 **완료 기준** · 사용자가 대상과 변경 전후를 확인할 수 있고, 중복 이벤트·연속 클릭·재접속에도 같은 승인안이 두 번 전송되지 않습니다. 거절과 만료, 변경 여부 미확인을 각각 구별합니다.
 
@@ -171,10 +171,10 @@ async def recover_change(
 ) -> ToolResult: ...
 ```
 
-- **승인안 작성** · [가상 도구 예제](../mocks/runtime.py)의 `prepare`는 동기 콜백입니다. 실행 범위에서 미리 조회한 결과로 `PreparedChange(arguments=..., scope=..., expected_revision=...)`를 만듭니다. 조회가 없거나 계정이 다르거나 버전이 비어 있으면 승인안을 만들지 않습니다. `ToolSpec`에는 `needs_approval=True`, `prepare`, `recover`를 지정합니다. 이 일정 예제에는 `revise`가 없습니다.
+- **승인안 작성** · [가상 도구 예제](../mocks/runtime.py)의 `prepare`는 동기 콜백입니다. 실행 범위에서 미리 조회한 결과로 `PreparedChange(arguments=..., scope=..., expected_revision=...)`를 만듭니다. 조회가 없거나 계정이 다르거나 버전이 비어 있으면 승인안을 만들지 않습니다. `ToolSpec`에는 `needs_approval=True`, `prepare`, `preview`, `recover`를 지정합니다. 이 일정 예제에는 `revise`가 없습니다.
 - **승인 후 실행** · `_execute`가 승인 상태를 확인하고 저장한 `action`을 도구에 주입합니다. 도구에서 [execute_change](../app/runtime/executor.py)를 부릅니다. 새 실행권이 있을 때만 `update`를 호출합니다. `"in_progress"`는 `unknown`으로 끝내고 기존 확정 결과는 재사용합니다. 거절·만료 시에는 실행권을 요청하지 않고 일정도 변경하지 않습니다.
 - **재개와 복원** · [recover_change](../app/runtime/recovery.py)는 `lookup`부터 시작합니다. 기록이 없으면 `unknown`, 미확정이면 `verify`로 확인합니다. 복구 중에는 실행권을 새로 발급받거나 쓰기를 반복하지 않습니다. 실행권과 원본 증거, 외부 오류 본문은 모델로 보내지 않습니다.
-- **연동 전 결정** · 현재 [scope_for](../app/playground.py)는 사용자와 비서만 지정합니다. 서버에서 확인한 계정을 실행 범위에 연결하고 조회·결정·복원 시 같은 소유자 범위를 유지해야 합니다. 승인 화면용 제목·기존 시각·계정 표시명은 같은 버전의 조회 결과에서 제공할 방법을 Interaction·Integration과 정합니다.
+- **연동 전 결정** · 현재 [scope_for](../app/playground.py)는 사용자와 비서만 지정합니다. 서버에서 확인한 계정을 실행 범위에 연결하고 조회·결정·복원 시 같은 소유자 범위를 유지해야 합니다. 실제 계정 조회 결과를 [표시 데이터](#interaction)에 연결해야 합니다.
 
 **완료 기준** · [가상 일정 테스트](../tests/runtime/test_calendar_actions.py)의 동시 요청·응답 유실·실행 복원 시나리오를 영속 저장소와 실제 커넥터의 테스트 환경에서도 통과해야 합니다. 미확정 결과를 사용자에게 완료로 안내하지 않습니다.
 
