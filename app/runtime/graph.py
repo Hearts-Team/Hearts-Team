@@ -45,6 +45,7 @@ from app.contracts import (
     ToolResult,
 )
 from app.contracts.interfaces import PreparedChange, ToolSpec
+from app.core import gateway
 from app.core.bedrock_limiter import WaitBudget
 from app.core.config import (
     APPROVAL_TTL,
@@ -54,8 +55,9 @@ from app.core.config import (
     MAX_THROTTLE_WAIT,
     MAX_TOOL_CALLS,
     VOICE_ANSWER_MAX_TOKENS,
+    ModelRole,
 )
-from app.core.throttling import failure_code, retry_throttled
+from app.core.throttling import failure_code
 from app.core.usage import active_usage
 
 from .clarification import QUESTION_RULES, QuestionInput, ask_user, clarify
@@ -84,6 +86,8 @@ def _stop_reason(message: AIMessage) -> str | None:
 
 def model_failure(exc: Exception, default: str) -> str:
     match failure_code(exc):
+        case "BUDGET_EXCEEDED":
+            return "모델 비용 예산을 확보하지 못해 추가 호출을 중단했습니다."
         case "QUEUE_TIMEOUT":
             return "모델에 요청을 보낼 차례를 기다리다 대기 한도에 도달했어요. 잠시 후 다시 시도해 주세요."
         case "RETRY_EXHAUSTED":
@@ -329,7 +333,7 @@ class AgentRuntime:
         }
 
         trace = trace or RunTrace(task, on_event, run_id=run_id)
-        token = active_usage.set(trace.usage)
+        token = active_usage.set(trace.usage or active_usage.get())
         try:
             final_state = initial_state
             if self.specs or self.allow_clarification or answer_stream is None:
@@ -427,36 +431,44 @@ class AgentRuntime:
             content = f"{request.text}\n\n답변 지침\n{rules}"
             messages = [messages[0], request.model_copy(update={"content": content}), *messages[2:]]
 
+        budget = WaitBudget(
+            limit=min(BEDROCK_QUEUE_TIMEOUT, MAX_THROTTLE_WAIT - trace.throttle_wait)
+        )
         chunks = []
 
-        async def invoke() -> AIMessage:
+        def receive(chunk):
+            if not isinstance(chunk, AIMessageChunk) or chunk.tool_call_chunks:
+                raise ValueError("잘못된 답변 스트림")
+            if _stop_reason(chunk) not in (None, "end_turn", "stop_sequence", "max_tokens"):
+                raise ValueError("답변 중단")
+            chunks.append(chunk)
+            if chunk.text:
+                emit(chunk.text)
+
+        try:
             if emit is None:
-                return await self.model.ainvoke(messages)
-            async for chunk in self.answer_model.astream(
-                messages, max_tokens=VOICE_ANSWER_MAX_TOKENS
-            ):
-                if not isinstance(chunk, AIMessageChunk) or chunk.tool_call_chunks:
-                    raise ValueError("잘못된 답변 스트림")
-                reason = _stop_reason(chunk)
-                if reason not in (None, "end_turn", "stop_sequence", "max_tokens"):
-                    raise ValueError("답변 중단")
-                chunks.append(chunk)
-                if chunk.text:
-                    emit(chunk.text)
+                return await gateway.invoke(
+                    role=ModelRole.AGENT,
+                    model=self.model,
+                    messages=messages,
+                    delays=self.throttle_delays,
+                    budget=budget,
+                )
+            await gateway.stream(
+                role=ModelRole.ANSWER,
+                model=self.answer_model,
+                messages=messages,
+                on_chunk=receive,
+                max_tokens=VOICE_ANSWER_MAX_TOKENS,
+                delays=self.throttle_delays,
+                budget=budget,
+            )
             if not chunks:
                 raise ValueError("빈 답변 스트림")
             reply = chunks[0] + chunks[1:]
             if not reply.text.strip() and _stop_reason(reply) != "max_tokens":
                 raise ValueError("빈 답변")
             return reply
-
-        budget = WaitBudget(
-            limit=min(BEDROCK_QUEUE_TIMEOUT, MAX_THROTTLE_WAIT - trace.throttle_wait)
-        )
-        try:
-            return await retry_throttled(
-                invoke, self.throttle_delays, budget=budget, can_retry=lambda: not chunks
-            )
         finally:
             trace.throttle_wait += budget.waited
 

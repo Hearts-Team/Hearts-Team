@@ -417,7 +417,70 @@ Nginx는 CI/CD 배포 대상에서 제외되어 있습니다. 기존 설정으�
   끌 때는 `PLAYGROUND_MODE=off`로 변경하고 API 컨테이너를 재생성합니다.
 - Playground는 서버 기본 모델로 열립니다. 서버 키가 없을 때는 Mock으로 화면과 가상 일정을 확인합니다.
 - 프로세스가 사용자별 Scope와 실행 이력을 메모리에 보관합니다. 워커 1개로 실행하세요. 재시작하면 이력과 웹 세션이 사라집니다.
-  팀원이 같은 계정을 공유하면 실행 권한도 공유됩니다. 단일 API 프로세스에서 Playground와 API를 합쳐 Agent를 최대 8건까지 동시에 실행하며 비용 상한은 없습니다.
+  팀원이 같은 계정을 공유하면 실행 권한도 공유됩니다. 단일 API 프로세스에서 Playground와 API를 합쳐 Agent를 최대 8건까지 동시에 실행합니다. 비용 상한은 별도 설정입니다.
+
+### LLM Gateway
+
+Runtime, Memory, Browser Use, Proactivity는 [공통 Gateway](../app/core/gateway.py)를 사용합니다. 모델은 다음 행동을 제안하고 도구 실행과 승인·복구는 Runtime이 담당합니다. 메일 분류나 기억 추출을 위해 새 Agent를 띄우지 않습니다.
+
+| 현재 호출 역할 | 생략 시 선택 |
+| --- | --- |
+| `agent` (도구 선택과 채팅 답변) | `HEARTS_MAIN_MODEL`로 지정합니다. 기본은 OpenAI Terra입니다. |
+| `answer` (음성 최종 답변), `memory_select`, `memory_extract` | 실행의 메인 모델 |
+| `browser_plan` | `BEDROCK_BROWSER_MODEL_ID`의 Nova 2 Lite |
+| `mail_classify`, `mail_group`, `mail_compare` | `BEDROCK_MODEL_ID`의 Ergo |
+
+역할별 설정은 서버의 `HEARTS_LLM_MODELS`에 JSON 객체로 지정합니다. 값은 `openai`(Terra), `luna`, `ergo`, `nova` 중 하나입니다. 해당 제공자의 인증 정보도 필요합니다. 예를 들어 기억 선택과 추출만 Luna로 시험하려면 다음처럼 설정합니다.
+
+```dotenv
+HEARTS_LLM_MODELS='{"memory_select":"luna","memory_extract":"luna"}'
+```
+
+- 설정을 생략하면 기존 경로를 유지합니다. `mode`로 선택한 메인 제공자와 무관하게 역할별 설정이 적용될 수 있으니 [외부 전송 범위](privacy.md#외부로-보내는-정보)를 확인하세요. Mock은 유료 모델을 호출하지 않습니다.
+- 한 번의 채팅 판단이 도구 요청과 최종 답변 중 무엇을 반환할지 미리 분류하지 않습니다. `chat`, `tool_select`, `reason`, `synthesize`, `mail_summary`, `phone_draft`는 모듈이 직접 요청할 수 있는 역할입니다. 이 설정만으로 별도 호출이 생기지 않습니다.
+- 새 실행은 역할별 선택과 모델 ID를 저장합니다. 승인·추가 질문 이후에도 같은 선택을 복원합니다. 이전 형식은 저장된 모드와 Bedrock 프리셋을 우선하고, 기존 OpenAI 실행은 Terra를 사용합니다. API 키는 저장하지 않습니다.
+
+**모듈 연동 예시**
+
+```python
+from pydantic import BaseModel
+
+from app.core import gateway
+from app.core.config import ModelRole
+from app.core.usage import UsageTracker
+
+
+class Classification(BaseModel):
+    needs_reply: bool
+
+
+async def classify(text: str, context: UsageTracker) -> Classification:
+    return await gateway.structured(
+        role=ModelRole.MAIL_CLASSIFY,
+        messages=[("system", "회신이 필요한지 판단하세요."), ("user", text)],
+        schema=Classification,
+        context=context,
+        max_tokens=512,
+    )
+```
+
+한 배치를 따로 실행할 때는 `UsageTracker(background=True)`를 한 번 만들어 공유하고 끝난 뒤 `context.summary()`로 집계합니다. Runtime 내부에서는 `context`를 생략하면 현재 실행을 이어받습니다. `gateway.invoke(..., tools=...)`는 도구 요청까지 반환하며 도구를 실행하지 않습니다. `gateway.stream(..., on_chunk=...)`은 첫 조각 이후 재시도하지 않습니다. 화면 판단과 메일 검증은 `gateway.step`에서 각자의 제한된 재시도 규칙을 한 번만 적용합니다.
+
+**비용 상한**
+
+금액은 USD로 소수점 9자리까지 입력합니다. 한도를 모두 비우면 사용량만 집계합니다. 명시적인 0은 해당 범위의 호출을 차단합니다.
+
+| 환경 변수 | 범위 |
+| --- | --- |
+| `HEARTS_LLM_RUN_USD` | 실행 ID별 누적 한도. Memory·브라우저·재시도·승인 후 재개를 합칩니다. |
+| `HEARTS_LLM_DAILY_USD` | 같은 원장을 사용하는 모든 실행의 한국 시간 하루 한도 |
+| `HEARTS_LLM_BACKGROUND_USD` | 일 한도 안에서 메일 및 백그라운드에 배정할 금액. 일 한도보다 작게 지정합니다. 일 한도만 켜면 배정 전까지 메일을 보류합니다. |
+| `HEARTS_LLM_BUDGET_PATH` | 직접 실행 시 한도를 설정했다면 쓰기 가능한 전용 디렉터리에 SQLite 파일의 절대 경로를 지정합니다. Compose는 `llm-budget` 볼륨의 `/var/lib/hearts-llm/budget.sqlite`를 사용합니다. |
+
+- 동일 호스트에서 API와 배치가 **같은 파일과 같은 한도 설정**을 사용해야 합산됩니다. 다른 컴퓨터에서 실행한 배치는 별도입니다. 컨테이너 재생성 시 볼륨을 유지하세요. 볼륨 삭제나 경로 변경 시 잔액을 이어받을 수 없습니다.
+- 전송 직전에 대화 이력과 도구 정의의 UTF-8 바이트 수, 형식 여유분, 최대 출력 토큰으로 비용을 보수적으로 추정합니다. SQLite 쓰기 트랜잭션에서 모든 한도를 확인하고 한 번에 예약합니다. 한도는 전송을 시작한 한국 날짜에 적용하고 실제 응답 토큰으로 정산합니다. 재시도 가능한 429로 출력 전에 거절되면 예약액을 돌려줍니다.
+- 단가나 출력 상한을 모르거나 원장을 열지 못하면 한도가 적용되는 요청을 보내지 않습니다. 전송 후 사용량이 없거나 캐시 요금이 불확실하면 예약액을 유지합니다. 실제 사용량이 추정치를 넘으면 전액 반영하고 다음 전송부터 잔액을 검사합니다. **청구액을 보장하는 한도는 아닙니다.** 음성 합성, 실시간 전화, 임베딩과 외부 도구 요금은 제외합니다.
+- 상위 모델의 비용 확보 실패는 `BUDGET_EXCEEDED`로 종료합니다. 브라우저는 `model_budget`으로 탐색을 중단합니다. 메일은 처리 완료로 표시하지 않고 다음 점검 때 다시 확인합니다. [실행별 사용량](interfaces.md#실행별-모델-사용량)과 전송 보류 로그를 확인하세요.
 
 ### 모델 호출 제한
 
@@ -429,7 +492,7 @@ Nginx는 CI/CD 배포 대상에서 제외되어 있습니다. 기존 설정으�
 - 각 모델 판단에서 첫 전송과 재시도를 합쳐 최대 30초까지 전송을 기다립니다. 무작위 지연도 이 한도에 포함하며 남은 시간 안에 전송이 불가능하면 바로 종료합니다. 이미 전송한 요청의 응답 시간은 제외합니다.
 - 대기·도구 실행·사용자 승인 중에는 모델 호출 자리를 쓰지 않습니다. 모델을 자동으로 바꾸지 않습니다. 대체 모델을 사용하려면 도구 및 스트리밍 지원, 프로젝트 권한, 비용을 먼저 확인해야 합니다.
 - 기준값은 [공통 설정](../app/core/config.py)에서 관리합니다. 제한 상태는 API 프로세스의 이벤트 루프에만 유지됩니다. 여러 워커나 다른 서버에서 발생한 요청, 계정의 분당 토큰 사용량은 합산하지 않습니다.
-- Playground 실행 요약에서 두 루프의 요청 합계와 재시도 횟수를 확인하세요. **모델별 예상 비용**을 펼치면 모델별 요청 수와 입출력 토큰을 볼 수 있습니다. [실행별 모델 사용량과 단가 기준](interfaces.md#실행별-모델-사용량)
+- Playground 실행 요약에서 기억 처리까지 포함한 요청 합계와 재시도 횟수를 확인하세요. **모델별 예상 비용**을 펼치면 모델별 요청 수와 입출력 토큰을 볼 수 있습니다. [실행별 모델 사용량과 단가 기준](interfaces.md#실행별-모델-사용량)
 
 ### 공용 브라우저 배포
 

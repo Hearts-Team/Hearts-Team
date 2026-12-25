@@ -14,6 +14,8 @@ from uuid import UUID
 from langchain_core.language_models import BaseChatModel
 from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
+from app.core.config import ModelRole
+
 from .detection import USER_TIMEZONE, Sleep, UnknownReason, ask, plausible
 
 # 사건 하나에서 보여 줄 소식의 수. 처음 하나와 가장 최근 것들을 남긴다.
@@ -134,7 +136,7 @@ def _describe(number: int, candidate: Candidate) -> str:
 async def match(
     new: Entry,
     candidates: Sequence[Candidate],
-    model: BaseChatModel,
+    model: BaseChatModel | None,
     sleep: Sleep = asyncio.sleep,
 ) -> Match | UnknownReason:
     """새 소식이 이어지는 사건을 고른다. case는 candidates의 1부터 센 순서다.
@@ -143,7 +145,9 @@ async def match(
     """
     cases = "\n".join(_describe(n, c) for n, c in enumerate(candidates, 1)) or "(없음)"
     human = f"<사건들>\n{cases}\n</사건들>\n<소식>\n{_line(new)}\n</소식>"
-    answer = await ask(model, Match, [("system", RULES), ("human", human)], sleep)
+    answer = await ask(
+        model, Match, [("system", RULES), ("human", human)], sleep, role=ModelRole.MAIL_GROUP
+    )
     if isinstance(answer, Match) and answer.verdict != "new":
         if not 1 <= answer.case <= len(candidates):
             return UnknownReason.BAD_FORMAT

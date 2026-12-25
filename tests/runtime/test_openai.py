@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import sqlite3
 import time
 from functools import partial
 from uuid import uuid4
@@ -237,7 +238,10 @@ def test_no_hanging_or_leaking_on_rejection(client, api, status, code, failure):
     assert len(sent) == 1
 
 
-def test_transient_limit_retries_only_the_model_step(client, api, monkeypatch):
+def test_transient_limit_retries_only_the_model_step(client, api, monkeypatch, tmp_path):
+    path = tmp_path / "budget.sqlite"
+    monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(path))
+    monkeypatch.setenv("HEARTS_LLM_RUN_USD", "1")
     monkeypatch.setattr("app.runtime.runs.BEDROCK_THROTTLE_DELAYS", (0,))
     monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_THROTTLE_DELAYS", (0,))
     monkeypatch.setattr("app.core.throttling.random.random", lambda: 0.0)
@@ -258,6 +262,11 @@ def test_transient_limit_retries_only_the_model_step(client, api, monkeypatch):
     assert usage["total_requests"] == len(sent) == 3
     assert usage["retries"] == 1 and usage["agent_calls"] == 2
     assert sent[1]["input"] == sent[2]["input"]
+    assert usage["roles"][0]["retries"] == 1
+    with sqlite3.connect(path) as db:
+        assert (
+            dict(db.execute("SELECT bucket, amount FROM spend"))["run:" + result["run_id"]] == 64000
+        )
 
 
 def test_truncated_tool_is_never_executed(client, api):
@@ -282,7 +291,11 @@ def test_structured_memory_uses_terra(client, api):
     assert sent[0]["max_output_tokens"] == 2048
 
 
-def test_openai_resumes_after_approval_without_repeating_tool(client, api, monkeypatch):
+def test_openai_resumes_after_approval_without_repeating_tool(client, api, monkeypatch, tmp_path):
+    path = tmp_path / "budget.sqlite"
+    monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(path))
+    monkeypatch.setenv("HEARTS_LLM_RUN_USD", "1")
+    monkeypatch.setenv("HEARTS_LLM_MODELS", '{"memory_select":"luna"}')
     from app.contracts import ApprovalStatus, Scope
     from app.runtime import checkpoint, runs
 
@@ -300,12 +313,21 @@ def test_openai_resumes_after_approval_without_repeating_tool(client, api, monke
         await pending.worker
         assert pending.waiting and not bank.sent
         await pending.suspend()
+        monkeypatch.setenv("HEARTS_MAIN_MODEL", "luna")
+        monkeypatch.delenv("HEARTS_LLM_MODELS")
         restored = (await runs.restore_runs(storage, None))[pending.id]
         assert restored.mode == "openai"
+        assert restored.routes.overrides == {"memory_select": "luna"}
         assert restored.decide(ApprovalStatus.APPROVED)
         await restored.worker
         assert restored.view().message == "완료" and len(bank.sent) == 1
         assert restored.view().summary.bedrock.total_requests == len(sent) == 2
+        assert restored.view().summary.bedrock.roles[0].requests == 2
+        assert [r["model"] for r in sent] == ["gpt-6.1-terra"] * 2
+        with sqlite3.connect(path) as db:
+            assert (
+                dict(db.execute("SELECT bucket, amount FROM spend"))[f"run:{pending.id}"] == 64000
+            )
 
     asyncio.run(scenario())
 
@@ -345,3 +367,38 @@ def test_terra_voice_answer_stream(client, api):
 
     asyncio.run(scenario())
     assert sent[0]["stream"] is True and sent[0]["max_output_tokens"] == 4096
+
+
+def test_memory_is_billed_to_same_run_before_main_model(client, api, monkeypatch, tmp_path):
+    sent, responses = api
+    path = tmp_path / "budget.sqlite"
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    monkeypatch.setenv("HEARTS_LLM_MODELS", '{"memory_extract":"luna"}')
+    monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(path))
+    monkeypatch.setenv("HEARTS_LLM_RUN_USD", "1")
+    responses.extend(
+        [
+            response(call("Extraction", remember=[], forget=[], asked=False), model="gpt-6-luna"),
+            response(message("완료")),
+        ]
+    )
+    result = run(client)
+    assert result["status"] == "completed"
+    assert [r["model"] for r in sent] == ["gpt-6-luna", "gpt-6.1-terra"]
+    usage = result["summary"]["bedrock"]
+    assert usage["memory_calls"] == usage["agent_calls"] == 1
+    assert usage["total_requests"] == len(sent) == 2
+    assert [row["role"] for row in usage["roles"]] == ["memory_extract", "agent"]
+    assert usage["estimated_cost_usd"] == pytest.approx(0.0000352)
+    with sqlite3.connect(path) as db:
+        rows = dict(db.execute("SELECT bucket, amount FROM spend"))
+    assert rows["run:" + result["run_id"]] == 35200
+
+
+def test_zero_run_limit_stops_before_sdk(client, api, monkeypatch, tmp_path):
+    monkeypatch.setenv("HEARTS_LLM_RUN_USD", "0")
+    monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(tmp_path / "budget.sqlite"))
+    result = run(client)
+    assert result["status"] == "failed" and api[0] == []
+    assert result["summary"]["failure_code"] == "BUDGET_EXCEEDED"
+    assert result["summary"].get("bedrock") is None

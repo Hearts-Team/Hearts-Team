@@ -289,6 +289,7 @@ result = await runtime.run(task, on_event=events.append)
 - 재시작된 서버에 `Last-Event-ID`로 재접속하면 남아 있는 이벤트부터 이어 보냅니다. 갑자기 종료된 경우 마지막 저장 이후의 이벤트는 다시 만들어질 수 있습니다.
 - 실행 접수 후 OpenAI 또는 Bedrock이 일시적인 HTTP 429 또는 `ThrottlingException`으로 요청을 거절하면 서버가 같은 모델 단계만 재시도합니다. [공용 대기열](development.md#모델-호출-제한)에서 단계별로 첫 전송과 재시도를 합해 최대 30초, 상위 Agent의 여러 단계를 합해 최대 90초까지 전송을 기다립니다. SDK 응답 시간은 별도입니다. 클라이언트는 기존 SSE를 계속 구독합니다.
 - 상위 모델 실패 시 SSE의 `model_failed`와 실행 결과의 `summary`에서 선택 필드 `failure_code`를 확인합니다. `QUEUE_TIMEOUT`은 해당 단계의 첫 전송 전 대기 한도 초과, `OPENAI_THROTTLED`와 `BEDROCK_THROTTLED`는 부분 출력 등으로 재시도하지 않은 요청 제한, `RETRY_EXHAUSTED`는 요청 제한 이후 재시도 횟수 또는 대기 한도 소진입니다. 기억 선택 실패는 실행 요약에만 표시합니다. 브라우저 판단의 대기 만료는 `model_queue_timeout`, 모델 혼잡은 `model_busy`입니다.
+- `BUDGET_EXCEEDED`는 전송 전 비용을 확보하지 못했다는 뜻입니다. [LLM Gateway](development.md#llm-gateway)의 한도·단가·원장 상태를 확인하세요. 이미 실행된 도구의 효과는 유지됩니다.
 - `OPENAI_ACCESS`는 OpenAI 인증·모델 접근 오류, `OPENAI_QUOTA`는 결제 한도 또는 크레딧 부족입니다. 이 경우 재시도하지 않습니다.
 - 재시도 중에는 같은 `model_started`와 호출 번호를 유지합니다. 이미 실행한 도구를 반복하지 않으며, 최종 답변 스트림의 첫 조각을 받은 뒤에는 다시 시작하지 않습니다. 실행을 취소하면 대기도 중단됩니다.
 - `AgentEvent`에는 원문을 넣지 않습니다. 실행 소유자의 조회 응답과 최종 `result`에는 가상 일정 입출력(`lookups`)과 승인안(`approval`)이 포함될 수 있습니다.
@@ -347,26 +348,27 @@ Playground 대화 영역에서는 업무 카드 아래에 현재 진행 단계�
 
 ### 실행별 모델 사용량
 
-호환성을 위해 `summary.bedrock`과 `summary.bedrock_timing` 필드명을 유지합니다. 여기에는 OpenAI와 Bedrock의 상위 Agent 및 브라우저 모델 호출이 포함됩니다. `models[]`에서 OpenAI는 `region="openai"`와 `model_id="gpt-6.1-terra"`로 구분합니다.
+호환성을 위해 `summary.bedrock`과 `summary.bedrock_timing` 필드명을 유지합니다. 여기에는 OpenAI와 Bedrock의 상위 Agent, Memory와 브라우저 호출이 포함됩니다. `models[]`에서 OpenAI는 `region="openai"`와 모델 ID로 구분합니다. `summary.model_calls`는 기존처럼 상위 판단만 셉니다.
 
 실행이 끝나면 `GET /api/runs/{run_id}`와 SSE의 최종 `result`에서 `summary.bedrock`을 확인합니다. Playground 실행 요약에도 같은 수치를 표시합니다. 모의 모델이나 이전 버전에서 저장한 승인 대기 기록 등 집계가 없는 경우 이 필드는 생략되거나 `null`입니다.
 
 | 필드 | 집계 기준 |
 | --- | --- |
-| `agent_calls`, `browser_calls` | 상위 모델과 브라우저 내부 모델의 단계별 첫 전송 횟수입니다. 음성 최종 답변 스트림은 한 번으로 셉니다. |
+| `agent_calls`, `browser_calls`, `memory_calls` | 상위 모델, 브라우저 내부 판단, 기억 선택·추출의 단계별 첫 전송 횟수입니다. 독립적인 메일 판단의 첫 전송은 해당 배치의 `agent_calls`에 포함됩니다. 음성 최종 답변 스트림은 한 번으로 셉니다. |
 | `retries` | 같은 단계에서 다시 전송한 횟수입니다. 대기 중 취소되거나 대기 한도를 초과하면 전송 횟수에 포함하지 않습니다. |
-| `total_requests` | 위 세 값의 합입니다. 예를 들어 상위 판단 2회, 브라우저 판단 1회, 양쪽 재시도 각 1회면 5건입니다. |
-| `input_tokens`, `output_tokens` | 두 루프에서 받은 사용량의 합입니다. 출력 전 429로 거절된 요청은 횟수만 셉니다. 응답 사용량이 누락되면 전체 토큰과 비용은 미확인으로 둡니다. |
-| `models[]` | 리전과 모델 ID별로 재시도를 포함한 `requests`, 입출력 토큰, `estimated_cost_usd`를 제공합니다. 두 루프가 같은 모델을 쓰면 한 행으로 합칩니다. |
+| `total_requests` | 첫 전송 세 항목과 재시도 횟수의 합입니다. 예를 들어 상위 판단 2회, 브라우저 판단 1회, 양쪽 재시도 각 1회면 5건입니다. |
+| `input_tokens`, `output_tokens` | 전체 역할에서 받은 사용량의 합입니다. 출력 전 429로 거절된 요청은 횟수만 셉니다. 응답 사용량이 누락되면 전체 토큰과 비용은 미확인으로 둡니다. |
+| `models[]` | 리전과 모델 ID별로 재시도를 포함한 `requests`, 입출력 토큰, `estimated_cost_usd`를 제공합니다. 여러 역할이 같은 모델을 쓰면 한 행으로 합칩니다. |
+| `roles[]` | 역할·리전·모델별로 `models[]`와 같은 수치에 `role`, `retries`를 추가합니다. 같은 전송을 다른 기준으로 나눈 값이므로 두 배열을 더하지 않습니다. 역할이 없는 과거 실행은 생략합니다. |
 | `estimated_cost_usd` | 모델별 예상 비용의 합입니다. 단가를 모르거나 캐시 사용량이 섞이면 해당 모델과 전체 비용은 미확인으로 둡니다. |
 
-[OpenAI GPT-6.1 Terra 표준 단가](https://developers.openai.com/api/docs/models/gpt-6.1-terra)는 100만 토큰당 입력 1 USD, 출력 5 USD로 추정합니다. 장문 요율은 별도 반영하지 않습니다.
+[OpenAI GPT-6.1 Terra 표준 단가](https://developers.openai.com/api/docs/models/gpt-6.1-terra)는 100만 토큰당 입력 1 USD, 출력 5 USD로 추정합니다. [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna)는 프로젝트의 비교 실험에서 사용한 입력 0.10 USD, 출력 0.50 USD를 적용합니다. 장문 요율은 별도 반영하지 않습니다.
 
 [AWS 서울 리전 공개 가격표](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261223182958/ap-northeast-2/index.json)의 2026-12-23 표준 추론 단가를 사용합니다. 100만 토큰당 입력·출력은 Global Ergo 1.0이 각각 1·3 USD, Global Nova 2 Lite가 0.36·2.96 USD, APAC Nova Lite가 0.071·0.284 USD입니다. 단가 변경 시 [가격 설정](../app/core/usage.py)을 갱신하세요. 할인, 크레딧, 세금, 음성 합성 등 외부 서비스 비용은 포함하지 않습니다.
 
 ### 실행별 모델 대기와 응답 시간
 
-조회 API와 SSE의 최종 `result`에 있는 `summary.bedrock_timing`은 상위 Agent와 브라우저 모델이 각 전송 시도에서 기다린 시간을 밀리초로 합산합니다. Playground의 실행 요약에서도 볼 수 있습니다.
+조회 API와 SSE의 최종 `result`에 있는 `summary.bedrock_timing`은 상위 Agent, Memory와 브라우저가 각 전송 시도에서 기다린 시간을 밀리초로 합산합니다. Playground의 실행 요약에서도 볼 수 있습니다.
 
 | 필드 | 측정 구간 |
 | --- | --- |

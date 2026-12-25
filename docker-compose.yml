@@ -24,6 +24,11 @@ services:
       KAT_RESULT_URL: "${KAT_RESULT_URL:-}"
       KAT_RESULT_SECRET: "${KAT_RESULT_SECRET:-}"
       HEARTS_MAIN_MODEL: "${HEARTS_MAIN_MODEL-openai}"
+      HEARTS_LLM_MODELS: "${HEARTS_LLM_MODELS:-}"
+      HEARTS_LLM_RUN_USD: "${HEARTS_LLM_RUN_USD:-}"
+      HEARTS_LLM_DAILY_USD: "${HEARTS_LLM_DAILY_USD:-}"
+      HEARTS_LLM_BACKGROUND_USD: "${HEARTS_LLM_BACKGROUND_USD:-}"
+      HEARTS_LLM_BUDGET_PATH: /var/lib/hearts-llm/budget.sqlite
       OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
       BEDROCK_PROJECT_ID: "${BEDROCK_PROJECT_ID:-}"
       AWS_REGION: "${AWS_REGION:-ap-northeast-2}"
@@ -32,6 +37,7 @@ services:
       ELEVENLABS_API_KEY: "${ELEVENLABS_API_KEY:-}"
     volumes:
       - browser-ipc:/run/hearts-browser
+      - llm-budget:/var/lib/hearts-llm
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
     healthcheck:
@@ -92,5 +98,6 @@ services:
       retries: 10
 
 volumes:
+  llm-budget:
   pgdata:
   browser-ipc:

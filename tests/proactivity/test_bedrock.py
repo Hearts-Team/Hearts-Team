@@ -236,3 +236,34 @@ def test_database_connection_is_not_held_while_waiting_for_the_model(open_inbox,
 
     run(scenario)
     assert held == [0, 0]
+
+
+def test_daily_budget_reserves_chat_and_keeps_deferred_mail(
+    open_inbox, converse, monkeypatch, tmp_path, url, caplog
+):
+    from app.core import gateway
+    from app.core.config import ModelRole
+
+    monkeypatch.setenv("HEARTS_LLM_DAILY_USD", "1")
+    monkeypatch.setenv("HEARTS_LLM_BACKGROUND_USD", "0")
+    monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(tmp_path / "budget.sqlite"))
+    inbox = inbox_with(open_inbox, 1)
+
+    async def scenario():
+        model = create_bedrock_model()
+        usage = await inbox.judge(model)
+        assert not converse.called and usage.summary() is None
+        assert rows(url)[0]["outcome"] is None
+        assert "budget_background" in caplog.text
+        await gateway.invoke(role=ModelRole.AGENT, messages=[("user", "test")], model=model)
+        assert converse.call_count == 1
+        monkeypatch.setenv("HEARTS_LLM_BACKGROUND_USD", "0.2")
+        monkeypatch.setenv("HEARTS_LLM_MODELS", '{"mail_classify":"nova"}')
+        retried = (await inbox.judge(None)).summary()
+        assert converse.call_args.kwargs["modelId"] == "global.amazon.nova-2-lite-v1:0"
+        assert converse.call_args.kwargs["inferenceConfig"]["maxTokens"] == 8192
+        assert retried.total_requests == 1
+        assert retried.roles[0].role == "mail_classify"
+        assert rows(url)[0]["outcome"] == Outcome.NEEDED
+
+    run(scenario)

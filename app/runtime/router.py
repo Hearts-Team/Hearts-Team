@@ -11,7 +11,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.contracts import ApprovalStatus, ClarificationAnswer
-from app.core.config import default_mode
+from app.core.budget import Limits
+from app.core.config import ModelRoutes, default_mode
 from app.interaction.computer_use import transport
 from app.interaction.voice import VoiceCharacter
 
@@ -25,6 +26,8 @@ NOT_FOUND = {404: {"description": "실행 기록이 없거나 만료되었습니
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     default_mode()  # 잘못된 모델 선택은 실행을 복원하거나 요청을 받기 전에 알린다.
+    ModelRoutes.load()
+    Limits.load()
     phone = getattr(app.state, "phone", None)
     async with open_storage() as storage:
         if phone:

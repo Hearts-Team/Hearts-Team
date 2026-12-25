@@ -10,6 +10,7 @@ from openai import AuthenticationError, NotFoundError, PermissionDeniedError, Ra
 
 from .bedrock_limiter import BedrockQueueTimeout, WaitBudget, defer_retry, retry_after, wait_scope
 from .bedrock_limiter import is_throttled as throttled
+from .budget import BudgetExceeded
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,8 @@ def _exhausted(exc: ClientError | RateLimitError) -> Exception:
 
 
 def failure_code(exc: Exception) -> str | None:
+    if isinstance(exc, BudgetExceeded):
+        return "BUDGET_EXCEEDED"
     if isinstance(exc, BedrockQueueTimeout):
         return "QUEUE_TIMEOUT"
     if isinstance(exc, (BedrockRetryExhausted, OpenAIRetryExhausted)):

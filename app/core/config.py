@@ -4,7 +4,10 @@ import os
 import re
 from dataclasses import dataclass
 from datetime import timedelta
+from enum import StrEnum
 from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 # 도구를 한 번씩 20회 요청해도 음성 모드의 READY 판단과 최종 답변을 마칠 수 있다.
 MAX_MODEL_CALLS = 22
@@ -31,6 +34,7 @@ APPROVAL_TTL = timedelta(hours=24)
 CLARIFICATION_TTL = timedelta(minutes=30)
 MAX_CLARIFICATIONS = 3
 OPENAI_MODEL_ID = "gpt-6.1-terra"
+LUNA_MODEL_ID = "gpt-6-luna"
 BedrockPreset = Literal["ergo", "nova"]
 BEDROCK_PRESETS: dict[BedrockPreset, str] = {
     "ergo": "global.amazon.ergo-1.0",
@@ -41,11 +45,19 @@ BEDROCK_PRESETS: dict[BedrockPreset, str] = {
 def bedrock_preset() -> BedrockPreset | None:
     """OpenAI가 기본일 때 명시적인 Bedrock 요청은 기존 BEDROCK_MODEL_ID를 따른다."""
     choice = os.getenv("HEARTS_MAIN_MODEL", "openai").strip().lower()
-    if choice == "openai":
+    if choice in ("openai", "luna"):
         return None
     if choice in ("ergo", "nova"):
         return choice
-    raise ValueError("HEARTS_MAIN_MODEL에는 openai, ergo, nova 중 하나를 지정하세요.")
+    raise ValueError("HEARTS_MAIN_MODEL에는 openai, luna, ergo, nova 중 하나를 지정하세요.")
+
+
+def openai_model_id() -> str:
+    return (
+        LUNA_MODEL_ID
+        if os.getenv("HEARTS_MAIN_MODEL", "").strip().lower() == "luna"
+        else OPENAI_MODEL_ID
+    )
 
 
 def default_mode() -> Literal["openai", "bedrock"]:
@@ -80,7 +92,11 @@ class BedrockConfig:
 
     @classmethod
     def from_env(
-        cls, *, browser: bool = False, preset: BedrockPreset | None = None
+        cls,
+        *,
+        browser: bool = False,
+        preset: BedrockPreset | None = None,
+        model_id: str | None = None,
     ) -> "BedrockConfig":
         """오프라인 실행에는 AWS 설정이 필요 없으므로 모델 생성 시점에만 읽는다."""
         project_id = os.getenv("BEDROCK_PROJECT_ID", "").strip()
@@ -89,7 +105,10 @@ class BedrockConfig:
                 "BEDROCK_PROJECT_ID에 proj_로 시작하는 프로젝트 ID를 설정하세요."
             )
 
-        if preset and not browser:
+        if model_id is not None:
+            if not model_id:
+                raise BedrockConfigError("Bedrock 모델 ID가 비어 있습니다.")
+        elif preset and not browser:
             model_id = BEDROCK_PRESETS[preset]
         else:
             key = "BEDROCK_BROWSER_MODEL_ID" if browser else "BEDROCK_MODEL_ID"
@@ -99,3 +118,86 @@ class BedrockConfig:
                 raise BedrockConfigError(f"{key}가 비어 있습니다.")
         region = os.getenv("AWS_REGION", "").strip() or "ap-northeast-2"
         return cls(project_id=project_id, region=region, model_id=model_id)
+
+
+class ModelRole(StrEnum):
+    AGENT = "agent"
+    CHAT = "chat"
+    TOOL_SELECT = "tool_select"
+    ANSWER = "answer"
+    REASON = "reason"
+    SYNTHESIZE = "synthesize"
+    MEMORY_SELECT = "memory_select"
+    MEMORY_EXTRACT = "memory_extract"
+    BROWSER_PLAN = "browser_plan"
+    MAIL_CLASSIFY = "mail_classify"
+    MAIL_GROUP = "mail_group"
+    MAIL_COMPARE = "mail_compare"
+    MAIL_SUMMARY = "mail_summary"
+    PHONE_DRAFT = "phone_draft"
+
+
+MAIL_ROLES = frozenset(role for role in ModelRole if role.value.startswith("mail_"))
+type ModelChoice = Literal["openai", "luna", "ergo", "nova"]
+
+
+class ModelRoutes(BaseModel):
+    """자격 증명을 제외한 실행 시작 시점의 선택. 재개할 때 환경을 다시 해석하지 않는다."""
+
+    model_config = ConfigDict(frozen=True)
+    main: str
+    main_openai: bool
+    browser: str
+    mail: str
+    overrides: dict[ModelRole, ModelChoice] = Field(default_factory=dict)
+
+    @classmethod
+    def load(cls, mode: str | None = None, *, legacy: bool = False) -> "ModelRoutes":
+        mode = mode or bedrock_preset() or "openai"
+        bedrock = os.getenv("BEDROCK_MODEL_ID", BEDROCK_PRESETS["ergo"]).strip()
+        browser = os.getenv("BEDROCK_BROWSER_MODEL_ID", BEDROCK_PRESETS["nova"]).strip()
+        if mode == "openai":
+            main = OPENAI_MODEL_ID if legacy else openai_model_id()
+        elif mode == "bedrock":
+            main = bedrock
+        elif mode == "mock":
+            main = "mock"
+        elif mode in BEDROCK_PRESETS:
+            main = BEDROCK_PRESETS[mode]
+        else:
+            raise ValueError("알 수 없는 모델 모드입니다.")
+        raw = os.getenv("HEARTS_LLM_MODELS", "").strip()
+        try:
+            overrides = (
+                TypeAdapter(dict[ModelRole, ModelChoice]).validate_json(raw)
+                if raw and not legacy and mode != "mock"
+                else {}
+            )
+        except ValidationError:
+            raise ValueError("HEARTS_LLM_MODELS의 역할 또는 모델 설정을 확인하세요.") from None
+        if ModelRole.AGENT in overrides:
+            raise ValueError("agent는 HEARTS_MAIN_MODEL로 지정하세요.")
+        return cls(
+            main=main,
+            main_openai=mode == "openai",
+            browser=browser,
+            mail=bedrock,
+            overrides=overrides,
+        )
+
+    def uses_openai(self, role: ModelRole) -> bool:
+        # BEDROCK_*_MODEL_ID의 값으로 제공자를 바꾸지 않는다.
+        if choice := self.overrides.get(role):
+            return choice in ("openai", "luna")
+        return self.main_openai and role != ModelRole.BROWSER_PLAN and role not in MAIL_ROLES
+
+    def select(self, role: ModelRole) -> str:
+        if self.main == "mock":
+            return "mock"
+        if choice := self.overrides.get(role):
+            return {"openai": OPENAI_MODEL_ID, "luna": LUNA_MODEL_ID, **BEDROCK_PRESETS}[choice]
+        if role == ModelRole.BROWSER_PLAN:
+            return self.browser
+        if role in MAIL_ROLES:
+            return self.mail
+        return self.main

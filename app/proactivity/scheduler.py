@@ -28,8 +28,6 @@ logger = logging.getLogger(__name__)
 
 # 새 소식을 늦어도 이만큼 뒤에는 가져온다. 사용자가 늘어 요청이 많아지면 늘린다(임시값).
 INTERVAL = timedelta(minutes=1)
-# 추론이 길면 공통 모델의 기본값 1,024토큰에서 답이 끊겨 판단하지 못한다(2026-12-24).
-MAX_TOKENS = 8192
 
 
 @dataclass(frozen=True)
@@ -48,7 +46,7 @@ class Scheduler:
     def __init__(
         self,
         engine: sa.Engine,
-        model: BaseChatModel,
+        model: BaseChatModel | None,
         connections: Callable[[], Sequence[Connection]],
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         sleep: Sleep = asyncio.sleep,
@@ -136,10 +134,10 @@ def show(engine: sa.Engine, since: datetime) -> None:
 def main() -> None:
     """개발자 컴퓨터에서 테스트 계정의 새 메일을 정해진 간격으로 확인한다.
 
-    실제 모델을 부르므로 새 메일이 올 때마다 요금이 들고, 제목과 보낸 사람이 Bedrock으로 간다.
+    실제 모델을 부르므로 새 메일이 올 때마다 요금이 들고, 제목과 보낸 사람이 역할별로 설정한 모델 제공자에게 간다.
     """
-    from app.core.config import BedrockConfigError
-    from app.core.llm import create_bedrock_model
+    from app.core.budget import Limits
+    from app.core.config import ModelRoutes
     from app.integration.connectors.gmail import GmailApi, GmailChanges, HistoryExpired
     from app.integration.oauth import SECRETS, GoogleToken, OAuthError
 
@@ -147,10 +145,10 @@ def main() -> None:
     logging.getLogger("app").setLevel(logging.INFO)
     try:
         source = GmailChanges(GmailApi(GoogleToken.load()))
-        model = create_bedrock_model()
-    except (OAuthError, BedrockConfigError) as error:
+        ModelRoutes.load()
+        Limits.load()
+    except (OAuthError, ValueError) as error:
         sys.exit(str(error))
-    model.max_tokens = MAX_TOKENS
     scope = Scope(
         user_id=uuid5(NAMESPACE_URL, "hearts:dev:user"),
         assistant_id=uuid5(NAMESPACE_URL, "hearts:dev:assistant"),
@@ -167,7 +165,7 @@ def main() -> None:
         since, shown = shown, datetime.now(UTC)
         show(engine, since)
 
-    scheduler = Scheduler(engine, model, lambda: [Connection(scope, source, (HistoryExpired,))])
+    scheduler = Scheduler(engine, None, lambda: [Connection(scope, source, (HistoryExpired,))])
     print(f"{INTERVAL.total_seconds():.0f}초마다 새 메일을 확인합니다. Ctrl+C로 멈춥니다.")
     try:
         asyncio.run(scheduler.run(after=after))

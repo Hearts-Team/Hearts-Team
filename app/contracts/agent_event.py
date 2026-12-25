@@ -33,17 +33,24 @@ class ModelUsage(Contract, frozen=True):
     estimated_cost_usd: NonNegativeFloat | None
 
 
+class RoleUsage(ModelUsage, frozen=True):
+    role: NonBlank
+    retries: NonNegativeInt
+
+
 class BedrockUsage(Contract, frozen=True):
-    """agent_calls와 browser_calls는 최초 요청이며 retries는 두 경로의 추가 요청이다."""
+    """agent_calls는 Memory·브라우저 외 최초 요청, retries는 모든 역할의 추가 전송이다."""
 
     agent_calls: NonNegativeInt
     browser_calls: NonNegativeInt
+    memory_calls: NonNegativeInt = 0
     retries: NonNegativeInt
     total_requests: NonNegativeInt
     input_tokens: NonNegativeInt | None
     output_tokens: NonNegativeInt | None
     estimated_cost_usd: NonNegativeFloat | None
     models: tuple[ModelUsage, ...]
+    roles: tuple[RoleUsage, ...] | None = None
 
 
 class BedrockTiming(Contract, frozen=True):
