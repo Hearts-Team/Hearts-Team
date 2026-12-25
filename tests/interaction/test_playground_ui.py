@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import pytest
 
@@ -89,6 +90,37 @@ def emit(page, event, data):
 def reload_playground(page):
     page.reload()
     page.locator("#connection.ready").wait_for()
+
+
+@pytest.mark.parametrize("failed", ["disconnect", "503"])
+def test_retry_start_reuses_request_id_only_after_unconfirmed_response(playground, failed):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    posts = []
+
+    def accept(route):
+        posts.append(route.request.post_data_json)
+        if len(posts) == 1:
+            if failed == "disconnect":
+                route.abort()
+            else:
+                route.fulfill(status=503, json={"detail": "저장 미확인"})
+            return
+        route.fulfill(status=202, json={"run_id": "r1", "status": "running"})
+
+    page.route("**/runs", accept)
+    message = "다시 보낼 요청"
+    page.locator("#question").fill(message)
+    page.locator("#send").click()
+    expect(page.locator(".answer")).to_contain_text("접수 여부")
+    assert len(posts) == 1 and UUID(posts[0]["request_id"]).version == 4
+    assert page.evaluate("({...sessionStorage, ...localStorage})") == {}
+    start(page, message)
+    assert posts[0] == posts[1]
+    emit(page, "result", {"run_id": "r1", "status": "completed", "message": "처리 완료"})
+    start(page, message)
+    assert posts[2]["request_id"] != posts[1]["request_id"]
 
 
 @pytest.mark.parametrize("base", ["", "/admin"])

@@ -53,6 +53,10 @@ router = APIRouter(prefix="/runs", tags=["Agent Loop"])
 class StartRun(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     message: str = Field(min_length=1, max_length=4000)
+    request_id: UUID | None = Field(
+        default=None,
+        description="같은 요청을 다시 보낼 때만 재사용하는 UUID입니다. 실행 기록이 남아 있는 동안 유효합니다.",
+    )
     mode: Mode = Field(
         default_factory=default_mode,
         description="생략하면 서버 설정을 따릅니다. GET /config에서 default_mode를 확인하세요.",
@@ -98,7 +102,11 @@ CurrentRun = Annotated[Run, Depends(get_run)]
     "",
     status_code=202,
     summary="Agent Loop 실행",
-    responses={429: {"description": "동시 실행 한도 초과"}},
+    responses={
+        409: {"description": "다른 요청에 사용한 request_id"},
+        429: {"description": "동시 실행 한도 초과"},
+        503: {"description": "실행 요청의 최초 저장 미확인"},
+    },
     openapi_extra={
         "requestBody": {
             "content": {
@@ -111,6 +119,19 @@ CurrentRun = Annotated[Run, Depends(get_run)]
 )
 async def start_run(body: StartRun, request: Request) -> RunView:
     runs: dict[UUID, Run] = request.state.runs
+    # 조회부터 등록까지 양보하지 않는다. 재전송은 실행 자리를 추가로 쓰지 않는다.
+    if body.request_id is not None:
+        for run in runs.values():
+            if run.request_id != body.request_id or run.task.scope != request.state.scope:
+                continue
+            if (
+                run.task.goal != body.message
+                or run.mode != body.mode
+                or run.voice_character != (body.voice_character if body.voice else None)
+            ):
+                raise HTTPException(409, "다른 요청에 사용한 request_id입니다.")
+            return await accepted_view(run)
+
     check_capacity()
     if len(runs) >= MAX_RUNS:
         oldest = next((key for key, run in runs.items() if run.result is not None), None)
@@ -125,11 +146,27 @@ async def start_run(body: StartRun, request: Request) -> RunView:
         voice_character=body.voice_character,
         phone=getattr(request.app.state, "phone", None),
         storage=request.state.storage,
+        request_id=body.request_id,
         log_key_id=getattr(request.state, "log_key_id", None),
         usage_key_id=getattr(request.state, "usage_key_id", None),
     )
     runs[run.id] = run
-    return run.view()
+
+    def discard_failed(_):
+        # 응답을 기다리던 클라이언트가 연결을 끊어도 실패한 요청을 정리한다.
+        if not run.accepted:
+            runs.pop(run.id, None)
+
+    run.worker.add_done_callback(discard_failed)
+    return await accepted_view(run)
+
+
+async def accepted_view(run: Run) -> RunView:
+    view = run.view()
+    # 복원된 실행이나 이미 접수한 실행은 이후 승인·답변의 저장을 기다리지 않는다.
+    if not run.accepted and not await run.wait_saved():
+        raise HTTPException(503, "실행 요청의 저장을 확인하지 못했습니다.")
+    return view
 
 
 @router.get("/activities", summary="내가 마친 활동 목록")

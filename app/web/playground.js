@@ -1052,14 +1052,23 @@ async function start(message) {
     showHint(modelHint());
     return;
   }
+  // 접수 응답이 끊긴 뒤 사용자가 같은 요청을 다시 보낼 때만 ID를 유지한다.
+  const retry = current?.retryStart;
+  const body = retry?.message === message && retry.mode === mode.value
+    ? retry : {message, mode:mode.value, request_id:crypto.randomUUID?.()};
   const run = beginRun(message);
   try {
     const data = await api("/runs", {
       method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({message, mode:run.mode}),
+      body:JSON.stringify(body),
     });
     attachRun(run, data);
   } catch (err) {
+    if (!run.id && body.request_id && (!err.status || err.status >= 500)) {
+      run.retryStart = body;
+      finish(run, {status:"failed", message:"접수 여부를 확인하지 못했습니다. 같은 모델로 같은 내용을 다시 보내면 기존 실행 기록을 먼저 확인합니다."});
+      return;
+    }
     finish(run, {status:"failed", message:err.message});
   }
 }

@@ -4,6 +4,7 @@ import json
 import secrets
 import time
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -124,7 +125,7 @@ def test_expiration_and_limit_per_developer(client, engine):
 def test_authenticated_api_runs_and_isolation(client, voice):
     owner = {"X-API-Key": issue(client)["api_key"]}
     other = {"X-API-Key": issue(client, "dev2")["api_key"], "X-Hearts-User": "dev1"}
-    body = {"message": "월요일 일정", "mode": "mock", "voice": voice}
+    body = {"message": "월요일 일정", "mode": "mock", "voice": voice, "request_id": str(uuid4())}
     for headers in [{}, web(), {"X-API-Key": "invalid"}]:
         assert client.post("/api/runs", headers=headers, json=body).status_code == 401
     assert client.get("/api/config", headers=list(owner.items()) * 2).status_code == 401
@@ -148,6 +149,9 @@ def test_authenticated_api_runs_and_isolation(client, voice):
     assert ("event: sentence" in events) is voice
     rotated = {"X-API-Key": issue(client)["api_key"]}
     assert client.get(path, headers=rotated).json()["status"] == "completed"
+    retry = client.post("/api/runs", headers=rotated, json=body)
+    assert retry.status_code == 202 and retry.json()["run_id"] == run.json()["run_id"]
+    assert body["request_id"] not in retry.text
     assert client.post(path + "/cancel", headers=owner).status_code == 200
 
 
@@ -374,7 +378,8 @@ def test_public_schema_only_describes_developer_routes(client, proxy):
     assert any(p["name"] == "after" and p["in"] == "query" for p in status["parameters"])
     stream = public["/api/runs/{run_id}/events"]["get"]
     assert "text/event-stream" in stream["responses"]["200"]["content"]
-    assert "202" in post["responses"] and "401" in post["responses"]
+    assert {"202", "401", "409", "429", "503"} <= post["responses"].keys()
+    assert "request_id" in schemas["StartRun"]["properties"] and "request_id" not in view
 
 
 def test_schema_follows_router_changes(monkeypatch, proxy, engine):

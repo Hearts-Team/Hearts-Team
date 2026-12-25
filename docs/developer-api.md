@@ -40,14 +40,19 @@ uv run --locked python -m examples.hearts_api --mock "화요일 팀 회의는 �
 Python 코드에서도 같은 클라이언트를 사용할 수 있다.
 
 ```python
+from uuid import uuid4
+
 from examples.hearts_api import hearts_client
 
 with hearts_client() as client:
-    body = {"message": "화요일 팀 회의는 몇 시야?", "mode": "mock"}
+    body = {"message": "화요일 팀 회의는 몇 시야?", "mode": "mock", "request_id": str(uuid4())}
     run = client.post("/api/runs", json=body).raise_for_status().json()
     result = client.get(f"/api/runs/{run['run_id']}").raise_for_status().json()
     print(result["status"])
 ```
+
+응답을 받지 못하거나 503을 받은 뒤 다시 보낼 때는 위에서 만든 `body`를 그대로 사용한다.
+새 작업에는 새 UUID를 쓴다. [접수와 재전송 범위](interfaces.md#playground-실행-api)를 참고한다.
 
 클라이언트를 만들 때 환경 변수 `HEARTS_API_KEY`를 우선하고, 없으면 저장소 루트의 `.env`에서 읽는다.
 실행, 조회, SSE 구독, 취소 요청에 모두 `X-API-Key`를 자동으로 넣는다. 키를 교체하면 클라이언트를 다시 만든다.
