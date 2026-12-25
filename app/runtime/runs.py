@@ -639,11 +639,13 @@ class Run:
             if reason := await self._unsafe_checkpoint():
                 await self._finish(TaskStatus.FAILED, reason)
                 return
+            self.trace.raise_if_stopped()
             try:
                 await self._finish_memory_plan()
             except Exception as exc:
                 await self._memory_failed(exc)
                 return
+            self.trace.raise_if_stopped()
             # 외부 도구나 맥락이 전혀 필요 없는 새 계산식만 로컬에서 완료한다.
             if self._can_answer_directly():
                 value = calculate(self.task.goal)
@@ -660,6 +662,7 @@ class Run:
                 and not (self._can_answer_directly() and schedule_day(self.task.goal))
             ):
                 public = await public_tools.select(self.task.goal)
+                self.trace.raise_if_stopped()
                 if public:
                     tools.extend(public)
                     rules.append(public_tools.RULES)
@@ -685,6 +688,7 @@ class Run:
                 except Exception as exc:
                     await self._memory_failed(exc)
                     return
+                self.trace.raise_if_stopped()
                 model.max_tokens = MEMORY_ANSWER_MAX_TOKENS
             if self.memory_note:
                 rules.append(self.memory_note)
@@ -721,22 +725,25 @@ class Run:
                 # 결과를 공개하고 DB를 정리하는 동안 늦은 음성이 SSE에 추가되지 않게 한다.
                 if output:
                     await output.cancel()
-            if self._cancellation is not None:
-                return  # 늦게 반환한 도구가 승인·답변 대기를 다시 열지 못하게 한다.
+            self.trace.raise_if_stopped()
             self.answer = None
             if result.status == TaskStatus.WAITING_CLARIFICATION:
-                self.clarification = await agent.pending_clarification(self.id)
-                self._output("clarification", question_id=str(self.clarification.question_id))
+                question = await agent.pending_clarification(self.id)
+                self.trace.raise_if_stopped()
+                self.clarification = question
+                self._output("clarification", question_id=str(question.question_id))
                 self._wait_for_input()
                 await self._save()
                 return
             if result.status == TaskStatus.WAITING_APPROVAL:
+                approval = await agent.pending_approval(self.id)
+                self.trace.raise_if_stopped()
                 self.clarification = None
-                self.approval = await agent.pending_approval(self.id)
-                if not self.approval.recovery_reason:
-                    self.previews.propose(self.approval.action.tool_name)
+                self.approval = approval
+                if not approval.recovery_reason:
+                    self.previews.propose(approval.action.tool_name)
                 # 승인 내용은 소유권을 검사하는 조회 API에서만 가져온다.
-                self._output("approval", approval_id=str(self.approval.approval_id))
+                self._output("approval", approval_id=str(approval.approval_id))
                 self._wait_for_input()
                 await self._save()
                 return

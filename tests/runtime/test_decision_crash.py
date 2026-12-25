@@ -32,6 +32,8 @@ pytestmark = [
     ),
 ]
 
+CANCEL_CUTS = ["before_marker", "after_marker", "cancel", "after_graph_delete", "after_run_delete"]
+
 
 def serve(pipe, calls, cut):
     """별도 프로세스에서 실제 승인 API와 시작 시 복원 경로를 사용한다."""
@@ -57,26 +59,34 @@ def serve(pipe, calls, cut):
     use(patch, model, spec)
     if cut in {"cancel", "cleanup"}:
         patch.setattr(AsyncPostgresSaver, "adelete_thread", AsyncMock(side_effect=TimeoutError))
-    if cut == "before_marker":
+    if cut in {"before_marker", "after_marker"}:
         put = AsyncPostgresStore.aput
 
-        async def pause_before_marker(store, namespace, key, value, *args, **kwargs):
-            if namespace == runs.RUNS and "terminal" in value:
+        async def pause_at_marker(store, namespace, key, value, *args, **kwargs):
+            marker = namespace == runs.RUNS and "terminal" in value
+            if marker and cut == "before_marker":
                 pipe.send("stopped")
                 await asyncio.Future()
             await put(store, namespace, key, value, *args, **kwargs)
+            if marker and cut == "after_marker":
+                pipe.send("stopped")
+                await asyncio.Future()
 
-        patch.setattr(AsyncPostgresStore, "aput", pause_before_marker)
-    if cut == "after_graph_delete":
-        delete = AsyncPostgresSaver.adelete_thread
+        patch.setattr(AsyncPostgresStore, "aput", pause_at_marker)
+    if cut in {"after_graph_delete", "after_run_delete"}:
+        if cut == "after_graph_delete":
+            target, method = AsyncPostgresSaver, "adelete_thread"
+        else:
+            target, method = AsyncPostgresStore, "adelete"
+        delete = getattr(target, method)
 
-        async def pause_after_delete(saver, key):
-            await delete(saver, key)
+        async def pause_after_delete(*args, **kwargs):
+            await delete(*args, **kwargs)
             pipe.send("stopped")
             await asyncio.Future()
 
-        patch.setattr(AsyncPostgresSaver, "adelete_thread", pause_after_delete)
-    if cut in {"before", "after", "cancel", "before_marker", "after_graph_delete"}:
+        patch.setattr(target, method, pause_after_delete)
+    if cut in {"before", "after"} or cut in CANCEL_CUTS:
         # _execute는 저장 직후 체크포인트를 검사하고 나서 도구를 실행한다.
         method = "_save" if cut == "before" else "_unsafe_checkpoint"
         original = getattr(runs.Run, method)
@@ -219,9 +229,9 @@ def test_decision_survives_crash(postgres, tmp_path, approve, cut):
         assert saved["approval"]["action"] == final["action"]
 
 
-@pytest.mark.parametrize("cut", ["before_marker", "cancel", "after_graph_delete"])
+@pytest.mark.parametrize("cut", CANCEL_CUTS)
 def test_cancel_survives_crash(postgres, tmp_path, cut):
-    """종료 저장 전, 정리 실패 후, 그래프만 삭제한 뒤에 각각 프로세스를 죽인다."""
+    """종료 저장 전후, 정리 실패 후, 그래프와 실행 기록을 각각 삭제한 직후에 죽인다."""
     calls = tmp_path / "calls.jsonl"
     calls.touch()
     with server(calls, cut) as (client, process, receiver):
@@ -239,29 +249,36 @@ def test_cancel_survives_crash(postgres, tmp_path, cut):
             else:
                 assert receiver.poll(10) and receiver.recv() == "stopped"
                 assert not request.done()
+                # DB에 반영됐어도 저장 응답을 받기 전에는 종료를 공개하지 않는다.
+                expected = "running" if cut in {"before_marker", "after_marker"} else "cancelled"
+                assert client.get(path).raise_for_status().json()["status"] == expected
             process.kill()
             process.join(5)
             assert process.exitcode == -signal.SIGKILL
 
     record = "SELECT value FROM runtime.store WHERE prefix = 'runs' AND key = %s"
     graph = "SELECT 1 FROM runtime.checkpoints WHERE thread_id = %s"
-    (saved,) = postgres.execute(record, (run_id,)).fetchone()
+    saved = postgres.execute(record, (run_id,)).fetchone()
+    assert bool(postgres.execute(graph, (run_id,)).fetchone()) == (
+        cut not in {"after_graph_delete", "after_run_delete"}
+    )
     if cut == "before_marker":
-        assert saved["approval"]["status"] == "approved"
+        assert saved[0]["approval"]["status"] == "approved"
         with server(calls) as (client, _, _):
             retry = wait_for(client, path, "waiting_approval")
             assert retry["recovery_reason"] == "unconfirmed_decision"
             assert client.post(path + "/decision", json=decision).status_code == 409
             assert client.post(path + "/cancel").json()["status"] == "cancelled"
+    elif cut == "after_run_delete":
+        assert saved is None
     else:
-        assert saved == {"terminal": "cancelled"}
-        assert bool(postgres.execute(graph, (run_id,)).fetchone()) == (cut == "cancel")
+        assert saved == ({"terminal": "cancelled"},)
     if cut == "cancel":
         # 정리에 두 번 더 실패해도 세 번째 기동까지 복원하거나 다시 보내지 않는다.
         for _ in range(2):
             with server(calls, "cleanup") as (client, _, _):
                 assert client.get(path).status_code == 404
-                assert postgres.execute(record, (run_id,)).fetchone() == (saved,)
+                assert postgres.execute(record, (run_id,)).fetchone() == saved
     with server(calls) as (client, _, _):
         assert client.get(path).status_code == 404
         assert client.post(path + "/decision", json=decision).status_code == 404

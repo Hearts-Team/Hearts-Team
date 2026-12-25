@@ -265,6 +265,7 @@ class AgentRuntime:
         config |= self._thread(trace.run_id)
         graph_input: AgentState | Command | None = initial_state
         saved = await self.graph.aget_state(config)
+        trace.raise_if_stopped()
         if saved.values:
             graph_input = None
             trace.recovering = "execute" in saved.next
@@ -763,8 +764,7 @@ class AgentRuntime:
     async def _attempt(
         self, trace: RunTrace, spec: ToolSpec, action: Action, *, check: bool
     ) -> ToolResult:
-        if trace.stop_requested.is_set():
-            raise CancelledError
+        trace.raise_if_stopped()
         try:
             return await trace.invoke_tool(
                 action.tool_name, self._run_approved(spec, action.model_copy(deep=True), check)

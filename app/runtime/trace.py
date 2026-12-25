@@ -99,6 +99,11 @@ class RunTrace:
             self.started_at = datetime.fromisoformat(saved["started_at"])
             self.started -= (now - self.started_at).total_seconds()
 
+    def raise_if_stopped(self) -> None:
+        """입출력이 취소 신호를 처리하고 정상 반환해도 다음 작업은 시작하지 않는다."""
+        if self.stop_requested.is_set():
+            raise asyncio.CancelledError
+
     def snapshot(self) -> dict[str, Any]:
         return {name: getattr(self, name) for name in COUNTERS} | {
             "started_at": self.started_at.isoformat(),

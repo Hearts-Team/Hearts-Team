@@ -11,6 +11,7 @@ from app.runtime.router import events
 
 from .test_approval import Bank, call, script, start, until, use
 from .test_approval import reopen as reopen
+from .test_clarification import question
 from .test_decision_concurrency import client_for, decide
 
 
@@ -141,6 +142,50 @@ def test_delayed_save_cannot_overwrite_cancel(reopen, monkeypatch, stage):
             await run.suspend()  # 확정 뒤 서버를 종료해도 복원용 레코드를 다시 만들 수 없다.
             assert writes == [stage, "cancelled"]
             assert await storage.store.aget(runs.RUNS, str(run.id)) is None
+            assert not bank.sent
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=15))
+
+
+@pytest.mark.parametrize("kind", ["checkpoint", "graph", "approval", "clarification"])
+def test_cancel_discards_late_read(reopen, monkeypatch, kind):
+    bank = Bank()
+    model = script([question() if kind == "clarification" else call(amount=1)])
+    use(monkeypatch, model, bank.spec())
+
+    async def scenario():
+        async with reopen() as storage:
+            entered = asyncio.Event()
+            if kind == "checkpoint":
+                owner, method = runs.Run, "_unsafe_checkpoint"
+            elif kind == "graph":
+                owner, method = type(storage.saver), "aget_tuple"
+            else:
+                owner, method = runs.AgentRuntime, f"pending_{kind}"
+            read = getattr(owner, method)
+
+            async def late_read(*args, **kwargs):
+                value = await read(*args, **kwargs)
+                if entered.is_set():
+                    return value
+                entered.set()
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    # 저장소가 취소와 엇갈려 이미 읽은 값을 반환한다.
+                    return value
+
+            monkeypatch.setattr(owner, method, late_read)
+            run = start(storage)
+            await entered.wait()
+            await run.cancel()
+            assert run.view().status == "cancelled"
+            assert model.ainvoke.await_count == (0 if kind in {"checkpoint", "graph"} else 1)
+            assert not any(
+                frame.startswith(("event: approval\n", "event: clarification\n"))
+                for frame in run.events
+            )
+            assert run.approval is None and run.clarification is None
             assert not bank.sent
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=15))
