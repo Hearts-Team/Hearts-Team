@@ -44,7 +44,8 @@ uv run --locked pytest -q
 
 `dev`와 `main`에는 직접 푸시할 수 없습니다. PR에서 `check`, `Gitleaks`, `Docker`가 모두 통과해야
 머지할 수 있고, `dev`로 가는 PR은 최신 `dev`도 합쳐져 있어야 합니다.
-`One-way`는 바뀐 내용을 Bedrock의 Ergo 1.0으로 판정합니다. 작성자나 모델이 one-way로 보거나 모델이 판단하지 못하면 작성자가 아닌 팀원 1명의 승인이 필요합니다. 기준은 [PR 스킬](../.agents/skills/pr/SKILL.md)의 Merge Danger에 있습니다. 머지 규칙 파일(`.github/` 등)을 바꾸는 PR은 조진근의 승인이 필요합니다.
+작성자가 two-way로 적은 PR은 Bedrock의 Ergo 1.0이 바뀐 내용을 다시 판정합니다. one-way로 보거나 판단하지 못하면 Slack에서 작성자와 지목된 팀원을 한 번 부르고 `one-way` 라벨을 붙입니다. 머지는 막지 않습니다. 기준은 [PR 스킬](../.agents/skills/pr/SKILL.md)의 Merge Danger에 있습니다.
+머지 규칙 파일(`.github/` 등)을 바꾸는 PR은 조진근의 승인이 필요하며 `Merge rules`에 표시됩니다.
 `Docker`는 이미지를 빌드하고 `/health` 응답과 PostgreSQL의 `SELECT 1`을 따로 확인합니다.
 API에서 DB로 연결하는 검사는 아닙니다.
 `Gitleaks`는 PR의 각 커밋을 검사하므로 마지막 커밋에서만 키를 삭제해도 검사는 실패합니다.
@@ -87,6 +88,22 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 1. `bash deploy/plan-postgres-backup.sh UPDATE`로 백업 스택을 먼저 갱신합니다. 갱신하지 않고 `runtime` 스키마를 만들면 매일 하는 복원 검증이 실패합니다.
 2. [Nginx 예시](../deploy/playground.nginx.conf.example)대로 세 `runs` 경로에 `decision`을 추가하고 재로드합니다. 추가하지 않으면 승인 요청이 404로 실패합니다.
 3. 위 절차로 역할과 스키마를 만들고 `.env`를 설정한 뒤 배포합니다.
+
+### 기억 시험용 Playground
+
+기억을 켠 로컬 Playground를 시험 전용 PostgreSQL과 함께 실행합니다. Docker가 필요하며 위의 `agent` DB와 `.env` 파일은 바꾸지 않습니다.
+
+```bash
+uv run --locked --env-file .env python -m tools.memory_lab.playground up
+uv run --locked python -m tools.memory_lab.playground down
+uv run --locked python -m tools.memory_lab.playground reset
+```
+
+- `up`은 [시험용 Playground](http://127.0.0.1:8020/)를 켭니다. 포트는 `--port`로 바꿉니다. 모델 설정은 환경 변수를 그대로 쓰고, 전화 발신에 쓰는 `KAT_` 설정은 전달하지 않습니다.
+- `down`은 서버와 DB를 끄고 기억을 남깁니다. `reset`은 켜진 서버를 먼저 끄고 시험 DB를 지웁니다. 다시 `up`을 실행하면 빈 상태로 시작합니다.
+- `RUNTIME_DATABASE_URL`에 다른 DB의 주소가 있으면 `up`과 `reset`을 거부합니다. `.env`에 값이 있으면 명령 앞에 `RUNTIME_DATABASE_URL=`를 붙여 비웁니다.
+- 가상 정보만 입력합니다. OpenAI나 Bedrock 모드에서는 입력과 저장된 기억이 모델 제공자에게 전송되고 요금이 듭니다. Mock은 기억을 저장하지 않습니다.
+- DB 기록과 서버 로그는 작업 폴더의 `data/memory-playground/`에 남습니다. 작업 폴더를 지우기 전에 `reset`을 실행합니다.
 
 ## 실제 Gmail 수집 확인 (로컬)
 

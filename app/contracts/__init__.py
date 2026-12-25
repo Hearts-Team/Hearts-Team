@@ -2,7 +2,7 @@
 
 from .action import Action
 from .agent_event import AgentEvent, AgentEventType
-from .approval import Approval, ApprovalStatus
+from .approval import Approval, ApprovalField, ApprovalInput, ApprovalPreview, ApprovalStatus
 from .context import Context, Memory
 from .event import Event
 from .result import TaskResult, TaskStatus, ToolOutcome, ToolResult
@@ -14,6 +14,9 @@ __all__ = [
     "AgentEvent",
     "AgentEventType",
     "Approval",
+    "ApprovalField",
+    "ApprovalInput",
+    "ApprovalPreview",
     "ApprovalStatus",
     "Context",
     "Event",

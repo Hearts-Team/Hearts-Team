@@ -22,7 +22,7 @@ def test_door(body, expected):
     assert door(body) == expected
 
 
-def test_written_agreement_does_not_replace_an_approval():
+def test_written_agreement_does_not_silence_a_one_way_pr():
     assert needs_answer("**Door:** one-way\n\n합의: 12/28 회의, 기억의 OpenAI 전송 허용")
 
 

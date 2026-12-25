@@ -157,7 +157,7 @@ if __name__ == "__main__":
 ```python
 from typing import Annotated
 from langchain_core.tools import InjectedToolArg, tool
-from app.contracts import Action, ToolResult
+from app.contracts import Action, ApprovalField, ApprovalPreview, ToolResult
 from app.contracts.interfaces import ToolSpec
 
 
@@ -167,14 +167,22 @@ def reservation_spec(service):
         """승인한 회의실을 예약합니다."""
         return await service.reserve(action)
 
+    def preview(action: Action) -> ApprovalPreview:
+        return ApprovalPreview(
+            title="회의실 예약",
+            fields=(ApprovalField(label="회의실", value=action.arguments["room"]),),
+            approve_label="예약 승인",
+        )
+
     return ToolSpec(
         tool=reserve_room,
         needs_approval=True,
+        preview=preview,
         recover=service.lookup_result,
     )
 ```
 
-1. **초안** · `prepare`에서 입력을 검증하고 정규화할 수 있습니다. 승인 전에 외부 변경을 실행하지 마세요. 승인 도구에는 상태를 저장할 `checkpointer`가 필요합니다.
+1. **초안** · `prepare`에서 입력을 검증하고 정규화할 수 있습니다. `preview`를 지정하면 Runtime이 [공통 승인 데이터](interfaces.md#공통-승인-카드)를 실행 조회 응답에 포함합니다. 실제 화면 표시는 Interaction에서 담당합니다. 승인 전에 외부 변경을 실행하지 마세요. 승인 도구에는 상태를 저장할 `checkpointer`가 필요합니다.
 2. **사용자 결정** · `interrupt()`로 멈추면 API 상태는 `waiting_approval`입니다. 클라이언트는 해당 실행의 `approval_id`와 결정을 [승인 API](developer-api.md)에 보냅니다. 수정 허용 시 `revise`에서 허용 필드와 최종 값을 검증합니다. 사용자가 거절하거나 기한이 지나면 발신·예약을 실행하지 않습니다.
 3. **실행** · Runtime이 모델에게 보이지 않는 `action`을 주입합니다. 서비스는 `action.scope`와 `action.arguments`를 확인하고 `action.operation_id`로 중복 실행을 막습니다. 실제 서비스의 멱등 키 또는 영속적인 중복 확인이 필요합니다. Runtime이 ID를 전달하는 것만으로 외부 서비스의 중복 방지까지 보장되지는 않습니다.
 4. **확인과 복구** · 원본 조회나 확정 응답으로 결과를 확인하고 같은 `operation_id`의 `ToolResult`를 반환합니다. 재시작 후 `recover`에서는 결과만 조회하세요. 조회할 수 없으면 `unknown`으로 남기고 재전송하지 않습니다.
