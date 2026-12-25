@@ -31,6 +31,7 @@ READY_SECONDS = 60
 DOCKER_SECONDS = 300
 CLOSE_SECONDS = 5
 STOP_SECONDS = 30
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 LOCK = 0x48454152  # 한 DB에서 재생을 하나만 실행하게 하는 잠금 번호
 MARKER = "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = "
 
@@ -64,9 +65,10 @@ def start(state: Path) -> str:
     """DB를 켜고 이 도구가 만든 것인지 확인한 뒤 접속 주소를 반환한다. 처음이면 새로 만든다."""
     lab = _load(state) or _create(state)
     _inspect(lab)
-    _compose(lab, "up", "-d", "db")
-    # Compose 설정이 바뀌었으면 컨테이너를 새로 만든다. 준비에 실패해도 지울 수 있게 먼저 기록한다.
+    # Compose는 설정이 바뀌면 컨테이너를 새로 만든다. 그사이 중단돼도 지울 수 있게 이전 ID를 먼저 비운다.
     lab = lab._replace(container="")
+    _save(state, lab)
+    _compose(lab, "up", "-d", "db")
     lab = lab._replace(container=_inspect(lab)["Id"])
     _save(state, lab)
     # 처음 초기화하는 동안 잠시 뜨는 서버는 TCP를 받지 않으므로 TCP로 확인한다.
@@ -131,8 +133,18 @@ def up(state: Path) -> str:
 def run_tests(args: Sequence[str]) -> int:
     """새 DB를 켜고 pytest를 실행한 뒤 지운다. 건너뛴 시험이 있으면 실패로 끝낸다."""
     state = Path(tempfile.mkdtemp(prefix="hearts-lab-"))
-    # SIGTERM은 기본 동작이 finally를 거치지 않고 끝난다.
-    previous = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    previous = {number: signal.getsignal(number) for number in STOP_SIGNALS}
+
+    def stop_once(number: int, frame: object) -> None:
+        # 정리하는 동안 다시 받은 신호가 정리를 멈추지 않게 한다.
+        for each in STOP_SIGNALS:
+            signal.signal(each, signal.SIG_IGN)
+        sys.exit(128 + number)
+
+    # SIGTERM과 SIGHUP은 기본 동작이 finally를 거치지 않고 끝난다. nohup처럼 이미 무시하면 그대로 둔다.
+    for number, handler in previous.items():
+        if handler != signal.SIG_IGN:
+            signal.signal(number, stop_once)
     try:
         env = child_env() | {TEST_URL: start(state), TEST_STATE: str(state)}
         report = state / "tests.xml"
@@ -149,10 +161,14 @@ def run_tests(args: Sequence[str]) -> int:
         try:
             remove(state)
         except BaseException:
-            print(f"시험 DB를 지우지 못했습니다. 기록: {state}", file=sys.stderr)
+            print(
+                f"시험 DB가 남아 있을 수 있습니다. db down --state {state}로 다시 지우세요.",
+                file=sys.stderr,
+            )
             raise
         finally:
-            signal.signal(signal.SIGTERM, previous)
+            for number, handler in previous.items():
+                signal.signal(number, handler)
         shutil.rmtree(state)
 
 
@@ -203,7 +219,11 @@ def _path(state: Path) -> Path:
 def _create(state: Path) -> Lab:
     # 켜는 도중 실패해도 지울 대상을 알 수 있도록 먼저 기록한다.
     lab = Lab(f"hearts-lab-{secrets.token_hex(6)}", *(secrets.token_hex(24) for _ in range(3)))
-    _save(state, lab)
+    try:
+        with open(os.open(_path(state), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+            json.dump(lab._asdict(), file)
+    except FileExistsError as error:
+        raise LabError("다른 명령이 같은 위치에 시험 DB를 만들고 있습니다.") from error
     return lab
 
 
