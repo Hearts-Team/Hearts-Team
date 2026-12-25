@@ -169,11 +169,11 @@ Name a teammate only when they have something to decide or change. Otherwise omi
 
 interaction @heldeneye · integration @YoonJinhoon · memory @benjohnbill · proactivity @jonggeonyu · runtime @kimhyungwang
 
-If the door is two-way, merge without waiting. If it is one-way, write the line as the question to decide. The `One-way` check blocks the merge until one teammate other than the author approves the PR. If the team already agreed, write the `합의:` line under the door so that the approver knows. Write that line only from what the user told you. Never infer an agreement.
+If the door is two-way, merge without waiting. If it is one-way, write the line as the question to decide. Slack sends it to them. Nothing blocks the merge: the user decides when to merge. If the team already agreed, write the `합의:` line under the door so that the reader knows. Write that line only from what the user told you. Never infer an agreement.
 
-The `One-way` check also reads the diff and blocks a two-way PR that looks one-way. Tell the user the reason it gives. Then ask a teammate to approve, or change the code. A person approves. Never approve a PR on your own.
+A classifier also reads the diff. When a two-way PR looks one-way, it calls the author and the named teammates in Slack once and adds the `one-way` label. Tell the user the reason it gives. If it is right, change the door to one-way and name who should answer.
 
-A PR that changes `.github/`, this skill, or the scripts behind these checks needs the approval of @benjohnbill instead, unless he is the author.
+A PR that changes `.github/`, this skill, or the scripts behind these checks needs the approval of @benjohnbill, unless he is the author. A person approves. Never approve a PR on your own.
 
 ### Evidence
 
@@ -187,7 +187,7 @@ Execution-based evidence is A-tier. Test results, console output. Show the exact
 
 A PR is a one-way door when it does any of these. Everything else is two-way.
 
-- External transfer: the change adds a new external service that receives personal data by design, or adds a new kind of personal data to what an external service receives. Personal data that a user might happen to type into a search query does not count. A user's questions and conversations with the assistant are not search queries: treat them as personal data, even when the change uses them to search. Information that is already public does not count. Backups kept inside the team's own cloud account do not count.
+- External transfer: the change adds a new external service that receives personal data by design, or adds a new kind of personal data to what an external service receives. Personal data that a user might happen to type into a search query does not count. A user's questions and conversations with the assistant are not search queries: treat them as personal data, even when the change uses them to search. Information that is already public does not count. Backups kept inside the team's own cloud account do not count. Code that runs only on a developer's own computer with test accounts or made-up data does not count. The change that makes a server or real users run it does.
 - Data loss: because of the deployment, user data that is already stored is lost or becomes unusable, and a revert does not bring it back. Deletion that a user asks for, temporary data, test data, and deployment images do not count.
 
 Judge what happens after the merge, not whether the commit can be reverted. Reverting the code does not bring back data that was already sent or deleted. CI fails when the body has no door.

@@ -40,7 +40,7 @@ def door(body):
 
 
 def needs_answer(body):
-    """다른 팀원의 승인을 받아야 머지할 수 있는 PR인가."""
+    """지목된 팀원을 Slack에서 불러 답을 받을 PR인가."""
     return door(body) == "one-way"
 
 
