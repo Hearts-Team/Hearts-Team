@@ -165,13 +165,19 @@ You may use one of these, you may use several, it is unlikely you will use all o
 
 ### For Teammates
 
-Name a teammate only when they have something to decide or change. Otherwise omit the section. They see only the line with their name, so make that line stand alone. Slack sends it when the door is one-way. Otherwise their agent finds it at the start of its next session, and Slack stays quiet.
+Name a teammate only when they have something to decide or change. Otherwise omit the section. Their agent shows them only the line with their name, so make that line stand alone. When the door is one-way, Slack also calls them with the PR number, once per person per PR. When it is two-way, Slack stays quiet.
 
 interaction @heldeneye · integration @YoonJinhoon · memory @benjohnbill · proactivity @jonggeonyu · runtime @kimhyungwang
 
-If the door is two-way, merge without waiting. If it is one-way, write the line as the question to decide. Slack sends it to them. Nothing blocks the merge: the user decides when to merge. If the team already agreed, write the `합의:` line under the door so that the reader knows. Write that line only from what the user told you. Never infer an agreement.
+If the door is two-way, merge without waiting. If it is one-way, write the line as the question to decide. Nothing blocks the merge: the user decides when to merge. If the team already agreed, write the `합의:` line under the door so that the reader knows. Write that line only from what the user told you. Never infer an agreement.
 
-A classifier also reads the diff. When a two-way PR looks one-way, it calls the author and the named teammates in Slack once and adds the `one-way` label. Tell the user the reason it gives. If it is right, change the door to one-way and name who should answer.
+A classifier also reads the diff of each commit. It never uses Slack and never blocks the merge. It leaves its verdict in the `One-way` commit status. After CI finishes, read it:
+
+```bash
+gh api "repos/{owner}/{repo}/commits/$(git rev-parse HEAD)/status" --jq '.statuses[] | select(.context == "One-way") | .description, .target_url'
+```
+
+If it says one-way or cannot tell, tell the user the reason and whether you agree. The user decides whether to change the door. The classifier can be wrong. No output means that it did not judge the commit: say so.
 
 A PR that changes `.github/`, this skill, or the scripts behind these checks needs the approval of @benjohnbill, unless he is the author. A person approves. Never approve a PR on your own.
 
