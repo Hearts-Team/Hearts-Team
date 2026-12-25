@@ -134,13 +134,13 @@ def test_ordinary_numbers_next_to_a_secret_are_kept():
     assert len(kept.remember) == 2
 
 
-def test_expiry_is_the_end_of_the_day_and_past_days_are_dropped():
+def test_expiry_is_the_next_midnight_and_past_days_are_dropped():
     message = "이번 주만 10시에 해 줘. 어제는 9시였어"
     changes = pick(
         message, said("이번 주만 10시", True, "2026-12-27"), said("어제는 9시", True, "2026-12-23")
     )
     (memory,) = changes.remember
-    assert memory.expires_at.isoformat() == "2026-12-27T23:59:59.999999+09:00"
+    assert memory.expires_at.isoformat() == "2026-12-28T00:00:00+09:00"
 
 
 def test_forgetting_needs_an_explicit_request():
@@ -176,7 +176,8 @@ def test_words_from_one_conversation_reach_a_new_one_until_forgotten(reopen):
             third = await use_memory(
                 task_for(owner, "매운 거 얘기는 잊어 줘"), uuid4(), forget, storage.store
             )
-            assert third.context.memories == [] and "나는 매운 걸 못 먹어" in third.note
+            assert third.context.memories == []
+            assert "1건을 삭제했습니다" in third.note and "매운" not in third.note
             assert await MemoryStore(storage.store, owner).load() == {}
 
     asyncio.run(scenario())
