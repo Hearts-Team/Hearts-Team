@@ -5,6 +5,7 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any, Literal
 from uuid import UUID, uuid4
 from weakref import WeakKeyDictionary
@@ -145,6 +146,7 @@ class RunRecord(BaseModel):
     lookups: list[Lookup]
     trace: dict[str, Any] | None
     log_key_id: UUID | None = None
+    usage_key_id: UUID | None = None
     # 이번 말의 기억 처리 결과. None이면 아직 처리하지 않았다.
     memory_note: str | None = None
     # 기억을 바꾸기 직전에 저장한다. 처리 결과가 나오면 비운다.
@@ -179,10 +181,12 @@ class Run:
         phone: PhoneService | None = None,
         storage: Storage | None = None,
         log_key_id: UUID | None = None,
+        usage_key_id: UUID | None = None,
     ):
         task = Task(task_id=uuid4(), scope=scope, source="user", goal=message)
         self._setup(uuid4(), task, mode, voice_character if voice else None, phone, storage)
         self.log_key_id = log_key_id
+        self.usage_key_id = usage_key_id
         self.bedrock_preset = bedrock_preset() if mode == "bedrock" else None
         self.routes = ModelRoutes.load(self.bedrock_preset or self.mode)
         self._launch()
@@ -232,6 +236,7 @@ class Run:
         run = cls.__new__(cls)
         run._setup(record.run_id, record.task, record.mode, record.voice_character, phone, storage)
         run.log_key_id = record.log_key_id
+        run.usage_key_id = record.usage_key_id
         run.bedrock_preset = record.bedrock_preset
         run.routes = record.routes or ModelRoutes.load(
             record.bedrock_preset or record.mode, legacy=True
@@ -275,6 +280,8 @@ class Run:
             self.trace = self.trace or self._trace()
             tracker = self.trace.usage or UsageTracker(log=self.trace.log)
             tracker.routes = self.routes
+            if self.usage_key_id is not None:
+                tracker.meter = partial(self.storage.usage.record, self.usage_key_id)
             with using(tracker):
                 await self._execute()
 
@@ -395,6 +402,7 @@ class Run:
             search=self.search,
             trace=self.trace.snapshot() if self.trace else None,
             log_key_id=self.log_key_id,
+            usage_key_id=self.usage_key_id,
             memory_note=self.memory_note,
             memory_plan=self.memory_plan,
         )

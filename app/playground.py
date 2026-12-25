@@ -33,7 +33,13 @@ from app.core.config import (
     openai_model_id,
 )
 from app.core.database import key_database
-from app.core.developer_keys import authenticate, install_key_management, session_owner
+from app.core.developer_keys import (
+    authenticate,
+    install_key_management,
+    personal_usage,
+    session_owner,
+)
+from app.core.key_usage import usage_id
 from app.core.logging import log_key_id
 from app.core.playground_sessions import PlaygroundSessions
 from app.developer_openapi import SCHEMA_PATH, Config, developer_schema
@@ -155,6 +161,7 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
             if not api:
                 return sessions.login(request, key.id)
             request.state.log_key_id = log_key_id(key.id)
+            request.state.usage_key_id = usage_id(key.id)
             identity = ("api", key.owner)
         elif user := request.headers.get("x-hearts-user"):
             # Nginx는 Basic 인증을 거친 경로에만 이 헤더를 설정한다.
@@ -171,6 +178,7 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
                     return FileResponse(WEB / "login.html")
                 return JSONResponse({"detail": "다시 로그인해 주세요."}, status_code=401)
             request.state.log_key_id = log_key_id(key_id)
+            request.state.usage_key_id = usage_id(key_id)
             identity = ("session", owner)
         return await authenticated(request, call_next, identity)
 
@@ -250,6 +258,11 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
 
     # CI와 서버의 공개 명세는 KAT 키 설정 여부와 무관하게 같아야 한다.
     endpoints.include_router(phone.router)
+    if engine is not None:
+        # 고정 경로를 /runs/{run_id}보다 먼저 등록한다.
+        endpoints.get(
+            "/runs/usage", tags=["Agent Loop"], summary="내 API 키의 모델 사용량과 예상 비용"
+        )(personal_usage)
     endpoints.include_router(router)
 
     # 두 경로가 동일한 실행 개수 제한과 종료 처리를 공유한다.

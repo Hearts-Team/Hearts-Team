@@ -44,6 +44,7 @@ async def lifespan(app: FastAPI):
             await asyncio.gather(*(run.suspend() for run in runs.values()))
             if phone:
                 await phone.drain()
+            await asyncio.to_thread(storage.usage.close)
 
 
 router = APIRouter(prefix="/runs", tags=["Agent Loop"])
@@ -125,6 +126,7 @@ async def start_run(body: StartRun, request: Request) -> RunView:
         phone=getattr(request.app.state, "phone", None),
         storage=request.state.storage,
         log_key_id=getattr(request.state, "log_key_id", None),
+        usage_key_id=getattr(request.state, "usage_key_id", None),
     )
     runs[run.id] = run
     return run.view()

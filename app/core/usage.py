@@ -1,9 +1,12 @@
 """한 실행에 속한 모델 전송 시도와 응답 사용량만 집계한다."""
 
 import asyncio
+import sqlite3
+from collections.abc import Callable
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
+from datetime import date
 from time import monotonic
 from uuid import UUID, uuid4
 
@@ -12,6 +15,7 @@ from app.contracts.agent_event import BedrockTiming, BedrockUsage, ModelUsage, R
 from .bedrock_limiter import BedrockQueueTimeout, RequestTiming, is_throttled, shared_limiter
 from .budget import NANO, BudgetExceeded, Limits, estimate, reserve
 from .config import MAIL_ROLES, ModelRole, ModelRoutes
+from .key_usage import Counts, today
 from .logging import RunLog, Stage
 from .pricing import PRICES
 
@@ -156,6 +160,7 @@ class UsageTracker:
         self.run_id = log.run_id if log else run_id or uuid4()
         self.task_id = log.task_id if log else task_id or self.run_id
         self.log = log or RunLog(self.run_id, self.task_id)
+        self.meter: Callable[[date, str, str, Counts], None] | None = None
         self.routes = routes
         # SDK 객체는 요청 안에서만 재사용하고 체크포인트에는 저장하지 않는다.
         self.clients = {}
@@ -344,6 +349,7 @@ async def transmission(model, messages, options):
                 )
             with track_request(region, model_id, step=step, tracker=tracker) as response:
                 # 하위 요청이 겹쳐도 시작 시점의 전송 순번으로 정산한다.
+                sent_on = today()
                 attempt_number = step.attempts
                 yield wait, response
             status = "completed"
@@ -398,4 +404,30 @@ async def transmission(model, messages, options):
                     call_id=step.call_id,
                     attempt=attempt_number,
                     error_code=str(exc),
+                )
+        if attempt_number and tracker.meter is not None:
+            # 누적 실행 요약을 다시 더하지 않는다. 재개·결과 재조회와 무관하게 전송당 한 번.
+            delta = Counts(
+                requests=1,
+                retries=int(attempt_number > 1),
+                inputs=attempt.inputs,
+                outputs=attempt.outputs,
+                reads=attempt.reads,
+                writes=attempt.writes,
+                cost_nano=cost or 0,
+                savings_nano=attempt.savings_nano or 0,
+                missing=attempt.missing,
+                unknown_cache=int(attempt.unknown_cache),
+                unpriced=int(cost is None),
+            )
+            try:
+                await asyncio.to_thread(tracker.meter, sent_on, region, model_id, delta)
+            except (OSError, sqlite3.Error, OverflowError):
+                # 집계 저장 실패로 이미 전송한 모델을 재호출하지 않는다.
+                tracker.log.event(
+                    "settlement",
+                    "failed",
+                    call_id=step.call_id,
+                    attempt=attempt_number,
+                    error_code="ledger_unavailable",
                 )

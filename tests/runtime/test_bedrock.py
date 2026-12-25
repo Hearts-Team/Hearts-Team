@@ -526,9 +526,11 @@ def test_usage_survives_approval_restore_without_recounting(aws_client, monkeypa
     async def scenario():
         storage = checkpoint.memory_storage()
         scope = Scope(user_id=uuid4(), assistant_id=uuid4())
-        run = runs.Run("test", "bedrock", scope, storage=storage)
+        subject = uuid4()
+        run = runs.Run("test", "bedrock", scope, storage=storage, usage_key_id=subject)
         await run.worker
         assert run.waiting
+        assert storage.usage.report(1, subject)[0].total.requests == 1
         await run.suspend()
         monkeypatch.setenv("HEARTS_MAIN_MODEL", "nova")
         restored = (await runs.restore_runs(storage, None))[run.id]
@@ -539,6 +541,10 @@ def test_usage_survives_approval_restore_without_recounting(aws_client, monkeypa
         assert usage.total_requests == usage.agent_calls == 2
         assert (usage.input_tokens, usage.output_tokens) == (20, 10)
         assert usage.estimated_cost_usd == 0.00005
+        metered = storage.usage.report(1, subject)[0].total
+        assert metered.requests == 2 and metered.total_tokens == 30
+        assert metered.estimated_cost_usd == usage.estimated_cost_usd
+        storage.usage.close()
         assert [c.kwargs["modelId"] for c in aws_client.return_value.converse.call_args_list] == [
             "global.amazon.ergo-1.0",
             "global.amazon.ergo-1.0",

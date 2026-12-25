@@ -507,6 +507,14 @@ async def classify(text: str, context: UsageTracker) -> Classification:
 
 한 배치를 따로 실행할 때는 `UsageTracker(background=True)`를 한 번 만들어 공유하고 끝난 뒤 `context.summary()`로 집계합니다. Runtime 내부에서는 `context`를 생략하면 현재 실행을 이어받습니다. `gateway.invoke(..., tools=...)`는 도구 요청까지 반환하며 도구를 실행하지 않습니다. `gateway.stream(..., on_chunk=...)`은 첫 조각 이후 재시도하지 않습니다. 화면 판단과 메일 검증은 `gateway.step`에서 각자의 제한된 재시도 규칙을 한 번만 적용합니다.
 
+#### 키별 사용량 저장
+
+[개인 키 사용량](developer-api.md#api-키별-모델-사용량)은 비용 상한과 진단 로그 설정을 켜지 않아도 새로 시작하는 키 인증 실행부터 기록합니다. 이전 로그에서 소급 집계하지 않습니다.
+Compose는 기존 `llm-budget` 볼륨에 `budget.sqlite.usage`를 자동 생성합니다. 같은 볼륨을 유지하면 컨테이너를 교체해도 이어집니다. PostgreSQL 마이그레이션은 필요 없고 기존 DB 백업에는 포함되지 않습니다.
+직접 실행할 때는 `HEARTS_LLM_BUDGET_PATH`의 절대 경로 뒤에 `.usage`를 붙이며 절대 경로가 없으면 서버 메모리에만 보관합니다.
+
+쓰기 실패 시 모델을 다시 호출하지 않고 `settlement` 단계에 `ledger_unavailable`을 기록합니다. 기록하지 못한 전송이나 강제 종료 시 정산이 끝나지 않은 전송은 누락될 수 있습니다. 조회 시 저장소를 읽을 수 없으면 503을 반환합니다.
+
 #### 비용 상한
 
 금액은 USD로 소수점 9자리까지 입력합니다. 한도를 모두 비우면 사용량만 집계합니다. 명시적인 0은 해당 범위의 호출을 차단합니다.

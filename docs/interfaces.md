@@ -410,6 +410,17 @@ LangChain이 반환하는 `input_tokens`에는 캐시 토큰이 포함됩니다.
 - Bedrock은 [서울 리전 공개 가격표](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261223182958/ap-northeast-2/index.json)의 표준 단가를 사용합니다. [Nova 암시적 캐시](https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html)는 응답에 읽기로 보고되지 않으므로 임의로 할인하지 않습니다. APAC Nova Lite에서 쓰기가 보고되면 적용 단가가 미확인이므로 정산을 보류합니다.
 - 공급자별 별도 계약 할인, 크레딧, 세금, 음성 합성 등 외부 서비스 비용은 제외합니다. 실제 청구액은 공급자 내역에서 확인하세요.
 
+### API 키별 사용량 조회
+
+[개인·관리자 조회 방법](developer-api.md#api-키별-모델-사용량) · [저장 설정](development.md#키별-사용량-저장)
+
+- `start_date`부터 `end_date`까지 양 끝 날짜를 포함합니다. 한국 시간으로 실제 전송을 시작한 날에 귀속합니다. `persistent`는 재시작 후에도 저장 파일을 사용하는지 나타냅니다.
+- `total`은 전체, `models[]`는 리전·모델별, 관리자 응답의 `keys[].usage`는 발급 키별 집계입니다. 각 항목은 같은 전송을 다른 기준으로 합산한 값입니다.
+- `requests`는 Gateway의 실제 전송 횟수이며 `retries`를 포함합니다. 출력 전 429는 요청 수에만 반영합니다. 스트림은 마지막 사용량을 한 번 반영하며, 승인·추가 질문 후 재개해도 처음 실행을 만든 키로 집계합니다. 결과 재조회, 전송 전 보류, Mock, 모델을 생략한 도구 실행은 더하지 않습니다.
+- `input_tokens`, `output_tokens`, `total_tokens`는 확인된 수량의 합계입니다. `missing_usage_requests`는 누락된 전송 수입니다. 캐시 읽기·쓰기 토큰은 입력에 포함됩니다.
+- `estimated_cost_usd`와 `cache_savings_usd`는 [전송별 계산](#캐시-적용-비용-계산)을 적용합니다. 사용량·단가·캐시 세부 정보가 불확실한 전송이 있으면 둘 다 `null`입니다. `known_cost_usd`는 계산 가능한 금액의 합, `unpriced_requests`는 비용 미확인 전송 수입니다. 실제 청구액과 차이가 날 수 있습니다.
+- 키 없는 관리자·로컬 실행, 독립 배치와 Gateway를 통과하지 않는 임베딩·전화·음성 합성·외부 도구 비용은 제외합니다.
+
 ### 실행별 모델 대기와 응답 시간
 
 조회 API와 SSE의 최종 `result`에 있는 `summary.bedrock_timing`은 상위 Agent, Memory와 브라우저가 각 전송 시도에서 기다린 시간을 밀리초로 합산합니다. Playground의 실행 요약에서도 볼 수 있습니다.

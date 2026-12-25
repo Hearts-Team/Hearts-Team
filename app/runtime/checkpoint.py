@@ -14,6 +14,8 @@ from langgraph.store.postgres.aio import AsyncPostgresStore
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
+from app.core.key_usage import UsageLedger
+
 from .activity import ActivityHistory
 
 # store에 마지막으로 쓴 뒤 보관하는 기간. 승인 대기 시간보다 길어야 한다. 끝난 실행은 바로 지운다.
@@ -27,6 +29,7 @@ class Storage:
     saver: BaseCheckpointSaver
     store: BaseStore
     activities: ActivityHistory = field(default_factory=ActivityHistory)
+    usage: UsageLedger = field(default_factory=UsageLedger)
 
 
 def memory_storage() -> Storage:
