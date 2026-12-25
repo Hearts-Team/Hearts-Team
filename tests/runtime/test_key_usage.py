@@ -5,7 +5,7 @@ import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from app.core import key_usage
 from app.core.budget import BudgetExceeded
 from app.core.config import OPENAI_MODEL_ID
-from app.core.developer_keys import digest
+from app.core.developer_keys import digest, keys
 from app.core.key_usage import Counts, UsageLedger, usage_id
 from app.core.usage import UsageTracker, model_step, transmission, using
 from app.main import create_app
@@ -27,6 +27,129 @@ from .test_developer_keys import engine as engine
 from .test_developer_keys import proxy as proxy
 from .test_openai import api as api
 from .test_openai import call, message, response
+
+TEAM = "/runs/usage/team"
+
+
+@pytest.fixture
+def team_keys(proxy, engine, monkeypatch):
+    monkeypatch.delenv("HEARTS_LLM_BUDGET_PATH", raising=False)
+    monkeypatch.delenv("HEARTS_TEAM_USAGE_KEY_ID", raising=False)
+    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as c:
+        return issue(c), issue(c), issue(c, "dev2")
+
+
+def login(client, item):
+    headers = {"Origin": f"https://{HOST}", "X-API-Key": item["api_key"]}
+    assert client.post("/login", headers=headers).status_code == 204
+
+
+def test_team_usage_only_for_the_selected_web_session(team_keys, proxy, monkeypatch):
+    viewer, same_owner, other = team_keys
+    monkeypatch.setenv("HEARTS_TEAM_USAGE_KEY_ID", viewer["id"])
+    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as c:
+        auth = {"X-API-Key": viewer["api_key"]}
+        origin = {"Origin": f"https://{HOST}"}
+        assert c.get(TEAM).status_code == 401
+        assert c.get(TEAM, headers=auth).status_code == 401
+        login(c, viewer)
+        config = c.get("/config").json()
+        assert config["team_usage"] is True and config["developer_keys"] is False
+        assert c.get(TEAM).status_code == 200
+        assert c.post(TEAM, headers=origin).status_code == 405
+        assert c.get(MANAGE + "?usage_days=7").status_code == 403
+        assert c.post(MANAGE, headers=origin, json={"developer": "test"}).status_code == 403
+        assert c.delete(MANAGE + "/" + other["id"], headers=origin).status_code == 403
+        api_config = c.get("/api/config", headers=auth)
+        assert api_config.status_code == 200 and api_config.json().get("team_usage", False) is False
+        assert c.get("/api" + TEAM, headers=auth).status_code == 404
+        assert "/api" + TEAM not in c.get("/_hearts/openapi.json").json()["paths"]
+        for basic in (web(), web("dev2")):
+            assert c.get("/config", headers=basic).json()["team_usage"] is False
+            assert c.get(TEAM, headers=basic).status_code == 403
+        login(c, same_owner)
+        assert c.get("/config").json()["team_usage"] is False
+        assert c.get(TEAM).status_code == 403
+        assert c.get(TEAM, headers=auth | {"X-Key-Id": viewer["id"]}).status_code == 403
+        login(c, other)
+        assert c.get(TEAM).status_code == 403
+
+    monkeypatch.setenv("DEVELOPER_KEYS_ADMIN", "")
+    monkeypatch.setenv("HEARTS_TEAM_USAGE_KEY_ID", same_owner["id"])
+    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as restarted:
+        login(restarted, viewer)
+        assert restarted.get("/config").json()["team_usage"] is False
+        assert restarted.get(TEAM).status_code == 403
+        login(restarted, same_owner)
+        config = restarted.get("/config").json()
+        assert config["team_usage"] is True and config["developer_keys"] is False
+        assert restarted.get(TEAM).status_code == 200
+
+
+def test_team_usage_matches_admin_totals_with_short_ids(team_keys, proxy, monkeypatch):
+    viewer, _, other = team_keys
+    monkeypatch.setenv("HEARTS_TEAM_USAGE_KEY_ID", viewer["id"])
+    now = date(2026, 1, 31)
+    monkeypatch.setattr(key_usage, "today", lambda: now)
+    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as c:
+        login(c, viewer)
+        ledger = c.app_state["storage"].usage
+        for item, age in ((viewer, 0), (other, 6), (other, 29)):
+            ledger.record(
+                usage_id(UUID(item["id"])),
+                now - timedelta(days=age),
+                "openai",
+                OPENAI_MODEL_ID,
+                Counts(requests=1, inputs=5, cost_nano=10),
+            )
+        assert c.get("/runs/usage").json()["total"]["requests"] == 1
+        assert c.get(TEAM + "?days=1").json()["total"]["requests"] == 1
+        month = c.get(TEAM).json()
+        assert month == c.get(TEAM + "?days=30").json()
+        assert month["total"]["requests"] == 3
+        for invalid in ("days=0", "days=31", "key_id=" + viewer["id"]):
+            assert c.get(TEAM + "?" + invalid).status_code == 422
+        team = c.get(TEAM + "?days=7")
+        assert team.headers["cache-control"] == "no-store"
+        admin = c.get(MANAGE + "?usage_days=7", headers=web()).json()
+        assert admin["total"]["requests"] == 2
+        assert {row["id"]: row["developer"] for row in admin["keys"]} == {
+            item["id"]: item["developer"] for item in team_keys
+        }
+        for row in admin["keys"]:
+            assert set(row) == {"id", "developer", "usage"}
+            row["id"] = row["id"][:8]
+        assert team.json() == admin
+
+
+def test_team_usage_requires_a_complete_configured_id(team_keys, proxy, monkeypatch):
+    viewer = team_keys[0]
+    for value in (None, viewer["id"][:8], viewer["id"].replace("-", ""), "invalid"):
+        if value is not None:
+            monkeypatch.setenv("HEARTS_TEAM_USAGE_KEY_ID", value)
+        with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as c:
+            login(c, viewer)
+            assert c.get("/config").json()["team_usage"] is False
+            assert c.get(TEAM).status_code == 403
+
+
+@pytest.mark.parametrize("revoke", [True, False])
+def test_team_usage_stops_with_the_key(team_keys, proxy, engine, monkeypatch, revoke):
+    viewer = team_keys[0]
+    monkeypatch.setenv("HEARTS_TEAM_USAGE_KEY_ID", viewer["id"])
+    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as c:
+        login(c, viewer)
+        assert c.get(TEAM).status_code == 200
+        if revoke:
+            assert c.delete(MANAGE + "/" + viewer["id"], headers=web()).status_code == 204
+        else:
+            with engine.begin() as conn:
+                conn.execute(
+                    keys.update()
+                    .where(keys.c.id == UUID(viewer["id"]))
+                    .values(expires_at=datetime.now(UTC) - timedelta(minutes=1))
+                )
+        assert c.get(TEAM).status_code == 401
 
 
 def test_meter_is_key_specific_across_web_api_and_restart(
