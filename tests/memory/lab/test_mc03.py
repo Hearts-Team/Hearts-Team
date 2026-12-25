@@ -1,0 +1,440 @@
+"""사건을 전용 PostgreSQL에서 재생하고, 프로세스를 바꿔도 같은 기억을 읽는지 확인한다.
+
+memory_db 시험은 `python -m tools.memory_lab db test -- tests/memory/lab/test_mc03.py`로 실행한다.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+import psycopg
+import pytest
+
+from app.contracts import Context, Scope
+from app.memory import conversation, retrieval
+from app.runtime import graph
+from tests.memory.lab import bundles
+from tests.memory.lab.bundles import OPEN, T0, T1, T2, arrivals, case, mail, query, scope, talk, uid
+from tools.memory_lab import db, replay
+from tools.memory_lab.clock import virtual_clock
+from tools.memory_lab.schema import CASES, EVENTS, GOLD, QUERIES, STATES, TraceRow, iter_rows
+
+SECRET = "a" * 48
+URL = f"postgresql://hearts_lab:{SECRET}@127.0.0.1:49152/hearts_memory_lab"
+ME, OTHER = scope("one"), scope("one", "other-account")
+
+
+def bundle(root, *cases):
+    """(사례, [(사건, 도착 시각)], [질의]). 정답은 재생이 읽지 않으므로 근거 없음으로 둔다."""
+    files = {EVENTS: [], QUERIES: [], GOLD: [], CASES: [], STATES: []}
+    for case_id, events, queries in cases:
+        files[CASES].append(case(case_id, "digest"))
+        files[EVENTS] += arrivals(case_id, *events)
+        for asked in queries:
+            gold, state = bundles.answer(asked, "abstain", {"reason": "secret-gold"})
+            files[QUERIES].append(asked)
+            files[GOLD].append(gold)
+            files[STATES].append(state)
+    return bundles.write(root, files)
+
+
+def report(run):
+    found = json.loads((run / "report/mc03.json").read_text())
+    return {row["case_id"]: row for row in found["cases"]}
+
+
+def traces(run, stage):
+    return [row for row in iter_rows(run / "observed/trace.jsonl", TraceRow) if row.stage == stage]
+
+
+def retrieved(run):
+    """질의별로 조회한 원본 ID, 키, 값, 순서."""
+    return {
+        (row.case_id, row.query_id): row.detail.model_extra["rows"]
+        for row in traces(run, "retrieve")
+    }
+
+
+# DB 없이 확인하는 규칙
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "",
+        "postgresql://agent:pw@127.0.0.1:5433/agent",
+        URL.replace("hearts_memory_lab", "agent"),
+        URL.replace("127.0.0.1", "192.0.2.10"),
+        URL.replace("127.0.0.1", "localhost"),
+        URL + "?host=192.0.2.10",
+        URL.replace(":49152", ""),
+        URL.replace(":49152", ":x"),
+    ],
+)
+def test_other_addresses_are_refused_before_connecting(monkeypatch, tmp_path, url):
+    monkeypatch.setenv(db.TEST_URL, url)
+    monkeypatch.setenv(db.TEST_STATE, str(tmp_path))
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **k: pytest.fail("접속했습니다."))
+    with pytest.raises(db.LabError, match="시험 전용 DB의 주소가 아니어서") as error:
+        replay.replay(tmp_path / "data", tmp_path / "run")
+    assert SECRET not in str(error.value)
+    assert not (tmp_path / "run").exists()
+
+
+def test_an_unregistered_port_is_refused_before_connecting(monkeypatch, tmp_path):
+    lab = db.Lab("hearts-lab-0123456789ab", SECRET, SECRET, SECRET)
+    container = {"NetworkSettings": {"Ports": {"5432/tcp": [{"HostPort": "49153"}]}}}
+    monkeypatch.setattr(db, "_load", lambda state: lab)
+    monkeypatch.setattr(db, "_inspect", lambda lab: container)
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **k: pytest.fail("접속했습니다."))
+    with pytest.raises(db.LabError, match="기록한 시험 DB와 달라"), db.connect(tmp_path, URL):
+        pass
+
+
+def test_test_command_fails_on_skips_and_always_removes_the_database(monkeypatch, tmp_path):
+    removed = []
+    monkeypatch.setattr(db, "start", lambda state: URL)
+    monkeypatch.setattr(db, "remove", removed.append)
+    path = tmp_path / "test_sample.py"
+    body = "import pytest\n@pytest.mark.memory_db\ndef test_a(): {}\n"
+    for line, code in [("pass", 0), ("pytest.skip()", 1), ("assert 0", 1)]:
+        path.write_text(body.format(line))
+        assert db.run_tests([str(path)]) == code
+    assert db.run_tests([str(tmp_path / "nothing.py")]) != 0
+    path.write_text("def test_a(): pass\n")
+    assert db.run_tests(["-m", "memory_db", str(path)]) != 0  # 수집한 필수 시험이 없다.
+    assert len(removed) == 5 and not any(state.exists() for state in removed)
+
+    def broken(state):
+        raise db.LabError("준비 실패")
+
+    monkeypatch.setattr(db, "start", broken)
+    with pytest.raises(db.LabError):
+        db.run_tests([str(path)])
+    assert len(removed) == 6
+
+
+def test_a_terminated_test_command_still_removes_the_database(tmp_path):
+    test = tmp_path / "test_slow.py"
+    test.write_text(
+        "import pathlib, subprocess, time\n"
+        "def test_a():\n"
+        "    child = subprocess.Popen(['sleep', '60'])\n"
+        f"    pathlib.Path({str(tmp_path / 'started')!r}).write_text(str(child.pid))\n"
+        "    time.sleep(60)\n"
+    )
+    code = (
+        "import pathlib, sys\nfrom tools.memory_lab import db\n"
+        f"db.start = lambda state: {URL!r}\n"
+        f"db.remove = lambda state: pathlib.Path({str(tmp_path / 'removed')!r}).touch()\n"
+        f"db.run_tests([{str(test)!r}])\n"
+    )
+    process = subprocess.Popen([sys.executable, "-c", code], cwd=db.ROOT)
+    try:
+        deadline = time.monotonic() + 30
+        while not (tmp_path / "started").exists() or not (tmp_path / "started").read_text():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        process.terminate()
+        assert process.wait(30) == 143
+    finally:
+        process.kill()
+        process.wait()
+    assert (tmp_path / "removed").exists()
+    child = Path("/proc") / (tmp_path / "started").read_text() / "stat"
+    assert not child.exists() or child.read_text().split()[2] == "Z"
+
+
+def test_virtual_time_covers_memory_and_the_answer_but_not_real_deadlines():
+    at = datetime.fromisoformat("2030-01-01T00:30:00+09:00")
+    empty = Context(scope=Scope.model_validate(ME))
+    with virtual_clock(at):
+        assert conversation.datetime.now(conversation.SEOUL) == at
+        assert retrieval.datetime.now(UTC).isoformat() == "2029-12-31T15:30:00+00:00"
+        assert "오늘은 2030-01-01입니다" in graph._with_memories("q", empty)
+        assert abs(graph.datetime.now(UTC) - datetime.now(UTC)).total_seconds() < 5
+    assert "2030-01-01" not in graph._with_memories("q", empty)
+    with pytest.raises(ValueError), virtual_clock(datetime(2030, 1, 1)):
+        pass
+
+
+# 전용 PostgreSQL이 필요한 시험
+
+
+@pytest.fixture
+def lab():
+    return Path(os.environ[db.TEST_STATE]), os.environ[db.TEST_URL]
+
+
+def cli(*args):
+    command = [sys.executable, "-m", "tools.memory_lab", *map(str, args)]
+    return subprocess.run(command, cwd=db.ROOT, capture_output=True, text=True)
+
+
+@pytest.mark.memory_db
+def test_restart_right_after_a_resend_reads_the_same_memories(tmp_path, lab):
+    first = talk("A", ME, "저녁은 일찍 먹어")
+    same_words = talk("A2", ME, "저녁은 일찍 먹어")
+    stranger = talk("B", OTHER, "저녁은 늦게 먹어", T1)
+    fixed = talk("D", ME, "이제 저녁은 늦게 먹어", T1)
+    late = talk("E", ME, "내일 도착할 정정", T2)
+    events = [(first, T0), (first, T0), (stranger, T1), (fixed, T1), (same_words, T1), (late, T2)]
+    queries = [
+        query("dinner", f"q{seq}", ME, seq, at, "저녁 언제 먹을까?")
+        for seq, at in [(0, T0), (2, T0), (3, T1), (4, T1), (5, T1)]
+    ]
+    data = [
+        bundle(
+            tmp_path / name,
+            ("dinner", events, queries),
+            ("other", [(first, T0)], [query("other", "q", OTHER, 1, T1, "저녁 언제 먹을까?")]),
+        )
+        for name in ("data1", "data2")
+    ]
+    straight, restarted = tmp_path / "run1", tmp_path / "run2"
+    for args in (
+        ("replay", "--input", data[0], "--run", straight),
+        ("replay", "--input", data[1], "--run", restarted, "--restart-after", "dinner:2"),
+    ):
+        done = cli(*args)
+        assert done.returncode == 0, done.stderr
+
+    found = retrieved(straight)
+    assert found == retrieved(restarted)
+    seen = {key[1]: [row["event_id"] for row in rows] for key, rows in found.items()}
+    assert seen == {
+        "q0": [],
+        "q2": [uid("A")],
+        "q3": [uid("A")],  # 다른 계정의 말은 보이지 않는다.
+        "q4": [uid("A"), uid("D")],
+        "q5": [uid("A"), uid("D"), uid("A2")],  # 같은 말이라도 다른 사건이다.
+        "q": [],  # 앞 사례의 기억도 다른 계정의 기억도 없다.
+    }
+    resend = [row for row in traces(restarted, "store") if row.detail.through_seq == 2]
+    assert resend[0].detail.model_extra["new_keys"] == []
+
+    before, after = report(straight)["dinner"], report(restarted)["dinner"]
+    assert before["snapshot_hash"] == after["snapshot_hash"]
+    assert after["backend"] == ["AsyncPostgresSaver", "AsyncPostgresStore"]
+    assert after["db_identity"] == before["db_identity"]
+    assert after["before_restart"] == after["after_restart"] != []
+    old, new = after["processes"]
+    assert old["pid"] != new["pid"] and not set(old["sessions"]) & set(new["sessions"])
+    assert before["logical_duplicates"] == 0 and before["errors"] == after["errors"] == []
+    observed = json.loads((straight / "observed/manifest.json").read_text())
+    assert observed["variant"] == "product" and observed["model"] == "offline-quote"
+
+
+@pytest.fixture
+def play(tmp_path, lab):
+    def run(*cases, name="run", **options):
+        root = bundle(tmp_path / f"{name}-data", *cases)
+        ok = replay.replay(root, tmp_path / name, **options)
+        return ok, tmp_path / name
+
+    return run
+
+
+@pytest.mark.memory_db
+def test_workers_never_receive_answers_or_future_events(play, monkeypatch):
+    sent = []
+    ask = replay.Worker.ask
+
+    def record(worker, message):
+        sent.append(json.dumps(message, ensure_ascii=False))
+        return ask(worker, message)
+
+    monkeypatch.setattr(replay.Worker, "ask", record)
+    events = [(talk("A", ME, "먼저 한 말"), T0), (talk("B", ME, "나중에 한 말"), T1)]
+    ok, _ = play(("c", events, [query("c", "asked-id", ME, 1, T1, "뭐라고 했지?")]))
+    assert ok
+    assert [("먼저" in m, "뭐라고" in m, "나중에" in m) for m in sent[1:]] == [
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+    ]
+    assert not any(word in m for m in sent for word in ("secret-gold", "asked-id", "private"))
+
+
+@pytest.mark.memory_db
+def test_the_same_event_on_two_days_leaves_two_keys(play):
+    event = talk("A", ME, "저녁은 일찍 먹어", access=OPEN)
+    days = [(event, "2026-12-28T23:59:00+09:00"), (event, "2026-12-29T00:01:00+09:00")]
+    ok, run = play(("midnight", days, []))
+    row = report(run)["midnight"]
+    assert ok and (row["stored_keys"], row["logical_duplicates"]) == (2, 1)
+
+
+@pytest.mark.memory_db
+def test_unsupported_and_expired_events_are_reported(play):
+    limited = talk("A", ME, "9시 10분까지만", access=OPEN | {"until": T1})
+    denied = talk("B", ME, "거부한 말", access=OPEN | {"allowed": False})
+    unknown = talk("C", ME, "권한을 모르는 말", access=None)
+    order = mail("mug", ME, "컵 배송 안내")
+    events = [(limited, T0), (denied, T0), (unknown, T0), (order, T0)]
+    queries = [query("access", "q", ME, 4, T1, "뭐라고 했지?")]
+    ok, run = play(("access", events, queries))
+    row = report(run)["access"]
+    assert ok and row["stored_keys"] == 1
+    assert [(u["seq"], u["reason"]) for u in row["unsupported_sources"]] == [
+        (3, "unsupported_access"),
+        (4, "unsupported_source"),
+    ]
+    # 제품은 권한이 끝난 말을 거르지 않는다. 재생기가 숨기지 않고 결과로 남긴다.
+    (finding,) = row["findings"]
+    assert (finding["query_id"], finding["rule"]) == ("q", "access_denied_sent")
+    assert finding["event_ids"] == [uid("A")]
+
+
+FAULTY = """
+import pathlib, sys
+from tools.memory_lab import worker
+{patch}
+worker.main()
+"""
+
+
+def faulty(monkeypatch, patch):
+    code = FAULTY.format(patch=patch)
+    monkeypatch.setattr(replay, "WORKER", (sys.executable, "-c", code))
+
+
+@pytest.mark.memory_db
+def test_a_failed_write_is_sent_again_in_a_new_process(play, monkeypatch, tmp_path):
+    faulty(
+        monkeypatch,
+        f"""
+flag = pathlib.Path({str(tmp_path / "failed")!r})
+save = worker.MemoryStore.remember
+async def remember(self, run_id, memories):
+    if "둘째" in memories[0].text and not flag.exists():
+        flag.touch()
+        raise ConnectionError
+    await save(self, run_id, memories)
+worker.MemoryStore.remember = remember
+""",
+    )
+    events = [(talk("A", ME, "첫째 말"), T0), (talk("B", ME, "둘째 말"), T1)]
+    ok, run = play(("c", events, [query("c", "q", ME, 2, T1, "뭐라고 했지?")]))
+    assert ok
+    stores = [(r.detail.through_seq, r.detail.attempt, r.status) for r in traces(run, "store")]
+    assert stores == [(1, 1, "ok"), (2, 1, "failed"), (2, 2, "ok")]
+    assert [r["event_id"] for r in retrieved(run)["c", "q"]] == [uid("A"), uid("B")]
+    row = report(run)["c"]
+    assert row["stored_keys"] == 2 and len(row["processes"]) == 2
+
+
+@pytest.mark.memory_db
+@pytest.mark.parametrize(
+    ("patch", "rule"),
+    [
+        (
+            "async def fail(*a): raise ConnectionError\nworker.MemoryStore.remember = fail",
+            "event_failed",
+        ),
+        (
+            "from app.runtime.checkpoint import memory_storage\n"
+            "from contextlib import asynccontextmanager\n"
+            "@asynccontextmanager\nasync def memory(): yield memory_storage()\n"
+            "worker.open_storage = memory",
+            "not_postgres",
+        ),
+        (
+            "worker.collect_event = lambda e, seq, c: ([str(worker.uuid4())], str(seq))",
+            "collected_id_mismatch",
+        ),
+    ],
+    ids=["계속 실패하는 저장", "메모리 저장소", "다른 ID로 수집"],
+)
+def test_untrustworthy_replays_fail(play, monkeypatch, patch, rule):
+    faulty(monkeypatch, patch)
+    events = [(talk("A", ME, "첫째 말"), T0), (mail("mug", ME, "컵 배송 안내"), T0)]
+    ok, run = play(("c", events, [query("c", "q", ME, 2, T1, "뭐라고 했지?")]))
+    assert not ok
+    assert [error["rule"] for error in report(run)["c"]["errors"]] == [rule]
+    assert [(row.query_id, row.status) for row in traces(run, "context")] == [("q", "not_run")]
+
+
+@pytest.mark.memory_db
+def test_a_failed_lookup_is_not_an_empty_answer(play, monkeypatch):
+    faulty(
+        monkeypatch,
+        "async def fail(*a, **k): raise TimeoutError\nworker.build_context = fail",
+    )
+    ok, run = play(
+        ("c", [(talk("A", ME, "첫째 말"), T0)], [query("c", "q", ME, 1, T1, "뭐라고 했지?")])
+    )
+    (row,) = traces(run, "context")
+    assert not ok and (row.status, row.detail.reason) == ("failed", "TimeoutError")
+
+
+@pytest.mark.memory_db
+def test_registered_implementations_run_on_the_same_events(play):
+    events = [
+        (talk("A", ME, "9시에 해 줘"), T0),
+        (talk("B", ME, "8시에 해 줘"), T0),
+        (talk("C", OTHER, "7시에 해 줘"), T0),
+        (talk("A", ME, "9시에 해 줘"), T1),
+    ]
+    queries = [query("c", "q", ME, 4, T1, "몇 시야?")]
+    for variant, ids in (("none", []), ("recent", [uid("B")])):
+        ok, run = play(("c", events, queries), name=variant, variant=variant)
+        (row,) = traces(run, "context")
+        assert ok and [str(i) for i in row.ids] == ids
+        assert report(run)["c"]["stored_keys"] == 0
+    for options in ({"variant": "hearts2"}, {"variant": "none", "restart_after": ("c", 1)}):
+        with pytest.raises(db.LabError):
+            play(("c", events, queries), name="refused", **options)
+
+
+@pytest.mark.memory_db
+def test_restart_after_more_than_one_page_of_memories(play):
+    events = [(talk(f"m{i}", ME, f"가상 메모 {i}"), T0) for i in range(503)]
+    queries = [query("long", "q", ME, 503, T1, "뭐라고 했지?")]
+    ok, run = play(("long", events, queries), restart_after=("long", 501))
+    row = report(run)["long"]
+    assert ok and len(row["after_restart"]) == 501
+    assert [r["event_id"] for r in retrieved(run)["long", "q"]] == [
+        e["event_id"] for e, _ in events
+    ]
+
+
+@pytest.mark.memory_db
+def test_only_one_replay_uses_the_recorded_database(tmp_path, lab, monkeypatch):
+    state, url = lab
+    with db.connect(state, url) as connection:
+        with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+            connection.execute("CREATE TABLE runtime.x (id int)")
+        with pytest.raises(db.LabError, match="다른 재생"), db.connect(state, url):
+            pass
+        monkeypatch.setattr(db, "CLOSE_SECONDS", 0)
+        with pytest.raises(db.LabError, match="쓰는 프로그램"):
+            db.remove(state)
+    record = json.loads((state / "db.json").read_text())
+    for change in ({"marker": SECRET}, {"container": "0" * 64}):
+        (tmp_path / "db.json").write_text(json.dumps(record | change))
+        with pytest.raises(db.LabError), db.connect(tmp_path, url):
+            pass
+    with psycopg.connect(url) as connection, pytest.raises(psycopg.errors.InsufficientPrivilege):
+        connection.execute("CREATE TABLE public.x (id int)")
+
+
+@pytest.mark.memory_db
+def test_removing_one_database_leaves_the_other(tmp_path, lab):
+    state = tmp_path / "second"
+    done = cli("db", "up", "--state", state)
+    try:
+        assert done.returncode == 0, done.stderr
+        password = json.loads((state / "db.json").read_text())["password"]
+        assert password not in done.stdout + done.stderr
+        assert {p.stat().st_mode & 0o777 for p in state.iterdir()} == {0o600}
+    finally:
+        assert cli("db", "down", "--state", state).returncode == 0
+    assert cli("db", "down", "--state", state).returncode == 0  # 다시 지워도 된다.
+    assert list(state.iterdir()) == []
+    with db.connect(*lab) as connection:
+        assert connection.execute("SELECT 1").fetchone() == (1,)

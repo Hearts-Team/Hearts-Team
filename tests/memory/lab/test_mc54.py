@@ -13,6 +13,8 @@ SECRET = "a" * 48
 URL = f"postgresql://hearts_lab:{SECRET}@127.0.0.1:49152/hearts_memory_lab"
 PROJECT = "hearts-lab-0123456789ab"
 CONTAINER = {
+    "Id": "container-1",
+    "State": {"Running": False},
     "Config": {"Labels": {"com.docker.compose.service": "db"}},
     "Mounts": [{"Name": f"{PROJECT}_pgdata"}],
     "HostConfig": {"PortBindings": {"5432/tcp": [{"HostIp": "127.0.0.1", "HostPort": "0"}]}},
