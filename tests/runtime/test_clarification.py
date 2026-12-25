@@ -3,11 +3,18 @@
 import asyncio
 import json
 from datetime import timedelta
+from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
 
-from app.contracts import ApprovalStatus, ClarificationAnswer, ClarificationPreview, TaskStatus
+from app.contracts import (
+    ApprovalStatus,
+    ClarificationAnswer,
+    ClarificationPreview,
+    Scope,
+    TaskStatus,
+)
 from app.runtime import checkpoint, clarification, runs
 
 from .test_approval import Bank, call, script, start, until, use
@@ -34,6 +41,30 @@ def test_invalid_options(kind, labels):
             kind=kind,
             options=[{"id": str(i), "label": label} for i, label in enumerate(labels)],
         )
+
+
+@pytest.mark.parametrize("day", ["월요일", "화요일"], ids=["monday", "tuesday"])
+@pytest.mark.parametrize("direct", [False, True], ids=["choice", "text"])
+def test_schedule_looks_up_only_the_answered_day_once(day, direct):
+    async def scenario():
+        message = "요일을 직접 입력해서 일정 알려줘" if direct else "일정 알려줘"
+        scope = Scope(user_id=uuid4(), assistant_id=uuid4())
+        run = runs.Run(message, "mock", scope)
+        await run.worker
+        question = run.pending_question
+        assert question is not None and not run.lookups
+        if direct:
+            answer = ClarificationAnswer(question_id=question.question_id, text=day)
+        else:
+            choice = next(option for option in question.preview.options if option.label == day)
+            answer = ClarificationAnswer(question_id=question.question_id, option_id=choice.id)
+        assert await run.submit_answer(answer)
+        await run.worker
+        assert run.result.status == TaskStatus.COMPLETED and day in run.result.message
+        assert [lookup.input for lookup in run.lookups] == [{"day": day}]
+        assert run.summary.tool_calls == 1
+
+    asyncio.run(scenario())
 
 
 def test_resume_after_restore_defers_other_calls_and_requires_approval(reopen, monkeypatch):
