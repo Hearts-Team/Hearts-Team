@@ -12,6 +12,8 @@ from decimal import Decimal
 from pathlib import Path
 from uuid import UUID
 
+from .pricing import Price
+
 KST = timezone(timedelta(hours=9))
 NANO = 1_000_000_000
 
@@ -54,12 +56,12 @@ class Limits:
         return cls(path, run, daily, background)
 
 
-def estimate(messages, options: dict, max_tokens: int, rates: tuple[int, int]) -> int:
+def estimate(messages, options: dict, max_tokens: int, rates: Price) -> int:
     """텍스트·이력·도구 정의의 UTF-8 바이트 수에 프레임 여유와 최대 출력을 합산한다."""
     data = [m.model_dump(mode="json") for m in messages]
     payload = json.dumps([data, options], ensure_ascii=False, default=str)
     inputs = len(payload.encode()) + 256 + 32 * len(messages)
-    return inputs * rates[0] + max_tokens * rates[1]
+    return rates.reserve(inputs, max_tokens)
 
 
 def _now() -> datetime:

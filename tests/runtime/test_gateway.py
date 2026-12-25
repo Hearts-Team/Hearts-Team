@@ -14,7 +14,8 @@ from app.core import budget, gateway
 from app.core.bedrock_limiter import BedrockQueueTimeout, shared_limiter
 from app.core.budget import BudgetExceeded, Limits, Reservation
 from app.core.config import LUNA_MODEL_ID, OPENAI_MODEL_ID, ModelRole, ModelRoutes
-from app.core.usage import UsageTracker, transmission
+from app.core.pricing import PRICES
+from app.core.usage import UsageTracker, track_request, transmission
 
 MODEL = SimpleNamespace(region_name="openai", model_id=OPENAI_MODEL_ID, max_tokens=100)
 PRIVATE = "SYNTHETIC_PRIVATE_CONTENT"
@@ -89,7 +90,9 @@ def test_missing_usage_holds_reservation_and_does_not_log_text(ledger, caplog):
         asyncio.run(send())
     assert tracker.summary().estimated_cost_usd is None
     amount = balances(ledger)[f"run:{tracker.run_id}"]
-    assert amount > budget.estimate([HumanMessage(PRIVATE)], {}, 100, (1000, 5000))
+    assert amount > budget.estimate(
+        [HumanMessage(PRIVATE)], {}, 100, PRICES["openai", OPENAI_MODEL_ID]
+    )
     assert str(tracker.run_id) in caplog.text
     assert PRIVATE not in caplog.text and PRIVATE.encode() not in ledger.read_bytes()
 
@@ -132,6 +135,59 @@ def test_older_summary_does_not_invent_role_data():
     original.pop("memory_calls")
     tracker = UsageTracker(original)
     assert tracker.roles is None and tracker.memory_calls == 0
+
+
+def test_previous_cache_flag_cannot_reconstruct_savings_after_resume():
+    old = dict(
+        region="openai", model_id=OPENAI_MODEL_ID, inputs=10, outputs=2, requests=1, cached=True
+    )
+    tracker = UsageTracker({"models": [old], "roles": [dict(old, role="agent")]})
+    with track_request("openai", OPENAI_MODEL_ID, tracker=tracker) as response:
+        response.usage = dict(
+            input_tokens=10, output_tokens=2, input_token_details={"cache_read": 5}
+        )
+    summary = UsageTracker(tracker.snapshot()).summary()
+    for row in (summary, summary.models[0], summary.roles[0]):
+        assert row.standard_cost_usd == 0.00004
+        assert row.cache_read_tokens is row.cache_write_tokens is None
+        assert row.estimated_cost_usd is row.cache_savings_usd is None
+
+
+def test_bad_cache_counts_do_not_use_another_calls_inputs_or_release_budget(ledger):
+    tracker = UsageTracker()
+
+    async def scenario():
+        with gateway.step(ModelRole.AGENT, tracker):
+            for reads in (0, 9):
+                async with transmission(MODEL, [], {}) as (_, response):
+                    response.usage = dict(
+                        input_tokens=10,
+                        output_tokens=1,
+                        input_token_details={"cache_read": reads, "cache_creation": 2},
+                    )
+
+    asyncio.run(scenario())
+    summary = tracker.summary()
+    assert summary.input_tokens == 20
+    assert summary.estimated_cost_usd is summary.cache_savings_usd is None
+    assert summary.cache_read_tokens is summary.cache_write_tokens is None
+    reserved = budget.estimate([], {}, 100, PRICES["openai", OPENAI_MODEL_ID])
+    assert balances(ledger)[f"run:{tracker.run_id}"] == 15_500 + reserved
+
+
+def test_long_context_uses_each_requests_size_and_scales_cached_input():
+    tracker = UsageTracker()
+    for inputs in (272_000, 272_001):
+        with track_request("openai", LUNA_MODEL_ID, tracker=tracker) as response:
+            response.usage = dict(
+                input_tokens=inputs,
+                output_tokens=2,
+                input_token_details={"cache_read": 1000, "cache_creation": 200},
+            )
+    summary = tracker.summary()
+    assert summary.standard_cost_usd == 0.0816027
+    assert summary.cache_savings_usd == 0.000255
+    assert summary.estimated_cost_usd == 0.0813477
 
 
 def test_parallel_memory_calls_share_the_run_but_have_separate_roles(ledger):

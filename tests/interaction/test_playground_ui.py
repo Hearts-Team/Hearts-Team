@@ -92,7 +92,7 @@ def test_usage_stays_with_each_answer(playground):
     page.locator("#mode").select_option("openai")
     rows = page.locator(".answer .answer-usage")
     for index, (model, tokens, ms, cost) in enumerate(
-        [("gpt-6-luna", 120, 850, 0.000051), ("gpt-6.1-terra", 1708, 3650, 0.002098)], start=1
+        [("gpt-6-luna", 120, 850, 0.000052), ("gpt-6.1-terra", 1708, 3650, 0.0011502)], start=1
     ):
         view["run_id"] = f"r{index}"
         start(page, f"질문 {index}")
@@ -105,6 +105,10 @@ def test_usage_stays_with_each_answer(playground):
             "input_tokens": tokens,
             "output_tokens": 78,
             "estimated_cost_usd": cost,
+            "standard_cost_usd": 0.000051 if index == 1 else 0.002098,
+            "cache_read_tokens": 0 if index == 1 else 1024,
+            "cache_write_tokens": 40 if index == 1 else 100,
+            "cache_savings_usd": -0.000001 if index == 1 else 0.0009478,
             "models": [{"model_id": model, "requests": 1, "estimated_cost_usd": cost}],
         }
         emit(
@@ -119,12 +123,28 @@ def test_usage_stays_with_each_answer(playground):
         )
     expect(rows).to_have_count(2)
     expect(rows.first.locator("span")).to_have_text(
-        ["gpt-6-luna", "198 토큰", "850 ms", "예상 비용 $0.000051"]
+        [
+            "gpt-6-luna",
+            "198 토큰",
+            "850 ms",
+            "캐시 적용 예상 비용 $0.000052",
+            "캐시 추가 비용 $0.000001",
+        ]
     )
     expect(rows.last.locator("span")).to_have_text(
-        ["gpt-6.1-terra", "1,786 토큰", "3.65 s", "예상 비용 $0.002098"]
+        [
+            "gpt-6.1-terra",
+            "1,786 토큰",
+            "3.65 s",
+            "캐시 적용 예상 비용 $0.0011502",
+            "캐시 절감 $0.0009478",
+        ]
     )
-    expect(page.locator("#estimatedCost")).to_have_text("$0.002098")
+    expect(page.locator("#estimatedCost")).to_have_text("$0.0011502")
+    expect(page.locator("#cacheDetails")).to_have_text(
+        "캐시 읽기 1,024 · 쓰기 100 토큰 · 캐시 미적용 시 $0.002098 · 캐시 절감 $0.0009478"
+    )
+    assert rows.evaluate_all("rows => rows.every(el => el.scrollWidth <= el.clientWidth)")
     expect(page.locator("#modelBreakdown strong")).to_have_text("gpt-6.1-terra")
     page.locator("#reset").click()
     expect(rows).to_have_count(0)
@@ -151,8 +171,10 @@ def test_cached_answer_shows_standard_price_for_the_whole_run(playground):
         ],
     }
     emit(page, "result", {"status": "completed", "message": "답변", "summary": {"bedrock": usage}})
-    expect(page.locator(".answer-cost")).to_have_text("예상 비용 $0.0000352 (할인 전)")
-    expect(page.locator("#estimatedCost")).to_have_text("$0.0000352 (할인 전)")
+    expect(page.locator(".answer-cost")).to_have_text("예상 비용 미확인")
+    expect(page.locator(".answer-cache")).to_have_text("캐시 미적용 시 $0.0000352")
+    expect(page.locator("#estimatedCost")).to_have_text("미확인")
+    expect(page.locator("#cacheDetails")).to_have_text("캐시 미적용 시 $0.0000352")
     assert page.locator(".answer-usage").evaluate("el => el.scrollWidth <= el.clientWidth")
 
 

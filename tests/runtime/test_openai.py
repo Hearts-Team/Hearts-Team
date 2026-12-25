@@ -304,7 +304,10 @@ def test_openai_resumes_after_approval_without_repeating_tool(client, api, monke
     sent, responses = api
     bank = Bank()
     monkeypatch.setattr(runs.Run, "_tools", lambda self: ([bank.spec()], []))
-    responses.extend([response(call("pay", amount=3)), response(message("완료"))])
+    first, second = response(call("pay", amount=3)), response(message("완료"))
+    first["json"]["usage"]["input_tokens_details"]["cache_write_tokens"] = 4
+    second["json"]["usage"]["input_tokens_details"]["cached_tokens"] = 8
+    responses.extend([first, second])
 
     async def scenario():
         storage = checkpoint.memory_storage()
@@ -321,21 +324,28 @@ def test_openai_resumes_after_approval_without_repeating_tool(client, api, monke
         assert restored.decide(ApprovalStatus.APPROVED)
         await restored.worker
         assert restored.view().message == "완료" and len(bank.sent) == 1
-        assert restored.view().summary.bedrock.total_requests == len(sent) == 2
-        assert restored.view().summary.bedrock.roles[0].requests == 2
+        usage = restored.view().summary.bedrock
+        assert usage.total_requests == len(sent) == 2
+        assert usage.roles[0].requests == 2
+        assert (usage.cache_read_tokens, usage.cache_write_tokens) == (8, 4)
+        assert usage.cache_savings_usd == 0.0000066
+        assert usage.estimated_cost_usd == 0.0000574
         assert [r["model"] for r in sent] == ["gpt-6.1-terra"] * 2
         with sqlite3.connect(path) as db:
             assert (
-                dict(db.execute("SELECT bucket, amount FROM spend"))[f"run:{pending.id}"] == 64000
+                dict(db.execute("SELECT bucket, amount FROM spend"))[f"run:{pending.id}"] == 57400
             )
 
     asyncio.run(scenario())
 
 
 def test_terra_voice_answer_stream(client, api):
+    from app.core.usage import UsageTracker, using
+
     sent, responses = api
     text = "일정을 확인했어요."
     completed = response(message(text))["json"]
+    completed["usage"]["input_tokens_details"].update(cached_tokens=8, cache_write_tokens=2)
     events = [
         {"type": "response.created", "response": dict(completed, status="in_progress", output=[])},
         {
@@ -361,9 +371,18 @@ def test_terra_voice_answer_stream(client, api):
 
     async def scenario():
         model = llm.create_openai_model()
-        chunks = [chunk async for chunk in model.astream("테스트", max_tokens=4096)]
+        tracker = UsageTracker()
+        with using(tracker):
+            chunks = [chunk async for chunk in model.astream("테스트", max_tokens=4096)]
         assert "".join(chunk.text for chunk in chunks) == text
         assert chunks[-1].usage_metadata["output_tokens"] == 4
+        summary = tracker.summary()
+        assert (summary.total_requests, summary.cache_read_tokens, summary.cache_write_tokens) == (
+            1,
+            8,
+            2,
+        )
+        assert summary.estimated_cost_usd == 0.0000249
 
     asyncio.run(scenario())
     assert sent[0]["stream"] is True and sent[0]["max_output_tokens"] == 4096
@@ -376,12 +395,9 @@ def test_memory_is_billed_to_same_run_before_main_model(client, api, monkeypatch
     monkeypatch.setenv("HEARTS_LLM_MODELS", '{"memory_extract":"luna"}')
     monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(path))
     monkeypatch.setenv("HEARTS_LLM_RUN_USD", "1")
-    responses.extend(
-        [
-            response(call("Extraction", remember=[], forget=[], asked=False), model="gpt-6-luna"),
-            response(message("완료")),
-        ]
-    )
+    memory = response(call("Extraction", remember=[], forget=[], asked=False), model="gpt-6-luna")
+    memory["json"]["usage"]["input_tokens_details"]["cache_write_tokens"] = 8
+    responses.extend([memory, response(message("완료"))])
     result = run(client)
     assert result["status"] == "completed"
     assert [r["model"] for r in sent] == ["gpt-6-luna", "gpt-6.1-terra"]
@@ -389,10 +405,13 @@ def test_memory_is_billed_to_same_run_before_main_model(client, api, monkeypatch
     assert usage["memory_calls"] == usage["agent_calls"] == 1
     assert usage["total_requests"] == len(sent) == 2
     assert [row["role"] for row in usage["roles"]] == ["memory_extract", "agent"]
-    assert usage["estimated_cost_usd"] == pytest.approx(0.0000352)
+    assert usage["standard_cost_usd"] == 0.0000352
+    assert usage["estimated_cost_usd"] == 0.0000354
+    assert usage["cache_savings_usd"] == -0.0000002
+    assert usage["roles"][0]["cache_write_tokens"] == 8
     with sqlite3.connect(path) as db:
         rows = dict(db.execute("SELECT bucket, amount FROM spend"))
-    assert rows["run:" + result["run_id"]] == 35200
+    assert rows["run:" + result["run_id"]] == 35400
 
 
 def test_zero_run_limit_stops_before_sdk(client, api, monkeypatch, tmp_path):

@@ -24,13 +24,22 @@ class AgentEventType(StrEnum):
     TOOL_CANCELLED = "tool_cancelled"
 
 
-class ModelUsage(Contract, frozen=True):
-    model_id: NonBlank
-    region: NonBlank
-    requests: NonNegativeInt
+class _TokenUsage(Contract, frozen=True):
     input_tokens: NonNegativeInt | None
     output_tokens: NonNegativeInt | None
     estimated_cost_usd: NonNegativeFloat | None
+    # 입력 합계의 부분집합이다. 이전 실행에서 수량을 알 수 없으면 생략한다.
+    cache_read_tokens: NonNegativeInt | None = Field(default=None, exclude_if=lambda v: v is None)
+    cache_write_tokens: NonNegativeInt | None = Field(default=None, exclude_if=lambda v: v is None)
+    standard_cost_usd: NonNegativeFloat | None = Field(default=None, exclude_if=lambda v: v is None)
+    # 일반 단가 환산액에서 캐시 적용액을 뺀 값. 쓰기 비용 때문에 음수일 수 있다.
+    cache_savings_usd: float | None = Field(default=None, exclude_if=lambda v: v is None)
+
+
+class ModelUsage(_TokenUsage, frozen=True):
+    model_id: NonBlank
+    region: NonBlank
+    requests: NonNegativeInt
 
 
 class RoleUsage(ModelUsage, frozen=True):
@@ -38,7 +47,7 @@ class RoleUsage(ModelUsage, frozen=True):
     retries: NonNegativeInt
 
 
-class BedrockUsage(Contract, frozen=True):
+class BedrockUsage(_TokenUsage, frozen=True):
     """agent_calls는 Memory·브라우저 외 최초 요청, retries는 모든 역할의 추가 전송이다."""
 
     agent_calls: NonNegativeInt
@@ -46,13 +55,8 @@ class BedrockUsage(Contract, frozen=True):
     memory_calls: NonNegativeInt = 0
     retries: NonNegativeInt
     total_requests: NonNegativeInt
-    input_tokens: NonNegativeInt | None
-    output_tokens: NonNegativeInt | None
-    estimated_cost_usd: NonNegativeFloat | None
     models: tuple[ModelUsage, ...]
     roles: tuple[RoleUsage, ...] | None = None
-    # OpenAI 캐시 할인이 미확인일 때만 제공하는 표시용 표준 단가 환산액.
-    standard_cost_usd: NonNegativeFloat | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class BedrockTiming(Contract, frozen=True):

@@ -376,7 +376,7 @@ Playground 대화 영역에서는 업무 카드 아래에 현재 진행 단계�
 
 실행이 끝나면 `GET /api/runs/{run_id}`와 SSE의 최종 `result`에서 `summary.bedrock`을 확인합니다. Playground 실행 요약에도 같은 수치를 표시합니다. 모의 모델이나 이전 버전에서 저장한 승인 대기 기록 등 집계가 없는 경우 이 필드는 생략되거나 `null`입니다.
 
-Playground의 각 답변 아래에는 그 실행의 모델 ID, 입력·출력 토큰 합계, 실행 시간(`summary.duration_ms`)과 예상 모델 비용(USD)이 표시됩니다. 여러 모델을 쓰면 각 ID를 한 번씩 표시하고, 모델별 실제 입력·출력 토큰 수에 각각의 단가를 곱해 합산합니다. Mock과 모델 호출을 생략한 실행은 `$0.00`, 단가나 사용량이 누락된 실행은 `미확인`으로 표시합니다. 다음 질문을 보내면 실행 추적 패널만 갱신되고 이전 답변의 수치는 같은 대화에 남습니다. 새 대화를 시작하거나 페이지를 새로고침하면 완료한 답변과 수치가 지워집니다.
+Playground의 각 답변 아래에는 그 실행의 모델 ID, 입력·출력 토큰 합계, 실행 시간(`summary.duration_ms`)과 캐시 적용 예상 비용(USD), 캐시 절감액이 표시됩니다. 쓰기 비용이 읽기 할인보다 크면 차액을 추가 비용으로 표시합니다. 실행 요약에서 **모델별 예상 비용**을 펼치면 캐시 토큰 수와 일반 단가로 계산한 금액을 비교할 수 있습니다. 여러 모델을 쓰면 각 ID를 한 번씩 표시하고, 모델별 실제 입력·출력 토큰 수에 각각의 단가를 곱해 합산합니다. Mock과 모델 호출을 생략한 실행은 `$0.00`, 단가나 사용량이 누락된 실행은 `미확인`으로 표시합니다. 다음 질문을 보내면 실행 추적 패널만 갱신되고 이전 답변의 수치는 같은 대화에 남습니다. 새 대화를 시작하거나 페이지를 새로고침하면 완료한 답변과 수치가 지워집니다.
 
 | 필드 | 집계 기준 |
 | --- | --- |
@@ -386,12 +386,29 @@ Playground의 각 답변 아래에는 그 실행의 모델 ID, 입력·출력 �
 | `input_tokens`, `output_tokens` | 전체 역할에서 받은 사용량의 합입니다. 출력 전 429로 거절된 요청은 횟수만 셉니다. 응답 사용량이 누락되면 전체 토큰과 비용은 미확인으로 둡니다. |
 | `models[]` | 리전과 모델 ID별로 재시도를 포함한 `requests`, 입출력 토큰, `estimated_cost_usd`를 제공합니다. 여러 역할이 같은 모델을 쓰면 한 행으로 합칩니다. |
 | `roles[]` | 역할·리전·모델별로 `models[]`와 같은 수치에 `role`, `retries`를 추가합니다. 같은 전송을 다른 기준으로 나눈 값이므로 두 배열을 더하지 않습니다. 역할이 없는 과거 실행은 생략합니다. |
-| `estimated_cost_usd` | 모델별 예상 비용의 합입니다. 단가를 모르거나 캐시 사용량이 섞이면 해당 모델과 전체 비용은 미확인으로 둡니다. |
-| `standard_cost_usd` | OpenAI 캐시로 예상 비용을 확정할 수 없고 전체 토큰과 단가를 알 때만 표시하는 할인 전 합계입니다. 캐시를 읽은 입력도 일반 입력 단가로 한 번만 셉니다. Playground에서 ‘할인 전’으로 구분하며 예산 정산과 로그에는 사용하지 않습니다. |
+| `cache_read_tokens`, `cache_write_tokens` | 입력 토큰 중 캐시에서 읽은 수와 캐시에 쓴 수입니다. 전체, 모델별, 역할별로 제공합니다. 수량을 모르면 생략합니다. |
+| `estimated_cost_usd` | 캐시 단가를 적용한 예상 비용입니다. 단가나 사용량이 불확실한 호출이 있으면 해당 모델·역할의 비용과 전체 비용은 `null`입니다. |
+| `standard_cost_usd` | 캐시 사용 시 같은 입력을 전부 일반 단가로 계산한 비교 금액입니다. 과거 기록에 캐시 여부만 남아 있다면 이 금액만 표시합니다. |
+| `cache_savings_usd` | 일반 단가 환산액에서 캐시 적용 예상 비용을 뺀 값입니다. 양수는 절감액, 음수는 추가 비용입니다. 캐시를 쓰지 않으면 0, 계산할 수 없으면 생략합니다. |
 
-[OpenAI GPT-6.1 Terra 표준 단가](https://developers.openai.com/api/docs/models/gpt-6.1-terra)는 100만 토큰당 입력 1 USD, 출력 5 USD로 추정합니다. [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna)는 프로젝트의 비교 실험에서 사용한 입력 0.10 USD, 출력 0.50 USD를 적용합니다. 장문 요율은 별도 반영하지 않습니다.
+#### 캐시 적용 비용 계산
 
-[AWS 서울 리전 공개 가격표](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261223182958/ap-northeast-2/index.json)의 2026-12-23 표준 추론 단가를 사용합니다. 100만 토큰당 입력·출력은 Global Ergo 1.0이 각각 1·3 USD, Global Nova 2 Lite가 0.36·2.96 USD, APAC Nova Lite가 0.071·0.284 USD입니다. 단가 변경 시 [가격 설정](../app/core/usage.py)을 갱신하세요. 할인, 크레딧, 세금, 음성 합성 등 외부 서비스 비용은 포함하지 않습니다.
+LangChain이 반환하는 `input_tokens`에는 캐시 토큰이 포함됩니다. 전송마다 `input_token_details.cache_read`와 `cache_creation`을 입력에서 빼고 나머지에 일반 입력 단가를 적용합니다. 여기에 읽기·쓰기·출력 비용을 각각 한 번씩 더합니다. 전송별 나노달러 단위 금액을 로그와 예산 정산에도 사용합니다.
+
+표준 추론 단가는 100만 토큰당 USD입니다. [가격 설정](../app/core/pricing.py)은 아래 단가를 사용합니다.
+
+| 모델 | 일반 입력 | 캐시 읽기 | 캐시 쓰기 | 출력 |
+| --- | ---: | ---: | ---: | ---: |
+| [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) | 0.10 | 0.01 | 0.125 | 0.50 |
+| [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) | 1 | 0.05 | 1.25 | 5 |
+| Global Ergo 1.0 | 1 | 0.03 | 1.25 | 3 |
+| Global Nova 2 Lite | 0.36 | 0.09 | 0 | 2.96 |
+| APAC Nova Lite | 0.071 | 0.01775 | 미확인 | 0.284 |
+
+- 예를 들어 Terra 입력 1,708개 중 읽기 1,024개·쓰기 100개, 출력 78개라면 일반 입력은 584개입니다. 일반 단가로는 $0.002098, 캐시 적용 시 $0.0011502로 $0.0009478을 절감합니다.
+- OpenAI는 Gateway의 [기본 30분 보관](https://developers.openai.com/api/docs/guides/prompt-caching)을 기준으로 합니다. 현재 LangChain은 쓰기 합계만 전달하므로 12시간 보관이나 혼합 보관을 도입할 때는 보관 시간별 집계가 필요합니다. 한 요청의 입력이 272,000개를 넘으면 그 요청의 입력·캐시 단가는 2배, 출력 단가는 1.5배입니다.
+- Bedrock은 [서울 리전 공개 가격표](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261223182958/ap-northeast-2/index.json)의 표준 단가를 사용합니다. [Nova 암시적 캐시](https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html)는 응답에 읽기로 보고되지 않으므로 임의로 할인하지 않습니다. APAC Nova Lite에서 쓰기가 보고되면 적용 단가가 미확인이므로 정산을 보류합니다.
+- 공급자별 별도 계약 할인, 크레딧, 세금, 음성 합성 등 외부 서비스 비용은 제외합니다. 실제 청구액은 공급자 내역에서 확인하세요.
 
 ### 실행별 모델 대기와 응답 시간
 
