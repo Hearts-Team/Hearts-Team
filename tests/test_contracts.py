@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from app.contracts import (
     Action,
     Approval,
+    ApprovalPreview,
     ApprovalStatus,
     Context,
     Event,
@@ -61,6 +62,21 @@ def test_approval_keeps_original_action_arguments():
     assert approval.status == ApprovalStatus.PENDING
     assert approval.action.arguments == {"event": {"hour": 14}}
     assert Approval.model_validate_json(approval.model_dump_json()) == approval
+    assert Approval.model_validate(approval.model_dump(exclude={"preview"})).preview is None
+
+
+def test_approval_preview_rejects_ambiguous_or_unsafe_fields():
+    row = {"label": "대상", "value": "가상 회의실"}
+    edit = {"label": "목적", "key": "purpose", "max_length": 100}
+    for changes in (
+        {"fields": []},
+        {"fields": [row | {"label": " "}]},
+        {"fields": [row | {"html": "<button>"}]},
+        {"inputs": [edit, edit]},
+        {"inputs": [edit | {"key": "nested.field"}]},
+    ):
+        with pytest.raises(ValidationError):
+            ApprovalPreview.model_validate({"title": "예약", "fields": [row]} | changes)
 
 
 def test_unknown_tool_result_is_distinct_from_task_status():
