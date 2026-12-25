@@ -2,7 +2,33 @@
 limit_req_zone $binary_remote_addr zone=hearts_dev:1m rate=10r/s;
 limit_req_zone $binary_remote_addr zone=hearts_login:1m rate=1r/s;
 
+# 요청 원문을 기록하지 않는다. 새로운 메서드와 경로는 고정값으로 묶는다.
+map $request_method $hearts_method {
+    default OTHER;
+    GET GET;
+    HEAD HEAD;
+    POST POST;
+    PUT PUT;
+    DELETE DELETE;
+    OPTIONS OPTIONS;
+    PATCH PATCH;
+}
+map $uri $hearts_route {
+    default other;
+    /health health;
+    /openapi.json docs;
+    ~^/docs(?:/|$) docs;
+    ~^/(?:api/|admin/)?runs(?:/|$) runs;
+    ~^/(?:login|logout)$ auth;
+}
+log_format hearts_private escape=json
+    '{"time":"$time_iso8601","method":"$hearts_method","route":"$hearts_route",'
+    '"status":$status,"seconds":$request_time,"bytes":$body_bytes_sent}';
+
 server {
+    access_log /var/log/nginx/access.log hearts_private;
+    # 일반 오류도 접속 기록에서 상태 코드로 집계한다. 원문이 섞일 수 있는 오류 상세는 제한한다.
+    error_log /var/log/nginx/error.log crit;
     listen 443 ssl;
     server_name 192.0.2.10;
     ssl_certificate /etc/nginx/ssl/hearts/fullchain.pem;

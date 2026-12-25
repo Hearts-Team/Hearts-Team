@@ -334,6 +334,19 @@ proxy_set_header X-Hearts-Proxy-Key "<동일한 키>";
    서버의 `.env`만 바꿨을 때도 Actions에서 최신 `dev`를 다시 배포해 변경한 환경 변수를 적용합니다.
    `GET /health`는 기존 Docker 상태 검사를 위해 앱 내부에서 인증을 생략합니다. 프록시를 통과하지 않은 Playground 요청은 403입니다.
 
+### 서버 로그 설정
+
+접속 정보와 컨테이너별 상한은 [개인정보 처리 현황](privacy.md#접속-기록과-로그-순환)을 참고하세요.
+[Nginx 예시](../deploy/playground.nginx.conf.example)의 두 `map`과 `log_format`은 `http` 안에,
+`access_log`와 `error_log`는 Hearts의 HTTPS `server` 안에 함께 적용합니다.
+기존 인증서와 프록시 설정을 유지하고 `nginx -t` 통과 후 재로드합니다.
+정상·미인증·미등록 경로에서 응답 코드가 유지되고 접속 기록에 원본 URL이 없는지 확인하세요.
+
+Docker 로그 옵션은 컨테이너를 다시 만들 때 적용됩니다. [배포 스크립트](../deploy/rollout.sh)는
+기존 DB를 재생성하지 않습니다. 운영 DB 변경은 별도 점검 시간에 이미지와 볼륨을 대조하고
+진행 중인 작업을 확인한 후 진행하세요. API 교체 시 메모리 활동 내역과 로그인 세션이 초기화됩니다.
+적용 후 각 서비스의 `docker inspect --format '{{json .HostConfig.LogConfig}}'` 결과만 확인하세요.
+
 ### 실행 경로 설정
 
 [Nginx 예시](../deploy/playground.nginx.conf.example)는 `/runs`, `/api/runs`, `/admin/runs`와 그 하위 경로를
