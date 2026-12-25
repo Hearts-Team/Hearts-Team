@@ -271,7 +271,8 @@ class Hearts:
     )
 
     def __init__(self, store: BaseStore, scope: Scope, model: BaseChatModel):
-        self._scope, self._model = scope, model
+        self._scope, self._model, self._store = scope, model, store
+        # 마지막 사건에서 저장하려 한 키
         self.written = Recorded(store)
         self.memories = MemoryStore(store, scope)
 
@@ -279,6 +280,7 @@ class Hearts:
         if event.source != "conversation":
             # 제품에 외부 사건을 기억으로 쓰는 경로가 없다. 발화로 바꿔 저장하지 않는다.
             raise Refused("unsupported_source")
+        self.written = Recorded(self._store)
         text = event.payload["text"]
         task = Task(task_id=uuid4(), scope=event.scope, source=TaskSource.USER, goal=text)
         turn = await use_memory(task, event.event_id, self._model, self.written, clock=lambda: at)

@@ -222,6 +222,8 @@ def trace_calls(model: Quote, active: dict[str, Memory]) -> list[dict]:
         selected = None
         if call["selected"] is not None:
             selected = [m["event_id"] for m in memories if m["number"] in call["selected"]]
+            # 원본을 모르는 선택은 빈 선택이 아니라 모르는 값이다.
+            selected = None if None in selected else selected
         calls.append(
             {k: call[k] for k in ("phase", "utterance", "answered")}
             | {"memories": memories, "selected": selected}

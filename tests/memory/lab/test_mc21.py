@@ -12,11 +12,15 @@ from uuid import uuid4
 
 import pytest
 
-from app.contracts import Context, Memory, Scope, Task
+from app.contracts import Context, Event, Memory, Scope, Task
+from app.runtime.checkpoint import memory_storage
 from tests.memory.lab import bundles
+from tests.memory.test_conversation import Script, said
 from tools.memory_lab import db, pilot, replay
+from tools.memory_lab.adapters import Run, open_adapter
 from tools.memory_lab.answer import respond
 from tools.memory_lab.schema import QUERIES, QueryRow, TraceRow, iter_rows, validate_run
+from tools.memory_lab.worker import Quote, trace_calls
 
 NO = {"kind": "inform", "args": {"value": False}}
 YES = {"kind": "inform", "args": {"value": True}}
@@ -59,6 +63,37 @@ def test_the_bundle_is_valid_and_the_question_does_not_hold_the_answer(tmp_path)
     root = pilot.write_bundle(tmp_path / "data")
     assert validate_run(root) == {"version": 2, "cases": 3, "events": 3, "queries": 3, "gold": 3}
     assert {row.text for row in iter_rows(root / QUERIES, QueryRow)} == {pilot.QUESTION}
+
+
+def test_one_open_adapter_can_store_and_then_forget():
+    owner = Scope.model_validate(bundles.scope("one"))
+    at = pilot.START
+    store = memory_storage().store
+    model = Script(remember=[said("나는 늦은 저녁이 싫어")], seen=[])
+    run = Run(run_id="r", resources={"store": store, "model": model})
+
+    async def scenario():
+        async with open_adapter("hearts", owner, run) as adapter:
+            task = Task(task_id=uuid4(), scope=owner, source="user", goal=pilot.QUESTION)
+            first = bundles.talk("A", bundles.scope("one"), "나는 늦은 저녁이 싫어")
+            await adapter.ingest(Event.model_validate(first), at=at)
+            before = await adapter.context(task, at=at)
+            model.remember, model.forget, model.asked = [], [1], True
+            forget = bundles.talk("B", bundles.scope("one"), "그 말은 잊어 줘")
+            await adapter.ingest(Event.model_validate(forget), at=at)
+            return before.memories, (await adapter.context(task, at=at)).memories
+
+    before, after = asyncio.run(scenario())
+    assert [m.source for m in before] == [f"chat:{bundles.uid('A')}"] and after == []
+
+
+def test_a_selection_from_unknown_sources_is_not_an_empty_selection():
+    sent = [{"id": 1, "text": "조회한 기억과 다른 글"}]
+    call = {"phase": "selection", "utterance": "q", "sent": sent, "selected": [1], "answered": True}
+    active = {"key": Memory(text="저장한 글", source=f"chat:{SAID[0]}")}
+    (found,) = trace_calls(Quote(calls=[call]), active)
+    assert found["selected"] is None
+    assert [(m["key"], m["event_id"]) for m in found["memories"]] == [(None, None)]
 
 
 def test_pilot_refuses_a_used_directory(tmp_path):
