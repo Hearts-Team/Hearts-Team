@@ -165,6 +165,7 @@ async def events(run: CurrentRun, last_event_id: Annotated[int, Header(ge=0)] = 
         **NOT_FOUND,
         409: {"description": "이미 처리했거나 만료된 승인안"},
         429: {"description": "동시 실행 한도 초과"},
+        503: {"description": "승인 또는 거절 결정의 저장 여부를 확인할 수 없음"},
     },
 )
 async def decide_run(body: DecideRun, run: CurrentRun) -> RunView:
@@ -184,7 +185,10 @@ async def decide_run(body: DecideRun, run: CurrentRun) -> RunView:
         run.decide(ApprovalStatus.APPROVED if body.approve else ApprovalStatus.REJECTED, body.edits)
     except ValueError:
         raise HTTPException(422, "수정할 수 있는 항목과 입력 내용을 확인하세요.") from None
-    return run.view()
+    view = run.view()  # 대기 중 다음 승인안까지 진행돼도 이번 결정의 내용을 반환한다.
+    if not await run.wait_saved():
+        raise HTTPException(503, "결정 저장을 확인하지 못했습니다. 실행 상태를 확인하세요.")
+    return view
 
 
 @router.post(

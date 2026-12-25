@@ -39,7 +39,10 @@ package = false
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-m 'not memory_db'"
-markers = ["memory_db: 시험 전용 PostgreSQL이 필요하다. python -m tools.memory_lab db test로 실행한다."]
+markers = [
+    "memory_db: 시험 전용 PostgreSQL이 필요하다. python -m tools.memory_lab db test로 실행한다.",
+    "runtime_db: PostgreSQL에서 Runtime 승인과 복구를 시험한다.",
+]
 
 [tool.ruff]
 line-length = 100

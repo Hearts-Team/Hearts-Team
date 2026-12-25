@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import InjectedToolArg, tool
@@ -31,7 +32,7 @@ from app.contracts import (
 )
 from app.contracts.interfaces import ToolSpec
 from app.runtime import AgentRuntime, checkpoint, graph, runs
-from app.runtime.router import DecideRun
+from app.runtime.router import DecideRun, decide_run
 
 DATABASE = os.getenv("HEARTS_TEST_DATABASE_URL", "")
 
@@ -308,6 +309,57 @@ def test_restart_during_execution_never_repeats_it(reopen, monkeypatch, bank, re
         assert result["outcome"] == "succeeded" and result["data"] == {"checked": True}
     else:
         assert result["outcome"] == "unknown"
+
+
+@pytest.mark.parametrize("failure", [OSError, asyncio.CancelledError])
+def test_decision_not_acknowledged_when_save_stops(monkeypatch, bank, failure):
+    use(monkeypatch, script([call(amount=3)]), bank.spec())
+
+    async def fail():
+        raise failure
+
+    async def scenario():
+        run = start(checkpoint.memory_storage())
+        await run.worker
+        monkeypatch.setattr(run, "_save", fail)
+        body = DecideRun(approval_id=run.approval.approval_id, approve=True)
+        with pytest.raises(HTTPException) as exc:
+            await asyncio.wait_for(decide_run(body, run), timeout=5)
+        assert exc.value.status_code == 503
+        assert not bank.sent
+
+    asyncio.run(scenario())
+
+
+def test_disconnected_request_does_not_cancel_decision(monkeypatch, bank):
+    use(monkeypatch, script([call(amount=3)], "완료"), bank.spec())
+
+    async def scenario():
+        run = start(checkpoint.memory_storage())
+        await run.worker
+        saving, resume = asyncio.Event(), asyncio.Event()
+        save = run._save
+
+        async def delay():
+            saving.set()
+            await resume.wait()
+            await save()
+
+        monkeypatch.setattr(run, "_save", delay)
+        body = DecideRun(approval_id=run.approval.approval_id, approve=True)
+        request = asyncio.create_task(decide_run(body, run))
+        async with asyncio.timeout(5):
+            await saving.wait()
+            assert not request.done() and not bank.sent
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+            resume.set()
+            await run.worker
+        assert run.result.status == TaskStatus.COMPLETED
+        assert len(bank.sent) == 1
+
+    asyncio.run(scenario())
 
 
 def test_crash_after_decision_keeps_the_decision(reopen, monkeypatch, bank):
