@@ -12,6 +12,8 @@ DESCRIPTION = """**Authorize**에 개인 API 키 원문을 입력하세요. **Be
 **GET /api/config**에서 **Try it out → Execute**로 인증을 확인하세요.
 **POST /api/runs** 응답의 **run_id**로 결과를 조회하거나 실행을 취소할 수 있습니다.
 Swagger에서는 SSE 결과가 실행 종료 후 한 번에 표시됩니다.
+실행 상태가 **waiting_clarification**이면 GET으로 질문을 확인하고 **/answer**로 답하세요.
+**waiting_approval**은 별도의 **/decision**에서 승인 또는 거절합니다.
 
 기본 예시는 **mock**입니다. **mode**를 생략하면 서버 기본 모델을 사용합니다.
 **GET /api/config**의 **default_mode**와 **openai_model** 또는 **bedrock_model**을 확인하세요.

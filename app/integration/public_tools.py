@@ -51,7 +51,7 @@ def spec(name: str) -> ToolSpec:
     async def lookup(**kwargs):
         return await public_data.lookup(entry, kwargs)
 
-    return ToolSpec(tool=lookup, needs_approval=False)
+    return ToolSpec(tool=lookup, needs_approval=False, display_name="공공데이터 조회")
 
 
 async def select(query: str) -> list[ToolSpec]:

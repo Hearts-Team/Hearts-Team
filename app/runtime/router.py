@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.contracts import ApprovalStatus
+from app.contracts import ApprovalStatus, ClarificationAnswer
 from app.core.config import default_mode
 from app.interaction.computer_use import transport
 from app.interaction.voice import VoiceCharacter
@@ -110,7 +110,7 @@ async def start_run(body: StartRun, request: Request) -> RunView:
     if len(runs) >= MAX_RUNS:
         oldest = next((key for key, run in runs.items() if run.result is not None), None)
         if oldest is None:
-            raise HTTPException(429, "승인을 기다리는 요청이 많습니다. 먼저 처리해 주세요.")
+            raise HTTPException(429, "응답을 기다리는 요청이 많습니다. 먼저 처리해 주세요.")
         del runs[oldest]
     run = Run(
         body.message,
@@ -140,7 +140,7 @@ async def get_status(run: CurrentRun, after: int | None = None) -> RunView:
         200: {
             "description": (
                 "실행 이벤트와 최종 result를 전송합니다. 공개 검색 시 search를, "
-                "승인이 필요하면 approval을, "
+                "추가 질문에는 clarification을, 승인이 필요하면 approval을, "
                 "voice 요청 시 sentence, audio, audio_end, audio_error를 추가로 전송합니다."
             ),
             "content": {"text/event-stream": {"schema": {"type": "string"}}},
@@ -169,7 +169,12 @@ async def events(run: CurrentRun, last_event_id: Annotated[int, Header(ge=0)] = 
 )
 async def decide_run(body: DecideRun, run: CurrentRun) -> RunView:
     approval = run.approval
-    if not run.waiting or approval.approval_id != body.approval_id:
+    if (
+        not run.waiting
+        or run.pending_question
+        or not approval
+        or approval.approval_id != body.approval_id
+    ):
         raise HTTPException(409, "이미 처리했거나 만료된 요청입니다.")
     if datetime.now(UTC) >= approval.expires_at:
         run.decide(ApprovalStatus.EXPIRED)
@@ -179,6 +184,33 @@ async def decide_run(body: DecideRun, run: CurrentRun) -> RunView:
         run.decide(ApprovalStatus.APPROVED if body.approve else ApprovalStatus.REJECTED, body.edits)
     except ValueError:
         raise HTTPException(422, "수정할 수 있는 항목과 입력 내용을 확인하세요.") from None
+    return run.view()
+
+
+@router.post(
+    "/{run_id}/answer",
+    summary="추가 질문에 답하고 같은 실행 재개",
+    responses={
+        **NOT_FOUND,
+        409: {"description": "현재 질문과 다르거나 이미 처리 또는 만료된 질문"},
+        422: {"description": "질문 유형 또는 선택지와 일치하지 않는 답변"},
+        429: {"description": "동시 실행 한도 초과. 질문은 대기 상태로 유지됩니다."},
+    },
+)
+async def answer_run(body: ClarificationAnswer, run: CurrentRun) -> RunView:
+    question = run.pending_question
+    if (
+        not question
+        or question.question_id != body.question_id
+        or datetime.now(UTC) >= question.expires_at
+    ):
+        raise HTTPException(409, "현재 답변할 수 있는 질문이 아닙니다.")
+    check_capacity()
+    try:
+        if not await run.submit_answer(body):
+            raise HTTPException(409, "현재 답변할 수 있는 질문이 아닙니다.")
+    except ValueError:
+        raise HTTPException(422, "추가 질문의 선택지와 입력 내용을 확인하세요.") from None
     return run.view()
 
 

@@ -9,15 +9,20 @@ from typing import Any, Literal
 from uuid import UUID, uuid4
 from weakref import WeakKeyDictionary
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.contracts import (
     AgentEvent,
     AgentEventType,
     Approval,
     ApprovalStatus,
+    Clarification,
+    ClarificationAnswer,
+    ProgressPreview,
+    ResultPreview,
     Scope,
     Task,
+    TaskPreview,
     TaskResult,
     TaskStatus,
 )
@@ -44,6 +49,7 @@ from app.memory.store import MemoryStore
 from .checkpoint import Storage, memory_storage
 from .demo import DemoModel, schedule_tool
 from .graph import AgentRuntime, model_failure
+from .previews import RunPreviews
 from .trace import RunTrace
 
 logger = logging.getLogger(__name__)
@@ -103,7 +109,11 @@ class RunView(BaseModel):
     message: str | None
     lookups: list[Lookup]
     summary: AgentEvent | None
+    task_preview: TaskPreview
+    progress_preview: ProgressPreview | None = None
+    result_preview: ResultPreview | None = None
     approval: Approval | None = None
+    clarification: Clarification | None = None
     frame: int = 0
     jpeg: str | None = None
     browser_progress: str | None = None
@@ -122,6 +132,8 @@ class RunRecord(BaseModel):
     bedrock_preset: BedrockPreset | None = None
     voice_character: VoiceCharacter | None
     approval: Approval | None
+    clarification: Clarification | None = None
+    answer: ClarificationAnswer | None = None
     waiting: bool
     events: list[str]
     lookups: list[Lookup]
@@ -131,6 +143,8 @@ class RunRecord(BaseModel):
     # 기억을 바꾸기 직전에 저장한다. 처리 결과가 나오면 비운다.
     memory_plan: conversation.MemoryPlan | None = None
     search: web_search.SearchPreview | None = None
+    # 기존 승인 대기 기록에는 표시 정보가 없다.
+    previews: RunPreviews = Field(default_factory=RunPreviews)
 
 
 def build_model(mode: Mode | BedrockPreset):
@@ -186,12 +200,16 @@ class Run:
         self.mode = mode
         self.events: list[str] = []
         self.summary: AgentEvent | None = None
+        self.previews = RunPreviews()
         self.trace: RunTrace | None = None
         self.memory_note: str | None = None
         self.memory_plan: conversation.MemoryPlan | None = None
         self.voice_character = voice_character
         self.lookups: list[Lookup] = []
         self.approval: Approval | None = None
+        self.clarification: Clarification | None = None
+        self.answer: ClarificationAnswer | None = None
+        self._answer_saved: asyncio.Event | None = None
         self.waiting = False
         self.restored = False
         self.suspending = False
@@ -214,15 +232,18 @@ class Run:
         run.bedrock_preset = record.bedrock_preset
         run.restored = True
         run.events = record.events
+        run.previews = record.previews
         run.lookups = record.lookups
         run.search = record.search
         run.approval = record.approval
+        run.clarification = record.clarification
+        run.answer = record.answer
         run.memory_note = conversation.safe_note(record.memory_note)
         run.memory_plan = record.memory_plan
         if record.trace is not None:
             run.trace = RunTrace(run.task, run._record, run_id=run.id, saved=record.trace)
         if record.waiting:
-            run._wait_for_decision()
+            run._wait_for_input()
         else:
             run._launch()
         return run
@@ -267,10 +288,36 @@ class Run:
         """동시 실행 한도에 포함되는지. 승인을 기다리는 실행은 자리를 차지하지 않는다."""
         return self._slot is not None and self._slot.is_set()
 
+    @property
+    def pending_question(self) -> Clarification | None:
+        if self.waiting and self.clarification and self.clarification.status == "pending":
+            return self.clarification
+        return None
+
     def view(self, after: int | None = None) -> RunView:
-        status = TaskStatus.WAITING_APPROVAL if self.waiting else TaskStatus.RUNNING
+        status = TaskStatus.RUNNING
+        if self.waiting:
+            status = (
+                TaskStatus.WAITING_CLARIFICATION
+                if self.pending_question
+                else TaskStatus.WAITING_APPROVAL
+            )
+        progress = result = None
+        if self.result is None:
+            progress = self.previews.progress(
+                status=status,
+                active=self.active,
+                resuming=self.restored or self.approval is not None or self.answer is not None,
+            )
+        else:
+            status = self.result.status
+            result = self.previews.result(status, self.approval.status if self.approval else None)
         return RunView(
             approval=self.approval,
+            clarification=self.pending_question,
+            task_preview=self.previews.task(self.task.source),
+            progress_preview=progress,
+            result_preview=result,
             run_id=self.id,
             task_id=self.task.task_id,
             mode=self.mode,
@@ -280,13 +327,17 @@ class Run:
             search=self.search,
             sources=self.sources,
             preview_url=self.preview_url,
-            status=self.result.status if self.result else status,
+            status=status,
             message=self.result.message if self.result else None,
             lookups=self.lookups if self.result else [],
             summary=self.summary if self.result else None,
         )
 
     def _record(self, event: AgentEvent) -> None:
+        approved = self.approval and self.approval.status == ApprovalStatus.APPROVED
+        self.previews.record(
+            event, approved_tool=self.approval.action.tool_name if approved else None
+        )
         self.summary = event
         self.events.append(f"data: {event.model_dump_json(exclude_none=True)}")
         self.changed.set()
@@ -310,7 +361,10 @@ class Run:
             bedrock_preset=self.bedrock_preset,
             voice_character=self.voice_character,
             approval=self.approval,
+            clarification=self.clarification,
+            answer=self.answer,
             waiting=self.waiting,
+            previews=self.previews,
             events=self.events[: next(voice, None)],
             lookups=self.lookups,
             search=self.search,
@@ -354,6 +408,9 @@ class Run:
 
     async def _complete(self, result: TaskResult) -> None:
         self.waiting = False
+        self.answer = None
+        if self.expiry:
+            self.expiry.cancel()
         if self.search and self.voice_character is None and result.status == TaskStatus.COMPLETED:
             message, self.sources, self.preview_url = web_search.resolve_answer(
                 result.message, self.search
@@ -374,7 +431,13 @@ class Run:
 
     def _tools(self) -> tuple[list[ToolSpec], list[str]]:
         """이 실행에 등록할 도구와 모델에 전달할 사용 규칙."""
-        tools = [ToolSpec(tool=schedule_tool(self._lookup), needs_approval=False)]
+        tools = [
+            ToolSpec(
+                tool=schedule_tool(self._lookup),
+                needs_approval=False,
+                display_name="가상 일정 조회",
+            )
+        ]
         rules = []
         if self.mode != "mock" and self.phone:
             rules.append(PHONE_RULES)
@@ -389,7 +452,7 @@ class Run:
             tool = web_search.search_tool(
                 self._search_progress, numbered=self.voice_character is None
             )
-            tools.append(ToolSpec(tool=tool, needs_approval=False))
+            tools.append(ToolSpec(tool=tool, needs_approval=False, display_name="웹 검색"))
         if self.mode != "mock" and transport.enabled():
             rules.append(web_search.BROWSER_RULES if search else WEB_RULES)
             tools.append(
@@ -441,8 +504,11 @@ class Run:
             else None
         )
         try:
-            # 사용자의 결정을 먼저 저장해야 재시작해도 같은 결정으로 이어 간다.
+            # 답변을 접수한 뒤 재시작해도 같은 입력으로 이어지도록 저장 후 접수를 알린다.
             await self._save()
+            if self._answer_saved:
+                self._answer_saved.set()
+                self._answer_saved = None
             if reason := await self._unsafe_checkpoint():
                 await self._finish(TaskStatus.FAILED, reason)
                 return
@@ -459,9 +525,15 @@ class Run:
                 if public:
                     tools.extend(public)
                     rules.append(public_tools.RULES)
+            self.previews.register(tools)
             context = None
-            # 승인을 받은 뒤에는 고른 기억이 저장된 대화에 이미 들어 있다.
-            if self.mode != "mock" and conversation.enabled() and self.approval is None:
+            # 사용자 입력으로 재개할 때는 고른 기억이 저장된 대화에 이미 들어 있다.
+            if (
+                self.mode != "mock"
+                and conversation.enabled()
+                and self.approval is None
+                and self.clarification is None
+            ):
                 try:
                     context, _ = await conversation.use_memory(
                         self.task,
@@ -483,6 +555,7 @@ class Run:
                 tools=tools,
                 answer_rules=self._search_answer_rules,
                 checkpointer=self.storage.saver,
+                allow_clarification=True,
                 throttle_delays=BEDROCK_THROTTLE_DELAYS if self.mode != "mock" else (),
             )
             self.trace = self.trace or RunTrace(self.task, self._record, run_id=self.id)
@@ -492,12 +565,22 @@ class Run:
                 context=context,
                 answer_stream=output if self.mode != "mock" else None,
                 decision=self.approval,
+                clarification_answer=self.answer,
             )
+            self.answer = None
+            if result.status == TaskStatus.WAITING_CLARIFICATION:
+                self.clarification = await agent.pending_clarification(self.id)
+                self._output("clarification", question_id=str(self.clarification.question_id))
+                self._wait_for_input()
+                await self._save()
+                return
             if result.status == TaskStatus.WAITING_APPROVAL:
+                self.clarification = None
                 self.approval = await agent.pending_approval(self.id)
+                self.previews.propose(self.approval.action.tool_name)
                 # 승인 내용은 소유권을 검사하는 조회 API에서만 가져온다.
                 self._output("approval", approval_id=str(self.approval.approval_id))
-                self._wait_for_decision()
+                self._wait_for_input()
                 await self._save()
                 return
             if output and self.mode == "mock" and result.status == TaskStatus.COMPLETED:
@@ -523,18 +606,61 @@ class Run:
             if output:
                 await output.cancel()
 
-    def _wait_for_decision(self) -> None:
+    def _wait_for_input(self) -> None:
         self.waiting = True
         if self._slot is not None:
             self._release(self._slot)
+        if question := self.pending_question:
+            seconds = (question.expires_at - datetime.now(UTC)).total_seconds()
+            self.expiry = asyncio.get_running_loop().call_later(
+                max(0, seconds), self._expire_question
+            )
+            return
         seconds = (self.approval.expires_at - datetime.now(UTC)).total_seconds()
         self.expiry = asyncio.get_running_loop().call_later(
             max(0, seconds), self.decide, ApprovalStatus.EXPIRED
         )
 
+    def _expire_question(self) -> None:
+        if not (question := self.pending_question):
+            return
+        self.waiting = False
+        self.clarification = question.model_copy(update={"status": "expired"})
+        previous = self.worker
+
+        async def expire():
+            # 직전 대기 상태 저장이 끝난 후 정리한다. 모델과 실행 슬롯은 필요 없다.
+            if previous is not None:
+                await asyncio.gather(previous, return_exceptions=True)
+            if self.result is None:
+                await self._finish(
+                    TaskStatus.CANCELLED, "답변 시간이 만료되어 실행을 중지했습니다."
+                )
+
+        self.worker = asyncio.create_task(expire())
+
+    async def submit_answer(self, answer: ClarificationAnswer) -> bool:
+        question = self.pending_question
+        if not question or question.question_id != answer.question_id:
+            return False
+        if datetime.now(UTC) >= question.expires_at:
+            self._expire_question()
+            return False
+        question.resolve(answer)
+        self.expiry.cancel()
+        self.waiting = False
+        self.clarification = question.model_copy(update={"status": "answered"})
+        self.answer = answer
+        saved = self._answer_saved = asyncio.Event()
+        self._launch()
+        # 저장 전에 취소되거나 실패해도 요청을 붙들지 않고 종료 상태를 반환한다.
+        self.worker.add_done_callback(lambda _: saved.set())
+        await saved.wait()
+        return True
+
     def decide(self, status: ApprovalStatus, edits: dict[str, str] | None = None) -> bool:
         """기다리던 승인안에 결정을 한 번만 적용하고 실행을 이어 간다."""
-        if not self.waiting:
+        if not self.waiting or self.pending_question or self.approval is None:
             return False
         action = self.approval.action
         if edits is not None:
@@ -563,6 +689,8 @@ class Run:
 
     async def cancel(self) -> None:
         # 이전 worker가 중단되는 사이에 새 결정이 실행을 재개하지 못하게 한다.
+        if question := self.pending_question:
+            self.clarification = question.model_copy(update={"status": "cancelled"})
         self.waiting = False
         if self.expiry:
             self.expiry.cancel()
