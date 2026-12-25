@@ -5,20 +5,57 @@ import json
 import sys
 from pathlib import Path
 
+from tools.memory_lab import db
 from tools.memory_lab.schema import Violation, validate_run
+
+
+def seq_of_case(value: str) -> tuple[str, int]:
+    case_id, _, seq = value.rpartition(":")
+    if not case_id or not seq.isdecimal():
+        raise argparse.ArgumentTypeError("CASE_ID:SEQ 형식으로 적으세요.")
+    return case_id, int(seq)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m tools.memory_lab", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+
     validate = commands.add_parser("validate", help="실험 묶음을 읽기만 하고 형식을 확인한다")
     validate.add_argument("--input", type=Path, required=True)
+
+    replay = commands.add_parser("replay", help="사건을 시험 DB에서 도착 순서대로 재생한다")
+    replay.add_argument("--input", type=Path, required=True)
+    replay.add_argument("--run", type=Path, required=True)
+    replay.add_argument("--restart-after", type=seq_of_case, metavar="CASE_ID:SEQ")
+    replay.add_argument("--variant", help="제품 대신 재생할 등록된 구현")
+
+    database = commands.add_parser("db", help="시험 전용 PostgreSQL")
+    actions = database.add_subparsers(dest="action", required=True)
+    for name, text in (("up", "켜고 접속 정보를 저장한다"), ("down", "DB와 볼륨을 지운다")):
+        actions.add_parser(name, help=text).add_argument("--state", type=Path, required=True)
+    test = actions.add_parser("test", help="새 DB에서 pytest를 실행하고 지운다")
+    test.add_argument("pytest", nargs=argparse.REMAINDER, metavar="-- PYTEST_ARGS")
+
     args = parser.parse_args(argv)
     try:
-        print(json.dumps(validate_run(args.input)))
-    except Violation as violation:
-        print(violation, file=sys.stderr)
+        if args.command == "validate":
+            print(json.dumps(validate_run(args.input)))
+        elif args.command == "replay":
+            from tools.memory_lab.replay import replay as run_replay
+
+            return 0 if run_replay(args.input, args.run, args.restart_after, args.variant) else 1
+        elif args.action == "up":
+            print(db.up(args.state))
+        elif args.action == "down":
+            removed = db.remove(args.state)
+            print("시험 DB를 지웠습니다." if removed else "지울 시험 DB가 없습니다.")
+        else:
+            return db.run_tests(args.pytest[args.pytest[:1] == ["--"] :])
+    except (Violation, db.LabError) as error:
+        print(error, file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        return 130
     return 0
 
 
