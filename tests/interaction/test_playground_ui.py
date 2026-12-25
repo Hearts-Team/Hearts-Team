@@ -508,6 +508,50 @@ def test_generic_approval_card(playground):
     assert decisions == [{"approval_id": "a1", "approve": True, "edits": {"memo": "팀 회의"}}]
 
 
+@pytest.mark.parametrize("restore_run", [True, False])
+def test_reload_follows_an_active_call_once_after_run_cancellation(playground, restore_run):
+    from playwright.sync_api import expect
+
+    page, view, decisions = playground
+    page.route(
+        "**/config",
+        lambda route: route.fulfill(json={"default_mode": "mock", "phone_enabled": True}),
+    )
+    if restore_run:
+        start(page, "전화 상태 확인")
+        view.update(
+            mode="mock",
+            status="cancelled",
+            message="실행 중지",
+            approval={
+                "approval_id": "a1",
+                "status": "approved",
+                "action": {"tool_name": "make_phone_call", "operation_id": "c1", "arguments": {}},
+            },
+        )
+    page.evaluate("sessionStorage.setItem('hearts-call', 'c1')")
+    requests = []
+
+    def respond(route):
+        requests.append((route.request.method, urlsplit(route.request.url).path))
+        route.fulfill(
+            json={
+                "id": "c1",
+                "approval": "consumed",
+                "destination": "020000000",
+                "details": {},
+                "status": "CONNECTED",
+                "finished": False,
+            }
+        )
+
+    page.route("**/phone-calls/**", respond)
+    reload_playground(page)
+    expect(page.get_by_role("button", name="전화 끊기")).to_have_count(1)
+    assert requests == [("GET", "/phone-calls/c1")]
+    assert not decisions
+
+
 def test_old_phone_draft_can_be_rejected_without_edits(playground):
     from playwright.sync_api import expect
 

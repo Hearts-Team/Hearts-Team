@@ -674,11 +674,13 @@ function showApproval(run, approval) {
 
 // 승인한 전화는 발신을 시작한 뒤에 통화 기록이 생긴다. 끊기 버튼을 위해 통화 카드도 표시한다.
 async function followCall(run, id, draftCard) {
-  for (let i = 0; i < 20 && !run.calls.has(id); i++) {
+  // 실행 결과와 탭에 남은 통화가 같으면 첫 조회가 끝나기 전에도 한 번만 복구한다.
+  if (run.calls.has(id)) return;
+  run.calls.add(id);
+  for (let i = 0; i < 20; i++) {
     try {
       const call = await api("/phone-calls/" + id);
-      if (current === run && !run.calls.has(id)) {
-        run.calls.add(id);
+      if (current === run) {
         draftCard.remove();
         showPhone(call, run);
       }
@@ -754,8 +756,10 @@ function showPhone(call, run = null) {
         : "통화가 끝날 때까지 기다리고 있어요…";
     }
     phoneActive = !c.finished;
-    if (phoneActive) sessionStorage.setItem(savedCall, c.id);
-    else sessionStorage.removeItem(savedCall);
+    try {
+      if (phoneActive) sessionStorage.setItem(savedCall, c.id);
+      else sessionStorage.removeItem(savedCall);
+    } catch { /* 저장소가 차단돼도 통화 상태와 종료 버튼은 표시한다. */ }
     updateControls();
     showHint();
     for (const b of buttons.children) b.disabled = false;
@@ -1422,7 +1426,7 @@ try {
   $("#phone").hidden = !config.phone_enabled;
   if (previousRun) restoreHint = await restoreRun(previousRun);
   const previousCall = !busy && config.phone_enabled && storedId(savedCall);
-  if (previousCall) {
+  if (previousCall && !current?.calls.has(previousCall)) {
     try { showPhone(await api("/phone-calls/" + previousCall)); }
     catch { sessionStorage.removeItem(savedCall); restoreHint = "이전 전화 상태는 KAT 콘솔에서 확인하세요."; }
   }
