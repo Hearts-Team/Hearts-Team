@@ -63,6 +63,7 @@ p,small { color:var(--muted); word-break:keep-all }
 }
 .answer-usage span { display:inline-flex; align-items:center; gap:5px; min-width:0 }
 .answer-usage svg { width:14px; height:14px }
+.answer-cost { white-space:nowrap }
 .answer-model { padding:3px 8px; border-radius:7px; background:#eef1f7; color:#394866; font-weight:600 }
 .failed,#hint.error { color:#c43247 }
 footer { padding:14px 0 22px; text-align:center }

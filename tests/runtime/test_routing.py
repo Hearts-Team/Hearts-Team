@@ -100,11 +100,14 @@ def test_wrong_day_or_extra_work_requires_another_turn(client, api, prompt):
     assert [r["model"] for r in sent] == [LUNA, LUNA]
 
 
-def test_multiple_results_escalate_once_without_losing_tools(client, api):
+@pytest.mark.parametrize("cached", [0, 8])
+def test_multiple_results_escalate_once_without_losing_tools(client, api, cached):
     sent, replies = api
     first = call("get_schedule", day="월요일")
     second = dict(call("get_schedule", day="화요일"), call_id="call_2", id="fc_2")
     third = dict(first, call_id="call_3", id="fc_3")
+    final = response(message("조회 완료"))
+    final["json"]["usage"]["input_tokens_details"]["cached_tokens"] = cached
     replies.extend(
         [
             response(
@@ -114,7 +117,7 @@ def test_multiple_results_escalate_once_without_losing_tools(client, api):
                 model=LUNA,
             ),
             response(third),
-            response(message("조회 완료")),
+            final,
         ]
     )
     result = execute(client, "월요일과 화요일 일정을 알려줘")
@@ -131,7 +134,13 @@ def test_multiple_results_escalate_once_without_losing_tools(client, api):
         ("synthesize", 2),
     ]
     assert result["summary"]["tool_calls"] == 3
-    assert usage["estimated_cost_usd"] == pytest.approx(0.0000672)
+    if cached:
+        # 캐시를 읽은 입력도 이미 합계에 포함된다. 역할과 모델을 중복 과금하지 않는다.
+        assert usage["estimated_cost_usd"] is None
+        assert usage["standard_cost_usd"] == pytest.approx(0.0000672)
+    else:
+        assert usage["estimated_cost_usd"] == pytest.approx(0.0000672)
+        assert "standard_cost_usd" not in usage
 
 
 def test_decision_uses_pinned_routes_after_restore(api, monkeypatch, reopen):

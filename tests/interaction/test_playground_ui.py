@@ -91,8 +91,8 @@ def test_usage_stays_with_each_answer(playground):
     page, view, _ = playground
     page.locator("#mode").select_option("openai")
     rows = page.locator(".answer .answer-usage")
-    for index, (model, tokens, ms) in enumerate(
-        [("gpt-6-luna", 120, 850), ("gpt-6.1-terra", 1708, 3650)], start=1
+    for index, (model, tokens, ms, cost) in enumerate(
+        [("gpt-6-luna", 120, 850, 0.000051), ("gpt-6.1-terra", 1708, 3650, 0.002098)], start=1
     ):
         view["run_id"] = f"r{index}"
         start(page, f"질문 {index}")
@@ -104,7 +104,8 @@ def test_usage_stays_with_each_answer(playground):
             "retries": 0,
             "input_tokens": tokens,
             "output_tokens": 78,
-            "models": [{"model_id": model, "requests": 1}],
+            "estimated_cost_usd": cost,
+            "models": [{"model_id": model, "requests": 1, "estimated_cost_usd": cost}],
         }
         emit(
             page,
@@ -117,11 +118,42 @@ def test_usage_stays_with_each_answer(playground):
             },
         )
     expect(rows).to_have_count(2)
-    expect(rows.first.locator("span")).to_have_text(["gpt-6-luna", "198 토큰", "850 ms"])
-    expect(rows.last.locator("span")).to_have_text(["gpt-6.1-terra", "1,786 토큰", "3.65 s"])
+    expect(rows.first.locator("span")).to_have_text(
+        ["gpt-6-luna", "198 토큰", "850 ms", "예상 비용 $0.000051"]
+    )
+    expect(rows.last.locator("span")).to_have_text(
+        ["gpt-6.1-terra", "1,786 토큰", "3.65 s", "예상 비용 $0.002098"]
+    )
+    expect(page.locator("#estimatedCost")).to_have_text("$0.002098")
     expect(page.locator("#modelBreakdown strong")).to_have_text("gpt-6.1-terra")
     page.locator("#reset").click()
     expect(rows).to_have_count(0)
+
+
+def test_cached_answer_shows_standard_price_for_the_whole_run(playground):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    page.locator("#mode").select_option("openai")
+    start(page, "두 일정을 비교해 줘")
+    usage = {
+        "total_requests": 2,
+        "agent_calls": 2,
+        "browser_calls": 0,
+        "retries": 0,
+        "input_tokens": 24,
+        "output_tokens": 8,
+        "estimated_cost_usd": None,
+        "standard_cost_usd": 0.0000352,
+        "models": [
+            {"model_id": "gpt-6-luna", "requests": 1, "estimated_cost_usd": 0.0000032},
+            {"model_id": "gpt-6.1-terra", "requests": 1, "estimated_cost_usd": None},
+        ],
+    }
+    emit(page, "result", {"status": "completed", "message": "답변", "summary": {"bedrock": usage}})
+    expect(page.locator(".answer-cost")).to_have_text("예상 비용 $0.0000352 (할인 전)")
+    expect(page.locator("#estimatedCost")).to_have_text("$0.0000352 (할인 전)")
+    assert page.locator(".answer-usage").evaluate("el => el.scrollWidth <= el.clientWidth")
 
 
 def test_multiple_models_and_missing_usage(playground):
@@ -154,18 +186,19 @@ def test_multiple_models_and_missing_usage(playground):
     row = page.locator(".answer-usage")
     expect(row.locator(".answer-model")).to_have_text(models)
     expect(row).to_contain_text("토큰 미확인")
+    expect(row.locator(".answer-cost")).to_have_text("예상 비용 미확인")
     assert row.evaluate("el => el.scrollWidth <= el.clientWidth")
 
 
 @pytest.mark.parametrize(
-    ("mode", "calls", "label", "tokens"),
+    ("mode", "calls", "label", "tokens", "cost"),
     [
-        ("mock", 1, "Mock", "0 토큰"),
-        ("openai", 0, "모델 호출 없음", "0 토큰"),
-        ("openai", 1, "모델 미확인", "토큰 미확인"),
+        ("mock", 1, "Mock", "0 토큰", "$0.00"),
+        ("openai", 0, "모델 호출 없음", "0 토큰", "$0.00"),
+        ("openai", 1, "모델 미확인", "토큰 미확인", "미확인"),
     ],
 )
-def test_answer_without_model_breakdown(playground, mode, calls, label, tokens):
+def test_answer_without_model_breakdown(playground, mode, calls, label, tokens, cost):
     from playwright.sync_api import expect
 
     page, _, _ = playground
@@ -180,7 +213,9 @@ def test_answer_without_model_breakdown(playground, mode, calls, label, tokens):
             "summary": {"model_calls": calls, "duration_ms": 0},
         },
     )
-    expect(page.locator(".answer-usage span")).to_have_text([label, tokens, "0 ms"])
+    expect(page.locator(".answer-usage span")).to_have_text(
+        [label, tokens, "0 ms", f"예상 비용 {cost}"]
+    )
 
 
 @pytest.mark.parametrize("choice", [True, False])
