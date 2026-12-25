@@ -1,11 +1,13 @@
 """잊어 달라고 한 기억의 글은 지운 뒤 안내, 답변 요청, 실행 기록에 남지 않는다.
 
-실제 모델을 호출하지 않고 메모리 저장소만 쓴다. 지울 것을 고르는 요청에는 지우기 전의 글이 들어간다.
+실제 모델을 호출하지 않는다. 지울 것을 고르는 요청에는 지우기 전의 글이 들어간다.
+HEARTS_TEST_DATABASE_URL이 있으면 재시작 시나리오를 PostgreSQL에서도 실행한다.
 """
 
 import asyncio
 import json
 import logging
+from contextlib import asynccontextmanager
 from typing import Annotated
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -15,6 +17,7 @@ from langchain_core.messages import AIMessage
 from langchain_core.tools import InjectedToolArg, tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.memory import InMemoryStore
+from langgraph.store.postgres.aio import AsyncPostgresStore
 
 from app.contracts import Action, ApprovalStatus, Context, Memory, TaskStatus, ToolResult
 from app.contracts.interfaces import ToolSpec
@@ -30,7 +33,7 @@ from app.memory.conversation import (
 )
 from app.memory.store import MemoryStore
 from app.runtime import checkpoint, runs
-from tests.memory.test_conversation import Script, said, scope, task_for
+from tests.memory.test_conversation import DATABASE, Script, said, scope, task_for
 
 GOAL = "첫 번째 취향은 잊어 줘"
 X = Memory(text="표지-X 고수를 좋아해", source="chat:source-x", about_user=True)
@@ -74,8 +77,8 @@ def model(**fields):
     return Model(**{"seen": [], "full": [], "replies": []} | fields)
 
 
-class Store(InMemoryStore):
-    """몇 번째 삭제와 어떤 저장을 실패시킬지 정한다."""
+class Faults:
+    """몇 번째 삭제와 어떤 저장을 실패시키거나 멈출지 정한다."""
 
     fail_delete: int | None = None
     applied = False  # 실패한 삭제가 실제로는 반영됐는지
@@ -115,6 +118,14 @@ class Store(InMemoryStore):
         await super().aput(namespace, key, value, *args, **kwargs)
         if namespace[0] == "memories" and self.hang_put and self.hang_put in value["text"]:
             await self.hang()
+
+
+class Store(Faults, InMemoryStore):
+    pass
+
+
+class PostgresStore(Faults, AsyncPostgresStore):
+    pass
 
 
 async def seed(store, owner, *memories):
@@ -273,10 +284,26 @@ def world(monkeypatch):
     return World(monkeypatch)
 
 
+@pytest.fixture(
+    params=[
+        "memory",
+        pytest.param("postgres", marks=pytest.mark.skipif(not DATABASE, reason="DB 주소 없음")),
+    ]
+)
+def server(request, world, monkeypatch):
+    """world.open()을 다시 부르면 서버를 새로 시작한 것처럼 저장소를 다시 연다."""
+    if request.param == "postgres":
+        monkeypatch.setenv("RUNTIME_DATABASE_URL", DATABASE)
+        monkeypatch.setattr(checkpoint, "AsyncPostgresStore", PostgresStore)
+        world.connect = checkpoint.open_storage
+    return world
+
+
 class World:
     def __init__(self, monkeypatch):
         self.patch = monkeypatch
         self.storage = checkpoint.Storage(InMemorySaver(), Store())
+        self.connect = None
         self.owner = scope()
         self.paid = []
         self.block_payment = False
@@ -294,6 +321,18 @@ class World:
         monkeypatch.setattr(
             runs.Run, "_tools", lambda run: ([ToolSpec(tool=pay, needs_approval=True)], [])
         )
+
+    @asynccontextmanager
+    async def open(self):
+        if self.connect is None:
+            vars(self.storage.store).update(hang_delete=None, hang_put="")
+            yield
+            return
+        async with self.connect() as self.storage:
+            yield
+
+    async def memories(self):
+        return list((await MemoryStore(self.storage.store, self.owner).load()).values())
 
     def use(self, script):
         self.patch.setattr(runs, "build_model", lambda mode: script)
@@ -318,8 +357,8 @@ class World:
         return (await runs.restore_runs(self.storage, None))[run.id]
 
     async def record(self, run):
-        item = await self.storage.store.asearch(runs.RUNS)
-        return next((json.dumps(i.value, ensure_ascii=False) for i in item), "")
+        item = await self.storage.store.aget(runs.RUNS, str(run.id))
+        return json.dumps(item.value, ensure_ascii=False) if item else ""
 
 
 async def finish(run):
@@ -386,18 +425,20 @@ def test_unconfirmed_deletion_fails_the_run_before_the_answer(world, caplog):
     asyncio.run(scenario())
 
 
-def test_restart_after_deletion_does_not_delete_another(world):
+def test_restart_after_deletion_does_not_delete_another(server):
     """남은 Y가 이제 첫 번째다. 다시 처리하면 Y까지 지운다."""
 
     async def scenario():
-        found = await seed(world.storage.store, world.owner, X, Y)
-        script = world.use(model(forget=[1], asked=True, gates={"": asyncio.Event()}))
-        run = world.start()
-        await poll(lambda: script.count("") == 1)
-        await run.suspend()
-        again = world.use(model(forget=[1], asked=True))
-        assert (await finish(await world.reopen(run))).status == TaskStatus.COMPLETED
-        assert again.count("Extraction") == 0 and list((await found.load()).values()) == [Y]
+        async with server.open():
+            await seed(server.storage.store, server.owner, X, Y)
+            script = server.use(model(forget=[1], asked=True, gates={"": asyncio.Event()}))
+            run = server.start()
+            await poll(lambda: script.count("") == 1)
+            await run.suspend()
+        again = server.use(model(forget=[1], asked=True))
+        async with server.open():
+            assert (await finish(await server.reopen(run))).status == TaskStatus.COMPLETED
+            assert again.count("Extraction") == 0 and await server.memories() == [Y]
         (answer,) = [text for step, text in again.full if step == ""]
         assert "1건을 삭제했습니다" in answer and Y.text in answer and clean(answer)
 
@@ -428,24 +469,25 @@ Z = Memory(text="표지-Z 조용한 곳이 좋아", source="chat:source-z", abou
     ],
 )
 def test_restart_halfway_finishes_only_the_first_choice(
-    world, how, hang, forget, remember, left, counts
+    server, how, hang, forget, remember, left, counts
 ):
     async def scenario():
-        store = world.storage.store
-        found = await seed(store, world.owner, X, Y, Z)
-        vars(store).update(hang)
-        world.use(model(forget=forget, remember=[said(r) for r in remember], asked=True))
-        run = world.start()
-        await poll(lambda: store.hung)
-        await stop(run, how)
-        assert json.loads(await world.record(run))["memory_note"] is None
+        async with server.open():
+            store = server.storage.store
+            await seed(store, server.owner, X, Y, Z)
+            vars(store).update(hang)
+            server.use(model(forget=forget, remember=[said(r) for r in remember], asked=True))
+            run = server.start()
+            await poll(lambda: store.hung)
+            await stop(run, how)
+            assert json.loads(await server.record(run))["memory_note"] is None
 
-        store.hang_delete, store.hang_put = None, ""
         # 다시 고르면 다른 기억을 지우고 다른 말을 저장한다.
-        again = world.use(model(forget=[1], remember=[said("번째")], asked=True))
-        assert (await finish(await world.reopen(run))).status == TaskStatus.COMPLETED
+        again = server.use(model(forget=[1], remember=[said("번째")], asked=True))
+        async with server.open():
+            assert (await finish(await server.reopen(run))).status == TaskStatus.COMPLETED
+            texts = [m.text.split(" (")[0] for m in await server.memories()]
         assert again.count("Extraction") == 0
-        texts = [m.text.split(" (")[0] for m in (await found.load()).values()]
         assert texts == [m if isinstance(m, str) else m.text for m in left]
         (answer,) = [text for step, text in again.full if step == ""]
         assert counts in answer and clean(answer)
@@ -477,22 +519,23 @@ def test_plan_is_dropped_once_the_result_is_saved(world):
     asyncio.run(scenario())
 
 
-def test_cancel_stops_the_changes_and_leaves_no_record(world):
+def test_cancel_stops_the_changes_and_leaves_no_record(server):
     """고르기가 끝난 뒤 저장을 기다리다 취소해도 뒤늦게 지우거나 기록을 되살리지 않는다."""
 
     async def scenario():
-        found = await seed(world.storage.store, world.owner, X, Y)
-        gate = asyncio.Event()
-        script = world.use(model(forget=[1], asked=True, gates={"Extraction": gate}))
-        run = world.start()
-        await poll(lambda: len(script.seen) == 1)  # Selection의 응답이 나갔다.
-        await asyncio.sleep(0.02)
-        await run.cancel()
-        gate.set()
-        await asyncio.sleep(0.05)
-        assert run.result.status == TaskStatus.CANCELLED
-        assert await world.record(run) == ""
-        assert list((await found.load()).values()) == [X, Y]
+        async with server.open():
+            await seed(server.storage.store, server.owner, X, Y)
+            gate = asyncio.Event()
+            script = server.use(model(forget=[1], asked=True, gates={"Extraction": gate}))
+            run = server.start()
+            await poll(lambda: len(script.seen) == 1)  # Selection의 응답이 나갔다.
+            await asyncio.sleep(0.02)
+            await run.cancel()
+            gate.set()
+            await asyncio.sleep(0.05)
+            assert run.result.status == TaskStatus.CANCELLED
+            assert await server.record(run) == ""
+            assert await server.memories() == [X, Y]
 
     asyncio.run(scenario())
 
@@ -531,85 +574,96 @@ def test_old_note_without_a_saved_conversation_continues_and_restarts_again(worl
 
 @OLD_NOTES
 @pytest.mark.parametrize("crash", [False, True])
-def test_old_conversation_stops_before_any_model_or_lookup(world, note, crash):
+def test_old_conversation_stops_before_any_model_or_lookup(server, note, crash):
     async def scenario():
         old = model(gates={"": asyncio.Event()})
 
         async def answering(run):
             await poll(lambda: old.count("") == 1)
 
-        run = await world.start_old(note, old, answering)
+        async with server.open():
+            run = await server.start_old(note, old, answering)
         assert note in old.full[0][1]
-        world.lookup.reset_mock()
-        script = world.use(model())
+        server.lookup.reset_mock()
+        script = server.use(model())
         if crash:  # 안내만 바꿔 저장하고 다시 죽어도 저장된 대화를 믿지 않는다.
-            with world.patch.context() as patch:
-                patch.setattr(runs.Run, "_unsafe_checkpoint", AsyncMock(side_effect=asyncio.Future))
-                patch.setattr(runs.Run, "_finish", AsyncMock())
-                again = await world.reopen(run)
-                await asyncio.sleep(0.02)
-                await again.suspend()
-            assert UNKNOWN_NOTE in await world.record(run)
-        restored = await world.reopen(run)
-        result = await finish(restored)
+            check = AsyncMock(side_effect=asyncio.Future)
+            async with server.open():
+                with server.patch.context() as patch:
+                    patch.setattr(runs.Run, "_unsafe_checkpoint", check)
+                    patch.setattr(runs.Run, "_finish", AsyncMock())
+                    again = await server.reopen(run)
+                    await poll(lambda: check.await_count)
+                    await again.suspend()
+                assert UNKNOWN_NOTE in await server.record(run)
+        async with server.open():
+            restored = await server.reopen(run)
+            result = await finish(restored)
+            assert await server.record(run) == ""
         assert result.status == TaskStatus.FAILED and "이어 가지 않았어요" in result.message
         assert "이미 실행됐을 수" not in result.message
-        assert script.full == [] and world.lookup.await_count == 0
-        assert clean("".join(restored.events)) and await world.record(run) == ""
+        assert script.full == [] and server.lookup.await_count == 0
+        assert clean("".join(restored.events))
 
     asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("memory", ["1", "0"])
 @pytest.mark.parametrize("status", [ApprovalStatus.APPROVED, ApprovalStatus.REJECTED])
-def test_old_conversation_waiting_for_approval_stops_too(world, status, memory):
+def test_old_conversation_waiting_for_approval_stops_too(server, status, memory):
     async def scenario():
         async def waiting(run):
             await poll(lambda: run.waiting and run.worker.done())
 
-        run = await world.start_old(OLD_DONE, model(replies=[pay_call()]), waiting)
-        world.patch.setenv("HEARTS_MEMORY", memory)
-        script = world.use(model())
-        restored = await world.reopen(run)
-        assert restored.waiting and restored.decide(status)
-        result = await finish(restored)
+        async with server.open():
+            run = await server.start_old(OLD_DONE, model(replies=[pay_call()]), waiting)
+        server.patch.setenv("HEARTS_MEMORY", memory)
+        script = server.use(model())
+        async with server.open():
+            restored = await server.reopen(run)
+            assert restored.waiting and restored.decide(status)
+            result = await finish(restored)
         assert result.status == TaskStatus.FAILED and "이어 가지 않았어요" in result.message
         assert "이미 실행됐을 수" not in result.message
-        assert world.paid == [] and script.full == []
+        assert server.paid == [] and script.full == []
 
     asyncio.run(scenario())
 
 
-def test_old_conversation_stopped_during_a_tool_says_it_may_have_run(world):
+def test_old_conversation_stopped_during_a_tool_says_it_may_have_run(server):
     async def scenario():
-        world.block_payment = True
+        server.block_payment = True
 
         async def paying(run):
             await poll(lambda: run.waiting)
             run.decide(ApprovalStatus.APPROVED)
-            await poll(lambda: world.paid)
+            await poll(lambda: server.paid)
 
-        run = await world.start_old(OLD_DONE, model(replies=[pay_call()]), paying)
-        script = world.use(model())
-        result = await finish(await world.reopen(run))
+        async with server.open():
+            run = await server.start_old(OLD_DONE, model(replies=[pay_call()]), paying)
+        script = server.use(model())
+        async with server.open():
+            result = await finish(await server.reopen(run))
         assert result.status == TaskStatus.FAILED and "이미 실행됐을 수" in result.message
-        assert world.paid == ["점심"] and script.full == []
+        assert server.paid == ["점심"] and script.full == []
 
     asyncio.run(scenario())
 
 
-def test_current_conversation_waiting_for_approval_still_resumes(world):
+def test_current_conversation_waiting_for_approval_still_resumes(server):
     async def scenario():
-        await seed(world.storage.store, world.owner, X, Y)
-        world.use(model(forget=[1], asked=True, replies=[pay_call()]))
-        run = world.start()
-        await poll(lambda: run.waiting and run.worker.done())
-        await run.suspend()
-        script = world.use(model())
-        restored = await world.reopen(run)
-        restored.decide(ApprovalStatus.APPROVED)
-        assert (await finish(restored)).status == TaskStatus.COMPLETED
-        assert world.paid == ["점심"] and script.count("Extraction") == 0
+        async with server.open():
+            await seed(server.storage.store, server.owner, X, Y)
+            server.use(model(forget=[1], asked=True, replies=[pay_call()]))
+            run = server.start()
+            await poll(lambda: run.waiting and run.worker.done())
+            await run.suspend()
+        script = server.use(model())
+        async with server.open():
+            restored = await server.reopen(run)
+            restored.decide(ApprovalStatus.APPROVED)
+            assert (await finish(restored)).status == TaskStatus.COMPLETED
+        assert server.paid == ["점심"] and script.count("Extraction") == 0
         assert all(clean(text) and Y.text in text for _, text in script.full)
 
     asyncio.run(scenario())
