@@ -89,6 +89,22 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 2. [Nginx 예시](../deploy/playground.nginx.conf.example)대로 세 `runs` 경로에 `decision`을 추가하고 재로드합니다. 추가하지 않으면 승인 요청이 404로 실패합니다.
 3. 위 절차로 역할과 스키마를 만들고 `.env`를 설정한 뒤 배포합니다.
 
+### 기억 시험용 Playground
+
+기억을 켠 로컬 Playground를 시험 전용 PostgreSQL과 함께 실행합니다. Docker가 필요하며 위의 `agent` DB와 `.env` 파일은 바꾸지 않습니다.
+
+```bash
+uv run --locked --env-file .env python -m tools.memory_lab.playground up
+uv run --locked python -m tools.memory_lab.playground down
+uv run --locked python -m tools.memory_lab.playground reset
+```
+
+- `up`은 [시험용 Playground](http://127.0.0.1:8020/)를 켭니다. 포트는 `--port`로 바꿉니다. 모델 설정은 환경 변수를 그대로 쓰고, 전화 발신에 쓰는 `KAT_` 설정은 전달하지 않습니다.
+- `down`은 서버와 DB를 끄고 기억을 남깁니다. `reset`은 켜진 서버를 먼저 끄고 시험 DB를 지웁니다. 다시 `up`을 실행하면 빈 상태로 시작합니다.
+- `RUNTIME_DATABASE_URL`에 다른 DB의 주소가 있으면 `up`과 `reset`을 거부합니다. `.env`에 값이 있으면 명령 앞에 `RUNTIME_DATABASE_URL=`를 붙여 비웁니다.
+- 가상 정보만 입력합니다. OpenAI나 Bedrock 모드에서는 입력과 저장된 기억이 모델 제공자에게 전송되고 요금이 듭니다. Mock은 기억을 저장하지 않습니다.
+- DB 기록과 서버 로그는 작업 폴더의 `data/memory-playground/`에 남습니다. 작업 폴더를 지우기 전에 `reset`을 실행합니다.
+
 ## 실제 Gmail 수집 확인 (로컬)
 
 개발자 컴퓨터에서 테스트 전용 Gmail 계정으로 새 메일이 Event가 되는지 확인합니다. 서버에는 아직 토큰을 저장하지 않습니다.
