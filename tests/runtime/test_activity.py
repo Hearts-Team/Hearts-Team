@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
@@ -36,7 +37,19 @@ async def add(history, owner):
 
 
 def test_scope_constraints_expiry_and_deletion_across_reopen(reopen, monkeypatch):
-    monkeypatch.setenv("HEARTS_ACTIVITY_RETENTION_MINUTES", "60")
+    minutes = 30 * 24 * 60
+    monkeypatch.setenv("HEARTS_ACTIVITY_RETENTION_MINUTES", str(minutes))
+
+    async def expiry(store, key):
+        async with store.conn.connection() as conn:
+            cursor = await conn.execute(
+                "SELECT created_at, expires_at, ttl_minutes FROM runtime.store WHERE key = %s",
+                (str(key),),
+            )
+            row = await cursor.fetchone()
+            assert row["ttl_minutes"] == minutes
+            assert row["expires_at"] - row["created_at"] == timedelta(days=30)
+            return row["expires_at"]
 
     async def scenario():
         owner = scope()
@@ -48,7 +61,8 @@ def test_scope_constraints_expiry_and_deletion_across_reopen(reopen, monkeypatch
             assert entry.actions[0].kind == "도구"
             assert entry.actions[0].outcome == "unknown"
             if history.store is not None:
-                assert history.minutes == 60
+                assert history.minutes == minutes
+                expires = await expiry(history.store, entry.activity_id)
                 namespace = (
                     "activities",
                     str(owner.user_id),
@@ -65,6 +79,8 @@ def test_scope_constraints_expiry_and_deletion_across_reopen(reopen, monkeypatch
         async with reopen() as storage:
             history = storage.activities
             assert (await page(history, owner)).items == [entry]
+            if history.store is not None:
+                assert await expiry(history.store, entry.activity_id) == expires
             for field in ("user_id", "assistant_id", "account_id"):
                 wrong = owner.model_copy(update={field: uuid4()})
                 assert not (await page(history, wrong)).items

@@ -141,6 +141,31 @@ Resources:
                     StringEquals:
                       aws:RequestedRegion: !Ref AWS::Region
           - !Ref AWS::NoValue
+  RuntimeLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: /hearts/dev/runtime
+      RetentionInDays: 30
+  RuntimeLogStream:
+    Type: AWS::Logs::LogStream
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Ref RuntimeLogGroup
+      LogStreamName: api
+  RuntimeLogWriter:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      RoleName: !Ref HostRole
+      PolicyName: WriteRuntimeDiagnostics
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: logs:PutLogEvents
+            Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${RuntimeLogGroup}:log-stream:${RuntimeLogStream}
   HostProfile:
     Type: AWS::IAM::InstanceProfile
     Properties:
