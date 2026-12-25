@@ -255,7 +255,13 @@ async def answer_run(body: ClarificationAnswer, run: CurrentRun) -> RunView:
     return run.view()
 
 
-@router.post("/{run_id}/cancel", summary="실행 취소", responses=NOT_FOUND)
+@router.post(
+    "/{run_id}/cancel",
+    summary="실행 취소",
+    responses={**NOT_FOUND, 503: {"description": "실행 종료 저장 미확정"}},
+)
 async def cancel_run(run: CurrentRun) -> RunView:
     await run.cancel()
+    if run.result is None:
+        raise HTTPException(503, "취소가 확인되지 않았습니다. 같은 실행에서 다시 시도하세요.")
     return run.view()

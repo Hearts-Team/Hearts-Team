@@ -11,11 +11,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 import uvicorn
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.store.postgres.aio import AsyncPostgresStore
 
 from app.runtime import runs
 from tools.memory_lab import db
@@ -53,7 +55,28 @@ def serve(pipe, calls, cut):
     model = script([call(amount=3)], "done") if cut else script("done")
     patch = pytest.MonkeyPatch()
     use(patch, model, spec)
-    if cut in {"before", "after"}:
+    if cut in {"cancel", "cleanup"}:
+        patch.setattr(AsyncPostgresSaver, "adelete_thread", AsyncMock(side_effect=TimeoutError))
+    if cut == "before_marker":
+        put = AsyncPostgresStore.aput
+
+        async def pause_before_marker(store, namespace, key, value, *args, **kwargs):
+            if namespace == runs.RUNS and "terminal" in value:
+                pipe.send("stopped")
+                await asyncio.Future()
+            await put(store, namespace, key, value, *args, **kwargs)
+
+        patch.setattr(AsyncPostgresStore, "aput", pause_before_marker)
+    if cut == "after_graph_delete":
+        delete = AsyncPostgresSaver.adelete_thread
+
+        async def pause_after_delete(saver, key):
+            await delete(saver, key)
+            pipe.send("stopped")
+            await asyncio.Future()
+
+        patch.setattr(AsyncPostgresSaver, "adelete_thread", pause_after_delete)
+    if cut in {"before", "after", "cancel", "before_marker", "after_graph_delete"}:
         # _execute는 저장 직후 체크포인트를 검사하고 나서 도구를 실행한다.
         method = "_save" if cut == "before" else "_unsafe_checkpoint"
         original = getattr(runs.Run, method)
@@ -155,13 +178,28 @@ def test_decision_survives_crash(postgres, tmp_path, approve, cut):
     expected = "approved" if approve else "rejected"
     assert saved["approval"]["status"] == ("pending" if cut == "before" else expected)
     with server(calls) as (client, _, _):
+        current = pending
         if cut == "before":
             assert wait_for(client, path, "waiting_approval") == pending
             assert calls.read_text() == ""
             assert client.post(path + "/decision", json=decision).status_code == 200
+        elif approve:
+            current = wait_for(client, path, "waiting_approval")
+            assert current["approval_id"] != pending["approval_id"]
+            assert current["status"] == "pending"
+            assert current["action"] == saved["approval"]["action"]
+            assert current["recovery_reason"] == (
+                "unknown_outcome" if cut == "in_tool" else "unconfirmed_decision"
+            )
+            assert client.post(path + "/decision", json=decision).status_code == 409
+            assert len(calls.read_text().splitlines()) == (1 if cut == "in_tool" else 0)
+            # 전송 여부가 불확실하면 거절한다. 이전 시도의 결과는 미확인으로 남는다.
+            again = {"approval_id": current["approval_id"], "approve": cut == "after"}
+            assert client.post(path + "/decision", json=again).status_code == 200
+            assert client.post(path + "/decision", json=again).status_code == 409
         final = wait_for(client, path, "completed")
-        assert final["status"] == expected
-        assert final["approval_id"] == pending["approval_id"]
+        assert final["status"] == ("rejected" if cut == "in_tool" else expected)
+        assert final["approval_id"] == current["approval_id"]
         assert final["action"]["operation_id"] == pending["action"]["operation_id"]
         assert client.post(path + "/decision", json=decision).status_code == 409
         if approve:
@@ -177,4 +215,56 @@ def test_decision_survives_crash(postgres, tmp_path, approve, cut):
             f"결정이 저장되기 전에 HTTP {response.status_code} 응답을 받았습니다."
         )
     else:
-        assert response.json()["approval"] == saved["approval"] == final
+        assert response.json()["approval"] == saved["approval"]
+        assert saved["approval"]["action"] == final["action"]
+
+
+@pytest.mark.parametrize("cut", ["before_marker", "cancel", "after_graph_delete"])
+def test_cancel_survives_crash(postgres, tmp_path, cut):
+    """종료 저장 전, 정리 실패 후, 그래프만 삭제한 뒤에 각각 프로세스를 죽인다."""
+    calls = tmp_path / "calls.jsonl"
+    calls.touch()
+    with server(calls, cut) as (client, process, receiver):
+        start = client.post("/runs", json={"message": "보내 줘", "mode": "mock"})
+        run_id = start.raise_for_status().json()["run_id"]
+        path = f"/runs/{run_id}"
+        pending = wait_for(client, path, "waiting_approval")
+        decision = {"approval_id": pending["approval_id"], "approve": True}
+        assert client.post(path + "/decision", json=decision).status_code == 200
+        assert receiver.poll(10) and receiver.recv() == cut
+        with ThreadPoolExecutor(1) as pool:
+            request = pool.submit(client.post, path + "/cancel")
+            if cut == "cancel":
+                assert request.result(timeout=10).raise_for_status().json()["status"] == "cancelled"
+            else:
+                assert receiver.poll(10) and receiver.recv() == "stopped"
+                assert not request.done()
+            process.kill()
+            process.join(5)
+            assert process.exitcode == -signal.SIGKILL
+
+    record = "SELECT value FROM runtime.store WHERE prefix = 'runs' AND key = %s"
+    graph = "SELECT 1 FROM runtime.checkpoints WHERE thread_id = %s"
+    (saved,) = postgres.execute(record, (run_id,)).fetchone()
+    if cut == "before_marker":
+        assert saved["approval"]["status"] == "approved"
+        with server(calls) as (client, _, _):
+            retry = wait_for(client, path, "waiting_approval")
+            assert retry["recovery_reason"] == "unconfirmed_decision"
+            assert client.post(path + "/decision", json=decision).status_code == 409
+            assert client.post(path + "/cancel").json()["status"] == "cancelled"
+    else:
+        assert saved == {"terminal": "cancelled"}
+        assert bool(postgres.execute(graph, (run_id,)).fetchone()) == (cut == "cancel")
+    if cut == "cancel":
+        # 정리에 두 번 더 실패해도 세 번째 기동까지 복원하거나 다시 보내지 않는다.
+        for _ in range(2):
+            with server(calls, "cleanup") as (client, _, _):
+                assert client.get(path).status_code == 404
+                assert postgres.execute(record, (run_id,)).fetchone() == (saved,)
+    with server(calls) as (client, _, _):
+        assert client.get(path).status_code == 404
+        assert client.post(path + "/decision", json=decision).status_code == 404
+        assert not postgres.execute(record, (run_id,)).fetchone()
+        assert not postgres.execute(graph, (run_id,)).fetchone()
+    assert calls.read_text() == ""

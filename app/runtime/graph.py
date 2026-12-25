@@ -44,7 +44,7 @@ from app.contracts import (
     ToolOutcome,
     ToolResult,
 )
-from app.contracts.interfaces import PreparedChange, ToolSpec
+from app.contracts.interfaces import ActionConflict, PreparedChange, ToolSpec
 from app.core import gateway
 from app.core.bedrock_limiter import WaitBudget
 from app.core.config import (
@@ -238,7 +238,12 @@ class AgentRuntime:
             {"ask": "approve", "skip": "reason"},
         )
         builder.add_edge("approve", "execute")
-        builder.add_edge("execute", "reason")
+        # 결과 확인이 끝날 때까지 같은 호출을 유지하고 모델에는 돌려주지 않는다.
+        builder.add_conditional_edges(
+            "execute",
+            lambda state: "approve" if state.get("approval") else "reason",
+            {"approve": "approve", "reason": "reason"},
+        )
         return builder.compile(checkpointer=self.checkpointer)
 
     async def _invoke(
@@ -271,12 +276,21 @@ class AgentRuntime:
             # 이전 승인안에 대한 결정을 지금 기다리는 승인안에 적용하지 않는다.
             if (
                 decision is not None
+                and decision.status
+                in {ApprovalStatus.APPROVED, ApprovalStatus.REJECTED, ApprovalStatus.EXPIRED}
                 and "approve" in saved.next
                 and saved.values["approval"]["approval_id"] == str(decision.approval_id)
             ):
                 # 수정 기능이 없는 도구는 체크포인트에 저장한 승인 원본을 그대로 쓴다.
                 original = saved.values["approval"]["action"]
                 spec = self.specs[original["tool_name"]]
+                if (
+                    trace.restoring_decision
+                    and decision.status == ApprovalStatus.APPROVED
+                    and not spec.revise
+                    and decision.action.arguments != original["arguments"]
+                ):
+                    raise ActionConflict("저장된 수정안을 현재 도구로 확인할 수 없습니다.")
                 trace.log.event(
                     "approval",
                     decision.status.value,
@@ -287,7 +301,7 @@ class AgentRuntime:
                     resume={
                         "status": decision.status.value,
                         "arguments": decision.action.arguments
-                        if spec.revise
+                        if spec.revise and not saved.values["approval"].get("recovery_reason")
                         else original["arguments"],
                     }
                 )
@@ -320,6 +334,7 @@ class AgentRuntime:
         answer_stream: AnswerStream | None = None,
         context: Context | None = None,
         trace: RunTrace | None = None,
+        finish_trace: bool = True,
         decision: Approval | None = None,
         clarification_answer: ClarificationAnswer | None = None,
     ) -> TaskResult:
@@ -419,16 +434,19 @@ class AgentRuntime:
             )
         except CancelledError:
             await trace.close_step(AgentEventType.TOOL_CANCELLED)
-            trace.finish(cancelled=True)
+            if finish_trace:
+                trace.finish(cancelled=True)
             raise
         except Exception:
             await trace.close_step(AgentEventType.TOOL_FAILED)
-            trace.finish(failure="업무 실행 중 내부 오류가 발생했습니다.")
+            if finish_trace:
+                trace.finish(failure="업무 실행 중 내부 오류가 발생했습니다.")
             raise
         finally:
             active_usage.reset(token)
 
-        trace.finish(failure=failure)
+        if finish_trace:
+            trace.finish(failure=failure)
         return result
 
     @staticmethod
@@ -668,7 +686,7 @@ class AgentRuntime:
         return {"approval": {**draft, "status": status.value, "action": action}}
 
     async def _execute(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
-        """승인한 값으로 한 번만 실행하고, 거절과 만료도 같은 형식으로 모델에 돌려준다."""
+        """실행 여부가 불분명하면 먼저 조회하고, 다음 시도에는 새 승인을 요구한다."""
         approval = Approval.model_validate(state["approval"])
         action = approval.action
         # 보류한 호출에는 이미 응답했다. 재개 시 도구 목록이 달라져도 원래 호출 ID를 쓴다.
@@ -677,19 +695,35 @@ class AgentRuntime:
             raise ValueError("승인안과 응답을 기다리는 도구 호출이 일치하지 않습니다.")
         call_id = pending[0]["id"]
         trace = runtime.context
+        if action.scope != trace.task.scope or action.task_id != trace.task.task_id:
+            raise ActionConflict("승인한 작업의 범위가 다릅니다.")
+        recovering, trace.recovering = trace.recovering, False
+        restored, trace.restoring_decision = trace.restoring_decision, False
         if approval.status == ApprovalStatus.APPROVED:
-            recovering, trace.recovering = trace.recovering, False
+            if restored and not recovering:
+                # 승인 저장 뒤 취소 저장에 실패했을 수 있다. 아직 execute에 진입하지 않았다.
+                return self._reconfirm(approval, approval.recovery_reason or "unconfirmed_decision")
             spec = self.specs[action.tool_name]
-            if recovering:
-                trace.log.event("approval", "recovering", call_id=approval.approval_id)
-            try:
-                with trace.log.parent(approval.approval_id):
-                    result = await trace.invoke_tool(
-                        action.tool_name, self._run_approved(spec, action, recovering)
-                    )
-            except Exception:
-                # 실행 오류는 추적에 남기되 외부 반영 여부는 모른다. 자동 재실행하지 않는다.
-                result = self._unknown_result(action)
+            if not spec.needs_approval:
+                raise ActionConflict("승인한 도구의 실행 조건이 변경되었습니다.")
+            retry = approval.recovery_reason == "unknown_outcome"
+            with trace.log.parent(approval.approval_id):
+                if recovering or (retry and spec.recover):
+                    # 복구 중이거나 사용자가 다시 승인하는 동안 결과가 도착했을 수 있다.
+                    trace.log.event("approval", "recovering", call_id=approval.approval_id)
+                    result = await self._attempt(trace, spec, action, check=True)
+                else:
+                    result = None
+                # 실행 노드를 복원할 때는 결과만 조회한다. 중단된 재시도도 한 번으로 센다.
+                if not recovering and (result is None or self._uncertain(result)):
+                    result = await self._attempt(trace, spec, action, check=False)
+                    if self._uncertain(result) and spec.recover:
+                        result = await self._attempt(trace, spec, action, check=True)
+                if self._uncertain(result) and not retry:
+                    return self._reconfirm(approval, "unknown_outcome")
+        elif approval.recovery_reason == "unknown_outcome":
+            # 거절이나 만료는 추가 시도만 막는다. 최초 요청의 결과는 여전히 모른다.
+            result = self._unknown_result(action)
         else:
             reason = (
                 "승인 시간이 지났습니다."
@@ -703,11 +737,44 @@ class AgentRuntime:
                 error=reason + " 실행하지 않았습니다.",
             )
         message = ToolMessage(
-            result.model_dump_json(exclude={"operation_id"}),
+            result.model_dump_json(exclude={"operation_id", "execution_confirmed"}),
             tool_call_id=call_id,
             name=action.tool_name,
         )
         return {"messages": [message], "approval": None}
+
+    @staticmethod
+    def _reconfirm(
+        approval: Approval, reason: Literal["unconfirmed_decision", "unknown_outcome"]
+    ) -> dict:
+        draft = Approval(
+            approval_id=uuid4(),
+            action=approval.action,
+            preview=approval.preview,
+            expires_at=datetime.now(UTC) + APPROVAL_TTL,
+            recovery_reason=reason,
+        )
+        return {"approval": draft.model_dump(mode="json")}
+
+    @staticmethod
+    def _uncertain(result: ToolResult) -> bool:
+        return result.outcome == ToolOutcome.UNKNOWN and not result.execution_confirmed
+
+    async def _attempt(
+        self, trace: RunTrace, spec: ToolSpec, action: Action, *, check: bool
+    ) -> ToolResult:
+        if trace.stop_requested.is_set():
+            raise CancelledError
+        try:
+            return await trace.invoke_tool(
+                action.tool_name, self._run_approved(spec, action.model_copy(deep=True), check)
+            )
+        except ActionConflict:
+            # 확인한 대상이 다른 작업이면 새 승인으로도 우회할 수 없다.
+            raise
+        except Exception:
+            # 실행 오류는 추적에 남기되 원본 예외나 잘못된 작업의 결과는 전달하지 않는다.
+            return self._unknown_result(action)
 
     @staticmethod
     async def _run_approved(spec: ToolSpec, action: Action, recovering: bool) -> ToolResult:
@@ -718,6 +785,8 @@ class AgentRuntime:
         else:
             result = await spec.tool.ainvoke({**action.arguments, "action": action})
         if not isinstance(result, ToolResult) or result.operation_id != action.operation_id:
+            if recovering:
+                raise ActionConflict("조회한 작업이 승인한 작업과 다릅니다.")
             raise ValueError("승인한 작업의 결과를 확인할 수 없습니다.")
         return result
 

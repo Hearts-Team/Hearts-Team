@@ -66,6 +66,10 @@ class RunTrace:
         )
         # 재시작 전에 승인된 도구를 실행하던 중이었다면 다시 실행하지 않고 결과만 확인한다.
         self.recovering = False
+        # 복원한 결정을 처음 소비하는 경우에만 새 승인으로 확인한다.
+        self.restoring_decision = False
+        # 취소를 전달받아도 응답을 마저 저장해야 하는 외부 도구가 발송 직전에 검사한다.
+        self.stop_requested = asyncio.Event()
         # 서버 종료로 멈춘 실행은 끝난 것이 아니므로 종료 이벤트를 보내지 않는다.
         self.suspended = False
         self.session: StepSession | None = None

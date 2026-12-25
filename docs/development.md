@@ -82,6 +82,8 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 - 저장하는 값에는 대화, 도구 결과, 전화번호와 통화 요약이 포함됩니다. 실행 상태는 실행이 끝나면 지우고, 통화 기록은 마지막 변경 후 48시간이 지나면 지웁니다. `HEARTS_MEMORY=1`이면 사용자가 말한 기억도 저장하며, 사용자가 잊어 달라고 할 때까지 남습니다.
 - 옛 상태를 복원하면 이미 처리한 승인을 다시 실행할 수 있으므로 [백업](postgres-backup.md)에서 `runtime` 스키마를 제외합니다.
 - 한 DB에는 API 서버를 하나만 연결합니다. 두 서버가 연결되면 같은 실행을 동시에 이어 갈 수 있습니다.
+- 같은 실행의 진행 저장과 종료 저장은 서버 안에서 순서대로 처리합니다. 종료할 때 `runs`의 복원 정보를 `{"terminal":"cancelled"}`처럼 상태만 있는 값으로 교체합니다. 쓰기 오류 시 재조회하고 확인할 수 없으면 서버가 실행 중인 동안 15초마다 종료 저장만 재시도합니다. 그래프를 먼저 삭제하고 마지막에 종료 표시를 지웁니다. 다음 기동 시 남은 종료 표시는 정리만 재시도합니다.
+- 구 버전은 종료 표시와 [재확인 승인안](interfaces.md#외부-작업-재확인)을 읽지 못합니다. 되돌릴 때는 새 복원 처리를 유지하거나 새 버전에서 미종료 실행과 정리 대상을 모두 처리한 뒤 교체하세요. 이전 승인 기록을 그대로 구 버전에서 복원하면 외부 작업이 실행될 수 있습니다.
 - 재시작 시나리오를 실제 DB에서 확인하려면 로컬 테스트용 DB 주소를 `HEARTS_TEST_DATABASE_URL`에 넣고 `uv run --locked pytest -q tests/runtime/test_approval.py tests/memory`를 실행합니다.
 - [Runtime 승인·복구 시험](#runtime-승인복구-시험)은 Docker가 있으면 별도 DB 설정 없이 실행할 수 있습니다.
 
@@ -136,7 +138,8 @@ uv run --locked python -m tools.memory_lab db test -- -m runtime_db tests/runtim
 
 - [승인 시험의 `reopen` 픽스처](../tests/runtime/test_approval.py)는 PostgreSQL을 쓰는 경우에만 `runtime_db` 표시를 붙입니다. 이 픽스처를 사용하는 새 시험도 자동으로 포함됩니다.
 - [동시 실행 시험](../tests/runtime/test_decision_concurrency.py)은 같은 프로세스에서 저장소를 다시 열고 복원·만료 처리 중에 승인과 거절을 두 번씩 보내면서 새 실행도 요청합니다. 각 결정은 한 번만 접수하고 중복과 만료에는 409를 반환합니다. 8자리가 찼을 때 429를 받은 결정은 자리가 나면 같은 승인 ID로 다시 보낼 수 있습니다. 각 실행이 한 번씩만 처리되고 승인한 도구만 호출되는지 확인합니다.
-- [강제 종료 시험](../tests/runtime/test_decision_crash.py)은 결정 저장 직전과 직후, 가상 도구가 요청을 보낸 직후에 로컬 서버를 `SIGKILL`로 종료하고 같은 PostgreSQL로 새 서버를 시작합니다. 저장 전에는 성공 응답 없이 원래 승인안이 복원되고, 저장 후에는 접수한 결정과 수정값으로 재개해야 합니다. 도구가 요청을 보냈지만 결과를 확인할 방법이 없으면 재전송하지 않고 `unknown`으로 표시합니다.
+- [강제 종료 시험](../tests/runtime/test_decision_crash.py)은 결정 저장 전후, 가상 도구 전송 직후, 취소 저장 직전과 기록 정리 도중에 로컬 서버를 `SIGKILL`로 종료합니다. 같은 PostgreSQL로 재기동해 종료한 작업의 호출이 없고, 불확실한 승인 건은 새 결정까지 대기하는지 확인합니다.
+- [취소 경합 시험](../tests/runtime/test_cancel_recovery.py)은 중복 취소와 정상 완료, 늦은 저장, 서버 종료, 쓰기 응답 유실이 겹쳐도 HTTP·SSE·내 활동에 한 결과만 남는지 확인합니다.
 - 대상 시험이 한 건도 없거나 선택된 시험을 건너뛰면 명령이 실패합니다. 일반 `pytest`에서는 테스트 DB 주소가 없으면 PostgreSQL 사례를 건너뜁니다.
 
 ### 기억 시험용 Playground
