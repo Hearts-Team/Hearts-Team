@@ -17,6 +17,8 @@ import pytest
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import InjectedToolArg, tool
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.store.postgres.aio import AsyncPostgresStore
 from pydantic import ValidationError
 
 from app.contracts import (
@@ -39,14 +41,27 @@ DATABASE = os.getenv("HEARTS_TEST_DATABASE_URL", "")
 @pytest.fixture(
     params=[
         "memory",
-        pytest.param("postgres", marks=pytest.mark.skipif(not DATABASE, reason="DB 주소 없음")),
+        pytest.param(
+            "postgres",
+            marks=[pytest.mark.runtime_db, pytest.mark.skipif(not DATABASE, reason="DB 주소 없음")],
+        ),
     ]
 )
 def reopen(request, monkeypatch):
     """호출할 때마다 서버를 새로 시작한 것처럼 저장소를 다시 연다."""
     if request.param == "postgres":
         monkeypatch.setenv("RUNTIME_DATABASE_URL", DATABASE)
-        return checkpoint.open_storage
+
+        @asynccontextmanager
+        async def postgres():
+            async with checkpoint.open_storage() as storage:
+                # 메모리 저장소로 대체되면 DB 복원 시험을 통과시키지 않는다.
+                assert isinstance(storage.saver, AsyncPostgresSaver)
+                assert isinstance(storage.store, AsyncPostgresStore)
+                yield storage
+
+        return postgres
+
     storage = checkpoint.memory_storage()
 
     @asynccontextmanager
