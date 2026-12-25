@@ -21,6 +21,7 @@
 ```python
 from app.core.usage import log_phase
 
+
 async def read_source(read):
     with log_phase("collect"):
         return await read()
@@ -30,6 +31,7 @@ async def read_source(read):
 
 ```python
 from app.core.usage import log_phase
+
 
 async def check_once(read, classify):
     with log_phase("scheduler", background=True) as tracker:
