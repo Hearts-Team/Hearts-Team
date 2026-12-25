@@ -270,7 +270,7 @@ class Run:
         saved = self._saved
         # 요청이 끊겨도 실행을 취소하지 않고, 다음 승인안의 저장과 섞지 않는다.
         await asyncio.wait((saved, self.worker), return_when=asyncio.FIRST_COMPLETED)
-        return saved.done()
+        return saved.done() and not saved.cancelled() and saved.exception() is None
 
     def _release(self, slot: asyncio.Event) -> None:
         # 승인 대기 직후 재개됐다면 이전 worker가 새 자리를 반환하면 안 된다.

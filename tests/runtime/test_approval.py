@@ -346,6 +346,34 @@ def test_decision_not_acknowledged_when_save_stops(monkeypatch, bank, failure):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("signal", ["cancelled", "exception"])
+def test_decision_not_acknowledged_when_save_signal_fails(monkeypatch, bank, signal):
+    use(monkeypatch, script([call(amount=3)]), bank.spec())
+
+    async def scenario():
+        run = start(checkpoint.memory_storage())
+        await run.worker
+
+        async def fail_signal():
+            if signal == "cancelled":
+                run._saved.cancel()
+            else:
+                run._saved.set_exception(OSError())
+            await asyncio.Future()  # worker가 끝나기 전에 저장 신호만으로 판정한다.
+
+        monkeypatch.setattr(run, "_save", fail_signal)
+        body = DecideRun(approval_id=run.approval.approval_id, approve=True)
+        try:
+            with pytest.raises(HTTPException) as exc:
+                await asyncio.wait_for(decide_run(body, run), timeout=5)
+            assert exc.value.status_code == 503
+            assert not bank.sent
+        finally:
+            await run.cancel()
+
+    asyncio.run(scenario())
+
+
 def test_disconnected_request_does_not_cancel_decision(monkeypatch, bank):
     use(monkeypatch, script([call(amount=3)], "완료"), bank.spec())
 
