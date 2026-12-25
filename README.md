@@ -41,6 +41,7 @@ docker compose up --build api
 - [Memory & Consistency 용어](docs/memory-glossary.md)
 - [저장하고 외부로 보내는 개인정보](docs/privacy.md)
 - [Python 개발 환경, 테스트, 브랜치 사용법](docs/development.md)
+- [Runtime 모델 비교 · Terra, Luna, Nova 2 Lite](docs/runtime-benchmark.md)
 
 ## Hearts Agent Playground
 
