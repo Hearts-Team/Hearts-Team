@@ -303,15 +303,23 @@ def test_phone_resumes_into_browser(client, monkeypatch, fake, mixed):
     create = Mock(return_value=driver)
     monkeypatch.setattr(agent, "BrowserDriver", create)
     model, path, approval = start_phone_run(client, monkeypatch, browser=True, mixed=mixed)
+    preview = approval["preview"]
+    assert preview["title"] == "전화 초안" and preview["approve_label"] == "전화 걸기"
+    assert preview["fields"][0]["value"] == "020000000"
+    assert [item["key"] for item in preview["inputs"]] == list(EDITS)
+    assert "요금" in preview["notice"]
     assert not fake.events
     create.assert_not_called()
     other = {"approval_id": str(uuid4())}
     assert decide_run(client, path, other, True).status_code == 409
     assert decide_run(client, path, approval, "true").status_code == 422
+    forged = {"approval_id": approval["approval_id"], "approve": True, "preview": preview}
+    assert client.post(path + "/decision", json=forged).status_code == 422
     decision = decide_run(client, path, approval, True, EDITS)
     assert decision.status_code == 200
     final = decision.json()["approval"]
     assert final["approval_id"] == approval["approval_id"]
+    assert final["preview"] == preview
     assert final["action"] == approval["action"] | {
         "arguments": approval["action"]["arguments"] | EDITS
     }

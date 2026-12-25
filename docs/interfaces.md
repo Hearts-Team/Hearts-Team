@@ -12,7 +12,9 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | [action.py](../app/contracts/action.py) | Action | operation_id, task_id, scope, tool_name, arguments, expected_revision(선택) | runtime → interaction, memory, integration |
 | [context.py](../app/contracts/context.py) | Context, Memory | scope, memories, preferences, recent_messages | memory → interaction, proactivity, runtime |
 | [approval.py](../app/contracts/approval.py) | Approval | approval_id, action, status, expires_at, preview(선택) | interaction ↔ runtime |
+| [추가 질문](#추가-질문) | Clarification, ClarificationPreview, ClarificationAnswer | question_id, status, expires_at, preview / option_id 또는 text | runtime ↔ interaction |
 | [승인 카드](#공통-승인-카드) | ApprovalPreview | title, fields, inputs, notice, approve_label, reject_label | 도구 → runtime → interaction |
+| [실행 미리보기](#실행-미리보기) | TaskPreview, ProgressPreview, ResultPreview | title, fields, 종류별 source·stage·status | runtime → interaction |
 | [result.py](../app/contracts/result.py) | ToolResult | operation_id, outcome, data, error | integration(외부 API), interaction(기기 조작) → runtime |
 | [result.py](../app/contracts/result.py) | TaskResult | task_id, status, message | runtime → interaction, proactivity |
 | [verification.py](../app/contracts/verification.py) | Verification | operation_id, verdict, checked_at, evidence, reason(선택) | integration → runtime |
@@ -132,6 +134,7 @@ ToolSpec(tool=pay, needs_approval=True)
 - 승인이 필요한 도구는 `action` 인자를 받고 `ToolResult`를 반환합니다. `action`은 모델에 보이지 않으며 사용자가 승인한 값과 `operation_id`가 담깁니다. 예외가 발생하거나 반환된 `operation_id`가 승인한 작업과 다르면 `tool_failed`와 `unknown`으로 기록하고 자동 재실행하지 않습니다.
 - `prepare`는 승인안을 만들기 전에 인자를 검사하고 정리합니다. `ValueError`의 문구는 모델에 전달됩니다.
 - `prepare`는 기존 인자 사전 또는 [PreparedChange](../app/contracts/interfaces.py)를 반환합니다. 후자는 실행 범위와 일치하는 계정과 조회 당시 버전을 요구합니다. Runtime은 버전을 승인안의 `Action.expected_revision`에 저장합니다.
+- `display_name`은 [실행 미리보기](#실행-미리보기)에 표시할 고정 업무명입니다. 승인 여부와 관계없이 지정할 수 있습니다.
 - `preview`는 검증한 실행안을 받아 [공통 승인 카드](#공통-승인-카드)를 만듭니다.
 - `revise`는 승인할 때 사용자가 수정할 수 있는 항목을 검사하고 최종 인자를 반환합니다. 등록하지 않은 도구는 `edits`를 받지 않습니다. 검증에 실패하면 `ValueError`를 발생시키며 원래 승인안과 만료 시각을 유지합니다.
 - `recover`는 도구를 실행하던 중 서버가 재시작됐을 때 결과만 확인합니다. 외부 작업을 다시 실행하면 안 됩니다. 없으면 결과를 `unknown`으로 처리합니다.
@@ -149,7 +152,7 @@ reason → propose(승인안 저장) → approve(interrupt로 중단) ··· 사
 
 ### 공통 승인 카드
 
-Runtime은 승인안의 표시 데이터를 구성하고 저장해 실행 조회 API로 제공합니다. Playground에서 이 데이터를 표시하고 사용자 결정을 받는 작업은 Interaction 담당 범위입니다. 현재 Playground와 전화 도구는 기존 방식을 유지합니다.
+Runtime은 승인안의 표시 데이터를 저장해 실행 조회 API로 제공합니다. Playground는 `approval.preview`에 지정된 순서대로 변경 전후 값, 편집 항목, 안내와 버튼을 표시합니다. 전화 도구도 이 규격으로 받는 번호와 목적·조건·제한을 제공합니다. 이전에 저장해 둔 승인안에 `preview`가 없으면 기존 표시 방식을 사용합니다.
 
 도구 작성자는 `ToolSpec(..., needs_approval=True, preview=preview)`를 지정합니다.
 Runtime은 `prepare`와 계정·버전 검사를 마친 뒤 동기 함수 `preview(action: Action) -> ApprovalPreview`에 실행안의 깊은 복사본을 넘깁니다.
@@ -259,13 +262,14 @@ result = await runtime.run(task, on_event=events.append)
 `POST /login`에 `X-API-Key`를 보내면 204와 함께 세션 쿠키를 발급합니다. 이후 웹 요청과 SSE에는 이 쿠키를 사용합니다.
 `POST /logout`은 세션을 무효화하고 쿠키를 지운 뒤 204를 반환합니다. 세션이 없거나 만료되면 `/`은 로그인 화면을, 실행 경로는 401을 반환합니다.
 [개발자 API](developer-api.md)는 아래 경로 앞에 `/api`를 붙이고 `X-API-Key`로 인증합니다. 키 관리 경로는 관리자 전용입니다.
-다른 사용자의 실행을 조회·구독·취소하면 존재하지 않는 실행과 동일하게 404를 반환합니다.
+다른 사용자의 실행을 조회·구독·취소하거나 답변·승인하면 존재하지 않는 실행과 동일하게 404를 반환합니다.
 
 | 요청 | 동작 |
 | --- | --- |
 | `POST /runs` | `{"message":"화요일 일정 알려 줘","mode":"mock"}`를 보내면 202와 서버가 발급한 run_id, task_id를 반환합니다. |
-| `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. 승인 대기 중에는 `status`가 `waiting_approval`이고 `approval`에 승인안이 있습니다. |
-| `GET /runs/{run_id}/events` | SSE로 AgentEvent, 공개 검색 진행 상황, 승인 요청, 요청한 음성 출력을 보내고 마지막에 `result`로 조회 응답을 보냅니다. |
+| `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. 추가 질문은 `waiting_clarification`과 `clarification`에서 확인합니다. 승인 대기 중에는 `status`가 `waiting_approval`이고 `approval`에 승인안이 있습니다. |
+| `GET /runs/{run_id}/events` | SSE로 AgentEvent, 공개 검색 진행 상황, 추가 질문 알림, 승인 요청, 요청한 음성 출력을 보내고 마지막에 `result`로 조회 응답을 보냅니다. |
+| `POST /runs/{run_id}/answer` | [추가 질문](#추가-질문)에 답합니다. 실행 소유자가 현재 질문 ID와 답변을 하나만 보냅니다. |
 | `POST /runs/{run_id}/decision` | `{"approval_id":"…","approve":true}`로 승인하거나 `false`로 거절합니다. 승인 시 도구가 허용한 변경만 `edits`에 담을 수 있습니다. 유효하지 않은 수정은 422, 이미 처리했거나 만료된 승인안은 409를 반환합니다. |
 | `POST /runs/{run_id}/cancel` | 실행을 중지합니다. 이미 종료된 요청은 기존 결과를 반환합니다. 이미 전송된 추론은 과금될 수 있습니다. |
 | `GET /config` | 모델 ID, 시스템 프롬프트, 등록된 도구, 호출 한도를 확인합니다. |
@@ -274,8 +278,8 @@ result = await runtime.run(task, on_event=events.append)
 - `GET /config`의 `openai_model`은 서버 키가 설정되면 모델 ID를 반환하며 비어 있으면 `null`입니다. 키 유효성이나 모델 접근 권한은 실제 호출 시 확인됩니다. 설정 오류나 요청 제한 시 자동으로 다른 제공자에게 보내지 않습니다. 승인 대기 실행은 저장된 모드와 모델 선택을 복원합니다.
 - 질문은 1~4,000자입니다. 요청마다 독립된 Task와 실행 ID를 만들며, 런타임에 같은 실행 ID를 전달합니다.
 - SSE의 `id`는 실행 안에서 1부터 증가합니다. 늦게 연결해도 처음부터 전달하고 재접속 시 `Last-Event-ID` 이후를 보냅니다. 연결을 닫아도 실행은 계속됩니다.
-- 단일 서버 프로세스에서 Playground와 API를 합쳐 Agent를 최대 8건까지 동시에 실행합니다. 사용자 승인을 기다리는 동안에는 자리를 반환합니다. [모델 동시 호출](development.md#모델-호출-제한)은 모든 모델을 합쳐 별도로 최대 8건까지 허용합니다.
-- 8건이 실행 중이면 신규 요청과 유효한 승인·거절 요청에 HTTP 429와 `X-Error-Code: AGENT_BUSY` 헤더를 반환합니다. 이때 승인안과 만료 시각은 그대로 유지되므로 기한 안에 같은 승인 ID로 다시 요청할 수 있습니다. 이미 처리했거나 기한이 지난 승인안에는 409를 반환합니다.
+- 단일 서버 프로세스에서 Playground와 API를 합쳐 Agent를 최대 8건까지 동시에 실행합니다. 사용자 답변이나 승인을 기다리는 동안에는 자리를 반환합니다. [모델 동시 호출](development.md#모델-호출-제한)은 모든 모델을 합쳐 별도로 최대 8건까지 허용합니다.
+- 8건이 실행 중이면 신규 요청과 유효한 답변·승인·거절 요청에 HTTP 429와 `X-Error-Code: AGENT_BUSY` 헤더를 반환합니다. 이때 승인안과 만료 시각은 그대로 유지되므로 기한 안에 같은 승인 ID로 다시 요청할 수 있습니다. 이미 처리했거나 기한이 지난 승인안에는 409를 반환합니다.
 - 승인 만료 후 후속 처리와 서버 재시작으로 복원한 실행도 같은 8자리를 사용합니다. 자리가 없으면 서버가 내부에서 순서대로 기다렸다가 재개합니다. 이때 조회 상태는 `running`이며, 대기 중 취소하면 재개하지 않습니다. 만료된 승인안의 도구는 실행하지 않습니다.
 - 실행 기록이 50개에 도달하면 새 요청을 받을 때 끝난 요청 중 가장 오래된 기록부터 제거합니다. 제거할 기록이 없으면 429를 반환합니다.
 - `RUNTIME_DATABASE_URL`을 설정하면 끝나지 않은 실행을 DB에 저장하고 서버 재시작 후 이어 갑니다. 설정하지 않으면 재시작 시 사라집니다. 끝난 실행의 결과는 저장하지 않으므로 재시작 후 조회하면 404입니다. [설정 방법](development.md#실행-상태-저장)
@@ -285,6 +289,58 @@ result = await runtime.run(task, on_event=events.append)
 - `OPENAI_ACCESS`는 OpenAI 인증·모델 접근 오류, `OPENAI_QUOTA`는 결제 한도 또는 크레딧 부족입니다. 이 경우 재시도하지 않습니다.
 - 재시도 중에는 같은 `model_started`와 호출 번호를 유지합니다. 이미 실행한 도구를 반복하지 않으며, 최종 답변 스트림의 첫 조각을 받은 뒤에는 다시 시작하지 않습니다. 실행을 취소하면 대기도 중단됩니다.
 - `AgentEvent`에는 원문을 넣지 않습니다. 실행 소유자의 조회 응답과 최종 `result`에는 가상 일정 입출력(`lookups`)과 승인안(`approval`)이 포함될 수 있습니다.
+
+### 추가 질문
+
+예를 들어 “일정 알려줘”처럼 조회할 요일을 알 수 없을 때 사용합니다. Playground에서 `Mock`을 선택하면 이 문장으로 선택형을, “요일을 직접 입력해서 일정 알려줘”로 직접 입력형을 확인할 수 있습니다.
+
+1. 대화형 실행은 `AgentRuntime(..., allow_clarification=True, checkpointer=...)`로 시작합니다. 모델이 `ask_user(question, options)`를 요청하면 Runtime이 질문 ID, 선택지 ID, 만료 시각을 정하고 `clarify`에서 중단합니다. 같은 응답의 다른 도구는 실행하지 않습니다.
+2. SSE `clarification` 이벤트는 `run_id`와 `question_id`만 보냅니다. 같은 실행을 조회해 `status`가 `waiting_clarification`이면 `clarification.preview`를 표시합니다. 중복 이벤트나 새로고침 후에도 서버가 반환한 현재 질문만 사용합니다.
+3. `POST /runs/{run_id}/answer`에 아래 둘 중 하나를 보냅니다. 선택형은 해당 질문에 포함된 ID만 받습니다. 서버가 체크포인트에서 선택한 이름을 찾아 모델에 전달합니다. 직접 입력은 공백만으로 된 문장을 거부합니다.
+4. 기존 SSE에서 같은 `task_id`와 `run_id`로 다음 단계를 받습니다. 모델이 답변을 보고 도구를 다시 선택합니다. 발신이나 외부 변경에는 별도의 `approval` 이벤트와 `/decision`이 필요합니다.
+
+| `clarification.preview.kind` | 표시 | 답변 본문 예시 |
+| --- | --- | --- |
+| `single_choice` | `options`의 이름과 설명을 표시하고 2~8개 중 하나 선택 | `{"question_id":"…","option_id":"opt_2"}` |
+| `text` | `placeholder`가 있는 입력란에 최대 500자 입력 | `{"question_id":"…","text":"화요일"}` |
+
+- [공통 규격](../app/contracts/clarification.py)의 `title`, `fields`, `notice`와 `submit_label`은 일반 문자열로 표시합니다. 클라이언트는 질문이나 선택지 표시값, 실행 인자를 돌려보내지 않습니다.
+- 질문은 한 번에 한 건, 실행당 최대 3건입니다. 30분 안에 답변하지 않거나 `/cancel`을 보내면 모델과 도구를 더 호출하지 않고 실행이 취소됩니다. `ask_user`는 모델의 도구 요청 한도에 포함되며 실제 도구 실행 건수에는 포함되지 않습니다.
+- 다른 질문 ID·중복·만료는 409, 선택지나 형식 오류는 422입니다. 429이면 기존 질문과 만료 시각을 유지합니다. 전송 결과가 불분명할 때는 먼저 현재 실행을 다시 조회합니다.
+
+### 실행 미리보기
+
+Runtime은 실행 소유자에게 반환하는 `RunView`에 [세 가지 읽기 전용 데이터](../app/contracts/preview.py)를 포함합니다. 도구 작성자는 `ToolSpec(tool=lookup, needs_approval=False, display_name="일정 조회")`처럼 1~80자의 고정 표시명을 지정합니다. 생략 시 “도구”로 표시합니다. 모델이 만든 문구나 사용자 입력, 인자, 외부 응답을 표시명으로 사용하지 마세요.
+
+| 응답 필드 | 언제 표시하나요? | 읽는 방법 |
+|---|---|---|
+| `task_preview` | 접수부터 종료까지 | `source`는 요청 출처입니다. 선택된 도구가 없으면 `fields`는 비어 있습니다. 도구가 시작되거나 승인안이 만들어지면 확인한 업무명을 등장 순서대로 한 번씩 표시합니다. |
+| `progress_preview` | 실행 중과 사용자 응답 대기 중 | `stage`는 `queued`(내부 순서 대기), `preparing`(준비), `model`(모델 응답 대기), `tool`(도구 실행), `waiting_clarification`(답변 대기), `waiting_approval`(승인 대기), `resuming`(재개)입니다. 병렬 실행 중인 도구는 각각 한 행으로 표시합니다. 종료 후에는 `null`입니다. |
+| `clarification.preview` | 필수 정보가 부족할 때 | [추가 질문](#추가-질문)에 답하면 같은 실행을 재개합니다. |
+| `approval.preview` | 승인이 필요한 도구에서 제공할 때 | [승인 카드](#공통-승인-카드) 규격을 따릅니다. 사용자 결정은 승인안이 대기 중일 때만 받습니다. |
+| `result_preview` | 실행 종료 후 | 종료 전에는 `null`입니다. `status`는 실행 상태, `fields[].outcome`은 도구별 결과입니다. 추가 안내가 있으면 `notice`를 표시하고 최종 답변은 기존 `message`에서 읽습니다. |
+
+**Interaction 연동** · 접수 응답에서 시작해 실행 이벤트를 받으면 `GET /runs/{run_id}`로 최신 상태를 조회합니다. 각 미리보기의 `title`과 `fields`의 `label`, `value`를 순서대로 일반 텍스트로 표시합니다. 조회 응답 전체를 최신 값으로 교체합니다. SSE의 실행 추적과 이벤트 번호는 그대로이며 마지막 `result`에 조회 응답과 같은 데이터가 옵니다. 미리보기는 시작·승인 요청 본문에 넣지 않습니다. 이전 서버나 저장 기록에 표시 정보가 없으면 기존 `status`, `message`와 `approval`을 사용합니다.
+
+Playground 대화 영역에서는 업무 카드 아래에 현재 진행 단계를 표시하고, 실행이 끝나면 같은 자리에 결과 카드를 표시합니다. 모델·도구 이벤트가 연달아 도착하면 조회를 묶습니다. 진행 갱신과 승인 편집 영역을 분리해 같은 승인안을 다시 받아도 입력 중인 초안을 유지합니다.
+
+가상 일정 조회가 끝난 실행의 응답 일부입니다.
+
+```json
+{
+  "task_preview": {
+    "title": "사용자 요청", "source": "user",
+    "fields": [{"label": "업무", "value": "가상 일정 조회"}]
+  },
+  "progress_preview": null,
+  "result_preview": {
+    "title": "답변 완료", "status": "completed", "notice": null,
+    "fields": [{"call_index": 1, "label": "가상 일정 조회", "value": "성공", "outcome": "succeeded"}]
+  }
+}
+```
+
+도구가 처리한 결과는 [도구 실행과 업무 결과](#도구-실행과-업무-결과)를 따릅니다. `completed`만 보고 예약이 확정됐다고 안내하지 마세요. 종료 순서가 달라도 도구별 `call_index` 순으로 반환합니다. 같은 승인안의 외부 작업을 복구하면서 결과를 다시 확인한 경우 실행 추적에는 두 호출을 남기고 결과에는 마지막 확인만 표시합니다. 거절·만료로 실행하지 않은 승인 건은 도구 결과를 만들지 않습니다.
 
 ### 실행별 모델 사용량
 
@@ -376,6 +432,7 @@ data: {"run_id":"…","search":{"query":"서울 날씨","sources":[{"title":"예
 ```
 
 - `search.sources`는 검색 후보 전체이고, 최상위 `sources`는 답변에 사용한 출처만 담습니다. `preview_url`은 선택한 출처 중 모니터에서 열 주소입니다. 출처가 없으면 각각 `[]`, `null`입니다. 일반 대화와 음성은 두 필드를 사용하지 않습니다.
+- Playground는 검색 중에 진행 문구를 표시합니다. 최종 답변 아래에는 최상위 `sources`의 HTTPS 링크만 한 번씩 표시하고 `preview_url`과 일치하는 항목에 대표 표시를 붙입니다. 출처는 사용자가 선택하면 새 탭에서 열립니다.
 - 첫 모델 호출에는 검색 도구 선택과 검색어 작성 규칙만 전달합니다. 실제 검색 요청이 끝난 뒤에만 해당 실행에 검색 답변 지침을 추가합니다. 빈 결과와 조회 실패도 포함합니다. 일반 대화나 다른 도구만 사용한 경우, 검색어가 거부된 경우에는 추가하지 않습니다.
 - 텍스트 검색에서는 질문에 바로 답하는 한 문장을 쓰고 꼭 필요한 조건이나 이유가 있을 때만 한 문장을 더 쓰도록 모델에 요청합니다. 문장 수에 맞춰 응답을 잘라내지는 않습니다.
 - 서버는 기존 마지막 모델 응답 `{"message":"…","source_ids":[2,4],"preview_id":4}`에서 1부터 시작하는 번호를 원래 검색 결과와 대조합니다. 중복과 범위 밖 번호는 제외하고 미리보기 번호가 유효하지 않으면 첫 출처를 사용합니다. 형식 오류는 모델을 다시 호출하지 않고 처리합니다.

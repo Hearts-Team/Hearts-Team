@@ -57,7 +57,7 @@ def test_schedule_and_browser_share_one_loop(web_client, monkeypatch):
     server = web_client.portal.call(start)
     try:
         config = web_client.get("/config").json()
-        assert [t["name"] for t in config["tools"]] == ["get_schedule", "browser_use"]
+        assert [t["name"] for t in config["tools"]] == ["get_schedule", "browser_use", "ask_user"]
         assert config["browser"] == {"max_steps": 30, "max_model_calls": 20, "timeout": 120}
         assert config["max_model_calls"] == 22
         assert config["max_tool_calls"] == 20
@@ -78,7 +78,7 @@ def test_schedule_and_browser_share_one_loop(web_client, monkeypatch):
         assert "fixture text" not in events
         assert result["frame"] == 1 and result["jpeg"] is None
         assert "private-frame" not in events and "private-frame" not in str(model.calls)
-        assert model.calls[0][0] == ["get_schedule", "browser_use"]
+        assert model.calls[0][0] == ["get_schedule", "browser_use", "ask_user"]
         assert isinstance(model.calls[-1][-1], ToolMessage)
         assert "fixture text" in model.calls[-1][-1].text
     finally:
@@ -107,7 +107,7 @@ def test_no_worker_for_mock_or_when_disabled(web_client, monkeypatch):
             monkeypatch.delenv("HEARTS_BROWSER")
         run = web_client.post("/runs", json={"message": "hello", "mode": mode}).json()
         web_client.get("/runs/" + run["run_id"] + "/events")
-    assert model.calls[0][0] == model.calls[2][0] == ["get_schedule"]
+    assert model.calls[0][0] == model.calls[2][0] == ["get_schedule", "ask_user"]
 
 
 @pytest.mark.parametrize("resume", [False, True])

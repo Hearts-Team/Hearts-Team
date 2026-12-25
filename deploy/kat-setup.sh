@@ -38,7 +38,8 @@ if len(routes) != 3 or not any('^/api/' in line for line in routes):
 after = before
 for line in routes:
     new = line.replace('|runs(?:/', '|phone-calls(?:/[0-9a-fA-F-]{36}(?:/(?:decision|end))?)?|runs(?:/')
-    new = new.replace('(?:events|cancel)', '(?:events|cancel|decision)')
+    new = new.replace('(?:events|cancel)', '(?:events|cancel|decision|answer)')
+    new = new.replace('(?:events|cancel|decision)', '(?:events|cancel|decision|answer)')
     after = after.replace(line, new)
 callback = """location = /kat/result {
         auth_basic off;

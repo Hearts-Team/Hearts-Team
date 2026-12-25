@@ -39,6 +39,7 @@ from app.interaction import phone, web_search
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_DESCRIPTION
 from app.memory import conversation
+from app.runtime.clarification import QUESTION_RULES, ask_user
 from app.runtime.demo import get_schedule
 from app.runtime.graph import SYSTEM_PROMPT
 from app.runtime.router import lifespan, router
@@ -202,6 +203,7 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
             tools.append({"name": "web_search", "description": web_search.DESCRIPTION})
         if transport.enabled():
             tools.append({"name": "browser_use", "description": WEB_DESCRIPTION})
+        tools.append({"name": ask_user.name, "description": ask_user.description})
         return {
             "phone_enabled": settings is not None,
             "memory_enabled": conversation.enabled(),
@@ -211,7 +213,7 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
             "default_mode": default_mode(),
             "openai_model": OPENAI_MODEL_ID if os.getenv("OPENAI_API_KEY", "").strip() else None,
             "bedrock_model": model_id,
-            "system_prompt": SYSTEM_PROMPT,
+            "system_prompt": SYSTEM_PROMPT + QUESTION_RULES,
             "tools": tools,
             "browser": {
                 "max_steps": MAX_BROWSER_STEPS,

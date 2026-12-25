@@ -267,6 +267,7 @@ def _browser_spec(model_factory, task: Task, report, directory: Path, *, preview
 
     spec = ToolSpec(
         tool=browser_use,
+        display_name="브라우저 탐색",
         needs_approval=False,
         stepper=StepSpec(
             create=create,

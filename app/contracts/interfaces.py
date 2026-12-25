@@ -92,8 +92,16 @@ class ToolSpec:
     # 실행 도중 서버가 재시작됐을 때 다시 실행하지 않고 결과만 확인한다. 없으면 unknown으로 처리한다.
     recover: Callable[[Action], Awaitable[ToolResult]] | None = None
     stepper: StepSpec | None = None
+    # 실행 미리보기에서만 쓰는 고정 문구. 인자나 도구 설명을 표시명으로 쓰지 않는다.
+    display_name: str | None = None
 
     def __post_init__(self):
+        if self.display_name is not None and (
+            not isinstance(self.display_name, str)
+            or not self.display_name.strip()
+            or len(self.display_name) > 80
+        ):
+            raise ValueError("도구 표시명은 공백이 아닌 80자 이내의 문자열이어야 합니다.")
         if self.stepper is not None and self.needs_approval:
             raise ValueError("단계 실행은 승인 없이 가능한 조회 도구에만 지원합니다.")
         if self.preview is not None and not self.needs_approval:
