@@ -119,6 +119,19 @@ uv run --locked python -m tools.memory_lab.playground reset
 - 오래 실행하지 않아 Gmail이 이력을 지우면 "수집 위치가 너무 오래되었습니다" 오류가 납니다. `secrets/gmail_cursor.txt`를 지우고 3번을 다시 실행하면 지금부터 수집하며, 그 사이에 온 메일은 수집되지 않습니다.
 - `secrets/`는 Git에 추가하지 않습니다. 출력에 실제 메일 주소가 있으므로 공유할 때 가립니다.
 
+### 새 메일을 정해진 간격으로 확인하고 판단하기
+
+위의 1~2번으로 로그인한 뒤 [scheduler.py](../app/proactivity/scheduler.py)를 실행하면 1분마다 새 메일을 가져와 저장하고, 사용자가 알아야 하는 일인지 판단해 결과를 출력합니다. 서버에서는 아직 실행하지 않습니다.
+
+```bash
+AWS_PROFILE=<프로필> BEDROCK_PROJECT_ID=<프로젝트 ID> uv run --locked python -m app.proactivity.scheduler
+```
+
+- 새 메일이 올 때마다 실제 모델(Bedrock)을 불러 요금이 들고, 제목과 보낸 사람이 Bedrock으로 갑니다. 테스트 계정으로만 실행합니다.
+- 읽은 위치와 판단 결과는 `secrets/proactivity.db`에 저장합니다. 껐다 켜면 이어서 확인하고, 이 파일을 지우면 처음부터 다시 시작합니다. `secrets/gmail_cursor.txt`는 쓰지 않습니다.
+- 한 번에 하나만 실행합니다. 둘을 실행하면 같은 소식을 두 번 판단할 수 있습니다.
+- 이력이 지워졌으면 로그로 알리고 지금부터 다시 수집합니다.
+
 ## 개발 서버 배포
 
 `dev`에 푸시하면 Docker 검사에서 같은 커밋의 API 이미지와 `docker-compose.yml`로
