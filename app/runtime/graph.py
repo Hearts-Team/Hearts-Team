@@ -263,6 +263,7 @@ class AgentRuntime:
                 pending = Clarification.model_validate(saved.values["clarification"])
                 if answer.question_id == pending.question_id:
                     graph_input = Command(resume=pending.resolve(answer))
+                    trace.log.event("clarification", "answered", call_id=pending.question_id)
             # 이전 승인안에 대한 결정을 지금 기다리는 승인안에 적용하지 않는다.
             if (
                 decision is not None
@@ -272,6 +273,12 @@ class AgentRuntime:
                 # 수정 기능이 없는 도구는 체크포인트에 저장한 승인 원본을 그대로 쓴다.
                 original = saved.values["approval"]["action"]
                 spec = self.specs[original["tool_name"]]
+                trace.log.event(
+                    "approval",
+                    decision.status.value,
+                    call_id=decision.approval_id,
+                    tool_name=original["tool_name"],
+                )
                 graph_input = Command(
                     resume={
                         "status": decision.status.value,
@@ -280,6 +287,8 @@ class AgentRuntime:
                         else original["arguments"],
                     }
                 )
+            if isinstance(graph_input, Command) or trace.recovering:
+                trace.log.event("task", "resumed")
         # 다음 단계로 넘어가기 전에 저장을 마쳐야 재시작 후 어디까지 했는지 알 수 있다.
         return await self.graph.ainvoke(
             graph_input, config=config, context=trace, durability="sync"
@@ -342,11 +351,23 @@ class AgentRuntime:
                 )
                 if "__interrupt__" in final_state:
                     if final_state.get("clarification"):
+                        trace.log.event(
+                            "clarification",
+                            "waiting",
+                            call_id=UUID(str(final_state["clarification"]["question_id"])),
+                        )
                         return TaskResult(
                             task_id=task.task_id,
                             status=TaskStatus.WAITING_CLARIFICATION,
                             message="사용자의 답변을 기다리고 있습니다.",
                         )
+                    draft = final_state["approval"]
+                    trace.log.event(
+                        "approval",
+                        "waiting",
+                        call_id=UUID(str(draft["approval_id"])),
+                        tool_name=draft["action"]["tool_name"],
+                    )
                     return TaskResult(
                         task_id=task.task_id,
                         status=TaskStatus.WAITING_APPROVAL,
@@ -598,9 +619,9 @@ class AgentRuntime:
         )
         try:
             preview = spec.build_preview(action)
-        except Exception as exc:
+        except Exception:
             # 검증 오류에 원본 값이 들어갈 수 있다. 표시 실패 시 인자 전체로 대체하지 않는다.
-            logger.warning("승인 화면 구성 실패 %s (%s)", name, type(exc).__name__)
+            runtime.context.log.event("approval", "failed", tool_name=name)
             return refuse("승인할 내용을 확인할 수 없어 실행하지 않았습니다.")
         approval = Approval(
             approval_id=uuid4(),
@@ -638,15 +659,15 @@ class AgentRuntime:
         if approval.status == ApprovalStatus.APPROVED:
             recovering, trace.recovering = trace.recovering, False
             spec = self.specs[action.tool_name]
+            if recovering:
+                trace.log.event("approval", "recovering", call_id=approval.approval_id)
             try:
-                result = await trace.invoke_tool(
-                    action.tool_name, self._run_approved(spec, action, recovering)
-                )
-            except Exception as exc:
+                with trace.log.parent(approval.approval_id):
+                    result = await trace.invoke_tool(
+                        action.tool_name, self._run_approved(spec, action, recovering)
+                    )
+            except Exception:
                 # 실행 오류는 추적에 남기되 외부 반영 여부는 모른다. 자동 재실행하지 않는다.
-                logger.warning(
-                    "승인된 도구 결과 미확인 %s (%s)", action.tool_name, type(exc).__name__
-                )
                 result = self._unknown_result(action)
         else:
             reason = (

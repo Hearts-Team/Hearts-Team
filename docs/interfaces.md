@@ -348,6 +348,8 @@ Playground 대화 영역에서는 업무 카드 아래에 현재 진행 단계�
 
 ### 실행별 모델 사용량
 
+서버에서 전송 시도별로 대조하려면 [공통 실행 로그](run-logging.md)를 참고하세요. 로그 전용 순번과 키 가명은 공개 응답에 포함되지 않습니다.
+
 호환성을 위해 `summary.bedrock`과 `summary.bedrock_timing` 필드명을 유지합니다. 여기에는 OpenAI와 Bedrock의 상위 Agent, Memory와 브라우저 호출이 포함됩니다. `models[]`에서 OpenAI는 `region="openai"`와 모델 ID로 구분합니다. `summary.model_calls`는 기존처럼 상위 판단만 셉니다.
 
 실행이 끝나면 `GET /api/runs/{run_id}`와 SSE의 최종 `result`에서 `summary.bedrock`을 확인합니다. Playground 실행 요약에도 같은 수치를 표시합니다. 모의 모델이나 이전 버전에서 저장한 승인 대기 기록 등 집계가 없는 경우 이 필드는 생략되거나 `null`입니다.

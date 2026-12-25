@@ -33,6 +33,7 @@ from app.core.config import (
 )
 from app.core.database import key_database
 from app.core.developer_keys import authenticate, install_key_management, session_owner
+from app.core.logging import log_key_id
 from app.core.playground_sessions import PlaygroundSessions
 from app.developer_openapi import SCHEMA_PATH, Config, developer_schema
 from app.integration.connectors import search as search_provider
@@ -152,6 +153,7 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
                 )
             if not api:
                 return sessions.login(request, key.id)
+            request.state.log_key_id = log_key_id(key.id)
             identity = ("api", key.owner)
         elif user := request.headers.get("x-hearts-user"):
             # Nginx는 Basic 인증을 거친 경로에만 이 헤더를 설정한다.
@@ -167,6 +169,7 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
                 if path in {"/", "/index.html"} and request.method in {"GET", "HEAD"}:
                     return FileResponse(WEB / "login.html")
                 return JSONResponse({"detail": "다시 로그인해 주세요."}, status_code=401)
+            request.state.log_key_id = log_key_id(key_id)
             identity = ("session", owner)
         return await authenticated(request, call_next, identity)
 

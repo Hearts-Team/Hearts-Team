@@ -107,7 +107,7 @@ def prepare(client):
     return "/phone-calls/" + draft.json()["id"]
 
 
-def test_setup_once_and_end(client, fake):
+def test_setup_once_and_end(client, fake, run_logs):
     for _ in range(2):
         path = prepare(client)
         fake.state = "ACCEPTED"
@@ -120,6 +120,14 @@ def test_setup_once_and_end(client, fake):
         assert client.post(path + "/end").json()["status"] == "CANCELED"
     assert len(fake.agents) == len(fake.tools) == 1
     assert len(fake.dials) == 2
+    logs = run_logs()
+    assert [r["status"] for r in logs if r["stage"] == "phone_dial"] == [
+        "started",
+        "completed",
+        "started",
+        "completed",
+    ]
+    assert all(item not in str(logs) for item in ["01000000000", "예약 금지", fake.request_id])
     agent = fake.agents[0]
     assert (agent["language"], agent["voice"], agent["liveModel"]) == (
         "KO",

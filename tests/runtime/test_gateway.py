@@ -85,7 +85,7 @@ def test_missing_usage_holds_reservation_and_does_not_log_text(ledger, caplog):
             async with transmission(MODEL, [HumanMessage(PRIVATE)], options) as (_, usage):
                 usage.observe(SimpleNamespace(usage_metadata=None))
 
-    with caplog.at_level(logging.INFO, logger="app.core.usage"):
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.hearts.events"):
         asyncio.run(send())
     assert tracker.summary().estimated_cost_usd is None
     amount = balances(ledger)[f"run:{tracker.run_id}"]

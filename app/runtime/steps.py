@@ -17,6 +17,8 @@ from pydantic import ValidationError
 
 from app.contracts import AgentEventType, Task, ToolOutcome
 from app.contracts.interfaces import StepDriver, StepSpec, StepStop, ToolSpec
+from app.core.logging import RunLog
+from app.core.usage import active_usage, using
 
 from .state import AgentState, StepState
 from .trace import RunTrace
@@ -162,6 +164,14 @@ class ToolDispatcher:
         except Exception as exc:
             await trace.close_step(AgentEventType.TOOL_FAILED)
             return self.error(call, exc)
+        if reopen:
+            trace.log.event(
+                "tool",
+                "reopened",
+                tool_name=session.name,
+                call_index=session.index,
+                call_id=trace.log.call_id("tool", session.index),
+            )
         return {"step": step}
 
     async def plan(self, state: AgentState, runtime: Runtime[RunTrace]):
@@ -187,7 +197,10 @@ class ToolDispatcher:
             raise RuntimeError("도구 실행 세션이 일치하지 않습니다.")
 
         try:
-            result = await self.tick(session.driver, step, spec.stepper, execute=execute)
+            with trace.log.call("tool", session.index):
+                result = await self.tick(
+                    session.driver, step, spec.stepper, trace.log, execute=execute
+                )
         except Exception as exc:
             await trace.close_step(AgentEventType.TOOL_FAILED)
             return self.error(call, exc)
@@ -202,7 +215,7 @@ class ToolDispatcher:
 
     @staticmethod
     async def tick(
-        driver: StepDriver, step: StepState, policy: StepSpec, *, execute: bool
+        driver: StepDriver, step: StepState, policy: StepSpec, log: RunLog, *, execute: bool
     ) -> StepState | tuple[str, ToolOutcome]:
         """계속할 때만 체크포인트를 갱신한다. 끝나면 상위 모델에 전달할 결과를 반환한다."""
         try:
@@ -211,13 +224,17 @@ class ToolDispatcher:
                 raise TimeoutError
             async with asyncio.timeout(remaining):
                 if execute:
-                    await driver.act_one()
-                    if not driver.verify_one():
+                    with log.phase("action", step=step["steps"]):
+                        await driver.act_one()
+                    with log.phase("verify", step=step["steps"]):
+                        finished = driver.verify_one()
+                    if not finished:
                         return {**step, "action": None, "verified": step["verified"] + 1}
                 else:
                     if step["steps"] >= policy.max_steps:
                         raise StepStop("step_limit")
-                    action = await driver.plan_one()
+                    with log.phase("plan", step=step["steps"] + 1):
+                        action = await driver.plan_one()
                     if action is not None:
                         # 행동을 보내기 전에 한도를 차감하고 종류만 저장한다.
                         return {
@@ -261,15 +278,24 @@ async def run_step_tool(spec: ToolSpec, task: Task, arguments: dict) -> str:
     call = ToolCall(name=spec.tool.name, args=arguments, id=str(uuid4()))
     trace = RunTrace(task, None)
     try:
-        state = await builder.compile().ainvoke(
-            {
-                "messages": [AIMessage(content="", tool_calls=[call])],
-                "model_calls": 0,
-                "tool_calls": 1,
-            },
-            config={"recursion_limit": dispatcher.extra_steps + 2},
-            context=trace,
-        )
-        return state["messages"][-1].text
-    finally:
+        with using(active_usage.get() or trace.usage):
+            state = await builder.compile().ainvoke(
+                {
+                    "messages": [AIMessage(content="", tool_calls=[call])],
+                    "model_calls": 0,
+                    "tool_calls": 1,
+                },
+                config={"recursion_limit": dispatcher.extra_steps + 2},
+                context=trace,
+            )
+        result = state["messages"][-1]
+    except asyncio.CancelledError:
         await trace.close_step(AgentEventType.TOOL_CANCELLED)
+        trace.finish(cancelled=True)
+        raise
+    except Exception:
+        await trace.close_step(AgentEventType.TOOL_FAILED)
+        trace.finish(failure="단계 도구 실행 실패")
+        raise
+    trace.finish(failure="단계 도구 실행 실패" if result.status == "error" else None)
+    return result.text

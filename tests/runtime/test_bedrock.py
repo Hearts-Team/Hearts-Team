@@ -592,8 +592,13 @@ def test_missing_usage_never_shows_partial_total_or_cost():
     assert usage.input_tokens is usage.output_tokens is usage.estimated_cost_usd is None
 
 
-def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(aws_client, monkeypatch):
+def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(
+    aws_client, monkeypatch, caplog
+):
     from app.interaction.computer_use import transport
+    from tools.log_usage import aggregate
+
+    caplog.set_level("INFO", logger="uvicorn.error.hearts")
 
     def tool(name, **args):
         block = {"toolUse": {"toolUseId": name, "name": name, "input": args}}
@@ -659,6 +664,33 @@ def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(aws_client
     ]
     assert (usage["input_tokens"], usage["output_tokens"]) == (30, 15)
     assert usage["estimated_cost_usd"] == 0.0000684
+    lines = [r.getMessage() for r in caplog.records if r.name == "uvicorn.error.hearts.events"]
+    events = [json.loads(line) for line in lines]
+    tool_id = next(e["call_id"] for e in events if e["stage"] == "tool")
+    phases = [e for e in events if e["stage"] in {"plan", "action", "verify"}]
+    assert [e["stage"] for e in phases if e["status"] == "completed"] == [
+        "plan",
+        "action",
+        "verify",
+        "plan",
+    ]
+    assert all(e["parent_call_id"] == tool_id for e in phases)
+    browser = [e for e in events if e.get("role") == "browser_plan"]
+    assert [e["attempt"] for e in browser] == [1, 2]
+    assert browser[0]["call_id"] == browser[1]["call_id"]
+    assert {e["parent_call_id"] for e in browser} == {tool_id}
+    (metrics,) = [
+        json.loads(r.getMessage())
+        for r in caplog.records
+        if r.name == "uvicorn.error.hearts.browser"
+    ]
+    assert metrics["parent_call_id"] == tool_id and metrics["run_id"] == run["run_id"]
+    assert "example.com" not in "".join(lines)
+    (totals,) = aggregate(lines)
+    assert totals["requests_by_role"] == {"agent": 3, "browser_plan": 2}
+    assert totals["requests"] == client.converse.call_count
+    for field in ("retries", "input_tokens", "output_tokens", "estimated_cost_usd"):
+        assert totals[field] == usage[field]
     assert [(m["model_id"], m["requests"], m["estimated_cost_usd"]) for m in usage["models"]] == [
         ("global.amazon.ergo-1.0", 3, 0.00005),
         ("global.amazon.nova-2-lite-v1:0", 2, 0.0000184),
