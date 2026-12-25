@@ -193,6 +193,17 @@ def test_each_defect_is_reported_by_its_own_rule(tmp_path, capsys, name):
     rejected(capsys, root, f"{Path(*found or [file]).name}:{line}: {rule}")
 
 
+def test_an_exclusion_applies_only_from_its_start(tmp_path, capsys):
+    files = bundles.minimal()
+    # 질의 시각은 T2다. 번호를 말한 사건 전체를 금지하는 시각만 바꾼다.
+    excluded = files[STATES][3]["excluded"][0]
+    excluded |= {"fact_id": None, "from": "2026-12-28T09:20:01+09:00"}
+    assert main(["validate", "--input", str(bundles.write(tmp_path, files))]) == 0
+    capsys.readouterr()
+    excluded["from"] = T2
+    rejected(capsys, bundles.write(tmp_path, files), "states.jsonl:4: excluded_evidence")
+
+
 TIME = "2026-12-30T12:00:00+09:00"
 MEAL = {"place": "가람", "at": TIME, "offer_check": True}
 PROPOSAL_ARGS = {

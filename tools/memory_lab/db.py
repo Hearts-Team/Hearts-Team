@@ -161,7 +161,10 @@ def run_tests(args: Sequence[str]) -> int:
         try:
             remove(state)
         except BaseException:
-            print(f"시험 DB를 지우지 못했습니다. 기록: {state}", file=sys.stderr)
+            print(
+                f"시험 DB가 남아 있을 수 있습니다. db down --state {state}로 다시 지우세요.",
+                file=sys.stderr,
+            )
             raise
         finally:
             for number, handler in previous.items():
