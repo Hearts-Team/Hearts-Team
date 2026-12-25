@@ -7,11 +7,13 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 from ipaddress import IPv4Address
 from pathlib import Path
+from typing import Annotated
 from uuid import UUID, uuid5
 
-from fastapi import APIRouter, FastAPI, Request
+from fastapi import APIRouter, Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import SecretStr
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -87,6 +89,21 @@ def unavailable() -> JSONResponse:
         status_code=503,
         headers={"Cache-Control": "no-store"},
     )
+
+
+def install_openai_key(routes: APIRouter) -> None:
+    """로컬 화면에서 받은 키를 이 프로세스의 환경 변수에만 둔다. 서버를 끄면 사라진다."""
+
+    @routes.put("/openai-key", status_code=204, include_in_schema=False)
+    async def save(key: Annotated[SecretStr, Body(embed=True)]) -> None:
+        value = key.get_secret_value().strip()
+        if not re.fullmatch(r"sk-[A-Za-z0-9_-]{10,500}", value):
+            raise HTTPException(422, "sk-로 시작하는 OpenAI API 키 전체를 입력하세요.")
+        os.environ["OPENAI_API_KEY"] = value
+
+    @routes.delete("/openai-key", status_code=204, include_in_schema=False)
+    async def remove() -> None:
+        os.environ.pop("OPENAI_API_KEY", None)
 
 
 def install_playground(app: FastAPI, *, shared: bool) -> None:
@@ -240,6 +257,8 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
 
     routes = APIRouter(lifespan=playground_lifespan)
     routes.include_router(endpoints)
+    if not shared:
+        install_openai_key(routes)
     if engine is not None:
         api = APIRouter(
             prefix="/api",
