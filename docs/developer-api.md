@@ -91,7 +91,9 @@ OpenAI와 Bedrock 모드에서는 [자막과 Eleven v4 음성](interfaces.md#음
 
 ## 서버에 처음 적용할 때
 
-공용 모드와 HTTPS 프록시를 먼저 구성한다. 기존 프록시는 [Nginx 예시](../deploy/playground.nginx.conf.example)에 맞춰 웹·관리자·개발자 API의 세 `runs` 경로에서 `events|cancel|decision|answer`를 허용한다. 관리자 계정과 DB 설정을 넣기 전까지는 웹 관리가 꺼져 있다.
+공용 모드와 HTTPS 프록시를 먼저 구성한다. 기존 프록시는 [실행 경로 설정](development.md#실행-경로-설정)에 따라
+웹·관리자·개발자 API의 세 `runs` 그룹을 한 번만 설정한다. 이후 하위 동작은 FastAPI에 등록한다.
+관리자 계정과 DB 설정을 넣기 전까지는 웹 관리가 꺼져 있다.
 키 기능을 켜기 위해 서버의 DB 관리자 비밀번호를 API에 전달하지 않는다.
 
 1. 첫 설치 시 로컬 저장소 루트에서 `uv run alembic upgrade 0001_developer_keys --sql`로

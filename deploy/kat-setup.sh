@@ -35,12 +35,18 @@ if (before.count("server {") != 1 or "phone-calls" in before or "/kat/result" in
 routes = [line for line in before.splitlines() if 'location ~ "^/' in line and '|runs(?:/' in line]
 if len(routes) != 3 or not any('^/api/' in line for line in routes):
     raise SystemExit("기존 API, 웹, 관리자 경로를 확인하세요. 변경하지 않았습니다.")
+phone = 'phone-calls(?:/[0-9a-fA-F-]{36}(?:/(?:decision|end))?)?'
+runs = 'runs(?:/[A-Za-z0-9_-]+)*'
 after = before
 for line in routes:
-    new = line.replace('|runs(?:/', '|phone-calls(?:/[0-9a-fA-F-]{36}(?:/(?:decision|end))?)?|runs(?:/')
-    new = new.replace('(?:events|cancel)', '(?:events|cancel|decision|answer)')
-    new = new.replace('(?:events|cancel|decision)', '(?:events|cancel|decision|answer)')
-    after = after.replace(line, new)
+    # 이전 설치의 동작별 목록만 교체한다. 다른 인증 규칙과 전화 경로는 분리한다.
+    new = line
+    for actions in ('events|cancel', 'events|cancel|decision', 'events|cancel|decision|answer'):
+        legacy = 'runs(?:/[0-9a-fA-F-]{36}(?:/(?:' + actions + '))?)?'
+        new = new.replace(legacy, runs)
+    if new.count('|' + runs + ')') != 1:
+        raise SystemExit("알 수 없는 runs 규칙입니다. 기존 설정을 확인하세요.")
+    after = after.replace(line, new.replace('|' + runs, '|' + phone + '|' + runs))
 callback = """location = /kat/result {
         auth_basic off;
         limit_except POST { deny all; }
