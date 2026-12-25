@@ -3,6 +3,7 @@
 import asyncio
 import json
 import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -22,8 +23,12 @@ from tools.memory_lab import panel
 SPICY = "나는 매운 걸 못 먹어"
 
 
+def connect():
+    return TestClient(panel.create_app(), base_url="http://localhost", client=("127.0.0.1", 1234))
+
+
 @pytest.fixture
-def lab(monkeypatch):
+def storage(monkeypatch):
     storage = checkpoint.memory_storage()
 
     @asynccontextmanager
@@ -34,7 +39,11 @@ def lab(monkeypatch):
     monkeypatch.setenv("HEARTS_MEMORY", "1")
     for name in ("KAT_API_KEY", "TAVILY_API_KEY", "EXA_API_KEY", "PUBLIC_DATA_SERVICE_KEY"):
         monkeypatch.delenv(name, raising=False)
+    return storage
 
+
+@pytest.fixture
+def lab(storage, monkeypatch):
     def ask(message, **script):
         model = Script(seen=[], **script)
         monkeypatch.setattr(runs, "build_model", lambda mode: model)
@@ -46,9 +55,7 @@ def lab(monkeypatch):
         found = MemoryStore(storage.store, scope_for("local", "local"))
         asyncio.run(found.remember(uuid4(), memories))
 
-    with TestClient(
-        panel.create_app(), base_url="http://localhost", client=("127.0.0.1", 1234)
-    ) as client:
+    with connect() as client:
         client.ask, client.store = ask, store
         client.state = lambda: client.get("/memory-lab/state").json()
         yield client
@@ -157,6 +164,66 @@ def test_clock_returns_to_real_time_when_the_server_stops(lab):
         assert client.put("/memory-lab/clock", json=body).status_code == 204
         assert conversation.datetime is not datetime
     assert conversation.datetime is datetime
+
+
+def test_overlapping_runs_keep_their_own_records(lab, monkeypatch):
+    lab.store(Memory(text=SPICY, source="chat:old", about_user=True))
+    entered, release = threading.Event(), threading.Event()
+
+    def slow(mode):
+        entered.set()
+        release.wait(10)
+        return Script(seen=[])
+
+    monkeypatch.setattr(runs, "build_model", slow)
+    first = lab.post("/runs", json={"message": "먼저 물은 말", "mode": "bedrock"}).json()
+    try:
+        assert entered.wait(10)
+        lab.ask("나중에 물은 말")
+        before = lab.state()
+    finally:
+        release.set()
+    assert "result" in lab.get(f"/runs/{first['run_id']}/events").text
+    assert before["run"]["question"] == "나중에 물은 말"
+    assert before["run"]["memory"] == "on" and len(before["run"]["used"]) == 1
+    assert lab.state() == before
+
+
+def test_restarted_run_does_not_guess_which_memories_were_sent(storage, monkeypatch):
+    class Stuck(Script):
+        async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+            if not self.tool:
+                await asyncio.Event().wait()
+            return self._generate(messages)
+
+    def store(text):
+        memory = Memory(text=text, source="chat:old", about_user=True)
+        found = MemoryStore(storage.store, scope_for("local", "local"))
+        asyncio.run(found.remember(uuid4(), [memory]))
+
+    store(SPICY)
+    monkeypatch.setattr(runs, "build_model", lambda mode: Stuck(seen=[]))
+    with connect() as client:
+        body = {"to": "2026-12-28T09:00"}
+        assert client.put("/memory-lab/clock", json=body).status_code == 204
+        start = client.post("/runs", json={"message": "저녁 골라 줘", "mode": "bedrock"}).json()
+        deadline = time.monotonic() + 10
+        while not client.get("/memory-lab/state").json()["run"]["calls"]:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+    store("생선을 좋아해")
+    model = Script(seen=[])
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    with connect() as client:
+        assert "result" in client.get(f"/runs/{start['run_id']}/events").text
+        state = client.get("/memory-lab/state").json()
+    assert state["run"]["memory"] == "restored"
+    assert state["run"]["used"] == [] and state["run"]["at"] is None
+    assert not any(m["used"] for m in state["memories"])
+    received = [text for tool, text in model.seen if not tool]
+    assert received and [call[-1]["text"] for call in state["run"]["calls"]] == received
+    assert SPICY in received[0] and "생선을 좋아해" not in received[0]
 
 
 def test_failed_selection_is_not_shown_as_no_memories_used(lab):

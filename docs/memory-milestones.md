@@ -1364,7 +1364,7 @@ T · 선행: 없음
 
 **실험과 반례:** 공용 모드로 시작, 일반 개발 DB 주소, 서버를 켠 채 되돌리기, 만료 직전과 정각, 시각을 과거로 되돌리기, 재시작 뒤 기억 유지, 기억 선별 실패를 확인한다. 선별 실패를 “쓴 기억 없음”으로 보여 주면 실패다.
 
-**검증:** `uv run --locked pytest -q tests/memory/lab/test_mc54.py tests/runtime/test_shared_playground.py`. 화면은 로컬 서버에서 위 예시를 처음부터 끝까지 실행해 확인한다. 자동 시험은 모델 대역으로 실행하고 외부로 전송하지 않는다.
+**검증:** `uv run --locked pytest -q tests/memory/lab/test_mc54.py tests/memory/lab/test_mc54_panel.py tests/runtime/test_shared_playground.py`. 화면은 로컬 서버에서 위 예시를 처음부터 끝까지 실행해 확인한다. 자동 시험은 모델 대역으로 실행하고 외부로 전송하지 않는다.
 
 **완료 증거:** 단계마다 따로 병합할 수 있다. 1단계는 실행, 재시작, 되돌리기 결과를, 2단계는 예시 장면의 시각별 기억과 답을, 3단계는 소식별 수신 경로를 PR에 남긴다. 공용 서버 노출, 시험 전용이 아닌 DB 변경, 실제 외부 변경은 각각 0건이어야 한다.
 

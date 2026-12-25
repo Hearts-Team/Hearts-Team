@@ -34,6 +34,7 @@ const usedText = {
   off: "기억을 끄고 답했어요. AI에게 기억을 보내지 않았어요.",
   mock: "Mock은 기억을 쓰지 않아요.",
   pending: "기억을 고르는 중이에요.",
+  restored: "답변 중에 서버가 다시 켜져서 어떤 기억을 보냈는지 표시할 수 없어요. 아래 보낸 글이 있으면 거기서 확인하세요.",
   not_sent: "AI에게 답변을 요청하기 전에 멈췄어요. 기억을 고르다 실패했을 수 있으니 대화의 안내를 확인하세요.",
 };
 
@@ -125,7 +126,7 @@ function until(memory) {
 function sent(memory, run) {
   if (memory.used) return "예";
   if (memory.new) return "방금 저장";
-  return !run || ["pending", "not_sent"].includes(run.memory) ? "—" : "아니요";
+  return !run || ["pending", "not_sent", "restored"].includes(run.memory) ? "—" : "아니요";
 }
 
 function draw({memories, run}) {
@@ -150,7 +151,10 @@ function draw({memories, run}) {
   add(body, "h3", "가장 최근 질문");
   if (!run) return add(body, "p", "아직 질문하지 않았어요.", "muted");
   add(body, "p", run.question);
-  if (run.at) add(body, "p", korean(run.at) + "에 물은 것으로 했어요.", "muted");
+  // 제품은 보낼 기억이 있을 때만 오늘 날짜를 함께 보낸다.
+  if (run.at) add(body, "p", run.used.length
+    ? korean(run.at) + "에 물은 것으로 했어요."
+    : "날짜를 옮겼지만, 보낸 기억이 없어서 AI에게 옮긴 날짜도 보내지 않았어요.", "muted");
   add(body, "p", usedText[run.memory] ?? (run.used.length
     ? "기억 " + run.used.length + "개를 골라 AI에게 보냈어요. 답에 반영했는지는 답을 읽고 확인하세요."
     : "기억을 살펴봤지만 이 질문에 맞는 것이 없어 보내지 않았어요."), "muted");

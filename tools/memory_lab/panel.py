@@ -1,6 +1,6 @@
 """로컬 Playground에 저장된 기억과 모델에 보낸 글을 보여 주고, 기억과 시각을 바꾸는 패널을 더한다.
 
-기억과 보낸 글은 읽기만 한다. 보낸 글은 가장 최근 실행의 것만 서버 메모리에 둔다.
+기억과 보낸 글은 읽기만 한다. 보낸 글은 서버가 실행 기록을 갖고 있는 동안만 메모리에 둔다.
 """
 
 import os
@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 from unittest.mock import patch
-from uuid import UUID
+from weakref import WeakKeyDictionary
 
 from fastapi import APIRouter, Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
@@ -25,6 +25,7 @@ from app.memory.extraction import SEOUL
 from app.memory.store import MemoryStore, is_active
 from app.playground import WEB, install_playground
 from app.runtime import runs
+from app.runtime.trace import RunTrace
 from tools.memory_lab.clock import virtual_clock
 
 SCRIPT = Path(__file__).with_name("panel.js")
@@ -33,8 +34,7 @@ SCRIPT = Path(__file__).with_name("panel.js")
 class Sent(BaseCallbackHandler):
     """한 실행에서 고른 기억과 모델 호출마다 보낸 글."""
 
-    def __init__(self, run_id: UUID, memories: list[Memory] | None, at: datetime | None):
-        self.run_id = run_id
+    def __init__(self, memories: list[Memory] | None, at: datetime | None):
         # 가상 시각에 물었으면 그 시각이다.
         self.at = at
         # None은 기억을 쓰지 않은 실행이고, 빈 목록은 고른 기억이 없는 실행이다.
@@ -58,35 +58,38 @@ register_configure_hook(recording, inheritable=True)
 
 
 def describe(run: runs.Run, sent: Sent | None) -> dict[str, Any]:
-    if sent is None or sent.run_id != run.id:
-        # 기억을 고르다 실패한 실행을 "쓴 기억 없음"으로 보여 주지 않는다.
-        memory = "not_sent" if run.result else "pending"
-        return {"question": run.task.goal, "memory": memory, "at": None, "used": [], "calls": []}
+    known = sent is not None and not run.restored
     if run.mode == "mock":
         memory = "mock"
+    elif run.restored:
+        # 기억은 다시 고르지만 모델에는 재시작 전에 저장한 글이 갈 수 있다.
+        memory = "restored"
+    elif sent is None:
+        # 기억을 고르다 실패한 실행을 "쓴 기억 없음"으로 보여 주지 않는다.
+        memory = "not_sent" if run.result else "pending"
     else:
         memory = "off" if sent.memories is None else "on"
     return {
         "question": run.task.goal,
         "memory": memory,
-        "at": sent.at,
-        "used": [m.model_dump(mode="json") for m in sent.memories or []],
-        "calls": sent.calls,
+        "at": sent.at if known else None,
+        "used": [m.model_dump(mode="json") for m in sent.memories or []] if known else [],
+        "calls": sent.calls if sent else [],
     }
 
 
 def create_app() -> FastAPI:
-    latest: Sent | None = None
+    # 겹친 실행의 기록이 섞이지 않게 실행마다 둔다. 서버가 실행을 버리면 함께 사라진다.
+    records: WeakKeyDictionary[RunTrace, Sent] = WeakKeyDictionary()
     at: datetime | None = None
     clock = ExitStack()
 
     class RecordedRuntime(runs.AgentRuntime):
         async def run(self, task, *, trace=None, context=None, decision=None, **kwargs):
-            nonlocal latest
             # 승인 뒤에 이어 가는 실행에는 처음 고른 기억이 다시 넘어오지 않는다.
-            if decision is None:
-                latest = Sent(trace.run_id, None if context is None else context.memories, at)
-            token = recording.set(latest if latest and latest.run_id == trace.run_id else None)
+            if decision is None or trace not in records:
+                records[trace] = Sent(None if context is None else context.memories, at)
+            token = recording.set(records[trace])
             try:
                 return await super().run(
                     task, trace=trace, context=context, decision=decision, **kwargs
@@ -116,19 +119,20 @@ def create_app() -> FastAPI:
         now = at or datetime.now(UTC)
         stored = await MemoryStore(request.state.storage.store, request.state.scope).load()
         run = next(reversed(request.state.runs.values()), None)
-        view = describe(run, latest) if run else None
-        used = latest.memories or [] if view and view["used"] else []
+        view = describe(run, records.get(run.trace) if run.trace else None) if run else None
+        used = view["used"] if view else []
         return {
             "enabled": conversation.enabled(),
             "at": at,
             "memories": [
-                m.model_dump(mode="json")
+                row
                 | {
                     "expired": not is_active(m, now),
-                    "used": m in used,
+                    "used": row in used,
                     "new": run is not None and m.source == f"chat:{run.id}",
                 }
                 for m in stored.values()
+                for row in [m.model_dump(mode="json")]
             ],
             "run": view,
         }
