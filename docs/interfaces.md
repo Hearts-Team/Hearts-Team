@@ -289,7 +289,7 @@ result = await runtime.run(task, on_event=events.append)
 
 | 요청 | 동작 |
 | --- | --- |
-| `POST /runs` | `{"message":"화요일 일정 알려 줘","mode":"mock"}`를 보내면 202와 서버가 발급한 run_id, task_id를 반환합니다. |
+| `POST /runs` | `{"message":"화요일 일정 알려 줘","mode":"mock"}`를 보내면 최초 저장을 확인한 뒤 202와 서버가 발급한 run_id, task_id를 반환합니다. 저장 여부를 확인할 수 없으면 503을 반환합니다. |
 | `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. 추가 질문은 `waiting_clarification`과 `clarification`에서 확인합니다. 승인 대기 중에는 `status`가 `waiting_approval`이고 `approval`에 승인안이 있습니다. |
 | `GET /runs/{run_id}/events` | SSE로 AgentEvent, 공개 검색 진행 상황, 추가 질문 알림, 승인 요청, 요청한 음성 출력을 보내고 마지막에 `result`로 조회 응답을 보냅니다. |
 | `POST /runs/{run_id}/answer` | [추가 질문](#추가-질문)에 답합니다. 실행 소유자가 현재 질문 ID와 답변을 하나만 보냅니다. |
@@ -300,7 +300,10 @@ result = await runtime.run(task, on_event=events.append)
 - Playground, `POST /runs` 및 `POST /api/runs`에서 `mode`를 생략하면 [서버 기본 모델](../README.md#hearts-agent-playground)을 사용합니다. `GET /config`의 `default_mode`가 `openai`면 `openai_model`, `bedrock`이면 `bedrock_model`을 확인하세요. `mode`를 명시하면 요청한 제공자를 사용하며 `mock`은 오프라인 가상 일정입니다.
 - `GET /config`의 `openai_model`은 서버 키가 설정되면 모델 ID를 반환하며 비어 있으면 `null`입니다. 키 유효성이나 모델 접근 권한은 실제 호출 시 확인됩니다. 설정 오류나 요청 제한 시 자동으로 다른 제공자에게 보내지 않습니다. 승인 대기 실행은 저장된 모드와 모델 선택을 복원합니다.
 - `openai_auto=true`이면 `openai_model`은 기본 후보이며 [자동 선택](development.md#자동-선택)으로 역할마다 모델이 달라질 수 있습니다. 모델 호출을 생략한 계산도 `task_completed`와 `result`를 받으며 `summary.model_calls`는 0입니다.
-- 질문은 1~4,000자입니다. 요청마다 독립된 Task와 실행 ID를 만들며, 런타임에 같은 실행 ID를 전달합니다.
+- 질문은 1~4,000자입니다. 기본적으로 매번 새 Task와 실행 ID를 만듭니다. 모델과 도구는 최초 저장이 확인된 뒤에만 실행합니다. 202는 접수를 뜻하며, 최종 결과는 조회나 SSE로 확인합니다.
+- 응답이 끊기거나 503을 받았을 때 재전송하려면 최초 요청부터 본문에 임의의 UUID인 `request_id`를 넣고 같은 값을 사용하세요. 같은 소유자가 같은 ID와 내용으로 다시 보내면 저장 중에는 첫 저장을 함께 기다리고, 접수된 실행 기록이 있으면 같은 실행의 현재 상태를 반환합니다. 같은 ID로 메시지·모드·유효한 음성 설정을 바꾸면 409입니다.
+- 503을 받아도 DB에 첫 기록이 남아 있을 수 있습니다. 서버가 재시작되면 저장된 미완료 실행을 복원하며 같은 `request_id`도 유지합니다. 종료 기록이 메모리에서 제거되거나 종료 후 서버가 재시작되면 같은 ID로 새 실행이 만들어질 수 있습니다.
+- Playground는 접수 응답을 확인하지 못한 뒤 같은 탭에서 같은 모델과 내용으로 바로 다시 보낼 때만 요청 ID를 재사용합니다. 자동으로 다시 보내지 않습니다. 새 대화나 새로고침을 하면 접수용 ID는 사라집니다.
 - SSE의 `id`는 실행 안에서 1부터 증가합니다. 각 구독자는 마지막으로 처리한 `id`를 `Last-Event-ID`로 보내 그다음 이벤트부터 받을 수 있습니다. 헤더를 생략하면 처음부터 전달합니다. 한 구독자가 연결을 닫아도 실행과 다른 구독은 계속됩니다.
 - Playground에서 `POST /runs`의 접수 응답을 받은 뒤 같은 탭을 새로고침하면 [저장한 실행 ID](privacy.md#실행-이어보기)로 `GET /runs/{run_id}`를 호출합니다. 진행 중이면 현재 상태와 질문·승인 카드를 표시하고 SSE를 처음부터 다시 받아 실행 추적을 채웁니다. 그사이 끝났다면 조회한 결과를 한 번 표시합니다. 최초 요청, 답변, 승인 결정은 다시 보내지 않습니다.
 - 실행 ID를 받기 전에 새로고침하면 자동으로 이어볼 수 없습니다. 서버에 일시적으로 연결할 수 없으면 다시 새로고침해 같은 실행을 조회할 수 있습니다.

@@ -1,9 +1,11 @@
 """중단 후 재개할 실행 상태 저장."""
 
+import asyncio
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from uuid import UUID
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
@@ -14,6 +16,7 @@ from langgraph.store.postgres.aio import AsyncPostgresStore
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
+from app.contracts import Scope
 from app.core.key_usage import UsageLedger
 from app.core.quota import QuotaManager
 
@@ -32,6 +35,22 @@ class Storage:
     activities: ActivityHistory = field(default_factory=ActivityHistory)
     usage: UsageLedger = field(default_factory=UsageLedger)
     quotas: QuotaManager = field(default_factory=QuotaManager)
+    # 저장 여부를 모르는 행만 추적한다. 요청 본문과 실행 객체는 보관하지 않는다.
+    unconfirmed: dict[tuple[Scope, UUID], tuple[UUID, asyncio.TimerHandle]] = field(
+        default_factory=dict, repr=False
+    )
+
+    def remember_unconfirmed(self, scope: Scope, request_id: UUID, run_id: UUID) -> None:
+        key = (scope, request_id)
+        self.forget_unconfirmed(scope, request_id)
+        timer = asyncio.get_running_loop().call_later(
+            RETENTION_MINUTES * 60, self.unconfirmed.pop, key, None
+        )
+        self.unconfirmed[key] = run_id, timer
+
+    def forget_unconfirmed(self, scope: Scope, request_id: UUID) -> None:
+        if previous := self.unconfirmed.pop((scope, request_id), None):
+            previous[1].cancel()
 
 
 def memory_storage() -> Storage:

@@ -137,6 +137,7 @@ class RunRecord(BaseModel):
     """재시작 후 실행을 이어 가는 데 필요한 값. 대화와 도구 결과는 checkpointer가 저장한다."""
 
     run_id: UUID
+    request_id: UUID | None = None
     task: Task
     mode: Mode
     # 기존 기록에는 선택값이 없으므로 기존 Bedrock 설정을 사용한다.
@@ -185,11 +186,17 @@ class Run:
         voice_character: VoiceCharacter = "woman",
         phone: PhoneService | None = None,
         storage: Storage | None = None,
+        request_id: UUID | None = None,
         log_key_id: UUID | None = None,
         usage_key_id: UUID | None = None,
     ):
         task = Task(task_id=uuid4(), scope=scope, source="user", goal=message)
-        self._setup(uuid4(), task, mode, voice_character if voice else None, phone, storage)
+        # 응답과 재조회가 모두 끊긴 시도는 모델 호출 전이다. 다시 써도 한 행만 남긴다.
+        prior = storage.unconfirmed.get((scope, request_id)) if storage and request_id else None
+        run_id = prior[0] if prior else uuid4()
+        self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
+        self.request_id = request_id
+        self.accepted = False
         self.log_key_id = log_key_id
         self.usage_key_id = usage_key_id
         self.bedrock_preset = bedrock_preset() if mode == "bedrock" else None
@@ -245,6 +252,8 @@ class Run:
     def restore(cls, record: RunRecord, phone: PhoneService | None, storage: Storage) -> "Run":
         run = cls.__new__(cls)
         run._setup(record.run_id, record.task, record.mode, record.voice_character, phone, storage)
+        run.request_id = record.request_id
+        run.accepted = True
         run.log_key_id = record.log_key_id
         run.usage_key_id = record.usage_key_id
         run.bedrock_preset = record.bedrock_preset
@@ -399,21 +408,33 @@ class Run:
     def _lookup(self, day: str, result: str) -> None:
         self.lookups.append(Lookup(input={"day": day}, output=result))
 
+    async def _stored(self, expected: dict) -> bool | None:
+        """쓰기 응답만 유실됐을 수 있다. 같은 ID의 다른 단계는 성공으로 보지 않는다."""
+        try:
+            saved = await self.storage.store.aget(RUNS, str(self.id))
+        except Exception:
+            return None
+        return saved is not None and saved.value == expected
+
     async def _save(self) -> None:
         async with self._save_lock:
             if self._ending is not None or self._cancellation is not None:
                 return
             # store에 전달한 쓰기는 worker를 취소해도 진행될 수 있다. 먼저 끝난 뒤 잠금을 넘긴다.
-            record = self._recovery_record()
-            write = asyncio.create_task(
-                self.storage.store.aput(RUNS, str(self.id), record.model_dump(mode="json"))
-            )
+            record = self._recovery_record().model_dump(mode="json")
+            write = asyncio.create_task(self.storage.store.aput(RUNS, str(self.id), record))
             try:
                 await asyncio.shield(write)
-            except asyncio.CancelledError:
-                await asyncio.gather(write, return_exceptions=True)
-                raise
-            except Exception:
+            except (Exception, asyncio.CancelledError):
+                if asyncio.current_task().cancelling():
+                    await asyncio.gather(write, return_exceptions=True)
+                    raise
+                if not self.accepted:
+                    confirmed = await self._stored(record)
+                    if confirmed:
+                        return
+                    if confirmed is None and self.request_id is not None:
+                        self.storage.remember_unconfirmed(self.task.scope, self.request_id, self.id)
                 if self.trace:
                     self.trace.log.event("checkpoint", "failed", error_code="SAVE_FAILED")
                 raise
@@ -423,6 +444,7 @@ class Run:
         voice = (i for i, e in enumerate(self.events) if e.startswith("event: sentence\n"))
         return RunRecord(
             run_id=self.id,
+            request_id=self.request_id,
             task=self.task,
             mode=self.mode,
             bedrock_preset=self.bedrock_preset,
@@ -510,12 +532,7 @@ class Run:
             try:
                 await self.storage.store.aput(RUNS, key, marker)
             except Exception:
-                # 쓰기가 반영된 뒤 응답만 유실되었을 수도 있다.
-                try:
-                    saved = await self.storage.store.aget(RUNS, key)
-                except Exception:
-                    saved = None
-                if saved is None or saved.value != marker:
+                if not await self._stored(marker):
                     logger.warning("실행 종료 저장 미확정")
                     # DB 복구 뒤에는 종료 저장만 다시 시도한다. 작업을 다시 시작하지 않는다.
                     if not self.suspending:
@@ -633,9 +650,16 @@ class Run:
 
     async def _execute(self) -> None:
         try:
-            # 재시작해도 같은 승인 결정이나 답변으로 이어지도록 저장 후 접수를 알린다.
+            # 신규 실행과 승인 결정, 답변 모두 복원할 수 있는 상태에서만 접수를 알린다.
             await self._save()
+            if self._cancellation is not None or self._ending is not None:
+                return
             self._saved.set_result(None)
+            if not self.accepted and self.request_id is not None:
+                self.storage.forget_unconfirmed(self.task.scope, self.request_id)
+            self.accepted = True
+            if self.suspending:
+                return
             if reason := await self._unsafe_checkpoint():
                 await self._finish(TaskStatus.FAILED, reason)
                 return
@@ -749,11 +773,15 @@ class Run:
                 return
             await self._complete(result)
         except asyncio.CancelledError:
-            if not self.suspending and self._cancellation is None:
+            if self.accepted and not self.suspending and self._cancellation is None:
                 await self._finish(TaskStatus.CANCELLED, "실행을 중지했습니다.")
         except (OpenAIConfigError, BedrockConfigError) as exc:
             await self._finish(TaskStatus.FAILED, str(exc))
         except Exception as exc:
+            # 접수 전 실패는 실행 결과나 활동이 아니다. 종료 저장 재시도도 예약하지 않는다.
+            if not self.accepted:
+                logger.warning("실행 접수 저장 미확정 (%s)", type(exc).__name__)
+                return
             # 그래프가 노드 중단을 일반 예외로 전달해도 서버 종료 중에는 복원 기록을 유지한다.
             if self.suspending and asyncio.current_task().cancelling():
                 return
@@ -889,6 +917,10 @@ class Run:
         self.suspending = True
         if self._cancellation is not None:
             await asyncio.shield(self._cancellation)
+        if not self.accepted and self._ending is None:
+            # 최초 저장만 마치고 종료한다. 실패한 요청을 종료 시점에 새로 저장하지 않는다.
+            await self.wait_saved()
+            return
         if self._ending is not None:
             await self._commit_end()
             return

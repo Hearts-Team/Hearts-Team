@@ -1,4 +1,4 @@
-"""결정 저장 전후와 도구 실행 도중에 서버를 강제 종료하고 같은 PostgreSQL로 복원한다."""
+"""신규 접수·결정 저장·도구 실행 도중에 서버를 강제 종료하고 같은 PostgreSQL로 복원한다."""
 
 import asyncio
 import json
@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -57,6 +58,9 @@ def serve(pipe, calls, cut):
     model = script([call(amount=3)], "done") if cut else script("done")
     patch = pytest.MonkeyPatch()
     use(patch, model, spec)
+    if cut == "accepted":
+        # 최초 저장 직후부터 모델과 도구를 멈추고 실제 HTTP 응답은 내보낸다.
+        patch.setattr(runs.Run, "_unsafe_checkpoint", asyncio.Event().wait)
     if cut in {"cancel", "cleanup"}:
         patch.setattr(AsyncPostgresSaver, "adelete_thread", AsyncMock(side_effect=TimeoutError))
     if cut in {"before_marker", "after_marker"}:
@@ -142,6 +146,43 @@ def wait_for(client, path, status):
 def postgres():
     with db.connect(Path(os.environ[db.TEST_STATE]), os.environ[db.TEST_URL]) as connection:
         yield connection
+
+
+def test_new_run_survives_crash_immediately_after_202(postgres, tmp_path):
+    calls = tmp_path / "calls.jsonl"
+    calls.touch()
+    body = {"message": "보내 줘", "mode": "mock", "request_id": str(uuid4())}
+    with server(calls, "accepted") as (client, process, _):
+        response = client.post("/runs", json=body)
+        assert response.status_code == 202
+        process.kill()
+        process.join(5)
+        assert process.exitcode == -signal.SIGKILL
+
+    view = response.json()
+    run_id = view["run_id"]
+    records = (
+        "SELECT key, value FROM runtime.store WHERE prefix = 'runs' AND value->>'request_id' = %s"
+    )
+    ((key, saved),) = postgres.execute(records, (body["request_id"],)).fetchall()
+    assert key == run_id and saved["task"]["task_id"] == view["task_id"]
+    assert not saved["waiting"] and not saved["approval"]
+    assert calls.read_text() == ""
+
+    with server(calls, "resume") as (client, _, _):
+        path = f"/runs/{run_id}"
+        pending = wait_for(client, path, "waiting_approval")
+        retry = client.post("/runs", json=body)
+        assert retry.status_code == 202 and retry.json()["run_id"] == run_id
+        assert retry.json()["approval"] == pending
+        decision = {"approval_id": pending["approval_id"], "approve": True}
+        assert client.post(path + "/decision", json=decision).status_code == 200
+        wait_for(client, path, "completed")
+
+    assert [json.loads(line) for line in calls.read_text().splitlines()] == [
+        [pending["action"]["operation_id"], {"amount": 3, "memo": ""}]
+    ]
+    assert not postgres.execute(records, (body["request_id"],)).fetchall()
 
 
 @pytest.mark.parametrize(
