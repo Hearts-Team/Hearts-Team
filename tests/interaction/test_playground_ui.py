@@ -21,7 +21,7 @@ def playground():
     errors = []
 
     def respond(route):
-        path = urlsplit(route.request.url).path
+        path = urlsplit(route.request.url).path.removeprefix("/admin")
         if path in {"/", "/style.css", "/playground.js", "/heart.svg", "/mascot.svg"}:
             route.fulfill(path=WEB / (path[1:] or "index.html"))
         elif path == "/config":
@@ -58,8 +58,9 @@ def playground():
         page.route("**/*", respond)
         # 테스트가 지정한 순서대로만 이벤트를 보낸다. 실제 서버나 외부 링크에 접속하지 않는다.
         page.add_init_script("""
+            window.subscriptions = [];
             window.EventSource = class extends EventTarget {
-              constructor() { super(); window.stream = this; }
+              constructor(url) { super(); window.subscriptions.push(url); window.stream = this; }
               close() { if (window.stream === this) window.stream = null; }
               send(name, value) {
                 const event = new MessageEvent(name, {data: JSON.stringify(value)});
@@ -83,6 +84,152 @@ def start(page, message):
 
 def emit(page, event, data):
     page.evaluate("([name, value]) => stream.send(name, value)", [event, data])
+
+
+def reload_playground(page):
+    page.reload()
+    page.locator("#connection.ready").wait_for()
+
+
+@pytest.mark.parametrize("base", ["", "/admin"])
+def test_reload_resumes_running_run_without_resubmitting(playground, base):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    if base:
+        page.goto(page.url + "admin/")
+        page.locator("#connection.ready").wait_for()
+    requests = []
+
+    def track(request):
+        path = urlsplit(request.url).path
+        if "/runs" in path:
+            requests.append((request.method, path))
+
+    page.on("request", track)
+    page.locator("#mode").select_option("openai")
+    view["mode"] = "openai"
+    start(page, "저장하지 않을 요청")
+    assert page.evaluate("({...sessionStorage})") == {"hearts-run" + base: "r1"}
+    assert page.evaluate("({...localStorage})") == {}
+
+    view["progress_preview"] = {"stage": "tool", "title": "도구 실행 중"}
+    # 다른 탭의 대기 기록보다 현재 탭의 실행이 우선한다.
+    page.evaluate("key => localStorage.setItem(key, 'r2')", "hearts-run" + base)
+    reload_playground(page)
+    assert requests == [("POST", base + "/runs"), ("GET", base + "/runs/r1")]
+    assert page.evaluate("subscriptions") == [base + "/runs/r1/events"]
+    expect(page.locator("#mode")).to_have_value("openai")
+    expect(page.locator(".progress-preview")).to_contain_text("도구 실행 중")
+    expect(page.get_by_role("button", name="실행 중지")).to_be_enabled()
+    # 다른 탭에서 응답을 기다리는 실행은 이 탭의 완료나 새 대화가 지우면 안 된다.
+    emit(page, "result", {"run_id": "r1", "status": "completed", "message": "조회 완료"})
+    expect(page.locator(".answer")).to_have_text(["조회 완료"])
+    assert page.evaluate("({...sessionStorage})") == {}
+    page.locator("#reset").click()
+    assert page.evaluate("({...localStorage})") == {"hearts-run" + base: "r2"}
+
+
+def test_reset_idle_tab_preserves_another_tabs_waiting_run(playground):
+    page, _, _ = playground
+    page.evaluate("localStorage.setItem('hearts-run', 'r2')")
+    page.locator("#reset").click()
+    assert page.evaluate("localStorage.getItem('hearts-run')") == "r2"
+
+
+def test_reload_can_cancel_the_original_run(playground):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    view["mode"] = "mock"
+    start(page, "실행 도중 새로고침")
+    reload_playground(page)
+    result = {"run_id": "r1", "status": "cancelled", "message": "실행 중지"}
+    page.route("**/runs/r1/cancel", lambda route: route.fulfill(json=result))
+    with page.expect_request("**/runs/r1/cancel") as cancel:
+        page.get_by_role("button", name="실행 중지").click()
+    assert cancel.value.method == "POST"
+    emit(page, "result", result)
+    expect(page.locator(".answer")).to_have_text("실행 중지")
+    assert page.evaluate("sessionStorage.getItem('hearts-run')") is None
+
+
+def test_reload_shows_finished_run_once_without_subscribing(playground):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    start(page, "완료 직전 새로고침")
+    view.update(mode="mock", status="completed", message="처리 완료")
+    reload_playground(page)
+    expect(page.locator(".answer")).to_have_text(["처리 완료"])
+    expect(page.locator("#question")).to_be_enabled()
+    assert page.evaluate("subscriptions") == []
+    assert page.evaluate("sessionStorage.getItem('hearts-run')") is None
+    reload_playground(page)
+    expect(page.locator(".answer")).to_have_count(0)
+
+
+@pytest.mark.parametrize(
+    ("status", "reset"), [(403, False), (404, False), (422, False), (503, False), (503, True)]
+)
+def test_reload_retries_only_temporary_failures_unless_reset(playground, status, reset):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    view["mode"] = "mock"
+    start(page, "실행 조회")
+    page.route(
+        "**/runs/r1",
+        lambda route: route.fulfill(status=status, json={"detail": "조회 실패"}),
+        times=1,
+    )
+    reload_playground(page)
+    expect(page.locator("#hint.error")).to_be_visible()
+    expect(page.locator("#question")).to_be_enabled()
+    assert page.evaluate("subscriptions") == []
+    expected = "r1" if status == 503 else None
+    assert page.evaluate("sessionStorage.getItem('hearts-run')") == expected
+    if reset:
+        page.locator("#reset").click()
+        assert page.evaluate("sessionStorage.getItem('hearts-run')") is None
+    reload_playground(page)
+    assert page.evaluate("subscriptions") == (
+        ["/runs/r1/events"] if status == 503 and not reset else []
+    )
+
+
+def test_blocked_storage_still_allows_live_results(playground):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    page.route(
+        "**/config",
+        lambda route: route.fulfill(json={"default_mode": "mock", "phone_enabled": True}),
+    )
+    page.add_init_script("""
+        for (const key of ["sessionStorage", "localStorage"]) {
+          Object.defineProperty(window, key, {get() { throw new DOMException("blocked", "SecurityError"); }});
+        }
+    """)
+    reload_playground(page)
+    start(page, "저장소 차단")
+    emit(page, "result", {"run_id": "r1", "status": "completed", "message": "조회 완료"})
+    expect(page.locator(".answer")).to_have_text("조회 완료")
+
+
+def test_logout_forgets_running_run_before_redirect(playground):
+    page, _, _ = playground
+    config = {"default_mode": "mock", "shared": True, "web_session": True}
+    page.route("**/config", lambda route: route.fulfill(json=config))
+    page.route("**/logout", lambda route: route.fulfill(status=204))
+    reload_playground(page)
+    start(page, "로그아웃 전 요청")
+    assert page.evaluate("sessionStorage.getItem('hearts-run')") == "r1"
+    with page.expect_event("framenavigated"):
+        page.locator("#logout").click()
+    page.locator("#connection.ready").wait_for()
+    assert page.evaluate("sessionStorage.getItem('hearts-run')") is None
+    assert page.evaluate("subscriptions") == []
 
 
 def test_usage_stays_with_each_answer(playground):
@@ -322,6 +469,7 @@ def test_generic_approval_card(playground):
     )
     start(page, "회의실 변경")
     view.update(
+        mode="mock",
         status="waiting_approval",
         progress_preview={"title": "승인 대기", "stage": "waiting_approval"},
         approval={
@@ -336,6 +484,10 @@ def test_generic_approval_card(playground):
     emit(page, "approval", event)
     card = page.locator(".approval-preview")
     expect(card).to_contain_text("변경 전 A")
+    assert page.evaluate("({...localStorage})") == {"hearts-run": "r1"}
+    page.evaluate("sessionStorage.removeItem('hearts-run')")
+    reload_playground(page)
+    expect(card).to_have_count(1)
     expect(card).to_contain_text("변경 후 <b>B</b>")
     expect(card).not_to_contain_text("hidden-id")
     memo = card.get_by_label("목적")

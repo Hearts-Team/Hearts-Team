@@ -416,8 +416,35 @@ function showSources(run, result) {
   run.answer.after(sources);
 }
 
-// 추가 질문 또는 승인 대기 중 새로고침하면 이 실행을 다시 조회한다.
+// 일반 실행은 탭별로, 추가 질문·승인 대기는 기존처럼 같은 브라우저에서도 이어 본다.
 const savedRun = "hearts-run" + base;
+
+function storedId(key, shared = false) {
+  try {
+    return (shared ? localStorage : sessionStorage).getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+const previousRun = storedId(savedRun) || storedId(savedRun, true);
+
+function rememberRun(id, waiting = false) {
+  try {
+    sessionStorage.setItem(savedRun, id);
+    if (waiting) localStorage.setItem(savedRun, id);
+  } catch { /* 저장소를 사용할 수 없어도 이미 접수한 실행을 계속 구독한다. */ }
+}
+
+function forgetRun(id) {
+  if (!id) return;
+  try {
+    // 다른 탭이 응답을 기다리는 실행을 지우지 않는다.
+    if (storedId(savedRun) === id) sessionStorage.removeItem(savedRun);
+    if (storedId(savedRun, true) === id) localStorage.removeItem(savedRun);
+  } catch { /* 브라우저 저장소가 차단된 경우 */ }
+}
+
 // 수동 전화 화면과 preview 도입 전에 저장된 승인안에만 쓴다.
 const phoneInputs = [
   {key:"objective", label:"목적", max_length:1000, required:true},
@@ -531,7 +558,7 @@ function showQuestion(run, question) {
     try {
       received(await api(run.path));
     } catch (err) {
-      if (err.status === 404) return finish(run, {status:"failed", message:"실행 기록이 없습니다."});
+      if (err.status === 404) return finish(run, {run_id:run.id, status:"failed", message:"실행 기록이 없습니다."});
       setTimeout(check, 2500);
     }
   };
@@ -818,7 +845,7 @@ $("#phone").onclick = () => {
 
 function finish(run, result) {
   if (current !== run || !busy) return;
-  if (result.run_id) localStorage.removeItem(savedRun);
+  if (result.run_id) forgetRun(result.run_id);
   run.stream?.close();
   clearTimeout(run.refreshTimer);
   run.result = result;
@@ -853,17 +880,17 @@ function subscribe(run) {
   run.stream = stream;
   stream.onmessage = event => record(run, JSON.parse(event.data));
   stream.addEventListener("search", event => showSearch(run, JSON.parse(event.data).search));
-  const onWaiting = event => {
+  const onWaiting = () => {
     if (current !== run || !busy || run.stream !== stream) return;
-    const {run_id} = JSON.parse(event.data);
-    // 같은 브라우저에서 질문·승인을 이어 갈 수 있도록 실행 ID만 저장한다.
-    localStorage.setItem(savedRun, run_id);
     const request = ++run.waitVersion;
     const load = async () => {
       if (current !== run || !busy || run.stream !== stream || request !== run.waitVersion) return;
       try {
         const view = await api(run.path);
         if (current === run && busy && run.stream === stream && request === run.waitVersion) {
+          if (view.status === "waiting_approval" || view.status === "waiting_clarification") {
+            rememberRun(run.id, true);
+          }
           showPreviews(run, view);
           if (view.approval) showApproval(run, view.approval);
         }
@@ -890,8 +917,7 @@ function subscribe(run) {
       showPreviews(run, state);
     } catch (err) {
       if (err.status === 404) {
-        localStorage.removeItem(savedRun);
-        return finish(run, {status:"failed", message:"서버에 실행 기록이 없습니다. 다시 요청해 주세요."});
+        return finish(run, {run_id:run.id, status:"failed", message:"서버에 실행 기록이 없습니다. 다시 요청해 주세요."});
       }
     }
     if (++run.retries > 20) {
@@ -949,6 +975,18 @@ function beginRun(message) {
   return run;
 }
 
+function attachRun(run, state) {
+  run.id = state.run_id;
+  run.path = "/runs/" + run.id;
+  if (!activeStatuses.includes(state.status)) return finish(run, state);
+  rememberRun(run.id, state.status !== "running");
+  showPreviews(run, state);
+  showSearch(run, state.search);
+  if (state.approval) showApproval(run, state.approval);
+  updateControls();
+  subscribe(run);
+}
+
 async function start(message) {
   if (!message || busy || phoneActive) return;
   if (mode.value !== "mock" && !selectedModel()) {
@@ -961,10 +999,7 @@ async function start(message) {
       method:"POST", headers:{"Content-Type":"application/json"},
       body:JSON.stringify({message, mode:run.mode}),
     });
-    run.path = "/runs/" + data.run_id;
-    showPreviews(run, data);
-    updateControls();
-    subscribe(run);
+    attachRun(run, data);
   } catch (err) {
     finish(run, {status:"failed", message:err.message});
   }
@@ -1003,6 +1038,7 @@ for (const button of document.querySelectorAll(".prompts button")) {
 }
 mode.onchange = () => { showHint(); updateControls(); };
 $("#reset").onclick = () => {
+  forgetRun(current?.id ?? previousRun);
   current = null;
   $("#history").replaceChildren();
   $("#welcome").hidden = false;
@@ -1358,31 +1394,37 @@ matchMedia("(max-width:850px)").onchange = () => toggleTrace(false);
 document.addEventListener("keydown", event => {
   if (event.key === "Escape" && $("aside").classList.contains("open") && !$("dialog").open) toggleTrace(false);
 });
+
+async function restoreRun(id) {
+  let state;
+  try {
+    state = await api("/runs/" + encodeURIComponent(id));
+  } catch (err) {
+    if ([403, 404, 422].includes(err.status)) {
+      forgetRun(id);
+      return "이전 실행 기록이 만료되었거나 조회할 수 없습니다.";
+    }
+    return "이전 실행을 확인하지 못했습니다. 새로고침하면 다시 조회합니다.";
+  }
+  if (busy || phoneActive) return;
+  mode.value = state.mode;
+  attachRun(beginRun(), state);
+}
+
+let restoreHint;
+if (previousRun) {
+  $("#chat").inert = true;
+  $("#connection").textContent = "이전 실행 확인 중";
+}
 try {
   config = await api("/config");
   mode.value = config.default_mode;
   $("#phone").hidden = !config.phone_enabled;
-  const previousRun = localStorage.getItem(savedRun);
-  if (previousRun) {
-    // 사용자 응답을 기다리던 실행을 다시 구독한다. 작성한 내용은 저장하지 않는다.
-    try {
-      const state = await api("/runs/" + encodeURIComponent(previousRun));
-      if (!busy && !phoneActive) {
-        mode.value = state.mode;
-        const run = beginRun();
-        run.path = "/runs/" + state.run_id;
-        showPreviews(run, state);
-        if (state.status === "waiting_approval" && state.approval) showApproval(run, state.approval);
-        updateControls();
-        subscribe(run);
-      }
-    } catch (err) {
-      if (err.status === 404) localStorage.removeItem(savedRun);
-    }
-  }
-  if (!busy && config.phone_enabled && sessionStorage.getItem(savedCall)) {
-    try { showPhone(await api("/phone-calls/" + sessionStorage.getItem(savedCall))); }
-    catch { sessionStorage.removeItem(savedCall); showHint("이전 전화 상태는 KAT 콘솔에서 확인하세요."); }
+  if (previousRun) restoreHint = await restoreRun(previousRun);
+  const previousCall = !busy && config.phone_enabled && storedId(savedCall);
+  if (previousCall) {
+    try { showPhone(await api("/phone-calls/" + previousCall)); }
+    catch { sessionStorage.removeItem(savedCall); restoreHint = "이전 전화 상태는 KAT 콘솔에서 확인하세요."; }
   }
   $("#logout").hidden = !config.web_session;
   $("#connection").textContent = config.shared ? "공용 개발 서버 연결됨" : "로컬 서버 연결됨";
@@ -1390,13 +1432,16 @@ try {
 } catch {
   $("#connection").textContent = "연결 실패";
   $("#connection").classList.add("failed");
+} finally {
+  if (previousRun) $("#chat").inert = false;
 }
-showHint();
+showHint(restoreHint);
 updateControls();
 
 $("#logout").onclick = async () => {
   try {
     await api("/logout", {method:"POST"});
+    forgetRun(current?.id ?? previousRun);
     current?.stream?.close();
     location.replace("/");
   } catch {
