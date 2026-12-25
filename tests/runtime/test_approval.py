@@ -165,6 +165,29 @@ def test_approval_flag_is_required_and_needs_a_checkpointer(bank):
         ToolSpec(tool=look, needs_approval=False, preview=Mock())
 
 
+@pytest.mark.parametrize("call_id", [None, "", "first"], ids=["missing", "empty", "duplicate"])
+@pytest.mark.parametrize("approval", [False, True], ids=["reads", "read-and-approval"])
+def test_invalid_call_id_rejects_whole_turn(monkeypatch, bank, call_id, approval):
+    @tool
+    def balance() -> str:
+        """가상 잔액을 조회한다."""
+        pytest.fail("두 번째 호출 ID가 잘못되면 먼저 요청한 조회도 실행하면 안 됩니다.")
+
+    second = call("pay", call_id, amount=3) if approval else call("balance", call_id)
+    model = script([call("balance", "first"), second])
+    use(monkeypatch, model, bank.spec(), ToolSpec(tool=balance, needs_approval=False))
+
+    async def scenario():
+        run = start(checkpoint.memory_storage())
+        await run.worker
+        assert run.view().status == TaskStatus.FAILED
+        assert "도구 호출 ID" in run.result.message
+        assert run.approval is None and not bank.sent
+        assert run.summary.tool_calls == 0 and model.ainvoke.await_count == 1
+
+    asyncio.run(scenario())
+
+
 def test_preview_is_built_from_checked_arguments_and_never_executed(monkeypatch, bank):
     def preview(action):
         amount = action.arguments["amount"]
@@ -440,6 +463,64 @@ def test_crash_after_decision_keeps_the_decision(reopen, monkeypatch, bank):
     asyncio.run(scenario())
     assert len(bank.sent) == 1
     assert bank.sent[0].arguments == {"amount": 3, "memo": "수정한 메모"}
+
+
+@pytest.mark.parametrize("approve_first", [True, False], ids=["approve", "reject"])
+def test_multiple_approvals_require_a_fresh_call_and_decision(
+    reopen, monkeypatch, bank, approve_first
+):
+    notices = []
+
+    @tool
+    async def notify(text: str, *, action: Annotated[Action, InjectedToolArg]) -> ToolResult:
+        """가상 알림을 보낸다."""
+        notices.append((action.operation_id, text))
+        return ToolResult(operation_id=action.operation_id, outcome="succeeded")
+
+    model = script(
+        [call(amount=3), call("notify", "old", text="초안")],
+        [call("notify", "new", text="최종 안내")],
+        "완료",
+    )
+    # 등록 순서와 요청 순서를 반대로 두어 첫 번째 요청부터 승인하는지 확인한다.
+    use(monkeypatch, model, ToolSpec(tool=notify, needs_approval=True), bank.spec())
+
+    async def scenario():
+        async with reopen() as storage:
+            run = start(storage)
+            await run.worker
+            first = run.approval
+            assert first.action.tool_name == "pay" and not bank.sent and not notices
+            decision = DecideRun(approval_id=first.approval_id, approve=approve_first)
+            await decide_run(decision, run)
+            await run.worker
+            second = run.approval
+            assert run.waiting and second.approval_id != first.approval_id
+            assert second.action.operation_id != first.action.operation_id
+            assert second.action.tool_name == "notify"
+            assert second.action.arguments == {"text": "최종 안내"}
+            expected_payments = [first.action] if approve_first else []
+            assert bank.sent == expected_payments and not notices
+            await run.suspend()
+
+        async with reopen() as storage:
+            restored = (await runs.restore_runs(storage, None))[run.id]
+            assert restored.approval == second
+            with pytest.raises(HTTPException) as exc:
+                await decide_run(decision, restored)
+            assert exc.value.status_code == 409 and not notices
+            await decide_run(DecideRun(approval_id=second.approval_id, approve=True), restored)
+            await restored.worker
+            assert restored.result.status == TaskStatus.COMPLETED
+            assert bank.sent == expected_payments
+            assert notices == [(second.action.operation_id, "최종 안내")]
+
+    asyncio.run(scenario())
+    replies = [m for m in model.ainvoke.await_args_list[1].args[0] if isinstance(m, ToolMessage)]
+    assert [(m.tool_call_id, m.name) for m in replies] == [("old", "notify"), ("p1", "pay")]
+    assert "보류" in replies[0].text
+    assert tool_result(model)["outcome"] == ("succeeded" if approve_first else "failed")
+    assert tool_result(model, "new")["outcome"] == "succeeded"
 
 
 @pytest.mark.parametrize("status", ["rejected", "expired"])
