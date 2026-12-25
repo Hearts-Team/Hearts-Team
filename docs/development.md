@@ -181,7 +181,9 @@ Compose만 바뀌어도 이 절차를 거치며 SSM 문서를 매번 수정할 �
 `Backend CI` → `Run workflow` → `dev`를 선택합니다.
 
 백업 스크립트나 일정·보관 정책을 변경하면 API 배포 전에 [백업 스택 갱신과 복구 검증](postgres-backup.md#백업-정책-자동-배포)을
-진행합니다. 첫 적용 전에는 해당 문서의 IAM 권한 설정을 완료합니다. 수동 재배포 때도 백업 구성을 확인합니다.
+진행합니다. 첫 적용 전에는 [GitHub Actions 권한 설정](postgres-backup.md#github-actions-권한-설정)을 완료합니다.
+백업 정책과 PR 판정 역할은 `hearts-dev-ci`에서 관리하며 앱 배포로 갱신되지 않습니다.
+수동 재배포 때도 백업 구성을 확인합니다.
 
 EC2에서 파일 해시와 Compose 구성, API 이미지 일치 여부를 확인하고 `/opt/hearts/docker-compose.yml`을 교체합니다.
 환경 변수는 서버의 `/opt/hearts/.env`에서 읽습니다. 이 파일과 Nginx 설정은 배포 대상에서 제외합니다.
