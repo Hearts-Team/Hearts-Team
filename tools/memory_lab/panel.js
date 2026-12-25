@@ -16,7 +16,10 @@ const style = `
   .error:empty { display:none }
   .error { color:#b42336 }
   label { display:flex; align-items:center; gap:9px; font-weight:600; cursor:pointer; width:fit-content }
-  input { width:18px; height:18px; accent-color:#cf3048; margin:0 }
+  input[type=checkbox] { width:18px; height:18px; accent-color:#cf3048; margin:0 }
+  form { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0 }
+  form input { font:inherit; color:inherit; height:36px; border:1px solid #dee1e7; border-radius:9px; padding:0 10px; background:white }
+  .moved { color:#b42336; font-weight:600 }
   table { width:100%; border-collapse:collapse; font-size:13px }
   th { text-align:left; font-weight:600; color:#646b7a; white-space:nowrap }
   th,td { padding:8px 8px 8px 0; border-bottom:1px solid #e6e8ee; vertical-align:top }
@@ -49,7 +52,9 @@ function shadow(parent) {
   return root;
 }
 
-const open = add(shadow(document.querySelector("header")), "button", "기억 보기");
+// 개발자용 화면이 따로 있으면 버튼을 그 안에만 둔다.
+const tools = document.querySelector("#dev-tools") ?? document.querySelector("header");
+const open = add(shadow(tools), "button", "기억 보기");
 const panel = add(shadow(document.body), "section");
 panel.hidden = true;
 panel.setAttribute("aria-label", "기억 보기");
@@ -63,17 +68,50 @@ toggle.type = "checkbox";
 toggle.setAttribute("role", "switch");
 add(label, "span", "기억 사용");
 add(panel, "p", "끄면 새로 저장하지도, 꺼내 쓰지도 않아요. 저장된 기억은 지우지 않아요.", "muted");
+add(panel, "h3", "날짜 넘기기");
+const nowText = add(panel, "p");
+const form = add(panel, "form");
+const when = add(form, "input");
+when.type = "datetime-local";
+when.required = true;
+when.min = "2000-01-01T00:00";
+when.max = "2099-12-31T23:59";
+when.setAttribute("aria-label", "옮길 날짜와 시각");
+const move = add(form, "button", "이 시각으로");
+const monday = add(form, "button", "다음 월요일 9시");
+const back = add(form, "button", "실제 시각으로");
+monday.type = back.type = "button";
+add(panel, "p", "옮긴 시각에 멈춰 있어요. 과거로 옮겨도 그 뒤에 저장한 기억은 남아 있어요.", "muted");
 const error = add(panel, "p", "", "error");
 error.setAttribute("role", "alert");
+const stale = add(panel, "p", "", "error");
 const body = add(panel, "div");
 
 let shown;
 let timer;
+let at = null;
 
 async function request(path, options) {
   const response = await fetch("/memory-lab/" + path, options);
-  if (!response.ok) throw new Error();
+  if (!response.ok) {
+    const detail = (await response.json().catch(() => ({}))).detail;
+    throw new Error(typeof detail === "string" ? detail : "");
+  }
   return response.status === 204 ? undefined : response.json();
+}
+
+function korean(time) {
+  return new Date(time).toLocaleString("ko-KR", {
+    timeZone:"Asia/Seoul", year:"numeric", month:"long", day:"numeric", weekday:"short", hour:"numeric", minute:"2-digit",
+  });
+}
+
+function showClock(time) {
+  at = time;
+  nowText.textContent = at ? "지금은 " + korean(at) + "인 것으로 하고 있어요." : "실제 시각을 쓰고 있어요.";
+  nowText.className = at ? "moved" : "";
+  back.hidden = !at;
+  open.textContent = at ? "기억 보기 · 날짜 옮김" : "기억 보기";
 }
 
 function until(memory) {
@@ -112,6 +150,7 @@ function draw({memories, run}) {
   add(body, "h3", "가장 최근 질문");
   if (!run) return add(body, "p", "아직 질문하지 않았어요.", "muted");
   add(body, "p", run.question);
+  if (run.at) add(body, "p", korean(run.at) + "에 물은 것으로 했어요.", "muted");
   add(body, "p", usedText[run.memory] ?? (run.used.length
     ? "기억 " + run.used.length + "개를 골라 AI에게 보냈어요. 답에 반영했는지는 답을 읽고 확인하세요."
     : "기억을 살펴봤지만 이 질문에 맞는 것이 없어 보내지 않았어요."), "muted");
@@ -134,16 +173,16 @@ function draw({memories, run}) {
 
 async function refresh() {
   clearTimeout(timer);
-  if (panel.hidden) return;
   try {
     const state = await request("state");
     if (!toggle.disabled) toggle.checked = state.enabled;
+    if (!move.disabled) showClock(state.at);
     const next = JSON.stringify([state.memories, state.run]);
     if (next !== shown) draw(state);
     shown = next;
-    error.textContent = "";
+    stale.textContent = "";
   } catch {
-    error.textContent = "기억을 불러오지 못했어요. 아래 내용은 예전 것일 수 있어요.";
+    stale.textContent = "기억을 불러오지 못했어요. 아래 내용은 예전 것일 수 있어요.";
   }
   clearTimeout(timer);
   if (!panel.hidden) timer = setTimeout(refresh, 2000);
@@ -164,5 +203,29 @@ toggle.onchange = async () => {
   }
   toggle.disabled = false;
 };
+async function moveTo(to) {
+  move.disabled = monday.disabled = back.disabled = true;
+  try {
+    await request("clock", {
+      method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({to}),
+    });
+    error.textContent = "";
+  } catch (err) {
+    error.textContent = err.message || "날짜를 바꾸지 못했어요. 다시 시도하세요.";
+  }
+  move.disabled = monday.disabled = back.disabled = false;
+  await refresh();
+}
+form.onsubmit = event => { event.preventDefault(); moveTo(when.value); };
+monday.onclick = () => {
+  // 서울 시각의 숫자를 UTC 칸에 넣어 내 컴퓨터의 시간대와 상관없이 계산한다.
+  const day = new Date((at ? Date.parse(at) : Date.now()) + 9 * 3600e3);
+  day.setUTCDate(day.getUTCDate() + ((8 - day.getUTCDay()) % 7 || 7));
+  when.value = day.toISOString().slice(0, 10) + "T09:00";
+  moveTo(when.value);
+};
+back.onclick = () => moveTo(null);
 open.onclick = () => { panel.hidden = !panel.hidden; refresh(); };
 close.onclick = () => { panel.hidden = true; clearTimeout(timer); open.focus(); };
+// 새로고침해도 날짜를 옮긴 상태인지 버튼에 바로 보이게 한다.
+refresh();

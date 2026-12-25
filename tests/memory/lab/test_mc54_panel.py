@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -10,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.contracts import Memory
+from app.memory import conversation
 from app.memory.store import MemoryStore
 from app.playground import app as product
 from app.playground import scope_for
@@ -89,6 +91,72 @@ def test_switch_stops_saving_and_using_but_keeps_what_is_stored(lab):
     assert lab.put("/memory-lab/enabled", json={"enabled": True}).status_code == 204
     lab.ask("저녁 골라 줘")
     assert [m["text"] for m in lab.state()["run"]["used"]] == kept
+
+
+def test_moved_clock_applies_to_saving_choosing_and_answering(lab):
+    def move(to):
+        return lab.put("/memory-lab/clock", json={"to": to}).status_code
+
+    def ask_time():
+        model, _ = lab.ask("메일 요약 몇 시야?")
+        run = lab.state()["run"]
+        answer = next(text for tool, text in model.seen if not tool)
+        return sorted(m["text"][:6] for m in run["used"]), answer
+
+    assert move("2026-12-23T10:00") == 204
+    lab.ask("메일 요약은 9시에 해 줘", remember=[said("메일 요약은 9시에 해 줘")])
+    week = said("이번 주만 10시에 해 줘", expires_on="2026-12-27")
+    lab.ask("이번 주만 10시에 해 줘", remember=[week])
+    assert all("2026-12-23 수요일에 한 말" in m["text"] for m in lab.state()["memories"])
+
+    assert move("2026-12-27T23:59:59") == 204
+    used, answer = ask_time()
+    assert used == ["메일 요약은", "이번 주만 "] and "오늘은 2026-12-27입니다." in answer
+
+    assert move("2026-12-28T00:00") == 204
+    assert [m["expired"] for m in lab.state()["memories"]] == [False, True]
+    used, answer = ask_time()
+    assert used == ["메일 요약은"] and "오늘은 2026-12-28입니다." in answer
+    assert lab.state()["run"]["at"] == "2026-12-28T00:00:00+09:00"
+
+    assert move("2026-12-24T00:00") == 204
+    assert ask_time()[0] == ["메일 요약은", "이번 주만 "]
+
+    assert move(None) == 204
+    assert lab.state()["at"] is None
+    assert datetime.now(conversation.SEOUL).date().isoformat() in ask_time()[1]
+
+
+def test_clock_refuses_bad_times_and_changes_during_an_answer(lab, monkeypatch):
+    assert lab.put("/memory-lab/clock", json={"to": "2026-12-28T09:00"}).status_code == 204
+    for to in ("0001-01-01T00:00", "9999-12-31T23:59", "2026-12-28T09:00+09:00", "내일"):
+        assert lab.put("/memory-lab/clock", json={"to": to}).status_code == 422
+
+    release = threading.Event()
+
+    def slow(mode):
+        release.wait(10)
+        return Script(seen=[])
+
+    monkeypatch.setattr(runs, "build_model", slow)
+    start = lab.post("/runs", json={"message": "안녕", "mode": "bedrock"}).json()
+    try:
+        assert lab.put("/memory-lab/clock", json={"to": None}).status_code == 409
+        assert lab.state()["at"] == "2026-12-28T09:00:00+09:00"
+    finally:
+        release.set()
+    assert "result" in lab.get(f"/runs/{start['run_id']}/events").text
+    assert lab.put("/memory-lab/clock", json={"to": None}).status_code == 204
+
+
+def test_clock_returns_to_real_time_when_the_server_stops(lab):
+    with TestClient(
+        panel.create_app(), base_url="http://localhost", client=("127.0.0.1", 1)
+    ) as client:
+        body = {"to": "2026-12-28T09:00"}
+        assert client.put("/memory-lab/clock", json=body).status_code == 204
+        assert conversation.datetime is not datetime
+    assert conversation.datetime is datetime
 
 
 def test_failed_selection_is_not_shown_as_no_memories_used(lab):
