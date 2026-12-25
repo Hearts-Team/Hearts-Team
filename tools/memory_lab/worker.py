@@ -13,7 +13,6 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
 from hashlib import sha256
 from typing import Any
-from uuid import uuid4
 
 import psycopg
 from langchain_core.language_models import BaseChatModel
@@ -21,13 +20,23 @@ from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import TypeAdapter
 
-from app.contracts import Event, Memory, Scope, Task, TaskSource
+from app.contracts import Context, Event, Memory, Scope, Task, TaskStatus
 from app.integration.collect import Change, collect
-from app.memory.conversation import FAILED_NOTE, use_memory
-from app.memory.retrieval import build_context
+from app.memory.conversation import use_memory
 from app.memory.store import MemoryStore
-from app.runtime.checkpoint import open_storage
-from tools.memory_lab.adapters import AccessViolation, Adapter, Refused, Run, open_adapter, origin
+from app.runtime import runs
+from app.runtime.checkpoint import Storage, open_storage
+from tools.memory_lab.adapters import (
+    AccessViolation,
+    Adapter,
+    Hearts,
+    IngestFailed,
+    Refused,
+    Run,
+    open_adapter,
+    origin,
+)
+from tools.memory_lab.answer import respond
 from tools.memory_lab.clock import virtual_clock
 from tools.memory_lab.db import MARKER
 
@@ -49,14 +58,19 @@ class Quote(BaseChatModel):
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
         request = json.loads(messages[-1].text)
         phase = {"Extraction": "extraction", "Selection": "selection"}[self.tool]
-        self.calls.append((phase, [m["text"] for m in request["memories"]]))
+        utterance = request["message" if phase == "extraction" else "goal"]
+        call = {"phase": phase, "utterance": utterance, "sent": request["memories"]}
+        call |= {"selected": None, "answered": False}
+        self.calls.append(call)
         if phase == "extraction":
-            said = {"spans": [request["message"]], "about_user": False}
+            said = {"spans": [utterance], "about_user": utterance.startswith("나는 ")}
             args = {"remember": [said], "forget": [], "asked": False}
         else:
             args = {"ids": [m["id"] for m in request["memories"]]}
-        call = {"name": self.tool, "args": args, "id": "offline"}
-        message = AIMessage(content="", tool_calls=[call])
+            call["selected"] = args["ids"]
+        call["answered"] = True
+        reply = {"name": self.tool, "args": args, "id": "offline"}
+        message = AIMessage(content="", tool_calls=[reply])
         return ChatResult(generations=[ChatGeneration(message=message)])
 
     @property
@@ -109,64 +123,47 @@ def collect_event(event: Event, seq: int, cursor: str) -> tuple[list[str], str]:
     return [str(found.event_id) for found in events], following
 
 
-class Recorded:
-    """제품이 저장하려 한 키를 남기고 실제 저장소에 그대로 전달한다."""
-
-    def __init__(self, store):
-        self._store = store
-        self.keys: list[str] = []
-        self.new_keys: list[str] = []
-
-    def __getattr__(self, name: str):
-        return getattr(self._store, name)
-
-    async def aput(self, namespace, key, *args, **kwargs) -> None:
-        self.keys.append(key)
-        if await self._store.aget(namespace, key) is None:
-            self.new_keys.append(key)
-        await self._store.aput(namespace, key, *args, **kwargs)
-
-
 class Product:
-    """지금 제품이 쓰는 저장과 선별을 그대로 부른다."""
+    """hearts 구현을 부르고 저장소와 모델이 실제로 받은 것을 함께 남긴다."""
 
-    def __init__(self, store):
-        self.store = store
+    def __init__(self, storage: Storage):
+        self.storage, self.store = storage, storage.store
 
     async def ingest(self, event: Event, at: datetime) -> dict:
-        if event.source != "conversation":
-            # 제품에 외부 사건을 기억으로 쓰는 경로가 없다. 발화로 바꿔 저장하지 않는다.
-            return {"status": "unsupported", "reason": "unsupported_source"}
-        memories = MemoryStore(self.store, event.scope)
-        active = await memories.load_active(at=at)
-        store = Recorded(self.store)
-        task = Task(
-            task_id=uuid4(), scope=event.scope, source=TaskSource.USER, goal=event.payload["text"]
-        )
         model = Quote(calls=[])
-        turn = await use_memory(task, event.event_id, model, store)
-        # use_memory는 저장에 실패해도 답변을 위해 정상으로 끝난다. DB에서 다시 확인한다.
-        stored = await self._stored(memories, store.keys)
+        hearts = Hearts(self.store, event.scope, model)
+        before = await hearts.memories.load()
+        active = await hearts.memories.load_active(at=at)
         reason = None
-        if turn.note == FAILED_NOTE:
-            reason = "extraction_failed"
-        elif stored != store.keys:
-            reason = "write_failed"
+        try:
+            await hearts.ingest(event, at=at)
+        except Refused as refused:
+            return {"status": "unsupported", "reason": refused.reason}
+        except IngestFailed as failed:
+            reason = failed.reason
+        except Exception as error:
+            reason = type(error).__name__
+        written, after = hearts.written, await hearts.memories.load()
+        keys = [key for key in written.keys if key in after]
         return {
             "status": "failed" if reason else "ok",
-            "reason": reason or (None if store.keys else "nothing_to_store"),
-            "keys": stored,
-            "new_keys": [key for key in stored if key in store.new_keys],
-            "calls": self._calls(model, active),
+            "reason": reason or (None if keys else "nothing_to_store"),
+            "keys": keys,
+            "new_keys": [key for key in keys if key in written.new_keys],
+            "stored": [
+                {"key": key, "event_id": origin(after[key].source)}
+                | after[key].model_dump(mode="json")
+                for key in keys
+            ],
+            "deleted": [key for key in before if key not in after],
+            "calls": trace_calls(model, active),
         }
 
-    async def query(self, task: Task, at: datetime) -> dict:
-        """읽기만 한다. use_memory로 물으면 질문이 기억으로 남아 다음 질의를 바꾼다."""
-        memories = MemoryStore(self.store, task.scope)
-        before = await memories.load()
-        active = await memories.load_active(at=at)
+    async def query(self, task: Task, at: datetime, answer: bool = False) -> dict:
         model = Quote(calls=[])
-        context = await build_context(task, list(active.values()), model)
+        hearts = Hearts(self.store, task.scope, model)
+        before = await hearts.memories.load()
+        active = await hearts.memories.load_active(at=at)
         rows = [
             {
                 "order": order,
@@ -176,29 +173,71 @@ class Product:
             }
             for order, (key, memory) in enumerate(before.items())
         ]
-        return {
-            "scope": ".".join(memories.namespace),
-            "rows": rows,
-            "calls": self._calls(model, active),
-            "context": [origin(m.source) for m in context.memories],
-            "memories": [m.model_dump(mode="json") for m in context.memories],
-            "unchanged": before == await memories.load(),
+        result: dict[str, Any] = {"scope": ".".join(hearts.memories.namespace), "rows": rows}
+        try:
+            context = await hearts.context(task, at=at)
+        except Exception as error:
+            return result | {"calls": trace_calls(model, active)} | failure(error)
+        result |= await _context(task, context, answer)
+        return result | {
+            "calls": trace_calls(model, active),
+            "unchanged": before == await hearts.memories.load(),
         }
 
-    @staticmethod
-    async def _stored(memories: MemoryStore, keys: list[str]) -> list[str]:
-        found = [await memories.store.aget(memories.namespace, key) for key in keys]
-        return [key for key, item in zip(keys, found, strict=True) if item is not None]
+    async def turn(self, task: Task, at: datetime) -> dict:
+        """제품의 대화 한 번처럼 요청을 학습하면서 고른 기억으로 답한다."""
+        model = Quote(calls=[])
+        memories = MemoryStore(self.store, task.scope)
+        active = await memories.load_active(at=at)
+        context, _ = await use_memory(task, task.task_id, model, self.store, clock=lambda: at)
+        return await _context(task, context, True) | {
+            "calls": trace_calls(model, active),
+            "stored": [origin(m.source) for m in (await memories.load()).values()],
+        }
 
-    @staticmethod
-    def _calls(model: Quote, active: dict[str, Memory]) -> list[dict]:
-        """모델이 실제로 받은 글이 조회한 기억과 순서까지 같을 때만 원본을 연결한다."""
-        texts = [m.text for m in active.values()]
-        sources = [origin(m.source) for m in active.values()]
-        return [
-            {"phase": phase, "sent": sources if sent == texts else None, "count": len(sent)}
-            for phase, sent in model.calls
+    async def mock(self, task: Task, at: datetime) -> dict:
+        """서버의 mock 모드로 실행한다. 이 모드는 기억을 켜도 Memory를 건너뛴다."""
+        os.environ["HEARTS_MEMORY"] = "1"
+        run = runs.Run(task.goal, "mock", task.scope, storage=self.storage)
+        await run.worker
+        stored = await MemoryStore(self.store, task.scope).load()
+        completed = run.result is not None and run.result.status == TaskStatus.COMPLETED
+        return {"completed": completed, "stored": len(stored)}
+
+
+def trace_calls(model: Quote, active: dict[str, Memory]) -> list[dict]:
+    """모델이 실제로 받은 글이 조회한 기억과 순서까지 같을 때만 원본을 연결한다."""
+    texts = [m.text for m in active.values()]
+    calls = []
+    # 선택과 추출은 동시에 실행돼 끝나는 순서가 매번 다르다.
+    for call in sorted(model.calls, key=lambda call: call["phase"]):
+        sent = call["sent"]
+        known = [(key, origin(m.source)) for key, m in active.items()]
+        if [m["text"] for m in sent] != texts:
+            known = [(None, None)] * len(sent)
+        memories = [
+            {"number": m["id"], "key": key, "event_id": event, "text": m["text"]}
+            for m, (key, event) in zip(sent, known, strict=True)
         ]
+        selected = None
+        if call["selected"] is not None:
+            selected = [m["event_id"] for m in memories if m["number"] in call["selected"]]
+        calls.append(
+            {k: call[k] for k in ("phase", "utterance", "answered")}
+            | {"memories": memories, "selected": selected}
+        )
+    return calls
+
+
+async def _context(task: Task, context: Context, answer: bool, known: bool = True) -> dict:
+    ids = [origin(m.source) if known else None for m in context.memories]
+    found: dict[str, Any] = {
+        "context": ids,
+        "memories": [m.model_dump(mode="json") for m in context.memories],
+    }
+    if answer:
+        found["answer"] = await respond(task, context, ids)
+    return found
 
 
 class Variant:
@@ -222,17 +261,13 @@ class Variant:
             return {"status": status, "reason": refused.reason}
         return {"status": "ok", "reason": None}
 
-    async def query(self, task: Task, at: datetime) -> dict:
+    async def query(self, task: Task, at: datetime, answer: bool = False) -> dict:
         adapter = await self._adapter(task.scope)
         try:
             context = await adapter.context(task, at=at)
         except AccessViolation as violation:
             return {"context": violation.event_ids, "memories": [], "denied": True}
-        known = adapter.capabilities.traces_sources
-        return {
-            "context": [origin(m.source) if known else None for m in context.memories],
-            "memories": [m.model_dump(mode="json") for m in context.memories],
-        }
+        return await _context(task, context, answer, adapter.capabilities.traces_sources)
 
 
 @asynccontextmanager
@@ -252,7 +287,7 @@ async def open_target(variant: str | None, run_id: str, token: str) -> AsyncIter
                 row = await connection.execute(SESSION)
                 info["sessions"].append((await row.fetchone())["session"])
             await storage.store.aput(PROBE, token, {"token": token}, index=False, ttl=None)
-        yield Product(storage.store), info
+        yield Product(storage), info
 
 
 SESSION = (
@@ -288,9 +323,13 @@ async def serve(variant: str | None, run_id: str, token: str, reply) -> None:
                 try:
                     if message["op"] == "event":
                         reply(await _event(target, message, at))
+                        continue
+                    task = Task.model_validate(message["task"])
+                    if message["op"] == "query":
+                        found = await target.query(task, at, message["answer"])
                     else:
-                        task = Task.model_validate(message["task"])
-                        reply({"status": "ok"} | await target.query(task, at))
+                        found = await getattr(target, message["op"])(task, at)
+                    reply({"status": "ok"} | found)
                 except Exception as error:
                     reply(failure(error))
 

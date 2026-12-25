@@ -21,6 +21,7 @@ import psycopg
 from app.contracts import Scope, Task, TaskSource
 from app.memory.extraction import EXTRACT_PROMPT
 from app.memory.retrieval import SELECT_PROMPT
+from app.runtime.graph import MEMORY_RULES, SYSTEM_PROMPT
 from tools.memory_lab import db
 from tools.memory_lab.adapters import FACTORIES, Access, Refused
 from tools.memory_lab.schema import (
@@ -121,7 +122,9 @@ class CaseReplay:
         run_id: str,
         trace: TextIO,
         log: TextIO,
+        answer: bool = False,
     ):
+        self.answer = answer
         self.case_id, self.connection, self.url = case_id, connection, url
         self.variant, self.run_id, self.trace, self.log = variant, run_id, trace, log
         self.cursor = 0
@@ -230,11 +233,12 @@ class CaseReplay:
             "event": event.model_dump(mode="json"),
             "refused": None,
         }
-        # 등록한 구현에는 open_adapter가 같은 규칙을 적용한다.
-        if self.variant is None:
-            try:
-                self.access[event.scope].admit(event, at=row.arrived_at)
-            except Refused as refused:
+        # 답변 요청에 실린 기억도 확인해야 하므로 어떤 구현이든 권한을 기록한다.
+        try:
+            self.access[event.scope].admit(event, at=row.arrived_at)
+        except Refused as refused:
+            # 등록한 구현에는 open_adapter가 같은 규칙을 적용한다.
+            if self.variant is None:
                 status = "refused" if refused.reason == "access_denied" else "unsupported"
                 message["refused"] = {"status": status, "reason": refused.reason}
 
@@ -289,6 +293,8 @@ class CaseReplay:
             reason=result["reason"],
             keys=result.get("keys"),
             new_keys=result.get("new_keys"),
+            stored=result.get("stored"),
+            deleted=result.get("deleted"),
         )
 
     def _ask_until(self, seq: int, waiting: deque[QueryRow]) -> None:
@@ -306,15 +312,15 @@ class CaseReplay:
         assert self.worker is not None
         task = Task(task_id=uuid4(), scope=row.scope, source=TaskSource(row.trigger), goal=row.text)
         before = read_rows(self.connection)
-        message = {"op": "query", "at": row.at.isoformat(), "task": task.model_dump(mode="json")}
+        message = {
+            "op": "query",
+            "at": row.at.isoformat(),
+            "task": task.model_dump(mode="json"),
+            "answer": self.answer,
+        }
         result = self.worker.ask(message)
         about = {"at": row.at, "through_seq": row.through_seq, "attempt": 1}
-        if result["status"] == "failed":
-            # 조회 실패를 기억이 없는 것으로 바꾸지 않는다.
-            self._trace(row.query_id, "context", [], "failed", **about, reason=result["reason"])
-            self.errors.append({"query_id": row.query_id, "rule": "query_failed"})
-            return
-        if self.variant is None:
+        if "rows" in result:
             found = [item["event_id"] for item in result["rows"]]
             self._check_sources(row.scope, found)
             self._trace(
@@ -325,8 +331,18 @@ class CaseReplay:
                 **about,
                 scope=result["scope"],
                 rows=result["rows"],
+                # 후보가 없으면 제품이 선별 모델을 부르지 않는다. 고르다 실패하면 모르는 값이다.
+                selected=next(
+                    (call["selected"] for call in result["calls"]),
+                    None if result["status"] == "failed" else [],
+                ),
             )
             self._trace_calls(row.query_id, row.scope, result["calls"], about)
+        if result["status"] == "failed":
+            # 조회 실패를 기억이 없는 것으로 바꾸지 않는다.
+            self._trace(row.query_id, "context", [], "failed", **about, reason=result["reason"])
+            self.errors.append({"query_id": row.query_id, "rule": "query_failed"})
+            return
         self._check_sources(row.scope, result["context"])
         if read_rows(self.connection) != before or not result.get("unchanged", True):
             raise ReplayError("query_changed_memories")
@@ -346,32 +362,51 @@ class CaseReplay:
             reason=reason,
             memories=result["memories"],
         )
+        if "answer" in result:
+            self._trace_answer(row, result["answer"], about)
+
+    def _trace_answer(self, row: QueryRow, answer: dict, about: dict) -> None:
+        self._trace_calls(row.query_id, row.scope, answer["calls"], about)
+        self._trace(
+            row.query_id,
+            "decision",
+            [],
+            answer["status"],
+            **about,
+            reason=answer["reason"],
+            decision=answer["decision"],
+            text=answer["text"],
+        )
+        if answer["applied"] is not None:
+            applied = answer["applied"]
+            self._trace(row.query_id, "effect", [], "ok", **about, applied=applied, timeline=[])
 
     def _trace_calls(
         self, query_id: str | None, scope: Scope, calls: list[dict], about: dict
     ) -> None:
         for call in calls:
-            sent, reason = call["sent"], None
-            if sent is None or None in sent:
+            sent, reason = [m["event_id"] for m in call["memories"]], None
+            if None in sent:
                 reason = "unknown_source"
-            else:
-                self._check_sources(scope, sent)
+            self._check_sources(scope, sent)
             # 권한이 끝난 사건이 모델에 갔으면 제품의 실패로 남긴다. 재생기가 대신 거르지 않는다.
             access = self.access[scope]
-            denied = [i for i in sent or [] if i and not access.allows(UUID(i), at=about["at"])]
+            denied = [i for i in sent if i and not access.allows(UUID(i), at=about["at"])]
             if denied:
                 reason = "access_denied_sent"
                 self._find(query_id, about, call["phase"], reason, denied)
             self._trace(
                 query_id,
                 "model",
-                sent or [],
-                "failed" if denied else "ok",
+                sent,
+                "failed" if denied or not call["answered"] else "ok",
                 **about,
                 call_id=uuid4().hex,
                 phase=call["phase"],
                 reason=reason,
-                count=call["count"],
+                count=len(sent),
+                memories=call["memories"],
+                utterance=call["utterance"],
             )
 
     def _find(
@@ -457,11 +492,22 @@ def _commit() -> str:
 
 
 def replay(
-    data: Path, run: Path, restart_after: tuple[str, int] | None = None, variant: str | None = None
+    data: Path,
+    run: Path,
+    restart_after: tuple[str, int] | None = None,
+    variant: str | None = None,
+    answer: bool = False,
 ) -> bool:
-    """모든 사례를 재생하면 True. 재생에 문제가 있던 사례는 보고서의 errors에 남긴다."""
+    """모든 사례를 재생하면 True. 재생에 문제가 있던 사례는 보고서의 errors에 남긴다.
+
+    answer가 True이면 고른 기억으로 AgentRuntime의 답변까지 만든다.
+    """
     if variant is not None and variant not in FACTORIES:
         raise db.LabError(f"등록하지 않은 구현입니다: {variant}")
+    name = variant or "product"
+    if variant == "hearts":
+        # 제품 재생이 곧 hearts다. 저장과 모델 호출까지 관측하는 경로로 보낸다.
+        variant = None
     if variant is not None and restart_after:
         raise db.LabError("--restart-after는 DB에 저장하는 제품 재생에만 쓸 수 있습니다.")
     url, state = os.getenv(db.TEST_URL, ""), os.getenv(db.TEST_STATE, "")
@@ -485,21 +531,21 @@ def replay(
     conditions = {
         "run_id": run_id,
         "commit": _commit(),
-        "variant": variant or "product",
+        "variant": name,
         "repeat": 0,
     }
-    if variant is None:
-        conditions |= {
-            "model": "offline-quote",
-            "prompt": digest([EXTRACT_PROMPT, SELECT_PROMPT]),
-        }
+    models = ["offline-quote"] * (variant is None) + ["offline-preference"] * answer
+    prompts = [EXTRACT_PROMPT, SELECT_PROMPT] * (variant is None)
+    prompts += [SYSTEM_PROMPT, MEMORY_RULES] * answer
+    if models:
+        conditions |= {"model": "+".join(models), "prompt": digest(prompts)}
     cases = []
     with db.connect(Path(state), url) as connection, _output(run, data) as (trace, log):
         observed = manifest.model_copy(update=conditions)
         (run / "observed/manifest.json").write_text(observed.model_dump_json(), "utf-8")
         try:
             for case_id in dict.fromkeys([*events, *queries]):
-                case = CaseReplay(case_id, connection, url, variant, run_id, trace, log)
+                case = CaseReplay(case_id, connection, url, variant, run_id, trace, log, answer)
                 restart = (
                     restart_after[1] if restart_after and restart_after[0] == case_id else None
                 )

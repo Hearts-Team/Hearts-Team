@@ -409,7 +409,7 @@ Store.aput = aput
             "not_postgres",
         ),
         (
-            "worker.collect_event = lambda e, seq, c: ([str(worker.uuid4())], str(seq))",
+            "worker.collect_event = lambda e, seq, c: (['0' * 32], str(seq))",
             "collected_id_mismatch",
         ),
     ],
@@ -428,7 +428,7 @@ def test_untrustworthy_replays_fail(play, monkeypatch, patch, rule):
 def test_a_failed_lookup_is_not_an_empty_answer(play, monkeypatch):
     faulty(
         monkeypatch,
-        "async def fail(*a, **k): raise TimeoutError\nworker.build_context = fail",
+        "async def fail(*a, **k): raise TimeoutError\nfrom tools.memory_lab import adapters\nadapters.build_context = fail",
     )
     ok, run = play(
         ("c", [(talk("A", ME, "첫째 말"), T0)], [query("c", "q", ME, 1, T1, "뭐라고 했지?")])
@@ -443,12 +443,12 @@ def test_each_query_has_one_result_when_a_later_one_stops_the_replay(play, monke
         monkeypatch,
         """
 query = worker.Product.query
-async def changed(self, task, at):
+async def changed(self, task, at, answer):
     if task.goal == "둘째":
         await worker.MemoryStore(self.store, task.scope).remember(
-            worker.uuid4(), [worker.Memory(text="질의가 쓴 말", source="chat:x")]
+            task.task_id, [worker.Memory(text="질의가 쓴 말", source="chat:x")]
         )
-    return await query(self, task, at)
+    return await query(self, task, at, answer)
 worker.Product.query = changed
 """,
     )

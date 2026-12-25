@@ -125,6 +125,8 @@ uv run --locked python -m tools.memory_lab db down --state "$STATE"
 - `$STATE`와 비어 있는 `$RUN`은 저장소 밖에 둡니다. `$STATE`에는 시험 DB의 비밀번호가 있습니다.
 - `replay`는 사례마다 시험 DB의 `runtime` 스키마를 비웁니다. `db up`이 만든 DB가 아니면 접속하지 않습니다.
 - `--restart-after`는 그 사건을 저장한 뒤 작업 프로세스를 새로 띄웁니다. 생략하면 중단 없이 재생합니다. 제품 대신 등록한 구현을 재생하려면 `--variant recent`처럼 지정합니다.
+- `pilot --run "$RUN"`은 가상 인물 세 명에게 같은 질문을 하고 `hearts`, `none`, `recent`의 답을 관측합니다. 답변도 대역이 만들며, 요약은 `$RUN/report/mc21.json`에 남습니다. 근거가 답변 요청에 도착하지 않거나 세 답이 서로 다르지 않으면 1로 끝납니다.
+- `grade --input "$RUN/data" --run "$RUN/hearts"`는 제품을 다시 부르지 않고 관측을 정답과 비교합니다. 점수는 `report/scores.jsonl`, 최초 실패 단계는 `report/mc05.json`에 남습니다. 제품의 실패를 찾아도 0으로 끝나고, 채점 자료가 잘못됐으면 2로 끝납니다. DB가 필요 없습니다.
 - 관측은 `$RUN/observed/trace.jsonl`, 사례별 결과는 `$RUN/report/mc03.json`에 남습니다. 재생에 문제가 있으면 1, 입력이나 DB가 잘못됐으면 2로 끝납니다.
 - DB가 필요한 시험은 `uv run --locked python -m tools.memory_lab db test -- tests/memory/lab`로 실행합니다. 새 DB를 켜고 시험이 끝나면 지웁니다. 건너뛴 시험이 있으면 실패합니다. 일반 `pytest`는 `memory_db` 표시가 있는 시험을 제외합니다.
 
