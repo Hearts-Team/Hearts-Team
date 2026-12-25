@@ -839,7 +839,8 @@ function subscribe(run) {
 }
 
 function selectedModel() {
-  return mode.value === "openai" ? config?.openai_model : config?.bedrock_model;
+  if (mode.value !== "openai") return config?.bedrock_model;
+  return config?.openai_auto && config.openai_model ? "Luna · Terra 자동 선택" : config?.openai_model;
 }
 
 function modelHint() {

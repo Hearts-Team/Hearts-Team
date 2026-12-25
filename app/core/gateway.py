@@ -43,11 +43,32 @@ async def resolve(role: ModelRole, model=None):
     routes = tracker.routes if tracker else None
     if model is not None and (not routes or role not in routes.overrides):
         return model
-    if tracker is None:
+    if tracker is None or routes is None:
         return await asyncio.to_thread(build, role, routes)
-    if role not in tracker.clients:
-        tracker.clients[role] = await asyncio.to_thread(build, role, routes)
-    return tracker.clients[role]
+    # 자동 선택에서 여러 역할이 같은 OpenAI 클라이언트를 사용한다. 집계는 역할별로 유지한다.
+    key = role
+    if routes.automatic and routes.uses_openai(role):
+        key = routes.select(role)
+        if getattr(model, "model_id", None) == key:
+            return model
+    if key not in tracker.clients:
+        tracker.clients[key] = await asyncio.to_thread(build, role, routes)
+    return tracker.clients[key]
+
+
+class ToolBindings:
+    """같은 Runtime의 도구 목록을 모델이 바뀔 때만 다시 연결한다."""
+
+    def __init__(self, tools):
+        self.tools = tuple(tools)
+        self._model = None
+        self._chain = None
+
+    def bind(self, model):
+        if self._model is not model:
+            self._chain = model.bind_tools(self.tools) if self.tools else model
+            self._model = model
+        return self._chain
 
 
 async def invoke(
@@ -63,7 +84,15 @@ async def invoke(
 ) -> BaseMessage:
     with step(role, context):
         chat = await resolve(role, model)
-        chain = chat.bind_tools(tools) if tools else chat
+        # 기억이 있는 실행에서 확장한 한도만 전달한다. 평상시에는 검색 전용 한도를 덮지 않는다.
+        if (
+            tools
+            and chat is not model
+            and (getattr(model, "max_tokens", None) or 0) > (getattr(chat, "max_tokens", None) or 0)
+        ):
+            options.setdefault("max_tokens", model.max_tokens)
+        bindings = tools if isinstance(tools, ToolBindings) else ToolBindings(tools)
+        chain = bindings.bind(chat)
         return await retry_throttled(
             lambda: chain.ainvoke(messages, **options), delays, budget=budget
         )

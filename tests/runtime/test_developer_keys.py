@@ -366,7 +366,9 @@ def test_public_schema_only_describes_developer_routes(client, proxy):
     assert voice["type"] == "boolean" and voice["default"] is False
     character = doc["components"]["schemas"]["StartRun"]["properties"]["voice_character"]
     assert character["enum"] == ["woman", "man"] and character["default"] == "woman"
-    assert "browser" in doc["components"]["schemas"]["Config"]["properties"]
+    config = schemas["Config"]["properties"]
+    assert "browser" in config
+    assert config["openai_auto"]["type"] == "boolean" and not config["openai_auto"]["default"]
     status = public["/api/runs/{run_id}"]["get"]
     assert any(p["name"] == "after" and p["in"] == "query" for p in status["parameters"])
     stream = public["/api/runs/{run_id}/events"]["get"]

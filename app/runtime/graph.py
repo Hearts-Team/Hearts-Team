@@ -56,11 +56,13 @@ from app.core.config import (
     MAX_TOOL_CALLS,
     VOICE_ANSWER_MAX_TOKENS,
     ModelRole,
+    ModelRoutes,
 )
 from app.core.throttling import failure_code
 from app.core.usage import active_usage
 
 from .clarification import QUESTION_RULES, QuestionInput, ask_user, clarify
+from .routing import history_for_turn, next_turn
 from .state import AgentState
 from .steps import ToolDispatcher, argument_error, pending_calls
 from .trace import EventHandler, RunTrace
@@ -173,6 +175,7 @@ class AgentRuntime:
         model: BaseChatModel,
         *,
         tools: Sequence[ToolSpec] = (),
+        routes: ModelRoutes | None = None,
         answer_rules: Callable[[], str | None] | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
         allow_clarification: bool = False,
@@ -198,11 +201,12 @@ class AgentRuntime:
             raise ValueError("승인이 필요한 도구에는 상태를 저장할 checkpointer가 필요합니다.")
 
         # 모델에는 도구 명세를 전달하고, 실제 실행은 그래프의 노드가 맡는다.
-        self.answer_model = model
+        self.model = model
+        self.routes = routes
         bindings = [spec.tool for spec in tools]
         if allow_clarification:
             bindings.append(ask_user)
-        self.model = model.bind_tools(bindings) if bindings else model
+        self.bindings = gateway.ToolBindings(bindings)
         self.checkpointer = checkpointer
         self.dispatcher = ToolDispatcher(self.specs)
         self.graph = self._build_graph()
@@ -333,6 +337,8 @@ class AgentRuntime:
         }
 
         trace = trace or RunTrace(task, on_event, run_id=run_id)
+        if trace.usage and self.routes:
+            trace.usage.routes = self.routes
         token = active_usage.set(trace.usage or active_usage.get())
         try:
             final_state = initial_state
@@ -353,7 +359,7 @@ class AgentRuntime:
                         message="사용자의 승인을 기다리고 있습니다.",
                     )
             failure = final_state.get("failure")
-            answer = final_state["messages"][-1].text
+            answer = final_state.get("direct_answer") or final_state["messages"][-1].text
             if answer_stream is not None and not failure:
                 # 도구 호출이 뒤늦게 붙을 수 있는 판단 턴의 텍스트는 발화하지 않는다.
                 if final_state["model_calls"] >= self.max_model_calls:
@@ -362,7 +368,12 @@ class AgentRuntime:
                     try:
                         reply = await trace.invoke_model(
                             self._reply(
-                                trace, self._answer_messages(final_state), answer_stream.feed
+                                trace,
+                                self._answer_messages(final_state),
+                                role=ModelRole.SYNTHESIZE
+                                if "terra_from" in final_state
+                                else ModelRole.ANSWER,
+                                emit=answer_stream.feed,
                             )
                         )
                         answer = reply.text
@@ -423,6 +434,8 @@ class AgentRuntime:
         self,
         trace: RunTrace,
         messages: Sequence[BaseMessage],
+        *,
+        role: ModelRole,
         emit: Callable[[str], None] | None = None,
     ) -> AIMessage:
         # 이번 추론에만 적용한다. 체크포인트나 재시도에 지침을 누적하지 않는다.
@@ -448,15 +461,16 @@ class AgentRuntime:
         try:
             if emit is None:
                 return await gateway.invoke(
-                    role=ModelRole.AGENT,
+                    role=role,
                     model=self.model,
+                    tools=self.bindings,
                     messages=messages,
                     delays=self.throttle_delays,
                     budget=budget,
                 )
             await gateway.stream(
-                role=ModelRole.ANSWER,
-                model=self.answer_model,
+                role=role,
+                model=self.model,
                 messages=messages,
                 on_chunk=receive,
                 max_tokens=VOICE_ANSWER_MAX_TOKENS,
@@ -479,8 +493,13 @@ class AgentRuntime:
             if isinstance(message, ToolMessage) and message.status == "error":
                 return {"failure": "도구 실행에 실패해 작업을 중단했습니다."}
 
+        role, terra_from = next_turn(
+            self.routes, runtime.context.task.goal, state, executed_tools=runtime.context.tool_calls
+        )
         try:
-            reply = await runtime.context.invoke_model(self._reply(runtime.context, messages))
+            reply = await runtime.context.invoke_model(
+                self._reply(runtime.context, history_for_turn(messages, terra_from), role=role)
+            )
         except Exception as exc:
             # 외부 모델 오류의 본문에 입력이나 인증 정보가 포함될 수 있다.
             logger.warning("모델 호출 실패 (%s)", type(exc).__name__)
@@ -512,6 +531,8 @@ class AgentRuntime:
             "model_calls": model_calls,
             "tool_calls": tool_calls,
         }
+        if terra_from is not None:
+            update["terra_from"] = terra_from
         if self.allow_clarification:
             for call in reply.tool_calls:
                 if call["name"] != ask_user.name:

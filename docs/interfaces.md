@@ -18,7 +18,7 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | [result.py](../app/contracts/result.py) | ToolResult | operation_id, outcome, data, error | integration(외부 API), interaction(기기 조작) → runtime |
 | [result.py](../app/contracts/result.py) | TaskResult | task_id, status, message | runtime → interaction, proactivity |
 | [verification.py](../app/contracts/verification.py) | Verification | operation_id, verdict, checked_at, evidence, reason(선택) | integration → runtime |
-| [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), preview(선택), revise(선택), recover(선택), stepper(선택) | interaction, integration → runtime |
+| [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), preview(선택), revise(선택), recover(선택), stepper(선택), direct_answer(선택), display_name(선택) | interaction, integration → runtime |
 
 ## 같은 업무를 주고받는 예시
 
@@ -192,6 +192,12 @@ Runtime은 `prepare`와 계정·버전 검사를 마친 뒤 동기 함수 `previ
 
 **복구와 호환성** · 표시 데이터는 승인안과 함께 저장하므로 대기 중인 실행을 복원하면 원래 내용을 반환합니다. 기존 기록이나 `preview`를 지정하지 않은 도구의 경우 이 필드가 없거나 `null`일 수 있으므로 기존 표시 방식을 유지하세요. 실행 소유자는 기존 `action`도 조회할 수 있으므로 비밀값을 어느 쪽에도 넣지 마세요.
 
+### 단일 조회의 정형 답변
+
+`ToolSpec.direct_answer(task: Task, args: Arguments, text: str) -> str | None`은 일반 조회 전용 선택 함수입니다. 승인 도구나 `stepper`에 지정하면 등록이 거부됩니다. [가상 일정 구현](../app/runtime/demo.py)처럼 원래 요청 전체와 실제 인자·결과를 대조한 뒤 확실한 경우에만 사용자에게 표시해도 되는 답변을 반환하세요. 외부 호출이나 쓰기를 하지 마세요.
+
+첫 판단에서 도구 하나만 요청하고 실행에 성공했으며 `ToolOutcome.SUCCEEDED`가 명시된 경우에만 사용합니다. 함수가 없거나 `None`·공백을 반환하거나 예외를 내면 기존 도구 결과로 모델 판단을 이어 갑니다. 이때 Runtime은 조회를 자동으로 반복하지 않습니다. [자동 선택 적용 조건](development.md#자동-선택)을 참고하세요.
+
 ### 여러 단계가 필요한 조회 도구
 
 한 번에 결과를 주는 일정 조회와 웹 검색은 기존 `ToolSpec(tool=..., needs_approval=False)`을 씁니다.
@@ -278,6 +284,7 @@ result = await runtime.run(task, on_event=events.append)
 
 - Playground, `POST /runs` 및 `POST /api/runs`에서 `mode`를 생략하면 [서버 기본 모델](../README.md#hearts-agent-playground)을 사용합니다. `GET /config`의 `default_mode`가 `openai`면 `openai_model`, `bedrock`이면 `bedrock_model`을 확인하세요. `mode`를 명시하면 요청한 제공자를 사용하며 `mock`은 오프라인 가상 일정입니다.
 - `GET /config`의 `openai_model`은 서버 키가 설정되면 모델 ID를 반환하며 비어 있으면 `null`입니다. 키 유효성이나 모델 접근 권한은 실제 호출 시 확인됩니다. 설정 오류나 요청 제한 시 자동으로 다른 제공자에게 보내지 않습니다. 승인 대기 실행은 저장된 모드와 모델 선택을 복원합니다.
+- `openai_auto=true`이면 `openai_model`은 기본 후보이며 [자동 선택](development.md#자동-선택)으로 역할마다 모델이 달라질 수 있습니다. 모델 호출을 생략한 계산도 `task_completed`와 `result`를 받으며 `summary.model_calls`는 0입니다.
 - 질문은 1~4,000자입니다. 요청마다 독립된 Task와 실행 ID를 만들며, 런타임에 같은 실행 ID를 전달합니다.
 - SSE의 `id`는 실행 안에서 1부터 증가합니다. 각 구독자는 마지막으로 처리한 `id`를 `Last-Event-ID`로 보내 그다음 이벤트부터 받을 수 있습니다. 헤더를 생략하면 처음부터 전달합니다. 한 구독자가 연결을 닫아도 실행과 다른 구독은 계속됩니다.
 - 실행을 취소하면 남은 음성 합성을 중단한 뒤 최종 `result`를 보냅니다. 이미 `result`가 확정된 실행은 기록을 정리하는 중에 취소 요청이 와도 같은 결과를 반환합니다.

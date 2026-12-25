@@ -11,7 +11,7 @@ from pydantic import JsonValue
 from .action import Action
 from .approval import ApprovalPreview
 from .result import ToolOutcome, ToolResult
-from .task import Scope
+from .task import Scope, Task
 from .verification import Verification
 
 Arguments = dict[str, JsonValue]
@@ -92,6 +92,8 @@ class ToolSpec:
     # 실행 도중 서버가 재시작됐을 때 다시 실행하지 않고 결과만 확인한다. 없으면 unknown으로 처리한다.
     recover: Callable[[Action], Awaitable[ToolResult]] | None = None
     stepper: StepSpec | None = None
+    # 단일 일반 조회가 업무 전체를 충족할 때만 정형 답변을 반환한다. 외부 호출 금지.
+    direct_answer: Callable[[Task, Arguments, str], str | None] | None = None
     # 실행 미리보기에서만 쓰는 고정 문구. 인자나 도구 설명을 표시명으로 쓰지 않는다.
     display_name: str | None = None
 
@@ -102,6 +104,10 @@ class ToolSpec:
             or len(self.display_name) > 80
         ):
             raise ValueError("도구 표시명은 공백이 아닌 80자 이내의 문자열이어야 합니다.")
+        if self.direct_answer is not None and (self.needs_approval or self.stepper is not None):
+            raise ValueError(
+                "승인이나 단계 실행이 없는 일반 조회에만 정형 답변을 지정할 수 있습니다."
+            )
         if self.stepper is not None and self.needs_approval:
             raise ValueError("단계 실행은 승인 없이 가능한 조회 도구에만 지원합니다.")
         if self.preview is not None and not self.needs_approval:

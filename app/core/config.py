@@ -45,17 +45,21 @@ BEDROCK_PRESETS: dict[BedrockPreset, str] = {
 def bedrock_preset() -> BedrockPreset | None:
     """OpenAI가 기본일 때 명시적인 Bedrock 요청은 기존 BEDROCK_MODEL_ID를 따른다."""
     choice = os.getenv("HEARTS_MAIN_MODEL", "openai").strip().lower()
-    if choice in ("openai", "luna"):
+    if choice in ("openai", "luna", "auto"):
         return None
     if choice in ("ergo", "nova"):
         return choice
-    raise ValueError("HEARTS_MAIN_MODEL에는 openai, luna, ergo, nova 중 하나를 지정하세요.")
+    raise ValueError("HEARTS_MAIN_MODEL에는 openai, luna, auto, ergo, nova 중 하나를 지정하세요.")
+
+
+def automatic_routing() -> bool:
+    return os.getenv("HEARTS_MAIN_MODEL", "").strip().lower() == "auto"
 
 
 def openai_model_id() -> str:
     return (
         LUNA_MODEL_ID
-        if os.getenv("HEARTS_MAIN_MODEL", "").strip().lower() == "luna"
+        if os.getenv("HEARTS_MAIN_MODEL", "").strip().lower() in ("luna", "auto")
         else OPENAI_MODEL_ID
     )
 
@@ -150,6 +154,8 @@ class ModelRoutes(BaseModel):
     browser: str
     mail: str
     overrides: dict[ModelRole, ModelChoice] = Field(default_factory=dict)
+    # 기존 체크포인트에 없던 정책을 재개 시 소급 적용하지 않는다.
+    automatic: bool = False
 
     @classmethod
     def load(cls, mode: str | None = None, *, legacy: bool = False) -> "ModelRoutes":
@@ -177,7 +183,24 @@ class ModelRoutes(BaseModel):
             raise ValueError("HEARTS_LLM_MODELS의 역할 또는 모델 설정을 확인하세요.") from None
         if ModelRole.AGENT in overrides:
             raise ValueError("agent는 HEARTS_MAIN_MODEL로 지정하세요.")
+        automatic = mode == "openai" and not legacy and automatic_routing()
+        if automatic:
+            # 상위 대화는 OpenAI 안에서만 전환한다. 기억과 전화는 별도 검증 전까지 Terra.
+            for role in (ModelRole.REASON, ModelRole.SYNTHESIZE):
+                if overrides.setdefault(role, "openai") != "openai":
+                    raise ValueError(f"auto의 {role} 모델은 openai로 고정됩니다.")
+            for role in (ModelRole.MEMORY_SELECT, ModelRole.MEMORY_EXTRACT, ModelRole.PHONE_DRAFT):
+                overrides.setdefault(role, "openai")
+            for role in (
+                ModelRole.CHAT,
+                ModelRole.TOOL_SELECT,
+                ModelRole.ANSWER,
+                ModelRole.PHONE_DRAFT,
+            ):
+                if overrides.get(role, "luna") not in ("luna", "openai"):
+                    raise ValueError(f"auto의 {role} 모델은 openai 또는 luna만 가능합니다.")
         return cls(
+            automatic=automatic,
             main=main,
             main_openai=mode == "openai",
             browser=browser,
