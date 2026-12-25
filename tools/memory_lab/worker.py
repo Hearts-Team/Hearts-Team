@@ -23,15 +23,16 @@ from pydantic import TypeAdapter
 
 from app.contracts import Event, Memory, Scope, Task, TaskSource
 from app.integration.collect import Change, collect
-from app.memory.conversation import FAILED_NOTE, MemoryPlan, use_memory
+from app.memory.conversation import FAILED_NOTE, use_memory
 from app.memory.retrieval import build_context
 from app.memory.store import MemoryStore
 from app.runtime.checkpoint import open_storage
-from tools.memory_lab.adapters import Adapter, Refused, Run, open_adapter
+from tools.memory_lab.adapters import AccessViolation, Adapter, Refused, Run, open_adapter, origin
 from tools.memory_lab.clock import virtual_clock
 from tools.memory_lab.db import MARKER
 
 PROBE = ("lab_probe",)
+POSTGRES = ["AsyncPostgresSaver", "AsyncPostgresStore"]
 TIME = TypeAdapter(datetime)
 
 
@@ -66,14 +67,6 @@ class Quote(BaseChatModel):
 def digest(value: object) -> str:
     text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return sha256(text.encode()).hexdigest()
-
-
-def origin(source: str) -> str | None:
-    """기억을 만든 사건의 ID. 출처 표기로 알 수 없으면 None이다."""
-    try:
-        return str(UUID(source.removeprefix("chat:")))
-    except ValueError:
-        return None
 
 
 def identify(connection: psycopg.Connection) -> str:
@@ -116,6 +109,24 @@ def collect_event(event: Event, seq: int, cursor: str) -> tuple[list[str], str]:
     return [str(found.event_id) for found in events], following
 
 
+class Recorded:
+    """제품이 저장하려 한 키를 남기고 실제 저장소에 그대로 전달한다."""
+
+    def __init__(self, store):
+        self._store = store
+        self.keys: list[str] = []
+        self.new_keys: list[str] = []
+
+    def __getattr__(self, name: str):
+        return getattr(self._store, name)
+
+    async def aput(self, namespace, key, *args, **kwargs) -> None:
+        self.keys.append(key)
+        if await self._store.aget(namespace, key) is None:
+            self.new_keys.append(key)
+        await self._store.aput(namespace, key, *args, **kwargs)
+
+
 class Product:
     """지금 제품이 쓰는 저장과 선별을 그대로 부른다."""
 
@@ -128,30 +139,24 @@ class Product:
             return {"status": "unsupported", "reason": "unsupported_source"}
         memories = MemoryStore(self.store, event.scope)
         active = await memories.load_active(at=at)
-        planned: list[str] = []
-        existing: list[str] = []
-
-        async def save_plan(plan: MemoryPlan) -> None:
-            planned.extend(str(uuid5(event.event_id, m.text)) for m in plan.remember)
-            existing.extend(await self._stored(memories, planned))
-
+        store = Recorded(self.store)
         task = Task(
             task_id=uuid4(), scope=event.scope, source=TaskSource.USER, goal=event.payload["text"]
         )
         model = Quote(calls=[])
-        turn = await use_memory(task, event.event_id, model, self.store, save_plan=save_plan)
+        turn = await use_memory(task, event.event_id, model, store)
         # use_memory는 저장에 실패해도 답변을 위해 정상으로 끝난다. DB에서 다시 확인한다.
-        stored = await self._stored(memories, planned)
+        stored = await self._stored(memories, store.keys)
         reason = None
         if turn.note == FAILED_NOTE:
             reason = "extraction_failed"
-        elif stored != planned:
+        elif stored != store.keys:
             reason = "write_failed"
         return {
             "status": "failed" if reason else "ok",
-            "reason": reason or (None if planned else "nothing_to_store"),
+            "reason": reason or (None if store.keys else "nothing_to_store"),
             "keys": stored,
-            "new_keys": [key for key in stored if key not in existing],
+            "new_keys": [key for key in stored if key in store.new_keys],
             "calls": self._calls(model, active),
         }
 
@@ -176,6 +181,7 @@ class Product:
             "rows": rows,
             "calls": self._calls(model, active),
             "context": [origin(m.source) for m in context.memories],
+            "memories": [m.model_dump(mode="json") for m in context.memories],
             "unchanged": before == await memories.load(),
         }
 
@@ -218,9 +224,15 @@ class Variant:
 
     async def query(self, task: Task, at: datetime) -> dict:
         adapter = await self._adapter(task.scope)
-        context = await adapter.context(task, at=at)
+        try:
+            context = await adapter.context(task, at=at)
+        except AccessViolation as violation:
+            return {"context": violation.event_ids, "memories": [], "denied": True}
         known = adapter.capabilities.traces_sources
-        return {"context": [origin(m.source) if known else None for m in context.memories]}
+        return {
+            "context": [origin(m.source) if known else None for m in context.memories],
+            "memories": [m.model_dump(mode="json") for m in context.memories],
+        }
 
 
 @asynccontextmanager
@@ -235,7 +247,7 @@ async def open_target(variant: str | None, run_id: str, token: str) -> AsyncIter
             "backend": [type(storage.saver).__name__, type(storage.store).__name__],
             "sessions": [],
         }
-        if info["backend"] == ["AsyncPostgresSaver", "AsyncPostgresStore"]:
+        if info["backend"] == POSTGRES:
             async with storage.saver.conn.connection() as connection:
                 row = await connection.execute(SESSION)
                 info["sessions"].append((await row.fetchone())["session"])
@@ -280,8 +292,12 @@ async def serve(variant: str | None, run_id: str, token: str, reply) -> None:
                         task = Task.model_validate(message["task"])
                         reply({"status": "ok"} | await target.query(task, at))
                 except Exception as error:
-                    # 오류 본문에는 발화가 들어갈 수 있다.
-                    reply({"status": "failed", "reason": type(error).__name__})
+                    reply(failure(error))
+
+
+def failure(error: Exception) -> dict:
+    """오류 본문에는 발화가 들어갈 수 있으므로 종류만 알린다."""
+    return {"status": "failed", "reason": type(error).__name__}
 
 
 async def _event(target: Product | Variant, message: dict, at: datetime) -> dict:
@@ -292,7 +308,10 @@ async def _event(target: Product | Variant, message: dict, at: datetime) -> dict
         result = {"collected": ids, "cursor": cursor}
     if message["refused"]:
         return result | message["refused"]
-    return result | await target.ingest(event, at)
+    try:
+        return result | await target.ingest(event, at)
+    except Exception as error:
+        return result | failure(error)
 
 
 def main() -> None:

@@ -23,6 +23,7 @@ from tools.memory_lab.schema import (
     CASES,
     EVENTS,
     GOLD,
+    PROPOSALS,
     QUERIES,
     STATES,
     ScoreRow,
@@ -92,6 +93,20 @@ DEFECTS = {
         "2026-12-28T09:00:00",
         "missing_timezone",
     ),
+    "숫자 도착 시각": (EVENTS, 1, "arrived_at", 1798416000, "invalid_time"),
+    "숫자 발생 시각": (EVENTS, 1, "event.occurred_at", 1798416000, "invalid_time"),
+    "숫자 예약 시각": (GOLD, 4, "expected.args.at", 1798416000, "invalid_time"),
+    "글자로 적은 권한": (EVENTS, 1, "event.payload.access", "gold", "invalid_access"),
+    "목록에 숨긴 정답": (EVENTS, 1, "event.payload.access", [{"gold": 1}], "invalid_access"),
+    "권한 값에 숨긴 정답": (EVENTS, 1, "event.payload.access.until", {"gold": 1}, "invalid_access"),
+    "끝이 앞선 권한": (EVENTS, 1, "event.payload.access.until", T0, "empty_period"),
+    "없는 사건 철회": (EVENTS, 3, "event.payload.access.revokes", [uid("ghost")], "unknown_event"),
+    "다른 계정 철회": (EVENTS, 3, "event.payload.access.revokes", [C], "scope_mismatch"),
+    "상태에 없는 정답 사실": (GOLD, 1, "facts", ["f9"], "unknown_fact", STATES),
+    "상태가 금지하지 않은 사건": (STATES, 1, "excluded", [], "forbidden_not_excluded"),
+    "주장만 금지할 사건의 전체 금지": (STATES, 4, "excluded.0.fact_id", None, "excluded_evidence"),
+    "금지한 주장이 유효함": (STATES, 4, "excluded.0.fact_id", "f3", "excluded_fact"),
+    "중복 유효 사실": (STATES, 4, "active.1.fact_id", "f3", "duplicate_id"),
     "숫자로 적은 시각": (EVENTS, 1, "event.occurred_at", "1766880000", "invalid_time"),
     "빈틈 있는 순번": (EVENTS, 2, "seq", 3, "seq_gap"),
     "순서 역전": (EVENTS, 2, "arrived_at", "2026-12-28T08:59:59+09:00", "arrival_order"),
@@ -108,7 +123,7 @@ DEFECTS = {
     "중복 정답": (GOLD, 2, "query_id", "before", "duplicate_query"),
     "금지와 겹친 근거": (GOLD, 1, "forbidden", [A], "forbidden_evidence"),
     "미래 근거": (GOLD, 1, "evidence_sets", [[B]], "future_evidence"),
-    "다른 계정 근거": (GOLD, 2, "evidence_sets", [[uid("P")]], "unknown_event"),
+    "다른 사례 근거": (GOLD, 2, "evidence_sets", [[uid("P")]], "unknown_event"),
     "없는 사건 금지": (GOLD, 1, "forbidden", [uid("ghost")], "unknown_event"),
     "빈 대안 묶음": (GOLD, 1, "evidence_sets", [[]], "empty_evidence_set"),
     "묶음 안 중복": (GOLD, 1, "evidence_sets", [[A, A]], "duplicate_id"),
@@ -167,7 +182,7 @@ DEFECTS = {
 
 @pytest.mark.parametrize("name", DEFECTS)
 def test_each_defect_is_reported_by_its_own_rule(tmp_path, capsys, name):
-    file, line, path, value, rule = DEFECTS[name]
+    file, line, path, value, rule, *found = DEFECTS[name]
     files = bundles.minimal()
     *parents, last = path.split(".")
     target = files[file][line - 1]
@@ -175,7 +190,42 @@ def test_each_defect_is_reported_by_its_own_rule(tmp_path, capsys, name):
         target = target[int(key) if isinstance(target, list) else key]
     target[last] = value
     root = bundles.write(tmp_path, files)
-    rejected(capsys, root, f"{Path(file).name}:{line}: {rule}")
+    rejected(capsys, root, f"{Path(*found or [file]).name}:{line}: {rule}")
+
+
+TIME = "2026-12-30T12:00:00+09:00"
+MEAL = {"place": "가람", "at": TIME, "offer_check": True}
+PROPOSAL_ARGS = {
+    ("booking", "call"): {"place": "가람", "phone": "P3", "party": 6, "at": TIME},
+    ("dining", "recommend"): MEAL,
+    ("answer", "recommend"): MEAL,
+    ("mug", "call"): {"target": "O1"},
+    ("relation", "call"): {"target": "O1"},
+    ("trial", "cancel"): {"target": "영상 앱"},
+    ("proactive", "cancel"): {"target": "영상 앱"},
+}
+
+
+def test_every_proposal_is_tested():
+    assert PROPOSALS.keys() == PROPOSAL_ARGS.keys()
+
+
+@pytest.mark.parametrize("pair", PROPOSAL_ARGS, ids=":".join)
+def test_a_proposal_needs_exactly_its_registered_arguments(tmp_path, capsys, pair):
+    scene, action = pair
+    args = PROPOSAL_ARGS[pair]
+    files = bundles.minimal()
+    files[CASES][2]["scene"] = scene
+    expected = files[GOLD][3]["expected"]
+
+    expected["args"] = {"action": action} | args
+    assert main(["validate", "--input", str(bundles.write(tmp_path, files))]) == 0
+    capsys.readouterr()
+    for name in args:
+        expected["args"] = {"action": action} | {k: v for k, v in args.items() if k != name}
+        rejected(capsys, bundles.write(tmp_path, files), "gold.jsonl:4: missing_argument")
+    expected["args"] = {"action": action, "reason": "x"} | args
+    rejected(capsys, bundles.write(tmp_path, files), "gold.jsonl:4: unexpected_argument")
 
 
 def test_evidence_from_another_account_is_refused_once_it_has_arrived(tmp_path, capsys):
@@ -184,7 +234,7 @@ def test_evidence_from_another_account_is_refused_once_it_has_arrived(tmp_path, 
     bundles.write(tmp_path, files)
     assert main(["validate", "--input", str(tmp_path)]) == 0
     capsys.readouterr()
-    files[GOLD][1] |= {"evidence_sets": [[C]], "forbidden": [A]}
+    files[GOLD][1] |= {"evidence_sets": [[C]], "forbidden": [A]}  # 상태보다 정답을 먼저 확인한다.
     rejected(capsys, bundles.write(tmp_path, files), "gold.jsonl:2: scope_mismatch")
 
 
@@ -284,6 +334,10 @@ def test_private_files_cannot_be_reached_from_the_input_folder(tmp_path, capsys)
     (root / "input/hint.jsonl").write_bytes((root / GOLD).read_bytes())
     assert main(["validate", "--input", str(bundles.seal(root))]) == 2
     assert capsys.readouterr().err.endswith(".jsonl:0: shared_file\n")
+
+    root = fresh("root")
+    os.link(root / GOLD, root / "gold.jsonl")
+    rejected(capsys, root, "gold.jsonl:0: unexpected_file")
 
     root = fresh("pipe")
     (root / EVENTS).unlink()
@@ -494,3 +548,35 @@ def test_access_ends_on_time_and_resending_does_not_restore_it():
     # 표식이 없는 부탁은 해석하지 않는다. 잊지 못하는 것은 구현의 결과로 남는다.
     kept = copy.deepcopy(first)
     assert ask("recent", (kept, T0), (talk("D", "그 말 잊어 줘"), T1))[1] == []
+
+
+def test_expired_memories_never_reach_the_answer(registry):
+    @adapters.register("careless")
+    @asynccontextmanager
+    async def careless(scope, run, access):
+        class Careless:
+            capabilities = Capabilities(
+                sources=None, persistent=False, traces_sources=True, token_budget=False
+            )
+            kept = []
+
+            async def ingest(self, event, *, at):
+                memory = Memory(text=event.payload["text"], source=f"chat:{event.event_id}")
+                self.kept = [*self.kept, memory]
+
+            async def context(self, task, *, at):
+                return Context(scope=scope, memories=self.kept)
+
+        yield Careless()
+
+    limited = talk("A", "만료될 말", OPEN | {"until": T1})
+    assert ask("careless", (limited, T0), when=T0)[0] == ["만료될 말"]
+    answered = []
+    with pytest.raises(adapters.AccessViolation) as violation:
+        ask("careless", (limited, T0), when=T1, answered=answered)
+    assert violation.value.event_ids == [A] and answered == []
+
+
+def test_an_earlier_time_needs_a_fresh_replay():
+    with pytest.raises(ValueError, match="새로 재생"):
+        ask("recent", (talk("A", "나중 말"), T1), when=T0)
