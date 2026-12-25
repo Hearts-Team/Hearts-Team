@@ -16,7 +16,6 @@ TEAM = {
 MENTION = re.compile(rf"(?<![\w@/.`-])@({'|'.join(TEAM)})(?![\w-])", re.IGNORECASE)
 FENCE = re.compile(r"^[ \t]*(```|~~~).*?^[ \t]*\1[^\n]*$", re.MULTILINE | re.DOTALL)
 DOOR = re.compile(r"^[^\w\n]*Door[^\w\n]+(one|two)-way\b(?! or )", re.MULTILINE | re.IGNORECASE)
-AGREED = re.compile(r"^[^\w\n]*합의[* \t]*:[* \t]*[^\s*<]", re.MULTILINE)
 
 
 def prose(text):
@@ -41,8 +40,8 @@ def door(body):
 
 
 def needs_answer(body):
-    """답을 받아야 머지할 수 있는 PR인가. 이미 합의한 one-way는 기다리지 않는다."""
-    return door(body) == "one-way" and not AGREED.search(prose(body))
+    """다른 팀원의 승인을 받아야 머지할 수 있는 PR인가."""
+    return door(body) == "one-way"
 
 
 def main():
