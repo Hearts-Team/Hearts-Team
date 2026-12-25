@@ -1,4 +1,4 @@
-"""PR 본문에서 Door와 합의를 읽는 규칙을 확인한다."""
+"""PR 본문에서 Door와 지목된 팀원을 읽는 규칙을 확인한다."""
 
 import pytest
 
@@ -22,19 +22,8 @@ def test_door(body, expected):
     assert door(body) == expected
 
 
-@pytest.mark.parametrize(
-    ("agreement", "expected"),
-    [
-        ("", True),
-        ("합의:", True),
-        ("합의: <언제, 무엇을>", True),
-        ("아직 합의: 없음", True),
-        ("합의: 12/28 회의, 기억의 OpenAI 전송 허용", False),
-        ("**합의:** 12/28 회의, 기억의 OpenAI 전송 허용", False),
-    ],
-)
-def test_one_way_waits_until_the_agreement_is_written(agreement, expected):
-    assert needs_answer(f"**Door:** one-way\n\n{agreement}\n\n**Blast Radius:** Memory") is expected
+def test_written_agreement_does_not_replace_an_approval():
+    assert needs_answer("**Door:** one-way\n\n합의: 12/28 회의, 기억의 OpenAI 전송 허용")
 
 
 def test_names_inside_a_code_block_are_examples():

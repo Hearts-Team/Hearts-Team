@@ -1,0 +1,53 @@
+name: One-way
+
+on:
+  # PR의 코드가 아니라 dev의 워크플로와 스크립트를 실행한다.
+  pull_request_target:
+    branches: [dev]
+    types: [opened, edited, synchronize, reopened]
+  # 승인하면 one-way-review.yml이 다시 실행한다.
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR 번호
+        required: true
+
+permissions:
+  actions: read
+  contents: read
+  id-token: write
+  pull-requests: read
+  statuses: write
+
+jobs:
+  judge:
+    if: github.event.action != 'edited' || github.event.changes.body || github.event.changes.base
+    # 작업에 둔다. 워크플로에 두면 제목만 고쳐도 진행 중인 판정이 취소된다.
+    concurrency:
+      group: one-way-${{ github.event.pull_request.number || inputs.pr }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # dev에서 실행한 워크플로만 이 환경을 쓸 수 있고, AWS 역할은 이 환경만 믿는다.
+    environment: one-way
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: dev
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install uv==0.14.0 && uv sync --locked --no-dev
+      # 실패하면 스크립트가 "판정 못 함"으로 처리한다.
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        if: vars.ONE_WAY_ROLE_ARN != ''
+        continue-on-error: true
+        with:
+          role-to-assume: ${{ vars.ONE_WAY_ROLE_ARN }}
+          aws-region: ap-northeast-2
+      - run: uv run --locked --no-dev python -m tools.one_way
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr }}

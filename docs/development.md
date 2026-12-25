@@ -44,6 +44,7 @@ uv run --locked pytest -q
 
 `dev`와 `main`에는 직접 푸시할 수 없습니다. PR에서 `check`, `Gitleaks`, `Docker`가 모두 통과해야
 머지할 수 있고, `dev`로 가는 PR은 최신 `dev`도 합쳐져 있어야 합니다.
+`One-way`는 바뀐 내용을 Bedrock의 Ergo 1.0으로 판정합니다. 작성자나 모델이 one-way로 보거나 모델이 판단하지 못하면 작성자가 아닌 팀원 1명의 승인이 필요합니다. 기준은 [PR 스킬](../.agents/skills/pr/SKILL.md)의 Merge Danger에 있습니다. 머지 규칙 파일(`.github/` 등)을 바꾸는 PR은 조진근의 승인이 필요합니다.
 `Docker`는 이미지를 빌드하고 `/health` 응답과 PostgreSQL의 `SELECT 1`을 따로 확인합니다.
 API에서 DB로 연결하는 검사는 아닙니다.
 `Gitleaks`는 PR의 각 커밋을 검사하므로 마지막 커밋에서만 키를 삭제해도 검사는 실패합니다.
