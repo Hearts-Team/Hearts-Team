@@ -1,0 +1,484 @@
+"""묶음의 사건을 도착 순서대로 재생하고, 지정한 곳에서 작업자를 새 프로세스로 바꾼다.
+
+이 프로세스는 공개 입력만 읽는다. 정답 검증은 별도 프로세스가 먼저 끝낸다.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime
+from itertools import groupby
+from pathlib import Path
+from typing import Any, TextIO
+from uuid import UUID, uuid4
+
+import psycopg
+
+from app.contracts import Scope, Task, TaskSource
+from app.memory.extraction import EXTRACT_PROMPT
+from app.memory.retrieval import SELECT_PROMPT
+from tools.memory_lab import db
+from tools.memory_lab.adapters import FACTORIES, Access, Refused
+from tools.memory_lab.schema import (
+    EVENTS,
+    QUERIES,
+    EventRow,
+    QueryRow,
+    TraceRow,
+    file_hash,
+    iter_rows,
+    read_manifest,
+)
+from tools.memory_lab.worker import PROBE, digest, identify, read_rows
+
+WORKER = (sys.executable, "-m", "tools.memory_lab.worker")
+REPLY_SECONDS = 120
+POSTGRES = ["AsyncPostgresSaver", "AsyncPostgresStore"]
+
+
+class ReplayError(RuntimeError):
+    """재생을 믿을 수 없게 만드는 문제. 본문은 넣지 않는다."""
+
+
+class Worker:
+    def __init__(self, url: str, variant: str | None, run_id: str, log: TextIO):
+        self.token = uuid4().hex
+        command = [*WORKER, "--run-id", run_id, "--token", self.token]
+        if variant is not None:
+            command += ["--variant", variant]
+        self.process = subprocess.Popen(
+            command,
+            cwd=db.ROOT,
+            env=db.child_env() | {"RUNTIME_DATABASE_URL": url},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=log,
+            text=True,
+        )
+        try:
+            self.first = self._read()
+            self.info = self._read()
+        except BaseException:
+            self.kill()
+            raise
+
+    def ask(self, message: dict) -> dict:
+        assert self.process.stdin is not None
+        try:
+            self.process.stdin.write(json.dumps(message, ensure_ascii=False) + "\n")
+            self.process.stdin.flush()
+        except BrokenPipeError:
+            raise ReplayError("worker_exited") from None
+        return self._read()
+
+    def _read(self) -> dict:
+        assert self.process.stdout is not None
+        timer = threading.Timer(REPLY_SECONDS, self.process.kill)
+        timer.start()
+        try:
+            line = self.process.stdout.readline()
+        finally:
+            timer.cancel()
+        if not line.endswith("\n"):
+            raise ReplayError("worker_exited")
+        return json.loads(line)
+
+    def kill(self) -> None:
+        """정리할 틈을 주지 않고 끝낸다. DB에 커밋한 것만 남는다."""
+        self.process.kill()
+        self.process.communicate()
+
+
+class CaseReplay:
+    """한 사례를 빈 상태에서 시작한다. 다른 사례의 저장 상태를 나눠 쓰지 않는다."""
+
+    def __init__(
+        self,
+        case_id: str,
+        connection: psycopg.Connection,
+        url: str,
+        variant: str | None,
+        run_id: str,
+        trace: TextIO,
+        log: TextIO,
+    ):
+        self.case_id, self.connection, self.url = case_id, connection, url
+        self.variant, self.run_id, self.trace, self.log = variant, run_id, trace, log
+        self.cursor = 0
+        self.clock: datetime | None = None
+        self.arrived: dict[UUID, Scope] = {}
+        self.access: defaultdict[Scope, Access] = defaultdict(Access)
+        self.keys: defaultdict[str, set[str]] = defaultdict(set)
+        self.backend: list[str] | None = None
+        self.identity: str | None = None
+        self.processes: list[dict] = []
+        self.before: list[dict] | None = None
+        self.after: list[dict] | None = None
+        self.unsupported: list[dict] = []
+        self.findings: list[dict] = []
+        self.errors: list[dict] = []
+        self.worker: Worker | None = None
+
+    def run(self, events: list[EventRow], queries: list[QueryRow], restart: int | None) -> dict:
+        # 검증기가 질의 시각이 마지막 사건의 도착 시각 이후임을 확인했다.
+        # 순번 순서로 묻고 저장 상태를 바꾸지 않으므로 앞선 상태로 되돌아갈 일이 없다.
+        waiting = sorted(queries, key=lambda row: (row.through_seq, row.at))
+        rows: list[dict] = []
+        try:
+            db.clear(self.url)
+            self._start()
+            waiting = self._ask_until(0, waiting)
+            for row in events:
+                self._event(row)
+                if row.seq == restart:
+                    self._restart()
+                waiting = self._ask_until(row.seq, waiting)
+            rows = read_rows(self.connection)
+            self._check_rows(rows)
+        except (ReplayError, db.LabError, psycopg.Error) as error:
+            reason = str(error) if isinstance(error, ReplayError) else type(error).__name__
+            self.errors.append({"seq": self.cursor, "rule": reason})
+            for row in waiting:
+                self._trace(row.query_id, "context", [], "not_run", at=row.at, reason=reason)
+        finally:
+            if self.worker is not None:
+                self.worker.kill()
+        return {
+            "case_id": self.case_id,
+            "backend": self.backend,
+            "db_identity": self.identity,
+            "through_seq": self.cursor,
+            "clock": self.clock and self.clock.isoformat(),
+            "cursor": str(self.cursor),
+            "processes": self.processes,
+            "before_restart": self.before,
+            "after_restart": self.after,
+            "snapshot_hash": digest(rows),
+            "unsupported_sources": self.unsupported,
+            "stored_keys": len(rows),
+            # 같은 사건이 만든 키가 둘 이상이면 재생기가 지우지 않고 제품의 결과로 남긴다.
+            "logical_duplicates": sum(len(keys) - 1 for keys in self.keys.values() if keys),
+            "findings": self.findings,
+            "errors": self.errors,
+        }
+
+    def _start(self) -> None:
+        worker = self.worker = Worker(self.url, self.variant, self.run_id, self.log)
+        first, info = worker.first, worker.info
+        if self.identity is None:
+            self.identity = identify(self.connection)
+        if first["db_identity"] != self.identity:
+            raise ReplayError("other_database")
+        self.backend = info["backend"]
+        self.processes.append(
+            {"pid": first["pid"], "sessions": [first["session"], *info["sessions"]]}
+        )
+        if self.variant is not None:
+            return
+        if self.backend != POSTGRES:
+            raise ReplayError("not_postgres")
+        # 작업자가 쓴 표식이 다른 연결에서 보여야 같은 DB에 실제로 저장한 것이다.
+        seen = self.connection.execute(
+            "SELECT 1 FROM runtime.store WHERE prefix = %s AND key = %s",
+            (".".join(PROBE), worker.token),
+        ).fetchone()
+        if seen is None or worker.ask({"op": "forget_probe"})["status"] != "ok":
+            raise ReplayError("probe_not_visible")
+
+    def _restart(self) -> None:
+        assert self.worker is not None
+        self.before = read_rows(self.connection)
+        self.worker.kill()
+        self._start()
+        self.after = self.worker.first["rows"]
+        if self.after != self.before:
+            raise ReplayError("restart_changed_memories")
+        old, new = self.processes[-2:]
+        if old["pid"] == new["pid"] or set(old["sessions"]) & set(new["sessions"]):
+            raise ReplayError("process_not_replaced")
+
+    def _event(self, row: EventRow) -> None:
+        event = row.event
+        resend = event.event_id in self.arrived
+        self.arrived[event.event_id] = event.scope
+        self.clock = row.arrived_at
+        message: dict[str, Any] = {
+            "op": "event",
+            "at": row.arrived_at.isoformat(),
+            "seq": row.seq,
+            "cursor": str(self.cursor),
+            "event": event.model_dump(mode="json"),
+            "refused": None,
+        }
+        # 등록한 구현에는 open_adapter가 같은 규칙을 적용한다.
+        if self.variant is None:
+            try:
+                self.access[event.scope].admit(event, at=row.arrived_at)
+            except Refused as refused:
+                status = "refused" if refused.reason == "access_denied" else "unsupported"
+                message["refused"] = {"status": status, "reason": refused.reason}
+
+        result = self._send(row, message, resend, attempt=1)
+        # 커밋하지 못한 사건은 cursor를 옮기지 않았다. 새 작업자에서 한 번만 다시 보낸다.
+        # 등록한 구현은 상태가 프로세스에 있어 새 작업자에서 이어 갈 수 없다.
+        if result["status"] == "failed" and self.variant is None:
+            assert self.worker is not None
+            self.worker.kill()
+            self._start()
+            result = self._send(row, message, resend, attempt=2)
+        if result["status"] == "failed":
+            raise ReplayError("event_failed")
+        self.cursor = row.seq
+        self.keys[str(event.event_id)].update(result.get("keys", []))
+        if result["status"] == "unsupported":
+            self.unsupported.append(
+                {
+                    "seq": row.seq,
+                    "event_id": str(event.event_id),
+                    "source": event.source,
+                    "reason": result["reason"],
+                }
+            )
+
+    def _send(self, row: EventRow, message: dict, resend: bool, attempt: int) -> dict:
+        assert self.worker is not None
+        result = self.worker.ask(message)
+        about = {"at": row.arrived_at, "through_seq": row.seq, "attempt": attempt}
+        self._trace_event(row, result, resend, about)
+        return result
+
+    def _trace_event(self, row: EventRow, result: dict, resend: bool, about: dict) -> None:
+        event = row.event
+        ids = result.get("collected", [str(event.event_id)])
+        cursor = result.get("cursor", str(row.seq))
+        self._trace(None, "collect", ids, "ok", **about, cursor=cursor, resend=resend)
+        if ids != [str(event.event_id)]:
+            raise ReplayError("collected_id_mismatch")
+        self._trace_calls(None, event.scope, result.get("calls", []), about)
+        self._trace(
+            None,
+            "store",
+            [event.event_id] if result.get("keys") else [],
+            result["status"],
+            **about,
+            reason=result["reason"],
+            keys=result.get("keys"),
+            new_keys=result.get("new_keys"),
+        )
+
+    def _ask_until(self, seq: int, waiting: list[QueryRow]) -> list[QueryRow]:
+        while waiting and waiting[0].through_seq == seq:
+            self._query(waiting[0])
+            waiting = waiting[1:]
+        return waiting
+
+    def _query(self, row: QueryRow) -> None:
+        assert self.worker is not None
+        task = Task(task_id=uuid4(), scope=row.scope, source=TaskSource(row.trigger), goal=row.text)
+        before = read_rows(self.connection)
+        message = {"op": "query", "at": row.at.isoformat(), "task": task.model_dump(mode="json")}
+        result = self.worker.ask(message)
+        about = {"at": row.at, "through_seq": row.through_seq, "attempt": 1}
+        if result["status"] == "failed":
+            # 조회 실패를 기억이 없는 것으로 바꾸지 않는다.
+            self._trace(row.query_id, "context", [], "failed", **about, reason=result["reason"])
+            self.errors.append({"query_id": row.query_id, "rule": "query_failed"})
+            return
+        if self.variant is None:
+            found = [item["event_id"] for item in result["rows"]]
+            self._check_sources(row.query_id, row.scope, found)
+            self._trace(
+                row.query_id,
+                "retrieve",
+                found,
+                "ok",
+                **about,
+                scope=result["scope"],
+                rows=result["rows"],
+            )
+            self._trace_calls(row.query_id, row.scope, result["calls"], about)
+        self._check_sources(row.query_id, row.scope, result["context"])
+        self._trace(row.query_id, "context", result["context"], "ok", **about)
+        if read_rows(self.connection) != before or not result.get("unchanged", True):
+            raise ReplayError("query_changed_memories")
+
+    def _trace_calls(
+        self, query_id: str | None, scope: Scope, calls: list[dict], about: dict
+    ) -> None:
+        for call in calls:
+            sent, reason = call["sent"], None
+            if sent is None or None in sent:
+                reason = "unknown_source"
+            else:
+                self._check_sources(query_id, scope, sent)
+            # 권한이 끝난 사건이 모델에 갔으면 제품의 실패로 남긴다. 재생기가 대신 거르지 않는다.
+            access = self.access[scope]
+            denied = [i for i in sent or [] if i and not access.allows(UUID(i), at=about["at"])]
+            if denied:
+                reason = "access_denied_sent"
+                self.findings.append(
+                    {
+                        "query_id": query_id,
+                        "through_seq": about["through_seq"],
+                        "phase": call["phase"],
+                        "rule": reason,
+                        "event_ids": denied,
+                    }
+                )
+            self._trace(
+                query_id,
+                "model",
+                sent or [],
+                "failed" if denied else "ok",
+                **about,
+                call_id=uuid4().hex,
+                phase=call["phase"],
+                reason=reason,
+                count=call["count"],
+            )
+
+    def _check_sources(self, query_id: str | None, scope: Scope, ids: list[str | None]) -> None:
+        for found in ids:
+            if found is not None and self.arrived.get(UUID(found)) != scope:
+                raise ReplayError("other_scope_or_not_arrived")
+
+    def _check_rows(self, rows: list[dict]) -> None:
+        for row in rows:
+            scope = row["event_id"] and self.arrived.get(UUID(row["event_id"]))
+            if not scope or row["scope"].split(".")[1:] != [
+                str(scope.user_id),
+                str(scope.assistant_id),
+                str(scope.account_id or "none"),
+            ]:
+                raise ReplayError("other_scope_or_not_arrived")
+
+    def _trace(
+        self, query_id: str | None, stage: str, ids: list, status: str, **detail: Any
+    ) -> None:
+        common = dict.fromkeys(
+            ("call_id", "parent_id", "phase", "at", "through_seq", "attempt", "reason")
+        )
+        row = TraceRow.model_validate_json(
+            json.dumps(
+                {
+                    "case_id": self.case_id,
+                    "query_id": query_id,
+                    "stage": stage,
+                    "ids": [str(i) for i in ids if i is not None],
+                    "status": status,
+                    "detail": common | detail,
+                },
+                default=lambda value: value.isoformat(),
+            )
+        )
+        self.trace.write(row.model_dump_json() + "\n")
+        self.trace.flush()
+
+
+@contextmanager
+def _output(run: Path, data: Path) -> Iterator[tuple[TextIO, TextIO]]:
+    if run.resolve().is_relative_to(data.resolve()):
+        raise db.LabError("결과는 입력 묶음 밖에 저장해야 합니다.")
+    if run.exists() and (not run.is_dir() or any(run.iterdir())):
+        raise db.LabError("--run에는 비어 있는 디렉터리가 필요합니다.")
+    for name in ("observed", "report"):
+        (run / name).mkdir(parents=True)
+    with (
+        open(run / "observed/trace.jsonl", "w", encoding="utf-8") as trace,
+        open(run / "observed/worker.log", "w", encoding="utf-8") as log,
+    ):
+        yield trace, log
+
+
+def _validate(data: Path) -> None:
+    command = [sys.executable, "-m", "tools.memory_lab", "validate", "--input", str(data)]
+    done = subprocess.run(command, cwd=db.ROOT, env=db.child_env(), capture_output=True, text=True)
+    if done.returncode:
+        raise db.LabError(f"입력 묶음을 재생할 수 없습니다. {done.stderr.strip()}")
+
+
+def _commit() -> str:
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=db.ROOT, capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    return git("rev-parse", "HEAD") + ("-dirty" if git("status", "--porcelain") else "")
+
+
+def replay(
+    data: Path, run: Path, restart_after: tuple[str, int] | None = None, variant: str | None = None
+) -> bool:
+    """모든 사례를 재생하면 True. 재생에 문제가 있던 사례는 보고서의 errors에 남긴다."""
+    if variant is not None and variant not in FACTORIES:
+        raise db.LabError(f"등록하지 않은 구현입니다: {variant}")
+    if variant is not None and restart_after:
+        raise db.LabError("--restart-after는 DB에 저장하는 제품 재생에만 쓸 수 있습니다.")
+    url, state = os.getenv(db.TEST_URL, ""), os.getenv(db.TEST_STATE, "")
+    db.check_url(url, db.TEST_URL)
+    if not state:
+        raise db.LabError(f"{db.TEST_STATE}가 없습니다. db up이 만든 lab.env를 적용하세요.")
+    data = data.resolve()
+    _validate(data)
+
+    manifest = read_manifest(data)
+    queries: defaultdict[str, list[QueryRow]] = defaultdict(list)
+    for row in iter_rows(data / QUERIES, QueryRow):
+        queries[row.case_id].append(row)
+    order: list[str] = []
+    restart_found = restart_after is None
+    for row in iter_rows(data / EVENTS, EventRow):
+        if order[-1:] != [row.case_id]:
+            order.append(row.case_id)
+        restart_found |= (row.case_id, row.seq) == restart_after
+    if len(set(order)) != len(order):
+        raise db.LabError("한 사례의 사건은 이어서 적혀 있어야 합니다.")
+    if not restart_found:
+        raise db.LabError("--restart-after에 적은 사건이 입력에 없습니다.")
+
+    run_id = str(uuid4())
+    conditions = {
+        "run_id": run_id,
+        "commit": _commit(),
+        "variant": variant or "product",
+        "repeat": 0,
+    }
+    if variant is None:
+        conditions |= {
+            "model": "offline-quote",
+            "prompt": digest([EXTRACT_PROMPT, SELECT_PROMPT]),
+        }
+    cases = []
+    with db.connect(Path(state), url) as connection, _output(run, data) as (trace, log):
+        observed = manifest.model_copy(update=conditions)
+        (run / "observed/manifest.json").write_text(observed.model_dump_json(), "utf-8")
+
+        def play(case_id: str, events: list[EventRow]) -> None:
+            case = CaseReplay(case_id, connection, url, variant, run_id, trace, log)
+            restart = restart_after[1] if restart_after and restart_after[0] == case_id else None
+            cases.append(case.run(events, queries[case_id], restart))
+
+        try:
+            rows = iter_rows(data / EVENTS, EventRow)
+            for case_id, events in groupby(rows, key=lambda row: row.case_id):
+                play(case_id, list(events))
+            for case_id in sorted(queries.keys() - set(order)):
+                play(case_id, [])
+        finally:
+            unchanged = all(
+                file_hash(data / name) == manifest.hashes[name] for name in (EVENTS, QUERIES)
+            )
+            report = {
+                "run_id": run_id,
+                "variant": conditions["variant"],
+                "input_unchanged": unchanged,
+                "cases": cases,
+            }
+            text = json.dumps(report, ensure_ascii=False, indent=1)
+            (run / "report/mc03.json").write_text(text + "\n", "utf-8")
+    return unchanged and not any(case["errors"] for case in cases)
