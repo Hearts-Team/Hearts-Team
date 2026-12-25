@@ -1,12 +1,20 @@
-"""one-way PR이 다른 팀원의 승인 없이 머지되지 않는지 확인한다. 모델은 부르지 않는다."""
+"""one-way PR을 Slack으로 한 번만 알리고, 머지 규칙 파일은 조진근의 승인을 요구하는지 확인한다."""
 
 import pytest
 
-from tools.one_way import decide, rule, split, verdict
+from tools.one_way import notice, owner_missing, rule, split, verdict
+
+HEAD = "<https://x/79|PR #79> (김현광) <@U0CU2C73U6B>"
 
 
-def pull(door="two-way", author="kimhyungwang"):
-    return {"user": {"login": author}, "body": f"**Door:** {door}"}
+def pull(door="two-way", author="kimhyungwang", text="", labels=()):
+    return {
+        "number": 79,
+        "html_url": "https://x/79",
+        "user": {"login": author},
+        "body": f"{text}\n\n**Door:** {door}",
+        "labels": [{"name": name} for name in labels],
+    }
 
 
 def review(login, state):
@@ -14,65 +22,61 @@ def review(login, state):
 
 
 def judged(result):
-    return lambda: (result, "이유")
+    return lambda: (result, "기억을 <OpenAI>로 보냄")
 
 
-def broken():
-    raise RuntimeError("Bedrock 장애")
+def not_called():
+    raise AssertionError("모델을 부르면 안 된다")
+
+
+def test_two_way_pr_that_looks_one_way_calls_the_author_with_the_reason():
+    text = notice(pull(), judged("one-way"))
+    assert text == f"{HEAD} one-way로 보임: 기억을 &lt;OpenAI&gt;로 보냄"
+
+
+def test_named_teammates_are_called_too():
+    text = notice(pull(text="@YoonJinhoon @kimhyungwang 확인"), judged("one-way"))
+    assert text.startswith(f"{HEAD} <@U0CUHJ63ZJN> one-way로 보임")
+
+
+def test_unknown_is_announced_but_two_way_is_not():
+    assert "알 수 없음" in notice(pull(), judged("unknown"))
+    assert notice(pull(), judged("two-way")) is None
+
+
+def test_declared_one_way_is_announced_here_only_when_nobody_is_named():
+    assert notice(pull("one-way", text="@YoonJinhoon 보낼까요?"), not_called) is None
+    assert notice(pull("one-way"), not_called) == f"{HEAD} one-way인데 지목된 팀원이 없음"
+
+
+@pytest.mark.parametrize("pr", [pull(labels=["one-way"]), pull(author="stranger")])
+def test_announced_prs_and_outsiders_do_not_reach_the_model(pr):
+    assert notice(pr, not_called) is None
 
 
 @pytest.mark.parametrize(
-    ("result", "passes"), [("two-way", True), ("one-way", False), ("unknown", False)]
-)
-def test_model_verdict_decides_a_two_way_pr(result, passes):
-    assert decide(pull(), [], [], judged(result))[0] is passes
-
-
-def test_author_who_says_one_way_needs_approval_whatever_the_model_says():
-    assert not decide(pull("one-way"), [], [], judged("two-way"))[0]
-
-
-@pytest.mark.parametrize(
-    ("reviews", "passes"),
+    ("author", "reviews", "blocked"),
     [
-        ([review("YoonJinhoon", "APPROVED")], True),
-        ([review("YoonJinhoon", "APPROVED"), review("YoonJinhoon", "COMMENTED")], True),
-        ([review("YoonJinhoon", "APPROVED"), review("YoonJinhoon", "CHANGES_REQUESTED")], False),
-        ([review("YoonJinhoon", "DISMISSED")], False),
-        ([review("kimhyungwang", "APPROVED")], False),
-        ([review("stranger", "APPROVED")], False),
-        ([{"user": None, "state": "APPROVED"}], False),
+        ("kimhyungwang", [], True),
+        ("kimhyungwang", [{"user": None, "state": "APPROVED"}], True),
+        ("kimhyungwang", [review("YoonJinhoon", "APPROVED")], True),
+        ("kimhyungwang", [review("benjohnbill", "APPROVED")], False),
+        (
+            "kimhyungwang",
+            [review("benjohnbill", "APPROVED"), review("benjohnbill", "COMMENTED")],
+            False,
+        ),
+        ("kimhyungwang", [review("benjohnbill", "DISMISSED")], True),
+        ("benjohnbill", [], False),
     ],
 )
-def test_only_a_standing_approval_from_another_teammate_counts(reviews, passes):
-    assert decide(pull("one-way"), reviews, [], judged("one-way"))[0] is passes
-
-
-def test_model_failure_does_not_block_a_two_way_pr():
-    ok, text = decide(pull(), [], [], broken)
-    assert ok and "판정 못 함" in text
-
-
-def test_model_failure_does_not_let_a_one_way_pr_through():
-    assert not decide(pull("one-way"), [], [], broken)[0]
-
-
-def test_outsider_needs_approval_without_calling_the_model():
-    assert not decide(pull(author="stranger"), [], [], broken)[0]
-
-
-@pytest.mark.parametrize(
-    ("author", "reviews", "passes"),
-    [
-        ("kimhyungwang", [], False),
-        ("kimhyungwang", [review("YoonJinhoon", "APPROVED")], False),
-        ("kimhyungwang", [review("benjohnbill", "APPROVED")], True),
-        ("benjohnbill", [], True),
-    ],
-)
-def test_merge_rule_files_need_the_owner(author, reviews, passes):
+def test_merge_rule_files_need_the_owner(author, reviews, blocked):
     paths = ["app/main.py", ".github/workflows/ci.yml"]
-    assert decide(pull(author=author), reviews, paths, judged("two-way"))[0] is passes
+    assert bool(owner_missing(pull(author=author), reviews, paths)) is blocked
+
+
+def test_other_files_do_not_need_the_owner():
+    assert owner_missing(pull("one-way"), [], ["app/main.py"]) is None
 
 
 def test_yes_wins_over_unknown():
