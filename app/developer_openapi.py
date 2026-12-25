@@ -17,7 +17,8 @@ Swagger에서는 SSE 결과가 실행 종료 후 한 번에 표시됩니다.
 
 기본 예시는 **mock**입니다. **mode**를 생략하면 서버 기본 모델을 사용합니다.
 **GET /api/config**의 **default_mode**와 **openai_model** 또는 **bedrock_model**을 확인하세요.
-질문과 도구 결과가 선택한 제공자(OpenAI 또는 Bedrock)에게 전송됩니다. 브라우저 판단에는 AWS를 사용합니다.
+**openai_auto**가 참이면 OpenAI 모드에서 작업별로 Luna와 Terra를 선택합니다.
+모델을 호출하면 질문과 도구 결과가 선택한 제공자(OpenAI 또는 Bedrock)에게 전송됩니다. 브라우저 판단에는 AWS를 사용합니다.
 실제 모델을 호출하면 비용이 발생할 수 있습니다."""
 
 
@@ -40,6 +41,7 @@ class Config(BaseModel):
     developer_keys: bool
     default_mode: Literal["openai", "bedrock"]
     openai_model: str | None
+    openai_auto: bool = False
     bedrock_model: str | None
     system_prompt: str
     tools: list[ToolInfo]

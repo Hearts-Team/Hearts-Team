@@ -73,6 +73,8 @@ hours_spec = ToolSpec(tool=room_hours, needs_approval=False)
 
 도구를 고르고 인자를 작성할 때 필요한 규칙은 `rules`에 넣습니다. 결과를 받은 뒤에만 필요한 답변 형식은 따로 적용하세요. 예를 들어 [웹 검색](interfaces.md#공용-웹-탐색)은 `Run._search_answer_rules()`를 통해 실제 검색 요청이 끝난 뒤에만 출처 표기 지침을 전달합니다.
 
+한 번의 조회로 요청 전체를 처리할 수 있다면 [정형 답변 계약](interfaces.md#단일-조회의-정형-답변)을 확인하세요. `Run._can_answer_directly()`가 참인 경우에만 `direct_answer`를 등록합니다. 예를 들어 “A 회의실 운영 시간과 예약 가능 여부”에는 운영 시간만 반환하고 종료하면 안 됩니다.
+
 ### 단계형 조회 · 두 페이지에서 빈 회의실 찾기
 
 아래 코드를 저장소 루트의 `room_demo.py`에 저장하고 `uv run --locked python room_demo.py`로 실행하세요. 의존성을 설치한 뒤에는 모델, 네트워크, DB가 필요 없습니다. 첫 페이지가 비어 있으면 다음 페이지를 보고, 방을 발견하면 멈춥니다.

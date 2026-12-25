@@ -25,6 +25,9 @@ class AgentState(MessagesState):
     model_calls: int
     tool_calls: int
     failure: NotRequired[str]
+    # 상위 판단에서 Terra를 처음 사용한 위치(0부터). 재개해도 Luna로 돌아가지 않는다.
+    terra_from: NotRequired[int]
+    direct_answer: NotRequired[str]
     # 처리 중인 Approval의 JSON. 결과를 모델에 돌려주면 비운다.
     approval: NotRequired[dict[str, JsonValue] | None]
     clarification: NotRequired[dict[str, JsonValue] | None]
