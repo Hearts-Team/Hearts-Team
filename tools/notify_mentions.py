@@ -1,4 +1,4 @@
-"""답을 받아야 머지할 수 있는 PR에서 지목된 팀원을 Slack에서 부른다.
+"""작성자가 one-way로 적은 PR에서 지목된 팀원을 Slack에서 부른다.
 
 .github/workflows/mentions.yml이 실행한다. 나머지 요청은 tools/pr_inbox.py가 각자의 에이전트에게 보여준다.
 """
@@ -52,18 +52,22 @@ def slack_text(line):
     return LINK.sub(r"<\2|\1>", line.replace("**", ""))
 
 
-def main():
-    with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as file:
-        text = message(json.load(file))
-    if text is None:
-        print("Slack으로 부를 팀원이 없습니다.")
-        return
+def send(text):
     request = urllib.request.Request(
         os.environ["SLACK_WEBHOOK_URL"],
         data=json.dumps({"text": text}).encode(),
         headers={"Content-Type": "application/json"},
     )
     urllib.request.urlopen(request, timeout=10).close()
+
+
+def main():
+    with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as file:
+        text = message(json.load(file))
+    if text is None:
+        print("Slack으로 부를 팀원이 없습니다.")
+        return
+    send(text)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,6 @@
-"""PR이 one-way인지 바뀐 내용만 보고 판정하고, 머지 전에 팀원의 승인이 필요한지 커밋 상태로 남긴다.
+"""PR이 one-way인지 바뀐 내용만 보고 판정해 Slack으로 알린다. one-way여도 머지를 막지 않는다.
+
+머지 규칙 파일을 바꾸는 PR은 OWNER의 승인이 있는지 커밋 상태로 남긴다.
 
 .github/workflows/one-way.yml이 dev의 코드로 실행한다. PR의 코드는 읽기만 하고 실행하지 않는다.
 """
@@ -13,10 +15,12 @@ from pathlib import Path
 import boto3
 from botocore.config import Config
 
-from tools.pr_body import TEAM, door
+from tools.notify_mentions import send, slack_text
+from tools.pr_body import TEAM, door, mentioned
 
 MODEL = "global.amazon.ergo-1.0"
-CONTEXT = "One-way"
+CONTEXT = "Merge rules"
+LABEL = "one-way"  # 알린 PR에 붙인다.
 DAILY_RUNS = 200  # 비용 상한. 넘으면 그날은 판정하지 않는다.
 MAX_DIFF = 1_500_000
 # 머지 규칙을 정하는 파일이다. 바꾸려면 OWNER의 승인이 필요하다.
@@ -122,39 +126,39 @@ def classify(diff):
     return verdict(answers), " ".join(reasons)
 
 
-def approvers(reviews, author):
-    """작성자가 아닌 팀원 중 마지막 리뷰가 승인인 사람들."""
-    latest = {}
-    for review in reviews:  # 오래된 순서다.
-        login = ((review["user"] or {}).get("login") or "").lower()
-        if login in TEAM and login != author and review["state"] != "COMMENTED":
-            latest[login] = review["state"]
-    return [login for login, state in latest.items() if state == "APPROVED"]
+def owner_missing(pr, reviews, paths):
+    """OWNER의 승인 없이 바꾼 머지 규칙 파일. 없으면 None."""
+    if pr["user"]["login"].lower() == OWNER:
+        return None  # 자기 PR은 승인할 수 없다.
+    states = [  # 오래된 순서다. 단순 댓글은 승인 상태를 바꾸지 않는다.
+        review["state"]
+        for review in reviews
+        if ((review["user"] or {}).get("login") or "").lower() == OWNER
+        and review["state"] != "COMMENTED"
+    ]
+    if states and states[-1] == "APPROVED":
+        return None
+    return next((path for path in paths if path.startswith(PROTECTED)), None)
 
 
-def decide(pr, reviews, paths, judge):
-    """(통과 여부, 설명). judge는 승인만으로 정할 수 없을 때만 부른다."""
+def notice(pr, judge):
+    """Slack에 보낼 글. 알릴 것이 없으면 None. judge는 모델의 판정이 필요할 때만 부른다."""
     author = pr["user"]["login"].lower()
-    approved = approvers(reviews, author)
-    if author != OWNER and OWNER not in approved:
-        if path := next((path for path in paths if path.startswith(PROTECTED)), None):
-            return False, f"머지 규칙 파일을 바꿈. {TEAM[OWNER][0]} 님의 승인이 필요함: {path}"
-    if approved:
-        return True, f"{TEAM[approved[0]][0]} 님이 승인함"
-    need = "다른 팀원 1명의 승인이 필요함"
-    if author not in TEAM:
-        return False, f"팀원이 아닌 계정의 PR. {need}"
+    if author not in TEAM or any(label["name"] == LABEL for label in pr["labels"]):
+        return None  # 이미 알린 PR은 커밋을 더 올려도 다시 알리지 않는다.
+    named = mentioned(pr["body"]) - {author}
     if door(pr["body"]) == "one-way":
-        return False, f"작성자가 one-way로 표시함. {need}"
-    try:
+        if named:
+            return None  # tools/notify_mentions.py가 지목된 팀원을 부른다.
+        text = "one-way인데 지목된 팀원이 없음"
+    else:
         result, reason = judge()
-    except Exception as error:  # 모델 장애로 팀 전체의 머지를 멈추지 않는다.
-        print(f"판정 실패: {type(error).__name__}: {error} {getattr(error, 'stderr', None) or ''}")
-        return True, "판정 못 함. 작성자의 Door만 확인함"
-    if result == "two-way":
-        return True, "two-way로 판정함"
-    label = "one-way로 판정함" if result == "one-way" else "one-way인지 알 수 없음"
-    return False, f"{label}. {need}: {reason}"
+        if result == "two-way":
+            return None
+        label = "one-way로 보임" if result == "one-way" else "one-way인지 알 수 없음"
+        text = f"{label}: {slack_text(reason)}"
+    calls = " ".join(f"<@{TEAM[login][1]}>" for login in [author, *sorted(named)])
+    return f"<{pr['html_url']}|PR #{pr['number']}> ({TEAM[author][0]}) {calls} {text}"
 
 
 def gh(*args):
@@ -163,6 +167,7 @@ def gh(*args):
 
 def main():
     repo, number = os.environ["GITHUB_REPOSITORY"], int(os.environ["PR_NUMBER"])
+    dry_run = os.environ.get("DRY_RUN")
     pr = json.loads(gh(f"repos/{repo}/pulls/{number}"))
     reviews = json.loads(gh("--paginate", f"repos/{repo}/pulls/{number}/reviews?per_page=100"))
     files = json.loads(gh("--paginate", f"repos/{repo}/pulls/{number}/files?per_page=100"))
@@ -171,6 +176,19 @@ def main():
         file[key] for file in files for key in ("filename", "previous_filename") if key in file
     ]
     base, head = pr["base"]["sha"], pr["head"]["sha"]
+
+    path = owner_missing(pr, reviews, paths)
+    text = f"{TEAM[OWNER][0]} 님의 승인이 필요함: {path}" if path else "통과"
+    print(f"{CONTEXT}: {text}")
+    if not dry_run:
+        fields = {
+            "state": "failure" if path else "success",
+            "context": CONTEXT,
+            "description": text[:140],
+            "target_url": f"https://github.com/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
+        }
+        args = [arg for key, value in fields.items() for arg in ("-f", f"{key}={value}")]
+        gh(f"repos/{repo}/statuses/{head}", *args)
 
     def judge():
         today = datetime.now(UTC).date().isoformat()
@@ -187,19 +205,17 @@ def main():
         ).stdout
         return classify(diff)
 
-    ok, text = decide(pr, reviews, paths, judge)
-    print("통과" if ok else "막음", text)
-    if os.environ.get("DRY_RUN"):
+    try:
+        text = notice(pr, judge)
+    except Exception as error:  # 알림일 뿐이므로 모델 장애로 PR의 검사를 실패시키지 않는다.
+        detail = f"{type(error).__name__}: {error} {getattr(error, 'stderr', None) or ''}"
+        print("::warning::one-way인지 판정하지 못함:", " ".join(detail.split()))
         return
-    run_url = f"https://github.com/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-    fields = {
-        "state": "success" if ok else "failure",
-        "context": CONTEXT,
-        "description": text if len(text) <= 140 else text[:139] + "…",
-        "target_url": run_url,
-    }
-    args = [arg for key, value in fields.items() for arg in ("-f", f"{key}={value}")]
-    gh(f"repos/{repo}/statuses/{head}", *args)
+    print("Slack:", text)
+    if text and not dry_run:
+        # 라벨을 먼저 붙이면 전송에 실패했을 때 다시 알리지 않는다.
+        send(text)
+        gh(f"repos/{repo}/issues/{number}/labels", "-f", f"labels[]={LABEL}")
 
 
 if __name__ == "__main__":
