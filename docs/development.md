@@ -138,8 +138,8 @@ uv run --locked python -m tools.memory_lab db test -- -m runtime_db tests/runtim
 
 - [승인 시험의 `reopen` 픽스처](../tests/runtime/test_approval.py)는 PostgreSQL을 쓰는 경우에만 `runtime_db` 표시를 붙입니다. 이 픽스처를 사용하는 새 시험도 자동으로 포함됩니다.
 - [동시 실행 시험](../tests/runtime/test_decision_concurrency.py)은 같은 프로세스에서 저장소를 다시 열고 복원·만료 처리 중에 승인과 거절을 두 번씩 보내면서 새 실행도 요청합니다. 각 결정은 한 번만 접수하고 중복과 만료에는 409를 반환합니다. 8자리가 찼을 때 429를 받은 결정은 자리가 나면 같은 승인 ID로 다시 보낼 수 있습니다. 각 실행이 한 번씩만 처리되고 승인한 도구만 호출되는지 확인합니다.
-- [강제 종료 시험](../tests/runtime/test_decision_crash.py)은 결정 저장 전후, 가상 도구 전송 직후, 취소 저장 직전과 기록 정리 도중에 로컬 서버를 `SIGKILL`로 종료합니다. 같은 PostgreSQL로 재기동해 종료한 작업의 호출이 없고, 불확실한 승인 건은 새 결정까지 대기하는지 확인합니다.
-- [취소 경합 시험](../tests/runtime/test_cancel_recovery.py)은 중복 취소와 정상 완료, 늦은 저장, 서버 종료, 쓰기 응답 유실이 겹쳐도 HTTP·SSE·내 활동에 한 결과만 남는지 확인합니다.
+- [강제 종료 시험](../tests/runtime/test_decision_crash.py)은 결정 저장 전후, 가상 도구 전송 직후, 취소 저장 전후, 정리 실패 후와 그래프·실행 기록을 각각 삭제한 직후에 로컬 서버를 `SIGKILL`로 종료합니다. 같은 PostgreSQL로 재기동해 종료한 작업의 호출이 없고, 불확실한 승인 건은 새 결정까지 대기하는지 확인합니다.
+- [취소 경합 시험](../tests/runtime/test_cancel_recovery.py)은 중복 취소와 정상 완료, 늦은 저장, 서버 종료, 쓰기 응답 유실이 겹쳐도 HTTP·SSE·내 활동에 한 결과만 남는지 확인합니다. 취소 뒤에 조회가 끝나도 승인·질문 대기를 다시 열지 않고 [모델과 도구의 다음 호출](../tests/runtime/test_graph.py)을 시작하지 않는지도 검사합니다.
 - 대상 시험이 한 건도 없거나 선택된 시험을 건너뛰면 명령이 실패합니다. 일반 `pytest`에서는 테스트 DB 주소가 없으면 PostgreSQL 사례를 건너뜁니다.
 
 ### 기억 시험용 Playground

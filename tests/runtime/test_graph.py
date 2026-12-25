@@ -523,6 +523,60 @@ def test_cancel_while_throttled_stops_pending_retry(task, monkeypatch):
     assert [e.event_type for e in events[-2:]] == ["model_cancelled", "task_cancelled"]
 
 
+@pytest.mark.parametrize("late", ["model", "tool"])
+def test_stop_request_blocks_next_call_after_late_result(task, late):
+    events = []
+    trace = RunTrace(task, events.append)
+    model = model_with()
+    calls = []
+
+    async def reply(*args, **kwargs):
+        calls.append("model")
+        if len(calls) == 1:
+            if late == "model":
+                trace.stop_requested.set()
+            return lookup("a")
+        return AIMessage(content="완료")
+
+    @tool
+    async def read_calendar() -> str:
+        """일정을 조회한다."""
+        calls.append("tool")
+        trace.stop_requested.set()
+        return "조회 완료"
+
+    model.ainvoke.side_effect = reply
+    runtime = AgentRuntime(model, tools=[ToolSpec(tool=read_calendar, needs_approval=False)])
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(runtime.run(task, trace=trace))
+    assert calls == (["model"] if late == "model" else ["model", "tool"])
+    assert events[-1].event_type == "task_cancelled"
+
+
+def test_stop_during_step_planning_closes_driver_without_acting(task):
+    events = []
+    trace = RunTrace(task, events.append)
+    driver = Mock(spec=StepDriver, model_calls=1)
+
+    async def plan():
+        trace.stop_requested.set()
+        return "next"
+
+    driver.plan_one.side_effect = plan
+    policy = StepSpec(create=Mock(return_value=driver), max_steps=2, timeout=10)
+    request = AIMessage(
+        content="", tool_calls=[{"name": "read_pages", "args": {"limit": 2}, "id": "p"}]
+    )
+    runtime = AgentRuntime(
+        model_with(request), tools=[ToolSpec(tool=read_pages, needs_approval=False, stepper=policy)]
+    )
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(runtime.run(task, trace=trace))
+    driver.act_one.assert_not_awaited()
+    driver.close.assert_awaited_once()
+    assert [e.event_type for e in events[-2:]] == ["tool_cancelled", "task_cancelled"]
+
+
 @pytest.mark.parametrize("stage", ["model", "tool"])
 def test_cancellation_is_traced_and_propagated(task, stage):
     events = []

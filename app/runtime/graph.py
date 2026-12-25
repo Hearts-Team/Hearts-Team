@@ -366,11 +366,19 @@ class AgentRuntime:
             trace.usage.routes = self.routes
         token = active_usage.set(trace.usage or active_usage.get())
         try:
+            trace.raise_if_stopped()
             final_state = initial_state
             if self.specs or self.allow_clarification or answer_stream is None:
-                final_state = await self._invoke(
-                    initial_state, trace, decision, clarification_answer
-                )
+                try:
+                    final_state = await self._invoke(
+                        initial_state, trace, decision, clarification_answer
+                    )
+                except Exception as exc:
+                    # LangGraph가 노드의 CancelledError를 일반 예외로 감싸도 중단 신호를 따른다.
+                    if isinstance(exc.__cause__, CancelledError):
+                        trace.raise_if_stopped()
+                    raise
+                trace.raise_if_stopped()
                 if "__interrupt__" in final_state:
                     if final_state.get("clarification"):
                         trace.log.event(
@@ -528,6 +536,7 @@ class AgentRuntime:
 
     async def _reason(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
         """첫 호출에는 질문을, 이후에는 도구 결과까지 포함한 대화를 모델에 보낸다."""
+        runtime.context.raise_if_stopped()
         messages = state["messages"]
         for message in messages:
             if isinstance(message, ToolMessage) and message.status == "error":

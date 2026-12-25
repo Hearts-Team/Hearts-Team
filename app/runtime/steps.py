@@ -51,6 +51,7 @@ async def _call_tool(
             name=request.tool_call["name"],
         )
     trace: RunTrace = request.runtime.context
+    trace.raise_if_stopped()
     result = await trace.invoke_tool(request.tool.name, execute(request))
     if isinstance(result, ToolMessage) and isinstance(result.artifact, ToolOutcome):
         # 분류는 이벤트에 기록했다. 체크포인트에 사용자 정의 열거형을 저장하지 않는다.
@@ -170,6 +171,7 @@ class ToolDispatcher:
     async def start(
         self, call: ToolCall, step: StepState, trace: RunTrace, policy: StepSpec, *, reopen=False
     ):
+        trace.raise_if_stopped()
         schema = self.specs[call["name"]].tool.tool_call_schema
         try:
             args = schema.model_validate(call["args"]).model_dump(mode="json")
@@ -218,6 +220,7 @@ class ToolDispatcher:
         return await self.advance(state, runtime.context, execute=True)
 
     async def advance(self, state: AgentState, trace: RunTrace, *, execute: bool):
+        trace.raise_if_stopped()
         call = pending_calls(state)[0]
         step = state["step"]
         spec = self.specs.get(call["name"])
