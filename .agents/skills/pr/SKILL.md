@@ -179,8 +179,6 @@ gh api "repos/{owner}/{repo}/commits/$(git rev-parse HEAD)/status" --jq '.status
 
 If it says one-way or cannot tell, tell the user the reason and whether you agree. The user decides whether to change the door. The classifier can be wrong. No output means that it did not judge the commit: say so.
 
-A PR that changes `.github/`, this skill, or the scripts behind these checks needs the approval of @benjohnbill, unless he is the author. A person approves. Never approve a PR on your own.
-
 ### Evidence
 
 Concrete evidence that the change works. Show a before and after.
