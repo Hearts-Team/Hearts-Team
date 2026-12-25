@@ -161,7 +161,8 @@ def test_denied_before_send_and_unknown_price(monkeypatch, caplog):
     assert deferred["attempt"] == 0 and deferred["status"] == "deferred"
     (report,) = aggregate(["INFO: " + line for line in lines])
     assert report["requests_by_role"] == {"memory_select": 1}
-    assert report["input_tokens"] == 4 and report["estimated_cost_usd"] is None
+    assert report["input_tokens"] == 4 and report["estimated_cost_usd"] == 0.00000805
+    assert report["estimated_cost_usd"] == tracker.summary().estimated_cost_usd
 
 
 def test_logger_failure_never_retries_or_raises(monkeypatch):

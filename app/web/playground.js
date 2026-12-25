@@ -118,10 +118,24 @@ function usd(value) {
 
 function usageCost(usage) {
   if (usage.total_requests === 0) return usd(0);
-  if (usage.estimated_cost_usd == null && usage.standard_cost_usd != null) {
-    return usd(usage.standard_cost_usd) + " (할인 전)";
-  }
   return usd(usage.estimated_cost_usd);
+}
+
+function cacheChange(usage) {
+  const savings = usage?.cache_savings_usd;
+  if (savings == null || usage.estimated_cost_usd == null) return "";
+  return savings < 0 ? "캐시 추가 비용 " + usd(-savings) : "캐시 절감 " + usd(savings);
+}
+
+function cacheDetails(usage) {
+  const parts = [];
+  if (usage.cache_read_tokens != null && usage.cache_write_tokens != null) {
+    parts.push(`캐시 읽기 ${usage.cache_read_tokens.toLocaleString()} · 쓰기 ${usage.cache_write_tokens.toLocaleString()} 토큰`);
+  }
+  if (usage.standard_cost_usd != null) parts.push("캐시 미적용 시 " + usd(usage.standard_cost_usd));
+  const change = cacheChange(usage);
+  if (change) parts.push(change);
+  return parts.join(" · ");
 }
 
 function showBedrockUsage(usage) {
@@ -131,6 +145,7 @@ function showBedrockUsage(usage) {
   $("#requestCounts").textContent =
     `Agent ${usage.agent_calls}회${memory} · 브라우저 ${usage.browser_calls}회 · 재시도 ${usage.retries}회`;
   $("#estimatedCost").textContent = usageCost(usage);
+  $("#cacheDetails").textContent = cacheDetails(usage);
   const list = $("#modelBreakdown");
   list.replaceChildren();
   for (const model of usage.models) {
@@ -141,12 +156,16 @@ function showBedrockUsage(usage) {
       ? "토큰 확인 불가"
       : `입력 ${model.input_tokens.toLocaleString()} · 출력 ${model.output_tokens.toLocaleString()} 토큰`;
     append(row, "p", `${model.requests}회 · ${tokens}`);
+    if (usage.models.length > 1) {
+      const details = cacheDetails(model);
+      if (details) append(row, "p", details);
+    }
   }
   $("#bedrockUsage").hidden = false;
 }
 
 // 다음 실행에서 추적 패널을 비워도 이 실행의 수치는 답변과 함께 남긴다.
-function showAnswerUsage(answer, models, tokens, elapsed, cost) {
+function showAnswerUsage(answer, models, tokens, elapsed, cost, usage) {
   const row = append(answer, "div", "", "answer-usage");
   row.setAttribute("role", "group");
   row.setAttribute("aria-label", "답변 실행 정보");
@@ -162,7 +181,16 @@ function showAnswerUsage(answer, models, tokens, elapsed, cost) {
   const time = append(metrics, "span", "");
   icon(time, "clock");
   time.append(elapsed);
-  append(row, "span", "예상 비용 " + cost, "answer-cost");
+  const change = cacheChange(usage);
+  const label = change && usage.standard_cost_usd != null ? "캐시 적용 예상 비용 " : "예상 비용 ";
+  append(row, "span", label + cost, "answer-cost");
+  if (change) {
+    const delta = append(row, "span", change, "answer-cache");
+    if (usage.cache_savings_usd > 0) delta.classList.add("saved");
+    if (usage.cache_savings_usd < 0) delta.classList.add("extra");
+  } else if (usage?.standard_cost_usd != null) {
+    append(row, "span", "캐시 미적용 시 " + usd(usage.standard_cost_usd), "answer-cache");
+  }
 }
 
 function summarize(run, event) {
@@ -198,7 +226,7 @@ function summarize(run, event) {
   }
   $("#tokens").textContent = tokens ?? "—";
   const cost = event.bedrock ? usageCost(event.bedrock) : usd(mock || skipped ? 0 : null);
-  showAnswerUsage(run.answer, models, tokens, elapsed, cost);
+  showAnswerUsage(run.answer, models, tokens, elapsed, cost, event.bedrock);
 }
 
 // 병렬 도구의 종료 순서가 달라져도 시작한 행을 갱신한다.
