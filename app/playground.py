@@ -42,6 +42,7 @@ from app.core.developer_keys import (
 from app.core.key_usage import usage_id
 from app.core.logging import log_key_id
 from app.core.playground_sessions import PlaygroundSessions
+from app.core.server_logging import protect_server_logs
 from app.developer_openapi import SCHEMA_PATH, Config, developer_schema
 from app.integration.connectors import search as search_provider
 from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
@@ -116,6 +117,7 @@ def install_openai_key(routes: APIRouter) -> None:
 
 
 def install_playground(app: FastAPI, *, shared: bool) -> None:
+    protect_server_logs()
     settings = KatSettings.from_env()
     app.state.phone = phone.PhoneService(KatClient(settings)) if settings else None
     if settings and settings.result_url:

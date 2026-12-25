@@ -2,6 +2,8 @@ import os
 
 from fastapi import FastAPI
 
+from app.core.server_logging import protect_server_logs
+
 
 async def health() -> dict[str, str]:
     """API 프로세스가 요청에 응답하는지 확인한다."""
@@ -9,6 +11,7 @@ async def health() -> dict[str, str]:
 
 
 def create_app() -> FastAPI:
+    protect_server_logs()
     app = FastAPI(title="Hearts")
     # Docker 상태 검사는 Playground와 무관하게 같은 경로를 사용한다.
     app.get("/health")(health)
