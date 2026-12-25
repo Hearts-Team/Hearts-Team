@@ -48,7 +48,10 @@ def stop_server(file: TextIO) -> None:
     with suppress(ProcessLookupError):  # 다른 명령이 방금 끝냈을 수 있다.
         os.kill(int(pid), signal.SIGTERM)
     if not lock(file, STOP_SECONDS):
-        raise db.LabError("서버가 아직 끝나지 않았습니다. 잠시 뒤 다시 실행하세요.")
+        raise db.LabError(
+            f"서버(PID {pid})가 아직 끝나지 않았습니다. 잠시 뒤 다시 실행하고, "
+            "계속 끝나지 않으면 이 프로세스를 직접 종료하세요."
+        )
 
 
 def start_server(file: TextIO, url: str, port: int) -> None:
@@ -80,10 +83,13 @@ def wait_ready(server: subprocess.Popen, port: int) -> None:
     while server.poll() is None and time.monotonic() < deadline:
         try:
             config = httpx.get(f"http://127.0.0.1:{port}/config", trust_env=False).json()
+            ready = config["memory_enabled"] and not config["phone_enabled"]
         except httpx.TransportError:
             time.sleep(0.2)
             continue
-        if config["memory_enabled"] and not config["phone_enabled"]:
+        except (ValueError, KeyError, TypeError) as error:
+            raise db.LabError(f"{port} 포트에서 다른 프로그램이 응답했습니다.") from error
+        if ready:
             return
         raise db.LabError("기억이 꺼져 있거나 전화가 켜져 있어 서버를 종료했습니다.")
     raise db.LabError(f"서버를 시작하지 못했습니다. 기록을 확인하세요: {STATE / 'server.log'}")
@@ -134,6 +140,9 @@ def main(argv: list[str] | None = None) -> None:
         print(run(args.command, getattr(args, "port", 0)))
     except db.LabError as error:
         sys.exit(str(error))
+    except KeyboardInterrupt:
+        print("중단했습니다. 같은 명령을 다시 실행할 수 있습니다.", file=sys.stderr)
+        sys.exit(130)
 
 
 if __name__ == "__main__":
