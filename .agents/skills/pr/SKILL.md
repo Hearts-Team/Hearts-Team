@@ -9,6 +9,8 @@ metadata:
     url: "https://github.com/humanlayer/skills/blob/main/plugins/show-me/skills/show-me/SKILL.md"
 ---
 
+Before you open the PR, run `uv run --no-project python -m tools.pr_inbox`. A long session may have missed requests that came after it started. Handle them with `.agents/skills/pr-reply/SKILL.md`.
+
 Use this template for writing the PR body:
 
 ```markdown
@@ -28,6 +30,8 @@ Use this template for writing the PR body:
 ## Merge Danger
 
 **Door:** <one-way or two-way>
+
+<one-way only, if the team already agreed: 합의: when and what>
 
 <optional: description>
 
@@ -161,11 +165,11 @@ You may use one of these, you may use several, it is unlikely you will use all o
 
 ### For Teammates
 
-Name a teammate only when they have something to decide or change. Otherwise omit the section. Slack sends them only the line with their name, so make that line stand alone.
+Name a teammate only when they have something to decide or change. Otherwise omit the section. They see only the line with their name, so make that line stand alone. Slack sends it when the door is one-way and has no `합의:` line. Otherwise their agent finds it at the start of its next session, and Slack stays quiet.
 
 interaction @heldeneye · integration @YoonJinhoon · memory @benjohnbill · proactivity @jonggeonyu · runtime @kimhyungwang
 
-If the door is one-way, wait for their reply before merging. Otherwise merge without waiting.
+If the door is two-way, merge without waiting. If it is one-way, write the line as the question to decide, and wait for the people it concerns to reply before merging. If the team already agreed, write the `합의:` line under the door and merge without waiting. Write that line only from what the user told you. Never infer an agreement.
 
 ### Evidence
 
@@ -177,6 +181,12 @@ Execution-based evidence is A-tier. Test results, console output. Show the exact
 
 ### Merge Danger
 
-Describe whether it's a one-way or two-way door. You can walk back through two-way doors, but not one-way doors. A PR that is cheap to roll back is lower risk. Changes that involve destructive actions or hard-to-reverse decisions are one-way doors.
+A PR is a one-way door when it does any of these. Everything else is two-way.
+
+- Sends personal data to an external service that did not receive it before, or sends a new kind of personal data.
+- Deletes stored data.
+- Changes the database in a way that a revert cannot undo.
+
+Judge what happens after the merge, not whether the commit can be reverted. Reverting the code does not bring back data that was already sent or deleted. CI fails when the body has no door.
 
 The blast radius is the potential impact or scope of the changes introduced by this PR. Consider all possibilities. Examples are layout shift, breakages for consumers, mobile responsiveness, etc.

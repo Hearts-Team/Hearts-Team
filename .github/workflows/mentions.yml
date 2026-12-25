@@ -28,6 +28,6 @@ jobs:
         with:
           ref: dev
           persist-credentials: false
-      - run: python3 tools/notify_mentions.py
+      - run: python3 -m tools.notify_mentions
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

@@ -12,6 +12,12 @@ git pull --ff-only
 git switch -c feature/runtime
 ```
 
+처음 한 번 `gh auth login`으로 GitHub에 로그인하고, 쓰는 에이전트에서 이 저장소의 hook을 허용합니다. 세션을 시작하거나 대화가 압축될 때 나에게 온 PR 요청을 에이전트에게 보여주는 hook입니다.
+
+- **Claude Code:** 저장소 폴더를 신뢰합니다.
+- **Codex:** 저장소 폴더를 신뢰하고 `/hooks`에서 hook을 승인합니다. 승인하기 전에는 실행되지 않습니다.
+- **omp:** 저장소 루트에서 실행합니다.
+
 각 담당자는 `feature/interaction`, `feature/integration`, `feature/memory`, `feature/proactivity`, `feature/runtime` 중 자기 영역에 맞는 이름을 사용합니다. 작업 브랜치에서 dev로 PR을 열고 통합한 뒤 dev에서 main으로 반영합니다.
 
 ## Python으로 실행
