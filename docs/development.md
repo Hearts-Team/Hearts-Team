@@ -82,14 +82,27 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 - 저장하는 값에는 대화, 도구 결과, 전화번호와 통화 요약이 포함됩니다. 실행 상태는 실행이 끝나면 지우고, 통화 기록은 마지막 변경 후 48시간이 지나면 지웁니다. `HEARTS_MEMORY=1`이면 사용자가 말한 기억도 저장하며, 사용자가 잊어 달라고 할 때까지 남습니다.
 - 옛 상태를 복원하면 이미 처리한 승인을 다시 실행할 수 있으므로 [백업](postgres-backup.md)에서 `runtime` 스키마를 제외합니다.
 - 한 DB에는 API 서버를 하나만 연결합니다. 두 서버가 연결되면 같은 실행을 동시에 이어 갈 수 있습니다.
-- [결정 저장 전후 강제 종료 시험](../tests/runtime/test_decision_crash.py)은 Docker가 있는 환경에서 `uv run --locked python -m tools.memory_lab db test -- tests/runtime/test_decision_crash.py`로 실행합니다. 승인·거절 요청을 보낸 뒤 저장 직전과 직후에 로컬 서버를 `SIGKILL`로 종료하고 같은 격리 PostgreSQL로 새 서버를 시작합니다. 저장 전에는 성공 응답 없이 원래 승인안이 복원되고, 저장 후에는 접수한 결정과 수정값으로 재개해야 합니다. 가상 도구는 승인 시 한 번만 호출하고 거절 시 호출하지 않습니다.
 - 재시작 시나리오를 실제 DB에서 확인하려면 로컬 테스트용 DB 주소를 `HEARTS_TEST_DATABASE_URL`에 넣고 `uv run --locked pytest -q tests/runtime/test_approval.py tests/memory`를 실행합니다.
+- [Runtime 승인·복구 시험](#runtime-승인복구-시험)은 Docker가 있으면 별도 DB 설정 없이 실행할 수 있습니다.
 
 공용 서버에 처음 적용할 때는 다음 순서를 지킵니다.
 
 1. `bash deploy/plan-postgres-backup.sh UPDATE`로 백업 스택을 먼저 갱신합니다. 갱신하지 않고 `runtime` 스키마를 만들면 매일 하는 복원 검증이 실패합니다.
 2. [실행 경로 설정](#실행-경로-설정)을 적용합니다. 승인과 추가 질문의 답변도 같은 경로 그룹을 사용합니다.
 3. 위 절차로 역할과 스키마를 만들고 `.env`를 설정한 뒤 배포합니다.
+
+### Runtime 승인·복구 시험
+
+CI의 `Runtime DB`와 같은 명령입니다. Memory와 같은 시험 도구를 쓰며 실행할 때마다 독립된 PostgreSQL 컨테이너와 볼륨을 만들고 종료 시 정리합니다. 기존 DB와 `.env`는 변경하지 않습니다.
+
+```bash
+uv run --locked python -m tools.memory_lab db test -- -m runtime_db tests/runtime
+```
+
+- [승인 시험의 `reopen` 픽스처](../tests/runtime/test_approval.py)는 PostgreSQL을 쓰는 경우에만 `runtime_db` 표시를 붙입니다. 이 픽스처를 사용하는 새 시험도 자동으로 포함됩니다.
+- 같은 Python 프로세스에서 저장소를 다시 열어 승인 대기, 결정 저장 후 재개, 도구 중복 실행 방지와 동시 실행 한도를 확인합니다.
+- [결정 저장 전후 강제 종료 시험](../tests/runtime/test_decision_crash.py)은 승인·거절 요청을 보낸 뒤 저장 직전과 직후에 로컬 서버를 `SIGKILL`로 종료하고 같은 PostgreSQL로 새 서버를 시작합니다. 저장 전에는 성공 응답 없이 원래 승인안이 복원되고, 저장 후에는 접수한 결정과 수정값으로 재개해야 합니다. 가상 도구는 승인 시 한 번만 호출하고 거절 시 호출하지 않습니다.
+- 대상 시험이 한 건도 없거나 선택된 시험을 건너뛰면 명령이 실패합니다. 일반 `pytest`에서는 테스트 DB 주소가 없으면 PostgreSQL 사례를 건너뜁니다.
 
 ### 기억 시험용 Playground
 
