@@ -184,10 +184,13 @@ class JobQueue:
         }
         with self._engine.begin() as conn:
             insert = {"postgresql": postgresql.insert, "sqlite": sqlite.insert}[conn.dialect.name]
-            stored = conn.execute(insert(jobs).values(row).on_conflict_do_nothing())
-            if stored.rowcount:
+            # 바뀐 줄 수는 PostgreSQL에서 알 수 없다(-1). 저장한 줄을 돌려받아 새 업무인지 안다.
+            stored = conn.scalar(
+                insert(jobs).values(row).on_conflict_do_nothing().returning(jobs.c.job_id)
+            )
+            if stored:
                 self._wait(conn, job.job_id, job.waits_for)
-            return bool(stored.rowcount)
+            return stored is not None
 
     def take(self) -> Job | None:
         """지금 실행할 수 있는 업무 가운데 가장 급한 것을 RUNNING으로 바꿔 돌려준다."""
