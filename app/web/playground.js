@@ -134,7 +134,26 @@ function showBedrockUsage(usage) {
   $("#bedrockUsage").hidden = false;
 }
 
-function summarize(event) {
+// 다음 실행에서 추적 패널을 비워도 이 실행의 수치는 답변과 함께 남긴다.
+function showAnswerUsage(answer, models, tokens, elapsed) {
+  const row = append(answer, "div", "", "answer-usage");
+  row.setAttribute("role", "group");
+  row.setAttribute("aria-label", "답변 실행 정보");
+  for (const model of models) {
+    const badge = append(row, "span", "", "answer-model");
+    icon(badge, "cube");
+    badge.append(model);
+  }
+  const metrics = append(row, "div", "", "answer-metrics");
+  const total = append(metrics, "span", "");
+  icon(total, "icon-tokens");
+  total.append(tokens == null ? "토큰 미확인" : `${tokens} 토큰`);
+  const time = append(metrics, "span", "");
+  icon(time, "clock");
+  time.append(elapsed);
+}
+
+function summarize(run, event) {
   if (!event) return;
   const count = (n, max) => max == null ? String(n) : n + " / " + max;
   if (event.bedrock) showBedrockUsage(event.bedrock);
@@ -147,17 +166,26 @@ function summarize(event) {
       `순서·자리 대기 ${duration(timing.queue_wait_ms)} · SDK 응답 ${duration(timing.sdk_response_ms)}`;
   }
   $("#tools").textContent = count(event.tool_calls, config?.max_tool_calls);
-  $("#duration").textContent = duration(event.duration_ms);
+  const elapsed = duration(event.duration_ms);
+  $("#duration").textContent = elapsed;
   const {input_tokens: inCount, output_tokens: outCount} = event.bedrock ?? event;
+  const models = new Set(event.bedrock?.models.map(model => model.model_id));
+  const skipped = (event.bedrock?.total_requests ?? event.model_calls) === 0;
+  const mock = run.mode === "mock";
+  if (!models.size) models.add(mock ? "Mock" : skipped ? "모델 호출 없음" : "모델 미확인");
+  let tokens = null;
   $("#usage").hidden = false;
   if (inCount != null && outCount != null) {
-    $("#tokens").textContent = (inCount + outCount).toLocaleString();
+    tokens = (inCount + outCount).toLocaleString();
     $("#usage").textContent = "입력 " + inCount + " · 출력 " + outCount + " 토큰";
+  } else if (mock || skipped) {
+    tokens = "0";
+    $("#usage").textContent = mock ? "Mock은 토큰을 사용하지 않습니다." : "모델 호출 없음";
   } else {
-    $("#tokens").textContent = "—";
-    $("#usage").textContent = current.mode === "mock"
-      ? "Mock은 토큰을 사용하지 않습니다." : "토큰 사용량을 확인할 수 없습니다.";
+    $("#usage").textContent = "토큰 사용량을 확인할 수 없습니다.";
   }
+  $("#tokens").textContent = tokens ?? "—";
+  showAnswerUsage(run.answer, models, tokens, elapsed);
 }
 
 // 병렬 도구의 종료 순서가 달라져도 시작한 행을 갱신한다.
@@ -761,7 +789,7 @@ function finish(run, result) {
   run.answer.classList.add(result.status);
   showSources(run, result);
   setStatus(result.status);
-  summarize(result.summary);
+  summarize(run, result.summary);
   if (result.approval) {
     // 취소가 승인 화면을 불러오는 것보다 빨랐다면 종료 후 승인 버튼을 생성하지 않는다.
     const approval = result.approval;
