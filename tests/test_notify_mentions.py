@@ -55,10 +55,6 @@ def test_github_markup_is_rewritten_for_slack():
     [
         pytest.param(pr_event("@YoonJinhoon 확인", door=TWO_WAY), id="two-way 본문"),
         pytest.param(comment_event(TWO_WAY), id="two-way PR의 댓글"),
-        pytest.param(
-            pr_event("@YoonJinhoon 확인", door=ONE_WAY + "\n합의: 12/28 회의, 전송 허용\n"),
-            id="이미 합의한 one-way",
-        ),
         pytest.param(pr_event("@YoonJinhoon 확인", sender="stranger"), id="팀원이 아닌 계정"),
         pytest.param(pr_event("@jonggeonyu"), id="자기 자신"),
         pytest.param(pr_event(None), id="지목 없음"),

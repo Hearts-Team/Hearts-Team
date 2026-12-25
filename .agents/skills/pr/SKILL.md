@@ -165,11 +165,15 @@ You may use one of these, you may use several, it is unlikely you will use all o
 
 ### For Teammates
 
-Name a teammate only when they have something to decide or change. Otherwise omit the section. They see only the line with their name, so make that line stand alone. Slack sends it when the door is one-way and has no `합의:` line. Otherwise their agent finds it at the start of its next session, and Slack stays quiet.
+Name a teammate only when they have something to decide or change. Otherwise omit the section. They see only the line with their name, so make that line stand alone. Slack sends it when the door is one-way. Otherwise their agent finds it at the start of its next session, and Slack stays quiet.
 
 interaction @heldeneye · integration @YoonJinhoon · memory @benjohnbill · proactivity @jonggeonyu · runtime @kimhyungwang
 
-If the door is two-way, merge without waiting. If it is one-way, write the line as the question to decide, and wait for the people it concerns to reply before merging. If the team already agreed, write the `합의:` line under the door and merge without waiting. Write that line only from what the user told you. Never infer an agreement.
+If the door is two-way, merge without waiting. If it is one-way, write the line as the question to decide. The `One-way` check blocks the merge until one teammate other than the author approves the PR. If the team already agreed, write the `합의:` line under the door so that the approver knows. Write that line only from what the user told you. Never infer an agreement.
+
+The `One-way` check also reads the diff and blocks a two-way PR that looks one-way. Tell the user the reason it gives. Then ask a teammate to approve, or change the code. A person approves. Never approve a PR on your own.
+
+A PR that changes `.github/`, this skill, or the scripts behind these checks needs the approval of @benjohnbill instead, unless he is the author.
 
 ### Evidence
 
