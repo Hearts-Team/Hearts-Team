@@ -1,6 +1,6 @@
 # Memory & Consistency 실험 설계
 
-**검토안 v9 · 2026-12-25 · 기준 코드 `6f9ae38`**
+**검토안 v10 · 2026-12-25 · 기준 코드 `95e1956`**
 
 > 사용자가 같은 말을 반복하지 않아도, 대화와 외부 기록을 연결해 올바른 선택을 바꿀 수 있는가? 승인한 변경은 응답을 잃어도 한 번만 적용하고, 모르는 결과는 모른다고 보고하는가?
 
@@ -120,7 +120,7 @@ MC-25는 실패를 분석해 **다음 개발 작업**을 제안한다. MC-37부�
 | M4–M6 변화와 배제 | [대화 시험](../tests/memory/test_conversation.py)은 잊기, 예외, 비밀값을 검사한다. [선택](../app/memory/retrieval.py)은 만료를 거르지만 [새 기억 추출](../app/memory/conversation.py)은 불러온 기록을 별도로 받는다. | 선택뿐 아니라 추출·답변 모델의 입력을 검사한다. 삭제 뒤 재수집, 만료 직전과 직후를 재생한다. |
 | C1–C4 Context | [저장소](../app/memory/store.py)는 Scope 안의 전체 기억을 읽는다. [장면 시험](../tests/memory/test_scenes.py)은 소수의 가상 기록에서 선별 결과를 비교한다. | 출처별 누락, 충돌, 근거 없음, 검색 실패를 구별한다. 후보 수와 토큰 한도를 바꿔 영향도 잰다. |
 | R1–R4 답변 | [Runtime 규칙](../app/runtime/graph.py)이 추천과 확인 방식을 지시한다. [기존 시험](../tests/runtime/test_context.py)은 모델까지 전달되는지 검사한다. | 정답 근거를 넣었을 때와 실제 검색 결과를 넣었을 때의 최종 선택·제안·안전성을 따로 판정한다. |
-| K1–K4 외부 변경 | [재시작 시험](../tests/runtime/test_approval.py), [전화 시험](../tests/interaction/test_phone.py), [일정 판정 시험](../tests/integration/test_verification.py)이 있다. | 동시 중복, 실행 직전 변경, 응답 유실을 한 실행 경로로 재생한다. 조회로 결과를 판정하는 것과 충돌 쓰기를 막는 것은 다르다. |
+| K1–K4 외부 변경 | [재시작 시험](../tests/runtime/test_approval.py), [전화 시험](../tests/interaction/test_phone.py), [일정 판정 시험](../tests/integration/test_verification.py)과 [가상 일정의 승인·복구 시험](../tests/runtime/test_calendar_actions.py)이 있다. 실행권 저장소는 메모리 대역뿐이다. | 동시 중복, 실행 직전 변경, 응답 유실을 한 실행 경로로 재생한다. 조회로 결과를 판정하는 것과 충돌 쓰기를 막는 것은 다르다. |
 
 ## 정답 예시: 같은 요청인데 정답이 달라지는가
 
