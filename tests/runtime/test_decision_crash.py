@@ -1,0 +1,180 @@
+"""결정 저장 전후와 도구 실행 도중에 서버를 강제 종료하고 같은 PostgreSQL로 복원한다."""
+
+import asyncio
+import json
+import multiprocessing
+import os
+import signal
+import socket
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import Mock
+
+import httpx
+import pytest
+import uvicorn
+
+from app.runtime import runs
+from tools.memory_lab import db
+
+from .test_approval import Bank, call, script, use
+
+pytestmark = [
+    pytest.mark.runtime_db,
+    pytest.mark.skipif(
+        not (os.getenv(db.TEST_STATE) and os.getenv(db.TEST_URL)),
+        reason="memory_lab db test로 만든 PostgreSQL 필요",
+    ),
+]
+
+
+def serve(pipe, calls, cut):
+    """별도 프로세스에서 실제 승인 API와 시작 시 복원 경로를 사용한다."""
+    url = os.environ[db.TEST_URL]
+    os.environ.clear()
+    os.environ["RUNTIME_DATABASE_URL"] = url
+    from app.playground import app
+
+    def record(action):
+        # 재시작 전후의 호출을 합쳐 센다.
+        with calls.open("a") as out:
+            print(json.dumps([str(action.operation_id), action.arguments]), file=out)
+        if cut == "in_tool":
+            pipe.send(cut)
+
+    bank = Bank()
+    bank.sent = Mock(append=record)
+    bank.block = cut == "in_tool"
+    # 외부 요청을 보낸 뒤 응답을 잃으면 결과를 확인할 수 없는 도구다.
+    spec = replace(bank.spec(recover=False), revise=lambda args, edits: args | edits)
+    model = script([call(amount=3)], "done") if cut else script("done")
+    patch = pytest.MonkeyPatch()
+    use(patch, model, spec)
+    if cut in {"before", "after"}:
+        # _execute는 저장 직후 체크포인트를 검사하고 나서 도구를 실행한다.
+        method = "_save" if cut == "before" else "_unsafe_checkpoint"
+        original = getattr(runs.Run, method)
+
+        async def stop_at_decision(run):
+            if run.approval and run.approval.status in {"approved", "rejected"}:
+                pipe.send(cut)
+                await asyncio.Future()  # worker만 멈추고 HTTP 응답은 막지 않는다.
+            return await original(run)
+
+        patch.setattr(runs.Run, method, stop_at_decision)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        pipe.send(sock.getsockname()[1])
+        uvicorn.Server(uvicorn.Config(app, log_level="error")).run(sockets=[sock])
+
+
+@contextmanager
+def server(calls, cut=None):
+    ctx = multiprocessing.get_context("spawn")
+    receiver, sender = ctx.Pipe(duplex=False)
+    process = ctx.Process(target=serve, args=(sender, calls, cut))
+    process.start()
+    sender.close()
+    try:
+        assert receiver.poll(20), "서버 시작 시간 초과"
+        url = f"http://127.0.0.1:{receiver.recv()}"
+        with httpx.Client(base_url=url, trust_env=False, timeout=10) as client:
+            yield client, process, receiver
+    finally:
+        receiver.close()
+        if process.is_alive():
+            process.terminate()
+            process.join(5)
+        if process.is_alive():
+            process.kill()
+            process.join(5)
+        process.close()
+
+
+def wait_for(client, path, status):
+    deadline = time.monotonic() + 10
+    while True:
+        view = client.get(path).raise_for_status().json()
+        if view["status"] == status:
+            return view["approval"]
+        assert view["status"] == "running" and time.monotonic() < deadline, view["status"]
+        time.sleep(0.02)
+
+
+@pytest.fixture
+def postgres():
+    with db.connect(Path(os.environ[db.TEST_STATE]), os.environ[db.TEST_URL]) as connection:
+        yield connection
+
+
+@pytest.mark.parametrize(
+    "cut,approve",
+    [
+        pytest.param("before", True, id="before-approve"),
+        pytest.param("before", False, id="before-reject"),
+        pytest.param("after", True, id="after-approve"),
+        pytest.param("after", False, id="after-reject"),
+        pytest.param("in_tool", True, id="in-tool"),
+    ],
+)
+def test_decision_survives_crash(postgres, tmp_path, approve, cut):
+    calls = tmp_path / "calls.jsonl"
+    calls.touch()
+    with server(calls, cut) as (client, process, receiver):
+        start = client.post("/runs", json={"message": "보내 줘", "mode": "mock"})
+        run_id = start.raise_for_status().json()["run_id"]
+        path = f"/runs/{run_id}"
+        pending = wait_for(client, path, "waiting_approval")
+        decision = {"approval_id": pending["approval_id"], "approve": approve}
+        if approve:
+            decision["edits"] = {"memo": "changed"}
+        with ThreadPoolExecutor(1) as pool:
+            request = pool.submit(client.post, path + "/decision", json=decision)
+            assert receiver.poll(10) and receiver.recv() == cut
+            # 저장을 기다리는 동안에도 중복 요청은 즉시 거절해야 한다.
+            assert client.post(path + "/decision", json=decision).status_code == 409
+            if cut != "before":
+                assert request.result(timeout=10).status_code == 200
+            process.kill()
+            process.join(5)
+            assert process.exitcode == -signal.SIGKILL
+            try:
+                response = request.result(timeout=5)
+            except (httpx.ReadError, httpx.RemoteProtocolError):
+                response = None
+
+    (saved,) = postgres.execute(
+        "SELECT value FROM runtime.store WHERE prefix = 'runs' AND key = %s", (run_id,)
+    ).fetchone()
+    assert len(calls.read_text().splitlines()) == (1 if cut == "in_tool" else 0)
+    assert saved["waiting"] == (cut == "before")
+    expected = "approved" if approve else "rejected"
+    assert saved["approval"]["status"] == ("pending" if cut == "before" else expected)
+    with server(calls) as (client, _, _):
+        if cut == "before":
+            assert wait_for(client, path, "waiting_approval") == pending
+            assert calls.read_text() == ""
+            assert client.post(path + "/decision", json=decision).status_code == 200
+        final = wait_for(client, path, "completed")
+        assert final["status"] == expected
+        assert final["approval_id"] == pending["approval_id"]
+        assert final["action"]["operation_id"] == pending["action"]["operation_id"]
+        assert client.post(path + "/decision", json=decision).status_code == 409
+        if approve:
+            result = client.get(path).raise_for_status().json()["result_preview"]
+            (field,) = result["fields"]
+            assert field["outcome"] == ("unknown" if cut == "in_tool" else "succeeded")
+
+    sent = [json.loads(line) for line in calls.read_text().splitlines()]
+    operation = pending["action"]["operation_id"]
+    assert sent == ([[operation, {"amount": 3, "memo": "changed"}]] if approve else [])
+    if cut == "before":
+        assert response is None, (
+            f"결정이 저장되기 전에 HTTP {response.status_code} 응답을 받았습니다."
+        )
+    else:
+        assert response.json()["approval"] == saved["approval"] == final

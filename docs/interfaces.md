@@ -272,7 +272,7 @@ result = await runtime.run(task, on_event=events.append)
 | `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. 추가 질문은 `waiting_clarification`과 `clarification`에서 확인합니다. 승인 대기 중에는 `status`가 `waiting_approval`이고 `approval`에 승인안이 있습니다. |
 | `GET /runs/{run_id}/events` | SSE로 AgentEvent, 공개 검색 진행 상황, 추가 질문 알림, 승인 요청, 요청한 음성 출력을 보내고 마지막에 `result`로 조회 응답을 보냅니다. |
 | `POST /runs/{run_id}/answer` | [추가 질문](#추가-질문)에 답합니다. 실행 소유자가 현재 질문 ID와 답변을 하나만 보냅니다. |
-| `POST /runs/{run_id}/decision` | `{"approval_id":"…","approve":true}`로 승인하거나 `false`로 거절합니다. 승인 시 도구가 허용한 변경만 `edits`에 담을 수 있습니다. 유효하지 않은 수정은 422, 이미 처리했거나 만료된 승인안은 409를 반환합니다. |
+| `POST /runs/{run_id}/decision` | `{"approval_id":"…","approve":true}`로 승인하거나 `false`로 거절합니다. 승인 시 도구가 허용한 변경만 `edits`에 담을 수 있습니다. 결정과 수정값을 [실행 저장소](development.md#실행-상태-저장)에 저장하면 200을 반환합니다. 도구 실행 결과는 별도로 확인합니다. 유효하지 않은 수정은 422, 이미 처리했거나 만료된 승인안은 409, 저장을 확인할 수 없으면 503을 반환합니다. 응답이 끊기거나 503을 받으면 실행 상태를 먼저 조회하세요. |
 | `POST /runs/{run_id}/cancel` | 실행을 중지합니다. 이미 종료된 요청은 기존 결과를 반환합니다. 이미 전송된 추론은 과금될 수 있습니다. |
 | `GET /config` | 모델 ID, 시스템 프롬프트, 등록된 도구, 호출 한도를 확인합니다. |
 

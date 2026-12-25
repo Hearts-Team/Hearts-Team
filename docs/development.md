@@ -100,7 +100,8 @@ uv run --locked python -m tools.memory_lab db test -- -m runtime_db tests/runtim
 ```
 
 - [승인 시험의 `reopen` 픽스처](../tests/runtime/test_approval.py)는 PostgreSQL을 쓰는 경우에만 `runtime_db` 표시를 붙입니다. 이 픽스처를 사용하는 새 시험도 자동으로 포함됩니다.
-- 같은 Python 프로세스에서 저장소를 다시 열어 승인 대기, 결정 저장 후 재개, 도구 중복 실행 방지와 동시 실행 한도를 확인합니다. 프로세스 강제 종료까지 검증하지는 않습니다.
+- [동시 실행 시험](../tests/runtime/test_decision_concurrency.py)은 같은 프로세스에서 저장소를 다시 열고 복원·만료 처리 중에 승인과 거절을 두 번씩 보내면서 새 실행도 요청합니다. 각 결정은 한 번만 접수하고 중복과 만료에는 409를 반환합니다. 8자리가 찼을 때 429를 받은 결정은 자리가 나면 같은 승인 ID로 다시 보낼 수 있습니다. 각 실행이 한 번씩만 처리되고 승인한 도구만 호출되는지 확인합니다.
+- [강제 종료 시험](../tests/runtime/test_decision_crash.py)은 결정 저장 직전과 직후, 가상 도구가 요청을 보낸 직후에 로컬 서버를 `SIGKILL`로 종료하고 같은 PostgreSQL로 새 서버를 시작합니다. 저장 전에는 성공 응답 없이 원래 승인안이 복원되고, 저장 후에는 접수한 결정과 수정값으로 재개해야 합니다. 도구가 요청을 보냈지만 결과를 확인할 방법이 없으면 재전송하지 않고 `unknown`으로 표시합니다.
 - 대상 시험이 한 건도 없거나 선택된 시험을 건너뛰면 명령이 실패합니다. 일반 `pytest`에서는 테스트 DB 주소가 없으면 PostgreSQL 사례를 건너뜁니다.
 
 ### 기억 시험용 Playground

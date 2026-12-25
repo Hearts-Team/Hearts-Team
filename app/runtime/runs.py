@@ -209,7 +209,6 @@ class Run:
         self.approval: Approval | None = None
         self.clarification: Clarification | None = None
         self.answer: ClarificationAnswer | None = None
-        self._answer_saved: asyncio.Event | None = None
         self.waiting = False
         self.restored = False
         self.suspending = False
@@ -251,6 +250,7 @@ class Run:
     def _launch(self) -> None:
         previous = self.worker
         slot = self._slot = run_capacity().reserve()
+        self._saved = asyncio.get_running_loop().create_future()
 
         async def execute():
             # 승인안 저장이 결정보다 늦게 덮어쓰지 않도록 이전 작업을 먼저 끝낸다.
@@ -264,6 +264,13 @@ class Run:
         self.worker = asyncio.create_task(execute())
         # 코루틴에 진입하기 전에 취소돼도 반환한다.
         self.worker.add_done_callback(lambda _: self._release(slot))
+
+    async def wait_saved(self) -> bool:
+        """이번 worker의 첫 저장을 기다린다. 저장 전에 실패하거나 취소되면 False다."""
+        saved = self._saved
+        # 요청이 끊겨도 실행을 취소하지 않고, 다음 승인안의 저장과 섞지 않는다.
+        await asyncio.wait((saved, self.worker), return_when=asyncio.FIRST_COMPLETED)
+        return saved.done() and not saved.cancelled() and saved.exception() is None
 
     def _release(self, slot: asyncio.Event) -> None:
         # 승인 대기 직후 재개됐다면 이전 worker가 새 자리를 반환하면 안 된다.
@@ -504,11 +511,9 @@ class Run:
             else None
         )
         try:
-            # 답변을 접수한 뒤 재시작해도 같은 입력으로 이어지도록 저장 후 접수를 알린다.
+            # 재시작해도 같은 승인 결정이나 답변으로 이어지도록 저장 후 접수를 알린다.
             await self._save()
-            if self._answer_saved:
-                self._answer_saved.set()
-                self._answer_saved = None
+            self._saved.set_result(None)
             if reason := await self._unsafe_checkpoint():
                 await self._finish(TaskStatus.FAILED, reason)
                 return
@@ -651,11 +656,9 @@ class Run:
         self.waiting = False
         self.clarification = question.model_copy(update={"status": "answered"})
         self.answer = answer
-        saved = self._answer_saved = asyncio.Event()
         self._launch()
         # 저장 전에 취소되거나 실패해도 요청을 붙들지 않고 종료 상태를 반환한다.
-        self.worker.add_done_callback(lambda _: saved.set())
-        await saved.wait()
+        await self.wait_saved()
         return True
 
     def decide(self, status: ApprovalStatus, edits: dict[str, str] | None = None) -> bool:
