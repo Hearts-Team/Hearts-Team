@@ -123,15 +123,31 @@ class Scheduler:
         return min(found) if found and None not in found else None
 
 
-def show(engine: sa.Engine, since: datetime) -> None:
-    """since 뒤에 판단한 소식과 찾은 문제를 출력한다. 알림을 만들기 전에 결과를 볼 때만 쓴다."""
-    judged = sa.select(notices).where(notices.c.judged_at >= since).order_by(notices.c.judged_at)
-    found = sa.select(signals).where(signals.c.found_at >= since, signals.c.verdict.is_not(None))
+def show(engine: sa.Engine, since: datetime, scope: Scope) -> None:
+    """개발자 콘솔에도 원문이나 모델의 판단 이유를 보내지 않는다."""
+    owned = sa.and_(
+        notices.c.user_id == scope.user_id,
+        notices.c.assistant_id == scope.assistant_id,
+        notices.c.account_id == scope.account_id,
+    )
+    judged = (
+        sa.select(sa.func.count()).select_from(notices).where(owned, notices.c.judged_at >= since)
+    )
+    cases = sa.select(notices.c.case_id).where(owned)
+    found = (
+        sa.select(sa.func.count())
+        .select_from(signals)
+        .where(
+            signals.c.found_at >= since,
+            signals.c.verdict.is_not(None),
+            signals.c.case_id.in_(cases),
+            sa.or_(signals.c.other_case_id.is_(None), signals.c.other_case_id.in_(cases)),
+        )
+    )
     with engine.connect() as conn:
-        for row in conn.execute(judged).mappings():
-            print(f"[{row['outcome']}] {row['source']}: {row['what'] or row['reason']}")
-        for row in conn.execute(found).mappings():
-            print(f"[문제: {row['verdict']}] {row['reason']}")
+        notices_count, signals_count = conn.scalar(judged), conn.scalar(found)
+    if notices_count or signals_count:
+        logger.info("판단한 소식 %d건, 확인한 문제 %d건", notices_count, signals_count)
 
 
 def main() -> None:
@@ -167,7 +183,7 @@ def main() -> None:
     def after() -> None:
         nonlocal shown
         since, shown = shown, datetime.now(UTC)
-        show(engine, since)
+        show(engine, since, scope)
 
     scheduler = Scheduler(engine, None, lambda: [Connection(scope, source, (HistoryExpired,))])
     print(f"{INTERVAL.total_seconds():.0f}초마다 새 메일을 확인합니다. Ctrl+C로 멈춥니다.")

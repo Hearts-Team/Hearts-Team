@@ -35,7 +35,7 @@ docker compose up --build api
 
 - [담당 영역과 디렉터리](docs/architecture.md)
 - [새 도구 만들기 · 공통 Tool 실행 프레임워크](docs/tool-framework.md)
-- [공통 실행 로그와 키별 모델 사용량](docs/run-logging.md)
+- [내 활동 조회·삭제와 개발자 진단 로그](docs/run-logging.md) · [키별 모델 사용량](docs/run-logging.md#키별-모델-사용량)
 - [공공 API 134개 · 도구 검색과 Titan 임베딩](docs/public-api-catalog.md)
 - [공통 데이터와 인터페이스 설계 범위](docs/interfaces.md)
 - Memory & Consistency: [요구사항](docs/memory-requirements.md) · [실험 설계안](docs/memory-experiments.md) · [마일스톤과 이슈 초안](docs/memory-milestones.md) · [실험과 이슈 작성 사례](docs/goal-issue-research.md)

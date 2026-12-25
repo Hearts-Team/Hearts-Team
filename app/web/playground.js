@@ -952,6 +952,71 @@ function openDialog(title) {
   $("dialog").scrollTop = 0;
   return $("#detail");
 }
+$("#activities").onclick = () => {
+  const root = append(openDialog("내 활동"), "div", "", "activities");
+  const note = append(root, "p", "활동 내역을 불러오는 중입니다.");
+  const list = append(root, "ol", "");
+  const notice = append(root, "div", "", "activity-notice");
+  notice.setAttribute("role", "status");
+  const more = append(root, "button", "더 보기", "outline");
+  more.hidden = true;
+  const decisions = {approved:"승인", consumed:"승인", rejected:"거절", expired:"승인 만료"};
+  const path = "/runs/activities";
+
+  function row(item) {
+    const line = append(list, "li", "");
+    const info = append(line, "div", "");
+    const date = new Date(item.finished_at);
+    const when = date.toLocaleString("ko-KR", {dateStyle:"medium", timeStyle:"medium"});
+    append(info, "time", when).dateTime = item.finished_at;
+    const title = item.status === "completed" ? "답변 완료" : statusText[item.status];
+    append(info, "strong", [title, decisions[item.last_approval]].filter(Boolean).join(" · "));
+    for (const action of item.actions) {
+      append(info, "div", action.kind + " · " + toolOutcomeText[action.outcome]);
+    }
+    const remove = append(line, "button", "삭제", "outline");
+    remove.setAttribute("aria-label", when + " 활동 삭제");
+    remove.onclick = async () => {
+      if (!confirm("이 항목을 내 활동에서 삭제할까요? 대화와 기억, 이미 수행한 작업은 그대로 유지됩니다.")) return;
+      remove.disabled = true;
+      try {
+        await api(path + "/" + item.activity_id, {method:"DELETE"});
+      } catch (error) {
+        if (error.status !== 404) {
+          notice.textContent = "삭제를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.";
+          remove.disabled = false;
+          return;
+        }
+      }
+      line.remove();
+      notice.textContent = list.childElementCount || !more.hidden ? "활동 내역에서 삭제했습니다." : "표시할 활동이 없습니다.";
+    };
+  }
+
+  async function load() {
+    more.disabled = true;
+    try {
+      const page = await api(path + "?offset=" + list.childElementCount);
+      if (!root.isConnected) return;
+      note.textContent = "종료된 작업의 시각과 처리 결과만 표시합니다. " +
+        (page.retention_minutes ? "보관 기간은 " + page.retention_minutes + "분입니다." :
+          "최근 50건까지 보이며 서버 재시작 시 사라집니다.");
+      page.items.forEach(row);
+      notice.textContent = list.childElementCount ? "" : "표시할 활동이 없습니다.";
+      more.hidden = !page.has_more;
+      more.textContent = "더 보기";
+    } catch {
+      note.textContent = "활동 내역을 불러오지 못했습니다.";
+      more.textContent = "다시 시도";
+      more.hidden = false;
+    } finally {
+      more.disabled = false;
+    }
+  }
+  more.onclick = load;
+  load();
+};
+
 $("#settings").onclick = () => {
   const panel = openDialog("실행 설정");
   if (!config) return append(panel, "p", "설정을 불러올 수 없습니다. 서버 연결을 확인하세요.");

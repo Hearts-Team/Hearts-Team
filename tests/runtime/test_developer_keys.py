@@ -423,6 +423,84 @@ def test_phone_schema_stable_and_approval_is_private(monkeypatch, proxy, engine)
         assert api.post(decision, json={"approve": False}, headers=owner).json()["finished"]
 
 
+def test_activity_is_private_and_separate_from_run_and_diagnostics(client, monkeypatch, caplog):
+    monkeypatch.setenv("HEARTS_LOG_KEY_ID", "1")
+    caplog.set_level("INFO", logger="uvicorn.error.hearts.events")
+    owner = {"X-API-Key": issue(client)["api_key"]}
+    other = {"X-API-Key": issue(client, "dev2")["api_key"], "X-Hearts-User": "dev1"}
+    path = "/api/runs/activities"
+    assert client.get(path).status_code == 401
+    private = "synthetic-private-message"
+    body = {"message": f"월요일 일정 {private}", "mode": "mock"}
+    run = client.post("/api/runs", json=body, headers=owner).json()
+    detail = f"/api/runs/{run['run_id']}"
+    assert "면접" in client.get(detail + "/events", headers=owner).text
+    response = client.get(path, headers=owner)
+    assert response.headers["cache-control"] == "no-store"
+    assert response.status_code == 200
+    (item,) = response.json()["items"]
+    assert item["actions"] == [{"kind": "가상 일정 조회", "outcome": "succeeded"}]
+    assert item["status"] == "completed"
+    assert item["activity_id"] != run["run_id"]
+    for value in (
+        private,
+        "면접",
+        "월요일",
+        "dev1",
+        run["run_id"],
+        run["task_id"],
+        owner["X-API-Key"],
+        "key_id",
+        "tokens",
+        "message",
+        "scope",
+        "error_code",
+    ):
+        assert value not in response.text
+    logs = "".join(
+        r.getMessage() for r in caplog.records if r.name == "uvicorn.error.hearts.events"
+    )
+    assert run["run_id"] in logs and "key_id" in logs
+    assert all(value not in logs for value in (private, "면접", item["activity_id"], "dev1"))
+
+    url = f"{path}/{item['activity_id']}"
+    assert client.get(path, headers=other, params={"user_id": "dev1"}).json()["items"] == []
+    assert client.delete(url, headers=other).status_code == 404
+    assert client.get("/runs/activities", headers=web()).json()["items"] == []
+    origin = {"Origin": f"https://{HOST}"}
+    assert client.post("/login", headers=owner | origin).status_code == 204
+    assert client.get("/runs/activities").json()["items"] == []
+    assert client.delete(url[4:]).status_code == 403
+    assert client.delete(url[4:], headers=origin).status_code == 404
+    rotated = {"X-API-Key": issue(client)["api_key"]}
+    assert client.get(path, headers=rotated).json()["items"] == [item]
+    assert client.delete(url, headers=rotated).status_code == 204
+    assert client.get(path, headers=owner).json()["items"] == []
+    assert client.delete(url, headers=owner).status_code == 404
+    assert client.get(detail, headers=owner).json()["status"] == "completed"
+    assert client.get(path, headers=owner).json()["items"] == []
+
+
+def test_activity_errors_never_expose_storage_exceptions(client, monkeypatch):
+    from app.runtime.activity import ActivityHistory
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("synthetic-private")
+
+    monkeypatch.setattr(ActivityHistory, "page", fail)
+    monkeypatch.setattr(ActivityHistory, "delete", fail)
+    owner = {"X-API-Key": issue(client)["api_key"]}
+    path = "/api/runs/activities"
+    assert client.get(path + "?limit=51", headers=owner).status_code == 422
+    assert client.get(path + "?offset=-1", headers=owner).status_code == 422
+    for response in (
+        client.get(path, headers=owner),
+        client.delete(path + "/00000000-0000-4000-8000-000000000001", headers=owner),
+    ):
+        assert response.status_code == 503
+        assert "synthetic-private" not in response.text
+
+
 def test_log_key_comes_only_from_verified_credentials(client, monkeypatch, caplog):
     caplog.set_level("INFO", logger="uvicorn.error.hearts.events")
     first, second = issue(client), issue(client)

@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -16,6 +16,7 @@ from app.core.config import ModelRoutes, default_mode
 from app.interaction.computer_use import transport
 from app.interaction.voice import VoiceCharacter
 
+from .activity import ActivityPage
 from .checkpoint import open_storage
 from .runs import Mode, Run, RunView, restore_runs, run_capacity
 
@@ -127,6 +128,36 @@ async def start_run(body: StartRun, request: Request) -> RunView:
     )
     runs[run.id] = run
     return run.view()
+
+
+@router.get("/activities", summary="내가 마친 활동 목록")
+async def list_activities(
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> ActivityPage:
+    try:
+        return await request.state.storage.activities.page(
+            request.state.scope, limit=limit, offset=offset
+        )
+    except Exception:
+        raise HTTPException(503, "활동 내역을 불러오지 못했습니다.") from None
+
+
+@router.delete(
+    "/activities/{activity_id}",
+    status_code=204,
+    summary="내 활동 내역 한 건 삭제",
+    responses={404: {"description": "활동 내역이 없거나 만료되었습니다."}},
+)
+async def delete_activity(request: Request, activity_id: UUID) -> Response:
+    try:
+        deleted = await request.state.storage.activities.delete(request.state.scope, activity_id)
+    except Exception:
+        raise HTTPException(503, "활동 내역 삭제를 확인하지 못했습니다.") from None
+    if not deleted:
+        raise HTTPException(404, "활동 내역이 없거나 만료되었습니다.")
+    return Response(status_code=204)
 
 
 @router.get("/{run_id}", summary="실행 결과 조회", responses=NOT_FOUND)

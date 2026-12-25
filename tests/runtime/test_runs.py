@@ -84,12 +84,16 @@ def test_cancel_during_model_call(client, monkeypatch):
     path = f"/runs/{run_id}"
     current = client.get(path).json()
     assert current["status"] == "running" and current["progress_preview"]["stage"] == "model"
+    assert client.get("/runs/activities").json()["items"] == []
     assert current["result_preview"] is None
     stopped = client.post(path + "/cancel").json()
     assert closed.is_set()
     assert stopped["status"] == stopped["result_preview"]["status"] == "cancelled"
     assert stopped["progress_preview"] is None
     assert "task_cancelled" in client.get(path + "/events").text
+    (item,) = client.get("/runs/activities").json()["items"]
+    assert item["status"] == "cancelled"
+    assert item["actions"] == []
 
 
 def test_cancel_during_cleanup_keeps_published_result(monkeypatch):

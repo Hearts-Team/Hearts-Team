@@ -83,6 +83,45 @@ def emit(page, event, data):
     page.evaluate("([name, value]) => stream.send(name, value)", [event, data])
 
 
+def test_my_activity_only_shows_safe_fields_and_deletes_one_item(playground):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    removed = []
+    item = {
+        "activity_id": "activity-1",
+        "finished_at": "2026-01-01T08:00:00Z",
+        "source": "user",
+        "status": "completed",
+        "last_approval": "approved",
+        "actions": [{"kind": "전화 발신", "outcome": "unknown"}],
+        "message": "synthetic-private",
+    }
+
+    def handle(route):
+        if route.request.method == "DELETE":
+            removed.append(urlsplit(route.request.url).path)
+            return route.fulfill(status=204)
+        route.fulfill(json={"items": [] if removed else [item], "has_more": False})
+
+    page.route("**/runs/activities**", handle)
+    page.get_by_role("button", name="내 활동").click()
+    panel = page.get_by_role("dialog")
+    expect(panel).to_contain_text("전화 발신 · 미확인")
+    expect(panel).not_to_contain_text("synthetic-private")
+    assert page.evaluate("document.body.scrollWidth <= innerWidth")
+    page.once("dialog", lambda dialog: dialog.dismiss())
+    panel.get_by_role("button", name="활동 삭제").click()
+    assert not removed
+    page.once("dialog", lambda dialog: dialog.accept())
+    panel.get_by_role("button", name="활동 삭제").click()
+    expect(panel).to_contain_text("표시할 활동이 없습니다")
+    assert removed == ["/runs/activities/activity-1"]
+    page.keyboard.press("Escape")
+    expect(panel).to_be_hidden()
+    expect(page.locator("#detail")).to_be_empty()
+
+
 @pytest.mark.parametrize("choice", [True, False])
 def test_answer_card_restores_only_run_and_never_sends_approval(playground, choice):
     from playwright.sync_api import expect

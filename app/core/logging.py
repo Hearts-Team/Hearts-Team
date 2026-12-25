@@ -54,6 +54,7 @@ type Stage = Literal[
     "action",
     "verify",
     "checkpoint",
+    "activity",
     "settlement",
     "memory",
     "memory_load",
