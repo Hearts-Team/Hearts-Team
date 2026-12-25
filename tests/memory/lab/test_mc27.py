@@ -1,0 +1,508 @@
+"""잊어 달라고 한 기억의 글은 지운 뒤 안내, 답변 요청, 실행 기록에 남지 않는다.
+
+실제 모델을 호출하지 않고 메모리 저장소만 쓴다. 지울 것을 고르는 요청에는 지우기 전의 글이 들어간다.
+"""
+
+import asyncio
+import json
+import logging
+from typing import Annotated
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+from langchain_core.messages import AIMessage
+from langchain_core.tools import InjectedToolArg, tool
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.store.memory import InMemoryStore
+
+from app.contracts import Action, ApprovalStatus, Context, Memory, TaskStatus, ToolResult
+from app.contracts.interfaces import ToolSpec
+from app.memory import conversation
+from app.memory.conversation import (
+    FAILED_NOTE,
+    NOTHING_NOTE,
+    RESULT_NOTE,
+    UNKNOWN_NOTE,
+    Turn,
+    safe_note,
+    use_memory,
+)
+from app.memory.store import MemoryStore
+from app.runtime import checkpoint, runs
+from tests.memory.test_conversation import Script, said, scope, task_for
+
+GOAL = "첫 번째 취향은 잊어 줘"
+X = Memory(text="표지-X 고수를 좋아해", source="chat:source-x", about_user=True)
+Y = Memory(text="표지-Y 창가 자리가 좋아", source="chat:source-y", about_user=True)
+OLD_DONE = (
+    "사용자가 기억하거나 잊어 달라고 한 부탁은 이미 처리했습니다. "
+    "이 결과와 다르게 말하지 말고 짧게 알리세요. "
+    + '{"저장": [], "삭제": ["표지-X 고수를 좋아해"]}'
+)
+# 이전 버전은 지운 뒤 저장에 실패해도 이 안내를 남기고 지운 기억을 답변에 썼다.
+OLD_FAILED = (
+    "이번 말은 기억에 저장하거나 지우지 못했습니다. "
+    "사용자가 기억하거나 잊어 달라고 부탁했을 때만 처리하지 못했다고 말하세요."
+)
+
+
+class Model(Script):
+    """요청 전체를 남긴다. replies가 있으면 답변 단계에서 차례로 쓴다."""
+
+    replies: list = []
+    full: list = []
+    gates: dict = {}
+    broken: str = ""
+
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.full.append((self.tool, "\n".join(m.text for m in messages)))
+        if gate := self.gates.get(self.tool):
+            await gate.wait()
+        if self.tool and self.tool == self.broken:
+            raise RuntimeError(X.text)
+        if not self.tool and self.replies:
+            self.seen.append((self.tool, messages[-1].text))
+            return self._reply(self.replies.pop(0))
+        return self._generate(messages)
+
+    def count(self, step):
+        return sum(tool == step for tool, _ in self.full)
+
+
+def model(**fields):
+    return Model(**{"seen": [], "full": [], "replies": []} | fields)
+
+
+class Store(InMemoryStore):
+    """몇 번째 삭제와 어떤 저장을 실패시킬지 정한다."""
+
+    fail_delete: int | None = None
+    applied = False  # 실패한 삭제가 실제로는 반영됐는지
+    unreadable = False
+    fail_put = ""
+    deletes = 0
+
+    async def adelete(self, namespace, key):
+        if namespace[0] == "memories":
+            self.deletes += 1
+            if self.deletes == self.fail_delete:
+                if self.applied:
+                    await super().adelete(namespace, key)
+                raise RuntimeError(X.text)
+        await super().adelete(namespace, key)
+
+    async def aget(self, namespace, key, **kwargs):
+        if self.unreadable:
+            raise RuntimeError(X.text)
+        return await super().aget(namespace, key, **kwargs)
+
+    async def aput(self, namespace, key, value, *args, **kwargs):
+        if namespace[0] == "memories" and self.fail_put and self.fail_put in value["text"]:
+            raise RuntimeError(value["text"])
+        await super().aput(namespace, key, value, *args, **kwargs)
+
+
+async def seed(store, owner, *memories):
+    found = MemoryStore(store, owner)
+    for memory in memories:
+        await found.remember(uuid4(), [memory])
+    return found
+
+
+def learn(script, store=None, *, goal=GOAL, memories=(X, Y)):
+    """한 번 처리한 뒤의 결과와 저장소에 남은 글."""
+    store = store or Store()
+    owner = scope()
+
+    async def scenario():
+        found = await seed(store, owner, *memories)
+        turn = await use_memory(task_for(owner, goal), uuid4(), script, store)
+        return turn, [m.text for m in (await found.load()).values()]
+
+    return asyncio.run(scenario())
+
+
+def clean(text, key=None):
+    return not any(mark in text for mark in ("표지-X", X.source, *([key] if key else [])))
+
+
+def test_note_has_only_the_count_and_the_other_memory_stays():
+    turn, left = learn(model(forget=[1], asked=True))
+    assert turn.note == RESULT_NOTE + " 기억 1건을 삭제했습니다."
+    assert turn.context.memories == [Y] and left == [Y.text]
+
+
+def test_saved_words_are_not_in_the_note_either():
+    script = model(remember=[said("표지-새말")], forget=[1], asked=True)
+    turn, left = learn(script, goal="첫 번째는 잊고 표지-새말 기억해 줘")
+    assert turn.note == RESULT_NOTE + " 기억 1건을 삭제했습니다. 기억 1건을 저장했습니다."
+    assert left[0] == Y.text and "표지-새말" in left[1]
+
+
+@pytest.mark.parametrize("first", ["selection", "deletion"])
+def test_order_of_selection_and_deletion_does_not_matter(monkeypatch, first):
+    async def scenario():
+        owner, store = scope(), Store()
+        found = await seed(store, owner, X, Y)
+        done = {"selection": asyncio.Event(), "deletion": asyncio.Event()}
+        finished = []
+
+        def mark(name):
+            finished.append(name)
+            done[name].set()
+
+        build, forget = conversation.build_context, MemoryStore.forget
+
+        async def select(*args, **kwargs):
+            context = await build(*args, **kwargs)
+            assert X in context.memories  # 지우기 전에 읽은 목록에서 골랐다.
+            mark("selection")
+            return context
+
+        async def delete(self, keys):
+            result = await forget(self, keys)
+            mark("deletion")
+            return result
+
+        monkeypatch.setattr(conversation, "build_context", select)
+        monkeypatch.setattr(MemoryStore, "forget", delete)
+        waits = "Extraction" if first == "selection" else "Selection"
+        script = model(forget=[1], asked=True, gates={waits: done[first]})
+        async with asyncio.timeout(5):
+            turn = await use_memory(task_for(owner, GOAL), uuid4(), script, store)
+        assert finished[0] == first
+        assert turn.context.memories == [Y] and list((await found.load()).values()) == [Y]
+
+    asyncio.run(scenario())
+
+
+def test_second_deletion_fails_and_only_the_first_is_reported():
+    store = Store()
+    store.fail_delete = 2
+    turn, left = learn(model(forget=[1, 2], asked=True), store)
+    assert turn.note == RESULT_NOTE + " 기억 1건을 삭제했습니다. 기억 1건은 지우지 못했습니다."
+    assert left == [Y.text] and turn.context.memories == [Y]
+
+
+def test_deletion_that_only_lost_its_response_counts_as_deleted():
+    store = Store()
+    store.fail_delete, store.applied = 1, True
+    turn, left = learn(model(forget=[1], asked=True), store)
+    assert turn.note == RESULT_NOTE + " 기억 1건을 삭제했습니다."
+    assert left == [Y.text] and turn.context.memories == [Y]
+
+
+@pytest.mark.parametrize("broken", ["", "Selection"])
+def test_unconfirmed_deletion_stops_the_answer(caplog, broken):
+    store = Store()
+    store.fail_delete, store.unreadable = 1, True
+    with pytest.raises(RuntimeError):
+        learn(model(forget=[1], asked=True, broken=broken), store)
+    assert clean(caplog.text)
+
+
+def test_failed_save_after_deletion_keeps_the_deletion(caplog):
+    store = Store()
+    store.fail_put = "둘째"
+    script = model(remember=[said("첫째"), said("둘째"), said("셋째")], forget=[1], asked=True)
+    turn, left = learn(script, store, goal="첫 번째는 잊고 첫째 둘째 셋째 기억해 줘")
+    assert turn.note == (
+        RESULT_NOTE + " 기억 1건을 삭제했습니다. 기억 1건을 저장했습니다."
+        " 기억 2건은 저장했는지 확인하지 못했습니다."
+    )
+    assert turn.context.memories == [Y] and X.text not in left and len(left) == 2
+    assert clean(caplog.text) and "둘째" not in caplog.text
+
+
+def test_failed_extraction_deletes_nothing():
+    turn, left = learn(model(forget=[1], asked=True, broken="Extraction"))
+    assert turn == Turn(turn.context, FAILED_NOTE)
+    assert turn.context.memories == [X, Y] and left == [X.text, Y.text]
+
+
+@pytest.mark.parametrize(("asked", "note"), [(True, NOTHING_NOTE), (False, "")])
+def test_nothing_to_do(asked, note):
+    turn, left = learn(model(forget=[9], asked=asked))
+    assert turn.note == note and left == [X.text, Y.text]
+
+
+@pytest.mark.parametrize(
+    "note",
+    ["", FAILED_NOTE, NOTHING_NOTE, UNKNOWN_NOTE, RESULT_NOTE + " 기억 12건을 삭제했습니다."],
+)
+def test_current_notes_are_reused(note):
+    assert safe_note(note) == note
+
+
+@pytest.mark.parametrize(
+    "note",
+    [OLD_DONE, OLD_FAILED, X.text, RESULT_NOTE + " " + X.text, f"{FAILED_NOTE}\n{X.text}"],
+)
+def test_other_notes_are_replaced_without_learning_again(note):
+    async def scenario():
+        owner, store, script = scope(), Store(), model(forget=[1], asked=True)
+        found = await seed(store, owner, Y)
+        turn = await use_memory(task_for(owner, GOAL), uuid4(), script, store, note=note)
+        assert turn.note == UNKNOWN_NOTE and turn.context.memories == [Y]
+        assert script.count("Extraction") == 0 and len(await found.load()) == 1
+
+    asyncio.run(scenario())
+
+
+# 실제 실행: 저장된 기록과 대화를 다시 열어 이어 간다.
+
+
+@pytest.fixture
+def world(monkeypatch):
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    return World(monkeypatch)
+
+
+class World:
+    def __init__(self, monkeypatch):
+        self.patch = monkeypatch
+        self.storage = checkpoint.Storage(InMemorySaver(), Store())
+        self.owner = scope()
+        self.paid = []
+        self.block_payment = False
+        self.lookup = AsyncMock(return_value=[])
+        monkeypatch.setattr(runs.public_tools, "select", self.lookup)
+
+        @tool
+        async def pay(memo: str, *, action: Annotated[Action, InjectedToolArg]) -> ToolResult:
+            """돈을 보낸다."""
+            self.paid.append(memo)
+            if self.block_payment:
+                await asyncio.Future()
+            return ToolResult(operation_id=action.operation_id, outcome="succeeded")
+
+        monkeypatch.setattr(
+            runs.Run, "_tools", lambda run: ([ToolSpec(tool=pay, needs_approval=True)], [])
+        )
+
+    def use(self, script):
+        self.patch.setattr(runs, "build_model", lambda mode: script)
+        return script
+
+    def start(self):
+        return runs.Run(GOAL, "bedrock", self.owner, storage=self.storage)
+
+    async def start_old(self, note, script, until):
+        """이전 버전이 지운 글을 안내에 넣고 답변하던 상태에서 서버를 멈춘다."""
+        self.use(script)
+        context = Context(scope=self.owner, memories=[Y])
+        with self.patch.context() as patch:
+            patch.setattr(conversation, "use_memory", AsyncMock(return_value=Turn(context, note)))
+            run = self.start()
+            async with asyncio.timeout(5):
+                await until(run)
+            await run.suspend()
+        return run
+
+    async def reopen(self, run):
+        return (await runs.restore_runs(self.storage, None))[run.id]
+
+    async def record(self, run):
+        item = await self.storage.store.asearch(runs.RUNS)
+        return next((json.dumps(i.value, ensure_ascii=False) for i in item), "")
+
+
+async def finish(run):
+    async with asyncio.timeout(5):
+        await run.worker
+    return run.result
+
+
+async def poll(condition):
+    async with asyncio.timeout(5):
+        while not condition():
+            await asyncio.sleep(0.005)
+
+
+def pay_call(memo="점심"):
+    return AIMessage(content="", tool_calls=[{"name": "pay", "args": {"memo": memo}, "id": "p1"}])
+
+
+def test_run_never_sends_or_stores_the_forgotten_words(world, caplog):
+    caplog.set_level(logging.DEBUG)
+
+    async def scenario():
+        found = await seed(world.storage.store, world.owner, X, Y)
+        key = next(iter(await found.load()))
+        gate = asyncio.Event()
+        script = world.use(model(forget=[1], asked=True, gates={"": gate}))
+        run = world.start()
+        await poll(lambda: script.count("") == 1)
+        record = await world.record(run)
+        assert RESULT_NOTE in record and clean(record, key)
+        gate.set()
+        assert (await finish(run)).status == TaskStatus.COMPLETED
+        answers = [text for step, text in script.full if step == ""]
+        assert answers and all(clean(text, key) and Y.text in text for text in answers)
+        stream = "".join([part async for part in run.stream(0)])
+        assert clean(stream, key) and clean(caplog.text, key)
+
+    asyncio.run(scenario())
+
+
+def test_failed_save_does_not_bring_the_memory_back_to_the_answer(world):
+    async def scenario():
+        await seed(world.storage.store, world.owner, X, Y)
+        world.storage.store.fail_put = "취향"
+        script = world.use(model(remember=[said("취향")], forget=[1], asked=True))
+        assert (await finish(world.start())).status == TaskStatus.COMPLETED
+        (answer,) = [text for step, text in script.full if step == ""]
+        assert clean(answer) and Y.text in answer
+
+    asyncio.run(scenario())
+
+
+def test_unconfirmed_deletion_fails_the_run_before_the_answer(world, caplog):
+    async def scenario():
+        await seed(world.storage.store, world.owner, X, Y)
+        world.storage.store.fail_delete, world.storage.store.unreadable = 1, True
+        script = world.use(model(forget=[1], asked=True))
+        run = world.start()
+        result = await finish(run)
+        assert result.status == TaskStatus.FAILED and "기억을 확인하지 못해" in result.message
+        assert script.count("") == 0
+        assert clean("".join(run.events)) and clean(caplog.text)
+
+    asyncio.run(scenario())
+
+
+def test_restart_after_deletion_does_not_delete_another(world):
+    """남은 Y가 이제 첫 번째다. 다시 처리하면 Y까지 지운다."""
+
+    async def scenario():
+        found = await seed(world.storage.store, world.owner, X, Y)
+        script = world.use(model(forget=[1], asked=True, gates={"": asyncio.Event()}))
+        run = world.start()
+        await poll(lambda: script.count("") == 1)
+        await run.suspend()
+        again = world.use(model(forget=[1], asked=True))
+        assert (await finish(await world.reopen(run))).status == TaskStatus.COMPLETED
+        assert again.count("Extraction") == 0 and list((await found.load()).values()) == [Y]
+        (answer,) = [text for step, text in again.full if step == ""]
+        assert "1건을 삭제했습니다" in answer and Y.text in answer and clean(answer)
+
+    asyncio.run(scenario())
+
+
+OLD_NOTES = pytest.mark.parametrize("note", [OLD_DONE, OLD_FAILED, "알 수 없는 형식 " + X.text])
+
+
+@OLD_NOTES
+def test_old_note_without_a_saved_conversation_continues_and_restarts_again(world, note):
+    async def scenario():
+        await seed(world.storage.store, world.owner, Y)
+        started = asyncio.Event()
+
+        async def block(*args, **kwargs):
+            started.set()
+            await asyncio.Future()
+
+        with world.patch.context() as patch:
+            patch.setattr(runs.AgentRuntime, "run", block)
+            run = await world.start_old(note, model(), lambda _: started.wait())
+        assert note in json.loads(await world.record(run))["memory_note"]
+
+        script = world.use(model(forget=[1], asked=True, gates={"": asyncio.Event()}))
+        run = await world.reopen(run)
+        await poll(lambda: script.count("") == 1)
+        assert UNKNOWN_NOTE in script.full[-1][1] and clean(script.full[-1][1])
+        assert clean(await world.record(run)) and script.count("Extraction") == 0
+        await run.suspend()
+
+        # 안내를 바꾼 뒤 저장한 대화는 멈추지 않는다.
+        world.use(model())
+        assert (await finish(await world.reopen(run))).status == TaskStatus.COMPLETED
+
+    asyncio.run(scenario())
+
+
+@OLD_NOTES
+@pytest.mark.parametrize("crash", [False, True])
+def test_old_conversation_stops_before_any_model_or_lookup(world, note, crash):
+    async def scenario():
+        old = model(gates={"": asyncio.Event()})
+
+        async def answering(run):
+            await poll(lambda: old.count("") == 1)
+
+        run = await world.start_old(note, old, answering)
+        assert note in old.full[0][1]
+        world.lookup.reset_mock()
+        script = world.use(model())
+        if crash:  # 안내만 바꿔 저장하고 다시 죽어도 저장된 대화를 믿지 않는다.
+            with world.patch.context() as patch:
+                patch.setattr(runs.Run, "_unsafe_checkpoint", AsyncMock(side_effect=asyncio.Future))
+                patch.setattr(runs.Run, "_finish", AsyncMock())
+                again = await world.reopen(run)
+                await asyncio.sleep(0.02)
+                await again.suspend()
+            assert UNKNOWN_NOTE in await world.record(run)
+        restored = await world.reopen(run)
+        result = await finish(restored)
+        assert result.status == TaskStatus.FAILED and "이어 가지 않았어요" in result.message
+        assert "이미 실행됐을 수" not in result.message
+        assert script.full == [] and world.lookup.await_count == 0
+        assert clean("".join(restored.events)) and await world.record(run) == ""
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("memory", ["1", "0"])
+@pytest.mark.parametrize("status", [ApprovalStatus.APPROVED, ApprovalStatus.REJECTED])
+def test_old_conversation_waiting_for_approval_stops_too(world, status, memory):
+    async def scenario():
+        async def waiting(run):
+            await poll(lambda: run.waiting and run.worker.done())
+
+        run = await world.start_old(OLD_DONE, model(replies=[pay_call()]), waiting)
+        world.patch.setenv("HEARTS_MEMORY", memory)
+        script = world.use(model())
+        restored = await world.reopen(run)
+        assert restored.waiting and restored.decide(status)
+        result = await finish(restored)
+        assert result.status == TaskStatus.FAILED and "이어 가지 않았어요" in result.message
+        assert "이미 실행됐을 수" not in result.message
+        assert world.paid == [] and script.full == []
+
+    asyncio.run(scenario())
+
+
+def test_old_conversation_stopped_during_a_tool_says_it_may_have_run(world):
+    async def scenario():
+        world.block_payment = True
+
+        async def paying(run):
+            await poll(lambda: run.waiting)
+            run.decide(ApprovalStatus.APPROVED)
+            await poll(lambda: world.paid)
+
+        run = await world.start_old(OLD_DONE, model(replies=[pay_call()]), paying)
+        script = world.use(model())
+        result = await finish(await world.reopen(run))
+        assert result.status == TaskStatus.FAILED and "이미 실행됐을 수" in result.message
+        assert world.paid == ["점심"] and script.full == []
+
+    asyncio.run(scenario())
+
+
+def test_current_conversation_waiting_for_approval_still_resumes(world):
+    async def scenario():
+        await seed(world.storage.store, world.owner, X, Y)
+        world.use(model(forget=[1], asked=True, replies=[pay_call()]))
+        run = world.start()
+        await poll(lambda: run.waiting and run.worker.done())
+        await run.suspend()
+        script = world.use(model())
+        restored = await world.reopen(run)
+        restored.decide(ApprovalStatus.APPROVED)
+        assert (await finish(restored)).status == TaskStatus.COMPLETED
+        assert world.paid == ["점심"] and script.count("Extraction") == 0
+        assert all(clean(text) and Y.text in text for _, text in script.full)
+
+    asyncio.run(scenario())

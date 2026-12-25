@@ -176,7 +176,8 @@ def test_words_from_one_conversation_reach_a_new_one_until_forgotten(reopen):
             third = await use_memory(
                 task_for(owner, "매운 거 얘기는 잊어 줘"), uuid4(), forget, storage.store
             )
-            assert third.context.memories == [] and "나는 매운 걸 못 먹어" in third.note
+            assert third.context.memories == []
+            assert "1건을 삭제했습니다" in third.note and "매운" not in third.note
             assert await MemoryStore(storage.store, owner).load() == {}
 
     asyncio.run(scenario())

@@ -213,7 +213,7 @@ class Run:
         run.lookups = record.lookups
         run.search = record.search
         run.approval = record.approval
-        run.memory_note = record.memory_note
+        run.memory_note = conversation.safe_note(record.memory_note)
         if record.trace is not None:
             run.trace = RunTrace(run.task, run._record, run_id=run.id, saved=record.trace)
         if record.waiting:
@@ -380,6 +380,28 @@ class Run:
         )
         return f"{web_search.ANSWER_RULES}\n{style}"
 
+    async def _unsafe_checkpoint(self) -> str | None:
+        """지운 기억의 글이 저장된 대화에 남았을 수 있으면 이어 가지 않는 이유를 반환한다.
+
+        이전 버전의 안내는 요청에 섞여 저장됐고, 이를 읽은 모델의 응답과 도구 인자에도 남을 수 있어
+        그 부분만 떼어 낼 수 없다.
+        """
+        if self.memory_note != conversation.UNKNOWN_NOTE:
+            return None
+        saved = await self.storage.saver.aget_tuple({"configurable": {"thread_id": str(self.id)}})
+        values = saved.checkpoint["channel_values"] if saved else {}
+        messages = values.get("messages")
+        # 안내를 바꾼 뒤에 시작한 대화는 그대로 이어 간다.
+        if not messages or self.memory_note in messages[1].text.splitlines():
+            return None
+        reason = "저장된 대화에 지운 기억이 남아 있을 수 있어 이어 가지 않았어요. "
+        waiting = (values.get("approval") or {}).get("status") == ApprovalStatus.PENDING
+        if len(values.get("requested", [])) > waiting:
+            return reason + (
+                "승인한 작업은 이미 실행됐을 수 있으니 결과를 먼저 확인한 뒤 다시 요청해 주세요."
+            )
+        return reason + "다시 요청해 주세요."
+
     async def _execute(self) -> None:
         output = (
             VoiceOutput(
@@ -391,6 +413,9 @@ class Run:
         try:
             # 사용자의 결정을 먼저 저장해야 재시작해도 같은 결정으로 이어 간다.
             await self._save()
+            if reason := await self._unsafe_checkpoint():
+                await self._finish(TaskStatus.FAILED, reason)
+                return
             # SDK 인증 확인 중에도 다른 요청과 취소를 처리할 수 있게 한다.
             model = await asyncio.to_thread(build_model, self.bedrock_preset or self.mode)
             tools, rules = self._tools()

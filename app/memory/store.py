@@ -55,6 +55,15 @@ class MemoryStore:
                 ttl=None,
             )
 
-    async def forget(self, keys: Iterable[str]) -> None:
+    async def forget(self, keys: Iterable[str]) -> list[str]:
+        """지워진 것이 확인된 키만 반환한다. 지워졌는지 확인할 수 없으면 예외가 난다."""
+        forgotten = []
         for key in keys:
-            await self.store.adelete(self.namespace, key)
+            try:
+                await self.store.adelete(self.namespace, key)
+            except Exception:
+                # 응답만 잃고 실제로는 지워졌을 수 있다.
+                if await self.store.aget(self.namespace, key) is not None:
+                    continue
+            forgotten.append(key)
+        return forgotten
