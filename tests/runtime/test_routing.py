@@ -107,7 +107,9 @@ def test_multiple_results_escalate_once_without_losing_tools(client, api, cached
     second = dict(call("get_schedule", day="화요일"), call_id="call_2", id="fc_2")
     third = dict(first, call_id="call_3", id="fc_3")
     final = response(message("조회 완료"))
-    final["json"]["usage"]["input_tokens_details"]["cached_tokens"] = cached
+    final["json"]["usage"]["input_tokens_details"].update(
+        cached_tokens=cached, cache_write_tokens=2 if cached else 0
+    )
     replies.extend(
         [
             response(
@@ -136,10 +138,16 @@ def test_multiple_results_escalate_once_without_losing_tools(client, api, cached
     assert result["summary"]["tool_calls"] == 3
     if cached:
         # 캐시를 읽은 입력도 이미 합계에 포함된다. 역할과 모델을 중복 과금하지 않는다.
-        assert usage["estimated_cost_usd"] is None
+        assert (usage["cache_read_tokens"], usage["cache_write_tokens"]) == (8, 2)
+        assert usage["estimated_cost_usd"] == pytest.approx(0.0000601)
         assert usage["standard_cost_usd"] == pytest.approx(0.0000672)
+        assert usage["cache_savings_usd"] == pytest.approx(0.0000071)
+        for detail in (usage["models"][1], usage["roles"][1]):
+            assert detail["estimated_cost_usd"] == pytest.approx(0.0000569)
+            assert detail["cache_savings_usd"] == usage["cache_savings_usd"]
     else:
         assert usage["estimated_cost_usd"] == pytest.approx(0.0000672)
+        assert usage["cache_savings_usd"] == 0
         assert "standard_cost_usd" not in usage
 
 

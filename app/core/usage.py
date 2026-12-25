@@ -11,17 +11,32 @@ from app.contracts.agent_event import BedrockTiming, BedrockUsage, ModelUsage, R
 
 from .bedrock_limiter import BedrockQueueTimeout, RequestTiming, is_throttled, shared_limiter
 from .budget import NANO, BudgetExceeded, Limits, estimate, reserve
-from .config import LUNA_MODEL_ID, MAIL_ROLES, OPENAI_MODEL_ID, ModelRole, ModelRoutes
+from .config import MAIL_ROLES, ModelRole, ModelRoutes
 from .logging import RunLog, Stage
+from .pricing import PRICES
 
-# 표준 추론의 토큰당 나노달러 (입력, 출력). 출처와 기준일은 docs/interfaces.md.
-_PRICES = {
-    ("openai", LUNA_MODEL_ID): (100, 500),
-    ("openai", OPENAI_MODEL_ID): (1000, 5000),
-    ("ap-northeast-2", "global.amazon.ergo-1.0"): (1000, 3000),
-    ("ap-northeast-2", "global.amazon.nova-2-lite-v1:0"): (360, 2960),
-    ("ap-northeast-2", "apac.amazon.nova-lite-v1:0"): (71, 284),
-}
+
+def _count(value) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _cache_counts(usage: dict, model_id: str) -> tuple[int, int] | None:
+    # LangChain은 OpenAI와 Converse 모두 읽기·쓰기를 입력 합계에 포함한다.
+    details = usage.get("input_token_details") or {}
+    if not isinstance(details, dict):
+        return None
+    reads = details.get("cache_read", 0)
+    writes = details.get("cache_creation", 0)
+    # Converse의 5분 쓰기 상세가 있으면 LangChain은 cache_creation을 0으로 바꾼다.
+    if model_id in ("global.amazon.nova-2-lite-v1:0", "apac.amazon.nova-lite-v1:0") and not writes:
+        details = details.copy()
+        writes = details.pop("ephemeral_5m_input_tokens", writes)
+    if not _count(reads) or not _count(writes) or reads + writes > usage["input_tokens"]:
+        return None
+    # 별도 단가를 확인하지 않은 서비스 등급·보관 시간 등을 기본 요금으로 합치지 않는다.
+    if any(v for k, v in details.items() if k not in ("cache_read", "cache_creation")):
+        return None
+    return reads, writes
 
 
 @dataclass
@@ -32,35 +47,88 @@ class _Model:
     missing: int = 0
     inputs: int = 0
     outputs: int = 0
-    cached: bool = False
+    reads: int = 0
+    writes: int = 0
+    standard_nano: int = 0
+    savings_nano: int | None = 0
+    # 수량 없이 캐시 유무만 남은 체크포인트나 잘못된 상세 사용량은 추정하지 않는다.
+    unknown_cache: bool = False
+
+    @classmethod
+    def restore(cls, data: dict):
+        data = data.copy()
+        if "cached" in data:
+            data["unknown_cache"] = data.pop("cached")
+        row = cls(**data)
+        if "standard_nano" not in data and (price := PRICES.get((row.region, row.model_id))):
+            # 이전 버전은 호출별 입력 길이를 저장하지 않았다. 기존 일반 단가를 유지한다.
+            row.standard_nano = row.inputs * price.input + row.outputs * price.output
+        return row
 
     def record(self, usage: dict | None) -> None:
-        if not usage or usage.get("input_tokens") is None or usage.get("output_tokens") is None:
+        if (
+            not usage
+            or not _count(usage.get("input_tokens"))
+            or not _count(usage.get("output_tokens"))
+        ):
             return
-        self.inputs += usage["input_tokens"]
-        self.outputs += usage["output_tokens"]
-        self.cached |= any((usage.get("input_token_details") or {}).values())
+        inputs, outputs = usage["input_tokens"], usage["output_tokens"]
+        self.inputs += inputs
+        self.outputs += outputs
         self.missing -= 1
+        price = PRICES.get((self.region, self.model_id))
+        if price:
+            self.standard_nano += price.standard(inputs, outputs)
+        counts = _cache_counts(usage, self.model_id)
+        if counts is None:
+            self.unknown_cache = True
+            return
+        reads, writes = counts
+        self.reads += reads
+        self.writes += writes
+        if price and self.savings_nano is not None:
+            savings = price.savings(inputs, reads, writes)
+            self.savings_nano = None if savings is None else self.savings_nano + savings
 
-    def cost(self, *, before_cache_discount: bool = False) -> int | None:
-        rates = _PRICES.get((self.region, self.model_id))
-        if self.missing or not rates:
+    def cost(self) -> int | None:
+        if self.missing or (self.region, self.model_id) not in PRICES:
             return None
-        # OpenAI의 입력 합계에는 캐시를 읽은 토큰도 포함된다. 할인 전 금액은 표시만 한다.
-        if self.cached and not (before_cache_discount and self.region == "openai"):
+        if self.unknown_cache or self.savings_nano is None:
             return None
-        return self.inputs * rates[0] + self.outputs * rates[1]
+        return self.standard_nano - self.savings_nano
 
     def summary(self) -> ModelUsage:
-        cost = self.cost()
         return ModelUsage(
             region=self.region,
             model_id=self.model_id,
             requests=self.requests,
-            input_tokens=None if self.missing else self.inputs,
-            output_tokens=None if self.missing else self.outputs,
-            estimated_cost_usd=None if cost is None else cost / NANO,
+            **_totals([self]),
         )
+
+
+def _totals(rows: list[_Model]) -> dict:
+    if any(row.missing for row in rows):
+        return dict(input_tokens=None, output_tokens=None, estimated_cost_usd=None)
+    result = dict(
+        input_tokens=sum(row.inputs for row in rows),
+        output_tokens=sum(row.outputs for row in rows),
+        estimated_cost_usd=None,
+    )
+    if not any(row.unknown_cache for row in rows):
+        result.update(
+            cache_read_tokens=sum(row.reads for row in rows),
+            cache_write_tokens=sum(row.writes for row in rows),
+        )
+    if any((row.region, row.model_id) not in PRICES for row in rows):
+        return result
+    baseline = sum(row.standard_nano for row in rows)
+    if any(row.unknown_cache or row.reads or row.writes for row in rows):
+        result["standard_cost_usd"] = baseline / NANO
+    costs = [row.cost() for row in rows]
+    if None not in costs:
+        total = sum(costs)
+        result.update(estimated_cost_usd=total / NANO, cache_savings_usd=(baseline - total) / NANO)
+    return result
 
 
 @dataclass
@@ -105,9 +173,9 @@ class UsageTracker:
         self.roles = {} if not saved or saved.get("roles") is not None else None
         if self.roles is not None:
             for row in saved.get("roles", []):
-                self.roles[row["role"], row["region"], row["model_id"]] = _Role(**row)
+                self.roles[row["role"], row["region"], row["model_id"]] = _Role.restore(row)
         self.models = {
-            (row["region"], row["model_id"]): _Model(**row) for row in saved.get("models", [])
+            (row["region"], row["model_id"]): _Model.restore(row) for row in saved.get("models", [])
         }
 
     def snapshot(self) -> dict:
@@ -136,21 +204,13 @@ class UsageTracker:
         if not self.models:
             return None
         rows = list(self.models.values())
-        missing = any(row.missing for row in rows)
-
-        cached = any(row.cached for row in rows)
-        costs = [row.cost(before_cache_discount=True) for row in rows]
-        total = None if None in costs else sum(costs) / NANO
         return BedrockUsage(
             agent_calls=self.agent_calls,
             browser_calls=self.browser_calls,
             memory_calls=self.memory_calls,
             retries=self.retries,
             total_requests=sum(row.requests for row in rows),
-            input_tokens=None if missing else sum(row.inputs for row in rows),
-            output_tokens=None if missing else sum(row.outputs for row in rows),
-            estimated_cost_usd=None if cached else total,
-            standard_cost_usd=total if cached else None,
+            **_totals(rows),
             models=tuple(row.summary() for row in rows),
             roles=tuple(r.summary() for r in self.roles.values())
             if self.roles is not None
@@ -268,7 +328,7 @@ async def transmission(model, messages, options):
             limits = Limits.load()
             background = tracker.background or step.role in MAIL_ROLES
             if limits and (background or limits.run is not None or limits.daily is not None):
-                rates = _PRICES.get((region, model_id))
+                rates = PRICES.get((region, model_id))
                 maximum = (
                     options.get("max_tokens")
                     or options.get("max_completion_tokens")

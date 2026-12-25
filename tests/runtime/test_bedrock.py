@@ -571,6 +571,32 @@ def test_concurrent_runs_isolate_usage_and_unknown_prices(aws_client, monkeypatc
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    ("model", "cost"),
+    [
+        ("global.amazon.ergo-1.0", 0.00002762),
+        ("global.amazon.nova-2-lite-v1:0", 0.00001876),
+        ("apac.amazon.nova-lite-v1:0", None),
+    ],
+)
+def test_converse_input_includes_reads_and_writes_once(aws_client, model, cost):
+    from app.core.usage import UsageTracker, using
+
+    reply = response({"text": "ok"}, "end_turn")
+    reply["usage"].update(cacheReadInputTokens=4, cacheWriteInputTokens=2, totalTokens=21)
+    if "nova" in model:
+        reply["usage"]["cacheDetails"] = [{"ttl": "5m", "inputTokens": 2}]
+    aws_client.return_value.converse.return_value = reply
+    tracker = UsageTracker()
+    with using(tracker):
+        asyncio.run(create_bedrock_model(model_id=model).ainvoke("테스트"))
+    usage = tracker.summary()
+    assert (usage.input_tokens, usage.cache_read_tokens, usage.cache_write_tokens) == (16, 4, 2)
+    assert usage.estimated_cost_usd == cost
+    if cost is None:
+        assert usage.cache_savings_usd is None
+
+
 def test_missing_usage_never_shows_partial_total_or_cost():
     from app.core.usage import UsageTracker, active_usage, model_step, track_request
 

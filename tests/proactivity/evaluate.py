@@ -189,7 +189,7 @@ def grade(scenarios: list[dict], results: list[dict]) -> dict[str, Score]:
 
 def spent(usage) -> float:
     """지금까지 쓴 달러. 요청 제한 등으로 사용량을 받지 못한 요청은 뺀 최솟값이다."""
-    costs = [replace(row, missing=0, cached=False).cost() for row in usage.models.values()]
+    costs = [replace(row, missing=0).cost() for row in usage.models.values()]
     if None in costs:
         raise SystemExit("이 모델의 가격을 몰라 비용을 셀 수 없음")
     return sum(costs) / 1_000_000_000

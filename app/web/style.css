@@ -63,7 +63,9 @@ p,small { color:var(--muted); word-break:keep-all }
 }
 .answer-usage span { display:inline-flex; align-items:center; gap:5px; min-width:0 }
 .answer-usage svg { width:14px; height:14px }
-.answer-cost { white-space:nowrap }
+.answer-cost,.answer-cache { font-variant-numeric:tabular-nums }
+.answer-cache.saved { color:#067452; font-weight:600 }
+.answer-cache.extra { color:#9b5107; font-weight:600 }
 .answer-model { padding:3px 8px; border-radius:7px; background:#eef1f7; color:#394866; font-weight:600 }
 .failed,#hint.error { color:#c43247 }
 footer { padding:14px 0 22px; text-align:center }
@@ -112,6 +114,7 @@ dd { font:600 19px/1.35 ui-monospace,monospace; margin-top:6px; letter-spacing:-
 #bedrockUsage details { margin:10px 0 0; border-top:1px solid var(--line); font-size:12px }
 #bedrockUsage summary { padding:10px 0 4px; font-size:13px; color:var(--ink) }
 #estimatedCost { float:right }
+#cacheDetails:not(:empty) { padding:6px 0; line-height:1.6; color:var(--ink) }
 #modelBreakdown > div { display:grid; grid-template-columns:1fr auto; gap:3px 12px; padding:8px 0; color:var(--ink); overflow-wrap:anywhere }
 #modelBreakdown p { grid-column:1/-1; color:var(--muted) }
 ol { list-style:none; padding:0 }
