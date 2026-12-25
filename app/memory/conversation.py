@@ -4,13 +4,14 @@ import asyncio
 import logging
 import os
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
 from typing import NamedTuple
 from uuid import UUID
 
 from langchain_core.language_models import BaseChatModel
 from langgraph.store.base import BaseStore
+from pydantic import BaseModel
 
 from app.contracts import Context, Memory, Task, TaskSource
 
@@ -53,6 +54,14 @@ RESULT_FORMAT = re.compile(
 )
 
 
+class MemoryPlan(BaseModel):
+    """이번 말에서 저장할 기억과 지울 기억의 키. 중단되면 다시 고르지 않고 이대로 마저 처리한다."""
+
+    remember: list[Memory]
+    forget: list[str]
+    asked: bool
+
+
 class Turn(NamedTuple):
     context: Context
     # 답변 모델에 전달할 기억 처리 결과. 알릴 것이 없으면 빈 문자열이다.
@@ -77,6 +86,8 @@ async def use_memory(
     store: BaseStore,
     *,
     note: str | None = None,
+    plan: MemoryPlan | None = None,
+    save_plan: Callable[[MemoryPlan], Awaitable[None]] | None = None,
     throttle_delays: Sequence[float] = (),
     clock: Callable[[], datetime] = lambda: datetime.now(SEOUL),
 ) -> Turn:
@@ -84,6 +95,7 @@ async def use_memory(
     잊어 달라고 한 기억이 지워졌는지 확인하지 못해도 예외가 난다.
 
     note는 이 실행에서 이미 받은 처리 결과다. 있으면 같은 말을 다시 저장하지 않는다.
+    save_plan은 기억을 바꾸기 전에 계획을 저장한다. 처리 도중 중단됐으면 저장한 계획을 plan으로 넘긴다.
     """
     memories = MemoryStore(store, task.scope)
     # 고르기와 저장이 같은 시각, 같은 목록을 쓴다.
@@ -95,21 +107,16 @@ async def use_memory(
     if note is not None or task.source != TaskSource.USER:
         return Turn(await selecting, safe_note(note) or "")
 
-    # 고르기가 실패해도 이미 들은 말은 끝까지 저장한다.
-    learning = asyncio.create_task(
-        _learn(task.goal, run_id, records, model, memories, now, throttle_delays)
+    # 고르기가 실패해도 이미 들은 말은 끝까지 저장한다. 취소되면 둘 다 멈춘 뒤에 돌아간다.
+    context, learned = await asyncio.gather(
+        selecting,
+        _learn(task.goal, run_id, records, model, memories, now, throttle_delays, plan, save_plan),
+        return_exceptions=True,
     )
-    try:
-        context = await selecting
-    except asyncio.CancelledError:
-        learning.cancel()
-        raise
-    finally:
-        await asyncio.wait([learning])
-        if not learning.cancelled():
-            # 고르기도 실패하면 아래에서 꺼내지 못한 예외의 본문이 로그에 남는다.
-            learning.exception()
-    note, forgotten = learning.result()
+    for result in (context, learned):
+        if isinstance(result, BaseException):
+            raise result
+    note, forgotten = learned
     # 방금 잊은 기억은 이번 답변부터 쓰지 않는다.
     context.memories = [m for m in context.memories if m not in forgotten]
     return Turn(context, note)
@@ -123,40 +130,47 @@ async def _learn(
     memories: MemoryStore,
     now: datetime,
     throttle_delays: Sequence[float],
+    plan: MemoryPlan | None,
+    save_plan: Callable[[MemoryPlan], Awaitable[None]] | None,
 ) -> tuple[str, list[Memory]]:
     try:
-        changes = await extract(
-            message,
-            list(records.values()),
-            model,
-            source=f"chat:{run_id}",
-            now=now,
-            throttle_delays=throttle_delays,
-        )
+        if plan is None:
+            changes = await extract(
+                message,
+                list(records.values()),
+                model,
+                source=f"chat:{run_id}",
+                now=now,
+                throttle_delays=throttle_delays,
+            )
+            order = list(records)
+            plan = MemoryPlan(
+                remember=changes.remember,
+                forget=[order[i] for i in changes.forget],
+                asked=changes.asked,
+            )
+            # 지운 뒤 다시 고르면 같은 번호가 다른 기억을 가리킨다. 저장하지 못하면 바꾸지 않는다.
+            if save_plan and (plan.remember or plan.forget):
+                await save_plan(plan)
     except Exception as exc:
         # 저장하지 못해도 답변은 한다. 오류 본문에는 사용자의 말이 들어갈 수 있다.
         logger.warning("기억할 말 고르기 실패 (%s)", type(exc).__name__)
         return FAILED_NOTE, []
-    order = list(records)
     # 지워졌는지 모르는 기억으로 답하지 않도록 여기서 난 예외는 답변까지 멈춘다.
-    keys = await memories.forget([order[i] for i in changes.forget])
-    forgotten = [records[key] for key in keys]
+    keys = await memories.forget(plan.forget)
+    # 중단되기 전에 이미 지운 기억은 records에 없다.
+    forgotten = [records[key] for key in keys if key in records]
     saved = 0
     try:
-        for memory in changes.remember:
+        for memory in plan.remember:
             await memories.remember(run_id, [memory])
             saved += 1
     except Exception as exc:
         logger.warning("기억 저장 실패 (%s)", type(exc).__name__)
-    if not changes.asked:
+    if not plan.asked:
         return "", forgotten
-    if not changes.remember and not changes.forget:
+    if not plan.remember and not plan.forget:
         return NOTHING_NOTE, forgotten
-    counts = (
-        len(forgotten),
-        len(changes.forget) - len(forgotten),
-        saved,
-        len(changes.remember) - saved,
-    )
+    counts = (len(keys), len(plan.forget) - len(keys), saved, len(plan.remember) - saved)
     done = "".join(line.format(n) for line, n in zip(RESULTS, counts, strict=True) if n)
     return RESULT_NOTE + done, forgotten

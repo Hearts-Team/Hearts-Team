@@ -127,6 +127,8 @@ class RunRecord(BaseModel):
     trace: dict[str, Any] | None
     # 이번 말의 기억 처리 결과. None이면 아직 처리하지 않았다.
     memory_note: str | None = None
+    # 기억을 바꾸기 직전에 저장한다. 처리 결과가 나오면 비운다.
+    memory_plan: conversation.MemoryPlan | None = None
     search: web_search.SearchPreview | None = None
 
 
@@ -185,6 +187,7 @@ class Run:
         self.summary: AgentEvent | None = None
         self.trace: RunTrace | None = None
         self.memory_note: str | None = None
+        self.memory_plan: conversation.MemoryPlan | None = None
         self.voice_character = voice_character
         self.lookups: list[Lookup] = []
         self.approval: Approval | None = None
@@ -214,6 +217,7 @@ class Run:
         run.search = record.search
         run.approval = record.approval
         run.memory_note = conversation.safe_note(record.memory_note)
+        run.memory_plan = record.memory_plan
         if record.trace is not None:
             run.trace = RunTrace(run.task, run._record, run_id=run.id, saved=record.trace)
         if record.waiting:
@@ -311,8 +315,13 @@ class Run:
             search=self.search,
             trace=self.trace.snapshot() if self.trace else None,
             memory_note=self.memory_note,
+            memory_plan=self.memory_plan,
         )
         await self.storage.store.aput(RUNS, str(self.id), record.model_dump(mode="json"))
+
+    async def _save_memory_plan(self, plan: conversation.MemoryPlan) -> None:
+        self.memory_plan = plan
+        await self._save()
 
     async def _finish(self, status: TaskStatus, message: str, *, code: str | None = None) -> None:
         # 모델 초기화 오류나 승인 대기 중 취소는 AgentRuntime 밖에서 끝난다.
@@ -434,6 +443,8 @@ class Run:
                         model,
                         self.storage.store,
                         note=self.memory_note,
+                        plan=self.memory_plan,
+                        save_plan=self._save_memory_plan,
                         throttle_delays=BEDROCK_THROTTLE_DELAYS,
                     )
                 except Exception as exc:
@@ -443,6 +454,7 @@ class Run:
                         TaskStatus.FAILED, model_failure(exc, error), code=failure_code(exc)
                     )
                     return
+                self.memory_plan = None
                 await self._save()
                 if self.memory_note:
                     rules.append(self.memory_note)

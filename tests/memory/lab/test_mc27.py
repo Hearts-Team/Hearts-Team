@@ -81,7 +81,15 @@ class Store(InMemoryStore):
     applied = False  # 실패한 삭제가 실제로는 반영됐는지
     unreadable = False
     fail_put = ""
+    fail_plan = False
+    hang_delete: int | None = None  # 이만큼 지운 직후 멈춘다.
+    hang_put = ""  # 이 글을 저장한 직후 멈춘다.
+    hung = False
     deletes = 0
+
+    async def hang(self):
+        self.hung = True
+        await asyncio.Future()
 
     async def adelete(self, namespace, key):
         if namespace[0] == "memories":
@@ -91,6 +99,8 @@ class Store(InMemoryStore):
                     await super().adelete(namespace, key)
                 raise RuntimeError(X.text)
         await super().adelete(namespace, key)
+        if namespace[0] == "memories" and self.deletes == self.hang_delete:
+            await self.hang()
 
     async def aget(self, namespace, key, **kwargs):
         if self.unreadable:
@@ -100,7 +110,11 @@ class Store(InMemoryStore):
     async def aput(self, namespace, key, value, *args, **kwargs):
         if namespace[0] == "memories" and self.fail_put and self.fail_put in value["text"]:
             raise RuntimeError(value["text"])
+        if self.fail_plan and value.get("memory_plan"):
+            raise RuntimeError(X.text)
         await super().aput(namespace, key, value, *args, **kwargs)
+        if namespace[0] == "memories" and self.hang_put and self.hang_put in value["text"]:
+            await self.hang()
 
 
 async def seed(store, owner, *memories):
@@ -386,6 +400,99 @@ def test_restart_after_deletion_does_not_delete_another(world):
         assert again.count("Extraction") == 0 and list((await found.load()).values()) == [Y]
         (answer,) = [text for step, text in again.full if step == ""]
         assert "1건을 삭제했습니다" in answer and Y.text in answer and clean(answer)
+
+    asyncio.run(scenario())
+
+
+async def stop(run, how):
+    """crash는 종료 절차 없이 죽는다. 그 뒤로는 아무것도 저장하지 않는다."""
+    if how == "suspend":
+        await run.suspend()
+    else:
+        run.suspending = True
+        run.worker.cancel()
+        await asyncio.gather(run.worker, return_exceptions=True)
+
+
+Z = Memory(text="표지-Z 조용한 곳이 좋아", source="chat:source-z", about_user=True)
+
+
+@pytest.mark.parametrize("how", ["crash", "suspend"])
+@pytest.mark.parametrize(
+    ("hang", "forget", "remember", "left", "counts"),
+    [
+        ({"hang_delete": 1}, [1], [], [Y, Z], "1건을 삭제했습니다."),
+        ({"hang_delete": 1}, [1, 2], [], [Z], "2건을 삭제했습니다."),
+        ({"hang_delete": 1}, [1], ["취향"], [Y, Z, "취향"], "1건을 삭제했습니다. 기억 1건을 저장"),
+        ({"hang_put": "첫"}, [1], ["첫", "취향"], [Y, Z, "첫", "취향"], "삭제했습니다. 기억 2건을"),
+    ],
+)
+def test_restart_halfway_finishes_only_the_first_choice(
+    world, how, hang, forget, remember, left, counts
+):
+    async def scenario():
+        store = world.storage.store
+        found = await seed(store, world.owner, X, Y, Z)
+        vars(store).update(hang)
+        world.use(model(forget=forget, remember=[said(r) for r in remember], asked=True))
+        run = world.start()
+        await poll(lambda: store.hung)
+        await stop(run, how)
+        assert json.loads(await world.record(run))["memory_note"] is None
+
+        store.hang_delete, store.hang_put = None, ""
+        # 다시 고르면 다른 기억을 지우고 다른 말을 저장한다.
+        again = world.use(model(forget=[1], remember=[said("번째")], asked=True))
+        assert (await finish(await world.reopen(run))).status == TaskStatus.COMPLETED
+        assert again.count("Extraction") == 0
+        texts = [m.text.split(" (")[0] for m in (await found.load()).values()]
+        assert texts == [m if isinstance(m, str) else m.text for m in left]
+        (answer,) = [text for step, text in again.full if step == ""]
+        assert counts in answer and clean(answer)
+
+    asyncio.run(scenario())
+
+
+def test_nothing_changes_unless_the_plan_is_saved(world, caplog):
+    async def scenario():
+        found = await seed(world.storage.store, world.owner, X, Y)
+        world.storage.store.fail_plan = True
+        script = world.use(model(forget=[1], remember=[said("취향")], asked=True))
+        assert (await finish(world.start())).status == TaskStatus.COMPLETED
+        assert list((await found.load()).values()) == [X, Y]
+        assert FAILED_NOTE in script.full[-1][1] and clean(caplog.text)
+
+    asyncio.run(scenario())
+
+
+def test_plan_is_dropped_once_the_result_is_saved(world):
+    async def scenario():
+        await seed(world.storage.store, world.owner, X, Y)
+        script = world.use(model(forget=[1], asked=True, gates={"": asyncio.Event()}))
+        run = world.start()
+        await poll(lambda: script.count("") == 1)
+        assert json.loads(await world.record(run))["memory_plan"] is None
+        await run.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_cancel_stops_the_changes_and_leaves_no_record(world):
+    """고르기가 끝난 뒤 저장을 기다리다 취소해도 뒤늦게 지우거나 기록을 되살리지 않는다."""
+
+    async def scenario():
+        found = await seed(world.storage.store, world.owner, X, Y)
+        gate = asyncio.Event()
+        script = world.use(model(forget=[1], asked=True, gates={"Extraction": gate}))
+        run = world.start()
+        await poll(lambda: len(script.seen) == 1)  # Selection의 응답이 나갔다.
+        await asyncio.sleep(0.02)
+        await run.cancel()
+        gate.set()
+        await asyncio.sleep(0.05)
+        assert run.result.status == TaskStatus.CANCELLED
+        assert await world.record(run) == ""
+        assert list((await found.load()).values()) == [X, Y]
 
     asyncio.run(scenario())
 
