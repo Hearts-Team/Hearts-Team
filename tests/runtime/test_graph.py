@@ -1,4 +1,5 @@
 import asyncio
+from typing import Annotated
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -8,6 +9,8 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.prebuilt import InjectedState
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from app.contracts import AgentEvent, Scope, Task, TaskStatus, ToolOutcome
 from app.contracts.interfaces import StepDriver, StepSpec, ToolSpec
@@ -652,6 +655,45 @@ def test_unexpected_graph_error_closes_trace_and_propagates(task):
         asyncio.run(runtime.run(task, on_event=events.append))
     assert [e.event_type for e in events] == ["task_started", "task_failed"]
     assert "private-graph" not in str(events)
+
+
+def test_strict_query_checks_public_input_before_state_injection(task):
+    class Query(BaseModel):
+        model_config = ConfigDict(strict=True, extra="forbid")
+        number: int
+        turn: Annotated[int, InjectedState("model_calls")]
+
+        @field_validator("number")
+        @classmethod
+        def positive(cls, value):
+            if value <= 0:
+                raise ValueError("양수만 허용")
+            return value
+
+    received = []
+
+    @tool(args_schema=Query)
+    def search(number: int, turn: Annotated[int, InjectedState("model_calls")]) -> str:
+        """현재 턴에 자료를 조회한다."""
+        received.append((number, turn))
+        return "확인"
+
+    def request(call_id, number):
+        return AIMessage(
+            content="", tool_calls=[{"name": "search", "id": call_id, "args": {"number": number}}]
+        )
+
+    model = model_with(
+        request("wrong", "3"), request("zero", 0), request("fixed", 3), AIMessage(content="완료")
+    )
+    runtime = AgentRuntime(model, tools=[ToolSpec(tool=search, needs_approval=False)])
+    events = []
+    assert asyncio.run(runtime.run(task, on_event=events.append)).status == TaskStatus.COMPLETED
+    assert received == [(3, 3)]
+    assert events[-1].tool_calls == 1
+    for attempt in model.ainvoke.await_args_list[1:3]:
+        feedback = attempt.args[0][-1]
+        assert "number" in feedback.text and "turn" not in feedback.text
 
 
 def test_wrong_tool_arguments_go_back_to_the_model_instead_of_failing(task):
