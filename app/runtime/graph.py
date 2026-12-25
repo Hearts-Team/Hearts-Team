@@ -421,6 +421,7 @@ class AgentRuntime:
                                 emit=answer_stream.feed,
                             )
                         )
+                        trace.raise_if_stopped()
                         answer = reply.text
                         if _stop_reason(reply) == "max_tokens":
                             logger.warning("음성 답변 길이 한도 도달 (max_tokens)")
@@ -498,6 +499,7 @@ class AgentRuntime:
         chunks = []
 
         def receive(chunk):
+            trace.raise_if_stopped()
             if not isinstance(chunk, AIMessageChunk) or chunk.tool_call_chunks:
                 raise ValueError("잘못된 답변 스트림")
             if _stop_reason(chunk) not in (None, "end_turn", "stop_sequence", "max_tokens"):

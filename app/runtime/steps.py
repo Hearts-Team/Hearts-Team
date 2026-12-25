@@ -19,7 +19,6 @@ from pydantic import ValidationError
 
 from app.contracts import AgentEventType, Task, ToolOutcome
 from app.contracts.interfaces import StepDriver, StepSpec, StepStop, ToolSpec
-from app.core.logging import RunLog
 from app.core.usage import active_usage, using
 
 from .state import AgentState, StepState
@@ -238,9 +237,7 @@ class ToolDispatcher:
 
         try:
             with trace.log.call("tool", session.index):
-                result = await self.tick(
-                    session.driver, step, spec.stepper, trace.log, execute=execute
-                )
+                result = await self.tick(session.driver, step, spec.stepper, trace, execute=execute)
         except Exception as exc:
             await trace.close_step(AgentEventType.TOOL_FAILED)
             return self.error(call, exc)
@@ -255,7 +252,7 @@ class ToolDispatcher:
 
     @staticmethod
     async def tick(
-        driver: StepDriver, step: StepState, policy: StepSpec, log: RunLog, *, execute: bool
+        driver: StepDriver, step: StepState, policy: StepSpec, trace: RunTrace, *, execute: bool
     ) -> StepState | tuple[str, ToolOutcome]:
         """계속할 때만 체크포인트를 갱신한다. 끝나면 상위 모델에 전달할 결과를 반환한다."""
         try:
@@ -264,17 +261,19 @@ class ToolDispatcher:
                 raise TimeoutError
             async with asyncio.timeout(remaining):
                 if execute:
-                    with log.phase("action", step=step["steps"]):
+                    with trace.log.phase("action", step=step["steps"]):
                         await driver.act_one()
-                    with log.phase("verify", step=step["steps"]):
+                    trace.raise_if_stopped()
+                    with trace.log.phase("verify", step=step["steps"]):
                         finished = driver.verify_one()
                     if not finished:
                         return {**step, "action": None, "verified": step["verified"] + 1}
                 else:
                     if step["steps"] >= policy.max_steps:
                         raise StepStop("step_limit")
-                    with log.phase("plan", step=step["steps"] + 1):
+                    with trace.log.phase("plan", step=step["steps"] + 1):
                         action = await driver.plan_one()
+                    trace.raise_if_stopped()
                     if action is not None:
                         # 행동을 보내기 전에 한도를 차감하고 종류만 저장한다.
                         return {
@@ -285,6 +284,7 @@ class ToolDispatcher:
                         }
                 result = await driver.finish(None)
         except (StepStop, TimeoutError) as exc:
+            trace.raise_if_stopped()
             reason = "timeout" if isinstance(exc, TimeoutError) else str(exc)
             result = await driver.finish(reason)
 

@@ -553,16 +553,24 @@ def test_stop_request_blocks_next_call_after_late_result(task, late):
     assert events[-1].event_type == "task_cancelled"
 
 
-def test_stop_during_step_planning_closes_driver_without_acting(task):
+@pytest.mark.parametrize("stage", ["plan", "done", "act", "timeout"])
+def test_stop_during_step_closes_driver_without_finishing(task, stage):
     events = []
     trace = RunTrace(task, events.append)
     driver = Mock(spec=StepDriver, model_calls=1)
 
     async def plan():
+        if stage == "act":
+            return "next"
         trace.stop_requested.set()
-        return "next"
+        if stage == "timeout":
+            raise TimeoutError
+        return None if stage == "done" else "next"
 
     driver.plan_one.side_effect = plan
+    driver.act_one.side_effect = trace.stop_requested.set
+    driver.verify_one.return_value = True
+    driver.finish.return_value = "done"
     policy = StepSpec(create=Mock(return_value=driver), max_steps=2, timeout=10)
     request = AIMessage(
         content="", tool_calls=[{"name": "read_pages", "args": {"limit": 2}, "id": "p"}]
@@ -572,9 +580,31 @@ def test_stop_during_step_planning_closes_driver_without_acting(task):
     )
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(runtime.run(task, trace=trace))
-    driver.act_one.assert_not_awaited()
+    assert driver.act_one.await_count == (1 if stage == "act" else 0)
+    driver.finish.assert_not_awaited()
     driver.close.assert_awaited_once()
     assert [e.event_type for e in events[-2:]] == ["tool_cancelled", "task_cancelled"]
+
+
+@pytest.mark.parametrize("late_chunk", [True, False])
+def test_stop_during_voice_stream_blocks_pending_speech(task, late_chunk):
+    events = []
+    trace = RunTrace(task, events.append)
+    model = model_with()
+    output = Mock(finish=AsyncMock())
+
+    async def stream(messages, *, max_tokens):
+        yield AIMessageChunk(content="first")
+        trace.stop_requested.set()
+        if late_chunk:
+            yield AIMessageChunk(content="late")
+
+    model.astream = Mock(side_effect=stream)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(AgentRuntime(model).run(task, trace=trace, answer_stream=output))
+    output.feed.assert_called_once_with("first")
+    output.finish.assert_not_awaited()
+    assert events[-1].event_type == "task_cancelled"
 
 
 @pytest.mark.parametrize("stage", ["model", "tool"])
