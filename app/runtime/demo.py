@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import re
 import sys
 from collections.abc import Callable
 from typing import Literal
@@ -15,7 +16,8 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 
 from app.contracts import Scope, Task, TaskSource, TaskStatus, ToolOutcome
-from app.contracts.interfaces import ToolSpec
+from app.contracts.interfaces import Arguments, ToolSpec
+from app.core.config import ModelRoutes
 
 from .graph import AgentRuntime
 
@@ -23,6 +25,28 @@ SCHEDULE = {
     "월요일": "오후 2시 면접",
     "화요일": "오전 10시 팀 회의",
 }
+
+
+def schedule_day(goal: str) -> str | None:
+    """전체 문장이 한 요일의 가상 일정 조회와 일치할 때만 요일을 반환한다."""
+    goal = re.sub(r"\s+", "", goal).rstrip("?.!")
+    match = re.fullmatch(
+        r"(월요일|화요일)(?:에)?(?:가상)?(?:무슨)?일정(?:이|을|은)?"
+        r"(?:알려줘|보여줘|조회해줘|있어|뭐야|어떻게돼)?",
+        goal,
+    )
+    if match:
+        return match[1]
+    if re.fullmatch(r"화요일(?:에)?팀회의(?:가|는)?몇시(?:야|예요)?", goal):
+        return "화요일"
+    return None
+
+
+def schedule_answer(task: Task, args: Arguments, text: str) -> str | None:
+    day = schedule_day(task.goal)
+    if day is None or args != {"day": day} or text != SCHEDULE[day]:
+        return None
+    return f"{day} {text}"
 
 
 async def main(question: str, *, bedrock: bool = False, openai: bool = False) -> int:
@@ -35,6 +59,7 @@ async def main(question: str, *, bedrock: bool = False, openai: bool = False) ->
     print("사용자 요청 ", task.goal)
 
     model: BaseChatModel
+    routes = None
     if openai:
         from app.core.config import OpenAIConfigError, openai_model_id
         from app.core.llm import create_openai_model
@@ -44,7 +69,8 @@ async def main(question: str, *, bedrock: bool = False, openai: bool = False) ->
         except OpenAIConfigError as exc:
             print(f"OpenAI 설정 오류. {exc}", file=sys.stderr)
             return 1
-        print(f"① OpenAI     {openai_model_id()}")
+        routes = ModelRoutes.load("openai")
+        print("① OpenAI    ", "Luna · Terra 자동 선택" if routes.automatic else openai_model_id())
     elif bedrock:
         from botocore.exceptions import BotoCoreError, ClientError
 
@@ -63,7 +89,17 @@ async def main(question: str, *, bedrock: bool = False, openai: bool = False) ->
     else:
         model = DemoModel()
 
-    runtime = AgentRuntime(model, tools=[ToolSpec(tool=get_schedule, needs_approval=False)])
+    runtime = AgentRuntime(
+        model,
+        routes=routes,
+        tools=[
+            ToolSpec(
+                tool=get_schedule,
+                needs_approval=False,
+                direct_answer=schedule_answer if routes and routes.automatic else None,
+            )
+        ],
+    )
     # LangChain이 원본 응답에서 usage를 꺼내므로 변환된 메시지의 사용량을 집계한다.
     with get_usage_metadata_callback() as usage:
         result = await runtime.run(task)

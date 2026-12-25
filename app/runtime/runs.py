@@ -51,9 +51,10 @@ from app.memory import conversation
 from app.memory.store import MemoryStore
 
 from .checkpoint import Storage, memory_storage
-from .demo import DemoModel, schedule_tool
+from .demo import DemoModel, schedule_answer, schedule_day, schedule_tool
 from .graph import AgentRuntime, model_failure
 from .previews import RunPreviews
+from .routing import calculate
 from .trace import RunTrace
 
 logger = logging.getLogger(__name__)
@@ -459,6 +460,19 @@ class Run:
         except Exception as exc:
             logger.warning("끝난 실행의 기록을 지우지 못함 (%s)", type(exc).__name__)
 
+    def _can_answer_directly(self) -> bool:
+        return (
+            self.routes.automatic
+            and not self.restored
+            and self.voice_character is None
+            and not conversation.enabled()
+            and not self.memory_note
+            and not self.task.constraints
+            and self.approval is None
+            and self.clarification is None
+            and self.answer is None
+        )
+
     def _tools(self) -> tuple[list[ToolSpec], list[str]]:
         """이 실행에 등록할 도구와 모델에 전달할 사용 규칙."""
         tools = [
@@ -466,6 +480,7 @@ class Run:
                 tool=schedule_tool(self._lookup),
                 needs_approval=False,
                 display_name="가상 일정 조회",
+                direct_answer=schedule_answer if self._can_answer_directly() else None,
             )
         ]
         rules = []
@@ -538,10 +553,21 @@ class Run:
             except Exception as exc:
                 await self._memory_failed(exc)
                 return
+            # 외부 도구나 맥락이 전혀 필요 없는 새 계산식만 로컬에서 완료한다.
+            if self._can_answer_directly():
+                value = calculate(self.task.goal)
+                if value is not None:
+                    await self._finish(TaskStatus.COMPLETED, value)
+                    return
             # SDK 인증 확인 중에도 다른 요청과 취소를 처리할 수 있게 한다.
             model = await asyncio.to_thread(build_model, self.bedrock_preset or self.mode)
             tools, rules = self._tools()
-            if self.mode != "mock" and self.task.scope.account_id is None:
+            # 단일 가상 일정에는 공공데이터 후보 검색용 임베딩도 필요하지 않다.
+            if (
+                self.mode != "mock"
+                and self.task.scope.account_id is None
+                and not (self._can_answer_directly() and schedule_day(self.task.goal))
+            ):
                 public = await public_tools.select(self.task.goal)
                 if public:
                     tools.extend(public)
@@ -574,6 +600,7 @@ class Run:
             agent = AgentRuntime(
                 model,
                 tools=tools,
+                routes=self.routes,
                 answer_rules=self._search_answer_rules,
                 checkpointer=self.storage.saver,
                 allow_clarification=True,

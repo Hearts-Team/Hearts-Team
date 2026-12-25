@@ -3,6 +3,8 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from copy import deepcopy
+from functools import partial
 from time import time
 from uuid import uuid4
 
@@ -34,6 +36,8 @@ def argument_error(exc: ValidationError) -> str:
 async def _call_tool(
     request: ToolCallRequest,
     execute: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
+    *,
+    specs: dict[str, ToolSpec],
 ) -> ToolMessage | Command:
     """인자가 틀린 조회는 실행하지 않고 모델이 고쳐 다시 요청하게 한다. 도구 안의 실패와 구분한다."""
     if request.tool is None:
@@ -50,7 +54,37 @@ async def _call_tool(
     result = await trace.invoke_tool(request.tool.name, execute(request))
     if isinstance(result, ToolMessage) and isinstance(result.artifact, ToolOutcome):
         # 분류는 이벤트에 기록했다. 체크포인트에 사용자 정의 열거형을 저장하지 않는다.
-        return result.model_copy(update={"artifact": None})
+        clean = result.model_copy(update={"artifact": None})
+        formatter = specs[request.tool.name].direct_answer
+        state = request.state
+        if (
+            formatter
+            and trace.usage is not None
+            and trace.usage.routes is not None
+            and trace.usage.routes.automatic
+            and result.tool_call_id == request.tool_call["id"]
+            and result.name == request.tool.name
+            and result.status == "success"
+            and result.artifact == ToolOutcome.SUCCEEDED
+            and isinstance(state, dict)
+            and state.get("model_calls") == state.get("tool_calls") == 1
+            and not state.get("requested")
+            and not state.get("question_count")
+            and not trace.task.constraints
+        ):
+            try:
+                text = formatter(
+                    trace.task.model_copy(deep=True),
+                    deepcopy(request.tool_call["args"]),
+                    result.text,
+                )
+            except Exception as exc:
+                # 결과 표현에 실패해도 조회를 재실행하지 않는다.
+                logger.warning("정형 답변 생성 실패 (%s)", type(exc).__name__)
+            else:
+                if isinstance(text, str) and text.strip():
+                    return Command(update={"messages": [clean], "direct_answer": text})
+        return clean
     return result
 
 
@@ -71,7 +105,7 @@ class ToolDispatcher:
         self.plain = ToolNode(
             [s.tool for s in specs.values() if not s.needs_approval and s.stepper is None],
             handle_tool_errors="도구 실행 실패",
-            awrap_tool_call=_call_tool,
+            awrap_tool_call=partial(_call_tool, specs=specs),
         )
         longest = max((s.stepper.max_steps for s in specs.values() if s.stepper), default=0)
         # 등록, 행동당 계획·실행, 종료 판단, 복원 시 재관찰 분기.
@@ -91,11 +125,14 @@ class ToolDispatcher:
                     "execute": "step_execute",
                     "more": "tools",
                     "done": destination,
+                    "answer": END,
                 },
             )
 
     @staticmethod
     def route(state: AgentState) -> str:
+        if state.get("direct_answer"):
+            return "answer"
         if step := state.get("step"):
             return "plan" if step["action"] is None else "execute"
         return "more" if pending_calls(state) else "done"
