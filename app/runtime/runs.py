@@ -503,13 +503,6 @@ class Run:
         return reason + "다시 요청해 주세요."
 
     async def _execute(self) -> None:
-        output = (
-            VoiceOutput(
-                self._output, synthesize=self.mode != "mock", character=self.voice_character
-            )
-            if self.voice_character is not None
-            else None
-        )
         try:
             # 재시작해도 같은 승인 결정이나 답변으로 이어지도록 저장 후 접수를 알린다.
             await self._save()
@@ -564,14 +557,29 @@ class Run:
                 throttle_delays=BEDROCK_THROTTLE_DELAYS if self.mode != "mock" else (),
             )
             self.trace = self.trace or RunTrace(self.task, self._record, run_id=self.id)
-            result = await agent.run(
-                self.task.model_copy(update={"constraints": [*self.task.constraints, *rules]}),
-                trace=self.trace,
-                context=context,
-                answer_stream=output if self.mode != "mock" else None,
-                decision=self.approval,
-                clarification_answer=self.answer,
+            output = (
+                VoiceOutput(
+                    self._output, synthesize=self.mode != "mock", character=self.voice_character
+                )
+                if self.voice_character is not None
+                else None
             )
+            try:
+                result = await agent.run(
+                    self.task.model_copy(update={"constraints": [*self.task.constraints, *rules]}),
+                    trace=self.trace,
+                    context=context,
+                    answer_stream=output if self.mode != "mock" else None,
+                    decision=self.approval,
+                    clarification_answer=self.answer,
+                )
+                if output and self.mode == "mock" and result.status == TaskStatus.COMPLETED:
+                    output.feed(result.message)
+                    await output.finish()
+            finally:
+                # 결과를 공개하고 DB를 정리하는 동안 늦은 음성이 SSE에 추가되지 않게 한다.
+                if output:
+                    await output.cancel()
             self.answer = None
             if result.status == TaskStatus.WAITING_CLARIFICATION:
                 self.clarification = await agent.pending_clarification(self.id)
@@ -588,9 +596,6 @@ class Run:
                 self._wait_for_input()
                 await self._save()
                 return
-            if output and self.mode == "mock" and result.status == TaskStatus.COMPLETED:
-                output.feed(result.message)
-                await output.finish()
             await self._complete(result)
         except asyncio.CancelledError:
             if not self.suspending:
@@ -608,8 +613,6 @@ class Run:
 
         finally:
             self.jpeg = None
-            if output:
-                await output.cancel()
 
     def _wait_for_input(self) -> None:
         self.waiting = True
@@ -691,6 +694,9 @@ class Run:
         return True
 
     async def cancel(self) -> None:
+        if self.result is not None:
+            # SSE에 공개한 결과를 바꾸거나 진행 중인 기록 정리를 중단하지 않는다.
+            return
         # 이전 worker가 중단되는 사이에 새 결정이 실행을 재개하지 못하게 한다.
         if question := self.pending_question:
             self.clarification = question.model_copy(update={"status": "cancelled"})
