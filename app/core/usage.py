@@ -1,7 +1,6 @@
 """한 실행에 속한 모델 전송 시도와 응답 사용량만 집계한다."""
 
 import asyncio
-import logging
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
@@ -13,8 +12,7 @@ from app.contracts.agent_event import BedrockTiming, BedrockUsage, ModelUsage, R
 from .bedrock_limiter import BedrockQueueTimeout, RequestTiming, is_throttled, shared_limiter
 from .budget import NANO, BudgetExceeded, Limits, estimate, reserve
 from .config import LUNA_MODEL_ID, MAIL_ROLES, OPENAI_MODEL_ID, ModelRole, ModelRoutes
-
-logger = logging.getLogger(__name__)
+from .logging import RunLog, Stage
 
 # 표준 추론의 토큰당 나노달러 (입력, 출력). 출처와 기준일은 docs/interfaces.md.
 _PRICES = {
@@ -82,9 +80,11 @@ class UsageTracker:
         task_id: UUID | None = None,
         routes: ModelRoutes | None = None,
         background: bool = False,
+        log: RunLog | None = None,
     ):
-        self.run_id = run_id or uuid4()
-        self.task_id = task_id or self.run_id
+        self.run_id = log.run_id if log else run_id or uuid4()
+        self.task_id = log.task_id if log else task_id or self.run_id
+        self.log = log or RunLog(self.run_id, self.task_id)
         self.routes = routes
         # SDK 객체는 요청 안에서만 재사용하고 체크포인트에는 저장하지 않는다.
         self.clients = {}
@@ -235,6 +235,14 @@ def using(context: UsageTracker | None):
         active_usage.reset(token)
 
 
+@contextmanager
+def log_phase(stage: Stage, *, background: bool = False):
+    """현재 실행을 이어받고, 독립 작업이면 이 블록에만 쓸 집계와 로그를 만든다."""
+    tracker = active_usage.get() or UsageTracker(background=background)
+    with using(tracker), tracker.log.phase(stage) as call_id, tracker.log.parent(call_id):
+        yield tracker
+
+
 @asynccontextmanager
 async def transmission(model, messages, options):
     """실제 SDK 전송에만 한 번 적용한다. 스트림 종료·예외·취소에서도 정산한다."""
@@ -243,8 +251,10 @@ async def transmission(model, messages, options):
     step = _step.get() or _Step(ModelRole.AGENT)
     region, model_id = model.region_name, model.model_id
     reservation = response = None
+    attempt_number = 0
     timing = RequestTiming()
     status = "interrupted"
+    error_code = None
     started = monotonic()
     try:
         async with shared_limiter().request(model_id, timing=timing) as wait:
@@ -266,13 +276,20 @@ async def transmission(model, messages, options):
                     estimate(messages, options, maximum, rates),
                 )
             with track_request(region, model_id, step=step, tracker=tracker) as response:
+                # 하위 요청이 겹쳐도 시작 시점의 전송 순번으로 정산한다.
+                attempt_number = step.attempts
                 yield wait, response
             status = "completed"
     except BudgetExceeded as exc:
-        status = f"deferred_{exc}"
+        status = "deferred"
+        error_code = str(exc)
         raise
     except BedrockQueueTimeout:
         status = "queue_timeout"
+        error_code = "QUEUE_TIMEOUT"
+        raise
+    except asyncio.CancelledError:
+        status = "cancelled"
         raise
     except Exception as exc:
         status = "throttled" if is_throttled(exc) else "failed"
@@ -288,27 +305,30 @@ async def transmission(model, messages, options):
         if response is not None:
             attempt.record(response.usage)
         cost = attempt.cost()
-        logger.log(
-            logging.WARNING if status.startswith("deferred_") else logging.INFO,
-            "llm task=%s run=%s call=%s attempt=%d role=%s model=%s status=%s "
-            "input_tokens=%s output_tokens=%s cost_usd=%s wait_ms=%.2f sdk_ms=%.2f elapsed_ms=%.2f",
-            tracker.task_id,
-            tracker.run_id,
-            step.call_id,
-            step.attempts if response is not None else 0,
-            step.role,
-            model_id,
+        tracker.log.event(
+            "llm",
             status,
-            None if attempt.missing else attempt.inputs,
-            None if attempt.missing else attempt.outputs,
-            cost / NANO if cost is not None else None,
-            1000 * (timing.shared_wait + timing.queue_wait + timing.retry_wait),
-            1000 * timing.sdk_response,
-            1000 * (monotonic() - started),
+            call_id=step.call_id,
+            attempt=attempt_number,
+            role=step.role,
+            model_id=model_id,
+            error_code=error_code,
+            input_tokens=None if attempt.missing else attempt.inputs,
+            output_tokens=None if attempt.missing else attempt.outputs,
+            cost_nano_usd=cost,
+            wait_ms=round(1000 * (timing.shared_wait + timing.queue_wait + timing.retry_wait), 3),
+            sdk_ms=round(1000 * timing.sdk_response, 3),
+            duration_ms=round(1000 * (monotonic() - started), 3),
         )
         if reservation and cost is not None:
             try:
                 await asyncio.to_thread(reservation.settle, cost)
-            except BudgetExceeded:
+            except BudgetExceeded as exc:
                 # 이미 받은 답변을 실패로 바꾸면 호출이 중복될 수 있다. 예약은 그대로 둔다.
-                logger.error("LLM 비용 정산 보류 call=%s", step.call_id)
+                tracker.log.event(
+                    "settlement",
+                    "deferred",
+                    call_id=step.call_id,
+                    attempt=attempt_number,
+                    error_code=str(exc),
+                )

@@ -25,6 +25,7 @@ from app.contracts import (
     ToolResult,
 )
 from app.contracts.interfaces import Arguments, ToolSpec
+from app.core.usage import log_phase
 from app.integration.connectors.kat import (
     MAX_SECONDS,
     OUTCOMES,
@@ -251,17 +252,18 @@ class PhoneService:
     async def _dial(self, call: Call) -> None:
         action = call.approval.action
         try:
-            call.group, channel, agent = await self.client.setup()
-            call.agent = agent
-            # 재시작 후 발신을 요청했을 가능성이 있는지 구분할 수 있게 먼저 저장한다.
-            await self._save(call)
-            call.receipt = await self.client.make_phone_call(
-                call.group,
-                channel,
-                agent,
-                action.operation_id,
-                CallSpec.model_validate(action.arguments),
-            )
+            with log_phase("phone_dial"):
+                call.group, channel, agent = await self.client.setup()
+                call.agent = agent
+                # 재시작 후 발신을 요청했을 가능성이 있는지 구분할 수 있게 먼저 저장한다.
+                await self._save(call)
+                call.receipt = await self.client.make_phone_call(
+                    call.group,
+                    channel,
+                    agent,
+                    action.operation_id,
+                    CallSpec.model_validate(action.arguments),
+                )
         except (KatError, KeyError, ValueError, TypeError) as exc:
             call.error = str(exc) if isinstance(exc, KatError) else "KAT 설정 응답 오류"
             if call.agent:

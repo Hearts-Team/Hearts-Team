@@ -18,6 +18,7 @@ import sqlalchemy as sa
 from langchain_core.language_models import BaseChatModel
 
 from app.contracts import Scope
+from app.core.usage import log_phase
 from app.integration.collect import Source, collect
 
 from .detection import Sleep
@@ -74,18 +75,20 @@ class Scheduler:
 
     async def tick(self) -> None:
         """모든 서비스를 한 번 확인하고, 저장된 소식을 판단한다."""
-        connections = list(self._connections())
-        await asyncio.gather(*map(self._collect, connections))
-        # 하나도 가져오지 못했어도 전에 남은 소식을 판단하고 기한이 다가온 일을 찾는다.
-        until = partial(self._collected_until, connections)
-        await detect(self._inbox, self._watcher, self._model, until, sleep=self._sleep)
-        self._inbox.purge()
+        with log_phase("scheduler", background=True):
+            connections = list(self._connections())
+            await asyncio.gather(*map(self._collect, connections))
+            # 하나도 가져오지 못했어도 전에 남은 소식을 판단하고 기한이 다가온 일을 찾는다.
+            until = partial(self._collected_until, connections)
+            await detect(self._inbox, self._watcher, self._model, until, sleep=self._sleep)
+            self._inbox.purge()
 
     async def _collect(self, connection: Connection) -> None:
         """한 서비스가 실패해도 다른 서비스는 계속한다. 읽던 위치가 그대로라 다음에 이어서 읽는다."""
         name = connection.source.name
         try:
-            count = await self._read(connection)
+            with log_phase("collect"):
+                count = await self._read(connection)
         except Exception as error:
             logger.warning("%s 확인 실패, 다음에 다시 함: %s", name, type(error).__name__)
             return
@@ -143,6 +146,7 @@ def main() -> None:
 
     logging.basicConfig(format="%(asctime)s %(message)s")
     logging.getLogger("app").setLevel(logging.INFO)
+    logging.getLogger("uvicorn.error.hearts.events").setLevel(logging.INFO)
     try:
         source = GmailChanges(GmailApi(GoogleToken.load()))
         ModelRoutes.load()

@@ -123,6 +123,7 @@ async def start_run(body: StartRun, request: Request) -> RunView:
         voice_character=body.voice_character,
         phone=getattr(request.app.state, "phone", None),
         storage=request.state.storage,
+        log_key_id=getattr(request.state, "log_key_id", None),
     )
     runs[run.id] = run
     return run.view()

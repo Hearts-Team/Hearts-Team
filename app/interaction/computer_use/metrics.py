@@ -6,6 +6,8 @@ from collections import Counter
 from contextlib import contextmanager
 from time import monotonic
 
+from app.core.usage import active_usage
+
 from .verification import REASONS
 
 logger = logging.getLogger("uvicorn.error.hearts.browser")
@@ -53,4 +55,8 @@ class BrowserTimings:
             "ms": dict(self.ms),
             "reason": reason if reason in REASONS or reason in {None, "cancelled"} else "unknown",
         }
+        tracker = active_usage.get()
+        if tracker and tracker.task_id == task_id and (parent := tracker.log.parent_call_id):
+            summary["run_id"] = str(tracker.run_id)
+            summary["parent_call_id"] = str(parent)
         logger.info("%s", json.dumps(summary, separators=(",", ":")))

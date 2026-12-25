@@ -1,5 +1,6 @@
 """공용 서버의 프록시·웹·API 인증 경계와 키 수명 주기를 확인한다."""
 
+import json
 import secrets
 import time
 from datetime import UTC, datetime, timedelta
@@ -420,3 +421,40 @@ def test_phone_schema_stable_and_approval_is_private(monkeypatch, proxy, engine)
         decision = path + "/decision"
         assert api.post(decision, json={"approve": True}, headers=other).status_code == 404
         assert api.post(decision, json={"approve": False}, headers=owner).json()["finished"]
+
+
+def test_log_key_comes_only_from_verified_credentials(client, monkeypatch, caplog):
+    caplog.set_level("INFO", logger="uvicorn.error.hearts.events")
+    first, second = issue(client), issue(client)
+    api = {"X-API-Key": first["api_key"], "X-Key-Id": second["id"]}
+    body = {"message": "synthetic-private-input", "mode": "mock"}
+
+    def run(path, headers):
+        response = client.post(path, headers=headers, json=body)
+        assert response.status_code == 202
+        run_id = response.json()["run_id"]
+        stream = client.get(f"{path}/{run_id}/events", headers=headers).text
+        assert "task_completed" in stream and "key_id" not in stream
+        records = [
+            json.loads(r.getMessage())
+            for r in caplog.records
+            if r.name == "uvicorn.error.hearts.events" and run_id in r.getMessage()
+        ]
+        assert records and len({r.get("key_id") for r in records}) == 1
+        return records[0].get("key_id")
+
+    monkeypatch.delenv("HEARTS_LOG_KEY_ID", raising=False)
+    assert run("/api/runs", api) is None
+    monkeypatch.setenv("HEARTS_LOG_KEY_ID", "1")
+    pseudonym = run("/api/runs", api)
+    assert pseudonym and pseudonym != run("/api/runs", {"X-API-Key": second["api_key"]})
+    assert run("/runs", web()) is None
+    origin = {"Origin": f"https://{HOST}"}
+    assert client.post("/login", headers=api | origin).status_code == 204
+    assert run("/runs", origin) == pseudonym
+    logs = "".join(
+        r.getMessage() for r in caplog.records if r.name == "uvicorn.error.hearts.events"
+    )
+    for key in (first, second):
+        for private in (key["id"], key["api_key"], digest(key["api_key"]), "dev1", body["message"]):
+            assert private not in logs

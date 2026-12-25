@@ -144,6 +144,7 @@ class RunRecord(BaseModel):
     events: list[str]
     lookups: list[Lookup]
     trace: dict[str, Any] | None
+    log_key_id: UUID | None = None
     # 이번 말의 기억 처리 결과. None이면 아직 처리하지 않았다.
     memory_note: str | None = None
     # 기억을 바꾸기 직전에 저장한다. 처리 결과가 나오면 비운다.
@@ -177,9 +178,11 @@ class Run:
         voice_character: VoiceCharacter = "woman",
         phone: PhoneService | None = None,
         storage: Storage | None = None,
+        log_key_id: UUID | None = None,
     ):
         task = Task(task_id=uuid4(), scope=scope, source="user", goal=message)
         self._setup(uuid4(), task, mode, voice_character if voice else None, phone, storage)
+        self.log_key_id = log_key_id
         self.bedrock_preset = bedrock_preset() if mode == "bedrock" else None
         self.routes = ModelRoutes.load(self.bedrock_preset or self.mode)
         self._launch()
@@ -228,6 +231,7 @@ class Run:
     def restore(cls, record: RunRecord, phone: PhoneService | None, storage: Storage) -> "Run":
         run = cls.__new__(cls)
         run._setup(record.run_id, record.task, record.mode, record.voice_character, phone, storage)
+        run.log_key_id = record.log_key_id
         run.bedrock_preset = record.bedrock_preset
         run.routes = record.routes or ModelRoutes.load(
             record.bedrock_preset or record.mode, legacy=True
@@ -243,12 +247,18 @@ class Run:
         run.memory_note = conversation.safe_note(record.memory_note)
         run.memory_plan = record.memory_plan
         if record.trace is not None:
-            run.trace = RunTrace(run.task, run._record, run_id=run.id, saved=record.trace)
+            run.trace = run._trace(record.trace)
+            run.trace.log.event("task", "restored")
         if record.waiting:
             run._wait_for_input()
         else:
             run._launch()
         return run
+
+    def _trace(self, saved=None) -> RunTrace:
+        return RunTrace(
+            self.task, self._record, run_id=self.id, saved=saved, key_id=self.log_key_id
+        )
 
     def _launch(self) -> None:
         previous = self.worker
@@ -262,8 +272,8 @@ class Run:
                 if self.result is not None:  # 이전 작업이 저장 중 실패하거나 취소됨
                     return
             await slot.wait()
-            self.trace = self.trace or RunTrace(self.task, self._record, run_id=self.id)
-            tracker = self.trace.usage or UsageTracker(run_id=self.id, task_id=self.task.task_id)
+            self.trace = self.trace or self._trace()
+            tracker = self.trace.usage or UsageTracker(log=self.trace.log)
             tracker.routes = self.routes
             with using(tracker):
                 await self._execute()
@@ -384,10 +394,16 @@ class Run:
             lookups=self.lookups,
             search=self.search,
             trace=self.trace.snapshot() if self.trace else None,
+            log_key_id=self.log_key_id,
             memory_note=self.memory_note,
             memory_plan=self.memory_plan,
         )
-        await self.storage.store.aput(RUNS, str(self.id), record.model_dump(mode="json"))
+        try:
+            await self.storage.store.aput(RUNS, str(self.id), record.model_dump(mode="json"))
+        except Exception:
+            if self.trace:
+                self.trace.log.event("checkpoint", "failed", error_code="SAVE_FAILED")
+            raise
 
     async def _save_memory(self, plan: conversation.MemoryPlan | None, note: str | None) -> None:
         self.memory_plan, self.memory_note = plan, note
@@ -406,14 +422,14 @@ class Run:
         await self._save_memory(None, note)
 
     async def _memory_failed(self, exc: Exception) -> None:
-        logger.warning("기억 조회 실패 (%s)", type(exc).__name__)
+        self.trace.log.event("memory", "failed", error_code=failure_code(exc))
         error = "기억을 확인하지 못해 답변을 멈췄어요. 다시 시도해 주세요."
         await self._finish(TaskStatus.FAILED, model_failure(exc, error), code=failure_code(exc))
 
     async def _finish(self, status: TaskStatus, message: str, *, code: str | None = None) -> None:
         # 모델 초기화 오류나 승인 대기 중 취소는 AgentRuntime 밖에서 끝난다.
         if self.summary is None or self.summary.event_type not in ENDED:
-            trace = self.trace or RunTrace(self.task, self._record, run_id=self.id)
+            trace = self.trace or self._trace()
             trace.model_failure_code = code
             trace.finish(
                 cancelled=status == TaskStatus.CANCELLED,
@@ -667,6 +683,8 @@ class Run:
             return
         self.waiting = False
         self.clarification = question.model_copy(update={"status": "expired"})
+        if self.trace:
+            self.trace.log.event("clarification", "expired", call_id=question.question_id)
         previous = self.worker
 
         async def expire():
@@ -759,6 +777,8 @@ class Run:
         await self._stop()
         if self.result is not None:
             return
+        if self.trace:
+            self.trace.log.event("task", "suspended")
         try:
             await self._save()
         except Exception as exc:

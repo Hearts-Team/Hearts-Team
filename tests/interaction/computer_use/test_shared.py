@@ -111,8 +111,9 @@ def test_no_worker_for_mock_or_when_disabled(web_client, monkeypatch):
 
 
 @pytest.mark.parametrize("resume", [False, True])
-def test_unconfirmed_click_is_never_replayed(monkeypatch, resume):
+def test_unconfirmed_click_is_never_replayed(monkeypatch, resume, caplog):
     """Stop while waiting for a click. Only a fresh observation may cross a restart."""
+    caplog.set_level("INFO", logger="uvicorn.error.hearts.events")
     monkeypatch.setenv("HEARTS_BROWSER", "1")
     model = Script(tool("browser_use", target="https://example.com"), AIMessage(content="완료"))
     planner = Script(tool("NextStep", action="follow", index=0))
@@ -209,6 +210,17 @@ def test_unconfirmed_click_is_never_replayed(monkeypatch, resume):
 
     monkeypatch.setattr(asyncio, "open_unix_connection", connect)
     asyncio.run(scenario())
+    lines = [r.getMessage() for r in caplog.records if r.name == "uvicorn.error.hearts.events"]
+    events = [json.loads(line) for line in lines]
+    tool_id = next(e["call_id"] for e in events if e["stage"] == "tool")
+    actions = [e for e in events if e["stage"] == "action" and e["step"] == 2]
+    assert [e["status"] for e in actions] == ["started", "cancelled"]
+    assert all(e["parent_call_id"] == tool_id for e in actions)
+    opened = [e["call_id"] for e in events if e["status"] == "reopened"]
+    assert opened == ([tool_id] if resume else [])
+    assert events[-1]["status"] == ("completed" if resume else "cancelled")
+    for private in ("https://example.com", "private-frame", "old observation", "new observation"):
+        assert private not in "".join(lines)
 
 
 @pytest.mark.parametrize(

@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 
 from app.contracts import Scope
 from app.core.config import ModelRole
-from app.core.usage import UsageTracker
+from app.core.usage import UsageTracker, log_phase
 
 from .detection import (
     RETRYABLE,
@@ -372,8 +372,12 @@ async def detect(
 ) -> UsageTracker:
     """받아 둔 소식을 판단하고, 묶고, 비교하고, 시각을 확인한다. 정해진 간격으로 부른다."""
     with track_usage() as usage:
-        await inbox.judge(model, mutes_of, sleep)
-        await inbox.group(model, sleep)
-        await watcher.compare(model, sleep)
-        watcher.check_time(collected_until)
+        with log_phase("mail_classify"):
+            await inbox.judge(model, mutes_of, sleep)
+        with log_phase("mail_group"):
+            await inbox.group(model, sleep)
+        with log_phase("mail_compare"):
+            await watcher.compare(model, sleep)
+        with log_phase("check_time"):
+            watcher.check_time(collected_until)
     return usage

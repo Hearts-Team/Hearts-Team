@@ -128,7 +128,7 @@ def test_fixed_https_json_only(status, body, monkeypatch):
     conn.close.assert_called_once()
 
 
-def test_two_approved_tools_run_in_parallel_through_agent(monkeypatch, configured):
+def test_two_approved_tools_run_in_parallel_through_agent(monkeypatch, configured, run_logs):
     names = ["kr_icn_parking", "kr_icn_arrival_crowds"]
     monkeypatch.setenv("PUBLIC_DATA_API_IDS", ",".join(catalog()[n]["source"]["id"] for n in names))
     barrier = Barrier(2, timeout=3)
@@ -152,6 +152,13 @@ def test_two_approved_tools_run_in_parallel_through_agent(monkeypatch, configure
         assert agent.view().message == "조회 완료"
 
     asyncio.run(run())
+    logs = run_logs()
+    assert [r["status"] for r in logs if r["stage"] == "public_select"] == ["started", "completed"]
+    calls = [r for r in logs if r["stage"] == "tool"]
+    assert len({r["call_id"] for r in calls}) == 2
+    assert {r["tool_name"] for r in calls} == {"public_data"}
+    assert len({r["run_id"] for r in logs}) == 1
+    assert all(word not in str(logs) for word in [*names, "fixture-only", "가상 공항", "인천공항"])
     assert set(names) <= set(model.calls[0][0])
     messages = [m for m in model.calls[-1] if isinstance(m, ToolMessage)]
     assert {m.name for m in messages} == set(names)
