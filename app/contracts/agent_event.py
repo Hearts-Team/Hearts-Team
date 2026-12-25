@@ -3,7 +3,7 @@
 from enum import StrEnum
 from uuid import UUID
 
-from pydantic import AwareDatetime, NonNegativeFloat, NonNegativeInt, PositiveInt
+from pydantic import AwareDatetime, Field, NonNegativeFloat, NonNegativeInt, PositiveInt
 
 from ._base import Contract, NonBlank
 from .result import ToolOutcome
@@ -51,6 +51,8 @@ class BedrockUsage(Contract, frozen=True):
     estimated_cost_usd: NonNegativeFloat | None
     models: tuple[ModelUsage, ...]
     roles: tuple[RoleUsage, ...] | None = None
+    # OpenAI 캐시 할인이 미확인일 때만 제공하는 표시용 표준 단가 환산액.
+    standard_cost_usd: NonNegativeFloat | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class BedrockTiming(Contract, frozen=True):

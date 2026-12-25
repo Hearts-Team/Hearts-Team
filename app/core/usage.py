@@ -42,9 +42,12 @@ class _Model:
         self.cached |= any((usage.get("input_token_details") or {}).values())
         self.missing -= 1
 
-    def cost(self) -> int | None:
+    def cost(self, *, before_cache_discount: bool = False) -> int | None:
         rates = _PRICES.get((self.region, self.model_id))
-        if self.missing or self.cached or not rates:
+        if self.missing or not rates:
+            return None
+        # OpenAI의 입력 합계에는 캐시를 읽은 토큰도 포함된다. 할인 전 금액은 표시만 한다.
+        if self.cached and not (before_cache_discount and self.region == "openai"):
             return None
         return self.inputs * rates[0] + self.outputs * rates[1]
 
@@ -134,7 +137,10 @@ class UsageTracker:
             return None
         rows = list(self.models.values())
         missing = any(row.missing for row in rows)
-        costs = [row.cost() for row in rows]
+
+        cached = any(row.cached for row in rows)
+        costs = [row.cost(before_cache_discount=True) for row in rows]
+        total = None if None in costs else sum(costs) / NANO
         return BedrockUsage(
             agent_calls=self.agent_calls,
             browser_calls=self.browser_calls,
@@ -143,7 +149,8 @@ class UsageTracker:
             total_requests=sum(row.requests for row in rows),
             input_tokens=None if missing else sum(row.inputs for row in rows),
             output_tokens=None if missing else sum(row.outputs for row in rows),
-            estimated_cost_usd=None if None in costs else sum(costs) / NANO,
+            estimated_cost_usd=None if cached else total,
+            standard_cost_usd=total if cached else None,
             models=tuple(row.summary() for row in rows),
             roles=tuple(r.summary() for r in self.roles.values())
             if self.roles is not None

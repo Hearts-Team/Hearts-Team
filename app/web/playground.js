@@ -111,15 +111,26 @@ function duration(ms) {
   return ms < 1000 ? Math.round(ms) + " ms" : (ms / 1000).toFixed(2) + " s";
 }
 
-function showBedrockUsage(usage) {
-  const usd = value => value == null ? "확인 불가" :
+function usd(value) {
+  return value == null ? "미확인" :
     "$" + value.toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 9});
+}
+
+function usageCost(usage) {
+  if (usage.total_requests === 0) return usd(0);
+  if (usage.estimated_cost_usd == null && usage.standard_cost_usd != null) {
+    return usd(usage.standard_cost_usd) + " (할인 전)";
+  }
+  return usd(usage.estimated_cost_usd);
+}
+
+function showBedrockUsage(usage) {
   $("#modelLabel").textContent = "모델 요청";
   $("#models").textContent = usage.total_requests.toLocaleString();
   const memory = usage.memory_calls ? ` · 기억 ${usage.memory_calls}회` : "";
   $("#requestCounts").textContent =
     `Agent ${usage.agent_calls}회${memory} · 브라우저 ${usage.browser_calls}회 · 재시도 ${usage.retries}회`;
-  $("#estimatedCost").textContent = usd(usage.estimated_cost_usd);
+  $("#estimatedCost").textContent = usageCost(usage);
   const list = $("#modelBreakdown");
   list.replaceChildren();
   for (const model of usage.models) {
@@ -135,7 +146,7 @@ function showBedrockUsage(usage) {
 }
 
 // 다음 실행에서 추적 패널을 비워도 이 실행의 수치는 답변과 함께 남긴다.
-function showAnswerUsage(answer, models, tokens, elapsed) {
+function showAnswerUsage(answer, models, tokens, elapsed, cost) {
   const row = append(answer, "div", "", "answer-usage");
   row.setAttribute("role", "group");
   row.setAttribute("aria-label", "답변 실행 정보");
@@ -151,6 +162,7 @@ function showAnswerUsage(answer, models, tokens, elapsed) {
   const time = append(metrics, "span", "");
   icon(time, "clock");
   time.append(elapsed);
+  append(row, "span", "예상 비용 " + cost, "answer-cost");
 }
 
 function summarize(run, event) {
@@ -185,7 +197,8 @@ function summarize(run, event) {
     $("#usage").textContent = "토큰 사용량을 확인할 수 없습니다.";
   }
   $("#tokens").textContent = tokens ?? "—";
-  showAnswerUsage(run.answer, models, tokens, elapsed);
+  const cost = event.bedrock ? usageCost(event.bedrock) : usd(mock || skipped ? 0 : null);
+  showAnswerUsage(run.answer, models, tokens, elapsed, cost);
 }
 
 // 병렬 도구의 종료 순서가 달라져도 시작한 행을 갱신한다.

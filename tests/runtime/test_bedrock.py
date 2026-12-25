@@ -566,6 +566,7 @@ def test_concurrent_runs_isolate_usage_and_unknown_prices(aws_client, monkeypatc
             assert usage.total_requests == usage.agent_calls == 1
             assert (usage.input_tokens, usage.output_tokens) == (10, 5)
             assert usage.estimated_cost_usd is usage.models[0].estimated_cost_usd is None
+            assert usage.standard_cost_usd is None
 
     asyncio.run(scenario())
 
@@ -590,6 +591,7 @@ def test_missing_usage_never_shows_partial_total_or_cost():
     usage = tracker.summary()
     assert len(usage.models) == 1 and usage.models[0].requests == 2
     assert usage.input_tokens is usage.output_tokens is usage.estimated_cost_usd is None
+    assert usage.standard_cost_usd is None
 
 
 def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(
