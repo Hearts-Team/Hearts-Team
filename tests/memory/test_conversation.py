@@ -69,8 +69,9 @@ class Script(BaseChatModel):
         return "script"
 
 
-def said(quote, about_user=True, expires_on=None):
-    return {"quote": quote, "about_user": about_user, "expires_on": expires_on}
+def said(spans, about_user=True, expires_on=None):
+    spans = [spans] if isinstance(spans, str) else spans
+    return {"spans": spans, "about_user": about_user, "expires_on": expires_on}
 
 
 def pick(message, *statements, records=(), **script):
@@ -111,6 +112,46 @@ def test_only_the_users_exact_words_are_kept():
     (memory,) = changes.remember
     assert memory.text == "나 모르는 데 전화하는 거 진짜 싫어 (2026-12-24 목요일에 한 말)"
     assert memory.about_user and memory.source == "chat:1" and memory.expires_at is None
+
+
+SPLIT = "메일 요약 10시에 해 달란 건 잊고, 이번 주만 8시에 해 줘"
+
+
+@pytest.mark.parametrize(
+    ("spans", "text"),
+    [
+        (["메일 요약", "이번 주만 8시에 해 줘"], "메일 요약 … 이번 주만 8시에 해 줘"),
+        ([" 이번 주만 ", "8시에 해 줘"], "이번 주만 8시에 해 줘"),  # 건너뛴 말이 없다.
+        (["해", "해"], "해 … 해"),  # 같은 말은 앞에서 고른 다음 위치에서 찾는다.
+    ],
+)
+def test_separate_spans_become_one_memory(spans, text):
+    (memory,) = pick(SPLIT, said(spans)).remember
+    assert memory.text == f"{text} (2026-12-24 목요일에 한 말)"
+
+
+@pytest.mark.parametrize(
+    "spans",
+    [
+        [],
+        ["메일 요약", " "],
+        ["메일 요약", "아침 8시에 해 줘"],
+        ["이번 주만 8시에 해 줘", "메일 요약"],
+        ["메일 요약 10시에", "10시에 해 달란"],
+    ],
+)
+def test_one_wrong_span_drops_the_whole_memory(spans):
+    good = said("이번 주만 8시에 해 줘")
+    (memory,) = pick(SPLIT, said(spans), good).remember
+    assert memory.text.startswith("이번 주만 8시에 해 줘 (")
+
+
+@pytest.mark.parametrize("spans", [["비번은", "내 거야"], ["내 거야", "hunter22"]])
+def test_a_secret_in_any_span_drops_the_whole_memory(spans):
+    message = (
+        "비번은 hunter22 내 거야, hunter22" if spans[0] == "비번은" else "내 거야 비번 hunter22"
+    )
+    assert pick(message, said(spans)).remember == []
 
 
 @pytest.mark.parametrize(
