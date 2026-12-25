@@ -9,6 +9,7 @@ from langchain_core.tools import BaseTool
 from pydantic import JsonValue
 
 from .action import Action
+from .approval import ApprovalPreview
 from .result import ToolOutcome, ToolResult
 from .task import Scope
 from .verification import Verification
@@ -84,6 +85,8 @@ class ToolSpec:
     needs_approval: bool
     # 승인안을 만들기 전에 인자를 검사하고 정리한다. ValueError의 문구는 모델에 전달된다.
     prepare: Callable[[Arguments], Arguments | PreparedChange] | None = None
+    # 검사가 끝난 실행안의 복사본과 미리 조회한 자료로 카드만 만든다. 외부 호출 금지.
+    preview: Callable[[Action], ApprovalPreview] | None = None
     # 승인 시 사용자 수정이 허용되는 도구만 등록한다. 허용 항목과 최종 값을 함께 검사한다.
     revise: Callable[[Arguments, dict[str, str]], Arguments] | None = None
     # 실행 도중 서버가 재시작됐을 때 다시 실행하지 않고 결과만 확인한다. 없으면 unknown으로 처리한다.
@@ -93,6 +96,17 @@ class ToolSpec:
     def __post_init__(self):
         if self.stepper is not None and self.needs_approval:
             raise ValueError("단계 실행은 승인 없이 가능한 조회 도구에만 지원합니다.")
+        if self.preview is not None and not self.needs_approval:
+            raise ValueError("승인 도구에만 미리보기를 지정할 수 있습니다.")
+
+    def build_preview(self, action: Action) -> ApprovalPreview | None:
+        if self.preview is None:
+            return None
+        preview = ApprovalPreview.model_validate(self.preview(action.model_copy(deep=True)))
+        if preview.inputs and self.revise is None:
+            raise ValueError("수정 가능한 승인안에는 revise가 필요합니다.")
+        preview.check_inputs(action)
+        return preview
 
 
 class ActionConflict(ValueError):

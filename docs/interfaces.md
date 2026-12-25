@@ -11,11 +11,12 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | [agent_event.py](../app/contracts/agent_event.py) | AgentEvent | task_id, run_id, sequence, event_type, occurred_at | runtime → 실행 관찰자 |
 | [action.py](../app/contracts/action.py) | Action | operation_id, task_id, scope, tool_name, arguments, expected_revision(선택) | runtime → interaction, memory, integration |
 | [context.py](../app/contracts/context.py) | Context, Memory | scope, memories, preferences, recent_messages | memory → interaction, proactivity, runtime |
-| [approval.py](../app/contracts/approval.py) | Approval | approval_id, action, status, expires_at | interaction ↔ runtime |
+| [approval.py](../app/contracts/approval.py) | Approval | approval_id, action, status, expires_at, preview(선택) | interaction ↔ runtime |
+| [승인 카드](#공통-승인-카드) | ApprovalPreview | title, fields, inputs, notice, approve_label, reject_label | 도구 → runtime → interaction |
 | [result.py](../app/contracts/result.py) | ToolResult | operation_id, outcome, data, error | integration(외부 API), interaction(기기 조작) → runtime |
 | [result.py](../app/contracts/result.py) | TaskResult | task_id, status, message | runtime → interaction, proactivity |
 | [verification.py](../app/contracts/verification.py) | Verification | operation_id, verdict, checked_at, evidence, reason(선택) | integration → runtime |
-| [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), revise(선택), recover(선택), stepper(선택) | interaction, integration → runtime |
+| [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), preview(선택), revise(선택), recover(선택), stepper(선택) | interaction, integration → runtime |
 
 ## 같은 업무를 주고받는 예시
 
@@ -130,6 +131,7 @@ ToolSpec(tool=pay, needs_approval=True)
 - 승인이 필요한 도구는 `action` 인자를 받고 `ToolResult`를 반환합니다. `action`은 모델에 보이지 않으며 사용자가 승인한 값과 `operation_id`가 담깁니다. 예외가 발생하거나 반환된 `operation_id`가 승인한 작업과 다르면 `tool_failed`와 `unknown`으로 기록하고 자동 재실행하지 않습니다.
 - `prepare`는 승인안을 만들기 전에 인자를 검사하고 정리합니다. `ValueError`의 문구는 모델에 전달됩니다.
 - `prepare`는 기존 인자 사전 또는 [PreparedChange](../app/contracts/interfaces.py)를 반환합니다. 후자는 실행 범위와 일치하는 계정과 조회 당시 버전을 요구합니다. Runtime은 버전을 승인안의 `Action.expected_revision`에 저장합니다.
+- `preview`는 검증한 실행안을 받아 [공통 승인 카드](#공통-승인-카드)를 만듭니다.
 - `revise`는 승인할 때 사용자가 수정할 수 있는 항목을 검사하고 최종 인자를 반환합니다. 등록하지 않은 도구는 `edits`를 받지 않습니다. 검증에 실패하면 `ValueError`를 발생시키며 원래 승인안과 만료 시각을 유지합니다.
 - `recover`는 도구를 실행하던 중 서버가 재시작됐을 때 결과만 확인합니다. 외부 작업을 다시 실행하면 안 됩니다. 없으면 결과를 `unknown`으로 처리합니다.
 - 조회 도구의 인자가 형식에 맞지 않으면 실행하지 않고 틀린 항목을 모델에 돌려줍니다. 도구 안에서 난 오류는 실행을 실패로 끝냅니다.
@@ -143,6 +145,46 @@ reason → propose(승인안 저장) → approve(interrupt로 중단) ··· 사
 
 - 거절과 만료도 `failed` 결과로 모델에 돌려줍니다. 한 실행에서 같은 도구의 승인은 한 번만 요청합니다.
 - 같은 응답에서 함께 요청한 다른 도구는 실행하지 않습니다. 승인한 작업의 결과를 받은 모델이 다시 요청합니다.
+
+### 공통 승인 카드
+
+Runtime은 승인안의 표시 데이터를 구성하고 저장해 실행 조회 API로 제공합니다. Playground에서 이 데이터를 표시하고 사용자 결정을 받는 작업은 Interaction 담당 범위입니다. 현재 Playground와 전화 도구는 기존 방식을 유지합니다.
+
+도구 작성자는 `ToolSpec(..., needs_approval=True, preview=preview)`를 지정합니다.
+Runtime은 `prepare`와 계정·버전 검사를 마친 뒤 동기 함수 `preview(action: Action) -> ApprovalPreview`에 실행안의 깊은 복사본을 넘깁니다.
+이 함수는 미리 조회한 자료와 승인할 인자만 읽습니다. 외부 호출을 하지 마세요.
+[예약 예제](tool-framework.md#승인-도구--예약-변경), [수정 가능한 가상 도구](../tests/runtime/test_approval.py), [일정 변경](../mocks/runtime.py)을 참고하세요.
+
+가상 일정 변경의 `GET /runs/{run_id}` 응답 중 `approval.preview` 예시입니다.
+
+```json
+{
+  "title": "일정 변경",
+  "fields": [
+    {"label": "계정", "value": "시험 계정", "before": null},
+    {"label": "일정", "value": "가상 면접", "before": null},
+    {"label": "시작 시각", "before": "2030년 4월 8일 14:00 (한국 시간)", "value": "2030년 4월 8일 15:00 (한국 시간)"}
+  ],
+  "inputs": [],
+  "notice": null,
+  "approve_label": "일정 변경 승인",
+  "reject_label": "거절"
+}
+```
+
+| `approval.preview` 필드 | 표시 규칙 |
+|---|---|
+| `title` | 어떤 작업을 승인하는지 나타내는 제목 |
+| `fields` | 표시 순서대로 1~32개의 `ApprovalField(label, value)`. `before`가 있으면 기존 값과 새 값인 `value`를 함께 표시 |
+| `inputs` | 선택 사항. 최대 16개의 `ApprovalInput(key, label, max_length, required)`. 초안과 승인 후 확정값은 `approval.action.arguments[key]`에서 읽음 |
+| `notice` | 비용, 공개 범위, 외부 전송 등 실행 전에 알려야 할 정보 |
+| `approve_label`, `reject_label` | 기본 버튼 문구는 ‘승인하고 실행’과 ‘거절’ |
+
+**도구 작성자**는 대상·계정·변경 내용 등 결정에 필요한 값만 명시합니다. 수정할 값은 `inputs`로만 표시하고 읽기 전용 행에 중복해 넣지 마세요. 편집은 최상위 문자열 인자만 지원하며 `revise`가 필요합니다. 서버는 카드에 없는 수정 키를 거부하고 `revise`가 허용한 최종 값도 길이와 필수 여부에 맞춰 검사합니다. `revise`가 사용자 요청에 없는 인자까지 바꾸면 결정을 거부합니다. 미리보기 생성에 실패하면 승인 요청과 실행을 중단합니다.
+
+**Interaction 연동 시** SSE `approval` 이벤트를 받으면 같은 소유자로 실행을 조회하세요. 표시 값은 일반 텍스트로 처리하고 `approval_id`별로 한 번만 표시하세요. 결정 요청에는 `approval_id`, `approve`와 승인 시 허용된 `edits`만 전송합니다. 서버가 반환하는 `preview`나 `action`을 다시 보내면 422입니다. 승인 접수 후 실제 수행 여부는 최종 결과에서 확인합니다.
+
+**복구와 호환성** · 표시 데이터는 승인안과 함께 저장하므로 대기 중인 실행을 복원하면 원래 내용을 반환합니다. 기존 기록이나 `preview`를 지정하지 않은 도구의 경우 이 필드가 없거나 `null`일 수 있으므로 기존 표시 방식을 유지하세요. 실행 소유자는 기존 `action`도 조회할 수 있으므로 비밀값을 어느 쪽에도 넣지 마세요.
 
 ### 여러 단계가 필요한 조회 도구
 

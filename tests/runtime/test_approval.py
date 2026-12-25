@@ -17,10 +17,21 @@ import pytest
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import InjectedToolArg, tool
+from pydantic import ValidationError
 
-from app.contracts import Action, ApprovalStatus, Scope, TaskStatus, ToolResult
+from app.contracts import (
+    Action,
+    ApprovalField,
+    ApprovalInput,
+    ApprovalPreview,
+    ApprovalStatus,
+    Scope,
+    TaskStatus,
+    ToolResult,
+)
 from app.contracts.interfaces import ToolSpec
 from app.runtime import AgentRuntime, checkpoint, graph, runs
+from app.runtime.router import DecideRun
 
 DATABASE = os.getenv("HEARTS_TEST_DATABASE_URL", "")
 
@@ -134,6 +145,69 @@ def test_approval_flag_is_required_and_needs_a_checkpointer(bank):
         ToolSpec(tool=look)
     with pytest.raises(ValueError, match="checkpointer"):
         AgentRuntime(script(), tools=[bank.spec()])
+    with pytest.raises(ValueError, match="승인 도구"):
+        ToolSpec(tool=look, needs_approval=False, preview=Mock())
+
+
+def test_preview_is_built_from_checked_arguments_and_never_executed(monkeypatch, bank):
+    def preview(action):
+        amount = action.arguments["amount"]
+        action.arguments["amount"] = 999  # 카드 작성 코드가 실행 원본을 바꾸면 안 된다.
+        return ApprovalPreview(
+            title="이체 확인",
+            fields=(ApprovalField(label="보낼 금액", value=f"{amount}원"),),
+            inputs=(ApprovalInput(key="memo", label="메모", max_length=8),),
+        )
+
+    model = script([call(amount=3)], "보냈어요")
+
+    def revise(arguments, edits):
+        if edits.get("memo") == "위조":
+            arguments["amount"] = 999
+        return arguments | edits
+
+    spec = replace(
+        bank.spec(),
+        prepare=lambda args: args | {"amount": 4},
+        preview=preview,
+        revise=revise,
+    )
+    use(monkeypatch, model, spec)
+
+    async def scenario():
+        run = start(checkpoint.memory_storage())
+        await until(lambda: run.waiting)
+        first = run.view()
+        assert first.approval.preview.fields[0].value == "4원"
+        response = first.model_dump(mode="json")["approval"]
+        decision = {"approval_id": response["approval_id"], "approve": True}
+        for field in ("preview", "action"):
+            with pytest.raises(ValidationError):
+                DecideRun.model_validate(decision | {field: response[field]})
+        for edits in ({"amount": "999"}, {"memo": "a" * 9}, {"memo": "위조"}):
+            with pytest.raises(ValueError):
+                run.decide(ApprovalStatus.APPROVED, edits)
+            assert run.view() == first
+        assert run.decide(ApprovalStatus.APPROVED, {"memo": "선물"})
+        await run.worker
+
+    asyncio.run(scenario())
+    assert bank.sent[0].arguments == {"amount": 4, "memo": "선물"}
+    assert "이체 확인" not in str(model.ainvoke.await_args)
+
+
+def test_broken_preview_never_shows_raw_arguments_or_leaks_errors(monkeypatch, bank, caplog):
+    model = script([call(amount=3)], "처리 중단")
+    use(monkeypatch, model, replace(bank.spec(), preview=Mock(side_effect=ValueError("가상 원문"))))
+
+    async def scenario():
+        run = start(checkpoint.memory_storage())
+        await run.worker
+        assert run.approval is None and not run.waiting and not bank.sent
+        assert run.result.message == "처리 중단"
+
+    asyncio.run(scenario())
+    assert "가상 원문" not in str(model.ainvoke.await_args) + caplog.text
 
 
 def test_restart_while_waiting_then_approve(reopen, monkeypatch, bank):

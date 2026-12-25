@@ -523,9 +523,19 @@ class Run:
             spec = next((s for s in tools if s.tool.name == action.tool_name), None)
             if status != ApprovalStatus.APPROVED or not spec or not spec.revise:
                 raise ValueError("이 요청은 수정할 수 없습니다.")
+            preview = self.approval.preview
+            if preview and not edits.keys() <= {item.key for item in preview.inputs}:
+                raise ValueError("승인 화면에 없는 항목은 수정할 수 없습니다.")
             # 검증 실패 시 원래 초안과 만료 타이머를 유지한다.
-            arguments = spec.revise(action.model_copy(deep=True).arguments, edits)
+            arguments = spec.revise(action.model_copy(deep=True).arguments, edits.copy())
+            if preview:
+                # 도구가 수정값을 정규화하더라도 사용자가 보내지 않은 인자는 유지한다.
+                changes = {key: arguments[key] for key in edits if key in arguments}
+                if arguments != action.arguments | changes:
+                    raise ValueError("수정 요청과 무관한 항목이 변경되었습니다.")
             action = action.model_copy(update={"arguments": arguments})
+            if preview:
+                preview.check_inputs(action)
         self.expiry.cancel()
         self.waiting = False
         self.approval = self.approval.model_copy(update={"status": status, "action": action})
