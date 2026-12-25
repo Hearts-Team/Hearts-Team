@@ -1,4 +1,4 @@
-"""PR이 one-way인지 바뀐 내용만 보고 판정해 Slack으로 알린다. one-way여도 머지를 막지 않는다.
+"""PR이 one-way인지 바뀐 내용만 보고 판정해 커밋 상태로 남긴다. one-way여도 머지를 막지 않는다.
 
 머지 규칙 파일을 바꾸는 PR은 OWNER의 승인이 있는지 커밋 상태로 남긴다.
 
@@ -15,12 +15,16 @@ from pathlib import Path
 import boto3
 from botocore.config import Config
 
-from tools.notify_mentions import send, slack_text
-from tools.pr_body import TEAM, door, mentioned
+from tools.pr_body import TEAM
 
 MODEL = "global.amazon.ergo-1.0"
 CONTEXT = "Merge rules"
-LABEL = "one-way"  # 알린 PR에 붙인다.
+VERDICT = "One-way"
+RESULTS = {
+    "one-way": "one-way로 보임",
+    "unknown": "one-way인지 알 수 없음",
+    "two-way": "two-way로 보임",
+}
 DAILY_RUNS = 200  # 비용 상한. 넘으면 그날은 판정하지 않는다.
 MAX_DIFF = 1_500_000
 # 머지 규칙을 정하는 파일이다. 바꾸려면 OWNER의 승인이 필요하다.
@@ -141,24 +145,14 @@ def owner_missing(pr, reviews, paths):
     return next((path for path in paths if path.startswith(PROTECTED)), None)
 
 
-def notice(pr, judge):
-    """Slack에 보낼 글. 알릴 것이 없으면 None. judge는 모델의 판정이 필요할 때만 부른다."""
-    author = pr["user"]["login"].lower()
-    if author not in TEAM or any(label["name"] == LABEL for label in pr["labels"]):
-        return None  # 이미 알린 PR은 커밋을 더 올려도 다시 알리지 않는다.
-    named = mentioned(pr["body"]) - {author}
-    if door(pr["body"]) == "one-way":
-        if named:
-            return None  # tools/notify_mentions.py가 지목된 팀원을 부른다.
-        text = "one-way인데 지목된 팀원이 없음"
-    else:
-        result, reason = judge()
-        if result == "two-way":
-            return None
-        label = "one-way로 보임" if result == "one-way" else "one-way인지 알 수 없음"
-        text = f"{label}: {slack_text(reason)}"
-    calls = " ".join(f"<@{TEAM[login][1]}>" for login in [author, *sorted(named)])
-    return f"<{pr['html_url']}|PR #{pr['number']}> ({TEAM[author][0]}) {calls} {text}"
+def judged(statuses):
+    """이 커밋을 이미 판정했으면 True. 리뷰가 달려도 같은 코드를 다시 판정하지 않는다."""
+    return any(status["context"] == VERDICT for status in statuses)
+
+
+def describe(result, reason):
+    """GitHub는 커밋 상태의 설명을 140자까지 받는다. 전체 이유는 실행 로그에 있다."""
+    return f"{RESULTS[result]}: {reason}"[:140] if result != "two-way" else RESULTS[result]
 
 
 def gh(*args):
@@ -180,15 +174,25 @@ def main():
     path = owner_missing(pr, reviews, paths)
     text = f"{TEAM[OWNER][0]} 님의 승인이 필요함: {path}" if path else "통과"
     print(f"{CONTEXT}: {text}")
-    if not dry_run:
+
+    def post(state, context, description):
+        if dry_run:
+            return
         fields = {
-            "state": "failure" if path else "success",
-            "context": CONTEXT,
-            "description": text[:140],
+            "state": state,
+            "context": context,
+            "description": description[:140],
             "target_url": f"https://github.com/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
         }
         args = [arg for key, value in fields.items() for arg in ("-f", f"{key}={value}")]
         gh(f"repos/{repo}/statuses/{head}", *args)
+
+    post("failure" if path else "success", CONTEXT, text)
+    if pr["user"]["login"].lower() not in TEAM:
+        return
+    if judged(json.loads(gh(f"repos/{repo}/commits/{head}/status?per_page=100"))["statuses"]):
+        print(f"{VERDICT}: 이미 판정한 커밋")
+        return
 
     def judge():
         today = datetime.now(UTC).date().isoformat()
@@ -206,16 +210,13 @@ def main():
         return classify(diff)
 
     try:
-        text = notice(pr, judge)
-    except Exception as error:  # 알림일 뿐이므로 모델 장애로 PR의 검사를 실패시키지 않는다.
+        text = describe(*judge())
+    except Exception as error:  # 참고용이므로 모델 장애로 PR의 검사를 실패시키지 않는다.
         detail = f"{type(error).__name__}: {error} {getattr(error, 'stderr', None) or ''}"
         print("::warning::one-way인지 판정하지 못함:", " ".join(detail.split()))
         return
-    print("Slack:", text)
-    if text and not dry_run:
-        # 라벨을 먼저 붙이면 전송에 실패했을 때 다시 알리지 않는다.
-        send(text)
-        gh(f"repos/{repo}/issues/{number}/labels", "-f", f"labels[]={LABEL}")
+    print(f"{VERDICT}: {text}")
+    post("success", VERDICT, text)
 
 
 if __name__ == "__main__":
