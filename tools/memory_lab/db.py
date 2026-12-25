@@ -4,17 +4,34 @@ import json
 import os
 import re
 import secrets
+import shlex
+import shutil
+import signal
 import subprocess
+import sys
+import tempfile
 import time
+import xml.etree.ElementTree as ET
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import NamedTuple
 
 import psycopg
+from psycopg import sql
 
-COMPOSE_FILE = Path(__file__).resolve().parents[2] / "docker-compose.yml"
+ROOT = Path(__file__).resolve().parents[2]
+COMPOSE_FILE = ROOT / "docker-compose.yml"
 DATABASE = "hearts_memory_lab"
 ROLE = "hearts_lab"
+TEST_URL = "HEARTS_TEST_DATABASE_URL"
+TEST_STATE = "HEARTS_LAB_STATE"
 READY_SECONDS = 60
+# 처음에는 이미지를 내려받는다.
+DOCKER_SECONDS = 300
+CLOSE_SECONDS = 5
+STOP_SECONDS = 30
+LOCK = 0x48454152  # 한 DB에서 재생을 하나만 실행하게 하는 잠금 번호
 MARKER = "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = "
 
 
@@ -27,13 +44,15 @@ class Lab(NamedTuple):
     admin_password: str
     password: str
     marker: str
+    # 마지막으로 켠 컨테이너. 처음 켜기 전에는 비어 있다.
+    container: str = ""
 
 
-def check_url(url: str) -> None:
+def check_url(url: str, name: str = "RUNTIME_DATABASE_URL") -> None:
     """접속하기 전에 부른다. 쿼리나 여러 호스트로 접속 대상을 바꾼 주소도 거부한다."""
     if not re.fullmatch(rf"postgresql://{ROLE}:[0-9a-f]{{48}}@127\.0\.0\.1:[0-9]+/{DATABASE}", url):
         raise LabError(
-            "RUNTIME_DATABASE_URL이 시험 전용 DB의 주소가 아니어서 접속하지 않았습니다. "
+            f"{name}이 시험 전용 DB의 주소가 아니어서 접속하지 않았습니다. "
             "이 값을 비우고 다시 실행하세요."
         )
     # libpq는 URL에 적힌 호스트보다 이 변수의 hostaddr를 먼저 쓴다.
@@ -46,6 +65,10 @@ def start(state: Path) -> str:
     lab = _load(state) or _create(state)
     _inspect(lab)
     _compose(lab, "up", "-d", "db")
+    # Compose 설정이 바뀌었으면 컨테이너를 새로 만든다. 준비에 실패해도 지울 수 있게 먼저 기록한다.
+    lab = lab._replace(container="")
+    lab = lab._replace(container=_inspect(lab)["Id"])
+    _save(state, lab)
     # 처음 초기화하는 동안 잠시 뜨는 서버는 TCP를 받지 않으므로 TCP로 확인한다.
     deadline = time.monotonic() + READY_SECONDS
     while _compose(lab, "exec", "-T", "db", "pg_isready", "-qh", "127.0.0.1", check=False) is None:
@@ -58,17 +81,100 @@ def start(state: Path) -> str:
     elif marker != lab.marker:
         raise LabError("DB의 표식이 기록과 달라 시작하지 않았습니다.")
 
-    ((binding,),) = _inspect(lab)["NetworkSettings"]["Ports"].values()
-    url = f"postgresql://{ROLE}:{lab.password}@127.0.0.1:{binding['HostPort']}/{DATABASE}"
+    url = _url(lab, _inspect(lab))
     check_url(url)
-    try:
-        with psycopg.connect(url, connect_timeout=5) as connection:
-            row = connection.execute(MARKER + "current_database()").fetchone()
-    except psycopg.Error as error:
-        raise LabError("시험 DB에 접속하지 못했습니다.") from error
-    if row != (lab.marker,):
-        raise LabError("접속한 DB의 표식이 기록과 달라 시작하지 않았습니다.")
+    with _open(url) as connection:
+        _verify(connection, lab)
     return url
+
+
+@contextmanager
+def connect(state: Path, url: str) -> Iterator[psycopg.Connection]:
+    """state에 기록한 DB인지 확인한 읽기 전용 연결. 닫을 때까지 다른 재생을 막는다."""
+    check_url(url, TEST_URL)
+    if not (lab := _load(state)) or not (container := _inspect(lab)):
+        raise LabError("켜진 시험 DB의 기록이 없습니다. db up을 먼저 실행하세요.")
+    if url != _url(lab, container):
+        raise LabError(f"{TEST_URL}이 기록한 시험 DB와 달라 접속하지 않았습니다.")
+    with _open(url) as connection:
+        _verify(connection, lab)
+        if connection.execute("SELECT pg_try_advisory_lock(%s)", (LOCK,)).fetchone() != (True,):
+            raise LabError("다른 재생이 이 시험 DB를 쓰고 있습니다.")
+        yield connection
+
+
+def clear(url: str) -> None:
+    """시험 역할이 가진 runtime 스키마의 테이블만 지운다. connect로 확인한 주소에만 쓴다."""
+    with psycopg.connect(url, autocommit=True, connect_timeout=5) as connection:
+        connection.execute("SET lock_timeout = '10s'")
+        names = connection.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'runtime'")
+        for (name,) in names.fetchall():
+            table = sql.Identifier("runtime", name)
+            connection.execute(sql.SQL("DROP TABLE IF EXISTS {} CASCADE").format(table))
+        left = connection.execute(
+            "SELECT count(*) FROM pg_class WHERE relnamespace = 'runtime'::regnamespace"
+        ).fetchone()
+    if left != (0,):
+        raise LabError("runtime 스키마를 비우지 못했습니다.")
+
+
+def up(state: Path) -> str:
+    """시험 DB를 켜고 접속 정보를 파일에 적는다. 화면에는 비밀번호를 보이지 않는다."""
+    state = state.resolve()
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    url = start(state)
+    lines = [f"export {TEST_URL}={url}", f"export {TEST_STATE}={shlex.quote(str(state))}"]
+    _write(state / "lab.env", "\n".join(lines) + "\n")
+    return f"켰습니다. 접속 정보: source {shlex.quote(str(state / 'lab.env'))}"
+
+
+def run_tests(args: Sequence[str]) -> int:
+    """새 DB를 켜고 pytest를 실행한 뒤 지운다. 건너뛴 시험이 있으면 실패로 끝낸다."""
+    state = Path(tempfile.mkdtemp(prefix="hearts-lab-"))
+    # SIGTERM은 기본 동작이 finally를 거치지 않고 끝난다.
+    previous = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        env = child_env() | {TEST_URL: start(state), TEST_STATE: str(state)}
+        report = state / "tests.xml"
+        # pyproject.toml은 DB가 필요한 시험을 제외한다. 여기서는 그 조건을 푼다.
+        command = [sys.executable, "-m", "pytest", "-q", "-m", "", f"--junitxml={report}", *args]
+        code = _run_group(command, env)
+        skipped = code == 0 and len(ET.parse(report).findall(".//skipped"))
+        if skipped:
+            print(f"실행하지 않은 시험이 {skipped}개 있어 실패로 처리합니다.", file=sys.stderr)
+            return 1
+        return code
+    finally:
+        # 지우지 못하면 기록을 남겨 db down으로 다시 지울 수 있게 한다.
+        try:
+            remove(state)
+        except BaseException:
+            print(f"시험 DB를 지우지 못했습니다. 기록: {state}", file=sys.stderr)
+            raise
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        shutil.rmtree(state)
+
+
+def _run_group(command: Sequence[str], env: dict[str, str]) -> int:
+    """중단되면 시험이 띄운 프로세스까지 끝낸 뒤 돌아간다. 남아 있으면 DB를 지울 수 없다."""
+    process = subprocess.Popen(command, cwd=ROOT, env=env, start_new_session=True)
+    try:
+        return process.wait()
+    except BaseException:
+        with suppress(ProcessLookupError, subprocess.TimeoutExpired):
+            os.killpg(process.pid, signal.SIGINT)
+            process.wait(STOP_SECONDS)
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        raise
+
+
+def child_env() -> dict[str, str]:
+    """다른 DB의 주소와 pytest 조건을 물려주지 않는다."""
+    dropped = {"RUNTIME_DATABASE_URL", TEST_URL, TEST_STATE, "PYTEST_ADDOPTS"}
+    return {k: v for k, v in os.environ.items() if k not in dropped and not k.startswith("PG")}
 
 
 def stop(state: Path) -> None:
@@ -81,8 +187,11 @@ def remove(state: Path) -> bool:
     """DB와 볼륨을 지운다. 다음 start는 빈 DB를 새로 만든다. 지울 DB가 없으면 False를 반환한다."""
     if not (lab := _load(state)):
         return False
-    _inspect(lab)
+    container = _inspect(lab)
+    if container and container["State"]["Running"]:
+        _wait_unused(lab)
     _compose(lab, "down", "--volumes")
+    (state / "lab.env").unlink(missing_ok=True)
     _path(state).unlink()
     return True
 
@@ -94,9 +203,68 @@ def _path(state: Path) -> Path:
 def _create(state: Path) -> Lab:
     # 켜는 도중 실패해도 지울 대상을 알 수 있도록 먼저 기록한다.
     lab = Lab(f"hearts-lab-{secrets.token_hex(6)}", *(secrets.token_hex(24) for _ in range(3)))
-    with open(os.open(_path(state), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
-        json.dump(lab._asdict(), file)
+    _save(state, lab)
     return lab
+
+
+def _save(state: Path, lab: Lab) -> None:
+    _write(_path(state), json.dumps(lab._asdict()))
+
+
+def _write(path: Path, text: str) -> None:
+    """소유자만 읽는 파일로 바꿔 쓴다. 도중에 중단돼도 이전 내용이 남는다."""
+    draft = path.with_name(path.name + ".tmp")
+    draft.unlink(missing_ok=True)
+    with open(os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+        file.write(text)
+    draft.replace(path)
+
+
+def _url(lab: Lab, container: dict) -> str:
+    ports = container["NetworkSettings"]["Ports"].get("5432/tcp")
+    if not ports:
+        raise LabError("시험 DB가 꺼져 있습니다.")
+    return f"postgresql://{ROLE}:{lab.password}@127.0.0.1:{ports[0]['HostPort']}/{DATABASE}"
+
+
+@contextmanager
+def _open(url: str) -> Iterator[psycopg.Connection]:
+    try:
+        connection = psycopg.connect(
+            url,
+            autocommit=True,
+            connect_timeout=5,
+            options="-c default_transaction_read_only=on",
+        )
+    except psycopg.Error as error:
+        raise LabError("시험 DB에 접속하지 못했습니다.") from error
+    with connection:
+        yield connection
+
+
+def _verify(connection: psycopg.Connection, lab: Lab) -> None:
+    row = connection.execute(
+        f"""
+        SELECT current_database(), current_user, ({MARKER}current_database()),
+               rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls
+                   OR has_database_privilege(current_database(), 'CREATE')
+                   OR has_schema_privilege('public', 'CREATE'),
+               (SELECT nspowner = pg_roles.oid FROM pg_namespace WHERE nspname = 'runtime')
+        FROM pg_roles WHERE rolname = current_user
+        """
+    ).fetchone()
+    if row != (DATABASE, ROLE, lab.marker, False, True):
+        raise LabError("접속한 DB의 표식이나 권한이 기록과 달라 중단했습니다.")
+
+
+def _wait_unused(lab: Lab) -> None:
+    # 방금 끝난 프로세스의 연결은 잠시 남는다. 응답하지 않는 DB는 쓰는 곳이 없다.
+    count = f"SELECT count(*) FROM pg_stat_activity WHERE usename = '{ROLE}';"
+    deadline = time.monotonic() + CLOSE_SECONDS
+    while (_admin(lab, count, check=False) or "0").strip() != "0":
+        if time.monotonic() > deadline:
+            raise LabError("시험 DB를 쓰는 프로그램이 있어 지우지 않았습니다.")
+        time.sleep(0.1)
 
 
 def _load(state: Path) -> Lab | None:
@@ -127,6 +295,7 @@ def _inspect(lab: Lab) -> dict | None:
         or first["Config"]["Labels"].get("com.docker.compose.service") != "db"
         or [mount.get("Name") for mount in first["Mounts"]] != [f"{lab.project}_pgdata"]
         or [b["HostIp"] for binding in bindings for b in binding] != ["127.0.0.1"]
+        or lab.container not in ("", first["Id"])
     ):
         raise LabError("컨테이너 구성이 시험 DB와 달라 중단했습니다.")
     return first
@@ -148,9 +317,9 @@ def _provision(lab: Lab) -> None:
     )
 
 
-def _admin(lab: Lab, sql: str) -> str:
+def _admin(lab: Lab, script: str, **options) -> str | None:
     psql = ("psql", "-h", "127.0.0.1", "-U", "agent", "-qtA", "-v", "ON_ERROR_STOP=1")
-    return _compose(lab, "exec", "-T", "db", *psql, input=sql)
+    return _compose(lab, "exec", "-T", "db", *psql, input=script, **options)
 
 
 def _compose(lab: Lab, *args: str, **options) -> str | None:
@@ -165,8 +334,15 @@ def _docker(*args: str, check: bool = True, input: str = "", **options) -> str |
     """표준 출력을 반환한다. check가 False이면 실패를 None으로 알린다."""
     try:
         done = subprocess.run(
-            ["docker", *args], input=input, capture_output=True, text=True, **options
+            ["docker", *args],
+            input=input,
+            capture_output=True,
+            text=True,
+            timeout=DOCKER_SECONDS,
+            **options,
         )
+    except subprocess.TimeoutExpired as error:
+        raise LabError("Docker 명령이 제한 시간 안에 끝나지 않았습니다.") from error
     except FileNotFoundError as error:
         raise LabError("docker 명령을 찾을 수 없습니다.") from error
     if done.returncode == 0:
