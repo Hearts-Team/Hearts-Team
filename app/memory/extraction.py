@@ -7,8 +7,9 @@
 import json
 import re
 from collections.abc import Sequence
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from typing import NamedTuple
+from zoneinfo import ZoneInfo
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -17,6 +18,9 @@ from pydantic import BaseModel, Field
 from app.contracts import Memory
 from app.core.throttling import retry_throttled
 
+from .store import is_active
+
+SEOUL = ZoneInfo("Asia/Seoul")
 EXTRACT_MAX_TOKENS = 16384
 
 EXTRACT_PROMPT = (
@@ -93,11 +97,17 @@ async def extract(
     now: datetime,
     throttle_delays: Sequence[float] = (),
 ) -> Changes:
-    """now는 사용자의 시간대를 포함해야 한다. 날짜와 만료 시각을 이 시간대로 계산한다."""
+    """now는 시간대를 포함해야 한다. 날짜와 만료 시각은 서울 시간으로 계산한다.
+
+    now에 만료된 기억은 모델에 보내지 않는다.
+    """
+    now = now.astimezone(SEOUL)
+    # 모델에 보내는 번호는 1부터다. 번호로 records의 위치를 찾는다.
+    sent = [i for i, m in enumerate(records) if is_active(m, now)]
     request = {
         "today": korean_day(now.date()),
         "message": message,
-        "memories": [{"id": i, "text": m.text} for i, m in enumerate(records, 1)],
+        "memories": [{"id": n, "text": records[i].text} for n, i in enumerate(sent, 1)],
     }
     messages = [
         SystemMessage(EXTRACT_PROMPT),
@@ -124,7 +134,10 @@ async def extract(
         if statement.expires_on is not None:
             if statement.expires_on < now.date():
                 continue
-            expires_at = datetime.combine(statement.expires_on, time.max, now.tzinfo)
+            # 달력의 마지막 날은 다음 날이 없고 기간이 없다는 뜻이다.
+            if statement.expires_on < date.max:
+                next_day = statement.expires_on + timedelta(days=1)
+                expires_at = datetime.combine(next_day, time.min, SEOUL)
         remember.append(
             Memory(
                 # "토요일"이나 "요즘"이 언제인지, 어긋난 말 중 무엇이 최근인지 알 수 있게 날짜를 남긴다.
@@ -135,5 +148,7 @@ async def extract(
             )
         )
     # 부탁받지 않은 삭제는 하지 않는다. 달라진 말은 예전 말과 함께 남긴다.
-    forget = sorted({i - 1 for i in found.forget if 1 <= i <= len(records)}) if found.asked else []
+    forget = sorted({sent[n - 1] for n in found.forget if 1 <= n <= len(sent)})
+    if not found.asked:
+        forget = []
     return Changes(remember, forget, found.asked)

@@ -4,23 +4,21 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import NamedTuple
 from uuid import UUID
-from zoneinfo import ZoneInfo
 
 from langchain_core.language_models import BaseChatModel
 from langgraph.store.base import BaseStore
 
 from app.contracts import Context, Memory, Task, TaskSource
 
-from .extraction import extract
+from .extraction import SEOUL, extract
 from .retrieval import build_context
 from .store import MemoryStore
 
 logger = logging.getLogger(__name__)
-SEOUL = ZoneInfo("Asia/Seoul")
 FAILED_NOTE = (
     "이번 말은 기억에 저장하거나 지우지 못했습니다. "
     "사용자가 기억하거나 잊어 달라고 부탁했을 때만 처리하지 못했다고 말하세요."
@@ -51,20 +49,25 @@ async def use_memory(
     *,
     note: str | None = None,
     throttle_delays: Sequence[float] = (),
+    clock: Callable[[], datetime] = lambda: datetime.now(SEOUL),
 ) -> Turn:
     """기억을 고르지 못하면 예외가 난다. 알레르기 같은 기억을 빠뜨린 채 답하지 않기 위해서다.
 
     note는 이 실행에서 이미 받은 처리 결과다. 있으면 같은 말을 다시 저장하지 않는다.
     """
     memories = MemoryStore(store, task.scope)
-    records = await memories.load()
-    selecting = build_context(task, list(records.values()), model, throttle_delays=throttle_delays)
+    # 고르기와 저장이 같은 시각, 같은 목록을 쓴다.
+    now = clock()
+    records = await memories.load_active(at=now)
+    selecting = build_context(
+        task, list(records.values()), model, now=now, throttle_delays=throttle_delays
+    )
     if note is not None or task.source != TaskSource.USER:
         return Turn(await selecting, note or "")
 
     # 고르기가 실패해도 이미 들은 말은 끝까지 저장한다.
     learning = asyncio.create_task(
-        _learn(task.goal, run_id, records, model, memories, throttle_delays)
+        _learn(task.goal, run_id, records, model, memories, now, throttle_delays)
     )
     try:
         context = await selecting
@@ -85,6 +88,7 @@ async def _learn(
     records: dict[str, Memory],
     model: BaseChatModel,
     memories: MemoryStore,
+    now: datetime,
     throttle_delays: Sequence[float],
 ) -> tuple[str, list[Memory]]:
     try:
@@ -93,7 +97,7 @@ async def _learn(
             list(records.values()),
             model,
             source=f"chat:{run_id}",
-            now=datetime.now(SEOUL),
+            now=now,
             throttle_delays=throttle_delays,
         )
         keys = [list(records)[i] for i in changes.forget]
