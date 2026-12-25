@@ -19,7 +19,7 @@ LABELS = {
     "stage": frozenset(
         (
             "task model tool llm approval clarification plan action verify checkpoint "
-            "activity settlement memory memory_load memory_write public_select speech "
+            "activity settlement budget memory memory_load memory_write public_select speech "
             "phone_dial scheduler collect mail_classify mail_group mail_compare check_time"
         ).split()
     ),
@@ -27,7 +27,7 @@ LABELS = {
         (
             "started completed failed cancelled suspended restored resumed waiting "
             "approved rejected expired answered reopened recovering interrupted deferred "
-            "queue_timeout throttled stopped"
+            "queue_timeout throttled stopped warning exhausted"
         ).split()
     ),
     "role": frozenset(
@@ -53,7 +53,8 @@ LABELS = {
         (
             "BEDROCK_THROTTLED BUDGET_EXCEEDED OPENAI_ACCESS OPENAI_QUOTA OPENAI_THROTTLED "
             "QUEUE_TIMEOUT RETRY_EXHAUSTED SAVE_FAILED STEP_STOP TIMEOUT background daily "
-            "invalid_estimate ledger_unavailable other run unknown unknown_price_or_limit"
+            "invalid_estimate key_daily ledger_unavailable other policy_unavailable run unknown "
+            "unknown_price_or_limit user_daily"
         ).split()
     ),
 }

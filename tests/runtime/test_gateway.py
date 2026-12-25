@@ -12,9 +12,10 @@ from langchain_core.messages import HumanMessage
 
 from app.core import budget, gateway
 from app.core.bedrock_limiter import BedrockQueueTimeout, shared_limiter
-from app.core.budget import BudgetExceeded, Limits, Reservation
+from app.core.budget import BudgetExceeded, Reservation
 from app.core.config import LUNA_MODEL_ID, OPENAI_MODEL_ID, ModelRole, ModelRoutes
 from app.core.pricing import PRICES
+from app.core.quota import QuotaManager, QuotaSettings
 from app.core.usage import UsageTracker, track_request, transmission
 
 MODEL = SimpleNamespace(region_name="openai", model_id=OPENAI_MODEL_ID, max_tokens=100)
@@ -52,7 +53,7 @@ def test_routes_default_and_explicit(monkeypatch):
 def test_two_workers_cannot_spend_the_same_balance(ledger):
     async def compete():
         return await asyncio.gather(
-            *(budget.reserve(Limits.load(), uuid4(), False, 600_000_000) for _ in range(2)),
+            *(QuotaManager().reserve(None, run_id=uuid4(), amount=600_000_000) for _ in range(2)),
             return_exceptions=True,
         )
 
@@ -67,12 +68,12 @@ def test_kst_rollover_charges_original_day_and_keeps_run_limit(ledger, monkeypat
     now = datetime(2030, 1, 1, 23, 59, tzinfo=budget.KST)
     monkeypatch.setattr(budget, "_now", lambda: now)
     run_id = uuid4()
-    first = Reservation.reserve(Limits.load(), run_id, False, 800_000_000)
+    first = asyncio.run(QuotaManager().reserve(None, run_id=run_id, amount=800_000_000))
     now += timedelta(minutes=1)
     first.settle(400_000_000)
     with pytest.raises(BudgetExceeded, match="run"):
-        Reservation.reserve(Limits.load(), run_id, False, 500_000_001)
-    Reservation.reserve(Limits.load(), uuid4(), False, 900_000_000)
+        asyncio.run(QuotaManager().reserve(None, run_id=run_id, amount=500_000_001))
+    asyncio.run(QuotaManager().reserve(None, run_id=uuid4(), amount=900_000_000))
     assert balances(ledger)["daily:2030-01-01"] == 400_000_000
     assert balances(ledger)["daily:2030-01-02"] == 900_000_000
 
@@ -119,14 +120,14 @@ def test_unknown_price_and_queue_timeout_never_send(ledger):
 def test_invalid_budget_and_unavailable_ledger_fail_closed(ledger, monkeypatch):
     monkeypatch.setenv("HEARTS_LLM_BACKGROUND_USD", "1")
     with pytest.raises(ValueError):
-        Limits.load()
+        QuotaSettings.load()
     monkeypatch.setenv("HEARTS_LLM_BACKGROUND_USD", "-1")
     with pytest.raises(ValueError):
-        Limits.load()
+        QuotaSettings.load()
     monkeypatch.setenv("HEARTS_LLM_BACKGROUND_USD", "0")
     monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(ledger / "missing"))
     with pytest.raises(BudgetExceeded, match="ledger_unavailable"):
-        Reservation.reserve(Limits.load(), uuid4(), False, 1)
+        asyncio.run(QuotaManager().reserve(None, run_id=uuid4(), amount=1))
 
 
 def test_older_summary_does_not_invent_role_data():

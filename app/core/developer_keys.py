@@ -12,7 +12,9 @@ import sqlalchemy as sa
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from .budget import BudgetExceeded, DailyBudget
 from .key_usage import RETENTION_DAYS, Counts, UsageReport, UsageTotals, usage_id
+from .quota import QuotaSubject
 
 LIFETIME = timedelta(days=30)
 MAX_ACTIVE_KEYS = 5
@@ -69,6 +71,7 @@ class KeySummary(BaseModel):
     id: UUID | Annotated[str, Field(pattern=r"^[0-9a-f]{8}$")]
     developer: str
     usage: UsageTotals
+    daily_budget: DailyBudget | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class TeamUsage(UsageReport):
@@ -115,6 +118,15 @@ def _report(
         raise HTTPException(503, "사용량 저장소에 연결할 수 없습니다.") from None
 
 
+def _budgets(
+    request: Request, subjects: list[QuotaSubject | None]
+) -> dict[QuotaSubject | None, DailyBudget]:
+    try:
+        return request.state.storage.quotas.daily_budgets(subjects)
+    except BudgetExceeded:
+        raise HTTPException(503, "예산 저장소에 연결할 수 없습니다.") from None
+
+
 def personal_usage(request: Request, period: Annotated[UsagePeriod, Query()]) -> UsageReport:
     """같은 키로 시작한 웹·API 실행의 모델별 합계. 토큰 수는 확인된 수량이며
     missing_usage_requests는 사용량이 누락된 횟수입니다. 단가나 사용량이 불확실하면
@@ -123,7 +135,10 @@ def personal_usage(request: Request, period: Annotated[UsagePeriod, Query()]) ->
     subject = getattr(request.state, "usage_key_id", None)
     if subject is None:
         raise HTTPException(403, "개인 API 키로 로그인해 주세요.")
-    return _report(request, period.days, subject)[0]
+    report, _ = _report(request, period.days, subject)
+    key = QuotaSubject.key(subject)
+    report.daily_budget = _budgets(request, [key]).get(key)
+    return report
 
 
 def _team_usage(request: Request, engine: sa.Engine, days: int) -> TeamUsage:
@@ -133,11 +148,18 @@ def _team_usage(request: Request, engine: sa.Engine, days: int) -> TeamUsage:
             sa.select(keys.c.id, keys.c.owner).order_by(keys.c.created_at.desc())
         ).all()
     report, amounts = _report(request, days, None)
+    subjects = {key_id: QuotaSubject.key(usage_id(key_id)) for key_id, _ in items}
+    # 팀 사용량 읽기 권한은 서버·타인 예산에 대한 조회 권한을 포함하지 않는다.
+    budgets = {}
+    if request.state.can_manage_keys:
+        budgets = _budgets(request, [None, *subjects.values()])
+        report.daily_budget = budgets.get(None)
     summaries = [
         KeySummary(
             id=key_id if request.state.can_manage_keys else key_id.hex[:8],
             developer=owner,
-            usage=amounts.get(usage_id(key_id), Counts()).totals(),
+            usage=amounts.get(subjects[key_id].id, Counts()).totals(),
+            daily_budget=budgets.get(subjects[key_id]),
         )
         for key_id, owner in items
     ]

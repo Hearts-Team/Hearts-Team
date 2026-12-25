@@ -10,14 +10,21 @@ from datetime import date
 from time import monotonic
 from uuid import UUID, uuid4
 
-from app.contracts.agent_event import BedrockTiming, BedrockUsage, ModelUsage, RoleUsage
+from app.contracts.agent_event import (
+    BedrockTiming,
+    BedrockUsage,
+    BudgetAlert,
+    ModelUsage,
+    RoleUsage,
+)
 
 from .bedrock_limiter import BedrockQueueTimeout, RequestTiming, is_throttled, shared_limiter
-from .budget import NANO, BudgetExceeded, Limits, estimate, reserve
+from .budget import NANO, BudgetExceeded, estimate
 from .config import MAIL_ROLES, ModelRole, ModelRoutes
 from .key_usage import Counts, today
 from .logging import RunLog, Stage
 from .pricing import PRICES
+from .quota import QuotaManager, QuotaSubject
 
 
 def _count(value) -> bool:
@@ -156,10 +163,15 @@ class UsageTracker:
         routes: ModelRoutes | None = None,
         background: bool = False,
         log: RunLog | None = None,
+        quotas: QuotaManager | None = None,
+        quota_subject: QuotaSubject | None = None,
     ):
         self.run_id = log.run_id if log else run_id or uuid4()
         self.task_id = log.task_id if log else task_id or self.run_id
         self.log = log or RunLog(self.run_id, self.task_id)
+        # 예산 대상과 키별 통계는 독립적이다. Run이 재개할 때마다 다시 연결한다.
+        self.quotas = quotas or QuotaManager()
+        self.quota_subject = quota_subject
         self.meter: Callable[[date, str, str, Counts], None] | None = None
         self.routes = routes
         # SDK 객체는 요청 안에서만 재사용하고 체크포인트에는 저장하지 않는다.
@@ -170,6 +182,8 @@ class UsageTracker:
         if saved and saved.get("timing") is not None:
             self.timing = RequestTiming(**saved["timing"])
         saved = saved or {}
+        self._alert_day = saved.get("budget_day")
+        self._alerts = [BudgetAlert.model_validate(a) for a in saved.get("budget_alerts", [])]
         self.agent_calls = saved.get("agent_calls", 0)
         self.browser_calls = saved.get("browser_calls", 0)
         self.memory_calls = saved.get("memory_calls", 0)
@@ -183,8 +197,24 @@ class UsageTracker:
             (row["region"], row["model_id"]): _Model.restore(row) for row in saved.get("models", [])
         }
 
+    def add_alert(self, alert: BudgetAlert, day: date) -> None:
+        if day != today():
+            return
+        if self._alert_day != day.isoformat():
+            self._alerts.clear()
+            self._alert_day = day.isoformat()
+        if alert not in self._alerts:
+            self._alerts.append(alert)
+
+    @property
+    def budget_alerts(self) -> tuple[BudgetAlert, ...]:
+        # 승인 대기 중 자정이 지나면 전날 경고를 오늘 한도처럼 보여주지 않는다.
+        return tuple(self._alerts) if self._alert_day == today().isoformat() else ()
+
     def snapshot(self) -> dict:
         return {
+            "budget_day": self._alert_day,
+            "budget_alerts": [a.model_dump() for a in self.budget_alerts],
             "agent_calls": self.agent_calls,
             "browser_calls": self.browser_calls,
             "memory_calls": self.memory_calls,
@@ -315,6 +345,18 @@ def log_phase(stage: Stage, *, background: bool = False):
         yield tracker
 
 
+def _estimated_cost(model, messages, options) -> int:
+    rates = PRICES.get((model.region_name, model.model_id))
+    maximum = (
+        options.get("max_tokens")
+        or options.get("max_completion_tokens")
+        or getattr(model, "max_tokens", None)
+    )
+    if not rates or not maximum:
+        raise BudgetExceeded("unknown_price_or_limit")
+    return estimate(messages, options, maximum, rates)
+
+
 @asynccontextmanager
 async def transmission(model, messages, options):
     """실제 SDK 전송에만 한 번 적용한다. 스트림 종료·예외·취소에서도 정산한다."""
@@ -330,32 +372,23 @@ async def transmission(model, messages, options):
     started = monotonic()
     try:
         async with shared_limiter().request(model_id, timing=timing) as wait:
-            limits = Limits.load()
-            background = tracker.background or step.role in MAIL_ROLES
-            if limits and (background or limits.run is not None or limits.daily is not None):
-                rates = PRICES.get((region, model_id))
-                maximum = (
-                    options.get("max_tokens")
-                    or options.get("max_completion_tokens")
-                    or model.max_tokens
-                )
-                if not rates or not maximum:
-                    raise BudgetExceeded("unknown_price_or_limit")
-                reservation = await reserve(
-                    limits,
-                    tracker.run_id,
-                    background,
-                    estimate(messages, options, maximum, rates),
-                )
+            reservation = await tracker.quotas.reserve(
+                tracker.quota_subject,
+                run_id=tracker.run_id,
+                background=tracker.background or step.role in MAIL_ROLES,
+                amount=lambda: _estimated_cost(model, messages, options),
+            )
             with track_request(region, model_id, step=step, tracker=tracker) as response:
                 # 하위 요청이 겹쳐도 시작 시점의 전송 순번으로 정산한다.
-                sent_on = today()
+                sent_on = reservation.day if reservation else today()
                 attempt_number = step.attempts
                 yield wait, response
             status = "completed"
     except BudgetExceeded as exc:
         status = "deferred"
         error_code = str(exc)
+        if exc.alert:
+            tracker.add_alert(exc.alert, today())
         raise
     except BedrockQueueTimeout:
         status = "queue_timeout"
@@ -393,9 +426,17 @@ async def transmission(model, messages, options):
             sdk_ms=round(1000 * timing.sdk_response, 3),
             duration_ms=round(1000 * (monotonic() - started), 3),
         )
-        if reservation and cost is not None:
+        if reservation is not None:
             try:
-                await asyncio.to_thread(reservation.settle, cost)
+                alerts = await tracker.quotas.settle(reservation, cost)
+                for alert in alerts:
+                    tracker.add_alert(alert, reservation.day)
+                    tracker.log.event(
+                        "budget",
+                        alert.status,
+                        call_id=step.call_id,
+                        error_code="daily" if alert.scope == "server" else f"{alert.scope}_daily",
+                    )
             except BudgetExceeded as exc:
                 # 이미 받은 답변을 실패로 바꾸면 호출이 중복될 수 있다. 예약은 그대로 둔다.
                 tracker.log.event(

@@ -227,6 +227,16 @@ function summarize(run, event) {
   $("#tokens").textContent = tokens ?? "—";
   const cost = event.bedrock ? usageCost(event.bedrock) : usd(mock || skipped ? 0 : null);
   showAnswerUsage(run.answer, models, tokens, elapsed, cost, event.bedrock);
+  // 첫 전송 전에 차단되면 모델별 사용량이 없어도 예산 안내를 남긴다.
+  for (const alert of event.budget_alerts ?? []) {
+    const scope = { key: "이 API 키", user: "내 계정", server: "서버 전체" }[alert.scope];
+    const message = {
+      warning: "오늘 예산을 80% 이상 사용했습니다.",
+      exhausted: "오늘 예산 한도에 도달해 추가 모델 호출이 차단됩니다.",
+      insufficient: "오늘 남은 예산으로 이번 모델 호출에 필요한 금액을 예약할 수 없습니다.",
+    }[alert.status];
+    if (scope && message) append(run.answer, "div", scope + " · " + message, "budget-alert");
+  }
 }
 
 // 병렬 도구의 종료 순서가 달라져도 시작한 행을 갱신한다.
@@ -1109,12 +1119,26 @@ function openUsage(title, path) {
     }
   }
 
-  function line(parent, label, row) {
+  function dailyBudget(parent, budget, label) {
+    if (!budget) return;
+    const box = append(parent, "div", "", "daily-budget");
+    append(box, "b", label + " · 오늘 예산 (한국 시간)");
+    const amounts = ["한도 " + usd(budget.limit_usd), "사용 " + usd(budget.spent_usd)];
+    if (budget.reserved_usd) amounts.push("예약 " + usd(budget.reserved_usd));
+    amounts.push("잔액 " + usd(budget.remaining_usd));
+    append(box, "small", amounts.join(" · "));
+    if (budget.reserved_usd) append(box, "small", "예약액에는 진행 중이거나 비용이 미확인된 호출이 포함됩니다.");
+    if (budget.status === "warning") append(box, "small", "오늘 예산을 80% 이상 사용했습니다.", "usage-warning");
+    if (budget.status === "exhausted") append(box, "small", "오늘 한도 도달 · 추가 모델 호출이 차단됩니다.", "usage-warning");
+  }
+
+  function line(parent, label, row, budget) {
     const item = append(parent, "div", "", "usage-item");
     const headline = append(item, "div", "");
     append(headline, "strong", label);
     append(headline, "strong", number(row.total_tokens) + " 토큰 · " + usd(row.estimated_cost_usd));
     details(item, row);
+    dailyBudget(item, budget, "이 API 키");
   }
 
   async function load(button, days) {
@@ -1126,6 +1150,7 @@ function openUsage(title, path) {
       const data = await api(path + days);
       if (!result.isConnected) return;
       result.replaceChildren();
+      dailyBudget(result, data.daily_budget, data.keys ? "서버 전체" : "내 API 키");
       const dates = data.start_date === data.end_date ? data.start_date : data.start_date + " – " + data.end_date;
       append(result, "small", dates + " · 한국 시간");
       if (!data.persistent) append(result, "small", "서버를 시작한 이후의 사용량만 표시합니다.", "usage-warning");
@@ -1143,7 +1168,7 @@ function openUsage(title, path) {
       if (!total.requests) append(result, "p", "이 기간에 기록된 모델 요청이 없습니다.");
       if (data.keys) {
         append(result, "h3", "키별 사용량");
-        for (const key of data.keys) line(result, key.developer + " · " + key.id.slice(0, 8), key.usage);
+        for (const key of data.keys) line(result, key.developer + " · " + key.id.slice(0, 8), key.usage, key.daily_budget);
         if (!data.keys.length) append(result, "p", "발급한 키가 없습니다.");
       }
       if (data.models.length) {
