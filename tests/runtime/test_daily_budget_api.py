@@ -46,6 +46,7 @@ def test_web_api_share_key_limit_and_all_keys_share_server_limit(
     a = {"X-API-Key": first["api_key"], "X-Key-Id": second["id"]}
     b = {"X-API-Key": second["api_key"]}
     monkeypatch.setenv("HEARTS_LLM_KEY_DAILY_OVERRIDES", json.dumps({first["id"]: "0.25"}))
+    monkeypatch.setenv("HEARTS_TEAM_USAGE_KEY_ID", first["id"])
 
     with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as c:
         assert c.post("/login", headers=origin | a).status_code == 204
@@ -94,6 +95,12 @@ def test_web_api_share_key_limit_and_all_keys_share_server_limit(
         by_key = {row["id"]: row["daily_budget"] for row in team["keys"]}
         assert by_key[first["id"]]["status"] == "exhausted"
         assert by_key[second["id"]] == mine.json()["daily_budget"]
+
+        assert c.post("/login", headers=origin | a).status_code == 204
+        reader = c.get("/runs/usage/team?days=1").json()
+        assert reader["total"] == team["total"] and "daily_budget" not in reader
+        assert all("daily_budget" not in row for row in reader["keys"])
+        assert c.get("/runs/usage").json()["daily_budget"] == by_key[first["id"]]
 
 
 def test_answer_with_another_key_cannot_bypass_original_limit(

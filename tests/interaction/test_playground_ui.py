@@ -533,17 +533,28 @@ def test_my_activity_only_shows_safe_fields_and_deletes_one_item(playground):
     expect(page.locator("#detail")).to_be_empty()
 
 
-@pytest.mark.parametrize("admin", [False, True])
-def test_key_usage_dialog(playground, admin):
+@pytest.mark.parametrize(
+    ("viewer", "team", "path"),
+    [
+        ("member", False, "/runs/usage?days="),
+        ("reader", False, "/runs/usage?days="),
+        ("reader", True, "/runs/usage/team?days="),
+        ("admin", True, "/admin/developer/keys?usage_days="),
+    ],
+)
+def test_key_usage_dialog(playground, viewer, team, path):
     from playwright.sync_api import expect
 
     page, _, _ = playground
+    origin = "https://playground.example.invalid"
+    admin = viewer == "admin"
     base = "/admin" if admin else ""
     config = dict(
         default_mode="mock",
         shared=True,
         web_session=not admin,
         developer_keys=admin,
+        team_usage=viewer == "reader",
         tools=[],
         system_prompt="테스트",
         max_model_calls=2,
@@ -576,23 +587,20 @@ def test_key_usage_dialog(playground, admin):
             status="warning",
         ),
     )
+    if team:
+        key_id = "12345678-test" if admin else "12345678"
+        report["keys"] = [dict(developer="개발자", id=key_id, usage=total)]
+        if not admin:
+            report.pop("daily_budget")
     if admin:
-        report["keys"] = [
-            dict(
-                developer="개발자",
-                id="12345678-test",
-                usage=total,
-                daily_budget=dict(
-                    limit_usd=0, spent_usd=0, reserved_usd=0, remaining_usd=0, status="exhausted"
-                ),
-            )
-        ]
+        report["keys"][0]["daily_budget"] = dict(
+            limit_usd=0, spent_usd=0, reserved_usd=0, remaining_usd=0, status="exhausted"
+        )
         page.route("**/admin/", lambda route: route.fulfill(path=WEB / "index.html"))
-    path = base + ("/developer/keys?usage_days=" if admin else "/runs/usage?days=")
     page.route("**" + base + "/config", lambda route: route.fulfill(json=config))
-    page.route("**" + path + "30", lambda route: route.fulfill(json=report))
+    page.route(origin + path + "30", lambda route: route.fulfill(json=report))
     page.route(
-        "**" + path + "7",
+        origin + path + "7",
         lambda route: route.fulfill(
             json=report
             | {
@@ -607,21 +615,31 @@ def test_key_usage_dialog(playground, admin):
         ),
     )
     page.route(
-        "**" + path + "1", lambda route: route.fulfill(status=503, json={"detail": "조회 실패"})
+        origin + path + "1", lambda route: route.fulfill(status=503, json={"detail": "조회 실패"})
     )
-    page.goto("https://playground.example.invalid" + base + "/")
+    page.goto(origin + base + "/")
     page.locator("#connection.ready").wait_for()
     page.locator("#settings").click()
-    page.get_by_role("button", name=("팀" if admin else "내") + " API 키 사용량").click()
+    personal = page.get_by_role("button", name="내 API 키 사용량")
+    shared = page.get_by_role("button", name="팀 API 키 사용량")
+    expect(personal).to_have_count(int(not admin))
+    expect(shared).to_have_count(int(viewer != "member"))
+    expect(page.get_by_role("button", name="팀 API 키 관리")).to_have_count(int(admin))
+    with page.expect_request(origin + path + "30") as request:
+        (shared if team else personal).click()
+    assert request.value.method == "GET"
     panel = page.locator(".usage-report")
     expect(panel).to_contain_text("1,400")
     expect(panel).to_contain_text("gpt-6.1-terra")
     expect(panel).to_contain_text("캐시 절감 $0.000475")
-    expect(panel.get_by_text("개발자 · 12345678")).to_have_count(int(admin))
+    expect(panel.get_by_text("개발자 · 12345678", exact=True)).to_have_count(int(team))
     budget = panel.locator(".daily-budget").first
-    expect(budget).to_contain_text(("서버 전체" if admin else "내 API 키") + " · 오늘 예산")
-    expect(budget).to_contain_text("한도 $0.0025 · 사용 $0.002 · 예약 $0.0001 · 잔액 $0.0004")
-    expect(budget).to_contain_text("80% 이상")
+    if team and not admin:
+        expect(budget).to_have_count(0)
+    else:
+        expect(budget).to_contain_text(("서버 전체" if admin else "내 API 키") + " · 오늘 예산")
+        expect(budget).to_contain_text("한도 $0.0025 · 사용 $0.002 · 예약 $0.0001 · 잔액 $0.0004")
+        expect(budget).to_contain_text("80% 이상")
     if admin:
         expect(panel.locator(".usage-item .daily-budget")).to_contain_text("오늘 한도 도달")
     else:
@@ -629,6 +647,8 @@ def test_key_usage_dialog(playground, admin):
     assert panel.evaluate("element => element.scrollWidth <= element.clientWidth")
     panel.get_by_role("button", name="최근 7일").click()
     expect(panel).to_contain_text("비용 미확인 1건")
-    expect(budget).to_contain_text("잔액 $0.0004")
+    if admin or not team:
+        expect(budget).to_contain_text("잔액 $0.0004")
     panel.get_by_role("button", name="오늘").click()
     expect(panel).to_contain_text("조회 실패")
+    expect(panel.locator(".usage-summary, .usage-item")).to_have_count(0)

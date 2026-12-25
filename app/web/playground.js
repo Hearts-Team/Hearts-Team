@@ -1096,15 +1096,13 @@ $("#activities").onclick = () => {
   load();
 };
 
-function openUsage() {
-  const team = config.developer_keys;
-  const panel = openDialog(team ? "팀 API 키 사용량" : "내 API 키 사용량");
+function openUsage(title, path) {
+  const panel = openDialog(title);
   const root = append(panel, "div", "", "usage-report");
   const tabs = append(root, "div", "", "usage-period");
   const body = append(root, "div", "");
   body.setAttribute("aria-live", "polite");
   const number = n => n.toLocaleString("ko-KR");
-  const path = team ? "/developer/keys?usage_days=" : "/runs/usage?days=";
 
   function details(parent, row) {
     const parts = [
@@ -1152,7 +1150,7 @@ function openUsage() {
       const data = await api(path + days);
       if (!result.isConnected) return;
       result.replaceChildren();
-      dailyBudget(result, data.daily_budget, team ? "서버 전체" : "내 API 키");
+      dailyBudget(result, data.daily_budget, data.keys ? "서버 전체" : "내 API 키");
       const dates = data.start_date === data.end_date ? data.start_date : data.start_date + " – " + data.end_date;
       append(result, "small", dates + " · 한국 시간");
       if (!data.persistent) append(result, "small", "서버를 시작한 이후의 사용량만 표시합니다.", "usage-warning");
@@ -1168,7 +1166,7 @@ function openUsage() {
       }
       details(card, total);
       if (!total.requests) append(result, "p", "이 기간에 기록된 모델 요청이 없습니다.");
-      if (team) {
+      if (data.keys) {
         append(result, "h3", "키별 사용량");
         for (const key of data.keys) line(result, key.developer + " · " + key.id.slice(0, 8), key.usage, key.daily_budget);
         if (!data.keys.length) append(result, "p", "발급한 키가 없습니다.");
@@ -1192,11 +1190,14 @@ function openUsage() {
 $("#settings").onclick = () => {
   const panel = openDialog("실행 설정");
   if (!config) return append(panel, "p", "설정을 불러올 수 없습니다. 서버 연결을 확인하세요.");
-  if (config.web_session || config.developer_keys) {
-    const label = config.developer_keys ? "팀 API 키 사용량" : "내 API 키 사용량";
-    append(panel, "button", label + " →", "outline keys-link").onclick = openUsage;
-  }
-  if (config.developer_keys) {
+  const usageButton = (title, path) => {
+    append(panel, "button", title + " →", "outline keys-link").onclick = () => openUsage(title, path);
+  };
+  if (config.web_session) {
+    usageButton("내 API 키 사용량", "/runs/usage?days=");
+    if (config.team_usage) usageButton("팀 API 키 사용량", "/runs/usage/team?days=");
+  } else if (config.developer_keys) {
+    usageButton("팀 API 키 사용량", "/developer/keys?usage_days=");
     append(panel, "button", "팀 API 키 관리 →", "outline keys-link").onclick = openKeys;
   }
   const section = (name, content) => {

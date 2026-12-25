@@ -68,7 +68,7 @@ class UsagePeriod(BaseModel):
 
 
 class KeySummary(BaseModel):
-    id: UUID
+    id: UUID | Annotated[str, Field(pattern=r"^[0-9a-f]{8}$")]
     developer: str
     usage: UsageTotals
     daily_budget: DailyBudget | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -141,6 +141,43 @@ def personal_usage(request: Request, period: Annotated[UsagePeriod, Query()]) ->
     return report
 
 
+def _team_usage(request: Request, engine: sa.Engine, days: int) -> TeamUsage:
+    # 집계에는 발급 ID와 표시 이름만 필요하다. 폐기·만료된 키도 기간 내 사용량에 포함한다.
+    with engine.connect() as conn:
+        items = conn.execute(
+            sa.select(keys.c.id, keys.c.owner).order_by(keys.c.created_at.desc())
+        ).all()
+    report, amounts = _report(request, days, None)
+    subjects = {key_id: QuotaSubject.key(usage_id(key_id)) for key_id, _ in items}
+    # 팀 사용량 읽기 권한은 서버·타인 예산에 대한 조회 권한을 포함하지 않는다.
+    budgets = {}
+    if request.state.can_manage_keys:
+        budgets = _budgets(request, [None, *subjects.values()])
+        report.daily_budget = budgets.get(None)
+    summaries = [
+        KeySummary(
+            id=key_id if request.state.can_manage_keys else key_id.hex[:8],
+            developer=owner,
+            usage=amounts.get(subjects[key_id].id, Counts()).totals(),
+            daily_budget=budgets.get(subjects[key_id]),
+        )
+        for key_id, owner in items
+    ]
+    return TeamUsage(
+        **report.model_dump(),
+        keys=sorted(summaries, key=lambda row: row.usage.known_cost_usd, reverse=True),
+    )
+
+
+def install_team_usage(app: FastAPI, engine: sa.Engine) -> None:
+    # 웹 세션 전용이다. /api와 공유하는 실행 라우터에 등록하지 않는다.
+    @app.get("/runs/usage/team", include_in_schema=False)
+    def team_usage(request: Request, period: Annotated[UsagePeriod, Query()]) -> TeamUsage:
+        if not request.state.can_view_team_usage:
+            raise HTTPException(403, "팀 사용량 조회 권한이 필요합니다.")
+        return _team_usage(request, engine, period.days)
+
+
 def install_key_management(app: FastAPI, engine: sa.Engine) -> None:
     def require_admin(request: Request) -> None:
         if not request.state.can_manage_keys:
@@ -155,29 +192,11 @@ def install_key_management(app: FastAPI, engine: sa.Engine) -> None:
         request: Request,
         usage_days: Annotated[int | None, Query(ge=1, le=RETENTION_DAYS)] = None,
     ) -> list[KeyInfo] | TeamUsage:
+        if usage_days is not None:
+            return _team_usage(request, engine, usage_days)
         with engine.connect() as conn:
             rows = conn.execute(sa.select(*public_fields).order_by(keys.c.created_at.desc()))
-            items = [KeyInfo.model_validate(row) for row in rows.mappings()]
-        if usage_days is None:
-            return items
-        report, amounts = _report(request, usage_days, None)
-        subjects = {item.id: QuotaSubject.key(usage_id(item.id)) for item in items}
-        budgets = _budgets(request, [None, *subjects.values()])
-        report.daily_budget = budgets.get(None)
-        # 이름이 같거나 재발급된 키도 서로 다른 행이다. 소유자 정보는 조회할 때만 합친다.
-        summaries = [
-            KeySummary(
-                id=item.id,
-                developer=item.developer,
-                usage=amounts.get(subjects[item.id].id, Counts()).totals(),
-                daily_budget=budgets.get(subjects[item.id]),
-            )
-            for item in items
-        ]
-        return TeamUsage(
-            **report.model_dump(),
-            keys=sorted(summaries, key=lambda row: row.usage.known_cost_usd, reverse=True),
-        )
+            return [KeyInfo.model_validate(row) for row in rows.mappings()]
 
     @router.post("", status_code=201)
     def issue_key(body: KeyRequest) -> IssuedKey:
