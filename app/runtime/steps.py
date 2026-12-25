@@ -52,7 +52,7 @@ async def _call_tool(
     return result
 
 
-def _pending(state: AgentState) -> list[ToolCall]:
+def pending_calls(state: AgentState) -> list[ToolCall]:
     """마지막 모델 응답에 아직 대응하지 않은 호출만 원래 순서로 반환한다."""
     answered = set()
     for message in reversed(state["messages"]):
@@ -96,10 +96,10 @@ class ToolDispatcher:
     def route(state: AgentState) -> str:
         if step := state.get("step"):
             return "plan" if step["action"] is None else "execute"
-        return "more" if _pending(state) else "done"
+        return "more" if pending_calls(state) else "done"
 
     async def dispatch(self, state: AgentState, config: RunnableConfig, runtime: Runtime[RunTrace]):
-        pending = _pending(state)
+        pending = pending_calls(state)
         call = pending[0]
         spec = self.specs.get(call["name"])
         if spec is None or spec.needs_approval:
@@ -171,7 +171,7 @@ class ToolDispatcher:
         return await self.advance(state, runtime.context, execute=True)
 
     async def advance(self, state: AgentState, trace: RunTrace, *, execute: bool):
-        call = _pending(state)[0]
+        call = pending_calls(state)[0]
         step = state["step"]
         spec = self.specs.get(call["name"])
         if spec is None or spec.stepper is None or step["call_id"] != call["id"]:
