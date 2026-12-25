@@ -3,12 +3,16 @@
 import hashlib
 import re
 import secrets
+import sqlite3
 from datetime import UTC, datetime, timedelta
+from typing import Annotated
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
+
+from .key_usage import RETENTION_DAYS, Counts, UsageReport, UsageTotals, usage_id
 
 LIFETIME = timedelta(days=30)
 MAX_ACTIVE_KEYS = 5
@@ -51,6 +55,26 @@ class IssuedKey(KeyInfo):
     api_key: str
 
 
+class UsagePeriod(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    days: int = Field(
+        default=RETENTION_DAYS,
+        ge=1,
+        le=RETENTION_DAYS,
+        description="한국 시간으로 오늘을 포함한 최근 일수",
+    )
+
+
+class KeySummary(BaseModel):
+    id: UUID
+    developer: str
+    usage: UsageTotals
+
+
+class TeamUsage(UsageReport):
+    keys: list[KeySummary]
+
+
 def generate_key() -> str:
     return "hearts_dev_" + secrets.token_urlsafe(32)
 
@@ -82,6 +106,26 @@ def session_owner(engine: sa.Engine, key_id: UUID) -> str | None:
         return conn.scalar(sa.select(keys.c.owner).where(keys.c.id == key_id, active()))
 
 
+def _report(
+    request: Request, days: int, subject: UUID | None
+) -> tuple[UsageReport, dict[UUID, Counts]]:
+    try:
+        return request.state.storage.usage.report(days, subject)
+    except (OSError, sqlite3.Error):
+        raise HTTPException(503, "사용량 저장소에 연결할 수 없습니다.") from None
+
+
+def personal_usage(request: Request, period: Annotated[UsagePeriod, Query()]) -> UsageReport:
+    """같은 키로 시작한 웹·API 실행의 모델별 합계. 토큰 수는 확인된 수량이며
+    missing_usage_requests는 사용량이 누락된 횟수입니다. 단가나 사용량이 불확실하면
+    estimated_cost_usd는 null이고 known_cost_usd는 계산 가능한 금액만 합산합니다.
+    """
+    subject = getattr(request.state, "usage_key_id", None)
+    if subject is None:
+        raise HTTPException(403, "개인 API 키로 로그인해 주세요.")
+    return _report(request, period.days, subject)[0]
+
+
 def install_key_management(app: FastAPI, engine: sa.Engine) -> None:
     def require_admin(request: Request) -> None:
         if not request.state.can_manage_keys:
@@ -92,10 +136,29 @@ def install_key_management(app: FastAPI, engine: sa.Engine) -> None:
     )
 
     @router.get("")
-    def list_keys() -> list[KeyInfo]:
+    def list_keys(
+        request: Request,
+        usage_days: Annotated[int | None, Query(ge=1, le=RETENTION_DAYS)] = None,
+    ) -> list[KeyInfo] | TeamUsage:
         with engine.connect() as conn:
             rows = conn.execute(sa.select(*public_fields).order_by(keys.c.created_at.desc()))
-            return [KeyInfo.model_validate(row) for row in rows.mappings()]
+            items = [KeyInfo.model_validate(row) for row in rows.mappings()]
+        if usage_days is None:
+            return items
+        report, amounts = _report(request, usage_days, None)
+        # 이름이 같거나 재발급된 키도 서로 다른 행이다. 소유자 정보는 조회할 때만 합친다.
+        summaries = [
+            KeySummary(
+                id=item.id,
+                developer=item.developer,
+                usage=amounts.get(usage_id(item.id), Counts()).totals(),
+            )
+            for item in items
+        ]
+        return TeamUsage(
+            **report.model_dump(),
+            keys=sorted(summaries, key=lambda row: row.usage.known_cost_usd, reverse=True),
+        )
 
     @router.post("", status_code=201)
     def issue_key(body: KeyRequest) -> IssuedKey:

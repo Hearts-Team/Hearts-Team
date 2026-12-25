@@ -90,11 +90,13 @@ uv run --locked pytest -q -m 'not runtime_db' tests/runtime/test_logging.py --lo
 
 ## 키별 모델 사용량
 
+Playground와 API에서는 [키별 사용량 조회](developer-api.md#api-키별-모델-사용량)를 사용합니다. 아래 명령은 진단 로그를 분석할 때만 쓰며, 두 집계의 가명은 서로 다릅니다.
+
 ```bash
 docker compose logs --no-color --no-log-prefix --since 1h api 2>&1 | uv run --locked python -m tools.log_usage
 ```
 
 - [집계 도구](../tools/log_usage.py)는 입력 구간의 `llm` 이벤트 중 실제 전송(`attempt >= 1`)만 합산합니다. 동일한 실행·호출·시도 번호는 한 번만 셉니다. 상위 `model` 이벤트, 전송 전 보류(`attempt=0`), 정산 보류는 제외합니다. `requests_by_role`과 전체 `requests`에는 재시도가 포함됩니다.
-- `HEARTS_LOG_KEY_ID`의 기본값은 `0`입니다. 키별 집계를 켜지 않았거나 키가 없는 요청은 `key_id: null`로 묶입니다. 같은 키의 API와 웹 실행은 같은 가명으로 집계됩니다. 실행 소유권 검사는 기존 인증 경로를 따릅니다.
+- `HEARTS_LOG_KEY_ID`의 기본값은 `0`입니다. 진단 로그 가명을 켜지 않았거나 키가 없는 요청은 `key_id: null`로 묶입니다. 같은 키의 API와 웹 실행은 같은 가명으로 집계됩니다. 실행 소유권 검사는 기존 인증 경로를 따릅니다.
 - 토큰이나 단가가 일부라도 불확실하면 해당 합계는 `null`입니다. `missing_usage`와 `missing_cost`는 미확인 전송 건수입니다. 비용은 Gateway가 계산한 `cost_nano_usd`를 합친 뒤 달러로 환산합니다. 수집되지 않은 로그는 합계에 포함할 수 없습니다. 청구액 대조에는 공급자 내역을 사용하세요.
 - [Gateway](development.md#llm-gateway) 전송만 비용에 포함합니다. 임베딩, 전화, 음성 합성, 외부 도구 비용은 포함하지 않습니다.

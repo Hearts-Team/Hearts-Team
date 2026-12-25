@@ -10,6 +10,7 @@ DESCRIPTION = """**Authorize**에 개인 API 키 원문을 입력하세요. **Be
 새로고침하면 키가 지워집니다.
 
 **GET /api/config**에서 **Try it out → Execute**로 인증을 확인하세요.
+**GET /api/runs/usage**에서 현재 키의 웹·API 사용량과 캐시 반영 예상 비용을 조회합니다.
 **POST /api/runs** 응답의 **run_id**로 결과를 조회하거나 실행을 취소할 수 있습니다.
 Swagger에서는 SSE 결과가 실행 종료 후 한 번에 표시됩니다.
 실행 상태가 **waiting_clarification**이면 GET으로 질문을 확인하고 **/answer**로 답하세요.

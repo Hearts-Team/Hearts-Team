@@ -485,3 +485,79 @@ def test_my_activity_only_shows_safe_fields_and_deletes_one_item(playground):
     page.keyboard.press("Escape")
     expect(panel).to_be_hidden()
     expect(page.locator("#detail")).to_be_empty()
+
+
+@pytest.mark.parametrize("admin", [False, True])
+def test_key_usage_dialog(playground, admin):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    base = "/admin" if admin else ""
+    config = dict(
+        default_mode="mock",
+        shared=True,
+        web_session=not admin,
+        developer_keys=admin,
+        tools=[],
+        system_prompt="테스트",
+        max_model_calls=2,
+        max_tool_calls=1,
+    )
+    total = dict(
+        requests=2,
+        retries=1,
+        input_tokens=1000,
+        output_tokens=400,
+        total_tokens=1400,
+        cache_read_tokens=500,
+        cache_write_tokens=0,
+        estimated_cost_usd=0.002525,
+        cache_savings_usd=0.000475,
+        missing_usage_requests=0,
+        unpriced_requests=0,
+    )
+    report = dict(
+        start_date="2026-01-01",
+        end_date="2026-01-30",
+        persistent=True,
+        total=total,
+        models=[dict(model_id="gpt-6.1-terra", **total)],
+    )
+    if admin:
+        report["keys"] = [dict(developer="개발자", id="12345678-test", usage=total)]
+        page.route("**/admin/", lambda route: route.fulfill(path=WEB / "index.html"))
+    path = base + ("/developer/keys?usage_days=" if admin else "/runs/usage?days=")
+    page.route("**" + base + "/config", lambda route: route.fulfill(json=config))
+    page.route("**" + path + "30", lambda route: route.fulfill(json=report))
+    page.route(
+        "**" + path + "7",
+        lambda route: route.fulfill(
+            json=report
+            | {
+                "total": dict(
+                    total,
+                    estimated_cost_usd=None,
+                    unpriced_requests=1,
+                    known_cost_usd=0.001,
+                    missing_usage_requests=1,
+                )
+            }
+        ),
+    )
+    page.route(
+        "**" + path + "1", lambda route: route.fulfill(status=503, json={"detail": "조회 실패"})
+    )
+    page.goto("https://playground.example.invalid" + base + "/")
+    page.locator("#connection.ready").wait_for()
+    page.locator("#settings").click()
+    page.get_by_role("button", name=("팀" if admin else "내") + " API 키 사용량").click()
+    panel = page.locator(".usage-report")
+    expect(panel).to_contain_text("1,400")
+    expect(panel).to_contain_text("gpt-6.1-terra")
+    expect(panel).to_contain_text("캐시 절감 $0.000475")
+    expect(panel.get_by_text("개발자 · 12345678")).to_have_count(int(admin))
+    assert panel.evaluate("element => element.scrollWidth <= element.clientWidth")
+    panel.get_by_role("button", name="최근 7일").click()
+    expect(panel).to_contain_text("비용 미확인 1건")
+    panel.get_by_role("button", name="오늘").click()
+    expect(panel).to_contain_text("조회 실패")

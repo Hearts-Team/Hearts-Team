@@ -20,6 +20,7 @@ def test_runs_share_their_own_config_auth_group(prefix):
     assert len(group) == 1
     assert matching(prefix + "/runs") == group
     assert matching(prefix + "/runs/activities") == group
+    assert matching(prefix + "/runs/usage") == group
     assert matching(f"{prefix}/runs/activities/{RUN_ID}") == group
     run = f"{prefix}/runs/{RUN_ID}"
     for suffix in ("", "/events", "/cancel", "/decision", "/answer", "/retry", "/steps/1"):

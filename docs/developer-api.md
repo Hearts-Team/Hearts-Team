@@ -52,6 +52,27 @@ with hearts_client() as client:
 실행, 조회, SSE 구독, 취소 요청에 모두 `X-API-Key`를 자동으로 넣는다. 키를 교체하면 클라이언트를 다시 만든다.
 이 설정은 로컬 Python 클라이언트에만 적용된다. 공용 Playground 로그인과 Preview의 Bearer 인증은 별도다.
 
+## API 키별 모델 사용량
+
+Playground의 **실행 설정 → 내 API 키 사용량**에서 오늘, 최근 7일, 최근 30일을 선택한다.
+같은 키로 시작한 웹과 API 실행을 합산한다. 발급 이름이 같아도 새 키는 별도로 집계한다.
+Swagger의 `GET /api/runs/usage`도 현재 인증한 키의 합계만 반환한다. `days`는 한국 시간으로 오늘을 포함한 1~30일이며 생략하면 30일이다.
+
+```python
+from examples.hearts_api import hearts_client
+
+with hearts_client() as client:
+    usage = client.get("/api/runs/usage", params={"days": 7}).raise_for_status().json()
+    print(usage["total"]["total_tokens"], usage["total"]["estimated_cost_usd"])
+    for model in usage["models"]:
+        print(model["model_id"], model["input_tokens"], model["output_tokens"])
+```
+
+지정 관리자는 `/admin/`에서 **실행 설정 → 팀 API 키 사용량**을 연다.
+`GET /admin/developer/keys?usage_days=7`은 팀 합계, 모델 합계, 키 목록을 반환한다.
+`keys[]`의 `id`는 키 관리 화면의 발급 ID다. 폐기·만료된 키와 사용하지 않은 키도 포함한다.
+`usage_days`를 생략하면 기존 키 관리 목록만 반환한다. [항목별 계산 기준](interfaces.md#api-키별-사용량-조회)과 [보관 방식](privacy.md#키별-사용량)을 참고한다.
+
 ## 호출 예시
 
 Postman에서는 Authorization의 API Key 유형에 이름 `X-API-Key`를 지정하고 Header에 추가한다.

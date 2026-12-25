@@ -190,6 +190,19 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#eef1f6; border-r
   h1 { font-size:12px }
 }
 .keys-link { width:100%; margin-bottom:18px }
+.usage-report { font-variant-numeric:tabular-nums; overflow-wrap:anywhere }
+.usage-period { display:grid; grid-template-columns:repeat(3,1fr); gap:4px; background:var(--panel); padding:4px; border-radius:12px; margin-bottom:14px }
+.usage-period button { min-height:36px; color:#666e80 }
+.usage-period button[aria-pressed=true] { color:var(--ink); background:white; font-weight:650; box-shadow:0 1px 4px #16254220 }
+.usage-report small { display:block; color:#606878; margin-top:3px; font-size:13px }
+.usage-report .usage-warning { color:#a94a16 }
+.usage-summary { background:var(--panel); border-radius:14px; margin:12px 0 20px; padding:16px }
+.usage-summary > div,.usage-item > div { display:flex; flex-wrap:wrap; gap:4px 16px; justify-content:space-between }
+.usage-summary > div { margin-bottom:10px }
+.usage-summary strong { font-size:21px; letter-spacing:-.035em }
+.usage-item { border-top:1px solid var(--line); margin-top:8px; padding:12px 0 6px }
+.usage-item:last-of-type { margin-bottom:14px }
+.usage-item + h3 { margin-top:16px }
 .keys form { padding:8px 10px 8px 14px; min-height:54px; border-radius:12px; margin-bottom:16px }
 .keys input { flex:1; min-width:0; font:inherit; border:0; outline:0 }
 .keys-row { display:flex; align-items:center; justify-content:space-between; gap:10px; border-top:1px solid var(--line); padding:14px 0; overflow-wrap:anywhere }

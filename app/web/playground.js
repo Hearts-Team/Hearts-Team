@@ -1086,9 +1086,91 @@ $("#activities").onclick = () => {
   load();
 };
 
+function openUsage() {
+  const team = config.developer_keys;
+  const panel = openDialog(team ? "팀 API 키 사용량" : "내 API 키 사용량");
+  const root = append(panel, "div", "", "usage-report");
+  const tabs = append(root, "div", "", "usage-period");
+  const body = append(root, "div", "");
+  body.setAttribute("aria-live", "polite");
+  const number = n => n.toLocaleString("ko-KR");
+  const path = team ? "/developer/keys?usage_days=" : "/runs/usage?days=";
+
+  function details(parent, row) {
+    const parts = [
+      "입력 " + number(row.input_tokens), "출력 " + number(row.output_tokens),
+      "모델 요청 " + number(row.requests) + "회", "재시도 " + number(row.retries) + "회",
+    ];
+    append(parent, "small", parts.join(" · "));
+    if (row.cache_read_tokens || row.cache_write_tokens) append(parent, "small", cacheDetails(row));
+    if (row.missing_usage_requests) {
+      append(parent, "small", "토큰 미확인 " + row.missing_usage_requests + "건은 합계에서 제외했습니다.", "usage-warning");
+    }
+    if (row.unpriced_requests) {
+      append(parent, "small", "비용 미확인 " + row.unpriced_requests + "건 · 계산 가능한 금액 " + usd(row.known_cost_usd), "usage-warning");
+    }
+  }
+
+  function line(parent, label, row) {
+    const item = append(parent, "div", "", "usage-item");
+    const headline = append(item, "div", "");
+    append(headline, "strong", label);
+    append(headline, "strong", number(row.total_tokens) + " 토큰 · " + usd(row.estimated_cost_usd));
+    details(item, row);
+  }
+
+  async function load(button, days) {
+    for (const choice of tabs.children) choice.setAttribute("aria-pressed", choice === button);
+    const result = document.createElement("div");
+    body.replaceChildren(result);
+    result.textContent = "사용량을 불러오는 중입니다.";
+    try {
+      const data = await api(path + days);
+      if (!result.isConnected) return;
+      result.replaceChildren();
+      const dates = data.start_date === data.end_date ? data.start_date : data.start_date + " – " + data.end_date;
+      append(result, "small", dates + " · 한국 시간");
+      if (!data.persistent) append(result, "small", "서버를 시작한 이후의 사용량만 표시합니다.", "usage-warning");
+      const total = data.total;
+      const card = append(result, "div", "", "usage-summary");
+      const values = append(card, "div", "");
+      for (const [label, value] of [
+        ["예상 비용", usd(total.estimated_cost_usd)], ["확인된 토큰", number(total.total_tokens)],
+      ]) {
+        const metric = append(values, "div", "");
+        append(metric, "small", label);
+        append(metric, "strong", value);
+      }
+      details(card, total);
+      if (!total.requests) append(result, "p", "이 기간에 기록된 모델 요청이 없습니다.");
+      if (team) {
+        append(result, "h3", "키별 사용량");
+        for (const key of data.keys) line(result, key.developer + " · " + key.id.slice(0, 8), key.usage);
+        if (!data.keys.length) append(result, "p", "발급한 키가 없습니다.");
+      }
+      if (data.models.length) {
+        append(result, "h3", "모델별 사용량");
+        for (const model of data.models) line(result, model.model_id, model);
+      }
+      append(result, "small", "최근 30일간 개인 키로 시작한 Playground와 API 요청 중 선택한 기간의 합계입니다. 캐시 토큰은 입력에 포함되며, 예상 비용은 실제 청구액과 다를 수 있습니다.");
+    } catch (err) {
+      result.textContent = err.message;
+    }
+  }
+  for (const [days, label] of [[1, "오늘"], [7, "최근 7일"], [30, "최근 30일"]]) {
+    const button = append(tabs, "button", label);
+    button.onclick = () => load(button, days);
+  }
+  tabs.lastElementChild.click();
+}
+
 $("#settings").onclick = () => {
   const panel = openDialog("실행 설정");
   if (!config) return append(panel, "p", "설정을 불러올 수 없습니다. 서버 연결을 확인하세요.");
+  if (config.web_session || config.developer_keys) {
+    const label = config.developer_keys ? "팀 API 키 사용량" : "내 API 키 사용량";
+    append(panel, "button", label + " →", "outline keys-link").onclick = openUsage;
+  }
   if (config.developer_keys) {
     append(panel, "button", "팀 API 키 관리 →", "outline keys-link").onclick = openKeys;
   }
