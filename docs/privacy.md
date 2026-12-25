@@ -25,7 +25,7 @@ Hearts가 어떤 정보를 저장하고, 어디로 보내고, 언제 지우는�
 
 - `RUNTIME_DATABASE_URL`을 설정하지 않으면 `runtime` 스키마 대신 서버 메모리에 저장하며 재시작하면 사라집니다. [실행 상태 저장](development.md#실행-상태-저장)
 - `runtime` 스키마는 [백업](postgres-backup.md)에서 제외합니다.
-- 받은 소식을 판단하는 [proactivity 코드](../app/proactivity/inbox.py)는 아직 서버에서 실행하지 않습니다.
+- 새 소식을 수집하고 판단하는 [proactivity 코드](../app/proactivity/scheduler.py)는 아직 서버에서 실행하지 않습니다. [개발자 컴퓨터에서 테스트 계정으로 실행](development.md#새-메일을-정해진-간격으로-확인하고-판단하기)하면 메일의 제목과 보낸 사람, 판단 결과를 `secrets/proactivity.db`에 저장하고 AWS Bedrock의 대화 모델에 보냅니다. 원본은 판단하고 30일이 지나면 지웁니다.
 
 ### 기억
 

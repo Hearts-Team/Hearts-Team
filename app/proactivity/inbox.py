@@ -151,6 +151,22 @@ signals = sa.Table(
     sa.Column("attempts", sa.Integer, nullable=False),
     sa.Column("found_at", _UtcDateTime, nullable=False),
 )
+# 연결된 계정과 서비스마다 어디까지 읽었는가.
+cursors = sa.Table(
+    "proactivity_cursors",
+    metadata,
+    # 계정 ID가 없을 수 있어 범위와 서비스를 이어 붙인 글을 키로 쓴다.
+    sa.Column("key", sa.Text, primary_key=True),
+    sa.Column("user_id", sa.Uuid, nullable=False),
+    sa.Column("assistant_id", sa.Uuid, nullable=False),
+    sa.Column("account_id", sa.Uuid),
+    # 뜻은 그 서비스의 수집기만 안다. 크기를 비교하지 않는다.
+    sa.Column("cursor", sa.Text, nullable=False),
+    # 이 시각까지 온 소식은 모두 가져왔다.
+    sa.Column("collected_until", _UtcDateTime, nullable=False),
+    # 이력이 지워져 가져오지 못한 소식이 있을 수 있는 때.
+    sa.Column("lost_at", _UtcDateTime),
+)
 
 
 class Outcome(StrEnum):
@@ -265,6 +281,10 @@ def _belongs_to(scope: Scope) -> sa.ColumnElement[bool]:
     )
 
 
+def _cursor_key(scope: Scope, source: str) -> str:
+    return f"{scope.user_id}/{scope.assistant_id}/{scope.account_id}/{source}"
+
+
 class Inbox:
     def __init__(self, engine: sa.Engine, now: Callable[[], datetime] = lambda: datetime.now(UTC)):
         self._engine = engine
@@ -275,26 +295,76 @@ class Inbox:
 
         오류 없이 끝나면 모두 저장된 것이다. 오류가 나면 하나도 저장되지 않으므로 다시 보내면 된다.
         """
-        incoming = {event.event_id: event for event in events}
         with self._engine.begin() as conn:
-            known = set(
-                conn.scalars(
-                    sa.select(notices.c.event_id).where(notices.c.event_id.in_(list(incoming)))
-                )
+            return self._add(conn, events)
+
+    def _add(self, conn: sa.Connection, events: Iterable[Event]) -> int:
+        incoming = {event.event_id: event for event in events}
+        known = set(
+            conn.scalars(
+                sa.select(notices.c.event_id).where(notices.c.event_id.in_(list(incoming)))
             )
-            rows = [
-                {
-                    **event.model_dump(exclude={"scope"}),
-                    **event.scope.model_dump(),
-                    "received_at": self._now(),
-                    "attempts": 0,
-                }
-                for event_id, event in incoming.items()
-                if event_id not in known
-            ]
-            if rows:
-                conn.execute(notices.insert(), rows)
+        )
+        rows = [
+            {
+                **event.model_dump(exclude={"scope"}),
+                **event.scope.model_dump(),
+                "received_at": self._now(),
+                "attempts": 0,
+            }
+            for event_id, event in incoming.items()
+            if event_id not in known
+        ]
+        if rows:
+            conn.execute(notices.insert(), rows)
         return len(rows)
+
+    def cursor(self, scope: Scope, source: str) -> str | None:
+        """그 계정의 서비스를 어디까지 읽었는지. 읽은 적이 없으면 None을 돌려준다."""
+        query = sa.select(cursors.c.cursor).where(cursors.c.key == _cursor_key(scope, source))
+        with self._engine.connect() as conn:
+            return conn.scalar(query)
+
+    def advance(
+        self,
+        scope: Scope,
+        source: str,
+        events: Iterable[Event],
+        before: str | None,
+        after: str,
+        until: datetime,
+        lost: bool = False,
+    ) -> int | None:
+        """before부터 읽은 소식과 다음에 읽을 위치를 함께 저장하고 처음 받은 소식의 수를 돌려준다.
+
+        둘 중 하나만 저장되는 일은 없다. 읽는 동안 계정 연결을 끊었거나 다른 실행이 먼저 읽었으면
+        아무것도 저장하지 않고 None을 돌려준다.
+        """
+        key = _cursor_key(scope, source)
+        values = {"cursor": after, "collected_until": until} | ({"lost_at": until} if lost else {})
+        with self._engine.begin() as conn:
+            if before is None:
+                conn.execute(cursors.insert().values(key=key, **scope.model_dump(), **values))
+            elif not conn.execute(
+                cursors.update()
+                .where(cursors.c.key == key, cursors.c.cursor == before)
+                .values(**values)
+            ).rowcount:
+                return None
+            return self._add(conn, events)
+
+    def collected_until(self, scope: Scope, source: str) -> datetime | None:
+        """그 계정의 서비스에서 언제까지 온 소식을 빠짐없이 가져왔는지. 모르면 None을 돌려준다.
+
+        이력이 지워져 놓친 소식에 답장이 있었을 수 있다. 오래된 일을 새로 꺼내지 않게 될 때까지는
+        모른다고 한다.
+        """
+        query = sa.select(cursors).where(cursors.c.key == _cursor_key(scope, source))
+        with self._engine.connect() as conn:
+            row = conn.execute(query).mappings().one_or_none()
+        if row is None or (row["lost_at"] and row["lost_at"] > self._now() - STALE_AFTER):
+            return None
+        return row["collected_until"]
 
     async def judge(
         self,
@@ -567,8 +637,10 @@ class Inbox:
             ).rowcount
 
     def forget(self, scope: Scope) -> int:
-        """연결을 끊은 계정의 원본, 결과, 기록을 모두 지운다."""
+        """연결을 끊은 계정의 원본, 결과, 기록과 읽던 위치를 모두 지운다."""
+        account = (cursors.c[name] == value for name, value in scope.model_dump().items())
         with self._engine.begin() as conn:
+            conn.execute(cursors.delete().where(*account))
             touched = list(
                 conn.scalars(
                     sa.select(notices.c.case_id)
