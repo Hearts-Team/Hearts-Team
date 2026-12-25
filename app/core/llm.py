@@ -5,15 +5,14 @@ from langchain_aws import ChatBedrockConverse
 from langchain_core.messages import ToolMessage
 from langchain_openai import ChatOpenAI
 
-from .bedrock_limiter import shared_limiter
 from .config import (
-    OPENAI_MODEL_ID,
     SEARCH_ANSWER_MAX_TOKENS,
     BedrockConfig,
     BedrockPreset,
     openai_api_key,
+    openai_model_id,
 )
-from .usage import current_timing, track_request
+from .usage import transmission
 
 
 class _LimitedModel:
@@ -31,22 +30,20 @@ class _LimitedModel:
             if message.name == "web_search":
                 kwargs.setdefault("max_tokens", SEARCH_ANSWER_MAX_TOKENS)
                 break
-        async with shared_limiter().request(self.model_id, timing=current_timing()) as wait:
-            with track_request(self.region_name, self.model_id) as usage:
-                result = await wait(
-                    super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
-                )
-                if result.generations:
-                    usage.observe(result.generations[0].message)
-                return result
+        async with transmission(self, messages, kwargs) as (wait, usage):
+            result = await wait(
+                super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+            )
+            if result.generations:
+                usage.observe(result.generations[0].message)
+            return result
 
     async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
-        async with shared_limiter().request(self.model_id, timing=current_timing()) as wait:
-            with track_request(self.region_name, self.model_id) as usage:
-                chunks = super()._astream(messages, stop=stop, run_manager=run_manager, **kwargs)
-                while (chunk := await wait(anext(chunks, None))) is not None:
-                    usage.observe(chunk.message)
-                    yield chunk
+        async with transmission(self, messages, kwargs) as (wait, usage):
+            chunks = super()._astream(messages, stop=stop, run_manager=run_manager, **kwargs)
+            while (chunk := await wait(anext(chunks, None))) is not None:
+                usage.observe(chunk.message)
+                yield chunk
 
 
 class _LimitedBedrock(_LimitedModel, ChatBedrockConverse):
@@ -75,10 +72,10 @@ class _LimitedOpenAI(_LimitedModel, ChatOpenAI):
         return super().with_structured_output(schema, **kwargs)
 
 
-def create_openai_model() -> ChatOpenAI:
+def create_openai_model(*, model_id: str | None = None) -> ChatOpenAI:
     """도구 호출 이력은 서버의 체크포인트에서 복원한다. SDK의 중복 재시도는 끈다."""
     return _LimitedOpenAI(
-        model=OPENAI_MODEL_ID,
+        model=model_id or openai_model_id(),
         api_key=openai_api_key(),
         base_url="https://api.openai.com/v1",
         use_responses_api=True,
@@ -93,10 +90,10 @@ def create_openai_model() -> ChatOpenAI:
 
 
 def create_bedrock_model(
-    *, browser: bool = False, preset: BedrockPreset | None = None
+    *, browser: bool = False, preset: BedrockPreset | None = None, model_id: str | None = None
 ) -> ChatBedrockConverse:
     """로컬에서는 AWS_PROFILE을, 배포 환경에서는 실행 역할을 사용할 수 있다."""
-    settings = BedrockConfig.from_env(browser=browser, preset=preset)
+    settings = BedrockConfig.from_env(browser=browser, preset=preset, model_id=model_id)
     model = _LimitedBedrock(
         model_id=settings.model_id,
         region_name=settings.region,

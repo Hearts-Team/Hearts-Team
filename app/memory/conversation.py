@@ -14,6 +14,7 @@ from langgraph.store.base import BaseStore
 from pydantic import BaseModel
 
 from app.contracts import Context, Memory, Task, TaskSource
+from app.core.budget import BudgetExceeded
 
 from .extraction import SEOUL, extract
 from .retrieval import build_context
@@ -174,6 +175,8 @@ async def _choose(
         # 지운 뒤 다시 고르면 같은 번호가 다른 기억을 가리킨다. 저장하지 못하면 바꾸지 않는다.
         if save and (plan.remember or plan.forget):
             await save(plan, None)
+    except BudgetExceeded:
+        raise
     except Exception as exc:
         # 저장하지 못해도 답변은 한다. 오류 본문에는 사용자의 말이 들어갈 수 있다.
         logger.warning("기억할 말 고르기 실패 (%s)", type(exc).__name__)

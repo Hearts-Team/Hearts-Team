@@ -27,15 +27,19 @@ from app.contracts import (
     TaskStatus,
 )
 from app.contracts.interfaces import ToolSpec
+from app.core import gateway
 from app.core.config import (
     BEDROCK_THROTTLE_DELAYS,
     MEMORY_ANSWER_MAX_TOKENS,
     BedrockConfigError,
     BedrockPreset,
+    ModelRole,
+    ModelRoutes,
     OpenAIConfigError,
     bedrock_preset,
 )
 from app.core.throttling import failure_code
+from app.core.usage import UsageTracker, active_usage, using
 from app.integration import public_tools
 from app.integration.connectors import search as search_provider
 from app.interaction import web_search
@@ -130,6 +134,7 @@ class RunRecord(BaseModel):
     mode: Mode
     # 기존 기록에는 선택값이 없으므로 기존 Bedrock 설정을 사용한다.
     bedrock_preset: BedrockPreset | None = None
+    routes: ModelRoutes | None = None
     voice_character: VoiceCharacter | None
     approval: Approval | None
     clarification: Clarification | None = None
@@ -151,15 +156,8 @@ def build_model(mode: Mode | BedrockPreset):
     if mode == "mock":
         return DemoModel()
 
-    from app.core.llm import create_bedrock_model, create_openai_model
-
-    if mode == "openai":
-        return create_openai_model()
-    if mode in ("ergo", "nova"):
-        return create_bedrock_model(preset=mode)
-    if mode == "bedrock":
-        return create_bedrock_model()
-    raise ValueError("알 수 없는 모델 모드입니다.")
+    tracker = active_usage.get()
+    return gateway.build(ModelRole.AGENT, (tracker and tracker.routes) or ModelRoutes.load(mode))
 
 
 class Run:
@@ -182,6 +180,7 @@ class Run:
         task = Task(task_id=uuid4(), scope=scope, source="user", goal=message)
         self._setup(uuid4(), task, mode, voice_character if voice else None, phone, storage)
         self.bedrock_preset = bedrock_preset() if mode == "bedrock" else None
+        self.routes = ModelRoutes.load(self.bedrock_preset or self.mode)
         self._launch()
 
     def _setup(
@@ -229,6 +228,9 @@ class Run:
         run = cls.__new__(cls)
         run._setup(record.run_id, record.task, record.mode, record.voice_character, phone, storage)
         run.bedrock_preset = record.bedrock_preset
+        run.routes = record.routes or ModelRoutes.load(
+            record.bedrock_preset or record.mode, legacy=True
+        )
         run.restored = True
         run.events = record.events
         run.previews = record.previews
@@ -259,7 +261,11 @@ class Run:
                 if self.result is not None:  # 이전 작업이 저장 중 실패하거나 취소됨
                     return
             await slot.wait()
-            await self._execute()
+            self.trace = self.trace or RunTrace(self.task, self._record, run_id=self.id)
+            tracker = self.trace.usage or UsageTracker(run_id=self.id, task_id=self.task.task_id)
+            tracker.routes = self.routes
+            with using(tracker):
+                await self._execute()
 
         self.worker = asyncio.create_task(execute())
         # 코루틴에 진입하기 전에 취소돼도 반환한다.
@@ -366,6 +372,7 @@ class Run:
             task=self.task,
             mode=self.mode,
             bedrock_preset=self.bedrock_preset,
+            routes=self.routes,
             voice_character=self.voice_character,
             approval=self.approval,
             clarification=self.clarification,
@@ -556,7 +563,6 @@ class Run:
                 allow_clarification=True,
                 throttle_delays=BEDROCK_THROTTLE_DELAYS if self.mode != "mock" else (),
             )
-            self.trace = self.trace or RunTrace(self.task, self._record, run_id=self.id)
             output = (
                 VoiceOutput(
                     self._output, synthesize=self.mode != "mock", character=self.voice_character
@@ -605,9 +611,9 @@ class Run:
         except Exception as exc:
             logger.warning("Agent 실행 실패 (%s)", type(exc).__name__)
             error = "Agent 실행에 실패했습니다."
-            if self.mode == "openai" and not self.events:
+            if self.mode == "openai" and not self.trace.model_calls:
                 error = "OpenAI를 시작할 수 없습니다. 서버 설정을 확인하세요."
-            elif self.mode == "bedrock" and not self.events:
+            elif self.mode == "bedrock" and not self.trace.model_calls:
                 error = "Bedrock을 시작할 수 없습니다. 서버의 AWS 인증 설정을 확인하세요."
             await self._finish(TaskStatus.FAILED, error)
 

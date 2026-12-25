@@ -24,6 +24,7 @@ REASONS = {
     "model_limit": "브라우저 판단 횟수 한도에 도달했어요",
     "model_error": "브라우저 모델이 응답하지 못했어요",
     "model_denied": "브라우저 모델 호출 권한을 확인해 주세요",
+    "model_budget": "모델 비용 예산을 확보하지 못해 브라우저 판단을 중단했어요",
     "model_queue_timeout": "브라우저 모델의 전송 대기 한도를 넘겼어요",
     "model_busy": "브라우저 모델의 요청이 일시적으로 제한됐어요",
     "model_timeout": "다음 동작을 판단하는 시간이 초과됐어요",

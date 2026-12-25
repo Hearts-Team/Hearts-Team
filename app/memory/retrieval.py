@@ -9,7 +9,8 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
 from app.contracts import Context, Memory, Task
-from app.core.throttling import retry_throttled
+from app.core import gateway
+from app.core.config import ModelRole
 
 from .store import is_active
 
@@ -63,13 +64,14 @@ async def build_context(
         ],
     }
     messages = [SystemMessage(SELECT_PROMPT), HumanMessage(json.dumps(request, ensure_ascii=False))]
-    structured = model.with_structured_output(Selection)
-    selection = await retry_throttled(
-        lambda: structured.ainvoke(messages, max_tokens=SELECT_MAX_TOKENS), throttle_delays
+    selection = await gateway.structured(
+        role=ModelRole.MEMORY_SELECT,
+        schema=Selection,
+        model=model,
+        messages=messages,
+        max_tokens=SELECT_MAX_TOKENS,
+        delays=throttle_delays,
     )
-    if selection is None:
-        # 고르지 못한 것을 "관련된 기억 없음"으로 바꾸지 않는다.
-        raise RuntimeError("모델이 기억 선별 결과를 반환하지 않았습니다.")
 
     chosen = set(selection.ids)
     return Context(scope=task.scope, memories=[m for i, m in enumerate(usable, 1) if i in chosen])

@@ -36,7 +36,7 @@ async def main(question: str, *, bedrock: bool = False, openai: bool = False) ->
 
     model: BaseChatModel
     if openai:
-        from app.core.config import OPENAI_MODEL_ID, OpenAIConfigError
+        from app.core.config import OpenAIConfigError, openai_model_id
         from app.core.llm import create_openai_model
 
         try:
@@ -44,7 +44,7 @@ async def main(question: str, *, bedrock: bool = False, openai: bool = False) ->
         except OpenAIConfigError as exc:
             print(f"OpenAI 설정 오류. {exc}", file=sys.stderr)
             return 1
-        print(f"① OpenAI     {OPENAI_MODEL_ID}")
+        print(f"① OpenAI     {openai_model_id()}")
     elif bedrock:
         from botocore.exceptions import BotoCoreError, ClientError
 

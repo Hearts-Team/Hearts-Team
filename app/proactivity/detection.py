@@ -26,8 +26,11 @@ from pydantic import (
 )
 
 from app.contracts import Event
+from app.core import gateway
 from app.core.bedrock_limiter import BedrockQueueTimeout, defer_retry, is_throttled, wait_scope
-from app.core.usage import UsageTracker, active_usage, model_step
+from app.core.budget import BudgetExceeded
+from app.core.config import ModelRole
+from app.core.usage import UsageTracker, active_usage, using
 
 logger = logging.getLogger(__name__)
 
@@ -335,6 +338,8 @@ def _messages(notice: Notice) -> list[tuple[str, str]]:
 
 
 def _error_code(error: Exception) -> str:
+    if isinstance(error, BudgetExceeded):
+        return f"budget_{error}"
     if isinstance(error, ClientError):
         return error.response.get("Error", {}).get("Code", "")
     return type(error).__name__
@@ -368,12 +373,9 @@ def track_usage() -> Iterator[UsageTracker]:
     if (running := active_usage.get()) is not None:
         yield running
         return
-    usage = UsageTracker()
-    token = active_usage.set(usage)
-    try:
+    usage = UsageTracker(background=True)
+    with using(usage):
         yield usage
-    finally:
-        active_usage.reset(token)
 
 
 async def _send(asker: Runnable, messages, delays: Iterator[float], sleep: Sleep) -> dict:
@@ -414,27 +416,37 @@ async def _blame(asker: Runnable, error: Exception, sleep: Sleep) -> UnknownReas
 
 
 async def ask[Answer: BaseModel](
-    model: BaseChatModel,
+    model: BaseChatModel | None,
     schema: type[Answer],
     messages: list[tuple[str, str]],
     sleep: Sleep = asyncio.sleep,
+    *,
+    role: ModelRole = ModelRole.MAIL_CLASSIFY,
 ) -> Answer | UnknownReason:
     """LLM의 답을 schema로 받는다. 답을 쓸 수 없으면 그 이유를 돌려준다.
 
     다른 소식을 보내도 실패할 상황이면 ModelUnavailable을 낸다.
     동시 호출 제한은 공통 모델(app/core/llm.py)이 비동기 호출에만 적용한다.
     """
-    asker = model.with_structured_output(schema, include_raw=True)
     delays = iter(RETRY_DELAYS)
     format_retries = FORMAT_RETRIES
     # 처음 보낸 것과 다시 보낸 것을 모두 판단 한 번으로 센다.
-    with model_step(), wait_scope():
+    with gateway.step(role), wait_scope():
+        try:
+            selected = await gateway.resolve(role, model)
+            if selected is not model:
+                # 소식 판단은 추론이 길어질 수 있어 스케줄러의 기존 한도를 유지한다.
+                selected.max_tokens = model.max_tokens if model is not None else 8192
+            asker = selected.with_structured_output(schema, include_raw=True)
+        except Exception as error:
+            raise ModelUnavailable(_error_code(error)) from error
         while True:
             try:
                 reply = await _send(asker, messages, delays, sleep)
             except Exception as error:
                 return await _blame(asker, error, sleep)
-            if reply["raw"].response_metadata.get("stopReason") == "max_tokens":
+            metadata = reply["raw"].response_metadata
+            if metadata.get("stopReason") == "max_tokens" or metadata.get("status") == "incomplete":
                 return UnknownReason.CUT_OFF
             if reply["parsed"] is not None:
                 return reply["parsed"]
@@ -446,7 +458,7 @@ async def ask[Answer: BaseModel](
 
 
 async def understand(
-    notice: Notice, model: BaseChatModel, sleep: Sleep = asyncio.sleep
+    notice: Notice, model: BaseChatModel | None, sleep: Sleep = asyncio.sleep
 ) -> Meaning | Unknown:
     """소식 하나의 뜻을 LLM에 물어본다. 답을 쓸 수 없으면 Unknown을 돌려준다."""
     if not notice.text:
@@ -466,7 +478,7 @@ async def understand(
 
 
 async def understand_all(
-    notices: Sequence[Notice], model: BaseChatModel, sleep: Sleep = asyncio.sleep
+    notices: Sequence[Notice], model: BaseChatModel | None, sleep: Sleep = asyncio.sleep
 ) -> tuple[list[Understood], list[Unknown], list[Notice]]:
     """뜻을 파악한 소식, 모르는 소식, 모델을 부를 수 없어 남겨 둔 소식으로 나눈다.
 

@@ -14,7 +14,7 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from app.contracts import AgentEvent, AgentEventType, Task, ToolOutcome, ToolResult
 from app.contracts.interfaces import StepDriver
 from app.core.throttling import failure_code
-from app.core.usage import UsageTracker, model_step
+from app.core.usage import UsageTracker
 
 from .state import StepState
 
@@ -74,7 +74,9 @@ class RunTrace:
         self.output_tokens = 0
         self.measured_calls = 0
         # 이전 버전이 저장한 승인 대기 실행은 앞선 Bedrock 요청 수를 복구할 수 없다.
-        self.usage = UsageTracker() if saved is None else None
+        self.usage = (
+            UsageTracker(run_id=self.run_id, task_id=task.task_id) if saved is None else None
+        )
         self.throttle_wait = 0.0
         self.model_failure_code: str | None = None
         self.started_at = datetime.now(UTC)
@@ -85,7 +87,9 @@ class RunTrace:
             for name in COUNTERS:
                 setattr(self, name, saved[name])
             if saved.get("bedrock") is not None:
-                self.usage = UsageTracker(saved["bedrock"])
+                self.usage = UsageTracker(
+                    saved["bedrock"], run_id=self.run_id, task_id=task.task_id
+                )
             now = self.started_at
             self.started_at = datetime.fromisoformat(saved["started_at"])
             self.started -= (now - self.started_at).total_seconds()
@@ -145,16 +149,14 @@ class RunTrace:
 
     async def invoke_model(self, call: Awaitable[BaseMessage]) -> BaseMessage:
         if self.on_event is None:
-            with model_step():
-                return await call
+            return await call
 
         self.model_calls += 1
         index = self.model_calls
         started = monotonic()
         self.emit(AgentEventType.MODEL_STARTED, call_index=index)
         try:
-            with model_step():
-                reply = await call
+            reply = await call
         except asyncio.CancelledError:
             self.emit(AgentEventType.MODEL_CANCELLED, started=started, call_index=index)
             raise

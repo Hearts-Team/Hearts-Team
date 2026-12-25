@@ -116,8 +116,9 @@ function showBedrockUsage(usage) {
     "$" + value.toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 9});
   $("#modelLabel").textContent = "모델 요청";
   $("#models").textContent = usage.total_requests.toLocaleString();
+  const memory = usage.memory_calls ? ` · 기억 ${usage.memory_calls}회` : "";
   $("#requestCounts").textContent =
-    `Agent ${usage.agent_calls}회 · 브라우저 ${usage.browser_calls}회 · 재시도 ${usage.retries}회`;
+    `Agent ${usage.agent_calls}회${memory} · 브라우저 ${usage.browser_calls}회 · 재시도 ${usage.retries}회`;
   $("#estimatedCost").textContent = usd(usage.estimated_cost_usd);
   const list = $("#modelBreakdown");
   list.replaceChildren();

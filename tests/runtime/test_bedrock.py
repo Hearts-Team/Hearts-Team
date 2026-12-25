@@ -653,6 +653,10 @@ def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(aws_client
     assert sum(timing.values()) <= summary["duration_ms"] + 0.01
     assert (usage["agent_calls"], usage["browser_calls"], usage["retries"]) == (2, 1, 2)
     assert usage["total_requests"] == client.converse.call_count == 5
+    assert [(row["role"], row["requests"], row["retries"]) for row in usage["roles"]] == [
+        ("agent", 3, 1),
+        ("browser_plan", 2, 1),
+    ]
     assert (usage["input_tokens"], usage["output_tokens"]) == (30, 15)
     assert usage["estimated_cost_usd"] == 0.0000684
     assert [(m["model_id"], m["requests"], m["estimated_cost_usd"]) for m in usage["models"]] == [

@@ -25,11 +25,11 @@ from app.core.config import (
     MAX_BROWSER_STEPS,
     MAX_MODEL_CALLS,
     MAX_TOOL_CALLS,
-    OPENAI_MODEL_ID,
     BedrockConfig,
     BedrockConfigError,
     bedrock_preset,
     default_mode,
+    openai_model_id,
 )
 from app.core.database import key_database
 from app.core.developer_keys import authenticate, install_key_management, session_owner
@@ -228,7 +228,7 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
             "web_session": request.state.web_session,
             "developer_keys": request.state.can_manage_keys,
             "default_mode": default_mode(),
-            "openai_model": OPENAI_MODEL_ID if os.getenv("OPENAI_API_KEY", "").strip() else None,
+            "openai_model": openai_model_id() if os.getenv("OPENAI_API_KEY", "").strip() else None,
             "bedrock_model": model_id,
             "system_prompt": SYSTEM_PROMPT + QUESTION_RULES,
             "tools": tools,

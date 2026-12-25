@@ -21,11 +21,14 @@ Hearts가 어떤 정보를 저장하고, 어디로 보내고, 언제 지우는�
 | 대화에서 들은 말(기억) | PostgreSQL `runtime` 스키마 | 사용자가 잊어 달라고 할 때 |
 | 웹 탐색 화면 | 서버 메모리에 최신 한 장 | 실행이 끝나거나 취소될 때 |
 | 개인 API 키의 사용자 이름, 해시, 발급·만료·마지막 사용·폐기 시각 | PostgreSQL과 S3 백업 | DB 기록은 키가 만료되거나 폐기돼도 남음. 백업은 7일 뒤 만료 대상 |
+| 예산을 켰을 때의 실행 UUID별·날짜별·백그라운드별 비용 합계와 갱신 시각 | 전용 SQLite 파일 | 마지막 예약 후 72시간이 지난 항목을 다음 예약 트랜잭션에서 정리 |
 | 웹 로그인 세션 | 서버 메모리 | 로그아웃, 8시간 경과, 재시작 |
 
 - `RUNTIME_DATABASE_URL`을 설정하지 않으면 `runtime` 스키마 대신 서버 메모리에 저장하며 재시작하면 사라집니다. [실행 상태 저장](development.md#실행-상태-저장)
 - `runtime` 스키마는 [백업](postgres-backup.md)에서 제외합니다.
-- 새 소식을 수집하고 판단하는 [proactivity 코드](../app/proactivity/scheduler.py)는 아직 서버에서 실행하지 않습니다. [개발자 컴퓨터에서 테스트 계정으로 실행](development.md#새-메일을-정해진-간격으로-확인하고-판단하기)하면 메일의 제목과 보낸 사람, 판단 결과를 `secrets/proactivity.db`에 저장하고 AWS Bedrock의 대화 모델에 보냅니다. 원본은 판단하고 30일이 지나면 지웁니다.
+- 새 소식을 수집하고 판단하는 [proactivity 코드](../app/proactivity/scheduler.py)는 아직 서버에서 실행하지 않습니다. [개발자 컴퓨터에서 테스트 계정으로 실행](development.md#새-메일을-정해진-간격으로-확인하고-판단하기)하면 메일의 제목과 보낸 사람, 판단 결과를 `secrets/proactivity.db`에 저장하고 역할별 모델(기본 Bedrock)에 보냅니다. 원본은 판단하고 30일이 지나면 지웁니다.
+
+- [LLM Gateway](development.md#llm-gateway) 사용량 로그에는 작업·실행·호출 UUID, 역할, 모델 ID, 시도 번호, 토큰 수, 추정 비용, 대기·응답 시간과 상태만 남깁니다. 원문 대화, 도구 입력·결과, 화면 자료, 키, 메일 본문은 넣지 않습니다. 로그 보관 기간은 실행 환경의 로그 정책을 따릅니다.
 
 ### 기억
 
@@ -42,7 +45,7 @@ Hearts가 어떤 정보를 저장하고, 어디로 보내고, 언제 지우는�
 
 | 받는 곳 | 보내는 정보 | 조건 |
 | --- | --- | --- |
-| OpenAI Responses API (GPT-6.1 Terra) | 질문과 추가 답변, 선택한 기억과 기억 처리용 자료, 도구 결과, 웹 자료, 대화에 포함된 전화번호·통화 요약 | OpenAI 모드 |
+| OpenAI Responses API (Terra 또는 Luna) | 질문과 추가 답변, 선택한 기억과 기억 처리용 자료, 도구 결과, 웹 자료, 대화에 포함된 전화번호·통화 요약 | OpenAI 모드 |
 | AWS Bedrock의 Nova 2 Lite | 웹 탐색 목표와 행동 판단에 사용하는 화면 자료 | 웹 탐색 중 브라우저 모델을 호출할 때 |
 | AWS Bedrock의 대화 모델 | 추가 답변을 포함한 대화, 기억, 도구 결과, 웹 페이지 본문, 전화번호와 통화 요약 | Bedrock 모드 |
 | AWS Bedrock의 Titan | 사용자의 질문 | 공공데이터 검색을 켜고 `PUBLIC_DATA_SEARCH`가 `hybrid`일 때 |
@@ -52,6 +55,7 @@ Hearts가 어떤 정보를 저장하고, 어디로 보내고, 언제 지우는�
 | ElevenLabs | 최종 답변의 글 | 음성 모드 |
 | KAT Cloud | 전화번호, 통화 목적, 조건, 제한 | 사용자가 전화를 승인했을 때 |
 
+- 역할별 설정을 바꾸면 기억 처리 자료, 웹 탐색 자료, 음성 최종 답변용 자료, 메일 제목·보낸 사람과 일정 비교 자료를 해당 역할에 선택한 제공자(OpenAI 또는 Bedrock)에 보냅니다. 전송 범위는 메인 모델 선택만으로 결정되지 않습니다.
 - OpenAI 요청에는 `store=false`를 지정합니다. 후속 판단에는 서버가 보관한 대화와 암호화된 추론 항목을 다시 전달합니다. 제공자의 별도 로그 보존 정책은 [OpenAI 데이터 관리 문서](https://developers.openai.com/api/docs/guides/your-data)를 참고하세요.
 - Bedrock 모드의 대화 모델과 웹 탐색에 사용하는 Ergo 1.0 및 Nova 2 Lite는 기본적으로 글로벌 추론 프로필을 사용합니다. 서울에서 요청해도 대화와 웹 탐색 자료가 아시아·태평양 이외의 리전에서 처리될 수 있습니다. Titan은 서울 리전을 호출합니다.
 - 공공데이터 검색은 `PUBLIC_DATA_SERVICE_KEY`와 `PUBLIC_DATA_API_IDS`를 모두 설정해야 켜집니다. [공공 API](public-api-catalog.md)

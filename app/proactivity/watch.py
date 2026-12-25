@@ -21,6 +21,7 @@ from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel, Field
 
 from app.contracts import Scope
+from app.core.config import ModelRole
 from app.core.usage import UsageTracker
 
 from .detection import (
@@ -236,7 +237,9 @@ class Watcher:
                 )
             )
 
-    async def compare(self, model: BaseChatModel, sleep: Sleep = asyncio.sleep) -> UsageTracker:
+    async def compare(
+        self, model: BaseChatModel | None, sleep: Sleep = asyncio.sleep
+    ) -> UsageTracker:
         """서로 맞지 않는 소식과 함께 할 수 없는 일정을 찾아 한 번씩만 남긴다."""
         now = self._now()
         recent = now - STALE_AFTER
@@ -283,7 +286,9 @@ class Watcher:
         human = "\n".join(
             [_plan(problem.record), _plan(problem.other), f"계산한 결과: {problem.detail}"]
         )
-        answer = await ask(model, Clash, [("system", RULES), ("human", human)], sleep)
+        answer = await ask(
+            model, Clash, [("system", RULES), ("human", human)], sleep, role=ModelRole.MAIL_COMPARE
+        )
         if isinstance(answer, UnknownReason):
             if answer in RETRYABLE and attempts < MAX_ATTEMPTS:
                 return {"attempts": attempts, "verdict": None, "reason": None}
@@ -360,7 +365,7 @@ class Watcher:
 async def detect(
     inbox: Inbox,
     watcher: Watcher,
-    model: BaseChatModel,
+    model: BaseChatModel | None,
     collected_until: CollectedUntil,
     mutes_of: Callable[[Scope], Collection[Mute]] = lambda scope: (),
     sleep: Sleep = asyncio.sleep,
