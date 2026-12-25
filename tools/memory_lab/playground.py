@@ -75,6 +75,7 @@ def start_server(file: TextIO, url: str, port: int) -> None:
     except BaseException:
         server.terminate()
         server.wait()
+        file.truncate(0)  # 끝난 서버의 PID를 다른 명령이 종료하지 않게 한다.
         raise
 
 
