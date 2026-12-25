@@ -1,4 +1,4 @@
-"""결정 저장 전후에 서버를 강제 종료하고 같은 PostgreSQL로 새 서버를 시작한다."""
+"""결정 저장 전후와 도구 실행 도중에 서버를 강제 종료하고 같은 PostgreSQL로 복원한다."""
 
 import asyncio
 import json
@@ -42,14 +42,18 @@ def serve(pipe, calls, cut):
         # 재시작 전후의 호출을 합쳐 센다.
         with calls.open("a") as out:
             print(json.dumps([str(action.operation_id), action.arguments]), file=out)
+        if cut == "in_tool":
+            pipe.send(cut)
 
     bank = Bank()
     bank.sent = Mock(append=record)
-    spec = replace(bank.spec(), revise=lambda args, edits: args | edits)
+    bank.block = cut == "in_tool"
+    # 외부 요청을 보낸 뒤 응답을 잃으면 결과를 확인할 수 없는 도구다.
+    spec = replace(bank.spec(recover=False), revise=lambda args, edits: args | edits)
     model = script([call(amount=3)], "done") if cut else script("done")
     patch = pytest.MonkeyPatch()
     use(patch, model, spec)
-    if cut:
+    if cut in {"before", "after"}:
         # _execute는 저장 직후 체크포인트를 검사하고 나서 도구를 실행한다.
         method = "_save" if cut == "before" else "_unsafe_checkpoint"
         original = getattr(runs.Run, method)
@@ -107,8 +111,16 @@ def postgres():
         yield connection
 
 
-@pytest.mark.parametrize("approve", [True, False], ids=["approve", "reject"])
-@pytest.mark.parametrize("cut", ["before", "after"])
+@pytest.mark.parametrize(
+    "cut,approve",
+    [
+        pytest.param("before", True, id="before-approve"),
+        pytest.param("before", False, id="before-reject"),
+        pytest.param("after", True, id="after-approve"),
+        pytest.param("after", False, id="after-reject"),
+        pytest.param("in_tool", True, id="in-tool"),
+    ],
+)
 def test_decision_survives_crash(postgres, tmp_path, approve, cut):
     calls = tmp_path / "calls.jsonl"
     calls.touch()
@@ -125,7 +137,7 @@ def test_decision_survives_crash(postgres, tmp_path, approve, cut):
             assert receiver.poll(10) and receiver.recv() == cut
             # 저장을 기다리는 동안에도 중복 요청은 즉시 거절해야 한다.
             assert client.post(path + "/decision", json=decision).status_code == 409
-            if cut == "after":
+            if cut != "before":
                 assert request.result(timeout=10).status_code == 200
             process.kill()
             process.join(5)
@@ -138,7 +150,7 @@ def test_decision_survives_crash(postgres, tmp_path, approve, cut):
     (saved,) = postgres.execute(
         "SELECT value FROM runtime.store WHERE prefix = 'runs' AND key = %s", (run_id,)
     ).fetchone()
-    assert calls.read_text() == ""
+    assert len(calls.read_text().splitlines()) == (1 if cut == "in_tool" else 0)
     assert saved["waiting"] == (cut == "before")
     expected = "approved" if approve else "rejected"
     assert saved["approval"]["status"] == ("pending" if cut == "before" else expected)
@@ -152,6 +164,10 @@ def test_decision_survives_crash(postgres, tmp_path, approve, cut):
         assert final["approval_id"] == pending["approval_id"]
         assert final["action"]["operation_id"] == pending["action"]["operation_id"]
         assert client.post(path + "/decision", json=decision).status_code == 409
+        if approve:
+            result = client.get(path).raise_for_status().json()["result_preview"]
+            (field,) = result["fields"]
+            assert field["outcome"] == ("unknown" if cut == "in_tool" else "succeeded")
 
     sent = [json.loads(line) for line in calls.read_text().splitlines()]
     operation = pending["action"]["operation_id"]
