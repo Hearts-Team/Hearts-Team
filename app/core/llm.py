@@ -1,15 +1,22 @@
-"""AWS SDK의 기본 인증 경로로 Bedrock Converse 모델을 생성한다."""
+"""OpenAI Responses와 Bedrock Converse에 공통 요청 제한과 사용량 집계를 적용한다."""
 
 from botocore.config import Config
 from langchain_aws import ChatBedrockConverse
 from langchain_core.messages import ToolMessage
+from langchain_openai import ChatOpenAI
 
 from .bedrock_limiter import shared_limiter
-from .config import SEARCH_ANSWER_MAX_TOKENS, BedrockConfig
+from .config import (
+    OPENAI_MODEL_ID,
+    SEARCH_ANSWER_MAX_TOKENS,
+    BedrockConfig,
+    BedrockPreset,
+    openai_api_key,
+)
 from .usage import current_timing, track_request
 
 
-class _LimitedBedrock(ChatBedrockConverse):
+class _LimitedModel:
     """도구 바인딩 후에도 채팅, 음성, 브라우저의 각 추론 시도에 같은 제한을 적용한다."""
 
     async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
@@ -26,7 +33,9 @@ class _LimitedBedrock(ChatBedrockConverse):
                 break
         async with shared_limiter().request(self.model_id, timing=current_timing()) as wait:
             with track_request(self.region_name, self.model_id) as usage:
-                result = await wait(super()._agenerate(messages, stop, run_manager, **kwargs))
+                result = await wait(
+                    super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+                )
                 if result.generations:
                     usage.observe(result.generations[0].message)
                 return result
@@ -34,15 +43,60 @@ class _LimitedBedrock(ChatBedrockConverse):
     async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
         async with shared_limiter().request(self.model_id, timing=current_timing()) as wait:
             with track_request(self.region_name, self.model_id) as usage:
-                chunks = super()._astream(messages, stop, run_manager, **kwargs)
+                chunks = super()._astream(messages, stop=stop, run_manager=run_manager, **kwargs)
                 while (chunk := await wait(anext(chunks, None))) is not None:
                     usage.observe(chunk.message)
                     yield chunk
 
 
-def create_bedrock_model(*, browser: bool = False) -> ChatBedrockConverse:
+class _LimitedBedrock(_LimitedModel, ChatBedrockConverse):
+    pass
+
+
+class _LimitedOpenAI(_LimitedModel, ChatOpenAI):
+    @property
+    def model_id(self) -> str:
+        return self.model_name
+
+    @property
+    def region_name(self) -> str:
+        # 기존 모델별 사용량 형식에서 AWS 리전과 구별한다.
+        return "openai"
+
+    def _get_request_payload(self, input_, *, stop=None, **kwargs):
+        # Responses 변환 시 생성자의 max_completion_tokens가 호출별 max_tokens를 덮어쓰지 않게 한다.
+        if "max_tokens" in kwargs:
+            kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
+        return super()._get_request_payload(input_, stop=stop, **kwargs)
+
+    def with_structured_output(self, schema, **kwargs):
+        # Memory의 선택·추출 스키마를 기존 Pydantic 검증과 함께 사용한다.
+        kwargs.setdefault("method", "function_calling")
+        return super().with_structured_output(schema, **kwargs)
+
+
+def create_openai_model() -> ChatOpenAI:
+    """도구 호출 이력은 서버의 체크포인트에서 복원한다. SDK의 중복 재시도는 끈다."""
+    return _LimitedOpenAI(
+        model=OPENAI_MODEL_ID,
+        api_key=openai_api_key(),
+        base_url="https://api.openai.com/v1",
+        use_responses_api=True,
+        output_version="responses/v1",
+        store=False,
+        include=["reasoning.encrypted_content"],
+        reasoning={"effort": "low"},
+        max_tokens=1024,
+        max_retries=0,
+        timeout=60,
+    )
+
+
+def create_bedrock_model(
+    *, browser: bool = False, preset: BedrockPreset | None = None
+) -> ChatBedrockConverse:
     """로컬에서는 AWS_PROFILE을, 배포 환경에서는 실행 역할을 사용할 수 있다."""
-    settings = BedrockConfig.from_env(browser=browser)
+    settings = BedrockConfig.from_env(browser=browser, preset=preset)
     model = _LimitedBedrock(
         model_id=settings.model_id,
         region_name=settings.region,

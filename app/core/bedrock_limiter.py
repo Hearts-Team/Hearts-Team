@@ -1,4 +1,4 @@
-"""공용 API의 Bedrock 호출 수, 모델별 시작 간격과 429 대기를 관리한다."""
+"""공용 API의 모델 호출 수, 모델별 시작 간격과 429 대기를 관리한다."""
 
 import asyncio
 from collections import defaultdict
@@ -12,6 +12,7 @@ from functools import lru_cache
 from typing import TypeGuard
 
 from botocore.exceptions import ClientError
+from openai import RateLimitError
 
 from .config import (
     BEDROCK_CONCURRENCY,
@@ -27,7 +28,11 @@ class BedrockQueueTimeout(TimeoutError):
     """호출을 시작하기 전에 대기 한도를 초과했다."""
 
 
-def is_throttled(exc: BaseException | None) -> TypeGuard[ClientError]:
+def is_throttled(exc: BaseException | None) -> TypeGuard[ClientError | RateLimitError]:
+    if isinstance(exc, RateLimitError):
+        # 결제 한도 초과는 대기해도 해소되지 않는다.
+        permanent = {"insufficient_quota", "billing_hard_limit_reached"}
+        return exc.code not in permanent and exc.type not in permanent
     return (
         isinstance(exc, ClientError)
         and exc.operation_name
@@ -39,13 +44,17 @@ def is_throttled(exc: BaseException | None) -> TypeGuard[ClientError]:
     )
 
 
-def retry_after(exc: ClientError) -> float:
-    headers = exc.response.get("ResponseMetadata", {}).get("HTTPHeaders", {})
+def retry_after(exc: ClientError | RateLimitError) -> float:
+    headers = (
+        exc.response.headers
+        if isinstance(exc, RateLimitError)
+        else exc.response.get("ResponseMetadata", {}).get("HTTPHeaders", {})
+    )
     value = str(headers.get("retry-after", headers.get("Retry-After", ""))).strip()
     if not value:
         return 0
     try:
-        if value.isdecimal():
+        if value.replace(".", "", 1).isdecimal():
             return float(value)
         return max(0, (parsedate_to_datetime(value) - datetime.now(UTC)).total_seconds())
     except (ValueError, TypeError, OverflowError):
@@ -145,7 +154,7 @@ class _Model:
                 step = min(self.failures, len(BEDROCK_THROTTLE_DELAYS) - 1)
                 self.cooldown_until = self.last_finish + BEDROCK_THROTTLE_DELAYS[step]
                 self.failures += 1
-            # 늦게 도착한 거절도 AWS가 명시한 최소 대기 시각은 지킨다.
+            # 늦게 도착한 거절도 제공자가 명시한 최소 대기 시각은 지킨다.
             if after := retry_after(error):
                 self.cooldown_until = max(self.cooldown_until, self.last_finish + after)
         elif completed and error is None and started >= self.cooldown_until:

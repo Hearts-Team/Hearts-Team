@@ -41,6 +41,7 @@ def aws_client(monkeypatch):
     factory = Mock(return_value=client)
     monkeypatch.setattr(boto3.Session, "client", factory)
     for name in (
+        "HEARTS_MAIN_MODEL",
         "AWS_PROFILE",
         "AWS_DEFAULT_PROFILE",
         "AWS_REGION",
@@ -59,6 +60,32 @@ def response(block, stop_reason):
         "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
         "metrics": {"latencyMs": 1},
     }
+
+
+@pytest.mark.parametrize(
+    ("selection", "expected"),
+    [("ergo", "global.amazon.ergo-1.0"), ("nova", "global.amazon.nova-2-lite-v1:0")],
+)
+def test_env_selects_main_bedrock_model_only(aws_client, monkeypatch, selection, expected):
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", selection)
+    monkeypatch.setenv("BEDROCK_MODEL_ID", "amazon.nova-micro-v1:0")
+    monkeypatch.setenv("BEDROCK_BROWSER_MODEL_ID", "apac.amazon.nova-lite-v1:0")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    converse = aws_client.return_value.converse
+    converse.return_value = response({"text": "ok"}, "end_turn")
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1)) as web:
+        info = web.get("/config").json()
+        assert info["default_mode"] == "bedrock" and info["bedrock_model"] == expected
+        start = web.post("/runs", json={"message": "테스트"}).json()
+        assert start["mode"] == "bedrock"
+        path = "/runs/" + start["run_id"]
+        web.get(path + "/events")
+        assert web.get(path).json()["status"] == "completed"
+        assert converse.call_args.kwargs["modelId"] == expected
+        assert create_bedrock_model(browser=True).model_id == "apac.amazon.nova-lite-v1:0"
+        mock = web.post("/runs", json={"message": "월요일", "mode": "mock"}).json()
+        assert mock["mode"] == "mock"
+        assert converse.call_count == 1
 
 
 def test_default_demo_does_not_create_aws_client(aws_client, monkeypatch, capsys):
@@ -447,7 +474,7 @@ def test_long_retry_after_distinguishes_failed_retry_from_zero_sends_in_sse(aws_
     )
     with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1)) as web:
         for code in ("RETRY_EXHAUSTED", "QUEUE_TIMEOUT"):
-            run = web.post("/runs", json={"message": "테스트"}).json()
+            run = web.post("/runs", json={"mode": "bedrock", "message": "테스트"}).json()
             path = "/runs/" + run["run_id"]
             raw = web.get(path + "/events").text
             result = web.get(path).json()
@@ -473,13 +500,14 @@ def test_bedrock_region_and_model_overrides(aws_client, monkeypatch):
     model = create_bedrock_model()
     assert model.region_name == "us-east-1"
     assert model.model_id == "amazon.nova-lite-v1:0"
+    assert create_bedrock_model(browser=True).model_id == "global.amazon.nova-2-lite-v1:0"
+    monkeypatch.setenv("BEDROCK_BROWSER_MODEL_ID", "apac.amazon.nova-lite-v1:0")
     assert create_bedrock_model(browser=True).model_id == "apac.amazon.nova-lite-v1:0"
-    monkeypatch.setenv("BEDROCK_BROWSER_MODEL_ID", "amazon.nova-micro-v1:0")
-    assert create_bedrock_model(browser=True).model_id == "amazon.nova-micro-v1:0"
     assert create_bedrock_model().model_id == "amazon.nova-lite-v1:0"
 
 
 def test_usage_survives_approval_restore_without_recounting(aws_client, monkeypatch):
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "ergo")
     from uuid import uuid4
 
     from app.contracts import ApprovalStatus, Scope
@@ -502,6 +530,7 @@ def test_usage_survives_approval_restore_without_recounting(aws_client, monkeypa
         await run.worker
         assert run.waiting
         await run.suspend()
+        monkeypatch.setenv("HEARTS_MAIN_MODEL", "nova")
         restored = (await runs.restore_runs(storage, None))[run.id]
         assert restored.decide(ApprovalStatus.APPROVED)
         await restored.worker
@@ -510,6 +539,10 @@ def test_usage_survives_approval_restore_without_recounting(aws_client, monkeypa
         assert usage.total_requests == usage.agent_calls == 2
         assert (usage.input_tokens, usage.output_tokens) == (20, 10)
         assert usage.estimated_cost_usd == 0.00005
+        assert [c.kwargs["modelId"] for c in aws_client.return_value.converse.call_args_list] == [
+            "global.amazon.ergo-1.0",
+            "global.amazon.ergo-1.0",
+        ]
 
     asyncio.run(scenario())
 
@@ -598,7 +631,9 @@ def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(aws_client
         with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1)) as web:
             server = web.portal.call(start)
             try:
-                run = web.post("/runs", json={"message": "https://example.com 확인"}).json()
+                run = web.post(
+                    "/runs", json={"mode": "bedrock", "message": "https://example.com 확인"}
+                ).json()
                 path = "/runs/" + run["run_id"]
                 raw = web.get(path + "/events").text
                 result = web.get(path).json()
@@ -619,10 +654,10 @@ def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(aws_client
     assert (usage["agent_calls"], usage["browser_calls"], usage["retries"]) == (2, 1, 2)
     assert usage["total_requests"] == client.converse.call_count == 5
     assert (usage["input_tokens"], usage["output_tokens"]) == (30, 15)
-    assert usage["estimated_cost_usd"] == 0.00005213
+    assert usage["estimated_cost_usd"] == 0.0000684
     assert [(m["model_id"], m["requests"], m["estimated_cost_usd"]) for m in usage["models"]] == [
         ("global.amazon.ergo-1.0", 3, 0.00005),
-        ("apac.amazon.nova-lite-v1:0", 2, 0.00000213),
+        ("global.amazon.nova-2-lite-v1:0", 2, 0.0000184),
     ]
 
 
@@ -675,7 +710,7 @@ def test_nova_planner_serializes_one_tool(aws_client, monkeypatch, form):
     assert asyncio.run(planner.choose(page, [], "open")) == {**first, "revision": 1}
     assert bool(planner.pending) is form
     (request,) = requests
-    assert "apac.amazon.nova-lite-v1" in request["url"]
+    assert "global.amazon.nova-2-lite-v1" in request["url"]
     body = json.loads(request["body"])
     assert "redacted" not in str(body)
     assert body["projectIdentifier"] == "proj_test"
@@ -839,7 +874,13 @@ def test_voice_uses_v4_only_for_streamed_final_sentences(
 
     with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1)) as client:
         response_data = client.post(
-            "/runs", json={"message": "화요일 일정", "voice": True, "voice_character": "man"}
+            "/runs",
+            json={
+                "mode": "bedrock",
+                "message": "화요일 일정",
+                "voice": True,
+                "voice_character": "man",
+            },
         )
         path = "/runs/" + response_data.json()["run_id"]
         raw = client.get(path + "/events").text
@@ -895,7 +936,9 @@ def test_web_search_answer_has_room_for_source_links(aws_client, monkeypatch):
         response({"text": "검색 결과가 없습니다."}, "end_turn"),
     ]
     with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1234)) as client:
-        run = client.post("/runs", json={"message": "용인 미용실 추천해줘"}).json()
+        run = client.post(
+            "/runs", json={"mode": "bedrock", "message": "용인 미용실 추천해줘"}
+        ).json()
         client.get("/runs/" + run["run_id"] + "/events")
     search.assert_awaited_once_with("용인 미용실")
     assert [c.kwargs["inferenceConfig"]["maxTokens"] for c in converse.call_args_list] == [
@@ -921,7 +964,9 @@ def test_public_data_answer_has_room_to_combine_results(aws_client, monkeypatch)
     converse = aws_client.return_value.converse
     converse.side_effect = [routing, response({"text": "두 조회를 마쳤습니다."}, "end_turn")]
     with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1234)) as client:
-        run = client.post("/runs", json={"message": "인천공항 주차 현황과 출국장 혼잡도"}).json()
+        run = client.post(
+            "/runs", json={"mode": "bedrock", "message": "인천공항 주차 현황과 출국장 혼잡도"}
+        ).json()
         path = "/runs/" + run["run_id"]
         client.get(path + "/events")
         assert client.get(path).json()["status"] == "completed"

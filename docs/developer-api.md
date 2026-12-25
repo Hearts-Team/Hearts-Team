@@ -29,7 +29,7 @@ HEARTS_API_KEY=
 ```
 
 저장소 루트에서 다음 명령으로 호출한다. 첫 번째는 인증만 확인하고 두 번째는 Mock으로 실행한다.
-질문을 넣고 `--mock`을 생략하면 Bedrock 추론 비용이 발생할 수 있다.
+질문을 넣고 `--mock`을 생략하면 서버 기본 모델의 추론 비용이 발생할 수 있다.
 
 ```bash
 uv run --locked python -m examples.hearts_api
@@ -71,13 +71,13 @@ unset key
 202 응답의 `run_id`로 조회, 이벤트 구독, 취소할 때도 매 요청에 키를 넣는다.
 SSE는 헤더를 보낼 수 있는 클라이언트로 구독한다. 브라우저의 기본 EventSource에 키를 쿼리로 붙이지 않는다.
 API 클라이언트는 Origin을 생략할 수 있으며, 전송한다면 서버와 같은 HTTPS Origin이어야 한다.
-`mode`를 생략하면 기본값인 `bedrock`으로 실행한다. 서버에 Bedrock 설정이 필요하며 추론 비용이 발생할 수 있다. AWS 호출 없이 테스트하려면 예시처럼 `"mode": "mock"`을 명시한다.
+`mode`를 생략하면 서버의 [기본 대화 모델](../README.md#hearts-agent-playground)을 사용한다. `GET /api/config`의 `default_mode`가 `openai`이면 `openai_model`, `bedrock`이면 `bedrock_model`을 확인한다. `mode`를 직접 지정할 수도 있다. 두 모드 모두 서버에서 인증을 관리하며 추론 요금이 발생할 수 있다. 오프라인 테스트는 `"mode": "mock"`을 명시한다.
 
 SSE에서 `approval`을 받으면 같은 키로 [승인 절차](interfaces.md#선택-기능--kat-전화-대행)를 진행한다. 전화 초안은 화면에서 수정하고 **전화 걸기**를 누를 때 `POST /api/runs/{run_id}/decision`에 `approval_id`, `approve: true`와 선택 항목인 `edits`를 함께 보낸다. 취소할 때는 `approval_id`와 `approve: false`만 보낸다. 기존 SSE 연결에서 후속 도구 실행과 최종 답변을 받는다.
 
 앱에서 음성 출력을 켜려면 `POST /api/runs`에 `{"message":"화요일 일정 알려줘","voice":true,"voice_character":"woman"}`을 보내고
 `GET /api/runs/{run_id}/events`를 구독한다. 음성 인식은 기기에서 처리한다.
-Bedrock 모드에서는 [자막과 Eleven v4 음성](interfaces.md#음성-출력)을 받는다. 첫 문장은 바로 보내고 이후에는 최대 세 문장씩 묶는다. 추가 추론 및 합성 비용이 발생할 수 있다.
+OpenAI와 Bedrock 모드에서는 [자막과 Eleven v4 음성](interfaces.md#음성-출력)을 받는다. 첫 문장은 바로 보내고 이후에는 최대 세 문장씩 묶는다. 추가 추론 및 합성 비용이 발생할 수 있다.
 `voice_character`는 `woman`(기본값) 또는 `man`이다. ElevenLabs 키는 서버에서만 관리한다.
 `voice`를 생략하거나 `false`로 보내면 기존 텍스트 응답을 받는다.
 

@@ -39,6 +39,8 @@ Hearts가 어떤 정보를 저장하고, 어디로 보내고, 언제 지우는�
 
 | 받는 곳 | 보내는 정보 | 조건 |
 | --- | --- | --- |
+| OpenAI Responses API (GPT-6.1 Terra) | 질문, 선택한 기억과 기억 처리용 자료, 도구 결과, 웹 자료, 대화에 포함된 전화번호·통화 요약 | OpenAI 모드 |
+| AWS Bedrock의 Nova 2 Lite | 웹 탐색 목표와 행동 판단에 사용하는 화면 자료 | 웹 탐색 중 브라우저 모델을 호출할 때 |
 | AWS Bedrock의 대화 모델 | 대화, 기억, 도구 결과, 웹 페이지 본문, 전화번호와 통화 요약 | Bedrock 모드 |
 | AWS Bedrock의 Titan | 사용자의 질문 | 공공데이터 검색을 켜고 `PUBLIC_DATA_SEARCH`가 `hybrid`일 때 |
 | 공공데이터포털(`apis.data.go.kr`, `api.odcloud.kr`) | 모델이 고른 공개 조회 조건. 국세청 상태 조회는 공개 사업자등록번호 1건 | 승인된 공공데이터 도구를 호출할 때 |
@@ -47,12 +49,14 @@ Hearts가 어떤 정보를 저장하고, 어디로 보내고, 언제 지우는�
 | ElevenLabs | 최종 답변의 글 | 음성 모드 |
 | KAT Cloud | 전화번호, 통화 목적, 조건, 제한 | 사용자가 전화를 승인했을 때 |
 
-- 대화 모델은 서울에서 요청해도 해외에서 처리될 수 있습니다. 기본 모델 Ergo 1.0은 글로벌, 웹 탐색 모델 Nova Lite는 아시아·태평양 추론 프로필을 사용합니다. Titan은 서울 리전을 호출합니다.
+- OpenAI 요청에는 `store=false`를 지정합니다. 후속 판단에는 서버가 보관한 대화와 암호화된 추론 항목을 다시 전달합니다. 제공자의 별도 로그 보존 정책은 [OpenAI 데이터 관리 문서](https://developers.openai.com/api/docs/guides/your-data)를 참고하세요.
+- Bedrock 모드의 대화 모델과 웹 탐색에 사용하는 Ergo 1.0 및 Nova 2 Lite는 기본적으로 글로벌 추론 프로필을 사용합니다. 서울에서 요청해도 대화와 웹 탐색 자료가 아시아·태평양 이외의 리전에서 처리될 수 있습니다. Titan은 서울 리전을 호출합니다.
 - 공공데이터 검색은 `PUBLIC_DATA_SERVICE_KEY`와 `PUBLIC_DATA_API_IDS`를 모두 설정해야 켜집니다. [공공 API](public-api-catalog.md)
 - 통화 음성은 KAT Cloud의 Gemini 4 Live가 처리합니다. 녹음과 받아쓰기를 끄고, 첫마디에 AI임을 알리도록 설정합니다. [전화 대행](kat-calls.md)
 
 ## 비밀값
 
+- `OPENAI_API_KEY`는 API 서버 전용입니다. 브라우저 워커, Playground 로그인, 호출자 인증 헤더에는 전달하지 않습니다.
 - 서버의 비밀값은 `/opt/hearts/.env`에 둡니다. Git, PR, 로그, 공유 문서에 넣지 않습니다.
 - 개인 API 키의 원문은 DB에 저장하지 않고 해시만 저장합니다. 키는 발급 후 30일이 지나면 쓸 수 없습니다. 웹 브라우저에는 스크립트가 읽을 수 없는 세션 쿠키만 둡니다.
 - 키가 유출되면 즉시 폐기하고 다시 발급합니다. [개인 API 키 회수](developer-api.md#관리자가-발급하고-회수하는-방법)

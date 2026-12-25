@@ -273,6 +273,12 @@ Docker 작업이 빌드한 이미지에서 명세를 읽고, Deploy dev 작업�
 Nginx는 CI/CD 배포 대상에서 제외되어 있습니다. 기존 설정으로는 브라우저에 Basic 로그인 창이 계속 표시됩니다.
 앱과 Postman은 기존대로 `/api`에 키를 전달합니다.
 
+### 기본 대화 모델 설정
+
+1. 배포 전에 API 서버의 `/opt/hearts/.env`에서 [대화 모델과 인증 정보](../README.md#hearts-agent-playground)를 설정합니다. `HEARTS_MAIN_MODEL`이 없으면 `openai`를 사용합니다. 잘못된 값이나 빈 값을 지정하면 서버 시작을 중단합니다. 팀원은 기존 `HEARTS_API_KEY`를 계속 사용합니다.
+2. 변경 후 API 컨테이너를 재생성합니다. 브라우저 워커에는 키를 전달하지 않습니다. 브라우저 행동 판단과 Bedrock 모드에는 아래 AWS 설정이 필요합니다.
+3. 로그인 후 Playground를 새로고침하거나 `GET /api/config`에서 `default_mode`와 해당 모델 ID를 확인합니다. 유료 추론을 확인하려면 `mode`를 생략해 가상 일정 한 건을 요청하고 `result.mode`와 `summary.bedrock.models`를 확인합니다.
+
 ### 기존 공용 서버에서 Bedrock 활성화
 
 아래 명령은 두 배포 스크립트가 이미 등록된 스택을 기준으로 합니다. 이전 스택에 이 템플릿을 사용하면 이미지 보관 정책도 변경되므로 [기존 서버 전환](#기존-서버-전환)의 스크립트 인자와 변경 범위를 함께 확인하세요.
@@ -290,8 +296,9 @@ Nginx는 CI/CD 배포 대상에서 제외되어 있습니다. 기존 설정으�
 )
 ```
 
-- `HostRole`에 지정한 프로젝트와 [Ergo 글로벌 추론 프로필](https://docs.aws.amazon.com/bedrock/latest/userguide/global-cross-region-inference.html)용 `bedrock:InvokeModel`, `bedrock:InvokeModelWithResponseStream` 권한이 추가됩니다. 글로벌 추론은 해외에서 처리될 수 있습니다.
-- [음성 출력](interfaces.md#음성-출력)에는 Bedrock 스트리밍 추론 권한과 [ElevenLabs API 키](https://elevenlabs.io/app/developers/api-keys)가 필요합니다. Text to Speech 권한을 부여하고 서버의 `.env`(공용 서버는 `/opt/hearts/.env`)에 `ELEVENLABS_API_KEY`를 설정합니다. 키는 API 컨테이너에만 전달합니다. 새 앱에서 보내는 `voice_character` 필드를 처리할 수 있도록 서버를 먼저 업데이트합니다.
+- `HostRole` 정책은 Ergo, GPT-6.1 Terra, GPT-6 Luna, Nova 2 Lite의 일반 호출(`bedrock:InvokeModel`)과 스트리밍 호출(`bedrock:InvokeModelWithResponseStream`)을 각 모델의 [글로벌 추론 프로필](https://docs.aws.amazon.com/bedrock/latest/userguide/global-cross-region-inference.html) 경유로만 허용합니다. 글로벌 추론은 해외에서 처리될 수 있습니다. IAM이 허용해도 계정별로 모델 이용이 제한될 수 있으므로 전환 전에 실제 호출을 확인합니다.
+- 기존 공용 프로젝트를 유지하고 Terra와 Luna 호출에 필요한 기본 프로젝트(`project/default`) 접근도 허용합니다. IAM 권한을 추가해도 앱에서 사용하는 모델이나 프로젝트 설정은 그대로 유지됩니다. Bedrock에서 두 GPT 모델을 시험할 때는 공용 프로젝트 ID를 보내지 않고 [기본 프로젝트](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html)를 사용합니다.
+- [음성 출력](interfaces.md#음성-출력)에는 선택한 모델의 스트리밍 추론 권한과 [ElevenLabs API 키](https://elevenlabs.io/app/developers/api-keys)가 필요합니다. Text to Speech 권한을 부여하고 서버의 `.env`(공용 서버는 `/opt/hearts/.env`)에 `ELEVENLABS_API_KEY`를 설정합니다. 키는 API 컨테이너에만 전달합니다. 새 앱에서 보내는 `voice_character` 필드를 처리할 수 있도록 서버를 먼저 업데이트합니다.
 - `DevHost`는 IMDSv2를 유지하고 [컨테이너용 응답 홉 제한](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html)을 2로 조정합니다. 같은 EC2에서 메타데이터에 접근할 수 있는 다른 컨테이너도 호스트 역할을 사용할 수 있습니다.
 - 실행 전에 변경 세트에서 `DevHost`의 변경이 `MetadataOptions`에 한정되는지 확인합니다. AMI 변경이나 인스턴스 교체가 보이면 실행을 보류합니다.
 - `UPDATE_COMPLETE` 이후 EC2의 `/opt/hearts/.env`에 같은 `BEDROCK_PROJECT_ID`를 지정하고 최신 `dev`를 다시 배포합니다. CloudFormation은 서버의 환경 파일을 수정하지 않습니다. 개인 AWS 키나 프로필은 전달하지 않습니다.
@@ -301,21 +308,21 @@ Nginx는 CI/CD 배포 대상에서 제외되어 있습니다. 기존 설정으�
 
 - 서버 모드 기본값은 `off`입니다. `shared`에서 IP나 키 형식이 잘못되면 기동을 중단합니다.
   끌 때는 `PLAYGROUND_MODE=off`로 변경하고 API 컨테이너를 재생성합니다.
-- Playground의 기본 선택은 Bedrock입니다. `BEDROCK_PROJECT_ID`를 비워 두었다면 화면에서 Mock을 선택해 확인합니다.
+- Playground는 서버 기본 모델로 열립니다. 서버 키가 없을 때는 Mock으로 화면과 가상 일정을 확인합니다.
 - 프로세스가 사용자별 Scope와 실행 이력을 메모리에 보관합니다. 워커 1개로 실행하세요. 재시작하면 이력과 웹 세션이 사라집니다.
   팀원이 같은 계정을 공유하면 실행 권한도 공유됩니다. 단일 API 프로세스에서 Playground와 API를 합쳐 Agent를 최대 8건까지 동시에 실행하며 비용 상한은 없습니다.
 
-### Bedrock 호출 제한
+### 모델 호출 제한
 
-- API 워커 하나에서 모든 모델이 Bedrock 동시 호출 8자리를 공유합니다. Agent 동시 실행 한도와 별도로 적용합니다. 스트림은 종료까지 한 자리를 사용합니다. 사용자가 취소해도 이미 전송한 SDK 요청이 끝날 때까지 자리를 유지합니다.
+- API 워커 하나에서 OpenAI와 Bedrock 모델이 동시 호출 8자리를 공유합니다. Agent 동시 실행 한도와 별도로 적용합니다. 스트림은 종료까지 한 자리를 사용합니다. 사용자가 취소해도 이미 전송한 SDK 요청이 끝날 때까지 자리를 유지합니다.
 - `BEDROCK_MIN_INTERVAL`의 기본값은 `0.0`초입니다. 빈자리가 있고 429 대기 중이 아니면 같은 모델의 요청도 고정 간격 없이 시작합니다.
 - 같은 모델에서 전송할 준비가 된 첫 시도와 재시도가 함께 기다리면 첫 시도 최대 4건 뒤에 재시도 1건을 보냅니다. 각 그룹 안에서는 줄을 선 순서를 따릅니다. 대기 중에 취소하면 즉시 줄에서 빠집니다.
-- HTTP 429 또는 `ThrottlingException`을 받으면 해당 모델의 새 전송을 1초간 멈춥니다. 대기 시작 전에 보낸 요청이 5건 모두 거절돼도 한 단계만 올립니다. 대기 종료 후 새로 보낸 요청이 다시 거절될 때마다 2초, 4초, 8초, 최대 16초까지 늘립니다. 늦게 도착한 응답도 더 긴 `Retry-After`를 지정하면 종료 시각을 연장합니다. 대기 후 시작한 호출이 성공하거나 진행 중인 호출 없이 60초가 지나면 다음 제한은 다시 1초부터 시작합니다.
+- 일시적인 HTTP 429 또는 `ThrottlingException`을 받으면 해당 모델의 새 전송을 1초간 멈춥니다. 대기 시작 전에 보낸 요청이 5건 모두 거절돼도 한 단계만 올립니다. 대기 종료 후 새로 보낸 요청이 다시 거절될 때마다 2초, 4초, 8초, 최대 16초까지 늘립니다. 늦게 도착한 응답도 더 긴 `Retry-After`를 지정하면 종료 시각을 연장합니다. 대기 후 시작한 호출이 성공하거나 진행 중인 호출 없이 60초가 지나면 다음 제한은 다시 1초부터 시작합니다.
 - 공용 대기와 개별 재시도 대기 중 더 늦게 끝나는 시각에 재시도별 무작위 지연을 한 번 더합니다. 예를 들어 공용 8초, 개별 2초, 무작위 지연 0.3초이면 8.3초 뒤부터 빈자리를 쓸 수 있습니다. 대기 중 공용 종료 시각이 바뀌어도 같은 지연 값을 씁니다. 첫 전송에는 이 지연이 없습니다.
 - 각 모델 판단에서 첫 전송과 재시도를 합쳐 최대 30초까지 전송을 기다립니다. 무작위 지연도 이 한도에 포함하며 남은 시간 안에 전송이 불가능하면 바로 종료합니다. 이미 전송한 요청의 응답 시간은 제외합니다.
-- 대기·도구 실행·사용자 승인 중에는 Bedrock 자리를 쓰지 않습니다. 모델을 자동으로 바꾸지 않습니다. 대체 모델을 사용하려면 도구 및 스트리밍 지원, 프로젝트 권한, 비용을 먼저 확인해야 합니다.
+- 대기·도구 실행·사용자 승인 중에는 모델 호출 자리를 쓰지 않습니다. 모델을 자동으로 바꾸지 않습니다. 대체 모델을 사용하려면 도구 및 스트리밍 지원, 프로젝트 권한, 비용을 먼저 확인해야 합니다.
 - 기준값은 [공통 설정](../app/core/config.py)에서 관리합니다. 제한 상태는 API 프로세스의 이벤트 루프에만 유지됩니다. 여러 워커나 다른 서버에서 발생한 요청, 계정의 분당 토큰 사용량은 합산하지 않습니다.
-- Playground 실행 요약에서 두 루프의 요청 합계와 재시도 횟수를 확인하세요. **모델별 예상 비용**을 펼치면 모델별 요청 수와 입출력 토큰을 볼 수 있습니다. [실행별 Bedrock 사용량과 단가 기준](interfaces.md#실행별-bedrock-사용량)
+- Playground 실행 요약에서 두 루프의 요청 합계와 재시도 횟수를 확인하세요. **모델별 예상 비용**을 펼치면 모델별 요청 수와 입출력 토큰을 볼 수 있습니다. [실행별 모델 사용량과 단가 기준](interfaces.md#실행별-모델-사용량)
 
 ### 공용 브라우저 배포
 
@@ -324,7 +331,7 @@ Nginx는 CI/CD 배포 대상에서 제외되어 있습니다. 기존 설정으�
 - 처음에는 [기존 서버 전환](#기존-서버-전환) 절차에 따라 `deploy/dev.yml`과 `RolloutScript`, `RetentionScript`를 함께 갱신합니다. 이후에는 dev 머지 시 CI가 이미지와 Compose를 검증하고 자동 배포합니다. PR에서는 서버를 변경하지 않습니다.
 - 새 브라우저 이미지를 내려받기 전에 여유 공간이 2,200MiB 이상인지 확인합니다. 공간이 부족할 때의 처리와 롤백 이미지 보관 기준은 [개발 이미지 자동 정리](#개발-이미지-자동-정리)를 참고하세요.
 - 워커는 별도 포트를 열지 않습니다. API가 제공하는 Unix 소켓에 공개 HTTPS 트래픽만 전달합니다. CI는 샌드박스에서 Chromium을 실행하고 화면을 캡처합니다. 배포 시 워커와 API 상태를 확인하고 실패하면 이전 Compose와 이미지로 복귀를 시도합니다.
-- 배포 후 Bedrock 모드에서 실행 설정의 `browser_use`와 웹 조회 예시를 확인합니다. 브라우저가 없어도 로컬 기본 모드와 Mock은 동작합니다.
+- 배포 후 OpenAI 또는 Bedrock 모드에서 실행 설정의 `browser_use`와 웹 조회 예시를 확인합니다. 브라우저가 없어도 로컬 기본 모드와 Mock은 동작합니다.
 - 요청당 상위 모델은 최대 22회, 전체 도구는 최대 20회 호출합니다. 한 응답의 도구들을 각각 셉니다. 도구를 하나씩 20회 호출한 뒤에도 음성 모드의 조회 종료 판단과 최종 답변 생성에 필요한 두 번의 호출이 남습니다.
 - `browser_use` 한 번에 행동 30단계, 내부 모델 판단 20회, 대기 포함 120초까지 허용합니다. 도구를 다시 호출하면 이 한도도 새로 시작합니다. 워커는 한 번에 세션 하나를 처리합니다. 한도는 `app/core/config.py`에서 관리합니다.
 
@@ -336,11 +343,11 @@ Nginx는 CI/CD 배포 대상에서 제외되어 있습니다. 기존 설정으�
 
 #### 브라우저 모델 전환
 
-공용 API가 두 모델을 호출합니다. 기본값은 상위 `BEDROCK_MODEL_ID=global.amazon.ergo-1.0`과 내부 `BEDROCK_BROWSER_MODEL_ID=apac.amazon.nova-lite-v1:0`입니다. 둘 다 기존 프로젝트와 AWS 인증을 사용합니다. 브라우저 컨테이너에는 모델 설정이나 인증 정보를 전달하지 않습니다.
+선택한 대화 모델이 도구를 고르고 답변합니다. 브라우저 행동 판단은 두 모드 모두 `BEDROCK_BROWSER_MODEL_ID=global.amazon.nova-2-lite-v1:0`과 기존 AWS 프로젝트를 사용합니다. 브라우저 컨테이너에는 모델 설정이나 인증 정보를 전달하지 않습니다.
 
 1. 배포 전에 기존 [스택 갱신 절차](#기존-서버-전환)로 `deploy/dev.yml`의 역할 변경을 확인합니다. 공용 이미지 배포만으로 IAM은 갱신되지 않습니다. 기존 프로젝트는 유지하고, 다른 작업의 역할이나 배포 스크립트가 되돌아가지 않는지 확인합니다.
-2. 서울에서 [APAC 추론 프로필](https://docs.aws.amazon.com/bedrock/latest/userguide/geographic-cross-region-inference.html)을 사용하므로 해외에서 처리될 수 있습니다. `HostRole`은 해당 프로필과 `GetInferenceProfile`에 나온 6개 리전의 Nova Lite에 대해 프로필 경유 `bedrock:InvokeModel`을 허용합니다. 설정만 다른 모델로 바꾸면 별도 권한이 필요할 수 있습니다.
-3. 권한 적용 후 API와 워커를 같이 배포합니다. 명시적 링크로 바로 이동하면 내부 모델을 생략할 수 있으므로, 여러 후보 중에서 링크를 골라야 하는 요청으로 확인합니다. 모델 호출이 거절되면 확인한 페이지와 중단 사유를 반환합니다. 내부 모델만 되돌리려면 `BEDROCK_BROWSER_MODEL_ID=global.amazon.ergo-1.0`을 설정하고 API를 재생성합니다.
+2. 서울에서 [Nova 2 Lite](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-nova-2-lite.html)를 호출할 때는 글로벌 추론 프로필을 사용합니다. 아시아·태평양 이외의 리전에서도 처리될 수 있습니다. 기존 `.env`에 1세대 모델을 지정했다면 `BEDROCK_BROWSER_MODEL_ID` 항목을 삭제하거나 새 프로필 ID로 변경합니다. 명시한 값이 기본값보다 우선합니다.
+3. 권한 적용 후 API와 워커를 같이 배포합니다. 명시적 링크로 바로 이동하면 내부 모델을 생략할 수 있으므로, 여러 후보 중에서 링크를 골라야 하는 요청으로 확인합니다. 실행 결과의 `summary.bedrock.models`에서 브라우저 모델 ID와 호출 수를 확인합니다. 모델 호출이 거절되면 확인한 페이지와 중단 사유를 반환합니다. 1세대로 되돌리려면 `BEDROCK_BROWSER_MODEL_ID=apac.amazon.nova-lite-v1:0`을 설정하고 API를 재생성합니다.
 
 #### 공개 검색 양식과 로컬 검증
 

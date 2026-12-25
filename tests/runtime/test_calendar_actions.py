@@ -1,0 +1,241 @@
+"""외부 계정 없이 승인 그래프와 Memory·Integration 호출 규격을 함께 확인한다."""
+
+import asyncio
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+
+from app.contracts import Action, ApprovalStatus, Scope, ToolOutcome, ToolResult
+from app.contracts.interfaces import ActionConflict, ExecutionClaim
+from app.runtime import checkpoint, runs
+from app.runtime.executor import execute_change
+from app.runtime.recovery import recover_change
+from mocks.integration import FakeCalendar, FakeCalendarIntegration
+from mocks.memory import FakeOperationStore
+from mocks.runtime import calendar_change_spec
+
+from .test_approval import call, script, tool_result, until, use
+
+BEFORE = "2030-04-08T14:00:00+09:00"
+AFTER = "2030-04-08T15:00:00+09:00"
+OTHER = "2030-04-08T16:00:00+09:00"
+
+
+@pytest.fixture
+def change():
+    scope = Scope(user_id=uuid4(), assistant_id=uuid4(), account_id=uuid4())
+    action = Action(
+        operation_id=uuid4(),
+        task_id=uuid4(),
+        scope=scope,
+        tool_name="update_calendar_event",
+        arguments={"event_id": "e1", "changes": {"start": AFTER}},
+        expected_revision="r1",
+    )
+    calendar = FakeCalendar({"e1": {"start": BEFORE}})
+    return action, FakeOperationStore(), FakeCalendarIntegration(scope, calendar)
+
+
+@pytest.mark.parametrize(
+    "case,outcome,updates",
+    [
+        ("approve", "succeeded", 1),
+        ("mutated_arguments", "succeeded", 1),
+        ("reject", "failed", 0),
+        ("expire", "failed", 0),
+        ("edited_elsewhere", "failed", 0),
+        ("revoked", "failed", 0),
+        ("response_lost", "succeeded", 1),
+        ("restart_during_update", "succeeded", 1),
+    ],
+)
+def test_calendar_approval(monkeypatch, change, case, outcome, updates):
+    template, store, integration = change
+    calendar = integration.calendar
+    spec = calendar_change_spec(template.scope, {"e1": "r1"}, store, integration)
+    assert set(spec.tool.tool_call_schema.model_fields) == {"event_id", "changes"}
+    model = script([call(spec.tool.name, **template.arguments)], "확인했습니다.")
+    use(monkeypatch, model, spec)
+    storage = checkpoint.memory_storage()
+    integration.verify = AsyncMock(wraps=integration.verify)
+
+    async def scenario():
+        run = runs.Run("면접을 3시로 옮겨 줘", "mock", template.scope, storage=storage)
+        await until(lambda: run.waiting)
+        approved = run.approval.action
+        assert approved.arguments == template.arguments and approved.expected_revision == "r1"
+        assert await store.lookup(approved) is None and calendar.update_calls == 0
+        with pytest.raises(ValueError):
+            run.decide(ApprovalStatus.APPROVED, {"event_id": "other"})
+        if case == "mutated_arguments":
+            # 외부에서 수정할 수 없는 도구는 중첩 인자가 바뀌어도 저장된 승인 원본으로 실행한다.
+            run.approval.action.arguments["changes"]["start"] = OTHER
+        elif case == "edited_elsewhere":
+            calendar.edit("e1", start=OTHER)
+            await run.suspend()
+            # 복원 시 원본이 이미 바뀌어도 저장한 r1을 유지해야 한다.
+            use(
+                monkeypatch,
+                model,
+                calendar_change_spec(template.scope, {"e1": "r2"}, store, integration),
+            )
+            run = (await runs.restore_runs(storage, None))[run.id]
+            await until(lambda: run.waiting)
+        elif case == "revoked":
+            integration.can_write = False
+        elif case == "response_lost":
+            calendar.lose_next_response(applied=True)
+        elif case == "restart_during_update":
+
+            async def hang(action):
+                calendar.update(action)
+                await asyncio.Future()
+
+            integration.update = hang
+
+        decision = {"reject": ApprovalStatus.REJECTED, "expire": ApprovalStatus.EXPIRED}
+        assert run.decide(decision.get(case, ApprovalStatus.APPROVED))
+        assert not run.decide(ApprovalStatus.APPROVED)
+        if case == "restart_during_update":
+            await until(lambda: calendar.update_calls == 1)
+            await run.suspend()
+            assert await store.lookup(approved) == "in_progress"
+            run = (await runs.restore_runs(storage, None))[run.id]
+        await until(lambda: run.worker.done())
+        assert run.result is not None
+        assert calendar.update_calls == updates
+        assert calendar.get("e1")["start"] == (
+            OTHER if case == "edited_elsewhere" else AFTER if updates else BEFORE
+        )
+        result = tool_result(model)
+        assert result["outcome"] == outcome
+        if case in decision:
+            assert await store.lookup(approved) is None
+        if case in {"response_lost", "restart_during_update"}:
+            assert result["data"] == {"target_matches": True}
+            assert (await recover_change(approved, store, integration)).outcome == outcome
+            integration.verify.assert_awaited_once_with(approved)
+        else:
+            integration.verify.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_claim_and_completed_replay(change):
+    action, store, integration = change
+    original = integration.update
+
+    async def scenario():
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def pause(current):
+            entered.set()
+            await resume.wait()
+            return await original(current)
+
+        integration.update = pause
+        first = asyncio.create_task(execute_change(*change))
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        assert (await execute_change(*change)).outcome == ToolOutcome.UNKNOWN
+        resume.set()
+        assert (await first).outcome == ToolOutcome.SUCCEEDED
+        assert await execute_change(*change) == first.result()
+        assert integration.calendar.update_calls == 1
+        for other in [
+            {"scope": action.scope.model_copy(update={"account_id": uuid4()})},
+            {"expected_revision": "r2"},
+            {"arguments": {"event_id": "other", "changes": {"start": AFTER}}},
+        ]:
+            with pytest.raises(ActionConflict):
+                await execute_change(action.model_copy(update=other), store, integration)
+        assert integration.calendar.update_calls == 1
+
+    asyncio.run(scenario())
+
+
+def test_missing_claim_and_unconfirmed_result_never_retry(change):
+    action, store, integration = change
+
+    async def scenario():
+        assert (await recover_change(*change)).outcome == ToolOutcome.UNKNOWN
+        assert await store.lookup(action) is None
+        integration.calendar.lose_next_response(applied=False)
+        assert (await execute_change(*change)).outcome == ToolOutcome.UNKNOWN
+        assert (await store.lookup(action)).verdict == "not_applied"
+        integration.calendar.offline = True
+        assert (await execute_change(*change)).outcome == ToolOutcome.UNKNOWN
+        assert integration.calendar.update_calls == 1
+
+    asyncio.run(scenario())
+
+
+def test_claim_owner_and_result_identity(change):
+    action, store, integration = change
+
+    async def scenario():
+        owner = await store.try_claim(action)
+        wrong = ExecutionClaim(operation_id=action.operation_id, claim_id=uuid4())
+        result = ToolResult(operation_id=action.operation_id, outcome="succeeded")
+        with pytest.raises(ActionConflict):
+            await store.record_result(wrong, result)
+        await store.record_result(owner, result)
+        with pytest.raises(ActionConflict):
+            await store.record_verification(action, await integration.verify(action))
+        assert await store.lookup(action) == result
+        other = action.model_copy(update={"operation_id": uuid4()})
+        integration.update = AsyncMock(return_value=result)
+        with pytest.raises(ActionConflict):
+            await execute_change(other, store, integration)
+        assert await store.lookup(other) == "in_progress"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("invalid", ["scope", "account", "revision"])
+def test_reject_untrusted_target_before_approval(monkeypatch, change, invalid):
+    action, store, integration = change
+    scope = action.scope
+    if invalid == "account":
+        scope = scope.model_copy(update={"account_id": None})
+    source = scope.model_copy(update={"user_id": uuid4()}) if invalid == "scope" else scope
+    versions = {"e1": " " if invalid == "revision" else "r1"}
+    spec = calendar_change_spec(source, versions, store, integration)
+    model = script([call(spec.tool.name, **action.arguments)], "대상을 확인해 주세요.")
+    use(monkeypatch, model, spec)
+
+    async def scenario():
+        run = runs.Run("시간 변경", "mock", scope, storage=checkpoint.memory_storage())
+        await until(lambda: run.worker.done())
+        assert not run.waiting and run.approval is None
+        assert run.result.message == "대상을 확인해 주세요."
+        assert integration.calendar.update_calls == 0
+
+    asyncio.run(scenario())
+
+
+def test_store_unavailable_blocks_change(change):
+    _, store, integration = change
+    store.try_claim = AsyncMock(side_effect=ConnectionError)
+    with pytest.raises(ConnectionError):
+        asyncio.run(execute_change(*change))
+    assert integration.calendar.update_calls == 0
+
+
+def test_timeout_verifies_once_and_does_not_expose_evidence(change):
+    _, _, integration = change
+
+    async def timeout(action):
+        integration.calendar.update(action)
+        raise TimeoutError
+
+    integration.update = timeout
+
+    async def scenario():
+        first = await execute_change(*change)
+        assert first.outcome == ToolOutcome.SUCCEEDED
+        assert first.data == {"target_matches": True}
+        assert await execute_change(*change) == first
+        assert integration.calendar.update_calls == 1
+
+    asyncio.run(scenario())
