@@ -36,6 +36,7 @@ from app.core.database import key_database
 from app.core.developer_keys import (
     authenticate,
     install_key_management,
+    install_team_usage,
     personal_usage,
     session_owner,
 )
@@ -58,6 +59,10 @@ from app.runtime.router import lifespan, router
 WEB = Path(__file__).with_name("web")
 SCOPES = UUID("7d0f5c1e-5a0b-4f0e-9b57-3c1d6d1f2a84")
 PUBLIC_ASSETS = {"/style.css", "/heart.svg", "/mascot.svg", "/login.js", "/playground.js"}
+
+
+class WebConfig(Config):
+    team_usage: bool
 
 
 def shared_access() -> Callable[[Request, bool], bool]:
@@ -125,7 +130,9 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
     trusted = shared_access() if shared else None
     engine = key_database() if shared else None
     admin = os.getenv("DEVELOPER_KEYS_ADMIN", "").strip() if engine is not None else ""
+    team_usage_key_id = os.getenv("HEARTS_TEAM_USAGE_KEY_ID", "").strip().lower()
     if engine is not None:
+        install_team_usage(app, engine)
         if admin:
             install_key_management(app, engine)
 
@@ -148,6 +155,7 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
 
         if path == "/logout" and request.method == "POST":
             return sessions.logout(request)
+        key_id = None
         if api or (path == "/login" and request.method == "POST"):
             if engine is None:
                 return JSONResponse({"detail": "키 인증이 설정되지 않았습니다."}, status_code=404)
@@ -182,12 +190,24 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
             request.state.log_key_id = log_key_id(key_id)
             request.state.usage_key_id = usage_id(key_id)
             identity = ("session", owner)
-        return await authenticated(request, call_next, identity)
+        return await authenticated(request, call_next, identity, session_key_id=key_id)
 
-    async def authenticated(request: Request, call_next, identity: tuple[str, str]):
+    async def authenticated(
+        request: Request,
+        call_next,
+        identity: tuple[str, str],
+        *,
+        session_key_id: UUID | None = None,
+    ):
         # 키 소유자와 Basic 관리자의 이름이 같아도 권한과 실행 기록은 분리한다.
         request.state.can_manage_keys = bool(admin) and identity == ("basic", admin)
         request.state.web_session = identity[0] == "session"
+        # 유효성을 확인한 로그인 키 하나만 허용한다. 같은 소유자의 다른 키에는 상속하지 않는다.
+        request.state.can_view_team_usage = (
+            request.state.web_session
+            and session_key_id is not None
+            and str(session_key_id) == team_usage_key_id
+        )
         request.state.scope = scope_for(*identity)
         return await call_next(request)
 
@@ -223,7 +243,6 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
 
     endpoints = APIRouter()
 
-    @endpoints.get("/config", response_model=Config, tags=["설정"], summary="서버 설정 조회")
     async def config(request: Request):
         try:
             model_id = BedrockConfig.from_env(preset=bedrock_preset()).model_id
@@ -241,6 +260,7 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
             "shared": shared,
             "web_session": request.state.web_session,
             "developer_keys": request.state.can_manage_keys,
+            "team_usage": request.state.can_view_team_usage,
             "default_mode": default_mode(),
             "openai_auto": automatic_routing(),
             "openai_model": openai_model_id() if os.getenv("OPENAI_API_KEY", "").strip() else None,
@@ -278,6 +298,7 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
                 await run_in_threadpool(engine.dispose)
 
     routes = APIRouter(lifespan=playground_lifespan)
+    routes.get("/config", response_model=WebConfig, tags=["설정"], summary="서버 설정 조회")(config)
     routes.include_router(endpoints)
     if not shared:
         install_openai_key(routes)
@@ -290,6 +311,7 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
                 503: {"description": "API 키 저장소 연결 실패"},
             },
         )
+        api.get("/config", response_model=Config, tags=["설정"], summary="서버 설정 조회")(config)
         api.include_router(endpoints)
         routes.include_router(api)
         # 앱 시작 때 생성해 잘못된 명세는 배포 상태 검사 전에 실패시킨다.

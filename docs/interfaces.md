@@ -415,7 +415,9 @@ LangChain이 반환하는 `input_tokens`에는 캐시 토큰이 포함됩니다.
 [개인·관리자 조회 방법](developer-api.md#api-키별-모델-사용량) · [저장 설정](development.md#키별-사용량-저장)
 
 - `start_date`부터 `end_date`까지 양 끝 날짜를 포함합니다. 한국 시간으로 실제 전송을 시작한 날에 귀속합니다. `persistent`는 재시작 후에도 저장 파일을 사용하는지 나타냅니다.
-- `total`은 전체, `models[]`는 리전·모델별, 관리자 응답의 `keys[].usage`는 발급 키별 집계입니다. 각 항목은 같은 전송을 다른 기준으로 합산한 값입니다.
+- `total`은 전체, `models[]`는 리전·모델별, 팀 응답의 `keys[].usage`는 발급 키별 집계입니다. 각 항목은 같은 전송을 다른 기준으로 합산한 값입니다.
+- 웹 `/config`의 `team_usage`는 지정된 로그인 키의 팀 조회 권한입니다. 키 관리 권한인 `developer_keys`와 별개입니다.
+  [팀 사용량 읽기](developer-api.md#팀-사용량-읽기)에서 `keys[].id`는 표시용 앞 8자입니다. Basic 관리자의 기존 응답은 발급 UUID 전체를 유지합니다.
 - `requests`는 Gateway의 실제 전송 횟수이며 `retries`를 포함합니다. 출력 전 429는 요청 수에만 반영합니다. 스트림은 마지막 사용량을 한 번 반영하며, 승인·추가 질문 후 재개해도 처음 실행을 만든 키로 집계합니다. 결과 재조회, 전송 전 보류, Mock, 모델을 생략한 도구 실행은 더하지 않습니다.
 - `input_tokens`, `output_tokens`, `total_tokens`는 확인된 수량의 합계입니다. `missing_usage_requests`는 누락된 전송 수입니다. 캐시 읽기·쓰기 토큰은 입력에 포함됩니다.
 - `estimated_cost_usd`와 `cache_savings_usd`는 [전송별 계산](#캐시-적용-비용-계산)을 적용합니다. 사용량·단가·캐시 세부 정보가 불확실한 전송이 있으면 둘 다 `null`입니다. `known_cost_usd`는 계산 가능한 금액의 합, `unpriced_requests`는 비용 미확인 전송 수입니다. 실제 청구액과 차이가 날 수 있습니다.
