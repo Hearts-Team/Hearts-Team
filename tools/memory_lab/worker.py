@@ -18,6 +18,8 @@ import psycopg
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.store.postgres.aio import AsyncPostgresStore
 from pydantic import TypeAdapter
 
 from app.contracts import Context, Event, Memory, Scope, Task, TaskStatus
@@ -41,7 +43,7 @@ from tools.memory_lab.clock import virtual_clock
 from tools.memory_lab.db import MARKER
 
 PROBE = ("lab_probe",)
-POSTGRES = ["AsyncPostgresSaver", "AsyncPostgresStore"]
+POSTGRES = [AsyncPostgresSaver.__name__, AsyncPostgresStore.__name__]
 TIME = TypeAdapter(datetime)
 
 
@@ -280,11 +282,12 @@ async def open_target(variant: str | None, run_id: str, token: str) -> AsyncIter
             yield Variant(variant, run_id, stack), {"backend": None, "sessions": []}
         return
     async with open_storage() as storage:
-        info: dict[str, Any] = {
-            "backend": [type(storage.saver).__name__, type(storage.store).__name__],
-            "sessions": [],
-        }
-        if info["backend"] == POSTGRES:
+        # RuntimeStore처럼 PostgreSQL 저장소를 확장해도 같은 백엔드로 검증한다.
+        postgres = isinstance(storage.saver, AsyncPostgresSaver) and isinstance(
+            storage.store, AsyncPostgresStore
+        )
+        info: dict[str, Any] = {"backend": POSTGRES if postgres else None, "sessions": []}
+        if postgres:
             async with storage.saver.conn.connection() as connection:
                 row = await connection.execute(SESSION)
                 info["sessions"].append((await row.fetchone())["session"])
