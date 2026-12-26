@@ -18,10 +18,11 @@ from app.interaction.voice import VoiceCharacter
 
 from .activity import ActivityPage
 from .checkpoint import open_storage
-from .runs import Mode, Run, RunView, restore_runs, run_capacity
+from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacity
 
 MAX_RUNS = 50
 NOT_FOUND = {404: {"description": "실행 기록이 없거나 만료되었습니다."}}
+ANSWER_UNCONFIRMED = "답변 저장을 확인하지 못했습니다. 실행 상태를 다시 조회하세요."
 
 
 @asynccontextmanager
@@ -162,6 +163,8 @@ async def start_run(body: StartRun, request: Request) -> RunView:
 
 
 async def accepted_view(run: Run) -> RunView:
+    if run.submitting_answer:
+        raise HTTPException(503, ANSWER_UNCONFIRMED)
     view = run.view()
     # 복원된 실행이나 이미 접수한 실행은 이후 승인·답변의 저장을 기다리지 않는다.
     if not run.accepted and not await run.wait_saved():
@@ -199,8 +202,14 @@ async def delete_activity(request: Request, activity_id: UUID) -> Response:
     return Response(status_code=204)
 
 
-@router.get("/{run_id}", summary="실행 결과 조회", responses=NOT_FOUND)
+@router.get(
+    "/{run_id}",
+    summary="실행 결과 조회",
+    responses={**NOT_FOUND, 503: {"description": ANSWER_UNCONFIRMED}},
+)
 async def get_status(run: CurrentRun, after: int | None = None) -> RunView:
+    if run.submitting_answer:
+        raise HTTPException(503, ANSWER_UNCONFIRMED)
     return run.view(after)
 
 
@@ -273,12 +282,16 @@ async def decide_run(body: DecideRun, run: CurrentRun) -> RunView:
         409: {"description": "현재 질문과 다르거나 이미 처리 또는 만료된 질문"},
         422: {"description": "질문 유형 또는 선택지와 일치하지 않는 답변"},
         429: {"description": "동시 실행 한도 초과. 질문은 대기 상태로 유지됩니다."},
+        503: {"description": ANSWER_UNCONFIRMED},
     },
 )
 async def answer_run(body: ClarificationAnswer, run: CurrentRun) -> RunView:
+    if run.answer_unconfirmed:
+        raise HTTPException(503, ANSWER_UNCONFIRMED)
     question = run.pending_question
     if (
         not question
+        or run.submitting_answer
         or question.question_id != body.question_id
         or datetime.now(UTC) >= question.expires_at
     ):
@@ -289,6 +302,8 @@ async def answer_run(body: ClarificationAnswer, run: CurrentRun) -> RunView:
             raise HTTPException(409, "현재 답변할 수 있는 질문이 아닙니다.")
     except ValueError:
         raise HTTPException(422, "추가 질문의 선택지와 입력 내용을 확인하세요.") from None
+    except AnswerSaveError:
+        raise HTTPException(503, ANSWER_UNCONFIRMED) from None
     return run.view()
 
 

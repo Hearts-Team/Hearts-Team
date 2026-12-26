@@ -551,6 +551,25 @@ def test_answer_card_restores_only_run_and_never_sends_approval(playground, choi
         expect(card).to_contain_text("실행 한도 초과")
         expect(text).to_have_value(" 화요일 ")
         expect(submit).to_be_enabled()
+    # 답변 저장과 최초 재조회가 모두 실패해도 POST를 자동 반복하지 않는다.
+    failed = []
+
+    def unavailable(route):
+        failed.append(route.request.method)
+        route.fulfill(status=503, json={"detail": "저장 미확인"})
+
+    page.route("**/runs/r1/answer", unavailable, times=1)
+    page.route("**/runs/r1", unavailable, times=1)
+    submit.click()
+    expect(card).to_contain_text("답변 접수 여부를 확인")
+    expect(submit).to_be_disabled()
+    expect(card).to_contain_text("아직 답변이 접수되지 않았습니다.")
+    assert failed == ["POST", "GET"] and not answers
+    if choice:
+        expect(card.get_by_label("화요일")).to_be_checked()
+    else:
+        expect(text).to_have_value(" 화요일 ")
+    expect(submit).to_be_enabled()
     submit.click()
     expect(card).to_have_count(0)
     expect(page.locator(".progress-preview")).to_contain_text("재개 중")

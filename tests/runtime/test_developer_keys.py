@@ -359,6 +359,8 @@ def test_public_schema_only_describes_developer_routes(client, proxy):
     public = doc["paths"]
     assert "clarification" in view and "ClarificationPreview" in schemas
     assert "post" in public["/api/runs/{run_id}/answer"]
+    assert "503" in public["/api/runs/{run_id}/answer"]["post"]["responses"]
+    assert "503" in public["/api/runs/{run_id}"]["get"]["responses"]
     assert set(public) == {p for p in client.app.openapi()["paths"] if p.startswith("/api/")}
     assert doc["security"] == [{"HeartsKey": []}]
     scheme = doc["components"]["securitySchemes"]["HeartsKey"]

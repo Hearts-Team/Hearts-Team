@@ -1,4 +1,4 @@
-"""신규 접수·결정 저장·도구 실행 도중에 서버를 강제 종료하고 같은 PostgreSQL로 복원한다."""
+"""신규 접수·답변·결정 저장·도구 실행 도중에 서버를 강제 종료하고 같은 PostgreSQL로 복원한다."""
 
 import asyncio
 import json
@@ -57,7 +57,26 @@ def serve(pipe, calls, cut):
     spec = replace(bank.spec(recover=False), revise=lambda args, edits: args | edits)
     model = script([call(amount=3)], "done") if cut else script("done")
     patch = pytest.MonkeyPatch()
-    use(patch, model, spec)
+    if cut not in {"answer_failed", "answer_saved", "answer_resume"}:
+        use(patch, model, spec)
+    if cut == "answer_failed":
+        put = AsyncPostgresStore.aput
+
+        async def fail_answer(store, namespace, key, value, *args, **kwargs):
+            if namespace == runs.RUNS and value.get("answer"):
+                raise TimeoutError
+            await put(store, namespace, key, value, *args, **kwargs)
+
+        patch.setattr(AsyncPostgresStore, "aput", fail_answer)
+    if cut == "answer_saved":
+        check = runs.Run._unsafe_checkpoint
+
+        async def pause_after_answer(run):
+            if run.answer:
+                await asyncio.Future()
+            return await check(run)
+
+        patch.setattr(runs.Run, "_unsafe_checkpoint", pause_after_answer)
     if cut == "accepted":
         # 최초 저장 직후부터 모델과 도구를 멈추고 실제 HTTP 응답은 내보낸다.
         patch.setattr(runs.Run, "_unsafe_checkpoint", asyncio.Event().wait)
@@ -146,6 +165,44 @@ def wait_for(client, path, status):
 def postgres():
     with db.connect(Path(os.environ[db.TEST_STATE]), os.environ[db.TEST_URL]) as connection:
         yield connection
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_crash_after_answer_response(postgres, tmp_path, saved):
+    calls = tmp_path / "calls.jsonl"
+    cut = "answer_saved" if saved else "answer_failed"
+    with server(calls, cut) as (client, process, _):
+        body = {"message": "요일을 직접 입력해서 일정 알려줘", "mode": "mock"}
+        start = client.post("/runs", json=body).raise_for_status().json()
+        path = "/runs/" + start["run_id"]
+        wait_for(client, path, "waiting_clarification")
+        question = client.get(path).raise_for_status().json()["clarification"]
+        answer = {"question_id": question["question_id"], "text": "화요일"}
+        response = client.post(path + "/answer", json=answer)
+        assert response.status_code == (200 if saved else 503)
+        process.kill()
+        process.join(5)
+        assert process.exitcode == -signal.SIGKILL
+
+    (record,) = postgres.execute(
+        "SELECT value FROM runtime.store WHERE prefix = 'runs' AND key = %s", (start["run_id"],)
+    ).fetchone()
+    assert record["waiting"] == (not saved)
+    assert record["clarification"]["status"] == ("answered" if saved else "pending")
+    if saved:
+        assert record["answer"]["text"] == "화요일"
+    else:
+        assert record["answer"] is None
+    with server(calls, "answer_resume") as (client, _, _):
+        if not saved:
+            assert client.get(path).raise_for_status().json()["clarification"] == question
+            assert client.post(path + "/answer", json=answer).status_code == 200
+        assert client.post(path + "/answer", json=answer).status_code == 409
+        wait_for(client, path, "completed")
+        result = client.get(path).raise_for_status().json()
+        assert result["task_id"] == start["task_id"]
+        assert [lookup["input"] for lookup in result["lookups"]] == [{"day": "화요일"}]
+        assert result["summary"]["tool_calls"] == 1
 
 
 def test_new_run_survives_crash_immediately_after_202(postgres, tmp_path):

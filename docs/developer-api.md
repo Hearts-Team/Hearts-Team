@@ -124,6 +124,7 @@ API 클라이언트는 Origin을 생략할 수 있으며, 전송한다면 서버
 `mode`를 생략하면 서버의 [기본 대화 모델](../README.md#hearts-agent-playground)을 사용한다. `GET /api/config`의 `default_mode`가 `openai`이면 `openai_model`, `bedrock`이면 `bedrock_model`을 확인한다. `openai_auto`가 참이면 [작업별 모델 선택](development.md#자동-선택)을 사용한다. 이때도 요청의 `mode` 값은 `openai`다. `mode`를 직접 지정할 수도 있다. 두 모드 모두 서버에서 인증을 관리하며 추론 요금이 발생할 수 있다. 오프라인 테스트는 `"mode": "mock"`을 명시한다.
 
 SSE에서 `clarification`을 받으면 같은 키로 `GET /api/runs/{run_id}`를 조회한다. `waiting_clarification`이면 [추가 질문](interfaces.md#추가-질문)에 따라 `POST /api/runs/{run_id}/answer`에 `question_id`와 `option_id` 또는 `text`를 보낸다. 이후에는 기존 실행의 이벤트를 계속 구독한다.
+답변 요청의 응답이 끊기거나 503이면 같은 실행을 다시 조회한다. 조회도 503이면 조회만 재시도하고, 기존 질문 ID가 여전히 답변 대기 중일 때만 다시 답한다.
 
 SSE에서 `approval`을 받으면 같은 키로 `GET /api/runs/{run_id}`를 조회한다. 도구가 [공통 승인 데이터](interfaces.md#공통-승인-카드)를 제공하면 `approval.preview`에서 확인할 수 있다. 기존 [전화 초안](interfaces.md#선택-기능--kat-전화-대행)은 `approval.action.arguments`에서 읽는다. 승인할 때는 `POST /api/runs/{run_id}/decision`에 `approval_id`, `approve: true`와 선택 항목인 `edits`를 함께 보낸다. 거절할 때는 `approval_id`와 `approve: false`만 보낸다. 기존 SSE 연결에서 후속 도구 실행과 최종 답변을 받는다.
 
