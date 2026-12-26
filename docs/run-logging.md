@@ -33,7 +33,7 @@ Playground 상단의 **내 활동**에서 종료된 실행을 최신순으로 �
 | Interaction | [브라우저](../app/runtime/steps.py) · [전화](../app/interaction/phone.py) · [음성](../app/interaction/voice.py) | 계획·행동·검증, 발신 요청, 음성 합성 구간. 발신 요청 완료만으로 통화 성공을 판단할 수 없습니다. |
 | Integration | [공공데이터 후보 선택](../app/integration/public_tools.py) · [연결별 수집](../app/proactivity/scheduler.py) | 후보 검색과 실제 도구 실행을 구분합니다. `kr_`로 시작하는 도구는 `public_data`로 묶습니다. |
 | Memory | [대화 기억](../app/memory/conversation.py) | 활성 기억 조회와 변경, Gateway의 기억 선택·추출 사용량. 대상이나 기억 본문은 남기지 않습니다. |
-| Proactivity | [스케줄러](../app/proactivity/scheduler.py) · [판단](../app/proactivity/watch.py) | 한 회차의 병렬 수집, 분류·그룹화·비교·시각 점검. 한 수집 경로가 실패해도 나머지 진행을 확인할 수 있습니다. |
+| Proactivity | [스케줄러](../app/proactivity/scheduler.py) · [판단](../app/proactivity/watch.py) · [워커](../app/proactivity/worker.py) | 한 회차의 병렬 수집, 분류·그룹화·비교·시각 점검. 한 수집 경로가 실패해도 나머지 진행을 확인할 수 있습니다. 워커는 업무마다 실행을 하나씩 엽니다. |
 
 적용 후 시작한 실행부터 확인할 수 있습니다. 이전 로그를 변환하지 않습니다. 기존 모듈의 진단 로그는 유지합니다. [개인정보 처리 범위와 가명 설정](privacy.md#실행-로그)을 확인하세요.
 

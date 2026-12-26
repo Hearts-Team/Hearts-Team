@@ -1,13 +1,15 @@
-import os
+import threading
+from collections import Counter
 from datetime import datetime, timedelta
-from itertools import permutations
+from functools import partial
+from itertools import count, permutations
 from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
 
 from app.contracts import Scope
-from app.proactivity.dispatcher import Job, JobQueue, State, Urgency, jobs
+from app.proactivity.dispatcher import Job, JobQueue, State, Urgency, jobs, waits
 from app.proactivity.inbox import metadata
 
 from .conftest import NOW
@@ -27,40 +29,6 @@ class Clock:
 @pytest.fixture
 def clock():
     return Clock()
-
-
-@pytest.fixture(params=["sqlite", "postgresql"])
-def connect(request, tmp_path):
-    """부를 때마다 같은 DB에 새로 연결한다. PostgreSQL은 시험마다 스키마를 새로 만들고 지운다."""
-    if request.param == "sqlite":
-        url, options, schema = f"sqlite:///{tmp_path / 'jobs.db'}", {}, None
-    else:
-        if not (address := os.getenv("HEARTS_TEST_DATABASE_URL")):
-            pytest.skip("HEARTS_TEST_DATABASE_URL이 없음")
-        url = sa.make_url(address).set(drivername="postgresql+psycopg")
-        schema = f"proactivity_{uuid4().hex}"
-        options = {"connect_args": {"options": f"-csearch_path={schema}"}}
-    engines = []
-
-    def _connect():
-        engines.append(sa.create_engine(url, **options))
-        if not schema:
-            # 디스크에 적히기를 기다리지 않아 시험이 빨라진다. 순서와 규칙에는 영향이 없다.
-            sa.event.listen(
-                engines[-1], "connect", lambda conn, _: conn.execute("PRAGMA synchronous = OFF")
-            )
-        return engines[-1]
-
-    if schema:
-        with _connect().begin() as conn:
-            conn.execute(sa.schema.CreateSchema(schema))
-    metadata.create_all(_connect())
-    yield _connect
-    if schema:
-        with engines[0].begin() as conn:
-            conn.execute(sa.schema.DropSchema(schema, cascade=True))
-    for engine in engines:
-        engine.dispose()
 
 
 @pytest.fixture
@@ -374,3 +342,174 @@ def test_finished_jobs_are_not_read_when_choosing_the_next_one():
     used = [step.split("INDEX ")[-1].split(" ")[0] for step in scans]
     assert len(used) == 4
     assert set(used) <= {f"ix_{jobs.name}_{name}" for name in ("expires", "held", "waiting")}
+
+
+@pytest.mark.parametrize("workers", [2, 8])
+def test_workers_share_the_jobs_without_repeating_or_missing_any(open_queue, workers):
+    queue, ready, got = open_queue(), threading.Barrier(workers), []
+    made = [add(queue) for _ in range(40)]
+
+    def work(mine):
+        ready.wait()
+        # 남은 업무가 있는데 "없음"을 받으면 여기서 멈춰, 아래에서 덜 꺼낸 것이 드러난다.
+        got.extend(found.job_id for found in iter(mine.take, None))
+
+    threads = [threading.Thread(target=work, args=(open_queue(),)) for _ in range(workers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert Counter(got) == Counter(made)
+
+
+def test_a_worker_passes_over_a_job_another_one_is_taking(connect, open_queue, clock):
+    queue = open_queue()
+    add(queue, "가장 급한 업무", urgency=URGENT)
+    clock.now += MINUTE
+    add(queue, "그다음 업무", urgency=URGENT)
+    engine = connect()
+    if engine.dialect.name == "sqlite":
+        pytest.skip("SQLite는 한 번에 한 워커만 쓰므로 잠긴 업무를 볼 일이 없음")
+    with engine.connect() as other:
+        first = sa.select(jobs.c.job_id).order_by(jobs.c.order_at).limit(1).with_for_update()
+        other.execute(first)
+
+        assert taken(queue) == ["그다음 업무"]
+    assert taken(queue) == ["가장 급한 업무"]
+
+
+def test_a_job_being_waited_for_is_not_passed_over(connect, open_queue):
+    """기다림을 저장하면 외래 키가 기다릴 업무를 약하게 잠근다. 그래도 꺼낼 수 있어야 한다."""
+    queue = open_queue()
+    first, trip = add(queue, "먼저", urgency=URGENT), add(queue, "여행 다시 잡기")
+    engine = connect()
+    if engine.dialect.name == "sqlite":
+        pytest.skip("SQLite에는 행 잠금이 없음")
+    with engine.connect() as other:
+        other.execute(waits.insert().values(job_id=trip, waits_for=first))
+
+        assert queue.take().job_id == first
+
+
+def test_an_expired_job_locked_by_another_worker_is_not_run(connect, open_queue, clock):
+    queue = open_queue()
+    late = add(queue, expires_at=NOW + MINUTE)
+    clock.now += MINUTE
+    engine = connect()
+    if engine.dialect.name == "sqlite":
+        pytest.skip("SQLite에는 행 잠금이 없음")
+    other = engine.connect()
+    other.execute(sa.select(jobs.c.job_id).with_for_update())
+
+    # 정리하는 단계가 잠긴 업무를 건너뛴 직후에 잠금이 풀리는 경우다.
+    @sa.event.listens_for(queue._engine, "commit")
+    def release(conn):
+        if not other.closed:
+            other.close()
+
+    assert queue.take() is None
+    assert other.closed
+    assert state(queue, late) is State.WAITING
+
+
+def between(engine, step, competitor):
+    """engine이 step번째 문장을 실행하기 직전에 competitor를 다른 스레드에서 시작한다.
+
+    잠금 때문에 기다리는 쪽도 있으므로 잠깐만 기다려 주고 이어서 한다.
+    """
+    seen, threads = [], []
+
+    @sa.event.listens_for(engine, "before_cursor_execute")
+    def interrupt(conn, cursor, statement, parameters, context, executemany):
+        seen.append(statement)
+        if len(seen) == step:
+            threads.append(threading.Thread(target=competitor))
+            threads[0].start()
+            threads[0].join(0.3)
+
+    def done():
+        sa.event.remove(engine, "before_cursor_execute", interrupt)
+        for thread in threads:
+            thread.join()
+        return bool(threads)
+
+    return done
+
+
+def test_a_job_put_off_while_another_worker_looks_is_not_run_early(connect, clock):
+    """한 워커가 때가 된 업무를 찾는 도중에, 다른 워커가 그 업무를 꺼냈다가 1시간 뒤로 미룬다."""
+    engine = connect()
+    slow, fast = JobQueue(engine, clock), JobQueue(connect(), clock)
+    for step in count(1):
+        one, later = add(fast, run_after=clock.now + MINUTE), []
+        clock.now += 2 * MINUTE
+
+        def put_off(later=later):
+            if found := fast.take():
+                later.append(fast.hold(found.job_id, run_after=clock.now + timedelta(hours=1)))
+
+        done = between(engine, step, put_off)
+        found = slow.take()
+        if not done():
+            break
+        assert (found is None) == (later == [True]), step
+        assert state(fast, one) is (State.HELD if later else State.RUNNING), step
+        assert fast.cancel(one, "정리") or fast.finish(one)
+    # 끼어들 수 있는 자리를 모두 시험했다.
+    assert step > 5
+
+
+def test_a_job_that_starts_waiting_in_the_middle_of_a_search_is_not_run(connect, clock):
+    """찾는 문장 하나가 실행되는 동안 바뀐 업무다. 그 문장은 새로 생긴 기다림을 보지 못한다."""
+    engine = connect()
+    if engine.dialect.name == "sqlite":
+        pytest.skip("SQLite에서는 찾는 동안 다른 워커가 쓰지 못함")
+    slow, fast, threads = JobQueue(engine, clock), JobQueue(connect(), clock), []
+    trip = add(fast, "여행 다시 잡기", urgency=URGENT, run_after=NOW + MINUTE)
+    flight = add(fast, "항공편", run_after=NOW + timedelta(hours=1))
+    clock.now += MINUTE
+
+    def wait_for_flight():
+        assert fast.take().job_id == trip
+        assert fast.hold(trip, waits_for=[flight])
+
+    @sa.event.listens_for(engine, "before_cursor_execute", retval=True)
+    def nap(conn, cursor, statement, parameters, context, executemany):
+        if not threads and "run_after <=" in statement:
+            # 어디까지 커밋된 것을 볼지 정한 뒤, 행을 읽기 전에 1초 쉬게 한다.
+            pause = " AND (SELECT pg_sleep(1)) IS NOT NULL FOR NO KEY UPDATE"
+            statement = statement.replace(" FOR NO KEY UPDATE", pause)
+            threads.append(threading.Thread(target=wait_for_flight))
+            threads[0].start()
+        return statement, parameters
+
+    assert slow.take() is None
+    threads[0].join()
+    assert state(fast, trip) is State.HELD
+
+
+def test_jobs_that_start_waiting_for_each_other_at_once_are_refused(connect):
+    engine = connect()
+    one, two = JobQueue(engine, lambda: NOW), JobQueue(connect(), lambda: NOW)
+    for step in count(1):
+        first, second = add(one, "먼저"), add(one, "나중")
+        assert len(taken(one)) == 2
+        refused = []
+
+        def hold(queue, job_id, target, refused=refused):
+            try:
+                queue.hold(job_id, waits_for=[target])
+            except ValueError:
+                refused.append(job_id)
+
+        done = between(engine, step, partial(hold, two, second, first))
+        hold(one, first, second)
+        if not done():
+            break
+        assert len(refused) == 1, step
+        assert state(one, refused[0]) is State.RUNNING, step
+        # 거절된 쪽을 끝내면 기다리던 쪽을 실행할 수 있다.
+        assert one.finish(refused[0])
+        assert one.finish(one.take().job_id)
+    assert step > 5

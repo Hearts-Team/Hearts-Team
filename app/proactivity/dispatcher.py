@@ -1,10 +1,11 @@
 """실행 가능한 업무의 우선순위와 워커 배정.
 
-지금은 업무를 저장하고, 실행할 수 있는 것을 급한 순서로 꺼내는 데까지 한다. 워커 하나만 쓴다. 여러
-워커가 함께 꺼내기와 멈춘 워커의 업무를 되찾기는 아직 없어, 실행 중에 꺼지면 RUNNING으로 남는다.
+업무를 저장하고, 여러 워커가 급한 순서로 하나씩 나누어 가져가게 한다. 멈춘 워커의 업무를 되찾는
+기능은 아직 없어, 실행 중에 꺼지면 RUNNING으로 남는다.
 """
 
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -58,6 +59,11 @@ _FROM = {
 }
 # 이 상태로 끝난 업무를 기다리던 업무는 실행할 수 없다.
 _LOST = (State.FAILED, State.CANCELLED, State.EXPIRED)
+# 다른 워커가 잠근 업무는 기다리지 않고 건너뛴다. key_share가 없으면, 다른 트랜잭션이 "이 업무를
+# 기다린다"고 저장하는 동안에도 잠긴 것으로 보여 급한 업무를 건너뛴다.
+_SKIP_LOCKED = {"skip_locked": True, "key_share": True}
+# 기다림을 저장하는 트랜잭션이 하나씩 잡는 PostgreSQL 잠금의 번호. 다른 뜻은 없다.
+_WAITS_LOCK = 0x70726F61
 
 jobs = sa.Table(
     "proactivity_jobs",
@@ -160,6 +166,15 @@ class JobQueue:
         self._engine = engine
         self._now = now
 
+    @contextmanager
+    def _begin(self) -> Iterator[sa.Connection]:
+        with self._engine.begin() as conn:
+            if conn.dialect.name == "sqlite":
+                # SQLite에는 행 잠금이 없다. 읽기 전부터 한 번에 하나만 쓰게 해, 읽고 바꾸는 사이에
+                # 다른 워커가 끼어들지 못하게 한다.
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+            yield conn
+
     def add(self, job: Job) -> bool:
         """업무를 저장한다. 이미 맡긴 업무면 그대로 두고 False를 돌려준다.
 
@@ -182,7 +197,7 @@ class JobQueue:
             "expires_at": job.expires_at,
             "order_at": now + YIELDS[job.urgency] if ready else None,
         }
-        with self._engine.begin() as conn:
+        with self._begin() as conn:
             insert = {"postgresql": postgresql.insert, "sqlite": sqlite.insert}[conn.dialect.name]
             # 바뀐 줄 수는 PostgreSQL에서 알 수 없다(-1). 저장한 줄을 돌려받아 새 업무인지 안다.
             stored = conn.scalar(
@@ -193,17 +208,26 @@ class JobQueue:
             return stored is not None
 
     def take(self) -> Job | None:
-        """지금 실행할 수 있는 업무 가운데 가장 급한 것을 RUNNING으로 바꿔 돌려준다."""
+        """지금 실행할 수 있는 업무 가운데 가장 급한 것을 RUNNING으로 바꿔 돌려준다.
+
+        여러 워커가 동시에 불러도 서로 다른 업무를 받는다. 다른 워커가 가져가는 중인 업무는 기다리지
+        않고 다음 업무를 고르므로, 한 워커가 느려져도 나머지는 멈추지 않는다.
+        """
         now = self._now()
-        with self._engine.begin() as conn:
+        with self._begin() as conn:
             self._tidy(conn, now)
         first = (
             sa.select(jobs.c.job_id)
-            .where(_is(State.WAITING))
+            .where(
+                _is(State.WAITING),
+                # 정리할 때 다른 워커가 잠가 건너뛴 업무는 기한이 지났어도 아직 WAITING일 수 있다.
+                sa.or_(jobs.c.expires_at.is_(None), jobs.c.expires_at > now),
+            )
             .order_by(jobs.c.order_at, jobs.c.job_id)
             .limit(1)
+            .with_for_update(**_SKIP_LOCKED)
         )
-        with self._engine.begin() as conn:
+        with self._begin() as conn:
             row = conn.execute(
                 _change(State.RUNNING)
                 .where(jobs.c.job_id == first.scalar_subquery())
@@ -234,7 +258,12 @@ class JobQueue:
         _check_time(run_after)
         now = self._now()
         change = _change(State.HELD).where(jobs.c.job_id == job_id)
-        with self._engine.begin() as conn:
+        with self._begin() as conn:
+            if waits_for and conn.dialect.name == "postgresql":
+                # 두 업무가 동시에 서로를 기다리기 시작하면 상대가 아직 커밋하지 않은 기다림을 볼 수
+                # 없다. 하나씩 저장해 뒤에 온 쪽이 앞의 것을 보고 거절하게 한다. 새로 맡기는 업무는
+                # 아무도 아직 기다리지 않으므로 add에는 필요 없다.
+                conn.execute(sa.select(sa.func.pg_advisory_xact_lock(_WAITS_LOCK)))
             held = conn.execute(change.values(run_after=max(now, run_after or now)))
             if held.rowcount:
                 self._wait(conn, job_id, waits_for)
@@ -256,12 +285,15 @@ class JobQueue:
         return row and Status(State(row.state), row.reason)
 
     def _close(self, state: State, which: sa.ColumnElement[bool], reason: str | None = None) -> int:
-        with self._engine.begin() as conn:
-            return self._end(conn, state, which, reason, self._now())
+        with self._begin() as conn:
+            found = sa.select(jobs.c.job_id).where(which, _is(*_FROM[state]))
+            return self._end(conn, state, found, reason, self._now())
 
     @staticmethod
-    def _end(conn: sa.Connection, state: State, which, reason: str | None, now: datetime) -> int:
-        ids = conn.scalars(sa.select(jobs.c.job_id).where(which, _is(*_FROM[state]))).all()
+    def _end(
+        conn: sa.Connection, state: State, found: sa.Select, reason: str | None, now: datetime
+    ) -> int:
+        ids = conn.scalars(found).all()
         change = _change(state).where(jobs.c.job_id == sa.bindparam("one"))
         values = {"reason": reason, "ended_at": now, "order_at": None}
         # 여럿을 바꿀 때는 모두 번호 순서로 잠가야 서로 기다리지 않는다. 정렬을 DB에 맡기면 끝난
@@ -290,27 +322,40 @@ class JobQueue:
             conn.execute(waits.insert(), [{"job_id": job_id, "waits_for": one} for one in new])
 
     def _tidy(self, conn: sa.Connection, now: datetime) -> None:
-        """시간이 지나거나 다른 업무가 끝나 달라진 것을 반영한다."""
+        """시간이 지나거나 다른 업무가 끝나 달라진 것을 반영한다.
+
+        여러 워커가 동시에 한다. 다른 워커가 잠근 업무는 그 워커에게 맡기고 건너뛴다. 기다리지 않으므로
+        잠그는 순서가 달라도 교착 상태가 생기지 않는다.
+        """
+
+        def lock(*which: sa.ColumnElement[bool]) -> sa.Select:
+            return sa.select(jobs.c.job_id).where(*which).with_for_update(**_SKIP_LOCKED)
+
         prior = jobs.alias()
         prior_of = (
             sa.select(prior.c.state)
             .join(waits, waits.c.waits_for == prior.c.job_id)
             .where(waits.c.job_id == jobs.c.job_id)
         )
-        self._end(conn, State.EXPIRED, jobs.c.expires_at <= now, "기한이 지남", now)
-        blocked = _is(State.HELD) & prior_of.where(prior.c.state.in_(_LOST)).exists()
+        late = lock(jobs.c.expires_at <= now, _is(*_FROM[State.EXPIRED]))
+        self._end(conn, State.EXPIRED, late, "기한이 지남", now)
+        blocked = lock(_is(State.HELD), prior_of.where(prior.c.state.in_(_LOST)).exists())
         # 뺀 업무를 기다리던 업무도 빼야 하므로 더 없을 때까지 되풀이한다.
         while self._end(conn, State.CANCELLED, blocked, "먼저 할 업무를 마치지 못함", now):
             pass
+        can_run = (
+            _is(State.HELD),
+            jobs.c.run_after <= now,
+            ~prior_of.where(prior.c.state != State.DONE).exists(),
+        )
+        if not (locked := conn.scalars(lock(*can_run)).all()):
+            return
+        # 찾는 동안 다른 워커가 꺼냈다가 다시 미뤘을 수 있다. 잠근 뒤에는 바뀌지 않으므로 다시 읽는다.
         ended = prior_of.with_only_columns(sa.func.max(prior.c.ended_at)).scalar_subquery()
         ready = conn.execute(
             sa.select(
                 jobs.c.job_id, jobs.c.urgency, jobs.c.run_after, ended.label("prior_ended")
-            ).where(
-                _is(State.HELD),
-                jobs.c.run_after <= now,
-                ~prior_of.where(prior.c.state != State.DONE).exists(),
-            )
+            ).where(jobs.c.job_id.in_(locked), *can_run)
         ).all()
         change = _change(State.WAITING).where(jobs.c.job_id == sa.bindparam("one"))
         for row in sorted(ready, key=lambda row: row.job_id):
