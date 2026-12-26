@@ -34,10 +34,28 @@ Docker 방식은 [README](../README.md)를 참고하세요. 두 방식 모두 �
 
 ## 테스트
 
+로컬에서는 변경한 동작을 확인할 수 있는 가장 작은 테스트를 실행합니다. 예를 들어 모델 선택 조건을 바꿨다면 해당 조건을 다루는 테스트만 고릅니다.
+
 ```bash
-uv run --locked ruff check .
-uv run --locked ruff format --check .
-uv run --locked pytest -q
+uv run --locked pytest -q tests/runtime/test_routing.py::test_auto_role_overrides_and_existing_specialists
+```
+
+전체 회귀 검사, Ruff 전체 검사, PostgreSQL 통합·백업 복원, 브라우저 검사와 Docker 빌드는 [Backend CI](../.github/workflows/ci.yml)에 맡깁니다. 실패를 재현할 때는 실패한 사례부터 실행합니다.
+
+| CI 작업 | 검사 범위 |
+| --- | --- |
+| `check` | Ruff, 일반 pytest, 백업과 격리 복원 |
+| `Memory DB`, `Runtime DB` | 각각 독립된 PostgreSQL에서 기억 재생과 실행 복구 |
+| `Playground UI` | 실제 Chromium에서 [화면 테스트](../tests/interaction/test_playground_ui.py) 실행. API와 이벤트는 모의 응답을 사용하며, 수집 0건이나 건너뛴 사례가 있으면 실패 |
+| `Gitleaks`, `Docker` | 커밋 내 비밀값, 이미지 빌드, 서비스 기동과 OpenAPI |
+
+여섯 작업을 병렬로 실행하고, `dev` 커밋에서 모두 성공해야 `Deploy dev`가 시작됩니다. PR의 머지 조건은 GitHub에서 따로 관리합니다.
+
+화면 오류를 로컬에서 재현할 때만 Chromium을 설치하고 해당 테스트를 지정합니다.
+
+```bash
+uv run --locked --extra browser playwright install --only-shell chromium
+HEARTS_CHROMIUM_TESTS=1 uv run --locked --extra browser pytest -q tests/interaction/test_playground_ui.py -k key_usage_dialog
 ```
 
 의존성을 추가할 때는 `uv add`를 사용하고 `pyproject.toml`과 `uv.lock`을 함께 반영합니다.
