@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import monotonic, time
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 from uuid import UUID, uuid4
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
@@ -17,7 +17,7 @@ from app.core.logging import RunLog
 from app.core.throttling import failure_code
 from app.core.usage import UsageTracker
 
-from .state import StepState
+from .state import RunProgress, StepState
 
 logger = logging.getLogger(__name__)
 EventHandler = Callable[[AgentEvent], None]
@@ -31,6 +31,12 @@ COUNTERS = (
     "measured_calls",
     "throttle_wait",
 )
+
+
+class ProgressHandler(Protocol):
+    def capture_progress(self) -> RunProgress: ...
+
+    def restore_progress(self, progress: RunProgress) -> None: ...
 
 
 @dataclass
@@ -58,8 +64,10 @@ class RunTrace:
         run_id: UUID | None = None,
         saved: dict[str, Any] | None = None,
         key_id: UUID | None = None,
+        progress: ProgressHandler | None = None,
     ):
         self.task = task
+        self.progress = progress
         self.run_id = run_id or uuid4()
         self.log = RunLog(
             self.run_id, task.task_id, key_id=key_id, sequence=(saved or {}).get("log_sequence", 0)
@@ -98,6 +106,31 @@ class RunTrace:
             now = self.started_at
             self.started_at = datetime.fromisoformat(saved["started_at"])
             self.started -= (now - self.started_at).total_seconds()
+
+    def with_progress(self, update):
+        """노드 결과와 같은 체크포인트에 저장한다. ToolNode의 Command 목록도 유지한다."""
+        # 단계형 도구의 중간 동작은 step에 저장한다. 결과가 나온 뒤에만 집계를 덧붙인다.
+        if self.progress is None or (isinstance(update, dict) and update.get("step")):
+            return update
+        extra = {"progress": self.progress.capture_progress()}
+        if isinstance(update, list):
+            return [*update, extra]
+        return {**update, **extra}
+
+    def restore_progress(self, progress: RunProgress | None) -> None:
+        if self.progress is None or progress is None:
+            return
+        saved = progress["trace"]
+        # 정상 종료나 승인 대기 때 저장한 더 최신 기록을 덮어쓰지 않는다.
+        if saved["sequence"] <= self.sequence:
+            return
+        self.progress.restore_progress(progress)
+        for name in COUNTERS:
+            setattr(self, name, saved[name])
+        self.step_model_calls = saved["step_model_calls"]
+        self.log.sequence = max(self.log.sequence, saved["log_sequence"])
+        if self.usage is not None and saved["bedrock"] is not None:
+            self.usage.restore_totals(saved["bedrock"])
 
     def raise_if_stopped(self) -> None:
         """입출력이 취소 신호를 처리하고 정상 반환해도 다음 작업은 시작하지 않는다."""

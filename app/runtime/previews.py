@@ -50,6 +50,13 @@ class RunPreviews(BaseModel):
     def register(self, tools: list[ToolSpec]) -> None:
         self._names = {spec.tool.name: spec.display_name for spec in tools if spec.display_name}
 
+    def restore(self, saved: dict) -> None:
+        """완료된 호출은 당시의 표시명을 사용하고 새 호출에는 현재 등록을 유지한다."""
+        previous = RunPreviews.model_validate(saved)
+        self.labels = previous.labels
+        self.calls = previous.calls
+        self.approval_call = previous.approval_call
+
     def _label(self, name: str) -> str:
         label = self._names.get(name, "도구")
         if label not in self.labels:

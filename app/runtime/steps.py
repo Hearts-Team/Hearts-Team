@@ -174,9 +174,11 @@ class ToolDispatcher:
             if isinstance(state["messages"][-1], AIMessage) and all(
                 c["name"] in self.plain.tools_by_name for c in pending
             ):
-                return await self.plain.ainvoke(state, config)
-            # 혼합 요청에서 완료된 도구가 다시 실행되지 않도록 한 건만 넘긴다.
-            return await self.plain.ainvoke([call], config)
+                result = await self.plain.ainvoke(state, config)
+            else:
+                # 혼합 요청에서 완료된 도구가 다시 실행되지 않도록 한 건만 넘긴다.
+                result = await self.plain.ainvoke([call], config)
+            return runtime.context.with_progress(result)
 
         now = time()
         step = StepState(
@@ -190,7 +192,8 @@ class ToolDispatcher:
             model_calls=0,
             reopened=False,
         )
-        return await self.start(call, step, runtime.context, spec.stepper)
+        result = await self.start(call, step, runtime.context, spec.stepper)
+        return runtime.context.with_progress(result)
 
     async def start(
         self, call: ToolCall, step: StepState, trace: RunTrace, policy: StepSpec, *, reopen=False
@@ -238,10 +241,12 @@ class ToolDispatcher:
         return {"step": step}
 
     async def plan(self, state: AgentState, runtime: Runtime[RunTrace]):
-        return await self.advance(state, runtime.context, execute=False)
+        result = await self.advance(state, runtime.context, execute=False)
+        return runtime.context.with_progress(result)
 
     async def execute(self, state: AgentState, runtime: Runtime[RunTrace]):
-        return await self.advance(state, runtime.context, execute=True)
+        result = await self.advance(state, runtime.context, execute=True)
+        return runtime.context.with_progress(result)
 
     async def advance(self, state: AgentState, trace: RunTrace, *, execute: bool):
         trace.raise_if_stopped()

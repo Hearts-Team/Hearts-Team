@@ -525,7 +525,8 @@ def test_voice_search_has_no_text_acknowledgement(client, send, monkeypatch):
     send.assert_awaited_once()
 
 
-def test_restore_search_while_generating_answer(send, monkeypatch):
+@pytest.mark.parametrize("abrupt", [False, True])
+def test_restore_search_while_generating_answer(send, monkeypatch, abrupt):
     model = Script(tool("web_search", query="서울 날씨"), "block", AIMessage(content="완료"))
     monkeypatch.setattr(runs, "build_model", lambda mode: model)
     send.return_value = httpx.Response(200, json={"results": [{"url": "https://example.org/a"}]})
@@ -538,7 +539,11 @@ def test_restore_search_while_generating_answer(send, monkeypatch):
         preview = run.view().search
         assert preview.status == "ready" and preview.sources[0].title == ""
         assert preview.acknowledgement == "찾아볼게요"
-        await run.suspend()
+        if abrupt:
+            run.suspending = True
+            await run._stop()
+        else:
+            await run.suspend()
         restored = (await runs.restore_runs(run.storage, None))[run.id]
         await restored.worker
         assert restored.view().message == "완료" and restored.view().search == preview
