@@ -142,6 +142,22 @@ def test_setup_once_and_end(client, fake, run_logs):
         assert dial["inputs"]["restrictions"] == "예약 금지"
 
 
+def test_local_call_removed_after_two_hours(fake):
+    async def scenario():
+        service = PhoneService(KatClient(KatSettings("fake"), httpx.MockTransport(fake)))
+        owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+        draft = await service.prepare(owner, CallSpec(phone_number="01000000000", objective="시험"))
+        call = service.owned(owner, draft.id)
+        remaining = call._retention.when() - asyncio.get_running_loop().time()
+        assert 7190 < remaining <= 7200
+        service._schedule_expiry(call, datetime.now(UTC) - timedelta(hours=2))
+        assert draft.id not in service.calls
+        assert await service.store.aget(phone.CALLS, str(draft.id)) is None
+        assert not fake.events
+
+    asyncio.run(scenario())
+
+
 def test_no_bypass(client, fake):
     assert (
         client.post("/phone-calls", json={"objective": "테스트", "destination": "112"}).status_code

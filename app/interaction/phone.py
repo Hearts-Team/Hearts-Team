@@ -25,6 +25,7 @@ from app.contracts import (
     ToolResult,
 )
 from app.contracts.interfaces import ActionConflict, Arguments, ToolSpec
+from app.core.config import RUNTIME_RETENTION_MINUTES
 from app.core.usage import log_phase
 from app.integration.connectors.kat import (
     MAX_SECONDS,
@@ -189,21 +190,22 @@ class PhoneService:
 
     def _schedule_expiry(self, call: Call, written: datetime) -> None:
         # 승인 기한은 발신 허용 시간이다. 초안과 영수증의 보관 기한은 마지막 쓰기 기준이다.
-        minutes = (self.store.ttl_config or {}).get("default_ttl")
-        if not minutes:
-            return
+        minutes = (self.store.ttl_config or {}).get("default_ttl", RUNTIME_RETENTION_MINUTES)
         if call._retention:
             call._retention.cancel()
         deadline = written + timedelta(minutes=minutes)
         seconds = (deadline - datetime.now(UTC)).total_seconds()
-        call._retention = asyncio.get_running_loop().call_later(
-            max(0, seconds), self._discard, call
-        )
+        if seconds <= 0:
+            self._discard(call)
+            return
+        call._retention = asyncio.get_running_loop().call_later(seconds, self._discard, call)
 
     def _discard(self, call: Call) -> None:
         key = call.approval.action.operation_id
         if self.calls.get(key) is call:
             del self.calls[key]
+            if isinstance(self.store, InMemoryStore):
+                self.store.delete(CALLS, str(key))
         if call._retention:
             call._retention.cancel()
 

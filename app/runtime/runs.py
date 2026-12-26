@@ -29,6 +29,7 @@ from app.contracts import (
 from app.contracts.interfaces import ToolSpec
 from app.core import gateway
 from app.core.config import (
+    APPROVAL_TTL,
     BEDROCK_THROTTLE_DELAYS,
     MEMORY_ANSWER_MAX_TOKENS,
     BedrockConfigError,
@@ -361,7 +362,7 @@ class Run:
 
     async def _can_resume(self) -> bool:
         # 복원 목록에 담은 뒤 실행 자리를 기다리던 사이에도 만료될 수 있다.
-        # 저장부터 하면 48시간이 다시 시작되므로 먼저 유효성을 확인한다.
+        # 저장부터 하면 보관 기한이 연장되므로 먼저 유효성을 확인한다.
         while (valid := await self.retained()) is None:
             if self.submitting_answer:
                 # 답변을 아직 쓰지 않았다. 같은 질문에 다시 답할 수 있게 한다.
@@ -1093,6 +1094,12 @@ async def restore_runs(storage: Storage, phone: PhoneService | None) -> dict[UUI
         if "terminal" in item.value:
             await _cleanup(storage, item.key)
             continue
-        run = Run.restore(RunRecord.model_validate(item.value), phone, storage)
+        record = RunRecord.model_validate(item.value)
+        if record.waiting and record.approval and record.approval.status == ApprovalStatus.PENDING:
+            # 구버전 승인도 마지막 저장 후 30분까지만 허용한다. 재시작으로 기한을 늘리지 않는다.
+            deadline = item.updated_at + APPROVAL_TTL
+            if record.approval.expires_at > deadline:
+                record.approval = record.approval.model_copy(update={"expires_at": deadline})
+        run = Run.restore(record, phone, storage)
         runs[run.id] = run
     return runs

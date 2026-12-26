@@ -38,13 +38,13 @@ def storage(monkeypatch):
 async def expire(s, *ids):
     async with s.store.conn.connection() as conn:
         cursor = await conn.execute(
-            "UPDATE store SET expires_at=now(), updated_at=now()-interval '48 hours', "
-            "created_at=now()-interval '49 hours' WHERE prefix IN ('runs','phone_calls') "
+            "UPDATE store SET expires_at=now(), updated_at=now()-interval '2 hours', "
+            "created_at=now()-interval '3 hours' WHERE prefix IN ('runs','phone_calls') "
             "AND key=ANY(%s) RETURNING ttl_minutes",
             ([str(i) for i in ids],),
         )
         rows = await cursor.fetchall()
-        assert len(rows) == len(ids) and all(r["ttl_minutes"] == 2880 for r in rows)
+        assert len(rows) == len(ids) and all(r["ttl_minutes"] == 120 for r in rows)
 
 
 async def counts(s, run_id):
@@ -68,6 +68,59 @@ async def sweep(s, key):
             (str(key),),
         )
         assert await row.fetchone() is None
+
+
+def test_reopen_shortens_only_legacy_runs_and_calls_from_last_write(storage):
+    async def scenario():
+        async with storage() as s:
+            for name in ("runs", "phone_calls", "activities.test"):
+                for age in (119, 120):
+                    await s.store.aput(tuple(name.split(".")), str(age), {"age": age}, ttl=48 * 60)
+            async with s.store.conn.connection() as conn:
+                await conn.execute(
+                    "UPDATE store SET updated_at=now()-make_interval(mins => key::int), "
+                    "expires_at=now()+interval '48 hours'-make_interval(mins => key::int) "
+                    "WHERE prefix IN ('runs','phone_calls','activities.test') AND key IN ('119','120')"
+                )
+
+        async with storage() as s:
+            for name in ("runs", "phone_calls"):
+                assert await s.store.aget((name,), "119")
+                assert await s.store.aget((name,), "120") is None
+                await s.store.adelete((name,), "119")
+            await sweep(s, "120")
+            for key in ("119", "120"):
+                assert await s.store.aget(("activities", "test"), key)
+                await s.store.adelete(("activities", "test"), key)
+
+    asyncio.run(scenario())
+
+
+def test_old_pending_approval_cannot_be_extended_by_restart(storage, monkeypatch):
+    bank = Bank()
+    use(monkeypatch, script([call(amount=3)], "만료 확인"), bank.spec())
+
+    async def scenario():
+        async with storage() as s:
+            job = start(s)
+            await job.worker
+            job.approval = job.approval.model_copy(
+                update={"expires_at": job.approval.expires_at + timedelta(hours=23, minutes=30)}
+            )
+            await job.suspend()
+            async with s.store.conn.connection() as conn:
+                await conn.execute(
+                    "UPDATE store SET updated_at=now()-interval '31 minutes' "
+                    "WHERE prefix='runs' AND key=%s",
+                    (str(job.id),),
+                )
+        async with storage() as s:
+            resumed = (await runs.restore_runs(s, None))[job.id]
+            await until(lambda: resumed.result is not None)
+            await resumed.worker
+            assert resumed.approval.status == ApprovalStatus.EXPIRED and not bank.sent
+
+    asyncio.run(scenario())
 
 
 def test_before_sweep_expired_work_is_not_restored(storage, monkeypatch):
@@ -131,7 +184,7 @@ def test_sweep_removes_only_expired_graph_and_retries_on_failure(storage, monkey
                 row = await (
                     await conn.execute("SELECT expires_at FROM store WHERE key=%s", (str(live.id),))
                 ).fetchone()
-            assert row["expires_at"] == saved.updated_at + timedelta(hours=48)
+            assert row["expires_at"] == saved.updated_at + timedelta(hours=2)
 
         async with storage() as s:
             pending = await runs.restore_runs(s, None)
@@ -336,7 +389,7 @@ def test_restored_call_uses_remaining_retention(storage):
             )
             async with s.store.conn.connection() as conn:
                 await conn.execute(
-                    "UPDATE store SET updated_at=now()-interval '47 hours 59 minutes', "
+                    "UPDATE store SET updated_at=now()-interval '1 hour 59 minutes', "
                     "expires_at=now()+interval '1 minute' WHERE prefix='phone_calls' AND key=%s",
                     (str(view.id),),
                 )

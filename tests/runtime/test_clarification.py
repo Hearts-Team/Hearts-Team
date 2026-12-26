@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -78,9 +78,12 @@ def test_resume_after_restore_defers_other_calls_and_requires_approval(reopen, m
 
     async def scenario():
         async with reopen() as storage:
+            before = datetime.now(UTC)
             run = start(storage)
             await run.worker
             first = run.view()
+            issued = first.clarification.expires_at - timedelta(minutes=30)
+            assert before <= issued <= datetime.now(UTC)
             assert first.status == TaskStatus.WAITING_CLARIFICATION
             assert first.progress_preview.stage == "waiting_clarification"
             assert not run.active and first.approval is None and not bank.sent
@@ -95,11 +98,14 @@ def test_resume_after_restore_defers_other_calls_and_requires_approval(reopen, m
             assert restored.view() == first and not restored.active
             assert model.ainvoke.await_count == 1
             answer = ClarificationAnswer(question_id=qid, option_id="opt_2")
+            before = datetime.now(UTC)
             assert await restored.submit_answer(answer)
             assert not await restored.submit_answer(answer)
             await restored.worker
             assert restored.view().status == TaskStatus.WAITING_APPROVAL and not bank.sent
             assert restored.view().clarification is None
+            issued = restored.approval.expires_at - timedelta(minutes=30)
+            assert before <= issued <= datetime.now(UTC)
             prompts = model.ainvoke.await_args.args[0]
             assert json.loads(prompts[-1].text) == {"answer": "가상 항목 B"}
             assert prompts[-2].tool_call_id == "p1"

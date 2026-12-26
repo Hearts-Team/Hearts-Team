@@ -17,18 +17,28 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
 from app.contracts import Scope
+from app.core.config import RUNTIME_RETENTION_MINUTES
 from app.core.key_usage import UsageLedger
 from app.core.quota import QuotaManager
 
 from .activity import ActivityHistory
 
-# store에 마지막으로 쓴 뒤 보관하는 기간. 승인 대기 시간보다 길어야 한다. 끝난 실행은 바로 지운다.
-RETENTION_MINUTES = 48 * 60
 RUNS = ("runs",)
 
 
 class RuntimeStore(AsyncPostgresStore):
     """만료된 실행과 해당 LangGraph 스레드를 같은 트랜잭션에서 정리한다."""
+
+    async def shorten_legacy_retention(self) -> None:
+        # 기본 TTL 변경만으로는 이미 저장된 행의 만료 시각이 바뀌지 않는다.
+        # 마지막 쓰기 기준으로 줄이되 만료된 기록을 되살리거나 활동 기한을 바꾸지 않는다.
+        async with self.conn.connection() as conn:
+            await conn.execute(
+                "UPDATE store SET ttl_minutes = %(minutes)s, "
+                "expires_at = LEAST(expires_at, updated_at + make_interval(mins => %(minutes)s)) "
+                "WHERE prefix IN ('runs', 'phone_calls') AND ttl_minutes > %(minutes)s",
+                {"minutes": RUNTIME_RETENTION_MINUTES},
+            )
 
     async def has_live_run(self, run_id: UUID) -> bool:
         # 본문 전체를 불러오거나 보관 기한을 연장하지 않는다.
@@ -86,7 +96,7 @@ class Storage:
         key = (scope, request_id)
         self.forget_unconfirmed(scope, request_id)
         timer = asyncio.get_running_loop().call_later(
-            RETENTION_MINUTES * 60, self.unconfirmed.pop, key, None
+            RUNTIME_RETENTION_MINUTES * 60, self.unconfirmed.pop, key, None
         )
         self.unconfirmed[key] = run_id, timer
 
@@ -135,9 +145,14 @@ async def open_storage() -> AsyncIterator[Storage]:
     ) as pool:
         saver = AsyncPostgresSaver(pool)
         await saver.setup()
-        ttl = {"default_ttl": RETENTION_MINUTES, "refresh_on_read": False, "omit_expired": True}
+        ttl = {
+            "default_ttl": RUNTIME_RETENTION_MINUTES,
+            "refresh_on_read": False,
+            "omit_expired": True,
+        }
         async with RuntimeStore(pool, ttl=ttl) as store:
             await store.setup()
+            await store.shorten_legacy_retention()
             await store.start_ttl_sweeper()
             # 활동은 기록마다 별도 TTL을 지정한다. 기억은 ttl=None으로 저장한다.
             history = ActivityHistory(store, minutes=minutes) if minutes else ActivityHistory()
