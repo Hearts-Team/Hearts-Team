@@ -25,7 +25,6 @@ from app.contracts import (
     ToolResult,
 )
 from app.contracts.interfaces import ActionConflict, Arguments, ToolSpec
-from app.core.config import RUNTIME_RETENTION_MINUTES
 from app.core.usage import log_phase
 from app.integration.connectors.kat import (
     MAX_SECONDS,
@@ -109,7 +108,6 @@ class Call(BaseModel):
     _waiting: bool = PrivateAttr(default=False)
     _dialing: asyncio.Task | None = PrivateAttr(default=None)
     _stopped: asyncio.Event | None = PrivateAttr(default=None)
-    _retention: asyncio.TimerHandle | None = PrivateAttr(default=None)
 
     def decide(self, status: ApprovalStatus):
         self.approval = self.approval.model_copy(update={"status": status})
@@ -168,9 +166,6 @@ class PhoneService:
         self.calls: dict[UUID, Call] = {}
 
     async def restore(self, store: BaseStore) -> None:
-        for old in self.calls.values():
-            if old._retention:
-                old._retention.cancel()
         self.store = store
         self.calls = {}
         items = await store.asearch(CALLS, limit=MAX_CALLS)
@@ -186,48 +181,10 @@ class PhoneService:
                     CHECK_KAT if call.agent else " 발신하지 않았습니다."
                 )
             self.calls[call.approval.action.operation_id] = call
-            self._schedule_expiry(call, item.updated_at)
-
-    def _schedule_expiry(self, call: Call, written: datetime) -> None:
-        # 승인 기한은 발신 허용 시간이다. 초안과 영수증의 보관 기한은 마지막 쓰기 기준이다.
-        minutes = (self.store.ttl_config or {}).get("default_ttl", RUNTIME_RETENTION_MINUTES)
-        if call._retention:
-            call._retention.cancel()
-        deadline = written + timedelta(minutes=minutes)
-        seconds = (deadline - datetime.now(UTC)).total_seconds()
-        if seconds <= 0:
-            self._discard(call)
-            return
-        call._retention = asyncio.get_running_loop().call_later(seconds, self._discard, call)
-
-    def _discard(self, call: Call) -> None:
-        key = call.approval.action.operation_id
-        if self.calls.get(key) is call:
-            del self.calls[key]
-            if isinstance(self.store, InMemoryStore):
-                self.store.delete(CALLS, str(key))
-        if call._retention:
-            call._retention.cancel()
-
-    async def _require_live(self, call: Call) -> None:
-        # 타이머가 늦거나 다른 시각 기준으로 복원했어도 DB에서 만료된 정보는 반환하지 않는다.
-        key = call.approval.action.operation_id
-        if self.store.ttl_config:
-            try:
-                item = await self.store.aget(CALLS, str(key))
-            except Exception:
-                raise HTTPException(503, "통화 보관 기한을 확인하지 못했습니다.") from None
-            if item is None:
-                self._discard(call)
-        if self.calls.get(key) is not call:
-            raise HTTPException(404, "전화 요청이 없습니다.")
 
     async def _save(self, call: Call) -> None:
-        if self.calls.get(call.approval.action.operation_id) is not call:
-            raise HTTPException(404, "전화 요청이 없습니다.")
         key = str(call.approval.action.operation_id)
         await self.store.aput(CALLS, key, call.model_dump(mode="json"))
-        self._schedule_expiry(call, datetime.now(UTC))
         call._changed.set()
 
     async def _add(self, approval: Approval) -> Call:
@@ -235,7 +192,7 @@ class PhoneService:
             for key, old in self.calls.items():
                 old.expire()
                 if old.finished and not old._waiting:
-                    self._discard(old)
+                    del self.calls[key]
                     await self.store.adelete(CALLS, str(key))
                     break
             else:
@@ -273,7 +230,6 @@ class PhoneService:
         self, call: Call, approved: bool, edits: dict[str, str] | None = None
     ) -> CallView:
         async with call._lock:
-            await self._require_live(call)
             call.expire()
             if call.approval.status != ApprovalStatus.PENDING:
                 raise HTTPException(409, "이미 처리했거나 만료된 요청입니다.")
@@ -323,7 +279,6 @@ class PhoneService:
 
     async def refresh(self, call: Call, *, terminate: bool = False) -> CallView:
         async with call._lock:
-            await self._require_live(call)
             if terminate and not call.receipt:
                 raise HTTPException(409, "발신된 통화가 없습니다.")
             if call.receipt and not call.finished:
@@ -379,24 +334,20 @@ class PhoneService:
             await self._dial(call)
 
     async def recover(self, action: Action) -> ToolResult:
-        """기존 통화만 조회한다. 만료되거나 지워진 기록은 미발신의 증거가 아니다."""
+        """재시작 전에 시작한 통화의 결과만 확인한다. 기록이 없으면 발신 전에 멈춘 것이다."""
         if call := self.calls.get(action.operation_id):
             if call.approval.action != action:
                 raise ActionConflict("통화 기록이 승인한 작업과 다릅니다.")
-            try:
-                return await self.wait_for_result(call)
-            except HTTPException as exc:
-                if exc.status_code != 404:
-                    raise
+            return await self.wait_for_result(call)
         return ToolResult(
             operation_id=action.operation_id,
-            outcome=ToolOutcome.UNKNOWN,
-            error="통화 기록을 확인할 수 없습니다." + CHECK_KAT,
+            outcome=ToolOutcome.FAILED,
+            data={"details": action.arguments},
+            error="서버가 재시작되어 발신하지 않았습니다.",
         )
 
     async def wait_for_result(self, call: Call) -> ToolResult:
         """통화가 끝날 때까지 상태를 조회한다. 대기 중에는 잠금을 잡지 않는다."""
-        await self._require_live(call)
         operation_id = call.approval.action.operation_id
         call._waiting = True
         try:
@@ -474,7 +425,6 @@ class PhoneService:
             )
         ):
             raise HTTPException(404, "일치하는 통화가 없습니다.")
-        await self._require_live(call)
         if call.report and (call.report != report or call.history_id != history):
             raise HTTPException(409, "이미 결과를 받았습니다.")
         if call.report != report:
@@ -542,7 +492,6 @@ def phone_tool(service: PhoneService, *, stopped: asyncio.Event | None = None) -
         preview=preview_call,
         revise=revise_call,
         recover=service.recover,
-        retry_on_unknown=False,
     )
 
 
@@ -570,10 +519,7 @@ async def get_call_status(call_id: UUID, request: Request) -> CallView:
     service = request.app.state.phone
     call = service.owned(request.state.scope, call_id)
     # Agent 실행이 이미 KAT를 조회하고 있으면 중복 조회하지 않는다.
-    if call._waiting:
-        await service._require_live(call)
-        return call.view(service.client)
-    return await service.refresh(call)
+    return call.view(service.client) if call._waiting else await service.refresh(call)
 
 
 @router.post("/{call_id}/end")

@@ -91,8 +91,6 @@ class ToolSpec:
     revise: Callable[[Arguments, dict[str, str]], Arguments] | None = None
     # 재시작·응답 유실·재시도 승인 시 기존 결과만 조회한다. 외부 변경은 수행하지 않는다.
     recover: Callable[[Action], Awaitable[ToolResult]] | None = None
-    # False면 전송 여부가 불명확해 재승인해도 기존 결과만 조회한다.
-    retry_on_unknown: bool = True
     stepper: StepSpec | None = None
     # 단일 일반 조회가 업무 전체를 충족할 때만 정형 답변을 반환한다. 외부 호출 금지.
     direct_answer: Callable[[Task, Arguments, str], str | None] | None = None
@@ -100,8 +98,6 @@ class ToolSpec:
     display_name: str | None = None
 
     def __post_init__(self):
-        if not self.retry_on_unknown and (not self.needs_approval or self.recover is None):
-            raise ValueError("재승인 시 조회만 하는 도구는 승인과 결과 조회가 필요합니다.")
         if self.display_name is not None and (
             not isinstance(self.display_name, str)
             or not self.display_name.strip()

@@ -29,7 +29,6 @@ from app.contracts import (
 from app.contracts.interfaces import ToolSpec
 from app.core import gateway
 from app.core.config import (
-    APPROVAL_TTL,
     BEDROCK_THROTTLE_DELAYS,
     MEMORY_ANSWER_MAX_TOKENS,
     BedrockConfigError,
@@ -52,7 +51,7 @@ from app.interaction.voice import VoiceCharacter, VoiceOutput
 from app.memory import conversation
 from app.memory.store import MemoryStore
 
-from .checkpoint import RUNS, RuntimeStore, Storage, memory_storage
+from .checkpoint import Storage, memory_storage
 from .demo import DemoModel, schedule_answer, schedule_day, schedule_tool
 from .graph import AgentRuntime, model_failure
 from .previews import RunPreviews
@@ -61,6 +60,7 @@ from .trace import RunTrace
 
 logger = logging.getLogger(__name__)
 Mode = Literal["mock", "openai", "bedrock"]
+RUNS = ("runs",)
 MAX_ACTIVE = 8
 END_RETRY_SECONDS = 15
 ANSWER_RECHECK_SECONDS = 2
@@ -236,7 +236,6 @@ class Run:
         self._submitting: ClarificationAnswer | None = None
         self.waiting = False
         self.restored = False
-        self.expired = False
         self.suspending = False
         self.expiry: asyncio.TimerHandle | None = None
         self.result: TaskResult | None = None
@@ -314,14 +313,9 @@ class Run:
             with using(tracker):
                 await self._execute()
 
-        def release_slot(worker: asyncio.Task) -> None:
-            # 최초 예약과 DB 재조회 후 다시 얻은 자리를 같은 순서로 반환한다.
-            # 다음 worker가 이미 시작됐으면 그 worker의 자리는 반환하지 않는다.
-            if self.worker is worker and self._slot is not None:
-                self._release(self._slot)
-
         self.worker = asyncio.create_task(execute())
-        self.worker.add_done_callback(release_slot)
+        # 코루틴에 진입하기 전에 취소돼도 반환한다.
+        self.worker.add_done_callback(lambda _: self._release(slot))
 
     async def wait_saved(self) -> bool:
         """이번 worker의 첫 저장을 기다린다. 저장 전에 실패하거나 취소되면 False다."""
@@ -337,48 +331,6 @@ class Run:
         if self._slot is slot:
             self._slot = None
             run_capacity().release(slot)
-
-    async def retained(self) -> bool | None:
-        """미완료 실행만 확인한다. 조회 실패는 만료와 구분한다."""
-        if self.expired:
-            return False
-        store = self.storage.store
-        if not self.accepted or self._ending is not None or not isinstance(store, RuntimeStore):
-            return True
-        try:
-            present = await store.has_live_run(self.id)
-        except Exception:
-            return None
-        if present or self._ending is not None or self._cancellation is not None:
-            return True
-        self.expired = True
-        self.waiting = False
-        if self.expiry:
-            self.expiry.cancel()
-        self.changed.set()
-        if self.worker is not asyncio.current_task():
-            await self._stop()
-        return False
-
-    async def _can_resume(self) -> bool:
-        # 복원 목록에 담은 뒤 실행 자리를 기다리던 사이에도 만료될 수 있다.
-        # 저장부터 하면 보관 기한이 연장되므로 먼저 유효성을 확인한다.
-        while (valid := await self.retained()) is None:
-            if self.submitting_answer:
-                # 답변을 아직 쓰지 않았다. 같은 질문에 다시 답할 수 있게 한다.
-                self._submitting = None
-                self._wait_for_input()
-                return False
-            if not self._saved.done():
-                self._saved.set_result(False)
-            self._release(self._slot)
-            await asyncio.sleep(ANSWER_RECHECK_SECONDS)
-            await self._reacquire()
-        return valid
-
-    async def _reacquire(self) -> None:
-        self._slot = run_capacity().reserve()
-        await self._slot.wait()
 
     def _search_progress(self, preview: web_search.SearchPreview) -> None:
         if self.voice_character is None:
@@ -476,7 +428,7 @@ class Run:
 
     async def _save(self, record: RunRecord | None = None) -> None:
         async with self._save_lock:
-            if self.expired or self._ending is not None or self._cancellation is not None:
+            if self._ending is not None or self._cancellation is not None:
                 return
             # store에 전달한 쓰기는 worker를 취소해도 진행될 수 있다. 먼저 끝난 뒤 잠금을 넘긴다.
             value = (record or self._recovery_record()).model_dump(mode="json")
@@ -550,8 +502,6 @@ class Run:
         await self._complete(TaskResult(task_id=self.task.task_id, status=status, message=message))
 
     async def _complete(self, result: TaskResult) -> None:
-        if self.expired:
-            return
         # 첫 종료 원인만 채택한다. 저장 중 접속이 끊기거나 뒤늦게 취소해도 같은 결과를 쓴다.
         if self._ending is not None:
             await self._commit_end()
@@ -711,8 +661,6 @@ class Run:
 
     async def _execute(self) -> None:
         try:
-            if self.accepted and not await self._can_resume():
-                return
             # 신규 실행과 승인 결정, 답변 모두 복원할 수 있는 상태에서만 접수를 알린다.
             if self._submitting is not None:
                 if not await self._save_answer(self._submitting):
@@ -950,8 +898,9 @@ class Run:
         self._submitting = None
         if self._slot is None:
             # 재조회 중 양보한 실행 자리를 다시 확보한 뒤에만 모델을 호출한다.
-            await self._reacquire()
-            return await self._can_resume()
+            slot = self._slot = run_capacity().reserve()
+            self.worker.add_done_callback(lambda _: self._release(slot))
+            await slot.wait()
         return True
 
     async def submit_answer(self, answer: ClarificationAnswer) -> bool:
@@ -1055,7 +1004,7 @@ class Run:
             return
         if self._ending is not None:
             return
-        if self._submitting is not None or not await self.retained():
+        if self._submitting is not None:
             # 저장 응답을 받기 전 종료하면 기존 DB 행으로 복원한다. 질문으로 덮어쓰지 않는다.
             return
         if self.trace:
@@ -1066,7 +1015,7 @@ class Run:
             logger.warning("실행 상태를 저장하지 못함 (%s)", type(exc).__name__)
 
     async def stream(self, offset: int) -> AsyncIterator[str]:
-        while not self.expired:
+        while True:
             while offset < len(self.events):
                 event = self.events[offset]
                 offset += 1
@@ -1094,12 +1043,6 @@ async def restore_runs(storage: Storage, phone: PhoneService | None) -> dict[UUI
         if "terminal" in item.value:
             await _cleanup(storage, item.key)
             continue
-        record = RunRecord.model_validate(item.value)
-        if record.waiting and record.approval and record.approval.status == ApprovalStatus.PENDING:
-            # 구버전 승인도 마지막 저장 후 30분까지만 허용한다. 재시작으로 기한을 늘리지 않는다.
-            deadline = item.updated_at + APPROVAL_TTL
-            if record.approval.expires_at > deadline:
-                record.approval = record.approval.model_copy(update={"expires_at": deadline})
-        run = Run.restore(record, phone, storage)
+        run = Run.restore(RunRecord.model_validate(item.value), phone, storage)
         runs[run.id] = run
     return runs

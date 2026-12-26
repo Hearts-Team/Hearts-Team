@@ -30,10 +30,8 @@ BEDROCK_FIRST_BURST = 4
 BEDROCK_THROTTLE_DELAYS = (1, 2, 4, 8, 16, 16, 16)
 MAX_THROTTLE_WAIT = 90
 # 실행 상태를 저장하고 멈추므로 사용자가 나중에 돌아와 승인할 수 있다.
-APPROVAL_TTL = timedelta(minutes=30)
+APPROVAL_TTL = timedelta(hours=24)
 CLARIFICATION_TTL = timedelta(minutes=30)
-# 마지막 저장부터 복구에 쓸 실행과 통화 기록을 보관한다. 입력 대기보다 길어야 한다.
-RUNTIME_RETENTION_MINUTES = 2 * 60
 MAX_CLARIFICATIONS = 3
 OPENAI_MODEL_ID = "gpt-6.1-terra"
 LUNA_MODEL_ID = "gpt-6-luna"

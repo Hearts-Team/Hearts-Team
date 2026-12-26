@@ -727,9 +727,7 @@ class AgentRuntime:
                 else:
                     result = None
                 # 실행 노드를 복원할 때는 결과만 조회한다. 중단된 재시도도 한 번으로 센다.
-                if not recovering and (
-                    result is None or (spec.retry_on_unknown and self._uncertain(result))
-                ):
+                if not recovering and (result is None or self._uncertain(result)):
                     result = await self._attempt(trace, spec, action, check=False)
                     if self._uncertain(result) and spec.recover:
                         result = await self._attempt(trace, spec, action, check=True)

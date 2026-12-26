@@ -23,7 +23,6 @@ from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacit
 MAX_RUNS = 50
 NOT_FOUND = {404: {"description": "실행 기록이 없거나 만료되었습니다."}}
 ANSWER_UNCONFIRMED = "답변 저장을 확인하지 못했습니다. 실행 상태를 다시 조회하세요."
-RETENTION_UNCONFIRMED = "실행 보관 기한을 확인하지 못했습니다."
 
 
 @asynccontextmanager
@@ -90,21 +89,10 @@ def check_capacity() -> None:
         )
 
 
-async def owned_run(request: Request, run_id: UUID) -> Run:
+def get_run(request: Request, run_id: UUID) -> Run:
     run = request.state.runs.get(run_id)
-    if run is None or run.task.scope != request.state.scope or run.expired:
+    if run is None or run.task.scope != request.state.scope:
         raise HTTPException(404, "실행 기록이 없거나 만료되었습니다.")
-    return run
-
-
-async def get_run(request: Request, run_id: UUID) -> Run:
-    run = await owned_run(request, run_id)
-    if run.waiting or not run.active:
-        valid = await run.retained()
-        if valid is False:
-            raise HTTPException(404, "실행 기록이 없거나 만료되었습니다.")
-        if valid is None:
-            raise HTTPException(503, RETENTION_UNCONFIRMED)
     return run
 
 
@@ -116,10 +104,9 @@ CurrentRun = Annotated[Run, Depends(get_run)]
     status_code=202,
     summary="Agent Loop 실행",
     responses={
-        404: {"description": "같은 request_id로 접수한 실행이 만료되었습니다."},
         409: {"description": "다른 요청에 사용한 request_id"},
         429: {"description": "동시 실행 한도 초과"},
-        503: {"description": "최초 저장 또는 재요청한 실행의 상태를 확인하지 못했습니다."},
+        503: {"description": "실행 요청의 최초 저장 미확인"},
     },
     openapi_extra={
         "requestBody": {
@@ -144,13 +131,11 @@ async def start_run(body: StartRun, request: Request) -> RunView:
                 or run.voice_character != (body.voice_character if body.voice else None)
             ):
                 raise HTTPException(409, "다른 요청에 사용한 request_id입니다.")
-            return await accepted_view(await get_run(request, run.id))
+            return await accepted_view(run)
 
     check_capacity()
     if len(runs) >= MAX_RUNS:
-        oldest = next(
-            (key for key, run in runs.items() if run.result is not None or run.expired), None
-        )
+        oldest = next((key for key, run in runs.items() if run.result is not None), None)
         if oldest is None:
             raise HTTPException(429, "응답을 기다리는 요청이 많습니다. 먼저 처리해 주세요.")
         del runs[oldest]
@@ -220,7 +205,7 @@ async def delete_activity(request: Request, activity_id: UUID) -> Response:
 @router.get(
     "/{run_id}",
     summary="실행 결과 조회",
-    responses={**NOT_FOUND, 503: {"description": "답변 저장 또는 실행 보관 기한 미확인"}},
+    responses={**NOT_FOUND, 503: {"description": ANSWER_UNCONFIRMED}},
 )
 async def get_status(run: CurrentRun, after: int | None = None) -> RunView:
     if run.submitting_answer:
@@ -235,7 +220,6 @@ async def get_status(run: CurrentRun, after: int | None = None) -> RunView:
     responses={
         **NOT_FOUND,
         400: {"description": "Last-Event-ID가 실행 이벤트 범위를 벗어났습니다."},
-        503: {"description": RETENTION_UNCONFIRMED},
         200: {
             "description": (
                 "실행 이벤트와 최종 result를 전송합니다. 공개 검색 시 search를, "
@@ -264,7 +248,7 @@ async def events(run: CurrentRun, last_event_id: Annotated[int, Header(ge=0)] = 
         **NOT_FOUND,
         409: {"description": "이미 처리했거나 만료된 승인안"},
         429: {"description": "동시 실행 한도 초과"},
-        503: {"description": "결정 저장 또는 실행 보관 기한 미확인"},
+        503: {"description": "승인 또는 거절 결정의 저장 여부를 확인할 수 없음"},
     },
 )
 async def decide_run(body: DecideRun, run: CurrentRun) -> RunView:
@@ -298,7 +282,7 @@ async def decide_run(body: DecideRun, run: CurrentRun) -> RunView:
         409: {"description": "현재 질문과 다르거나 이미 처리 또는 만료된 질문"},
         422: {"description": "질문 유형 또는 선택지와 일치하지 않는 답변"},
         429: {"description": "동시 실행 한도 초과. 질문은 대기 상태로 유지됩니다."},
-        503: {"description": "답변 저장 또는 실행 보관 기한 미확인"},
+        503: {"description": ANSWER_UNCONFIRMED},
     },
 )
 async def answer_run(body: ClarificationAnswer, run: CurrentRun) -> RunView:
@@ -328,8 +312,7 @@ async def answer_run(body: ClarificationAnswer, run: CurrentRun) -> RunView:
     summary="실행 취소",
     responses={**NOT_FOUND, 503: {"description": "실행 종료 저장 미확정"}},
 )
-async def cancel_run(run: Annotated[Run, Depends(owned_run)]) -> RunView:
-    # DB 조회 장애 중에도 모델과 도구를 먼저 중단한다.
+async def cancel_run(run: CurrentRun) -> RunView:
     await run.cancel()
     if run.result is None:
         raise HTTPException(503, "취소가 확인되지 않았습니다. 같은 실행에서 다시 시도하세요.")
