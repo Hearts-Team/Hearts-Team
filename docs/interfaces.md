@@ -18,7 +18,7 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | [result.py](../app/contracts/result.py) | ToolResult | operation_id, outcome, data, error | integration(외부 API), interaction(기기 조작) → runtime |
 | [result.py](../app/contracts/result.py) | TaskResult | task_id, status, message | runtime → interaction, proactivity |
 | [verification.py](../app/contracts/verification.py) | Verification | operation_id, verdict, checked_at, evidence, reason(선택) | integration → runtime |
-| [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), preview(선택), revise(선택), recover(선택), stepper(선택), direct_answer(선택), display_name(선택) | interaction, integration → runtime |
+| [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), preview(선택), revise(선택), recover(선택), retry_on_unknown(선택), stepper(선택), direct_answer(선택), display_name(선택) | interaction, integration → runtime |
 
 ## 같은 업무를 주고받는 예시
 
@@ -100,7 +100,7 @@ POST /runs → 저장된 기억 조회 ┬ 필요한 기억 고르기 ───�
 - 지워졌는지 확인하지 못하면 답하지 않고 `failed`로 마칩니다. 이전 버전이 저장한 대화에 지운 기억이 남아 있을 수 있으면 재시작하거나 승인해도 모델과 도구를 부르지 않고 `failed`로 마칩니다.
 - 기억은 Scope의 user_id, assistant_id, account_id가 모두 같을 때만 읽습니다. 공용 서버에서는 웹 로그인과 API 호출의 Scope가 달라 기억도 따로 저장됩니다.
 - 기억을 고르지 못하면 알레르기 같은 조건이 빠질 수 있으므로 답하지 않고 `failed`로 마칩니다. 저장만 실패하면 답변은 계속합니다.
-- 기억은 [실행 상태와 같은 DB](development.md#실행-상태-저장)에 저장합니다. 실행 기록과 달리 48시간이 지나도 지우지 않습니다. `runtime` 스키마는 백업에서 제외되므로 DB를 잃으면 기억도 복구할 수 없습니다.
+- 기억은 [실행 상태와 같은 DB](development.md#실행-상태-저장)에 저장합니다. 실행 기록과 달리 2시간이 지나도 지우지 않습니다. `runtime` 스키마는 백업에서 제외되므로 DB를 잃으면 기억도 복구할 수 없습니다.
 - 고르기와 저장은 동시에 실행하며, 각각 첫 전송과 재시도를 합해 최대 30초까지 전송을 기다립니다. 이 시간은 상위 Agent의 대기 한도와 별도입니다. 이 모델 호출 최대 2회는 실행 이벤트와 토큰 합계에 포함하지 않습니다. 기억을 켜면 도구 판단과 일반 채팅의 출력 한도는 1,024토큰에서 4,096토큰으로 늘어납니다.
 
 ## 도구 추가
@@ -140,6 +140,7 @@ ToolSpec(tool=pay, needs_approval=True)
 - `preview`는 검증한 실행안을 받아 [공통 승인 카드](#공통-승인-카드)를 만듭니다.
 - `revise`는 승인할 때 사용자가 수정할 수 있는 항목을 검사하고 최종 인자를 반환합니다. 등록하지 않은 도구는 `edits`를 받지 않습니다. 검증에 실패하면 `ValueError`를 발생시키며 원래 승인안과 만료 시각을 유지합니다.
 - `recover`는 실행 중 재시작, 응답 유실, 재시도 승인 직후에 같은 `operation_id`의 결과만 조회합니다. 외부 작업을 다시 실행하면 안 됩니다. 조회할 수 없으면 `unknown`을 반환하세요. 통화 접수처럼 실행이 확인됐고 업무 결과만 불명확하면 `ToolResult(outcome="unknown", execution_confirmed=True, ...)`로 구분합니다. 다른 작업을 조회했거나 `ActionConflict`가 발생하면 실행을 중단합니다.
+- `retry_on_unknown`의 기본값은 `True`입니다. 전화처럼 재승인 후에도 결과 조회만 허용할 도구는 `needs_approval=True`, `recover`, `retry_on_unknown=False`를 함께 등록합니다. 이때 통화 기록이 만료되거나 조회에 실패하면 결과를 `unknown`으로 처리하고 재발신하지 않습니다.
 - Runtime은 도구의 입력 규격에 따라 공개 인자를 검사합니다. 서버가 주입하는 `action`이나 실행 상태는 모델에 요구하지 않습니다. 정수만 허용하고 추가 필드를 금지한 도구라면 문자열 `"3"`이나 미지원 필드를 실행 전에 거부합니다.
 - 잘못된 인자는 모델에 오류 항목을 돌려주고 도구를 실행하지 않습니다. 모델이 요청한 횟수는 한도에 반영하지만 실제 도구 호출 횟수에는 포함하지 않습니다. 조회 도구 실행 중 발생한 오류는 작업 실패로 처리합니다.
 - 일반 조회는 `@tool(response_format="content_and_artifact")`로 등록하고 `(모델에 보낼 문자열, ToolOutcome)`을 반환합니다. Runtime은 `ToolMessage.artifact`의 열거형만 읽습니다. 문자열만 반환하는 기존 도구도 동작하며 결과는 `unknown`입니다. 본문이나 오류 문구에서 결과를 추측하지 않습니다.
@@ -155,7 +156,7 @@ reason → propose(승인안 저장) → approve(interrupt로 중단) ··· 사
 
 ### 외부 작업 재확인
 
-대화와 조회는 저장된 지점에서 이어 갑니다. 사용자의 결정을 기다리던 승인안도 원래 ID와 만료 시각을 유지합니다. 승인된 외부 작업은 다음 기준으로 처리합니다.
+대화와 조회는 저장된 지점에서 이어 갑니다. 승인과 재확인은 각각 발급 후 30분 동안 유효합니다. 재시작해도 승인 ID와 만료 시각을 유지합니다. 구버전에서 더 길게 설정한 승인 대기는 마지막 저장 후 30분까지만 허용합니다. 승인된 외부 작업은 다음 기준으로 처리합니다.
 
 | 확인한 상태 | Runtime 동작 |
 | --- | --- |
@@ -304,6 +305,7 @@ result = await runtime.run(task, on_event=events.append)
 - 질문은 1~4,000자입니다. 기본적으로 매번 새 Task와 실행 ID를 만듭니다. 모델과 도구는 최초 저장이 확인된 뒤에만 실행합니다. 202는 접수를 뜻하며, 최종 결과는 조회나 SSE로 확인합니다.
 - 응답이 끊기거나 503을 받았을 때 재전송하려면 최초 요청부터 본문에 임의의 UUID인 `request_id`를 넣고 같은 값을 사용하세요. 같은 소유자가 같은 ID와 내용으로 다시 보내면 저장 중에는 첫 저장을 함께 기다리고, 접수된 실행 기록이 있으면 같은 실행의 현재 상태를 반환합니다. 같은 ID로 메시지·모드·유효한 음성 설정을 바꾸면 409입니다.
 - 503을 받아도 DB에 첫 기록이 남아 있을 수 있습니다. 서버가 재시작되면 저장된 미완료 실행을 복원하며 같은 `request_id`도 유지합니다. 종료 기록이 메모리에서 제거되거나 종료 후 서버가 재시작되면 같은 ID로 새 실행이 만들어질 수 있습니다.
+- PostgreSQL 복원 기록은 마지막 저장 후 2시간에 만료됩니다. 만료된 실행은 재기동 시 복원하지 않고 대기 중인 실행의 조회·승인·추가 답변 요청에는 404를 반환합니다. 기한을 확인할 수 없으면 503을 반환합니다. 이미 발신한 통화의 기록이 아직 유효하면 기존 `operation_id`로 통화 상태를 조회할 수 있습니다. 실행의 만료나 404만으로 미발신을 판단하지 마세요.
 - Playground는 접수 응답을 확인하지 못한 뒤 같은 탭에서 같은 모델과 내용으로 바로 다시 보낼 때만 요청 ID를 재사용합니다. 자동으로 다시 보내지 않습니다. 새 대화나 새로고침을 하면 접수용 ID는 사라집니다.
 - SSE의 `id`는 실행 안에서 1부터 증가합니다. 각 구독자는 마지막으로 처리한 `id`를 `Last-Event-ID`로 보내 그다음 이벤트부터 받을 수 있습니다. 헤더를 생략하면 처음부터 전달합니다. 한 구독자가 연결을 닫아도 실행과 다른 구독은 계속됩니다.
 - Playground에서 `POST /runs`의 접수 응답을 받은 뒤 같은 탭을 새로고침하면 [저장한 실행 ID](privacy.md#실행-이어보기)로 `GET /runs/{run_id}`를 호출합니다. 진행 중이면 현재 상태와 질문·승인 카드를 표시하고 SSE를 처음부터 다시 받아 실행 추적을 채웁니다. 그사이 끝났다면 조회한 결과를 한 번 표시합니다. 최초 요청, 답변, 승인 결정은 다시 보내지 않습니다.
@@ -552,5 +554,5 @@ data: {"run_id":"…","search":{"query":"서울 날씨","sources":[{"title":"예
    `edits`를 생략하면 초안 그대로 발신합니다. 생략한 항목은 유지하고, 조건과 제한은 빈 문자열로 지울 수 있습니다. 목적은 필수입니다. 번호 변경이나 거절 시 수정은 허용하지 않습니다.
 
 3. 승인하면 `running`으로 돌아갑니다. 통화가 끝나면 모델이 `ToolMessage`에서 확정한 내용(`data.details`), 통화 상태와 업무 결과를 받아 후속 도구 호출 여부를 판단합니다. 같은 실행의 SSE에서 마지막 `result`까지 기다리세요. 새 실행을 생성하거나 발신을 반복할 필요가 없습니다.
-4. 거절하거나 24시간이 지나면 발신하지 않고 모델이 그 사실을 받아 답변합니다. 승인 대기 중에 실행을 중지하면 `cancelled`로 끝납니다.
+4. 거절하거나 30분이 지나면 발신하지 않고 모델이 그 사실을 받아 답변합니다. 승인 대기 중에 실행을 중지하면 `cancelled`로 끝납니다.
 5. 통화 상태는 `GET /phone-calls/{operation_id}`로 조회합니다. `operation_id`는 `approval.action`에 있으며 발신을 시작한 뒤부터 조회할 수 있습니다. 이미 발신한 통화는 실행 중지와 별도로 `POST /phone-calls/{operation_id}/end`를 통해 종료를 요청합니다.

@@ -142,6 +142,22 @@ def test_setup_once_and_end(client, fake, run_logs):
         assert dial["inputs"]["restrictions"] == "예약 금지"
 
 
+def test_local_call_removed_after_two_hours(fake):
+    async def scenario():
+        service = PhoneService(KatClient(KatSettings("fake"), httpx.MockTransport(fake)))
+        owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+        draft = await service.prepare(owner, CallSpec(phone_number="01000000000", objective="시험"))
+        call = service.owned(owner, draft.id)
+        remaining = call._retention.when() - asyncio.get_running_loop().time()
+        assert 7190 < remaining <= 7200
+        service._schedule_expiry(call, datetime.now(UTC) - timedelta(hours=2))
+        assert draft.id not in service.calls
+        assert await service.store.aget(phone.CALLS, str(draft.id)) is None
+        assert not fake.events
+
+    asyncio.run(scenario())
+
+
 def test_no_bypass(client, fake):
     assert (
         client.post("/phone-calls", json={"objective": "테스트", "destination": "112"}).status_code
@@ -496,7 +512,10 @@ def test_cancel_during_dial_stops_only_unsent_request(client, monkeypatch, fake,
         assert status["finished"] and "발신하지 않았습니다" in status["error"]
 
 
-def test_lost_phone_receipt_requires_fresh_decision_without_redial(client, monkeypatch, fake):
+@pytest.mark.parametrize("expired", [False, True])
+def test_lost_phone_receipt_requires_fresh_decision_without_redial(
+    client, monkeypatch, fake, expired
+):
     fake.timeout = True
     model, path, pending = start_phone_run(client, monkeypatch)
     assert decide_run(client, path, pending, True, EDITS).status_code == 200
@@ -506,6 +525,10 @@ def test_lost_phone_receipt_requires_fresh_decision_without_redial(client, monke
     assert retry["action"]["operation_id"] == pending["action"]["operation_id"]
     assert len(fake.dials) == 1
     assert decide_run(client, path, pending, True).status_code == 409
+    if expired:
+        # 재확인 화면을 보는 사이 통화 기록까지 만료돼도 같은 작업으로 발신하지 않는다.
+        service = client.app.state.phone
+        service._discard(service.calls[UUID(pending["action"]["operation_id"])])
     assert decide_run(client, path, retry, True).status_code == 200
     wait_run(client, path, "completed")
     assert phone_result(model)["outcome"] == "unknown" and len(fake.dials) == 1
