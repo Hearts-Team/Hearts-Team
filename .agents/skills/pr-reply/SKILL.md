@@ -16,7 +16,9 @@ gh api --paginate "repos/{owner}/{repo}/pulls/<number>/comments"
 
 ## A PR asks me to check something
 
-Read the door in the PR body. If it is one-way, the user decides: tell them who asks what, what the code does now, and what you recommend. Post their answer on the PR.
+Every session that starts in this repository gets the same list of requests. If you can see the user's other live sessions (omp: `agent://peers`), tell them which PR numbers you take before you start, and leave the numbers that another session already took.
+
+Read the door in the PR body. When the `One-way` check disagrees with it, judge by the rule in `.agents/skills/pr/SKILL.md` under Merge Danger, exceptions included. The check can be wrong. If it is one-way, the user decides: tell them who asks what, what the code does now, and what you recommend. Post their answer on the PR.
 
 If it is two-way or missing, check it yourself on the latest `origin/dev`. Run the tests of the code it touches. It is a problem when any of these is true:
 
