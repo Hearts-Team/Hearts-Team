@@ -1,10 +1,41 @@
 #!/usr/bin/env bash
-# Run from the project directory. Stage the verified file on the same filesystem.
 set -euo pipefail
 candidate=${1:?expected an API image}
 incoming=${2:?expected a staged Compose file}
-exec 9>.deploy.lock
-flock -n 9 || { echo 'Another deployment is running' >&2; exit 1; }
+exec 9>>.deploy.lock
+# flock may exit while its parent still holds the FD.
+lock_holder() {
+  local fd proc name
+  for fd in /proc/[0-9]*/fd/*; do
+    (( SECONDS < 60 )) || break
+    [[ $fd -ef .deploy.lock ]] || continue
+    proc=${fd%/fd/*}
+    grep -q '^lock:.* FLOCK ' "$proc/fdinfo/${fd##*/}" || continue
+    read -r name < "$proc/comm" || continue
+    echo "pid=${proc##*/} comm=${name//[^a-zA-Z0-9_.-]/_}"
+    return
+  done
+  echo 'pid=unknown comm=unknown'
+}
+
+SECONDS=0
+rc=0
+flock -n -E 75 9 || rc=$?
+if (( rc == 75 )); then
+  echo "DEPLOY_LOCK waiting $(lock_holder 2>/dev/null)" >&2
+  left=$((60 - SECONDS))
+  if (( left > 0 )); then
+    rc=0
+    flock -w "$left" -E 75 9 || rc=$?
+  fi
+fi
+case $rc in
+  0) state=acquired ;;
+  75) state=timeout ;;
+  *) state=error ;;
+esac
+echo "DEPLOY_LOCK $state wait_s=$SECONDS rc=$rc" >&2
+(( rc == 0 )) || exit "$rc"
 
 stage=$(dirname "$incoming")
 backup="$stage/previous.yml"
@@ -29,7 +60,7 @@ if [[ $# == 3 ]]; then
 fi
 docker image inspect "$candidate" >/dev/null
 if has_browser "$incoming"; then
-  # Never run the worker unsandboxed. Pin the host profile before Compose reads it.
+  # Pin the browser sandbox before Compose reads it.
   profile="$stage/chromium-v1.json"
   docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
     --entrypoint cat "$candidate" /service/chromium-v1.json > "$profile"
@@ -75,8 +106,7 @@ started=0
 mv -f "$incoming" docker-compose.yml
 trap rollback EXIT
 docker compose --profile db up -d --no-recreate --wait --wait-timeout 90 db
-# Probe the candidate as the API user on the same network and volumes. The old
-# services are still running, so a failure restores only the Compose file.
+# Check before replacing live services.
 API_IMAGE="$candidate" docker compose run --rm -T --no-deps --pull never \
   api /service/.venv/bin/python -m app.deploy_check
 started=1

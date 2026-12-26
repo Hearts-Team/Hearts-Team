@@ -253,6 +253,28 @@ API 기동이나 상태 확인에 실패하면 이전 Compose 파일과 이미�
 PostgreSQL은 교체하지 않습니다. 볼륨은 같은 서버에서 유지되지만 백업이 아니므로
 서버를 교체하거나 삭제하기 전에 [공용 PostgreSQL 백업과 복구](postgres-backup.md)에서 마지막 성공 시각과 복구 결과를 확인합니다. 서버에서 `down --volumes`를 실행하지 않습니다.
 
+### 배포 잠금 대기
+
+[배포 스크립트](../deploy/rollout.sh)는 이미지와 Compose를 변경하기 전에 `/opt/hearts/.deploy.lock`을 잡습니다.
+다른 작업이 잠금을 잡고 있으면 최대 60초 기다리고, 해제되는 즉시 같은 배포를 계속합니다.
+대기 시간은 SSM 명령의 전체 실행 시간에 포함됩니다. DB·원장 검사나 기동 실패까지 자동으로 재시도하지 않습니다.
+
+SSM Run Command에서 해당 `HeartsDevDeploy` 실행의 `deploy` 단계 표준 오류를 확인하세요.
+
+```text
+DEPLOY_LOCK waiting pid=1234 comm=bash
+DEPLOY_LOCK acquired wait_s=7 rc=0
+```
+
+- `waiting`은 경합 시에만 나옵니다. 현재 잠금이 걸린 파일 설명자를 가진 프로세스 중 하나의 PID와 이름만 기록합니다.
+  점유자가 먼저 종료되거나 조회할 수 없으면 `unknown`으로 표시합니다. 명령행 인자와 환경변수는 기록하지 않습니다.
+- `acquired`는 잠금 획득, `timeout`은 대기 만료(종료 코드 75), `error`는 그 밖의 잠금 명령 오류입니다.
+  `wait_s`는 잠금 획득을 시도한 뒤 경과한 초입니다. 즉시 획득하면 보통 0입니다.
+- 만료 시 기존 서비스는 그대로 유지됩니다. 잠금 파일을 삭제하지 말고 점유 작업 종료와 최신 `dev` 배포 여부를 확인하세요.
+  아직 배포되지 않은 최신 커밋에 한해 실패한 `Deploy dev` 작업만 다시 실행합니다.
+
+기존 서버는 [전환 절차](#기존-서버-전환)에 따라 CloudFormation의 `RolloutScript`와 SSM 기본 문서를 갱신해야 대기가 적용됩니다.
+
 ### 배포 전 저장소 검사
 
 [배포 스크립트](../deploy/rollout.sh)는 PostgreSQL 기동 확인 후, 기존 API와 브라우저를 교체하기 전에
