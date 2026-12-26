@@ -51,10 +51,10 @@ LABELS = {
     ),
     "error_code": frozenset(
         (
-            "BEDROCK_THROTTLED BUDGET_EXCEEDED OPENAI_ACCESS OPENAI_QUOTA OPENAI_THROTTLED "
-            "QUEUE_TIMEOUT RETRY_EXHAUSTED SAVE_FAILED STEP_STOP TIMEOUT background daily "
-            "invalid_estimate key_daily ledger_unavailable other policy_unavailable run unknown "
-            "unknown_price_or_limit user_daily"
+            "BEDROCK_THROTTLED BUDGET_EXCEEDED MODEL_UNAVAILABLE OPENAI_ACCESS OPENAI_QUOTA "
+            "OPENAI_THROTTLED QUEUE_TIMEOUT RETRY_EXHAUSTED SAVE_FAILED STEP_STOP TIMEOUT "
+            "background daily invalid_estimate key_daily ledger_unavailable other policy_unavailable "
+            "run unknown unknown_price_or_limit user_daily"
         ).split()
     ),
 }
