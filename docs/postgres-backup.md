@@ -78,12 +78,22 @@ docker exec "$target" psql -X -U agent -d agent -v ON_ERROR_STOP=1 \
 - 복구 검증이 실패하면 API 배포를 중단합니다. 이미 완료된 스택 업데이트는 자동으로 되돌리지 않습니다.
   원인 해결 후 필요하면 State Manager에서 해당 연결을 한 번 실행하고 최신 `dev`를 다시 배포합니다.
 
-### 최초 1회 권한 설정
+### GitHub Actions 권한 설정
 
-자동화가 포함된 첫 `dev` 배포 전에 관리 권한으로 저장소 루트에서 아래 명령을 실행합니다.
-[별도 권한 스택](../deploy/postgres-backup-ci.yml)은 기존 GitHub 배포 역할에 정책 하나를 연결합니다.
-아래 명령은 검토할 변경 세트만 생성합니다. CloudFormation 콘솔에서 변경 대상이
-`BackupUpdates` IAM 관리형 정책 하나인지 확인한 뒤 실행하고 스택 완료를 기다립니다.
+서울 리전의 [hearts-dev-ci](../deploy/one-way.yml)는 GitHub Actions에 필요한 두 리소스를 관리합니다.
+백업 권한과 PR 판정 역할을 변경할 때 모두 `deploy/one-way.yml`을 사용합니다.
+개발 서버와 백업 스택을 먼저 구성합니다.
+
+| 리소스 | 사용 주체 | 권한 |
+|---|---|---|
+| `BackupUpdates` | [개발 서버 배포](../.github/workflows/ci.yml)의 기존 `DeployRole` | 백업 스택 변경과 복원 검증. S3 버킷 생성과 삭제는 명시적으로 거부합니다. |
+| `OneWayRole` | [PR 판정](../.github/workflows/one-way.yml)의 `one-way` 환경 | 기본 프로젝트에서 Ergo를 호출합니다. 백업 정책은 연결하지 않습니다. |
+
+기존 서울 환경은 두 리소스를 이전했으므로 다시 생성하지 않습니다.
+이전 스택 이름인 `hearts-dev-postgres-backup-ci`와 `hearts-one-way`로 배포하지 않습니다.
+최초 설치나 권한 변경 시 관리자가 저장소 루트에서 아래 명령으로 변경 세트를 만듭니다.
+실행 전 변경 대상을 확인합니다. 백업 권한만 바꿀 때는 `BackupUpdates`만 수정하고,
+역할 또는 정책이 교체·삭제되거나 예상 밖의 변경이 있으면 실행을 보류합니다.
 
 ```bash
 (
@@ -96,15 +106,17 @@ docker exec "$target" psql -X -U agent -d agent -v ON_ERROR_STOP=1 \
   host=$(jq -er '.StackResources[] | select(.LogicalResourceId=="DevHost").PhysicalResourceId' <<< "$dev")
   bucket=$(jq -er '.[] | select(.OutputKey=="BackupBucket").OutputValue' <<< "$backup")
   association=$(jq -er '.[] | select(.OutputKey=="AssociationId").OutputValue' <<< "$backup")
-  aws cloudformation deploy --stack-name hearts-dev-postgres-backup-ci \
-    --template-file deploy/postgres-backup-ci.yml --capabilities CAPABILITY_IAM \
+  aws cloudformation deploy --stack-name hearts-dev-ci \
+    --template-file deploy/one-way.yml --capabilities CAPABILITY_IAM \
     --parameter-overrides DeployRoleName="$role" InstanceId="$host" \
       BackupBucket="$bucket" AssociationId="$association" --no-execute-changeset
 )
 ```
 
-기존 GitHub 변수 `AWS_DEPLOY_ROLE_ARN`, `DEV_INSTANCE_ID`를 사용합니다. 이 정책은 배포 역할의
-S3 버킷 생성과 삭제를 명시적으로 거부합니다. 별도 CloudFormation 서비스 역할이 연결된
+적용 후 `BackupUpdates`가 개발 서버 배포 역할에만 연결됐는지 확인합니다.
+배포에는 개발 스택 출력에 해당하는 `AWS_DEPLOY_ROLE_ARN`과 `DEV_INSTANCE_ID`를 사용합니다.
+PR 판정에는 `hearts-dev-ci`의 `RoleArn` 출력을 `ONE_WAY_ROLE_ARN`으로 사용합니다.
+이전 과정에서 기존 ARN은 유지됩니다. 별도 CloudFormation 서비스 역할이 연결된
 백업 스택은 자동 실행 대상에서 제외합니다.
 
 ### 수동 작업과 로컬 검사
