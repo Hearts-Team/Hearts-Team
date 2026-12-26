@@ -25,6 +25,9 @@ case "$*" in
   "compose "*" config --format json")
     echo '{"services":{"api":{"image":"'$API_IMAGE'"},"db":{}}}' ;;
   "compose --profile db up "*) ;;
+  "compose run --rm -T --no-deps --pull never api /service/.venv/bin/python -m app.deploy_check")
+    [[ $API_IMAGE == "$NEW" || $API_IMAGE == "$ACTIVE" ]]
+    [[ ${FAIL_CHECK:-} != "$API_IMAGE" ]] ;;
   "compose --profile browser up "*) [[ ${FAIL:-} != "$API_IMAGE" ]] ;;
   "image ls "*) cat inventory ;;
   "ps -aq --filter ancestor="*) if [[ $4 == "ancestor=$USED" ]]; then echo stopped; fi ;;
@@ -96,6 +99,17 @@ def test_rollback_before_discarding_failed_image(tmp_path, deploy):
     assert result.returncode != 0
     calls = (tmp_path / "calls").read_text()
     assert calls.index("api " + ACTIVE) < calls.index("image rm")
+    assert (tmp_path / "removed").read_text().splitlines() == [NEW]
+    assert not (tmp_path / ".hearts-releases.json").exists()
+
+
+def test_failed_store_check_does_not_replace_running_api(tmp_path, deploy):
+    result = deploy(compose=COMPOSE + "# candidate\n", FAIL_CHECK=NEW)
+    assert result.returncode != 0
+    calls = (tmp_path / "calls").read_text()
+    assert calls.index("compose --profile db up") < calls.index("app.deploy_check " + NEW)
+    assert "compose --profile browser up" not in calls
+    assert (tmp_path / "docker-compose.yml").read_text() == COMPOSE
     assert (tmp_path / "removed").read_text().splitlines() == [NEW]
     assert not (tmp_path / ".hearts-releases.json").exists()
 

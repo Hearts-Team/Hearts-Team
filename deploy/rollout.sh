@@ -75,6 +75,10 @@ started=0
 mv -f "$incoming" docker-compose.yml
 trap rollback EXIT
 docker compose --profile db up -d --no-recreate --wait --wait-timeout 90 db
+# Probe the candidate as the API user on the same network and volumes. The old
+# services are still running, so a failure restores only the Compose file.
+API_IMAGE="$candidate" docker compose run --rm -T --no-deps --pull never \
+  api /service/.venv/bin/python -m app.deploy_check
 started=1
 start_services "$candidate"
 if [[ -f $backup ]] && has_browser "$backup" && ! has_browser docker-compose.yml; then

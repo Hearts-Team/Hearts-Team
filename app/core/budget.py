@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel
 
@@ -77,6 +77,27 @@ def _balance(db: sqlite3.Connection, bucket: str) -> tuple[int, int]:
         "LEFT JOIN daily_holds USING(bucket) WHERE bucket=?",
         (bucket,),
     ).fetchone() or (0, 0)
+
+
+_ADD_SPEND = (
+    "INSERT INTO spend VALUES (?, ?, ?) ON CONFLICT(bucket) DO UPDATE SET "
+    "amount=amount+excluded.amount, touched=excluded.touched"
+)
+_ADD_HOLD = (
+    "INSERT INTO daily_holds VALUES (?, ?) ON CONFLICT(bucket) DO UPDATE SET "
+    "amount=amount+excluded.amount"
+)
+
+
+def check_budget_ledger(path: Path) -> None:
+    """한도나 실제 잔액과 무관하게 예약·정산 테이블의 쓰기 가능 여부를 확인한다."""
+    bucket = f"probe:{uuid4().hex}"
+    with _transaction(path) as db:
+        db.execute(_ADD_SPEND, (bucket, 1, int(_now().timestamp())))
+        db.execute(_ADD_HOLD, (bucket, 1))
+        if _balance(db, bucket) != (1, 1):
+            raise BudgetExceeded("ledger_unavailable")
+        db.rollback()
 
 
 @dataclass(frozen=True)
@@ -164,16 +185,8 @@ class Reservation:
                             status="exhausted" if total - held >= limit else "insufficient",
                         )
                     raise BudgetExceeded(bucket.split(":")[0], alert)
-                db.execute(
-                    "INSERT INTO spend VALUES (?, ?, ?) ON CONFLICT(bucket) DO UPDATE SET "
-                    "amount=amount+excluded.amount, touched=excluded.touched",
-                    (bucket, amount, stamp),
-                )
-            db.executemany(
-                "INSERT INTO daily_holds VALUES (?, ?) ON CONFLICT(bucket) DO UPDATE SET "
-                "amount=amount+excluded.amount",
-                [(bucket, amount) for bucket in daily_limits],
-            )
+                db.execute(_ADD_SPEND, (bucket, amount, stamp))
+            db.executemany(_ADD_HOLD, [(bucket, amount) for bucket in daily_limits])
         return cls(path, tuple(checks), amount, day, daily_limits)
 
     def settle(self, actual: int) -> list[BudgetAlert]:

@@ -64,8 +64,8 @@ HEARTS_CHROMIUM_TESTS=1 uv run --locked --extra browser pytest -q tests/interact
 머지할 수 있고, `dev`로 가는 PR은 최신 `dev`도 합쳐져 있어야 합니다.
 작성자가 one-way로 적은 PR에서 팀원을 지목하면 Slack에 PR 번호와 멘션만 보냅니다. PR 하나에서 한 사람은 한 번만 부르며, 부른 기록은 `refs/slack/<PR 번호>/<로그인>`에 남습니다. one-way의 기준은 [PR 스킬](../.agents/skills/pr/SKILL.md)의 Merge Danger에 있습니다.
 Bedrock의 Ergo 1.0도 커밋마다 바뀐 내용을 판정해 PR 검사 목록의 `One-way`에 남깁니다. 참고용이라 Slack에 보내지 않고 머지도 막지 않습니다.
-`Docker`는 이미지를 빌드하고 `/health` 응답과 PostgreSQL의 `SELECT 1`을 따로 확인합니다.
-API에서 DB로 연결하는 검사는 아닙니다.
+`Docker`는 빌드한 이미지와 일회용 PostgreSQL에서 [배포 전 저장소 검사](#배포-전-저장소-검사)를 실행합니다.
+테스트용 전용 계정으로 빈 키 테이블을 사용하고, 기동 후에는 사용 시각 갱신 권한을 회수해 검사 실패도 확인합니다.
 `Gitleaks`는 PR의 각 커밋을 검사하므로 마지막 커밋에서만 키를 삭제해도 검사는 실패합니다.
 실제 키를 올렸다면 즉시 폐기하고 재발급한 뒤 PR의 커밋 이력에서도 제거합니다.
 
@@ -234,7 +234,7 @@ AWS_PROFILE=<프로필> BEDROCK_PROJECT_ID=<프로젝트 ID> uv run --locked pyt
 ## 개발 서버 배포
 
 `dev`에 푸시하면 Docker 검사에서 같은 커밋의 API 이미지와 `docker-compose.yml`로
-배포 스크립트를 실행합니다. 세 검사가 통과하면 이미지를 서울 리전의 비공개 ECR에 올리고
+배포 스크립트를 실행합니다. [여섯 검사](#테스트)가 통과하면 이미지를 서울 리전의 비공개 ECR에 올리고
 이미지 다이제스트, Compose 원본(Base64), 파일의 SHA-256을 SSM `HeartsDevDeploy`에 전달합니다.
 Compose만 바뀌어도 이 절차를 거치며 SSM 문서를 매번 수정할 필요는 없습니다.
 `main`과 PR은 배포하지 않습니다. 최신 `dev`를 다시 배포하려면 Actions에서
@@ -252,6 +252,31 @@ Compose 원본은 Actions 아티팩트와 SSM 명령에 남습니다. 비밀값�
 API 기동이나 상태 확인에 실패하면 이전 Compose 파일과 이미지로 복구를 시도하고 배포는 실패로 표시합니다.
 PostgreSQL은 교체하지 않습니다. 볼륨은 같은 서버에서 유지되지만 백업이 아니므로
 서버를 교체하거나 삭제하기 전에 [공용 PostgreSQL 백업과 복구](postgres-backup.md)에서 마지막 성공 시각과 복구 결과를 확인합니다. 서버에서 `down --volumes`를 실행하지 않습니다.
+
+### 배포 전 저장소 검사
+
+[배포 스크립트](../deploy/rollout.sh)는 PostgreSQL 기동 확인 후, 기존 API와 브라우저를 교체하기 전에
+새 이미지의 [검사 명령](../app/deploy_check.py)을 일회용 API 컨테이너에서 실행합니다.
+실제 API와 동일한 사용자·네트워크·볼륨을 사용합니다. `PLAYGROUND_MODE=off`에서는 저장소 검사를 생략합니다.
+공용 모드에서는 [개발자 키 DB 설정](developer-api.md#서버에-처음-적용할-때)과 영속 원장 경로가 필요합니다.
+
+| 실패 코드 (`DEPLOY_CHECK_FAILED` 뒤) | 확인할 항목 |
+| --- | --- |
+| `playground_mode` | 서버 모드가 `off` 또는 `shared`인지 확인합니다. |
+| `key_database` | API 전용 계정으로 `developer_keys`의 필수 열을 조회하고 `last_used_at`을 갱신할 수 있어야 합니다. 검사 대상은 0행입니다. |
+| `budget_config` | 일일 한도 설정과 원장의 절대 경로를 확인합니다. |
+| `budget_ledger` | SQLite 비용·예약 테이블의 쓰기, 잔액 조회와 롤백을 확인합니다. |
+| `usage_ledger` | 같은 볼륨의 키별 사용량 파일(`.usage`)에 집계 기록을 쓰고 롤백할 수 있어야 합니다. |
+
+활성 키가 없거나 예산이 0이어도 통과할 수 있습니다. 모델 호출·실행 복원·오래된 기록 정리는 하지 않습니다.
+새 원장 파일은 생길 수 있지만 검사 데이터는 남기지 않습니다. 검사 실패 시 직전 Compose 파일을 복원하고
+기존 서비스를 유지합니다. SSM 명령 출력에서 실패 코드를 확인하고 원인을 해결한 뒤 다시 배포하세요.
+`/health`는 계속 프로세스 응답만 확인합니다.
+
+**기존 서버에 처음 반영할 때** [기존 서버 전환](#기존-서버-전환) 절차로 CloudFormation의 `RolloutScript`를 갱신합니다.
+이미지와 Compose 배포만으로는 SSM 문서가 바뀌지 않습니다. PR 검사 후 머지 직전에 적용하고,
+첫 배포에서 SSM 출력의 `DEPLOY_CHECK_OK`를 확인합니다. 새 스크립트로 `app.deploy_check`가 없는
+구버전을 직접 배포하려면 이전 스크립트도 복원해야 합니다. 자동 복구 시에는 직전 이미지에 이 명령을 실행하지 않습니다.
 
 ### 개발 이미지 자동 정리
 
