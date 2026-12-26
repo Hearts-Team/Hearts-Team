@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from botocore.exceptions import ClientError, HTTPClientError
@@ -357,18 +358,31 @@ def _error_code(error: Exception) -> str:
     return type(error).__name__
 
 
-def _is_outage(error: Exception) -> bool:
+def _failure_kind(error: Exception) -> Literal["outage", "unclear", "rejected", "unavailable"]:
+    """재시도와 소식별 실패 횟수 집계에 같은 기준을 쓴다."""
+    code = _error_code(error)
     # BedrockQueueTimeout은 채팅과 브라우저가 자리를 모두 쓰고 있어 보내지 못한 것이다.
-    return (
+    if (
         isinstance(error, (BotoConnectionError, BedrockQueueTimeout))
         or is_throttled(error)
-        or _error_code(error) in OUTAGE_CODES
-    )
-
-
-def _is_unclear(error: Exception) -> bool:
+        or code in OUTAGE_CODES
+    ):
+        return "outage"
+    if isinstance(error, ClientError):
+        status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        # Bedrock이 모델의 응답을 424로 감싸면 원래 상태로 장애와 입력 오류를 가린다.
+        if code == "ModelErrorException" and status in (424, None):
+            status = error.response.get("originalStatusCode")
+        if status in (429, 502, 503, 504):
+            return "outage"
+        if status == 500:
+            return "unclear"
+        if status == 413 or code == "ValidationException":
+            return "rejected"
     # HTTPClientError는 연결한 뒤에 답이 늦거나 끊긴 것이다.
-    return isinstance(error, HTTPClientError) or _error_code(error) in UNCLEAR_CODES
+    if isinstance(error, HTTPClientError) or code in UNCLEAR_CODES:
+        return "unclear"
+    return "unavailable"
 
 
 def _format_problem(error: Exception | None, schema: type[BaseModel]) -> str:
@@ -401,7 +415,7 @@ async def _send(asker: Runnable, messages, delays: Iterator[float], sleep: Sleep
         try:
             return await asker.ainvoke(messages)
         except Exception as error:
-            waitable = _is_outage(error) or _is_unclear(error)
+            waitable = _failure_kind(error) in ("outage", "unclear")
             delay = next(delays, None) if waitable else None
             if delay is None:
                 raise
@@ -418,9 +432,10 @@ async def _blame(asker: Runnable, error: Exception, sleep: Sleep) -> UnknownReas
     모델 ID가 틀려도, 입력이 너무 길어도 같은 ValidationException이 온다. 오류의 문구는 정해진
     값이 아니어서 언제든 바뀔 수 있으므로, 짧은 입력을 보내 그것도 실패하는지로 가린다.
     """
-    if _error_code(error) == "ValidationException":
+    kind = _failure_kind(error)
+    if kind == "rejected":
         reason = UnknownReason.REJECTED
-    elif _is_unclear(error):
+    elif kind == "unclear":
         reason = UnknownReason.NO_RESPONSE
     else:
         raise ModelUnavailable(_error_code(error)) from error

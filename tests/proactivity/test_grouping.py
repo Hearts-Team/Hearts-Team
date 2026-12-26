@@ -18,7 +18,18 @@ from app.proactivity.inbox import (
 )
 
 from .conftest import NOW
-from .test_detection import BROKEN, REJECTED, THROTTLED, ScriptedModel, aws_error, no_wait
+from .test_detection import (
+    BROKEN,
+    MODEL_ERROR,
+    OUTAGES,
+    PROBE,
+    REJECTED,
+    TIMEOUT,
+    ScriptedModel,
+    aws_error,
+    http_error,
+    no_wait,
+)
 from .test_inbox import SCOPE, Clock, Stopped, judge, make_event, rows, says
 
 
@@ -193,18 +204,53 @@ def test_unavailable_model_leaves_notices_for_later(open_inbox, url, caplog):
     assert "비밀" not in caplog.text
 
 
-@pytest.mark.parametrize("errors", [[REJECTED] * 2, [THROTTLED] * 4], ids=["설정", "장애"])
+@pytest.mark.parametrize(
+    "errors", [[REJECTED] * 2, [TIMEOUT] * 8, [http_error(500)] * 8] + [[e] * 4 for e in OUTAGES]
+)
 def test_unusable_model_leaves_notices_to_be_grouped_after_the_fix(open_inbox, url, errors):
     inbox = open_inbox()
     add(inbox, "진료 예약", NEW, at="2030-04-08T09:00:00+09:00")
     inbox.receive([make_event("진료 시각 변경", at="2030-04-08T10:00:00+09:00")])
     judge(inbox, says("진료 시각 변경"))
     for _ in range(MAX_ATTEMPTS + 1):
-        group(inbox, *errors)
+        assert len(group(inbox, *errors)) == len(errors)
     assert (rows(url)[1]["case_id"], rows(url)[1]["group_attempts"]) == (None, 0)
 
-    group(inbox, answer("same", 1))
-    assert summary(inbox) == [["진료 예약", "진료 시각 변경"]]
+    restarted = open_inbox()
+    assert judge(restarted) == 0
+    group(restarted, answer("same", 1))
+    assert summary(restarted) == [["진료 예약", "진료 시각 변경"]]
+    assert group(restarted) == []
+
+
+@pytest.mark.parametrize(
+    "errors,reason,attempts",
+    [
+        ([REJECTED], "모델이 입력을 거절함", 1),
+        ([http_error(413)], "모델이 입력을 거절함", 1),
+        ([http_error(413, wrapped=True)], "모델이 입력을 거절함", 1),
+        ([MODEL_ERROR] * 4, "모델이 응답하지 않음", MAX_ATTEMPTS),
+        ([http_error(500, wrapped=True)] * 4, "모델이 응답하지 않음", MAX_ATTEMPTS),
+    ],
+)
+def test_one_bad_notice_does_not_block_grouping_the_next(open_inbox, url, errors, reason, attempts):
+    inbox = open_inbox()
+    inbox.receive([make_event("첫째"), make_event("둘째", at="2030-04-08T12:00:00+09:00")])
+    judge(inbox, says("첫째"), says("둘째"))
+
+    prompts = group(inbox, *errors, NEW, NEW)
+    assert prompts[-2] == PROBE[1][1]
+    assert "둘째" in prompts[-1]
+    first, second = rows(url)
+    assert second["case_id"] and second["group_attempts"] == 1
+    assert (first["case_id"] is None) == (attempts > 1)
+    for _ in range(attempts - 1):
+        group(open_inbox(), *errors, NEW)
+    first, last = rows(url)
+    assert first["case_id"] and first["group_attempts"] == attempts
+    assert first["case_reason"] == f"묶지 못함: {reason}"
+    assert first["case_id"] != second["case_id"] == last["case_id"]
+    assert first["outcome"] == last["outcome"] == Outcome.NEEDED
 
 
 def test_restart_continues_with_what_was_not_grouped(open_inbox):

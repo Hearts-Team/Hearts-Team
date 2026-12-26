@@ -257,10 +257,17 @@ def aws_error(code):
     return ClientError({"Error": {"Code": code, "Message": ""}}, "Converse")
 
 
+def http_error(status, *, wrapped=False):
+    response = {"ResponseMetadata": {"HTTPStatusCode": 424 if wrapped else status}}
+    if wrapped:
+        response.update(Error={"Code": "ModelErrorException"}, originalStatusCode=status)
+    return ClientError(response, "Converse")
+
+
 OK = (GOOD, "tool_use")
 BROKEN = (None, "tool_use")
 TIMEOUT = ReadTimeoutError(endpoint_url="https://example.com")
-HTTP_429 = ClientError({"ResponseMetadata": {"HTTPStatusCode": 429}}, "Converse")
+HTTP_429 = http_error(429)
 REJECTED = aws_error("ValidationException")
 THROTTLED = aws_error("ThrottlingException")
 MODEL_ERROR = aws_error("ModelErrorException")
@@ -269,6 +276,9 @@ OUTAGES = [
     THROTTLED,
     HTTP_429,
     aws_error("ServiceUnavailableException"),
+    http_error(503),
+    http_error(429, wrapped=True),
+    http_error(503, wrapped=True),
     BedrockQueueTimeout(),
     EndpointConnectionError(endpoint_url="https://example.com"),
 ]
@@ -303,9 +313,11 @@ def test_recoverable_failure_is_retried(results, waits):
         ([(None, "max_tokens")] * 9, 1, "답이 출력 한도에서 끊김"),
         ([(GOOD, "max_tokens")] * 9, 1, "답이 출력 한도에서 끊김"),
         ([REJECTED, OK], 2, "모델이 입력을 거절함"),
+        ([http_error(413, wrapped=True), OK], 2, "모델이 입력을 거절함"),
         ([REJECTED, BROKEN], 2, "모델이 입력을 거절함"),
         ([REJECTED, HTTP_429, OK], 3, "모델이 입력을 거절함"),
         ([MODEL_ERROR] * 4 + [OK], 5, "모델이 응답하지 않음"),
+        ([aws_error("InternalServerException")] * 4 + [OK], 5, "모델이 응답하지 않음"),
         ([TIMEOUT] * 4 + [THROTTLED, OK], 6, "모델이 응답하지 않음"),
     ],
 )
