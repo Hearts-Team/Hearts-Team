@@ -17,7 +17,6 @@ from langchain_core.messages import AIMessage
 from langchain_core.tools import InjectedToolArg, tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.memory import InMemoryStore
-from langgraph.store.postgres.aio import AsyncPostgresStore
 
 from app.contracts import Action, ApprovalStatus, Context, Memory, TaskStatus, ToolResult
 from app.contracts.interfaces import ToolSpec
@@ -125,7 +124,7 @@ class Store(Faults, InMemoryStore):
     pass
 
 
-class PostgresStore(Faults, AsyncPostgresStore):
+class PostgresStore(Faults, checkpoint.RuntimeStore):
     pass
 
 
@@ -304,7 +303,7 @@ def server(request, world, monkeypatch):
     """world.open()을 다시 부르면 서버를 새로 시작한 것처럼 저장소를 다시 연다."""
     if request.param == "postgres":
         monkeypatch.setenv("RUNTIME_DATABASE_URL", DATABASE)
-        monkeypatch.setattr(checkpoint, "AsyncPostgresStore", PostgresStore)
+        monkeypatch.setattr(checkpoint, "RuntimeStore", PostgresStore)
         world.connect = checkpoint.open_storage
     return world
 
