@@ -7,6 +7,7 @@ from langchain_core.tools import tool
 from pydantic import ConfigDict, Field, create_model
 
 from app.contracts.interfaces import ToolSpec
+from app.core.usage import log_phase
 from app.integration.connectors import public_data
 from app.integration.tool_registry import catalog, retrieve, skip_search
 
@@ -61,5 +62,6 @@ async def select(query: str) -> list[ToolSpec]:
     names = {name for name, item in catalog().items() if item["source"]["id"] in approved}
     setting = os.getenv("PUBLIC_DATA_SEARCH", "").strip().lower()
     mode = "hybrid" if setting in ("", "hybrid") else "keyword"
-    matches = await retrieve(query, names, mode=mode)
+    with log_phase("public_select"):
+        matches = await retrieve(query, names, mode=mode)
     return [spec(m.tool["name"]) for m in matches]

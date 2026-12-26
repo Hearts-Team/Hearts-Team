@@ -23,6 +23,7 @@ with open("/service/chromium-v1.json", "w") as f:
     json.dump(profile, f)
 PY
 
+RUN install -d -m 0700 -o 10001 -g 10001 /var/lib/hearts-llm
 COPY app/ ./app/
 USER 10001:10001
 EXPOSE 8000

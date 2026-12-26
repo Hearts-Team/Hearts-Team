@@ -1,9 +1,11 @@
 """중단 후 재개할 실행 상태 저장."""
 
+import asyncio
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import NamedTuple
+from dataclasses import dataclass, field
+from uuid import UUID
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
@@ -14,15 +16,41 @@ from langgraph.store.postgres.aio import AsyncPostgresStore
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
+from app.contracts import Scope
+from app.core.key_usage import UsageLedger
+from app.core.quota import QuotaManager
+
+from .activity import ActivityHistory
+
 # store에 마지막으로 쓴 뒤 보관하는 기간. 승인 대기 시간보다 길어야 한다. 끝난 실행은 바로 지운다.
 RETENTION_MINUTES = 48 * 60
 
 
-class Storage(NamedTuple):
+@dataclass(frozen=True)
+class Storage:
     """saver는 그래프의 진행 상태, store는 실행과 통화의 기록을 보관한다."""
 
     saver: BaseCheckpointSaver
     store: BaseStore
+    activities: ActivityHistory = field(default_factory=ActivityHistory)
+    usage: UsageLedger = field(default_factory=UsageLedger)
+    quotas: QuotaManager = field(default_factory=QuotaManager)
+    # 저장 여부를 모르는 행만 추적한다. 요청 본문과 실행 객체는 보관하지 않는다.
+    unconfirmed: dict[tuple[Scope, UUID], tuple[UUID, asyncio.TimerHandle]] = field(
+        default_factory=dict, repr=False
+    )
+
+    def remember_unconfirmed(self, scope: Scope, request_id: UUID, run_id: UUID) -> None:
+        key = (scope, request_id)
+        self.forget_unconfirmed(scope, request_id)
+        timer = asyncio.get_running_loop().call_later(
+            RETENTION_MINUTES * 60, self.unconfirmed.pop, key, None
+        )
+        self.unconfirmed[key] = run_id, timer
+
+    def forget_unconfirmed(self, scope: Scope, request_id: UUID) -> None:
+        if previous := self.unconfirmed.pop((scope, request_id), None):
+            previous[1].cancel()
 
 
 def memory_storage() -> Storage:
@@ -33,6 +61,15 @@ def memory_storage() -> Storage:
 async def open_storage() -> AsyncIterator[Storage]:
     """RUNTIME_DATABASE_URL이 없으면 메모리에만 저장하며 재시작 후 이어 갈 수 없다."""
     url = os.getenv("RUNTIME_DATABASE_URL", "").strip()
+    value = os.getenv("HEARTS_ACTIVITY_RETENTION_MINUTES", "").strip()
+    minutes = None
+    if value:
+        # store.ttl_minutes는 PostgreSQL의 32비트 정수다.
+        if not url or not value.isascii() or not value.isdecimal() or len(value) > 10:
+            raise ValueError("활동 내역 보관 시간(분)은 PostgreSQL과 양의 정수가 필요합니다.")
+        minutes = int(value)
+        if not 0 < minutes <= 2_147_483_647:
+            raise ValueError("활동 내역 보관 시간(분)이 허용 범위를 벗어났습니다.")
     if not url:
         yield memory_storage()
         return
@@ -60,4 +97,11 @@ async def open_storage() -> AsyncIterator[Storage]:
         async with AsyncPostgresStore(pool, ttl=ttl) as store:
             await store.setup()
             await store.start_ttl_sweeper()
-            yield Storage(saver, store)
+            if minutes is None:
+                yield Storage(saver, store)
+                return
+            # 같은 풀과 TTL 정리 작업을 공유하되 청소 전 만료 항목도 조회에서 제외한다.
+            async with AsyncPostgresStore(
+                pool, ttl={"omit_expired": True, "refresh_on_read": False}
+            ) as activity_store:
+                yield Storage(saver, store, ActivityHistory(activity_store, minutes=minutes))

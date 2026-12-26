@@ -33,6 +33,7 @@
     <div class="brand"><img width="34" height="34" src="/heart.svg" alt="">Hearts</div>
     <h1>Agent Playground</h1>
     <span id="connection" class="dot">연결 중</span>
+    <button id="activities" class="outline" aria-label="내 활동" title="내 활동"><svg><use href="#clock"/></svg><span>내 활동</span></button>
     <button id="settings" class="outline" aria-label="실행 설정"><svg><use href="#gear"/></svg><span>실행 설정</span></button>
     <button id="logout" class="outline" hidden>로그아웃</button>
   </header>
@@ -116,8 +117,9 @@
           <p id="requestCounts"></p>
           <details>
             <summary>모델별 예상 비용 <strong id="estimatedCost"></strong></summary>
+            <p id="cacheDetails"></p>
             <div id="modelBreakdown"></div>
-            <p>표준 추론 단가 기준입니다. 단가나 사용량이 불확실하면 합계를 표시하지 않습니다.</p>
+            <p>캐시 읽기·쓰기 요금을 반영한 예상 금액입니다. 모든 입력을 일반 단가로 계산했을 때와 비교하며, 쓰기 비용이 더 크면 추가 비용으로 표시합니다. 단가나 사용량이 불확실하면 미확인으로 표시합니다.</p>
           </details>
         </div>
       </div>

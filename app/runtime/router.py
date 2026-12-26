@@ -6,25 +6,30 @@ from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.contracts import ApprovalStatus, ClarificationAnswer
-from app.core.config import default_mode
+from app.core.config import ModelRoutes, default_mode
+from app.core.quota import QuotaSettings
 from app.interaction.computer_use import transport
 from app.interaction.voice import VoiceCharacter
 
+from .activity import ActivityPage
 from .checkpoint import open_storage
-from .runs import Mode, Run, RunView, restore_runs, run_capacity
+from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacity
 
 MAX_RUNS = 50
 NOT_FOUND = {404: {"description": "실행 기록이 없거나 만료되었습니다."}}
+ANSWER_UNCONFIRMED = "답변 저장을 확인하지 못했습니다. 실행 상태를 다시 조회하세요."
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     default_mode()  # 잘못된 모델 선택은 실행을 복원하거나 요청을 받기 전에 알린다.
+    ModelRoutes.load()
+    QuotaSettings.load()
     phone = getattr(app.state, "phone", None)
     async with open_storage() as storage:
         if phone:
@@ -40,6 +45,7 @@ async def lifespan(app: FastAPI):
             await asyncio.gather(*(run.suspend() for run in runs.values()))
             if phone:
                 await phone.drain()
+            await asyncio.to_thread(storage.usage.close)
 
 
 router = APIRouter(prefix="/runs", tags=["Agent Loop"])
@@ -48,6 +54,10 @@ router = APIRouter(prefix="/runs", tags=["Agent Loop"])
 class StartRun(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     message: str = Field(min_length=1, max_length=4000)
+    request_id: UUID | None = Field(
+        default=None,
+        description="같은 요청을 다시 보낼 때만 재사용하는 UUID입니다. 실행 기록이 남아 있는 동안 유효합니다.",
+    )
     mode: Mode = Field(
         default_factory=default_mode,
         description="생략하면 서버 설정을 따릅니다. GET /config에서 default_mode를 확인하세요.",
@@ -93,7 +103,11 @@ CurrentRun = Annotated[Run, Depends(get_run)]
     "",
     status_code=202,
     summary="Agent Loop 실행",
-    responses={429: {"description": "동시 실행 한도 초과"}},
+    responses={
+        409: {"description": "다른 요청에 사용한 request_id"},
+        429: {"description": "동시 실행 한도 초과"},
+        503: {"description": "실행 요청의 최초 저장 미확인"},
+    },
     openapi_extra={
         "requestBody": {
             "content": {
@@ -106,6 +120,19 @@ CurrentRun = Annotated[Run, Depends(get_run)]
 )
 async def start_run(body: StartRun, request: Request) -> RunView:
     runs: dict[UUID, Run] = request.state.runs
+    # 조회부터 등록까지 양보하지 않는다. 재전송은 실행 자리를 추가로 쓰지 않는다.
+    if body.request_id is not None:
+        for run in runs.values():
+            if run.request_id != body.request_id or run.task.scope != request.state.scope:
+                continue
+            if (
+                run.task.goal != body.message
+                or run.mode != body.mode
+                or run.voice_character != (body.voice_character if body.voice else None)
+            ):
+                raise HTTPException(409, "다른 요청에 사용한 request_id입니다.")
+            return await accepted_view(run)
+
     check_capacity()
     if len(runs) >= MAX_RUNS:
         oldest = next((key for key, run in runs.items() if run.result is not None), None)
@@ -120,13 +147,69 @@ async def start_run(body: StartRun, request: Request) -> RunView:
         voice_character=body.voice_character,
         phone=getattr(request.app.state, "phone", None),
         storage=request.state.storage,
+        request_id=body.request_id,
+        log_key_id=getattr(request.state, "log_key_id", None),
+        usage_key_id=getattr(request.state, "usage_key_id", None),
     )
     runs[run.id] = run
-    return run.view()
+
+    def discard_failed(_):
+        # 응답을 기다리던 클라이언트가 연결을 끊어도 실패한 요청을 정리한다.
+        if not run.accepted:
+            runs.pop(run.id, None)
+
+    run.worker.add_done_callback(discard_failed)
+    return await accepted_view(run)
 
 
-@router.get("/{run_id}", summary="실행 결과 조회", responses=NOT_FOUND)
+async def accepted_view(run: Run) -> RunView:
+    if run.submitting_answer:
+        raise HTTPException(503, ANSWER_UNCONFIRMED)
+    view = run.view()
+    # 복원된 실행이나 이미 접수한 실행은 이후 승인·답변의 저장을 기다리지 않는다.
+    if not run.accepted and not await run.wait_saved():
+        raise HTTPException(503, "실행 요청의 저장을 확인하지 못했습니다.")
+    return view
+
+
+@router.get("/activities", summary="내가 마친 활동 목록")
+async def list_activities(
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> ActivityPage:
+    try:
+        return await request.state.storage.activities.page(
+            request.state.scope, limit=limit, offset=offset
+        )
+    except Exception:
+        raise HTTPException(503, "활동 내역을 불러오지 못했습니다.") from None
+
+
+@router.delete(
+    "/activities/{activity_id}",
+    status_code=204,
+    summary="내 활동 내역 한 건 삭제",
+    responses={404: {"description": "활동 내역이 없거나 만료되었습니다."}},
+)
+async def delete_activity(request: Request, activity_id: UUID) -> Response:
+    try:
+        deleted = await request.state.storage.activities.delete(request.state.scope, activity_id)
+    except Exception:
+        raise HTTPException(503, "활동 내역 삭제를 확인하지 못했습니다.") from None
+    if not deleted:
+        raise HTTPException(404, "활동 내역이 없거나 만료되었습니다.")
+    return Response(status_code=204)
+
+
+@router.get(
+    "/{run_id}",
+    summary="실행 결과 조회",
+    responses={**NOT_FOUND, 503: {"description": ANSWER_UNCONFIRMED}},
+)
 async def get_status(run: CurrentRun, after: int | None = None) -> RunView:
+    if run.submitting_answer:
+        raise HTTPException(503, ANSWER_UNCONFIRMED)
     return run.view(after)
 
 
@@ -199,12 +282,16 @@ async def decide_run(body: DecideRun, run: CurrentRun) -> RunView:
         409: {"description": "현재 질문과 다르거나 이미 처리 또는 만료된 질문"},
         422: {"description": "질문 유형 또는 선택지와 일치하지 않는 답변"},
         429: {"description": "동시 실행 한도 초과. 질문은 대기 상태로 유지됩니다."},
+        503: {"description": ANSWER_UNCONFIRMED},
     },
 )
 async def answer_run(body: ClarificationAnswer, run: CurrentRun) -> RunView:
+    if run.answer_unconfirmed:
+        raise HTTPException(503, ANSWER_UNCONFIRMED)
     question = run.pending_question
     if (
         not question
+        or run.submitting_answer
         or question.question_id != body.question_id
         or datetime.now(UTC) >= question.expires_at
     ):
@@ -215,10 +302,18 @@ async def answer_run(body: ClarificationAnswer, run: CurrentRun) -> RunView:
             raise HTTPException(409, "현재 답변할 수 있는 질문이 아닙니다.")
     except ValueError:
         raise HTTPException(422, "추가 질문의 선택지와 입력 내용을 확인하세요.") from None
+    except AnswerSaveError:
+        raise HTTPException(503, ANSWER_UNCONFIRMED) from None
     return run.view()
 
 
-@router.post("/{run_id}/cancel", summary="실행 취소", responses=NOT_FOUND)
+@router.post(
+    "/{run_id}/cancel",
+    summary="실행 취소",
+    responses={**NOT_FOUND, 503: {"description": "실행 종료 저장 미확정"}},
+)
 async def cancel_run(run: CurrentRun) -> RunView:
     await run.cancel()
+    if run.result is None:
+        raise HTTPException(503, "취소가 확인되지 않았습니다. 같은 실행에서 다시 시도하세요.")
     return run.view()

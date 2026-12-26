@@ -526,9 +526,11 @@ def test_usage_survives_approval_restore_without_recounting(aws_client, monkeypa
     async def scenario():
         storage = checkpoint.memory_storage()
         scope = Scope(user_id=uuid4(), assistant_id=uuid4())
-        run = runs.Run("test", "bedrock", scope, storage=storage)
+        subject = uuid4()
+        run = runs.Run("test", "bedrock", scope, storage=storage, usage_key_id=subject)
         await run.worker
         assert run.waiting
+        assert storage.usage.report(1, subject)[0].total.requests == 1
         await run.suspend()
         monkeypatch.setenv("HEARTS_MAIN_MODEL", "nova")
         restored = (await runs.restore_runs(storage, None))[run.id]
@@ -539,6 +541,10 @@ def test_usage_survives_approval_restore_without_recounting(aws_client, monkeypa
         assert usage.total_requests == usage.agent_calls == 2
         assert (usage.input_tokens, usage.output_tokens) == (20, 10)
         assert usage.estimated_cost_usd == 0.00005
+        metered = storage.usage.report(1, subject)[0].total
+        assert metered.requests == 2 and metered.total_tokens == 30
+        assert metered.estimated_cost_usd == usage.estimated_cost_usd
+        storage.usage.close()
         assert [c.kwargs["modelId"] for c in aws_client.return_value.converse.call_args_list] == [
             "global.amazon.ergo-1.0",
             "global.amazon.ergo-1.0",
@@ -566,8 +572,35 @@ def test_concurrent_runs_isolate_usage_and_unknown_prices(aws_client, monkeypatc
             assert usage.total_requests == usage.agent_calls == 1
             assert (usage.input_tokens, usage.output_tokens) == (10, 5)
             assert usage.estimated_cost_usd is usage.models[0].estimated_cost_usd is None
+            assert usage.standard_cost_usd is None
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("model", "cost"),
+    [
+        ("global.amazon.ergo-1.0", 0.00002762),
+        ("global.amazon.nova-2-lite-v1:0", 0.00001876),
+        ("apac.amazon.nova-lite-v1:0", None),
+    ],
+)
+def test_converse_input_includes_reads_and_writes_once(aws_client, model, cost):
+    from app.core.usage import UsageTracker, using
+
+    reply = response({"text": "ok"}, "end_turn")
+    reply["usage"].update(cacheReadInputTokens=4, cacheWriteInputTokens=2, totalTokens=21)
+    if "nova" in model:
+        reply["usage"]["cacheDetails"] = [{"ttl": "5m", "inputTokens": 2}]
+    aws_client.return_value.converse.return_value = reply
+    tracker = UsageTracker()
+    with using(tracker):
+        asyncio.run(create_bedrock_model(model_id=model).ainvoke("테스트"))
+    usage = tracker.summary()
+    assert (usage.input_tokens, usage.cache_read_tokens, usage.cache_write_tokens) == (16, 4, 2)
+    assert usage.estimated_cost_usd == cost
+    if cost is None:
+        assert usage.cache_savings_usd is None
 
 
 def test_missing_usage_never_shows_partial_total_or_cost():
@@ -590,10 +623,16 @@ def test_missing_usage_never_shows_partial_total_or_cost():
     usage = tracker.summary()
     assert len(usage.models) == 1 and usage.models[0].requests == 2
     assert usage.input_tokens is usage.output_tokens is usage.estimated_cost_usd is None
+    assert usage.standard_cost_usd is None
 
 
-def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(aws_client, monkeypatch):
+def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(
+    aws_client, monkeypatch, caplog
+):
     from app.interaction.computer_use import transport
+    from tools.log_usage import aggregate
+
+    caplog.set_level("INFO", logger="uvicorn.error.hearts")
 
     def tool(name, **args):
         block = {"toolUse": {"toolUseId": name, "name": name, "input": args}}
@@ -653,8 +692,39 @@ def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(aws_client
     assert sum(timing.values()) <= summary["duration_ms"] + 0.01
     assert (usage["agent_calls"], usage["browser_calls"], usage["retries"]) == (2, 1, 2)
     assert usage["total_requests"] == client.converse.call_count == 5
+    assert [(row["role"], row["requests"], row["retries"]) for row in usage["roles"]] == [
+        ("agent", 3, 1),
+        ("browser_plan", 2, 1),
+    ]
     assert (usage["input_tokens"], usage["output_tokens"]) == (30, 15)
     assert usage["estimated_cost_usd"] == 0.0000684
+    lines = [r.getMessage() for r in caplog.records if r.name == "uvicorn.error.hearts.events"]
+    events = [json.loads(line) for line in lines]
+    tool_id = next(e["call_id"] for e in events if e["stage"] == "tool")
+    phases = [e for e in events if e["stage"] in {"plan", "action", "verify"}]
+    assert [e["stage"] for e in phases if e["status"] == "completed"] == [
+        "plan",
+        "action",
+        "verify",
+        "plan",
+    ]
+    assert all(e["parent_call_id"] == tool_id for e in phases)
+    browser = [e for e in events if e.get("role") == "browser_plan"]
+    assert [e["attempt"] for e in browser] == [1, 2]
+    assert browser[0]["call_id"] == browser[1]["call_id"]
+    assert {e["parent_call_id"] for e in browser} == {tool_id}
+    (metrics,) = [
+        json.loads(r.getMessage())
+        for r in caplog.records
+        if r.name == "uvicorn.error.hearts.browser"
+    ]
+    assert metrics["parent_call_id"] == tool_id and metrics["run_id"] == run["run_id"]
+    assert "example.com" not in "".join(lines)
+    (totals,) = aggregate(lines)
+    assert totals["requests_by_role"] == {"agent": 3, "browser_plan": 2}
+    assert totals["requests"] == client.converse.call_count
+    for field in ("retries", "input_tokens", "output_tokens", "estimated_cost_usd"):
+        assert totals[field] == usage[field]
     assert [(m["model_id"], m["requests"], m["estimated_cost_usd"]) for m in usage["models"]] == [
         ("global.amazon.ergo-1.0", 3, 0.00005),
         ("global.amazon.nova-2-lite-v1:0", 2, 0.0000184),

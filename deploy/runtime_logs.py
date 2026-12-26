@@ -1,0 +1,235 @@
+"""공용 EC2에서 API의 공통 진단 이벤트만 CloudWatch Logs로 전송한다."""
+
+import asyncio
+import json
+import math
+import re
+import subprocess
+import time
+from datetime import datetime
+from pathlib import Path
+
+GROUP = "/hearts/dev/runtime"
+STREAM = "api"
+CURSOR = Path("/var/lib/hearts-diagnostics/since")
+SECOND = 1_000_000_000
+# 앱과 독립적으로 배포한다. 누락된 허용값은 tests/deploy/test_runtime_logs.py에서 확인한다.
+LABELS = {
+    "schema": {"hearts.run.v1"},
+    "stage": frozenset(
+        (
+            "task model tool llm approval clarification plan action verify checkpoint "
+            "activity settlement budget memory memory_load memory_write public_select speech "
+            "phone_dial scheduler collect mail_classify mail_group mail_compare check_time"
+        ).split()
+    ),
+    "status": frozenset(
+        (
+            "started completed failed cancelled suspended restored resumed waiting "
+            "approved rejected expired answered reopened recovering interrupted deferred "
+            "queue_timeout throttled stopped warning exhausted"
+        ).split()
+    ),
+    "role": frozenset(
+        (
+            "agent chat tool_select answer reason synthesize memory_select memory_extract "
+            "browser_plan mail_classify mail_group mail_compare mail_summary phone_draft"
+        ).split()
+    ),
+    "tool_outcome": {"succeeded", "partial", "failed", "unknown"},
+    "tool_name": frozenset(
+        (
+            "browser_use get_schedule make_phone_call other public_data "
+            "update_calendar_event web_search"
+        ).split()
+    ),
+    "model_id": frozenset(
+        (
+            "apac.amazon.nova-lite-v1:0 global.amazon.ergo-1.0 "
+            "global.amazon.nova-2-lite-v1:0 gpt-6-luna gpt-6.1-terra other"
+        ).split()
+    ),
+    "error_code": frozenset(
+        (
+            "BEDROCK_THROTTLED BUDGET_EXCEEDED OPENAI_ACCESS OPENAI_QUOTA OPENAI_THROTTLED "
+            "QUEUE_TIMEOUT RETRY_EXHAUSTED SAVE_FAILED STEP_STOP TIMEOUT background daily "
+            "invalid_estimate key_daily ledger_unavailable other policy_unavailable run unknown "
+            "unknown_price_or_limit user_daily"
+        ).split()
+    ),
+}
+IDS = {"task_id", "run_id", "segment_id", "call_id", "parent_call_id"}
+POSITIVE = {"sequence", "call_index", "step"}
+COUNTS = {"attempt", "input_tokens", "output_tokens", "cost_nano_usd"}
+TIMES = {"duration_ms", "wait_ms", "sdk_ms"}
+REQUIRED = {"schema", "at", "task_id", "run_id", "segment_id", "sequence", "stage", "status"}
+UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+UTC_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{6})?\+00:00", re.ASCII)
+LINE = re.compile(
+    rb"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.(\d{9})Z (?:INFO|WARNING): +"
+    rb'(\{"schema":"hearts\.run\.v1",.*\})\n'
+)
+
+
+def allowed(key, value):
+    if key in LABELS:
+        return type(value) is str and value in LABELS[key]
+    if key in IDS:
+        return type(value) is str and UUID.fullmatch(value)
+    if key == "at":
+        return type(value) is str and UTC_TIME.fullmatch(value)
+    if key in COUNTS or key in POSITIVE:
+        return type(value) is int and (1 if key in POSITIVE else 0) <= value < 2**63
+    if key in TIMES:
+        return type(value) in (int, float) and 0 <= value < 2**63 and math.isfinite(value)
+    return False
+
+
+def parse(line):
+    """원본 행, 일반 출력, 알 수 없는 필드와 키 가명은 전송하지 않는다."""
+    if len(line) > 4096 or (m := LINE.fullmatch(line)) is None:
+        return None
+    try:
+        record = json.loads(m[3])
+        if not REQUIRED <= record.keys() or not all(allowed(k, v) for k, v in record.items()):
+            return None
+        seconds = int(datetime.fromisoformat(m[1].decode() + "Z").timestamp())
+        return seconds * SECOND + int(m[2]), json.dumps(record, separators=(",", ":"))
+    except (ValueError, RecursionError, OverflowError):
+        return None
+
+
+def put(batch):
+    result = subprocess.run(
+        [
+            "aws",
+            "logs",
+            "put-log-events",
+            "--region",
+            "ap-northeast-2",
+            "--log-group-name",
+            GROUP,
+            "--log-stream-name",
+            STREAM,
+            "--log-events",
+            "file:///dev/stdin",
+            "--output",
+            "json",
+            "--no-cli-pager",
+        ],
+        input=json.dumps(batch).encode(),
+        capture_output=True,
+        timeout=45,
+        check=True,
+    )
+    if json.loads(result.stdout).get("rejectedLogEventsInfo"):
+        raise RuntimeError("rejected events")
+
+
+def save(since):
+    temp = CURSOR.with_suffix(".tmp")
+    temp.write_text(str(since))
+    temp.replace(CURSOR)
+
+
+def flush(rows):
+    if not rows:
+        return
+    rows.sort()
+    batch = []
+    size = 0
+    for stamp, message in rows:
+        ms = stamp // 1_000_000
+        # JSON은 ASCII만 사용한다. CloudWatch는 건당 26바이트를 더한다.
+        cost = len(message) + 26
+        if batch and (size + cost > 1_048_576 or ms - batch[0]["timestamp"] >= 86_400_000):
+            put(batch)
+            batch = []
+            size = 0
+        batch.append({"timestamp": ms, "message": message})
+        size += cost
+    put(batch)
+    # 전송 실패 시 이전 위치부터 다시 읽는다. 원문은 디스크에 복사하지 않는다.
+    save(rows[-1][0] + 1)
+    rows.clear()
+
+
+async def collect(reader):
+    rows = []
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 3
+    while True:
+        try:
+            async with asyncio.timeout_at(deadline):
+                line = await reader.readline()
+        except ValueError:
+            # StreamReader가 너무 긴 일반 출력 행을 버린다.
+            continue
+        except TimeoutError:
+            flush(rows)
+            deadline = loop.time() + 3
+            continue
+        if not line:
+            flush(rows)
+            return
+        if event := parse(line):
+            rows.append(event)
+        if len(rows) >= 500 or loop.time() >= deadline:
+            flush(rows)
+            deadline = loop.time() + 3
+
+
+async def main():
+    # Compose 파일과 비밀값을 읽지 않고 현재 API 컨테이너만 찾는다.
+    cid = (
+        subprocess.check_output(
+            [
+                "docker",
+                "ps",
+                "-q",
+                "--filter",
+                "label=com.docker.compose.project=hearts",
+                "--filter",
+                "label=com.docker.compose.service=api",
+            ],
+            timeout=10,
+            stderr=subprocess.DEVNULL,
+        )
+        .decode()
+        .strip()
+    )
+    if not re.fullmatch("[a-f0-9]{12,64}", cid):
+        raise RuntimeError("no single api")
+    if not CURSOR.exists():
+        save(time.time_ns())
+    # 14일보다 오래된 이벤트는 PutLogEvents에서 거절된다.
+    since = max(int(CURSOR.read_text()), time.time_ns() - (14 * 86400 - 300) * SECOND)
+    seconds, nanos = divmod(since, SECOND)
+    process = await asyncio.create_subprocess_exec(
+        "docker",
+        "logs",
+        "--follow",
+        "--timestamps",
+        "--since",
+        f"{seconds}.{nanos:09}",
+        cid,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        limit=1024 * 1024,
+    )
+    try:
+        await collect(process.stdout)
+        if await process.wait():
+            raise RuntimeError("docker logs")
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except Exception:
+        # CLI 오류나 유효성 검사 예외에도 원문과 자격 증명이 포함될 수 있다.
+        raise SystemExit("Runtime diagnostic forwarding failed") from None

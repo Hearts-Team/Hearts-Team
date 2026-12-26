@@ -233,7 +233,7 @@ def test_audio_limit_stops_only_speech(monkeypatch, elevenlabs):
 
 
 def test_v4_failure_keeps_text_and_replays_without_new_requests(
-    client, monkeypatch, elevenlabs, caplog
+    client, monkeypatch, elevenlabs, caplog, run_logs
 ):
     async def stream(self, messages, *, max_tokens):
         for part in ["수치는 3.", "14입니다. 괜찮나요?", "\n마지막 줄"]:
@@ -247,6 +247,10 @@ def test_v4_failure_keeps_text_and_replays_without_new_requests(
     events = parse(raw)
     assert "private-error" not in raw + caplog.text and "test-only" not in raw + caplog.text
     assert "HTTP 403" in caplog.text
+    logs = run_logs()
+    assert [r["status"] for r in logs if r["stage"] == "speech"] == ["started", "failed"]
+    assert {r["run_id"] for r in logs} == {path.split("/")[-1]}
+    assert "수치는" not in str(logs) and "마지막 줄" not in str(logs)
     assert [d["text"] for name, d in events if name == "sentence"] == [
         "수치는 3.14입니다.",
         "괜찮나요? 마지막 줄",

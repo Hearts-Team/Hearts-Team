@@ -456,3 +456,12 @@ def test_wrong_format_is_logged_without_the_content(caplog):
     ask_about(read(make_event({"n": 1})), Model(BROKEN, OK))
     assert "Meaning의 형식이 틀린 답: deadline=" in caplog.text
     assert "비밀" not in caplog.text
+
+
+def test_untrusted_model_error_fields_are_not_diagnostic_codes():
+    private = "synthetic-private"
+    error = ValidationError.from_exception_data(
+        "Meaning", [{"type": "extra_forbidden", "loc": (private,), "input": private}]
+    )
+    assert detection._format_problem(error, Meaning) == "전체=extra_forbidden"
+    assert detection._error_code(aws_error(private)) == "ClientError"

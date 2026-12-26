@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
 from app.contracts import Task, ToolOutcome
-from app.core.usage import model_step
 
 from .actions import SITE_NAMES, NextStep, explicit_filter, requested_search
 from .metrics import BrowserTimings
@@ -162,7 +161,7 @@ class BrowserDriver:
                 move = {"action": "follow", "index": i}
                 if label == self.failed_link[1] and move not in self.evidence.attempted:
                     self.evidence.remember(move)
-        with self.timings.measure("plan"), model_step(browser=True):
+        with self.timings.measure("plan"):
             return await self.planner.choose(
                 page, self.evidence.pages, self.action["action"], tried=self.evidence.attempted
             )

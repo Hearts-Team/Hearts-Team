@@ -5,6 +5,7 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any, Literal
 from uuid import UUID, uuid4
 from weakref import WeakKeyDictionary
@@ -13,7 +14,6 @@ from pydantic import BaseModel, Field
 
 from app.contracts import (
     AgentEvent,
-    AgentEventType,
     Approval,
     ApprovalStatus,
     Clarification,
@@ -27,15 +27,20 @@ from app.contracts import (
     TaskStatus,
 )
 from app.contracts.interfaces import ToolSpec
+from app.core import gateway
 from app.core.config import (
     BEDROCK_THROTTLE_DELAYS,
     MEMORY_ANSWER_MAX_TOKENS,
     BedrockConfigError,
     BedrockPreset,
+    ModelRole,
+    ModelRoutes,
     OpenAIConfigError,
     bedrock_preset,
 )
+from app.core.quota import QuotaSubject
 from app.core.throttling import failure_code
+from app.core.usage import UsageTracker, active_usage, using
 from app.integration import public_tools
 from app.integration.connectors import search as search_provider
 from app.interaction import web_search
@@ -47,20 +52,31 @@ from app.memory import conversation
 from app.memory.store import MemoryStore
 
 from .checkpoint import Storage, memory_storage
-from .demo import DemoModel, schedule_tool
+from .demo import DemoModel, schedule_answer, schedule_day, schedule_tool
 from .graph import AgentRuntime, model_failure
 from .previews import RunPreviews
+from .routing import calculate
 from .trace import RunTrace
 
 logger = logging.getLogger(__name__)
 Mode = Literal["mock", "openai", "bedrock"]
 RUNS = ("runs",)
 MAX_ACTIVE = 8
-ENDED = {
-    AgentEventType.TASK_COMPLETED,
-    AgentEventType.TASK_FAILED,
-    AgentEventType.TASK_CANCELLED,
-}
+END_RETRY_SECONDS = 15
+ANSWER_RECHECK_SECONDS = 2
+
+
+class AnswerSaveError(Exception):
+    """답변 저장을 확인하기 전에 실행이 중단되거나 저장소 응답을 잃었다."""
+
+
+async def _cleanup(storage: Storage, key: str) -> None:
+    """그래프 삭제가 끝나야 종료 표시를 지운다. 실패하면 다음 기동 때 정리만 재시도한다."""
+    try:
+        await storage.saver.adelete_thread(key)
+        await storage.store.adelete(RUNS, key)
+    except Exception as exc:
+        logger.warning("끝난 실행의 기록을 지우지 못함 (%s)", type(exc).__name__)
 
 
 class RunCapacity:
@@ -126,10 +142,12 @@ class RunRecord(BaseModel):
     """재시작 후 실행을 이어 가는 데 필요한 값. 대화와 도구 결과는 checkpointer가 저장한다."""
 
     run_id: UUID
+    request_id: UUID | None = None
     task: Task
     mode: Mode
     # 기존 기록에는 선택값이 없으므로 기존 Bedrock 설정을 사용한다.
     bedrock_preset: BedrockPreset | None = None
+    routes: ModelRoutes | None = None
     voice_character: VoiceCharacter | None
     approval: Approval | None
     clarification: Clarification | None = None
@@ -138,6 +156,8 @@ class RunRecord(BaseModel):
     events: list[str]
     lookups: list[Lookup]
     trace: dict[str, Any] | None
+    log_key_id: UUID | None = None
+    usage_key_id: UUID | None = None
     # 이번 말의 기억 처리 결과. None이면 아직 처리하지 않았다.
     memory_note: str | None = None
     # 기억을 바꾸기 직전에 저장한다. 처리 결과가 나오면 비운다.
@@ -151,15 +171,8 @@ def build_model(mode: Mode | BedrockPreset):
     if mode == "mock":
         return DemoModel()
 
-    from app.core.llm import create_bedrock_model, create_openai_model
-
-    if mode == "openai":
-        return create_openai_model()
-    if mode in ("ergo", "nova"):
-        return create_bedrock_model(preset=mode)
-    if mode == "bedrock":
-        return create_bedrock_model()
-    raise ValueError("알 수 없는 모델 모드입니다.")
+    tracker = active_usage.get()
+    return gateway.build(ModelRole.AGENT, (tracker and tracker.routes) or ModelRoutes.load(mode))
 
 
 class Run:
@@ -178,10 +191,21 @@ class Run:
         voice_character: VoiceCharacter = "woman",
         phone: PhoneService | None = None,
         storage: Storage | None = None,
+        request_id: UUID | None = None,
+        log_key_id: UUID | None = None,
+        usage_key_id: UUID | None = None,
     ):
         task = Task(task_id=uuid4(), scope=scope, source="user", goal=message)
-        self._setup(uuid4(), task, mode, voice_character if voice else None, phone, storage)
+        # 응답과 재조회가 모두 끊긴 시도는 모델 호출 전이다. 다시 써도 한 행만 남긴다.
+        prior = storage.unconfirmed.get((scope, request_id)) if storage and request_id else None
+        run_id = prior[0] if prior else uuid4()
+        self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
+        self.request_id = request_id
+        self.accepted = False
+        self.log_key_id = log_key_id
+        self.usage_key_id = usage_key_id
         self.bedrock_preset = bedrock_preset() if mode == "bedrock" else None
+        self.routes = ModelRoutes.load(self.bedrock_preset or self.mode)
         self._launch()
 
     def _setup(
@@ -209,6 +233,7 @@ class Run:
         self.approval: Approval | None = None
         self.clarification: Clarification | None = None
         self.answer: ClarificationAnswer | None = None
+        self._submitting: ClarificationAnswer | None = None
         self.waiting = False
         self.restored = False
         self.suspending = False
@@ -223,12 +248,24 @@ class Run:
         self.changed = asyncio.Event()
         self.worker: asyncio.Task | None = None
         self._slot: asyncio.Event | None = None
+        self._save_lock = asyncio.Lock()
+        self._ending: TaskResult | None = None
+        self._commit: asyncio.Task | None = None
+        self._retry: asyncio.TimerHandle | None = None
+        self._cancellation: asyncio.Task | None = None
 
     @classmethod
     def restore(cls, record: RunRecord, phone: PhoneService | None, storage: Storage) -> "Run":
         run = cls.__new__(cls)
         run._setup(record.run_id, record.task, record.mode, record.voice_character, phone, storage)
+        run.request_id = record.request_id
+        run.accepted = True
+        run.log_key_id = record.log_key_id
+        run.usage_key_id = record.usage_key_id
         run.bedrock_preset = record.bedrock_preset
+        run.routes = record.routes or ModelRoutes.load(
+            record.bedrock_preset or record.mode, legacy=True
+        )
         run.restored = True
         run.events = record.events
         run.previews = record.previews
@@ -240,26 +277,41 @@ class Run:
         run.memory_note = conversation.safe_note(record.memory_note)
         run.memory_plan = record.memory_plan
         if record.trace is not None:
-            run.trace = RunTrace(run.task, run._record, run_id=run.id, saved=record.trace)
+            run.trace = run._trace(record.trace)
+            run.trace.log.event("task", "restored")
         if record.waiting:
             run._wait_for_input()
         else:
-            run._launch()
+            run._launch(restoring=True)
         return run
 
-    def _launch(self) -> None:
+    def _trace(self, saved=None) -> RunTrace:
+        return RunTrace(
+            self.task, self._record, run_id=self.id, saved=saved, key_id=self.log_key_id
+        )
+
+    def _launch(self, *, restoring: bool = False) -> None:
         previous = self.worker
         slot = self._slot = run_capacity().reserve()
-        self._saved = asyncio.get_running_loop().create_future()
+        self._saved: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
 
         async def execute():
             # 승인안 저장이 결정보다 늦게 덮어쓰지 않도록 이전 작업을 먼저 끝낸다.
             if previous is not None:
                 await asyncio.gather(previous, return_exceptions=True)
-                if self.result is not None:  # 이전 작업이 저장 중 실패하거나 취소됨
+                if self._ending is not None or self._cancellation is not None:
                     return
             await slot.wait()
-            await self._execute()
+            self.trace = self.trace or self._trace()
+            self.trace.restoring_decision = restoring
+            tracker = self.trace.usage or UsageTracker(log=self.trace.log)
+            tracker.routes = self.routes
+            tracker.quotas = self.storage.quotas
+            if self.usage_key_id is not None:
+                tracker.quota_subject = QuotaSubject.key(self.usage_key_id)
+                tracker.meter = partial(self.storage.usage.record, self.usage_key_id)
+            with using(tracker):
+                await self._execute()
 
         self.worker = asyncio.create_task(execute())
         # 코루틴에 진입하기 전에 취소돼도 반환한다.
@@ -270,7 +322,9 @@ class Run:
         saved = self._saved
         # 요청이 끊겨도 실행을 취소하지 않고, 다음 승인안의 저장과 섞지 않는다.
         await asyncio.wait((saved, self.worker), return_when=asyncio.FIRST_COMPLETED)
-        return saved.done() and not saved.cancelled() and saved.exception() is None
+        if not saved.done() or saved.cancelled() or saved.exception() is not None:
+            return False
+        return saved.result()
 
     def _release(self, slot: asyncio.Event) -> None:
         # 승인 대기 직후 재개됐다면 이전 worker가 새 자리를 반환하면 안 된다.
@@ -318,7 +372,11 @@ class Run:
             )
         else:
             status = self.result.status
-            result = self.previews.result(status, self.approval.status if self.approval else None)
+            result = self.previews.result(
+                status,
+                self.approval.status if self.approval else None,
+                unknown=bool(self.approval and self.approval.recovery_reason == "unknown_outcome"),
+            )
         return RunView(
             approval=self.approval,
             clarification=self.pending_question,
@@ -358,14 +416,49 @@ class Run:
     def _lookup(self, day: str, result: str) -> None:
         self.lookups.append(Lookup(input={"day": day}, output=result))
 
-    async def _save(self) -> None:
+    async def _stored(self, expected: dict) -> bool | None:
+        """쓰기 응답만 유실됐을 수 있다. 같은 ID의 다른 단계는 성공으로 보지 않는다."""
+        try:
+            saved = await self.storage.store.aget(RUNS, str(self.id))
+        except (Exception, asyncio.CancelledError):
+            if asyncio.current_task().cancelling():
+                raise
+            return None
+        return saved is not None and saved.value == expected
+
+    async def _save(self, record: RunRecord | None = None) -> None:
+        async with self._save_lock:
+            if self._ending is not None or self._cancellation is not None:
+                return
+            # store에 전달한 쓰기는 worker를 취소해도 진행될 수 있다. 먼저 끝난 뒤 잠금을 넘긴다.
+            value = (record or self._recovery_record()).model_dump(mode="json")
+            write = asyncio.create_task(self.storage.store.aput(RUNS, str(self.id), value))
+            try:
+                await asyncio.shield(write)
+            except (Exception, asyncio.CancelledError):
+                if asyncio.current_task().cancelling():
+                    await asyncio.gather(write, return_exceptions=True)
+                    raise
+                if not self.accepted:
+                    confirmed = await self._stored(value)
+                    if confirmed:
+                        return
+                    if confirmed is None and self.request_id is not None:
+                        self.storage.remember_unconfirmed(self.task.scope, self.request_id, self.id)
+                if self.trace:
+                    self.trace.log.event("checkpoint", "failed", error_code="SAVE_FAILED")
+                raise
+
+    def _recovery_record(self) -> RunRecord:
         # 재시작하면 최종 답변을 처음부터 다시 만들므로 전송하던 음성은 저장하지 않는다.
         voice = (i for i, e in enumerate(self.events) if e.startswith("event: sentence\n"))
-        record = RunRecord(
+        return RunRecord(
             run_id=self.id,
+            request_id=self.request_id,
             task=self.task,
             mode=self.mode,
             bedrock_preset=self.bedrock_preset,
+            routes=self.routes,
             voice_character=self.voice_character,
             approval=self.approval,
             clarification=self.clarification,
@@ -376,10 +469,11 @@ class Run:
             lookups=self.lookups,
             search=self.search,
             trace=self.trace.snapshot() if self.trace else None,
+            log_key_id=self.log_key_id,
+            usage_key_id=self.usage_key_id,
             memory_note=self.memory_note,
             memory_plan=self.memory_plan,
         )
-        await self.storage.store.aput(RUNS, str(self.id), record.model_dump(mode="json"))
 
     async def _save_memory(self, plan: conversation.MemoryPlan | None, note: str | None) -> None:
         self.memory_plan, self.memory_note = plan, note
@@ -398,24 +492,25 @@ class Run:
         await self._save_memory(None, note)
 
     async def _memory_failed(self, exc: Exception) -> None:
-        logger.warning("기억 조회 실패 (%s)", type(exc).__name__)
+        self.trace.log.event("memory", "failed", error_code=failure_code(exc))
         error = "기억을 확인하지 못해 답변을 멈췄어요. 다시 시도해 주세요."
         await self._finish(TaskStatus.FAILED, model_failure(exc, error), code=failure_code(exc))
 
     async def _finish(self, status: TaskStatus, message: str, *, code: str | None = None) -> None:
-        # 모델 초기화 오류나 승인 대기 중 취소는 AgentRuntime 밖에서 끝난다.
-        if self.summary is None or self.summary.event_type not in ENDED:
-            trace = self.trace or RunTrace(self.task, self._record, run_id=self.id)
-            trace.model_failure_code = code
-            trace.finish(
-                cancelled=status == TaskStatus.CANCELLED,
-                failure=message if status == TaskStatus.FAILED else None,
-            )
+        if code and self.trace:
+            self.trace.model_failure_code = code
         await self._complete(TaskResult(task_id=self.task.task_id, status=status, message=message))
 
     async def _complete(self, result: TaskResult) -> None:
+        # 첫 종료 원인만 채택한다. 저장 중 접속이 끊기거나 뒤늦게 취소해도 같은 결과를 쓴다.
+        if self._ending is not None:
+            await self._commit_end()
+            return
+        if self._cancellation is not None and result.status != TaskStatus.CANCELLED:
+            return
         self.waiting = False
         self.answer = None
+        self._submitting = None
         if self.expiry:
             self.expiry.cancel()
         if self.search and self.voice_character is None and result.status == TaskStatus.COMPLETED:
@@ -426,15 +521,74 @@ class Run:
         if result.status != TaskStatus.COMPLETED:
             notice = conversation.retry_notice(self.memory_note, self.memory_plan)
             result = result.model_copy(update={"message": result.message + notice})
+        self._ending = result
+        await self._commit_end()
+
+    async def _commit_end(self) -> None:
+        await asyncio.shield(self._start_commit())
+
+    def _start_commit(self) -> asyncio.Task:
+        assert self._ending is not None
+        if self._retry:
+            self._retry.cancel()
+            self._retry = None
+        if self._commit is None or (self._commit.done() and self.result is None):
+            self._commit = asyncio.create_task(self._persist_end(self._ending))
+        return self._commit
+
+    async def _persist_end(self, result: TaskResult) -> None:
+        key = str(self.id)
+        marker = {"terminal": result.status.value}
+        async with self._save_lock:
+            try:
+                await self.storage.store.aput(RUNS, key, marker)
+            except Exception:
+                if not await self._stored(marker):
+                    logger.warning("실행 종료 저장 미확정")
+                    # DB 복구 뒤에는 종료 저장만 다시 시도한다. 작업을 다시 시작하지 않는다.
+                    if not self.suspending:
+                        self._retry = asyncio.get_running_loop().call_later(
+                            END_RETRY_SECONDS, self._start_commit
+                        )
+                    return
+
+        # 이벤트와 결과는 같은 이벤트 루프 차례에 공개한다.
+        self.trace = self.trace or self._trace()
+        self.trace.suspended = False
+        self.trace.finish(
+            cancelled=result.status == TaskStatus.CANCELLED,
+            failure=result.message if result.status == TaskStatus.FAILED else None,
+        )
         self.result = result
         if self.search and self.search.status == "searching":
             self.search = None  # 검색 도중 취소되면 마지막 조회에서 진행 중으로 보이지 않게 한다.
         self.changed.set()
+        await _cleanup(self.storage, key)
+        # 복원 대상에서 빠진 뒤 한 번만 남긴다. 내역 저장 실패로 실행을 재시도하지 않는다.
         try:
-            await self.storage.saver.adelete_thread(str(self.id))
-            await self.storage.store.adelete(RUNS, str(self.id))
-        except Exception as exc:
-            logger.warning("끝난 실행의 기록을 지우지 못함 (%s)", type(exc).__name__)
+            await self.storage.activities.record(
+                self.task.scope,
+                self.task.source,
+                result.status,
+                self.previews,
+                self.approval.status if self.approval else None,
+            )
+        except Exception:
+            if self.trace:
+                self.trace.log.event("activity", "failed", error_code="SAVE_FAILED")
+
+    def _can_answer_directly(self) -> bool:
+        return (
+            self.routes.automatic
+            and not self.restored
+            and self.voice_character is None
+            and not conversation.enabled()
+            and not self.memory_note
+            and not self.task.constraints
+            and self.approval is None
+            and self.clarification is None
+            and self.answer is None
+        )
 
     def _tools(self) -> tuple[list[ToolSpec], list[str]]:
         """이 실행에 등록할 도구와 모델에 전달할 사용 규칙."""
@@ -443,12 +597,15 @@ class Run:
                 tool=schedule_tool(self._lookup),
                 needs_approval=False,
                 display_name="가상 일정 조회",
+                direct_answer=schedule_answer if self._can_answer_directly() else None,
             )
         ]
         rules = []
         if self.mode != "mock" and self.phone:
             rules.append(PHONE_RULES)
-            tools.append(phone_tool(self.phone))
+            tools.append(
+                phone_tool(self.phone, stopped=self.trace.stop_requested if self.trace else None)
+            )
         search = (
             self.mode != "mock"
             and self.task.scope.account_id is None
@@ -504,22 +661,48 @@ class Run:
 
     async def _execute(self) -> None:
         try:
-            # 재시작해도 같은 승인 결정이나 답변으로 이어지도록 저장 후 접수를 알린다.
-            await self._save()
-            self._saved.set_result(None)
+            # 신규 실행과 승인 결정, 답변 모두 복원할 수 있는 상태에서만 접수를 알린다.
+            if self._submitting is not None:
+                if not await self._save_answer(self._submitting):
+                    return
+            else:
+                await self._save()
+            if self._cancellation is not None or self._ending is not None:
+                return
+            if not self._saved.done():
+                self._saved.set_result(True)
+            if not self.accepted and self.request_id is not None:
+                self.storage.forget_unconfirmed(self.task.scope, self.request_id)
+            self.accepted = True
+            if self.suspending:
+                return
             if reason := await self._unsafe_checkpoint():
                 await self._finish(TaskStatus.FAILED, reason)
                 return
+            self.trace.raise_if_stopped()
             try:
                 await self._finish_memory_plan()
             except Exception as exc:
                 await self._memory_failed(exc)
                 return
+            self.trace.raise_if_stopped()
+            # 외부 도구나 맥락이 전혀 필요 없는 새 계산식만 로컬에서 완료한다.
+            if self._can_answer_directly():
+                value = calculate(self.task.goal)
+                if value is not None:
+                    await self._finish(TaskStatus.COMPLETED, value)
+                    return
             # SDK 인증 확인 중에도 다른 요청과 취소를 처리할 수 있게 한다.
             model = await asyncio.to_thread(build_model, self.bedrock_preset or self.mode)
             tools, rules = self._tools()
-            if self.mode != "mock" and self.task.scope.account_id is None:
+            # 단일 가상 일정에는 공공데이터 후보 검색용 임베딩도 필요하지 않다.
+            if (
+                self.mode != "mock"
+                and self.task.scope.account_id is None
+                and not (self._can_answer_directly() and schedule_day(self.task.goal))
+            ):
                 public = await public_tools.select(self.task.goal)
+                self.trace.raise_if_stopped()
                 if public:
                     tools.extend(public)
                     rules.append(public_tools.RULES)
@@ -545,18 +728,19 @@ class Run:
                 except Exception as exc:
                     await self._memory_failed(exc)
                     return
+                self.trace.raise_if_stopped()
                 model.max_tokens = MEMORY_ANSWER_MAX_TOKENS
             if self.memory_note:
                 rules.append(self.memory_note)
             agent = AgentRuntime(
                 model,
                 tools=tools,
+                routes=self.routes,
                 answer_rules=self._search_answer_rules,
                 checkpointer=self.storage.saver,
                 allow_clarification=True,
                 throttle_delays=BEDROCK_THROTTLE_DELAYS if self.mode != "mock" else (),
             )
-            self.trace = self.trace or RunTrace(self.task, self._record, run_id=self.id)
             output = (
                 VoiceOutput(
                     self._output, synthesize=self.mode != "mock", character=self.voice_character
@@ -568,6 +752,7 @@ class Run:
                 result = await agent.run(
                     self.task.model_copy(update={"constraints": [*self.task.constraints, *rules]}),
                     trace=self.trace,
+                    finish_trace=False,
                     context=context,
                     answer_stream=output if self.mode != "mock" else None,
                     decision=self.approval,
@@ -580,34 +765,47 @@ class Run:
                 # 결과를 공개하고 DB를 정리하는 동안 늦은 음성이 SSE에 추가되지 않게 한다.
                 if output:
                     await output.cancel()
+            self.trace.raise_if_stopped()
             self.answer = None
             if result.status == TaskStatus.WAITING_CLARIFICATION:
-                self.clarification = await agent.pending_clarification(self.id)
-                self._output("clarification", question_id=str(self.clarification.question_id))
+                question = await agent.pending_clarification(self.id)
+                self.trace.raise_if_stopped()
+                self.clarification = question
+                self._output("clarification", question_id=str(question.question_id))
                 self._wait_for_input()
                 await self._save()
                 return
             if result.status == TaskStatus.WAITING_APPROVAL:
+                approval = await agent.pending_approval(self.id)
+                self.trace.raise_if_stopped()
                 self.clarification = None
-                self.approval = await agent.pending_approval(self.id)
-                self.previews.propose(self.approval.action.tool_name)
+                self.approval = approval
+                if not approval.recovery_reason:
+                    self.previews.propose(approval.action.tool_name)
                 # 승인 내용은 소유권을 검사하는 조회 API에서만 가져온다.
-                self._output("approval", approval_id=str(self.approval.approval_id))
+                self._output("approval", approval_id=str(approval.approval_id))
                 self._wait_for_input()
                 await self._save()
                 return
             await self._complete(result)
         except asyncio.CancelledError:
-            if not self.suspending:
+            if self.accepted and not self.suspending and self._cancellation is None:
                 await self._finish(TaskStatus.CANCELLED, "실행을 중지했습니다.")
         except (OpenAIConfigError, BedrockConfigError) as exc:
             await self._finish(TaskStatus.FAILED, str(exc))
         except Exception as exc:
+            # 접수 전 실패는 실행 결과나 활동이 아니다. 종료 저장 재시도도 예약하지 않는다.
+            if not self.accepted:
+                logger.warning("실행 접수 저장 미확정 (%s)", type(exc).__name__)
+                return
+            # 그래프가 노드 중단을 일반 예외로 전달해도 서버 종료 중에는 복원 기록을 유지한다.
+            if self.suspending and asyncio.current_task().cancelling():
+                return
             logger.warning("Agent 실행 실패 (%s)", type(exc).__name__)
             error = "Agent 실행에 실패했습니다."
-            if self.mode == "openai" and not self.events:
+            if self.mode == "openai" and not self.trace.model_calls:
                 error = "OpenAI를 시작할 수 없습니다. 서버 설정을 확인하세요."
-            elif self.mode == "bedrock" and not self.events:
+            elif self.mode == "bedrock" and not self.trace.model_calls:
                 error = "Bedrock을 시작할 수 없습니다. 서버의 AWS 인증 설정을 확인하세요."
             await self._finish(TaskStatus.FAILED, error)
 
@@ -634,6 +832,8 @@ class Run:
             return
         self.waiting = False
         self.clarification = question.model_copy(update={"status": "expired"})
+        if self.trace:
+            self.trace.log.event("clarification", "expired", call_id=question.question_id)
         previous = self.worker
 
         async def expire():
@@ -647,21 +847,75 @@ class Run:
 
         self.worker = asyncio.create_task(expire())
 
+    @property
+    def submitting_answer(self) -> bool:
+        """저장 중인 질문은 재제출 가능한 대기 질문으로 노출하지 않는다."""
+        return self._submitting is not None
+
+    @property
+    def answer_unconfirmed(self) -> bool:
+        """요청에는 이미 저장 미확인을 알렸고, DB에서 결과를 확인 중이다."""
+        return self.submitting_answer and self._saved.done()
+
+    async def _check_answer_write(self, record: RunRecord) -> bool:
+        expected = record.model_dump(mode="json")
+        confirmed = await self._stored(expected)
+        if confirmed is not None:
+            return confirmed
+        # 쓰기와 조회 모두 응답이 없으면 HTTP는 503으로 끝내고 읽기만 재시도한다.
+        self._saved.set_result(False)
+        self._release(self._slot)
+        while confirmed is None:
+            await asyncio.sleep(ANSWER_RECHECK_SECONDS)
+            confirmed = await self._stored(expected)
+        return confirmed
+
+    async def _save_answer(self, answer: ClarificationAnswer) -> bool:
+        # 공개 중인 질문을 바꾸지 않고 답변과 재개 상태를 한 행으로 저장한다.
+        question = self.pending_question
+        if question is None:
+            return False
+        answered = question.model_copy(update={"status": "answered"})
+        record = self._recovery_record().model_copy(
+            update={"waiting": False, "clarification": answered, "answer": answer}
+        )
+        try:
+            await self._save(record)
+        except (Exception, asyncio.CancelledError):
+            if asyncio.current_task().cancelling():
+                raise
+            if not await self._check_answer_write(record):
+                self._submitting = None
+                if self._cancellation is None and not self.suspending:
+                    self._wait_for_input()  # 원래 expires_at이 지났으면 즉시 만료된다.
+                return False
+
+        if self._cancellation is not None or self.suspending:
+            return False
+        self.waiting = False
+        self.clarification = answered
+        self.answer = answer
+        self._submitting = None
+        if self._slot is None:
+            # 재조회 중 양보한 실행 자리를 다시 확보한 뒤에만 모델을 호출한다.
+            slot = self._slot = run_capacity().reserve()
+            self.worker.add_done_callback(lambda _: self._release(slot))
+            await slot.wait()
+        return True
+
     async def submit_answer(self, answer: ClarificationAnswer) -> bool:
         question = self.pending_question
-        if not question or question.question_id != answer.question_id:
+        if not question or question.question_id != answer.question_id or self.submitting_answer:
             return False
         if datetime.now(UTC) >= question.expires_at:
             self._expire_question()
             return False
         question.resolve(answer)
         self.expiry.cancel()
-        self.waiting = False
-        self.clarification = question.model_copy(update={"status": "answered"})
-        self.answer = answer
+        self._submitting = answer
         self._launch()
-        # 저장 전에 취소되거나 실패해도 요청을 붙들지 않고 종료 상태를 반환한다.
-        await self.wait_saved()
+        if not await self.wait_saved():
+            raise AnswerSaveError
         return True
 
     def decide(self, status: ApprovalStatus, edits: dict[str, str] | None = None) -> bool:
@@ -670,6 +924,8 @@ class Run:
             return False
         action = self.approval.action
         if edits is not None:
+            if self.approval.recovery_reason:
+                raise ValueError("재확인 중인 요청은 수정할 수 없습니다.")
             tools, _ = self._tools()
             spec = next((s for s in tools if s.tool.name == action.tool_name), None)
             if status != ApprovalStatus.APPROVED or not spec or not spec.revise:
@@ -697,35 +953,62 @@ class Run:
         if self.result is not None:
             # SSE에 공개한 결과를 바꾸거나 진행 중인 기록 정리를 중단하지 않는다.
             return
-        # 이전 worker가 중단되는 사이에 새 결정이 실행을 재개하지 못하게 한다.
+        if self._cancellation is not None and not self._cancellation.done():
+            await asyncio.shield(self._cancellation)
+            return
+        if self._ending is not None:
+            await self._commit_end()
+            return
+        # 중단을 기다리기 전에 승인·답변과 예약된 실행을 차단한다.
         if question := self.pending_question:
             self.clarification = question.model_copy(update={"status": "cancelled"})
         self.waiting = False
         if self.expiry:
             self.expiry.cancel()
-        await self._stop()
-        if self.result is None:  # 승인 대기 중이거나 코루틴 진입 전 취소
-            await self._finish(TaskStatus.CANCELLED, "실행을 중지했습니다.")
+        stopped = self._stop()
+        self._cancellation = asyncio.create_task(self._cancel(stopped))
+        await asyncio.shield(self._cancellation)
 
-    async def _stop(self) -> None:
+    def _stop(self) -> asyncio.Future:
+        if self.trace:
+            self.trace.stop_requested.set()
         if self.worker is None:
-            return
+            return asyncio.gather()
         if not self.worker.done() and not self.worker.cancelling():
             self.worker.cancel()
-        await asyncio.gather(self.worker, return_exceptions=True)
+        return asyncio.gather(self.worker, return_exceptions=True)
+
+    async def _cancel(self, stopped: asyncio.Future) -> None:
+        await stopped
+        await self._finish(TaskStatus.CANCELLED, "실행을 중지했습니다.")
 
     async def suspend(self) -> None:
         """서버를 종료할 때 결과를 확정하지 않고 멈춘다. 다음 시작 때 restore로 이어 간다."""
-        if self.result is not None:
-            return
         self.suspending = True
+        if self._cancellation is not None:
+            await asyncio.shield(self._cancellation)
+        if not self.accepted and self._ending is None:
+            # 최초 저장만 마치고 종료한다. 실패한 요청을 종료 시점에 새로 저장하지 않는다.
+            await self.wait_saved()
+            return
+        if self._ending is not None:
+            await self._commit_end()
+            return
         if self.expiry:
             self.expiry.cancel()
         if self.trace:
             self.trace.suspended = True
         await self._stop()
-        if self.result is not None:
+        if self._cancellation is not None:
+            await asyncio.shield(self._cancellation)
             return
+        if self._ending is not None:
+            return
+        if self._submitting is not None:
+            # 저장 응답을 받기 전 종료하면 기존 DB 행으로 복원한다. 질문으로 덮어쓰지 않는다.
+            return
+        if self.trace:
+            self.trace.log.event("task", "suspended")
         try:
             await self._save()
         except Exception as exc:
@@ -749,8 +1032,17 @@ class Run:
 
 async def restore_runs(storage: Storage, phone: PhoneService | None) -> dict[UUID, Run]:
     runs = {}
-    items = await storage.store.asearch(RUNS, limit=1000)
+    # 삭제 중에는 조회 순서가 바뀐다. 정리 대상까지 모두 수집한 다음에 처리한다.
+    items = []
+    while True:
+        page = await storage.store.asearch(RUNS, limit=1000, offset=len(items))
+        items.extend(page)
+        if len(page) < 1000:
+            break
     for item in sorted(items, key=lambda item: item.created_at):
+        if "terminal" in item.value:
+            await _cleanup(storage, item.key)
+            continue
         run = Run.restore(RunRecord.model_validate(item.value), phone, storage)
         runs[run.id] = run
     return runs

@@ -82,6 +82,8 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 - 저장하는 값에는 대화, 도구 결과, 전화번호와 통화 요약이 포함됩니다. 실행 상태는 실행이 끝나면 지우고, 통화 기록은 마지막 변경 후 48시간이 지나면 지웁니다. `HEARTS_MEMORY=1`이면 사용자가 말한 기억도 저장하며, 사용자가 잊어 달라고 할 때까지 남습니다.
 - 옛 상태를 복원하면 이미 처리한 승인을 다시 실행할 수 있으므로 [백업](postgres-backup.md)에서 `runtime` 스키마를 제외합니다.
 - 한 DB에는 API 서버를 하나만 연결합니다. 두 서버가 연결되면 같은 실행을 동시에 이어 갈 수 있습니다.
+- 같은 실행의 진행 저장과 종료 저장은 서버 안에서 순서대로 처리합니다. 종료할 때 `runs`의 복원 정보를 `{"terminal":"cancelled"}`처럼 상태만 있는 값으로 교체합니다. 쓰기 오류 시 재조회하고 확인할 수 없으면 서버가 실행 중인 동안 15초마다 종료 저장만 재시도합니다. 그래프를 먼저 삭제하고 마지막에 종료 표시를 지웁니다. 다음 기동 시 남은 종료 표시는 정리만 재시도합니다.
+- 구 버전은 종료 표시와 [재확인 승인안](interfaces.md#외부-작업-재확인)을 읽지 못합니다. 되돌릴 때는 새 복원 처리를 유지하거나 새 버전에서 미종료 실행과 정리 대상을 모두 처리한 뒤 교체하세요. 이전 승인 기록을 그대로 구 버전에서 복원하면 외부 작업이 실행될 수 있습니다.
 - 재시작 시나리오를 실제 DB에서 확인하려면 로컬 테스트용 DB 주소를 `HEARTS_TEST_DATABASE_URL`에 넣고 `uv run --locked pytest -q tests/runtime/test_approval.py tests/memory`를 실행합니다.
 - [Runtime 승인·복구 시험](#runtime-승인복구-시험)은 Docker가 있으면 별도 DB 설정 없이 실행할 수 있습니다.
 
@@ -90,6 +92,41 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 1. `bash deploy/plan-postgres-backup.sh UPDATE`로 백업 스택을 먼저 갱신합니다. 갱신하지 않고 `runtime` 스키마를 만들면 매일 하는 복원 검증이 실패합니다.
 2. [실행 경로 설정](#실행-경로-설정)을 적용합니다. 승인과 추가 질문의 답변도 같은 경로 그룹을 사용합니다.
 3. 위 절차로 역할과 스키마를 만들고 `.env`를 설정한 뒤 배포합니다.
+
+### 내 활동 보관
+
+공용 개발 서버는 기존 `RUNTIME_DATABASE_URL`과 함께 `HEARTS_ACTIVITY_RETENTION_MINUTES=43200`을 지정합니다. 새 활동마다 PostgreSQL의 `runtime.store`에 저장 시점부터 30일 뒤 만료 시각을 기록합니다. 만료 직후부터 조회에서 제외하고 주기적으로 정리합니다. 실행 복구용 48시간 설정은 그대로입니다.
+
+로컬에서 시간을 비우면 PostgreSQL을 사용해도 활동 내역을 DB에 쓰지 않습니다. 서버 메모리에 사용자·비서·계정 범위별 최근 50건만 유지하며 재시작하면 사라집니다.
+
+보관 기간을 정한 환경에서만 `RUNTIME_DATABASE_URL`과 `HEARTS_ACTIVITY_RETENTION_MINUTES`를 함께 지정하세요. 시간은 양의 정수(분)로 지정합니다. 시간을 설정하고 DB를 지정하지 않거나 잘못된 시간을 입력하면 시작하지 않습니다. 기존 `runtime` 저장소의 별도 영역을 이용하며 DB 변경 작업은 필요하지 않습니다.
+
+시간 설정은 새 항목에 적용됩니다. 설정을 비우면 기존 DB 항목은 활동 화면에서 보이지 않으며 최초 설정한 만료 시각까지 남을 수 있습니다. DB 보관을 중단하기 전 사용자 삭제 요청과 남은 항목을 확인하세요. [활동 API](interfaces.md#내-활동)와 [정보별 보관 범위](privacy.md#내-활동)를 참고하세요.
+
+공용 서버의 환경 파일을 바꾼 뒤에는 배포 잠금을 잡고 기존 이미지와 재시작 정책, 브라우저 설정을 유지해 API만 다시 생성합니다. 이때 로그인 세션과 이전 메모리 활동은 사라집니다. 인증한 활동 목록의 `retention_minutes`가 43200인지 확인하세요. DB 컨테이너와 볼륨은 교체하지 않습니다.
+
+### 공용 서버의 진단 로그 전송
+
+[저장소를 분리한 이유와 전송 범위](run-logging.md#저장소를-분리한-이유) · [개인정보와 삭제](privacy.md#실행-로그)
+
+1. 서울의 기존 개발 스택에서 [템플릿](../deploy/dev.yml)의 `RuntimeLogGroup`, `RuntimeLogStream`, `RuntimeLogWriter`를 확인합니다. 이 세 리소스만 추가하면 그룹 보관 기간은 30일이고 호스트 역할에는 `api` 스트림의 `logs:PutLogEvents`만 추가됩니다. 기존 파라미터를 유지하고 변경 세트에 호스트 교체나 관련 없는 권한 변경이 있으면 분리하세요. 스택 삭제 시에도 그룹과 스트림을 유지하므로 같은 이름으로 재생성하기 전에 기존 리소스를 확인합니다.
+2. 호스트에서 Docker Compose 프로젝트가 `hearts`, 서비스가 `api`인지 확인합니다. 키 가명 설정은 끕니다. [전송기](../deploy/runtime_logs.py)와 [systemd 서비스](../deploy/hearts-diagnostics.service)를 검토해 서버에 복사합니다. 앱 자동 배포는 이 두 파일을 호스트에 설치하지 않습니다. 아래 명령은 두 파일이 있는 디렉터리에서 실행합니다. Python 3.12와 AWS CLI v2가 필요합니다. 서비스의 PATH는 Ubuntu의 AWS CLI 설치 경로에 맞춥니다.
+
+```bash
+sudo install -o root -g root -m 0644 runtime_logs.py /usr/local/lib/hearts-diagnostics.py
+sudo systemd-analyze verify ./hearts-diagnostics.service
+sudo install -o root -g root -m 0644 hearts-diagnostics.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable hearts-diagnostics.service
+sudo systemctl restart hearts-diagnostics.service
+sudo systemctl is-active hearts-diagnostics.service
+```
+
+3. 모의 실행으로 활동 요약과 CloudWatch의 실행 시작·종료 이벤트를 대조합니다. 진단에는 대화, 활동 ID, 키, 소유자 정보가 없어야 합니다. 시험 활동만 삭제한 뒤 기존 목록이 유지되는지 확인합니다. 호스트는 인스턴스 역할로 쓰고 CloudWatch 확인에는 별도의 조회 권한을 사용합니다.
+
+서비스는 임시 사용자의 Docker 소켓 접근 권한으로 동작합니다. [Docker 그룹에는 호스트 관리 권한이 있으므로](https://docs.docker.com/engine/install/linux-postinstall/) 설치 파일을 관리자만 변경할 수 있게 유지합니다. 최초 실행 시점부터 수집하며 전송 위치만 `/var/lib/hearts-diagnostics/since`에 저장합니다. API 교체 시 서비스가 새 컨테이너를 찾아 다시 연결합니다.
+
+전송에 실패하면 이전 위치부터 다시 시도합니다. 부분 성공 시 중복될 수 있으므로 `segment_id`와 `sequence`로 구분합니다. 호스트 장애, Docker 파일 교체, 컨테이너 제거 또는 [CloudWatch 입력 기한](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_PutLogEvents.html)을 넘긴 경우 미전송분이 누락될 수 있습니다. 수집을 중지할 때는 `sudo systemctl disable --now hearts-diagnostics.service`를 사용합니다. 기존 그룹의 보관 기간은 유지됩니다.
 
 ### Runtime 승인·복구 시험
 
@@ -100,8 +137,11 @@ uv run --locked python -m tools.memory_lab db test -- -m runtime_db tests/runtim
 ```
 
 - [승인 시험의 `reopen` 픽스처](../tests/runtime/test_approval.py)는 PostgreSQL을 쓰는 경우에만 `runtime_db` 표시를 붙입니다. 이 픽스처를 사용하는 새 시험도 자동으로 포함됩니다.
+- [신규 접수 시험](../tests/runtime/test_run_acceptance.py)은 최초 저장 지연·실패, 쓰기 응답 유실, 연결 종료와 동시 재요청을 확인합니다. [강제 종료 시험](../tests/runtime/test_decision_crash.py)은 202 직후에도 서버를 종료해 재기동 후 같은 실행을 조회하고 재전송·승인을 거쳐 가상 도구가 한 번만 호출되는지 확인합니다.
+- [추가 답변 시험](../tests/runtime/test_answer_recovery.py)은 저장 실패 시 원래 질문과 기한 유지, 응답 유실 후 저장값 대조, 동시 답변과 취소·만료·종료를 검증합니다. 쓰기와 조회가 모두 불확실하면 실행 자리를 반환하고 저장값만 다시 읽습니다. [강제 종료 시험](../tests/runtime/test_decision_crash.py)은 503과 200 직후 각각 재기동해 가상 일정이 한 번만 조회되는지 확인합니다.
 - [동시 실행 시험](../tests/runtime/test_decision_concurrency.py)은 같은 프로세스에서 저장소를 다시 열고 복원·만료 처리 중에 승인과 거절을 두 번씩 보내면서 새 실행도 요청합니다. 각 결정은 한 번만 접수하고 중복과 만료에는 409를 반환합니다. 8자리가 찼을 때 429를 받은 결정은 자리가 나면 같은 승인 ID로 다시 보낼 수 있습니다. 각 실행이 한 번씩만 처리되고 승인한 도구만 호출되는지 확인합니다.
-- [강제 종료 시험](../tests/runtime/test_decision_crash.py)은 결정 저장 직전과 직후, 가상 도구가 요청을 보낸 직후에 로컬 서버를 `SIGKILL`로 종료하고 같은 PostgreSQL로 새 서버를 시작합니다. 저장 전에는 성공 응답 없이 원래 승인안이 복원되고, 저장 후에는 접수한 결정과 수정값으로 재개해야 합니다. 도구가 요청을 보냈지만 결과를 확인할 방법이 없으면 재전송하지 않고 `unknown`으로 표시합니다.
+- [강제 종료 시험](../tests/runtime/test_decision_crash.py)은 결정 저장 전후, 가상 도구 전송 직후, 취소 저장 전후, 정리 실패 후와 그래프·실행 기록을 각각 삭제한 직후에 로컬 서버를 `SIGKILL`로 종료합니다. 같은 PostgreSQL로 재기동해 종료한 작업의 호출이 없고, 불확실한 승인 건은 새 결정까지 대기하는지 확인합니다.
+- [취소 경합 시험](../tests/runtime/test_cancel_recovery.py)은 중복 취소와 정상 완료, 늦은 저장, 서버 종료, 쓰기 응답 유실이 겹쳐도 HTTP·SSE·내 활동에 한 결과만 남는지 확인합니다. 취소 뒤에 조회가 끝나도 승인·질문 대기를 다시 열지 않고 [모델과 도구의 다음 호출](../tests/runtime/test_graph.py)을 시작하지 않는지도 검사합니다. 단계별 도구가 취소 후 세션 저장 없이 닫히고, 음성 답변의 남은 텍스트가 합성기로 넘어가지 않는지도 확인합니다.
 - 대상 시험이 한 건도 없거나 선택된 시험을 건너뛰면 명령이 실패합니다. 일반 `pytest`에서는 테스트 DB 주소가 없으면 PostgreSQL 사례를 건너뜁니다.
 
 ### 기억 시험용 Playground
@@ -160,7 +200,7 @@ uv run --locked python -m tools.memory_lab db down --state "$STATE"
 
 ### 새 메일을 정해진 간격으로 확인하고 판단하기
 
-위의 1~2번으로 로그인한 뒤 [scheduler.py](../app/proactivity/scheduler.py)를 실행하면 1분마다 새 메일을 가져와 저장하고, 사용자가 알아야 하는 일인지 판단해 결과를 출력합니다. 서버에서는 아직 실행하지 않습니다.
+위의 1~2번으로 로그인한 뒤 [scheduler.py](../app/proactivity/scheduler.py)를 실행하면 1분마다 새 메일을 가져와 저장하고, 사용자가 알아야 하는 일인지 판단합니다. 콘솔에는 이 계정에서 판단한 소식과 확인한 문제의 건수만 요약합니다. 서버에서는 아직 실행하지 않습니다.
 
 ```bash
 AWS_PROFILE=<프로필> BEDROCK_PROJECT_ID=<프로젝트 ID> uv run --locked python -m app.proactivity.scheduler
@@ -328,12 +368,26 @@ proxy_set_header X-Hearts-Proxy-Key "<동일한 키>";
    서버의 `.env`만 바꿨을 때도 Actions에서 최신 `dev`를 다시 배포해 변경한 환경 변수를 적용합니다.
    `GET /health`는 기존 Docker 상태 검사를 위해 앱 내부에서 인증을 생략합니다. 프록시를 통과하지 않은 Playground 요청은 403입니다.
 
+### 서버 로그 설정
+
+접속 정보와 컨테이너별 상한은 [개인정보 처리 현황](privacy.md#접속-기록과-로그-순환)을 참고하세요.
+[Nginx 예시](../deploy/playground.nginx.conf.example)의 두 `map`과 `log_format`은 `http` 안에,
+`access_log`와 `error_log`는 Hearts의 HTTPS `server` 안에 함께 적용합니다.
+기존 인증서와 프록시 설정을 유지하고 `nginx -t` 통과 후 재로드합니다.
+정상·미인증·미등록 경로에서 응답 코드가 유지되고 접속 기록에 원본 URL이 없는지 확인하세요.
+
+Docker 로그 옵션은 컨테이너를 다시 만들 때 적용됩니다. [배포 스크립트](../deploy/rollout.sh)는
+기존 DB를 재생성하지 않습니다. 운영 DB 변경은 별도 점검 시간에 이미지와 볼륨을 대조하고
+진행 중인 작업을 확인한 후 진행하세요. API 교체 시 메모리 활동 내역과 로그인 세션이 초기화됩니다.
+적용 후 각 서비스의 `docker inspect --format '{{json .HostConfig.LogConfig}}'` 결과만 확인하세요.
+
 ### 실행 경로 설정
 
 [Nginx 예시](../deploy/playground.nginx.conf.example)는 `/runs`, `/api/runs`, `/admin/runs`와 그 하위 경로를
 각각 웹 세션, 개발자 키, 관리자 Basic 인증 규칙으로 전달합니다. 각 경로 조각에는 영문, 숫자, `_`, `-`를 씁니다.
 실행 ID, 소유자, HTTP 메서드와 동작은 [FastAPI 라우터](../app/runtime/router.py)에서 확인합니다.
 새 공개 동작은 이 라우터에 추가하면 됩니다. 세 경로가 공유하므로 내부용 또는 관리자 전용 기능을 여기에 등록하지 마세요.
+[팀 사용량 조회](developer-api.md#팀-사용량-조회-권한-설정)는 웹 세션 전용으로 따로 등록하며, 기존 웹 프록시 규칙을 사용합니다.
 
 이미 동작을 열거한 서버에서는 **한 번만** 다음과 같이 전환합니다. 앱 배포는 EC2의 Nginx 설정을 갱신하지 않습니다.
 
@@ -419,7 +473,147 @@ Nginx는 CI/CD 배포 대상에서 제외되어 있습니다. 기존 설정으�
   끌 때는 `PLAYGROUND_MODE=off`로 변경하고 API 컨테이너를 재생성합니다.
 - Playground는 서버 기본 모델로 열립니다. 서버 키가 없을 때는 Mock으로 화면과 가상 일정을 확인합니다.
 - 프로세스가 사용자별 Scope와 실행 이력을 메모리에 보관합니다. 워커 1개로 실행하세요. 재시작하면 이력과 웹 세션이 사라집니다.
-  팀원이 같은 계정을 공유하면 실행 권한도 공유됩니다. 단일 API 프로세스에서 Playground와 API를 합쳐 Agent를 최대 8건까지 동시에 실행하며 비용 상한은 없습니다.
+  팀원이 같은 계정을 공유하면 실행 권한도 공유됩니다. 단일 API 프로세스에서 Playground와 API를 합쳐 Agent를 최대 8건까지 동시에 실행합니다. 비용 상한은 별도 설정입니다.
+
+### LLM Gateway
+
+Runtime, Memory, Browser Use, Proactivity는 [공통 Gateway](../app/core/gateway.py)를 사용합니다. 모델은 다음 행동을 제안하고 도구 실행과 승인·복구는 Runtime이 담당합니다. 메일 분류나 기억 추출을 위해 새 Agent를 띄우지 않습니다.
+
+| 고정 모델 모드의 호출 역할 | 역할 설정을 생략하면 |
+| --- | --- |
+| `agent` (도구 선택과 채팅 답변) | `HEARTS_MAIN_MODEL`로 지정합니다. 기본은 OpenAI Terra입니다. |
+| `answer` (음성 최종 답변), `memory_select`, `memory_extract` | 실행의 메인 모델 |
+| `browser_plan` | `BEDROCK_BROWSER_MODEL_ID`의 Nova 2 Lite |
+| `mail_classify`, `mail_group`, `mail_compare` | `BEDROCK_MODEL_ID`의 Ergo |
+
+역할별 설정은 서버의 `HEARTS_LLM_MODELS`에 JSON 객체로 지정합니다. 값은 `openai`(Terra), `luna`, `ergo`, `nova` 중 하나입니다. 해당 제공자의 인증 정보도 필요합니다. 예를 들어 기억 선택과 추출만 Luna로 시험하려면 다음처럼 설정합니다.
+
+```dotenv
+HEARTS_LLM_MODELS='{"memory_select":"luna","memory_extract":"luna"}'
+```
+
+- 설정을 생략하면 기존 경로를 유지합니다. `mode`로 선택한 메인 제공자와 무관하게 역할별 설정이 적용될 수 있으니 [외부 전송 범위](privacy.md#외부로-보내는-정보)를 확인하세요. Mock은 유료 모델을 호출하지 않습니다.
+- 고정 모드에서는 채팅 판단 전체가 `agent`입니다. 개별 역할에 모델을 지정해도 해당 역할이 요청될 때만 호출합니다.
+- 새 실행은 역할별 선택과 모델 ID를 저장합니다. 승인·추가 질문 이후에도 같은 선택을 복원합니다. 이전 형식은 저장된 모드와 Bedrock 프리셋을 우선하고, 기존 OpenAI 실행은 Terra를 사용합니다. API 키는 저장하지 않습니다.
+
+#### 자동 선택
+
+서버 `.env`에 `HEARTS_MAIN_MODEL=auto`를 지정하고 API를 다시 시작하세요. OpenAI에서 두 모델 모두 호출할 수 있어야 합니다. API의 `mode`는 기존 `openai`를 사용합니다. `bedrock`과 `mock`에는 이 정책을 적용하지 않습니다. 이전 설정으로 되돌리려면 `HEARTS_MAIN_MODEL`을 원래 값으로 돌리고 재시작하세요. 대기 중인 실행은 처음 저장한 정책을 유지합니다.
+
+[판단 기준](../app/runtime/routing.py)은 사용자 요청의 표현과 현재 실행 상태를 사용합니다. 별도의 분류 요청은 보내지 않습니다. 표현에 따른 분류에는 오차가 있을 수 있으며 모델이 실제로 제안한 도구와 인자는 기존 Runtime이 검증합니다.
+
+| 판단 시점 | 역할 | 기본 모델 |
+| --- | --- | --- |
+| 일반 대화 | `chat` | Luna |
+| 일정·검색 등 조회 요청, 추가 질문에 답변을 받은 후의 도구 선택 | `tool_select` | Luna |
+| 일반 조회 한 건 이후 답변 또는 다음 도구 결정 | `answer` | Luna |
+| 심층 분석·비교·장단점 등 명시적인 추론 요청 | `reason` | Terra |
+| 전화·통화 관련 초안 | `phone_draft` | Terra |
+| 도구를 두 번 이상 실행했거나 승인 결정을 처리한 뒤의 판단 | `synthesize` | Terra |
+
+- 상위 판단에서 Terra를 한 번 사용하면 그 실행의 남은 판단과 음성 최종 답변은 Terra가 맡습니다. Luna에서 Terra로의 전환은 최대 한 번입니다. 승인·추가 질문 후 재개할 때도 전환 지점을 유지합니다. 요청 제한이나 오류는 기존 재시도 정책을 따릅니다.
+- `HEARTS_LLM_MODELS`에서 `chat`, `tool_select`, `answer`, `phone_draft`는 `luna` 또는 `openai`로 지정할 수 있습니다. `reason`과 `synthesize`는 `openai`로 고정합니다. 역할 설정이 없으면 기억 선택·추출은 Terra, 브라우저 판단은 Nova 2 Lite, 메일 판단은 기존 Bedrock 모델을 유지합니다.
+- Memory가 꺼진 새 텍스트 실행에서 별도 제약이 없을 때만 두 가지 생략 규칙을 적용합니다. `17 × 0 = ?`처럼 0 이상 12자리 이하 정수 두 개를 더하거나 빼거나 곱하는 식은 모델을 호출하지 않습니다. `화요일 팀 회의는 몇 시야?`처럼 [지원하는 한 요일의 가상 일정](../app/runtime/demo.py)만 묻는 경우 공공데이터 후보 검색을 생략합니다. 첫 판단에서 일정 도구 하나만 실행하고 요청한 요일·인자·확정 결과가 일치하면 최종 문구를 코드로 만듭니다. 여러 요청, 불완전한 결과, 승인이나 추가 질문을 거친 경우에는 모델이 후속 작업을 판단합니다.
+- `summary.model_calls`는 상위 판단 횟수입니다. 전송이 있으면 `summary.bedrock.roles`와 `summary.bedrock.models`에서 역할과 실제 모델별 집계를 확인하세요. 로컬 검증은 `uv run --locked pytest -q -m "not runtime_db" tests/runtime/test_routing.py`로 실행합니다. 모의 전송으로 호출 횟수와 경로를 확인하며 실제 모델의 품질·지연·요금은 따로 측정해야 합니다.
+
+#### 모듈 연동 예시
+
+```python
+from pydantic import BaseModel
+
+from app.core import gateway
+from app.core.config import ModelRole
+from app.core.usage import UsageTracker
+
+
+class Classification(BaseModel):
+    needs_reply: bool
+
+
+async def classify(text: str, context: UsageTracker) -> Classification:
+    return await gateway.structured(
+        role=ModelRole.MAIL_CLASSIFY,
+        messages=[("system", "회신이 필요한지 판단하세요."), ("user", text)],
+        schema=Classification,
+        context=context,
+        max_tokens=512,
+    )
+```
+
+한 배치를 따로 실행할 때는 `UsageTracker(background=True)`를 한 번 만들어 공유하고 끝난 뒤 `context.summary()`로 집계합니다. Runtime 내부에서는 `context`를 생략하면 현재 실행을 이어받습니다. `gateway.invoke(..., tools=...)`는 도구 요청까지 반환하며 도구를 실행하지 않습니다. `gateway.stream(..., on_chunk=...)`은 첫 조각 이후 재시도하지 않습니다. 화면 판단과 메일 검증은 `gateway.step`에서 각자의 제한된 재시도 규칙을 한 번만 적용합니다.
+
+#### 키별 사용량 저장
+
+[개인 키 사용량](developer-api.md#api-키별-모델-사용량)은 비용 상한과 진단 로그 설정을 켜지 않아도 새로 시작하는 키 인증 실행부터 기록합니다. 이전 로그에서 소급 집계하지 않습니다.
+Compose는 기존 `llm-budget` 볼륨에 `budget.sqlite.usage`를 자동 생성합니다. 같은 볼륨을 유지하면 컨테이너를 교체해도 이어집니다. PostgreSQL 마이그레이션은 필요 없고 기존 DB 백업에는 포함되지 않습니다.
+직접 실행할 때는 `HEARTS_LLM_BUDGET_PATH`의 절대 경로 뒤에 `.usage`를 붙이며 절대 경로가 없으면 서버 메모리에만 보관합니다.
+
+쓰기 실패 시 모델을 다시 호출하지 않고 `settlement` 단계에 `ledger_unavailable`을 기록합니다. 기록하지 못한 전송이나 강제 종료 시 정산이 끝나지 않은 전송은 누락될 수 있습니다. 조회 시 저장소를 읽을 수 없으면 503을 반환합니다.
+
+#### 비용 상한
+
+서버의 `.env`에 USD 금액을 소수점 9자리까지 입력합니다. 한도를 모두 비우면 사용량만 집계합니다. 명시적인 0은 해당 범위의 호출을 차단합니다. 아래는 서버 하루 5달러, 개인 키당 1달러, 특정 키만 2달러로 설정하는 예시입니다.
+
+```dotenv
+HEARTS_LLM_DAILY_USD=5
+HEARTS_LLM_KEY_DAILY_USD=1
+HEARTS_LLM_KEY_DAILY_OVERRIDES='{"00000000-0000-4000-8000-000000000001":"2"}'
+```
+
+예외가 필요하면 [관리자 키 목록](developer-api.md#api-키별-모델-사용량)의 전체 발급 ID(`id`)를 사용하세요. API 키 원문과 소유자 이름은 사용하지 않습니다. 형식 오류, 중복 ID, 음수는 시작 시 거부합니다. Compose에서는 설정 변경 후 기존 볼륨을 유지해 API 컨테이너를 다시 생성합니다.
+
+| 환경 변수 | 범위 |
+| --- | --- |
+| `HEARTS_LLM_RUN_USD` | 실행 ID별 누적 한도. Memory·브라우저·재시도·승인 후 재개를 합칩니다. |
+| `HEARTS_LLM_DAILY_USD` | 같은 원장을 사용하는 모든 실행의 한국 시간 하루 한도 |
+| `HEARTS_LLM_KEY_DAILY_USD` | 인증한 개인 키마다 독립적으로 적용할 하루 기본 한도. 같은 키로 시작한 웹과 API 호출을 합산합니다. |
+| `HEARTS_LLM_KEY_DAILY_OVERRIDES` | 발급 UUID별 하루 한도를 지정하는 JSON 객체. 해당 키는 기본값 대신 이 금액을 사용합니다. 기본값 없이 일부 키만 지정할 수도 있습니다. |
+| `HEARTS_LLM_BACKGROUND_USD` | 일 한도 안에서 메일 및 백그라운드에 배정할 금액. 일 한도보다 작게 지정합니다. 일 한도만 켜면 배정 전까지 메일을 보류합니다. |
+| `HEARTS_LLM_BUDGET_PATH` | 직접 실행 시 한도를 설정했다면 쓰기 가능한 전용 디렉터리에 SQLite 파일의 절대 경로를 지정합니다. Compose는 `llm-budget` 볼륨의 `/var/lib/hearts-llm/budget.sqlite`를 사용합니다. |
+
+- 일 한도는 한국 시간 자정에 새로 시작합니다. 예산 기능을 켜기 전의 사용량 기록을 소급해 더하지 않습니다. 승인이나 추가 질문 후 재개 시에도 처음 실행을 시작한 키를 사용합니다. 관리자와 독립 배치처럼 개인 키 없는 요청에는 키별 한도가 적용되지 않습니다.
+- 정산액이 80%에 도달하면 경고합니다. 100%에 도달하면 해당 키 또는 서버 전체의 새 모델 전송을 차단합니다. 한 번에 두 기준을 넘으면 소진 안내를 보냅니다. 잔액보다 예상 예약액이 크면 한도에 도달하기 전에도 그 호출을 보류합니다. [응답 규격](interfaces.md#일일-예산-안내)과 [진단 로그](run-logging.md#로컬-확인)를 참고하세요.
+- 동일 호스트에서 API와 배치가 **같은 파일과 같은 한도 설정**을 사용해야 합산됩니다. 다른 컴퓨터에서 실행한 배치는 별도입니다. 컨테이너 재생성 시 볼륨을 유지하세요. 볼륨 삭제나 경로 변경 시 잔액을 이어받을 수 없습니다.
+- [관리자 화면](developer-api.md#basic-관리자)은 기존 백그라운드 일별 합계를 유지합니다. 구버전에서 사용액과 분리해 기록하지 않은 미정산 예약은 사용액에 포함될 수 있습니다. 새 버전을 적용한 뒤 예약한 금액부터 따로 표시합니다.
+- 전송 직전에 대화 이력과 도구 정의의 UTF-8 바이트 수, 형식 여유분, 최대 출력 토큰으로 비용을 보수적으로 추정합니다. 캐시 읽기 할인은 예약 단계에서 제외하고 일반 입력보다 비싼 쓰기 단가와 해당 모델의 장문 할증은 반영합니다. SQLite 쓰기 트랜잭션에서 모든 한도를 확인하고 한 번에 예약합니다. 한도는 전송을 시작한 한국 날짜에 적용하고 응답의 [캐시 읽기·쓰기와 입출력 사용량](interfaces.md#캐시-적용-비용-계산)으로 정산합니다. 재시도 가능한 429로 출력 전에 거절되면 예약액을 돌려줍니다.
+- 단가나 출력 상한을 모르거나 원장을 열지 못하면 한도가 적용되는 요청을 보내지 않습니다. 전송 후 사용량이 없거나 캐시 요금이 불확실하면 예약액을 유지합니다. 실제 사용량이 추정치를 넘으면 전액 반영하고 다음 전송부터 잔액을 검사합니다. **청구액을 보장하는 한도는 아닙니다.** 음성 합성, 실시간 전화, 임베딩과 외부 도구 요금은 제외합니다.
+- 상위 모델의 비용 확보 실패는 `BUDGET_EXCEEDED`로 종료합니다. 브라우저는 `model_budget`으로 탐색을 중단합니다. 메일은 처리 완료로 표시하지 않고 다음 점검 때 다시 확인합니다. [실행별 사용량](interfaces.md#실행별-모델-사용량)과 전송 보류 로그를 확인하세요.
+
+#### Quota Manager와 계정별 한도
+
+[QuotaManager](../app/core/quota.py)는 실행·서버·백그라운드 한도와 개인 한도를 함께 확인합니다. [Gateway 전송 경로](../app/core/usage.py)가 전송 전에 `reserve`, 응답 후에 `settle`을 호출합니다. 모듈에서는 같은 `UsageTracker`를 전달하세요. 각 모듈이 별도로 예약하면 한 호출이 두 번 차감됩니다.
+
+| 서버가 정한 개인 한도 대상 | 한도 출처 | 잔액을 함께 쓰는 범위 |
+| --- | --- | --- |
+| `QuotaSubject.key(usage_key_id)` | 위 환경 변수의 개별 설정 또는 기본값 | 같은 키로 인증한 웹과 API |
+| `QuotaSubject.user(user_id)` | `PlanProvider.daily_limit_nano(user_id)` | 같은 계정에서 시작한 모든 실행 |
+| `None` | 개인 한도 없음 | 실행·서버·백그라운드 한도는 계속 검사 |
+
+현재 Runtime은 실행을 시작한 키의 집계 가명을 복원합니다. 계정별 정책은 향후 회원 인증을 위한 연결 지점입니다. 지금은 회원 DB나 요금제 DB에 접속하지 않습니다. 웹과 API에서 각각 만든 `Scope.user_id`는 같은 사람도 다를 수 있습니다. 계정 연동 시 인증 서버에서 확인한 고정 UUID를 사용하고, 승인·추가 질문 후 재개할 때도 최초 실행의 계정으로 복원하세요. 클라이언트가 보낸 식별자나 소유자 표시 이름으로 한도를 정하지 않습니다.
+
+아래 예시는 계정 인증이 연결된 호출부에서 사용합니다. `plans`는 DB에서 해당 사용자의 현재 요금제를 조회하는 구현체입니다.
+
+```python
+from uuid import UUID
+
+from app.core.quota import PlanProvider, QuotaManager, QuotaSubject
+from app.core.usage import UsageTracker
+
+
+def account_context(user_id: UUID, plans: PlanProvider) -> UsageTracker:
+    return UsageTracker(
+        quotas=QuotaManager(plans=plans),
+        quota_subject=QuotaSubject.user(user_id),
+    )
+```
+
+- `daily_limit_nano`는 동기 함수이며 1달러를 정수 `1_000_000_000`으로 반환합니다. 전송 시 별도 스레드에서 조회하며 원장 쓰기 잠금은 조회 후에 잡습니다. 조회 실패·미등록·잘못된 금액은 전송을 보류합니다. 한도가 0인 요금제도 추가 전송을 차단합니다.
+- 계정 한도만 사용하는 경우에도 `HEARTS_LLM_BUDGET_PATH`가 필요합니다. 요금제를 바꾸면 다음 예약부터 새 한도를 적용하고 그날 정산액과 진행 중인 예약은 유지합니다. 사용자마다 잔액이 독립적입니다.
+- 인증한 대상의 오늘 예산은 `manager.daily_budgets([subject])`로 조회합니다. 동기 함수이므로 비동기 호출부에서는 `asyncio.to_thread`를 사용합니다. 기존 30일 키별 사용량 통계는 개인 한도와 별도로 유지합니다. [모의 연동 테스트](../tests/runtime/test_quota.py)에서 한 계정에 속한 두 키의 예산과 통계를 비교할 수 있습니다.
+
+### 공통 실행 로그
+
+[모듈별 적용 범위와 사용 예시](run-logging.md)에서 기존 도구·모델 호출 확인, 새 단계 연결과 키별 사용량 집계 방법을 확인하세요.
 
 ### 모델 호출 제한
 
@@ -429,9 +623,9 @@ Nginx는 CI/CD 배포 대상에서 제외되어 있습니다. 기존 설정으�
 - 일시적인 HTTP 429 또는 `ThrottlingException`을 받으면 해당 모델의 새 전송을 1초간 멈춥니다. 대기 시작 전에 보낸 요청이 5건 모두 거절돼도 한 단계만 올립니다. 대기 종료 후 새로 보낸 요청이 다시 거절될 때마다 2초, 4초, 8초, 최대 16초까지 늘립니다. 늦게 도착한 응답도 더 긴 `Retry-After`를 지정하면 종료 시각을 연장합니다. 대기 후 시작한 호출이 성공하거나 진행 중인 호출 없이 60초가 지나면 다음 제한은 다시 1초부터 시작합니다.
 - 공용 대기와 개별 재시도 대기 중 더 늦게 끝나는 시각에 재시도별 무작위 지연을 한 번 더합니다. 예를 들어 공용 8초, 개별 2초, 무작위 지연 0.3초이면 8.3초 뒤부터 빈자리를 쓸 수 있습니다. 대기 중 공용 종료 시각이 바뀌어도 같은 지연 값을 씁니다. 첫 전송에는 이 지연이 없습니다.
 - 각 모델 판단에서 첫 전송과 재시도를 합쳐 최대 30초까지 전송을 기다립니다. 무작위 지연도 이 한도에 포함하며 남은 시간 안에 전송이 불가능하면 바로 종료합니다. 이미 전송한 요청의 응답 시간은 제외합니다.
-- 대기·도구 실행·사용자 승인 중에는 모델 호출 자리를 쓰지 않습니다. 모델을 자동으로 바꾸지 않습니다. 대체 모델을 사용하려면 도구 및 스트리밍 지원, 프로젝트 권한, 비용을 먼저 확인해야 합니다.
+- 대기·도구 실행·사용자 승인 중에는 모델 호출 자리를 쓰지 않습니다. 요청 제한으로 재시도할 때는 같은 모델을 사용합니다. 대체 모델을 사용하려면 도구 및 스트리밍 지원, 프로젝트 권한, 비용을 먼저 확인해야 합니다.
 - 기준값은 [공통 설정](../app/core/config.py)에서 관리합니다. 제한 상태는 API 프로세스의 이벤트 루프에만 유지됩니다. 여러 워커나 다른 서버에서 발생한 요청, 계정의 분당 토큰 사용량은 합산하지 않습니다.
-- Playground 실행 요약에서 두 루프의 요청 합계와 재시도 횟수를 확인하세요. **모델별 예상 비용**을 펼치면 모델별 요청 수와 입출력 토큰을 볼 수 있습니다. [실행별 모델 사용량과 단가 기준](interfaces.md#실행별-모델-사용량)
+- Playground 실행 요약에서 기억 처리까지 포함한 요청 합계와 재시도 횟수를 확인하세요. **모델별 예상 비용**을 펼치면 모델별 요청 수와 입출력 토큰을 볼 수 있습니다. [실행별 모델 사용량과 단가 기준](interfaces.md#실행별-모델-사용량)
 
 ### 공용 브라우저 배포
 

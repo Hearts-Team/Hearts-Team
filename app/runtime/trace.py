@@ -13,8 +13,9 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
 from app.contracts import AgentEvent, AgentEventType, Task, ToolOutcome, ToolResult
 from app.contracts.interfaces import StepDriver
+from app.core.logging import RunLog
 from app.core.throttling import failure_code
-from app.core.usage import UsageTracker, model_step
+from app.core.usage import UsageTracker
 
 from .state import StepState
 
@@ -56,11 +57,19 @@ class RunTrace:
         *,
         run_id: UUID | None = None,
         saved: dict[str, Any] | None = None,
+        key_id: UUID | None = None,
     ):
         self.task = task
         self.run_id = run_id or uuid4()
+        self.log = RunLog(
+            self.run_id, task.task_id, key_id=key_id, sequence=(saved or {}).get("log_sequence", 0)
+        )
         # 재시작 전에 승인된 도구를 실행하던 중이었다면 다시 실행하지 않고 결과만 확인한다.
         self.recovering = False
+        # 복원한 결정을 처음 소비하는 경우에만 새 승인으로 확인한다.
+        self.restoring_decision = False
+        # 취소를 전달받아도 응답을 마저 저장해야 하는 외부 도구가 발송 직전에 검사한다.
+        self.stop_requested = asyncio.Event()
         # 서버 종료로 멈춘 실행은 끝난 것이 아니므로 종료 이벤트를 보내지 않는다.
         self.suspended = False
         self.session: StepSession | None = None
@@ -74,7 +83,7 @@ class RunTrace:
         self.output_tokens = 0
         self.measured_calls = 0
         # 이전 버전이 저장한 승인 대기 실행은 앞선 Bedrock 요청 수를 복구할 수 없다.
-        self.usage = UsageTracker() if saved is None else None
+        self.usage = UsageTracker(log=self.log) if saved is None else None
         self.throttle_wait = 0.0
         self.model_failure_code: str | None = None
         self.started_at = datetime.now(UTC)
@@ -85,24 +94,41 @@ class RunTrace:
             for name in COUNTERS:
                 setattr(self, name, saved[name])
             if saved.get("bedrock") is not None:
-                self.usage = UsageTracker(saved["bedrock"])
+                self.usage = UsageTracker(saved["bedrock"], log=self.log)
             now = self.started_at
             self.started_at = datetime.fromisoformat(saved["started_at"])
             self.started -= (now - self.started_at).total_seconds()
+
+    def raise_if_stopped(self) -> None:
+        """입출력이 취소 신호를 처리하고 정상 반환해도 다음 작업은 시작하지 않는다."""
+        if self.stop_requested.is_set():
+            raise asyncio.CancelledError
 
     def snapshot(self) -> dict[str, Any]:
         return {name: getattr(self, name) for name in COUNTERS} | {
             "started_at": self.started_at.isoformat(),
             "bedrock": self.usage.snapshot() if self.usage else None,
             "step_model_calls": self.step_model_calls,
+            "log_sequence": self.log.sequence,
         }
 
     def emit(self, event_type: AgentEventType, *, started: float | None = None, **fields) -> None:
+        elapsed = round((monotonic() - started) * 1000, 3) if started is not None else None
+        stage, status = event_type.value.split("_", 1)
+        index = fields.get("call_index")
+        self.log.event(
+            stage,
+            status,
+            call_id=self.log.call_id(stage, index) if index else None,
+            call_index=index,
+            duration_ms=elapsed,
+            tool_name=fields.get("tool_name"),
+            tool_outcome=fields.get("tool_outcome"),
+            error_code=fields.get("failure_code"),
+        )
         if self.on_event is None:
             return
-
         self.sequence += 1
-        elapsed = round((monotonic() - started) * 1000, 3) if started is not None else None
         try:
             event = AgentEvent(
                 task_id=self.task.task_id,
@@ -139,21 +165,18 @@ class RunTrace:
             output_tokens=self.output_tokens if complete else None,
             bedrock=self.usage.summary() if self.usage else None,
             bedrock_timing=self.usage.timing_summary() if self.usage else None,
+            budget_alerts=self.usage.budget_alerts if self.usage else (),
             failure=failure,
             failure_code=self.model_failure_code if failure else None,
         )
 
     async def invoke_model(self, call: Awaitable[BaseMessage]) -> BaseMessage:
-        if self.on_event is None:
-            with model_step():
-                return await call
-
         self.model_calls += 1
         index = self.model_calls
         started = monotonic()
         self.emit(AgentEventType.MODEL_STARTED, call_index=index)
         try:
-            with model_step():
+            with self.log.call("model", index):
                 reply = await call
         except asyncio.CancelledError:
             self.emit(AgentEventType.MODEL_CANCELLED, started=started, call_index=index)
@@ -204,7 +227,8 @@ class RunTrace:
         try:
             if session.driver is not None:
                 self.step_model_calls = session.driver.model_calls if self.suspended else 0
-                await session.driver.close()
+                with self.log.call("tool", session.index):
+                    await session.driver.close()
         except Exception as exc:
             # 정리 중 발생한 예외가 원래 취소 신호나 실패 원인을 가리지 않게 한다.
             logger.warning("단계 도구 세션 정리 실패 (%s)", type(exc).__name__)
@@ -220,9 +244,6 @@ class RunTrace:
 
     async def invoke_tool(self, name: str, call: Awaitable[Result]) -> Result:
         """정상 반환과 업무 성공을 따로 기록한다. 본문에서 결과를 추측하지 않는다."""
-        if self.on_event is None:
-            return await call
-
         self.tool_calls += 1
         fields = {"call_index": self.tool_calls, "tool_name": name}
         started = monotonic()
@@ -230,7 +251,8 @@ class RunTrace:
         event_type = AgentEventType.TOOL_FAILED
         outcome = ToolOutcome.UNKNOWN
         try:
-            result = await call
+            with self.log.call("tool", fields["call_index"]):
+                result = await call
             if isinstance(result, ToolMessage) and result.status == "error":
                 # ToolNode가 실행 예외를 오류 메시지로 변환한 경우다.
                 return result

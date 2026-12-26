@@ -1,0 +1,104 @@
+# 내 활동과 개발자 진단 로그
+
+Playground 상단의 **내 활동**에서 종료된 실행을 최신순으로 확인하고 한 건씩 삭제할 수 있습니다. 전화 발신처럼 외부 결과가 미확인인 경우에는 답변이 완료돼도 작업을 다시 시도하기 전에 실제 처리 여부를 확인하세요.
+
+| 목적 | 확인 경로 | 공용 개발 서버의 저장소와 보관 기간 | 내용 |
+| --- | --- | --- | --- |
+| 사용자가 한 일 확인 | 내 활동 · [목록과 삭제 API](interfaces.md#내-활동) | PostgreSQL · 저장 후 30일 | 종료 시각, 요청 출처, 실행 상태, 마지막 승인 상태, 고정 업무명과 도구별 결과 |
+| 담당자가 장애 분석 | CloudWatch Logs · `/hearts/dev/runtime` 그룹의 `api` 스트림 | CloudWatch Logs · 이벤트 시각부터 30일 | 실행·호출 관계, 단계, 소요 시간, 허용한 오류 코드, 모델 사용량 |
+
+활동 내역은 [완료된 실행의 미리보기](../app/runtime/activity.py)에서 정해진 값만 골라 만듭니다. 개발자 로그를 읽어 복원하지 않습니다. 업무명을 추가하려면 고정된 표시 이름인지 확인하고 `ActivityKind`에 등록합니다. 미등록 이름은 ‘도구’로 표시합니다. 사용자 입력이나 외부 서비스 응답에서 표시 이름을 만들지 마세요.
+
+새 대화는 화면을 비웁니다. 내 활동에서 항목을 삭제하면 그 항목만 없어집니다. [정보별 보관과 삭제 범위](privacy.md#내-활동)를 참고하세요.
+
+## 저장소를 분리한 이유
+
+**내 활동**은 사용자가 자신의 기록을 최신순으로 읽고 한 건씩 삭제하는 기능입니다. 기존 PostgreSQL에서 서버가 확인한 사용자·비서·계정별로 저장하면 조회와 삭제에 같은 소유권 검사를 적용할 수 있습니다. 목록을 다시 열어도 보관 기간은 늘어나지 않습니다.
+
+**진단 로그**는 서비스 DB의 장애 원인을 파악할 때도 필요합니다. 예를 들어 DB 연결 풀이 고갈되면 같은 DB에 오류를 쓰거나 조사하려는 요청도 지연될 수 있습니다. 테이블만 나누면 DB가 멈췄을 때 양쪽 모두 읽을 수 없습니다. CloudWatch Logs에 이미 전송된 이벤트는 팀의 EC2나 PostgreSQL이 중단돼도 AWS에서 조회할 수 있습니다. 서버와 전송 경로가 살아 있으면 DB에 연결하지 않고도 새 이벤트를 보냅니다.
+
+진단 이벤트의 대량 쓰기, 인덱스 유지, 기간별 검색과 만료 처리가 서비스 DB의 디스크와 연결을 두고 사용자 요청과 경쟁하는 일도 줄어듭니다. 별도 PostgreSQL 서버로 분리할 수도 있지만 그러면 팀이 서버와 정리 작업을 추가로 운영해야 합니다. CloudWatch는 로그 그룹 단위 보관과 검색을 제공하며 [수집·저장·검색량에 따라 비용](https://aws.amazon.com/cloudwatch/pricing/)이 발생할 수 있습니다.
+
+[전송기](../deploy/runtime_logs.py)는 API 컨테이너 출력에서 `hearts.run.v1` 형식과 필드별 허용값을 확인합니다. 원문 예외, HTTP 접속 기록, 키 가명, 미등록 필드를 포함한 행은 전송하지 않습니다. 이 범위에 일반 라이브러리 출력이나 개발자 PC의 스케줄러 로그는 포함되지 않습니다. 새 단계를 추가할 때 [허용 목록 검사](../tests/deploy/test_runtime_logs.py)와 [공용 서버의 전송기](development.md#공용-서버의-진단-로그-전송)도 함께 갱신하세요.
+
+## 개발자 진단 로그
+
+**[ToolSpec](tool-framework.md)으로 등록한 도구와 [Gateway](development.md#llm-gateway)로 전송하는 모델 호출은 자동으로 기록됩니다.** 별도 작업이나 도구 내부의 중단 지점을 확인하려면 [`log_phase`](../app/core/usage.py)로 그 구간만 감싸세요. 같은 작업의 시작과 종료를 다시 기록할 필요는 없습니다.
+
+## 기존 코드에 적용된 범위
+
+| 담당 | 이미 기록하는 경로 | 무엇을 확인할 수 있나요? |
+| --- | --- | --- |
+| Runtime | [실행](../app/runtime/trace.py) · [승인과 질문](../app/runtime/graph.py) | 실행·중단·복원, 모델 판단과 도구 호출, 승인·거절·만료, 추가 질문과 재개 |
+| Interaction | [브라우저](../app/runtime/steps.py) · [전화](../app/interaction/phone.py) · [음성](../app/interaction/voice.py) | 계획·행동·검증, 발신 요청, 음성 합성 구간. 발신 요청 완료만으로 통화 성공을 판단할 수 없습니다. |
+| Integration | [공공데이터 후보 선택](../app/integration/public_tools.py) · [연결별 수집](../app/proactivity/scheduler.py) | 후보 검색과 실제 도구 실행을 구분합니다. `kr_`로 시작하는 도구는 `public_data`로 묶습니다. |
+| Memory | [대화 기억](../app/memory/conversation.py) | 활성 기억 조회와 변경, Gateway의 기억 선택·추출 사용량. 대상이나 기억 본문은 남기지 않습니다. |
+| Proactivity | [스케줄러](../app/proactivity/scheduler.py) · [판단](../app/proactivity/watch.py) | 한 회차의 병렬 수집, 분류·그룹화·비교·시각 점검. 한 수집 경로가 실패해도 나머지 진행을 확인할 수 있습니다. |
+
+적용 후 시작한 실행부터 확인할 수 있습니다. 이전 로그를 변환하지 않습니다. 기존 모듈의 진단 로그는 유지합니다. [개인정보 처리 범위와 가명 설정](privacy.md#실행-로그)을 확인하세요.
+
+## 새 단계 연결
+
+일반 함수와 비동기 함수에서 같은 `with` 구문을 씁니다. 별도 인자로 실행 ID나 인증 정보를 전달할 필요가 없습니다.
+
+```python
+from app.core.usage import log_phase
+
+
+async def read_source(read):
+    with log_phase("collect"):
+        return await read()
+```
+
+독립 배치는 가장 바깥에서 한 번만 실행을 엽니다. 이미 실행 중인 경우 현재 사용량과 로그 문맥을 이어받습니다. 안쪽에서 새 `UsageTracker`를 만들면 같은 실행의 합계가 나뉠 수 있습니다.
+
+```python
+from app.core.usage import log_phase
+
+
+async def check_once(read, classify):
+    with log_phase("scheduler", background=True) as tracker:
+        with log_phase("collect"):
+            items = await read()
+        with log_phase("mail_classify"):
+            await classify(items)
+        return tracker.summary()
+```
+
+- `log_phase`는 시작과 종료 시각·소요 시간을 기록합니다. 예외나 취소가 블록 밖으로 나가면 실패·취소를 기록하고 호출자에게 그대로 전달합니다. 예외를 처리하는 코드는 블록 바깥에 두세요.
+- 병렬 작업은 같은 `run_id` 안에서 각각 다른 `call_id`를 받습니다. 안쪽 단계와 Gateway 전송에는 `parent_call_id`가 붙습니다. 작업이 끝나면 이전 문맥으로 돌아갑니다.
+- 새로운 단계·상태는 [허용 목록](../app/core/logging.py)에 등록하고 [가상 입력으로 검사](../tests/runtime/test_logging.py)하세요. 등록되지 않은 단계와 필드는 기록이 생략됩니다. 미등록 도구명·모델 ID·오류 코드는 `other`로 남습니다. 문자열 원문이나 예외 객체를 로그에 넘기지 마세요.
+
+## 로컬 확인
+
+Uvicorn과 기본 스케줄러에서는 `uvicorn.error.hearts.events` 로거가 JSON 한 줄씩 출력합니다. 별도 실행 파일은 Python 로깅 핸들러를 설정하고 이 로거의 INFO 수준을 켜세요. 일반 이벤트는 INFO, 실패와 예산 보류·경고는 WARNING입니다.
+
+[일일 예산](development.md#비용-상한)을 설정하면 `budget` 단계에서 정산액이 80%에 도달할 때 `warning`, 100% 이상이 되면 `exhausted`를 기록합니다. 한 번에 소진되면 `exhausted`만 기록합니다. `error_code`는 개인 키에 `key_daily`, 서버에 `daily`, 계정별 정책을 연결한 경우 해당 계정에 `user_daily`를 사용합니다. 추가 전송 차단은 `llm.deferred`입니다. 계정 한도를 확인할 수 없으면 전송을 보류하고 `policy_unavailable`을 기록합니다. 계정 ID와 요금제 조회 오류 원문은 기록하지 않습니다. 호스트 전송기의 허용 목록도 갱신해야 CloudWatch에서 새 경고를 받을 수 있습니다.
+
+다음 명령은 모의 전송과 메모리 저장소를 사용합니다. 모델 키나 공용 서버 접근 없이 실행할 수 있습니다.
+
+```bash
+uv run --locked pytest -q -m 'not runtime_db' tests/runtime/test_logging.py --log-cli-level=INFO
+```
+
+테스트에서 `run_logs` 픽스처를 쓰면 공통 이벤트만 딕셔너리 목록으로 확인할 수 있습니다. [병렬 수집 예시](../tests/proactivity/test_scheduler.py)와 [공공데이터 조회 예시](../tests/integration/test_public_tools.py)를 참고하세요.
+
+## 실행 흐름 읽기
+
+1. `schema=hearts.run.v1`에서 같은 `run_id`를 찾습니다. `task_id`는 업무, `at`은 UTC 시각, `sequence`는 실행 로그 전용 순번입니다. 공개 SSE 순번은 바뀌지 않습니다.
+2. `stage`와 `status`를 순서대로 읽습니다. 예를 들어 `approval.waiting → task.suspended → task.restored → approval.approved → task.resumed → tool.started`는 승인 대기 중 종료한 서버가 복원된 뒤 사용자가 승인한 경우입니다. `clarification`은 추가 질문입니다. 승인된 작업의 결과를 재확인할 때는 `approval.recovering`이 남습니다.
+3. 같은 `call_id`로 시작과 종료를 짝짓고 `parent_call_id`로 상위 호출을 찾습니다. 승인 ID는 해당 도구의 상위 ID입니다. 단계형 도구는 `plan`, `action`, `verify`와 단계 번호 `step`을 남깁니다. 재관찰은 `tool.reopened`입니다. 브라우저의 구체적인 중단 사유는 같은 상위 ID의 [browser_use 요약](development.md#브라우저-실행과-진단)에서 확인합니다.
+4. `duration_ms`와 `error_code`로 지연·실패 지점을 확인합니다. 도구 반환과 외부 반영 여부는 각각 `status`와 `tool_outcome`으로 구분합니다. 실행 중 프로세스가 강제로 종료되면 마지막 저장 이후 순번이 반복될 수 있습니다. 복원마다 새로 발급하는 `segment_id`와 시각을 함께 보세요. 종료 로그가 없으면 결과는 미확인입니다.
+
+## 키별 모델 사용량
+
+Playground와 API에서는 [키별 사용량 조회](developer-api.md#api-키별-모델-사용량)를 사용합니다. 아래 명령은 진단 로그를 분석할 때만 쓰며, 두 집계의 가명은 서로 다릅니다.
+
+```bash
+docker compose logs --no-color --no-log-prefix --since 1h api 2>&1 | uv run --locked python -m tools.log_usage
+```
+
+- [집계 도구](../tools/log_usage.py)는 입력 구간의 `llm` 이벤트 중 실제 전송(`attempt >= 1`)만 합산합니다. 동일한 실행·호출·시도 번호는 한 번만 셉니다. 상위 `model` 이벤트, 전송 전 보류(`attempt=0`), 정산 보류는 제외합니다. `requests_by_role`과 전체 `requests`에는 재시도가 포함됩니다.
+- `HEARTS_LOG_KEY_ID`의 기본값은 `0`입니다. 진단 로그 가명을 켜지 않았거나 키가 없는 요청은 `key_id: null`로 묶입니다. 같은 키의 API와 웹 실행은 같은 가명으로 집계됩니다. 실행 소유권 검사는 기존 인증 경로를 따릅니다.
+- 토큰이나 단가가 일부라도 불확실하면 해당 합계는 `null`입니다. `missing_usage`와 `missing_cost`는 미확인 전송 건수입니다. 비용은 Gateway가 계산한 `cost_nano_usd`를 합친 뒤 달러로 환산합니다. 수집되지 않은 로그는 합계에 포함할 수 없습니다. 청구액 대조에는 공급자 내역을 사용하세요.
+- [Gateway](development.md#llm-gateway) 전송만 비용에 포함합니다. 임베딩, 전화, 음성 합성, 외부 도구 비용은 포함하지 않습니다.

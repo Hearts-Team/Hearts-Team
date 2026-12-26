@@ -111,14 +111,41 @@ function duration(ms) {
   return ms < 1000 ? Math.round(ms) + " ms" : (ms / 1000).toFixed(2) + " s";
 }
 
-function showBedrockUsage(usage) {
-  const usd = value => value == null ? "확인 불가" :
+function usd(value) {
+  return value == null ? "미확인" :
     "$" + value.toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 9});
+}
+
+function usageCost(usage) {
+  if (usage.total_requests === 0) return usd(0);
+  return usd(usage.estimated_cost_usd);
+}
+
+function cacheChange(usage) {
+  const savings = usage?.cache_savings_usd;
+  if (savings == null || usage.estimated_cost_usd == null) return "";
+  return savings < 0 ? "캐시 추가 비용 " + usd(-savings) : "캐시 절감 " + usd(savings);
+}
+
+function cacheDetails(usage) {
+  const parts = [];
+  if (usage.cache_read_tokens != null && usage.cache_write_tokens != null) {
+    parts.push(`캐시 읽기 ${usage.cache_read_tokens.toLocaleString()} · 쓰기 ${usage.cache_write_tokens.toLocaleString()} 토큰`);
+  }
+  if (usage.standard_cost_usd != null) parts.push("캐시 미적용 시 " + usd(usage.standard_cost_usd));
+  const change = cacheChange(usage);
+  if (change) parts.push(change);
+  return parts.join(" · ");
+}
+
+function showBedrockUsage(usage) {
   $("#modelLabel").textContent = "모델 요청";
   $("#models").textContent = usage.total_requests.toLocaleString();
+  const memory = usage.memory_calls ? ` · 기억 ${usage.memory_calls}회` : "";
   $("#requestCounts").textContent =
-    `Agent ${usage.agent_calls}회 · 브라우저 ${usage.browser_calls}회 · 재시도 ${usage.retries}회`;
-  $("#estimatedCost").textContent = usd(usage.estimated_cost_usd);
+    `Agent ${usage.agent_calls}회${memory} · 브라우저 ${usage.browser_calls}회 · 재시도 ${usage.retries}회`;
+  $("#estimatedCost").textContent = usageCost(usage);
+  $("#cacheDetails").textContent = cacheDetails(usage);
   const list = $("#modelBreakdown");
   list.replaceChildren();
   for (const model of usage.models) {
@@ -129,11 +156,44 @@ function showBedrockUsage(usage) {
       ? "토큰 확인 불가"
       : `입력 ${model.input_tokens.toLocaleString()} · 출력 ${model.output_tokens.toLocaleString()} 토큰`;
     append(row, "p", `${model.requests}회 · ${tokens}`);
+    if (usage.models.length > 1) {
+      const details = cacheDetails(model);
+      if (details) append(row, "p", details);
+    }
   }
   $("#bedrockUsage").hidden = false;
 }
 
-function summarize(event) {
+// 다음 실행에서 추적 패널을 비워도 이 실행의 수치는 답변과 함께 남긴다.
+function showAnswerUsage(answer, models, tokens, elapsed, cost, usage) {
+  const row = append(answer, "div", "", "answer-usage");
+  row.setAttribute("role", "group");
+  row.setAttribute("aria-label", "답변 실행 정보");
+  for (const model of models) {
+    const badge = append(row, "span", "", "answer-model");
+    icon(badge, "cube");
+    badge.append(model);
+  }
+  const metrics = append(row, "div", "", "answer-metrics");
+  const total = append(metrics, "span", "");
+  icon(total, "icon-tokens");
+  total.append(tokens == null ? "토큰 미확인" : `${tokens} 토큰`);
+  const time = append(metrics, "span", "");
+  icon(time, "clock");
+  time.append(elapsed);
+  const change = cacheChange(usage);
+  const label = change && usage.standard_cost_usd != null ? "캐시 적용 예상 비용 " : "예상 비용 ";
+  append(row, "span", label + cost, "answer-cost");
+  if (change) {
+    const delta = append(row, "span", change, "answer-cache");
+    if (usage.cache_savings_usd > 0) delta.classList.add("saved");
+    if (usage.cache_savings_usd < 0) delta.classList.add("extra");
+  } else if (usage?.standard_cost_usd != null) {
+    append(row, "span", "캐시 미적용 시 " + usd(usage.standard_cost_usd), "answer-cache");
+  }
+}
+
+function summarize(run, event) {
   if (!event) return;
   const count = (n, max) => max == null ? String(n) : n + " / " + max;
   if (event.bedrock) showBedrockUsage(event.bedrock);
@@ -146,16 +206,36 @@ function summarize(event) {
       `순서·자리 대기 ${duration(timing.queue_wait_ms)} · SDK 응답 ${duration(timing.sdk_response_ms)}`;
   }
   $("#tools").textContent = count(event.tool_calls, config?.max_tool_calls);
-  $("#duration").textContent = duration(event.duration_ms);
+  const elapsed = duration(event.duration_ms);
+  $("#duration").textContent = elapsed;
   const {input_tokens: inCount, output_tokens: outCount} = event.bedrock ?? event;
+  const models = new Set(event.bedrock?.models.map(model => model.model_id));
+  const skipped = (event.bedrock?.total_requests ?? event.model_calls) === 0;
+  const mock = run.mode === "mock";
+  if (!models.size) models.add(mock ? "Mock" : skipped ? "모델 호출 없음" : "모델 미확인");
+  let tokens = null;
   $("#usage").hidden = false;
   if (inCount != null && outCount != null) {
-    $("#tokens").textContent = (inCount + outCount).toLocaleString();
+    tokens = (inCount + outCount).toLocaleString();
     $("#usage").textContent = "입력 " + inCount + " · 출력 " + outCount + " 토큰";
+  } else if (mock || skipped) {
+    tokens = "0";
+    $("#usage").textContent = mock ? "Mock은 토큰을 사용하지 않습니다." : "모델 호출 없음";
   } else {
-    $("#tokens").textContent = "—";
-    $("#usage").textContent = current.mode === "mock"
-      ? "Mock은 토큰을 사용하지 않습니다." : "토큰 사용량을 확인할 수 없습니다.";
+    $("#usage").textContent = "토큰 사용량을 확인할 수 없습니다.";
+  }
+  $("#tokens").textContent = tokens ?? "—";
+  const cost = event.bedrock ? usageCost(event.bedrock) : usd(mock || skipped ? 0 : null);
+  showAnswerUsage(run.answer, models, tokens, elapsed, cost, event.bedrock);
+  // 첫 전송 전에 차단되면 모델별 사용량이 없어도 예산 안내를 남긴다.
+  for (const alert of event.budget_alerts ?? []) {
+    const scope = { key: "이 API 키", user: "내 계정", server: "서버 전체" }[alert.scope];
+    const message = {
+      warning: "오늘 예산을 80% 이상 사용했습니다.",
+      exhausted: "오늘 예산 한도에 도달해 추가 모델 호출이 차단됩니다.",
+      insufficient: "오늘 남은 예산으로 이번 모델 호출에 필요한 금액을 예약할 수 없습니다.",
+    }[alert.status];
+    if (scope && message) append(run.answer, "div", scope + " · " + message, "budget-alert");
   }
 }
 
@@ -346,8 +426,35 @@ function showSources(run, result) {
   run.answer.after(sources);
 }
 
-// 추가 질문 또는 승인 대기 중 새로고침하면 이 실행을 다시 조회한다.
+// 일반 실행은 탭별로, 추가 질문·승인 대기는 기존처럼 같은 브라우저에서도 이어 본다.
 const savedRun = "hearts-run" + base;
+
+function storedId(key, shared = false) {
+  try {
+    return (shared ? localStorage : sessionStorage).getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+const previousRun = storedId(savedRun) || storedId(savedRun, true);
+
+function rememberRun(id, waiting = false) {
+  try {
+    sessionStorage.setItem(savedRun, id);
+    if (waiting) localStorage.setItem(savedRun, id);
+  } catch { /* 저장소를 사용할 수 없어도 이미 접수한 실행을 계속 구독한다. */ }
+}
+
+function forgetRun(id) {
+  if (!id) return;
+  try {
+    // 다른 탭이 응답을 기다리는 실행을 지우지 않는다.
+    if (storedId(savedRun) === id) sessionStorage.removeItem(savedRun);
+    if (storedId(savedRun, true) === id) localStorage.removeItem(savedRun);
+  } catch { /* 브라우저 저장소가 차단된 경우 */ }
+}
+
 // 수동 전화 화면과 preview 도입 전에 저장된 승인안에만 쓴다.
 const phoneInputs = [
   {key:"objective", label:"목적", max_length:1000, required:true},
@@ -461,7 +568,7 @@ function showQuestion(run, question) {
     try {
       received(await api(run.path));
     } catch (err) {
-      if (err.status === 404) return finish(run, {status:"failed", message:"실행 기록이 없습니다."});
+      if (err.status === 404) return finish(run, {run_id:run.id, status:"failed", message:"실행 기록이 없습니다."});
       setTimeout(check, 2500);
     }
   };
@@ -489,24 +596,56 @@ function showQuestion(run, question) {
   autoScroll();
 }
 
+function approvalPreview(approval) {
+  const {tool_name, arguments: values} = approval.action;
+  const preview = approval.preview ?? legacyPreview(tool_name, values);
+  if (!approval.recovery_reason) return preview;
+  // 재확인은 기존 작업과 인자를 그대로 사용한다. 원래 승인 화면에서 허용한 항목만 표시한다.
+  const retry = approval.recovery_reason === "unknown_outcome";
+  const phone = tool_name === "make_phone_call";
+  const fields = (preview.inputs ?? []).map(({label, key}) => ({label, value:values[key] || "없음"}));
+  return {
+    ...preview,
+    title:"다시 확인 · " + preview.title,
+    fields:[...preview.fields, ...fields],
+    inputs:[],
+    approve_label:retry ? "재시도 승인" : phone ? "전화 걸기" : "확인 후 실행",
+    reject_label:retry ? "재시도 안 함" : "실행 안 함",
+  };
+}
+
 function showApproval(run, approval) {
   if (run.approvals.has(approval.approval_id)) return run.settleApproval(approval);
+  // 이전 결정의 응답을 받기 전에 새 승인안이 도착할 수 있다.
+  run.pendingCard?.remove();
   run.approvals.add(approval.approval_id);
   const {tool_name, arguments: values, operation_id} = approval.action;
   const phone = tool_name === "make_phone_call";
-  const preview = approval.preview ?? legacyPreview(tool_name, values);
+  const preview = approvalPreview(approval);
   const card = previewCard("approval", preview);
+  run.pendingCard = card;
   run.answer.before(card);
   const state = card.querySelector(".preview-heading strong");
   state.setAttribute("role", "status");
   const editor = preview.inputs?.length ? approvalEditor(card, values, preview.inputs) : null;
   if (editor && preview.notice) card.append(card.querySelector(".preview-notice"));
+  if (approval.recovery_reason && approval.status === "pending") {
+    let warning = "서버 재시작 전 이 작업을 취소했는지 확인할 수 없습니다. 계속 실행할지 다시 선택해 주세요.";
+    if (approval.recovery_reason === "unknown_outcome") {
+      warning = phone
+        ? "이미 발신됐을 수 있습니다. 통화 내역을 먼저 확인해 주세요. 재시도를 승인해도 등록된 통화는 다시 걸지 않고 결과만 조회합니다."
+        : "이미 처리됐을 수 있습니다. 다시 실행하면 중복될 수 있으니 외부 서비스에서 처리 내역을 먼저 확인해 주세요.";
+    }
+    append(card, "strong", warning).setAttribute("role", "alert");
+  }
   const note = append(card, "small", "");
   const buttons = append(card, "div", "", "phone-actions");
   const approve = append(buttons, "button", preview.approve_label, "outline dial");
   const decline = append(buttons, "button", preview.reject_label, "outline");
   const settle = (text, approved) => {
+    run.pendingCard = null;
     buttons.remove();
+    card.querySelector('[role="alert"]')?.remove();
     state.textContent = preview.title + " · " + text;
     note.textContent = "";
     if (approved && phone) followCall(run, operation_id, card);
@@ -521,13 +660,19 @@ function showApproval(run, approval) {
     settle(labels[next.status] ?? "처리 상태 확인 필요", next.status === "approved");
   };
   // 응답 유실 시 다른 화면에서 이미 처리했을 수 있다. 결정을 다시 보내지 않고 상태를 확인한다.
+  const active = () => current === run && busy && run.pendingCard === card;
   const checkDecision = async () => {
-    if (!buttons.isConnected || current !== run || !busy) return;
+    if (!active()) return;
     try {
       const view = await api(run.path);
+      if (!active()) return;
+      if (!activeStatuses.includes(view.status)) return finish(run, view);
+      showPreviews(run, view);
       const next = view.approval;
-      if (next?.approval_id !== approval.approval_id) return;
-      if (current === run && busy) showPreviews(run, view);
+      if (next?.approval_id !== approval.approval_id) {
+        if (view.status === "waiting_approval" && next) showApproval(run, next);
+        return;
+      }
       if (next.status !== "pending") return run.settleApproval(next);
       note.textContent = "아직 처리되지 않았습니다. 내용을 다시 확인해 주세요.";
       editor?.disable(false);
@@ -537,6 +682,7 @@ function showApproval(run, approval) {
     }
   };
   const decide = async approved => {
+    if (!active()) return;
     const body = {approval_id:approval.approval_id, approve:approved};
     if (editor && approved) {
       body.edits = editor.read();
@@ -549,12 +695,14 @@ function showApproval(run, approval) {
         method:"POST", headers:{"Content-Type":"application/json"},
         body:JSON.stringify(body),
       });
+      if (!active()) return;
       run.settleApproval(next.approval);
-      if (current !== run || !busy) return;
       showPreviews(run, next);
       setStatus("running");
-      run.answer.textContent = phone && approved ? "전화를 준비하고 있어요…" : "다음 작업을 확인하고 있어요…";
+      run.answer.textContent = phone && approved && approval.recovery_reason !== "unknown_outcome"
+        ? "전화를 준비하고 있어요…" : "다음 작업을 확인하고 있어요…";
     } catch (err) {
+      if (!active()) return;
       if (!err.status || err.status === 409 || err.status >= 500) {
         note.textContent = "결정을 다시 보내지 않고 상태를 확인하고 있어요…";
         return checkDecision();
@@ -577,11 +725,13 @@ function showApproval(run, approval) {
 
 // 승인한 전화는 발신을 시작한 뒤에 통화 기록이 생긴다. 끊기 버튼을 위해 통화 카드도 표시한다.
 async function followCall(run, id, draftCard) {
-  for (let i = 0; i < 20 && !run.calls.has(id); i++) {
+  // 실행 결과와 탭에 남은 통화가 같으면 첫 조회가 끝나기 전에도 한 번만 복구한다.
+  if (run.calls.has(id)) return;
+  run.calls.add(id);
+  for (let i = 0; i < 20; i++) {
     try {
       const call = await api("/phone-calls/" + id);
-      if (current === run && !run.calls.has(id)) {
-        run.calls.add(id);
+      if (current === run) {
         draftCard.remove();
         showPhone(call, run);
       }
@@ -657,8 +807,10 @@ function showPhone(call, run = null) {
         : "통화가 끝날 때까지 기다리고 있어요…";
     }
     phoneActive = !c.finished;
-    if (phoneActive) sessionStorage.setItem(savedCall, c.id);
-    else sessionStorage.removeItem(savedCall);
+    try {
+      if (phoneActive) sessionStorage.setItem(savedCall, c.id);
+      else sessionStorage.removeItem(savedCall);
+    } catch { /* 저장소가 차단돼도 통화 상태와 종료 버튼은 표시한다. */ }
     updateControls();
     showHint();
     for (const b of buttons.children) b.disabled = false;
@@ -748,7 +900,7 @@ $("#phone").onclick = () => {
 
 function finish(run, result) {
   if (current !== run || !busy) return;
-  if (result.run_id) localStorage.removeItem(savedRun);
+  if (result.run_id) forgetRun(result.run_id);
   run.stream?.close();
   clearTimeout(run.refreshTimer);
   run.result = result;
@@ -760,7 +912,7 @@ function finish(run, result) {
   run.answer.classList.add(result.status);
   showSources(run, result);
   setStatus(result.status);
-  summarize(result.summary);
+  summarize(run, result.summary);
   if (result.approval) {
     // 취소가 승인 화면을 불러오는 것보다 빨랐다면 종료 후 승인 버튼을 생성하지 않는다.
     const approval = result.approval;
@@ -783,17 +935,17 @@ function subscribe(run) {
   run.stream = stream;
   stream.onmessage = event => record(run, JSON.parse(event.data));
   stream.addEventListener("search", event => showSearch(run, JSON.parse(event.data).search));
-  const onWaiting = event => {
+  const onWaiting = () => {
     if (current !== run || !busy || run.stream !== stream) return;
-    const {run_id} = JSON.parse(event.data);
-    // 같은 브라우저에서 질문·승인을 이어 갈 수 있도록 실행 ID만 저장한다.
-    localStorage.setItem(savedRun, run_id);
     const request = ++run.waitVersion;
     const load = async () => {
       if (current !== run || !busy || run.stream !== stream || request !== run.waitVersion) return;
       try {
         const view = await api(run.path);
         if (current === run && busy && run.stream === stream && request === run.waitVersion) {
+          if (view.status === "waiting_approval" || view.status === "waiting_clarification") {
+            rememberRun(run.id, true);
+          }
           showPreviews(run, view);
           if (view.approval) showApproval(run, view.approval);
         }
@@ -818,10 +970,13 @@ function subscribe(run) {
       if (current !== run || !busy) return;
       if (!activeStatuses.includes(state.status)) return finish(run, state);
       showPreviews(run, state);
+      if (state.status === "waiting_approval" && state.approval) {
+        rememberRun(run.id, true);
+        showApproval(run, state.approval);
+      }
     } catch (err) {
       if (err.status === 404) {
-        localStorage.removeItem(savedRun);
-        return finish(run, {status:"failed", message:"서버에 실행 기록이 없습니다. 다시 요청해 주세요."});
+        return finish(run, {run_id:run.id, status:"failed", message:"서버에 실행 기록이 없습니다. 다시 요청해 주세요."});
       }
     }
     if (++run.retries > 20) {
@@ -838,7 +993,8 @@ function subscribe(run) {
 }
 
 function selectedModel() {
-  return mode.value === "openai" ? config?.openai_model : config?.bedrock_model;
+  if (mode.value !== "openai") return config?.bedrock_model;
+  return config?.openai_auto && config.openai_model ? "Luna · Terra 자동 선택" : config?.openai_model;
 }
 
 function modelHint() {
@@ -878,23 +1034,41 @@ function beginRun(message) {
   return run;
 }
 
+function attachRun(run, state) {
+  run.id = state.run_id;
+  run.path = "/runs/" + run.id;
+  if (!activeStatuses.includes(state.status)) return finish(run, state);
+  rememberRun(run.id, state.status !== "running");
+  showPreviews(run, state);
+  showSearch(run, state.search);
+  if (state.approval) showApproval(run, state.approval);
+  updateControls();
+  subscribe(run);
+}
+
 async function start(message) {
   if (!message || busy || phoneActive) return;
   if (mode.value !== "mock" && !selectedModel()) {
     showHint(modelHint());
     return;
   }
+  // 접수 응답이 끊긴 뒤 사용자가 같은 요청을 다시 보낼 때만 ID를 유지한다.
+  const retry = current?.retryStart;
+  const body = retry?.message === message && retry.mode === mode.value
+    ? retry : {message, mode:mode.value, request_id:crypto.randomUUID?.()};
   const run = beginRun(message);
   try {
     const data = await api("/runs", {
       method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({message, mode:run.mode}),
+      body:JSON.stringify(body),
     });
-    run.path = "/runs/" + data.run_id;
-    showPreviews(run, data);
-    updateControls();
-    subscribe(run);
+    attachRun(run, data);
   } catch (err) {
+    if (!run.id && body.request_id && (!err.status || err.status >= 500)) {
+      run.retryStart = body;
+      finish(run, {status:"failed", message:"접수 여부를 확인하지 못했습니다. 같은 모델로 같은 내용을 다시 보내면 기존 실행 기록을 먼저 확인합니다."});
+      return;
+    }
     finish(run, {status:"failed", message:err.message});
   }
 }
@@ -909,9 +1083,11 @@ form.onsubmit = async event => {
     const result = await api(run.path + "/cancel", {method:"POST"});
     // SSE로 마지막 취소 이벤트까지 받은 다음 화면을 마무리한다.
     if (run.stream.readyState !== EventSource.OPEN) finish(run, result);
-  } catch {
+  } catch (err) {
     if (busy && run === current) {
-      showHint("중지하지 못했습니다. 다시 시도하세요.");
+      showHint(err.status === 503
+        ? "실행 중지 여부를 확인하지 못했습니다. 실행 상태를 확인한 뒤 필요하면 다시 중지해 주세요."
+        : "중지하지 못했습니다. 다시 시도하세요.");
       updateControls();
     }
   }
@@ -932,6 +1108,7 @@ for (const button of document.querySelectorAll(".prompts button")) {
 }
 mode.onchange = () => { showHint(); updateControls(); };
 $("#reset").onclick = () => {
+  forgetRun(current?.id ?? previousRun);
   current = null;
   $("#history").replaceChildren();
   $("#welcome").hidden = false;
@@ -950,10 +1127,193 @@ function openDialog(title) {
   $("dialog").scrollTop = 0;
   return $("#detail");
 }
+$("#activities").onclick = () => {
+  const root = append(openDialog("내 활동"), "div", "", "activities");
+  const note = append(root, "p", "활동 내역을 불러오는 중입니다.");
+  const list = append(root, "ol", "");
+  const notice = append(root, "div", "", "activity-notice");
+  notice.setAttribute("role", "status");
+  const more = append(root, "button", "더 보기", "outline");
+  more.hidden = true;
+  const decisions = {approved:"승인", consumed:"승인", rejected:"거절", expired:"승인 만료"};
+  const path = "/runs/activities";
+
+  function row(item) {
+    const line = append(list, "li", "");
+    const info = append(line, "div", "");
+    const date = new Date(item.finished_at);
+    const when = date.toLocaleString("ko-KR", {dateStyle:"medium", timeStyle:"medium"});
+    append(info, "time", when).dateTime = item.finished_at;
+    const title = item.status === "completed" ? "답변 완료" : statusText[item.status];
+    append(info, "strong", [title, decisions[item.last_approval]].filter(Boolean).join(" · "));
+    for (const action of item.actions) {
+      append(info, "div", action.kind + " · " + toolOutcomeText[action.outcome]);
+    }
+    const remove = append(line, "button", "삭제", "outline");
+    remove.setAttribute("aria-label", when + " 활동 삭제");
+    remove.onclick = async () => {
+      if (!confirm("이 항목을 내 활동에서 삭제할까요? 대화와 기억, 이미 수행한 작업은 그대로 유지됩니다.")) return;
+      remove.disabled = true;
+      try {
+        await api(path + "/" + item.activity_id, {method:"DELETE"});
+      } catch (error) {
+        if (error.status !== 404) {
+          notice.textContent = "삭제를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.";
+          remove.disabled = false;
+          return;
+        }
+      }
+      line.remove();
+      notice.textContent = list.childElementCount || !more.hidden ? "활동 내역에서 삭제했습니다." : "표시할 활동이 없습니다.";
+    };
+  }
+
+  async function load() {
+    more.disabled = true;
+    try {
+      const page = await api(path + "?offset=" + list.childElementCount);
+      if (!root.isConnected) return;
+      note.textContent = "종료된 작업의 시각과 처리 결과만 표시합니다. " +
+        (page.retention_minutes ? "보관 기간은 " + page.retention_minutes + "분입니다." :
+          "최근 50건까지 보이며 서버 재시작 시 사라집니다.");
+      page.items.forEach(row);
+      notice.textContent = list.childElementCount ? "" : "표시할 활동이 없습니다.";
+      more.hidden = !page.has_more;
+      more.textContent = "더 보기";
+    } catch {
+      note.textContent = "활동 내역을 불러오지 못했습니다.";
+      more.textContent = "다시 시도";
+      more.hidden = false;
+    } finally {
+      more.disabled = false;
+    }
+  }
+  more.onclick = load;
+  load();
+};
+
+function openUsage(title, path) {
+  const panel = openDialog(title);
+  const root = append(panel, "div", "", "usage-report");
+  const tabs = append(root, "div", "", "usage-period");
+  const body = append(root, "div", "");
+  body.setAttribute("aria-live", "polite");
+  const number = n => n.toLocaleString("ko-KR");
+
+  function details(parent, row) {
+    const parts = [
+      "입력 " + number(row.input_tokens), "출력 " + number(row.output_tokens),
+      "모델 요청 " + number(row.requests) + "회", "재시도 " + number(row.retries) + "회",
+    ];
+    append(parent, "small", parts.join(" · "));
+    if (row.cache_read_tokens || row.cache_write_tokens) append(parent, "small", cacheDetails(row));
+    if (row.missing_usage_requests) {
+      append(parent, "small", "토큰 미확인 " + row.missing_usage_requests + "건은 합계에서 제외했습니다.", "usage-warning");
+    }
+    if (row.unpriced_requests) {
+      append(parent, "small", "비용 미확인 " + row.unpriced_requests + "건 · 계산 가능한 금액 " + usd(row.known_cost_usd), "usage-warning");
+    }
+  }
+
+  function dailyBudget(parent, budget, label, {background = false, server} = {}) {
+    if (!budget) return;
+    const box = append(parent, "div", "", "daily-budget");
+    append(box, "b", label + " · 오늘 예산 (한국 시간)");
+    const amounts = ["한도 " + usd(budget.limit_usd), "사용 " + usd(budget.spent_usd)];
+    if (budget.reserved_usd) amounts.push("예약 " + usd(budget.reserved_usd));
+    amounts.push("잔액 " + usd(budget.remaining_usd));
+    append(box, "small", amounts.join(" · "));
+    if (background && server) {
+      append(box, "small", "백그라운드 비용은 서버 전체 예산에 포함됩니다.");
+      if (server.remaining_usd < budget.remaining_usd) {
+        append(box, "small", "서버 잔액을 고려하면 지금 사용 가능한 금액은 최대 " + usd(server.remaining_usd) + "입니다.", "usage-warning");
+      }
+    }
+    if (budget.reserved_usd && !server?.reserved_usd) {
+      append(box, "small", "예약액에는 진행 중이거나 비용이 미확인된 호출이 포함됩니다.");
+    }
+    if (background && budget.limit_usd === 0) {
+      append(box, "small", "한도가 0으로 설정되어 백그라운드 모델 호출이 꺼져 있습니다.", "usage-warning");
+    } else if (budget.status === "warning") {
+      append(box, "small", "오늘 예산을 80% 이상 사용했습니다.", "usage-warning");
+    } else if (budget.status === "exhausted") {
+      const calls = background ? "추가 백그라운드 모델 호출" : "추가 모델 호출";
+      append(box, "small", "오늘 한도 도달 · " + calls + "이 차단됩니다.", "usage-warning");
+    }
+  }
+
+  function line(parent, label, row, budget) {
+    const item = append(parent, "div", "", "usage-item");
+    const headline = append(item, "div", "");
+    append(headline, "strong", label);
+    append(headline, "strong", number(row.total_tokens) + " 토큰 · " + usd(row.estimated_cost_usd));
+    details(item, row);
+    dailyBudget(item, budget, "이 API 키");
+  }
+
+  async function load(button, days) {
+    for (const choice of tabs.children) choice.setAttribute("aria-pressed", choice === button);
+    const result = document.createElement("div");
+    body.replaceChildren(result);
+    result.textContent = "사용량을 불러오는 중입니다.";
+    try {
+      const data = await api(path + days);
+      if (!result.isConnected) return;
+      result.replaceChildren();
+      dailyBudget(result, data.daily_budget, data.keys ? "서버 전체" : "내 API 키");
+      if (config.developer_keys && data.keys) {
+        dailyBudget(result, data.background_daily_budget, "백그라운드", {
+          background: true, server: data.daily_budget,
+        });
+      }
+      const dates = data.start_date === data.end_date ? data.start_date : data.start_date + " – " + data.end_date;
+      append(result, "small", dates + " · 한국 시간");
+      if (!data.persistent) append(result, "small", "서버를 시작한 이후의 사용량만 표시합니다.", "usage-warning");
+      const total = data.total;
+      const card = append(result, "div", "", "usage-summary");
+      const values = append(card, "div", "");
+      const costLabel = data.keys ? "개인 키 합산 예상 비용" : "예상 비용";
+      for (const [label, value] of [
+        [costLabel, usd(total.estimated_cost_usd)], ["확인된 토큰", number(total.total_tokens)],
+      ]) {
+        const metric = append(values, "div", "");
+        append(metric, "small", label);
+        append(metric, "strong", value);
+      }
+      details(card, total);
+      if (!total.requests) append(result, "p", "이 기간에 기록된 모델 요청이 없습니다.");
+      if (data.keys) {
+        append(result, "h3", "키별 사용량");
+        for (const key of data.keys) line(result, key.developer + " · " + key.id.slice(0, 8), key.usage, key.daily_budget);
+        if (!data.keys.length) append(result, "p", "발급한 키가 없습니다.");
+      }
+      if (data.models.length) {
+        append(result, "h3", "모델별 사용량");
+        for (const model of data.models) line(result, model.model_id, model);
+      }
+      append(result, "small", "최근 30일간 개인 키로 시작한 Playground와 API 요청 중 선택한 기간의 합계입니다. 캐시 토큰은 입력에 포함되며, 예상 비용은 실제 청구액과 다를 수 있습니다.");
+    } catch (err) {
+      result.textContent = err.message;
+    }
+  }
+  for (const [days, label] of [[1, "오늘"], [7, "최근 7일"], [30, "최근 30일"]]) {
+    const button = append(tabs, "button", label);
+    button.onclick = () => load(button, days);
+  }
+  tabs.lastElementChild.click();
+}
+
 $("#settings").onclick = () => {
   const panel = openDialog("실행 설정");
   if (!config) return append(panel, "p", "설정을 불러올 수 없습니다. 서버 연결을 확인하세요.");
-  if (config.developer_keys) {
+  const usageButton = (title, path) => {
+    append(panel, "button", title + " →", "outline keys-link").onclick = () => openUsage(title, path);
+  };
+  if (config.web_session) {
+    usageButton("내 API 키 사용량", "/runs/usage?days=");
+    if (config.team_usage) usageButton("팀 API 키 사용량", "/runs/usage/team?days=");
+  } else if (config.developer_keys) {
+    usageButton("팀 API 키 사용량", "/developer/keys?usage_days=");
     append(panel, "button", "팀 API 키 관리 →", "outline keys-link").onclick = openKeys;
   }
   const section = (name, content) => {
@@ -1139,31 +1499,37 @@ matchMedia("(max-width:850px)").onchange = () => toggleTrace(false);
 document.addEventListener("keydown", event => {
   if (event.key === "Escape" && $("aside").classList.contains("open") && !$("dialog").open) toggleTrace(false);
 });
+
+async function restoreRun(id) {
+  let state;
+  try {
+    state = await api("/runs/" + encodeURIComponent(id));
+  } catch (err) {
+    if ([403, 404, 422].includes(err.status)) {
+      forgetRun(id);
+      return "이전 실행 기록이 만료되었거나 조회할 수 없습니다.";
+    }
+    return "이전 실행을 확인하지 못했습니다. 새로고침하면 다시 조회합니다.";
+  }
+  if (busy || phoneActive) return;
+  mode.value = state.mode;
+  attachRun(beginRun(), state);
+}
+
+let restoreHint;
+if (previousRun) {
+  $("#chat").inert = true;
+  $("#connection").textContent = "이전 실행 확인 중";
+}
 try {
   config = await api("/config");
   mode.value = config.default_mode;
   $("#phone").hidden = !config.phone_enabled;
-  const previousRun = localStorage.getItem(savedRun);
-  if (previousRun) {
-    // 사용자 응답을 기다리던 실행을 다시 구독한다. 작성한 내용은 저장하지 않는다.
-    try {
-      const state = await api("/runs/" + encodeURIComponent(previousRun));
-      if (!busy && !phoneActive) {
-        mode.value = state.mode;
-        const run = beginRun();
-        run.path = "/runs/" + state.run_id;
-        showPreviews(run, state);
-        if (state.status === "waiting_approval" && state.approval) showApproval(run, state.approval);
-        updateControls();
-        subscribe(run);
-      }
-    } catch (err) {
-      if (err.status === 404) localStorage.removeItem(savedRun);
-    }
-  }
-  if (!busy && config.phone_enabled && sessionStorage.getItem(savedCall)) {
-    try { showPhone(await api("/phone-calls/" + sessionStorage.getItem(savedCall))); }
-    catch { sessionStorage.removeItem(savedCall); showHint("이전 전화 상태는 KAT 콘솔에서 확인하세요."); }
+  if (previousRun) restoreHint = await restoreRun(previousRun);
+  const previousCall = !busy && config.phone_enabled && storedId(savedCall);
+  if (previousCall && !current?.calls.has(previousCall)) {
+    try { showPhone(await api("/phone-calls/" + previousCall)); }
+    catch { sessionStorage.removeItem(savedCall); restoreHint = "이전 전화 상태는 KAT 콘솔에서 확인하세요."; }
   }
   $("#logout").hidden = !config.web_session;
   $("#connection").textContent = config.shared ? "공용 개발 서버 연결됨" : "로컬 서버 연결됨";
@@ -1171,13 +1537,16 @@ try {
 } catch {
   $("#connection").textContent = "연결 실패";
   $("#connection").classList.add("failed");
+} finally {
+  if (previousRun) $("#chat").inert = false;
 }
-showHint();
+showHint(restoreHint);
 updateControls();
 
 $("#logout").onclick = async () => {
   try {
     await api("/logout", {method:"POST"});
+    forgetRun(current?.id ?? previousRun);
     current?.stream?.close();
     location.replace("/");
   } catch {

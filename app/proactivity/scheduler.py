@@ -18,6 +18,7 @@ import sqlalchemy as sa
 from langchain_core.language_models import BaseChatModel
 
 from app.contracts import Scope
+from app.core.usage import log_phase
 from app.integration.collect import Source, collect
 
 from .detection import Sleep
@@ -28,8 +29,6 @@ logger = logging.getLogger(__name__)
 
 # 새 소식을 늦어도 이만큼 뒤에는 가져온다. 사용자가 늘어 요청이 많아지면 늘린다(임시값).
 INTERVAL = timedelta(minutes=1)
-# 추론이 길면 공통 모델의 기본값 1,024토큰에서 답이 끊겨 판단하지 못한다(2026-12-24).
-MAX_TOKENS = 8192
 
 
 @dataclass(frozen=True)
@@ -48,7 +47,7 @@ class Scheduler:
     def __init__(
         self,
         engine: sa.Engine,
-        model: BaseChatModel,
+        model: BaseChatModel | None,
         connections: Callable[[], Sequence[Connection]],
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         sleep: Sleep = asyncio.sleep,
@@ -76,18 +75,20 @@ class Scheduler:
 
     async def tick(self) -> None:
         """모든 서비스를 한 번 확인하고, 저장된 소식을 판단한다."""
-        connections = list(self._connections())
-        await asyncio.gather(*map(self._collect, connections))
-        # 하나도 가져오지 못했어도 전에 남은 소식을 판단하고 기한이 다가온 일을 찾는다.
-        until = partial(self._collected_until, connections)
-        await detect(self._inbox, self._watcher, self._model, until, sleep=self._sleep)
-        self._inbox.purge()
+        with log_phase("scheduler", background=True):
+            connections = list(self._connections())
+            await asyncio.gather(*map(self._collect, connections))
+            # 하나도 가져오지 못했어도 전에 남은 소식을 판단하고 기한이 다가온 일을 찾는다.
+            until = partial(self._collected_until, connections)
+            await detect(self._inbox, self._watcher, self._model, until, sleep=self._sleep)
+            self._inbox.purge()
 
     async def _collect(self, connection: Connection) -> None:
         """한 서비스가 실패해도 다른 서비스는 계속한다. 읽던 위치가 그대로라 다음에 이어서 읽는다."""
         name = connection.source.name
         try:
-            count = await self._read(connection)
+            with log_phase("collect"):
+                count = await self._read(connection)
         except Exception as error:
             logger.warning("%s 확인 실패, 다음에 다시 함: %s", name, type(error).__name__)
             return
@@ -122,35 +123,52 @@ class Scheduler:
         return min(found) if found and None not in found else None
 
 
-def show(engine: sa.Engine, since: datetime) -> None:
-    """since 뒤에 판단한 소식과 찾은 문제를 출력한다. 알림을 만들기 전에 결과를 볼 때만 쓴다."""
-    judged = sa.select(notices).where(notices.c.judged_at >= since).order_by(notices.c.judged_at)
-    found = sa.select(signals).where(signals.c.found_at >= since, signals.c.verdict.is_not(None))
+def show(engine: sa.Engine, since: datetime, scope: Scope) -> None:
+    """개발자 콘솔에도 원문이나 모델의 판단 이유를 보내지 않는다."""
+    owned = sa.and_(
+        notices.c.user_id == scope.user_id,
+        notices.c.assistant_id == scope.assistant_id,
+        notices.c.account_id == scope.account_id,
+    )
+    judged = (
+        sa.select(sa.func.count()).select_from(notices).where(owned, notices.c.judged_at >= since)
+    )
+    cases = sa.select(notices.c.case_id).where(owned)
+    found = (
+        sa.select(sa.func.count())
+        .select_from(signals)
+        .where(
+            signals.c.found_at >= since,
+            signals.c.verdict.is_not(None),
+            signals.c.case_id.in_(cases),
+            sa.or_(signals.c.other_case_id.is_(None), signals.c.other_case_id.in_(cases)),
+        )
+    )
     with engine.connect() as conn:
-        for row in conn.execute(judged).mappings():
-            print(f"[{row['outcome']}] {row['source']}: {row['what'] or row['reason']}")
-        for row in conn.execute(found).mappings():
-            print(f"[문제: {row['verdict']}] {row['reason']}")
+        notices_count, signals_count = conn.scalar(judged), conn.scalar(found)
+    if notices_count or signals_count:
+        logger.info("판단한 소식 %d건, 확인한 문제 %d건", notices_count, signals_count)
 
 
 def main() -> None:
     """개발자 컴퓨터에서 테스트 계정의 새 메일을 정해진 간격으로 확인한다.
 
-    실제 모델을 부르므로 새 메일이 올 때마다 요금이 들고, 제목과 보낸 사람이 Bedrock으로 간다.
+    실제 모델을 부르므로 새 메일이 올 때마다 요금이 들고, 제목과 보낸 사람이 역할별로 설정한 모델 제공자에게 간다.
     """
-    from app.core.config import BedrockConfigError
-    from app.core.llm import create_bedrock_model
+    from app.core.config import ModelRoutes
+    from app.core.quota import QuotaSettings
     from app.integration.connectors.gmail import GmailApi, GmailChanges, HistoryExpired
     from app.integration.oauth import SECRETS, GoogleToken, OAuthError
 
     logging.basicConfig(format="%(asctime)s %(message)s")
     logging.getLogger("app").setLevel(logging.INFO)
+    logging.getLogger("uvicorn.error.hearts.events").setLevel(logging.INFO)
     try:
         source = GmailChanges(GmailApi(GoogleToken.load()))
-        model = create_bedrock_model()
-    except (OAuthError, BedrockConfigError) as error:
+        ModelRoutes.load()
+        QuotaSettings.load()
+    except (OAuthError, ValueError) as error:
         sys.exit(str(error))
-    model.max_tokens = MAX_TOKENS
     scope = Scope(
         user_id=uuid5(NAMESPACE_URL, "hearts:dev:user"),
         assistant_id=uuid5(NAMESPACE_URL, "hearts:dev:assistant"),
@@ -165,9 +183,9 @@ def main() -> None:
     def after() -> None:
         nonlocal shown
         since, shown = shown, datetime.now(UTC)
-        show(engine, since)
+        show(engine, since, scope)
 
-    scheduler = Scheduler(engine, model, lambda: [Connection(scope, source, (HistoryExpired,))])
+    scheduler = Scheduler(engine, None, lambda: [Connection(scope, source, (HistoryExpired,))])
     print(f"{INTERVAL.total_seconds():.0f}초마다 새 메일을 확인합니다. Ctrl+C로 멈춥니다.")
     try:
         asyncio.run(scheduler.run(after=after))

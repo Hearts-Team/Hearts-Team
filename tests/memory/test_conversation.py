@@ -342,7 +342,7 @@ async def finish(run):
 
 
 @pytest.mark.parametrize("on", [True, False])
-def test_run_api_uses_memory_only_when_enabled(monkeypatch, on):
+def test_run_api_uses_memory_only_when_enabled(monkeypatch, on, run_logs):
     monkeypatch.setenv("HEARTS_MEMORY", "1" if on else "0")
     model = Script(remember=[said("나는 매운 걸 못 먹어")], seen=[])
     monkeypatch.setattr(runs, "build_model", lambda mode: model)
@@ -361,6 +361,15 @@ def test_run_api_uses_memory_only_when_enabled(monkeypatch, on):
     answers = [text for tool, text in model.seen if tool == ""]
     assert ["나는 매운 걸 못 먹어 (" in text for text in answers] == [False, on, False]
     assert any(tool for tool, _ in model.seen) == on
+    logs = run_logs()
+    reads = [r for r in logs if r["stage"] == "memory_load" and r["status"] == "completed"]
+    writes = [r for r in logs if r["stage"] == "memory_write" and r["status"] == "completed"]
+    assert len(reads) == (3 if on else 0)
+    assert len(writes) == int(on)
+    assert {r["run_id"] for r in logs if r["stage"] == "task"} >= {
+        r["run_id"] for r in reads + writes
+    }
+    assert "매운" not in str(logs) and "저녁" not in str(logs)
 
 
 def test_restart_does_not_save_the_same_words_twice(monkeypatch):

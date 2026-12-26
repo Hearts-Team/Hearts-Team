@@ -16,7 +16,8 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
 from app.contracts import Memory
-from app.core.throttling import retry_throttled
+from app.core import gateway
+from app.core.config import ModelRole
 
 from .store import is_active
 
@@ -151,12 +152,14 @@ async def extract(
         SystemMessage(EXTRACT_PROMPT),
         HumanMessage(json.dumps(request, ensure_ascii=False)),
     ]
-    structured = model.with_structured_output(Extraction)
-    found = await retry_throttled(
-        lambda: structured.ainvoke(messages, max_tokens=EXTRACT_MAX_TOKENS), throttle_delays
+    found = await gateway.structured(
+        role=ModelRole.MEMORY_EXTRACT,
+        schema=Extraction,
+        model=model,
+        messages=messages,
+        max_tokens=EXTRACT_MAX_TOKENS,
+        delays=throttle_delays,
     )
-    if found is None:
-        raise RuntimeError("모델이 기억할 말을 고른 결과를 반환하지 않았습니다.")
 
     secrets = secret_ranges(message)
     remember = []

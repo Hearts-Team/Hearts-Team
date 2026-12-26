@@ -1,4 +1,5 @@
 import asyncio
+from typing import Annotated
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -8,6 +9,8 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.prebuilt import InjectedState
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from app.contracts import AgentEvent, Scope, Task, TaskStatus, ToolOutcome
 from app.contracts.interfaces import StepDriver, StepSpec, ToolSpec
@@ -523,6 +526,90 @@ def test_cancel_while_throttled_stops_pending_retry(task, monkeypatch):
     assert [e.event_type for e in events[-2:]] == ["model_cancelled", "task_cancelled"]
 
 
+@pytest.mark.parametrize("late", ["model", "tool"])
+def test_stop_request_blocks_next_call_after_late_result(task, late):
+    events = []
+    trace = RunTrace(task, events.append)
+    model = model_with()
+    calls = []
+
+    async def reply(*args, **kwargs):
+        calls.append("model")
+        if len(calls) == 1:
+            if late == "model":
+                trace.stop_requested.set()
+            return lookup("a")
+        return AIMessage(content="완료")
+
+    @tool
+    async def read_calendar() -> str:
+        """일정을 조회한다."""
+        calls.append("tool")
+        trace.stop_requested.set()
+        return "조회 완료"
+
+    model.ainvoke.side_effect = reply
+    runtime = AgentRuntime(model, tools=[ToolSpec(tool=read_calendar, needs_approval=False)])
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(runtime.run(task, trace=trace))
+    assert calls == (["model"] if late == "model" else ["model", "tool"])
+    assert events[-1].event_type == "task_cancelled"
+
+
+@pytest.mark.parametrize("stage", ["plan", "done", "act", "timeout"])
+def test_stop_during_step_closes_driver_without_finishing(task, stage):
+    events = []
+    trace = RunTrace(task, events.append)
+    driver = Mock(spec=StepDriver, model_calls=1)
+
+    async def plan():
+        if stage == "act":
+            return "next"
+        trace.stop_requested.set()
+        if stage == "timeout":
+            raise TimeoutError
+        return None if stage == "done" else "next"
+
+    driver.plan_one.side_effect = plan
+    driver.act_one.side_effect = trace.stop_requested.set
+    driver.verify_one.return_value = True
+    driver.finish.return_value = "done"
+    policy = StepSpec(create=Mock(return_value=driver), max_steps=2, timeout=10)
+    request = AIMessage(
+        content="", tool_calls=[{"name": "read_pages", "args": {"limit": 2}, "id": "p"}]
+    )
+    runtime = AgentRuntime(
+        model_with(request), tools=[ToolSpec(tool=read_pages, needs_approval=False, stepper=policy)]
+    )
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(runtime.run(task, trace=trace))
+    assert driver.act_one.await_count == (1 if stage == "act" else 0)
+    driver.finish.assert_not_awaited()
+    driver.close.assert_awaited_once()
+    assert [e.event_type for e in events[-2:]] == ["tool_cancelled", "task_cancelled"]
+
+
+@pytest.mark.parametrize("late_chunk", [True, False])
+def test_stop_during_voice_stream_blocks_pending_speech(task, late_chunk):
+    events = []
+    trace = RunTrace(task, events.append)
+    model = model_with()
+    output = Mock(finish=AsyncMock())
+
+    async def stream(messages, *, max_tokens):
+        yield AIMessageChunk(content="first")
+        trace.stop_requested.set()
+        if late_chunk:
+            yield AIMessageChunk(content="late")
+
+    model.astream = Mock(side_effect=stream)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(AgentRuntime(model).run(task, trace=trace, answer_stream=output))
+    output.feed.assert_called_once_with("first")
+    output.finish.assert_not_awaited()
+    assert events[-1].event_type == "task_cancelled"
+
+
 @pytest.mark.parametrize("stage", ["model", "tool"])
 def test_cancellation_is_traced_and_propagated(task, stage):
     events = []
@@ -568,6 +655,45 @@ def test_unexpected_graph_error_closes_trace_and_propagates(task):
         asyncio.run(runtime.run(task, on_event=events.append))
     assert [e.event_type for e in events] == ["task_started", "task_failed"]
     assert "private-graph" not in str(events)
+
+
+def test_strict_query_checks_public_input_before_state_injection(task):
+    class Query(BaseModel):
+        model_config = ConfigDict(strict=True, extra="forbid")
+        number: int
+        turn: Annotated[int, InjectedState("model_calls")]
+
+        @field_validator("number")
+        @classmethod
+        def positive(cls, value):
+            if value <= 0:
+                raise ValueError("양수만 허용")
+            return value
+
+    received = []
+
+    @tool(args_schema=Query)
+    def search(number: int, turn: Annotated[int, InjectedState("model_calls")]) -> str:
+        """현재 턴에 자료를 조회한다."""
+        received.append((number, turn))
+        return "확인"
+
+    def request(call_id, number):
+        return AIMessage(
+            content="", tool_calls=[{"name": "search", "id": call_id, "args": {"number": number}}]
+        )
+
+    model = model_with(
+        request("wrong", "3"), request("zero", 0), request("fixed", 3), AIMessage(content="완료")
+    )
+    runtime = AgentRuntime(model, tools=[ToolSpec(tool=search, needs_approval=False)])
+    events = []
+    assert asyncio.run(runtime.run(task, on_event=events.append)).status == TaskStatus.COMPLETED
+    assert received == [(3, 3)]
+    assert events[-1].tool_calls == 1
+    for attempt in model.ainvoke.await_args_list[1:3]:
+        feedback = attempt.args[0][-1]
+        assert "number" in feedback.text and "turn" not in feedback.text
 
 
 def test_wrong_tool_arguments_go_back_to_the_model_instead_of_failing(task):

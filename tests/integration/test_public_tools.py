@@ -14,7 +14,7 @@ from app.contracts import ToolOutcome
 from app.integration import public_tools
 from app.integration.connectors import public_data, titan
 from app.integration.tool_registry import catalog
-from app.runtime import runs
+from app.runtime import AgentRuntime, runs
 from tests.interaction.computer_use.test_preview import Script, task
 from tools.public_catalog import CATALOG_QUERIES
 
@@ -128,7 +128,37 @@ def test_fixed_https_json_only(status, body, monkeypatch):
     conn.close.assert_called_once()
 
 
-def test_two_approved_tools_run_in_parallel_through_agent(monkeypatch, configured):
+@pytest.mark.parametrize(
+    "name, invalid, corrected",
+    [
+        ("kr_gyeongbuk_markets", {"no": "3"}, {"no": 3}),
+        ("kr_gyeongbuk_markets", {"no": 3, "extra": "unused"}, {"no": 3}),
+        ("kr_daejeon_bikes", {"extra": "unused"}, {}),
+    ],
+)
+def test_invalid_public_query_only_runs_after_correction(monkeypatch, name, invalid, corrected):
+    lookup = AsyncMock(return_value=("확인", ToolOutcome.SUCCEEDED))
+    monkeypatch.setattr(public_data, "lookup", lookup)
+    model = Script(
+        AIMessage(content="", tool_calls=[call(name, **invalid)]),
+        AIMessage(content="", tool_calls=[{**call(name, **corrected), "id": "fixed"}]),
+        AIMessage(content="완료"),
+    )
+    events = []
+    runtime = AgentRuntime(model, tools=[public_tools.spec(name)])
+    result = asyncio.run(runtime.run(task(), on_event=events.append))
+
+    assert result.message == "완료"
+    feedback = [m for m in model.calls[-1] if isinstance(m, ToolMessage)]
+    assert [m.tool_call_id for m in feedback] == ["test", "fixed"]
+    expected = "지원하지 않는 항목" if "extra" in invalid else "no"
+    assert expected in feedback[0].text
+    assert "extra" not in feedback[0].text and "unused" not in feedback[0].text
+    assert events[-1].tool_calls == 1
+    lookup.assert_awaited_once_with(catalog()[name], corrected)
+
+
+def test_two_approved_tools_run_in_parallel_through_agent(monkeypatch, configured, run_logs):
     names = ["kr_icn_parking", "kr_icn_arrival_crowds"]
     monkeypatch.setenv("PUBLIC_DATA_API_IDS", ",".join(catalog()[n]["source"]["id"] for n in names))
     barrier = Barrier(2, timeout=3)
@@ -152,6 +182,13 @@ def test_two_approved_tools_run_in_parallel_through_agent(monkeypatch, configure
         assert agent.view().message == "조회 완료"
 
     asyncio.run(run())
+    logs = run_logs()
+    assert [r["status"] for r in logs if r["stage"] == "public_select"] == ["started", "completed"]
+    calls = [r for r in logs if r["stage"] == "tool"]
+    assert len({r["call_id"] for r in calls}) == 2
+    assert {r["tool_name"] for r in calls} == {"public_data"}
+    assert len({r["run_id"] for r in logs}) == 1
+    assert all(word not in str(logs) for word in [*names, "fixture-only", "가상 공항", "인천공항"])
     assert set(names) <= set(model.calls[0][0])
     messages = [m for m in model.calls[-1] if isinstance(m, ToolMessage)]
     assert {m.name for m in messages} == set(names)

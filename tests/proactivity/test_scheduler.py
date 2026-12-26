@@ -172,7 +172,7 @@ def test_stopping_between_two_writes_loses_nothing(start, url, monkeypatch, posi
     assert saved(url) == [("배송 지연", Outcome.NEEDED)]
 
 
-def test_failing_service_does_not_stop_the_others_and_catches_up(start, url, caplog):
+def test_failing_service_does_not_stop_the_others_and_catches_up(start, url, caplog, run_logs):
     broken, fine = FakeSource("bank"), FakeSource("delivery")
     scheduler = start(AnyModel(), connect(broken), connect(fine))
     tick(scheduler)
@@ -184,6 +184,24 @@ def test_failing_service_does_not_stop_the_others_and_catches_up(start, url, cap
     # 오류의 글에는 개인정보가 있을 수 있어 종류만 남긴다.
     assert "bank 확인 실패" in caplog.text and "ConnectionError" in caplog.text
     assert "110-123" not in caplog.text
+    logs = run_logs()
+    assert not any(
+        s in str(logs) for s in ["bank", "delivery", "요금 미납", "배송 지연", "110-123"]
+    )
+    failed = [r for r in logs if r["stage"] == "collect" and r["status"] == "failed"]
+    assert len(failed) == 2
+    assert len({r["run_id"] for r in failed}) == 2
+    for row in failed:
+        batch = [r for r in logs if r["run_id"] == row["run_id"]]
+        assert batch[0]["stage"] == "scheduler" and batch[0]["call_id"] == row["parent_call_id"]
+        assert [r["stage"] for r in batch if r["status"] == "completed"] == [
+            "collect",
+            "mail_classify",
+            "mail_group",
+            "mail_compare",
+            "check_time",
+            "scheduler",
+        ]
 
     broken.error = None
     tick(scheduler)
@@ -427,3 +445,20 @@ def test_log_counts_only_new_notices(start, caplog):
     source.happen("가")
     tick(scheduler, times=2)
     assert [record.getMessage() for record in caplog.records] == ["delivery에서 새 소식 1개"]
+
+
+def test_console_counts_only_own_notice_without_text(start, url, caplog, capsys):
+    first, second = FakeSource(), FakeSource()
+    scheduler = start(AnyModel(), connect(first), connect(second, OTHER_ACCOUNT))
+    tick(scheduler)
+    first.happen("synthetic-private-one")
+    second.happen("synthetic-private-two")
+    tick(scheduler)
+    caplog.set_level(logging.INFO, logger="app.proactivity.scheduler")
+    engine = sa.create_engine(url)
+    try:
+        scheduler_module.show(engine, NOW, SCOPE)
+    finally:
+        engine.dispose()
+    assert "판단한 소식 1건" in caplog.text
+    assert "synthetic-private" not in caplog.text + capsys.readouterr().out

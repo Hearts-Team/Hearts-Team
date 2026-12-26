@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import pytest
 
@@ -21,11 +22,13 @@ def playground():
     errors = []
 
     def respond(route):
-        path = urlsplit(route.request.url).path
+        path = urlsplit(route.request.url).path.removeprefix("/admin")
         if path in {"/", "/style.css", "/playground.js", "/heart.svg", "/mascot.svg"}:
             route.fulfill(path=WEB / (path[1:] or "index.html"))
         elif path == "/config":
-            route.fulfill(json={"default_mode": "mock"})
+            route.fulfill(
+                json={"default_mode": "mock", "openai_model": "gpt-6-luna", "openai_auto": True}
+            )
         elif path in {"/runs", "/runs/r1"}:
             route.fulfill(json=view)
         elif path == "/runs/r1/answer":
@@ -56,9 +59,10 @@ def playground():
         page.route("**/*", respond)
         # 테스트가 지정한 순서대로만 이벤트를 보낸다. 실제 서버나 외부 링크에 접속하지 않는다.
         page.add_init_script("""
+            window.subscriptions = [];
             window.EventSource = class extends EventTarget {
-              constructor() { super(); window.stream = this; }
-              close() {}
+              constructor(url) { super(); window.subscriptions.push(url); window.stream = this; }
+              close() { if (window.stream === this) window.stream = null; }
               send(name, value) {
                 const event = new MessageEvent(name, {data: JSON.stringify(value)});
                 if (name === 'message') this.onmessage(event);
@@ -81,6 +85,408 @@ def start(page, message):
 
 def emit(page, event, data):
     page.evaluate("([name, value]) => stream.send(name, value)", [event, data])
+
+
+def reload_playground(page):
+    page.reload()
+    page.locator("#connection.ready").wait_for()
+
+
+@pytest.mark.parametrize("failed", ["disconnect", "503"])
+def test_retry_start_reuses_request_id_only_after_unconfirmed_response(playground, failed):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    posts = []
+
+    def accept(route):
+        posts.append(route.request.post_data_json)
+        if len(posts) == 1:
+            if failed == "disconnect":
+                route.abort()
+            else:
+                route.fulfill(status=503, json={"detail": "저장 미확인"})
+            return
+        route.fulfill(status=202, json={"run_id": "r1", "status": "running"})
+
+    page.route("**/runs", accept)
+    message = "다시 보낼 요청"
+    page.locator("#question").fill(message)
+    page.locator("#send").click()
+    expect(page.locator(".answer")).to_contain_text("접수 여부")
+    assert len(posts) == 1 and UUID(posts[0]["request_id"]).version == 4
+    assert page.evaluate("({...sessionStorage, ...localStorage})") == {}
+    start(page, message)
+    assert posts[0] == posts[1]
+    emit(page, "result", {"run_id": "r1", "status": "completed", "message": "처리 완료"})
+    start(page, message)
+    assert posts[2]["request_id"] != posts[1]["request_id"]
+
+
+@pytest.mark.parametrize("base", ["", "/admin"])
+def test_reload_resumes_running_run_without_resubmitting(playground, base):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    if base:
+        page.goto(page.url + "admin/")
+        page.locator("#connection.ready").wait_for()
+    requests = []
+
+    def track(request):
+        path = urlsplit(request.url).path
+        if "/runs" in path:
+            requests.append((request.method, path))
+
+    page.on("request", track)
+    page.locator("#mode").select_option("openai")
+    view["mode"] = "openai"
+    start(page, "저장하지 않을 요청")
+    assert page.evaluate("({...sessionStorage})") == {"hearts-run" + base: "r1"}
+    assert page.evaluate("({...localStorage})") == {}
+
+    view["progress_preview"] = {"stage": "tool", "title": "도구 실행 중"}
+    # 다른 탭의 대기 기록보다 현재 탭의 실행이 우선한다.
+    page.evaluate("key => localStorage.setItem(key, 'r2')", "hearts-run" + base)
+    reload_playground(page)
+    assert requests == [("POST", base + "/runs"), ("GET", base + "/runs/r1")]
+    assert page.evaluate("subscriptions") == [base + "/runs/r1/events"]
+    expect(page.locator("#mode")).to_have_value("openai")
+    expect(page.locator(".progress-preview")).to_contain_text("도구 실행 중")
+    expect(page.get_by_role("button", name="실행 중지")).to_be_enabled()
+    # 다른 탭에서 응답을 기다리는 실행은 이 탭의 완료나 새 대화가 지우면 안 된다.
+    emit(page, "result", {"run_id": "r1", "status": "completed", "message": "조회 완료"})
+    expect(page.locator(".answer")).to_have_text(["조회 완료"])
+    assert page.evaluate("({...sessionStorage})") == {}
+    page.locator("#reset").click()
+    assert page.evaluate("({...localStorage})") == {"hearts-run" + base: "r2"}
+
+
+def test_reset_idle_tab_preserves_another_tabs_waiting_run(playground):
+    page, _, _ = playground
+    page.evaluate("localStorage.setItem('hearts-run', 'r2')")
+    page.locator("#reset").click()
+    assert page.evaluate("localStorage.getItem('hearts-run')") == "r2"
+
+
+def test_reload_can_cancel_the_original_run(playground):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    view["mode"] = "mock"
+    start(page, "실행 도중 새로고침")
+    reload_playground(page)
+    result = {"run_id": "r1", "status": "cancelled", "message": "실행 중지"}
+    page.route("**/runs/r1/cancel", lambda route: route.fulfill(json=result))
+    with page.expect_request("**/runs/r1/cancel") as cancel:
+        page.get_by_role("button", name="실행 중지").click()
+    assert cancel.value.method == "POST"
+    emit(page, "result", result)
+    expect(page.locator(".answer")).to_have_text("실행 중지")
+    assert page.evaluate("sessionStorage.getItem('hearts-run')") is None
+
+
+def test_uncertain_cancellation_keeps_run_until_confirmed(playground):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    view["mode"] = "mock"
+    start(page, "중지 요청")
+    page.route(
+        "**/runs/r1/cancel",
+        lambda route: route.fulfill(status=503, json={"detail": "저장 미확인"}),
+        times=1,
+    )
+    stop = page.get_by_role("button", name="실행 중지")
+    stop.click()
+    expect(page.locator("#hint.error")).to_contain_text("중지 여부를 확인하지 못했습니다")
+    expect(stop).to_be_enabled()
+    expect(page.locator("#status")).to_have_text("실행 중")
+    assert page.evaluate("sessionStorage.getItem('hearts-run')") == "r1"
+    reload_playground(page)
+    assert page.evaluate("subscriptions") == ["/runs/r1/events"]
+    emit(page, "result", {"run_id": "r1", "status": "cancelled", "message": "실행 중지"})
+    expect(page.locator("#status")).to_have_text("중지됨")
+    assert page.evaluate("sessionStorage.getItem('hearts-run')") is None
+
+
+def test_reload_shows_finished_run_once_without_subscribing(playground):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    start(page, "완료 직전 새로고침")
+    view.update(mode="mock", status="completed", message="처리 완료")
+    reload_playground(page)
+    expect(page.locator(".answer")).to_have_text(["처리 완료"])
+    expect(page.locator("#question")).to_be_enabled()
+    assert page.evaluate("subscriptions") == []
+    assert page.evaluate("sessionStorage.getItem('hearts-run')") is None
+    reload_playground(page)
+    expect(page.locator(".answer")).to_have_count(0)
+
+
+@pytest.mark.parametrize(
+    ("status", "reset"), [(403, False), (404, False), (422, False), (503, False), (503, True)]
+)
+def test_reload_retries_only_temporary_failures_unless_reset(playground, status, reset):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    view["mode"] = "mock"
+    start(page, "실행 조회")
+    page.route(
+        "**/runs/r1",
+        lambda route: route.fulfill(status=status, json={"detail": "조회 실패"}),
+        times=1,
+    )
+    reload_playground(page)
+    expect(page.locator("#hint.error")).to_be_visible()
+    expect(page.locator("#question")).to_be_enabled()
+    assert page.evaluate("subscriptions") == []
+    expected = "r1" if status == 503 else None
+    assert page.evaluate("sessionStorage.getItem('hearts-run')") == expected
+    if reset:
+        page.locator("#reset").click()
+        assert page.evaluate("sessionStorage.getItem('hearts-run')") is None
+    reload_playground(page)
+    assert page.evaluate("subscriptions") == (
+        ["/runs/r1/events"] if status == 503 and not reset else []
+    )
+
+
+def test_blocked_storage_still_allows_live_results(playground):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    page.route(
+        "**/config",
+        lambda route: route.fulfill(json={"default_mode": "mock", "phone_enabled": True}),
+    )
+    page.add_init_script("""
+        for (const key of ["sessionStorage", "localStorage"]) {
+          Object.defineProperty(window, key, {get() { throw new DOMException("blocked", "SecurityError"); }});
+        }
+    """)
+    reload_playground(page)
+    start(page, "저장소 차단")
+    emit(page, "result", {"run_id": "r1", "status": "completed", "message": "조회 완료"})
+    expect(page.locator(".answer")).to_have_text("조회 완료")
+
+
+def test_logout_forgets_running_run_before_redirect(playground):
+    page, _, _ = playground
+    config = {"default_mode": "mock", "shared": True, "web_session": True}
+    page.route("**/config", lambda route: route.fulfill(json=config))
+    page.route("**/logout", lambda route: route.fulfill(status=204))
+    reload_playground(page)
+    start(page, "로그아웃 전 요청")
+    assert page.evaluate("sessionStorage.getItem('hearts-run')") == "r1"
+    with page.expect_event("framenavigated"):
+        page.locator("#logout").click()
+    page.locator("#connection.ready").wait_for()
+    assert page.evaluate("sessionStorage.getItem('hearts-run')") is None
+    assert page.evaluate("subscriptions") == []
+
+
+def test_usage_stays_with_each_answer(playground):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    page.locator("#mode").select_option("openai")
+    rows = page.locator(".answer .answer-usage")
+    for index, (model, tokens, ms, cost) in enumerate(
+        [("gpt-6-luna", 120, 850, 0.000052), ("gpt-6.1-terra", 1708, 3650, 0.0011502)], start=1
+    ):
+        view["run_id"] = f"r{index}"
+        start(page, f"질문 {index}")
+        expect(rows).to_have_count(index - 1)
+        usage = {
+            "total_requests": 1,
+            "agent_calls": 1,
+            "browser_calls": 0,
+            "retries": 0,
+            "input_tokens": tokens,
+            "output_tokens": 78,
+            "estimated_cost_usd": cost,
+            "standard_cost_usd": 0.000051 if index == 1 else 0.002098,
+            "cache_read_tokens": 0 if index == 1 else 1024,
+            "cache_write_tokens": 40 if index == 1 else 100,
+            "cache_savings_usd": -0.000001 if index == 1 else 0.0009478,
+            "models": [{"model_id": model, "requests": 1, "estimated_cost_usd": cost}],
+        }
+        emit(
+            page,
+            "result",
+            {
+                "run_id": view["run_id"],
+                "status": "completed",
+                "message": f"답변 {index}",
+                "summary": {"bedrock": usage, "duration_ms": ms, "tool_calls": 0},
+            },
+        )
+    expect(rows).to_have_count(2)
+    expect(rows.first.locator("span")).to_have_text(
+        [
+            "gpt-6-luna",
+            "198 토큰",
+            "850 ms",
+            "캐시 적용 예상 비용 $0.000052",
+            "캐시 추가 비용 $0.000001",
+        ]
+    )
+    expect(rows.last.locator("span")).to_have_text(
+        [
+            "gpt-6.1-terra",
+            "1,786 토큰",
+            "3.65 s",
+            "캐시 적용 예상 비용 $0.0011502",
+            "캐시 절감 $0.0009478",
+        ]
+    )
+    expect(page.locator("#estimatedCost")).to_have_text("$0.0011502")
+    expect(page.locator("#cacheDetails")).to_have_text(
+        "캐시 읽기 1,024 · 쓰기 100 토큰 · 캐시 미적용 시 $0.002098 · 캐시 절감 $0.0009478"
+    )
+    assert rows.evaluate_all("rows => rows.every(el => el.scrollWidth <= el.clientWidth)")
+    expect(page.locator("#modelBreakdown strong")).to_have_text("gpt-6.1-terra")
+    page.locator("#reset").click()
+    expect(rows).to_have_count(0)
+
+
+def test_cached_answer_shows_standard_price_for_the_whole_run(playground):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    page.locator("#mode").select_option("openai")
+    start(page, "두 일정을 비교해 줘")
+    usage = {
+        "total_requests": 2,
+        "agent_calls": 2,
+        "browser_calls": 0,
+        "retries": 0,
+        "input_tokens": 24,
+        "output_tokens": 8,
+        "estimated_cost_usd": None,
+        "standard_cost_usd": 0.0000352,
+        "models": [
+            {"model_id": "gpt-6-luna", "requests": 1, "estimated_cost_usd": 0.0000032},
+            {"model_id": "gpt-6.1-terra", "requests": 1, "estimated_cost_usd": None},
+        ],
+    }
+    emit(page, "result", {"status": "completed", "message": "답변", "summary": {"bedrock": usage}})
+    expect(page.locator(".answer-cost")).to_have_text("예상 비용 미확인")
+    expect(page.locator(".answer-cache")).to_have_text("캐시 미적용 시 $0.0000352")
+    expect(page.locator("#estimatedCost")).to_have_text("미확인")
+    expect(page.locator("#cacheDetails")).to_have_text("캐시 미적용 시 $0.0000352")
+    assert page.locator(".answer-usage").evaluate("el => el.scrollWidth <= el.clientWidth")
+
+
+def test_multiple_models_and_missing_usage(playground):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    page.locator("#mode").select_option("openai")
+    start(page, "여러 도구를 사용하는 요청")
+    models = ["gpt-6-luna", "gpt-6.1-terra", "global.amazon.nova-2-lite-v1:0"]
+    emit(
+        page,
+        "result",
+        {
+            "status": "completed",
+            "message": "답변",
+            "summary": {
+                "duration_ms": 2010,
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "bedrock": {
+                    "total_requests": 3,
+                    "agent_calls": 2,
+                    "browser_calls": 1,
+                    "retries": 0,
+                    "models": [{"model_id": model, "requests": 1} for model in models],
+                },
+            },
+        },
+    )
+    row = page.locator(".answer-usage")
+    expect(row.locator(".answer-model")).to_have_text(models)
+    expect(row).to_contain_text("토큰 미확인")
+    expect(row.locator(".answer-cost")).to_have_text("예상 비용 미확인")
+    assert row.evaluate("el => el.scrollWidth <= el.clientWidth")
+
+
+@pytest.mark.parametrize(
+    ("mode", "calls", "label", "tokens", "cost"),
+    [
+        ("mock", 1, "Mock", "0 토큰", "$0.00"),
+        ("openai", 0, "모델 호출 없음", "0 토큰", "$0.00"),
+        ("openai", 1, "모델 미확인", "토큰 미확인", "미확인"),
+    ],
+)
+def test_answer_without_model_breakdown(playground, mode, calls, label, tokens, cost):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    page.locator("#mode").select_option(mode)
+    start(page, "질문")
+    emit(
+        page,
+        "result",
+        {
+            "status": "completed",
+            "message": "답변",
+            "summary": {"model_calls": calls, "duration_ms": 0},
+        },
+    )
+    expect(page.locator(".answer-usage span")).to_have_text(
+        [label, tokens, "0 ms", f"예상 비용 {cost}"]
+    )
+    expect(page.locator(".budget-alert")).to_have_count(0)
+
+
+@pytest.mark.parametrize(("scope", "label"), [("key", "이 API 키"), ("user", "내 계정")])
+def test_budget_alerts_stay_with_answers_even_when_blocked_before_send(playground, scope, label):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    page.locator("#mode").select_option("openai")
+    start(page, "첫 질문")
+    emit(
+        page,
+        "result",
+        {
+            "status": "completed",
+            "message": "첫 답변",
+            "summary": {
+                "model_calls": 1,
+                "budget_alerts": [{"scope": scope, "status": "warning"}],
+            },
+        },
+    )
+    start(page, "두 번째 질문")
+    emit(
+        page,
+        "result",
+        {
+            "status": "failed",
+            "message": "추가 호출을 중단했습니다.",
+            "summary": {
+                "model_calls": 0,
+                "failure_code": "BUDGET_EXCEEDED",
+                "budget_alerts": [
+                    {"scope": "server", "status": "exhausted"},
+                    {"scope": scope, "status": "insufficient"},
+                ],
+            },
+        },
+    )
+    answers = page.locator(".answer")
+    expect(answers.first.locator(".budget-alert")).to_contain_text(f"{label} · 오늘 예산을 80%")
+    expect(answers.last.locator(".budget-alert")).to_contain_text(
+        ["서버 전체 · 오늘 예산 한도에 도달", f"{label} · 오늘 남은 예산"]
+    )
+    expect(answers.last.locator(".answer-cost")).to_have_text("예상 비용 $0.00")
+    assert answers.evaluate_all("rows => rows.every(el => el.scrollWidth <= el.clientWidth)")
 
 
 @pytest.mark.parametrize("choice", [True, False])
@@ -145,6 +551,25 @@ def test_answer_card_restores_only_run_and_never_sends_approval(playground, choi
         expect(card).to_contain_text("실행 한도 초과")
         expect(text).to_have_value(" 화요일 ")
         expect(submit).to_be_enabled()
+    # 답변 저장과 최초 재조회가 모두 실패해도 POST를 자동 반복하지 않는다.
+    failed = []
+
+    def unavailable(route):
+        failed.append(route.request.method)
+        route.fulfill(status=503, json={"detail": "저장 미확인"})
+
+    page.route("**/runs/r1/answer", unavailable, times=1)
+    page.route("**/runs/r1", unavailable, times=1)
+    submit.click()
+    expect(card).to_contain_text("답변 접수 여부를 확인")
+    expect(submit).to_be_disabled()
+    expect(card).to_contain_text("아직 답변이 접수되지 않았습니다.")
+    assert failed == ["POST", "GET"] and not answers
+    if choice:
+        expect(card.get_by_label("화요일")).to_be_checked()
+    else:
+        expect(text).to_have_value(" 화요일 ")
+    expect(submit).to_be_enabled()
     submit.click()
     expect(card).to_have_count(0)
     expect(page.locator(".progress-preview")).to_contain_text("재개 중")
@@ -165,6 +590,7 @@ def test_generic_approval_card(playground):
     )
     start(page, "회의실 변경")
     view.update(
+        mode="mock",
         status="waiting_approval",
         progress_preview={"title": "승인 대기", "stage": "waiting_approval"},
         approval={
@@ -179,6 +605,10 @@ def test_generic_approval_card(playground):
     emit(page, "approval", event)
     card = page.locator(".approval-preview")
     expect(card).to_contain_text("변경 전 A")
+    assert page.evaluate("({...localStorage})") == {"hearts-run": "r1"}
+    page.evaluate("sessionStorage.removeItem('hearts-run')")
+    reload_playground(page)
+    expect(card).to_have_count(1)
     expect(card).to_contain_text("변경 후 <b>B</b>")
     expect(card).not_to_contain_text("hidden-id")
     memo = card.get_by_label("목적")
@@ -197,6 +627,138 @@ def test_generic_approval_card(playground):
     expect(card).to_contain_text("팀 회의")
     expect(page.locator(".progress-preview")).to_contain_text("재개 중")
     assert decisions == [{"approval_id": "a1", "approve": True, "edits": {"memo": "팀 회의"}}]
+
+
+@pytest.mark.parametrize(
+    ("reason", "warning", "button", "approve"),
+    [
+        ("unconfirmed_decision", "취소했는지 확인할 수 없습니다", "확인 후 실행", True),
+        ("unknown_outcome", "다시 실행하면 중복", "재시도 안 함", False),
+        ("unknown_outcome", "다시 실행하면 중복", "재시도 승인", True),
+    ],
+)
+def test_recovery_requires_new_explicit_decision(playground, reason, warning, button, approve):
+    from playwright.sync_api import expect
+
+    page, view, decisions = playground
+    start(page, "회의실 변경")
+    preview = ApprovalPreview(
+        title="회의실 변경",
+        fields=(ApprovalField(label="회의실", value="B", before="A"),),
+        inputs=(ApprovalInput(key="memo", label="목적", max_length=20),),
+        notice="예약 내용을 확인하세요.",
+    )
+    view.update(
+        mode="mock",
+        status="waiting_approval",
+        approval={
+            "approval_id": "old",
+            "status": "pending",
+            "expires_at": "2030-04-08T12:00:00Z",
+            "action": {"tool_name": "move_room", "arguments": {"memo": "회의", "id": "hidden-id"}},
+            "preview": preview.model_dump(mode="json"),
+        },
+    )
+    emit(page, "approval", {"approval_id": "old"})
+    card = page.locator(".approval-preview")
+    expect(card.get_by_label("목적")).to_have_value("회의")
+    view["approval"].update(approval_id="fresh", recovery_reason=reason)
+    # SSE 재연결 중 새 승인안을 조회하면 이전 승인 버튼을 제거한다.
+    page.evaluate("() => stream.onerror()")
+    expect(card).to_have_count(1)
+    expect(card.get_by_role("alert")).to_contain_text(warning)
+    expect(card.locator("textarea")).to_have_count(0)
+    reload_playground(page)
+    with page.expect_response("**/runs/r1"):
+        emit(page, "approval", {"approval_id": "fresh"})
+    expect(card).to_have_count(1)
+    expect(card.get_by_role("alert")).to_contain_text(warning)
+    expect(card).to_contain_text("예약 내용을 확인하세요.")
+    expect(card.get_by_text("회의", exact=True)).to_be_visible()
+    expect(card).not_to_contain_text("hidden-id")
+    assert page.evaluate("({...localStorage})") == {"hearts-run": "r1"}
+    assert not decisions
+    card.get_by_role("button", name=button, exact=True).click()
+    expect(card).to_contain_text("승인함" if approve else "거절함")
+    expect(card.get_by_role("button")).to_have_count(0)
+    assert decisions == [{"approval_id": "fresh", "approve": approve}]
+
+
+def test_stale_phone_decision_refreshes_without_redial(playground):
+    from playwright.sync_api import expect
+
+    page, view, decisions = playground
+    start(page, "전화 요청")
+    view.update(
+        status="waiting_approval",
+        approval={
+            "approval_id": "old",
+            "status": "pending",
+            "expires_at": "2030-04-08T12:00:00Z",
+            "action": {
+                "tool_name": "make_phone_call",
+                "operation_id": "c1",
+                "arguments": {"phone_number": "020000000", "objective": "예약"},
+            },
+        },
+    )
+    emit(page, "approval", {"approval_id": "old"})
+    card = page.locator(".approval-preview")
+    dial = card.get_by_role("button", name="전화 걸기")
+    expect(dial).to_be_visible()
+    view["approval"].update(approval_id="fresh", recovery_reason="unknown_outcome")
+    page.route("**/runs/r1/decision", lambda route: route.fulfill(status=409, json={}), times=1)
+    dial.click()
+    expect(card.get_by_role("alert")).to_contain_text("등록된 통화는 다시 걸지 않고 결과만 조회")
+    expect(dial).to_have_count(0)
+    assert not decisions
+    card.get_by_role("button", name="재시도 안 함").click()
+    expect(card).to_contain_text("거절함")
+    assert decisions == [{"approval_id": "fresh", "approve": False}]
+
+
+@pytest.mark.parametrize("restore_run", [True, False])
+def test_reload_follows_an_active_call_once_after_run_cancellation(playground, restore_run):
+    from playwright.sync_api import expect
+
+    page, view, decisions = playground
+    page.route(
+        "**/config",
+        lambda route: route.fulfill(json={"default_mode": "mock", "phone_enabled": True}),
+    )
+    if restore_run:
+        start(page, "전화 상태 확인")
+        view.update(
+            mode="mock",
+            status="cancelled",
+            message="실행 중지",
+            approval={
+                "approval_id": "a1",
+                "status": "approved",
+                "action": {"tool_name": "make_phone_call", "operation_id": "c1", "arguments": {}},
+            },
+        )
+    page.evaluate("sessionStorage.setItem('hearts-call', 'c1')")
+    requests = []
+
+    def respond(route):
+        requests.append((route.request.method, urlsplit(route.request.url).path))
+        route.fulfill(
+            json={
+                "id": "c1",
+                "approval": "consumed",
+                "destination": "020000000",
+                "details": {},
+                "status": "CONNECTED",
+                "finished": False,
+            }
+        )
+
+    page.route("**/phone-calls/**", respond)
+    reload_playground(page)
+    expect(page.get_by_role("button", name="전화 끊기")).to_have_count(1)
+    assert requests == [("GET", "/phone-calls/c1")]
+    assert not decisions
 
 
 def test_old_phone_draft_can_be_rejected_without_edits(playground):
@@ -289,3 +851,199 @@ def test_run_previews_and_cited_sources(playground):
     assert page.evaluate(
         "document.querySelector('#messages').scrollWidth <= document.querySelector('#messages').clientWidth"
     )
+
+
+def test_my_activity_only_shows_safe_fields_and_deletes_one_item(playground):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    removed = []
+    item = {
+        "activity_id": "activity-1",
+        "finished_at": "2026-01-01T08:00:00Z",
+        "source": "user",
+        "status": "completed",
+        "last_approval": "approved",
+        "actions": [{"kind": "전화 발신", "outcome": "unknown"}],
+        "message": "synthetic-private",
+    }
+
+    def handle(route):
+        if route.request.method == "DELETE":
+            removed.append(urlsplit(route.request.url).path)
+            return route.fulfill(status=204)
+        route.fulfill(json={"items": [] if removed else [item], "has_more": False})
+
+    page.route("**/runs/activities**", handle)
+    page.get_by_role("button", name="내 활동").click()
+    panel = page.get_by_role("dialog")
+    expect(panel).to_contain_text("전화 발신 · 미확인")
+    expect(panel).not_to_contain_text("synthetic-private")
+    assert page.evaluate("document.body.scrollWidth <= innerWidth")
+    page.once("dialog", lambda dialog: dialog.dismiss())
+    panel.get_by_role("button", name="활동 삭제").click()
+    assert not removed
+    page.once("dialog", lambda dialog: dialog.accept())
+    panel.get_by_role("button", name="활동 삭제").click()
+    expect(panel).to_contain_text("표시할 활동이 없습니다")
+    assert removed == ["/runs/activities/activity-1"]
+    page.keyboard.press("Escape")
+    expect(panel).to_be_hidden()
+    expect(page.locator("#detail")).to_be_empty()
+
+
+@pytest.mark.parametrize(
+    ("viewer", "team", "path"),
+    [
+        ("member", False, "/runs/usage?days="),
+        ("reader", False, "/runs/usage?days="),
+        ("reader", True, "/runs/usage/team?days="),
+        ("admin", True, "/admin/developer/keys?usage_days="),
+    ],
+)
+def test_key_usage_dialog(playground, viewer, team, path):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    origin = "https://playground.example.invalid"
+    admin = viewer == "admin"
+    base = "/admin" if admin else ""
+    config = dict(
+        default_mode="mock",
+        shared=True,
+        web_session=not admin,
+        developer_keys=admin,
+        team_usage=viewer == "reader",
+        tools=[],
+        system_prompt="테스트",
+        max_model_calls=2,
+        max_tool_calls=1,
+    )
+    total = dict(
+        requests=2,
+        retries=1,
+        input_tokens=1000,
+        output_tokens=400,
+        total_tokens=1400,
+        cache_read_tokens=500,
+        cache_write_tokens=0,
+        estimated_cost_usd=0.002525,
+        cache_savings_usd=0.000475,
+        missing_usage_requests=0,
+        unpriced_requests=0,
+    )
+    report = dict(
+        start_date="2026-01-01",
+        end_date="2026-01-30",
+        persistent=True,
+        total=total,
+        models=[dict(model_id="gpt-6.1-terra", **total)],
+        daily_budget=dict(
+            limit_usd=0.0025,
+            spent_usd=0.002,
+            reserved_usd=0.0001,
+            remaining_usd=0.0004,
+            status="warning",
+        ),
+        # 응답에 실려 오더라도 관리자 화면에만 표시한다.
+        background_daily_budget=dict(
+            limit_usd=0.0012,
+            spent_usd=0.0004,
+            reserved_usd=0.0001,
+            remaining_usd=0.0007,
+            status="ok",
+        ),
+    )
+    if team:
+        key_id = "12345678-test" if admin else "12345678"
+        report["keys"] = [dict(developer="개발자", id=key_id, usage=total)]
+        if not admin:
+            report.pop("daily_budget")
+    if admin:
+        report["keys"][0]["daily_budget"] = dict(
+            limit_usd=0, spent_usd=0, reserved_usd=0, remaining_usd=0, status="exhausted"
+        )
+        page.route("**/admin/", lambda route: route.fulfill(path=WEB / "index.html"))
+    page.route("**" + base + "/config", lambda route: route.fulfill(json=config))
+    page.route(origin + path + "30", lambda route: route.fulfill(json=report))
+    page.route(
+        origin + path + "7",
+        lambda route: route.fulfill(
+            json=report
+            | {
+                "total": dict(
+                    total,
+                    estimated_cost_usd=None,
+                    unpriced_requests=1,
+                    known_cost_usd=0.001,
+                    missing_usage_requests=1,
+                )
+            }
+        ),
+    )
+    page.route(
+        origin + path + "1", lambda route: route.fulfill(status=503, json={"detail": "조회 실패"})
+    )
+    page.goto(origin + base + "/")
+    page.locator("#connection.ready").wait_for()
+    page.locator("#settings").click()
+    personal = page.get_by_role("button", name="내 API 키 사용량")
+    shared = page.get_by_role("button", name="팀 API 키 사용량")
+    expect(personal).to_have_count(int(not admin))
+    expect(shared).to_have_count(int(viewer != "member"))
+    expect(page.get_by_role("button", name="팀 API 키 관리")).to_have_count(int(admin))
+    with page.expect_request(origin + path + "30") as request:
+        (shared if team else personal).click()
+    assert request.value.method == "GET"
+    panel = page.locator(".usage-report")
+    expect(panel).to_contain_text("1,400")
+    expect(panel).to_contain_text("gpt-6.1-terra")
+    expect(panel).to_contain_text("캐시 절감 $0.000475")
+    expect(panel.get_by_text("개발자 · 12345678", exact=True)).to_have_count(int(team))
+    budget = panel.locator(".daily-budget").first
+    if team and not admin:
+        expect(budget).to_have_count(0)
+    else:
+        expect(budget).to_contain_text(("서버 전체" if admin else "내 API 키") + " · 오늘 예산")
+        expect(budget).to_contain_text("한도 $0.0025 · 사용 $0.002 · 예약 $0.0001 · 잔액 $0.0004")
+        expect(budget).to_contain_text("80% 이상")
+    background = panel.locator(".daily-budget").filter(has_text="백그라운드 · 오늘 예산")
+    if admin:
+        expect(panel.locator(".usage-summary")).to_contain_text("개인 키 합산 예상 비용")
+        expect(panel.locator(".daily-budget").nth(1)).to_contain_text("백그라운드 · 오늘 예산")
+        expect(background).to_contain_text(
+            "한도 $0.0012 · 사용 $0.0004 · 예약 $0.0001 · 잔액 $0.0007"
+        )
+        expect(background).to_contain_text("서버 전체 예산에 포함")
+        expect(background).to_contain_text("최대 $0.0004")
+        expect(panel.locator(".usage-item .daily-budget")).to_contain_text("오늘 한도 도달")
+    else:
+        expect(background).to_have_count(0)
+        expect(panel).not_to_contain_text("서버 전체")
+    assert panel.evaluate("element => element.scrollWidth <= element.clientWidth")
+    panel.get_by_role("button", name="최근 7일").click()
+    expect(panel).to_contain_text("비용 미확인 1건")
+    if admin or not team:
+        expect(budget).to_contain_text("잔액 $0.0004")
+    if admin:
+        expect(background).to_contain_text("잔액 $0.0007")
+    panel.get_by_role("button", name="오늘").click()
+    expect(panel).to_contain_text("조회 실패")
+    expect(panel.locator(".usage-summary, .usage-item, .daily-budget")).to_have_count(0)
+
+    if admin:
+        report.pop("daily_budget")
+        report["background_daily_budget"].update(
+            spent_usd=0.0012, reserved_usd=0, remaining_usd=0, status="exhausted"
+        )
+        panel.get_by_role("button", name="최근 30일").click()
+        expect(background).to_contain_text("추가 백그라운드 모델 호출이 차단됩니다.")
+        expect(background).not_to_contain_text("서버 전체")
+        report["background_daily_budget"].update(limit_usd=0, spent_usd=0)
+        panel.get_by_role("button", name="최근 7일").click()
+        expect(background).to_contain_text("백그라운드 모델 호출이 꺼져 있습니다.")
+        expect(background).not_to_contain_text("오늘 한도 도달")
+        report.pop("background_daily_budget")
+        panel.get_by_role("button", name="최근 30일").click()
+        expect(panel).to_contain_text("1,400")
+        expect(background).to_have_count(0)

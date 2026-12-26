@@ -44,6 +44,52 @@ async def send_twice(client, run, approve):
     assert sorted(response.status_code for response in results) == [200, 409]
 
 
+def test_only_owner_can_retry_unknown_operation_once(reopen, monkeypatch):
+    bank = Bank()
+    bank.block = True
+    owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+    other = owner.model_copy(update={"user_id": uuid4()})
+    model = script([call(amount=3)], "완료")
+    use(monkeypatch, model, bank.spec(recover=False))
+
+    async def scenario():
+        async with reopen() as storage:
+            run = runs.Run("보내 줘", "mock", owner, storage=storage)
+            await run.worker
+            assert run.decide(ApprovalStatus.APPROVED)
+            await until(lambda: bank.sent)
+            await run.suspend()
+
+        bank.block = False
+        async with reopen() as storage:
+            restarted = (await runs.restore_runs(storage, None))[run.id]
+            await until(lambda: restarted.waiting or restarted.result)
+            assert restarted.waiting and not restarted.active
+            approval = restarted.approval
+            assert approval.recovery_reason == "unknown_outcome"
+            assert approval.approval_id != run.approval.approval_id
+            assert approval.action == run.approval.action
+            await restarted.suspend()
+
+        async with reopen() as storage:
+            restored = await runs.restore_runs(storage, None)
+            pending = restored[run.id]
+            assert pending.waiting and pending.approval == approval
+            async with client_for(other, storage, restored) as client:
+                assert (await client.get(f"/runs/{run.id}")).status_code == 404
+                assert (await decide(client, pending, True)).status_code == 404
+            async with client_for(owner, storage, restored) as client:
+                assert (await decide(client, run, True)).status_code == 409
+                assert bank.sent == [approval.action] and model.ainvoke.await_count == 1
+                await send_twice(client, pending, True)
+                await pending.worker
+                assert pending.result.status == TaskStatus.COMPLETED
+                assert bank.sent == [approval.action, approval.action]
+                assert not await runs.restore_runs(storage, None)
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=20))
+
+
 def test_decisions_and_new_requests_compete_with_restored_work(reopen, monkeypatch):
     bank = Bank()
     owner = Scope(user_id=uuid4(), assistant_id=uuid4())

@@ -10,6 +10,8 @@ from typing import Literal
 
 import httpx
 
+from app.core.usage import log_phase
+
 logger = logging.getLogger(__name__)
 VoiceCharacter = Literal["woman", "man"]
 VOICE_IDS: dict[VoiceCharacter, str] = {
@@ -142,29 +144,30 @@ class VoiceOutput:
                     if number > MAX_SYNTHESIS_CALLS or len(text) > 3000:
                         raise ValueError("음성 합성 한도 초과")
                     before = remaining
-                    async with client.stream(
-                        "POST",
-                        f"{self.voice_id}/stream",
-                        params={"output_format": f"pcm_{SAMPLE_RATE}"},
-                        json={"text": text, "model_id": "eleven_v4"},
-                    ) as response:
-                        response.raise_for_status()
-                        # 네트워크 청크는 16비트 샘플 중간에서도 끊길 수 있다.
-                        async for data in response.aiter_bytes(chunk_size=CHUNK_BYTES):
-                            if len(data) % 2:
-                                raise ValueError("잘못된 PCM 음성 응답")
-                            remaining -= len(data)
-                            if remaining < 0:
-                                raise ValueError("음성 크기 한도 초과")
-                            self.emit(
-                                "audio",
-                                sentence_id=number,
-                                format="pcm_s16le",
-                                sample_rate=SAMPLE_RATE,
-                                audio=base64.b64encode(data).decode("ascii"),
-                            )
-                    if remaining == before:
-                        raise ValueError("빈 음성 응답")
+                    with log_phase("speech"):
+                        async with client.stream(
+                            "POST",
+                            f"{self.voice_id}/stream",
+                            params={"output_format": f"pcm_{SAMPLE_RATE}"},
+                            json={"text": text, "model_id": "eleven_v4"},
+                        ) as response:
+                            response.raise_for_status()
+                            # 네트워크 청크는 16비트 샘플 중간에서도 끊길 수 있다.
+                            async for data in response.aiter_bytes(chunk_size=CHUNK_BYTES):
+                                if len(data) % 2:
+                                    raise ValueError("잘못된 PCM 음성 응답")
+                                remaining -= len(data)
+                                if remaining < 0:
+                                    raise ValueError("음성 크기 한도 초과")
+                                self.emit(
+                                    "audio",
+                                    sentence_id=number,
+                                    format="pcm_s16le",
+                                    sample_rate=SAMPLE_RATE,
+                                    audio=base64.b64encode(data).decode("ascii"),
+                                )
+                        if remaining == before:
+                            raise ValueError("빈 음성 응답")
                     self.emit("audio_end", sentence_id=number)
         except Exception as exc:
             # 다른 모델로 재시도하지 않고 텍스트 생성만 계속한다. 오류 본문은 노출하지 않는다.
