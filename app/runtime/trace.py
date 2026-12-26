@@ -99,13 +99,30 @@ class RunTrace:
         if saved is None:
             self.emit(AgentEventType.TASK_STARTED)
         else:
-            for name in COUNTERS:
-                setattr(self, name, saved[name])
-            if saved.get("bedrock") is not None:
-                self.usage = UsageTracker(saved["bedrock"], log=self.log)
-            now = self.started_at
-            self.started_at = datetime.fromisoformat(saved["started_at"])
-            self.started -= (now - self.started_at).total_seconds()
+            try:
+                self._restore(saved)
+            except (KeyError, TypeError, AttributeError, OverflowError) as exc:
+                raise ValueError("실행 추적 기록을 복원할 수 없습니다.") from exc
+
+    def _restore(self, saved: dict[str, Any]) -> None:
+        # 이전 버전에는 로그 순번과 단계별 호출 수가 없다. 잘못된 값은 작업을
+        # 재개한 후 첫 집계에서 실패하지 않도록 복원 시 검사한다.
+        for name in (*COUNTERS, "log_sequence", "step_model_calls"):
+            count = saved.get(name, 0)
+            if name == "throttle_wait":
+                if type(count) not in (int, float) or not 0 <= count < float("inf"):
+                    raise ValueError("잘못된 대기 시간")
+            elif type(count) is not int or count < 0:
+                raise ValueError("잘못된 실행 집계")
+        for name in COUNTERS:
+            setattr(self, name, saved[name])
+        if saved.get("bedrock") is not None:
+            if not isinstance(saved["bedrock"], dict):
+                raise ValueError("잘못된 모델 사용량")
+            self.usage = UsageTracker(saved["bedrock"], log=self.log)
+        now = self.started_at
+        self.started_at = datetime.fromisoformat(saved["started_at"])
+        self.started -= (now - self.started_at).total_seconds()
 
     def with_progress(self, update):
         """노드 결과와 같은 체크포인트에 저장한다. ToolNode의 Command 목록도 유지한다."""

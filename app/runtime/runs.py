@@ -162,7 +162,7 @@ class RunRecord(BaseModel):
     approval: Approval | None
     clarification: Clarification | None = None
     answer: ClarificationAnswer | None = None
-    waiting: bool
+    waiting: bool = Field(strict=True)
     events: list[str]
     lookups: list[Lookup]
     trace: dict[str, Any] | None
@@ -175,6 +175,36 @@ class RunRecord(BaseModel):
     search: web_search.SearchPreview | None = None
     # 기존 승인 대기 기록에는 표시 정보가 없다.
     previews: RunPreviews = Field(default_factory=RunPreviews)
+
+    @classmethod
+    def for_restore(cls, key: str, value: dict, updated_at: datetime) -> "RunRecord | None":
+        """정상 종료 표시만 정리 대상으로 돌려준다. 손상된 행은 덮어쓰지 않는다."""
+        if isinstance(value, dict) and "terminal" in value:
+            if len(value) != 1 or value["terminal"] not in (
+                TaskStatus.COMPLETED,
+                TaskStatus.PARTIAL_FAILED,
+                TaskStatus.FAILED,
+                TaskStatus.CANCELLED,
+            ):
+                raise ValueError("잘못된 종료 표시")
+            return None
+
+        record = cls.model_validate(value)
+        if str(record.run_id) != key:
+            raise ValueError("실행 ID 불일치")
+        approval = record.approval
+        question = record.clarification
+        awaiting_approval = approval is not None and approval.status == ApprovalStatus.PENDING
+        awaiting_answer = question is not None and question.status == "pending"
+        if awaiting_approval + awaiting_answer != int(record.waiting):
+            raise ValueError("실행 대기 상태 불일치")
+
+        # 구버전 승인도 마지막 저장 후 30분까지만 허용한다. 재시작으로 기한을 늘리지 않는다.
+        if awaiting_approval:
+            deadline = updated_at + APPROVAL_TTL
+            if approval.expires_at > deadline:
+                record.approval = approval.model_copy(update={"expires_at": deadline})
+        return record
 
 
 def build_model(mode: Mode | BedrockPreset):
@@ -267,7 +297,8 @@ class Run:
         self._cancellation: asyncio.Task | None = None
 
     @classmethod
-    def restore(cls, record: RunRecord, phone: PhoneService | None, storage: Storage) -> "Run":
+    def from_record(cls, record: RunRecord, phone: PhoneService | None, storage: Storage) -> "Run":
+        """저장된 값만 읽는다. 모든 복원 정보가 유효할 때까지 작업을 예약하지 않는다."""
         run = cls.__new__(cls)
         run._setup(record.run_id, record.task, record.mode, record.voice_character, phone, storage)
         run.request_id = record.request_id
@@ -286,15 +317,11 @@ class Run:
         run.approval = record.approval
         run.clarification = record.clarification
         run.answer = record.answer
+        run.waiting = record.waiting
         run.memory_note = conversation.safe_note(record.memory_note)
         run.memory_plan = record.memory_plan
         if record.trace is not None:
             run.trace = run._trace(record.trace)
-            run.trace.log.event("task", "restored")
-        if record.waiting:
-            run._wait_for_input()
-        else:
-            run._launch(restoring=True)
         return run
 
     def _trace(self, saved=None) -> RunTrace:
@@ -1136,15 +1163,29 @@ async def restore_runs(storage: Storage, phone: PhoneService | None) -> dict[UUI
         if len(page) < 1000:
             break
     for item in sorted(items, key=lambda item: item.created_at):
-        if "terminal" in item.value:
+        try:
+            run_id = UUID(item.key)
+            if str(run_id) != item.key:
+                raise ValueError
+        except (ValueError, TypeError, AttributeError):
+            logger.warning("실행 ID 형식 오류로 복원에서 제외했습니다.")
+            continue
+        # 저장소 조회와 실행 예약 오류는 행 오류로 삼키지 않는다. 읽을 수 없는 행은
+        # 원본과 보관 기한을 유지하고, 로그에 키 이외의 저장 내용이나 예외를 싣지 않는다.
+        try:
+            record = RunRecord.for_restore(item.key, item.value, item.updated_at)
+            run = Run.from_record(record, phone, storage) if record is not None else None
+        except ValueError:
+            RunLog(run_id, run_id).event("checkpoint", "stopped")
+            continue
+        if run is None:
             await _cleanup(storage, item.key)
             continue
-        record = RunRecord.model_validate(item.value)
-        if record.waiting and record.approval and record.approval.status == ApprovalStatus.PENDING:
-            # 구버전 승인도 마지막 저장 후 30분까지만 허용한다. 재시작으로 기한을 늘리지 않는다.
-            deadline = item.updated_at + APPROVAL_TTL
-            if record.approval.expires_at > deadline:
-                record.approval = record.approval.model_copy(update={"expires_at": deadline})
-        run = Run.restore(record, phone, storage)
+        if run.trace is not None:
+            run.trace.log.event("task", "restored")
+        if run.waiting:
+            run._wait_for_input()
+        else:
+            run._launch(restoring=True)
         runs[run.id] = run
     return runs

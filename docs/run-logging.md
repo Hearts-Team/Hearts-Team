@@ -94,6 +94,10 @@ uv run --locked pytest -q -m 'not runtime_db' tests/runtime/test_logging.py --lo
 
 종료 후 그래프나 종료 표시 삭제에 실패하면 `stage=cleanup`, `status=failed`, `error_code=CLEANUP_FAILED`가 남습니다. 예를 들어 `task.completed → cleanup.failed`는 답변이 완료됐지만 저장소 정리가 남았다는 뜻입니다. 다음 기동 때 종료 표시가 남아 있으면 정리만 다시 시도합니다. 이때도 실패하면 새 `segment_id`로 기록합니다. 종료 표시에는 업무 ID가 없어 재기동 후 정리 로그는 `task_id`에도 `run_id`를 사용합니다. 원래 실행은 `run_id`로 찾으세요.
 
+단계형 도구가 `plan`이나 `action` 도중 제한 시간을 넘기면 `status=failed`, `error_code=TIMEOUT`이 남습니다. 시작 전에 이미 기한이 지났다면 같은 로그를 남기고 해당 동작을 건너뜁니다. 사용자가 취소하면 해당 단계에 `status=cancelled`만 남습니다. 서버 종료로 작업이 중단된 경우에도 단계가 취소될 수 있으므로 같은 실행의 `task.cancelled` 또는 `task.suspended`를 함께 확인하세요.
+
+재시작 때 `checkpoint.stopped`가 보이면 [복원 검사](development.md#실행-상태-저장)에서 제외된 기록입니다. 이때는 저장된 업무 ID를 신뢰할 수 없어 `task_id`에도 저장소의 실행 UUID를 씁니다. 실행 ID 형식까지 잘못된 경우에는 식별자 없는 경고만 남습니다.
+
 ## 키별 모델 사용량
 
 Playground와 API에서는 [키별 사용량 조회](developer-api.md#api-키별-모델-사용량)를 사용합니다. 아래 명령은 진단 로그를 분석할 때만 쓰며, 두 집계의 가명은 서로 다릅니다.
