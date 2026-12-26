@@ -226,7 +226,7 @@ def test_default_terra_round_trip_with_tool_and_usage(client, api):
         (404, "model_not_found", "OPENAI_ACCESS"),
     ],
 )
-def test_no_hanging_or_leaking_on_rejection(client, api, status, code, failure):
+def test_no_hanging_or_leaking_on_rejection(client, api, status, code, failure, run_logs):
     sent, responses = api
     responses.append(
         {
@@ -238,6 +238,13 @@ def test_no_hanging_or_leaking_on_rejection(client, api, status, code, failure):
     result = run(client)
     assert result["status"] == "failed" and result["summary"]["failure_code"] == failure
     assert len(sent) == 1
+    events = run_logs()
+    assert "offline-test" not in json.dumps(events)
+    (attempt,) = [e for e in events if e["stage"] == "llm"]
+    if code == "rate_limit_exceeded":
+        assert (attempt["status"], attempt["error_code"]) == ("throttled", "OPENAI_THROTTLED")
+    else:
+        assert (attempt["status"], attempt["error_code"]) == ("failed", failure)
 
 
 def test_transient_limit_retries_only_the_model_step(client, api, monkeypatch, tmp_path):
@@ -271,7 +278,7 @@ def test_transient_limit_retries_only_the_model_step(client, api, monkeypatch, t
         )
 
 
-def test_openai_outage_after_tool_retries_only_the_answer(client, api, monkeypatch):
+def test_openai_outage_after_tool_retries_only_the_answer(client, api, monkeypatch, run_logs):
     monkeypatch.setattr("app.runtime.runs.BEDROCK_THROTTLE_DELAYS", (0,))
     monkeypatch.setattr("app.core.throttling.random.random", lambda: 0.0)
     sent, responses = api
@@ -285,6 +292,12 @@ def test_openai_outage_after_tool_retries_only_the_answer(client, api, monkeypat
     result = run(client)
     assert result["status"] == "completed" and len(result["lookups"]) == 1
     assert len(sent) == 3 and sent[1]["input"] == sent[2]["input"]
+    attempts = [e for e in run_logs() if e["stage"] == "llm"]
+    assert [(e["attempt"], e["status"], e.get("error_code")) for e in attempts] == [
+        (1, "completed", None),
+        (1, "failed", "MODEL_UNAVAILABLE"),
+        (2, "completed", None),
+    ]
     usage = result["summary"]["bedrock"]
     assert usage["retries"] == 1 and usage["agent_calls"] == 2
     assert usage["estimated_cost_usd"] is None  # 503은 과금 여부를 모른다.
