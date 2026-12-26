@@ -10,6 +10,7 @@
 | `/` 및 정적 파일 | 로그인 전에는 로그인 화면 제공 |
 | `POST /login` | `X-API-Key` 헤더와 같은 출처의 Origin |
 | `/config`, `/runs`와 하위 경로 | 웹 세션 쿠키 |
+| `GET /runs/usage/team` | 팀 사용량 조회용으로 지정한 키의 웹 세션만 허용 |
 | `/admin/` | Nginx Basic 인증. 키 관리는 지정한 관리자만 허용 |
 | `/developer/keys`와 하위 경로 | 지정한 Nginx 관리자 계정만 허용 |
 | `/api/config`, `/api/runs`와 하위 경로 | 개인별 API 키 |
@@ -39,18 +40,64 @@ uv run --locked python -m examples.hearts_api --mock "화요일 팀 회의는 �
 Python 코드에서도 같은 클라이언트를 사용할 수 있다.
 
 ```python
+from uuid import uuid4
+
 from examples.hearts_api import hearts_client
 
 with hearts_client() as client:
-    body = {"message": "화요일 팀 회의는 몇 시야?", "mode": "mock"}
+    body = {"message": "화요일 팀 회의는 몇 시야?", "mode": "mock", "request_id": str(uuid4())}
     run = client.post("/api/runs", json=body).raise_for_status().json()
     result = client.get(f"/api/runs/{run['run_id']}").raise_for_status().json()
     print(result["status"])
 ```
 
+응답을 받지 못하거나 503을 받은 뒤 다시 보낼 때는 위에서 만든 `body`를 그대로 사용한다.
+새 작업에는 새 UUID를 쓴다. [접수와 재전송 범위](interfaces.md#playground-실행-api)를 참고한다.
+
 클라이언트를 만들 때 환경 변수 `HEARTS_API_KEY`를 우선하고, 없으면 저장소 루트의 `.env`에서 읽는다.
 실행, 조회, SSE 구독, 취소 요청에 모두 `X-API-Key`를 자동으로 넣는다. 키를 교체하면 클라이언트를 다시 만든다.
 이 설정은 로컬 Python 클라이언트에만 적용된다. 공용 Playground 로그인과 Preview의 Bearer 인증은 별도다.
+
+## API 키별 모델 사용량
+
+Playground의 **실행 설정 → 내 API 키 사용량**에서 오늘, 최근 7일, 최근 30일을 선택한다.
+같은 키로 시작한 웹과 API 실행을 합산한다. 발급 이름이 같아도 새 키는 별도로 집계한다.
+Swagger의 `GET /api/runs/usage`도 현재 인증한 키의 합계만 반환한다. `days`는 한국 시간으로 오늘을 포함한 1~30일이며 생략하면 30일이다.
+
+```python
+from examples.hearts_api import hearts_client
+
+with hearts_client() as client:
+    usage = client.get("/api/runs/usage", params={"days": 7}).raise_for_status().json()
+    print(usage["total"]["total_tokens"], usage["total"]["estimated_cost_usd"])
+    if budget := usage.get("daily_budget"):
+        print(budget["status"], budget["remaining_usd"])
+    for model in usage["models"]:
+        print(model["model_id"], model["input_tokens"], model["output_tokens"])
+```
+
+일일 한도가 있으면 선택한 기간과 별도로 오늘의 예산을 확인할 수 있다. Playground는 해당 답변 아래에 [예산 경고와 차단 사유](interfaces.md#일일-예산-안내)를 표시한다.
+
+### 팀 사용량 읽기
+
+서버에서 [조회 권한을 지정한 키](#팀-사용량-조회-권한-설정)로 `/`에 로그인하면 **실행 설정**에
+**내 API 키 사용량**과 **팀 API 키 사용량**이 함께 표시된다. 팀 화면에서 오늘, 최근 7일, 최근 30일의
+팀 전체·키별·모델별 합계를 확인할 수 있다. 키 발급·폐기와 다른 사용자의 활동·실행 조회 권한은 없다.
+
+웹 세션의 `GET /runs/usage/team?days=7`은 팀 집계와 함께 각 키의 표시 이름, 발급 ID 앞 8자, 사용량을 반환한다.
+`days`는 개인 조회와 같은 1~30일이고 기본값은 30일이다. 같은 키로 직접 호출하는 `/api`와 Swagger에는
+팀 조회 경로가 없다. 개인 조회에서 본인 키의 예산을 확인할 수 있다. 팀 조회 전용 화면에는 예산을 표시하지 않는다.
+
+### Basic 관리자
+
+지정 관리자는 `/admin/`에서 **실행 설정 → 팀 API 키 사용량**을 연다.
+서버 전체 예산 아래에서 **백그라운드 · 오늘 예산 (한국 시간)**의 한도·사용액·예약액·잔액을 확인할 수 있다.
+서버 한도가 있으면 백그라운드 사용액은 서버 전체에 이미 포함된다. 두 잔액 중 작은 금액이 백그라운드 호출에 쓸 수 있는 상한이다.
+기간을 바꾸면 개인 키로 시작한 요청의 사용량을 다시 집계한다. [일일 예산](interfaces.md#일일-예산-안내)은 오늘 기준으로 유지된다.
+
+`GET /admin/developer/keys?usage_days=7`은 팀 합계, 모델 합계, 키 목록을 반환한다.
+`keys[]`의 `id`는 키 관리 화면의 발급 ID다. 폐기·만료된 키와 사용하지 않은 키도 포함한다.
+`usage_days`를 생략하면 기존 키 관리 목록만 반환한다. [항목별 계산 기준](interfaces.md#api-키별-사용량-조회)과 [보관 방식](privacy.md#키별-사용량)을 참고한다.
 
 ## 호출 예시
 
@@ -70,11 +117,14 @@ unset key
 [기존 실행 API](interfaces.md#playground-실행-api)와 요청·응답 형식은 동일하다.
 202 응답의 `run_id`로 조회, 이벤트 구독, 취소할 때도 매 요청에 키를 넣는다.
 접수·조회 응답과 SSE 최종 결과에는 [실행 미리보기](interfaces.md#실행-미리보기)가 포함된다. 진행 상황은 `GET /api/runs/{run_id}`의 `progress_preview`에서 확인한다.
+
+종료 후에는 [내 활동](interfaces.md#내-활동)을 `GET /api/runs/activities`로 조회하고 `DELETE /api/runs/activities/{activity_id}`로 한 건씩 삭제한다. 실행 ID와 활동 ID는 서로 다르다. 앱의 여러 최종 사용자가 같은 개발자 키를 공유하면 서버가 이들을 구분할 수 없다. 사용자별 인증이 필요하다.
 SSE는 헤더를 보낼 수 있는 클라이언트로 구독한다. 브라우저의 기본 EventSource에 키를 쿼리로 붙이지 않는다.
 API 클라이언트는 Origin을 생략할 수 있으며, 전송한다면 서버와 같은 HTTPS Origin이어야 한다.
-`mode`를 생략하면 서버의 [기본 대화 모델](../README.md#hearts-agent-playground)을 사용한다. `GET /api/config`의 `default_mode`가 `openai`이면 `openai_model`, `bedrock`이면 `bedrock_model`을 확인한다. `mode`를 직접 지정할 수도 있다. 두 모드 모두 서버에서 인증을 관리하며 추론 요금이 발생할 수 있다. 오프라인 테스트는 `"mode": "mock"`을 명시한다.
+`mode`를 생략하면 서버의 [기본 대화 모델](../README.md#hearts-agent-playground)을 사용한다. `GET /api/config`의 `default_mode`가 `openai`이면 `openai_model`, `bedrock`이면 `bedrock_model`을 확인한다. `openai_auto`가 참이면 [작업별 모델 선택](development.md#자동-선택)을 사용한다. 이때도 요청의 `mode` 값은 `openai`다. `mode`를 직접 지정할 수도 있다. 두 모드 모두 서버에서 인증을 관리하며 추론 요금이 발생할 수 있다. 오프라인 테스트는 `"mode": "mock"`을 명시한다.
 
 SSE에서 `clarification`을 받으면 같은 키로 `GET /api/runs/{run_id}`를 조회한다. `waiting_clarification`이면 [추가 질문](interfaces.md#추가-질문)에 따라 `POST /api/runs/{run_id}/answer`에 `question_id`와 `option_id` 또는 `text`를 보낸다. 이후에는 기존 실행의 이벤트를 계속 구독한다.
+답변 요청의 응답이 끊기거나 503이면 같은 실행을 다시 조회한다. 조회도 503이면 조회만 재시도하고, 기존 질문 ID가 여전히 답변 대기 중일 때만 다시 답한다.
 
 SSE에서 `approval`을 받으면 같은 키로 `GET /api/runs/{run_id}`를 조회한다. 도구가 [공통 승인 데이터](interfaces.md#공통-승인-카드)를 제공하면 `approval.preview`에서 확인할 수 있다. 기존 [전화 초안](interfaces.md#선택-기능--kat-전화-대행)은 `approval.action.arguments`에서 읽는다. 승인할 때는 `POST /api/runs/{run_id}/decision`에 `approval_id`, `approve: true`와 선택 항목인 `edits`를 함께 보낸다. 거절할 때는 `approval_id`와 `approve: false`만 보낸다. 기존 SSE 연결에서 후속 도구 실행과 최종 답변을 받는다.
 
@@ -124,6 +174,19 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
    인증 없이 `/config`, `/admin/`, `/api/config`를 요청하면 각각 401이어야 한다. 로그인 후 Mock으로 실행과 로그아웃을 확인한다.
    Nginx는 API 경로에서 클라이언트가 보낸 사용자 헤더를 지우고 서버 전용 프록시 키를 덮어쓴다.
    기존 Nginx 설정만으로는 새 경로에 접근할 수 없다.
+
+## 팀 사용량 조회 권한 설정
+
+기본값은 꺼짐이다. 운영자가 승인한 활성 키 **한 개**의 발급 기록을 확인하고 서버의 `/opt/hearts/.env`에
+`HEARTS_TEAM_USAGE_KEY_ID`를 설정한다. 발급 기록이나 `developer_keys.id`에서 확인한 하이픈 포함 UUID 전체를 사용한다.
+원문 키, 인증 해시, 소유자 이름, 화면의 짧은 ID는 사용할 수 없다. 실제 값은 저장소와 공유 문서에 남기지 않는다.
+
+- 설정을 추가·교체하거나 비운 뒤 [API 컨테이너를 재생성](development.md#개발-서버-배포)한다. 기존 웹 세션은 다시 로그인해야 한다.
+  기존 세 가지 `runs` 경로를 사용하는 서버는 Nginx 변경이나 DB 마이그레이션이 필요 없다.
+- 지정한 키로 로그인해 개인·팀 메뉴를 확인하고 일반 키에는 개인 메뉴만 표시되는지 확인한다.
+  팀 조회는 로그인하지 않으면 401, 권한 없는 웹 세션이면 403을 반환한다.
+- 키 폐기·만료 시 다음 요청부터 세션이 거부된다. 같은 이름으로 발급한 다른 키에 권한이 자동으로 넘어가지 않는다.
+  팀 조회 권한만 회수하려면 설정을 비우고 API에 반영한다. 기존 Basic 관리자의 권한은 독립적으로 유지된다.
 
 ## 관리자가 발급하고 회수하는 방법
 

@@ -18,7 +18,7 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | [result.py](../app/contracts/result.py) | ToolResult | operation_id, outcome, data, error | integration(외부 API), interaction(기기 조작) → runtime |
 | [result.py](../app/contracts/result.py) | TaskResult | task_id, status, message | runtime → interaction, proactivity |
 | [verification.py](../app/contracts/verification.py) | Verification | operation_id, verdict, checked_at, evidence, reason(선택) | integration → runtime |
-| [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), preview(선택), revise(선택), recover(선택), stepper(선택) | interaction, integration → runtime |
+| [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), preview(선택), revise(선택), recover(선택), stepper(선택), direct_answer(선택), display_name(선택) | interaction, integration → runtime |
 
 ## 같은 업무를 주고받는 예시
 
@@ -139,8 +139,9 @@ ToolSpec(tool=pay, needs_approval=True)
 - `display_name`은 [실행 미리보기](#실행-미리보기)에 표시할 고정 업무명입니다. 승인 여부와 관계없이 지정할 수 있습니다.
 - `preview`는 검증한 실행안을 받아 [공통 승인 카드](#공통-승인-카드)를 만듭니다.
 - `revise`는 승인할 때 사용자가 수정할 수 있는 항목을 검사하고 최종 인자를 반환합니다. 등록하지 않은 도구는 `edits`를 받지 않습니다. 검증에 실패하면 `ValueError`를 발생시키며 원래 승인안과 만료 시각을 유지합니다.
-- `recover`는 도구를 실행하던 중 서버가 재시작됐을 때 결과만 확인합니다. 외부 작업을 다시 실행하면 안 됩니다. 없으면 결과를 `unknown`으로 처리합니다.
-- 조회 도구의 인자가 형식에 맞지 않으면 실행하지 않고 틀린 항목을 모델에 돌려줍니다. 도구 안에서 난 오류는 실행을 실패로 끝냅니다.
+- `recover`는 실행 중 재시작, 응답 유실, 재시도 승인 직후에 같은 `operation_id`의 결과만 조회합니다. 외부 작업을 다시 실행하면 안 됩니다. 조회할 수 없으면 `unknown`을 반환하세요. 통화 접수처럼 실행이 확인됐고 업무 결과만 불명확하면 `ToolResult(outcome="unknown", execution_confirmed=True, ...)`로 구분합니다. 다른 작업을 조회했거나 `ActionConflict`가 발생하면 실행을 중단합니다.
+- Runtime은 도구의 입력 규격에 따라 공개 인자를 검사합니다. 서버가 주입하는 `action`이나 실행 상태는 모델에 요구하지 않습니다. 정수만 허용하고 추가 필드를 금지한 도구라면 문자열 `"3"`이나 미지원 필드를 실행 전에 거부합니다.
+- 잘못된 인자는 모델에 오류 항목을 돌려주고 도구를 실행하지 않습니다. 모델이 요청한 횟수는 한도에 반영하지만 실제 도구 호출 횟수에는 포함하지 않습니다. 조회 도구 실행 중 발생한 오류는 작업 실패로 처리합니다.
 - 일반 조회는 `@tool(response_format="content_and_artifact")`로 등록하고 `(모델에 보낼 문자열, ToolOutcome)`을 반환합니다. Runtime은 `ToolMessage.artifact`의 열거형만 읽습니다. 문자열만 반환하는 기존 도구도 동작하며 결과는 `unknown`입니다. 본문이나 오류 문구에서 결과를 추측하지 않습니다.
 
 승인이 필요한 도구는 다음 순서로 실행합니다.
@@ -149,8 +150,23 @@ ToolSpec(tool=pay, needs_approval=True)
 reason → propose(승인안 저장) → approve(interrupt로 중단) ··· 사용자의 결정 ··· → execute → reason
 ```
 
-- 거절과 만료도 `failed` 결과로 모델에 돌려줍니다. 한 실행에서 같은 도구의 승인은 한 번만 요청합니다.
-- 같은 응답에서 함께 요청한 다른 도구는 실행하지 않습니다. 승인한 작업의 결과를 받은 모델이 다시 요청합니다.
+- 최초 승인 거절과 만료는 `failed`로 모델에 돌려줍니다. 모델은 한 실행에서 같은 도구의 승인을 반복 요청할 수 없습니다. [재확인](#외부-작업-재확인)은 Runtime이 같은 호출을 보류한 채 처리합니다.
+- 같은 응답에서 함께 요청한 다른 도구는 보류합니다. 승인 대기 중 보류한 도구가 후보에서 빠져도 승인·거절·만료 결과는 원래 호출 ID로 모델에 전달합니다. 모델은 결과를 보고 필요한 도구를 다시 요청합니다.
+
+### 외부 작업 재확인
+
+대화와 조회는 저장된 지점에서 이어 갑니다. 사용자의 결정을 기다리던 승인안도 원래 ID와 만료 시각을 유지합니다. 승인된 외부 작업은 다음 기준으로 처리합니다.
+
+| 확인한 상태 | Runtime 동작 |
+| --- | --- |
+| 종료 저장 확인 | 재시작해도 실행하지 않습니다. 남은 기록만 정리합니다. |
+| 재시작 시 승인 결정은 남았지만 실행 노드에 진입하지 않음 | 취소 요청이 유실됐을 수 있어 `unconfirmed_decision`으로 실행 여부를 다시 묻습니다. |
+| 실행 노드에서 재시작했거나 응답을 잃음 | 결과를 먼저 조회합니다. 이미 실행됐거나 결과가 확정됐으면 다시 보내지 않습니다. |
+| 실행 여부를 여전히 확인할 수 없음 | `unknown_outcome`으로 중복 가능성을 안내하고 재시도 여부를 묻습니다. 거절·만료 시 최초 요청의 결과는 `unknown`으로 유지합니다. |
+
+재확인도 `waiting_approval`과 [공통 승인 카드](#공통-승인-카드)를 사용합니다. `approval.recovery_reason`으로 사유를 구분합니다. 새 `approval_id`와 만료 시각을 발급하고 기존 작업 ID, 범위, 최종 인자와 원본 버전을 유지합니다. 소유자만 새 ID로 결정할 수 있습니다. 이전 ID는 409, 재확인 중 `edits`는 422입니다.
+
+재시도 승인 후에도 가능하면 결과를 다시 조회합니다. 여전히 불확실하면 같은 작업 ID로 한 번만 더 시도할 수 있습니다. 도구는 기존 실행권과 중복 방지 규칙을 유지해야 합니다. 등록된 전화는 발신을 반복하지 않고 기존 기록을 확인합니다. 재시도 도중 서버가 다시 중단돼도 결과만 조회하며, 끝내 확인하지 못하면 `unknown`으로 마칩니다.
 
 ### 공통 승인 카드
 
@@ -191,6 +207,12 @@ Runtime은 `prepare`와 계정·버전 검사를 마친 뒤 동기 함수 `previ
 **Interaction 연동 시** SSE `approval` 이벤트를 받으면 같은 소유자로 실행을 조회하세요. 표시 값은 일반 텍스트로 처리하고 `approval_id`별로 한 번만 표시하세요. 결정 요청에는 `approval_id`, `approve`와 승인 시 허용된 `edits`만 전송합니다. 서버가 반환하는 `preview`나 `action`을 다시 보내면 422입니다. 승인 접수 후 실제 수행 여부는 최종 결과에서 확인합니다.
 
 **복구와 호환성** · 표시 데이터는 승인안과 함께 저장하므로 대기 중인 실행을 복원하면 원래 내용을 반환합니다. 기존 기록이나 `preview`를 지정하지 않은 도구의 경우 이 필드가 없거나 `null`일 수 있으므로 기존 표시 방식을 유지하세요. 실행 소유자는 기존 `action`도 조회할 수 있으므로 비밀값을 어느 쪽에도 넣지 마세요.
+
+### 단일 조회의 정형 답변
+
+`ToolSpec.direct_answer(task: Task, args: Arguments, text: str) -> str | None`은 일반 조회 전용 선택 함수입니다. 승인 도구나 `stepper`에 지정하면 등록이 거부됩니다. [가상 일정 구현](../app/runtime/demo.py)처럼 원래 요청 전체와 실제 인자·결과를 대조한 뒤 확실한 경우에만 사용자에게 표시해도 되는 답변을 반환하세요. 외부 호출이나 쓰기를 하지 마세요.
+
+첫 판단에서 도구 하나만 요청하고 실행에 성공했으며 `ToolOutcome.SUCCEEDED`가 명시된 경우에만 사용합니다. 함수가 없거나 `None`·공백을 반환하거나 예외를 내면 기존 도구 결과로 모델 판단을 이어 갑니다. 이때 Runtime은 조회를 자동으로 반복하지 않습니다. [자동 선택 적용 조건](development.md#자동-선택)을 참고하세요.
 
 ### 여러 단계가 필요한 조회 도구
 
@@ -268,18 +290,25 @@ result = await runtime.run(task, on_event=events.append)
 
 | 요청 | 동작 |
 | --- | --- |
-| `POST /runs` | `{"message":"화요일 일정 알려 줘","mode":"mock"}`를 보내면 202와 서버가 발급한 run_id, task_id를 반환합니다. |
-| `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. 추가 질문은 `waiting_clarification`과 `clarification`에서 확인합니다. 승인 대기 중에는 `status`가 `waiting_approval`이고 `approval`에 승인안이 있습니다. |
+| `POST /runs` | `{"message":"화요일 일정 알려 줘","mode":"mock"}`를 보내면 최초 저장을 확인한 뒤 202와 서버가 발급한 run_id, task_id를 반환합니다. 저장 여부를 확인할 수 없으면 503을 반환합니다. |
+| `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. 추가 질문은 `waiting_clarification`과 `clarification`에서 확인합니다. 답변 저장 중에는 503을 반환하므로 조회만 재시도합니다. 승인 대기 중에는 `status`가 `waiting_approval`이고 `approval`에 승인안이 있습니다. |
 | `GET /runs/{run_id}/events` | SSE로 AgentEvent, 공개 검색 진행 상황, 추가 질문 알림, 승인 요청, 요청한 음성 출력을 보내고 마지막에 `result`로 조회 응답을 보냅니다. |
-| `POST /runs/{run_id}/answer` | [추가 질문](#추가-질문)에 답합니다. 실행 소유자가 현재 질문 ID와 답변을 하나만 보냅니다. |
-| `POST /runs/{run_id}/decision` | `{"approval_id":"…","approve":true}`로 승인하거나 `false`로 거절합니다. 승인 시 도구가 허용한 변경만 `edits`에 담을 수 있습니다. 유효하지 않은 수정은 422, 이미 처리했거나 만료된 승인안은 409를 반환합니다. |
-| `POST /runs/{run_id}/cancel` | 실행을 중지합니다. 이미 종료된 요청은 기존 결과를 반환합니다. 이미 전송된 추론은 과금될 수 있습니다. |
+| `POST /runs/{run_id}/answer` | [추가 질문](#추가-질문)에 답합니다. 실행 소유자가 현재 질문 ID와 답변을 하나만 보냅니다. 답변과 재개 상태의 저장을 확인하면 200, 확인하지 못하면 503을 반환합니다. |
+| `POST /runs/{run_id}/decision` | `{"approval_id":"…","approve":true}`로 승인하거나 `false`로 거절합니다. 승인 시 도구가 허용한 변경만 `edits`에 담을 수 있습니다. 결정과 수정값을 [실행 저장소](development.md#실행-상태-저장)에 저장하면 200을 반환합니다. 도구 실행 결과는 별도로 확인합니다. 유효하지 않은 수정은 422, 이미 처리했거나 만료된 승인안은 409, 저장을 확인할 수 없으면 503을 반환합니다. 응답이 끊기거나 503을 받으면 실행 상태를 먼저 조회하세요. |
+| `POST /runs/{run_id}/cancel` | 종료 저장을 확인한 뒤 200과 확정된 결과를 반환합니다. 정상 완료가 앞섰다면 기존 결과를 반환합니다. 저장 여부가 불명확하면 503입니다. 같은 실행을 조회하고 필요하면 취소를 다시 요청하세요. 재시작 후 404만으로 취소 성공을 판단할 수 없습니다. |
 | `GET /config` | 모델 ID, 시스템 프롬프트, 등록된 도구, 호출 한도를 확인합니다. |
 
 - Playground, `POST /runs` 및 `POST /api/runs`에서 `mode`를 생략하면 [서버 기본 모델](../README.md#hearts-agent-playground)을 사용합니다. `GET /config`의 `default_mode`가 `openai`면 `openai_model`, `bedrock`이면 `bedrock_model`을 확인하세요. `mode`를 명시하면 요청한 제공자를 사용하며 `mock`은 오프라인 가상 일정입니다.
 - `GET /config`의 `openai_model`은 서버 키가 설정되면 모델 ID를 반환하며 비어 있으면 `null`입니다. 키 유효성이나 모델 접근 권한은 실제 호출 시 확인됩니다. 설정 오류나 요청 제한 시 자동으로 다른 제공자에게 보내지 않습니다. 승인 대기 실행은 저장된 모드와 모델 선택을 복원합니다.
-- 질문은 1~4,000자입니다. 요청마다 독립된 Task와 실행 ID를 만들며, 런타임에 같은 실행 ID를 전달합니다.
-- SSE의 `id`는 실행 안에서 1부터 증가합니다. 늦게 연결해도 처음부터 전달하고 재접속 시 `Last-Event-ID` 이후를 보냅니다. 연결을 닫아도 실행은 계속됩니다.
+- `openai_auto=true`이면 `openai_model`은 기본 후보이며 [자동 선택](development.md#자동-선택)으로 역할마다 모델이 달라질 수 있습니다. 모델 호출을 생략한 계산도 `task_completed`와 `result`를 받으며 `summary.model_calls`는 0입니다.
+- 질문은 1~4,000자입니다. 기본적으로 매번 새 Task와 실행 ID를 만듭니다. 모델과 도구는 최초 저장이 확인된 뒤에만 실행합니다. 202는 접수를 뜻하며, 최종 결과는 조회나 SSE로 확인합니다.
+- 응답이 끊기거나 503을 받았을 때 재전송하려면 최초 요청부터 본문에 임의의 UUID인 `request_id`를 넣고 같은 값을 사용하세요. 같은 소유자가 같은 ID와 내용으로 다시 보내면 저장 중에는 첫 저장을 함께 기다리고, 접수된 실행 기록이 있으면 같은 실행의 현재 상태를 반환합니다. 같은 ID로 메시지·모드·유효한 음성 설정을 바꾸면 409입니다.
+- 503을 받아도 DB에 첫 기록이 남아 있을 수 있습니다. 서버가 재시작되면 저장된 미완료 실행을 복원하며 같은 `request_id`도 유지합니다. 종료 기록이 메모리에서 제거되거나 종료 후 서버가 재시작되면 같은 ID로 새 실행이 만들어질 수 있습니다.
+- Playground는 접수 응답을 확인하지 못한 뒤 같은 탭에서 같은 모델과 내용으로 바로 다시 보낼 때만 요청 ID를 재사용합니다. 자동으로 다시 보내지 않습니다. 새 대화나 새로고침을 하면 접수용 ID는 사라집니다.
+- SSE의 `id`는 실행 안에서 1부터 증가합니다. 각 구독자는 마지막으로 처리한 `id`를 `Last-Event-ID`로 보내 그다음 이벤트부터 받을 수 있습니다. 헤더를 생략하면 처음부터 전달합니다. 한 구독자가 연결을 닫아도 실행과 다른 구독은 계속됩니다.
+- Playground에서 `POST /runs`의 접수 응답을 받은 뒤 같은 탭을 새로고침하면 [저장한 실행 ID](privacy.md#실행-이어보기)로 `GET /runs/{run_id}`를 호출합니다. 진행 중이면 현재 상태와 질문·승인 카드를 표시하고 SSE를 처음부터 다시 받아 실행 추적을 채웁니다. 그사이 끝났다면 조회한 결과를 한 번 표시합니다. 최초 요청, 답변, 승인 결정은 다시 보내지 않습니다.
+- 실행 ID를 받기 전에 새로고침하면 자동으로 이어볼 수 없습니다. 서버에 일시적으로 연결할 수 없으면 다시 새로고침해 같은 실행을 조회할 수 있습니다.
+- 실행을 취소하면 남은 음성 합성과 새 외부 호출을 중단합니다. 진행 중이던 조회나 모델의 응답이 뒤늦게 도착해도 승인·추가 질문 대기를 다시 열거나 다음 도구를 호출하지 않습니다. 단계별 도구는 취소를 확인하면 세션 저장을 새로 요청하지 않고 연결을 닫습니다. 종료 저장을 확인한 뒤 조회 결과, SSE 종료 이벤트와 최종 `result`를 함께 공개합니다. 이미 전송된 추론은 과금될 수 있고, 발신된 전화는 통화 카드에서 별도로 끊어야 합니다.
 - 단일 서버 프로세스에서 Playground와 API를 합쳐 Agent를 최대 8건까지 동시에 실행합니다. 사용자 답변이나 승인을 기다리는 동안에는 자리를 반환합니다. [모델 동시 호출](development.md#모델-호출-제한)은 모든 모델을 합쳐 별도로 최대 8건까지 허용합니다.
 - 8건이 실행 중이면 신규 요청과 유효한 답변·승인·거절 요청에 HTTP 429와 `X-Error-Code: AGENT_BUSY` 헤더를 반환합니다. 이때 승인안과 만료 시각은 그대로 유지되므로 기한 안에 같은 승인 ID로 다시 요청할 수 있습니다. 이미 처리했거나 기한이 지난 승인안에는 409를 반환합니다.
 - 승인 만료 후 후속 처리와 서버 재시작으로 복원한 실행도 같은 8자리를 사용합니다. 자리가 없으면 서버가 내부에서 순서대로 기다렸다가 재개합니다. 이때 조회 상태는 `running`이며, 대기 중 취소하면 재개하지 않습니다. 만료된 승인안의 도구는 실행하지 않습니다.
@@ -288,9 +317,25 @@ result = await runtime.run(task, on_event=events.append)
 - 재시작된 서버에 `Last-Event-ID`로 재접속하면 남아 있는 이벤트부터 이어 보냅니다. 갑자기 종료된 경우 마지막 저장 이후의 이벤트는 다시 만들어질 수 있습니다.
 - 실행 접수 후 OpenAI 또는 Bedrock이 일시적인 HTTP 429 또는 `ThrottlingException`으로 요청을 거절하면 서버가 같은 모델 단계만 재시도합니다. [공용 대기열](development.md#모델-호출-제한)에서 단계별로 첫 전송과 재시도를 합해 최대 30초, 상위 Agent의 여러 단계를 합해 최대 90초까지 전송을 기다립니다. SDK 응답 시간은 별도입니다. 클라이언트는 기존 SSE를 계속 구독합니다.
 - 상위 모델 실패 시 SSE의 `model_failed`와 실행 결과의 `summary`에서 선택 필드 `failure_code`를 확인합니다. `QUEUE_TIMEOUT`은 해당 단계의 첫 전송 전 대기 한도 초과, `OPENAI_THROTTLED`와 `BEDROCK_THROTTLED`는 부분 출력 등으로 재시도하지 않은 요청 제한, `RETRY_EXHAUSTED`는 요청 제한 이후 재시도 횟수 또는 대기 한도 소진입니다. 기억 선택 실패는 실행 요약에만 표시합니다. 브라우저 판단의 대기 만료는 `model_queue_timeout`, 모델 혼잡은 `model_busy`입니다.
+- `BUDGET_EXCEEDED`는 전송 전 비용을 확보하지 못했다는 뜻입니다. [LLM Gateway](development.md#llm-gateway)의 한도·단가·원장 상태를 확인하세요. 이미 실행된 도구의 효과는 유지됩니다.
 - `OPENAI_ACCESS`는 OpenAI 인증·모델 접근 오류, `OPENAI_QUOTA`는 결제 한도 또는 크레딧 부족입니다. 이 경우 재시도하지 않습니다.
 - 재시도 중에는 같은 `model_started`와 호출 번호를 유지합니다. 이미 실행한 도구를 반복하지 않으며, 최종 답변 스트림의 첫 조각을 받은 뒤에는 다시 시작하지 않습니다. 실행을 취소하면 대기도 중단됩니다.
 - `AgentEvent`에는 원문을 넣지 않습니다. 실행 소유자의 조회 응답과 최종 `result`에는 가상 일정 입출력(`lookups`)과 승인안(`approval`)이 포함될 수 있습니다.
+
+### 내 활동
+
+Playground와 개발자 API는 같은 응답 형식을 사용합니다. API 키로 호출할 때는 아래 경로 앞에 `/api`를 붙입니다. 요청 본문이나 임의의 사용자 헤더로 소유자를 지정할 수 없습니다.
+
+| 요청 | 동작 |
+| --- | --- |
+| `GET /runs/activities?limit=20&offset=0` | 본인의 종료된 활동을 최신순으로 반환합니다. 기본 20건이고 `limit`은 1~50, `offset`은 0 이상입니다. |
+| `DELETE /runs/activities/{activity_id}` | 이 항목을 삭제하면 204, 없거나 만료됐거나 소유자가 다르면 같은 404를 반환합니다. |
+
+목록은 `items`, `has_more`, `retention_minutes`로 구성됩니다. 보관 시간이 `null`이면 서버 메모리에서만 제공합니다. 조회나 삭제를 확인할 수 없으면 503을 반환합니다.
+
+- 각 항목에는 별도 UUID인 `activity_id`, 종료 시각 `finished_at`, 출처 `source`, 실행 상태 `status`, 마지막 승인 결정 `last_approval`과 `actions`가 있습니다. 승인 결정이 없으면 `null`입니다.
+- 각 행동은 고정 업무명 `kind`와 [실제 결과](#도구-실행과-업무-결과) `outcome`으로 구성합니다. 도구를 호출하지 않으면 빈 배열입니다. `status=completed`여도 외부 반영은 `unknown`일 수 있습니다.
+- 실행 결과를 먼저 공개하고 복구 기록 정리가 끝나면 내역을 저장합니다. 승인·추가 질문 대기 중인 작업은 실행 조회에서 확인하세요. 내역 저장 실패나 강제 종료로 항목이 누락될 수 있습니다. 내역 유무를 근거로 작업을 다시 실행하지 마세요.
 
 ### 추가 질문
 
@@ -308,7 +353,9 @@ result = await runtime.run(task, on_event=events.append)
 
 - [공통 규격](../app/contracts/clarification.py)의 `title`, `fields`, `notice`와 `submit_label`은 일반 문자열로 표시합니다. 클라이언트는 질문이나 선택지 표시값, 실행 인자를 돌려보내지 않습니다.
 - 질문은 한 번에 한 건, 실행당 최대 3건입니다. 30분 안에 답변하지 않거나 `/cancel`을 보내면 모델과 도구를 더 호출하지 않고 실행이 취소됩니다. `ask_user`는 모델의 도구 요청 한도에 포함되며 실제 도구 실행 건수에는 포함되지 않습니다.
-- 다른 질문 ID·중복·만료는 409, 선택지나 형식 오류는 422입니다. 429이면 기존 질문과 만료 시각을 유지합니다. 전송 결과가 불분명할 때는 먼저 현재 실행을 다시 조회합니다.
+- 다른 질문 ID·중복·만료는 409, 선택지나 형식 오류는 422입니다. 429이면 기존 질문과 만료 시각을 유지합니다. 답변을 저장하면 같은 실행에서 후속 작업을 시작합니다.
+- 응답이 끊기거나 503을 받으면 먼저 `GET /runs/{run_id}`로 확인합니다. 서버가 저장 여부를 다시 확인하는 동안에는 조회와 답변 요청 모두 503일 수 있습니다. 이때 조회만 재시도합니다.
+- `waiting_clarification`에 같은 질문 ID가 남아 있을 때만 답변을 다시 제출합니다. 최초 만료 시각은 연장되지 않습니다. 이미 실행 중이거나 다음 질문·승인으로 넘어갔다면 이전 답변을 다시 보내지 않습니다. Playground는 같은 질문이 남아 있으면 입력을 유지하고 답변 버튼을 다시 활성화합니다.
 
 ### 실행 미리보기
 
@@ -346,26 +393,71 @@ Playground 대화 영역에서는 업무 카드 아래에 현재 진행 단계�
 
 ### 실행별 모델 사용량
 
-호환성을 위해 `summary.bedrock`과 `summary.bedrock_timing` 필드명을 유지합니다. 여기에는 OpenAI와 Bedrock의 상위 Agent 및 브라우저 모델 호출이 포함됩니다. `models[]`에서 OpenAI는 `region="openai"`와 `model_id="gpt-6.1-terra"`로 구분합니다.
+서버에서 전송 시도별로 대조하려면 [공통 실행 로그](run-logging.md)를 참고하세요. 로그 전용 순번과 키 가명은 공개 응답에 포함되지 않습니다.
+
+호환성을 위해 `summary.bedrock`과 `summary.bedrock_timing` 필드명을 유지합니다. 여기에는 OpenAI와 Bedrock의 상위 Agent, Memory와 브라우저 호출이 포함됩니다. `models[]`에서 OpenAI는 `region="openai"`와 모델 ID로 구분합니다. `summary.model_calls`는 기존처럼 상위 판단만 셉니다.
 
 실행이 끝나면 `GET /api/runs/{run_id}`와 SSE의 최종 `result`에서 `summary.bedrock`을 확인합니다. Playground 실행 요약에도 같은 수치를 표시합니다. 모의 모델이나 이전 버전에서 저장한 승인 대기 기록 등 집계가 없는 경우 이 필드는 생략되거나 `null`입니다.
 
+Playground의 각 답변 아래에는 그 실행의 모델 ID, 입력·출력 토큰 합계, 실행 시간(`summary.duration_ms`)과 캐시 적용 예상 비용(USD), 캐시 절감액이 표시됩니다. 쓰기 비용이 읽기 할인보다 크면 차액을 추가 비용으로 표시합니다. 실행 요약에서 **모델별 예상 비용**을 펼치면 캐시 토큰 수와 일반 단가로 계산한 금액을 비교할 수 있습니다. 여러 모델을 쓰면 각 ID를 한 번씩 표시하고, 모델별 실제 입력·출력 토큰 수에 각각의 단가를 곱해 합산합니다. Mock과 모델 호출을 생략한 실행은 `$0.00`, 단가나 사용량이 누락된 실행은 `미확인`으로 표시합니다. 다음 질문을 보내면 실행 추적 패널만 갱신되고 이전 답변의 수치는 같은 대화에 남습니다. 새 대화를 시작하거나 페이지를 새로고침하면 이미 화면에 표시한 최종 답변과 수치는 지워집니다.
+
 | 필드 | 집계 기준 |
 | --- | --- |
-| `agent_calls`, `browser_calls` | 상위 모델과 브라우저 내부 모델의 단계별 첫 전송 횟수입니다. 음성 최종 답변 스트림은 한 번으로 셉니다. |
+| `agent_calls`, `browser_calls`, `memory_calls` | 상위 모델, 브라우저 내부 판단, 기억 선택·추출의 단계별 첫 전송 횟수입니다. 독립적인 메일 판단의 첫 전송은 해당 배치의 `agent_calls`에 포함됩니다. 음성 최종 답변 스트림은 한 번으로 셉니다. |
 | `retries` | 같은 단계에서 다시 전송한 횟수입니다. 대기 중 취소되거나 대기 한도를 초과하면 전송 횟수에 포함하지 않습니다. |
-| `total_requests` | 위 세 값의 합입니다. 예를 들어 상위 판단 2회, 브라우저 판단 1회, 양쪽 재시도 각 1회면 5건입니다. |
-| `input_tokens`, `output_tokens` | 두 루프에서 받은 사용량의 합입니다. 출력 전 429로 거절된 요청은 횟수만 셉니다. 응답 사용량이 누락되면 전체 토큰과 비용은 미확인으로 둡니다. |
-| `models[]` | 리전과 모델 ID별로 재시도를 포함한 `requests`, 입출력 토큰, `estimated_cost_usd`를 제공합니다. 두 루프가 같은 모델을 쓰면 한 행으로 합칩니다. |
-| `estimated_cost_usd` | 모델별 예상 비용의 합입니다. 단가를 모르거나 캐시 사용량이 섞이면 해당 모델과 전체 비용은 미확인으로 둡니다. |
+| `total_requests` | 첫 전송 세 항목과 재시도 횟수의 합입니다. 예를 들어 상위 판단 2회, 브라우저 판단 1회, 양쪽 재시도 각 1회면 5건입니다. |
+| `input_tokens`, `output_tokens` | 전체 역할에서 받은 사용량의 합입니다. 출력 전 429로 거절된 요청은 횟수만 셉니다. 응답 사용량이 누락되면 전체 토큰과 비용은 미확인으로 둡니다. |
+| `models[]` | 리전과 모델 ID별로 재시도를 포함한 `requests`, 입출력 토큰, `estimated_cost_usd`를 제공합니다. 여러 역할이 같은 모델을 쓰면 한 행으로 합칩니다. |
+| `roles[]` | 역할·리전·모델별로 `models[]`와 같은 수치에 `role`, `retries`를 추가합니다. 같은 전송을 다른 기준으로 나눈 값이므로 두 배열을 더하지 않습니다. 역할이 없는 과거 실행은 생략합니다. |
+| `cache_read_tokens`, `cache_write_tokens` | 입력 토큰 중 캐시에서 읽은 수와 캐시에 쓴 수입니다. 전체, 모델별, 역할별로 제공합니다. 수량을 모르면 생략합니다. |
+| `estimated_cost_usd` | 캐시 단가를 적용한 예상 비용입니다. 단가나 사용량이 불확실한 호출이 있으면 해당 모델·역할의 비용과 전체 비용은 `null`입니다. |
+| `standard_cost_usd` | 캐시 사용 시 같은 입력을 전부 일반 단가로 계산한 비교 금액입니다. 과거 기록에 캐시 여부만 남아 있다면 이 금액만 표시합니다. |
+| `cache_savings_usd` | 일반 단가 환산액에서 캐시 적용 예상 비용을 뺀 값입니다. 양수는 절감액, 음수는 추가 비용입니다. 캐시를 쓰지 않으면 0, 계산할 수 없으면 생략합니다. |
 
-[OpenAI GPT-6.1 Terra 표준 단가](https://developers.openai.com/api/docs/models/gpt-6.1-terra)는 100만 토큰당 입력 1 USD, 출력 5 USD로 추정합니다. 장문 요율은 별도 반영하지 않습니다.
+#### 캐시 적용 비용 계산
 
-[AWS 서울 리전 공개 가격표](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261223182958/ap-northeast-2/index.json)의 2026-12-23 표준 추론 단가를 사용합니다. 100만 토큰당 입력·출력은 Global Ergo 1.0이 각각 1·3 USD, Global Nova 2 Lite가 0.36·2.96 USD, APAC Nova Lite가 0.071·0.284 USD입니다. 단가 변경 시 [가격 설정](../app/core/usage.py)을 갱신하세요. 할인, 크레딧, 세금, 음성 합성 등 외부 서비스 비용은 포함하지 않습니다.
+LangChain이 반환하는 `input_tokens`에는 캐시 토큰이 포함됩니다. 전송마다 `input_token_details.cache_read`와 `cache_creation`을 입력에서 빼고 나머지에 일반 입력 단가를 적용합니다. 여기에 읽기·쓰기·출력 비용을 각각 한 번씩 더합니다. 전송별 나노달러 단위 금액을 로그와 예산 정산에도 사용합니다.
+
+표준 추론 단가는 100만 토큰당 USD입니다. [가격 설정](../app/core/pricing.py)은 아래 단가를 사용합니다.
+
+| 모델 | 일반 입력 | 캐시 읽기 | 캐시 쓰기 | 출력 |
+| --- | ---: | ---: | ---: | ---: |
+| [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) | 0.10 | 0.01 | 0.125 | 0.50 |
+| [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) | 1 | 0.05 | 1.25 | 5 |
+| Global Ergo 1.0 | 1 | 0.03 | 1.25 | 3 |
+| Global Nova 2 Lite | 0.36 | 0.09 | 0 | 2.96 |
+| APAC Nova Lite | 0.071 | 0.01775 | 미확인 | 0.284 |
+
+- 예를 들어 Terra 입력 1,708개 중 읽기 1,024개·쓰기 100개, 출력 78개라면 일반 입력은 584개입니다. 일반 단가로는 $0.002098, 캐시 적용 시 $0.0011502로 $0.0009478을 절감합니다.
+- OpenAI는 Gateway의 [기본 30분 보관](https://developers.openai.com/api/docs/guides/prompt-caching)을 기준으로 합니다. 현재 LangChain은 쓰기 합계만 전달하므로 12시간 보관이나 혼합 보관을 도입할 때는 보관 시간별 집계가 필요합니다. 한 요청의 입력이 272,000개를 넘으면 그 요청의 입력·캐시 단가는 2배, 출력 단가는 1.5배입니다.
+- Bedrock은 [서울 리전 공개 가격표](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261223182958/ap-northeast-2/index.json)의 표준 단가를 사용합니다. [Nova 암시적 캐시](https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html)는 응답에 읽기로 보고되지 않으므로 임의로 할인하지 않습니다. APAC Nova Lite에서 쓰기가 보고되면 적용 단가가 미확인이므로 정산을 보류합니다.
+- 공급자별 별도 계약 할인, 크레딧, 세금, 음성 합성 등 외부 서비스 비용은 제외합니다. 실제 청구액은 공급자 내역에서 확인하세요.
+
+### API 키별 사용량 조회
+
+[개인·관리자 조회 방법](developer-api.md#api-키별-모델-사용량) · [저장 설정](development.md#키별-사용량-저장)
+
+- `start_date`부터 `end_date`까지 양 끝 날짜를 포함합니다. 한국 시간으로 실제 전송을 시작한 날에 귀속합니다. `persistent`는 재시작 후에도 저장 파일을 사용하는지 나타냅니다.
+- `total`은 전체, `models[]`는 리전·모델별, 팀 응답의 `keys[].usage`는 발급 키별 집계입니다. 각 항목은 같은 전송을 다른 기준으로 합산한 값입니다.
+- 웹 `/config`의 `team_usage`는 지정된 로그인 키의 팀 조회 권한입니다. 키 관리 권한인 `developer_keys`와 별개입니다.
+  [팀 사용량 읽기](developer-api.md#팀-사용량-읽기)에서 `keys[].id`는 표시용 앞 8자입니다. Basic 관리자의 기존 응답은 발급 UUID 전체를 유지합니다.
+- `requests`는 Gateway의 실제 전송 횟수이며 `retries`를 포함합니다. 출력 전 429는 요청 수에만 반영합니다. 스트림은 마지막 사용량을 한 번 반영하며, 승인·추가 질문 후 재개해도 처음 실행을 만든 키로 집계합니다. 결과 재조회, 전송 전 보류, Mock, 모델을 생략한 도구 실행은 더하지 않습니다.
+- `input_tokens`, `output_tokens`, `total_tokens`는 확인된 수량의 합계입니다. `missing_usage_requests`는 누락된 전송 수입니다. 캐시 읽기·쓰기 토큰은 입력에 포함됩니다.
+- `estimated_cost_usd`와 `cache_savings_usd`는 [전송별 계산](#캐시-적용-비용-계산)을 적용합니다. 사용량·단가·캐시 세부 정보가 불확실한 전송이 있으면 둘 다 `null`입니다. `known_cost_usd`는 계산 가능한 금액의 합, `unpriced_requests`는 비용 미확인 전송 수입니다. 실제 청구액과 차이가 날 수 있습니다.
+- 키 없는 관리자·로컬 실행, 독립 배치와 Gateway를 통과하지 않는 임베딩·전화·음성 합성·외부 도구 비용은 제외합니다.
+
+### 일일 예산 안내
+
+[일일 한도](development.md#비용-상한)를 설정한 범위에만 `daily_budget`이 표시됩니다. 조회 기간과 관계없이 한국 시간 오늘 기준입니다. 개인 조회는 인증한 키만, 관리자 조회는 최상위에 서버 전체와 `keys[].daily_budget`에 해당 키의 예산을 반환합니다. 팀 사용량 조회 전용 웹 세션의 팀 응답에는 예산이 없습니다. 서버 예산은 키 없는 실행까지 포함해 키별 사용량 합계와 다를 수 있습니다.
+
+- [관리자 팀 조회](developer-api.md#basic-관리자)의 `background_daily_budget`은 같은 시점에 읽은 백그라운드 예산입니다. 서버 한도만 설정하면 백그라운드 한도는 0이고, 두 한도를 모두 설정하지 않으면 이 필드를 생략합니다. 백그라운드 잔액은 자체 한도를 기준으로 계산하며 서버 잔액이 더 적으면 그만큼만 사용할 수 있습니다. 별도 백그라운드 경고는 실행 응답이나 SSE에 추가하지 않습니다.
+- `limit_usd`는 한도, `spent_usd`는 정산한 예상 비용, `reserved_usd`는 진행 중이거나 정산할 수 없는 예약액입니다. `remaining_usd`는 한도에서 정산액과 예약액을 뺀 금액이며 최소 0입니다.
+- `status`는 정산액 기준 80% 미만이면 `ok`, 80% 이상이면 `warning`, 100% 이상이거나 한도가 0이면 `exhausted`입니다. 저장소를 읽지 못하면 조회는 503을 반환합니다.
+- 실행 조회와 SSE의 최종 `summary.budget_alerts[]`는 해당 실행에서 발생한 안내가 있을 때만 포함됩니다. `scope`는 현재 `key` 또는 `server`이며, [계정별 한도](development.md#quota-manager와-계정별-한도)를 연결한 실행은 `user`로 개인 한도를 표시합니다. `status`는 `warning`, `exhausted`, 또는 다음 호출의 예약액이 잔액보다 큰 `insufficient`입니다. 금액과 키·계정 ID는 보내지 않습니다. 예산에 도달한 응답은 유지합니다. 상위 모델의 다음 호출을 차단하면 `summary.failure_code`는 `BUDGET_EXCEEDED`입니다.
 
 ### 실행별 모델 대기와 응답 시간
 
-조회 API와 SSE의 최종 `result`에 있는 `summary.bedrock_timing`은 상위 Agent와 브라우저 모델이 각 전송 시도에서 기다린 시간을 밀리초로 합산합니다. Playground의 실행 요약에서도 볼 수 있습니다.
+조회 API와 SSE의 최종 `result`에 있는 `summary.bedrock_timing`은 상위 Agent, Memory와 브라우저가 각 전송 시도에서 기다린 시간을 밀리초로 합산합니다. Playground의 실행 요약에서도 볼 수 있습니다.
 
 | 필드 | 측정 구간 |
 | --- | --- |

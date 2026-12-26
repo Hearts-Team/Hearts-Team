@@ -4,6 +4,8 @@
 
 **도구 담당자는 한 번에 수행할 작업과 결과 판정을 구현하고, Runtime은 다음 동작을 언제 실행하고 멈출지 결정합니다.** 새 도구는 `ToolSpec`으로 등록합니다. [그래프](../app/runtime/graph.py)에 도구 이름별 분기를 추가할 필요가 없습니다.
 
+등록한 도구는 [공통 실행 로그](run-logging.md)에 시작·종료와 업무 결과가 자동으로 남습니다. 도구 안에서 여러 단계를 구분할 때만 `log_phase`를 사용하세요.
+
 ## 1. 내 도구는 어느 경로를 사용할까?
 
 | 먼저 확인할 질문 | 선택 | 등록 값 | 참고 구현 |
@@ -72,6 +74,8 @@ hours_spec = ToolSpec(tool=room_hours, needs_approval=False)
 `Run._tools()`에서 담당 모듈의 `hours_spec`을 가져와 `tools.append(hours_spec)`으로 추가하세요. 특정 모드나 권한에서만 허용되는 도구라면 그 조건 안에서 등록하세요. Playground의 설정 목록에도 보여야 한다면 [`config()`의 tools 목록](../app/playground.py)을 함께 확인하세요.
 
 도구를 고르고 인자를 작성할 때 필요한 규칙은 `rules`에 넣습니다. 결과를 받은 뒤에만 필요한 답변 형식은 따로 적용하세요. 예를 들어 [웹 검색](interfaces.md#공용-웹-탐색)은 `Run._search_answer_rules()`를 통해 실제 검색 요청이 끝난 뒤에만 출처 표기 지침을 전달합니다.
+
+한 번의 조회로 요청 전체를 처리할 수 있다면 [정형 답변 계약](interfaces.md#단일-조회의-정형-답변)을 확인하세요. `Run._can_answer_directly()`가 참인 경우에만 `direct_answer`를 등록합니다. 예를 들어 “A 회의실 운영 시간과 예약 가능 여부”에는 운영 시간만 반환하고 종료하면 안 됩니다.
 
 ### 단계형 조회 · 두 페이지에서 빈 회의실 찾기
 
@@ -185,7 +189,7 @@ def reservation_spec(service):
 1. **초안** · `prepare`에서 입력을 검증하고 정규화할 수 있습니다. `preview`를 지정하면 Runtime이 [공통 승인 데이터](interfaces.md#공통-승인-카드)를 실행 조회 응답에 포함합니다. 실제 화면 표시는 Interaction에서 담당합니다. 승인 전에 외부 변경을 실행하지 마세요. 승인 도구에는 상태를 저장할 `checkpointer`가 필요합니다.
 2. **사용자 결정** · `interrupt()`로 멈추면 API 상태는 `waiting_approval`입니다. 클라이언트는 해당 실행의 `approval_id`와 결정을 [승인 API](developer-api.md)에 보냅니다. 수정 허용 시 `revise`에서 허용 필드와 최종 값을 검증합니다. 사용자가 거절하거나 기한이 지나면 발신·예약을 실행하지 않습니다.
 3. **실행** · Runtime이 모델에게 보이지 않는 `action`을 주입합니다. 서비스는 `action.scope`와 `action.arguments`를 확인하고 `action.operation_id`로 중복 실행을 막습니다. 실제 서비스의 멱등 키 또는 영속적인 중복 확인이 필요합니다. Runtime이 ID를 전달하는 것만으로 외부 서비스의 중복 방지까지 보장되지는 않습니다.
-4. **확인과 복구** · 원본 조회나 확정 응답으로 결과를 확인하고 같은 `operation_id`의 `ToolResult`를 반환합니다. 재시작 후 `recover`에서는 결과만 조회하세요. 조회할 수 없으면 `unknown`으로 남기고 재전송하지 않습니다.
+4. **확인과 복구** · 원본 조회나 확정 응답으로 결과를 확인하고 같은 `operation_id`의 `ToolResult`를 반환합니다. `recover`에서는 결과만 조회하세요. 실행 여부가 불확실하면 [외부 작업 재확인](interfaces.md#외부-작업-재확인) 규칙을 따릅니다.
 
 ## 4. 단계형 조회의 종료와 복구
 

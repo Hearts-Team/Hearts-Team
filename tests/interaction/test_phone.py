@@ -5,6 +5,7 @@ import json
 import time
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
+from threading import Event
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
@@ -107,7 +108,7 @@ def prepare(client):
     return "/phone-calls/" + draft.json()["id"]
 
 
-def test_setup_once_and_end(client, fake):
+def test_setup_once_and_end(client, fake, run_logs):
     for _ in range(2):
         path = prepare(client)
         fake.state = "ACCEPTED"
@@ -120,6 +121,14 @@ def test_setup_once_and_end(client, fake):
         assert client.post(path + "/end").json()["status"] == "CANCELED"
     assert len(fake.agents) == len(fake.tools) == 1
     assert len(fake.dials) == 2
+    logs = run_logs()
+    assert [r["status"] for r in logs if r["stage"] == "phone_dial"] == [
+        "started",
+        "completed",
+        "started",
+        "completed",
+    ]
+    assert all(item not in str(logs) for item in ["01000000000", "예약 금지", fake.request_id])
     agent = fake.agents[0]
     assert (agent["language"], agent["voice"], agent["liveModel"]) == (
         "KO",
@@ -453,6 +462,53 @@ def test_cancelled_phone_never_dials(client, monkeypatch, fake):
     assert client.post(path + "/cancel").json()["status"] == "cancelled"
     assert decide_run(client, path, approval, True).status_code == 409
     assert not fake.events and model.ainvoke.await_count == 1
+
+
+@pytest.mark.parametrize("sent", [False, True], ids=["setup", "receipt"])
+def test_cancel_during_dial_stops_only_unsent_request(client, monkeypatch, fake, sent):
+    """설정이나 발신 응답을 기다리는 동안 실행을 취소한다. 실제 통화는 하지 않는다."""
+    service = client.app.state.phone
+    method = "make_phone_call" if sent else "setup"
+    original = getattr(service.client, method)
+    entered, release = Event(), Event()
+
+    async def pause(*args):
+        result = await original(*args)
+        entered.set()
+        while not release.is_set():
+            await asyncio.sleep(0.005)
+        return result
+
+    monkeypatch.setattr(service.client, method, pause)
+    _, path, pending = start_phone_run(client, monkeypatch)
+    try:
+        assert decide_run(client, path, pending, True).status_code == 200
+        assert entered.wait(timeout=3)
+        assert client.post(path + "/cancel").json()["status"] == "cancelled"
+    finally:
+        release.set()
+    client.portal.call(service.drain)
+    status = client.get("/phone-calls/" + pending["action"]["operation_id"]).json()
+    assert len(fake.dials) == int(sent)
+    if sent:
+        assert status["status"] == "ACCEPTED" and not status["finished"]
+    else:
+        assert status["finished"] and "발신하지 않았습니다" in status["error"]
+
+
+def test_lost_phone_receipt_requires_fresh_decision_without_redial(client, monkeypatch, fake):
+    fake.timeout = True
+    model, path, pending = start_phone_run(client, monkeypatch)
+    assert decide_run(client, path, pending, True, EDITS).status_code == 200
+    retry = wait_run(client, path, "waiting_approval")["approval"]
+    assert retry["recovery_reason"] == "unknown_outcome"
+    assert retry["action"]["arguments"]["objective"] == EDITS["objective"]
+    assert retry["action"]["operation_id"] == pending["action"]["operation_id"]
+    assert len(fake.dials) == 1
+    assert decide_run(client, path, pending, True).status_code == 409
+    assert decide_run(client, path, retry, True).status_code == 200
+    wait_run(client, path, "completed")
+    assert phone_result(model)["outcome"] == "unknown" and len(fake.dials) == 1
 
 
 def test_waiting_runs_do_not_use_capacity(client, monkeypatch, fake):

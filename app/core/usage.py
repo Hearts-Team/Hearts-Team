@@ -1,21 +1,53 @@
 """한 실행에 속한 모델 전송 시도와 응답 사용량만 집계한다."""
 
-from contextlib import contextmanager
+import asyncio
+import sqlite3
+from collections.abc import Callable
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+from datetime import date
+from time import monotonic
+from uuid import UUID, uuid4
 
-from app.contracts.agent_event import BedrockTiming, BedrockUsage, ModelUsage
+from app.contracts.agent_event import (
+    BedrockTiming,
+    BedrockUsage,
+    BudgetAlert,
+    ModelUsage,
+    RoleUsage,
+)
 
-from .bedrock_limiter import RequestTiming, is_throttled
-from .config import OPENAI_MODEL_ID
+from .bedrock_limiter import BedrockQueueTimeout, RequestTiming, is_throttled, shared_limiter
+from .budget import NANO, BudgetExceeded, estimate
+from .config import MAIL_ROLES, ModelRole, ModelRoutes
+from .key_usage import Counts, today
+from .logging import RunLog, Stage
+from .pricing import PRICES
+from .quota import QuotaManager, QuotaSubject
 
-# 표준 추론의 토큰당 나노달러 (입력, 출력). 출처와 기준일은 docs/interfaces.md.
-_PRICES = {
-    ("openai", OPENAI_MODEL_ID): (1000, 5000),
-    ("ap-northeast-2", "global.amazon.ergo-1.0"): (1000, 3000),
-    ("ap-northeast-2", "global.amazon.nova-2-lite-v1:0"): (360, 2960),
-    ("ap-northeast-2", "apac.amazon.nova-lite-v1:0"): (71, 284),
-}
+
+def _count(value) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _cache_counts(usage: dict, model_id: str) -> tuple[int, int] | None:
+    # LangChain은 OpenAI와 Converse 모두 읽기·쓰기를 입력 합계에 포함한다.
+    details = usage.get("input_token_details") or {}
+    if not isinstance(details, dict):
+        return None
+    reads = details.get("cache_read", 0)
+    writes = details.get("cache_creation", 0)
+    # Converse의 5분 쓰기 상세가 있으면 LangChain은 cache_creation을 0으로 바꾼다.
+    if model_id in ("global.amazon.nova-2-lite-v1:0", "apac.amazon.nova-lite-v1:0") and not writes:
+        details = details.copy()
+        writes = details.pop("ephemeral_5m_input_tokens", writes)
+    if not _count(reads) or not _count(writes) or reads + writes > usage["input_tokens"]:
+        return None
+    # 별도 단가를 확인하지 않은 서비스 등급·보관 시간 등을 기본 요금으로 합치지 않는다.
+    if any(v for k, v in details.items() if k not in ("cache_read", "cache_creation")):
+        return None
+    return reads, writes
 
 
 @dataclass
@@ -26,53 +58,168 @@ class _Model:
     missing: int = 0
     inputs: int = 0
     outputs: int = 0
-    cached: bool = False
+    reads: int = 0
+    writes: int = 0
+    standard_nano: int = 0
+    savings_nano: int | None = 0
+    # 수량 없이 캐시 유무만 남은 체크포인트나 잘못된 상세 사용량은 추정하지 않는다.
+    unknown_cache: bool = False
+
+    @classmethod
+    def restore(cls, data: dict):
+        data = data.copy()
+        if "cached" in data:
+            data["unknown_cache"] = data.pop("cached")
+        row = cls(**data)
+        if "standard_nano" not in data and (price := PRICES.get((row.region, row.model_id))):
+            # 이전 버전은 호출별 입력 길이를 저장하지 않았다. 기존 일반 단가를 유지한다.
+            row.standard_nano = row.inputs * price.input + row.outputs * price.output
+        return row
 
     def record(self, usage: dict | None) -> None:
-        if not usage or usage.get("input_tokens") is None or usage.get("output_tokens") is None:
+        if (
+            not usage
+            or not _count(usage.get("input_tokens"))
+            or not _count(usage.get("output_tokens"))
+        ):
             return
-        self.inputs += usage["input_tokens"]
-        self.outputs += usage["output_tokens"]
-        self.cached |= any((usage.get("input_token_details") or {}).values())
+        inputs, outputs = usage["input_tokens"], usage["output_tokens"]
+        self.inputs += inputs
+        self.outputs += outputs
         self.missing -= 1
+        price = PRICES.get((self.region, self.model_id))
+        if price:
+            self.standard_nano += price.standard(inputs, outputs)
+        counts = _cache_counts(usage, self.model_id)
+        if counts is None:
+            self.unknown_cache = True
+            return
+        reads, writes = counts
+        self.reads += reads
+        self.writes += writes
+        if price and self.savings_nano is not None:
+            savings = price.savings(inputs, reads, writes)
+            self.savings_nano = None if savings is None else self.savings_nano + savings
 
     def cost(self) -> int | None:
-        rates = _PRICES.get((self.region, self.model_id))
-        if self.missing or self.cached or not rates:
+        if self.missing or (self.region, self.model_id) not in PRICES:
             return None
-        return self.inputs * rates[0] + self.outputs * rates[1]
+        if self.unknown_cache or self.savings_nano is None:
+            return None
+        return self.standard_nano - self.savings_nano
 
     def summary(self) -> ModelUsage:
-        cost = self.cost()
         return ModelUsage(
             region=self.region,
             model_id=self.model_id,
             requests=self.requests,
-            input_tokens=None if self.missing else self.inputs,
-            output_tokens=None if self.missing else self.outputs,
-            estimated_cost_usd=None if cost is None else cost / 1_000_000_000,
+            **_totals([self]),
         )
 
 
+def _totals(rows: list[_Model]) -> dict:
+    if any(row.missing for row in rows):
+        return dict(input_tokens=None, output_tokens=None, estimated_cost_usd=None)
+    result = dict(
+        input_tokens=sum(row.inputs for row in rows),
+        output_tokens=sum(row.outputs for row in rows),
+        estimated_cost_usd=None,
+    )
+    if not any(row.unknown_cache for row in rows):
+        result.update(
+            cache_read_tokens=sum(row.reads for row in rows),
+            cache_write_tokens=sum(row.writes for row in rows),
+        )
+    if any((row.region, row.model_id) not in PRICES for row in rows):
+        return result
+    baseline = sum(row.standard_nano for row in rows)
+    if any(row.unknown_cache or row.reads or row.writes for row in rows):
+        result["standard_cost_usd"] = baseline / NANO
+    costs = [row.cost() for row in rows]
+    if None not in costs:
+        total = sum(costs)
+        result.update(estimated_cost_usd=total / NANO, cache_savings_usd=(baseline - total) / NANO)
+    return result
+
+
+@dataclass
+class _Role(_Model):
+    role: str = ""
+    retries: int = 0
+
+    def summary(self) -> RoleUsage:
+        return RoleUsage(**super().summary().model_dump(), role=self.role, retries=self.retries)
+
+
 class UsageTracker:
-    def __init__(self, saved: dict | None = None):
+    """한 요청 또는 한 배치의 공통 호출 문맥. 재시도·하위 작업도 같은 ID를 사용한다."""
+
+    def __init__(
+        self,
+        saved: dict | None = None,
+        *,
+        run_id: UUID | None = None,
+        task_id: UUID | None = None,
+        routes: ModelRoutes | None = None,
+        background: bool = False,
+        log: RunLog | None = None,
+        quotas: QuotaManager | None = None,
+        quota_subject: QuotaSubject | None = None,
+    ):
+        self.run_id = log.run_id if log else run_id or uuid4()
+        self.task_id = log.task_id if log else task_id or self.run_id
+        self.log = log or RunLog(self.run_id, self.task_id)
+        # 예산 대상과 키별 통계는 독립적이다. Run이 재개할 때마다 다시 연결한다.
+        self.quotas = quotas or QuotaManager()
+        self.quota_subject = quota_subject
+        self.meter: Callable[[date, str, str, Counts], None] | None = None
+        self.routes = routes
+        # SDK 객체는 요청 안에서만 재사용하고 체크포인트에는 저장하지 않는다.
+        self.clients = {}
+        self.background = background
         # 시간 집계 도입 전의 실행을 복원할 때는 일부 단계만 합산하지 않는다.
         self.timing = RequestTiming() if saved is None else None
         if saved and saved.get("timing") is not None:
             self.timing = RequestTiming(**saved["timing"])
         saved = saved or {}
+        self._alert_day = saved.get("budget_day")
+        self._alerts = [BudgetAlert.model_validate(a) for a in saved.get("budget_alerts", [])]
         self.agent_calls = saved.get("agent_calls", 0)
         self.browser_calls = saved.get("browser_calls", 0)
+        self.memory_calls = saved.get("memory_calls", 0)
         self.retries = saved.get("retries", 0)
+        # 예전 체크포인트의 역할을 추정해서 불완전한 역할 합계를 노출하지 않는다.
+        self.roles = {} if not saved or saved.get("roles") is not None else None
+        if self.roles is not None:
+            for row in saved.get("roles", []):
+                self.roles[row["role"], row["region"], row["model_id"]] = _Role.restore(row)
         self.models = {
-            (row["region"], row["model_id"]): _Model(**row) for row in saved.get("models", [])
+            (row["region"], row["model_id"]): _Model.restore(row) for row in saved.get("models", [])
         }
+
+    def add_alert(self, alert: BudgetAlert, day: date) -> None:
+        if day != today():
+            return
+        if self._alert_day != day.isoformat():
+            self._alerts.clear()
+            self._alert_day = day.isoformat()
+        if alert not in self._alerts:
+            self._alerts.append(alert)
+
+    @property
+    def budget_alerts(self) -> tuple[BudgetAlert, ...]:
+        # 승인 대기 중 자정이 지나면 전날 경고를 오늘 한도처럼 보여주지 않는다.
+        return tuple(self._alerts) if self._alert_day == today().isoformat() else ()
 
     def snapshot(self) -> dict:
         return {
+            "budget_day": self._alert_day,
+            "budget_alerts": [a.model_dump() for a in self.budget_alerts],
             "agent_calls": self.agent_calls,
             "browser_calls": self.browser_calls,
+            "memory_calls": self.memory_calls,
             "retries": self.retries,
+            "roles": [asdict(r) for r in self.roles.values()] if self.roles is not None else None,
             "models": [asdict(model) for model in self.models.values()],
             "timing": asdict(self.timing) if self.timing else None,
         }
@@ -92,39 +239,35 @@ class UsageTracker:
         if not self.models:
             return None
         rows = list(self.models.values())
-        missing = any(row.missing for row in rows)
-        costs = [row.cost() for row in rows]
         return BedrockUsage(
             agent_calls=self.agent_calls,
             browser_calls=self.browser_calls,
+            memory_calls=self.memory_calls,
             retries=self.retries,
             total_requests=sum(row.requests for row in rows),
-            input_tokens=None if missing else sum(row.inputs for row in rows),
-            output_tokens=None if missing else sum(row.outputs for row in rows),
-            estimated_cost_usd=None if None in costs else sum(costs) / 1_000_000_000,
+            **_totals(rows),
             models=tuple(row.summary() for row in rows),
+            roles=tuple(r.summary() for r in self.roles.values())
+            if self.roles is not None
+            else None,
         )
 
 
 @dataclass
 class _Step:
-    browser: bool
-    sent: bool = False
+    role: ModelRole
+    call_id: UUID = field(default_factory=uuid4)
+    attempts: int = 0
 
 
 active_usage: ContextVar[UsageTracker | None] = ContextVar("active_usage", default=None)
 _step: ContextVar[_Step | None] = ContextVar("model_step", default=None)
 
 
-def current_timing() -> RequestTiming | None:
-    tracker = active_usage.get()
-    return tracker.timing if tracker is not None and _step.get() is not None else None
-
-
 @contextmanager
-def model_step(*, browser: bool = False):
+def model_step(*, role: ModelRole = ModelRole.AGENT, browser: bool = False):
     """같은 판단 단계의 두 번째 전송부터 재시도다. 병렬 브라우저 판단은 각각 새 단계다."""
-    token = _step.set(_Step(browser))
+    token = _step.set(_Step(ModelRole.BROWSER_PLAN if browser else role))
     try:
         yield
     finally:
@@ -143,29 +286,189 @@ class _Response:
 
 
 @contextmanager
-def track_request(region: str, model_id: str):
+def track_request(
+    region: str,
+    model_id: str,
+    *,
+    step: _Step | None = None,
+    tracker: UsageTracker | None = None,
+):
     """제한기를 통과한 뒤에만 호출한다. 스트림은 마지막 사용량을 한 번만 반영한다."""
-    tracker, step = active_usage.get(), _step.get()
+    tracker = tracker or active_usage.get() or UsageTracker()
+    step = step or _step.get() or _Step(ModelRole.AGENT)
     response = _Response()
-    if tracker is None or step is None:
-        yield response
-        return
-    if step.sent:
+    if step.attempts:
         tracker.retries += 1
-    elif step.browser:
+    elif step.role == ModelRole.BROWSER_PLAN:
         tracker.browser_calls += 1
+    elif step.role in (ModelRole.MEMORY_SELECT, ModelRole.MEMORY_EXTRACT):
+        tracker.memory_calls += 1
     else:
         tracker.agent_calls += 1
-    step.sent = True
-    model = tracker.models.setdefault((region, model_id), _Model(region, model_id))
-    model.requests += 1
-    model.missing += 1
+    rows = [tracker.models.setdefault((region, model_id), _Model(region, model_id))]
+    if tracker.roles is not None:
+        role = tracker.roles.setdefault(
+            (step.role, region, model_id), _Role(region, model_id, role=step.role)
+        )
+        role.retries += int(step.attempts > 0)
+        rows.append(role)
+    step.attempts += 1
+    for row in rows:
+        row.requests += 1
+        row.missing += 1
     try:
         yield response
     except Exception as exc:
         # 출력 전 거절만 사용량 없이 확정한다. 일부 출력 후 실패한 스트림은 미확인이다.
         if not response.received and is_throttled(exc):
-            model.missing -= 1
+            response.usage = {"input_tokens": 0, "output_tokens": 0}
         raise
     finally:
-        model.record(response.usage)
+        for row in rows:
+            row.record(response.usage)
+
+
+@contextmanager
+def using(context: UsageTracker | None):
+    token = active_usage.set(context)
+    try:
+        yield
+    finally:
+        active_usage.reset(token)
+
+
+@contextmanager
+def log_phase(stage: Stage, *, background: bool = False):
+    """현재 실행을 이어받고, 독립 작업이면 이 블록에만 쓸 집계와 로그를 만든다."""
+    tracker = active_usage.get() or UsageTracker(background=background)
+    with using(tracker), tracker.log.phase(stage) as call_id, tracker.log.parent(call_id):
+        yield tracker
+
+
+def _estimated_cost(model, messages, options) -> int:
+    rates = PRICES.get((model.region_name, model.model_id))
+    maximum = (
+        options.get("max_tokens")
+        or options.get("max_completion_tokens")
+        or getattr(model, "max_tokens", None)
+    )
+    if not rates or not maximum:
+        raise BudgetExceeded("unknown_price_or_limit")
+    return estimate(messages, options, maximum, rates)
+
+
+@asynccontextmanager
+async def transmission(model, messages, options):
+    """실제 SDK 전송에만 한 번 적용한다. 스트림 종료·예외·취소에서도 정산한다."""
+
+    tracker = active_usage.get() or UsageTracker()
+    step = _step.get() or _Step(ModelRole.AGENT)
+    region, model_id = model.region_name, model.model_id
+    reservation = response = None
+    attempt_number = 0
+    timing = RequestTiming()
+    status = "interrupted"
+    error_code = None
+    started = monotonic()
+    try:
+        async with shared_limiter().request(model_id, timing=timing) as wait:
+            reservation = await tracker.quotas.reserve(
+                tracker.quota_subject,
+                run_id=tracker.run_id,
+                background=tracker.background or step.role in MAIL_ROLES,
+                amount=lambda: _estimated_cost(model, messages, options),
+            )
+            with track_request(region, model_id, step=step, tracker=tracker) as response:
+                # 하위 요청이 겹쳐도 시작 시점의 전송 순번으로 정산한다.
+                sent_on = reservation.day if reservation else today()
+                attempt_number = step.attempts
+                yield wait, response
+            status = "completed"
+    except BudgetExceeded as exc:
+        status = "deferred"
+        error_code = str(exc)
+        if exc.alert:
+            tracker.add_alert(exc.alert, today())
+        raise
+    except BedrockQueueTimeout:
+        status = "queue_timeout"
+        error_code = "QUEUE_TIMEOUT"
+        raise
+    except asyncio.CancelledError:
+        status = "cancelled"
+        raise
+    except Exception as exc:
+        status = "throttled" if is_throttled(exc) else "failed"
+        raise
+    finally:
+        if tracker.timing is not None:
+            tracker.timing.observed |= timing.observed
+            tracker.timing.shared_wait += timing.shared_wait
+            tracker.timing.retry_wait += timing.retry_wait
+            tracker.timing.queue_wait += timing.queue_wait
+            tracker.timing.sdk_response += timing.sdk_response
+        attempt = _Model(region, model_id, missing=1)
+        if response is not None:
+            attempt.record(response.usage)
+        cost = attempt.cost()
+        tracker.log.event(
+            "llm",
+            status,
+            call_id=step.call_id,
+            attempt=attempt_number,
+            role=step.role,
+            model_id=model_id,
+            error_code=error_code,
+            input_tokens=None if attempt.missing else attempt.inputs,
+            output_tokens=None if attempt.missing else attempt.outputs,
+            cost_nano_usd=cost,
+            wait_ms=round(1000 * (timing.shared_wait + timing.queue_wait + timing.retry_wait), 3),
+            sdk_ms=round(1000 * timing.sdk_response, 3),
+            duration_ms=round(1000 * (monotonic() - started), 3),
+        )
+        if reservation is not None:
+            try:
+                alerts = await tracker.quotas.settle(reservation, cost)
+                for alert in alerts:
+                    tracker.add_alert(alert, reservation.day)
+                    tracker.log.event(
+                        "budget",
+                        alert.status,
+                        call_id=step.call_id,
+                        error_code="daily" if alert.scope == "server" else f"{alert.scope}_daily",
+                    )
+            except BudgetExceeded as exc:
+                # 이미 받은 답변을 실패로 바꾸면 호출이 중복될 수 있다. 예약은 그대로 둔다.
+                tracker.log.event(
+                    "settlement",
+                    "deferred",
+                    call_id=step.call_id,
+                    attempt=attempt_number,
+                    error_code=str(exc),
+                )
+        if attempt_number and tracker.meter is not None:
+            # 누적 실행 요약을 다시 더하지 않는다. 재개·결과 재조회와 무관하게 전송당 한 번.
+            delta = Counts(
+                requests=1,
+                retries=int(attempt_number > 1),
+                inputs=attempt.inputs,
+                outputs=attempt.outputs,
+                reads=attempt.reads,
+                writes=attempt.writes,
+                cost_nano=cost or 0,
+                savings_nano=attempt.savings_nano or 0,
+                missing=attempt.missing,
+                unknown_cache=int(attempt.unknown_cache),
+                unpriced=int(cost is None),
+            )
+            try:
+                await asyncio.to_thread(tracker.meter, sent_on, region, model_id, delta)
+            except (OSError, sqlite3.Error, OverflowError):
+                # 집계 저장 실패로 이미 전송한 모델을 재호출하지 않는다.
+                tracker.log.event(
+                    "settlement",
+                    "failed",
+                    call_id=step.call_id,
+                    attempt=attempt_number,
+                    error_code="ledger_unavailable",
+                )

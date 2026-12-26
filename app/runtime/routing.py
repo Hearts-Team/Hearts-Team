@@ -1,0 +1,71 @@
+"""사용자 요청과 이미 실행한 단계만으로 판단 역할을 고른다. 분류용 추론은 없다."""
+
+import operator
+import re
+
+from langchain_core.messages import AIMessage, BaseMessage
+
+from app.core.config import OPENAI_MODEL_ID, ModelRole, ModelRoutes
+
+from .state import AgentState
+
+_DEEP = re.compile(
+    r"심층|깊이\s*있게|상세히\s*분석|(?:분석|비교)\s*(?:해|부탁|하|좀)|비교\s*분석|"
+    r"장단점|종합해|우선순위|최적화|단계별|\b(?:analy[sz]e|deep dive|compare)\b",
+    re.I,
+)
+_PHONE = re.compile(
+    r"전화(?!번호|기|면)|통화(?!량|정책)|발신|\b(?:phone call|call (?:the|my|a))\b", re.I
+)
+_LOOKUP = re.compile(
+    r"일정|회의|검색|조회|찾아|확인해|열어|브라우저|https?://|\b(?:search|look up|schedule)\b",
+    re.I,
+)
+
+
+def calculate(goal: str) -> str | None:
+    """정수 두 개와 연산자 하나만 허용한다. 임의 표현식이나 자연어를 평가하지 않는다."""
+    match = re.fullmatch(r"([0-9]{1,12})\s*([+*×-])\s*([0-9]{1,12})\s*(?:=\s*)?\??", goal.strip())
+    if not match:
+        return None
+    operations = {"+": operator.add, "-": operator.sub, "*": operator.mul, "×": operator.mul}
+    return str(operations[match[2]](int(match[1]), int(match[3])))
+
+
+def next_turn(
+    routes: ModelRoutes | None, goal: str, state: AgentState, *, executed_tools: int
+) -> tuple[ModelRole, int | None]:
+    """첫 Terra 판단의 위치를 고정한다. 재개·추가 조회 시에도 낮은 단계로 돌아가지 않는다."""
+    if not routes or not routes.automatic:
+        return ModelRole.AGENT, None
+    if (start := state.get("terra_from")) is not None:
+        return ModelRole.SYNTHESIZE, start
+
+    # 모델이 제안한 개수에는 보류한 호출, 인자 오류, 추가 질문도 들어간다.
+    if executed_tools >= 2 or state.get("requested"):
+        role = ModelRole.SYNTHESIZE
+    elif _DEEP.search(goal):
+        role = ModelRole.REASON
+    elif _PHONE.search(goal):
+        role = ModelRole.PHONE_DRAFT
+    elif executed_tools:
+        # 추가 도구를 선택할 수 있다. 결과가 온 뒤에도 도구 명세는 유지한다.
+        role = ModelRole.ANSWER
+    elif state.get("question_count") or _LOOKUP.search(goal):
+        role = ModelRole.TOOL_SELECT
+    else:
+        role = ModelRole.CHAT
+    return role, state["model_calls"] if routes.select(role) == OPENAI_MODEL_ID else None
+
+
+def history_for_turn(messages: list[BaseMessage], terra_from: int | None) -> list[BaseMessage]:
+    """전환 전 모델의 암호화 추론과 응답 ID를 전송하지 않는다. 도구 호출 ID와 결과는 보존한다."""
+    if not terra_from:
+        return messages
+    history = []
+    for message in messages:
+        if terra_from and isinstance(message, AIMessage):
+            message = AIMessage(content=message.text, tool_calls=message.tool_calls)
+            terra_from -= 1
+        history.append(message)
+    return history

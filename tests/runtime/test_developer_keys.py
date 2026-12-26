@@ -1,8 +1,10 @@
 """공용 서버의 프록시·웹·API 인증 경계와 키 수명 주기를 확인한다."""
 
+import json
 import secrets
 import time
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -123,7 +125,7 @@ def test_expiration_and_limit_per_developer(client, engine):
 def test_authenticated_api_runs_and_isolation(client, voice):
     owner = {"X-API-Key": issue(client)["api_key"]}
     other = {"X-API-Key": issue(client, "dev2")["api_key"], "X-Hearts-User": "dev1"}
-    body = {"message": "월요일 일정", "mode": "mock", "voice": voice}
+    body = {"message": "월요일 일정", "mode": "mock", "voice": voice, "request_id": str(uuid4())}
     for headers in [{}, web(), {"X-API-Key": "invalid"}]:
         assert client.post("/api/runs", headers=headers, json=body).status_code == 401
     assert client.get("/api/config", headers=list(owner.items()) * 2).status_code == 401
@@ -147,6 +149,9 @@ def test_authenticated_api_runs_and_isolation(client, voice):
     assert ("event: sentence" in events) is voice
     rotated = {"X-API-Key": issue(client)["api_key"]}
     assert client.get(path, headers=rotated).json()["status"] == "completed"
+    retry = client.post("/api/runs", headers=rotated, json=body)
+    assert retry.status_code == 202 and retry.json()["run_id"] == run.json()["run_id"]
+    assert body["request_id"] not in retry.text
     assert client.post(path + "/cancel", headers=owner).status_code == 200
 
 
@@ -354,6 +359,8 @@ def test_public_schema_only_describes_developer_routes(client, proxy):
     public = doc["paths"]
     assert "clarification" in view and "ClarificationPreview" in schemas
     assert "post" in public["/api/runs/{run_id}/answer"]
+    assert "503" in public["/api/runs/{run_id}/answer"]["post"]["responses"]
+    assert "503" in public["/api/runs/{run_id}"]["get"]["responses"]
     assert set(public) == {p for p in client.app.openapi()["paths"] if p.startswith("/api/")}
     assert doc["security"] == [{"HeartsKey": []}]
     scheme = doc["components"]["securitySchemes"]["HeartsKey"]
@@ -366,12 +373,15 @@ def test_public_schema_only_describes_developer_routes(client, proxy):
     assert voice["type"] == "boolean" and voice["default"] is False
     character = doc["components"]["schemas"]["StartRun"]["properties"]["voice_character"]
     assert character["enum"] == ["woman", "man"] and character["default"] == "woman"
-    assert "browser" in doc["components"]["schemas"]["Config"]["properties"]
+    config = schemas["Config"]["properties"]
+    assert "browser" in config
+    assert config["openai_auto"]["type"] == "boolean" and not config["openai_auto"]["default"]
     status = public["/api/runs/{run_id}"]["get"]
     assert any(p["name"] == "after" and p["in"] == "query" for p in status["parameters"])
     stream = public["/api/runs/{run_id}/events"]["get"]
     assert "text/event-stream" in stream["responses"]["200"]["content"]
-    assert "202" in post["responses"] and "401" in post["responses"]
+    assert {"202", "401", "409", "429", "503"} <= post["responses"].keys()
+    assert "request_id" in schemas["StartRun"]["properties"] and "request_id" not in view
 
 
 def test_schema_follows_router_changes(monkeypatch, proxy, engine):
@@ -418,3 +428,118 @@ def test_phone_schema_stable_and_approval_is_private(monkeypatch, proxy, engine)
         decision = path + "/decision"
         assert api.post(decision, json={"approve": True}, headers=other).status_code == 404
         assert api.post(decision, json={"approve": False}, headers=owner).json()["finished"]
+
+
+def test_activity_is_private_and_separate_from_run_and_diagnostics(client, monkeypatch, caplog):
+    monkeypatch.setenv("HEARTS_LOG_KEY_ID", "1")
+    caplog.set_level("INFO", logger="uvicorn.error.hearts.events")
+    owner = {"X-API-Key": issue(client)["api_key"]}
+    other = {"X-API-Key": issue(client, "dev2")["api_key"], "X-Hearts-User": "dev1"}
+    path = "/api/runs/activities"
+    assert client.get(path).status_code == 401
+    private = "synthetic-private-message"
+    body = {"message": f"월요일 일정 {private}", "mode": "mock"}
+    run = client.post("/api/runs", json=body, headers=owner).json()
+    detail = f"/api/runs/{run['run_id']}"
+    assert "면접" in client.get(detail + "/events", headers=owner).text
+    response = client.get(path, headers=owner)
+    assert response.headers["cache-control"] == "no-store"
+    assert response.status_code == 200
+    (item,) = response.json()["items"]
+    assert item["actions"] == [{"kind": "가상 일정 조회", "outcome": "succeeded"}]
+    assert item["status"] == "completed"
+    assert item["activity_id"] != run["run_id"]
+    for value in (
+        private,
+        "면접",
+        "월요일",
+        "dev1",
+        run["run_id"],
+        run["task_id"],
+        owner["X-API-Key"],
+        "key_id",
+        "tokens",
+        "message",
+        "scope",
+        "error_code",
+    ):
+        assert value not in response.text
+    logs = "".join(
+        r.getMessage() for r in caplog.records if r.name == "uvicorn.error.hearts.events"
+    )
+    assert run["run_id"] in logs and "key_id" in logs
+    assert all(value not in logs for value in (private, "면접", item["activity_id"], "dev1"))
+
+    url = f"{path}/{item['activity_id']}"
+    assert client.get(path, headers=other, params={"user_id": "dev1"}).json()["items"] == []
+    assert client.delete(url, headers=other).status_code == 404
+    assert client.get("/runs/activities", headers=web()).json()["items"] == []
+    origin = {"Origin": f"https://{HOST}"}
+    assert client.post("/login", headers=owner | origin).status_code == 204
+    assert client.get("/runs/activities").json()["items"] == []
+    assert client.delete(url[4:]).status_code == 403
+    assert client.delete(url[4:], headers=origin).status_code == 404
+    rotated = {"X-API-Key": issue(client)["api_key"]}
+    assert client.get(path, headers=rotated).json()["items"] == [item]
+    assert client.delete(url, headers=rotated).status_code == 204
+    assert client.get(path, headers=owner).json()["items"] == []
+    assert client.delete(url, headers=owner).status_code == 404
+    assert client.get(detail, headers=owner).json()["status"] == "completed"
+    assert client.get(path, headers=owner).json()["items"] == []
+
+
+def test_activity_errors_never_expose_storage_exceptions(client, monkeypatch):
+    from app.runtime.activity import ActivityHistory
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("synthetic-private")
+
+    monkeypatch.setattr(ActivityHistory, "page", fail)
+    monkeypatch.setattr(ActivityHistory, "delete", fail)
+    owner = {"X-API-Key": issue(client)["api_key"]}
+    path = "/api/runs/activities"
+    assert client.get(path + "?limit=51", headers=owner).status_code == 422
+    assert client.get(path + "?offset=-1", headers=owner).status_code == 422
+    for response in (
+        client.get(path, headers=owner),
+        client.delete(path + "/00000000-0000-4000-8000-000000000001", headers=owner),
+    ):
+        assert response.status_code == 503
+        assert "synthetic-private" not in response.text
+
+
+def test_log_key_comes_only_from_verified_credentials(client, monkeypatch, caplog):
+    caplog.set_level("INFO", logger="uvicorn.error.hearts.events")
+    first, second = issue(client), issue(client)
+    api = {"X-API-Key": first["api_key"], "X-Key-Id": second["id"]}
+    body = {"message": "synthetic-private-input", "mode": "mock"}
+
+    def run(path, headers):
+        response = client.post(path, headers=headers, json=body)
+        assert response.status_code == 202
+        run_id = response.json()["run_id"]
+        stream = client.get(f"{path}/{run_id}/events", headers=headers).text
+        assert "task_completed" in stream and "key_id" not in stream
+        records = [
+            json.loads(r.getMessage())
+            for r in caplog.records
+            if r.name == "uvicorn.error.hearts.events" and run_id in r.getMessage()
+        ]
+        assert records and len({r.get("key_id") for r in records}) == 1
+        return records[0].get("key_id")
+
+    monkeypatch.delenv("HEARTS_LOG_KEY_ID", raising=False)
+    assert run("/api/runs", api) is None
+    monkeypatch.setenv("HEARTS_LOG_KEY_ID", "1")
+    pseudonym = run("/api/runs", api)
+    assert pseudonym and pseudonym != run("/api/runs", {"X-API-Key": second["api_key"]})
+    assert run("/runs", web()) is None
+    origin = {"Origin": f"https://{HOST}"}
+    assert client.post("/login", headers=api | origin).status_code == 204
+    assert run("/runs", origin) == pseudonym
+    logs = "".join(
+        r.getMessage() for r in caplog.records if r.name == "uvicorn.error.hearts.events"
+    )
+    for key in (first, second):
+        for private in (key["id"], key["api_key"], digest(key["api_key"]), "dev1", body["message"]):
+            assert private not in logs

@@ -44,7 +44,8 @@ from app.contracts import (
     ToolOutcome,
     ToolResult,
 )
-from app.contracts.interfaces import PreparedChange, ToolSpec
+from app.contracts.interfaces import ActionConflict, PreparedChange, ToolSpec
+from app.core import gateway
 from app.core.bedrock_limiter import WaitBudget
 from app.core.config import (
     APPROVAL_TTL,
@@ -54,13 +55,16 @@ from app.core.config import (
     MAX_THROTTLE_WAIT,
     MAX_TOOL_CALLS,
     VOICE_ANSWER_MAX_TOKENS,
+    ModelRole,
+    ModelRoutes,
 )
-from app.core.throttling import failure_code, retry_throttled
+from app.core.throttling import failure_code
 from app.core.usage import active_usage
 
 from .clarification import QUESTION_RULES, QuestionInput, ask_user, clarify
+from .routing import history_for_turn, next_turn
 from .state import AgentState
-from .steps import ToolDispatcher, argument_error
+from .steps import ToolDispatcher, argument_error, pending_calls, validate_arguments
 from .trace import EventHandler, RunTrace
 
 logger = logging.getLogger(__name__)
@@ -84,6 +88,8 @@ def _stop_reason(message: AIMessage) -> str | None:
 
 def model_failure(exc: Exception, default: str) -> str:
     match failure_code(exc):
+        case "BUDGET_EXCEEDED":
+            return "모델 비용 예산을 확보하지 못해 추가 호출을 중단했습니다."
         case "QUEUE_TIMEOUT":
             return "모델에 요청을 보낼 차례를 기다리다 대기 한도에 도달했어요. 잠시 후 다시 시도해 주세요."
         case "RETRY_EXHAUSTED":
@@ -169,6 +175,7 @@ class AgentRuntime:
         model: BaseChatModel,
         *,
         tools: Sequence[ToolSpec] = (),
+        routes: ModelRoutes | None = None,
         answer_rules: Callable[[], str | None] | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
         allow_clarification: bool = False,
@@ -194,11 +201,12 @@ class AgentRuntime:
             raise ValueError("승인이 필요한 도구에는 상태를 저장할 checkpointer가 필요합니다.")
 
         # 모델에는 도구 명세를 전달하고, 실제 실행은 그래프의 노드가 맡는다.
-        self.answer_model = model
+        self.model = model
+        self.routes = routes
         bindings = [spec.tool for spec in tools]
         if allow_clarification:
             bindings.append(ask_user)
-        self.model = model.bind_tools(bindings) if bindings else model
+        self.bindings = gateway.ToolBindings(bindings)
         self.checkpointer = checkpointer
         self.dispatcher = ToolDispatcher(self.specs)
         self.graph = self._build_graph()
@@ -230,7 +238,12 @@ class AgentRuntime:
             {"ask": "approve", "skip": "reason"},
         )
         builder.add_edge("approve", "execute")
-        builder.add_edge("execute", "reason")
+        # 결과 확인이 끝날 때까지 같은 호출을 유지하고 모델에는 돌려주지 않는다.
+        builder.add_conditional_edges(
+            "execute",
+            lambda state: "approve" if state.get("approval") else "reason",
+            {"approve": "approve", "reason": "reason"},
+        )
         return builder.compile(checkpointer=self.checkpointer)
 
     async def _invoke(
@@ -252,6 +265,7 @@ class AgentRuntime:
         config |= self._thread(trace.run_id)
         graph_input: AgentState | Command | None = initial_state
         saved = await self.graph.aget_state(config)
+        trace.raise_if_stopped()
         if saved.values:
             graph_input = None
             trace.recovering = "execute" in saved.next
@@ -259,23 +273,41 @@ class AgentRuntime:
                 pending = Clarification.model_validate(saved.values["clarification"])
                 if answer.question_id == pending.question_id:
                     graph_input = Command(resume=pending.resolve(answer))
+                    trace.log.event("clarification", "answered", call_id=pending.question_id)
             # 이전 승인안에 대한 결정을 지금 기다리는 승인안에 적용하지 않는다.
             if (
                 decision is not None
+                and decision.status
+                in {ApprovalStatus.APPROVED, ApprovalStatus.REJECTED, ApprovalStatus.EXPIRED}
                 and "approve" in saved.next
                 and saved.values["approval"]["approval_id"] == str(decision.approval_id)
             ):
                 # 수정 기능이 없는 도구는 체크포인트에 저장한 승인 원본을 그대로 쓴다.
                 original = saved.values["approval"]["action"]
                 spec = self.specs[original["tool_name"]]
+                if (
+                    trace.restoring_decision
+                    and decision.status == ApprovalStatus.APPROVED
+                    and not spec.revise
+                    and decision.action.arguments != original["arguments"]
+                ):
+                    raise ActionConflict("저장된 수정안을 현재 도구로 확인할 수 없습니다.")
+                trace.log.event(
+                    "approval",
+                    decision.status.value,
+                    call_id=decision.approval_id,
+                    tool_name=original["tool_name"],
+                )
                 graph_input = Command(
                     resume={
                         "status": decision.status.value,
                         "arguments": decision.action.arguments
-                        if spec.revise
+                        if spec.revise and not saved.values["approval"].get("recovery_reason")
                         else original["arguments"],
                     }
                 )
+            if isinstance(graph_input, Command) or trace.recovering:
+                trace.log.event("task", "resumed")
         # 다음 단계로 넘어가기 전에 저장을 마쳐야 재시작 후 어디까지 했는지 알 수 있다.
         return await self.graph.ainvoke(
             graph_input, config=config, context=trace, durability="sync"
@@ -303,6 +335,7 @@ class AgentRuntime:
         answer_stream: AnswerStream | None = None,
         context: Context | None = None,
         trace: RunTrace | None = None,
+        finish_trace: bool = True,
         decision: Approval | None = None,
         clarification_answer: ClarificationAnswer | None = None,
     ) -> TaskResult:
@@ -329,27 +362,49 @@ class AgentRuntime:
         }
 
         trace = trace or RunTrace(task, on_event, run_id=run_id)
-        token = active_usage.set(trace.usage)
+        if trace.usage and self.routes:
+            trace.usage.routes = self.routes
+        token = active_usage.set(trace.usage or active_usage.get())
         try:
+            trace.raise_if_stopped()
             final_state = initial_state
             if self.specs or self.allow_clarification or answer_stream is None:
-                final_state = await self._invoke(
-                    initial_state, trace, decision, clarification_answer
-                )
+                try:
+                    final_state = await self._invoke(
+                        initial_state, trace, decision, clarification_answer
+                    )
+                except Exception as exc:
+                    # LangGraph가 노드의 CancelledError를 일반 예외로 감싸도 중단 신호를 따른다.
+                    if isinstance(exc.__cause__, CancelledError):
+                        trace.raise_if_stopped()
+                    raise
+                trace.raise_if_stopped()
                 if "__interrupt__" in final_state:
                     if final_state.get("clarification"):
+                        trace.log.event(
+                            "clarification",
+                            "waiting",
+                            call_id=UUID(str(final_state["clarification"]["question_id"])),
+                        )
                         return TaskResult(
                             task_id=task.task_id,
                             status=TaskStatus.WAITING_CLARIFICATION,
                             message="사용자의 답변을 기다리고 있습니다.",
                         )
+                    draft = final_state["approval"]
+                    trace.log.event(
+                        "approval",
+                        "waiting",
+                        call_id=UUID(str(draft["approval_id"])),
+                        tool_name=draft["action"]["tool_name"],
+                    )
                     return TaskResult(
                         task_id=task.task_id,
                         status=TaskStatus.WAITING_APPROVAL,
                         message="사용자의 승인을 기다리고 있습니다.",
                     )
             failure = final_state.get("failure")
-            answer = final_state["messages"][-1].text
+            answer = final_state.get("direct_answer") or final_state["messages"][-1].text
             if answer_stream is not None and not failure:
                 # 도구 호출이 뒤늦게 붙을 수 있는 판단 턴의 텍스트는 발화하지 않는다.
                 if final_state["model_calls"] >= self.max_model_calls:
@@ -358,9 +413,15 @@ class AgentRuntime:
                     try:
                         reply = await trace.invoke_model(
                             self._reply(
-                                trace, self._answer_messages(final_state), answer_stream.feed
+                                trace,
+                                self._answer_messages(final_state),
+                                role=ModelRole.SYNTHESIZE
+                                if "terra_from" in final_state
+                                else ModelRole.ANSWER,
+                                emit=answer_stream.feed,
                             )
                         )
+                        trace.raise_if_stopped()
                         answer = reply.text
                         if _stop_reason(reply) == "max_tokens":
                             logger.warning("음성 답변 길이 한도 도달 (max_tokens)")
@@ -383,16 +444,19 @@ class AgentRuntime:
             )
         except CancelledError:
             await trace.close_step(AgentEventType.TOOL_CANCELLED)
-            trace.finish(cancelled=True)
+            if finish_trace:
+                trace.finish(cancelled=True)
             raise
         except Exception:
             await trace.close_step(AgentEventType.TOOL_FAILED)
-            trace.finish(failure="업무 실행 중 내부 오류가 발생했습니다.")
+            if finish_trace:
+                trace.finish(failure="업무 실행 중 내부 오류가 발생했습니다.")
             raise
         finally:
             active_usage.reset(token)
 
-        trace.finish(failure=failure)
+        if finish_trace:
+            trace.finish(failure=failure)
         return result
 
     @staticmethod
@@ -419,6 +483,8 @@ class AgentRuntime:
         self,
         trace: RunTrace,
         messages: Sequence[BaseMessage],
+        *,
+        role: ModelRole,
         emit: Callable[[str], None] | None = None,
     ) -> AIMessage:
         # 이번 추론에만 적용한다. 체크포인트나 재시도에 지침을 누적하지 않는다.
@@ -427,48 +493,64 @@ class AgentRuntime:
             content = f"{request.text}\n\n답변 지침\n{rules}"
             messages = [messages[0], request.model_copy(update={"content": content}), *messages[2:]]
 
+        budget = WaitBudget(
+            limit=min(BEDROCK_QUEUE_TIMEOUT, MAX_THROTTLE_WAIT - trace.throttle_wait)
+        )
         chunks = []
 
-        async def invoke() -> AIMessage:
+        def receive(chunk):
+            trace.raise_if_stopped()
+            if not isinstance(chunk, AIMessageChunk) or chunk.tool_call_chunks:
+                raise ValueError("잘못된 답변 스트림")
+            if _stop_reason(chunk) not in (None, "end_turn", "stop_sequence", "max_tokens"):
+                raise ValueError("답변 중단")
+            chunks.append(chunk)
+            if chunk.text:
+                emit(chunk.text)
+
+        try:
             if emit is None:
-                return await self.model.ainvoke(messages)
-            async for chunk in self.answer_model.astream(
-                messages, max_tokens=VOICE_ANSWER_MAX_TOKENS
-            ):
-                if not isinstance(chunk, AIMessageChunk) or chunk.tool_call_chunks:
-                    raise ValueError("잘못된 답변 스트림")
-                reason = _stop_reason(chunk)
-                if reason not in (None, "end_turn", "stop_sequence", "max_tokens"):
-                    raise ValueError("답변 중단")
-                chunks.append(chunk)
-                if chunk.text:
-                    emit(chunk.text)
+                return await gateway.invoke(
+                    role=role,
+                    model=self.model,
+                    tools=self.bindings,
+                    messages=messages,
+                    delays=self.throttle_delays,
+                    budget=budget,
+                )
+            await gateway.stream(
+                role=role,
+                model=self.model,
+                messages=messages,
+                on_chunk=receive,
+                max_tokens=VOICE_ANSWER_MAX_TOKENS,
+                delays=self.throttle_delays,
+                budget=budget,
+            )
             if not chunks:
                 raise ValueError("빈 답변 스트림")
             reply = chunks[0] + chunks[1:]
             if not reply.text.strip() and _stop_reason(reply) != "max_tokens":
                 raise ValueError("빈 답변")
             return reply
-
-        budget = WaitBudget(
-            limit=min(BEDROCK_QUEUE_TIMEOUT, MAX_THROTTLE_WAIT - trace.throttle_wait)
-        )
-        try:
-            return await retry_throttled(
-                invoke, self.throttle_delays, budget=budget, can_retry=lambda: not chunks
-            )
         finally:
             trace.throttle_wait += budget.waited
 
     async def _reason(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
         """첫 호출에는 질문을, 이후에는 도구 결과까지 포함한 대화를 모델에 보낸다."""
+        runtime.context.raise_if_stopped()
         messages = state["messages"]
         for message in messages:
             if isinstance(message, ToolMessage) and message.status == "error":
                 return {"failure": "도구 실행에 실패해 작업을 중단했습니다."}
 
+        role, terra_from = next_turn(
+            self.routes, runtime.context.task.goal, state, executed_tools=runtime.context.tool_calls
+        )
         try:
-            reply = await runtime.context.invoke_model(self._reply(runtime.context, messages))
+            reply = await runtime.context.invoke_model(
+                self._reply(runtime.context, history_for_turn(messages, terra_from), role=role)
+            )
         except Exception as exc:
             # 외부 모델 오류의 본문에 입력이나 인증 정보가 포함될 수 있다.
             logger.warning("모델 호출 실패 (%s)", type(exc).__name__)
@@ -500,6 +582,8 @@ class AgentRuntime:
             "model_calls": model_calls,
             "tool_calls": tool_calls,
         }
+        if terra_from is not None:
+            update["terra_from"] = terra_from
         if self.allow_clarification:
             for call in reply.tool_calls:
                 if call["name"] != ask_user.name:
@@ -528,14 +612,10 @@ class AgentRuntime:
             return "ask"
         return "call" if calls else "stop"
 
-    def _approval_call(self, state: AgentState) -> ToolCall:
-        """한 번에 하나만 승인받는다. 같은 응답에서 먼저 요청한 도구를 고른다."""
-        reply = next(m for m in reversed(state["messages"]) if isinstance(m, AIMessage))
-        return next(c for c in reply.tool_calls if self.specs[c["name"]].needs_approval)
-
     async def _propose(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
         """승인안을 만들어 저장한다. 외부 작업은 하지 않는다."""
-        call = self._approval_call(state)
+        calls = state["messages"][-1].tool_calls
+        call = next(c for c in calls if self.specs[c["name"]].needs_approval)
         name = call["name"]
         spec = self.specs[name]
         # 승인 결과에 의존할 수 있는 나머지 요청은 결과를 받은 모델이 인자를 다시 결정한다.
@@ -546,7 +626,7 @@ class AgentRuntime:
                 tool_call_id=other["id"],
                 name=other["name"],
             )
-            for other in state["messages"][-1].tool_calls
+            for other in calls
             if other["id"] != call["id"]
         ]
 
@@ -562,7 +642,7 @@ class AgentRuntime:
         revision = None
         try:
             # 승인한 뒤에 인자 오류가 드러나지 않도록 먼저 검사한다.
-            checked = spec.tool.tool_call_schema.model_validate(call["args"])
+            checked = validate_arguments(spec.tool, call["args"])
             arguments = checked.model_dump(mode="json")
             if spec.prepare:
                 prepared = spec.prepare(arguments)
@@ -590,9 +670,9 @@ class AgentRuntime:
         )
         try:
             preview = spec.build_preview(action)
-        except Exception as exc:
+        except Exception:
             # 검증 오류에 원본 값이 들어갈 수 있다. 표시 실패 시 인자 전체로 대체하지 않는다.
-            logger.warning("승인 화면 구성 실패 %s (%s)", name, type(exc).__name__)
+            runtime.context.log.event("approval", "failed", tool_name=name)
             return refuse("승인할 내용을 확인할 수 없어 실행하지 않았습니다.")
         approval = Approval(
             approval_id=uuid4(),
@@ -618,23 +698,44 @@ class AgentRuntime:
         return {"approval": {**draft, "status": status.value, "action": action}}
 
     async def _execute(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
-        """승인한 값으로 한 번만 실행하고, 거절과 만료도 같은 형식으로 모델에 돌려준다."""
+        """실행 여부가 불분명하면 먼저 조회하고, 다음 시도에는 새 승인을 요구한다."""
         approval = Approval.model_validate(state["approval"])
         action = approval.action
+        # 보류한 호출에는 이미 응답했다. 재개 시 도구 목록이 달라져도 원래 호출 ID를 쓴다.
+        pending = pending_calls(state)
+        if len(pending) != 1 or pending[0]["name"] != action.tool_name:
+            raise ValueError("승인안과 응답을 기다리는 도구 호출이 일치하지 않습니다.")
+        call_id = pending[0]["id"]
         trace = runtime.context
+        if action.scope != trace.task.scope or action.task_id != trace.task.task_id:
+            raise ActionConflict("승인한 작업의 범위가 다릅니다.")
+        recovering, trace.recovering = trace.recovering, False
+        restored, trace.restoring_decision = trace.restoring_decision, False
         if approval.status == ApprovalStatus.APPROVED:
-            recovering, trace.recovering = trace.recovering, False
+            if restored and not recovering:
+                # 승인 저장 뒤 취소 저장에 실패했을 수 있다. 아직 execute에 진입하지 않았다.
+                return self._reconfirm(approval, approval.recovery_reason or "unconfirmed_decision")
             spec = self.specs[action.tool_name]
-            try:
-                result = await trace.invoke_tool(
-                    action.tool_name, self._run_approved(spec, action, recovering)
-                )
-            except Exception as exc:
-                # 실행 오류는 추적에 남기되 외부 반영 여부는 모른다. 자동 재실행하지 않는다.
-                logger.warning(
-                    "승인된 도구 결과 미확인 %s (%s)", action.tool_name, type(exc).__name__
-                )
-                result = self._unknown_result(action)
+            if not spec.needs_approval:
+                raise ActionConflict("승인한 도구의 실행 조건이 변경되었습니다.")
+            retry = approval.recovery_reason == "unknown_outcome"
+            with trace.log.parent(approval.approval_id):
+                if recovering or (retry and spec.recover):
+                    # 복구 중이거나 사용자가 다시 승인하는 동안 결과가 도착했을 수 있다.
+                    trace.log.event("approval", "recovering", call_id=approval.approval_id)
+                    result = await self._attempt(trace, spec, action, check=True)
+                else:
+                    result = None
+                # 실행 노드를 복원할 때는 결과만 조회한다. 중단된 재시도도 한 번으로 센다.
+                if not recovering and (result is None or self._uncertain(result)):
+                    result = await self._attempt(trace, spec, action, check=False)
+                    if self._uncertain(result) and spec.recover:
+                        result = await self._attempt(trace, spec, action, check=True)
+                if self._uncertain(result) and not retry:
+                    return self._reconfirm(approval, "unknown_outcome")
+        elif approval.recovery_reason == "unknown_outcome":
+            # 거절이나 만료는 추가 시도만 막는다. 최초 요청의 결과는 여전히 모른다.
+            result = self._unknown_result(action)
         else:
             reason = (
                 "승인 시간이 지났습니다."
@@ -648,11 +749,43 @@ class AgentRuntime:
                 error=reason + " 실행하지 않았습니다.",
             )
         message = ToolMessage(
-            result.model_dump_json(exclude={"operation_id"}),
-            tool_call_id=self._approval_call(state)["id"],
+            result.model_dump_json(exclude={"operation_id", "execution_confirmed"}),
+            tool_call_id=call_id,
             name=action.tool_name,
         )
         return {"messages": [message], "approval": None}
+
+    @staticmethod
+    def _reconfirm(
+        approval: Approval, reason: Literal["unconfirmed_decision", "unknown_outcome"]
+    ) -> dict:
+        draft = Approval(
+            approval_id=uuid4(),
+            action=approval.action,
+            preview=approval.preview,
+            expires_at=datetime.now(UTC) + APPROVAL_TTL,
+            recovery_reason=reason,
+        )
+        return {"approval": draft.model_dump(mode="json")}
+
+    @staticmethod
+    def _uncertain(result: ToolResult) -> bool:
+        return result.outcome == ToolOutcome.UNKNOWN and not result.execution_confirmed
+
+    async def _attempt(
+        self, trace: RunTrace, spec: ToolSpec, action: Action, *, check: bool
+    ) -> ToolResult:
+        trace.raise_if_stopped()
+        try:
+            return await trace.invoke_tool(
+                action.tool_name, self._run_approved(spec, action.model_copy(deep=True), check)
+            )
+        except ActionConflict:
+            # 확인한 대상이 다른 작업이면 새 승인으로도 우회할 수 없다.
+            raise
+        except Exception:
+            # 실행 오류는 추적에 남기되 원본 예외나 잘못된 작업의 결과는 전달하지 않는다.
+            return self._unknown_result(action)
 
     @staticmethod
     async def _run_approved(spec: ToolSpec, action: Action, recovering: bool) -> ToolResult:
@@ -663,6 +796,8 @@ class AgentRuntime:
         else:
             result = await spec.tool.ainvoke({**action.arguments, "action": action})
         if not isinstance(result, ToolResult) or result.operation_id != action.operation_id:
+            if recovering:
+                raise ActionConflict("조회한 작업이 승인한 작업과 다릅니다.")
             raise ValueError("승인한 작업의 결과를 확인할 수 없습니다.")
         return result
 

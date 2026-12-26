@@ -368,7 +368,7 @@ class Inbox:
 
     async def judge(
         self,
-        model: BaseChatModel,
+        model: BaseChatModel | None,
         mutes_of: Callable[[Scope], Collection[Mute]] = _no_mutes,
         sleep: Sleep = asyncio.sleep,
     ) -> UsageTracker:
@@ -441,7 +441,9 @@ class Inbox:
             ),
         }
 
-    async def group(self, model: BaseChatModel, sleep: Sleep = asyncio.sleep) -> UsageTracker:
+    async def group(
+        self, model: BaseChatModel | None, sleep: Sleep = asyncio.sleep
+    ) -> UsageTracker:
         """판단이 끝난 소식을 발생한 순서대로 사건에 넣고 모델 사용량을 돌려준다.
 
         하나가 끝날 때마다 저장하므로 도중에 멈춰도 이어서 한다. 소식의 판단 결과는 바꾸지 않는다.

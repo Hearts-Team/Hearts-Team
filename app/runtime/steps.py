@@ -3,20 +3,24 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from copy import deepcopy
+from functools import partial
 from time import time
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage, ToolCall, ToolMessage
 from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import BaseTool
 from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError, create_model
 
 from app.contracts import AgentEventType, Task, ToolOutcome
-from app.contracts.interfaces import StepDriver, StepSpec, StepStop, ToolSpec
+from app.contracts.interfaces import Arguments, StepDriver, StepSpec, StepStop, ToolSpec
+from app.core.usage import active_usage, using
 
 from .state import AgentState, StepState
 from .trace import RunTrace
@@ -24,20 +28,44 @@ from .trace import RunTrace
 logger = logging.getLogger(__name__)
 
 
+def validate_arguments(tool: BaseTool, args: Arguments) -> BaseModel:
+    """실행 스키마의 입력 규칙을 적용하되 서버가 나중에 주입하는 값은 요구하지 않는다."""
+    schema = tool.get_input_schema()
+    injected = schema.model_fields.keys() - tool.tool_call_schema.model_fields.keys()
+    if injected:
+        # 공개 스키마로는 원본 설정과 검증 함수가 사라진다. 주입 필드만 검사·출력에서 뺀다.
+        schema = create_model(
+            f"{schema.__name__}Arguments",
+            __base__=schema,
+            **{
+                name: (type(None), Field(default=None, exclude=True, validate_default=False))
+                for name in injected
+            },
+        )
+        args = {key: value for key, value in args.items() if key not in injected}
+    # 사전 검증 함수가 입력을 수정해도 ToolNode는 원래 요청을 한 번만 변환해야 한다.
+    return schema.model_validate(deepcopy(args))
+
+
 def argument_error(exc: ValidationError) -> str:
-    fields = ", ".join(".".join(map(str, e["loc"])) for e in exc.errors())
-    return f"도구 인자를 확인하세요. {fields}"
+    fields = ", ".join(
+        "지원하지 않는 항목" if e["type"] == "extra_forbidden" else ".".join(map(str, e["loc"]))
+        for e in exc.errors()
+    )
+    return f"도구 인자를 확인하세요. {fields}".rstrip()
 
 
 async def _call_tool(
     request: ToolCallRequest,
     execute: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
+    *,
+    specs: dict[str, ToolSpec],
 ) -> ToolMessage | Command:
     """인자가 틀린 조회는 실행하지 않고 모델이 고쳐 다시 요청하게 한다. 도구 안의 실패와 구분한다."""
     if request.tool is None:
         return await execute(request)
     try:
-        request.tool.tool_call_schema.model_validate(request.tool_call["args"])
+        validate_arguments(request.tool, request.tool_call["args"])
     except ValidationError as exc:
         return ToolMessage(
             argument_error(exc),
@@ -45,14 +73,47 @@ async def _call_tool(
             name=request.tool_call["name"],
         )
     trace: RunTrace = request.runtime.context
-    result = await trace.invoke_tool(request.tool.name, execute(request))
+    trace.raise_if_stopped()
+    # ToolNode의 주입·검증 과정에서 모델 메시지와 체크포인트의 인자가 바뀌지 않게 한다.
+    execution = request.override(tool_call=deepcopy(request.tool_call))
+    result = await trace.invoke_tool(request.tool.name, execute(execution))
     if isinstance(result, ToolMessage) and isinstance(result.artifact, ToolOutcome):
         # 분류는 이벤트에 기록했다. 체크포인트에 사용자 정의 열거형을 저장하지 않는다.
-        return result.model_copy(update={"artifact": None})
+        clean = result.model_copy(update={"artifact": None})
+        formatter = specs[request.tool.name].direct_answer
+        state = request.state
+        if (
+            formatter
+            and trace.usage is not None
+            and trace.usage.routes is not None
+            and trace.usage.routes.automatic
+            and result.tool_call_id == request.tool_call["id"]
+            and result.name == request.tool.name
+            and result.status == "success"
+            and result.artifact == ToolOutcome.SUCCEEDED
+            and isinstance(state, dict)
+            and state.get("model_calls") == state.get("tool_calls") == 1
+            and not state.get("requested")
+            and not state.get("question_count")
+            and not trace.task.constraints
+        ):
+            try:
+                text = formatter(
+                    trace.task.model_copy(deep=True),
+                    deepcopy(request.tool_call["args"]),
+                    result.text,
+                )
+            except Exception as exc:
+                # 결과 표현에 실패해도 조회를 재실행하지 않는다.
+                logger.warning("정형 답변 생성 실패 (%s)", type(exc).__name__)
+            else:
+                if isinstance(text, str) and text.strip():
+                    return Command(update={"messages": [clean], "direct_answer": text})
+        return clean
     return result
 
 
-def _pending(state: AgentState) -> list[ToolCall]:
+def pending_calls(state: AgentState) -> list[ToolCall]:
     """마지막 모델 응답에 아직 대응하지 않은 호출만 원래 순서로 반환한다."""
     answered = set()
     for message in reversed(state["messages"]):
@@ -69,7 +130,7 @@ class ToolDispatcher:
         self.plain = ToolNode(
             [s.tool for s in specs.values() if not s.needs_approval and s.stepper is None],
             handle_tool_errors="도구 실행 실패",
-            awrap_tool_call=_call_tool,
+            awrap_tool_call=partial(_call_tool, specs=specs),
         )
         longest = max((s.stepper.max_steps for s in specs.values() if s.stepper), default=0)
         # 등록, 행동당 계획·실행, 종료 판단, 복원 시 재관찰 분기.
@@ -89,17 +150,20 @@ class ToolDispatcher:
                     "execute": "step_execute",
                     "more": "tools",
                     "done": destination,
+                    "answer": END,
                 },
             )
 
     @staticmethod
     def route(state: AgentState) -> str:
+        if state.get("direct_answer"):
+            return "answer"
         if step := state.get("step"):
             return "plan" if step["action"] is None else "execute"
-        return "more" if _pending(state) else "done"
+        return "more" if pending_calls(state) else "done"
 
     async def dispatch(self, state: AgentState, config: RunnableConfig, runtime: Runtime[RunTrace]):
-        pending = _pending(state)
+        pending = pending_calls(state)
         call = pending[0]
         spec = self.specs.get(call["name"])
         if spec is None or spec.needs_approval:
@@ -131,9 +195,10 @@ class ToolDispatcher:
     async def start(
         self, call: ToolCall, step: StepState, trace: RunTrace, policy: StepSpec, *, reopen=False
     ):
-        schema = self.specs[call["name"]].tool.tool_call_schema
+        trace.raise_if_stopped()
         try:
-            args = schema.model_validate(call["args"]).model_dump(mode="json")
+            checked = validate_arguments(self.specs[call["name"]].tool, call["args"])
+            args = checked.model_dump(mode="json")
         except ValidationError as exc:
             # 실행 전 인자 오류는 실제 도구 호출로 집계하지 않는다.
             if not reopen:
@@ -162,6 +227,14 @@ class ToolDispatcher:
         except Exception as exc:
             await trace.close_step(AgentEventType.TOOL_FAILED)
             return self.error(call, exc)
+        if reopen:
+            trace.log.event(
+                "tool",
+                "reopened",
+                tool_name=session.name,
+                call_index=session.index,
+                call_id=trace.log.call_id("tool", session.index),
+            )
         return {"step": step}
 
     async def plan(self, state: AgentState, runtime: Runtime[RunTrace]):
@@ -171,7 +244,8 @@ class ToolDispatcher:
         return await self.advance(state, runtime.context, execute=True)
 
     async def advance(self, state: AgentState, trace: RunTrace, *, execute: bool):
-        call = _pending(state)[0]
+        trace.raise_if_stopped()
+        call = pending_calls(state)[0]
         step = state["step"]
         spec = self.specs.get(call["name"])
         if spec is None or spec.stepper is None or step["call_id"] != call["id"]:
@@ -187,7 +261,8 @@ class ToolDispatcher:
             raise RuntimeError("도구 실행 세션이 일치하지 않습니다.")
 
         try:
-            result = await self.tick(session.driver, step, spec.stepper, execute=execute)
+            with trace.log.call("tool", session.index):
+                result = await self.tick(session.driver, step, spec.stepper, trace, execute=execute)
         except Exception as exc:
             await trace.close_step(AgentEventType.TOOL_FAILED)
             return self.error(call, exc)
@@ -202,7 +277,7 @@ class ToolDispatcher:
 
     @staticmethod
     async def tick(
-        driver: StepDriver, step: StepState, policy: StepSpec, *, execute: bool
+        driver: StepDriver, step: StepState, policy: StepSpec, trace: RunTrace, *, execute: bool
     ) -> StepState | tuple[str, ToolOutcome]:
         """계속할 때만 체크포인트를 갱신한다. 끝나면 상위 모델에 전달할 결과를 반환한다."""
         try:
@@ -211,13 +286,19 @@ class ToolDispatcher:
                 raise TimeoutError
             async with asyncio.timeout(remaining):
                 if execute:
-                    await driver.act_one()
-                    if not driver.verify_one():
+                    with trace.log.phase("action", step=step["steps"]):
+                        await driver.act_one()
+                    trace.raise_if_stopped()
+                    with trace.log.phase("verify", step=step["steps"]):
+                        finished = driver.verify_one()
+                    if not finished:
                         return {**step, "action": None, "verified": step["verified"] + 1}
                 else:
                     if step["steps"] >= policy.max_steps:
                         raise StepStop("step_limit")
-                    action = await driver.plan_one()
+                    with trace.log.phase("plan", step=step["steps"] + 1):
+                        action = await driver.plan_one()
+                    trace.raise_if_stopped()
                     if action is not None:
                         # 행동을 보내기 전에 한도를 차감하고 종류만 저장한다.
                         return {
@@ -228,6 +309,7 @@ class ToolDispatcher:
                         }
                 result = await driver.finish(None)
         except (StepStop, TimeoutError) as exc:
+            trace.raise_if_stopped()
             reason = "timeout" if isinstance(exc, TimeoutError) else str(exc)
             result = await driver.finish(reason)
 
@@ -261,15 +343,24 @@ async def run_step_tool(spec: ToolSpec, task: Task, arguments: dict) -> str:
     call = ToolCall(name=spec.tool.name, args=arguments, id=str(uuid4()))
     trace = RunTrace(task, None)
     try:
-        state = await builder.compile().ainvoke(
-            {
-                "messages": [AIMessage(content="", tool_calls=[call])],
-                "model_calls": 0,
-                "tool_calls": 1,
-            },
-            config={"recursion_limit": dispatcher.extra_steps + 2},
-            context=trace,
-        )
-        return state["messages"][-1].text
-    finally:
+        with using(active_usage.get() or trace.usage):
+            state = await builder.compile().ainvoke(
+                {
+                    "messages": [AIMessage(content="", tool_calls=[call])],
+                    "model_calls": 0,
+                    "tool_calls": 1,
+                },
+                config={"recursion_limit": dispatcher.extra_steps + 2},
+                context=trace,
+            )
+        result = state["messages"][-1]
+    except asyncio.CancelledError:
         await trace.close_step(AgentEventType.TOOL_CANCELLED)
+        trace.finish(cancelled=True)
+        raise
+    except Exception:
+        await trace.close_step(AgentEventType.TOOL_FAILED)
+        trace.finish(failure="단계 도구 실행 실패")
+        raise
+    trace.finish(failure="단계 도구 실행 실패" if result.status == "error" else None)
+    return result.text

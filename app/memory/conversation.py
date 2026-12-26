@@ -14,6 +14,8 @@ from langgraph.store.base import BaseStore
 from pydantic import BaseModel
 
 from app.contracts import Context, Memory, Task, TaskSource
+from app.core.budget import BudgetExceeded
+from app.core.usage import log_phase
 
 from .extraction import SEOUL, extract
 from .retrieval import build_context
@@ -116,7 +118,8 @@ async def use_memory(
     memories = MemoryStore(store, task.scope)
     # 고르기와 저장이 같은 시각, 같은 목록을 쓴다.
     now = clock()
-    records = await memories.load_active(at=now)
+    with log_phase("memory_load"):
+        records = await memories.load_active(at=now)
     selecting = build_context(
         task, list(records.values()), model, now=now, throttle_delays=throttle_delays
     )
@@ -174,6 +177,8 @@ async def _choose(
         # 지운 뒤 다시 고르면 같은 번호가 다른 기억을 가리킨다. 저장하지 못하면 바꾸지 않는다.
         if save and (plan.remember or plan.forget):
             await save(plan, None)
+    except BudgetExceeded:
+        raise
     except Exception as exc:
         # 저장하지 못해도 답변은 한다. 오류 본문에는 사용자의 말이 들어갈 수 있다.
         logger.warning("기억할 말 고르기 실패 (%s)", type(exc).__name__)
@@ -188,14 +193,19 @@ async def apply_plan(
 
     지워졌는지 확인하지 못하면 예외가 난다. 모르는 상태로 답하지 않도록 호출자는 답변을 멈춘다.
     """
-    keys = await memories.forget(plan.forget)
+    keys = []
+    if plan.forget:
+        with log_phase("memory_write"):
+            keys = await memories.forget(plan.forget)
     saved = 0
-    try:
-        for memory in plan.remember:
-            await memories.remember(run_id, [memory])
-            saved += 1
-    except Exception as exc:
-        logger.warning("기억 저장 실패 (%s)", type(exc).__name__)
+    if plan.remember:
+        try:
+            with log_phase("memory_write"):
+                for memory in plan.remember:
+                    await memories.remember(run_id, [memory])
+                    saved += 1
+        except Exception as exc:
+            logger.warning("기억 저장 실패 (%s)", type(exc).__name__)
     if not plan.asked:
         return "", keys
     if not plan.remember and not plan.forget:

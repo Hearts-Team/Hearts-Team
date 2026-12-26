@@ -35,12 +35,14 @@ docker compose up --build api
 
 - [담당 영역과 디렉터리](docs/architecture.md)
 - [새 도구 만들기 · 공통 Tool 실행 프레임워크](docs/tool-framework.md)
+- [내 활동 조회·삭제와 개발자 진단 로그](docs/run-logging.md) · [키별 모델 사용량](docs/run-logging.md#키별-모델-사용량)
 - [공공 API 134개 · 도구 검색과 Titan 임베딩](docs/public-api-catalog.md)
 - [공통 데이터와 인터페이스 설계 범위](docs/interfaces.md)
 - Memory & Consistency: [요구사항](docs/memory-requirements.md) · [실험 설계안](docs/memory-experiments.md) · [마일스톤과 이슈 초안](docs/memory-milestones.md) · [실험과 이슈 작성 사례](docs/goal-issue-research.md)
 - [Memory & Consistency 용어](docs/memory-glossary.md)
 - [저장하고 외부로 보내는 개인정보](docs/privacy.md)
 - [Python 개발 환경, 테스트, 브랜치 사용법](docs/development.md)
+- [Runtime 모델 비교 · Terra, Luna, Nova 2 Lite](docs/runtime-benchmark.md)
 
 ## Hearts Agent Playground
 
@@ -50,12 +52,14 @@ docker compose up --build api
 | HEARTS_MAIN_MODEL | 대화 모델 | 서버에 필요한 인증 |
 | --- | --- | --- |
 | `openai` | OpenAI GPT-6.1 Terra | `OPENAI_API_KEY` |
+| `luna` | OpenAI GPT-6 Luna | `OPENAI_API_KEY` |
+| `auto` | [작업에 따라 Luna·Terra 자동 선택](docs/development.md#자동-선택) | `OPENAI_API_KEY` |
 | `ergo` | Amazon Bedrock Ergo 1.0 | `BEDROCK_PROJECT_ID` 및 AWS 인증 |
 | `nova` | Amazon Bedrock Nova 2 Lite | `BEDROCK_PROJECT_ID` 및 AWS 인증 |
 
 예를 들어 `HEARTS_MAIN_MODEL=nova`로 저장한 후 API 서버를 다시 시작합니다. Docker에서는 API 컨테이너를 재생성하세요.
-메시지를 보내면 질문과 도구 결과가 선택한 제공자에게 전송되며 추론 요금이 발생합니다. [외부 전송 범위](docs/privacy.md#외부로-보내는-정보)를 확인하세요.
-브라우저 행동 판단에는 별도의 [Bedrock 설정](#bedrock으로-가상-일정-조회)을 사용합니다. Python 3.12 이상과 uv로 실행하세요.
+모델을 호출하면 질문과 도구 결과가 선택한 제공자에게 전송되며 추론 요금이 발생합니다. [외부 전송 범위](docs/privacy.md#외부로-보내는-정보)를 확인하세요.
+역할별 모델과 요청·일별 예산을 설정하려면 [LLM Gateway](docs/development.md#llm-gateway)를 참고하세요. 브라우저 행동 판단은 기본적으로 별도의 [Bedrock 설정](#bedrock으로-가상-일정-조회)을 사용합니다. Python 3.12 이상과 uv로 실행하세요.
 
 ```bash
 uv run --locked --env-file .env uvicorn app.playground:app --host 127.0.0.1 --port 8010 --no-proxy-headers

@@ -20,6 +20,7 @@ from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.contracts import Scope, Task, TaskStatus
+from app.core.server_logging import protect_server_logs
 
 from .agent import run
 from .transport import SOCKET_DIR, tunnel
@@ -107,6 +108,7 @@ def create_api(
     directory: Path = SOCKET_DIR,
     timeout: float = 120,
 ) -> FastAPI:
+    protect_server_logs()
     if not digests or not all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in digests):
         raise ValueError("Configure SHA-256 preview key digests")
     jobs: dict[tuple[UUID, UUID], Job] = {}

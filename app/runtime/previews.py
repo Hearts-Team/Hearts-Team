@@ -110,10 +110,14 @@ class RunPreviews(BaseModel):
             return ProgressPreview(stage="resuming", title="이전 작업을 이어가고 있어요")
         return ProgressPreview(stage="preparing", title="요청을 처리하고 있어요")
 
-    def result(self, status: TaskStatus, decision: ApprovalStatus | None) -> ResultPreview:
+    def result(
+        self, status: TaskStatus, decision: ApprovalStatus | None, *, unknown: bool = False
+    ) -> ResultPreview:
         fields = tuple(self.calls[i] for i in sorted(self.calls))
         notice = None
-        if decision == ApprovalStatus.REJECTED:
+        if unknown and decision != ApprovalStatus.APPROVED:
+            notice = "추가 실행을 중단했습니다. 이전 요청의 처리 여부는 확인되지 않았습니다."
+        elif decision == ApprovalStatus.REJECTED:
             notice = "마지막 승인 요청을 거절해 해당 작업을 실행하지 않았습니다."
         elif decision == ApprovalStatus.EXPIRED:
             notice = "마지막 승인 요청이 만료돼 해당 작업을 실행하지 않았습니다."

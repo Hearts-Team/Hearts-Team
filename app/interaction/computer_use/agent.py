@@ -12,11 +12,14 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableLambda
 from langchain_core.tools import tool
+from openai import RateLimitError
 
 from app.contracts import Task, TaskResult, TaskStatus
 from app.contracts.interfaces import StepSpec, ToolSpec
+from app.core import gateway
 from app.core.bedrock_limiter import BedrockQueueTimeout, defer_retry, is_throttled, wait_scope
-from app.core.config import BROWSER_TIMEOUT, MAX_BROWSER_MODEL_CALLS, MAX_BROWSER_STEPS
+from app.core.budget import BudgetExceeded
+from app.core.config import BROWSER_TIMEOUT, MAX_BROWSER_MODEL_CALLS, MAX_BROWSER_STEPS, ModelRole
 from app.runtime.graph import AgentRuntime
 from app.runtime.steps import run_step_tool
 
@@ -83,11 +86,16 @@ INSTRUCTIONS = (
 )
 
 
-def _retryable(exc: ClientError) -> bool:
-    return is_throttled(exc) or exc.response.get("Error", {}).get("Code") in {
-        "ServiceUnavailableException",
-        "ModelNotReadyException",
-    }
+def _retryable(exc: ClientError | RateLimitError) -> bool:
+    return (
+        is_throttled(exc)
+        or isinstance(exc, ClientError)
+        and exc.response.get("Error", {}).get("Code")
+        in {
+            "ServiceUnavailableException",
+            "ModelNotReadyException",
+        }
+    )
 
 
 class PreviewModel:
@@ -105,7 +113,7 @@ class PreviewModel:
                 for attempt in range(6):
                     try:
                         return await bound.ainvoke(messages)
-                    except ClientError as exc:
+                    except (ClientError, RateLimitError) as exc:
                         if not _retryable(exc) or attempt == 5:
                             raise
                         delay = min(24, 2 ** (attempt + 1))
@@ -117,9 +125,7 @@ class PreviewModel:
 
 
 def build_browser_model():
-    from app.core.llm import create_bedrock_model
-
-    return create_bedrock_model(browser=True)
+    return gateway.build(ModelRole.BROWSER_PLAN)
 
 
 class Planner:
@@ -195,13 +201,13 @@ class Planner:
                 ),
             ]
             # Only a rejected planning call can be retried here. Never resend an action.
-            with wait_scope():
+            with gateway.step(ModelRole.BROWSER_PLAN), wait_scope():
                 for attempt in range(2):
                     self.calls += 1
                     try:
                         reply = await bound.ainvoke(messages)
                         break
-                    except ClientError as exc:
+                    except (ClientError, RateLimitError) as exc:
                         if not _retryable(exc):
                             raise
                         if attempt or self.calls >= MAX_BROWSER_MODEL_CALLS:
@@ -209,6 +215,8 @@ class Planner:
                         await defer_retry(0.5, jitter=random.random() * 0.5, fallback=asyncio.sleep)
         except StopBrowsing:
             raise
+        except BudgetExceeded:
+            raise StopBrowsing("model_budget") from None
         except BedrockQueueTimeout:
             raise StopBrowsing("model_queue_timeout") from None
         except (ReadTimeoutError, TimeoutError):
@@ -225,6 +233,7 @@ class Planner:
             reply.invalid_tool_calls
             or len(reply.tool_calls) != 1
             or reply.tool_calls[0]["name"] != spec["name"]
+            or reply.response_metadata.get("status") in {"incomplete", "failed", "cancelled"}
             or reply.response_metadata.get("stopReason") not in (None, "tool_use")
         ):
             raise StopBrowsing("invalid_action")

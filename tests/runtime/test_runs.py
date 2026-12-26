@@ -12,7 +12,7 @@ from app.contracts import ToolOutcome
 from app.contracts.interfaces import ToolSpec
 from app.main import app as service
 from app.playground import app
-from app.runtime import checkpoint
+from app.runtime import checkpoint, runs
 from app.runtime.demo import DemoModel
 
 from .test_approval import call, script, start, until, use
@@ -69,10 +69,14 @@ def test_mock_trace_replay_and_result(client):
 
 def test_cancel_during_model_call(client, monkeypatch):
     started = Event()
+    closed = Event()
 
     async def block(*args, **kwargs):
         started.set()
-        await asyncio.Future()
+        try:
+            await asyncio.Future()
+        finally:
+            closed.set()
 
     monkeypatch.setattr(DemoModel, "ainvoke", block)
     run_id = client.post("/runs", json={"message": "월요일 일정", "mode": "mock"}).json()["run_id"]
@@ -80,11 +84,47 @@ def test_cancel_during_model_call(client, monkeypatch):
     path = f"/runs/{run_id}"
     current = client.get(path).json()
     assert current["status"] == "running" and current["progress_preview"]["stage"] == "model"
+    assert client.get("/runs/activities").json()["items"] == []
     assert current["result_preview"] is None
     stopped = client.post(path + "/cancel").json()
+    assert closed.is_set()
     assert stopped["status"] == stopped["result_preview"]["status"] == "cancelled"
     assert stopped["progress_preview"] is None
     assert "task_cancelled" in client.get(path + "/events").text
+    (item,) = client.get("/runs/activities").json()["items"]
+    assert item["status"] == "cancelled"
+    assert item["actions"] == []
+
+
+def test_cancel_during_cleanup_keeps_published_result(monkeypatch):
+    use(monkeypatch, script("완료"))
+
+    async def scenario():
+        storage = checkpoint.memory_storage()
+        delete = storage.saver.adelete_thread
+        cleaning, resume = asyncio.Event(), asyncio.Event()
+
+        async def slow_delete(thread_id):
+            cleaning.set()
+            await resume.wait()
+            await delete(thread_id)
+
+        monkeypatch.setattr(storage.saver, "adelete_thread", slow_delete)
+        run = start(storage)
+        await cleaning.wait()
+        offset = len(run.events)
+        original = [frame async for frame in run.stream(offset)]
+        assert run.view().status == "completed"
+        assert len(original) == 1 and original[0].startswith("event: result\n")
+        # 첫 구독자에게 result를 보낸 뒤 기록 정리가 끝나기 직전에 취소가 도착한다.
+        resume.set()
+        await run.cancel()
+        await run.worker
+        assert [frame async for frame in run.stream(offset)] == original
+        assert await storage.store.aget(runs.RUNS, str(run.id)) is None
+        assert not run.active
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
 
 
 def test_dev_only_and_invalid_requests(client):
