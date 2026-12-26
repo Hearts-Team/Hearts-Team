@@ -1,6 +1,7 @@
 """공용 EC2에서 API의 공통 진단 이벤트만 CloudWatch Logs로 전송한다."""
 
 import asyncio
+import hashlib
 import json
 import math
 import re
@@ -18,7 +19,7 @@ LABELS = {
     "schema": {"hearts.run.v1"},
     "stage": frozenset(
         (
-            "task model tool llm approval clarification plan action verify checkpoint "
+            "task model tool llm approval clarification plan action verify checkpoint cleanup "
             "activity settlement budget memory memory_load memory_write public_select speech "
             "phone_dial scheduler collect mail_classify mail_group mail_compare check_time"
         ).split()
@@ -52,9 +53,9 @@ LABELS = {
     "error_code": frozenset(
         (
             "BEDROCK_THROTTLED BUDGET_EXCEEDED MODEL_UNAVAILABLE OPENAI_ACCESS OPENAI_QUOTA "
-            "OPENAI_THROTTLED QUEUE_TIMEOUT RETRY_EXHAUSTED SAVE_FAILED STEP_STOP TIMEOUT "
-            "background daily invalid_estimate key_daily ledger_unavailable other policy_unavailable "
-            "run unknown unknown_price_or_limit user_daily"
+            "OPENAI_THROTTLED QUEUE_TIMEOUT RETRY_EXHAUSTED SAVE_FAILED CLEANUP_FAILED STEP_STOP "
+            "TIMEOUT background daily invalid_estimate key_daily ledger_unavailable other "
+            "policy_unavailable run unknown unknown_price_or_limit user_daily"
         ).split()
     ),
 }
@@ -126,31 +127,66 @@ def put(batch):
         raise RuntimeError("rejected events")
 
 
-def save(since):
+def save(since, sent=()):
+    # 기존 전송기도 since를 읽을 수 있게 숫자 형식을 유지한다. 위치는 마지막에 교체한다.
     temp = CURSOR.with_suffix(".tmp")
+    temp.write_text(json.dumps([since, sorted(sent)]))
+    temp.replace(CURSOR.with_suffix(".sent"))
     temp.write_text(str(since))
     temp.replace(CURSOR)
+
+
+def position():
+    """마지막 전송 성공 시각과 바로 그 시각에 이미 보낸 이벤트의 지문만 복원한다."""
+    if not CURSOR.exists():
+        return 0, set()
+    since = int(CURSOR.read_text())
+    try:
+        stamp, sent = json.loads(CURSOR.with_suffix(".sent").read_text())
+        if stamp == since and isinstance(sent, list):
+            return since, set(sent)
+    except (FileNotFoundError, ValueError, TypeError):
+        pass
+    # 구버전은 마지막 시각 + 1을 저장했다. 교체 도중 중단된 경우에도 누락보다 재전송이 낫다.
+    return max(0, since - 1), set()
+
+
+def fingerprint(message):
+    record = json.loads(message)
+    key = f"{record['segment_id']}:{record['sequence']}"
+    return hashlib.sha256(key.encode()).hexdigest()
 
 
 def flush(rows):
     if not rows:
         return
-    rows.sort()
+    rows.sort(key=lambda row: row[0])
+    since, sent = position()
     batch = []
     size = 0
     for stamp, message in rows:
+        key = fingerprint(message)
+        if stamp == since and key in sent:
+            continue
         ms = stamp // 1_000_000
         # JSON은 ASCII만 사용한다. CloudWatch는 건당 26바이트를 더한다.
         cost = len(message) + 26
         if batch and (size + cost > 1_048_576 or ms - batch[0]["timestamp"] >= 86_400_000):
             put(batch)
+            save(since, sent)
             batch = []
             size = 0
+        # 같은 시각이 다음 묶음까지 이어지면 앞서 성공한 지문도 유지한다.
+        if stamp > since:
+            since = stamp
+            sent.clear()
+        if stamp == since:
+            sent.add(key)
         batch.append({"timestamp": ms, "message": message})
         size += cost
-    put(batch)
-    # 전송 실패 시 이전 위치부터 다시 읽는다. 원문은 디스크에 복사하지 않는다.
-    save(rows[-1][0] + 1)
+    if batch:
+        put(batch)
+        save(since, sent)
     rows.clear()
 
 
@@ -203,7 +239,8 @@ async def main():
     if not CURSOR.exists():
         save(time.time_ns())
     # 14일보다 오래된 이벤트는 PutLogEvents에서 거절된다.
-    since = max(int(CURSOR.read_text()), time.time_ns() - (14 * 86400 - 300) * SECOND)
+    since, _ = position()
+    since = max(since, time.time_ns() - (14 * 86400 - 300) * SECOND)
     seconds, nanos = divmod(since, SECOND)
     process = await asyncio.create_subprocess_exec(
         "docker",

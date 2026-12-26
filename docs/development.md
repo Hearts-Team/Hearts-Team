@@ -143,9 +143,11 @@ sudo systemctl is-active hearts-diagnostics.service
 
 3. 모의 실행으로 활동 요약과 CloudWatch의 실행 시작·종료 이벤트를 대조합니다. 진단에는 대화, 활동 ID, 키, 소유자 정보가 없어야 합니다. 시험 활동만 삭제한 뒤 기존 목록이 유지되는지 확인합니다. 호스트는 인스턴스 역할로 쓰고 CloudWatch 확인에는 별도의 조회 권한을 사용합니다.
 
-서비스는 임시 사용자의 Docker 소켓 접근 권한으로 동작합니다. [Docker 그룹에는 호스트 관리 권한이 있으므로](https://docs.docker.com/engine/install/linux-postinstall/) 설치 파일을 관리자만 변경할 수 있게 유지합니다. 최초 실행 시점부터 수집하며 전송 위치만 `/var/lib/hearts-diagnostics/since`에 저장합니다. API 교체 시 서비스가 새 컨테이너를 찾아 다시 연결합니다.
+서비스는 임시 사용자의 Docker 소켓 접근 권한으로 동작합니다. [Docker 그룹에는 호스트 관리 권한이 있으므로](https://docs.docker.com/engine/install/linux-postinstall/) 설치 파일을 관리자만 변경할 수 있게 유지합니다. 최초 실행 시점부터 수집하며 API 교체 시 서비스가 새 컨테이너를 찾아 다시 연결합니다.
 
-전송에 실패하면 이전 위치부터 다시 시도합니다. 부분 성공 시 중복될 수 있으므로 `segment_id`와 `sequence`로 구분합니다. 호스트 장애, Docker 파일 교체, 컨테이너 제거 또는 [CloudWatch 입력 기한](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_PutLogEvents.html)을 넘긴 경우 미전송분이 누락될 수 있습니다. 수집을 중지할 때는 `sudo systemctl disable --now hearts-diagnostics.service`를 사용합니다. 기존 그룹의 보관 기간은 유지됩니다.
+전송이 성공한 묶음마다 마지막 Docker 시각을 나노초 단위로 `/var/lib/hearts-diagnostics/since`에 저장합니다. 재시작하면 그 시각을 포함해 다시 읽고 같은 시각에 이미 보낸 이벤트만 `since.sent`의 지문으로 거릅니다. 교체할 때 두 파일을 유지하세요. 구버전의 숫자 파일만 있거나 두 파일의 시각이 다르면 저장된 위치에서 1나노초 전부터 다시 읽습니다. 새 `CLEANUP_FAILED`를 수집하려면 앱 배포 전에 [전송기](../deploy/runtime_logs.py)를 먼저 갱신합니다.
+
+구버전 전환, 부분 성공 또는 전송 성공 직후 위치 저장 실패로 중복될 수 있으므로 `segment_id`와 `sequence`로 구분합니다. 호스트 장애, Docker 파일 교체, 컨테이너 제거 또는 [CloudWatch 입력 기한](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_PutLogEvents.html)을 넘긴 경우 미전송분이 누락될 수 있습니다. 수집을 중지할 때는 `sudo systemctl disable --now hearts-diagnostics.service`를 사용합니다. 기존 그룹의 보관 기간은 유지됩니다.
 
 ### Runtime 승인·복구 시험
 
