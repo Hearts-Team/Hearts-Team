@@ -1,7 +1,9 @@
 """Run the actual deployment scripts against a disposable Docker CLI double."""
 
+import fcntl
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -11,6 +13,14 @@ DEPLOY = Path(__file__).resolve().parents[2] / "deploy"
 REPO = "registry.example/hearts-dev"
 OLD, ACTIVE, NEW, USED, TAGGED = [f"{REPO}@sha256:{c * 64}" for c in "abcde"]
 COMPOSE = "services:\n  api: {}\n"
+
+# Keep the real file lock for owner discovery, but don't spend 60s in CI.
+FLOCK = r"""#!/bin/bash
+echo "$*" >> attempts
+if [[ $* == "-n -E 75 9" ]]; then exit "${LOCK_NOW:-0}"; fi
+[[ $1 == -w && $2 -gt 0 && $2 -le 60 && $3 == -E && $4 == 75 && $5 == 9 ]] || exit 64
+exit "${LOCK_WAIT:-0}"
+"""
 
 DOCKER = r"""#!/bin/bash
 set -eu
@@ -41,7 +51,7 @@ esac
 def deploy(tmp_path):
     for name, script in {
         "docker": DOCKER,
-        "flock": "#!/bin/sh\nexit 0",
+        "flock": FLOCK,
         "df": "#!/bin/sh\nprintf 'headers\\nfs 6000 5500 500\\n'",
     }.items():
         binary = tmp_path / name
@@ -77,12 +87,44 @@ def deploy(tmp_path):
 def test_keep_active_and_previous_and_skip_other_images(tmp_path, deploy):
     result = deploy()
     assert result.returncode == 0, result.stderr
+    assert (tmp_path / "attempts").read_text().splitlines() == ["-n -E 75 9"]
+    assert "DEPLOY_LOCK acquired wait_s=" in result.stderr
     assert (tmp_path / "removed").read_text().splitlines() == [OLD]
     assert json.loads((tmp_path / ".hearts-releases.json").read_text()) == {
         "current": NEW,
         "previous": ACTIVE,
         "previous_compose": COMPOSE,
     }
+
+
+def test_lock_wait_continues_once_when_available(tmp_path, deploy):
+    result = deploy(LOCK_NOW="75")
+    assert result.returncode == 0, result.stderr
+    assert "DEPLOY_LOCK waiting pid=unknown comm=unknown" in result.stderr
+    assert "DEPLOY_LOCK acquired wait_s=" in result.stderr
+    assert len((tmp_path / "attempts").read_text().splitlines()) == 2
+    assert (tmp_path / "calls").read_text().count("app.deploy_check") == 1
+
+
+def test_lock_timeout_reports_holder_before_touching_docker(tmp_path, deploy):
+    with (tmp_path / ".deploy.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        result = deploy(LOCK_NOW="75", LOCK_WAIT="75")
+        if Path("/proc/self/fdinfo").is_dir():
+            assert f"DEPLOY_LOCK waiting pid={os.getpid()} comm=" in result.stderr
+    assert result.returncode == 75
+    assert re.search(r"DEPLOY_LOCK timeout wait_s=\d+ rc=75", result.stderr)
+    assert not (tmp_path / "calls").exists()
+    assert not (tmp_path / "stage/previous.yml").exists()
+
+
+def test_lock_error_fails_immediately(tmp_path, deploy):
+    result = deploy(LOCK_NOW="66")
+    assert result.returncode == 66
+    assert "DEPLOY_LOCK error wait_s=" in result.stderr
+    assert "DEPLOY_LOCK waiting" not in result.stderr
+    assert len((tmp_path / "attempts").read_text().splitlines()) == 1
+    assert not (tmp_path / "calls").exists()
 
 
 def test_repeat_preserves_rollback_even_if_cleanup_fails(tmp_path, deploy):
