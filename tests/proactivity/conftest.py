@@ -1,4 +1,6 @@
+import os
 from datetime import UTC, datetime
+from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -25,5 +27,41 @@ def open_inbox(url):
         return Inbox(engine, clock)
 
     yield _open
+    for engine in engines:
+        engine.dispose()
+
+
+@pytest.fixture(params=["sqlite", "postgresql"])
+def connect(request, tmp_path):
+    """부를 때마다 같은 DB에 새로 연결한다. PostgreSQL은 시험마다 스키마를 새로 만들고 지운다."""
+    if request.param == "sqlite":
+        url, options, schema = f"sqlite:///{tmp_path / 'jobs.db'}", {}, None
+    else:
+        if not (address := os.getenv("HEARTS_TEST_DATABASE_URL")):
+            pytest.skip("HEARTS_TEST_DATABASE_URL이 없음")
+        url = sa.make_url(address).set(drivername="postgresql+psycopg")
+        schema = f"proactivity_{uuid4().hex}"
+        # 잠금을 잘못 기다리는 코드는 멈추지 않고 5초 뒤에 실패한다.
+        settings = f"-csearch_path={schema} -clock_timeout=5000"
+        options = {"connect_args": {"options": settings}}
+    engines = []
+
+    def _connect():
+        engines.append(sa.create_engine(url, **options))
+        if not schema:
+            # 디스크에 적히기를 기다리지 않아 시험이 빨라진다. 순서와 규칙에는 영향이 없다.
+            sa.event.listen(
+                engines[-1], "connect", lambda conn, _: conn.execute("PRAGMA synchronous = OFF")
+            )
+        return engines[-1]
+
+    if schema:
+        with _connect().begin() as conn:
+            conn.execute(sa.schema.CreateSchema(schema))
+    metadata.create_all(_connect())
+    yield _connect
+    if schema:
+        with engines[0].begin() as conn:
+            conn.execute(sa.schema.DropSchema(schema, cascade=True))
     for engine in engines:
         engine.dispose()
