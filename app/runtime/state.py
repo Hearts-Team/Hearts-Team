@@ -1,6 +1,6 @@
 """업무 하나를 실행하는 동안 유지하는 LangGraph 상태. 승인을 기다리는 동안에는 DB에 저장된다."""
 
-from typing import NotRequired, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 from langgraph.graph import MessagesState
 from pydantic import JsonValue
@@ -20,10 +20,23 @@ class StepState(TypedDict):
     reopened: bool
 
 
+class RunProgress(TypedDict):
+    """그래프가 실행 기록보다 먼저 저장한 호출 집계와 화면 복원 정보."""
+
+    trace: dict[str, Any]
+    event_offset: int
+    events: list[str]
+    previews: dict[str, JsonValue]
+    lookups: list[dict[str, JsonValue]]
+    search: dict[str, JsonValue] | None
+
+
 class AgentState(MessagesState):
     # messages는 LangGraph가 각 노드의 새 메시지를 기존 대화 뒤에 이어 붙인다.
     model_calls: int
     tool_calls: int
+    # tool_calls는 모델이 요청한 수다. 실제로 시작한 호출만 progress에 집계한다.
+    progress: NotRequired[RunProgress]
     failure: NotRequired[str]
     # 상위 판단에서 Terra를 처음 사용한 위치(0부터). 재개해도 Luna로 돌아가지 않는다.
     terra_from: NotRequired[int]
