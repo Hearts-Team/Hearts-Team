@@ -5,12 +5,16 @@ import logging
 import sqlite3
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import httpx
 import pytest
+from botocore.exceptions import ClientError
 from langchain_core.messages import HumanMessage
+from openai import APITimeoutError, InternalServerError
 
-from app.core import budget, gateway
+from app.core import budget, gateway, throttling
 from app.core.bedrock_limiter import BedrockQueueTimeout, shared_limiter
 from app.core.budget import BudgetExceeded, Reservation
 from app.core.config import LUNA_MODEL_ID, OPENAI_MODEL_ID, ModelRole, ModelRoutes
@@ -216,8 +220,76 @@ def test_parallel_memory_calls_share_the_run_but_have_separate_roles(ledger):
     assert balances(ledger)[f"run:{tracker.run_id}"] == 40000
 
 
-def test_stream_does_not_retry_after_first_chunk():
-    from botocore.exceptions import ClientError
+def test_bedrock_wrapped_throttle_obeys_retry_after_and_keeps_the_shared_limit():
+    error = ClientError(
+        {
+            "Error": {"Code": "ModelErrorException"},
+            "ResponseMetadata": {"HTTPStatusCode": 424, "HTTPHeaders": {"retry-after": "120"}},
+            "originalStatusCode": 429,
+        },
+        "Converse",
+    )
+
+    async def scenario():
+        limiter = shared_limiter()
+        send = AsyncMock(side_effect=error)
+
+        async def invoke(messages):
+            async with limiter.request("same") as wait:
+                return await wait(send())
+
+        with pytest.raises(throttling.BedrockRetryExhausted):
+            await gateway.invoke(
+                role=ModelRole.AGENT, messages=[], model=SimpleNamespace(ainvoke=invoke)
+            )
+        with pytest.raises(BedrockQueueTimeout):
+            await invoke([])
+        async with limiter.request("other"):
+            pass
+        send.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "error,attempts",
+    [
+        (ClientError({"Error": {"Code": "ServiceUnavailableException"}}, "Converse"), 3),
+        (APITimeoutError(httpx.Request("POST", "https://example.invalid")), 2),
+        (ClientError({"ResponseMetadata": {"HTTPStatusCode": 503}}, "GetCallerIdentity"), 1),
+    ],
+)
+def test_structured_retry_stops_at_the_failure_limit(monkeypatch, error, attempts):
+    wait = AsyncMock()
+    monkeypatch.setattr(throttling, "sleep", wait)
+    chain = SimpleNamespace(ainvoke=AsyncMock(side_effect=error))
+    model = SimpleNamespace(with_structured_output=lambda schema: chain)
+    with pytest.raises(type(error)):
+        asyncio.run(
+            gateway.structured(
+                role=ModelRole.MEMORY_SELECT,
+                schema=ModelRoutes,
+                messages=[],
+                model=model,
+                delays=(1, 2, 4),
+            )
+        )
+    assert chain.ainvoke.await_count == attempts
+    assert wait.await_count == attempts - 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ClientError({"Error": {"Code": "ThrottlingException"}}, "ConverseStream"),
+        InternalServerError(
+            "unavailable",
+            response=httpx.Response(503, request=httpx.Request("POST", "https://example.invalid")),
+            body=None,
+        ),
+    ],
+)
+def test_stream_does_not_retry_after_first_chunk(error):
     from langchain_core.messages import AIMessageChunk
 
     received = []
@@ -225,9 +297,9 @@ def test_stream_does_not_retry_after_first_chunk():
     class BrokenStream:
         async def astream(self, messages):
             yield AIMessageChunk(content="partial")
-            raise ClientError({"Error": {"Code": "ThrottlingException"}}, "ConverseStream")
+            raise error
 
-    with pytest.raises(ClientError):
+    with pytest.raises(type(error)):
         asyncio.run(
             gateway.stream(
                 role=ModelRole.ANSWER,

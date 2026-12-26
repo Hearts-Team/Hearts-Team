@@ -7,19 +7,20 @@ import random
 from collections.abc import Callable
 from pathlib import Path
 
-from botocore.exceptions import ClientError, ReadTimeoutError
+from botocore.exceptions import ReadTimeoutError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableLambda
 from langchain_core.tools import tool
-from openai import RateLimitError
+from openai import APITimeoutError
 
 from app.contracts import Task, TaskResult, TaskStatus
 from app.contracts.interfaces import StepSpec, ToolSpec
 from app.core import gateway
-from app.core.bedrock_limiter import BedrockQueueTimeout, defer_retry, is_throttled, wait_scope
+from app.core.bedrock_limiter import BedrockQueueTimeout, defer_retry, wait_scope
 from app.core.budget import BudgetExceeded
 from app.core.config import BROWSER_TIMEOUT, MAX_BROWSER_MODEL_CALLS, MAX_BROWSER_STEPS, ModelRole
+from app.core.llm_recovery import Failure, classify, retry_after
 from app.runtime.graph import AgentRuntime
 from app.runtime.steps import run_step_tool
 
@@ -86,20 +87,8 @@ INSTRUCTIONS = (
 )
 
 
-def _retryable(exc: ClientError | RateLimitError) -> bool:
-    return (
-        is_throttled(exc)
-        or isinstance(exc, ClientError)
-        and exc.response.get("Error", {}).get("Code")
-        in {
-            "ServiceUnavailableException",
-            "ModelNotReadyException",
-        }
-    )
-
-
 class PreviewModel:
-    """Retry only a rejected Converse request, never the graph or a browser action."""
+    """Retry only the model request, never the graph or a browser action."""
 
     def __init__(self, model, report):
         self.model = model
@@ -113,11 +102,11 @@ class PreviewModel:
                 for attempt in range(6):
                     try:
                         return await bound.ainvoke(messages)
-                    except (ClientError, RateLimitError) as exc:
-                        if not _retryable(exc) or attempt == 5:
+                    except Exception as exc:
+                        if attempt == 5 or not classify(exc).can_retry_interactive(attempt):
                             raise
-                        delay = min(24, 2 ** (attempt + 1))
-                        logger.info("Bedrock busy, retry %d", attempt + 1)
+                        delay = max(min(24, 2 ** (attempt + 1)), retry_after(exc))
+                        logger.info("Model unavailable, retry %d", attempt + 1)
                         self.report("모델이 혼잡해 잠시 기다리고 있어요", None, None)
                         await defer_retry(delay, jitter=random.random(), fallback=asyncio.sleep)
 
@@ -207,26 +196,28 @@ class Planner:
                     try:
                         reply = await bound.ainvoke(messages)
                         break
-                    except (ClientError, RateLimitError) as exc:
-                        if not _retryable(exc):
+                    except Exception as exc:
+                        if not classify(exc).retryable:
                             raise
                         if attempt or self.calls >= MAX_BROWSER_MODEL_CALLS:
+                            if isinstance(exc, (ReadTimeoutError, APITimeoutError)):
+                                raise
                             raise StopBrowsing("model_busy") from None
-                        await defer_retry(0.5, jitter=random.random() * 0.5, fallback=asyncio.sleep)
+                        delay = max(0.5, retry_after(exc))
+                        await defer_retry(
+                            delay, jitter=random.random() * 0.5, fallback=asyncio.sleep
+                        )
         except StopBrowsing:
             raise
         except BudgetExceeded:
             raise StopBrowsing("model_budget") from None
         except BedrockQueueTimeout:
             raise StopBrowsing("model_queue_timeout") from None
-        except (ReadTimeoutError, TimeoutError):
+        except (ReadTimeoutError, APITimeoutError, TimeoutError):
             raise StopBrowsing("model_timeout") from None
         except Exception as exc:
             logger.warning("Browser planning stopped (%s)", type(exc).__name__)
-            if (
-                isinstance(exc, ClientError)
-                and exc.response["Error"]["Code"] == "AccessDeniedException"
-            ):
+            if classify(exc) is Failure.ACCESS:
                 raise StopBrowsing("model_denied") from None
             raise StopBrowsing("model_error") from None
         if (

@@ -79,7 +79,7 @@ result = await runtime.run(task, context=context)
 - `context`는 선택입니다. 생략하거나 고른 기억이 없으면 기존과 똑같이 실행합니다.
 - `context.scope`가 `task.scope`와 다르면 모델을 호출하기 전에 `ValueError`가 발생합니다.
 - 모델에는 `memories`의 `text`, `source`, `about_user`만 전달합니다. `preferences`와 `recent_messages`는 아직 사용하지 않습니다.
-- `throttle_delays`는 OpenAI 또는 Bedrock 요청 제한일 때 다시 부르는 간격입니다. 생략하면 재시도하지 않습니다.
+- `throttle_delays`는 OpenAI 또는 Bedrock 요청 제한과 일시 장애가 발생했을 때 같은 모델을 다시 부르는 간격입니다. 생략하면 재시도하지 않습니다. [오류별 재시도 상한](development.md#모델-장애-복구)도 함께 적용합니다.
 - [예제](../examples/memory.py)로 가상 기억의 유무에 따른 답변을 비교합니다.
 
 ### 대화에서 들은 말 기억하기
@@ -319,7 +319,8 @@ result = await runtime.run(task, on_event=events.append)
 - `RUNTIME_DATABASE_URL`을 설정하면 끝나지 않은 실행을 DB에 저장하고 서버 재시작 후 이어 갑니다. 설정하지 않으면 재시작 시 사라집니다. 끝난 실행의 결과는 저장하지 않으므로 재시작 후 조회하면 404입니다. [설정 방법](development.md#실행-상태-저장)
 - 도구 결과를 저장할 때 실제 호출 횟수와 모델 사용량, 조회 목록, 검색 출처, 결과 카드도 같은 시점에 기록합니다. 재시작하면 실행 기록에서 빠진 부분만 복원하고 키별 원장에 사용량을 중복 기록하지 않습니다. [자동 선택](development.md#자동-선택)은 실제로 실행한 도구 수를 사용하므로 인자 오류로 건너뛴 요청은 세지 않습니다. 이전 버전의 기록에 없는 집계는 추정하지 않습니다.
 - 재시작된 서버에 `Last-Event-ID`로 재접속하면 남아 있는 이벤트부터 이어 보냅니다. 갑자기 종료된 경우 마지막 저장 이후의 이벤트는 다시 만들어질 수 있습니다.
-- 실행 접수 후 OpenAI 또는 Bedrock이 일시적인 HTTP 429 또는 `ThrottlingException`으로 요청을 거절하면 서버가 같은 모델 단계만 재시도합니다. [공용 대기열](development.md#모델-호출-제한)에서 단계별로 첫 전송과 재시도를 합해 최대 30초, 상위 Agent의 여러 단계를 합해 최대 90초까지 전송을 기다립니다. SDK 응답 시간은 별도입니다. 클라이언트는 기존 SSE를 계속 구독합니다.
+- 실행 접수 후 OpenAI 또는 Bedrock에서 요청 제한이나 일시 장애가 발생하면 서버가 같은 모델 단계만 재시도합니다. [공용 대기열](development.md#모델-호출-제한)에서 단계별로 첫 전송과 재시도를 합해 최대 30초, 상위 Agent의 여러 단계를 합해 최대 90초까지 전송을 기다립니다. SDK 응답 시간은 별도입니다. 클라이언트는 기존 SSE를 계속 구독합니다.
+- `MODEL_UNAVAILABLE`은 연결 장애, 응답 시간 초과, 일시적인 서버 오류 등으로 모델 응답을 완료하지 못했다는 뜻입니다. 일부 출력이 전달됐거나 이미 도구가 실행됐을 수 있으므로 클라이언트가 전체 작업을 자동 재접수하지 않습니다.
 - 상위 모델 실패 시 SSE의 `model_failed`와 실행 결과의 `summary`에서 선택 필드 `failure_code`를 확인합니다. `QUEUE_TIMEOUT`은 해당 단계의 첫 전송 전 대기 한도 초과, `OPENAI_THROTTLED`와 `BEDROCK_THROTTLED`는 부분 출력 등으로 재시도하지 않은 요청 제한, `RETRY_EXHAUSTED`는 요청 제한 이후 재시도 횟수 또는 대기 한도 소진입니다. 기억 선택 실패는 실행 요약에만 표시합니다. 브라우저 판단의 대기 만료는 `model_queue_timeout`, 모델 혼잡은 `model_busy`입니다.
 - `BUDGET_EXCEEDED`는 전송 전 비용을 확보하지 못했다는 뜻입니다. [LLM Gateway](development.md#llm-gateway)의 한도·단가·원장 상태를 확인하세요. 이미 실행된 도구의 효과는 유지됩니다.
 - `OPENAI_ACCESS`는 OpenAI 인증·모델 접근 오류, `OPENAI_QUOTA`는 결제 한도 또는 크레딧 부족입니다. 이 경우 재시도하지 않습니다.

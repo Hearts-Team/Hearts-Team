@@ -29,6 +29,7 @@ from .test_detection import (
     aws_error,
     http_error,
     no_wait,
+    openai_error,
 )
 from .test_inbox import SCOPE, Clock, Stopped, judge, make_event, rows, says
 
@@ -229,6 +230,7 @@ def test_unusable_model_leaves_notices_to_be_grouped_after_the_fix(open_inbox, u
         ([REJECTED], "모델이 입력을 거절함", 1),
         ([http_error(413)], "모델이 입력을 거절함", 1),
         ([http_error(413, wrapped=True)], "모델이 입력을 거절함", 1),
+        ([openai_error(413)], "모델이 입력을 거절함", 1),
         ([MODEL_ERROR] * 4, "모델이 응답하지 않음", MAX_ATTEMPTS),
         ([http_error(500, wrapped=True)] * 4, "모델이 응답하지 않음", MAX_ATTEMPTS),
     ],

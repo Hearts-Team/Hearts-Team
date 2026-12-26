@@ -4,9 +4,11 @@ import json
 from datetime import UTC, datetime
 from uuid import uuid4
 
+import httpx
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
 from langchain_core.messages import AIMessage
+from openai import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
 from pydantic import ValidationError
 
 from app.contracts import Event, Scope
@@ -264,6 +266,15 @@ def http_error(status, *, wrapped=False):
     return ClientError(response, "Converse")
 
 
+def openai_error(status, code=None):
+    error = RateLimitError if status == 429 else APIStatusError
+    return error(
+        "synthetic-private",
+        response=httpx.Response(status, request=httpx.Request("POST", "https://example.invalid")),
+        body={"code": code},
+    )
+
+
 OK = (GOOD, "tool_use")
 BROKEN = (None, "tool_use")
 TIMEOUT = ReadTimeoutError(endpoint_url="https://example.com")
@@ -279,6 +290,9 @@ OUTAGES = [
     http_error(503),
     http_error(429, wrapped=True),
     http_error(503, wrapped=True),
+    openai_error(429, "rate_limit_exceeded"),
+    openai_error(503),
+    APIConnectionError(request=httpx.Request("POST", "https://example.invalid")),
     BedrockQueueTimeout(),
     EndpointConnectionError(endpoint_url="https://example.com"),
 ]
@@ -313,6 +327,7 @@ def test_recoverable_failure_is_retried(results, waits):
         ([(None, "max_tokens")] * 9, 1, "답이 출력 한도에서 끊김"),
         ([(GOOD, "max_tokens")] * 9, 1, "답이 출력 한도에서 끊김"),
         ([REJECTED, OK], 2, "모델이 입력을 거절함"),
+        ([openai_error(400, "context_length_exceeded"), OK], 2, "모델이 입력을 거절함"),
         ([http_error(413, wrapped=True), OK], 2, "모델이 입력을 거절함"),
         ([REJECTED, BROKEN], 2, "모델이 입력을 거절함"),
         ([REJECTED, HTTP_429, OK], 3, "모델이 입력을 거절함"),
@@ -335,6 +350,15 @@ def test_failure_that_needs_a_person_is_not_retried(code):
     assert len(model.prompts) == 1
 
 
+@pytest.mark.parametrize("error", [openai_error(401), openai_error(429, "insufficient_quota")])
+def test_openai_access_or_billing_error_does_not_probe_or_leak(error):
+    model = ScriptedModel(error, OK)
+    with pytest.raises(ModelUnavailable) as caught:
+        ask_about(read(make_event({"n": 1})), model)
+    assert len(model.prompts) == 1
+    assert "synthetic-private" not in str(caught.value)
+
+
 @pytest.mark.parametrize("error", OUTAGES)
 def test_outage_is_not_blamed_on_the_notice(error):
     model = ScriptedModel(*[error] * 9)
@@ -352,6 +376,7 @@ def test_outage_is_not_blamed_on_the_notice(error):
         ([REJECTED, aws_error("AccessDeniedException")], 2),
         ([REJECTED] + [HTTP_429] * 4, 5),
         ([TIMEOUT] * 8, 8),
+        ([APITimeoutError(httpx.Request("POST", "https://example.invalid"))] * 8, 8),
         ([MODEL_ERROR] * 8, 8),
     ],
 )
