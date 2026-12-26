@@ -63,6 +63,11 @@ Mode = Literal["mock", "openai", "bedrock"]
 RUNS = ("runs",)
 MAX_ACTIVE = 8
 END_RETRY_SECONDS = 15
+ANSWER_RECHECK_SECONDS = 2
+
+
+class AnswerSaveError(Exception):
+    """답변 저장을 확인하기 전에 실행이 중단되거나 저장소 응답을 잃었다."""
 
 
 async def _cleanup(storage: Storage, key: str) -> None:
@@ -228,6 +233,7 @@ class Run:
         self.approval: Approval | None = None
         self.clarification: Clarification | None = None
         self.answer: ClarificationAnswer | None = None
+        self._submitting: ClarificationAnswer | None = None
         self.waiting = False
         self.restored = False
         self.suspending = False
@@ -287,7 +293,7 @@ class Run:
     def _launch(self, *, restoring: bool = False) -> None:
         previous = self.worker
         slot = self._slot = run_capacity().reserve()
-        self._saved = asyncio.get_running_loop().create_future()
+        self._saved: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
 
         async def execute():
             # 승인안 저장이 결정보다 늦게 덮어쓰지 않도록 이전 작업을 먼저 끝낸다.
@@ -316,7 +322,9 @@ class Run:
         saved = self._saved
         # 요청이 끊겨도 실행을 취소하지 않고, 다음 승인안의 저장과 섞지 않는다.
         await asyncio.wait((saved, self.worker), return_when=asyncio.FIRST_COMPLETED)
-        return saved.done() and not saved.cancelled() and saved.exception() is None
+        if not saved.done() or saved.cancelled() or saved.exception() is not None:
+            return False
+        return saved.result()
 
     def _release(self, slot: asyncio.Event) -> None:
         # 승인 대기 직후 재개됐다면 이전 worker가 새 자리를 반환하면 안 된다.
@@ -412,17 +420,19 @@ class Run:
         """쓰기 응답만 유실됐을 수 있다. 같은 ID의 다른 단계는 성공으로 보지 않는다."""
         try:
             saved = await self.storage.store.aget(RUNS, str(self.id))
-        except Exception:
+        except (Exception, asyncio.CancelledError):
+            if asyncio.current_task().cancelling():
+                raise
             return None
         return saved is not None and saved.value == expected
 
-    async def _save(self) -> None:
+    async def _save(self, record: RunRecord | None = None) -> None:
         async with self._save_lock:
             if self._ending is not None or self._cancellation is not None:
                 return
             # store에 전달한 쓰기는 worker를 취소해도 진행될 수 있다. 먼저 끝난 뒤 잠금을 넘긴다.
-            record = self._recovery_record().model_dump(mode="json")
-            write = asyncio.create_task(self.storage.store.aput(RUNS, str(self.id), record))
+            value = (record or self._recovery_record()).model_dump(mode="json")
+            write = asyncio.create_task(self.storage.store.aput(RUNS, str(self.id), value))
             try:
                 await asyncio.shield(write)
             except (Exception, asyncio.CancelledError):
@@ -430,7 +440,7 @@ class Run:
                     await asyncio.gather(write, return_exceptions=True)
                     raise
                 if not self.accepted:
-                    confirmed = await self._stored(record)
+                    confirmed = await self._stored(value)
                     if confirmed:
                         return
                     if confirmed is None and self.request_id is not None:
@@ -500,6 +510,7 @@ class Run:
             return
         self.waiting = False
         self.answer = None
+        self._submitting = None
         if self.expiry:
             self.expiry.cancel()
         if self.search and self.voice_character is None and result.status == TaskStatus.COMPLETED:
@@ -651,10 +662,15 @@ class Run:
     async def _execute(self) -> None:
         try:
             # 신규 실행과 승인 결정, 답변 모두 복원할 수 있는 상태에서만 접수를 알린다.
-            await self._save()
+            if self._submitting is not None:
+                if not await self._save_answer(self._submitting):
+                    return
+            else:
+                await self._save()
             if self._cancellation is not None or self._ending is not None:
                 return
-            self._saved.set_result(None)
+            if not self._saved.done():
+                self._saved.set_result(True)
             if not self.accepted and self.request_id is not None:
                 self.storage.forget_unconfirmed(self.task.scope, self.request_id)
             self.accepted = True
@@ -831,21 +847,75 @@ class Run:
 
         self.worker = asyncio.create_task(expire())
 
+    @property
+    def submitting_answer(self) -> bool:
+        """저장 중인 질문은 재제출 가능한 대기 질문으로 노출하지 않는다."""
+        return self._submitting is not None
+
+    @property
+    def answer_unconfirmed(self) -> bool:
+        """요청에는 이미 저장 미확인을 알렸고, DB에서 결과를 확인 중이다."""
+        return self.submitting_answer and self._saved.done()
+
+    async def _check_answer_write(self, record: RunRecord) -> bool:
+        expected = record.model_dump(mode="json")
+        confirmed = await self._stored(expected)
+        if confirmed is not None:
+            return confirmed
+        # 쓰기와 조회 모두 응답이 없으면 HTTP는 503으로 끝내고 읽기만 재시도한다.
+        self._saved.set_result(False)
+        self._release(self._slot)
+        while confirmed is None:
+            await asyncio.sleep(ANSWER_RECHECK_SECONDS)
+            confirmed = await self._stored(expected)
+        return confirmed
+
+    async def _save_answer(self, answer: ClarificationAnswer) -> bool:
+        # 공개 중인 질문을 바꾸지 않고 답변과 재개 상태를 한 행으로 저장한다.
+        question = self.pending_question
+        if question is None:
+            return False
+        answered = question.model_copy(update={"status": "answered"})
+        record = self._recovery_record().model_copy(
+            update={"waiting": False, "clarification": answered, "answer": answer}
+        )
+        try:
+            await self._save(record)
+        except (Exception, asyncio.CancelledError):
+            if asyncio.current_task().cancelling():
+                raise
+            if not await self._check_answer_write(record):
+                self._submitting = None
+                if self._cancellation is None and not self.suspending:
+                    self._wait_for_input()  # 원래 expires_at이 지났으면 즉시 만료된다.
+                return False
+
+        if self._cancellation is not None or self.suspending:
+            return False
+        self.waiting = False
+        self.clarification = answered
+        self.answer = answer
+        self._submitting = None
+        if self._slot is None:
+            # 재조회 중 양보한 실행 자리를 다시 확보한 뒤에만 모델을 호출한다.
+            slot = self._slot = run_capacity().reserve()
+            self.worker.add_done_callback(lambda _: self._release(slot))
+            await slot.wait()
+        return True
+
     async def submit_answer(self, answer: ClarificationAnswer) -> bool:
         question = self.pending_question
-        if not question or question.question_id != answer.question_id:
+        if not question or question.question_id != answer.question_id or self.submitting_answer:
             return False
         if datetime.now(UTC) >= question.expires_at:
             self._expire_question()
             return False
         question.resolve(answer)
         self.expiry.cancel()
-        self.waiting = False
-        self.clarification = question.model_copy(update={"status": "answered"})
-        self.answer = answer
+        self._submitting = answer
         self._launch()
-        # 저장 전에 취소되거나 실패해도 요청을 붙들지 않고 종료 상태를 반환한다.
-        await self.wait_saved()
+        if not await self.wait_saved():
+            raise AnswerSaveError
         return True
 
     def decide(self, status: ApprovalStatus, edits: dict[str, str] | None = None) -> bool:
@@ -933,6 +1003,9 @@ class Run:
             await asyncio.shield(self._cancellation)
             return
         if self._ending is not None:
+            return
+        if self._submitting is not None:
+            # 저장 응답을 받기 전 종료하면 기존 DB 행으로 복원한다. 질문으로 덮어쓰지 않는다.
             return
         if self.trace:
             self.trace.log.event("task", "suspended")
