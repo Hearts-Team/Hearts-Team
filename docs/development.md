@@ -46,7 +46,6 @@ uv run --locked pytest -q
 머지할 수 있고, `dev`로 가는 PR은 최신 `dev`도 합쳐져 있어야 합니다.
 작성자가 one-way로 적은 PR에서 팀원을 지목하면 Slack에 PR 번호와 멘션만 보냅니다. PR 하나에서 한 사람은 한 번만 부르며, 부른 기록은 `refs/slack/<PR 번호>/<로그인>`에 남습니다. one-way의 기준은 [PR 스킬](../.agents/skills/pr/SKILL.md)의 Merge Danger에 있습니다.
 Bedrock의 Ergo 1.0도 커밋마다 바뀐 내용을 판정해 PR 검사 목록의 `One-way`에 남깁니다. 참고용이라 Slack에 보내지 않고 머지도 막지 않습니다.
-머지 규칙 파일(`.github/` 등)을 바꾸는 PR은 조진근의 승인이 필요하며 `Merge rules`에 표시됩니다.
 `Docker`는 이미지를 빌드하고 `/health` 응답과 PostgreSQL의 `SELECT 1`을 따로 확인합니다.
 API에서 DB로 연결하는 검사는 아닙니다.
 `Gitleaks`는 PR의 각 커밋을 검사하므로 마지막 커밋에서만 키를 삭제해도 검사는 실패합니다.

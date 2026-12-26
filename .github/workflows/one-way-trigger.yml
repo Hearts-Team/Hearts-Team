@@ -5,23 +5,17 @@ on:
   pull_request:
     branches: [dev]
     types: [opened, edited, synchronize, reopened]
-  pull_request_review:
-    types: [submitted, dismissed]
 
 permissions:
   actions: write
 
 jobs:
   dispatch:
-    # 머지 규칙 파일은 조진근의 승인만 본다. 단순 댓글은 승인 상태를 바꾸지 않는다.
     # 포크의 PR은 토큰 권한이 없어 직접 실행해야 한다.
     if: >-
       github.event.pull_request.base.ref == 'dev'
       && github.event.pull_request.head.repo.full_name == github.repository
-      && (github.event_name == 'pull_request'
       && (github.event.action != 'edited' || github.event.changes.base)
-      || github.event_name == 'pull_request_review'
-      && github.event.review.user.login == 'benjohnbill' && github.event.review.state != 'commented')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
