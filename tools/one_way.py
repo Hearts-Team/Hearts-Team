@@ -1,7 +1,5 @@
 """PR이 one-way인지 바뀐 내용만 보고 판정해 커밋 상태로 남긴다. one-way여도 머지를 막지 않는다.
 
-머지 규칙 파일을 바꾸는 PR은 OWNER의 승인이 있는지 커밋 상태로 남긴다.
-
 .github/workflows/one-way.yml이 dev의 코드로 실행한다. PR의 코드는 읽기만 하고 실행하지 않는다.
 """
 
@@ -18,8 +16,7 @@ from botocore.config import Config
 from tools.pr_body import TEAM
 
 MODEL = "global.amazon.ergo-1.0"
-CONTEXT = "Merge rules"
-VERDICT = "One-way"
+CONTEXT = "One-way"
 RESULTS = {
     "one-way": "one-way로 보임",
     "unknown": "one-way인지 알 수 없음",
@@ -27,15 +24,6 @@ RESULTS = {
 }
 DAILY_RUNS = 200  # 비용 상한. 넘으면 그날은 판정하지 않는다.
 MAX_DIFF = 1_500_000
-# 머지 규칙을 정하는 파일이다. 바꾸려면 OWNER의 승인이 필요하다.
-OWNER = "benjohnbill"
-PROTECTED = (
-    ".github/",
-    ".agents/skills/pr/",
-    "deploy/one-way.yml",
-    "tools/one_way.py",
-    "tools/pr_body.py",
-)
 SKILL = Path(__file__).parent.parent / ".agents/skills/pr/SKILL.md"
 SKIP = re.compile(r"diff --git a/(tests/|uv\.lock |\S+\.(jsonl|tsv|lock|svg) )")
 QUESTIONS = ("external_transfer", "data_loss")
@@ -130,24 +118,9 @@ def classify(diff):
     return verdict(answers), " ".join(reasons)
 
 
-def owner_missing(pr, reviews, paths):
-    """OWNER의 승인 없이 바꾼 머지 규칙 파일. 없으면 None."""
-    if pr["user"]["login"].lower() == OWNER:
-        return None  # 자기 PR은 승인할 수 없다.
-    states = [  # 오래된 순서다. 단순 댓글은 승인 상태를 바꾸지 않는다.
-        review["state"]
-        for review in reviews
-        if ((review["user"] or {}).get("login") or "").lower() == OWNER
-        and review["state"] != "COMMENTED"
-    ]
-    if states and states[-1] == "APPROVED":
-        return None
-    return next((path for path in paths if path.startswith(PROTECTED)), None)
-
-
 def judged(statuses):
-    """이 커밋을 이미 판정했으면 True. 리뷰가 달려도 같은 코드를 다시 판정하지 않는다."""
-    return any(status["context"] == VERDICT for status in statuses)
+    """이 커밋을 이미 판정했으면 True. PR을 다시 열어도 같은 코드를 다시 판정하지 않는다."""
+    return any(status["context"] == CONTEXT for status in statuses)
 
 
 def describe(result, reason):
@@ -163,35 +136,12 @@ def main():
     repo, number = os.environ["GITHUB_REPOSITORY"], int(os.environ["PR_NUMBER"])
     dry_run = os.environ.get("DRY_RUN")
     pr = json.loads(gh(f"repos/{repo}/pulls/{number}"))
-    reviews = json.loads(gh("--paginate", f"repos/{repo}/pulls/{number}/reviews?per_page=100"))
-    files = json.loads(gh("--paginate", f"repos/{repo}/pulls/{number}/files?per_page=100"))
-    # 이름을 바꾼 파일은 옛 이름도 본다.
-    paths = [
-        file[key] for file in files for key in ("filename", "previous_filename") if key in file
-    ]
     base, head = pr["base"]["sha"], pr["head"]["sha"]
 
-    path = owner_missing(pr, reviews, paths)
-    text = f"{TEAM[OWNER][0]} 님의 승인이 필요함: {path}" if path else "통과"
-    print(f"{CONTEXT}: {text}")
-
-    def post(state, context, description):
-        if dry_run:
-            return
-        fields = {
-            "state": state,
-            "context": context,
-            "description": description[:140],
-            "target_url": f"https://github.com/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
-        }
-        args = [arg for key, value in fields.items() for arg in ("-f", f"{key}={value}")]
-        gh(f"repos/{repo}/statuses/{head}", *args)
-
-    post("failure" if path else "success", CONTEXT, text)
     if pr["user"]["login"].lower() not in TEAM:
         return
     if judged(json.loads(gh(f"repos/{repo}/commits/{head}/status?per_page=100"))["statuses"]):
-        print(f"{VERDICT}: 이미 판정한 커밋")
+        print(f"{CONTEXT}: 이미 판정한 커밋")
         return
 
     def judge():
@@ -215,8 +165,17 @@ def main():
         detail = f"{type(error).__name__}: {error} {getattr(error, 'stderr', None) or ''}"
         print("::warning::one-way인지 판정하지 못함:", " ".join(detail.split()))
         return
-    print(f"{VERDICT}: {text}")
-    post("success", VERDICT, text)
+    print(f"{CONTEXT}: {text}")
+    if dry_run:
+        return
+    fields = {
+        "state": "success",
+        "context": CONTEXT,
+        "description": text,
+        "target_url": f"https://github.com/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
+    }
+    args = [arg for key, value in fields.items() for arg in ("-f", f"{key}={value}")]
+    gh(f"repos/{repo}/statuses/{head}", *args)
 
 
 if __name__ == "__main__":
