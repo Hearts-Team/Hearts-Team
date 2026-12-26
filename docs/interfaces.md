@@ -18,7 +18,7 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | [result.py](../app/contracts/result.py) | ToolResult | operation_id, outcome, data, error | integration(외부 API), interaction(기기 조작) → runtime |
 | [result.py](../app/contracts/result.py) | TaskResult | task_id, status, message | runtime → interaction, proactivity |
 | [verification.py](../app/contracts/verification.py) | Verification | operation_id, verdict, checked_at, evidence, reason(선택) | integration → runtime |
-| [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), preview(선택), revise(선택), recover(선택), stepper(선택), direct_answer(선택), display_name(선택) | interaction, integration → runtime |
+| [interfaces.py](../app/contracts/interfaces.py) | ToolSpec | tool, needs_approval, prepare(선택), preview(선택), revise(선택), recover(선택), retry_on_unknown(선택), stepper(선택), direct_answer(선택), display_name(선택) | interaction, integration → runtime |
 
 ## 같은 업무를 주고받는 예시
 
@@ -140,6 +140,7 @@ ToolSpec(tool=pay, needs_approval=True)
 - `preview`는 검증한 실행안을 받아 [공통 승인 카드](#공통-승인-카드)를 만듭니다.
 - `revise`는 승인할 때 사용자가 수정할 수 있는 항목을 검사하고 최종 인자를 반환합니다. 등록하지 않은 도구는 `edits`를 받지 않습니다. 검증에 실패하면 `ValueError`를 발생시키며 원래 승인안과 만료 시각을 유지합니다.
 - `recover`는 실행 중 재시작, 응답 유실, 재시도 승인 직후에 같은 `operation_id`의 결과만 조회합니다. 외부 작업을 다시 실행하면 안 됩니다. 조회할 수 없으면 `unknown`을 반환하세요. 통화 접수처럼 실행이 확인됐고 업무 결과만 불명확하면 `ToolResult(outcome="unknown", execution_confirmed=True, ...)`로 구분합니다. 다른 작업을 조회했거나 `ActionConflict`가 발생하면 실행을 중단합니다.
+- `retry_on_unknown`의 기본값은 `True`입니다. 전화처럼 재승인 후에도 결과 조회만 허용할 도구는 `needs_approval=True`, `recover`, `retry_on_unknown=False`를 함께 등록합니다. 이때 통화 기록이 만료되거나 조회에 실패하면 결과를 `unknown`으로 처리하고 재발신하지 않습니다.
 - Runtime은 도구의 입력 규격에 따라 공개 인자를 검사합니다. 서버가 주입하는 `action`이나 실행 상태는 모델에 요구하지 않습니다. 정수만 허용하고 추가 필드를 금지한 도구라면 문자열 `"3"`이나 미지원 필드를 실행 전에 거부합니다.
 - 잘못된 인자는 모델에 오류 항목을 돌려주고 도구를 실행하지 않습니다. 모델이 요청한 횟수는 한도에 반영하지만 실제 도구 호출 횟수에는 포함하지 않습니다. 조회 도구 실행 중 발생한 오류는 작업 실패로 처리합니다.
 - 일반 조회는 `@tool(response_format="content_and_artifact")`로 등록하고 `(모델에 보낼 문자열, ToolOutcome)`을 반환합니다. Runtime은 `ToolMessage.artifact`의 열거형만 읽습니다. 문자열만 반환하는 기존 도구도 동작하며 결과는 `unknown`입니다. 본문이나 오류 문구에서 결과를 추측하지 않습니다.
@@ -304,6 +305,7 @@ result = await runtime.run(task, on_event=events.append)
 - 질문은 1~4,000자입니다. 기본적으로 매번 새 Task와 실행 ID를 만듭니다. 모델과 도구는 최초 저장이 확인된 뒤에만 실행합니다. 202는 접수를 뜻하며, 최종 결과는 조회나 SSE로 확인합니다.
 - 응답이 끊기거나 503을 받았을 때 재전송하려면 최초 요청부터 본문에 임의의 UUID인 `request_id`를 넣고 같은 값을 사용하세요. 같은 소유자가 같은 ID와 내용으로 다시 보내면 저장 중에는 첫 저장을 함께 기다리고, 접수된 실행 기록이 있으면 같은 실행의 현재 상태를 반환합니다. 같은 ID로 메시지·모드·유효한 음성 설정을 바꾸면 409입니다.
 - 503을 받아도 DB에 첫 기록이 남아 있을 수 있습니다. 서버가 재시작되면 저장된 미완료 실행을 복원하며 같은 `request_id`도 유지합니다. 종료 기록이 메모리에서 제거되거나 종료 후 서버가 재시작되면 같은 ID로 새 실행이 만들어질 수 있습니다.
+- PostgreSQL 복원 기록은 마지막 저장 후 48시간에 만료됩니다. 만료된 실행은 재기동 시 복원하지 않고 대기 중인 실행의 조회·승인·추가 답변 요청에는 404를 반환합니다. 기한을 확인할 수 없으면 503을 반환합니다. 이미 발신한 통화의 기록이 아직 유효하면 기존 `operation_id`로 통화 상태를 조회할 수 있습니다. 실행의 만료나 404만으로 미발신을 판단하지 마세요.
 - Playground는 접수 응답을 확인하지 못한 뒤 같은 탭에서 같은 모델과 내용으로 바로 다시 보낼 때만 요청 ID를 재사용합니다. 자동으로 다시 보내지 않습니다. 새 대화나 새로고침을 하면 접수용 ID는 사라집니다.
 - SSE의 `id`는 실행 안에서 1부터 증가합니다. 각 구독자는 마지막으로 처리한 `id`를 `Last-Event-ID`로 보내 그다음 이벤트부터 받을 수 있습니다. 헤더를 생략하면 처음부터 전달합니다. 한 구독자가 연결을 닫아도 실행과 다른 구독은 계속됩니다.
 - Playground에서 `POST /runs`의 접수 응답을 받은 뒤 같은 탭을 새로고침하면 [저장한 실행 ID](privacy.md#실행-이어보기)로 `GET /runs/{run_id}`를 호출합니다. 진행 중이면 현재 상태와 질문·승인 카드를 표시하고 SSE를 처음부터 다시 받아 실행 추적을 채웁니다. 그사이 끝났다면 조회한 결과를 한 번 표시합니다. 최초 요청, 답변, 승인 결정은 다시 보내지 않습니다.

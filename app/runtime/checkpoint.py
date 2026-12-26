@@ -24,6 +24,48 @@ from .activity import ActivityHistory
 
 # store에 마지막으로 쓴 뒤 보관하는 기간. 승인 대기 시간보다 길어야 한다. 끝난 실행은 바로 지운다.
 RETENTION_MINUTES = 48 * 60
+RUNS = ("runs",)
+
+
+class RuntimeStore(AsyncPostgresStore):
+    """만료된 실행과 해당 LangGraph 스레드를 같은 트랜잭션에서 정리한다."""
+
+    async def has_live_run(self, run_id: UUID) -> bool:
+        # 본문 전체를 불러오거나 보관 기한을 연장하지 않는다.
+        async with self.conn.connection() as conn:
+            row = await conn.execute(
+                "SELECT 1 FROM store WHERE prefix=%s AND key=%s "
+                "AND (expires_at IS NULL OR expires_at > now())",
+                (RUNS[0], str(run_id)),
+            )
+            return await row.fetchone() is not None
+
+    async def sweep_ttl(self) -> int:
+        async with self.conn.connection() as conn:
+            # 실행 외의 만료 항목은 그래프 정리 실패에 영향을 받지 않는다.
+            others = await conn.execute(
+                "DELETE FROM store WHERE expires_at <= now() AND prefix <> %s", RUNS
+            )
+            removed = others.rowcount
+            saver = AsyncPostgresSaver(conn)
+            # 한 번에 잠그는 실행 수를 제한한다. 실패하면 해당 묶음의 실행 기록도
+            # 롤백되어 다음 수거에서 다시 찾을 수 있고 그동안 조회에서는 제외된다.
+            while True:
+                async with conn.transaction():
+                    rows = await conn.execute(
+                        "SELECT key FROM store WHERE prefix=%s AND expires_at <= now() "
+                        "ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED",
+                        RUNS,
+                    )
+                    keys = [row["key"] for row in await rows.fetchall()]
+                    if not keys:
+                        return removed
+                    for key in keys:
+                        await saver.adelete_thread(key)
+                    await conn.execute(
+                        "DELETE FROM store WHERE prefix=%s AND key=ANY(%s)", (RUNS[0], keys)
+                    )
+                    removed += len(keys)
 
 
 @dataclass(frozen=True)
@@ -93,15 +135,13 @@ async def open_storage() -> AsyncIterator[Storage]:
     ) as pool:
         saver = AsyncPostgresSaver(pool)
         await saver.setup()
-        ttl = {"default_ttl": RETENTION_MINUTES, "refresh_on_read": False}
-        async with AsyncPostgresStore(pool, ttl=ttl) as store:
+        ttl = {"default_ttl": RETENTION_MINUTES, "refresh_on_read": False, "omit_expired": True}
+        async with RuntimeStore(pool, ttl=ttl) as store:
             await store.setup()
             await store.start_ttl_sweeper()
-            if minutes is None:
-                yield Storage(saver, store)
-                return
-            # 같은 풀과 TTL 정리 작업을 공유하되 청소 전 만료 항목도 조회에서 제외한다.
-            async with AsyncPostgresStore(
-                pool, ttl={"omit_expired": True, "refresh_on_read": False}
-            ) as activity_store:
-                yield Storage(saver, store, ActivityHistory(activity_store, minutes=minutes))
+            # 활동은 기록마다 별도 TTL을 지정한다. 기억은 ttl=None으로 저장한다.
+            history = ActivityHistory(store, minutes=minutes) if minutes else ActivityHistory()
+            try:
+                yield Storage(saver, store, history)
+            finally:
+                await store.stop_ttl_sweeper()

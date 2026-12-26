@@ -163,6 +163,8 @@ def test_approval_flag_is_required_and_needs_a_checkpointer(bank):
         AgentRuntime(script(), tools=[bank.spec()])
     with pytest.raises(ValueError, match="승인 도구"):
         ToolSpec(tool=look, needs_approval=False, preview=Mock())
+    with pytest.raises(ValueError, match="결과 조회"):
+        replace(bank.spec(recover=False), retry_on_unknown=False)
 
 
 @pytest.mark.parametrize("call_id", [None, "", "first"], ids=["missing", "empty", "duplicate"])

@@ -496,7 +496,10 @@ def test_cancel_during_dial_stops_only_unsent_request(client, monkeypatch, fake,
         assert status["finished"] and "발신하지 않았습니다" in status["error"]
 
 
-def test_lost_phone_receipt_requires_fresh_decision_without_redial(client, monkeypatch, fake):
+@pytest.mark.parametrize("expired", [False, True])
+def test_lost_phone_receipt_requires_fresh_decision_without_redial(
+    client, monkeypatch, fake, expired
+):
     fake.timeout = True
     model, path, pending = start_phone_run(client, monkeypatch)
     assert decide_run(client, path, pending, True, EDITS).status_code == 200
@@ -506,6 +509,10 @@ def test_lost_phone_receipt_requires_fresh_decision_without_redial(client, monke
     assert retry["action"]["operation_id"] == pending["action"]["operation_id"]
     assert len(fake.dials) == 1
     assert decide_run(client, path, pending, True).status_code == 409
+    if expired:
+        # 재확인 화면을 보는 사이 통화 기록까지 만료돼도 같은 작업으로 발신하지 않는다.
+        service = client.app.state.phone
+        service._discard(service.calls[UUID(pending["action"]["operation_id"])])
     assert decide_run(client, path, retry, True).status_code == 200
     wait_run(client, path, "completed")
     assert phone_result(model)["outcome"] == "unknown" and len(fake.dials) == 1
