@@ -207,6 +207,9 @@ class AgentRuntime:
         if allow_clarification:
             bindings.append(ask_user)
         self.bindings = gateway.ToolBindings(bindings)
+        self.read_bindings = gateway.ToolBindings(
+            t for t in bindings if t is ask_user or not self.specs[t.name].needs_approval
+        )
         self.checkpointer = checkpointer
         self.dispatcher = ToolDispatcher(self.specs)
         self.graph = self._build_graph()
@@ -234,8 +237,8 @@ class AgentRuntime:
         )
         builder.add_conditional_edges(
             "propose",
-            lambda state: "ask" if state.get("approval") else "skip",
-            {"ask": "approve", "skip": "reason"},
+            self._after_proposal,
+            {"ask": "approve", "read": "tools", "skip": "reason"},
         )
         builder.add_edge("approve", "execute")
         # 결과 확인이 끝날 때까지 같은 호출을 유지하고 모델에는 돌려주지 않는다.
@@ -513,7 +516,7 @@ class AgentRuntime:
                 return await gateway.invoke(
                     role=role,
                     model=self.model,
-                    tools=self.bindings,
+                    tools=self.read_bindings if trace.read_only else self.bindings,
                     messages=messages,
                     delays=self.throttle_delays,
                     budget=budget,
@@ -612,9 +615,29 @@ class AgentRuntime:
             return "ask"
         return "call" if calls else "stop"
 
+    @staticmethod
+    def _after_proposal(state: AgentState) -> Literal["ask", "read", "skip"]:
+        if state.get("approval"):
+            return "ask"
+        return "read" if pending_calls(state) else "skip"
+
     async def _propose(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
         """승인안을 만들어 저장한다. 외부 작업은 하지 않는다."""
         calls = state["messages"][-1].tool_calls
+        if runtime.context.read_only:
+            # 모델이 제공하지 않은 승인 도구를 요청해도 준비·카드 생성 전에 거절한다.
+            # 같은 응답에 포함된 조회는 아직 결과가 없는 호출만 이어서 처리한다.
+            return {
+                "messages": [
+                    ToolMessage(
+                        "조회만 요청한 실행입니다. 외부 작업을 제안하지 말고 조회 결과로 답하세요.",
+                        tool_call_id=c["id"],
+                        name=c["name"],
+                    )
+                    for c in calls
+                    if self.specs[c["name"]].needs_approval
+                ]
+            }
         call = next(c for c in calls if self.specs[c["name"]].needs_approval)
         name = call["name"]
         spec = self.specs[name]

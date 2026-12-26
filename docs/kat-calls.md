@@ -17,7 +17,8 @@ uv run --locked --env-file .env uvicorn app.playground:app --host 127.0.0.1 --po
 
 ## Hearts 호출 흐름
 
-- 전화 후 웹 조회까지 요청하려면 OpenAI 또는 Bedrock 모드에서 두 작업을 한 메시지로 보낸다. `make_phone_call`을 요청하면 Playground에 전화 초안이 표시되고 [같은 실행](interfaces.md#선택-기능--kat-전화-대행)이 승인을 기다린다. 실행당 한 번만 발신할 수 있다. 입력한 번호와 메시지, 통화 결과 요약은 선택한 대화 모델에 전달될 수 있다.
+- 전화 후 웹 조회까지 요청하려면 OpenAI 또는 Bedrock 모드에서 두 작업을 첫 메시지에 함께 적는다. [조회·요약만 요청한 경우](interfaces.md#도구-추가)에는 전화 초안이 표시되지 않는다. 통화가 필요해지면 새 메시지로 전화를 요청한다.
+- 모델이 요청한 전화의 초안은 Playground에 표시되고 [같은 실행](interfaces.md#선택-기능--kat-전화-대행)이 승인을 기다린다. 실행당 한 번만 발신할 수 있다. 입력한 번호와 메시지, 통화 결과 요약은 선택한 대화 모델에 전달될 수 있다.
 - **전화 준비** 버튼이나 `POST /phone-calls`로 직접 만든 승인안은 독립된 전화 요청으로 처리한다. `phone_number`와 `objective`는 필수이고 `conditions`, `restrictions`는 선택이다. 010, 070, 02와 국내 지역번호를 지원한다. 0507, 15XX, 해외 번호나 빈 번호는 거절한다. 서버는 공백과 하이픈 등을 제거하고 +82를 0으로 바꾼 번호를 승인안에 저장한다. 번호를 바꾸려면 취소하고 새 승인안을 만든다.
 - 수동 전화는 `POST /phone-calls/{id}/decision`에 `{"approve":true}` 또는 `{"approve":false}`를 보낸다. 서버가 보관한 요청을 한 번만 처리한다. 발신에는 승인안 ID를 중복 방지 키로 사용한다. 응답 유실 시 새로 걸지 말고 KAT 세션을 먼저 확인한다.
 - `GET /phone-calls/{id}`로 상태와 업무 결과를 조회한다. `POST /phone-calls/{id}/end`로 강제 종료를 요청한다. `finished`가 참이면 조회를 멈춘다. `COMPLETED`는 전화가 끝났다는 의미다. `result`가 없으면 예약 여부 등은 미확인이다.

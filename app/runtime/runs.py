@@ -652,7 +652,8 @@ class Run:
         ]
         rules = []
         if self.mode != "mock" and self.phone:
-            rules.append(PHONE_RULES)
+            if self.trace and not self.trace.read_only:
+                rules.append(PHONE_RULES)
             tools.append(
                 phone_tool(self.phone, stopped=self.trace.stop_requested if self.trace else None)
             )

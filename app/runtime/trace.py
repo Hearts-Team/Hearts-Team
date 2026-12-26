@@ -17,6 +17,7 @@ from app.core.logging import RunLog
 from app.core.throttling import failure_code
 from app.core.usage import UsageTracker
 
+from .intent import read_only_goal
 from .state import StepState
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,7 @@ class RunTrace:
         key_id: UUID | None = None,
     ):
         self.task = task
+        self.read_only = read_only_goal(task.goal)
         self.run_id = run_id or uuid4()
         self.log = RunLog(
             self.run_id, task.task_id, key_id=key_id, sequence=(saved or {}).get("log_sequence", 0)
