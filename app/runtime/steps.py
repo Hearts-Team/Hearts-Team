@@ -285,33 +285,42 @@ class ToolDispatcher:
         driver: StepDriver, step: StepState, policy: StepSpec, trace: RunTrace, *, execute: bool
     ) -> StepState | tuple[str, ToolOutcome]:
         """계속할 때만 체크포인트를 갱신한다. 끝나면 상위 모델에 전달할 결과를 반환한다."""
-        try:
-            remaining = step["deadline"] - time()
-            if remaining <= 0:
+        # 모든 단계가 같은 기한을 쓴다. 로그보다 안쪽에서 기한이 일으킨 취소만
+        # TimeoutError로 변환해야 사용자가 요청한 취소와 구별할 수 있다.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + (step["deadline"] - time())
+
+        def within_deadline() -> asyncio.Timeout:
+            if deadline <= loop.time():
                 raise TimeoutError
-            async with asyncio.timeout(remaining):
-                if execute:
-                    with trace.log.phase("action", step=step["steps"]):
+            return asyncio.timeout_at(deadline)
+
+        try:
+            if execute:
+                with trace.log.phase("action", step=step["steps"]):
+                    async with within_deadline():
                         await driver.act_one()
-                    trace.raise_if_stopped()
-                    with trace.log.phase("verify", step=step["steps"]):
-                        finished = driver.verify_one()
-                    if not finished:
-                        return {**step, "action": None, "verified": step["verified"] + 1}
-                else:
-                    if step["steps"] >= policy.max_steps:
-                        raise StepStop("step_limit")
-                    with trace.log.phase("plan", step=step["steps"] + 1):
+                trace.raise_if_stopped()
+                with trace.log.phase("verify", step=step["steps"]):
+                    finished = driver.verify_one()
+                if not finished:
+                    return {**step, "action": None, "verified": step["verified"] + 1}
+            else:
+                if step["steps"] >= policy.max_steps:
+                    raise StepStop("step_limit")
+                with trace.log.phase("plan", step=step["steps"] + 1):
+                    async with within_deadline():
                         action = await driver.plan_one()
-                    trace.raise_if_stopped()
-                    if action is not None:
-                        # 행동을 보내기 전에 한도를 차감하고 종류만 저장한다.
-                        return {
-                            **step,
-                            "action": action,
-                            "steps": step["steps"] + 1,
-                            "model_calls": driver.model_calls,
-                        }
+                trace.raise_if_stopped()
+                if action is not None:
+                    # 행동을 보내기 전에 한도를 차감하고 종류만 저장한다.
+                    return {
+                        **step,
+                        "action": action,
+                        "steps": step["steps"] + 1,
+                        "model_calls": driver.model_calls,
+                    }
+            async with within_deadline():
                 result = await driver.finish(None)
         except (StepStop, TimeoutError) as exc:
             trace.raise_if_stopped()

@@ -1,4 +1,5 @@
 import asyncio
+from time import time
 from typing import Annotated
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -17,6 +18,7 @@ from app.contracts.interfaces import StepDriver, StepSpec, ToolSpec
 from app.core import throttling
 from app.core.config import BEDROCK_THROTTLE_DELAYS
 from app.runtime import AgentRuntime, graph
+from app.runtime.steps import ToolDispatcher
 from app.runtime.trace import RunTrace
 
 
@@ -554,6 +556,49 @@ def test_stop_request_blocks_next_call_after_late_result(task, late):
         asyncio.run(runtime.run(task, trace=trace))
     assert calls == (["model"] if late == "model" else ["model", "tool"])
     assert events[-1].event_type == "task_cancelled"
+
+
+@pytest.mark.parametrize("stage", ["plan", "action"])
+@pytest.mark.parametrize("reason", ["deadline", "cancel", "expired"])
+def test_step_deadline_and_cancel_are_distinct(task, run_logs, stage, reason):
+    async def scenario():
+        entered = asyncio.Event()
+
+        async def block():
+            entered.set()
+            await asyncio.Future()
+
+        trace = RunTrace(task, None)
+        driver = Mock(spec=StepDriver)
+        driver.plan_one.side_effect = driver.act_one.side_effect = block
+        driver.finish.return_value = ("중단", ToolOutcome.FAILED)
+        policy = StepSpec(create=Mock(), max_steps=2, timeout=10)
+        seconds = {"deadline": 0.05, "cancel": 10, "expired": -1}[reason]
+        step = {"steps": int(stage == "action"), "deadline": time() + seconds}
+        work = asyncio.create_task(
+            ToolDispatcher.tick(driver, step, policy, trace, execute=stage == "action")
+        )
+        if reason == "cancel":
+            await entered.wait()
+            trace.stop_requested.set()
+            work.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await work
+            driver.finish.assert_not_awaited()
+        else:
+            assert await work == ("중단", ToolOutcome.FAILED)
+            driver.finish.assert_awaited_once_with("timeout")
+        assert entered.is_set() == (reason != "expired")
+        driver.verify_one.assert_not_called()
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=3))
+    start, end = [event for event in run_logs() if event["stage"] == stage]
+    assert start["status"] == "started" and start["call_id"] == end["call_id"]
+    assert start["step"] == end["step"] == 1
+    if reason == "cancel":
+        assert end["status"] == "cancelled" and "error_code" not in end
+    else:
+        assert end["status"] == "failed" and end["error_code"] == "TIMEOUT"
 
 
 @pytest.mark.parametrize("stage", ["plan", "done", "act", "timeout"])
