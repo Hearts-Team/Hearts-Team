@@ -466,7 +466,7 @@ def test_retry_uses_remaining_budget_and_does_not_sleep_outside_the_queue(monkey
     asyncio.run(scenario())
 
 
-def test_long_retry_after_distinguishes_failed_retry_from_zero_sends_in_sse(aws_client):
+def test_long_retry_after_distinguishes_failed_retry_from_zero_sends_in_sse(aws_client, run_logs):
     converse = aws_client.return_value.converse
     converse.side_effect = ClientError(
         {"ResponseMetadata": {"HTTPStatusCode": 429, "HTTPHeaders": {"Retry-After": "120"}}},
@@ -492,6 +492,11 @@ def test_long_retry_after_distinguishes_failed_retry_from_zero_sends_in_sse(aws_
                 assert summary["bedrock"]["total_requests"] == 1
                 assert summary["bedrock_timing"]["sdk_response_ms"] > 0
     converse.assert_called_once()
+    attempts = [e for e in run_logs() if e["stage"] == "llm"]
+    assert [(e["attempt"], e["status"], e["error_code"]) for e in attempts] == [
+        (1, "throttled", "BEDROCK_THROTTLED"),
+        (0, "queue_timeout", "QUEUE_TIMEOUT"),
+    ]
 
 
 def test_bedrock_region_and_model_overrides(aws_client, monkeypatch):

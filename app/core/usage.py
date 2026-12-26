@@ -25,6 +25,7 @@ from .key_usage import Counts, today
 from .logging import RunLog, Stage
 from .pricing import PRICES
 from .quota import QuotaManager, QuotaSubject
+from .throttling import failure_code
 
 
 def _count(value) -> bool:
@@ -403,6 +404,7 @@ async def transmission(model, messages, options):
         raise
     except Exception as exc:
         status = "throttled" if is_throttled(exc) else "failed"
+        error_code = failure_code(exc)
         raise
     finally:
         if tracker.timing is not None:

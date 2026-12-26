@@ -90,6 +90,8 @@ uv run --locked pytest -q -m 'not runtime_db' tests/runtime/test_logging.py --lo
 3. 같은 `call_id`로 시작과 종료를 짝짓고 `parent_call_id`로 상위 호출을 찾습니다. 승인 ID는 해당 도구의 상위 ID입니다. 단계형 도구는 `plan`, `action`, `verify`와 단계 번호 `step`을 남깁니다. 재관찰은 `tool.reopened`입니다. 브라우저의 구체적인 중단 사유는 같은 상위 ID의 [browser_use 요약](development.md#브라우저-실행과-진단)에서 확인합니다.
 4. `duration_ms`와 `error_code`로 지연·실패 지점을 확인합니다. 도구 반환과 외부 반영 여부는 각각 `status`와 `tool_outcome`으로 구분합니다. 실행 중 프로세스가 강제로 종료되면 마지막 저장 이후 순번이 반복될 수 있습니다. 복원마다 새로 발급하는 `segment_id`와 시각을 함께 보세요. 종료 로그가 없으면 결과는 미확인입니다.
 
+같은 모델 호출을 재시도하면 `llm` 로그에 시도별로 `attempt`와 실패 원인이 남습니다. 예를 들어 첫 전송이 503으로 실패하고 두 번째에 성공하면 첫 로그에만 `MODEL_UNAVAILABLE`이 기록됩니다. 요청 제한은 `OPENAI_THROTTLED` 또는 `BEDROCK_THROTTLED`로 표시하고, 재시도 한도를 소진하면 상위 `model`·`task`에 `RETRY_EXHAUSTED`가 남습니다. [공통 분류](../app/core/throttling.py)에 대응하는 코드가 없는 실패는 `unknown`으로 기록합니다. 제공자의 오류 원문은 저장하지 않습니다.
+
 ## 키별 모델 사용량
 
 Playground와 API에서는 [키별 사용량 조회](developer-api.md#api-키별-모델-사용량)를 사용합니다. 아래 명령은 진단 로그를 분석할 때만 쓰며, 두 집계의 가명은 서로 다릅니다.
