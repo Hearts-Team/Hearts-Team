@@ -2,11 +2,12 @@
 
 import os
 import sqlite3
+from contextlib import closing
 from dataclasses import asdict, dataclass, fields
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from threading import Lock
-from uuid import UUID, uuid5
+from uuid import UUID, uuid4, uuid5
 
 from pydantic import BaseModel, Field
 
@@ -124,11 +125,33 @@ class UsageLedger:
                 self._db = None
                 self._cleaned = None
 
+    def _open(self) -> sqlite3.Connection:
+        if self.path:
+            self.path.touch(mode=0o600, exist_ok=True)
+        return sqlite3.connect(self.path or ":memory:", timeout=2, check_same_thread=False)
+
+    def check_writable(self) -> None:
+        """운영 집계와 같은 SQL로 검사하되 보관 기한 정리와 커밋은 하지 않는다."""
+        if self.path is None:
+            raise ValueError("persistent usage ledger required")
+        with closing(self._open()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(_CREATE)
+            db.execute(
+                _UPSERT,
+                dict(
+                    day=today().isoformat(),
+                    subject=uuid4().hex,
+                    region="probe",
+                    model="probe",
+                    **asdict(Counts(requests=1)),
+                ),
+            )
+            db.rollback()
+
     def _connection(self, now: date) -> sqlite3.Connection:
         if self._db is None:
-            if self.path:
-                self.path.touch(mode=0o600, exist_ok=True)
-            self._db = sqlite3.connect(self.path or ":memory:", timeout=2, check_same_thread=False)
+            self._db = self._open()
         db = self._db
         if self._cleaned != now:
             with db:

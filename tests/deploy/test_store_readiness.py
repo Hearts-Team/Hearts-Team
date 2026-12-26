@@ -1,0 +1,72 @@
+"""배포 전 검사만 실행한다. 외부 DB와 모델은 사용하지 않는다."""
+
+import sqlite3
+from contextlib import closing
+from uuid import uuid4
+
+import pytest
+import sqlalchemy as sa
+
+from app import deploy_check
+from app.core.budget import DailyLimit, Reservation
+from app.core.developer_keys import keys
+from app.core.key_usage import Counts, UsageLedger, today
+
+
+@pytest.fixture
+def shared(monkeypatch, tmp_path):
+    path = tmp_path / "budget.sqlite"
+    monkeypatch.setenv("PLAYGROUND_MODE", "shared")
+    monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(path))
+    monkeypatch.setenv("HEARTS_LLM_DAILY_USD", "0")
+    monkeypatch.setenv("HEARTS_LLM_BACKGROUND_USD", "0")
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'keys.sqlite'}")
+    keys.create(engine)
+    monkeypatch.setattr(deploy_check, "key_database", lambda: engine)
+    return engine, path
+
+
+def test_zero_budget_preserves_spend_holds_and_usage(shared, capsys):
+    _, path = shared
+    # 첫 기동도 허용하며 활성 키, 사용 가능한 예산, 기존 원장이 필요하지 않다.
+    deploy_check.main()
+    Reservation.reserve(
+        path, uuid4(), 42, run_limit=None, background=False, daily=[DailyLimit("server", 100)]
+    )
+    usage = UsageLedger()
+    try:
+        usage.record(uuid4(), today(), "test", "example", Counts(requests=2, cost_nano=7))
+    finally:
+        usage.close()
+
+    def snapshot():
+        with closing(sqlite3.connect(path)) as budget, closing(sqlite3.connect(usage.path)) as db:
+            return list(budget.iterdump()), list(db.iterdump())
+
+    before = snapshot()
+    deploy_check.main()
+    assert snapshot() == before
+    assert "DEPLOY_CHECK_OK" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("stage", ["key_database", "budget_ledger", "usage_ledger"])
+def test_unavailable_store_fails_without_details(shared, stage):
+    engine, path = shared
+    if stage == "key_database":
+        keys.drop(engine)
+    elif stage == "budget_ledger":
+        path.mkdir()
+    else:
+        path.with_suffix(".sqlite.usage").write_bytes(b"not a database")
+    with pytest.raises(SystemExit) as failed:
+        deploy_check.main()
+    assert failed.value.code == f"DEPLOY_CHECK_FAILED {stage}"
+
+
+def test_off_does_not_require_shared_stores(monkeypatch):
+    monkeypatch.delenv("DEVELOPER_KEYS_DATABASE_URL", raising=False)
+    monkeypatch.setenv("PLAYGROUND_MODE", "off")
+    deploy_check.main()
+    monkeypatch.setenv("PLAYGROUND_MODE", "shared")
+    with pytest.raises(SystemExit, match="DEPLOY_CHECK_FAILED key_database"):
+        deploy_check.main()

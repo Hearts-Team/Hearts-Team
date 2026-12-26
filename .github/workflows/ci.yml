@@ -135,6 +135,23 @@ jobs:
           cp docker-compose.yml "$RUNNER_TEMP/hearts/stage/"
           cd "$RUNNER_TEMP/hearts"
           trap 'docker compose --project-directory "$PWD" -f "$GITHUB_WORKSPACE/docker-compose.yml" --profile db --profile browser down --volumes' EXIT
+          # Run the shared deployment check against an empty, disposable key table.
+          export PLAYGROUND_MODE=shared PLAYGROUND_HOST=192.0.2.10
+          export PLAYGROUND_PROXY_KEY="$(openssl rand -hex 32)"
+          key_password=$(openssl rand -hex 32)
+          export DEVELOPER_KEYS_DATABASE_URL="postgresql+psycopg://hearts_keys:$key_password@db/agent"
+          fixture=(docker compose --project-directory "$PWD" -f stage/docker-compose.yml --profile db)
+          "${fixture[@]}" up -d --wait db
+          {
+            docker run --rm -i --network none "$API_IMAGE" /service/.venv/bin/python - <<'PY'
+          from sqlalchemy.schema import CreateTable
+          from sqlalchemy.dialects import postgresql
+          from app.core.developer_keys import keys
+          print(CreateTable(keys).compile(dialect=postgresql.dialect()), ";")
+          PY
+            echo "CREATE ROLE hearts_keys LOGIN PASSWORD '$key_password';"
+            echo "GRANT SELECT, UPDATE (last_used_at) ON developer_keys TO hearts_keys;"
+          } | "${fixture[@]}" exec -T db psql -X -q -v ON_ERROR_STOP=1 -U agent -d agent
           bash "$GITHUB_WORKSPACE/deploy/rollout.sh" "$API_IMAGE" stage/docker-compose.yml
           docker compose --profile browser exec -T browser /service/.venv/bin/python - <<'PY'
           from playwright.sync_api import sync_playwright
@@ -146,7 +163,15 @@ jobs:
               browser.close()
           PY
           curl -fsS http://127.0.0.1:8000/health | jq -e '.status == "ok"'
-          docker compose exec -T db sh -ec 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U agent -d agent -Atc "SELECT 1"' | grep -qx 1
+          docker compose --profile db exec -T db sh -ec 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U agent -d agent -Atc "SELECT 1"' | grep -qx 1
+          # Read-only access is insufficient: successful logins update last_used_at.
+          docker compose --profile db exec -T db psql -X -v ON_ERROR_STOP=1 -U agent -d agent \
+            -c 'REVOKE UPDATE (last_used_at) ON developer_keys FROM hearts_keys'
+          if docker compose exec -T api /service/.venv/bin/python -m app.deploy_check 2>check.err; then
+            echo 'Missing key update permission was not detected' >&2
+            exit 1
+          fi
+          grep -Fxq 'DEPLOY_CHECK_FAILED key_database' check.err
       - name: Verify developer OpenAPI from the tested image
         id: swagger
         run: |
