@@ -6,13 +6,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from functools import lru_cache
-from typing import TypeGuard
-
-from botocore.exceptions import ClientError
-from openai import RateLimitError
 
 from .config import (
     BEDROCK_CONCURRENCY,
@@ -22,43 +16,12 @@ from .config import (
     BEDROCK_QUEUE_TIMEOUT,
     BEDROCK_THROTTLE_DELAYS,
 )
+from .llm_recovery import is_throttled as is_throttled
+from .llm_recovery import retry_after as retry_after
 
 
 class BedrockQueueTimeout(TimeoutError):
     """호출을 시작하기 전에 대기 한도를 초과했다."""
-
-
-def is_throttled(exc: BaseException | None) -> TypeGuard[ClientError | RateLimitError]:
-    if isinstance(exc, RateLimitError):
-        # 결제 한도 초과는 대기해도 해소되지 않는다.
-        permanent = {"insufficient_quota", "billing_hard_limit_reached"}
-        return exc.code not in permanent and exc.type not in permanent
-    return (
-        isinstance(exc, ClientError)
-        and exc.operation_name
-        in {"Converse", "ConverseStream", "InvokeModel", "InvokeModelWithResponseStream"}
-        and (
-            exc.response.get("Error", {}).get("Code") == "ThrottlingException"
-            or exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 429
-        )
-    )
-
-
-def retry_after(exc: ClientError | RateLimitError) -> float:
-    headers = (
-        exc.response.headers
-        if isinstance(exc, RateLimitError)
-        else exc.response.get("ResponseMetadata", {}).get("HTTPHeaders", {})
-    )
-    value = str(headers.get("retry-after", headers.get("Retry-After", ""))).strip()
-    if not value:
-        return 0
-    try:
-        if value.replace(".", "", 1).isdecimal():
-            return float(value)
-        return max(0, (parsedate_to_datetime(value) - datetime.now(UTC)).total_seconds())
-    except (ValueError, TypeError, OverflowError):
-        return 0
 
 
 @dataclass

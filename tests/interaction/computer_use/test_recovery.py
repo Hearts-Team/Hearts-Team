@@ -5,8 +5,10 @@ import json
 import tempfile
 from pathlib import Path
 
+import httpx
 import pytest
 from botocore.exceptions import ClientError
+from openai import InternalServerError
 
 from app.interaction.computer_use import agent
 from app.interaction.computer_use.actions import NextStep, explicit_filter
@@ -205,6 +207,20 @@ def test_browser_queue_timeout_stops_before_retry():
     with pytest.raises(agent.StopBrowsing, match="model_queue_timeout"):
         asyncio.run(planner.choose(page(), [], "open"))
     assert planner.calls == 1
+
+
+def test_openai_browser_outage_retries_planning_without_repeating_action(monkeypatch):
+    async def no_wait(_):
+        pass
+
+    monkeypatch.setattr(agent.asyncio, "sleep", no_wait)
+    unavailable = InternalServerError(
+        "offline", response=httpx.Response(503, request=httpx.Request("POST", URL)), body=None
+    )
+    model = Script(unavailable, tool("NextStep", action="done"))
+    result, actions, _ = exercise([page(text="found")], model=model)
+    assert result["status"] == "observed" and len(actions) == 1
+    assert not model.replies
 
 
 def test_retry_counts_against_planner_budget_and_never_retries_iam():

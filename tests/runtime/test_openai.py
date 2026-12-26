@@ -220,6 +220,8 @@ def test_default_terra_round_trip_with_tool_and_usage(client, api):
     [
         (429, "rate_limit_exceeded", "RETRY_EXHAUSTED"),
         (429, "insufficient_quota", "OPENAI_QUOTA"),
+        (429, "billing_hard_limit_reached", "OPENAI_QUOTA"),
+        (503, "service_unavailable", "MODEL_UNAVAILABLE"),
         (401, "invalid_api_key", "OPENAI_ACCESS"),
         (404, "model_not_found", "OPENAI_ACCESS"),
     ],
@@ -267,6 +269,54 @@ def test_transient_limit_retries_only_the_model_step(client, api, monkeypatch, t
         assert (
             dict(db.execute("SELECT bucket, amount FROM spend"))["run:" + result["run_id"]] == 64000
         )
+
+
+def test_openai_outage_after_tool_retries_only_the_answer(client, api, monkeypatch):
+    monkeypatch.setattr("app.runtime.runs.BEDROCK_THROTTLE_DELAYS", (0,))
+    monkeypatch.setattr("app.core.throttling.random.random", lambda: 0.0)
+    sent, responses = api
+    responses.extend(
+        [
+            response(call("get_schedule", day="화요일")),
+            {"status_code": 503, "json": {"error": {"message": "offline-test"}}},
+            response(message("회의")),
+        ]
+    )
+    result = run(client)
+    assert result["status"] == "completed" and len(result["lookups"]) == 1
+    assert len(sent) == 3 and sent[1]["input"] == sent[2]["input"]
+    usage = result["summary"]["bedrock"]
+    assert usage["retries"] == 1 and usage["agent_calls"] == 2
+    assert usage["estimated_cost_usd"] is None  # 503은 과금 여부를 모른다.
+
+
+def test_openai_mail_retry_uses_same_role_and_respects_server_delay(client, api, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.proactivity.detection import Meaning, ask, track_usage
+
+    monkeypatch.setenv("HEARTS_LLM_MODELS", '{"mail_classify":"luna"}')
+    sent, responses = api
+    responses.extend(
+        [
+            {
+                "status_code": 503,
+                "headers": {"retry-after-ms": "2500"},
+                "json": {"error": {"message": "offline-test"}},
+            },
+            response(
+                call("Meaning", steering=False, needed=True, what="일정", clues="", deadline=None)
+            ),
+        ]
+    )
+    wait = AsyncMock()
+    with track_usage() as usage:
+        answer = asyncio.run(ask(None, Meaning, [("human", "일정")], wait))
+    assert answer.what == "일정"
+    wait.assert_awaited_once_with(2.5)
+    assert [r["model"] for r in sent] == ["gpt-6-luna"] * 2
+    assert usage.summary().roles[0].role == "mail_classify"
+    assert usage.summary().retries == 1
 
 
 def test_truncated_tool_is_never_executed(client, api):

@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from .bedrock_limiter import WaitBudget
 from .config import BEDROCK_THROTTLE_DELAYS, ModelRole, ModelRoutes
-from .throttling import retry_throttled
+from .throttling import retry_model
 from .usage import UsageTracker, active_usage, model_step, using
 
 
@@ -93,9 +93,7 @@ async def invoke(
             options.setdefault("max_tokens", model.max_tokens)
         bindings = tools if isinstance(tools, ToolBindings) else ToolBindings(tools)
         chain = bindings.bind(chat)
-        return await retry_throttled(
-            lambda: chain.ainvoke(messages, **options), delays, budget=budget
-        )
+        return await retry_model(lambda: chain.ainvoke(messages, **options), delays, budget=budget)
 
 
 async def structured[T: BaseModel](
@@ -111,7 +109,7 @@ async def structured[T: BaseModel](
     with step(role, context):
         chat = await resolve(role, model)
         chain = chat.with_structured_output(schema)
-        result = await retry_throttled(lambda: chain.ainvoke(messages, **options), delays)
+        result = await retry_model(lambda: chain.ainvoke(messages, **options), delays)
         if not isinstance(result, schema):
             raise RuntimeError("구조화된 모델 응답이 없습니다.")
         return result
@@ -139,4 +137,4 @@ async def stream(
                 received = True
                 on_chunk(chunk)
 
-        await retry_throttled(read, delays, budget=budget, can_retry=lambda: not received)
+        await retry_model(read, delays, budget=budget, can_retry=lambda: not received)

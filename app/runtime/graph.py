@@ -94,6 +94,8 @@ def model_failure(exc: Exception, default: str) -> str:
             return "모델에 요청을 보낼 차례를 기다리다 대기 한도에 도달했어요. 잠시 후 다시 시도해 주세요."
         case "RETRY_EXHAUSTED":
             return "모델 요청 제한으로 더 이상 재시도할 수 없어요. 잠시 후 다시 시도해 주세요."
+        case "MODEL_UNAVAILABLE":
+            return "모델 응답을 받는 중에 문제가 생겼습니다. 잠시 후 다시 시도해 주세요."
         case "OPENAI_ACCESS":
             return "서버의 OpenAI API 키와 모델 사용 권한을 확인해 주세요."
         case "OPENAI_QUOTA":

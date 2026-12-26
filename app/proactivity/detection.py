@@ -12,8 +12,6 @@ from datetime import datetime
 from enum import StrEnum
 from zoneinfo import ZoneInfo
 
-from botocore.exceptions import ClientError, HTTPClientError
-from botocore.exceptions import ConnectionError as BotoConnectionError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.runnables import Runnable
 from pydantic import (
@@ -27,9 +25,10 @@ from pydantic import (
 
 from app.contracts import Event
 from app.core import gateway
-from app.core.bedrock_limiter import BedrockQueueTimeout, defer_retry, is_throttled, wait_scope
+from app.core.bedrock_limiter import BedrockQueueTimeout, defer_retry, wait_scope
 from app.core.budget import BudgetExceeded
 from app.core.config import ModelRole
+from app.core.llm_recovery import Failure, classify, diagnostic_code, retry_after
 from app.core.usage import UsageTracker, active_usage, using
 
 logger = logging.getLogger(__name__)
@@ -198,22 +197,6 @@ def screen(
 RETRY_DELAYS = (1, 2, 4)
 FORMAT_RETRIES = 1
 
-# 어떤 소식을 보내도 똑같이 실패하는 장애.
-OUTAGE_CODES = {"ThrottlingException", "ServiceUnavailableException", "ModelNotReadyException"}
-# 장애일 수도, 그 소식을 처리하다 난 오류일 수도 있는 실패.
-UNCLEAR_CODES = {"InternalServerException", "ModelTimeoutException", "ModelErrorException"}
-DIAGNOSTIC_CODES = (
-    OUTAGE_CODES
-    | UNCLEAR_CODES
-    | {
-        "AccessDeniedException",
-        "ExpiredTokenException",
-        "ValidationException",
-        "ResourceNotFoundException",
-        "UnrecognizedClientException",
-    }
-)
-
 
 def plausible(at: datetime | None) -> datetime | None:
     """달력에 있을 법한 시각만 남긴다. 0001년 같은 값은 시간대를 바꾸다 오류가 나 뒤의 소식까지 막는다."""
@@ -351,24 +334,7 @@ def _messages(notice: Notice) -> list[tuple[str, str]]:
 def _error_code(error: Exception) -> str:
     if isinstance(error, BudgetExceeded):
         return f"budget_{error}"
-    if isinstance(error, ClientError):
-        code = error.response.get("Error", {}).get("Code")
-        return code if isinstance(code, str) and code in DIAGNOSTIC_CODES else "ClientError"
-    return type(error).__name__
-
-
-def _is_outage(error: Exception) -> bool:
-    # BedrockQueueTimeout은 채팅과 브라우저가 자리를 모두 쓰고 있어 보내지 못한 것이다.
-    return (
-        isinstance(error, (BotoConnectionError, BedrockQueueTimeout))
-        or is_throttled(error)
-        or _error_code(error) in OUTAGE_CODES
-    )
-
-
-def _is_unclear(error: Exception) -> bool:
-    # HTTPClientError는 연결한 뒤에 답이 늦거나 끊긴 것이다.
-    return isinstance(error, HTTPClientError) or _error_code(error) in UNCLEAR_CODES
+    return diagnostic_code(error)
 
 
 def _format_problem(error: Exception | None, schema: type[BaseModel]) -> str:
@@ -401,12 +367,14 @@ async def _send(asker: Runnable, messages, delays: Iterator[float], sleep: Sleep
         try:
             return await asker.ainvoke(messages)
         except Exception as error:
-            waitable = _is_outage(error) or _is_unclear(error)
+            failure = classify(error)
+            waitable = failure.retryable or isinstance(error, BedrockQueueTimeout)
             delay = next(delays, None) if waitable else None
             if delay is None:
                 raise
+            delay = max(delay, retry_after(error))
             if sleep is asyncio.sleep:
-                jitter = random.random() if is_throttled(error) else 0
+                jitter = random.random() if failure is Failure.THROTTLED else 0
                 await defer_retry(delay, jitter=jitter, fallback=sleep)
             else:
                 await sleep(delay)
@@ -418,9 +386,10 @@ async def _blame(asker: Runnable, error: Exception, sleep: Sleep) -> UnknownReas
     모델 ID가 틀려도, 입력이 너무 길어도 같은 ValidationException이 온다. 오류의 문구는 정해진
     값이 아니어서 언제든 바뀔 수 있으므로, 짧은 입력을 보내 그것도 실패하는지로 가린다.
     """
-    if _error_code(error) == "ValidationException":
+    kind = classify(error)
+    if kind is Failure.REJECTED:
         reason = UnknownReason.REJECTED
-    elif _is_unclear(error):
+    elif kind is Failure.UNCLEAR:
         reason = UnknownReason.NO_RESPONSE
     else:
         raise ModelUnavailable(_error_code(error)) from error
