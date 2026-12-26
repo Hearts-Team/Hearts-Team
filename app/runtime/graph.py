@@ -267,6 +267,7 @@ class AgentRuntime:
         saved = await self.graph.aget_state(config)
         trace.raise_if_stopped()
         if saved.values:
+            trace.restore_progress(saved.values.get("progress"))
             graph_input = None
             trace.recovering = "execute" in saved.next
             if answer is not None and "clarify" in saved.next:
@@ -598,7 +599,7 @@ class AgentRuntime:
                 update["clarification"] = question.model_dump(mode="json")
                 update["question_count"] = count
                 break
-        return update
+        return runtime.context.with_progress(update)
 
     def _route(self, state: AgentState) -> Literal["call", "ask", "clarify", "stop"]:
         """모델이 도구를 요청한 경우에만 이동한다. 승인이 필요하면 먼저 승인안을 만든다."""
@@ -734,7 +735,7 @@ class AgentRuntime:
                     if self._uncertain(result) and spec.recover:
                         result = await self._attempt(trace, spec, action, check=True)
                 if self._uncertain(result) and not retry:
-                    return self._reconfirm(approval, "unknown_outcome")
+                    return trace.with_progress(self._reconfirm(approval, "unknown_outcome"))
         elif approval.recovery_reason == "unknown_outcome":
             # 거절이나 만료는 추가 시도만 막는다. 최초 요청의 결과는 여전히 모른다.
             result = self._unknown_result(action)
@@ -755,7 +756,7 @@ class AgentRuntime:
             tool_call_id=call_id,
             name=action.tool_name,
         )
-        return {"messages": [message], "approval": None}
+        return trace.with_progress({"messages": [message], "approval": None})
 
     @staticmethod
     def _reconfirm(

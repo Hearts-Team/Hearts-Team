@@ -56,6 +56,17 @@ def serve(pipe, calls, cut):
     # 외부 요청을 보낸 뒤 응답을 잃으면 결과를 확인할 수 없는 도구다.
     spec = replace(bank.spec(recover=False), revise=lambda args, edits: args | edits)
     model = script([call(amount=3)], "done") if cut else script("done")
+    if cut == "after_tool":
+        invoke = model.ainvoke
+
+        async def block_after_tool(*args, **kwargs):
+            if invoke.await_count:
+                # 두 번째 판단에 들어왔으므로 승인 도구의 결과가 이미 동기 저장됐다.
+                pipe.send(cut)
+                await asyncio.Future()
+            return await invoke(*args, **kwargs)
+
+        model.ainvoke = block_after_tool
     patch = pytest.MonkeyPatch()
     if cut not in {"answer_failed", "answer_saved", "answer_resume"}:
         use(patch, model, spec)
@@ -250,6 +261,7 @@ def test_new_run_survives_crash_immediately_after_202(postgres, tmp_path):
         pytest.param("after", True, id="after-approve"),
         pytest.param("after", False, id="after-reject"),
         pytest.param("in_tool", True, id="in-tool"),
+        pytest.param("after_tool", True, id="after-tool"),
     ],
 )
 def test_decision_survives_crash(postgres, tmp_path, approve, cut):
@@ -281,7 +293,7 @@ def test_decision_survives_crash(postgres, tmp_path, approve, cut):
     (saved,) = postgres.execute(
         "SELECT value FROM runtime.store WHERE prefix = 'runs' AND key = %s", (run_id,)
     ).fetchone()
-    assert len(calls.read_text().splitlines()) == (1 if cut == "in_tool" else 0)
+    assert len(calls.read_text().splitlines()) == (1 if cut in {"in_tool", "after_tool"} else 0)
     assert saved["waiting"] == (cut == "before")
     expected = "approved" if approve else "rejected"
     assert saved["approval"]["status"] == ("pending" if cut == "before" else expected)
@@ -291,7 +303,7 @@ def test_decision_survives_crash(postgres, tmp_path, approve, cut):
             assert wait_for(client, path, "waiting_approval") == pending
             assert calls.read_text() == ""
             assert client.post(path + "/decision", json=decision).status_code == 200
-        elif approve:
+        elif approve and cut != "after_tool":
             current = wait_for(client, path, "waiting_approval")
             assert current["approval_id"] != pending["approval_id"]
             assert current["status"] == "pending"
@@ -311,9 +323,21 @@ def test_decision_survives_crash(postgres, tmp_path, approve, cut):
         assert final["action"]["operation_id"] == pending["action"]["operation_id"]
         assert client.post(path + "/decision", json=decision).status_code == 409
         if approve:
-            result = client.get(path).raise_for_status().json()["result_preview"]
-            (field,) = result["fields"]
+            view = client.get(path).raise_for_status().json()
+            (field,) = view["result_preview"]["fields"]
             assert field["outcome"] == ("unknown" if cut == "in_tool" else "succeeded")
+            if cut == "after_tool":
+                assert saved["trace"]["tool_calls"] == 0
+                assert view["summary"]["tool_calls"] == field["call_index"] == 1
+                # 결과 공개 후 복구 기록 정리가 끝나야 내 활동에 저장된다.
+                deadline = time.monotonic() + 10
+                while not (
+                    items := client.get("/runs/activities").raise_for_status().json()["items"]
+                ):
+                    assert time.monotonic() < deadline, "복원한 실행의 활동 저장 시간 초과"
+                    time.sleep(0.02)
+                (item,) = items
+                assert [a["outcome"] for a in item["actions"]] == ["succeeded"]
 
     sent = [json.loads(line) for line in calls.read_text().splitlines()]
     operation = pending["action"]["operation_id"]

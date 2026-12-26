@@ -57,6 +57,7 @@ from .demo import DemoModel, schedule_answer, schedule_day, schedule_tool
 from .graph import AgentRuntime, model_failure
 from .previews import RunPreviews
 from .routing import calculate
+from .state import RunProgress
 from .trace import RunTrace
 
 logger = logging.getLogger(__name__)
@@ -223,6 +224,7 @@ class Run:
         self.storage = storage or memory_storage()
         self.mode = mode
         self.events: list[str] = []
+        self._event_offset = 0
         self.summary: AgentEvent | None = None
         self.previews = RunPreviews()
         self.trace: RunTrace | None = None
@@ -288,7 +290,12 @@ class Run:
 
     def _trace(self, saved=None) -> RunTrace:
         return RunTrace(
-            self.task, self._record, run_id=self.id, saved=saved, key_id=self.log_key_id
+            self.task,
+            self._record,
+            run_id=self.id,
+            saved=saved,
+            key_id=self.log_key_id,
+            progress=self,
         )
 
     def _launch(self, *, restoring: bool = False) -> None:
@@ -464,6 +471,27 @@ class Run:
     def _lookup(self, day: str, result: str) -> None:
         self.lookups.append(Lookup(input={"day": day}, output=result))
 
+    def capture_progress(self) -> RunProgress:
+        # 마지막 실행 기록 이후의 추적·검색 이벤트만 남긴다. 음성·화면은 제외한다.
+        return RunProgress(
+            trace=self.trace.snapshot(),
+            event_offset=self._event_offset,
+            events=self._saved_events(self._event_offset),
+            previews=self.previews.model_dump(mode="json"),
+            lookups=[item.model_dump(mode="json") for item in self.lookups],
+            search=self.search.model_dump(mode="json") if self.search else None,
+        )
+
+    def restore_progress(self, progress: RunProgress) -> None:
+        # 이미 기록한 이벤트는 다시 보내지 않는다. 화면 정보는 같은 시점의 값으로 교체한다.
+        offset = max(0, len(self.events) - progress["event_offset"])
+        self.events.extend(progress["events"][offset:])
+        self.previews.restore(progress["previews"])
+        self.lookups = [Lookup.model_validate(item) for item in progress["lookups"]]
+        search = progress["search"]
+        self.search = web_search.SearchPreview.model_validate(search) if search else None
+        self.changed.set()
+
     async def _stored(self, expected: dict) -> bool | None:
         """쓰기 응답만 유실됐을 수 있다. 같은 ID의 다른 단계는 성공으로 보지 않는다."""
         try:
@@ -497,9 +525,16 @@ class Run:
                     self.trace.log.event("checkpoint", "failed", error_code="SAVE_FAILED")
                 raise
 
-    def _recovery_record(self) -> RunRecord:
+    def _saved_events(self, start: int = 0) -> list[str]:
         # 재시작하면 최종 답변을 처음부터 다시 만들므로 전송하던 음성은 저장하지 않는다.
-        voice = (i for i, e in enumerate(self.events) if e.startswith("event: sentence\n"))
+        voice = (
+            i
+            for i in range(start, len(self.events))
+            if self.events[i].startswith("event: sentence\n")
+        )
+        return self.events[start : next(voice, None)]
+
+    def _recovery_record(self) -> RunRecord:
         return RunRecord(
             run_id=self.id,
             request_id=self.request_id,
@@ -513,7 +548,7 @@ class Run:
             answer=self.answer,
             waiting=self.waiting,
             previews=self.previews,
-            events=self.events[: next(voice, None)],
+            events=self._saved_events(),
             lookups=self.lookups,
             search=self.search,
             trace=self.trace.snapshot() if self.trace else None,
@@ -801,6 +836,7 @@ class Run:
                 else None
             )
             try:
+                self._event_offset = len(self.events)
                 result = await agent.run(
                     self.task.model_copy(update={"constraints": [*self.task.constraints, *rules]}),
                     trace=self.trace,

@@ -177,6 +177,10 @@ class UsageTracker:
         # SDK 객체는 요청 안에서만 재사용하고 체크포인트에는 저장하지 않는다.
         self.clients = {}
         self.background = background
+        self.restore_totals(saved)
+
+    def restore_totals(self, saved: dict | None) -> None:
+        """진행 시점의 합계만 복원한다. 실행 중인 원장, 한도, 모델 설정은 그대로 둔다."""
         # 시간 집계 도입 전의 실행을 복원할 때는 일부 단계만 합산하지 않는다.
         self.timing = RequestTiming() if saved is None else None
         if saved and saved.get("timing") is not None:
