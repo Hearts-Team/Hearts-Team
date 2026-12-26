@@ -92,6 +92,8 @@ uv run --locked pytest -q -m 'not runtime_db' tests/runtime/test_logging.py --lo
 
 같은 모델 호출을 재시도하면 `llm` 로그에 시도별로 `attempt`와 실패 원인이 남습니다. 예를 들어 첫 전송이 503으로 실패하고 두 번째에 성공하면 첫 로그에만 `MODEL_UNAVAILABLE`이 기록됩니다. 요청 제한은 `OPENAI_THROTTLED` 또는 `BEDROCK_THROTTLED`로 표시하고, 재시도 한도를 소진하면 상위 `model`·`task`에 `RETRY_EXHAUSTED`가 남습니다. [공통 분류](../app/core/throttling.py)에 대응하는 코드가 없는 실패는 `unknown`으로 기록합니다. 제공자의 오류 원문은 저장하지 않습니다.
 
+종료 후 그래프나 종료 표시 삭제에 실패하면 `stage=cleanup`, `status=failed`, `error_code=CLEANUP_FAILED`가 남습니다. 예를 들어 `task.completed → cleanup.failed`는 답변이 완료됐지만 저장소 정리가 남았다는 뜻입니다. 다음 기동 때 종료 표시가 남아 있으면 정리만 다시 시도합니다. 이때도 실패하면 새 `segment_id`로 기록합니다. 종료 표시에는 업무 ID가 없어 재기동 후 정리 로그는 `task_id`에도 `run_id`를 사용합니다. 원래 실행은 `run_id`로 찾으세요.
+
 ## 키별 모델 사용량
 
 Playground와 API에서는 [키별 사용량 조회](developer-api.md#api-키별-모델-사용량)를 사용합니다. 아래 명령은 진단 로그를 분석할 때만 쓰며, 두 집계의 가명은 서로 다릅니다.

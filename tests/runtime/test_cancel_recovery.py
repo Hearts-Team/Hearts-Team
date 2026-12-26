@@ -28,7 +28,7 @@ async def approved_before_dispatch(storage, monkeypatch):
 
 
 @pytest.mark.parametrize("suspend_first", [False, True], ids=["cancel-first", "suspend-first"])
-def test_cancel_survives_failed_cleanup_and_shutdown(reopen, monkeypatch, suspend_first):
+def test_cancel_survives_failed_cleanup_and_shutdown(reopen, monkeypatch, suspend_first, run_logs):
     bank = Bank()
     use(monkeypatch, script([call(amount=1)], "완료"), bank.spec())
 
@@ -61,6 +61,10 @@ def test_cancel_survives_failed_cleanup_and_shutdown(reopen, monkeypatch, suspen
             assert await storage.store.aget(runs.RUNS, key) is None
             assert await storage.saver.aget_tuple({"configurable": {"thread_id": key}}) is None
         assert not bank.sent
+        failures = [e for e in run_logs() if e["stage"] == "cleanup"]
+        assert len(failures) == 2
+        assert all(e["run_id"] == key and e["error_code"] == "CLEANUP_FAILED" for e in failures)
+        assert failures[0]["segment_id"] != failures[1]["segment_id"]
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=15))
 

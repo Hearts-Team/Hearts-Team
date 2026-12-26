@@ -39,6 +39,7 @@ from app.core.config import (
     OpenAIConfigError,
     bedrock_preset,
 )
+from app.core.logging import RunLog
 from app.core.quota import QuotaSubject
 from app.core.throttling import failure_code
 from app.core.usage import UsageTracker, active_usage, using
@@ -71,13 +72,21 @@ class AnswerSaveError(Exception):
     """답변 저장을 확인하기 전에 실행이 중단되거나 저장소 응답을 잃었다."""
 
 
-async def _cleanup(storage: Storage, key: str) -> None:
+async def _cleanup(storage: Storage, key: str, log: RunLog | None = None) -> None:
     """그래프 삭제가 끝나야 종료 표시를 지운다. 실패하면 다음 기동 때 정리만 재시도한다."""
     try:
         await storage.saver.adelete_thread(key)
         await storage.store.adelete(RUNS, key)
-    except Exception as exc:
-        logger.warning("끝난 실행의 기록을 지우지 못함 (%s)", type(exc).__name__)
+    except Exception:
+        if log is None:
+            # 재기동 시 종료 표시에는 원래 task_id가 없다. 실행 ID로 정리 작업을 연결한다.
+            try:
+                run_id = UUID(key)
+            except ValueError:
+                logger.warning("종료 표시의 실행 ID 형식 오류 (CLEANUP_FAILED)")
+                return
+            log = RunLog(run_id, run_id)
+        log.event("cleanup", "failed", error_code="CLEANUP_FAILED")
 
 
 class RunCapacity:
@@ -648,7 +657,7 @@ class Run:
         if self.search and self.search.status == "searching":
             self.search = None  # 검색 도중 취소되면 마지막 조회에서 진행 중으로 보이지 않게 한다.
         self.changed.set()
-        await _cleanup(self.storage, key)
+        await _cleanup(self.storage, key, self.trace.log)
         # 복원 대상에서 빠진 뒤 한 번만 남긴다. 내역 저장 실패로 실행을 재시도하지 않는다.
         try:
             await self.storage.activities.record(
