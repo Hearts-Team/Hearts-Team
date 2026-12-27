@@ -2,6 +2,8 @@
 
 **적용 범위** · 가상 일정으로 승인과 중복 방지, 실행 중단 후 복원을 검증했습니다. 실제 Google Calendar 변경 도구는 서버에 등록하지 않았습니다.
 
+여기서 설명하는 `execute_change`는 제공자의 성공 응답으로 완료를 판단할 수 있는 기존 경로입니다. 전송 직전 검사와 성공 후 원본 대조가 모두 필요한 변경은 [ResourceActions의 실행·복구 규칙](reusable-actions.md#제안부터-결과까지)을 따릅니다. 두 경로 모두 같은 `OperationStore`를 사용합니다.
+
 **“오후 2시 면접을 3시로 옮겨 줘.”** 이 요청에서 사용자의 승인은 Runtime이 검사합니다. Memory가 같은 작업에 실행권을 한 번만 내주면 Runtime이 Integration을 호출합니다. Integration은 그 시점에도 계정 권한과 일정 버전이 유효한지 확인합니다.
 
 | 담당 | 구현할 내용 | 맞춰 볼 곳 |
@@ -104,10 +106,16 @@ class PersistentOperationStore(OperationStore):
 |---|---|
 | `try_claim(action)` | 처음이면 중복 검사와 기록 생성을 원자적으로 처리하고 `ExecutionClaim`을 반환합니다. 같은 작업이 진행 중이면 `"in_progress"`, 이미 처리했다면 저장된 `ToolResult` 또는 `Verification`을 반환합니다. |
 | `lookup(action)` | 실행권을 만들지 않고 기존 상태를 반환합니다. **미등록일 때만** `None`입니다. 저장소 장애는 예외로 전달합니다. |
-| `record_result(claim, result)` | 작업 ID와 실행권 소유자가 일치하고 진행 중일 때만 결과를 기록합니다. 성공하면 `None`입니다. `unknown`이어도 실행권을 풀지 않습니다. |
+| `record_result(claim, result)` | 작업 ID와 실행권 소유자를 확인하고 최초 결과 한 번만 기록합니다. 성공하면 `None`입니다. `unknown`도 제출 한 번을 소비합니다. |
 | `record_verification(action, verification)` | 같은 작업의 미확정 기록에만 재조회 결과를 저장하고 `None`을 반환합니다. 확정 결과는 늦게 온 응답으로 덮어쓰지 않습니다. |
 
+**저장 순서** · `not_applied` 또는 `unknown` 검증이 먼저 도착해도 최초 실행자는 아직 제출하지 않은 결과를 한 번 기록할 수 있습니다. 제출 여부는 이후의 검증으로 초기화하지 않습니다. 검증에서 `applied`가 확인됐거나 `unknown` 이외의 실행 결과가 이미 저장됐다면 늦은 쓰기를 거부합니다. 경합한 쪽은 최초 Action으로 `lookup`합니다. [두 저장 순서의 가상 시험](../tests/test_booking_protocols.py)은 실행권을 다시 발급하지 않는지도 확인합니다.
+
 **충돌 처리** · 같은 `operation_id`에 다른 `scope`, `task_id`, 도구, 인자 또는 버전이 들어오면 기존 기록을 노출하지 않고 `ActionConflict`를 발생시킵니다. 잘못된 실행권과 확정 결과 덮어쓰기도 차단합니다. 실행권과 원본 증거는 모델·화면·로그에 전달하지 않습니다.
+
+예약 경로에서 `CalendarDispatch.for_record(action)`은 원래 작업 ID를 대조해 ID와 판정만 담은 새 `ToolResult`를 만듭니다. 전송 전 차단 근거는 Runtime이 별도 보존합니다. 선점 응답을 잃거나 미등록만 확인한 경우 실패로 단정하거나 재선점하지 않습니다. 조회 시도 순서는 Runtime이 확인합니다. [Memory 대역](../mocks/memory.py)은 관찰 시각이 역행하거나 같은 시각에 근거가 상충하면 거부하고, 뒤늦은 `unknown` 제출이 먼저 저장한 관찰을 지우지 않게 합니다.
+
+대역의 `retention`은 최초 선점부터 세는 조회 보장 기간입니다. 보장 만료 시 `BookingReadError("incomplete")`로 중단합니다. [실행권·취향 시험](../tests/test_booking_memory.py)은 선점 응답 유실과 선점 후 차단, 본인 답의 출처와 적용 업무를 확인합니다. 취향은 후보 정렬이나 추가 확인에만 쓰며 일정 실행권이나 정보 제공 권한을 만들지 않습니다.
 
 **완료 기준** · 같은 작업을 두 연결에서 동시에 선점해도 한쪽만 실행권을 받습니다. 저장소를 닫고 다시 열어도 같은 ID에 새 실행권을 내주지 않습니다. 실행 기록은 그래프 체크포인트 삭제와 분리합니다. 실제 저장 필드와 보관 기간은 운영 연결 전에 정합니다.
 
