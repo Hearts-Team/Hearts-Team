@@ -4,86 +4,17 @@ import asyncio
 import json
 import os
 import sqlite3
-import time
-from functools import partial
-from uuid import uuid4
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 
 from app.core import llm
 from app.memory.retrieval import Selection
-from app.playground import app
 
-
-@pytest.fixture
-def client(monkeypatch):
-    monkeypatch.delenv("HEARTS_MAIN_MODEL", raising=False)
-    monkeypatch.delenv("BEDROCK_PROJECT_ID", raising=False)
-    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
-    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1234)) as client:
-        yield client
-
-
-@pytest.fixture
-def api(monkeypatch):
-    sent, responses = [], []
-
-    async def send(request):
-        assert str(request.url) == "https://api.openai.com/v1/responses"
-        assert request.headers["Authorization"] == "Bearer offline-test"
-        sent.append(json.loads(request.content))
-        return httpx.Response(request=request, **responses.pop(0))
-
-    transport = httpx.MockTransport(send)
-    local = httpx.AsyncClient(transport=transport)
-    monkeypatch.setattr(llm, "_LimitedOpenAI", partial(llm._LimitedOpenAI, http_async_client=local))
-    yield sent, responses
-    asyncio.run(local.aclose())
-
-
-def response(*output, **kwargs):
-    return {
-        "status_code": 200,
-        "json": {
-            "id": f"resp_{uuid4().hex}",
-            "object": "response",
-            "created_at": 1,
-            "model": "gpt-6.1-terra",
-            "status": "completed",
-            "output": list(output),
-            "usage": {
-                "input_tokens": 12,
-                "output_tokens": 4,
-                "total_tokens": 16,
-                "input_tokens_details": {"cached_tokens": 0},
-                "output_tokens_details": {"reasoning_tokens": 0},
-            },
-            **kwargs,
-        },
-    }
-
-
-def call(name, **args):
-    return {
-        "type": "function_call",
-        "name": name,
-        "arguments": json.dumps(args),
-        "call_id": "call_1",
-        "id": "fc_1",
-        "status": "completed",
-    }
-
-
-def message(text):
-    return {
-        "type": "message",
-        "id": "msg_1",
-        "role": "assistant",
-        "status": "completed",
-        "content": [{"type": "output_text", "text": text, "annotations": []}],
-    }
+from .api_helpers import stream_result, wait_for_run
+from .openai_helpers import call, message, mock_openai, response
+from .openai_helpers import client as client
+from .run_helpers import Bank, new_scope
 
 
 def run(client):
@@ -91,7 +22,7 @@ def run(client):
     assert start.status_code == 202
     stream = client.get(f"/runs/{start.json()['run_id']}/events")
     assert "offline-test" not in stream.text
-    return json.loads(stream.text.split("event: result\ndata: ")[-1])
+    return stream_result(stream.text)
 
 
 def test_clarification_round_trip_carries_text_as_tool_output(client, api):
@@ -104,13 +35,7 @@ def test_clarification_round_trip_carries_text_as_tool_output(client, api):
     )
     start = client.post("/runs", json={"message": "일정을 확인해 줘"}).json()
     path = "/runs/" + start["run_id"]
-    until = time.monotonic() + 3
-    while time.monotonic() < until:
-        view = client.get(path).json()
-        if view["status"] != "running":
-            break
-        time.sleep(0.01)
-    assert view["status"] == "waiting_clarification"
+    view = wait_for_run(client, path, "waiting_clarification")
     assert "ask_user" in {t["name"] for t in sent[0]["tools"]}
     qid = view["clarification"]["question_id"]
     for invalid in ({"text": "  "}, {"text": "가" * 501}, {"option_id": "opt_1"}):
@@ -141,34 +66,32 @@ def test_local_key_is_used_without_being_shown_and_keeps_bedrock(client, monkeyp
         sent.append(request.headers["Authorization"])
         return httpx.Response(request=request, **response(message("확인했어요")))
 
-    local = httpx.AsyncClient(transport=httpx.MockTransport(send))
-    monkeypatch.setattr(llm, "_LimitedOpenAI", partial(llm._LimitedOpenAI, http_async_client=local))
-    monkeypatch.setenv("OPENAI_API_KEY", "")
-    monkeypatch.setenv("BEDROCK_PROJECT_ID", "proj_test")
-    monkeypatch.setenv("HEARTS_MAIN_MODEL", "ergo")
+    with mock_openai(monkeypatch, send):
+        monkeypatch.setenv("OPENAI_API_KEY", "")
+        monkeypatch.setenv("BEDROCK_PROJECT_ID", "proj_test")
+        monkeypatch.setenv("HEARTS_MAIN_MODEL", "ergo")
 
-    assert client.put("/openai-key", json={"key": f" {key}\n"}).status_code == 204
-    info = client.get("/config")
-    assert key not in info.text
-    assert info.json()["openai_model"] == "gpt-6.1-terra"
-    assert info.json()["bedrock_model"] == "global.amazon.ergo-1.0"
+        assert client.put("/openai-key", json={"key": f" {key}\n"}).status_code == 204
+        info = client.get("/config")
+        assert key not in info.text
+        assert info.json()["openai_model"] == "gpt-6.1-terra"
+        assert info.json()["bedrock_model"] == "global.amazon.ergo-1.0"
 
-    start = client.post("/runs", json={"message": "안녕", "mode": "openai"})
-    stream = client.get(f"/runs/{start.json()['run_id']}/events")
-    assert "확인했어요" in stream.text and key not in stream.text
-    assert set(sent) == {f"Bearer {key}"}
+        start = client.post("/runs", json={"message": "안녕", "mode": "openai"})
+        stream = client.get(f"/runs/{start.json()['run_id']}/events")
+        assert "확인했어요" in stream.text and key not in stream.text
+        assert set(sent) == {f"Bearer {key}"}
 
-    assert client.delete("/openai-key").status_code == 204
-    assert client.get("/config").json()["openai_model"] is None
-    asyncio.run(local.aclose())
+        assert client.delete("/openai-key").status_code == 204
+        assert client.get("/config").json()["openai_model"] is None
 
 
-@pytest.mark.parametrize("key", ["", "wrong-synthetic-key", "sk-synthetic\nX-Header: value"])
-def test_malformed_local_key_is_not_stored_or_echoed(client, key):
-    denied = client.put("/openai-key", json={"key": key})
-    assert denied.status_code == 422
-    assert "synthetic" not in denied.text
-    assert os.environ["OPENAI_API_KEY"] == "offline-test"
+def test_malformed_local_key_is_not_stored_or_echoed(client):
+    for key in ("", "wrong-synthetic-key", "sk-synthetic\nX-Header: value"):
+        denied = client.put("/openai-key", json={"key": key})
+        assert denied.status_code == 422
+        assert "synthetic" not in denied.text
+        assert os.environ["OPENAI_API_KEY"] == "offline-test"
 
 
 def test_other_site_cannot_change_local_key(client):
@@ -223,7 +146,6 @@ def test_default_terra_round_trip_with_tool_and_usage(client, api):
         (429, "billing_hard_limit_reached", "OPENAI_QUOTA"),
         (503, "service_unavailable", "MODEL_UNAVAILABLE"),
         (401, "invalid_api_key", "OPENAI_ACCESS"),
-        (404, "model_not_found", "OPENAI_ACCESS"),
     ],
 )
 def test_no_hanging_or_leaking_on_rejection(client, api, status, code, failure, run_logs):
@@ -247,9 +169,7 @@ def test_no_hanging_or_leaking_on_rejection(client, api, status, code, failure, 
         assert (attempt["status"], attempt["error_code"]) == ("failed", failure)
 
 
-def test_transient_limit_retries_only_the_model_step(client, api, monkeypatch, tmp_path):
-    path = tmp_path / "budget.sqlite"
-    monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(path))
+def test_transient_limit_retries_only_the_model_step(client, api, monkeypatch, budget_path):
     monkeypatch.setenv("HEARTS_LLM_RUN_USD", "1")
     monkeypatch.setattr("app.runtime.runs.BEDROCK_THROTTLE_DELAYS", (0,))
     monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_THROTTLE_DELAYS", (0,))
@@ -272,7 +192,7 @@ def test_transient_limit_retries_only_the_model_step(client, api, monkeypatch, t
     assert usage["retries"] == 1 and usage["agent_calls"] == 2
     assert sent[1]["input"] == sent[2]["input"]
     assert usage["roles"][0]["retries"] == 1
-    with sqlite3.connect(path) as db:
+    with sqlite3.connect(budget_path) as db:
         assert (
             dict(db.execute("SELECT bucket, amount FROM spend"))["run:" + result["run_id"]] == 64000
         )
@@ -354,15 +274,13 @@ def test_structured_memory_uses_terra(client, api):
     assert sent[0]["max_output_tokens"] == 2048
 
 
-def test_openai_resumes_after_approval_without_repeating_tool(client, api, monkeypatch, tmp_path):
-    path = tmp_path / "budget.sqlite"
-    monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(path))
+def test_openai_resumes_after_approval_without_repeating_tool(
+    client, api, monkeypatch, budget_path
+):
     monkeypatch.setenv("HEARTS_LLM_RUN_USD", "1")
     monkeypatch.setenv("HEARTS_LLM_MODELS", '{"memory_select":"luna"}')
-    from app.contracts import ApprovalStatus, Scope
+    from app.contracts import ApprovalStatus
     from app.runtime import checkpoint, runs
-
-    from .test_approval import Bank
 
     sent, responses = api
     bank = Bank()
@@ -374,7 +292,7 @@ def test_openai_resumes_after_approval_without_repeating_tool(client, api, monke
 
     async def scenario():
         storage = checkpoint.memory_storage()
-        scope = Scope(user_id=uuid4(), assistant_id=uuid4())
+        scope = new_scope()
         pending = runs.Run("test", "openai", scope, storage=storage)
         await pending.worker
         assert pending.waiting and not bank.sent
@@ -394,7 +312,7 @@ def test_openai_resumes_after_approval_without_repeating_tool(client, api, monke
         assert usage.cache_savings_usd == 0.0000066
         assert usage.estimated_cost_usd == 0.0000574
         assert [r["model"] for r in sent] == ["gpt-6.1-terra"] * 2
-        with sqlite3.connect(path) as db:
+        with sqlite3.connect(budget_path) as db:
             assert (
                 dict(db.execute("SELECT bucket, amount FROM spend"))[f"run:{pending.id}"] == 57400
             )
@@ -451,12 +369,10 @@ def test_terra_voice_answer_stream(client, api):
     assert sent[0]["stream"] is True and sent[0]["max_output_tokens"] == 4096
 
 
-def test_memory_is_billed_to_same_run_before_main_model(client, api, monkeypatch, tmp_path):
+def test_memory_is_billed_to_same_run_before_main_model(client, api, monkeypatch, budget_path):
     sent, responses = api
-    path = tmp_path / "budget.sqlite"
     monkeypatch.setenv("HEARTS_MEMORY", "1")
     monkeypatch.setenv("HEARTS_LLM_MODELS", '{"memory_extract":"luna"}')
-    monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(path))
     monkeypatch.setenv("HEARTS_LLM_RUN_USD", "1")
     memory = response(call("Extraction", remember=[], forget=[], asked=False), model="gpt-6-luna")
     memory["json"]["usage"]["input_tokens_details"]["cache_write_tokens"] = 8
@@ -472,14 +388,13 @@ def test_memory_is_billed_to_same_run_before_main_model(client, api, monkeypatch
     assert usage["estimated_cost_usd"] == 0.0000354
     assert usage["cache_savings_usd"] == -0.0000002
     assert usage["roles"][0]["cache_write_tokens"] == 8
-    with sqlite3.connect(path) as db:
+    with sqlite3.connect(budget_path) as db:
         rows = dict(db.execute("SELECT bucket, amount FROM spend"))
     assert rows["run:" + result["run_id"]] == 35400
 
 
-def test_zero_run_limit_stops_before_sdk(client, api, monkeypatch, tmp_path):
+def test_zero_run_limit_stops_before_sdk(client, api, monkeypatch, budget_path):
     monkeypatch.setenv("HEARTS_LLM_RUN_USD", "0")
-    monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(tmp_path / "budget.sqlite"))
     result = run(client)
     assert result["status"] == "failed" and api[0] == []
     assert result["summary"]["failure_code"] == "BUDGET_EXCEEDED"

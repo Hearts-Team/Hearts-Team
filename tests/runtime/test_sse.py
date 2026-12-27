@@ -16,7 +16,7 @@ from app.interaction import voice
 from app.playground import app
 from app.runtime import checkpoint, runs
 
-from .test_approval import script, use
+from .run_helpers import script, use
 
 
 @asynccontextmanager

@@ -24,7 +24,7 @@ from app.runtime.check_state import (
 from app.runtime.grants import authorize_request, select_option
 
 from .check_fakes import EXAMPLES, CheckExample
-from .test_approval import call
+from .run_helpers import call
 from .test_check_acceptance import serve
 from .test_check_execution import SLOT, approve, enable_execution, prepare, start
 from .test_check_grants import candidate_for

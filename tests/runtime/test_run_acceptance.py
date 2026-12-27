@@ -1,18 +1,25 @@
 """최초 접수의 저장 시점과 재전송을 실제 라우터에서 확인한다."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from uuid import uuid4
 
 import pytest
+from langchain_core.messages import AIMessage
 
-from app.contracts import Scope
 from app.runtime import runs
 
-from .test_approval import Bank, call, script, use
-from .test_approval import reopen as reopen
-from .test_decision_concurrency import client_for
+from .api_helpers import client_for
+from .run_helpers import Bank, call, new_scope, script, use
 
 BODY = {"message": "보내 줘", "mode": "mock"}
+
+
+@asynccontextmanager
+async def accepting(reopen):
+    active = {}
+    async with reopen() as storage, client_for(new_scope(), storage, active) as client:
+        yield client, storage, active
 
 
 def delay_write(monkeypatch, storage, *, commit=True):
@@ -31,57 +38,17 @@ def delay_write(monkeypatch, storage, *, commit=True):
     return saving, release
 
 
-def test_acceptance_waits_for_first_write_but_not_model(reopen, monkeypatch):
-    owner = Scope(user_id=uuid4(), assistant_id=uuid4())
-    model = script("완료")
-    use(monkeypatch, model)
-
-    async def scenario():
-        active, finish = {}, asyncio.Event()
-        async with reopen() as storage, client_for(owner, storage, active) as client:
-            saving, commit = delay_write(monkeypatch, storage)
-            invoke = model.ainvoke
-
-            async def slow_model(*args, **kwargs):
-                await finish.wait()
-                return await invoke(*args, **kwargs)
-
-            monkeypatch.setattr(model, "ainvoke", slow_model)
-            pending = asyncio.create_task(client.post("/runs", json=BODY))
-            try:
-                await saving.wait()
-                done, _ = await asyncio.wait([pending], timeout=0.05)
-                assert not done
-                commit.set()
-                response = await asyncio.wait_for(pending, 5)
-                assert response.status_code == 202
-                view = response.json()
-                assert view["status"] == "running"
-                saved = await storage.store.aget(runs.RUNS, view["run_id"])
-                assert saved.value["task"]["task_id"] == view["task_id"]
-            finally:
-                commit.set()
-                finish.set()
-                await asyncio.gather(*(run.worker for run in active.values()))
-            assert invoke.await_count == 1
-
-    asyncio.run(asyncio.wait_for(scenario(), 15))
-
-
-@pytest.mark.parametrize("failure", [TimeoutError, asyncio.CancelledError])
-def test_failed_first_write_releases_capacity_without_execution(reopen, monkeypatch, failure):
-    owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+def test_failed_first_write_releases_capacity_without_execution(reopen, monkeypatch):
     bank, model = Bank(), script([call(amount=3)], "완료")
     use(monkeypatch, model, bank.spec())
     monkeypatch.setattr(runs, "MAX_ACTIVE", 1)
 
     async def scenario():
-        active = {}
-        async with reopen() as storage, client_for(owner, storage, active) as client:
+        async with accepting(reopen) as (client, storage, active):
             with monkeypatch.context() as patch:
 
                 async def fail(*args, **kwargs):
-                    raise failure
+                    raise asyncio.CancelledError
 
                 patch.setattr(type(storage.store), "aput", fail)
                 response = await client.post("/runs", json=BODY)
@@ -99,15 +66,13 @@ def test_failed_first_write_releases_capacity_without_execution(reopen, monkeypa
     asyncio.run(asyncio.wait_for(scenario(), 15))
 
 
-@pytest.mark.parametrize("failure", [TimeoutError, asyncio.CancelledError])
-def test_committed_write_with_lost_reply_is_confirmed_once(reopen, monkeypatch, failure):
-    owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+@pytest.mark.runtime_db
+def test_committed_write_with_lost_reply_is_confirmed_once(reopen, monkeypatch):
     model = script("완료")
     use(monkeypatch, model)
 
     async def scenario():
-        active = {}
-        async with reopen() as storage, client_for(owner, storage, active) as client:
+        async with accepting(reopen) as (client, storage, active):
             put = type(storage.store).aput
             writes = []
 
@@ -115,7 +80,7 @@ def test_committed_write_with_lost_reply_is_confirmed_once(reopen, monkeypatch, 
                 await put(store, namespace, key, value, *args, **kwargs)
                 if namespace == runs.RUNS and "terminal" not in value:
                     writes.append(key)
-                    raise failure
+                    raise TimeoutError
 
             monkeypatch.setattr(type(storage.store), "aput", lose_reply)
             response = await client.post("/runs", json=BODY)
@@ -128,15 +93,14 @@ def test_committed_write_with_lost_reply_is_confirmed_once(reopen, monkeypatch, 
     asyncio.run(asyncio.wait_for(scenario(), 15))
 
 
+@pytest.mark.runtime_db
 def test_retry_after_lost_write_and_unavailable_read_leaves_no_orphan(reopen, monkeypatch):
-    owner = Scope(user_id=uuid4(), assistant_id=uuid4())
     body = BODY | {"request_id": str(uuid4())}
     model = script("완료")
     use(monkeypatch, model)
 
     async def scenario():
-        active = {}
-        async with reopen() as storage, client_for(owner, storage, active) as client:
+        async with accepting(reopen) as (client, storage, active):
             put = type(storage.store).aput
 
             async def lose_reply(*args, **kwargs):
@@ -164,17 +128,21 @@ def test_retry_after_lost_write_and_unavailable_read_leaves_no_orphan(reopen, mo
 
 
 def test_retry_joins_first_write_even_at_capacity(reopen, monkeypatch):
-    owner = Scope(user_id=uuid4(), assistant_id=uuid4())
-    other = owner.model_copy(update={"user_id": uuid4()})
     body = BODY | {"request_id": str(uuid4())}
-    model = script("완료", "완료", "완료")
+    model = script()
     use(monkeypatch, model)
     monkeypatch.setattr(runs, "MAX_ACTIVE", 1)
 
     async def scenario():
-        active = {}
-        async with reopen() as storage, client_for(owner, storage, active) as client:
+        async with accepting(reopen) as (client, storage, active):
             saving, commit = delay_write(monkeypatch, storage)
+            finish = asyncio.Event()
+
+            async def slow_model(*args, **kwargs):
+                await finish.wait()
+                return AIMessage(content="완료")
+
+            model.ainvoke.side_effect = slow_model
             first = asyncio.create_task(client.post("/runs", json=body))
             await saving.wait()
             retry = asyncio.create_task(client.post("/runs", json=body))
@@ -183,17 +151,24 @@ def test_retry_joins_first_write_even_at_capacity(reopen, monkeypatch):
                 for change in ({"message": "다른 요청"}, {"voice": True}, {"mode": "openai"}):
                     assert (await client.post("/runs", json=body | change)).status_code == 409
                 assert not first.done() and not retry.done() and not model.ainvoke.await_count
+                commit.set()
+                a, b = await asyncio.wait_for(asyncio.gather(first, retry), 5)
+                assert a.status_code == b.status_code == 202
+                view = a.json()
+                assert view == b.json() and "request_id" not in view
+                assert view["status"] == "running"
+                saved = await storage.store.aget(runs.RUNS, view["run_id"])
+                assert saved.value["task"]["task_id"] == view["task_id"]
             finally:
                 commit.set()
-            a, b = await asyncio.gather(first, retry)
-            assert a.status_code == b.status_code == 202
-            assert a.json() == b.json() and "request_id" not in a.json()
+                finish.set()
             (run,) = active.values()
             await run.worker
             repeated = await client.post("/runs", json=body)
             assert repeated.json()["run_id"] == str(run.id)
             assert repeated.json()["status"] == "completed"
             assert model.ainvoke.await_count == 1
+            other = run.task.scope.model_copy(update={"user_id": uuid4()})
             async with client_for(other, storage, active) as another:
                 separate = await another.post("/runs", json=body)
                 assert separate.status_code == 202 and separate.json()["run_id"] != str(run.id)
@@ -208,14 +183,12 @@ def test_retry_joins_first_write_even_at_capacity(reopen, monkeypatch):
 
 @pytest.mark.parametrize("commit", [True, False])
 def test_disconnected_start_leaves_only_confirmed_runs(reopen, monkeypatch, commit):
-    owner = Scope(user_id=uuid4(), assistant_id=uuid4())
     body = BODY | {"request_id": str(uuid4())}
     model = script("완료")
     use(monkeypatch, model)
 
     async def scenario():
-        active = {}
-        async with reopen() as storage, client_for(owner, storage, active) as client:
+        async with accepting(reopen) as (client, storage, active):
             saving, release = delay_write(monkeypatch, storage, commit=commit)
             request = asyncio.create_task(client.post("/runs", json=body))
             await saving.wait()

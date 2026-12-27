@@ -14,7 +14,7 @@ from app.runtime.check_tools import build_check_tools
 from app.runtime.checks import CheckLimits
 
 from .check_fakes import CheckExample
-from .test_approval import call, script
+from .run_helpers import call, script
 
 
 def use_clock(monkeypatch, scene):

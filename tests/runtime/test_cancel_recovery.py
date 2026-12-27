@@ -9,10 +9,8 @@ import pytest
 from app.runtime import runs
 from app.runtime.router import events
 
-from .test_approval import Bank, call, script, start, until, use
-from .test_approval import reopen as reopen
-from .test_clarification import question
-from .test_decision_concurrency import client_for, decide
+from .api_helpers import client_for, decide, run_client
+from .run_helpers import Bank, call, question, script, start, until, use
 
 
 async def approved_before_dispatch(storage, monkeypatch):
@@ -20,13 +18,14 @@ async def approved_before_dispatch(storage, monkeypatch):
     await run.worker
     # 승인 결정은 저장했지만 그래프에는 아직 전달하지 않은 구간에서 멈춘다.
     monkeypatch.setattr(run, "_unsafe_checkpoint", asyncio.Event().wait)
-    async with client_for(run.task.scope, storage, {run.id: run}) as client:
+    async with run_client(run, storage) as client:
         assert (await decide(client, run, True)).status_code == 200
     saved = await storage.store.aget(runs.RUNS, str(run.id))
     assert saved.value["approval"]["status"] == "approved"
     return run
 
 
+@pytest.mark.runtime_db
 @pytest.mark.parametrize("suspend_first", [False, True], ids=["cancel-first", "suspend-first"])
 def test_cancel_survives_failed_cleanup_and_shutdown(reopen, monkeypatch, suspend_first, run_logs):
     bank = Bank()
@@ -69,6 +68,7 @@ def test_cancel_survives_failed_cleanup_and_shutdown(reopen, monkeypatch, suspen
     asyncio.run(asyncio.wait_for(scenario(), timeout=15))
 
 
+@pytest.mark.runtime_db
 def test_unconfirmed_cancel_requires_new_decision_after_restart(reopen, monkeypatch):
     bank = Bank()
     use(monkeypatch, script([call(amount=1)], "완료"), bank.spec())
@@ -76,7 +76,7 @@ def test_unconfirmed_cancel_requires_new_decision_after_restart(reopen, monkeypa
     async def scenario():
         async with reopen() as storage:
             run = await approved_before_dispatch(storage, monkeypatch)
-            async with client_for(run.task.scope, storage, {run.id: run}) as client:
+            async with run_client(run, storage) as client:
                 with monkeypatch.context() as fault:
                     fault.setattr(type(storage.store), "aput", AsyncMock(side_effect=TimeoutError))
                     response = await client.post(f"/runs/{run.id}/cancel")
@@ -122,7 +122,7 @@ def test_delayed_save_cannot_overwrite_cancel(reopen, monkeypatch, stage):
                 await put(store, namespace, key, value, *args, **kwargs)
 
             monkeypatch.setattr(type(storage.store), "aput", delay)
-            async with client_for(run.task.scope, storage, {run.id: run}) as client:
+            async with run_client(run, storage) as client:
                 if stage == "approved":
                     # 결정 요청으로 시작된 실제 worker가 저장 중인 시점에 취소한다.
                     saving = asyncio.create_task(decide(client, run, True))
@@ -233,7 +233,7 @@ def test_publish_one_result_only_after_commit(reopen, monkeypatch, phase):
                 await in_graph.wait()
             else:
                 await entered.wait()
-            async with client_for(run.task.scope, storage, {run.id: run}) as client:
+            async with run_client(run, storage) as client:
                 requests = [asyncio.create_task(client.post(path + "/cancel")) for _ in range(2)]
                 await entered.wait()
                 try:
@@ -284,7 +284,7 @@ def test_cancel_timeout_requires_confirmation_or_retry(reopen, monkeypatch, fail
                     await put(store, namespace, key, value, *args, **kwargs)
                 raise TimeoutError
 
-            async with client_for(run.task.scope, storage, {run.id: run}) as client:
+            async with run_client(run, storage) as client:
                 with monkeypatch.context() as fault:
                     fault.setattr(type(storage.store), "aput", timeout)
                     if failure == "ack-and-read":

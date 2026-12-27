@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 from app.runtime import checkpoint
 
 from .check_fakes import CheckExample
-from .test_approval import call, script
+from .run_helpers import call, script
 from .test_check_acceptance import body, path, serve
 from .test_check_execution import SLOT, approve, enable_execution, prepare, start
 

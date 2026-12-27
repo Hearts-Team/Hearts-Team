@@ -2,7 +2,6 @@
 
 import asyncio
 import os
-import signal
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -11,15 +10,15 @@ from uuid import uuid4
 import pytest
 from fastapi import HTTPException
 
-from app.contracts import ApprovalStatus, Scope
+from app.contracts import ApprovalStatus
 from app.integration.connectors.kat import CallSpec, Receipt
 from app.interaction.phone import PhoneService, phone_tool
 from app.runtime import checkpoint, runs
 from tools.memory_lab import db
 
-from .test_approval import Bank, call, script, start, until, use
-from .test_decision_concurrency import client_for
-from .test_decision_crash import server, wait_for
+from .api_helpers import run_client
+from .crash_server import kill_server, server, start_transfer
+from .run_helpers import Bank, call, new_scope, script, start, until, use
 
 DATABASE = os.getenv(db.TEST_URL)
 pytestmark = [
@@ -151,7 +150,7 @@ def test_before_sweep_expired_work_is_not_restored(storage, monkeypatch):
 
 def test_sweep_removes_only_expired_graph_and_retries_on_failure(storage, monkeypatch):
     async def scenario():
-        owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+        owner = new_scope()
         async with storage() as s:
             old, live = [runs.Run("일정 알려줘", "mock", owner, storage=s) for _ in range(2)]
             await asyncio.gather(old.worker, live.worker)
@@ -197,7 +196,7 @@ def test_sweep_removes_only_expired_graph_and_retries_on_failure(storage, monkey
 
 def test_expired_call_hidden_before_sweep_and_after_restart(storage):
     async def scenario():
-        owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+        owner = new_scope()
         client = Mock()
         async with storage() as s:
             service = PhoneService(client)
@@ -229,7 +228,7 @@ def test_expired_run_does_not_erase_valid_receipt_or_redial(storage, monkeypatch
         await asyncio.Event().wait()
 
     async def scenario():
-        owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+        owner = new_scope()
         client = Mock()
         receipt = Receipt(requestId=uuid4(), status="ACCEPTED")
         client.setup = AsyncMock(return_value=(1, 2, 3))
@@ -270,14 +269,14 @@ def test_expired_run_does_not_erase_valid_receipt_or_redial(storage, monkeypatch
 
 def test_expiry_while_waiting_cannot_resave_or_answer(storage):
     async def scenario():
-        owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+        owner = new_scope()
         async with storage() as s:
             job = runs.Run("일정 알려줘", "mock", owner, storage=s, request_id=uuid4())
             await job.worker
             path = f"/runs/{job.id}"
             question = job.pending_question
             await expire(s, job.id)
-            async with client_for(owner, s, {job.id: job}) as client:
+            async with run_client(job, s) as client:
                 replay = {
                     "message": "일정 알려줘",
                     "mode": "mock",
@@ -298,14 +297,14 @@ def test_expiry_while_waiting_cannot_resave_or_answer(storage):
 
 def test_unconfirmed_retention_does_not_consume_input(storage, monkeypatch):
     async def scenario():
-        owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+        owner = new_scope()
         async with storage() as s:
             job = runs.Run("일정 알려줘", "mock", owner, storage=s)
             await job.worker
             path = f"/runs/{job.id}"
             q = job.pending_question
             answer = {"question_id": str(q.question_id), "option_id": "opt_1"}
-            async with client_for(owner, s, {job.id: job}) as client:
+            async with run_client(job, s) as client:
                 with monkeypatch.context() as fault:
                     fault.setattr(s.store, "has_live_run", AsyncMock(side_effect=TimeoutError))
                     assert (await client.get(path)).status_code == 503
@@ -380,7 +379,7 @@ def test_expiry_while_queued_does_not_start_model(storage, monkeypatch, outage):
 
 def test_restored_call_uses_remaining_retention(storage):
     async def scenario():
-        owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+        owner = new_scope()
         async with storage() as s:
             service = PhoneService(Mock())
             await service.restore(s.store)
@@ -409,16 +408,11 @@ def test_restored_call_uses_remaining_retention(storage):
 def test_crash_after_send_before_expired_restore(storage, tmp_path):
     calls = tmp_path / "calls.jsonl"
     with server(calls, "in_tool") as (client, process, receiver):
-        start = client.post("/runs", json={"message": "보내 줘", "mode": "mock"})
-        key = start.raise_for_status().json()["run_id"]
-        path = f"/runs/{key}"
-        pending = wait_for(client, path, "waiting_approval")
+        key, path, pending = start_transfer(client)
         decision = {"approval_id": pending["approval_id"], "approve": True}
         assert client.post(path + "/decision", json=decision).status_code == 200
         assert receiver.poll(10) and receiver.recv() == "in_tool"
-        process.kill()
-        process.join(5)
-        assert process.exitcode == -signal.SIGKILL
+        kill_server(process)
 
     async def age():
         async with storage() as s:

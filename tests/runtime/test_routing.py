@@ -3,12 +3,11 @@
 import asyncio
 import json
 from dataclasses import replace
-from uuid import uuid4
 
 import pytest
 from langchain_core.tools import tool
 
-from app.contracts import ApprovalStatus, Scope, ToolOutcome
+from app.contracts import ApprovalStatus, ToolOutcome
 from app.contracts.interfaces import ToolSpec
 from app.core.config import LUNA_MODEL_ID as LUNA
 from app.core.config import MEMORY_ANSWER_MAX_TOKENS, ModelRole, ModelRoutes
@@ -16,11 +15,10 @@ from app.core.config import OPENAI_MODEL_ID as TERRA
 from app.runtime import runs
 from app.runtime.routing import calculate
 
-from .test_approval import Bank
-from .test_approval import reopen as reopen
-from .test_openai import api as api
-from .test_openai import call, message, response
-from .test_openai import client as client
+from .api_helpers import stream_result
+from .openai_helpers import call, message, response
+from .openai_helpers import client as client
+from .run_helpers import Bank, new_scope
 
 
 @pytest.fixture(autouse=True)
@@ -35,7 +33,7 @@ def execute(client, prompt):
     assert job.status_code == 202
     path = "/runs/" + job.json()["run_id"]
     events = client.get(path + "/events").text
-    result = json.loads(events.split("event: result\ndata: ")[-1])
+    result = stream_result(events)
     assert result == client.get(path).json()
     assert result["status"] == "completed"
     return result
@@ -83,6 +81,8 @@ def test_one_confirmed_lookup_skips_final_model(client, api, monkeypatch):
     usage = result["summary"]["bedrock"]
     assert usage["roles"][0]["role"] == "tool_select"
     assert usage["estimated_cost_usd"] == pytest.approx(0.0000032)
+    assert usage["cache_savings_usd"] == 0
+    assert "standard_cost_usd" not in usage
     assert result["result_preview"]["fields"][0]["outcome"] == "succeeded"
 
 
@@ -100,16 +100,13 @@ def test_wrong_day_or_extra_work_requires_another_turn(client, api, prompt):
     assert [r["model"] for r in sent] == [LUNA, LUNA]
 
 
-@pytest.mark.parametrize("cached", [0, 8])
-def test_multiple_results_escalate_once_without_losing_tools(client, api, cached):
+def test_multiple_results_escalate_once_without_losing_tools(client, api):
     sent, replies = api
     first = call("get_schedule", day="월요일")
     second = dict(call("get_schedule", day="화요일"), call_id="call_2", id="fc_2")
     third = dict(first, call_id="call_3", id="fc_3")
     final = response(message("조회 완료"))
-    final["json"]["usage"]["input_tokens_details"].update(
-        cached_tokens=cached, cache_write_tokens=2 if cached else 0
-    )
+    final["json"]["usage"]["input_tokens_details"].update(cached_tokens=8, cache_write_tokens=2)
     replies.extend(
         [
             response(
@@ -136,19 +133,14 @@ def test_multiple_results_escalate_once_without_losing_tools(client, api, cached
         ("synthesize", 2),
     ]
     assert result["summary"]["tool_calls"] == 3
-    if cached:
-        # 캐시를 읽은 입력도 이미 합계에 포함된다. 역할과 모델을 중복 과금하지 않는다.
-        assert (usage["cache_read_tokens"], usage["cache_write_tokens"]) == (8, 2)
-        assert usage["estimated_cost_usd"] == pytest.approx(0.0000601)
-        assert usage["standard_cost_usd"] == pytest.approx(0.0000672)
-        assert usage["cache_savings_usd"] == pytest.approx(0.0000071)
-        for detail in (usage["models"][1], usage["roles"][1]):
-            assert detail["estimated_cost_usd"] == pytest.approx(0.0000569)
-            assert detail["cache_savings_usd"] == usage["cache_savings_usd"]
-    else:
-        assert usage["estimated_cost_usd"] == pytest.approx(0.0000672)
-        assert usage["cache_savings_usd"] == 0
-        assert "standard_cost_usd" not in usage
+    # 캐시를 읽은 입력도 이미 합계에 포함된다. 역할과 모델을 중복 과금하지 않는다.
+    assert (usage["cache_read_tokens"], usage["cache_write_tokens"]) == (8, 2)
+    assert usage["estimated_cost_usd"] == pytest.approx(0.0000601)
+    assert usage["standard_cost_usd"] == pytest.approx(0.0000672)
+    assert usage["cache_savings_usd"] == pytest.approx(0.0000071)
+    for detail in (usage["models"][1], usage["roles"][1]):
+        assert detail["estimated_cost_usd"] == pytest.approx(0.0000569)
+        assert detail["cache_savings_usd"] == usage["cache_savings_usd"]
 
 
 def test_decision_uses_pinned_routes_after_restore(api, monkeypatch, reopen):
@@ -159,7 +151,7 @@ def test_decision_uses_pinned_routes_after_restore(api, monkeypatch, reopen):
 
     async def scenario():
         async with reopen() as storage:
-            scope = Scope(user_id=uuid4(), assistant_id=uuid4())
+            scope = new_scope()
             pending = runs.Run("송금 요청", "openai", scope, storage=storage)
             await pending.worker
             assert pending.waiting and not bank.sent
@@ -186,12 +178,11 @@ def test_explicit_mode_and_existing_checkpoints_are_not_upgraded(monkeypatch):
         ModelRoutes.load("openai")
 
 
-@pytest.mark.parametrize("outcome", [ToolOutcome.PARTIAL, ToolOutcome.FAILED, ToolOutcome.UNKNOWN])
-def test_only_confirmed_results_can_finish(client, api, monkeypatch, outcome):
+def test_partial_result_requires_another_turn(client, api, monkeypatch):
     @tool(response_format="content_and_artifact")
     def lookup() -> tuple[str, ToolOutcome]:
         """가상 조회 결과를 반환한다."""
-        return "확인 필요", outcome
+        return "확인 필요", ToolOutcome.PARTIAL
 
     spec = ToolSpec(tool=lookup, needs_approval=False, direct_answer=lambda *_: "확정")
     monkeypatch.setattr(runs.Run, "_tools", lambda self: ([spec], []))

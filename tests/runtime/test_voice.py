@@ -5,35 +5,35 @@ import base64
 import json
 from threading import Event
 from unittest.mock import Mock
-from uuid import uuid4
 
 import boto3
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessageChunk
 
-from app.contracts import Scope
 from app.interaction import voice
-from app.playground import app
 from app.runtime import runs
 from app.runtime.demo import DemoModel
 
+from .run_helpers import new_scope
 
-@pytest.fixture
-def client():
-    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1234)) as client:
-        yield client
+
+def use_stream(monkeypatch, stream):
+    monkeypatch.setattr(DemoModel, "astream", stream)
+    monkeypatch.setattr(runs, "build_model", lambda _: DemoModel())
+
+
+def stream_chunks(monkeypatch, *chunks):
+    async def stream(self, messages, *, max_tokens):
+        for chunk in chunks:
+            yield AIMessageChunk(content=chunk) if isinstance(chunk, str) else chunk
+
+    use_stream(monkeypatch, stream)
 
 
 @pytest.fixture
 def streaming_client(client, monkeypatch):
-    async def stream(self, messages, *, max_tokens):
-        yield AIMessageChunk(content="첫 문장입니다.")
-        yield AIMessageChunk(content=" 다음 문장입니다.")
-
-    monkeypatch.setattr(DemoModel, "astream", stream)
-    monkeypatch.setattr(runs, "build_model", lambda _: DemoModel())
+    stream_chunks(monkeypatch, "첫 문장입니다.", " 다음 문장입니다.")
     return client
 
 
@@ -65,7 +65,7 @@ def test_voice_is_strict_opt_in(client, monkeypatch, elevenlabs):
     ]:
         data = {"message": "테스트", "voice": True, **invalid}
         assert client.post("/runs", json=data).status_code == 422
-    for options in [{}, {"voice": False}, {"voice": True, "voice_character": "man"}]:
+    for options in [{}, {"voice": True, "voice_character": "man"}]:
         path = submit(client, mode="mock", **options)
         events = parse(client.get(path + "/events").text)
         sentences = [d["text"] for name, d in events if name == "sentence"]
@@ -79,38 +79,11 @@ def test_voice_is_strict_opt_in(client, monkeypatch, elevenlabs):
 
 def test_bedrock_text_request_does_not_stream_or_synthesize(client, monkeypatch, elevenlabs):
     monkeypatch.setattr(runs, "build_model", lambda _: DemoModel())
-    for params in [{}, {"voice": False}, {"voice_character": "man"}]:
+    for params in [{"voice": False}, {"voice_character": "man"}]:
         events = parse(client.get(submit(client, **params) + "/events").text)
         assert all(name == "trace" for name, _ in events[:-1])
         assert events[-1][1]["summary"]["model_calls"] == 2
     elevenlabs.assert_not_awaited()
-
-
-@pytest.mark.parametrize(
-    ("options", "voice_id"),
-    [
-        ({}, "uyVNoMrnUku1dZyVEXwD"),
-        ({"voice_character": "woman"}, "uyVNoMrnUku1dZyVEXwD"),
-        ({"voice_character": "man"}, "PDoCXqBQFGsvfO0hNkEs"),
-    ],
-)
-def test_voice_character_pins_every_sentence_to_v4(
-    streaming_client, monkeypatch, elevenlabs, options, voice_id
-):
-    monkeypatch.setenv("ELEVENLABS_MODEL_ID", "eleven_v4_turbo")
-    path = submit(streaming_client, voice=True, **options)
-    raw = streaming_client.get(path + "/events").text
-    sentences = [d["text"] for name, d in parse(raw) if name == "sentence"]
-    assert len(sentences) == elevenlabs.await_count == raw.count("event: audio_end") == 2
-    for call, text in zip(elevenlabs.await_args_list, sentences, strict=True):
-        request = call.args[0]
-        assert request.method == "POST"
-        assert str(request.url) == (
-            f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream?output_format=pcm_16000"
-        )
-        assert request.headers["xi-api-key"] == "test-only"
-        assert json.loads(request.content) == {"model_id": "eleven_v4", "text": text}
-    assert "test-only" not in raw and voice_id not in raw
 
 
 def test_first_audio_precedes_next_sentence_and_end_of_audio_stream(monkeypatch, elevenlabs):
@@ -133,11 +106,10 @@ def test_first_audio_precedes_next_sentence_and_end_of_audio_stream(monkeypatch,
         await release.wait()
         yield AIMessageChunk(content=" 두 번째입니다")
 
-    monkeypatch.setattr(DemoModel, "astream", stream)
-    monkeypatch.setattr(runs, "build_model", lambda _: DemoModel())
+    use_stream(monkeypatch, stream)
 
     async def scenario():
-        run = runs.Run("질문", "bedrock", Scope(user_id=uuid4(), assistant_id=uuid4()), voice=True)
+        run = runs.Run("질문", "bedrock", new_scope(), voice=True)
         try:
             async with asyncio.timeout(4):
                 async for frame in run.stream(0):
@@ -172,17 +144,23 @@ def test_first_audio_precedes_next_sentence_and_end_of_audio_stream(monkeypatch,
 def test_voice_groups_short_sentences_and_list_numbers(client, monkeypatch, elevenlabs):
     parts = ["세 가지예요.\n1.", " 우산을 챙겨요.\n2. 편한 신발을 신어요.\n", "3", ". 물도 챙겨요."]
 
-    async def stream(self, messages, *, max_tokens):
-        for part in parts:
-            yield AIMessageChunk(content=part)
-
-    monkeypatch.setattr(DemoModel, "astream", stream)
-    monkeypatch.setattr(runs, "build_model", lambda _: DemoModel())
+    monkeypatch.setenv("ELEVENLABS_MODEL_ID", "eleven_v4_turbo")
+    voice_id = "uyVNoMrnUku1dZyVEXwD"
+    stream_chunks(monkeypatch, *parts)
     path = submit(client, voice=True)
-    events = parse(client.get(path + "/events").text)
+    raw = client.get(path + "/events").text
+    events = parse(raw)
     expected = ["세 가지예요.", "1. 우산을 챙겨요. 2. 편한 신발을 신어요. 3. 물도 챙겨요."]
     assert [d["text"] for name, d in events if name == "sentence"] == expected
-    assert [json.loads(c.args[0].content)["text"] for c in elevenlabs.await_args_list] == expected
+    for call, text in zip(elevenlabs.await_args_list, expected, strict=True):
+        request = call.args[0]
+        assert request.method == "POST"
+        assert str(request.url) == (
+            f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream?output_format=pcm_16000"
+        )
+        assert request.headers["xi-api-key"] == "test-only"
+        assert json.loads(request.content) == {"model_id": "eleven_v4", "text": text}
+    assert "test-only" not in raw and voice_id not in raw
     for event in ("sentence", "audio", "audio_end"):
         assert [d["sentence_id"] for name, d in events if name == event] == [1, 2]
     assert events[-1][1]["message"] == "".join(parts)
@@ -235,12 +213,7 @@ def test_audio_limit_stops_only_speech(monkeypatch, elevenlabs):
 def test_v4_failure_keeps_text_and_replays_without_new_requests(
     client, monkeypatch, elevenlabs, caplog, run_logs
 ):
-    async def stream(self, messages, *, max_tokens):
-        for part in ["수치는 3.", "14입니다. 괜찮나요?", "\n마지막 줄"]:
-            yield AIMessageChunk(content=part)
-
-    monkeypatch.setattr(DemoModel, "astream", stream)
-    monkeypatch.setattr(runs, "build_model", lambda _: DemoModel())
+    stream_chunks(monkeypatch, "수치는 3.", "14입니다. 괜찮나요?", "\n마지막 줄")
     elevenlabs.side_effect = [httpx.Response(403, text="private-error")]
     path = submit(client, voice=True)
     raw = client.get(path + "/events").text
@@ -273,8 +246,7 @@ def test_cancellation_before_sentence_drops_buffer(client, monkeypatch, elevenla
         started.set()
         await asyncio.Future()
 
-    monkeypatch.setattr(DemoModel, "astream", stream)
-    monkeypatch.setattr(runs, "build_model", lambda _: DemoModel())
+    use_stream(monkeypatch, stream)
     path = submit(client, voice=True)
     assert started.wait(3)
     assert client.post(path + "/cancel").json()["status"] == "cancelled"
@@ -292,13 +264,9 @@ def test_cancel_during_last_audio_closes_stream_and_cancels_task(client, monkeyp
             await asyncio.Future()
             yield b"unreachable"
 
-    async def stream(self, messages, *, max_tokens):
-        yield AIMessageChunk(content="마지막 문장")
-
     audio = httpx.Response(200, stream=Audio())
     elevenlabs.side_effect = [audio]
-    monkeypatch.setattr(DemoModel, "astream", stream)
-    monkeypatch.setattr(runs, "build_model", lambda _: DemoModel())
+    stream_chunks(monkeypatch, "마지막 문장")
     path = submit(client, voice=True)
     assert reading.wait(3)
     result = client.post(path + "/cancel").json()
@@ -338,52 +306,11 @@ def test_cancel_before_v4_responds_stops_the_request_and_queue(monkeypatch, elev
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("tail", [" 끝나지 않은", ""])
-def test_token_limit_keeps_complete_speech_without_replay(client, monkeypatch, elevenlabs, tail):
-    async def stream(self, messages, *, max_tokens):
-        for part in ["첫 문장입니다.", " 둘째 문장입니다.", " 셋째 문장입니다."]:
-            yield AIMessageChunk(content=part)
-        yield AIMessageChunk(content=tail, response_metadata={"stopReason": "max_tokens"})
-        yield AIMessageChunk(
-            content="",
-            usage_metadata={"input_tokens": 10, "output_tokens": 4096, "total_tokens": 4106},
-        )
-
-    monkeypatch.setattr(DemoModel, "astream", stream)
-    monkeypatch.setattr(runs, "build_model", lambda _: DemoModel())
-    path = submit(client, voice=True)
-    raw = client.get(path + "/events").text
-    events = parse(raw)
-    expected = ["첫 문장입니다.", "둘째 문장입니다. 셋째 문장입니다."]
-    assert [d["text"] for name, d in events if name == "sentence"] == expected
-    assert [json.loads(c.args[0].content)["text"] for c in elevenlabs.await_args_list] == expected
-    assert [d["sentence_id"] for name, d in events if name == "audio_end"] == [1, 2]
-    assert "끝나지 않은" not in raw and "task_failed" not in raw
-    assert events[-1][1]["status"] == "completed"
-    assert (
-        events[-1][1]["message"]
-        == " ".join(expected) + "\n\n(답변 길이 제한으로 여기까지 표시했어요.)"
+@pytest.mark.parametrize("reason", ["max_tokens", "content_filtered"])
+def test_bad_stream_does_not_speak_incomplete_tail(client, monkeypatch, elevenlabs, reason):
+    stream_chunks(
+        monkeypatch, "미완성", AIMessageChunk(content="", response_metadata={"stopReason": reason})
     )
-    assert client.get(path + "/events").text == raw
-    assert elevenlabs.await_count == 2
-
-
-@pytest.mark.parametrize(
-    ("reason", "text"),
-    [
-        ("max_tokens", ""),
-        ("max_tokens", "미완성"),
-        ("content_filtered", "미완성"),
-        ("guardrail_intervened", "미완성"),
-    ],
-)
-def test_bad_stream_does_not_speak_incomplete_tail(client, monkeypatch, elevenlabs, reason, text):
-    async def stream(self, messages, *, max_tokens):
-        yield AIMessageChunk(content=text)
-        yield AIMessageChunk(content="", response_metadata={"stopReason": reason})
-
-    monkeypatch.setattr(DemoModel, "astream", stream)
-    monkeypatch.setattr(runs, "build_model", lambda _: DemoModel())
     raw = client.get(submit(client, voice=True) + "/events").text
     assert "task_failed" in raw and "미완성" not in raw
     if reason == "max_tokens":

@@ -16,7 +16,7 @@ from app.runtime.check_state import ClosedCheck
 from mocks.proactivity import FakeNotificationHandoff
 
 from .check_fakes import CheckExample
-from .test_approval import call, until
+from .run_helpers import call, until
 from .test_check_acceptance import serve
 from .test_check_execution import SLOT, approve, enable_execution, prepare, start
 from .test_proposal_checks import limits_for

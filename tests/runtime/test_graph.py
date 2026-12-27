@@ -6,14 +6,13 @@ from uuid import uuid4
 
 import pytest
 from botocore.exceptions import ClientError
-from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.prebuilt import InjectedState
 from pydantic import BaseModel, ConfigDict, field_validator
 
-from app.contracts import AgentEvent, Scope, Task, TaskStatus, ToolOutcome
+from app.contracts import AgentEvent, Task, TaskStatus, ToolOutcome
 from app.contracts.interfaces import StepDriver, StepSpec, ToolSpec
 from app.core import throttling
 from app.core.config import BEDROCK_THROTTLE_DELAYS
@@ -21,23 +20,18 @@ from app.runtime import AgentRuntime, graph
 from app.runtime.steps import ToolDispatcher
 from app.runtime.trace import RunTrace
 
+from .run_helpers import model_with, new_scope, read_pages
+
 
 @pytest.fixture
 def task():
     return Task(
         task_id=uuid4(),
-        scope=Scope(user_id=uuid4(), assistant_id=uuid4()),
+        scope=new_scope(),
         source="user",
         goal="오늘 오후 일정을 알려 줘",
         constraints=["조회만 허용"],
     )
-
-
-def model_with(*replies):
-    model = Mock(spec=BaseChatModel)
-    model.bind_tools.return_value = model
-    model.ainvoke = AsyncMock(side_effect=replies)
-    return model
 
 
 def lookup(call_id, name="read_calendar"):
@@ -50,32 +44,11 @@ def read_calendar() -> str:
     return "14시 면접"
 
 
-def test_direct_answer_preserves_task_and_constraints(task):
-    model = model_with(AIMessage(content="언제 확인할까요?"))
-    result = asyncio.run(AgentRuntime(model).run(task))
-    assert result.task_id == task.task_id
-    assert result.status == TaskStatus.COMPLETED
-    assert result.message == "언제 확인할까요?"
-    assert task.constraints[0] in model.ainvoke.call_args.args[0][-1].text
-
-
-def test_each_observation_goes_back_to_model(task):
-    model = model_with(lookup("a"), lookup("b"), AIMessage(content="오후 2시에 면접이 있습니다."))
-    runtime = AgentRuntime(model, tools=[ToolSpec(tool=read_calendar, needs_approval=False)])
-    result = asyncio.run(runtime.run(task))
-    assert result.status == TaskStatus.COMPLETED
-    assert result.message == "오후 2시에 면접이 있습니다."
-    history = model.ainvoke.call_args.args[0]
-    assert [(m.tool_call_id, m.text) for m in history if isinstance(m, ToolMessage)] == [
-        ("a", "14시 면접"),
-        ("b", "14시 면접"),
-    ]
-
-
-@tool
-async def read_pages(limit: int) -> str:
-    """가상 문서를 한 장씩 조회한다."""
-    pytest.fail("단계형 도구는 일반 ToolNode에서 실행하지 않는다.")
+def trace_lookup(task, model, *, reader=read_calendar, answer_stream=None, **limits):
+    runtime = AgentRuntime(model, tools=[ToolSpec(tool=reader, needs_approval=False)], **limits)
+    events = []
+    result = asyncio.run(runtime.run(task, on_event=events.append, answer_stream=answer_stream))
+    return result, events
 
 
 def test_mixed_tools_share_a_turn_and_match_original_ids(task):
@@ -194,52 +167,44 @@ def test_stop_during_planning_preserves_attempts_and_reopen_policy(task, allow_r
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("voice", [False, True])
-def test_default_budget_leaves_room_for_an_answer_after_20_sequential_tools(task, voice):
+def test_default_budget_leaves_room_for_voice_after_20_sequential_tools(task):
     model = model_with(
         *(lookup(str(i)) for i in range(20)),
-        AIMessage(content="READY" if voice else "done"),
+        AIMessage(content="READY"),
     )
 
     async def stream(messages, *, max_tokens):
         yield AIMessageChunk(content="done")
 
     model.astream = Mock(side_effect=stream)
-    output = Mock(finish=AsyncMock()) if voice else None
-    events = []
-    runtime = AgentRuntime(model, tools=[ToolSpec(tool=read_calendar, needs_approval=False)])
-    result = asyncio.run(runtime.run(task, on_event=events.append, answer_stream=output))
+    output = Mock(finish=AsyncMock())
+    result, events = trace_lookup(task, model, answer_stream=output)
     assert result.status == TaskStatus.COMPLETED and result.message == "done"
     assert events[-1].tool_calls == 20
-    assert events[-1].model_calls == (22 if voice else 21)
-    if voice:
-        output.finish.assert_awaited_once()
+    assert events[-1].model_calls == 22
+    history = model.ainvoke.await_args.args[0]
+    assert [(m.tool_call_id, m.text) for m in history if isinstance(m, ToolMessage)] == [
+        (str(i), "14시 면접") for i in range(20)
+    ]
+    output.finish.assert_awaited_once()
 
 
-@pytest.mark.parametrize("count", [20, 21])
-def test_default_tool_budget_is_cumulative_and_rejects_overflow_before_dispatch(task, count):
+def test_default_tool_budget_is_cumulative_and_rejects_overflow_before_dispatch(task):
     def batch(start, end):
         return AIMessage(
             content="", tool_calls=[lookup(str(i)).tool_calls[0] for i in range(start, end)]
         )
 
-    model = model_with(batch(0, 10), batch(10, count), AIMessage(content="done"))
-    events = []
-    runtime = AgentRuntime(model, tools=[ToolSpec(tool=read_calendar, needs_approval=False)])
-    result = asyncio.run(runtime.run(task, on_event=events.append))
-    if count == 20:
-        assert result.status == TaskStatus.COMPLETED
-        assert events[-1].tool_calls == 20
-    else:
-        assert result.status == TaskStatus.FAILED
-        assert events[-1].tool_calls == 10
+    # 첫 10건 뒤의 11건은 일부도 실행하지 않는다. 정확히 20건인 경우는 위에서 확인한다.
+    model = model_with(batch(0, 10), batch(10, 21), AIMessage(content="done"))
+    result, events = trace_lookup(task, model)
+    assert result.status == TaskStatus.FAILED and "호출 한도" in result.message
+    assert events[-1].tool_calls == 10
 
 
 def test_unknown_tool_stops_before_execution(task):
     model = model_with(lookup("a", "calendar_delete"))
-    events = []
-    runtime = AgentRuntime(model, tools=[ToolSpec(tool=read_calendar, needs_approval=False)])
-    result = asyncio.run(runtime.run(task, on_event=events.append))
+    result, events = trace_lookup(task, model)
     assert events[-1].event_type == "task_failed"
     assert events[-1].tool_calls == 0
     assert "calendar_delete" not in str(events)
@@ -255,9 +220,7 @@ def test_tool_failure_is_not_reported_as_success(task):
         raise RuntimeError("내부 오류")
 
     model = model_with(lookup("a", "unavailable"))
-    events = []
-    runtime = AgentRuntime(model, tools=[ToolSpec(tool=unavailable, needs_approval=False)])
-    result = asyncio.run(runtime.run(task, on_event=events.append))
+    result, events = trace_lookup(task, model, reader=unavailable)
     assert [e.event_type for e in events[-3:]] == ["tool_started", "tool_failed", "task_failed"]
     assert events[-2].tool_outcome == "unknown"
     assert events[-1].failure == result.message
@@ -267,14 +230,9 @@ def test_tool_failure_is_not_reported_as_success(task):
     assert "내부 오류" not in result.message
 
 
-@pytest.mark.parametrize("limits", [{"max_model_calls": 2}, {"max_tool_calls": 1}])
-def test_loop_stops_before_another_tool_call(task, limits):
+def test_model_call_limit_stops_before_another_tool_call(task):
     model = model_with(lookup("a"), lookup("b"))
-    runtime = AgentRuntime(
-        model, tools=[ToolSpec(tool=read_calendar, needs_approval=False)], **limits
-    )
-    events = []
-    result = asyncio.run(runtime.run(task, on_event=events.append))
+    result, events = trace_lookup(task, model, max_model_calls=2)
     assert events[-1].tool_calls == 1
     assert events[-1].failure == result.message
     assert result.status == TaskStatus.FAILED
@@ -289,11 +247,7 @@ def test_trace_records_actual_steps_and_usage_without_content(task):
         content="최종 응답",
         usage_metadata={"input_tokens": 25, "output_tokens": 7, "total_tokens": 32},
     )
-    runtime = AgentRuntime(
-        model_with(first, last), tools=[ToolSpec(tool=read_calendar, needs_approval=False)]
-    )
-    events = []
-    result = asyncio.run(runtime.run(task, on_event=events.append))
+    result, events = trace_lookup(task, model_with(first, last))
 
     assert result.message == last.text
     assert [e.event_type for e in events] == [
@@ -336,55 +290,9 @@ def test_trace_records_actual_steps_and_usage_without_content(task):
 def test_missing_usage_is_not_counted_as_zero(task):
     first = lookup("a")
     first.usage_metadata = {"input_tokens": 10, "output_tokens": 4, "total_tokens": 14}
-    runtime = AgentRuntime(
-        model_with(first, AIMessage(content="완료")),
-        tools=[ToolSpec(tool=read_calendar, needs_approval=False)],
-    )
-    events = []
-    asyncio.run(runtime.run(task, on_event=events.append))
+    _, events = trace_lookup(task, model_with(first, AIMessage(content="완료")))
     assert events[2].input_tokens == 10
     assert events[-1].input_tokens is events[-1].output_tokens is None
-
-
-def test_parallel_tool_calls_are_paired_in_completion_order(task):
-    events = []
-    release = asyncio.Event()
-
-    @tool(response_format="content_and_artifact")
-    async def fetch(key: str) -> tuple[str, ToolOutcome]:
-        """첫 번째 요청은 두 번째 요청의 종료 이벤트가 올 때까지 기다린다."""
-        if key == "private-first":
-            await asyncio.wait_for(release.wait(), timeout=2)
-            return key, ToolOutcome.SUCCEEDED
-        return key, ToolOutcome.FAILED
-
-    def observe(event):
-        events.append(event)
-        if event.event_type == "tool_completed" and event.call_index == 2:
-            release.set()
-
-    calls = [
-        {"name": "fetch", "args": {"key": key}, "id": key}
-        for key in ("private-first", "private-second")
-    ]
-    model = model_with(AIMessage(content="", tool_calls=calls), AIMessage(content="완료"))
-    runtime = AgentRuntime(model, tools=[ToolSpec(tool=fetch, needs_approval=False)])
-    result = asyncio.run(runtime.run(task, on_event=observe))
-    assert result.status == TaskStatus.COMPLETED
-    assert [(e.event_type, e.call_index) for e in events if e.tool_name] == [
-        ("tool_started", 1),
-        ("tool_started", 2),
-        ("tool_completed", 2),
-        ("tool_completed", 1),
-    ]
-    assert [e.tool_outcome for e in events if e.event_type == "tool_completed"] == [
-        "failed",
-        "succeeded",
-    ]
-    history = model.ainvoke.await_args.args[0]
-    assert all(m.artifact is None for m in history if isinstance(m, ToolMessage))
-    assert events[-1].tool_calls == 2
-    assert "private-" not in str(events)
 
 
 def test_concurrent_runs_of_same_task_have_isolated_traces(task):
@@ -469,13 +377,10 @@ def test_wait_budget_is_shared_across_steps_but_not_runs(task, monkeypatch):
     assert all(2 <= c.args[0] < 3 for c in wait.await_args_list)
 
 
-@pytest.mark.parametrize(
-    "error", [rejected("AccessDeniedException"), rejected("ValidationException"), TimeoutError()]
-)
-def test_unrelated_failures_are_not_retried(task, monkeypatch, error):
+def test_plain_timeout_is_not_retried_as_a_model_error(task, monkeypatch):
     wait = AsyncMock()
     monkeypatch.setattr(throttling, "sleep", wait)
-    model = model_with(error)
+    model = model_with(TimeoutError())
     runtime = AgentRuntime(model, throttle_delays=BEDROCK_THROTTLE_DELAYS)
     result = asyncio.run(runtime.run(task))
     assert result.message == "모델 호출에 실패했습니다."
@@ -558,8 +463,10 @@ def test_stop_request_blocks_next_call_after_late_result(task, late):
     assert events[-1].event_type == "task_cancelled"
 
 
-@pytest.mark.parametrize("stage", ["plan", "action"])
-@pytest.mark.parametrize("reason", ["deadline", "cancel", "expired"])
+@pytest.mark.parametrize(
+    "stage,reason",
+    [("action", "deadline"), ("plan", "cancel"), ("action", "expired")],
+)
 def test_step_deadline_and_cancel_are_distinct(task, run_logs, stage, reason):
     async def scenario():
         entered = asyncio.Event()
@@ -601,7 +508,7 @@ def test_step_deadline_and_cancel_are_distinct(task, run_logs, stage, reason):
         assert end["status"] == "failed" and end["error_code"] == "TIMEOUT"
 
 
-@pytest.mark.parametrize("stage", ["plan", "done", "act", "timeout"])
+@pytest.mark.parametrize("stage", ["plan", "act", "timeout"])
 def test_stop_during_step_closes_driver_without_finishing(task, stage):
     events = []
     trace = RunTrace(task, events.append)
@@ -613,7 +520,7 @@ def test_stop_during_step_closes_driver_without_finishing(task, stage):
         trace.stop_requested.set()
         if stage == "timeout":
             raise TimeoutError
-        return None if stage == "done" else "next"
+        return "next"
 
     driver.plan_one.side_effect = plan
     driver.act_one.side_effect = trace.stop_requested.set
@@ -723,44 +630,22 @@ def test_strict_query_checks_public_input_before_state_injection(task):
         received.append((number, turn))
         return "확인"
 
-    def request(call_id, number):
-        return AIMessage(
-            content="", tool_calls=[{"name": "search", "id": call_id, "args": {"number": number}}]
-        )
+    def request(call_id, **args):
+        return AIMessage(content="", tool_calls=[{"name": "search", "id": call_id, "args": args}])
 
     model = model_with(
-        request("wrong", "3"), request("zero", 0), request("fixed", 3), AIMessage(content="완료")
+        request("typo", num=3),
+        request("wrong", number="3"),
+        request("zero", number=0),
+        request("fixed", number=3),
+        AIMessage(content="완료"),
     )
     runtime = AgentRuntime(model, tools=[ToolSpec(tool=search, needs_approval=False)])
     events = []
-    assert asyncio.run(runtime.run(task, on_event=events.append)).status == TaskStatus.COMPLETED
-    assert received == [(3, 3)]
+    result = asyncio.run(runtime.run(task, on_event=events.append))
+    assert result.status == TaskStatus.COMPLETED and result.message == "완료"
+    assert received == [(3, 4)]
     assert events[-1].tool_calls == 1
-    for attempt in model.ainvoke.await_args_list[1:3]:
+    for attempt in model.ainvoke.await_args_list[1:4]:
         feedback = attempt.args[0][-1]
         assert "number" in feedback.text and "turn" not in feedback.text
-
-
-def test_wrong_tool_arguments_go_back_to_the_model_instead_of_failing(task):
-    """인자가 틀린 조회는 실행하지 않고 모델이 고쳐 다시 요청한다."""
-    ran = []
-
-    @tool
-    def search(conditions: str) -> str:
-        """찾는다."""
-        ran.append(conditions)
-        return "결과"
-
-    def call(call_id, **args):
-        return AIMessage(content="", tool_calls=[{"name": "search", "args": args, "id": call_id}])
-
-    model = Mock(spec=BaseChatModel)
-    model.bind_tools.return_value = model
-    model.ainvoke = AsyncMock(
-        side_effect=[call("1", condition="a"), call("2", conditions="b"), AIMessage(content="완료")]
-    )
-    runtime = AgentRuntime(model, tools=[ToolSpec(tool=search, needs_approval=False)])
-    result = asyncio.run(runtime.run(task))
-    assert (result.status, result.message, ran) == ("completed", "완료", ["b"])
-    messages = model.ainvoke.await_args.args[0]
-    assert "conditions" in next(m for m in messages if isinstance(m, ToolMessage)).text

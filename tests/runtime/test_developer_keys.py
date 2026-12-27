@@ -2,14 +2,11 @@
 
 import json
 import secrets
-import time
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
 
 from app.contracts import ClarificationAnswer
@@ -18,46 +15,13 @@ from app.core.playground_sessions import COOKIE, SESSION_SECONDS
 from app.main import create_app
 from deploy.issue_keys import prepare
 
-HOST = "192.0.2.10"
-MANAGE = "/developer/keys"
-
-
-@pytest.fixture
-def proxy(monkeypatch):
-    secret = secrets.token_hex(32)
-    monkeypatch.setenv("PLAYGROUND_MODE", "shared")
-    monkeypatch.setenv("DEVELOPER_KEYS_ADMIN", "dev1")
-    monkeypatch.setenv("PLAYGROUND_HOST", HOST)
-    monkeypatch.setenv("PLAYGROUND_PROXY_KEY", secret)
-    monkeypatch.delenv("DEVELOPER_KEYS_DATABASE_URL", raising=False)
-    return {"X-Forwarded-Proto": "https", "X-Hearts-Proxy-Key": secret}
-
-
-@pytest.fixture
-def engine(monkeypatch, tmp_path):
-    url = f"sqlite:///{tmp_path}/keys.db"
-    monkeypatch.setenv("MIGRATION_DATABASE_URL", url)
-    command.upgrade(Config("alembic.ini"), "head")
-    store = sa.create_engine(url)
-    monkeypatch.setattr("app.playground.key_database", lambda: store)
-    return store
+from .api_helpers import HOST, MANAGE, expire_keys, issue, login, shared_client, wait_for_run, web
 
 
 @pytest.fixture
 def client(proxy, engine):
-    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as client:
+    with shared_client(proxy) as client:
         yield client
-
-
-def web(user="dev1"):
-    return {"Origin": f"https://{HOST}", "X-Hearts-User": user}
-
-
-def issue(client, user="dev1"):
-    response = client.post(MANAGE, headers=web(), json={"developer": user})
-    assert response.status_code == 201
-    assert response.headers["cache-control"] == "no-store"
-    return response.json()
 
 
 def test_disabled_without_key_store(proxy):
@@ -112,21 +76,15 @@ def test_expiration_and_limit_per_developer(client, engine):
     first, *others = [issue(client) for _ in range(5)]
     assert client.post(MANAGE, headers=web(), json={"developer": "dev1"}).status_code == 409
     issue(client, "dev2")
-    with engine.begin() as conn:
-        conn.execute(
-            keys.update()
-            .where(keys.c.digest == digest(first["api_key"]))
-            .values(expires_at=datetime.now(UTC) - timedelta(minutes=1))
-        )
+    expire_keys(engine, keys.c.digest == digest(first["api_key"]))
     assert client.get("/api/config", headers={"X-API-Key": first["api_key"]}).status_code == 401
     issue(client)
 
 
-@pytest.mark.parametrize("voice", [False, True])
-def test_authenticated_api_runs_and_isolation(client, voice):
+def test_authenticated_api_runs_and_isolation(client):
     owner = {"X-API-Key": issue(client)["api_key"]}
     other = {"X-API-Key": issue(client, "dev2")["api_key"], "X-Hearts-User": "dev1"}
-    body = {"message": "월요일 일정", "mode": "mock", "voice": voice, "request_id": str(uuid4())}
+    body = {"message": "월요일 일정", "mode": "mock", "voice": True, "request_id": str(uuid4())}
     for headers in [{}, web(), {"X-API-Key": "invalid"}]:
         assert client.post("/api/runs", headers=headers, json=body).status_code == 401
     assert client.get("/api/config", headers=list(owner.items()) * 2).status_code == 401
@@ -147,7 +105,7 @@ def test_authenticated_api_runs_and_isolation(client, voice):
     assert client.post(path + "/cancel", headers=other).status_code == 404
     events = client.get(path + "/events", headers=owner).text
     assert "task_completed" in events
-    assert ("event: sentence" in events) is voice
+    assert "event: sentence" in events
     rotated = {"X-API-Key": issue(client)["api_key"]}
     assert client.get(path, headers=rotated).json()["status"] == "completed"
     retry = client.post("/api/runs", headers=rotated, json=body)
@@ -163,14 +121,7 @@ def test_answer_requires_owner_and_current_choice_and_capacity(client, monkeypat
         "/api/runs", headers=owner, json={"message": "일정 알려줘", "mode": "mock"}
     ).json()
     path = "/api/runs/" + first["run_id"]
-    until = time.monotonic() + 3
-    while time.monotonic() < until:
-        waiting = client.get(path, headers=owner).json()
-        if waiting["status"] != "running":
-            break
-        time.sleep(0.01)
-    assert waiting["status"] == "waiting_clarification"
-    q = waiting["clarification"]
+    q = wait_for_run(client, path, "waiting_clarification", headers=owner)["clarification"]
     assert q["preview"]["options"][1]["label"] == "화요일"
     body = {"question_id": q["question_id"], "option_id": q["preview"]["options"][1]["id"]}
 
@@ -201,6 +152,8 @@ def test_answer_requires_owner_and_current_choice_and_capacity(client, monkeypat
     assert final.count("event: clarification") == 1 and q["preview"]["title"] not in final
     result = client.get(path, headers=owner).json()
     assert result["status"] == "completed" and "화요일" in result["message"]
+    assert result["summary"]["tool_calls"] == 1
+    assert [lookup["input"] for lookup in result["lookups"]] == [{"day": "화요일"}]
     assert result["task_id"] == first["task_id"] and result["clarification"] is None
 
 
@@ -296,11 +249,7 @@ def test_web_session_run_isolation_and_revocation(client, engine):
     other = issue(client, "dev2")
     origin = {"Origin": f"https://{HOST}"}
 
-    def login(item):
-        headers = origin | {"X-API-Key": item["api_key"]}
-        assert client.post("/login", headers=headers).status_code == 204
-
-    login(first)
+    login(client, first)
     body = {"message": "월요일 일정", "mode": "mock"}
     assert client.post("/runs", json=body).status_code == 403
     run = client.post("/runs", json=body, headers=origin)
@@ -309,17 +258,12 @@ def test_web_session_run_isolation_and_revocation(client, engine):
     assert "task_completed" in client.get(path + "/events").text
     assert client.get(path, headers=web()).status_code == 404
     assert client.get("/api" + path, headers={"X-API-Key": first["api_key"]}).status_code == 404
-    login(other)
+    login(client, other)
     assert client.get(path + "/events").status_code == 404
     assert client.post(path + "/cancel", headers=origin).status_code == 404
-    with engine.begin() as conn:
-        conn.execute(
-            keys.update()
-            .where(keys.c.owner == "dev2")
-            .values(expires_at=datetime.now(UTC) - timedelta(days=1))
-        )
+    expire_keys(engine, keys.c.owner == "dev2", age=timedelta(days=1))
     assert client.get("/config").status_code == 401
-    login(first)
+    login(client, first)
     issue(client)
     assert client.delete(MANAGE + "/" + first["id"], headers=web()).status_code == 204
     assert client.get(path + "/events").status_code == 401
@@ -370,9 +314,9 @@ def test_public_schema_only_describes_developer_routes(client, proxy):
     assert client.get("/api/config").status_code == 401
     post = public["/api/runs"]["post"]
     assert post["requestBody"]["content"]["application/json"]["example"]["mode"] == "mock"
-    voice = doc["components"]["schemas"]["StartRun"]["properties"]["voice"]
+    voice = schemas["StartRun"]["properties"]["voice"]
     assert voice["type"] == "boolean" and voice["default"] is False
-    character = doc["components"]["schemas"]["StartRun"]["properties"]["voice_character"]
+    character = schemas["StartRun"]["properties"]["voice_character"]
     assert character["enum"] == ["woman", "man"] and character["default"] == "woman"
     config = schemas["Config"]["properties"]
     assert "browser" in config
@@ -383,11 +327,10 @@ def test_public_schema_only_describes_developer_routes(client, proxy):
     assert "text/event-stream" in stream["responses"]["200"]["content"]
     assert {"202", "401", "409", "429", "503"} <= post["responses"].keys()
     assert "request_id" in schemas["StartRun"]["properties"] and "request_id" not in view
+    assert_run_input_schema(public, schemas)
 
 
-def test_public_schema_for_run_inputs(client):
-    doc = client.get("/_hearts/openapi.json").json()
-    schemas = doc["components"]["schemas"]
+def assert_run_input_schema(public, schemas):
     answer = schemas["ClarificationAnswer"]
     assert answer["required"] == ["question_id"]
     assert {branch["required"][0] for branch in answer["oneOf"]} == {"option_id", "text"}
@@ -396,14 +339,14 @@ def test_public_schema_for_run_inputs(client):
         assert branch["properties"][field]["type"] == "string"
 
     path = "/api/runs/{run_id}/"
-    body = doc["paths"][path + "answer"]["post"]["requestBody"]["content"]["application/json"]
+    body = public[path + "answer"]["post"]["requestBody"]["content"]["application/json"]
     for kind, field in (("single_choice", "option_id"), ("text", "text")):
         example = body["examples"][kind]["value"]
         assert set(example) == {"question_id", field}
         ClarificationAnswer.model_validate(example)
 
     for route in ("answer", "decision"):
-        error = doc["paths"][path + route]["post"]["responses"]["422"]
+        error = public[path + route]["post"]["responses"]["422"]
         ref = error["content"]["application/json"]["schema"]["$ref"]
         variants = schemas[ref.split("/")[-1]]["properties"]["detail"]["anyOf"]
         assert {v["type"] for v in variants} == {"array", "string"}
@@ -419,7 +362,7 @@ def test_schema_follows_router_changes(monkeypatch, proxy, engine):
         return [limit]
 
     monkeypatch.setattr("app.playground.router", extra)
-    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as api:
+    with shared_client(proxy) as api:
         paths = api.get("/_hearts/openapi.json").json()["paths"]
         assert "/api/runs" not in paths
         get = paths["/api/runs/added"]["get"]
@@ -431,7 +374,7 @@ def test_phone_schema_stable_and_approval_is_private(monkeypatch, proxy, engine)
     for name in ("KAT_API_KEY", "KAT_RESULT_URL", "KAT_RESULT_SECRET"):
         monkeypatch.delenv(name, raising=False)
     draft = {"phone_number": "01000000000", "objective": "영업시간 문의"}
-    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as api:
+    with shared_client(proxy) as api:
         schema = api.get("/_hearts/openapi.json").json()
         owner = {"X-API-Key": issue(api)["api_key"]}
         assert not api.get("/api/config", headers=owner).json()["phone_enabled"]
@@ -440,7 +383,7 @@ def test_phone_schema_stable_and_approval_is_private(monkeypatch, proxy, engine)
     monkeypatch.setenv("KAT_API_KEY", "fake")
     monkeypatch.setenv("KAT_RESULT_URL", f"https://{HOST}/kat/result")
     monkeypatch.setenv("KAT_RESULT_SECRET", secrets.token_hex(32))
-    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as api:
+    with shared_client(proxy) as api:
         assert api.get("/_hearts/openapi.json").json() == schema
         assert "/kat/result" not in schema["paths"]
         assert api.post("/kat/result", json={}).status_code == 401
@@ -466,7 +409,8 @@ def test_activity_is_private_and_separate_from_run_and_diagnostics(client, monke
     body = {"message": f"월요일 일정 {private}", "mode": "mock"}
     run = client.post("/api/runs", json=body, headers=owner).json()
     detail = f"/api/runs/{run['run_id']}"
-    assert "면접" in client.get(detail + "/events", headers=owner).text
+    events = client.get(detail + "/events", headers=owner).text
+    assert "면접" in events and "event: sentence" not in events
     response = client.get(path, headers=owner)
     assert response.headers["cache-control"] == "no-store"
     assert response.status_code == 200

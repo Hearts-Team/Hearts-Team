@@ -13,7 +13,7 @@ from app.runtime import checkpoint
 from app.runtime.check_delivery import CheckDelivery, DeliveryProviders
 
 from .check_fakes import CheckExample, Pause
-from .test_approval import call, until
+from .run_helpers import call, until
 from .test_check_acceptance import body, path, serve
 from .test_check_delivery import _handoff
 from .test_check_end_recovery import closed_result

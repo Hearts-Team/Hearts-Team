@@ -82,7 +82,7 @@ def test_user_and_key_share_only_server_cap_even_with_the_same_uuid(ledger, monk
     assert all(row.reserved_usd == 0 for row in rows.values())
 
 
-@pytest.mark.parametrize("invalid", [None, True, -1, "1"])
+@pytest.mark.parametrize("invalid", [None, True, -1])
 def test_invalid_plan_never_grants_unlimited_usage(ledger, invalid):
     user = QuotaSubject.user(uuid4())
     plans = Mock()

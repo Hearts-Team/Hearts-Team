@@ -5,38 +5,14 @@ from collections import Counter
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-import httpx
-from fastapi import FastAPI
+import pytest
 from langchain_core.messages import AIMessage
 
-from app.contracts import ApprovalStatus, Scope, TaskStatus
+from app.contracts import ApprovalStatus, TaskStatus
 from app.runtime import runs
-from app.runtime.router import router
 
-from .test_approval import Bank, call, script, until, use
-from .test_approval import reopen as reopen
-
-
-def client_for(owner, storage, restored):
-    """인증을 마친 소유자와 서버 시작 시 복원한 실행을 실제 라우터에 전달한다."""
-    app = FastAPI()
-    app.include_router(router)
-
-    @app.middleware("http")
-    async def state(request, call_next):
-        request.state.scope = owner
-        request.state.storage = storage
-        request.state.runs = restored
-        return await call_next(request)
-
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost")
-
-
-async def decide(client, run, approve):
-    return await client.post(
-        f"/runs/{run.id}/decision",
-        json={"approval_id": str(run.approval.approval_id), "approve": approve},
-    )
+from .api_helpers import client_for, decide
+from .run_helpers import Bank, call, new_scope, script, until, use
 
 
 async def send_twice(client, run, approve):
@@ -44,10 +20,11 @@ async def send_twice(client, run, approve):
     assert sorted(response.status_code for response in results) == [200, 409]
 
 
+@pytest.mark.runtime_db
 def test_only_owner_can_retry_unknown_operation_once(reopen, monkeypatch):
     bank = Bank()
     bank.block = True
-    owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+    owner = new_scope()
     other = owner.model_copy(update={"user_id": uuid4()})
     model = script([call(amount=3)], "완료")
     use(monkeypatch, model, bank.spec(recover=False))
@@ -90,9 +67,10 @@ def test_only_owner_can_retry_unknown_operation_once(reopen, monkeypatch):
     asyncio.run(asyncio.wait_for(scenario(), timeout=20))
 
 
+@pytest.mark.runtime_db
 def test_decisions_and_new_requests_compete_with_restored_work(reopen, monkeypatch):
     bank = Bank()
-    owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+    owner = new_scope()
     use(monkeypatch, script(*[[call(amount=i)] for i in range(1, 6)]), bank.spec())
 
     async def scenario():

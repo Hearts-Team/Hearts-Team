@@ -9,8 +9,10 @@ import pytest
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk
 
-from app.contracts import Context, Memory, Scope, Task
+from app.contracts import Context, Memory, Task
 from app.runtime import AgentRuntime
+
+from .run_helpers import new_scope
 
 SPICY = Memory(text="나는 매운 걸 못 먹어", source="chat:spicy", about_user=True)
 MINSU = Memory(text="친구 민수는 회를 못 먹어", source="chat:minsu")
@@ -20,9 +22,10 @@ MINSU = Memory(text="친구 민수는 회를 못 먹어", source="chat:minsu")
 def task():
     return Task(
         task_id=uuid4(),
-        scope=Scope(user_id=uuid4(), assistant_id=uuid4()),
+        scope=new_scope(),
         source="user",
         goal="저녁 먹을 곳 찾아 줘",
+        constraints=["조회만 허용"],
     )
 
 
@@ -63,15 +66,18 @@ def test_voice_answer_also_gets_memories(task, model):
 
 def test_empty_context_sends_the_same_request_as_no_context(task, model):
     runtime = AgentRuntime(model)
-    asyncio.run(runtime.run(task))
+    result = asyncio.run(runtime.run(task))
+    assert result.task_id == task.task_id
+    assert result.status == "completed" and result.message == "완료"
     asyncio.run(runtime.run(task, context=Context(scope=task.scope)))
 
     without, empty = (call.args[0] for call in model.ainvoke.call_args_list)
+    assert task.constraints[0] in without[-1].text
     assert [m.text for m in without] == [m.text for m in empty]
 
 
 def test_another_users_memory_is_rejected_before_calling_the_model(task, model):
-    other = Context(scope=Scope(user_id=uuid4(), assistant_id=uuid4()), memories=[SPICY])
+    other = Context(scope=new_scope(), memories=[SPICY])
     with pytest.raises(ValueError):
         asyncio.run(AgentRuntime(model).run(task, context=other))
     model.ainvoke.assert_not_called()

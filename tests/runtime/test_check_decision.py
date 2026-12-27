@@ -10,7 +10,7 @@ from app.runtime import checkpoint, router, runs
 from app.runtime.grants import select_option
 
 from .check_fakes import CheckExample
-from .test_approval import call, script
+from .run_helpers import call, script
 from .test_check_acceptance import body, path, serve
 from .test_check_pending import OTHER, prepare
 from .test_check_questions import add_alternative

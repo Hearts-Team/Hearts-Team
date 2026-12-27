@@ -40,6 +40,8 @@ Docker 방식은 [README](../README.md)를 참고하세요. 두 방식 모두 �
 uv run --locked pytest -q tests/runtime/test_routing.py::test_auto_role_overrides_and_existing_specialists
 ```
 
+Runtime 테스트에 필요한 [공통 픽스처](../tests/runtime/conftest.py)는 테스트 함수의 인자로 받습니다. 여러 파일에서 쓰는 준비 코드는 [가상 도구와 모델](../tests/runtime/run_helpers.py), [HTTP 요청과 응답](../tests/runtime/api_helpers.py), [OpenAI 응답 대역](../tests/runtime/openai_helpers.py), [강제 종료 시험 서버](../tests/runtime/crash_server.py)에서 가져옵니다.
+
 전체 회귀 검사, Ruff 전체 검사, PostgreSQL 통합·백업 복원, 브라우저 검사와 Docker 빌드는 [Backend CI](../.github/workflows/ci.yml)에 맡깁니다. 실패를 재현할 때는 실패한 사례부터 실행합니다.
 
 | CI 작업 | 검사 범위 |
@@ -104,7 +106,7 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 - 재시작 시 [실행 기록을 한 건씩 검사](../app/runtime/runs.py)합니다. 현재 버전에서 읽을 수 없거나 실행 ID, 대기 상태, 추적 정보가 잘못된 기록은 [진단 로그](run-logging.md#실행-흐름-읽기)를 남기고 건너뜁니다. 해당 실행의 작업과 만료 타이머는 시작하지 않습니다. 정상 실행은 계속 복원하고, 유효한 종료 표시만 정리합니다. 저장소 조회 자체가 실패하면 기동 오류로 처리합니다.
 - 같은 실행의 진행 저장과 종료 저장은 서버 안에서 순서대로 처리합니다. 종료할 때 `runs`의 복원 정보를 `{"terminal":"cancelled"}`처럼 상태만 있는 값으로 교체합니다. 쓰기 오류 시 재조회하고 확인할 수 없으면 서버가 실행 중인 동안 15초마다 종료 저장만 재시도합니다. 그래프를 먼저 삭제하고 마지막에 종료 표시를 지웁니다. 다음 기동 시 남은 종료 표시는 정리만 재시도합니다.
 - 구 버전은 종료 표시와 [재확인 승인안](interfaces.md#외부-작업-재확인)을 읽지 못합니다. 되돌릴 때는 새 복원 처리를 유지하거나 새 버전에서 미종료 실행과 정리 대상을 모두 처리한 뒤 교체하세요. 이전 승인 기록을 그대로 구 버전에서 복원하면 외부 작업이 실행될 수 있습니다.
-- 재시작 시나리오를 실제 DB에서 확인하려면 로컬 테스트용 DB 주소를 `HEARTS_TEST_DATABASE_URL`에 넣고 `uv run --locked pytest -q tests/runtime/test_approval.py tests/memory`를 실행합니다.
+- 승인 복구만 실제 DB에서 확인하려면 로컬 테스트 전용 DB 주소를 `HEARTS_TEST_DATABASE_URL`에 넣고 `uv run --locked pytest -q -m runtime_db tests/runtime/test_approval.py`를 실행합니다.
 - [Runtime 승인·복구 시험](#runtime-승인복구-시험)은 Docker가 있으면 별도 DB 설정 없이 실행할 수 있습니다.
 
 공용 서버에 처음 적용할 때는 다음 순서를 지킵니다.
@@ -158,7 +160,7 @@ CI의 `Runtime DB`와 같은 명령입니다. Memory와 같은 시험 도구를 
 uv run --locked python -m tools.memory_lab db test -- -m runtime_db tests/runtime
 ```
 
-- [승인 시험의 `reopen` 픽스처](../tests/runtime/test_approval.py)는 PostgreSQL을 쓰는 경우에만 `runtime_db` 표시를 붙입니다. 이 픽스처를 사용하는 새 시험도 자동으로 포함됩니다.
+- [실행 저장소를 다시 여는 `reopen` 픽스처](../tests/runtime/run_helpers.py)는 기본적으로 같은 메모리 저장소를 재사용합니다. 실제 연결을 다시 열거나 DB에 저장된 값을 확인해야 하는 시험에는 `@pytest.mark.runtime_db`를 붙여 PostgreSQL에서만 실행합니다. [제안 확인 저장소 시험](../tests/runtime/test_check_store.py)은 메모리 잠금과 PostgreSQL 행 잠금을 각각 검증합니다.
 - [신규 접수 시험](../tests/runtime/test_run_acceptance.py)은 최초 저장 지연·실패, 쓰기 응답 유실, 연결 종료와 동시 재요청을 확인합니다. [강제 종료 시험](../tests/runtime/test_decision_crash.py)은 202 직후에도 서버를 종료해 재기동 후 같은 실행을 조회하고 재전송·승인을 거쳐 가상 도구가 한 번만 호출되는지 확인합니다.
 - [보관 기한 시험](../tests/runtime/test_retention.py)은 일회용 PostgreSQL에서 만료 전후의 복원·조회, 그래프 삭제 실패 후 롤백과 재시도, 통화 캐시와 영수증의 독립적인 만료, 모의 전송 직후 강제 종료와 만료 후 재기동을 검증합니다.
 - [추가 답변 시험](../tests/runtime/test_answer_recovery.py)은 저장 실패 시 원래 질문과 기한 유지, 응답 유실 후 저장값 대조, 동시 답변과 취소·만료·종료를 검증합니다. 쓰기와 조회가 모두 불확실하면 실행 자리를 반환하고 저장값만 다시 읽습니다. [강제 종료 시험](../tests/runtime/test_decision_crash.py)은 503과 200 직후 각각 재기동해 가상 일정이 한 번만 조회되는지 확인합니다.

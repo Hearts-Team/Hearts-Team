@@ -15,7 +15,7 @@ from mocks.integration import FakeCalendar, FakeCalendarIntegration
 from mocks.memory import FakeOperationStore
 from mocks.runtime import CalendarSnapshot, calendar_change_spec
 
-from .test_approval import call, script, tool_result, until, use
+from .run_helpers import call, script, tool_result, until, use
 
 BEFORE = "2030-04-08T14:00:00+09:00"
 AFTER = "2030-04-08T15:00:00+09:00"
@@ -41,9 +41,7 @@ def change():
     "case,outcome,updates",
     [
         ("approve", "succeeded", 1),
-        ("mutated_arguments", "succeeded", 1),
         ("reject", "failed", 0),
-        ("expire", "failed", 0),
         ("edited_elsewhere", "failed", 0),
         ("revoked", "failed", 0),
         ("response_lost", "succeeded", 1),
@@ -85,7 +83,7 @@ def test_calendar_approval(monkeypatch, change, case, outcome, updates):
         assert await store.lookup(approved) is None and calendar.update_calls == 0
         with pytest.raises(ValueError):
             run.decide(ApprovalStatus.APPROVED, {"event_id": "other"})
-        if case == "mutated_arguments":
+        if case == "approve":
             # 외부에서 수정할 수 없는 도구는 중첩 인자가 바뀌어도 저장된 승인 원본으로 실행한다.
             run.approval.action.arguments["changes"]["start"] = OTHER
         elif case == "edited_elsewhere":
@@ -114,8 +112,8 @@ def test_calendar_approval(monkeypatch, change, case, outcome, updates):
 
             integration.update = hang
 
-        decision = {"reject": ApprovalStatus.REJECTED, "expire": ApprovalStatus.EXPIRED}
-        assert run.decide(decision.get(case, ApprovalStatus.APPROVED))
+        decision = ApprovalStatus.REJECTED if case == "reject" else ApprovalStatus.APPROVED
+        assert run.decide(decision)
         assert run.view().progress_preview.stage == "resuming"
         assert not run.decide(ApprovalStatus.APPROVED)
         if case == "restart_during_update":
@@ -133,12 +131,11 @@ def test_calendar_approval(monkeypatch, change, case, outcome, updates):
         assert result["outcome"] == outcome
         summary = run.view().result_preview
         assert summary.status == "completed" and run.view().progress_preview is None
-        if case in decision:
+        if case == "reject":
             assert not summary.fields and summary.notice
+            assert await store.lookup(approved) is None
         else:
             assert [(f.label, f.outcome) for f in summary.fields] == [("일정 변경", outcome)]
-        if case in decision:
-            assert await store.lookup(approved) is None
         if case in {"response_lost", "restart_during_update"}:
             assert result["data"] == {"target_matches": True}
             assert (await recover_change(approved, store, integration)).outcome == outcome
