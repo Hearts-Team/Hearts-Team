@@ -30,6 +30,27 @@ def path(scene):
     return f"/api/proposals/{scene.basis.proposal.proposal_id}/check"
 
 
+def inputs_for(scene, *, source=None, limits=None):
+    return CheckInputs(
+        proposals=source or scene.proposals,
+        resources=scene.resources,
+        calendar=scene.resources,
+        phone=scene.phone,
+        permissions=lambda: scene.permissions,
+        limits=limits or limits_for(scene),
+    )
+
+
+class _DecisionOnly(CheckProviders):
+    """결정 저장에서 끝나는 기존 단위 시험만 실행부 없이 승인을 허용한다."""
+
+    def can_approve(self, owner, proposal_id):
+        return True
+
+
+_DECISION_ONLY = object()
+
+
 @asynccontextmanager
 async def serve(
     monkeypatch,
@@ -39,29 +60,33 @@ async def serve(
     *,
     source=None,
     limits=None,
-    execution=None,
+    execution=_DECISION_ONLY,
+    model_mode="mock",
     delivery=None,
-    other_scope=None,
+    other_scene=None,
 ):
     @asynccontextmanager
     async def open_storage():
         yield storage
 
     monkeypatch.setattr(router, "open_storage", open_storage)
-    inputs = CheckInputs(
-        proposals=source or scene.proposals,
-        resources=scene.resources,
-        calendar=scene.resources,
-        phone=scene.phone,
-        permissions=lambda: scene.permissions,
-        limits=limits or limits_for(scene),
-    )
+    proposals = {
+        (scene.scope, scene.basis.proposal.proposal_id): inputs_for(
+            scene, source=source, limits=limits
+        )
+    }
+    if other_scene is not None:
+        proposals[other_scene.scope, other_scene.basis.proposal.proposal_id] = inputs_for(
+            other_scene
+        )
+    provider = _DecisionOnly if execution is _DECISION_ONLY else CheckProviders
     app = FastAPI()
-    app.state.check_providers = CheckProviders(
-        inputs=lambda owner, pid: inputs,
+    app.state.check_providers = provider.for_proposals(
+        proposals,
         now=scene.now,
         mock_model=lambda: model,
-        execution=execution,
+        model_mode=model_mode,
+        execution=None if execution is _DECISION_ONLY else execution,
         delivery=delivery,
     )
     app.include_router(router.router, prefix="/api")
@@ -73,8 +98,10 @@ async def serve(
             request.scope["state"] = dict(state)
             request.state.scope = scene.scope
             if "other" in request.headers:
-                request.state.scope = other_scope or scene.scope.model_copy(
-                    update={"user_id": uuid4()}
+                request.state.scope = (
+                    other_scene.scope
+                    if other_scene
+                    else scene.scope.model_copy(update={"user_id": uuid4()})
                 )
             return await call_next(request)
 
@@ -287,15 +314,17 @@ def test_question_and_answer_survive_restart_without_grant(monkeypatch, engine):
 def test_unknown_receipt_and_wait_recover_without_resubmission(monkeypatch):
     scene = CheckExample()
     storage = checkpoint.memory_storage()
-    model = script([call("ask_user", "ask", question="더 필요한 조건이 있나요?")])
+    claim = "예약을 금요일 11시로 바꿨어요. 더 도와드릴까요?"
+    model = script([call("ask_user", "ask", question=claim, candidate_refs=[])])
     monkeypatch.setattr(check_requests, "RECHECK_SECONDS", 0.01)
     monkeypatch.setattr(runs, "ANSWER_RECHECK_SECONDS", 0.01)
-    other = scene.scope.model_copy(update={"user_id": uuid4()})
+    other = CheckExample(scope=scene.scope.model_copy(update={"user_id": uuid4()}))
     proposal = scene.basis.proposal.model_copy(update={"proposal_id": uuid4()})
-    scene.proposals.add(other, scene.basis.model_copy(update={"proposal": proposal}))
+    other.basis = other.basis.model_copy(update={"proposal": proposal})
+    other.proposals.add(other.scope, other.basis)
 
     async def scenario():
-        async with serve(monkeypatch, scene, model, storage, other_scope=other) as (client, checks):
+        async with serve(monkeypatch, scene, model, storage, other_scene=other) as (client, checks):
             request, url = body(), path(scene)
             scene.proposals.unavailable = True
             assert (await client.post(url, json=request)).status_code == 503
@@ -376,6 +405,10 @@ def test_unknown_receipt_and_wait_recover_without_resubmission(monkeypatch):
             writing.clear()
             readable.clear()
             address = f"/api/runs/{run.id}"
+            waiting = (await client.get(address)).json()
+            assert waiting["status"] == "waiting_clarification"
+            assert "계정과 예약" in waiting["clarification"]["preview"]["title"]
+            assert claim not in str(waiting) and not run.approval
             answer = {"question_id": str(run.pending_question.question_id), "text": "조건 입력"}
             assert (await client.post(address + "/answer", json=answer)).status_code == 503
             assert writing.is_set() and run.answer_unconfirmed

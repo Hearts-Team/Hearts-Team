@@ -3,15 +3,18 @@
 import asyncio
 import json
 from datetime import timedelta
+from unittest.mock import AsyncMock, PropertyMock
+from uuid import UUID
 
 import pytest
 
 from app.contracts import BookingApprovalView, BookingViewState
+from app.contracts.operations import ResourceReadError
 from app.core.config import APPROVAL_TTL
 from app.runtime import checkpoint, router, runs
 
 from .check_fakes import CheckExample
-from .run_helpers import call, script
+from .run_helpers import call, script, until
 from .test_check_acceptance import body, path, serve
 from .test_proposal_checks import limits_for, proposal
 from .test_proposal_source import engine as engine
@@ -181,7 +184,9 @@ def test_publish_once_after_save_and_recheck(monkeypatch):
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
-@pytest.mark.parametrize("change", ["resolved", "conflict", "permission", "expired"])
+@pytest.mark.parametrize(
+    "change", ["resolved", "conflict", "permission", "expired", "revoked", "not_found"]
+)
 def test_recheck_closes_old_approval(monkeypatch, engine, change):
     scene, model, storage = CheckExample(), prepare(), checkpoint.memory_storage()
     source = stored(engine, scene)
@@ -207,17 +212,27 @@ def test_recheck_closes_old_approval(monkeypatch, engine, change):
                 events[k] = events[k].model_copy(update={"revision": "new"})
             elif change == "permission":
                 scene.permissions = ()
+            elif change == "revoked":
+                scene.resources.revoked.add(scene.account.account_id)
+            elif change == "not_found":
+                scene.proposals.inspect = AsyncMock(side_effect=ResourceReadError("not_found"))
             else:
                 scene.clock = run.approval.expires_at
             assert (await client.get("/api/pending")).json() == []
             view = (await client.get(address)).json()
-            assert view["status"] == ("completed" if change == "resolved" else "cancelled")
+            reason, status = {
+                "resolved": ("resolved", "completed"),
+                "expired": ("expired", "cancelled"),
+                "revoked": ("access_revoked", "failed"),
+            }.get(change, ("stale", "cancelled"))
+            assert view["status"] == status
+            assert ("계정 연결과 권한" in view["message"]) == (change == "revoked")
             assert "booking_approval" not in view and "booking_result" not in view
             assert view["booking_state"]["current"] is None
             saved = await checks.ledger.body(run.id)
             assert set(saved) == {"closed_check"}
             closed = saved["closed_check"]
-            assert closed["reason"] == (change if change in ("resolved", "expired") else "stale")
+            assert closed["reason"] == reason
             assert closed["resolve"] == (change == "resolved")
             assert model.ainvoke.await_count == 2
             scene.assert_read_only()
@@ -225,8 +240,20 @@ def test_recheck_closes_old_approval(monkeypatch, engine, change):
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
-def test_inquiry_only_and_missing_checkpoint(monkeypatch):
+@pytest.mark.parametrize("cause", ["permission", "unsupported", "permission_timeout"])
+def test_inquiry_only_and_missing_checkpoint(monkeypatch, cause):
     scene, storage = CheckExample(), checkpoint.memory_storage()
+    if cause == "permission":
+        scene.permissions = ()
+    else:
+        # 확정용 권한을 못 읽어도 개인정보를 제공하지 않는 문의 근거는 독립적이다.
+        permissions = PropertyMock(side_effect=TimeoutError("provider detail"))
+        monkeypatch.setattr(CheckExample, "permissions", permissions, raising=False)
+        if cause == "unsupported":
+            _, support, _ = scene.phone._fixtures[scene.confirm.requirements]
+            scene.phone.register(
+                scene.confirm, support.model_copy(update={"status": "unsupported"})
+            )
     model = script(
         [call("inspect_booking", "read"), call("check_availability", "free")],
         [proposal()],
@@ -235,16 +262,21 @@ def test_inquiry_only_and_missing_checkpoint(monkeypatch):
 
     async def scenario():
         async with serve(monkeypatch, scene, model, storage) as (client, checks):
-            scene.permissions = ()
             request = body()
             assert (await client.post(path(scene), json=request)).status_code == 202
             (run,) = checks.runs.values()
             await run.worker
             (only,) = (await client.get("/api/pending")).json()
+            assert run.check.call_id == "inquiry"
             assert only["allowed_options"] == ["inquire_only"]
             assert only["confirm_before"] is only["calendar_before"] is None
             assert only["approval"]["calendar_effect"] == "none"
             assert not only["approval"]["disclosure_fields"]
+            if cause == "unsupported":
+                permissions.assert_not_called()
+            elif cause == "permission_timeout":
+                permissions.assert_called()
+                assert "provider detail" not in str(model.ainvoke.await_args_list)
             assert (await client.get("/api/pending", headers=LEGACY)).json() == []
         await storage.saver.adelete_thread(str(run.id))
         async with serve(monkeypatch, scene, model, storage) as (client, checks):
@@ -257,6 +289,55 @@ def test_inquiry_only_and_missing_checkpoint(monkeypatch):
             assert (await client.get(address, headers=OTHER)).status_code == 404
             assert (await client.get("/api/pending", headers=OTHER)).json() == []
             scene.assert_read_only()
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_unusable_inquiry_preserves_confirmation_timeout(monkeypatch):
+    async def scenario():
+        for invalid in ("expired", "missing_control", "expires_before_offer"):
+            scene = CheckExample()
+            assess = scene.phone.assess
+            change = {
+                "expired": {"valid_until": scene.now()},
+                "missing_control": {"enforces": ()},
+                "expires_before_offer": {"valid_until": scene.now() + timedelta(seconds=1)},
+            }[invalid]
+
+            async def read(scope, requirements):
+                if requirements.mode == "confirm_within_limits":
+                    raise TimeoutError
+                return (await assess(scope, requirements)).model_copy(update=change)
+
+            scene.phone.assess = read
+            if invalid == "expires_before_offer":
+                # 처음에는 문의가 가능했지만 빈 시간을 확인하는 사이 지원 기한이 지났다.
+                events = scene.resources.list_events
+
+                async def delayed(scope, period):
+                    if period == scene.windows[0]:
+                        scene.clock = change["valid_until"]
+                    return await events(scope, period)
+
+                scene.resources.list_events = delayed
+            model = script(
+                [call("inspect_booking", "read")],
+                [call("check_availability", "free")],
+                [proposal("inquire_only")],
+                "예약을 바꿨어요.",
+            )
+            async with serve(monkeypatch, scene, model, checkpoint.memory_storage()) as (
+                client,
+                checks,
+            ):
+                response = await client.post(path(scene), json=body())
+                assert response.status_code == 202
+                run_id = UUID(response.json()["run_id"])
+                await until(lambda: run_id not in checks.runs)
+                closed = (await checks.ledger.body(run_id))["closed_check"]
+                assert closed["status"] == "failed" and closed["reason"] == "source_unavailable"
+                assert (await client.get("/api/pending")).json() == []
+                scene.assert_read_only()
 
     asyncio.run(asyncio.wait_for(scenario(), 10))
 

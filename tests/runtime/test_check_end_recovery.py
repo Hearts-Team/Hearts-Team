@@ -50,6 +50,12 @@ def test_calendar_full_interval_after_restart_never_repeats_write(monkeypatch, e
             assert first.recheck.operation_id == first.execution.calendar.action.operation_id
             assert first.result_version == 1 and not first.cleanup_pending
             calls = model.ainvoke.await_count
+        # 실행권 저장소가 없는 기동에서는 결과만 보여 주고 일정 조회 횟수는 보존한다.
+        offline = options | {"execution": None}
+        async with serve(monkeypatch, scene, model, storage, **offline) as (client, checks):
+            assert (await client.get(address)).json()["booking_result"]["calendar"] == "unknown"
+            assert run.id not in checks.rechecks._due
+            assert (await closed_result(checks, run)).recheck == first.recheck
         async with serve(monkeypatch, scene, model, storage, **options) as (client, checks):
             assert (await client.get(address)).json()["result_version"] == 1
             assert (await client.get(address, headers={"other": "1"})).status_code == 404
@@ -175,6 +181,8 @@ def test_interrupted_lookup_waits_for_lease_then_stops_on_revocation(monkeypatch
             first = await closed_result(checks, run)
         # 서버 기동만으로 재조회를 시작한다. 클라이언트 요청 없이 선점 직후 중단한다.
         scene.clock = first.recheck.next_at
+        # 발신 실행부가 빠져도 원래 통화의 보고는 읽을 수 있다.
+        options["execution"] = None
         async with serve(monkeypatch, scene, model, storage, **options) as (_, checks):
             await reading.wait()
             claimed = await closed_result(checks, run)

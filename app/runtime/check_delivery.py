@@ -83,6 +83,13 @@ class _Attempt(BaseModel, extra="forbid", frozen=True):
     retry_at: AwareDatetime
 
 
+@dataclass(frozen=True)
+class _ApprovalCheck:
+    """최초 제출이면 None, 재제출이면 미접수가 확인된 시도의 ID다."""
+
+    previous: UUID | None
+
+
 class CheckDelivery:
     """실행 행의 요청을 원본으로 쓰고, 별도의 만료 행에 인계 시도만 기록한다."""
 
@@ -161,7 +168,26 @@ class CheckDelivery:
 
         # 활성 요청은 저장을 확인하고 공개한 현재 승인만 사용한다. 취소·폐기 중에는 보내지 않는다.
         run = self.checks.runs.get(run_id)
-        if not run or not run.booking_view or not value.get("waiting") or not run.check:
+        if (
+            not run
+            or not value.get("waiting")
+            or not run.check
+            or not run.waiting
+            or not run.approval
+        ):
+            return []
+        if not run.booking_view:
+            # 준비 상태를 다시 읽으면 그 사이 복구된 대기의 재검사 예약이 사라질 수 있다.
+            if not (
+                run._submission
+                or run._cancellation
+                or run._ending
+                or run.expired
+                or run.suspending
+                or run.now() >= run.approval.expires_at
+            ):
+                run._checking_wait = True
+                self._retry = True
             return []
         notice = run.check.approval_notice
         if (
@@ -210,9 +236,9 @@ class CheckDelivery:
             offset += len(page)
 
     async def _claim_pending(
-        self, job: _Request, *, verified_retry: UUID | None = None
-    ) -> tuple[_Attempt, bool] | UUID | None:
-        """승인 재제출은 먼저 미접수 시도 ID만 돌려준다. 외부 조회 중에는 잠금을 놓는다."""
+        self, job: _Request, *, verified: _ApprovalCheck | None = None
+    ) -> tuple[_Attempt, bool] | _ApprovalCheck | None:
+        """승인 제출을 검증하는 동안에는 잠금과 전송 횟수를 쓰지 않는다."""
         ledger = self.checks.ledger
         handoff = self.provider.handoff
         async with ledger._transaction(f"delivery:{job.key}") as rows:
@@ -221,8 +247,8 @@ class CheckDelivery:
                 return None
             raw = await rows.get(_ATTEMPTS, job.key)
             number = 1
-            if raw:
-                old = _Attempt.model_validate(raw)
+            old = _Attempt.model_validate(raw) if raw is not None else None
+            if old:
                 original = old.request
                 current = original == job
                 if (
@@ -255,14 +281,17 @@ class CheckDelivery:
                     if rows.now < old.retry_at:
                         self._retry = True
                         return None
-                    if job.kind == "approval" and verified_retry != old.attempt_id:
-                        return old.attempt_id
                     number = old.number + 1
             until = min(job.expires_at, rows.run_until)
             if job.kind != "resolve":
                 until = min(until, handoff.lookup_until)
             if rows.now >= until:
                 return None
+            if job.kind == "approval":
+                # 접수 여부가 불명확하면 위에서 기존 키 조회만 반환한다.
+                required = _ApprovalCheck(old.attempt_id if old else None)
+                if verified != required:
+                    return required
             attempt = _Attempt(
                 request=job, number=number, lookup_until=until, retry_at=rows.now + _RETRY
             )
@@ -331,7 +360,7 @@ class CheckDelivery:
     async def _deliver(self, job: _Request) -> None:
         try:
             claimed = await self._claim_pending(job)
-            if isinstance(claimed, UUID):
+            if isinstance(claimed, _ApprovalCheck):
                 # 권한 회수·충돌 해소·후보 변경을 먼저 확인한다. 일시 장애는 전송 횟수를 쓰지 않는다.
                 run = self.checks.runs.get(job.run_id)
                 body = await self.checks.ledger.body(job.run_id)
@@ -340,8 +369,8 @@ class CheckDelivery:
                 async with asyncio.timeout(_RETRY.total_seconds()):
                     if not await self.checks._visible(run, body):
                         return
-                claimed = await self._claim_pending(job, verified_retry=claimed)
-                if isinstance(claimed, UUID):
+                claimed = await self._claim_pending(job, verified=claimed)
+                if isinstance(claimed, _ApprovalCheck):
                     self._retry = True
                     return
             if not claimed or self._closed:

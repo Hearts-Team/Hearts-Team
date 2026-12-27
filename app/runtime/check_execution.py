@@ -5,14 +5,14 @@ import hashlib
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated
 from uuid import UUID, uuid4, uuid5
 
 from langchain_core.messages import ToolCall, ToolMessage
 from langchain_core.tools import InjectedToolArg, tool
 
-from app.contracts import Action, Approval, TimeWindow, ToolOutcome, ToolResult
+from app.contracts import Action, Approval, Scope, TimeWindow, ToolOutcome, ToolResult
 from app.contracts.booking import ApprovedCall, CallEvidence
 from app.contracts.interfaces import ActionConflict, DispatchGate, OperationStore, ToolSpec
 from app.contracts.operations import ResourceReadError, same_action
@@ -38,6 +38,8 @@ class ExecutionProviders:
 
     store: OperationStore
     bind: Callable[..., bool]
+    # 외부 요청 없이 확인할 수 있는 현재 전송 가능 상태. 결과 재조회는 계속 허용한다.
+    ready: Callable[[Scope, UUID], bool] | None = None
 
 
 @tool
@@ -367,6 +369,7 @@ class CheckExecution:
             or self.state.blocked
             or run._recovery_only
             or self.state.grant != self.grant
+            or not run.checks.providers.can_approve(run.check.scope, run.check.proposal_id)
         )
 
     def _can_repair(self, now: datetime) -> bool:
@@ -378,6 +381,37 @@ class CheckExecution:
             and not self.state.calendar
             and not self.state.repair_entered
         )
+
+    def offered_followup(self) -> str | None:
+        """이번 모델 호출에 보여 줄 명세만 고른다. 요청 시 원본과 실행권은 다시 검사한다."""
+        phone = self.state.phone
+        report = phone.evidence
+        if self.stopped() or self.state.calendar or not report or not phone.observed_at:
+            return None
+        now = self.run.now()
+        promise = self.grant.calendar
+        if promise and now < promise.send_before:
+            review = review_check(self.run.check, inputs=self.inputs)
+            if "calendar" in review.missing:
+                return update_booking_calendar.name
+        req = self.grant.phone.requirements
+        if (
+            not self.run.check.supports_v2
+            or now >= self.decision.expires_at
+            or not req.duration_minutes
+            or not report.alternatives
+        ):
+            return None
+        action = resolve_action_ref(self.state, self.inputs)
+        for start in report.alternatives:
+            try:
+                end = start.astimezone(UTC) + timedelta(minutes=req.duration_minutes)
+                window = TimeWindow(start=start, end=end)
+            except (OverflowError, ValueError):
+                continue
+            if report.supports_alternative(action, req.model_copy(update={"windows": (window,)})):
+                return propose_alternative.name
+        return None
 
     async def review_completion(self, *, can_repair: bool) -> CompletionReview:
         return review_check(
@@ -425,7 +459,9 @@ class CheckExecution:
             raise CheckConflict
         calendar = self.state.calendar
         if calendar and calendar.entered_at and not calendar.observed_at:
-            await self._calendar(calendar.action.arguments["changes"])
+            # 실행권 저장소가 없으면 재선점하지 않고 종료 기록의 원본 재조회로 넘긴다.
+            if self.providers is not None:
+                await self._calendar(calendar.action.arguments["changes"])
         elif self.state.phone.entered_at and not self.state.phone.observed_at:
             await self._phone()
 
@@ -457,6 +493,9 @@ class CheckExecution:
         prior = self.state.calendar
         if (
             self.stopped()
+            # 모델이 명세에 없는 도구를 요청해도 실행하지 않는다. 이미 저장한 일정은 아래에서
+            # 원래 요청과 완전히 같은지 확인하고 복원한다.
+            or (not prior and call["name"] != self.offered_followup())
             or not call["id"]
             or call["id"] == self.call_id
             or any(call["id"] == prior.phone.call_id for prior in self.state.history)
@@ -482,15 +521,17 @@ class CheckExecution:
         else:
 
             def reserve(state, now):
-                if (
-                    self.stopped()
-                    or state.calendar
-                    or action != self._authorize(call["args"], op, now)
-                ):
+                if state.calendar:
+                    raise CheckConflict
+                if self.stopped() or now >= self.grant.calendar.send_before:
+                    return state.model_copy(update={"blocked": "calendar_unverified"})
+                if action != self._authorize(call["args"], op, now):
                     raise CheckConflict
                 return state.model_copy(update={"calendar": step})
 
             await save_execution(self.run, reserve)
+            if self.state.blocked:
+                raise ValueError("일정 수정 요청을 저장하지 않았습니다.")
         return str(op)
 
     async def _followup(self, window: TimeWindow | None = None) -> tuple[Approval, SavedCandidate]:
@@ -504,13 +545,16 @@ class CheckExecution:
             self.state.decision.decision.option_id, self.run.view_version + 1, window=window
         )
         self.state.check_followup(saved)
+        if window is None:
+            # 재확인에는 새 조건이 없다. 저장 전후 공통 검사에서 원본 조회 장애를 재시도한다.
+            return approval, saved
         selection = self.run.check.selection.model_copy(update={"candidate_id": saved.operation_id})
         state = self.run.check.model_copy(update={"selection": selection, "candidate": saved})
         try:
             fresh = await self.run.checks.verify_candidate(self.run, state, inputs=self.inputs)
-        except (StaleProblem, ResourceReadError):
+        except (StaleProblem, ResourceReadError, TimeoutError, ConnectionError):
             raise ValueError from None
-        if window and not self.state.phone.evidence.supports_alternative(
+        if not self.state.phone.evidence.supports_alternative(
             resolve_action_ref(self.state, self.inputs), fresh.calls[-1].requirements
         ):
             raise ValueError
@@ -603,7 +647,11 @@ class CheckExecution:
         return fresh
 
     async def _enter_phone(self, action: Action) -> bool:
-        fresh = await self._bind(action)
+        # 원본 조회 중에는 발신 진입을 시도하지 않았다. 저장 응답 유실은 별도로 대조한다.
+        try:
+            fresh = await self._bind(action)
+        except (TimeoutError, ConnectionError):
+            raise ResourceReadError("unavailable") from None
         basis = fresh.context.basis
         until = max(basis.reoffer_until, basis.reference_until, basis.proposal.expires_at)
         index = fresh.calls.index(ApprovedCall.model_validate(action.arguments))
@@ -794,12 +842,12 @@ class CheckExecution:
                     return {"calendar": "not_sent", "reason": "unverified"}
 
                 def enter(state, now):
-                    if (
-                        self.stopped()
-                        or now >= send_before
-                        or state.calendar != step
-                        or self._authorize(args, action.operation_id, now) != action
-                    ):
+                    if state.calendar != step:
+                        raise CheckConflict
+                    if self.stopped() or now >= send_before:
+                        # 잠금을 기다리다 중단되면 진입 없이 미반영 사실만 남긴다.
+                        return state.model_copy(update={"blocked": "calendar_unverified"})
+                    if self._authorize(args, action.operation_id, now) != action:
                         raise CheckConflict
                     return state.model_copy(
                         update={
@@ -810,6 +858,8 @@ class CheckExecution:
                     )
 
                 direct = await save_execution(self.run, enter)
+                if self.state.blocked:
+                    return {"calendar": "not_sent", "reason": "unverified"}
             gate = DispatchGate(send_before=send_before, stopped=self.stopped)
             read = CalendarRead(
                 grant=self.grant,

@@ -127,6 +127,8 @@ class CheckExample:
         self.permissions = tuple(
             DisclosurePermission(owner=self.scope, **p) for p in raw["permissions"]
         )
+        # 조회 한도에 넣을 참조와 나중에 회수될 수 있는 현재 권한을 분리한다.
+        self.disclosures = tuple(p.disclosure for p in self.permissions)
         self.phone = FakeBookingPhone(
             self.scope, now=self.now, authorize=AsyncMock(return_value=False)
         )

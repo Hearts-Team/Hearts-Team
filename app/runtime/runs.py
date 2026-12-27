@@ -1,12 +1,13 @@
 """개발 서버의 실행 단위. 한 프로세스에서 실행하며, 저장된 실행은 재시작 후 이어 간다."""
 
 import asyncio
+import hashlib
 import json
 import logging
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 from weakref import WeakKeyDictionary
 
@@ -37,6 +38,7 @@ from app.contracts.proactivity import StaleProblem
 from app.core import gateway
 from app.core.config import (
     APPROVAL_TTL,
+    BEDROCK_PRESETS,
     BEDROCK_THROTTLE_DELAYS,
     MEMORY_ANSWER_MAX_TOKENS,
     BedrockConfigError,
@@ -85,20 +87,23 @@ from .check_state import (
     CheckState,
     ClosedCheck,
     DiscardRecord,
+    RevokedProblem,
     check_message,
+    check_review_reason,
     check_task,
     requires_v2,
 )
 from .check_store import CheckConflict, CheckCorrupt
+from .check_tools import CheckFindings, read_issue
 from .checkpoint import RUNS, RuntimeStore, Storage, decode_run_entry, memory_storage
-from .completion import CompletionReview, review_completion
+from .clarification import public_check_question
 from .demo import DemoModel, schedule_answer, schedule_day, schedule_tool
 from .grants import select_option
 from .graph import AgentRuntime, model_failure
 from .previews import RunPreviews
 from .proposal_source import ResolvedProblem
 from .routing import calculate
-from .state import RunProgress
+from .state import Mode, RunProgress
 from .trace import RunTrace
 
 if TYPE_CHECKING:
@@ -106,7 +111,6 @@ if TYPE_CHECKING:
     from .check_requests import CheckRequests
 
 logger = logging.getLogger(__name__)
-Mode = Literal["mock", "openai", "bedrock"]
 MAX_ACTIVE = 8
 END_RETRY_SECONDS = 15
 ANSWER_RECHECK_SECONDS = 2
@@ -247,6 +251,37 @@ class RunRecord(BaseModel):
         default=None, strict=True, gt=0, exclude_if=lambda v: v is None
     )
 
+    def check_model_digest(self) -> str | None:
+        """접수 때 고른 모델과 비용 주체를 한 묶음으로 대조한다. 환경은 다시 읽지 않는다."""
+        routes, preset = self.routes, self.bedrock_preset
+        if self.mode == "mock":
+            if preset or (
+                routes
+                and (
+                    routes.main != "mock"
+                    or routes.main_openai
+                    or routes.overrides
+                    or routes.automatic
+                )
+            ):
+                raise ValueError("모의 확인에 외부 모델 경로가 있습니다.")
+            return None
+        if (
+            not routes
+            or not routes.main.strip()
+            or routes.main == "mock"
+            or routes.main_openai != (self.mode == "openai")
+            or (routes.automatic and not routes.main_openai)
+            or ModelRole.AGENT in routes.overrides
+            or (preset and (self.mode != "bedrock" or routes.main != BEDROCK_PRESETS[preset]))
+        ):
+            raise ValueError("제안 확인의 모델 설정을 복원할 수 없습니다.")
+        policy = self.model_dump(
+            mode="json",
+            include={"run_id", "mode", "routes", "bedrock_preset", "usage_key_id", "log_key_id"},
+        )
+        return hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
+
     def validate_check(self) -> None:
         state = self.check
         if state is None:
@@ -258,15 +293,11 @@ class RunRecord(BaseModel):
             or self.run_id != state.run_id
             or self.request_id != state.request_id
             or self.task != check_task(state.scope, state.task_id)
-            or self.mode != "mock"
+            or self.mode != state.model_mode
+            or state.model_digest != self.check_model_digest()
             or self.voice_character is not None
             or self.memory_plan is not None
             or self.memory_note is not None
-            or (
-                self.routes
-                and (self.routes.main != "mock" or self.routes.overrides or self.routes.automatic)
-            )
-            or self.bedrock_preset is not None
             or self.search is not None
         ):
             raise ValueError("확인 실행의 소유자나 실행 범위가 다릅니다.")
@@ -456,7 +487,6 @@ class Run:
         self.view_version: int | None = None
         self._stored_view_version: int | None = None
         self.check_reason: CheckReason | None = None
-        self.unsupported_until: datetime | None = None
         self._restored_stop: CheckInterrupt | None = None
         self._graph_ended = False
         self._checking_wait = False
@@ -507,16 +537,38 @@ class Run:
     @classmethod
     def from_proposal(
         cls,
-        state: CheckRef,
+        state: CheckState | ClosedCheck,
         checks: "CheckRequests",
         log_key_id: UUID | None = None,
         usage_key_id: UUID | None = None,
     ) -> "Run":
+        task = check_task(state.scope, state.task_id)
+        if isinstance(state, ClosedCheck):
+            # 읽기 전용 결과에는 경로·키가 없다. 현재 서버의 모델 설정도 읽지 않는다.
+            run = cls.__new__(cls)
+            run._setup(state.run_id, task, state.model_mode, None, None, checks.storage)
+            run.request_id = state.request_id
+            run.accepted = run.restored = True
+            run.log_key_id = run.usage_key_id = None
+            run.bedrock_preset = run.routes = None
+            run.checks = checks
+            run.view_version = run._stored_view_version = state.view_version
+            run.closed_check = state
+            run.result = state.result or TaskResult(
+                task_id=state.task_id,
+                status=state.status,
+                message=check_message(state.status, state.reason, state.execution),
+            )
+            return run
+
+        preset = bedrock_preset() if state.model_mode == "bedrock" else None
         record = RunRecord(
             run_id=state.run_id,
             request_id=state.request_id,
-            task=check_task(state.scope, state.task_id),
-            mode="mock",
+            task=task,
+            mode=state.model_mode,
+            bedrock_preset=preset,
+            routes=ModelRoutes.load(preset or state.model_mode),
             voice_character=None,
             approval=None,
             waiting=False,
@@ -525,25 +577,21 @@ class Run:
             trace=None,
             log_key_id=log_key_id,
             usage_key_id=usage_key_id,
-            check=state if isinstance(state, CheckState) else None,
-            view_version=state.view_version if isinstance(state, ClosedCheck) else 1,
+            check=state,
+            view_version=1,
         )
+        record.check.model_digest = record.check_model_digest()
+        record.validate_check()
         run = cls.from_record(record, None, checks.storage)
         run.checks = checks
         run.restored = False
-        if isinstance(state, ClosedCheck):
-            run.closed_check = state
-            run.restored = True
-            run.result = state.result or TaskResult(
-                task_id=state.task_id,
-                status=state.status,
-                message=check_message(state.status, state.reason, state.execution),
-            )
         return run
 
     @classmethod
     def from_record(cls, record: RunRecord, phone: PhoneService | None, storage: Storage) -> "Run":
         """저장된 값만 읽는다. 모든 복원 정보가 유효할 때까지 작업을 예약하지 않는다."""
+        if record.check and record.mode != "mock" and not record.routes:
+            raise ValueError("제안 확인의 저장된 모델 경로가 없습니다.")
         run = cls.__new__(cls)
         run._setup(record.run_id, record.task, record.mode, record.voice_character, phone, storage)
         run.request_id = record.request_id
@@ -738,6 +786,7 @@ class Run:
             and not self.expired
             and not self.suspending
             and self.now() < self.approval.expires_at
+            and self.checks.providers.can_approve(self.check.scope, self.check.proposal_id)
         ):
             return self.check.candidate.view
         return None
@@ -820,7 +869,9 @@ class Run:
             approval=self.approval if self.checks is None else None,
             booking_approval=current.approval if current else None,
             booking_state=booking_state,
-            clarification=self.pending_question,
+            clarification=public_check_question(self.pending_question)
+            if self.check
+            else self.pending_question,
             task_preview=self.previews.task(self.task.source),
             progress_preview=progress,
             result_preview=result,
@@ -1057,7 +1108,7 @@ class Run:
                 result.message, self.search
             )
             result = result.model_copy(update={"message": message})
-        if result.status != TaskStatus.COMPLETED:
+        if self.check is None and result.status != TaskStatus.COMPLETED:
             notice = conversation.retry_notice(self.memory_note, self.memory_plan)
             result = result.model_copy(update={"message": result.message + notice})
         if self.check is not None:
@@ -1101,7 +1152,7 @@ class Run:
                         ref = self.check.model_dump(include=set(CheckRef.model_fields))
                         ref.update(version=self.check.version + 1, transition_id=uuid4())
                         if (
-                            self.check_reason == "stale"
+                            self.check_reason in ("stale", "access_revoked", "followup_revoked")
                             and self.check.candidate
                             and not self.check.decision
                         ):
@@ -1110,7 +1161,7 @@ class Run:
                                 candidate_version=self.check.candidate.candidate_version,
                                 interrupt_id=self.check.interrupt_id,
                                 call_id=self.check.call_id,
-                                reason="stale",
+                                reason=self.check_reason,
                                 transition_id=ref["transition_id"],
                             )
                             ref["discards"] = (*self.check.discards, old)
@@ -1264,6 +1315,18 @@ class Run:
             )
         return reason + "다시 요청해 주세요."
 
+    async def _model(self):
+        """확인과 승인 후 재개 모두 최초 실행의 경로·사용량 추적기를 쓴다."""
+        if self.check is not None:
+            if self.mode == "mock":
+                return self.checks.providers.mock_model()
+            tracker = active_usage.get()
+            if not tracker or not self.routes or tracker.routes != self.routes:
+                raise ValueError("제안 확인의 모델 경로가 일치하지 않습니다.")
+        model = await asyncio.to_thread(build_model, self.bedrock_preset or self.mode)
+        self.trace.raise_if_stopped()
+        return model
+
     async def _execute(self) -> None:
         try:
             if self.accepted and not await self._can_resume():
@@ -1331,16 +1394,17 @@ class Run:
                     self._recovery_only = True
                     logger.warning("승인 실행 기록 대조 필요 (%s)", type(exc).__name__)
                 return
-            if reason := await self._unsafe_checkpoint():
-                await self._finish(TaskStatus.FAILED, reason)
-                return
             self.trace.raise_if_stopped()
-            try:
-                await self._finish_memory_plan()
-            except Exception as exc:
-                await self._memory_failed(exc)
-                return
-            self.trace.raise_if_stopped()
+            if self.check is None:
+                if reason := await self._unsafe_checkpoint():
+                    await self._finish(TaskStatus.FAILED, reason)
+                    return
+                try:
+                    await self._finish_memory_plan()
+                except Exception as exc:
+                    await self._memory_failed(exc)
+                    return
+                self.trace.raise_if_stopped()
             # 외부 도구나 맥락이 전혀 필요 없는 새 계산식만 로컬에서 완료한다.
             if self._can_answer_directly():
                 value = calculate(self.task.goal)
@@ -1349,7 +1413,16 @@ class Run:
                     return
             # SDK 인증 확인 중에도 다른 요청과 취소를 처리할 수 있게 한다.
             if self.check is not None:
-                tools = await self.checks.tools_for(self)
+                findings = CheckFindings()
+                try:
+                    tools = await self.checks.tools_for(self, findings)
+                except (ResourceReadError, TimeoutError, ConnectionError) as exc:
+                    self.trace.raise_if_stopped()
+                    self.check_reason = read_issue(exc) or "unverified"
+                    await self._finish(
+                        TaskStatus.FAILED, "접수한 제안의 근거를 확인하지 못했습니다."
+                    )
+                    return
                 self.trace.raise_if_stopped()
                 if self.check.version == 1:
                     # 모델 진입 전에 조회 범위를 고정한다. 그래프가 유실돼도 최초 접수로 오인하지 않는다.
@@ -1360,13 +1433,14 @@ class Run:
                         await self._reacquire()
                         if not await self._can_resume():
                             return
-                model, rules = self.checks.providers.mock_model(), []
+                model, rules = await self._model(), []
             else:
-                model = await asyncio.to_thread(build_model, self.bedrock_preset or self.mode)
+                model = await self._model()
                 tools, rules = self._tools()
             # 단일 가상 일정에는 공공데이터 후보 검색용 임베딩도 필요하지 않다.
             if (
-                self.mode != "mock"
+                self.check is None
+                and self.mode != "mock"
                 and self.task.scope.account_id is None
                 and not (self._can_answer_directly() and schedule_day(self.task.goal))
             ):
@@ -1379,7 +1453,8 @@ class Run:
             context = None
             # 사용자 입력으로 재개할 때는 고른 기억이 저장된 대화에 이미 들어 있다.
             if (
-                self.mode != "mock"
+                self.check is None
+                and self.mode != "mock"
                 and conversation.enabled()
                 and self.approval is None
                 and self.clarification is None
@@ -1399,17 +1474,19 @@ class Run:
                     return
                 self.trace.raise_if_stopped()
                 model.max_tokens = MEMORY_ANSWER_MAX_TOKENS
-            if self.memory_note:
+            if self.check is None and self.memory_note:
                 rules.append(self.memory_note)
             agent = AgentRuntime(
                 model,
                 tools=tools,
                 routes=self.routes,
-                answer_rules=self._search_answer_rules,
+                answer_rules=self._search_answer_rules if self.check is None else None,
                 checkpointer=self.storage.saver,
                 allow_clarification=True,
                 check_selection=self.check.selection if self.check else None,
-                check_review=self._review_check if self.check else None,
+                check_review=(lambda: findings.review(self.check.version, self.now()))
+                if self.check
+                else None,
                 check_now=self.now,
                 check_view_version=(self.view_version or 1) + 1,
                 throttle_delays=BEDROCK_THROTTLE_DELAYS if self.mode != "mock" else (),
@@ -1475,18 +1552,23 @@ class Run:
                 self._wait_for_input()
                 await self._save()
                 return
-            if self.check and result.status == TaskStatus.COMPLETED:
-                if not self._review_check().unmet:
-                    self.check_reason = "unsupported"
-                    await self._finish(TaskStatus.COMPLETED, "지원 여부를 확인했습니다.")
-                    return
+            if self.check and result.status in (TaskStatus.COMPLETED, TaskStatus.FAILED):
                 # 모델이 확인 여부나 실행 성공을 단정해도 검증된 후보가 없으면 완료로 알리지 않는다.
-                self.check_reason = "unverified"
-                await self._finish(TaskStatus.FAILED, "처리 근거가 부족합니다.")
+                self.check_reason = (
+                    check_review_reason(
+                        findings.reviewed, failed=result.status == TaskStatus.FAILED
+                    )
+                    if findings.reviewed
+                    else "unverified"
+                )
+                if self.check_reason == "call_unsupported":
+                    await self._finish(TaskStatus.COMPLETED, "지원 여부를 확인했습니다.")
+                else:
+                    await self._finish(TaskStatus.FAILED, "처리 근거가 부족합니다.")
                 return
             await self._complete(result)
         except StaleProblem as exc:
-            self.check_reason = "resolved" if isinstance(exc, ResolvedProblem) else "stale"
+            self.check_reason = self.invalid_wait_reason(exc)
             await self._finish(TaskStatus.CANCELLED, "검토한 조건이 달라졌습니다.")
         except asyncio.CancelledError:
             if self.accepted and not self.suspending and self._cancellation is None:
@@ -1512,13 +1594,6 @@ class Run:
         finally:
             self.jpeg = None
 
-    def _review_check(self) -> CompletionReview:
-        # 승인 전에는 확인 자체의 근거만 대조한다. 모델의 종료 문장은 증거로 쓰지 않는다.
-        unsupported = self.unsupported_until and self.now() < self.unsupported_until
-        return review_completion(
-            version=self.check.version, facts={"check": "met" if unsupported else "unknown"}
-        )
-
     @property
     def dial_expired(self) -> bool:
         return bool(
@@ -1533,11 +1608,20 @@ class Run:
             self.check_reason = "expired"
             await self._finish(TaskStatus.CANCELLED, "발신 시간이 지났습니다.")
 
+    async def _stop_approved_check(self) -> None:
+        # 실행 준비 실패 시 미진입 작업은 시작하지 않고, 기존 전송만 원래 결과로 대조한다.
+        if self.check.execution.phone.entered_at:
+            self._recovery_only = True
+            await self._close_interrupted_execution()
+        else:
+            self.check_reason = "unverified"
+            await self._finish(TaskStatus.FAILED, "발신 조건을 확인하지 못했습니다.")
+
     async def _approved_checkpoint(self) -> None:
         """승인된 중단에서 같은 그래프를 이어 간다. 최종 판정 전에는 결과를 공개하지 않는다."""
         self._recovery_record().validate_check()
         execution = self.check.execution
-        if not execution or not self.checks.providers.execution:
+        if not execution:
             return
         if execution.finished:
             await self._finish(TaskStatus.COMPLETED, "처리 근거를 확인했습니다.")
@@ -1554,11 +1638,24 @@ class Run:
             self.check_reason = "expired" if self.check.supports_v2 else "display"
             await self._finish(TaskStatus.CANCELLED, "재확인하지 못했습니다.")
             return
+        # 미진입 재확인은 이전 선택을 담은 중단만 만든다. 실행부가 돌아올 때까지
+        # 다른 승인과 마찬가지로 _valid_wait에서 기한과 원본을 확인한 뒤에만 공개한다.
+        if not self._reconfirm_phone and not self.checks.providers.can_approve(
+            self.check.scope, self.check.proposal_id
+        ):
+            await self._stop_approved_check()
+            return
+        try:
+            model = await self._model()
+        except Exception as exc:
+            logger.warning("승인 후 모델 준비 실패 (%s)", type(exc).__name__)
+            await self._stop_approved_check()
+            return
         engine = CheckExecution(self)
         tools = execution_tools(engine)
         self.previews.register(tools)
         agent = AgentRuntime(
-            self.checks.providers.mock_model(),
+            model,
             tools=tools,
             routes=self.routes,
             checkpointer=self.storage.saver,
@@ -1567,6 +1664,7 @@ class Run:
             check_now=self.now,
             check_view_version=self.view_version + 1,
             check_execution=engine,
+            throttle_delays=BEDROCK_THROTTLE_DELAYS if self.mode != "mock" else (),
         )
         self._event_offset = len(self.events)
         result = await agent.run(
@@ -1652,10 +1750,8 @@ class Run:
                         or review["unmet"] not in ([], ["check"])
                     ):
                         raise ValueError("완료된 확인의 근거가 없습니다.")
-                    self.check_reason = (
-                        "unverified"
-                        if review["unmet"] or snapshot.values.get("failure")
-                        else "unsupported"
+                    self.check_reason = check_review_reason(
+                        review, failed=bool(snapshot.values.get("failure"))
                     )
                     self._graph_ended = True
                     return
@@ -1779,7 +1875,13 @@ class Run:
             if not record.approval:
                 return True
             try:
+                self.checks.providers.require_ready(record.check.scope, record.check.proposal_id)
                 await self.checks.verify_candidate(self, record.check)
+                self.checks.providers.require_ready(record.check.scope, record.check.proposal_id)
+            except StaleProblem as exc:
+                self.check_reason = self.invalid_wait_reason(exc)
+                await self._finish(TaskStatus.CANCELLED, "검토한 조건이 달라졌습니다.")
+                return False
             except (ResourceReadError, TimeoutError, ConnectionError):
                 self._checking_wait = True
                 if self._slot is not None:
@@ -1790,6 +1892,17 @@ class Run:
             if self.now() < deadline:
                 return not (self.expired or self.suspending or self._cancellation or self._ending)
         return False
+
+    def invalid_wait_reason(self, exc: StaleProblem) -> CheckReason:
+        if isinstance(exc, ResolvedProblem):
+            return "resolved"
+        # 재확인·대안은 이미 저장한 통화와 결정 근거를 승인 전 안내로 덮지 않는다.
+        if isinstance(exc, RevokedProblem):
+            if self.check.execution:
+                return "followup_revoked"
+            if not self.check.decision:
+                return "access_revoked"
+        return "stale"
 
     async def close_wait(self, reason: CheckReason, approval_id: UUID | None = None):
         # 저장 중에는 행 잠금 이후의 시각이 기준이다. 이전 타이머로 새 대기를 닫지 않는다.
@@ -2178,10 +2291,11 @@ async def _restore_proposal(run: Run, checks: "CheckRequests") -> bool:
     """대기 저장·정상 재개만 실행 목록에 올린다. 취소나 종료가 먼저 확정되면 닫는다."""
     run.checks = checks
     if execution := run.check.execution:
-        if not checks.providers.execution:
-            raise ValueError("확인 실행의 복구 제공자가 없습니다.")
         # 직전 기동의 정상 중단 증거는 이번 기동이 예약을 받기 전에 소진한다.
         await restore_execution(run)
+        if not checks.providers.can_approve(run.check.scope, run.check.proposal_id):
+            # 전송 중단은 저장 자료의 손상이 아니다. 거절과 진입한 작업의 대조는 유지한다.
+            run._recovery_only = True
         if run.check_reason == "unverified":
             await run._finish(TaskStatus.FAILED, "원래 작업의 참조를 확인할 수 없습니다.")
             return False
@@ -2203,9 +2317,10 @@ async def _restore_proposal(run: Run, checks: "CheckRequests") -> bool:
         return False
     if run.waiting and run.approval:
         try:
+            checks.providers.require_ready(run.check.scope, run.check.proposal_id)
             await checks.verify_candidate(run, run.check)
         except StaleProblem as exc:
-            await run.close_wait("resolved" if isinstance(exc, ResolvedProblem) else "stale")
+            await run.close_wait(run.invalid_wait_reason(exc))
             return False
         except (ResourceReadError, TimeoutError, ConnectionError):
             # 일시적 장애는 이전 대기를 지우지 않는다. 인계 작업과 다음 조회가 다시 검사한다.

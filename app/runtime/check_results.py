@@ -2,7 +2,7 @@
 
 import hashlib
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, get_args
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel
@@ -17,10 +17,18 @@ from app.contracts import (
 )
 from app.contracts.booking import CallEvidence
 
-from .check_state import ApprovedStep, CheckReason, CheckRef, ExecutionState, check_message
+from .check_state import (
+    ACCESS_GUIDANCE,
+    ApprovedStep,
+    CheckReason,
+    CheckRef,
+    ExecutionState,
+    check_message,
+)
 from .completion import CompletionReview
 from .grants import review_grant
 from .previews import RunPreviews
+from .state import CheckFailure
 
 if TYPE_CHECKING:
     from .check_requests import CheckInputs
@@ -299,11 +307,11 @@ def project_result(
     """저장할 종료 판정 한 건을 만든다. 모델 문장과 도구 호출 상태는 공개하지 않는다."""
     execution = state.execution
     booking = _booking(state, inputs)
+    check_failed = reason in ("unverified", "error") or reason in get_args(CheckFailure)
     review = _review(
         state,
         booking,
-        check_unknown=reason in ("unverified", "error")
-        or (reason is None and status == TaskStatus.FAILED),
+        check_unknown=check_failed or (reason is None and status == TaskStatus.FAILED),
     )
     cancelled = reason is None and (
         status == TaskStatus.CANCELLED or bool(execution and execution.cancelled)
@@ -325,14 +333,15 @@ def project_result(
                 "expired": " 승인 기한이 지나 다시 전화하지 않았어요.",
                 "display": " 승인 조건을 표시할 수 없어 다시 전화하지 않았어요.",
                 "stale": " 조건이 달라져 다시 전화하지 않았어요.",
+                "followup_revoked": " 다시 전화하지 않았어요. " + ACCESS_GUIDANCE,
             }.get(reason, " 다시 전화하지 않았어요." if _not_dialed(execution) else "")
         booking = booking.model_copy(update={"summary": message})
     else:
-        if reason in ("resolved", "unsupported"):
+        if reason in ("resolved", "unsupported", "call_unsupported"):
             status = TaskStatus.COMPLETED
         elif cancelled or reason in ("expired", "rejected"):
             status = TaskStatus.CANCELLED
-        elif execution or reason in ("error", "unverified"):
+        elif execution or check_failed:
             status = TaskStatus.FAILED
         message = check_message(status, reason)
         if reason == "unsupported":

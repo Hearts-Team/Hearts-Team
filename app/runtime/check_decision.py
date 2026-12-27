@@ -22,7 +22,6 @@ from .check_state import (
 )
 from .check_store import CheckConflict, CheckCorrupt
 from .grants import select_option
-from .proposal_source import ResolvedProblem
 from .runs import Run, RunRecord, RunView, run_capacity
 
 
@@ -92,6 +91,8 @@ class DecisionSubmission:
             raise CheckConflict
         if not candidate.accepts(self.decision):
             raise InvalidChoice
+        if self.decision.approve:
+            run.checks.providers.require_ready(run.check.scope, run.check.proposal_id)
         if run_capacity().full:
             raise DecisionBusy
         if self.decision.approve:
@@ -120,10 +121,10 @@ class DecisionSubmission:
                     if asyncio.current_task().cancelling():
                         raise
                     raise CheckConflict from None
-                except ResolvedProblem:
-                    self.discard = "resolved"
-                except StaleProblem:
-                    self.discard = "stale" if run.check.execution else "changed"
+                except StaleProblem as exc:
+                    self.discard = run.invalid_wait_reason(exc)
+                    if self.discard == "stale" and not run.check.execution:
+                        self.discard = "changed"
                 finally:
                     self._verify = None
             async with run._save_lock:
@@ -192,6 +193,9 @@ class DecisionSubmission:
             )
             changes["discards"] = (*state.discards, old)
         else:
+            # 원본 재검사나 행 잠금을 기다리던 중 실행부가 중단되면 선택을 소비하지 않는다.
+            if self.decision.approve:
+                self.run.checks.providers.require_ready(state.scope, state.proposal_id)
             changes["decision"] = DecisionRecord(
                 run_id=before.run_id,
                 candidate_version=candidate.candidate_version,
@@ -202,7 +206,8 @@ class DecisionSubmission:
                 if self.decision.approve
                 else ApprovalStatus.REJECTED,
             )
-        if self.discard in ("resolved", "expired", "stale") or not self.decision.approve:
+        # 조건 변경으로 새 후보가 필요한 경우에만 같은 실행에서 다시 판단한다.
+        if self.discard not in (None, "changed") or not self.decision.approve:
             ref = state.model_dump(include=set(CheckRef.model_fields))
             self.after = build_closed_check(
                 CheckRef.model_validate(ref | changes),

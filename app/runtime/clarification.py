@@ -55,6 +55,17 @@ def ask_user(question: str, options: list[str]) -> str:
     raise RuntimeError("추가 질문은 그래프의 clarify 노드에서만 처리합니다.")
 
 
+CHECK_TEXT_TITLE = "연결된 계정과 예약 정보를 확인하셨나요?"
+
+
+def public_check_question(question: Clarification | None) -> Clarification | None:
+    """이전 체크포인트의 자유 질문도 화면에는 서버 문구로만 표시한다."""
+    if not question or question.preview.kind != "text":
+        return question
+    preview = question.preview.model_copy(update={"title": CHECK_TEXT_TITLE})
+    return question.model_copy(update={"preview": preview})
+
+
 class CheckQuestionInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -71,7 +82,8 @@ class CheckQuestionInput(BaseModel):
             )
             question = QuestionInput(question=title, options=selection.labels).prepare()
         else:
-            question = QuestionInput(question=self.question).prepare()
+            # 자유 문장에는 실행 전에도 완료 주장이나 승인 유도가 들어갈 수 있다.
+            question = QuestionInput(question=CHECK_TEXT_TITLE).prepare()
         if now is not None:
             question = question.model_copy(update={"expires_at": now + CLARIFICATION_TTL})
         selection.attach(question)
@@ -81,7 +93,8 @@ class CheckQuestionInput(BaseModel):
 @tool("ask_user", args_schema=CheckQuestionInput)
 def ask_check_user(question: str, candidate_refs: list[str]) -> str:
     """부족한 정보만 질문한다. 여러 후보가 있으면 서버가 제공한 참조 전체를 순서대로
-    candidate_refs에 넣고, 후보가 없을 때만 빈 배열을 쓴다. 비밀 정보나 승인을 묻지 않는다.
+    candidate_refs에 넣는다. 빈 배열은 연결된 계정과 예약 정보를 확인했는지 묻는 용도다.
+    표시 문구는 서버가 정한다. 비밀 정보나 승인을 묻지 않는다.
     """
     raise RuntimeError("추가 질문은 그래프의 clarify 노드에서만 처리합니다.")
 

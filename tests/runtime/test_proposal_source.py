@@ -11,10 +11,10 @@ import sqlalchemy as sa
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import StaleProblem
 from app.proactivity.store import Store, metadata
-from app.runtime.checks import CheckLimits
 from app.runtime.proposal_source import StoredProposalSource
 
 from .check_fakes import CheckExample
+from .test_proposal_checks import limits_for
 
 
 @pytest.fixture
@@ -37,21 +37,12 @@ def stored(engine, scene):
         conflict=basis.conflict,
         deadline=basis.source.facts.deadline,
     )
-    limits = CheckLimits(
-        purpose="reschedule" if basis.conflict else "book",
-        windows=scene.windows,
-        disclosures=(),
-        dial_before=scene.dial_before,
-        confirm_before=scene.dial_before,
-        synced_since=scene.now(),
-        original_period=scene.target.event.window if scene.target.event else None,
-    )
     return StoredProposalSource(
         store=store,
         evidence=scene.proposals,
         resources=scene.resources,
         calendar=scene.resources,
-        limits=limits,
+        limits=limits_for(scene),
         now=scene.now,
     )
 

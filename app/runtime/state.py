@@ -1,9 +1,15 @@
 """업무 하나를 실행하는 동안 유지하는 LangGraph 상태. 승인을 기다리는 동안에는 DB에 저장된다."""
 
-from typing import Any, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 from langgraph.graph import MessagesState
 from pydantic import JsonValue
+
+Mode = Literal["mock", "openai", "bedrock"]
+CheckFailure = Literal[
+    "target_missing", "access_revoked", "source_unavailable", "confirmation_unsupported"
+]
+CheckIssue = Literal[CheckFailure, "call_unsupported"]
 
 
 class StepState(TypedDict):
@@ -38,6 +44,8 @@ class ReviewState(TypedDict):
     unmet: list[str]
     repair: bool
     used: bool
+    # 승인 전 조회에서 서버가 확인한 사유만 저장한다. 기존 체크포인트에는 없다.
+    check_issue: NotRequired[CheckIssue]
 
 
 class AgentState(MessagesState):

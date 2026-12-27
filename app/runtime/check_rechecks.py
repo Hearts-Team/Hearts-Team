@@ -59,7 +59,13 @@ class CheckRechecks:
             await asyncio.gather(self._worker, return_exceptions=True)
 
     def watch(self, closed: ClosedCheck):
-        if (job := closed.recheck) and not job.stopped:
+        # 통화는 원래 발신부에서 조회한다. 일정은 실행권 저장소가 있는 기동에서만 예약한다.
+        job = closed.recheck
+        if (
+            job
+            and not job.stopped
+            and (job.kind == "phone" or self.checks.providers.execution is not None)
+        ):
             self._due[closed.run_id] = job.lease_until or job.next_at
             self._event.set()
         else:

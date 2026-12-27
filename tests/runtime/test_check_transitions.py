@@ -246,7 +246,7 @@ def test_replacement_after_discard_resumes_same_call_once(monkeypatch, engine):
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
-@pytest.mark.parametrize("change", ["resolved", "no_overlap", "expired", "cancel"])
+@pytest.mark.parametrize("change", ["resolved", "no_overlap", "expired", "cancel", "revoked"])
 def test_recheck_at_click_and_again_under_lock(monkeypatch, engine, change):
     scene, model, storage = CheckExample(), prepare(), checkpoint.memory_storage()
     source = stored(engine, scene)
@@ -268,6 +268,8 @@ def test_recheck_at_click_and_again_under_lock(monkeypatch, engine, change):
             elif change == "no_overlap":
                 conflict = scene.basis.conflict
                 del scene.resources.events[conflict.account_id, conflict.event_id]
+            elif change == "revoked":
+                scene.resources.revoked.add(scene.account.account_id)
             elif change == "expired":
                 commit = checks.ledger.commit_check_transition
 
@@ -298,6 +300,10 @@ def test_recheck_at_click_and_again_under_lock(monkeypatch, engine, change):
                 assert closed["discards"][0]["reason"] == "resolved"
                 assert closed["status"] == "completed" and closed["resolve"]
                 assert closed["booking_result"] is None
+            elif change == "revoked":
+                assert closed["discards"][0]["reason"] == "access_revoked"
+                assert closed["status"] == "failed" and not closed["resolve"]
+                assert "계정 연결과 권한" in (await client.get(address)).json()["message"]
             elif change == "expired":
                 assert closed["reason"] == "expired"
             assert (await client.get("/api/pending")).json() == []

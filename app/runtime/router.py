@@ -61,10 +61,10 @@ async def lifespan(app: FastAPI):
         providers = getattr(app.state, "check_providers", None)
         checks = CheckRequests(storage, providers, require_room) if providers is not None else None
         runs = await restore_runs(storage, phone, checks=checks)
-        if checks and checks.rechecks:
+        if checks:
             checks.rechecks.start()
-        if checks and checks.delivery:
-            checks.delivery.start()
+            if checks.delivery:
+                checks.delivery.start()
         try:
             yield {"runs": runs, "storage": storage, "checks": checks}
         finally:

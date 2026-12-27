@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -148,7 +149,12 @@ def test_cancel_retry_recovers_dispatched_phone_without_starting_calendar(monkey
 def test_saved_decision_executes_one_call_and_one_requested_calendar_change(monkeypatch, engine):
     scene, storage = CheckExample(), checkpoint.memory_storage()
     execution = enable_execution(scene)
-    model = prepare(
+    # 빈 시간부터 조회해도 된다. 예약 대상을 확인하기 전의 확정 제안은 거부해야 한다.
+    model = script(
+        [call("check_availability", "free")],
+        [call("propose_booking", "early", option="confirm_within_limits")],
+        [call("inspect_booking", "target")],
+        [proposal()],
         [call("inspect_booking", "inspect_again")],
         [
             call("update_booking_calendar", "write", **SLOT),
@@ -166,13 +172,20 @@ def test_saved_decision_executes_one_call_and_one_requested_calendar_change(monk
             checks,
         ):
             run = await start(client, checks, scene)
+            assert run.check.call_id == "proposal"
             operation_id = run.approval.action.operation_id
             await approve(client, run)
-            result = run.closed_check.execution
+            closed = run.closed_check
+            assert closed.status == "completed" and not closed.missing
+            assert closed.booking_result.outcome == "CONFIRMED"
+            assert closed.booking_result.calendar == "updated"
+            result = closed.execution
             assert result.finished and result.phone.evidence.operation_id == operation_id
             assert result.phone.evidence.effect == "rescheduled"
+            assert result.calendar.call_id == "write"
             assert result.calendar.outcome == ToolOutcome.SUCCEEDED
             assert scene.phone.dial_count == scene.resources.update_calls == 1
+            assert scene.resources.verify_calls == 1
             saved = json.dumps(await checks.ledger.body(run.id), ensure_ascii=False)
             assert all(d.value_ref not in saved for d in scene.confirm.disclosures)
             assert scene.target.destination not in saved
@@ -181,7 +194,7 @@ def test_saved_decision_executes_one_call_and_one_requested_calendar_change(monk
             # 승인 원본·연락처·정보 참조는 모델에게 전달하지 않는다.
             messages = model.ainvoke.await_args.args[0]
             replies = [m for m in messages if isinstance(m, ToolMessage)]
-            for call_id in ("proposal", "inspect_again", "write", "parallel", "repeat"):
+            for call_id in ("early", "proposal", "inspect_again", "write", "parallel", "repeat"):
                 assert sum(m.tool_call_id == call_id for m in replies) == 1
             for hidden in ("virtual-only", scene.target.destination, "synthetic-1"):
                 assert hidden not in str(messages)
@@ -212,8 +225,15 @@ def test_no_calendar_without_model_request_or_with_inquiry_only(monkeypatch, opt
             assert result.phone.evidence.effect == ("unknown" if inquiry else "rescheduled")
             assert result.repair_entered == (not inquiry)
             assert model.ainvoke.await_count == 4
+            tools = {tool.name for tool in model.bind_tools.call_args.args[0]}
+            expected = {"inspect_booking", "ask_user"}
+            if not inquiry:
+                expected.add("update_booking_calendar")
+            assert tools == expected
             assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
             detail = await client.get(f"/api/runs/{run.id}")
+            # 둘 다 쓰기 0회지만, 확정 후 약속한 일정 반영을 빠뜨리면 부분 실패다.
+            assert run.closed_check.missing == (() if inquiry else ("calendar",))
             assert detail.json()["status"] == ("completed" if inquiry else "partial_failed")
             booking = detail.json()["booking_result"]
             assert booking["outcome"] == ("ANSWERED" if inquiry else "CONFIRMED")
@@ -223,11 +243,20 @@ def test_no_calendar_without_model_request_or_with_inquiry_only(monkeypatch, opt
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
-@pytest.mark.parametrize("stage", ["claim", "connector"])
-@pytest.mark.parametrize("stop", ["cancel", "expire"])
+@pytest.mark.parametrize(
+    ("stage", "stop"),
+    [
+        ("claim", "cancel"),
+        ("claim", "expire"),
+        ("connector", "cancel"),
+        ("connector", "expire"),
+        ("connector", "offline"),
+    ],
+)
 def test_stop_between_calendar_claim_and_actual_send(monkeypatch, stage, stop):
     scene, storage = CheckExample(), checkpoint.memory_storage()
-    execution = enable_execution(scene)
+    ready = True
+    execution = replace(enable_execution(scene), ready=lambda owner, pid: ready)
     model = prepare([call("update_booking_calendar", "write", **SLOT)], "모두 변경했습니다.")
     pause = Pause()
     claim = execution.store.try_claim
@@ -254,6 +283,7 @@ def test_stop_between_calendar_claim_and_actual_send(monkeypatch, stage, stop):
         scene.resources.before_send = before_send
 
     async def scenario():
+        nonlocal ready
         async with serve(monkeypatch, scene, model, storage, execution=execution) as (
             client,
             checks,
@@ -264,9 +294,11 @@ def test_stop_between_calendar_claim_and_actual_send(monkeypatch, stage, stop):
                 if stop == "cancel":
                     response = await client.post(f"/api/runs/{run.id}/cancel")
                     assert response.status_code == 200
+                elif stop == "offline":
+                    ready = False
                 else:
                     scene.clock = run.check.execution.grant.calendar.send_before
-            if stop == "expire":
+            if stop != "cancel":
                 await run.worker
             closed = run.closed_check
             step = closed.execution.calendar
