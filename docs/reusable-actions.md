@@ -67,8 +67,11 @@ async def prepare_setting(resources, store, scope, source, now, stopped):
         target_ref=lambda action: SettingChoice.model_validate(action.arguments).target_ref,
     )
     snapshot = await inspect_setting(
-        actions, scope=scope, target_ref=source.resource_id,
-        expected_revision=source.revision, now=now,
+        actions,
+        scope=scope,
+        target_ref=source.resource_id,
+        expected_revision=source.revision,
+        now=now,
     )
     return setting_change_spec(actions, snapshot, now=now, stopped=stopped)
 ```
