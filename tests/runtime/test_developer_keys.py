@@ -12,6 +12,7 @@ from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
 
+from app.contracts import ClarificationAnswer
 from app.core.developer_keys import digest, keys
 from app.core.playground_sessions import COOKIE, SESSION_SECONDS
 from app.main import create_app
@@ -382,6 +383,30 @@ def test_public_schema_only_describes_developer_routes(client, proxy):
     assert "text/event-stream" in stream["responses"]["200"]["content"]
     assert {"202", "401", "409", "429", "503"} <= post["responses"].keys()
     assert "request_id" in schemas["StartRun"]["properties"] and "request_id" not in view
+
+
+def test_public_schema_for_run_inputs(client):
+    doc = client.get("/_hearts/openapi.json").json()
+    schemas = doc["components"]["schemas"]
+    answer = schemas["ClarificationAnswer"]
+    assert answer["required"] == ["question_id"]
+    assert {branch["required"][0] for branch in answer["oneOf"]} == {"option_id", "text"}
+    for branch in answer["oneOf"]:
+        (field,) = branch["required"]
+        assert branch["properties"][field]["type"] == "string"
+
+    path = "/api/runs/{run_id}/"
+    body = doc["paths"][path + "answer"]["post"]["requestBody"]["content"]["application/json"]
+    for kind, field in (("single_choice", "option_id"), ("text", "text")):
+        example = body["examples"][kind]["value"]
+        assert set(example) == {"question_id", field}
+        ClarificationAnswer.model_validate(example)
+
+    for route in ("answer", "decision"):
+        error = doc["paths"][path + route]["post"]["responses"]["422"]
+        ref = error["content"]["application/json"]["schema"]["$ref"]
+        variants = schemas[ref.split("/")[-1]]["properties"]["detail"]["anyOf"]
+        assert {v["type"] for v in variants} == {"array", "string"}
 
 
 def test_schema_follows_router_changes(monkeypatch, proxy, engine):

@@ -300,6 +300,7 @@ result = await runtime.run(task, on_event=events.append)
 | `POST /runs/{run_id}/cancel` | 종료 저장을 확인한 뒤 200과 확정된 결과를 반환합니다. 정상 완료가 앞섰다면 기존 결과를 반환합니다. 저장 여부가 불명확하면 503입니다. 같은 실행을 조회하고 필요하면 취소를 다시 요청하세요. 재시작 후 404만으로 취소 성공을 판단할 수 없습니다. |
 | `GET /config` | 모델 ID, 시스템 프롬프트, 등록된 도구, 호출 한도를 확인합니다. |
 
+- `/answer`와 `/decision`의 422 응답에서 `detail`은 요청 형식 오류일 때 `loc`, `msg`, `type`을 포함한 오류 배열입니다. 질문에 없는 선택지나 허용되지 않는 승인안 수정처럼 형식은 맞지만 내용이 잘못된 경우에는 안내 문자열입니다.
 - Playground, `POST /runs` 및 `POST /api/runs`에서 `mode`를 생략하면 [서버 기본 모델](../README.md#hearts-agent-playground)을 사용합니다. `GET /config`의 `default_mode`가 `openai`면 `openai_model`, `bedrock`이면 `bedrock_model`을 확인하세요. `mode`를 명시하면 요청한 제공자를 사용하며 `mock`은 오프라인 가상 일정입니다.
 - `GET /config`의 `openai_model`은 서버 키가 설정되면 모델 ID를 반환하며 비어 있으면 `null`입니다. 키 유효성이나 모델 접근 권한은 실제 호출 시 확인됩니다. 설정 오류나 요청 제한 시 자동으로 다른 제공자에게 보내지 않습니다. 승인 대기 실행은 저장된 모드와 모델 선택을 복원합니다.
 - `openai_auto=true`이면 `openai_model`은 기본 후보이며 [자동 선택](development.md#자동-선택)으로 역할마다 모델이 달라질 수 있습니다. 모델 호출을 생략한 계산도 `task_completed`와 `result`를 받으며 `summary.model_calls`는 0입니다.
@@ -348,7 +349,7 @@ Playground와 개발자 API는 같은 응답 형식을 사용합니다. API 키�
 
 1. 대화형 실행은 `AgentRuntime(..., allow_clarification=True, checkpointer=...)`로 시작합니다. 모델이 `ask_user(question, options)`를 요청하면 Runtime이 질문 ID, 선택지 ID, 만료 시각을 정하고 `clarify`에서 중단합니다. 같은 응답의 다른 도구는 실행하지 않습니다.
 2. SSE `clarification` 이벤트는 `run_id`와 `question_id`만 보냅니다. 같은 실행을 조회해 `status`가 `waiting_clarification`이면 `clarification.preview`를 표시합니다. 중복 이벤트나 새로고침 후에도 서버가 반환한 현재 질문만 사용합니다.
-3. `POST /runs/{run_id}/answer`에 아래 둘 중 하나를 보냅니다. 선택형은 해당 질문에 포함된 ID만 받습니다. 서버가 체크포인트에서 선택한 이름을 찾아 모델에 전달합니다. 직접 입력은 공백만으로 된 문장을 거부합니다.
+3. `POST /runs/{run_id}/answer`에 현재 `question_id`와 함께 `option_id` 또는 `text` 중 하나에만 값을 보냅니다. `null`은 생략과 같습니다. 선택형은 해당 질문에 포함된 ID만 받습니다. 서버가 체크포인트에서 선택한 이름을 찾아 모델에 전달합니다. 직접 입력은 공백만으로 된 문장을 거부합니다.
 4. 기존 SSE에서 같은 `task_id`와 `run_id`로 다음 단계를 받습니다. 모델이 답변을 보고 도구를 다시 선택합니다. 발신이나 외부 변경에는 별도의 `approval` 이벤트와 `/decision`이 필요합니다.
 
 | `clarification.preview.kind` | 표시 | 답변 본문 예시 |

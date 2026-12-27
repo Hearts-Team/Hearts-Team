@@ -37,6 +37,19 @@ uv run --locked python -m examples.hearts_api
 uv run --locked python -m examples.hearts_api --mock "화요일 팀 회의는 몇 시야?"
 ```
 
+`--mock`도 공용 서버에 접속한다. 실행 이벤트(SSE)는 표준 출력으로, 후속 요청 안내와 오류는 표준 오류로 보낸다.
+예를 들어 `--mock "일정 알려줘"`로 요일 선택을 요청받으면 종료 코드가 3이다.
+
+| 종료 코드 | 의미 | 다음 행동 |
+| --- | --- | --- |
+| `0` | 인증 확인 성공 또는 최종 `result.status`가 `completed` | 결과 확인 |
+| `1` | 인증·요청 오류 또는 `failed`, `partial_failed`, `cancelled` | HTTP 상태나 최종 결과 확인 |
+| `3` | 추가 질문 또는 승인 대기 | 표시된 실행을 같은 키로 조회하고 현재 질문은 `/answer`, 승인·거절은 `/decision`으로 응답 |
+| `4` | SSE가 끊기거나 최종 상태를 확인할 수 없음 | 새 실행을 만들지 말고 `GET /api/runs/{run_id}`로 확인 |
+
+입력 대기 시 예제는 구독만 종료한다. 실행을 취소하거나 자동 승인하지 않는다.
+답변이나 결정을 보낸 뒤에는 같은 실행을 다시 조회한다.
+
 Python 코드에서도 같은 클라이언트를 사용할 수 있다.
 
 ```python
