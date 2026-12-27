@@ -51,7 +51,14 @@ Runtime 테스트에 필요한 [공통 픽스처](../tests/runtime/conftest.py)�
 | `Playground UI` | 실제 Chromium에서 [화면 테스트](../tests/interaction/test_playground_ui.py) 실행. API와 이벤트는 모의 응답을 사용하며, 수집 0건이나 건너뛴 사례가 있으면 실패 |
 | `Gitleaks`, `Docker` | 커밋 내 비밀값, 이미지 빌드, 서비스 기동과 OpenAPI |
 
-여섯 작업을 병렬로 실행하고, `dev` 커밋에서 모두 성공해야 `Deploy dev`가 시작됩니다. PR의 머지 조건은 GitHub에서 따로 관리합니다.
+PR과 수동 실행에서는 여섯 검사를 모두 실행합니다. `dev`·`main`에 머지하면 [CI plan](../tools/ci_reuse.py)이
+같은 저장소의 해당 PR에서 마지막으로 실행한 Backend CI를 확인합니다. 여섯 검사가 모두 성공했고
+PR에서 검사한 임시 머지 커밋과 실제 머지 커밋의 Git 트리가 같으면 결과를 재사용합니다.
+커밋 SHA가 달라도 전체 파일 내용과 경로, 파일 모드가 같으면 됩니다. 재사용한 실행은 작업 요약에서 확인할 수 있습니다.
+
+- 트리가 다르거나 성공 기록을 확인할 수 없으면 여섯 검사를 다시 실행합니다. 직접 푸시와 포크 PR도 이 경로를 따릅니다.
+- 트리가 같아도 스쿼시 머지 등으로 커밋 범위가 달라지면 `Gitleaks`는 다시 실행합니다.
+- `dev` 배포용 이미지를 가져오거나 검증할 수 없으면 [Docker 검사](#개발-서버-배포)만 다시 실행합니다.
 
 화면 오류를 로컬에서 재현할 때만 Chromium을 설치하고 해당 테스트를 지정합니다.
 
@@ -245,9 +252,14 @@ AWS_PROFILE=<프로필> BEDROCK_PROJECT_ID=<프로젝트 ID> uv run --locked pyt
 
 ## 개발 서버 배포
 
-`dev`에 푸시하면 Docker 검사에서 같은 커밋의 API 이미지와 `docker-compose.yml`로
-배포 스크립트를 실행합니다. [여섯 검사](#테스트)가 통과하면 이미지를 서울 리전의 비공개 ECR에 올리고
+`dev`를 대상으로 하는 같은 저장소의 PR에서는 배포가 설정된 경우 Docker 검사를 통과한 API 이미지를
+Actions 아티팩트로 하루 동안 보관합니다. [PR 검사 결과를 재사용](#테스트)할 때는 해당 실행에서 받은 파일의
+SHA-256을 Docker 작업 기록과 대조한 뒤 이미지를 머지 커밋으로 다시 태그합니다.
+Compose 원본은 항상 머지된 `dev`에서 가져옵니다. 이미지를 새로 빌드하면 기동과 OpenAPI 검사도 다시 실행합니다.
+
+[여섯 검사](#테스트)의 성공을 확인하면 `Deploy dev`가 이미지를 서울 리전의 비공개 ECR에 올리고
 이미지 다이제스트, Compose 원본(Base64), 파일의 SHA-256을 SSM `HeartsDevDeploy`에 전달합니다.
+배포 후에는 항상 서버의 Swagger와 OpenAPI를 확인하고 배포한 이미지의 명세와 대조합니다.
 Compose만 바뀌어도 이 절차를 거치며 SSM 문서를 매번 수정할 필요는 없습니다.
 `main`과 PR은 배포하지 않습니다. 최신 `dev`를 다시 배포하려면 Actions에서
 `Backend CI` → `Run workflow` → `dev`를 선택합니다.
@@ -725,7 +737,7 @@ OpenAI와 Bedrock의 [오류 분류](../app/core/llm_recovery.py)를 Runtime, Me
 
 공용 실행 경로는 `/runs`입니다. 개인 테스트 API `/preview/tasks`와 별개입니다. `PLAYGROUND_MODE=shared`와 Bedrock이 설정된 dev 서버에 배포할 때 같은 이미지 다이제스트로 API와 브라우저 워커를 실행합니다. 기존 워커가 없는 Compose도 배포할 수 있습니다.
 
-- 처음에는 [기존 서버 전환](#기존-서버-전환) 절차에 따라 `deploy/dev.yml`과 `RolloutScript`, `RetentionScript`를 함께 갱신합니다. 이후에는 dev 머지 시 CI가 이미지와 Compose를 검증하고 자동 배포합니다. PR에서는 서버를 변경하지 않습니다.
+- 처음에는 [기존 서버 전환](#기존-서버-전환) 절차에 따라 `deploy/dev.yml`과 `RolloutScript`, `RetentionScript`를 함께 갱신합니다. 이후에는 dev 머지 시 [개발 서버에 자동 배포](#개발-서버-배포)합니다. PR에서는 서버를 변경하지 않습니다.
 - 새 브라우저 이미지를 내려받기 전에 여유 공간이 2,200MiB 이상인지 확인합니다. 공간이 부족할 때의 처리와 롤백 이미지 보관 기준은 [개발 이미지 자동 정리](#개발-이미지-자동-정리)를 참고하세요.
 - 워커는 별도 포트를 열지 않습니다. API가 제공하는 Unix 소켓에 공개 HTTPS 트래픽만 전달합니다. CI는 샌드박스에서 Chromium을 실행하고 화면을 캡처합니다. 배포 시 워커와 API 상태를 확인하고 실패하면 이전 Compose와 이미지로 복귀를 시도합니다.
 - 배포 후 OpenAI 또는 Bedrock 모드에서 실행 설정의 `browser_use`와 웹 조회 예시를 확인합니다. 브라우저가 없어도 로컬 기본 모드와 Mock은 동작합니다.
