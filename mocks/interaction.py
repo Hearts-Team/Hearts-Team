@@ -1,6 +1,5 @@
 """가상 참조와 주입한 시계만 사용하는 예약 전화 대역."""
 
-import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -9,15 +8,18 @@ from uuid import UUID
 from app.contracts import Action, Scope, TimeWindow, ToolResult
 from app.contracts.booking import (
     ApprovedCall,
-    BlockReason,
-    BookingReadError,
     CallEvidence,
     CallRequirements,
     CallSupport,
-    DispatchState,
-    RecheckPolicy,
 )
 from app.contracts.interfaces import ActionConflict, DispatchGate
+from app.contracts.operations import (
+    BlockReason,
+    DispatchState,
+    RecheckPolicy,
+    ResourceReadError,
+    same_action,
+)
 
 
 def _no_report(dispatch: DispatchState, reason: BlockReason | None = None) -> CallEvidence:
@@ -97,18 +99,14 @@ class FakeBookingPhone:
 
     async def assess(self, scope: Scope, requirements: CallRequirements) -> CallSupport:
         if scope != self.scope or requirements not in self._fixtures:
-            raise BookingReadError("not_found")
+            raise ResourceReadError("not_found")
         return self._fixtures[requirements][1]
 
     def _find(self, action: Action) -> _Call | None:
         if action.scope != self.scope:
-            raise BookingReadError("not_found")
+            raise ResourceReadError("not_found")
         record = self._calls.get(action.operation_id)
-        if record and (
-            record.action != action
-            or json.dumps(record.action.arguments, sort_keys=True)
-            != json.dumps(action.arguments, sort_keys=True)
-        ):
+        if record and not same_action(record.action, action):
             raise ActionConflict("원래 전화 작업과 일치하지 않습니다.")
         return record
 
@@ -126,7 +124,7 @@ class FakeBookingPhone:
     async def _authorized(self, record: _Call) -> bool:
         try:
             return await self.authorize(record.action.model_copy(deep=True)) is True
-        except BookingReadError:
+        except ResourceReadError:
             return False
 
     async def invoke(self, action: Action, *, gate: DispatchGate) -> ToolResult:
@@ -240,7 +238,7 @@ class FakeBookingPhone:
                 record.last_read
                 and (now - record.last_read).total_seconds() < policy.min_interval_seconds
             ):
-                raise BookingReadError("unavailable")
+                raise ResourceReadError("unavailable")
             record.last_read = now
             record.attempts += 1
         return _result(action, record.evidence)

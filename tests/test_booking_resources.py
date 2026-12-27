@@ -21,8 +21,10 @@ from app.contracts.booking import (
     TargetQuery,
     TargetRefs,
 )
-from app.contracts.interfaces import ActionConflict, DispatchGate
+from app.contracts.interfaces import ActionConflict, DispatchGate, GuardedAction
+from app.runtime.executor import ResourceActions
 from mocks.integration import FakeBookingResources
+from mocks.memory import FakeOperationStore
 
 NOW = datetime(2030, 4, 8, 1, 30, tzinfo=UTC)
 LIMIT = NOW + timedelta(minutes=10)
@@ -302,6 +304,33 @@ def test_read_back_both_times_without_retransmission(booking, lost):
     assert fresh.event == updated and fresh.relation == "same"
     assert fresh.event.revision != action.expected_revision
     assert fake.update_calls == 1 and fake.verify_calls == 3
+
+
+@pytest.mark.parametrize("lost", [True, False])
+def test_guarded_resource_adapter_verifies_the_booking_action_before_success(booking, lost):
+    fake, target, action = booking
+    fake.lose_response = lost
+    store = FakeOperationStore()
+    actions: GuardedAction[TargetQuery, TargetInspection] = ResourceActions(
+        reader=fake,
+        writer=fake,
+        verifier=fake,
+        store=store,
+        target_ref=lambda _: target.refs.target_ref,
+    )
+    query = TargetQuery(resource_id="sms", previous=target.refs)
+    observed = run(actions.assess(action.scope, query))
+    assert observed.candidates[0].refs == target.refs
+    assert fake.update_calls == 0 and run(store.lookup(action)) is None
+    result = run(actions.invoke(action, gate=GATE))
+    assert result.outcome == "succeeded" and result.data == {"target_matches": True}
+    check = run(store.lookup(action))
+    assert check.verdict == Verdict.APPLIED
+    assert TimeWindow.model_validate(
+        {name: check.evidence[name] for name in FIELDS}
+    ) == TimeWindow.model_validate(action.arguments["changes"])
+    assert run(actions.recover(action)) == run(actions.invoke(action, gate=GATE)) == result
+    assert fake.update_calls == fake.verify_calls == 1
 
 
 def test_only_the_first_change_may_be_rechecked(booking):

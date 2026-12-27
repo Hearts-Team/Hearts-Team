@@ -6,8 +6,9 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from app.contracts.booking import (
-    BookingReadError,
+from app.contracts.notification import PushNotification
+from app.contracts.operations import ResourceReadError
+from app.contracts.proactivity import (
     HandoffKey,
     HandoffReceipt,
     HandoffStatus,
@@ -17,7 +18,6 @@ from app.contracts.booking import (
     ProposalEvidence,
     StaleProblem,
 )
-from app.contracts.notification import PushNotification
 from app.contracts.task import Scope
 
 
@@ -38,10 +38,13 @@ class FakeProposalSupport:
         self.unavailable = False
 
     def add(self, scope: Scope, evidence: ProposalEvidence) -> None:
-        """가상 제안 추가와 근거 갱신. 같은 ID를 다른 문제로 바꿀 수 없다."""
+        """가상 제안 추가와 근거 갱신. 같은 ID의 문제나 제안 유형은 바꿀 수 없다."""
         key = scope, evidence.proposal.proposal_id
         previous = self._proposals.get(key)
-        if previous and previous.problem_ref != evidence.problem_ref:
+        if previous and (
+            previous.problem_ref != evidence.problem_ref
+            or previous.proposal.kind != evidence.proposal.kind
+        ):
             raise StaleProblem
         self._proposals[key] = evidence
         problem = self._problems.setdefault(
@@ -57,13 +60,13 @@ class FakeProposalSupport:
 
     async def inspect(self, scope: Scope, proposal_id: UUID) -> ProposalEvidence:
         if self.unavailable:
-            raise BookingReadError("unavailable")
+            raise ResourceReadError("unavailable")
         evidence = self._proposals.get((scope, proposal_id))
         if evidence is None:
-            raise BookingReadError("not_found")
+            raise ResourceReadError("not_found")
         now = self._now()
         if now >= evidence.reference_until:
-            raise BookingReadError("incomplete")
+            raise ResourceReadError("incomplete")
         problem = self._problems[scope, evidence.problem_ref]
         state = evidence.state
         if problem.resolved:

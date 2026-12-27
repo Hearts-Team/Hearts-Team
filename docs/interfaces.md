@@ -5,6 +5,8 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 
 치과 예약 변경과 건강검진 신규 예약의 [공통 규격 초안](notification-contracts.md)과 [예약 인터페이스와 가상 대역](notification-contracts.md#예약-인터페이스와-가상-대역)은 팀 검토용입니다. 현재 실행 API와 구분합니다.
 
+다른 업무를 추가할 때는 [어디까지 재사용할지](reusable-actions.md) 먼저 확인합니다. 모델이 선택한 도구를 기존 승인 그래프에서 실행하고, 원본 대조가 필요한 경우 `ResourceActions`로 한 번만 전송합니다.
+
 | 파일 | 모델 | 주요 필드 | 연동 대상 |
 | --- | --- | --- | --- |
 | [task.py](../app/contracts/task.py) | Scope | user_id, assistant_id, account_id(선택) | 전체 |
@@ -17,7 +19,9 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | [booking.py](../app/contracts/booking.py) | BookingApprovalView, BookingViewState | allowed_options, reason, view_version, current, latest_decision | runtime ↔ interaction |
 | [예약 전화](notification-contracts.md#선택한-범위를-실행할-때) | ApprovedCall, DisclosurePermission, CallEvidence | requirements, disclosures, operation_id, report_version, proof | 서버 내부에서만 사용 |
 | [일정 원본](notification-contracts.md#선택한-범위를-실행할-때) | TargetCandidate, CalendarDispatch | refs, duration, calendar_support, dispatch, result | runtime ↔ integration |
-| [제안과 알림](notification-contracts.md#재안내와-결과-알림) | ProposalEvidence, HandoffReceipt | problem_ref, problem_started_at, hold_state, key, status, lookup_until | runtime ↔ proactivity |
+| [proactivity.py](../app/contracts/proactivity.py) | ProposalEvidence, ResourceChangeProposal, HandoffReceipt | problem_ref, problem_started_at, hold_state, key, status, lookup_until | runtime ↔ proactivity |
+| [operations.py](../app/contracts/operations.py) | ChangeDispatch, ResourceReadError, RecheckPolicy | dispatch, reason, result, 조회 실패 사유와 조회 한도 | runtime ↔ interaction, integration, memory |
+| [settings.py](../app/contracts/settings.py) | SettingSnapshot, SettingChoice | target_ref, revision, options, option_id, send_before | runtime ↔ integration |
 | [추가 질문](#추가-질문) | Clarification, ClarificationPreview, ClarificationAnswer | question_id, status, expires_at, preview / option_id 또는 text | runtime ↔ interaction |
 | [승인 카드](#공통-승인-카드) | ApprovalPreview | title, fields, inputs, notice, approve_label, reject_label | 도구 → runtime → interaction |
 | [실행 미리보기](#실행-미리보기) | TaskPreview, ProgressPreview, ResultPreview | title, fields, 종류별 source·stage·status | runtime → interaction |

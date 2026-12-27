@@ -88,6 +88,8 @@ print(decision.model_dump_json(exclude_none=True))
 
 ## 예약 인터페이스와 가상 대역
 
+예약 외 업무에는 [도구와 승인 규격 재사용 기준](reusable-actions.md)을 적용한다. 제안과 알림 인계는 [proactivity.py](../app/contracts/proactivity.py), 원본 조회 실패와 전송 결과는 [operations.py](../app/contracts/operations.py)에서 정의한다. 기존 `booking.py` 경로에서도 가져올 수 있다.
+
 [네 Protocol](../app/contracts/interfaces.py)은 제공자가 선택해서 구현한다. 기존 예약 결정, 일반 도구, 외부 푸시 규격은 유지한다. 아래 대역은 프로세스 안에서 가상 시계와 가상 원본을 사용한다. 실제 앱·라우터, 영속 저장소, KAT와 캘린더에는 연결되지 않는다.
 
 | 제공자 | 호출 규격 | 가상 대역 |
@@ -119,7 +121,7 @@ print(decision.model_dump_json(exclude_none=True))
 - [FakeCallAccess](../mocks/booking_access.py)의 `bind`는 저장한 선택과 P를 연결한다. 전용 발신부의 가상 수신처를 해당 P에만 등록하고 `FakeBookingPhone(..., authorize=access)`로 연결한다. 발신과 `await phone.can_confirm(...)` 직전에 원래 대상·연락처 버전과 정보 허용을 다시 대조한다. 번호 버전이 충돌하거나 다음 조회가 기한 안에 불가능하면 확정하지 않는다.
 - `CallEvidence.from_result(action, result)`는 바깥 ID와 제공자가 확인한 최종 보고의 `operation_id`를 함께 확인한다. 한 가상 제공자의 `report_ref`는 원래 P에 고정한다. `DeadlineProof`는 P·보고 참조·버전·마감과 증빙 참조를 묶는다. 같은 버전의 모순은 미확인으로 보존한다. 거절은 `failed`, 대안·추가 확인은 `partial`, 판단 불가와 보고 대기는 `unknown`이다. [전화 결과 규칙](interfaces.md)을 따른다.
 - `meets_deadline`은 마감 상한만 대조한다. `confirmed_window`는 원래 P와 대상·변경 종류·전체 구간을 확인하고 실제 확정 시각이 발신 진입부터 관측까지의 범위에 있거나 해당 버전의 기한 증명이 있어야 구간을 준다. 위반 보고는 보존한다. 모델에는 검증한 뒤 `for_model()`로 추린 사실만 사용한다. 일반 도구 응답에 내부 참조를 그대로 넣지 않는다.
-- 예약 변경이 확인되고 모델이 새 요청을 해야 승인한 기존 일정의 변경을 검토한다. `TargetCandidate.matches_update`로 대상·두 시각을 대조하고 P와 다른 작업 C에 원래 계정·일정·버전을 고정한다. 최초 선점자만 재검사 후 `update_guarded(c, expected_target_ref=승인_당시_예약키, gate=...)`를 호출한다. 조회 시 새로 얻은 예약 키로 대체하지 않는다. [최소 결과 저장](runtime-actions.md#memory) 후 일반 성공도 `verify(c)`에서 두 시각이 일치해야 반영 완료로 표시한다.
+- 예약 변경이 확인되고 모델이 새 요청을 해야 승인한 기존 일정의 변경을 검토한다. `TargetCandidate.matches_update`로 대상·두 시각을 대조하고 P와 다른 작업 C에 원래 계정·일정·버전을 고정한다. 최초 선점자만 재검사 후 `update_guarded(c, expected_target_ref=승인_당시_예약키, gate=...)`를 호출한다. 조회 시 새로 얻은 예약 키로 대체하지 않는다. [공통 실행기](../app/runtime/executor.py)의 `ResourceActions`는 전송 응답이 성공이어도 미확정으로 기록한다. `verify(c)`에서 두 시각이 일치해야 반영 완료로 표시한다.
 - `DispatchGate`는 기다림을 마친 전송부가 전송 직전에 검사한다. 중단되거나 마감 정각에 이르면 보내지 않는다. `not_sent`는 실제 차단을 입증한 경우만 사용한다. `RecheckPolicy`의 조회 기한·최소 간격·최대 횟수 안에서 같은 작업을 읽는다. 최초 원본 대조도 1회로 센다.
 
 ### 재안내와 결과 알림

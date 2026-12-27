@@ -21,16 +21,14 @@ from app.contracts import (
 )
 from app.contracts.booking import (
     AccountChoice,
-    BlockReason,
-    BookingReadError,
     CalendarDispatch,
     DialDestination,
-    RecheckPolicy,
     TargetCandidate,
     TargetInspection,
     TargetQuery,
 )
 from app.contracts.interfaces import ActionConflict, DispatchGate
+from app.contracts.operations import BlockReason, RecheckPolicy, ResourceReadError, same_action
 from app.integration.verification import verify
 
 
@@ -133,7 +131,7 @@ class _CalendarChange:
                 and (now - self.last_read).total_seconds() < self.policy.min_interval_seconds
             )
         ):
-            raise BookingReadError("unavailable")
+            raise ResourceReadError("unavailable")
         self.attempts += 1
         self.last_read = now
 
@@ -182,16 +180,16 @@ class FakeBookingResources:
             or scope.assistant_id != self.scope.assistant_id
             or self.scope.account_id not in (None, scope.account_id)
         ):
-            raise BookingReadError("not_found")
+            raise ResourceReadError("not_found")
         if scope.account_id in self.revoked:
-            raise BookingReadError("revoked")
+            raise ResourceReadError("revoked")
         if scope.account_id is not None and scope.account_id not in self.accounts:
-            raise BookingReadError("not_found")
+            raise ResourceReadError("not_found")
 
     def _check(self, scope: Scope) -> None:
         self._check_access(scope)
         if self.offline:
-            raise BookingReadError("unavailable")
+            raise ResourceReadError("unavailable")
 
     async def list_accounts(self, scope: Scope) -> list[AccountChoice]:
         self._check(scope)
@@ -204,7 +202,7 @@ class FakeBookingResources:
     async def list_events(self, scope: Scope, period: TimeWindow) -> CalendarSnapshot:
         self._check(scope)
         if scope.account_id is None or self.incomplete:
-            raise BookingReadError("incomplete")
+            raise ResourceReadError("incomplete")
         return CalendarSnapshot(
             account_id=scope.account_id,
             synced_at=self.synced_at,
@@ -222,10 +220,10 @@ class FakeBookingResources:
         self._check(scope)
         checked_at = self.now()
         if checked_at >= self.valid_until:
-            raise BookingReadError("unavailable")
+            raise ResourceReadError("unavailable")
         previous = query.previous
         if previous and previous.account_id not in (None, scope.account_id):
-            raise BookingReadError("not_found")
+            raise ResourceReadError("not_found")
         group = self.targets.get(query.resource_id, ())
         candidates = []
         for candidate in group or ():
@@ -236,7 +234,7 @@ class FakeBookingResources:
                 continue
             event = self.events.get((refs.account_id, refs.event_id)) if refs.event_id else None
             if refs.event_id and (not event or event.event_id != refs.event_id or self.incomplete):
-                raise BookingReadError("incomplete")
+                raise ResourceReadError("incomplete")
             if previous is None:
                 relation = "first"
             elif not previous.target_ref or not refs.target_ref:
@@ -260,12 +258,12 @@ class FakeBookingResources:
         self._check(scope)
         approved = self.calls.get(operation_id)
         if not approved or approved[0] != scope or self.now() >= self.valid_until:
-            raise BookingReadError("not_found")
+            raise ResourceReadError("not_found")
         destination = approved[1]
         if (destination.branch_ref, destination.contact_ref) != (branch_ref, contact_ref):
-            raise BookingReadError("not_found")
+            raise ResourceReadError("not_found")
         if self.incomplete:
-            raise BookingReadError("incomplete")
+            raise ResourceReadError("incomplete")
         # 지난 알림이 여전히 v1을 가리켜도 v2와 함께 보이면 어느 쪽도 발신하지 않는다.
         refs = [
             c.refs
@@ -275,12 +273,12 @@ class FakeBookingResources:
             and (scope.account_id is None or c.refs.account_id in (None, scope.account_id))
         ]
         if {ref.contact_ref for ref in refs} != {contact_ref}:
-            raise BookingReadError("not_found")
+            raise ResourceReadError("not_found")
         for ref in refs:
             if ref.account_id is not None and (
                 ref.account_id in self.revoked or ref.account_id not in self.accounts
             ):
-                raise BookingReadError("not_found")
+                raise ResourceReadError("not_found")
         return destination
 
     @staticmethod
@@ -327,7 +325,7 @@ class FakeBookingResources:
         account = action.scope.account_id
         try:
             self._check_access(action.scope)
-        except BookingReadError:
+        except ResourceReadError:
             return blocked("denied")
         original = action.model_copy(deep=True)
         initial = self._candidates(account, event_id)
@@ -338,13 +336,13 @@ class FakeBookingResources:
             reject_replay()
         try:
             self._check(action.scope)
-        except BookingReadError:
+        except ResourceReadError:
             return blocked("denied")
         key = account, event_id
         event = self.events.get(key)
         candidates = self._candidates(account, event_id)
         if (
-            action != original
+            not same_action(original, action)
             or not event
             or event.event_id != event_id
             or {c.refs.target_ref for c in candidates} != {expected_target_ref}
@@ -391,13 +389,13 @@ class FakeBookingResources:
         change = self._changes.get(action.operation_id)
         if change is None:
             # 미등록은 미전송 증거가 아니다. 임의의 신규 요청으로 조회 예산을 열지 않는다.
-            raise BookingReadError("not_found")
-        if change.action != action:
+            raise ResourceReadError("not_found")
+        if not same_action(change.action, action):
             raise ActionConflict("원래 일정 변경과 일치하지 않습니다.")
         event_id, window = self._change(action)
         account = action.scope.account_id
         if {c.refs.target_ref for c in self._candidates(account, event_id)} != {change.target_ref}:
-            raise BookingReadError("not_found")
+            raise ResourceReadError("not_found")
         now = self.now()
         change.start_read(now)
         self.verify_calls += 1

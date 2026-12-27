@@ -14,6 +14,7 @@ from app.contracts.booking import (
     TargetQuery,
 )
 from app.contracts.interfaces import BookingResources
+from app.contracts.operations import same_action
 
 
 @dataclass(frozen=True)
@@ -98,7 +99,7 @@ class FakeCallAccess:
         binding = self._bound.get(action.operation_id)
         if (
             not binding
-            or binding.action != action
+            or not same_action(binding.action, action)
             or self._latest[binding.run_id] != action.operation_id
         ):
             return False

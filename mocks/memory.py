@@ -17,8 +17,8 @@ from app.contracts import (
     Verdict,
     Verification,
 )
-from app.contracts.booking import BookingReadError
 from app.contracts.interfaces import ActionConflict, ExecutionClaim, StoredOperation
+from app.contracts.operations import ResourceReadError, same_action
 
 
 @dataclass
@@ -55,16 +55,12 @@ class FakeOperationStore:
     def _check_retention(self, record: _Record) -> None:
         # 조회 보장 기한이 끝난 작업은 미등록으로 돌려주지 않는다.
         if record.expires_at is not None and self._now() >= record.expires_at:
-            raise BookingReadError("incomplete")
+            raise ResourceReadError("incomplete")
 
     def _find(self, action: Action) -> _Record | None:
         record = self._records.get(action.operation_id)
         # dict 비교에서는 True와 1이 같지만 외부에 보내는 JSON 값은 다르다.
-        if record and (
-            record.action != action
-            or json.dumps(record.action.arguments, sort_keys=True)
-            != json.dumps(action.arguments, sort_keys=True)
-        ):
+        if record and not same_action(record.action, action):
             raise ActionConflict("이미 다른 내용으로 등록된 작업입니다.")
         if record:
             self._check_retention(record)

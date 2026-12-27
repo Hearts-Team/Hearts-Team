@@ -17,16 +17,10 @@ from .booking import (
     CallRequirements,
     CallSupport,
     DialDestination,
-    HandoffKey,
-    HandoffReceipt,
-    HoldReason,
-    HoldStatus,
-    ProposalEvidence,
     TargetInspection,
     TargetQuery,
 )
 from .booking import BookingReadError as BookingReadError
-from .booking import StaleProblem as StaleProblem
 from .event import Event
 from .notification import (
     BookingApproval,
@@ -40,6 +34,9 @@ from .notification import (
     PushNotification,
     TimeWindow,
 )
+from .operations import ChangeDispatch
+from .proactivity import HandoffKey, HandoffReceipt, HoldReason, HoldStatus, ProposalEvidence
+from .proactivity import StaleProblem as StaleProblem
 from .result import ToolOutcome, ToolResult
 from .task import Scope, Task
 from .verification import Verification
@@ -199,16 +196,22 @@ class OperationStore(Protocol):
         ...
 
 
-class CalendarIntegration(Protocol):
-    """Integration이 제공한다. 계정은 승인된 Action.scope에서 가져온다."""
+class ChangeVerifier(Protocol):
+    async def verify(self, action: Action) -> Verification:
+        """승인 당시 대상의 원본과 결과를 비교한다. 재전송하지 않는다."""
+        ...
+
+
+class VersionedChange(ChangeVerifier, Protocol):
+    """원격 쓰기 자체가 버전 조건과 최종 결과를 보장하는 경우에 사용한다."""
 
     async def update(self, action: Action) -> ToolResult:
         """쓰기 권한 확인 후 expected_revision을 조건으로 변경한다. 자동 재전송 금지."""
         ...
 
-    async def verify(self, action: Action) -> Verification:
-        """같은 계정의 원본을 읽고 승인 내용과 비교한다. 변경은 요청하지 않는다."""
-        ...
+
+class CalendarIntegration(VersionedChange, Protocol):
+    """Integration이 제공한다. 계정은 승인된 Action.scope에서 가져온다."""
 
 
 # 알림 기반 예약 제안. 현재 Runtime이 사용하는 CalendarIntegration은 변경하지 않는다.
@@ -281,7 +284,31 @@ class DispatchGate:
         return now.utcoffset() is not None and now < self.send_before and self.stopped() is False
 
 
-class BookingPhone(Protocol):
+class GuardedAction[Requirements, Support](Protocol):
+    """실행 방식별로 입력과 확인 근거를 구체화한다. 조회와 복구에는 전송 권한이 없다."""
+
+    async def assess(self, scope: Scope, requirements: Requirements) -> Support: ...
+
+    async def invoke(self, action: Action, *, gate: DispatchGate) -> ToolResult: ...
+
+    async def recover(self, action: Action) -> ToolResult: ...
+
+
+class TargetReader[Query, Snapshot](Protocol):
+    async def inspect_target(self, scope: Scope, query: Query) -> Snapshot:
+        """승인 전에 원본을 조회한다. 권한과 이력이 불충분하면 ResourceReadError다."""
+        ...
+
+
+class GuardedWriter(Protocol):
+    async def update_guarded(
+        self, action: Action, *, expected_target_ref: str, gate: DispatchGate
+    ) -> ChangeDispatch:
+        """승인한 대상·버전·권한·기한을 마지막 대기 뒤 쓰기 직전에 검사한다."""
+        ...
+
+
+class BookingPhone(GuardedAction[CallRequirements, CallSupport], Protocol):
     """Interaction이 제공한다. 발신과 원래 통화 조회는 같은 CallEvidence를 반환한다."""
 
     async def assess(self, scope: Scope, requirements: CallRequirements) -> CallSupport:
@@ -300,7 +327,7 @@ class BookingPhone(Protocol):
         ...
 
 
-class BookingResources(Protocol):
+class BookingResources(TargetReader[TargetQuery, TargetInspection], GuardedWriter, Protocol):
     """Integration의 추가 기능. 일정 목록과 원본 대조는 BookingCalendar를 사용한다."""
 
     async def list_accounts(self, scope: Scope) -> list[AccountChoice]: ...

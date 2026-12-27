@@ -29,6 +29,7 @@ from app.contracts.booking import (
     DisclosurePermission,
     ProposalEvidence,
     TargetCandidate,
+    TargetInspection,
     TargetQuery,
 )
 from app.contracts.interfaces import (
@@ -36,11 +37,12 @@ from app.contracts.interfaces import (
     BookingPhone,
     BookingResources,
     DispatchGate,
-    ExecutionClaim,
+    GuardedAction,
     NotificationHandoff,
     OperationStore,
     ProposalSupport,
 )
+from app.runtime.executor import ResourceActions
 from mocks.booking_access import FakeCallAccess
 from mocks.integration import FakeBookingResources
 from mocks.interaction import FakeBookingPhone
@@ -205,16 +207,22 @@ def test_dental_contracts_share_the_original_target_and_report():
         arguments={"event_id": "dental-3", "changes": offered.model_dump(mode="json")},
     )
     assert target.matches_update(c.arguments, interval)
-    claim = run(store.try_claim(c))
-    assert isinstance(claim, ExecutionClaim) and claim.operation_id != p.operation_id
+    assert c.operation_id != p.operation_id and run(store.lookup(c)) is None
+    approved_target = target.refs.target_ref
+    assert approved_target is not None
+    changes: GuardedAction[TargetQuery, TargetInspection] = ResourceActions(
+        reader=calendar,
+        writer=calendar,
+        verifier=scene.resources,
+        store=store,
+        target_ref=lambda _: approved_target,
+    )
     write = DispatchGate(send_before=card.calendar_before, stopped=lambda: False)
-    sent = run(calendar.update_guarded(c, expected_target_ref=target.refs.target_ref, gate=write))
-    assert sent.dispatch == "sent"
-    summary = sent.for_record(c)
-    run(store.record_result(claim, summary))
-    assert run(store.lookup(c)) == summary and summary.outcome == "succeeded"
-    check = run(scene.resources.verify(c))
-    assert check.verdict == "applied"
+    summary = run(changes.invoke(c, gate=write))
+    assert summary.outcome == "succeeded" and summary.data == {"target_matches": True}
+    check = run(store.lookup(c))
+    assert isinstance(check, Verification) and check.verdict == "applied"
+    assert run(changes.recover(c)) == summary and scene.resources.verify_calls == 1
     assert TimeWindow.model_validate({k: check.evidence[k] for k in ("start", "end")}) == interval
     assert scene.resources.events[selected.account_id, scene.meeting.event_id] == scene.meeting
     assert scene.phone.dial_count == scene.resources.update_calls == 1

@@ -9,7 +9,6 @@ from pydantic import (
     AwareDatetime,
     Field,
     StrictBool,
-    field_validator,
     model_validator,
 )
 
@@ -20,40 +19,37 @@ from .notification import (
     BookingDecision,
     CalendarEvent,
     DisclosureField,
-    NotificationFacts,
     Option,
-    Proposal,
     TimeWindow,
 )
+
+# PR #146에서 공개한 기존 경로를 유지한다.
+from .notification import NotificationFacts as NotificationFacts
+from .notification import Proposal as Proposal
+from .operations import BlockReason as BlockReason
+from .operations import ChangeDispatch, ChangeResult, ResourceReadError
+from .operations import DispatchState as DispatchState
+from .operations import Positive as Positive
+from .operations import ReadFailure as ReadFailure
+from .operations import RecheckPolicy as RecheckPolicy
+from .proactivity import ConflictRef as ConflictRef
+from .proactivity import HandoffKey as HandoffKey
+from .proactivity import HandoffReceipt as HandoffReceipt
+from .proactivity import HandoffStatus as HandoffStatus
+from .proactivity import HoldReason as HoldReason
+from .proactivity import HoldState as HoldState
+from .proactivity import HoldStatus as HoldStatus
+from .proactivity import ProposalEvidence as ProposalEvidence
+from .proactivity import ProposalSource as ProposalSource
+from .proactivity import StaleProblem as StaleProblem
 from .result import ToolOutcome, ToolResult
 from .task import Scope
 
-DispatchState = Literal["not_sent", "sent", "unknown"]
-BlockReason = Literal["stopped", "expired", "unsupported", "target_changed", "denied"]
-ReadFailure = Literal["not_found", "unavailable", "incomplete", "revoked"]
-Positive = Annotated[int, Field(strict=True, gt=0)]
-
-
-class BookingReadError(Exception):
-    """조회 실패를 빈 결과와 구분한다. 외부 응답 본문을 담지 않는다."""
-
-    def __init__(self, code: ReadFailure):
-        super().__init__(code)
-        self.code = code
-
-
-class StaleProblem(Exception):
-    """원래 문제와의 연결이 사라져 해결 처리를 적용할 수 없다."""
+BookingReadError = ResourceReadError
 
 
 class BookingSnapshot(Contract, frozen=True):
     """사용자가 본 조건과 제공자가 반환한 근거는 변경 없이 대조한다."""
-
-
-class RecheckPolicy(BookingSnapshot):
-    available_until: AwareDatetime
-    min_interval_seconds: Positive
-    max_attempts: int = Field(strict=True, ge=0)
 
 
 def _check_call_limits(
@@ -712,141 +708,9 @@ class DialDestination(BookingSnapshot):
     phone_number: NonBlank = Field(repr=False, exclude=True)
 
 
-class CalendarResult(BookingSnapshot):
-    """전송 응답에서 원본 일정과 외부 오류를 제거한 불변 요약."""
-
-    operation_id: UUID
-    outcome: ToolOutcome
-    execution_confirmed: StrictBool = False
+class CalendarResult(ChangeResult):
+    """일정 변경 응답. 기존 이름과 직렬화 형식을 유지한다."""
 
 
-class CalendarDispatch(BookingSnapshot):
-    dispatch: DispatchState
+class CalendarDispatch(ChangeDispatch):
     result: CalendarResult
-    reason: BlockReason | None = None
-
-    @field_validator("result", mode="before")
-    @classmethod
-    def summarize(cls, result):
-        if isinstance(result, ToolResult):
-            return result.model_dump(include={"operation_id", "outcome", "execution_confirmed"})
-        return result
-
-    def for_record(self, action: Action) -> ToolResult:
-        """실행권 최초 제출에 사용할 최소 결과만 만든다."""
-        if self.result.operation_id != action.operation_id:
-            raise ValueError("원래 일정 작업과 변경 응답이 다릅니다.")
-        return ToolResult(operation_id=action.operation_id, outcome=self.result.outcome)
-
-    @model_validator(mode="after")
-    def check_dispatch(self) -> Self:
-        outcome = self.result.outcome
-        if self.dispatch == "not_sent":
-            if not self.reason or outcome != ToolOutcome.FAILED or self.result.execution_confirmed:
-                raise ValueError("미전송에는 차단 사유와 실패 결과가 필요합니다.")
-        elif self.reason:
-            raise ValueError("전송 전 차단된 경우에만 차단 사유를 남깁니다.")
-        elif self.dispatch == "unknown":
-            if outcome != ToolOutcome.UNKNOWN or self.result.execution_confirmed:
-                raise ValueError("전송이 불명확하면 실행과 결과를 확정할 수 없습니다.")
-        elif outcome == ToolOutcome.PARTIAL:
-            raise ValueError("하나의 일정 구간은 부분 변경하지 않습니다.")
-        return self
-
-
-# Proactivity · 제안과 알림 인계
-
-HoldReason = Literal["accepted", "uncertain"]
-HoldState = Literal["clear", "unknown", HoldReason]
-HoldStatus = Literal["held", "already_held", "stale"]
-HandoffStatus = Literal["accepted", "not_accepted", "unknown", "rejected"]
-
-
-class ProposalSource(BookingSnapshot):
-    event_id: UUID
-    resource_id: NonBlank
-    revision: NonBlank
-    source: NonBlank
-    occurred_at: AwareDatetime
-    facts: NotificationFacts
-
-
-class ConflictRef(BookingSnapshot):
-    """예약과 겹친 일정의 참조. 변경할 일정은 별도로 확인한다."""
-
-    account_id: UUID
-    event_id: NonBlank
-    revision: NonBlank
-
-
-class ProposalEvidence(BookingSnapshot):
-    proposal: Proposal
-    state: Literal["active", "resolved", "expired", "superseded"]
-    problem_ref: NonBlank
-    problem_started_at: AwareDatetime
-    basis_revision: NonBlank
-    hold_state: HoldState
-    source: ProposalSource | None = None
-    conflict: ConflictRef | None = None
-    reoffer_until: AwareDatetime
-    reference_until: AwareDatetime
-    history_complete_since: AwareDatetime | None = None
-    history_complete_until: AwareDatetime | None = None
-
-    @model_validator(mode="after")
-    def check_evidence(self) -> Self:
-        start, end = self.history_complete_since, self.history_complete_until
-        if (start is None) != (end is None) or (start is not None and end <= start):
-            raise ValueError("이력 보장 구간은 비우거나 시작과 끝을 순서대로 지정하세요.")
-        if self.proposal.kind == "deadline_approaching" and self.conflict is not None:
-            raise ValueError("마감 제안에 충돌 일정을 넣을 수 없습니다.")
-        if self.source and self.problem_started_at > self.source.occurred_at:
-            raise ValueError("원래 문제의 시작은 원인 이벤트보다 늦을 수 없습니다.")
-        if self.state == "active":
-            if self.hold_state == "clear" and start is None:
-                raise ValueError("보장된 이력 없이 재안내가 가능하다고 판단할 수 없습니다.")
-            if self.hold_state == "clear" and start > self.problem_started_at:
-                # 재안내 문자 직전의 이력만으로는 최초 요청임을 증명할 수 없다.
-                object.__setattr__(self, "hold_state", "unknown")
-            if self.source is None:
-                raise ValueError("활성 제안에는 원인 이벤트가 필요합니다.")
-            if self.proposal.kind == "schedule_conflict":
-                if self.source.facts.starts_at is None or self.conflict is None:
-                    raise ValueError("예약 시작 시각과 충돌한 일정이 필요합니다.")
-            elif self.source.facts.deadline is None:
-                raise ValueError("마감 시각이 필요합니다.")
-        return self
-
-    def can_start(self, now: datetime) -> bool:
-        """신규 접수용 검사. 이미 접수된 실행의 재검사에는 사용하지 않는다."""
-        return (
-            self.state == "active"
-            and self.hold_state == "clear"
-            and self.source is not None
-            and self.history_complete_since is not None
-            and self.history_complete_until is not None
-            and self.history_complete_since
-            <= self.problem_started_at
-            <= self.source.occurred_at
-            <= now
-            and now
-            < min(self.history_complete_until, self.proposal.expires_at, self.reference_until)
-        )
-
-
-class HandoffKey(BookingSnapshot):
-    kind: Literal["approval", "result"]
-    reference_id: UUID
-    result_version: Positive | None = None
-
-    @model_validator(mode="after")
-    def check_version(self) -> Self:
-        if (self.kind == "result") != (self.result_version is not None):
-            raise ValueError("결과 알림에만 양의 정수 버전이 필요합니다.")
-        return self
-
-
-class HandoffReceipt(BookingSnapshot):
-    key: HandoffKey
-    status: HandoffStatus
-    lookup_until: AwareDatetime
