@@ -1,0 +1,363 @@
+"""승인된 요청과 같은 작업의 근거에서만 조회·알림에 사용할 결과를 만든다."""
+
+import hashlib
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
+
+from pydantic import BaseModel
+
+from app.contracts import (
+    BookingResult,
+    ResultPreview,
+    TaskResult,
+    TaskStatus,
+    TimeWindow,
+    ToolOutcome,
+)
+from app.contracts.booking import CallEvidence
+
+from .check_state import ApprovedStep, CheckReason, CheckRef, ExecutionState, check_message
+from .completion import CompletionReview
+from .grants import review_grant
+from .previews import RunPreviews
+
+if TYPE_CHECKING:
+    from .check_requests import CheckInputs
+
+
+class Projection(BaseModel, extra="forbid", frozen=True):
+    result: TaskResult
+    booking: BookingResult | None
+    preview: ResultPreview
+    resolve: bool
+    missing: tuple[str, ...]
+
+    def digest(self) -> str:
+        return hashlib.sha256(self.model_dump_json().encode()).hexdigest()
+
+
+def _time(at: datetime) -> str:
+    local = at.astimezone(ZoneInfo("Asia/Seoul"))
+    day = "월화수목금토일"[local.weekday()]
+    period = "오전" if local.hour < 12 else "오후"
+    minute = f" {local.minute}분" if local.minute else ""
+    return f"{local.month}월 {local.day}일 {day}요일 {period} {local.hour % 12 or 12}시{minute}"
+
+
+def _options(evidence: CallEvidence) -> str:
+    if not evidence.alternatives:
+        return ""
+    # 표시 문구만 짧게 만든다. 실제 후보는 구조화된 결과에 모두 보존한다.
+    times = ", ".join(_time(t) for t in evidence.alternatives[:3])
+    return f" 안내받은 시간은 {times}입니다."
+
+
+def _invalid_change(step: ApprovedStep, evidence: CallEvidence) -> str | None:
+    """제공자 참조가 만료돼도 저장한 보고와 승인 조건에서 확정 근거를 재검사한다."""
+    req = step.grant.phone.requirements
+    entered, observed = step.phone.entered_at, step.phone.observed_at
+    if req.mode == "inquire_only":
+        return "가능한 시간만 문의하도록 승인했어요."
+    if evidence.target_match != "same" or evidence.effect != (
+        "rescheduled" if req.purpose == "reschedule" else "booked"
+    ):
+        return "승인한 예약과 같은 대상인지 확인하지 못했어요."
+    if evidence.confirmed_at is not None:
+        if not entered <= evidence.confirmed_at <= observed:
+            return "실제로 확정한 시각을 확인하지 못했어요."
+        if evidence.confirmed_at >= req.confirm_before:
+            return "확정 기한이 지났어요."
+    elif not evidence.proof:
+        return "기한 안에 확정됐는지 확인하지 못했어요."
+    if evidence.proof and evidence.proof.confirm_before != req.confirm_before:
+        return "확정 기한의 근거가 승인 조건과 달라요."
+    if not evidence.start:
+        return "확정된 예약 시각을 확인하지 못했어요."
+    if not any(w.start <= evidence.start < w.end for w in req.windows):
+        return "승인한 시간대를 벗어났어요."
+    return None
+
+
+def _calendar(execution: ExecutionState, window: TimeWindow) -> tuple[str, str]:
+    from .check_calendar import _bound_window
+    from .check_execution import _digest
+
+    step = execution.calendar
+    if step is None or step.entered_at is None:
+        if execution.blocked == "unclean_restart":
+            return "failed", "작업이 예기치 않게 중단돼 캘린더 수정 요청을 보내지 않았어요."
+        return "failed", "캘린더 수정 요청을 보내지 않았어요."
+    try:
+        step.check_step()
+        promise, requested = _bound_window(step.action, execution.grant, execution.candidate)
+        matches = (
+            step.action_digest == _digest(step.action)
+            and requested == window
+            and execution.phone.observed_at <= step.entered_at < promise.send_before
+        )
+    except ValueError:
+        matches = False
+    if matches and step.dispatch == "not_sent":
+        return "failed", "캘린더 수정 요청을 보내지 않았어요."
+    if matches and step.outcome == ToolOutcome.FAILED:
+        return "failed", "캘린더에 반영하지 못했어요."
+    if (
+        matches
+        and step.outcome == ToolOutcome.SUCCEEDED
+        and step.recheck
+        and step.observed_at < step.recheck.available_until
+    ):
+        # 최초 변경 응답만으로는 성공을 저장하지 않는다. 원본의 전체 구간이 일치한 경우다.
+        return "updated", "캘린더에도 같은 시간으로 표시돼요."
+    return "unknown", "캘린더에 반영됐는지는 확인하지 못했어요."
+
+
+def _change(execution: ExecutionState, evidence: CallEvidence) -> BookingResult:
+    req = execution.grant.phone.requirements
+    invalid = _invalid_change(execution, evidence)
+    start, end = evidence.start, evidence.end
+    window = None
+    if not invalid:
+        # 일정 수정이 없는 신규 예약은 확인한 시작 시각만으로도 결과를 안내한다.
+        try:
+            if not end and req.duration_minutes:
+                end = start.astimezone(UTC) + timedelta(minutes=req.duration_minutes)
+            if end:
+                window = TimeWindow(start=start, end=end)
+                if not req.allows_window(window):
+                    invalid = "예약 전체 구간이 승인한 조건과 달라요."
+            elif execution.grant.calendar:
+                invalid = "예약의 종료 시각을 확인하지 못했어요."
+        except (ValueError, OverflowError):
+            invalid = "예약 전체 구간을 확인하지 못했어요."
+    if invalid:
+        when = f"{_time(start)}로 " if start else ""
+        change = "예약을 옮겼다고" if evidence.effect == "rescheduled" else "새로 예약했다고"
+        return BookingResult(
+            outcome="UNKNOWN",
+            summary=f"{when}{change} 연락받았어요. {invalid} 예약처에 확인해 주세요.",
+        )
+
+    calendar = "not_requested"
+    if req.purpose == "reschedule":
+        summary = f"예약을 {_time(start)}로 옮겼어요."
+    else:
+        summary = f"{_time(start)}로 예약을 확정했어요."
+    if execution.grant.calendar and window:
+        calendar, notice = _calendar(execution, window)
+        summary += " " + notice
+    return BookingResult(
+        outcome="CONFIRMED",
+        confirmed_start=start,
+        confirmed_end=end,
+        calendar=calendar,
+        summary=summary,
+    )
+
+
+def _alternative(report: CallEvidence) -> BookingResult:
+    return BookingResult(
+        outcome="ALTERNATIVE",
+        alternatives=report.alternatives,
+        summary="다른 시간을 제안받았어요." + _options(report),
+    )
+
+
+def _not_dialed(execution: ExecutionState) -> bool:
+    phone = execution.phone
+    return (
+        not phone.entered_at
+        or phone.dispatch == "not_sent"
+        or (phone.evidence is not None and phone.evidence.dispatch == "not_sent")
+    )
+
+
+def _booking(state: CheckRef, inputs: "CheckInputs | None") -> BookingResult | None:
+    execution = state.execution
+    if not execution:
+        return None
+    phone = execution.phone
+    report = phone.evidence
+    unknown = BookingResult(outcome="UNKNOWN", summary="예약 처리 결과를 확인하지 못했어요.")
+    try:
+        execution.check_step()
+        phone.check_step()
+        if (
+            execution.grant.owner != state.scope
+            or execution.grant.run_id != state.run_id
+            or execution.grant.task_id != state.task_id
+            or execution.candidate.proposal_id != state.proposal_id
+            or (phone.entered_at and phone.entered_at < execution.decision.decided_at)
+            or (
+                report
+                and phone.dispatch in ("sent", "not_sent")
+                and report.dispatch != phone.dispatch
+            )
+        ):
+            raise ValueError("다른 실행의 근거입니다.")
+        if report:
+            report.check_report()
+        if inputs and phone.entered_at:
+            from .check_execution import resolve_action_ref
+
+            resolve_action_ref(execution, inputs)
+        if _not_dialed(execution):
+            candidate = execution.candidate
+            for earlier in reversed(execution.history):
+                earlier.check_step()
+                earlier.phone.check_step()
+                earlier.check_followup(candidate)
+                candidate = earlier.candidate
+                if earlier.phone.entered_at:
+                    old = earlier.phone.evidence
+                    if not old or old.answer != "alternatives":
+                        return unknown
+                    old.check_report()
+                    return _alternative(old)
+            return None
+    except ValueError:
+        return unknown
+    if not report or report.report != "final":
+        return unknown
+    if report.effect in ("booked", "rescheduled"):
+        return _change(execution, report)
+    if report.target_match == "different":
+        return unknown
+    if report.answer == "declined":
+        return BookingResult(outcome="DECLINED", summary="예약처가 요청을 거절했어요.")
+    if report.answer == "needs_user":
+        return BookingResult(
+            outcome="NEEDS_USER", summary="예약을 진행하려면 추가 확인이 필요해요."
+        )
+    if execution.grant.phone.requirements.mode == "inquire_only" and report.answer in (
+        "answered",
+        "alternatives",
+    ):
+        return BookingResult(
+            outcome="ANSWERED",
+            alternatives=report.alternatives,
+            summary="가능한 시간만 문의했어요." + _options(report),
+        )
+    if report.answer == "alternatives" and report.alternatives:
+        return _alternative(report)
+    return unknown
+
+
+def _review(
+    state: CheckRef,
+    booking: BookingResult | None,
+    *,
+    can_repair: bool = False,
+    waiting: bool = False,
+    check_unknown: bool = False,
+) -> CompletionReview:
+    execution = state.execution
+    outcome = booking.outcome if booking else None
+    return review_grant(
+        execution.grant if execution else None,
+        version=state.version,
+        confirmed=outcome == "CONFIRMED",
+        answered=outcome == "ANSWERED",
+        phone_unknown=outcome == "UNKNOWN" or (not execution and check_unknown),
+        calendar=booking.calendar
+        if booking and execution and execution.calendar
+        else "not_requested",
+        can_repair=bool(
+            can_repair
+            and execution
+            and not (
+                execution.finished
+                or execution.blocked
+                or execution.cancelled
+                or execution.calendar
+                or execution.repair_entered
+            )
+        ),
+        waiting=waiting,
+    )
+
+
+def review_check(
+    state: CheckRef,
+    *,
+    inputs: "CheckInputs | None" = None,
+    can_repair: bool = False,
+    waiting: bool = False,
+) -> CompletionReview:
+    """종료 제안 시점에만 보완 기회를 판단한다. 외부 작업은 새로 요청하지 않는다."""
+    return _review(state, _booking(state, inputs), can_repair=can_repair, waiting=waiting)
+
+
+def project_result(
+    state: CheckRef,
+    status: TaskStatus,
+    reason: CheckReason | None = None,
+    *,
+    inputs: "CheckInputs | None" = None,
+) -> Projection:
+    """저장할 종료 판정 한 건을 만든다. 모델 문장과 도구 호출 상태는 공개하지 않는다."""
+    execution = state.execution
+    booking = _booking(state, inputs)
+    review = _review(
+        state,
+        booking,
+        check_unknown=reason in ("unverified", "error")
+        or (reason is None and status == TaskStatus.FAILED),
+    )
+    cancelled = reason is None and (
+        status == TaskStatus.CANCELLED or bool(execution and execution.cancelled)
+    )
+    if booking:
+        if booking.outcome in ("CONFIRMED", "ANSWERED") and not review.unmet:
+            status = TaskStatus.COMPLETED
+        elif booking.outcome in ("CONFIRMED", "ALTERNATIVE", "NEEDS_USER"):
+            status = TaskStatus.PARTIAL_FAILED
+        else:
+            status = TaskStatus.FAILED
+        message = booking.summary
+        if cancelled:
+            status = TaskStatus.CANCELLED
+            message = "실행을 중단했어요. " + message
+        elif booking.outcome == "ALTERNATIVE":
+            message += {
+                "rejected": " 추가 전화 요청을 거절해 다시 전화하지 않았어요.",
+                "expired": " 승인 기한이 지나 다시 전화하지 않았어요.",
+                "display": " 승인 조건을 표시할 수 없어 다시 전화하지 않았어요.",
+                "stale": " 조건이 달라져 다시 전화하지 않았어요.",
+            }.get(reason, " 다시 전화하지 않았어요." if _not_dialed(execution) else "")
+        booking = booking.model_copy(update={"summary": message})
+    else:
+        if reason in ("resolved", "unsupported"):
+            status = TaskStatus.COMPLETED
+        elif cancelled or reason in ("expired", "rejected"):
+            status = TaskStatus.CANCELLED
+        elif execution or reason in ("error", "unverified"):
+            status = TaskStatus.FAILED
+        message = check_message(status, reason)
+        if reason == "unsupported":
+            message = "이 조건으로 처리할 방법이 없어 전화하거나 일정을 바꾸지 않았어요."
+        elif execution and reason in (None, "error"):
+            evidence = execution.phone.evidence
+            cause = {
+                "expired": "발신 기한이 지났어요.",
+                "target_changed": "전화할 대상이 달라졌어요.",
+                "unsupported": "승인한 방식으로 전화할 수 없어요.",
+                "denied": "발신이 허용되지 않았어요.",
+                "stopped": "발신 전에 중단했어요.",
+            }.get(evidence.reason if evidence else None, "발신 조건을 확인할 수 없었어요.")
+            message = (
+                "실행을 중단했어요." if cancelled else cause
+            ) + " 전화하거나 일정을 바꾸지 않았어요."
+    return Projection(
+        result=TaskResult(task_id=state.task_id, status=status, message=message),
+        booking=booking,
+        preview=RunPreviews.check_result(status, message),
+        resolve=reason == "resolved"
+        or bool(
+            booking
+            and booking.outcome == "CONFIRMED"
+            and execution.grant.phone.requirements.purpose == "reschedule"
+        ),
+        missing=review.unmet,
+    )

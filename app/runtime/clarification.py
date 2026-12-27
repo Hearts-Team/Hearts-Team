@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.contracts import Clarification, ClarificationOption, ClarificationPreview
 from app.core.config import CLARIFICATION_TTL
 
+from .check_selection import CheckSelection
 from .state import AgentState
 
 QUESTION_RULES = (
@@ -50,6 +51,37 @@ def ask_user(question: str, options: list[str]) -> str:
     """업무에 꼭 필요한 정보가 없을 때만 질문 하나를 한국어로 묻는다. 다른 도구와 함께 호출하지 않는다.
     options는 사용자가 고를 수 있는 서로 다른 짧은 이름 2~8개, 직접 입력은 빈 배열이다.
     비밀 정보나 실행 승인을 요구하지 않는다. 답변은 정보 보충에만 쓰며 승인으로 간주하지 않는다.
+    """
+    raise RuntimeError("추가 질문은 그래프의 clarify 노드에서만 처리합니다.")
+
+
+class CheckQuestionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(max_length=300, pattern=r"\S")
+    candidate_refs: list[str] = Field(default_factory=list, max_length=8)
+
+    def prepare(self, selection: CheckSelection, *, now: datetime | None = None) -> Clarification:
+        if self.candidate_refs != selection.refs:
+            raise ValueError("조회한 후보 전체를 순서대로 지정하세요.")
+        if selection.choices:
+            # 모델이 임의로 만든 계정명이나 일정명으로 선택을 유도하지 못하도록 한다.
+            title = (
+                "어떤 일정을 확인할까요?" if selection.account else "어떤 계정의 일정을 확인할까요?"
+            )
+            question = QuestionInput(question=title, options=selection.labels).prepare()
+        else:
+            question = QuestionInput(question=self.question).prepare()
+        if now is not None:
+            question = question.model_copy(update={"expires_at": now + CLARIFICATION_TTL})
+        selection.attach(question)
+        return question
+
+
+@tool("ask_user", args_schema=CheckQuestionInput)
+def ask_check_user(question: str, candidate_refs: list[str]) -> str:
+    """부족한 정보만 질문한다. 여러 후보가 있으면 서버가 제공한 참조 전체를 순서대로
+    candidate_refs에 넣고, 후보가 없을 때만 빈 배열을 쓴다. 비밀 정보나 승인을 묻지 않는다.
     """
     raise RuntimeError("추가 질문은 그래프의 clarify 노드에서만 처리합니다.")
 

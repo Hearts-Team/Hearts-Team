@@ -131,3 +131,13 @@ class RunPreviews(BaseModel):
         elif any(field.outcome != ToolOutcome.SUCCEEDED for field in fields):
             notice = "도구별 처리 결과를 확인해 주세요."
         return ResultPreview(title=RESULTS[status], status=status, fields=fields, notice=notice)
+
+    @staticmethod
+    def check_result(status: TaskStatus, message: str) -> ResultPreview:
+        """예약 결과는 발신 성공이나 도구 호출 횟수 대신 검증된 업무 판정으로 표시한다."""
+        completed = status == TaskStatus.COMPLETED
+        return ResultPreview(
+            title="확인 완료" if completed else RESULTS[status],
+            status=status,
+            notice=None if completed else message,
+        )

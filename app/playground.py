@@ -51,10 +51,11 @@ from app.interaction import phone, web_search
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_DESCRIPTION
 from app.memory import conversation
+from app.runtime.check_requests import CheckProviders
 from app.runtime.clarification import QUESTION_RULES, ask_user
 from app.runtime.demo import get_schedule
 from app.runtime.graph import SYSTEM_PROMPT
-from app.runtime.router import lifespan, router
+from app.runtime.router import check_router, lifespan, router
 
 WEB = Path(__file__).with_name("web")
 SCOPES = UUID("7d0f5c1e-5a0b-4f0e-9b57-3c1d6d1f2a84")
@@ -121,7 +122,9 @@ def install_openai_key(routes: APIRouter) -> None:
         os.environ.pop("OPENAI_API_KEY", None)
 
 
-def install_playground(app: FastAPI, *, shared: bool) -> None:
+def install_playground(
+    app: FastAPI, *, shared: bool, check_providers: CheckProviders | None = None
+) -> None:
     protect_server_logs()
     settings = KatSettings.from_env()
     app.state.phone = phone.PhoneService(KatClient(settings)) if settings else None
@@ -313,6 +316,10 @@ def install_playground(app: FastAPI, *, shared: bool) -> None:
         )
         api.get("/config", response_model=Config, tags=["설정"], summary="서버 설정 조회")(config)
         api.include_router(endpoints)
+        # 대역을 명시적으로 주입한 인증 테스트만 사용한다. 기본 공용·웹 경로는 유지한다.
+        if check_providers is not None:
+            app.state.check_providers = check_providers
+            api.include_router(check_router)
         routes.include_router(api)
         # 앱 시작 때 생성해 잘못된 명세는 배포 상태 검사 전에 실패시킨다.
         schema = developer_schema(api)

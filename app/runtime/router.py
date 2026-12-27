@@ -18,15 +18,27 @@ from fastapi import (
     Response,
 )
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from app.contracts import ApprovalStatus, ClarificationAnswer
+from app.contracts import (
+    ApprovalStatus,
+    BookingApproval,
+    BookingApprovalView,
+    BookingDecision,
+    ClarificationAnswer,
+    ProposalCheck,
+)
+from app.contracts.operations import ResourceReadError
+from app.contracts.proactivity import StaleProblem
 from app.core.config import ModelRoutes, default_mode
 from app.core.quota import QuotaSettings
 from app.interaction.computer_use import transport
 from app.interaction.voice import VoiceCharacter
 
 from .activity import ActivityPage
+from .check_decision import DecisionBusy, InvalidChoice
+from .check_requests import CheckRequests
+from .check_store import CheckConflict
 from .checkpoint import open_storage
 from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacity
 
@@ -46,10 +58,18 @@ async def lifespan(app: FastAPI):
         if phone:
             await phone.restore(storage.store)
         server = await transport.start_egress(transport.SOCKET_DIR) if transport.enabled() else None
-        runs = await restore_runs(storage, phone)
+        providers = getattr(app.state, "check_providers", None)
+        checks = CheckRequests(storage, providers, require_room) if providers is not None else None
+        runs = await restore_runs(storage, phone, checks=checks)
+        if checks and checks.rechecks:
+            checks.rechecks.start()
+        if checks and checks.delivery:
+            checks.delivery.start()
         try:
-            yield {"runs": runs, "storage": storage}
+            yield {"runs": runs, "storage": storage, "checks": checks}
         finally:
+            if checks:
+                await checks.close()
             if server:
                 server.close()
                 await server.wait_closed()
@@ -60,6 +80,69 @@ async def lifespan(app: FastAPI):
 
 
 router = APIRouter(prefix="/runs", tags=["Agent Loop"])
+check_router = APIRouter(tags=["Agent Loop"])
+
+
+BOOKING_HEADER = "X-Hearts-Booking-View"
+
+
+def booking_v2(request: Request, response: Response) -> bool:
+    # 형식 협상은 권한이나 결정으로 쓰지 않는다. 중복 헤더는 지원 의사로 해석하지 않는다.
+    if getattr(request.state, "checks", None) and request.headers.getlist(BOOKING_HEADER) == ["2"]:
+        response.headers[BOOKING_HEADER] = "2"
+        return True
+    return False
+
+
+BookingV2 = Annotated[bool, Depends(booking_v2)]
+
+
+@check_router.get("/pending", responses={503: {"description": "승인 대기를 확인하지 못했습니다."}})
+async def pending(
+    request: Request, v2: BookingV2
+) -> list[BookingApprovalView] | list[BookingApproval]:
+    checks = getattr(request.state, "checks", None)
+    if not checks:
+        raise HTTPException(404, "제안 확인을 사용할 수 없습니다.")
+    try:
+        if v2:
+            return await checks.pending_views(request.state.scope)
+        return await checks.pending(request.state.scope)
+    except Exception:
+        raise HTTPException(503, "승인 대기를 확인하지 못했습니다. 다시 조회하세요.") from None
+
+
+class CheckAccepted(BaseModel):
+    run_id: UUID
+
+
+@check_router.post("/proposals/{proposal_id}/check", status_code=202)
+async def check_proposal(
+    proposal_id: UUID, body: ProposalCheck, request: Request, v2: BookingV2
+) -> CheckAccepted:
+    checks = getattr(request.state, "checks", None)
+    if checks is None:
+        raise HTTPException(404, "제안이 없습니다.")
+    try:
+        run_id = await checks.check_proposal(
+            request.state.scope,
+            proposal_id,
+            body,
+            supports_v2=v2,
+            log_key_id=getattr(request.state, "log_key_id", None),
+            usage_key_id=getattr(request.state, "usage_key_id", None),
+        )
+    except HTTPException:
+        raise
+    except (StaleProblem, CheckConflict):
+        raise HTTPException(409, "이미 처리했거나 유효하지 않은 제안 또는 요청입니다.") from None
+    except ResourceReadError as exc:
+        if exc.code in ("not_found", "revoked"):
+            raise HTTPException(404, "제안이 없습니다.") from None
+        raise HTTPException(503, "제안의 근거 또는 접수 상태를 확인하지 못했습니다.") from None
+    except Exception:
+        raise HTTPException(503, "제안 접수를 확인하지 못했습니다.") from None
+    return CheckAccepted(run_id=run_id)
 
 
 class StartRun(BaseModel):
@@ -124,15 +207,46 @@ def check_capacity() -> None:
         )
 
 
-async def owned_run(request: Request, run_id: UUID) -> Run:
+def require_room(runs: dict[UUID, Run], pending: int) -> None:
+    check_capacity()
+    while len(runs) + pending >= MAX_RUNS:
+        oldest = next(
+            (key for key, run in runs.items() if run.result is not None or run.expired), None
+        )
+        if oldest is None:
+            raise HTTPException(429, "응답을 기다리는 요청이 많습니다. 먼저 처리해 주세요.")
+        del runs[oldest]
+
+
+async def _read_run(
+    request: Request, run_id: UUID, *, cancelling: bool, deciding: bool = False
+) -> Run:
     run = request.state.runs.get(run_id)
-    if run is None or run.task.scope != request.state.scope or run.expired:
+    checks = getattr(request.state, "checks", None)
+    scope = request.state.scope
+    if run is not None and (run.task.scope != scope or (run.expired and not run.checks)):
+        raise HTTPException(404, "실행 기록이 없거나 만료되었습니다.")
+    # 종료 후에는 저장된 최소 기록을 사용한다. 진행 중이면 조회 장애 중에도 먼저 중단한다.
+    if checks and (run is None or run.checks is not None):
+        if cancelling and run is not None and not run.expired and run.result is None:
+            return run
+        try:
+            run = await checks.read_run(scope, run_id, deciding=deciding)
+        except Exception:
+            raise HTTPException(503, RETENTION_UNCONFIRMED) from None
+    if run is None:
         raise HTTPException(404, "실행 기록이 없거나 만료되었습니다.")
     return run
 
 
+async def owned_run(request: Request, run_id: UUID) -> Run:
+    return await _read_run(request, run_id, cancelling=True)
+
+
 async def get_run(request: Request, run_id: UUID) -> Run:
-    run = await owned_run(request, run_id)
+    run = await _read_run(request, run_id, cancelling=False)
+    if run.checks is not None:
+        return run
     if run.waiting or not run.active:
         valid = await run.retained()
         if valid is False:
@@ -140,6 +254,13 @@ async def get_run(request: Request, run_id: UUID) -> Run:
         if valid is None:
             raise HTTPException(503, RETENTION_UNCONFIRMED)
     return run
+
+
+async def decision_run(request: Request, run_id: UUID) -> Run:
+    run = request.state.runs.get(run_id)
+    if run is not None and run.checks is None:
+        return await get_run(request, run_id)
+    return await _read_run(request, run_id, cancelling=False, deciding=True)
 
 
 CurrentRun = Annotated[Run, Depends(get_run)]
@@ -167,10 +288,17 @@ CurrentRun = Annotated[Run, Depends(get_run)]
 )
 async def start_run(body: StartRun, request: Request) -> RunView:
     runs: dict[UUID, Run] = request.state.runs
+    checks = getattr(request.state, "checks", None)
+    if checks and len(runs) + checks.pending_count >= MAX_RUNS:
+        await checks.expire_decisions()
     # 조회부터 등록까지 양보하지 않는다. 재전송은 실행 자리를 추가로 쓰지 않는다.
     if body.request_id is not None:
         for run in runs.values():
-            if run.request_id != body.request_id or run.task.scope != request.state.scope:
+            if (
+                run.checks is not None
+                or run.request_id != body.request_id
+                or run.task.scope != request.state.scope
+            ):
                 continue
             if (
                 run.task.goal != body.message
@@ -180,14 +308,7 @@ async def start_run(body: StartRun, request: Request) -> RunView:
                 raise HTTPException(409, "다른 요청에 사용한 request_id입니다.")
             return await accepted_view(await get_run(request, run.id))
 
-    check_capacity()
-    if len(runs) >= MAX_RUNS:
-        oldest = next(
-            (key for key, run in runs.items() if run.result is not None or run.expired), None
-        )
-        if oldest is None:
-            raise HTTPException(429, "응답을 기다리는 요청이 많습니다. 먼저 처리해 주세요.")
-        del runs[oldest]
+    require_room(runs, checks.pending_count if checks else 0)
     run = Run(
         body.message,
         body.mode,
@@ -256,10 +377,10 @@ async def delete_activity(request: Request, activity_id: UUID) -> Response:
     summary="실행 결과 조회",
     responses={**NOT_FOUND, 503: {"description": "답변 저장 또는 실행 보관 기한 미확인"}},
 )
-async def get_status(run: CurrentRun, after: int | None = None) -> RunView:
+async def get_status(run: CurrentRun, v2: BookingV2, after: int | None = None) -> RunView:
     if run.submitting_answer:
         raise HTTPException(503, ANSWER_UNCONFIRMED)
-    return run.view(after)
+    return run.view(after, booking_v2=v2)
 
 
 @router.get(
@@ -280,14 +401,20 @@ async def get_status(run: CurrentRun, after: int | None = None) -> RunView:
         },
     },
 )
-async def events(run: CurrentRun, last_event_id: Annotated[int, Header(ge=0)] = 0):
-    if last_event_id > len(run.events) and not run.restored:
+async def events(
+    run: CurrentRun, last_event_id: Annotated[int, Header(ge=0)] = 0, v2: BookingV2 = False
+):
+    if not run.closed_check and last_event_id > len(run.events) and not run.restored:
         raise HTTPException(400, "실행 이벤트 범위를 벗어났습니다.")
     # 갑자기 재시작되면 마지막 저장 이후의 이벤트가 없을 수 있다. 남은 지점부터 이어 보낸다.
     return StreamingResponse(
-        run.stream(min(last_event_id, len(run.events))),
+        run.stream(min(last_event_id, len(run.events)), booking_v2=v2),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        headers={
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+            **({BOOKING_HEADER: "2"} if v2 else {}),
+        },
     )
 
 
@@ -302,7 +429,38 @@ async def events(run: CurrentRun, last_event_id: Annotated[int, Header(ge=0)] = 
         503: {"description": "결정 저장 또는 실행 보관 기한 미확인"},
     },
 )
-async def decide_run(body: DecideRun, run: CurrentRun) -> RunView:
+async def decide_run(
+    body: DecideRun | BookingDecision,
+    run: Annotated[Run, Depends(decision_run)],
+    v2: BookingV2 = False,
+) -> RunView:
+    # 명시적인 edits: null도 보존한다. 요청 형식으로 실행의 종류를 바꿀 수 없다.
+    raw = body.model_dump(exclude_unset=True)
+    if run.checks is not None:
+        try:
+            decision = BookingDecision.model_validate(raw)
+        except ValidationError:
+            raise HTTPException(422, "예약 승인에는 표시된 선택 하나만 제출하세요.") from None
+        try:
+            return await run.checks.decide_view(run, decision, booking_v2=v2)
+        except InvalidChoice:
+            raise HTTPException(422, "현재 승인안에 없는 선택입니다.") from None
+        except CheckConflict:
+            raise HTTPException(409, "이미 처리했거나 유효하지 않은 승인안입니다.") from None
+        except DecisionBusy:
+            raise HTTPException(
+                429,
+                "실행 중인 요청이 많습니다. 잠시 후 다시 시도하세요.",
+                headers={"X-Error-Code": "AGENT_BUSY"},
+            ) from None
+        except Exception:
+            raise HTTPException(
+                503, "결정을 확인하지 못했습니다. 같은 실행을 다시 조회하세요."
+            ) from None
+    try:
+        body = DecideRun.model_validate(raw)
+    except ValidationError:
+        raise HTTPException(422, "일반 도구 승인 형식을 확인하세요.") from None
     approval = run.approval
     if (
         not run.waiting
@@ -339,6 +497,7 @@ async def decide_run(body: DecideRun, run: CurrentRun) -> RunView:
 async def answer_run(
     body: Annotated[ClarificationAnswer, Body(openapi_examples=ANSWER_EXAMPLES)],
     run: CurrentRun,
+    v2: BookingV2,
 ) -> RunView:
     if run.answer_unconfirmed:
         raise HTTPException(503, ANSWER_UNCONFIRMED)
@@ -347,7 +506,7 @@ async def answer_run(
         not question
         or run.submitting_answer
         or question.question_id != body.question_id
-        or datetime.now(UTC) >= question.expires_at
+        or run.now() >= question.expires_at
     ):
         raise HTTPException(409, "현재 답변할 수 있는 질문이 아닙니다.")
     check_capacity()
@@ -358,7 +517,7 @@ async def answer_run(
         raise HTTPException(422, "추가 질문의 선택지와 입력 내용을 확인하세요.") from None
     except AnswerSaveError:
         raise HTTPException(503, ANSWER_UNCONFIRMED) from None
-    return run.view()
+    return run.view(booking_v2=v2)
 
 
 @router.post(
@@ -366,9 +525,18 @@ async def answer_run(
     summary="실행 취소",
     responses={**NOT_FOUND, 503: {"description": "실행 종료 저장 미확정"}},
 )
-async def cancel_run(run: Annotated[Run, Depends(owned_run)]) -> RunView:
+async def cancel_run(run: Annotated[Run, Depends(owned_run)], v2: BookingV2) -> RunView:
     # DB 조회 장애 중에도 모델과 도구를 먼저 중단한다.
+    active_check = run.checks is not None and run.result is None
     await run.cancel()
+    if active_check:
+        # 중단 신호와 종료 저장이 경합했으면 메모리의 이전 판정 대신 저장된 결과를 사용한다.
+        try:
+            run = await run.checks.read_run(run.task.scope, run.id, closed_only=True)
+        except Exception:
+            raise HTTPException(503, RETENTION_UNCONFIRMED) from None
+        if run is None:
+            raise HTTPException(404, "실행 기록이 없거나 만료되었습니다.")
     if run.result is None:
         raise HTTPException(503, "취소가 확인되지 않았습니다. 같은 실행에서 다시 시도하세요.")
-    return run.view()
+    return run.view(booking_v2=v2)

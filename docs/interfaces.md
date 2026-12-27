@@ -3,7 +3,7 @@
 Python 모듈에서 `from app.contracts import Task, Scope` 형태로 가져옵니다.
 Pydantic 모델로 데이터 형식을 검증합니다.
 
-치과 예약 변경과 건강검진 신규 예약의 [공통 규격 초안](notification-contracts.md)과 [예약 인터페이스와 가상 대역](notification-contracts.md#예약-인터페이스와-가상-대역)은 팀 검토용입니다. 현재 실행 API와 구분합니다.
+치과 예약 변경과 건강검진 신규 예약의 [공통 규격 초안](notification-contracts.md)과 [예약 인터페이스와 가상 대역](notification-contracts.md#예약-인터페이스와-가상-대역)은 팀 검토용입니다. 가상 제공자를 주입한 테스트에서 [제안 접수와 복원](reusable-actions.md#제안-접수와-복원)부터 [종료 판정과 결과 갱신](reusable-actions.md#종료-판정과-결과-갱신)까지 연결합니다. [승인 후 실행](reusable-actions.md#승인-후-전화와-일정-변경)과 [알림 인계](reusable-actions.md#알림-인계와-제안-해결)는 제공자를 각각 지정합니다. 기본 공용 API에는 제안 확인과 예약 승인 목록을 등록하지 않습니다.
 
 다른 업무를 추가할 때는 [어디까지 재사용할지](reusable-actions.md) 먼저 확인합니다. 모델이 선택한 도구를 기존 승인 그래프에서 실행하고, 원본 대조가 필요한 경우 `ResourceActions`로 한 번만 전송합니다.
 
@@ -17,6 +17,7 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | [context.py](../app/contracts/context.py) | Context, Memory | scope, memories, preferences, recent_messages | memory → interaction, proactivity, runtime |
 | [approval.py](../app/contracts/approval.py) | Approval | approval_id, action, status, expires_at, preview(선택) | interaction ↔ runtime |
 | [booking.py](../app/contracts/booking.py) | BookingApprovalView, BookingViewState | allowed_options, reason, view_version, current, latest_decision | runtime ↔ interaction |
+| [예약 결과](notification-contracts.md#앱에서-결과를-표시할-때) | BookingResult | outcome, confirmed_start, confirmed_end, alternatives, calendar, summary | runtime → interaction |
 | [예약 전화](notification-contracts.md#선택한-범위를-실행할-때) | ApprovedCall, DisclosurePermission, CallEvidence | requirements, disclosures, operation_id, report_version, proof | 서버 내부에서만 사용 |
 | [일정 원본](notification-contracts.md#선택한-범위를-실행할-때) | TargetCandidate, CalendarDispatch | refs, duration, calendar_support, dispatch, result | runtime ↔ integration |
 | [proactivity.py](../app/contracts/proactivity.py) | ProposalEvidence, ResourceChangeProposal, HandoffReceipt | problem_ref, problem_started_at, hold_state, key, status, lookup_until | runtime ↔ proactivity |
@@ -166,7 +167,7 @@ reason → propose(승인안 저장) → approve(interrupt로 중단) ··· 사
 
 ### 외부 작업 재확인
 
-대화와 조회는 저장된 지점에서 이어 갑니다. 승인과 재확인은 각각 발급 후 30분 동안 유효합니다. 재시작해도 승인 ID와 만료 시각을 유지합니다. 구버전에서 더 길게 설정한 승인 대기는 마지막 저장 후 30분까지만 허용합니다. 승인된 외부 작업은 다음 기준으로 처리합니다.
+대화와 조회는 저장된 지점에서 이어 갑니다. 일반 도구의 승인과 재확인은 각각 발급 후 30분 동안 유효합니다. 재시작해도 승인 ID와 만료 시각을 유지합니다. 구버전에서 더 길게 설정한 승인 대기는 마지막 저장 후 30분까지만 허용합니다. 승인된 외부 작업은 다음 기준으로 처리합니다.
 
 | 확인한 상태 | Runtime 동작 |
 | --- | --- |
@@ -303,10 +304,10 @@ result = await runtime.run(task, on_event=events.append)
 | 요청 | 동작 |
 | --- | --- |
 | `POST /runs` | `{"message":"화요일 일정 알려 줘","mode":"mock"}`를 보내면 최초 저장을 확인한 뒤 202와 서버가 발급한 run_id, task_id를 반환합니다. 저장 여부를 확인할 수 없으면 503을 반환합니다. |
-| `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. 추가 질문은 `waiting_clarification`과 `clarification`에서 확인합니다. 답변 저장 중에는 503을 반환하므로 조회만 재시도합니다. 승인 대기 중에는 `status`가 `waiting_approval`이고 `approval`에 승인안이 있습니다. |
+| `GET /runs/{run_id}` | status, 최종 message, 요약 summary, 가상 일정 입출력 lookups를 반환합니다. 추가 질문은 `waiting_clarification`과 `clarification`에서 확인합니다. 답변 저장 중에는 503을 반환하므로 조회만 재시도합니다. 일반 도구의 승인 대기 중에는 `status`가 `waiting_approval`이고 `approval`에 승인안이 있습니다. [테스트용 예약 승인 표시](notification-contracts.md#앱에-선택지를-표시할-때)는 별도 필드를 사용합니다. |
 | `GET /runs/{run_id}/events` | SSE로 AgentEvent, 공개 검색 진행 상황, 추가 질문 알림, 승인 요청, 요청한 음성 출력을 보내고 마지막에 `result`로 조회 응답을 보냅니다. |
 | `POST /runs/{run_id}/answer` | [추가 질문](#추가-질문)에 답합니다. 실행 소유자가 현재 질문 ID와 답변을 하나만 보냅니다. 답변과 재개 상태의 저장을 확인하면 200, 확인하지 못하면 503을 반환합니다. |
-| `POST /runs/{run_id}/decision` | `{"approval_id":"…","approve":true}`로 승인하거나 `false`로 거절합니다. 승인 시 도구가 허용한 변경만 `edits`에 담을 수 있습니다. 결정과 수정값을 [실행 저장소](development.md#실행-상태-저장)에 저장하면 200을 반환합니다. 도구 실행 결과는 별도로 확인합니다. 유효하지 않은 수정은 422, 이미 처리했거나 만료된 승인안은 409, 저장을 확인할 수 없으면 503을 반환합니다. 응답이 끊기거나 503을 받으면 실행 상태를 먼저 조회하세요. |
+| `POST /runs/{run_id}/decision` | 일반 도구는 `{"approval_id":"…","approve":true}`로 승인하거나 `false`로 거절합니다. 승인 시 도구가 허용한 변경만 `edits`에 담을 수 있습니다. [테스트용 예약 결정](notification-contracts.md#앱에-선택지를-표시할-때)은 승인 시 `option_id`가 필요하며 `edits`를 받지 않습니다. 결정을 [실행 저장소](development.md#실행-상태-저장)에 저장하면 200을 반환합니다. 도구 실행 결과는 별도로 확인합니다. 유효하지 않은 수정이나 선택은 422, 이미 처리했거나 만료된 승인안은 409, 저장을 확인할 수 없으면 503을 반환합니다. 응답이 끊기거나 503을 받으면 실행 상태를 먼저 조회하세요. |
 | `POST /runs/{run_id}/cancel` | 종료 저장을 확인한 뒤 200과 확정된 결과를 반환합니다. 정상 완료가 앞섰다면 기존 결과를 반환합니다. 저장 여부가 불명확하면 503입니다. 같은 실행을 조회하고 필요하면 취소를 다시 요청하세요. 재시작 후 404만으로 취소 성공을 판단할 수 없습니다. |
 | `GET /config` | 모델 ID, 시스템 프롬프트, 등록된 도구, 호출 한도를 확인합니다. |
 
@@ -327,7 +328,8 @@ result = await runtime.run(task, on_event=events.append)
 - 8건이 실행 중이면 신규 요청과 유효한 답변·승인·거절 요청에 HTTP 429와 `X-Error-Code: AGENT_BUSY` 헤더를 반환합니다. 이때 승인안과 만료 시각은 그대로 유지되므로 기한 안에 같은 승인 ID로 다시 요청할 수 있습니다. 이미 처리했거나 기한이 지난 승인안에는 409를 반환합니다.
 - 승인 만료 후 후속 처리와 서버 재시작으로 복원한 실행도 같은 8자리를 사용합니다. 자리가 없으면 서버가 내부에서 순서대로 기다렸다가 재개합니다. 이때 조회 상태는 `running`이며, 대기 중 취소하면 재개하지 않습니다. 만료된 승인안의 도구는 실행하지 않습니다.
 - 실행 기록이 50개에 도달하면 새 요청을 받을 때 끝난 요청 중 가장 오래된 기록부터 제거합니다. 제거할 기록이 없으면 429를 반환합니다.
-- `RUNTIME_DATABASE_URL`을 설정하면 끝나지 않은 실행을 DB에 저장하고 서버 재시작 후 이어 갑니다. 설정하지 않으면 재시작 시 사라집니다. 끝난 실행의 결과는 저장하지 않으므로 재시작 후 조회하면 404입니다. [설정 방법](development.md#실행-상태-저장)
+- `RUNTIME_DATABASE_URL`을 설정하면 끝나지 않은 실행을 DB에 저장하고 서버 재시작 후 이어 갑니다. 설정하지 않으면 재시작 시 사라집니다. 끝난 일반 실행의 결과는 저장하지 않으므로 재시작 후 조회하면 404입니다. [설정 방법](development.md#실행-상태-저장)
+- [테스트용 제안 확인](notification-contracts.md#앱에서-결과를-표시할-때)은 기존 보관 기한까지 종료 결과를 저장합니다. 본인은 GET과 SSE의 최종 `result`에서 `result_version`과 예약 결과가 있을 때 `booking_result`를 받습니다. `X-Hearts-Booking-View: 2`를 보내면 `booking_state`에서 최근 결정과 화면 버전도 확인할 수 있습니다. 종료 후 재구독하면 이전 이벤트를 재생하지 않고 최신 결과만 보냅니다. 이미 열린 구독에서도 마지막 결과를 보내기 직전에 소유 범위와 보관 기한을 확인하고 저장된 최신 버전을 읽습니다. 만료됐거나 조회가 실패하면 결과 본문 없이 연결을 닫습니다.
 - 도구 결과를 저장할 때 실제 호출 횟수와 모델 사용량, 조회 목록, 검색 출처, 결과 카드도 같은 시점에 기록합니다. 재시작하면 실행 기록에서 빠진 부분만 복원하고 키별 원장에 사용량을 중복 기록하지 않습니다. [자동 선택](development.md#자동-선택)은 실제로 실행한 도구 수를 사용하므로 인자 오류로 건너뛴 요청은 세지 않습니다. 이전 버전의 기록에 없는 집계는 추정하지 않습니다.
 - 재시작된 서버에 `Last-Event-ID`로 재접속하면 남아 있는 이벤트부터 이어 보냅니다. 갑자기 종료된 경우 마지막 저장 이후의 이벤트는 다시 만들어질 수 있습니다.
 - 실행 접수 후 OpenAI 또는 Bedrock에서 요청 제한이나 일시 장애가 발생하면 서버가 같은 모델 단계만 재시도합니다. [공용 대기열](development.md#모델-호출-제한)에서 단계별로 첫 전송과 재시도를 합해 최대 30초, 상위 Agent의 여러 단계를 합해 최대 90초까지 전송을 기다립니다. SDK 응답 시간은 별도입니다. 클라이언트는 기존 SSE를 계속 구독합니다.

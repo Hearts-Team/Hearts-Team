@@ -1,0 +1,403 @@
+"""HTTP 접수부터 복원까지. 인증 범위와 대역만 테스트에서 주입한다."""
+
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import httpx
+from fastapi import FastAPI
+
+from app.contracts import ApprovalStatus
+from app.runtime import check_requests, checkpoint, router, runs
+from app.runtime.check_requests import CheckInputs, CheckProviders
+from app.runtime.check_state import identify_target
+
+from .check_fakes import CheckExample, Pause
+from .test_approval import call, script, until
+from .test_check_questions import add_alternative
+from .test_proposal_checks import limits_for, proposal
+from .test_proposal_source import engine as engine
+from .test_proposal_source import stored
+
+
+def body():
+    return {"request_id": str(uuid4())}
+
+
+def path(scene):
+    return f"/api/proposals/{scene.basis.proposal.proposal_id}/check"
+
+
+@asynccontextmanager
+async def serve(
+    monkeypatch,
+    scene,
+    model,
+    storage,
+    *,
+    source=None,
+    limits=None,
+    execution=None,
+    delivery=None,
+    other_scope=None,
+):
+    @asynccontextmanager
+    async def open_storage():
+        yield storage
+
+    monkeypatch.setattr(router, "open_storage", open_storage)
+    inputs = CheckInputs(
+        proposals=source or scene.proposals,
+        resources=scene.resources,
+        calendar=scene.resources,
+        phone=scene.phone,
+        permissions=lambda: scene.permissions,
+        limits=limits or limits_for(scene),
+    )
+    app = FastAPI()
+    app.state.check_providers = CheckProviders(
+        inputs=lambda owner, pid: inputs,
+        now=scene.now,
+        mock_model=lambda: model,
+        execution=execution,
+        delivery=delivery,
+    )
+    app.include_router(router.router, prefix="/api")
+    app.include_router(router.check_router, prefix="/api")
+    async with router.lifespan(app) as state:
+
+        @app.middleware("http")
+        async def authenticated(request, call_next):
+            request.scope["state"] = dict(state)
+            request.state.scope = scene.scope
+            if "other" in request.headers:
+                request.state.scope = other_scope or scene.scope.model_copy(
+                    update={"user_id": uuid4()}
+                )
+            return await call_next(request)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://localhost",
+            headers={"X-Hearts-Booking-View": "2"},
+        ) as client:
+            yield client, state["checks"]
+
+
+def test_two_devices_one_commit_and_result_after_restart(monkeypatch, engine):
+    scene = CheckExample()
+    source = stored(engine, scene)
+    storage, model = (
+        checkpoint.memory_storage(),
+        script([call("inspect_booking", "read"), call("check_availability", "free")], [proposal()]),
+    )
+    first, other = body(), body()
+    url = path(scene)
+
+    async def scenario():
+        async with serve(monkeypatch, scene, model, storage, source=source) as (client, checks):
+            writing, release, reply = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            reserve = checks.ledger.reserve
+            invoke = model.ainvoke
+
+            async def slow_write(*args):
+                writing.set()
+                await release.wait()
+                return await reserve(*args)
+
+            async def slow_model(*args, **kwargs):
+                await reply.wait()
+                return await invoke(*args, **kwargs)
+
+            monkeypatch.setattr(checks.ledger, "reserve", slow_write)
+            monkeypatch.setattr(model, "ainvoke", slow_model)
+            assert (await client.post(url, json=first, headers={"other": "1"})).status_code == 404
+            assert (await client.post(url, json=first | {"scope": {}})).status_code == 422
+            # 나머지 일곱 자리를 사용 중일 때 최초 저장과 일반 실행이 마지막 자리를 놓고 경합한다.
+            occupied = [runs.run_capacity().reserve() for _ in range(runs.MAX_ACTIVE - 1)]
+            attempt = asyncio.create_task(client.post(url, json=first))
+            await asyncio.wait_for(writing.wait(), 3)
+            retry = asyncio.create_task(client.post(url, json=other))
+            regular = {"message": "일정 확인", "mode": "mock", **first}
+            busy = await client.post("/api/runs", json=regular, headers={"other": "1"})
+            assert busy.status_code == 429 and busy.headers["X-Error-Code"] == "AGENT_BUSY"
+            assert not checks.runs and checks.pending_count == 1
+            assert not attempt.done() and not retry.done() and not invoke.await_count
+            release.set()
+            accepted, duplicate = await asyncio.gather(attempt, retry)
+            assert accepted.status_code == duplicate.status_code == 202
+            (run,) = checks.runs.values()
+            assert accepted.json() == duplicate.json() == {"run_id": str(run.id)}
+            assert run.task.source == "proactive" and await run.wait_saved()
+            assert (
+                await client.post(f"/api/proposals/{uuid4()}/check", json=other)
+            ).status_code == 409
+            for slot in occupied:
+                runs.run_capacity().release(slot)
+            reply.set()
+            await run.worker
+            assert run.waiting and run.approval and invoke.await_count == 2
+            key = identify_target(scene.scope, scene.target.refs)
+            assert run.check.selection.target_key == key and run.check.version == 3
+            assert key == identify_target(
+                scene.scope, scene.target.refs.model_copy(update={"booking_ref": None})
+            )
+            assert key != identify_target(
+                scene.scope, scene.target.refs.model_copy(update={"target_ref": "other"})
+            )
+            address = f"/api/runs/{run.id}"
+            assert (await client.get(address, headers={"other": "1"})).status_code == 404
+            view = (await client.get(address)).json()
+            assert view["status"] == "waiting_approval" and view["approval"] is None
+            assert not run.decide(ApprovalStatus.APPROVED)
+            decision = {"approval_id": str(run.approval.approval_id), "approve": True}
+            assert (await client.post(address + "/decision", json=decision)).status_code == 422
+            saved = str(await checks.ledger.body(run.id))
+            for hidden in (
+                scene.target.destination,
+                scene.basis.proposal.message,
+                scene.basis.problem_ref,
+            ):
+                assert hidden not in saved
+            assert not await runs.restore_runs(
+                storage, None
+            )  # 제공자가 없으면 일반 도구로 재개 금지
+            ordinary = await client.post("/api/runs", json=regular)
+            assert ordinary.status_code == 202 and ordinary.json()["run_id"] != str(run.id)
+            await (next(r for r in checks.runs.values() if r.id != run.id)).cancel()
+
+        async with serve(monkeypatch, scene, model, storage, source=source) as (client, checks):
+            assert checks.runs[run.id].approval == run.approval
+            assert (await client.post(url, json=first)).json() == accepted.json()
+            cancelled = await client.post(address + "/cancel")
+            assert cancelled.json()["status"] == "cancelled"
+            assert set(await checks.ledger.body(run.id)) == {"closed_check"}
+
+        async with serve(monkeypatch, scene, model, storage, source=source) as (client, checks):
+            assert not checks.runs
+            assert (await client.get(address)).json() == cancelled.json()
+            events = await client.get(address + "/events", headers={"Last-Event-ID": "9999"})
+            assert events.text.count("event: result") == 1 and "event: approval" not in events.text
+            scene.clock += timedelta(hours=2)
+            assert (await client.get(address)).status_code == 404
+            assert (await client.post(url, json=other)).json() == accepted.json()
+            assert (await client.post(url, json=body())).status_code == 409
+            assert not checks.runs and invoke.await_count == 2
+            scene.assert_read_only()
+
+    asyncio.run(asyncio.wait_for(scenario(), 12))
+
+
+def test_question_and_answer_survive_restart_without_grant(monkeypatch, engine):
+    scene = CheckExample("checkup")
+    add_alternative(scene)
+    source = stored(engine, scene)
+    storage = checkpoint.memory_storage()
+    model = script(
+        [call("ask_user", "ask", question="계정 선택", candidate_refs=["choice_1", "choice_2"])],
+        [call("inspect_booking", "read"), call("check_availability", "free")],
+        [proposal()],
+    )
+
+    async def scenario():
+        async with serve(monkeypatch, scene, model, storage, source=source) as (client, checks):
+            saving = asyncio.Event()
+            release = asyncio.Event()
+            save = checks.ledger.save
+
+            async def delayed(*args):
+                saving.set()
+                await release.wait()
+                await save(*args)
+
+            monkeypatch.setattr(checks.ledger, "save", delayed)
+            assert (await client.post(path(scene), json=body())).status_code == 202
+            (run,) = checks.runs.values()
+            address = f"/api/runs/{run.id}"
+            await saving.wait()
+            assert not run.waiting and not run.pending_question
+            assert not any("event: clarification" in event for event in run.events)
+            assert (await client.get(address)).json()["clarification"] is None
+            release.set()
+            await run.worker
+            question = run.pending_question
+            assert question and run.check.version == 3
+            assert (await client.get("/api/pending")).json() == []
+            assert (await checks.ledger.body(run.id))["check"]["approval_notice"] is None
+
+        async with serve(monkeypatch, scene, model, storage, source=source) as (client, checks):
+            current = checks.runs[run.id]
+            assert current.pending_question == question
+            response = {
+                "question_id": str(question.question_id),
+                "option_id": question.preview.options[1].id,
+            }
+            assert (
+                await client.post(address + "/answer", json=response | {"option_id": "bad"})
+            ).status_code == 422
+            # 답변은 저장됐지만 다음 모델 호출 전에 프로세스가 중단된다.
+            blocked = asyncio.Event()
+
+            async def pause(*_):
+                blocked.set()
+                await asyncio.Event().wait()
+
+            monkeypatch.setattr(checks, "tools_for", pause)
+            assert (await client.post(address + "/answer", json=response)).status_code == 200
+            await blocked.wait()
+            assert current.check.version == 4 and current.check.selection.account == scene.account
+            assert model.ainvoke.await_count == 1
+
+        async with serve(monkeypatch, scene, model, storage, source=source) as (client, checks):
+            # 그래프는 승인 대기를 저장했지만 실행 행의 전이 직전에 다시 중단한다.
+            proposed = asyncio.Event()
+
+            async def pause_wait(self, *, approval, **_):
+                nonlocal approval_id
+                approval_id = approval.approval_id
+                proposed.set()
+                await asyncio.Event().wait()
+
+            approval_id = None
+            with monkeypatch.context() as patch:
+                patch.setattr(runs.Run, "_save_wait", pause_wait)
+                await proposed.wait()
+            assert model.ainvoke.await_count == 3
+
+        async with serve(monkeypatch, scene, model, storage, source=source) as (client, checks):
+            restored = checks.runs[run.id]
+            await restored.worker
+            assert restored.approval and restored.approval.approval_id == approval_id
+            assert restored.waiting and restored.approval and restored.check.version == 5
+            state = (await client.get(address)).json()["booking_state"]
+            assert state["view_version"] == 4
+            assert (await client.get("/api/pending")).json() == [state["current"]]
+            assert state["current"]["approval"]["approval_id"] == str(approval_id)
+            assert (await client.post(address + "/answer", json=response)).status_code == 409
+            assert model.ainvoke.await_count == 3
+            assert scene.account.label not in str(model.ainvoke.await_args_list)
+            await restored.cancel()
+            scene.assert_read_only()
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_unknown_receipt_and_wait_recover_without_resubmission(monkeypatch):
+    scene = CheckExample()
+    storage = checkpoint.memory_storage()
+    model = script([call("ask_user", "ask", question="더 필요한 조건이 있나요?")])
+    monkeypatch.setattr(check_requests, "RECHECK_SECONDS", 0.01)
+    monkeypatch.setattr(runs, "ANSWER_RECHECK_SECONDS", 0.01)
+    other = scene.scope.model_copy(update={"user_id": uuid4()})
+    proposal = scene.basis.proposal.model_copy(update={"proposal_id": uuid4()})
+    scene.proposals.add(other, scene.basis.model_copy(update={"proposal": proposal}))
+
+    async def scenario():
+        async with serve(monkeypatch, scene, model, storage, other_scope=other) as (client, checks):
+            request, url = body(), path(scene)
+            scene.proposals.unavailable = True
+            assert (await client.post(url, json=request)).status_code == 503
+            assert not checks.runs and checks.pending_count == 0
+            scene.proposals.unavailable = False
+            ledger = checks.ledger
+            reserve, save, confirm, read = ledger.reserve, ledger.save, ledger.confirm, ledger.body
+            writing, online, readable = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            before_save = Pause()
+
+            async def competing_starts(*, active_full):
+                responses = await asyncio.gather(
+                    client.post(
+                        f"/api/proposals/{proposal.proposal_id}/check",
+                        json=body(),
+                        headers={"other": "1"},
+                    ),
+                    client.post("/api/runs", json={"mode": "mock", "message": "질문"}),
+                )
+                for response in responses:
+                    assert response.status_code == 429
+                    assert response.headers.get("X-Error-Code") == (
+                        "AGENT_BUSY" if active_full else None
+                    )
+
+            async def lost(*args):
+                await before_save()
+                await reserve(*args)
+                raise TimeoutError
+
+            async def unavailable(*args):
+                if not online.is_set():
+                    raise TimeoutError
+                return await confirm(*args)
+
+            async def lost_wait(*args):
+                await save(*args)
+                if args[1]["check"]["version"] == 2:
+                    return  # 최초 조회 범위 저장은 정상 응답한다.
+                writing.set()
+                raise TimeoutError
+
+            async def unavailable_wait(*args):
+                if writing.is_set() and not readable.is_set():
+                    raise TimeoutError
+                return await read(*args)
+
+            monkeypatch.setattr(ledger, "reserve", AsyncMock(side_effect=lost))
+            monkeypatch.setattr(ledger, "confirm", unavailable)
+            monkeypatch.setattr(ledger, "save", AsyncMock(side_effect=lost_wait))
+            monkeypatch.setattr(ledger, "body", unavailable_wait)
+            # 첫 저장을 기다리는 제안이 마지막 실행 자리를 이미 확보했다.
+            capacity = runs.run_capacity()
+            occupied = [capacity.reserve() for _ in range(runs.MAX_ACTIVE - 1)]
+            attempt = asyncio.create_task(client.post(url, json=request))
+            async with before_save:
+                assert capacity.full and checks.pending_count == 1
+                await competing_starts(active_full=True)
+            assert (await attempt).status_code == 503
+            assert not checks.runs and checks.pending_count == 1
+            assert not capacity.full and not model.ainvoke.await_count
+            # 응답 유실 후에는 실행 자리가 비어도 미확정 접수 한 건이 목록을 채운다.
+            monkeypatch.setattr(router, "MAX_RUNS", 1)
+            await competing_starts(active_full=False)
+            assert (await client.post(url, json=body())).status_code == 503
+            online.set()
+            await writing.wait()
+            await until(lambda: not runs.run_capacity().full)
+            (run,) = checks.runs.values()
+            assert not run.waiting and not checks.pending_count
+            readable.set()
+            await run.worker
+            assert run.pending_question and run.check.version == 3
+            assert ledger.reserve.await_count == model.ainvoke.await_count == 1
+            assert ledger.save.await_count == 2  # 조회 범위와 질문을 각각 한 번씩 저장
+            assert (await client.post(url, json=request)).json() == {"run_id": str(run.id)}
+            # 답변 저장은 커밋됐으나 전이 확인이 불가능한 동안 취소한다.
+            writing.clear()
+            readable.clear()
+            address = f"/api/runs/{run.id}"
+            answer = {"question_id": str(run.pending_question.question_id), "text": "조건 입력"}
+            assert (await client.post(address + "/answer", json=answer)).status_code == 503
+            assert writing.is_set() and run.answer_unconfirmed
+            assert "조건 입력" not in str(await read(run.id))
+            monkeypatch.setattr(ledger, "save", save)
+            monkeypatch.setattr(runs, "END_RETRY_SECONDS", 0.01)
+            assert (await client.post(address + "/cancel")).status_code == 503
+            readable.set()
+            await until(lambda: run.result is not None)
+            await run._commit
+            closed = (await read(run.id))["closed_check"]
+            # 답변 저장과 종료 뒤 그래프 정리로 내부 버전만 한 번 더 바뀐다.
+            assert run.closed_check.version == 5 and closed["version"] == 6
+            assert not closed["cleanup_pending"] and closed["result_version"] == 1
+            assert closed["view_version"] == run.view_version
+            assert not checks.runs and not checks.pending_count and not capacity.full
+            for slot in occupied:
+                capacity.release(slot)
+
+        async with serve(monkeypatch, scene, model, storage) as (client, checks):
+            assert not checks.runs and model.ainvoke.await_count == 1
+            assert (await client.get(address)).json()["status"] == "cancelled"
+            scene.assert_read_only()
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
