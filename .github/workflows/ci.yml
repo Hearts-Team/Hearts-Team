@@ -11,7 +11,39 @@ permissions:
   contents: read
 
 jobs:
+  plan:
+    name: CI plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      run_id: ${{ steps.reuse.outputs.run_id }}
+      attempt: ${{ steps.reuse.outputs.attempt }}
+      tested: ${{ steps.reuse.outputs.tested }}
+      same_range: ${{ steps.reuse.outputs.same_range }}
+      image_sha: ${{ steps.reuse.outputs.image_sha }}
+      openapi_sha: ${{ steps.reuse.outputs.openapi_sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # The runs API reports the PR head, not the merge commit checked out by CI.
+      - name: 'PR #${{ github.event.number }} into ${{ github.base_ref }} at ${{ github.sha }}'
+        if: github.event_name == 'pull_request'
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Find a successful PR run for this tree
+        id: reuse
+        if: github.event_name == 'push' && !github.event.forced && !github.event.created
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: python3 -I tools/ci_reuse.py
+
   check:
+    needs: plan
+    if: needs.plan.outputs.run_id == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -28,6 +60,8 @@ jobs:
 
   memory-db:
     name: Memory DB
+    needs: plan
+    if: needs.plan.outputs.run_id == ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -44,6 +78,8 @@ jobs:
 
   runtime-db:
     name: Runtime DB
+    needs: plan
+    if: needs.plan.outputs.run_id == ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -60,6 +96,8 @@ jobs:
 
   playground-ui:
     name: Playground UI
+    needs: plan
+    if: needs.plan.outputs.run_id == ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -90,6 +128,8 @@ jobs:
 
   gitleaks:
     name: Gitleaks
+    needs: plan
+    if: needs.plan.outputs.run_id == '' || needs.plan.outputs.same_range != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -110,8 +150,13 @@ jobs:
 
   docker:
     name: Docker
+    needs: plan
+    if: needs.plan.outputs.run_id == '' || (github.ref == 'refs/heads/dev' && vars.AWS_DEPLOY_ROLE_ARN != '')
+    permissions:
+      contents: read
+      actions: read
     outputs:
-      openapi_sha: ${{ steps.swagger.outputs.sha }}
+      openapi_sha: ${{ steps.swagger.outputs.sha || steps.restore.outputs.openapi_sha }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -120,8 +165,37 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: download
+        if: >-
+          needs.plan.outputs.run_id != '' && needs.plan.outputs.attempt != '' &&
+          needs.plan.outputs.image_sha != '' && needs.plan.outputs.openapi_sha != ''
+        continue-on-error: true
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.plan.outputs.run_id }}
+          name: pr-api-${{ needs.plan.outputs.attempt }}
+          path: ${{ runner.temp }}/pr-image
+          digest-mismatch: error
+      - name: Verify and retag the tested PR image
+        id: restore
+        if: steps.download.outcome == 'success'
+        continue-on-error: true
+        env:
+          EXPECTED: ${{ needs.plan.outputs.image_sha }}
+          TESTED: ${{ needs.plan.outputs.tested }}
+          OPENAPI_SHA: ${{ needs.plan.outputs.openapi_sha }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/pr-image"
+          echo "$EXPECTED  api.tar" | sha256sum --check -
+          docker load -i api.tar
+          docker tag "hearts-api:$TESTED" "$API_IMAGE"
+          echo "openapi_sha=$OPENAPI_SHA" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        if: steps.restore.outcome != 'success'
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        if: steps.restore.outcome != 'success'
         with:
           context: .
           load: true
@@ -129,6 +203,7 @@ jobs:
           cache-from: type=gha,scope=hearts-dev
           cache-to: type=gha,mode=max,scope=hearts-dev
       - name: Verify API, isolated browser and PostgreSQL
+        if: steps.restore.outcome != 'success'
         run: |
           export POSTGRES_PASSWORD="$(openssl rand -hex 32)"
           mkdir -p "$RUNNER_TEMP/hearts/stage"
@@ -174,12 +249,36 @@ jobs:
           grep -Fxq 'DEPLOY_CHECK_FAILED key_database' check.err
       - name: Verify developer OpenAPI from the tested image
         id: swagger
+        if: steps.restore.outcome != 'success'
         run: |
           bash deploy/check-openapi.sh "$API_IMAGE" > "$RUNNER_TEMP/openapi.json"
           echo "sha=$(sha256sum "$RUNNER_TEMP/openapi.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Save tested image for a possible dev merge
+        id: pr_image
+        if: >-
+          github.event_name == 'pull_request' && github.base_ref == 'dev' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          vars.AWS_DEPLOY_ROLE_ARN != ''
+        continue-on-error: true
+        run: |
+          docker save "$API_IMAGE" -o "$RUNNER_TEMP/api.tar"
+          echo "sha=$(sha256sum "$RUNNER_TEMP/api.tar" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      # Bind the archive and the expected schema to the successful Docker job.
+      - name: PR image ${{ steps.pr_image.outputs.sha }} OpenAPI ${{ steps.swagger.outputs.sha }}
+        if: steps.pr_image.outputs.sha != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr-api-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/api.tar
+          if-no-files-found: error
+          retention-days: 1
       - name: Save tested image and Compose source for dev
         if: github.ref == 'refs/heads/dev' && vars.AWS_DEPLOY_ROLE_ARN != ''
-        run: docker save "$API_IMAGE" -o "$RUNNER_TEMP/hearts/api.tar"
+        run: |
+          mkdir -p "$RUNNER_TEMP/hearts"
+          cp docker-compose.yml "$RUNNER_TEMP/hearts/docker-compose.yml"
+          docker save "$API_IMAGE" -o "$RUNNER_TEMP/hearts/api.tar"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.ref == 'refs/heads/dev' && vars.AWS_DEPLOY_ROLE_ARN != ''
         with:
@@ -193,8 +292,21 @@ jobs:
 
   deploy:
     name: Deploy dev
-    needs: [check, memory-db, runtime-db, playground-ui, gitleaks, docker]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/dev' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    needs: [plan, check, memory-db, runtime-db, playground-ui, gitleaks, docker]
+    # A skipped job counts only when the plan proved that the PR already passed it.
+    if: >-
+      !cancelled() && !failure() &&
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/dev' &&
+      vars.AWS_DEPLOY_ROLE_ARN != '' &&
+      needs.plan.result == 'success' && needs.docker.result == 'success' &&
+      (needs.gitleaks.result == 'success' ||
+       (needs.gitleaks.result == 'skipped' && needs.plan.outputs.run_id != '' &&
+        needs.plan.outputs.same_range == 'true')) &&
+      ((needs.check.result == 'success' && needs.memory-db.result == 'success' &&
+        needs.runtime-db.result == 'success' && needs.playground-ui.result == 'success') ||
+       (needs.plan.outputs.run_id != '' && needs.check.result == 'skipped' &&
+        needs.memory-db.result == 'skipped' && needs.runtime-db.result == 'skipped' &&
+        needs.playground-ui.result == 'skipped'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     concurrency: hearts-dev
