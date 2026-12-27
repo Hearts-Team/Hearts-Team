@@ -1,0 +1,49 @@
+{
+  "preference": {
+    "question_id": "00000000-0000-4000-8000-000000000010",
+    "option_id": "morning",
+    "answered_at": "2030-12-26T18:00:00+09:00"
+  },
+  "notification": {
+    "device_id": "00000000-0000-4000-8000-000000000011",
+    "request_id": "00000000-0000-4000-8000-000000000012",
+    "source": "messages",
+    "occurred_at": "2030-12-30T14:00:00+09:00",
+    "excerpt": "가상 인사팀입니다. 올해 건강검진 기한은 12월 31일까지입니다. 가상검진센터 02-000-0000"
+  },
+  "proposal": {
+    "proposal_id": "00000000-0000-4000-8000-000000000013",
+    "kind": "deadline_approaching",
+    "message": "건강검진이 내일까지예요. 내일 오전에 예약할 방법을 확인할까요?",
+    "expires_at": "2030-12-30T17:00:00+09:00"
+  },
+  "check": {"request_id": "00000000-0000-4000-8000-000000000014"},
+  "approval": {
+    "run_id": "00000000-0000-4000-8000-000000000015",
+    "approval_id": "00000000-0000-4000-8000-000000000016",
+    "expires_at": "2030-12-30T14:31:00+09:00",
+    "destination": "가상검진센터 02-000-0000",
+    "objective": "12월 31일 오전에 건강검진을 예약합니다.",
+    "allowed_windows": [
+      {"start": "2030-12-31T09:00:00+09:00", "end": "2030-12-31T12:00:00+09:00"}
+    ],
+    "disclosure_fields": ["name", "birth_date"],
+    "calendar_effect": "none"
+  },
+  "decision": {
+    "approval_id": "00000000-0000-4000-8000-000000000016",
+    "approve": true,
+    "option_id": "confirm_within_limits"
+  },
+  "result": {
+    "outcome": "CONFIRMED",
+    "confirmed_start": "2030-12-31T10:30:00+09:00",
+    "calendar": "not_requested",
+    "summary": "내일 오전 10시 30분으로 검진을 예약했어요."
+  },
+  "pushes": [
+    {"kind": "proposal", "reference_id": "00000000-0000-4000-8000-000000000013", "expires_at": "2030-12-30T17:00:00+09:00"},
+    {"kind": "approval", "reference_id": "00000000-0000-4000-8000-000000000016", "expires_at": "2030-12-30T14:31:00+09:00"},
+    {"kind": "result", "reference_id": "00000000-0000-4000-8000-000000000015", "expires_at": "2030-12-30T15:00:00+09:00"}
+  ]
+}
