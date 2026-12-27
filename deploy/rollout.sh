@@ -19,6 +19,8 @@ lock_holder() {
 }
 
 SECONDS=0
+mark() { echo "DEPLOY_AT $1 ${EPOCHREALTIME:-$SECONDS}"; }
+mark start
 rc=0
 flock -n -E 75 9 || rc=$?
 if (( rc == 75 )); then
@@ -36,6 +38,7 @@ case $rc in
 esac
 echo "DEPLOY_LOCK $state wait_s=$SECONDS rc=$rc" >&2
 (( rc == 0 )) || exit "$rc"
+mark locked
 
 stage=$(dirname "$incoming")
 backup="$stage/previous.yml"
@@ -52,13 +55,14 @@ if [[ -f docker-compose.yml ]]; then
   cp -p docker-compose.yml "$backup"
 fi
 
-# CI uses a locally built tag. Only the SSM document supplies the retention script.
+# Keep pull progress out of SSM's limited stdout.
 new_image=0
 if [[ $# == 3 ]]; then
   source "$3"
-  prepare_image
+  prepare_image >&2
 fi
 docker image inspect "$candidate" >/dev/null
+mark image
 if has_browser "$incoming"; then
   # Pin the browser sandbox before Compose reads it.
   profile="$stage/chromium-v1.json"
@@ -105,16 +109,20 @@ rollback() {
 started=0
 mv -f "$incoming" docker-compose.yml
 trap rollback EXIT
+mark compose
 docker compose --profile db up -d --no-recreate --wait --wait-timeout 90 db
-# Check before replacing live services.
+mark db
 API_IMAGE="$candidate" docker compose run --rm -T --no-deps --pull never \
   api /service/.venv/bin/python -m app.deploy_check
+mark stores
 started=1
 start_services "$candidate"
+mark services
 if [[ -f $backup ]] && has_browser "$backup" && ! has_browser docker-compose.yml; then
   docker compose --project-directory "$PWD" -f "$backup" --profile browser rm -sf browser
 fi
 trap - EXIT
 if [[ $# == 3 ]]; then
-  retain_releases || echo 'Warning: image retention incomplete, deployment remains healthy' >&2
+  retain_releases >&2 || echo 'Warning: image retention incomplete, deployment remains healthy' >&2
 fi
+mark done

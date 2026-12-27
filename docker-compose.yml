@@ -85,6 +85,8 @@ services:
       options: {max-size: "1m", max-file: "2"}
     healthcheck:
       test: ["CMD", "python", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('/run/hearts-browser/ipc/worker.sock')"]
+      start_period: 10s
+      start_interval: 1s
       interval: 10s
       timeout: 3s
       retries: 5
