@@ -18,6 +18,8 @@ from .test_approval import reopen as reopen
 from .test_check_acceptance import body, path, serve
 from .test_check_execution import approve, enable_execution, prepare
 
+pytestmark = pytest.mark.usefixtures("check_records")
+
 
 def test_single_check_per_proposal_across_stores(reopen, monkeypatch):
     async def scenario():

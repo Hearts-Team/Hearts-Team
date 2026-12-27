@@ -19,6 +19,7 @@ from .test_check_execution import enable_execution, prepare
 pytestmark = [
     pytest.mark.runtime_db,
     pytest.mark.skipif(not DATABASE, reason="격리된 PostgreSQL 필요"),
+    pytest.mark.usefixtures("check_records"),
 ]
 
 
