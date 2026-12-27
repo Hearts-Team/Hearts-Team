@@ -6,7 +6,17 @@ from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+)
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -79,6 +89,30 @@ class DecideRun(BaseModel):
     approval_id: UUID = Field(description="사용자가 확인한 승인안의 ID")
     approve: bool = Field(strict=True)
     edits: dict[str, str] | None = Field(default=None, description="승인할 때 수정할 도구 인자")
+
+
+class InputIssue(BaseModel):
+    loc: list[str | int]
+    msg: str
+    type: str
+
+
+class RunInputError(BaseModel):
+    detail: str | list[InputIssue] = Field(
+        description="요청 형식 오류는 오류 목록, 질문이나 승인안에 맞지 않는 값은 문자열입니다."
+    )
+
+
+ANSWER_EXAMPLES = {
+    "single_choice": {
+        "summary": "선택형 · 현재 질문의 선택지 ID 사용",
+        "value": {"question_id": "00000000-0000-4000-8000-000000000001", "option_id": "opt_1"},
+    },
+    "text": {
+        "summary": "직접 입력형",
+        "value": {"question_id": "00000000-0000-4000-8000-000000000002", "text": "화요일"},
+    },
+}
 
 
 def check_capacity() -> None:
@@ -263,6 +297,7 @@ async def events(run: CurrentRun, last_event_id: Annotated[int, Header(ge=0)] = 
     responses={
         **NOT_FOUND,
         409: {"description": "이미 처리했거나 만료된 승인안"},
+        422: {"model": RunInputError, "description": "요청 형식 오류 또는 허용되지 않는 수정"},
         429: {"description": "동시 실행 한도 초과"},
         503: {"description": "결정 저장 또는 실행 보관 기한 미확인"},
     },
@@ -296,12 +331,15 @@ async def decide_run(body: DecideRun, run: CurrentRun) -> RunView:
     responses={
         **NOT_FOUND,
         409: {"description": "현재 질문과 다르거나 이미 처리 또는 만료된 질문"},
-        422: {"description": "질문 유형 또는 선택지와 일치하지 않는 답변"},
+        422: {"model": RunInputError, "description": "요청 형식 오류 또는 질문과 맞지 않는 답변"},
         429: {"description": "동시 실행 한도 초과. 질문은 대기 상태로 유지됩니다."},
         503: {"description": "답변 저장 또는 실행 보관 기한 미확인"},
     },
 )
-async def answer_run(body: ClarificationAnswer, run: CurrentRun) -> RunView:
+async def answer_run(
+    body: Annotated[ClarificationAnswer, Body(openapi_examples=ANSWER_EXAMPLES)],
+    run: CurrentRun,
+) -> RunView:
     if run.answer_unconfirmed:
         raise HTTPException(503, ANSWER_UNCONFIRMED)
     question = run.pending_question

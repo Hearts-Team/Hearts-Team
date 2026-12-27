@@ -3,7 +3,7 @@
 from typing import Literal, Self
 from uuid import UUID
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import AwareDatetime, ConfigDict, Field, model_validator
 
 from ._base import Contract, NonBlank
 from .preview import PreviewField
@@ -39,6 +39,17 @@ class ClarificationPreview(Contract, frozen=True):
 
 
 class ClarificationAnswer(Contract, frozen=True):
+    """현재 질문의 question_id와 함께 선택형은 option_id, 직접 입력형은 text만 보냅니다."""
+
+    # check_one과 동일하게 null은 답변으로 세지 않는다.
+    model_config = ConfigDict(
+        json_schema_extra={
+            "oneOf": [
+                {"required": [key], "properties": {key: {"type": "string"}}}
+                for key in ("option_id", "text")
+            ]
+        }
+    )
     question_id: UUID
     option_id: NonBlank | None = Field(default=None, max_length=64)
     text: NonBlank | None = Field(default=None, max_length=500)

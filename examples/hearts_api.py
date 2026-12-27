@@ -1,7 +1,9 @@
 """공용 개발 서버용 Python 클라이언트. 저장소 루트에서 python -m examples.hearts_api."""
 
 import argparse
+import json
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import httpx
@@ -31,10 +33,71 @@ def hearts_client() -> httpx.Client:
     )
 
 
+def run_events(response: httpx.Response) -> Iterator[tuple[str, dict]]:
+    """원본 SSE는 그대로 출력하고 빈 줄로 끝난 결과와 입력 요청만 해석한다."""
+    event = ""
+    data = []
+    for line in response.iter_lines():
+        print(line, flush=True)
+        if not line:
+            if event in {"result", "clarification", "approval"}:
+                payload = json.loads("\n".join(data))
+                if not isinstance(payload, dict):
+                    raise ValueError("이벤트 형식 오류")
+                yield event, payload
+            event = ""
+            data.clear()
+            continue
+        field, _, value = line.partition(":")
+        if field == "event":
+            event = value.removeprefix(" ")
+        elif field == "data":
+            data.append(value.removeprefix(" "))
+
+
+def follow_run(client: httpx.Client, run_id: str) -> int:
+    path = f"/api/runs/{run_id}"
+    try:
+        with client.stream("GET", f"{path}/events") as response:
+            response.raise_for_status()
+            for event, payload in run_events(response):
+                if event == "result":
+                    status = payload.get("status")
+                    if status == "completed":
+                        return 0
+                    if status in ("failed", "partial_failed", "cancelled"):
+                        print(f"실행 종료 ({status}) · GET {path}", file=sys.stderr)
+                        return 1
+                    raise ValueError("알 수 없는 실행 상태")
+
+                if event == "clarification":
+                    action, field, fields = "answer", "question_id", "option_id 또는 text 중 하나"
+                else:
+                    action, field, fields = "decision", "approval_id", "approve (true 또는 false)"
+                if not isinstance(payload.get(field), str) or not payload[field]:
+                    raise ValueError("입력 요청 ID 누락")
+                print(
+                    f"입력 대기 · GET {path}에서 내용을 먼저 확인하세요.\n"
+                    f"POST {path}/{action}에 {field}={payload[field]} 및 {fields}를 보내세요.",
+                    file=sys.stderr,
+                )
+                return 3
+        reason = "최종 결과 전에 이벤트 스트림이 종료됐습니다."
+    except httpx.HTTPStatusError as error:
+        print(f"이벤트 구독 실패 (HTTP {error.response.status_code}) · GET {path}", file=sys.stderr)
+        return 1
+    except httpx.RequestError:
+        reason = "이벤트 스트림 연결이 끊겼습니다."
+    except ValueError:
+        reason = "이벤트 내용을 확인할 수 없습니다."
+    print(f"{reason} GET {path}에서 기존 실행을 확인하세요.", file=sys.stderr)
+    return 4
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="공용 서버 인증 확인 또는 Agent 실행")
     parser.add_argument("message", nargs="?", help="생략하면 GET /api/config만 호출")
-    parser.add_argument("--mock", action="store_true", help="오프라인 Mock 사용")
+    parser.add_argument("--mock", action="store_true", help="공용 서버의 가상 일정 Mock 사용")
     args = parser.parse_args()
     try:
         with hearts_client() as client:
@@ -46,11 +109,10 @@ def main() -> int:
             if args.mock:
                 body["mode"] = "mock"
             run = client.post("/api/runs", json=body).raise_for_status().json()
-            with client.stream("GET", f"/api/runs/{run['run_id']}/events") as response:
-                response.raise_for_status()
-                for line in response.iter_lines():
-                    print(line, flush=True)
-        return 0
+            run_id = run.get("run_id") if isinstance(run, dict) else None
+            if not isinstance(run_id, str) or not run_id:
+                raise ValueError("서버 응답에서 실행 ID를 확인할 수 없습니다.")
+            return follow_run(client, run_id)
     except httpx.HTTPStatusError as error:
         status = error.response.status_code
         print(f"공용 서버 요청 실패 (HTTP {status})", file=sys.stderr)
