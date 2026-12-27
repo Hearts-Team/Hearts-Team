@@ -65,13 +65,18 @@ def _mentions(text: str, word: str) -> bool:
     return any(token.startswith(word) for token in text.lower().split())
 
 
+def same_name(a: str, b: str) -> bool:
+    """띄어쓰기를 빼면 한 이름이 다른 이름에 들어 있는가. '치과'와 '가상치과 예약'은 같다고 본다."""
+    short, long = sorted(("".join(a.lower().split()), "".join(b.lower().split())), key=len)
+    return short in long
+
+
 def _same_thing(a: str, b: str) -> bool:
     """기다리는 것의 이름이 같은 것을 가리키는가. '소파'와 '소파 배송'은 같다고 본다."""
-    short, long = sorted(("".join(a.lower().split()), "".join(b.lower().split())), key=len)
-    return short in long or len(_words(a) & _words(b)) * 2 >= len(_words(a) | _words(b))
+    return same_name(a, b) or len(_words(a) & _words(b)) * 2 >= len(_words(a) | _words(b))
 
 
-def _alike(a: str, b: str) -> bool:
+def alike(a: str, b: str) -> bool:
     """'견적 답장'과 '견적서'처럼 앞 두 글자가 같은 말이 있는가."""
     return any(x[:2] == y[:2] for x in _words(a) for y in _words(b) if min(len(x), len(y)) > 1)
 
@@ -291,7 +296,7 @@ class _Reader:
         if not record.wait_guessed:
             # 날짜 없이 부탁한 것에 날짜를 약속받으면 그 날짜까지 기다린다.
             vague = [w for w in self.waits if w.wait_guessed and w not in same]
-            same += [w for w in vague if _alike(w.awaiting, record.awaiting)]
+            same += [w for w in vague if alike(w.awaiting, record.awaiting)]
         moved = record.changed and not record.starts and not record.cancelled
         if not same and moved and self.waits:
             same = [min(self.waits, key=lambda wait: abs(wait.wait_until - record.wait_until))]
