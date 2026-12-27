@@ -3,6 +3,8 @@
 Python 모듈에서 `from app.contracts import Task, Scope` 형태로 가져옵니다.
 Pydantic 모델로 데이터 형식을 검증합니다.
 
+치과 예약 변경과 건강검진 신규 예약의 [공통 규격 초안](notification-contracts.md)은 팀 검토용입니다. 현재 실행 API와 구분합니다.
+
 | 파일 | 모델 | 주요 필드 | 연동 대상 |
 | --- | --- | --- | --- |
 | [task.py](../app/contracts/task.py) | Scope | user_id, assistant_id, account_id(선택) | 전체 |

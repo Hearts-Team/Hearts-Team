@@ -10,6 +10,19 @@ from pydantic import JsonValue
 
 from .action import Action
 from .approval import ApprovalPreview
+from .event import Event
+from .notification import (
+    BookingApproval,
+    BookingDecision,
+    CalendarSnapshot,
+    DeviceRegistration,
+    IncomingNotification,
+    PreferenceAnswer,
+    Proposal,
+    ProposalCheck,
+    PushNotification,
+    TimeWindow,
+)
 from .result import ToolOutcome, ToolResult
 from .task import Scope, Task
 from .verification import Verification
@@ -171,4 +184,59 @@ class CalendarIntegration(Protocol):
 
     async def verify(self, action: Action) -> Verification:
         """같은 계정의 원본을 읽고 승인 내용과 비교한다. 변경은 요청하지 않는다."""
+        ...
+
+
+# 알림 기반 예약 제안. 현재 Runtime이 사용하는 CalendarIntegration은 변경하지 않는다.
+class BookingCalendar(CalendarIntegration, Protocol):
+    async def list_events(self, scope: Scope, period: TimeWindow) -> CalendarSnapshot:
+        """지정한 계정에서 기간과 겹치는 일정과 동기화 시각을 반환한다."""
+        ...
+
+    async def create(self, action: Action) -> ToolResult:
+        """승인된 신규 일정만 추가한다. 응답이 유실되면 verify로 조회한다."""
+        ...
+
+
+class NotificationIngestion(Protocol):
+    async def ingest(self, scope: Scope, notice: IncomingNotification) -> Event:
+        """같은 기기에서 같은 요청을 다시 받으면 기존 Event를 반환한다."""
+        ...
+
+
+class ProposalService(Protocol):
+    async def evaluate(self, event: Event, calendar: CalendarSnapshot) -> Proposal | None:
+        """사용자에게 알릴 일이 없으면 None을 반환한다."""
+        ...
+
+    async def get_proposal(self, scope: Scope, proposal_id: UUID) -> Proposal: ...
+
+    async def resolve(self, scope: Scope, proposal_id: UUID) -> None:
+        """이미 해결된 문제를 다음 제안에서 제외한다."""
+        ...
+
+
+class NotificationService(Protocol):
+    async def register_device(
+        self, scope: Scope, device_id: UUID, registration: DeviceRegistration
+    ) -> None: ...
+
+    async def unregister_device(self, scope: Scope, device_id: UUID) -> None: ...
+
+    async def send(self, scope: Scope, push: PushNotification) -> None: ...
+
+
+class PreferenceStore(Protocol):
+    async def record_preference(self, scope: Scope, answer: PreferenceAnswer) -> None: ...
+
+
+class BookingRuntime(Protocol):
+    async def check_proposal(self, scope: Scope, proposal_id: UUID, check: ProposalCheck) -> UUID:
+        """외부 변경 없이 가능 여부를 확인하는 실행의 run_id를 반환한다."""
+        ...
+
+    async def pending(self, scope: Scope) -> list[BookingApproval]: ...
+
+    async def decide(self, scope: Scope, run_id: UUID, decision: BookingDecision) -> None:
+        """서버에 보관한 승인안에 결정을 한 번만 기록한다. 완료를 뜻하지 않는다."""
         ...

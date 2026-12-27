@@ -11,6 +11,21 @@ from .clarification import (
 )
 from .context import Context, Memory
 from .event import Event
+from .notification import (
+    BookingApproval,
+    BookingDecision,
+    BookingResult,
+    CalendarEvent,
+    CalendarSnapshot,
+    DeviceRegistration,
+    IncomingNotification,
+    NotificationFacts,
+    PreferenceAnswer,
+    Proposal,
+    ProposalCheck,
+    PushNotification,
+    TimeWindow,
+)
 from .preview import PreviewField, ProgressPreview, ResultPreview, TaskPreview, ToolResultField
 from .result import TaskResult, TaskStatus, ToolOutcome, ToolResult
 from .task import Scope, Task, TaskSource
@@ -25,15 +40,27 @@ __all__ = [
     "ApprovalInput",
     "ApprovalPreview",
     "ApprovalStatus",
+    "BookingApproval",
+    "BookingDecision",
+    "BookingResult",
+    "CalendarEvent",
+    "CalendarSnapshot",
     "Clarification",
     "ClarificationAnswer",
     "ClarificationOption",
     "ClarificationPreview",
     "Context",
+    "DeviceRegistration",
     "Event",
+    "IncomingNotification",
     "Memory",
+    "NotificationFacts",
+    "PreferenceAnswer",
     "PreviewField",
     "ProgressPreview",
+    "Proposal",
+    "ProposalCheck",
+    "PushNotification",
     "ResultPreview",
     "Scope",
     "Task",
@@ -41,6 +68,7 @@ __all__ = [
     "TaskResult",
     "TaskSource",
     "TaskStatus",
+    "TimeWindow",
     "ToolOutcome",
     "ToolResult",
     "ToolResultField",
