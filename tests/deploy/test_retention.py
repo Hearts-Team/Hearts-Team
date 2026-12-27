@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from deploy.wait_for_deploy import SERVER_STAGES
+
 DEPLOY = Path(__file__).resolve().parents[2] / "deploy"
 REPO = "registry.example/hearts-dev"
 OLD, ACTIVE, NEW, USED, TAGGED = [f"{REPO}@sha256:{c * 64}" for c in "abcde"]
@@ -87,6 +89,7 @@ def deploy(tmp_path):
 def test_keep_active_and_previous_and_skip_other_images(tmp_path, deploy):
     result = deploy()
     assert result.returncode == 0, result.stderr
+    assert re.findall(r"(?m)^DEPLOY_AT (\w+) [0-9.]+$", result.stdout) == ["start", *SERVER_STAGES]
     assert (tmp_path / "attempts").read_text().splitlines() == ["-n -E 75 9"]
     assert "DEPLOY_LOCK acquired wait_s=" in result.stderr
     assert (tmp_path / "removed").read_text().splitlines() == [OLD]

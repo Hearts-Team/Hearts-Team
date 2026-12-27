@@ -374,6 +374,7 @@ jobs:
           python -m pip install uv==0.14.0
           uv sync --locked --no-dev
       - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        id: aws
         if: steps.image.outcome == 'success'
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
@@ -388,40 +389,67 @@ jobs:
           test "$(gh api "repos/$GITHUB_REPOSITORY/branches/dev" --jq .commit.sha)" = "$GITHUB_SHA"
           env -u GH_TOKEN .venv/bin/python deploy/backup_ci.py
           test "$(gh api "repos/$GITHUB_REPOSITORY/branches/dev" --jq .commit.sha)" = "$GITHUB_SHA"
-      - name: Deploy the tested image and Compose file together
+      - name: Sign in to ECR
+        id: registry
+        if: steps.image.outcome == 'success'
+        env:
+          ACCOUNT_ID: ${{ steps.aws.outputs.aws-account-id }}
+        run: |
+          set -euo pipefail
+          test -s "$GITHUB_WORKSPACE/docker-compose.yml"
+          [[ "$ACCOUNT_ID" =~ ^[0-9]{12}$ ]]
+          registry="$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+          tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
+          echo "image=$registry/hearts-dev:$tag" >> "$GITHUB_OUTPUT"
+      - name: Push the tested image to ECR
+        if: steps.image.outcome == 'success'
+        env:
+          IMAGE: ${{ steps.registry.outputs.image }}
+        run: |
+          set -euo pipefail
+          docker tag "hearts-api:$GITHUB_SHA" "$IMAGE"
+          docker push "$IMAGE"
+      - name: Resolve the immutable image digest
+        id: digest
+        if: steps.image.outcome == 'success'
+        env:
+          IMAGE: ${{ steps.registry.outputs.image }}
+        run: |
+          set -euo pipefail
+          digest=$(aws ecr describe-images --repository-name hearts-dev \
+            --image-ids "imageTag=${IMAGE##*:}" --query 'imageDetails[0].imageDigest' --output text)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Send the image digest and Compose file to SSM
+        id: rollout
         if: steps.image.outcome == 'success'
         env:
           INSTANCE: ${{ vars.DEV_INSTANCE_ID }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
         run: |
           set -euo pipefail
           compose="$GITHUB_WORKSPACE/docker-compose.yml"
-          test -s "$compose"
           compose_sha=$(sha256sum "$compose" | cut -d' ' -f1)
           compose_b64=$(base64 -w 0 "$compose")
-          account=$(aws sts get-caller-identity --query Account --output text)
-          registry="$account.dkr.ecr.$AWS_REGION.amazonaws.com"
-          tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          image="$registry/hearts-dev:$tag"
-          aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
-          docker tag "hearts-api:$GITHUB_SHA" "$image"
-          docker push "$image"
-          digest=$(aws ecr describe-images --repository-name hearts-dev --image-ids "imageTag=$tag" --query 'imageDetails[0].imageDigest' --output text)
-          parameters=$(jq -cn --arg image "$digest" --arg yaml "$compose_b64" --arg sha "$compose_sha" \
+          parameters=$(jq -cn --arg image "$DIGEST" --arg yaml "$compose_b64" --arg sha "$compose_sha" \
             '{Digest:[$image], ComposeBase64:[$yaml], ComposeSha256:[$sha]}')
           command=$(aws ssm send-command --document-name HeartsDevDeploy --instance-ids "$INSTANCE" \
             --parameters "$parameters" --timeout-seconds 120 --query Command.CommandId --output text)
-          for attempt in {1..90}; do
-            sleep 5
-            status=$(aws ssm list-command-invocations --command-id "$command" --instance-id "$INSTANCE" \
-              --query 'CommandInvocations[0].Status' --output text)
-            case "$status" in
-              Success) echo "Deployed $digest with Compose SHA-256 $compose_sha"; exit 0 ;;
-              Pending|InProgress|Delayed|None) ;;
-              *) echo "SSM command $command: $status"; exit 1 ;;
-            esac
-          done
-          echo "Timed out waiting for SSM command $command"
-          exit 1
+          [[ "$command" =~ ^[0-9a-f-]{36}$ ]]
+          echo "command=$command" >> "$GITHUB_OUTPUT"
+          echo "compose_sha=$compose_sha" >> "$GITHUB_OUTPUT"
+      - name: Wait for SSM and report server deployment times
+        if: steps.image.outcome == 'success'
+        env:
+          INSTANCE: ${{ vars.DEV_INSTANCE_ID }}
+          COMMAND_ID: ${{ steps.rollout.outputs.command }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+          COMPOSE_SHA: ${{ steps.rollout.outputs.compose_sha }}
+        run: |
+          set -euo pipefail
+          python3 -I deploy/wait_for_deploy.py
+          echo "Deployed $DIGEST with Compose SHA-256 $COMPOSE_SHA"
       - name: Verify live Swagger and OpenAPI match the deployed image
         if: steps.image.outcome == 'success'
         env:
