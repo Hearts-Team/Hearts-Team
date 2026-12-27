@@ -12,11 +12,13 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
 import uvicorn
+from fastapi import FastAPI
+from langchain_core.messages import ToolMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.store.postgres.aio import AsyncPostgresStore
 
@@ -36,11 +38,7 @@ pytestmark = [
 CANCEL_CUTS = ["before_marker", "after_marker", "cancel", "after_graph_delete", "after_run_delete"]
 
 
-def serve(pipe, calls, cut):
-    """별도 프로세스에서 실제 승인 API와 시작 시 복원 경로를 사용한다."""
-    url = os.environ[db.TEST_URL]
-    os.environ.clear()
-    os.environ["RUNTIME_DATABASE_URL"] = url
+def decision_app(pipe, calls, cut):
     from app.playground import app
 
     def record(action):
@@ -132,6 +130,15 @@ def serve(pipe, calls, cut):
             return await original(run)
 
         patch.setattr(runs.Run, method, stop_at_decision)
+    return app
+
+
+def serve(pipe, calls, cut, app_factory):
+    """별도 프로세스에서 실제 승인 API와 시작 시 복원 경로를 사용한다."""
+    url = os.environ[db.TEST_URL]
+    os.environ.clear()
+    os.environ["RUNTIME_DATABASE_URL"] = url
+    app = app_factory(pipe, calls, cut)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         sock.listen()
@@ -140,10 +147,10 @@ def serve(pipe, calls, cut):
 
 
 @contextmanager
-def server(calls, cut=None):
+def server(calls, cut=None, *, app_factory=decision_app):
     ctx = multiprocessing.get_context("spawn")
     receiver, sender = ctx.Pipe(duplex=False)
-    process = ctx.Process(target=serve, args=(sender, calls, cut))
+    process = ctx.Process(target=serve, args=(sender, calls, cut, app_factory))
     process.start()
     sender.close()
     try:
@@ -176,6 +183,111 @@ def wait_for(client, path, status):
 def postgres():
     with db.connect(Path(os.environ[db.TEST_STATE]), os.environ[db.TEST_URL]) as connection:
         yield connection
+
+
+def phone_app(pipe, calls, cut):
+    from app.interaction import phone
+    from app.playground import install_playground
+    from tests.interaction.test_phone import FakeKat
+
+    def record(event):
+        with calls.open("a") as out:
+            print(event, file=out)
+
+    patch = pytest.MonkeyPatch()
+    patch.setenv("KAT_API_KEY", "fake")
+    patch.setenv("KAT_RESULT_URL", "https://example.org/kat/result")
+    patch.setenv("KAT_RESULT_SECRET", "z" * 40)
+    patch.setattr(phone, "POLL_SECONDS", 0.02)
+    fake = FakeKat()
+    fake.dials = Mock(append=lambda body: record("dial"))
+    fake.request_id = str(UUID(int=1))
+    if not cut:
+        fake.state = "COMPLETED"
+    app = FastAPI()
+    install_playground(app, shared=False)
+    app.state.phone.client.transport = httpx.MockTransport(fake)
+    dial = call("make_phone_call", phone_number="02-000-0000", objective="영업시간 문의")
+    model = script([dial], "done") if cut else script("done")
+    invoke = model.ainvoke
+
+    async def observe(messages, *args, **kwargs):
+        if isinstance(messages[-1], ToolMessage):
+            result = json.loads(messages[-1].text)
+            record("resume" if result["data"].get("summary") == "오후 6시까지" else "missing")
+        return await invoke(messages, *args, **kwargs)
+
+    model.ainvoke = observe
+    use(patch, model, phone.phone_tool(app.state.phone))
+    put = AsyncPostgresStore.aput
+
+    async def pause(store, namespace, key, value, *args, **kwargs):
+        report = namespace == phone.CALLS and value.get("report") is not None
+        end = namespace == runs.RUNS and value.get("terminal") == "completed"
+        if (report and cut == "before_report") or (end and cut == "before_end"):
+            pipe.send(cut)
+            await asyncio.Future()
+        await put(store, namespace, key, value, *args, **kwargs)
+        if (report and cut == "after_report") or (end and cut == "after_end"):
+            pipe.send(cut)
+            await asyncio.Future()
+        if report:
+            fake.state = "COMPLETED"
+
+    patch.setattr(AsyncPostgresStore, "aput", pause)
+    return app
+
+
+@pytest.mark.parametrize("cut", ["before_report", "after_report", "before_end", "after_end"])
+def test_phone_report_crash(postgres, tmp_path, cut):
+    from tests.interaction.test_phone import decide_run, sample_report, wait_call
+
+    calls = tmp_path / "phone.txt"
+    with server(calls, cut, app_factory=phone_app) as (client, process, receiver):
+        start = client.post("/runs", json={"mode": "mock", "message": "전화로 문의"}).json()
+        path = "/runs/" + start["run_id"]
+        approval = wait_for(client, path, "waiting_approval")
+        decide_run(client, path, approval, True).raise_for_status()
+        phone_path = wait_call(client, approval)
+        headers, body = sample_report(phone_path)
+        with ThreadPoolExecutor(1) as pool:
+            response = pool.submit(client.post, "/kat/result", headers=headers, json=body)
+            assert receiver.poll(10) and receiver.recv() == cut
+            if cut.endswith("_end"):
+                response.result().raise_for_status()
+            process.kill()
+            process.join(5)
+            assert process.exitcode == -signal.SIGKILL
+            if cut.endswith("_report"):
+                with pytest.raises(httpx.TransportError):
+                    response.result()
+
+    (saved,) = postgres.execute(
+        "SELECT value FROM runtime.store WHERE prefix = 'phone_calls' AND key = %s",
+        (body["operationId"],),
+    ).fetchone()
+    assert saved["report"] == (None if cut == "before_report" else body)
+    with server(calls, app_factory=phone_app) as (client, _, _):
+        if cut == "before_report":
+            with ThreadPoolExecutor(2) as pool:
+                retries = [
+                    pool.submit(client.post, "/kat/result", headers=headers, json=body)
+                    for _ in range(2)
+                ]
+                for retry in retries:
+                    retry.result().raise_for_status()
+        if cut == "after_end":
+            # 이미 종료를 확정한 실행은 재개하지 않고 정리한다.
+            assert client.get(path).status_code == 404
+        else:
+            wait_for(client, path, "completed")
+            view = client.get(path).raise_for_status().json()
+            assert view["task_id"] == start["task_id"] and view["message"] == "done"
+        if cut == "after_report":
+            # 첫 응답이 유실돼도 재전송을 기다리지 않고 기존 실행을 끝낸다.
+            client.post("/kat/result", headers=headers, json=body).raise_for_status()
+        assert client.get(phone_path).raise_for_status().json()["result"] == body
+    assert calls.read_text().splitlines() == ["dial", "resume"]
 
 
 @pytest.mark.parametrize("saved", [False, True])

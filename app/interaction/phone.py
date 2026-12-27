@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from langchain_core.tools import InjectedToolArg, tool
-from langgraph.store.base import BaseStore
+from langgraph.store.base import BaseStore, Item
 from langgraph.store.memory import InMemoryStore
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 
@@ -209,24 +209,55 @@ class PhoneService:
         if call._retention:
             call._retention.cancel()
 
-    async def _require_live(self, call: Call) -> None:
+    async def _require_live(self, call: Call, *, check_report: bool = False) -> None:
         # 타이머가 늦거나 다른 시각 기준으로 복원했어도 DB에서 만료된 정보는 반환하지 않는다.
         key = call.approval.action.operation_id
-        if self.store.ttl_config:
+        # 발신 후 상태나 결과를 기록하기 전에는 같은 잠금 안에서 이전 쓰기도 확인한다.
+        reconcile = check_report and call.agent is not None and call.report is None
+        if self.store.ttl_config or reconcile:
             try:
                 item = await self.store.aget(CALLS, str(key))
             except Exception:
-                raise HTTPException(503, "통화 보관 기한을 확인하지 못했습니다.") from None
+                raise HTTPException(503, "저장된 통화 기록을 확인하지 못했습니다.") from None
             if item is None:
                 self._discard(call)
+            elif reconcile:
+                self._recover_report(call, item)
         if self.calls.get(key) is not call:
             raise HTTPException(404, "전화 요청이 없습니다.")
 
-    async def _save(self, call: Call) -> None:
+    def _recover_report(self, call: Call, item: Item) -> None:
+        """쓰기 응답만 유실된 경우 상태 조회나 재전송이 저장된 결과를 덮어쓰지 않게 한다."""
+        if isinstance(item.value, dict) and item.value.get("report") is None:
+            return
+        try:
+            stored = Call.model_validate(item.value)
+        except ValidationError:
+            raise HTTPException(503, "저장된 통화 결과를 확인하지 못했습니다.") from None
+        if (
+            stored.approval.action != call.approval.action
+            or stored.agent != call.agent
+            or stored.report is None
+            or stored.report.operationId != call.approval.action.operation_id
+            or not stored.history_id
+        ):
+            raise HTTPException(503, "저장된 통화 결과가 일치하지 않습니다.")
+        call.report, call.history_id = stored.report, stored.history_id
+        self._schedule_expiry(call, item.updated_at)
+        call._changed.set()
+
+    async def _save(self, call: Call, *, result: tuple[Report, str] | None = None) -> None:
         if self.calls.get(call.approval.action.operation_id) is not call:
             raise HTTPException(404, "전화 요청이 없습니다.")
         key = str(call.approval.action.operation_id)
-        await self.store.aput(CALLS, key, call.model_dump(mode="json"))
+        snapshot = call.model_dump(mode="json")
+        if result:
+            report, history = result
+            snapshot.update(report=report.model_dump(mode="json"), history_id=history)
+        await self.store.aput(CALLS, key, snapshot)
+        if result:
+            # 조회 API와 실행 대기자는 저장이 확정된 결과만 볼 수 있다.
+            call.report, call.history_id = result
         self._schedule_expiry(call, datetime.now(UTC))
         call._changed.set()
 
@@ -234,7 +265,7 @@ class PhoneService:
         if len(self.calls) >= MAX_CALLS:
             for key, old in self.calls.items():
                 old.expire()
-                if old.finished and not old._waiting:
+                if old.finished and not old._waiting and not old._lock.locked():
                     self._discard(old)
                     await self.store.adelete(CALLS, str(key))
                     break
@@ -323,7 +354,7 @@ class PhoneService:
 
     async def refresh(self, call: Call, *, terminate: bool = False) -> CallView:
         async with call._lock:
-            await self._require_live(call)
+            await self._require_live(call, check_report=True)
             if terminate and not call.receipt:
                 raise HTTPException(409, "발신된 통화가 없습니다.")
             if call.receipt and not call.finished:
@@ -406,7 +437,7 @@ class PhoneService:
                     try:
                         await self.refresh(call)
                     except HTTPException as exc:
-                        if exc.status_code != 502:
+                        if exc.status_code not in (502, 503):
                             raise
                     if not call.finished:
                         await call.wait_for_change(POLL_SECONDS)
@@ -448,6 +479,19 @@ class PhoneService:
         finally:
             call._waiting = False
 
+    async def _save_report(self, call: Call, report: Report, history: str) -> None:
+        write = asyncio.create_task(self._save(call, result=(report, history)))
+        try:
+            await asyncio.shield(write)
+        except (Exception, asyncio.CancelledError):
+            if asyncio.current_task().cancelling():
+                # 연결이 끊겨도 진행 중인 쓰기를 마친 뒤 다음 콜백에 잠금을 넘긴다.
+                await asyncio.gather(write, return_exceptions=True)
+                raise
+            await self._require_live(call, check_report=True)
+            if call.report is None:
+                raise HTTPException(503, "통화 결과 저장을 확인하지 못했습니다.") from None
+
     async def receive(self, request: Request):
         # KAT HTTP 도구는 웹훅 서명 대신 별도 Bearer 인증을 쓴다.
         secret = self.client.settings.result_secret
@@ -461,26 +505,19 @@ class PhoneService:
             raise HTTPException(400, "결과 형식 오류") from None
         call = self.calls.get(report.operationId)
         history = request.headers.get("x-zerocall-call-id")
-        if (
-            not call
-            or not call.agent
-            or not history
-            or not request.headers.get("idempotency-key")
-            or request.headers.get("x-zerocall-agent-id") != str(call.agent)
-            or (
-                call.receipt
-                and call.receipt.callHistoryId
-                and call.receipt.callHistoryId != history
-            )
-        ):
+        if not call or not history or not request.headers.get("idempotency-key"):
             raise HTTPException(404, "일치하는 통화가 없습니다.")
-        await self._require_live(call)
-        if call.report and (call.report != report or call.history_id != history):
-            raise HTTPException(409, "이미 결과를 받았습니다.")
-        if call.report != report:
-            call.report = report
-            call.history_id = history
-            await self._save(call)
+        async with call._lock:
+            if not call.agent or request.headers.get("x-zerocall-agent-id") != str(call.agent):
+                raise HTTPException(404, "일치하는 통화가 없습니다.")
+            known_history = call.receipt.callHistoryId if call.receipt else None
+            if known_history and known_history != history:
+                raise HTTPException(404, "일치하는 통화가 없습니다.")
+            await self._require_live(call, check_report=True)
+            if call.report is None:
+                await self._save_report(call, report, history)
+            if call.report != report or call.history_id != history:
+                raise HTTPException(409, "이미 결과를 받았습니다.")
         return {"ok": True}
 
 
