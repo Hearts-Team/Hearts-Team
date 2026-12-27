@@ -1,7 +1,7 @@
 ---
 scope: 치과 예약 변경과 건강검진 신규 예약을 알림에서 처리할 때 앱과 서버, 서버 모듈 사이의 규격
 status: 2026-12-27 팀 검토용 초안. 합의 전이며 API 배포나 실기기 검증을 뜻하지 않음
-authority: 제안한 필드와 타입은 app/contracts/notification.py, 호출은 app/contracts/interfaces.py가 기준이다. 현재 서비스 동작은 기존 라우터와 docs/interfaces.md를 따른다
+authority: 제안한 필드와 타입은 app/contracts/notification.py 및 booking 계열 모듈, 호출은 app/contracts/interfaces.py가 기준이다. 현재 서비스 동작은 기존 라우터와 docs/interfaces.md를 따른다
 read_when: 알림 수신, 선제 제안, 예약 승인, 전화 결과와 일정 반영을 연결할 때
 ---
 
@@ -85,6 +85,76 @@ print(decision.model_dump_json(exclude_none=True))
 **실행할 때.** 한 승인에 포함한 전화와 캘린더 변경에 각각 다른 `operation_id`를 사용한다. 복구 때는 원래 ID를 유지한다. 전화는 기존 [KAT 발신과 결과 대조](kat-calls.md)를, 일정은 [실행권과 원본 재조회](runtime-actions.md)를 따른다. `BookingCalendar`는 기존 `CalendarIntegration`을 확장한다. 변경은 승인한 계정, 일정 ID와 [원본 버전](https://developers.google.com/workspace/calendar/api/guides/version-resources)을 조건으로 한다. 생성은 원본 버전 대신 미리 정한 고유 일정 ID로 확인한다. 변경이 실패해도 임의로 새 일정을 만들지 않는다.
 
 **결과를 알릴 때.** `BookingResult`는 KAT 원문이 아니다. [KAT 도구](https://katcloud.kr/docs/api#agent-tool-api)의 시각 문자열을 서버에서 검증한다. 통화가 끝나도 보고가 없거나 확정 시각을 모르면 `UNKNOWN`이다. 범위 밖 제안은 `ALTERNATIVE`로 돌려주고 다시 승인받는다. `CONFIRMED`는 상대의 명시적 확정을 보고받았다는 뜻이지 예약 시스템을 별도로 조회했다는 뜻은 아니다. [일정 생성](https://developers.google.com/workspace/calendar/api/v3/reference/events/insert)에 필요한 종료 시각이 없으면 승인한 길이가 있는 경우에만 계산한다. 캘린더에 실패하면 `CONFIRMED`와 `calendar: "failed"`를 함께 알린다. 반영 여부를 모르면 `calendar: "unknown"`으로 알리고 재조회한다. 어느 경우에도 자동으로 다시 전화하지 않는다.
+
+## 예약 인터페이스와 가상 대역
+
+[네 Protocol](../app/contracts/interfaces.py)은 제공자가 선택해서 구현한다. 기존 예약 결정, 일반 도구, 외부 푸시 규격은 유지한다. 아래 대역은 프로세스 안에서 가상 시계와 가상 원본을 사용한다. 실제 앱·라우터, 영속 저장소, KAT와 캘린더에는 연결되지 않는다.
+
+| 제공자 | 호출 규격 | 가상 대역 |
+| --- | --- | --- |
+| Interaction | [전화 조건과 근거](../app/contracts/booking.py) · `BookingPhone.assess`로 한 선택의 지원 범위를 조회한다. `invoke`는 승인한 전화를 걸고 `recover`는 원래 통화만 조회한다. | [FakeBookingPhone](../mocks/interaction.py) |
+| Integration | [계정·대상과 일정](../app/contracts/booking.py) · `BookingResources.list_accounts`, `inspect_target`으로 원본을 확인한다. 전용 발신부만 `resolve_contact`를 사용한다. 일정 변경은 `update_guarded`를 거친다. | [FakeBookingResources](../mocks/integration.py) |
+| Proactivity | [제안과 알림 인계](../app/contracts/booking.py) · `ProposalSupport.inspect`로 근거를 읽고 `hold`로 재안내를 보류한다. `NotificationHandoff.submit`과 `lookup`으로 승인·결과의 접수를 대조한다. | [FakeProposalSupport와 FakeNotificationHandoff](../mocks/proactivity.py) |
+| Memory | 기존 [OperationStore의 최초 결과와 재조회](runtime-actions.md#memory)를 사용한다. 취향은 검증한 본인 답이 `Context.memories`에 있을 때만 해당 업무의 후보 정렬에 참고한다. | [FakeOperationStore](../mocks/memory.py) |
+
+### 앱에 선택지를 표시할 때
+
+[표시 형식](../app/contracts/booking.py)의 `BookingApprovalView`가 기존 승인안을 감싼다. `allowed_options`에는 실제 허용 선택만 넣는다. 거절은 항상 별도다. 문의만 가능한 카드에는 개인 정보, 확정 마감, 일정 반영이 없다. `accepts`는 ID와 선택지만 대조한다. 소유권·현재 대기·만료·최초 결정 저장은 Runtime에서 검사해야 한다.
+
+거절도 제출할 수 있으므로 `accepts`가 참이어도 발신할 수 없다. 표시 전에는 선택마다 `ApprovedCall.matches_view`와 지원 여부를 확인한다. 결정 뒤에는 `matches_choice`로 승인 여부·선택·표시한 구간·마감·허용 항목을 대조한다. 승인 입력 기한은 발신 마감 이내로 둔다. 일정 반영을 제시하려면 새 예약에도 적용되는 전체 길이와 쓰기 마감이 필요하다. 예약만 하는 검진 예시는 일정 약속이 없다.
+
+`reason`은 최초 제시 `initial`, 발신 전 조건 변경 `changed`, 미진입이 확인된 같은 전화의 재확인 `reconfirm`, 기존 예약 유지가 확인된 후 다른 시간으로 다시 전화할 `alternative`를 구분한다. 재확인은 같은 전화와 기존 선택 하나를 유지한다. 다른 시간에 대한 승인은 새 전화 작업과 새 승인 ID가 필요하다.
+
+대안의 경우 `FakeCallAccess.bind(..., previous_report=...)`에 직전 전화의 검증된 보고를 전달한다. `supports_alternative`는 원래 예약 유지와 실제로 제시받은 범위 밖 시간, 같은 예약·지점·서비스를 확인한다. 이 대역에 주입할 결정 저장, 원래 전화의 미진입 확인, 새 시간의 충돌 검사와 승인 재개는 후속 Runtime 연동에서 검증한다.
+
+`BookingViewState`는 이전 `latest_decision`과 새 `current`를 분리한다. 앱은 목록과 상세에서 같은 실행의 `view_version`을 비교해 늦은 응답을 버린다. 최초 결정 응답은 저장된 시점, 이후 조회는 최신 시점을 기준으로 한다. 앱과 서버가 `X-Hearts-Booking-View: 2`로 협상하는 방안은 후속 연동에서 결정한다. 제한된 선택이나 추가 마감을 표시할 수 없는 앱에는 해당 승인 버튼을 열지 않는다.
+
+입력된 결정이 있는 실행에서 `initial`이나 `changed`로 버튼을 다시 열 수 없다. 두 응답이 같은 실행의 것인지 먼저 확인한다. `incoming.compare_to(previous, run_id=...)`는 최신 응답이면 `replace`, 과거 또는 동일 응답이면 `ignore`, 같은 버전의 상충이면 `refresh`를 반환한다. 상충 시 버튼을 잠그고 상세를 다시 조회한다.
+
+### 선택한 범위를 실행할 때
+
+- `확인해보기`는 조회만 허용한다. 조회 실패는 `BookingReadError`의 `not_found`, `revoked`, `incomplete`, `unavailable`로 구분한다. 충돌 일정과 변경할 일정을 따로 식별한다. `target_ref`는 동일 예약을 나타내며 일정의 수정 버전이 바뀌어도 유지한다.
+- `CallSupport.allows`는 제한 강제와 결과 입증을 따로 검사한다. 두 버튼을 보여 주려면 문의와 확정을 각각 평가한다. 강제할 수 없는 선택은 표시하지 않는다. 이미 사용자가 고른 확정을 문의로 바꾸지 않는다.
+- 전화 작업 P의 `Action.arguments`에는 선택한 `ApprovedCall.model_dump(mode="json")`만 넣는다. `DisclosurePermission`은 별도 보관소가 제공하는 본인·출처·제공처·용도·허용·기한의 근거다. 실제 개인정보는 넣지 않는다. 승인 전에 필수 근거가 없으면 확정 선택을 닫는다. 문의에는 예약 키나 정보 참조를 전달하지 않는다.
+- [FakeCallAccess](../mocks/booking_access.py)의 `bind`는 저장한 선택과 P를 연결한다. 전용 발신부의 가상 수신처를 해당 P에만 등록하고 `FakeBookingPhone(..., authorize=access)`로 연결한다. 발신과 `await phone.can_confirm(...)` 직전에 원래 대상·연락처 버전과 정보 허용을 다시 대조한다. 번호 버전이 충돌하거나 다음 조회가 기한 안에 불가능하면 확정하지 않는다.
+- `CallEvidence.from_result(action, result)`는 바깥 ID와 제공자가 확인한 최종 보고의 `operation_id`를 함께 확인한다. 한 가상 제공자의 `report_ref`는 원래 P에 고정한다. `DeadlineProof`는 P·보고 참조·버전·마감과 증빙 참조를 묶는다. 같은 버전의 모순은 미확인으로 보존한다. 거절은 `failed`, 대안·추가 확인은 `partial`, 판단 불가와 보고 대기는 `unknown`이다. [전화 결과 규칙](interfaces.md)을 따른다.
+- `meets_deadline`은 마감 상한만 대조한다. `confirmed_window`는 원래 P와 대상·변경 종류·전체 구간을 확인하고 실제 확정 시각이 발신 진입부터 관측까지의 범위에 있거나 해당 버전의 기한 증명이 있어야 구간을 준다. 위반 보고는 보존한다. 모델에는 검증한 뒤 `for_model()`로 추린 사실만 사용한다. 일반 도구 응답에 내부 참조를 그대로 넣지 않는다.
+- 예약 변경이 확인되고 모델이 새 요청을 해야 승인한 기존 일정의 변경을 검토한다. `TargetCandidate.matches_update`로 대상·두 시각을 대조하고 P와 다른 작업 C에 원래 계정·일정·버전을 고정한다. 최초 선점자만 재검사 후 `update_guarded(c, expected_target_ref=승인_당시_예약키, gate=...)`를 호출한다. 조회 시 새로 얻은 예약 키로 대체하지 않는다. [최소 결과 저장](runtime-actions.md#memory) 후 일반 성공도 `verify(c)`에서 두 시각이 일치해야 반영 완료로 표시한다.
+- `DispatchGate`는 기다림을 마친 전송부가 전송 직전에 검사한다. 중단되거나 마감 정각에 이르면 보내지 않는다. `not_sent`는 실제 차단을 입증한 경우만 사용한다. `RecheckPolicy`의 조회 기한·최소 간격·최대 횟수 안에서 같은 작업을 읽는다. 최초 원본 대조도 1회로 센다.
+
+### 재안내와 결과 알림
+
+`problem_ref`는 원래 문제와 그 재안내를 묶는다. `basis_revision`은 판단 근거가 바뀌었는지 비교한다. `hold`는 접수·미확인 상태의 재안내를 막고 원래 실행의 재검사는 유지한다. 이력이 불완전하면 신규 접수를 보류한다. `resolve`는 원래 문제가 해소됐거나 승인 범위 안에서 기존 예약이 변경된 경우에만 호출한다. 연결을 확인할 수 없으면 `StaleProblem`으로 중단한다.
+
+신규 접수는 `inspect` 후 `ProposalEvidence.can_start(now)`로 확인한다. `problem_started_at`은 재안내가 와도 늦춰지지 않는다. 최초 시점부터 현재까지 이력이 없으면 `unknown`으로 보류한다. 새 이력이 완전해지면 다시 평가하되 접수·미확인·해결 기록은 유지한다. 접수 저장 시점에도 Runtime이 같은 소유자와 문제의 기존 접수를 대조해야 한다.
+
+승인 알림은 소유 범위와 승인 ID로, 결과 알림은 소유 범위와 실행 ID 및 양의 `result_version`으로 구별한다. `accepted`는 서버가 전달을 맡은 시점이다. 응답 유실은 같은 키로 조회한다. 이전 알림이 `unknown`이면 재전송과 새 버전 인계를 보류한다. `not_accepted`가 확인되면 최신 버전만 인계한다. `rejected`는 재시도하지 않는다. 공개 결과 갱신과 푸시 전송은 독립적이다.
+
+등록 시 `lookup_until`과 `supports_updates`를 확인한다. v1이 이미 접수됐다면 갱신을 지원할 때만 v2를 인계한다. 대역에서 `settle(scope, key, "accepted", attempt=1)`로 지연 응답을 주입한다. 이 번호는 같은 키의 첫 시도부터 세고 외부 푸시에 넣지 않는다. 승인과 결과는 `submit / lookup`으로 인계하며 같은 알림에 기존 `send`를 함께 호출하지 않는다.
+
+### 가상 자료로 연결하기
+
+[앱용 승인 표시](../examples/notifications/booking/dental-view.json)는 `BookingApprovalView` 하나다. [치과의 서버 근거](../examples/notifications/booking/dental-evidence.json)와 [검진의 서버 근거](../examples/notifications/booking/checkup-evidence.json)는 입력 종류별 예시를 모은 파일이다. 앱에 통째로 보내지 않는다. 진료 30분은 가상 예약 원본이 보장한다.
+
+```python
+import json
+from datetime import datetime
+from pathlib import Path
+
+from app.contracts import BookingApprovalView
+from app.contracts.booking import ApprovedCall, CallSupport
+
+root = Path("examples/notifications/booking")
+view = BookingApprovalView.model_validate_json((root / "dental-view.json").read_text())
+sample = json.loads((root / "dental-evidence.json").read_text())
+now = datetime.fromisoformat("2030-04-08T10:20:00+09:00")
+for request_key, support_key in [("inquiry_call", "inquiry_support"), ("approved_call", "support")]:
+    call = ApprovedCall.model_validate(sample[request_key])
+    support = CallSupport.model_validate(sample[support_key])
+    assert call.matches_view(view) and support.allows(call.requirements, now)
+```
+
+[네 파트의 호출 예](../tests/test_booking_protocols.py)에서 확정 마감 1초 전에 변경된 예약의 보고가 마감 뒤에 도착하는 경우를 대조한다. `uv run --locked pytest -q tests/test_booking_protocols.py::test_dental_contracts_share_the_original_target_and_report`로 확인한다. 실제 발화 전 제한, 저장 내구성, 휴대폰 전달은 별도 검증이 필요하다.
 
 ## 구현 전에 확인할 것
 

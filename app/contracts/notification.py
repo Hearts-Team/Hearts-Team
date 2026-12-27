@@ -7,6 +7,9 @@ from pydantic import AwareDatetime, ConfigDict, Field, model_validator
 
 from ._base import Contract, NonBlank
 
+Option = Literal["inquire_only", "confirm_within_limits"]
+DisclosureField = Literal["name", "birth_date"]
+
 
 class DeviceRegistration(Contract):
     platform: Literal["ios", "android"]
@@ -96,7 +99,7 @@ class BookingApproval(_Snapshot):
     destination: NonBlank = Field(max_length=100)
     objective: NonBlank = Field(max_length=300)
     allowed_windows: tuple[TimeWindow, ...] = Field(min_length=1)
-    disclosure_fields: tuple[Literal["name", "birth_date"], ...] = ()
+    disclosure_fields: tuple[DisclosureField, ...] = ()
     calendar_effect: Literal["none", "create", "update"]
 
 
@@ -116,7 +119,7 @@ class BookingDecision(_Snapshot):
     )
     approval_id: UUID
     approve: bool = Field(strict=True)
-    option_id: Literal["inquire_only", "confirm_within_limits"] | None = None
+    option_id: Option | None = None
 
     @model_validator(mode="after")
     def check_option(self) -> Self:

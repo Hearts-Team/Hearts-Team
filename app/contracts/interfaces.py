@@ -2,6 +2,7 @@
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Literal, Protocol
 from uuid import UUID
 
@@ -10,6 +11,22 @@ from pydantic import JsonValue
 
 from .action import Action
 from .approval import ApprovalPreview
+from .booking import (
+    AccountChoice,
+    CalendarDispatch,
+    CallRequirements,
+    CallSupport,
+    DialDestination,
+    HandoffKey,
+    HandoffReceipt,
+    HoldReason,
+    HoldStatus,
+    ProposalEvidence,
+    TargetInspection,
+    TargetQuery,
+)
+from .booking import BookingReadError as BookingReadError
+from .booking import StaleProblem as StaleProblem
 from .event import Event
 from .notification import (
     BookingApproval,
@@ -167,11 +184,18 @@ class OperationStore(Protocol):
         ...
 
     async def record_result(self, claim: ExecutionClaim, result: ToolResult) -> None:
-        """작업 ID와 선점자를 확인한다. 응답이 유실돼도 실행권을 다시 발급하지 않는다."""
+        """최초 선점자가 한 번만 제출한다. 미확정 검증이 먼저 와도 이 권리를 보존한다.
+
+        unknown 결과도 제출 횟수를 소비한다. 확정 기록·두 번째 제출·다른 선점자는
+        ActionConflict로 거부한다. 응답이 유실돼도 실행권을 다시 발급하지 않는다.
+        """
         ...
 
     async def record_verification(self, action: Action, verification: Verification) -> None:
-        """같은 작업의 미확정 기록만 갱신한다. 확정 결과는 덮어쓰지 않는다."""
+        """같은 작업의 미확정 기록만 갱신한다. 관찰 역전·동시각 모순·확정 덮어쓰기를 막는다.
+
+        늦은 시도는 호출자가 먼저 배제한다. 경합 시 최초 Action으로 lookup한다.
+        """
         ...
 
 
@@ -239,4 +263,96 @@ class BookingRuntime(Protocol):
 
     async def decide(self, scope: Scope, run_id: UUID, decision: BookingDecision) -> None:
         """서버에 보관한 승인안에 결정을 한 번만 기록한다. 완료를 뜻하지 않는다."""
+        ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class DispatchGate:
+    """외부 전송부에만 주입한다. 마지막 대기가 끝난 뒤 전송 직전에 검사한다."""
+
+    send_before: datetime
+    stopped: Callable[[], bool]
+
+    def __post_init__(self):
+        if self.send_before.utcoffset() is None:
+            raise ValueError("전송 마감에는 시간대가 필요합니다.")
+
+    def allows(self, now: datetime) -> bool:
+        return now.utcoffset() is not None and now < self.send_before and self.stopped() is False
+
+
+class BookingPhone(Protocol):
+    """Interaction이 제공한다. 발신과 원래 통화 조회는 같은 CallEvidence를 반환한다."""
+
+    async def assess(self, scope: Scope, requirements: CallRequirements) -> CallSupport:
+        """발신이나 신원값 조회 없이 한 선택에서 지킬 수 있는 제한과 보고 범위를 답한다."""
+        ...
+
+    async def invoke(self, action: Action, *, gate: DispatchGate) -> ToolResult:
+        """승인과 결합한 P만 발신한다. 대기 후 수신처·정보 사용 근거·중단·마감을 대조한다.
+
+        data.booking_call의 최종 보고는 제공자가 확인한 원래 P와 보고 버전을 담는다.
+        """
+        ...
+
+    async def recover(self, action: Action) -> ToolResult:
+        """Action 전체를 대조하여 원래 보고만 조회한다. 기록이 없어도 발신하지 않는다."""
+        ...
+
+
+class BookingResources(Protocol):
+    """Integration의 추가 기능. 일정 목록과 원본 대조는 BookingCalendar를 사용한다."""
+
+    async def list_accounts(self, scope: Scope) -> list[AccountChoice]: ...
+
+    async def inspect_target(self, scope: Scope, query: TargetQuery) -> TargetInspection:
+        """지점·연락처와 예약·일정 연결을 대조한다. 조회 실패는 BookingReadError다."""
+        ...
+
+    async def resolve_contact(
+        self, scope: Scope, branch_ref: str, contact_ref: str, operation_id: UUID
+    ) -> DialDestination:
+        """승인된 전화 작업에 한해 전용 발신부가 수신처를 해석한다."""
+        ...
+
+    async def update_guarded(
+        self, action: Action, *, expected_target_ref: str, gate: DispatchGate
+    ) -> CalendarDispatch:
+        """최초 선점자만 호출한다. 전송 직전에 승인 원본의 예약 키·중단·마감·권한을 검사한다."""
+        ...
+
+
+class ProposalSupport(Protocol):
+    """Proactivity가 제공한다. 원래 문제의 해결 처리는 ProposalService.resolve를 쓴다."""
+
+    async def inspect(self, scope: Scope, proposal_id: UUID) -> ProposalEvidence: ...
+
+    async def hold(
+        self, scope: Scope, proposal_id: UUID, problem_ref: str, reason: HoldReason
+    ) -> HoldStatus:
+        """동일 문제의 재안내만 보류한다. 접수 응답이 늦어도 미확인을 해제하지 않는다."""
+        ...
+
+
+class NotificationHandoff(Protocol):
+    """승인과 결과 알림의 서버 간 인계. 결과 버전은 외부 푸시에 넣지 않는다."""
+
+    @property
+    def supports_updates(self) -> bool:
+        """같은 실행의 결과를 버전별로 인계할 수 있는지 등록 시 확인한다."""
+        ...
+
+    @property
+    def lookup_until(self) -> datetime:
+        """첫 응답 유실에도 원래 접수를 확인할 수 있는 보장 기한이다."""
+        ...
+
+    async def submit(
+        self, scope: Scope, push: PushNotification, *, result_version: int | None
+    ) -> HandoffReceipt:
+        """같은 소유자의 같은 키·내용을 한 번만 접수한다. 기기 도착과 구분한다."""
+        ...
+
+    async def lookup(self, scope: Scope, key: HandoffKey) -> HandoffReceipt:
+        """재인계 없이 원래 접수를 조회한다. 기록 부재만으로 미접수를 확정하지 않는다."""
         ...

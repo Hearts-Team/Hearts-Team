@@ -1,10 +1,36 @@
 """외부 서비스 연동, 원본 재조회와 결과 검증에 사용할 테스트 대역."""
 
+from collections.abc import Awaitable, Callable
 from copy import deepcopy
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from uuid import UUID
 
 from pydantic import JsonValue
 
-from app.contracts import Action, Scope, ToolOutcome, ToolResult, Verification
+from app.contracts import (
+    Action,
+    CalendarEvent,
+    CalendarSnapshot,
+    Scope,
+    TimeWindow,
+    ToolOutcome,
+    ToolResult,
+    Verdict,
+    Verification,
+)
+from app.contracts.booking import (
+    AccountChoice,
+    BlockReason,
+    BookingReadError,
+    CalendarDispatch,
+    DialDestination,
+    RecheckPolicy,
+    TargetCandidate,
+    TargetInspection,
+    TargetQuery,
+)
+from app.contracts.interfaces import ActionConflict, DispatchGate
 from app.integration.verification import verify
 
 
@@ -86,6 +112,314 @@ class FakeCalendarIntegration:
         if self.scope.account_id is None or self.scope != action.scope:
             raise PermissionError("일정을 조회할 수 없습니다.")
         return verify(self.calendar.get, action)
+
+
+@dataclass
+class _CalendarChange:
+    """전송 응답을 잃어도 최초 요청과 그때의 조회 한도를 유지한다."""
+
+    action: Action
+    target_ref: str
+    policy: RecheckPolicy
+    attempts: int = 0
+    last_read: datetime | None = None
+
+    def start_read(self, now: datetime) -> None:
+        if (
+            now >= self.policy.available_until
+            or self.attempts >= self.policy.max_attempts
+            or (
+                self.last_read is not None
+                and (now - self.last_read).total_seconds() < self.policy.min_interval_seconds
+            )
+        ):
+            raise BookingReadError("unavailable")
+        self.attempts += 1
+        self.last_read = now
+
+
+class FakeBookingResources:
+    """한 소유자의 가상 원본. 대상 조회, 일정 목록, 변경과 대조에 같은 events를 쓴다.
+
+    targets는 원인 resource_id별 후보이며 None은 근거 부족이다. 승인된 전화에 한해
+    calls[P]에 (scope, 가상 수신처)를 넣는다. 실행권 선점·재전송 방지는 호출자가 맡는다.
+    """
+
+    def __init__(
+        self,
+        scope: Scope,
+        *,
+        accounts: list[AccountChoice],
+        targets: dict[str, tuple[TargetCandidate, ...] | None],
+        now: Callable[[], datetime],
+        valid_until: datetime,
+    ):
+        self.scope = scope
+        self.accounts = {a.account_id: a for a in accounts}
+        self.targets = targets
+        self.now = now
+        self.valid_until = valid_until
+        self.synced_at = now()
+        self.events: dict[tuple[UUID, str], CalendarEvent] = {
+            (c.refs.account_id, c.event.event_id): c.event
+            for group in targets.values()
+            for c in group or ()
+            if c.event and c.refs.account_id
+        }
+        self.calls: dict[UUID, tuple[Scope, DialDestination]] = {}
+        self._changes: dict[UUID, _CalendarChange] = {}
+        self.revoked: set[UUID] = set()
+        self.offline = False
+        self.incomplete = False
+        self.before_send: Callable[[], Awaitable[None]] | None = None
+        self.lose_response = False
+        self.update_calls = 0
+        self.verify_calls = 0
+
+    def _check_access(self, scope: Scope) -> None:
+        if (
+            scope.user_id != self.scope.user_id
+            or scope.assistant_id != self.scope.assistant_id
+            or self.scope.account_id not in (None, scope.account_id)
+        ):
+            raise BookingReadError("not_found")
+        if scope.account_id in self.revoked:
+            raise BookingReadError("revoked")
+        if scope.account_id is not None and scope.account_id not in self.accounts:
+            raise BookingReadError("not_found")
+
+    def _check(self, scope: Scope) -> None:
+        self._check_access(scope)
+        if self.offline:
+            raise BookingReadError("unavailable")
+
+    async def list_accounts(self, scope: Scope) -> list[AccountChoice]:
+        self._check(scope)
+        return [
+            a
+            for key, a in self.accounts.items()
+            if key not in self.revoked and scope.account_id in (None, key)
+        ]
+
+    async def list_events(self, scope: Scope, period: TimeWindow) -> CalendarSnapshot:
+        self._check(scope)
+        if scope.account_id is None or self.incomplete:
+            raise BookingReadError("incomplete")
+        return CalendarSnapshot(
+            account_id=scope.account_id,
+            synced_at=self.synced_at,
+            period=period,
+            events=tuple(
+                event
+                for (account, _), event in self.events.items()
+                if account == scope.account_id
+                and event.window.start < period.end
+                and period.start < event.window.end
+            ),
+        )
+
+    async def inspect_target(self, scope: Scope, query: TargetQuery) -> TargetInspection:
+        self._check(scope)
+        checked_at = self.now()
+        if checked_at >= self.valid_until:
+            raise BookingReadError("unavailable")
+        previous = query.previous
+        if previous and previous.account_id not in (None, scope.account_id):
+            raise BookingReadError("not_found")
+        group = self.targets.get(query.resource_id, ())
+        candidates = []
+        for candidate in group or ():
+            refs = candidate.refs
+            if refs.account_id not in (None, scope.account_id):
+                continue
+            if query.candidate_event_id and refs.event_id != query.candidate_event_id:
+                continue
+            event = self.events.get((refs.account_id, refs.event_id)) if refs.event_id else None
+            if refs.event_id and (not event or event.event_id != refs.event_id or self.incomplete):
+                raise BookingReadError("incomplete")
+            if previous is None:
+                relation = "first"
+            elif not previous.target_ref or not refs.target_ref:
+                relation = "unknown"
+            else:
+                relation = "same" if refs.target_ref == previous.target_ref else "different"
+            candidates.append(candidate.model_copy(update={"event": event, "relation": relation}))
+        status = "unverified" if group is None else "missing"
+        if candidates:
+            status = "unique" if len(candidates) == 1 else "multiple"
+        return TargetInspection(
+            status=status,
+            candidates=tuple(candidates),
+            checked_at=checked_at,
+            valid_until=self.valid_until,
+        )
+
+    async def resolve_contact(
+        self, scope: Scope, branch_ref: str, contact_ref: str, operation_id: UUID
+    ) -> DialDestination:
+        self._check(scope)
+        approved = self.calls.get(operation_id)
+        if not approved or approved[0] != scope or self.now() >= self.valid_until:
+            raise BookingReadError("not_found")
+        destination = approved[1]
+        if (destination.branch_ref, destination.contact_ref) != (branch_ref, contact_ref):
+            raise BookingReadError("not_found")
+        if self.incomplete:
+            raise BookingReadError("incomplete")
+        # 지난 알림이 여전히 v1을 가리켜도 v2와 함께 보이면 어느 쪽도 발신하지 않는다.
+        refs = [
+            c.refs
+            for group in self.targets.values()
+            for c in group or ()
+            if c.refs.branch_ref == branch_ref
+            and (scope.account_id is None or c.refs.account_id in (None, scope.account_id))
+        ]
+        if {ref.contact_ref for ref in refs} != {contact_ref}:
+            raise BookingReadError("not_found")
+        for ref in refs:
+            if ref.account_id is not None and (
+                ref.account_id in self.revoked or ref.account_id not in self.accounts
+            ):
+                raise BookingReadError("not_found")
+        return destination
+
+    @staticmethod
+    def _change(action: Action) -> tuple[str, TimeWindow]:
+        event = action.arguments.get("event_id")
+        changes = action.arguments.get("changes")
+        if (
+            not action.scope.account_id
+            or not action.expected_revision
+            or set(action.arguments) != {"event_id", "changes"}
+            or not isinstance(event, str)
+            or not event.strip()
+            or not isinstance(changes, dict)
+            or not all(isinstance(value, str) for value in changes.values())
+        ):
+            raise ValueError("계정, 기존 일정, 원본 버전과 변경 구간이 필요합니다.")
+        return event, TimeWindow.model_validate(changes)
+
+    def _candidates(self, account: UUID, event_id: str) -> list[TargetCandidate]:
+        return [
+            c
+            for group in self.targets.values()
+            for c in group or ()
+            if c.refs.account_id == account and c.refs.event_id == event_id
+        ]
+
+    async def update_guarded(
+        self, action: Action, *, expected_target_ref: str, gate: DispatchGate
+    ) -> CalendarDispatch:
+        def reject_replay() -> None:
+            if action.operation_id in self._changes:
+                raise ActionConflict("이미 전송한 일정 변경은 원본 대조만 허용합니다.")
+
+        def blocked(reason: BlockReason) -> CalendarDispatch:
+            return CalendarDispatch(
+                dispatch="not_sent",
+                reason=reason,
+                result=ToolResult(operation_id=action.operation_id, outcome=ToolOutcome.FAILED),
+            )
+
+        # 이미 전송한 C를 현재 권한이나 대상만 보고 미전송으로 판정하지 않는다.
+        reject_replay()
+        event_id, window = self._change(action)
+        account = action.scope.account_id
+        try:
+            self._check_access(action.scope)
+        except BookingReadError:
+            return blocked("denied")
+        original = action.model_copy(deep=True)
+        initial = self._candidates(account, event_id)
+        if not expected_target_ref or {c.refs.target_ref for c in initial} != {expected_target_ref}:
+            return blocked("target_changed")
+        if self.before_send:
+            await self.before_send()
+            reject_replay()
+        try:
+            self._check(action.scope)
+        except BookingReadError:
+            return blocked("denied")
+        key = account, event_id
+        event = self.events.get(key)
+        candidates = self._candidates(account, event_id)
+        if (
+            action != original
+            or not event
+            or event.event_id != event_id
+            or {c.refs.target_ref for c in candidates} != {expected_target_ref}
+        ):
+            return blocked("target_changed")
+        now = self.now()
+        if now >= self.valid_until or now >= gate.send_before:
+            return blocked("expired")
+        fields = set(self.accounts[account].writable_fields)
+        policies = []
+        for c in initial + candidates:
+            if not {"start", "end"} <= fields.intersection(c.writable_fields):
+                return blocked("denied")
+            if self.incomplete or not c.calendar_support or not c.calendar_support.can_update(now):
+                return blocked("unsupported")
+            policies.append(c.calendar_support.recheck)
+        # 같은 예약의 여러 조회 경로 또는 권한 갱신으로 원래 한도가 늘어나지 않는다.
+        policy = RecheckPolicy(
+            available_until=min(p.available_until for p in policies),
+            min_interval_seconds=max(p.min_interval_seconds for p in policies),
+            max_attempts=min(p.max_attempts for p in policies),
+        )
+        if not gate.allows(now):
+            return blocked("stopped")
+        self._changes[action.operation_id] = _CalendarChange(original, expected_target_ref, policy)
+        self.update_calls += 1
+        outcome = ToolOutcome.FAILED
+        if event.revision == action.expected_revision:
+            self.events[key] = event.model_copy(
+                update={"window": window, "revision": f"{event.revision}+"}
+            )
+            self.synced_at = now
+            outcome = ToolOutcome.SUCCEEDED
+        return CalendarDispatch(
+            dispatch="sent",
+            result=ToolResult(
+                operation_id=action.operation_id,
+                outcome=ToolOutcome.UNKNOWN if self.lose_response else outcome,
+            ),
+        )
+
+    async def verify(self, action: Action) -> Verification:
+        self._check_access(action.scope)
+        change = self._changes.get(action.operation_id)
+        if change is None:
+            # 미등록은 미전송 증거가 아니다. 임의의 신규 요청으로 조회 예산을 열지 않는다.
+            raise BookingReadError("not_found")
+        if change.action != action:
+            raise ActionConflict("원래 일정 변경과 일치하지 않습니다.")
+        event_id, window = self._change(action)
+        account = action.scope.account_id
+        if {c.refs.target_ref for c in self._candidates(account, event_id)} != {change.target_ref}:
+            raise BookingReadError("not_found")
+        now = self.now()
+        change.start_read(now)
+        self.verify_calls += 1
+        event = None if self.offline else self.events.get((account, event_id))
+        evidence = {}
+        verdict = Verdict.UNKNOWN
+        if event and event.event_id == event_id:
+            start = event.window.start.astimezone(UTC)
+            evidence = {"revision": event.revision, "start": start.isoformat()}
+            if not self.incomplete:
+                end = event.window.end.astimezone(UTC)
+                evidence["end"] = end.isoformat()
+                if start == window.start.astimezone(UTC) and end == window.end.astimezone(UTC):
+                    verdict = Verdict.APPLIED
+                elif event.revision == action.expected_revision:
+                    verdict = Verdict.NOT_APPLIED
+        return Verification(
+            operation_id=action.operation_id,
+            verdict=verdict,
+            checked_at=now,
+            evidence=evidence,
+        )
 
 
 class FakeMailbox:

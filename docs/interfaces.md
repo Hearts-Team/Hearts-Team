@@ -3,7 +3,7 @@
 Python 모듈에서 `from app.contracts import Task, Scope` 형태로 가져옵니다.
 Pydantic 모델로 데이터 형식을 검증합니다.
 
-치과 예약 변경과 건강검진 신규 예약의 [공통 규격 초안](notification-contracts.md)은 팀 검토용입니다. 현재 실행 API와 구분합니다.
+치과 예약 변경과 건강검진 신규 예약의 [공통 규격 초안](notification-contracts.md)과 [예약 인터페이스와 가상 대역](notification-contracts.md#예약-인터페이스와-가상-대역)은 팀 검토용입니다. 현재 실행 API와 구분합니다.
 
 | 파일 | 모델 | 주요 필드 | 연동 대상 |
 | --- | --- | --- | --- |
@@ -14,6 +14,10 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | [action.py](../app/contracts/action.py) | Action | operation_id, task_id, scope, tool_name, arguments, expected_revision(선택) | runtime → interaction, memory, integration |
 | [context.py](../app/contracts/context.py) | Context, Memory | scope, memories, preferences, recent_messages | memory → interaction, proactivity, runtime |
 | [approval.py](../app/contracts/approval.py) | Approval | approval_id, action, status, expires_at, preview(선택) | interaction ↔ runtime |
+| [booking.py](../app/contracts/booking.py) | BookingApprovalView, BookingViewState | allowed_options, reason, view_version, current, latest_decision | runtime ↔ interaction |
+| [예약 전화](notification-contracts.md#선택한-범위를-실행할-때) | ApprovedCall, DisclosurePermission, CallEvidence | requirements, disclosures, operation_id, report_version, proof | 서버 내부에서만 사용 |
+| [일정 원본](notification-contracts.md#선택한-범위를-실행할-때) | TargetCandidate, CalendarDispatch | refs, duration, calendar_support, dispatch, result | runtime ↔ integration |
+| [제안과 알림](notification-contracts.md#재안내와-결과-알림) | ProposalEvidence, HandoffReceipt | problem_ref, problem_started_at, hold_state, key, status, lookup_until | runtime ↔ proactivity |
 | [추가 질문](#추가-질문) | Clarification, ClarificationPreview, ClarificationAnswer | question_id, status, expires_at, preview / option_id 또는 text | runtime ↔ interaction |
 | [승인 카드](#공통-승인-카드) | ApprovalPreview | title, fields, inputs, notice, approve_label, reject_label | 도구 → runtime → interaction |
 | [실행 미리보기](#실행-미리보기) | TaskPreview, ProgressPreview, ResultPreview | title, fields, 종류별 source·stage·status | runtime → interaction |

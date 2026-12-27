@@ -3,6 +3,7 @@
 from .action import Action
 from .agent_event import AgentEvent, AgentEventType
 from .approval import Approval, ApprovalField, ApprovalInput, ApprovalPreview, ApprovalStatus
+from .booking import BookingApprovalView, BookingViewState
 from .clarification import (
     Clarification,
     ClarificationAnswer,
@@ -41,8 +42,10 @@ __all__ = [
     "ApprovalPreview",
     "ApprovalStatus",
     "BookingApproval",
+    "BookingApprovalView",
     "BookingDecision",
     "BookingResult",
+    "BookingViewState",
     "CalendarEvent",
     "CalendarSnapshot",
     "Clarification",
