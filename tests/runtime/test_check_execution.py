@@ -15,7 +15,7 @@ from mocks.booking_access import FakeCallAccess
 from mocks.memory import FakeOperationStore
 
 from .check_fakes import CheckExample, Pause
-from .test_approval import call, script
+from .run_helpers import call, script
 from .test_check_acceptance import body, path, serve
 from .test_proposal_checks import proposal
 from .test_proposal_source import engine as engine

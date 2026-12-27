@@ -13,8 +13,7 @@ from app.runtime import checkpoint, runs
 from app.runtime.activity import ActivityHistory
 from app.runtime.previews import RunPreviews
 
-from .test_approval import Bank, call, script, start, use
-from .test_approval import reopen as reopen
+from .run_helpers import Bank, call, script, start, use
 
 
 def scope():
@@ -36,6 +35,7 @@ async def add(history, owner):
     )
 
 
+@pytest.mark.runtime_db
 def test_scope_constraints_expiry_and_deletion_across_reopen(reopen, monkeypatch):
     minutes = 30 * 24 * 60
     monkeypatch.setenv("HEARTS_ACTIVITY_RETENTION_MINUTES", str(minutes))
@@ -60,27 +60,24 @@ def test_scope_constraints_expiry_and_deletion_across_reopen(reopen, monkeypatch
             assert "synthetic-private" not in entry.model_dump_json()
             assert entry.actions[0].kind == "도구"
             assert entry.actions[0].outcome == "unknown"
-            if history.store is not None:
-                assert history.minutes == minutes
-                expires = await expiry(history.store, entry.activity_id)
-                namespace = (
-                    "activities",
-                    str(owner.user_id),
-                    str(owner.assistant_id),
-                    str(owner.account_id),
-                )
-                row = await history.store.aget(namespace, str(entry.activity_id))
-                assert row.value == entry.model_dump(mode="json")
-                # 테스트 DB의 만료 직후, 정리 작업을 기다리는 동안에도 노출하지 않는다.
-                await history.store.aput(
-                    namespace, str(uuid4()), row.value, ttl=0.0001, index=False
-                )
-                await asyncio.sleep(0.03)
+            assert history.store is not None
+            assert history.minutes == minutes
+            expires = await expiry(history.store, entry.activity_id)
+            namespace = (
+                "activities",
+                str(owner.user_id),
+                str(owner.assistant_id),
+                str(owner.account_id),
+            )
+            row = await history.store.aget(namespace, str(entry.activity_id))
+            assert row.value == entry.model_dump(mode="json")
+            # 테스트 DB의 만료 직후, 정리 작업을 기다리는 동안에도 노출하지 않는다.
+            await history.store.aput(namespace, str(uuid4()), row.value, ttl=0.0001, index=False)
+            await asyncio.sleep(0.03)
         async with reopen() as storage:
             history = storage.activities
             assert (await page(history, owner)).items == [entry]
-            if history.store is not None:
-                assert await expiry(history.store, entry.activity_id) == expires
+            assert await expiry(history.store, entry.activity_id) == expires
             for field in ("user_id", "assistant_id", "account_id"):
                 wrong = owner.model_copy(update={field: uuid4()})
                 assert not (await page(history, wrong)).items
@@ -114,6 +111,7 @@ def test_volatile_history_is_bounded_per_scope():
     asyncio.run(scenario())
 
 
+@pytest.mark.runtime_db
 def test_storage_does_not_persist_activity_without_retention(reopen, monkeypatch):
     monkeypatch.delenv("HEARTS_ACTIVITY_RETENTION_MINUTES", raising=False)
 
@@ -127,6 +125,7 @@ def test_storage_does_not_persist_activity_without_retention(reopen, monkeypatch
     asyncio.run(scenario())
 
 
+@pytest.mark.runtime_db
 def test_only_final_results_survive_approval_restore(reopen, monkeypatch):
     monkeypatch.setenv("HEARTS_ACTIVITY_RETENTION_MINUTES", "60")
     bank = Bank()

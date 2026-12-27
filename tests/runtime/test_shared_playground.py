@@ -1,14 +1,13 @@
 """프록시 뒤의 ASGI 앱에 가상 사용자 두 명으로 접속한다."""
 
 import os
-import secrets
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
 
-HOST = "192.0.2.10"
+from .api_helpers import HOST, shared_proxy, web
 
 
 def test_shared_requires_explicit_config(monkeypatch):
@@ -23,21 +22,10 @@ def test_shared_requires_explicit_config(monkeypatch):
 
 @pytest.fixture
 def shared(monkeypatch):
-    key = secrets.token_hex(32)
-    monkeypatch.setenv("PLAYGROUND_MODE", "shared")
-    monkeypatch.setenv("PLAYGROUND_HOST", HOST)
-    monkeypatch.setenv("PLAYGROUND_PROXY_KEY", key)
+    headers = shared_proxy(monkeypatch) | web()
     monkeypatch.delenv("BEDROCK_PROJECT_ID", raising=False)
     with TestClient(create_app(), base_url=f"http://{HOST}") as client:
-        yield (
-            client,
-            {
-                "X-Forwarded-Proto": "https",
-                "X-Hearts-User": "dev1",
-                "X-Hearts-Proxy-Key": key,
-                "Origin": f"https://{HOST}",
-            },
-        )
+        yield client, headers
 
 
 def test_proxy_boundary_and_health(shared):

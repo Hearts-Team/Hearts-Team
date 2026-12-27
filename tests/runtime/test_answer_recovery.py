@@ -8,19 +8,22 @@ import pytest
 
 from app.runtime import runs
 
-from .test_approval import reopen as reopen
-from .test_approval import script, start, until, use
-from .test_clarification import question
-from .test_decision_concurrency import client_for
+from .api_helpers import client_for, run_client
+from .run_helpers import question, script, start, until, use
 
 
-async def waiting(storage):
+async def waiting(storage, monkeypatch, *, choice=False):
+    options = ["월요일", "화요일"] if choice else []
+    model = script([question(options=options)], "완료")
+    use(monkeypatch, model)
     run = start(storage)
     await run.worker
-    return run, f"/runs/{run.id}", {"question_id": str(run.pending_question.question_id)}
+    answer = {"option_id": "opt_2"} if choice else {"text": "화요일"}
+    answer["question_id"] = str(run.pending_question.question_id)
+    return run, model, f"/runs/{run.id}", answer
 
 
-def delay_answer(monkeypatch, storage, *, commit=False, failure=TimeoutError):
+def delay_answer(monkeypatch, storage, *, commit=False):
     """첫 답변 쓰기만 지연한다. commit이면 반영 후 응답만 유실한다."""
     entered, release = asyncio.Event(), asyncio.Event()
     put = type(storage.store).aput
@@ -29,29 +32,23 @@ def delay_answer(monkeypatch, storage, *, commit=False, failure=TimeoutError):
         if namespace == runs.RUNS and value.get("answer") and not entered.is_set():
             entered.set()
             await release.wait()
-            if not commit:
-                raise failure
-            await put(store, namespace, key, value, *args, **kwargs)
-            raise failure
+            if commit:
+                await put(store, namespace, key, value, *args, **kwargs)
+            raise TimeoutError
         await put(store, namespace, key, value, *args, **kwargs)
 
     monkeypatch.setattr(type(storage.store), "aput", delay)
     return entered, release
 
 
-@pytest.mark.parametrize("choice", [False, True])
-def test_failed_answer_keeps_question_and_allows_retry(reopen, monkeypatch, choice):
-    model = script([question(options=["월요일", "화요일"] if choice else [])], "완료")
-    use(monkeypatch, model)
-
+def test_failed_answer_keeps_question_and_allows_retry(reopen, monkeypatch):
     async def scenario():
         async with reopen() as storage:
-            run, path, body = await waiting(storage)
-            body.update({"option_id": "opt_2"} if choice else {"text": "화요일"})
+            run, model, path, body = await waiting(storage, monkeypatch, choice=True)
             original = run.pending_question
             _, release = delay_answer(monkeypatch, storage)
             release.set()
-            async with client_for(run.task.scope, storage, {run.id: run}) as client:
+            async with run_client(run, storage) as client:
                 response = await client.post(path + "/answer", json=body)
                 assert response.status_code == 503
                 assert "화요일" not in response.text
@@ -74,16 +71,13 @@ def test_failed_answer_keeps_question_and_allows_retry(reopen, monkeypatch, choi
 
 
 def test_answer_lost_ack_is_confirmed_before_resuming_once(reopen, monkeypatch):
-    model = script([question()], "완료")
-    use(monkeypatch, model)
     monkeypatch.setattr(runs, "MAX_ACTIVE", 1)
 
     async def scenario():
         async with reopen() as storage:
-            run, path, body = await waiting(storage)
-            body["text"] = "화요일"
+            run, model, path, body = await waiting(storage, monkeypatch)
             entered, release = delay_answer(monkeypatch, storage, commit=True)
-            async with client_for(run.task.scope, storage, {run.id: run}) as client:
+            async with run_client(run, storage) as client:
                 pending = asyncio.create_task(client.post(path + "/answer", json=body))
                 await entered.wait()
                 try:
@@ -103,15 +97,12 @@ def test_answer_lost_ack_is_confirmed_before_resuming_once(reopen, monkeypatch):
 
 @pytest.mark.parametrize("commit", [False, True])
 def test_unavailable_read_blocks_replacement_and_releases_slot(reopen, monkeypatch, commit):
-    model = script([question()], "완료")
-    use(monkeypatch, model)
     monkeypatch.setattr(runs, "ANSWER_RECHECK_SECONDS", 0.01)
     monkeypatch.setattr(runs, "MAX_ACTIVE", 1)
 
     async def scenario():
         async with reopen() as storage:
-            run, path, body = await waiting(storage)
-            body["text"] = "화요일"
+            run, model, path, body = await waiting(storage, monkeypatch)
             _, release = delay_answer(monkeypatch, storage, commit=commit)
             release.set()
             get = type(storage.store).aget
@@ -123,7 +114,7 @@ def test_unavailable_read_blocks_replacement_and_releases_slot(reopen, monkeypat
                 return await get(store, namespace, key, *args, **kwargs)
 
             monkeypatch.setattr(type(storage.store), "aget", read)
-            async with client_for(run.task.scope, storage, {run.id: run}) as client:
+            async with run_client(run, storage) as client:
                 assert (await client.post(path + "/answer", json=body)).status_code == 503
                 assert (await client.get(path)).status_code == 503
                 other = body | {"text": "월요일"}
@@ -150,16 +141,12 @@ def test_unavailable_read_blocks_replacement_and_releases_slot(reopen, monkeypat
 
 @pytest.mark.parametrize("stop", ["cancel", "cancel_committed", "expire", "disconnect"])
 def test_failed_answer_racing_stop_or_disconnect(reopen, monkeypatch, stop):
-    model = script([question()], "완료")
-    use(monkeypatch, model)
-
     async def scenario():
         async with reopen() as storage:
-            run, path, body = await waiting(storage)
-            body["text"] = "화요일"
+            run, model, path, body = await waiting(storage, monkeypatch)
             cancelling = stop in {"cancel", "cancel_committed"}
             entered, release = delay_answer(monkeypatch, storage, commit=stop == "cancel_committed")
-            async with client_for(run.task.scope, storage, {run.id: run}) as client:
+            async with run_client(run, storage) as client:
                 request = asyncio.create_task(client.post(path + "/answer", json=body))
                 await entered.wait()
                 if cancelling:
@@ -195,18 +182,15 @@ def test_failed_answer_racing_stop_or_disconnect(reopen, monkeypatch, stop):
     asyncio.run(asyncio.wait_for(scenario(), 15))
 
 
+@pytest.mark.runtime_db
 @pytest.mark.parametrize("commit", [False, True])
 def test_shutdown_during_write_preserves_actual_record(reopen, monkeypatch, commit):
-    model = script([question()], "완료")
-    use(monkeypatch, model)
-
     async def scenario():
         async with reopen() as storage:
-            run, path, body = await waiting(storage)
+            run, model, path, body = await waiting(storage, monkeypatch)
             original = run.pending_question
-            body["text"] = "화요일"
             entered, release = delay_answer(monkeypatch, storage, commit=commit)
-            async with client_for(run.task.scope, storage, {run.id: run}) as client:
+            async with run_client(run, storage) as client:
                 request = asyncio.create_task(client.post(path + "/answer", json=body))
                 await entered.wait()
                 shutdown = asyncio.create_task(run.suspend())

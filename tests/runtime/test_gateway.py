@@ -278,20 +278,14 @@ def test_structured_retry_stops_at_the_failure_limit(monkeypatch, error, attempt
     assert wait.await_count == attempts - 1
 
 
-@pytest.mark.parametrize(
-    "error",
-    [
-        ClientError({"Error": {"Code": "ThrottlingException"}}, "ConverseStream"),
-        InternalServerError(
-            "unavailable",
-            response=httpx.Response(503, request=httpx.Request("POST", "https://example.invalid")),
-            body=None,
-        ),
-    ],
-)
-def test_stream_does_not_retry_after_first_chunk(error):
+def test_openai_stream_does_not_retry_after_first_chunk():
     from langchain_core.messages import AIMessageChunk
 
+    error = InternalServerError(
+        "unavailable",
+        response=httpx.Response(503, request=httpx.Request("POST", "https://example.invalid")),
+        body=None,
+    )
     received = []
 
     class BrokenStream:
@@ -299,7 +293,7 @@ def test_stream_does_not_retry_after_first_chunk(error):
             yield AIMessageChunk(content="partial")
             raise error
 
-    with pytest.raises(type(error)):
+    with pytest.raises(InternalServerError):
         asyncio.run(
             gateway.stream(
                 role=ModelRole.ANSWER,

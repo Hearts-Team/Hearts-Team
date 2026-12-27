@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 from langchain_core.messages import AIMessage
 
-from app.contracts import ApprovalStatus, Scope
+from app.contracts import ApprovalStatus
 from app.core import gateway
 from app.core.budget import BudgetExceeded
 from app.core.config import OPENAI_MODEL_ID, ModelRole
@@ -18,8 +18,7 @@ from app.core.usage import UsageTracker, transmission
 from app.runtime import runs
 from tools.log_usage import aggregate
 
-from .test_approval import Bank, call, script, use
-from .test_approval import reopen as reopen
+from .run_helpers import Bank, call, new_scope, script, use
 
 PRIVATE = "synthetic-sensitive-fixture"
 MODEL = SimpleNamespace(region_name="openai", model_id=OPENAI_MODEL_ID, max_tokens=100)
@@ -38,7 +37,7 @@ def test_concurrent_cancel_and_approval_restore(reopen, monkeypatch, caplog):
     calls = []
 
     async def scenario():
-        scope = Scope(user_id=uuid4(), assistant_id=uuid4())
+        scope = new_scope()
         started = asyncio.Event()
 
         async def reply(history):

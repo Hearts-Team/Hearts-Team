@@ -11,7 +11,7 @@ from app.contracts.booking import ApprovedCall, CallEvidence
 from app.runtime import checkpoint
 
 from .check_fakes import CheckExample
-from .test_approval import call
+from .run_helpers import call
 from .test_check_acceptance import serve
 from .test_check_execution import approve, enable_execution, prepare, start
 from .test_proposal_checks import limits_for

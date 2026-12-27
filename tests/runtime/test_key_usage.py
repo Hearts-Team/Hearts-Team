@@ -2,17 +2,15 @@
 
 import asyncio
 import sqlite3
-import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, timedelta
 from functools import partial
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
 from botocore.exceptions import ClientError
-from fastapi.testclient import TestClient
 
 from app.core import key_usage
 from app.core.budget import BudgetExceeded
@@ -20,13 +18,9 @@ from app.core.config import OPENAI_MODEL_ID
 from app.core.developer_keys import digest, keys
 from app.core.key_usage import Counts, UsageLedger, usage_id
 from app.core.usage import UsageTracker, model_step, transmission, using
-from app.main import create_app
 
-from .test_developer_keys import HOST, MANAGE, issue, web
-from .test_developer_keys import engine as engine
-from .test_developer_keys import proxy as proxy
-from .test_openai import api as api
-from .test_openai import call, message, response
+from .api_helpers import HOST, MANAGE, expire_keys, issue, login, shared_client, wait_for_run, web
+from .openai_helpers import call, message, response
 
 TEAM = "/runs/usage/team"
 
@@ -35,19 +29,14 @@ TEAM = "/runs/usage/team"
 def team_keys(proxy, engine, monkeypatch):
     monkeypatch.delenv("HEARTS_LLM_BUDGET_PATH", raising=False)
     monkeypatch.delenv("HEARTS_TEAM_USAGE_KEY_ID", raising=False)
-    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as c:
+    with shared_client(proxy) as c:
         return issue(c), issue(c), issue(c, "dev2")
 
 
-def login(client, item):
-    headers = {"Origin": f"https://{HOST}", "X-API-Key": item["api_key"]}
-    assert client.post("/login", headers=headers).status_code == 204
-
-
-def test_team_usage_only_for_the_selected_web_session(team_keys, proxy, monkeypatch):
+def test_team_usage_only_for_the_selected_web_session(team_keys, proxy, engine, monkeypatch):
     viewer, same_owner, other = team_keys
     monkeypatch.setenv("HEARTS_TEAM_USAGE_KEY_ID", viewer["id"])
-    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as c:
+    with shared_client(proxy) as c:
         auth = {"X-API-Key": viewer["api_key"]}
         origin = {"Origin": f"https://{HOST}"}
         assert c.get(TEAM).status_code == 401
@@ -76,7 +65,7 @@ def test_team_usage_only_for_the_selected_web_session(team_keys, proxy, monkeypa
 
     monkeypatch.setenv("DEVELOPER_KEYS_ADMIN", "")
     monkeypatch.setenv("HEARTS_TEAM_USAGE_KEY_ID", same_owner["id"])
-    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as restarted:
+    with shared_client(proxy) as restarted:
         login(restarted, viewer)
         assert restarted.get("/config").json()["team_usage"] is False
         assert restarted.get(TEAM).status_code == 403
@@ -84,6 +73,8 @@ def test_team_usage_only_for_the_selected_web_session(team_keys, proxy, monkeypa
         config = restarted.get("/config").json()
         assert config["team_usage"] is True and config["developer_keys"] is False
         assert restarted.get(TEAM).status_code == 200
+        expire_keys(engine, keys.c.id == UUID(same_owner["id"]))
+        assert restarted.get(TEAM).status_code == 401
 
 
 def test_team_usage_matches_admin_totals_with_short_ids(team_keys, proxy, monkeypatch):
@@ -91,7 +82,7 @@ def test_team_usage_matches_admin_totals_with_short_ids(team_keys, proxy, monkey
     monkeypatch.setenv("HEARTS_TEAM_USAGE_KEY_ID", viewer["id"])
     now = date(2026, 1, 31)
     monkeypatch.setattr(key_usage, "today", lambda: now)
-    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as c:
+    with shared_client(proxy) as c:
         login(c, viewer)
         ledger = c.app_state["storage"].usage
         for item, age in ((viewer, 0), (other, 6), (other, 29)):
@@ -120,6 +111,8 @@ def test_team_usage_matches_admin_totals_with_short_ids(team_keys, proxy, monkey
             assert set(row) == {"id", "developer", "usage"}
             row["id"] = row["id"][:8]
         assert team.json() == admin
+        assert c.delete(MANAGE + "/" + viewer["id"], headers=web()).status_code == 204
+        assert c.get(TEAM).status_code == 401
 
 
 def test_team_usage_requires_a_complete_configured_id(team_keys, proxy, monkeypatch):
@@ -127,35 +120,15 @@ def test_team_usage_requires_a_complete_configured_id(team_keys, proxy, monkeypa
     for value in (None, viewer["id"][:8], viewer["id"].replace("-", ""), "invalid"):
         if value is not None:
             monkeypatch.setenv("HEARTS_TEAM_USAGE_KEY_ID", value)
-        with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as c:
+        with shared_client(proxy) as c:
             login(c, viewer)
             assert c.get("/config").json()["team_usage"] is False
             assert c.get(TEAM).status_code == 403
 
 
-@pytest.mark.parametrize("revoke", [True, False])
-def test_team_usage_stops_with_the_key(team_keys, proxy, engine, monkeypatch, revoke):
-    viewer = team_keys[0]
-    monkeypatch.setenv("HEARTS_TEAM_USAGE_KEY_ID", viewer["id"])
-    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as c:
-        login(c, viewer)
-        assert c.get(TEAM).status_code == 200
-        if revoke:
-            assert c.delete(MANAGE + "/" + viewer["id"], headers=web()).status_code == 204
-        else:
-            with engine.begin() as conn:
-                conn.execute(
-                    keys.update()
-                    .where(keys.c.id == UUID(viewer["id"]))
-                    .values(expires_at=datetime.now(UTC) - timedelta(minutes=1))
-                )
-        assert c.get(TEAM).status_code == 401
-
-
 def test_meter_is_key_specific_across_web_api_and_restart(
-    proxy, engine, api, tmp_path, monkeypatch
+    proxy, engine, api, budget_path, monkeypatch
 ):
-    monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(tmp_path / "budget.sqlite"))
     monkeypatch.delenv("HEARTS_LOG_KEY_ID", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
     monkeypatch.setenv("HEARTS_MAIN_MODEL", "openai")
@@ -163,7 +136,7 @@ def test_meter_is_key_specific_across_web_api_and_restart(
     reply = response(message("테스트 답변"))
     reply["json"]["usage"]["input_tokens_details"]["cached_tokens"] = 10
     responses.extend([reply, response(message("테스트 답변"))])
-    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as c:
+    with shared_client(proxy) as c:
         first, other = issue(c), issue(c)
         headers = {"X-API-Key": first["api_key"], "X-Key-Id": other["id"]}
         second = {"X-API-Key": other["api_key"], "X-Hearts-User": "dev1"}
@@ -198,13 +171,13 @@ def test_meter_is_key_specific_across_web_api_and_restart(
         assert c.get("/api/runs/usage", headers=headers).status_code == 401
         schema = c.get("/_hearts/openapi.json").json()
         assert "/api/runs/usage" in schema["paths"] and "TeamUsage" not in str(schema)
-    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as c:
+    with shared_client(proxy) as c:
         team = c.get(MANAGE + "?usage_days=7", headers=web())
         assert team.json()["persistent"] and team.json()["total"] == total
         rows = {row["id"]: row["usage"] for row in team.json()["keys"]}
         assert rows[first["id"]] == total and rows[other["id"]]["requests"] == 0
         assert first["api_key"] not in team.text and digest(first["api_key"]) not in team.text
-    stored = (tmp_path / "budget.sqlite.usage").read_bytes()
+    stored = budget_path.with_name(budget_path.name + ".usage").read_bytes()
     for value in (
         first["id"],
         first["api_key"],
@@ -227,18 +200,12 @@ def test_answer_from_rotated_key_keeps_original_key(proxy, engine, api, monkeypa
             response(message("확인했습니다.")),
         ]
     )
-    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as c:
+    with shared_client(proxy) as c:
         first = {"X-API-Key": issue(c)["api_key"]}
         second = {"X-API-Key": issue(c)["api_key"]}
         start = c.post("/api/runs", headers=first, json={"message": "일정 조회", "mode": "openai"})
         path = "/api/runs/" + start.json()["run_id"]
-        until = time.monotonic() + 3
-        while time.monotonic() < until:
-            view = c.get(path, headers=first).json()
-            if view["status"] != "running":
-                break
-            time.sleep(0.01)
-        assert view["status"] == "waiting_clarification"
+        view = wait_for_run(c, path, "waiting_clarification", headers=first)
         assert c.get("/api/runs/usage", headers=first).json()["total"]["requests"] == 1
         answer = {"question_id": view["clarification"]["question_id"], "text": "월요일"}
         assert c.post(path + "/answer", headers=second, json=answer).status_code == 200
@@ -252,7 +219,7 @@ def test_storage_failure_does_not_retry_or_report_zero(proxy, engine, api, tmp_p
     monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(tmp_path / "missing" / "budget.sqlite"))
     sent, replies = api
     replies.append(response(message("테스트")))
-    with TestClient(create_app(), base_url=f"https://{HOST}", headers=proxy) as c:
+    with shared_client(proxy) as c:
         key = {"X-API-Key": issue(c)["api_key"]}
         run = c.post("/api/runs", headers=key, json={"message": "질문", "mode": "openai"})
         assert (
@@ -265,8 +232,7 @@ def test_storage_failure_does_not_retry_or_report_zero(proxy, engine, api, tmp_p
         assert c.get(MANAGE, headers=web()).status_code == 200
 
 
-def test_window_and_concurrent_writers(tmp_path, monkeypatch):
-    monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(tmp_path / "budget.sqlite"))
+def test_window_and_concurrent_writers(budget_path, monkeypatch):
     now = date(2026, 1, 1)
     monkeypatch.setattr(key_usage, "today", lambda: now)
     key = uuid4()

@@ -6,6 +6,7 @@ from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
+from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool
 
 from app.contracts import ToolOutcome
@@ -15,13 +16,7 @@ from app.playground import app
 from app.runtime import checkpoint, runs
 from app.runtime.demo import DemoModel
 
-from .test_approval import call, script, start, until, use
-
-
-@pytest.fixture
-def client():
-    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1234)) as client:
-        yield client
+from .run_helpers import call, script, start, until, use
 
 
 def test_mock_trace_replay_and_result(client):
@@ -189,6 +184,21 @@ def test_parallel_tool_previews_keep_call_order_and_omit_private_values(monkeypa
         assert run.view().progress_preview.fields[0].label == "도구 1"
         gates[0].set()
         await run.worker
+        # 이벤트는 끝난 순서로, 결과 카드는 원래 요청 순서로 표시한다.
+        events = [json.loads(e[6:]) for e in run.events if e.startswith("data: ")]
+        assert [
+            (e["event_type"], e["call_index"], e.get("tool_outcome"))
+            for e in events
+            if e.get("tool_name")
+        ] == [
+            ("tool_started", 1, None),
+            ("tool_started", 2, None),
+            ("tool_completed", 2, "failed"),
+            ("tool_completed", 1, "partial"),
+        ]
+        assert events[-1]["tool_calls"] == 2 and "비공개" not in str(events)
+        history = model.ainvoke.await_args.args[0]
+        assert [m.artifact for m in history if isinstance(m, ToolMessage)] == [None, None]
         result = run.view().result_preview
         assert result.status == "completed" and result.notice
         assert [(f.call_index, f.outcome) for f in result.fields] == [(1, "partial"), (2, "failed")]

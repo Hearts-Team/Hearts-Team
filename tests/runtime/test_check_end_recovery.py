@@ -13,7 +13,7 @@ from app.runtime.check_execution import resolve_action_ref
 from app.runtime.check_state import ClosedCheck
 
 from .check_fakes import EXAMPLES, CheckExample, Pause
-from .test_approval import call
+from .run_helpers import call
 from .test_check_acceptance import serve
 from .test_check_execution import SLOT, approve, enable_execution, prepare, start, submit_approval
 from .test_proposal_checks import limits_for

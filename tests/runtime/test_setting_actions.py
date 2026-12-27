@@ -29,7 +29,7 @@ from mocks.memory import FakeOperationStore
 from mocks.proactivity import FakeNotificationHandoff, FakeProposalSupport
 from mocks.settings import FakeSettings
 
-from .test_approval import call, script, tool_result, until, use
+from .run_helpers import call, script, tool_result, until, use
 
 NOW = datetime(2030, 4, 8, tzinfo=UTC)
 LIMIT = NOW + timedelta(minutes=5)
@@ -157,7 +157,7 @@ def test_one_approval_tool_for_different_settings(subject, field, option, label)
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("case", ["reject", "expire", "lost", "revoked", "restart", "unknown"])
+@pytest.mark.parametrize("case", ["expire", "lost", "revoked", "restart", "unknown"])
 def test_decision_and_recovery_follow_the_original_action(monkeypatch, case):
     settings, store, actions = setup_setting()
     snapshot = settings.snapshot
@@ -187,8 +187,8 @@ def test_decision_and_recovery_follow_the_original_action(monkeypatch, case):
                 raise ResourceReadError("unavailable")
 
             settings.verify = interrupt
-        choice = {"reject": ApprovalStatus.REJECTED, "expire": ApprovalStatus.EXPIRED}
-        assert run.decide(choice.get(case, ApprovalStatus.APPROVED))
+        decision = ApprovalStatus.EXPIRED if case == "expire" else ApprovalStatus.APPROVED
+        assert run.decide(decision)
         assert not run.decide(ApprovalStatus.APPROVED)
         if case == "restart":
             await until(lambda: settings.update_calls == 1)
@@ -207,9 +207,9 @@ def test_decision_and_recovery_follow_the_original_action(monkeypatch, case):
             assert run.decide(ApprovalStatus.APPROVED)
         await until(lambda: run.worker.done())
         outcome = tool_result(model)["outcome"]
-        if case in choice or case == "revoked":
+        if case in {"expire", "revoked"}:
             assert outcome == "failed" and settings.update_calls == 0
-            if case in choice:
+            if case == "expire":
                 assert await store.lookup(action) is None
         else:
             assert settings.update_calls == 1

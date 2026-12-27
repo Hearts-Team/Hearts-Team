@@ -18,8 +18,7 @@ from app.core.usage import UsageTracker, transmission, using
 
 
 @pytest.fixture
-def key(tmp_path, monkeypatch):
-    monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(tmp_path / "budget.sqlite"))
+def key(budget_path, monkeypatch):
     monkeypatch.setenv("HEARTS_LLM_DAILY_USD", "2")
     monkeypatch.setenv("HEARTS_LLM_KEY_DAILY_USD", "1")
     return uuid4()
@@ -178,12 +177,12 @@ def test_threshold_is_logged_once_and_visible_after_insufficient_balance(
     assert str(key) not in json.dumps(run_logs()) and key.hex not in json.dumps(run_logs())
 
 
-def test_legacy_key_balance_keeps_confirmed_spend_and_holds(key, tmp_path):
+def test_legacy_key_balance_keeps_confirmed_spend_and_holds(key, budget_path):
     import sqlite3
 
     day = budget._now().date()
     bucket = f"key_daily:{day}:{key.hex}"
-    with sqlite3.connect(tmp_path / "budget.sqlite") as db:
+    with sqlite3.connect(budget_path) as db:
         db.execute("CREATE TABLE spend (bucket TEXT PRIMARY KEY, amount INTEGER, touched INTEGER)")
         db.execute("CREATE TABLE daily_holds (bucket TEXT PRIMARY KEY, amount INTEGER)")
         db.execute("INSERT INTO spend VALUES (?, ?, unixepoch())", (bucket, NANO))

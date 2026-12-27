@@ -2,30 +2,24 @@
 
 import asyncio
 import json
-import multiprocessing
 import os
-import signal
-import socket
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from dataclasses import replace
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
-import uvicorn
 from fastapi import FastAPI
 from langchain_core.messages import ToolMessage
-from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.store.postgres.aio import AsyncPostgresStore
 
 from app.runtime import runs
 from tools.memory_lab import db
 
-from .test_approval import Bank, call, script, use
+from .crash_server import CANCEL_CUTS, kill_server, server, start_transfer, wait_for
+from .run_helpers import call, script, use
 
 pytestmark = [
     pytest.mark.runtime_db,
@@ -34,149 +28,6 @@ pytestmark = [
         reason="memory_lab db test로 만든 PostgreSQL 필요",
     ),
 ]
-
-CANCEL_CUTS = ["before_marker", "after_marker", "cancel", "after_graph_delete", "after_run_delete"]
-
-
-def decision_app(pipe, calls, cut):
-    from app.playground import app
-
-    def record(action):
-        # 재시작 전후의 호출을 합쳐 센다.
-        with calls.open("a") as out:
-            print(json.dumps([str(action.operation_id), action.arguments]), file=out)
-        if cut == "in_tool":
-            pipe.send(cut)
-
-    bank = Bank()
-    bank.sent = Mock(append=record)
-    bank.block = cut == "in_tool"
-    # 외부 요청을 보낸 뒤 응답을 잃으면 결과를 확인할 수 없는 도구다.
-    spec = replace(bank.spec(recover=False), revise=lambda args, edits: args | edits)
-    model = script([call(amount=3)], "done") if cut else script("done")
-    if cut == "after_tool":
-        invoke = model.ainvoke
-
-        async def block_after_tool(*args, **kwargs):
-            if invoke.await_count:
-                # 두 번째 판단에 들어왔으므로 승인 도구의 결과가 이미 동기 저장됐다.
-                pipe.send(cut)
-                await asyncio.Future()
-            return await invoke(*args, **kwargs)
-
-        model.ainvoke = block_after_tool
-    patch = pytest.MonkeyPatch()
-    if cut not in {"answer_failed", "answer_saved", "answer_resume"}:
-        use(patch, model, spec)
-    if cut == "answer_failed":
-        put = AsyncPostgresStore.aput
-
-        async def fail_answer(store, namespace, key, value, *args, **kwargs):
-            if namespace == runs.RUNS and value.get("answer"):
-                raise TimeoutError
-            await put(store, namespace, key, value, *args, **kwargs)
-
-        patch.setattr(AsyncPostgresStore, "aput", fail_answer)
-    if cut == "answer_saved":
-        check = runs.Run._unsafe_checkpoint
-
-        async def pause_after_answer(run):
-            if run.answer:
-                await asyncio.Future()
-            return await check(run)
-
-        patch.setattr(runs.Run, "_unsafe_checkpoint", pause_after_answer)
-    if cut == "accepted":
-        # 최초 저장 직후부터 모델과 도구를 멈추고 실제 HTTP 응답은 내보낸다.
-        patch.setattr(runs.Run, "_unsafe_checkpoint", asyncio.Event().wait)
-    if cut in {"cancel", "cleanup"}:
-        patch.setattr(AsyncPostgresSaver, "adelete_thread", AsyncMock(side_effect=TimeoutError))
-    if cut in {"before_marker", "after_marker"}:
-        put = AsyncPostgresStore.aput
-
-        async def pause_at_marker(store, namespace, key, value, *args, **kwargs):
-            marker = namespace == runs.RUNS and "terminal" in value
-            if marker and cut == "before_marker":
-                pipe.send("stopped")
-                await asyncio.Future()
-            await put(store, namespace, key, value, *args, **kwargs)
-            if marker and cut == "after_marker":
-                pipe.send("stopped")
-                await asyncio.Future()
-
-        patch.setattr(AsyncPostgresStore, "aput", pause_at_marker)
-    if cut in {"after_graph_delete", "after_run_delete"}:
-        if cut == "after_graph_delete":
-            target, method = AsyncPostgresSaver, "adelete_thread"
-        else:
-            target, method = AsyncPostgresStore, "adelete"
-        delete = getattr(target, method)
-
-        async def pause_after_delete(*args, **kwargs):
-            await delete(*args, **kwargs)
-            pipe.send("stopped")
-            await asyncio.Future()
-
-        patch.setattr(target, method, pause_after_delete)
-    if cut in {"before", "after"} or cut in CANCEL_CUTS:
-        # _execute는 저장 직후 체크포인트를 검사하고 나서 도구를 실행한다.
-        method = "_save" if cut == "before" else "_unsafe_checkpoint"
-        original = getattr(runs.Run, method)
-
-        async def stop_at_decision(run):
-            if run.approval and run.approval.status in {"approved", "rejected"}:
-                pipe.send(cut)
-                await asyncio.Future()  # worker만 멈추고 HTTP 응답은 막지 않는다.
-            return await original(run)
-
-        patch.setattr(runs.Run, method, stop_at_decision)
-    return app
-
-
-def serve(pipe, calls, cut, app_factory):
-    """별도 프로세스에서 실제 승인 API와 시작 시 복원 경로를 사용한다."""
-    url = os.environ[db.TEST_URL]
-    os.environ.clear()
-    os.environ["RUNTIME_DATABASE_URL"] = url
-    app = app_factory(pipe, calls, cut)
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        sock.listen()
-        pipe.send(sock.getsockname()[1])
-        uvicorn.Server(uvicorn.Config(app, log_level="error")).run(sockets=[sock])
-
-
-@contextmanager
-def server(calls, cut=None, *, app_factory=decision_app):
-    ctx = multiprocessing.get_context("spawn")
-    receiver, sender = ctx.Pipe(duplex=False)
-    process = ctx.Process(target=serve, args=(sender, calls, cut, app_factory))
-    process.start()
-    sender.close()
-    try:
-        assert receiver.poll(20), "서버 시작 시간 초과"
-        url = f"http://127.0.0.1:{receiver.recv()}"
-        with httpx.Client(base_url=url, trust_env=False, timeout=10) as client:
-            yield client, process, receiver
-    finally:
-        receiver.close()
-        if process.is_alive():
-            process.terminate()
-            process.join(5)
-        if process.is_alive():
-            process.kill()
-            process.join(5)
-        process.close()
-
-
-def wait_for(client, path, status):
-    deadline = time.monotonic() + 10
-    while True:
-        view = client.get(path).raise_for_status().json()
-        if view["status"] == status:
-            return view["approval"]
-        assert view["status"] == "running" and time.monotonic() < deadline, view["status"]
-        time.sleep(0.02)
 
 
 @pytest.fixture
@@ -246,7 +97,7 @@ def test_phone_report_crash(postgres, tmp_path, cut):
     with server(calls, cut, app_factory=phone_app) as (client, process, receiver):
         start = client.post("/runs", json={"mode": "mock", "message": "전화로 문의"}).json()
         path = "/runs/" + start["run_id"]
-        approval = wait_for(client, path, "waiting_approval")
+        approval = wait_for(client, path, "waiting_approval")["approval"]
         decide_run(client, path, approval, True).raise_for_status()
         phone_path = wait_call(client, approval)
         headers, body = sample_report(phone_path)
@@ -255,9 +106,7 @@ def test_phone_report_crash(postgres, tmp_path, cut):
             assert receiver.poll(10) and receiver.recv() == cut
             if cut.endswith("_end"):
                 response.result().raise_for_status()
-            process.kill()
-            process.join(5)
-            assert process.exitcode == -signal.SIGKILL
+            kill_server(process)
             if cut.endswith("_report"):
                 with pytest.raises(httpx.TransportError):
                     response.result()
@@ -280,8 +129,7 @@ def test_phone_report_crash(postgres, tmp_path, cut):
             # 이미 종료를 확정한 실행은 재개하지 않고 정리한다.
             assert client.get(path).status_code == 404
         else:
-            wait_for(client, path, "completed")
-            view = client.get(path).raise_for_status().json()
+            view = wait_for(client, path, "completed")
             assert view["task_id"] == start["task_id"] and view["message"] == "done"
         if cut == "after_report":
             # 첫 응답이 유실돼도 재전송을 기다리지 않고 기존 실행을 끝낸다.
@@ -298,14 +146,11 @@ def test_crash_after_answer_response(postgres, tmp_path, saved):
         body = {"message": "요일을 직접 입력해서 일정 알려줘", "mode": "mock"}
         start = client.post("/runs", json=body).raise_for_status().json()
         path = "/runs/" + start["run_id"]
-        wait_for(client, path, "waiting_clarification")
-        question = client.get(path).raise_for_status().json()["clarification"]
+        question = wait_for(client, path, "waiting_clarification")["clarification"]
         answer = {"question_id": question["question_id"], "text": "화요일"}
         response = client.post(path + "/answer", json=answer)
         assert response.status_code == (200 if saved else 503)
-        process.kill()
-        process.join(5)
-        assert process.exitcode == -signal.SIGKILL
+        kill_server(process)
 
     (record,) = postgres.execute(
         "SELECT value FROM runtime.store WHERE prefix = 'runs' AND key = %s", (start["run_id"],)
@@ -321,8 +166,7 @@ def test_crash_after_answer_response(postgres, tmp_path, saved):
             assert client.get(path).raise_for_status().json()["clarification"] == question
             assert client.post(path + "/answer", json=answer).status_code == 200
         assert client.post(path + "/answer", json=answer).status_code == 409
-        wait_for(client, path, "completed")
-        result = client.get(path).raise_for_status().json()
+        result = wait_for(client, path, "completed")
         assert result["task_id"] == start["task_id"]
         assert [lookup["input"] for lookup in result["lookups"]] == [{"day": "화요일"}]
         assert result["summary"]["tool_calls"] == 1
@@ -335,9 +179,7 @@ def test_new_run_survives_crash_immediately_after_202(postgres, tmp_path):
     with server(calls, "accepted") as (client, process, _):
         response = client.post("/runs", json=body)
         assert response.status_code == 202
-        process.kill()
-        process.join(5)
-        assert process.exitcode == -signal.SIGKILL
+        kill_server(process)
 
     view = response.json()
     run_id = view["run_id"]
@@ -351,7 +193,7 @@ def test_new_run_survives_crash_immediately_after_202(postgres, tmp_path):
 
     with server(calls, "resume") as (client, _, _):
         path = f"/runs/{run_id}"
-        pending = wait_for(client, path, "waiting_approval")
+        pending = wait_for(client, path, "waiting_approval")["approval"]
         retry = client.post("/runs", json=body)
         assert retry.status_code == 202 and retry.json()["run_id"] == run_id
         assert retry.json()["approval"] == pending
@@ -380,10 +222,7 @@ def test_decision_survives_crash(postgres, tmp_path, approve, cut):
     calls = tmp_path / "calls.jsonl"
     calls.touch()
     with server(calls, cut) as (client, process, receiver):
-        start = client.post("/runs", json={"message": "보내 줘", "mode": "mock"})
-        run_id = start.raise_for_status().json()["run_id"]
-        path = f"/runs/{run_id}"
-        pending = wait_for(client, path, "waiting_approval")
+        run_id, path, pending = start_transfer(client)
         decision = {"approval_id": pending["approval_id"], "approve": approve}
         if approve:
             decision["edits"] = {"memo": "changed"}
@@ -394,9 +233,7 @@ def test_decision_survives_crash(postgres, tmp_path, approve, cut):
             assert client.post(path + "/decision", json=decision).status_code == 409
             if cut != "before":
                 assert request.result(timeout=10).status_code == 200
-            process.kill()
-            process.join(5)
-            assert process.exitcode == -signal.SIGKILL
+            kill_server(process)
             try:
                 response = request.result(timeout=5)
             except (httpx.ReadError, httpx.RemoteProtocolError):
@@ -412,11 +249,11 @@ def test_decision_survives_crash(postgres, tmp_path, approve, cut):
     with server(calls) as (client, _, _):
         current = pending
         if cut == "before":
-            assert wait_for(client, path, "waiting_approval") == pending
+            assert wait_for(client, path, "waiting_approval")["approval"] == pending
             assert calls.read_text() == ""
             assert client.post(path + "/decision", json=decision).status_code == 200
         elif approve and cut != "after_tool":
-            current = wait_for(client, path, "waiting_approval")
+            current = wait_for(client, path, "waiting_approval")["approval"]
             assert current["approval_id"] != pending["approval_id"]
             assert current["status"] == "pending"
             assert current["action"] == saved["approval"]["action"]
@@ -429,7 +266,7 @@ def test_decision_survives_crash(postgres, tmp_path, approve, cut):
             again = {"approval_id": current["approval_id"], "approve": cut == "after"}
             assert client.post(path + "/decision", json=again).status_code == 200
             assert client.post(path + "/decision", json=again).status_code == 409
-        final = wait_for(client, path, "completed")
+        final = wait_for(client, path, "completed")["approval"]
         assert final["status"] == ("rejected" if cut == "in_tool" else expected)
         assert final["approval_id"] == current["approval_id"]
         assert final["action"]["operation_id"] == pending["action"]["operation_id"]
@@ -469,10 +306,7 @@ def test_cancel_survives_crash(postgres, tmp_path, cut):
     calls = tmp_path / "calls.jsonl"
     calls.touch()
     with server(calls, cut) as (client, process, receiver):
-        start = client.post("/runs", json={"message": "보내 줘", "mode": "mock"})
-        run_id = start.raise_for_status().json()["run_id"]
-        path = f"/runs/{run_id}"
-        pending = wait_for(client, path, "waiting_approval")
+        run_id, path, pending = start_transfer(client)
         decision = {"approval_id": pending["approval_id"], "approve": True}
         assert client.post(path + "/decision", json=decision).status_code == 200
         assert receiver.poll(10) and receiver.recv() == cut
@@ -486,9 +320,7 @@ def test_cancel_survives_crash(postgres, tmp_path, cut):
                 # DB에 반영됐어도 저장 응답을 받기 전에는 종료를 공개하지 않는다.
                 expected = "running" if cut in {"before_marker", "after_marker"} else "cancelled"
                 assert client.get(path).raise_for_status().json()["status"] == expected
-            process.kill()
-            process.join(5)
-            assert process.exitcode == -signal.SIGKILL
+            kill_server(process)
 
     record = "SELECT value FROM runtime.store WHERE prefix = 'runs' AND key = %s"
     graph = "SELECT 1 FROM runtime.checkpoints WHERE thread_id = %s"
@@ -499,7 +331,7 @@ def test_cancel_survives_crash(postgres, tmp_path, cut):
     if cut == "before_marker":
         assert saved[0]["approval"]["status"] == "approved"
         with server(calls) as (client, _, _):
-            retry = wait_for(client, path, "waiting_approval")
+            retry = wait_for(client, path, "waiting_approval")["approval"]
             assert retry["recovery_reason"] == "unconfirmed_decision"
             assert client.post(path + "/decision", json=decision).status_code == 409
             assert client.post(path + "/cancel").json()["status"] == "cancelled"

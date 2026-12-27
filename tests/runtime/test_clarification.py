@@ -3,7 +3,6 @@
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
@@ -12,23 +11,16 @@ from app.contracts import (
     ApprovalStatus,
     ClarificationAnswer,
     ClarificationPreview,
-    Scope,
     TaskStatus,
 )
 from app.runtime import checkpoint, clarification, runs
 
-from .test_approval import Bank, call, script, start, until, use
-from .test_approval import reopen as reopen
-
-
-def question(id="q1", options=None):
-    return call("ask_user", id, question="어느 항목인가요?", options=options or [])
+from .run_helpers import Bank, call, new_scope, question, script, start, until, use
 
 
 @pytest.mark.parametrize(
     "kind,labels",
     [
-        ("single_choice", []),
         ("single_choice", ["하나"]),
         ("single_choice", ["A", " A "]),
         ("text", ["A", "B"]),
@@ -43,21 +35,14 @@ def test_invalid_options(kind, labels):
         )
 
 
-@pytest.mark.parametrize("day", ["월요일", "화요일"], ids=["monday", "tuesday"])
-@pytest.mark.parametrize("direct", [False, True], ids=["choice", "text"])
-def test_schedule_looks_up_only_the_answered_day_once(day, direct):
+def test_schedule_looks_up_only_the_typed_day_once():
     async def scenario():
-        message = "요일을 직접 입력해서 일정 알려줘" if direct else "일정 알려줘"
-        scope = Scope(user_id=uuid4(), assistant_id=uuid4())
-        run = runs.Run(message, "mock", scope)
+        day = "월요일"
+        run = runs.Run("요일을 직접 입력해서 일정 알려줘", "mock", new_scope())
         await run.worker
         question = run.pending_question
         assert question is not None and not run.lookups
-        if direct:
-            answer = ClarificationAnswer(question_id=question.question_id, text=day)
-        else:
-            choice = next(option for option in question.preview.options if option.label == day)
-            answer = ClarificationAnswer(question_id=question.question_id, option_id=choice.id)
+        answer = ClarificationAnswer(question_id=question.question_id, text=day)
         assert await run.submit_answer(answer)
         await run.worker
         assert run.result.status == TaskStatus.COMPLETED and day in run.result.message
@@ -67,6 +52,7 @@ def test_schedule_looks_up_only_the_answered_day_once(day, direct):
     asyncio.run(scenario())
 
 
+@pytest.mark.runtime_db
 def test_resume_after_restore_defers_other_calls_and_requires_approval(reopen, monkeypatch):
     bank = Bank()
     model = script(

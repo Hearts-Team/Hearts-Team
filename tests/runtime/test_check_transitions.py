@@ -10,7 +10,7 @@ from app.contracts.operations import ResourceReadError
 from app.runtime import check_requests, checkpoint, router, runs
 
 from .check_fakes import CheckExample
-from .test_approval import call, script, until
+from .run_helpers import call, script, until
 from .test_check_acceptance import body, path, serve
 from .test_check_execution import SLOT, enable_execution, start
 from .test_check_execution import prepare as execution_model

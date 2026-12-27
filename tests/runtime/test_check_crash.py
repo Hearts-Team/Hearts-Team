@@ -12,7 +12,7 @@ from app.contracts.booking import CallEvidence
 from app.runtime import check_execution, checkpoint, runs
 
 from .check_fakes import CheckExample, Pause
-from .test_approval import DATABASE, call
+from .run_helpers import DATABASE, call
 from .test_check_acceptance import body, path, serve
 from .test_check_execution import enable_execution, prepare
 

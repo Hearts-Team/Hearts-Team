@@ -22,7 +22,7 @@ from app.runtime.check_interrupt import (
 from app.runtime.check_selection import CheckSelection
 
 from .check_fakes import CheckExample
-from .test_approval import call, script
+from .run_helpers import call, script
 from .test_proposal_checks import proposal, tools_for
 
 

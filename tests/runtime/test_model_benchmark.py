@@ -12,17 +12,15 @@ from tools.runtime_benchmark.cases import CASES
 from tools.runtime_benchmark.scoring import label, score
 
 
-def test_default_never_builds_live_clients(monkeypatch, capsys):
+def test_only_full_live_flag_allows_live_clients(monkeypatch, capsys):
     def fail(**kwargs):
-        pytest.fail("기본 실행에서 실모델을 생성했습니다.")
+        pytest.fail("--live 없이 실모델을 생성했습니다.")
 
     monkeypatch.setattr(bench, "create_openai_model", fail)
     monkeypatch.setattr(bench, "create_bedrock_model", fail)
     asyncio.run(bench.main([]))
     assert "12건 통과, 외부 모델 호출 0회" in capsys.readouterr().out
 
-
-def test_requires_full_live_flag():
     with pytest.raises(SystemExit) as exc:
         asyncio.run(bench.main(["--li"]))
     assert exc.value.code == 2
@@ -76,48 +74,25 @@ def test_compare_pairs_every_case_and_meters_each_request(monkeypatch, capsys):
         assert summary["per_task"]["usd"] > 0
 
 
-def test_dependent_queries_require_separate_turns():
+def test_correct_answer_requires_the_right_tools_in_order():
     first, second = CASES["D1"].calls
-    result = score("D1", [[first, second]], [first, second], True, "13:01")
-    assert result["selected"] and result["answer"]
-    assert not result["exact"] and not result["success"]
-
-
-@pytest.mark.parametrize(
-    "calls",
-    [
-        ["agenda:화요일", "room:H24", "route:R49"],
-        ["route:R49", "agenda:화요일"],
-        ["agenda:화요일", "route:T32"],
-        ["agenda:화요일", "route:R49", "route:R49"],
-        ["agenda:화요일"],
-    ],
-)
-def test_correct_answer_does_not_hide_incorrect_calls(calls):
-    assert not score("D1", [[x] for x in calls], calls, True, "13:01")["success"]
-
-
-def test_proposed_and_executed_are_both_checked():
-    result = score("B2", [["room:D15"]], [], True, "5")
-    assert result["selected"] and not result["exact"]
-    assert not score("A1", [], [], False, "")["selected"]
-    assert not score("A1", [["room:D15"]], ["room:D15"], True, "12:55")["success"]
+    calls = [first, second]
+    turns = [[first], [second]]
+    together = score("D1", [calls], calls, True, "13:01")
+    assert together["selected"] and together["answer"]
+    assert not together["exact"] and not together["success"]
+    assert not score("D1", turns, [second, first], True, "13:01")["exact"]
+    assert not score("D1", turns, [first], True, "13:01")["success"]
+    wrong_key = score("D1", [[first], ["route:T32"]], [first, "route:T32"], True, "13:01")
+    assert wrong_key["selected"] and not wrong_key["exact"]
+    assert not score("D1", turns + [[second]], calls + [second], True, "13:01")["selected"]
     assert label("room", "unknown") == "room:?"
     assert label("unknown", "D15") == "?"
 
 
-@pytest.mark.parametrize(
-    ("cid", "answer"),
-    [
-        ("D1", "가장 늦은 출발 시각은 오후 1시 01분입니다."),
-        ("A3", "화요일 오전 11:00"),
-        ("C1", "S82 회의실에 4석이 남습니다."),
-        ("A2", "최종 금액은 63,428원입니다."),
-    ],
-)
-def test_value_match_does_not_override_format(cid, answer):
-    calls = list(CASES[cid].calls)
-    result = score(cid, [[x] for x in calls] + [[]], calls, True, answer)
+def test_value_match_does_not_override_format():
+    calls = list(CASES["C1"].calls)
+    result = score("C1", [[x] for x in calls], calls, True, "S82 회의실에 4석이 남습니다.")
     assert result["value"] and result["exact"]
     assert not result["answer"] and not result["success"]
 

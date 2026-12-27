@@ -10,7 +10,7 @@ from app.runtime import check_execution, check_requests, checkpoint, runs
 from app.runtime.check_store import CheckStore
 
 from .check_fakes import CheckExample
-from .test_approval import call, until
+from .run_helpers import call, until
 from .test_check_acceptance import serve
 from .test_check_end_recovery import closed_result
 from .test_check_execution import SLOT, approve, enable_execution, prepare, start, submit_approval

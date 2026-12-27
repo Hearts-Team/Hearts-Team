@@ -13,7 +13,7 @@ from app.runtime.check_selection import CheckSelection
 from app.runtime.grants import review_grant, select_option
 
 from .check_fakes import CheckExample
-from .test_approval import call, script
+from .run_helpers import call, script
 from .test_check_grants import candidate_for
 from .test_proposal_checks import proposal, tools_for
 

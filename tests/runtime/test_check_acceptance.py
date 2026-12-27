@@ -15,7 +15,7 @@ from app.runtime.check_requests import CheckInputs, CheckProviders
 from app.runtime.check_state import identify_target
 
 from .check_fakes import CheckExample, Pause
-from .test_approval import call, script, until
+from .run_helpers import call, script, until
 from .test_check_questions import add_alternative
 from .test_proposal_checks import limits_for, proposal
 from .test_proposal_source import engine as engine

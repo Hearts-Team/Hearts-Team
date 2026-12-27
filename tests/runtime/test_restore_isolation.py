@@ -9,10 +9,10 @@ import pytest
 from app.contracts import ApprovalStatus
 from app.runtime import runs
 
-from .test_approval import Bank, call, script, start, use
-from .test_approval import reopen as reopen
+from .run_helpers import Bank, call, script, start, use
 
 
+@pytest.mark.runtime_db
 def test_bad_records_preserve_original_and_do_not_block_recovery(
     reopen, monkeypatch, caplog, run_logs
 ):

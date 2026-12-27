@@ -1,4 +1,4 @@
-"""Runtime 시험에서 쓰는 외부 합성 대역과 제안 확인 기록의 정리."""
+"""Runtime 공통 픽스처와 제안 확인 시험의 저장 기록 정리."""
 
 import asyncio
 import os
@@ -9,6 +9,16 @@ import pytest
 from psycopg import AsyncConnection
 
 from app.runtime import check_store, checkpoint
+
+from .api_helpers import local_client, shared_proxy
+from .openai_helpers import api as api
+from .run_helpers import reopen as reopen
+
+
+@pytest.fixture
+def client():
+    with local_client() as client:
+        yield client
 
 
 @pytest.fixture
@@ -48,3 +58,34 @@ def check_records(request, monkeypatch):
     if created:
         monkeypatch.setenv("RUNTIME_DATABASE_URL", database)
         asyncio.run(cleanup())
+
+
+@pytest.fixture
+def budget_path(tmp_path, monkeypatch):
+    path = tmp_path / "budget.sqlite"
+    monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(path))
+    return path
+
+
+@pytest.fixture
+def proxy(monkeypatch):
+    monkeypatch.setenv("DEVELOPER_KEYS_ADMIN", "dev1")
+    monkeypatch.delenv("DEVELOPER_KEYS_DATABASE_URL", raising=False)
+    return shared_proxy(monkeypatch)
+
+
+@pytest.fixture
+def engine(monkeypatch, tmp_path):
+    import sqlalchemy as sa
+    from alembic import command
+    from alembic.config import Config
+
+    url = f"sqlite:///{tmp_path}/keys.db"
+    monkeypatch.setenv("MIGRATION_DATABASE_URL", url)
+    command.upgrade(Config("alembic.ini"), "head")
+    store = sa.create_engine(url)
+    monkeypatch.setattr("app.playground.key_database", lambda: store)
+    try:
+        yield store
+    finally:
+        store.dispose()

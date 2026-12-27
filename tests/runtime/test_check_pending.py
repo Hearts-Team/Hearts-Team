@@ -11,7 +11,7 @@ from app.core.config import APPROVAL_TTL
 from app.runtime import checkpoint, router, runs
 
 from .check_fakes import CheckExample
-from .test_approval import call, script
+from .run_helpers import call, script
 from .test_check_acceptance import body, path, serve
 from .test_proposal_checks import limits_for, proposal
 from .test_proposal_source import engine as engine

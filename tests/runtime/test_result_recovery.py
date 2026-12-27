@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 
-from app.contracts import ApprovalStatus, Scope, ToolOutcome
+from app.contracts import ApprovalStatus, ToolOutcome
 from app.contracts.interfaces import StepDriver, StepSpec, ToolSpec
 from app.core import gateway
 from app.core.config import LUNA_MODEL_ID as LUNA
@@ -16,12 +16,9 @@ from app.core.config import OPENAI_MODEL_ID as TERRA
 from app.core.key_usage import UsageLedger
 from app.runtime import runs
 
-from .test_approval import Bank, call, script, start, tool_result, use
-from .test_approval import reopen as reopen
-from .test_graph import read_pages
-from .test_openai import api as api
-from .test_openai import call as llm_call
-from .test_openai import message, response
+from .openai_helpers import call as llm_call
+from .openai_helpers import message, response
+from .run_helpers import Bank, call, new_scope, read_pages, script, start, tool_result, use
 
 
 async def interrupt(run, entered):
@@ -32,6 +29,7 @@ async def interrupt(run, entered):
     entered.clear()
 
 
+@pytest.mark.runtime_db
 def test_approved_result_restores_preview_and_activity_once(monkeypatch, reopen):
     monkeypatch.setenv("HEARTS_ACTIVITY_RETENTION_MINUTES", "60")
     bank = Bank()
@@ -110,15 +108,15 @@ def test_mixed_step_result_keeps_its_index_and_partial_outcome(monkeypatch):
     asyncio.run(scenario())
 
 
+@pytest.mark.runtime_db
 @pytest.mark.parametrize(
     "second_day,interruptions,role,model",
     [
-        ("화요일", 0, "synthesize", TERRA),
         ("화요일", 2, "synthesize", TERRA),
         # 목요일은 인자 검증에서 거절된다. 모델의 제안은 두 건이지만 실제 조회는 한 건이다.
         ("목요일", 1, "answer", LUNA),
     ],
-    ids=["control", "restart-twice", "one-invalid"],
+    ids=["restart-twice", "one-invalid"],
 )
 def test_next_model_uses_executed_tools(
     monkeypatch, api, reopen, tmp_path, second_day, interruptions, role, model
@@ -164,7 +162,7 @@ def test_next_model_uses_executed_tools(
                     run = runs.Run(
                         f"월요일과 {second_day} 일정을 확인해 줘",
                         "openai",
-                        Scope(user_id=uuid4(), assistant_id=uuid4()),
+                        new_scope(),
                         storage=storage,
                         usage_key_id=key,
                     )

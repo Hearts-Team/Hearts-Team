@@ -14,11 +14,28 @@ from app.runtime.check_store import CheckConflict, CheckCorrupt, CheckStore, Tar
 from app.runtime.checkpoint import RUNS, RuntimeStore
 
 from .check_fakes import CheckExample
-from .test_approval import reopen as reopen
+from .run_helpers import DATABASE
 from .test_check_acceptance import body, path, serve
 from .test_check_execution import approve, enable_execution, prepare
 
-pytestmark = pytest.mark.usefixtures("check_records")
+# 메모리 잠금과 PostgreSQL 행 잠금은 서로 다른 경로를 사용한다.
+pytestmark = [
+    pytest.mark.usefixtures("check_records"),
+    pytest.mark.parametrize(
+        "reopen",
+        [
+            "memory",
+            pytest.param(
+                "postgres",
+                marks=[
+                    pytest.mark.runtime_db,
+                    pytest.mark.skipif(not DATABASE, reason="DB 주소 없음"),
+                ],
+            ),
+        ],
+        indirect=True,
+    ),
+]
 
 
 def test_single_check_per_proposal_across_stores(reopen, monkeypatch):
