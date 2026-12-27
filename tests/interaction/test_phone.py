@@ -220,6 +220,123 @@ def test_report_auth_and_replay(client, fake):
     assert client.get(path).json()["result"] == body
 
 
+@pytest.mark.parametrize("committed", [False, True], ids=["write-failed", "ack-lost"])
+def test_report_retry_requires_saved_result(client, fake, monkeypatch, committed):
+    path = prepare(client)
+    client.post(path + "/decision", json={"approve": True}).raise_for_status()
+    headers, body = sample_report(path)
+    service = client.app.state.phone
+    store = service.store
+    put = store.aput
+
+    async def interrupted(self, *args, **kwargs):
+        if committed:
+            await put(*args, **kwargs)
+        raise TimeoutError("private storage error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(store), "aput", interrupted)
+        first = client.post("/kat/result", headers=headers, json=body)
+        assert first.status_code == (200 if committed else 503)
+        assert "private storage error" not in first.text
+        assert client.get(path).json()["result"] == (body if committed else None)
+
+    assert client.post("/kat/result", headers=headers, json=body).status_code == 200
+    restored = PhoneService(service.client)
+    client.portal.call(restored.restore, store)
+    stored = restored.calls[UUID(body["operationId"])]
+    assert stored.view(restored.client).result.model_dump(mode="json") == body
+    assert stored.history_id == "history"
+    assert len(fake.dials) == 1
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_concurrent_reports_wait_for_one_write(client, fake, monkeypatch, disconnect):
+    path = prepare(client)
+    client.post(path + "/decision", json={"approve": True}).raise_for_status()
+    headers, body = sample_report(path)
+    service = client.app.state.phone
+    call = service.calls[UUID(body["operationId"])]
+    put = service.store.aput
+
+    async def scenario():
+        started, release = asyncio.Event(), asyncio.Event()
+        writes = 0
+
+        async def slow_write(self, *args, **kwargs):
+            nonlocal writes
+            writes += 1
+            started.set()
+            await release.wait()
+            await put(*args, **kwargs)
+
+        monkeypatch.setattr(type(service.store), "aput", slow_write)
+        app = FastAPI()
+        app.post("/kat/result")(service.receive)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as api:
+
+            def send(payload):
+                return asyncio.create_task(api.post("/kat/result", headers=headers, json=payload))
+
+            first = send(body)
+            await asyncio.wait_for(started.wait(), 2)
+            retry = send(body)
+            conflict = send(body | {"summary": "다른 결과"})
+            try:
+                if disconnect:
+                    first.cancel()
+                await asyncio.sleep(0)
+                assert not retry.done() and not conflict.done()
+                assert call.view(service.client).result is None
+            finally:
+                release.set()
+            if disconnect:
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+            else:
+                assert (await first).status_code == 200
+            assert (await retry).status_code == 200
+            assert (await conflict).status_code == 409
+            assert writes == 1
+
+    client.portal.call(scenario)
+    assert client.get(path).json()["result"] == body
+    assert len(fake.dials) == 1
+
+
+def test_uncertain_write_survives_status_refresh(client, fake, monkeypatch):
+    path = prepare(client)
+    client.post(path + "/decision", json={"approve": True}).raise_for_status()
+    headers, body = sample_report(path)
+    service = client.app.state.phone
+    store = service.store
+    put = store.aput
+
+    async def lost_ack(self, *args, **kwargs):
+        await put(*args, **kwargs)
+        patch.setattr(type(store), "aget", AsyncMock(side_effect=TimeoutError))
+        raise TimeoutError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(store), "aput", lost_ack)
+        assert client.post("/kat/result", headers=headers, json=body).status_code == 503
+        call = service.calls[UUID(body["operationId"])]
+        assert call.report is None
+
+    # 대기 중 첫 조회까지 실패해도 기존 보고를 복원한 뒤 종료 상태를 기록한다.
+    fake.state = "COMPLETED"
+    committed = client.portal.call(store.aget, phone.CALLS, body["operationId"])
+    with monkeypatch.context() as patch:
+        patch.setattr(phone, "POLL_SECONDS", 0.01)
+        patch.setattr(type(store), "aget", AsyncMock(side_effect=[TimeoutError(), committed]))
+        result = client.portal.call(service.wait_for_result, call)
+    assert result.data["summary"] == body["summary"]
+    stored = client.portal.call(store.aget, phone.CALLS, body["operationId"])
+    assert stored.value["report"] == body
+    assert stored.value["receipt"]["status"] == "COMPLETED"
+
+
 @pytest.mark.parametrize("status", ["NO_ANSWER", "BUSY", "FAILED", "COMPLETED"])
 def test_termination_is_not_confirmation(client, fake, status):
     path = prepare(client)
