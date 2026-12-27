@@ -18,7 +18,7 @@ from app.contracts import (
     TimeWindow,
 )
 from app.contracts.proactivity import ConflictRef
-from app.proactivity.reasoning import Doubt, Findings, find
+from app.proactivity.reasoning import CALENDAR_MAX_AGE, Doubt, Findings, Gap, assess, find
 from app.proactivity.store import Store, metadata
 
 EXAMPLES = Path(__file__).parents[2] / "examples" / "notifications"
@@ -42,6 +42,10 @@ def event(title, start, end, tz=KST):
 def calendar(*events, period=("8 00:00", "30 00:00")):
     window = TimeWindow(start=at(period[0]), end=at(period[1]))
     return CalendarSnapshot(account_id=ACCOUNT, synced_at=NOW, period=window, events=events)
+
+
+def synced(synced_at, *events, **options):
+    return calendar(*events, **options).model_copy(update={"synced_at": synced_at})
 
 
 def visit(start="9 15:00", subject="가상미용실 예약", tz=KST):
@@ -244,3 +248,97 @@ def test_nothing_to_compare():
 def test_a_clock_without_a_zone_is_refused():
     with pytest.raises(TypeError):
         find(visit(), calendar(), NOW.replace(tzinfo=None))
+
+
+MOMENT = timedelta(microseconds=1)
+MEETING = event("팀 회의", "9 14:30", "9 15:30")
+
+
+def test_an_empty_calendar_is_free_but_a_missing_one_is_unknown():
+    assert assess(visit(), calendar(), NOW) == Findings()
+    assert assess(visit(), None, NOW) == Findings(gap=Gap.MISSING)
+
+
+@pytest.mark.parametrize(
+    ("synced_at", "gap"),
+    [
+        (NOW, None),
+        (NOW - CALENDAR_MAX_AGE, None),  # 한도까지는 믿는다
+        (NOW - CALENDAR_MAX_AGE - MOMENT, Gap.STALE),
+        (NOW - timedelta(days=1), Gap.STALE),
+        (NOW + MOMENT, Gap.FUTURE),
+        (NOW + timedelta(days=1), Gap.FUTURE),
+        # 한국 10시는 UTC 1시고 뉴욕의 전날 20시다. 숫자만 비교하면 셋 다 반대로 판단한다.
+        (at("8 01:00", UTC), None),
+        (at("7 20:00", timezone(timedelta(hours=-5))), None),
+        (at("8 09:58", UTC), Gap.FUTURE),
+    ],
+)
+def test_a_calendar_is_trusted_only_for_a_while(synced_at, gap):
+    findings = assess(visit(), synced(synced_at, MEETING), NOW)
+    # 이미 옮겨졌을 수 있는 충돌은 돌려주지 않는다.
+    assert [o.title for o in findings.overlaps] == ([] if gap else ["팀 회의"])
+    assert findings.gap == gap
+    # 비어 있어도 겹치지 않는다고 하지 않는다.
+    assert assess(visit(), synced(synced_at), NOW).gap == gap
+
+
+@pytest.mark.parametrize(
+    ("subject", "start"),
+    [("가상공연 관람", "9 19:00"), ("자동차 정비", "12 09:00"), ("고속버스 탑승", "8 10:01")],
+)
+def test_a_fresh_calendar_that_does_not_reach_the_visit_is_unknown(subject, start):
+    facts = visit(start, subject)
+    short = calendar(period=("8 00:00", "8 10:30"))
+    assert assess(facts, short, NOW) == Findings(gap=Gap.PERIOD)
+    assert assess(facts, calendar(), NOW) == Findings()
+
+
+def test_a_conflict_in_a_fresh_calendar_stands_even_if_the_period_is_cut_short():
+    # 나머지 시간은 모르지만 찾은 충돌은 사실이다.
+    findings = assess(visit(), calendar(MEETING, period=("9 00:00", "9 16:00")), NOW)
+    assert [overlap.title for overlap in findings.overlaps] == ["팀 회의"]
+    assert findings.gap == Gap.PERIOD
+
+
+UNUSABLE = [None, synced(NOW - timedelta(days=1), MEETING), synced(NOW + timedelta(hours=1))]
+
+
+@pytest.mark.parametrize("broken", UNUSABLE, ids=["missing", "stale", "future"])
+def test_calendar_trouble_does_not_hide_a_deadline(broken):
+    due = NotificationFacts(subject="도서 반납", deadline=at("9 18:00"))
+    assert assess(due, broken, NOW) == Findings(deadline=due.deadline)
+    early = NotificationFacts(subject="세금 납부", deadline=at("20 18:00"))
+    assert assess(early, broken, NOW) == Findings(look_again_at=at("19 00:00"))
+    # 예약과 마감이 함께 있으면 마감은 찾고, 예약은 확인하지 못했다고 한다.
+    both = NotificationFacts(subject="공연 예매", starts_at=at("9 19:00"), deadline=at("8 23:59"))
+    findings = assess(both, broken, NOW)
+    assert findings.deadline == both.deadline
+    assert (findings.overlaps, findings.covered) == ((), False)
+
+
+@pytest.mark.parametrize("broken", UNUSABLE, ids=["missing", "stale", "future"])
+def test_a_calendar_that_is_not_needed_is_not_asked_for_again(broken):
+    assert assess(NotificationFacts(subject="포인트 적립 안내"), broken, NOW) == Findings()
+    assert assess(visit("8 10:00"), broken, NOW) == Findings()  # 이미 시작했다
+    assert assess(visit("8 10:01"), broken, NOW).gap
+
+
+def test_examples_with_a_calendar_that_cannot_be_trusted():
+    _, _, dental, received = scene("dental")
+    meeting = event("팀 회의", "9 15:00", "9 16:00")
+    own = event("치과", "9 15:00", "9 15:30")
+    fresh = assess(dental, synced(received, own, meeting), received)
+    assert [overlap.title for overlap in fresh.overlaps] == ["팀 회의"] and fresh.covered
+    yesterday = synced(received - timedelta(days=1), own, meeting)
+    assert assess(dental, yesterday, received) == Findings(gap=Gap.STALE)
+    # 건강검진은 마감만 있어 일정을 받지 못해도 알릴 수 있다.
+    _, _, checkup, received = scene("checkup")
+    assert assess(checkup, None, received) == Findings(deadline=checkup.deadline)
+
+
+def test_find_leaves_the_age_to_the_caller():
+    # Runtime은 자신의 기준으로 확인한 일정을 넘기므로 같은 한도를 두 번 적용하지 않는다.
+    old = synced(NOW - timedelta(days=1), MEETING)
+    findings = find(visit(), old, NOW)
+    assert [overlap.title for overlap in findings.overlaps] == ["팀 회의"] and findings.covered
