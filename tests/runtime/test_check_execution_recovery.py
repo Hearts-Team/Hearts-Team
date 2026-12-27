@@ -1,0 +1,350 @@
+"""발신·수정 진입을 경계로 중단해도 같은 작업이 두 번 실행되지 않는다."""
+
+import asyncio
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.contracts import ToolOutcome
+from app.runtime import check_execution, check_requests, checkpoint, runs
+from app.runtime.check_store import CheckStore
+
+from .check_fakes import CheckExample
+from .test_approval import call, until
+from .test_check_acceptance import serve
+from .test_check_end_recovery import closed_result
+from .test_check_execution import SLOT, approve, enable_execution, prepare, start, submit_approval
+from .test_proposal_checks import limits_for
+from .test_proposal_source import engine as engine
+from .test_proposal_source import stored
+
+
+def test_restart_before_first_entry_reconfirms_only_same_phone_and_choice(monkeypatch, engine):
+    scene, storage = CheckExample(), checkpoint.memory_storage()
+    options = dict(source=stored(engine, scene), execution=enable_execution(scene))
+    model = prepare("문의했습니다.")
+
+    async def scenario():
+        async with serve(monkeypatch, scene, model, storage, **options) as (client, checks):
+            run = await start(client, checks, scene)
+            before = run.approval
+            monkeypatch.setattr(run, "_approved_checkpoint", AsyncMock())
+            await approve(client, run, "inquire_only")
+            assert not run.check.execution.phone.entered_at
+        async with serve(monkeypatch, scene, model, storage, **options) as (_, checks):
+            restored = checks.runs[run.id]
+            await restored.worker
+            assert restored.waiting and restored.approval
+            view = restored.view(booking_v2=True).booking_state
+            assert view.latest_decision.option_id == "inquire_only"
+            assert view.current.reason == "reconfirm"
+            assert view.current.allowed_options == ("inquire_only",)
+            assert not view.current.approval.disclosure_fields and not view.current.calendar_before
+            assert restored.approval.action == before.action
+            assert restored.approval.approval_id != before.approval_id
+            assert restored.approval.expires_at == before.expires_at
+            assert scene.phone.dial_count == 0 and model.ainvoke.await_count == 2
+        async with serve(monkeypatch, scene, model, storage, **options) as (client, checks):
+            same = checks.runs[run.id]
+            assert same.waiting and same.approval == restored.approval
+            await approve(client, same, "inquire_only")
+            state = same.closed_check.execution
+            assert state.finished and scene.phone.dial_count == 1
+            assert scene.resources.update_calls == 0
+            assert state.history[0].decision.decision == view.latest_decision
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+@pytest.mark.parametrize(
+    "stop",
+    [
+        "phone",
+        "lost_marker",
+        "reserved",
+        "calendar",
+        "after_report",
+        "after_request",
+        "lost_ack",
+        "missing_reference",
+    ],
+)
+def test_restart_recovers_entered_action_without_duplicate_send(monkeypatch, stop):
+    scene, storage = CheckExample(), checkpoint.memory_storage()
+    execution = enable_execution(scene)
+    model = prepare([call("update_booking_calendar", "write", **SLOT)], "마쳤습니다.")
+    recover = AsyncMock(wraps=scene.phone.recover)
+    monkeypatch.setattr(scene.phone, "recover", recover)
+
+    async def scenario():
+        paused = asyncio.Event()
+        async with serve(monkeypatch, scene, model, storage, execution=execution) as (
+            client,
+            checks,
+        ):
+            run = await start(client, checks, scene)
+            with monkeypatch.context() as patch:
+                provider, method = {
+                    "calendar": (check_execution, "invoke_calendar"),
+                    "reserved": (check_execution, "verify_calendar"),
+                    "after_report": (check_execution.CheckExecution, "_record_phone"),
+                    "missing_reference": (check_execution.CheckExecution, "_record_phone"),
+                    "after_request": (check_execution, "verify_calendar"),
+                    "lost_ack": (check_execution, "verify_calendar"),
+                }.get(stop, (scene.phone, "invoke"))
+                dispatch = getattr(provider, method)
+
+                async def pause_after(*args, **kwargs):
+                    await dispatch(*args, **kwargs)
+                    paused.set()
+                    await asyncio.Event().wait()
+
+                patch.setattr(provider, method, pause_after)
+                decision = {
+                    "approval_id": str(run.approval.approval_id),
+                    "approve": True,
+                    "option_id": "confirm_within_limits",
+                }
+                assert (
+                    await client.post(f"/api/runs/{run.id}/decision", json=decision)
+                ).status_code == 200
+                await asyncio.wait_for(paused.wait(), 3)
+                assert scene.phone.dial_count == 1
+        assert run.check.execution.suspended_version == run.check.version
+        calls = model.ainvoke.await_count
+        if stop in ("lost_marker", "after_report", "after_request"):
+            # 정상 중단 뒤 첫 복원이 실행 자리를 기다리는 동안 취소 저장 직전에 끊긴다.
+            with monkeypatch.context() as patch:
+                patch.setattr(runs, "MAX_ACTIVE", 1)
+                slot = runs.run_capacity().reserve()
+                try:
+                    async with serve(patch, scene, model, storage, execution=execution) as (
+                        client,
+                        checks,
+                    ):
+                        spent = checks.runs[run.id]
+                        assert not spent._slot.is_set()
+                        assert not spent.check.execution.suspended_version
+                        assert spent.check.version == run.check.version + 1
+                        assert spent.view_version == run.view_version
+                        save = AsyncMock(side_effect=TimeoutError)
+                        patch.setattr(checks.ledger, "save_execution", save)
+                        assert (await client.post(f"/api/runs/{run.id}/cancel")).status_code == 503
+                        save.assert_awaited_once()
+                        assert not spent.check.execution.cancelled
+                finally:
+                    runs.run_capacity().release(slot)
+        if stop == "missing_reference":
+            limits = limits_for(scene).model_copy(update={"disclosures": ()})
+            async with serve(
+                monkeypatch, scene, model, storage, execution=execution, limits=limits
+            ) as (_, checks):
+                closed = await closed_result(checks, run)
+                assert closed.reason == "unverified" and closed.status == "partial_failed"
+                assert closed.booking_result.outcome == "CONFIRMED"
+                assert run.id not in checks.runs and model.ainvoke.await_count == calls
+                assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
+                recover.assert_not_awaited()
+            return
+        if stop == "lost_ack":
+            # 표식 소진이 실제 저장됐어도 직접 성공 응답을 받지 못하면 쓰기를 재개하지 않는다.
+            write = CheckStore.save_execution
+
+            async def lose_marker(*args, **kwargs):
+                saved = await write(*args, **kwargs)
+                if kwargs.get("preserve_ttl"):
+                    raise TimeoutError
+                return saved
+
+            monkeypatch.setattr(CheckStore, "save_execution", lose_marker)
+        async with serve(monkeypatch, scene, model, storage, execution=execution) as (_, checks):
+            readonly = stop in ("lost_marker", "after_report", "after_request", "lost_ack")
+            if readonly:
+                assert run.id not in checks.runs
+            else:
+                await checks.runs[run.id].worker
+            closed = await closed_result(checks, run)
+            state = closed.execution
+            assert state.finished and state.phone.evidence.effect == "rescheduled"
+            assert scene.phone.dial_count == 1
+            assert recover.await_count == int(stop in ("phone", "lost_marker"))
+            if stop in ("reserved", "after_request", "lost_ack"):
+                assert not run.check.execution.calendar.entered_at
+                assert run.check.execution.calendar.action == state.calendar.action
+            if readonly:
+                assert state.blocked == "unclean_restart"
+                assert not (state.calendar and state.calendar.entered_at)
+                assert scene.resources.update_calls == 0 and model.ainvoke.await_count == calls
+                assert closed.status == "partial_failed"
+                assert closed.booking_result.outcome == "CONFIRMED"
+                assert closed.booking_result.calendar == "failed"
+                assert "중단" in closed.booking_result.summary
+            else:
+                assert state.calendar.outcome == ToolOutcome.SUCCEEDED
+                assert scene.resources.update_calls == 1
+
+    asyncio.run(asyncio.wait_for(scenario(), 12))
+
+
+def test_lost_phone_result_write_keeps_entry_for_query_without_new_change(monkeypatch):
+    scene, storage = CheckExample(), checkpoint.memory_storage()
+    execution = enable_execution(scene)
+    model = prepare([call("update_booking_calendar", "write", **SLOT)], "마쳤습니다.")
+    recover = AsyncMock(wraps=scene.phone.recover)
+    monkeypatch.setattr(scene.phone, "recover", recover)
+
+    async def scenario():
+        async with serve(monkeypatch, scene, model, storage, execution=execution) as (
+            client,
+            checks,
+        ):
+            run = await start(client, checks, scene)
+            write = checks.ledger.save_execution
+
+            async def unavailable(*args, target=None, **kwargs):
+                if target and target.phase == "confirmed":
+                    raise TimeoutError
+                return await write(*args, target=target, **kwargs)
+
+            monkeypatch.setattr(checks.ledger, "save_execution", unavailable)
+            await approve(client, run)
+            assert not run.result and not run.closed_check
+            assert run.check.execution.phone.entered_at and not run.check.execution.phone.evidence
+            assert scene.phone.dial_count == 1
+        async with serve(monkeypatch, scene, model, storage, execution=execution) as (_, checks):
+            assert run.id not in checks.runs and model.ainvoke.await_count == 2
+            state = (await closed_result(checks, run)).execution
+            assert state.finished and state.phone.evidence.effect == "rescheduled"
+            assert recover.await_count == scene.phone.dial_count == 1
+            assert state.calendar is None and scene.resources.update_calls == 0
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_unacknowledged_entry_can_only_read_the_original_phone(monkeypatch):
+    scene, storage = CheckExample(), checkpoint.memory_storage()
+    execution = enable_execution(scene)
+    model = prepare(
+        [call("update_booking_calendar", "write", **SLOT)], "결과를 확인하지 못했습니다."
+    )
+    recover = AsyncMock(wraps=scene.phone.recover)
+    monkeypatch.setattr(scene.phone, "recover", recover)
+
+    async def scenario():
+        async with serve(monkeypatch, scene, model, storage, execution=execution) as (
+            client,
+            checks,
+        ):
+            run = await start(client, checks, scene)
+            write = checks.ledger.save_execution
+
+            async def lost_ack(*args, target=None, **kwargs):
+                saved = await write(*args, target=target, **kwargs)
+                if target and target.phase == "entered":
+                    raise TimeoutError
+                return saved
+
+            monkeypatch.setattr(checks.ledger, "save_execution", lost_ack)
+            await approve(client, run)
+            state = run.closed_check.execution
+            assert state.finished and state.phone.entered_at
+            assert state.phone.outcome == ToolOutcome.UNKNOWN
+            recover.assert_awaited_once()
+            assert recover.await_args.args[0].operation_id == state.phone.action.operation_id
+            assert scene.phone.dial_count == scene.resources.update_calls == 0
+            assert state.calendar is None
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+@pytest.mark.parametrize(
+    ("point", "status", "dials", "updates"),
+    [
+        ("entry", "failed", 0, 0),
+        ("phone", "partial_failed", 1, 0),
+        ("calendar", "completed", 1, 1),
+        ("cancel", "cancelled", 1, 0),
+    ],
+)
+def test_execution_commit_and_first_read_lost_recover_in_process(
+    monkeypatch, point, status, dials, updates
+):
+    scene, storage = CheckExample(), checkpoint.memory_storage()
+    execution = enable_execution(scene)
+    model = prepare([call("update_booking_calendar", "write", **SLOT)], "완료")
+    monkeypatch.setattr(check_requests, "RECHECK_SECONDS", 0.01)
+    sent = asyncio.Event()
+    invoke = scene.phone.invoke
+
+    async def hold(action, *, gate):
+        await invoke(action, gate=gate)
+        sent.set()
+        await asyncio.Future()
+
+    if point == "cancel":
+        monkeypatch.setattr(scene.phone, "invoke", hold)
+
+    async def scenario():
+        async with serve(monkeypatch, scene, model, storage, execution=execution) as (
+            client,
+            checks,
+        ):
+            run = await start(client, checks, scene)
+            address = f"/api/runs/{run.id}"
+            write, read = checks.ledger.save_execution, checks.ledger.body
+            lost = None
+            offline = True
+
+            async def lose_ack(*args, **kwargs):
+                nonlocal lost
+                body = await write(*args, **kwargs)
+                state = body["check"]["execution"]
+                if (
+                    lost is None
+                    and {
+                        "entry": state["phone"]["entered_at"],
+                        "phone": state["phone"]["observed_at"],
+                        "calendar": (state["calendar"] or {}).get("observed_at"),
+                        "cancel": state["cancelled"],
+                    }[point]
+                ):
+                    lost = body
+                    raise TimeoutError
+                return body
+
+            async def unavailable(run_id):
+                if lost and offline:
+                    raise ConnectionError
+                return await read(run_id)
+
+            monkeypatch.setattr(checks.ledger, "save_execution", lose_ack)
+            monkeypatch.setattr(checks.ledger, "body", unavailable)
+            await submit_approval(client, run)
+            if point == "cancel":
+                await sent.wait()
+                assert (await client.post(address + "/cancel")).status_code == 503
+            await asyncio.gather(run.worker, return_exceptions=True)
+            await until(lambda: run._slot is None)
+            assert lost and run._pending_execution_write[1] == lost
+            assert run.check.version + 1 == lost["check"]["version"]
+            assert not run.active and not run.result
+            assert (await client.get(address)).status_code == 503
+            calls = model.ainvoke.await_count
+            offline = False
+            # 앱 조회나 서버 재기동 없이 같은 전이와 같은 작업만 대조한다.
+            await until(lambda: run.result)
+            closed = await closed_result(checks, run)
+            assert closed.status == status and not run._pending_execution_write
+            assert closed.execution.cancelled == (point == "cancel")
+            assert (
+                str(closed.execution.phone.action.operation_id)
+                == lost["check"]["execution"]["phone"]["action"]["operation_id"]
+            )
+            assert closed.booking_result.outcome == ("UNKNOWN" if not dials else "CONFIRMED")
+            view = await client.get(address)
+            assert view.status_code == 200 and view.json()["status"] == status
+            assert (await client.post(address + "/cancel")).json() == view.json()
+            assert (scene.phone.dial_count, scene.resources.update_calls) == (dials, updates)
+            assert model.ainvoke.await_count == calls
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))

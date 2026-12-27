@@ -5,6 +5,8 @@ import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -23,7 +25,30 @@ from app.core.quota import QuotaManager
 
 from .activity import ActivityHistory
 
+if TYPE_CHECKING:
+    from .check_state import ClosedCheck
+    from .runs import RunRecord
+
 RUNS = ("runs",)
+
+
+def decode_run_entry(
+    key: str, value: dict, updated_at: datetime
+) -> "RunRecord | ClosedCheck | None":
+    """기존 종료 표시만 삭제 대상으로 분류한다. 서로 섞인 형식은 복구하지 않는다."""
+    from .check_state import ClosedCheck
+    from .runs import RunRecord
+
+    if not isinstance(value, dict):
+        raise ValueError("잘못된 실행 기록입니다.")
+    if "closed_check" in value:
+        if len(value) != 1:
+            raise ValueError("종료 결과와 활성 실행이 섞여 있습니다.")
+        closed = ClosedCheck.model_validate(value["closed_check"])
+        if str(closed.run_id) != key:
+            raise ValueError("다른 실행의 종료 기록입니다.")
+        return closed
+    return RunRecord.for_restore(key, value, updated_at)
 
 
 class RuntimeStore(AsyncPostgresStore):
@@ -91,6 +116,8 @@ class Storage:
     unconfirmed: dict[tuple[Scope, UUID], tuple[UUID, asyncio.TimerHandle]] = field(
         default_factory=dict, repr=False
     )
+    # 메모리 저장소에서 접수 키와 실행 행을 함께 검사하고 한 번에 쓴다.
+    check_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
 
     def remember_unconfirmed(self, scope: Scope, request_id: UUID, run_id: UUID) -> None:
         key = (scope, request_id)

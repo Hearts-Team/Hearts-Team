@@ -31,6 +31,15 @@ class RunProgress(TypedDict):
     search: dict[str, JsonValue] | None
 
 
+class ReviewState(TypedDict):
+    """보완 전에는 요청만 저장한다. 모델 진입 여부는 서버의 동일 실행 기록과 대조한다."""
+
+    version: int
+    unmet: list[str]
+    repair: bool
+    used: bool
+
+
 class AgentState(MessagesState):
     # messages는 LangGraph가 각 노드의 새 메시지를 기존 대화 뒤에 이어 붙인다.
     model_calls: int
@@ -44,6 +53,18 @@ class AgentState(MessagesState):
     # 처리 중인 Approval의 JSON. 결과를 모델에 돌려주면 비운다.
     approval: NotRequired[dict[str, JsonValue] | None]
     clarification: NotRequired[dict[str, JsonValue] | None]
+    # 확인 질문에서만 사용하는 서버의 계정·일정 연결. messages에는 공개 참조만 보낸다.
+    check_selection: NotRequired[dict[str, JsonValue]]
+    check_candidate: NotRequired[dict[str, JsonValue] | None]
+    check_call_id: NotRequired[str | None]
+    # 재개한 중단과 서버가 검증한 후속 요청 한 건의 참조. 실행 권한은 서버에서 다시 읽는다.
+    check_approved: NotRequired[dict[str, str]]
+    authorized_request_ref: NotRequired[str | None]
+    completion_review: NotRequired[ReviewState]
+    # 조건이 바뀌어 실행하지 않은 승인 중단과 원래 호출의 응답을 연결한다.
+    check_discard: NotRequired[dict[str, str]]
+    # clarify가 실제로 응답한 마지막 중단만 기록한다. 답변 원문은 저장하지 않는다.
+    check_reply: NotRequired[dict[str, str | None]]
     question_count: NotRequired[int]
     # 이미 승인을 요청한 도구. 거절하거나 결과를 모르는 요청을 모델이 반복하지 못하게 한다.
     requested: NotRequired[list[str]]

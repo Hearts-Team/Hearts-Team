@@ -59,21 +59,29 @@ class FakeCallAccess:
         *,
         resource_id: str,
         target: TargetCandidate,
+        decided_at: datetime | None = None,
         previous_report: CallEvidence | None = None,
     ) -> bool:
         call = ApprovedCall.model_validate(action.arguments)
+        now = self.now()
+        # 즉시 선택하는 대역은 현재 시각, Runtime은 저장 거래에서 확정한 결정 시각을 쓴다.
+        if decided_at is None:
+            decided_at = now
         if (
             action.scope != self.owner
             or action.operation_id in self._bound
             or decision.approval_id in self._used
-            or not call.matches_choice(view, decision, decided_at=self.now())
+            or not decided_at <= now < call.requirements.dial_before
+            or not call.matches_choice(view, decision, decided_at=decided_at)
             or view.approval.destination != target.destination
             or not target.matches_call(call.requirements)
             or not self.permits(call)
         ):
             return False
         latest = self._latest.get(view.approval.run_id)
-        if view.reason == "alternative":
+        # 대안 승인 뒤 P2 진입 전에 중단되면 재확인 화면에도 P1의 미변경 보고가 필요하다.
+        reconfirm_alternative = view.reason == "reconfirm" and latest is not None
+        if view.reason == "alternative" or reconfirm_alternative:
             if previous_report is None or previous_report.operation_id is None:
                 return False
             prior = self._bound.get(previous_report.operation_id)
@@ -85,7 +93,19 @@ class FakeCallAccess:
                 or not previous_report.supports_alternative(prior.action, call.requirements)
             ):
                 return False
-        elif latest is not None:
+            if reconfirm_alternative:
+                previous = ApprovedCall.model_validate(prior.action.arguments)
+                windows = call.requirements.windows
+                if (
+                    len(windows) != 1
+                    or prior.resource_id != resource_id
+                    or prior.target.refs != target.refs
+                    or previous.disclosures != call.disclosures
+                    or previous.requirements.model_copy(update={"windows": windows})
+                    != call.requirements
+                ):
+                    return False
+        elif latest is not None or previous_report is not None:
             return False
         self._latest[view.approval.run_id] = action.operation_id
         self._bound[action.operation_id] = _Binding(

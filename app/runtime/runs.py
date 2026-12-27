@@ -6,7 +6,7 @@ import logging
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from functools import partial
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID, uuid4
 from weakref import WeakKeyDictionary
 
@@ -16,6 +16,11 @@ from app.contracts import (
     AgentEvent,
     Approval,
     ApprovalStatus,
+    BookingApproval,
+    BookingApprovalView,
+    BookingDecision,
+    BookingResult,
+    BookingViewState,
     Clarification,
     ClarificationAnswer,
     ProgressPreview,
@@ -27,6 +32,8 @@ from app.contracts import (
     TaskStatus,
 )
 from app.contracts.interfaces import ToolSpec
+from app.contracts.operations import ResourceReadError
+from app.contracts.proactivity import StaleProblem
 from app.core import gateway
 from app.core.config import (
     APPROVAL_TTL,
@@ -53,13 +60,50 @@ from app.interaction.voice import VoiceCharacter, VoiceOutput
 from app.memory import conversation
 from app.memory.store import MemoryStore
 
-from .checkpoint import RUNS, RuntimeStore, Storage, memory_storage
+from .check_end import build_closed_check, confirmed_close
+from .check_execution import (
+    CheckExecution,
+    execution_tools,
+    restore_execution,
+    save_execution,
+    suspend_execution,
+)
+from .check_interrupt import (
+    CheckDiscard,
+    CheckInterrupt,
+    CheckReply,
+    approval_reference,
+    discard_consumed,
+    read_interrupt,
+    reply_consumed,
+)
+from .check_selection import CheckSelection
+from .check_state import (
+    ApprovalNotice,
+    CheckReason,
+    CheckRef,
+    CheckState,
+    ClosedCheck,
+    DiscardRecord,
+    check_message,
+    check_task,
+    requires_v2,
+)
+from .check_store import CheckConflict, CheckCorrupt
+from .checkpoint import RUNS, RuntimeStore, Storage, decode_run_entry, memory_storage
+from .completion import CompletionReview, review_completion
 from .demo import DemoModel, schedule_answer, schedule_day, schedule_tool
+from .grants import select_option
 from .graph import AgentRuntime, model_failure
 from .previews import RunPreviews
+from .proposal_source import ResolvedProblem
 from .routing import calculate
 from .state import RunProgress
 from .trace import RunTrace
+
+if TYPE_CHECKING:
+    from .check_decision import DecisionSubmission
+    from .check_requests import CheckRequests
 
 logger = logging.getLogger(__name__)
 Mode = Literal["mock", "openai", "bedrock"]
@@ -72,11 +116,14 @@ class AnswerSaveError(Exception):
     """답변 저장을 확인하기 전에 실행이 중단되거나 저장소 응답을 잃었다."""
 
 
-async def _cleanup(storage: Storage, key: str, log: RunLog | None = None) -> None:
+async def _cleanup(
+    storage: Storage, key: str, log: RunLog | None = None, *, keep_result: bool = False
+) -> None:
     """그래프 삭제가 끝나야 종료 표시를 지운다. 실패하면 다음 기동 때 정리만 재시도한다."""
     try:
         await storage.saver.adelete_thread(key)
-        await storage.store.adelete(RUNS, key)
+        if not keep_result:
+            await storage.store.adelete(RUNS, key)
     except Exception:
         if log is None:
             # 재기동 시 종료 표시에는 원래 task_id가 없다. 실행 ID로 정리 작업을 연결한다.
@@ -87,6 +134,22 @@ async def _cleanup(storage: Storage, key: str, log: RunLog | None = None) -> Non
                 return
             log = RunLog(run_id, run_id)
         log.event("cleanup", "failed", error_code="CLEANUP_FAILED")
+
+
+async def _cleanup_check(checks: "CheckRequests", closed: ClosedCheck, log: RunLog | None = None):
+    if not closed.cleanup_pending:
+        return
+    if closed.format_version == 1:
+        await _cleanup(checks.storage, str(closed.run_id), log, keep_result=True)
+        return
+    try:
+        await checks.storage.saver.adelete_thread(str(closed.run_id))
+        await checks.ledger.update_closed(
+            closed, lambda old, _: old.model_copy(update={"cleanup_pending": False})
+        )
+    except Exception:
+        # 종료 행과 알림 요청을 유지한다. 재기동 시 그래프 정리만 다시 시도한다.
+        logger.warning("제안 확인 그래프 정리 미확정")
 
 
 class RunCapacity:
@@ -139,6 +202,10 @@ class RunView(BaseModel):
     progress_preview: ProgressPreview | None = None
     result_preview: ResultPreview | None = None
     approval: Approval | None = None
+    booking_approval: BookingApproval | None = Field(default=None, exclude_if=lambda v: v is None)
+    booking_state: BookingViewState | None = Field(default=None, exclude_if=lambda v: v is None)
+    booking_result: BookingResult | None = Field(default=None, exclude_if=lambda v: v is None)
+    result_version: int | None = Field(default=None, exclude_if=lambda v: v is None)
     clarification: Clarification | None = None
     frame: int = 0
     jpeg: str | None = None
@@ -175,6 +242,130 @@ class RunRecord(BaseModel):
     search: web_search.SearchPreview | None = None
     # 기존 승인 대기 기록에는 표시 정보가 없다.
     previews: RunPreviews = Field(default_factory=RunPreviews)
+    check: CheckState | None = Field(default=None, exclude_if=lambda v: v is None)
+    view_version: int | None = Field(
+        default=None, strict=True, gt=0, exclude_if=lambda v: v is None
+    )
+
+    def validate_check(self) -> None:
+        state = self.check
+        if state is None:
+            if self.task.source == "proactive" or self.view_version is not None:
+                raise ValueError("확인 실행의 근거가 없습니다.")
+            return
+        if (
+            not self.view_version
+            or self.run_id != state.run_id
+            or self.request_id != state.request_id
+            or self.task != check_task(state.scope, state.task_id)
+            or self.mode != "mock"
+            or self.voice_character is not None
+            or self.memory_plan is not None
+            or self.memory_note is not None
+            or (
+                self.routes
+                and (self.routes.main != "mock" or self.routes.overrides or self.routes.automatic)
+            )
+            or self.bedrock_preset is not None
+            or self.search is not None
+        ):
+            raise ValueError("확인 실행의 소유자나 실행 범위가 다릅니다.")
+        question = self.clarification
+        selection = state.selection
+        binding = selection.binding
+        if binding is None:
+            if state.version != 1 or self.waiting or question or self.answer or self.approval:
+                raise ValueError("확인 실행의 조회 근거가 없습니다.")
+        elif (
+            binding.run_id != state.run_id
+            or binding.task_id != state.task_id
+            or binding.owner != state.scope
+            or binding.digest != state.basis_digest
+        ):
+            raise ValueError("확인 실행의 조회 근거가 다릅니다.")
+        if question and question.status == "pending":
+            if not selection.matches(question) or self.answer is not None:
+                raise ValueError("확인 질문과 선택지가 다릅니다.")
+        elif selection.question_id or selection.option_ids:
+            raise ValueError("질문이 없는 대기 기록입니다.")
+        if self.answer and (
+            not question
+            or question.status != "answered"
+            or self.answer.question_id != question.question_id
+        ):
+            raise ValueError("답변과 질문이 다릅니다.")
+        state.check_history()
+        if state.execution:
+            state.execution.validate_for(state)
+            if state.decision and self.approval != state.execution.approval:
+                raise ValueError("발신 권한과 실행 원본이 다릅니다.")
+        decision = state.decision
+        if bool(state.interrupt_id) != bool(state.call_id) or bool(state.call_id) != bool(
+            self.waiting or self.answer or decision
+        ):
+            raise ValueError("응답할 중단과 호출을 확인할 수 없습니다.")
+        if any(item.reason != "changed" or not item.responded for item in state.discards[:-1]):
+            raise ValueError("처리되지 않은 과거 폐기가 남았습니다.")
+        if old := state.pending_discard:
+            if (
+                old.reason != "changed"
+                or old.transition_id != state.transition_id
+                or self.waiting
+                or self.approval
+                or question
+                or self.answer
+                or not binding
+            ):
+                raise ValueError("폐기 이후 재판단 위치가 다릅니다.")
+        if self.approval:
+            candidate = state.candidate
+            if (
+                self.waiting == bool(decision)
+                or question
+                or self.answer
+                or not candidate
+                or candidate.proposal_id != state.proposal_id
+                or (
+                    not state.execution
+                    and (
+                        candidate.view.reason not in ("initial", "changed")
+                        or candidate.previous_approval_id
+                        != (state.discards[-1].approval_id if state.discards else None)
+                    )
+                )
+                or self.approval.approval_id in {item.approval_id for item in state.discards}
+                or (requires_v2(candidate.view) and not state.supports_v2)
+            ):
+                raise ValueError("확인한 후보와 승인 대기가 다릅니다.")
+            if decision:
+                if (
+                    not decision.decision.approve
+                    or decision.status != self.approval.status
+                    or (not state.execution and decision.transition_id != state.transition_id)
+                    or decision.candidate_version != candidate.candidate_version
+                    or state.approval_notice
+                    or not state.grant
+                    or state.grant
+                    != select_option(candidate, decision.decision, decision.decided_at)
+                ):
+                    raise ValueError("승인 당시의 선택과 저장된 권한이 다릅니다.")
+                original = self.approval.model_copy(update={"status": ApprovalStatus.PENDING})
+                candidate.validate_for(original, selection, self.view_version - 1)
+            else:
+                if state.grant or state.approval_notice != ApprovalNotice.for_approval(
+                    state.scope, self.approval
+                ):
+                    raise ValueError("결정 전 권한이나 알림 기록이 올바르지 않습니다.")
+                candidate.validate_for(self.approval, selection, self.view_version)
+        elif (
+            selection.candidate_id
+            or selection.target_key
+            or state.candidate
+            or state.approval_notice
+            or decision
+            or state.grant
+        ):
+            raise ValueError("승인 대기가 없는 후보입니다.")
 
     @classmethod
     def for_restore(cls, key: str, value: dict, updated_at: datetime) -> "RunRecord | None":
@@ -190,6 +381,7 @@ class RunRecord(BaseModel):
             return None
 
         record = cls.model_validate(value)
+        record.validate_check()
         if str(record.run_id) != key:
             raise ValueError("실행 ID 불일치")
         approval = record.approval
@@ -200,7 +392,7 @@ class RunRecord(BaseModel):
             raise ValueError("실행 대기 상태 불일치")
 
         # 구버전 승인도 마지막 저장 후 30분까지만 허용한다. 재시작으로 기한을 늘리지 않는다.
-        if awaiting_approval:
+        if awaiting_approval and record.check is None:
             deadline = updated_at + APPROVAL_TTL
             if approval.expires_at > deadline:
                 record.approval = approval.model_copy(update={"expires_at": deadline})
@@ -257,6 +449,20 @@ class Run:
         phone: PhoneService | None,
         storage: Storage | None,
     ) -> None:
+        self.check: CheckState | None = None
+        self.checks: CheckRequests | None = None
+        self.closed_check: ClosedCheck | None = None
+        self._pending_end: ClosedCheck | None = None
+        self.view_version: int | None = None
+        self._stored_view_version: int | None = None
+        self.check_reason: CheckReason | None = None
+        self.unsupported_until: datetime | None = None
+        self._restored_stop: CheckInterrupt | None = None
+        self._graph_ended = False
+        self._checking_wait = False
+        self._submission: DecisionSubmission | None = None
+        self._pending_check_write: dict | None = None
+        self._pending_execution_write: tuple[dict, dict] | None = None
         self.id = run_id
         self.task = task
         self.phone = phone
@@ -277,6 +483,8 @@ class Run:
         self._submitting: ClarificationAnswer | None = None
         self.waiting = False
         self.restored = False
+        self._reconfirm_phone = False
+        self._recovery_only = False
         self.expired = False
         self.suspending = False
         self.expiry: asyncio.TimerHandle | None = None
@@ -297,11 +505,50 @@ class Run:
         self._cancellation: asyncio.Task | None = None
 
     @classmethod
+    def from_proposal(
+        cls,
+        state: CheckRef,
+        checks: "CheckRequests",
+        log_key_id: UUID | None = None,
+        usage_key_id: UUID | None = None,
+    ) -> "Run":
+        record = RunRecord(
+            run_id=state.run_id,
+            request_id=state.request_id,
+            task=check_task(state.scope, state.task_id),
+            mode="mock",
+            voice_character=None,
+            approval=None,
+            waiting=False,
+            events=[],
+            lookups=[],
+            trace=None,
+            log_key_id=log_key_id,
+            usage_key_id=usage_key_id,
+            check=state if isinstance(state, CheckState) else None,
+            view_version=state.view_version if isinstance(state, ClosedCheck) else 1,
+        )
+        run = cls.from_record(record, None, checks.storage)
+        run.checks = checks
+        run.restored = False
+        if isinstance(state, ClosedCheck):
+            run.closed_check = state
+            run.restored = True
+            run.result = state.result or TaskResult(
+                task_id=state.task_id,
+                status=state.status,
+                message=check_message(state.status, state.reason, state.execution),
+            )
+        return run
+
+    @classmethod
     def from_record(cls, record: RunRecord, phone: PhoneService | None, storage: Storage) -> "Run":
         """저장된 값만 읽는다. 모든 복원 정보가 유효할 때까지 작업을 예약하지 않는다."""
         run = cls.__new__(cls)
         run._setup(record.run_id, record.task, record.mode, record.voice_character, phone, storage)
         run.request_id = record.request_id
+        run.check = record.check
+        run.view_version = run._stored_view_version = record.view_version
         run.accepted = True
         run.log_key_id = record.log_key_id
         run.usage_key_id = record.usage_key_id
@@ -334,9 +581,11 @@ class Run:
             progress=self,
         )
 
-    def _launch(self, *, restoring: bool = False) -> None:
+    def _launch(
+        self, *, restoring: bool = False, slot: asyncio.Event | None = None, reconcile: bool = False
+    ) -> None:
         previous = self.worker
-        slot = self._slot = run_capacity().reserve()
+        slot = self._slot = slot or run_capacity().reserve()
         self._saved: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
 
         async def execute():
@@ -346,6 +595,10 @@ class Run:
                 if self._ending is not None or self._cancellation is not None:
                     return
             await slot.wait()
+            if reconcile:
+                if await self._can_resume():
+                    await self._close_interrupted_execution()
+                return
             self.trace = self.trace or self._trace()
             self.trace.restoring_decision = restoring
             tracker = self.trace.usage or UsageTracker(log=self.trace.log)
@@ -386,10 +639,18 @@ class Run:
         if self.expired:
             return False
         store = self.storage.store
-        if not self.accepted or self._ending is not None or not isinstance(store, RuntimeStore):
+        if not self.accepted or self._ending is not None:
             return True
         try:
-            present = await store.has_live_run(self.id)
+            if self.checks is not None:
+                body = await self.checks.ledger.body(self.id)
+                present = body is not None and ("closed_check" in body) == (
+                    self.closed_check is not None
+                )
+            elif isinstance(store, RuntimeStore):
+                present = await store.has_live_run(self.id)
+            else:
+                return True
         except Exception:
             return None
         if present or self._ending is not None or self._cancellation is not None:
@@ -446,7 +707,83 @@ class Run:
             return self.clarification
         return None
 
-    def view(self, after: int | None = None) -> RunView:
+    def now(self) -> datetime:
+        return self.checks.providers.now() if self.checks else datetime.now(UTC)
+
+    @property
+    def check_unavailable(self) -> bool:
+        return self.result is None and bool(
+            self._cancellation
+            or self._ending
+            or self._checking_wait
+            or self._submission
+            or self._pending_execution_write
+        )
+
+    @property
+    def saving_approval(self) -> bool:
+        return bool(self._pending_check_write and self._pending_check_write.get("approval"))
+
+    @property
+    def booking_view(self) -> BookingApprovalView | None:
+        if (
+            self.check
+            and self.waiting
+            and self.approval
+            and self.check.candidate
+            and not self._checking_wait
+            and not self._submission
+            and not self._cancellation
+            and not self._ending
+            and not self.expired
+            and not self.suspending
+            and self.now() < self.approval.expires_at
+        ):
+            return self.check.candidate.view
+        return None
+
+    def view(self, after: int | None = None, *, booking_v2: bool = False) -> RunView:
+        current = self.booking_view
+        message = self.result.message if self.result else None
+        if current and not booking_v2 and requires_v2(current):
+            current = None
+            message = "승인 조건을 모두 표시할 수 있는 앱에서 다시 확인해 주세요."
+        state = self.closed_check or self.check
+        decision = state.decision.decision if state and state.decision else None
+        execution = state.execution if state else None
+        if execution:
+            decision = decision or execution.decision.decision
+            if not self.waiting and not self.result:
+                message = "실행 기록을 확인하고 있습니다. 아직 최종 결과를 안내할 수 없습니다."
+        elif decision and not self.result:
+            message = "선택한 승인을 저장했습니다. 아직 전화하거나 일정을 바꾸지 않았습니다."
+        booking_state = (
+            BookingViewState(
+                view_version=self.view_version, current=current, latest_decision=decision
+            )
+            if booking_v2 and self.view_version
+            else None
+        )
+        if self.closed_check and self.result:
+            # 첫 종료 응답과 재시작 뒤 조회에 동일한 최소 결과를 표시한다.
+            previews = RunPreviews()
+            return RunView(
+                run_id=self.id,
+                task_id=self.task.task_id,
+                mode=self.mode,
+                status=self.result.status,
+                message=self.result.message,
+                lookups=[],
+                summary=None,
+                task_preview=previews.task(self.task.source),
+                result_preview=self.closed_check.result_preview
+                or previews.result(self.result.status, None),
+                booking_state=booking_state,
+                booking_result=self.closed_check.booking_result,
+                result_version=self.closed_check.result_version
+                if self.closed_check.result
+                else None,
+            )
         status = TaskStatus.RUNNING
         if self.waiting:
             status = (
@@ -455,7 +792,18 @@ class Run:
                 else TaskStatus.WAITING_APPROVAL
             )
         progress = result = None
-        if self.result is None:
+        if self.result is None and execution and not self.waiting:
+            status = (
+                TaskStatus.VERIFICATION_PENDING
+                if execution.finished or (self._recovery_only and not self.active)
+                else TaskStatus.RUNNING
+            )
+        elif self.result is None and decision and not self.waiting:
+            status = TaskStatus.PENDING
+            progress = ProgressPreview(
+                stage="queued", title="승인을 저장했습니다. 아직 실행하지 않았습니다."
+            )
+        elif self.result is None:
             progress = self.previews.progress(
                 status=status,
                 active=self.active,
@@ -469,7 +817,9 @@ class Run:
                 unknown=bool(self.approval and self.approval.recovery_reason == "unknown_outcome"),
             )
         return RunView(
-            approval=self.approval,
+            approval=self.approval if self.checks is None else None,
+            booking_approval=current.approval if current else None,
+            booking_state=booking_state,
             clarification=self.pending_question,
             task_preview=self.previews.task(self.task.source),
             progress_preview=progress,
@@ -484,7 +834,7 @@ class Run:
             sources=self.sources,
             preview_url=self.preview_url,
             status=status,
-            message=self.result.message if self.result else None,
+            message=message,
             lookups=self.lookups if self.result else [],
             summary=self.summary if self.result else None,
         )
@@ -498,10 +848,13 @@ class Run:
         self.events.append(f"data: {event.model_dump_json(exclude_none=True)}")
         self.changed.set()
 
+    def _event(self, name: str, **fields) -> str:
+        data = json.dumps({"run_id": str(self.id), **fields}, ensure_ascii=False)
+        return f"event: {name}\ndata: {data}"
+
     def _output(self, name: str, **fields) -> None:
         # 검색 미리보기, 답변과 음성은 실행 추적(AgentEvent)에 넣지 않는다.
-        data = json.dumps({"run_id": str(self.id), **fields}, ensure_ascii=False)
-        self.events.append(f"event: {name}\ndata: {data}")
+        self.events.append(self._event(name, **fields))
         self.changed.set()
 
     def _lookup(self, day: str, result: str) -> None:
@@ -531,7 +884,17 @@ class Run:
     async def _stored(self, expected: dict) -> bool | None:
         """쓰기 응답만 유실됐을 수 있다. 같은 ID의 다른 단계는 성공으로 보지 않는다."""
         try:
+            if self.checks is not None:
+                body = await self.checks.ledger.body(self.id)
+                if "closed_check" in expected and self._pending_end:
+                    if latest := confirmed_close(self._pending_end, body):
+                        self._pending_end = latest
+                        return True
+                    return False
+                return body == expected
             saved = await self.storage.store.aget(RUNS, str(self.id))
+        except CheckCorrupt:
+            return False
         except (Exception, asyncio.CancelledError):
             if asyncio.current_task().cancelling():
                 raise
@@ -541,6 +904,9 @@ class Run:
     async def _save(self, record: RunRecord | None = None) -> None:
         async with self._save_lock:
             if self.expired or self._ending is not None or self._cancellation is not None:
+                return
+            if self.check is not None:
+                await self._save_check(record or self._recovery_record())
                 return
             # store에 전달한 쓰기는 worker를 취소해도 진행될 수 있다. 먼저 끝난 뒤 잠금을 넘긴다.
             value = (record or self._recovery_record()).model_dump(mode="json")
@@ -561,6 +927,56 @@ class Run:
                     self.trace.log.event("checkpoint", "failed", error_code="SAVE_FAILED")
                 raise
 
+    async def _save_check(self, record: RunRecord) -> None:
+        # 답변과 대기 상태도 첫 저장과 같은 행에 기록한다. 쓰기 응답만 잃으면 전이를 재실행하지 않는다.
+        version = self.check.version
+        record.check = record.check.model_copy(
+            update={"version": version + 1, "transition_id": uuid4()}
+        )
+        record.validate_check()
+        value = record.model_dump(mode="json")
+        self._pending_check_write = value
+        while True:
+            if (
+                record.waiting
+                and self.now() >= (record.clarification or record.approval).expires_at
+            ):
+                self._pending_check_write = None
+                return
+            write = asyncio.create_task(self.checks.ledger.save(self.id, value, version))
+            try:
+                await asyncio.shield(write)
+                break
+            except (Exception, asyncio.CancelledError) as exc:
+                if asyncio.current_task().cancelling():
+                    await asyncio.gather(write, return_exceptions=True)
+                    raise
+                confirmed = await self._stored(value)
+                if confirmed is None or record.waiting:
+                    if not self._saved.done():
+                        self._saved.set_result(False)
+                    if self._slot is not None:
+                        self._release(self._slot)
+                    while confirmed is None:
+                        await asyncio.sleep(ANSWER_RECHECK_SECONDS)
+                        confirmed = await self._stored(value)
+                if confirmed:
+                    break
+                if isinstance(exc, (CheckConflict, CheckCorrupt)):
+                    self._pending_check_write = None
+                    self.expired = True
+                    self.waiting = False
+                    self.changed.set()
+                    raise
+                if not record.waiting:
+                    self._pending_check_write = None
+                    raise
+                # 그래프 중단은 이미 기록됐다. 모델을 재호출하지 않고 같은 대기만 저장한다.
+                await asyncio.sleep(ANSWER_RECHECK_SECONDS)
+        self.check = record.check
+        self._stored_view_version = record.view_version
+        self._pending_check_write = None
+
     def _saved_events(self, start: int = 0) -> list[str]:
         # 재시작하면 최종 답변을 처음부터 다시 만들므로 전송하던 음성은 저장하지 않는다.
         voice = (
@@ -573,6 +989,8 @@ class Run:
     def _recovery_record(self) -> RunRecord:
         return RunRecord(
             run_id=self.id,
+            check=self.check,
+            view_version=self.view_version,
             request_id=self.request_id,
             task=self.task,
             mode=self.mode,
@@ -642,6 +1060,12 @@ class Run:
         if result.status != TaskStatus.COMPLETED:
             notice = conversation.retry_notice(self.memory_note, self.memory_plan)
             result = result.model_copy(update={"message": result.message + notice})
+        if self.check is not None:
+            result = result.model_copy(
+                update={
+                    "message": check_message(result.status, self.check_reason, self.check.execution)
+                }
+            )
         self._ending = result
         await self._commit_end()
 
@@ -662,9 +1086,52 @@ class Run:
         marker = {"terminal": result.status.value}
         async with self._save_lock:
             try:
-                await self.storage.store.aput(RUNS, key, marker)
-            except Exception:
-                if not await self._stored(marker):
+                if self._submission and self._submission.uncertain:
+                    await self._submission.resolve_before_cancel()
+                if self.result is not None:
+                    return
+                if self.check is not None:
+                    # 취소가 먼저 도착해도 이 실행이 보낸 쓰기만 대조한 뒤 그 버전에서 닫는다.
+                    if pending := self._pending_check_write:
+                        if await self.checks.ledger.body(self.id) == pending:
+                            self.check = CheckState.model_validate(pending["check"])
+                            self._stored_view_version = pending["view_version"]
+                        self._pending_check_write = None
+                    if self._pending_end is None:
+                        ref = self.check.model_dump(include=set(CheckRef.model_fields))
+                        ref.update(version=self.check.version + 1, transition_id=uuid4())
+                        if (
+                            self.check_reason == "stale"
+                            and self.check.candidate
+                            and not self.check.decision
+                        ):
+                            old = DiscardRecord(
+                                approval_id=self.check.candidate.view.approval.approval_id,
+                                candidate_version=self.check.candidate.candidate_version,
+                                interrupt_id=self.check.interrupt_id,
+                                call_id=self.check.call_id,
+                                reason="stale",
+                                transition_id=ref["transition_id"],
+                            )
+                            ref["discards"] = (*self.check.discards, old)
+                        self._pending_end = build_closed_check(
+                            CheckRef.model_validate(ref),
+                            result.status,
+                            self.check_reason,
+                            view_version=self._stored_view_version + 1,
+                            expires_at=await self.checks.ledger.expires_at(self.id),
+                        )
+                    marker = {"closed_check": self._pending_end.model_dump(mode="json")}
+                    await self.checks.ledger.save(self.id, marker, self.check.version)
+                else:
+                    await self.storage.store.aput(RUNS, key, marker)
+            except Exception as exc:
+                stored = await self._stored(marker)
+                if not stored:
+                    if isinstance(exc, (CheckConflict, CheckCorrupt)) and stored is False:
+                        self.expired = True
+                        self.changed.set()
+                        return
                     logger.warning("실행 종료 저장 미확정")
                     # DB 복구 뒤에는 종료 저장만 다시 시도한다. 작업을 다시 시작하지 않는다.
                     if not self.suspending:
@@ -673,6 +1140,13 @@ class Run:
                         )
                     return
 
+        if self._pending_end:
+            self.closed_check, self._pending_end = self._pending_end, None
+            self._ending = result = self.closed_check.result
+        await self._publish_end(result)
+
+    async def _publish_end(self, result: TaskResult) -> None:
+        key = str(self.id)
         # 이벤트와 결과는 같은 이벤트 루프 차례에 공개한다.
         self.trace = self.trace or self._trace()
         self.trace.suspended = False
@@ -680,11 +1154,20 @@ class Run:
             cancelled=result.status == TaskStatus.CANCELLED,
             failure=result.message if result.status == TaskStatus.FAILED else None,
         )
+        if self.closed_check:
+            self.view_version = self.closed_check.view_version
+            self.approval = self.clarification = None
+            self.check = None
         self.result = result
         if self.search and self.search.status == "searching":
             self.search = None  # 검색 도중 취소되면 마지막 조회에서 진행 중으로 보이지 않게 한다.
         self.changed.set()
-        await _cleanup(self.storage, key, self.trace.log)
+        if self.closed_check is not None:
+            self.checks.runs.pop(self.id, None)
+            self.checks.on_result(self.closed_check)
+            await _cleanup_check(self.checks, self.closed_check, self.trace.log)
+        else:
+            await _cleanup(self.storage, key, self.trace.log)
         # 복원 대상에서 빠진 뒤 한 번만 남긴다. 내역 저장 실패로 실행을 재시도하지 않는다.
         try:
             await self.storage.activities.record(
@@ -700,7 +1183,8 @@ class Run:
 
     def _can_answer_directly(self) -> bool:
         return (
-            self.routes.automatic
+            self.check is None
+            and self.routes.automatic
             and not self.restored
             and self.voice_character is None
             and not conversation.enabled()
@@ -788,7 +1272,7 @@ class Run:
             if self._submitting is not None:
                 if not await self._save_answer(self._submitting):
                     return
-            else:
+            elif self.check is None:
                 await self._save()
             if self._cancellation is not None or self._ending is not None:
                 return
@@ -798,6 +1282,54 @@ class Run:
                 self.storage.forget_unconfirmed(self.task.scope, self.request_id)
             self.accepted = True
             if self.suspending:
+                return
+            if self._restored_stop is not None:
+                stop, self._restored_stop = self._restored_stop, None
+                await self._save_wait(stop=stop, approval=stop.approval)
+                return
+            if self.check and (self.check.decision or self.check.execution):
+                try:
+                    await self._approved_checkpoint()
+                except Exception as exc:
+                    if self._pending_execution_write:
+                        return
+                    if not self.check or not self.check.execution:
+                        raise
+                    execution = self.check.execution
+                    if (
+                        self._reconfirm_phone
+                        and not execution.phone.entered_at
+                        and not self.suspending
+                        and not self._pending_check_write
+                        and isinstance(exc, ValueError)
+                        and not isinstance(exc, CheckCorrupt)
+                    ):
+                        if self.now() >= execution.approval.expires_at:
+                            await self.expire_unsent()
+                        else:
+                            self.check_reason = "unverified"
+                            await self._finish(
+                                TaskStatus.FAILED, "기존 발신 조건을 확인하지 못했습니다."
+                            )
+                        return
+                    if (
+                        not self.suspending
+                        and not self._cancellation
+                        and not self._ending
+                        and not self._pending_check_write
+                        and not self.waiting
+                        and execution.phone.observed_at
+                        and (not execution.calendar or execution.calendar.observed_at)
+                        and not isinstance(exc, (CheckConflict, CheckCorrupt))
+                    ):
+                        # 이미 저장된 외부 결과가 있다면 그래프의 마지막 단계 오류로 지우지 않는다.
+                        self.check_reason = "error"
+                        await self._finish(TaskStatus.FAILED, "저장한 작업 근거를 확인했습니다.")
+                        return
+                    # 진입 뒤 저장 장애는 종료 근거가 아니다. 최신 R과 중단을 남겨
+                    # 재시작 때 같은 작업을 조회한다. 정상 중단 표식을 발급하지 않는다.
+                    self._recovery_only = True
+                    logger.warning("승인 실행 기록 대조 필요 (%s)", type(exc).__name__)
                 return
             if reason := await self._unsafe_checkpoint():
                 await self._finish(TaskStatus.FAILED, reason)
@@ -816,8 +1348,22 @@ class Run:
                     await self._finish(TaskStatus.COMPLETED, value)
                     return
             # SDK 인증 확인 중에도 다른 요청과 취소를 처리할 수 있게 한다.
-            model = await asyncio.to_thread(build_model, self.bedrock_preset or self.mode)
-            tools, rules = self._tools()
+            if self.check is not None:
+                tools = await self.checks.tools_for(self)
+                self.trace.raise_if_stopped()
+                if self.check.version == 1:
+                    # 모델 진입 전에 조회 범위를 고정한다. 그래프가 유실돼도 최초 접수로 오인하지 않는다.
+                    await self._save()
+                    if self._cancellation or self.suspending or self.expired:
+                        return
+                    if self._slot is None:
+                        await self._reacquire()
+                        if not await self._can_resume():
+                            return
+                model, rules = self.checks.providers.mock_model(), []
+            else:
+                model = await asyncio.to_thread(build_model, self.bedrock_preset or self.mode)
+                tools, rules = self._tools()
             # 단일 가상 일정에는 공공데이터 후보 검색용 임베딩도 필요하지 않다.
             if (
                 self.mode != "mock"
@@ -862,6 +1408,10 @@ class Run:
                 answer_rules=self._search_answer_rules,
                 checkpointer=self.storage.saver,
                 allow_clarification=True,
+                check_selection=self.check.selection if self.check else None,
+                check_review=self._review_check if self.check else None,
+                check_now=self.now,
+                check_view_version=(self.view_version or 1) + 1,
                 throttle_delays=BEDROCK_THROTTLE_DELAYS if self.mode != "mock" else (),
             )
             output = (
@@ -881,6 +1431,8 @@ class Run:
                     answer_stream=output if self.mode != "mock" else None,
                     decision=self.approval,
                     clarification_answer=self.answer,
+                    check_reply=self._check_reply(),
+                    check_discard=self._check_discard(),
                 )
                 if output and self.mode == "mock" and result.status == TaskStatus.COMPLETED:
                     output.feed(result.message)
@@ -891,6 +1443,18 @@ class Run:
                     await output.cancel()
             self.trace.raise_if_stopped()
             self.answer = None
+            if self.check and (discard := self._check_discard()):
+                snapshot = await agent.graph.aget_state(agent._thread(self.id))
+                if discard_consumed(snapshot, self.id, discard):
+                    self.check.mark_responded()
+            if self.check and result.status in (
+                TaskStatus.WAITING_CLARIFICATION,
+                TaskStatus.WAITING_APPROVAL,
+            ):
+                stop = await agent.pending_check(self.id)
+                self.trace.raise_if_stopped()
+                await self._save_wait(stop=stop, approval=stop.approval)
+                return
             if result.status == TaskStatus.WAITING_CLARIFICATION:
                 question = await agent.pending_clarification(self.id)
                 self.trace.raise_if_stopped()
@@ -911,7 +1475,19 @@ class Run:
                 self._wait_for_input()
                 await self._save()
                 return
+            if self.check and result.status == TaskStatus.COMPLETED:
+                if not self._review_check().unmet:
+                    self.check_reason = "unsupported"
+                    await self._finish(TaskStatus.COMPLETED, "지원 여부를 확인했습니다.")
+                    return
+                # 모델이 확인 여부나 실행 성공을 단정해도 검증된 후보가 없으면 완료로 알리지 않는다.
+                self.check_reason = "unverified"
+                await self._finish(TaskStatus.FAILED, "처리 근거가 부족합니다.")
+                return
             await self._complete(result)
+        except StaleProblem as exc:
+            self.check_reason = "resolved" if isinstance(exc, ResolvedProblem) else "stale"
+            await self._finish(TaskStatus.CANCELLED, "검토한 조건이 달라졌습니다.")
         except asyncio.CancelledError:
             if self.accepted and not self.suspending and self._cancellation is None:
                 await self._finish(TaskStatus.CANCELLED, "실행을 중지했습니다.")
@@ -936,17 +1512,314 @@ class Run:
         finally:
             self.jpeg = None
 
+    def _review_check(self) -> CompletionReview:
+        # 승인 전에는 확인 자체의 근거만 대조한다. 모델의 종료 문장은 증거로 쓰지 않는다.
+        unsupported = self.unsupported_until and self.now() < self.unsupported_until
+        return review_completion(
+            version=self.check.version, facts={"check": "met" if unsupported else "unknown"}
+        )
+
+    @property
+    def dial_expired(self) -> bool:
+        return bool(
+            self.check
+            and self.check.grant
+            and not (self.check.execution and self.check.execution.phone.entered_at)
+            and self.now() >= self.check.grant.phone.requirements.dial_before
+        )
+
+    async def expire_unsent(self):
+        if not (self._ending or self._cancellation or self.result):
+            self.check_reason = "expired"
+            await self._finish(TaskStatus.CANCELLED, "발신 시간이 지났습니다.")
+
+    async def _approved_checkpoint(self) -> None:
+        """승인된 중단에서 같은 그래프를 이어 간다. 최종 판정 전에는 결과를 공개하지 않는다."""
+        self._recovery_record().validate_check()
+        execution = self.check.execution
+        if not execution or not self.checks.providers.execution:
+            return
+        if execution.finished:
+            await self._finish(TaskStatus.COMPLETED, "처리 근거를 확인했습니다.")
+            return
+        if execution.cancelled:
+            await self._finish(TaskStatus.CANCELLED, "실행을 중지했습니다.")
+            return
+        if self.dial_expired:
+            await self.expire_unsent()
+            return
+        if self._reconfirm_phone and (
+            not self.check.supports_v2 or self.now() >= execution.approval.expires_at
+        ):
+            self.check_reason = "expired" if self.check.supports_v2 else "display"
+            await self._finish(TaskStatus.CANCELLED, "재확인하지 못했습니다.")
+            return
+        engine = CheckExecution(self)
+        tools = execution_tools(engine)
+        self.previews.register(tools)
+        agent = AgentRuntime(
+            self.checks.providers.mock_model(),
+            tools=tools,
+            routes=self.routes,
+            checkpointer=self.storage.saver,
+            allow_clarification=True,
+            check_selection=self.check.selection,
+            check_now=self.now,
+            check_view_version=self.view_version + 1,
+            check_execution=engine,
+        )
+        self._event_offset = len(self.events)
+        result = await agent.run(
+            self.task,
+            trace=self.trace,
+            finish_trace=False,
+            clarification_answer=self.answer,
+            check_reply=self._check_reply(),
+        )
+        self.trace.raise_if_stopped()
+        if result.status in (TaskStatus.WAITING_CLARIFICATION, TaskStatus.WAITING_APPROVAL):
+            stop = await agent.pending_check(self.id)
+            await self._save_wait(stop=stop, approval=stop.approval)
+            return
+        await engine.finish()
+        if result.status == TaskStatus.FAILED:
+            self.check_reason = "error"
+        await self._finish(result.status, "저장한 작업 근거를 확인했습니다.")
+
+    def _check_discard(self) -> CheckDiscard | None:
+        if self.check and (old := self.check.pending_discard):
+            return CheckDiscard(old.approval_id, old.interrupt_id, old.call_id, old.transition_id)
+        return None
+
+    def _check_reply(self) -> CheckReply | None:
+        if self.check and self.answer:
+            return CheckReply(self.check.interrupt_id, self.check.call_id, self.clarification)
+        return None
+
+    async def restore_check(self, reader: AgentRuntime) -> None:
+        """실행 행과 그래프의 우선순위를 정한다. 확인 없이 모델·도구를 재호출하지 않는다."""
+        snapshot = await reader.graph.aget_state(reader._thread(self.id))
+        state = self.check
+        if not snapshot.values:
+            if self.waiting or self.answer or state.version != 1:
+                raise ValueError("확인 실행의 체크포인트가 사라졌습니다.")
+            return
+        if not state.selection.binding:
+            raise ValueError("그래프를 시작한 확인 기록이 없습니다.")
+        if "execute" in snapshot.next and not state.execution:
+            raise ValueError("확인 단계에서 실행을 복원할 수 없습니다.")
+        if state.discards:
+            old = state.discards[-1]
+            discard = CheckDiscard(
+                old.approval_id, old.interrupt_id, old.call_id, old.transition_id
+            )
+            if not discard_consumed(snapshot, self.id, discard):
+                if old.responded:
+                    raise ValueError("폐기된 중단으로 되돌아갈 수 없습니다.")
+                return
+            if snapshot.interrupts:
+                state.mark_responded()
+        if reply := self._check_reply():
+            if not reply_consumed(snapshot, self.id, self.answer, state.selection, reply):
+                return
+        if not snapshot.interrupts:
+            if not snapshot.next and not self.waiting:
+                review = snapshot.values.get("completion_review")
+                selection = CheckSelection.model_validate(snapshot.values.get("check_selection"))
+                if (
+                    selection.binding != state.selection.binding
+                    or snapshot.values.get("authorized_request_ref")
+                    or snapshot.values.get("approval")
+                    or snapshot.values.get("clarification")
+                    or (
+                        review
+                        and (
+                            not isinstance(review, dict)
+                            or review.get("repair") is not False
+                            or type(review.get("version")) is not int
+                            or not 0 < review["version"] <= state.version
+                            or not isinstance(review.get("unmet"), list)
+                        )
+                    )
+                ):
+                    raise ValueError("완료된 그래프와 저장한 실행의 범위가 다릅니다.")
+                if not state.execution:
+                    if (
+                        not review
+                        or review["version"] != state.version
+                        or state.decision
+                        or snapshot.values.get("check_approved")
+                        or review["unmet"] not in ([], ["check"])
+                    ):
+                        raise ValueError("완료된 확인의 근거가 없습니다.")
+                    self.check_reason = (
+                        "unverified"
+                        if review["unmet"] or snapshot.values.get("failure")
+                        else "unsupported"
+                    )
+                    self._graph_ended = True
+                    return
+                execution = state.execution
+                expected = approval_reference(
+                    execution.approval,
+                    execution.candidate,
+                    execution.interrupt_id,
+                    execution.phone.call_id,
+                )
+                if snapshot.values.get("check_approved") != expected or not (
+                    execution.finished or review or snapshot.values.get("failure")
+                ):
+                    raise ValueError("완료된 그래프와 마지막 승인 근거가 다릅니다.")
+                if snapshot.values.get("failure"):
+                    self.check_reason = "error"
+                self._graph_ended = True
+            if self.waiting or (state.decision and not state.execution):
+                raise ValueError("대기를 입증하는 그래프 중단이 없습니다.")
+            return
+        stop = read_interrupt(snapshot, self.id)
+        binding = stop.selection.binding
+        if (
+            binding.task_id != self.task.task_id
+            or binding.owner != self.task.scope
+            or binding.digest != state.basis_digest
+        ):
+            raise ValueError("다른 확인 실행의 중단입니다.")
+        if state.execution and not self.waiting and state.interrupt_id != stop.interrupt_id:
+            if stop.candidate:
+                state.execution.check_followup(stop.candidate)
+            self._restored_stop = stop
+            return
+        if self.waiting or state.decision:
+            original = self.approval
+            if state.decision:
+                original = original.model_copy(update={"status": ApprovalStatus.PENDING})
+            if (
+                stop.interrupt_id != state.interrupt_id
+                or stop.call_id != state.call_id
+                or stop.selection != state.selection
+                or stop.candidate != state.candidate
+                or stop.approval != original
+                or stop.clarification != self.clarification
+            ):
+                raise ValueError("확인 대기와 그래프 중단이 다릅니다.")
+            return
+        if (
+            self.answer
+            and stop.clarification
+            and self.answer.question_id == stop.clarification.question_id
+        ):
+            raise ValueError("답변을 저장한 질문의 중단 ID가 변경됐습니다.")
+        # 그래프 저장 직후 실행 행을 쓰기 전에 멈췄다. 그래프를 재실행하지 않는다.
+        self._restored_stop = stop
+        self.answer = None
+
+    async def _save_wait(self, *, stop: CheckInterrupt, approval: Approval | None) -> None:
+        """그래프의 원래 중단만 저장하고 확인 뒤 한 번 공개한다."""
+        question = stop.clarification
+        if approval != stop.approval or stop.selection.binding.digest != self.check.basis_digest:
+            raise ValueError("확인 대기와 접수 근거가 다릅니다.")
+        if stop.candidate and requires_v2(stop.candidate.view) and not self.check.supports_v2:
+            self.check_reason = "display"
+            await self._finish(TaskStatus.FAILED, "승인 범위를 표시할 수 없습니다.")
+            return
+        state = self.check.model_copy(
+            update={
+                "selection": stop.selection,
+                "decision": None,
+                "grant": None,
+                "interrupt_id": stop.interrupt_id,
+                "call_id": stop.call_id,
+                "candidate": stop.candidate,
+                "approval_notice": ApprovalNotice.for_approval(self.task.scope, approval)
+                if approval
+                else None,
+            }
+        )
+        record = self._recovery_record().model_copy(
+            update={
+                "waiting": True,
+                "clarification": question,
+                "approval": approval,
+                "check": state,
+                "answer": None,
+                "view_version": self.view_version + 1,
+            }
+        )
+        record.validate_check()
+        if not await self._valid_wait(record):
+            return
+        await self._save(record)
+        if self._cancellation or self._ending or self.expired or self.suspending:
+            return
+        if self.check.transition_id != record.check.transition_id:
+            self.check_reason = "expired"
+            await self._finish(TaskStatus.CANCELLED, "응답 시간이 지났습니다.")
+            return
+        if not await self._valid_wait(record):
+            return
+        self.view_version = record.view_version
+        self.answer = None
+        self.clarification, self.approval = question, approval
+        self._wait_for_input()
+        if approval and self.checks.delivery:
+            self.checks.delivery.wake()
+        if question:
+            self._output("clarification", question_id=str(question.question_id))
+        else:
+            self._output("approval", approval_id=str(approval.approval_id))
+
+    async def _valid_wait(self, record: RunRecord) -> bool:
+        """외부 조회 중에는 저장 잠금을 잡지 않는다. 불명확하면 같은 후보만 재검사한다."""
+        deadline = (record.clarification or record.approval).expires_at
+        while not (self.expired or self.suspending or self._cancellation or self._ending):
+            if self.now() >= deadline:
+                self.check_reason = "expired"
+                await self._finish(TaskStatus.CANCELLED, "응답 시간이 지났습니다.")
+                return False
+            if not record.approval:
+                return True
+            try:
+                await self.checks.verify_candidate(self, record.check)
+            except (ResourceReadError, TimeoutError, ConnectionError):
+                self._checking_wait = True
+                if self._slot is not None:
+                    self._release(self._slot)
+                await asyncio.sleep(ANSWER_RECHECK_SECONDS)
+                continue
+            self._checking_wait = False
+            if self.now() < deadline:
+                return not (self.expired or self.suspending or self._cancellation or self._ending)
+        return False
+
+    async def close_wait(self, reason: CheckReason, approval_id: UUID | None = None):
+        # 저장 중에는 행 잠금 이후의 시각이 기준이다. 이전 타이머로 새 대기를 닫지 않는다.
+        if self._submission or (
+            approval_id and (not self.approval or self.approval.approval_id != approval_id)
+        ):
+            return
+        if self.check and self.waiting and not self.submitting_answer:
+            self.check_reason = reason
+            await self.cancel()
+
     def _wait_for_input(self) -> None:
         self.waiting = True
         if self._slot is not None:
             self._release(self._slot)
         if question := self.pending_question:
-            seconds = (question.expires_at - datetime.now(UTC)).total_seconds()
+            seconds = (question.expires_at - self.now()).total_seconds()
             self.expiry = asyncio.get_running_loop().call_later(
                 max(0, seconds), self._expire_question
             )
             return
-        seconds = (self.approval.expires_at - datetime.now(UTC)).total_seconds()
+        seconds = (self.approval.expires_at - self.now()).total_seconds()
+        if self.check is not None:
+            self.expiry = asyncio.get_running_loop().call_later(
+                max(0, seconds),
+                lambda aid=self.approval.approval_id: asyncio.create_task(
+                    self.close_wait("expired", aid)
+                ),
+            )
+            return
         self.expiry = asyncio.get_running_loop().call_later(
             max(0, seconds), self.decide, ApprovalStatus.EXPIRED
         )
@@ -955,6 +1828,8 @@ class Run:
         if not (question := self.pending_question):
             return
         self.waiting = False
+        if self.check:
+            self.check_reason = "expired"
         self.clarification = question.model_copy(update={"status": "expired"})
         if self.trace:
             self.trace.log.event("clarification", "expired", call_id=question.question_id)
@@ -1003,20 +1878,25 @@ class Run:
         record = self._recovery_record().model_copy(
             update={"waiting": False, "clarification": answered, "answer": answer}
         )
+        if self.check is not None:
+            selection = self.check.selection.answered(answer)
+            record.check = self.check.model_copy(update={"selection": selection})
+            record.view_version = self.view_version + 1
         try:
             await self._save(record)
         except (Exception, asyncio.CancelledError):
             if asyncio.current_task().cancelling():
                 raise
-            if not await self._check_answer_write(record):
+            if self.check is not None or not await self._check_answer_write(record):
                 self._submitting = None
-                if self._cancellation is None and not self.suspending:
+                if self._cancellation is None and not self.suspending and not self.expired:
                     self._wait_for_input()  # 원래 expires_at이 지났으면 즉시 만료된다.
                 return False
 
         if self._cancellation is not None or self.suspending:
             return False
         self.waiting = False
+        self.view_version = record.view_version
         self.clarification = answered
         self.answer = answer
         self._submitting = None
@@ -1030,10 +1910,14 @@ class Run:
         question = self.pending_question
         if not question or question.question_id != answer.question_id or self.submitting_answer:
             return False
-        if datetime.now(UTC) >= question.expires_at:
+        if self.now() >= question.expires_at:
             self._expire_question()
             return False
         question.resolve(answer)
+        if self.check is not None:
+            self.check.selection.answered(answer)
+            if answer.text:
+                answer = answer.model_copy(update={"text": "추가 정보 수신"})
         self.expiry.cancel()
         self._submitting = answer
         self._launch()
@@ -1041,9 +1925,21 @@ class Run:
             raise AnswerSaveError
         return True
 
+    async def submit_check_decision(
+        self, decision: BookingDecision, *, booking_v2: bool
+    ) -> RunView:
+        from .check_decision import DecisionSubmission
+
+        return await DecisionSubmission(self, decision).submit(booking_v2=booking_v2)
+
     def decide(self, status: ApprovalStatus, edits: dict[str, str] | None = None) -> bool:
         """기다리던 승인안에 결정을 한 번만 적용하고 실행을 이어 간다."""
-        if not self.waiting or self.pending_question or self.approval is None:
+        if (
+            self.check is not None
+            or not self.waiting
+            or self.pending_question
+            or self.approval is None
+        ):
             return False
         action = self.approval.action
         if edits is not None:
@@ -1072,6 +1968,72 @@ class Run:
         self._launch()
         return True
 
+    def defer_execution_write(self, before: dict, written: dict) -> None:
+        """저장 응답과 직후 조회를 모두 잃었다. 이 전이만 대조하고 새 전송은 금지한다."""
+        self._recovery_only = True
+        self._pending_execution_write = before, written
+        self.checks._track(self._recover_execution_write())
+
+    def _isolate_execution(self, expected: dict) -> None:
+        self.checks.quarantine(self.id, expected)
+        self._pending_execution_write = None
+        self.expired = True
+        self.changed.set()
+
+    async def _recover_execution_write(self) -> None:
+        # 원래 작업과 취소가 모두 잠금을 놓은 뒤 한 번만 복구한다. 대기 중에는 실행 자리를 쓰지 않는다.
+        before, written = self._pending_execution_write
+        while await self.checks._retry_due():
+            if self.expired or self.suspending or self._ending or self.result:
+                return
+            if any(t and not t.done() for t in (self.worker, self._cancellation)):
+                continue
+            async with self._save_lock:
+                try:
+                    body = await self.checks.ledger.body(self.id)
+                    # 버전만 맞는 다른 전이나 다른 작업을 이 실행의 결과로 채택하지 않는다.
+                    if body is not None and body != written and body != before:
+                        raise CheckCorrupt("실행 저장의 전이가 다릅니다.")
+                    if not body or not await self.checks.ledger.verify_history(self.id, body):
+                        self._pending_execution_write = None
+                        self.expired = True
+                        self.changed.set()
+                        return
+                    record = RunRecord.model_validate(body)
+                    record.validate_check()
+                except (ValueError, CheckConflict):
+                    self._isolate_execution(written)
+                    return
+                except Exception:
+                    continue
+                if self.expired or self.suspending or self.checks._closing:
+                    return
+                self.check = record.check
+                self._stored_view_version = record.view_version
+                self._pending_execution_write = None
+                self.changed.set()
+            if self._cancellation or self.check.execution.cancelled:
+                await self.cancel()
+            else:
+                self._launch(reconcile=True)
+            return
+
+    async def _close_interrupted_execution(self) -> None:
+        """저장된 진입의 결과만 읽는다. 모델 재개나 미진입한 후속 작업은 허용하지 않는다."""
+        if not self.check.execution.finished:
+            try:
+                engine = CheckExecution(self)
+                await engine.reconcile_cancelled()
+                await engine.finish()
+            except Exception as exc:
+                if self._pending_execution_write or self._cancellation:
+                    return
+                if isinstance(exc, (ValueError, CheckConflict)):
+                    self._isolate_execution(self._recovery_record().model_dump(mode="json"))
+                    return
+                logger.warning("중단 작업의 종료 표식 미확인 (%s)", type(exc).__name__)
+        await self._finish(TaskStatus.COMPLETED, "저장한 작업 근거를 확인했습니다.")
+
     async def cancel(self) -> None:
         if self.result is not None:
             # SSE에 공개한 결과를 바꾸거나 진행 중인 기록 정리를 중단하지 않는다.
@@ -1083,6 +2045,8 @@ class Run:
             await self._commit_end()
             return
         # 중단을 기다리기 전에 승인·답변과 예약된 실행을 차단한다.
+        if self._submission:
+            self._submission.stop_check()
         if question := self.pending_question:
             self.clarification = question.model_copy(update={"status": "cancelled"})
         self.waiting = False
@@ -1102,8 +2066,38 @@ class Run:
         return asyncio.gather(self.worker, return_exceptions=True)
 
     async def _cancel(self, stopped: asyncio.Future) -> None:
+        if self._pending_execution_write:
+            return  # 저장 대조가 끝나면 이 취소 의사를 먼저 처리한다.
+        if self.check and self.check.execution and self.check_reason is None:
+            try:
+                if self._submission and self._submission.uncertain:
+                    async with self._save_lock:
+                        if self._submission and self._submission.uncertain:
+                            await self._submission.resolve_before_cancel()
+                    if self.result is not None or self.expired:
+                        return
+                if not self.check.execution.cancelled:
+                    await save_execution(
+                        self, lambda s, _: s.model_copy(update={"cancelled": True})
+                    )
+            except Exception as exc:
+                # 취소 의사를 확인하지 못했을 때 HTTP는 503을 반환한다. 재시도는 취소만 저장한다.
+                self._recovery_only = True
+                logger.warning("실행 취소 저장 미확정 (%s)", type(exc).__name__)
+                return
         await stopped
+        if self.check and self.check.execution and self.check.execution.cancelled:
+            await self._reconcile_cancelled()
+            if self._pending_execution_write:
+                return
         await self._finish(TaskStatus.CANCELLED, "실행을 중지했습니다.")
+
+    async def _reconcile_cancelled(self) -> None:
+        try:
+            await CheckExecution(self).reconcile_cancelled()
+        except Exception as exc:
+            # 취소는 확정됐다. 대조할 수 없으면 진입 기록을 보존하고 변경 여부를 단정하지 않는다.
+            logger.warning("취소한 작업의 결과 미확인 (%s)", type(exc).__name__)
 
     async def suspend(self) -> None:
         """서버를 종료할 때 결과를 확정하지 않고 멈춘다. 다음 시작 때 restore로 이어 간다."""
@@ -1127,7 +2121,13 @@ class Run:
             return
         if self._ending is not None:
             return
-        if self._submitting is not None or not await self.retained():
+        if self.check and self.check.execution and not self.expired and not self.result:
+            try:
+                await suspend_execution(self)
+            except Exception as exc:
+                self._recovery_only = True
+                logger.warning("실행 중단 저장 미확정 (%s)", type(exc).__name__)
+        if self.check is not None or self._submitting is not None or not await self.retained():
             # 저장 응답을 받기 전 종료하면 기존 DB 행으로 복원한다. 질문으로 덮어쓰지 않는다.
             return
         if self.trace:
@@ -1137,14 +2137,35 @@ class Run:
         except Exception as exc:
             logger.warning("실행 상태를 저장하지 못함 (%s)", type(exc).__name__)
 
-    async def stream(self, offset: int) -> AsyncIterator[str]:
+    async def stream(self, offset: int, *, booking_v2: bool = False) -> AsyncIterator[str]:
         while not self.expired:
-            while offset < len(self.events):
+            while offset < len(self.events) and not self.closed_check:
                 event = self.events[offset]
                 offset += 1
+                if self.checks and event.startswith("event: approval\n"):
+                    view = self.booking_view
+                    if (
+                        not view
+                        or (not booking_v2 and requires_v2(view))
+                        or event
+                        != self._event("approval", approval_id=str(view.approval.approval_id))
+                    ):
+                        continue
                 yield f"id: {offset}\n{event}\n\n"
             if self.result is not None:
-                yield f"event: result\ndata: {self.view().model_dump_json()}\n\n"
+                latest = self
+                if self.checks:
+                    # 느린 구독자가 마지막 이벤트를 읽는 동안 판정이 갱신되거나 만료될 수 있다.
+                    try:
+                        latest = await self.checks.read_run(
+                            self.task.scope, self.id, closed_only=True
+                        )
+                    except Exception as exc:
+                        logger.warning("종료 이벤트 조회 미확인 (%s)", type(exc).__name__)
+                        return
+                    if latest is None:
+                        return
+                yield f"event: result\ndata: {latest.view(booking_v2=booking_v2).model_dump_json()}\n\n"
                 return
             self.changed.clear()
             try:
@@ -1153,16 +2174,80 @@ class Run:
                 yield ": keep-alive\n\n"
 
 
-async def restore_runs(storage: Storage, phone: PhoneService | None) -> dict[UUID, Run]:
-    runs = {}
-    # 삭제 중에는 조회 순서가 바뀐다. 정리 대상까지 모두 수집한 다음에 처리한다.
-    items = []
+async def _restore_proposal(run: Run, checks: "CheckRequests") -> bool:
+    """대기 저장·정상 재개만 실행 목록에 올린다. 취소나 종료가 먼저 확정되면 닫는다."""
+    run.checks = checks
+    if execution := run.check.execution:
+        if not checks.providers.execution:
+            raise ValueError("확인 실행의 복구 제공자가 없습니다.")
+        # 직전 기동의 정상 중단 증거는 이번 기동이 예약을 받기 전에 소진한다.
+        await restore_execution(run)
+        if run.check_reason == "unverified":
+            await run._finish(TaskStatus.FAILED, "원래 작업의 참조를 확인할 수 없습니다.")
+            return False
+        if execution.cancelled:
+            await run._reconcile_cancelled()
+            if not run._pending_execution_write:
+                await run._finish(TaskStatus.CANCELLED, "실행을 중지했습니다.")
+            return False
+    if run.dial_expired:
+        await run.expire_unsent()
+        return False
+    if run.waiting and (run.pending_question or run.approval).expires_at <= run.now():
+        await run.close_wait("expired")
+        return False
+
+    await run.restore_check(checks.reader)
+    if run._graph_ended or (execution and execution.finished):
+        await run._finish(TaskStatus.COMPLETED, "처리 근거를 확인했습니다.")
+        return False
+    if run.waiting and run.approval:
+        try:
+            await checks.verify_candidate(run, run.check)
+        except StaleProblem as exc:
+            await run.close_wait("resolved" if isinstance(exc, ResolvedProblem) else "stale")
+            return False
+        except (ResourceReadError, TimeoutError, ConnectionError):
+            # 일시적 장애는 이전 대기를 지우지 않는다. 인계 작업과 다음 조회가 다시 검사한다.
+            run._checking_wait = True
+    if (
+        execution
+        and execution.phone.entered_at
+        and run._recovery_only
+        and not run.waiting
+        and not run._restored_stop
+    ):
+        # 취소 저장 직전의 비정상 종료일 수 있다. 모델을 재개하면 미진입 C를 새로
+        # 제안할 수 있으므로 저장한 작업의 읽기와 종료 처리로 제한한다.
+        await run._close_interrupted_execution()
+        return False
+    return True
+
+
+async def restore_runs(
+    storage: Storage, phone: PhoneService | None, *, checks: "CheckRequests | None" = None
+) -> dict[UUID, Run]:
+    runs = checks.runs if checks else {}
+    # 정리로 조회 순서가 바뀌기 전에 전부 수집한다. 같은 행이 겹쳐도 한 번만 예약한다.
+    items = {}
+    offset = 0
     while True:
-        page = await storage.store.asearch(RUNS, limit=1000, offset=len(items))
-        items.extend(page)
+        page = await storage.store.asearch(RUNS, limit=1000, offset=offset, refresh_ttl=False)
+        for item in page:
+            items[item.key] = item
         if len(page) < 1000:
             break
-    for item in sorted(items, key=lambda item: item.created_at):
+        offset += len(page)
+
+    def isolate(run_id: UUID, value):
+        if checks and isinstance(value, dict) and ("check" in value or "closed_check" in value):
+            checks.quarantine(run_id, value)
+        RunLog(run_id, run_id).event("checkpoint", "stopped")
+
+    # 먼저 접수와 예약 이력을 대조한다. 본문 없이 남은 접수는 lookup에서만 사용한다.
+    # 저장소 장애는 상위로 전달하고, 개별 행 오류만 격리한다.
+    verified = []
+    for item in sorted(items.values(), key=lambda item: item.created_at):
         try:
             run_id = UUID(item.key)
             if str(run_id) != item.key:
@@ -1170,22 +2255,43 @@ async def restore_runs(storage: Storage, phone: PhoneService | None) -> dict[UUI
         except (ValueError, TypeError, AttributeError):
             logger.warning("실행 ID 형식 오류로 복원에서 제외했습니다.")
             continue
-        # 저장소 조회와 실행 예약 오류는 행 오류로 삼키지 않는다. 읽을 수 없는 행은
-        # 원본과 보관 기한을 유지하고, 로그에 키 이외의 저장 내용이나 예외를 싣지 않는다.
         try:
-            record = RunRecord.for_restore(item.key, item.value, item.updated_at)
-            run = Run.from_record(record, phone, storage) if record is not None else None
-        except ValueError:
-            RunLog(run_id, run_id).event("checkpoint", "stopped")
-            continue
-        if run is None:
+            record = decode_run_entry(item.key, item.value, item.updated_at)
+            if isinstance(record, ClosedCheck) or (record and record.check):
+                if not checks or not await checks.ledger.verify_history(run_id, item.value):
+                    continue
+            verified.append((item, run_id, record))
+        except (ValueError, CheckConflict):
+            isolate(run_id, item.value)
+
+    ready = []
+    for item, run_id, record in verified:
+        if record is None:
             await _cleanup(storage, item.key)
             continue
+        if isinstance(record, ClosedCheck):
+            await _cleanup_check(checks, record)
+            checks.on_result(record)
+            continue
+        try:
+            run = Run.from_record(record, None if record.check else phone, storage)
+            if record.check and not await _restore_proposal(run, checks):
+                if run._pending_execution_write:
+                    # 복원 중에도 결과 저장의 응답을 잃을 수 있다. 일반 그래프는 예약하지 않는다.
+                    runs[run.id] = run
+                continue
+        except (ValueError, CheckConflict):
+            isolate(run_id, item.value)
+            continue
+        ready.append(run)
+
+    # 모든 표식을 소진한 다음에만 최초 실행 자리와 대기 타이머를 만든다.
+    for run in ready:
         if run.trace is not None:
             run.trace.log.event("task", "restored")
         if run.waiting:
             run._wait_for_input()
-        else:
+        elif not (run.check and run.check.decision and not run.check.execution):
             run._launch(restoring=True)
         runs[run.id] = run
     return runs

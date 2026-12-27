@@ -1,0 +1,260 @@
+"""닫힌 실행에서 같은 통화·일정의 읽기만 허용한다."""
+
+import asyncio
+import json
+from datetime import timedelta
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.contracts.booking import CallEvidence
+from app.runtime import checkpoint
+from app.runtime.check_execution import resolve_action_ref
+from app.runtime.check_state import ClosedCheck
+
+from .check_fakes import EXAMPLES, CheckExample, Pause
+from .test_approval import call
+from .test_check_acceptance import serve
+from .test_check_execution import SLOT, approve, enable_execution, prepare, start, submit_approval
+from .test_proposal_checks import limits_for
+from .test_proposal_source import engine as engine
+from .test_proposal_source import stored
+
+
+async def closed_result(checks, run):
+    return ClosedCheck.model_validate((await checks.ledger.body(run.id))["closed_check"])
+
+
+def test_calendar_full_interval_after_restart_never_repeats_write(monkeypatch, engine):
+    scene, storage = CheckExample(), checkpoint.memory_storage()
+    execution = enable_execution(scene)
+    model = prepare([call("update_booking_calendar", "write", **SLOT)], "반영했습니다.")
+    options = dict(source=stored(engine, scene), execution=execution, limits=limits_for(scene))
+    scene.resources.lose_response = True
+    verify = scene.resources.verify
+
+    async def incomplete(action):
+        scene.resources.incomplete = True
+        return await verify(action)
+
+    async def scenario():
+        async with serve(monkeypatch, scene, model, storage, **options) as (client, checks):
+            run = await start(client, checks, scene)
+            address = f"/api/runs/{run.id}"
+            with monkeypatch.context() as patch:
+                patch.setattr(scene.resources, "verify", incomplete)
+                await approve(client, run)
+            first = await closed_result(checks, run)
+            assert first.status == "partial_failed" and first.booking_result.calendar == "unknown"
+            assert first.recheck.kind == "calendar" and first.recheck.attempts == 1
+            assert first.recheck.operation_id == first.execution.calendar.action.operation_id
+            assert first.result_version == 1 and not first.cleanup_pending
+            calls = model.ainvoke.await_count
+        async with serve(monkeypatch, scene, model, storage, **options) as (client, checks):
+            assert (await client.get(address)).json()["result_version"] == 1
+            assert (await client.get(address, headers={"other": "1"})).status_code == 404
+            scene.clock = first.recheck.next_at
+            await checks.rechecks.drain_once()
+            still = await closed_result(checks, run)
+            assert still.recheck.attempts == 2 and still.result_version == 1
+            assert still.view_version == first.view_version
+            scene.resources.incomplete = False
+            scene.clock = still.recheck.next_at
+            # DB에는 반영됐지만 마지막 쓰기 응답이 끊긴 경우도 같은 결과를 채택한다.
+            update = checks.ledger.update_closed
+
+            async def lost_ack(*args, **kwargs):
+                value = await update(*args, **kwargs)
+                if value.result_version == 2:
+                    raise TimeoutError
+                return value
+
+            monkeypatch.setattr(checks.ledger, "update_closed", lost_ack)
+            await checks.rechecks.drain_once()
+            latest = await closed_result(checks, run)
+            assert latest.recheck.stopped == "verified"
+            assert latest.result_version == 2 and latest.view_version == first.view_version + 1
+            assert latest.expires_at == first.expires_at and latest.closure_id == first.closure_id
+            assert latest.booking_result.calendar == "updated" and latest.status == "completed"
+            checks.runs[run.id] = run  # 예전 메모리 결과가 남아 있어도 최신 저장을 우선한다.
+            view = (await client.get(address)).json()
+            assert view["result_version"] == 2 and view["message"] == latest.booking_result.summary
+            assert view["result_preview"] == latest.result_preview.model_dump(mode="json")
+            assert (await client.post(address + "/cancel")).json() == view
+            events = await client.get(address + "/events", headers={"Last-Event-ID": "1"})
+            assert events.text.count("event: result") == 1
+            assert json.loads(events.text.split("data: ")[1]) == view
+            checks.runs.pop(run.id)
+            await checks.rechecks.drain_once()
+            assert model.ainvoke.await_count == calls
+            assert scene.phone.dial_count == scene.resources.update_calls == 1
+            assert scene.resources.verify_calls == 3
+            scene.clock = first.expires_at
+            assert (await client.get(address)).status_code == 404
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_late_call_reconciles_original_target_without_calendar_or_model(monkeypatch):
+    scene, storage = CheckExample(), checkpoint.memory_storage()
+    execution = enable_execution(scene, report=lambda _: None)
+    model = prepare("다 처리했어요.")
+    recover = AsyncMock(wraps=scene.phone.recover)
+    monkeypatch.setattr(scene.phone, "recover", recover)
+
+    async def scenario():
+        async with serve(monkeypatch, scene, model, storage, execution=execution) as (
+            client,
+            checks,
+        ):
+            run = await start(client, checks, scene)
+            readers = [run.stream(0, booking_v2=True) for _ in range(3)]
+            for reader in readers:
+                async for chunk in reader:
+                    if "event: approval" in chunk:
+                        break
+                else:
+                    pytest.fail("승인 이벤트가 없습니다.")
+            await approve(client, run)
+            first = await closed_result(checks, run)
+            assert first.booking_result.outcome == "UNKNOWN" and not first.resolve
+            calls = model.ainvoke.await_count
+            inputs = checks.providers.inputs(scene.scope, first.proposal_id)
+            action = resolve_action_ref(first.execution, inputs)
+            raw = json.loads((EXAMPLES / "dental-evidence.json").read_text())["report"]
+            raw.update(operation_id=action.operation_id, confirmed_at=scene.now())
+            scene.clock = first.recheck.next_at
+            scene.phone.publish(action, CallEvidence.model_validate(raw))
+            # 조회 자체는 원본 대조를 시작하지 않는다.
+            assert (await client.get(f"/api/runs/{run.id}")).json()["result_version"] == 1
+            recover.assert_not_called()
+            await asyncio.gather(checks.rechecks.drain_once(), checks.rechecks.drain_once())
+            latest = await closed_result(checks, run)
+            assert latest.result_version == 2 and latest.resolve
+            assert (
+                latest.status == "partial_failed" and latest.booking_result.outcome == "CONFIRMED"
+            )
+            assert latest.booking_result.calendar == "failed" and latest.execution.calendar is None
+            assert latest.recheck.stopped == "verified"
+            scene.clock += timedelta(seconds=40)
+            await checks.rechecks.drain_once()
+            # v1에서 멈췄던 구독도 마지막 이벤트 직전에 원본과 보관 기한을 대조한다.
+            view = (await client.get(f"/api/runs/{run.id}")).json()
+            (event,) = [e async for e in readers[0] if e.startswith("event: result")]
+            assert json.loads(event.split("data: ")[1]) == view and view["result_version"] == 2
+            with monkeypatch.context() as patch:
+                patch.setattr(checks.ledger, "body", AsyncMock(side_effect=TimeoutError))
+                assert not [e async for e in readers[1]]
+            scene.clock = latest.expires_at
+            assert not [e async for e in readers[2]]
+            recover.assert_awaited_once_with(action)
+            assert model.ainvoke.await_count == calls
+            assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_interrupted_lookup_waits_for_lease_then_stops_on_revocation(monkeypatch):
+    scene, storage = CheckExample(), checkpoint.memory_storage()
+    execution = enable_execution(scene, report=lambda _: None)
+    options = dict(execution=execution, limits=limits_for(scene))
+    model = prepare("통화 결과를 확인하지 못했어요.")
+    reading = asyncio.Event()
+
+    async def lost_read(action):
+        reading.set()
+        await asyncio.Future()
+
+    recover = AsyncMock(side_effect=lost_read)
+    monkeypatch.setattr(scene.phone, "recover", recover)
+
+    async def scenario():
+        async with serve(monkeypatch, scene, model, storage, **options) as (client, checks):
+            run = await start(client, checks, scene)
+            await approve(client, run)
+            first = await closed_result(checks, run)
+        # 서버 기동만으로 재조회를 시작한다. 클라이언트 요청 없이 선점 직후 중단한다.
+        scene.clock = first.recheck.next_at
+        async with serve(monkeypatch, scene, model, storage, **options) as (_, checks):
+            await reading.wait()
+            claimed = await closed_result(checks, run)
+            assert claimed.recheck.attempt_id and claimed.recheck.attempts == 1
+        scene.clock += timedelta(seconds=1)
+        async with serve(monkeypatch, scene, model, storage, **options) as (_, checks):
+            await checks.rechecks.drain_once()
+            assert await closed_result(checks, run) == claimed
+            scene.resources.revoked.add(scene.account.account_id)
+            scene.clock = claimed.recheck.lease_until
+            await checks.rechecks.drain_once()
+            stopped = await closed_result(checks, run)
+            assert stopped.recheck.stopped == "revoked" and not stopped.recheck.attempt_id
+            assert stopped.result_version == 1 and stopped.result == first.result
+            assert stopped.expires_at == first.expires_at and not stopped.resolve
+            recover.assert_awaited_once()
+            assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+@pytest.mark.parametrize("seconds_before", [1, 0, None])
+def test_cancel_before_late_report_never_starts_calendar(monkeypatch, seconds_before):
+    scene, storage = CheckExample(), checkpoint.memory_storage()
+    execution = enable_execution(scene, report=lambda _: None)
+    model = prepare([call("update_booking_calendar", "write", **SLOT)], "변경했습니다.")
+    sent = Pause()
+    invoke = scene.phone.invoke
+
+    async def pending(action, *, gate):
+        response = await invoke(action, gate=gate)
+        await sent()
+        return response
+
+    monkeypatch.setattr(scene.phone, "invoke", pending)
+
+    async def scenario():
+        async with serve(monkeypatch, scene, model, storage, execution=execution) as (
+            client,
+            checks,
+        ):
+            run = await start(client, checks, scene)
+            target = run.check.selection.target_key
+            address = f"/api/runs/{run.id}"
+            await submit_approval(client, run)
+            async with sent:
+                assert (await client.post(address + "/cancel")).status_code == 200
+            first = await closed_result(checks, run)
+            assert first.status == "cancelled" and first.booking_result.outcome == "UNKNOWN"
+            assert first.execution.cancelled and first.recheck.kind == "phone"
+            action = resolve_action_ref(
+                first.execution, checks.providers.inputs(scene.scope, first.proposal_id)
+            )
+            # 통화는 이미 시작했다. 보고가 늦어도 실제 확정 시각만 기한과 대조한다.
+            confirmed = (
+                scene.dial_before - timedelta(seconds=seconds_before)
+                if seconds_before is not None
+                else None
+            )
+            report = CallEvidence.model_validate(
+                scene.raw["report"]
+                | {"operation_id": action.operation_id, "confirmed_at": confirmed}
+            )
+            scene.clock = scene.dial_before + timedelta(minutes=1)
+            scene.phone.publish(action, report)
+            await checks.rechecks.drain_once()
+            latest = await closed_result(checks, run)
+            assert (
+                latest.status == "cancelled" and latest.result_version == first.result_version + 1
+            )
+            assert latest.execution.calendar is None and latest.recheck.stopped == "verified"
+            assert model.ainvoke.await_count == 2
+            assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
+            guard = await checks.ledger.ensure_target(target, first.execution.target_until)
+            assert guard["operation_id"] == str(action.operation_id)
+            if seconds_before:
+                assert latest.booking_result.outcome == "CONFIRMED" and latest.resolve
+                assert latest.booking_result.calendar == "failed" and guard["status"] == "confirmed"
+            else:
+                assert latest.booking_result.outcome == "UNKNOWN" and not latest.resolve
+                assert guard["status"] == "unknown" and "기한" in latest.result.message
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
