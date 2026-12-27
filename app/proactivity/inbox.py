@@ -18,6 +18,7 @@ from langchain_core.language_models import BaseChatModel
 from app.contracts import Event, Scope
 from app.core.usage import UsageTracker
 
+from .columns import UtcDateTime
 from .detection import (
     RETRYABLE,
     ModelUnavailable,
@@ -53,21 +54,6 @@ DEFAULT_WAIT = timedelta(days=3)
 STALE_AFTER = timedelta(days=7)
 
 
-class _UtcDateTime(sa.TypeDecorator):
-    """SQLite는 시간대를 버리므로 UTC로 바꿔 저장한다. 그래야 시간대가 달라도 순서가 맞다."""
-
-    impl = sa.DateTime(timezone=True)
-    cache_ok = True
-
-    def process_bind_param(self, value, dialect):
-        return None if value is None else value.astimezone(UTC)
-
-    def process_result_value(self, value, dialect):
-        if value is None:
-            return None
-        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-
-
 metadata = sa.MetaData()
 notices = sa.Table(
     "proactivity_notices",
@@ -80,8 +66,8 @@ notices = sa.Table(
     sa.Column("event_type", sa.Text, nullable=False),
     sa.Column("resource_id", sa.Text, nullable=False),
     sa.Column("revision", sa.Text, nullable=False),
-    sa.Column("occurred_at", _UtcDateTime, nullable=False),
-    sa.Column("received_at", _UtcDateTime, nullable=False),
+    sa.Column("occurred_at", UtcDateTime, nullable=False),
+    sa.Column("received_at", UtcDateTime, nullable=False),
     # 보관 기간이 지나면 비운다.
     sa.Column("payload", sa.JSON(none_as_null=True)),
     sa.Column("attempts", sa.Integer, nullable=False),
@@ -91,20 +77,20 @@ notices = sa.Table(
     sa.Column("what", sa.Text),
     # 나중에 온 소식이 같은 일인지 알아볼 단서. 원본에서 옮긴 것이라 원본과 함께 지운다.
     sa.Column("clues", sa.Text),
-    sa.Column("deadline", _UtcDateTime),
+    sa.Column("deadline", UtcDateTime),
     # 사용자가 직접 가거나 참여하는 일정.
-    sa.Column("starts", _UtcDateTime),
-    sa.Column("ends", _UtcDateTime),
+    sa.Column("starts", UtcDateTime),
+    sa.Column("ends", UtcDateTime),
     sa.Column("place", sa.Text),
     # 앞서 정해진 것이 바뀌었다고 말하는 소식인가.
     sa.Column("changed", sa.Boolean),
     sa.Column("cancelled", sa.Boolean),
     # 앞으로 와야 하는 것과, 오지 않으면 문제가 되는 시각.
     sa.Column("awaiting", sa.Text),
-    sa.Column("wait_until", _UtcDateTime),
+    sa.Column("wait_until", UtcDateTime),
     # 언제 오는지 적혀 있지 않아 DEFAULT_WAIT로 정했는가.
     sa.Column("wait_guessed", sa.Boolean),
-    sa.Column("judged_at", _UtcDateTime),
+    sa.Column("judged_at", UtcDateTime),
     # 사건은 따로 저장하지 않는다. 같은 case_id를 가진 소식들이 한 사건이다.
     sa.Column("case_id", sa.Uuid),
     # 확실하지 않아 묶지 않았지만 관련 있을 수 있는 사건.
@@ -149,7 +135,7 @@ signals = sa.Table(
     sa.Column("verdict", sa.String(16)),
     sa.Column("reason", sa.Text),
     sa.Column("attempts", sa.Integer, nullable=False),
-    sa.Column("found_at", _UtcDateTime, nullable=False),
+    sa.Column("found_at", UtcDateTime, nullable=False),
 )
 # 연결된 계정과 서비스마다 어디까지 읽었는가.
 cursors = sa.Table(
@@ -163,9 +149,9 @@ cursors = sa.Table(
     # 뜻은 그 서비스의 수집기만 안다. 크기를 비교하지 않는다.
     sa.Column("cursor", sa.Text, nullable=False),
     # 이 시각까지 온 소식은 모두 가져왔다.
-    sa.Column("collected_until", _UtcDateTime, nullable=False),
+    sa.Column("collected_until", UtcDateTime, nullable=False),
     # 이력이 지워져 가져오지 못한 소식이 있을 수 있는 때.
-    sa.Column("lost_at", _UtcDateTime),
+    sa.Column("lost_at", UtcDateTime),
 )
 
 

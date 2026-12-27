@@ -17,7 +17,8 @@ from sqlalchemy.dialects import postgresql, sqlite
 
 from app.contracts import Scope
 
-from .inbox import _UtcDateTime, metadata
+from .columns import UtcDateTime
+from .inbox import metadata
 
 
 class Urgency(StrEnum):
@@ -78,13 +79,13 @@ jobs = sa.Table(
     sa.Column("urgency", sa.String(16), nullable=False),
     sa.Column("state", sa.String(16), nullable=False),
     sa.Column("reason", sa.Text),
-    sa.Column("added_at", _UtcDateTime, nullable=False),
-    sa.Column("run_after", _UtcDateTime, nullable=False),
-    sa.Column("expires_at", _UtcDateTime),
+    sa.Column("added_at", UtcDateTime, nullable=False),
+    sa.Column("run_after", UtcDateTime, nullable=False),
+    sa.Column("expires_at", UtcDateTime),
     # WAITING이 될 때 한 번 정한다. 작은 것부터 꺼낸다.
-    sa.Column("order_at", _UtcDateTime),
-    sa.Column("started_at", _UtcDateTime),
-    sa.Column("ended_at", _UtcDateTime),
+    sa.Column("order_at", UtcDateTime),
+    sa.Column("started_at", UtcDateTime),
+    sa.Column("ended_at", UtcDateTime),
     sa.Index("ix_proactivity_jobs_case", "case_id"),
 )
 waits = sa.Table(
