@@ -6,6 +6,7 @@ Hearts가 어떤 정보를 저장하고, 어디로 보내고, 언제 지우는�
 | 단계 | 적는 곳 |
 | --- | --- |
 | 논의 중 | Slack 캔버스 [Hearts 개인정보 보호 조사 (초안)](https://hearts-nb08066.slack.com/docs/T0CUMEAM0VA/F0CUZ7GD0D9) |
+| 팀 검토용 설계 | [보안 설계 v0.4](security-v0.4.md) · [기존 기준과의 차이와 적용 조건](security-validation.md) |
 | 정했지만 구현 전 | 담당 요구사항 문서. Memory는 [Memory 요구사항](memory-requirements.md) |
 | 코드에 반영됨 | 이 문서 |
 

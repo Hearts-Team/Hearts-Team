@@ -43,6 +43,7 @@ docker compose up --build api
 - Memory & Consistency: [요구사항](docs/memory-requirements.md) · [실험 설계안](docs/memory-experiments.md) · [마일스톤과 이슈 초안](docs/memory-milestones.md) · [실험과 이슈 작성 사례](docs/goal-issue-research.md)
 - [Memory & Consistency 용어](docs/memory-glossary.md)
 - [저장하고 외부로 보내는 개인정보](docs/privacy.md)
+- 보안 설계안 v0.4 · [승인 모드와 운영 기준](docs/security-v0.4.md) · [LLM Gateway와 WebSocket 인계](docs/security-gateway-handoff.md) · [검증과 적용 조건](docs/security-validation.md)
 - [Python 개발 환경, 테스트, 브랜치 사용법](docs/development.md)
 - [Runtime 모델 비교 · Terra, Luna, Nova 2 Lite](docs/runtime-benchmark.md)
 
