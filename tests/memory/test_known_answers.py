@@ -4,6 +4,7 @@
 '커피'를 꺼내지 않는 조건만 첫 측정 뒤에 더했다.
 기억을 고르는 단계는 건너뛰고, 고른 기억이 넘어온 뒤의 답만 본다.
 서버처럼 사용자에게 되물을 수 있지만 검색이나 전화 같은 도구는 없다.
+답은 매번 달라진다. 반복해서 잰 결과는 docs/memory-experiments.md에 있다.
 
 HEARTS_BEDROCK_TESTS=1 uv run --locked --env-file .env pytest -q tests/memory/test_known_answers.py
 """
