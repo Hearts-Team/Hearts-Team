@@ -146,7 +146,10 @@ def resolve_answer(raw: str, preview: SearchPreview) -> tuple[str, list[SearchSo
 
 
 def search_tool(
-    on_search: Callable[[SearchPreview], None] | None = None, *, numbered: bool = False
+    on_search: Callable[[SearchPreview], None] | None = None,
+    *,
+    numbered: bool = False,
+    already_searched: Callable[[], bool] | None = None,
 ):
     used = False
 
@@ -156,7 +159,9 @@ def search_tool(
         query = query.strip()
         if not 1 <= len(query) <= 200 or PRIVATE.search(query) or SECRET.search(query):
             return "검색을 보내지 않았습니다. 짧은 공개 검색어만 허용합니다.", ToolOutcome.FAILED
-        if used:
+        # 추가 질문·승인 뒤에는 도구가 새로 만들어지고, 복구 시에는 도구 생성 뒤에
+        # 저장된 출처를 읽을 수 있다. 호출 직전까지 같은 실행의 검색 이력을 확인한다.
+        if used or (already_searched is not None and already_searched()):
             return (
                 "이번 요청의 검색 한도에 도달했습니다. 앞선 조회 결과만 사용하세요.",
                 ToolOutcome.FAILED,

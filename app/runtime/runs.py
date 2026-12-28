@@ -1328,7 +1328,9 @@ class Run:
         if search:
             rules.append(web_search.RULES)
             tool = web_search.search_tool(
-                self._search_progress, numbered=self.voice_character is None
+                self._search_progress,
+                numbered=self.voice_character is None,
+                already_searched=self._search_finished,
             )
             tools.append(ToolSpec(tool=tool, needs_approval=False, display_name="웹 검색"))
         if self.mode != "mock" and transport.enabled():
@@ -1340,9 +1342,12 @@ class Run:
             )
         return tools, rules
 
+    def _search_finished(self) -> bool:
+        # 빈 목록과 조회 실패도 같은 검색의 최종 상태다. 결과를 받기 전에 중단된 요청은 이어 간다.
+        return self.search is not None and self.search.status != "searching"
+
     def _search_answer_rules(self) -> str | None:
-        # 검색어 거부나 승인 대기로 보류된 호출에는 실제 검색 결과가 없다.
-        if self.search is None or self.search.status == "searching":
+        if not self._search_finished():
             return None
         style = (
             web_search.TEXT_ANSWER_RULES
