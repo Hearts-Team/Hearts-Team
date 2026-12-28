@@ -8,6 +8,7 @@
 import asyncio
 import hashlib
 import logging
+from collections import defaultdict
 from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -138,18 +139,29 @@ def too_close(a: Record, b: Record) -> str | None:
 
 def find(cases: Sequence[Case], now: datetime) -> Iterator[Problem]:
     """사건들에서 지금 남아 있는 문제를 모두 계산한다. 시각이 되지 않은 것도 at과 함께 돌려준다."""
+    return _find(cases, now, mode="all")
+
+
+def _find(
+    cases: Sequence[Case], now: datetime, *, mode: Literal["all", "timed", "untimed"]
+) -> Iterator[Problem]:
     recent = now - STALE_AFTER
-    planned = []
+    planned = None if mode == "timed" else []
     for case in cases:
         state = read_case(case)
-        planned += [(case.case_id, plan) for plan in state.plans if _end(plan) > now]
         own = (case.case_id,)
-        for found in state.mismatches:
-            if max([found.record.occurred_at + STALE_AFTER, *(found.times or ())]) > now:
-                parts = (*own, *found.times) if found.times else (found.record.event_id,)
-                key = _key(Kind.MISMATCH, *parts)
-                pair = (found.record, found.other)
-                yield Problem(key, Kind.MISMATCH, own, *pair, found.detail, sure=found.sure)
+        if planned is not None:
+            for plan in state.plans:
+                if _end(plan) > now:
+                    planned.append((case.case_id, plan))
+            for found in state.mismatches:
+                if max([found.record.occurred_at + STALE_AFTER, *(found.times or ())]) > now:
+                    parts = (*own, *found.times) if found.times else (found.record.event_id,)
+                    key = _key(Kind.MISMATCH, *parts)
+                    pair = (found.record, found.other)
+                    yield Problem(key, Kind.MISMATCH, own, *pair, found.detail, sure=found.sure)
+        if mode == "untimed":
+            continue
         for due in state.dues:
             if due.needed and due.deadline > recent:
                 # 기한이 가까울 때 온 소식은 방금 알게 된 것이므로 남은 시간의 절반이 지나면 본다.
@@ -158,13 +170,21 @@ def find(cases: Sequence[Case], now: datetime) -> Iterator[Problem]:
                 yield Problem(
                     key, Kind.DUE, own, due.record, None, f"기한 {local(due.deadline)}", at
                 )
-        for until in sorted({wait.wait_until for wait in state.waits}):
-            if until > recent:
-                waits = [wait for wait in state.waits if wait.wait_until == until]
-                things = ", ".join(wait.awaiting for wait in waits)
-                key = _key(Kind.MISSING, case.case_id, until)
-                detail = f"{local(until)}까지 와야 함: {things}"
-                yield Problem(key, Kind.MISSING, own, waits[-1], None, detail, until)
+        if not state.waits:
+            continue
+        by_time = defaultdict(list)
+        for wait in state.waits:
+            assert wait.wait_until is not None
+            if wait.wait_until > recent:
+                by_time[wait.wait_until].append(wait)
+        for until in sorted(by_time):
+            waits = by_time[until]
+            things = ", ".join(wait.awaiting for wait in waits)
+            key = _key(Kind.MISSING, case.case_id, until)
+            detail = f"{local(until)}까지 와야 함: {things}"
+            yield Problem(key, Kind.MISSING, own, waits[-1], None, detail, until)
+    if not planned:
+        return
     planned.sort(key=lambda plan: (plan[0], plan[1].starts))
     for (id_a, a), (id_b, b) in combinations(planned, 2):
         # 둘 다 이미 시작했으면 고를 수 있는 때가 지났다.
@@ -217,6 +237,8 @@ class Watcher:
             return [tuple(row) for row in found]
 
     def _saved(self, problems: Collection[Problem]) -> dict[str, sa.RowMapping]:
+        if not problems:
+            return {}
         with self._engine.connect() as conn:
             rows = conn.execute(
                 sa.select(signals).where(signals.c.key.in_([p.key for p in problems]))
@@ -250,7 +272,7 @@ class Watcher:
         )
         clashes = []
         for person in people:
-            problems = [p for p in find(self._inbox.cases(*person), now) if p.at is None]
+            problems = list(_find(self._inbox.cases(*person), now, mode="untimed"))
             saved = self._saved(problems)
             for problem in problems:
                 row = saved.get(problem.key)
@@ -274,8 +296,13 @@ class Watcher:
                 except ModelUnavailable as error:
                     logger.error("모델을 부를 수 없어 일정 비교를 멈춤: %s", error)
                     break
-                left = {p.key: p.basis for p in find(self._inbox.cases(*person), now)}
-                if left.get(problem.key) != problem.basis:
+                left = _find(self._inbox.cases(*person), now, mode="untimed")
+                # 분 단위 키가 겹치면 open과 같이 마지막 문제를 쓴다.
+                current = None
+                for candidate in left:
+                    if candidate.key == problem.key:
+                        current = candidate
+                if current is None or current.basis != problem.basis:
                     # LLM의 답을 기다리는 동안 계정 연결을 끊었거나 일정이 바뀌었다.
                     continue
                 self._save(problem, **result)
@@ -316,16 +343,18 @@ class Watcher:
             notices.c.wait_until.between(now - STALE_AFTER, now),
         )
         for person in people:
-            problems = [p for p in find(self._inbox.cases(*person), now) if p.at and p.at <= now]
+            timed = _find(self._inbox.cases(*person), now, mode="timed")
+            problems = [p for p in timed if p.at and p.at <= now]
             saved = self._saved(problems)
-            collected = collected_until(*person)
-            waiting = self.unfinished(person)
+            collected = None
+            if any(p.kind is Kind.MISSING and p.key not in saved for p in problems):
+                collected = collected_until(*person)
+                if self.unfinished(person):
+                    collected = None
             for problem in problems:
                 if problem.key in saved:
                     continue
-                if problem.kind is Kind.MISSING and (
-                    waiting or collected is None or collected < problem.at
-                ):
+                if problem.kind is Kind.MISSING and (collected is None or collected < problem.at):
                     logger.info("소식을 모두 확인하지 못해 오지 않았다는 판단을 미룸")
                     continue
                 self._save(problem, verdict=Verdict.RAISED, reason=problem.detail, attempts=0)
