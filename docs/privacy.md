@@ -1006,7 +1006,7 @@ struct RunRecord {
 | 업체별 처리관계를 확정하고 학습 이용을 끄거나 업체를 바꾸기. Exa, Tavily, ElevenLabs가 먼저 | 1-2, 1-3, 1-4, 3-2 | Interaction, Integration |
 | 통화 상대방에게 국외 이전과 AI 사용을 알리는 방법, 제3자 제공 근거 | 3-4, 3-6 | Interaction, Integration |
 | 개별 기억 삭제 표시의 보관 기한과 원본 대화·실행 기록에 남은 사본의 처리 기준 | 4-2, 4-8 | Memory, Runtime |
-| 민감정보 동의 화면([#68](https://github.com/Hearts-Team/Hearts-Team/issues/68)), 기억을 고치는 기능과 관리 화면([MC-34](memory-milestones.md#mc-34--기억-관리), [MC-49](memory-milestones.md#mc-49--관리-화면)) | 4-4, 4-6, 4-7 | Memory, Interaction |
+| 앱의 민감정보 동의 화면([#68](https://github.com/Hearts-Team/Hearts-Team/issues/68))과 기억 관리 화면, 기억을 고치는 기능([MC-34](memory-milestones.md#mc-34--기억-관리), [MC-49](memory-milestones.md#mc-49--관리-화면)) | 4-4, 4-6, 4-7 | Memory, Interaction |
 | 모델에 보내는 기억과 메시지를 업무에 필요한 만큼으로 줄이기 | 2-4 | Memory, Interaction |
 | 통화 기록과 끝난 실행을 사용자가 먼저 지우는 방법 | 4-7 | Runtime, Interaction |
 | 개인 일정, 위젯의 할 일, 기기 등록, 메일 기록의 보관 기간 | 4-1, 4-2 | Interaction, Proactivity |

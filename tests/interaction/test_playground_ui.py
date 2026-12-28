@@ -1013,35 +1013,52 @@ def test_my_activity_only_shows_safe_fields_and_deletes_one_item(playground):
 
 @pytest.fixture
 def memories(playground):
-    """기억이 켜진 가상 서버. failing에 넣은 요청은 처리하지 않고 503을 돌려준다."""
+    """기억이 켜진 가상 서버.
+
+    failing은 처리하지 않고, lost는 처리한 뒤 503을 돌려준다. holding은 held를 부를 때까지 답하지 않는다.
+    """
     page, _, _ = playground
     server = {
         "consent": {"agreed": False, "decided_at": None},
         "items": [],
         "sent": [],
         "failing": set(),
+        "lost": set(),
+        "holding": set(),
+        "held": [],
     }
+    unavailable = {"status": 503, "json": {"detail": "확인하지 못했습니다."}}
 
-    def handle(route):
-        method = route.request.method
-        path = urlsplit(route.request.url).path
-        if method != "GET":
-            server["sent"].append((method, path, route.request.post_data_json))
-        if (method, path) in server["failing"]:
-            return route.fulfill(status=503, json={"detail": "확인하지 못했습니다."})
+    def process(method, path, data):
         if path == "/runs/memory/sensitive-consent":
             if method == "PUT":
-                agreed = route.request.post_data_json["agreed"]
+                agreed = data["agreed"]
                 server["consent"] = {"agreed": agreed, "decided_at": "2026-12-29T01:00:00Z"}
                 if not agreed:
                     server["items"] = [i for i in server["items"] if not i["sensitive"]]
-            return route.fulfill(json=server["consent"])
+            return {"json": server["consent"]}
         if method == "DELETE":
             left = [i for i in server["items"] if not path.endswith(i["memory_id"])]
             found = len(left) < len(server["items"])
             server["items"] = left
-            return route.fulfill(status=204) if found else route.fulfill(status=404, json={})
-        route.fulfill(json={"items": server["items"]})
+            return {"status": 204} if found else {"status": 404, "json": {}}
+        return {"json": {"items": server["items"]}}
+
+    def handle(route):
+        method = route.request.method
+        path = urlsplit(route.request.url).path
+        data = route.request.post_data_json
+        if method != "GET":
+            server["sent"].append((method, path, data))
+        if (method, path) in server["failing"]:
+            return route.fulfill(**unavailable)
+        if (method, path) in server["holding"]:
+            # 조회는 요청한 때의 값을 늦게 돌려주고, 변경은 답할 때 처리한다.
+            reply = process(method, path, data) if method == "GET" else None
+            server["held"].append(lambda: route.fulfill(**(reply or process(method, path, data))))
+            return
+        reply = process(method, path, data)
+        route.fulfill(**(unavailable if (method, path) in server["lost"] else reply))
 
     page.route(
         "**/config",
@@ -1107,12 +1124,122 @@ def test_sensitive_consent_is_informed_and_withdrawal_clears_the_list(memories):
     expect(prompt).to_be_hidden()
 
 
+def test_lost_consent_response_shows_what_the_server_stored(memories):
+    from playwright.sync_api import expect
+
+    page, server = memories
+    server["lost"].add(("PUT", "/runs/memory/sensitive-consent"))
+    page.on("dialog", lambda dialog: dialog.accept())
+    page.locator("#consentPrompt").click()
+    panel = page.get_by_role("dialog")
+    panel.get_by_role("button", name="동의", exact=True).click()
+    expect(panel).to_contain_text("선택을 저장했는지 확인하지 못했습니다")
+    expect(panel).to_contain_text("동의함")
+    expect(page.locator("#consentPrompt")).to_be_hidden()
+    panel.get_by_role("button", name="동의 철회").click()
+    expect(panel).to_contain_text("동의하지 않음 ·")
+    expect(panel.get_by_role("button", name="동의 철회")).to_have_count(0)
+
+
+def test_withdrawn_memories_never_reappear_while_requests_are_pending(memories):
+    from playwright.sync_api import expect
+
+    page, server = memories
+    consent = ("PUT", "/runs/memory/sensitive-consent")
+    listing = ("GET", "/runs/memory")
+    server["consent"] = {"agreed": True, "decided_at": "2026-12-28T01:00:00Z"}
+    server["items"] = [saved("m1", "가상 알레르기", sensitive=True), saved("m2", "가상 취향")]
+    page.on("dialog", lambda dialog: dialog.accept())
+    opener = page.get_by_role("button", name="기억", exact=True)
+    opener.click()
+    panel = page.get_by_role("dialog")
+    rows = panel.locator("li")
+    expect(rows).to_have_count(2)
+
+    # 철회를 보낸 뒤 창을 닫았다가 응답 전에 다시 연다.
+    server["holding"].add(consent)
+    with page.expect_request("**/sensitive-consent"):
+        panel.get_by_role("button", name="동의 철회").click()
+    page.keyboard.press("Escape")
+    opener.click()
+    expect(panel).to_contain_text("동의 여부를 불러오는 중입니다")
+    page.wait_for_timeout(200)
+    expect(panel).not_to_contain_text("동의함")
+    expect(rows).to_have_count(0)
+    server["held"].pop()()
+    expect(panel).to_contain_text("동의하지 않음 ·")
+    expect(rows).to_have_count(1)
+
+    # 새 목록이 늦게 와도 지운 글을 남겨 두지 않는다.
+    server["holding"].clear()
+    server["consent"] = {"agreed": True, "decided_at": "2026-12-28T01:00:00Z"}
+    server["items"] = [saved("m1", "가상 알레르기", sensitive=True)]
+    page.keyboard.press("Escape")
+    opener.click()
+    expect(rows).to_have_count(1)
+    server["holding"].add(listing)
+    panel.get_by_role("button", name="동의 철회").click()
+    expect(panel).to_contain_text("민감정보는 남아 있지 않습니다")
+    expect(panel).not_to_contain_text("가상 알레르기")
+    server["held"].pop()()
+    expect(panel).to_contain_text("저장된 기억이 없습니다")
+
+
+def test_refusal_does_not_erase_memories_agreed_to_in_another_tab(memories):
+    from playwright.sync_api import expect
+
+    page, server = memories
+    page.locator("#consentPrompt").click()
+    panel = page.get_by_role("dialog")
+    refuse = panel.get_by_role("button", name="동의하지 않음")
+    expect(refuse).to_be_visible()
+    server["consent"] = {"agreed": True, "decided_at": "2026-12-29T01:00:00Z"}
+    server["items"] = [saved("m1", "가상 알레르기", sensitive=True)]
+    refuse.click()
+    expect(panel).to_contain_text("다른 화면에서 이미 동의했습니다")
+    expect(panel.locator("li")).to_have_count(1)
+    assert not server["sent"]
+
+
+def test_late_startup_answer_does_not_ask_for_consent_again(memories):
+    from playwright.sync_api import expect
+
+    page, server = memories
+    server["holding"].add(("GET", "/runs/memory/sensitive-consent"))
+    with page.expect_request("**/sensitive-consent"):
+        reload_playground(page)
+    page.wait_for_timeout(100)
+    server["holding"].clear()
+    page.get_by_role("button", name="기억", exact=True).click()
+    panel = page.get_by_role("dialog")
+    panel.get_by_role("button", name="동의", exact=True).click()
+    expect(panel).to_contain_text("동의함")
+    with page.expect_response("**/sensitive-consent"):
+        server["held"].pop()()
+    page.wait_for_timeout(100)
+    expect(page.locator("#consentPrompt")).to_be_hidden()
+
+
+@pytest.mark.parametrize("timezone", ["Asia/Seoul", "Pacific/Auckland"])
+def test_expiry_shows_the_last_day_in_seoul(memories, timezone):
+    from playwright.sync_api import expect
+
+    page, server = memories
+    page.context.new_cdp_session(page).send(
+        "Emulation.setTimezoneOverride", {"timezoneId": timezone}
+    )
+    # 서울 시간 1월 4일 0시에 끝나므로 마지막 날은 3일이다.
+    server["items"] = [saved("m1", "가상 일정", expires_at="2027-01-03T15:00:00Z")]
+    page.get_by_role("button", name="기억", exact=True).click()
+    expect(page.get_by_role("dialog").locator("li")).to_contain_text("2027. 1. 3.까지")
+
+
 def test_memories_show_plain_text_and_delete_only_after_confirmation(memories):
     from playwright.sync_api import expect
 
     page, server = memories
     server["items"] = [
-        saved("m1", "<b>가상</b> 일정", expires_at="2027-01-03T15:00:00Z"),
+        saved("m1", "<b>가상</b> 일정"),
         saved("m2", "가" * 300),
         saved("m3", "이미 지운 기억"),
     ]
@@ -1121,8 +1248,6 @@ def test_memories_show_plain_text_and_delete_only_after_confirmation(memories):
     rows = panel.locator("li")
     expect(rows).to_have_count(3)
     expect(rows.first).to_contain_text("<b>가상</b> 일정")
-    # 서울 시간 1월 4일 0시에 끝나므로 마지막 날은 3일이다.
-    expect(rows.first).to_contain_text("2027. 1. 3.까지")
     assert panel.evaluate("element => element.scrollWidth <= element.clientWidth")
 
     remove = rows.first.get_by_role("button")
