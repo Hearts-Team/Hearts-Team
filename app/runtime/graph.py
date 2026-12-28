@@ -176,13 +176,13 @@ MEMORY_RULES = (
 
 
 def _with_memories(request: str, context: Context) -> str:
-    memories = [m.model_dump(include={"text", "source", "about_user"}) for m in context.memories]
+    memories = [
+        {"text": m.text, "source": m.source, "about_user": m.about_user} for m in context.memories
+    ]
+    payload = json.dumps(memories, ensure_ascii=False, separators=(",", ":"))
     # 기억 속 날짜가 오늘인지, 지났는지 판단할 기준이 필요하다.
     today = datetime.now(ZoneInfo("Asia/Seoul")).date().isoformat()
-    return (
-        f"{request}\n\n{MEMORY_RULES}\n오늘은 {today}입니다.\n"
-        f"{json.dumps(memories, ensure_ascii=False)}"
-    )
+    return f"{request}\n\n{MEMORY_RULES}\n오늘은 {today}입니다.\n{payload}"
 
 
 class AnswerStream(Protocol):
