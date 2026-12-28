@@ -365,11 +365,11 @@ jobs:
           fi
           echo "required=$required" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v7
-        if: steps.backup.outputs.required == 'true'
+        if: steps.image.outcome == 'success'
         with:
           python-version: "3.13"
       - name: Install locked AWS SDK
-        if: steps.backup.outputs.required == 'true'
+        if: steps.image.outcome == 'success'
         run: |
           python -m pip install uv==0.14.0
           uv sync --locked --no-dev
@@ -379,9 +379,10 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ap-northeast-2
-      - name: Update backup policy and verify restore before API rollout
-        if: steps.backup.outputs.required == 'true'
+      - name: Verify a fresh restore before API rollout
+        if: steps.image.outcome == 'success'
         env:
+          UPDATE_BACKUP_POLICY: ${{ steps.backup.outputs.required }}
           DEV_INSTANCE_ID: ${{ vars.DEV_INSTANCE_ID }}
           GH_TOKEN: ${{ github.token }}
         run: |

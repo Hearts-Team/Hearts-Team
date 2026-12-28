@@ -272,8 +272,9 @@ Compose만 바뀌어도 이 절차를 거치며 SSM 문서를 매번 수정할 �
 `main`과 PR은 배포하지 않습니다. 최신 `dev`를 다시 배포하려면 Actions에서
 `Backend CI` → `Run workflow` → `dev`를 선택합니다.
 
-백업 스크립트나 일정·보관 정책을 변경하면 API 배포 전에 [백업 스택 갱신과 복구 검증](postgres-backup.md#백업-정책-자동-배포)을
-진행합니다. 첫 적용 전에는 [GitHub Actions 권한 설정](postgres-backup.md#github-actions-권한-설정)을 완료합니다.
+모든 `dev` 배포 전에 [백업 최신성과 복구 결과](postgres-backup.md#백업-정책-자동-배포)를 확인합니다.
+백업 스크립트나 일정·보관 정책을 변경하면 백업 스택도 갱신합니다.
+첫 적용 전에는 [GitHub Actions 권한 설정](postgres-backup.md#github-actions-권한-설정)을 완료합니다.
 백업 정책과 PR 판정 역할은 `hearts-dev-ci`에서 관리하며 앱 배포로 갱신되지 않습니다.
 수동 재배포 때도 백업 구성을 확인합니다.
 
