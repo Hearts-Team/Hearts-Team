@@ -315,7 +315,8 @@ def install_playground(
             async with AsyncExitStack() as stack:
                 if demo:
                     await stack.enter_async_context(demo.running())
-                yield await stack.enter_async_context(lifespan(app))
+                state = await stack.enter_async_context(lifespan(app))
+                yield state
         finally:
             if engine is not None:
                 await run_in_threadpool(engine.dispose)
