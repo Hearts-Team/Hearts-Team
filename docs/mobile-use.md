@@ -32,7 +32,7 @@
 | 4 | POST /steer | `update` | 200 `awaiting`, 버전 2 유지. 새 화면을 기다린다. |
 | 5 | POST /mobile | `fresh` | 200 `wait`, 관찰을 유지한다. |
 | 6 | POST /mobile | `poll` | 200 `tap`, 현재 화면의 두 번째 상품을 연다. |
-| 7 | POST /mobile | `after` | 200 `done`, 새 화면에서 선택 결과를 확인한다. |
+| 7 | POST /mobile | `after` | 200 `done`, 새 화면에서 선택 결과를 확인한다. 이때 `message`는 선택이며 앱은 다음 조회에서 최종 답변을 읽는다. |
 | 8 | GET /api/runs/{run_id} | 본문 없음 | 200 `result`. running이면 잠시 뒤 재조회한다. |
 
 - 모든 요청에 `X-API-Key`를 사용한다. 실행 시작부터 결과 조회와 취소까지 앱이 실행마다 발급하는 UUID를 `X-Mobile-Token`으로 함께 보낸다. 토큰은 응답에 돌려주지 않는다. `session_id`는 식별자다. 같은 소유자의 같은 `request_id`는 요청과 토큰이 같을 때만 기존 실행을 반환하고 다른 조건이면 409로 거절한다. 같은 키로도 다른 기기의 실행을 조회하거나 취소할 수 없게 한다.

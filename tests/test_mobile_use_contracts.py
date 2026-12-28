@@ -134,6 +134,13 @@ def test_round_trip(scene):
             assert json.loads(adapter.dump_json(value, exclude_none=True)) == scene[key]
 
 
+def test_done_accepts_optional_message(scene):
+    reply = TypeAdapter(MobileReply)
+    assert reply.validate_python(scene["done"]).message is None
+    done = dict(scene["done"], message="화면 변경을 확인했습니다.")
+    assert reply.validate_python(done).message == done["message"]
+
+
 def test_search_scroll_and_handoff(scene):
     reply = TypeAdapter(MobileReply)
     command = scene["tap"].copy()

@@ -128,7 +128,12 @@ type MobileCommand = Annotated[Tap | Search | Scroll, Field(discriminator="op")]
 
 
 class Progress(_Session):
-    kind: Literal["wait", "paused", "done"]
+    kind: Literal["wait", "paused"]
+
+
+class Done(_Session):
+    kind: Literal["done"]
+    message: NonBlank | None = Field(default=None, repr=False)
 
 
 class Handoff(_Session):
@@ -136,7 +141,7 @@ class Handoff(_Session):
     message: NonBlank
 
 
-MobileReply = Annotated[MobileCommand | Progress | Handoff, Field(discriminator="kind")]
+MobileReply = Annotated[MobileCommand | Progress | Done | Handoff, Field(discriminator="kind")]
 
 
 class PauseOrResume(_Session):
