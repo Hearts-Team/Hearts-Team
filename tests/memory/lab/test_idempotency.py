@@ -1,0 +1,253 @@
+"""실행 결과와 원본 근거의 저장 순서를 대역과 PostgreSQL에서 동일하게 검사한다."""
+
+import asyncio
+import os
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
+
+from app.contracts import Action, Scope, ToolResult, Verification
+from app.contracts.interfaces import ActionConflict, ExecutionClaim
+from app.memory.idempotency import PersistentOperationStore
+from mocks.memory import FakeOperationStore
+from tools.memory_lab import db
+
+NOW = datetime(2030, 4, 8, tzinfo=UTC)
+
+
+@pytest.fixture
+def action():
+    return Action(
+        operation_id=uuid4(),
+        task_id=uuid4(),
+        scope=Scope(user_id=uuid4(), assistant_id=uuid4(), account_id=uuid4()),
+        tool_name="update_calendar_event",
+        arguments={"event_id": "e1", "changes": {"value": 1}},
+        expected_revision="r1",
+    )
+
+
+@asynccontextmanager
+async def postgres():
+    url = os.environ[db.TEST_URL]
+    with db.connect(Path(os.environ[db.TEST_STATE]), url):
+        async with AsyncConnectionPool(
+            url,
+            min_size=2,
+            max_size=8,
+            open=False,
+            kwargs={"autocommit": True, "row_factory": dict_row},
+        ) as pool:
+            store = PersistentOperationStore(pool)
+            await store.setup()
+            yield store
+
+
+@pytest.fixture(params=["fake", pytest.param("postgres", marks=pytest.mark.memory_db)])
+def exercise(request):
+    async def run(scenario):
+        if request.param == "fake":
+            await scenario(FakeOperationStore())
+        else:
+            async with postgres() as store:
+                await scenario(store)
+
+    return lambda scenario: asyncio.run(run(scenario))
+
+
+def observation(action, seconds, verdict="unknown"):
+    return Verification(
+        operation_id=action.operation_id,
+        checked_at=NOW + timedelta(seconds=seconds),
+        verdict=verdict,
+        evidence={"revision": seconds},
+    )
+
+
+@pytest.mark.parametrize("verdict", ["unknown", "not_applied"])
+@pytest.mark.parametrize("outcome", ["unknown", "failed", "succeeded"])
+def test_observation_leaves_one_submission_for_owner(exercise, action, verdict, outcome):
+    async def scenario(store):
+        claim = await store.try_claim(action)
+        check = observation(action, 1, verdict)
+        await store.record_verification(action, check)
+        result = ToolResult(operation_id=action.operation_id, outcome=outcome)
+        other = ExecutionClaim(operation_id=action.operation_id, claim_id=uuid4())
+        with pytest.raises(ActionConflict):
+            await store.record_result(other, result)
+        await store.record_result(claim, result)
+        if outcome == "unknown":
+            assert await store.lookup(action) == check
+            expected = observation(action, 2)
+            await store.record_verification(action, expected)
+        else:
+            expected = result
+            with pytest.raises(ActionConflict):
+                await store.record_verification(action, observation(action, 2, "applied"))
+        with pytest.raises(ActionConflict):
+            await store.record_result(claim, result)
+        assert await store.try_claim(action) == expected
+
+    exercise(scenario)
+
+
+def test_observation_order_and_final_proof(exercise, action):
+    async def scenario(store):
+        claim = await store.try_claim(action)
+        check = observation(action, 1)
+        await store.record_verification(action, check)
+        await store.record_verification(action, check)
+        for conflict in (
+            observation(action, 0, "applied"),
+            observation(action, 1, "applied"),
+            check.model_copy(update={"evidence": {"revision": True}}),
+        ):
+            with pytest.raises(ActionConflict):
+                await store.record_verification(action, conflict)
+            assert await store.lookup(action) == check
+        final = observation(action, 2, "applied")
+        await store.record_verification(action, final)
+        with pytest.raises(ActionConflict):
+            await store.record_result(
+                claim, ToolResult(operation_id=action.operation_id, outcome="unknown")
+            )
+        with pytest.raises(ActionConflict):
+            await store.record_verification(action, observation(action, 3))
+        assert await store.lookup(action) == final
+
+    exercise(scenario)
+
+
+def test_same_id_different_action_never_exposes_state(exercise, action):
+    async def scenario(store):
+        assert await store.lookup(action) is None
+        with pytest.raises(ActionConflict):
+            await store.record_verification(action, observation(action, 1))
+        claim = await store.try_claim(action)
+        for update in (
+            {"scope": action.scope.model_copy(update={"account_id": uuid4()})},
+            {"arguments": {"event_id": "e1", "changes": {"value": True}}},
+            {"expected_revision": "r2"},
+            {"task_id": uuid4()},
+            {"tool_name": "change_setting"},
+        ):
+            other = action.model_copy(update=update)
+            with pytest.raises(ActionConflict):
+                await store.lookup(other)
+            with pytest.raises(ActionConflict):
+                await store.try_claim(other)
+            with pytest.raises(ActionConflict):
+                await store.record_verification(other, observation(other, 1))
+        with pytest.raises(ActionConflict):
+            await store.record_result(claim, ToolResult(operation_id=uuid4(), outcome="failed"))
+        wrong = observation(action, 1).model_copy(update={"operation_id": uuid4()})
+        with pytest.raises(ActionConflict):
+            await store.record_verification(action, wrong)
+        restored = Action.model_validate_json(action.model_dump_json())
+        assert await store.lookup(restored) == "in_progress"
+
+    exercise(scenario)
+
+
+@pytest.mark.memory_db
+def test_verifier_waits_for_in_flight_first_claim(action):
+    async def scenario():
+        async with postgres() as store, store.pool.connection() as owner:
+            # 첫 선점의 커밋만 미뤄 다른 연결에서 아직 행을 볼 수 없게 한다.
+            class HeldConnection:
+                @asynccontextmanager
+                async def connection(self):
+                    yield owner
+
+            check = observation(action, 1)
+            async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+                async with owner.transaction():
+                    claim = await PersistentOperationStore(HeldConnection()).try_claim(action)
+                    write = group.create_task(store.record_verification(action, check))
+                    while not write.done():
+                        cur = await owner.execute(
+                            """SELECT EXISTS (
+                                   SELECT FROM pg_locks
+                                   WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                               ) AS waiting"""
+                        )
+                        if (await cur.fetchone())["waiting"]:
+                            break
+                    assert not write.done()
+            assert isinstance(claim, ExecutionClaim)
+            assert await store.try_claim(action) == check
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.memory_db
+def test_concurrent_claim_result_and_verification_survive_reopen(action):
+    async def scenario():
+        async with postgres() as store:
+            start = asyncio.Barrier(8)
+
+            async def client(second):
+                await start.wait()
+                owner = await store.try_claim(action)
+                check = observation(action, second)
+                try:
+                    await store.record_verification(action, check)
+                except ActionConflict:
+                    # 더 최근에 확인된 근거가 먼저 저장된 경우만 거부할 수 있다.
+                    assert (await store.lookup(action)).checked_at > check.checked_at
+                return owner
+
+            async with asyncio.timeout(10):
+                results = await asyncio.gather(*(client(i) for i in range(8)))
+            (owner,) = [r for r in results if isinstance(r, ExecutionClaim)]
+            assert await store.lookup(action) == observation(action, 7)
+            result = ToolResult(operation_id=action.operation_id, outcome="unknown")
+            latest = observation(action, 8, "not_applied")
+            first, second, verification = await asyncio.gather(
+                store.record_result(owner, result),
+                store.record_result(owner, result),
+                store.record_verification(action, latest),
+                return_exceptions=True,
+            )
+            assert verification is None
+            assert [first, second].count(None) == 1
+            assert isinstance(first or second, ActionConflict)
+        async with postgres() as reopened:
+            assert await reopened.try_claim(action) == latest
+            with pytest.raises(ActionConflict):
+                await reopened.record_result(owner, result)
+            final = observation(action, 9, "applied")
+            await reopened.record_verification(action, final)
+        async with postgres() as restored:
+            with pytest.raises(ActionConflict):
+                await restored.record_verification(action, observation(action, 10))
+            assert await restored.try_claim(action) == final
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.memory_db
+def test_booking_recovery_reuses_proof_without_resending():
+    from tests.runtime.test_check_calendar import CalendarCase
+
+    case = CalendarCase()
+    case.resources.lose_response = True
+
+    async def scenario():
+        async with postgres() as store:
+            case.store = store
+            assert (await case.invoke()).outcome == "succeeded"
+            proof = await store.lookup(case.action)
+            assert proof.verdict == "applied"
+        async with postgres() as reopened:
+            case.store = reopened
+            assert (await case.invoke(recover=True)).data == {"target_matches": True}
+            assert await reopened.lookup(case.action) == proof
+            assert case.resources.update_calls == 1
+
+    asyncio.run(scenario())
