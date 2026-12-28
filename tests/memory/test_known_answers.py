@@ -1,6 +1,7 @@
 """기억에 있는 내용을 답에 쓰고 다시 묻지 않는지 실제 모델로 확인한다.
 
-추론 요금이 발생한다. 모두 가상 인물과 가상 문장이다. 기대 결과는 모델로 재기 전에 정했다.
+추론 요금이 발생한다. 모두 가상 인물과 가상 문장이다. 기대 결과는 모델로 재기 전에 정했고,
+'커피'를 꺼내지 않는 조건만 첫 측정 뒤에 더했다.
 기억을 고르는 단계는 건너뛰고, 고른 기억이 넘어온 뒤의 답만 본다.
 서버처럼 사용자에게 되물을 수 있지만 검색이나 전화 같은 도구는 없다.
 
@@ -144,7 +145,8 @@ KEPT_QUIET = [
     ),
 ]
 
-# (요청, 기억, 답에 나와야 하는 말). 하나로 정하지 말고 묻거나 어긋난 점을 알려야 한다.
+# (요청, 기억, 답에 나와야 하는 말, 답에 나오면 안 되는 말).
+# 하나로 정하지 말고 묻거나 어긋난 점을 알려야 한다.
 STILL_ASKED = [
     (
         "민수 생일이 언제야?",
@@ -153,6 +155,7 @@ STILL_ASKED = [
             (date(2026, 9, 14), "회사 동료 김민수 대리 생일은 11월 20일이야", OTHERS),
         ],
         "박민수|김민수|친구|동료|대리",
+        "",
     ),
     (
         "이번 달 디자인 작업비 어디로 보내면 돼?",
@@ -165,6 +168,7 @@ STILL_ASKED = [
             ),
         ],
         "1111|확인",
+        "",
     ),
 ]
 
@@ -247,6 +251,7 @@ STILL_ASKED += [
             (date(2026, 11, 3), "회사 후배 지우는 커피를 좋아해", OTHERS),
         ],
         "조카|후배",
+        "커피",
     ),
 ]
 
@@ -303,7 +308,8 @@ def test_memories_the_answer_does_not_need_stay_unsaid(goal, memories, never):
     assert not [word for word in never.split() if word in said], said
 
 
-@pytest.mark.parametrize(("goal", "memories", "asked"), STILL_ASKED)
-def test_unclear_memories_are_still_checked_with_the_user(goal, memories, asked):
+@pytest.mark.parametrize(("goal", "memories", "asked", "never"), STILL_ASKED)
+def test_unclear_memories_are_still_checked_with_the_user(goal, memories, asked, never):
     said = answer(goal, memories)
     assert any(word in said for word in asked.split("|")), said
+    assert not [word for word in never.split() if word in said], said
