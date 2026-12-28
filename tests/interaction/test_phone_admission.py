@@ -1,4 +1,4 @@
-"""통화 기록 삭제가 실패하거나 결과와 경합할 때의 발신 및 복구."""
+"""통화 기록의 첫 저장이나 삭제가 다른 요청과 경합할 때의 발신 및 복구."""
 
 import asyncio
 from uuid import uuid4
@@ -95,6 +95,39 @@ def test_delete_failure_preserves_only_stored_result(monkeypatch, committed):
             assert len(fake.dials) == 1
 
     monkeypatch.setattr(phone, "MAX_CALLS", 1)
+    monkeypatch.setattr(phone, "RESULT_GRACE_SECONDS", 0)
+    asyncio.run(scenario())
+
+
+def test_status_check_during_first_save_keeps_the_approved_call(monkeypatch):
+    async def scenario():
+        service, fake, action, _ = approved_call()
+        put = service.store.aput
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_first_write(store, namespace, key, value, *args, **kwargs):
+            if namespace == phone.CALLS and not started.is_set():
+                started.set()
+                await release.wait()
+            await put(namespace, key, value, *args, **kwargs)
+
+        store = type(service.store)
+        # 서버의 저장소처럼 보관 기한이 있어야 조회할 때 저장된 기록을 확인한다.
+        monkeypatch.setattr(store, "ttl_config", {"default_ttl": 120})
+        monkeypatch.setattr(store, "aput", slow_first_write)
+        run = asyncio.create_task(service.call_approved(action))
+        await asyncio.wait_for(started.wait(), 2)
+        call = service.owned(action.scope, action.operation_id)
+        status = asyncio.create_task(service.refresh(call))
+        await asyncio.wait({status}, timeout=0.1)
+        release.set()
+        seen, result = await asyncio.wait_for(
+            asyncio.gather(status, run, return_exceptions=True), 2
+        )
+        assert len(fake.dials) == 1
+        assert seen.id == action.operation_id
+        assert result.execution_confirmed
+
     monkeypatch.setattr(phone, "RESULT_GRACE_SECONDS", 0)
     asyncio.run(scenario())
 
