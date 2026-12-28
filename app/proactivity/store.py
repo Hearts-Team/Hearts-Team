@@ -6,16 +6,17 @@
 푸시 토큰과 제안 문장이 오류 로그에 남지 않도록 엔진은 hide_parameters=True로 만든다.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql, sqlite
 
 from app.contracts import DeviceRegistration, Proposal, PushNotification, Scope
-from app.contracts.proactivity import ConflictRef
+from app.contracts.proactivity import ConflictRef, HoldReason, ProposalSource
 
 from .columns import UtcDateTime
 
@@ -49,6 +50,21 @@ proposals = sa.Table(
     sa.Column("deadline", UtcDateTime),
     # 비어 있으면 아직 해결되지 않았다.
     sa.Column("resolved_at", UtcDateTime),
+    # 같은 일을 다시 제안하면 번호가 같다. 해결과 보류는 이 번호가 같은 제안을 모두 보고 판단한다.
+    sa.Column("problem_id", sa.Uuid, nullable=False),
+    # 그 일을 처음 알린 소식의 시각. 다시 제안해도 늦춰지지 않는다.
+    sa.Column("problem_started_at", UtcDateTime),
+    # 원인이 된 소식의 업무명과 시각. 문자 원문은 받지도 저장하지도 않는다.
+    sa.Column("source", sa.JSON(none_as_null=True)),
+    # 겹친 예약의 시작. 마감 제안이면 비어 있다.
+    sa.Column("starts_at", UtcDateTime),
+    # 이때까지 같은 일을 다시 제안할 수 있고, 이때까지 근거를 조회할 수 있다.
+    sa.Column("reoffer_until", UtcDateTime),
+    sa.Column("reference_until", UtcDateTime),
+    # Runtime이 맡았으면 그 사유. 비어 있으면 보류하지 않았다.
+    sa.Column("hold", sa.Text),
+    # 한 소식으로는 한 번만 제안한다.
+    sa.Index("ux_proactivity_proposals_event", "user_id", "assistant_id", "event_id", unique=True),
 )
 pushes = sa.Table(
     "proactivity_pushes",
@@ -86,6 +102,29 @@ class StoredProposal:
 
 
 @dataclass(frozen=True)
+class ProposalRecord:
+    """같은 일인지 비교하고 근거를 돌려줄 때 쓰는 나머지까지 담은 제안.
+
+    Runtime은 확인하는 동안 StoredProposal이 그대로인지 비교하므로, 보류처럼 그사이에 바뀔 수 있는
+    값을 거기에 넣지 않는다.
+    """
+
+    saved: StoredProposal
+    problem_id: UUID
+    problem_started_at: datetime | None = None
+    source: ProposalSource | None = None
+    starts_at: datetime | None = None
+    reoffer_until: datetime | None = None
+    reference_until: datetime | None = None
+    hold: HoldReason | None = None
+
+    @property
+    def about(self) -> datetime | None:
+        """무엇에 대한 제안인가. 마감이면 그 시각, 충돌이면 예약의 시작이다."""
+        return self.saved.deadline or self.starts_at
+
+
+@dataclass(frozen=True)
 class StoredPush:
     scope: Scope
     push: PushNotification
@@ -116,6 +155,17 @@ def _proposal(row) -> StoredProposal:
         proposal=Proposal(**{name: row[name] for name in Proposal.model_fields}),
         conflict=conflict,
         **{name: row[name] for name in ("event_id", "deadline", "resolved_at")},
+    )
+
+
+def _record(row) -> ProposalRecord:
+    source = row["source"]
+    names = ("problem_id", "problem_started_at", "starts_at", "reoffer_until", "reference_until")
+    return ProposalRecord(
+        saved=_proposal(row),
+        source=source and ProposalSource.model_validate(source),
+        hold=row["hold"],
+        **{name: row[name] for name in names},
     )
 
 
@@ -171,15 +221,40 @@ class Store:
         """
         if deadline is not None and deadline.utcoffset() is None:
             raise ValueError("마감 시각에 시간대가 있어야 합니다.")
-        row = _owner(scope) | proposal.model_dump() | {"event_id": event_id, "deadline": deadline}
-        if conflict:
-            row |= {f"conflict_{name}": value for name, value in conflict.model_dump().items()}
-        push = PushNotification(
-            kind="proposal", reference_id=proposal.proposal_id, expires_at=proposal.expires_at
+        saved = StoredProposal(proposal, event_id, conflict, deadline, None)
+        with self._turn(scope) as conn:
+            self._add(conn, scope, ProposalRecord(saved, problem_id=proposal.proposal_id))
+
+    def offered(self, scope: Scope, event_id: UUID) -> bool:
+        """이 소식으로 이미 제안했는가."""
+        query = sa.select(proposals.c.proposal_id).where(
+            _owned(proposals, scope), proposals.c.event_id == event_id
         )
-        with self._engine.begin() as conn:
-            conn.execute(proposals.insert().values(row))
-            conn.execute(pushes.insert().values(self._push_row(scope, push, None)))
+        with self._engine.connect() as conn:
+            return conn.scalar(query) is not None
+
+    def related(
+        self, scope: Scope, event_id: UUID, kind: str, about: datetime
+    ) -> list[ProposalRecord]:
+        """새로 제안하기 전에 비교할 것. 이 소식으로 만든 제안과, 같은 종류이면서 예약이나 마감이
+        앞뒤 하루 안에 있는 제안이다. 해결됐거나 기간이 지난 것도 돌려준다.
+        """
+        with self._engine.connect() as conn:
+            return self._related(conn, scope, event_id, kind, about)
+
+    def offer(self, scope: Scope, record: ProposalRecord, seen: list[ProposalRecord]) -> bool:
+        """비교한 뒤로 바뀐 것이 없을 때만 제안과 푸시를 저장한다.
+
+        seen은 related에서 받아 비교에 쓴 목록이다. 그사이 다른 소식이 제안했거나 해결, 보류됐으면
+        저장하지 않고 False를 돌려준다. 부른 쪽은 다시 비교한다.
+        """
+        saved = record.saved
+        with self._turn(scope) as conn:
+            kind = saved.proposal.kind
+            if self._related(conn, scope, saved.event_id, kind, record.about) != seen:
+                return False
+            self._add(conn, scope, record)
+            return True
 
     def get_proposal(self, scope: Scope, proposal_id: UUID) -> StoredProposal | None:
         """없거나 본인의 것이 아니면 None을 돌려준다. 해결됐거나 기간이 지난 제안도 돌려준다."""
@@ -249,6 +324,49 @@ class Store:
         )
         with self._engine.begin() as conn:
             return conn.execute(change.values(sent_at=self._now())).rowcount == 1
+
+    @contextmanager
+    def _turn(self, scope: Scope) -> Iterator[sa.Connection]:
+        """같은 사용자의 제안은 차례로 저장한다. 비교하고 저장하는 사이에 다른 제안이 끼어들지 못한다."""
+        with self._engine.begin() as conn:
+            if conn.dialect.name == "sqlite":
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+            else:
+                owner = f"proactivity:{scope.user_id}:{scope.assistant_id}"
+                key = sa.func.hashtextextended(owner, 0)
+                conn.execute(sa.select(sa.func.pg_advisory_xact_lock(key)))
+            yield conn
+
+    def _add(self, conn: sa.Connection, scope: Scope, record: ProposalRecord) -> None:
+        saved, proposal = record.saved, record.saved.proposal
+        row = _owner(scope) | proposal.model_dump()
+        row |= {name: getattr(saved, name) for name in ("event_id", "deadline", "resolved_at")}
+        names = ("problem_id", "problem_started_at", "starts_at", "reoffer_until")
+        row |= {name: getattr(record, name) for name in (*names, "reference_until", "hold")}
+        row["source"] = record.source and record.source.model_dump(mode="json")
+        if saved.conflict:
+            values = saved.conflict.model_dump()
+            row |= {f"conflict_{name}": value for name, value in values.items()}
+        push = PushNotification(
+            kind="proposal", reference_id=proposal.proposal_id, expires_at=proposal.expires_at
+        )
+        conn.execute(proposals.insert().values(row))
+        conn.execute(pushes.insert().values(self._push_row(scope, push, None)))
+
+    def _related(
+        self, conn: sa.Connection, scope: Scope, event_id: UUID, kind: str, about: datetime
+    ) -> list[ProposalRecord]:
+        day = timedelta(days=1)
+        near = sa.func.coalesce(proposals.c.deadline, proposals.c.starts_at, type_=UtcDateTime)
+        query = sa.select(proposals).where(
+            _owned(proposals, scope),
+            sa.or_(
+                proposals.c.event_id == event_id,
+                sa.and_(proposals.c.kind == kind, near.between(about - day, about + day)),
+            ),
+        )
+        query = query.order_by(proposals.c.expires_at, proposals.c.proposal_id)
+        return [_record(row) for row in conn.execute(query).mappings()]
 
     def _push_row(self, scope: Scope, push: PushNotification, result_version: int | None) -> dict:
         return (

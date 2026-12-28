@@ -4,8 +4,11 @@ from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
+from alembic import command
+from alembic.config import Config
 
 from app.proactivity.inbox import Inbox, metadata
+from app.proactivity.store import Store
 
 NOW = datetime(2030, 4, 8, 3, tzinfo=UTC)
 
@@ -65,3 +68,19 @@ def connect(request, tmp_path):
             conn.execute(sa.schema.DropSchema(schema, cascade=True))
     for engine in engines:
         engine.dispose()
+
+
+@pytest.fixture
+def open_store(connect, monkeypatch):
+    """부를 때마다 새로 연결한다. 표는 서버에 적용할 마이그레이션으로 만든다."""
+    engine = connect()
+    # alembic check가 관리 대상이 아닌 표를 지우라고 하지 않게 한다.
+    metadata.drop_all(engine)
+    url = engine.url
+    if engine.dialect.name == "postgresql":
+        with engine.connect() as conn:
+            schema = conn.scalar(sa.select(sa.func.current_schema()))
+        url = url.update_query_dict({"options": f"-csearch_path={schema}"})
+    monkeypatch.setenv("MIGRATION_DATABASE_URL", url.render_as_string(hide_password=False))
+    command.upgrade(Config("alembic.ini"), "head")
+    return lambda now=NOW: Store(connect(), lambda: now)

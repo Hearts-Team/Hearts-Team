@@ -1,0 +1,510 @@
+"""제안을 만들어 저장하고 같은 일을 다시 제안하지 않기. 모두 가상 자료이고 실제 모델을 부르지 않는다."""
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, timedelta
+from threading import Barrier
+from uuid import uuid4
+
+import pytest
+import sqlalchemy as sa
+from alembic import command
+from alembic.config import Config
+
+from app.contracts import CalendarEvent, Event, NotificationFacts, Scope, TimeWindow
+from app.contracts.operations import ResourceReadError
+from app.contracts.proactivity import ConflictRef, StaleProblem
+from app.proactivity.grouping import Match
+from app.proactivity.reasoning import Proposals
+from app.proactivity.store import proposals, pushes
+
+from .test_decision import reading
+from .test_detection import BROKEN, aws_error, no_wait
+from .test_reasoning import NOW, at, event, scene, synced
+
+ME = Scope(user_id=uuid4(), assistant_id=uuid4(), account_id=uuid4())
+OTHER = Scope(user_id=uuid4(), assistant_id=uuid4())
+MEETING = event("팀 회의", "9 14:30", "9 16:00")
+MINE = reading("yes")
+
+
+class Model:
+    """정해 둔 답을 차례로 돌려준다. 알릴지 묻는 것과 같은 일인지 묻는 것을 모두 받는다."""
+
+    def __init__(self, *results):
+        self.results = list(results)
+        self.planned = len(self.results)
+        self.prompts = []
+
+    def with_structured_output(self, schema, include_raw):
+        self.schema = schema
+        return self
+
+    async def ainvoke(self, prompt):
+        self.prompts.append(prompt[1][1])
+        result = self.results.pop(0)
+        if isinstance(result, BaseException):
+            raise result
+        parsed, stop = result
+        assert parsed is None or isinstance(parsed, self.schema)
+        raw = type("Raw", (), {"response_metadata": {"stopReason": stop}})
+        return {"parsed": parsed, "raw": raw}
+
+
+def same(verdict="same", case=1):
+    case = None if verdict == "new" else case
+    return Match(reason="이유", verdict=verdict, case=case, ended=False), "tool_use"
+
+
+def message(subject, starts=None, deadline=None, scope=ME, received=NOW, **fields):
+    facts = NotificationFacts(
+        subject=subject, starts_at=starts and at(starts), deadline=deadline and at(deadline)
+    )
+    values = {
+        "event_id": uuid4(),
+        "source": "messages",
+        "event_type": "notification_received",
+        "resource_id": "clinic-source",
+        "revision": "s1",
+        "occurred_at": received,
+        "payload": facts.model_dump(mode="json"),
+    }
+    return Event(scope=scope, **(values | fields))
+
+
+@pytest.fixture
+def service(open_store):
+    """부를 때마다 서버를 다시 켠 것처럼 같은 DB를 새로 연다."""
+
+    def _open(*results, now=NOW):
+        return Proposals(open_store(now), Model(*results), lambda: now, no_wait)
+
+    return _open
+
+
+def booked(one, title=None):
+    """소식의 예약을 캘린더에 적어 둔 것. 있으면 사용자의 일인지 LLM에 묻지 않는다."""
+    facts = NotificationFacts.model_validate(one.payload)
+    window = TimeWindow(start=facts.starts_at, end=facts.starts_at + timedelta(minutes=30))
+    title = title or facts.subject
+    return CalendarEvent(event_id="own", revision="r1", title=title, window=window)
+
+
+def receive(service, one, *events, now=NOW, listed=True):
+    """일정을 방금 가져왔다고 보고 판단한다. 모델을 정한 횟수만큼만 불렀는지도 확인한다."""
+    events = events or (MEETING,)
+    if listed and one.payload["starts_at"]:
+        events += (booked(one),)
+    proposal = asyncio.run(service.evaluate(one, synced(now, *events)))
+    assert len(service._model.prompts) == service._model.planned
+    return proposal
+
+
+def saved(service, scope=ME):
+    """저장된 제안을 만든 순서대로."""
+    with service._store._engine.connect() as conn:
+        query = sa.select(proposals).where(proposals.c.user_id == scope.user_id)
+        return conn.execute(query.order_by(proposals.c.expires_at)).mappings().all()
+
+
+def test_dental_example_is_offered_once(service):
+    data, evidence, facts, received = scene("dental")
+    evidence = evidence | evidence["proposal_evidence"]
+    ref = ConflictRef.model_validate(evidence["conflict"])
+    own = CalendarEvent.model_validate(evidence["candidate"]["event"])
+    meeting = event("팀 회의", "9 15:00", "9 16:00").model_copy(
+        update=ref.model_dump(include={"event_id", "revision"})
+    )
+    snapshot = synced(received, own, meeting).model_copy(update={"account_id": ref.account_id})
+    first = Event(
+        scope=ME,
+        event_type="notification_received",
+        payload=facts.model_dump(mode="json"),
+        **{name: value for name, value in evidence["source"].items() if name != "facts"},
+    )
+    judge = service(now=received)
+    proposal = asyncio.run(judge.evaluate(first, snapshot))
+    assert proposal.message == "내일(9일) 오후 3시 가상치과 예약이 팀 회의와 겹쳐요."
+    assert proposal.expires_at.isoformat() == data["proposal"]["expires_at"]
+    stored = judge._store.get_proposal(ME, proposal.proposal_id)
+    assert (stored.proposal, stored.event_id) == (proposal, first.event_id)
+    assert (stored.conflict, stored.deadline) == (ref, None)
+    [push] = judge._store.unsent_pushes()
+    assert (push.push.kind, push.push.reference_id) == ("proposal", proposal.proposal_id)
+    assert push.push.expires_at == proposal.expires_at
+
+    again = first.model_copy(update={"event_id": uuid4()})
+    assert asyncio.run(judge.evaluate(again, snapshot)) is None
+    assert len(judge._store.unsent_pushes()) == 1
+
+
+def test_checkup_example_is_offered_once(service):
+    data, evidence, facts, received = scene("checkup")
+    source = evidence["proposal_evidence"]["source"]
+    fields = {name: value for name, value in source.items() if name != "facts"}
+    first = Event(scope=ME, event_type="n", payload=facts.model_dump(mode="json"), **fields)
+    judge = service(MINE, now=received)
+    # 일정을 받지 못해도 마감은 알린다.
+    proposal = asyncio.run(judge.evaluate(first, None))
+    assert proposal.message == "가상 건강검진이 내일(31일)까지예요. 처리할 방법을 확인할까요?"
+    assert proposal.expires_at.isoformat() == data["proposal"]["expires_at"]
+    stored = judge._store.get_proposal(ME, proposal.proposal_id)
+    assert (stored.conflict, stored.deadline) == (None, facts.deadline)
+
+    again = first.model_copy(update={"event_id": uuid4()})
+    assert asyncio.run(service(MINE, now=received).evaluate(again, None)) is None
+    assert len(judge._store.unsent_pushes()) == 1
+
+
+def test_a_resent_message_is_quiet_even_after_the_proposal_expired(service):
+    first = message("도서 반납", deadline="9 23:59")
+    assert receive(service(MINE), first)
+    # 다시 온 같은 소식은 LLM에 묻지 않는다.
+    assert receive(service(), first) is None
+    late = at("9 09:00")
+    assert receive(service(now=late), first, now=late) is None
+    assert len(saved(service())) == 1
+
+
+@pytest.mark.parametrize("subject", ["치과", "가상 치과 예약", "가상치과 예약 안내"])
+def test_another_message_about_the_same_visit_is_quiet_without_the_model(service, subject):
+    assert receive(
+        service(), message("가상치과 예약", "9 15:00"), event("회의", "9 14:00", "9 16:00")
+    )
+    # 겹치는 일정이 다른 것으로 바뀌어도 옮길 예약은 같다.
+    assert (
+        receive(service(), message(subject, "9 15:00"), event("면담", "9 14:00", "9 16:00")) is None
+    )
+
+
+def test_a_differently_worded_message_is_compared_by_meaning(service):
+    receive(service(), message("가상치과 예약", "9 15:00"))
+    judge = service(same())
+    assert receive(judge, message("가상치과 진료 예약 안내", "9 15:00")) is None
+    assert "가상치과 예약" in judge._model.prompts[0]
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        [same("new")],
+        [same("maybe")],
+        [BROKEN, BROKEN],
+        [aws_error("ExpiredTokenException")],
+    ],
+)
+def test_a_visit_that_may_be_different_is_offered(service, answers):
+    receive(service(), message("가상치과 예약", "9 15:00"))
+    proposal = receive(service(*answers), message("가상미용실 예약", "9 15:00"))
+    assert "가상미용실" in proposal.message
+    assert len({row["problem_id"] for row in saved(service())}) == 2
+
+
+def test_the_model_chooses_which_of_several_is_the_same(service):
+    receive(service(MINE), message("도서 반납", deadline="9 23:59"))
+    receive(service(MINE, same("new")), message("재산세 납부", deadline="9 23:59"))
+    now = at("9 09:00")
+    for case in (1, 2):
+        judge = service(MINE, same(case=case), now=now)
+        late = message(f"할 일 {case}", deadline="9 23:59")
+        proposal = receive(judge, late, now=now)
+        # 고른 번호의 일을 이어받는다.
+        rows = {row["proposal_id"]: row for row in saved(judge)}
+        problem = rows[proposal.proposal_id]["problem_id"]
+        [first] = [r for r in rows.values() if r["problem_id"] == problem and r["expires_at"] < now]
+        listed = judge._model.prompts[1].split(f"[사건 {case}]")[1].splitlines()[1]
+        assert first["source"]["facts"]["subject"] in listed
+
+
+def test_a_visit_and_a_deadline_at_the_same_time_are_different(service):
+    assert receive(service(), message("가상 자격시험", "9 15:00"))
+    assert receive(service(MINE), message("가상 자격시험", deadline="9 15:00"))
+
+
+def test_a_moved_visit_and_the_next_visit_are_new_without_the_model(service):
+    receive(service(), message("가상치과 예약", "9 15:00"))
+    assert receive(service(), message("가상치과 예약", "9 15:30"))
+    later = event("주간 회의", "23 14:30", "23 16:00")
+    assert receive(service(), message("가상치과 예약", "23 15:00"), later)
+    assert len({row["problem_id"] for row in saved(service())}) == 3
+
+
+def test_a_resolved_problem_is_never_offered_again(service):
+    judge = service()
+    proposal = receive(judge, message("가상치과 예약", "9 15:00"))
+    asyncio.run(judge.resolve(ME, proposal.proposal_id))
+    asyncio.run(judge.resolve(ME, proposal.proposal_id))
+    for now in (NOW, at("9 14:10")):
+        assert receive(service(now=now), message("치과", "9 15:00"), now=now) is None
+
+
+def test_a_missed_problem_is_offered_again_as_the_same_problem(service):
+    first = receive(service(MINE), message("가상 건강검진", deadline="9 23:59"))
+    assert first.expires_at == at("8 17:00")
+    before, after = at("8 16:59"), at("9 09:00")
+    later = {"received": after}
+    one = message("건강검진", deadline="9 23:59", received=before)
+    assert receive(service(MINE, now=before), one, now=before) is None
+    # 같은 소식을 다시 보낸 것이 아니라 새로 알린 것이므로 다시 제안한다.
+    again = receive(
+        service(MINE, now=after), message("건강검진", deadline="9 23:59", **later), now=after
+    )
+    assert again.message.startswith("건강검진이 오늘(9일)까지예요.")
+    old, new = saved(service())
+    assert old["problem_id"] == new["problem_id"]
+    assert old["problem_started_at"] == new["problem_started_at"] == NOW
+    # 새 제안이 유효하면 조용하다.
+    third = message("가상 건강검진", deadline="9 18:00", **later)
+    assert receive(service(MINE, now=after), third, now=after) is None
+
+
+@pytest.mark.parametrize("hold", ["accepted", "uncertain"])
+def test_a_problem_the_runtime_took_is_not_offered_again(service, hold):
+    judge = service()
+    receive(judge, message("가상치과 예약", "9 15:00"))
+    with judge._store._engine.begin() as conn:
+        conn.execute(proposals.update().values(hold=hold))
+    now = at("9 14:10")
+    assert receive(service(now=now), message("치과", "9 15:00"), now=now) is None
+
+
+def test_an_earlier_message_that_arrives_late_moves_the_start_back(service):
+    receive(service(MINE), message("도서 반납", deadline="9 23:59"))
+    now, earlier = at("9 09:00"), NOW - timedelta(hours=2)
+    receive(service(MINE, now=now), message("도서", deadline="9 23:59", received=earlier), now=now)
+    assert [row["problem_started_at"] for row in saved(service())] == [NOW, earlier]
+
+
+def test_each_person_is_told_about_the_same_visit(service):
+    for scope in (ME, OTHER, ME.model_copy(update={"assistant_id": uuid4()})):
+        assert receive(service(), message("가상치과 예약", "9 15:00", scope=scope))
+    # 연결 계정은 소유자를 가르지 않는다.
+    other_account = ME.model_copy(update={"account_id": uuid4()})
+    assert receive(service(), message("가상치과 예약", "9 15:00", scope=other_account)) is None
+
+
+@pytest.mark.parametrize("resent", [True, False])
+def test_messages_that_arrive_together_make_one_proposal(service, resent):
+    first = message("가상치과 예약", "9 15:00")
+    second = first if resent else message("치과", "9 15:00")
+    judges = [service(), service()]
+    compared = Barrier(2)
+    for judge in judges:
+        _wait_after_reading(judge._store, compared)
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(receive, judges, [first, second]))
+    assert sorted(result is None for result in results) == [False, True]
+    assert len(saved(judges[0])) == len(judges[0]._store.unsent_pushes()) == 1
+
+
+def test_one_message_judged_differently_at_once_makes_one_proposal(service):
+    one = message("영화 관람", "9 15:00", deadline="9 12:00")
+    dinner = event("저녁 약속", "9 16:30", "9 18:00")
+    judges = [service(reading("yes", minutes, [("no", "yes")])) for minutes in (120, 30)]
+    compared = Barrier(2)
+    for judge in judges:
+        _wait_after_reading(judge._store, compared)
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda judge: receive(judge, one, dinner, listed=False), judges))
+    assert sorted(result is None for result in results) == [False, True]
+
+
+def _wait_after_reading(store, barrier):
+    """둘 다 "없음"을 확인한 뒤에 저장하게 한다. 다시 비교할 때는 기다리지 않는다."""
+    related, waited = store.related, []
+
+    def read(*args):
+        found = related(*args)
+        if not waited:
+            waited.append(True)
+            barrier.wait(5)
+        return found
+
+    store.related = read
+
+
+def test_a_problem_resolved_while_comparing_is_not_offered(service):
+    old = receive(service(MINE), message("도서 반납", deadline="9 23:59"))
+    now = at("9 09:00")
+    judge = service(MINE, now=now)
+    related, done = judge._store.related, []
+
+    def read(*args):
+        found = related(*args)
+        if not done:
+            done.append(judge._store.resolve_proposal(ME, old.proposal_id))
+        return found
+
+    judge._store.related = read
+    assert receive(judge, message("도서", deadline="9 23:59"), now=now) is None
+    assert done == [True] and len(saved(judge)) == 1
+
+
+def test_nothing_remains_when_saving_stops_halfway(service):
+    one, judge = message("가상치과 예약", "9 15:00"), service()
+
+    @sa.event.listens_for(judge._store._engine, "before_cursor_execute")
+    def drop(conn, cursor, statement, *_):
+        if statement.startswith(f"INSERT INTO {pushes.name}"):
+            conn.connection.driver_connection.close()
+
+    with pytest.raises(sa.exc.DBAPIError):
+        receive(judge, one)
+    again = service()
+    assert saved(again) == [] and again._store.unsent_pushes() == []
+    assert receive(again, one)
+
+
+def test_unknown_calendar_is_not_silence(service):
+    visit = message("가상치과 예약", "9 15:00")
+    for snapshot in (None, synced(NOW - timedelta(minutes=6), MEETING)):
+        with pytest.raises(ResourceReadError, match="incomplete"):
+            asyncio.run(service().evaluate(visit, snapshot))
+    # 다시 가져온 일정으로는 제안한다.
+    assert receive(service(), visit)
+
+
+def test_nothing_is_saved_when_there_is_nothing_to_tell(service):
+    ad = message("(광고) 가상치과 할인", deadline="9 23:59")
+    not_mine = message("가상 쿠폰", deadline="9 23:59")
+    free = message("가상치과 예약", "10 15:00")
+    for one, results in ((ad, ()), (not_mine, (reading("no"),)), (free, ())):
+        assert receive(service(*results), one) is None
+    assert saved(service()) == []
+
+
+def test_an_ad_does_not_ask_for_the_calendar_again(service):
+    ad = message("(광고) 가상치과 할인", "9 15:00", deadline="8 23:59")
+    assert asyncio.run(service().evaluate(ad, None)) is None
+
+
+def test_a_visit_that_started_while_waiting_is_not_offered(service):
+    judge = service()
+    times = iter([at("9 14:59"), at("9 15:00")])
+    judge._now = lambda: next(times)
+    one = message("가상치과 예약", "9 15:00")
+    snapshot = synced(at("9 14:59"), MEETING, booked(one))
+    assert asyncio.run(judge.evaluate(one, snapshot)) is None
+    assert next(times, None) is None
+    assert saved(judge) == []
+
+
+def test_only_the_owner_can_read_or_resolve(service):
+    judge = service()
+    proposal = receive(judge, message("가상치과 예약", "9 15:00"))
+    assert asyncio.run(judge.get_proposal(ME, proposal.proposal_id)) == proposal
+    with pytest.raises(ResourceReadError, match="not_found"):
+        asyncio.run(judge.get_proposal(OTHER, proposal.proposal_id))
+    for scope, proposal_id in ((OTHER, proposal.proposal_id), (ME, uuid4())):
+        with pytest.raises(StaleProblem):
+            asyncio.run(judge.resolve(scope, proposal_id))
+    assert judge._store.get_proposal(ME, proposal.proposal_id).resolved_at is None
+
+
+@pytest.mark.parametrize(
+    ("now", "starts", "expires"),
+    [
+        ("8 10:00", "9 15:00", "9 14:00"),
+        ("9 13:30", "9 15:00", "9 14:00"),
+        ("9 14:20", "9 15:00", "9 14:50"),
+        ("9 14:40", "9 15:00", "9 15:00"),
+    ],
+)
+def test_a_conflict_can_be_answered_until_it_is_too_late_to_move(service, now, starts, expires):
+    now = at(now)
+    proposal = receive(service(now=now), message("가상 수업", starts), now=now)
+    assert proposal.expires_at == at(expires)
+
+
+@pytest.mark.parametrize(
+    ("now", "deadline", "expires"),
+    [
+        ("8 14:00", "9 23:59", "8 17:00"),
+        ("8 16:30", "9 23:59", "8 17:00"),
+        ("8 16:31", "9 23:59", "9 17:00"),
+        ("8 20:00", "9 23:59", "9 17:00"),
+        ("9 18:00", "9 23:59", "9 23:59"),
+        ("9 10:00", "9 15:00", "9 15:00"),
+        ("8 20:00", "10 00:00", "9 17:00"),
+    ],
+)
+def test_a_deadline_can_be_answered_while_offices_are_open(service, now, deadline, expires):
+    now = at(now)
+    proposal = receive(service(MINE, now=now), message("재산세 납부", deadline=deadline), now=now)
+    assert proposal.expires_at == at(expires)
+    assert proposal.expires_at.astimezone(UTC) > now
+
+
+@pytest.mark.parametrize(
+    ("facts", "title", "text"),
+    [
+        (("요가 수업", "8 12:00"), "면접", "오늘(8일) 오후 12시 요가 수업이 면접과 겹쳐요."),
+        (("KTX", "9 09:05"), "회의(본사)", "내일(9일) 오전 9시 5분 KTX이(가) 회의(본사)와 겹쳐요."),
+        (("진료 2", "12 15:00"), "회의 1", "4월 12일 오후 3시 진료 2가 회의 1과 겹쳐요."),
+        (("상담", "9 15:00"), "가" * 50, f"내일(9일) 오후 3시 상담이 {'가' * 40}…와 겹쳐요."),
+    ],
+)
+def test_the_conflict_message_reads_naturally(service, facts, title, text):
+    subject, starts = facts
+    day = starts.split()[0]
+    other = event(title, f"{day} 00:30", f"{day} 23:00")
+    assert receive(service(), message(subject, starts), other).message == text
+
+
+@pytest.mark.parametrize(
+    ("deadline", "until"),
+    [
+        ("9 23:59", "내일(9일)"),
+        ("10 00:00", "내일(9일)"),
+        ("9 18:00", "내일(9일) 오후 6시"),
+        ("8 23:59", "오늘(8일)"),
+    ],
+)
+def test_the_deadline_message_tells_the_last_day(service, deadline, until):
+    proposal = receive(service(MINE), message("과제 제출", deadline=deadline))
+    assert proposal.message == f"과제 제출이 {until}까지예요. 처리할 방법을 확인할까요?"
+
+
+def test_a_guessed_overlap_is_not_stated_as_certain(service):
+    dinner = event("저녁 약속", "9 16:30", "9 18:00")
+    long = reading("yes", 120, [("no", "yes")])
+    proposal = receive(service(long), message("영화 관람", "9 15:00"), dinner, listed=False)
+    assert proposal.message == "내일(9일) 오후 3시 영화 관람이 저녁 약속과 겹칠 수 있어요."
+
+
+def test_a_conflict_is_chosen_over_a_deadline(service):
+    both = message("가상치과 예약", "9 15:00", deadline="9 12:00")
+    proposal = receive(service(), both)
+    assert proposal.kind == "schedule_conflict"
+    assert service()._store.get_proposal(ME, proposal.proposal_id).deadline is None
+
+
+@pytest.mark.parametrize(
+    ("again", "quiet"), [("10 00:00", True), ("9 18:00", True), ("8 23:59", False)]
+)
+def test_the_same_last_day_is_the_same_deadline(service, again, quiet):
+    receive(service(MINE), message("도서 반납", deadline="9 23:59"))
+    assert (receive(service(MINE), message("도서 반납", deadline=again)) is None) == quiet
+
+
+def test_existing_proposals_become_separate_problems(open_store):
+    engine, config = open_store()._engine, Config("alembic.ini")
+    command.downgrade(config, "0002_proactivity_store")
+    ids = {uuid4(), uuid4()}
+    with engine.begin() as conn:
+        for proposal_id in ids:
+            conn.execute(
+                proposals.insert().values(
+                    proposal_id=proposal_id,
+                    user_id=ME.user_id,
+                    assistant_id=ME.assistant_id,
+                    event_id=uuid4(),
+                    kind="deadline_approaching",
+                    message="가상 도서 반납",
+                    expires_at=NOW,
+                )
+            )
+    command.upgrade(config, "head")
+    with engine.connect() as conn:
+        found = conn.execute(sa.select(proposals.c.proposal_id, proposals.c.problem_id)).all()
+    assert set(found) == {(one, one) for one in ids}
