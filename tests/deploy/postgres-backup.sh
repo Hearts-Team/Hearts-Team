@@ -5,21 +5,28 @@ root=$(git rev-parse --show-toplevel)
 tmp=$(mktemp -d)
 export COMPOSE_PROJECT_NAME="hearts-backup-test-$$" COMPOSE_FILE="$tmp/compose.yaml"
 unset COMPOSE_ENV_FILES DOCKER_HOST
+POSTGRES_PASSWORD=$(openssl rand -hex 24)
+export POSTGRES_PASSWORD
 cat > "$COMPOSE_FILE" <<'YAML'
+x-postgres: &postgres
+  image: postgres:16-alpine
+  environment:
+    POSTGRES_USER: agent
+    POSTGRES_DB: agent
+    POSTGRES_PASSWORD:
+  tmpfs:
+    - /var/lib/postgresql/data
+  healthcheck:
+    test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "agent"]
+    interval: 1s
+    retries: 40
 services:
   db:
-    image: postgres:16-alpine
+    <<: *postgres
     network_mode: none
-    environment:
-      POSTGRES_USER: agent
-      POSTGRES_DB: agent
-      POSTGRES_HOST_AUTH_METHOD: trust
-    tmpfs:
-      - /var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "agent"]
-      interval: 1s
-      retries: 40
+  restore:
+    <<: *postgres
+    ports: ["127.0.0.1::5432"]
 YAML
 cleanup() {
   docker compose down -v
@@ -39,29 +46,79 @@ case "$2" in
 esac
 STUB
 chmod +x "$tmp/aws"
-docker compose up --wait -d db
+docker compose up --wait -d db restore
 {
   python -m alembic upgrade head --sql
   cat <<'SQL'
 CREATE ROLE hearts_runtime NOLOGIN;
 CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 CREATE TABLE runtime.store (value text);
+INSERT INTO runtime.store VALUES ('old-approval');
 CREATE ROLE hearts_keys NOLOGIN;
 GRANT SELECT, INSERT, UPDATE (last_used_at, revoked_at) ON developer_keys TO hearts_keys;
-INSERT INTO developer_keys VALUES (gen_random_uuid(), 'demo', repeat('0',64), now(), now()+interval '1 day');
+INSERT INTO developer_keys VALUES (gen_random_uuid(), 'demo',
+  encode(sha256(('hearts_dev_' || repeat('x',43))::bytea),'hex'), now(), now()+interval '1 day');
 SQL
 } | docker compose exec -T db psql -U agent -d agent -v ON_ERROR_STOP=1 -q
 cd "$tmp"
 export PATH="$tmp:$PATH"
-bash "$root/deploy/postgres-backup.sh" mock ap-northeast-2 | grep -Fx 'active_keys=1'
+output=$(bash "$root/deploy/postgres-backup.sh" mock ap-northeast-2)
+grep -Fx 'active_keys=1' <<< "$output"
+grep -Fx 'Restore verified' <<< "$output"
 archive=$(docker compose exec -T db pg_restore --list < saved.dump)
 grep -Fq ' TABLE public developer_keys ' <<< "$archive"
 if grep -Eq ' SCHEMA - runtime | TABLE (DATA )?runtime ' <<< "$archive"; then
   echo 'Unexpected runtime data in backup' >&2
   exit 1
 fi
+
+# Rehearse a clean install using restricted logins and only the synthetic archive.
+keys_password=$(openssl rand -hex 24)
+runtime_password=$(openssl rand -hex 24)
+target=(docker compose exec -T restore)
+sql=("${target[@]}" psql -X -U agent -d agent -v ON_ERROR_STOP=1 -qAt)
+"${sql[@]}" <<SQL
+CREATE ROLE hearts_keys LOGIN PASSWORD '$keys_password';
+CREATE ROLE hearts_runtime LOGIN PASSWORD '$runtime_password';
+SQL
+"${target[@]}" pg_restore -U agent -d agent --exit-on-error --single-transaction < saved.dump
+"${sql[@]}" -c 'CREATE SCHEMA runtime AUTHORIZATION hearts_runtime'
+addr=$(docker compose port restore 5432)
+[[ $addr =~ ^127\.0\.0\.1:[0-9]+$ ]]
+env -i PATH="$PATH" PYTHONPATH="$root" PLAYGROUND_MODE=shared PLAYGROUND_HOST=127.0.0.1 \
+  PLAYGROUND_PROXY_KEY="$(openssl rand -hex 32)" \
+  DEVELOPER_KEYS_DATABASE_URL="postgresql+psycopg://hearts_keys:$keys_password@$addr/agent" \
+  RUNTIME_DATABASE_URL="postgresql://hearts_runtime:$runtime_password@$addr/agent" \
+  python - <<'PY'
+import os
+from fastapi.testclient import TestClient
+from app.main import app
+
+with TestClient(app, base_url="https://127.0.0.1") as client:
+    assert client.get("/health").json() == {"status": "ok"}
+    headers = {
+        "X-Forwarded-Proto": "https",
+        "X-Hearts-Proxy-Key": os.environ["PLAYGROUND_PROXY_KEY"],
+        "X-API-Key": "hearts_dev_" + "x" * 43,
+    }
+    assert client.get("/api/config", headers=headers).status_code == 200
+PY
+# A successful /health alone could also mean the in-memory fallback was used.
+test "$("${sql[@]}" -c 'SELECT count(*) FROM developer_keys WHERE last_used_at IS NOT NULL')" = 1
+test "$("${sql[@]}" -c 'SELECT count(*) FROM runtime.store')" = 0
+test "$("${sql[@]}" -c 'SELECT count(*) FROM runtime.checkpoints')" = 0
+echo 'Restored API startup and key authentication verified'
+
 if CORRUPT=yes bash "$root/deploy/postgres-backup.sh" mock ap-northeast-2; then
   echo 'Unexpected success on corrupt download' >&2
   exit 1
 fi
+# A legacy dump with runtime must never reach the API startup step.
+docker compose exec -T db pg_dump -U agent -d agent -Fc > saved.dump
+if output=$(bash "$root/deploy/postgres-backup.sh" mock ap-northeast-2 agent/legacy.dump 2>&1); then
+  echo 'Unexpected success restoring old run state' >&2
+  exit 1
+fi
+grep -Fq 'schema "runtime" already exists' <<< "$output"
+echo 'Legacy runtime archive rejected'
 test -z "$(find . -name '.pg-backup.*' -print)"

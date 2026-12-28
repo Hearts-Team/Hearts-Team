@@ -7,6 +7,7 @@ from app.contracts import ToolOutcome
 from app.contracts.interfaces import StepStop
 
 from .actions import FORM_ACTIONS
+from .transport import source
 
 REASONS = {
     "worker_busy": "다른 웹 조회가 끝나기를 기다리다 시간이 지났어요",
@@ -39,10 +40,6 @@ REASONS = {
 
 class StopBrowsing(StepStop):
     pass
-
-
-def source(url: str) -> str:
-    return urlsplit(url)._replace(query="", fragment="").geturl()
 
 
 class Evidence:

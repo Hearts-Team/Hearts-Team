@@ -1,7 +1,8 @@
-"""Apply an in-place update to the existing dev backup stack before deploying the API."""
+"""Check every dev rollout for a fresh restore, updating the backup policy when needed."""
 
 import os
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -11,6 +12,8 @@ from botocore.exceptions import WaiterError
 STACK = "hearts-dev-postgres-backup"
 REGION = "ap-northeast-2"
 DEPLOY = Path(__file__).resolve().parent
+# Daily at 03:00 KST, with one hour for scheduling and completion delays.
+MAX_BACKUP_AGE = timedelta(hours=25)
 # No IAM, bucket policies, resource creation/removal, or changes to the backup target.
 ALLOWED = {
     ("Backups", "AWS::S3::Bucket"): {"LifecycleConfiguration"},
@@ -59,13 +62,14 @@ def validate(plan, stack_id, change_id):
     return changed
 
 
-def verify_restore(ssm, association, instance, bucket, since):
-    """Only accept the current association version, target and actual restore output."""
+def verify_restore(ssm, association, instance, bucket, since, *, refresh_if_missing=False):
+    """Verify a recent restore for this stack revision, association version and target."""
     version = ssm.describe_association(AssociationId=association)["AssociationDescription"][
         "AssociationVersion"
     ]
     for _ in range(100):
         runs = ssm.describe_association_executions(AssociationId=association, MaxResults=50)
+        now = datetime.now(UTC)
         latest = max(
             (
                 run
@@ -75,7 +79,18 @@ def verify_restore(ssm, association, instance, bucket, since):
             key=lambda run: run["CreatedTime"],
             default=None,
         )
-        if latest is None or latest["Status"] in {"Pending", "InProgress"}:
+        if latest and latest["CreatedTime"] > now:
+            raise RuntimeError("Backup execution timestamp is in the future")
+        if latest and latest["Status"] in {"Pending", "InProgress"}:
+            time.sleep(5)
+            continue
+        if latest is None or now - latest["CreatedTime"] > MAX_BACKUP_AGE:
+            # A stack update already starts a run. Only an unchanged stack may need one.
+            if refresh_if_missing:
+                print("No recent restore. Requesting a new backup and restore check.", flush=True)
+                ssm.start_associations_once(AssociationIds=[association])
+                refresh_if_missing = False
+                since = max(since, now.replace(microsecond=0))
             time.sleep(5)
             continue
         if latest["Status"] != "Success":
@@ -100,8 +115,11 @@ def verify_restore(ssm, association, instance, bucket, since):
         lines = plugin["Output"].strip().splitlines()
         if (
             invocation["Status"] != "Success"
-            or not lines
+            or plugin.get("Status") != "Success"
+            or plugin.get("ResponseCode") != 0
+            or len(lines) < 3
             or not lines[0].startswith(f"Uploaded s3://{bucket}/agent/")
+            or lines[1] != "Checking " + lines[0].removeprefix("Uploaded ")
             or lines[-1] != "Restore verified"
         ):
             raise RuntimeError("Missing successful backup upload or restore verification")
@@ -110,7 +128,7 @@ def verify_restore(ssm, association, instance, bucket, since):
     raise TimeoutError("No matching successful backup execution")
 
 
-def deploy(cfn, ssm, instance):
+def deploy(cfn, ssm, instance, *, update_policy=True):
     (stack,) = cfn.describe_stacks(StackName=STACK)["Stacks"]
     parameters = {p["ParameterKey"]: p["ParameterValue"] for p in stack["Parameters"]}
     outputs = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
@@ -123,8 +141,14 @@ def deploy(cfn, ssm, instance):
     ):
         raise RuntimeError("Check backup stack status, target and execution role before continuing")
 
-    stack_id = stack["StackId"]
     association, bucket = outputs["AssociationId"], outputs["BackupBucket"]
+    updated_at = apply_policy(cfn, ssm, stack["StackId"], association) if update_policy else None
+    since = updated_at or stack.get("LastUpdatedTime") or stack["CreationTime"]
+    verify_restore(ssm, association, instance, bucket, since, refresh_if_missing=updated_at is None)
+
+
+def apply_policy(cfn, ssm, stack_id, association) -> datetime | None:
+    """Return the update time if this deployment already triggered a backup."""
     script = (DEPLOY / "postgres-backup.sh").read_text()
     if not 0 < len(script.encode()) <= 4096:
         raise ValueError("BackupScript must be 1–4096 bytes")
@@ -160,27 +184,30 @@ def deploy(cfn, ssm, instance):
             raise
         cfn.delete_change_set(**ref)
         print("No backup changes. Checking the last restore for the current configuration.")
-        since = stack.get("LastUpdatedTime") or stack["CreationTime"]
-    else:
-        plan = cfn.describe_change_set(**ref)
-        changed = validate(plan, stack_id, created["Id"])
-        cfn.execute_change_set(**ref)
-        cfn.get_waiter("stack_update_complete").wait(
-            StackName=stack_id, WaiterConfig={"Delay": 15, "MaxAttempts": 52}
-        )
-        (updated,) = cfn.describe_stacks(StackName=stack_id)["Stacks"]
-        if updated["ChangeSetId"] != created["Id"] or updated["StackStatus"] != "UPDATE_COMPLETE":
-            raise RuntimeError("The expected backup change set did not finish")
-        since = updated["LastUpdatedTime"]
-        # State Manager runs a modified association immediately. Lifecycle-only updates do not.
-        if "DailyBackup" not in changed:
-            ssm.start_associations_once(AssociationIds=[association])
-    verify_restore(ssm, association, instance, bucket, since)
+        return None
+
+    plan = cfn.describe_change_set(**ref)
+    changed = validate(plan, stack_id, created["Id"])
+    cfn.execute_change_set(**ref)
+    cfn.get_waiter("stack_update_complete").wait(
+        StackName=stack_id, WaiterConfig={"Delay": 15, "MaxAttempts": 52}
+    )
+    (updated,) = cfn.describe_stacks(StackName=stack_id)["Stacks"]
+    if updated["ChangeSetId"] != created["Id"] or updated["StackStatus"] != "UPDATE_COMPLETE":
+        raise RuntimeError("The expected backup change set did not finish")
+    # State Manager runs a modified association immediately. Lifecycle-only updates do not.
+    if "DailyBackup" not in changed:
+        ssm.start_associations_once(AssociationIds=[association])
+    return updated["LastUpdatedTime"]
 
 
 if __name__ == "__main__":
+    update = os.environ.get("UPDATE_BACKUP_POLICY", "true")
+    if update not in {"true", "false"}:
+        raise SystemExit("Expected UPDATE_BACKUP_POLICY to be true or false")
     deploy(
         boto3.client("cloudformation", region_name=REGION),
         boto3.client("ssm", region_name=REGION),
         os.environ["DEV_INSTANCE_ID"],
+        update_policy=update == "true",
     )

@@ -5,6 +5,7 @@ import re
 import secrets
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from functools import cache
 from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Annotated
@@ -332,5 +333,11 @@ def install_playground(
     app.mount("/", StaticFiles(directory=WEB, html=True), name="web")
 
 
-app = FastAPI(title="Hearts Agent Playground")
-install_playground(app, shared=False)
+@cache
+def __getattr__(name: str) -> FastAPI:
+    """공용 서버는 install_playground만 가져온다. 로컬 진입점에서만 앱을 만든다."""
+    if name != "app":
+        raise AttributeError(name)
+    app = FastAPI(title="Hearts Agent Playground")
+    install_playground(app, shared=False)
+    return app

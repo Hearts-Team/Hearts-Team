@@ -49,11 +49,17 @@ for attempt in {1..60}; do
   if docker exec "$probe" pg_isready -q -h 127.0.0.1 -U agent -d agent; then break; fi
   sleep 1
 done
-psql_probe -c 'CREATE ROLE hearts_keys NOLOGIN' </dev/null
+psql_probe -c 'CREATE ROLE hearts_keys NOLOGIN; CREATE ROLE hearts_runtime NOLOGIN' </dev/null
 # Do not send COPY data or SQL values to SSM if the archive fails to restore.
 docker exec -i "$probe" pg_restore -U agent -d agent --exit-on-error --single-transaction \
   < "$work/remote.dump" 2>/dev/null || { echo 'pg_restore failed' >&2; exit 1; }
 psql_probe <<'SQL'
+-- Fail if the archive brought back old approvals. The app owns a fresh schema.
+CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
+SET ROLE hearts_runtime;
+CREATE TABLE runtime.restore_probe (id integer);
+DROP TABLE runtime.restore_probe;
+RESET ROLE;
 SELECT 'schema=' || version_num FROM alembic_version;
 SELECT 'keys=' || count(*) FROM developer_keys;
 DO $$

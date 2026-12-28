@@ -37,6 +37,10 @@ def https(url: str) -> bool:
         return False
 
 
+def source(url: str) -> str:
+    return urlsplit(url)._replace(query="", fragment="").geturl()
+
+
 async def public_address(host: str) -> str:
     if not valid_host(host):
         raise ValueError("invalid hostname")

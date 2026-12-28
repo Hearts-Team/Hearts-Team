@@ -1,9 +1,11 @@
 FROM python:3.13-slim
 WORKDIR /service
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright PYTHONDONTWRITEBYTECODE=1
+# The service and its health checks share the base image's standard library.
+RUN python -m compileall -q -x '/site-packages/' /usr/local/lib/python3.*
 COPY pyproject.toml uv.lock ./
 RUN python -m pip install --no-cache-dir uv==0.14.0 \
-    && uv sync --frozen --no-dev --extra browser --no-cache --no-python-downloads \
+    && uv sync --frozen --no-dev --extra browser --no-cache --no-python-downloads --compile-bytecode \
     && python -m pip uninstall -y uv
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libatomic1 fonts-noto-cjk \
@@ -25,6 +27,7 @@ PY
 
 RUN install -d -m 0700 -o 10001 -g 10001 /var/lib/hearts-llm
 COPY app/ ./app/
+RUN .venv/bin/python -m compileall -q app
 USER 10001:10001
 EXPOSE 8000
 CMD ["/service/.venv/bin/uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
