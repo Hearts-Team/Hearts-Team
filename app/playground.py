@@ -58,6 +58,7 @@ from app.interaction.computer_use.agent import WEB_DESCRIPTION
 from app.interaction.router import widget_router
 from app.interaction.widget_provider import HeartsWidgets
 from app.memory import conversation
+from app.memory.router import router as memory_router
 from app.runtime import mobile
 from app.runtime.check_requests import CheckProviders
 from app.runtime.checkpoint import RuntimeStore
@@ -332,6 +333,7 @@ def install_playground(
         endpoints.get(
             "/runs/usage", tags=["Agent Loop"], summary="내 API 키의 모델 사용량과 예상 비용"
         )(personal_usage)
+    endpoints.include_router(memory_router)
     endpoints.include_router(router)
 
     demo = None
