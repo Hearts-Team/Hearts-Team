@@ -26,7 +26,8 @@ MAX_SYNTHESIS_CALLS = 32
 MAX_GROUP_SENTENCES = 3
 MAX_GROUP_CHARS = 100
 GROUP_WAIT_SECONDS = 0.35
-BOUNDARY = re.compile(r"""[\r\n]+|[.!?。！？…]+["'”’」』)]*(?=\s|$|[가-힣])""")
+# 문장 부호 묶음은 첫 글자에서만 검사한다. 거기서 실패하면 묶음 중간에서도 항상 실패한다.
+BOUNDARY = re.compile(r"""[\r\n]+|(?<![.!?。！？…])[.!?。！？…]+["'”’」』)]*(?=\s|$|[가-힣])""")
 
 
 def _speech_client() -> httpx.AsyncClient:
@@ -46,7 +47,8 @@ class VoiceOutput:
         self.emit = emit
         self.synthesize = synthesize
         self.voice_id = VOICE_IDS[character]
-        self.buffer = ""
+        self._parts: list[str] = []
+        self._only_marker = False  # _parts가 목록 번호와 공백뿐인지 여부
         self.number = 0
         self.group: list[str] = []
         self.timer: asyncio.TimerHandle | None = None
@@ -54,27 +56,49 @@ class VoiceOutput:
         self.worker: asyncio.Task | None = None
 
     def feed(self, delta: str) -> None:
-        self.buffer += delta
+        if not delta:
+            return
+        # 이전 청크에서 경계 판단을 미룬 숫자 뒤의 점만 다시 검사한다.
+        if self._parts and self._parts[-1] == ".":
+            delta = self._parts.pop() + delta
         start = 0
-        for match in BOUNDARY.finditer(self.buffer):
-            # 3.과 14가 다른 청크에 들어온 경우 소수점에서 자르지 않는다.
-            if (
-                match.end() == len(self.buffer)
-                and match.group() == "."
-                and self.buffer[match.start() - 1 : match.start()].isdigit()
-            ):
-                break
-            text = self.buffer[start : match.end()]
+        for match in BOUNDARY.finditer(delta):
+            if match.end() == len(delta) and match.group() == ".":
+                if start < match.start():
+                    self._append(delta[start : match.start()])
+                if self._parts and self._parts[-1][-1].isdigit():
+                    # 3.과 14가 다른 청크에 들어온 경우 소수점에서 자르지 않는다.
+                    self._append(".")
+                    return
+                start = match.start()
+            self._append(delta[start : match.end()])
+            start = match.end()
+            # 목록 번호 뒤에 공백만 이어지면 앞부분을 다시 합치지 않는다.
+            if self._only_marker:
+                continue
+            text = self._take_text()
             # 목록 번호는 다음 항목과 함께 읽는다.
             if re.fullmatch(r"\d{1,3}\.", text.strip()):
+                self._parts.append(text)
+                self._only_marker = True
                 continue
             self._sentence(text)
-            start = match.end()
-        self.buffer = self.buffer[start:]
+        if start < len(delta):
+            self._append(delta[start:])
+
+    def _append(self, part: str) -> None:
+        self._parts.append(part)
+        self._only_marker = self._only_marker and part.isspace()
+
+    def _take_text(self) -> str:
+        text = "".join(self._parts)
+        self._parts.clear()
+        self._only_marker = False
+        return text
 
     def discard_incomplete(self, text: str) -> str:
         """길이 제한으로 끝났을 때 발화가 확정된 원문만 남긴다."""
-        tail, self.buffer = self.buffer, ""
+        tail = self._take_text()
         if not self.number or not text.endswith(tail):
             return ""
         return text.removesuffix(tail).rstrip()
@@ -118,8 +142,7 @@ class VoiceOutput:
                 self.pending.put_nowait((self.number, text))
 
     async def finish(self) -> None:
-        self._sentence(self.buffer)
-        self.buffer = ""
+        self._sentence(self._take_text())
         self._flush_group()
         if self.worker:
             self.pending.put_nowait(None)

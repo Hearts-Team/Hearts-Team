@@ -166,6 +166,54 @@ def test_voice_groups_short_sentences_and_list_numbers(client, monkeypatch, elev
     assert events[-1][1]["message"] == "".join(parts)
 
 
+@pytest.mark.parametrize(
+    ("steps", "last"),
+    [
+        ([("수치는 ", []), ("3", []), (".", []), ("", []), ("14예요.", ["수치는 3.14예요."])], []),
+        ([("값 3.", []), ("”）", []), (" 끝!", ["값 3.”） 끝!"])], []),
+        ([("값 3.", []), ("!”)다음", ["값 3.!”)"])], ["다음"]),
+        ([("첫.", ["첫."]), ("?!", []), (" 둘…」셋。", ["둘…」", "셋。"])], []),
+        ([("a.b?!X", []), ("Y\r\n  다음", ["a.b?!XY"]), ("\n", ["다음"])], []),
+        ([(" 1", []), (".", []), ("\n", []), (" 항목.", ["1.\n 항목."])], []),
+        ([("12.", []), ("항목! 1", ["12.항목!"]), ("23. 끝.", ["123. 끝."])], []),
+        (
+            [("1.", []), ("\n", []), ("\r\n", []), (" \n", []), ("항목.", ["1.\n\r\n \n항목."])],
+            [],
+        ),
+        ([("1.\n", []), ("\n", []), (".", ["1.\n\n."]), ("\n", [])], []),
+        ([("1.\n", []), (" ", []), ("항", []), ("\n", ["1.\n 항"]), ("2.\n", [])], ["2."]),
+        ([("a!!!”X", []), ("?!", ["a!!!”X?!"]), ("!!X", []), ("\n", ["!!X"])], []),
+        ([("1234", []), (".", []), (" 다음", ["1234."])], ["다음"]),
+        ([("끝은 7", []), (".", [])], ["끝은 7."]),
+    ],
+)
+def test_sentence_events_at_chunk_boundaries(steps, last):
+    events = []
+    output = voice.VoiceOutput(lambda name, **data: events.append((name, data)), synthesize=False)
+    expected = []
+    for chunk, sentences in steps:
+        output.feed(chunk)
+        expected.extend(sentences)
+        assert events == [
+            ("sentence", {"sentence_id": index, "text": text})
+            for index, text in enumerate(expected, 1)
+        ]
+    asyncio.run(output.finish())
+    assert [data["text"] for _, data in events] == expected + last
+
+
+@pytest.mark.parametrize("tail", [(" 3", "."), (" 1.", "\n", "\n", " 미완"), (" a?!X", "  ", "끝")])
+def test_discard_incomplete_removes_exact_fragmented_tail(tail):
+    emit = Mock()
+    output = voice.VoiceOutput(emit, synthesize=False)
+    output.feed("완료.")
+    for chunk in tail:
+        output.feed(chunk)
+    assert output.discard_incomplete("완료." + "".join(tail)) == "완료."
+    asyncio.run(output.finish())
+    emit.assert_called_once_with("sentence", sentence_id=1, text="완료.")
+
+
 def test_group_size_and_timeout_do_not_hold_up_speech(monkeypatch, elevenlabs):
     monkeypatch.setattr(voice, "GROUP_WAIT_SECONDS", 0.01)
     long_text = "가" * voice.MAX_GROUP_CHARS + "."
