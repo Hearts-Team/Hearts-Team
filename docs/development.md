@@ -219,7 +219,7 @@ uv run --locked python -m tools.memory_lab db down --state "$STATE"
 
 ### 기억 장면 비교
 
-[가상 장면 10개](../examples/memory_scenes.py)를 실행한 변경 전후의 JSONL을 저장소 밖에 한 파일씩 둡니다. 로컬에서 가상 정보만 씁니다. 결과를 새로 만들 때는 유료 모델을 호출하므로 먼저 별도 승인을 받습니다. `model`은 기본으로 전달한 Bedrock 모델 ID이지만 `HEARTS_MAIN_MODEL=auto` 또는 `HEARTS_LLM_MODELS` 설정에 따라 선별·답변 요청을 다른 제공자에게도 보낼 수 있으므로 실행 전에 역할별 모델과 비용을 확인하세요. 아래 비교는 모델과 DB를 호출하지 않으며 역할별 모델 설정이 다른 실행은 `fixture_hash`로 구분해 비교에서 제외합니다.
+[가상 장면 10개](../examples/memory_cases.py)를 [실행](../examples/memory_scenes.py)한 변경 전후의 JSONL을 저장소 밖에 한 파일씩 둡니다. 로컬에서 가상 정보만 씁니다. 결과를 새로 만들 때는 유료 모델을 호출하므로 먼저 별도 승인을 받습니다. `model`은 기본으로 전달한 Bedrock 모델 ID이지만 `HEARTS_MAIN_MODEL=auto` 또는 `HEARTS_LLM_MODELS` 설정에 따라 선별·답변 요청을 다른 제공자에게도 보낼 수 있으므로 실행 전에 역할별 모델과 비용을 확인하세요. 아래 비교는 모델과 DB를 호출하지 않으며 역할별 모델 설정이 다른 실행은 `fixture_hash`로 구분해 비교에서 제외합니다.
 
 ```bash
 uv run --locked python -m tools.memory_lab compare-scenes \
@@ -228,10 +228,61 @@ uv run --locked python -m tools.memory_lab compare-scenes \
 
 - `planned`는 전체 장면 수, `paired`는 같은 조건에서 두 번 다 채점을 마친 장면 수입니다. `regressions`, `improvements`, `unchanged`는 R1~R4와 미리 정한 정답(10번 맞춤법)을 함께 본 결과가 나빠진, 좋아진, 그대로인 장면 번호입니다. 제품의 합격 판정은 아닙니다.
 - `unchanged`라도 위반한 기준이 바뀔 수 있습니다. `failures`에서 장면별로 변경 전후에 확인된 실패 기준(`R1`~`R4`, `task`)을 대조하세요. 비교하지 못한 장면도 확인된 실패는 남기며, 빈 목록은 통과를 뜻하지 않습니다.
-- 모두 비교하면 퇴보가 있어도 종료 코드는 0입니다. 누락, 실행 실패, 승인 대기, 채점 누락, 조건이 없거나 달라진 장면은 `unpaired`에 번호와 이유를 남기고 1로 끝납니다. 파일을 읽을 수 없거나 장면 번호가 중복되는 등 형식 오류가 있으면 2로 끝납니다.
+- 기본 명령은 모두 비교하면 퇴보가 있어도 종료 코드가 0입니다. 누락, 실행 실패, 승인 대기, 채점 누락, 조건이 없거나 달라진 장면은 `unpaired`에 번호와 이유를 남기고 1로 끝납니다. 파일을 읽을 수 없거나 장면 번호가 중복되는 등 형식 오류가 있으면 2로 끝납니다.
+
+새 실패나 채점 손실도 종료 코드로 확인하려면 위 명령 끝에 `--fail-on-regression`을 붙이세요. 이때만 비교를 마친 장면별로 새로 실패한 기준(`R1`~`R4`, `task`)을 `new_failures`에, `pass` 또는 `fail`에서 `none`으로 바뀐 기준(`R1`~`R4`)을 `lost_grades`에 표시합니다. 같은 장면에서 R1을 고쳤지만 R2가 새로 실패하면 `unchanged`여도 1로 끝납니다. 두 목록과 `unpaired`가 모두 비어 있으면 기존 실패가 남아 있어도 0입니다. 이는 제품 합격을 뜻하지 않습니다. 입력 오류는 그대로 2입니다.
+
+### 제품과 유지보수 효율 비교
+
+[실험 설계](memory-experiments.md#효율-판정)에 따라 실행 전에 계획을 고정하고 기준과 후보를 같은 조건으로 측정합니다. 다음 명령은 저장소 밖의 JSON 세 개를 비교합니다. 모델이나 DB에 접속하지 않습니다.
+
+```bash
+uv run --locked python -S -m tools.memory_lab compare-efficiency \
+  --plan "$HOME/memory-lab/plan.json" --before "$HOME/memory-lab/before.json" \
+  --after "$HOME/memory-lab/after.json"
+```
+
+아래는 형식만 보여 주는 가상 자료입니다. 한 쌍은 표본 부족으로 판정을 보류합니다. 계획의 `conditions_hash`는 입력·순서·시계·설정·판정 조건을 고정한 64자리 소문자 16진수입니다. `product`와 `maintenance`는 사례별로 묶어서 뽑을 단위를 지정합니다. 같은 사람의 반복 또는 같은 담당자·문제의 반복은 같은 단위입니다. 각 집단에 독립 단위가 20개 이상 필요하며, 표본 수와 꼬리 지연 추정이 타당한지 따로 검증한 뒤에만 `sample_validated`를 `true`로 둡니다.
+
+```json
+{
+  "conditions_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "before": "rev1", "after": "rev2", "seed": 42, "sample_validated": false,
+  "product": {"p1": "person1"}, "maintenance": {"m1": "worker_problem1"}
+}
+```
+
+두 결과 파일은 같은 형식입니다. 각 `revision`에는 계획에 정한 해당 버전을 씁니다. 아래 수치는 음수가 아닌 정수입니다.
+
+```json
+{
+  "conditions_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "revision": "rev1",
+  "product": {
+    "p1": {
+      "quality": "pass", "safe": true, "complete": true, "wall_us": 1000000,
+      "request_ledger": {"r1": 2},
+      "bedrock": [{"run_key": "r1", "input_tokens": 800, "output_tokens": 200, "total_requests": 2, "retries": 1}],
+      "billed_nano_usd": {"setup": 0, "migration": 0, "model": 800, "other": 200}
+    }
+  },
+  "maintenance": {
+    "m1": {
+      "quality": "pass", "safe": true, "complete": true,
+      "person_minutes": {"setup": 1, "migration": 1, "implementation": 4, "review": 1,
+                         "rework": 1, "recovery": 1, "operations": 1}
+    }
+  }
+}
+```
+
+- `wall_us`는 대기까지 포함한 업무 시작부터 끝까지의 마이크로초입니다. 예를 들어 1.490밀리초는 1490입니다. 밀리초 정수로 반올림하지 않습니다.
+- 전송이 있는 Run마다 결과 파일 안에서 유일한 가상 `run_key`를 붙입니다. `request_ledger`는 최종 요약이 아니라 독립적인 전송 기록에서 실패·취소·재시도를 포함해 Run별로 센 건수입니다. 동일 전송의 중복 로그는 한 번만 셉니다. 전송 기록을 확인할 수 없으면 `null`로 둡니다. Run이나 전송 횟수가 `bedrock`과 다르면 제품 판정을 보류합니다.
+- `bedrock`에는 최종 `summary.bedrock`에서 예시의 수치만 뽑아 한 번씩 넣습니다. 재개 전의 누계·재시도·캐시 토큰을 다시 더하지 않습니다. 전송이 없고 모델 청구액이 0임을 별도로 확인했을 때만 `"request_ledger": {}, "bedrock": [], "no_requests": true`를 씁니다. 취소·실패한 요청의 사용량을 모르면 `null`로 남깁니다.
+- 청구 내역에 맞춘 비용은 10억분의 1달러, 공수는 참여자별 시간을 합한 분 단위입니다. 준비와 이전은 한 번만 배분하고, 추정 비용·자동화 실행 시간을 실비·인시 대신 쓰지 않습니다. 도구는 청구 원본이나 검수 서명의 진위를 확인하지 않습니다. 입력에 대화·영수증·계정 정보는 넣지 않습니다.
+- `product.metrics`의 `tokens`, `wall_p95_us`, `billed_usd`와 `maintenance.metrics.person_minutes`에서 합계 또는 p95의 전후 값, 비율, 95% 구간, 판정과 사유를 확인합니다. 전부 `met`이면 종료 코드 0, 미달·보류·기각은 1, 잘못된 파일은 2입니다. `scope: product_and_person_minutes`는 제품 세 항목과 유지보수 공수만 뜻합니다. 개발 도구의 토큰·시간·비용이나 MC-50의 제품 합격을 판정하지 않습니다.
 
 ## 실제 Gmail 수집 확인 (로컬)
-
 개발자 컴퓨터에서 테스트 전용 Gmail 계정으로 새 메일이 Event가 되는지 확인합니다. 서버에는 아직 토큰을 저장하지 않습니다.
 
 1. Google Cloud `hearts-dev`에서 만든 데스크톱 앱 OAuth 클라이언트 JSON을 `secrets/google_oauth_client.json`에 둡니다. 동의 화면은 테스트 모드이고, 테스트 사용자로 등록한 계정만 로그인할 수 있습니다.
