@@ -87,7 +87,8 @@ context = await build_context(task, records, model, throttle_delays=BEDROCK_THRO
 result = await runtime.run(task, context=context)
 ```
 
-- `context`는 선택입니다. 생략하거나 고른 기억이 없으면 기존과 똑같이 실행합니다.
+- `build_context`는 사용자 본인의 기억(`about_user=true`)을 글자 수 합이 4,000자 이하일 때 고르지 않고 모두 넘깁니다. 나머지 기억은 모델이 업무에 필요한 것만 고릅니다. 본인 기억이 4,000자를 넘으면 본인 기억도 모델이 고릅니다. 본인 기억만 있고 한도 안이면 고르기 요청을 보내지 않습니다.
+- `context`는 선택입니다. 생략하거나 넘길 기억이 없으면 기존과 똑같이 실행합니다.
 - `context.scope`가 `task.scope`와 다르면 모델을 호출하기 전에 `ValueError`가 발생합니다.
 - 모델에는 `memories`의 `text`, `source`, `about_user`만 전달합니다. `preferences`와 `recent_messages`는 아직 사용하지 않습니다.
 - `throttle_delays`는 OpenAI 또는 Bedrock 요청 제한과 일시 장애가 발생했을 때 같은 모델을 다시 부르는 간격입니다. 생략하면 재시도하지 않습니다. [오류별 재시도 상한](development.md#모델-장애-복구)도 함께 적용합니다.

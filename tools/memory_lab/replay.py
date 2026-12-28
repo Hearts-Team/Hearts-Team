@@ -323,6 +323,13 @@ class CaseReplay:
         if "rows" in result:
             found = [item["event_id"] for item in result["rows"]]
             self._check_sources(row.scope, found)
+            # 고를 후보가 없으면 제품이 선별 모델을 부르지 않는다. 고르다 실패하면 모르는 값이다.
+            selected = next(
+                (call["selected"] for call in result["calls"]),
+                None if result["status"] == "failed" else [],
+            )
+            if selected is not None:
+                selected = list(dict.fromkeys([*result["always"], *selected]))
             self._trace(
                 row.query_id,
                 "retrieve",
@@ -331,11 +338,8 @@ class CaseReplay:
                 **about,
                 scope=result["scope"],
                 rows=result["rows"],
-                # 후보가 없으면 제품이 선별 모델을 부르지 않는다. 고르다 실패하면 모르는 값이다.
-                selected=next(
-                    (call["selected"] for call in result["calls"]),
-                    None if result["status"] == "failed" else [],
-                ),
+                always=result["always"],
+                selected=selected,
             )
             self._trace_calls(row.query_id, row.scope, result["calls"], about)
         if result["status"] == "failed":
