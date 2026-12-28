@@ -326,6 +326,10 @@ class CheckState(CheckRef):
     basis_digest: str = Field(pattern="^[0-9a-f]{64}$")
     # 등록부가 아직 비어 있어도 접수 때의 확인 기한을 넘겨 기다리지 않는다.
     check_until: AwareDatetime | None = Field(default=None, exclude_if=lambda v: v is None)
+    # 새 접수에서만 미전송을 보증한다. 이전 형식의 v1은 전송 직후 멈췄을 수도 있다.
+    hold_ready: StrictBool = Field(default=False, exclude_if=lambda v: not v)
+    # 보류 요청을 보내기 전에 저장한다. 재기동 시에는 같은 제안의 보류 여부만 읽는다.
+    hold_pending: StrictBool = Field(default=False, exclude_if=lambda v: not v)
     model_digest: Digest | None = Field(default=None, exclude_if=lambda v: v is None)
     selection: CheckSelection = Field(default_factory=CheckSelection)
     supports_v2: StrictBool = False

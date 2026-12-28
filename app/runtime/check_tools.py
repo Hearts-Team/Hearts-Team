@@ -43,8 +43,9 @@ from .checks import (
     CheckLimits,
     CheckSelection,
     TargetEvidence,
-    limit_reads,
     overlaps,
+    read_deadline,
+    read_with_limit,
     valid_basis,
     validate_candidate,
 )
@@ -84,10 +85,17 @@ class CheckFindings:
     permission: CheckFailure | None = None
     reviewed: ReviewState | None = None
     evidence_until: datetime | None = None
+    choices_until: datetime | None = None
     # 현재 도구가 직접 확인한 두 근거만 쓴다. 재시작 시 대화로부터 재구성하지 않는다.
     available_at: datetime | None = None
     needs_calendar: bool = False
     recheck_offer: Callable[[], Awaitable[bool]] | None = None
+
+    @property
+    def question_until(self) -> datetime | None:
+        if self.choices_until is not None and self.evidence_until is not None:
+            return min(self.choices_until, self.evidence_until)
+        return self.choices_until or self.evidence_until
 
     def current(self, now: datetime) -> CheckIssue | None:
         target = self.target if self.target_until is None or now < self.target_until else None
@@ -224,7 +232,7 @@ async def _read_target(
     findings: CheckFindings | None = None,
     expected_refs: TargetRefs | None = None,
     event_revision: str | None = None,
-) -> TargetEvidence | TargetInspection | None:
+) -> TargetEvidence | TargetInspection:
     """최초 조회는 모호한 대상을 질문한다. 재검증은 저장된 대상만 허용한다."""
     source = ctx.basis.source
     if source is None:
@@ -250,7 +258,7 @@ async def _read_target(
         for item in inspection.candidates:
             ctx.check_target(item, now())
         selection.offer(tuple(EventChoice.from_target(c) for c in inspection.candidates))
-        return None
+        return inspection
     if inspection.status != "unique":
         raise ResourceReadError("incomplete")
     item = inspection.candidates[0]
@@ -484,21 +492,41 @@ async def build_check_tools(
     if task.source != "proactive":
         raise ValueError("제안에서 시작한 업무가 필요합니다.")
     owner = task.scope
-    async with limit_reads(now, limits.dial_before):
-        basis = await proposals.inspect(owner, proposal_id)
-        if accepted_basis is not None:
-            if accepted_basis.hold_state != "clear" or basis != accepted_basis.model_copy(
-                update={"hold_state": "accepted"}
-            ):
-                raise ResourceReadError("incomplete")
-        elif basis.hold_state != "clear":
+    read_by = read_deadline()
+    deadline = limits.dial_before
+    expected = None
+    if accepted_basis is not None:
+        expected = accepted_basis.model_copy(update={"hold_state": "accepted"})
+        if accepted_basis.hold_state != "clear" or not valid_basis(expected, now()):
             raise ResourceReadError("incomplete")
-        ctx = await _read_context(
-            task, run_id, proposal_id, basis, limits, resources, now, selection
-        )
-    findings = findings or CheckFindings()
+        deadline = check_deadline(expected, limits)
+    basis = await read_with_limit(
+        now,
+        deadline,
+        lambda: proposals.inspect(owner, proposal_id),
+        read_by=read_by,
+        preapproval=True,
+    )
+    if expected is not None and basis != expected:
+        raise ResourceReadError("incomplete")
+    if (expected is None and basis.hold_state != "clear") or not valid_basis(basis, now()):
+        raise ResourceReadError("incomplete")
     # 새 질문은 답을 받은 뒤에도 같은 제안을 검증할 수 있는 기간에만 유효하다.
     read_until = check_deadline(basis, limits)
+    # 취소를 늦게 처리하는 조회는 실행에 저장할 선택을 직접 변경할 수 없다.
+    pending = selection.model_copy() if selection else None
+    ctx = await read_with_limit(
+        now,
+        read_until,
+        lambda: _read_context(task, run_id, proposal_id, basis, limits, resources, now, pending),
+        read_by=read_by,
+        preapproval=True,
+    )
+    if selection is not None:
+        selection.binding = pending.binding
+        selection.account = pending.account
+        selection.choices = pending.choices
+    findings = findings or CheckFindings()
     findings.evidence_until = read_until
     # 서로 다른 조회는 어느 순서든 가능하다. 재조회가 실패하면 옛 근거를 재사용하지 않는다.
     target_lock, calendar_lock = asyncio.Lock(), asyncio.Lock()
@@ -522,6 +550,15 @@ async def build_check_tools(
         if current != basis or not valid_basis(current, now()) or now() >= limits.dial_before:
             raise ResourceReadError("incomplete")
 
+    async def read_current[T](read: Callable[[], Awaitable[T]]) -> T:
+        async def checked() -> T:
+            await check_basis()
+            result = await read()
+            await check_basis()
+            return result
+
+        return await read_with_limit(now, read_until, checked, preapproval=True)
+
     @tool(response_format="content_and_artifact")
     async def inspect_booking(runtime: ToolRuntime[RunTrace]) -> tuple[str, ToolOutcome]:
         """현재 제안의 예약 대상과 문의·확정 지원 여부만 확인합니다. 발신하지 않습니다."""
@@ -533,25 +570,28 @@ async def build_check_tools(
             target = None
             findings.recheck_offer = None
             findings.target = findings.target_until = findings.permission = None
+            findings.choices_until = None
             findings.support = findings.candidate_until = None
             try:
-                async with limit_reads(now, read_until):
-                    await check_basis()
-                    observed = await _read_target(
-                        ctx, resources, calendar, phone, now, selection, findings=findings
+                pending_target = selection.model_copy() if selection else None
+                assessment = CheckFindings()
+                observed = await read_current(
+                    lambda: _read_target(
+                        ctx, resources, calendar, phone, now, pending_target, findings=assessment
                     )
-                    await check_basis()
-                if observed is None:
-                    return selection.instruction, ToolOutcome.SUCCEEDED
-                until = min(
-                    observed.valid_until,
-                    basis.proposal.expires_at,
-                    basis.reference_until,
-                    basis.history_complete_until,
-                    limits.dial_before,
                 )
+                # 마지막 제안 재검증을 기다리는 동안 만료된 선택지는 사본에서 꺼내지 않는다.
+                until = min(observed.valid_until, read_until)
+                if now() >= until:
+                    raise ResourceReadError("incomplete")
+                if selection is not None:
+                    selection.choices = pending_target.choices
+                findings.support = assessment.support
                 if isinstance(observed, TargetInspection):
-                    if observed.status != "missing" or now() >= until:
+                    if observed.status == "multiple":
+                        findings.choices_until = until
+                        return selection.instruction, ToolOutcome.SUCCEEDED
+                    if observed.status != "missing":
                         raise ResourceReadError("incomplete")
                     findings.target, findings.target_until = "target_missing", until
                     return (
@@ -620,10 +660,7 @@ async def build_check_tools(
             findings.available_at = None
             findings.availability = None
             try:
-                async with limit_reads(now, read_until):
-                    await check_basis()
-                    synced_at = await _availability(ctx, calendar, now)
-                    await check_basis()
+                synced_at = await read_current(lambda: _availability(ctx, calendar, now))
                 if synced_at is None:
                     # 한 구간의 겹침만으로 다른 후보까지 불가능하다고 판단하지 않는다.
                     findings.availability = "window_conflict"
@@ -683,8 +720,10 @@ async def build_check_tools(
             modes = tuple(call.requirements.mode for call in original.calls)
             if candidate_for({"option": modes[-1]}).calls != original.calls:
                 return False
-            async with limit_reads(now, original.expires_at):
-                fresh = await refresh_candidate(
+            fresh = await read_with_limit(
+                now,
+                original.expires_at,
+                lambda: refresh_candidate(
                     task=task,
                     run_id=run_id,
                     proposal_id=proposal_id,
@@ -701,7 +740,9 @@ async def build_check_tools(
                     event_revision=original.target.event.revision
                     if original.target.event
                     else None,
-                )
+                ),
+                preapproval=True,
+            )
             checked = now()
             return (
                 checked < min(original.expires_at, checked + APPROVAL_TTL) <= fresh.expires_at

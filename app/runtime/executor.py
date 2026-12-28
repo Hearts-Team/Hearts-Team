@@ -4,6 +4,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 
+import httpx
+
 from app.contracts import Action, Scope, ToolOutcome, ToolResult
 from app.contracts.interfaces import (
     ActionConflict,
@@ -24,6 +26,16 @@ from .recovery import (
     recover_change,
     resolve_change,
     unknown,
+)
+
+# 전송 중 응답 유실 가능성이 있는 오류만 다룬다. 요청 구성 오류와 응답 상태는 제외한다.
+TRANSPORT_ERRORS = (
+    TimeoutError,
+    ConnectionError,
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.ProxyError,
+    httpx.RemoteProtocolError,
 )
 
 
@@ -131,7 +143,7 @@ async def _execute_once(
 
     try:
         result = await send(action.model_copy(deep=True))
-    except (TimeoutError, ConnectionError):
+    except TRANSPORT_ERRORS:
         result = unknown(action)
     if result.operation_id != action.operation_id:
         raise ActionConflict("다른 작업의 변경 결과입니다.")

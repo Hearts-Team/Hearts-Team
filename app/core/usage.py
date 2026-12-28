@@ -18,7 +18,13 @@ from app.contracts.agent_event import (
     RoleUsage,
 )
 
-from .bedrock_limiter import BedrockQueueTimeout, RequestTiming, is_throttled, shared_limiter
+from .bedrock_limiter import (
+    BedrockQueueTimeout,
+    RequestTiming,
+    check_before_send,
+    is_throttled,
+    shared_limiter,
+)
 from .budget import NANO, BudgetExceeded, estimate
 from .config import MAIL_ROLES, ModelRole, ModelRoutes
 from .key_usage import Counts, today
@@ -383,6 +389,7 @@ async def transmission(model, messages, options):
                 background=tracker.background or step.role in MAIL_ROLES,
                 amount=lambda: _estimated_cost(model, messages, options),
             )
+            check_before_send()
             with track_request(region, model_id, step=step, tracker=tracker) as response:
                 # 하위 요청이 겹쳐도 시작 시점의 전송 순번으로 정산한다.
                 sent_on = reservation.day if reservation else today()
@@ -416,7 +423,8 @@ async def transmission(model, messages, options):
         attempt = _Model(region, model_id, missing=1)
         if response is not None:
             attempt.record(response.usage)
-        cost = attempt.cost()
+        # 예약 후 전송 전에 중단한 경우만 0으로 정산한다. 전송 후 응답 유실은 미확인이다.
+        cost = 0 if reservation is not None and response is None else attempt.cost()
         tracker.log.event(
             "llm",
             status,

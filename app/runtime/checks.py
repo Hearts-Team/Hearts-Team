@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Literal, Self
 from uuid import UUID
+from weakref import WeakKeyDictionary
 
 from pydantic import AwareDatetime, Field, model_validator
 
@@ -34,6 +35,11 @@ from app.contracts.proactivity import ProposalEvidence
 from .check_selection import CheckSelection as CheckSelection
 
 READ_TIMEOUT_SECONDS = 5
+# 실행 자리 8개에서 대상·일정을 각각 읽을 수 있다. 취소가 끝나지 않은 읽기도 포함한다.
+MAX_PREAPPROVAL_READS = 16
+_preapproval_reads: WeakKeyDictionary[asyncio.AbstractEventLoop, set[asyncio.Future]] = (
+    WeakKeyDictionary()
+)
 _cancelled_reads: set[asyncio.Future] = set()
 
 
@@ -84,10 +90,19 @@ async def read_with_limit[T](
     read: Callable[[], Awaitable[T]],
     *,
     read_by: float | None = None,
+    preapproval: bool = False,
 ) -> T:
     """순수 조회만 분리한다. 제공자가 취소를 늦게 처리해도 호출자는 기한에 복귀한다."""
     async with limit_reads(now, expires_at, read_by=read_by):
+        # 확인용 조회가 밀려도 승인 재검사와 이미 시작한 작업의 원본 대조는 계속한다.
+        if preapproval:
+            pending = _preapproval_reads.setdefault(asyncio.get_running_loop(), set())
+            if len(pending) >= MAX_PREAPPROVAL_READS:
+                raise ResourceReadError("unavailable")
         task = asyncio.ensure_future(read())
+        if preapproval:
+            pending.add(task)
+            task.add_done_callback(pending.discard)
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:

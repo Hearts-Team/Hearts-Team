@@ -12,8 +12,9 @@ from app.contracts.booking import CallEvidence
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import HandoffKey
 from app.proactivity import reasoning
-from app.runtime import checkpoint
+from app.runtime import check_execution, checkpoint
 from app.runtime.check_delivery import CheckDelivery
+from app.runtime.checks import ProposalNotRegistered
 from app.runtime.runs import Run
 
 from .check_fakes import CheckExample, Pause
@@ -26,19 +27,27 @@ from .test_proposal_checks import limits_for, proposal
 from .test_proposal_source import engine as engine
 
 
-def test_two_devices_share_one_approval_and_one_confirmed_calendar_change(monkeypatch, engine):
+@pytest.mark.parametrize("first_report", ["final", "pending", "before_close"])
+def test_two_devices_share_one_approval_and_one_call(monkeypatch, engine, first_report):
     scene, storage = CheckExample(), checkpoint.memory_storage()
     booking = CallEvidence.model_validate(scene.raw["report"])
+
+    def final_report(action):
+        return booking.model_copy(update={"operation_id": action.operation_id})
+
     options = scenario_options(
-        engine,
-        scene,
-        report=lambda action: booking.model_copy(update={"operation_id": action.operation_id}),
+        engine, scene, report=final_report if first_report == "final" else lambda _: None
     )
+    if first_report == "before_close":
+        options["execution"] = replace(options["execution"], recheck_pending_before_close=True)
     service = options["delivery"].handoff
+    service.supports_updates = True
     model = prepare([call("update_booking_calendar", "write", **SLOT)], "완료")
     conflict = scene.basis.conflict
     key = (conflict.account_id, conflict.event_id)
     meeting = scene.resources.events[key].model_copy(deep=True)
+    target = scene.account.account_id, scene.target.refs.event_id
+    original = scene.resources.events[target].model_copy(deep=True)
     find = Mock(wraps=reasoning.find)
     monkeypatch.setattr(reasoning, "find", find)
     publish = scene.phone.publish
@@ -49,6 +58,35 @@ def test_two_devices_share_one_approval_and_one_confirmed_calendar_change(monkey
         publish(action, evidence)
 
     monkeypatch.setattr(scene.phone, "publish", late_report)
+    invoke = AsyncMock(wraps=scene.phone.invoke)
+    recover = AsyncMock(wraps=scene.phone.recover)
+    monkeypatch.setattr(scene.phone, "invoke", invoke)
+    monkeypatch.setattr(scene.phone, "recover", recover)
+
+    async def reconcile_pending(checks, run, approval_id):
+        # 동일한 확정 보고가 실행 종료 뒤에만 도착한다. 일정 반영 기한은 아직 남아 있다.
+        first = await closed_result(checks, run)
+        action = invoke.await_args.args[0]
+        assert first.execution.phone.evidence.report == "pending"
+        assert first.recheck.kind == "phone" and first.recheck.operation_id == action.operation_id
+        assert first.execution.calendar is None and scene.resources.update_calls == 0
+        calls = model.ainvoke.await_count
+        await until(lambda: len(service.accepted) >= 2)
+        scene.phone.publish(action, final_report(action))
+        assert first.recheck.next_at <= scene.now() < scene.calendar_before
+        checks.registry.collect()
+        assert checks.providers.inputs(scene.scope, first.proposal_id).phone is scene.phone
+        await checks.rechecks.drain_once()
+        latest = await closed_result(checks, run)
+        assert latest.closure_id == first.closure_id and latest.recheck.stopped == "verified"
+        assert latest.execution.calendar is None and model.ainvoke.await_count == calls
+        recover.assert_awaited_once_with(action)
+        await until(lambda: len(service.accepted) >= 3)
+        assert service.accepted == [
+            (scene.scope, HandoffKey(kind="approval", reference_id=approval_id)),
+            (scene.scope, HandoffKey(kind="result", reference_id=run.id, result_version=1)),
+            (scene.scope, HandoffKey(kind="result", reference_id=run.id, result_version=2)),
+        ]
 
     async def scenario():
         async with (
@@ -89,25 +127,59 @@ def test_two_devices_share_one_approval_and_one_confirmed_calendar_change(monkey
             assert pending == (await phone.get(address)).json()["booking_state"]["current"]
             approval_id = run.approval.approval_id
             scene.assert_read_only()
+            invoke.assert_not_called()
+            recover.assert_not_called()
 
+            async def receive_before_close(delay):
+                step = run.check.execution.phone
+                assert delay == step.recheck.min_interval_seconds and not run.active
+                assert step.evidence.report == "pending" and step.reads == 0
+                action = invoke.await_args.args[0]
+                scene.phone.publish(action, final_report(action))
+
+            if first_report == "before_close":
+                monkeypatch.setattr(check_execution, "sleep", receive_before_close)
             decision = asyncio.create_task(approve(tablet, run))
             async with after_close:
                 # 종료 쓰기의 응답을 아직 받지 못한 프로세스도 조회 시 저장된 한 건을 사용한다.
                 committed = (await phone.get(address)).json()
-                assert committed["status"] == "completed"
+                assert committed["result_version"] == 1
             await decision
-            await assert_handoffs(options, scene, run.id, approval_id, 1)
             assert committed == (await tablet.get(address)).json()
+            if first_report == "before_close":
+                recover.assert_awaited_once_with(invoke.await_args.args[0])
+                assert (await closed_result(checks, run)).execution.phone.reads == 1
+            else:
+                recover.assert_not_called()
+            if first_report == "pending":
+                assert committed["booking_result"]["outcome"] == "UNKNOWN"
+                await reconcile_pending(checks, run, approval_id)
+                committed = (await phone.get(address)).json()
+                assert committed == (await tablet.get(address)).json()
+                assert committed["result_version"] == 2 and committed["status"] == "partial_failed"
+                assert committed["booking_result"]["calendar"] == "failed"
+                assert scene.resources.events[target] == original
+                assert scene.resources.update_calls == scene.resources.verify_calls == 0
+            else:
+                await assert_handoffs(options, scene, run.id, approval_id, 1)
+                assert committed["status"] == "completed"
+                assert committed["booking_result"]["calendar"] == "updated"
+                assert scene.resources.events[target].window.model_dump(mode="json") == SLOT
+                assert scene.resources.update_calls == scene.resources.verify_calls == 1
             result = committed["booking_result"]
-            assert result["outcome"] == "CONFIRMED" and result["calendar"] == "updated"
+            assert result["outcome"] == "CONFIRMED"
             assert (
                 result["confirmed_start"] == SLOT["start"]
                 and result["confirmed_end"] == SLOT["end"]
             )
-            original = scene.resources.events[scene.account.account_id, scene.target.refs.event_id]
-            assert original.window.model_dump(mode="json") == SLOT
             assert scene.resources.events[key] == meeting
-            assert scene.phone.dial_count == scene.resources.update_calls == 1
+            # 발신 마감과 마지막 재조회가 끝나면 입력만 해제하고 접수 이력은 보존한다.
+            checks.registry.collect()
+            with pytest.raises(ProposalNotRegistered):
+                checks.providers.inputs(scene.scope, scene.basis.proposal.proposal_id)
+            assert (await phone.post(path(scene), json=body())).json() == first.json()
+            invoke.assert_awaited_once()
+            assert scene.phone.dial_count == 1
 
     asyncio.run(asyncio.wait_for(scenario(), 12))
 

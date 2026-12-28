@@ -1,9 +1,9 @@
-"""제안 확인의 승인 대기만 검증한다. 결정, 발신, 일정 쓰기, 푸시 인계는 하지 않는다."""
+"""제안 확인의 승인 대기와 공개 중단을 검증한다. 실제 발신·일정 쓰기는 하지 않는다."""
 
 import asyncio
 import json
 from datetime import timedelta
-from unittest.mock import AsyncMock, PropertyMock
+from unittest.mock import AsyncMock, Mock, PropertyMock
 from uuid import UUID
 
 import pytest
@@ -11,11 +11,12 @@ import pytest
 from app.contracts import BookingApprovalView, BookingViewState
 from app.contracts.operations import ResourceReadError
 from app.core.config import APPROVAL_TTL
-from app.runtime import checkpoint, router, runs
+from app.runtime import check_requests, checkpoint, router, runs
+from app.runtime import checks as check_limits
 
-from .check_fakes import CheckExample
+from .check_fakes import CheckExample, Pause
 from .run_helpers import call, script, until
-from .test_check_acceptance import body, path, serve
+from .test_check_acceptance import body, inputs_for, path, serve
 from .test_proposal_checks import limits_for, proposal
 from .test_proposal_source import engine as engine
 from .test_proposal_source import stored
@@ -28,6 +29,172 @@ def prepare():
     return script(
         [call("inspect_booking", "read"), call("check_availability", "free")], [proposal()]
     )
+
+
+def test_pending_shares_only_concurrent_reads_and_rechecks_each_wait(monkeypatch):
+    scene = CheckExample()
+    other = CheckExample("checkup", scope=scene.scope, anchor=scene.now())
+    model = script(
+        [call("inspect_booking", "read"), call("check_availability", "free")],
+        [proposal()],
+        [call("inspect_booking", "read"), call("check_availability", "free")],
+        [proposal()],
+    )
+
+    def delay_accounts(item, pause):
+        accounts = item.resources.list_accounts
+
+        async def delayed(owner):
+            await pause()
+            return await accounts(owner)
+
+        monkeypatch.setattr(item.resources, "list_accounts", delayed)
+
+    async def scenario():
+        async with serve(
+            monkeypatch, scene, model, checkpoint.memory_storage(), other_scene=other
+        ) as (client, checks):
+            for item in (scene, other):
+                response = await client.post(path(item), json=body())
+                assert response.status_code == 202
+                await checks.runs[UUID(response.json()["run_id"])].worker
+            first, second = checks.runs.values()
+            expected = [str(first.id), str(second.id)]
+            # 두 요청이 같은 두 승인을 함께 검증할 때만 대기를 푼다. 직렬 조회로는 진행할 수 없다.
+            dental, checkup = Pause(), Pause()
+            delay_accounts(scene, dental)
+            delay_accounts(other, checkup)
+            reads = Mock(wraps=checks._list_read)
+            verify = AsyncMock(wraps=checks.verify_candidate)
+            monkeypatch.setattr(checks, "_list_read", reads)
+            monkeypatch.setattr(checks, "verify_candidate", verify)
+            both = asyncio.gather(client.get("/api/pending"), client.get("/api/pending"))
+            async with dental, checkup:
+                await until(lambda: reads.call_count == 4)
+            for response in await both:
+                assert response.status_code == 200
+                assert [v["approval"]["run_id"] for v in response.json()] == expected
+            assert verify.await_count == 2
+
+            # 완료된 원본 조회는 재사용하지 않고, 한 건의 장애에도 부분 목록을 공개하지 않는다.
+            other.proposals.unavailable = True
+            assert (await client.get("/api/pending")).status_code == 503
+            other.proposals.unavailable = False
+            # 이전 목록의 첫 검증은 성공했다. 두 번째를 기다리는 동안 더 최근 검증이 실패한다.
+            address = f"/api/runs/{first.id}"
+            for submit in (False, True):
+                slow = Pause()
+                delay_accounts(other, slow)
+                old = asyncio.create_task(client.get("/api/pending"))
+                async with slow:
+                    await until(lambda: len(checks._list_reads) == 1)
+                    scene.proposals.unavailable = True
+                    if submit:
+                        failed = await client.post(
+                            address + "/decision",
+                            json={
+                                "approval_id": str(first.approval.approval_id),
+                                "approve": True,
+                                "option_id": "inquire_only",
+                            },
+                        )
+                    else:
+                        failed = await client.get(address)
+                    assert failed.status_code == 503 and not first.booking_view
+                assert (await old).status_code == 503 and not first.booking_view
+                scene.proposals.unavailable = False
+                assert len((await client.get("/api/pending")).json()) == 2
+                assert first.booking_view
+
+            checkup = Pause()
+            delay_accounts(other, checkup)
+            waiting = asyncio.create_task(client.get("/api/pending"))
+            async with checkup:
+                assert (await client.post(f"/api/runs/{first.id}/cancel")).status_code == 200
+            response = await waiting
+            assert response.status_code == 200
+            assert [v["approval"]["run_id"] for v in response.json()] == expected[1:]
+
+            # 원래 그래프가 사라져 결정이 격리되면 이미 시작한 목록에서도 차단한다.
+            paused = Pause()
+            delay_accounts(other, paused)
+            waiting = asyncio.create_task(client.get("/api/pending"))
+            async with paused:
+                await checks.storage.saver.adelete_thread(str(second.id))
+                failed = await client.post(
+                    f"/api/runs/{second.id}/decision",
+                    json={
+                        "approval_id": str(second.approval.approval_id),
+                        "approve": True,
+                        "option_id": second.booking_view.allowed_options[0],
+                    },
+                )
+                assert failed.status_code == 503 and second.id in checks.ledger.quarantined
+            assert (await waiting).status_code == 503
+            scene.assert_read_only()
+            other.assert_read_only()
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_timed_out_list_keeps_one_source_read_without_blocking_other_users(monkeypatch):
+    scene, other = CheckExample(), CheckExample()
+    extra = CheckExample("checkup", scope=scene.scope, anchor=scene.now())
+    # 한 사용자의 서로 다른 승인 두 건이 전체 조회 자리를 차지할 수 없게 한다.
+    monkeypatch.setattr(check_requests, "MAX_LIST_READS", 2)
+    monkeypatch.setattr(check_requests, "MAX_USER_LIST_READS", 1)
+    model = script(
+        [call("inspect_booking", "read"), call("check_availability", "free")],
+        [proposal()],
+        [call("inspect_booking", "read"), call("check_availability", "free")],
+        [proposal()],
+        [call("inspect_booking", "read"), call("check_availability", "free")],
+        [proposal()],
+    )
+
+    async def scenario():
+        async with serve(
+            monkeypatch, scene, model, checkpoint.memory_storage(), other_scene=other
+        ) as (client, checks):
+            checks.registry.register(
+                extra.scope, extra.basis.proposal.proposal_id, inputs_for(extra)
+            )
+            for item, headers in ((scene, {}), (other, OTHER), (extra, {})):
+                response = await client.post(path(item), json=body(), headers=headers)
+                assert response.status_code == 202
+                await checks.runs[UUID(response.json()["run_id"])].worker
+            first, second, _ = checks.runs.values()
+            paused = Pause()
+
+            async def late(*args):
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    await paused()
+                    raise ResourceReadError("not_found") from None
+
+            with monkeypatch.context() as patch:
+                blocked = AsyncMock(side_effect=late)
+                patch.setattr(scene.proposals, "inspect", blocked)
+                patch.setattr(extra.proposals, "inspect", blocked)
+                patch.setattr(check_limits, "READ_TIMEOUT_SECONDS", 0.08)
+                assert (await client.get("/api/pending")).status_code == 503
+                async with paused:
+                    for _ in range(3):
+                        assert (await client.get("/api/pending")).status_code == 503
+                    blocked.assert_awaited_once()
+                    response = await client.get("/api/pending", headers=OTHER)
+                    assert response.status_code == 200
+                    assert response.json()[0]["approval"]["run_id"] == str(second.id)
+            await until(lambda: not checks._inflight)
+            assert not first.booking_view and first.waiting
+            assert (await client.get("/api/pending")).status_code == 200
+            assert first.booking_view
+            scene.assert_read_only()
+            other.assert_read_only()
+            extra.assert_read_only()
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
 def test_publish_once_after_save_and_recheck(monkeypatch):
@@ -218,6 +385,11 @@ def test_recheck_closes_old_approval(monkeypatch, engine, change):
                 scene.proposals.inspect = AsyncMock(side_effect=ResourceReadError("not_found"))
             else:
                 scene.clock = run.approval.expires_at
+                with monkeypatch.context() as patch:
+                    patch.setattr(checks.ledger, "save", AsyncMock(side_effect=TimeoutError))
+                    assert (await client.get("/api/pending")).status_code == 503
+                    assert run._ending and not run.result
+                await run._commit_end()
             assert (await client.get("/api/pending")).json() == []
             view = (await client.get(address)).json()
             reason, status = {

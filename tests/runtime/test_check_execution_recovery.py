@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import replace
+from datetime import timedelta
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -195,6 +196,17 @@ def test_restart_recovers_entered_action_without_duplicate_send(monkeypatch, sto
                 return saved
 
             monkeypatch.setattr(CheckStore, "save_execution", lose_marker)
+        if stop == "offline":
+            # 복원 중 종료 저장도 실패했다. 발신 기한이 지나도 첫 정리에서 입력을 잃으면 안 된다.
+            scene.clock = scene.dial_before
+            save = CheckStore.save
+
+            async def delay_close(ledger, run_id, record, version):
+                if "closed_check" in record:
+                    raise TimeoutError
+                return await save(ledger, run_id, record, version)
+
+            monkeypatch.setattr(CheckStore, "save", delay_close)
         # 새 실행을 받을 수 없어도 이미 진입한 전화는 원래 작업 ID로만 대조한다.
         restored = None if stop == "offline" else execution
         async with serve(monkeypatch, scene, model, storage, execution=restored) as (_, checks):
@@ -205,6 +217,15 @@ def test_restart_recovers_entered_action_without_duplicate_send(monkeypatch, sto
                 "after_request",
                 "lost_ack",
             )
+            if stop == "offline":
+                closing = checks.runs[run.id]
+                assert closing._pending_end and closing._retry and not closing._slot
+                assert (
+                    checks.providers.inputs(scene.scope, closing.check.proposal_id).phone
+                    is scene.phone
+                )
+                monkeypatch.setattr(CheckStore, "save", save)
+                await closing._commit_end()
             if readonly:
                 assert run.id not in checks.runs
             else:
@@ -230,6 +251,66 @@ def test_restart_recovers_entered_action_without_duplicate_send(monkeypatch, sto
                 assert scene.resources.update_calls == 1
 
     asyncio.run(asyncio.wait_for(scenario(), 12))
+
+
+def test_last_phone_read_and_binding_must_keep_current_evidence(monkeypatch):
+    async def scenario(stage, patch):
+        scene = CheckExample()
+        if stage in ("read", "bind"):
+            scene.resources.valid_until = scene.now() + timedelta(minutes=5)
+        provider = enable_execution(scene)
+        invoke = AsyncMock(wraps=scene.phone.invoke)
+        recover = AsyncMock(wraps=scene.phone.recover)
+        patch.setattr(scene.phone, "invoke", invoke)
+        patch.setattr(scene.phone, "recover", recover)
+
+        def bind(*args, **kwargs):
+            bound = provider.bind(*args, **kwargs)
+            if stage == "bind":
+                scene.clock = scene.resources.valid_until
+            elif stage == "revoked":
+                scene.permissions = ()
+            return bound
+
+        execution = replace(provider, bind=Mock(side_effect=bind))
+        async with serve(
+            patch, scene, prepare("확인"), checkpoint.memory_storage(), execution=execution
+        ) as (client, checks):
+            run = await start(client, checks, scene)
+            approval_until = run.approval.expires_at
+            current = check_execution.CheckExecution._current_entry
+
+            async def final_read(engine):
+                if stage == "hung":
+                    await asyncio.Event().wait()
+                result = await current(engine)
+                if stage in ("read", "approval_only"):
+                    scene.clock = approval_until
+                return result
+
+            patch.setattr(check_execution.CheckExecution, "_current_entry", final_read)
+            if stage == "hung":
+                patch.setattr(check_limits, "READ_TIMEOUT_SECONDS", 0.1)
+            option = "inquire_only" if stage == "approval_only" else "confirm_within_limits"
+            await approve(client, run, option)
+            closed = run.closed_check
+            assert run._slot is None and closed.execution.phone.entered_at
+            assert scene.now() < scene.dial_before and not closed.recheck
+            assert scene.resources.update_calls == 0
+            recover.assert_not_called()
+            if stage == "approval_only":
+                # 결정은 이미 유효하게 저장됐고 대상 근거와 발신 기한은 남아 있다.
+                invoke.assert_awaited_once()
+                assert scene.phone.dial_count == 1 and closed.status == "completed"
+            else:
+                assert execution.bind.call_count == int(stage in ("bind", "revoked"))
+                invoke.assert_not_called()
+                assert closed.execution.phone.dispatch == "not_sent"
+                scene.assert_read_only()
+
+    for stage in ("read", "hung", "bind", "revoked", "approval_only"):
+        with monkeypatch.context() as patch:
+            asyncio.run(asyncio.wait_for(scenario(stage, patch), 5))
 
 
 def test_lost_invoke_response_uses_only_the_original_phone(monkeypatch):

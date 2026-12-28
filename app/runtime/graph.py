@@ -94,6 +94,10 @@ logger = logging.getLogger(__name__)
 BUSY_MESSAGE = "모델 요청이 많아 답변을 마치지 못했어요. 잠시 후 다시 시도해 주세요."
 
 
+class CheckExpired(Exception):
+    """사용자 승인 전 확인에 필요한 근거의 기한이 지났다."""
+
+
 def _stop_reason(message: AIMessage) -> str | None:
     """불완전한 응답의 도구를 실행하지 않도록 Responses 종료 상태도 검사한다."""
     metadata = message.response_metadata
@@ -794,6 +798,15 @@ class AgentRuntime:
             self.bindings = gateway.ToolBindings(tools)
         return self.bindings
 
+    def _check_model_deadline(self) -> None:
+        if (
+            self.check_execution is None
+            and self.check_findings
+            and self.check_findings.evidence_until
+            and self.check_now() >= self.check_findings.evidence_until
+        ):
+            raise CheckExpired
+
     async def _reply(
         self,
         trace: RunTrace,
@@ -836,7 +849,10 @@ class AgentRuntime:
             messages = [messages[0], request.model_copy(update={"content": content}), *messages[2:]]
 
         budget = WaitBudget(
-            limit=min(BEDROCK_QUEUE_TIMEOUT, MAX_THROTTLE_WAIT - trace.throttle_wait)
+            limit=min(BEDROCK_QUEUE_TIMEOUT, MAX_THROTTLE_WAIT - trace.throttle_wait),
+            before_send=self._check_model_deadline
+            if self.check_findings and self.check_execution is None
+            else None,
         )
         chunks = []
 
@@ -991,6 +1007,7 @@ class AgentRuntime:
         try:
             # invoke_model은 호출을 시작할 때 횟수를 올리므로 여유는 그 전에 확인한다.
             bindings = self._turn_bindings(state, runtime.context)
+            self._check_model_deadline()
             reply = await runtime.context.invoke_model(
                 self._reply(
                     runtime.context,
@@ -999,10 +1016,18 @@ class AgentRuntime:
                     bindings=bindings,
                 )
             )
+        except CheckExpired:
+            raise
         except Exception as exc:
             # 외부 모델 오류의 본문에 입력이나 인증 정보가 포함될 수 있다.
             logger.warning("모델 호출 실패 (%s)", type(exc).__name__)
             return {"failure": model_failure(exc, "모델 호출에 실패했습니다.")}
+
+        try:
+            self._check_model_deadline()
+        except CheckExpired:
+            # 이미 전송한 판단은 늦은 답과 도구 요청을 버리고, 복원할 수 있게 완료 판정을 남긴다.
+            return {"failure": "응답을 기다리는 동안 확인 근거의 유효 기간이 지났습니다."}
 
         if not isinstance(reply, AIMessage) or reply.invalid_tool_calls:
             return {"failure": "모델의 도구 호출 형식이 올바르지 않습니다."}
@@ -1071,7 +1096,7 @@ class AgentRuntime:
                         question = parsed.prepare(
                             self.check_selection,
                             now=self.check_now(),
-                            deadline=self.check_findings.evidence_until
+                            deadline=self.check_findings.question_until
                             if self.check_findings
                             else None,
                         )

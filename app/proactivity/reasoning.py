@@ -3,19 +3,40 @@
 assess가 문자 정보를 일정, 시계와 비교해 겹치는 일정과 임박한 마감을 찾고, decide가 그중 사용자에게
 알릴 것만 남긴다. 값만으로 정할 수 있는 것은 코드가 정하고, 일의 뜻을 알아야 하는 것만 LLM에 묻는다.
 믿을 수 없는 일정으로는 겹친다고도, 겹치지 않는다고도 하지 않는다.
+
+Proposals는 알릴 것을 제안으로 만들어 저장한다. 같은 일을 이미 제안했으면 새로 만들지 않는다.
 """
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from datetime import datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 from enum import StrEnum
+from uuid import UUID, uuid4
 
 from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel, Field, model_validator
+from sqlalchemy.exc import SQLAlchemyError
 
-from app.contracts import CalendarEvent, CalendarSnapshot, NotificationFacts, TimeWindow
-from app.contracts.proactivity import ConflictRef
+from app.contracts import (
+    CalendarEvent,
+    CalendarSnapshot,
+    Event,
+    NotificationFacts,
+    Proposal,
+    Scope,
+    TimeWindow,
+)
+from app.contracts.operations import ResourceReadError
+from app.contracts.proactivity import (
+    ConflictRef,
+    HoldReason,
+    HoldStatus,
+    ProposalEvidence,
+    ProposalSource,
+    StaleProblem,
+)
 
 from .detection import (
     AD_LABEL,
@@ -26,7 +47,9 @@ from .detection import (
     _quote,
     ask,
 )
-from .state import alike, same_name
+from .grouping import Candidate, Entry, match
+from .state import _same_deadline, alike, same_name
+from .store import ProposalRecord, Store, StoredProposal
 from .watch import POSSIBLE_LENGTH
 
 logger = logging.getLogger(__name__)
@@ -45,6 +68,15 @@ ANSWER_TIMEOUT = 30.0
 
 # 캘린더의 제목은 길이 제한이 없다. 무슨 일인지 알아볼 만큼만 보낸다.
 MAX_TITLE = 100
+
+# 알림은 좁은 화면에서 읽는다. 겹친 일정의 제목은 이만큼만 적는다.
+MAX_SHOWN_TITLE = 40
+
+# 제안을 누를 수 있는 기간. 지금 눌러도 일을 끝낼 수 있을 때까지로 한다. 공통 규격의 두 예시에 맞춘
+# 값이고, 재서 정한 값이 아니다.
+CHANGE_LEAD = timedelta(hours=1)  # 예약을 옮기려면 시작하기 이만큼 전에는 전화해야 한다
+OFFICE_CLOSES = time(17)  # 마감 전에 처리하려면 전화를 받는 시간에 눌러야 한다
+MIN_ANSWER = timedelta(minutes=30)  # 늦게 온 소식이라도 이만큼은 누를 수 있게 한다
 
 
 class Doubt(StrEnum):
@@ -307,18 +339,21 @@ async def _read(
     sleep: Sleep,
 ) -> Reading | UnknownReason:
     """업무명과 일정의 뜻을 묻는다. 어떤 이유로든 답을 쓸 수 없으면 그 이유를 돌려준다."""
-    try:
-        async with asyncio.timeout(ANSWER_TIMEOUT):
-            reading = await ask(model, Reading, _reading_messages(facts, doubtful), sleep)
-    except TimeoutError:
-        logger.warning("%s초 안에 답을 받지 못함", ANSWER_TIMEOUT)
-        return UnknownReason.NO_RESPONSE
-    except ModelUnavailable as error:
-        logger.error("모델을 부를 수 없어 확실한 것만 알림: %s", error)
-        return UnknownReason.NO_RESPONSE
+    reading = await _in_time(ask(model, Reading, _reading_messages(facts, doubtful), sleep))
     if isinstance(reading, Reading) and reading.steering:
         return UnknownReason.STEERED
     return reading
+
+
+async def _in_time[Answer](asking: Awaitable[Answer]) -> Answer | UnknownReason:
+    try:
+        async with asyncio.timeout(ANSWER_TIMEOUT):
+            return await asking
+    except TimeoutError:
+        logger.warning("%s초 안에 답을 받지 못함", ANSWER_TIMEOUT)
+    except ModelUnavailable as error:
+        logger.error("모델을 부를 수 없어 LLM 없이 정함: %s", error)
+    return UnknownReason.NO_RESPONSE
 
 
 def _reading_messages(
@@ -358,3 +393,280 @@ def _clashes(
     if Answer.NO in checks:
         return Answer.NO
     return Answer.UNSURE if Answer.UNSURE in checks else Answer.YES
+
+
+class Proposals:
+    """공통 규격의 ProposalService와 ProposalSupport. 저장까지만 하고 푸시는 보내지 않는다."""
+
+    def __init__(
+        self,
+        store: Store,
+        model: BaseChatModel | None = None,
+        now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        sleep: Sleep = asyncio.sleep,
+    ):
+        self._store = store
+        self._model = model
+        self._now = now
+        self._sleep = sleep
+
+    async def evaluate(self, event: Event, calendar: CalendarSnapshot | None) -> Proposal | None:
+        """새로 알릴 일이면 제안을 저장하고 돌려준다. 알릴 일이 없거나 이미 알렸으면 None이다.
+
+        일정을 믿을 수 없어 겹치는지 모르면 ResourceReadError를 낸다. 알릴 일이 없는 것과 다르므로
+        일정을 다시 가져와 부른다.
+        """
+        facts = NotificationFacts.model_validate(event.payload)
+        if await asyncio.to_thread(self._store.offered, event.scope, event.event_id):
+            return None
+        findings = assess(facts, calendar, self._now())
+        decision = await decide(facts, findings, self._model, self._sleep)
+        if not decision.tell:
+            if findings.gap and decision.silence is None:
+                raise ResourceReadError("incomplete")
+            return None
+        while True:
+            # 비교하는 동안 LLM을 기다릴 수 있어 사용자의 다른 소식을 막지 않는다. 대신 저장할 때
+            # 그사이 바뀐 것이 있으면 다시 비교한다.
+            now = self._now()
+            draft = _draft(event, facts, decision, now)
+            if draft.about <= now:
+                return None
+            kind = draft.saved.proposal.kind
+            related = await asyncio.to_thread(
+                self._store.related, event.scope, event.event_id, kind, draft.about
+            )
+            if any(record.saved.event_id == event.event_id for record in related):
+                return None
+            earlier = await self._same_problem(draft, related)
+            if not all(_may_offer_again(record, now) for record in earlier):
+                return None
+            record = _continue(draft, earlier)
+            if await asyncio.to_thread(self._store.offer, event.scope, record, related):
+                return record.saved.proposal
+
+    async def get_proposal(self, scope: Scope, proposal_id: UUID) -> Proposal:
+        """해결됐거나 기간이 지난 제안도 돌려준다. 없거나 본인의 것이 아니면 둘을 구분하지 않는다."""
+        saved = await asyncio.to_thread(self._store.get_proposal, scope, proposal_id)
+        if saved is None:
+            raise ResourceReadError("not_found")
+        return saved.proposal
+
+    async def resolve(self, scope: Scope, proposal_id: UUID) -> None:
+        """이 일을 다시 제안하지 않는다. 이미 해결됐으면 처음 해결된 시각을 그대로 둔다."""
+        if not await asyncio.to_thread(self._store.resolve_proposal, scope, proposal_id):
+            if await asyncio.to_thread(self._store.get_proposal, scope, proposal_id) is None:
+                raise StaleProblem
+
+    async def inspect(self, scope: Scope, proposal_id: UUID) -> ProposalEvidence:
+        """제안을 만든 근거와 지금의 상태. Runtime이 이 일을 시작해도 되는지 확인할 때 읽는다."""
+        try:
+            records = await asyncio.to_thread(self._store.problem, scope, proposal_id)
+        except SQLAlchemyError:
+            raise ResourceReadError("unavailable") from None
+        record = next((r for r in records if r.saved.proposal.proposal_id == proposal_id), None)
+        if record is None:
+            raise ResourceReadError("not_found")
+        now = self._now()
+        if record.source is None or record.reference_until <= now:
+            raise ResourceReadError("incomplete")
+        if any(one.saved.resolved_at for one in records):
+            state = "resolved"
+        elif record is not records[-1]:
+            state = "superseded"
+        else:
+            state = "active" if now < record.saved.proposal.expires_at else "expired"
+        conflict = record.saved.conflict
+        basis = [record.source.event_id]
+        if conflict:
+            basis += [conflict.event_id, conflict.revision]
+        holds = {one.hold for one in records}
+        return ProposalEvidence(
+            proposal=record.saved.proposal,
+            state=state,
+            problem_ref=str(record.problem_id),
+            problem_started_at=record.problem_started_at,
+            basis_revision="/".join(map(str, basis)),
+            hold_state=next((hold for hold in ("uncertain", "accepted") if hold in holds), "clear"),
+            source=record.source,
+            conflict=conflict,
+            reoffer_until=record.reoffer_until,
+            reference_until=record.reference_until,
+            # 이 일의 제안, 해결, 보류를 모두 이 저장소에 적고 지우지 않으므로 처음부터의 이력이 있다.
+            history_complete_since=record.problem_started_at,
+            history_complete_until=record.reference_until,
+        )
+
+    async def hold(
+        self, scope: Scope, proposal_id: UUID, problem_ref: str, reason: HoldReason
+    ) -> HoldStatus:
+        """Runtime이 맡은 일을 다시 제안하지 않게 한다. 제안의 확인과 실행은 막지 않는다."""
+        if reason not in ("accepted", "uncertain"):
+            raise ValueError("유효한 재안내 보류 사유가 필요합니다.")
+        try:
+            problem_id = UUID(problem_ref)
+        except ValueError:
+            return "stale"
+        try:
+            return await asyncio.to_thread(
+                self._store.hold_problem, scope, proposal_id, problem_id, reason
+            )
+        except SQLAlchemyError:
+            raise ResourceReadError("unavailable") from None
+
+    async def _same_problem(
+        self, draft: ProposalRecord, related: list[ProposalRecord]
+    ) -> list[ProposalRecord]:
+        """related 가운데 같은 일의 제안 모두. 시각은 코드가 비교하고, 이름이 다를 때만 LLM에 묻는다.
+
+        LLM도 모르면 다른 일로 본다. 한 번 더 알리는 것이 놓치는 것보다 낫다.
+        """
+        subject = draft.source.facts.subject
+        problems: dict[UUID, list[ProposalRecord]] = {}
+        for record in related:
+            if record.source:
+                problems.setdefault(record.problem_id, []).append(record)
+        problems = {
+            problem_id: records
+            for problem_id, records in problems.items()
+            if any(_same_time(record, draft) for record in records)
+        }
+        named = [
+            records
+            for records in problems.values()
+            if any(same_name(record.source.facts.subject, subject) for record in records)
+        ]
+        if named or not problems:
+            return [record for records in named for record in records]
+        candidates = [
+            Candidate(problem_id, [_entry(record) for record in records])
+            for problem_id, records in problems.items()
+        ]
+        answer = await _in_time(match(_entry(draft), candidates, self._model, self._sleep))
+        if isinstance(answer, UnknownReason) or answer.verdict != "same":
+            return []
+        return problems[candidates[answer.case - 1].case_id]
+
+
+def _same_time(a: ProposalRecord, b: ProposalRecord) -> bool:
+    """종류가 같은 두 제안이 같은 예약 시각이나 같은 마감에 대한 것인가."""
+    if b.saved.deadline is None:
+        return a.about == b.about
+    return _same_deadline(_last_moment(a.about), _last_moment(b.about))
+
+
+def _last_moment(deadline: datetime) -> datetime:
+    """0시 마감은 전날의 끝을 뜻하므로 "31일까지"(23:59)와 같게 본다."""
+    midnight = deadline.astimezone(USER_TIMEZONE).time() == time()
+    return deadline - timedelta(minutes=1) if midnight else deadline
+
+
+def _may_offer_again(record: ProposalRecord, now: datetime) -> bool:
+    """해결되지도 맡지도 않은 채 기간만 지났다. 사용자가 알림을 놓쳤을 수 있다."""
+    saved = record.saved
+    return saved.resolved_at is None and record.hold is None and saved.proposal.expires_at <= now
+
+
+def _entry(record: ProposalRecord) -> Entry:
+    source = record.source
+    return Entry(
+        source=source.source,
+        occurred_at=source.occurred_at,
+        what=source.facts.subject,
+        clues=None,
+        starts=record.starts_at,
+        deadline=record.saved.deadline,
+    )
+
+
+def _draft(
+    event: Event, facts: NotificationFacts, decision: Decision, now: datetime
+) -> ProposalRecord:
+    """충돌과 마감이 함께 있으면 충돌을 고른다. 둘 다 할 수 없다는 것은 날짜만 보고는 알기 어렵다."""
+    names = ("event_id", "resource_id", "revision", "source", "occurred_at")
+    source = ProposalSource(facts=facts, **{name: getattr(event, name) for name in names})
+    if decision.overlaps:
+        # 확실한 것이 앞에 있다. 예약을 옮기면 나머지와도 겹치지 않게 된다.
+        overlap = decision.overlaps[0]
+        conflict, deadline, about = overlap.conflict, None, facts.starts_at
+        kind, message = "schedule_conflict", _conflict_message(facts, overlap, now)
+        expires = min(about, max(about - CHANGE_LEAD, now + MIN_ANSWER))
+    else:
+        conflict, deadline, about = None, decision.deadline, decision.deadline
+        kind, message = "deadline_approaching", _deadline_message(facts, now)
+        expires = min(about, _next_close(now + MIN_ANSWER))
+    last_day = (about if conflict else _last_moment(about)).astimezone(USER_TIMEZONE).date()
+    proposal = Proposal(proposal_id=uuid4(), kind=kind, message=message, expires_at=expires)
+    return ProposalRecord(
+        saved=StoredProposal(proposal, event.event_id, conflict, deadline, None),
+        problem_id=uuid4(),
+        problem_started_at=event.occurred_at,
+        source=source,
+        starts_at=about if conflict else None,
+        reoffer_until=about,
+        # 그날 늦게 끝난 전화의 결과도 원래 제안과 대조할 수 있어야 한다.
+        reference_until=datetime.combine(last_day + timedelta(days=1), time(), USER_TIMEZONE),
+    )
+
+
+def _continue(draft: ProposalRecord, earlier: list[ProposalRecord]) -> ProposalRecord:
+    """같은 일을 다시 제안하면 번호와 처음 알린 시각을 이어받는다."""
+    if not earlier:
+        return draft
+    first = min(earlier, key=lambda record: record.problem_started_at)
+    started = min(first.problem_started_at, draft.problem_started_at)
+    return replace(draft, problem_id=first.problem_id, problem_started_at=started)
+
+
+def _next_close(at: datetime) -> datetime:
+    """at부터 처음으로 전화를 받지 않게 되는 시각."""
+    day = at.astimezone(USER_TIMEZONE).date()
+    closes = datetime.combine(day, OFFICE_CLOSES, USER_TIMEZONE)
+    return closes if at <= closes else closes + timedelta(days=1)
+
+
+def _conflict_message(facts: NotificationFacts, overlap: Overlap, now: datetime) -> str:
+    subject = _with(facts.subject, "이", "가")
+    title = _shorten(overlap.title)
+    # 예약이 언제 끝나는지, 종일 일정이 시간을 차지하는지는 짐작한 것이므로 단정하지 않는다.
+    guessed = {Doubt.LENGTH, Doubt.ALL_DAY} & set(overlap.doubts)
+    ending = "겹칠 수 있어요" if guessed else "겹쳐요"
+    when = f"{_day(facts.starts_at, now)} {_clock(facts.starts_at)}"
+    return f"{when} {subject} {_with(title, '과', '와')} {ending}."
+
+
+def _deadline_message(facts: NotificationFacts, now: datetime) -> str:
+    last = _last_moment(facts.deadline)
+    until = _day(last, now)
+    if last.astimezone(USER_TIMEZONE).time().replace(second=0, microsecond=0) != time(23, 59):
+        until += f" {_clock(last)}"
+    return f"{_with(facts.subject, '이', '가')} {until}까지예요. 처리할 방법을 확인할까요?"
+
+
+def _day(at: datetime, now: datetime) -> str:
+    """제안은 다음 날에도 읽을 수 있다. 그때 "내일"은 틀린 말이 되므로 날짜를 함께 적는다."""
+    day, today = (moment.astimezone(USER_TIMEZONE).date() for moment in (at, now))
+    word = {0: "오늘", 1: "내일"}.get((day - today).days)
+    return f"{word}({day.day}일)" if word else f"{day.month}월 {day.day}일"
+
+
+def _clock(at: datetime) -> str:
+    local = at.astimezone(USER_TIMEZONE)
+    half, hour = ("오전", local.hour) if local.hour < 12 else ("오후", local.hour - 12 or 12)
+    return f"{half} {hour}시" + (f" {local.minute}분" if local.minute else "")
+
+
+def _shorten(title: str) -> str:
+    title = " ".join(title.split())
+    return title if len(title) <= MAX_SHOWN_TITLE else f"{title[:MAX_SHOWN_TITLE].rstrip()}…"
+
+
+def _with(text: str, closed: str, opened: str) -> str:
+    """받침에 맞는 조사를 붙인다. 한글이나 숫자로 끝나지 않으면 읽는 법을 몰라 둘 다 적는다."""
+    text = " ".join(text.split())
+    last = text.rstrip(" …)]}>.,!?\"'”’")[-1:]
+    if "가" <= last <= "힣":
+        return text + (closed if (ord(last) - ord("가")) % 28 else opened)
+    if last.isascii() and last.isdigit():
+        return text + (closed if last in "013678" else opened)
+    return f"{text}{closed}({opened})"

@@ -2,13 +2,17 @@
 
 import asyncio
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from botocore.exceptions import ClientError
 from langchain_core.messages import ToolMessage
 
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import StaleProblem
+from app.core import gateway, throttling, usage
+from app.core.bedrock_limiter import shared_limiter
 from app.runtime import check_requests, checkpoint, router, runs
 from app.runtime import checks as check_limits
 
@@ -136,6 +140,11 @@ def test_reconcile_without_restart_or_second_click(monkeypatch, outcome):
                 assert (await client.post(address + "/cancel")).status_code == 503
             if outcome == "expired":
                 scene.clock = scene.dial_before
+                # 기한만으로는 아직 결정을 저장했는지 알 수 없다.
+                checks.registry.collect()
+                assert (
+                    checks.providers.inputs(scene.scope, run.check.proposal_id).phone is scene.phone
+                )
             offline = False
             await until(lambda: run._submission is None)
             if outcome == "approved":
@@ -247,6 +256,161 @@ def test_replacement_after_discard_resumes_same_call_once(monkeypatch, engine):
             scene.assert_read_only()
 
     asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_hold_timeout_releases_slot_and_only_rechecks_original_proposal(monkeypatch):
+    monkeypatch.setattr(check_requests, "RECHECK_SECONDS", 0.01)
+    monkeypatch.setattr(check_requests, "MAX_PENDING_HOLDS", 1)
+    monkeypatch.setattr(runs, "MAX_ACTIVE", 1)
+
+    async def scenario(stage, patch):
+        scene, storage, model = CheckExample(), checkpoint.memory_storage(), prepare()
+        original = scene.proposals.hold
+        started, release, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def delayed(*args):
+            started.set()
+            if stage == "lost":
+                await original(*args)
+                raise TimeoutError
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                if stage != "expire":
+                    raise
+                stopped.set()
+                await release.wait()
+            return await original(*args)
+
+        hold = AsyncMock(side_effect=delayed)
+        patch.setattr(scene.proposals, "hold", hold)
+        other = CheckExample("checkup", scope=scene.scope)
+        async with serve(patch, scene, model, storage, other_scene=other) as (client, checks):
+            if stage == "lost":
+                # 보류는 적용됐지만 전송 응답과 첫 저장 기한 조회 응답을 모두 잃는다.
+                expires_at = checks.ledger.expires_at
+
+                async def unavailable_once(key):
+                    assert not runs.run_capacity().full and not model.ainvoke.await_count
+                    if expiry.await_count == 1:
+                        raise TimeoutError
+                    return await expires_at(key)
+
+                expiry = AsyncMock(side_effect=unavailable_once)
+                patch.setattr(checks.ledger, "expires_at", expiry)
+            request = body()
+            assert (await client.post(path(scene), json=request)).status_code == 202
+            (run,) = checks.runs.values()
+            await started.wait()
+            if stage != "lost":
+                await until(lambda: not runs.run_capacity().full)
+                assert not run.worker.done() and not run.approval and not model.ainvoke.await_count
+                saved = await checks.ledger.body(run.id)
+                assert saved["check"]["hold_pending"] and not saved["waiting"]
+                if stage == "expire":
+                    duplicate = await client.post(path(scene), json=request)
+                    assert duplicate.json() == {"run_id": str(run.id)}
+                    assert (await client.post(path(other), json=body())).status_code == 503
+                    scene.clock = run.check.check_until
+                    await run.worker
+                    await stopped.wait()
+                    release.set()
+                    await until(lambda: not checks._holds)
+                    assert run.closed_check.reason == "expired" and not run.approval
+                    assert not model.ainvoke.await_count and not checks.runs
+                elif stage == "delayed":
+                    release.set()
+            if stage in ("lost", "delayed"):
+                await run.worker
+                assert run.approval and not run.check.hold_pending
+                if stage == "lost":
+                    assert expiry.await_count == 2
+                assert model.ainvoke.await_count == 2
+        if stage == "restart":
+            async with serve(patch, scene, model, storage) as (_, checks):
+                restored = checks.runs[run.id]
+                await until(lambda: not runs.run_capacity().full)
+                assert not restored.approval and not model.ainvoke.await_count
+                # 이전 요청의 적용 결과만 늦게 확인된다.
+                scene.proposals.add(
+                    scene.scope, scene.basis.model_copy(update={"hold_state": "accepted"})
+                )
+                await restored.worker
+                assert restored.approval and not restored.check.hold_pending
+        hold.assert_awaited_once()
+        scene.assert_read_only()
+
+    for stage in ("delayed", "lost", "expire", "restart"):
+        with monkeypatch.context() as patch:
+            asyncio.run(asyncio.wait_for(scenario(stage, patch), 5))
+
+
+def test_check_deadline_blocks_model_after_saving_preparing_retrying_or_reserving(monkeypatch):
+    async def scenario(stage, patch):
+        scene, storage, model = CheckExample(), checkpoint.memory_storage(), prepare()
+        deadline = scene.now() + timedelta(seconds=10)
+        scene.proposals.add(
+            scene.scope, scene.basis.model_copy(update={"history_complete_until": deadline})
+        )
+
+        async def expire(*args, **kwargs):
+            scene.clock = deadline
+            return reservation
+
+        reservation, settle = object(), AsyncMock(return_value=[])
+        if stage == "quota":
+            # 모의 모델도 SDK와 같은 전송 경계를 지난다. 예약 후 만료되면 요청·과금은 없다.
+            async def limited(messages):
+                usage.active_usage.get().quotas = SimpleNamespace(reserve=expire, settle=settle)
+                stub = SimpleNamespace(region_name="mock", model_id="mock")
+                async with usage.transmission(stub, messages, {}):
+                    pytest.fail("확인 기한이 지난 요청을 전송했습니다.")
+
+            model.ainvoke.side_effect = limited
+        elif stage == "retry":
+            invoke = gateway.invoke
+
+            async def retry(**kwargs):
+                kwargs["delays"] = (0.01,)
+                return await invoke(**kwargs)
+
+            patch.setattr(gateway, "invoke", retry)
+            patch.setattr(throttling, "sleep", expire)
+            model.ainvoke.side_effect = ClientError(
+                {"Error": {"Code": "ThrottlingException"}}, "Converse"
+            )
+        elif stage == "prepare":
+
+            async def late_model(run):
+                scene.clock = deadline
+                return model
+
+            patch.setattr(runs.Run, "_model", late_model)
+
+        async with serve(patch, scene, model, storage) as (client, checks):
+            if stage == "save":
+                save = checks.ledger.save
+
+                async def delayed(key, record, version):
+                    await save(key, record, version)
+                    if record.get("check", {}).get("selection", {}).get("binding"):
+                        scene.clock = deadline
+
+                patch.setattr(checks.ledger, "save", delayed)
+            assert (await client.post(path(scene), json=body())).status_code == 202
+            (run,) = checks.runs.values()
+            await run.worker
+            assert run.closed_check.reason == "expired"
+            assert not run.approval and (await client.get("/api/pending")).json() == []
+            assert model.ainvoke.await_count == int(stage in ("retry", "quota"))
+            if stage == "quota":
+                settle.assert_awaited_once_with(reservation, 0)
+                assert not shared_limiter()._active and not shared_limiter()._pending
+            scene.assert_read_only()
+
+    for stage in ("save", "prepare", "retry", "quota"):
+        with monkeypatch.context() as patch:
+            asyncio.run(asyncio.wait_for(scenario(stage, patch), 5))
 
 
 def test_registration_after_restart_resumes_only_the_saved_step(monkeypatch):

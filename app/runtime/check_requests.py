@@ -5,11 +5,13 @@ import hashlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from itertools import count
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
-from weakref import WeakValueDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from langchain_core.language_models import BaseChatModel
+from psycopg import OperationalError
 
 from app.contracts import (
     BookingApproval,
@@ -32,19 +34,20 @@ from app.core.config import RUNTIME_RETENTION_MINUTES
 from .check_decision import DecisionSubmission
 from .check_execution import ExecutionProviders
 from .check_rechecks import CheckRechecks
+from .check_registry import ProposalKey, ProposalRegistry
 from .check_selection import basis_digest
-from .check_state import CheckState, ClosedCheck, requires_v2
+from .check_state import CheckReason, CheckState, ClosedCheck, requires_v2
 from .check_store import CheckConflict, CheckCorrupt, CheckStore
 from .check_tools import CheckFindings, build_check_tools, check_deadline, refresh_candidate
 from .checkpoint import Storage
 from .checks import (
     ApprovalCandidate,
     CheckLimits,
-    ProposalNotRegistered,
     read_deadline,
     read_with_limit,
 )
 from .demo import DemoModel
+from .executor import TRANSPORT_ERRORS
 from .graph import AgentRuntime
 from .proposal_source import StoredProposalSource
 from .runs import Run, RunRecord, RunView, run_capacity
@@ -54,6 +57,17 @@ if TYPE_CHECKING:
     from .check_delivery import DeliveryProviders
 
 RECHECK_SECONDS = 2
+MAX_PENDING_HOLDS = 8
+MAX_LIST_READS = 4
+MAX_USER_LIST_READS = 2
+
+type _ListKey = tuple[Scope, UUID, UUID, int]
+
+
+@dataclass(frozen=True)
+class _ListRead:
+    order: int
+    task: asyncio.Task[ApprovalCandidate]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -74,24 +88,6 @@ class CheckInputs:
             and self.proposals.limits != self.limits
         ):
             raise ValueError("저장된 제안과 실행의 조회 한도가 다릅니다.")
-
-
-class ProposalRegistry:
-    """서버 내부에서 조립한 제안을 같은 프로세스의 실행과 결과 조회에 연결한다."""
-
-    def __init__(self, proposals: Mapping[tuple[Scope, UUID], CheckInputs] | None = None):
-        self._registered = dict(proposals) if proposals is not None else {}
-
-    def register(self, owner: Scope, proposal_id: UUID, inputs: CheckInputs) -> None:
-        # 대기 중인 결정도, 발신 뒤 원본 결과 조회도 다른 제공자로 갈아타면 안 된다.
-        if self._registered.setdefault((owner, proposal_id), inputs) is not inputs:
-            raise ValueError("이미 등록된 제안의 실행 입력을 교체할 수 없습니다.")
-
-    def lookup(self, owner: Scope, proposal_id: UUID) -> CheckInputs:
-        try:
-            return self._registered[owner, proposal_id]
-        except KeyError:
-            raise ProposalNotRegistered from None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -161,9 +157,39 @@ class CheckRequests:
         self._locks: WeakValueDictionary[Scope, asyncio.Lock] = WeakValueDictionary()
         self._pending: dict[UUID, CheckState] = {}
         self._workers: set[asyncio.Task] = set()
+        self._reserved_holds: set[UUID] = set()
+        self._holds: dict[UUID, asyncio.Task] = {}
         self._closing = False
         self._shutdown = asyncio.Event()
         self._unverified: dict[UUID, Scope] = {}
+        # 기존 registry.lookup 주입 방식과 별도의 사용자 정의 조회 함수를 모두 허용한다.
+        source = getattr(providers.inputs, "__self__", None)
+        self.registry = source if isinstance(source, ProposalRegistry) else None
+        self._list_slots = asyncio.Semaphore(MAX_LIST_READS)
+        self._user_slots: WeakValueDictionary[UUID, asyncio.Semaphore] = WeakValueDictionary()
+        self._list_reads: dict[_ListKey, _ListRead] = {}
+        self._inflight: set[_ListKey] = set()
+        self._read_order = count(1)
+        self._applied: WeakKeyDictionary[Run, int] = WeakKeyDictionary()
+
+    def start(self) -> None:
+        if self.registry:
+            self.registry.start(self._proposal_snapshot)
+        self.rechecks.start()
+        if self.delivery:
+            self.delivery.start()
+
+    def _proposal_snapshot(self) -> tuple[datetime, set[ProposalKey]]:
+        now = self.providers.now()
+        protected = self.rechecks.retained_proposals(now)
+        protected.update((s.scope, s.proposal_id) for s in self._pending.values())
+        # 질문·승인 대기와 저장 응답을 대조 중인 결정도 실행 목록에 남는다.
+        protected.update(
+            (run.check.scope, run.check.proposal_id)
+            for run in self.runs.values()
+            if run.check and not run.expired
+        )
+        return now, protected
 
     def quarantine(self, run_id: UUID, body: dict):
         self.ledger.quarantined.add(run_id)
@@ -213,6 +239,11 @@ class CheckRequests:
     async def close(self):
         self._closing = True
         self._shutdown.set()
+        if self.registry:
+            self.registry.stop(self._proposal_snapshot)
+        # 중단된 호출의 적용 여부는 다음 기동에서 원본으로만 판단한다.
+        for hold in tuple(self._holds.values()):
+            hold.cancel()
         await self.rechecks.close()
         if self.delivery:
             await self.delivery.close()
@@ -233,6 +264,12 @@ class CheckRequests:
             if decision and decision.decided_at <= cutoff and await run.retained() is False:
                 self.runs.pop(run.id, None)
 
+    def _hold_full(self) -> bool:
+        # 최초 저장 대기 → 보류 전송 준비 → 실제 요청으로 자리를 넘긴다.
+        return (
+            len(self._pending) + len(self._reserved_holds) + len(self._holds) >= MAX_PENDING_HOLDS
+        )
+
     async def check_proposal(
         self,
         scope: Scope,
@@ -248,16 +285,24 @@ class CheckRequests:
         async with lock:
             if existing := await self._lookup(*key):
                 return existing
+            if self._hold_full():
+                raise ResourceReadError("unavailable")
         # 제공자를 기다리는 사이 다른 기기가 이 제안을 접수하거나 보류할 수 있다.
         try:
             inputs = self.providers.inputs(scope, proposal_id)
             self.providers.require_ready(scope, proposal_id)
-            if self.providers.now() >= inputs.limits.dial_before:
+            until = (
+                self.registry.accept_until(scope, proposal_id)
+                if self.registry
+                else inputs.limits.dial_before
+            )
+            if self.providers.now() >= until:
                 raise StaleProblem
             basis = await read_with_limit(
                 self.providers.now,
-                inputs.limits.dial_before,
+                until,
                 lambda: inputs.proposals.inspect(scope, proposal_id),
+                preapproval=True,
             )
         except Exception:
             async with lock:
@@ -276,7 +321,7 @@ class CheckRequests:
                     raise StaleProblem
                 if basis.hold_state in ("accepted", "uncertain"):
                     raise CheckConflict
-                if now >= inputs.limits.dial_before:
+                if now >= until:
                     raise StaleProblem
                 if not basis.can_start(now):
                     raise ResourceReadError("incomplete")
@@ -291,6 +336,7 @@ class CheckRequests:
                     problem_key=hashlib.sha256(basis.problem_ref.encode()).hexdigest(),
                     basis_digest=basis_digest(basis, inputs.limits),
                     check_until=check_deadline(basis, inputs.limits),
+                    hold_ready=True,
                 )
                 run = Run.from_proposal(state, self, log_key_id, usage_key_id)
                 return await self._reserve(run, state, basis)
@@ -312,7 +358,14 @@ class CheckRequests:
         record = run._recovery_record().model_dump(mode="json")
         until = max(basis.reference_until, basis.proposal.expires_at, basis.reoffer_until)
         await self.expire_decisions()
+        # 마지막 대기 중 기한이 지나 회수된 입력으로 새 접수를 만들지 않는다.
+        if self.registry and self.providers.now() >= self.registry.accept_until(
+            state.scope, state.proposal_id
+        ):
+            raise StaleProblem
         self.providers.require_ready(state.scope, state.proposal_id)
+        if self._hold_full():
+            raise ResourceReadError("unavailable")
         self.room(self.runs, self.pending_count)
         slot = run_capacity().reserve()
         self._pending[run.id] = state
@@ -349,7 +402,10 @@ class CheckRequests:
 
     def _publish(self, run: Run, slot: asyncio.Event):
         self.runs[run.id] = run
+        self._reserved_holds.add(run.id)
         run._launch(slot=slot)
+        # 원본 등록 실패 등으로 보류 단계에 도달하지 못해도 예약을 돌려준다.
+        run.worker.add_done_callback(lambda _: self._reserved_holds.discard(run.id))
         run._saved.set_result(True)
 
     async def _reconcile(self, run: Run, state: CheckState):
@@ -448,6 +504,7 @@ class CheckRequests:
         *,
         inputs: CheckInputs | None = None,
         read_by: float | None = None,
+        listing: _ListKey | None = None,
     ) -> ApprovalCandidate:
         saved = state.candidate
         inputs = inputs or self.providers.inputs(state.scope, state.proposal_id)
@@ -459,10 +516,9 @@ class CheckRequests:
         inquiry_only = bool(
             approved and state.execution.decision.decision.option_id == "inquire_only"
         )
-        fresh = await read_with_limit(
-            self.providers.now,
-            deadline,
-            lambda: refresh_candidate(
+
+        def read():
+            return refresh_candidate(
                 task=run.task,
                 run_id=run.id,
                 proposal_id=state.proposal_id,
@@ -478,79 +534,165 @@ class CheckRequests:
                 expected_refs=saved.target_refs,
                 event_revision=saved.event_revision,
                 alternative=saved.view.approval.allowed_windows[0] if saved.alternative else None,
-            ),
+            )
+
+        async def read_for_list():
+            # 바깥의 제한 시간이 끝나도 실제 읽기가 끝나기 전까지 키와 자리를 유지한다.
+            assert listing is not None
+            self._inflight.add(listing)
+            try:
+                slots = self._user_slots.setdefault(
+                    state.scope.user_id, asyncio.Semaphore(MAX_USER_LIST_READS)
+                )
+                async with slots, self._list_slots:
+                    if not run.waiting or run.check is not state or run._submission:
+                        raise ResourceReadError("unavailable")
+                    self.providers.require_ready(state.scope, state.proposal_id)
+                    return await read()
+            finally:
+                self._inflight.remove(listing)
+
+        fresh = await read_with_limit(
+            self.providers.now,
+            deadline,
+            read_for_list if listing else read,
             read_by=read_by,
         )
         if not saved.matches(fresh, inquiry_only=inquiry_only):
             raise StaleProblem
         return fresh
 
-    async def _visible(
-        self, run: Run, body: dict, *, read_by: float | None = None
-    ) -> BookingApprovalView | None:
-        state = run.check
-        if not run.waiting or not run.approval:
-            return None
-        if run.approval.expires_at <= self.providers.now():
-            await run.close_wait("expired")
-            return None
+    @staticmethod
+    def _validate_wait(run: Run, body: dict) -> None:
         # 공개 중인 전이와 저장한 후보·알림이 전부 같아야 한다. 이전 메모리 값으로 대체하지 않는다.
         record = RunRecord.model_validate(body)
         record.validate_check()
         if (
             not record.waiting
-            or record.check != state
+            or record.check != run.check
             or record.approval != run.approval
             or record.view_version != run.view_version
         ):
             raise CheckCorrupt("공개할 대기의 저장 결과가 다릅니다.")
+
+    def invalidate_wait_reads(self, run: Run) -> None:
+        # 결정 검증이 실패해 같은 승인으로 돌아와도 제출 전 조회로 다시 공개하지 않는다.
+        self._applied[run] = next(self._read_order)
+        run._checking_wait = True
+
+    def _list_read(self, run: Run, read_by: float) -> _ListRead:
+        key = run.task.scope, run.id, run.approval.approval_id, run.view_version
+        current = self._list_reads.get(key)
+        if current and not current.task.done():
+            return current
+        if key in self._inflight:
+            # 취소에 응하지 않은 읽기의 결과를 기다리거나 같은 원본을 다시 요청하지 않는다.
+            raise ResourceReadError("unavailable")
+
+        def forget(done):
+            if self._list_reads.get(key) is reading:
+                del self._list_reads[key]
+
+        task = self._track(self.verify_candidate(run, run.check, read_by=read_by, listing=key))
+        reading = _ListRead(next(self._read_order), task)
+        self._list_reads[key] = reading
+        task.add_done_callback(forget)
+        return reading
+
+    @staticmethod
+    async def _close_wait(run: Run, reason: CheckReason) -> None:
+        await run.close_wait(reason)
+        if run.check_unavailable:
+            # 종료 저장이 재시도 중이면 빈 승인 목록으로 응답할 수 없다.
+            raise ResourceReadError("unavailable")
+
+    async def _visible(
+        self, run: Run, body: dict, *, reading: _ListRead | None = None
+    ) -> BookingApprovalView | None:
+        state = run.check
+        if not run.waiting or not run.approval:
+            return None
+        if run.id in self.ledger.quarantined:
+            raise ResourceReadError("unavailable")
+        if run.approval.expires_at <= self.providers.now():
+            await self._close_wait(run, "expired")
+            return None
+        order = reading.order if reading else next(self._read_order)
+
+        def current() -> bool:
+            return (
+                run.waiting
+                and run.check is state
+                and not run._submission
+                and run.id not in self.ledger.quarantined
+                and order >= self._applied.get(run, 0)
+            )
+
         try:
             self.providers.require_ready(state.scope, state.proposal_id)
-            await self.verify_candidate(run, state, read_by=read_by)
+            if reading is None:
+                self._validate_wait(run, body)
+                await self.verify_candidate(run, state)
+            else:
+                if not reading.task.done() or reading.task.cancelled():
+                    raise ResourceReadError("unavailable")
+                reading.task.result()
+            if not run.waiting or run.check is not state:
+                return None
+            if run.approval.expires_at <= self.providers.now():
+                await self._close_wait(run, "expired")
+                return None
+            if await self.ledger.body(run.id) != body:
+                if not run.waiting or run.check is not state:
+                    return None
+                raise CheckCorrupt("조회 중에 대기가 변경되었습니다.")
         except StaleProblem as exc:
-            if run.waiting and run.check is state and not run._submission:
-                await run.close_wait(run.invalid_wait_reason(exc))
+            if not current():
+                raise ResourceReadError("unavailable") from None
+            await self._close_wait(run, run.invalid_wait_reason(exc))
             return None
-        except (ResourceReadError, TimeoutError, ConnectionError):
-            if run.waiting and run.check is state and not run._submission:
+        except (ResourceReadError, CheckCorrupt, *TRANSPORT_ERRORS):
+            if current():
+                self._applied[run] = order
                 if run.approval.expires_at <= self.providers.now():
-                    await run.close_wait("expired")
+                    await self._close_wait(run, "expired")
                     return None
                 run._checking_wait = True
             raise
         if not run.waiting or run.check is not state:
             return None
-        if run.approval.expires_at <= self.providers.now():
-            await run.close_wait("expired")
-            return None
-        if await self.ledger.body(run.id) != body:
-            if not run.waiting or run.check is not state:
-                return None
-            raise CheckCorrupt("조회 중에 대기가 변경되었습니다.")
-        if not run.waiting or run.check is not state:
-            return None
-        run._checking_wait = False
+        # 같은 표시 버전이라도 이미 반영한 최신 검증의 성공·실패를 뒤집지 않는다.
+        if current():
+            self._applied[run] = order
+            run._checking_wait = False
         view = run.booking_view
-        if view is None:
-            if not run._submission:
+        if view is None or run.id in self.ledger.quarantined:
+            if current():
                 run._checking_wait = True
             raise ResourceReadError("unavailable")
         return view
+
+    def _listed_wait(self, run: Run) -> bool:
+        # 취소나 결정 저장 도중에는 완료된 것으로 간주해 목록에서 조용히 빼지 않는다.
+        waiting = bool(run.waiting and run.approval)
+        if (
+            run.id in self.ledger.quarantined
+            or run._submission
+            or (not waiting and run.check_unavailable)
+        ):
+            raise ResourceReadError("unavailable")
+        return waiting
 
     async def pending_views(self, scope: Scope) -> list[BookingApprovalView]:
         # 목록은 단일 서버에서 저장 확인을 마친 실행으로 한정한다. 복구 중인 행은 공개하지 않는다.
         for run_id in tuple(self._unverified):
             await self._check_quarantine(scope, run_id)
-        visible = []
+        reads = []
         read_by = read_deadline()
         for run in tuple(self.runs.values()):
             if not run.check or run.task.scope != scope:
                 continue
-            if run._submission:
-                raise ResourceReadError("unavailable")
-            if not (run.waiting and run.approval):
-                if run.check_unavailable:
-                    raise ResourceReadError("unavailable")
+            if not self._listed_wait(run):
                 if run.saving_approval:
                     # 쓰기 결과를 조회할 수 없으면 목록도 미확정이다.
                     await self.ledger.body(run.id)
@@ -559,34 +701,199 @@ class CheckRequests:
             if body is None:
                 await run.retained()
                 continue
-            if view := await self._visible(run, body, read_by=read_by):
-                visible.append((run, view))
-        # 다른 실행을 기다리는 동안 취소·만료된 승인도 제거한다.
-        return [view for run, view in visible if run.booking_view == view]
+            if not self._listed_wait(run):
+                continue
+            if run.approval.expires_at <= self.providers.now():
+                await self._close_wait(run, "expired")
+                continue
+            self._validate_wait(run, body)
+            reads.append((run, run.check, body, self._list_read(run, read_by)))
+
+        # 원본 조회만 병렬로 진행한다. 저장본 대조와 만료·폐기 처리는 순서대로 한다.
+        if reads:
+            # 이 요청의 종료가 같은 조회를 기다리는 다른 기기까지 취소하지 않는다.
+            await asyncio.wait(
+                [reading.task for *_, reading in reads],
+                timeout=max(0, read_by - asyncio.get_running_loop().time()),
+            )
+        visible = []
+        for run, state, body, reading in reads:
+            if not self._listed_wait(run):
+                continue
+            if run.check is not state:
+                raise ResourceReadError("unavailable")
+            if view := await self._visible(run, body, reading=reading):
+                visible.append((run, state, view))
+
+        # 뒤 항목의 저장본을 기다리다 만료된 경우도 종료 기록부터 확인한다.
+        for run, state, view in visible:
+            if (
+                self._listed_wait(run)
+                and run.check is state
+                and view.approval.expires_at <= self.providers.now()
+            ):
+                await self._close_wait(run, "expired")
+
+        # 이후에는 양보하지 않는다. 격리·검증 보류가 생겼다면 일부 승인만 내보내지 않는다.
+        if scope in self._unverified.values():
+            raise ResourceReadError("unavailable")
+        for run in self.runs.values():
+            if run.check and run.task.scope == scope and run.check_unavailable:
+                raise ResourceReadError("unavailable")
+        result = []
+        for run, state, view in visible:
+            if not self._listed_wait(run) or run.expired:
+                continue
+            if (
+                run.check is not state
+                or run.view_version != view.view_version
+                or run.booking_view != view
+            ):
+                raise ResourceReadError("unavailable")
+            result.append(view)
+        return result
 
     async def pending(self, scope: Scope) -> list[BookingApproval]:
         return [v.approval for v in await self.pending_views(scope) if not requires_v2(v)]
 
-    async def tools_for(self, run: Run, findings: CheckFindings, inputs: CheckInputs):
+    async def _start_hold(
+        self, run: Run, inputs: CheckInputs, basis: ProposalEvidence, until: datetime
+    ) -> bool:
+        """최초 접수에서만 보류를 요청한다. 응답을 잃으면 같은 문제의 상태만 읽는다."""
+        if run.id not in self._reserved_holds:
+            # 재기동으로 예약을 잃었으면 표식을 쓰기 전에 먼저 자리를 확보한다.
+            if self._hold_full():
+                return False
+            self._reserved_holds.add(run.id)
+        record = run._recovery_record()
+        record.check = run.check.model_copy(update={"hold_ready": False, "hold_pending": True})
+        await run._save(record)
         state = run.check
-        proposals = inputs.proposals
-        basis = await read_with_limit(
-            self.providers.now,
-            inputs.limits.dial_before,
-            lambda: proposals.inspect(state.scope, state.proposal_id),
+        remaining = (until - self.providers.now()).total_seconds()
+        if self._closing or run.suspending or not state.hold_pending or remaining <= 0:
+            return False
+
+        def done(task: asyncio.Task):
+            self._holds.pop(state.run_id, None)
+            if not task.cancelled():
+                task.exception()
+
+        task = asyncio.create_task(
+            inputs.proposals.hold(state.scope, state.proposal_id, basis.problem_ref, "accepted")
         )
-        if (
-            basis_digest(basis, inputs.limits) != state.basis_digest
-            or hashlib.sha256(basis.problem_ref.encode()).hexdigest() != state.problem_key
-            or basis.hold_state not in ("clear", "accepted")
-        ):
+        self._reserved_holds.remove(run.id)
+        self._holds[state.run_id] = task
+        task.add_done_callback(done)
+        # 순수 조회와 달리 기다리는 시간만 제한하고 이미 전달한 쓰기는 취소하지 않는다.
+        finished, _ = await asyncio.wait({task}, timeout=min(RECHECK_SECONDS, remaining))
+        if not finished or task.cancelled():
+            return False
+        try:
+            status = task.result()
+        except TRANSPORT_ERRORS:
+            return False
+        except ResourceReadError as exc:
+            if exc.code in ("revoked", "not_found"):
+                raise
+            return False
+        if status not in ("held", "already_held"):
             raise StaleProblem
-        if basis.hold_state == "clear":
-            held = await proposals.hold(
-                state.scope, state.proposal_id, basis.problem_ref, "accepted"
-            )
-            if held not in ("held", "already_held"):
-                raise StaleProblem
+        return True
+
+    async def retained_until(self, run: Run, until: datetime) -> datetime | None:
+        """실행 자리를 반환한 채 원래 확인 기한 안에서 저장 기한만 다시 읽는다."""
+        now = self.providers.now
+        while not (
+            self._closing or run.suspending or run.expired or run._cancellation or run._ending
+        ):
+            if now() >= until:
+                await run.expire_unsent()
+                return None
+            try:
+                expiry = await read_with_limit(
+                    now, until, lambda: self.ledger.expires_at(run.id), preapproval=True
+                )
+                return min(until, expiry)
+            except CheckConflict:
+                if await run.retained() is False:
+                    return None
+                raise
+            except (OperationalError, ResourceReadError, *TRANSPORT_ERRORS):
+                await asyncio.sleep(min(RECHECK_SECONDS, max(0, (until - now()).total_seconds())))
+        return None
+
+    async def _held_basis(self, run: Run, inputs: CheckInputs) -> ProposalEvidence | None:
+        state = run.check
+        now = self.providers.now
+        until = inputs.limits.dial_before
+        if state.check_until:
+            until = min(until, state.check_until)
+        reconciling = False
+        while not (
+            self._closing or run.suspending or run.expired or run._cancellation or run._ending
+        ):
+            if now() >= until:
+                await run.expire_unsent()
+                return None
+            # 구버전 최초 접수에는 전송 표식이 없다. clear여도 이전 요청의 반영만 기다린다.
+            may_have_sent = state.hold_pending or (state.version == 1 and not state.hold_ready)
+            try:
+                basis = await read_with_limit(
+                    now,
+                    until,
+                    lambda: inputs.proposals.inspect(state.scope, state.proposal_id),
+                    preapproval=True,
+                )
+            except (ResourceReadError, *TRANSPORT_ERRORS) as exc:
+                if not may_have_sent or (
+                    isinstance(exc, ResourceReadError) and exc.code in ("revoked", "not_found")
+                ):
+                    raise
+            else:
+                if (
+                    basis_digest(basis, inputs.limits) != state.basis_digest
+                    or hashlib.sha256(basis.problem_ref.encode()).hexdigest() != state.problem_key
+                ):
+                    raise StaleProblem
+                until = min(until, check_deadline(basis, inputs.limits))
+                if basis.hold_state == "accepted":
+                    break
+                if state.hold_ready and basis.hold_state == "clear":
+                    if await self._start_hold(run, inputs, basis, until):
+                        break
+                    state = run.check
+                elif not may_have_sent:
+                    raise StaleProblem
+
+            if not reconciling:
+                # 표식 저장 응답까지 잃었다면 저장 확인 중에 이미 자리를 반환했을 수 있다.
+                reconciling = True
+                if run._slot is not None:
+                    run._release(run._slot)
+                until = await self.retained_until(run, until)
+                if until is None:
+                    return None
+                # 응답이 늦어도 이미 반영됐을 수 있다. 첫 대조는 바로 진행한다.
+                continue
+            await asyncio.sleep(min(RECHECK_SECONDS, max(0, (until - now()).total_seconds())))
+        else:
+            return None
+
+        return basis if await run.resume_check_before(until) else None
+
+    async def tools_for(self, run: Run, findings: CheckFindings, inputs: CheckInputs):
+        try:
+            basis = await self._held_basis(run, inputs)
+        finally:
+            # 원본으로 보류가 확인됐거나 더는 진행할 수 없다. 늦은 응답 대기만 정리한다.
+            # 취소 성공 여부로 보류 상태를 판단하거나 요청을 다시 보내지 않는다.
+            self._reserved_holds.discard(run.id)
+            task = self._holds.get(run.id)
+            if task and not task.done() and not task.cancelling():
+                task.cancel()
+        if basis is None:
+            return None
+        state = run.check
 
         def remember(operation_id: UUID, candidate: ApprovalCandidate):
             if candidate.context.run_id != run.id or candidate.operation_id != operation_id:
@@ -597,7 +904,7 @@ class CheckRequests:
             run_id=run.id,
             proposal_id=state.proposal_id,
             limits=inputs.limits,
-            proposals=proposals,
+            proposals=inputs.proposals,
             resources=inputs.resources,
             calendar=inputs.calendar,
             phone=inputs.phone,

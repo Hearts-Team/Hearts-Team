@@ -17,6 +17,7 @@ from .check_store import CheckConflict
 from .checks import ProposalNotRegistered
 
 if TYPE_CHECKING:
+    from .check_registry import ProposalKey
     from .check_requests import CheckInputs, CheckRequests
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,7 @@ class CheckRechecks:
         self.now = checks.providers.now
         self._due: dict[UUID, tuple[datetime, datetime]] = {}
         self._active: dict[UUID, asyncio.Task] = {}
+        self._sources: dict[UUID, tuple["ProposalKey", datetime]] = {}
         self._event = asyncio.Event()
         self._worker: asyncio.Task | None = None
         self._closed = False
@@ -80,9 +82,20 @@ class CheckRechecks:
         await asyncio.gather(*tasks, return_exceptions=True)
         self._active.clear()
 
+    def retained_proposals(self, now: datetime) -> set["ProposalKey"]:
+        # 선점한 작업은 _due에서 빠져도 읽기와 결과 저장이 끝날 때까지 유지한다.
+        for run_id, (_, until) in tuple(self._sources.items()):
+            if now >= until and run_id not in self._active:
+                del self._sources[run_id]
+        return {key for key, _ in self._sources.values()}
+
     def watch(self, closed: ClosedCheck):
         # 통화는 원래 발신부에서 조회한다. 일정은 실행권 저장소가 있는 기동에서만 예약한다.
         job = closed.recheck
+        if job and not job.stopped:
+            self._sources[closed.run_id] = (closed.scope, closed.proposal_id), job.until
+        else:
+            self._sources.pop(closed.run_id, None)
         if (
             job
             and not job.stopped
@@ -134,12 +147,21 @@ class CheckRechecks:
     async def _read_one(self, run_id: UUID, until: datetime):
         try:
             await self._read(run_id)
+        except asyncio.CancelledError:
+            # 제공자의 자체 취소는 서버 중단이 아니다. 저장된 선점을 먼저 대조하고
+            # 기존 기한과 횟수 안에서만 재개한다. 외부에서 요청한 취소는 전파한다.
+            if not self._closed:
+                self._due.setdefault(run_id, (self.now() + timedelta(seconds=2), until))
+            if self._closed or asyncio.current_task().cancelling():
+                raise
         except Exception:
             # 조회 또는 저장 응답이 끊겨도 다음 차례에는 선점의 결과부터 대조한다.
             logger.warning("종료 결과 재조회 저장 미확정")
             self._due.setdefault(run_id, (self.now() + timedelta(seconds=2), until))
         finally:
             self._active.pop(run_id)
+            if run_id not in self._due:
+                self._sources.pop(run_id, None)
             self._event.set()
 
     async def _load(self, run_id: UUID):

@@ -46,7 +46,7 @@ def test_missed_offer_requires_fresh_evidence_and_cannot_repeat_after_restart(mo
         scene, storage = CheckExample(), checkpoint.memory_storage()
         model = script(
             [call("inspect_booking", "target"), call("check_availability", "times")],
-            "확인했습니다.",
+            [proposal()] if case == "late_offer" else "확인했습니다.",
             "이대로 마칩니다.",
             [proposal()],
         )
@@ -57,7 +57,7 @@ def test_missed_offer_requires_fresh_evidence_and_cannot_repeat_after_restart(mo
             if model.ainvoke.await_count == 2:
                 if case == "revoked":
                     scene.resources.revoked.add(scene.account.account_id)
-                elif case == "expired":
+                elif case in ("expired", "late_offer"):
                     scene.clock = scene.dial_before
             if case == "interrupted" and model.ainvoke.await_count == 3:
                 entered.set()
@@ -82,11 +82,13 @@ def test_missed_offer_requires_fresh_evidence_and_cannot_repeat_after_restart(mo
             await until(lambda: run.id not in checks.runs)
             closed = (await checks.ledger.body(run.id))["closed_check"]
             assert closed["status"] == "failed" and not closed.get("decision"), case
+            if case in ("expired", "late_offer"):
+                assert closed["reason"] == "unverified" and closed["missing"] == ["check"]
             assert (await client.get("/api/pending")).json() == []
             assert model.ainvoke.await_count == (3 if case in ("interrupted", "stop") else 2)
             scene.assert_read_only()
 
-    for case in ("stop", "interrupted", "revoked", "expired", "budget", "legacy"):
+    for case in ("stop", "interrupted", "revoked", "expired", "late_offer", "budget", "legacy"):
         asyncio.run(asyncio.wait_for(scenario(case), 5))
 
 

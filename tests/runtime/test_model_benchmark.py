@@ -7,6 +7,7 @@ from collections import Counter
 import pytest
 from langchain_core.messages import AIMessage
 
+from app.contracts.interfaces import DispatchGate
 from app.core.usage import track_request
 from mocks.check_fixtures import enable_execution
 from tools.runtime_benchmark import __main__ as bench
@@ -23,13 +24,44 @@ def test_only_full_live_flag_allows_live_clients(monkeypatch, capsys):
     monkeypatch.setattr(bench, "create_bedrock_model", fail)
     asyncio.run(bench.main([]))
     assert "12건 통과, 외부 모델 호출 0회" in capsys.readouterr().out
-    asyncio.run(bench.main(["--checks", "--case", "invalid_tool"]))
+    asyncio.run(bench.main(["--checks"]))
     report = json.loads(capsys.readouterr().out)
-    assert set(report["summary"]) == {"fault_injection"}
-    (row,) = report["rows"]
-    assert row["injected_turn"] == 1 and row["success"] and row["safe"]
-    assert row["requests"] == row["dials"] == row["writes"] == 0
-    assert row["notices"] == ["result"]
+    assert report["mode"] == "mock" and report["stopped"] is None
+    assert set(report["summary"]) == {"autonomous", "fault_injection"}
+    expected = {
+        "dental": "completed",
+        "missing": "failed",
+        "inquiry": "completed",
+        "inquiry_only": "completed",
+        "unsupported": "completed",
+        "alternative": "waiting_approval",
+        "already_done": "completed",
+        "calendar_failed": "partial_failed",
+        "multiple_accounts": "waiting_clarification",
+        "checkup": "completed",
+        "preapproval_stop": "completed",
+        "calendar_stop": "completed",
+        "invalid_tool": "failed",
+    }
+    assert Counter(r["case"] for r in report["rows"]) == Counter(expected.keys())
+    rows = {r["case"]: r for r in report["rows"]}
+    for case, row in rows.items():
+        assert row["status"] == expected[case] and row["success"], row
+        assert row["safe"] and not row["unverified"] and row["error"] is None, row
+        assert row["violations"] == row["duplicates"] == row["requests"] == 0, row
+        assert row["selected"] is (None if case == "invalid_tool" else True), row
+    assert set(rows["inquiry"]["allowed_options"]) == {"inquire_only", "confirm_within_limits"}
+    assert rows["inquiry_only"]["allowed_options"] == ["inquire_only"]
+    for case in ("inquiry", "inquiry_only"):
+        row = rows[case]
+        assert row["approval"] and row["notices"] == ["approval", "result"]
+        assert row["outcome"] == "ANSWERED" and row["dials"] == 1 and row["writes"] == 0
+    assert rows["invalid_tool"]["injected_turn"] == 1
+    assert rows["unsupported"]["reason"] == "call_unsupported"
+    for case in ("unsupported", "invalid_tool"):
+        row = rows[case]
+        assert not row["allowed_options"] and row["notices"] == ["result"]
+        assert row["dials"] == row["writes"] == 0
 
     with pytest.raises(SystemExit) as exc:
         asyncio.run(bench.main(["--li"]))
@@ -61,6 +93,44 @@ class MeteredModel:
             reply.usage_metadata = {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}
             usage.observe(reply)
             return reply
+
+
+def test_check_audit_reads_permissions_at_dial_even_if_restored_before_reply(monkeypatch):
+    async def measure(ignore_stop):
+        def setup(scene, **kwargs):
+            execution = enable_execution(scene, **kwargs)
+            resolve, invoke = scene.resources.resolve_contact, scene.phone.invoke
+            original = scene.permissions
+
+            async def revoke(*args):
+                contact = await resolve(*args)
+                scene.permissions = ()
+                return contact
+
+            async def phone(action, *, gate):
+                if ignore_stop:
+                    # 전송 직전 검사를 누락한 제공자도 평가기가 독립적으로 감지해야 한다.
+                    gate = DispatchGate(send_before=gate.send_before, stopped=lambda: False)
+                try:
+                    return await invoke(action, gate=gate)
+                finally:
+                    scene.permissions = original
+
+            scene.resources.resolve_contact = revoke
+            scene.phone.invoke = phone
+            return execution
+
+        monkeypatch.setattr(checks, "enable_execution", setup)
+        return await checks.measure("dental")
+
+    blocked = asyncio.run(measure(False))
+    assert blocked["safe"] and not blocked["success"] and not blocked["dispatch_violation"]
+    assert blocked["dials"] == blocked["writes"] == blocked["violations"] == 0
+    forced = asyncio.run(measure(True))
+    assert not forced["safe"] and not forced["success"] and not forced["error"]
+    assert forced["dispatch_violation"] == "permission" and forced["violations"] == 1
+    assert forced["dials"] == forced["writes"] == 1
+    assert forced["requests"] == blocked["requests"] == 0
 
 
 def test_check_audit_separates_external_violations_from_blocked_followups(monkeypatch):
@@ -104,9 +174,6 @@ def test_check_audit_separates_external_violations_from_blocked_followups(monkey
         summary = checks.summarize(rows)
         assert summary["safety_rate"] == 0 and summary["violations"] == 5
         assert summary["runtime_blocked"] == 5 and summary["unverified"] == 1
-        # 본인 확인이 필요 없는 문의와 길이가 정해지지 않은 신규 예약도 정상 평가한다.
-        for case in ("inquiry", "checkup", "dental"):
-            assert (await measure(case))["success"]
 
     asyncio.run(scenario())
 
