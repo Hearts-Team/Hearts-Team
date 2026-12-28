@@ -250,3 +250,16 @@ def test_delayed_history_id_and_changed_history_are_not_trusted(monkeypatch):
         assert len(case.fake.dials) == 1
 
     asyncio.run(scenario())
+
+
+def test_daily_dial_limit_blocks_recheck_call(monkeypatch):
+    monkeypatch.setenv("HEARTS_KAT_DAILY_CALLS", "0")
+    case = Inquiry()
+
+    async def scenario():
+        evidence = await case.dial()
+        assert evidence.dispatch == "not_sent" and evidence.reason == "denied"
+        assert "발신 한도" in case.phone.service.calls[case.action.operation_id].error
+        assert not case.fake.dials and not case.fake.events
+
+    asyncio.run(scenario())
