@@ -239,6 +239,58 @@ function summarize(run, event) {
   }
 }
 
+function showBrowserPreview(run) {
+  const preview = document.createElement("figure");
+  run.answer.before(preview);
+  const caption = append(preview, "figcaption", "브라우저를 여는 중…");
+  const image = append(preview, "img", "");
+  image.alt = "공개 웹페이지 탐색 화면";
+  image.hidden = true;
+  let frame = 0;
+  let timer;
+  let controller;
+
+  async function poll(signal) {
+    if (signal.aborted || document.hidden) return;
+    try {
+      const data = await api(run.path + "?after=" + frame, {signal});
+      if (signal.aborted) return;
+      if (!activeStatuses.includes(data.status)) return stop();
+      if (data.browser_progress) caption.textContent = data.browser_progress;
+      if (data.jpeg) {
+        image.src = "data:image/jpeg;base64," + data.jpeg;
+        image.hidden = false;
+        frame = data.frame;
+      }
+    } catch { /* The event stream still delivers the final answer. */ }
+    if (!signal.aborted) timer = setTimeout(poll, 700, signal);
+  }
+
+  function pause() {
+    clearTimeout(timer);
+    controller?.abort();
+  }
+
+  function refresh() {
+    pause();
+    if (document.hidden) return;
+    controller = new AbortController();
+    poll(controller.signal);
+  }
+
+  function stop() {
+    pause();
+    document.removeEventListener("visibilitychange", refresh);
+  }
+
+  document.addEventListener("visibilitychange", refresh);
+  refresh();
+  return () => {
+    stop();
+    preview.remove();
+  };
+}
+
 // 병렬 도구의 종료 순서가 달라져도 시작한 행을 갱신한다.
 function record(run, event) {
   if (event.sequence <= run.events.length) return;
@@ -246,29 +298,9 @@ function record(run, event) {
   if (event.event_type.startsWith("model_") || event.event_type.startsWith("tool_")) {
     schedulePreviews(run);
   }
-  if (event.tool_name === "browser_use" && event.event_type === "tool_started" && !run.preview) {
-    run.preview = document.createElement("figure");
-    run.answer.before(run.preview);
-    const caption = append(run.preview, "figcaption", "브라우저를 여는 중…");
-    const image = append(run.preview, "img", "");
-    image.alt = "공개 웹페이지 탐색 화면";
-    image.hidden = true;
-    let frame = 0;
-    const poll = async () => {
-      if (current !== run || !busy) return;
-      try {
-        const data = await api(run.path + "?after=" + frame);
-        if (current !== run || !busy || !activeStatuses.includes(data.status)) return;
-        if (data.browser_progress) caption.textContent = data.browser_progress;
-        if (data.jpeg) {
-          image.src = "data:image/jpeg;base64," + data.jpeg;
-          image.hidden = false;
-          frame = data.frame;
-        }
-      } catch { /* The event stream still delivers the final answer. */ }
-      if (current === run && busy) setTimeout(poll, 700);
-    };
-    poll();
+  if (event.tool_name === "browser_use" && event.event_type === "tool_started" &&
+      current === run && busy && !run.closePreview) {
+    run.closePreview = showBrowserPreview(run);
   }
   $("#idle").hidden = true;
   $("#json").disabled = false;
@@ -924,7 +956,8 @@ function finish(run, result) {
   run.stream?.close();
   clearTimeout(run.refreshTimer);
   run.result = result;
-  run.preview?.remove();
+  run.closePreview?.();
+  run.closePreview = null;
   run.search?.remove();
   busy = false;
   showPreviews(run, result);

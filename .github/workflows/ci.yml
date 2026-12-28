@@ -181,10 +181,12 @@ jobs:
           cp docker-compose.yml "$RUNNER_TEMP/hearts/stage/"
           cd "$RUNNER_TEMP/hearts"
           trap 'docker compose --project-directory "$PWD" -f "$GITHUB_WORKSPACE/docker-compose.yml" --profile db --profile browser down --volumes' EXIT
-          # Run the shared deployment check against an empty, disposable key table.
+          # Exercise both restricted logins against an empty, disposable database.
           export PLAYGROUND_MODE=shared PLAYGROUND_HOST=192.0.2.10
           export PLAYGROUND_PROXY_KEY="$(openssl rand -hex 32)"
           key_password=$(openssl rand -hex 32)
+          runtime_password=$(openssl rand -hex 32)
+          export RUNTIME_DATABASE_URL="postgresql://hearts_runtime:$runtime_password@db/agent"
           export DEVELOPER_KEYS_DATABASE_URL="postgresql+psycopg://hearts_keys:$key_password@db/agent"
           fixture=(docker compose --project-directory "$PWD" -f stage/docker-compose.yml --profile db)
           "${fixture[@]}" up -d --wait db
@@ -193,8 +195,13 @@ jobs:
           from sqlalchemy.schema import CreateTable
           from sqlalchemy.dialects import postgresql
           from app.core.developer_keys import keys
-          print(CreateTable(keys).compile(dialect=postgresql.dialect()), ";")
+          from app.proactivity.store import metadata
+          for table in (keys, *metadata.sorted_tables):
+              print(CreateTable(table).compile(dialect=postgresql.dialect()), ";")
           PY
+            echo "CREATE ROLE hearts_runtime LOGIN PASSWORD '$runtime_password';"
+            echo "CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;"
+            echo "GRANT SELECT, INSERT, UPDATE, DELETE ON proactivity_devices, proactivity_proposals, proactivity_pushes, proactivity_receipts, proactivity_device_acceptance TO hearts_runtime;"
             echo "CREATE ROLE hearts_keys LOGIN PASSWORD '$key_password';"
             echo "GRANT SELECT, UPDATE (last_used_at) ON developer_keys TO hearts_keys;"
           } | "${fixture[@]}" exec -T db psql -X -q -v ON_ERROR_STOP=1 -U agent -d agent
@@ -210,6 +217,15 @@ jobs:
           PY
           curl -fsS http://127.0.0.1:8000/health | jq -e '.status == "ok"'
           docker compose --profile db exec -T db sh -ec 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U agent -d agent -Atc "SELECT 1"' | grep -qx 1
+          docker compose --profile db exec -T db psql -X -v ON_ERROR_STOP=1 -U agent -d agent \
+            -c 'REVOKE DELETE ON proactivity_receipts FROM hearts_runtime'
+          if docker compose exec -T api /service/.venv/bin/python -m app.deploy_check 2>check.err; then
+            echo 'Missing receipt cleanup permission was not detected' >&2
+            exit 1
+          fi
+          grep -Fxq 'DEPLOY_CHECK_FAILED booking_database' check.err
+          docker compose --profile db exec -T db psql -X -v ON_ERROR_STOP=1 -U agent -d agent \
+            -c 'GRANT DELETE ON proactivity_receipts TO hearts_runtime'
           # Read-only access is insufficient: successful logins update last_used_at.
           docker compose --profile db exec -T db psql -X -v ON_ERROR_STOP=1 -U agent -d agent \
             -c 'REVOKE UPDATE (last_used_at) ON developer_keys FROM hearts_keys'
