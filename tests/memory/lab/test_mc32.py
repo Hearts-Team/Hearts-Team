@@ -47,9 +47,27 @@ def test_quote_without_its_speaker_is_dropped(spans):
     assert kept(FRIEND, said(spans)) == []
 
 
-def test_words_before_the_speaker_do_not_stand_in_for_the_speaker():
-    message = "나는 친구가 '나는 전화가 싫어'라고 해서 놀랐어"
-    assert kept(message, said(["나는", "'나는 전화가 싫어'라고 해서 놀랐어"])) == []
+@pytest.mark.parametrize(
+    ("message", "spans"),
+    [
+        (
+            "나는 친구가 '나는 전화가 싫어'라고 해서 놀랐어",
+            ["나는", "'나는 전화가 싫어'라고 해서 놀랐어"],
+        ),
+        ("친구가 '나는 전화가 싫어'라 했어", "'나는 전화가 싫어'라 했어"),
+        ("친구가 '나는 전화가 싫어' 이러더라", "'나는 전화가 싫어' 이러더라"),
+        ("친구: '나는 전화가 싫어'", "'나는 전화가 싫어'"),
+        ("친구가,\n'나는 전화가 싫어'라고 했어.", "'나는 전화가 싫어'라고 했어"),
+        (
+            "친구가 밥 먹다가, 나한테 '나는 전화가 싫어'라고 했어",
+            "나한테 '나는 전화가 싫어'라고 했어",
+        ),
+        ("'나는 전화가 싫어'라고, 친구가 했어", "'나는 전화가 싫어'라고"),
+        ("친구가 '안녕.' 하고 '나는 전화가 싫어'라고 했어", "하고 '나는 전화가 싫어'라고 했어"),
+    ],
+)
+def test_reported_words_need_the_whole_front_of_their_sentence(message, spans):
+    assert kept(message, said(spans)) == []
 
 
 @pytest.mark.parametrize(
@@ -139,6 +157,9 @@ def test_ordinary_words_and_numbers_are_kept(words):
         "토큰은 3000abc야",
         "토큰은 123456 개인용이야",
         "토큰은 2개야 값은 hunter22",
+        "내 비밀번호는 1234개야",
+        "토큰 3000개를 받는 값은 hunter22",
+        "비번 근무는 2026-12-30이고 hunter22야",
         "비번 근무용은 1234야",
         "암호 해독키는 482913이야",
         "password1234 이거야",

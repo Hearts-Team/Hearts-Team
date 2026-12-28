@@ -151,20 +151,74 @@ def test_exception_ends_and_the_usual_setting_stays_after_a_late_copy(server, cl
     asyncio.run(scenario())
 
 
+class ByToday(Model):
+    """받은 today가 속한 주의 일요일을 마지막 날로 고른다."""
+
+    def _generate(self, messages, *args, **kwargs):
+        if self.tool == "Extraction":
+            today = date.fromisoformat(json.loads(messages[-1].text)["today"][:10])
+            sunday = today + timedelta(days=6 - today.weekday())
+            self.remember[:] = [said(WEEK, expires_on=sunday.isoformat())]
+        return super()._generate(messages, *args, **kwargs)
+
+
+@pytest.mark.parametrize("forget", [False, True])
+@pytest.mark.parametrize("stopped", [False, True])
+def test_request_that_failed_to_save_keeps_its_first_time(server, clock, forget, stopped):
+    """저장에 실패한 요청을 나중에 다시 받는다. 처음 받은 날과 순서로 저장한다."""
+
+    async def scenario():
+        first, second = uuid4(), uuid4()
+        clock.at = datetime(2027, 1, 3, 22, tzinfo=SEOUL)
+        async with server.open():
+            store = server.storage.store
+            if forget:
+                await tell(server, "잊을 말")
+            store.fail_put = "메일"
+            await tell(server, OLD, first, forget=[1] if forget else [], asked=forget)
+            server.use(ByToday(seen=[], full=[], replies=[], remember=[]))
+            await finish(
+                runs.Run(WEEK, "bedrock", server.owner, storage=server.storage, request_id=second)
+            )
+            assert await current(server) == []
+            store.fail_put = ""
+            clock.at += timedelta(minutes=1)
+            await tell(server, NEW)
+        clock.at += timedelta(hours=3)
+        async with server.open():
+            store = server.storage.store
+            server.use(ByToday(seen=[], full=[], replies=[], remember=[]))
+            await finish(
+                runs.Run(WEEK, "bedrock", server.owner, storage=server.storage, request_id=second)
+            )
+            if stopped:
+                # 다시 받은 실행까지 저장하다 멈춰도 처음 받은 시각을 잃지 않는다.
+                store.hang_put = OLD
+                server.use(model(remember=[said(OLD)]))
+                run = runs.Run(
+                    OLD, "bedrock", server.owner, storage=server.storage, request_id=first
+                )
+                await poll(lambda: store.hung)
+                await stop(run, "crash")
+            else:
+                await tell(server, OLD, first)
+        if stopped:
+            server.use(model())
+            async with server.open():
+                assert (await finish(await server.reopen(run))).status == TaskStatus.COMPLETED
+        async with server.open():
+            assert await current(server, clock.at) == [OLD, NEW]
+            memories = MemoryStore(server.storage.store, server.owner)
+            old, _ = (await memories.load()).values()
+            assert "2027-01-03 일요일에 한 말" in old.text
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("how", ["crash", "suspend"])
 @pytest.mark.parametrize("late", [False, True])
 def test_this_week_means_the_week_it_was_said(server, clock, how, late):
     """이번 주의 마지막 날에 받고 고르기 전에 멈춘다. 다음 주에 재개하면 이미 끝난 예외다."""
-
-    class ByToday(Model):
-        """받은 today가 속한 주의 일요일을 마지막 날로 고른다."""
-
-        def _generate(self, messages, *args, **kwargs):
-            if self.tool == "Extraction":
-                today = date.fromisoformat(json.loads(messages[-1].text)["today"][:10])
-                sunday = today + timedelta(days=6 - today.weekday())
-                self.remember[:] = [said(WEEK, expires_on=sunday.isoformat())]
-            return super()._generate(messages, *args, **kwargs)
 
     async def scenario():
         clock.at = datetime(2027, 1, 3, 22, tzinfo=SEOUL)

@@ -20,7 +20,7 @@ from app.core.usage import log_phase
 from .evidence import Evidence, MemoryChanged, MemoryInput
 from .extraction import SEOUL, extract
 from .retrieval import own_memories, select_indices
-from .store import FORGETTING, MemoryStore, SensitiveConsent
+from .store import MemoryStore, SensitiveConsent
 
 logger = logging.getLogger(__name__)
 # 안내에는 처리 종류와 건수만 넣는다. 기억의 글을 넣으면 방금 지운 말이 모델과 실행 기록에 남는다.
@@ -167,10 +167,11 @@ async def use_memory(
     order, candidates = list(records), list(records.values())
     memories = MemoryStore(store, task.scope)
     hears = note is None and task.source == TaskSource.USER and read_only is None
-    # 같은 부탁을 다시 처리하면 지운 말이 돌아오거나 "첫 번째"가 남은 다른 기억을 가리킨다.
-    again = bool(hears and request_id and await memories.received(request_id))
-    # 지운 뒤 저장에 실패한 요청은 저장만 다시 한다.
-    forgot = bool(hears and request_id and await memories.received(request_id, FORGETTING))
+    again = forgot = False
+    if hears and request_id:
+        # 같은 부탁을 다시 처리하면 지운 말이 돌아오거나 "첫 번째"가 남은 다른 기억을 가리킨다.
+        # 지운 뒤 저장에 실패한 요청은 저장만 다시 하고, 처음 받은 날과 순서로 저장한다.
+        again, forgot, said_at = await memories.receive(request_id, said_at or active.at)
     selecting = select_indices(
         task, candidates, model, live=selection, throttle_delays=throttle_delays
     )

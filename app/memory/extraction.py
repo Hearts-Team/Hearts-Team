@@ -69,12 +69,12 @@ EXTRACT_PROMPT = (
 
 # 모델이 놓쳐도 저장하지 않는다. 애매하면 저장하지 않는 쪽을 택한다.
 SECRET = re.compile(
-    r"(?:비밀\s*번호|비번(?!\s*(?:근무|휴무)(?:일|날)?[은는이가]?\s*\d{4}-\d{2}-\d{2}(?!\d))"  # 쉬는 날
-    r"|암호(?!화)|패스워드|인증\s*(?:번호|코드|토큰)"
-    r"|password|passwd|passcode|otp|api[\s_-]*key|token|토큰)"
-    # "토큰 3000개를"처럼 숫자에 붙은 수량은 값이 아니다. "123456 개인용"은 값이다.
-    r"[^\n]{0,20}?(?P<value>(?<!\d)(?!\d{1,6}[개권](?:[를을은는이가도만야\s,.]|$))"
-    r"[0-9A-Za-z!@#$%^&*]{3,})"
+    r"(?:비밀\s*번호|패스워드|인증\s*(?:번호|코드|토큰)|password|passwd|passcode|otp|api[\s_-]*key|token"
+    # 쉬는 날, 책의 권수, 토큰의 개수는 값이 아니다. 그 부분만 건너뛰고 뒤에 값이 있는지 계속 본다.
+    r"|비번(?:\s*(?:근무|휴무)(?:일|날)?[은는이가]?\s*\d{4}-\d{2}-\d{2}(?!\d))?+"
+    r"|암호(?!화)(?:\s*해독[^\n\d]{0,10}\d{1,6}권)?+"
+    r"|토큰(?:\s*\d{1,6}개[를만씩])?+)"
+    r"[^\n]{0,20}?(?P<value>[0-9A-Za-z!@#$%^&*]{3,})"
     r"|(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)"  # 카드 번호
     r"|(?<!\d)\d{6}\s*-?\s*[1-8]\d{6}(?!\d)"  # 주민등록번호
     r"|(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[A-Za-z0-9_-]{24,}",  # 키와 토큰
@@ -88,8 +88,9 @@ QUOTE = re.compile(
     r"|(?<![0-9A-Za-z])\"[^\"]+\""
     r"|‘(?:[^’]|(?<=[A-Za-z])’(?=[A-Za-z]))+’|“[^”]+”|「[^」]+」"
 )
-# 누군가의 말을 옮길 때 따옴표 뒤에 오는 말
-SPEECH = re.compile(r"\s*(?:이?라[고는며면]|하[고며]|고\s|래|했|그[랬러]|말)")
+# "'창가 자리'가 좋아"처럼 이름이나 강조한 말 뒤에 붙는 조사. 그 밖에는 누군가의 말을 옮긴 것으로 본다.
+PARTICLE = re.compile(r"이(?![라래러렇])|[가을를은는도만의에와과야]|으?로|예요|처럼|부터|까지")
+SENTENCE_END = re.compile(r"[.!?]+(?=\s|$)|\n[ \t]*\n")
 # 붙여 넣은 메일은 어디서 끝나는지 알 수 없으므로 보낸 사람 줄부터 끝까지 남의 글로 본다.
 MAIL = re.compile(
     r"^[ \t>]*(?:보낸[ \t]*사람|발신자|From)[ \t]*[:：]", re.IGNORECASE | re.MULTILINE
@@ -139,20 +140,28 @@ class Speech:
         self.message = message
         self.quotes = [match.span() for match in QUOTE.finditer(message)]
         self.ends = [end for _, end in self.quotes]
+        # 인용문 안의 마침표에서는 문장을 나누지 않는다.
+        self.stops = [0]
+        for match in SENTENCE_END.finditer(message):
+            i = bisect_right(self.ends, match.start())
+            if i == len(self.quotes) or match.start() < self.quotes[i][0]:
+                self.stops.append(match.end())
+        self.stops.append(len(message))
         mail = MAIL.search(message)
         self.limit = mail.start() if mail else len(message)
 
     def _names_speaker(self, quote: tuple[int, int], start: int, end: int) -> bool:
-        """옮긴 말이면 누구의 말인지 적은 앞부분까지 골라야 한다. 앞에 없으면 문장 끝까지 본다."""
+        """옮긴 말이면 문장의 처음부터 골라야 한다. 인용문으로 시작하는 문장이면 끝까지 골라야 한다."""
         b, e = quote
-        if not SPEECH.match(self.message, e):
+        if PARTICLE.match(self.message, e):
             return (start, end) != quote
-        before = max(self.message.rfind(mark, 0, b) for mark in ".!?,\n") + 1
-        words = self.message[before:b]
+        i = bisect_right(self.stops, b)
+        first = self.stops[i - 1]
+        words = self.message[first:b]
         if words.strip():
-            return start <= before + len(words) - len(words.lstrip())
-        after = re.compile(r"[.!?,\n]|$").search(self.message, e).start()
-        return end >= len(self.message[:after].rstrip())
+            return start <= first + len(words) - len(words.lstrip())
+        rest = self.message[e : self.stops[min(i, len(self.stops) - 1)]]
+        return end >= e + len(rest.rstrip(" \t\n.!?")) and bool(rest.strip(" \t\n.!?"))
 
     def _skip_quote(self, start: int, end: int, joined: int) -> int | None:
         """남의 말이 섞였으면 다음에 찾을 위치를 반환한다. joined는 바로 앞 부분까지 이은 시작이다."""

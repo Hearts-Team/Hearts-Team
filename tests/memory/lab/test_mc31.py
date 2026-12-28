@@ -13,7 +13,7 @@ import pytest
 from app.contracts import TaskStatus
 from app.memory import conversation
 from app.memory.conversation import SEOUL, UNKNOWN_NOTE
-from app.memory.store import FORGETTING, MemoryStore
+from app.memory.store import MemoryStore
 from app.runtime import runs
 from tests.memory.lab.test_mc27 import X, Y, Z, finish, model, poll, seed, stop
 from tests.memory.lab.test_mc27 import server as server
@@ -141,8 +141,7 @@ def test_received_mark_does_not_stop_the_interrupted_run(server):
             request_id = uuid4()
             run = receive(server, request_id)
             await poll(lambda: store.hung)
-            assert await memories.received(request_id, FORGETTING)
-            assert not await memories.received(request_id)
+            assert (await memories.receive(request_id, START))[:2] == (False, True)
             await stop(run, "crash")
         server.use(model())
         async with server.open():
@@ -166,7 +165,8 @@ def test_message_that_failed_to_save_can_be_received_again(server, forget):
             server.use(both(forget=forget, asked=True))
             await finish(receive(server, request_id))
             assert await words(server) == rest
-            assert not await MemoryStore(store, server.owner).received(request_id)
+            receipt = await MemoryStore(store, server.owner).receive(request_id, START)
+            assert receipt[:2] == (False, bool(forget))
         async with server.open():
             server.storage.store.fail_put = ""
             script = server.use(both(forget=forget, asked=True))
