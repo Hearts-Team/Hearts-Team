@@ -1,0 +1,154 @@
+"""실제 공용 앱과 일회용 PostgreSQL을 로컬 휴대폰 시험에 연결한다."""
+
+import argparse
+import os
+import secrets
+import signal
+import tempfile
+from io import StringIO
+from pathlib import Path
+
+import uvicorn
+from alembic import command
+from alembic.config import Config
+
+from tools.memory_lab import db
+
+from .proxy import HOST, PhoneProxy
+
+
+def _migrate(state: Path) -> None:
+    # 시험용 역할에는 public 스키마 생성 권한이 없다. Compose 안의 관리자만 DDL을 실행한다.
+    script = StringIO()
+    command.upgrade(Config(str(db.ROOT / "alembic.ini"), output_buffer=script), "head", sql=True)
+    db._admin(
+        db._load(state),
+        f"""\\connect {db.DATABASE}
+        {script.getvalue()}
+        GRANT USAGE ON SCHEMA public TO {db.ROLE};
+        GRANT SELECT, INSERT, UPDATE ON public.developer_keys TO {db.ROLE};
+        GRANT SELECT, INSERT, UPDATE, DELETE ON
+            public.proactivity_devices, public.proactivity_proposals, public.proactivity_pushes,
+            public.proactivity_receipts, public.proactivity_device_acceptance,
+            public.proactivity_device_claims TO {db.ROLE};
+        """,
+    )
+
+
+def _serve(url: str, directory: Path, port: int, scripted: bool, key: str) -> None:
+    from app.core import gateway
+    from app.core.database import key_database
+    from app.core.developer_keys import issue
+    from app.integration import google_login
+    from app.main import create_app
+
+    from .fakes import CLIENT_ID, OWNER, Google, ScriptedModel, install_transports
+
+    google = Google()
+    secret = secrets.token_hex(32)
+    os.environ.update(
+        PLAYGROUND_MODE="shared",
+        PLAYGROUND_HOST=HOST,
+        PLAYGROUND_PROXY_KEY=secret,
+        RUNTIME_DATABASE_URL=url,
+        DEVELOPER_KEYS_DATABASE_URL=url.replace("postgresql://", "postgresql+psycopg://", 1),
+        HEARTS_MEMORY="1",
+        HEARTS_MAIN_MODEL="openai",
+        HEARTS_GOOGLE_CLIENT_IDS=CLIENT_ID,
+        HEARTS_GOOGLE_LOGIN_ALLOW=f"{google.email}={OWNER}",
+        KAT_API_KEY=secrets.token_urlsafe(32),
+        KAT_RESULT_URL="https://kat.invalid/kat/result",
+        KAT_RESULT_SECRET=secrets.token_urlsafe(32),
+        # 공용 설정은 키가 있어야 앱에 모델을 표시한다. 시험 모드는 SDK를 만들지 않는다.
+        OPENAI_API_KEY="scripted" if scripted else key,
+    )
+    google_login.google_signing_key = google.signing_key
+    if scripted:
+        gateway.build = lambda role, routes=None: ScriptedModel()
+    app = create_app()
+    install_transports(app, google)
+    proxy = PhoneProxy(app, secret, google.id_token, google.calendar_token)
+    with tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix="api-key-") as file:
+        os.fchmod(file.fileno(), 0o600)
+        engine = key_database()
+        try:
+            file.write(issue(engine, OWNER).api_key)
+            file.flush()
+        finally:
+            engine.dispose()
+        print(file.name, flush=True)
+        uvicorn.run(
+            proxy,
+            host="127.0.0.1",
+            port=port,
+            proxy_headers=False,
+            access_log=False,
+            log_level="warning",
+            workers=1,
+            ws="none",
+            lifespan="on",
+            timeout_graceful_shutdown=2,
+        )
+
+
+def _stop(number, frame):
+    raise KeyboardInterrupt
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["up"])
+    parser.add_argument("--state", type=Path)
+    parser.add_argument("--port", type=int, default=18081)
+    parser.add_argument("--scripted", action="store_true")
+    args = parser.parse_args()
+    key = os.environ.pop("OPENAI_API_KEY", "").strip()
+    if not args.scripted and not key:
+        parser.error("OPENAI_API_KEY를 설정하거나 --scripted로 실행해 주세요.")
+    if not 1 <= args.port <= 65535:
+        parser.error("--port는 1~65535 사이로 지정해 주세요.")
+    # 다른 서버의 DB, 도구, 푸시, 추적 설정을 시험에 쓰지 않는다.
+    for name in tuple(os.environ):
+        if name.startswith(
+            (
+                "PLAYGROUND_",
+                "DEVELOPER_KEYS_",
+                "HEARTS_",
+                "KAT_",
+                "BEDROCK_",
+                "LANGCHAIN_",
+                "LANGSMITH_",
+                "PUBLIC_DATA_",
+            )
+        ) or name in {
+            "RUNTIME_DATABASE_URL",
+            "MIGRATION_DATABASE_URL",
+            "TAVILY_API_KEY",
+            "EXA_API_KEY",
+            "ELEVENLABS_API_KEY",
+        }:
+            del os.environ[name]
+    if args.state:
+        args.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # 사용자가 지정한 디렉터리 자체나 그 안의 기존 시험 DB는 지우지 않는다.
+    state = Path(tempfile.mkdtemp(dir=args.state, prefix="hearts-phone-"))
+    for number in db.STOP_SIGNALS:
+        signal.signal(number, _stop)
+    try:
+        url = db._start_disposable(state)
+        _migrate(state)
+        _serve(url, args.state or state, args.port, args.scripted, key)
+    finally:
+        for number in db.STOP_SIGNALS:
+            signal.signal(number, signal.SIG_IGN)
+        os.environ.pop("OPENAI_API_KEY", None)
+        db._remove_all([state])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except db.LabError as error:
+        raise SystemExit(str(error)) from None
