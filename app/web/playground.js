@@ -1268,7 +1268,8 @@ function memoryApi(path, options) {
 }
 
 function changeMemory(work) {
-  memoryWork = Promise.allSettled([memoryWork, work]);
+  // 끝난 것만 알면 된다. 응답을 남기면 지운 기억의 글이 화면을 닫아도 남는다.
+  memoryWork = Promise.allSettled([memoryWork, work]).then(() => {});
   return work;
 }
 
@@ -1299,7 +1300,7 @@ async function saveConsent(agreed, confirmed) {
 function openMemories() {
   const root = append(openDialog("기억"), "div", "", "memories");
   const about = [
-    config && !config.memory_enabled && "이 서버는 지금 새로 기억하지 않습니다. 이미 저장한 기억은 보고 지울 수 있습니다.",
+    config && !config.memory_enabled && "이 서버는 지금 새로 기억하지 않습니다. 이미 저장한 기억은 보고 지울 수 있지만 고칠 수는 없습니다.",
     config?.shared && "지금 로그인한 방법으로 저장한 기억만 보입니다. 앱이나 API 키로 저장한 기억은 따로 보관합니다.",
   ].filter(Boolean).join(" ");
   if (about) append(root, "p", about);
@@ -1398,8 +1399,65 @@ function openMemories() {
       : "저장된 기억이 없습니다.";
   }
 
+  function editor(item, line) {
+    const box = document.createElement("li");
+    box.className = "editing";
+    const text = append(box, "textarea", item.content);
+    text.rows = 3;
+    text.maxLength = 4000;
+    text.setAttribute("aria-label", "고칠 글");
+    append(box, "small", "저장하면 기존 글은 바로 지워지며 되돌릴 수 없습니다. 고친 글은 민감정보인지 판단하도록 AI 모델에 보냅니다.");
+    const actions = append(box, "span", "", "memory-actions");
+    const save = append(actions, "button", "저장", "outline edit");
+    const cancel = append(actions, "button", "취소", "outline edit");
+    const notice = status(box);
+    const check = () => {
+      const now = text.value.trim();
+      save.disabled = !now || now === item.content;
+    };
+    check();
+    text.oninput = check;
+    cancel.onclick = () => {
+      box.replaceWith(line);
+      line.querySelector(".edit").focus();
+    };
+    save.onclick = async () => {
+      save.disabled = cancel.disabled = text.readOnly = true;
+      listNotice.textContent = "";
+      notice.textContent = "저장하는 중입니다.";
+      let changed;
+      try {
+        changed = await changeMemory(memoryApi(memoryPath + "/" + item.memory_id, {
+          method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({text:text.value}),
+        }));
+      } catch (error) {
+        // 그사이 목록을 새로 읽었으면 새 목록이 결과를 보여 준다.
+        if (!box.isConnected) return;
+        if (error.status === 404) {
+          await load();
+          listNotice.textContent = "이미 고쳤거나 지웠거나 기간이 끝난 기억이라 저장하지 않았습니다.";
+          listTitle.focus();
+          return;
+        }
+        // 상태가 없으면 응답을 받지 못한 것이다. 서버에는 저장됐을 수 있다.
+        notice.textContent = error.status ? error.message
+          : "고쳤는지 확인하지 못했습니다. 잠시 뒤 '기억'을 다시 열어 확인해 주세요.";
+        cancel.disabled = text.readOnly = false;
+        check();
+        text.focus();
+        return;
+      }
+      if (!box.isConnected) return;
+      const next = row(changed);
+      box.replaceWith(next);
+      listNotice.textContent = "기억을 고쳤습니다.";
+      next.querySelector(".edit").focus();
+    };
+    return box;
+  }
+
   function row(item) {
-    const line = append(list, "li", "");
+    const line = document.createElement("li");
     const info = append(line, "div", "");
     append(info, "p", item.text);
     // expires_at은 마지막 날의 다음 날 0시(서울)이다.
@@ -1407,7 +1465,17 @@ function openMemories() {
       .toLocaleDateString("ko-KR", {dateStyle:"medium", timeZone:"Asia/Seoul"}) + "까지";
     const labels = [item.sensitive && "민감정보", until].filter(Boolean).join(" · ");
     if (labels) append(info, "small", labels);
-    const remove = append(line, "button", "삭제", "outline");
+    const actions = append(line, "span", "", "memory-actions");
+    if (config?.memory_enabled) {
+      const edit = append(actions, "button", "고치기", "outline edit");
+      edit.setAttribute("aria-label", "고치기: " + item.text.slice(0, 80));
+      edit.onclick = () => {
+        const box = editor(item, line);
+        line.replaceWith(box);
+        box.querySelector("textarea").focus();
+      };
+    }
+    const remove = append(actions, "button", "삭제", "outline remove");
     remove.setAttribute("aria-label", "삭제: " + item.text.slice(0, 80));
     remove.onclick = async () => {
       if (!confirm("이 기억을 지울까요? 되돌릴 수 없습니다. 대화에 남은 글은 함께 지우지 않습니다.")) return;
@@ -1430,8 +1498,9 @@ function openMemories() {
       line.remove();
       count();
       listNotice.textContent = "기억을 지웠습니다.";
-      (next?.querySelector("button") ?? listTitle).focus();
+      (next?.querySelector("button:last-of-type") ?? listTitle).focus();
     };
+    return line;
   }
 
   async function load() {
@@ -1453,7 +1522,7 @@ function openMemories() {
     }
     // 철회하기 전에 요청한 목록이 늦게 와도 지운 민감정보를 다시 보여 주지 않는다.
     if (request !== latest) return;
-    items.forEach(row);
+    list.append(...items.map(row));
     count();
   }
   retry.onclick = load;
