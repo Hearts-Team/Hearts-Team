@@ -13,7 +13,7 @@
 | `GET /runs/usage/team` | 팀 사용량 조회용으로 지정한 키의 웹 세션만 허용 |
 | `/admin/` | Nginx Basic 인증. 키 관리는 지정한 관리자만 허용 |
 | `/developer/keys`와 하위 경로 | 지정한 Nginx 관리자 계정만 허용 |
-| `/api/config`, `/api/runs`와 하위 경로 | 개인별 API 키 |
+| `/api/` 아래 설정·실행·개인 일정·기기·알림·제안·승인 대기 | 개인별 API 키 |
 | `POST /api/auth/google` | Google ID 토큰. 허용 목록의 계정에만 개인 API 키 발급 ([앱의 Google 로그인](#앱의-google-로그인)) |
 | [`/api/widgets`와 하위 경로](interfaces.md#채팅-위젯) | 개인별 API 키. Runtime PostgreSQL 미설정 시 503 |
 
@@ -33,12 +33,12 @@
 HEARTS_API_KEY=
 ```
 
-저장소 루트에서 다음 명령으로 호출한다. 첫 번째는 인증만 확인하고 두 번째는 Mock으로 실행한다.
+첫 명령은 인증만 확인한다. 두 번째는 서버의 기본 모델로 개인 일정을 조회한다.
 질문을 넣고 `--mock`을 생략하면 서버 기본 모델의 추론 비용이 발생할 수 있다.
 
 ```bash
 uv run --locked python -m examples.hearts_api
-uv run --locked python -m examples.hearts_api --mock "화요일 팀 회의는 몇 시야?"
+uv run --locked python -m examples.hearts_api "오늘 내 일정을 알려줘."
 ```
 
 `--mock`도 공용 서버에 접속한다. 실행 이벤트(SSE)는 표준 출력으로, 후속 요청 안내와 오류는 표준 오류로 보낸다.
@@ -54,7 +54,7 @@ uv run --locked python -m examples.hearts_api --mock "화요일 팀 회의는 �
 입력 대기 시 예제는 구독만 종료한다. 실행을 취소하거나 자동 승인하지 않는다.
 답변이나 결정을 보낸 뒤에는 같은 실행을 다시 조회한다.
 
-Python 코드에서도 같은 클라이언트를 사용할 수 있다.
+다음 Python 예제도 서버 모델을 호출한다. 질문과 일정 조회 결과가 모델 제공자에게 전송되고 비용이 발생할 수 있다.
 
 ```python
 from uuid import uuid4
@@ -62,7 +62,7 @@ from uuid import uuid4
 from examples.hearts_api import hearts_client
 
 with hearts_client() as client:
-    body = {"message": "화요일 팀 회의는 몇 시야?", "mode": "mock", "request_id": str(uuid4())}
+    body = {"message": "오늘 내 일정을 알려줘.", "request_id": str(uuid4())}
     run = client.post("/api/runs", json=body).raise_for_status().json()
     result = client.get(f"/api/runs/{run['run_id']}").raise_for_status().json()
     print(result["status"])
@@ -121,7 +121,7 @@ with hearts_client() as client:
 일정 원본은 기존 `RUNTIME_DATABASE_URL`의 PostgreSQL에 저장합니다. `X-API-Key`로 인증한 소유자별로 분리되며 Basic 관리자나 웹 세션의 실행과 섞이지 않습니다. 같은 소유자의 `POST /api/runs`에서 날짜를 물으면 해당 일정을 조회할 수 있습니다.
 
 1. 항목마다 UUID를 발급해 `PUT /api/calendar/events/{event_id}`에 `title`과 `window` 또는 `deadline`을 보냅니다. `window`는 `start`와 `end`, `deadline`은 시각 하나입니다. 모든 시각에 시간대를 명시하세요.
-2. 문의가 필요한 경우에만 `inquiry`에 수신처 이름 `destination`, 발신 가능한 국내 번호 `phone_number`, 시간순으로 겹치지 않는 희망 구간 `windows` 1~6개를 넣습니다. 이 정보의 저장만으로 발신을 승인할 수 없습니다.
+2. 문의가 필요한 경우에만 `inquiry`에 수신처 이름 `destination`, 발신 가능한 국내 번호 `phone_number`, 시간순으로 겹치지 않는 희망 구간 `windows` 1~6개를 넣습니다. 저장 후 [등록한 기기에서 알림을 전송](notification-contracts.md#앱과-서버의-http-약속)합니다. 발신은 제안 확인 후 사용자 승인이 필요합니다.
 3. `GET /api/calendar/events?start=2034-04-15T15:00:00Z&end=2034-04-16T15:00:00Z`는 해당 구간과 겹치는 일정과 구간 내 마감을 돌려줍니다. 그날의 항목이 없으면 빈 목록, DB에 연결할 수 없으면 503입니다.
 4. `GET /api/calendar/events/{event_id}`에서 받은 `revision`을 수정 시 `expected_revision`으로 본문에 추가해 전체 항목을 다시 보냅니다. 삭제 시에는 `DELETE /api/calendar/events/{event_id}?revision=...`을 사용합니다. 409이면 최신 원본을 다시 읽으세요. 삭제한 ID를 새 항목에 재사용하지 마세요.
 
@@ -135,7 +135,7 @@ with hearts_client() as client:
 ## 호출 예시
 
 Postman에서는 Authorization의 API Key 유형에 이름 `X-API-Key`를 지정하고 Header에 추가한다.
-다음 Bash 예시는 키를 화면이나 명령 기록에 남기지 않고 Mock 요청을 보낸다.
+다음 Bash 예시는 키를 화면이나 명령 기록에 남기지 않고 서버의 기본 모델로 일정을 조회한다. 모델 호출에는 비용이 발생할 수 있다.
 
 ```bash
 base=https://192.0.2.10  # 공용 서버 주소로 교체
@@ -143,7 +143,7 @@ read -rsp '개발자 키 입력 ' key
 printf '\n'
 printf 'X-API-Key: %s\n' "$key" | curl -sS --fail-with-body -H @- \
   -H 'Content-Type: application/json' \
-  -d '{"message":"월요일 일정 알려줘","mode":"mock"}' "$base/api/runs"
+  -d '{"message":"오늘 내 일정을 알려줘."}' "$base/api/runs"
 unset key
 ```
 
@@ -154,7 +154,7 @@ unset key
 종료 후에는 [내 활동](interfaces.md#내-활동)을 `GET /api/runs/activities`로 조회하고 `DELETE /api/runs/activities/{activity_id}`로 한 건씩 삭제한다. 실행 ID와 활동 ID는 서로 다르다. 앱의 여러 최종 사용자가 같은 개발자 키를 공유하면 서버가 이들을 구분할 수 없다. 사용자별 인증이 필요하다.
 SSE는 헤더를 보낼 수 있는 클라이언트로 구독한다. 브라우저의 기본 EventSource에 키를 쿼리로 붙이지 않는다.
 API 클라이언트는 Origin을 생략할 수 있으며, 전송한다면 서버와 같은 HTTPS Origin이어야 한다.
-`mode`를 생략하면 서버의 [기본 대화 모델](../README.md#hearts-agent-playground)을 사용한다. `GET /api/config`의 `default_mode`가 `openai`이면 `openai_model`, `bedrock`이면 `bedrock_model`을 확인한다. `openai_auto`가 참이면 [작업별 모델 선택](development.md#자동-선택)을 사용한다. 이때도 요청의 `mode` 값은 `openai`다. `mode`를 직접 지정할 수도 있다. 두 모드 모두 서버에서 인증을 관리하며 추론 요금이 발생할 수 있다. 오프라인 테스트는 `"mode": "mock"`을 명시한다.
+`mode`를 생략하면 서버의 [기본 대화 모델](../README.md#hearts-agent-playground)을 사용한다. `GET /api/config`의 `default_mode`가 `openai`이면 `openai_model`, `bedrock`이면 `bedrock_model`을 확인한다. `openai_auto`가 참이면 [작업별 모델 선택](development.md#자동-선택)을 사용한다. 이때도 요청의 `mode` 값은 `openai`다. `mode`를 직접 지정할 수도 있다. 두 모드 모두 서버에서 인증을 관리하며 추론 요금이 발생할 수 있다. 모델을 호출하지 않는 연결 시험은 `"mode": "mock"`을 명시한다.
 
 SSE에서 `clarification`을 받으면 같은 키로 `GET /api/runs/{run_id}`를 조회한다. `waiting_clarification`이면 [추가 질문](interfaces.md#추가-질문)에 따라 `POST /api/runs/{run_id}/answer`에 `question_id`와 `option_id` 또는 `text`를 보낸다. 이후에는 기존 실행의 이벤트를 계속 구독한다.
 답변 요청의 응답이 끊기거나 503이면 같은 실행을 다시 조회한다. 조회도 503이면 조회만 재시도하고, 기존 질문 ID가 여전히 답변 대기 중일 때만 다시 답한다.
@@ -201,7 +201,8 @@ DEVELOPER_KEYS_DATABASE_URL=postgresql+psycopg://hearts_keys:<전용비밀번호
 DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
 ```
 
-4. 새 Compose 및 API 이미지로 [개발 서버를 배포](development.md#개발-서버-배포)한다.
+4. [실행 전용 계정](development.md#실행-상태-저장)을 준비하고 [공용 서버 마이그레이션](../migrations/README.md)에 따라 남은 SQL과 권한을 적용한다.
+5. 새 Compose 및 API 이미지로 [개발 서버를 배포](development.md#개발-서버-배포)한다.
    [Nginx 예시](../deploy/playground.nginx.conf.example)의 허용 경로와 프록시 헤더 설정을 반영한다.
    현재 서버의 IP, 인증서, Basic 인증 파일, 내부 프록시 키 경로는 유지한다.
    `sudo nginx -t && sudo systemctl reload nginx` 후 새 시크릿 창에서 `/`이 로그인 화면(200)을 표시하는지 확인한다.

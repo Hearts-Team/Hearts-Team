@@ -1,4 +1,4 @@
-"""Hearts 시연 기기 전용 APNs 샌드박스 전송. 접수와 기기 도착은 구분한다."""
+"""iOS APNs 전송. 접수와 기기 도착은 구분한다."""
 
 import logging
 import os
@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from app.contracts import PushNotification
 
-_sending = ContextVar("demo_apns_sending", default=False)
+_sending = ContextVar("hearts_apns_sending", default=False)
 
 
 def _outside_apns(_record):
@@ -23,11 +23,11 @@ def _outside_apns(_record):
 
 
 class InvalidDevice(Exception):
-    """현재 토큰이 해당 앱과 샌드박스에서 유효하지 않다."""
+    """현재 토큰이 해당 앱과 전송 환경에서 유효하지 않다."""
 
 
-class DemoAPNs:
-    def __init__(self, team, kid, key, topic, *, transport=None):
+class APNs:
+    def __init__(self, team, kid, key, topic, *, sandbox=False, transport=None):
         self._team, self._kid, self._key, self._topic = team, kid, key, topic
         self._issued = 0
         self._jwt = ""
@@ -35,7 +35,9 @@ class DemoAPNs:
         for name in ("httpx", "httpcore.http2", "hpack.hpack", "hpack.table"):
             logging.getLogger(name).addFilter(_outside_apns)
         self._http = httpx.AsyncClient(
-            base_url="https://api.sandbox.push.apple.com",
+            base_url="https://api.sandbox.push.apple.com"
+            if sandbox
+            else "https://api.push.apple.com",
             http1=False,
             http2=True,
             timeout=5,
@@ -45,9 +47,9 @@ class DemoAPNs:
         )
 
     @classmethod
-    def from_env(cls, *, transport: httpx.AsyncBaseTransport | None = None) -> "DemoAPNs | None":
+    def from_env(cls, *, transport: httpx.AsyncBaseTransport | None = None) -> "APNs | None":
         team, kid, path, topic = (
-            os.getenv("HEARTS_DEMO_APNS_" + name, "").strip()
+            os.getenv("HEARTS_APNS_" + name, "").strip()
             for name in ("TEAM_ID", "KEY_ID", "KEY_FILE", "TOPIC")
         )
         if not any((team, kid, path, topic)):
@@ -58,14 +60,17 @@ class DemoAPNs:
             and path
             and re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*", topic)
         ):
-            raise ValueError("시연용 APNs 설정 4개를 모두 확인하세요.")
+            raise ValueError("APNs 설정 4개를 모두 확인하세요.")
         try:
             key = load_pem_private_key(Path(path).read_bytes(), password=None)
         except (OSError, ValueError, TypeError, UnsupportedAlgorithm):
-            raise ValueError("시연용 APNs 서명 키를 읽지 못했습니다.") from None
+            raise ValueError("APNs 서명 키를 읽지 못했습니다.") from None
         if not isinstance(key, EllipticCurvePrivateKey) or not isinstance(key.curve, SECP256R1):
-            raise ValueError("시연용 APNs 서명 키의 형식을 확인하세요.")
-        return cls(team, kid, key, topic, transport=transport)
+            raise ValueError("APNs 서명 키의 형식을 확인하세요.")
+        environment = os.getenv("HEARTS_APNS_ENVIRONMENT", "production").strip()
+        if environment not in {"production", "sandbox"}:
+            raise ValueError("APNs 환경은 production 또는 sandbox입니다.")
+        return cls(team, kid, key, topic, sandbox=environment == "sandbox", transport=transport)
 
     async def send(self, token: str, push: PushNotification) -> bool:
         now = int(time())

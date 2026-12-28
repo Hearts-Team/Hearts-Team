@@ -1382,6 +1382,8 @@ class Run:
         """확인과 승인 후 재개 모두 최초 실행의 경로·사용량 추적기를 쓴다."""
         if self.check is not None:
             if self.mode == "mock":
+                if self.checks.providers.mock_model is None:
+                    raise ValueError("모의 실행 제공자가 없습니다.")
                 return self.checks.providers.mock_model()
             tracker = active_usage.get()
             if not tracker or not self.routes or tracker.routes != self.routes:
@@ -1429,7 +1431,9 @@ class Run:
             if deadline and self.now() >= deadline:
                 break
             try:
-                inputs = self.checks.providers.inputs(state.scope, state.proposal_id)
+                inputs = await self.checks.providers.prepared(
+                    state.scope, state.proposal_id, restoring=True
+                )
             except ProposalNotRegistered:
                 if self._slot is not None:
                     self._release(self._slot)
