@@ -117,7 +117,15 @@ jobs:
           python-version: "3.13"
       - run: python -m pip install uv==0.14.0
       - run: uv sync --locked --compile-bytecode --extra browser
-      - run: uv run --locked --extra browser playwright install --with-deps --only-shell chromium
+      # Chromium에 필요한 라이브러리는 러너에 있다. --with-deps는 느린 apt 서버에서 글꼴 22MB를 받느라 몇 분씩 멈췄다.
+      - run: uv run --locked --extra browser playwright install --only-shell chromium
+      - name: Install a Korean font so that width checks measure real Hangul
+        run: |
+          font="$HOME/.local/share/fonts/NanumGothic-Regular.ttf"
+          mkdir -p "${font%/*}"
+          curl -fsSL --retry 3 --max-time 60 -o "$font" \
+            https://raw.githubusercontent.com/google/fonts/16680f8688ffcd467d2eb2146a9ce0343404581d/ofl/nanumgothic/NanumGothic-Regular.ttf
+          echo "76f45ef4a6bcff344c837c95a7dcc26e017e38b5846d5ae0cdcb5b86be2e2d31  $font" | sha256sum -c
       - name: Test Playground in Chromium with mock API responses
         env:
           HEARTS_CHROMIUM_TESTS: "1"

@@ -145,8 +145,9 @@ def rank(
         vectors_by_name = vectors()
         for name in available:
             scores[name] = math.sumprod(vector, vectors_by_name[name])
-    results = [Match(catalog()[k], scores[k]) for k in available if scores[k] > 0]
-    return sorted(results, key=lambda m: -m.score)[:limit]
+    positive = [name for name in available if scores[name] > 0]
+    positive.sort(key=scores.__getitem__, reverse=True)
+    return [Match(catalog()[name], scores[name]) for name in positive[:limit]]
 
 
 def merge_candidates(keyword: list[Match], semantic: list[Match]) -> list[Match]:
