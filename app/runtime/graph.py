@@ -84,7 +84,7 @@ from .clarification import (
 )
 from .routing import history_for_turn, next_turn
 from .state import AgentState, ReviewState
-from .steps import ToolDispatcher, argument_error, pending_calls, validate_arguments
+from .steps import ToolDispatcher, add_leaf, argument_error, pending_calls, validate_arguments
 from .trace import EventHandler, RunTrace
 
 if TYPE_CHECKING:
@@ -290,16 +290,16 @@ class AgentRuntime:
         재개하면 중단된 노드가 처음부터 다시 실행되므로 approve에는 부수 효과를 두지 않는다.
         """
         builder = StateGraph(AgentState, context_schema=RunTrace)
-        builder.add_node("reason", self._reason)
-        builder.add_node("clarify", self._clarify if self.check_selection is not None else clarify)
+        checking = self.check_selection is not None
+        add_leaf(builder, "reason", self._reason)
+        add_leaf(builder, "clarify", self._clarify if checking else clarify)
         builder.add_edge("clarify", "reason")
         self.dispatcher.register(builder, "reason")
-        builder.add_node("propose", self._propose)
-        checking = self.check_selection is not None
-        builder.add_node("approve", self._check_approve if checking else self._approve)
-        builder.add_node("execute", self._execute)
+        add_leaf(builder, "propose", self._propose)
+        add_leaf(builder, "approve", self._check_approve if checking else self._approve)
+        add_leaf(builder, "execute", self._execute)
         # 복원 전용 reader도 같은 노드 이름을 알아야 저장된 다음 위치를 읽을 수 있다.
-        builder.add_node("review_completion", self._review_completion)
+        add_leaf(builder, "review_completion", self._review_completion)
         builder.add_conditional_edges(
             "review_completion",
             lambda state: "repair" if state["completion_review"]["repair"] else "stop",
