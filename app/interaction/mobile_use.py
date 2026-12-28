@@ -53,14 +53,21 @@ async def choose(
     screen: Screen,
     previous: dict | None,
 ) -> Choice:
+    # 네이티브 항목 ID에는 계정 정보나 긴 숫자가 들어갈 수 있다. 순번은 이 화면에만 유효하다.
+    view = screen.model_dump(exclude={"app_key", "screen_rev"}, exclude_none=True)
+    targets = {}
+    for index, element in enumerate(view["elements"], start=1):
+        key = str(index)
+        targets[key] = element["id"]
+        element["id"] = key
     data = {
         "goal": instructions[0],
         "corrections": instructions[1:],
         "capabilities": capabilities,
-        "screen": screen.model_dump(exclude={"app_key", "screen_rev"}, exclude_none=True),
+        "screen": view,
         "previous": {k: v for k, v in previous.items() if k != "screen_rev"} if previous else None,
     }
-    return await gateway.structured(
+    choice = await gateway.structured(
         role=ModelRole.TOOL_SELECT,
         context=tracker,
         schema=Choice,
@@ -69,6 +76,11 @@ async def choose(
             HumanMessage(content=json.dumps(data, ensure_ascii=False, separators=(",", ":"))),
         ],
     )
+    if choice.target:
+        if choice.target not in targets:
+            raise ValueError("현재 화면의 항목이 아닙니다.")
+        return choice.model_copy(update={"target": targets[choice.target]})
+    return choice
 
 
 def validate(choice: Choice, screen: Screen, capabilities: list[str], instructions: list[str]):
@@ -94,17 +106,18 @@ def validate(choice: Choice, screen: Screen, capabilities: list[str], instructio
         raise ValueError("대상과 동작이 맞지 않습니다.")
     if WRITE.search(target.label) or WRITE.search(target.context or ""):
         raise ValueError("사용자 확인이 필요한 항목입니다.")
+    if (
+        sum(
+            (e.label, e.context or "") == (target.label, target.context or "")
+            and choice.op in e.actions
+            for e in screen.elements
+        )
+        != 1
+    ):
+        raise ValueError("항목을 구분할 수 없습니다.")
     if choice.op == "tap":
-        if (
-            choice.text
-            or sum(
-                (e.label, e.context or "") == (target.label, target.context or "")
-                and "tap" in e.actions
-                for e in screen.elements
-            )
-            != 1
-        ):
-            raise ValueError("버튼을 구분할 수 없습니다.")
+        if choice.text:
+            raise ValueError("탭에는 텍스트를 입력할 수 없습니다.")
         return {"target": target.id}
     if (
         PRIVATE.search(choice.text)

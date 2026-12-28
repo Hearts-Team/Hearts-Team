@@ -700,6 +700,8 @@ class Run:
                 cancelled=status == TaskStatus.CANCELLED,
                 failure="모바일 탐색 중단" if status == TaskStatus.FAILED else None,
             )
+            # 취소나 만료 직후 도착한 모델 이벤트가 최종 실행 요약을 덮지 않도록 한다.
+            self.trace.on_event = None
         self.changed.set()
 
     async def wait_saved(self) -> bool:

@@ -5,6 +5,7 @@ import json
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 from uuid import uuid4
 
 import pytest
@@ -64,12 +65,21 @@ def test_gate_and_scope(api_client, fixture):
         assert (
             client.post("/api/runs", headers=bad, json=fixture["start"] | extra).status_code == 409
         )
-    for wrong in (key, other, headers | {"X-API-Key": issue(client, "dev2")["api_key"]}):
+    rotated = headers | {"X-API-Key": issue(client)["api_key"]}
+    duplicate_token = [*headers.items(), ("X-Mobile-Token", headers["X-Mobile-Token"])]
+    for wrong in (
+        key,
+        other,
+        rotated,
+        duplicate_token,
+        headers | {"X-API-Key": issue(client, "dev2")["api_key"]},
+    ):
         assert client.get(path, headers=wrong).status_code == 404
         assert (
             client.post(path + "/mobile", headers=wrong, json=fixture["first"]).status_code == 404
         )
         assert client.post(path + "/cancel", headers=wrong, json={}).status_code == 404
+        assert client.post(path + "/steer", headers=wrong, json=fixture["pause"]).status_code == 404
     assert client.get(path + "/events", headers=headers).status_code == 404
     for endpoint in ("/answer", "/decision"):
         assert client.post(path + endpoint, headers=headers, json={}).status_code == 404
@@ -117,7 +127,10 @@ def test_new_goal_and_screen(api_client, fixture, platform, api, monkeypatch):
         assert post("steer", fixture["pause"]) == fixture["paused"]
     post("steer", fixture["pause"] | {"kind": "resume"}, 409)
     post("mobile", first, 409)
+    assert client.get(path, headers=headers).json()["mobile"]["intent_rev"] == 2
     assert post("steer", fixture["update"]) == fixture["awaiting"]
+    replay = client.post("/api/runs", json=fixture["start"], headers=headers).raise_for_status()
+    assert replay.json()["mobile"]["intent_rev"] == 2
     post("mobile", fixture["poll"], 409)
     fresh = fixture["fresh"]
     fresh["previous"]["command_id"] = old["command_id"]
@@ -130,6 +143,7 @@ def test_new_goal_and_screen(api_client, fixture, platform, api, monkeypatch):
     assert post("mobile", fixture["after"])["kind"] == "done"
     result = client.get(path, headers=headers).json()
     assert result["status"] == "completed" and result["message"] == target["label"]
+    assert result["mobile"]["intent_rev"] == 2
     assert len(sent) == 3 and "7천 원 이하만" in json.dumps(sent[1], ensure_ascii=False)
     assert "7500원" not in str(result) and old["command_id"] not in str(result)
     assert client.get(path, headers=key).status_code == 404
@@ -276,6 +290,7 @@ def test_search_scroll_and_lost_receipt(api_client, fixture, api, monkeypatch):
     [
         "unknown_id",
         "duplicate",
+        "duplicate_search",
         "write",
         "unrequested_text",
         "no_evidence",
@@ -293,6 +308,10 @@ def test_model_cannot_grant_actions(api_client, fixture, monkeypatch, reason):
         choice.update(target="9")
     elif reason == "duplicate":
         a["context"] = b["context"]
+    elif reason == "duplicate_search":
+        for element in (a, b):
+            element.update(role="search", label="검색", context="", actions=["type"])
+        choice.update(op="type", text="딸기")
     elif reason == "write":
         a["label"] = "주문하기"
     elif reason == "unrequested_text":
@@ -334,3 +353,69 @@ def test_resume_requires_new_screen_and_respects_capabilities(api_client, fixtur
     assert reply.json() == fixture["awaiting"]
     assert client.post(path + "/mobile", json=fixture["poll"], headers=headers).status_code == 409
     assert client.post(path + "/cancel", headers=headers, json={}).json()["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("platform", ["ios", "android"])
+def test_local_element_ids_stay_private_and_cannot_repeat_actions(
+    api_client, fixture, api, monkeypatch, platform
+):
+    client, _, headers = api_client
+    sent, replies = api
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
+    choice = dict(op="tap", target="1", text="", direction="", message="")
+    for _ in range(2):
+        replies.append(response(call("Choice", **choice)))
+    app_key = "org.example.shop"
+    fixture["start"]["mobile"].update(platform=platform, allowed_apps=[app_key])
+    path = start(client, headers, fixture) + "/mobile"
+    turn = fixture["first"]
+    screen = turn["screen"]
+    screen["app_key"] = app_key
+    target = "native-element-123456789012"
+    screen["elements"][0]["id"] = target
+    screen["elements"][1]["id"] = "opaque-user-ref"
+    first = client.post(path, headers=headers, json=turn).raise_for_status().json()
+    assert first.get("target") == target
+    turn["turn_id"] += 1
+    turn["previous"] = {"command_id": first["command_id"], "status": "applied"}
+    # 기기가 항목 ID와 화면 버전만 새로 발급해도 같은 동작을 반복하지 않는다.
+    screen["screen_rev"] += 1
+    screen["elements"][0]["id"] = "changed-handle"
+    again = client.post(path, headers=headers, json=turn).raise_for_status().json()
+    assert again["kind"] == "handoff"
+    assert len(sent) == 2
+    raw = json.dumps(sent, ensure_ascii=False)
+    assert "7500원" in raw and "applied" in raw
+    for private in (target, "opaque-user-ref", "changed-handle", app_key):
+        assert private not in raw
+
+
+@pytest.mark.parametrize("late_reply", [False, True])
+def test_cancelled_summary_survives_late_model_event(api_client, fixture, monkeypatch, late_reply):
+    client, _, headers = api_client
+    started, stopped = Event(), Event()
+
+    async def plan(**kwargs):
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            if late_reply:
+                return mobile_use.Choice(op="tap", target="1", text="", direction="", message="")
+            raise
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(mobile_use.gateway, "structured", plan)
+    monkeypatch.setattr(mobile, "WAIT_SECONDS", 0.01)
+    path = start(client, headers, fixture)
+    turn = client.post(path + "/mobile", headers=headers, json=fixture["first"]).json()
+    assert turn["kind"] == "wait" and started.wait(2)
+    cancelled = client.post(path + "/cancel", headers=headers, json={}).raise_for_status().json()
+    assert cancelled["status"] == "cancelled" and stopped.wait(2)
+    final = client.get(path, headers=headers).raise_for_status().json()
+    assert final["status"] == "cancelled"
+    assert final["summary"]["event_type"] == "task_cancelled"
+    assert final["summary"] == cancelled["summary"]
+    assert client.post(path + "/mobile", headers=headers, json=fixture["poll"]).status_code == 409

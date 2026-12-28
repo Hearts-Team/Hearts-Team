@@ -74,7 +74,6 @@ class MobileSession:
             capabilities=[c for c in SUPPORT.capabilities if c in offer.capabilities],
         )
         self.instructions = [goal]
-        self.revision = 1
         self.turn_id = 0
         self.paused = False
         self.controls: dict[UUID, tuple[bytes, SteerReply]] = {}
@@ -95,7 +94,7 @@ class MobileSession:
         )
 
     def _envelope(self) -> dict:
-        return {"session_id": self.offer.session_id, "intent_rev": self.revision}
+        return {"session_id": self.offer.session_id, "intent_rev": self.grant.intent_rev}
 
     def _discard(self) -> None:
         if self.pending is not None:
@@ -136,11 +135,11 @@ class MobileSession:
             if cached[0] != fingerprint:
                 raise conflict()
             return cached[1]
-        if event.intent_rev != self.revision or len(self.controls) >= 60:
+        if event.intent_rev != self.grant.intent_rev or len(self.controls) >= 60:
             raise conflict()
         if event.kind == "pause" and not self.paused:
             self.paused = True
-            self.revision += 1
+            self.grant.intent_rev += 1
             self._discard()
         elif event.kind in ("resume", "update") and self.paused:
             if isinstance(event, Update):
@@ -176,14 +175,14 @@ class MobileSession:
             self.awaiting = None
         elif receipt:
             # 재개 첫 화면에 늦게 도착한 이전 버전의 결과가 붙을 수 있다.
-            if self.issued.get(receipt.command_id, self.revision) >= self.revision:
+            if self.issued.get(receipt.command_id, self.grant.intent_rev) >= self.grant.intent_rev:
                 raise conflict()
             if receipt.status == "unknown":
                 return self._handoff()
         if not screen.elements or any(
             mobile_use.PRIVATE.search(part)
             for element in screen.elements
-            for part in (element.label, element.context or "", element.id)
+            for part in (element.label, element.context or "")
         ):
             return self._handoff()
         self.screen = screen
@@ -210,10 +209,11 @@ class MobileSession:
             return self._handoff("다음 동작을 판단할 수 없습니다. 직접 확인해 주세요.")
         try:
             args = mobile_use.validate(choice, screen, self.grant.capabilities, self.instructions)
-            # 일부 기기는 다시 읽기만 해도 화면 버전을 올린다.
-            fingerprint = hashlib.sha256(
-                screen.model_dump_json(include={"elements"}).encode()
-            ).digest()
+            # 기기가 다시 읽을 때마다 화면 버전과 항목 ID를 모두 갱신할 수 있다.
+            visible = screen.model_dump_json(
+                include={"elements": {"__all__": {"label", "context", "role", "actions"}}}
+            )
+            fingerprint = hashlib.sha256(visible.encode()).digest()
             same = self.previous and (
                 self.last_screen == fingerprint or self.previous["screen_rev"] == screen.screen_rev
             )
@@ -226,7 +226,12 @@ class MobileSession:
                 return Done(**self._envelope(), kind="done")
             if len(self.issued) >= MAX_COMMANDS:
                 return self._handoff("탐색 횟수 제한에 도달했어요.")
-            if same and self.previous["op"] == choice.op and self.previous["args"] == args:
+            # 이전 화면의 항목 ID는 새 화면과 비교하거나 다음 모델 요청에 보내지 않는다.
+            prior_args = {k: v for k, v in args.items() if k != "target"}
+            if "target" in args:
+                item = next(e for e in screen.elements if e.id == args["target"])
+                prior_args["item"] = {"label": item.label, "context": item.context}
+            if same and self.previous["op"] == choice.op and self.previous["args"] == prior_args:
                 return self._handoff()
             command = COMMAND.validate_python(
                 {
@@ -244,17 +249,14 @@ class MobileSession:
         except ValueError:
             return self._handoff()
         self.last_screen = fingerprint
-        self.issued[command.command_id] = self.revision
+        self.issued[command.command_id] = self.grant.intent_rev
         self.awaiting = command.command_id
-        self.previous = {"op": choice.op, "screen_rev": screen.screen_rev, "args": args}
-        if "target" in args:
-            item = next(e for e in screen.elements if e.id == args["target"])
-            self.previous["item"] = {"label": item.label, "context": item.context}
+        self.previous = {"op": choice.op, "screen_rev": screen.screen_rev, "args": prior_args}
         return command
 
     async def turn(self, turn: MobileTurn) -> MobileReply:
         self._check(turn.session_id)
-        if turn.intent_rev != self.revision or turn.turn_id <= self.turn_id:
+        if turn.intent_rev != self.grant.intent_rev or turn.turn_id <= self.turn_id:
             raise conflict()
         if self.paused:
             self.turn_id = turn.turn_id

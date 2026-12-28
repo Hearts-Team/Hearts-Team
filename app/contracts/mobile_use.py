@@ -49,10 +49,10 @@ class MobileOffer(MobileSupport):
 
 
 class MobileGrant(MobileSupport):
-    """실행 접수 응답의 mobile."""
+    """최초 접수와 현재 실행 조회에 포함되는 지시 버전과 권한."""
 
     session_id: UUID
-    intent_rev: Literal[1]
+    intent_rev: Revision
 
 
 class Element(Contract):
