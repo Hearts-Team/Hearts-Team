@@ -4,6 +4,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, timedelta
 from threading import Barrier
+from time import sleep
 from uuid import uuid4
 
 import pytest
@@ -70,6 +71,16 @@ def message(subject, starts=None, deadline=None, scope=ME, received=NOW, **field
         "payload": facts.model_dump(mode="json"),
     }
     return Event(scope=scope, **(values | fields))
+
+
+def inspect(service, proposal, scope=ME):
+    return asyncio.run(service.inspect(scope, proposal.proposal_id))
+
+
+def take(service, proposal, reason="accepted", scope=ME, ref=None):
+    """Runtime이 이 일을 맡았다고 알린다."""
+    ref = ref or inspect(service, proposal, scope).problem_ref
+    return asyncio.run(service.hold(scope, proposal.proposal_id, ref, reason))
 
 
 @pytest.fixture
@@ -261,9 +272,7 @@ def test_a_missed_problem_is_offered_again_as_the_same_problem(service):
 @pytest.mark.parametrize("hold", ["accepted", "uncertain"])
 def test_a_problem_the_runtime_took_is_not_offered_again(service, hold):
     judge = service()
-    receive(judge, message("가상치과 예약", "9 15:00"))
-    with judge._store._engine.begin() as conn:
-        conn.execute(proposals.update().values(hold=hold))
+    take(judge, receive(judge, message("가상치과 예약", "9 15:00")), hold)
     now = at("9 14:10")
     assert receive(service(now=now), message("치과", "9 15:00"), now=now) is None
 
@@ -485,6 +494,133 @@ def test_a_conflict_is_chosen_over_a_deadline(service):
 def test_the_same_last_day_is_the_same_deadline(service, again, quiet):
     receive(service(MINE), message("도서 반납", deadline="9 23:59"))
     assert (receive(service(MINE), message("도서 반납", deadline=again)) is None) == quiet
+
+
+def test_the_evidence_tells_why_the_visit_was_offered(service):
+    one = message("가상치과 예약", "9 15:00")
+    proposal = receive(service(), one)
+    # 서버를 다시 켜도 같은 근거를 돌려준다.
+    basis, again = inspect(service(), proposal), inspect(service(), proposal)
+    assert basis == again
+    assert (basis.proposal, basis.state, basis.hold_state) == (proposal, "active", "clear")
+    assert basis.source.facts == NotificationFacts.model_validate(one.payload)
+    for name in ("event_id", "resource_id", "revision", "source", "occurred_at"):
+        assert getattr(basis.source, name) == getattr(one, name)
+    assert basis.conflict.event_id == MEETING.event_id
+    assert (basis.reoffer_until, basis.reference_until) == (at("9 15:00"), at("10 00:00"))
+    assert basis.can_start(NOW)
+    assert not basis.can_start(proposal.expires_at)
+
+
+@pytest.mark.parametrize("deadline", ["9 23:59", "10 00:00"])
+def test_the_evidence_of_a_deadline_lasts_until_the_day_ends(service, deadline):
+    basis = inspect(service(), receive(service(MINE), message("도서 반납", deadline=deadline)))
+    assert basis.conflict is None and basis.source.facts.deadline == at(deadline)
+    assert basis.reference_until == at("10 00:00")
+    assert basis.can_start(NOW)
+
+
+def test_the_state_follows_what_happened(service):
+    first = receive(service(MINE), message("도서 반납", deadline="9 23:59"))
+    now = at("9 09:00")
+    assert inspect(service(now=now), first).state == "expired"
+    second = receive(service(MINE, now=now), message("도서", deadline="9 23:59"), now=now)
+    late = service(now=now)
+    old, new = inspect(late, first), inspect(late, second)
+    assert (old.state, new.state) == ("superseded", "active")
+    assert old.problem_ref == new.problem_ref and old.basis_revision != new.basis_revision
+    assert new.problem_started_at == NOW and new.can_start(now)
+    asyncio.run(late.resolve(ME, second.proposal_id))
+    assert inspect(late, first).state == inspect(late, second).state == "resolved"
+
+
+def test_holding_twice_changes_nothing(service):
+    judge = service()
+    proposal = receive(judge, message("가상치과 예약", "9 15:00"))
+    assert take(judge, proposal) == "held"
+    assert take(service(), proposal) == "already_held"
+    basis = inspect(service(), proposal)
+    assert (basis.state, basis.hold_state) == ("active", "accepted")
+    assert not basis.can_start(NOW)
+    # 맡았는지 모르게 된 뒤에는 늦게 온 답으로 풀지 않는다.
+    assert take(judge, proposal, "uncertain") == "held"
+    assert take(judge, proposal, "accepted") == "already_held"
+    assert inspect(judge, proposal).hold_state == "uncertain"
+
+
+def test_holding_an_old_proposal_holds_the_new_one_too(service):
+    first = receive(service(MINE), message("도서 반납", deadline="9 23:59"))
+    now = at("9 09:00")
+    second = receive(service(MINE, now=now), message("도서", deadline="9 23:59"), now=now)
+    late = service(now=now)
+    assert take(late, first) == "held"
+    assert take(late, second) == "already_held"
+    assert inspect(late, second).hold_state == "accepted"
+    assert take(late, second, "uncertain") == "held"
+    assert inspect(late, first).hold_state == inspect(late, second).hold_state == "uncertain"
+
+
+def test_simultaneous_holds_are_accepted_once(service):
+    proposal = receive(service(), message("가상치과 예약", "9 15:00"))
+    ref = inspect(service(), proposal).problem_ref
+    judges = [service() for _ in range(4)]
+    for judge in judges:
+        _pause_after_reading(judge._store)
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(lambda judge: take(judge, proposal, ref=ref), judges))
+    assert sorted(results) == ["already_held"] * 3 + ["held"]
+
+
+def _pause_after_reading(store):
+    """확인하고 바꾸는 사이를 늘려, 차례로 하지 않으면 다른 요청이 반드시 끼어들게 한다."""
+    problem = store._problem
+
+    def read(*args):
+        found = problem(*args)
+        sleep(0.2)
+        return found
+
+    store._problem = read
+
+
+def test_a_hold_that_does_not_fit_is_stale(service):
+    judge = service()
+    proposal = receive(judge, message("가상치과 예약", "9 15:00"))
+    ref = inspect(judge, proposal).problem_ref
+    assert take(judge, proposal, ref=str(uuid4())) == "stale"
+    assert take(judge, proposal, ref="overlap-1") == "stale"
+    assert take(judge, proposal, scope=OTHER, ref=ref) == "stale"
+    assert take(service(now=at("10 00:00")), proposal, ref=ref) == "stale"
+    with pytest.raises(ValueError):
+        take(judge, proposal, "clear", ref=ref)
+    assert inspect(judge, proposal).hold_state == "clear"
+    asyncio.run(judge.resolve(ME, proposal.proposal_id))
+    assert take(judge, proposal, ref=ref) == "stale"
+
+
+def test_missing_evidence_is_told_apart(service, monkeypatch):
+    judge = service()
+    proposal = receive(judge, message("가상치과 예약", "9 15:00"))
+    with pytest.raises(ResourceReadError, match="not_found"):
+        inspect(judge, proposal, OTHER)
+    with pytest.raises(ResourceReadError, match="incomplete"):
+        inspect(service(now=at("10 00:00")), proposal)
+    # 원인 소식 없이 저장한 제안으로는 근거를 지어내지 않는다.
+    bare = proposal.model_copy(update={"proposal_id": uuid4()})
+    judge._store.add_proposal(ME, bare, uuid4(), conflict=inspect(judge, proposal).conflict)
+    with pytest.raises(ResourceReadError, match="incomplete"):
+        inspect(judge, bare)
+    assert take(judge, bare, ref=str(bare.proposal_id)) == "stale"
+
+    def broken(*_):
+        raise sa.exc.OperationalError("SELECT", {}, Exception("가상 장애"))
+
+    ref = inspect(judge, proposal).problem_ref
+    monkeypatch.setattr(judge._store, "_problem", broken)
+    with pytest.raises(ResourceReadError, match="unavailable"):
+        inspect(judge, proposal)
+    with pytest.raises(ResourceReadError, match="unavailable"):
+        take(judge, proposal, ref=ref)
 
 
 def test_existing_proposals_become_separate_problems(open_store):

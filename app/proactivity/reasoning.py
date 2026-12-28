@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 
 from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel, Field, model_validator
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.contracts import (
     CalendarEvent,
@@ -28,7 +29,14 @@ from app.contracts import (
     TimeWindow,
 )
 from app.contracts.operations import ResourceReadError
-from app.contracts.proactivity import ConflictRef, ProposalSource, StaleProblem
+from app.contracts.proactivity import (
+    ConflictRef,
+    HoldReason,
+    HoldStatus,
+    ProposalEvidence,
+    ProposalSource,
+    StaleProblem,
+)
 
 from .detection import (
     AD_LABEL,
@@ -388,7 +396,7 @@ def _clashes(
 
 
 class Proposals:
-    """공통 규격의 ProposalService. 저장까지만 하고 푸시는 보내지 않는다."""
+    """공통 규격의 ProposalService와 ProposalSupport. 저장까지만 하고 푸시는 보내지 않는다."""
 
     def __init__(
         self,
@@ -449,6 +457,62 @@ class Proposals:
         if not await asyncio.to_thread(self._store.resolve_proposal, scope, proposal_id):
             if await asyncio.to_thread(self._store.get_proposal, scope, proposal_id) is None:
                 raise StaleProblem
+
+    async def inspect(self, scope: Scope, proposal_id: UUID) -> ProposalEvidence:
+        """제안을 만든 근거와 지금의 상태. Runtime이 이 일을 시작해도 되는지 확인할 때 읽는다."""
+        try:
+            records = await asyncio.to_thread(self._store.problem, scope, proposal_id)
+        except SQLAlchemyError:
+            raise ResourceReadError("unavailable") from None
+        record = next((r for r in records if r.saved.proposal.proposal_id == proposal_id), None)
+        if record is None:
+            raise ResourceReadError("not_found")
+        now = self._now()
+        if record.source is None or record.reference_until <= now:
+            raise ResourceReadError("incomplete")
+        if any(one.saved.resolved_at for one in records):
+            state = "resolved"
+        elif record is not records[-1]:
+            state = "superseded"
+        else:
+            state = "active" if now < record.saved.proposal.expires_at else "expired"
+        conflict = record.saved.conflict
+        basis = [record.source.event_id]
+        if conflict:
+            basis += [conflict.event_id, conflict.revision]
+        holds = {one.hold for one in records}
+        return ProposalEvidence(
+            proposal=record.saved.proposal,
+            state=state,
+            problem_ref=str(record.problem_id),
+            problem_started_at=record.problem_started_at,
+            basis_revision="/".join(map(str, basis)),
+            hold_state=next((hold for hold in ("uncertain", "accepted") if hold in holds), "clear"),
+            source=record.source,
+            conflict=conflict,
+            reoffer_until=record.reoffer_until,
+            reference_until=record.reference_until,
+            # 이 일의 제안, 해결, 보류를 모두 이 저장소에 적고 지우지 않으므로 처음부터의 이력이 있다.
+            history_complete_since=record.problem_started_at,
+            history_complete_until=record.reference_until,
+        )
+
+    async def hold(
+        self, scope: Scope, proposal_id: UUID, problem_ref: str, reason: HoldReason
+    ) -> HoldStatus:
+        """Runtime이 맡은 일을 다시 제안하지 않게 한다. 제안의 확인과 실행은 막지 않는다."""
+        if reason not in ("accepted", "uncertain"):
+            raise ValueError("유효한 재안내 보류 사유가 필요합니다.")
+        try:
+            problem_id = UUID(problem_ref)
+        except ValueError:
+            return "stale"
+        try:
+            return await asyncio.to_thread(
+                self._store.hold_problem, scope, proposal_id, problem_id, reason
+            )
+        except SQLAlchemyError:
+            raise ResourceReadError("unavailable") from None
 
     async def _same_problem(
         self, draft: ProposalRecord, related: list[ProposalRecord]

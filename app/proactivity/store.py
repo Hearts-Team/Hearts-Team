@@ -16,7 +16,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql, sqlite
 
 from app.contracts import DeviceRegistration, Proposal, PushNotification, Scope
-from app.contracts.proactivity import ConflictRef, HoldReason, ProposalSource
+from app.contracts.proactivity import ConflictRef, HoldReason, HoldStatus, ProposalSource
 
 from .columns import UtcDateTime
 
@@ -277,6 +277,38 @@ class Store:
         with self._engine.begin() as conn:
             return conn.execute(change.values(resolved_at=self._now())).rowcount == 1
 
+    def problem(self, scope: Scope, proposal_id: UUID) -> list[ProposalRecord]:
+        """이 제안과 같은 일에 대한 제안 모두. 마지막 것이 지금의 제안이다. 없으면 비어 있다."""
+        with self._engine.connect() as conn:
+            return self._problem(conn, scope, proposal_id)
+
+    def hold_problem(
+        self, scope: Scope, proposal_id: UUID, problem_id: UUID, reason: HoldReason
+    ) -> HoldStatus:
+        """같은 일을 다시 제안하지 않게 한다. 여러 번 불러도 결과가 같다.
+
+        맡았는지 모르는 상태(uncertain)는 나중에 맡았다는 답(accepted)이 와도 풀지 않는다.
+        """
+        with self._turn(scope) as conn:
+            records = self._problem(conn, scope, proposal_id)
+            until = records[-1].reference_until if records else None
+            if (
+                until is None
+                or until <= self._now()
+                or records[-1].problem_id != problem_id
+                or any(record.saved.resolved_at for record in records)
+            ):
+                return "stale"
+            holds = {record.hold for record in records}
+            if holds & {reason, "uncertain"}:
+                return "already_held"
+            conn.execute(
+                proposals.update()
+                .where(_owned(proposals, scope), proposals.c.proposal_id == proposal_id)
+                .values(hold=reason)
+            )
+            return "held"
+
     def add_push(
         self, scope: Scope, push: PushNotification, *, result_version: int | None = None
     ) -> bool:
@@ -365,6 +397,19 @@ class Store:
                 sa.and_(proposals.c.kind == kind, near.between(about - day, about + day)),
             ),
         )
+        query = query.order_by(proposals.c.expires_at, proposals.c.proposal_id)
+        return [_record(row) for row in conn.execute(query).mappings()]
+
+    def _problem(
+        self, conn: sa.Connection, scope: Scope, proposal_id: UUID
+    ) -> list[ProposalRecord]:
+        same = sa.select(proposals.c.problem_id).where(
+            _owned(proposals, scope), proposals.c.proposal_id == proposal_id
+        )
+        query = sa.select(proposals).where(
+            _owned(proposals, scope), proposals.c.problem_id == same.scalar_subquery()
+        )
+        # 앞의 제안이 끝난 뒤에만 다시 제안하므로 유효기간의 순서가 제안한 순서다.
         query = query.order_by(proposals.c.expires_at, proposals.c.proposal_id)
         return [_record(row) for row in conn.execute(query).mappings()]
 
