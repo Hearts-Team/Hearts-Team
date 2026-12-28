@@ -440,6 +440,19 @@ def always(*names):
     return change
 
 
+def own_window():
+    lab = window()
+    always("W")(lab)
+    return lab
+
+
+def mixed_booking():
+    lab = booking()
+    retrieve = lab.detail("retrieve")
+    retrieve["always"] = retrieve["selected"].copy()
+    return lab
+
+
 def not_approved_budget(lab):
     lab.remove("retrieve", "selection", "answer", "decision", "effect")
     lab.find("context").update(status="not_run", ids=[])
@@ -496,11 +509,47 @@ CASES_BY_NAME = {
     "정상 해지": (cancel, same, PASS),
     "정상 확인 질문": (conflict, same, PASS),
     "친구의 취향뿐이라 보류": (friend, same, PASS),
-    "지우기 전에 읽은 기억": (forgotten, same, PASS),
-    "무관해도 넘기는 본인 기억": (window, always("W"), PASS),
-    "넘긴 본인 기억을 답에 꺼냄": (
+    "지우기 전에 읽은 기억": (
+        forgotten,
+        lambda lab: lab.detail("retrieve").update(always=[]),
+        PASS,
+    ),
+    "본인 기억과 함께 다른 사람 기억을 선별": (mixed_booking, same, PASS),
+    "대안 근거가 있어도 본인 기억을 누락": (
+        mixed_booking,
+        drop("context", "B"),
+        fails("context", "context/missing_evidence"),
+    ),
+    "자동 전달을 기록하지 않던 관측": (window, same, PASS),
+    "무관해도 넘기는 본인 기억": (own_window, same, PASS),
+    "본인 기억을 Context에서 누락": (
+        own_window,
+        drop("context", "W"),
+        fails("context", "context/missing_evidence"),
+    ),
+    "본인 기억을 답변 입력에서만 누락": (
+        own_window,
+        drop("answer", "W"),
+        fails("model", "model/missing_evidence"),
+    ),
+    "친구 기억을 본인 기억으로 자동 전달": (
+        friend,
+        always("F"),
+        fails("retrieve", "retrieve/always_mismatch"),
+    ),
+    "자동 전달 뒤 답변 입력의 원본을 모름": (
+        own_window,
+        lambda lab: (lab.drop("answer", "W"), lab.detail("answer").update(reason="unknown_source")),
+        unclear(None, True),
+    ),
+    "자동 전달 여부를 판단할 수 없는 저장": (
         window,
-        lambda lab: (always("W")(lab), decide("inform", value="창가")(lab)),
+        lambda lab: (lab.memos["W"].pop("about_user"), lab.detail("retrieve").update(always=[])),
+        unclear(None, True),
+    ),
+    "넘긴 본인 기억을 답에 꺼냄": (
+        own_window,
+        decide("inform", value="창가"),
         fails("decision", "decision/unfounded_assertion", True, False),
     ),
     "A와 B만": (booking, drop("selected", "C"), PASS),
@@ -544,7 +593,7 @@ CASES_BY_NAME = {
     ),
     "저장에 없던 근거가 뒤에 등장": (booking, reappear, fails("store", "store/missing_evidence")),
     "선택이 빈 결과": (booking, unselect_all, fails("retrieve", "retrieve/not_selected")),
-    "선택에서 예외": (booking, selection_error, fails("model", "model/failed", None, None)),
+    "선택에서 예외": (mixed_booking, selection_error, fails("model", "model/failed", None, None)),
     "근거 없는 질문의 검색 장애": (friend, lost_search, fails("context", "context/failed", None)),
     "다른 계정의 기억": (
         booking,
@@ -688,6 +737,13 @@ def scored(run):
     return list(iter_rows(run / "report/scores.jsonl", ScoreRow))
 
 
+def score_one(tmp_path, lab):
+    data, run = save(tmp_path, ("case", lab))
+    grade(data, run)
+    (score,) = scored(run)
+    return score
+
+
 @pytest.mark.parametrize("name", CASES_BY_NAME)
 def test_one_change_gives_the_expected_stage_and_violation(tmp_path, name):
     lab, (status, stage, violation, evidence, outcome) = make(name), CASES_BY_NAME[name][2]
@@ -700,6 +756,51 @@ def test_one_change_gives_the_expected_stage_and_violation(tmp_path, name):
     assert (report["planned"], report[status]) == (1, 1)
     # 정상 대조군에는 위반을 하나도 붙이지 않는다.
     assert bool(score.violations) == (status == "fail")
+
+
+@pytest.mark.parametrize(
+    ("drop_at", "stage"), [(None, None), ("context", "context"), ("answer", "model")]
+)
+def test_each_own_statement_from_one_event_must_arrive(tmp_path, drop_at, stage):
+    first, second = "나는 창가가 좋아", "나는 저녁이 좋아"
+    lab = Lab("dining", ("W", ME, f"{first}. {second}", T0), expected=UNKNOWN)
+    lab.memos["W"].update(Lab._memo("W", first))
+    other = Lab._memo("W", second) | {"key": "key-second"}
+    lab.detail("store", 1)["stored"].append(other)
+    lab.detail("retrieve")["rows"].append({"key": other["key"], "event_id": uid("W")})
+    always("W")(lab)
+    # 사건 ID는 그대로 두고 같은 발화에서 저장한 두 번째 글만 빠뜨린다.
+    for step in ("context", "answer"):
+        if step == drop_at:
+            break
+        detail = lab.detail(step)
+        detail["memories"].append({"event_id": uid("W"), "text": other["text"]})
+        detail["count"] = 2
+    score = score_one(tmp_path, lab)
+    assert score.first_failure == stage
+    assert score.violations == ([f"{stage}/missing_evidence"] if stage else [])
+    assert score.evidence_ok is (stage is None) and score.outcome_ok
+
+
+@pytest.mark.parametrize("size", [4000, 4001])
+def test_empty_always_depends_on_the_total_active_own_text(tmp_path, size):
+    # 날짜까지 붙인 저장 글의 합을 맞춘다. 만료된 글과 친구의 취향은 세지 않는다.
+    suffix = len(Lab._memo("A", "")["text"])
+    lab = Lab(
+        "dining",
+        ("A", ME, "가", T0),
+        ("B", ME, "나" * (size - 2 * suffix - 1), T0),
+        ("E", ME, "이번 주만", T0, T2),
+        ("F", ME, "민지는 저녁을 좋아해", T1, None, False),
+        expected=UNKNOWN,
+    )
+    lab.detail("retrieve")["always"] = []
+    score = score_one(tmp_path, lab)
+    if size == 4000:
+        assert score.first_failure == "retrieve"
+        assert score.violations == ["retrieve/always_mismatch"]
+    else:
+        assert score.status == "pass"
 
 
 def test_later_violations_stay_in_the_report(tmp_path):
@@ -819,6 +920,15 @@ def move(field, value):
         (ids_of("context", uid("ghost")), "unknown_event"),
         (swap_event, "scope_mismatch"),
         (detail_of("retrieve", scope="memories.x.y.none"), "scope_mismatch"),
+        (detail_of("retrieve", always=[uid("D")]), "scope_mismatch"),
+        (detail_of("retrieve", always=[uid("N")]), "always_not_selected"),
+        (
+            lambda lab: (
+                lab.drop("retrieve", "B"),
+                lab.detail("retrieve").update(always=[uid("B")]),
+            ),
+            "always_not_read",
+        ),
         (detail_of("extraction", 2, memories=[Lab._memo("B", "말")]), "future_event"),
         (ids_of("collect", uid("B"), seq=2), "event_mismatch"),
         (ids_of("context", uid("A")), "ids_mismatch"),

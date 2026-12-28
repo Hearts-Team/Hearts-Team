@@ -36,6 +36,10 @@ def main(argv: list[str] | None = None) -> int:
     grade.add_argument("--input", type=Path, required=True)
     grade.add_argument("--run", type=Path, required=True)
 
+    compare = commands.add_parser("compare-scenes", help="장면별 판정과 실패 기준을 비교한다")
+    compare.add_argument("--before", type=Path, required=True)
+    compare.add_argument("--after", type=Path, required=True)
+
     database = commands.add_parser("db", help="시험 전용 PostgreSQL")
     actions = database.add_subparsers(dest="action", required=True)
     for name, text in (("up", "켜고 접속 정보를 저장한다"), ("down", "DB와 볼륨을 지운다")):
@@ -61,6 +65,12 @@ def main(argv: list[str] | None = None) -> int:
             report = run_grade(args.input, args.run)
             counts = ("planned", "pass", "fail", "not_run", "unjudged")
             print(json.dumps({name: report[name] for name in counts}))
+        elif args.command == "compare-scenes":
+            from tools.memory_lab.scenes import compare_scenes
+
+            report = compare_scenes(args.before, args.after)
+            print(json.dumps(report))
+            return 1 if report["unpaired"] else 0
         elif args.action == "up":
             print(db.up(args.state))
         elif args.action == "down":
