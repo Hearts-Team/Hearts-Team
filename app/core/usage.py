@@ -181,8 +181,9 @@ class UsageTracker:
         self.quota_subject = quota_subject
         self.meter: Callable[[date, str, str, Counts], None] | None = None
         self.routes = routes
-        # SDK 객체는 요청 안에서만 재사용하고 체크포인트에는 저장하지 않는다.
+        # SDK 객체와 초기화 작업은 같은 요청·이벤트 루프 안에서만 공유하고 저장하지 않는다.
         self.clients = {}
+        self.client_builds = {}
         self.background = background
         self.restore_totals(saved)
 
@@ -382,7 +383,9 @@ async def transmission(model, messages, options):
     error_code = None
     started = monotonic()
     try:
-        async with shared_limiter().request(model_id, timing=timing) as wait:
+        async with shared_limiter().request(
+            model_id, timing=timing, cancellable=region == "openai"
+        ) as wait:
             reservation = await tracker.quotas.reserve(
                 tracker.quota_subject,
                 run_id=tracker.run_id,

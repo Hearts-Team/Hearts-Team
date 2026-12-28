@@ -221,8 +221,10 @@ class BedrockLimiter:
             self._changed.set()
 
     @asynccontextmanager
-    async def request(self, model_id: str, *, timing: RequestTiming | None = None):
-        """요청 하나의 응답 또는 스트림의 각 읽기를 반환된 wait로 기다린다."""
+    async def request(
+        self, model_id: str, *, timing: RequestTiming | None = None, cancellable: bool = False
+    ):
+        """비동기 전송만 취소할 수 있다. 전송이 실제로 끝나야 자리를 돌려준다."""
         model = self._models[model_id]
         started = await self._acquire(model, timing)
         loop = asyncio.get_running_loop()
@@ -234,6 +236,11 @@ class BedrockLimiter:
             pending = asyncio.ensure_future(call)
             try:
                 return await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                # 스레드에서 동작하는 SDK는 감싼 태스크만 취소하면 자리를 너무 일찍 내준다.
+                if cancellable:
+                    pending.cancel()
+                raise
             finally:
                 # 스트림 조각 사이에 소비자가 처리한 시간은 응답 대기에 넣지 않는다.
                 if timing is not None:

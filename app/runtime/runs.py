@@ -1273,19 +1273,29 @@ class Run:
             if self.trace:
                 self.trace.log.event("activity", "failed", error_code="SAVE_FAILED")
 
-    def _can_answer_directly(self) -> bool:
+    def _new_automatic_text(self) -> bool:
         return (
             self.check is None
             and self.routes.automatic
             and not self.restored
             and self.voice_character is None
-            and not conversation.enabled()
-            and not self.memory_note
             and not self.task.constraints
             and self.approval is None
             and self.clarification is None
             and self.answer is None
         )
+
+    def _can_answer_directly(self) -> bool:
+        return self._new_automatic_text() and not conversation.enabled() and not self.memory_note
+
+    def _calculation(self) -> str | None:
+        if (
+            not self._new_automatic_text()
+            or self.task.source != "user"
+            or self.memory_note is not None
+        ):
+            return None
+        return calculate(self.task.goal)
 
     def _tools(self) -> tuple[list[ToolSpec], list[str]]:
         """이 실행에 등록할 도구와 모델에 전달할 사용 규칙."""
@@ -1506,20 +1516,23 @@ class Run:
                     logger.warning("승인 실행 기록 대조 필요 (%s)", type(exc).__name__)
                 return
             self.trace.raise_if_stopped()
+            calculation = None
             if self.check is None:
                 if reason := await self._unsafe_checkpoint():
                     await self._finish(TaskStatus.FAILED, reason)
                     return
                 try:
                     await self._finish_memory_plan()
+                    value = self._calculation()
+                    if value is not None and conversation.enabled():
+                        calculation = await conversation.load_active(
+                            self.task, self.storage.store, self.now()
+                        )
                 except Exception as exc:
                     await self._memory_failed(exc)
                     return
                 self.trace.raise_if_stopped()
-            # 외부 도구나 맥락이 전혀 필요 없는 새 계산식만 로컬에서 완료한다.
-            if self._can_answer_directly():
-                value = calculate(self.task.goal)
-                if value is not None:
+                if value is not None and (calculation is None or not calculation.records):
                     await self._finish(TaskStatus.COMPLETED, value)
                     return
             # SDK 인증 확인 중에도 다른 요청과 취소를 처리할 수 있게 한다.
@@ -1555,9 +1568,10 @@ class Run:
             else:
                 model = await self._model()
                 tools, rules = self._tools()
-            # 단일 가상 일정에는 공공데이터 후보 검색용 임베딩도 필요하지 않다.
+            # 계산식과 단일 가상 일정에는 공공데이터 후보 검색용 임베딩도 필요하지 않다.
             if (
                 self.check is None
+                and calculation is None
                 and self.mode != "mock"
                 and self.task.scope.account_id is None
                 and not (self._can_answer_directly() and schedule_day(self.task.goal))
@@ -1586,6 +1600,7 @@ class Run:
                         note=self.memory_note,
                         save=self._save_memory,
                         throttle_delays=BEDROCK_THROTTLE_DELAYS,
+                        calculation=calculation,
                     )
                 except Exception as exc:
                     await self._memory_failed(exc)

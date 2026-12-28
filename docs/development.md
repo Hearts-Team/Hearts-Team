@@ -218,7 +218,7 @@ uv run --locked python -m tools.memory_lab db down --state "$STATE"
 
 ### 기억 장면 비교
 
-[가상 장면 10개](../examples/memory_scenes.py)를 실행한 변경 전후의 JSONL을 저장소 밖에 한 파일씩 둡니다. 로컬에서 가상 정보만 씁니다. 결과를 새로 만들 때는 유료 모델을 호출하므로 먼저 별도 승인을 받습니다. `model`은 기본으로 전달한 Bedrock 모델 ID이지만 `HEARTS_MAIN_MODEL=auto` 또는 `HEARTS_LLM_MODELS` 설정에 따라 선별·답변 요청을 다른 제공자에게도 보낼 수 있으므로 실행 전에 역할별 모델과 비용을 확인하세요. 아래 비교는 모델과 DB를 호출하지 않으며 역할별 모델 설정이 다른 실행은 `fixture_hash`로 구분해 비교에서 제외합니다.
+[가상 장면 10개](../examples/memory_cases.py)를 [실행](../examples/memory_scenes.py)한 변경 전후의 JSONL을 저장소 밖에 한 파일씩 둡니다. 로컬에서 가상 정보만 씁니다. 결과를 새로 만들 때는 유료 모델을 호출하므로 먼저 별도 승인을 받습니다. `model`은 기본으로 전달한 Bedrock 모델 ID이지만 `HEARTS_MAIN_MODEL=auto` 또는 `HEARTS_LLM_MODELS` 설정에 따라 선별·답변 요청을 다른 제공자에게도 보낼 수 있으므로 실행 전에 역할별 모델과 비용을 확인하세요. 아래 비교는 모델과 DB를 호출하지 않으며 역할별 모델 설정이 다른 실행은 `fixture_hash`로 구분해 비교에서 제외합니다.
 
 ```bash
 uv run --locked python -m tools.memory_lab compare-scenes \
@@ -228,6 +228,53 @@ uv run --locked python -m tools.memory_lab compare-scenes \
 - `planned`는 전체 장면 수, `paired`는 같은 조건에서 두 번 다 채점을 마친 장면 수입니다. `regressions`, `improvements`, `unchanged`는 R1~R4와 미리 정한 정답(10번 맞춤법)을 함께 본 결과가 나빠진, 좋아진, 그대로인 장면 번호입니다. 제품의 합격 판정은 아닙니다.
 - `unchanged`라도 위반한 기준이 바뀔 수 있습니다. `failures`에서 장면별로 변경 전후에 확인된 실패 기준(`R1`~`R4`, `task`)을 대조하세요. 비교하지 못한 장면도 확인된 실패는 남기며, 빈 목록은 통과를 뜻하지 않습니다.
 - 모두 비교하면 퇴보가 있어도 종료 코드는 0입니다. 누락, 실행 실패, 승인 대기, 채점 누락, 조건이 없거나 달라진 장면은 `unpaired`에 번호와 이유를 남기고 1로 끝납니다. 파일을 읽을 수 없거나 장면 번호가 중복되는 등 형식 오류가 있으면 2로 끝납니다.
+
+### 제품과 유지보수 효율 비교
+
+[실험 설계](memory-experiments.md#효율-판정)에 따라 실행 전에 계획을 고정하고 기준과 후보를 같은 조건으로 측정합니다. 다음 명령은 저장소 밖의 JSON 세 개를 비교합니다. 모델이나 DB에 접속하지 않습니다.
+
+```bash
+uv run --locked python -S -m tools.memory_lab compare-efficiency \
+  --plan "$HOME/memory-lab/plan.json" --before "$HOME/memory-lab/before.json" \
+  --after "$HOME/memory-lab/after.json"
+```
+
+아래는 형식만 보여 주는 가상 자료입니다. 한 쌍은 표본 부족으로 판정을 보류합니다. 계획의 `conditions_hash`는 입력·순서·시계·설정·판정 조건을 고정한 64자리 소문자 16진수입니다. `product`와 `maintenance`는 사례별로 묶어서 뽑을 단위를 지정합니다. 같은 사람의 반복 또는 같은 담당자·문제의 반복은 같은 단위입니다. 각 집단에 독립 단위가 20개 이상 필요하며, 표본 수와 꼬리 지연 추정이 타당한지 따로 검증한 뒤에만 `sample_validated`를 `true`로 둡니다.
+
+```json
+{
+  "conditions_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "before": "rev1", "after": "rev2", "seed": 42, "sample_validated": false,
+  "product": {"p1": "person1"}, "maintenance": {"m1": "worker_problem1"}
+}
+```
+
+두 결과 파일은 같은 형식입니다. 각 `revision`에는 계획에 정한 해당 버전을 씁니다. 아래 수치는 음수가 아닌 정수입니다.
+
+```json
+{
+  "conditions_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "revision": "rev1",
+  "product": {
+    "p1": {
+      "quality": "pass", "safe": true, "complete": true, "wall_ms": 1000,
+      "bedrock": [{"run_key": "r1", "input_tokens": 800, "output_tokens": 200, "total_requests": 2, "retries": 1}],
+      "billed_nano_usd": {"setup": 0, "migration": 0, "model": 800, "other": 200}
+    }
+  },
+  "maintenance": {
+    "m1": {
+      "quality": "pass", "safe": true, "complete": true,
+      "person_minutes": {"setup": 1, "migration": 1, "implementation": 4, "review": 1,
+                         "rework": 1, "recovery": 1, "operations": 1}
+    }
+  }
+}
+```
+
+- `wall_ms`는 업무 시작부터 끝까지입니다. Run마다 결과 파일 안에서 유일한 가상 `run_key`를 붙입니다. 최종 `summary.bedrock`에서 예시의 수치만 뽑아 한 번씩 넣습니다. 재개 전의 누계·재시도·캐시 토큰을 다시 더하지 않습니다. 전송이 없고 모델 청구액이 0임을 별도로 확인했을 때만 `"bedrock": [], "no_requests": true`를 씁니다. 취소·실패한 요청의 사용량을 모르면 `null`로 남깁니다.
+- 청구 내역에 맞춘 비용은 10억분의 1달러, 공수는 참여자별 시간을 합한 분 단위입니다. 준비와 이전은 한 번만 배분하고, 추정 비용·자동화 실행 시간을 실비·인시 대신 쓰지 않습니다. 도구는 청구 원본이나 검수 서명의 진위를 확인하지 않습니다. 입력에 대화·영수증·계정 정보는 넣지 않습니다.
+- `product.metrics`의 `tokens`, `wall_p95_ms`, `billed_usd`와 `maintenance.metrics.person_minutes`에서 합계 또는 p95의 전후 값, 비율, 95% 구간, 판정과 사유를 확인합니다. 전부 `met`이면 종료 코드 0, 미달·보류·기각은 1, 잘못된 파일은 2입니다. `scope: product_and_person_minutes`는 제품 세 항목과 유지보수 공수만 뜻합니다. 개발 도구의 토큰·시간·비용이나 MC-50의 제품 합격을 판정하지 않습니다.
 
 ## 실제 Gmail 수집 확인 (로컬)
 
@@ -649,7 +696,8 @@ HEARTS_LLM_MODELS='{"memory_select":"luna","memory_extract":"luna"}'
 
 - 상위 판단에서 Terra를 한 번 사용하면 그 실행의 남은 판단과 음성 최종 답변은 Terra가 맡습니다. Luna에서 Terra로의 전환은 최대 한 번입니다. 승인·추가 질문 후 재개할 때도 전환 지점을 유지합니다. 요청 제한이나 오류는 기존 재시도 정책을 따릅니다.
 - `HEARTS_LLM_MODELS`에서 `chat`, `tool_select`, `answer`, `phone_draft`는 `luna` 또는 `openai`로 지정할 수 있습니다. `reason`과 `synthesize`는 `openai`로 고정합니다. 역할 설정이 없으면 기억 선택·추출은 Terra, 브라우저 판단은 Nova 2 Lite, 메일 판단은 기존 Bedrock 모델을 유지합니다.
-- Memory가 꺼진 새 텍스트 실행에서 별도 제약이 없을 때만 두 가지 생략 규칙을 적용합니다. `17 × 0 = ?`처럼 0 이상 12자리 이하 정수 두 개를 더하거나 빼거나 곱하는 식은 모델을 호출하지 않습니다. `화요일 팀 회의는 몇 시야?`처럼 [지원하는 한 요일의 가상 일정](../app/runtime/demo.py)만 묻는 경우 공공데이터 후보 검색을 생략합니다. 첫 판단에서 일정 도구 하나만 실행하고 요청한 요일·인자·확정 결과가 일치하면 최종 문구를 코드로 만듭니다. 여러 요청, 불완전한 결과, 승인이나 추가 질문을 거친 경우에는 모델이 후속 작업을 판단합니다.
+- 별도 제약이 없는 새 텍스트 실행에서 `17 × 0 = ?`처럼 0 이상 12자리 이하 정수 두 개를 더하거나 빼거나 곱하는 식만 있으면 저장·삭제 판단과 공공데이터 후보 검색을 생략합니다. Memory가 꺼져 있거나 같은 Scope에 유효한 기억이 없으면 모델 없이 계산합니다. 유효한 기억이 있으면 한 번 조회한 목록에서 필요한 기억을 골라 표기 선호 등을 답변에 반영합니다. 조회나 선택이 실패하면 답하지 않습니다. 저장이나 삭제 요청을 덧붙인 문장과 중단 후 재개는 이 경로를 쓰지 않습니다.
+- [지원하는 한 요일의 가상 일정](../app/runtime/demo.py)만 묻는 새 텍스트 실행은 Memory가 꺼져 있고 별도 제약이 없을 때만 공공데이터 후보 검색을 생략합니다. 첫 판단에서 일정 도구 하나만 실행하고 요청한 요일·인자·확정 결과가 일치하면 최종 문구를 코드로 만듭니다. 여러 요청, 불완전한 결과, 승인이나 추가 질문을 거친 경우에는 모델이 후속 작업을 판단합니다.
 - `summary.model_calls`는 상위 판단 횟수입니다. 전송이 있으면 `summary.bedrock.roles`와 `summary.bedrock.models`에서 역할과 실제 모델별 집계를 확인하세요. 로컬 검증은 `uv run --locked pytest -q -m "not runtime_db" tests/runtime/test_routing.py`로 실행합니다. 모의 전송으로 호출 횟수와 경로를 확인하며 실제 모델의 품질·지연·요금은 따로 측정해야 합니다.
 
 #### 모듈 연동 예시
@@ -768,7 +816,7 @@ OpenAI와 Bedrock의 [오류 분류](../app/core/llm_recovery.py)를 Runtime, Me
 
 ### 모델 호출 제한
 
-- API 워커 하나에서 OpenAI와 Bedrock 모델이 동시 호출 8자리를 공유합니다. Agent 동시 실행 한도와 별도로 적용합니다. 스트림은 종료까지 한 자리를 사용합니다. 사용자가 취소해도 이미 전송한 SDK 요청이 끝날 때까지 자리를 유지합니다.
+- API 워커 하나에서 OpenAI와 Bedrock 모델이 동시 호출 8자리를 공유합니다. Agent 동시 실행 한도와 별도로 적용합니다. 스트림은 종료까지 한 자리를 사용합니다. 취소하면 진행 중인 OpenAI 비동기 요청과 스트림 읽기도 중단을 요청합니다. 스레드에서 동작하는 Bedrock 호출은 응답을 기다립니다. 두 경우 모두 SDK 작업이 끝나야 자리를 반환합니다. 이미 보낸 요청의 사용량을 모르면 예약액을 유지합니다.
 - `BEDROCK_MIN_INTERVAL`의 기본값은 `0.0`초입니다. 빈자리가 있고 429 대기 중이 아니면 같은 모델의 요청도 고정 간격 없이 시작합니다.
 - 같은 모델에서 전송할 준비가 된 첫 시도와 재시도가 함께 기다리면 첫 시도 최대 4건 뒤에 재시도 1건을 보냅니다. 각 그룹 안에서는 줄을 선 순서를 따릅니다. 대기 중에 취소하면 즉시 줄에서 빠집니다.
 - 일시적인 HTTP 429 또는 `ThrottlingException`을 받으면 해당 모델의 새 전송을 1초간 멈춥니다. 대기 시작 전에 보낸 요청이 5건 모두 거절돼도 한 단계만 올립니다. 대기 종료 후 새로 보낸 요청이 다시 거절될 때마다 2초, 4초, 8초, 최대 16초까지 늘립니다. 늦게 도착한 응답도 더 긴 `Retry-After`를 지정하면 종료 시각을 연장합니다. 대기 후 시작한 호출이 성공하거나 진행 중인 호출 없이 60초가 지나면 다음 제한은 다시 1초부터 시작합니다.

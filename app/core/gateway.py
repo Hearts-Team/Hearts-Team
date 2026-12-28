@@ -51,9 +51,25 @@ async def resolve(role: ModelRole, model=None):
         key = routes.select(role)
         if getattr(model, "model_id", None) == key:
             return model
-    if key not in tracker.clients:
-        tracker.clients[key] = await asyncio.to_thread(build, role, routes)
-    return tracker.clients[key]
+    loop = asyncio.get_running_loop()
+    client_key = (loop, key)
+    if client_key in tracker.clients:
+        return tracker.clients[client_key]
+
+    pending = tracker.client_builds.get(client_key)
+    if pending is None:
+        pending = loop.create_task(asyncio.to_thread(build, role, routes))
+        tracker.client_builds[client_key] = pending
+
+        def finish(task: asyncio.Task) -> None:
+            # 대기자가 모두 취소되어도 예외를 회수하고, 실패한 초기화는 다음에 다시 시도한다.
+            del tracker.client_builds[client_key]
+            if not task.cancelled() and task.exception() is None:
+                tracker.clients[client_key] = task.result()
+
+        pending.add_done_callback(finish)
+    # 한 역할의 취소로 다른 역할이 기다리는 SDK 초기화를 중단하지 않는다.
+    return await asyncio.shield(pending)
 
 
 class ToolBindings:

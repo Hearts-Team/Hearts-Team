@@ -274,6 +274,98 @@ def test_structured_memory_uses_terra(client, api):
     assert sent[0]["max_output_tokens"] == 2048
 
 
+def test_cancelling_run_stops_both_memory_transports_but_keeps_unknown_cost(
+    monkeypatch, budget_path
+):
+    from uuid import uuid4
+
+    from app.contracts import Memory
+    from app.memory.store import MemoryStore
+    from app.runtime import checkpoint, runs
+
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    monkeypatch.setenv("HEARTS_LLM_RUN_USD", "1")
+    started, closed = asyncio.Event(), asyncio.Event()
+    sent, stopped = [], []
+
+    async def send(request):
+        name = json.loads(request.content)["tools"][0]["name"]
+        sent.append(name)
+        if len(sent) == 2:
+            started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.append(name)
+            if len(stopped) == 2:
+                closed.set()
+
+    async def scenario():
+        storage = checkpoint.memory_storage()
+        scope = new_scope()
+        await MemoryStore(storage.store, scope).remember(
+            uuid4(), [Memory(text="친구는 고수를 싫어한다.", source="chat:friend")]
+        )
+        run = runs.Run("저녁 장소를 추천해 줘.", "openai", scope, storage=storage)
+        await asyncio.wait_for(started.wait(), 3)
+        await run.cancel()
+        await asyncio.wait_for(closed.wait(), 1)
+        assert sorted(sent) == sorted(stopped) == ["Extraction", "Selection"]
+        view = run.view()
+        assert view.status == "cancelled"
+        assert view.summary is not None
+        usage = view.summary.bedrock
+        assert usage is not None and usage.total_requests == usage.memory_calls == 2
+        assert usage.retries == 0 and usage.estimated_cost_usd is None
+        with sqlite3.connect(budget_path) as db:
+            assert dict(db.execute("SELECT bucket, amount FROM spend"))[f"run:{run.id}"] > 0
+
+    with mock_openai(monkeypatch, send):
+        asyncio.run(scenario())
+
+
+def test_cancelled_openai_stream_keeps_slot_until_transport_closes(monkeypatch):
+    from app.core.bedrock_limiter import BedrockQueueTimeout, shared_limiter
+
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_CONCURRENCY", 1)
+    started, closing, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def send(request):
+        assert json.loads(request.content)["stream"]
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            closing.set()
+            await finish.wait()
+
+    async def scenario():
+        limiter = shared_limiter()
+        stream = llm.create_openai_model().astream("일정 안내")
+        first = asyncio.ensure_future(anext(stream))
+        await asyncio.wait_for(started.wait(), 3)
+        first.cancel()
+        try:
+            await asyncio.wait({first}, timeout=1)
+            assert first.cancelled()
+            await asyncio.wait_for(closing.wait(), 1)
+            limiter.timeout = 0.05
+            with pytest.raises(BedrockQueueTimeout):
+                async with limiter.request("other"):
+                    pytest.fail("정리 중인 전송의 자리를 사용했습니다.")
+        finally:
+            finish.set()
+        limiter.timeout = 1
+        async with limiter.request("other") as wait:
+            assert await wait(asyncio.sleep(0, result="ok")) == "ok"
+
+    with mock_openai(monkeypatch, send):
+        asyncio.run(scenario())
+
+
 def test_openai_resumes_after_approval_without_repeating_tool(
     client, api, monkeypatch, budget_path
 ):

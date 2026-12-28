@@ -13,7 +13,7 @@ from langchain_core.language_models import BaseChatModel
 from langgraph.store.base import BaseStore
 from pydantic import BaseModel
 
-from app.contracts import Context, Memory, Task, TaskSource
+from app.contracts import Context, Memory, Scope, Task, TaskSource
 from app.core.budget import BudgetExceeded
 from app.core.usage import log_phase
 
@@ -72,6 +72,19 @@ class MemoryPlan(BaseModel):
     asked: bool
 
 
+class ActiveMemories(NamedTuple):
+    scope: Scope
+    at: datetime
+    records: dict[str, Memory]
+
+
+async def load_active(task: Task, store: BaseStore, at: datetime) -> ActiveMemories:
+    """한 번의 조회로 로컬 계산 가능 여부와 답변에 쓸 후보를 함께 정한다."""
+    with log_phase("memory_load"):
+        records = await MemoryStore(store, task.scope).load_active(at=at)
+    return ActiveMemories(task.scope, at, records)
+
+
 class Turn(NamedTuple):
     context: Context
     # 답변 모델에 전달할 기억 처리 결과. 알릴 것이 없으면 빈 문자열이다.
@@ -107,6 +120,7 @@ async def use_memory(
     save: Callable[[MemoryPlan | None, str | None], Awaitable[None]] | None = None,
     throttle_delays: Sequence[float] = (),
     clock: Callable[[], datetime] = lambda: datetime.now(SEOUL),
+    calculation: ActiveMemories | None = None,
 ) -> Turn:
     """기억을 고르지 못하면 예외가 난다. 알레르기 같은 기억을 빠뜨린 채 답하지 않기 위해서다.
     잊어 달라고 한 기억이 지워졌는지 확인하지 못해도 예외가 난다.
@@ -115,17 +129,23 @@ async def use_memory(
     save는 기억을 바꾸기 전에 계획을, 바꾼 뒤에 처리 결과를 저장한다. 그사이 중단됐으면
     저장한 계획을 apply_plan으로 마저 처리하고 그 결과를 note로 넘긴다.
     """
-    memories = MemoryStore(store, task.scope)
-    # 고르기와 저장이 같은 시각, 같은 목록을 쓴다.
-    now = clock()
-    with log_phase("memory_load"):
-        records = await memories.load_active(at=now)
+    active = calculation or await load_active(task, store, clock())
+    if active.scope != task.scope:
+        raise ValueError("기억을 조회한 범위가 다릅니다.")
+    now, records = active.at, active.records
     selecting = build_context(
         task, list(records.values()), model, now=now, throttle_delays=throttle_delays
     )
     if note is not None or task.source != TaskSource.USER:
         return Turn(await selecting, safe_note(note) or "")
+    if calculation is not None:
+        # 식 자체에는 저장·삭제 요청이 없다. 표기 방식 등 답변에 적용할 기억은 고른다.
+        context = await selecting
+        if save:
+            await save(None, "")
+        return Turn(context, "")
 
+    memories = MemoryStore(store, task.scope)
     # 취소되면 둘 다 멈춘 뒤에 돌아간다.
     context, plan = await asyncio.gather(
         selecting,
