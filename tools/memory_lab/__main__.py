@@ -88,7 +88,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.before, args.after, fail_on_regression=args.fail_on_regression
             )
             print(json.dumps(report))
-            return 1 if report["unpaired"] else 0
+            blocking = ("unpaired", "new_failures", "lost_grades")
+            return 1 if any(report.get(name) for name in blocking) else 0
         else:
             return _run_with_db(args)
     except Violation as error:
