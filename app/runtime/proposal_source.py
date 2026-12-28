@@ -9,6 +9,7 @@ from uuid import UUID
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.contracts import Scope
+from app.contracts.booking import TargetQuery
 from app.contracts.interfaces import BookingCalendar, BookingResources, ProposalSupport
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import HoldReason, HoldStatus, ProposalEvidence, StaleProblem
@@ -96,10 +97,10 @@ class StoredProposalSource:
         if not reference and self.now() >= saved.proposal.expires_at:
             raise StaleProblem
         key = saved.conflict.account_id if saved.conflict else scope.account_id
-        accounts = await self.resources.list_accounts(scope)
+        accounts = await self.resources.list_accounts(scope.model_copy(update={"account_id": key}))
         linked = [a.account_id for a in accounts if key is None or a.account_id == key]
         if not linked:
-            raise ResourceReadError("revoked")
+            raise ResourceReadError("not_found")
         if len(linked) != len(set(linked)):
             raise ResourceReadError("incomplete")
 
@@ -110,7 +111,7 @@ class StoredProposalSource:
             raise StaleProblem
         resolved = False
         if saved.deadline is None:
-            resolved = not await self._has_conflict(scope, basis)
+            resolved = not await self._has_conflict(scope, basis, reference=reference)
             if await self._basis(scope, saved) != basis:
                 raise StaleProblem
         if await self._stored(scope, proposal_id) != saved or (
@@ -127,7 +128,9 @@ class StoredProposalSource:
                 raise StaleProblem
         return basis
 
-    async def _has_conflict(self, scope: Scope, basis: ProposalEvidence) -> bool:
+    async def _has_conflict(
+        self, scope: Scope, basis: ProposalEvidence, *, reference: bool
+    ) -> bool:
         if basis.conflict is None or basis.source is None:
             raise ResourceReadError("incomplete")
         conflict = basis.conflict
@@ -171,7 +174,21 @@ class StoredProposalSource:
         if original.revision != conflict.revision:
             raise StaleProblem
         if match.doubts:
-            raise ResourceReadError("incomplete")
+            # 같은 시각의 일정만으로 예약을 식별하지 않는다. 원본 제공자가 동일 계정에서
+            # 기존 예약의 부재를 확인한 경우에만 읽기 전용 확인을 계속할 수 있다.
+            if (
+                reference
+                or match.doubts != (reasoning.Doubt.SAME,)
+                or original.window.start != facts.starts_at
+            ):
+                raise ResourceReadError("incomplete")
+            target = await self.resources.inspect_target(
+                selected, TargetQuery(resource_id=basis.source.resource_id)
+            )
+            if target.status != "missing" or not target.checked_at <= self.now() < min(
+                target.valid_until, facts.starts_at
+            ):
+                raise ResourceReadError("incomplete")
         return True
 
     async def hold(

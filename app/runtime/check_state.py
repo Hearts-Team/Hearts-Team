@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from typing import Literal
+from typing import Literal, get_args
 from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, model_validator
@@ -24,10 +24,19 @@ from app.contracts import (
 )
 from app.contracts.booking import CallEvidence, TargetRefs
 from app.contracts.operations import DispatchState, RecheckPolicy
+from app.contracts.proactivity import StaleProblem
 
 from .check_approval import Digest, SavedCandidate
 from .check_selection import CheckSelection
 from .grants import Grant, select_option
+from .state import CheckIssue, Mode, ReviewState
+
+
+class RevokedProblem(StaleProblem):
+    """기존 승인 후보의 원본을 조회할 권한이 명시적으로 회수됐다."""
+
+
+ACCESS_GUIDANCE = "접근 권한이 해제됐어요. 앱에서 계정 연결과 권한을 다시 확인해 주세요."
 
 
 def check_task(scope: Scope, task_id: UUID) -> Task:
@@ -68,7 +77,7 @@ class DiscardRecord(BaseModel, frozen=True, extra="forbid"):
     candidate_version: Literal[1]
     interrupt_id: str = Field(min_length=1)
     call_id: str = Field(min_length=1)
-    reason: Literal["changed", "resolved", "stale"]
+    reason: Literal["changed", "resolved", "stale", "access_revoked", "followup_revoked"]
     transition_id: UUID
     responded: StrictBool = False
 
@@ -246,6 +255,8 @@ class CheckRef(BaseModel):
     scope: Scope
     request_id: UUID
     proposal_id: UUID
+    # 종료 후에는 결과 화면의 모드만 남긴다. 이전 형식은 모두 모의 실행이다.
+    model_mode: Mode = Field(default="mock", exclude_if=lambda v: v == "mock")
     problem_key: str = Field(pattern="^[0-9a-f]{64}$")
     version: int = Field(default=1, strict=True, gt=0)
     transition_id: UUID = Field(default_factory=uuid4)
@@ -294,6 +305,7 @@ class ApprovalNotice(BaseModel):
 
 class CheckState(CheckRef):
     basis_digest: str = Field(pattern="^[0-9a-f]{64}$")
+    model_digest: Digest | None = Field(default=None, exclude_if=lambda v: v is None)
     selection: CheckSelection = Field(default_factory=CheckSelection)
     supports_v2: StrictBool = False
     interrupt_id: str | None = Field(default=None, min_length=1)
@@ -314,8 +326,29 @@ class CheckState(CheckRef):
 
 
 CheckReason = Literal[
-    "stale", "display", "expired", "unverified", "rejected", "resolved", "unsupported", "error"
+    "stale",
+    "followup_revoked",
+    "display",
+    "expired",
+    "unverified",
+    "rejected",
+    "resolved",
+    "unsupported",
+    "error",
+    CheckIssue,
 ]
+
+
+def check_review_reason(review: ReviewState, *, failed: bool) -> CheckReason:
+    """정상 종료와 종료 직전 복원에서 같은 승인 전 판정을 사용한다."""
+    if "check_issue" not in review:
+        # 기존 그래프는 문의·확정이 모두 미지원으로 확인됐을 때만 unmet이 비어 있다.
+        return "unverified" if review["unmet"] or failed else "unsupported"
+    issue = review["check_issue"]
+    expected = [] if issue == "call_unsupported" else ["check"]
+    if issue not in get_args(CheckIssue) or review["unmet"] != expected:
+        raise ValueError("확인한 사유와 종료 근거가 다릅니다.")
+    return "unverified" if failed and issue == "call_unsupported" else issue
 
 
 class ResultRecheck(BaseModel, frozen=True, extra="forbid"):
@@ -360,6 +393,10 @@ class ClosedCheck(CheckRef):
 
     @model_validator(mode="after")
     def check_closed_decision(self):
+        if self.reason in get_args(CheckIssue) and (self.decision or self.execution):
+            raise ValueError("승인 전 조회 사유로 결정이나 실행 결과를 대체할 수 없습니다.")
+        if self.reason == "followup_revoked" and not self.execution:
+            raise ValueError("재확인이나 대안 승인에는 이전 실행 근거가 필요합니다.")
         if self.format_version == 2:
             from .check_results import project_result
 
@@ -466,6 +503,21 @@ def check_message(
         return "제안의 조건이 달라져 확인을 중단했습니다. 전화하거나 일정을 바꾸지 않았습니다."
     if reason == "expired":
         return "응답 기한이 지나 확인을 중단했습니다. 전화하거나 일정을 바꾸지 않았습니다."
+    if reason == "followup_revoked":
+        return ACCESS_GUIDANCE + " 전화하거나 일정을 바꾸지 않았어요."
+    if reason in get_args(CheckIssue):
+        # 기존 종료 기록은 안내 문구까지 다시 대조하므로 새 사유에만 적용한다.
+        guidance = {
+            "target_missing": "캘린더에서 옮길 예약 일정을 찾지 못했어요. 기존 예약이 캘린더에 등록돼 있는지 확인해 주세요.",
+            "access_revoked": ACCESS_GUIDANCE,
+            "source_unavailable": (
+                "필요한 정보를 불러오지 못해 확인을 종료했어요. "
+                "급한 예약은 예약처에 직접 문의해 주세요."
+            ),
+            "confirmation_unsupported": "지금 조건에서는 예약을 바로 확정할 수 없어요. 확정하려면 예약처에 직접 연락해 주세요.",
+            "call_unsupported": "지금 조건에서는 전화로 문의하거나 예약을 확정할 수 없어요. 예약처에 직접 연락해 주세요.",
+        }
+        return guidance[reason] + " 전화하거나 일정을 바꾸지 않았어요."
     if reason == "unverified":
         return "처리 조건을 확인하지 못했습니다. 전화하거나 일정을 바꾸지 않았습니다."
     if status == TaskStatus.CANCELLED:

@@ -1,55 +1,35 @@
 """실제 제안 저장소와 충돌 판정을 거쳐 전화·일정·알림 대역까지 한 실행으로 연결한다."""
 
 import asyncio
+from dataclasses import replace
 from datetime import timedelta
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
+import pytest
 
 from app.contracts.booking import CallEvidence
+from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import HandoffKey
 from app.proactivity import reasoning
 from app.runtime import checkpoint
-from app.runtime.check_delivery import CheckDelivery, DeliveryProviders
+from app.runtime.check_delivery import CheckDelivery
+from app.runtime.runs import Run
 
 from .check_fakes import CheckExample, Pause
-from .run_helpers import call, until
-from .test_check_acceptance import body, path, serve
-from .test_check_delivery import _handoff
+from .check_helpers import assert_handoffs, scenario_options
+from .run_helpers import call, script, until
+from .test_check_acceptance import body, inputs_for, path, serve
 from .test_check_end_recovery import closed_result
-from .test_check_execution import SLOT, approve, enable_execution, prepare, start
-from .test_proposal_checks import limits_for
+from .test_check_execution import SLOT, approve, prepare, start
+from .test_proposal_checks import limits_for, proposal
 from .test_proposal_source import engine as engine
-from .test_proposal_source import stored
-
-
-def _providers(engine, scene, *, report=None):
-    source = stored(engine, scene)
-    return dict(
-        source=source,
-        execution=enable_execution(scene, report=report),
-        limits=limits_for(scene),
-        delivery=DeliveryProviders.with_store(handoff=_handoff(scene), store=source.store),
-    )
-
-
-async def _received(options, scene, run, approval_id, version):
-    store = options["source"].store
-    service = options["delivery"].handoff
-    pid = scene.basis.proposal.proposal_id
-    await until(lambda: store.get_proposal(scene.scope, pid).resolved_at is not None)
-    await until(lambda: len(service.accepted) >= 2)
-    assert service.accepted == [
-        (scene.scope, HandoffKey(kind="approval", reference_id=approval_id)),
-        (scene.scope, HandoffKey(kind="result", reference_id=run.id, result_version=version)),
-    ]
-    assert service.submit.await_count == 2
 
 
 def test_two_devices_share_one_approval_and_one_confirmed_calendar_change(monkeypatch, engine):
     scene, storage = CheckExample(), checkpoint.memory_storage()
     booking = CallEvidence.model_validate(scene.raw["report"])
-    options = _providers(
+    options = scenario_options(
         engine,
         scene,
         report=lambda action: booking.model_copy(update={"operation_id": action.operation_id}),
@@ -116,7 +96,7 @@ def test_two_devices_share_one_approval_and_one_confirmed_calendar_change(monkey
                 committed = (await phone.get(address)).json()
                 assert committed["status"] == "completed"
             await decision
-            await _received(options, scene, run, approval_id, 1)
+            await assert_handoffs(options, scene, run.id, approval_id, 1)
             assert committed == (await tablet.get(address)).json()
             result = committed["booking_result"]
             assert result["outcome"] == "CONFIRMED" and result["calendar"] == "updated"
@@ -132,9 +112,72 @@ def test_two_devices_share_one_approval_and_one_confirmed_calendar_change(monkey
     asyncio.run(asyncio.wait_for(scenario(), 12))
 
 
+def test_meeting_alone_cannot_be_used_as_the_booking_even_after_restart(monkeypatch, engine):
+    scene, storage = CheckExample(), checkpoint.memory_storage()
+    resources = scene.resources
+    resources.targets[scene.basis.source.resource_id] = ()
+    del resources.events[scene.account.account_id, scene.target.refs.event_id]
+    conflict = scene.basis.conflict
+    key = conflict.account_id, conflict.event_id
+    meeting = resources.events[key].model_copy(deep=True)
+    options = scenario_options(engine, scene)
+    service = options["delivery"].handoff
+    model = script(
+        [call("inspect_booking", "target"), call("check_availability", "free")],
+        [proposal()],
+        "예약을 옮기고 캘린더도 바꿨어요.",
+    )
+
+    async def scenario():
+        # 기존 30분 한도에서 조회 범위를 임의로 늘리거나 누락으로 단정하지 않는다.
+        short = limits_for(scene)
+        with pytest.raises(ValueError, match="조회 한도"):
+            inputs_for(scene, source=options["source"], limits=short)
+        limited = options | {"source": replace(options["source"], limits=short), "limits": short}
+        async with serve(monkeypatch, scene, model, storage, **limited) as (client, checks):
+            assert (await client.post(path(scene), json=body())).status_code == 503
+            assert not checks.runs and not service.accepted
+            model.ainvoke.assert_not_awaited()
+        async with serve(monkeypatch, scene, model, storage, **options) as (client, checks):
+            resources.targets[scene.basis.source.resource_id] = None
+            assert (await client.post(path(scene), json=body())).status_code == 503
+            assert not checks.runs and not service.accepted
+            resources.targets[scene.basis.source.resource_id] = ()
+            # 접수 뒤 누락을 안내할 수 있어도 승인된 일정 쓰기의 원본으로는 쓸 수 없다.
+            with pytest.raises(ResourceReadError, match="incomplete"):
+                await options["source"].inspect_reference(
+                    scene.scope, scene.basis.proposal.proposal_id
+                )
+            with monkeypatch.context() as patch:
+                # 그래프 판정 직후 중단한다. 복원은 새 조회나 모델 응답에 의존하지 않는다.
+                patch.setattr(Run, "_finish", AsyncMock())
+                assert (await client.post(path(scene), json=body())).status_code == 202
+                (run,) = checks.runs.values()
+                await run.worker
+                assert run.check_reason == "target_missing" and not run.result
+                assert not run.approval and not service.accepted
+                scene.assert_read_only()
+        async with serve(monkeypatch, scene, model, storage, **options) as (client, checks):
+            view = (await client.get(f"/api/runs/{run.id}")).json()
+            closed = await closed_result(checks, run)
+            assert closed.reason == "target_missing" and not closed.resolve
+            assert closed.missing == ("check",) and view["status"] == "failed"
+            assert view["result_preview"]["notice"] == view["message"]
+            assert "옮길 예약 일정" in view["message"] and "기존 예약" in view["message"]
+            assert "바꿨어요" not in view["message"] and "booking_result" not in view
+            assert (await client.get("/api/pending")).json() == []
+            await until(lambda: bool(service.accepted))
+            result = HandoffKey(kind="result", reference_id=run.id, result_version=1)
+            assert service.accepted == [(scene.scope, result)]
+            assert resources.events == {key: meeting} and model.ainvoke.await_count == 3
+            scene.assert_read_only()
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
 def test_calendar_response_lost_then_restart_before_first_result_handoff(monkeypatch, engine):
     scene, storage = CheckExample(), checkpoint.memory_storage()
-    options = _providers(engine, scene)
+    options = scenario_options(engine, scene)
     service = options["delivery"].handoff
     model = prepare([call("update_booking_calendar", "write", **SLOT)], "완료")
     scene.resources.lose_response = True
@@ -198,7 +241,7 @@ def test_calendar_response_lost_then_restart_before_first_result_handoff(monkeyp
                 final = await closed_result(checks, run)
                 assert final.execution.phone.action.operation_id == phone_id
                 assert final.execution.calendar.action.operation_id == calendar_id
-            await _received(options, scene, run, approval_id, 2)
+            await assert_handoffs(options, scene, run.id, approval_id, 2)
             assert model.ainvoke.await_count == calls
             assert scene.phone.dial_count == scene.resources.update_calls == 1
             assert scene.resources.verify_calls == 2

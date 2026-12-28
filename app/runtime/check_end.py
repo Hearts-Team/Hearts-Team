@@ -113,6 +113,7 @@ def confirmed_close(expected: ClosedCheck, body: dict | None) -> ClosedCheck | N
         and expected.closure_id == saved.closure_id
         and expected.first_result_digest == saved.first_result_digest
         and expected.run_id == saved.run_id
+        and expected.model_mode == saved.model_mode
         and expected.scope == saved.scope
         and expected.request_id == saved.request_id
         and expected.problem_key == saved.problem_key

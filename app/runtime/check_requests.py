@@ -2,7 +2,7 @@
 
 import asyncio
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
@@ -35,13 +35,14 @@ from .check_rechecks import CheckRechecks
 from .check_selection import basis_digest
 from .check_state import CheckState, ClosedCheck, requires_v2
 from .check_store import CheckConflict, CheckCorrupt, CheckStore
-from .check_tools import build_check_tools, refresh_candidate
+from .check_tools import CheckFindings, build_check_tools, refresh_candidate
 from .checkpoint import Storage
 from .checks import ApprovalCandidate, CheckLimits
 from .demo import DemoModel
 from .graph import AgentRuntime
-from .proposal_source import ResolvedProblem
+from .proposal_source import StoredProposalSource
 from .runs import Run, RunRecord, RunView, run_capacity
+from .state import Mode
 
 if TYPE_CHECKING:
     from .check_delivery import DeliveryProviders
@@ -60,14 +61,66 @@ class CheckInputs:
     permissions: Callable[[], tuple[DisclosurePermission, ...]]
     limits: CheckLimits
 
+    def __post_init__(self):
+        # 원인 대조는 실행의 한도 비교보다 먼저 이뤄질 수 있다.
+        if (
+            isinstance(self.proposals, StoredProposalSource)
+            and self.proposals.limits != self.limits
+        ):
+            raise ValueError("저장된 제안과 실행의 조회 한도가 다릅니다.")
+
 
 @dataclass(frozen=True, kw_only=True)
 class CheckProviders:
     inputs: Callable[[Scope, UUID], CheckInputs]
     now: Callable[[], datetime]
     mock_model: Callable[[], BaseChatModel]
+    model_mode: Mode = "mock"
     execution: ExecutionProviders | None = None
     delivery: "DeliveryProviders | None" = None
+
+    @classmethod
+    def for_proposals(
+        cls,
+        proposals: Mapping[tuple[Scope, UUID], CheckInputs],
+        *,
+        now: Callable[[], datetime],
+        mock_model: Callable[[], BaseChatModel],
+        model_mode: Mode = "mock",
+        execution: ExecutionProviders | None = None,
+        delivery: "DeliveryProviders | None" = None,
+    ) -> "CheckProviders":
+        """서버가 지정한 제안별 한도를 고정하고 권한과 원본은 매번 다시 읽는다."""
+        registered = dict(proposals)
+
+        def inputs(owner: Scope, proposal_id: UUID) -> CheckInputs:
+            try:
+                return registered[owner, proposal_id]
+            except KeyError:
+                raise ResourceReadError("not_found") from None
+
+        return cls(
+            inputs=inputs,
+            now=now,
+            mock_model=mock_model,
+            model_mode=model_mode,
+            execution=execution,
+            delivery=delivery,
+        )
+
+    def can_approve(self, owner: Scope, proposal_id: UUID) -> bool:
+        """저장 잠금 안에서도 확인할 수 있는 로컬 상태만 읽는다."""
+        if self.execution is None:
+            return False
+        ready = self.execution.ready
+        try:
+            return ready is None or ready(owner, proposal_id) is True
+        except Exception:
+            return False
+
+    def require_ready(self, owner: Scope, proposal_id: UUID) -> None:
+        if not self.can_approve(owner, proposal_id):
+            raise ResourceReadError("unavailable")
 
 
 class CheckRequests:
@@ -80,7 +133,7 @@ class CheckRequests:
         self.storage = storage
         self.providers = providers
         self.ledger = CheckStore(storage, providers.now)
-        self.rechecks = CheckRechecks(self) if providers.execution else None
+        self.rechecks = CheckRechecks(self)
         self.delivery = None
         if providers.delivery:
             from .check_delivery import CheckDelivery
@@ -129,8 +182,7 @@ class CheckRequests:
         return worker
 
     def on_result(self, closed: ClosedCheck) -> None:
-        if self.rechecks:
-            self.rechecks.watch(closed)
+        self.rechecks.watch(closed)
         if self.delivery:
             self.delivery.wake()
 
@@ -145,8 +197,7 @@ class CheckRequests:
     async def close(self):
         self._closing = True
         self._shutdown.set()
-        if self.rechecks:
-            await self.rechecks.close()
+        await self.rechecks.close()
         if self.delivery:
             await self.delivery.close()
         for run in tuple(self.runs.values()):
@@ -184,6 +235,7 @@ class CheckRequests:
         # 제공자를 기다리는 사이 다른 기기가 이 제안을 접수하거나 보류할 수 있다.
         try:
             inputs = self.providers.inputs(scope, proposal_id)
+            self.providers.require_ready(scope, proposal_id)
             basis = await inputs.proposals.inspect(scope, proposal_id)
         except Exception:
             async with lock:
@@ -212,6 +264,7 @@ class CheckRequests:
                     scope=scope,
                     proposal_id=proposal_id,
                     request_id=check.request_id,
+                    model_mode=self.providers.model_mode,
                     supports_v2=supports_v2,
                     problem_key=hashlib.sha256(basis.problem_ref.encode()).hexdigest(),
                     basis_digest=basis_digest(basis, inputs.limits),
@@ -236,6 +289,7 @@ class CheckRequests:
         record = run._recovery_record().model_dump(mode="json")
         until = max(basis.reference_until, basis.proposal.expires_at, basis.reoffer_until)
         await self.expire_decisions()
+        self.providers.require_ready(state.scope, state.proposal_id)
         self.room(self.runs, self.pending_count)
         slot = run_capacity().reserve()
         self._pending[run.id] = state
@@ -413,10 +467,11 @@ class CheckRequests:
         ):
             raise CheckCorrupt("공개할 대기의 저장 결과가 다릅니다.")
         try:
+            self.providers.require_ready(state.scope, state.proposal_id)
             await self.verify_candidate(run, state)
         except StaleProblem as exc:
             if run.waiting and run.check is state and not run._submission:
-                await run.close_wait("resolved" if isinstance(exc, ResolvedProblem) else "stale")
+                await run.close_wait(run.invalid_wait_reason(exc))
             return None
         except (ResourceReadError, TimeoutError, ConnectionError):
             if run.waiting and run.check is state and not run._submission:
@@ -434,7 +489,12 @@ class CheckRequests:
         if not run.waiting or run.check is not state:
             return None
         run._checking_wait = False
-        return run.booking_view
+        view = run.booking_view
+        if view is None:
+            if not run._submission:
+                run._checking_wait = True
+            raise ResourceReadError("unavailable")
+        return view
 
     async def pending_views(self, scope: Scope) -> list[BookingApprovalView]:
         # 목록은 단일 서버에서 저장 확인을 마친 실행으로 한정한다. 복구 중인 행은 공개하지 않는다.
@@ -465,7 +525,7 @@ class CheckRequests:
     async def pending(self, scope: Scope) -> list[BookingApproval]:
         return [v.approval for v in await self.pending_views(scope) if not requires_v2(v)]
 
-    async def tools_for(self, run: Run):
+    async def tools_for(self, run: Run, findings: CheckFindings):
         state = run.check
         inputs = self.providers.inputs(state.scope, state.proposal_id)
         proposals = inputs.proposals
@@ -483,11 +543,6 @@ class CheckRequests:
             if held not in ("held", "already_held"):
                 raise StaleProblem
 
-        def unsupported(until: datetime | None):
-            run.unsupported_until = until
-
-        run.unsupported_until = None
-
         def remember(operation_id: UUID, candidate: ApprovalCandidate):
             if candidate.context.run_id != run.id or candidate.operation_id != operation_id:
                 raise ValueError("같은 실행의 제안이 필요합니다.")
@@ -504,7 +559,7 @@ class CheckRequests:
             permissions=inputs.permissions,
             now=self.providers.now,
             record_candidate=remember,
-            record_unsupported=unsupported,
+            findings=findings,
             selection=state.selection,
             accepted_basis=basis.model_copy(update={"hold_state": "clear"}),
         )

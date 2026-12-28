@@ -19,6 +19,7 @@ from app.core.config import RUNTIME_RETENTION_MINUTES
 
 from .check_state import ApprovedStep, ClosedCheck, ExecutionState, identify_target
 from .checkpoint import RUNS, RuntimeStore, Storage
+from .state import Mode
 
 _PROPOSALS = ("check_proposals",)
 _PROBLEMS = ("check_problems",)
@@ -99,6 +100,8 @@ class _Receipt(_Identity, extra="forbid"):
 
 class _Revision(_Identity):
     task_id: UUID | None = None
+    model_mode: Mode = "mock"
+    model_digest: str | None = None
     version: int = Field(strict=True, gt=0)
     transition_id: UUID
 
@@ -639,6 +642,8 @@ class CheckStore:
             new.version != old.version + 1
             or old.transition_id == new.transition_id
             or old.task_id != new.task_id
+            or old.model_mode != new.model_mode
+            or ("closed_check" not in record and old.model_digest != new.model_digest)
             or not old.matches(new)
         ):
             raise CheckConflict
@@ -683,6 +688,7 @@ class CheckStore:
             changed = update(old, rows.now)
             if (
                 changed.closure_id != old.closure_id
+                or changed.model_mode != old.model_mode
                 or changed.first_result_digest != old.first_result_digest
                 or changed.expires_at != old.expires_at
                 or changed.reason != old.reason

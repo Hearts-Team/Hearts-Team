@@ -27,11 +27,11 @@ def limits_for(scene):
     return CheckLimits(
         purpose="reschedule" if scene.basis.conflict else "book",
         windows=scene.windows,
-        disclosures=tuple(p.disclosure for p in scene.permissions),
+        disclosures=scene.disclosures,
         dial_before=scene.dial_before,
         confirm_before=scene.dial_before,
         calendar_before=scene.calendar_before,
-        synced_since=scene.clock,
+        synced_since=scene.basis.source.occurred_at,
         original_period=scene.target.event.window if scene.target.event else None,
     )
 

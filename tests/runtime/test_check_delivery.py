@@ -1,6 +1,7 @@
 """승인·결과 알림과 원래 제안 해결의 인계는 실행과 독립적으로 복구한다."""
 
 import asyncio
+from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import AsyncMock
 
@@ -15,7 +16,7 @@ from app.runtime.check_execution import resolve_action_ref
 from app.runtime.check_state import ClosedCheck
 from mocks.proactivity import FakeNotificationHandoff
 
-from .check_fakes import CheckExample
+from .check_fakes import CheckExample, Pause
 from .run_helpers import call, until
 from .test_check_acceptance import serve
 from .test_check_execution import SLOT, approve, enable_execution, prepare, start
@@ -69,7 +70,11 @@ def test_claimed_approval_can_only_retry_proven_nonacceptance(monkeypatch):
             scene.clock += timedelta(seconds=10)
 
         async with serve(monkeypatch, scene, prepare(), storage, limits=limits) as (_, checks):
+            # 응답이 유실된 접수는 재제출용 권한 조회 없이 같은 키만 대조한다.
+            read = AsyncMock(side_effect=TimeoutError)
+            monkeypatch.setattr(scene.resources, "list_accounts", read)
             await CheckDelivery(checks, provider).drain_once()
+            read.assert_not_awaited()
             service.lookup.assert_awaited_with(scene.scope, key)
             assert service.submit.await_count == 2
             assert checks.runs[run.id].waiting
@@ -79,7 +84,46 @@ def test_claimed_approval_can_only_retry_proven_nonacceptance(monkeypatch):
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
-def test_approval_retry_revalidates_permission_before_resubmitting(monkeypatch):
+def test_one_unready_read_does_not_lose_the_approval_wakeup(monkeypatch):
+    scene, storage = CheckExample(), checkpoint.memory_storage()
+    service = _handoff(scene)
+    provider = DeliveryProviders(handoff=service, resolve=AsyncMock())
+    monkeypatch.setattr(check_delivery, "_RETRY", timedelta(seconds=0.1))
+    unavailable = False
+
+    def ready(owner, proposal_id):
+        nonlocal unavailable
+        if unavailable:
+            unavailable = False
+            return False
+        return True
+
+    async def scenario():
+        nonlocal unavailable
+        execution = replace(enable_execution(scene), ready=ready)
+        async with serve(monkeypatch, scene, prepare(), storage, execution=execution) as (
+            client,
+            checks,
+        ):
+            run = await start(client, checks, scene)
+            key = HandoffKey(kind="approval", reference_id=run.approval.approval_id)
+            delivery = CheckDelivery(checks, provider)
+            unavailable = True
+            delivery.start()
+            try:
+                # 다른 요청이나 앱 조회 없이도 같은 승인 인계가 다시 예약돼야 한다.
+                await until(lambda: bool(service.accepted))
+                assert not unavailable and service.accepted == [(scene.scope, key)]
+                service.submit.assert_awaited_once()
+                scene.assert_read_only()
+            finally:
+                await delivery.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+@pytest.mark.parametrize("cause", ["revoked", "permission", "retry"])
+def test_approval_revalidates_permission_before_each_submission(monkeypatch, cause):
     scene, storage = CheckExample(), checkpoint.memory_storage()
     service = _handoff(scene)
     provider = DeliveryProviders(handoff=service, resolve=AsyncMock())
@@ -88,17 +132,64 @@ def test_approval_retry_revalidates_permission_before_resubmitting(monkeypatch):
         async with serve(monkeypatch, scene, prepare(), storage) as (client, checks):
             run = await start(client, checks, scene)
             delivery = CheckDelivery(checks, provider)
-            service.next_status = "not_accepted"
-            await delivery.drain_once()
-            scene.clock += timedelta(seconds=10)
-            with monkeypatch.context() as patch:
-                patch.setattr(scene.resources, "list_accounts", AsyncMock(side_effect=TimeoutError))
+            (job,) = delivery._requests(run.id, await checks.ledger.body(run.id))
+
+            async def delayed_read():
+                before = await storage.store.aget(check_delivery._ATTEMPTS, job.key)
+                with monkeypatch.context() as patch:
+                    slow = AsyncMock(side_effect=TimeoutError)
+                    patch.setattr(scene.resources, "list_accounts", slow)
+                    await delivery.drain_once()
+                    assert run.waiting and run._checking_wait
+                    assert await storage.store.aget(check_delivery._ATTEMPTS, job.key) == before
+
+            if cause == "retry":
+                await delayed_read()
+                service.next_status = "not_accepted"
                 await delivery.drain_once()
-                assert run.waiting and run._checking_wait
-            scene.permissions = ()
+                scene.clock += timedelta(seconds=10)
+                await delayed_read()
+            else:
+                # 최초 제출은 이전 조회 장애나 대기 목록 재검사가 없어도 원본을 확인한다.
+                assert not run._checking_wait
+            if cause == "revoked":
+                scene.resources.revoked.add(scene.account.account_id)
+            else:
+                scene.permissions = ()
             await delivery.drain_once()
-            assert run.closed_check.reason == "stale" and not run.closed_check.resolve
-            assert not service.accepted and service.submit.await_count == 1
+            assert run.closed_check and not run.closed_check.resolve
+            assert run.closed_check.reason == ("access_revoked" if cause == "revoked" else "stale")
+            assert not service.accepted and service.submit.await_count == int(cause == "retry")
+            scene.assert_read_only()
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_rejection_while_verifying_first_handoff_discards_the_approval(monkeypatch):
+    scene, storage = CheckExample(), checkpoint.memory_storage()
+    service = _handoff(scene)
+    provider = DeliveryProviders(handoff=service, resolve=AsyncMock())
+
+    async def scenario():
+        async with serve(monkeypatch, scene, prepare(), storage) as (client, checks):
+            run = await start(client, checks, scene)
+            delivery = CheckDelivery(checks, provider)
+            pause, verify = Pause(), checks.verify_candidate
+
+            async def delayed(*args, **kwargs):
+                result = await verify(*args, **kwargs)
+                await pause()
+                return result
+
+            monkeypatch.setattr(checks, "verify_candidate", delayed)
+            delivering = asyncio.create_task(delivery.drain_once())
+            async with pause:
+                reject = {"approval_id": str(run.approval.approval_id), "approve": False}
+                response = await client.post(f"/api/runs/{run.id}/decision", json=reject)
+                assert response.status_code == 200
+            await delivering
+            assert run.closed_check.reason == "rejected"
+            service.submit.assert_not_awaited()
             scene.assert_read_only()
 
     asyncio.run(asyncio.wait_for(scenario(), 10))

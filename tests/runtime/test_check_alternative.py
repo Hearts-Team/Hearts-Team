@@ -17,7 +17,7 @@ from .test_check_execution import approve, enable_execution, prepare, start
 from .test_proposal_checks import limits_for
 
 
-@pytest.mark.parametrize("case", ["direct", "reconfirm", "rejected", "expired"])
+@pytest.mark.parametrize("case", ["direct", "reconfirm", "rejected", "expired", "followup_revoked"])
 def test_outside_slot_needs_fresh_decision_before_redial_and_calendar(monkeypatch, case):
     restart = case == "reconfirm"
     scene = CheckExample()
@@ -64,6 +64,11 @@ def test_outside_slot_needs_fresh_decision_before_redial_and_calendar(monkeypatc
             first = run.approval
             await approve(client, run)
             assert run.waiting and run.approval
+            assert {tool.name for tool in model.bind_tools.call_args.args[0]} == {
+                "inspect_booking",
+                "ask_user",
+                "propose_alternative",
+            }
             path = f"/api/runs/{run.id}"
             detail = await client.get(path)
             view = BookingViewState.model_validate(detail.json()["booking_state"])
@@ -78,7 +83,7 @@ def test_outside_slot_needs_fresh_decision_before_redial_and_calendar(monkeypatc
             assert (await client.post(path + "/decision", json=stale)).status_code == 409
             assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
 
-            if case in ("rejected", "expired"):
+            if case in ("rejected", "expired", "followup_revoked"):
                 reject = {"approval_id": str(run.approval.approval_id), "approve": False}
                 if case == "rejected":
                     commit = checks.ledger.commit_check_transition
@@ -90,6 +95,12 @@ def test_outside_slot_needs_fresh_decision_before_redial_and_calendar(monkeypatc
                     monkeypatch.setattr(checks.ledger, "commit_check_transition", lost_reply)
                     response = await client.post(path + "/decision", json=reject)
                     assert response.status_code == 200
+                elif case == "followup_revoked":
+                    scene.resources.revoked.add(scene.account.account_id)
+                    assert (await client.get("/api/pending")).json() == []
+                    result = (await client.get(path)).json()
+                    assert "계정 연결과 권한" in result["message"]
+                    assert result["booking_result"]["summary"] == result["message"]
                 else:
                     scene.clock = run.approval.expires_at
                     await run.close_wait("expired")

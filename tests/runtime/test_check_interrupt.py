@@ -9,9 +9,10 @@ from uuid import uuid4
 import pytest
 from langchain_core.messages import ToolMessage
 
-from app.contracts import ApprovalStatus, ClarificationAnswer, TaskStatus
-from app.contracts.interfaces import ActionConflict
+from app.contracts import ApprovalStatus, ClarificationAnswer, Context, Memory, TaskStatus
+from app.contracts.interfaces import ActionConflict, ToolSpec
 from app.runtime import AgentRuntime, checkpoint
+from app.runtime.check_execution import update_booking_calendar
 from app.runtime.check_interrupt import (
     CheckDiscard,
     CheckReply,
@@ -22,7 +23,7 @@ from app.runtime.check_interrupt import (
 from app.runtime.check_selection import CheckSelection
 
 from .check_fakes import CheckExample
-from .run_helpers import call, script
+from .run_helpers import Bank, call, look, script
 from .test_proposal_checks import proposal, tools_for
 
 
@@ -102,6 +103,16 @@ def test_approved_interrupt_rejects_mixed_authority_and_does_not_redial_after_qu
             scene.scope, basis.proposal.proposal_id, basis.problem_ref, "accepted"
         )
         tools = await tools_for(scene, {}, selection=selection, accepted_basis=basis)
+        # 일반 조회·변경, 단계가 다른 도구, 승인 표시를 뺀 제안은 모델 연결 전 거절한다.
+        for bad in (
+            ToolSpec(tool=look, needs_approval=False),
+            Bank().spec(),
+            ToolSpec(tool=update_booking_calendar, needs_approval=True),
+            ToolSpec(tool=next(s.tool for s in tools if s.needs_approval), needs_approval=False),
+        ):
+            with pytest.raises(ValueError, match="현재 단계"):
+                agent(selection, tools=[bad])
+        model.bind_tools.assert_not_called()
         initial = agent(selection, tools=tools)
         await initial.run(scene.task, run_id=scene.run_id)
         stop = await initial.pending_check(scene.run_id)
@@ -119,6 +130,8 @@ def test_approved_interrupt_rejects_mixed_authority_and_does_not_redial_after_qu
                 )
             ),
         )
+        with pytest.raises(ValueError, match="현재 단계"):
+            agent(stop.selection, execution, tools=tools)
         approved = agent(stop.selection, execution)
         with pytest.raises(ActionConflict):
             await approved.run(scene.task, run_id=scene.run_id, decision=decision)
@@ -137,7 +150,7 @@ def test_approved_interrupt_rejects_mixed_authority_and_does_not_redial_after_qu
             with pytest.raises(ActionConflict):
                 await approved._execute_check({**ready.values, **mixed}, None)
         answer = ClarificationAnswer(
-            question_id=question.clarification.question_id, text="추가 답변"
+            question_id=question.clarification.question_id, text="개인 답변 원문"
         )
         reply = CheckReply(
             question.interrupt_id,
@@ -149,6 +162,7 @@ def test_approved_interrupt_rejects_mixed_authority_and_does_not_redial_after_qu
             scene.task, run_id=scene.run_id, clarification_answer=answer, check_reply=reply
         )
         assert result.status == TaskStatus.COMPLETED
+        assert answer.text not in str(model.ainvoke.await_args.args[0])
         execution.execute_one.assert_awaited_once()
         assert execution.execute_one.await_args.args[1:] == (decision, None)
         scene.assert_read_only()
@@ -175,12 +189,14 @@ def test_answer_only_resumes_its_interrupt_and_survives_graph_progress():
         agent = AgentRuntime(
             model,
             tools=await tools_for(scene, {}, selection=selection, accepted_basis=scene.basis),
+            answer_rules=lambda: "일반 대화 지침",
             checkpointer=storage.saver,
             check_selection=selection,
             check_now=scene.now,
             allow_clarification=True,
         )
-        result = await agent.run(scene.task, run_id=scene.run_id, **kwargs)
+        context = Context(scope=scene.scope, memories=[Memory(text="개인 기억", source="대화")])
+        result = await agent.run(scene.task, run_id=scene.run_id, context=context, **kwargs)
         assert result.status == TaskStatus.WAITING_CLARIFICATION
         return agent
 
@@ -203,6 +219,9 @@ def test_answer_only_resumes_its_interrupt_and_survives_graph_progress():
 
         # 실행 행에는 첫 답변이 남고 그래프만 다음 판단 또는 두 번째 중단까지 저장된 경우.
         agent = await ask(selection.model_copy(), clarification_answer=answer, check_reply=reply)
+        messages = str(model.ainvoke.await_args_list)
+        for hidden in (answer.text, "개인 기억", "일반 대화 지침"):
+            assert hidden not in messages
         second = await agent.graph.aget_state(thread)
         progress = [
             s

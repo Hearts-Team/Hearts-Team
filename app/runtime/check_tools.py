@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated
 from uuid import UUID
@@ -18,7 +19,7 @@ from app.contracts import (
     ToolOutcome,
     ToolResult,
 )
-from app.contracts.booking import DisclosurePermission, TargetQuery, TargetRefs
+from app.contracts.booking import DisclosurePermission, TargetInspection, TargetQuery, TargetRefs
 from app.contracts.interfaces import (
     ActionConflict,
     Arguments,
@@ -33,7 +34,7 @@ from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import ProposalEvidence, StaleProblem
 
 from .check_selection import EventChoice, basis_digest
-from .check_state import identify_target
+from .check_state import RevokedProblem, identify_target
 from .checks import (
     ApprovalCandidate,
     CheckContext,
@@ -44,7 +45,58 @@ from .checks import (
     valid_basis,
     validate_candidate,
 )
+from .completion import review_completion
+from .state import CheckFailure, CheckIssue, ReviewState
 from .trace import RunTrace
+
+
+def read_issue(exc: Exception) -> CheckFailure | None:
+    """권한 회수나 일시 장애가 명시된 경우에만 사유를 구분한다."""
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return "source_unavailable"
+    if isinstance(exc, ResourceReadError):
+        if exc.code == "revoked":
+            return "access_revoked"
+        if exc.code == "unavailable":
+            return "source_unavailable"
+    return None
+
+
+@dataclass
+class CheckFindings:
+    """두 조회는 병렬 실행할 수 있다. 재시도한 쪽의 이전 근거만 비운다."""
+
+    target: CheckIssue | None = None
+    target_until: datetime | None = None
+    support: CheckFailure | None = None
+    candidate_until: datetime | None = None
+    availability: CheckFailure | None = None
+    permission: CheckFailure | None = None
+    reviewed: ReviewState | None = None
+
+    def current(self, now: datetime) -> CheckIssue | None:
+        target = self.target if self.target_until is None or now < self.target_until else None
+        # 다른 방식이 실제로 유효한 동안만 일부 지원 조회 실패를 안내에서 제외한다.
+        support = (
+            self.support if self.candidate_until is None or now >= self.candidate_until else None
+        )
+        if "access_revoked" in (target, support, self.availability, self.permission):
+            return "access_revoked"
+        return support or target or self.availability or self.permission
+
+    def review(self, version: int, now: datetime) -> ReviewState:
+        # 그래프 저장과 종료 행 작성 사이에 근거가 만료돼도 판정을 다시 내리지 않는다.
+        issue = self.current(now)
+        review = review_completion(
+            version=version, facts={"check": "met" if issue == "call_unsupported" else "unknown"}
+        )
+        saved = ReviewState(
+            version=review.version, unmet=list(review.unmet), used=False, repair=False
+        )
+        if issue:
+            saved["check_issue"] = issue
+        self.reviewed = saved
+        return saved
 
 
 async def _read_context(
@@ -76,8 +128,14 @@ async def _read_context(
         raise ResourceReadError("incomplete")
     if owner.account_id and basis.conflict and owner.account_id != basis.conflict.account_id:
         raise ResourceReadError("not_found")
-    accounts = await resources.list_accounts(owner)
     key = basis.conflict.account_id if basis.conflict else owner.account_id
+    # 전체 목록에서는 연결 해제된 계정도 단순히 빠진다. 저장된 선택을 재검사할 때는
+    # 같은 계정으로만 좁혀 제공자가 명시한 revoked와 not_found를 구분한다.
+    if refreshing and selection and selection.account:
+        if key is not None and key != selection.account.account_id:
+            raise StaleProblem
+        key = selection.account.account_id
+    accounts = await resources.list_accounts(owner.model_copy(update={"account_id": key}))
     choices = [a for a in accounts if key is None or a.account_id == key]
     if selection is not None:
         selection.bind(task, run_id, basis, limits)
@@ -117,9 +175,10 @@ async def _read_target(
     selection: CheckSelection | None,
     *,
     options: tuple[Option, ...] | None = None,
+    findings: CheckFindings | None = None,
     expected_refs: TargetRefs | None = None,
     event_revision: str | None = None,
-) -> TargetEvidence | None:
+) -> TargetEvidence | TargetInspection | None:
     """최초 조회는 모호한 대상을 질문한다. 재검증은 저장된 대상만 허용한다."""
     source = ctx.basis.source
     if source is None:
@@ -139,6 +198,8 @@ async def _read_target(
         raise ResourceReadError("incomplete")
     if options is not None and inspection.status in ("missing", "multiple"):
         raise StaleProblem
+    if inspection.status == "missing" and ctx.limits.purpose == "reschedule":
+        return inspection
     if inspection.status == "multiple" and selection and not previous:
         for item in inspection.candidates:
             ctx.check_target(item, now())
@@ -174,6 +235,7 @@ async def _read_target(
             raise
         synced_at = data.synced_at
     assessed = []
+    assessment_error = None
     # 최초에는 두 방식을 독립적으로 조회한다. 재검사는 표시했던 선택만 대상으로 한다.
     modes = options if options is not None else ("inquire_only", "confirm_within_limits")
     for mode in modes:
@@ -183,23 +245,42 @@ async def _read_target(
         except (TimeoutError, ConnectionError):
             if options is not None:
                 raise ResourceReadError("unavailable") from None
+            if assessment_error is None:
+                assessment_error = ResourceReadError("unavailable")
             continue
         except ResourceReadError as exc:
             if options is not None and exc.code != "not_found":
                 raise
+            if exc.code == "revoked" or (exc.code == "unavailable" and assessment_error is None):
+                assessment_error = exc
             continue
         except ValueError:
             # 각 선택은 독립적이다. 확정 제한을 지킬 수 없어도 문의는 가능할 수 있다.
             continue
-        if options is not None and support.status == "unavailable":
-            raise ResourceReadError("unavailable")
+        if support.status == "unavailable":
+            if options is not None:
+                raise ResourceReadError("unavailable")
+            if now() < support.valid_until and assessment_error is None:
+                assessment_error = ResourceReadError("unavailable")
+            continue
         assessed.append((call, support))
+    # supported 응답도 기한이나 필수 통제 조건 때문에 최종 후보에서 빠질 수 있다.
+    if findings is not None and assessment_error is not None:
+        findings.support = read_issue(assessment_error)
     return TargetEvidence(
         context=ctx,
         synced_at=synced_at,
         target=item,
         valid_until=inspection.valid_until,
         assessed=tuple(assessed),
+    )
+
+
+def _requires_permissions(target: TargetEvidence, now: datetime) -> bool:
+    """문의에는 제공할 정보가 없다. 지원되는 확정 요청에 필요한 권한만 읽는다."""
+    return any(
+        call.disclosures and support.allows(call.requirements, now)
+        for call, support in target.assessed
     )
 
 
@@ -291,7 +372,7 @@ async def refresh_candidate(
             expected_refs=expected_refs,
             event_revision=event_revision,
         )
-        if not observed:
+        if not isinstance(observed, TargetEvidence):
             raise StaleProblem
         synced_at = await _availability(ctx, calendar, now)
         if synced_at is None:
@@ -308,13 +389,15 @@ async def refresh_candidate(
         if current != basis:
             raise StaleProblem
         option = options[-1]
-        allowed = permissions() if option == "confirm_within_limits" else ()
+        allowed = permissions() if _requires_permissions(observed, now()) else ()
         candidate = validate_candidate(observed, allowed, option, now())
         if tuple(call.requirements.mode for call in candidate.calls) != options:
             raise StaleProblem
         return candidate.model_copy(update={"operation_id": selection.candidate_id})
     except ResourceReadError as exc:
-        if exc.code in ("not_found", "revoked"):
+        if exc.code == "revoked":
+            raise RevokedProblem from None
+        if exc.code == "not_found":
             raise StaleProblem from None
         raise
     except ValueError:
@@ -336,7 +419,7 @@ async def build_check_tools(
     record_candidate: Callable[[UUID, ApprovalCandidate], None],
     selection: CheckSelection | None = None,
     accepted_basis: ProposalEvidence | None = None,
-    record_unsupported: Callable[[datetime | None], None] | None = None,
+    findings: CheckFindings | None = None,
 ) -> list[ToolSpec]:
     """접수 전 점검 또는 이미 접수한 실행의 확인용 도구를 구성한다."""
     if task.source != "proactive":
@@ -351,6 +434,7 @@ async def build_check_tools(
     elif basis.hold_state != "clear":
         raise ResourceReadError("incomplete")
     ctx = await _read_context(task, run_id, proposal_id, basis, limits, resources, now, selection)
+    findings = findings or CheckFindings()
     # 서로 다른 조회는 어느 순서든 가능하다. 재조회가 실패하면 옛 근거를 재사용하지 않는다.
     target_lock, calendar_lock = asyncio.Lock(), asyncio.Lock()
     target: TargetEvidence | None = None
@@ -383,40 +467,72 @@ async def build_check_tools(
             return selection.instruction, ToolOutcome.SUCCEEDED
         async with target_lock:
             target = None
-            if record_unsupported:
-                record_unsupported(None)
+            findings.target = findings.target_until = findings.permission = None
+            findings.support = findings.candidate_until = None
             try:
                 await check_basis()
-                observed = await _read_target(ctx, resources, calendar, phone, now, selection)
+                observed = await _read_target(
+                    ctx, resources, calendar, phone, now, selection, findings=findings
+                )
                 await check_basis()
                 if observed is None:
                     return selection.instruction, ToolOutcome.SUCCEEDED
-                # 한 방식이라도 지원 여부를 읽지 못했으면 지원 수단이 없다고 단정하지 않는다.
-                if len(observed.assessed) == 2 and all(
-                    s.status == "unsupported" for _, s in observed.assessed
-                ):
-                    until = min(
-                        observed.valid_until,
-                        basis.proposal.expires_at,
-                        basis.reference_until,
-                        limits.dial_before,
-                        *(s.valid_until for _, s in observed.assessed),
-                    )
-                    if now() < until:
-                        if record_unsupported:
-                            record_unsupported(until)
-                        return (
-                            "문의와 확정 모두 지원하지 않아 전화하지 않았습니다.",
-                            ToolOutcome.SUCCEEDED,
-                        )
-                candidate = validate_candidate(
-                    observed, permissions(), "confirm_within_limits", now()
+                until = min(
+                    observed.valid_until,
+                    basis.proposal.expires_at,
+                    basis.reference_until,
+                    basis.history_complete_until,
+                    limits.dial_before,
                 )
-            except (ResourceReadError, ValueError):
+                if isinstance(observed, TargetInspection):
+                    if observed.status != "missing" or now() >= until:
+                        raise ResourceReadError("incomplete")
+                    findings.target, findings.target_until = "target_missing", until
+                    return (
+                        "캘린더에서 옮길 기존 예약 일정을 찾지 못했습니다. 다른 일정을 대신 변경할 수 없습니다.",
+                        ToolOutcome.FAILED,
+                    )
+                # 한 방식이라도 지원 여부를 읽지 못했으면 지원 수단이 없다고 단정하지 않는다.
+                checked_at = now()
+                unsupported = {
+                    call.requirements.mode: min(until, support.valid_until)
+                    for call, support in observed.assessed
+                    if support.status == "unsupported"
+                    and checked_at < min(until, support.valid_until)
+                }
+                if len(unsupported) == 2:
+                    findings.target, findings.target_until = (
+                        "call_unsupported",
+                        min(unsupported.values()),
+                    )
+                    return (
+                        "문의와 확정 모두 지원하지 않아 전화하지 않았습니다.",
+                        ToolOutcome.SUCCEEDED,
+                    )
+                if deadline := unsupported.get("confirm_within_limits"):
+                    findings.target, findings.target_until = "confirmation_unsupported", deadline
+                allowed = ()
+                if _requires_permissions(observed, checked_at):
+                    try:
+                        allowed = permissions()
+                    except (ResourceReadError, ValueError, TimeoutError, ConnectionError) as exc:
+                        # 확정용 정보 제공은 허용하지 않는다. 문의는 자체 근거로 계속 검증한다.
+                        findings.permission = read_issue(exc)
+                candidate = validate_candidate(observed, allowed, "confirm_within_limits", now())
+                findings.candidate_until = candidate.expires_at
+            except (ResourceReadError, ValueError, TimeoutError, ConnectionError) as exc:
+                if issue := read_issue(exc):
+                    findings.target, findings.target_until = issue, None
                 if selection:
                     selection.choices = ()
                 return "예약 대상이나 허용된 통화 방식을 확인할 수 없습니다.", ToolOutcome.FAILED
             target = observed
+            if findings.target == "confirmation_unsupported":
+                return (
+                    "이 조건으로 바로 확정할 수 없습니다. 가능한 시간만 묻는 문의(inquire_only)를 "
+                    "별도로 제안할 수 있습니다. 아직 전화하지 않았습니다.",
+                    ToolOutcome.SUCCEEDED,
+                )
             choices = ", ".join(c.requirements.mode for c in candidate.calls)
             return (
                 f"가능한 통화 방식은 {choices}입니다. 아직 전화하지 않았습니다.",
@@ -432,13 +548,15 @@ async def build_check_tools(
             return selection.instruction, ToolOutcome.SUCCEEDED
         async with calendar_lock:
             available_at = None
+            findings.availability = None
             try:
                 await check_basis()
                 synced_at = await _availability(ctx, calendar, now)
                 if synced_at is None:
                     return "후보 시간에 일정이 있습니다.", ToolOutcome.SUCCEEDED
                 await check_basis()
-            except (ResourceReadError, ValueError):
+            except (ResourceReadError, ValueError, TimeoutError, ConnectionError) as exc:
+                findings.availability = read_issue(exc)
                 return "일정을 빠짐없이 확인할 수 없습니다.", ToolOutcome.FAILED
             available_at = synced_at
             return "조회한 시간대에 다른 일정이 없습니다.", ToolOutcome.SUCCEEDED
@@ -457,14 +575,18 @@ async def build_check_tools(
             or calendar_lock.locked()
         ):
             raise ValueError("예약 대상과 후보 시간부터 확인하세요.")
+        confirm = arguments["option"] == "confirm_within_limits"
+        if confirm:
+            findings.permission = None
         try:
-            allowed = permissions() if arguments["option"] == "confirm_within_limits" else ()
-        except (ValueError, ResourceReadError):
+            allowed = permissions() if confirm and _requires_permissions(target, now()) else ()
+        except (ValueError, ResourceReadError, TimeoutError, ConnectionError) as exc:
             # prepare의 예외 문구는 모델이 읽는다. 제공자 응답을 그대로 넘기지 않는다.
+            findings.permission = read_issue(exc)
             raise ValueError("정보 제공 권한을 다시 확인해야 합니다.") from None
         candidate = validate_candidate(target, allowed, arguments["option"], now())
         if candidate.calls[-1].requirements.mode != arguments["option"]:
-            raise ValueError("확정을 지원하지 않습니다. 문의만 별도로 제안할 수 있습니다.")
+            raise ValueError("확정 조건을 확인할 수 없습니다. 문의만 별도로 제안할 수 있습니다.")
         return candidate
 
     def prepare(arguments: Arguments) -> Arguments:

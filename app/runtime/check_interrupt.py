@@ -11,7 +11,7 @@ from app.contracts import Approval, ApprovalStatus, Clarification, Clarification
 
 from .check_approval import SavedCandidate
 from .check_selection import CheckSelection
-from .clarification import CheckQuestionInput, ask_check_user
+from .clarification import CHECK_TEXT_TITLE, CheckQuestionInput, ask_check_user
 from .state import AgentState
 from .steps import pending_calls
 
@@ -302,7 +302,11 @@ def read_interrupt(snapshot: StateSnapshot, run_id: UUID) -> CheckInterrupt:
                 or question.status != "pending"
                 or not selection.matches(question)
                 or args.candidate_refs != selection.refs
-                or (not selection.choices and question.preview.title != args.question.strip())
+                # 구 버전은 질문 원문을 저장했다. 원래 중단만 복원하고 공개 시 제목을 교체한다.
+                or (
+                    not selection.choices
+                    and question.preview.title not in (CHECK_TEXT_TITLE, args.question.strip())
+                )
             ):
                 raise ValueError
             return CheckInterrupt(selection, pause.id, call["id"], clarification=question)
