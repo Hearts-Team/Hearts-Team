@@ -82,23 +82,25 @@ async def select_indices(
     live: MemoryInput | None = None,
 ) -> list[int]:
     """최초 유효 목록의 위치를 유지한다. 재시도 때 빠진 번호는 다른 기억에 주지 않는다."""
-    own = own_memories(usable)
-    if len(own) == len(usable):
+    own_count = len(own_memories(usable))
+    if own_count == len(usable):
         return list(range(len(usable)))
-    offered = {}
+    sent: Sequence[int] = ()
 
     async def messages():
-        nonlocal offered
-        allowed = await live.positions() if live else range(len(usable))
-        offered = {i + 1: m for i, m in enumerate(usable) if i in allowed}
-        request = {
-            "goal": task.goal,
-            "constraints": task.constraints,
-            "memories": [
-                {"id": n, "text": m.text, "source": m.source, "about_user": m.about_user}
-                for n, m in offered.items()
-            ],
-        }
+        nonlocal sent
+        allowed = await live.positions() if live else None
+        memories = [
+            {"id": i + 1, "text": m.text, "source": m.source, "about_user": m.about_user}
+            for i, m in enumerate(usable)
+            if allowed is None or i in allowed
+        ]
+        sent = (
+            range(1, len(usable) + 1)
+            if len(memories) == len(usable)
+            else [row["id"] for row in memories]
+        )
+        request = {"goal": task.goal, "constraints": task.constraints, "memories": memories}
         return [
             SystemMessage(SELECT_PROMPT),
             HumanMessage(json.dumps(request, ensure_ascii=False, separators=(",", ":"))),
@@ -115,7 +117,7 @@ async def select_indices(
     )
 
     chosen = set(selection.ids)
-    # 삭제·만료로 후보가 줄면 최초 위치를 유지한 채 본인 기억의 합계를 다시 센다.
-    if len(offered) != len(usable):
-        own = own_memories(list(offered.values()))
-    return [n - 1 for n, m in offered.items() if n in chosen or (own and m.about_user)]
+    # 본인 기억이 처음부터 한도 안이면 후보가 줄어도 한도를 넘지 않는다.
+    if not own_count and len(sent) != len(usable):
+        own_count = len(own_memories([usable[n - 1] for n in sent]))
+    return [n - 1 for n in sent if n in chosen or (own_count and usable[n - 1].about_user)]
