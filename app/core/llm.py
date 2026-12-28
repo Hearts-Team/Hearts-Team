@@ -1,10 +1,13 @@
 """OpenAI Responses와 Bedrock Converse에 공통 요청 제한과 사용량 집계를 적용한다."""
 
+from collections.abc import AsyncGenerator
+
 from botocore.config import Config
 from langchain_aws import ChatBedrockConverse
 from langchain_core.messages import ToolMessage
 from langchain_openai import ChatOpenAI
 
+from .bedrock_limiter import track_http_response
 from .config import (
     SEARCH_ANSWER_MAX_TOKENS,
     BedrockConfig,
@@ -12,7 +15,7 @@ from .config import (
     openai_api_key,
     openai_model_id,
 )
-from .usage import transmission
+from .usage import register_stream, transmission
 
 
 class _LimitedModel:
@@ -31,19 +34,40 @@ class _LimitedModel:
                 kwargs.setdefault("max_tokens", SEARCH_ANSWER_MAX_TOKENS)
                 break
         async with transmission(self, messages, kwargs) as (wait, usage):
-            result = await wait(
-                super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
-            )
-            if result.generations:
-                usage.observe(result.generations[0].message)
-            return result
+            generate = super()._agenerate
 
-    async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+            async def receive():
+                result = await generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+                if result.generations:
+                    usage.observe(result.generations[0].message)
+                return result
+
+            return await wait(receive())
+
+    def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+        return register_stream(self._read_stream(messages, stop, run_manager, kwargs))
+
+    async def _read_stream(self, messages, stop, run_manager, kwargs):
         async with transmission(self, messages, kwargs) as (wait, usage):
-            chunks = super()._astream(messages, stop=stop, run_manager=run_manager, **kwargs)
-            while (chunk := await wait(anext(chunks, None))) is not None:
-                usage.observe(chunk.message)
-                yield chunk
+            # OpenAI는 Responses만 사용한다. 중간 반복기 대신 HTTP 응답을 소유한 반복기를 닫는다.
+            stream = self._astream_responses if isinstance(self, ChatOpenAI) else super()._astream
+            chunks = stream(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+            async def read():
+                # 소비자가 조각을 받기 직전에 취소돼도 이미 도착한 사용량은 정산한다.
+                chunk = await anext(chunks, None)
+                if chunk is not None:
+                    usage.observe(chunk.message)
+                return chunk
+
+            while (chunk := await wait(read(), stream=chunks)) is not None:
+                try:
+                    yield chunk
+                except GeneratorExit:
+                    # SDK가 반환한 비동기 생성기는 조각 사이에 직접 닫는다.
+                    if isinstance(chunks, AsyncGenerator):
+                        await wait(chunks.aclose(), closing=True)
+                    raise
 
 
 class _LimitedBedrock(_LimitedModel, ChatBedrockConverse):
@@ -74,7 +98,7 @@ class _LimitedOpenAI(_LimitedModel, ChatOpenAI):
 
 def create_openai_model(*, model_id: str | None = None) -> ChatOpenAI:
     """도구 호출 이력은 서버의 체크포인트에서 복원한다. SDK의 중복 재시도는 끈다."""
-    return _LimitedOpenAI(
+    model = _LimitedOpenAI(
         model=model_id or openai_model_id(),
         api_key=openai_api_key(),
         base_url="https://api.openai.com/v1",
@@ -87,6 +111,11 @@ def create_openai_model(*, model_id: str | None = None) -> ChatOpenAI:
         max_retries=0,
         timeout=60,
     )
+    # LangChain이 구성한 프록시·연결 설정은 그대로 두고 응답 수명만 관찰한다.
+    hooks = model.root_async_client._client.event_hooks["response"]
+    if track_http_response not in hooks:
+        hooks.append(track_http_response)
+    return model
 
 
 def create_bedrock_model(

@@ -19,7 +19,7 @@ from app.core.usage import log_phase
 
 from .evidence import Evidence, MemoryChanged, MemoryInput
 from .extraction import SEOUL, extract
-from .retrieval import select_indices
+from .retrieval import own_memories, select_indices
 from .store import MemoryStore, SensitiveConsent
 
 logger = logging.getLogger(__name__)
@@ -82,6 +82,21 @@ class MemoryPlan(BaseModel):
 
 
 @dataclass(frozen=True)
+class ActiveMemories:
+    at: datetime
+    basis: Evidence
+    records: dict[str, Memory] = field(repr=False)
+
+
+async def load_active(task: Task, store: BaseStore, at: datetime) -> ActiveMemories:
+    """로컬 계산 여부와 기억 선택에 같은 시점의 키·버전·내용을 사용한다."""
+    with log_phase("memory_load"):
+        versions = {}
+        records = await MemoryStore(store, task.scope).load_active(at=at, versions=versions)
+    return ActiveMemories(at, Evidence(scope=task.scope, versions=versions), records)
+
+
+@dataclass(frozen=True)
 class Turn:
     context: Context
     # 답변 모델에 전달할 기억 처리 결과. 알릴 것이 없으면 빈 문자열이다.
@@ -122,6 +137,7 @@ async def use_memory(
     save: Callable[[MemoryPlan | None, str | None], Awaitable[None]] | None = None,
     throttle_delays: Sequence[float] = (),
     clock: Callable[[], datetime] = now,
+    calculation: ActiveMemories | None = None,
 ) -> Turn:
     """기억을 고르지 못하면 예외가 난다. 알레르기 같은 기억을 빠뜨린 채 답하지 않기 위해서다.
     잊어 달라고 한 기억이 지워졌는지 확인하지 못해도 예외가 난다.
@@ -130,14 +146,19 @@ async def use_memory(
     save는 기억을 바꾸기 전에 계획을, 바꾼 뒤에 처리 결과를 저장한다. 그사이 중단됐으면
     저장한 계획을 apply_plan으로 마저 처리하고 그 결과를 note로 넘긴다.
     """
-    memories = MemoryStore(store, task.scope)
-    # 고르기와 저장이 같은 시각, 같은 목록을 쓴다.
-    now = clock()
-    with log_phase("memory_load"):
-        versions = {}
-        records = await memories.load_active(at=now, versions=versions)
-    basis = Evidence(scope=task.scope, versions=versions)
+    active = calculation or await load_active(task, store, clock())
+    basis, records = active.basis, active.records
+    if basis.scope != task.scope:
+        raise MemoryChanged
     selection = MemoryInput(store, basis, clock)
+    if calculation is not None:
+        # SDK를 준비하는 동안 만료·삭제된 기억 때문에 고르기 모델을 부르지 않는다.
+        current = list((await selection.refresh()).values())
+        if len(own_memories(current)) == len(current):
+            if current and save:
+                await save(None, "")
+            return Turn(Context(scope=task.scope, memories=current), "", selection.current)
+        # 고르는 경우에는 재시도에서도 최초 번호를 유지한다.
     order, candidates = list(records), list(records.values())
     selecting = select_indices(
         task, candidates, model, live=selection, throttle_delays=throttle_delays
@@ -159,12 +180,19 @@ async def use_memory(
         return Turn(
             Context(scope=task.scope, memories=[live[key] for key in kept]),
             result,
-            Evidence(scope=task.scope, versions={key: versions[key] for key in kept}),
+            Evidence(scope=task.scope, versions={key: basis.versions[key] for key in kept}),
         )
 
     if note is not None or task.source != TaskSource.USER:
         return await finish(await selecting, safe_note(note) or "")
+    if calculation is not None:
+        # 식에는 저장·삭제 요청이 없다. 표기 선호와 전송 직전의 원본 확인은 유지한다.
+        turn = await finish(await selecting, "")
+        if turn.context.memories and save:
+            await save(None, "")
+        return turn
 
+    memories = MemoryStore(store, task.scope)
     # 취소되면 둘 다 멈춘 뒤에 돌아간다.
     extraction = MemoryInput(store, basis, clock)
     chosen, plan = await asyncio.gather(
@@ -176,7 +204,7 @@ async def use_memory(
             candidates,
             order,
             model,
-            now,
+            active.at,
             throttle_delays,
             save,
             extraction,
