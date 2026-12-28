@@ -1,7 +1,7 @@
 """현재 업무와 관련된 기억 검색 및 맥락 구성."""
 
 import json
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 
 from langchain_core.language_models import BaseChatModel
@@ -42,7 +42,14 @@ class Selection(BaseModel):
     ids: list[int] = Field(description="고른 기억의 id. 없으면 빈 목록")
 
 
-def own_memories(records: Sequence[Memory]) -> list[Memory]:
+class _SelectionNotNeeded(Exception):
+    """전송 전에 자동으로 포함할 기억만 남으면 그 위치를 돌려준다."""
+
+    def __init__(self, positions: list[int]):
+        self.positions = positions
+
+
+def own_memories(records: Iterable[Memory]) -> list[Memory]:
     """고르지 않고 모두 넘길 본인 기억. 한도를 넘으면 모델이 골라야 하므로 비어 있다."""
     own = []
     total = 0
@@ -85,39 +92,41 @@ async def select_indices(
     own_count = len(own_memories(usable))
     if own_count == len(usable):
         return list(range(len(usable)))
-    sent: Sequence[int] = ()
+    positions: Sequence[int] = range(len(usable))
 
     async def messages():
-        nonlocal sent
+        nonlocal positions, own_count
         allowed = await live.positions() if live else None
-        memories = [
-            {"id": i + 1, "text": m.text, "source": m.source, "about_user": m.about_user}
-            for i, m in enumerate(usable)
-            if allowed is None or i in allowed
-        ]
-        sent = (
-            range(1, len(usable) + 1)
-            if len(memories) == len(usable)
-            else [row["id"] for row in memories]
-        )
+        # MemoryInput은 지워지거나 만료된 기억을 다시 넣지 않는다.
+        if allowed is not None and len(allowed) < len(positions):
+            positions = [i for i in positions if i in allowed]
+            own_count = len(own_memories(usable[i] for i in positions))
+            if own_count == len(positions):
+                raise _SelectionNotNeeded(positions)
+        memories = []
+        for i in positions:
+            m = usable[i]
+            memories.append(
+                {"id": i + 1, "text": m.text, "source": m.source, "about_user": m.about_user}
+            )
         request = {"goal": task.goal, "constraints": task.constraints, "memories": memories}
         return [
             SystemMessage(SELECT_PROMPT),
             HumanMessage(json.dumps(request, ensure_ascii=False, separators=(",", ":"))),
         ]
 
-    selection = await gateway.structured(
-        role=ModelRole.MEMORY_SELECT,
-        schema=Selection,
-        model=model,
-        messages=messages if live else await messages(),
-        max_tokens=SELECT_MAX_TOKENS,
-        delays=throttle_delays,
-        budget=WaitBudget(verify_send=live.verify) if live else None,
-    )
+    try:
+        selection = await gateway.structured(
+            role=ModelRole.MEMORY_SELECT,
+            schema=Selection,
+            model=model,
+            messages=messages if live else await messages(),
+            max_tokens=SELECT_MAX_TOKENS,
+            delays=throttle_delays,
+            budget=WaitBudget(verify_send=live.verify) if live else None,
+        )
+    except _SelectionNotNeeded as done:
+        return done.positions
 
     chosen = set(selection.ids)
-    # 본인 기억이 처음부터 한도 안이면 후보가 줄어도 한도를 넘지 않는다.
-    if not own_count and len(sent) != len(usable):
-        own_count = len(own_memories([usable[n - 1] for n in sent]))
-    return [n - 1 for n in sent if n in chosen or (own_count and usable[n - 1].about_user)]
+    return [i for i in positions if i + 1 in chosen or (own_count and usable[i].about_user)]
