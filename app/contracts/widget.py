@@ -2,8 +2,9 @@
 
 from typing import Annotated, Literal, Self
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import AwareDatetime, Field, StrictBool, model_validator
+from pydantic import AfterValidator, AwareDatetime, Field, StrictBool, model_validator
 
 from ._base import Contract, NonBlank
 from .task import Scope
@@ -17,11 +18,25 @@ MAX_DRAFT_BODY = 4000
 GoogleStatus = Literal["disconnected", "connected", "unavailable", "expired"]
 
 
+def _zone(name: str) -> str:
+    try:
+        ZoneInfo(name)
+    except (ValueError, ZoneInfoNotFoundError):
+        raise ValueError("시간대를 확인하세요.") from None
+    return name
+
+
+WidgetTimeZone = Annotated[
+    str, Field(max_length=80, pattern=r"^[A-Za-z0-9_+/-]+$"), AfterValidator(_zone)
+]
+
+
 class WidgetPreferences(Contract, frozen=True):
-    """명시한 우선순위만 저장한다. 빈 목록으로 초기화할 수 있다."""
+    """소유자가 지정한 우선순위와 오늘의 기준 시간대."""
 
     revision: WidgetVersion
     topics: tuple[Annotated[NonBlank, Field(max_length=50)], ...] = Field(max_length=20)
+    timezone: WidgetTimeZone | None = None
 
     @model_validator(mode="after")
     def check_topics(self) -> Self:

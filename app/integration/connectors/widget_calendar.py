@@ -9,9 +9,12 @@ from zoneinfo import ZoneInfo
 import httpx
 from pydantic import SecretStr
 
+from app.contracts import TimeWindow
+from app.contracts.operations import ResourceReadError
 from app.contracts.widget import WidgetCandidate, WidgetUnavailable
 
-EVENTS = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
+from .google_calendar import ListedEvent, list_primary_events
+
 INTERVAL = timedelta(minutes=5)
 
 
@@ -42,28 +45,16 @@ class Appointment:
         )
 
 
-def _instant(value: dict, zone: ZoneInfo) -> datetime:
-    if "date" in value:
-        return datetime.combine(date.fromisoformat(value["date"]), time.min, zone)
-    result = datetime.fromisoformat(value["dateTime"])
-    if result.tzinfo is None:
-        result = result.replace(tzinfo=ZoneInfo(value["timeZone"]))
-    return result.astimezone(zone)
-
-
-def _parse(event: dict, zone: ZoneInfo) -> Appointment:
-    start = _instant(event["start"], zone)
-    end = _instant(event["end"], zone)
-    if end <= start:
-        raise ValueError
+def _appointment(row: ListedEvent, zone: ZoneInfo) -> Appointment:
+    event = row.event
     return Appointment(
-        id="event_" + hashlib.sha256(event["id"].encode()).hexdigest(),
-        revision=hashlib.sha256(event["etag"].encode()).hexdigest(),
-        title=(event.get("summary") or "").strip()[:500] or "제목 없는 일정",
-        body="\n".join(filter(None, (event.get("location"), event.get("description"))))[:100_000],
-        start=start,
-        end=end,
-        all_day="date" in event["start"],
+        id="event_" + hashlib.sha256(event.event_id.encode()).hexdigest(),
+        revision=hashlib.sha256(event.revision.encode()).hexdigest(),
+        title=event.title[:500],
+        body="\n".join(filter(None, (row.location, row.description)))[:100_000],
+        start=event.window.start.astimezone(zone),
+        end=event.window.end.astimezone(zone),
+        all_day=row.all_day,
     )
 
 
@@ -73,6 +64,7 @@ class CalendarSession:
     zone: ZoneInfo
     expires_at: datetime
     next_read: datetime | None = None
+    failures: int = 0
     day: date | None = None
     events: tuple[Appointment, ...] | None = field(default=None, repr=False)
 
@@ -84,39 +76,21 @@ class CalendarSession:
         self.day = local.date()
         self.next_read = now + INTERVAL
         start = datetime.combine(self.day, time.min, self.zone)
-        params = {
-            "timeMin": start.isoformat(),
-            "timeMax": (start + timedelta(days=1)).isoformat(),
-            "timeZone": self.zone.key,
-            "singleEvents": "true",
-            "orderBy": "startTime",
-            "fields": "nextPageToken,items(id,etag,status,summary,location,description,start,end)",
-        }
-        events = {}
+        period = TimeWindow(start=start, end=start + timedelta(days=1))
         self.events = None
         try:
             async with asyncio.timeout(8):
-                for _ in range(10):
-                    # 공유 HTTP 클라이언트에 남은 쿠키는 요청에 합치지 않는다.
-                    request = httpx.Request(
-                        "GET",
-                        EVENTS,
-                        params=params,
-                        headers={"Authorization": f"Bearer {self.access.get_secret_value()}"},
-                    )
-                    response = await http.send(request, follow_redirects=False)
-                    if response.status_code in (401, 403):
-                        self.expires_at = now
-                    response.raise_for_status()
-                    data = response.json()
-                    for raw in data["items"]:
-                        if raw["status"] != "cancelled":
-                            event = _parse(raw, self.zone)
-                            events[event.id] = event
-                    if not data.get("nextPageToken"):
-                        self.events = tuple(events.values())
-                        return
-                    params["pageToken"] = data["nextPageToken"]
-        except (TimeoutError, httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
-            pass
-        raise WidgetUnavailable
+                rows = await list_primary_events(
+                    http, self.access.get_secret_value(), period, self.zone, details=True
+                )
+                self.events = tuple(_appointment(row, self.zone) for row in rows)
+                self.failures = 0
+                return
+        except (ResourceReadError, TimeoutError, TypeError) as exc:
+            if isinstance(exc, ResourceReadError) and exc.code == "revoked":
+                self.expires_at = now
+            else:
+                # 연속 실패 시 간격을 늘리되 연결의 만료 시각은 연장하지 않는다.
+                self.next_read = now + INTERVAL * (2**self.failures)
+                self.failures = min(self.failures + 1, 2)
+            raise WidgetUnavailable from None

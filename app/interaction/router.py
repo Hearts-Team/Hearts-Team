@@ -4,7 +4,7 @@ import asyncio
 import re
 from collections.abc import AsyncIterator
 from typing import Annotated
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -20,6 +20,7 @@ from app.contracts.widget import (
     WidgetNotFound,
     WidgetPreferences,
     WidgetSnapshot,
+    WidgetTimeZone,
     WidgetUnavailable,
 )
 
@@ -63,14 +64,18 @@ async def widgets(session: Session) -> WidgetSnapshot:
     return snapshot(await session.read())
 
 
-@widget_router.get("/preferences", summary="본인이 설정한 위젯 우선순위")
+@widget_router.get(
+    "/preferences", summary="본인의 위젯 우선순위와 시간대", response_model_exclude_none=True
+)
 async def read_preferences(session: Session) -> WidgetPreferences:
     if not isinstance(session.provider, HeartsWidgets):
         raise HTTPException(503, "선호 설정을 확인할 수 없습니다.")
     return await session.provider.preferences(session.scope)
 
 
-@widget_router.put("/preferences", summary="위젯 제목에서 우선할 표현 변경")
+@widget_router.put(
+    "/preferences", summary="위젯 우선순위와 시간대 변경", response_model_exclude_none=True
+)
 async def update_preferences(session: Session, body: WidgetPreferences) -> WidgetPreferences:
     if not isinstance(session.provider, HeartsWidgets):
         raise HTTPException(503, "선호 설정을 확인할 수 없습니다.")
@@ -79,7 +84,7 @@ async def update_preferences(session: Session, body: WidgetPreferences) -> Widge
 
 @widget_router.put("/calendar", summary="이 계정의 Google 기본 일정 읽기 연결")
 async def connect_calendar(
-    session: Session, request: Request, timezone: str = "Asia/Seoul"
+    session: Session, request: Request, timezone: WidgetTimeZone | None = None
 ) -> WidgetSnapshot:
     if not isinstance(session.provider, HeartsWidgets):
         raise HTTPException(404, "일정 연결을 사용할 수 없습니다.")
@@ -91,12 +96,7 @@ async def connect_calendar(
         or not re.fullmatch(r"[A-Za-z0-9._~+/=-]{1,4096}", tokens[0])
     ):
         raise HTTPException(422, "일정 읽기용 접근 토큰이 필요합니다.")
-    try:
-        if len(timezone) > 80 or not re.fullmatch(r"[a-zA-Z0-9_+/-]+", timezone):
-            raise ValueError
-        zone = ZoneInfo(timezone)
-    except (ValueError, ZoneInfoNotFoundError):
-        raise HTTPException(422, "시간대를 확인하세요.") from None
+    zone = ZoneInfo(timezone) if timezone else None
     data = await session.provider.calendar(session.scope, SecretStr(tokens[0]), zone)
     return snapshot(data)
 

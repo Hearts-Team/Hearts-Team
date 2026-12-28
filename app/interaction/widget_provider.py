@@ -194,16 +194,26 @@ class HeartsWidgets:
 
     async def _build(self, scope: Scope, screen: _Screen, record: WidgetRecord) -> WidgetData:
         now = self.clock()
+        zone = ZoneInfo(record.preferences.timezone) if record.preferences.timezone else SEOUL
         calendar = screen.calendar
+        if calendar and calendar.zone.key != zone.key:
+            # 달력 날짜 경계가 달라지면 기존 캐시를 쓰지 않는다. 토큰 만료 시각은 유지한다.
+            screen.calendar = calendar = CalendarSession(calendar.access, zone, calendar.expires_at)
         if calendar and now < calendar.expires_at:
             try:
                 await calendar.refresh(self.http, now)
+                updated = self.clock()
+                if (
+                    updated < calendar.expires_at
+                    and calendar.day != updated.astimezone(zone).date()
+                ):
+                    # 조회 중 자정을 넘겼다면 어제 Google 목록과 오늘의 DB 일정을 섞지 않는다.
+                    await calendar.refresh(self.http, updated)
             except WidgetUnavailable:
                 pass  # 일정을 확인하지 못해도 Hearts 할 일과 업무는 계속 쓸 수 있다.
         now = self.clock()
         if calendar and now >= calendar.expires_at:
             screen.calendar = calendar = None
-        zone = calendar.zone if calendar else SEOUL
         local = now.astimezone(zone)
         midnight = datetime.combine(local.date() + timedelta(days=1), time.min, zone)
         deadlines = [now + INTERVAL, midnight]
@@ -297,11 +307,13 @@ class HeartsWidgets:
             if body is None:
                 return current
             topics = tuple(word.strip() for word in body.topics)
-            if topics == current.topics:
+            # 기존 앱이 선호어만 수정해도 저장해 둔 시간대를 지우지 않는다.
+            zone = body.timezone if "timezone" in body.model_fields_set else current.timezone
+            if topics == current.topics and zone == current.timezone:
                 return current
             if body.revision != current.revision:
                 raise WidgetConflict
-            updated = WidgetPreferences(revision=current.revision + 1, topics=topics)
+            updated = WidgetPreferences(revision=current.revision + 1, topics=topics, timezone=zone)
             screen.data = None
             # 화면 순서가 같아도 다른 기기에서 변경을 감지해야 한다.
             await self._build(
@@ -310,18 +322,28 @@ class HeartsWidgets:
             return updated
 
     async def calendar(
-        self, scope: Scope, access: SecretStr | None, zone: ZoneInfo = SEOUL
+        self, scope: Scope, access: SecretStr | None, zone: ZoneInfo | None = None
     ) -> WidgetData:
         screen = self._screen(scope)
         async with screen.lock, self._source():
+            if access is None:
+                # DB가 일시 중단돼도 사용자가 해제한 연결로 다시 조회하지 않는다.
+                screen.calendar = None
+                screen.data = None
             record = await load_record(self.storage.store, scope, self.clock())
             if access is not None:
                 now = self.clock()
+                current = record.preferences
+                if zone is None:
+                    zone = ZoneInfo(current.timezone) if current.timezone else SEOUL
+                elif zone.key != current.timezone:
+                    updated = WidgetPreferences(
+                        revision=current.revision + 1, topics=current.topics, timezone=zone.key
+                    )
+                    record = record.model_copy(update={"preferences": updated, "fingerprint": ""})
                 calendar = CalendarSession(access, zone, now + timedelta(hours=1))
                 await calendar.refresh(self.http, now)
                 screen.calendar = calendar
-            else:
-                screen.calendar = None
             screen.data = None
             try:
                 return await self._build(

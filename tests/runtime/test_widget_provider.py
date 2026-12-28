@@ -300,3 +300,140 @@ def test_calendar_expires_even_without_another_google_request():
             assert len(calls) == 1
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "status,reason",
+    [
+        (403, "rateLimitExceeded"),
+        (403, "userRateLimitExceeded"),
+        (403, "quotaExceeded"),
+        (429, None),
+    ],
+)
+def test_calendar_throttling_retries_without_reauthorization_or_partial_data(status, reason):
+    async def scenario():
+        now, scope, storage = NOW, owner(), memory_storage()
+        all_day = {
+            "id": "upstream-id",
+            "etag": "upstream-rev",
+            "status": "confirmed",
+            "summary": "휴일",
+            "location": "강당",
+            "description": "세부 안내",
+            "start": {"date": "2030-04-12"},
+            "end": {"date": "2030-04-13"},
+        }
+        calls = []
+
+        def google(request):
+            calls.append(request)
+            assert request.headers["authorization"] == "Bearer offline-test"
+            fields = request.url.params["fields"]
+            assert "description" in fields and "location" in fields and "attendees" not in fields
+            assert "cookie" not in request.headers
+            if len(calls) == 1:
+                return httpx.Response(
+                    200, json={"items": [all_day]}, headers={"set-cookie": "test=cookie"}
+                )
+            if len(calls) == 2:
+                return httpx.Response(200, json={"items": [all_day], "nextPageToken": "unfinished"})
+            if len(calls) in (3, 4):
+                return httpx.Response(status, json={"error": {"errors": [{"reason": reason}]}})
+            return httpx.Response(200, json={"items": [all_day | {"summary": "복구"}]})
+
+        async with opened(storage, handler=google, clock=lambda: now) as provider:
+            await Widgets(provider, scope).change("today", create("보고서"))
+            original = await provider.calendar(scope, SecretStr("offline-test"))
+            (holiday,) = [item for item in original.candidates if item.kind == "schedule"]
+            assert holiday.subtitle == "종일" and holiday.starts_at is None
+            assert holiday.body == "강당\n세부 안내"
+            assert "upstream" not in original.model_dump_json()
+            now += timedelta(minutes=5)
+            limited = await provider.read(scope)
+            assert limited.google_calendar == "unavailable"
+            assert [item.title for item in limited.candidates] == ["보고서"]
+            assert len(calls) == 3
+            now += timedelta(minutes=5)
+            assert (await provider.read(scope)).google_calendar == "unavailable"
+            assert len(calls) == 4
+            now += timedelta(minutes=5)
+            assert (await provider.read(scope)).google_calendar == "unavailable"
+            assert len(calls) == 4
+            now += timedelta(minutes=5)
+            recovered = await provider.read(scope)
+            assert recovered.google_calendar == "connected"
+            assert len(calls) == 5 and any(item.title == "복구" for item in recovered.candidates)
+            assert original.version < limited.version < recovered.version
+            assert (
+                "offline-test"
+                not in (await load_record(storage.store, scope, NOW)).model_dump_json()
+            )
+
+    asyncio.run(scenario())
+
+
+def test_disconnect_forgets_access_even_if_storage_cannot_read(monkeypatch):
+    async def scenario():
+        now, scope, storage = NOW, owner(), memory_storage()
+        calls = []
+
+        def google(request):
+            calls.append(request)
+            return httpx.Response(200, json={"items": []})
+
+        async def offline(*args, **kwargs):
+            raise RuntimeError
+
+        async with opened(storage, handler=google, clock=lambda: now) as provider:
+            await provider.calendar(scope, SecretStr("offline-test"))
+            with monkeypatch.context() as patch:
+                patch.setattr("app.interaction.widget_provider.load_record", offline)
+                with pytest.raises(WidgetUnavailable):
+                    await provider.calendar(scope, None)
+            screen = provider.screens[scope]
+            assert screen.calendar is None and screen.data is None
+            now += timedelta(minutes=6)
+            assert (await provider.read(scope)).google_calendar == "expired"
+            assert (await provider.calendar(scope, None)).google_calendar == "disconnected"
+            assert len(calls) == 1
+
+    asyncio.run(scenario())
+
+
+def test_overnight_google_read_does_not_publish_previous_day():
+    async def scenario():
+        now = datetime.fromisoformat("2030-04-12T14:54:00+00:00")
+        days = []
+
+        def google(request):
+            nonlocal now
+            day = request.url.params["timeMin"][:10]
+            days.append(day)
+            if len(days) == 2:
+                now += timedelta(minutes=2)
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "class",
+                            "etag": "one",
+                            "summary": day,
+                            "status": "confirmed",
+                            "start": {"dateTime": day + "T07:00:00+09:00"},
+                            "end": {"dateTime": day + "T08:00:00+09:00"},
+                        }
+                    ]
+                },
+            )
+
+        scope = owner()
+        async with opened(memory_storage(), handler=google, clock=lambda: now) as provider:
+            await provider.calendar(scope, SecretStr("offline-test"))
+            now += timedelta(minutes=5)
+            latest = await provider.read(scope)
+            assert days == ["2030-04-12", "2030-04-12", "2030-04-13"]
+            assert [item.title for item in latest.candidates] == ["2030-04-13"]
+
+    asyncio.run(scenario())

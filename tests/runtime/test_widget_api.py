@@ -347,3 +347,88 @@ def test_native_schedule_and_preferences_survive_without_external_accounts(
             "revision": 2,
             "topics": [],
         }
+
+
+@pytest.mark.runtime_db
+def test_widget_timezone_is_owned_and_survives_google_disconnect_and_restart(
+    proxy, engine, reopen, monkeypatch
+):
+    group = ROOT + "/collections/schedule"
+    prefs = ROOT + "/preferences"
+    uri = f"/api/calendar/events/{uuid4()}"
+    zone = "America/Los_Angeles"
+
+    # 현지 자정까지 1시간. 한국 달력에서는 이미 다음 날이다.
+    def now():
+        return datetime.fromisoformat("2034-04-16T06:00:00+00:00")
+
+    async def google(request, **kwargs):
+        assert request.url.params["timeZone"] == zone
+        assert request.url.params["timeMin"] == "2034-04-15T00:00:00-07:00"
+        return httpx.Response(200, request=request, json={"items": []})
+
+    with _client(proxy) as client:
+        provider = client.app.state.widget_provider
+        provider.clock = now
+        me, other = [_key(client, uuid4().hex) for _ in range(2)]
+        plan = {"title": "새벽 마감", "deadline": "2034-04-15T05:00:00-07:00"}
+        saved = client.put(uri, headers=me, json=plan).raise_for_status().json()
+        assert client.get(group, headers=me).json()["items"] == []
+        monkeypatch.setattr(provider.http, "send", google)
+        invalid = client.put(
+            ROOT + "/calendar",
+            params={"timezone": "Not/AZone"},
+            headers=me | {"X-Calendar-Access-Token": "offline-test"},
+        )
+        assert invalid.status_code == 422 and "offline-test" not in invalid.text
+        client.put(
+            ROOT + "/calendar",
+            params={"timezone": zone},
+            headers=me | {"X-Calendar-Access-Token": "offline-test"},
+        ).raise_for_status()
+        assert len(client.get(group, headers=me).json()["items"]) == 1
+        client.delete(ROOT + "/calendar", headers=me).raise_for_status()
+        assert len(client.get(group, headers=me).json()["items"]) == 1
+        current = client.get(prefs, headers=me).json()
+        assert current == {"topics": [], "revision": 1, "timezone": zone}
+        assert client.get(prefs, headers=other).json() == {"topics": [], "revision": 0}
+        assert (
+            client.put(prefs, headers=me, json={"topics": ["저녁"], "revision": 1}).json()[
+                "timezone"
+            ]
+            == zone
+        )
+    with _client(proxy) as client:
+        provider = client.app.state.widget_provider
+        provider.clock = now
+        assert len(client.get(group, headers=me).json()["items"]) == 1
+        current = client.get(prefs, headers=me).json()
+        assert current["timezone"] == zone and current["revision"] == 2
+        assert (
+            client.put(prefs, headers=me, json=current | {"timezone": "Not/AZone"}).status_code
+            == 422
+        )
+        assert (
+            client.put(prefs, headers=me, json=current | {"timezone": "../timezone"}).status_code
+            == 422
+        )
+        reset = (
+            client.put(prefs, headers=me, json=current | {"timezone": None})
+            .raise_for_status()
+            .json()
+        )
+        assert reset == {"topics": ["저녁"], "revision": 3}
+        assert client.get(group, headers=me).json()["items"] == []
+        changed = (
+            client.put(prefs, headers=me, json=reset | {"timezone": zone}).raise_for_status().json()
+        )
+        assert changed["timezone"] == zone and changed["revision"] == 4
+        assert len(client.get(group, headers=me).json()["items"]) == 1
+        assert (
+            client.put(prefs, headers=me, json=reset | {"timezone": "Europe/Paris"}).status_code
+            == 409
+        )
+        assert (
+            client.delete(uri, headers=me, params={"revision": saved["revision"]}).status_code
+            == 204
+        )
