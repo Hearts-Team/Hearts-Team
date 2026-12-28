@@ -75,7 +75,7 @@ assert Task.model_validate_json(task.model_dump_json()) == task
 - Event.payload에는 받는 쪽이 판단에 필요한 최소 항목만 넣고 본문은 넣지 않습니다. 본문이 필요하면 resource_id로 원본을 다시 읽습니다. Gmail `message_received`의 payload는 `subject`(제목)와 `from`(보낸 사람)입니다.
 - Approval은 생성 시 Action의 중첩 인자까지 복사하며 기본 상태는 `pending`입니다. 실행 전에 서버에서 원래 승인한 값과 현재 권한, 만료, 일회성 소비 여부를 확인해야 합니다.
 - ToolResult.outcome은 `succeeded`, `partial`, `failed`, `unknown`입니다. 응답이 유실되면 `unknown`으로 기록합니다. 외부 변경은 자동 반복하지 않고 원본을 재조회해 검증합니다.
-- Verification.verdict는 `applied`, `not_applied`, `unknown`입니다. 원본이 승인한 값과 같으면 `applied`, 다르지만 revision이 Action.expected_revision 그대로면 `not_applied`, 승인 뒤 다른 변경이 있었거나 원본을 읽지 못하면 `unknown`입니다. `unknown`에서 다시 실행하면 같은 변경이 두 번 적용될 수 있습니다.
+- Verification.verdict는 `applied`, `not_applied`, `unknown`입니다. 원본이 승인한 값과 같고 그 작업이 남긴 표식(Google 캘린더는 `extendedProperties.private.hearts_operation_id`)이 있으면 `applied`, 값만 같고 표식이 없거나 표식은 있지만 값이 다르면 `unknown`, 다르지만 revision이 Action.expected_revision 그대로면 `not_applied`, 승인 뒤 다른 변경이 있었거나 원본을 읽지 못하면 `unknown`입니다. `unknown`에서 다시 실행하면 같은 변경이 두 번 적용될 수 있습니다.
 
 [핵심 예제와 검증 테스트](../tests/test_contracts.py)
 
