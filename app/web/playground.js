@@ -1257,7 +1257,12 @@ const consentFacts = [
 
 // 창을 닫아도 보낸 변경은 계속된다. 다시 연 창은 변경이 끝난 뒤에 읽는다.
 let memoryWork = Promise.resolve();
-let consentChanges = 0;
+let consentDecided = false;
+
+// 응답이 오지 않는 요청 하나가 다음 조회와 철회를 계속 막지 않게 한다.
+function memoryApi(path, options) {
+  return api(path, {...options, signal:AbortSignal.timeout(20000)});
+}
 
 function changeMemory(work) {
   memoryWork = Promise.allSettled([memoryWork, work]);
@@ -1265,25 +1270,25 @@ function changeMemory(work) {
 }
 
 function showConsentPrompt(choice) {
-  $("#consentPrompt").hidden = !config?.memory_enabled || choice.decided_at !== null;
+  // 한 번 고르면 고르지 않은 상태로 돌아가지 않는다. 늦게 온 예전 응답으로 다시 권하지 않는다.
+  consentDecided ||= choice.decided_at !== null;
+  $("#consentPrompt").hidden = !config?.memory_enabled || consentDecided;
 }
 
 async function readConsent() {
   await memoryWork;
-  const seen = consentChanges;
-  const choice = await api(consentPath);
-  // 선택하기 전에 보낸 조회가 늦게 와도 선택 버튼을 다시 보여 주지 않는다.
-  if (seen === consentChanges) showConsentPrompt(choice);
+  const choice = await memoryApi(consentPath);
+  showConsentPrompt(choice);
   return choice;
 }
 
 async function saveConsent(agreed, confirmed) {
   if (!agreed && !confirmed) {
     // 다른 탭에서 동의했을 수 있다. 확인받지 않고 저장된 민감정보를 지우지 않는다.
-    const now = await api(consentPath);
+    const now = await memoryApi(consentPath);
     if (now.agreed) return now;
   }
-  return api(consentPath, {
+  return memoryApi(consentPath, {
     method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({agreed}),
   });
 }
@@ -1346,7 +1351,6 @@ function openMemories() {
   async function decide(agreed, confirmed) {
     consent.querySelectorAll("button").forEach(button => { button.disabled = true; });
     consentNotice.textContent = "";
-    consentChanges += 1;
     let choice;
     try {
       choice = await changeMemory(saveConsent(agreed, confirmed));
@@ -1354,9 +1358,11 @@ function openMemories() {
     } catch { /* 저장하고 응답만 잃었을 수 있어 아래에서 현재 선택을 다시 읽는다. */ }
     if (!root.isConnected) return;
     if (!agreed) load();
+    let known = true;
     if (choice) showConsent(choice);
-    else await loadConsent();
-    consentNotice.textContent = !choice ? "선택을 저장했는지 확인하지 못했습니다. 위에 표시된 현재 상태를 확인해 주세요."
+    else known = await loadConsent();
+    consentNotice.textContent = !known ? "선택을 저장했는지 확인하지 못했습니다. '다시 시도'를 눌러 현재 상태를 확인해 주세요."
+      : !choice ? "선택을 저장했는지 확인하지 못했습니다. 위에 표시된 현재 상태를 확인해 주세요."
       : choice.agreed !== agreed ? "다른 화면에서 이미 동의했습니다. 그만두려면 '동의 철회'를 눌러 주세요."
       : agreed ? "동의를 저장했습니다. 지금 처리 중인 메시지에도 적용될 수 있습니다."
       : "선택을 저장했습니다. 동의를 받아 저장한 민감정보는 남아 있지 않습니다.";
@@ -1368,10 +1374,15 @@ function openMemories() {
     append(consent, "p", "동의 여부를 불러오는 중입니다.");
     try {
       showConsent(await readConsent());
+      return true;
     } catch {
       consent.replaceChildren();
       append(consent, "p", "동의 여부를 불러오지 못했습니다.");
-      append(consent, "button", "다시 시도", "outline").onclick = loadConsent;
+      append(consent, "button", "다시 시도", "outline").onclick = () => {
+        consentNotice.textContent = "";
+        loadConsent();
+      };
+      return false;
     }
   }
 
@@ -1397,7 +1408,7 @@ function openMemories() {
       remove.disabled = true;
       listNotice.textContent = "";
       try {
-        await changeMemory(api(memoryPath + "/" + item.memory_id, {method:"DELETE"}));
+        await changeMemory(memoryApi(memoryPath + "/" + item.memory_id, {method:"DELETE"}));
       } catch (error) {
         // 404는 이미 지웠거나 기간이 끝났다는 뜻이다.
         if (error.status !== 404) {
@@ -1425,7 +1436,7 @@ function openMemories() {
     let items;
     try {
       await memoryWork;
-      ({items} = await api(memoryPath));
+      ({items} = await memoryApi(memoryPath));
     } catch {
       if (request !== latest) return;
       summary.textContent = "기억을 불러오지 못했습니다.";

@@ -1185,6 +1185,97 @@ def test_withdrawn_memories_never_reappear_while_requests_are_pending(memories):
     expect(panel).to_contain_text("저장된 기억이 없습니다")
 
 
+def test_list_requested_before_withdrawal_is_ignored_when_it_arrives_late(memories):
+    from playwright.sync_api import expect
+
+    page, server = memories
+    listing = ("GET", "/runs/memory")
+    server["consent"] = {"agreed": True, "decided_at": "2026-12-28T01:00:00Z"}
+    server["items"] = [saved("m1", "가상 알레르기", sensitive=True), saved("m2", "가상 취향")]
+    page.on("dialog", lambda dialog: dialog.accept())
+    server["holding"].add(listing)
+    page.get_by_role("button", name="기억", exact=True).click()
+    panel = page.get_by_role("dialog")
+    withdraw = panel.get_by_role("button", name="동의 철회")
+    expect(withdraw).to_be_visible()
+    page.wait_for_timeout(100)
+    server["holding"].clear()
+    withdraw.click()
+    expect(panel.locator("li")).to_have_count(1)
+    with page.expect_response("**/runs/memory"):
+        server["held"].pop()()
+    page.wait_for_timeout(100)
+    expect(panel.locator("li")).to_have_count(1)
+    expect(panel).not_to_contain_text("가상 알레르기")
+
+
+def test_unanswered_delete_does_not_block_the_screen_forever(memories):
+    from playwright.sync_api import expect
+
+    page, server = memories
+    server["items"] = [saved("m1", "가상 취향")]
+    page.on("dialog", lambda dialog: dialog.accept())
+    opener = page.get_by_role("button", name="기억", exact=True)
+    opener.click()
+    panel = page.get_by_role("dialog")
+    expect(panel.locator("li")).to_have_count(1)
+    # 제한 시간을 기다리지 않고 시험이 정한 때에 끝낸다.
+    page.evaluate("""() => {
+      window.limits = [];
+      AbortSignal.timeout = ms => {
+        const limit = new AbortController();
+        window.limits.push([ms, limit]);
+        return limit.signal;
+      };
+    }""")
+    server["holding"].add(("DELETE", "/runs/memory/m1"))
+    with page.expect_request("**/runs/memory/m1"):
+        panel.locator("li").get_by_role("button").click()
+    page.keyboard.press("Escape")
+    opener.click()
+    expect(panel).to_contain_text("동의 여부를 불러오는 중입니다")
+    assert page.evaluate("limits.length === 1 && limits[0][0] > 0")
+    page.evaluate("limits[0][1].abort()")
+    expect(panel.get_by_role("button", name="동의", exact=True)).to_be_visible()
+    expect(panel.locator("li")).to_have_count(1)
+
+
+def test_unknown_consent_is_not_described_as_shown(memories):
+    from playwright.sync_api import expect
+
+    page, server = memories
+    consent = "/runs/memory/sensitive-consent"
+    page.locator("#consentPrompt").click()
+    panel = page.get_by_role("dialog")
+    agree = panel.get_by_role("button", name="동의", exact=True)
+    expect(agree).to_be_visible()
+    server["lost"].update({("PUT", consent), ("GET", consent)})
+    agree.click()
+    expect(panel).to_contain_text("'다시 시도'를 눌러 현재 상태를 확인해 주세요")
+    expect(panel).not_to_contain_text("위에 표시된")
+    server["lost"].clear()
+    panel.get_by_role("button", name="다시 시도").click()
+    expect(panel).to_contain_text("동의함")
+
+
+def test_stale_answer_does_not_ask_again_after_a_choice_in_another_tab(memories):
+    from playwright.sync_api import expect
+
+    page, server = memories
+    server["holding"].add(("GET", "/runs/memory/sensitive-consent"))
+    with page.expect_request("**/sensitive-consent"):
+        reload_playground(page)
+    page.wait_for_timeout(100)
+    server["holding"].clear()
+    server["consent"] = {"agreed": True, "decided_at": "2026-12-29T01:00:00Z"}
+    page.get_by_role("button", name="기억", exact=True).click()
+    expect(page.get_by_role("dialog")).to_contain_text("동의함")
+    with page.expect_response("**/sensitive-consent"):
+        server["held"].pop()()
+    page.wait_for_timeout(100)
+    expect(page.locator("#consentPrompt")).to_be_hidden()
+
+
 def test_refusal_does_not_erase_memories_agreed_to_in_another_tab(memories):
     from playwright.sync_api import expect
 
