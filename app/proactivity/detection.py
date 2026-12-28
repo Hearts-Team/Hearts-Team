@@ -130,6 +130,8 @@ def read_all(events: Iterable[Event]) -> tuple[list[Notice], list[Unreadable]]:
     return notices, failures
 
 
+# 광고를 보내는 쪽이 글의 맨 앞에 적는 표시.
+AD_LABEL = "(광고)"
 # 광고를 보낼 때 함께 적는 수신거부 안내. 본문에 흔히 쓰는 표현만 둔다.
 OPT_OUT = ("수신거부", "수신 거부", "unsubscribe")
 
@@ -157,7 +159,7 @@ class Skipped:
 def _declared_ad(event: Event) -> bool:
     """보낸 쪽이 광고라고 밝혔는가. 단어가 들어 있는 것만으로는 판단하지 않는다."""
     texts = [value for _, value in _fields(event.payload) if isinstance(value, str)]
-    return any(text.lstrip().startswith("(광고)") for text in texts) and any(
+    return any(text.lstrip().startswith(AD_LABEL) for text in texts) and any(
         phrase in text.lower() for text in texts for phrase in OPT_OUT
     )
 
