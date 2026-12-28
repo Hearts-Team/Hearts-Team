@@ -481,6 +481,33 @@ def test_a_guessed_overlap_is_not_stated_as_certain(service):
     assert proposal.message == "내일(9일) 오후 3시 영화 관람이 저녁 약속과 겹칠 수 있어요."
 
 
+def test_calendar_offer_skips_touching_events_and_keeps_the_first_conflict(service):
+    judge = service()
+    one = message(
+        "가상 수업",
+        "9 15:00",
+        source="notification",
+        event_type="notification",
+        resource_id="own",
+        revision="r1",
+    )
+    first = event("상담", "9 15:20", "9 16:00").model_copy(update={"revision": "r2"})
+    calendar = synced(
+        NOW,
+        booked(one),
+        event("점심", "9 14:00", "9 15:00"),
+        event("산책", "9 15:30", "9 16:00"),
+        first,
+        MEETING,
+        period=("9 15:00", "9 15:30"),
+    )
+    proposal = asyncio.run(judge.evaluate_calendar(one, calendar, until=at("9 13:00")))
+    assert first.title in proposal.message
+    assert inspect(judge, proposal).conflict == ConflictRef(
+        account_id=calendar.account_id, event_id=first.event_id, revision=first.revision
+    )
+
+
 def test_a_conflict_is_chosen_over_a_deadline(service):
     both = message("가상치과 예약", "9 15:00", deadline="9 12:00")
     proposal = receive(service(), both)

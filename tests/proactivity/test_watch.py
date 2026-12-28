@@ -322,6 +322,21 @@ def test_deadline_is_noticed_once_when_it_comes_near(inbox, watcher, clock):
     assert found(watcher) == []
 
 
+def test_deadline_does_not_need_mail_collection_until_a_reply_is_late(
+    inbox, watcher, clock, monkeypatch
+):
+    add(inbox, "서류 제출", NEW, at=NOW, deadline=TOMORROW)
+    add(inbox, "견적 부탁", NEW, at=NOW + HOUR, facts=WAITING)
+    clock.now = TOMORROW
+
+    def unavailable(*args):
+        raise RuntimeError("소식 수집 상태를 알 수 없음")
+
+    monkeypatch.setattr(watcher, "unfinished", unavailable)
+    watcher.check_time(unavailable)
+    assert found(watcher) == [(Kind.DUE, Verdict.RAISED, "서류 제출", None)]
+
+
 def test_short_deadline_is_not_repeated_right_away(inbox, watcher, clock):
     add(inbox, "오늘 18시까지", NEW, at=NOW, deadline=NOW + 6 * HOUR)
     check_time(watcher)
