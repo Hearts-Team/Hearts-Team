@@ -73,7 +73,10 @@ async def build_context(
             for i, m in enumerate(usable, 1)
         ],
     }
-    messages = [SystemMessage(SELECT_PROMPT), HumanMessage(json.dumps(request, ensure_ascii=False))]
+    messages = [
+        SystemMessage(SELECT_PROMPT),
+        HumanMessage(json.dumps(request, ensure_ascii=False, separators=(",", ":"))),
+    ]
     selection = await gateway.structured(
         role=ModelRole.MEMORY_SELECT,
         schema=Selection,
