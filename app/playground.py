@@ -4,7 +4,7 @@ import os
 import re
 import secrets
 from collections.abc import Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from functools import cache
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -48,6 +48,7 @@ from app.core.logging import log_key_id
 from app.core.playground_sessions import PlaygroundSessions
 from app.core.server_logging import protect_server_logs
 from app.developer_openapi import SCHEMA_PATH, Config, developer_schema
+from app.integration import google_login
 from app.integration.connectors import schedule
 from app.integration.connectors import search as search_provider
 from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
@@ -148,6 +149,12 @@ def install_playground(
         async def database_error(request: Request, exc: SQLAlchemyError):
             return unavailable()
 
+    google = google_login.GoogleLogin.from_env() if engine is not None else None
+    if google is not None:
+        app.include_router(
+            google_login.login_router(google, engine, google_login.google_signing_key())
+        )
+
     if not shared:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
 
@@ -173,6 +180,9 @@ def install_playground(
 
         if path == "/logout" and request.method == "POST":
             return sessions.logout(request)
+        if google is not None and path == google_login.PATH and request.method == "POST":
+            # 키가 없는 앱이 키를 받는 경로다. Google ID 토큰은 경로 안에서 확인한다.
+            return await call_next(request)
         key_id = None
         if api or (path == "/login" and request.method == "POST"):
             if engine is None:
@@ -322,7 +332,8 @@ def install_playground(
     @asynccontextmanager
     async def playground_lifespan(app: FastAPI):
         try:
-            async with lifespan(app) as state:
+            async with AsyncExitStack() as stack:
+                state = await stack.enter_async_context(lifespan(app))
                 yield state
         finally:
             if engine is not None:
