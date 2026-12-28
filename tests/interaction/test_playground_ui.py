@@ -13,10 +13,18 @@ WEB = Path(__file__).resolve().parents[2] / "app" / "web"
 pytestmark = pytest.mark.skipif(not os.getenv("HEARTS_CHROMIUM_TESTS"), reason="needs Chromium")
 
 
-@pytest.fixture
-def playground():
+@pytest.fixture(scope="module")
+def browser():
     from playwright.sync_api import sync_playwright
 
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        yield browser
+        browser.close()
+
+
+@pytest.fixture
+def playground(browser):
     view = {"run_id": "r1", "status": "running"}
     decisions = []
     errors = []
@@ -52,9 +60,9 @@ def playground():
         else:
             route.abort()
 
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
-        page = browser.new_page(viewport={"width": 390, "height": 844})
+    # 브라우저는 함께 쓰지만 저장소와 쿠키는 시험마다 새 컨텍스트에 둔다.
+    with browser.new_context(viewport={"width": 390, "height": 844}) as context:
+        page = context.new_page()
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.route("**/*", respond)
         # 테스트가 지정한 순서대로만 이벤트를 보낸다. 실제 서버나 외부 링크에 접속하지 않는다.
@@ -73,7 +81,6 @@ def playground():
         page.goto("https://playground.example.invalid/")
         page.locator("#connection.ready").wait_for()
         yield page, view, decisions
-        browser.close()
     assert not errors
 
 

@@ -42,6 +42,17 @@ uv run --locked pytest -q tests/runtime/test_routing.py::test_auto_role_override
 
 Runtime 테스트에 필요한 [공통 픽스처](../tests/runtime/conftest.py)는 테스트 함수의 인자로 받습니다. 여러 파일에서 쓰는 준비 코드는 [가상 도구와 모델](../tests/runtime/run_helpers.py), [HTTP 요청과 응답](../tests/runtime/api_helpers.py), [OpenAI 응답 대역](../tests/runtime/openai_helpers.py), [강제 종료 시험 서버](../tests/runtime/crash_server.py)에서 가져옵니다.
 
+PostgreSQL이 필요한 시험은 `db test`로 실행합니다. `--workers N`을 붙이면 독립된 PostgreSQL을 N개 켜고 시험을 나눠 동시에 실행합니다.
+
+```bash
+uv run --locked python -m tools.memory_lab db test --workers 4 -- -m runtime_db tests/runtime
+```
+
+- `--workers`는 `--` 앞에 적습니다. DB마다 메모리를 쓰므로 기본값은 1입니다. 메모리에 여유가 있을 때만 늘립니다.
+- 작업자마다 자기 DB만 쓰므로 서로의 기록을 읽거나 지우지 않습니다. 작업자가 도중에 죽으면 새로 띄우지 않고 실패로 끝냅니다.
+- 끝나거나 중단되면 켠 DB를 모두 지웁니다. 지우지 못한 DB는 각각 `db down --state` 명령으로 안내합니다.
+- 시험이 끝나면 지우는 DB라서 디스크 기록을 기다리지 않게 설정합니다. `db up`과 Playground의 DB에는 적용하지 않습니다.
+
 전체 회귀 검사, Ruff 전체 검사, PostgreSQL 통합·백업 복원, 브라우저 검사와 Docker 빌드는 [Backend CI](../.github/workflows/ci.yml)에 맡깁니다. 실패를 재현할 때는 실패한 사례부터 실행합니다.
 
 | CI 작업 | 검사 범위 |
@@ -217,7 +228,7 @@ uv run --locked python -m tools.memory_lab db down --state "$STATE"
 - `pilot --run "$RUN"`은 가상 인물 세 명에게 같은 질문을 하고 `hearts`, `none`, `recent`의 답을 관측합니다. 답변도 대역이 만들며, 요약은 `$RUN/report/mc21.json`에 남습니다. 근거가 답변 요청에 도착하지 않거나 세 답이 서로 다르지 않으면 1로 끝납니다.
 - `grade --input "$RUN/data" --run "$RUN/hearts"`는 제품을 다시 부르지 않고 관측을 정답과 비교합니다. 점수는 `report/scores.jsonl`, 최초 실패 단계는 `report/mc05.json`에 남습니다. 제품의 실패를 찾아도 0으로 끝나고, 채점 자료가 잘못됐으면 2로 끝납니다. DB가 필요 없습니다.
 - 관측은 `$RUN/observed/trace.jsonl`, 사례별 결과는 `$RUN/report/mc03.json`에 남습니다. 재생에 문제가 있으면 1, 입력이나 DB가 잘못됐으면 2로 끝납니다.
-- DB가 필요한 시험은 `uv run --locked python -m tools.memory_lab db test -- tests/memory/lab`로 실행합니다. 새 DB를 켜고 시험이 끝나면 지웁니다. 건너뛴 시험이 있으면 실패합니다. 일반 `pytest`는 `memory_db` 표시가 있는 시험을 제외합니다.
+- DB가 필요한 시험은 `uv run --locked python -m tools.memory_lab db test -- tests/memory/lab`로 실행합니다. 새 DB를 켜고 시험이 끝나면 지웁니다. 나눠 실행하는 `--workers`는 [테스트](#테스트)를 참고하세요. 건너뛴 시험이 있으면 실패합니다. 일반 `pytest`는 `memory_db` 표시가 있는 시험을 제외합니다.
 
 ### 기억 장면 비교
 
