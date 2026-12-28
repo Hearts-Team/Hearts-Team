@@ -13,7 +13,7 @@ from app.contracts import Memory, PreferenceAnswer
 from app.main import create_app
 from app.memory.extraction import SEOUL
 from app.memory.personalization import remember_answer
-from app.memory.store import MemoryStore
+from app.memory.store import MemoryStore, SensitiveConsent
 from tests.memory.lab.test_memory_list import ME, PATH, on_server, shown
 from tests.runtime.api_helpers import HOST, local_client, shared_proxy, web
 from tools.memory_lab import db
@@ -163,6 +163,25 @@ def test_answers_sent_together_leave_the_latest(database, monkeypatch, newer_fir
         assert list(shown(client)) == [NEW]
         # 같은 시각의 다른 답은 먼저 저장한 답을 바꾸지 않는다.
         send(client, "first", SECOND)
+        assert list(shown(client)) == [NEW]
+
+
+def test_an_old_answer_edited_during_the_save_is_still_replaced(database, monkeypatch):
+    remember = MemoryStore.remember
+
+    async def edited_meanwhile(self, *args, **kwargs):
+        saved = await remember(self, *args, **kwargs)
+        for key, memory in (await self.load()).items():
+            if memory.text == USUAL:
+                edited = memory.model_copy(update={"text": "늘 가던 곳이 편해"})
+                assert await self.replace(key, edited, sensitive=False, consent=SensitiveConsent())
+        return saved
+
+    with local_client() as client:
+        send(client, "first", FIRST)
+        with monkeypatch.context() as patch:
+            patch.setattr(MemoryStore, "remember", edited_meanwhile)
+            send(client, "second", SECOND)
         assert list(shown(client)) == [NEW]
 
 

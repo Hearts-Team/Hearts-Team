@@ -103,28 +103,31 @@ async def remember_answer(
         source=prefix + at.isoformat(),
         about_user=True,
     )
+
+    def answered(other: Memory) -> datetime:
+        return datetime.fromisoformat(other.source.removeprefix(prefix))
+
+    async def load() -> dict[str, Memory]:
+        found = await memories.load()
+        return {key: other for key, other in found.items() if other.source.startswith(prefix)}
+
     async with _locks.setdefault((memories.store, memories.namespace), asyncio.Lock()):
-        stored = {
-            key: other
-            for key, other in (await memories.load()).items()
-            if other.source.startswith(prefix)
-        }
-        times = {
-            key: datetime.fromisoformat(other.source.removeprefix(prefix))
-            for key, other in stored.items()
-        }
-        saved = 0
+        stored = await load()
+        changed = False
         # 이미 있는 답을 다시 쓰면 수정 시각이 바뀌어 이 기억을 근거로 만든 제안이 닫힌다.
         if memory not in stored.values():
             # 시각이 같은 다른 답은 먼저 저장한 쪽을 남긴다. 다시 보낸 요청이 결과를 뒤집지 않는다.
-            if any(at <= other for other in times.values()):
+            if any(at <= answered(other) for other in stored.values()):
                 return False
             # 늦게 올라온 답이 그사이 대화에서 한 말보다 최신으로 보이지 않게 고른 시각으로 정렬한다.
             result = await memories.remember(
                 uuid5(answer.question_id, at.isoformat()), [memory], said_at=min(at, now)
             )
-            saved = result.count
-        older = [key for key, other in times.items() if other < at]
-        if len(await memories.forget(older)) != len(older):
-            raise RuntimeError("이전 답을 지웠는지 확인하지 못했습니다.")
-        return bool(saved or older)
+            changed = result.count > 0
+        # 목록에서 고친 기억은 키가 바뀐다. 읽은 뒤에 고친 이전 답도 남지 않게 다시 읽으며 지운다.
+        while older := [key for key, other in stored.items() if answered(other) < at]:
+            if len(await memories.forget(older)) != len(older):
+                raise RuntimeError("이전 답을 지웠는지 확인하지 못했습니다.")
+            changed = True
+            stored = await load()
+        return changed

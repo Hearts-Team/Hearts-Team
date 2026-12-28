@@ -116,7 +116,7 @@ class ProposalClosed(Exception):
 
 
 class Draft(Contract, frozen=True):
-    """열린 제안에만 있는 글과 근거. 제안을 닫으면 통째로 지운다."""
+    """끝나지 않은 제안에만 있는 글과 근거. 제안을 닫으면 통째로 지운다."""
 
     message: str
     request: str
@@ -129,6 +129,7 @@ class Draft(Contract, frozen=True):
 
 class Item(Contract, frozen=True):
     proposal_id: UUID
+    # draft가 남은 accepted는 실행을 시작했는지 아직 저장하지 못한 제안이다.
     state: Literal["open", "accepted", "dismissed", "closed"] = "open"
     changed_at: AwareDatetime
     # 근거 키의 해시. 닫은 뒤에도 같은 근거로 다시 제안하지 않기 위해 남긴다.
@@ -326,7 +327,13 @@ class MemoryProposals:
                 return item.run_id
             if item.draft is None:
                 raise ProposalClosed
-            run_id = await start(item.draft.request)
+            # 시작하기 전에 적는다. 결과를 저장하지 못한 채 서버가 다시 켜져도 두 번 실행하지 않는다.
+            await self._save(record.replace(item.model_copy(update={"state": "accepted"})))
+            try:
+                run_id = await start(item.draft.request)
+            except Exception:
+                await self._save(record)
+                raise
             await self._save(record.replace(item.end("accepted", self.clock(), run_id)))
             return run_id
 
@@ -423,6 +430,12 @@ class MemoryProposals:
             return []
         return await Agenda(self.storage.store, scope).entries(period)
 
+    async def _entries(self, scope: Scope, day: date) -> dict[str, AgendaEntry]:
+        # 날짜로 자른다. 지금부터 세면 시간이 흐르는 것만으로 일정이 바뀐 것처럼 보인다.
+        start = datetime.combine(day, time.min, SEOUL)
+        period = TimeWindow(start=start, end=start + timedelta(days=SCHEDULE_DAYS))
+        return {str(entry.event_id): entry for entry in await self._schedule(scope, period)}
+
     async def _snapshot(self, scope: Scope) -> _Snapshot:
         now = self.clock().astimezone(SEOUL)
         versions: dict[str, str] = {}
@@ -432,16 +445,12 @@ class MemoryProposals:
             for key, memory in active.items()
             if not key.startswith(SENSITIVE) and memory.about_user
         }
-        # 날짜로 자른다. 지금부터 세면 시간이 흐르는 것만으로 일정이 바뀐 것처럼 보인다.
-        start = datetime.combine(now.date(), time.min, SEOUL)
-        period = TimeWindow(start=start, end=start + timedelta(days=SCHEDULE_DAYS))
-        entries = await self._schedule(scope, period)
         return _Snapshot(
             scope=scope,
             at=now,
             memories=memories,
             versions={key: versions[key] for key in memories},
-            entries={str(entry.event_id): entry for entry in entries},
+            entries=await self._entries(scope, now.date()),
         )
 
     async def _settle(self, record: ProposalRecord) -> tuple[ProposalRecord, _Snapshot]:
@@ -456,7 +465,11 @@ class MemoryProposals:
             elif run := self._started(record.scope, item.proposal_id):
                 # 실행을 시작한 뒤 수락을 저장하지 못했다.
                 items.append(item.end("accepted", now, run.id))
-            elif now >= item.draft.expires_at or not snapshot.supports(item.draft):
+            elif (
+                item.state == "accepted"  # 시작했는지 알 수 없다.
+                or now >= item.draft.expires_at
+                or not snapshot.supports(item.draft)
+            ):
                 items.append(item.end("closed", now))
             else:
                 items.append(item)
@@ -553,11 +566,28 @@ class MemoryProposals:
             self.storage.store, Evidence(scope=basis.scope, versions=basis.versions), self.clock
         )
         sent: Collection[int] = ()
+        plans: Collection[int] = ()
+
+        async def planned() -> set[int]:
+            """처음 읽은 일정 중 그대로 남아 있는 것의 번호."""
+            if not events:
+                return set()
+            entries = await self._entries(basis.scope, basis.at.date())
+            return {
+                i
+                for i, key in enumerate(events)
+                if key in entries and entries[key].revision == basis.entries[key].revision
+            }
+
+        async def verify() -> None:
+            await evidence.verify()
+            if not (await planned()).issuperset(plans):
+                raise MemoryReduced
 
         async def messages():
-            # 전송을 기다리는 동안 빠진 기억의 번호를 다른 기억에 주지 않는다.
-            nonlocal sent
-            sent = await evidence.positions()
+            # 전송을 기다리는 동안 빠진 기억이나 일정의 번호를 다른 것에 주지 않는다.
+            nonlocal sent, plans
+            sent, plans = await evidence.positions(), await planned()
             if not sent:
                 raise MemoryReduced
             lines = [f"오늘: {korean_day(basis.at.date())} {basis.at:%H:%M}", "도구:"]
@@ -568,13 +598,13 @@ class MemoryProposals:
                 f"{i + 1}. {' '.join(basis.memories[keys[i]].text.split())}" for i in sorted(sent)
             ]
             lines.append("일정:")
-            for number, key in enumerate(events, 1):
-                entry = basis.entries[key]
+            for i in sorted(plans):
+                entry = basis.entries[events[i]]
                 at = _starts(entry).astimezone(SEOUL)
                 due = " 마감" if entry.deadline else ""
                 # 제목에는 제어 문자가 없으므로 한 줄이다.
-                lines.append(f"{number}. {korean_day(at.date())} {at:%H:%M}{due} {entry.title}")
-            if not events:
+                lines.append(f"{i + 1}. {korean_day(at.date())} {at:%H:%M}{due} {entry.title}")
+            if not plans:
                 lines.append("없음")
             return [SystemMessage(RULES), HumanMessage("\n".join(lines))]
 
@@ -598,7 +628,7 @@ class MemoryProposals:
                     schema=ProposalChoice,
                     messages=messages,
                     max_tokens=PROPOSE_MAX_TOKENS,
-                    budget=WaitBudget(verify_send=evidence.verify),
+                    budget=WaitBudget(verify_send=verify),
                 )
         finally:
             capacity.release(slot)
@@ -611,7 +641,7 @@ class MemoryProposals:
         if (
             not memories
             or not memories.issubset(sent)
-            or not schedule.issubset(range(len(events)))
+            or not schedule.issubset(plans)
             or not 0 < len(message) <= MESSAGE_LIMIT
             or not 0 < len(request) <= REQUEST_LIMIT
             or SECRET.search(message)

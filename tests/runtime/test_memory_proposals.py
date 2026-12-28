@@ -342,6 +342,45 @@ def test_a_memory_deleted_during_the_check_is_not_used(lab):
     asyncio.run(scenario())
 
 
+def test_an_appointment_deleted_before_sending_is_not_sent(lab):
+    async def scenario():
+        async with lab(offer([1], [1]), offer([1], [2])) as one:
+            gone = appointment("지운 모임", NOW + timedelta(days=2))
+            kept = appointment("가상 모임", NOW + timedelta(days=3))
+            await one.remember(said("금요일마다 모임이 있어"))
+            reads = [[gone, kept], [kept]]
+
+            async def schedule(scope, period):
+                return reads.pop(0) if len(reads) > 1 else reads[0]
+
+            one.service._schedule = schedule
+            # 첫 답의 1번은 지운 일정이라 버린다. 남은 일정의 번호는 바뀌지 않는다.
+            assert await one.check() == ()
+            assert "지운 모임" not in one.model.sent[0]
+            assert "\n2. 2030-04-11 목요일 12:00 가상 모임" in one.model.sent[0]
+
+    asyncio.run(scenario())
+
+
+def test_an_appointment_changed_during_the_answer_drops_it(lab):
+    async def scenario():
+        async with lab(offer([1]), offer([1], [1])) as one:
+            plan = appointment("가상 모임", NOW + timedelta(days=2))
+            one.events = [plan]
+            await one.remember(said("금요일마다 모임이 있어"))
+            one.model.ready.clear()
+            assert (await one.read()).checking
+            await until(lambda: one.model.sent)
+            one.events = [plan.model_copy(update={"revision": uuid4(), "title": "옮긴 모임"})]
+            one.model.ready.set()
+            assert await one.finished() == ()
+            one.now += timedelta(seconds=60)
+            assert len(await one.check()) == 1
+            assert "옮긴 모임" in one.model.sent[1]
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("end", ["dismissed", "accepted", "closed"])
 def test_an_ended_item_never_returns_for_the_same_evidence(lab, end):
     async def scenario():
@@ -464,8 +503,12 @@ def test_a_run_started_before_a_lost_save_is_found_again(lab, monkeypatch):
                 )
                 return run_id
 
+            save = one.service._save
+
             async def lost(record):
-                raise ConnectionError
+                if runs:
+                    raise ConnectionError
+                await save(record)
 
             with monkeypatch.context() as patch:
                 patch.setattr(one.service, "_save", lost)
@@ -476,6 +519,58 @@ def test_a_run_started_before_a_lost_save_is_found_again(lab, monkeypatch):
         async with lab(storage=one.storage, runs=runs, scope=one.scope) as again:
             await again.erased()
             assert await again.service.accept(again.scope, item.proposal_id, start) == run_id
+
+    asyncio.run(scenario())
+
+
+def test_an_accept_that_was_never_confirmed_does_not_run_again(lab, monkeypatch):
+    async def scenario():
+        async with lab(offer([1])) as one:
+            await one.remember(said("금요일마다 모임이 있어"))
+            (item,) = await one.check()
+            save, started = one.service._save, []
+
+            async def lost(record):
+                if started:
+                    raise ConnectionError
+                await save(record)
+
+            async def start(request):
+                started.append(request)
+                return uuid4()
+
+            with monkeypatch.context() as patch:
+                patch.setattr(one.service, "_save", lost)
+                with pytest.raises(ConnectionError):
+                    await one.service.accept(one.scope, item.proposal_id, start)
+        # 그 실행은 이미 끝나 기록이 지워졌다.
+        async with lab(storage=one.storage, scope=one.scope) as again:
+            await again.erased()
+            with pytest.raises(ProposalClosed):
+                await again.service.accept(again.scope, item.proposal_id, start)
+            assert started == [REQUEST]
+
+    asyncio.run(scenario())
+
+
+def test_a_request_that_could_not_start_stays_open(lab):
+    async def scenario():
+        async with lab(offer([1])) as one:
+            await one.remember(said("금요일마다 모임이 있어"))
+            (item,) = await one.check()
+            run_id = uuid4()
+
+            async def full(request):
+                raise RuntimeError
+
+            async def start(request):
+                return run_id
+
+            with pytest.raises(RuntimeError):
+                await one.service.accept(one.scope, item.proposal_id, full)
+            assert (await one.read()).items == (item,)
+            assert await one.service.accept(one.scope, item.proposal_id, start) == run_id
+            await one.erased()
 
     asyncio.run(scenario())
 
