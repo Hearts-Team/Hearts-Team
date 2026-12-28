@@ -437,7 +437,7 @@ def test_guard_and_parallel_limit(send):
         send.assert_not_called()
         results = await asyncio.gather(*(search.ainvoke({"query": t}) for t in ("가", "나")))
         assert any("한도" in item for item in results)
-        assert any('{"sources": []}' == item for item in results)
+        assert [json.loads(item) for item in results if item.startswith("{")] == [{"sources": []}]
         send.assert_awaited_once()
         assert [u.status for u in updates] == ["searching", "empty"]
         assert updates[0].query == updates[1].query

@@ -32,6 +32,18 @@ def calculate(goal: str) -> str | None:
     return str(operations[match[2]](int(match[1]), int(match[3])))
 
 
+def local_answer(goal: str) -> str | None:
+    """검색을 생략할 수 있는 말보다 좁게, 요청이나 사실이 없는 한마디만 허용한다."""
+    match goal.strip().rstrip(".!~"):
+        case "안녕하세요" | "안녕하십니까":
+            return "안녕하세요! 무엇을 도와드릴까요?"
+        case "반가워요":
+            return "저도 반가워요!"
+        case "감사합니다" | "고마워요" | "고맙습니다":
+            return "천만에요!"
+    return calculate(goal)
+
+
 def next_turn(
     routes: ModelRoutes | None, goal: str, state: AgentState, *, executed_tools: int
 ) -> tuple[ModelRole, int | None]:
