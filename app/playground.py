@@ -4,7 +4,7 @@ import os
 import re
 import secrets
 from collections.abc import Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from functools import cache
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -46,17 +46,19 @@ from app.core.logging import log_key_id
 from app.core.playground_sessions import PlaygroundSessions
 from app.core.server_logging import protect_server_logs
 from app.developer_openapi import SCHEMA_PATH, Config, developer_schema
+from app.integration import google_login
 from app.integration.connectors import search as search_provider
 from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
 from app.interaction import phone, web_search
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_DESCRIPTION
 from app.memory import conversation
+from app.runtime import mobile
 from app.runtime.check_requests import CheckProviders
 from app.runtime.clarification import QUESTION_RULES, ask_user
 from app.runtime.demo import get_schedule
 from app.runtime.graph import SYSTEM_PROMPT
-from app.runtime.router import check_router, lifespan, router
+from app.runtime.router import check_router, lifespan, mobile_router, router
 
 WEB = Path(__file__).with_name("web")
 SCOPES = UUID("7d0f5c1e-5a0b-4f0e-9b57-3c1d6d1f2a84")
@@ -144,6 +146,12 @@ def install_playground(
         async def database_error(request: Request, exc: SQLAlchemyError):
             return unavailable()
 
+    google = google_login.GoogleLogin.from_env() if engine is not None else None
+    if google is not None:
+        app.include_router(
+            google_login.login_router(google, engine, google_login.google_signing_key())
+        )
+
     if not shared:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
 
@@ -159,6 +167,9 @@ def install_playground(
 
         if path == "/logout" and request.method == "POST":
             return sessions.logout(request)
+        if google is not None and path == google_login.PATH and request.method == "POST":
+            # 키가 없는 앱이 키를 받는 경로다. Google ID 토큰은 경로 안에서 확인한다.
+            return await call_next(request)
         key_id = None
         if api or (path == "/login" and request.method == "POST"):
             if engine is None:
@@ -176,6 +187,7 @@ def install_playground(
                 return sessions.login(request, key.id)
             request.state.log_key_id = log_key_id(key.id)
             request.state.usage_key_id = usage_id(key.id)
+            request.state.mobile_api = True
             identity = ("api", key.owner)
         elif user := request.headers.get("x-hearts-user"):
             # Nginx는 Basic 인증을 거친 경로에만 이 헤더를 설정한다.
@@ -213,7 +225,19 @@ def install_playground(
             and str(session_key_id) == team_usage_key_id
         )
         request.state.scope = scope_for(*identity)
-        return await call_next(request)
+        path = request.url.path
+        mobile_body = request.method == "POST" and (
+            path.endswith(("/mobile", "/steer")) or "x-mobile-token" in request.headers
+        )
+        if mobile_body:
+            size = request.headers.get("content-length", "")
+            if not size.isdecimal() or len(size) > 8 or int(size) > 48 * 1024:
+                return JSONResponse({"detail": "요청 크기를 확인하세요."}, status_code=413)
+        response = await call_next(request)
+        # FastAPI의 기본 오류에는 거절한 화면과 입력값이 포함될 수 있다.
+        if response.status_code == 422 and mobile_body:
+            return JSONResponse({"detail": "모바일 요청 형식을 확인하세요."}, status_code=422)
+        return response
 
     @app.middleware("http")
     async def check_access(request: Request, call_next):
@@ -271,6 +295,7 @@ def install_playground(
             "bedrock_model": model_id,
             "system_prompt": SYSTEM_PROMPT + QUESTION_RULES,
             "tools": tools,
+            "mobile_use": mobile.SUPPORT if mobile.enabled(request) else None,
             "browser": {
                 "max_steps": MAX_BROWSER_STEPS,
                 "max_model_calls": MAX_BROWSER_MODEL_CALLS,
@@ -291,12 +316,22 @@ def install_playground(
         )(personal_usage)
     endpoints.include_router(router)
 
+    demo = None
+    if shared and check_providers is None:
+        from app.interaction.booking_demo import configured_demo
+
+        demo = configured_demo(scope_for, app.state.phone, shared_api=engine is not None)
+        if demo:
+            check_providers = demo.providers
+
     # 두 경로가 동일한 실행 개수 제한과 종료 처리를 공유한다.
     @asynccontextmanager
     async def playground_lifespan(app: FastAPI):
         try:
-            async with lifespan(app) as state:
-                yield state
+            async with AsyncExitStack() as stack:
+                if demo:
+                    await stack.enter_async_context(demo.running())
+                yield await stack.enter_async_context(lifespan(app))
         finally:
             if engine is not None:
                 await run_in_threadpool(engine.dispose)
@@ -315,9 +350,12 @@ def install_playground(
                 503: {"description": "API 키 저장소 연결 실패"},
             },
         )
+        api.include_router(mobile_router)
         api.get("/config", response_model=Config, tags=["설정"], summary="서버 설정 조회")(config)
         api.include_router(endpoints)
-        # 대역을 명시적으로 주입한 인증 테스트만 사용한다. 기본 공용·웹 경로는 유지한다.
+        # 명시적으로 설정한 시연과 인증 테스트만 사용한다. 웹 세션에는 노출하지 않는다.
+        if demo:
+            api.include_router(demo.router())
         if check_providers is not None:
             app.state.check_providers = check_providers
             api.include_router(check_router)

@@ -87,7 +87,8 @@ context = await build_context(task, records, model, throttle_delays=BEDROCK_THRO
 result = await runtime.run(task, context=context)
 ```
 
-- `context`는 선택입니다. 생략하거나 고른 기억이 없으면 기존과 똑같이 실행합니다.
+- `build_context`는 사용자 본인의 기억(`about_user=true`)을 글자 수 합이 4,000자 이하일 때 고르지 않고 모두 넘깁니다. 나머지 기억은 모델이 업무에 필요한 것만 고릅니다. 본인 기억이 4,000자를 넘으면 본인 기억도 모델이 고릅니다. 본인 기억만 있고 한도 안이면 고르기 요청을 보내지 않습니다.
+- `context`는 선택입니다. 생략하거나 넘길 기억이 없으면 기존과 똑같이 실행합니다.
 - `context.scope`가 `task.scope`와 다르면 모델을 호출하기 전에 `ValueError`가 발생합니다.
 - 모델에는 `memories`의 `text`, `source`, `about_user`만 전달합니다. `preferences`와 `recent_messages`는 아직 사용하지 않습니다.
 - `throttle_delays`는 OpenAI 또는 Bedrock 요청 제한과 일시 장애가 발생했을 때 같은 모델을 다시 부르는 간격입니다. 생략하면 재시도하지 않습니다. [오류별 재시도 상한](development.md#모델-장애-복구)도 함께 적용합니다.
@@ -111,7 +112,7 @@ POST /runs → 저장된 기억 조회 ┬ 필요한 기억 고르기 ───�
 - 지워졌는지 확인하지 못하면 답하지 않고 `failed`로 마칩니다. 이전 버전이 저장한 대화에 지운 기억이 남아 있을 수 있으면 재시작하거나 승인해도 모델과 도구를 부르지 않고 `failed`로 마칩니다.
 - 기억은 Scope의 user_id, assistant_id, account_id가 모두 같을 때만 읽습니다. 공용 서버에서는 웹 로그인과 API 호출의 Scope가 달라 기억도 따로 저장됩니다.
 - 기억을 고르지 못하면 알레르기 같은 조건이 빠질 수 있으므로 답하지 않고 `failed`로 마칩니다. 저장만 실패하면 답변은 계속합니다.
-- 기억은 [실행 상태와 같은 DB](development.md#실행-상태-저장)에 저장합니다. 실행 기록과 달리 2시간이 지나도 지우지 않습니다. `runtime` 스키마는 백업에서 제외되므로 DB를 잃으면 기억도 복구할 수 없습니다.
+- 기억은 [실행 상태와 같은 DB](development.md#실행-상태-저장)에 저장합니다. 실행 기록과 달리 2시간이 지나도 지우지 않습니다. 유효 기간이 있는 기억은 기간이 끝난 뒤 다음 정리 때 지웁니다. `runtime` 스키마는 백업에서 제외되므로 DB를 잃으면 기억도 복구할 수 없습니다.
 - 고르기와 저장은 동시에 실행하며, 각각 첫 전송과 재시도를 합해 최대 30초까지 전송을 기다립니다. 이 시간은 상위 Agent의 대기 한도와 별도입니다. 이 모델 호출 최대 2회는 실행 이벤트와 토큰 합계에 포함하지 않습니다. 기억을 켜면 도구 판단과 일반 채팅의 출력 한도는 1,024토큰에서 4,096토큰으로 늘어납니다.
 
 ## 도구 추가
@@ -291,6 +292,8 @@ result = await runtime.run(task, on_event=events.append)
 예약 확정은 전화 결과의 `data.outcome`이 `CONFIRMED`일 때만 안내합니다. 사용자가 발신 전에 승인을 거절하거나 승인 시간이 지나면 도구가 실행되지 않아 도구 이벤트도 없습니다.
 
 ## Playground 실행 API
+
+[모바일 탐색 v1](mobile-use.md)은 개인 키로 인증한 공용 API에서 기본 제공됩니다. 기기에서 대상과 화면 공유를 확인한 실행에서만 사용합니다. [요청·응답 모델](../app/contracts/mobile_use.py)에 따라 `POST /api/runs`에 `mobile`을 넣고 `/mobile`로 화면과 명령을 주고받습니다. `/steer`에서 진행 중인 지시를 바꿉니다. 실행 조회와 같은 요청의 재접수 시 `mobile.intent_rev`는 최신 지시 버전입니다.
 
 `uv run --locked uvicorn app.playground:app --host 127.0.0.1 --port 8010 --no-proxy-headers`로 실행합니다.
 위 로컬 진입점은 인증이 없으므로 외부에 공개하거나 프록시로 연결하지 마세요.

@@ -24,7 +24,17 @@ def test_runs_share_their_own_config_auth_group(prefix):
     assert matching(prefix + "/runs/usage/team") == group
     assert matching(f"{prefix}/runs/activities/{RUN_ID}") == group
     run = f"{prefix}/runs/{RUN_ID}"
-    for suffix in ("", "/events", "/cancel", "/decision", "/answer", "/retry", "/steps/1"):
+    for suffix in (
+        "",
+        "/events",
+        "/cancel",
+        "/decision",
+        "/answer",
+        "/mobile",
+        "/steer",
+        "/retry",
+        "/steps/1",
+    ):
         assert matching(run + suffix) == group
 
     assert not matching(prefix + "/runs-other")
@@ -39,3 +49,19 @@ def test_key_management_stays_in_admin_group():
         matching("/developer/keys") == matching("/admin/developer/keys") == matching("/admin/runs")
     )
     assert len({matching(prefix + "/runs")[0] for prefix in ("", "/api", "/admin")}) == 3
+
+
+def test_booking_routes_use_only_the_api_key_group():
+    group = matching("/api/config")
+    for suffix in (
+        f"/devices/{RUN_ID}",
+        "/notifications",
+        f"/proposals/{RUN_ID}",
+        f"/proposals/{RUN_ID}/check",
+        "/pending",
+    ):
+        assert matching("/api" + suffix) == group
+        assert not matching(suffix)
+        assert not matching("/admin" + suffix)
+        assert not matching("/api" + suffix + "/other")
+    assert not matching("/api/proposals/invalid")

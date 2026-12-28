@@ -110,7 +110,7 @@ server {
     # 웹·API·관리자 모두 runs 하위 경로와 실행 ID 검증을 FastAPI에 맡긴다.
     # 키 관리 등 인증이 다른 기능은 runs 아래에 등록하지 않는다.
     # X-API-Key만 클라이언트 인증에 사용합니다. 키 관리 경로는 포함하지 않습니다.
-    location ~ "^/api/(?:config|phone-calls(?:/[0-9a-fA-F-]{36}(?:/(?:decision|end))?)?|runs(?:/[A-Za-z0-9_-]+)*)$" {
+    location ~ "^/api/(?:config|devices/[0-9a-fA-F-]{36}|notifications|proposals/[0-9a-fA-F-]{36}(?:/check)?|pending|phone-calls(?:/[0-9a-fA-F-]{36}(?:/(?:decision|end))?)?|runs(?:/[A-Za-z0-9_-]+)*)$" {
         auth_basic off;
         limit_req zone=hearts_dev burst=30 nodelay;
         proxy_pass http://127.0.0.1:8000;
@@ -137,6 +137,23 @@ server {
         proxy_set_header X-Hearts-User "";
         include /etc/nginx/hearts-proxy-key.conf;
         proxy_set_header Authorization "";
+    }
+
+    # 앱의 Google 로그인. 키가 없는 앱이 Google ID 토큰으로 개인 키를 받는다.
+    location = /api/auth/google {
+        limit_except POST { deny all; }
+        auth_basic off;
+        limit_req zone=hearts_login burst=5 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Cookie "";
     }
 
     # FastAPI가 로그인 화면을 제공하고 세션 쿠키를 검사한다.

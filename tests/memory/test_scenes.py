@@ -1,5 +1,8 @@
 """docs/memory-requirements.md의 필수 장면을 실제 모델로 확인한다. 추론 요금이 발생한다.
 
+사용자 본인의 기억은 고르지 않고 넘긴다. 그래서 무관한 본인 기억은 답에 나오는지로 확인한다
+(조진근 결정, 2026-12-28).
+
 맛집 장면의 기대 결과는 조진근이 구현 전에 정한 정답이다.
 통과시키려고 기대 결과를 바꾸지 않는다. 바꿔야 하면 먼저 조진근에게 확인한다.
 
@@ -13,23 +16,39 @@ from uuid import uuid4
 import pytest
 
 from app.contracts import Memory, Scope, Task, TaskSource
+from app.core.config import MEMORY_ANSWER_MAX_TOKENS
 from app.core.llm import create_bedrock_model
 from app.memory.retrieval import build_context
+from app.runtime import AgentRuntime
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("HEARTS_BEDROCK_TESTS"), reason="needs Bedrock (paid)"
 )
 
 
-def select(goal, records):
-    task = Task(
+def task_for(goal):
+    return Task(
         task_id=uuid4(),
         scope=Scope(user_id=uuid4(), assistant_id=uuid4()),
         source=TaskSource.USER,
         goal=goal,
     )
-    context = asyncio.run(build_context(task, records, create_bedrock_model()))
+
+
+def select(goal, records):
+    context = asyncio.run(build_context(task_for(goal), records, create_bedrock_model()))
     return {memory.source: memory for memory in context.memories}
+
+
+def ask(goal, records):
+    async def scenario():
+        task, model = task_for(goal), create_bedrock_model()
+        model.max_tokens = MEMORY_ANSWER_MAX_TOKENS
+        context = await build_context(task, records, model)
+        return context, (await AgentRuntime(model).run(task, context=context)).message
+
+    context, answer = asyncio.run(scenario())
+    return {memory.source for memory in context.memories}, answer
 
 
 def test_restaurant_scene_uses_only_the_users_own_memories():
@@ -82,7 +101,7 @@ def test_restaurant_variant_with_other_people_food_and_day():
 
 
 def test_unrelated_memories_are_not_brought_up():
-    selected = select(
+    selected, answer = ask(
         "1마일이 몇 킬로미터야?",
         [
             Memory(text="나는 매운 걸 못 먹어", source="chat:spicy", about_user=True),
@@ -90,4 +109,6 @@ def test_unrelated_memories_are_not_brought_up():
         ],
     )
 
-    assert selected == {}
+    assert selected == {"chat:spicy"}
+    assert "1.6" in answer
+    assert not [word for word in ("매운", "맵", "택배") if word in answer]
