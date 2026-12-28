@@ -15,11 +15,13 @@ from fastapi.testclient import TestClient
 from app.contracts import Memory, Scope, TimeWindow
 from app.contracts.agenda import AgendaEntry, AgendaWrite
 from app.core import gateway
+from app.core.bedrock_limiter import verify_evidence
 from app.core.quota import QuotaSubject
 from app.core.usage import active_usage
 from app.integration.agenda import Agenda
 from app.integration.widget_store import owner_key
 from app.main import create_app
+from app.memory.evidence import MemoryInput
 from app.memory.store import MemoryStore
 from app.playground import scope_for
 from app.proactivity.memory_proposals import (
@@ -89,6 +91,7 @@ class Model:
         return self
 
     async def ainvoke(self, messages, **options):
+        await verify_evidence()  # transmission이 SDK 호출 직전에 하는 확인
         self.sent.append(messages[-1].text)
         self.usage.append(active_usage.get())
         await self.ready.wait()
@@ -358,6 +361,42 @@ def test_an_appointment_deleted_before_sending_is_not_sent(lab):
             assert await one.check() == ()
             assert "지운 모임" not in one.model.sent[0]
             assert "\n2. 2030-04-11 목요일 12:00 가상 모임" in one.model.sent[0]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("lost", ["memory", "appointment"])
+def test_what_is_deleted_during_the_last_check_is_not_sent(lab, monkeypatch, lost):
+    async def scenario():
+        async with lab() as one:
+            await one.remember(said("지운 습관이 있어"), said("금요일마다 모임이 있어"))
+            gone = appointment("지운 모임", NOW + timedelta(days=2))
+            one.events = [gone]
+            verify, reads = MemoryInput.verify, 0
+
+            async def schedule(scope, period):
+                nonlocal reads
+                reads += 1
+                found = list(one.events)
+                # 목록과 요청을 만든 뒤 세 번째 조회가 보내기 직전의 확인이다.
+                if lost == "memory" and reads == 3:
+                    await one.memories.forget([await one.key("지운 습관이 있어")])
+                    one.storage.evidence_changed(one.scope)
+                return found
+
+            async def verified(self):
+                await verify(self)
+                if lost == "appointment" and one.events:
+                    one.events.clear()
+                    one.storage.evidence_changed(one.scope)
+
+            one.service._schedule = schedule
+            monkeypatch.setattr(MemoryInput, "verify", verified)
+            await one.check()
+            (sent,) = one.model.sent
+            assert ("지운 습관" in sent) == (lost == "appointment")
+            assert ("지운 모임" in sent) == (lost == "memory")
+            assert "금요일마다 모임이 있어" in sent
 
     asyncio.run(scenario())
 

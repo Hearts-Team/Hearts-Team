@@ -274,6 +274,7 @@ class MemoryProposals:
         self._checks: dict[Scope, asyncio.Task] = {}
         self._timers: dict[Scope, asyncio.TimerHandle] = {}
         self._tasks: set[asyncio.Task] = set()
+        self._changes = 0
 
     def start(self) -> None:
         self.storage.evidence_listeners.append(self.evidence_changed)
@@ -345,6 +346,7 @@ class MemoryProposals:
                 await self._save(record.replace(item.end("dismissed", self.clock())))
 
     def evidence_changed(self, scope: Scope) -> None:
+        self._changes += 1
         self._spawn(self._erase(scope))
 
     def _spawn(self, work: Coroutine[None, None, None]) -> None:
@@ -580,9 +582,14 @@ class MemoryProposals:
             }
 
         async def verify() -> None:
-            await evidence.verify()
-            if not (await planned()).issuperset(plans):
-                raise MemoryReduced
+            while True:
+                changes = self._changes
+                if not (await planned()).issuperset(plans):
+                    raise MemoryReduced
+                await evidence.verify()
+                # 기억과 일정은 따로 읽는다. 한쪽을 읽는 동안 다른 쪽이 바뀌었으면 처음부터 다시 본다.
+                if changes == self._changes:
+                    return
 
         async def messages():
             # 전송을 기다리는 동안 빠진 기억이나 일정의 번호를 다른 것에 주지 않는다.
