@@ -79,6 +79,14 @@ Predicate = Literal[
 Stage = Literal["collect", "store", "retrieve", "context", "model", "decision", "effect"]
 
 
+def origin(source: str) -> str | None:
+    """기억을 만든 사건의 ID. 출처 표기로 알 수 없으면 None이다."""
+    try:
+        return str(UUID(source.removeprefix("chat:")))
+    except ValueError:
+        return None
+
+
 class Violation(Exception):
     """묶음이 어긴 규칙 하나."""
 

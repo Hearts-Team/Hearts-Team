@@ -19,7 +19,8 @@ from app.contracts import Context, Event, Memory, Scope, Task, TaskSource
 from app.contracts._base import Contract
 from app.memory.conversation import FAILED_NOTE, use_memory
 from app.memory.retrieval import build_context
-from app.memory.store import AlreadyForgotten, MemoryStore
+from app.memory.store import MemoryStore
+from tools.memory_lab.schema import origin
 
 
 class ScopeMismatch(ValueError):
@@ -48,14 +49,6 @@ class AccessViolation(Exception):
     def __init__(self, event_ids: list[str]):
         super().__init__("지금 쓸 수 없는 사건이 Context에 있습니다.")
         self.event_ids = event_ids
-
-
-def origin(source: str) -> str | None:
-    """기억을 만든 사건의 ID. 출처 표기로 알 수 없으면 None이다."""
-    try:
-        return str(UUID(source.removeprefix("chat:")))
-    except ValueError:
-        return None
 
 
 @dataclass(frozen=True)
