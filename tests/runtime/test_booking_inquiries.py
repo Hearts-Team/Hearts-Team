@@ -1,0 +1,674 @@
+"""기본 서버 조립과 키 인증을 거친 예약 문의. 외부 네트워크는 사용하지 않는다."""
+
+import json
+import os
+import time
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+import sqlalchemy as sa
+
+from app.interaction import booking
+from app.interaction.apns import APNs
+from app.proactivity.booking_store import BookingStore
+from app.proactivity.store import metadata
+from app.runtime.router import BOOKING_HEADER
+from tests.interaction.test_phone import FakeKat, sample_report
+
+from .api_helpers import issue, shared_client, wait_for_run
+from .openai_helpers import call, message, response
+from .run_helpers import until
+from .test_bedrock import aws_client as aws_client
+from .test_bedrock import response as bedrock_response
+
+TOKEN = "a" * 64
+NUMBER = "020000000"
+
+
+class PushSink:
+    def __init__(self):
+        self.messages = []
+        self.deliveries = []
+        self.owners = set()
+
+    async def send(self, token, push):
+        assert token in (TOKEN, "b" * 64)
+        self.deliveries.append((token, push.kind, str(push.reference_id)))
+        self.messages.append((push.kind, str(push.reference_id)))
+        return True
+
+    async def close(self):
+        pass
+
+
+def _outcome(client, path, headers, expected):
+    deadline = time.monotonic() + 10
+    while True:
+        response = client.get(path, headers=headers)
+        # 결정 저장과 종료 저장 중에는 중간 화면 대신 503을 준다. 승인 제출은 반복하지 않는다.
+        if response.status_code == 503 and time.monotonic() < deadline:
+            time.sleep(0.05)
+            continue
+        response.raise_for_status()
+        assert response.headers[BOOKING_HEADER] == "2"
+        view = response.json()
+        if (view.get("booking_result") or {}).get("outcome") == expected:
+            return view
+        assert time.monotonic() < deadline, view
+        time.sleep(0.05)
+
+
+@pytest.fixture
+def live(monkeypatch, proxy, engine, reopen, api, check_records):
+    # CI용 DB 계정은 runtime 스키마만 소유한다. 동일한 PostgreSQL에서 기존 표를 쓴다.
+    address = sa.make_url(os.environ["HEARTS_TEST_DATABASE_URL"]).set(
+        drivername="postgresql+psycopg"
+    )
+    pg = sa.create_engine(
+        address, hide_parameters=True, connect_args={"options": "-c search_path=runtime"}
+    )
+    metadata.create_all(pg)
+    monkeypatch.setattr(booking, "booking_database", lambda: pg)
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setenv("KAT_API_KEY", "fake")
+    monkeypatch.setenv("KAT_RESULT_URL", "https://example.org/kat/result")
+    monkeypatch.setenv("KAT_RESULT_SECRET", "z" * 40)
+    sink, kat = PushSink(), FakeKat()
+    original = BookingStore.register_device
+
+    def track_device(store, scope, device_id, registration):
+        sink.owners.add(scope)
+        return original(store, scope, device_id, registration)
+
+    monkeypatch.setattr(BookingStore, "register_device", track_device)
+    monkeypatch.setattr(APNs, "from_env", classmethod(lambda cls: sink))
+    monkeypatch.delenv("HEARTS_FCM_KEY_FILE", raising=False)
+    try:
+        yield sink, kat
+    finally:
+        # 각 테스트에서 발급한 계정의 미처리 알림을 다음 서버가 전송하지 않게 한다.
+        with pg.begin() as conn:
+            for owner in sink.owners:
+                for table in metadata.sorted_tables:
+                    conn.execute(
+                        table.delete().where(
+                            table.c.user_id == owner.user_id,
+                            table.c.assistant_id == owner.assistant_id,
+                        )
+                    )
+        pg.dispose()
+
+
+def _model(api):
+    sent, replies = api
+    replies.extend(
+        [
+            response(
+                call("inspect_booking"),
+                call("check_availability") | {"call_id": "call_2", "id": "fc_2"},
+            ),
+            response(
+                call("propose_booking", option="inquire_only") | {"call_id": "call_3", "id": "fc_3"}
+            ),
+            response(message("문의 상태를 확인했습니다.")),
+        ]
+    )
+    return sent
+
+
+def _plan(client, owner, title, *, deadline=False, conflict=True, phone=NUMBER):
+    at = datetime.now(UTC).replace(microsecond=0)
+
+    def period(hours):
+        start = at + timedelta(hours=hours)
+        return {"start": start.isoformat(), "end": (start + timedelta(minutes=30)).isoformat()}
+
+    plan = {
+        "title": title,
+        "inquiry": {
+            "destination": "시험 공방",
+            "phone_number": phone,
+            "windows": [period(5), period(6)],
+        },
+    }
+    if deadline:
+        plan["deadline"] = (at + timedelta(hours=9)).isoformat()
+    else:
+        plan["window"] = period(3)
+        if conflict:
+            client.put(
+                f"/api/calendar/events/{uuid4()}",
+                headers=owner,
+                json={"title": "발표 준비", "window": period(3)},
+            ).raise_for_status()
+    uri = f"/api/calendar/events/{uuid4()}"
+    saved = client.put(uri, headers=owner, json=plan).raise_for_status().json()
+    return uri, plan, saved
+
+
+def _device(client, owner, token=TOKEN):
+    device = str(uuid4())
+    client.put(
+        "/api/devices/" + device, headers=owner, json={"platform": "ios", "push_token": token}
+    ).raise_for_status()
+    return device
+
+
+def _notice(device, title):
+    return {
+        "device_id": device,
+        "request_id": str(uuid4()),
+        "source": "notification",
+        "occurred_at": datetime.now(UTC).isoformat(),
+        "excerpt": title,
+    }
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize("keyword,deadline", [("도예 수업", False), ("기술 교육 신청", True)])
+def test_shared_inquiry_from_notification_to_recovered_result(proxy, live, keyword, deadline, api):
+    sink, kat = live
+    sent = _model(api)
+    with shared_client(proxy) as client:
+        client.app.state.phone.client.transport = httpx.MockTransport(kat)
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"], BOOKING_HEADER: "2"}
+        other = {"X-API-Key": issue(client, uuid4().hex)["api_key"], BOOKING_HEADER: "2"}
+        device = str(uuid4())
+        registration = {"platform": "ios", "push_token": TOKEN}
+        devices = "/api/devices/" + device
+        assert client.put(devices, headers=owner, json=registration).status_code == 204
+
+        _plan(client, owner, keyword, deadline=deadline)
+        notice = {
+            "device_id": device,
+            "request_id": str(uuid4()),
+            "source": "notification",
+            "occurred_at": datetime.now(UTC).isoformat(),
+            "excerpt": keyword if deadline else keyword + "과 발표 준비 시간이 겹칩니다.",
+        }
+        url = "/api/notifications"
+        assert client.post(url, json=notice).status_code == 401
+        assert client.post(url, headers=other, json=notice).status_code == 404
+        received = client.post(url, headers=owner, json=notice)
+        assert received.status_code == 202, received.text
+        assert UUID(received.json()["event_id"])
+        replay = client.post(url, headers=owner, json=notice)
+        assert replay.status_code == 202 and replay.json() == received.json()
+        changed = notice | {"excerpt": "다른 항목"}
+        assert client.post(url, headers=owner, json=changed).status_code == 409
+        (proposal_id,) = received.json()["proposal_ids"]
+        client.portal.call(until, lambda: ("proposal", proposal_id) in sink.messages)
+        assert sink.messages.count(("proposal", proposal_id)) == 1
+
+        proposal = "/api/proposals/" + proposal_id
+        assert client.get(proposal, headers=other).status_code == 404
+        assert (
+            client.get(proposal, headers=owner).raise_for_status().json()["proposal_id"]
+            == proposal_id
+        )
+        check = client.post(proposal + "/check", headers=owner, json={"request_id": str(uuid4())})
+        assert check.status_code == 202, check.text
+        assert check.headers[BOOKING_HEADER] == "2"
+        run_id = check.json()["run_id"]
+        path = "/api/runs/" + run_id
+        waiting = wait_for_run(client, path, "waiting_approval", headers=owner, timeout=20)
+        pending = client.get("/api/pending", headers=owner).raise_for_status()
+        assert pending.headers[BOOKING_HEADER] == "2"
+        (view,) = pending.json()
+        assert view == waiting["booking_state"]["current"]
+        assert view["allowed_options"] == ["inquire_only"]
+        approval = view["approval"]
+        assert not approval["disclosure_fields"] and approval["calendar_effect"] == "none"
+        assert len(approval["allowed_windows"]) == 2 and "끝 0000" in approval["destination"]
+        assert NUMBER not in json.dumps(sent, ensure_ascii=False)
+        assert "시험 공방" not in json.dumps(sent, ensure_ascii=False)
+        assert len(sent) >= 2
+        aid = approval["approval_id"]
+        client.portal.call(until, lambda: ("approval", aid) in sink.messages)
+        decision = {"approval_id": aid, "approve": True, "option_id": "inquire_only"}
+        assert client.post(path + "/decision", headers=other, json=decision).status_code == 404
+        assert not kat.events
+        accepted = client.post(path + "/decision", headers=owner, json=decision)
+        assert accepted.status_code == 200, accepted.text
+        assert accepted.headers[BOOKING_HEADER] == "2"
+        first = _outcome(client, path, owner, "UNKNOWN")
+        (dial,) = kat.dials
+        assert dial["destination"] == NUMBER
+        kat.state = "COMPLETED"
+        operation = dial["inputs"]["operationId"]
+        headers, _ = sample_report(operation)
+        slot = approval["allowed_windows"][0]["start"]
+        report = {"operationId": operation, "outcome": "ANSWERED", "alternatives": [slot]}
+        for _ in range(2):
+            assert client.post("/kat/result", headers=headers, json=report).status_code == 200
+        result = _outcome(client, path, owner, "ANSWERED")
+        assert result["result_version"] == first["result_version"] + 1
+        assert result["booking_result"]["alternatives"] == [slot]
+        assert result["booking_result"]["calendar"] == "not_requested"
+        client.portal.call(until, lambda: ("result", run_id) in sink.messages)
+        assert len(kat.dials) == 1
+        assert client.delete(devices, headers=owner).status_code == 204
+
+
+@pytest.mark.runtime_db
+def test_delayed_notification_replay_after_restart_and_decline(proxy, live, api):
+    sink, kat = live
+    body = {
+        "device_id": str(uuid4()),
+        "request_id": str(uuid4()),
+        "source": "notification",
+        "occurred_at": (datetime.now(UTC) - timedelta(minutes=44)).isoformat(),
+        "excerpt": "도예 수업과 신규 교육 신청",
+    }
+    with shared_client(proxy) as client:
+        client.app.state.phone.client.transport = httpx.MockTransport(kat)
+        key = {"X-API-Key": issue(client, uuid4().hex)["api_key"], BOOKING_HEADER: "2"}
+        body["device_id"] = _device(client, key)
+        _plan(client, key, "도예 수업")
+        _plan(client, key, "신규 교육", deadline=True)
+        bad = client.post("/api/notifications", headers=key, json=body | {"excerpt": "친구와 대화"})
+        assert bad.status_code == 422 and "친구" not in bad.text
+        receipt = (
+            client.post("/api/notifications", headers=key, json=body).raise_for_status().json()
+        )
+        assert len(receipt["proposal_ids"]) == 2
+    with shared_client(proxy) as client:
+        client.app.state.phone.client.transport = httpx.MockTransport(kat)
+        assert (
+            client.post("/api/notifications", headers=key, json=body).raise_for_status().json()
+            == receipt
+        )
+        for pid in receipt["proposal_ids"]:
+            url = "/api/proposals/" + pid
+            item = client.get(url, headers=key).raise_for_status().json()
+            assert not item["message"].startswith("[시연]")
+            api[1].clear()
+            _model(api)
+            response = client.post(
+                url + "/check", headers=key, json={"request_id": str(uuid4())}
+            ).raise_for_status()
+            path = "/api/runs/" + response.json()["run_id"]
+            waiting = wait_for_run(client, path, "waiting_approval", headers=key, timeout=8)
+            view = waiting["booking_state"]["current"]
+            assert datetime.fromisoformat(view["dial_before"]) == datetime.fromisoformat(
+                item["expires_at"]
+            )
+            declined = {"approval_id": view["approval"]["approval_id"], "approve": False}
+            client.post(path + "/decision", headers=key, json=declined).raise_for_status()
+        assert not kat.events
+
+
+def test_shared_booking_schema_always_exists_without_storage(monkeypatch, proxy, engine):
+    monkeypatch.delenv("RUNTIME_DATABASE_URL", raising=False)
+    with shared_client(proxy) as client:
+        key = {"X-API-Key": issue(client)["api_key"]}
+        paths = client.get("/_hearts/openapi.json").json()["paths"]
+        for route in (
+            "proposals",
+            "pending",
+            "notifications",
+            "proposals/{proposal_id}/check",
+            "devices/{device_id}",
+        ):
+            assert "/api/" + route in paths
+        assert client.get("/api/proposals", headers=key).status_code == 503
+        assert client.get("/api/pending", headers=key).status_code == 503
+        assert client.get("/api/proposals").status_code == 401
+
+
+@pytest.mark.runtime_db
+def test_owner_linking_empty_ambiguous_changed_or_deleted_data(proxy, live):
+    sink, kat = live
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        other = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        config = client.get("/api/config", headers=owner).json()["booking"]
+        assert config == {"proposals": True, "inquiry": True, "push_platforms": ["ios"]}
+        assert client.get("/api/proposals", headers=owner).json() == []
+        device = _device(client, owner)
+        notice = _notice(device, "도예 수업이 변경되었습니다.")
+
+        def submit(body, headers=owner):
+            return client.post("/api/notifications", headers=headers, json=body)
+
+        assert submit(notice).status_code == 422
+        assert submit(notice, other).status_code == 404
+        assert "도예" not in submit(notice | {"extra": "private"}).text
+        uri, plan, item = _plan(client, owner, "도예 수업", conflict=False)
+        no_conflict = submit(notice).raise_for_status().json()
+        assert not no_conflict["proposal_ids"]
+        _, _, second = _plan(client, owner, "도예 수업")
+        ambiguous = _notice(device, "도예 수업")
+        assert submit(ambiguous).status_code == 422
+        explicit = ambiguous | {"calendar_event_id": second["event_id"]}
+        assert submit(explicit | {"calendar_revision": item["revision"]}).status_code == 409
+        confirmed = (
+            submit(explicit | {"calendar_revision": second["revision"]}).raise_for_status().json()
+        )
+        (pid,) = confirmed["proposal_ids"]
+        assert submit(notice).json() == no_conflict
+        assert [p["proposal_id"] for p in client.get("/api/proposals", headers=owner).json()] == [
+            pid
+        ]
+        assert client.get("/api/proposals", headers=other).json() == []
+        assert (
+            client.delete(
+                f"/api/calendar/events/{second['event_id']}",
+                headers=owner,
+                params={"revision": second["revision"]},
+            ).status_code
+            == 204
+        )
+        assert client.get("/api/proposals", headers=owner).json() == []
+        assert client.get(f"/api/proposals/{pid}", headers=owner).status_code == 409
+        stale = client.post(
+            f"/api/proposals/{pid}/check", headers=owner, json={"request_id": str(uuid4())}
+        )
+        assert stale.status_code == 409
+        assert client.delete("/api/devices/" + device, headers=other).status_code == 204
+        assert submit(notice).json() == no_conflict
+        assert client.delete("/api/devices/" + device, headers=owner).status_code == 204
+        assert submit(notice).status_code == 404
+        assert not kat.events
+
+
+@pytest.mark.runtime_db
+def test_bedrock_config_matches_check_acceptance_and_retry(proxy, live, aws_client, monkeypatch):
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "nova")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("BEDROCK_PROJECT_ID", "invalid")
+
+    def tool(name, **arguments):
+        block = {"toolUse": {"toolUseId": name, "name": name, "input": arguments}}
+        return bedrock_response(block, "tool_use")
+
+    converse = aws_client.return_value.converse
+    converse.side_effect = [
+        tool("inspect_booking"),
+        tool("check_availability"),
+        tool("propose_booking", option="inquire_only"),
+    ]
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"], BOOKING_HEADER: "2"}
+        config = client.get("/api/config", headers=owner).raise_for_status().json()
+        assert config["default_mode"] == "bedrock" and config["bedrock_model"] is None
+        assert config["booking"]["proposals"] and not config["booking"]["inquiry"]
+        device = _device(client, owner)
+        _plan(client, owner, "공방 수업")
+        notice = _notice(device, "공방 수업")
+        received = client.post("/api/notifications", headers=owner, json=notice).raise_for_status()
+        (pid,) = received.json()["proposal_ids"]
+        path = f"/api/proposals/{pid}"
+        request = {"request_id": str(uuid4())}
+        assert client.post(path + "/check", headers=owner, json=request).status_code == 503
+        assert client.get(path, headers=owner).status_code == 200
+        converse.assert_not_called()
+
+        monkeypatch.setenv("BEDROCK_PROJECT_ID", "proj_unit")
+        config = client.get("/api/config", headers=owner).raise_for_status().json()
+        assert config["booking"]["inquiry"]
+        run = client.post(path + "/check", headers=owner, json=request).raise_for_status().json()
+        url = "/api/runs/" + run["run_id"]
+        waiting = wait_for_run(client, url, "waiting_approval", headers=owner, timeout=20)
+        view = waiting["booking_state"]["current"]
+        assert view["allowed_options"] == ["inquire_only"]
+        assert converse.call_args.kwargs["modelId"] == config["bedrock_model"]
+        decision = {"approval_id": view["approval"]["approval_id"], "approve": False}
+        client.post(url + "/decision", headers=owner, json=decision).raise_for_status()
+        assert not live[1].events
+
+
+@pytest.mark.runtime_db
+def test_missing_phone_or_push_still_lists_real_proposals(proxy, live, monkeypatch):
+    monkeypatch.setattr(APNs, "from_env", classmethod(lambda cls: None))
+    for key in ("KAT_API_KEY", "KAT_RESULT_URL", "KAT_RESULT_SECRET"):
+        monkeypatch.delenv(key, raising=False)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        config = client.get("/api/config", headers=owner).json()["booking"]
+        assert config == {"proposals": True, "inquiry": False, "push_platforms": []}
+        device = str(uuid4())
+        uri = "/api/devices/" + device
+        bad = client.put(
+            uri, headers=owner, json={"platform": "android", "push_token": owner["X-API-Key"]}
+        )
+        assert bad.status_code == 422 and owner["X-API-Key"] not in bad.text
+        token = "test-only:" + "c" * 40
+        assert (
+            client.put(
+                uri, headers=owner, json={"platform": "android", "push_token": token}
+            ).status_code
+            == 204
+        )
+        _plan(client, owner, "독서 모임")
+        received = (
+            client.post("/api/notifications", headers=owner, json=_notice(device, "독서 모임"))
+            .raise_for_status()
+            .json()
+        )
+        (pid,) = received["proposal_ids"]
+        assert client.get("/api/proposals", headers=owner).json()[0]["proposal_id"] == pid
+        assert (
+            client.post(
+                f"/api/proposals/{pid}/check", headers=owner, json={"request_id": str(uuid4())}
+            ).status_code
+            == 503
+        )
+        assert not live[1].events
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize("change", ["contact", "conflict", "delete"])
+def test_recheck_between_approval_and_final_dial_blocks_changed_source(
+    proxy, live, api, monkeypatch, change
+):
+    _, kat = live
+    _model(api)
+    with shared_client(proxy) as client:
+        service = client.app.state.phone
+        service.client.transport = httpx.MockTransport(kat)
+        owner_name = uuid4().hex
+        owner = {"X-API-Key": issue(client, owner_name)["api_key"], BOOKING_HEADER: "2"}
+        device = _device(client, owner)
+        uri, plan, saved = _plan(client, owner, "공방 방문")
+        notice = _notice(device, "공방 방문")
+        (pid,) = (
+            client.post("/api/notifications", headers=owner, json=notice)
+            .raise_for_status()
+            .json()["proposal_ids"]
+        )
+        check = client.post(
+            f"/api/proposals/{pid}/check", headers=owner, json={"request_id": str(uuid4())}
+        ).raise_for_status()
+        path = "/api/runs/" + check.json()["run_id"]
+        view = wait_for_run(client, path, "waiting_approval", headers=owner, timeout=20)[
+            "booking_state"
+        ]["current"]
+        decision = {
+            "approval_id": view["approval"]["approval_id"],
+            "option_id": "inquire_only",
+            "approve": True,
+        }
+        original_setup = service.client.setup
+        changed = []
+
+        async def setup(**kwargs):
+            from app.contracts.agenda import AgendaWrite
+            from app.integration.agenda import Agenda
+            from app.playground import scope_for
+
+            result = await original_setup(**kwargs)
+            agenda = Agenda(service.store, scope_for("api", owner_name))
+            if change == "contact":
+                modified = plan | {
+                    "expected_revision": saved["revision"],
+                    "inquiry": plan["inquiry"] | {"phone_number": "020000001"},
+                }
+                await agenda.put(UUID(saved["event_id"]), AgendaWrite.model_validate(modified))
+            elif change == "conflict":
+                await agenda.put(
+                    uuid4(), AgendaWrite(title="새 업무", window=plan["inquiry"]["windows"][0])
+                )
+            else:
+                await agenda.delete(UUID(saved["event_id"]), UUID(saved["revision"]))
+            changed.append(change)
+            return result
+
+        monkeypatch.setattr(service.client, "setup", setup)
+        client.post(path + "/decision", headers=owner, json=decision).raise_for_status()
+        client.portal.call(until, lambda: bool(changed))
+        end = time.monotonic() + 15
+        while True:
+            result = client.get(path, headers=owner)
+            if result.status_code == 200 and result.json()["status"] not in (
+                "running",
+                "waiting_approval",
+            ):
+                break
+            assert time.monotonic() < end
+            time.sleep(0.05)
+        assert changed == [change]
+        assert not kat.dials
+
+
+@pytest.mark.runtime_db
+def test_without_token_and_later_review_after_restart(proxy, live, monkeypatch):
+    start = datetime.now(UTC).replace(microsecond=0)
+    clock = start
+    monkeypatch.setattr(booking, "now", lambda: clock)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        devices = [str(uuid4()) for _ in range(2)]
+        for device in devices:
+            client.put(
+                "/api/devices/" + device, headers=owner, json={"platform": "ios"}
+            ).raise_for_status()
+        uri = f"/api/calendar/events/{uuid4()}"
+        # 첫 희망 시간이 실제 마감보다 이르므로 그 시각에 맞춰 안내해야 한다.
+        slot = start + timedelta(days=4)
+        plan = {
+            "title": "강좌 신청",
+            "deadline": (start + timedelta(days=9)).isoformat(),
+            "inquiry": {
+                "destination": "시험 교실",
+                "phone_number": NUMBER,
+                "windows": [
+                    {"start": slot.isoformat(), "end": (slot + timedelta(hours=1)).isoformat()}
+                ],
+            },
+        }
+        client.put(uri, headers=owner, json=plan).raise_for_status()
+        body = _notice(devices[0], "강좌 신청")
+        before = (
+            client.post("/api/notifications", headers=owner, json=body).raise_for_status().json()
+        )
+        assert before["proposal_ids"] == []
+        assert client.get("/api/proposals", headers=owner).json() == []
+    clock = slot - timedelta(hours=3)
+    with shared_client(proxy) as client:
+
+        async def review():
+            await client.app_state["booking"].review_due()
+
+        client.portal.call(review)
+        current = client.get("/api/proposals", headers=owner).raise_for_status().json()
+        assert len(current) == 1 and current[0]["kind"] == "deadline_approaching"
+        retry = (
+            client.post("/api/notifications", headers=owner, json=body).raise_for_status().json()
+        )
+        assert retry["event_id"] == before["event_id"]
+        assert retry["proposal_ids"] == [current[0]["proposal_id"]]
+        service = client.app_state["booking"]
+        (scope,) = live[0].owners
+        devices = service.store.devices(scope)
+        assert len(devices) == 2 and all(device.push_token is None for device in devices)
+        client.portal.call(service.outbox._flush)
+        assert ("proposal", current[0]["proposal_id"]) not in live[0].messages
+        assert not live[1].events
+
+
+@pytest.mark.runtime_db
+def test_same_request_and_title_deliver_only_to_own_devices(proxy, live):
+    sink, kat = live
+    with shared_client(proxy) as client:
+        first, second = ({"X-API-Key": issue(client, uuid4().hex)["api_key"]} for _ in range(2))
+        tokens = [TOKEN, "b" * 64]
+        ids = []
+        request_id = str(uuid4())
+        for headers, token in zip((first, second), tokens, strict=True):
+            device = _device(client, headers, token)
+            _plan(client, headers, "강좌 신청")
+            body = _notice(device, "강좌 신청") | {"request_id": request_id}
+            view = (
+                client.post("/api/notifications", headers=headers, json=body)
+                .raise_for_status()
+                .json()
+            )
+            (pid,) = view["proposal_ids"]
+            ids.append(pid)
+            client.portal.call(until, lambda pid=pid: ("proposal", pid) in sink.messages)
+        assert ids[0] != ids[1]
+        assert [d for d in sink.deliveries if d[2] in ids] == [
+            (tokens[0], "proposal", ids[0]),
+            (tokens[1], "proposal", ids[1]),
+        ]
+        for headers, foreign in ((first, ids[1]), (second, ids[0])):
+            path = "/api/proposals/" + foreign
+            assert client.get(path, headers=headers).status_code == 404
+            assert (
+                client.post(
+                    path + "/check", headers=headers, json={"request_id": str(uuid4())}
+                ).status_code
+                == 404
+            )
+        assert not kat.events
+
+
+@pytest.mark.runtime_db
+def test_deferred_offer_freezes_only_still_available_slots(proxy, live, monkeypatch):
+    start = datetime.now(UTC).replace(microsecond=0)
+    clock = start
+    monkeypatch.setattr(booking, "now", lambda: clock)
+    first = start + timedelta(days=4)
+    windows = [
+        {
+            "start": (first + timedelta(hours=i)).isoformat(),
+            "end": (first + timedelta(hours=i, minutes=30)).isoformat(),
+        }
+        for i in range(3)
+    ]
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        device = str(uuid4())
+        client.put(
+            "/api/devices/" + device, headers=owner, json={"platform": "android"}
+        ).raise_for_status()
+        plan = {
+            "title": "목공 강좌",
+            "deadline": (first + timedelta(days=2)).isoformat(),
+            "inquiry": {"destination": "시험 공방", "phone_number": NUMBER, "windows": windows},
+        }
+        client.put(f"/api/calendar/events/{uuid4()}", headers=owner, json=plan).raise_for_status()
+        notice = _notice(device, "목공 강좌")
+        result = (
+            client.post("/api/notifications", headers=owner, json=notice).raise_for_status().json()
+        )
+        assert result["proposal_ids"] == []
+        client.put(
+            f"/api/calendar/events/{uuid4()}",
+            headers=owner,
+            json={"title": "다른 일정", "window": windows[1]},
+        ).raise_for_status()
+    clock = first + timedelta(minutes=35)
+    with shared_client(proxy) as client:
+        service = client.app_state["booking"]
+        client.portal.call(service.review_due)
+        (record,) = client.get("/api/proposals", headers=owner).raise_for_status().json()
+        assert datetime.fromisoformat(record["expires_at"]) <= first + timedelta(hours=2)
+        (scope,) = live[0].owners
+        (receipt,) = service.store.receive(scope, UUID(result["event_id"]))
+        assert [w.start for w in receipt.periods.windows] == [first + timedelta(hours=2)]
+        assert not live[1].events
