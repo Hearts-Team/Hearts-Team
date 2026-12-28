@@ -11,7 +11,7 @@ from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 from app.contracts import Memory, Scope, Task, TaskSource
-from app.memory.retrieval import build_context
+from app.memory.retrieval import OWN_MAX_CHARS, build_context
 
 
 class ScriptedModel(BaseChatModel):
@@ -63,14 +63,39 @@ def test_selected_memories_are_returned_unchanged(task):
 
 def test_expired_memory_never_reaches_model_or_context(task):
     now = datetime.now(UTC)
-    expired = Memory(text="이번 주만 10시", source="chat:old", expires_at=now - timedelta(days=1))
-    valid = Memory(text="다음 주까지 금주", source="chat:new", expires_at=now + timedelta(days=1))
-    model = ScriptedModel(ids=[1, 2])
+    old, new = now - timedelta(days=1), now + timedelta(days=1)
+    expired = Memory(text="민수는 이번 주만 10시", source="chat:old", expires_at=old)
+    mine = Memory(text="이번 주만 금주", source="chat:mine", expires_at=old, about_user=True)
+    valid = Memory(text="민수는 다음 주까지 금주", source="chat:new", expires_at=new)
+    model = ScriptedModel(ids=[1, 2, 3])
 
-    context = asyncio.run(build_context(task, [expired, valid], model))
+    context = asyncio.run(build_context(task, [expired, mine, valid], model))
 
     assert [memory["text"] for memory in model.seen] == [valid.text]
     assert context.memories == [valid]
+
+
+def test_own_memories_are_passed_even_if_the_model_does_not_pick_them(task):
+    """고르다 빠뜨려도 본인의 조건은 답변까지 간다. 다른 사람의 기억은 골라야 간다."""
+    model = ScriptedModel(ids=[])
+    context = asyncio.run(build_context(task, [MINSU, SPICY], model))
+    assert context.memories == [SPICY]
+
+
+def test_only_own_memories_need_no_model(task):
+    model = ScriptedModel(ids=None)
+    late = Memory(text="늦은 시간은 싫어", source="chat:late", about_user=True)
+    assert asyncio.run(build_context(task, [SPICY, late], model)).memories == [SPICY, late]
+    assert model.seen == []
+
+
+@pytest.mark.parametrize(("extra", "kept"), [(0, 2), (1, 1)])
+def test_own_memories_over_the_limit_are_selected_again(task, extra, kept):
+    """한도를 넘으면 일부만 자르지 않고 모델이 모두 다시 고른다."""
+    long = "가" * (OWN_MAX_CHARS - len(SPICY.text) + extra)
+    records = [SPICY, Memory(text=long, source="chat:long", about_user=True), MINSU]
+    context = asyncio.run(build_context(task, records, ScriptedModel(ids=[1])))
+    assert context.memories == records[:kept]
 
 
 def test_model_is_told_which_memories_are_not_confirmed_as_the_users(task):
@@ -81,7 +106,7 @@ def test_model_is_told_which_memories_are_not_confirmed_as_the_users(task):
 
 def test_missing_selection_is_an_error_not_an_empty_context(task):
     with pytest.raises(RuntimeError):
-        asyncio.run(build_context(task, [SPICY], ScriptedModel(ids=None)))
+        asyncio.run(build_context(task, [SPICY, MINSU], ScriptedModel(ids=None)))
 
 
 def test_no_usable_memory_skips_the_model(task):
