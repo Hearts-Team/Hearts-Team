@@ -361,13 +361,13 @@ def test_a_failed_write_is_sent_again_in_a_new_process(play, monkeypatch, tmp_pa
         f"""
 flag = pathlib.Path({str(tmp_path / "failed")!r})
 from app.runtime.checkpoint import RuntimeStore as Store
-save = Store.aput
-async def aput(self, namespace, key, value, *args, **kwargs):
-    if "둘째" in value.get("text", "") and not flag.exists():
+save = Store.put_memory
+async def put(self, conn, namespace, key, value):
+    if "둘째" in value["text"] and not flag.exists():
         flag.touch()
         raise ConnectionError
-    await save(self, namespace, key, value, *args, **kwargs)
-Store.aput = aput
+    return await save(self, conn, namespace, key, value)
+Store.put_memory = put
 """,
     )
     events = [(talk("A", ME, "첫째 말"), T0), (talk("B", ME, "둘째 말"), T1)]
@@ -386,11 +386,8 @@ Store.aput = aput
     [
         (
             "from app.runtime.checkpoint import RuntimeStore as Store\n"
-            "save = Store.aput\n"
-            "async def fail(self, namespace, *a, **k):\n"
-            "    if namespace[0] == 'memories': raise ConnectionError\n"
-            "    await save(self, namespace, *a, **k)\n"
-            "Store.aput = fail",
+            "async def fail(*a): raise ConnectionError\n"
+            "Store.put_memory = fail",
             "event_failed",
         ),
         (

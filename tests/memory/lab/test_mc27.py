@@ -17,6 +17,7 @@ import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.tools import InjectedToolArg, tool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.store.base import PutOp
 from langgraph.store.memory import InMemoryStore
 
 from app.contracts import Action, ApprovalStatus, Context, Memory, TaskStatus, ToolResult
@@ -113,13 +114,36 @@ class Faults:
         return await super().aget(namespace, key, **kwargs)
 
     async def aput(self, namespace, key, value, *args, **kwargs):
-        if namespace[0] == "memories" and self.fail_put and self.fail_put in value["text"]:
-            raise RuntimeError(value["text"])
         if self.fail_plan and value.get("memory_plan"):
             raise RuntimeError(X.text)
         await super().aput(namespace, key, value, *args, **kwargs)
-        if namespace[0] == "memories" and self.hang_put and self.hang_put in value["text"]:
+
+    def break_put(self, text):
+        if self.fail_put and self.fail_put in text:
+            raise RuntimeError(text)
+
+    async def abatch(self, ops):
+        """메모리 저장소는 한 메시지의 기억을 한 번에 쓴다."""
+        ops = list(ops)
+        texts = [
+            op.value["text"]
+            for op in ops
+            if isinstance(op, PutOp) and op.namespace[0] == "memories" and op.value
+        ]
+        for text in texts:
+            self.break_put(text)
+        found = await super().abatch(ops)
+        if self.hang_put and any(self.hang_put in text for text in texts):
             await self.hang()
+        return found
+
+    async def put_memory(self, conn, namespace, key, value):
+        """PostgreSQL에서는 한 메시지의 트랜잭션이 끝나기 전에 멈춘다."""
+        self.break_put(value["text"])
+        saved = await super().put_memory(conn, namespace, key, value)
+        if self.hang_put and self.hang_put in value["text"]:
+            await self.hang()
+        return saved
 
 
 class Store(Faults, InMemoryStore):
@@ -258,10 +282,10 @@ def test_failed_save_after_deletion_keeps_the_deletion(caplog):
     script = model(remember=[said("첫째"), said("둘째"), said("셋째")], forget=[1], asked=True)
     turn, left = learn(script, store, goal="첫 번째는 잊고 첫째 둘째 셋째 기억해 줘")
     assert turn.note == (
-        RESULT_NOTE + " 기억 1건을 삭제했습니다. 기억 1건을 저장했습니다."
-        " 기억 2건은 저장했는지 확인하지 못했습니다."
+        RESULT_NOTE + " 기억 1건을 삭제했습니다. 기억 3건은 저장했는지 확인하지 못했습니다."
     )
-    assert turn.context.memories == [Y] and X.text not in left and len(left) == 2
+    # 한 메시지의 기억은 일부만 남기지 않는다.
+    assert turn.context.memories == [Y] and left == [Y.text]
     assert clean(caplog.text) and "둘째" not in caplog.text
 
 

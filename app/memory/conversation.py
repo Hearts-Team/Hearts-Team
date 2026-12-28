@@ -299,22 +299,12 @@ async def apply_plan(
     if plan.remember or plan.sensitive:
         try:
             with log_phase("memory_write"):
-                for memory in plan.remember:
-                    saved += await memories.remember(run_id, [memory])
-                    unconfirmed -= 1
-                for memory in plan.sensitive:
-                    if plan.consent and await memories.remember_sensitive(
-                        run_id, memory, plan.consent
-                    ):
-                        saved += 1
-                    elif (
-                        not plan.consent
-                        or not plan.consent.agreed
-                        or await memories.consent() != plan.consent
-                    ):
-                        withheld += 1
-                    # 유효한 동의가 있어도 이미 잊은 말은 저장·거절 건수에서 모두 뺀다.
-                    unconfirmed -= 1
+                saved = await memories.remember(run_id, plan.remember, plan.sensitive, plan.consent)
+                unconfirmed -= saved
+                if unconfirmed and plan.sensitive and await memories.consent() != plan.consent:
+                    withheld += len(plan.sensitive)
+                # 유효한 동의가 있어도 이미 잊은 말은 저장·거절 건수에서 모두 뺀다.
+                unconfirmed = 0
         except Exception as exc:
             logger.warning("기억 저장 실패 (%s)", type(exc).__name__)
     if not plan.asked:
