@@ -149,9 +149,15 @@ async def use_memory(
         await save(None, note)
     if isinstance(context, BaseException):
         raise context
-    # 방금 잊은 기억은 이번 답변부터 쓰지 않는다.
-    forgotten = [records[key] for key in keys]
-    context.memories = [m for m in context.memories if m not in forgotten]
+    if keys and context.memories:
+        # 지운 기억과 글과 출처가 같은 후보만 찾고, 만료 시각과 본인 여부까지 같아야 뺀다.
+        forgotten: dict[tuple[str, str], list[Memory]] = {}
+        for key in keys:
+            memory = records[key]
+            forgotten.setdefault((memory.text, memory.source), []).append(memory)
+        context.memories = [
+            m for m in context.memories if m not in forgotten.get((m.text, m.source), ())
+        ]
     return Turn(context, note)
 
 

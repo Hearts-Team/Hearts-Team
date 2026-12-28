@@ -53,6 +53,34 @@ class Match:
     score: float
 
 
+# 원본 명세가 보내던 페이지와 건수 쌍만 허용한다. 건수는 모델이 바꿀 수 없다.
+_PAGE_FIELDS = {
+    "pageNo": "numOfRows",
+    "pageIndex": "pageUnit",
+    "currentPage": "perPage",
+    "Page": "Size",
+    "PAGE": "PG_SZ",
+    "page": "perPage",
+}
+
+
+def _expose_page(item: dict) -> None:
+    req = item["request"]
+    if req["method"] != "GET":
+        return
+    defaults = req["defaults"]
+    for key, size in _PAGE_FIELDS.items():
+        if defaults.get(key) == "1" and defaults.get(size) == "5":
+            item["input_schema"]["properties"]["page"] = {
+                "type": "integer",
+                "minimum": 1,
+                "default": int(defaults.pop(key)),
+                "description": "조회할 페이지 번호. 생략하면 1, 한 번에 최대 5건",
+            }
+            req["aliases"]["page"] = key
+            return
+
+
 @cache
 def catalog() -> dict[str, dict]:
     index = {}
@@ -60,6 +88,7 @@ def catalog() -> dict[str, dict]:
         item = json.loads(line)
         if item["name"] in index:
             raise ValueError("중복 도구 이름")
+        _expose_page(item)
         index[item["name"]] = item
     return index
 

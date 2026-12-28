@@ -1,0 +1,151 @@
+"""Hearts 개인 일정 원본. 기존 Runtime PostgreSQL에 항목별로 버전을 비교해 저장한다."""
+
+from datetime import UTC, datetime
+from uuid import UUID, uuid4, uuid5
+
+from psycopg import Error as DatabaseError
+from psycopg.types.json import Jsonb
+
+from app.contracts import CalendarEvent, CalendarSnapshot, Scope, TimeWindow
+from app.contracts.agenda import AgendaEntry, AgendaWrite
+from app.contracts.operations import ResourceReadError
+from app.integration.connectors.kat import normalize
+from app.runtime.checkpoint import RuntimeStore
+
+
+class AgendaConflict(Exception):
+    """다른 기기가 먼저 변경한 원본이다."""
+
+
+def account_id(owner: Scope) -> UUID:
+    return uuid5(owner.user_id, f"calendar:{owner.assistant_id}")
+
+
+def as_event(item: AgendaEntry) -> CalendarEvent:
+    if item.window is None:
+        raise ValueError("마감은 시간을 차지하는 일정이 아닙니다.")
+    return CalendarEvent(
+        event_id=str(item.event_id),
+        revision=str(item.revision),
+        title=item.title,
+        window=item.window,
+    )
+
+
+def _entry(row: dict) -> AgendaEntry:
+    try:
+        item = AgendaEntry.model_validate(row["value"])
+        if str(item.event_id) != row["key"]:
+            raise ValueError
+        return item
+    except (KeyError, ValueError):
+        raise ResourceReadError("incomplete") from None
+
+
+class Agenda:
+    def __init__(self, store: RuntimeStore, owner: Scope):
+        if not isinstance(store, RuntimeStore):
+            raise ResourceReadError("unavailable")
+        self.pool = store.conn
+        self.account = account_id(owner)
+        if owner.account_id not in (None, self.account):
+            raise ResourceReadError("not_found")
+        self.prefix = f"calendar_v1.{owner.user_id}.{owner.assistant_id}"
+
+    async def _rows(self, query: str, **args):
+        try:
+            async with self.pool.connection() as db:
+                result = await db.execute(query, {"scope": self.prefix, **args})
+                return await result.fetchall()
+        except (DatabaseError, TimeoutError):
+            raise ResourceReadError("unavailable") from None
+
+    async def get(self, event_id: UUID) -> AgendaEntry:
+        rows = await self._rows(
+            "SELECT key, value FROM store WHERE prefix=%(scope)s AND key=%(id)s AND expires_at IS NULL",
+            id=str(event_id),
+        )
+        if not rows:
+            raise ResourceReadError("not_found")
+        return _entry(rows[0])
+
+    async def put(self, event_id: UUID, body: AgendaWrite) -> AgendaEntry:
+        values = body.model_dump(exclude={"expected_revision"})
+        if body.inquiry:
+            values["inquiry"]["phone_number"] = normalize(body.inquiry.phone_number)
+        item = AgendaEntry(event_id=event_id, revision=uuid4(), **values)
+        encoded = Jsonb(item.model_dump(mode="json"))
+        if body.expected_revision is None:
+            rows = await self._rows(
+                "INSERT INTO store (prefix,key,value,ttl_minutes,expires_at) "
+                "VALUES (%(scope)s,%(id)s,%(value)s,NULL,NULL) ON CONFLICT DO NOTHING RETURNING key,value",
+                id=str(event_id),
+                value=encoded,
+            )
+        else:
+            rows = await self._rows(
+                "UPDATE store SET value=%(value)s, updated_at=clock_timestamp() "
+                "WHERE prefix=%(scope)s AND key=%(id)s AND expires_at IS NULL AND value->>'revision'=%(revision)s "
+                "RETURNING key,value",
+                id=str(event_id),
+                value=encoded,
+                revision=str(body.expected_revision),
+            )
+        if rows:
+            return _entry(rows[0])
+        # 응답이 끊긴 직후 같은 PUT을 다시 보내도 새 버전이 생기지 않는다.
+        try:
+            saved = await self.get(event_id)
+        except ResourceReadError as exc:
+            if exc.code != "not_found":
+                raise
+        else:
+            if saved.model_copy(update={"revision": item.revision}) == item:
+                return saved
+        raise AgendaConflict
+
+    async def delete(self, event_id: UUID, revision: UUID) -> None:
+        # 늦게 온 생성 재전송으로 지운 정보가 되살아나지 않게 ID만 남긴다.
+        rows = await self._rows(
+            "UPDATE store SET value='{}'::jsonb, updated_at=clock_timestamp(), "
+            "ttl_minutes=1440, expires_at=clock_timestamp()+interval '1 day' "
+            "WHERE prefix=%(scope)s AND key=%(id)s AND expires_at IS NULL AND value->>'revision'=%(revision)s "
+            "RETURNING key",
+            id=str(event_id),
+            revision=str(revision),
+        )
+        if not rows:
+            await self.get(event_id)
+            raise AgendaConflict
+
+    async def entries(
+        self, period: TimeWindow | None = None, *, after: datetime | None = None
+    ) -> list[AgendaEntry]:
+        query = (
+            "SELECT key,value FROM store WHERE prefix=%(scope)s AND expires_at IS NULL "
+            "AND ((value#>>'{window,end}')::timestamptz > %(start)s "
+            "AND (value#>>'{window,start}')::timestamptz < %(end)s "
+            "OR (value->>'deadline')::timestamptz >= %(start)s "
+            "AND (value->>'deadline')::timestamptz < %(end)s) "
+            "ORDER BY coalesce(value#>>'{window,start}',value->>'deadline')::timestamptz,key"
+        )
+        if period:
+            rows = await self._rows(query, start=period.start, end=period.end)
+        elif after:
+            rows = await self._rows(
+                "SELECT key,value FROM store WHERE prefix=%(scope)s AND expires_at IS NULL "
+                "AND coalesce(value#>>'{window,start}',value->>'deadline')::timestamptz > %(after)s",
+                after=after,
+            )
+        else:
+            raise ValueError("조회 구간이 필요합니다.")
+        return [_entry(row) for row in rows]
+
+    async def snapshot(self, period: TimeWindow) -> CalendarSnapshot:
+        items = await self.entries(period)
+        return CalendarSnapshot(
+            account_id=self.account,
+            period=period,
+            synced_at=datetime.now(UTC),
+            events=tuple(as_event(item) for item in items if item.window),
+        )

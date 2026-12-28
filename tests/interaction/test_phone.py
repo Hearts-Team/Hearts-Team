@@ -581,6 +581,32 @@ def test_manual_phone_edits_do_not_replace_number_or_call(client, fake):
     assert fake.dials[0]["inputs"]["operationId"] == path.split("/")[-1]
 
 
+def test_rejected_phone_keeps_the_original_search(client, monkeypatch, fake):
+    from app.integration.connectors import search
+
+    from .computer_use.test_preview import Script, tool
+
+    monkeypatch.setenv("EXA_API_KEY", "fixture-only")
+    lookup = AsyncMock(return_value=[search.Result(url="https://example.org/hours")])
+    monkeypatch.setattr(search, "search", lookup)
+    model = Script(
+        tool("web_search", query="공방 운영시간"),
+        tool("make_phone_call", phone_number="02-000-0000", objective="영업시간 문의"),
+        tool("web_search", query="공방 영업일"),
+        AIMessage(content='{"message":"전화하지 않았습니다.","source_ids":[1],"preview_id":1}'),
+    )
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    run = client.post("/runs", json={"message": "운영시간 찾아보고 전화해 줘"}).json()
+    path = "/runs/" + run["run_id"]
+    view = wait_run(client, path, "waiting_approval")
+    decide_run(client, path, view["approval"], False).raise_for_status()
+    result = wait_run(client, path, "completed")
+    assert result["search"] == view["search"]
+    assert result["preview_url"] == "https://example.org/hours"
+    lookup.assert_awaited_once_with("공방 운영시간")
+    assert not fake.dials
+
+
 def test_rejected_phone_returns_to_model_without_dial(client, monkeypatch, fake):
     model, path, approval = start_phone_run(client, monkeypatch)
     assert decide_run(client, path, approval, False).status_code == 200
