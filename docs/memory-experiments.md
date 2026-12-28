@@ -65,7 +65,7 @@
 
 다른 실행이 X를 지운 뒤에도 새 요청에 X가 들어가거나 저장소에 X가 돌아왔다. #193에서 막은 경로를 나눠 확인한다.
 
-- MC-07: 격리 PostgreSQL과 모델 대역으로 [승인·질문 재개와 재시도](../tests/memory/lab/test_memory_resume.py)에서 X는 빠지고 유효한 Y는 남는지 본다. 승인 근거가 바뀌면 실행하지 않는다. 별도 [예산 예약 시험](../tests/memory/lab/test_memory_transmission.py)에서는 예약 뒤 삭제·만료를 감지하면 그 전송을 중단하고 예약을 푼다.
+- MC-07: 격리 PostgreSQL과 모델 대역으로 [승인·질문 재개와 재시도](../tests/memory/lab/test_memory_resume.py)에서 X는 빠지고 유효한 Y는 남는지 본다. 승인 근거가 바뀌면 실행하지 않는다. 별도 [예산 예약 시험](../tests/memory/lab/test_memory_transmission.py)에서는 예약 뒤 삭제·만료를 감지하면 그 전송을 중단하고 예약을 푼 다음, X만 뺀 요청을 새로 예약해 보낸다. 기억을 읽지 못하면 보내지 않는다. 보낸 뒤 X가 지워진 답은 버리고 실행을 실패로 마친다.
 - MC-19: [계획 복원과 같은 원본 재수신](../tests/memory/lab/test_memory_replay.py)으로 삭제를 되돌리지 않는다. 새 발화와 다른 Scope의 쓰기는 막지 않는다.
 
 이 시험은 서버 중단 복구, 실제 승인 대기 중 삭제, 개인 키로 보낸 요청이나 연간 부하의 증거가 아니다. MC-19·30의 수정 전후와 수정 해제 대조도 별도다.

@@ -42,8 +42,11 @@ def test_quota_reservation_is_not_a_license_to_send(tmp_path, monkeypatch, chang
         booked = asyncio.Event()
         checking = asyncio.Event()
         release = asyncio.Event()
+        held = []
 
         async def delayed(self, *args, **kwargs):
+            if booked.is_set():
+                held.append(max(balances(ledger).values()))
             reservation = await reserve(self, *args, **kwargs)
             booked.set()
             await release.wait()
@@ -81,9 +84,15 @@ def test_quota_reservation_is_not_a_license_to_send(tmp_path, monkeypatch, chang
                 elif change == "expire":
                     at = END
                 release.set()
-                if change == "none":
-                    assert (await request).context.memories == [x, y]
-                    assert script.count("Selection") == tracker.memory_calls == 1
+                if change in ("none", "delete", "expire"):
+                    left = [x, y] if change == "none" else [y]
+                    assert (await request).context.memories == left
+                    # 예약만 하고 보내지 않은 요청은 전송으로 세지 않는다.
+                    ((step, sent),) = script.full
+                    assert step == "Selection" and tracker.memory_calls == 1
+                    assert (x.text in sent) == (change == "none") and y.text in sent
+                    # 다시 예약하기 전에 보내지 않은 요청의 예약을 푼다.
+                    assert held == ([] if change == "none" else [0])
                     assert max(balances(ledger).values()) > 0  # 대역이 사용량을 보고하지 않았다.
                     return
                 if change == "cancel":

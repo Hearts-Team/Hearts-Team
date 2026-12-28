@@ -22,6 +22,7 @@ from app.contracts.agent_event import (
 
 from .bedrock_limiter import (
     BedrockQueueTimeout,
+    EvidenceChanged,
     RequestTiming,
     check_before_send,
     is_throttled,
@@ -432,6 +433,10 @@ async def transmission(model, messages, options):
     except BedrockQueueTimeout:
         status = "queue_timeout"
         error_code = "QUEUE_TIMEOUT"
+        raise
+    except EvidenceChanged:
+        # 보내기 전에 그만두었다. Gateway가 남은 근거로 새 요청을 만든다.
+        status = "cancelled"
         raise
     except asyncio.CancelledError:
         status = "cancelled"

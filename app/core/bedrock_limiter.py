@@ -23,6 +23,10 @@ class BedrockQueueTimeout(TimeoutError):
     """호출을 시작하기 전에 대기 한도를 초과했다."""
 
 
+class EvidenceChanged(RuntimeError):
+    """입력의 근거가 줄었다. 아직 보내지 않은 요청은 남은 근거로 다시 만들 수 있다."""
+
+
 @dataclass
 class RequestTiming:
     """같은 실행 안에서만 공유한다. 시간은 이벤트 루프의 단조 시계로 잰다."""
