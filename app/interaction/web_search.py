@@ -201,6 +201,7 @@ def search_tool(
             for index, source in enumerate(sources, start=1):
                 source["id"] = index
                 source["domain"] = urlsplit(source.pop("url")).hostname
-        return json.dumps({"sources": sources}, ensure_ascii=False), ToolOutcome.SUCCEEDED
+        text = json.dumps({"sources": sources}, ensure_ascii=False, separators=(",", ":"))
+        return text, ToolOutcome.SUCCEEDED
 
     return web_search

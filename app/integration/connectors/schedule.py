@@ -9,6 +9,7 @@ from langchain_core.tools import tool
 from langgraph.store.base import BaseStore
 
 from app.contracts import Scope, TimeWindow, ToolOutcome
+from app.contracts.agenda import AgendaEntry
 from app.contracts.operations import ResourceReadError
 from app.integration.agenda import Agenda
 
@@ -35,7 +36,36 @@ def resolve_day(text: str, today: date) -> date:
     return date.fromisoformat(text)
 
 
-def schedule_tool(store: BaseStore, owner: Scope):
+def requested_day(goal: str) -> str | None:
+    """날짜와 소유자를 직접 지정한 하루 조회만 허용한다. 변경·검색·요약은 제외한다."""
+    match = re.fullmatch(
+        r"(오늘|어제|내일|모레|[0-9]{4}-[0-9]{2}-[0-9]{2}) (?:내|제) 일정"
+        r"(?: 조회|을? (?:알려|보여) ?(?:줘|주세요))?[.?!]?",
+        goal.strip(),
+    )
+    return match[1] if match else None
+
+
+def _display(target: date, entries: list[AgendaEntry]) -> str:
+    def stamp(value: datetime) -> str:
+        local = value.astimezone(SEOUL)
+        precision = "auto" if local.second or local.microsecond else "minutes"
+        clock = local.time().isoformat(timespec=precision)
+        return clock if local.date() == target else f"{local.date()} {clock}"
+
+    lines = [f"{target} Hearts 일정과 마감 (한국 시간)"]
+    for entry in entries:
+        if entry.deadline:
+            when = f"{stamp(entry.deadline)} 마감"
+        else:
+            assert entry.window is not None  # AgendaDraft.validate_time
+            when = f"{stamp(entry.window.start)} – {stamp(entry.window.end)}"
+        # 제목은 다른 지시나 결과로 해석하지 않고 한 줄의 인용문으로만 표시한다.
+        lines.append(f"{when} · {json.dumps(entry.title, ensure_ascii=False)}")
+    return "\n".join(lines)
+
+
+def schedule_tool(store: BaseStore, owner: Scope, *, for_user: bool = False):
     @tool(response_format="content_and_artifact", description=DESCRIPTION)
     async def get_schedule(day: str) -> tuple[str, ToolOutcome]:
         try:
@@ -49,9 +79,13 @@ def schedule_tool(store: BaseStore, owner: Scope):
         try:
             entries = await Agenda(store, owner).entries(period)
         except ResourceReadError:
+            if for_user:
+                return "본인 일정을 읽지 못했습니다. 다시 시도해 주세요.", ToolOutcome.FAILED
             return "본인 일정을 읽지 못했습니다. 빈 일정으로 판단하지 마세요.", ToolOutcome.FAILED
         if not entries:
             return f"{target} Hearts에 저장된 일정이나 마감이 없습니다.", ToolOutcome.SUCCEEDED
+        if for_user:
+            return _display(target, entries), ToolOutcome.SUCCEEDED
         rows = [
             {
                 "title": entry.title,
@@ -66,6 +100,6 @@ def schedule_tool(store: BaseStore, owner: Scope):
             }
             for entry in entries
         ]
-        return json.dumps(rows, ensure_ascii=False), ToolOutcome.SUCCEEDED
+        return json.dumps(rows, ensure_ascii=False, separators=(",", ":")), ToolOutcome.SUCCEEDED
 
     return get_schedule

@@ -71,6 +71,14 @@ def test_saved_queries_include_both_top_threes(path):
             assert set(c["expected"]) <= found
 
 
+def test_tied_candidates_are_cut_by_approved_name(monkeypatch):
+    first, second, third, denied = sorted(catalog())[:4]
+    scores = {third: 1, second: 1, first: 1, denied: 2}
+    monkeypatch.setattr(tool_registry, "_inverted", lambda: {"공항": scores})
+    found = rank("공항", {second, third, first}, limit=2)
+    assert [m.tool["name"] for m in found] == [first, second]
+
+
 def test_parallel_retrieval_keeps_first_occurrence_without_backfill(monkeypatch):
     rendezvous = Barrier(2, timeout=3)
     names = set(catalog())
