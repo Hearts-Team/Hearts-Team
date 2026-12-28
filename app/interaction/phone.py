@@ -405,7 +405,9 @@ class PhoneService:
                 raise HTTPException(429, "대기 중인 전화가 많습니다.")
         call = Call(approval=approval, inquiry=inquiry)
         self.calls[approval.action.operation_id] = call
-        await self._save(call)
+        # 첫 저장이 끝나기 전의 조회가 기록이 없다고 보고 통화를 지우지 않게 한다.
+        async with call._lock:
+            await self._save(call)
         return call
 
     async def prepare(self, scope: Scope, spec: CallSpec) -> CallView:
