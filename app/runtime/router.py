@@ -502,6 +502,7 @@ async def delete_activity(request: Request, activity_id: UUID) -> Response:
         raise HTTPException(503, "활동 내역 삭제를 확인하지 못했습니다.") from None
     if not deleted:
         raise HTTPException(404, "활동 내역이 없거나 만료되었습니다.")
+    request.state.storage.refresh_widgets(request.state.scope)
     return Response(status_code=204)
 
 

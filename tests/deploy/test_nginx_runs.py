@@ -1,4 +1,4 @@
-"""공개 실행 경로가 다른 인증 그룹과 겹치지 않는지 예시 설정으로 검사한다."""
+"""공개 실행·위젯 경로가 다른 인증 그룹과 겹치지 않는지 예시 설정으로 검사한다."""
 
 import re
 from pathlib import Path
@@ -42,6 +42,35 @@ def test_runs_share_their_own_config_auth_group(prefix):
     assert not matching(prefix + "/other/runs")
     assert not matching(f"{prefix}/phone-calls/{RUN_ID}/answer")
     assert matching(f"{prefix}/phone-calls/{RUN_ID}/decision") == group
+
+
+def test_widgets_only_use_the_api_key_group():
+    group = matching("/api/config")
+    assert len(group) == 1
+    for path in (
+        "/widgets",
+        "/widgets/events",
+        "/widgets/calendar",
+        "/widgets/preferences",
+        "/widgets/collections/today_tasks",
+        "/widgets/items/T-1",
+        "/widgets/today/actions",
+    ):
+        assert matching("/api" + path) == group
+        assert not matching(path)
+        assert not matching("/admin" + path)
+
+    for suffix in ("/", "/other", "/events/extra", "/items/T-1/actions", "/today/approve"):
+        assert not matching("/api/widgets" + suffix)
+
+
+@pytest.mark.parametrize("route", ["collections/{}", "items/{}", "{}/actions"])
+def test_widget_ids_are_bounded_path_segments(route):
+    path = "/api/widgets/" + route
+    for valid in ("A", "Aa0_-" * 20):
+        assert matching(path.format(valid)) == matching("/api/config")
+    for invalid in ("", "a" * 101, "a.b", "a/b", "a%2Fb", "한글"):
+        assert not matching(path.format(invalid))
 
 
 def test_key_management_stays_in_admin_group():

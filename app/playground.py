@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Annotated
 from uuid import UUID, uuid5
 
+import httpx
 from fastapi import APIRouter, Body, FastAPI, HTTPException, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
@@ -22,6 +23,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.contracts import Scope
+from app.contracts.interfaces import WidgetProvider
 from app.core.config import (
     BROWSER_TIMEOUT,
     MAX_BROWSER_MODEL_CALLS,
@@ -55,10 +57,13 @@ from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
 from app.interaction import agenda, booking, phone, web_search
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_DESCRIPTION
+from app.interaction.router import widget_router
+from app.interaction.widget_provider import HeartsWidgets
 from app.memory import conversation
 from app.memory.router import router as memory_router
 from app.runtime import mobile
 from app.runtime.check_requests import CheckProviders
+from app.runtime.checkpoint import RuntimeStore
 from app.runtime.clarification import QUESTION_RULES, ask_user
 from app.runtime.demo import get_schedule
 from app.runtime.graph import SYSTEM_PROMPT
@@ -130,7 +135,11 @@ def install_openai_key(routes: APIRouter) -> None:
 
 
 def install_playground(
-    app: FastAPI, *, shared: bool, check_providers: CheckProviders | None = None
+    app: FastAPI,
+    *,
+    shared: bool,
+    check_providers: CheckProviders | None = None,
+    widget_provider: WidgetProvider | None = None,
 ) -> None:
     protect_server_logs()
     app.state.shared = shared
@@ -351,7 +360,23 @@ def install_playground(
         try:
             async with AsyncExitStack() as stack:
                 state = await stack.enter_async_context(lifespan(app))
-                yield state
+                storage = state["storage"]
+                # 공용 앱에서 재시작하면 사라지는 할 일을 만들지 않는다.
+                if (
+                    engine is None
+                    or widget_provider is not None
+                    or not isinstance(storage.store, RuntimeStore)
+                ):
+                    yield state
+                else:
+                    async with httpx.AsyncClient(timeout=5, trust_env=False) as http:
+                        provider = HeartsWidgets(storage, state["runs"], http)
+                        app.state.widget_provider = provider
+                        try:
+                            yield state
+                        finally:
+                            app.state.widget_provider = None
+                            await provider.close()
         finally:
             if engine is not None:
                 await run_in_threadpool(engine.dispose)
@@ -373,6 +398,8 @@ def install_playground(
         api.include_router(mobile_router)
         api.get("/config", response_model=Config, tags=["설정"], summary="서버 설정 조회")(config)
         api.include_router(agenda.router)
+        app.state.widget_provider = widget_provider
+        api.include_router(widget_router)
         api.include_router(endpoints)
         if check_providers is not None:
             app.state.check_providers = check_providers

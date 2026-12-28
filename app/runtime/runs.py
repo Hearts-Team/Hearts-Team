@@ -937,6 +937,8 @@ class Run:
             event, approved_tool=self.approval.action.tool_name if approved else None
         )
         self.summary = event
+        if event.tool_name:
+            self.storage.refresh_widgets(self.task.scope)
         self.events.append(f"data: {event.model_dump_json(exclude_none=True)}")
         self.changed.set()
 
@@ -1107,6 +1109,8 @@ class Run:
     async def _save_memory(self, plan: conversation.MemoryPlan | None, note: str | None) -> None:
         self.memory_plan, self.memory_note = plan, note
         await self._save()
+        if plan is None:
+            self.storage.refresh_widgets(self.task.scope)
 
     async def _finish_memory_plan(self) -> None:
         """중단되기 전에 고른 대로 마저 지우고 저장한다. 다른 준비가 실패해도 남지 않게 먼저 한다."""
@@ -1273,6 +1277,7 @@ class Run:
         except Exception:
             if self.trace:
                 self.trace.log.event("activity", "failed", error_code="SAVE_FAILED")
+        self.storage.refresh_widgets(self.task.scope)
 
     def _can_answer_directly(self) -> bool:
         return (
@@ -1323,7 +1328,9 @@ class Run:
         if search:
             rules.append(web_search.RULES)
             tool = web_search.search_tool(
-                self._search_progress, numbered=self.voice_character is None
+                self._search_progress,
+                numbered=self.voice_character is None,
+                already_searched=self._search_finished,
             )
             tools.append(ToolSpec(tool=tool, needs_approval=False, display_name="웹 검색"))
         if self.mode != "mock" and transport.enabled():
@@ -1335,9 +1342,12 @@ class Run:
             )
         return tools, rules
 
+    def _search_finished(self) -> bool:
+        # 빈 목록과 조회 실패도 같은 검색의 최종 상태다. 결과를 받기 전에 중단된 요청은 이어 간다.
+        return self.search is not None and self.search.status != "searching"
+
     def _search_answer_rules(self) -> str | None:
-        # 검색어 거부나 승인 대기로 보류된 호출에는 실제 검색 결과가 없다.
-        if self.search is None or self.search.status == "searching":
+        if not self._search_finished():
             return None
         style = (
             web_search.TEXT_ANSWER_RULES
@@ -1471,6 +1481,7 @@ class Run:
             if not self.accepted and self.request_id is not None:
                 self.storage.forget_unconfirmed(self.task.scope, self.request_id)
             self.accepted = True
+            self.storage.refresh_widgets(self.task.scope)
             if self.suspending:
                 return
             if self._restored_stop is not None:
@@ -2077,6 +2088,7 @@ class Run:
 
     def _wait_for_input(self) -> None:
         self.waiting = True
+        self.storage.refresh_widgets(self.task.scope)
         if self._slot is not None:
             self._release(self._slot)
         if question := self.pending_question:
