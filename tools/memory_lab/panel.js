@@ -156,7 +156,7 @@ function draw({memories, run}) {
     ? korean(run.at) + "에 물은 것으로 했어요."
     : "날짜를 옮겼지만, 보낸 기억이 없어서 AI에게 옮긴 날짜도 보내지 않았어요.", "muted");
   add(body, "p", usedText[run.memory] ?? (run.used.length
-    ? "기억 " + run.used.length + "개를 골라 AI에게 보냈어요. 답에 반영했는지는 답을 읽고 확인하세요."
+    ? "기억 " + run.used.length + "개를 AI에게 보냈어요. 답에 반영했는지는 답을 읽고 확인하세요."
     : "기억을 살펴봤지만 이 질문에 맞는 것이 없어 보내지 않았어요."), "muted");
   const gone = run.used.filter(u => !memories.some(m => m.text === u.text && m.source === u.source));
   for (const memory of gone) add(body, "p", "보낸 뒤 지워진 기억: " + memory.text, "muted");
