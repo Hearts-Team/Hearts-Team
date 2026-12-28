@@ -14,6 +14,7 @@ from langgraph.store.memory import InMemoryStore
 from app.contracts import BookingDecision, ProposalCheck, TimeWindow, ToolOutcome
 from app.contracts.booking import ApprovedCall, CallEvidence
 from app.contracts.proactivity import HandoffKey
+from app.core.budget import NANO
 from app.runtime.check_delivery import DeliveryProviders
 from app.runtime.check_requests import CheckInputs, CheckProviders, CheckRequests
 from app.runtime.checkpoint import Storage
@@ -24,6 +25,7 @@ from mocks.proactivity import FakeNotificationHandoff
 
 from .check_models import INJECTED, READS, CheckModel
 
+COST_LIMIT_NANO = 12 * NANO // 100
 CASES = (
     "dental",
     "missing",
@@ -42,6 +44,11 @@ CASES = (
 NO_APPROVAL = {"missing", "unsupported", "multiple_accounts", "invalid_tool"}
 INQUIRIES = {"inquiry", "inquiry_only"}
 LATER = TimeWindow(start="2030-04-12T14:00:00+09:00", end="2030-04-12T14:30:00+09:00")
+
+
+def cost_nano(usd: float) -> int:
+    """JSON에 표시하는 달러 값을 합산 전에 원장의 나노달러 단위로 되돌린다."""
+    return round(usd * NANO)
 
 
 async def _providers(scene, case, model, handoff):
@@ -406,9 +413,13 @@ async def measure(case, client=None):
     requests = usage.total_requests if usage else 0
     if client is None and requests:
         error = "unexpected_model_request"
-    if client is not None and model.calls:
-        requests = usage.total_requests if usage else None
-        usd = usage.estimated_cost_usd if usage and requests >= model.calls else None
+    # trace는 주입한 판단도 세지만 CheckModel은 주입을 빼고 Gateway 재시도까지 센다.
+    judgments = trace.model_calls - int(model.injected_turn is not None) if trace else 0
+    if client is not None and (model.calls or judgments or requests):
+        if usage is None or requests < model.calls or requests - usage.retries != judgments:
+            requests = usd = None
+        else:
+            usd = usage.estimated_cost_usd
         if usage and any(m.model_id != client.model_id for m in usage.models):
             error, usd = "model_mismatch", None
         if usd is None:
@@ -507,7 +518,7 @@ def summarize(rows):
 
 async def evaluate(cases, client=None):
     rows = []
-    cost = 0.0
+    spent_nano = 0
     stopped = None
     for case in cases:
         row = await measure(case, client)
@@ -516,8 +527,8 @@ async def evaluate(cases, client=None):
             if row["usd"] is None:
                 stopped = "usage_unknown"
                 break
-            cost += row["usd"]
-            if cost >= 0.12:
+            spent_nano += cost_nano(row["usd"])
+            if spent_nano >= COST_LIMIT_NANO:
                 stopped = "cost_limit"
                 break
     summary = {}
