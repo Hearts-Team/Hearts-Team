@@ -126,7 +126,7 @@ Playground는 새로고침에 대비해 현재 실행 ID만 탭의 `sessionStora
 | AWS Bedrock의 Nova 2 Lite | 웹 탐색 목표와 행동 판단에 사용하는 화면 자료 | 웹 탐색 중 브라우저 모델을 호출할 때 |
 | AWS Bedrock의 대화 모델 | 추가 답변을 포함한 대화, 기억, 도구 결과, 웹 페이지 본문, 전화번호와 통화 요약 | Bedrock 모드 |
 | AWS Bedrock의 Titan | 사용자의 질문 | 공공데이터 검색을 켜고 `PUBLIC_DATA_SEARCH`가 `hybrid`일 때 |
-| 공공데이터포털(`apis.data.go.kr`, `api.odcloud.kr`) | 모델이 고른 공개 조회 조건. 국세청 상태 조회는 공개 사업자등록번호 1건 | 승인된 공공데이터 도구를 호출할 때 |
+| 공공데이터포털(`apis.data.go.kr`, `api.odcloud.kr`) | 모델이 고른 공개 조회 조건과 지원하는 서비스의 페이지 번호. 국세청 상태 조회는 공개 사업자등록번호 1건 | 승인된 공공데이터 도구를 호출할 때 |
 | Tavily, Exa | 검색어 | 웹 검색 |
 | 방문한 웹사이트 | 접속 주소와 입력한 검색어 | 웹 탐색 |
 | ElevenLabs | 최종 답변의 글 | 음성 모드 |
