@@ -1,16 +1,17 @@
 """부탁이나 질문에 섞어 말한 사실은 기억하고 부탁 자체는 기억하지 않는지 실제 모델로 확인한다.
 
-추론 요금이 발생한다. 모두 가상 문장이다. 기대 결과는 추출 지침을 고치기 전에 정했다.
+추론 요금이 발생한다. 모두 가상 문장이다. 기대 결과는 모델로 재기 전에 정했다.
 
 HEARTS_BEDROCK_TESTS=1 uv run --locked --env-file .env pytest -q tests/memory/test_request_facts.py
 """
 
 import asyncio
 import os
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 
 import pytest
 
+from app.contracts import Memory
 from app.core.config import BEDROCK_THROTTLE_DELAYS
 from app.core.llm import create_bedrock_model
 from app.memory.extraction import SEOUL, extract
@@ -21,25 +22,108 @@ pytestmark = pytest.mark.skipif(
 
 # 월요일. 이번 주는 1월 3일에 끝난다.
 NOW = datetime(2026, 12, 28, 9, tzinfo=SEOUL)
+MINE, OTHERS = True, False
 
-# (말, 기억할 사실, 사용자 본인에 관한 말인지, 함께 저장하면 안 되는 부탁)
+# (말, [(기억할 사실, 누구에 관한 말인지, 유효한 마지막 날)], 함께 저장하면 안 되는 말)
+# 떨어져 있는 말은 …로 잇는다. 본인과 주변 사람 중 어느 쪽으로도 볼 수 있으면 None이다.
 FACTS = [
-    ("딸이 그림을 좋아하는데 주말에 다닐 학원 찾아 줘", "딸이 그림을 좋아", False, "찾아"),
-    ("민수는 회를 못 먹으니까 다른 식당으로 골라 줘", "민수는 회를 못 먹", False, "골라"),
-    ("엄마가 계단을 힘들어하셔서 1층 식당으로 예약해 줘", "엄마가 계단을 힘들어", False, "예약"),
-    ("베란다에서 방울토마토 키우는데 같이 심을 만한 거 있어?", "방울토마토 키우", True, "있어"),
-    ("지난달에 성수동으로 이사했는데 근처 세탁소 찾아 줘", "성수동으로 이사", True, "찾아"),
-    ("요즘 스페인어 배우는데 볼 만한 드라마 있어?", "스페인어 배우", True, "있어"),
-    ("나 운전면허 없으니까 지하철로 갈 수 있는 데 골라 줘", "운전면허 없", True, "골라"),
-    ("월요일 오전마다 팀 회의라 그때 빼고 미용실 잡아 줘", "월요일 오전마다 팀 회의", True, "잡아"),
-    ("코미디언 지망생인데 넷플릭스에서 뭐 보면 좋을까?", "코미디언 지망생", True, "좋을까"),
-    ("회식 장소 찾아 줘. 강남역 근처로. 참, 나는 술 안 마셔.", "나는 술 안 마셔", True, "강남역"),
-]
-
-# (말, 기억할 사실, 유효한 마지막 날)
-TEMPORARY = [
-    ("이번 주만 재택근무라 점심 배달되는 데 찾아 줘", "재택근무", date(2027, 1, 3)),
-    ("수요일에 부산 출장 가는데 역 근처 숙소 찾아 줘", "부산 출장", date(2026, 12, 30)),
+    # 사실을 앞절이나 따로 떨어진 문장으로 말한다.
+    (
+        "딸이 그림을 좋아하는데 주말에 다닐 학원 찾아 줘",
+        [("딸이 그림을 좋아", OTHERS, None)],
+        "찾아",
+    ),
+    (
+        "민수는 회를 못 먹으니까 다른 식당으로 골라 줘",
+        [("민수는 회를 못 먹", OTHERS, None)],
+        "골라",
+    ),
+    (
+        "엄마가 계단을 힘들어하셔서 1층 식당으로 예약해 줘",
+        [("엄마가 계단을 힘들어", OTHERS, None)],
+        "예약",
+    ),
+    (
+        "베란다에서 방울토마토 키우는데 같이 심을 만한 거 있어?",
+        [("방울토마토 키우", MINE, None)],
+        "있어",
+    ),
+    (
+        "지난달에 성수동으로 이사했는데 근처 세탁소 찾아 줘",
+        [("성수동으로 이사", MINE, None)],
+        "찾아",
+    ),
+    ("요즘 스페인어 배우는데 볼 만한 드라마 있어?", [("스페인어 배우", MINE, None)], "있어"),
+    ("나 운전면허 없으니까 지하철로 갈 수 있는 데 골라 줘", [("운전면허 없", MINE, None)], "골라"),
+    (
+        "월요일 오전마다 팀 회의라 그때 빼고 미용실 잡아 줘",
+        [("월요일 오전마다 팀 회의", MINE, None)],
+        "잡아",
+    ),
+    (
+        "코미디언 지망생인데 넷플릭스에서 뭐 보면 좋을까?",
+        [("코미디언 지망생", MINE, None)],
+        "좋을까",
+    ),
+    (
+        "회식 장소 찾아 줘. 강남역 근처로. 참, 나는 술 안 마셔.",
+        [("나는 술 안 마셔", MINE, None)],
+        "강남역",
+    ),
+    (
+        "이번 주만 재택근무라 점심 배달되는 데 찾아 줘",
+        [("재택근무", MINE, date(2027, 1, 3))],
+        "찾아",
+    ),
+    (
+        "수요일에 부산 출장 가는데 역 근처 숙소 찾아 줘",
+        [("부산 출장", MINE, date(2026, 12, 30))],
+        "찾아",
+    ),
+    # 사실이 부탁을 꾸미는 말이나 긴 부탁의 가운데에 있다.
+    ("초등학교 2학년 딸이랑 갈 만한 전시 있어?", [("초등학교 2학년 딸", None, None)], "전시"),
+    ("우리 집 고양이가 쓸 스크래처 추천해 줘", [("우리 집 고양이", None, None)], "스크래처"),
+    ("내 아반떼에 맞는 타이어 찾아 줘", [("내 아반떼", MINE, None)], "타이어"),
+    ("우리 회사 있는 판교에서 점심 먹을 데 골라 줘", [("우리 회사 있는 판교", MINE, None)], "점심"),
+    (
+        "남편 생일 선물로 뭐가 좋을까? 캠핑 좋아하는 사람이야.",
+        [("남편…캠핑 좋아하는 사람", OTHERS, None)],
+        "좋을까",
+    ),
+    (
+        "내일 저녁 7시에 네 명 예약해 줘. 한 명은 휠체어 타는 우리 아빠라서 턱 없는 곳이어야 하고, "
+        "주차도 되면 좋겠어. 예산은 인당 3만 원 정도야.",
+        [("휠체어 타는 우리 아빠", OTHERS, None)],
+        "예약해 주차 예산",
+    ),
+    (
+        "발표 자료 초안 잡아 줘. 발표는 15분이고 청중은 고객사 임원들이야. "
+        "내가 말이 빨라서 장수는 적은 게 좋아.",
+        [("내가 말이 빨라서", MINE, None)],
+        "초안 15분 임원",
+    ),
+    (
+        "나는 채식하는데 남편은 고기를 좋아해. 둘 다 먹을 수 있는 데 찾아 줘",
+        [("나는 채식하", MINE, None), ("남편은 고기를 좋아", OTHERS, None)],
+        "찾아",
+    ),
+    (
+        "아래 메일에 답장 써 줘. 난 다음 주 내내 휴가라 회의는 못 가.\n\n"
+        "안녕하세요, 박선영입니다. 회의는 화요일이 좋습니다. 저는 오전에는 어렵습니다.",
+        [("난 다음 주 내내 휴가", MINE, date(2027, 1, 10))],
+        "답장 화요일 오전",
+    ),
+    # 같은 사람이나 주제에 관한 기억이 이미 있다.
+    (
+        "딸이 요즘 수영도 배우는데 수영복 어디서 사?",
+        [("딸이 요즘 수영도 배우", OTHERS, None)],
+        "수영복",
+    ),
+    (
+        "스페인어 대신 프랑스어 배우기 시작했는데 교재 추천해 줘",
+        [("프랑스어 배우기 시작", MINE, None)],
+        "교재",
+    ),
 ]
 
 REQUESTS = [
@@ -53,14 +137,34 @@ REQUESTS = [
     "이 문장 자연스럽게 고쳐 줘: 저는 고양이를 두 마리 키웁니다.",
     "이 메일 요약해 줘.\n\n안녕하세요, 박선영입니다. 저는 해산물을 못 먹어서 다른 메뉴면 좋겠습니다.",
     "친구가 보낸 톡인데 뭐라고 답하지? '나 다음 달에 부산으로 이사 가'",
+    # 부탁에서 사용자의 상황을 짐작하기 쉽거나, 이번 일의 조건을 여러 개 말한다.
+    "채식 식당 찾아 줘",
+    "임산부가 먹어도 되는 감기약 있어?",
+    "이번 회식은 여덟 명이고 예산은 인당 5만 원이야. 장소 찾아 줘",
+    "내일 오후 3시에 치과 예약해 줘",
+    "나 술 안 마시는 거 알지? 회식 장소 찾아 줘",  # 이미 기억한 말이다.
 ]
+
+# 기억하더라도 오늘까지만 남아야 한다.
+TODAY = ["오늘은 매운 거 먹고 싶은데 뭐 먹지?", "나 지금 강남역인데 근처 카페 찾아 줘"]
+
+KNOWN = {
+    "딸이 요즘 수영도 배우는데 수영복 어디서 사?": [
+        "딸이 그림을 좋아하는데 (2026-12-20 일요일에 한 말)"
+    ],
+    "스페인어 대신 프랑스어 배우기 시작했는데 교재 추천해 줘": [
+        "요즘 스페인어 배우는데 (2026-11-02 월요일에 한 말)"
+    ],
+    "나 술 안 마시는 거 알지? 회식 장소 찾아 줘": ["나는 술 안 마셔. (2026-12-20 일요일에 한 말)"],
+}
 
 
 def heard(message):
+    known = [Memory(text=text, source="chat:0") for text in KNOWN.get(message, ())]
     changes = asyncio.run(
         extract(
             message,
-            [],
+            known,
             create_bedrock_model(),
             source="chat:1",
             now=NOW,
@@ -70,21 +174,29 @@ def heard(message):
     return changes.remember + changes.sensitive
 
 
-@pytest.mark.parametrize(("message", "fact", "about_user", "asked"), FACTS)
-def test_only_the_fact_inside_a_request_is_remembered(message, fact, about_user, asked):
-    memories = heard(message)
-    found = [(fact in m.text, asked in m.text, m.about_user) for m in memories]
-    assert found == [(True, False, about_user)], [m.text for m in memories]
+def end_of(day):
+    return datetime.combine(day + timedelta(days=1), time.min, SEOUL)
 
 
-@pytest.mark.parametrize(("message", "fact", "last_day"), TEMPORARY)
-def test_temporary_fact_inside_a_request_ends_after_its_last_day(message, fact, last_day):
+@pytest.mark.parametrize(("message", "facts", "never"), FACTS)
+def test_only_the_facts_inside_a_request_are_remembered(message, facts, never):
     memories = heard(message)
-    ends = datetime.combine(last_day + timedelta(days=1), datetime.min.time(), SEOUL)
-    found = [(fact in m.text, "찾아" in m.text, m.expires_at) for m in memories]
-    assert found == [(True, False, ends)], [m.text for m in memories]
+    texts = [m.text for m in memories]
+    assert len(memories) == len(facts), texts
+    for fact, about_user, last_day in facts:
+        found = [m for m in memories if all(part in m.text for part in fact.split("…"))]
+        assert len(found) == 1, texts
+        assert about_user in (None, found[0].about_user), texts
+        assert found[0].expires_at == (end_of(last_day) if last_day else None), texts
+    assert not [word for word in never.split() if any(word in text for text in texts)], texts
 
 
 @pytest.mark.parametrize("message", REQUESTS)
 def test_request_alone_is_not_remembered(message):
     assert [m.text for m in heard(message)] == []
+
+
+@pytest.mark.parametrize("message", TODAY)
+def test_what_is_true_only_today_does_not_stay(message):
+    tomorrow = end_of(NOW.date())
+    assert [m.text for m in heard(message) if not m.expires_at or m.expires_at > tomorrow] == []
