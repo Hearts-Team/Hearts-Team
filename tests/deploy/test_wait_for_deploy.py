@@ -48,6 +48,14 @@ def test_poll_cadence_and_server_timings(monkeypatch, tmp_path):
     assert "private log" not in report
 
 
+def test_failed_store_check_names_only_the_stage():
+    output = "DEPLOY_AT db 1.5\npassword=secret\nDEPLOY_CHECK_FAILED booking_database\n"
+    plugin = {"Name": "deploy", "Output": output}
+    report = ssm.report({"Status": "Failed", "CommandPlugins": [plugin]}, 1, 2)
+    assert "`booking_database`" in report
+    assert "secret" not in report
+
+
 def test_failure_or_deadline_stops_deployment(monkeypatch, tmp_path):
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
     clock = Mock()

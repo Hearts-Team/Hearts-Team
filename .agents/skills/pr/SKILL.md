@@ -196,4 +196,6 @@ A PR is a one-way door when it does any of these. Everything else is two-way.
 
 Judge what happens after the merge, not whether the commit can be reverted. Reverting the code does not bring back data that was already sent or deleted. CI fails when the body has no door.
 
+When a PR to `dev` adds a file under `migrations/versions/`, apply it to the server database before the merge (`migrations/README.md`). Then add this line under the door: `**서버 DB:** <revision> 적용함`. Write it only after you saw the new version on the server. The `Door` check fails without it, because a merge without the migration stops every later deploy.
+
 The blast radius is the potential impact or scope of the changes introduced by this PR. Consider all possibilities. Examples are layout shift, breakages for consumers, mobile responsiveness, etc.
