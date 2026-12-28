@@ -400,6 +400,119 @@ def test_cancelled_openai_stream_keeps_slot_until_transport_closes(monkeypatch):
         asyncio.run(scenario())
 
 
+def test_cancel_after_read_before_consumer_keeps_slot_through_close(monkeypatch):
+    from langchain_core.messages import AIMessageChunk
+    from langchain_core.outputs import ChatGenerationChunk
+
+    from app.core.bedrock_limiter import BedrockQueueTimeout, shared_limiter
+
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_CONCURRENCY", 1)
+    closing, finish = asyncio.Event(), asyncio.Event()
+
+    async def scenario():
+        async def response_stream(self, *args, **kwargs):
+            try:
+                asyncio.get_running_loop().call_soon(consumer.cancel)
+                yield ChatGenerationChunk(message=AIMessageChunk(content="미전달"))
+            finally:
+                closing.set()
+                await finish.wait()
+
+        monkeypatch.setattr(llm._LimitedOpenAI, "_astream_responses", response_stream)
+        limiter = shared_limiter()
+        stream = llm.create_openai_model().astream("가상 일정")
+        consumer = asyncio.ensure_future(anext(stream))
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(consumer, 3)
+            await asyncio.wait_for(closing.wait(), 1)
+            limiter.timeout = 0.05
+            with pytest.raises(BedrockQueueTimeout):
+                async with limiter.request("other"):
+                    pytest.fail("읽기 취소 직후 전송 자리가 풀렸습니다.")
+        finally:
+            finish.set()
+        limiter.timeout = 1
+        async with limiter.request("other") as wait:
+            assert await wait(asyncio.sleep(0, result="ok")) == "ok"
+
+    asyncio.run(scenario())
+
+
+def test_consumer_failure_closes_partial_stream_before_slot_reuse(monkeypatch):
+    from app.core import gateway
+    from app.core.bedrock_limiter import BedrockQueueTimeout, shared_limiter
+    from app.core.config import ModelRole
+    from app.core.usage import UsageTracker
+
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_CONCURRENCY", 1)
+    closing, finish = asyncio.Event(), asyncio.Event()
+    seen = []
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            event = {
+                "type": "response.output_text.delta",
+                "sequence_number": 1,
+                "item_id": "msg_1",
+                "content_index": 0,
+                "output_index": 0,
+                "delta": "첫 조각",
+                "logprobs": [],
+            }
+            yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+            pytest.fail("소비자가 중단한 뒤 다시 읽었습니다.")
+
+        async def aclose(self):
+            closing.set()
+            await finish.wait()
+
+    async def send(request):
+        return httpx.Response(
+            200, request=request, headers={"content-type": "text/event-stream"}, stream=Body()
+        )
+
+    def stop(chunk):
+        seen.append(chunk.text)
+        raise ValueError("consumer stopped")
+
+    async def scenario():
+        limiter = shared_limiter()
+        tracker = UsageTracker()
+        task = asyncio.create_task(
+            gateway.stream(
+                role=ModelRole.ANSWER,
+                model=llm.create_openai_model(),
+                messages=["가상 일정"],
+                context=tracker,
+                on_chunk=stop,
+                delays=(0,),
+            )
+        )
+        try:
+            await asyncio.wait_for(closing.wait(), 3)
+            assert not task.done()
+            limiter.timeout = 0.05
+            with pytest.raises(BedrockQueueTimeout):
+                async with limiter.request("other"):
+                    pytest.fail("응답을 닫기 전에 다음 요청이 시작됐습니다.")
+        finally:
+            finish.set()
+        with pytest.raises(ValueError, match="consumer stopped"):
+            await task
+        assert seen == ["첫 조각"]
+        assert tracker.summary().total_requests == 1
+        assert tracker.summary().input_tokens is None
+        limiter.timeout = 1
+        async with limiter.request("other") as wait:
+            assert await wait(asyncio.sleep(0, result="ok")) == "ok"
+
+    with mock_openai(monkeypatch, send):
+        asyncio.run(scenario())
+
+
 def test_openai_resumes_after_approval_without_repeating_tool(
     client, api, monkeypatch, budget_path
 ):

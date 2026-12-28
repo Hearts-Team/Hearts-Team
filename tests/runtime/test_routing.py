@@ -158,7 +158,10 @@ def test_mixed_calculation_uses_normal_memory_path_once(client, api, monkeypatch
 
 
 def test_calculation_stops_on_memory_read_error(client, api, monkeypatch):
-    async def fail(self, *, at):
+    reads = []
+
+    async def fail(self, **kwargs):
+        reads.append("storage unavailable")
         raise OSError("synthetic-private")
 
     monkeypatch.setenv("HEARTS_MEMORY", "1")
@@ -169,6 +172,7 @@ def test_calculation_stops_on_memory_read_error(client, api, monkeypatch):
     assert result == client.get(path).json()
     assert result["status"] == "failed" and "기억을 확인하지 못해" in result["message"]
     assert "synthetic-private" not in str(result)
+    assert reads == ["storage unavailable"]
     assert result["summary"]["model_calls"] == 0 and not api[0]
 
 
@@ -185,7 +189,7 @@ def test_interrupted_memory_read_does_not_shortcut_after_restore(api, monkeypatc
     async def scenario():
         started = asyncio.Event()
 
-        async def block(self, *, at):
+        async def block(self, **kwargs):
             started.set()
             await asyncio.Future()
 

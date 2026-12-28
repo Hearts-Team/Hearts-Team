@@ -270,6 +270,41 @@ def test_parallel_rejections_raise_backoff_once_per_round():
     asyncio.run(scenario())
 
 
+def test_stream_cleanup_cannot_erase_late_throttling(monkeypatch):
+    monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_CONCURRENCY", 1)
+
+    async def scenario():
+        limiter = BedrockLimiter(interval=0, timeout=1)
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def chunks():
+            started.set()
+            await finish.wait()
+            metadata = {"HTTPStatusCode": 429, "HTTPHeaders": {"retry-after": "5"}}
+            raise ClientError({"ResponseMetadata": metadata}, "Converse")
+            yield
+
+        async def read():
+            stream = chunks()
+            async with limiter.request("chat") as wait:
+                await wait(anext(stream), stream=stream)
+
+        job = asyncio.create_task(read())
+        await asyncio.wait_for(started.wait(), 1)
+        job.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+        finish.set()
+        async with limiter.request("other") as wait:
+            assert await wait(asyncio.sleep(0, result="ok")) == "ok"
+        limiter.timeout = 0.05
+        with pytest.raises(BedrockQueueTimeout):
+            async with limiter.request("chat"):
+                pytest.fail("뒤늦은 429를 무시하고 같은 모델에 다시 보냈습니다.")
+
+    asyncio.run(scenario())
+
+
 def test_late_rejection_only_extends_an_explicit_retry_after():
     async def scenario():
         limiter = BedrockLimiter()

@@ -229,17 +229,29 @@ class BedrockLimiter:
         started = await self._acquire(model, timing)
         loop = asyncio.get_running_loop()
         pending: asyncio.Future | None = None
+        interrupted: asyncio.Future | None = None
 
-        async def wait[T](call: Awaitable[T]) -> T:
-            nonlocal pending
+        async def close_after_read(read: asyncio.Future, stream) -> None:
+            if not read.done():
+                await asyncio.wait((read,))
+            await stream.aclose()
+
+        async def wait[T](call: Awaitable[T], *, stream=None, closing: bool = False) -> T:
+            nonlocal pending, interrupted
+            if closing:
+                interrupted = pending
             before = loop.time()
             pending = asyncio.ensure_future(call)
             try:
                 return await asyncio.shield(pending)
             except asyncio.CancelledError:
                 # 스레드에서 동작하는 SDK는 감싼 태스크만 취소하면 자리를 너무 일찍 내준다.
-                if cancellable:
+                if cancellable and not closing:
                     pending.cancel()
+                if stream is not None:
+                    # 읽기가 이미 끝났어도 소비자가 조각을 받기 직전에 취소될 수 있다.
+                    interrupted = pending
+                    pending = loop.create_task(close_after_read(pending, stream))
                 raise
             finally:
                 # 스트림 조각 사이에 소비자가 처리한 시간은 응답 대기에 넣지 않는다.
@@ -249,7 +261,12 @@ class BedrockLimiter:
         def release(task: asyncio.Future | None) -> None:
             self._active -= 1
             completed = task is not None and not task.cancelled()
-            model.finish(started, task.exception() if completed else None, completed=completed)
+            error = task.exception() if completed else None
+            if interrupted is not None:
+                # 정리의 성공으로 중단된 읽기의 429 대기를 지우지 않는다.
+                error = None if interrupted.cancelled() else interrupted.exception()
+                completed = False
+            model.finish(started, error, completed=completed)
             self._changed.set()
 
         try:

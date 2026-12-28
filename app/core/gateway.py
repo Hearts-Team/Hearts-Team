@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from .bedrock_limiter import WaitBudget
 from .config import BEDROCK_THROTTLE_DELAYS, ModelRole, ModelRoutes
 from .throttling import retry_model
-from .usage import UsageTracker, active_usage, model_step, using
+from .usage import UsageTracker, active_usage, model_step, stream_attempt, using
 
 
 def build(role: ModelRole, routes: ModelRoutes | None = None):
@@ -149,8 +149,9 @@ async def stream(
 
         async def read():
             nonlocal received
-            async for chunk in chat.astream(messages, **options):
-                received = True
-                on_chunk(chunk)
+            async with stream_attempt(chat.astream(messages, **options)) as chunks:
+                async for chunk in chunks:
+                    received = True
+                    on_chunk(chunk)
 
         await retry_model(read, delays, budget=budget, can_retry=lambda: not received)

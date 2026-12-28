@@ -12,7 +12,7 @@ from .config import (
     openai_api_key,
     openai_model_id,
 )
-from .usage import transmission
+from .usage import register_stream, transmission
 
 
 class _LimitedModel:
@@ -38,12 +38,22 @@ class _LimitedModel:
                 usage.observe(result.generations[0].message)
             return result
 
-    async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+    def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+        return register_stream(self._read_stream(messages, stop, run_manager, kwargs))
+
+    async def _read_stream(self, messages, stop, run_manager, kwargs):
         async with transmission(self, messages, kwargs) as (wait, usage):
-            chunks = super()._astream(messages, stop=stop, run_manager=run_manager, **kwargs)
-            while (chunk := await wait(anext(chunks, None))) is not None:
+            # OpenAI는 Responses만 사용한다. 중간 반복기 대신 HTTP 응답을 소유한 반복기를 닫는다.
+            stream = self._astream_responses if self.region_name == "openai" else super()._astream
+            chunks = stream(messages, stop=stop, run_manager=run_manager, **kwargs)
+            while (chunk := await wait(anext(chunks, None), stream=chunks)) is not None:
                 usage.observe(chunk.message)
-                yield chunk
+                try:
+                    yield chunk
+                except GeneratorExit:
+                    # 진행 중인 읽기와 달리 조각 사이에는 직접 정리해야 한다.
+                    await wait(chunks.aclose(), closing=True)
+                    raise
 
 
 class _LimitedBedrock(_LimitedModel, ChatBedrockConverse):

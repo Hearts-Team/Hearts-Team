@@ -2,13 +2,15 @@
 
 import asyncio
 import sqlite3
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from time import monotonic
 from uuid import UUID, uuid4
+
+from langchain_core.utils.aiter import aclosing
 
 from app.contracts.agent_event import (
     BedrockTiming,
@@ -270,6 +272,7 @@ class _Step:
     role: ModelRole
     call_id: UUID = field(default_factory=uuid4)
     attempts: int = 0
+    stream: AsyncGenerator | None = None
 
 
 active_usage: ContextVar[UsageTracker | None] = ContextVar("active_usage", default=None)
@@ -284,6 +287,25 @@ def model_step(*, role: ModelRole = ModelRole.AGENT, browser: bool = False):
         yield
     finally:
         _step.reset(token)
+
+
+def register_stream(stream: AsyncGenerator) -> AsyncGenerator:
+    # LangChain의 바깥 반복기를 닫아도 안쪽 반복기에 aclose가 전달되지 않는다.
+    if step := _step.get():
+        step.stream = stream
+    return stream
+
+
+@asynccontextmanager
+async def stream_attempt(stream):
+    step = _step.get()
+    try:
+        async with aclosing(stream):
+            yield stream
+    finally:
+        if step and step.stream is not None:
+            inner, step.stream = step.stream, None
+            await inner.aclose()
 
 
 @dataclass
