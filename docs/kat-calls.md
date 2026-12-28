@@ -50,6 +50,27 @@ PostgreSQL을 사용하면 서버 재시작 후 저장된 결과로 같은 실�
 [KAT API](https://katcloud.kr/docs/api) · [Gemini 4 Live 설정](https://katcloud.kr/blog/gemini-4-live-ai-phone-agent) · [공식 예약 대행 예제](https://katcloud.kr/use-cases/restaurant-reservation-agent)
 
 
+## 예약 제안에서 가능한 시간만 문의하기
+
+[공용 API 시연 설정](../app/interaction/booking_demo.py)은 키 소유자 한 명의 기기와 예약 권한이 없는 팀원 한 명을 연결한다. 일반 배포에서는 꺼져 있다. 실제 병원 번호를 사용하지 않는다. 모델 지시문만으로는 통화 중 예약 확정을 막을 수 없다.
+
+### 설정
+
+- 기존 공용 API 키 인증과 KAT 결과 수신을 설정한다. `HEARTS_BOOKING_DEMO_OWNER`는 개발 키의 소유자 이름, `HEARTS_BOOKING_DEMO_NUMBER`는 수신에 동의한 팀원의 시연 번호, `HEARTS_BOOKING_DEMO_DB`는 시연 전용 SQLite 파일의 절대 경로다. 한 프로세스만 실행한다. 실행·통화 복원에는 기존 `RUNTIME_DATABASE_URL`도 필요하다.
+- iOS 개발 기기에 보낼 때는 `HEARTS_DEMO_APNS_TEAM_ID`, `HEARTS_DEMO_APNS_KEY_ID`, `HEARTS_DEMO_APNS_TOPIC`(앱 번들 ID), `HEARTS_DEMO_APNS_KEY_FILE`(서버에서 읽을 수 있는 저장소 외부의 서명 키 파일 경로)을 함께 지정한다. 네 값을 모두 비우면 알림을 저장하고 전송하지 않는다. [APNs 개발 환경](https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns)만 사용한다. HTTP 200은 Apple의 접수 상태다.
+- Compose에서는 [시연 설정](../deploy/booking-demo.yml)을 기본 파일에 겹쳐 쓴다. 전용 DB 경로는 설정에 들어 있다. 키 파일은 컨테이너 사용자 10001이 읽을 수 있게 준비한다. `docker compose -f docker-compose.yml -f deploy/booking-demo.yml config --quiet`으로 서버 시작 없이 구성을 검사할 수 있다. 기존 프록시를 쓴다면 [Nginx 예시](../deploy/playground.nginx.conf.example)의 `/api/` 허용 목록과 `/kat/result` 경로도 적용한다.
+
+### 서버 동작
+
+1. `PUT /api/devices/{device_id}`로 iOS 토큰을 등록하고 `DELETE`로 해제한다. `POST /api/notifications`는 한 시간 이내의 `치과`, `건강검진` 또는 두 키워드만 받는다. 응답은 202와 `event_id`, `proposal_ids`다. 같은 요청을 보내면 같은 ID를 반환하고 같은 요청 ID에 다른 내용을 보내면 409를 반환한다.
+2. 키워드에는 예약 시각이 없어 한국 시간 수신일 기준으로 가상의 내일 오후 3시 치과·팀 회의 또는 내일까지인 검진 기한을 사용한다. `Proposals`가 충돌과 기한을 판단한다. 첫 푸시에는 제안 ID를 담고 `GET /api/proposals/{proposal_id}`로 시연 표시가 있는 문구를 돌려준다. 제안과 발신 마감은 최대 30분이다.
+3. `POST /api/proposals/{proposal_id}/check`부터 기존 [예약 승인 API](notification-contracts.md)를 쓴다. 확인과 거절은 발신하지 않는다. `inquire_only` 승인 후 지점·연락처·팀원 번호와 중단·마감을 다시 검사한다. 이름·생년월일 제공, 예약 확정과 일정 변경은 허용하지 않는다.
+4. 서버가 같은 `PhoneService`에 승인된 발신, `POST /kat/result`와 복원을 연결한다. 발신 접수 후 `pending`을 반환한다. 통화 종료(`COMPLETED`)와 같은 기록 ID의 보고가 모두 확인돼야 결과를 갱신한다. 응답이 유실돼도 원래 통화만 조회한다. 승인과 결과 푸시는 ID를 사용하며 앱은 인증된 API로 최신 상태를 읽는다. [외부 통신을 대체한 통합 시험](../tests/runtime/test_demo_inquiries.py)
+
+문의 전용 도구는 `operationId`, `outcome`, `alternatives`만 보낸다. 결과는 `ANSWERED`, `ALTERNATIVE`, `DECLINED`, `NEEDS_USER`, `UNKNOWN` 중 하나다. 후보는 시간대를 포함한 ISO 8601 시각을 최대 8개까지 허용한다. 후보가 없으면 빈 배열을 보내며 `ALTERNATIVE`에는 최소 한 개가 필요하다. 확정 보고와 자유 요약은 400으로 거절한다.
+
+도구 응답 유실이나 5xx에는 같은 인자로 결과만 한 번 더 보내도록 요청한다. 실제 재전송은 보장되지 않는다. 이미 저장한 문의 보고와 멱등 키 또는 내용이 다르면 409로 거절한다.
+
 ## 공용 개발 서버에 처음 적용할 때
 
 1. 서울 리전 EC2에서 `hearts-dev`를 선택하고 Session Manager 셸에 접속한다. 서버 파일 수정과 Nginx 재로드에 sudo 권한이 필요하다. 포트 전달만 허용된 계정으로는 실행할 수 없다.

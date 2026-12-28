@@ -4,7 +4,7 @@ import os
 import re
 import secrets
 from collections.abc import Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from functools import cache
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -300,11 +300,22 @@ def install_playground(
         )(personal_usage)
     endpoints.include_router(router)
 
+    demo = None
+    if shared and check_providers is None:
+        from app.interaction.booking_demo import configured_demo
+
+        demo = configured_demo(scope_for, app.state.phone, shared_api=engine is not None)
+        if demo:
+            check_providers = demo.providers
+
     # 두 경로가 동일한 실행 개수 제한과 종료 처리를 공유한다.
     @asynccontextmanager
     async def playground_lifespan(app: FastAPI):
         try:
-            async with lifespan(app) as state:
+            async with AsyncExitStack() as stack:
+                if demo:
+                    await stack.enter_async_context(demo.running())
+                state = await stack.enter_async_context(lifespan(app))
                 storage = state["storage"]
                 # 공용 앱에서 재시작하면 사라지는 할 일을 만들지 않는다.
                 if (
@@ -344,7 +355,9 @@ def install_playground(
         api.include_router(endpoints)
         app.state.widget_provider = widget_provider
         api.include_router(widget_router)
-        # 대역을 명시적으로 주입한 인증 테스트만 사용한다. 기본 공용·웹 경로는 유지한다.
+        # 명시적으로 설정한 시연과 인증 테스트만 사용한다. 웹 세션에는 노출하지 않는다.
+        if demo:
+            api.include_router(demo.router())
         if check_providers is not None:
             app.state.check_providers = check_providers
             api.include_router(check_router)
