@@ -150,6 +150,21 @@ def test_consent_keeps_sensitive_words_until_it_is_withdrawn(reopen):
     asyncio.run(scenario())
 
 
+def test_agreeing_again_after_an_unreadable_record_is_a_new_consent(reopen):
+    async def scenario():
+        async with reopen() as storage:
+            memories = MemoryStore(storage.store, scope())
+            old = await memories.decide_consent(True, at=NOW)
+            broken = {"agreed": True, "decided_at": None}
+            await storage.store.aput(memories.consent_namespace, CONSENT_KEY, broken)
+            await memories.decide_consent(False, at=NOW - timedelta(minutes=1))
+            await memories.decide_consent(True, at=NOW)
+            assert await memories.remember_sensitive(uuid4(), OWN, old) is False
+            assert await texts(memories) == []
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("again", [False, True])
 def test_plan_made_before_the_withdrawal_never_stores_it(reopen, again):
     """저장한 계획을 서버가 다시 시작한 뒤 마저 처리한다. again이면 그사이 다시 동의했다."""
@@ -230,6 +245,38 @@ def test_saving_waits_for_a_withdrawal_in_progress(postgres):
     asyncio.run(scenario())
 
 
+def on(conn, owner):
+    """이미 연 트랜잭션 안에서 실행하는 MemoryStore."""
+
+    class Held:
+        @asynccontextmanager
+        async def connection(self):
+            yield conn
+
+    return MemoryStore(type("Store", (), {"conn": Held()})(), owner)
+
+
+@pytest.mark.memory_db
+@pytest.mark.parametrize("first", [False, True])
+def test_simultaneous_first_choices_are_decided_in_order(postgres, first):
+    async def scenario():
+        async with postgres() as storage, postgres() as other:
+            owner = scope()
+            memories = MemoryStore(storage.store, owner)
+            async with other.store.conn.connection() as conn:
+                async with conn.transaction():
+                    earlier = await on(conn, owner).decide_consent(first, at=NOW)
+                    waiting = asyncio.create_task(memories.decide_consent(True, at=LATER))
+                    await asyncio.sleep(0.2)
+                    assert not waiting.done()
+            later = await waiting
+            assert await memories.consent() == later and later.agreed
+            # 먼저 한 동의가 있으면 나중 요청이 바꾸지 않아야 기다리던 저장이 유효하다.
+            assert (later == earlier) is first
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.memory_db
 def test_withdrawal_waits_for_saving_in_progress_and_deletes_it(postgres):
     async def scenario():
@@ -238,13 +285,7 @@ def test_withdrawal_waits_for_saving_in_progress_and_deletes_it(postgres):
             memories = MemoryStore(storage.store, owner)
             consent = await memories.decide_consent(True, at=NOW)
             async with other.store.conn.connection() as conn:
-
-                class Held:
-                    @asynccontextmanager
-                    async def connection(self):
-                        yield conn
-
-                writer = MemoryStore(type("Store", (), {"conn": Held()})(), owner)
+                writer = on(conn, owner)
                 async with conn.transaction():
                     # 저장 문장은 실행됐지만 아직 확정되지 않았다.
                     assert await writer.remember_sensitive(uuid4(), OWN, consent)

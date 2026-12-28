@@ -1,9 +1,9 @@
 """사용자별 기억 저장소. 실행 상태와 같은 LangGraph store를 쓰되 보관 기간을 두지 않는다."""
 
 from collections.abc import Iterable
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Self
-from uuid import UUID, uuid5
+from uuid import UUID, uuid4, uuid5
 
 from langgraph.store.base import BaseStore
 from psycopg import AsyncConnection
@@ -24,25 +24,25 @@ class SensitiveConsent(BaseModel):
 
     agreed: bool = Field(default=False, strict=True)
     decided_at: AwareDatetime | None = None
+    # 철회한 뒤 다시 한 동의를 이전 동의와 구별한다. 시각은 같거나 되돌아갈 수 있다.
+    decision_id: UUID | None = None
 
     @model_validator(mode="after")
     def check_decision(self) -> Self:
-        if self.agreed and self.decided_at is None:
-            raise ValueError("동의한 시각이 필요합니다.")
+        if self.agreed and (self.decided_at is None or self.decision_id is None):
+            raise ValueError("동의한 시각과 ID가 필요합니다.")
         return self
 
 
 def _decide(saved: dict | None, agreed: bool, at: datetime) -> SensitiveConsent:
-    """이미 한 동의는 그대로 둔다. 새 선택은 이전 선택보다 늦은 시각으로 남겨 서로 구별한다."""
+    """이미 한 동의는 그대로 둔다. 읽을 수 없는 기록은 동의로 보지 않는다."""
     try:
         previous = SensitiveConsent.model_validate(saved or {})
     except ValidationError:
         previous = SensitiveConsent()
     if agreed and previous.agreed:
         return previous
-    if previous.decided_at is not None:
-        at = max(at, previous.decided_at + timedelta(microseconds=1))
-    return SensitiveConsent(agreed=agreed, decided_at=at)
+    return SensitiveConsent(agreed=agreed, decided_at=at, decision_id=uuid4())
 
 
 def is_active(memory: Memory, at: datetime) -> bool:
@@ -104,6 +104,16 @@ class MemoryStore:
                         self.store.delete(self.namespace, item.key)
             return decided
         async with pool.connection() as conn, conn.transaction():
+            # 첫 선택에는 잠글 행이 없으므로 먼저 만든다. 동시에 온 다른 첫 선택은 여기서 기다린다.
+            await conn.execute(
+                "INSERT INTO store (prefix, key, value) VALUES (%s, %s, %s) "
+                "ON CONFLICT (prefix, key) DO NOTHING",
+                (
+                    ".".join(self.consent_namespace),
+                    CONSENT_KEY,
+                    Jsonb(SensitiveConsent().model_dump(mode="json")),
+                ),
+            )
             rows = await conn.execute(
                 "SELECT value FROM store WHERE prefix = %s AND key = %s FOR UPDATE",
                 (".".join(self.consent_namespace), CONSENT_KEY),
@@ -113,9 +123,8 @@ class MemoryStore:
             value = decided.model_dump(mode="json")
             # 이 행을 잠근 채 지운다. 진행 중인 저장은 먼저 끝나 함께 지워지거나, 끝난 뒤의 선택을 본다.
             await conn.execute(
-                "INSERT INTO store (prefix, key, value) VALUES (%s, %s, %s) "
-                "ON CONFLICT (prefix, key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-                (".".join(self.consent_namespace), CONSENT_KEY, Jsonb(value)),
+                "UPDATE store SET value = %s, updated_at = now() WHERE prefix = %s AND key = %s",
+                (Jsonb(value), ".".join(self.consent_namespace), CONSENT_KEY),
             )
             if not agreed:
                 await conn.execute(

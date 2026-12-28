@@ -24,6 +24,7 @@ def _memories(request: Request) -> MemoryStore:
 @router.get(
     "/sensitive-consent",
     summary="내 민감정보 기억 동의 조회",
+    response_model_exclude={"decision_id"},
     responses={503: {"description": "동의 여부를 확인하지 못했습니다."}},
 )
 async def read_consent(request: Request) -> SensitiveConsent:
@@ -37,6 +38,7 @@ async def read_consent(request: Request) -> SensitiveConsent:
 @router.put(
     "/sensitive-consent",
     summary="내 민감정보 기억 동의 또는 철회",
+    response_model_exclude={"decision_id"},
     responses={503: {"description": "저장이나 삭제를 확인하지 못했습니다. 다시 요청하세요."}},
 )
 async def decide_consent(request: Request, choice: ConsentChoice) -> SensitiveConsent:
