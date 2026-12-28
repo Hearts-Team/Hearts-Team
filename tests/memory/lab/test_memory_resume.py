@@ -14,7 +14,7 @@ from langgraph.store.postgres.aio import AsyncPostgresStore
 
 from app.contracts import ApprovalStatus, ClarificationAnswer, TaskStatus
 from app.contracts.interfaces import ToolSpec
-from app.core import throttling
+from app.core import gateway, throttling
 from app.core.bedrock_limiter import verify_evidence
 from app.core.config import MEMORY_ANSWER_MAX_TOKENS
 from app.memory import conversation
@@ -304,11 +304,19 @@ def test_old_tool_arguments_are_not_reused_but_same_user_words_survive(server):
 
 
 @pytest.mark.parametrize("role", ["", "Selection", "Extraction"])
-def test_unsent_request_drops_only_the_deleted_memory(server, role):
+def test_unsent_request_drops_only_the_deleted_memory(server, monkeypatch, role):
     """대기 중에 X를 지워도 Y로 이어 간다. 첫 판단 전이면 도구와 승인, 재개도 그대로 된다."""
 
     async def scenario():
         waiting, release, sent = asyncio.Event(), asyncio.Event(), []
+        judged, structured = asyncio.Event(), gateway.structured
+
+        async def judge(**kwargs):
+            result = await structured(**kwargs)
+            judged.set()
+            return result
+
+        monkeypatch.setattr(gateway, "structured", judge)
 
         class Queue(Capture):
             async def _agenerate(self, messages, *args, **kwargs):
@@ -326,6 +334,8 @@ def test_unsent_request_drops_only_the_deleted_memory(server, role):
             run = runs.Run("저녁 추천해 줘", "bedrock", server.owner, storage=server.storage)
             async with asyncio.timeout(5):
                 await waiting.wait()
+                # 함께 시작한 다른 판단이 전송 중일 때 지우면 그 답을 버리고 실패로 마친다.
+                await judged.wait()
             await forget_x(server, rows)
             release.set()
             await finish(run)

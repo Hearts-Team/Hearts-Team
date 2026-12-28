@@ -458,26 +458,23 @@ class Proposals:
                 or calendar.period != original.window
             ):
                 raise ResourceReadError("incomplete")
-            overlaps = tuple(
-                Overlap(
-                    ConflictRef(
-                        account_id=calendar.account_id, event_id=e.event_id, revision=e.revision
-                    ),
-                    e.title,
-                    e.window,
-                )
-                for e in calendar.events
-                if e.event_id != original.event_id
-                and e.window.start < original.window.end
-                and original.window.start < e.window.end
+            for other in calendar.events:
+                if (
+                    other.event_id != original.event_id
+                    and other.window.start < original.window.end
+                    and original.window.start < other.window.end
+                ):
+                    break
+            else:
+                return None
+            conflict = ConflictRef(
+                account_id=calendar.account_id, event_id=other.event_id, revision=other.revision
             )
-            decision = Decision(overlaps=overlaps)
+            decision = Decision(overlaps=(Overlap(conflict, other.title, other.window),))
         else:
             if not facts.deadline or facts.deadline <= now or self.review_at(facts, until):
                 return None
             decision = Decision(deadline=facts.deadline)
-        if not decision.tell:
-            return None
         return await self._offer(event, facts, decision, by_id=True, until=until)
 
     async def _offer(

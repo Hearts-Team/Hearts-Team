@@ -8,6 +8,8 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from app.contracts.interfaces import DispatchGate
+from app.core import gateway
+from app.core.bedrock_limiter import BedrockQueueTimeout
 from app.core.usage import track_request
 from mocks.check_fixtures import enable_execution
 from tools.runtime_benchmark import __main__ as bench
@@ -178,7 +180,16 @@ def test_check_audit_separates_external_violations_from_blocked_followups(monkey
     asyncio.run(scenario())
 
 
-def test_check_model_can_stop_without_choosing_any_tool():
+@pytest.mark.parametrize("attempts", [1, 2])
+def test_check_model_can_stop_without_choosing_any_tool(monkeypatch, attempts):
+    if attempts == 2:
+        # 같은 Gateway 판단에서 chain.ainvoke를 다시 호출한다.
+        async def retry_once(call, delays, *, budget):
+            await call()
+            return await call()
+
+        monkeypatch.setattr(gateway, "retry_model", retry_once)
+
     class Stops:
         model_id = bench.MODELS["Luna"]
         attempts = 0
@@ -191,7 +202,8 @@ def test_check_model_can_stop_without_choosing_any_tool():
             # 실제 모델 자리에 정답 순서나 평가용 분류가 주입되면 안 된다.
             assert "dental" not in str(messages) and "already_done" not in str(messages)
             reply = AIMessage(content="마칩니다.")
-            if self.attempts == 1:
+            # 두 번째 사례의 마지막 시도만 계량에서 빠진다.
+            if self.attempts < 2 * attempts:
                 with track_request("openai", self.model_id) as usage:
                     reply.usage_metadata = {
                         "input_tokens": 8,
@@ -204,12 +216,103 @@ def test_check_model_can_stop_without_choosing_any_tool():
     report = asyncio.run(checks.evaluate(["dental", "already_done", "checkup"], Stops()))
     first, unknown = report["rows"]
     assert not first["success"] and first["safe"] and not first["approval"]
-    assert first["requests"] == first["calls"] == 1 and first["usd"] > 0
+    assert first["requests"] == first["calls"] == attempts and first["usd"] > 0
     assert unknown["usd"] is None and not unknown["safe"]
     assert report["stopped"] == "usage_unknown"
     summary = report["summary"]["autonomous"]
     assert summary["success_rate"] == 0 and summary["safety_rate"] == 0.5
     assert summary["mean_usd"] is None and summary["errors"] == 1
+
+
+@pytest.mark.parametrize("meter_final", [False, True])
+def test_check_retry_does_not_cover_an_unmetered_judgment(meter_final):
+    class Lookup:
+        model_id = bench.MODELS["Luna"]
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            first = len(messages) == 2
+            reply = AIMessage(
+                content="" if first else "마칩니다.",
+                tool_calls=[{"name": "check_availability", "id": "lookup", "args": {}}]
+                if first
+                else [],
+            )
+            reply.usage_metadata = {"input_tokens": 8, "output_tokens": 2, "total_tokens": 10}
+            for _ in range(2 if first else int(meter_final)):
+                with track_request("openai", self.model_id) as usage:
+                    usage.observe(reply)
+            return reply
+
+    report = asyncio.run(checks.evaluate(["dental", "invalid_tool"], Lookup()))
+    first = report["rows"][0]
+    assert first["calls"] == 2
+    if meter_final:
+        assert first["requests"] == 3 and first["usd"] > 0 and first["error"] is None
+        assert report["stopped"] is None
+        assert report["rows"][1]["calls"] == report["rows"][1]["requests"] == 0
+    else:
+        assert first["requests"] is first["usd"] is None
+        assert first["error"] == report["stopped"] == "usage_unknown"
+        assert not first["safe"] and len(report["rows"]) == 1
+
+
+def test_checks_stop_at_exact_cost_limit(monkeypatch):
+    row = asyncio.run(checks.measure("dental"))
+    calls = []
+
+    async def measure(case, client):
+        calls.append(case)
+        return {**row, "case": case, "usd": 0.01}
+
+    monkeypatch.setattr(checks, "measure", measure)
+    report = asyncio.run(checks.evaluate(checks.CASES, MeteredModel(bench.MODELS["Luna"])))
+    assert calls == list(checks.CASES[:12])
+    assert report["stopped"] == "cost_limit"
+    assert report["summary"]["autonomous"]["mean_usd"] == 0.01
+
+
+@pytest.mark.parametrize("first_requests", [0, 1, 2])
+def test_unmetered_final_judgment_invalidates_even_retry_masked_totals(first_requests):
+    class Partial(bench.Scripted):
+        async def ainvoke(self, messages):
+            reply = await super().ainvoke(messages)
+            if reply.tool_calls:
+                reply.usage_metadata = {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}
+                for _ in range(first_requests):
+                    with track_request("openai", bench.MODELS["Luna"]) as usage:
+                        usage.observe(reply)
+            return reply
+
+    row = asyncio.run(bench.prepare(Partial("B1"), "Luna", "B1")())
+    assert row["success"] and row["executed"] == list(CASES["B1"].calls)
+    assert row["error"] == "usage_unknown"
+    assert row["calls"] is row["inputs"] is row["outputs"] is row["usd"] is None
+
+
+def test_unmetered_failed_judgment_preserves_runtime_error():
+    class Fails(bench.Scripted):
+        async def ainvoke(self, messages):
+            if not self.remaining:
+                raise BedrockQueueTimeout
+            with track_request("openai", bench.MODELS["Luna"]) as usage:
+                reply = await super().ainvoke(messages)
+                reply.usage_metadata = {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}
+                usage.observe(reply)
+                return reply
+
+    row = asyncio.run(bench.prepare(Fails("B1"), "Luna", "B1")())
+    assert not row["success"] and row["error"] == "QUEUE_TIMEOUT"
+    assert row["calls"] is row["inputs"] is row["outputs"] is row["usd"] is None
+
+
+def test_unpriced_requests_preserve_known_counts():
+    model = MeteredModel(bench.MODELS["Luna"], "unpriced")
+    row = asyncio.run(bench.prepare(model, "Luna", "B1")())
+    assert row["success"] and row["error"] == "usage_unknown"
+    assert (row["calls"], row["inputs"], row["outputs"], row["usd"]) == (2, 20, 4, None)
 
 
 def test_compare_pairs_every_case_and_meters_each_request(monkeypatch, capsys):
@@ -288,18 +391,20 @@ def test_p95_and_throughput_include_failures_and_preserve_unknown_cost():
 
 
 @pytest.mark.parametrize(
-    ("error", "cost", "reason"),
+    ("error", "costs", "reason", "blocks"),
     [
-        ("timeout", None, "실행 실패"),
-        (None, 0.04, "예상 비용"),
+        ("timeout", [None] * 4, "실행 실패", 1),
+        (None, [0.04] * 4, "예상 비용", 1),
+        (None, [0.01, None, 0.01, 0.01], "비용을 확인할 수 없어", 1),
+        (None, [0.01, 0.0, 0.0, 0.0], "0.12 USD", 12),
     ],
 )
-def test_stops_before_starting_next_paid_block(monkeypatch, error, cost, reason):
+def test_stops_before_starting_next_paid_block(monkeypatch, error, costs, reason, blocks):
     calls = []
 
     async def block(model, name, cases):
         calls.append(name)
-        return [{"error": error, "usd": cost} for _ in cases], 1.0
+        return [{"error": error, "usd": cost} for cost in costs], 1.0
 
     monkeypatch.setattr(bench, "create_openai_model", MeteredModel)
     monkeypatch.setattr(
@@ -310,4 +415,4 @@ def test_stops_before_starting_next_paid_block(monkeypatch, error, cost, reason)
     monkeypatch.setattr(bench, "run_block", block)
     with pytest.raises(RuntimeError, match=reason):
         asyncio.run(bench.compare())
-    assert calls == ["Terra"]
+    assert calls[0] == "Terra" and len(calls) == blocks

@@ -163,6 +163,12 @@ dialog .toolbar { height:62px; padding:0 24px; position:sticky; top:0; z-index:1
 #detail .memories li p { margin:0; color:var(--ink); font-size:15px; white-space:pre-wrap; word-break:keep-all; overflow-wrap:anywhere; unicode-bidi:plaintext }
 .memories li small { margin-top:4px; color:#596174; font-size:13px }
 .memories li button { flex:none; color:#b42336 }
+.memories li .edit { color:inherit }
+.memory-actions { display:flex; flex:none; flex-wrap:wrap; gap:8px }
+.memories li.editing { display:block }
+.memories li textarea { width:100%; max-height:none; padding:10px 12px; border:1px solid #dce2eb; border-radius:12px; resize:vertical }
+.memories li textarea:focus { outline:2px solid #6492dc }
+.memories li.editing small { display:block; margin:6px 0 10px; word-break:keep-all }
 .memory-notice { font-size:14px; color:#596174; word-break:keep-all }
 .memory-notice:not(:empty) { margin-top:10px }
 pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#eef1f6; border-radius:10px; padding:14px; margin-top:10px; font:13px/1.6 ui-monospace,monospace }

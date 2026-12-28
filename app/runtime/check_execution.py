@@ -404,6 +404,7 @@ class CheckExecution:
         self.call_id = self.state.phone.call_id
         self.candidate = self.state.candidate
         self.grant = self.state.grant
+        self._direct_phone_result = False
 
     @property
     def state(self) -> ExecutionState:
@@ -465,6 +466,67 @@ class CheckExecution:
             if report.supports_alternative(action, req.model_copy(update={"windows": (window,)})):
                 return propose_alternative.name
         return None
+
+    def _inquiry_needs_no_model_decision(self, result: ToolMessage) -> bool:
+        """문의의 최종 답변과 발신 접수를 구분해 추가 모델 판단이 필요한지 확인한다."""
+        check = self.run.check
+        if check is None:
+            return False
+        state = self.state
+        phone = state.phone
+        if (
+            not self._direct_phone_result
+            or self.run.restored
+            or state.history
+            or state.repair_entered
+            or check.decision != state.decision
+            or self.grant.phone.requirements.mode != "inquire_only"
+            or self.grant.calendar
+            or state.calendar
+            or not phone.observed_at
+            or phone.dispatch != "sent"
+            or not phone.evidence
+            or result.name != phone.action.tool_name
+            or result.tool_call_id != phone.call_id
+            or result.id != str(uuid5(phone.action.operation_id, "result"))
+            or result.artifact != phone.outcome
+        ):
+            return False
+        if phone.evidence.report == "pending":
+            # 잘못된 보고도 검토에서는 미확인이다. 통화 사실이 없는 발신 접수만 허용한다.
+            policy = phone.recheck
+            if (
+                phone.evidence.dispatch != "sent"
+                or phone.outcome != ToolOutcome.UNKNOWN
+                or phone.action.operation_id != self.grant.phone.operation_id
+                or not phone.entered_at
+                or phone.reads
+                or not policy
+                or phone.reads >= policy.max_attempts
+                or self.run.now() >= policy.available_until
+                or policy.min_interval_seconds
+                >= (policy.available_until - phone.observed_at).total_seconds()
+            ):
+                return False
+            try:
+                ExecutionStep.model_validate(phone)
+                CallEvidence.model_validate(phone.evidence)
+            except ValueError:
+                return False
+        elif phone.evidence.report != "final" or phone.outcome != ToolOutcome.SUCCEEDED:
+            return False
+
+        review = review_check(check, inputs=self.inputs)
+        if (
+            review.excluded != ("calendar",)
+            or review.waiting
+            or review.repair
+            or self.offered_followup() is not None
+        ):
+            return False
+        if phone.evidence.report == "pending":
+            return review.unknown == ("phone",)
+        return review.met == ("phone",) and not review.unmet
 
     async def review_completion(self, *, can_repair: bool) -> CompletionReview:
         return review_check(
@@ -979,7 +1041,10 @@ class CheckExecution:
                 }
             )
 
-        await save_execution(self.run, record, target=self._target(phase, self.state.target_until))
+        saved = await save_execution(
+            self.run, record, target=self._target(phase, self.state.target_until)
+        )
+        self._direct_phone_result = saved and not recovered
 
     async def _block(self, reason: str) -> None:
         await save_execution(
