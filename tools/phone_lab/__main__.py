@@ -87,6 +87,8 @@ def _serve(url: str, directory: Path, port: int, scripted: bool, key: str) -> No
             workers=1,
             ws="none",
             lifespan="on",
+            # nginx의 기본값과 같다. 더 짧으면 앱이 쉬던 연결로 보낸 POST가 공용 서버와 달리 실패한다.
+            timeout_keep_alive=75,
             timeout_graceful_shutdown=2,
         )
 

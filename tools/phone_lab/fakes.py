@@ -15,8 +15,10 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 
+from app.contracts.mobile_use import Screen
 from app.integration.connectors.google_calendar import EVENTS
 from app.integration.connectors.kat import RESULT_PATH
+from app.interaction import mobile_cart
 from app.interaction.mobile_route import RouteChoice
 from app.interaction.mobile_use import Choice
 from app.memory.extraction import Extraction
@@ -203,16 +205,43 @@ def _proposal(text: str) -> ProposalChoice:
     )
 
 
+def _choice(op: str, target: str = "", *, message: str = "", text: str = "") -> Choice:
+    return Choice(op=op, target=target, text=text, direction="", message=message)
+
+
+def _cart(screen: Screen, goal: str, quantity: int, previous: str | None) -> Choice | None:
+    """상품을 검색해 열고 수량을 맞춰 한 번 담는다. 눌러도 되는지는 서버와 앱이 다시 확인한다."""
+    for item in screen.elements:
+        if mobile_cart.confirmed(item, screen, quantity):
+            return _choice("done", item.id, message="장바구니에 담았어요.")
+    taps = [item for item in screen.elements if "tap" in item.actions]
+    count = mobile_cart.visible_count(screen)
+    if count is not None:
+        step = "add" if count == quantity else "up" if count < quantity else "down"
+        found = [item for item in taps if mobile_cart.control(item.label) == step]
+        return _choice("tap", found[0].id) if found else None
+    # 구분되지 않는 버튼은 앱이 누를 수 없는 글로 보낸다. 하나만 남으면 찾는 상품이다.
+    details = [item for item in taps if "상세" in item.label]
+    if len(details) == 1:
+        return _choice("tap", details[0].id)
+    if previous == "type":
+        found = [item for item in taps if item.label == "검색"]
+        return _choice("tap", found[0].id) if found else None
+    product = re.search(r"(\S+)\s+(?:\d+|한|두|세|네)\s*개", goal)
+    field = next((item for item in screen.elements if "type" in item.actions), None)
+    return _choice("type", field.id, text=product[1]) if product and field else None
+
+
 def _screen(data: dict) -> Choice:
-    elements = data["screen"]["elements"]
+    # 앱 ID와 화면 번호는 모델에 오지 않으므로 형식만 맞춘다.
+    screen = Screen(app_key="phone.lab", screen_rev=1, elements=data["screen"]["elements"])
     goal = (data["corrections"] or [data["goal"]])[-1]
-    unused = dict(text="", direction="")
-    for item in elements:
-        if not data.get("cart_quantity") and item["label"] in goal:
-            return Choice(
-                op="done", target=item["id"], message="요청한 문구를 확인했어요.", **unused
-            )
-    return Choice(op="handoff", target="", message="앱 화면을 직접 확인해 주세요.", **unused)
+    choice = None
+    if quantity := data.get("cart_quantity"):
+        choice = _cart(screen, goal, quantity, (data["previous"] or {}).get("op"))
+    elif found := next((item for item in screen.elements if item.label in goal), None):
+        choice = _choice("done", found.id, message="요청한 문구를 확인했어요.")
+    return choice or _choice("handoff", message="앱 화면을 직접 확인해 주세요.")
 
 
 class ScriptedModel:
