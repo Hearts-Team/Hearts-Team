@@ -40,7 +40,7 @@ docker compose up --build api
 - [공통 데이터와 인터페이스 설계 범위](docs/interfaces.md)
 - [새 업무에 기존 도구와 승인 규격 재사용하기](docs/reusable-actions.md)
 - [알림으로 예약하기 · 공통 규격 제안과 앱 예시](docs/notification-contracts.md)
-- [모바일 탐색 v1 · 앱과 서버의 연동 제안 및 예시](docs/mobile-use.md)
+- [모바일 탐색 v1 · 서버 설정과 앱 연동 예시](docs/mobile-use.md)
 - Memory & Consistency: [요구사항](docs/memory-requirements.md) · [실험 설계안](docs/memory-experiments.md) · [마일스톤과 이슈 초안](docs/memory-milestones.md) · [실험과 이슈 작성 사례](docs/goal-issue-research.md)
 - [Memory & Consistency 용어](docs/memory-glossary.md)
 - [저장하고 외부로 보내는 개인정보](docs/privacy.md)

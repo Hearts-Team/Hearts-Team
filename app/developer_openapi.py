@@ -3,7 +3,9 @@
 from typing import Literal
 
 from fastapi import APIRouter, FastAPI
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from app.contracts.mobile_use import MobileSupport
 
 SCHEMA_PATH = "/_hearts/openapi.json"
 DESCRIPTION = """**Authorize**에 개인 API 키 원문을 입력하세요. **Bearer**는 붙이지 않습니다.
@@ -35,6 +37,7 @@ class BrowserConfig(BaseModel):
 
 
 class Config(BaseModel):
+    mobile_use: MobileSupport | None = Field(default=None, exclude_if=lambda value: value is None)
     phone_enabled: bool = False
     memory_enabled: bool = False
     shared: bool
@@ -67,4 +70,21 @@ def developer_schema(api: APIRouter) -> dict:
         }
     }
     schema["security"] = [{"HeartsKey": []}]
+    for path, method in (
+        ("/api/runs", "post"),
+        ("/api/runs/{run_id}", "get"),
+        ("/api/runs/{run_id}/cancel", "post"),
+        ("/api/runs/{run_id}/mobile", "post"),
+        ("/api/runs/{run_id}/steer", "post"),
+    ):
+        if operation := schema["paths"].get(path, {}).get(method):
+            operation.setdefault("parameters", []).append(
+                {
+                    "name": "X-Mobile-Token",
+                    "in": "header",
+                    "required": path.endswith(("/mobile", "/steer")),
+                    "description": "모바일 실행에서만 필요합니다. 실행마다 기기가 새로 만든 UUID를 사용합니다.",
+                    "schema": {"type": "string", "format": "uuid"},
+                }
+            )
     return schema

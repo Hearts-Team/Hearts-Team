@@ -1,0 +1,328 @@
+"""공용 앱 API의 실제 인증·실행 루프를 가상 데이터로 확인한다."""
+
+import asyncio
+import json
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from app.core.config import ModelRole
+from app.interaction import mobile_use
+from app.runtime import mobile
+
+from .api_helpers import issue, shared_client, web
+from .openai_helpers import call, response
+
+
+@pytest.fixture
+def fixture():
+    scene = json.loads((Path(__file__).parents[2] / "examples/mobile-use.json").read_text())
+    scene["start"].update(mode="mock", message="열기 상세 보기")
+    return scene
+
+
+@pytest.fixture
+def api_client(proxy, engine, monkeypatch):
+    monkeypatch.setenv("HEARTS_MOBILE_USE", "1")
+    with shared_client(proxy) as client:
+        key = {"X-API-Key": issue(client)["api_key"]}
+        yield client, key, key | {"X-Mobile-Token": str(uuid4())}
+
+
+def start(client, headers, fixture):
+    r = client.post("/api/runs", json=fixture["start"], headers=headers)
+    assert r.status_code == 202, r.text
+    view = r.json()
+    assert view["status"] == "running" and view["mobile"] == fixture["accepted"]["mobile"]
+    return "/api/runs/" + view["run_id"]
+
+
+def test_gate_and_scope(api_client, fixture, monkeypatch):
+    client, key, headers = api_client
+    paths = client.get("/_hearts/openapi.json").json()["paths"]
+    for name in ("mobile", "steer"):
+        op = paths["/api/runs/{run_id}/" + name]["post"]
+        assert any(p["name"] == "X-Mobile-Token" and p["required"] for p in op["parameters"])
+    assert "mobile_use" not in client.get("/config", headers=web()).json()
+    assert client.post("/runs", headers=web(), json=fixture["start"]).status_code == 404
+    monkeypatch.delenv("HEARTS_MOBILE_USE")
+    assert "mobile_use" not in client.get("/api/config", headers=key).json()
+    assert client.post("/api/runs", headers=headers, json=fixture["start"]).status_code == 404
+    monkeypatch.setenv("HEARTS_MOBILE_USE", "1")
+    assert (
+        client.get("/api/config", headers=key).json()["mobile_use"]
+        == fixture["config"]["mobile_use"]
+    )
+    assert client.post("/api/runs", headers=key, json=fixture["start"]).status_code == 401
+    path = start(client, headers, fixture)
+    assert start(client, headers, fixture) == path
+    other = headers | {"X-Mobile-Token": str(uuid4())}
+    for bad, extra in (
+        (headers, {"message": "다시"}),
+        (other, {}),
+        (headers, {"request_id": str(uuid4())}),
+    ):
+        assert (
+            client.post("/api/runs", headers=bad, json=fixture["start"] | extra).status_code == 409
+        )
+    for wrong in (key, other, headers | {"X-API-Key": issue(client, "dev2")["api_key"]}):
+        assert client.get(path, headers=wrong).status_code == 404
+        assert (
+            client.post(path + "/mobile", headers=wrong, json=fixture["first"]).status_code == 404
+        )
+        assert client.post(path + "/cancel", headers=wrong, json={}).status_code == 404
+    assert client.get(path + "/events", headers=headers).status_code == 404
+    for endpoint in ("/answer", "/decision"):
+        assert client.post(path + endpoint, headers=headers, json={}).status_code == 404
+    for _ in range(2):
+        assert (
+            client.post(path + "/cancel", headers=headers, json={}).json()["status"] == "cancelled"
+        )
+    assert client.post(path + "/mobile", headers=headers, json=fixture["first"]).status_code == 409
+    assert (
+        "mobile"
+        not in client.post(
+            "/api/runs", headers=key, json={"message": "안녕", "mode": "mock"}
+        ).json()
+    )
+
+
+@pytest.mark.parametrize("platform", ["ios", "android"])
+def test_new_goal_and_screen(api_client, fixture, platform):
+    client, key, headers = api_client
+    fixture["start"]["mobile"]["platform"] = platform
+    path = start(client, headers, fixture)
+
+    def post(endpoint, data, status=200):
+        r = client.post(path + "/" + endpoint, headers=headers, json=data)
+        assert r.status_code == status, r.text
+        return r.json()
+
+    first = fixture["first"]
+    first["screen"]["elements"][1]["actions"] = []
+    old = post("mobile", first)
+    assert old["target"] == "1" and old["screen_rev"] == 3000000042
+    for _ in range(2):
+        assert post("steer", fixture["pause"]) == fixture["paused"]
+    post("steer", fixture["pause"] | {"kind": "resume"}, 409)
+    post("mobile", first, 409)
+    assert post("steer", fixture["update"]) == fixture["awaiting"]
+    post("mobile", fixture["poll"], 409)
+    fresh = fixture["fresh"]
+    fresh["previous"]["command_id"] = old["command_id"]
+    selected = post("mobile", fresh)
+    assert selected["target"] == "2" and selected["intent_rev"] == 2
+    assert selected["command_id"] != old["command_id"]
+    post("mobile", fresh, 409)
+    post("mobile", fixture["after"], 409)
+    fixture["after"]["previous"]["command_id"] = selected["command_id"]
+    assert post("mobile", fixture["after"])["kind"] == "done"
+    result = client.get(path, headers=headers).json()
+    assert result["status"] == "completed" and "300g" in result["message"]
+    assert "7500원" not in str(result) and old["command_id"] not in str(result)
+    assert client.get(path, headers=key).status_code == 404
+    post("mobile", fixture["after"], 409)
+
+
+def test_invalid_screen_and_private_data(api_client, fixture, caplog):
+    client, _, headers = api_client
+    path = start(client, headers, fixture) + "/mobile"
+    turn = fixture["first"]
+
+    def send(body):
+        return client.post(path, json=body, headers=headers)
+
+    assert send(dict(turn, session_id=str(uuid4()))).status_code == 404
+    assert (
+        send(dict(turn, screen=dict(turn["screen"], app_key="web:other.example"))).status_code
+        == 409
+    )
+    assert send(dict(turn, padding="a" * 50000)).status_code == 413
+    marker = "private-fixture-01234567890"
+    bad = send(dict(turn, raw=marker))
+    assert bad.status_code == 422 and marker not in bad.text
+    turn["screen"]["elements"][0]["label"] = marker
+    result = send(turn)
+    assert result.json()["kind"] == "handoff" and marker not in result.text
+    assert marker not in caplog.text and headers["X-Mobile-Token"] not in caplog.text
+
+
+def test_pause_during_model_and_poll(api_client, fixture, monkeypatch):
+    client, _, headers = api_client
+    fixture["start"]["mode"] = "openai"
+    calls = []
+
+    async def plan(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                return mobile_use.Choice(op="tap", target="1", text="", direction="", message="")
+        await asyncio.sleep(0.06)
+        return mobile_use.Choice(op="tap", target="2", text="", direction="", message="")
+
+    monkeypatch.setattr(mobile_use.gateway, "structured", plan)
+    monkeypatch.setattr(mobile, "WAIT_SECONDS", 0.01)
+    path = start(client, headers, fixture)
+
+    def post(endpoint, data):
+        return (
+            client.post(path + "/" + endpoint, headers=headers, json=data).raise_for_status().json()
+        )
+
+    assert post("mobile", fixture["first"])["kind"] == "wait"
+    assert post("steer", fixture["pause"])["intent_rev"] == 2
+    assert post("steer", fixture["update"])["phase"] == "awaiting_screen"
+    fixture["fresh"].pop("previous")
+    result = post("mobile", fixture["fresh"])
+    for turn in range(3, 25):
+        if result["kind"] != "wait":
+            break
+        result = post("mobile", dict(fixture["poll"], turn_id=turn))
+    assert result["target"] == "2" and len(calls) == 2
+    assert calls[1]["role"] == ModelRole.TOOL_SELECT
+    assert calls[1]["context"].quota_subject is not None
+    assert "7천 원 이하만" in calls[1]["messages"][1].content
+    assert headers["X-Mobile-Token"] not in str(calls)
+    assert post("cancel", {})["status"] == "cancelled"
+
+
+def test_model_sdk_request(api_client, fixture, api, monkeypatch, run_logs):
+    client, _, headers = api_client
+    sent, replies = api
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
+    fixture["start"].pop("mode")
+    choice = dict(op="tap", target="2", direction="", message="", text="")
+    replies.append(response(call("Choice", **choice)))
+    path = start(client, headers, fixture)
+    r = client.post(path + "/mobile", json=fixture["first"], headers=headers)
+    assert r.json().get("target") == "2", r.text
+    assert len(sent) == 1
+    raw = json.dumps(sent[0], ensure_ascii=False)
+    assert "6900원" in raw and "7500원" in raw
+    assert headers["X-Mobile-Token"] not in raw and "shop.example" not in raw
+    assert fixture["start"]["mobile"]["session_id"] not in raw
+    assert client.post(path + "/cancel", headers=headers, json={}).json()["status"] == "cancelled"
+    logs = run_logs()
+    assert any(e["stage"] == "task" and e["status"] == "cancelled" for e in logs)
+    assert "6900원" not in str(logs) and headers["X-Mobile-Token"] not in str(logs)
+
+
+def test_timeout(api_client, fixture, monkeypatch):
+    client, _, headers = api_client
+    monkeypatch.setattr(mobile, "TIMEOUT", 0.04)
+    path = start(client, headers, fixture)
+    time.sleep(0.08)
+    assert client.get(path, headers=headers).json()["status"] == "failed"
+
+
+def test_search_scroll_and_lost_receipt(api_client, fixture, api, monkeypatch):
+    client, _, headers = api_client
+    sent, replies = api
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
+    fixture["start"].update(mode="openai", message="딸기 찾아줘")
+    path = start(client, headers, fixture)
+    for op, target, direction, text in [("type", "3", "", "딸기"), ("scroll", "", "down", "")]:
+        replies.append(
+            response(
+                call("Choice", op=op, target=target, direction=direction, text=text, message="")
+            )
+        )
+    turn = fixture["first"]
+    turn["screen"]["elements"].append(
+        dict(id="3", label="상품 검색", role="search", actions=["type"])
+    )
+
+    def post():
+        return client.post(path + "/mobile", json=turn, headers=headers)
+
+    first = post().raise_for_status().json()
+    assert first["op"] == "type" and first["target"] == "3" and first["text"] == "딸기"
+    assert (
+        datetime.now(UTC)
+        < datetime.fromisoformat(first["expires_at"])
+        <= datetime.now(UTC) + timedelta(seconds=10)
+    )
+    turn["turn_id"] += 1
+    turn["screen"]["screen_rev"] += 1
+    assert post().status_code == 409
+    turn["previous"] = dict(command_id=first["command_id"], status="applied")
+    second = post().raise_for_status().json()
+    assert second["op"] == "scroll" and second["direction"] == "down" and "target" not in second
+    turn["turn_id"] += 1
+    assert post().status_code == 409
+    turn["previous"] = dict(command_id=second["command_id"], status="unknown")
+    assert post().json()["kind"] == "handoff"
+    assert len(sent) == 2 and first["command_id"] not in str(sent)
+    assert client.get(path, headers=headers).json()["status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "unknown_id",
+        "duplicate",
+        "write",
+        "unrequested_text",
+        "no_evidence",
+        "bad_model",
+        "unchanged",
+    ],
+)
+def test_model_cannot_grant_actions(api_client, fixture, monkeypatch, reason):
+    client, _, headers = api_client
+    fixture["start"]["mode"] = "openai"
+    turn = fixture["first"]
+    a, b = turn["screen"]["elements"]
+    choice = dict(op="tap", target="1", text="", direction="", message="")
+    if reason == "unknown_id":
+        choice.update(target="9")
+    elif reason == "duplicate":
+        a["context"] = b["context"]
+    elif reason == "write":
+        a["label"] = "주문하기"
+    elif reason == "unrequested_text":
+        a.update(role="search", actions=["type"])
+        choice.update(op="type", text="모델이 임의로 정한 검색어")
+    elif reason == "no_evidence":
+        choice.update(op="done", target="9", message="상품을 열었습니다.")
+
+    async def plan(**kwargs):
+        if reason == "bad_model":
+            raise ValueError("diagnostic-fixture")
+        return mobile_use.Choice(**choice)
+
+    monkeypatch.setattr(mobile_use.gateway, "structured", plan)
+    path = start(client, headers, fixture)
+
+    def post():
+        return client.post(path + "/mobile", headers=headers, json=turn).raise_for_status().json()
+
+    if reason == "unchanged":
+        first = post()
+        turn["previous"] = dict(command_id=first["command_id"], status="applied")
+        turn["turn_id"] += 1
+        turn["screen"]["screen_rev"] += 1
+    result = post()
+    assert result["kind"] == "handoff" and "diagnostic-fixture" not in str(result)
+    assert "command_id" not in result and "target" not in result
+
+
+def test_resume_requires_new_screen_and_respects_capabilities(api_client, fixture):
+    client, _, headers = api_client
+    fixture["start"]["mobile"]["capabilities"] = ["elements"]
+    fixture["accepted"]["mobile"]["capabilities"] = ["elements"]
+    path = start(client, headers, fixture)
+    assert client.post(path + "/mobile", json=fixture["first"], headers=headers).status_code == 409
+    client.post(path + "/steer", json=fixture["pause"], headers=headers).raise_for_status()
+    resume = dict(fixture["pause"], intent_rev=2, event_id=str(uuid4()), kind="resume")
+    reply = client.post(path + "/steer", json=resume, headers=headers)
+    assert reply.json() == fixture["awaiting"]
+    assert client.post(path + "/mobile", json=fixture["poll"], headers=headers).status_code == 409
+    assert client.post(path + "/cancel", headers=headers, json={}).json()["status"] == "cancelled"

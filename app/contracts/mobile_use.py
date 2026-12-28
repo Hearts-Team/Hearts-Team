@@ -1,4 +1,4 @@
-"""모바일 탐색 v1의 HTTP 본문. 라우터에 등록하기 전 앱과 서버가 맞출 형식이다."""
+"""모바일 탐색 v1의 HTTP 본문. 앱과 공용 API가 공유하는 요청과 응답 형식이다."""
 
 from typing import Annotated, Literal, Self
 from uuid import UUID
@@ -8,7 +8,14 @@ from pydantic import AwareDatetime, Field, StrictInt, field_validator, model_val
 from ._base import Contract, NonBlank
 
 Capability = Literal["elements", "tap", "scroll", "type"]
-Revision = Annotated[StrictInt, Field(gt=0)]
+Revision = Annotated[StrictInt, Field(gt=0, le=2**63 - 1)]
+AppKey = Annotated[
+    str,
+    Field(
+        max_length=257,
+        pattern=r"^(?:web:[a-z0-9-]+(?:\.[a-z0-9-]+)+|[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)$",
+    ),
+]
 
 
 class MobileSupport(Contract):
@@ -16,6 +23,13 @@ class MobileSupport(Contract):
 
     version: Literal[1]
     capabilities: list[Capability]
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def check_version(cls, value):
+        if type(value) is not int:
+            raise ValueError("버전에는 정수를 입력하세요.")
+        return value
 
     @model_validator(mode="after")
     def check_capabilities(self) -> Self:
@@ -31,7 +45,7 @@ class MobileOffer(MobileSupport):
 
     session_id: UUID
     platform: Literal["ios", "android"]
-    allowed_apps: list[NonBlank] = Field(min_length=1, max_length=1)
+    allowed_apps: list[AppKey] = Field(min_length=1, max_length=1)
 
 
 class MobileGrant(MobileSupport):
@@ -42,7 +56,7 @@ class MobileGrant(MobileSupport):
 
 
 class Element(Contract):
-    id: NonBlank
+    id: NonBlank = Field(max_length=100)
     role: Literal["text", "heading", "button", "link", "search"]
     label: NonBlank = Field(max_length=100, repr=False)
     context: str | None = Field(default=None, max_length=140, repr=False)
@@ -57,7 +71,7 @@ class Element(Contract):
 
 
 class Screen(Contract):
-    app_key: NonBlank
+    app_key: AppKey
     screen_rev: Revision
     elements: list[Element] = Field(max_length=50, repr=False)
 
@@ -96,7 +110,7 @@ MobileTurn = Annotated[Observe | Poll, Field(discriminator="kind")]
 class _Command(_Session):
     kind: Literal["command"]
     command_id: UUID
-    app_key: NonBlank
+    app_key: AppKey
     screen_rev: Revision
     expires_at: AwareDatetime
 

@@ -100,7 +100,13 @@ def test_bad_observations(scene):
 
 def test_scope_and_controls(scene):
     mobile = scene["start"]["mobile"]
-    for change in ({"allowed_apps": ["one", "two"]}, {"capabilities": ["tap"]}, {"version": 2}):
+    for change in (
+        {"allowed_apps": ["one", "two"]},
+        {"allowed_apps": ["web:example.com/path?key=fixture"]},
+        {"capabilities": ["tap"]},
+        {"version": 2},
+        {"version": True},
+    ):
         with pytest.raises(ValidationError):
             MobileOffer.model_validate(mobile | change)
     with pytest.raises(ValidationError):

@@ -1,0 +1,281 @@
+"""실행 하나에 속한 모바일 탐색. 상태 변경은 한 이벤트 루프에서, 모델 대기만 비동기로 한다."""
+
+import asyncio
+import hashlib
+import hmac
+import os
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from time import monotonic
+from uuid import UUID, uuid4
+
+from fastapi import HTTPException, Request
+from pydantic import TypeAdapter
+
+from app.contracts import TaskStatus
+from app.contracts.mobile_use import (
+    Done,
+    Handoff,
+    MobileCommand,
+    MobileGrant,
+    MobileOffer,
+    MobileReply,
+    MobileSteer,
+    MobileSupport,
+    MobileTurn,
+    Observe,
+    Progress,
+    Screen,
+    SteerReply,
+    Update,
+)
+from app.interaction import mobile_use
+
+from .trace import RunTrace
+
+TIMEOUT = 120
+MAX_COMMANDS = 30
+WAIT_SECONDS = 0.2
+SUPPORT = MobileSupport(version=1, capabilities=["elements", "tap", "scroll", "type"])
+COMMAND = TypeAdapter(MobileCommand)
+STOP = "이 화면은 직접 확인해 주세요."
+
+
+def enabled(request: Request) -> bool:
+    return getattr(request.state, "mobile_api", False) and os.getenv("HEARTS_MOBILE_USE") == "1"
+
+
+def token_digest(request: Request) -> bytes | None:
+    tokens = request.headers.getlist("x-mobile-token")
+    if len(tokens) != 1 or len(tokens[0]) != 36:
+        return None
+    try:
+        token = UUID(tokens[0])
+    except ValueError:
+        return None
+    if str(token) != tokens[0].lower() or not token.int:
+        return None
+    return hashlib.sha256(token.bytes).digest()
+
+
+def conflict() -> HTTPException:
+    return HTTPException(409, "이미 처리했거나 현재 작업과 맞지 않는 요청입니다.")
+
+
+class MobileSession:
+    """화면·명령은 이 실행의 메모리에서만 사용한다. 재시작 뒤 명령을 복구하지 않는다."""
+
+    def __init__(self, offer: MobileOffer, digest: bytes, goal: str):
+        self.offer = offer
+        self.digest = digest
+        self.grant = MobileGrant(
+            version=1,
+            session_id=offer.session_id,
+            intent_rev=1,
+            capabilities=[c for c in SUPPORT.capabilities if c in offer.capabilities],
+        )
+        self.instructions = [goal]
+        self.revision = 1
+        self.turn_id = 0
+        self.paused = False
+        self.controls: dict[UUID, tuple[bytes, SteerReply]] = {}
+        self.issued: dict[UUID, int] = {}
+        self.awaiting: UUID | None = None
+        self.previous: dict | None = None
+        self.last_screen: bytes | None = None
+        self.pending: asyncio.Task | None = None
+        self.screen: Screen | None = None
+        self.closed = asyncio.Event()
+        self.deadline = monotonic() + TIMEOUT
+        self.trace: RunTrace
+        self.publish: Callable[[TaskStatus, str], None]
+
+    def authorized(self, request: Request) -> bool:
+        return getattr(request.state, "mobile_api", False) and hmac.compare_digest(
+            self.digest, token_digest(request) or b""
+        )
+
+    def _envelope(self) -> dict:
+        return {"session_id": self.offer.session_id, "intent_rev": self.revision}
+
+    def _discard(self) -> None:
+        if self.pending is not None:
+            self.pending.cancel()
+        self.pending = None
+        self.screen = None
+        self.previous = None
+        self.last_screen = None
+        self.awaiting = None
+
+    def end(self, status: TaskStatus, message: str) -> None:
+        if self.closed.is_set():
+            return
+        self._discard()
+        self.controls.clear()
+        self.issued.clear()
+        self.instructions.clear()
+        self.closed.set()
+        self.publish(status, message)
+
+    async def serve(self) -> None:
+        try:
+            async with asyncio.timeout(max(0, self.deadline - monotonic())):
+                await self.closed.wait()
+        except TimeoutError:
+            self.end(TaskStatus.FAILED, "탐색 시간이 끝났어요.")
+
+    def _check(self, session_id: UUID) -> None:
+        if session_id != self.offer.session_id:
+            raise HTTPException(404, "실행을 찾을 수 없습니다.")
+        if self.closed.is_set() or monotonic() >= self.deadline:
+            raise conflict()
+
+    def steer(self, event: MobileSteer) -> SteerReply:
+        self._check(event.session_id)
+        fingerprint = hashlib.sha256(event.model_dump_json().encode()).digest()
+        if cached := self.controls.get(event.event_id):
+            if cached[0] != fingerprint:
+                raise conflict()
+            return cached[1]
+        if event.intent_rev != self.revision or len(self.controls) >= 60:
+            raise conflict()
+        if event.kind == "pause" and not self.paused:
+            self.paused = True
+            self.revision += 1
+            self._discard()
+        elif event.kind in ("resume", "update") and self.paused:
+            if isinstance(event, Update):
+                if sum(map(len, self.instructions)) + len(event.text) > 12000:
+                    raise HTTPException(413, "수정 지시가 너무 깁니다.")
+                self.instructions.append(event.text)
+            self.paused = False
+        else:
+            raise conflict()
+        reply = SteerReply(**self._envelope(), phase="paused" if self.paused else "awaiting_screen")
+        self.controls[event.event_id] = fingerprint, reply
+        return reply
+
+    def _handoff(self, message: str = STOP) -> Handoff:
+        self.end(TaskStatus.FAILED, message)
+        return Handoff(**self._envelope(), kind="handoff", message=message)
+
+    def _observe(self, turn: Observe) -> Handoff | None:
+        screen = turn.screen
+        if self.pending is not None or screen.app_key != self.offer.allowed_apps[0]:
+            raise conflict()
+        if any(
+            action not in self.grant.capabilities for e in screen.elements for action in e.actions
+        ):
+            raise conflict()
+        receipt = turn.previous
+        if self.awaiting is not None:
+            if not receipt or receipt.command_id != self.awaiting or not self.previous:
+                raise conflict()
+            if receipt.status == "unknown":
+                return self._handoff("직전 동작의 결과를 확인하지 못했습니다. 직접 확인해 주세요.")
+            self.previous["status"] = receipt.status
+            self.awaiting = None
+        elif receipt:
+            # 재개 첫 화면에 늦게 도착한 이전 버전의 결과가 붙을 수 있다.
+            if self.issued.get(receipt.command_id, self.revision) >= self.revision:
+                raise conflict()
+            if receipt.status == "unknown":
+                return self._handoff()
+        if not screen.elements or any(
+            mobile_use.PRIVATE.search(part)
+            for element in screen.elements
+            for part in (element.label, element.context or "", element.id)
+        ):
+            return self._handoff()
+        self.screen = screen
+        self.pending = asyncio.create_task(
+            self._plan(screen, self.instructions.copy(), self.previous)
+        )
+        return None
+
+    async def _plan(self, screen: Screen, instructions: list[str], previous: dict | None):
+        try:
+            tracker = self.trace.usage
+            if tracker is None or tracker.routes is None:
+                return None
+            call = mobile_use.choose(
+                tracker, instructions, self.grant.capabilities, screen, previous
+            )
+            if tracker.routes.main == "mock":
+                return await call
+            return await self.trace.invoke_model(call)
+        except Exception:
+            # 모델·파서 예외에 화면 내용이 포함될 수 있어 본문과 예외를 노출하지 않는다.
+            return None
+
+    def _issue(self, screen: Screen, choice: mobile_use.Choice | None) -> MobileReply:
+        if choice is None:
+            return self._handoff("다음 동작을 판단할 수 없습니다. 직접 확인해 주세요.")
+        try:
+            args = mobile_use.validate(choice, screen, self.grant.capabilities, self.instructions)
+            # 일부 기기는 다시 읽기만 해도 화면 버전을 올린다.
+            fingerprint = hashlib.sha256(
+                screen.model_dump_json(include={"elements"}).encode()
+            ).digest()
+            same = self.previous and (
+                self.last_screen == fingerprint or self.previous["screen_rev"] == screen.screen_rev
+            )
+            if choice.op == "handoff":
+                return self._handoff(choice.message)
+            if choice.op == "done":
+                if same:
+                    return self._handoff()
+                self.end(TaskStatus.COMPLETED, choice.message)
+                return Done(**self._envelope(), kind="done")
+            if len(self.issued) >= MAX_COMMANDS:
+                return self._handoff("탐색 횟수 제한에 도달했어요.")
+            if same and self.previous["op"] == choice.op and self.previous["args"] == args:
+                return self._handoff()
+            command = COMMAND.validate_python(
+                {
+                    **self._envelope(),
+                    "kind": "command",
+                    "op": choice.op,
+                    "app_key": screen.app_key,
+                    "screen_rev": screen.screen_rev,
+                    "command_id": uuid4(),
+                    "expires_at": datetime.now(UTC)
+                    + timedelta(seconds=min(10, self.deadline - monotonic())),
+                    **args,
+                }
+            )
+        except ValueError:
+            return self._handoff()
+        self.last_screen = fingerprint
+        self.issued[command.command_id] = self.revision
+        self.awaiting = command.command_id
+        self.previous = {"op": choice.op, "screen_rev": screen.screen_rev, "args": args}
+        if "target" in args:
+            item = next(e for e in screen.elements if e.id == args["target"])
+            self.previous["item"] = {"label": item.label, "context": item.context}
+        return command
+
+    async def turn(self, turn: MobileTurn) -> MobileReply:
+        self._check(turn.session_id)
+        if turn.intent_rev != self.revision or turn.turn_id <= self.turn_id:
+            raise conflict()
+        if self.paused:
+            self.turn_id = turn.turn_id
+            return Progress(**self._envelope(), kind="paused")
+        if isinstance(turn, Observe):
+            if stop := self._observe(turn):
+                return stop
+        pending, screen = self.pending, self.screen
+        if pending is None or screen is None:
+            raise conflict()
+        self.turn_id = turn.turn_id
+        # HTTP 연결이 끊겨도 모델을 재호출하지 않는다. pause는 이 대기를 가로지를 수 있다.
+        await asyncio.wait({pending}, timeout=WAIT_SECONDS)
+        self._check(turn.session_id)
+        if self.pending is not pending or self.turn_id != turn.turn_id:
+            raise conflict()
+        if not pending.done():
+            return Progress(**self._envelope(), kind="wait")
+        self.pending = None
+        self.screen = None
+        return self._issue(screen, None if pending.cancelled() else pending.result())
