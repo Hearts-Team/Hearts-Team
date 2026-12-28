@@ -19,7 +19,7 @@ from app.contracts import Context, Event, Memory, Scope, Task, TaskSource
 from app.contracts._base import Contract
 from app.memory.conversation import FAILED_NOTE, use_memory
 from app.memory.retrieval import build_context
-from app.memory.store import MemoryStore
+from app.memory.store import AlreadyForgotten, MemoryStore
 from tools.memory_lab.schema import origin
 
 
