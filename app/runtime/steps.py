@@ -128,6 +128,13 @@ def pending_calls(state: AgentState) -> list[ToolCall]:
     return []
 
 
+def add_leaf(builder: StateGraph, name: str, action: Callable) -> None:
+    """하위 그래프가 없는 실행 노드만 등록한다. 중첩 그래프는 add_node로 직접 등록한다."""
+    # LangGraph 1.3.5는 하위 그래프를 찾으려고 함수의 바이트코드를 매번 읽는다.
+    # partial은 실행별 바인딩과 인자 주입을 유지하면서 이 탐색을 건너뛴다.
+    builder.add_node(name, partial(action), input_schema=AgentState)
+
+
 class ToolDispatcher:
     def __init__(self, specs: dict[str, ToolSpec], *, memory: MemoryInput | None = None):
         self.specs = specs
@@ -143,9 +150,9 @@ class ToolDispatcher:
 
     def register(self, builder: StateGraph, destination: str) -> None:
         # 기존 체크포인트의 next=tools도 같은 경로에서 처리한다.
-        builder.add_node("tools", self.dispatch)
-        builder.add_node("step_plan", self.plan)
-        builder.add_node("step_execute", self.execute)
+        add_leaf(builder, "tools", self.dispatch)
+        add_leaf(builder, "step_plan", self.plan)
+        add_leaf(builder, "step_execute", self.execute)
         for node in ("tools", "step_plan", "step_execute"):
             builder.add_conditional_edges(
                 node,
