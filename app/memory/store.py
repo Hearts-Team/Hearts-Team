@@ -114,6 +114,14 @@ def _marker_key(key: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()
 
 
+async def _mark_forgotten(conn: AsyncConnection, marker: str, key: str) -> None:
+    await conn.execute(
+        "INSERT INTO store (prefix, key, value) VALUES (%s, %s, '{}'::jsonb) "
+        "ON CONFLICT DO NOTHING",
+        (marker, _marker_key(key)),
+    )
+
+
 async def _lock_key(conn: AsyncConnection, prefix: str, key: str) -> None:
     # 행이 없을 때도 삭제와 저장을 같은 순서로 처리한다. 대기 뒤 새 문장에서 표시를 확인한다.
     await conn.execute(
@@ -139,6 +147,10 @@ class Saved(NamedTuple):
     count: int
     # 동의가 유효하지 않아 저장하지 않은 민감정보의 건수
     refused: int
+
+
+class ConsentRequired(Exception):
+    """본인의 민감정보인데 지금 유효한 동의가 없다."""
 
 
 class AlreadyForgotten(Exception):
@@ -194,11 +206,7 @@ class MemoryPostgresStore(AsyncPostgresStore):
         async with self.conn.connection() as conn, conn.transaction():
             await _lock_key(conn, prefix, key)
             if value is None:
-                await conn.execute(
-                    "INSERT INTO store (prefix, key, value) VALUES (%s, %s, '{}'::jsonb) "
-                    "ON CONFLICT DO NOTHING",
-                    (marker, _marker_key(key)),
-                )
+                await _mark_forgotten(conn, marker, key)
                 await conn.execute("DELETE FROM store WHERE prefix=%s AND key=%s", (prefix, key))
                 return
             if not await self.put_memory(conn, namespace, key, value):
@@ -257,7 +265,8 @@ class MemoryStore:
             # asearch는 하위 경로까지 돌려준다. 같은 키여도 다른 범위면 읽지 않는다.
             items = await self.store.asearch(self.namespace, limit=NO_LIMIT)
             items = sorted(
-                (i for i in items if i.namespace == self.namespace), key=lambda i: i.created_at
+                (i for i in items if i.namespace == self.namespace),
+                key=lambda i: (i.created_at, i.updated_at),
             )
         else:
             found = await self.store.abatch([GetOp(self.namespace, k, False) for k in keys])
@@ -464,6 +473,61 @@ class MemoryStore:
                     "DELETE FROM store WHERE prefix=%s AND key = ANY(%s)", (prefix, stages)
                 )
         return Saved(saved, refused)
+
+    async def replace(
+        self, key: str, memory: Memory, *, sensitive: bool, consent: SensitiveConsent
+    ) -> str | None:
+        """글을 고치고 새 키를 반환한다. 그사이 지워졌거나 기간이 끝났으면 저장하지 않고 None이다.
+
+        옛 글은 남기지 않는다. 옛 키에는 삭제 표시를 남겨 처음 저장한 실행이 되살리지 못하게 한다.
+        말한 순서는 그대로 둔다. 민감정보는 consent가 지금도 유효한 동의일 때만 저장한다.
+        """
+        new = f"{SENSITIVE if sensitive else ''}{uuid4()}"
+        value, expected = memory.model_dump(mode="json"), consent.model_dump(mode="json")
+        if sensitive and not consent.agreed:
+            raise ConsentRequired
+        forgotten = _forgotten(self.namespace)
+        pool = getattr(self.store, "conn", None)
+        if pool is None:
+            # 메모리 저장소의 동기 호출 사이에는 다른 작업이 끼어들지 않는다.
+            chosen = self.store.get(self.consent_namespace, CONSENT_KEY)
+            if sensitive and (chosen is None or chosen.value != expected):
+                raise ConsentRequired
+            old = self.store.get(self.namespace, key)
+            if old is None or self.store.get(forgotten, _marker_key(key)):
+                return None
+            if not is_active(Memory.model_validate(old.value), datetime.now(UTC)):
+                return None
+            self.store.put(self.namespace, new, value, index=False)
+            moved = self.store.get(self.namespace, new)
+            moved.created_at, moved.updated_at = old.created_at, old.updated_at
+            self.store.put(forgotten, _marker_key(key), {}, index=False)
+            self.store.delete(self.namespace, key)
+            return new
+        prefix, marker = ".".join(self.namespace), ".".join(forgotten)
+        async with pool.connection() as conn, conn.transaction():
+            await _lock_key(conn, prefix, key)
+            if sensitive:
+                # FOR SHARE는 저장이 끝날 때까지 철회를 기다리게 한다.
+                agreed = await conn.execute(
+                    "SELECT 1 FROM store WHERE prefix=%s AND key=%s AND value=%s FOR SHARE",
+                    (".".join(self.consent_namespace), CONSENT_KEY, Jsonb(expected)),
+                )
+                if not await agreed.fetchone():
+                    raise ConsentRequired
+            # 같은 행의 키와 글만 바꾼다. 순서를 정하는 시각은 그대로다.
+            changed = await conn.execute(
+                "UPDATE store SET key=%s, value=%s WHERE prefix=%s AND key=%s "
+                "AND NOT EXISTS (SELECT 1 FROM store WHERE prefix=%s AND key=%s) "
+                # 잠금을 기다리는 동안 기간이 끝났을 수 있어 지금 시각으로 확인한다.
+                f"AND CASE WHEN {_VALID_END} "
+                "THEN (value->>'expires_at')::timestamptz > clock_timestamp() ELSE true END",
+                (new, Jsonb(value), prefix, key, marker, _marker_key(key)),
+            )
+            if not changed.rowcount:
+                return None
+            await _mark_forgotten(conn, marker, key)
+        return new
 
     async def forget(self, keys: Iterable[str]) -> list[str]:
         """지워진 것이 확인된 키만 반환한다. 지워졌는지 확인할 수 없으면 예외가 난다."""
