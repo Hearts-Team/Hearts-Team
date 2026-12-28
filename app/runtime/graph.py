@@ -60,6 +60,7 @@ from app.core.config import (
 )
 from app.core.throttling import failure_code
 from app.core.usage import active_usage
+from app.memory.evidence import MemoryChanged, MemoryInput
 
 from .check_approval import SavedCandidate
 from .check_interrupt import (
@@ -206,6 +207,7 @@ class AgentRuntime:
         tools: Sequence[ToolSpec] = (),
         routes: ModelRoutes | None = None,
         answer_rules: Callable[[], str | None] | None = None,
+        memory: MemoryInput | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
         allow_clarification: bool = False,
         check_selection: CheckSelection | None = None,
@@ -227,6 +229,7 @@ class AgentRuntime:
         self.max_tool_calls = max_tool_calls
         self.throttle_delays = throttle_delays
         self.answer_rules = answer_rules
+        self.memory = memory
 
         self.specs = {spec.tool.name: spec for spec in tools}
         self.allow_clarification = allow_clarification
@@ -271,7 +274,7 @@ class AgentRuntime:
             bindings.append(ask_check_user if check_selection is not None else ask_user)
         self.bindings = gateway.ToolBindings(bindings)
         self.checkpointer = checkpointer
-        self.dispatcher = ToolDispatcher(self.specs)
+        self.dispatcher = ToolDispatcher(self.specs, memory=memory)
         self.graph = self._build_graph()
 
     def _build_graph(self) -> CompiledStateGraph:
@@ -464,6 +467,10 @@ class AgentRuntime:
             raise ActionConflict("저장된 승인 중단이 없습니다.")
         if saved.values:
             graph_input = None
+            if self.memory is not None:
+                self.memory.restore(saved.values["memory_evidence"], trace.task.scope)
+            elif "memory_evidence" in saved.values:
+                raise MemoryChanged
             saved_check = saved.values.get("check_selection")
             if (saved_check is None) != (self.check_selection is None):
                 raise ActionConflict("확인 실행과 일반 실행을 바꿔 재개할 수 없습니다.")
@@ -636,7 +643,10 @@ class AgentRuntime:
             request = task.goal
             if task.constraints:
                 request += "\n업무 제약\n" + "\n".join(task.constraints)
-            if context is not None and context.memories:
+            if self.memory is not None:
+                if self.memory.original.scope != task.scope:
+                    raise MemoryChanged
+            elif context is not None and context.memories:
                 request = _with_memories(request, context)
 
         prompt = ROUTING_PROMPT if answer_stream is not None else SYSTEM_PROMPT
@@ -649,6 +659,8 @@ class AgentRuntime:
         }
         if self.check_selection is not None:
             initial_state["check_selection"] = self.check_selection.model_dump(mode="json")
+        if self.memory is not None:
+            initial_state["memory_evidence"] = self.memory.original.model_dump(mode="json")
 
         if trace.usage and self.routes:
             trace.usage.routes = self.routes
@@ -672,6 +684,9 @@ class AgentRuntime:
                         trace.raise_if_stopped()
                     raise
                 trace.raise_if_stopped()
+                # 마지막 모델 응답이나 직접 답변을 체크포인트에서 복원한 경우도 검사한다.
+                if self.memory and not final_state.get("failure"):
+                    await self.memory.verify()
                 if "__interrupt__" in final_state:
                     if final_state.get("clarification"):
                         trace.log.event(
@@ -713,6 +728,7 @@ class AgentRuntime:
                             self._reply(
                                 trace,
                                 self._answer_messages(final_state),
+                                state=final_state,
                                 role=ModelRole.SYNTHESIZE
                                 if "terra_from" in final_state
                                 else ModelRole.ANSWER,
@@ -812,6 +828,7 @@ class AgentRuntime:
         trace: RunTrace,
         messages: Sequence[BaseMessage],
         *,
+        state: AgentState,
         role: ModelRole,
         bindings: gateway.ToolBindings | None = None,
         emit: Callable[[str], None] | None = None,
@@ -848,8 +865,32 @@ class AgentRuntime:
             content = f"{request.text}\n\n답변 지침\n{rules}"
             messages = [messages[0], request.model_copy(update={"content": content}), *messages[2:]]
 
+        async def prepare():
+            records = await self.memory.refresh()
+            outbound = messages
+            if self.memory.changed:
+                # 모델이 기억을 도구 인자나 관찰에 복사했을 수 있다. 부분 삭제하지 않는다.
+                # 사용자 원문과 직접 입력한 답만 되살려 답변 전용으로 다시 구성한다.
+                request = state["messages"][1].text
+                if typed := state.get("typed_answer"):
+                    request += "\n추가 답변: " + json.dumps(typed, ensure_ascii=False)
+                outbound = [
+                    SystemMessage(
+                        ANSWER_PROMPT
+                        + " 기억이 바뀌어 이전 판단을 쓰지 않습니다. 도구나 변경을 요청하지 마세요. "
+                        "이전 작업 결과를 단정하지 말고 변경에는 새 확인이 필요하다고 알리세요."
+                    ),
+                    HumanMessage(request),
+                ]
+            if not records:
+                return outbound
+            current = Context(scope=trace.task.scope, memories=list(records.values()))
+            request = _with_memories(outbound[1].text, current)
+            return [outbound[0], HumanMessage(request), *outbound[2:]]
+
         budget = WaitBudget(
             limit=min(BEDROCK_QUEUE_TIMEOUT, MAX_THROTTLE_WAIT - trace.throttle_wait),
+            verify_send=self.memory.verify if self.memory else None,
             before_send=self._check_model_deadline
             if self.check_findings and self.check_execution is None
             else None,
@@ -872,14 +913,14 @@ class AgentRuntime:
                     role=role,
                     model=self.model,
                     tools=bindings,
-                    messages=messages,
+                    messages=prepare if self.memory else messages,
                     delays=self.throttle_delays,
                     budget=budget,
                 )
             await gateway.stream(
                 role=role,
                 model=self.model,
-                messages=messages,
+                messages=prepare if self.memory else messages,
                 on_chunk=receive,
                 max_tokens=VOICE_ANSWER_MAX_TOKENS,
                 delays=self.throttle_delays,
@@ -1012,6 +1053,7 @@ class AgentRuntime:
                 self._reply(
                     runtime.context,
                     history_for_turn(messages, terra_from),
+                    state=state,
                     role=role,
                     bindings=bindings,
                 )
@@ -1031,6 +1073,8 @@ class AgentRuntime:
 
         if not isinstance(reply, AIMessage) or reply.invalid_tool_calls:
             return {"failure": "모델의 도구 호출 형식이 올바르지 않습니다."}
+        if reply.tool_calls and self.memory and self.memory.changed:
+            return {"failure": "기억이 바뀌어 작업을 중단했습니다. 새로 확인해 주세요."}
 
         # 출력이 잘리거나 차단된 경우에도 본문이 있을 수 있다.
         stop_reason = _stop_reason(reply)
@@ -1133,6 +1177,8 @@ class AgentRuntime:
 
     async def _propose(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
         """승인안을 만들어 저장한다. 외부 작업은 하지 않는다."""
+        if self.memory:
+            await self.memory.require_original()
         calls = state["messages"][-1].tool_calls
         call = next(c for c in calls if self.specs[c["name"]].needs_approval)
         name = call["name"]
@@ -1313,6 +1359,20 @@ class AgentRuntime:
             raise ActionConflict("승인한 작업의 범위가 다릅니다.")
         recovering, trace.recovering = trace.recovering, False
         restored, trace.restoring_decision = trace.restoring_decision, False
+        if self.memory:
+            await self.memory.refresh()
+            if self.memory.changed:
+                if recovering or approval.recovery_reason == "unknown_outcome":
+                    return {
+                        "approval": None,
+                        "failure": "작업이 이미 실행됐을 수 있어요. 결과를 먼저 확인해 주세요.",
+                    }
+                return {
+                    "approval": None,
+                    "messages": [
+                        ToolMessage("기억이 바뀌어 실행하지 않았습니다.", tool_call_id=call_id)
+                    ],
+                }
         if approval.status == ApprovalStatus.APPROVED:
             if restored and not recovering:
                 # 승인 저장 뒤 취소 저장에 실패했을 수 있다. 아직 execute에 진입하지 않았다.
@@ -1380,6 +1440,8 @@ class AgentRuntime:
         self, trace: RunTrace, spec: ToolSpec, action: Action, *, check: bool
     ) -> ToolResult:
         trace.raise_if_stopped()
+        if self.memory:
+            await self.memory.require_original()
         try:
             return await trace.invoke_tool(
                 action.tool_name, self._run_approved(spec, action.model_copy(deep=True), check)

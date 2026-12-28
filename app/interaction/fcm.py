@@ -113,6 +113,8 @@ class FCM:
                 if any(item.get("errorCode") == "UNREGISTERED" for item in details):
                     raise InvalidDevice
             return response.status_code == 200 and bool(response.json().get("name"))
+        except httpx.TimeoutException:
+            raise TimeoutError from None
         except (
             httpx.HTTPError,
             jwt.PyJWTError,

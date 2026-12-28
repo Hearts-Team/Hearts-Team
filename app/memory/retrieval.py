@@ -10,8 +10,10 @@ from pydantic import BaseModel, Field
 
 from app.contracts import Context, Memory, Task
 from app.core import gateway
+from app.core.bedrock_limiter import WaitBudget
 from app.core.config import ModelRole
 
+from .evidence import MemoryInput
 from .store import is_active
 
 # 기억이 수백 개면 고르기 전 추론만으로 4,096토큰을 넘기도 한다. Ergo는 추론량을 줄일 수 없다.
@@ -67,32 +69,55 @@ async def build_context(
     """
     now = now or datetime.now(UTC)
     usable = [m for m in records if is_active(m, now)]
-    own = own_memories(usable)
-    if len(own) == len(usable):
-        return Context(scope=task.scope, memories=usable)
+    chosen = await select_indices(task, usable, model, throttle_delays=throttle_delays)
+    return Context(scope=task.scope, memories=[usable[i] for i in chosen])
 
-    # 본인 일정에 나온 사람의 기억도 고를 수 있게 본인 기억까지 함께 보낸다.
-    request = {
-        "goal": task.goal,
-        "constraints": task.constraints,
-        "memories": [
-            {"id": i, "text": m.text, "source": m.source, "about_user": m.about_user}
-            for i, m in enumerate(usable, 1)
-        ],
-    }
-    messages = [
-        SystemMessage(SELECT_PROMPT),
-        HumanMessage(json.dumps(request, ensure_ascii=False, separators=(",", ":"))),
-    ]
+
+async def select_indices(
+    task: Task,
+    usable: Sequence[Memory],
+    model: BaseChatModel,
+    *,
+    throttle_delays: Sequence[float],
+    live: MemoryInput | None = None,
+) -> list[int]:
+    """최초 유효 목록의 위치를 유지한다. 재시도 때 빠진 번호는 다른 기억에 주지 않는다."""
+    own_count = len(own_memories(usable))
+    if own_count == len(usable):
+        return list(range(len(usable)))
+    sent: Sequence[int] = ()
+
+    async def messages():
+        nonlocal sent
+        allowed = await live.positions() if live else None
+        memories = [
+            {"id": i + 1, "text": m.text, "source": m.source, "about_user": m.about_user}
+            for i, m in enumerate(usable)
+            if allowed is None or i in allowed
+        ]
+        sent = (
+            range(1, len(usable) + 1)
+            if len(memories) == len(usable)
+            else [row["id"] for row in memories]
+        )
+        request = {"goal": task.goal, "constraints": task.constraints, "memories": memories}
+        return [
+            SystemMessage(SELECT_PROMPT),
+            HumanMessage(json.dumps(request, ensure_ascii=False, separators=(",", ":"))),
+        ]
+
     selection = await gateway.structured(
         role=ModelRole.MEMORY_SELECT,
         schema=Selection,
         model=model,
-        messages=messages,
+        messages=messages if live else await messages(),
         max_tokens=SELECT_MAX_TOKENS,
         delays=throttle_delays,
+        budget=WaitBudget(verify_send=live.verify) if live else None,
     )
 
     chosen = set(selection.ids)
-    memories = [m for i, m in enumerate(usable, 1) if i in chosen or (own and m.about_user)]
-    return Context(scope=task.scope, memories=memories)
+    # 본인 기억이 처음부터 한도 안이면 후보가 줄어도 한도를 넘지 않는다.
+    if not own_count and len(sent) != len(usable):
+        own_count = len(own_memories([usable[n - 1] for n in sent]))
+    return [n - 1 for n in sent if n in chosen or (own_count and usable[n - 1].about_user)]

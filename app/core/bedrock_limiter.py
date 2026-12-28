@@ -6,7 +6,6 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import lru_cache
 
 from .config import (
     BEDROCK_CONCURRENCY,
@@ -53,6 +52,7 @@ class WaitBudget:
     retry_at: float = 0
     retry_jitter: float = 0
     before_send: Callable[[], None] | None = None
+    verify_send: Callable[[], Awaitable[None]] | None = None
 
     @property
     def remaining(self) -> float:
@@ -60,6 +60,20 @@ class WaitBudget:
 
 
 _current: ContextVar[WaitBudget | None] = ContextVar("bedrock_wait", default=None)
+_receiving: ContextVar[Callable | None] = ContextVar("openai_response", default=None)
+
+
+async def track_http_response(response) -> None:
+    """HTTPX는 응답 본문을 읽기 전, 자동으로 닫기 전에 이 훅을 부른다."""
+    if receiving := _receiving.get():
+        receiving(response)
+
+
+async def verify_evidence() -> None:
+    """현재 판단의 전송과 각 응답 시점에 기억의 근거가 그대로인지 대조한다."""
+    budget = _current.get()
+    if budget and budget.verify_send:
+        await budget.verify_send()
 
 
 def check_before_send() -> None:
@@ -221,19 +235,57 @@ class BedrockLimiter:
             self._changed.set()
 
     @asynccontextmanager
-    async def request(self, model_id: str, *, timing: RequestTiming | None = None):
-        """요청 하나의 응답 또는 스트림의 각 읽기를 반환된 wait로 기다린다."""
+    async def request(
+        self, model_id: str, *, timing: RequestTiming | None = None, cancellable: bool = False
+    ):
+        """비동기 전송만 취소할 수 있다. 전송이 실제로 끝나야 자리를 돌려준다."""
         model = self._models[model_id]
         started = await self._acquire(model, timing)
         loop = asyncio.get_running_loop()
         pending: asyncio.Future | None = None
+        interrupted: asyncio.Future | None = None
+        http_response = None
 
-        async def wait[T](call: Awaitable[T]) -> T:
-            nonlocal pending
+        def received(response):
+            nonlocal http_response
+            http_response = response
+
+        async def close_after_read(read: asyncio.Future, stream) -> None:
+            if not read.done():
+                await asyncio.wait((read,))
+            await stream.aclose()
+
+        async def wait[T](call: Awaitable[T], *, stream=None, closing: bool = False) -> T:
+            nonlocal pending, interrupted
+            if closing:
+                interrupted = pending
             before = loop.time()
-            pending = asyncio.ensure_future(call)
+            if cancellable and http_response is None:
+                # 응답을 여는 태스크에만 연결한다. 조각 사이의 소비자에게 문맥을 남기지 않는다.
+                token = _receiving.set(received)
+                try:
+                    pending = asyncio.ensure_future(call)
+                finally:
+                    _receiving.reset(token)
+            else:
+                pending = asyncio.ensure_future(call)
             try:
                 return await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                # 스레드에서 동작하는 SDK는 감싼 태스크만 취소하면 자리를 너무 일찍 내준다.
+                # EOF도 anext 안에서 aclose를 기다린다. 닫기가 시작된 전송은 끝까지 기다린다.
+                if cancellable and not closing:
+                    if http_response is None or not http_response.is_closed:
+                        pending.cancel()
+                    elif stream is None and not pending.done():
+                        # 단건 응답은 닫기를 마친 뒤 SDK가 사용량을 해석한다. 답은 버리되
+                        # 정산은 완료된 본문을 읽은 뒤에 한다. 새 데이터를 기다리지는 않는다.
+                        await asyncio.wait((pending,))
+                if stream is not None:
+                    # 읽기가 이미 끝났어도 소비자가 조각을 받기 직전에 취소될 수 있다.
+                    interrupted = pending
+                    pending = loop.create_task(close_after_read(pending, stream))
+                raise
             finally:
                 # 스트림 조각 사이에 소비자가 처리한 시간은 응답 대기에 넣지 않는다.
                 if timing is not None:
@@ -242,7 +294,12 @@ class BedrockLimiter:
         def release(task: asyncio.Future | None) -> None:
             self._active -= 1
             completed = task is not None and not task.cancelled()
-            model.finish(started, task.exception() if completed else None, completed=completed)
+            error = task.exception() if completed else None
+            if interrupted is not None:
+                # 정리의 성공으로 중단된 읽기의 429 대기를 지우지 않는다.
+                error = None if interrupted.cancelled() else interrupted.exception()
+                completed = False
+            model.finish(started, error, completed=completed)
             self._changed.set()
 
         try:
@@ -255,11 +312,11 @@ class BedrockLimiter:
                 release(pending)
 
 
-@lru_cache(maxsize=1)
-def _limiter_for_loop(loop: asyncio.AbstractEventLoop) -> BedrockLimiter:
-    # 공용 서버는 이벤트 루프 하나로 동작한다. 테스트나 재시작 시 이전 루프와 분리한다.
-    return BedrockLimiter()
-
-
 def shared_limiter() -> BedrockLimiter:
-    return _limiter_for_loop(asyncio.get_running_loop())
+    # 루프가 직접 보관해야 다른 루프가 호출해도 진행 중인 자리와 429 대기가 유지된다.
+    loop = asyncio.get_running_loop()
+    limiter = getattr(loop, "_hearts_bedrock_limiter", None)
+    if limiter is None:
+        limiter = BedrockLimiter()
+        setattr(loop, "_hearts_bedrock_limiter", limiter)
+    return limiter
