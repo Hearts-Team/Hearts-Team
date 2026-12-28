@@ -83,8 +83,8 @@ class ObservedRuntime(AgentRuntime):
             throttle_delays=(),
         )
 
-    async def _reply(self, trace, messages, *, role, emit=None):
-        reply = await super()._reply(trace, messages, role=role, emit=emit)
+    async def _reply(self, trace, messages, *, role, bindings=None, emit=None):
+        reply = await super()._reply(trace, messages, role=role, bindings=bindings, emit=emit)
         batch = []
         for call in reply.tool_calls:
             args = call["args"]
