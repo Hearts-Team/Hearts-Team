@@ -254,6 +254,7 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
 
 - 앱은 받은 `api_key`를 기기의 안전한 저장소(iOS Keychain, Android Keystore)에 두고 이후 요청에 `X-API-Key`로 보낸다. 키는 30일 뒤 만료되며 그때 다시 Google로 로그인한다.
 - 활성 키가 5개인 상태에서 다시 로그인하면 그 소유자의 가장 오래된 키를 폐기하고 새 키를 준다.
+- 키를 새로 받아도 `GET /api/config`의 `user_id`는 같다. 앱은 이 값으로 기기에 저장한 설정을 이어 쓴다.
 - 서버 설정(`/opt/hearts/.env`):
   - `HEARTS_GOOGLE_CLIENT_IDS`: Google Cloud `hearts-dev`의 iOS 클라이언트 ID와 웹 클라이언트 ID(쉼표 구분). Android 앱의 ID 토큰은 앱에 넣은 웹 클라이언트 ID를 `aud`로 쓰므로, Android 클라이언트(패키지 이름·SHA-1 등록용) ID는 넣지 않아도 된다.
   - `HEARTS_GOOGLE_LOGIN_ALLOW`: `이메일=키 소유자 이름` 목록(쉼표 구분). 소유자 이름은 관리자가 발급하던 이름과 같게 두어야 같은 실행 기록을 본다.

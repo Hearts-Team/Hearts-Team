@@ -210,6 +210,18 @@ uv run --locked python -m tools.memory_lab.playground reset
 - 가상 정보만 입력합니다. OpenAI나 Bedrock 모드에서는 입력과 저장된 기억이 모델 제공자에게 전송되고 요금이 듭니다. Mock은 기억을 저장하지 않습니다.
 - DB 기록과 서버 로그는 작업 폴더의 `data/memory-playground/`에 남습니다. 작업 폴더를 지우기 전에 `reset`을 실행합니다.
 
+### 휴대폰 앱과 함께 시험하기
+
+휴대폰 앱의 로그인, 위젯, 승인, 기억과 제안을 실제 공용 앱 코드로 확인합니다. Google 로그인과 캘린더, 전화만 가상으로 바꾸고 일회용 PostgreSQL을 사용합니다. Docker가 필요하며 공용 서버와 `.env` 파일은 바꾸지 않습니다.
+
+```bash
+uv run --locked python -m tools.phone_lab up --scripted
+```
+
+- `127.0.0.1:18081`에서 [Nginx 예시](../deploy/playground.nginx.conf.example)와 같은 경로만 엽니다. Android `qa` 빌드를 연결하는 방법은 [휴대폰 시험 서버](../tools/phone_lab/README.md)에 있습니다.
+- `--scripted`를 빼면 `OPENAI_API_KEY`로 실제 모델을 호출하고 요금이 듭니다. 가상 정보만 입력합니다.
+- 프록시의 인증 헤더와 스트리밍은 `uv run --locked pytest -q tests/test_phone_lab.py`로 확인합니다.
+
 ### 기억 실험 재생
 
 가상 사건 묶음을 시험 전용 PostgreSQL에서 도착 순서대로 재생합니다. 실제 모델 대신 발화를 그대로 인용하는 대역을 쓰므로 비용이 없고, 결과는 모델의 정확도가 아닙니다. 묶음의 형식은 [공통 실행 규격 v2](memory-milestones.md)에 있습니다.
@@ -747,6 +759,7 @@ Runtime, Memory, Browser Use, Proactivity는 [공통 Gateway](../app/core/gatewa
 | --- | --- |
 | `agent` (도구 선택과 채팅 답변) | `HEARTS_MAIN_MODEL`로 지정합니다. 기본은 OpenAI Terra입니다. |
 | `answer` (음성 최종 답변), `memory_select`, `memory_extract` | 실행의 메인 모델 |
+| `propose` ([기억으로 만든 제안](interfaces.md#기억으로-만든-제안)) | 서버의 기본 모델 |
 | `browser_plan` | `BEDROCK_BROWSER_MODEL_ID`의 Nova 2 Lite |
 | `mail_classify`, `mail_group`, `mail_compare` | `BEDROCK_MODEL_ID`의 Ergo |
 
@@ -774,6 +787,7 @@ HEARTS_LLM_MODELS='{"memory_select":"luna","memory_extract":"luna"}'
 | 심층 분석·비교·장단점 등 명시적인 추론 요청 | `reason` | Terra |
 | 전화·통화 관련 초안 | `phone_draft` | Terra |
 | 도구를 두 번 이상 실행했거나 승인 결정을 처리한 뒤의 판단 | `synthesize` | Terra |
+| 기억과 일정에서 제안할 일을 고를 때 | `propose` | Terra |
 
 - 상위 판단에서 Terra를 한 번 사용하면 그 실행의 남은 판단과 음성 최종 답변은 Terra가 맡습니다. Luna에서 Terra로의 전환은 최대 한 번입니다. 승인·추가 질문 후 재개할 때도 전환 지점을 유지합니다. 요청 제한이나 오류는 기존 재시도 정책을 따릅니다.
 - `HEARTS_LLM_MODELS`에서 `chat`, `tool_select`, `answer`, `phone_draft`는 `luna` 또는 `openai`로 지정할 수 있습니다. `reason`과 `synthesize`는 `openai`로 고정합니다. 역할 설정이 없으면 기억 선택·추출은 Terra, 브라우저 판단은 Nova 2 Lite, 메일 판단은 기존 Bedrock 모델을 유지합니다.
