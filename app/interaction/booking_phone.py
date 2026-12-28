@@ -1,0 +1,347 @@
+"""명시적으로 연결한 시연용 시간 문의. 일반 KAT 대화로 예약 확정을 허용하지 않는다."""
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
+from fastapi import HTTPException
+
+from app.contracts import (
+    Action,
+    Approval,
+    ApprovalStatus,
+    BookingApprovalView,
+    BookingDecision,
+    Scope,
+    ToolResult,
+)
+from app.contracts.booking import (
+    ApprovedCall,
+    CallEvidence,
+    CallRequirements,
+    CallSupport,
+    TargetCandidate,
+    TargetQuery,
+)
+from app.contracts.interfaces import ActionConflict, BookingResources, DispatchGate
+from app.contracts.operations import BlockReason, RecheckPolicy, ResourceReadError, same_action
+from app.core.usage import log_phase
+from app.integration.connectors.kat import CallSpec, KatError, normalize
+
+from .phone import CALL_WAIT_SECONDS, Call, InquiryReport, InquiryState, PhoneService
+
+
+@dataclass(frozen=True)
+class _Binding:
+    approval: Approval
+    resource_id: str
+    target: TargetCandidate
+    dial_before: datetime
+
+
+def _result(
+    action: Action,
+    *,
+    sent: bool | None = None,
+    blocked: BlockReason | None = None,
+    report: InquiryReport | None = None,
+    history: str | None = None,
+) -> ToolResult:
+    dispatch = "not_sent" if blocked else "sent" if sent else "unknown"
+    evidence = CallEvidence(
+        dispatch=dispatch,
+        report="final" if report else "pending" if sent else "unavailable",
+        operation_id=report.operationId if report else None,
+        report_ref=history if report else None,
+        # 하나의 통화에는 불변 결과 한 건만 저장한다. 재전송은 새 버전이 아니다.
+        report_version=1 if report else None,
+        reason=blocked,
+        target_match="unknown",
+        effect="unknown",
+        answer={
+            "ANSWERED": "answered",
+            "ALTERNATIVE": "alternatives",
+            "DECLINED": "declined",
+            "NEEDS_USER": "needs_user",
+            "UNKNOWN": "unknown",
+        }[report.outcome]
+        if report
+        else "unknown",
+        alternatives=report.alternatives if report else (),
+    )
+    result = ToolResult(
+        operation_id=action.operation_id,
+        outcome=evidence.tool_outcome(),
+        execution_confirmed=dispatch == "sent",
+        data={"booking_call": evidence.model_dump(mode="json")},
+    )
+    CallEvidence.from_result(action, result)
+    return result
+
+
+def _conditions(req: CallRequirements) -> str:
+    return " / ".join(
+        f"{w.start.isoformat()} ~ {w.end.isoformat()} (종료 시각 제외)" for w in req.windows
+    )
+
+
+class KatBookingPhone:
+    """CheckInputs.phone과 ExecutionProviders.bind에 같은 객체와 그 bind를 연결한다.
+
+    inquiry_numbers에는 실제 예약 권한이 없는 팀 시연 수신처만 등록한다.
+    발신 단계에서 통화 중 확정 조건을 강제할 수 없으므로 확정 선택은 지원하지 않는다.
+    """
+
+    def __init__(
+        self,
+        service: PhoneService,
+        owner: Scope,
+        resources: BookingResources,
+        *,
+        inquiry_numbers: frozenset[str],
+        now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ):
+        self.service = service
+        self.owner = owner
+        self.resources = resources
+        self.numbers = frozenset(normalize(n) for n in inquiry_numbers)
+        self.now = now
+        self._bindings: dict[UUID, _Binding] = {}
+
+    async def assess(self, scope: Scope, requirements: CallRequirements) -> CallSupport:
+        if scope != self.owner:
+            raise ResourceReadError("not_found")
+        settings = self.service.client.settings
+        req = requirements
+        if not (
+            self.numbers
+            and settings.result_url
+            and settings.result_secret
+            and req.mode == "inquire_only"
+            and req.purpose == "availability"
+            and not req.disclosure_fields
+            and len(_conditions(req)) <= 600
+        ):
+            return CallSupport(
+                status="unsupported", enforces=(), reports=(), valid_until=req.dial_before
+            )
+        return CallSupport(
+            status="supported",
+            valid_until=req.dial_before,
+            enforces=("destination", "dial_deadline", "stop", "disclosure", "inquiry_only"),
+            reports=("dispatch", "answer"),
+            recheck=RecheckPolicy(
+                available_until=req.dial_before + timedelta(seconds=CALL_WAIT_SECONDS),
+                min_interval_seconds=2,
+                max_attempts=CALL_WAIT_SECONDS // 2,
+            ),
+        )
+
+    def bind(
+        self,
+        action: Action,
+        view: BookingApprovalView,
+        decision: BookingDecision,
+        *,
+        decided_at: datetime,
+        resource_id: str,
+        target: TargetCandidate,
+        previous_report: CallEvidence | None = None,
+    ) -> bool:
+        """Runtime이 저장한 결정과 최신 대상만 결합한다. 아직 전화번호는 조회하지 않는다."""
+        now = self.now()
+        self._bindings = {
+            key: binding for key, binding in self._bindings.items() if binding.dial_before > now
+        }
+        call = ApprovedCall.model_validate(action.arguments)
+        req = call.requirements
+        if (
+            action.scope != self.owner
+            or action.expected_revision is not None
+            or action.tool_name != "propose_booking"
+            or view.reason == "alternative"
+            or previous_report is not None
+            or req.mode != "inquire_only"
+            or call.disclosures
+            or not resource_id
+            or not decided_at <= now < req.dial_before
+            or not call.matches_choice(view, decision, decided_at=decided_at)
+            or not target.matches_call(req)
+            or view.approval.destination != target.destination
+            or (
+                self.owner.account_id is not None
+                and target.refs.account_id not in (None, self.owner.account_id)
+            )
+            or action.operation_id in self.service.calls
+            or action.operation_id in self._bindings
+            or self.service.has_approval(decision.approval_id)
+            or any(b.approval.approval_id == decision.approval_id for b in self._bindings.values())
+        ):
+            return False
+        approval = Approval(
+            approval_id=decision.approval_id,
+            action=action.model_copy(deep=True),
+            status=ApprovalStatus.CONSUMED,
+            expires_at=view.approval.expires_at,
+        )
+        self._bindings[action.operation_id] = _Binding(
+            approval, resource_id, target, req.dial_before
+        )
+        return True
+
+    async def invoke(self, action: Action, *, gate: DispatchGate) -> ToolResult:
+        if action.scope != self.owner:
+            raise ResourceReadError("not_found")
+        binding = self._bindings.get(action.operation_id)
+        if action.operation_id in self.service.calls:
+            raise ActionConflict("이미 진입한 전화입니다. 원래 통화만 조회하세요.")
+        if binding is None or not same_action(binding.approval.action, action):
+            return _result(action, blocked="denied")
+        del self._bindings[action.operation_id]
+        action = binding.approval.action
+        req = ApprovedCall.model_validate(action.arguments).requirements
+        support = await self.assess(self.owner, req)
+        if not support.recheck:
+            return _result(action, blocked="unsupported")
+        if gate.send_before != req.dial_before:
+            return _result(action, blocked="denied")
+        if not gate.allows(self.now()):
+            return _result(
+                action, blocked="expired" if self.now() >= req.dial_before else "stopped"
+            )
+
+        # Runtime이 진입을 저장한 P를 한 번만 사용한다. 복구 경로에서는 여기로 돌아오지 않는다.
+        record = await self.service._add(
+            binding.approval, inquiry=InquiryState(recheck=support.recheck)
+        )
+        async with record._lock:
+            with log_phase("phone_dial"):
+                try:
+                    budget = (req.dial_before - self.now()).total_seconds()
+                    async with asyncio.timeout(min(30, max(0, budget))):
+                        group, channel, agent = await self.service.client.setup(inquiry_only=True)
+                        record.group, record.agent = group, agent
+                        await self.service._save(record)
+                        destination = await self._destination(binding, req)
+                except (KatError, KeyError, TypeError, ValueError, TimeoutError, ConnectionError):
+                    return await self._block(record, "unsupported")
+                except ResourceReadError:
+                    return await self._block(record, "target_changed")
+                if destination is None:
+                    return await self._block(record, "target_changed")
+                spec, valid_until = destination
+
+                # 발신 요청이 시작되면 실행 취소나 서버 종료 중에도 접수 ID까지 기록한다.
+                async def send():
+                    now = self.now()
+                    if now >= valid_until or not support.allows(req, now):
+                        return await self._block(record, "expired")
+                    if not gate.allows(now):
+                        return await self._block(record, "stopped")
+                    try:
+                        record.receipt = await self.service.client.make_phone_call(
+                            group, channel, agent, action.operation_id, spec
+                        )
+                    except KatError:
+                        record.error = "발신 접수 여부를 확인할 수 없습니다."
+                    await self.service._save(record)
+                    return _result(action, sent=record.receipt is not None)
+
+                record._dialing = asyncio.create_task(send())
+                try:
+                    return await asyncio.shield(record._dialing)
+                except asyncio.CancelledError:
+                    await record._dialing
+                    raise
+
+    async def _block(self, record: Call, reason: BlockReason) -> ToolResult:
+        record.agent = None
+        record.inquiry.blocked = reason
+        record.error = "발신 조건을 확인하지 못해 전화하지 않았습니다."
+        await self.service._save(record)
+        return _result(record.approval.action, blocked=reason)
+
+    async def _destination(
+        self, binding: _Binding, req: CallRequirements
+    ) -> tuple[CallSpec, datetime] | None:
+        target = binding.target
+        refs = target.refs
+        selected = self.owner.model_copy(
+            update={"account_id": refs.account_id or self.owner.account_id}
+        )
+        inspected = await self.resources.inspect_target(
+            selected,
+            TargetQuery(
+                resource_id=binding.resource_id,
+                candidate_event_id=refs.event_id,
+                previous=refs if target.relation == "same" else None,
+            ),
+        )
+        if inspected.status != "unique" or inspected.candidates != (target,):
+            return None
+        contact = await self.resources.resolve_contact(
+            self.owner, req.branch_ref, req.contact_ref, binding.approval.action.operation_id
+        )
+        number = normalize(contact.phone_number)
+        if (
+            (contact.branch_ref, contact.contact_ref) != (req.branch_ref, req.contact_ref)
+            or number not in self.numbers
+            or inspected.checked_at > self.now()
+        ):
+            return None
+        # 자유 문구, 전화번호 원문, 계정 식별자와 본인 정보는 모델 입력에 사용하지 않는다.
+        return CallSpec(
+            phone_number=number,
+            objective="예약 가능한 시간만 문의합니다.",
+            conditions=_conditions(req),
+            restrictions="예약 확정·변경·취소와 개인정보 전달 금지",
+        ), inspected.valid_until
+
+    async def recover(self, action: Action) -> ToolResult:
+        if action.scope != self.owner:
+            raise ResourceReadError("not_found")
+        record = self.service.calls.get(action.operation_id)
+        if not record:
+            return _result(action)
+        if record.inquiry is None or not same_action(record.approval.action, action):
+            raise ActionConflict("원래 문의와 일치하지 않습니다.")
+        try:
+            async with record._lock:
+                await self.service._require_live(record, check_report=True)
+                state = record.inquiry
+                if state.blocked:
+                    return _result(action, blocked=state.blocked)
+                if not record.receipt:
+                    return _result(action)
+                policy = state.recheck
+                now = self.now()
+                if (
+                    now >= policy.available_until
+                    or state.reads >= policy.max_attempts
+                    or (
+                        state.last_read
+                        and (now - state.last_read).total_seconds() < policy.min_interval_seconds
+                    )
+                ):
+                    raise ResourceReadError("unavailable")
+                state.reads += 1
+                state.last_read = now
+                await self.service._save(record)
+                await self.service._poll(record)
+                receipt = record.receipt
+                if (
+                    receipt.status == "COMPLETED"
+                    and isinstance(record.report, InquiryReport)
+                    and receipt.callHistoryId
+                    and receipt.callHistoryId == record.history_id
+                ):
+                    return _result(
+                        action, sent=True, report=record.report, history=record.history_id
+                    )
+                return _result(action, sent=True)
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                return _result(action)
+            raise ResourceReadError("unavailable") from None

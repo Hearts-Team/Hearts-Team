@@ -50,6 +50,18 @@ PostgreSQL을 사용하면 서버 재시작 후 저장된 결과로 같은 실�
 [KAT API](https://katcloud.kr/docs/api) · [Gemini 4 Live 설정](https://katcloud.kr/blog/gemini-4-live-ai-phone-agent) · [공식 예약 대행 예제](https://katcloud.kr/use-cases/restaurant-reservation-agent)
 
 
+## 예약 제안에서 가능한 시간만 문의하기
+
+[KatBookingPhone](../app/interaction/booking_phone.py)은 예약 권한이 없는 팀원 번호와 가상 데이터로 시연할 때만 연결한다. 기본 배포에는 연결하지 않는다. 음성 모델 지시문만으로는 상대의 예약 확정을 막을 수 없으므로 실제 예약처를 등록하지 않는다.
+
+- 결과 수신을 설정하고 `app.state.phone`을 발신부에 넘긴다. `POST /kat/result` 수신과 재시작 후 복원도 같은 `PhoneService`를 사용해야 한다. 소유자와 제안에 맞는 발신부를 `CheckInputs.phone`에, 해당 객체의 `bind`를 `ExecutionProviders.bind`에 연결한다. [모의 연결 예제](../tests/runtime/test_check_kat_inquiry.py)
+- `inquiry_numbers`에 팀원 번호를 지정해야 한다. 확인 단계에서는 연락처를 읽지 않는다. `inquire_only` 승인 뒤에 지점·연락처 참조와 실제 번호를 다시 확인하고, 발신 직전에 중단 여부와 마감을 검사한다. 예약 확정, 개인정보 전달, 일정 변경은 지원하지 않는다.
+- 발신 접수 시 `pending`을 반환한다. 접수 응답이 유실되면 미확인으로 남긴다. 복구는 원래 작업의 통화 상태와 저장된 보고만 조회한다. 통화 종료(`COMPLETED`)와 동일한 통화 기록 ID의 보고가 모두 있어야 문의 결과로 반영한다. 조회 기한이나 횟수를 넘겨도 다시 걸지 않는다.
+
+문의 전용 도구는 `operationId`, `outcome`, `alternatives`만 보낸다. 결과는 `ANSWERED`, `ALTERNATIVE`, `DECLINED`, `NEEDS_USER`, `UNKNOWN` 중 하나다. 후보는 시간대를 포함한 ISO 8601 시각을 최대 8개까지 허용한다. 후보가 없으면 빈 배열을 보내며 `ALTERNATIVE`에는 최소 한 개가 필요하다. 확정 보고와 자유 요약은 400으로 거절한다.
+
+도구 응답 유실이나 5xx에는 같은 인자로 결과만 한 번 더 보내도록 요청한다. 실제 재전송은 보장되지 않는다. 이미 저장한 문의 보고와 멱등 키 또는 내용이 다르면 409로 거절한다.
+
 ## 공용 개발 서버에 처음 적용할 때
 
 1. 서울 리전 EC2에서 `hearts-dev`를 선택하고 Session Manager 셸에 접속한다. 서버 파일 수정과 Nginx 재로드에 sudo 권한이 필요하다. 포트 전달만 허용된 계정으로는 실행할 수 없다.
