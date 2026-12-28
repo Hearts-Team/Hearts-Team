@@ -119,12 +119,15 @@ def test_consent_keeps_sensitive_words_until_it_is_withdrawn(reopen):
             for who in (owner, other):
                 memories = MemoryStore(storage.store, who)
                 assert await memories.consent() == SensitiveConsent()
-                consent = await memories.decide_consent(True, at=NOW)
+                await memories.decide_consent(True, at=NOW)
                 assert (await tell(storage, who, hears(asked=True))).note == (
                     RESULT_NOTE + " 기억 2건을 저장했습니다."
                 )
             memories = MemoryStore(storage.store, owner)
-            assert await memories.remember_sensitive(uuid4(), expired, consent)
+            theirs = await MemoryStore(storage.store, other).consent()
+            # 다른 계정의 동의로는 저장할 수 없다.
+            assert not await memories.remember_sensitive(uuid4(), expired, theirs)
+            assert await memories.remember_sensitive(uuid4(), expired, await memories.consent())
 
         async with reopen() as storage:
             memories = MemoryStore(storage.store, owner)
