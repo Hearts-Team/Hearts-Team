@@ -28,7 +28,7 @@ from app.contracts.mobile_use import (
     SteerReply,
     Update,
 )
-from app.interaction import mobile_use
+from app.interaction import mobile_cart, mobile_use
 
 from .trace import RunTrace
 
@@ -80,6 +80,10 @@ class MobileSession:
         self.issued: dict[UUID, int] = {}
         self.awaiting: UUID | None = None
         self.previous: dict | None = None
+        # 일시 정지 때 직전 화면은 버리지만 결과를 모르는 담기는 재발행하지 않는다.
+        self.cart_command: UUID | None = None
+        self.cart_applied = False
+        self.cart_quantity = offer.cart_quantity
         self.last_screen: bytes | None = None
         self.pending: asyncio.Task | None = None
         self.screen: Screen | None = None
@@ -146,6 +150,7 @@ class MobileSession:
                 if sum(map(len, self.instructions)) + len(event.text) > 12000:
                     raise HTTPException(413, "수정 지시가 너무 깁니다.")
                 self.instructions.append(event.text)
+                self.cart_quantity = event.cart_quantity
             self.paused = False
         else:
             raise conflict()
@@ -179,6 +184,11 @@ class MobileSession:
                 raise conflict()
             if receipt.status == "unknown":
                 return self._handoff()
+        if receipt and receipt.command_id == self.cart_command and not self.cart_applied:
+            if receipt.status == "discarded":
+                self.cart_command = None
+            else:
+                self.cart_applied = True
         if not screen.elements or any(
             mobile_use.PRIVATE.search(part)
             for element in screen.elements
@@ -197,7 +207,7 @@ class MobileSession:
             if tracker is None or tracker.routes is None:
                 return None
             call = mobile_use.choose(
-                tracker, instructions, self.grant.capabilities, screen, previous
+                tracker, instructions, self.grant.capabilities, screen, previous, self.cart_quantity
             )
             return await self.trace.invoke_model(call)
         except Exception:
@@ -208,7 +218,16 @@ class MobileSession:
         if choice is None:
             return self._handoff("다음 동작을 판단할 수 없습니다. 직접 확인해 주세요.")
         try:
-            args = mobile_use.validate(choice, screen, self.grant.capabilities, self.instructions)
+            args = mobile_use.validate(
+                choice,
+                screen,
+                self.grant.capabilities,
+                self.instructions,
+                cart_sent=self.cart_command is not None,
+                cart_applied=self.cart_applied
+                and self.issued.get(self.cart_command) == self.grant.intent_rev,
+                cart_quantity=self.cart_quantity,
+            )
             # 기기가 다시 읽을 때마다 화면 버전과 항목 ID를 모두 갱신할 수 있다.
             visible = screen.model_dump_json(
                 include={"elements": {"__all__": {"label", "context", "role", "actions"}}}
@@ -248,6 +267,8 @@ class MobileSession:
             )
         except ValueError:
             return self._handoff()
+        if choice.op == "tap" and mobile_cart.control(prior_args["item"]["label"]) == "add":
+            self.cart_command = command.command_id
         self.last_screen = fingerprint
         self.issued[command.command_id] = self.grant.intent_rev
         self.awaiting = command.command_id
