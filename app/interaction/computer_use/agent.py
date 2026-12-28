@@ -30,8 +30,8 @@ from .driver import initial_action as initial_action
 from .driver import named_link as named_link
 from .guides import site_guide
 from .plans import MAX_PLAN, NextPlan, Pending, can_plan, plan_tool
-from .transport import SOCKET_DIR
-from .verification import StopBrowsing, source
+from .transport import SOCKET_DIR, source
+from .verification import StopBrowsing
 
 logger = logging.getLogger(__name__)
 WEB_RULES = (

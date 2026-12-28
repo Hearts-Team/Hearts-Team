@@ -13,8 +13,8 @@ from app.contracts import Task, ToolOutcome
 
 from .actions import SITE_NAMES, NextStep, explicit_filter, requested_search
 from .metrics import BrowserTimings
-from .transport import MAX_MESSAGE, https
-from .verification import REASONS, Evidence, StopBrowsing, source
+from .transport import MAX_MESSAGE, https, source
+from .verification import REASONS, Evidence, StopBrowsing
 
 if TYPE_CHECKING:
     from .agent import Planner
