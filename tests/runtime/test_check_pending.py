@@ -58,7 +58,7 @@ def test_publish_once_after_save_and_recheck(monkeypatch):
                     raise TimeoutError
                 await save(run_id, record, version)
 
-            async def recheck(run, state):
+            async def recheck(run, state, **kwargs):
                 if saved.is_set():
                     rechecking.set()
                     await publish.wait()
@@ -68,7 +68,7 @@ def test_publish_once_after_save_and_recheck(monkeypatch):
                             raise TimeoutError
                         if len(attempts) == 2:
                             raise ConnectionError
-                await verify(run, state)
+                await verify(run, state, **kwargs)
 
             monkeypatch.setattr(checks.ledger, "save", delayed)
             monkeypatch.setattr(checks.ledger, "body", uncertain)

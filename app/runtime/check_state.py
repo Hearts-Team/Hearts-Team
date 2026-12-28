@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from datetime import datetime
 from typing import Literal, get_args
 from uuid import UUID, uuid4
 
@@ -275,15 +276,33 @@ class CheckRef(BaseModel):
         return self
 
 
-def requires_v2(view: BookingApprovalView) -> bool:
+def needs_detailed_terms(
+    *,
+    options: int,
+    duration: int | None,
+    expires: datetime,
+    dial: datetime,
+    confirm: datetime | None,
+    calendar: datetime | None,
+) -> bool:
     # 두 선택과 단일 시한으로 표현할 수 있는 최초 요청만 구버전에서 보여 준다.
     return (
-        view.reason != "initial"
-        or len(view.allowed_options) != 2
-        or view.duration_minutes is not None
-        or view.dial_before != view.approval.expires_at
-        or view.confirm_before != view.dial_before
-        or view.calendar_before not in (None, view.dial_before)
+        options != 2
+        or duration is not None
+        or dial != expires
+        or confirm != dial
+        or calendar not in (None, dial)
+    )
+
+
+def requires_v2(view: BookingApprovalView) -> bool:
+    return view.reason != "initial" or needs_detailed_terms(
+        options=len(view.allowed_options),
+        duration=view.duration_minutes,
+        expires=view.approval.expires_at,
+        dial=view.dial_before,
+        confirm=view.confirm_before,
+        calendar=view.calendar_before,
     )
 
 
@@ -305,6 +324,8 @@ class ApprovalNotice(BaseModel):
 
 class CheckState(CheckRef):
     basis_digest: str = Field(pattern="^[0-9a-f]{64}$")
+    # 등록부가 아직 비어 있어도 접수 때의 확인 기한을 넘겨 기다리지 않는다.
+    check_until: AwareDatetime | None = Field(default=None, exclude_if=lambda v: v is None)
     model_digest: Digest | None = Field(default=None, exclude_if=lambda v: v is None)
     selection: CheckSelection = Field(default_factory=CheckSelection)
     supports_v2: StrictBool = False
@@ -512,6 +533,14 @@ def check_message(
             "access_revoked": ACCESS_GUIDANCE,
             "source_unavailable": (
                 "필요한 정보를 불러오지 못해 확인을 종료했어요. "
+                "급한 예약은 예약처에 직접 문의해 주세요."
+            ),
+            "window_conflict": (
+                "후보 시간대에 다른 일정이 겹쳐 이 조건으로는 제안하지 못했어요. "
+                "다른 시간대를 확인해 주세요."
+            ),
+            "followup_limit": (
+                "이번 요청의 처리 한도 안에서 캘린더 변경까지 마칠 수 없어 중단했어요. "
                 "급한 예약은 예약처에 직접 문의해 주세요."
             ),
             "confirmation_unsupported": "지금 조건에서는 예약을 바로 확정할 수 없어요. 확정하려면 예약처에 직접 연락해 주세요.",

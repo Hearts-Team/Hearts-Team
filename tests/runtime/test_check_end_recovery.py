@@ -2,18 +2,23 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from datetime import timedelta
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
 
 from app.contracts.booking import CallEvidence
-from app.runtime import checkpoint
+from app.contracts.operations import ResourceReadError
+from app.runtime import check_rechecks, checkpoint
 from app.runtime.check_execution import resolve_action_ref
+from app.runtime.check_requests import ProposalRegistry
 from app.runtime.check_state import ClosedCheck
 
 from .check_fakes import EXAMPLES, CheckExample, Pause
-from .run_helpers import call
+from .run_helpers import call, until
 from .test_check_acceptance import serve
 from .test_check_execution import SLOT, approve, enable_execution, prepare, start, submit_approval
 from .test_proposal_checks import limits_for
@@ -23,6 +28,53 @@ from .test_proposal_source import stored
 
 async def closed_result(checks, run):
     return ClosedCheck.model_validate((await checks.ledger.body(run.id))["closed_check"])
+
+
+def test_urgent_rechecks_do_not_wait_for_another_run(monkeypatch):
+    scene = CheckExample()
+    monkeypatch.setattr(check_rechecks, "_MAX_READS", 2)
+    queue = check_rechecks.CheckRechecks(SimpleNamespace(providers=SimpleNamespace(now=scene.now)))
+    slow, other, last, urgent = [uuid4() for _ in range(4)]
+    blocked, second = Pause(), Pause()
+    starts = []
+
+    def add(run_id, seconds):
+        job = SimpleNamespace(
+            kind="phone",
+            stopped=None,
+            lease_until=None,
+            next_at=scene.now(),
+            until=scene.now() + timedelta(seconds=seconds),
+        )
+        queue.watch(SimpleNamespace(run_id=run_id, recheck=job))
+
+    async def read(run_id):
+        starts.append(run_id)
+        if run_id == slow:
+            await blocked()
+        elif run_id == other:
+            await second()
+            raise ConnectionError
+
+    async def scenario():
+        monkeypatch.setattr(queue, "_read", read)
+        add(last, 90)
+        add(other, 60)
+        add(slow, 30)
+        queue.start()
+        try:
+            async with blocked:
+                async with second:
+                    assert starts == [slow, other]
+                    add(urgent, 10)
+                # 한 건은 계속 멈춰 있고 다른 건은 실패해도 새 마감을 먼저 처리한다.
+                await until(lambda: last in starts)
+                assert starts == [slow, other, urgent, last]
+                assert other in queue._due
+        finally:
+            await queue.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
 def test_calendar_full_interval_after_restart_never_repeats_write(monkeypatch, engine):
@@ -134,6 +186,16 @@ def test_late_call_reconciles_original_target_without_calendar_or_model(monkeypa
             # 조회 자체는 원본 대조를 시작하지 않는다.
             assert (await client.get(f"/api/runs/{run.id}")).json()["result_version"] == 1
             recover.assert_not_called()
+            # 재기동 직후 같은 입력이 아직 등록되지 않았다. 재조회 시도를 소비하지 않는다.
+            registry = ProposalRegistry()
+            monkeypatch.setattr(
+                checks, "providers", replace(checks.providers, inputs=registry.lookup)
+            )
+            await checks.rechecks.drain_once()
+            assert (await closed_result(checks, run)).recheck == first.recheck
+            recover.assert_not_called()
+            registry.register(scene.scope, first.proposal_id, inputs)
+            scene.clock += timedelta(seconds=2)
             await asyncio.gather(checks.rechecks.drain_once(), checks.rechecks.drain_once())
             latest = await closed_result(checks, run)
             assert latest.result_version == 2 and latest.resolve
@@ -158,6 +220,44 @@ def test_late_call_reconciles_original_target_without_calendar_or_model(monkeypa
             assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
 
     asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_input_errors_follow_the_original_recheck_policy(monkeypatch):
+    async def scenario(code, stopped):
+        scene = CheckExample()
+        execution = enable_execution(scene, report=lambda _: None)
+        model = prepare("결과를 확인하지 못했어요.")
+        async with serve(
+            monkeypatch, scene, model, checkpoint.memory_storage(), execution=execution
+        ) as (client, checks):
+            run = await start(client, checks, scene)
+            await approve(client, run)
+            first = await closed_result(checks, run)
+            recover = AsyncMock(wraps=scene.phone.recover)
+            monkeypatch.setattr(scene.phone, "recover", recover)
+            # 연결 장애는 대조 횟수를 소비하고 최소 조회 간격을 지켜야 한다.
+            transient = ResourceReadError("unavailable") if code == "revoked" else RuntimeError()
+            inputs = Mock(side_effect=[transient, ResourceReadError(code)])
+            monkeypatch.setattr(checks, "providers", replace(checks.providers, inputs=inputs))
+            scene.clock = first.recheck.next_at
+            await checks.rechecks.drain_once()
+            retry = (await closed_result(checks, run)).recheck
+            assert retry.attempts == 1 and not retry.stopped and not retry.attempt_id
+            assert retry.next_at == scene.now() + timedelta(
+                seconds=first.execution.phone.recheck.min_interval_seconds
+            )
+            scene.clock = retry.next_at
+            await checks.rechecks.drain_once()
+            last = await closed_result(checks, run)
+            assert last.recheck.stopped == stopped and last.recheck.attempts == 2
+            assert last.result == first.result and last.result_version == first.result_version
+            checks.rechecks.watch(last)
+            assert run.id not in checks.rechecks._due
+            assert inputs.call_count == 2 and scene.phone.dial_count == 1
+            recover.assert_not_called()
+
+    for code, stopped in (("revoked", "revoked"), ("not_found", "conflict")):
+        asyncio.run(asyncio.wait_for(scenario(code, stopped), 5))
 
 
 def test_interrupted_lookup_waits_for_lease_then_stops_on_revocation(monkeypatch):

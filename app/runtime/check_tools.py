@@ -1,7 +1,7 @@
 """한 실행의 허용된 조회와 제안만 기존 Agent Loop에 주입한다."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated
@@ -32,15 +32,18 @@ from app.contracts.interfaces import (
 from app.contracts.notification import Option
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import ProposalEvidence, StaleProblem
+from app.core.config import APPROVAL_TTL
 
+from .check_approval import target_digest
 from .check_selection import EventChoice, basis_digest
-from .check_state import RevokedProblem, identify_target
+from .check_state import RevokedProblem, identify_target, needs_detailed_terms
 from .checks import (
     ApprovalCandidate,
     CheckContext,
     CheckLimits,
     CheckSelection,
     TargetEvidence,
+    limit_reads,
     overlaps,
     valid_basis,
     validate_candidate,
@@ -62,6 +65,13 @@ def read_issue(exc: Exception) -> CheckFailure | None:
     return None
 
 
+OFFER_HINT = (
+    "대상과 후보 시간은 확인했지만 사용자에게 제안한 선택이 없습니다. "
+    "확인한 조건 안에서 승인 요청이 가능한지 다시 판단하세요. "
+    "전화하거나 예약과 일정을 바꾸지 마세요."
+)
+
+
 @dataclass
 class CheckFindings:
     """두 조회는 병렬 실행할 수 있다. 재시도한 쪽의 이전 근거만 비운다."""
@@ -73,6 +83,11 @@ class CheckFindings:
     availability: CheckFailure | None = None
     permission: CheckFailure | None = None
     reviewed: ReviewState | None = None
+    evidence_until: datetime | None = None
+    # 현재 도구가 직접 확인한 두 근거만 쓴다. 재시작 시 대화로부터 재구성하지 않는다.
+    available_at: datetime | None = None
+    needs_calendar: bool = False
+    recheck_offer: Callable[[], Awaitable[bool]] | None = None
 
     def current(self, now: datetime) -> CheckIssue | None:
         target = self.target if self.target_until is None or now < self.target_until else None
@@ -82,21 +97,52 @@ class CheckFindings:
         )
         if "access_revoked" in (target, support, self.availability, self.permission):
             return "access_revoked"
-        return support or target or self.availability or self.permission
+        availability = self.availability
+        if availability == "window_conflict" and self.evidence_until and now >= self.evidence_until:
+            availability = None
+        return support or target or availability or self.permission
 
-    def review(self, version: int, now: datetime) -> ReviewState:
+    def review(
+        self,
+        version: int,
+        now: datetime,
+        *,
+        followup_limit: bool = False,
+        can_repair: bool = False,
+        used: bool = False,
+    ) -> ReviewState:
         # 그래프 저장과 종료 행 작성 사이에 근거가 만료돼도 판정을 다시 내리지 않는다.
-        issue = self.current(now)
+        issue = "followup_limit" if followup_limit else self.current(now)
+        fact = "met" if issue == "call_unsupported" else "unknown"
+        if (
+            not issue
+            and self.support is None
+            and self.recheck_offer is not None
+            and self.available_at is not None
+            and self.candidate_until is not None
+            and now < self.candidate_until
+        ):
+            fact = "missing"
         review = review_completion(
-            version=version, facts={"check": "met" if issue == "call_unsupported" else "unknown"}
+            version=version,
+            facts={"check": fact},
+            can_repair=can_repair and not used,
+            hint=OFFER_HINT,
         )
         saved = ReviewState(
-            version=review.version, unmet=list(review.unmet), used=False, repair=False
+            version=review.version, unmet=list(review.unmet), used=used, repair=review.repair
         )
         if issue:
             saved["check_issue"] = issue
         self.reviewed = saved
         return saved
+
+    async def take_offer_hint(self, pending: ReviewState) -> str | None:
+        # 그래프에 보완 요청을 먼저 저장한다. 이 요청을 만든 실행만 한 번 소비한다.
+        if not self.recheck_offer or self.reviewed != pending or not pending["repair"]:
+            return None
+        recheck, self.recheck_offer = self.recheck_offer, None
+        return OFFER_HINT if await recheck() else None
 
 
 async def _read_context(
@@ -404,6 +450,18 @@ async def refresh_candidate(
         raise StaleProblem from None
 
 
+def check_deadline(basis: ProposalEvidence, limits: CheckLimits) -> datetime:
+    """접수와 질문, 재기동 후 입력 대기에 동일한 근거의 유효 기간을 적용한다."""
+    until = min(
+        limits.dial_before,
+        basis.proposal.expires_at,
+        basis.reference_until,
+        basis.history_complete_until,
+        *(period.start for period in limits.windows),
+    )
+    return min(until, basis.source.facts.starts_at) if basis.conflict else until
+
+
 async def build_check_tools(
     *,
     task: Task,
@@ -420,25 +478,31 @@ async def build_check_tools(
     selection: CheckSelection | None = None,
     accepted_basis: ProposalEvidence | None = None,
     findings: CheckFindings | None = None,
+    supports_v2: bool = False,
 ) -> list[ToolSpec]:
     """접수 전 점검 또는 이미 접수한 실행의 확인용 도구를 구성한다."""
     if task.source != "proactive":
         raise ValueError("제안에서 시작한 업무가 필요합니다.")
     owner = task.scope
-    basis = await proposals.inspect(owner, proposal_id)
-    if accepted_basis is not None:
-        if accepted_basis.hold_state != "clear" or basis != accepted_basis.model_copy(
-            update={"hold_state": "accepted"}
-        ):
+    async with limit_reads(now, limits.dial_before):
+        basis = await proposals.inspect(owner, proposal_id)
+        if accepted_basis is not None:
+            if accepted_basis.hold_state != "clear" or basis != accepted_basis.model_copy(
+                update={"hold_state": "accepted"}
+            ):
+                raise ResourceReadError("incomplete")
+        elif basis.hold_state != "clear":
             raise ResourceReadError("incomplete")
-    elif basis.hold_state != "clear":
-        raise ResourceReadError("incomplete")
-    ctx = await _read_context(task, run_id, proposal_id, basis, limits, resources, now, selection)
+        ctx = await _read_context(
+            task, run_id, proposal_id, basis, limits, resources, now, selection
+        )
     findings = findings or CheckFindings()
+    # 새 질문은 답을 받은 뒤에도 같은 제안을 검증할 수 있는 기간에만 유효하다.
+    read_until = check_deadline(basis, limits)
+    findings.evidence_until = read_until
     # 서로 다른 조회는 어느 순서든 가능하다. 재조회가 실패하면 옛 근거를 재사용하지 않는다.
     target_lock, calendar_lock = asyncio.Lock(), asyncio.Lock()
     target: TargetEvidence | None = None
-    available_at: datetime | None = None
 
     def check_run(runtime: ToolRuntime[RunTrace]):
         trace = runtime.context
@@ -467,14 +531,16 @@ async def build_check_tools(
             return selection.instruction, ToolOutcome.SUCCEEDED
         async with target_lock:
             target = None
+            findings.recheck_offer = None
             findings.target = findings.target_until = findings.permission = None
             findings.support = findings.candidate_until = None
             try:
-                await check_basis()
-                observed = await _read_target(
-                    ctx, resources, calendar, phone, now, selection, findings=findings
-                )
-                await check_basis()
+                async with limit_reads(now, read_until):
+                    await check_basis()
+                    observed = await _read_target(
+                        ctx, resources, calendar, phone, now, selection, findings=findings
+                    )
+                    await check_basis()
                 if observed is None:
                     return selection.instruction, ToolOutcome.SUCCEEDED
                 until = min(
@@ -527,6 +593,11 @@ async def build_check_tools(
                     selection.choices = ()
                 return "예약 대상이나 허용된 통화 방식을 확인할 수 없습니다.", ToolOutcome.FAILED
             target = observed
+            findings.recheck_offer = lambda: recheck_offer(candidate)
+            findings.needs_calendar = (
+                limits.calendar_before is not None
+                and candidate.calls[-1].requirements.mode == "confirm_within_limits"
+            )
             if findings.target == "confirmation_unsupported":
                 return (
                     "이 조건으로 바로 확정할 수 없습니다. 가능한 시간만 묻는 문의(inquire_only)를 "
@@ -542,23 +613,28 @@ async def build_check_tools(
     @tool(response_format="content_and_artifact")
     async def check_availability(runtime: ToolRuntime[RunTrace]) -> tuple[str, ToolOutcome]:
         """제안에서 허용한 시간대 전체가 비어 있는지 조회합니다. 일정을 바꾸지 않습니다."""
-        nonlocal available_at
         check_run(runtime)
         if ctx is None:
             return selection.instruction, ToolOutcome.SUCCEEDED
         async with calendar_lock:
-            available_at = None
+            findings.available_at = None
             findings.availability = None
             try:
-                await check_basis()
-                synced_at = await _availability(ctx, calendar, now)
+                async with limit_reads(now, read_until):
+                    await check_basis()
+                    synced_at = await _availability(ctx, calendar, now)
+                    await check_basis()
                 if synced_at is None:
-                    return "후보 시간에 일정이 있습니다.", ToolOutcome.SUCCEEDED
-                await check_basis()
+                    # 한 구간의 겹침만으로 다른 후보까지 불가능하다고 판단하지 않는다.
+                    findings.availability = "window_conflict"
+                    return (
+                        "후보 시간대에 다른 일정이 겹쳐 현재 조건으로는 제안할 수 없습니다.",
+                        ToolOutcome.SUCCEEDED,
+                    )
             except (ResourceReadError, ValueError, TimeoutError, ConnectionError) as exc:
                 findings.availability = read_issue(exc)
                 return "일정을 빠짐없이 확인할 수 없습니다.", ToolOutcome.FAILED
-            available_at = synced_at
+            findings.available_at = synced_at
             return "조회한 시간대에 다른 일정이 없습니다.", ToolOutcome.SUCCEEDED
 
     def candidate_for(arguments: Arguments) -> ApprovalCandidate:
@@ -569,8 +645,8 @@ async def build_check_tools(
             raise ValueError("지원하는 통화 방식 하나를 제안하세요.")
         if (
             not target
-            or available_at is None
-            or target.synced_at not in (None, available_at)
+            or findings.available_at is None
+            or target.synced_at not in (None, findings.available_at)
             or target_lock.locked()
             or calendar_lock.locked()
         ):
@@ -589,12 +665,62 @@ async def build_check_tools(
             raise ValueError("확정 조건을 확인할 수 없습니다. 문의만 별도로 제안할 수 있습니다.")
         return candidate
 
+    async def recheck_offer(original: ApprovalCandidate) -> bool:
+        # 같은 대상·선택·권한만 재검사한다. 원본이 바뀌면 모델에 보완을 요청하지 않는다.
+        if not selection or selection.choices or selection.question_id or not target:
+            return False
+        req = original.calls[-1].requirements
+        if not supports_v2 and needs_detailed_terms(
+            options=len(original.calls),
+            duration=req.duration_minutes,
+            expires=min(original.expires_at, now() + APPROVAL_TTL),
+            dial=req.dial_before,
+            confirm=req.confirm_before,
+            calendar=limits.calendar_before,
+        ):
+            return False
+        try:
+            modes = tuple(call.requirements.mode for call in original.calls)
+            if candidate_for({"option": modes[-1]}).calls != original.calls:
+                return False
+            async with limit_reads(now, original.expires_at):
+                fresh = await refresh_candidate(
+                    task=task,
+                    run_id=run_id,
+                    proposal_id=proposal_id,
+                    limits=limits,
+                    proposals=proposals,
+                    resources=resources,
+                    calendar=calendar,
+                    phone=phone,
+                    permissions=permissions,
+                    now=now,
+                    selection=selection,
+                    options=modes,
+                    expected_refs=original.target.refs,
+                    event_revision=original.target.event.revision
+                    if original.target.event
+                    else None,
+                )
+            checked = now()
+            return (
+                checked < min(original.expires_at, checked + APPROVAL_TTL) <= fresh.expires_at
+                and original.calls == fresh.calls
+                and target_digest(original.context.account, original.target)
+                == target_digest(fresh.context.account, fresh.target)
+            )
+        except RevokedProblem:
+            findings.permission = "access_revoked"
+        except (StaleProblem, ResourceReadError, ValueError, TimeoutError, ConnectionError) as exc:
+            findings.availability = read_issue(exc)
+        return False
+
     def prepare(arguments: Arguments) -> Arguments:
         candidate_for(arguments)
         return arguments
 
     def preview(action: Action) -> ApprovalPreview:
-        nonlocal target, available_at
+        nonlocal target
         if (
             action.task_id != task.task_id
             or action.scope != owner
@@ -620,7 +746,9 @@ async def build_check_tools(
         if selection is not None:
             selection.target_key = key
             selection._draft = draft
-            target = available_at = None  # 폐기 후 같은 호출의 조회 근거를 재사용하지 않는다.
+            target = findings.available_at = (
+                None  # 폐기 후 같은 호출의 조회 근거를 재사용하지 않는다.
+            )
         return preview
 
     @tool

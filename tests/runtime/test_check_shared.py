@@ -8,14 +8,15 @@ from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi import FastAPI
+from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 
+from app.contracts import BookingApprovalView, BookingDecision, BookingResult, BookingViewState
 from app.contracts.operations import ResourceReadError
 from app.core import gateway
 from app.core.config import LUNA_MODEL_ID, ModelRoutes
 from app.core.key_usage import UsageLedger
-from app.developer_openapi import SCHEMA_PATH
+from app.developer_openapi import SCHEMA_PATH, developer_schema
 from app.playground import install_playground, scope_for
 from app.runtime import router, runs
 from app.runtime.check_requests import CheckProviders
@@ -31,6 +32,47 @@ from .test_check_execution import SLOT, prepare
 
 CHECK = "/api/proposals/{proposal_id}/check"
 PENDING = "/api/pending"
+
+
+def test_booking_openapi_negotiation_and_examples():
+    api = APIRouter(prefix="/api")
+    api.include_router(router.router)
+    api.include_router(router.check_router)
+    paths = developer_schema(api)["paths"]
+    run = "/api/runs/{run_id}"
+    for url, method in (
+        (CHECK, "post"),
+        (PENDING, "get"),
+        (run, "get"),
+        (run + "/events", "get"),
+        (run + "/decision", "post"),
+        (run + "/answer", "post"),
+        (run + "/cancel", "post"),
+    ):
+        operation = paths[url][method]
+        (version,) = [p for p in operation["parameters"] if p["name"] == router.BOOKING_HEADER]
+        assert version["in"] == "header" and not version["required"]
+        responses = operation["responses"]
+        success = responses["202" if url == CHECK else "200"]
+        assert success["headers"][router.BOOKING_HEADER]["schema"]["enum"] == ["2"]
+        if url in (CHECK, run + "/decision"):
+            assert {"404", "409", "422", "429", "503"} <= responses.keys()
+
+    pending = paths[PENDING]["get"]["responses"]["200"]["content"]["application/json"]
+    view = BookingApprovalView.model_validate(pending["example"][0])
+    decision = paths[run + "/decision"]["post"]
+    examples = decision["requestBody"]["content"]["application/json"]["examples"]
+    for option in (*view.allowed_options, "reject"):
+        assert view.accepts(BookingDecision.model_validate(examples[option]["value"]))
+
+    def fragment(operation):
+        description = operation["responses"]["200"]["description"]
+        return description.split("```json")[1].split("```")[0]
+
+    approved = BookingViewState.model_validate_json(fragment(decision))
+    assert approved.current is None and view.accepts(approved.latest_decision)
+    partial = BookingResult.model_validate_json(fragment(paths[run]["get"]))
+    assert partial.outcome == "CONFIRMED" and partial.calendar == "failed"
 
 
 def test_inputs_are_fixed_per_owner_and_proposal_but_permissions_are_live():
@@ -92,8 +134,8 @@ def _check_replies():
 
 def _assert_isolated_requests(sent, scene):
     assert [request["model"] for request in sent] == [LUNA_MODEL_ID] * 4
-    common = {"inspect_booking", "ask_user"}
-    before = common | {"check_availability", "propose_booking"}
+    common = {"inspect_booking"}
+    before = common | {"ask_user", "check_availability", "propose_booking"}
     tools = [{item["name"] for item in request["tools"]} for request in sent]
     assert tools == [before, before, common | {"update_booking_calendar"}, common]
     for kind in ("function_call", "function_call_output"):

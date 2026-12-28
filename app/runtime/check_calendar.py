@@ -7,13 +7,13 @@ from typing import TYPE_CHECKING
 
 from app.contracts import Action, TimeWindow, ToolResult, Verification
 from app.contracts.booking import TargetQuery
-from app.contracts.interfaces import DispatchGate, OperationStore
+from app.contracts.interfaces import DispatchGate, ExecutionClaim, OperationStore, StoredOperation
 from app.contracts.operations import DispatchState, RecheckPolicy, ResourceReadError
 from app.contracts.proactivity import StaleProblem
 
 from .check_approval import SavedCandidate, target_digest
 from .check_selection import basis_digest
-from .checks import CheckContext, overlaps
+from .checks import CheckContext, overlaps, read_deadline, read_with_limit
 from .executor import ResourceActions
 from .grants import CalendarPromise, Grant, calendar_promise
 from .proposal_source import StoredProposalSource
@@ -161,18 +161,20 @@ class CalendarRead:
     inputs: "CheckInputs"
     entered_at: datetime
     now: Callable[[], datetime]
-    read_allowed: Callable[[], bool]
+    read_until: datetime
     attempted: bool = field(default=False, init=False)
     observed_at: datetime | None = field(default=None, init=False)
 
     async def allowed(self) -> bool:
-        if self.now() < self.entered_at or not self.read_allowed():
+        if not self.entered_at <= self.now() < self.read_until:
             return False
-        accounts = await self.inputs.resources.list_accounts(self.grant.owner)
+        accounts = await read_with_limit(
+            self.now, self.read_until, lambda: self.inputs.resources.list_accounts(self.grant.owner)
+        )
         if sum(a.account_id == self.grant.account_id for a in accounts) != 1:
             raise ResourceReadError("revoked")
         observed = self.now()
-        if observed < self.entered_at or not self.read_allowed():
+        if not self.entered_at <= observed < self.read_until:
             return False
         self.observed_at = observed
         return True
@@ -183,10 +185,12 @@ class CalendarRead:
         )
 
     async def verify(self, action: Action) -> Verification:
-        if self.attempted or not self.read_allowed():
+        if self.attempted or not self.entered_at <= self.now() < self.read_until:
             raise TimeoutError
         self.attempted = True
-        check = await self.inputs.calendar.verify(action)
+        check = await read_with_limit(
+            self.now, self.read_until, lambda: self.inputs.calendar.verify(action)
+        )
         # 미래 관측을 UNKNOWN으로라도 저장하면 이후의 올바른 관측을 덮게 된다.
         if not self.entered_at <= check.checked_at <= self.now():
             raise ResourceReadError("incomplete")
@@ -195,12 +199,34 @@ class CalendarRead:
     async def recover(self, action: Action, store: OperationStore) -> ToolResult:
         return await recover_change(
             action,
-            store,
+            _CalendarStore(store, self),
             self,
             require_proof=True,
             proof=self.matches,
             read_allowed=self.allowed,
         )
+
+
+@dataclass(frozen=True)
+class _CalendarStore:
+    """실행권 조회만 제한한다. 선점과 쓰기 저장은 응답까지 기다린다."""
+
+    store: OperationStore
+    read: CalendarRead
+
+    async def lookup(self, action: Action) -> StoredOperation | None:
+        return await read_with_limit(
+            self.read.now, self.read.read_until, lambda: self.store.lookup(action)
+        )
+
+    async def try_claim(self, action: Action) -> ExecutionClaim | StoredOperation:
+        return await self.store.try_claim(action)
+
+    async def record_result(self, claim: ExecutionClaim, result: ToolResult) -> None:
+        await self.store.record_result(claim, result)
+
+    async def record_verification(self, action: Action, verification: Verification) -> None:
+        await self.store.record_verification(action, verification)
 
 
 async def invoke_calendar(
@@ -220,12 +246,21 @@ async def invoke_calendar(
     promise, _ = _bound_window(action, grant, candidate)
 
     async def send_deadline(current: Action) -> datetime | None:
-        if gate.send_before > promise.send_before or not gate.allows(now()):
+        if authorized is None or gate.send_before > promise.send_before or not gate.allows(now()):
             return None
+        read_by = read_deadline()
         try:
-            _, deadline = await verify_calendar(current, grant, candidate, inputs, now)
+            _, deadline = await read_with_limit(
+                now,
+                gate.send_before,
+                lambda: verify_calendar(current, grant, candidate, inputs, now),
+                read_by=read_by,
+            )
             # 전송 전에 마지막으로 저장된 실행 버전과 취소 여부도 대조한다.
-            if authorized is None or await authorized() is not True:
+            current_entry = await read_with_limit(
+                now, min(deadline, gate.send_before), authorized, read_by=read_by
+            )
+            if current_entry is not True:
                 return None
         except (ValueError, ResourceReadError, StaleProblem, TimeoutError, ConnectionError):
             return None
@@ -236,7 +271,7 @@ async def invoke_calendar(
         reader=inputs.resources,
         writer=inputs.resources,
         verifier=read,
-        store=store,
+        store=_CalendarStore(store, read),
         target_ref=lambda _: candidate.target_refs.target_ref,
         send_deadline=send_deadline,
         proof=read.matches,

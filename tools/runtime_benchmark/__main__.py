@@ -208,11 +208,34 @@ async def compare():
 
 
 async def main(argv=None):
+    from . import checks
+
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument(
-        "--live", action="store_true", help="OpenAI와 Bedrock에서 가상 업무 72건 실행 (유료)"
-    )
+    parser.add_argument("--live", action="store_true", help="실제 모델로 가상 업무 실행 (유료)")
+    parser.add_argument("--checks", action="store_true", help="제안 확인·승인 판단 평가")
+    parser.add_argument("--case", choices=checks.CASES, help="한 가지 확인 사례만 평가")
+    parser.add_argument("--model", choices=MODELS, help="--checks --live의 모델 (기본 Luna)")
     args = parser.parse_args(argv)
+    if args.case and not args.checks:
+        parser.error("--case는 --checks와 함께 사용하세요.")
+    if args.model and not (args.live and args.checks):
+        parser.error("--model은 --checks --live와 함께 사용하세요.")
+    if args.checks:
+        name = args.model or "Luna"
+        client = None
+        if args.live:
+            client = (
+                create_bedrock_model(preset="nova")
+                if name == "Nova"
+                else create_openai_model(model_id=MODELS[name])
+            )
+            if client.model_id != MODELS[name]:
+                raise RuntimeError("요청한 모델과 평가 모델이 다릅니다.")
+        report = await checks.evaluate([args.case] if args.case else checks.CASES, client)
+        report["mode"] = "live" if args.live else "mock"
+        report["model_id"] = MODELS[name] if args.live else "local"
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
     if args.live:
         print(json.dumps({"mode": "live", "models": await compare()}, ensure_ascii=False, indent=2))
         return

@@ -22,6 +22,7 @@ from .check_state import (
     ApprovedStep,
     CheckReason,
     CheckRef,
+    ClosedCheck,
     ExecutionState,
     check_message,
 )
@@ -235,9 +236,15 @@ def _booking(state: CheckRef, inputs: "CheckInputs | None") -> BookingResult | N
     if report.answer == "declined":
         return BookingResult(outcome="DECLINED", summary="예약처가 요청을 거절했어요.")
     if report.answer == "needs_user":
-        return BookingResult(
-            outcome="NEEDS_USER", summary="예약을 진행하려면 추가 확인이 필요해요."
-        )
+        # 구버전 종료 행은 당시 안내로만 재검증한다. 임의의 저장 문구를 신뢰하지 않는다.
+        summary = "예약을 진행하려면 추가 확인이 필요해요."
+        if not (
+            isinstance(state, ClosedCheck)
+            and state.booking_result
+            and state.booking_result.summary in (summary, "실행을 중단했어요. " + summary)
+        ):
+            summary += " 예약처에 필요한 정보와 현재 예약 상태를 직접 확인해 주세요."
+        return BookingResult(outcome="NEEDS_USER", summary=summary)
     if execution.grant.phone.requirements.mode == "inquire_only" and report.answer in (
         "answered",
         "alternatives",

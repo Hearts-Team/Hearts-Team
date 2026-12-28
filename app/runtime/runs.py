@@ -96,6 +96,7 @@ from .check_state import (
 from .check_store import CheckConflict, CheckCorrupt
 from .check_tools import CheckFindings, read_issue
 from .checkpoint import RUNS, RuntimeStore, Storage, decode_run_entry, memory_storage
+from .checks import ProposalNotRegistered, read_deadline
 from .clarification import public_check_question
 from .demo import DemoModel, schedule_answer, schedule_day, schedule_tool
 from .grants import select_option
@@ -108,7 +109,7 @@ from .trace import RunTrace
 
 if TYPE_CHECKING:
     from .check_decision import DecisionSubmission
-    from .check_requests import CheckRequests
+    from .check_requests import CheckInputs, CheckRequests
 
 logger = logging.getLogger(__name__)
 MAX_ACTIVE = 8
@@ -1327,6 +1328,45 @@ class Run:
         self.trace.raise_if_stopped()
         return model
 
+    async def _registered_inputs(self) -> "CheckInputs | None":
+        """접수한 실행만 원래 입력의 재등록을 기다린다. 진입한 발신은 결과 조회로만 복구한다."""
+        state = self.check
+        deadline = state.check_until
+        if self._reconfirm_phone:
+            deadline = min(
+                state.execution.approval.expires_at,
+                state.execution.grant.phone.requirements.dial_before,
+            )
+        while not (self.expired or self.suspending or self._cancellation or self._ending):
+            if self.checks._closing:
+                return None
+            if deadline and self.now() >= deadline:
+                break
+            try:
+                inputs = self.checks.providers.inputs(state.scope, state.proposal_id)
+            except ProposalNotRegistered:
+                if self._slot is not None:
+                    self._release(self._slot)
+                    # 이전 형식에는 확인 기한이 없다. 어느 경우에도 보관 기한은 늘리지 않는다.
+                    until = await self.checks.ledger.expires_at(self.id)
+                    deadline = min(deadline, until) if deadline else until
+                remaining = (deadline - self.now()).total_seconds()
+                if remaining > 0:
+                    await asyncio.sleep(min(ANSWER_RECHECK_SECONDS, remaining))
+                continue
+            if self._slot is None:
+                await self._reacquire()
+                if not await self._can_resume():
+                    return None
+                if deadline and self.now() >= deadline:
+                    break
+            return inputs
+        else:
+            return None
+        # 등록 대기는 실행 자리를 쓰지 않는다. 만료 때도 재발신이나 재접수는 없다.
+        await self.expire_unsent()
+        return None
+
     async def _execute(self) -> None:
         try:
             if self.accepted and not await self._can_resume():
@@ -1415,7 +1455,10 @@ class Run:
             if self.check is not None:
                 findings = CheckFindings()
                 try:
-                    tools = await self.checks.tools_for(self, findings)
+                    inputs = await self._registered_inputs()
+                    if inputs is None:
+                        return
+                    tools = await self.checks.tools_for(self, findings, inputs)
                 except (ResourceReadError, TimeoutError, ConnectionError) as exc:
                     self.trace.raise_if_stopped()
                     self.check_reason = read_issue(exc) or "unverified"
@@ -1484,7 +1527,13 @@ class Run:
                 checkpointer=self.storage.saver,
                 allow_clarification=True,
                 check_selection=self.check.selection if self.check else None,
-                check_review=(lambda: findings.review(self.check.version, self.now()))
+                check_findings=findings if self.check else None,
+                check_version=self.check.version if self.check else 1,
+                check_ready=(
+                    lambda: self.checks.providers.can_approve(
+                        self.check.scope, self.check.proposal_id
+                    )
+                )
                 if self.check
                 else None,
                 check_now=self.now,
@@ -1645,13 +1694,22 @@ class Run:
         ):
             await self._stop_approved_check()
             return
+        inputs = None
+        if self._reconfirm_phone:
+            try:
+                inputs = await self._registered_inputs()
+            except ResourceReadError:
+                await self._stop_approved_check()
+                return
+            if inputs is None:
+                return
         try:
             model = await self._model()
         except Exception as exc:
             logger.warning("승인 후 모델 준비 실패 (%s)", type(exc).__name__)
             await self._stop_approved_check()
             return
-        engine = CheckExecution(self)
+        engine = CheckExecution(self, inputs=inputs)
         tools = execution_tools(engine)
         self.previews.register(tools)
         agent = AgentRuntime(
@@ -1659,7 +1717,9 @@ class Run:
             tools=tools,
             routes=self.routes,
             checkpointer=self.storage.saver,
-            allow_clarification=True,
+            # 발신 후 계정과 대상은 고정된다. 새 조건은 대안 승인으로만 받고,
+            # 구 버전에서 이미 열린 질문은 기존 중단 지점에서만 재개한다.
+            allow_clarification=False,
             check_selection=self.check.selection,
             check_now=self.now,
             check_view_version=self.view_version + 1,
@@ -1886,7 +1946,9 @@ class Run:
                 self._checking_wait = True
                 if self._slot is not None:
                     self._release(self._slot)
-                await asyncio.sleep(ANSWER_RECHECK_SECONDS)
+                remaining = (deadline - self.now()).total_seconds()
+                if remaining > 0:
+                    await asyncio.sleep(min(ANSWER_RECHECK_SECONDS, remaining))
                 continue
             self._checking_wait = False
             if self.now() < deadline:
@@ -1906,9 +1968,11 @@ class Run:
 
     async def close_wait(self, reason: CheckReason, approval_id: UUID | None = None):
         # 저장 중에는 행 잠금 이후의 시각이 기준이다. 이전 타이머로 새 대기를 닫지 않는다.
-        if self._submission or (
-            approval_id and (not self.approval or self.approval.approval_id != approval_id)
-        ):
+        if approval_id and (not self.approval or self.approval.approval_id != approval_id):
+            return
+        if self._submission:
+            if reason == "expired" and self.approval and self.now() >= self.approval.expires_at:
+                self._submission.cancel_read()
             return
         if self.check and self.waiting and not self.submitting_answer:
             self.check_reason = reason
@@ -2287,7 +2351,7 @@ class Run:
                 yield ": keep-alive\n\n"
 
 
-async def _restore_proposal(run: Run, checks: "CheckRequests") -> bool:
+async def _restore_proposal(run: Run, checks: "CheckRequests", read_by: float) -> bool:
     """대기 저장·정상 재개만 실행 목록에 올린다. 취소나 종료가 먼저 확정되면 닫는다."""
     run.checks = checks
     if execution := run.check.execution:
@@ -2318,13 +2382,16 @@ async def _restore_proposal(run: Run, checks: "CheckRequests") -> bool:
     if run.waiting and run.approval:
         try:
             checks.providers.require_ready(run.check.scope, run.check.proposal_id)
-            await checks.verify_candidate(run, run.check)
+            await checks.verify_candidate(run, run.check, read_by=read_by)
         except StaleProblem as exc:
             await run.close_wait(run.invalid_wait_reason(exc))
             return False
         except (ResourceReadError, TimeoutError, ConnectionError):
             # 일시적 장애는 이전 대기를 지우지 않는다. 인계 작업과 다음 조회가 다시 검사한다.
             run._checking_wait = True
+        if run.approval.expires_at <= run.now():
+            await run.close_wait("expired")
+            return False
     if (
         execution
         and execution.phone.entered_at
@@ -2380,6 +2447,7 @@ async def restore_runs(
             isolate(run_id, item.value)
 
     ready = []
+    read_by = read_deadline()
     for item, run_id, record in verified:
         if record is None:
             await _cleanup(storage, item.key)
@@ -2390,7 +2458,7 @@ async def restore_runs(
             continue
         try:
             run = Run.from_record(record, None if record.check else phone, storage)
-            if record.check and not await _restore_proposal(run, checks):
+            if record.check and not await _restore_proposal(run, checks, read_by):
                 if run._pending_execution_write:
                     # 복원 중에도 결과 저장의 응답을 잃을 수 있다. 일반 그래프는 예약하지 않는다.
                     runs[run.id] = run

@@ -107,12 +107,9 @@ class CalendarCase:
             inputs=self.inputs,
             entered_at=self.entered_at,
             now=self.scene.now,
-            read_allowed=lambda: (
-                self.scene.now()
-                < min(
-                    self.scene.target.calendar_support.recheck.available_until,
-                    self.scene.basis.reference_until,
-                )
+            read_until=min(
+                self.scene.target.calendar_support.recheck.available_until,
+                self.scene.basis.reference_until,
             ),
         )
         return await invoke_calendar(

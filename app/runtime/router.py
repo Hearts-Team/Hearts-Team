@@ -37,6 +37,15 @@ from app.interaction.voice import VoiceCharacter
 
 from .activity import ActivityPage
 from .check_decision import DecisionBusy, InvalidChoice
+from .check_openapi import (
+    BOOKING_HEADER,
+    BOOKING_HEADERS,
+    BOOKING_VERSION,
+    DECISION_EXAMPLES,
+    DECISION_RESPONSE,
+    PENDING_EXAMPLE,
+    STATUS_RESPONSE,
+)
 from .check_requests import CheckRequests
 from .check_store import CheckConflict
 from .checkpoint import open_storage
@@ -83,12 +92,19 @@ router = APIRouter(prefix="/runs", tags=["Agent Loop"])
 check_router = APIRouter(tags=["Agent Loop"])
 
 
-BOOKING_HEADER = "X-Hearts-Booking-View"
-
-
-def booking_v2(request: Request, response: Response) -> bool:
+def booking_v2(
+    request: Request,
+    response: Response,
+    version: Annotated[
+        str | None, Header(alias=BOOKING_HEADER, description=BOOKING_VERSION, examples=["2"])
+    ] = None,
+) -> bool:
     # 형식 협상은 권한이나 결정으로 쓰지 않는다. 중복 헤더는 지원 의사로 해석하지 않는다.
-    if getattr(request.state, "checks", None) and request.headers.getlist(BOOKING_HEADER) == ["2"]:
+    if (
+        getattr(request.state, "checks", None)
+        and version == "2"
+        and len(request.headers.getlist(BOOKING_HEADER)) == 1
+    ):
         response.headers[BOOKING_HEADER] = "2"
         return True
     return False
@@ -97,7 +113,22 @@ def booking_v2(request: Request, response: Response) -> bool:
 BookingV2 = Annotated[bool, Depends(booking_v2)]
 
 
-@check_router.get("/pending", responses={503: {"description": "승인 대기를 확인하지 못했습니다."}})
+@check_router.get(
+    "/pending",
+    summary="현재 소유자의 예약 승인 대기 조회",
+    responses={
+        200: {
+            "description": (
+                "버전 2에서는 BookingApprovalView 목록을 반환합니다. 기존 형식에서는 "
+                "두 선택과 한 마감으로 표시할 수 있는 최초 BookingApproval만 반환합니다."
+            ),
+            "headers": BOOKING_HEADERS,
+            "content": {"application/json": {"example": PENDING_EXAMPLE}},
+        },
+        404: {"description": "제안 확인을 사용할 수 없습니다."},
+        503: {"description": "승인 대기나 현재 조건을 확인하지 못했습니다. 다시 조회하세요."},
+    },
+)
 async def pending(
     request: Request, v2: BookingV2
 ) -> list[BookingApprovalView] | list[BookingApproval]:
@@ -116,7 +147,23 @@ class CheckAccepted(BaseModel):
     run_id: UUID
 
 
-@check_router.post("/proposals/{proposal_id}/check", status_code=202)
+@check_router.post(
+    "/proposals/{proposal_id}/check",
+    status_code=202,
+    summary="제안 처리 가능 여부 확인",
+    description=(
+        "전화나 일정 변경 없이 조회합니다. 재전송 때 같은 request_id를 사용하세요. "
+        "최초 접수에서 버전 2를 지원하지 않으면 별도 마감이나 소요 시간 등 "
+        "기존 형식에 표시할 수 없는 승인을 열지 않습니다."
+    ),
+    responses={
+        202: {"description": "접수한 실행의 run_id를 반환합니다.", "headers": BOOKING_HEADERS},
+        404: {"description": "제안이 없거나 접근할 수 없습니다."},
+        409: {"description": "유효하지 않거나 이미 처리한 제안 또는 다른 제안에 쓴 요청 ID"},
+        429: {"description": "동시 실행 또는 보관 가능한 대기 수 초과"},
+        503: {"description": "실행부 준비, 제안 근거 또는 접수 저장 상태를 확인하지 못했습니다."},
+    },
+)
 async def check_proposal(
     proposal_id: UUID, body: ProposalCheck, request: Request, v2: BookingV2
 ) -> CheckAccepted:
@@ -375,7 +422,11 @@ async def delete_activity(request: Request, activity_id: UUID) -> Response:
 @router.get(
     "/{run_id}",
     summary="실행 결과 조회",
-    responses={**NOT_FOUND, 503: {"description": "답변 저장 또는 실행 보관 기한 미확인"}},
+    responses={
+        **NOT_FOUND,
+        200: {"headers": BOOKING_HEADERS, "description": STATUS_RESPONSE},
+        503: {"description": "답변 저장, 승인 대기 또는 실행 보관 기한 미확인"},
+    },
 )
 async def get_status(run: CurrentRun, v2: BookingV2, after: int | None = None) -> RunView:
     if run.submitting_answer:
@@ -392,6 +443,7 @@ async def get_status(run: CurrentRun, v2: BookingV2, after: int | None = None) -
         400: {"description": "Last-Event-ID가 실행 이벤트 범위를 벗어났습니다."},
         503: {"description": RETENTION_UNCONFIRMED},
         200: {
+            "headers": BOOKING_HEADERS,
             "description": (
                 "실행 이벤트와 최종 result를 전송합니다. 공개 검색 시 search를, "
                 "추가 질문에는 clarification을, 승인이 필요하면 approval을, "
@@ -421,16 +473,28 @@ async def events(
 @router.post(
     "/{run_id}/decision",
     summary="도구 실행 승인 또는 거절",
+    description=(
+        "예약 승인에는 표시된 option_id 하나를 제출합니다. 거절할 때는 option_id를 생략합니다. "
+        "예약에는 edits를 보낼 수 없습니다. 승인 시에는 대기 조회와 같은 표시 버전을 사용하세요."
+    ),
     responses={
         **NOT_FOUND,
-        409: {"description": "이미 처리했거나 만료된 승인안"},
-        422: {"model": RunInputError, "description": "요청 형식 오류 또는 허용되지 않는 수정"},
+        200: {"headers": BOOKING_HEADERS, "description": DECISION_RESPONSE},
+        409: {
+            "description": (
+                "승인 ID 불일치, 처리 완료, 만료, 조건 변경 또는 버전 2가 필요한 승인에 "
+                "헤더 누락·중복. 현재 승인 ID로 거절할 때는 헤더를 생략할 수 있습니다."
+            )
+        },
+        422: {"model": RunInputError, "description": "요청 형식 오류 또는 허용되지 않는 선택·수정"},
         429: {"description": "동시 실행 한도 초과"},
-        503: {"description": "결정 저장 또는 실행 보관 기한 미확인"},
+        503: {
+            "description": "실행부 준비, 승인 조건 또는 결정 저장 미확인. 같은 실행을 다시 조회하세요."
+        },
     },
 )
 async def decide_run(
-    body: DecideRun | BookingDecision,
+    body: Annotated[DecideRun | BookingDecision, Body(openapi_examples=DECISION_EXAMPLES)],
     run: Annotated[Run, Depends(decision_run)],
     v2: BookingV2 = False,
 ) -> RunView:
@@ -488,6 +552,7 @@ async def decide_run(
     summary="추가 질문에 답하고 같은 실행 재개",
     responses={
         **NOT_FOUND,
+        200: {"headers": BOOKING_HEADERS},
         409: {"description": "현재 질문과 다르거나 이미 처리 또는 만료된 질문"},
         422: {"model": RunInputError, "description": "요청 형식 오류 또는 질문과 맞지 않는 답변"},
         429: {"description": "동시 실행 한도 초과. 질문은 대기 상태로 유지됩니다."},
@@ -523,7 +588,11 @@ async def answer_run(
 @router.post(
     "/{run_id}/cancel",
     summary="실행 취소",
-    responses={**NOT_FOUND, 503: {"description": "실행 종료 저장 미확정"}},
+    responses={
+        **NOT_FOUND,
+        200: {"headers": BOOKING_HEADERS},
+        503: {"description": "실행 종료 저장 미확정"},
+    },
 )
 async def cancel_run(run: Annotated[Run, Depends(owned_run)], v2: BookingV2) -> RunView:
     # DB 조회 장애 중에도 모델과 도구를 먼저 중단한다.
