@@ -37,7 +37,6 @@ class BrowserConfig(BaseModel):
 
 
 class Config(BaseModel):
-    mobile_use: MobileSupport | None = Field(default=None, exclude_if=lambda value: value is None)
     phone_enabled: bool = False
     memory_enabled: bool = False
     shared: bool
@@ -49,6 +48,7 @@ class Config(BaseModel):
     bedrock_model: str | None
     system_prompt: str
     tools: list[ToolInfo]
+    mobile_use: MobileSupport | None = Field(default=None, exclude_if=lambda value: value is None)
     browser: BrowserConfig | None
     max_model_calls: int
     max_tool_calls: int

@@ -273,7 +273,6 @@ def install_playground(
             tools.append({"name": "browser_use", "description": WEB_DESCRIPTION})
         tools.append({"name": ask_user.name, "description": ask_user.description})
         return {
-            "mobile_use": mobile.SUPPORT if mobile.enabled(request) else None,
             "phone_enabled": settings is not None,
             "memory_enabled": conversation.enabled(),
             "shared": shared,
@@ -286,6 +285,7 @@ def install_playground(
             "bedrock_model": model_id,
             "system_prompt": SYSTEM_PROMPT + QUESTION_RULES,
             "tools": tools,
+            "mobile_use": mobile.SUPPORT if mobile.enabled(request) else None,
             "browser": {
                 "max_steps": MAX_BROWSER_STEPS,
                 "max_model_calls": MAX_BROWSER_MODEL_CALLS,
@@ -340,9 +340,9 @@ def install_playground(
                 503: {"description": "API 키 저장소 연결 실패"},
             },
         )
+        api.include_router(mobile_router)
         api.get("/config", response_model=Config, tags=["설정"], summary="서버 설정 조회")(config)
         api.include_router(endpoints)
-        api.include_router(mobile_router)
         # 명시적으로 설정한 시연과 인증 테스트만 사용한다. 웹 세션에는 노출하지 않는다.
         if demo:
             api.include_router(demo.router())
