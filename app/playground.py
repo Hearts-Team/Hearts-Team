@@ -180,6 +180,12 @@ def install_playground(
             return JSONResponse(
                 {"detail": "일정·알림 또는 기기 입력을 확인하세요."}, status_code=422
             )
+        if request.url.path.startswith(("/runs/memory", "/api/runs/memory")):
+            # 기본 응답에는 사용자가 쓴 글이 들어간다.
+            return JSONResponse(
+                {"detail": "기억 요청의 형식을 확인하세요. 글은 1~4,000자로 입력해 주세요."},
+                status_code=422,
+            )
         return await request_validation_exception_handler(request, exc)
 
     sessions = PlaygroundSessions()

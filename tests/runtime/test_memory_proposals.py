@@ -695,6 +695,27 @@ def test_dismissing_and_deleting_through_the_api(replies):
         assert client.post(f"{PATH}/{item['proposal_id']}/accept").status_code == 409
 
 
+def test_editing_the_memory_through_the_api_erases_the_text(replies):
+    _, responses = replies
+    responses.append(drafted(1))
+    with local_client() as client:
+        remember(client, ME, said("금요일마다 모임이 있어"))
+        client.get(PATH)
+        (item,) = proposals(client)
+
+        def stored():
+            row = client.app_state["storage"].store.get(NAMESPACE, owner_key(ME))
+            return json.dumps(row.value, ensure_ascii=False)
+
+        assert OFFER in stored()
+        responses.append(response(call("Judgement", about_user=True, sensitive=False)))
+        url = f"/runs/memory/{item['memory_ids'][0]}"
+        edited = client.put(url, json={"text": "토요일마다 모임이 있어"})
+        assert edited.status_code == 200, edited.text
+        client.portal.call(until, lambda: OFFER not in stored())
+        assert client.post(f"{PATH}/{item['proposal_id']}/accept").status_code == 409
+
+
 def test_each_person_sees_only_their_own(replies, monkeypatch):
     replies[1].append(drafted(1))
     proxy = shared_proxy(monkeypatch)

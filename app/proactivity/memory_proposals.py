@@ -8,7 +8,7 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Collection, Coroutine
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal, NamedTuple
@@ -552,7 +552,7 @@ class MemoryProposals:
         evidence = MemoryInput(
             self.storage.store, Evidence(scope=basis.scope, versions=basis.versions), self.clock
         )
-        sent: set[int] = set()
+        sent: Collection[int] = ()
 
         async def messages():
             # 전송을 기다리는 동안 빠진 기억의 번호를 다른 기억에 주지 않는다.
@@ -610,8 +610,8 @@ class MemoryProposals:
         message, request = " ".join(choice.message.split()), choice.request.strip()
         if (
             not memories
-            or not memories <= sent
-            or not schedule <= set(range(len(events)))
+            or not memories.issubset(sent)
+            or not schedule.issubset(range(len(events)))
             or not 0 < len(message) <= MESSAGE_LIMIT
             or not 0 < len(request) <= REQUEST_LIMIT
             or SECRET.search(message)
