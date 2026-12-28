@@ -11,7 +11,17 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from langchain_core.tools import InjectedToolArg, tool
 from langgraph.store.base import BaseStore, Item
 from langgraph.store.memory import InMemoryStore
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from app.contracts import (
     Action,
@@ -25,6 +35,7 @@ from app.contracts import (
     ToolResult,
 )
 from app.contracts.interfaces import ActionConflict, Arguments, ToolSpec
+from app.contracts.operations import BlockReason, RecheckPolicy
 from app.core.config import RUNTIME_RETENTION_MINUTES
 from app.core.usage import log_phase
 from app.integration.connectors.kat import (
@@ -78,6 +89,46 @@ class Report(BaseModel):
     summary: str = Field(min_length=1, max_length=2000)
 
 
+class InquiryPayload(BaseModel):
+    """문의에는 자유 요약, 신원, 확정이나 변경 결과를 받을 수 없다."""
+
+    model_config = ConfigDict(extra="forbid")
+    operationId: UUID
+    outcome: Literal["ANSWERED", "ALTERNATIVE", "DECLINED", "NEEDS_USER", "UNKNOWN"]
+    alternatives: tuple[AwareDatetime, ...] = Field(max_length=8)
+
+    @field_validator("alternatives", mode="before")
+    @classmethod
+    def timestamps(cls, values):
+        if not isinstance(values, (tuple, list)) or any(
+            not isinstance(v, datetime) and (not isinstance(v, str) or "T" not in v) for v in values
+        ):
+            raise ValueError("날짜와 시간대가 있는 후보 시각만 허용합니다.")
+        return values
+
+    @model_validator(mode="after")
+    def consistent(self):
+        if self.outcome == "ALTERNATIVE" and not self.alternatives:
+            raise ValueError("대안 시각이 없습니다.")
+        if self.alternatives and self.outcome not in ("ANSWERED", "ALTERNATIVE"):
+            raise ValueError("응답과 후보 시각이 다릅니다.")
+        return self
+
+
+class InquiryReport(InquiryPayload):
+    request_key: str = Field(repr=False)
+
+
+class InquiryState(BaseModel):
+    recheck: RecheckPolicy
+    reads: int = 0
+    last_read: AwareDatetime | None = None
+    blocked: BlockReason | None = None
+
+
+_REPORT = TypeAdapter(Report | InquiryPayload)
+
+
 class CallView(BaseModel):
     id: UUID
     approval: ApprovalStatus
@@ -100,7 +151,8 @@ class Call(BaseModel):
     group: int | None = None
     agent: int | None = None
     receipt: Receipt | None = None
-    report: Report | None = None
+    report: Report | InquiryReport | None = None
+    inquiry: InquiryState | None = Field(default=None, exclude_if=lambda value: value is None)
     history_id: str | None = None
     error: str | None = None
     _lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
@@ -237,6 +289,7 @@ class PhoneService:
         if (
             stored.approval.action != call.approval.action
             or stored.agent != call.agent
+            or (call.inquiry is not None) != isinstance(stored.report, InquiryReport)
             or stored.report is None
             or stored.report.operationId != call.approval.action.operation_id
             or not stored.history_id
@@ -246,7 +299,9 @@ class PhoneService:
         self._schedule_expiry(call, item.updated_at)
         call._changed.set()
 
-    async def _save(self, call: Call, *, result: tuple[Report, str] | None = None) -> None:
+    async def _save(
+        self, call: Call, *, result: tuple[Report | InquiryReport, str] | None = None
+    ) -> None:
         if self.calls.get(call.approval.action.operation_id) is not call:
             raise HTTPException(404, "전화 요청이 없습니다.")
         key = str(call.approval.action.operation_id)
@@ -261,17 +316,30 @@ class PhoneService:
         self._schedule_expiry(call, datetime.now(UTC))
         call._changed.set()
 
-    async def _add(self, approval: Approval) -> Call:
+    def has_approval(self, approval_id: UUID) -> bool:
+        return any(c.approval.approval_id == approval_id for c in self.calls.values())
+
+    async def _add(self, approval: Approval, *, inquiry: InquiryState | None = None) -> Call:
+        def ensure_new():
+            if approval.action.operation_id in self.calls or (
+                inquiry is not None and self.has_approval(approval.approval_id)
+            ):
+                raise ActionConflict("이미 처리 중인 전화입니다.")
+
+        ensure_new()
         if len(self.calls) >= MAX_CALLS:
             for key, old in self.calls.items():
                 old.expire()
+                if old.inquiry and datetime.now(UTC) < old.inquiry.recheck.available_until:
+                    continue  # 통화가 끝나도 결과가 늦게 도착할 수 있다.
                 if old.finished and not old._waiting and not old._lock.locked():
                     self._discard(old)
                     await self.store.adelete(CALLS, str(key))
                     break
             else:
                 raise HTTPException(429, "대기 중인 전화가 많습니다.")
-        call = Call(approval=approval)
+            ensure_new()  # 삭제 대기 중 다른 요청이 들어올 수 있다.
+        call = Call(approval=approval, inquiry=inquiry)
         self.calls[approval.action.operation_id] = call
         await self._save(call)
         return call
@@ -296,7 +364,7 @@ class PhoneService:
 
     def owned(self, scope: Scope, call_id: UUID) -> Call:
         call = self.calls.get(call_id)
-        if not call or call.approval.action.scope != scope:
+        if not call or call.inquiry is not None or call.approval.action.scope != scope:
             raise HTTPException(404, "전화 요청이 없습니다.")
         return call
 
@@ -355,27 +423,42 @@ class PhoneService:
     async def refresh(self, call: Call, *, terminate: bool = False) -> CallView:
         async with call._lock:
             await self._require_live(call, check_report=True)
-            if terminate and not call.receipt:
-                raise HTTPException(409, "발신된 통화가 없습니다.")
-            if call.receipt and not call.finished:
-                invoke = self.client.end_call if terminate else self.client.get_call_status
-                try:
-                    updated = await invoke(call.group, call.receipt.requestId)
-                    if updated.requestId != call.receipt.requestId:
-                        raise KatError("KAT 통화 ID 불일치")
-                except KatError as exc:
-                    raise HTTPException(502, str(exc)) from None
-                if updated != call.receipt:
-                    call.receipt = updated
-                    await self._save(call)
+            await self._poll(call, terminate=terminate)
             return call.view(self.client)
+
+    async def _poll(self, call: Call, *, terminate: bool = False) -> None:
+        """호출자가 통화 잠금과 보관 기한을 확인한 뒤에만 호출한다."""
+        if terminate and not call.receipt:
+            raise HTTPException(409, "발신된 통화가 없습니다.")
+        if call.receipt and (
+            not call.finished
+            or (
+                call.inquiry
+                and call.receipt.status == "COMPLETED"
+                and not call.receipt.callHistoryId
+            )
+        ):
+            invoke = self.client.end_call if terminate else self.client.get_call_status
+            try:
+                updated = await invoke(call.group, call.receipt.requestId)
+                if updated.requestId != call.receipt.requestId or (
+                    call.inquiry
+                    and call.receipt.callHistoryId
+                    and updated.callHistoryId != call.receipt.callHistoryId
+                ):
+                    raise KatError("KAT 통화 ID 불일치")
+            except KatError as exc:
+                raise HTTPException(502, str(exc)) from None
+            if updated != call.receipt:
+                call.receipt = updated
+                await self._save(call)
 
     async def call_approved(
         self, action: Action, *, stopped: asyncio.Event | None = None
     ) -> ToolResult:
         """사용자가 승인한 Agent의 전화. 같은 operation_id로는 다시 발신하지 않는다."""
         call = self.calls.get(action.operation_id)
-        if call and call.approval.action != action:
+        if call and (call.inquiry or call.approval.action != action):
             raise ActionConflict("통화 기록이 승인한 작업과 다릅니다.")
         if call is None:
             try:
@@ -412,7 +495,7 @@ class PhoneService:
     async def recover(self, action: Action) -> ToolResult:
         """기존 통화만 조회한다. 만료되거나 지워진 기록은 미발신의 증거가 아니다."""
         if call := self.calls.get(action.operation_id):
-            if call.approval.action != action:
+            if call.inquiry or call.approval.action != action:
                 raise ActionConflict("통화 기록이 승인한 작업과 다릅니다.")
             try:
                 return await self.wait_for_result(call)
@@ -479,7 +562,7 @@ class PhoneService:
         finally:
             call._waiting = False
 
-    async def _save_report(self, call: Call, report: Report, history: str) -> None:
+    async def _save_report(self, call: Call, report: Report | InquiryReport, history: str) -> None:
         write = asyncio.create_task(self._save(call, result=(report, history)))
         try:
             await asyncio.shield(write)
@@ -500,13 +583,18 @@ class PhoneService:
         ):
             raise HTTPException(401, "결과 인증 실패")
         try:
-            report = Report.model_validate_json(await request.body())
+            report = _REPORT.validate_json(await request.body())
         except ValueError:
             raise HTTPException(400, "결과 형식 오류") from None
         call = self.calls.get(report.operationId)
         history = request.headers.get("x-zerocall-call-id")
-        if not call or not history or not request.headers.get("idempotency-key"):
+        key = request.headers.get("idempotency-key")
+        if not call or not history or not history.strip() or not key or not key.strip():
             raise HTTPException(404, "일치하는 통화가 없습니다.")
+        if (call.inquiry is not None) != isinstance(report, InquiryPayload):
+            raise HTTPException(400, "통화 유형과 다른 결과입니다.")
+        if isinstance(report, InquiryPayload):
+            report = InquiryReport(**report.model_dump(), request_key=key)
         async with call._lock:
             if not call.agent or request.headers.get("x-zerocall-agent-id") != str(call.agent):
                 raise HTTPException(404, "일치하는 통화가 없습니다.")
