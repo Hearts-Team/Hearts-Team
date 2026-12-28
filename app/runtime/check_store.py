@@ -742,7 +742,12 @@ class CheckStore:
             old = _revision(run_id, current)
             if type(expected_version) is not int or old.version != expected_version:
                 raise CheckConflict
-            await self._advance(rows, old, record)
+            await self._advance(
+                rows,
+                old,
+                record,
+                preserve_ttl=bool((record.get("check") or {}).get("hold_pending")),
+            )
 
     async def commit_check_transition(
         self, run_id: UUID, expected: dict, build: Callable[[datetime], dict]

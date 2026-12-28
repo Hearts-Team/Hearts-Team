@@ -100,7 +100,7 @@ from .checks import ProposalNotRegistered, read_deadline
 from .clarification import public_check_question
 from .demo import DemoModel, schedule_answer, schedule_day, schedule_tool
 from .grants import select_option
-from .graph import AgentRuntime, model_failure
+from .graph import AgentRuntime, CheckExpired, model_failure
 from .previews import RunPreviews
 from .proposal_source import ResolvedProblem
 from .routing import calculate
@@ -305,8 +305,18 @@ class RunRecord(BaseModel):
         question = self.clarification
         selection = state.selection
         binding = selection.binding
+        if state.hold_ready and (state.version != 1 or selection != CheckSelection()):
+            raise ValueError("최초 접수에만 보류 미전송 표식을 허용합니다.")
+        if state.hold_pending and (state.version != 2 or selection != CheckSelection()):
+            raise ValueError("재안내 보류를 기다리는 실행에 조회나 모델 진행 기록이 있습니다.")
         if binding is None:
-            if state.version != 1 or self.waiting or question or self.answer or self.approval:
+            if (
+                (state.version != 1 and not state.hold_pending)
+                or self.waiting
+                or question
+                or self.answer
+                or self.approval
+            ):
                 raise ValueError("확인 실행의 조회 근거가 없습니다.")
         elif (
             binding.run_id != state.run_id
@@ -1172,6 +1182,7 @@ class Run:
                             self.check_reason,
                             view_version=self._stored_view_version + 1,
                             expires_at=await self.checks.ledger.expires_at(self.id),
+                            closed_at=self.now(),
                         )
                     marker = {"closed_check": self._pending_end.model_dump(mode="json")}
                     await self.checks.ledger.save(self.id, marker, self.check.version)
@@ -1328,6 +1339,30 @@ class Run:
         self.trace.raise_if_stopped()
         return model
 
+    async def resume_check_before(self, until: datetime) -> bool:
+        """승인 전의 자리 대기와 재확인도 원래 확인 기한 안에서만 허용한다."""
+        if self._slot is None and self.now() < until:
+            try:
+                async with asyncio.timeout((until - self.now()).total_seconds()):
+                    await self._reacquire()
+                    if not await self._can_resume():
+                        return False
+            except TimeoutError:
+                await self.expire_unsent()
+                return False
+        if (
+            self.checks._closing
+            or self.suspending
+            or self._cancellation
+            or self.expired
+            or self._ending
+        ):
+            return False
+        if self.now() >= until:
+            await self.expire_unsent()
+            return False
+        return True
+
     async def _registered_inputs(self) -> "CheckInputs | None":
         """접수한 실행만 원래 입력의 재등록을 기다린다. 진입한 발신은 결과 조회로만 복구한다."""
         state = self.check
@@ -1347,14 +1382,21 @@ class Run:
             except ProposalNotRegistered:
                 if self._slot is not None:
                     self._release(self._slot)
-                    # 이전 형식에는 확인 기한이 없다. 어느 경우에도 보관 기한은 늘리지 않는다.
-                    until = await self.checks.ledger.expires_at(self.id)
-                    deadline = min(deadline, until) if deadline else until
+                    if deadline and not self._reconfirm_phone:
+                        deadline = await self.checks.retained_until(self, deadline)
+                        if deadline is None:
+                            return None
+                    else:
+                        # 이전 형식에는 확인 기한이 없다. 어느 경우에도 보관 기한은 늘리지 않는다.
+                        until = await self.checks.ledger.expires_at(self.id)
+                        deadline = min(deadline, until) if deadline else until
                 remaining = (deadline - self.now()).total_seconds()
                 if remaining > 0:
                     await asyncio.sleep(min(ANSWER_RECHECK_SECONDS, remaining))
                 continue
             if self._slot is None:
+                if deadline and not self._reconfirm_phone:
+                    return inputs if await self.resume_check_before(deadline) else None
                 await self._reacquire()
                 if not await self._can_resume():
                     return None
@@ -1459,6 +1501,8 @@ class Run:
                     if inputs is None:
                         return
                     tools = await self.checks.tools_for(self, findings, inputs)
+                    if tools is None:
+                        return
                 except (ResourceReadError, TimeoutError, ConnectionError) as exc:
                     self.trace.raise_if_stopped()
                     self.check_reason = read_issue(exc) or "unverified"
@@ -1467,15 +1511,17 @@ class Run:
                     )
                     return
                 self.trace.raise_if_stopped()
-                if self.check.version == 1:
+                if self.check.version == 1 or self.check.hold_pending:
                     # 모델 진입 전에 조회 범위를 고정한다. 그래프가 유실돼도 최초 접수로 오인하지 않는다.
+                    self.check.hold_ready = False
+                    self.check.hold_pending = False
                     await self._save()
-                    if self._cancellation or self.suspending or self.expired:
-                        return
-                    if self._slot is None:
-                        await self._reacquire()
-                        if not await self._can_resume():
-                            return
+                if deadline := self.check.check_until:
+                    findings.evidence_until = min(deadline, findings.evidence_until or deadline)
+                if not findings.evidence_until:
+                    raise ValueError("확인 근거의 기한이 없습니다.")
+                if not await self.resume_check_before(findings.evidence_until):
+                    return
                 model, rules = await self._model(), []
             else:
                 model = await self._model()
@@ -1616,6 +1662,8 @@ class Run:
                     await self._finish(TaskStatus.FAILED, "처리 근거가 부족합니다.")
                 return
             await self._complete(result)
+        except CheckExpired:
+            await self.expire_unsent()
         except StaleProblem as exc:
             self.check_reason = self.invalid_wait_reason(exc)
             await self._finish(TaskStatus.CANCELLED, "검토한 조건이 달라졌습니다.")
@@ -1759,7 +1807,7 @@ class Run:
         snapshot = await reader.graph.aget_state(reader._thread(self.id))
         state = self.check
         if not snapshot.values:
-            if self.waiting or self.answer or state.version != 1:
+            if self.waiting or self.answer or (state.version != 1 and not state.hold_pending):
                 raise ValueError("확인 실행의 체크포인트가 사라졌습니다.")
             return
         if not state.selection.binding:
@@ -2459,8 +2507,10 @@ async def restore_runs(
         try:
             run = Run.from_record(record, None if record.check else phone, storage)
             if record.check and not await _restore_proposal(run, checks, read_by):
-                if run._pending_execution_write:
-                    # 복원 중에도 결과 저장의 응답을 잃을 수 있다. 일반 그래프는 예약하지 않는다.
+                if run._pending_execution_write or (
+                    run._ending is not None and run.result is None and not run.expired
+                ):
+                    # 종료 저장 재시도도 원래 입력을 참조한다. 일반 그래프는 예약하지 않는다.
                     runs[run.id] = run
                 continue
         except (ValueError, CheckConflict):

@@ -14,7 +14,7 @@ from app.contracts.proactivity import StaleProblem
 from .check_approval import SavedCandidate, target_digest
 from .check_selection import basis_digest
 from .checks import CheckContext, overlaps, read_deadline, read_with_limit
-from .executor import ResourceActions
+from .executor import TRANSPORT_ERRORS, ResourceActions
 from .grants import CalendarPromise, Grant, calendar_promise
 from .proposal_source import StoredProposalSource
 from .recovery import recover_change, unknown
@@ -165,12 +165,17 @@ class CalendarRead:
     attempted: bool = field(default=False, init=False)
     observed_at: datetime | None = field(default=None, init=False)
 
+    async def fetch[T](self, lookup: Callable[[], Awaitable[T]]) -> T:
+        # 원본 읽기 실패만 다음 조회 간격에 맞춘다. 선점·검증 저장 응답 유실과 구분한다.
+        try:
+            return await read_with_limit(self.now, self.read_until, lookup)
+        except TRANSPORT_ERRORS:
+            raise ResourceReadError("unavailable") from None
+
     async def allowed(self) -> bool:
         if not self.entered_at <= self.now() < self.read_until:
             return False
-        accounts = await read_with_limit(
-            self.now, self.read_until, lambda: self.inputs.resources.list_accounts(self.grant.owner)
-        )
+        accounts = await self.fetch(lambda: self.inputs.resources.list_accounts(self.grant.owner))
         if sum(a.account_id == self.grant.account_id for a in accounts) != 1:
             raise ResourceReadError("revoked")
         observed = self.now()
@@ -188,9 +193,7 @@ class CalendarRead:
         if self.attempted or not self.entered_at <= self.now() < self.read_until:
             raise TimeoutError
         self.attempted = True
-        check = await read_with_limit(
-            self.now, self.read_until, lambda: self.inputs.calendar.verify(action)
-        )
+        check = await self.fetch(lambda: self.inputs.calendar.verify(action))
         # 미래 관측을 UNKNOWN으로라도 저장하면 이후의 올바른 관측을 덮게 된다.
         if not self.entered_at <= check.checked_at <= self.now():
             raise ResourceReadError("incomplete")
@@ -215,9 +218,7 @@ class _CalendarStore:
     read: CalendarRead
 
     async def lookup(self, action: Action) -> StoredOperation | None:
-        return await read_with_limit(
-            self.read.now, self.read.read_until, lambda: self.store.lookup(action)
-        )
+        return await self.read.fetch(lambda: self.store.lookup(action))
 
     async def try_claim(self, action: Action) -> ExecutionClaim | StoredOperation:
         return await self.store.try_claim(action)
@@ -262,7 +263,7 @@ async def invoke_calendar(
             )
             if current_entry is not True:
                 return None
-        except (ValueError, ResourceReadError, StaleProblem, TimeoutError, ConnectionError):
+        except (ValueError, ResourceReadError, StaleProblem, *TRANSPORT_ERRORS):
             return None
         at = now()
         return deadline if gate.allows(at) and at < deadline else None
@@ -283,9 +284,9 @@ async def invoke_calendar(
             return await actions.invoke(action, gate=gate)
         except ResourceReadError:
             return unknown(action)
-        except (TimeoutError, ConnectionError):
+        except TRANSPORT_ERRORS:
             pass
     try:
         return await read.recover(action, store)
-    except (ResourceReadError, TimeoutError, ConnectionError):
+    except (ResourceReadError, *TRANSPORT_ERRORS):
         return unknown(action)

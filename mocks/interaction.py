@@ -84,6 +84,7 @@ class FakeBookingPhone:
         self.now = now
         self.authorize = authorize
         self.dial_count = 0
+        self.on_dial: Callable[[Action, datetime, CallSupport], None] | None = None
         self._fixtures: dict[
             CallRequirements, tuple[ApprovedCall, CallSupport, CallEvidence | None]
         ] = {}
@@ -148,6 +149,9 @@ class FakeBookingPhone:
             if injected is None or injected.dispatch != "not_sent":
                 record.entered_at = now
                 self.dial_count += 1
+                # 결과 전달 전에 발신 당시의 조건을 독립적으로 평가할 수 있게 한다.
+                if self.on_dial is not None:
+                    self.on_dial(record.action.model_copy(deep=True), now, support)
             if injected and injected.report == "final":
                 record.evidence = _no_report("sent")
                 self.publish(record.action, injected)

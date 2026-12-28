@@ -9,8 +9,11 @@ import pytest
 
 from app.contracts import TaskStatus, TimeWindow
 from app.contracts.interfaces import ActionConflict
+from app.contracts.operations import ResourceReadError
 from app.runtime import AgentRuntime, checkpoint, graph, runs
-from app.runtime.check_tools import build_check_tools
+from app.runtime import checks as check_limits
+from app.runtime.check_tools import CheckFindings, build_check_tools
+from app.runtime.checks import CheckSelection
 from mocks.check_fixtures import limits_for
 
 from .check_fakes import CheckExample
@@ -42,6 +45,72 @@ async def tools_for(scene, recorded, **kwargs):
 
 def proposal(option="confirm_within_limits"):
     return call("propose_booking", "proposal", option=option)
+
+
+def test_delayed_cancellation_cannot_publish_preapproval_reads(monkeypatch):
+    async def scenario():
+        scene, selection, findings = CheckExample(), CheckSelection(), CheckFindings()
+        monkeypatch.setattr(check_limits, "READ_TIMEOUT_SECONDS", 0.05)
+        release, delayed = asyncio.Event(), []
+
+        async def pause():
+            delayed.append(asyncio.current_task())
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                await release.wait()
+
+        accounts, events = scene.resources.list_accounts, scene.resources.list_events
+
+        async def late_accounts(scope):
+            await pause()
+            return await accounts(scope)
+
+        async def late_support(*args):
+            if not release.is_set():
+                await pause()
+            raise ResourceReadError("revoked")
+
+        async def late_calendar(scope, period):
+            if period == scene.windows[0]:
+                await pause()
+            return await events(scope, period)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(scene.resources, "list_accounts", late_accounts)
+            with pytest.raises(ResourceReadError, match="unavailable"):
+                await tools_for(scene, {}, selection=selection)
+        assert len(delayed) == 1 and not delayed[0].done()
+        # 늦은 읽기가 자리를 반납하기 전에는 새 확인을 더 쌓지 않는다.
+        with monkeypatch.context() as patch:
+            patch.setattr(check_limits, "MAX_PREAPPROVAL_READS", 1)
+            with pytest.raises(ResourceReadError, match="unavailable"):
+                await tools_for(scene, {}, selection=selection)
+        release.set()
+        await delayed.pop()
+        assert selection == CheckSelection()
+
+        release.clear()
+        candidates = {}
+        tools = await tools_for(scene, candidates, selection=selection, findings=findings)
+        monkeypatch.setattr(scene.phone, "assess", late_support)
+        monkeypatch.setattr(scene.resources, "list_events", late_calendar)
+        model = script(
+            [call("inspect_booking", "target"), call("check_availability", "free")],
+            [proposal()],
+            "확인하지 못했습니다.",
+        )
+        agent = AgentRuntime(model, tools=tools, checkpointer=checkpoint.memory_storage().saver)
+        result = await agent.run(scene.task, run_id=scene.run_id)
+        assert result.status == TaskStatus.COMPLETED and not candidates
+        assert len(delayed) == 2 and all(not task.done() for task in delayed)
+        release.set()
+        await asyncio.gather(*delayed)
+        assert findings.target == findings.availability == "source_unavailable"
+        assert findings.support is findings.available_at is findings.recheck_offer is None
+        scene.assert_read_only()
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
 
 
 @pytest.mark.parametrize(

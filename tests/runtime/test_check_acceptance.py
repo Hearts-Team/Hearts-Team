@@ -11,9 +11,11 @@ import pytest
 from fastapi import FastAPI
 
 from app.contracts import ApprovalStatus
-from app.runtime import check_requests, checkpoint, router, runs
+from app.contracts.operations import ResourceReadError
+from app.runtime import check_registry, check_requests, checkpoint, router, runs
 from app.runtime.check_requests import CheckInputs, CheckProviders, ProposalRegistry
 from app.runtime.check_state import identify_target
+from app.runtime.checks import ProposalNotRegistered
 
 from .check_fakes import CheckExample, Pause
 from .run_helpers import call, script, until
@@ -124,15 +126,21 @@ def test_live_proposal_registration_and_restart_keep_original_terms(monkeypatch)
         model = script(
             [call("inspect_booking", "read"), call("check_availability", "free")], [proposal()]
         )
-        registry = ProposalRegistry()
+        registry = ProposalRegistry(capacity=2)
         request = body()
         async with serve(monkeypatch, scene, model, storage, registry=registry) as (client, checks):
             assert (await client.post(path(scene), json=request)).status_code == 404
             original = inputs_for(scene)
-            registry.register(owner, pid, original)
-            other = CheckExample("checkup", scope=owner)
-            registry.register(owner, other.basis.proposal.proposal_id, inputs_for(other))
-            assert registry.lookup(owner, other.basis.proposal.proposal_id).phone is other.phone
+            until = scene.now() + timedelta(seconds=1)
+            registry.register(owner, pid, original, expires_at=until)
+            other = CheckExample("checkup", scope=owner, anchor=scene.now())
+            other_id = other.basis.proposal.proposal_id
+            unused = inputs_for(other)
+            registry.register(owner, other_id, unused, expires_at=until)
+            registry.register(owner, other_id, unused)
+            assert registry.lookup(owner, other_id) is unused
+            with pytest.raises(ResourceReadError, match="unavailable"):
+                registry.register(owner, uuid4(), inputs_for(other))
             with pytest.raises(ValueError):
                 registry.register(owner, pid, inputs_for(other))
             assert registry.lookup(owner, pid) is original
@@ -142,13 +150,24 @@ def test_live_proposal_registration_and_restart_keep_original_terms(monkeypatch)
             assert (await client.post(path(scene), json=request)).status_code == 202
             (run,) = checks.runs.values()
             await run.worker
+            # 접수 기한이 지난 두 건 중 실제 승인에 연결된 입력은 그대로 유지한다.
+            scene.clock = until
+            registry.register(owner, uuid4(), inputs_for(other))
+            assert registry.lookup(owner, pid) is original
+            with pytest.raises(ProposalNotRegistered):
+                registry.lookup(owner, other_id)
+            with pytest.raises(ValueError):
+                registry.register(owner, other_id, inputs_for(other))
             (view,) = (await client.get("/api/pending")).json()
             assert view["approval"]["run_id"] == str(run.id)
 
         # 재기동 직후 제공자 등록이 늦으면 이전 대기를 숨기고 등록 뒤 같은 ID만 살린다.
-        restored = ProposalRegistry()
+        restored = ProposalRegistry(capacity=1)
         async with serve(monkeypatch, scene, model, storage, registry=restored) as (client, checks):
             assert (await client.get("/api/pending")).status_code == 503
+            # 1자리뿐인 등록부에서 새 제안이 복원을 기다리는 승인의 자리를 빼앗지 못한다.
+            with pytest.raises(ResourceReadError, match="unavailable"):
+                restored.register(owner, other_id, inputs_for(other))
             restored.register(owner, pid, inputs_for(scene))
             assert (await client.get("/api/pending")).json() == [view]
 
@@ -166,6 +185,139 @@ def test_live_proposal_registration_and_restart_keep_original_terms(monkeypatch)
 
     for change in ("windows", "source"):
         asyncio.run(asyncio.wait_for(scenario(change), 10))
+
+
+def test_registry_limits_count_restore_and_retired_keys_without_logging_ids(monkeypatch, caplog):
+    monkeypatch.setattr(check_registry, "_MAX_KEYS", 2)
+    scene = CheckExample()
+    owner, pid = scene.scope, scene.basis.proposal.proposal_id
+    original = inputs_for(scene)
+    restored = {(owner, pid)}
+    registry = ProposalRegistry(capacity=2)
+
+    def snapshot():
+        return scene.now(), restored.copy()
+
+    async def scenario():
+        registry.start(snapshot)
+        try:
+            registry.register(owner, uuid4(), original, expires_at=scene.now())
+            registry.collect()
+            with pytest.raises(ResourceReadError, match="unavailable"):
+                registry.register(owner, uuid4(), original)
+            registry.register(owner, pid, original, expires_at=scene.now())
+            assert registry.lookup(owner, pid) is original
+            restored.clear()
+            registry.collect()
+            with pytest.raises(ProposalNotRegistered):
+                registry.lookup(owner, pid)
+            with pytest.raises(ResourceReadError, match="unavailable"):
+                registry.register(owner, uuid4(), original)
+        finally:
+            registry.stop(snapshot)
+
+    asyncio.run(scenario())
+    assert "용량 90%" in caplog.text and caplog.text.count("누적 키 한도 90%") == 1
+    assert str(owner.user_id) not in caplog.text and str(pid) not in caplog.text
+
+
+def test_hold_capacity_is_reserved_before_admission_and_marker_writes(monkeypatch):
+    monkeypatch.setattr(check_requests, "MAX_PENDING_HOLDS", 1)
+    scene = CheckExample()
+    other = CheckExample("checkup", anchor=scene.now())
+    reads = [call("inspect_booking", "read"), call("check_availability", "free")]
+    model = script(reads, [proposal()], reads, [proposal()])
+
+    async def scenario():
+        async with serve(
+            monkeypatch, scene, model, checkpoint.memory_storage(), other_scene=other
+        ) as (client, checks):
+            pending, marker = Pause(), Pause()
+            reserve, save = checks.ledger.reserve, checks.ledger.save
+            hold = AsyncMock(wraps=scene.proposals.hold)
+            monkeypatch.setattr(scene.proposals, "hold", hold)
+
+            async def accepting(*args):
+                await pending()
+                return await reserve(*args)
+
+            async def marking(key, record, version):
+                if record["check"].get("hold_pending"):
+                    await marker()
+                return await save(key, record, version)
+
+            monkeypatch.setattr(checks.ledger, "reserve", accepting)
+            monkeypatch.setattr(checks.ledger, "save", marking)
+            request = body()
+
+            async def retry():
+                return await client.post(path(other), json=request, headers={"other": "1"})
+
+            attempt = asyncio.create_task(client.post(path(scene), json=body()))
+            async with pending:
+                assert (await retry()).status_code == 503 and checks.pending_count == 1
+            async with marker:
+                assert (await attempt).status_code == 202
+                assert (await retry()).status_code == 503
+                (run,) = checks.runs.values()
+                assert run.check.hold_ready and not run.check.hold_pending
+                hold.assert_not_awaited()
+            await run.worker
+            hold.assert_awaited_once()
+            assert run.approval and not run.check.hold_ready and not run.check.hold_pending
+            assert (await retry()).status_code == 202
+            second = next(r for r in checks.runs.values() if r is not run)
+            await second.worker
+            assert second.approval and not checks._holds and not checks._reserved_holds
+            scene.assert_read_only()
+            other.assert_read_only()
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def test_only_current_unsent_admission_can_initiate_hold_after_restart(monkeypatch):
+    monkeypatch.setattr(check_requests, "RECHECK_SECONDS", 0.01)
+
+    async def scenario(legacy):
+        scene, storage = CheckExample(), checkpoint.memory_storage()
+        model = script(
+            [call("inspect_booking", "read"), call("check_availability", "free")], [proposal()]
+        )
+        hold = AsyncMock(wraps=scene.proposals.hold)
+        monkeypatch.setattr(scene.proposals, "hold", hold)
+        async with serve(monkeypatch, scene, model, storage) as (client, checks):
+            before_marker = asyncio.Event()
+
+            async def interrupt(*args):
+                before_marker.set()
+                await asyncio.Future()
+
+            monkeypatch.setattr(checks, "_start_hold", interrupt)
+            assert (await client.post(path(scene), json=body())).status_code == 202
+            await before_marker.wait()
+            (run,) = checks.runs.values()
+            saved = await checks.ledger.body(run.id)
+            assert saved["check"]["version"] == 1 and saved["check"]["hold_ready"]
+        if legacy:
+            # PR #159에서는 전송 직후 중단된 경우에도 이 형태가 남는다.
+            del saved["check"]["hold_ready"]
+            await storage.store.aput(checkpoint.RUNS, str(run.id), saved)
+        async with serve(monkeypatch, scene, model, storage) as (_, checks):
+            restored = checks.runs[run.id]
+            if legacy:
+                await until(lambda: restored._slot is None)
+                hold.assert_not_awaited()
+                model.ainvoke.assert_not_awaited()
+                scene.proposals.add(
+                    scene.scope, scene.basis.model_copy(update={"hold_state": "accepted"})
+                )
+            await restored.worker
+            assert restored.approval and model.ainvoke.await_count == 2
+            assert hold.await_count == int(not legacy)
+            scene.assert_read_only()
+
+    for legacy in (True, False):
+        asyncio.run(asyncio.wait_for(scenario(legacy), 5))
 
 
 def test_two_devices_one_commit_and_result_after_restart(monkeypatch, engine):
@@ -222,7 +374,7 @@ def test_two_devices_one_commit_and_result_after_restart(monkeypatch, engine):
             await run.worker
             assert run.waiting and run.approval and invoke.await_count == 2
             key = identify_target(scene.scope, scene.target.refs)
-            assert run.check.selection.target_key == key and run.check.version == 3
+            assert run.check.selection.target_key == key and run.check.version == 4
             assert key == identify_target(
                 scene.scope, scene.target.refs.model_copy(update={"booking_ref": None})
             )
@@ -272,6 +424,55 @@ def test_two_devices_one_commit_and_result_after_restart(monkeypatch, engine):
     asyncio.run(asyncio.wait_for(scenario(), 12))
 
 
+def test_multiple_target_question_cannot_outlive_the_inspection(monkeypatch):
+    async def scenario(stage):
+        scene = CheckExample()
+        add_alternative(scene)
+        deadline = scene.resources.valid_until = scene.now() + timedelta(seconds=1)
+        model = script(
+            [call("inspect_booking", "read")],
+            [call("ask_user", "ask", question="일정", candidate_refs=["choice_1", "choice_2"])],
+        )
+        inspect_target = AsyncMock(wraps=scene.resources.inspect_target)
+        monkeypatch.setattr(scene.resources, "inspect_target", inspect_target)
+        inspect = scene.proposals.inspect
+        replies = model.ainvoke.side_effect
+
+        async def recheck(*args):
+            current = await inspect(*args)
+            if stage == "recheck" and inspect_target.await_count:
+                scene.clock = deadline
+            return current
+
+        async def reply(messages):
+            if stage == "question" and inspect_target.await_count:
+                scene.clock = deadline
+            return next(replies)
+
+        monkeypatch.setattr(scene.proposals, "inspect", recheck)
+        model.ainvoke.side_effect = reply
+        async with serve(monkeypatch, scene, model, checkpoint.memory_storage()) as (
+            client,
+            checks,
+        ):
+            assert (await client.post(path(scene), json=body())).status_code == 202
+            (run,) = checks.runs.values()
+            await run.worker
+            inspect_target.assert_awaited_once()
+            if stage == "valid":
+                assert run.pending_question.expires_at == deadline
+                assert len(run.pending_question.preview.options) == 2
+            else:
+                assert not run.pending_question and not run.waiting and not run.approval
+                assert not any("event: clarification" in event for event in run.events)
+                if stage == "recheck":
+                    assert "choice_1" not in str(model.ainvoke.await_args_list)
+            scene.assert_read_only()
+
+    for stage in ("valid", "recheck", "question"):
+        asyncio.run(asyncio.wait_for(scenario(stage), 5))
+
+
 def test_question_and_answer_survive_restart_without_grant(monkeypatch, engine):
     scene = CheckExample("checkup")
     add_alternative(scene)
@@ -290,8 +491,9 @@ def test_question_and_answer_survive_restart_without_grant(monkeypatch, engine):
             save = checks.ledger.save
 
             async def delayed(*args):
-                saving.set()
-                await release.wait()
+                if args[1].get("waiting") and args[1].get("clarification"):
+                    saving.set()
+                    await release.wait()
                 await save(*args)
 
             monkeypatch.setattr(checks.ledger, "save", delayed)
@@ -305,7 +507,7 @@ def test_question_and_answer_survive_restart_without_grant(monkeypatch, engine):
             release.set()
             await run.worker
             question = run.pending_question
-            assert question and run.check.version == 3
+            assert question and run.check.version == 4
             assert (await client.get("/api/pending")).json() == []
             assert (await checks.ledger.body(run.id))["check"]["approval_notice"] is None
 
@@ -329,7 +531,7 @@ def test_question_and_answer_survive_restart_without_grant(monkeypatch, engine):
             monkeypatch.setattr(checks, "tools_for", pause)
             assert (await client.post(address + "/answer", json=response)).status_code == 200
             await blocked.wait()
-            assert current.check.version == 4 and current.check.selection.account == scene.account
+            assert current.check.version == 5 and current.check.selection.account == scene.account
             assert model.ainvoke.await_count == 1
 
         async with serve(monkeypatch, scene, model, storage, source=source) as (client, checks):
@@ -352,7 +554,7 @@ def test_question_and_answer_survive_restart_without_grant(monkeypatch, engine):
             restored = checks.runs[run.id]
             await restored.worker
             assert restored.approval and restored.approval.approval_id == approval_id
-            assert restored.waiting and restored.approval and restored.check.version == 5
+            assert restored.waiting and restored.approval and restored.check.version == 6
             state = (await client.get(address)).json()["booking_state"]
             assert state["view_version"] == 4
             assert (await client.get("/api/pending")).json() == [state["current"]]
@@ -417,8 +619,8 @@ def test_unknown_receipt_and_wait_recover_without_resubmission(monkeypatch):
 
             async def lost_wait(*args):
                 await save(*args)
-                if args[1]["check"]["version"] == 2:
-                    return  # 최초 조회 범위 저장은 정상 응답한다.
+                if args[1]["check"]["version"] <= 3:
+                    return  # 보류 요청 표식과 최초 조회 범위 저장은 정상 응답한다.
                 writing.set()
                 raise TimeoutError
 
@@ -452,9 +654,9 @@ def test_unknown_receipt_and_wait_recover_without_resubmission(monkeypatch):
             assert not run.waiting and not checks.pending_count
             readable.set()
             await run.worker
-            assert run.pending_question and run.check.version == 3
+            assert run.pending_question and run.check.version == 4
             assert ledger.reserve.await_count == model.ainvoke.await_count == 1
-            assert ledger.save.await_count == 2  # 조회 범위와 질문을 각각 한 번씩 저장
+            assert ledger.save.await_count == 3  # 보류 표식, 조회 범위, 질문을 한 번씩 저장
             assert (await client.post(url, json=request)).json() == {"run_id": str(run.id)}
             # 답변 저장은 커밋됐으나 전이 확인이 불가능한 동안 취소한다.
             writing.clear()
@@ -476,7 +678,7 @@ def test_unknown_receipt_and_wait_recover_without_resubmission(monkeypatch):
             await run._commit
             closed = (await read(run.id))["closed_check"]
             # 답변 저장과 종료 뒤 그래프 정리로 내부 버전만 한 번 더 바뀐다.
-            assert run.closed_check.version == 5 and closed["version"] == 6
+            assert run.closed_check.version == 6 and closed["version"] == 7
             assert not closed["cleanup_pending"] and closed["result_version"] == 1
             assert closed["view_version"] == run.view_version
             assert not checks.runs and not checks.pending_count and not capacity.full
