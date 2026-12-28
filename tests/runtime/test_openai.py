@@ -102,6 +102,40 @@ def test_other_site_cannot_change_local_key(client):
     assert os.environ["OPENAI_API_KEY"] == "offline-test"
 
 
+def test_default_model_reads_requested_public_pages_once_with_row_limit(client, api, monkeypatch):
+    monkeypatch.setenv("PUBLIC_DATA_SEARCH", "keyword")
+    monkeypatch.setenv("PUBLIC_DATA_API_IDS", "15095047")
+    monkeypatch.setenv("PUBLIC_DATA_SERVICE_KEY", "fixture-only+key")
+    pages = []
+
+    def fetch(path, params):
+        pages.append(int(params["pageNo"]))
+        start = (pages[-1] - 1) * 5
+        return [{"floor": str(start + n + 1), "private": "ignored"} for n in range(7)]
+
+    monkeypatch.setattr("app.integration.connectors.public_data._get", fetch)
+    name = "kr_icn_parking"
+    sent, responses = api
+    responses.extend(
+        [
+            response(call(name)),
+            response(call(name, page=2) | {"call_id": "call_2", "id": "fc_2"}),
+            response(message("조회 완료")),
+        ]
+    )
+    start = client.post("/runs", json={"message": "인천공항 주차 현황 1~2페이지 알려줘"}).json()
+    result = stream_result(client.get(f"/runs/{start['run_id']}/events").text)
+    assert result["status"] == "completed" and pages == [1, 2]
+    (tool,) = [t for t in sent[0]["tools"] if t["name"] == name]
+    assert tool["parameters"]["properties"]["page"]["type"] == "integer"
+    records = [
+        json.loads(m["output"]) for m in sent[-1]["input"] if m["type"] == "function_call_output"
+    ]
+    assert [r["requested_page"] for r in records] == [1, 2]
+    assert [row for r in records for row in r["rows"]] == [{"floor": str(i)} for i in range(1, 11)]
+    assert "fixture-only+key" not in str(sent)
+
+
 def test_default_terra_round_trip_with_tool_and_usage(client, api):
     sent, responses = api
     info = client.get("/config")
