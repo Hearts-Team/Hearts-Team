@@ -126,6 +126,10 @@ def snapshot(data: WidgetData) -> WidgetSnapshot:
         if len(counts) == 2:
             day.extend([WidgetText(text="와 "), counts[1]])
         day.append(WidgetText(text="가 있어요."))
+        if data.google_calendar == "unavailable":
+            day.append(WidgetText(text=" Google 일정을 불러오지 못했어요."))
+        elif data.google_calendar == "expired":
+            day.append(WidgetText(text=" Google 일정을 다시 연결해 주세요."))
         widgets.append(Widget(id="today", layout="day", components=day))
     if "work" in data.available and (work := _rows(data, "work")):
         done = sum(row.completed is True for row in work)
@@ -137,7 +141,12 @@ def snapshot(data: WidgetData) -> WidgetSnapshot:
             target=CollectionTarget(kind="collection", id="work"),
         )
         widgets.append(Widget(id="assigned", layout="work", components=[progress]))
-    return WidgetSnapshot(version=data.version, updated_at=data.updated_at, widgets=widgets)
+    return WidgetSnapshot(
+        version=data.version,
+        updated_at=data.updated_at,
+        widgets=widgets,
+        google_calendar=data.google_calendar,
+    )
 
 
 def _authorize(data: WidgetData, widget_id: str, action: WidgetAction) -> None:

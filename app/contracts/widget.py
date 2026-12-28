@@ -14,6 +14,21 @@ Source = Literal["schedule", "task", "work"]
 Title = Annotated[NonBlank, Field(max_length=500)]
 Revision = Annotated[NonBlank, Field(max_length=200)]
 MAX_DRAFT_BODY = 4000
+GoogleStatus = Literal["disconnected", "connected", "unavailable", "expired"]
+
+
+class WidgetPreferences(Contract, frozen=True):
+    """명시한 우선순위만 저장한다. 빈 목록으로 초기화할 수 있다."""
+
+    revision: WidgetVersion
+    topics: tuple[Annotated[NonBlank, Field(max_length=50)], ...] = Field(max_length=20)
+
+    @model_validator(mode="after")
+    def check_topics(self) -> Self:
+        clean = {word.strip().casefold() for word in self.topics if word.isprintable()}
+        if len(clean) != len(self.topics):
+            raise ValueError("중복되거나 표시할 수 없는 선호어입니다.")
+        return self
 
 
 class WidgetRow(Contract, frozen=True):
@@ -58,6 +73,7 @@ class WidgetData(Contract, frozen=True):
     scope: Scope
     version: WidgetVersion
     updated_at: AwareDatetime
+    google_calendar: GoogleStatus = "disconnected"
     available: frozenset[Source]
     candidates: tuple[WidgetCandidate, ...]
     allow_create: StrictBool = False
@@ -142,6 +158,7 @@ class WidgetSnapshot(Contract):
     version: WidgetVersion
     updated_at: AwareDatetime
     widgets: list[Widget]
+    google_calendar: GoogleStatus = "disconnected"
 
 
 class WidgetDraft(Contract, frozen=True):

@@ -18,6 +18,7 @@ from app.contracts.widget import (
     WidgetForbidden,
     WidgetId,
     WidgetNotFound,
+    WidgetPreferences,
     WidgetSnapshot,
     WidgetUnavailable,
 )
@@ -29,7 +30,7 @@ widget_router = APIRouter(
     prefix="/widgets",
     tags=["채팅 위젯"],
     responses={
-        404: {"description": "위젯 미연결 또는 조회할 수 없는 대상"},
+        404: {"description": "조회할 수 없는 대상"},
         503: {"description": "키 저장소 또는 원본 확인 실패"},
     },
 )
@@ -41,7 +42,7 @@ STREAM_SECONDS = 180
 async def _widgets(request: Request) -> AsyncIterator[Widgets]:
     provider = request.app.state.widget_provider
     if provider is None:
-        raise HTTPException(404, "위젯이 연결되지 않았습니다.")
+        raise HTTPException(503, "위젯 저장소를 확인할 수 없습니다.")
     try:
         yield Widgets(provider, request.state.scope)
     except WidgetNotFound:
@@ -60,6 +61,20 @@ Session = Annotated[Widgets, Depends(_widgets)]
 @widget_router.get("", summary="현재 위젯 전체 조회")
 async def widgets(session: Session) -> WidgetSnapshot:
     return snapshot(await session.read())
+
+
+@widget_router.get("/preferences", summary="본인이 설정한 위젯 우선순위")
+async def read_preferences(session: Session) -> WidgetPreferences:
+    if not isinstance(session.provider, HeartsWidgets):
+        raise HTTPException(503, "선호 설정을 확인할 수 없습니다.")
+    return await session.provider.preferences(session.scope)
+
+
+@widget_router.put("/preferences", summary="위젯 제목에서 우선할 표현 변경")
+async def update_preferences(session: Session, body: WidgetPreferences) -> WidgetPreferences:
+    if not isinstance(session.provider, HeartsWidgets):
+        raise HTTPException(503, "선호 설정을 확인할 수 없습니다.")
+    return await session.provider.preferences(session.scope, body)
 
 
 @widget_router.put("/calendar", summary="이 계정의 Google 기본 일정 읽기 연결")

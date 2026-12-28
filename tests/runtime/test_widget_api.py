@@ -64,7 +64,7 @@ def _count(snapshot):
 def test_widgets_require_durable_storage(proxy, engine, monkeypatch):
     monkeypatch.delenv("RUNTIME_DATABASE_URL", raising=False)
     with _client(proxy) as client:
-        assert client.get(ROOT, headers=_key(client)).status_code == 404
+        assert client.get(ROOT, headers=_key(client)).status_code == 503
         paths = client.get(SCHEMA_PATH).raise_for_status().json()["paths"]
         assert ROOT in paths
 
@@ -95,10 +95,10 @@ def test_shared_widgets_use_postgres_and_isolate_calendar_access(
         monkeypatch.setattr(provider.http, "send", google)
         connected = client.put(calendar, headers=me | {"X-Calendar-Access-Token": "test-only"})
         assert connected.status_code == 200 and "test-only" not in connected.text
-        assert client.get(group, headers=other).status_code == 404
+        assert client.get(group, headers=other).json()["items"] == []
         assert client.get(group, headers=me).json()["items"] == []
         assert client.delete(calendar, headers=me).status_code == 200
-        assert client.get(group, headers=me).status_code == 404
+        assert client.get(group, headers=me).json()["items"] == []
     with _client(proxy) as client:
         assert _count(client.post(ACTIONS, headers=me, json=request).json()) == 1
         assert _count(client.get(ROOT, headers=other).json()) == 0
@@ -227,3 +227,123 @@ def test_widget_read_only_targets_and_invalid_changes(widgets):
         assert widgets.post(ACTIONS, headers=key, json=body).status_code == 422
     assert widgets.get(ROOT + "/items/invalid.id", headers=key).status_code == 422
     assert widgets.get(ROOT, headers=key).json()["version"] == before["version"]
+
+
+@pytest.mark.runtime_db
+def test_native_schedule_and_preferences_survive_without_external_accounts(
+    proxy, engine, reopen, monkeypatch
+):
+    monkeypatch.delenv("HEARTS_MEMORY", raising=False)
+    group = ROOT + "/collections/schedule"
+    prefs = ROOT + "/preferences"
+    uri = f"/api/calendar/events/{uuid4()}"
+    deadline = f"/api/calendar/events/{uuid4()}"
+    plan = {
+        "title": "목공 수업",
+        "window": {"start": "2034-04-16T13:00:00+09:00", "end": "2034-04-16T14:00:00+09:00"},
+        "inquiry": {
+            "destination": "테스트 수신처",
+            "phone_number": "02-000-0000",
+            "windows": [{"start": "2034-04-18T10:00:00+09:00", "end": "2034-04-18T12:00:00+09:00"}],
+        },
+    }
+
+    def now():
+        return datetime.fromisoformat("2034-04-16T09:00:00+09:00")
+
+    with _client(proxy) as client:
+        provider = client.app.state.widget_provider
+        provider.clock = now
+        me, other = [_key(client, uuid4().hex) for _ in range(2)]
+        first = client.get(ROOT, headers=me).raise_for_status().json()
+        assert first["google_calendar"] == "disconnected"
+        assert client.get(group, headers=me).json()["items"] == []
+        saved = client.put(uri, headers=me, json=plan).raise_for_status().json()
+        rows = client.get(group, headers=me).raise_for_status().json()["items"]
+        assert len(rows) == 1 and rows[0]["revision"] == saved["revision"]
+        key = rows[0]["id"]
+        assert client.get(ROOT + "/items/" + key, headers=other).status_code == 404
+        detail = client.get(ROOT + "/items/" + key, headers=me).raise_for_status()
+        assert detail.json()["subtitle"] == "13:00–14:00"
+        for hidden in ("테스트 수신처", "020000000", "2034-04-18", "inquiry"):
+            assert hidden not in detail.text
+        due = (
+            client.put(
+                deadline,
+                headers=me,
+                json={"title": "보고서 제출", "deadline": "2034-04-16T16:00:00+09:00"},
+            )
+            .raise_for_status()
+            .json()
+        )
+        snap = client.get(ROOT, headers=me).json()
+        assert snap["version"] > first["version"]
+        assert snap["widgets"][0]["components"][0]["short"] == "목공 수업"
+        assert [row["title"] for row in client.get(group, headers=me).json()["items"]] == [
+            "목공 수업",
+            "보고서 제출",
+        ]
+        assert client.get(group, headers=other).json()["items"] == []
+        initial = client.get(prefs, headers=me).json()
+        assert initial == {"revision": 0, "topics": []}
+        body = {"revision": 0, "topics": ["보고서"]}
+        preferred = client.put(prefs, headers=me, json=body).raise_for_status().json()
+        assert preferred["revision"] == 1
+        assert client.put(prefs, headers=me, json=body).json() == preferred
+        assert client.put(prefs, headers=me, json=initial).status_code == 409
+        assert client.get(prefs, headers=other).json() == initial
+        ranked = client.get(ROOT, headers=me).json()
+        assert ranked["version"] > snap["version"]
+        assert ranked["widgets"][0]["components"][0]["short"] == "보고서 제출"
+        assert client.get(prefs).status_code == 401
+
+        async def google(request, **kwargs):
+            return httpx.Response(
+                200,
+                request=request,
+                json={
+                    "items": [
+                        {
+                            "id": "outside",
+                            "status": "confirmed",
+                            "etag": "1",
+                            "summary": "회사 회의",
+                            "start": {"dateTime": "2034-04-16T15:00:00+09:00"},
+                            "end": {"dateTime": "2034-04-16T15:30:00+09:00"},
+                        }
+                    ]
+                },
+            )
+
+        monkeypatch.setattr(provider.http, "send", google)
+        linked = client.put(
+            ROOT + "/calendar", headers=me | {"X-Calendar-Access-Token": "test-only"}
+        ).json()
+        assert linked["google_calendar"] == "connected"
+        assert len(client.get(group, headers=me).json()["items"]) == 3
+    with _client(proxy) as client:
+        provider = client.app.state.widget_provider
+        provider.clock = now
+        restored = client.get(ROOT, headers=me).json()
+        assert restored["google_calendar"] == "expired"
+        assert client.get(prefs, headers=me).json() == preferred
+        assert len(client.get(group, headers=me).json()["items"]) == 2
+        assert (
+            client.delete(ROOT + "/calendar", headers=me).json()["google_calendar"]
+            == "disconnected"
+        )
+        assert len(client.get(group, headers=me).json()["items"]) == 2
+        assert (
+            client.delete(uri, headers=me, params={"revision": saved["revision"]}).status_code
+            == 204
+        )
+        assert client.get(ROOT + "/items/" + key, headers=me).status_code == 404
+        assert (
+            client.delete(deadline, headers=me, params={"revision": due["revision"]}).status_code
+            == 204
+        )
+        assert client.get(group, headers=me).json()["items"] == []
+        assert client.put(prefs, headers=me, json={"revision": 1, "topics": []}).json() == {
+            "revision": 2,
+            "topics": [],
+        }

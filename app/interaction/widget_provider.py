@@ -14,19 +14,23 @@ from zoneinfo import ZoneInfo
 import httpx
 from pydantic import SecretStr
 
-from app.contracts import Scope
+from app.contracts import Scope, TimeWindow
+from app.contracts.agenda import AgendaEntry
 from app.contracts.widget import (
     WidgetAction,
+    WidgetCandidate,
     WidgetConflict,
     WidgetData,
+    WidgetPreferences,
     WidgetUnavailable,
 )
+from app.integration.agenda import Agenda
 from app.integration.connectors.widget_calendar import INTERVAL, CalendarSession
 from app.integration.widget_store import WidgetRecord, load_record, save_record
 from app.memory import conversation
 from app.memory.store import MemoryStore
 from app.proactivity.widget_priority import IMMINENT, ordered
-from app.runtime.checkpoint import Storage
+from app.runtime.checkpoint import RuntimeStore, Storage
 from app.runtime.widget_work import work_items
 
 if TYPE_CHECKING:
@@ -34,6 +38,30 @@ if TYPE_CHECKING:
 
 SEOUL = ZoneInfo("Asia/Seoul")
 logger = logging.getLogger(__name__)
+
+
+def _appointment(entry: AgendaEntry, now: datetime, zone: ZoneInfo) -> WidgetCandidate:
+    if entry.window:
+        start = entry.window.start.astimezone(zone)
+        end = entry.window.end.astimezone(zone)
+        label = f"{start:%H:%M}–{end:%H:%M}"
+        if start.date() != end.date():
+            label = f"{start:%m/%d %H:%M}–{end:%m/%d %H:%M}"
+    else:
+        start = entry.deadline.astimezone(zone)
+        label = f"{start:%H:%M} 마감"
+    return WidgetCandidate(
+        id=f"calendar_{entry.event_id.hex}",
+        kind="schedule",
+        revision=str(entry.revision),
+        title=entry.title,
+        short=entry.title if len(entry.title) <= 32 else entry.title[:31] + "…",
+        subtitle=label,
+        body=label,
+        starts_at=start if start > now else None,
+        due_at=start,
+        focus=start > now,
+    )
 
 
 @dataclass
@@ -181,7 +209,17 @@ class HeartsWidgets:
         deadlines = [now + INTERVAL, midnight]
         available = {"task", "work"}
         items = [task.candidate() for task in record.tasks]
+        if isinstance(self.storage.store, RuntimeStore):
+            today = TimeWindow(start=datetime.combine(local.date(), time.min, zone), end=midnight)
+            entries = await Agenda(self.storage.store, scope).entries(today)
+            available.add("schedule")
+            for entry in entries:
+                candidate = _appointment(entry, now, zone)
+                items.append(candidate)
+                deadlines.extend([candidate.due_at - IMMINENT, candidate.due_at])
+        google_status = "expired" if record.google_linked else "disconnected"
         if calendar:
+            google_status = "connected" if calendar.events is not None else "unavailable"
             deadlines.extend([calendar.next_read, calendar.expires_at])
             if calendar.events is not None:
                 available.add("schedule")
@@ -202,7 +240,8 @@ class HeartsWidgets:
             version=record.version,
             updated_at=record.updated_at,
             available=available,
-            candidates=ordered(items, memories, now),
+            google_calendar=google_status,
+            candidates=ordered(items, memories, now, preferred=record.preferences.topics),
             allow_create=True,
         )
         # 집합의 순서는 프로세스마다 달라질 수 있다.
@@ -248,11 +287,34 @@ class HeartsWidgets:
         while screen.published <= after:
             await screen.changed.wait()
 
+    async def preferences(
+        self, scope: Scope, body: WidgetPreferences | None = None
+    ) -> WidgetPreferences:
+        screen = self._screen(scope)
+        async with screen.lock, self._source():
+            record = await load_record(self.storage.store, scope, self.clock())
+            current = record.preferences
+            if body is None:
+                return current
+            topics = tuple(word.strip() for word in body.topics)
+            if topics == current.topics:
+                return current
+            if body.revision != current.revision:
+                raise WidgetConflict
+            updated = WidgetPreferences(revision=current.revision + 1, topics=topics)
+            screen.data = None
+            # 화면 순서가 같아도 다른 기기에서 변경을 감지해야 한다.
+            await self._build(
+                scope, screen, record.model_copy(update={"preferences": updated, "fingerprint": ""})
+            )
+            return updated
+
     async def calendar(
         self, scope: Scope, access: SecretStr | None, zone: ZoneInfo = SEOUL
     ) -> WidgetData:
         screen = self._screen(scope)
         async with screen.lock, self._source():
+            record = await load_record(self.storage.store, scope, self.clock())
             if access is not None:
                 now = self.clock()
                 calendar = CalendarSession(access, zone, now + timedelta(hours=1))
@@ -261,4 +323,11 @@ class HeartsWidgets:
             else:
                 screen.calendar = None
             screen.data = None
-            return await self._refresh(scope, screen)
+            try:
+                return await self._build(
+                    scope, screen, record.model_copy(update={"google_linked": access is not None})
+                )
+            except BaseException:
+                # 연결 저장이 불확실하면 새 토큰과 예전 토큰 모두 폐기한다.
+                screen.calendar = None
+                raise

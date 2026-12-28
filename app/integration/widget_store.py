@@ -17,6 +17,7 @@ from app.contracts.widget import (
     WidgetCandidate,
     WidgetConflict,
     WidgetDraft,
+    WidgetPreferences,
     WidgetUnavailable,
     WidgetVersion,
 )
@@ -52,6 +53,8 @@ class WidgetRecord(Contract, frozen=True):
     updated_at: AwareDatetime
     fingerprint: str = ""
     tasks: tuple[Todo, ...] = ()
+    preferences: WidgetPreferences = WidgetPreferences(revision=0, topics=())
+    google_linked: bool = False
     receipts: dict[UUID, str] = Field(default_factory=dict)
 
     def apply(self, action: WidgetAction, digest: str) -> "WidgetRecord":

@@ -40,6 +40,7 @@ def test_widgets_only_use_the_api_key_group():
         "/widgets",
         "/widgets/events",
         "/widgets/calendar",
+        "/widgets/preferences",
         "/widgets/collections/today_tasks",
         "/widgets/items/T-1",
         "/widgets/today/actions",

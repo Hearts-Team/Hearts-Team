@@ -23,7 +23,11 @@ def _topics(text: str) -> set[str]:
 
 
 def ordered(
-    items: list[WidgetCandidate], memories: list[Memory], now: datetime
+    items: list[WidgetCandidate],
+    memories: list[Memory],
+    now: datetime,
+    *,
+    preferred: tuple[str, ...] = (),
 ) -> tuple[WidgetCandidate, ...]:
     topics = set()
     for memory in memories:
@@ -41,7 +45,9 @@ def ordered(
             priority = 0
         elif item.starts_at and item.starts_at <= now + IMMINENT:
             priority = 1
-        elif topics.intersection(_topics(item.title)):
+        elif any(
+            word.casefold() in item.title.casefold() for word in preferred
+        ) or topics.intersection(_topics(item.title)):
             priority = 2
         elif item.kind == "schedule":
             priority = 3

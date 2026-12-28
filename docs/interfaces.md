@@ -305,7 +305,7 @@ result = await runtime.run(task, on_event=events.append)
 [공용 개발 API](developer-api.md)의 `X-API-Key`로 결정한 `Scope`만 사용합니다.
 [공용 서버](../app/playground.py)는 [Runtime PostgreSQL](development.md#실행-상태-저장)이 설정되면
 [HeartsWidgets](../app/interaction/widget_provider.py)를 자동으로 연결합니다. 추가 마이그레이션은 없습니다.
-DB 미설정 시 404를 반환하며 [가상 제공자](../mocks/widgets.py)는 테스트에만 주입합니다.
+DB 미설정 시 503를 반환하며 [가상 제공자](../mocks/widgets.py)는 테스트에만 주입합니다.
 처음에는 빈 할 일 목록과 추가 동작을 제공합니다. 미완료 할 일은 다음 날에도 남습니다.
 
 | 경로 | 응답 |
@@ -315,6 +315,8 @@ DB 미설정 시 404를 반환하며 [가상 제공자](../mocks/widgets.py)는 
 | `GET /api/widgets/items/{item_id}` | 제목, 본문, 시각, 완료 여부, 허용한 행동과 현재 원본 버전 `revision` |
 | `POST /api/widgets/{widget_id}/actions` | 원본 변경을 확인한 뒤 200과 최신 위젯 전체 |
 | `GET /api/widgets/events` | 구독 직후와 변경 시 SSE로 `event: widgets_changed`와 `data: {"version":43}` 전송. 앱은 버전이 증가하면 다시 조회합니다. 15초마다 대기 신호를 보내고 최대 180초 뒤 재인증을 위해 연결을 닫습니다. |
+| `GET /api/widgets/preferences` | 본인이 지정한 선호어 `topics`와 `revision`. 처음에는 빈 목록과 0 |
+| `PUT /api/widgets/preferences` | 읽은 `revision`과 `topics` 전체를 전송. 각 50자 이하, 중복 없이 최대 20개. 비우면 초기화하고 다른 기기에서 먼저 수정했다면 409 |
 | `PUT /api/widgets/calendar` | Google 기본 캘린더를 읽기 전용으로 연결하고 최신 화면 반환 |
 | `DELETE /api/widgets/calendar` | 해당 소유자의 일정 연결·메모리 캐시를 해제하고 최신 화면 반환 |
 
@@ -324,11 +326,11 @@ DB 미설정 시 404를 반환하며 [가상 제공자](../mocks/widgets.py)는 
 [Google Calendar events.list](https://developers.google.com/workspace/calendar/api/v3/reference/events/list)의 `calendar.events.readonly` 권한을 사용합니다.
 시간대는 `?timezone=Asia/Seoul`처럼 지정합니다. 기본값은 서울입니다. 앱의 Google 로그인과 토큰 재발급 화면은 포함하지 않습니다.
 최초 연결과 이후 5분마다 오늘과 겹치는 일정을 다시 읽습니다. 반복 일정의 개별 항목을 조회하며 취소 건은 제외합니다.
-연결하지 않았거나 조회에 실패하면 일정 수를 감추고, 정상 조회 결과가 비어 있으면 0건입니다.
+[개인 일정](#개인-일정)에 등록한 오늘 일정과 마감은 항상 집계합니다. 원본의 문의처와 전화번호는 위젯에 포함하지 않습니다. 저장한 일정이 없으면 0건입니다. Google 일정은 연결 시 더해집니다. `google_calendar` 값은 `disconnected`, `connected`, `unavailable`, `expired` 중 하나입니다. Google 조회 실패나 재연결이 필요한 경우 화면에 안내하고 Hearts 일정 수는 계속 보여줍니다.
 앱을 닫아도 연결된 캘린더는 5분마다 조회합니다. 연결 해제, 접근 토큰 만료·권한 거부 확인, 서버 재시작 또는 연결 후 1시간이 지나면 다시 연결해야 합니다. 일정 연결이 없는 계정은 위젯을 10분간 사용하지 않으면 주기 작업을 멈추고 다음 요청 때 다시 시작합니다.
 
-1. `read(scope)`는 [WidgetData](../app/contracts/widget.py) 한 버전을 반환합니다. `next`(focus)는 승인·답변 대기, 30분 안에 시작하는 일정, 선호와 관련된 항목 순으로 최대 두 건과 할 일 수를 표시합니다. [선호 정렬](../app/proactivity/widget_priority.py)은 `HEARTS_MEMORY=1`일 때 본인에게 해당하며 유효한 우선순위·선호 표현과 제목의 공통 단어를 사용합니다. 기억을 읽지 못하면 상태와 시각으로 정렬합니다.
-2. `today`(day)는 오늘 일정과 남은 할 일을 집계합니다. `assigned`(work)는 진행 중인 업무와 오늘의 [활동 기록](../app/runtime/widget_work.py)을 사용합니다. 웹 검색·브라우저 탐색·공공데이터 조회·전화 발신의 도구 결과와 실행 상태가 모두 성공일 때만 완료입니다. 일반 답변과 가상 일정 조회만 있는 기록은 제외합니다.
+1. `read(scope)`는 [WidgetData](../app/contracts/widget.py) 한 버전을 반환합니다. `next`(focus)는 승인·답변 대기, 30분 안에 시작하는 일정, 선호와 관련된 항목 순으로 최대 두 건과 할 일 수를 표시합니다. [선호 정렬](../app/proactivity/widget_priority.py)은 위젯 설정에 지정한 표현을 제목에 포함한 항목을 먼저 보여줍니다. `HEARTS_MEMORY=1`일 때는 추가로 본인에게 해당하며 유효한 우선순위·선호 표현과 제목의 공통 단어를 사용합니다. 기억을 읽지 못하면 상태와 시각으로 정렬합니다.
+2. `today`(day)는 오늘 일정과 남은 할 일을 집계합니다. `assigned`(work)는 진행 중인 업무와 오늘의 [활동 기록](../app/runtime/widget_work.py)을 사용합니다. 일정 조회·웹 검색·브라우저 탐색·공공데이터 조회·전화 발신의 도구 결과와 실행 상태가 모두 성공일 때만 완료입니다. 일반 답변과 가상 일정 조회만 있는 기록은 제외합니다.
 3. 짧은 표시에는 `short` 또는 `title`을 사용합니다. 앱이 `accent`로 강조하고 `starts_at`이 있으면 남은 시간을 계산합니다. `target`은 항목 또는 목록의 ID입니다. ID는 영문·숫자·밑줄·하이픈 1~100자이며 계정 정보나 원본 URL을 넣지 않습니다. 본문과 문구는 일반 텍스트입니다.
 4. 위젯을 사용 중인 계정마다 5분 주기와 자정·일정 임박·시작·선호 만료 시각 중 가장 이른 때 다시 계산합니다. 직접 수정과 실행 상태·대화 기억 변경은 즉시 갱신합니다. 본문·권한만 달라져도 `version`을 올립니다. 같은 범위에서 재시작 후에도 단조 증가하는 정수(0~2⁵³−1)를 사용합니다. 저장이 끝나면 SSE 구독에 알립니다. 앱이 닫힌 상태의 기기 푸시는 보내지 않습니다.
 

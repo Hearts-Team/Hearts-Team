@@ -252,6 +252,8 @@ def install_playground(
                     {"detail": "같은 출처에서만 요청할 수 있습니다."}, status_code=403
                 )
             response = await authenticated(request, call_next, ("local", "local"))
+        if response.status_code == 422 and request.url.path.startswith("/api/widgets"):
+            response = JSONResponse({"detail": "위젯 요청을 확인하세요."}, status_code=422)
         if response.status_code == 422 and request.url.path.startswith("/api/calendar/events"):
             response = JSONResponse({"detail": "일정과 문의 정보를 확인하세요."}, status_code=422)
         response.headers["Cache-Control"] = "no-store"
