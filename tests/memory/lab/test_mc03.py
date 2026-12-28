@@ -349,17 +349,9 @@ def test_unsupported_and_expired_events_are_reported(play):
     assert finding["event_ids"] == [uid("A")]
 
 
-FAULTY = """
-import pathlib, sys
-from tools.memory_lab import worker
-{patch}
-worker.main()
-"""
-
-
 def faulty(monkeypatch, patch):
-    code = FAULTY.format(patch=patch)
-    monkeypatch.setattr(replay, "WORKER", (sys.executable, "-c", code))
+    code = "import pathlib, sys\nfrom tools.memory_lab import worker\n" + patch
+    monkeypatch.setattr(replay, "_PATCH", code)
 
 
 @pytest.mark.memory_db

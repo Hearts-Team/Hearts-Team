@@ -1,7 +1,9 @@
 """Runtime 공통 픽스처와 제안 확인 시험의 저장 기록 정리."""
 
 import asyncio
+import copy
 import os
+import shutil
 from unittest.mock import AsyncMock
 
 import httpx
@@ -74,17 +76,58 @@ def proxy(monkeypatch):
     return shared_proxy(monkeypatch)
 
 
-@pytest.fixture
-def engine(monkeypatch, tmp_path):
-    import sqlalchemy as sa
+@pytest.fixture(scope="session")
+def _keys_template(tmp_path_factory):
     from alembic import command
     from alembic.config import Config
 
-    url = f"sqlite:///{tmp_path}/keys.db"
+    template = tmp_path_factory.mktemp("keys") / "template.db"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("MIGRATION_DATABASE_URL", f"sqlite:///{template}")
+        command.upgrade(Config("alembic.ini"), "head")
+    return template
+
+
+@pytest.fixture(scope="session")
+def _reuse_schema():
+    """라우터 구성이 같은 앱은 처음 만든 API 명세를 함께 쓴다. 구성이 다르면 실제로 만든다."""
+    from fastapi.routing import iter_route_contexts
+
+    from app.developer_openapi import developer_schema
+
+    built = {}
+
+    def source(route):
+        endpoint = route.endpoint
+        if "<locals>" in endpoint.__qualname__:
+            # 앱을 만들 때마다 새로 정의하는 함수는 이름과 응답 모델로 구별한다.
+            return endpoint.__module__, endpoint.__qualname__, id(route.response_model)
+        return id(route.original_route)
+
+    def schema(api):
+        key = tuple(
+            (route.path_format, frozenset(route.methods), source(route))
+            for route in iter_route_contexts(api.routes)
+        )
+        if key not in built:
+            # id가 다른 객체에 다시 쓰이지 않도록 라우터도 보관한다.
+            built[key] = api, developer_schema(api)
+        return copy.deepcopy(built[key][1])
+
+    return schema
+
+
+@pytest.fixture
+def engine(monkeypatch, tmp_path, _keys_template, _reuse_schema):
+    import sqlalchemy as sa
+
+    # 표를 지우는 시험도 있어 마이그레이션이 끝난 빈 DB만 복사한다.
+    path = shutil.copyfile(_keys_template, tmp_path / "keys.db")
+    url = f"sqlite:///{path}"
     monkeypatch.setenv("MIGRATION_DATABASE_URL", url)
-    command.upgrade(Config("alembic.ini"), "head")
     store = sa.create_engine(url)
     monkeypatch.setattr("app.playground.key_database", lambda: store)
+    monkeypatch.setattr("app.playground.developer_schema", _reuse_schema)
     try:
         yield store
     finally:

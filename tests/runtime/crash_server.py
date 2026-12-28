@@ -8,6 +8,7 @@ import signal
 import socket
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import cache
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -119,9 +120,8 @@ def decision_app(pipe, calls, cut):
     return app
 
 
-def serve(pipe, calls, cut, app_factory):
+def serve(pipe, calls, cut, app_factory, url):
     """별도 프로세스에서 실제 승인 API와 시작 시 복원 경로를 사용한다."""
-    url = os.environ[db.TEST_URL]
     os.environ.clear()
     os.environ["RUNTIME_DATABASE_URL"] = url
     app = app_factory(pipe, calls, cut)
@@ -132,11 +132,33 @@ def serve(pipe, calls, cut, app_factory):
         uvicorn.Server(uvicorn.Config(app, log_level="error")).run(sockets=[sock])
 
 
+@cache
+def _server_context():
+    if "forkserver" not in multiprocessing.get_all_start_methods():
+        return multiprocessing.get_context("spawn")
+
+    ctx = multiprocessing.get_context("forkserver")
+    # runs와 playground는 import 중에 transport가 PREVIEW_SOCKET_DIR를 읽어 미리 올리지 않는다.
+    ctx.set_forkserver_preload(
+        [
+            "pytest",
+            "uvicorn",
+            "app.core.developer_keys",
+            "app.runtime.checkpoint",
+            "app.runtime.check_execution",
+            "app.interaction.phone",
+        ]
+    )
+    return ctx
+
+
 @contextmanager
 def server(calls, cut=None, *, app_factory=decision_app):
-    ctx = multiprocessing.get_context("spawn")
+    ctx = _server_context()
+    # forkserver가 처음 물려받은 환경 대신 현재 worker의 DB를 전달한다.
+    database = os.environ[db.TEST_URL]
     receiver, sender = ctx.Pipe(duplex=False)
-    process = ctx.Process(target=serve, args=(sender, calls, cut, app_factory))
+    process = ctx.Process(target=serve, args=(sender, calls, cut, app_factory, database))
     process.start()
     sender.close()
     try:

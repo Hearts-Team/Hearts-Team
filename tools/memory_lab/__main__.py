@@ -16,6 +16,12 @@ def seq_of_case(value: str) -> tuple[str, int]:
     return case_id, int(seq)
 
 
+def positive(value: str) -> int:
+    if not value.isdecimal() or not int(value):
+        raise argparse.ArgumentTypeError("1 이상의 정수를 적으세요.")
+    return int(value)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m tools.memory_lab", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -45,6 +51,13 @@ def main(argv: list[str] | None = None) -> int:
     for name, text in (("up", "켜고 접속 정보를 저장한다"), ("down", "DB와 볼륨을 지운다")):
         actions.add_parser(name, help=text).add_argument("--state", type=Path, required=True)
     test = actions.add_parser("test", help="새 DB에서 pytest를 실행하고 지운다")
+    test.add_argument(
+        "--workers",
+        type=positive,
+        default=1,
+        metavar="N",
+        help="DB를 N개 켜고 시험을 나눠 실행한다",
+    )
     test.add_argument("pytest", nargs=argparse.REMAINDER, metavar="-- PYTEST_ARGS")
 
     args = parser.parse_args(argv)
@@ -77,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
             removed = db.remove(args.state)
             print("시험 DB를 지웠습니다." if removed else "지울 시험 DB가 없습니다.")
         else:
-            return db.run_tests(args.pytest[args.pytest[:1] == ["--"] :])
+            return db.run_tests(args.pytest[args.pytest[:1] == ["--"] :], args.workers)
     except (Violation, db.LabError) as error:
         print(error, file=sys.stderr)
         return 2

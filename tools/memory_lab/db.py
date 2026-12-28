@@ -10,9 +10,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import NamedTuple
@@ -26,6 +28,8 @@ DATABASE = "hearts_memory_lab"
 ROLE = "hearts_lab"
 TEST_URL = "HEARTS_TEST_DATABASE_URL"
 TEST_STATE = "HEARTS_LAB_STATE"
+# [주소, 상태 폴더]의 JSON 목록. tests/conftest.py에서 xdist 작업자마다 자기 몫만 꺼낸다.
+TEST_WORKERS = "HEARTS_LAB_WORKERS"
 READY_SECONDS = 60
 # 처음에는 이미지를 내려받는다.
 DOCKER_SECONDS = 300
@@ -34,6 +38,10 @@ STOP_SECONDS = 30
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 LOCK = 0x48454152  # 한 DB에서 재생을 하나만 실행하게 하는 잠금 번호
 MARKER = "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = "
+# 여러 DB를 함께 켜다 멈출 때 다른 스레드가 실행 중인 docker 명령까지 끝낸다.
+_gate = threading.Lock()
+_calls: set[subprocess.Popen] = set()
+_cancelled = threading.Event()
 
 
 class LabError(RuntimeError):
@@ -130,9 +138,12 @@ def up(state: Path) -> str:
     return f"켰습니다. 접속 정보: source {shlex.quote(str(state / 'lab.env'))}"
 
 
-def run_tests(args: Sequence[str]) -> int:
-    """새 DB를 켜고 pytest를 실행한 뒤 지운다. 건너뛴 시험이 있으면 실패로 끝낸다."""
-    state = Path(tempfile.mkdtemp(prefix="hearts-lab-"))
+def run_tests(args: Sequence[str], workers: int = 1) -> int:
+    """새 DB를 켜고 pytest를 실행한 뒤 지운다. 건너뛴 시험이 있으면 실패로 끝낸다.
+
+    workers가 2 이상이면 그 수만큼 DB를 켜고 xdist 작업자마다 하나씩 맡긴다.
+    """
+    states = [Path(tempfile.mkdtemp(prefix="hearts-lab-")) for _ in range(workers)]
     previous = {number: signal.getsignal(number) for number in STOP_SIGNALS}
 
     def stop_once(number: int, frame: object) -> None:
@@ -146,30 +157,99 @@ def run_tests(args: Sequence[str]) -> int:
         if handler != signal.SIG_IGN:
             signal.signal(number, stop_once)
     try:
-        env = child_env() | {TEST_URL: start(state), TEST_STATE: str(state)}
-        report = state / "tests.xml"
+        parallel = []
+        if workers == 1:
+            url = _start_disposable(states[0])
+            env = child_env() | {TEST_URL: url, TEST_STATE: str(states[0])}
+        else:
+            labs = [[url, str(state)] for url, state in zip(_start_all(states), states)]
+            env = child_env() | {TEST_WORKERS: json.dumps(labs)}
+            # 죽은 작업자를 대신할 새 작업자에게는 맡길 DB가 없으므로 다시 띄우지 않는다.
+            parallel = ["-n", str(workers), "--dist", "worksteal", "--max-worker-restart=0"]
+        report = states[0] / "tests.xml"
         # pyproject.toml은 DB가 필요한 시험을 제외한다. 여기서는 그 조건을 푼다.
-        command = [sys.executable, "-m", "pytest", "-q", "-m", "", f"--junitxml={report}", *args]
-        code = _run_group(command, env)
-        skipped = code == 0 and len(ET.parse(report).findall(".//skipped"))
-        if skipped:
-            print(f"실행하지 않은 시험이 {skipped}개 있어 실패로 처리합니다.", file=sys.stderr)
-            return 1
+        command = [sys.executable, "-m", "pytest", "-q", "-m", "", f"--junitxml={report}"]
+        code = _run_group([*command, *parallel, *args], env)
+        if code == 0:
+            results = ET.parse(report)
+            if skipped := len(results.findall(".//skipped")):
+                print(f"실행하지 않은 시험이 {skipped}개 있어 실패로 처리합니다.", file=sys.stderr)
+                return 1
+            # 시험을 나누기 전에 작업자가 죽으면 xdist는 하나도 실행하지 않고 0으로 끝날 수 있다.
+            if parallel and results.find(".//testcase") is None:
+                print("실행한 시험이 없어 실패로 처리합니다.", file=sys.stderr)
+                return 1
         return code
     finally:
-        # 지우지 못하면 기록을 남겨 db down으로 다시 지울 수 있게 한다.
+        try:
+            _remove_all(states)
+        finally:
+            for number, handler in previous.items():
+                signal.signal(number, handler)
+
+
+def _start_disposable(state: Path) -> str:
+    """시험이 끝나면 지울 DB를 켠다. 디스크 기록을 기다리지 않아 빠르다.
+
+    db up과 Playground의 DB는 껐다 켜며 계속 쓰므로 설정을 바꾸지 않는다.
+    """
+    url = start(state)
+    if lab := _load(state):
+        _admin(
+            lab,
+            """
+            ALTER SYSTEM SET fsync = off;
+            ALTER SYSTEM SET synchronous_commit = off;
+            ALTER SYSTEM SET full_page_writes = off;
+            SELECT pg_reload_conf();
+            """,
+        )
+    return url
+
+
+def _start_all(states: Sequence[Path]) -> list[str]:
+    """DB를 동시에 켠다. 하나라도 실패하거나 중단되면 나머지도 멈춘 뒤 돌아간다."""
+    pool = ThreadPoolExecutor(len(states))
+    try:
+        with pool:
+            try:
+                jobs = [pool.submit(_start_disposable, state) for state in states]
+                for job in as_completed(jobs):
+                    job.result()
+                return [job.result() for job in jobs]
+            except BaseException:
+                with _gate:
+                    _cancelled.set()
+                    # SIGKILL은 docker만 끝내고 compose를 남길 수 있어 SIGTERM을 보낸다.
+                    for process in _calls:
+                        process.terminate()
+                raise
+    finally:
+        # 기다리는 도중 신호를 받아도 스레드가 모두 끝나야 지운 DB를 다시 켜지 않는다.
+        pool.shutdown()
+        _cancelled.clear()
+
+
+def _remove_all(states: Sequence[Path]) -> None:
+    """하나를 지우지 못해도 나머지를 지운다. 지우지 못한 DB는 기록을 남겨 db down으로 지운다."""
+    failure, removed = None, []
+    for state in states:
         try:
             remove(state)
-        except BaseException:
+        except BaseException as error:
             print(
                 f"시험 DB가 남아 있을 수 있습니다. db down --state {state}로 다시 지우세요.",
                 file=sys.stderr,
             )
-            raise
-        finally:
-            for number, handler in previous.items():
-                signal.signal(number, handler)
-        shutil.rmtree(state)
+            failure = failure or error
+        else:
+            removed.append(state)
+    try:
+        for state in removed:
+            shutil.rmtree(state)
+    finally:
+        if failure:
+            raise failure
 
 
 def _run_group(command: Sequence[str], env: dict[str, str]) -> int:
@@ -188,9 +268,10 @@ def _run_group(command: Sequence[str], env: dict[str, str]) -> int:
 
 
 def child_env() -> dict[str, str]:
-    """다른 DB의 주소와 pytest 조건을 물려주지 않는다."""
-    dropped = {"RUNTIME_DATABASE_URL", TEST_URL, TEST_STATE, "PYTEST_ADDOPTS"}
-    return {k: v for k, v in os.environ.items() if k not in dropped and not k.startswith("PG")}
+    """다른 DB의 주소와 pytest 조건, xdist 작업자 정보를 물려주지 않는다."""
+    dropped = {"RUNTIME_DATABASE_URL", TEST_URL, TEST_STATE, TEST_WORKERS, "PYTEST_ADDOPTS"}
+    prefixes = ("PG", "PYTEST_XDIST_")
+    return {k: v for k, v in os.environ.items() if k not in dropped and not k.startswith(prefixes)}
 
 
 def stop(state: Path) -> None:
@@ -353,14 +434,7 @@ def _compose(lab: Lab, *args: str, **options) -> str | None:
 def _docker(*args: str, check: bool = True, input: str = "", **options) -> str | None:
     """표준 출력을 반환한다. check가 False이면 실패를 None으로 알린다."""
     try:
-        done = subprocess.run(
-            ["docker", *args],
-            input=input,
-            capture_output=True,
-            text=True,
-            timeout=DOCKER_SECONDS,
-            **options,
-        )
+        done = _call(["docker", *args], input, **options)
     except subprocess.TimeoutExpired as error:
         raise LabError("Docker 명령이 제한 시간 안에 끝나지 않았습니다.") from error
     except FileNotFoundError as error:
@@ -370,3 +444,26 @@ def _docker(*args: str, check: bool = True, input: str = "", **options) -> str |
     if check:
         raise LabError(f"Docker 명령이 실패했습니다.\n{done.stderr.strip()}")
     return None
+
+
+def _call(command: Sequence[str], input: str, **options) -> subprocess.CompletedProcess[str]:
+    """subprocess.run과 같지만 _start_all이 다른 스레드에서 끝낼 수 있다."""
+    pipe = subprocess.PIPE
+    with _gate:
+        if _cancelled.is_set():
+            raise LabError("시험 DB 준비를 중단했습니다.")
+        process = subprocess.Popen(
+            command, stdin=pipe, stdout=pipe, stderr=pipe, text=True, **options
+        )
+        _calls.add(process)
+    try:
+        with process:
+            try:
+                stdout, stderr = process.communicate(input, timeout=DOCKER_SECONDS)
+            except BaseException:
+                process.kill()
+                raise
+    finally:
+        with _gate:
+            _calls.discard(process)
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
