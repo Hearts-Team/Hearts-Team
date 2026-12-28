@@ -1548,7 +1548,7 @@ class Run:
                     logger.warning("승인 실행 기록 대조 필요 (%s)", type(exc).__name__)
                 return
             self.trace.raise_if_stopped()
-            calculation = None
+            calculation = value = None
             if self.check is None:
                 if reason := await self._unsafe_checkpoint():
                     await self._finish(TaskStatus.FAILED, reason)
@@ -1637,6 +1637,7 @@ class Run:
                         save=self._save_memory,
                         throttle_delays=BEDROCK_THROTTLE_DELAYS,
                         calculation=calculation,
+                        clock=self.now if calculation is not None else conversation.now,
                     )
                     context = turn.context
                     if turn.evidence is not None:
@@ -1645,6 +1646,9 @@ class Run:
                     await self._memory_failed(exc)
                     return
                 self.trace.raise_if_stopped()
+                if value is not None and not context.memories:
+                    await self._finish(TaskStatus.COMPLETED, value)
+                    return
             elif self.check is None and self.memory_note is not None and conversation.enabled():
                 memory = MemoryInput(
                     self.storage.store,

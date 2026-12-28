@@ -283,56 +283,6 @@ uv run --locked python -S -m tools.memory_lab compare-efficiency \
 - 청구 내역에 맞춘 비용은 10억분의 1달러, 공수는 참여자별 시간을 합한 분 단위입니다. 준비와 이전은 한 번만 배분하고, 추정 비용·자동화 실행 시간을 실비·인시 대신 쓰지 않습니다. 도구는 청구 원본이나 검수 서명의 진위를 확인하지 않습니다. 입력에 대화·영수증·계정 정보는 넣지 않습니다.
 - `product.metrics`의 `tokens`, `wall_p95_us`, `billed_usd`와 `maintenance.metrics.person_minutes`에서 합계 또는 p95의 전후 값, 비율, 95% 구간, 판정과 사유를 확인합니다. 전부 `met`이면 종료 코드 0, 미달·보류·기각은 1, 잘못된 파일은 2입니다. `scope: product_and_person_minutes`는 제품 세 항목과 유지보수 공수만 뜻합니다. 개발 도구의 토큰·시간·비용이나 MC-50의 제품 합격을 판정하지 않습니다.
 
-### 제품과 유지보수 효율 비교
-
-[실험 설계](memory-experiments.md#효율-판정)에 따라 실행 전에 계획을 고정하고 기준과 후보를 같은 조건으로 측정합니다. 다음 명령은 저장소 밖의 JSON 세 개를 비교합니다. 모델이나 DB에 접속하지 않습니다.
-
-```bash
-uv run --locked python -S -m tools.memory_lab compare-efficiency \
-  --plan "$HOME/memory-lab/plan.json" --before "$HOME/memory-lab/before.json" \
-  --after "$HOME/memory-lab/after.json"
-```
-
-아래는 형식만 보여 주는 가상 자료입니다. 한 쌍은 표본 부족으로 판정을 보류합니다. 계획의 `conditions_hash`는 입력·순서·시계·설정·판정 조건을 고정한 64자리 소문자 16진수입니다. `product`와 `maintenance`는 사례별로 묶어서 뽑을 단위를 지정합니다. 같은 사람의 반복 또는 같은 담당자·문제의 반복은 같은 단위입니다. 각 집단에 독립 단위가 20개 이상 필요하며, 표본 수와 꼬리 지연 추정이 타당한지 따로 검증한 뒤에만 `sample_validated`를 `true`로 둡니다.
-
-```json
-{
-  "conditions_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "before": "rev1", "after": "rev2", "seed": 42, "sample_validated": false,
-  "product": {"p1": "person1"}, "maintenance": {"m1": "worker_problem1"}
-}
-```
-
-두 결과 파일은 같은 형식입니다. 각 `revision`에는 계획에 정한 해당 버전을 씁니다. 아래 수치는 음수가 아닌 정수입니다.
-
-```json
-{
-  "conditions_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "revision": "rev1",
-  "product": {
-    "p1": {
-      "quality": "pass", "safe": true, "complete": true, "wall_us": 1000000,
-      "request_ledger": {"r1": 2},
-      "bedrock": [{"run_key": "r1", "input_tokens": 800, "output_tokens": 200, "total_requests": 2, "retries": 1}],
-      "billed_nano_usd": {"setup": 0, "migration": 0, "model": 800, "other": 200}
-    }
-  },
-  "maintenance": {
-    "m1": {
-      "quality": "pass", "safe": true, "complete": true,
-      "person_minutes": {"setup": 1, "migration": 1, "implementation": 4, "review": 1,
-                         "rework": 1, "recovery": 1, "operations": 1}
-    }
-  }
-}
-```
-
-- `wall_us`는 대기까지 포함한 업무 시작부터 끝까지의 마이크로초입니다. 예를 들어 1.490밀리초는 1490입니다. 밀리초 정수로 반올림하지 않습니다.
-- 전송이 있는 Run마다 결과 파일 안에서 유일한 가상 `run_key`를 붙입니다. `request_ledger`는 최종 요약이 아니라 독립적인 전송 기록에서 실패·취소·재시도를 포함해 Run별로 센 건수입니다. 동일 전송의 중복 로그는 한 번만 셉니다. 전송 기록을 확인할 수 없으면 `null`로 둡니다. Run이나 전송 횟수가 `bedrock`과 다르면 제품 판정을 보류합니다.
-- `bedrock`에는 최종 `summary.bedrock`에서 예시의 수치만 뽑아 한 번씩 넣습니다. 재개 전의 누계·재시도·캐시 토큰을 다시 더하지 않습니다. 전송이 없고 모델 청구액이 0임을 별도로 확인했을 때만 `"request_ledger": {}, "bedrock": [], "no_requests": true`를 씁니다. 취소·실패한 요청의 사용량을 모르면 `null`로 남깁니다.
-- 청구 내역에 맞춘 비용은 10억분의 1달러, 공수는 참여자별 시간을 합한 분 단위입니다. 준비와 이전은 한 번만 배분하고, 추정 비용·자동화 실행 시간을 실비·인시 대신 쓰지 않습니다. 도구는 청구 원본이나 검수 서명의 진위를 확인하지 않습니다. 입력에 대화·영수증·계정 정보는 넣지 않습니다.
-- `product.metrics`의 `tokens`, `wall_p95_us`, `billed_usd`와 `maintenance.metrics.person_minutes`에서 합계 또는 p95의 전후 값, 비율, 95% 구간, 판정과 사유를 확인합니다. 전부 `met`이면 종료 코드 0, 미달·보류·기각은 1, 잘못된 파일은 2입니다. `scope: product_and_person_minutes`는 제품 세 항목과 유지보수 공수만 뜻합니다. 개발 도구의 토큰·시간·비용이나 MC-50의 제품 합격을 판정하지 않습니다.
-
 ## 실제 Gmail 수집 확인 (로컬)
 개발자 컴퓨터에서 테스트 전용 Gmail 계정으로 새 메일이 Event가 되는지 확인합니다. 서버에는 아직 토큰을 저장하지 않습니다.
 
@@ -753,7 +703,7 @@ HEARTS_LLM_MODELS='{"memory_select":"luna","memory_extract":"luna"}'
 
 - 상위 판단에서 Terra를 한 번 사용하면 그 실행의 남은 판단과 음성 최종 답변은 Terra가 맡습니다. Luna에서 Terra로의 전환은 최대 한 번입니다. 승인·추가 질문 후 재개할 때도 전환 지점을 유지합니다. 요청 제한이나 오류는 기존 재시도 정책을 따릅니다.
 - `HEARTS_LLM_MODELS`에서 `chat`, `tool_select`, `answer`, `phone_draft`는 `luna` 또는 `openai`로 지정할 수 있습니다. `reason`과 `synthesize`는 `openai`로 고정합니다. 역할 설정이 없으면 기억 선택·추출은 Terra, 브라우저 판단은 Nova 2 Lite, 메일 판단은 기존 Bedrock 모델을 유지합니다.
-- 별도 제약이 없는 새 텍스트 실행에서 `17 × 0 = ?`처럼 0 이상 12자리 이하 정수 두 개를 더하거나 빼거나 곱하는 식만 있으면 저장·삭제 판단과 공공데이터 후보 검색을 생략합니다. Memory가 꺼져 있거나 같은 Scope에 유효한 기억이 없으면 모델 없이 계산합니다. 유효한 기억이 있으면 한 번 조회한 목록에서 필요한 기억을 골라 표기 선호 등을 답변에 반영합니다. 조회나 선택이 실패하면 답하지 않습니다. 저장이나 삭제 요청을 덧붙인 문장과 중단 후 재개는 이 경로를 쓰지 않습니다.
+- 별도 제약이 없는 새 텍스트 실행에서 `17 × 0 = ?`처럼 0 이상 12자리 이하 정수 두 개를 더하거나 빼거나 곱하는 식만 있으면 저장·삭제 판단과 공공데이터 후보 검색을 생략합니다. Memory가 꺼져 있거나 같은 Scope에 유효한 기억이 없으면 모델 없이 계산합니다. SDK 준비 뒤에도 처음 읽은 기억의 키와 버전을 다시 확인합니다. 유효한 기억 중 답변에 쓸 것이 있으면 표기 선호 등을 반영하고, 없으면 서버에서 계산합니다. 조회나 선택이 실패하면 답하지 않습니다. 저장이나 삭제 요청을 덧붙인 문장과 중단 후 재개는 이 경로를 쓰지 않습니다.
 - [지원하는 한 요일의 가상 일정](../app/runtime/demo.py)만 묻는 새 텍스트 실행은 Memory가 꺼져 있고 별도 제약이 없을 때만 공공데이터 후보 검색을 생략합니다. 첫 판단에서 일정 도구 하나만 실행하고 요청한 요일·인자·확정 결과가 일치하면 최종 문구를 코드로 만듭니다. 여러 요청, 불완전한 결과, 승인이나 추가 질문을 거친 경우에는 모델이 후속 작업을 판단합니다.
 - `summary.model_calls`는 상위 판단 횟수입니다. 전송이 있으면 `summary.bedrock.roles`와 `summary.bedrock.models`에서 역할과 실제 모델별 집계를 확인하세요. 로컬 검증은 `uv run --locked pytest -q -m "not runtime_db" tests/runtime/test_routing.py`로 실행합니다. 모의 전송으로 호출 횟수와 경로를 확인하며 실제 모델의 품질·지연·요금은 따로 측정해야 합니다.
 

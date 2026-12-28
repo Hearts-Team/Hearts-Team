@@ -60,6 +60,13 @@ class WaitBudget:
 
 
 _current: ContextVar[WaitBudget | None] = ContextVar("bedrock_wait", default=None)
+_receiving: ContextVar[Callable | None] = ContextVar("openai_response", default=None)
+
+
+async def track_http_response(response) -> None:
+    """HTTPX는 응답 본문을 읽기 전, 자동으로 닫기 전에 이 훅을 부른다."""
+    if receiving := _receiving.get():
+        receiving(response)
 
 
 async def verify_evidence() -> None:
@@ -237,6 +244,11 @@ class BedrockLimiter:
         loop = asyncio.get_running_loop()
         pending: asyncio.Future | None = None
         interrupted: asyncio.Future | None = None
+        http_response = None
+
+        def received(response):
+            nonlocal http_response
+            http_response = response
 
         async def close_after_read(read: asyncio.Future, stream) -> None:
             if not read.done():
@@ -248,13 +260,27 @@ class BedrockLimiter:
             if closing:
                 interrupted = pending
             before = loop.time()
-            pending = asyncio.ensure_future(call)
+            if cancellable and http_response is None:
+                # 응답을 여는 태스크에만 연결한다. 조각 사이의 소비자에게 문맥을 남기지 않는다.
+                token = _receiving.set(received)
+                try:
+                    pending = asyncio.ensure_future(call)
+                finally:
+                    _receiving.reset(token)
+            else:
+                pending = asyncio.ensure_future(call)
             try:
                 return await asyncio.shield(pending)
             except asyncio.CancelledError:
                 # 스레드에서 동작하는 SDK는 감싼 태스크만 취소하면 자리를 너무 일찍 내준다.
+                # EOF도 anext 안에서 aclose를 기다린다. 닫기가 시작된 전송은 끝까지 기다린다.
                 if cancellable and not closing:
-                    pending.cancel()
+                    if http_response is None or not http_response.is_closed:
+                        pending.cancel()
+                    elif stream is None and not pending.done():
+                        # 단건 응답은 닫기를 마친 뒤 SDK가 사용량을 해석한다. 답은 버리되
+                        # 정산은 완료된 본문을 읽은 뒤에 한다. 새 데이터를 기다리지는 않는다.
+                        await asyncio.wait((pending,))
                 if stream is not None:
                     # 읽기가 이미 끝났어도 소비자가 조각을 받기 직전에 취소될 수 있다.
                     interrupted = pending

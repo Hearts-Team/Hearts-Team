@@ -19,7 +19,7 @@ from app.core.usage import log_phase
 
 from .evidence import Evidence, MemoryChanged, MemoryInput
 from .extraction import SEOUL, extract
-from .retrieval import select_indices
+from .retrieval import own_memories, select_indices
 from .store import MemoryStore, SensitiveConsent
 
 logger = logging.getLogger(__name__)
@@ -151,6 +151,14 @@ async def use_memory(
     if basis.scope != task.scope:
         raise MemoryChanged
     selection = MemoryInput(store, basis, clock)
+    if calculation is not None:
+        # SDK를 준비하는 동안 만료·삭제된 기억 때문에 고르기 모델을 부르지 않는다.
+        current = list((await selection.refresh()).values())
+        if len(own_memories(current)) == len(current):
+            if current and save:
+                await save(None, "")
+            return Turn(Context(scope=task.scope, memories=current), "", selection.current)
+        # 고르는 경우에는 재시도에서도 최초 번호를 유지한다.
     order, candidates = list(records), list(records.values())
     selecting = select_indices(
         task, candidates, model, live=selection, throttle_delays=throttle_delays
@@ -180,7 +188,7 @@ async def use_memory(
     if calculation is not None:
         # 식에는 저장·삭제 요청이 없다. 표기 선호와 전송 직전의 원본 확인은 유지한다.
         turn = await finish(await selecting, "")
-        if save:
+        if turn.context.memories and save:
             await save(None, "")
         return turn
 

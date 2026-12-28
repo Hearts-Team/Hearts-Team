@@ -3,7 +3,7 @@
 import asyncio
 import json
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -144,6 +144,112 @@ def test_calculation_rechecks_deletions_during_model_setup(api, monkeypatch, reo
             for body in (selection, answer):
                 assert removed.text not in body and kept.text in body
             assert other.text in selection and other.text not in answer
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", ["delete", "expire", "read_error"])
+@pytest.mark.parametrize("keep_own", [False, True])
+def test_calculation_routes_from_live_memories_after_model_setup(
+    api, monkeypatch, reopen, change, keep_own
+):
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    sent, replies = api
+    end = datetime(2030, 1, 1, tzinfo=UTC)
+    at = end - timedelta(microseconds=1)
+    monkeypatch.setattr(runs.Run, "now", lambda self: at)
+    own = Memory(text="숫자는 한글로 읽어 줘", source="chat:1", about_user=True)
+    other = Memory(text="친구는 홍차를 좋아해", source="chat:2", expires_at=end)
+    build = runs.Run._model
+
+    async def scenario():
+        async with reopen() as storage:
+            owner = new_scope()
+            memories = MemoryStore(storage.store, owner)
+            await memories.remember(uuid4(), [other])
+            if keep_own:
+                await memories.remember(uuid4(), [own])
+                replies.append(response(message("다섯"), model=LUNA))
+
+            keys = [k for k, m in (await memories.load()).items() if m == other]
+
+            async def fail(self, **kwargs):
+                raise OSError("synthetic-private")
+
+            async def during_setup(run):
+                assert not sent
+                if change == "delete":
+                    await memories.forget(keys)
+                elif change == "expire":
+                    monkeypatch.setattr(runs.Run, "now", lambda self: end)
+                else:
+                    monkeypatch.setattr(MemoryStore, "load_active", fail)
+                return await build(run)
+
+            monkeypatch.setattr(runs.Run, "_model", during_setup)
+            run = runs.Run("2+3", "openai", owner, storage=storage)
+            assert run.worker is not None
+            await run.worker
+            result = run.view()
+            if change == "read_error":
+                assert result.status == "failed" and not sent
+                assert result.message and "기억을 확인하지 못해" in result.message
+            elif keep_own:
+                assert result.message == "다섯" and [r["model"] for r in sent] == [LUNA]
+                prompt = json.dumps(sent[0]["input"], ensure_ascii=False)
+                assert own.text in prompt and other.text not in prompt
+            else:
+                assert result.message == "5" and not sent
+                assert result.summary is not None and result.summary.model_calls == 0
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("selected", [True, False])
+def test_calculation_retry_keeps_original_indices_when_a_memory_disappears(
+    api, monkeypatch, reopen, selected
+):
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    monkeypatch.setattr(runs, "BEDROCK_THROTTLE_DELAYS", (0,))
+    monkeypatch.setattr("app.core.throttling.random.random", lambda: 0.0)
+    sent, replies = api
+    replies.extend(
+        [
+            {"status_code": 503, "json": {"error": {"message": "offline-test"}}},
+            response(call("Selection", ids=[2] if selected else [])),
+        ]
+    )
+    if selected:
+        replies.append(response(message("5개"), model=LUNA))
+    removed = Memory(text="옛 산식", source="chat:1")
+    kept = Memory(text="신청서의 수량 단위는 개", source="chat:2")
+    build = runs.Run._model
+
+    async def scenario():
+        async with reopen() as storage:
+            owner = new_scope()
+            memories = MemoryStore(storage.store, owner)
+            await memories.remember(uuid4(), [removed, kept])
+            key = next(k for k, m in (await memories.load()).items() if m == removed)
+
+            async def during_setup(run):
+                await memories.forget([key])
+                return await build(run)
+
+            monkeypatch.setattr(runs.Run, "_model", during_setup)
+            run = runs.Run("2+3", "openai", owner, storage=storage)
+            assert run.worker is not None
+            await run.worker
+            result = run.view()
+            assert result.message == ("5개" if selected else "5")
+            assert [r["model"] for r in sent] == [TERRA, TERRA] + ([LUNA] if selected else [])
+            assert sent[0]["input"] == sent[1]["input"]
+            for request in sent:
+                body = json.dumps(request["input"], ensure_ascii=False)
+                assert removed.text not in body and kept.text in body
+            assert result.summary is not None and result.summary.bedrock is not None
+            assert result.summary.bedrock.retries == 1
+            assert result.summary.bedrock.estimated_cost_usd is None
 
     asyncio.run(scenario())
 

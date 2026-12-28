@@ -401,20 +401,32 @@ def test_cancelled_openai_stream_keeps_slot_until_transport_closes(monkeypatch):
 
 
 def test_cancel_after_read_before_consumer_keeps_slot_through_close(monkeypatch):
+    from contextlib import closing as close_ledger
+    from uuid import uuid4
+
     from langchain_core.messages import AIMessageChunk
     from langchain_core.outputs import ChatGenerationChunk
 
     from app.core.bedrock_limiter import BedrockQueueTimeout, shared_limiter
+    from app.core.key_usage import UsageLedger
+    from app.core.usage import UsageTracker, using
 
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.delenv("HEARTS_LLM_BUDGET_PATH", raising=False)
     monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_CONCURRENCY", 1)
     closing, finish = asyncio.Event(), asyncio.Event()
+    tracker, key = UsageTracker(), uuid4()
 
     async def scenario():
         async def response_stream(self, *args, **kwargs):
             try:
                 asyncio.get_running_loop().call_soon(consumer.cancel)
-                yield ChatGenerationChunk(message=AIMessageChunk(content="미전달"))
+                yield ChatGenerationChunk(
+                    message=AIMessageChunk(
+                        content="미전달",
+                        usage_metadata={"input_tokens": 12, "output_tokens": 4, "total_tokens": 16},
+                    )
+                )
             finally:
                 closing.set()
                 await finish.wait()
@@ -437,7 +449,140 @@ def test_cancel_after_read_before_consumer_keeps_slot_through_close(monkeypatch)
         async with limiter.request("other") as wait:
             assert await wait(asyncio.sleep(0, result="ok")) == "ok"
 
-    asyncio.run(scenario())
+    with close_ledger(UsageLedger()) as ledger, using(tracker):
+        tracker.meter = ledger, key
+        asyncio.run(scenario())
+        summary = ledger.report(1, key)[0].total
+        assert summary.requests == 1 and summary.total_tokens == 16
+        assert summary.missing_usage_requests == 0
+
+
+def test_cancel_during_json_close_settles_usage_without_delivering_answer(monkeypatch):
+    from contextlib import closing
+    from uuid import uuid4
+
+    from app.core.key_usage import UsageLedger
+    from app.core.usage import UsageTracker, using
+
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.delenv("HEARTS_LLM_BUDGET_PATH", raising=False)
+    started, release = asyncio.Event(), asyncio.Event()
+    key = uuid4()
+    tracker = UsageTracker()
+    history = []
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield json.dumps(response(message("전달하면 안 되는 답"))["json"]).encode()
+
+        async def aclose(self):
+            started.set()
+            await release.wait()
+            history.append("closed")
+
+    async def send(request):
+        history.append("send")
+        return httpx.Response(
+            200, request=request, headers={"content-type": "application/json"}, stream=Body()
+        )
+
+    async def scenario():
+        with using(tracker):
+            task = asyncio.create_task(llm.create_openai_model().ainvoke("가상 질문"))
+            await asyncio.wait_for(started.wait(), 3)
+            task.cancel()
+            # 취소가 SDK와 정산기에 도착한 뒤에만 닫기를 끝낸다.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 3)
+        assert history == ["send", "closed"]
+
+    with closing(UsageLedger()) as ledger, mock_openai(monkeypatch, send):
+        tracker.meter = ledger, key
+        asyncio.run(scenario())
+        total = ledger.report(1, key)[0].total
+        assert total.requests == 1 and total.total_tokens == 16
+        assert total.missing_usage_requests == 0 and total.estimated_cost_usd is not None
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_cancelling_during_automatic_http_close_does_not_interrupt_it(monkeypatch, complete):
+    from app.core import gateway
+    from app.core.bedrock_limiter import BedrockQueueTimeout, shared_limiter
+    from app.core.config import ModelRole
+    from app.core.usage import UsageTracker
+
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_CONCURRENCY", 1)
+    closing, finish = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            event = {
+                "type": "response.output_text.delta",
+                "sequence_number": 1,
+                "item_id": "msg_1",
+                "content_index": 0,
+                "output_index": 0,
+                "delta": "가상 응답",
+                "logprobs": [],
+            }
+            yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+            if complete:
+                event = {
+                    "type": "response.completed",
+                    "sequence_number": 2,
+                    "response": response(message("가상 응답"))["json"],
+                }
+                yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+
+        async def aclose(self):
+            calls.append("closing")
+            closing.set()
+            await finish.wait()
+            calls.append("closed")
+
+    async def send(request):
+        calls.append("send")
+        return httpx.Response(
+            200, request=request, headers={"content-type": "text/event-stream"}, stream=Body()
+        )
+
+    async def scenario():
+        tracker = UsageTracker()
+        limiter = shared_limiter()
+        task = asyncio.create_task(
+            gateway.stream(
+                role=ModelRole.ANSWER,
+                model=llm.create_openai_model(),
+                messages=["가상 일정"],
+                context=tracker,
+                on_chunk=lambda chunk: None,
+            )
+        )
+        try:
+            await asyncio.wait_for(closing.wait(), 3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+            limiter.timeout = 0.05
+            with pytest.raises(BedrockQueueTimeout):
+                async with limiter.request("other"):
+                    pytest.fail("HTTP 연결이 닫히기 전에 다음 전송이 시작됐습니다.")
+        finally:
+            finish.set()
+        limiter.timeout = 1
+        async with limiter.request("other"):
+            assert calls == ["send", "closing", "closed"]
+        summary = tracker.summary()
+        assert summary is not None and summary.total_requests == 1
+        assert summary.input_tokens == (12 if complete else None)
+
+    with mock_openai(monkeypatch, send):
+        asyncio.run(scenario())
 
 
 def test_consumer_failure_closes_partial_stream_before_slot_reuse(monkeypatch):
@@ -503,8 +648,9 @@ def test_consumer_failure_closes_partial_stream_before_slot_reuse(monkeypatch):
         with pytest.raises(ValueError, match="consumer stopped"):
             await task
         assert seen == ["첫 조각"]
-        assert tracker.summary().total_requests == 1
-        assert tracker.summary().input_tokens is None
+        summary = tracker.summary()
+        assert summary is not None and summary.total_requests == 1
+        assert summary.input_tokens is None
         limiter.timeout = 1
         async with limiter.request("other") as wait:
             assert await wait(asyncio.sleep(0, result="ok")) == "ok"
