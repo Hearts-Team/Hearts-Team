@@ -6,6 +6,7 @@
 
 import json
 import re
+from bisect import bisect_right
 from collections.abc import Sequence
 from datetime import date, datetime, time, timedelta
 from typing import NamedTuple
@@ -68,12 +69,32 @@ EXTRACT_PROMPT = (
 
 # 모델이 놓쳐도 저장하지 않는다. 애매하면 저장하지 않는 쪽을 택한다.
 SECRET = re.compile(
-    r"(?:비밀\s*번호|비번|암호(?!화)|패스워드|인증\s*(?:번호|코드|토큰)|password|passwd|passcode|otp|api[\s_-]*key|token|토큰)"
+    r"(?:비밀\s*번호|패스워드|인증\s*(?:번호|코드|토큰)|password|passwd|passcode|otp|api[\s_-]*key|token"
+    # 쉬는 날, 책의 권수, 토큰의 개수는 값이 아니다. 그 부분만 건너뛰고 뒤에 값이 있는지 계속 본다.
+    r"|비번(?:\s*(?:근무|휴무)(?:일|날)?[은는이가]?\s*\d{4}-\d{2}-\d{2}(?!\d))?+"
+    r"|암호(?!화)(?:\s*해독\s*책[은는이가을를]?\s*\d{1,6}권)?+"
+    r"|토큰(?:\s*\d{1,6}개[를만씩])?+)"
     r"[^\n]{0,20}?(?P<value>[0-9A-Za-z!@#$%^&*]{3,})"
     r"|(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)"  # 카드 번호
     r"|(?<!\d)\d{6}\s*-?\s*[1-8]\d{6}(?!\d)"  # 주민등록번호
     r"|(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[A-Za-z0-9_-]{24,}",  # 키와 토큰
     re.IGNORECASE,
+)
+
+
+# 따옴표 안의 말만 떼면 누가 한 말인지 알 수 없다. 영어 축약형(don't)과 인치(27")는 따옴표로 보지 않는다.
+QUOTE = re.compile(
+    r"(?<![0-9A-Za-z])'(?:[^']|(?<=[A-Za-z])'(?=[A-Za-z]))+'(?![0-9A-Za-z])"
+    r"|(?<![0-9A-Za-z])\"[^\"]+\""
+    r"|‘(?:[^’]|(?<=[A-Za-z])’(?=[A-Za-z]))+’|“[^”]+”|「[^」]+」"
+)
+# "'창가 자리'가 좋아"처럼 이름이나 강조한 말 뒤에 붙는 말. 그 밖에는 누군가의 말을 옮긴 것으로 본다.
+PARTICLE = re.compile(r"이(?![라래러렇])|[가을를은는도만의에와과야인]|으?로|예요|처럼|부터|까지")
+SAYING = re.compile(r"말|했|하[는더며면셨]|해|[그이][랬러]|얘기|이야기")
+SENTENCE_END = re.compile(r"[.!?]+(?=\s|$)|\n[ \t]*\n")
+# 붙여 넣은 메일은 어디서 끝나는지 알 수 없으므로 보낸 사람 줄부터 끝까지 남의 글로 본다.
+MAIL = re.compile(
+    r"^[ \t>]*(?:보낸[ \t]*사람|발신자|From)[ \t]*[:：]", re.IGNORECASE | re.MULTILINE
 )
 
 
@@ -113,18 +134,73 @@ def secret_ranges(message: str) -> list[tuple[int, int]]:
     return found
 
 
-def locate(spans: Sequence[str], message: str) -> list[tuple[int, int]] | None:
-    """각 부분의 위치. 하나라도 원문에 없거나 순서가 다르면 None이다."""
-    found = []
-    end = 0
-    for span in spans:
-        span = span.strip()
-        start = message.find(span, end)
-        if not span or start < 0:
-            return None
-        end = start + len(span)
-        found.append((start, end))
-    return found or None
+class Speech:
+    """메시지에서 사용자가 직접 한 말을 찾는다. 인용문과 붙여 넣은 메일은 남의 말로 본다."""
+
+    def __init__(self, message: str):
+        self.message = message
+        self.quotes = [match.span() for match in QUOTE.finditer(message)]
+        self.ends = [end for _, end in self.quotes]
+        # 인용문 안의 마침표에서는 문장을 나누지 않는다.
+        self.stops = [0]
+        for match in SENTENCE_END.finditer(message):
+            i = bisect_right(self.ends, match.start())
+            if i == len(self.quotes) or match.start() < self.quotes[i][0]:
+                self.stops.append(match.end())
+        self.stops.append(len(message))
+        mail = MAIL.search(message)
+        self.limit = mail.start() if mail else len(message)
+
+    def _names_speaker(self, quote: tuple[int, int], start: int, end: int) -> bool:
+        """이름이나 강조한 말이 아니면 문장의 처음부터 "친구가 했어"처럼 말했다는 부분까지 골라야 한다."""
+        b, e = quote
+        if PARTICLE.match(self.message, e):
+            return (start, end) != quote
+        i = bisect_right(self.stops, b)
+        first, last = self.stops[i - 1], self.stops[min(i, len(self.stops) - 1)]
+        words = self.message[first:b]
+        if (start, end) == quote or start > first + len(words) - len(words.lstrip()):
+            return False
+        if saying := SAYING.search(self.message, e, last):
+            return end >= saying.end()
+        rest = self.message[e:last].split("\n")[0]
+        return end >= e + len(rest.rstrip(" \t.!?"))
+
+    def _skip_quote(self, start: int, end: int, joined: int) -> int | None:
+        """남의 말이 섞였으면 다음에 찾을 위치를 반환한다. joined는 바로 앞 부분까지 이은 시작이다."""
+        for b, e in self.quotes[bisect_right(self.ends, start) :]:
+            if b >= end:
+                return None
+            if start > b:
+                return e
+            if e > end or not self._names_speaker((b, e), joined, end):
+                return start + 1
+        return None
+
+    def locate(self, spans: Sequence[str]) -> list[tuple[int, int]] | None:
+        """각 부분의 위치. 하나라도 없거나 순서가 다르면 None이다."""
+        found = []
+        end = joined = 0
+        for span in spans:
+            span = span.strip()
+            if not span:
+                return None
+            at = end
+            while True:
+                # 같은 말을 인용문 밖에서도 했으면 그쪽을 쓴다.
+                start = self.message.find(span, at, self.limit)
+                if start < 0:
+                    return None
+                if not found or self.message[end:start].strip():
+                    first = start
+                else:
+                    first = joined
+                at = self._skip_quote(start, start + len(span), first)
+                if at is None:
+                    break
+            joined, end = first, start + len(span)
+            found.append((start, end))
+        return found or None
 
 
 def join(ranges: Sequence[tuple[int, int]], message: str) -> str:
@@ -149,14 +225,17 @@ async def extract(
     *,
     source: str,
     now: datetime,
+    said_at: datetime | None = None,
     throttle_delays: Sequence[float] = (),
     live: MemoryInput | None = None,
 ) -> Changes:
     """now는 시간대를 포함해야 한다. 날짜와 만료 시각은 서울 시간으로 계산한다.
 
-    now에 만료된 기억은 모델에 보내지 않는다.
+    now에 만료된 기억은 모델에 보내지 않는다. 말한 날과 처리하는 날이 다르면 said_at을 준다.
+    "이번 주"는 말한 날로 계산하고, 이미 끝난 말은 저장하지 않는다.
     """
     now = now.astimezone(SEOUL)
+    said_on = (said_at or now).astimezone(SEOUL).date()
     # 모델에 보내는 번호는 1부터다. 번호로 records의 위치를 찾는다.
     usable = [i for i, m in enumerate(records) if is_active(m, now)]
     sent: Sequence[int] = ()
@@ -174,7 +253,7 @@ async def extract(
             if len(memories) == len(usable)
             else [row["id"] for row in memories]
         )
-        request = {"today": korean_day(now.date()), "message": message, "memories": memories}
+        request = {"today": korean_day(said_on), "message": message, "memories": memories}
         return [
             SystemMessage(EXTRACT_PROMPT),
             HumanMessage(json.dumps(request, ensure_ascii=False, separators=(",", ":"))),
@@ -190,12 +269,12 @@ async def extract(
         budget=WaitBudget(verify_send=live.verify) if live else None,
     )
 
-    secrets = secret_ranges(message)
+    secrets, speech = secret_ranges(message), Speech(message)
     remember, sensitive = [], []
     for statement in found.remember:
         # 사용자가 하지 않은 말과 비밀값이 든 말은 모델이 골랐어도 버린다.
         # 일부만 남기면 뜻이 달라질 수 있으므로 한 부분이라도 어긋나면 모두 버린다.
-        ranges = locate(statement.spans, message)
+        ranges = speech.locate(statement.spans)
         if ranges is None:
             continue
         if any(start < e and b < end for start, end in ranges for b, e in secrets):
@@ -215,7 +294,7 @@ async def extract(
         (sensitive if statement.sensitive else remember).append(
             Memory(
                 # "토요일"이나 "요즘"이 언제인지, 어긋난 말 중 무엇이 최근인지 알 수 있게 날짜를 남긴다.
-                text=f"{text} ({korean_day(now.date())}에 한 말)",
+                text=f"{text} ({korean_day(said_on)}에 한 말)",
                 source=source,
                 about_user=statement.about_user,
                 expires_at=expires_at,
