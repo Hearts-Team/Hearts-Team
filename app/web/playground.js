@@ -344,7 +344,7 @@ function showPreviews(run, view) {
     if (view.status === "running") setStatus("running");
   }
   if (view.status === "waiting_clarification" && view.clarification && !run.question) {
-    showQuestion(run, view.clarification);
+    showQuestion(run, view);
   }
   const {task_preview: task, progress_preview: progress, result_preview: result} = view;
   const snapshot = JSON.stringify([task, progress, result]);
@@ -505,9 +505,28 @@ function approvalEditor(card, values, inputs) {
   };
 }
 
-function showQuestion(run, question) {
-  const {question_id, preview} = question;
-  const card = previewCard("clarification", preview);
+function questionNotice(view) {
+  const {kind, notice} = view.clarification.preview;
+  const caution = "비밀번호나 인증번호 등 민감한 정보는 입력하지 마세요.";
+  const provider = view.mode === "openai" ? "OpenAI" :
+    view.mode === "bedrock" ? "AWS Bedrock" : "선택한 AI 서비스";
+  let destination;
+  if (view.mode === "mock") {
+    destination = "모의 실행에서는 외부 AI 서비스로 답변을 보내지 않아요.";
+  } else if (view.task_preview?.source === "proactive") {
+    destination = provider + "에는 답변을 받았다는 사실만 알려요.";
+  } else {
+    const content = kind === "single_choice" ? "선택한 항목의 이름을" : "입력한 답변을";
+    destination = content + " " + provider + "에 보내 다음 답변에 사용해요.";
+  }
+  return [destination, notice, !notice?.includes(caution) && caution].filter(Boolean).join("\n");
+}
+
+function showQuestion(run, view) {
+  const {question_id, preview, expires_at} = view.clarification;
+  const card = previewCard("clarification", {...preview, notice:questionNotice(view)});
+  const notice = card.querySelector(".preview-notice");
+  notice.id = "answer-notice-" + question_id;
   run.question = {id:question_id, card};
   run.answer.before(card);
   setStatus("waiting_clarification");
@@ -516,6 +535,7 @@ function showQuestion(run, question) {
   box.autocomplete = "off";
   const fields = append(box, "fieldset", "");
   fields.setAttribute("aria-label", preview.title);
+  fields.setAttribute("aria-describedby", notice.id);
   const choice = preview.kind === "single_choice";
   if (choice) {
     for (const option of preview.options) {
@@ -537,7 +557,7 @@ function showQuestion(run, question) {
     text.rows = 2;
     text.placeholder = preview.placeholder || "답변을 입력하세요";
   }
-  const until = new Date(question.expires_at).toLocaleString("ko-KR");
+  const until = new Date(expires_at).toLocaleString("ko-KR");
   append(box, "small", until + "까지 답변할 수 있어요.");
   const note = append(box, "small", "");
   note.setAttribute("role", "status");
