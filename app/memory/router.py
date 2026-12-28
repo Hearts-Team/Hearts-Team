@@ -94,6 +94,40 @@ async def list_memories(request: Request) -> SavedMemories:
     return SavedMemories(items=[_saved(key, memory) for key, memory in reversed(active.items())])
 
 
+@router.get(
+    "/sensitive-consent",
+    summary="내 민감정보 기억 동의 조회",
+    response_model_exclude={"decision_id"},
+    responses={503: {"description": "동의 여부를 확인하지 못했습니다."}},
+)
+async def read_consent(request: Request) -> SensitiveConsent:
+    """decided_at이 null이면 아직 고르지 않은 것이며 동의하지 않은 것으로 처리합니다."""
+    try:
+        return await _memories(request).consent()
+    except Exception:
+        raise HTTPException(503, "민감정보 기억 동의를 확인하지 못했습니다.") from None
+
+
+@router.put(
+    "/sensitive-consent",
+    summary="내 민감정보 기억 동의 또는 철회",
+    response_model_exclude={"decision_id"},
+    responses={503: {"description": "저장이나 삭제를 확인하지 못했습니다. 다시 요청하세요."}},
+)
+async def decide_consent(request: Request, choice: ConsentChoice) -> SensitiveConsent:
+    """목적, 항목, 보관 기간, 거부할 권리와 불이익을 약관과 분리해 알린 뒤에만 동의를 보냅니다.
+
+    동의하지 않으면 이미 기억한 본인의 민감정보도 지우며 되돌릴 수 없습니다.
+    """
+    try:
+        return await _memories(request).decide_consent(choice.agreed, at=datetime.now(UTC))
+    except Exception:
+        raise HTTPException(
+            503, "민감정보 기억 동의를 바꾸지 못했습니다. 다시 요청하세요."
+        ) from None
+
+
+# 고정 경로인 sensitive-consent가 먼저 맞도록 뒤에 둔다.
 @router.put(
     "/{memory_id}",
     summary="내 기억 한 건 고치기",
@@ -189,36 +223,3 @@ async def delete_memory(request: Request, memory_id: UUID) -> Response:
     # 위젯은 기억으로 표시 순서를 정한다.
     request.state.storage.refresh_widgets(request.state.scope)
     return Response(status_code=204)
-
-
-@router.get(
-    "/sensitive-consent",
-    summary="내 민감정보 기억 동의 조회",
-    response_model_exclude={"decision_id"},
-    responses={503: {"description": "동의 여부를 확인하지 못했습니다."}},
-)
-async def read_consent(request: Request) -> SensitiveConsent:
-    """decided_at이 null이면 아직 고르지 않은 것이며 동의하지 않은 것으로 처리합니다."""
-    try:
-        return await _memories(request).consent()
-    except Exception:
-        raise HTTPException(503, "민감정보 기억 동의를 확인하지 못했습니다.") from None
-
-
-@router.put(
-    "/sensitive-consent",
-    summary="내 민감정보 기억 동의 또는 철회",
-    response_model_exclude={"decision_id"},
-    responses={503: {"description": "저장이나 삭제를 확인하지 못했습니다. 다시 요청하세요."}},
-)
-async def decide_consent(request: Request, choice: ConsentChoice) -> SensitiveConsent:
-    """목적, 항목, 보관 기간, 거부할 권리와 불이익을 약관과 분리해 알린 뒤에만 동의를 보냅니다.
-
-    동의하지 않으면 이미 기억한 본인의 민감정보도 지우며 되돌릴 수 없습니다.
-    """
-    try:
-        return await _memories(request).decide_consent(choice.agreed, at=datetime.now(UTC))
-    except Exception:
-        raise HTTPException(
-            503, "민감정보 기억 동의를 바꾸지 못했습니다. 다시 요청하세요."
-        ) from None

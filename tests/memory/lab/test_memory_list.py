@@ -326,6 +326,7 @@ def test_refused_words_are_not_sent_or_saved(database, judge, text):
         item = shown(client)[SEAT.text]
         response = put(client, item, text)
         assert response.status_code == 422, response.text
+        assert "hunter2" not in response.text and "가가" not in response.text
         assert not judge.seen
         assert shown(client) == {SEAT.text: item}
 
@@ -387,6 +388,23 @@ def test_a_change_during_the_judgement_wins(database, judge, monkeypatch, change
         assert response.status_code == (409 if change == "withdraw" else 404)
         left = ["나는 새우 알레르기가 있어"] if change == "edit" else []
         assert list(shown(client)) == [*left, FRIEND.text]
+
+
+def test_a_memory_that_expires_during_the_judgement_is_not_renewed(database, judge, monkeypatch):
+    until = datetime.now(UTC) + timedelta(seconds=2)
+    ending = Memory(text="지금은 회의 중", source="chat:9", expires_at=until)
+
+    async def wait(text, usage):
+        await asyncio.sleep((until - datetime.now(UTC)).total_seconds() + 0.05)
+        return Judgement(about_user=True, sensitive=False)
+
+    with local_client() as client:
+        on_server(client, save, ME, ending)
+        item = shown(client)[ending.text]
+        monkeypatch.setattr("app.memory.router.judge", wait)
+        assert put(client, item, "지금은 식사 중").status_code == 404
+        assert shown(client) == {}
+        assert on_server(client, stored, ME) == {ending.text}
 
 
 def test_an_edit_and_a_withdrawal_at_once_leave_no_sensitive_memory(database):

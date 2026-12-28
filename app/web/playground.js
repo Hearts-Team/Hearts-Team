@@ -1268,7 +1268,8 @@ function memoryApi(path, options) {
 }
 
 function changeMemory(work) {
-  memoryWork = Promise.allSettled([memoryWork, work]);
+  // 끝난 것만 알면 된다. 응답을 남기면 지운 기억의 글이 화면을 닫아도 남는다.
+  memoryWork = Promise.allSettled([memoryWork, work]).then(() => {});
   return work;
 }
 

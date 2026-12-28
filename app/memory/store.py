@@ -477,7 +477,7 @@ class MemoryStore:
     async def replace(
         self, key: str, memory: Memory, *, sensitive: bool, consent: SensitiveConsent
     ) -> str | None:
-        """글을 고치고 새 키를 반환한다. 그사이 지워진 기억이면 아무것도 저장하지 않고 None이다.
+        """글을 고치고 새 키를 반환한다. 그사이 지워졌거나 기간이 끝났으면 저장하지 않고 None이다.
 
         옛 글은 남기지 않는다. 옛 키에는 삭제 표시를 남겨 처음 저장한 실행이 되살리지 못하게 한다.
         말한 순서는 그대로 둔다. 민감정보는 consent가 지금도 유효한 동의일 때만 저장한다.
@@ -495,6 +495,8 @@ class MemoryStore:
                 raise ConsentRequired
             old = self.store.get(self.namespace, key)
             if old is None or self.store.get(forgotten, _marker_key(key)):
+                return None
+            if not is_active(Memory.model_validate(old.value), datetime.now(UTC)):
                 return None
             self.store.put(self.namespace, new, value, index=False)
             moved = self.store.get(self.namespace, new)
@@ -516,7 +518,10 @@ class MemoryStore:
             # 같은 행의 키와 글만 바꾼다. 순서를 정하는 시각은 그대로다.
             changed = await conn.execute(
                 "UPDATE store SET key=%s, value=%s WHERE prefix=%s AND key=%s "
-                "AND NOT EXISTS (SELECT 1 FROM store WHERE prefix=%s AND key=%s)",
+                "AND NOT EXISTS (SELECT 1 FROM store WHERE prefix=%s AND key=%s) "
+                # 잠금을 기다리는 동안 기간이 끝났을 수 있어 지금 시각으로 확인한다.
+                f"AND CASE WHEN {_VALID_END} "
+                "THEN (value->>'expires_at')::timestamptz > clock_timestamp() ELSE true END",
                 (new, Jsonb(value), prefix, key, marker, _marker_key(key)),
             )
             if not changed.rowcount:
