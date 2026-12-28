@@ -106,7 +106,7 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 3. 공용 서버는 [DB 변경 순서](../migrations/README.md)에 따라 `0004_booking_delivery`까지 적용하고 `public.proactivity_*` 5개 표에 실행 계정의 읽기와 쓰기를 허용합니다.
 4. 서버를 시작하면 LangGraph가 `runtime` 스키마에 테이블을 만들고 갱신합니다. Alembic으로 관리하지 않습니다.
 
-- 저장하는 값에는 대화, 도구 결과, 전화번호와 통화 요약이 포함됩니다. 실행 상태는 실행이 끝나면 지우고, 통화 기록은 마지막 변경 후 2시간이 지나면 조회할 수 없고 다음 정리 때 삭제합니다. `HEARTS_MEMORY=1`이면 사용자가 말한 기억도 저장하며, 사용자가 잊어 달라고 하거나 유효 기간이 끝날 때까지 남습니다. 기간이 끝난 기억은 다음 정리 때 삭제합니다.
+- 저장하는 값에는 대화, 도구 결과, 전화번호와 통화 요약이 포함됩니다. 실행 상태는 실행이 끝나면 지우고, 통화 기록은 마지막 변경 후 2시간이 지나면 조회할 수 없고 다음 정리 때 삭제합니다. `HEARTS_MEMORY=1`이면 사용자가 말한 기억도 저장하며, 사용자가 잊어 달라고 하거나 [목록에서 지우거나](interfaces.md#저장된-기억-보기와-지우기) 유효 기간이 끝날 때까지 남습니다. 기간이 끝난 기억은 다음 정리 때 삭제합니다.
 - [RuntimeStore](../app/runtime/checkpoint.py)는 마지막 쓰기부터 2시간이 지난 실행·통화를 조회와 복원에서 제외합니다. 읽어도 기한은 연장되지 않습니다. 복원 대기 중 만료될 수 있으므로 실행 자리를 받은 뒤 다시 확인합니다. 통화는 별도 기록의 만료 시각을 따릅니다. 서버를 시작할 때 기존 실행과 통화 기록도 마지막 저장 후 2시간 이내로 기한을 줄입니다. 이미 만료된 기록은 되살리지 않습니다.
 - 기본 5분 간격으로 만료 항목을 정리합니다. 실행은 한 번에 최대 100건을 잠그고 같은 DB 연결에서 `adelete_thread`로 대화·블롭·쓰기 기록을 지운 뒤 해당 실행 행을 삭제합니다. 실패하면 그 묶음은 롤백하며 다음 주기에 재시도합니다. 실행 ID를 대조할 수 없는 구버전의 잔여 그래프는 일괄 삭제하지 않습니다. 통화와 활동은 각각의 만료 시각에 따라 별도로 정리합니다.
 - 옛 상태를 복원하면 이미 처리한 승인을 다시 실행할 수 있으므로 [백업](postgres-backup.md)에서 `runtime` 스키마와 `public.proactivity_*` 데이터를 제외합니다.
@@ -216,6 +216,19 @@ uv run --locked python -m tools.memory_lab db down --state "$STATE"
 - `grade --input "$RUN/data" --run "$RUN/hearts"`는 제품을 다시 부르지 않고 관측을 정답과 비교합니다. 점수는 `report/scores.jsonl`, 최초 실패 단계는 `report/mc05.json`에 남습니다. 제품의 실패를 찾아도 0으로 끝나고, 채점 자료가 잘못됐으면 2로 끝납니다. DB가 필요 없습니다.
 - 관측은 `$RUN/observed/trace.jsonl`, 사례별 결과는 `$RUN/report/mc03.json`에 남습니다. 재생에 문제가 있으면 1, 입력이나 DB가 잘못됐으면 2로 끝납니다.
 - DB가 필요한 시험은 `uv run --locked python -m tools.memory_lab db test -- tests/memory/lab`로 실행합니다. 새 DB를 켜고 시험이 끝나면 지웁니다. 건너뛴 시험이 있으면 실패합니다. 일반 `pytest`는 `memory_db` 표시가 있는 시험을 제외합니다.
+
+### 기억 장면 비교
+
+[가상 장면 10개](../examples/memory_scenes.py)를 실행한 변경 전후의 JSONL을 저장소 밖에 한 파일씩 둡니다. 로컬에서 가상 정보만 씁니다. 결과를 새로 만들 때는 유료 모델을 호출하므로 먼저 별도 승인을 받습니다. `model`은 기본으로 전달한 Bedrock 모델 ID이지만 `HEARTS_MAIN_MODEL=auto` 또는 `HEARTS_LLM_MODELS` 설정에 따라 선별·답변 요청을 다른 제공자에게도 보낼 수 있으므로 실행 전에 역할별 모델과 비용을 확인하세요. 아래 비교는 모델과 DB를 호출하지 않으며 역할별 모델 설정이 다른 실행은 `fixture_hash`로 구분해 비교에서 제외합니다.
+
+```bash
+uv run --locked python -m tools.memory_lab compare-scenes \
+  --before "$HOME/memory-before.jsonl" --after "$HOME/memory-after.jsonl"
+```
+
+- `planned`는 전체 장면 수, `paired`는 같은 조건에서 두 번 다 채점을 마친 장면 수입니다. `regressions`, `improvements`, `unchanged`는 R1~R4와 미리 정한 정답(10번 맞춤법)을 함께 본 결과가 나빠진, 좋아진, 그대로인 장면 번호입니다. 제품의 합격 판정은 아닙니다.
+- `unchanged`라도 위반한 기준이 바뀔 수 있습니다. `failures`에서 장면별로 변경 전후에 확인된 실패 기준(`R1`~`R4`, `task`)을 대조하세요. 비교하지 못한 장면도 확인된 실패는 남기며, 빈 목록은 통과를 뜻하지 않습니다.
+- 모두 비교하면 퇴보가 있어도 종료 코드는 0입니다. 누락, 실행 실패, 승인 대기, 채점 누락, 조건이 없거나 달라진 장면은 `unpaired`에 번호와 이유를 남기고 1로 끝납니다. 파일을 읽을 수 없거나 장면 번호가 중복되는 등 형식 오류가 있으면 2로 끝납니다.
 
 ## 실제 Gmail 수집 확인 (로컬)
 

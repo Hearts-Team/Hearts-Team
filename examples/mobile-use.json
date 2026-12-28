@@ -2,6 +2,7 @@
   "config": {
     "mobile_use": {
       "version": 1,
+      "routing": true,
       "capabilities": [
         "elements",
         "tap",

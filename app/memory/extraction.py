@@ -159,7 +159,7 @@ async def extract(
     }
     messages = [
         SystemMessage(EXTRACT_PROMPT),
-        HumanMessage(json.dumps(request, ensure_ascii=False)),
+        HumanMessage(json.dumps(request, ensure_ascii=False, separators=(",", ":"))),
     ]
     found = await gateway.structured(
         role=ModelRole.MEMORY_EXTRACT,
