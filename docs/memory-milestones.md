@@ -1278,7 +1278,7 @@ K · 선행: MC-13, MC-14
 
 M7 · 선행: MC-16, MC-52, MC-33, MC-28, MC-47
 
-**목적과 근거:** `app/memory/store.py:MemoryStore.load`는 `PAGE=500`씩 offset으로 끝까지 읽는다. `app/memory/retrieval.py:build_context`는 유효 목록 전체를 직렬화한다. `SELECT_MAX_TOKENS`는 출력 설정이다. `app/runtime/checkpoint.py:open_storage`의 최대 연결 4개·SQL 제한 5초와 `app/runtime/runs.py:MAX_ACTIVE=8`도 병목 후보일 뿐 서비스 보증치가 아니다. 개인 이력, 사용자 수, 검색 난이도, 동시 유입을 분리한다.
+**목적과 근거:** `app/memory/store.py:MemoryStore.load`는 Scope의 기억을 한 번에 모두 읽는다. `app/memory/retrieval.py:build_context`는 유효 목록 전체를 직렬화한다. `SELECT_MAX_TOKENS`는 출력 설정이다. `app/runtime/checkpoint.py:open_storage`의 최대 연결 4개·SQL 제한 5초와 `app/runtime/runs.py:MAX_ACTIVE=8`도 병목 후보일 뿐 서비스 보증치가 아니다. 개인 이력, 사용자 수, 검색 난이도, 동시 유입을 분리한다.
 
 **입력과 결과:** 진입 시 MC-46이 확장한 `generate` 명령으로 `profile=annual, split=dev, people=100, scenes=[]` 전량을 먼저 만들고 고유 원본·출처별 합·해시를 대조한다. 불일치하면 적재하지 않는다. 균등 조건은 1인당 대화 6,500 + 메일 5,500 + 일정 500 + 주문 150 + 통화 100 = 12,750건, 전체 1,275,000건이다. 고유 원본 1,275,000건을 기준으로 하고 재도착 행은 별도 집계한다. 활성 기억 수나 실제 사용 통계가 아니다. 예를 들어 500번째가 동명 가게, 501번째가 정정된 P3이면 다른 99명을 추가해도 P3만 맞다.
 
