@@ -1,0 +1,252 @@
+"""승인한 문의 한 건만 발신하고, 중단·통신 오류·재시작 후에는 결과만 조회한다."""
+
+import asyncio
+from datetime import timedelta
+from uuid import uuid4
+
+import httpx
+import pytest
+from fastapi import FastAPI, HTTPException
+
+from app.contracts import Action
+from app.contracts.booking import CallEvidence, DialDestination
+from app.contracts.interfaces import ActionConflict, DispatchGate
+from app.contracts.operations import ResourceReadError
+from app.integration.connectors.kat import KatClient, KatSettings
+from app.interaction.booking_phone import KatBookingPhone
+from app.interaction.phone import PhoneService
+from mocks.check_fixtures import CheckExample
+from tests.runtime.test_check_grants import candidate_for
+
+from .test_phone import FakeKat, sample_report
+
+NUMBER = "020000000"
+
+
+class Inquiry:
+    def __init__(self):
+        scene = self.scene = CheckExample()
+        candidate, decision = candidate_for(scene)
+        self.view = candidate.view.model_copy(
+            update={
+                "approval": candidate.view.approval.model_copy(
+                    update={"destination": scene.target.destination}
+                )
+            }
+        )
+        self.decision = decision.model_copy(update={"option_id": "inquire_only"})
+        self.action = Action(
+            operation_id=candidate.operation_id,
+            task_id=candidate.task_id,
+            scope=scene.scope,
+            tool_name="propose_booking",
+            arguments=scene.inquiry.model_dump(mode="json"),
+        )
+        self.stop = asyncio.Event()
+        self.gate = DispatchGate(send_before=scene.dial_before, stopped=self.stop.is_set)
+        self.fake = FakeKat()
+        settings = KatSettings("fake", "https://example.org/kat/result", "z" * 40)
+        self.client = KatClient(settings, transport=httpx.MockTransport(self.fake))
+        self.phone = self.provider(PhoneService(self.client))
+        refs = scene.target.refs
+        self.contact = DialDestination(
+            branch_ref=refs.branch_ref, contact_ref=refs.contact_ref, phone_number=NUMBER
+        )
+        scene.resources.resolve_contact.side_effect = None
+        scene.resources.resolve_contact.return_value = self.contact
+
+    def provider(self, service):
+        return KatBookingPhone(
+            service,
+            self.scene.scope,
+            self.scene.resources,
+            inquiry_numbers=frozenset({NUMBER}),
+            now=self.scene.now,
+        )
+
+    def bind(self, action):
+        return self.phone.bind(
+            action,
+            self.view,
+            self.decision,
+            decided_at=self.scene.now(),
+            resource_id=self.scene.basis.source.resource_id,
+            target=self.scene.target,
+        )
+
+    async def dial(self):
+        assert self.bind(self.action)
+        result = await self.phone.invoke(self.action, gate=self.gate)
+        return CallEvidence.from_result(self.action, result)
+
+
+@pytest.mark.parametrize("stop", [True, False], ids=["stopped", "expired"])
+def test_last_contact_read_can_still_abort_dispatch(stop):
+    case = Inquiry()
+
+    async def contact(*args):
+        if stop:
+            case.stop.set()
+        else:
+            case.scene.clock = case.gate.send_before
+        return case.contact
+
+    case.scene.resources.resolve_contact.side_effect = contact
+
+    async def scenario():
+        assert (
+            await case.phone.assess(case.scene.scope, case.scene.confirm.requirements)
+        ).status == "unsupported"
+        evidence = await case.dial()
+        assert evidence.dispatch == "not_sent"
+        assert evidence.reason == ("stopped" if stop else "expired")
+        assert case.scene.resources.resolve_contact.await_count == 1
+        assert not case.fake.dials
+
+    asyncio.run(scenario())
+
+
+def test_lost_dial_receipt_does_not_grant_another_send():
+    case = Inquiry()
+    case.fake.timeout = True
+    action = case.action
+
+    async def scenario():
+        assert (await case.dial()).dispatch == "unknown"
+        assert not case.bind(action.model_copy(update={"operation_id": uuid4()}))
+        with pytest.raises(ActionConflict):
+            await case.phone.invoke(action, gate=case.gate)
+        with pytest.raises(ActionConflict):
+            await case.phone.recover(action.model_copy(update={"task_id": uuid4()}))
+        events = list(case.fake.events)
+        assert (
+            CallEvidence.from_result(action, await case.phone.recover(action)).dispatch == "unknown"
+        )
+        assert len(case.fake.dials) == 1 and case.fake.events == events
+
+    asyncio.run(scenario())
+
+
+def test_failed_save_replays_only_report_then_recovers_after_restart(monkeypatch):
+    case = Inquiry()
+    action = case.action
+    service = case.phone.service
+
+    async def scenario():
+        assert (await case.dial()).report == "pending"
+        with pytest.raises(HTTPException, match="404"):
+            service.owned(action.scope, action.operation_id)
+        headers, _ = sample_report(str(action.operation_id))
+        slot = case.scene.windows[0].start
+        body = {
+            "operationId": str(action.operation_id),
+            "outcome": "ALTERNATIVE",
+            "alternatives": [slot.isoformat()],
+        }
+        app = FastAPI()
+        app.post("/kat/result")(service.receive)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+        ) as client:
+
+            async def send(changes=None, extra=None):
+                return (
+                    await client.post(
+                        "/kat/result", headers=headers | (extra or {}), json=body | (changes or {})
+                    )
+                ).status_code
+
+            assert await send({"outcome": "CONFIRMED"}) == 400
+            assert await send({"summary": "비공개"}) == 400
+            assert await send({"alternatives": ["2030-04-12T09:00:00"]}) == 400
+            assert await send(extra={"X-Zerocall-Call-Id": "other"}) == 404
+            assert await send(extra={"X-Zerocall-Agent-Id": "99"}) == 404
+
+            async def failed(*args, **kwargs):
+                raise TimeoutError
+
+            with monkeypatch.context() as patch:
+                patch.setattr(type(service.store), "aput", failed)
+                assert await send() == 503
+                assert service.calls[action.operation_id].report is None
+            assert await send() == 200
+            assert await send() == 200
+            assert await send(extra={"Idempotency-Key": "other"}) == 409
+            assert await send({"outcome": "ANSWERED"}) == 409
+        restarted = PhoneService(case.client)
+        await restarted.restore(service.store)
+        phone = case.provider(restarted)
+        case.fake.state = "COMPLETED"
+        first = len(case.fake.events)
+        result = CallEvidence.from_result(action, await phone.recover(action))
+        assert result.report == "final" and result.alternatives == (slot,)
+        assert result.answer == "alternatives" and result.effect == "unknown"
+        with pytest.raises(ResourceReadError):
+            await phone.recover(action)
+        case.scene.clock = case.gate.send_before + timedelta(days=1)
+        with pytest.raises(ResourceReadError):
+            await phone.recover(action)
+        assert [method for method, _ in case.fake.events[first:]] == ["GET"]
+        assert len(case.fake.dials) == 1
+
+    asyncio.run(scenario())
+
+
+def test_cancellation_after_dispatch_preserves_the_receipt(monkeypatch):
+    case = Inquiry()
+    started, release = asyncio.Event(), asyncio.Event()
+    send = case.client.make_phone_call
+
+    async def paused(*args):
+        receipt = await send(*args)
+        started.set()
+        await release.wait()
+        return receipt
+
+    monkeypatch.setattr(case.client, "make_phone_call", paused)
+
+    async def scenario():
+        dialing = asyncio.create_task(case.dial())
+        await asyncio.wait_for(started.wait(), 5)
+        dialing.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await dialing
+        await case.phone.service.drain()
+        action = case.action
+        assert CallEvidence.from_result(action, await case.phone.recover(action)).dispatch == "sent"
+        assert len(case.fake.dials) == 1
+
+    asyncio.run(scenario())
+
+
+def test_delayed_history_id_and_changed_history_are_not_trusted(monkeypatch):
+    case = Inquiry()
+    action = case.action
+    service = case.phone.service
+
+    async def scenario():
+        await case.dial()
+        record = service.calls[action.operation_id]
+        case.fake.state = "COMPLETED"
+        actual = record.receipt
+        record.receipt = actual.model_copy(update={"status": "COMPLETED", "callHistoryId": None})
+        await service._save(record)
+        with monkeypatch.context() as patch:
+            patch.setattr("app.interaction.phone.MAX_CALLS", 1)
+            with pytest.raises(HTTPException, match="429"):
+                await service._add(
+                    record.approval.model_copy(
+                        update={"action": action.model_copy(update={"operation_id": uuid4()})}
+                    )
+                )
+        assert (await case.phone.recover(action)).execution_confirmed
+        assert record.receipt.callHistoryId == "history" and record.report is None
+        case.scene.clock += timedelta(seconds=3)
+        record.receipt = actual.model_copy(update={"callHistoryId": "different"})
+        with pytest.raises(ResourceReadError):
+            await case.phone.recover(action)
+        assert record.receipt.callHistoryId == "different"
+        assert len(case.fake.dials) == 1
+
+    asyncio.run(scenario())
