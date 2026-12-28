@@ -1160,6 +1160,9 @@ def test_withdrawn_memories_never_reappear_while_requests_are_pending(memories):
     server["holding"].add(consent)
     with page.expect_request("**/sensitive-consent"):
         panel.get_by_role("button", name="동의 철회").click()
+    # 응답을 기다리는 동안에도 지우는 중인 글과 예전 선택을 보여 주지 않는다.
+    expect(rows).to_have_count(0)
+    expect(panel).not_to_contain_text("동의함")
     page.keyboard.press("Escape")
     opener.click()
     expect(panel).to_contain_text("동의 여부를 불러오는 중입니다")
@@ -1178,7 +1181,8 @@ def test_withdrawn_memories_never_reappear_while_requests_are_pending(memories):
     opener.click()
     expect(rows).to_have_count(1)
     server["holding"].add(listing)
-    panel.get_by_role("button", name="동의 철회").click()
+    with page.expect_request("**/runs/memory"):
+        panel.get_by_role("button", name="동의 철회").click()
     expect(panel).to_contain_text("민감정보는 남아 있지 않습니다")
     expect(panel).not_to_contain_text("가상 알레르기")
     server["held"].pop()()

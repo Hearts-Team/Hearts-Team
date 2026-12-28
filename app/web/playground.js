@@ -1262,6 +1262,7 @@ let consentDecided = false;
 // 응답이 오지 않는 요청 하나가 다음 조회와 철회를 계속 막지 않게 한다.
 // 변경은 서버의 연결 대기(10초)와 문장별 제한(5초)을 모두 합친 시간보다 오래 기다린다.
 // 먼저 포기하면 다시 읽은 뒤에 저장되거나 지워져 화면과 서버가 달라진다.
+// DB 연결 자체가 더 오래 멈추면 그럴 수 있어, 확인하지 못했을 때는 다시 열어 보라고 안내한다.
 function memoryApi(path, options) {
   return api(path, {...options, signal:AbortSignal.timeout(options?.method ? 90000 : 20000)});
 }
@@ -1351,20 +1352,23 @@ function openMemories() {
   }
 
   async function decide(agreed, confirmed) {
-    consent.querySelectorAll("button").forEach(button => { button.disabled = true; });
+    // 응답이 늦어도 예전 선택과 지우는 중인 글을 남겨 두지 않는다.
+    consent.replaceChildren();
+    append(consent, "p", "선택을 저장하는 중입니다.");
     consentNotice.textContent = "";
+    const saving = changeMemory(saveConsent(agreed, confirmed));
+    if (!agreed) load();
     let choice;
     try {
-      choice = await changeMemory(saveConsent(agreed, confirmed));
+      choice = await saving;
       showConsentPrompt(choice);
     } catch { /* 저장하고 응답만 잃었을 수 있어 아래에서 현재 선택을 다시 읽는다. */ }
     if (!root.isConnected) return;
-    if (!agreed) load();
     let known = true;
     if (choice) showConsent(choice);
     else known = await loadConsent();
     consentNotice.textContent = !known ? "선택을 저장했는지 확인하지 못했습니다. '다시 시도'를 눌러 현재 상태를 확인해 주세요."
-      : !choice ? "선택을 저장했는지 확인하지 못했습니다. 위에 표시된 현재 상태를 확인해 주세요."
+      : !choice ? "선택을 저장했는지 확인하지 못했습니다. 위에 표시된 상태가 늦게 바뀔 수 있으니 잠시 뒤 '기억'을 다시 열어 확인해 주세요."
       : choice.agreed !== agreed ? "다른 화면에서 이미 동의했습니다. 그만두려면 '동의 철회'를 눌러 주세요."
       : agreed ? "동의를 저장했습니다. 지금 처리 중인 메시지에도 적용될 수 있습니다."
       : "선택을 저장했습니다. 동의를 받아 저장한 민감정보는 남아 있지 않습니다.";
@@ -1414,7 +1418,7 @@ function openMemories() {
       } catch (error) {
         // 404는 이미 지웠거나 기간이 끝났다는 뜻이다.
         if (error.status !== 404) {
-          listNotice.textContent = "지웠는지 확인하지 못했습니다. 다시 삭제해 주세요.";
+          listNotice.textContent = "지웠는지 확인하지 못했습니다. 다시 삭제하거나 잠시 뒤 '기억'을 다시 열어 확인해 주세요.";
           remove.disabled = false;
           return;
         }
