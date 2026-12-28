@@ -246,10 +246,10 @@ class Recorded:
     def __getattr__(self, name: str):
         return getattr(self._store, name)
 
-    async def put_memory(self, conn, namespace, key, value) -> bool:
+    async def put_memory(self, conn, namespace, key, value, said_at=None) -> bool:
         new = await self._store.aget(namespace, key) is None
         self.keys.append(key)
-        saved = await self._store.put_memory(conn, namespace, key, value)
+        saved = await self._store.put_memory(conn, namespace, key, value, said_at)
         if not saved:
             self.keys.remove(key)
         elif new:

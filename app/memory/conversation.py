@@ -135,6 +135,7 @@ async def use_memory(
     *,
     note: str | None = None,
     request_id: UUID | None = None,
+    said_at: datetime | None = None,
     save: Callable[[MemoryPlan | None, str | None], Awaitable[None]] | None = None,
     throttle_delays: Sequence[float] = (),
     clock: Callable[[], datetime] = now,
@@ -145,6 +146,7 @@ async def use_memory(
 
     note는 이 실행에서 이미 받은 처리 결과다. 있으면 같은 말을 다시 저장하지 않는다.
     request_id는 다시 받은 요청을 구별한다. 이미 처리한 요청이면 저장하거나 지우지 않는다.
+    said_at은 요청을 받은 시각이다. 재시작한 실행이 늦게 저장해도 말한 순서를 지킨다.
     save는 기억을 바꾸기 전에 계획을, 바꾼 뒤에 처리 결과를 저장한다. 그사이 중단됐으면
     저장한 계획을 apply_plan으로 마저 처리하고 그 결과를 note로 넘긴다.
     read_only는 저장·삭제할 내용이 없는 요청에서 답변 선호 등을 확인하려고 미리 읽은 기억이다.
@@ -229,7 +231,7 @@ async def use_memory(
     note, forgotten = FAILED_NOTE, []
     if plan is not None:
         # 이미 저장한 키만 적용한다. 다른 기억이 지워져도 번호로 다시 고르지 않는다.
-        note, forgotten = await apply_plan(plan, run_id, memories, request_id)
+        note, forgotten = await apply_plan(plan, run_id, memories, request_id, said_at)
     if save:
         await save(None, note)
     if isinstance(chosen, BaseException):
@@ -295,7 +297,11 @@ async def _choose(
 
 
 async def apply_plan(
-    plan: MemoryPlan, run_id: UUID, memories: MemoryStore, request_id: UUID | None = None
+    plan: MemoryPlan,
+    run_id: UUID,
+    memories: MemoryStore,
+    request_id: UUID | None = None,
+    said_at: datetime | None = None,
 ) -> tuple[str, list[str]]:
     """계획대로 지우고 저장한 뒤 안내와 지운 키를 반환한다. 중단된 뒤 다시 불러도 결과가 같다.
 
@@ -315,7 +321,7 @@ async def apply_plan(
         try:
             with log_phase("memory_write"):
                 saved = await memories.remember(
-                    run_id, plan.remember, plan.sensitive, plan.consent, request_id
+                    run_id, plan.remember, plan.sensitive, plan.consent, request_id, said_at
                 )
                 unconfirmed -= saved
                 if unconfirmed and plan.sensitive and await memories.consent() != plan.consent:

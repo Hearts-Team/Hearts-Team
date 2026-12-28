@@ -1124,7 +1124,9 @@ class Run:
             # 구버전의 미완료 저장은 삭제와 구별할 수 없다. 요청한 삭제만 끝낸다.
             plan = plan.model_copy(update={"remember": [], "sensitive": []})
         memories = MemoryStore(self.storage.store, self.task.scope)
-        note, _ = await conversation.apply_plan(plan, self.id, memories, self.request_id)
+        note, _ = await conversation.apply_plan(
+            plan, self.id, memories, self.request_id, self.trace.started_at
+        )
         if legacy and not plan.forget:
             note = conversation.UNKNOWN_NOTE
         await self._save_memory(None, note)
@@ -1660,6 +1662,7 @@ class Run:
                         self.storage.store,
                         note=self.memory_note,
                         request_id=self.request_id,
+                        said_at=self.trace.started_at,
                         save=self._save_memory,
                         throttle_delays=BEDROCK_THROTTLE_DELAYS,
                         read_only=read_only,

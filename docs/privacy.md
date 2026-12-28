@@ -432,7 +432,7 @@ struct Scope {
 
 ### PostgreSQL `runtime` 스키마의 행
 
-`store` 표의 열은 `prefix`, `key`, `value`(JSON), `created_at`, `updated_at`, `expires_at`, `ttl_minutes`입니다.
+`store` 표의 열은 `prefix`, `key`, `value`(JSON), `created_at`, `updated_at`, `expires_at`, `ttl_minutes`입니다. 기억의 `created_at`은 저장한 시각이 아니라 요청을 받은 시각입니다.
 
 | `prefix` | `key` | `value` | 만료 |
 | --- | --- | --- | --- |

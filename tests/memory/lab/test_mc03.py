@@ -362,11 +362,11 @@ def test_a_failed_write_is_sent_again_in_a_new_process(play, monkeypatch, tmp_pa
 flag = pathlib.Path({str(tmp_path / "failed")!r})
 from app.runtime.checkpoint import RuntimeStore as Store
 save = Store.put_memory
-async def put(self, conn, namespace, key, value):
+async def put(self, conn, namespace, key, value, said_at=None):
     if "둘째" in value["text"] and not flag.exists():
         flag.touch()
         raise ConnectionError
-    return await save(self, conn, namespace, key, value)
+    return await save(self, conn, namespace, key, value, said_at)
 Store.put_memory = put
 """,
     )

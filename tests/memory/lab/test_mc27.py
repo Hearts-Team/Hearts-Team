@@ -137,10 +137,10 @@ class Faults:
             await self.hang()
         return found
 
-    async def put_memory(self, conn, namespace, key, value):
+    async def put_memory(self, conn, namespace, key, value, said_at=None):
         """PostgreSQL에서는 한 메시지의 트랜잭션이 끝나기 전에 멈춘다."""
         self.break_put(value["text"])
-        saved = await super().put_memory(conn, namespace, key, value)
+        saved = await super().put_memory(conn, namespace, key, value, said_at)
         if self.hang_put and self.hang_put in value["text"]:
             await self.hang()
         return saved
