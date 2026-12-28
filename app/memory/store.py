@@ -188,6 +188,7 @@ class MemoryStore:
         )
         self.namespace = ("memories", *owner)
         self.consent_namespace = ("memory_consent", *owner)
+        self.received_namespace = ("received", *owner)
 
     def _guard(self, key: str):
         if getattr(self.store, "atomic_memory_writes", False):
@@ -311,17 +312,28 @@ class MemoryStore:
                 )
         return decided
 
+    async def received(self, request_id: UUID) -> bool:
+        """이 요청의 말로 이미 기억을 바꿨는지 확인한다. 실행 기록이 사라져도 표시는 남는다."""
+        key = _marker_key(str(request_id))
+        return await self.store.aget(self.received_namespace, key) is not None
+
+    async def receive(self, request_id: UUID) -> None:
+        key = _marker_key(str(request_id))
+        await self.store.aput(self.received_namespace, key, {}, index=False, ttl=None)
+
     async def remember(
         self,
         run_id: UUID,
         memories: Iterable[Memory],
         sensitive: Iterable[Memory] = (),
         consent: SensitiveConsent | None = None,
+        request_id: UUID | None = None,
     ) -> int:
         """한 메시지의 기억을 모두 저장하거나 하나도 저장하지 않고, 저장한 건수를 반환한다.
 
         같은 실행의 같은 말은 한 번만 저장한다. 이미 지운 말은 뺀다. sensitive는 consent가 지금도
         유효한 동의일 때만 저장한다. 철회한 뒤 다시 동의했으면 다른 동의다.
+        request_id를 주면 받은 요청 표시도 함께 저장한다.
         """
         rows = {str(uuid5(run_id, m.text)): m.model_dump(mode="json") for m in memories}
         private = {
@@ -342,8 +354,11 @@ class MemoryStore:
                 for key, value in rows.items()
                 if self.store.get(marker, _marker_key(key)) is None
             ]
+            saved = len(puts)
+            if request_id:
+                puts.append(PutOp(self.received_namespace, _marker_key(str(request_id)), {}, False))
             await self.store.abatch(puts)
-            return len(puts)
+            return saved
         async with pool.connection() as conn, conn.transaction():
             # 같은 말을 동시에 저장하는 요청끼리 서로 기다리지 않도록 같은 순서로 잠근다.
             for key in sorted(rows | private):
@@ -359,6 +374,12 @@ class MemoryStore:
             saved = 0
             for key, value in rows.items():
                 saved += await self.store.put_memory(conn, self.namespace, key, value)
+            if request_id:
+                await conn.execute(
+                    "INSERT INTO store (prefix, key, value) VALUES (%s, %s, '{}'::jsonb) "
+                    "ON CONFLICT DO NOTHING",
+                    (".".join(self.received_namespace), _marker_key(str(request_id))),
+                )
         return saved
 
     async def forget(self, keys: Iterable[str]) -> list[str]:

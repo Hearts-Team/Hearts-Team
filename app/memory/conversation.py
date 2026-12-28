@@ -134,6 +134,7 @@ async def use_memory(
     store: BaseStore,
     *,
     note: str | None = None,
+    request_id: UUID | None = None,
     save: Callable[[MemoryPlan | None, str | None], Awaitable[None]] | None = None,
     throttle_delays: Sequence[float] = (),
     clock: Callable[[], datetime] = now,
@@ -143,6 +144,7 @@ async def use_memory(
     잊어 달라고 한 기억이 지워졌는지 확인하지 못해도 예외가 난다.
 
     note는 이 실행에서 이미 받은 처리 결과다. 있으면 같은 말을 다시 저장하지 않는다.
+    request_id는 다시 받은 요청을 구별한다. 이미 처리한 요청이면 저장하거나 지우지 않는다.
     save는 기억을 바꾸기 전에 계획을, 바꾼 뒤에 처리 결과를 저장한다. 그사이 중단됐으면
     저장한 계획을 apply_plan으로 마저 처리하고 그 결과를 note로 넘긴다.
     read_only는 저장·삭제할 내용이 없는 요청에서 답변 선호 등을 확인하려고 미리 읽은 기억이다.
@@ -161,6 +163,10 @@ async def use_memory(
             return Turn(Context(scope=task.scope, memories=current), "", selection.current)
         # 고르는 경우에는 재시도에서도 최초 번호를 유지한다.
     order, candidates = list(records), list(records.values())
+    memories = MemoryStore(store, task.scope)
+    hears = note is None and task.source == TaskSource.USER and read_only is None
+    # 같은 부탁을 다시 처리하면 지운 말이 돌아오거나 "첫 번째"가 남은 다른 기억을 가리킨다.
+    again = bool(hears and request_id and await memories.received(request_id))
     selecting = select_indices(
         task, candidates, model, live=selection, throttle_delays=throttle_delays
     )
@@ -192,7 +198,12 @@ async def use_memory(
             await save(None, "")
         return turn
 
-    memories = MemoryStore(store, task.scope)
+    if again:
+        turn = await finish(await selecting, UNKNOWN_NOTE)
+        if save:
+            await save(None, turn.note)
+        return turn
+
     # 취소되면 둘 다 멈춘 뒤에 돌아간다.
     extraction = MemoryInput(store, basis, clock)
     chosen, plan = await asyncio.gather(
@@ -218,7 +229,7 @@ async def use_memory(
     note, forgotten = FAILED_NOTE, []
     if plan is not None:
         # 이미 저장한 키만 적용한다. 다른 기억이 지워져도 번호로 다시 고르지 않는다.
-        note, forgotten = await apply_plan(plan, run_id, memories)
+        note, forgotten = await apply_plan(plan, run_id, memories, request_id)
     if save:
         await save(None, note)
     if isinstance(chosen, BaseException):
@@ -284,7 +295,7 @@ async def _choose(
 
 
 async def apply_plan(
-    plan: MemoryPlan, run_id: UUID, memories: MemoryStore
+    plan: MemoryPlan, run_id: UUID, memories: MemoryStore, request_id: UUID | None = None
 ) -> tuple[str, list[str]]:
     """계획대로 지우고 저장한 뒤 안내와 지운 키를 반환한다. 중단된 뒤 다시 불러도 결과가 같다.
 
@@ -293,13 +304,19 @@ async def apply_plan(
     keys = []
     if plan.forget:
         with log_phase("memory_write"):
+            if request_id:
+                # 일부만 지우고 멈춘 부탁을 다시 받아도 다른 기억을 지우지 않게 먼저 남긴다.
+                await memories.receive(request_id)
+                request_id = None
             keys = await memories.forget(plan.forget)
     saved, withheld = 0, plan.withheld
     unconfirmed = len(plan.remember) + len(plan.sensitive)
-    if plan.remember or plan.sensitive:
+    if plan.remember or plan.sensitive or request_id:
         try:
             with log_phase("memory_write"):
-                saved = await memories.remember(run_id, plan.remember, plan.sensitive, plan.consent)
+                saved = await memories.remember(
+                    run_id, plan.remember, plan.sensitive, plan.consent, request_id
+                )
                 unconfirmed -= saved
                 if unconfirmed and plan.sensitive and await memories.consent() != plan.consent:
                     withheld += len(plan.sensitive)

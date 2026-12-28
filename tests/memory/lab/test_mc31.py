@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import hashlib
 from datetime import datetime, timedelta
 from uuid import uuid4
 
@@ -11,10 +12,10 @@ import pytest
 
 from app.contracts import TaskStatus
 from app.memory import conversation
-from app.memory.conversation import SEOUL
+from app.memory.conversation import SEOUL, UNKNOWN_NOTE
 from app.memory.store import MemoryStore
 from app.runtime import runs
-from tests.memory.lab.test_mc27 import Y, finish, model, poll, seed, stop
+from tests.memory.lab.test_mc27 import X, Y, Z, finish, model, poll, seed, stop
 from tests.memory.lab.test_mc27 import server as server
 from tests.memory.lab.test_mc27 import world as world
 from tests.memory.test_conversation import said
@@ -82,7 +83,6 @@ def test_failed_write_does_not_leave_half_of_the_message(server, broken, sensiti
     asyncio.run(scenario())
 
 
-@pytest.mark.xfail(strict=True, reason="처리한 요청 표시의 보관 기간을 정한 뒤 구현한다")
 @pytest.mark.parametrize("later", [timedelta(minutes=1), timedelta(days=1)])
 @pytest.mark.parametrize("deleted", [False, True])
 def test_resent_message_is_received_once(server, monkeypatch, later, deleted):
@@ -104,6 +104,89 @@ def test_resent_message_is_received_once(server, monkeypatch, later, deleted):
             assert (await finish(receive(server, request_id))).status == TaskStatus.COMPLETED
             left = await words(server)
         assert left == ([FOOD] if deleted else [SEAT, FOOD]), left
+
+    asyncio.run(scenario())
+
+
+def test_resent_deletion_does_not_reach_another_memory(server):
+    """남은 Y가 이제 첫 번째다. 같은 부탁을 다시 처리하면 Y까지 지운다."""
+
+    async def scenario():
+        request_id = uuid4()
+        async with server.open():
+            await seed(server.storage.store, server.owner, X, Y)
+            server.use(model(forget=[1], asked=True))
+            await finish(receive(server, request_id))
+            assert await words(server) == [Y.text]
+        async with server.open():
+            again = server.use(model(forget=[1], asked=True))
+            assert (await finish(receive(server, request_id))).status == TaskStatus.COMPLETED
+            assert await words(server) == [Y.text]
+        assert again.count("Extraction") == 0
+        (answer,) = [text for step, text in again.full if step == ""]
+        assert UNKNOWN_NOTE in answer
+
+    asyncio.run(scenario())
+
+
+def test_received_mark_does_not_stop_the_interrupted_run(server):
+    """표시는 지우기 전에 남는다. 중단된 실행은 표시가 있어도 처음 고른 대로 마저 지운다."""
+
+    async def scenario():
+        async with server.open():
+            store = server.storage.store
+            memories = await seed(store, server.owner, X, Y, Z)
+            store.hang_delete = 1
+            server.use(model(forget=[1, 2], asked=True))
+            request_id = uuid4()
+            run = receive(server, request_id)
+            await poll(lambda: store.hung)
+            assert await memories.received(request_id)
+            await stop(run, "crash")
+        server.use(model())
+        async with server.open():
+            assert (await finish(await server.reopen(run))).status == TaskStatus.COMPLETED
+            assert await words(server) == [Z.text]
+
+    asyncio.run(scenario())
+
+
+def test_message_that_failed_to_save_can_be_received_again(server):
+    async def scenario():
+        request_id = uuid4()
+        async with server.open():
+            store = server.storage.store
+            store.fail_put = FOOD
+            server.use(both())
+            await finish(receive(server, request_id))
+            assert await words(server) == []
+            assert not await MemoryStore(store, server.owner).received(request_id)
+            store.fail_put = ""
+            server.use(both())
+            await finish(receive(server, request_id))
+            assert await words(server) == [SEAT, FOOD]
+
+    asyncio.run(scenario())
+
+
+def test_received_mark_has_no_words_and_no_expiry(server):
+    async def scenario():
+        request_id = uuid4()
+        async with server.open():
+            server.use(both())
+            await finish(receive(server, request_id))
+            store = server.storage.store
+            namespace = MemoryStore(store, server.owner).received_namespace
+            (mark,) = await store.asearch(namespace)
+            digest = hashlib.sha256(str(request_id).encode()).hexdigest()
+            assert (mark.key, mark.value) == (digest, {})
+            if server.connect:
+                async with store.conn.connection() as conn:
+                    rows = await conn.execute(
+                        "SELECT expires_at, ttl_minutes FROM store WHERE key = %s", (digest,)
+                    )
+                    (row,) = await rows.fetchall()
+                assert row["expires_at"] is None and row["ttl_minutes"] is None
 
     asyncio.run(scenario())
 
