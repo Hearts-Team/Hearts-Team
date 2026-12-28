@@ -238,7 +238,7 @@ def _in_progress(now: datetime) -> sa.Select:
 def _ended(rows) -> bool:
     """발생한 순서로 늘어놓은 소식들에서 그 일이 끝났는가.
 
-    마지막에 넣은 소식은 LLM이 사건 전체를 보고 답한 것이다. "납부 완료"가 독촉 문자보다 늦게
+    소식을 추가할 때 사건 전체의 종료 여부를 판단한다. "납부 완료"가 독촉 문자보다 늦게
     처리돼도 끝난 것을 알 수 있다.
     """
     return bool(rows[-1]["ended"] or max(rows, key=lambda row: row["case_order"])["ended"])
@@ -516,8 +516,12 @@ class Inbox:
     async def _group_one(self, row, candidates, model, sleep) -> dict[str, object]:
         """저장할 값을 돌려준다. case_id가 없으면 다음 group에서 다시 묶는다."""
         attempts = row["group_attempts"] + 1
-        answer = await match(_entry(row), candidates, model, sleep)
         alone = {"group_attempts": attempts, "case_id": uuid4()}
+        upcoming = row["starts"] and row["starts"] > row["occurred_at"] and not row["cancelled"]
+        # 후보가 없으면 새 사건이며, 아래의 종료 조건도 이미 거짓으로 정해져 있다.
+        if not candidates and (upcoming or row["awaiting"]):
+            return alone | {"case_reason": "비교할 사건이 없고 남은 일이 있음", "ended": False}
+        answer = await match(_entry(row), candidates, model, sleep)
         if isinstance(answer, UnknownReason):
             if answer in RETRYABLE and attempts < MAX_ATTEMPTS:
                 return {"group_attempts": attempts}
@@ -530,7 +534,6 @@ class Inbox:
         hopes = row["awaiting"] or row["deadline"]
         settled = bool(late and hopes and (answer.arrived or answer.done or answer.ended))
         # 앞으로 있을 일정이나 기다릴 것을 알리는 소식으로 그 일이 끝날 수는 없다.
-        upcoming = row["starts"] and row["starts"] > row["occurred_at"] and not row["cancelled"]
         ended = answer.ended and not upcoming and (settled or not row["awaiting"])
         found = {"case_reason": answer.reason, "ended": ended}
         if same:

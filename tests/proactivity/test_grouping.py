@@ -67,6 +67,50 @@ def shown(prompt):
     return prompt.split("<사건들>\n")[1].split("\n</사건들>")[0]
 
 
+@pytest.mark.parametrize(
+    "facts",
+    [
+        {"starts": NOW + timedelta(seconds=1)},
+        {"awaiting": "견적 답장"},
+        {"cancelled": True, "awaiting": "환불"},
+    ],
+)
+def test_first_open_notice_needs_no_matching_model(open_inbox, url, facts):
+    inbox = open_inbox()
+    assert add(inbox, "첫 소식", at=NOW, facts=facts) == []
+    [first] = rows(url)
+    assert first["case_id"] and first["group_attempts"] == 1 and not first["ended"]
+    other = SCOPE.model_copy(update={"account_id": uuid4()})
+    [prompt] = add(
+        open_inbox(),
+        "다음 소식",
+        answer("same", 1),
+        facts=facts,
+        at=NOW + timedelta(hours=1),
+        scope=other,
+    )
+    assert "첫 소식" in shown(prompt)
+    assert summary(inbox) == [["첫 소식", "다음 소식"]]
+
+
+@pytest.mark.parametrize(
+    "facts",
+    [
+        {"starts": NOW},
+        {"starts": NOW - timedelta(seconds=1)},
+        {"starts": NOW + timedelta(days=1), "cancelled": True},
+        {"deadline": NOW + timedelta(days=1)},
+    ],
+)
+def test_first_notice_can_still_be_over(open_inbox, facts):
+    inbox = open_inbox()
+    inbox.receive([make_event("알림", at=NOW)])
+    judge(inbox, says("알림", **facts))
+    [prompt] = group(inbox, answer(ended=True))
+    assert shown(prompt) == "(없음)"
+    assert inbox.cases(SCOPE.user_id, SCOPE.assistant_id)[0].ended
+
+
 def test_notice_joins_the_case_the_model_picks(open_inbox):
     inbox = open_inbox()
     [first] = add(inbox, "진료 예약", NEW, at="2030-04-08T09:00:00+09:00")
