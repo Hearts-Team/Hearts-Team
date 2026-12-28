@@ -39,6 +39,11 @@ def main(argv: list[str] | None = None) -> int:
     compare = commands.add_parser("compare-scenes", help="장면별 판정과 실패 기준을 비교한다")
     compare.add_argument("--before", type=Path, required=True)
     compare.add_argument("--after", type=Path, required=True)
+    compare.add_argument(
+        "--fail-on-regression",
+        action="store_true",
+        help="새로 실패한 기준이나 사라진 판정이 있으면 1로 끝낸다",
+    )
 
     database = commands.add_parser("db", help="시험 전용 PostgreSQL")
     actions = database.add_subparsers(dest="action", required=True)
@@ -68,9 +73,12 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "compare-scenes":
             from tools.memory_lab.scenes import compare_scenes
 
-            report = compare_scenes(args.before, args.after)
+            report = compare_scenes(
+                args.before, args.after, fail_on_regression=args.fail_on_regression
+            )
             print(json.dumps(report))
-            return 1 if report["unpaired"] else 0
+            blocking = ("unpaired", "new_failures", "lost_grades")
+            return 1 if any(report.get(name) for name in blocking) else 0
         elif args.action == "up":
             print(db.up(args.state))
         elif args.action == "down":
