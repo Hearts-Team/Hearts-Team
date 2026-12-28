@@ -29,7 +29,7 @@ from app.contracts import Context, Event, Memory, Scope, Task, TaskStatus
 from app.integration.collect import Change, collect
 from app.memory.conversation import use_memory
 from app.memory.retrieval import own_memories
-from app.memory.store import MemoryStore
+from app.memory.store import MemoryStore, is_active
 from app.runtime.checkpoint import Storage, open_storage
 from tools.memory_lab.adapters import (
     AccessViolation,
@@ -139,7 +139,7 @@ class Product:
         model = Quote(calls=[])
         hearts = Hearts(self.store, event.scope, model)
         before = await hearts.memories.load()
-        active = await hearts.memories.load_active(at=at)
+        active = {key: memory for key, memory in before.items() if is_active(memory, at)}
         reason = None
         try:
             await hearts.ingest(event, at=at)
@@ -169,7 +169,7 @@ class Product:
         model = Quote(calls=[])
         hearts = Hearts(self.store, task.scope, model)
         before = await hearts.memories.load()
-        active = await hearts.memories.load_active(at=at)
+        active = {key: memory for key, memory in before.items() if is_active(memory, at)}
         rows = [
             {
                 "order": order,

@@ -133,7 +133,7 @@ def serve(pipe, calls, cut, app_factory, url):
 
 
 @cache
-def _server_context():
+def server_context():
     if "forkserver" not in multiprocessing.get_all_start_methods():
         return multiprocessing.get_context("spawn")
 
@@ -154,7 +154,7 @@ def _server_context():
 
 @contextmanager
 def server(calls, cut=None, *, app_factory=decision_app):
-    ctx = _server_context()
+    ctx = server_context()
     # forkserver가 처음 물려받은 환경 대신 현재 worker의 DB를 전달한다.
     database = os.environ[db.TEST_URL]
     receiver, sender = ctx.Pipe(duplex=False)

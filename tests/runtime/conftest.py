@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import inspect
 import os
 import shutil
 from unittest.mock import AsyncMock
@@ -98,11 +99,23 @@ def _reuse_schema():
     built = {}
 
     def source(route):
-        endpoint = route.endpoint
-        if "<locals>" in endpoint.__qualname__:
-            # 앱을 만들 때마다 새로 정의하는 함수는 이름과 응답 모델로 구별한다.
-            return endpoint.__module__, endpoint.__qualname__, id(route.response_model)
-        return id(route.original_route)
+        # 앱을 만들 때마다 라우트와 내부 함수를 새로 등록해도 코드 객체는 같다.
+        code = getattr(route.endpoint, "__code__", route.endpoint)
+        shown = (
+            inspect.signature(route.endpoint),
+            route.status_code,
+            route.tags,
+            route.summary,
+            route.description,
+            route.responses,
+            route.response_description,
+            route.openapi_extra,
+            route.deprecated,
+            route.operation_id,
+            route.include_in_schema,
+        )
+        depends = tuple(id(each.dependency) for each in route.dependencies)
+        return id(code), id(route.response_model), depends, repr(shown)
 
     def schema(api):
         key = tuple(
