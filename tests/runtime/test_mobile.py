@@ -419,3 +419,159 @@ def test_cancelled_summary_survives_late_model_event(api_client, fixture, monkey
     assert final["summary"]["event_type"] == "task_cancelled"
     assert final["summary"] == cancelled["summary"]
     assert client.post(path + "/mobile", headers=headers, json=fixture["poll"]).status_code == 409
+
+
+@pytest.mark.parametrize("late_retry", [False, True])
+def test_cart_quantity_and_confirmation(api_client, fixture, api, monkeypatch, late_retry):
+    client, _, headers = api_client
+    sent, replies = api
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
+    fixture["start"].update(message="배민에서 햄버거 다섯 개 담아줄래?")
+    fixture["start"]["mobile"]["cart_quantity"] = 5
+    path = start(client, headers, fixture) + "/mobile"
+    turn = fixture["first"]
+    screen = turn["screen"]
+    screen["elements"] = [
+        dict(id="name", label="햄버거", role="heading", actions=[]),
+        dict(id="count", label="1개", role="text", actions=[]),
+        dict(id="plus", label="+", role="button", actions=["tap"]),
+        dict(id="add", label="장바구니에 담기", role="button", actions=["tap"]),
+    ]
+    for count in range(1, 6):
+        screen["elements"][1]["label"] = f"{count}개"
+        replies.append(
+            response(
+                call(
+                    "Choice",
+                    op="tap",
+                    target="3" if count < 5 else "4",
+                    text="",
+                    direction="",
+                    message="",
+                )
+            )
+        )
+        result = client.post(path, headers=headers, json=turn).raise_for_status().json()
+        assert result.get("target") == ("plus" if count < 5 else "add")
+        turn["previous"] = dict(command_id=result["command_id"], status="applied")
+        turn["turn_id"] += 1
+        screen["screen_rev"] += 1
+    if late_retry:
+        # 일시 정지로 previous를 지운 뒤에도 적용된 담기를 다시 발행하지 않는다.
+        steer = path.removesuffix("/mobile") + "/steer"
+        resume = dict(fixture["pause"], intent_rev=2, event_id=str(uuid4()), kind="resume")
+        for event in (fixture["pause"], resume):
+            client.post(steer, headers=headers, json=event).raise_for_status()
+        turn["intent_rev"] = 2
+        replies.append(
+            response(call("Choice", op="tap", target="4", text="", direction="", message=""))
+        )
+        assert (
+            client.post(path, headers=headers, json=turn).raise_for_status().json()["kind"]
+            == "handoff"
+        )
+        return
+    screen["elements"] = [
+        dict(id="receipt", label="햄버거 5개를 장바구니에 담았어요", role="text", actions=[])
+    ]
+    replies.append(
+        response(
+            call(
+                "Choice",
+                op="done",
+                target="1",
+                text="",
+                direction="",
+                message="햄버거 5개를 담았어요.",
+            )
+        )
+    )
+    assert client.post(path, headers=headers, json=turn).raise_for_status().json()["kind"] == "done"
+    assert len(sent) == 6
+
+
+@pytest.mark.parametrize(
+    "quantity,label,count,context",
+    [
+        (None, "장바구니에 담기", "5개", ""),
+        (None, "수량 늘리기", "1개", ""),
+        (5, "담기", "4개", ""),
+        (5, "수량 늘리기", "5개", ""),
+        (5, "−", "2개", ""),
+        (5, "담기", "햄버거", ""),
+        (5, "장바구니 비우고 담기", "5개", ""),
+        (5, "담기", "5개", "즉시 결제"),
+        (5, "주문하기", "5개", ""),
+        (5, "담기 및 결제", "5개", ""),
+        (5, "삭제", "5개", ""),
+    ],
+)
+def test_cart_denied(fixture, quantity, label, count, context):
+    screen = mobile.Screen.model_validate(fixture["first"]["screen"])
+    button, current = screen.elements
+    button.label = label
+    button.context = context
+    current.label = count
+    choice = mobile_use.Choice(op="tap", target=button.id, text="", direction="", message="")
+    with pytest.raises(ValueError):
+        mobile_use.validate(
+            choice, screen, ["tap"], ["장바구니에 5개 담아줘"], cart_quantity=quantity
+        )
+
+
+def test_cart_requires_fresh_evidence(fixture):
+    screen = mobile.Screen.model_validate(fixture["first"]["screen"])
+    button, current = screen.elements
+    instructions = ["배민에서 햄버거 찾아줘", "거기서 다섯 개만 담자"]
+    button.label = "5개 20,000원 담기"
+    current.label = "수량 5개"
+    tap = mobile_use.Choice(op="tap", target=button.id, text="", direction="", message="")
+    done = mobile_use.Choice(
+        op="done", target=current.id, text="", direction="", message="5개 담았어요."
+    )
+
+    def check(choice, **kwargs):
+        return mobile_use.validate(choice, screen, ["tap"], instructions, cart_quantity=5, **kwargs)
+
+    assert check(tap) == {"target": button.id}
+    with pytest.raises(ValueError):
+        check(tap, cart_sent=True)
+    with pytest.raises(ValueError):
+        check(done, cart_applied=True)
+    current.label = "장바구니에 3개를 담았어요"
+    with pytest.raises(ValueError):
+        check(done, cart_applied=True)
+    current.label = "장바구니에 5개를 담았어요"
+    with pytest.raises(ValueError):
+        check(done)
+
+
+@pytest.mark.parametrize("quantity", [None, 5])
+def test_cart_steering_replaces_scope(api_client, fixture, monkeypatch, quantity):
+    client, _, headers = api_client
+    fixture["start"]["mobile"]["cart_quantity"] = 2
+    path = start(client, headers, fixture)
+
+    observed = []
+
+    async def plan(**kwargs):
+        data = json.loads(kwargs["messages"][-1].content)
+        observed.append(data.get("cart_quantity"))
+        return mobile_use.Choice(op="tap", target="1", text="", direction="", message="")
+
+    monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
+    monkeypatch.setattr(mobile_use.gateway, "structured", plan)
+    client.post(path + "/steer", headers=headers, json=fixture["pause"]).raise_for_status()
+    change = dict(fixture["update"], text="다섯 개로 해줘")
+    if quantity is not None:
+        change["cart_quantity"] = quantity
+    client.post(path + "/steer", headers=headers, json=change).raise_for_status()
+    turn = fixture["fresh"]
+    del turn["previous"]
+    button, count = turn["screen"]["elements"]
+    button["label"] = "장바구니에 담기"
+    count["label"] = "5개"
+    result = client.post(path + "/mobile", headers=headers, json=turn).raise_for_status().json()
+    assert observed == [quantity]
+    assert result["kind"] == ("command" if quantity else "handoff")
