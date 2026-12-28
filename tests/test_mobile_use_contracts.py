@@ -8,11 +8,11 @@ from fastapi import FastAPI
 from pydantic import TypeAdapter, ValidationError
 
 from app.contracts.mobile_use import (
+    MobileConfig,
     MobileGrant,
     MobileOffer,
     MobileReply,
     MobileSteer,
-    MobileSupport,
     MobileTurn,
     SteerReply,
 )
@@ -27,7 +27,7 @@ def scene():
 
 @pytest.mark.parametrize("platform", ["ios", "android"])
 def test_mobile_example(scene, platform):
-    support = MobileSupport.model_validate(scene["config"]["mobile_use"])
+    support = MobileConfig.model_validate(scene["config"]["mobile_use"])
     offer = MobileOffer.model_validate(dict(scene["start"]["mobile"], platform=platform))
     grant = MobileGrant.model_validate(scene["accepted"]["mobile"])
     assert set(grant.capabilities) <= set(offer.capabilities) <= set(support.capabilities)
@@ -157,3 +157,11 @@ def test_search_scroll_and_handoff(scene):
     reply.validate_python(handoff)
     with pytest.raises(ValidationError):
         reply.validate_python(dict(handoff, message=" "))
+
+
+@pytest.mark.parametrize("quantity", [0, 100, -1, "5", True, 2.5])
+def test_cart_quantity_requires_integer_range(scene, quantity):
+    with pytest.raises(ValidationError):
+        MobileOffer.model_validate(dict(scene["start"]["mobile"], cart_quantity=quantity))
+    with pytest.raises(ValidationError):
+        TypeAdapter(MobileSteer).validate_python(dict(scene["update"], cart_quantity=quantity))
