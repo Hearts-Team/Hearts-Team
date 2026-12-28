@@ -40,6 +40,12 @@ EXTRACT_PROMPT = (
     "- 사용자가 붙여 넣은 메일, 웹 페이지, 다른 사람의 글은 사용자의 말이 아니므로 고르지 마세요.\n"
     "- about_user는 사용자 본인의 취향, 제약, 상황에 관한 말일 때만 true입니다. "
     "다른 사람에 관한 말이면 false입니다.\n"
+    "- sensitive는 사용자 본인의 민감정보가 들어 있으면 true입니다. 건강, 질병, 장애, 복용하는 약, "
+    "알레르기, 임신, 성생활, 종교, 사상과 신념, 정치적 견해, 정당이나 노동조합 가입, 유전정보, "
+    "생체정보, 범죄 경력, 인종과 민족이 여기에 해당합니다. '투석받는 날'처럼 돌려 말해도 알 수 있으면 "
+    "true이고, 애매하면 true로 하세요. 건강이나 종교 때문이라는 말 없이 음식을 싫어하거나 못 먹는다는 "
+    "말과 다른 사람에 관한 말은 false입니다. 민감정보라는 이유로 remember에서 빼지 마세요. "
+    "저장할지는 서버가 정합니다.\n"
     "- '이번 주만'처럼 기간을 말했거나 날짜가 정해진 일정이면 expires_on에 마지막 날을 적으세요. "
     "한 주는 월요일부터 일요일까지입니다. 기간이 없으면 비우세요.\n"
     "- 비밀번호, 인증번호, OTP, 토큰, 카드 번호, 주민등록번호가 들어간 말은 고르지 마세요.\n"
@@ -70,6 +76,7 @@ class Statement(BaseModel):
 
     spans: list[str] = Field(description="message에서 그대로 옮긴 부분. 나온 순서대로")
     about_user: bool = Field(description="사용자 본인에 관한 말인지")
+    sensitive: bool = Field(description="사용자 본인의 민감정보가 들어 있는지. 애매하면 true")
     expires_on: date | None = Field(default=None, description="유효한 마지막 날. 없으면 비움")
 
 
@@ -86,6 +93,8 @@ class Changes(NamedTuple):
     # extract에 전달한 records의 위치
     forget: list[int]
     asked: bool
+    # 사용자 본인의 민감정보. 동의가 있을 때만 저장하므로 remember에 섞지 않는다.
+    sensitive: list[Memory]
 
 
 def secret_ranges(message: str) -> list[tuple[int, int]]:
@@ -162,7 +171,7 @@ async def extract(
     )
 
     secrets = secret_ranges(message)
-    remember = []
+    remember, sensitive = [], []
     for statement in found.remember:
         # 사용자가 하지 않은 말과 비밀값이 든 말은 모델이 골랐어도 버린다.
         # 일부만 남기면 뜻이 달라질 수 있으므로 한 부분이라도 어긋나면 모두 버린다.
@@ -183,7 +192,7 @@ async def extract(
             if statement.expires_on < date.max:
                 next_day = statement.expires_on + timedelta(days=1)
                 expires_at = datetime.combine(next_day, time.min, SEOUL)
-        remember.append(
+        (sensitive if statement.sensitive else remember).append(
             Memory(
                 # "토요일"이나 "요즘"이 언제인지, 어긋난 말 중 무엇이 최근인지 알 수 있게 날짜를 남긴다.
                 text=f"{text} ({korean_day(now.date())}에 한 말)",
@@ -196,4 +205,4 @@ async def extract(
     forget = sorted({sent[n - 1] for n in found.forget if 1 <= n <= len(sent)})
     if not found.asked:
         forget = []
-    return Changes(remember, forget, found.asked)
+    return Changes(remember, forget, found.asked, sensitive)

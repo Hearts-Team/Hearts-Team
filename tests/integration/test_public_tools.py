@@ -155,7 +155,7 @@ def test_invalid_public_query_only_runs_after_correction(monkeypatch, name, inva
     assert expected in feedback[0].text
     assert "extra" not in feedback[0].text and "unused" not in feedback[0].text
     assert events[-1].tool_calls == 1
-    lookup.assert_awaited_once_with(catalog()[name], corrected)
+    lookup.assert_awaited_once_with(catalog()[name], corrected | {"page": 1})
 
 
 def test_two_approved_tools_run_in_parallel_through_agent(monkeypatch, configured, run_logs):
