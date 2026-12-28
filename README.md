@@ -36,6 +36,7 @@ docker compose up --build api
 - [담당 영역과 디렉터리](docs/architecture.md)
 - [새 도구 만들기 · 공통 Tool 실행 프레임워크](docs/tool-framework.md)
 - [내 활동 조회·삭제와 개발자 진단 로그](docs/run-logging.md) · [키별 모델 사용량](docs/run-logging.md#키별-모델-사용량)
+- [모바일 탐색 v1 · 서버 설정과 앱 연동 예시](docs/mobile-use.md)
 - [공공 API 134개 · 도구 검색과 Titan 임베딩](docs/public-api-catalog.md)
 - [공통 데이터와 인터페이스 설계 범위](docs/interfaces.md)
 - [새 업무에 기존 도구와 승인 규격 재사용하기](docs/reusable-actions.md)
@@ -69,13 +70,15 @@ uv run --locked --env-file .env uvicorn app.playground:app --host 127.0.0.1 --po
 ```
 
 1. **월요일과 화요일 일정을 보여줘**를 선택하면 오른쪽에서 모델과 도구 호출을 확인할 수 있습니다. 좁은 화면에서는 새 대화 옆 파형 아이콘으로 추적을 엽니다.
-2. **가상 일정 도구 입출력**에서 조회 내용을, **JSON**에서 단계별 원본 이벤트를 확인합니다. **실행 설정**에서 시스템 프롬프트와 도구, 호출 한도를 확인합니다.
+2. **일정 도구 입출력**에서 조회 내용을, **JSON**에서 단계별 원본 이벤트를 확인합니다. **실행 설정**에서 시스템 프롬프트와 도구, 호출 한도를 확인합니다.
 3. 모델 키나 과금 없이 테스트하려면 왼쪽 상단에서 **Mock**을 선택합니다. 이 경우 서버 실행 명령에서 `--env-file .env`를 생략할 수 있습니다.
 
 각 질문은 독립 실행입니다. `.env`에 `HEARTS_MEMORY=1`을 넣으면 OpenAI와 Bedrock 모드에서 [들은 말을 기억해](docs/interfaces.md#대화에서-들은-말-기억하기) 다음 질문에도 씁니다. **새 대화**는 화면만 비웁니다. 실행 중에는 전송 버튼이 중지 버튼으로 바뀝니다.
-세 모드 모두 가상 일정을 사용합니다. 위 로컬 실행 명령은 인증이 없으므로 외부에 공개하지 마세요.
+로컬 Playground는 가상 일정으로 동작합니다. 위 로컬 실행 명령은 인증이 없으므로 외부에 공개하지 마세요.
 
 ### 공용 개발 서버
+
+[개인 일정 API](docs/developer-api.md#개인-일정과-마감)에 저장하면 같은 소유자의 API 실행에서 날짜와 요일별로 조회할 수 있습니다. 공용 OpenAI·Bedrock 실행은 PostgreSQL에서 읽은 본인 일정을 사용합니다. Mock은 명시적으로 고르는 오프라인 시험용입니다.
 
 기본 배포는 Playground를 끈 상태입니다. 팀 테스트용 EC2에서만 [공용 모드 설정](docs/development.md#공용-playground)을 적용합니다.
 팀원은 브라우저에서 `https://<서버의 공인 IPv4>`에 접속해 기존 개인 API 키로 로그인합니다.

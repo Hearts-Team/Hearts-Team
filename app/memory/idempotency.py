@@ -1,1 +1,170 @@
 """논리 작업별 중복 실행 방지와 결과 기록."""
+
+import hashlib
+import json
+from uuid import uuid4
+
+from psycopg import AsyncConnection
+from psycopg.rows import tuple_row
+from psycopg.types.json import Jsonb
+from psycopg_pool import AsyncConnectionPool
+
+from app.contracts import Action, ToolOutcome, ToolResult, Verdict, Verification
+from app.contracts.interfaces import ActionConflict, ExecutionClaim, StoredOperation
+
+
+def _digest(action: Action) -> bytes:
+    raw = json.dumps(action.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).digest()
+
+
+async def _lock_operation(conn: AsyncConnection, action: Action) -> None:
+    # FOR UPDATE만으로는 다른 트랜잭션이 생성 중인 행을 기다릴 수 없다.
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+        (f"operation:{action.operation_id}",),
+    )
+
+
+async def _read(
+    conn: AsyncConnection, action: Action, *, lock: bool = False
+) -> StoredOperation | None:
+    query = """SELECT digest_version, action_digest, state, payload
+               FROM runtime.operation_store WHERE operation_id = %s"""
+    if lock:
+        query += " FOR UPDATE"
+    async with conn.cursor(row_factory=tuple_row) as cur:
+        await cur.execute(query, (action.operation_id,))
+        row = await cur.fetchone()
+    if not row:
+        return None
+    version, digest, state, payload = row
+    if version != 1 or digest != _digest(action):
+        raise ActionConflict("이미 다른 내용으로 등록된 작업입니다.")
+    if state == "in_progress":
+        return "in_progress"
+    model = Verification if state == "verification" else ToolResult
+    saved = model.model_validate(payload)
+    if saved.operation_id != action.operation_id:
+        raise ActionConflict("저장된 작업이 일치하지 않습니다.")
+    return saved
+
+
+class PersistentOperationStore:
+    """Runtime의 PostgreSQL 연결 풀을 사용하되 실행권은 체크포인트와 별도로 보존한다."""
+
+    def __init__(self, pool: AsyncConnectionPool):
+        self.pool = pool
+
+    async def setup(self) -> None:
+        async with self.pool.connection() as conn, conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended('runtime.operation_store', 0))"
+            )
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS runtime.operation_store (
+                    operation_id uuid PRIMARY KEY,
+                    user_id uuid NOT NULL,
+                    assistant_id uuid NOT NULL,
+                    account_id uuid,
+                    digest_version smallint NOT NULL,
+                    action_digest bytea NOT NULL,
+                    claim_id uuid NOT NULL,
+                    result_submitted boolean NOT NULL DEFAULT false,
+                    state text NOT NULL DEFAULT 'in_progress'
+                        CHECK (state IN ('in_progress', 'result', 'verification')),
+                    payload jsonb,
+                    created_at timestamptz NOT NULL DEFAULT now(),
+                    updated_at timestamptz NOT NULL DEFAULT now(),
+                    CHECK ((state = 'in_progress') = (payload IS NULL))
+                )
+            """)
+
+    async def try_claim(self, action: Action) -> ExecutionClaim | StoredOperation:
+        claim = ExecutionClaim(operation_id=action.operation_id, claim_id=uuid4())
+        scope = action.scope
+        async with self.pool.connection() as conn, conn.transaction():
+            # 아직 행이 없는 최초 선점과 원본 검증도 같은 순서로 처리한다.
+            await _lock_operation(conn, action)
+            cur = await conn.execute(
+                """
+                INSERT INTO runtime.operation_store
+                    (operation_id, user_id, assistant_id, account_id, digest_version,
+                     action_digest, claim_id)
+                VALUES (%s, %s, %s, %s, 1, %s, %s)
+                ON CONFLICT (operation_id) DO NOTHING RETURNING operation_id
+                """,
+                (
+                    action.operation_id,
+                    scope.user_id,
+                    scope.assistant_id,
+                    scope.account_id,
+                    _digest(action),
+                    claim.claim_id,
+                ),
+            )
+            if await cur.fetchone():
+                return claim
+            # 동시 삽입이 커밋된 뒤의 상태를 보려면 별도 문장으로 읽어야 한다.
+            saved = await _read(conn, action)
+            if saved is None:
+                raise ActionConflict("이미 선점한 작업을 확인할 수 없습니다.")
+            return saved
+
+    async def lookup(self, action: Action) -> StoredOperation | None:
+        async with self.pool.connection() as conn:
+            return await _read(conn, action)
+
+    async def record_result(self, claim: ExecutionClaim, result: ToolResult) -> None:
+        if claim.operation_id != result.operation_id:
+            raise ActionConflict("다른 작업의 실행 결과입니다.")
+        # 미확정 제출은 이미 읽은 원본 근거를 덮지 않고 제출권만 소진한다.
+        unknown = result.outcome == ToolOutcome.UNKNOWN
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE runtime.operation_store
+                SET result_submitted = true, updated_at = clock_timestamp(),
+                    state = CASE WHEN state = 'verification' AND %s THEN state ELSE 'result' END,
+                    payload = CASE WHEN state = 'verification' AND %s THEN payload ELSE %s END
+                WHERE operation_id = %s AND claim_id = %s AND NOT result_submitted
+                  AND (state = 'in_progress'
+                       OR (state = 'verification' AND payload->>'verdict' <> 'applied'))
+                """,
+                (
+                    unknown,
+                    unknown,
+                    Jsonb(result.model_dump(mode="json")),
+                    claim.operation_id,
+                    claim.claim_id,
+                ),
+            )
+            if not cur.rowcount:
+                raise ActionConflict("유효한 실행권이 없습니다.")
+
+    async def record_verification(self, action: Action, verification: Verification) -> None:
+        if action.operation_id != verification.operation_id:
+            raise ActionConflict("다른 작업의 검증 결과입니다.")
+        async with self.pool.connection() as conn, conn.transaction():
+            await _lock_operation(conn, action)
+            saved = await _read(conn, action, lock=True)
+            if saved is None:
+                raise ActionConflict("검증할 작업이 없습니다.")
+            if isinstance(saved, ToolResult) and saved.outcome != ToolOutcome.UNKNOWN:
+                raise ActionConflict("이미 결과가 확정됐습니다.")
+            if isinstance(saved, Verification):
+                if saved.verdict == Verdict.APPLIED:
+                    raise ActionConflict("이미 반영이 확인됐습니다.")
+                # Python에서는 True == 1이지만 두 JSON 근거는 다르다.
+                if saved == verification and json.dumps(
+                    saved.evidence, sort_keys=True
+                ) == json.dumps(verification.evidence, sort_keys=True):
+                    return
+                if verification.checked_at <= saved.checked_at:
+                    raise ActionConflict("더 오래되거나 같은 시각의 상충하는 관찰입니다.")
+            await conn.execute(
+                """UPDATE runtime.operation_store
+                   SET state = 'verification', payload = %s, updated_at = clock_timestamp()
+                   WHERE operation_id = %s""",
+                (Jsonb(verification.model_dump(mode="json")), action.operation_id),
+            )

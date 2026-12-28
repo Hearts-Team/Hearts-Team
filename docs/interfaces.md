@@ -10,6 +10,7 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | 파일 | 모델 | 주요 필드 | 연동 대상 |
 | --- | --- | --- | --- |
 | [task.py](../app/contracts/task.py) | Scope | user_id, assistant_id, account_id(선택) | 전체 |
+| [채팅 위젯](#채팅-위젯) | WidgetData, WidgetSnapshot, WidgetAction | scope, version, candidates, widgets, request_id, expected_revision | integration, memory, proactivity, runtime → interaction |
 | [task.py](../app/contracts/task.py) | Task | task_id, scope, source, goal, constraints | interaction, proactivity → runtime |
 | [event.py](../app/contracts/event.py) | Event | event_id, scope, source, event_type, resource_id, revision, occurred_at, payload | integration → memory, proactivity |
 | [agent_event.py](../app/contracts/agent_event.py) | AgentEvent | task_id, run_id, sequence, event_type, occurred_at | runtime → 실행 관찰자 |
@@ -87,7 +88,8 @@ context = await build_context(task, records, model, throttle_delays=BEDROCK_THRO
 result = await runtime.run(task, context=context)
 ```
 
-- `context`는 선택입니다. 생략하거나 고른 기억이 없으면 기존과 똑같이 실행합니다.
+- `build_context`는 사용자 본인의 기억(`about_user=true`)을 글자 수 합이 4,000자 이하일 때 고르지 않고 모두 넘깁니다. 나머지 기억은 모델이 업무에 필요한 것만 고릅니다. 본인 기억이 4,000자를 넘으면 본인 기억도 모델이 고릅니다. 본인 기억만 있고 한도 안이면 고르기 요청을 보내지 않습니다.
+- `context`는 선택입니다. 생략하거나 넘길 기억이 없으면 기존과 똑같이 실행합니다.
 - `context.scope`가 `task.scope`와 다르면 모델을 호출하기 전에 `ValueError`가 발생합니다.
 - 모델에는 `memories`의 `text`, `source`, `about_user`만 전달합니다. `preferences`와 `recent_messages`는 아직 사용하지 않습니다.
 - `throttle_delays`는 OpenAI 또는 Bedrock 요청 제한과 일시 장애가 발생했을 때 같은 모델을 다시 부르는 간격입니다. 생략하면 재시도하지 않습니다. [오류별 재시도 상한](development.md#모델-장애-복구)도 함께 적용합니다.
@@ -103,6 +105,7 @@ POST /runs → 저장된 기억 조회 ┬ 필요한 기억 고르기 ───�
 ```
 
 - 모델은 남길 부분만 고르고, 저장하는 글은 사용자가 쓴 그대로에 말한 날짜를 붙입니다. 떨어져 있는 여러 부분을 기억 하나로 저장할 때는 건너뛴 자리를 `…`로 표시하며, 한 부분이라도 메시지와 다르거나 순서가 바뀌면 그 기억을 저장하지 않습니다. 메시지에 없는 문장과 비밀번호, 인증번호, 카드 번호, 주민등록번호 형식은 코드가 버립니다.
+- 모델이 본인의 민감정보라고 판단한 말은 [동의](#민감정보-기억-동의)한 사용자만 저장합니다. 동의한 기록이 없으면 그 말만 빼고, 사용자가 기억해 달라고 직접 부탁했을 때만 저장하지 않은 건수를 답변 모델에 알립니다.
 - "이번 주만"처럼 기간이 있는 말에는 `expires_at`이 붙습니다. 마지막 날의 다음 날 서울 시간 0시이며, 그 시각부터 고르기와 저장 판단 어느 쪽에도 보내지 않습니다. 예전 말과 다른 말은 덮어쓰지 않고 함께 남깁니다.
 - 사용자가 잊어 달라고 하면 바로 지우고 그 답변부터 쓰지 않습니다. 답변 모델에는 저장하거나 지운 건수만 알리고 기억의 글은 넘기지 않습니다. 목록 조회와 삭제 API는 아직 없습니다.
 - 기억을 바꾸기 전에 저장할 말과 지울 기억의 키를 실행 기록에 저장합니다. 처리 도중 서버가 멈추면 다시 고르지 않고, 재시작한 뒤 다른 준비보다 먼저 저장한 계획대로 마저 처리합니다. 재시작할 때 기억이 꺼져 있으면 지우기만 합니다.
@@ -113,6 +116,19 @@ POST /runs → 저장된 기억 조회 ┬ 필요한 기억 고르기 ───�
 - 기억을 고르지 못하면 알레르기 같은 조건이 빠질 수 있으므로 답하지 않고 `failed`로 마칩니다. 저장만 실패하면 답변은 계속합니다.
 - 기억은 [실행 상태와 같은 DB](development.md#실행-상태-저장)에 저장합니다. 실행 기록과 달리 2시간이 지나도 지우지 않습니다. 유효 기간이 있는 기억은 기간이 끝난 뒤 다음 정리 때 지웁니다. `runtime` 스키마는 백업에서 제외되므로 DB를 잃으면 기억도 복구할 수 없습니다.
 - 고르기와 저장은 동시에 실행하며, 각각 첫 전송과 재시도를 합해 최대 30초까지 전송을 기다립니다. 이 시간은 상위 Agent의 대기 한도와 별도입니다. 이 모델 호출 최대 2회는 실행 이벤트와 토큰 합계에 포함하지 않습니다. 기억을 켜면 도구 판단과 일반 채팅의 출력 한도는 1,024토큰에서 4,096토큰으로 늘어납니다.
+
+### 민감정보 기억 동의
+
+API 키로 호출할 때는 경로 앞에 `/api`를 붙입니다. 소유자는 인증 정보로 정하며 요청 본문에서 받지 않습니다. `HEARTS_MEMORY`를 꺼도 사용할 수 있습니다.
+
+| 요청 | 동작 |
+| --- | --- |
+| `GET /runs/memory/sensitive-consent` | `{"agreed": false, "decided_at": null}`처럼 현재 선택을 반환합니다. `decided_at`이 `null`이면 아직 고르지 않은 것이며 동의하지 않은 것으로 처리합니다. |
+| `PUT /runs/memory/sensitive-consent` | `{"agreed": true}`는 동의, `{"agreed": false}`는 거부 또는 철회입니다. 저장된 선택을 반환합니다. 이미 동의했으면 처음 동의한 시각을 그대로 둡니다. |
+
+- 화면은 목적, 항목, 보관 기간, 거부할 권리와 거부할 때의 불이익을 약관과 분리해 알린 뒤에만 동의를 보냅니다. [현재 처리](privacy.md#기억)
+- 동의한 뒤에 처리를 시작한 메시지부터 저장합니다. 철회하면 구분해 둔 민감정보를 바로 지우며 되돌릴 수 없습니다. 철회하기 전에 고른 민감정보는 그 뒤에 다시 동의해도 저장하지 않습니다.
+- 선택과 삭제는 함께 저장되거나 함께 취소됩니다. 503이면 어느 쪽인지 확인하지 못한 것이므로 같은 요청을 다시 보냅니다.
 
 ## 도구 추가
 
@@ -221,6 +237,12 @@ Runtime은 `prepare`와 계정·버전 검사를 마친 뒤 동기 함수 `previ
 
 **복구와 호환성** · 표시 데이터는 승인안과 함께 저장하므로 대기 중인 실행을 복원하면 원래 내용을 반환합니다. 기존 기록이나 `preview`를 지정하지 않은 도구의 경우 이 필드가 없거나 `null`일 수 있으므로 기존 표시 방식을 유지하세요. 실행 소유자는 기존 `action`도 조회할 수 있으므로 비밀값을 어느 쪽에도 넣지 마세요.
 
+### 개인 일정
+
+[AgendaWrite와 AgendaEntry](../app/contracts/agenda.py)는 인증에서 정한 소유자 범위 안에서 사용합니다. 같은 시간에 다른 기기에서 변경할 수 있으므로 항목을 수정하거나 삭제할 때는 읽은 버전을 보냅니다. 시각은 모두 시간대가 필요하고, 구간에는 끝을 포함하지 않습니다. [API 사용법](developer-api.md#개인-일정과-마감)을 참고하세요.
+
+공용 서버의 대화 모델에는 `get_schedule(day)`가 한국 시간 기준 하루와 겹치는 일정과 그날 마감인 항목을 반환합니다. 절대 날짜, 오늘·내일·모레·어제, 월요일부터 일요일, 이번 주·다음 주·지난 주의 특정 요일을 받습니다. 조회 실패는 `ToolOutcome.FAILED`이고 조회 성공 시 항목이 없을 수 있습니다. 명시적 Mock과 로컬 Playground는 오프라인 시험용 예시를 씁니다.
+
 ### 단일 조회의 정형 답변
 
 `ToolSpec.direct_answer(task: Task, args: Arguments, text: str) -> str | None`은 일반 조회 전용 선택 함수입니다. 승인 도구나 `stepper`에 지정하면 등록이 거부됩니다. [가상 일정 구현](../app/runtime/demo.py)처럼 원래 요청 전체와 실제 인자·결과를 대조한 뒤 확실한 경우에만 사용자에게 표시해도 되는 답변을 반환하세요. 외부 호출이나 쓰기를 하지 마세요.
@@ -290,7 +312,60 @@ result = await runtime.run(task, on_event=events.append)
 
 예약 확정은 전화 결과의 `data.outcome`이 `CONFIRMED`일 때만 안내합니다. 사용자가 발신 전에 승인을 거절하거나 승인 시간이 지나면 도구가 실행되지 않아 도구 이벤트도 없습니다.
 
+## 채팅 위젯
+
+예를 들어 우선순위 상위 두 건을 표시해도 ‘할 일 8개’를 누르면 같은 조건을 만족하는 여덟 건이 모두 열립니다.
+하나를 완료하면 숫자와 목록이 함께 일곱 건으로 줄고, 열려 있던 상세에서 완료를 취소할 수 있습니다.
+
+[공용 개발 API](developer-api.md)의 `X-API-Key`로 결정한 `Scope`만 사용합니다.
+[공용 서버](../app/playground.py)는 [Runtime PostgreSQL](development.md#실행-상태-저장)이 설정되면
+[HeartsWidgets](../app/interaction/widget_provider.py)를 자동으로 연결합니다. 추가 마이그레이션은 없습니다.
+DB 미설정 시 503를 반환하며 [가상 제공자](../mocks/widgets.py)는 테스트에만 주입합니다.
+처음에는 빈 할 일 목록과 추가 동작을 제공합니다. 미완료 할 일은 다음 날에도 남습니다.
+
+| 경로 | 응답 |
+| --- | --- |
+| `GET /api/widgets` | `schema_version=1`, 사용자별 `version`, 시간대가 있는 `updated_at`, `widgets` 전체 |
+| `GET /api/widgets/collections/{collection_id}` | `schedule`은 오늘 일정, `today_open_tasks`는 오늘 남은 할 일, `work`는 맡긴 일 전체. 목록에는 본문을 싣지 않습니다. |
+| `GET /api/widgets/items/{item_id}` | 제목, 본문, 시각, 완료 여부, 허용한 행동과 현재 원본 버전 `revision` |
+| `POST /api/widgets/{widget_id}/actions` | 원본 변경을 확인한 뒤 200과 최신 위젯 전체 |
+| `GET /api/widgets/events` | 구독 직후와 변경 시 SSE로 `event: widgets_changed`와 `data: {"version":43}` 전송. 앱은 버전이 증가하면 다시 조회합니다. 15초마다 대기 신호를 보내고 최대 180초 뒤 재인증을 위해 연결을 닫습니다. |
+| `GET /api/widgets/preferences` | 본인이 지정한 선호어 `topics`, 지정한 경우 `timezone`, 변경 번호 `revision`. 처음에는 빈 목록과 0 |
+| `PUT /api/widgets/preferences` | 읽은 `revision`과 `topics` 전체, 선택적인 `timezone` 전송. 선호어는 각 50자 이하, 중복 없이 최대 20개. 비우면 초기화하고 다른 기기에서 먼저 수정했다면 409 |
+| `PUT /api/widgets/calendar` | Google 기본 캘린더를 읽기 전용으로 연결하고 최신 화면 반환 |
+| `DELETE /api/widgets/calendar` | 해당 소유자의 일정 연결·메모리 캐시를 해제하고 최신 화면 반환 |
+
+### 일정 연결과 표시 순서
+
+[Google 로그인](developer-api.md#앱의-google-로그인)으로 발급받은 개인 키도 같은 소유자의 일정·할 일·설정을 읽습니다. 로그인용 ID 토큰은 캘린더 권한을 주지 않습니다.
+일정 연결 요청에서만 사용자가 허용한 Google 접근 토큰을 `X-Calendar-Access-Token` 헤더로 보냅니다.
+[Google Calendar events.list](https://developers.google.com/workspace/calendar/api/v3/reference/events/list)의 `calendar.events.readonly` 권한을 사용합니다.
+개인 일정·마감, Google 일정, 맡긴 일의 오늘은 같은 시간대를 사용합니다. 초기값은 서울입니다. Google을 쓰지 않아도 선호 설정에서 `"timezone":"America/Los_Angeles"`처럼 지정할 수 있습니다. 생략하면 기존 설정을 유지하고 `null`로 보내면 서울로 돌아갑니다. Google 연결 시 `?timezone=America/Los_Angeles`를 지정해도 같은 설정과 변경 번호를 갱신합니다. 연동 해제·만료·서버 재시작 후에도 이 설정을 유지합니다.
+[공통 조회](../app/integration/connectors/google_calendar.py)는 반복 일정을 펼치고 취소 건을 제외합니다. 위젯에서만 장소·설명을 요청하고 ID·버전은 해시로 표시합니다. 예약 조회의 원본 ID·버전과 시간 검증에는 상세 정보가 들어가지 않습니다. 전체 페이지를 읽지 못하면 일부만 표시하지 않습니다.
+[개인 일정](#개인-일정)에 등록한 오늘 일정과 마감은 항상 집계합니다. 원본의 문의처와 전화번호는 위젯에 포함하지 않습니다. 저장한 일정이 없으면 0건입니다. Google 일정은 연결 시 더해집니다. `google_calendar` 값은 `disconnected`, `connected`, `unavailable`, `expired` 중 하나입니다. Google 조회 실패나 재연결이 필요한 경우 화면에 안내하고 Hearts 일정 수는 계속 보여줍니다.
+최초 연결 시와 이후 5분마다 조회하며 앱을 닫아도 계속합니다. [일시적인 요청 제한](https://developers.google.com/workspace/calendar/api/guides/errors)과 조회 장애는 연결을 유지하고 5분·10분·20분 간격으로 재시도합니다. 성공하면 5분으로 돌아갑니다. 연결 해제, 접근 토큰 만료·권한 거부 확인, 서버 재시작 또는 연결 후 1시간이 지나면 다시 연결해야 합니다. 일정 연결이 없는 계정은 위젯을 10분간 사용하지 않으면 주기 작업을 멈추고 다음 요청 때 다시 시작합니다.
+
+1. `read(scope)`는 [WidgetData](../app/contracts/widget.py) 한 버전을 반환합니다. `next`(focus)는 승인·답변 대기, 30분 안에 시작하는 일정, 선호와 관련된 항목 순으로 최대 두 건과 할 일 수를 표시합니다. [선호 정렬](../app/proactivity/widget_priority.py)은 위젯 설정에 지정한 표현을 제목에 포함한 항목을 먼저 보여줍니다. `HEARTS_MEMORY=1`일 때는 추가로 본인에게 해당하며 유효한 우선순위·선호 표현과 제목의 공통 단어를 사용합니다. 기억을 읽지 못하면 직접 지정한 선호와 상태·시각으로 정렬합니다.
+2. `today`(day)는 오늘 일정과 남은 할 일을 집계합니다. `assigned`(work)는 진행 중인 업무와 오늘의 [활동 기록](../app/runtime/widget_work.py)을 사용합니다. 일정 조회·웹 검색·브라우저 탐색·공공데이터 조회·전화 발신의 도구 결과와 실행 상태가 모두 성공일 때만 완료입니다. 일반 답변과 가상 일정 조회만 있는 기록은 제외합니다.
+3. 짧은 표시에는 `short` 또는 `title`을 사용합니다. 앱이 `accent`로 강조하고 `starts_at`이 있으면 남은 시간을 계산합니다. `target`은 항목 또는 목록의 ID입니다. ID는 영문·숫자·밑줄·하이픈 1~100자이며 계정 정보나 원본 URL을 넣지 않습니다. 본문과 문구는 일반 텍스트입니다.
+4. 위젯을 사용 중인 계정마다 5분 주기와 자정·일정 임박·시작·선호 만료 시각 중 가장 이른 때 다시 계산합니다. 직접 수정과 실행 상태·대화 기억 변경은 즉시 갱신합니다. 본문·권한만 달라져도 `version`을 올립니다. 같은 범위에서 재시작 후에도 단조 증가하는 정수(0~2⁵³−1)를 사용합니다. 저장이 끝나면 SSE 구독에 알립니다. 앱이 닫힌 상태의 기기 푸시는 보내지 않습니다.
+
+### 할 일 변경
+
+`next`와 `today`에서 명시적으로 허용된 행동만 받습니다. 모든 요청에 새 UUID `request_id`와 `target`을 보냅니다.
+`create`는 `{"kind":"collection","id":"today_open_tasks"}` 대상이고, 나머지는 `{"kind":"item","id":"task_1"}`과 사용자가 본 `expected_revision`을 요구합니다.
+`create`와 `edit`의 `value`는 제목(1~500자)과 본문(0~4,000자)이 담긴 `{"title":"안건 정리","body":""}`입니다.
+4,000자를 넘는 본문에는 제공자가 `edit`을 허용하지 않습니다. 모바일 응답 한도(1 MiB)를 초과하는 목록은 일부만 표시하지 않고 503을 반환합니다.
+`set_completed`에는 최종 상태를 불리언으로 보내고 `delete`에서는 `value`를 생략합니다. 일정·맡긴 일은 읽기 전용이며 전화나 예약을 승인할 수 없습니다.
+
+Hearts 자체 할 일을 [서버 DB](../app/integration/widget_store.py)에 저장합니다. `transaction(scope, request_id)`에서 같은 요청을 직렬화합니다. 원본 권한과 버전을 검사하고 할 일·화면 버전·중복 확인용 비교값을 한 번에 저장합니다. DB가 반환한 값이 일치해야 결과를 공개합니다.
+같은 요청은 다시 쓰지 않고 현재 화면을 반환합니다. 다른 경로·내용으로 ID를 재사용하거나 원본 버전이 다르면 409입니다.
+다른 사용자 또는 없는 대상은 404, 금지된 행동은 403, 잘못된 형식은 422, 원본 확인 실패는 503입니다.
+원본 계정의 오류로 앱 자체 인증 실패(401)를 반환하지 않습니다.
+
 ## Playground 실행 API
+
+[모바일 탐색 v1](mobile-use.md)은 개인 키로 인증한 공용 API에서 기본 제공됩니다. 기기에서 대상과 화면 공유를 확인한 실행에서만 사용합니다. [요청·응답 모델](../app/contracts/mobile_use.py)에 따라 `POST /api/runs`에 `mobile`을 넣고 `/mobile`로 화면과 명령을 주고받습니다. `/steer`에서 진행 중인 지시를 바꿉니다. 실행 조회와 같은 요청의 재접수 시 `mobile.intent_rev`는 최신 지시 버전입니다.
 
 `uv run --locked uvicorn app.playground:app --host 127.0.0.1 --port 8010 --no-proxy-headers`로 실행합니다.
 위 로컬 진입점은 인증이 없으므로 외부에 공개하거나 프록시로 연결하지 마세요.
@@ -519,9 +594,14 @@ ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니�
 - 정상 종료 시 마지막 `result`에는 전체 답변이 들어 있습니다. 이미 재생한 문장을 다시 읽지 마세요. 실행을 취소하면 남은 합성도 중단합니다. 이미 보낸 모델 및 ElevenLabs 요청에는 비용이 발생할 수 있습니다.
 - 대화 모델이 출력 한도에 도달하면 완성된 문장까지 재생하고 `completed`로 마칩니다. 미완성 부분은 버리고 `result.message`에만 길이 제한 안내를 덧붙입니다. 완성된 문장이 없으면 `failed`로 마칩니다.
 
+### 공공데이터 조회
+
+[공공 API 도구](public-api-catalog.md)는 활용 승인을 받고 서버가 허용한 서비스 중에서 선택합니다. 페이지를 지원하는 조회는 선택 인자 `page`로 한 페이지씩 요청합니다.
+
 ### 공용 웹 탐색
 
 - `GET /config`의 `tools`에 `web_search`가 있으면 대화 모델이 공개 검색어를 `web_search(query)`로 조회할 수 있습니다. 모델은 주제, 지역, 시점 등 필요한 조건을 짧은 핵심어로 정리합니다. 서버는 검색어와 검색 옵션만 보냅니다. 기본 제공자는 Tavily Advanced입니다. Tavily 호출이 실패하고 Exa 키가 있으면 같은 검색어로 Exa Auto를 한 번 호출합니다. 정상 응답이 0건이거나 요청을 취소하면 재시도하지 않습니다. Tavily에는 한글이 포함된 검색어에 한해 한국어 결과를 우선하도록 요청하며 자체 답변 생성은 끕니다. 텍스트 채팅에서 모델은 최대 8건의 번호, 제목, 도메인, 발췌(결과당 최대 1,200자)와 날짜를 받습니다. 전체 HTTPS 주소는 서버가 보관하고 음성 검색에서는 기존처럼 모델에도 전달합니다. 브라우저가 꺼져 있어도 동작합니다.
+- 한 실행에서 공개 검색을 한 번 마치면 추가 질문이나 승인 뒤 같은 실행을 재개해도 첫 결과와 출처 번호를 유지합니다. 서버를 재시작해 저장한 결과를 복원할 때도 같습니다. 빈 결과와 조회 실패도 한 번으로 셉니다. 검색어 검사를 통과하지 못했거나 검색 전에 질문했다면 답을 받은 뒤 검색할 수 있습니다. 응답을 받기 전에 서버가 중단되면 같은 검색어로 이어 갑니다.
 - 공개 검색어 검사를 통과하면 첫 요청 직전과 최종 결과를 받은 뒤에 실행 소유자에게 `search` SSE 이벤트를 보냅니다. Exa 재시도 중에는 `searching`을 유지합니다. 검색어가 거부되거나 호출 한도를 넘긴 경우에는 보내지 않습니다. `AgentEvent`에는 검색어나 출처를 기록하지 않습니다.
 
 ```text
@@ -551,6 +631,7 @@ data: {"run_id":"…","search":{"query":"서울 날씨","sources":[{"title":"예
 
 - `GET /config`의 `browser`가 설정되면 OpenAI 또는 Bedrock 모드에서 `browser_use(target)`를 선택할 수 있습니다. Mock은 일정 조회 전용입니다.
 - 기존 실행 소유자만 `GET /runs/{run_id}?after=0`으로 실행 중인 화면을 확인합니다. `frame`이 마지막으로 받은 번호보다 크면 `jpeg`에 Base64 JPEG가 포함됩니다. 다음 요청은 받은 번호를 `after`에 지정합니다. `browser_progress`는 최근 진행 문구입니다.
+- Playground 탭이 숨겨지면 탐색 화면 조회만 멈춥니다. 탭이 다시 보이면 마지막으로 받은 `frame` 이후의 최신 화면을 요청합니다. 승인 요청과 최종 답변을 받는 SSE 연결은 유지합니다.
 - 공개 세션의 캡처에는 검색창과 정렬·가격·날짜 등 용도가 확인된 필터가 보입니다. 비밀번호·카드·인증 관련 표시가 있거나 용도가 불분명한 입력란은 불투명한 회색으로 가립니다. 다른 출처의 프레임과 계정 프로필 세션에서는 검색창도 가립니다. 이 규칙은 캡처에만 적용되며 사이트가 본문에 표시한 검색어나 결과는 그대로 보일 수 있습니다.
 - 서버는 실행 중 최신 한 장만 보관합니다. 종료 또는 취소 시 폐기합니다. SSE와 기본 조회에는 이미지가 포함되지 않습니다. 웹 탐색 내부 모델 호출과 토큰은 [실행별 모델 사용량](#실행별-모델-사용량)에 포함됩니다.
 - 특정 사이트 탐색과 화면 조작에는 `browser_use(target)`를 사용합니다. API가 내부 모델에 현재 화면의 본문과 링크, 조작 대상의 역할·이름·선택 상태를 전달합니다. 입력창 값과 화면 이미지는 모델용 관찰 데이터에서 제외합니다. 공개 검색어는 사용자 요청과 사이트 결과 본문에 포함될 수 있습니다.

@@ -13,6 +13,7 @@ from app.interaction import web_search
 from app.interaction.web_search import SearchPreview, SearchSource, resolve_answer, search_tool
 from app.playground import app
 from app.runtime import runs
+from tests.runtime.api_helpers import wait_for_run
 
 from .computer_use.test_preview import Script, task, tool
 
@@ -525,9 +526,97 @@ def test_voice_search_has_no_text_acknowledgement(client, send, monkeypatch):
     send.assert_awaited_once()
 
 
+def _answer(client, path):
+    waiting = wait_for_run(client, path, "waiting_clarification")
+    client.post(
+        path + "/answer",
+        json={"question_id": waiting["clarification"]["question_id"], "text": "공개 관측 자료"},
+    ).raise_for_status()
+    return waiting["search"]
+
+
+@pytest.mark.parametrize("status", ["ready", "empty", "failed"])
+def test_question_cannot_replace_numbered_search_sources(client, send, monkeypatch, status):
+    first = [{"title": "첫 자료", "url": "https://example.org/first"}] if status == "ready" else []
+    send.side_effect = [
+        httpx.Response(503 if status == "failed" else 200, json={"results": first}),
+        httpx.Response(200, json={"results": [{"url": "https://example.org/second"}]}),
+    ]
+    model = Script(
+        tool("web_search", query="달 얼음"),
+        tool("ask_user", question="어떤 자료를 정리할까요?", options=[]),
+        tool("web_search", query="달 표면"),
+        AIMessage(content='{"message":"처음 조회한 결과입니다.","source_ids":[1],"preview_id":1}'),
+    )
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    run = client.post("/runs", json={"message": "달 얼음 자료 찾아줘"}).json()
+    path = "/runs/" + run["run_id"]
+    original = _answer(client, path)
+    assert original["status"] == status
+    result = wait_for_run(client, path, "completed")
+    assert result["search"] == original
+    assert result["sources"] == first
+    assert result["preview_url"] == (first[0]["url"] if first else None)
+    assert client.get(path + "/events").text.count("event: search") == 2
+    send.assert_awaited_once()
+
+
+def test_first_valid_search_can_follow_a_question(client, send, monkeypatch):
+    send.return_value = httpx.Response(200, json={"results": [{"url": "https://example.org/a"}]})
+    model = Script(
+        tool("web_search", query=""),
+        tool("ask_user", question="어떤 자료를 찾을까요?", options=[]),
+        tool("web_search", query="달 관측"),
+        AIMessage(content='{"message":"확인했습니다.","source_ids":[1],"preview_id":1}'),
+    )
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    run = client.post("/runs", json={"message": "달 자료 찾아줘"}).json()
+    path = "/runs/" + run["run_id"]
+    assert _answer(client, path) is None
+    assert wait_for_run(client, path, "completed")["preview_url"] == "https://example.org/a"
+    send.assert_awaited_once()
+    assert json.loads(send.await_args.args[0].content)["query"] == "달 관측"
+
+
+def test_restore_unfinished_search_continues_the_same_query(send, monkeypatch):
+    model = Script(
+        tool("web_search", query="달 관측"),
+        AIMessage(content='{"message":"조회 완료","source_ids":[1],"preview_id":1}'),
+    )
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+
+    async def scenario():
+        started = asyncio.Event()
+
+        async def fetch(request):
+            if not started.is_set():
+                started.set()
+                await asyncio.Future()
+            return httpx.Response(200, json={"results": [{"url": "https://example.org/a"}]})
+
+        send.side_effect = fetch
+        run = runs.Run("달 관측 자료", "bedrock", task().scope)
+        await asyncio.wait_for(started.wait(), timeout=3)
+        assert run.view().search.status == "searching"
+        await run.suspend()
+        restored = (await runs.restore_runs(run.storage, None))[run.id]
+        await restored.worker
+        assert restored.view().preview_url == "https://example.org/a"
+        queries = [json.loads(m.args[0].content)["query"] for m in send.await_args_list]
+        assert queries == ["달 관측", "달 관측"]
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("abrupt", [False, True])
-def test_restore_search_while_generating_answer(send, monkeypatch, abrupt):
-    model = Script(tool("web_search", query="서울 날씨"), "block", AIMessage(content="완료"))
+@pytest.mark.parametrize("repeat", [False, True])
+def test_restore_search_while_generating_answer(send, monkeypatch, abrupt, repeat):
+    model = Script(
+        tool("web_search", query="서울 날씨"),
+        "block",
+        *([tool("web_search", query="강수 예보")] if repeat else []),
+        AIMessage(content="완료"),
+    )
     monkeypatch.setattr(runs, "build_model", lambda mode: model)
     send.return_value = httpx.Response(200, json={"results": [{"url": "https://example.org/a"}]})
 

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Annotated
 from uuid import UUID, uuid5
 
+import httpx
 from fastapi import APIRouter, Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -20,6 +21,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.contracts import Scope
+from app.contracts.interfaces import WidgetProvider
 from app.core.config import (
     BROWSER_TIMEOUT,
     MAX_BROWSER_MODEL_CALLS,
@@ -46,17 +48,24 @@ from app.core.logging import log_key_id
 from app.core.playground_sessions import PlaygroundSessions
 from app.core.server_logging import protect_server_logs
 from app.developer_openapi import SCHEMA_PATH, Config, developer_schema
+from app.integration import google_login
+from app.integration.connectors import schedule
 from app.integration.connectors import search as search_provider
 from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
-from app.interaction import phone, web_search
+from app.interaction import agenda, phone, web_search
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_DESCRIPTION
+from app.interaction.router import widget_router
+from app.interaction.widget_provider import HeartsWidgets
 from app.memory import conversation
+from app.memory.router import router as memory_router
+from app.runtime import mobile
 from app.runtime.check_requests import CheckProviders
+from app.runtime.checkpoint import RuntimeStore
 from app.runtime.clarification import QUESTION_RULES, ask_user
 from app.runtime.demo import get_schedule
 from app.runtime.graph import SYSTEM_PROMPT
-from app.runtime.router import check_router, lifespan, router
+from app.runtime.router import check_router, lifespan, mobile_router, router
 
 WEB = Path(__file__).with_name("web")
 SCOPES = UUID("7d0f5c1e-5a0b-4f0e-9b57-3c1d6d1f2a84")
@@ -124,9 +133,14 @@ def install_openai_key(routes: APIRouter) -> None:
 
 
 def install_playground(
-    app: FastAPI, *, shared: bool, check_providers: CheckProviders | None = None
+    app: FastAPI,
+    *,
+    shared: bool,
+    check_providers: CheckProviders | None = None,
+    widget_provider: WidgetProvider | None = None,
 ) -> None:
     protect_server_logs()
+    app.state.shared = shared
     settings = KatSettings.from_env()
     app.state.phone = phone.PhoneService(KatClient(settings)) if settings else None
     if settings and settings.result_url:
@@ -144,6 +158,12 @@ def install_playground(
         async def database_error(request: Request, exc: SQLAlchemyError):
             return unavailable()
 
+    google = google_login.GoogleLogin.from_env() if engine is not None else None
+    if google is not None:
+        app.include_router(
+            google_login.login_router(google, engine, google_login.google_signing_key())
+        )
+
     if not shared:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
 
@@ -159,6 +179,9 @@ def install_playground(
 
         if path == "/logout" and request.method == "POST":
             return sessions.logout(request)
+        if google is not None and path == google_login.PATH and request.method == "POST":
+            # 키가 없는 앱이 키를 받는 경로다. Google ID 토큰은 경로 안에서 확인한다.
+            return await call_next(request)
         key_id = None
         if api or (path == "/login" and request.method == "POST"):
             if engine is None:
@@ -176,6 +199,7 @@ def install_playground(
                 return sessions.login(request, key.id)
             request.state.log_key_id = log_key_id(key.id)
             request.state.usage_key_id = usage_id(key.id)
+            request.state.mobile_api = True
             identity = ("api", key.owner)
         elif user := request.headers.get("x-hearts-user"):
             # Nginx는 Basic 인증을 거친 경로에만 이 헤더를 설정한다.
@@ -213,7 +237,19 @@ def install_playground(
             and str(session_key_id) == team_usage_key_id
         )
         request.state.scope = scope_for(*identity)
-        return await call_next(request)
+        path = request.url.path
+        mobile_body = request.method == "POST" and (
+            path.endswith(("/mobile", "/steer")) or "x-mobile-token" in request.headers
+        )
+        if mobile_body:
+            size = request.headers.get("content-length", "")
+            if not size.isdecimal() or len(size) > 8 or int(size) > 48 * 1024:
+                return JSONResponse({"detail": "요청 크기를 확인하세요."}, status_code=413)
+        response = await call_next(request)
+        # FastAPI의 기본 오류에는 거절한 화면과 입력값이 포함될 수 있다.
+        if response.status_code == 422 and mobile_body:
+            return JSONResponse({"detail": "모바일 요청 형식을 확인하세요."}, status_code=422)
+        return response
 
     @app.middleware("http")
     async def check_access(request: Request, call_next):
@@ -241,6 +277,8 @@ def install_playground(
                     {"detail": "같은 출처에서만 요청할 수 있습니다."}, status_code=403
                 )
             response = await authenticated(request, call_next, ("local", "local"))
+        if response.status_code == 422 and request.url.path.startswith("/api/calendar/events"):
+            response = JSONResponse({"detail": "일정과 문의 정보를 확인하세요."}, status_code=422)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Frame-Options"] = "DENY"
         return response
@@ -252,7 +290,12 @@ def install_playground(
             model_id = BedrockConfig.from_env(preset=bedrock_preset()).model_id
         except BedrockConfigError:
             model_id = None
-        tools = [{"name": get_schedule.name, "description": get_schedule.description}]
+        tools = [
+            {
+                "name": get_schedule.name,
+                "description": schedule.DESCRIPTION if shared else get_schedule.description,
+            }
+        ]
         if search_provider.provider() is not None:
             tools.append({"name": "web_search", "description": web_search.DESCRIPTION})
         if transport.enabled():
@@ -271,6 +314,7 @@ def install_playground(
             "bedrock_model": model_id,
             "system_prompt": SYSTEM_PROMPT + QUESTION_RULES,
             "tools": tools,
+            "mobile_use": mobile.SUPPORT if mobile.enabled(request) else None,
             "browser": {
                 "max_steps": MAX_BROWSER_STEPS,
                 "max_model_calls": MAX_BROWSER_MODEL_CALLS,
@@ -289,6 +333,7 @@ def install_playground(
         endpoints.get(
             "/runs/usage", tags=["Agent Loop"], summary="내 API 키의 모델 사용량과 예상 비용"
         )(personal_usage)
+    endpoints.include_router(memory_router)
     endpoints.include_router(router)
 
     demo = None
@@ -306,7 +351,24 @@ def install_playground(
             async with AsyncExitStack() as stack:
                 if demo:
                     await stack.enter_async_context(demo.running())
-                yield await stack.enter_async_context(lifespan(app))
+                state = await stack.enter_async_context(lifespan(app))
+                storage = state["storage"]
+                # 공용 앱에서 재시작하면 사라지는 할 일을 만들지 않는다.
+                if (
+                    engine is None
+                    or widget_provider is not None
+                    or not isinstance(storage.store, RuntimeStore)
+                ):
+                    yield state
+                else:
+                    async with httpx.AsyncClient(timeout=5, trust_env=False) as http:
+                        provider = HeartsWidgets(storage, state["runs"], http)
+                        app.state.widget_provider = provider
+                        try:
+                            yield state
+                        finally:
+                            app.state.widget_provider = None
+                            await provider.close()
         finally:
             if engine is not None:
                 await run_in_threadpool(engine.dispose)
@@ -325,7 +387,11 @@ def install_playground(
                 503: {"description": "API 키 저장소 연결 실패"},
             },
         )
+        api.include_router(mobile_router)
         api.get("/config", response_model=Config, tags=["설정"], summary="서버 설정 조회")(config)
+        api.include_router(agenda.router)
+        app.state.widget_provider = widget_provider
+        api.include_router(widget_router)
         api.include_router(endpoints)
         # 명시적으로 설정한 시연과 인증 테스트만 사용한다. 웹 세션에는 노출하지 않는다.
         if demo:

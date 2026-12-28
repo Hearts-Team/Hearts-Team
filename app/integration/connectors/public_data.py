@@ -207,17 +207,20 @@ async def lookup(item: dict, args: dict) -> tuple[str, ToolOutcome]:
             return "시외버스는 한국 시간 기준 당일 배차만 제공합니다.", ToolOutcome.UNKNOWN
     key = os.environ["PUBLIC_DATA_SERVICE_KEY"].strip()
     params = dict(req["defaults"])
+    fields = item["input_schema"]["properties"]
+    if "page" in fields:
+        # 도구 호출자가 입력하지 않은 선택 인자는 LangChain에서 빠질 수 있다.
+        page = args.get("page", fields["page"]["default"])
+        if type(page) is not int or page < 1:
+            return failure
+        args = {**args, "page": page}
     for name, value in args.items():
         # 일부 기관은 선택 조건을 "None" 문자열로 받으면 결과가 0건이 된다.
-        if value is None and name in item["input_schema"]["properties"]:
+        if value is None and name in fields:
             if name in item["input_schema"]["required"]:
                 return failure
             continue
-        if (
-            name not in item["input_schema"]["properties"]
-            or _PRIVATE.search(str(value))
-            or key in str(value)
-        ):
+        if name not in fields or _PRIVATE.search(str(value)) or key in str(value):
             return "공개 조회 조건만 입력하세요.", ToolOutcome.FAILED
         params[req["aliases"].get(name, name)] = value
     params[req["key_param"]] = key
@@ -239,4 +242,6 @@ async def lookup(item: dict, args: dict) -> tuple[str, ToolOutcome]:
         "fields": item["output_fields"],
         "rows": rows,
     }
+    if "page" in args:
+        result["requested_page"] = args["page"]
     return json.dumps(result, ensure_ascii=False), ToolOutcome.SUCCEEDED

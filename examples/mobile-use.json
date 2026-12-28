@@ -1,0 +1,198 @@
+{
+  "config": {
+    "mobile_use": {
+      "version": 1,
+      "capabilities": [
+        "elements",
+        "tap",
+        "scroll",
+        "type"
+      ]
+    }
+  },
+  "start": {
+    "request_id": "20000000-0000-4000-8000-000000000001",
+    "message": "딸기 상품 하나 골라서 상세 화면 열어줘",
+    "mobile": {
+      "version": 1,
+      "capabilities": [
+        "elements",
+        "tap",
+        "scroll",
+        "type"
+      ],
+      "session_id": "30000000-0000-4000-8000-000000000001",
+      "platform": "ios",
+      "allowed_apps": [
+        "web:shop.example"
+      ]
+    }
+  },
+  "accepted": {
+    "run_id": "10000000-0000-4000-8000-000000000001",
+    "status": "running",
+    "mobile": {
+      "version": 1,
+      "capabilities": [
+        "elements",
+        "tap",
+        "scroll",
+        "type"
+      ],
+      "session_id": "30000000-0000-4000-8000-000000000001",
+      "intent_rev": 1
+    }
+  },
+  "first": {
+    "session_id": "30000000-0000-4000-8000-000000000001",
+    "intent_rev": 1,
+    "turn_id": 1,
+    "kind": "observe",
+    "screen": {
+      "app_key": "web:shop.example",
+      "screen_rev": 3000000042,
+      "elements": [
+        {
+          "id": "1",
+          "role": "link",
+          "label": "상세 보기",
+          "context": "딸기 500g · 7500원",
+          "actions": [
+            "tap"
+          ]
+        },
+        {
+          "id": "2",
+          "role": "link",
+          "label": "상세 보기",
+          "context": "딸기 300g · 6900원",
+          "actions": [
+            "tap"
+          ]
+        }
+      ]
+    }
+  },
+  "pause": {
+    "session_id": "30000000-0000-4000-8000-000000000001",
+    "intent_rev": 1,
+    "kind": "pause",
+    "event_id": "50000000-0000-4000-8000-000000000001"
+  },
+  "paused": {
+    "session_id": "30000000-0000-4000-8000-000000000001",
+    "intent_rev": 2,
+    "phase": "paused"
+  },
+  "late": {
+    "session_id": "30000000-0000-4000-8000-000000000001",
+    "intent_rev": 1,
+    "kind": "command",
+    "app_key": "web:shop.example",
+    "screen_rev": 3000000042,
+    "op": "tap",
+    "command_id": "40000000-0000-4000-8000-000000000001",
+    "target": "1",
+    "expires_at": "2030-01-01T00:00:10Z"
+  },
+  "update": {
+    "session_id": "30000000-0000-4000-8000-000000000001",
+    "intent_rev": 2,
+    "kind": "update",
+    "event_id": "60000000-0000-4000-8000-000000000001",
+    "text": "7천 원 이하만"
+  },
+  "awaiting": {
+    "session_id": "30000000-0000-4000-8000-000000000001",
+    "intent_rev": 2,
+    "phase": "awaiting_screen"
+  },
+  "fresh": {
+    "session_id": "30000000-0000-4000-8000-000000000001",
+    "intent_rev": 2,
+    "turn_id": 2,
+    "kind": "observe",
+    "previous": {
+      "command_id": "40000000-0000-4000-8000-000000000001",
+      "status": "discarded"
+    },
+    "screen": {
+      "app_key": "web:shop.example",
+      "screen_rev": 3000000042,
+      "elements": [
+        {
+          "id": "1",
+          "role": "link",
+          "label": "상세 보기",
+          "context": "딸기 500g · 7500원",
+          "actions": [
+            "tap"
+          ]
+        },
+        {
+          "id": "2",
+          "role": "link",
+          "label": "상세 보기",
+          "context": "딸기 300g · 6900원",
+          "actions": [
+            "tap"
+          ]
+        }
+      ]
+    }
+  },
+  "wait": {
+    "session_id": "30000000-0000-4000-8000-000000000001",
+    "intent_rev": 2,
+    "kind": "wait"
+  },
+  "poll": {
+    "session_id": "30000000-0000-4000-8000-000000000001",
+    "intent_rev": 2,
+    "turn_id": 3,
+    "kind": "poll"
+  },
+  "tap": {
+    "session_id": "30000000-0000-4000-8000-000000000001",
+    "intent_rev": 2,
+    "kind": "command",
+    "app_key": "web:shop.example",
+    "screen_rev": 3000000042,
+    "op": "tap",
+    "command_id": "70000000-0000-4000-8000-000000000001",
+    "target": "2",
+    "expires_at": "2030-01-01T00:00:15Z"
+  },
+  "after": {
+    "session_id": "30000000-0000-4000-8000-000000000001",
+    "intent_rev": 2,
+    "turn_id": 4,
+    "kind": "observe",
+    "previous": {
+      "command_id": "70000000-0000-4000-8000-000000000001",
+      "status": "applied"
+    },
+    "screen": {
+      "app_key": "web:shop.example",
+      "screen_rev": 3,
+      "elements": [
+        {
+          "id": "1",
+          "role": "heading",
+          "label": "딸기 300g 상세 정보",
+          "actions": []
+        }
+      ]
+    }
+  },
+  "done": {
+    "session_id": "30000000-0000-4000-8000-000000000001",
+    "intent_rev": 2,
+    "kind": "done"
+  },
+  "result": {
+    "run_id": "10000000-0000-4000-8000-000000000001",
+    "status": "completed",
+    "message": "6,900원짜리 딸기 300g 상품의 상세 화면을 열었어요."
+  }
+}

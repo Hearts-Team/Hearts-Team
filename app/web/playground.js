@@ -239,6 +239,58 @@ function summarize(run, event) {
   }
 }
 
+function showBrowserPreview(run) {
+  const preview = document.createElement("figure");
+  run.answer.before(preview);
+  const caption = append(preview, "figcaption", "브라우저를 여는 중…");
+  const image = append(preview, "img", "");
+  image.alt = "공개 웹페이지 탐색 화면";
+  image.hidden = true;
+  let frame = 0;
+  let timer;
+  let controller;
+
+  async function poll(signal) {
+    if (signal.aborted || document.hidden) return;
+    try {
+      const data = await api(run.path + "?after=" + frame, {signal});
+      if (signal.aborted) return;
+      if (!activeStatuses.includes(data.status)) return stop();
+      if (data.browser_progress) caption.textContent = data.browser_progress;
+      if (data.jpeg) {
+        image.src = "data:image/jpeg;base64," + data.jpeg;
+        image.hidden = false;
+        frame = data.frame;
+      }
+    } catch { /* The event stream still delivers the final answer. */ }
+    if (!signal.aborted) timer = setTimeout(poll, 700, signal);
+  }
+
+  function pause() {
+    clearTimeout(timer);
+    controller?.abort();
+  }
+
+  function refresh() {
+    pause();
+    if (document.hidden) return;
+    controller = new AbortController();
+    poll(controller.signal);
+  }
+
+  function stop() {
+    pause();
+    document.removeEventListener("visibilitychange", refresh);
+  }
+
+  document.addEventListener("visibilitychange", refresh);
+  refresh();
+  return () => {
+    stop();
+    preview.remove();
+  };
+}
+
 // 병렬 도구의 종료 순서가 달라져도 시작한 행을 갱신한다.
 function record(run, event) {
   if (event.sequence <= run.events.length) return;
@@ -246,29 +298,9 @@ function record(run, event) {
   if (event.event_type.startsWith("model_") || event.event_type.startsWith("tool_")) {
     schedulePreviews(run);
   }
-  if (event.tool_name === "browser_use" && event.event_type === "tool_started" && !run.preview) {
-    run.preview = document.createElement("figure");
-    run.answer.before(run.preview);
-    const caption = append(run.preview, "figcaption", "브라우저를 여는 중…");
-    const image = append(run.preview, "img", "");
-    image.alt = "공개 웹페이지 탐색 화면";
-    image.hidden = true;
-    let frame = 0;
-    const poll = async () => {
-      if (current !== run || !busy) return;
-      try {
-        const data = await api(run.path + "?after=" + frame);
-        if (current !== run || !busy || !activeStatuses.includes(data.status)) return;
-        if (data.browser_progress) caption.textContent = data.browser_progress;
-        if (data.jpeg) {
-          image.src = "data:image/jpeg;base64," + data.jpeg;
-          image.hidden = false;
-          frame = data.frame;
-        }
-      } catch { /* The event stream still delivers the final answer. */ }
-      if (current === run && busy) setTimeout(poll, 700);
-    };
-    poll();
+  if (event.tool_name === "browser_use" && event.event_type === "tool_started" &&
+      current === run && busy && !run.closePreview) {
+    run.closePreview = showBrowserPreview(run);
   }
   $("#idle").hidden = true;
   $("#json").disabled = false;
@@ -344,7 +376,7 @@ function showPreviews(run, view) {
     if (view.status === "running") setStatus("running");
   }
   if (view.status === "waiting_clarification" && view.clarification && !run.question) {
-    showQuestion(run, view.clarification);
+    showQuestion(run, view);
   }
   const {task_preview: task, progress_preview: progress, result_preview: result} = view;
   const snapshot = JSON.stringify([task, progress, result]);
@@ -505,9 +537,28 @@ function approvalEditor(card, values, inputs) {
   };
 }
 
-function showQuestion(run, question) {
-  const {question_id, preview} = question;
-  const card = previewCard("clarification", preview);
+function questionNotice(view) {
+  const {kind, notice} = view.clarification.preview;
+  const caution = "비밀번호나 인증번호 등 민감한 정보는 입력하지 마세요.";
+  const provider = view.mode === "openai" ? "OpenAI" :
+    view.mode === "bedrock" ? "AWS Bedrock" : "선택한 AI 서비스";
+  let destination;
+  if (view.mode === "mock") {
+    destination = "모의 실행에서는 외부 AI 서비스로 답변을 보내지 않아요.";
+  } else if (view.task_preview?.source === "proactive") {
+    destination = provider + "에는 답변을 받았다는 사실만 알려요.";
+  } else {
+    const content = kind === "single_choice" ? "선택한 항목의 이름을" : "입력한 답변을";
+    destination = content + " " + provider + "에 보내 다음 답변에 사용해요.";
+  }
+  return [destination, notice, !notice?.includes(caution) && caution].filter(Boolean).join("\n");
+}
+
+function showQuestion(run, view) {
+  const {question_id, preview, expires_at} = view.clarification;
+  const card = previewCard("clarification", {...preview, notice:questionNotice(view)});
+  const notice = card.querySelector(".preview-notice");
+  notice.id = "answer-notice-" + question_id;
   run.question = {id:question_id, card};
   run.answer.before(card);
   setStatus("waiting_clarification");
@@ -516,6 +567,7 @@ function showQuestion(run, question) {
   box.autocomplete = "off";
   const fields = append(box, "fieldset", "");
   fields.setAttribute("aria-label", preview.title);
+  fields.setAttribute("aria-describedby", notice.id);
   const choice = preview.kind === "single_choice";
   if (choice) {
     for (const option of preview.options) {
@@ -537,7 +589,7 @@ function showQuestion(run, question) {
     text.rows = 2;
     text.placeholder = preview.placeholder || "답변을 입력하세요";
   }
-  const until = new Date(question.expires_at).toLocaleString("ko-KR");
+  const until = new Date(expires_at).toLocaleString("ko-KR");
   append(box, "small", until + "까지 답변할 수 있어요.");
   const note = append(box, "small", "");
   note.setAttribute("role", "status");
@@ -904,7 +956,8 @@ function finish(run, result) {
   run.stream?.close();
   clearTimeout(run.refreshTimer);
   run.result = result;
-  run.preview?.remove();
+  run.closePreview?.();
+  run.closePreview = null;
   run.search?.remove();
   busy = false;
   showPreviews(run, result);

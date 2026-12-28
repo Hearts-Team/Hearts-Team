@@ -136,19 +136,14 @@ def test_pilot_observes_three_people_in_three_implementations(tmp_path):
     assert {row.status for name in pilot.VARIANTS for row in traces(run / name)} == {"ok"}
 
     rows = [row for row in traces(run / "hearts") if row.case_id == "person-1"]
-    # 저장, 선별 후보, 최종 입력이 같은 키와 원본으로 이어진다.
+    # 저장, 조회, 최종 입력이 같은 키와 원본으로 이어진다. 본인 기억뿐이라 선별 모델은 부르지 않는다.
     store = next(row for row in rows if row.stage == "store").detail.model_extra
     retrieve = next(row for row in rows if row.stage == "retrieve").detail.model_extra
-    selection = next(row for row in rows if row.detail.phase == "selection").detail.model_extra
-    (stored,), (candidate,) = store["stored"], selection["memories"]
-    assert stored["event_id"] == candidate["event_id"] == SAID[0]
-    assert store["keys"] == [stored["key"]] == [candidate["key"]] == [retrieve["rows"][0]["key"]]
-    assert retrieve["selected"] == [SAID[0]] and candidate["number"] == 1
-    assert [row.detail.phase for row in rows if row.stage == "model"] == [
-        "extraction",
-        "selection",
-        "answer",
-    ]
+    (stored,), (found,) = store["stored"], retrieve["rows"]
+    assert stored["event_id"] == found["event_id"] == SAID[0]
+    assert store["keys"] == [stored["key"]] == [found["key"]]
+    assert retrieve["always"] == retrieve["selected"] == [SAID[0]]
+    assert [row.detail.phase for row in rows if row.stage == "model"] == ["extraction", "answer"]
     assert [r.detail.model_extra["applied"] for r in rows if r.stage == "effect"] == [[]]
 
     report = json.loads((run / "report/mc21.json").read_text())
@@ -162,7 +157,7 @@ def test_pilot_observes_three_people_in_three_implementations(tmp_path):
     turn = report["product_turn"]
     assert turn["request_learned"] and turn["decision"] == NO
     assert turn["answer_input"] == [SAID[0]]
-    assert sorted(turn["model_calls"]) == ["extraction", "selection"]
+    assert turn["model_calls"] == ["extraction"]
     assert turn["mock_mode"] == {"completed": True, "stored": 0}
     assert "저녁" not in json.dumps(report, ensure_ascii=False)
 
@@ -202,6 +197,9 @@ def faulty(monkeypatch, patch):
     ("patch", "stage", "ok", "seen"),
     [
         (
+            # 한도를 0으로 두면 본인 기억도 모델이 고른다.
+            "from app.memory import retrieval\n"
+            "retrieval.OWN_MAX_CHARS = 0\n"
             "generate = worker.Quote._generate\n"
             "def fail(self, messages, *args, **kwargs):\n"
             "    if self.tool == 'Selection':\n"

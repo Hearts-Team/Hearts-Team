@@ -14,11 +14,15 @@
 | `/admin/` | Nginx Basic 인증. 키 관리는 지정한 관리자만 허용 |
 | `/developer/keys`와 하위 경로 | 지정한 Nginx 관리자 계정만 허용 |
 | `/api/config`, `/api/runs`와 하위 경로 | 개인별 API 키 |
+| `POST /api/auth/google` | Google ID 토큰. 허용 목록의 계정에만 개인 API 키 발급 ([앱의 Google 로그인](#앱의-google-로그인)) |
+| [`/api/widgets`와 하위 경로](interfaces.md#채팅-위젯) | 개인별 API 키. Runtime PostgreSQL 미설정 시 503 |
 
 로그인하면 서버가 난수 세션 쿠키(`Secure`, `HttpOnly`, `SameSite=Strict`)를 발급한다.
 브라우저의 로컬 저장소에 원문 키를 저장하지 않는다. 오른쪽 위 **로그아웃**을 누르면 `POST /logout`으로 해당 세션만 종료한다.
 세션은 발급 후 8시간이 지나거나 API가 재시작되면 만료된다. 한 프로세스에서 512개를 넘기면 가장 오래된 세션부터 제거한다.
 웹 요청마다 로그인에 쓴 키의 유효성을 확인한다. 웹과 직접 API 호출의 실행 기록은 서로 분리된다.
+
+[모바일 탐색](mobile-use.md)은 개인 API 키로 기본 제공됩니다. 앱은 모바일 실행마다 `X-Mobile-Token`을 추가로 보냅니다. 웹 로그인과 일반 실행에는 필요 없습니다.
 
 ## Python 클라이언트
 
@@ -112,6 +116,22 @@ with hearts_client() as client:
 `keys[]`의 `id`는 키 관리 화면의 발급 ID다. 폐기·만료된 키와 사용하지 않은 키도 포함한다.
 `usage_days`를 생략하면 기존 키 관리 목록만 반환한다. [항목별 계산 기준](interfaces.md#api-키별-사용량-조회)과 [보관 방식](privacy.md#키별-사용량)을 참고한다.
 
+## 개인 일정과 마감
+
+일정 원본은 기존 `RUNTIME_DATABASE_URL`의 PostgreSQL에 저장합니다. `X-API-Key`로 인증한 소유자별로 분리되며 Basic 관리자나 웹 세션의 실행과 섞이지 않습니다. 같은 소유자의 `POST /api/runs`에서 날짜를 물으면 해당 일정을 조회할 수 있습니다.
+
+1. 항목마다 UUID를 발급해 `PUT /api/calendar/events/{event_id}`에 `title`과 `window` 또는 `deadline`을 보냅니다. `window`는 `start`와 `end`, `deadline`은 시각 하나입니다. 모든 시각에 시간대를 명시하세요.
+2. 문의가 필요한 경우에만 `inquiry`에 수신처 이름 `destination`, 발신 가능한 국내 번호 `phone_number`, 시간순으로 겹치지 않는 희망 구간 `windows` 1~6개를 넣습니다. 이 정보의 저장만으로 발신을 승인할 수 없습니다.
+3. `GET /api/calendar/events?start=2034-04-15T15:00:00Z&end=2034-04-16T15:00:00Z`는 해당 구간과 겹치는 일정과 구간 내 마감을 돌려줍니다. 그날의 항목이 없으면 빈 목록, DB에 연결할 수 없으면 503입니다.
+4. `GET /api/calendar/events/{event_id}`에서 받은 `revision`을 수정 시 `expected_revision`으로 본문에 추가해 전체 항목을 다시 보냅니다. 삭제 시에는 `DELETE /api/calendar/events/{event_id}?revision=...`을 사용합니다. 409이면 최신 원본을 다시 읽으세요. 삭제한 ID를 새 항목에 재사용하지 마세요.
+
+```json
+{
+  "title": "도예 수업",
+  "window": {"start": "2034-04-16T09:00:00+09:00", "end": "2034-04-16T10:00:00+09:00"}
+}
+```
+
 ## 호출 예시
 
 Postman에서는 Authorization의 API Key 유형에 이름 `X-API-Key`를 지정하고 Header에 추가한다.
@@ -156,6 +176,7 @@ OpenAI와 Bedrock 모드에서는 [자막과 Eleven v4 음성](interfaces.md#음
 
 공용 모드와 HTTPS 프록시를 먼저 구성한다. 기존 프록시는 [실행 경로 설정](development.md#실행-경로-설정)에 따라
 웹·관리자·개발자 API의 세 `runs` 그룹을 한 번만 설정한다. 이후 하위 동작은 FastAPI에 등록한다.
+위젯을 연결할 때는 [Nginx 예시](../deploy/playground.nginx.conf.example)의 `/api/` 그룹에 추가한 위젯 경로도 호스트에 반영한다.
 관리자 계정과 DB 설정을 넣기 전까지는 웹 관리가 꺼져 있다.
 키 기능을 켜기 위해 서버의 DB 관리자 비밀번호를 API에 전달하지 않는다.
 
@@ -217,3 +238,24 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
 - **회수** — 유효 기간은 등록일부터 30일이다. 퇴사·유출 시 관리자 화면에서 해당 키를 폐기한다.
   Basic 계정을 제거해도 API 키는 별도로 폐기해야 한다. 폐기는 새 요청부터 적용되며 이미 시작된 실행과 SSE 연결은 자동 중단되지 않는다.
   DB에는 키 원문 대신 난수 키의 SHA-256 해시를 저장한다. 원문을 잃어버렸다면 폐기하고 새로 발급한다.
+
+## 앱의 Google 로그인
+
+앱이 키를 붙여 넣는 대신 Google 계정으로 로그인해 개인 API 키를 받는다. 설정하지 않으면 경로가 열리지 않는다. [구현](../app/integration/google_login.py)
+
+```text
+앱: Google 로그인(openid email) → ID 토큰
+  POST /api/auth/google {"id_token": "<ID 토큰>"}
+서버: Google 공개 키로 서명 확인 → 발급자·만료 → aud가 우리 앱 클라이언트인지 → 확인된 이메일이 허용 목록에 있는지
+  200 → 기존 키 발급과 같은 응답(api_key, developer, expires_at …)
+  401 → 토큰 확인 실패 · 403 → 허용 목록에 없는 계정
+```
+
+- 앱은 받은 `api_key`를 기기의 안전한 저장소(iOS Keychain, Android Keystore)에 두고 이후 요청에 `X-API-Key`로 보낸다. 키는 30일 뒤 만료되며 그때 다시 Google로 로그인한다.
+- 활성 키가 5개인 상태에서 다시 로그인하면 그 소유자의 가장 오래된 키를 폐기하고 새 키를 준다.
+- 서버 설정(`/opt/hearts/.env`):
+  - `HEARTS_GOOGLE_CLIENT_IDS`: Google Cloud `hearts-dev`의 iOS 클라이언트 ID와 웹 클라이언트 ID(쉼표 구분). Android 앱의 ID 토큰은 앱에 넣은 웹 클라이언트 ID를 `aud`로 쓰므로, Android 클라이언트(패키지 이름·SHA-1 등록용) ID는 넣지 않아도 된다.
+  - `HEARTS_GOOGLE_LOGIN_ALLOW`: `이메일=키 소유자 이름` 목록(쉼표 구분). 소유자 이름은 관리자가 발급하던 이름과 같게 두어야 같은 실행 기록을 본다.
+  - 둘 중 하나만 설정하면 서버가 시작하지 않는다. 바꾼 뒤 API 컨테이너를 다시 만든다.
+- 기존 프록시를 쓴다면 [Nginx 예시](../deploy/playground.nginx.conf.example)의 `/api/auth/google` 블록을 적용한다. 로그인과 같은 요청 제한을 쓴다.
+- Google Cloud 동의 화면은 테스트 모드다. 허용 목록의 이메일을 테스트 사용자로도 등록해야 로그인할 수 있다. 요청 권한은 `openid email`만 쓴다.
