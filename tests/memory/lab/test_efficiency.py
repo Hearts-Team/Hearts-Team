@@ -376,6 +376,86 @@ def test_zero_requests_need_a_confirmed_zero_model_bill(tmp_path, capsys, eviden
     assert (product["metrics"]["billed_usd"]["after"] is None) == (model_bill is None)
 
 
+def test_no_requests_cannot_hide_recorded_transmissions(tmp_path, capsys, evidence):
+    for key, row in evidence[2]["product"].items():
+        row.update(bedrock=[], request_ledger={f"private-lost-{key}": 1}, no_requests=True)
+        row["billed_nano_usd"]["model"] = 0
+    product = compare(tmp_path, capsys, evidence)["product"]
+    assert product["total_requests"]["after"] is None
+    assert product["metrics"]["tokens"]["after"] is None
+    assert product["metrics"]["tokens"]["verdict"] == "inconclusive"
+
+
+@pytest.mark.parametrize("no_requests", [False, True])
+def test_zero_tokens_for_transmitted_requests_are_unmeasured(
+    tmp_path, capsys, evidence, no_requests
+):
+    for row in evidence[2]["product"].values():
+        row["bedrock"][0].update(input_tokens=0, output_tokens=0, cache_read_tokens=0)
+        row["billed_nano_usd"]["model"] = 0
+        row["no_requests"] = no_requests
+    report = compare(tmp_path, capsys, evidence)
+    assert report["verdict"] == "inconclusive"
+    product = report["product"]
+    assert product["total_requests"]["after"] == (None if no_requests else 60)
+    metrics = product["metrics"]
+    assert metrics["tokens"]["after"] is None
+    assert metrics["tokens"]["verdict"] == "inconclusive"
+    assert metrics["wall_p95_us"]["verdict"] == metrics["billed_usd"]["verdict"] == "met"
+
+
+def test_development_zero_token_attempt_is_unmeasured(tmp_path, capsys, development):
+    row = development[2]["development"]["private-task0"]
+    row["runs"][0].update(input_tokens=0, output_tokens=0)
+    group = compare(tmp_path, capsys, development)["development"]
+    assert group["total_requests"]["after"] == 140 and group["retries"]["after"] == 40
+    metrics = group["metrics"]
+    assert metrics["tokens"]["after"] is None
+    assert metrics["tokens"]["verdict"] == "inconclusive"
+    assert metrics["wall_p95_us"]["verdict"] == metrics["billed_usd"]["verdict"] == "met"
+
+
+@pytest.mark.parametrize(
+    ("read", "write"), [(40, 40), (80, 0), (0, 80), (80, None), (None, 80), (None, None)]
+)
+def test_cache_within_input_is_not_added_again(tmp_path, capsys, evidence, read, write):
+    for row in evidence[2]["product"].values():
+        row["bedrock"][0].update(cache_read_tokens=read, cache_write_tokens=write)
+    tokens = compare(tmp_path, capsys, evidence, code=0)["product"]["metrics"]["tokens"]
+    assert tokens["after"] == 2000 and tokens["verdict"] == "met"
+
+
+@pytest.mark.parametrize(("index", "label", "scale"), [(1, "before", 10), (2, "after", 1)])
+@pytest.mark.parametrize(("read", "write"), [(81, None), (None, 81), (40, 41)])
+def test_cache_above_input_only_invalidates_tokens(
+    tmp_path, capsys, evidence, index, label, scale, read, write
+):
+    evidence[index]["product"]["p0"]["bedrock"][0].update(
+        cache_read_tokens=read and read * scale, cache_write_tokens=write and write * scale
+    )
+    report = compare(tmp_path, capsys, evidence)
+    assert report["verdict"] == "inconclusive"
+    product = report["product"]
+    assert product["total_requests"] == {"before": 60, "after": 60}
+    assert product["retries"] == {"before": 20, "after": 20}
+    metrics = product["metrics"]
+    assert metrics["tokens"][label] is None
+    assert metrics["tokens"]["verdict"] == "inconclusive"
+    assert metrics["tokens"]["reasons"] == ["missing_measurement"]
+    assert metrics["wall_p95_us"]["verdict"] == metrics["billed_usd"]["verdict"] == "met"
+
+
+@pytest.mark.parametrize("field", ["cache_read_tokens", "cache_write_tokens"])
+@pytest.mark.parametrize("value", [-1, True, 1.0, "1", 2**63])
+def test_invalid_cache_count_is_a_malformed_file(tmp_path, capsys, evidence, field, value):
+    row = evidence[2]["product"]["p0"]
+    row["bedrock"][0][field] = value
+    compare(tmp_path, capsys, evidence, code=2)
+    # 다른 측정값을 몰라도 잘못된 형식을 숨기지 않는다.
+    row["bedrock"][0]["retries"] = None
+    compare(tmp_path, capsys, evidence, code=2)
+
+
 @pytest.mark.parametrize("target", ["p0", "p1"])
 def test_checkpoint_cannot_be_counted_twice_even_across_cases(tmp_path, capsys, evidence, target):
     product = evidence[1]["product"]

@@ -24,17 +24,12 @@ _FIELDS = {
     "maintenance": _COMMON | {"person_minutes"},
 }
 _COUNTERS = {"run_key", "input_tokens", "output_tokens", "total_requests", "retries"}
+_CACHE = {"cache_read_tokens", "cache_write_tokens"}
 _RUN_FIELDS = {
     "development": _COUNTERS,
     "product": _COUNTERS
-    | {
-        "agent_calls",
-        "browser_calls",
-        "memory_calls",
-        "cache_read_tokens",
-        "cache_write_tokens",
-        "estimated_cost_usd",
-    },
+    | _CACHE
+    | {"agent_calls", "browser_calls", "memory_calls", "estimated_cost_usd"},
 }
 
 
@@ -95,6 +90,8 @@ def _reconciled(row: dict, group: str, seen: set[str]) -> bool:
             raise ValueError("invalid_run_key")
         seen.add(key)
         actual[key] = _count(run.get("total_requests"))
+        for field in _CACHE:
+            _count(run.get(field))
     expected = row.get("request_ledger")
     if not isinstance(expected, dict) or any(_count(n) is None for n in expected.values()):
         return False
@@ -103,7 +100,7 @@ def _reconciled(row: dict, group: str, seen: set[str]) -> bool:
 
 def _usage(row: dict, runs: list | None) -> tuple[int | None, int | None, int | None]:
     # 입력·출력 합계에는 캐시, 실패, 재시도까지 포함하므로 다시 더하지 않는다.
-    if row.get("no_requests") is True and runs == []:
+    if row.get("no_requests") is True and runs == [] and row.get("request_ledger") == {}:
         bill = row.get("billed_nano_usd")
         if isinstance(bill, dict) and _count(bill.get("model")) == 0:
             return 0, 0, 0
@@ -123,7 +120,12 @@ def _usage(row: dict, runs: list | None) -> tuple[int | None, int | None, int | 
             )
             if _sum(calls) != count - retry:
                 return None, None, None
-        tokens = _sum((tokens, _count(run.get("input_tokens")), _count(run.get("output_tokens"))))
+        inputs, outputs = _count(run.get("input_tokens")), _count(run.get("output_tokens"))
+        cached = sum(run.get(field) or 0 for field in _CACHE)
+        # 캐시는 입력의 일부이고 전송에는 토큰이 든다. 어긋나면 토큰만 모르는 값으로 둔다.
+        if (inputs is not None and cached > inputs) or inputs == outputs == 0:
+            tokens = None
+        tokens = _sum((tokens, inputs, outputs))
         requests += count
         retries += retry
     return tokens, requests, retries

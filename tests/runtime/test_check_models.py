@@ -13,8 +13,90 @@ from app.runtime import checkpoint
 from app.runtime.runs import RunRecord
 
 from .check_fakes import CheckExample
+from .run_helpers import call
 from .test_check_acceptance import serve
-from .test_check_execution import approve, enable_execution, prepare, start, submit_approval
+from .test_check_execution import SLOT, approve, enable_execution, prepare, start, submit_approval
+
+
+def use_model_route(monkeypatch, model, route):
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", route)
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    monkeypatch.setattr(gateway, "build", Mock(return_value=model))
+
+
+@pytest.mark.parametrize(
+    ("route", "case", "outcome", "attempts"),
+    [
+        ("auto", "answered", "ANSWERED", 2),
+        ("openai", "answered", "ANSWERED", 3),
+        ("auto", "wrong_target", "UNKNOWN", 3),
+        ("auto", "declined", "DECLINED", 3),
+        ("auto", "recovered", "ANSWERED", 3),
+        ("auto", "calendar", "CONFIRMED", 4),
+    ],
+)
+def test_only_direct_verified_auto_inquiry_skips_final_judgment(
+    monkeypatch, route, case, outcome, attempts
+):
+    scene, storage = CheckExample(), checkpoint.memory_storage()
+    assert isinstance(scene.raw, dict)
+    report = scene.raw["inquiry_report"]
+    assert isinstance(report, dict)
+    if case == "wrong_target":
+        # 도구는 answered를 반환해도 다른 예약에 대한 답변은 인정할 수 없다.
+        report["target_match"] = "different"
+    elif case == "declined":
+        report.update(answer="declined", alternatives=[])
+    execution = enable_execution(scene)
+    if case == "recovered":
+        invoke = scene.phone.invoke
+
+        async def lost_response(action, *, gate):
+            await invoke(action, gate=gate)
+            raise TimeoutError
+
+        monkeypatch.setattr(scene.phone, "invoke", lost_response)
+
+    calendar = case == "calendar"
+    option = "confirm_within_limits" if calendar else "inquire_only"
+    followup = [[call("update_booking_calendar", "write", **SLOT)]] if calendar else []
+    model = prepare(*followup, "모델이 작성한 최종 답변입니다.")
+    use_model_route(monkeypatch, model, route)
+
+    async def scenario():
+        async with serve(
+            monkeypatch, scene, model, storage, execution=execution, model_mode="openai"
+        ) as (client, checks):
+            run = await start(client, checks, scene)
+            assert run.routes.automatic == (route == "auto")
+            assert model.ainvoke.await_count == 2
+            await approve(client, run, option)
+            assert model.ainvoke.await_count == attempts
+            url = f"/api/runs/{run.id}"
+            view = (await client.get(url)).json()
+            saved = (await checks.ledger.body(run.id))["closed_check"]
+            booking = view["booking_result"]
+            status = "completed" if outcome in ("ANSWERED", "CONFIRMED") else "failed"
+            assert view["status"] == saved["status"] == status
+            assert booking["outcome"] == saved["booking_result"]["outcome"] == outcome
+            assert booking["calendar"] == ("updated" if calendar else "not_requested")
+            assert view["message"] == booking["summary"] == saved["result"]["message"]
+            if outcome == "ANSWERED":
+                assert "문의" in view["message"] and "오전 11시" in view["message"]
+                assert booking["alternatives"] == [SLOT["start"]]
+                assert not saved.get("recheck") and not saved.get("missing")
+
+        async with serve(
+            monkeypatch, scene, model, storage, execution=execution, model_mode="openai"
+        ) as (client, _):
+            restored = (await client.get(url)).json()
+            assert restored["status"] == status and restored["message"] == view["message"]
+            assert restored["booking_result"] == booking
+            assert model.ainvoke.await_count == attempts
+            assert scene.phone.dial_count == 1
+            assert scene.resources.update_calls == scene.resources.verify_calls == int(calendar)
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
 def _assert_bound(record, now):
