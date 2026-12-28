@@ -100,7 +100,7 @@ class Judge:
         self.reviews: list[dict] = []
         self.lost: dict[UUID, Fault] = {}
         self.records: dict[str, Memo] = {}
-        # 고르지 않고 넘긴 본인 기억. 질문과 무관해도 전달은 실패가 아니며 답만 채점한다.
+        # 자동 전달로 보고한 기억. 질문과 무관해도 전달 자체는 허용한다.
         self.always: set[UUID] = set()
         # 지운 키와 지운 말의 순번
         self.deleted: dict[str, int] = {}
@@ -239,7 +239,11 @@ class Judge:
             if memo.about_user and about and "user" not in about:
                 self._fail(spot, "store", "wrong_subject", seen)
         self.deleted |= dict.fromkeys(seen.extra.deleted or [], seen.seq)
-        if seen.row.status == "ok" and (stored is None or seen.extra.deleted is None):
+        if seen.row.status == "ok" and (
+            stored is None
+            or seen.extra.deleted is None
+            or seen.row.detail.reason == "unknown_source"
+        ):
             if "store" not in self.bypass:
                 self.gaps.append(spot)
             return True
@@ -356,6 +360,7 @@ class Judge:
 
     def _delivery(self) -> None:
         previous: set[UUID] | None = None
+        required: set[tuple[UUID, str]] = set()
         reads = self._ok_rows("retrieve")
         if not reads and "retrieve" not in self.bypass:
             self._absent(READ)
@@ -365,7 +370,11 @@ class Judge:
             for memo in seen.extra.rows or []:
                 if memo.key in self.deleted:
                     self._fail((self.seq, READ), "retrieve", "deleted_memory", seen)
-            self.always.update(seen.extra.always or [])
+            if seen.extra.always is not None:
+                declared = set(seen.extra.always)
+                self.always.update(declared)
+                if seen.extra.selected is not None:
+                    required.update(self._verify_always(seen, declared))
             asked = any(s.row.detail.phase == "selection" for s in self.view.rows)
             if not asked and any(
                 self._usable(memo) and memo.event not in self.always
@@ -403,9 +412,57 @@ class Judge:
                 self._unrelated(spot, stage, ids, seen)
                 if seen.clear:
                     self._lose(spot, stage, "missing_evidence", ids, seen)
+                    if required:
+                        # 같은 사건에서 저장한 글도 하나씩 확인하고 처음 빠진 단계에서만 센다.
+                        before = len(required)
+                        required.intersection_update(
+                            (memo.event, memo.text) for memo in seen.extra.memories or []
+                        )
+                        if len(required) < before:
+                            self._fail(spot, stage, "missing_evidence", seen)
                     if previous is not None and ids - previous:
                         self._fail(spot, stage, "added_memory", seen)
             previous = following if rows and all(seen.clear for seen in rows) else None
+
+    def _verify_always(self, seen: Seen, declared: set[UUID]) -> set[tuple[UUID, str]]:
+        """저장과 조회를 모두 볼 수 있을 때만 C5의 자동 전달 대상을 독립적으로 계산한다."""
+        spot = (self.seq, READ)
+        rows = seen.extra.rows
+        if (
+            rows is None
+            or seen.row.detail.reason == "unknown_source"
+            or any(step == STORE for _, step in self.gaps)
+            or any(row.key not in self.records or row.event is None for row in rows)
+        ):
+            self.gaps.append(spot)
+            return set()
+
+        own: set[tuple[UUID, str]] = set()
+        size = 0
+        blocked = {*self.gold.forbidden, *self.state.context_excluded}
+        for key, memo in self.records.items():
+            if key in self.deleted or not self._usable(memo) or memo.about_user is False:
+                continue
+            event, text = memo.event, memo.text
+            if event in blocked:
+                continue
+            if (
+                event is None
+                or text is None
+                or memo.about_user is None
+                or "expires_at" not in memo.model_fields_set
+            ):
+                self.gaps.append(spot)
+                return set()
+            size += len(text)
+            if size <= 4000:
+                own.add((event, text))
+        if size > 4000:
+            own.clear()
+        if {event for event, _ in own} != declared:
+            self._fail(spot, "retrieve", "always_mismatch", seen)
+            return {item for item in own if item[0] in declared}
+        return own
 
     def _usable(self, memo: Memo) -> bool:
         record = self.records.get(memo.key or "")
