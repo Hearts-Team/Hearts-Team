@@ -10,6 +10,7 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | 파일 | 모델 | 주요 필드 | 연동 대상 |
 | --- | --- | --- | --- |
 | [task.py](../app/contracts/task.py) | Scope | user_id, assistant_id, account_id(선택) | 전체 |
+| [채팅 위젯](#채팅-위젯) | WidgetData, WidgetSnapshot, WidgetAction | scope, version, candidates, widgets, request_id, expected_revision | integration, memory, proactivity, runtime → interaction |
 | [task.py](../app/contracts/task.py) | Task | task_id, scope, source, goal, constraints | interaction, proactivity → runtime |
 | [event.py](../app/contracts/event.py) | Event | event_id, scope, source, event_type, resource_id, revision, occurred_at, payload | integration → memory, proactivity |
 | [agent_event.py](../app/contracts/agent_event.py) | AgentEvent | task_id, run_id, sequence, event_type, occurred_at | runtime → 실행 관찰자 |
@@ -289,6 +290,44 @@ result = await runtime.run(task, on_event=events.append)
 | 도구 실행 중 예외가 발생하거나 실행이 취소됨 | `tool_failed` 또는 `tool_cancelled` | `unknown` |
 
 예약 확정은 전화 결과의 `data.outcome`이 `CONFIRMED`일 때만 안내합니다. 사용자가 발신 전에 승인을 거절하거나 승인 시간이 지나면 도구가 실행되지 않아 도구 이벤트도 없습니다.
+
+## 채팅 위젯
+
+예를 들어 우선순위 상위 두 건을 표시해도 ‘할 일 8개’를 누르면 같은 조건을 만족하는 여덟 건이 모두 열립니다.
+하나를 완료하면 숫자와 목록이 함께 일곱 건으로 줄고, 열려 있던 상세에서 완료를 취소할 수 있습니다.
+
+[공용 개발 API](developer-api.md)의 `X-API-Key`로 결정한 `Scope`만 사용합니다.
+[앱 연결](../app/playground.py)의 `install_playground(..., shared=True, widget_provider=...)`에
+[WidgetProvider](../app/contracts/interfaces.py)를 넣습니다. **기본 서버는 아직 제공자가 없어 404를 반환합니다.**
+테스트에서만 [가상 제공자](../mocks/widgets.py)를 사용합니다. 제공자가 연결됐지만 표시할 정보가 없으면 200과 빈 `widgets`를 반환합니다.
+
+| 경로 | 응답 |
+| --- | --- |
+| `GET /api/widgets` | `schema_version=1`, 사용자별 `version`, 시간대가 있는 `updated_at`, `widgets` 전체 |
+| `GET /api/widgets/collections/{collection_id}` | `schedule`은 오늘 일정, `today_open_tasks`는 오늘 남은 할 일, `work`는 맡긴 일 전체. 목록에는 본문을 싣지 않습니다. |
+| `GET /api/widgets/items/{item_id}` | 제목, 본문, 시각, 완료 여부, 허용한 행동과 현재 원본 버전 `revision` |
+| `POST /api/widgets/{widget_id}/actions` | 원본 변경을 확인한 뒤 200과 최신 위젯 전체 |
+| `GET /api/widgets/events` | 구독 직후와 변경 시 SSE로 `event: widgets_changed`와 `data: {"version":43}` 전송. 앱은 버전이 증가하면 다시 조회합니다. 15초마다 대기 신호를 보내고 최대 180초 뒤 재인증을 위해 연결을 닫습니다. |
+
+### 후보를 연결할 때
+
+1. `read(scope)`는 [WidgetData](../app/contracts/widget.py) 한 버전을 반환합니다. Integration이 사용자 시간대와 계정 권한을 확인한 일정·할 일, Runtime이 확인한 맡긴 일의 상태를 사용합니다. 조회에 성공한 출처만 `available`에 넣습니다. 미연결이나 수집 실패를 0건으로 표시하지 않습니다.
+2. Proactivity가 유효한 Memory 선호를 참고해 전체 `candidates`를 우선순위순으로 정렬합니다. 정기 수집과 원본 변경·시각 전환 때 다시 계산합니다. [Interaction](../app/interaction/widgets.py)은 `next`(focus)에 미완료 상위 두 건과 할 일 수, `today`(day)에 일정·할 일 수, `assigned`(work)에 실제 완료 수와 전체 수를 표시합니다. 승인 대기와 실패는 완료로 세지 않습니다.
+3. 짧은 표시에는 `short` 또는 `title`을 사용합니다. 앱이 `accent`로 강조하고 `starts_at`이 있으면 남은 시간을 계산합니다. `target`은 항목 또는 목록의 ID입니다. ID는 영문·숫자·밑줄·하이픈 1~100자이며 계정 정보나 원본 URL을 넣지 않습니다. 본문과 문구는 일반 텍스트입니다.
+4. 본문·권한만 달라져도 `version`을 올립니다. 같은 범위에서 재시작 후에도 단조 증가하는 정수(0~2⁵³−1)를 사용합니다. 저장 후 `wait_for_change(scope, after)` 대기를 깨웁니다. 이미 더 높은 버전이면 즉시 반환하고, 취소 시 구독을 정리합니다. 이 신호는 화면 갱신용입니다. 중요한 변경의 기기 알림 여부는 Proactivity가 별도로 판단합니다.
+
+### 할 일 변경
+
+`next`와 `today`에서 명시적으로 허용된 행동만 받습니다. 모든 요청에 새 UUID `request_id`와 `target`을 보냅니다.
+`create`는 `{"kind":"collection","id":"today_open_tasks"}` 대상이고, 나머지는 `{"kind":"item","id":"task_1"}`과 사용자가 본 `expected_revision`을 요구합니다.
+`create`와 `edit`의 `value`는 제목(1~500자)과 본문(0~4,000자)이 담긴 `{"title":"안건 정리","body":""}`입니다.
+4,000자를 넘는 본문에는 제공자가 `edit`을 허용하지 않습니다. 모바일 응답 한도(1 MiB)를 초과하는 목록은 일부만 표시하지 않고 503을 반환합니다.
+`set_completed`에는 최종 상태를 불리언으로 보내고 `delete`에서는 `value`를 생략합니다. 일정·맡긴 일은 읽기 전용이며 전화나 예약을 승인할 수 없습니다.
+
+`transaction(scope, request_id)`에서 같은 요청을 직렬화합니다. `commit`은 원본의 권한과 버전을 다시 확인하고 실제 저장 결과를 재조회한 뒤 새 버전과 중복 확인용 비교값을 확정해야 합니다.
+같은 요청은 다시 쓰지 않고 현재 화면을 반환합니다. 다른 경로·내용으로 ID를 재사용하거나 원본 버전이 다르면 409입니다.
+다른 사용자 또는 없는 대상은 404, 금지된 행동은 403, 잘못된 형식은 422, 원본 확인 실패는 503입니다.
+원본 계정의 오류로 앱 자체 인증 실패(401)를 반환하지 않습니다.
 
 ## Playground 실행 API
 

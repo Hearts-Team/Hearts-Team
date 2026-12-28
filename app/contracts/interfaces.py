@@ -1,6 +1,7 @@
 """각 모듈이 다른 모듈에 제공하는 인터페이스."""
 
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol
@@ -40,8 +41,36 @@ from .proactivity import StaleProblem as StaleProblem
 from .result import ToolOutcome, ToolResult
 from .task import Scope, Task
 from .verification import Verification
+from .widget import WidgetAction, WidgetData
 
 Arguments = dict[str, JsonValue]
+
+
+class WidgetTransaction(Protocol):
+    """같은 소유 범위에서 요청 중복과 원본 버전을 함께 확인하는 변경 단위."""
+
+    data: WidgetData
+    previous_digest: str | None
+
+    async def commit(self, action: WidgetAction, digest: str) -> WidgetData:
+        """권한·원본 버전을 재확인하고 변경 결과와 접수 기록을 확정한 뒤 반환한다."""
+        ...
+
+
+class WidgetProvider(Protocol):
+    async def read(self, scope: Scope) -> WidgetData:
+        """해당 범위에서 앱에 공개할 수 있는 후보만 한 버전으로 읽는다."""
+        ...
+
+    def transaction(
+        self, scope: Scope, request_id: UUID
+    ) -> AbstractAsyncContextManager[WidgetTransaction]:
+        """같은 요청을 직렬화한다. 이미 처리했다면 previous_digest에 비교값을 담는다."""
+        ...
+
+    async def wait_for_change(self, scope: Scope, after: int) -> None:
+        """더 높은 버전이 이미 있으면 즉시 반환한다. 대기는 취소될 수 있다."""
+        ...
 
 
 @dataclass(frozen=True, kw_only=True)

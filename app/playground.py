@@ -20,6 +20,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.contracts import Scope
+from app.contracts.interfaces import WidgetProvider
 from app.core.config import (
     BROWSER_TIMEOUT,
     MAX_BROWSER_MODEL_CALLS,
@@ -51,6 +52,7 @@ from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
 from app.interaction import phone, web_search
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_DESCRIPTION
+from app.interaction.router import widget_router
 from app.memory import conversation
 from app.runtime.check_requests import CheckProviders
 from app.runtime.clarification import QUESTION_RULES, ask_user
@@ -124,7 +126,11 @@ def install_openai_key(routes: APIRouter) -> None:
 
 
 def install_playground(
-    app: FastAPI, *, shared: bool, check_providers: CheckProviders | None = None
+    app: FastAPI,
+    *,
+    shared: bool,
+    check_providers: CheckProviders | None = None,
+    widget_provider: WidgetProvider | None = None,
 ) -> None:
     protect_server_logs()
     settings = KatSettings.from_env()
@@ -317,6 +323,8 @@ def install_playground(
         )
         api.get("/config", response_model=Config, tags=["설정"], summary="서버 설정 조회")(config)
         api.include_router(endpoints)
+        app.state.widget_provider = widget_provider
+        api.include_router(widget_router)
         # 대역을 명시적으로 주입한 인증 테스트만 사용한다. 기본 공용·웹 경로는 유지한다.
         if check_providers is not None:
             app.state.check_providers = check_providers

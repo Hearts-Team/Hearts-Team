@@ -14,6 +14,7 @@
 | `/admin/` | Nginx Basic 인증. 키 관리는 지정한 관리자만 허용 |
 | `/developer/keys`와 하위 경로 | 지정한 Nginx 관리자 계정만 허용 |
 | `/api/config`, `/api/runs`와 하위 경로 | 개인별 API 키 |
+| [`/api/widgets`와 하위 경로](interfaces.md#채팅-위젯) | 개인별 API 키. 데이터 제공자 연결 전에는 404 |
 
 로그인하면 서버가 난수 세션 쿠키(`Secure`, `HttpOnly`, `SameSite=Strict`)를 발급한다.
 브라우저의 로컬 저장소에 원문 키를 저장하지 않는다. 오른쪽 위 **로그아웃**을 누르면 `POST /logout`으로 해당 세션만 종료한다.
@@ -156,6 +157,7 @@ OpenAI와 Bedrock 모드에서는 [자막과 Eleven v4 음성](interfaces.md#음
 
 공용 모드와 HTTPS 프록시를 먼저 구성한다. 기존 프록시는 [실행 경로 설정](development.md#실행-경로-설정)에 따라
 웹·관리자·개발자 API의 세 `runs` 그룹을 한 번만 설정한다. 이후 하위 동작은 FastAPI에 등록한다.
+위젯을 연결할 때는 [Nginx 예시](../deploy/playground.nginx.conf.example)의 `/api/` 그룹에 추가한 위젯 경로도 호스트에 반영한다.
 관리자 계정과 DB 설정을 넣기 전까지는 웹 관리가 꺼져 있다.
 키 기능을 켜기 위해 서버의 DB 관리자 비밀번호를 API에 전달하지 않는다.
 
