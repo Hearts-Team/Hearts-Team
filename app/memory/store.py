@@ -1,12 +1,18 @@
 """사용자별 기억 저장소. 실행 상태와 같은 LangGraph store를 쓰되 보관 기간을 두지 않는다."""
 
-from collections.abc import Iterable
-from datetime import datetime
+import asyncio
+import hashlib
+from collections.abc import Collection, Iterable
+from contextlib import nullcontext
+from datetime import UTC, datetime
 from typing import Self
 from uuid import UUID, uuid4, uuid5
+from weakref import WeakValueDictionary
 
-from langgraph.store.base import BaseStore
+from langgraph.store.base import BaseStore, GetOp
+from langgraph.store.postgres.aio import AsyncPostgresStore
 from psycopg import AsyncConnection
+from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError, model_validator
 
@@ -50,14 +56,114 @@ def is_active(memory: Memory, at: datetime) -> bool:
     return memory.expires_at is None or at < memory.expires_at
 
 
+# 잘못된 기간을 PostgreSQL이 자정이나 다음 날로 바꾸지 않도록 먼저 형식을 검사한다.
+_VALID_END = """value->>'expires_at' ~
+    '^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ]'
+    '([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,6})?'
+    '([Zz]|[+-][0-9]{2}:[0-5][0-9])$'
+    AND pg_input_is_valid(value->>'expires_at', 'timestamptz')"""
+
+
 async def delete_expired_memories(conn: AsyncConnection) -> int:
-    """모든 사용자의 만료된 기억을 지우고 건수를 반환한다. 만료 판단은 is_active와 같다."""
-    # 저장소의 expires_at 열은 비어 있다. 기억에 적힌 시각을 보므로 예전에 저장한 기억도 지운다.
-    deleted = await conn.execute(
-        "DELETE FROM store WHERE prefix LIKE 'memories.%' "
-        "AND (value->>'expires_at')::timestamptz <= now()"
+    """모든 Scope에서 만료된 기억을 100건씩 최대 10묶음 지우고 건수를 반환한다."""
+    # 기억은 store.expires_at이 비어 있다. 잘못된 값이나 시간대 없는 날짜는 지우지 않는다.
+    # 묶음마다 앞쪽의 유효한 기억을 다시 검사하지 않도록 기본 키 순서로 이어 간다.
+    after = ("memories.", "")
+    removed = 0
+    async with conn.cursor(row_factory=tuple_row) as cursor:
+        for _ in range(10):
+            await cursor.execute(
+                f"""
+                WITH expired AS (
+                    SELECT ctid FROM store
+                    WHERE prefix LIKE 'memories.%%' AND (prefix, key) > (%s, %s)
+                      AND value->>'expires_at' IS NOT NULL
+                      AND prefix ~ '^memories[.][^.]+[.][^.]+[.][^.]+$'
+                      AND CASE WHEN {_VALID_END}
+                          THEN (value->>'expires_at')::timestamptz <= now() END
+                    ORDER BY prefix, key LIMIT 100 FOR UPDATE SKIP LOCKED
+                ), deleted AS (
+                    DELETE FROM store USING expired WHERE store.ctid = expired.ctid
+                    RETURNING prefix, key
+                )
+                SELECT prefix, key, count(*) OVER () FROM deleted
+                ORDER BY prefix DESC, key DESC LIMIT 1
+                """,
+                after,
+            )
+            row = await cursor.fetchone()
+            if not row:
+                break
+            prefix, key, count = row
+            removed += count
+            if count < 100:
+                break
+            after = (prefix, key)
+    return removed
+
+
+def _forgotten(namespace: tuple[str, ...]) -> tuple[str, ...]:
+    return ("forgotten", *namespace[1:])
+
+
+def _marker_key(key: str) -> str:
+    # 원래 키에 민감정보 표시가 있으므로 개별 삭제 이력에는 해시만 남긴다.
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+async def _lock_key(conn: AsyncConnection, prefix: str, key: str) -> None:
+    # 행이 없을 때도 삭제와 저장을 같은 순서로 처리한다. 대기 뒤 새 문장에서 표시를 확인한다.
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (prefix + ":" + key,)
     )
-    return deleted.rowcount
+
+
+class AlreadyForgotten(Exception):
+    """이 실행의 이 말은 다른 실행에서 이미 지웠다."""
+
+
+class MemoryPostgresStore(AsyncPostgresStore):
+    """일반 항목은 LangGraph에 맡기고 기억의 쓰기와 삭제만 같은 키별로 직렬화한다."""
+
+    atomic_memory_writes = True
+
+    async def aput(self, namespace, key, value, *args, **kwargs):
+        if len(namespace) != 4 or namespace[0] != "memories":
+            return await super().aput(namespace, key, value, *args, **kwargs)
+        await self._write_memory(namespace, key, value)
+
+    async def adelete(self, namespace, key):
+        if len(namespace) != 4 or namespace[0] != "memories":
+            return await super().adelete(namespace, key)
+        await self._write_memory(namespace, key, None)
+
+    async def _write_memory(self, namespace, key, value):
+        prefix = ".".join(namespace)
+        marker = ".".join(_forgotten(namespace))
+        async with self.conn.connection() as conn, conn.transaction():
+            await _lock_key(conn, prefix, key)
+            if value is None:
+                await conn.execute(
+                    "INSERT INTO store (prefix, key, value) VALUES (%s, %s, '{}'::jsonb) "
+                    "ON CONFLICT DO NOTHING",
+                    (marker, _marker_key(key)),
+                )
+                await conn.execute("DELETE FROM store WHERE prefix=%s AND key=%s", (prefix, key))
+                return
+            written = await conn.execute(
+                "INSERT INTO store (prefix, key, value) "
+                "SELECT %s, %s, %s WHERE NOT EXISTS "
+                "(SELECT 1 FROM store WHERE prefix=%s AND key=%s) "
+                "ON CONFLICT (prefix, key) DO UPDATE SET value=EXCLUDED.value, "
+                "updated_at=now(), ttl_minutes=NULL, expires_at=NULL",
+                (prefix, key, Jsonb(value), marker, _marker_key(key)),
+            )
+            if not written.rowcount:
+                raise AlreadyForgotten
+
+
+# 메모리 저장소에서는 같은 이벤트 루프에서 실행 중인 작업끼리만 잠금을 공유한다.
+_locks = WeakValueDictionary()
 
 
 class MemoryStore:
@@ -72,18 +178,79 @@ class MemoryStore:
         self.namespace = ("memories", *owner)
         self.consent_namespace = ("memory_consent", *owner)
 
-    async def load(self) -> dict[str, Memory]:
-        """저장한 순서대로 모든 기억을 반환한다. 아직 지우지 않은 만료 기억도 있으므로 모델에 보내지 않는다."""
-        # 나눠 읽으면 그사이 만료된 기억이 지워질 때 뒤에 있던 유효한 기억을 건너뛴다.
-        items = await self.store.asearch(self.namespace, limit=NO_LIMIT)
-        items.sort(key=lambda item: item.created_at)
-        return {item.key: Memory.model_validate(item.value) for item in items}
+    def _guard(self, key: str):
+        if getattr(self.store, "atomic_memory_writes", False):
+            return nullcontext()
+        return _locks.setdefault((self.store, self.namespace, key), asyncio.Lock())
 
-    async def load_active(self, *, at: datetime) -> dict[str, Memory]:
-        """at에 유효한 기억만 저장한 순서대로 반환한다."""
+    async def _read(self, *, at: datetime | None = None, keys: Collection[str] | None = None):
+        # 한 목록에 서로 다른 시점의 행을 섞지 않는다. 삭제 표시는 동일한 스냅샷에서 제외한다.
+        pool = getattr(self.store, "conn", None)
+        marker = _forgotten(self.namespace)
+        if pool is not None:
+            query = (
+                "SELECT m.key, m.value, m.updated_at FROM store m WHERE m.prefix=%s "
+                "AND (m.expires_at IS NULL OR m.expires_at > now()) "
+                "AND NOT EXISTS (SELECT 1 FROM store d WHERE d.prefix=%s "
+                "AND d.key=encode(sha256(convert_to(m.key, 'UTF8')), 'hex')) "
+            )
+            args = [".".join(self.namespace), ".".join(marker)]
+            if keys is not None:
+                query += "AND m.key = ANY(%s) "
+                args.append(list(keys))
+            if at is not None:
+                # 유효 기간을 해석할 수 없는 행은 임의로 버리지 않고 일반 검증을 거친다.
+                query += f"AND CASE WHEN {_VALID_END} THEN (value->>'expires_at')::timestamptz > %s ELSE true END "
+                args.append(at)
+            if keys is None:
+                query += "ORDER BY created_at, updated_at DESC"
+            async with pool.connection() as conn, conn.cursor(row_factory=tuple_row) as cursor:
+                await cursor.execute(query, args)
+                return await cursor.fetchall()
+
+        if keys is None:
+            # asearch는 하위 경로까지 돌려준다. 같은 키여도 다른 범위면 읽지 않는다.
+            items = await self.store.asearch(self.namespace, limit=NO_LIMIT)
+            items = sorted(
+                (i for i in items if i.namespace == self.namespace), key=lambda i: i.created_at
+            )
+        else:
+            found = await self.store.abatch([GetOp(self.namespace, k, False) for k in keys])
+            items = [item for item in found if item is not None]
+        if not items:
+            return []
+        markers = await self.store.abatch([GetOp(marker, _marker_key(i.key), False) for i in items])
+        return [
+            (item.key, item.value, item.updated_at)
+            for item, deleted in zip(items, markers, strict=True)
+            if deleted is None
+        ]
+
+    async def load(self) -> dict[str, Memory]:
+        """저장한 순서대로 기억을 반환한다. 만료된 기억도 있으므로 모델에 보내지 않는다."""
+        return {k: Memory.model_validate(value) for k, value, _ in await self._read()}
+
+    async def load_active(
+        self,
+        *,
+        at: datetime,
+        versions: dict[str, str] | None = None,
+        keys: Collection[str] | None = None,
+    ) -> dict[str, Memory]:
+        """한 시점의 글과 수정 시각을 함께 읽는다. 유효 기간과 Scope는 항상 검사한다."""
         if at.utcoffset() is None:
             raise ValueError("조회 시각에는 시간대가 필요합니다.")
-        return {key: m for key, m in (await self.load()).items() if is_active(m, at)}
+        active = {}
+        for key, value, updated in await self._read(at=at, keys=keys):
+            memory = Memory.model_validate(value)
+            if is_active(memory, at):
+                active[key] = memory
+                if versions is not None:
+                    stamp = updated.astimezone(UTC).isoformat()
+                    versions[key] = hashlib.sha256(
+                        f"{stamp}:{memory.model_dump_json()}".encode()
+                    ).hexdigest()
+        return active
 
     async def consent(self) -> SensitiveConsent:
         item = await self.store.aget(self.consent_namespace, CONSENT_KEY)
@@ -100,7 +267,7 @@ class MemoryStore:
             self.store.put(self.consent_namespace, CONSENT_KEY, value, index=False)
             if not agreed:
                 for item in self.store.search(self.namespace, limit=NO_LIMIT):
-                    if item.key.startswith(SENSITIVE):
+                    if item.namespace == self.namespace and item.key.startswith(SENSITIVE):
                         self.store.delete(self.namespace, item.key)
             return decided
         async with pool.connection() as conn, conn.transaction():
@@ -133,16 +300,26 @@ class MemoryStore:
                 )
         return decided
 
-    async def remember(self, run_id: UUID, memories: Iterable[Memory]) -> None:
-        """같은 실행에서 같은 말을 다시 저장해도 하나만 남는다."""
+    async def remember(self, run_id: UUID, memories: Iterable[Memory]) -> int:
+        """같은 실행의 같은 말은 한 번만 저장하고, 이미 지운 말을 뺀 처리 건수를 반환한다."""
+        saved = 0
         for memory in memories:
-            await self.store.aput(
-                self.namespace,
-                str(uuid5(run_id, memory.text)),
-                memory.model_dump(mode="json"),
-                index=False,
-                ttl=None,
-            )
+            key = str(uuid5(run_id, memory.text))
+            async with self._guard(key):
+                if not getattr(self.store, "atomic_memory_writes", False):
+                    (marker,) = await self.store.abatch(
+                        [GetOp(_forgotten(self.namespace), _marker_key(key), False)]
+                    )
+                    if marker is not None:
+                        continue
+                try:
+                    await self.store.aput(
+                        self.namespace, key, memory.model_dump(mode="json"), index=False, ttl=None
+                    )
+                except AlreadyForgotten:
+                    continue
+                saved += 1
+        return saved
 
     async def remember_sensitive(
         self, run_id: UUID, memory: Memory, consent: SensitiveConsent
@@ -155,15 +332,21 @@ class MemoryStore:
         pool = getattr(self.store, "conn", None)
         if pool is None:
             saved = self.store.get(self.consent_namespace, CONSENT_KEY)
-            if saved is None or saved.value != expected:
+            if (
+                saved is None
+                or saved.value != expected
+                or self.store.get(_forgotten(self.namespace), _marker_key(key))
+            ):
                 return False
             self.store.put(self.namespace, key, value, index=False)
             return True
-        async with pool.connection() as conn:
+        async with pool.connection() as conn, conn.transaction():
+            await _lock_key(conn, ".".join(self.namespace), key)
             # 확인과 저장을 한 문장으로 한다. FOR SHARE는 저장이 끝날 때까지 철회를 기다리게 한다.
             written = await conn.execute(
                 "INSERT INTO store (prefix, key, value) "
                 "SELECT %s, %s, %s FROM store WHERE prefix = %s AND key = %s AND value = %s "
+                "AND NOT EXISTS (SELECT 1 FROM store WHERE prefix=%s AND key=%s) "
                 "FOR SHARE "
                 "ON CONFLICT (prefix, key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
                 (
@@ -173,6 +356,8 @@ class MemoryStore:
                     ".".join(self.consent_namespace),
                     CONSENT_KEY,
                     Jsonb(expected),
+                    ".".join(_forgotten(self.namespace)),
+                    _marker_key(key),
                 ),
             )
             return written.rowcount == 1
@@ -180,12 +365,25 @@ class MemoryStore:
     async def forget(self, keys: Iterable[str]) -> list[str]:
         """지워진 것이 확인된 키만 반환한다. 지워졌는지 확인할 수 없으면 예외가 난다."""
         forgotten = []
+        local = not getattr(self.store, "atomic_memory_writes", False)
+        marker = _forgotten(self.namespace)
         for key in keys:
-            try:
-                await self.store.adelete(self.namespace, key)
-            except Exception:
-                # 응답만 잃고 실제로는 지워졌을 수 있다.
-                if await self.store.aget(self.namespace, key) is not None:
-                    continue
-            forgotten.append(key)
+            async with self._guard(key):
+                if local:
+                    await self.store.aput(marker, _marker_key(key), {}, index=False, ttl=None)
+                try:
+                    await self.store.adelete(self.namespace, key)
+                except (Exception, asyncio.CancelledError) as error:
+                    # 응답만 잃고 실제로는 지워졌을 수 있다.
+                    present = await self.store.aget(self.namespace, key) is not None
+                    digest = _marker_key(key)
+                    if local and present:
+                        await self.store.adelete(marker, digest)
+                    if isinstance(error, asyncio.CancelledError):
+                        raise
+                    if present:
+                        continue
+                    if await self.store.aget(marker, digest) is None:
+                        raise
+                forgotten.append(key)
         return forgotten

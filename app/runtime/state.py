@@ -57,6 +57,9 @@ class AgentState(MessagesState):
     # messages는 LangGraph가 각 노드의 새 메시지를 기존 대화 뒤에 이어 붙인다.
     model_calls: int
     tool_calls: int
+    # 글은 매 전송 때 저장소에서 새로 읽는다. 이전 메시지와 도구 인자는 이 근거에 의존한다.
+    memory_evidence: NotRequired[dict[str, JsonValue]]
+    typed_answer: NotRequired[str]
     # tool_calls는 승인 후 질문·재조회 때문에 전체를 차단한 묶음을 제외한 요청 수다.
     # 실제로 시작한 호출만 progress에 집계한다.
     progress: NotRequired[RunProgress]

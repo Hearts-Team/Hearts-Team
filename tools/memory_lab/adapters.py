@@ -19,7 +19,7 @@ from app.contracts import Context, Event, Memory, Scope, Task, TaskSource
 from app.contracts._base import Contract
 from app.memory.conversation import FAILED_NOTE, use_memory
 from app.memory.retrieval import build_context
-from app.memory.store import MemoryStore
+from app.memory.store import AlreadyForgotten, MemoryStore
 
 
 class ScopeMismatch(ValueError):
@@ -243,7 +243,7 @@ async def _recent(scope: Scope, run: Run, access: Access) -> AsyncIterator[Adapt
 
 
 class Recorded:
-    """제품이 저장하려 한 키를 남기고 실제 저장소에 그대로 전달한다."""
+    """시도한 저장의 누락을 드러낸다. 삭제 표시와 이미 잊은 말은 저장 시도가 아니다."""
 
     def __init__(self, store: BaseStore):
         self._store = store
@@ -254,10 +254,17 @@ class Recorded:
         return getattr(self._store, name)
 
     async def aput(self, namespace, key, *args, **kwargs) -> None:
+        if namespace[0] != "memories":
+            return await self._store.aput(namespace, key, *args, **kwargs)
+        new = await self._store.aget(namespace, key) is None
         self.keys.append(key)
-        if await self._store.aget(namespace, key) is None:
+        try:
+            await self._store.aput(namespace, key, *args, **kwargs)
+        except AlreadyForgotten:
+            self.keys.remove(key)
+            raise
+        if new:
             self.new_keys.append(key)
-        await self._store.aput(namespace, key, *args, **kwargs)
 
 
 class Hearts:

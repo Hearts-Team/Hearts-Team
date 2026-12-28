@@ -1,0 +1,265 @@
+"""다른 실행에서 기억을 지운 뒤의 실제 모델 입력과 도구 실행을 검사한다."""
+
+import asyncio
+import json
+from contextlib import AsyncExitStack
+from datetime import datetime, timedelta
+from uuid import uuid4
+
+import pytest
+from langchain_core.messages import AIMessage
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.store.postgres.aio import AsyncPostgresStore
+
+from app.contracts import ApprovalStatus, ClarificationAnswer, TaskStatus
+from app.core import throttling
+from app.core.config import MEMORY_ANSWER_MAX_TOKENS
+from app.memory import conversation
+from app.memory.conversation import SEOUL, use_memory
+from app.memory.store import MemoryStore
+from app.runtime import runs
+from tests.memory.lab.test_mc27 import GOAL, Model, X, Z, finish, model, pay_call, seed
+from tests.memory.lab.test_mc27 import Y as ORIGINAL_Y
+from tests.memory.lab.test_mc27 import server as server
+from tests.memory.lab.test_mc27 import world as world
+from tests.memory.test_conversation import BUSY, task_for
+from tests.runtime.run_helpers import question
+
+Y = ORIGINAL_Y.model_copy(update={"about_user": False})
+ASK = AIMessage(content="", tool_calls=[question()])
+END = datetime(2026, 12, 28, tzinfo=SEOUL)
+
+
+class Capture(Model):
+    """본문 외의 도구 인자나 메시지 메타데이터에 섞인 표지도 놓치지 않는다."""
+
+    requests: list = []
+
+    async def _agenerate(self, messages, *args, **kwargs):
+        if not self.tool:
+            self.requests.append([message.model_dump(mode="json") for message in messages])
+        return await super()._agenerate(messages, *args, **kwargs)
+
+
+def wire(request):
+    return json.dumps(request, ensure_ascii=False)
+
+
+async def prepare(server):
+    if server.connect:
+        assert isinstance(server.storage.store, AsyncPostgresStore)
+        assert isinstance(server.storage.saver, AsyncPostgresSaver)
+    other = server.owner.model_copy(update={"account_id": uuid4()})
+    await seed(server.storage.store, other, Z)
+    store = await seed(server.storage.store, server.owner, X, Y)
+    rows = await store.load()
+    assert list(rows.values()) == [X, Y]
+    return rows
+
+
+async def forget_x(server, rows):
+    script = model(forget=[1], asked=True)
+    turn = await use_memory(task_for(server.owner, GOAL), uuid4(), script, server.storage.store)
+    assert turn.context.memories == [Y] and "1건을 삭제했습니다" in turn.note
+    assert await MemoryStore(server.storage.store, server.owner).load() == {list(rows)[1]: Y}
+
+
+@pytest.mark.parametrize("pause", ["approval", "clarification"])
+@pytest.mark.parametrize("reopen", [False, True])
+@pytest.mark.parametrize("delete", [False, True])
+def test_waiting_uses_only_live_memories(server, pause, reopen, delete):
+    async def scenario():
+        async with AsyncExitStack() as stack:
+            await stack.enter_async_context(server.open())
+            rows = await prepare(server)
+            reply = pay_call(X.text) if pause == "approval" else ASK
+            script = server.use(Capture(replies=[reply]))
+            run = runs.Run("저녁 추천해 줘", "bedrock", server.owner, storage=server.storage)
+            await finish(run)
+            assert run.waiting if pause == "approval" else run.pending_question
+            (before,) = [text for step, text in script.full if not step]
+            assert X.text in before and Y.text in before and Z.text not in before
+            if delete:
+                await forget_x(server, rows)
+            if reopen:
+                await run.suspend()
+                await stack.aclose()
+                await stack.enter_async_context(server.open())
+                script = server.use(Capture())
+                run = await server.reopen(run)
+            start = len(script.full)
+            if pause == "approval":
+                assert run.decide(ApprovalStatus.APPROVED)
+            else:
+                assert run.pending_question is not None
+                answer = ClarificationAnswer(
+                    question_id=run.pending_question.question_id, text="한식"
+                )
+                assert await run.submit_answer(answer)
+            assert (await finish(run)).status == TaskStatus.COMPLETED
+            assert script.max_tokens == MEMORY_ANSWER_MAX_TOKENS
+            (request,) = script.full[start:]
+            step, text = request
+            assert not step and Y.text in text and Z.text not in text
+            sent = wire(script.requests[-1])
+            assert all(key not in sent for key in rows)
+            assert (
+                str(server.owner.user_id) not in sent and str(server.owner.assistant_id) not in sent
+            )
+            paid = [X.text] if pause == "approval" and not delete else []
+            actual = (X.text in sent, X.source in sent, server.paid)
+            assert actual == (not delete, not delete, paid), actual
+            if pause == "clarification":
+                assert "한식" in text
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("role", ["Selection", "Extraction"])
+@pytest.mark.parametrize("delete", [False, True])
+def test_busy_retry_keeps_original_ids(server, monkeypatch, role, delete):
+    async def scenario():
+        async with server.open():
+            rows = await prepare(server)
+            attempts = []
+            blocked, release = asyncio.Event(), asyncio.Event()
+
+            class Busy(Model):
+                async def _agenerate(self, messages, *args, **kwargs):
+                    if self.tool == role:
+                        memories = json.loads(messages[-1].text)["memories"]
+                        attempts.append([(m["id"], m["text"]) for m in memories])
+                        if len(attempts) == 1:
+                            raise BUSY
+                    return await super()._agenerate(messages, *args, **kwargs)
+
+            async def wait(_):
+                blocked.set()
+                await release.wait()
+
+            monkeypatch.setattr(throttling, "sleep", wait)
+            script = Busy(seen=[], full=[], forget=[1] if role == "Extraction" else [], asked=True)
+            async with asyncio.timeout(5):
+                task = asyncio.create_task(
+                    use_memory(
+                        task_for(server.owner, GOAL),
+                        uuid4(),
+                        script,
+                        server.storage.store,
+                        throttle_delays=(1,),
+                    )
+                )
+                await blocked.wait()
+                if delete:
+                    await forget_x(server, rows)
+                release.set()
+                turn = await task
+            original = [(1, X.text), (2, Y.text)]
+            expected = [original, original[1:] if delete else original]
+            assert attempts == expected, (attempts, expected)
+            left = [Y] if delete or role == "Extraction" else [X, Y]
+            assert turn.context.memories == left and await server.memories() == left
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", ["expire", "version", "scope", "unreadable"])
+def test_change_before_approval_fails_closed(server, monkeypatch, change):
+    async def scenario():
+        async with server.open():
+            at = END - timedelta(microseconds=1)
+
+            class Clock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return at.astimezone(tz)
+
+            monkeypatch.setattr(conversation, "datetime", Clock)
+            monkeypatch.setattr(runs.Run, "now", lambda self: at)
+            x = X.model_copy(update={"expires_at": END}) if change == "expire" else X
+            store = await seed(server.storage.store, server.owner, x, Y)
+            key = next(iter(await store.load()))
+            script = server.use(Capture(replies=[pay_call(X.text)]))
+            run = server.start()
+            await finish(run)
+            assert run.waiting and X.text in wire(script.requests[0])
+            if change == "expire":
+                at = END
+            elif change == "version":
+                await server.storage.store.aput(
+                    store.namespace, key, Z.model_dump(mode="json"), index=False, ttl=None
+                )
+            elif change == "scope":
+                other = server.owner.model_copy(update={"account_id": uuid4()})
+                run.task = run.task.model_copy(update={"scope": other})
+            else:
+
+                async def unavailable(*args, **kwargs):
+                    raise RuntimeError("read failed")
+
+                monkeypatch.setattr(MemoryStore, "load_active", unavailable)
+            assert run.decide(ApprovalStatus.APPROVED)
+            result = await finish(run)
+            assert not server.paid
+            if change in ("scope", "unreadable"):
+                assert result.status == TaskStatus.FAILED and len(script.requests) == 1
+            else:
+                assert result.status == TaskStatus.COMPLETED and len(script.requests) == 2
+                sent = wire(script.requests[-1])
+                assert Y.text in sent and X.text not in sent and Z.text not in sent
+
+    asyncio.run(scenario())
+
+
+def test_old_tool_arguments_are_not_reused_but_same_user_words_survive(server):
+    async def scenario():
+        async with server.open():
+            rows = await prepare(server)
+            script = server.use(Capture(replies=[pay_call(X.text), ASK]))
+            run = runs.Run(X.text, "bedrock", server.owner, storage=server.storage)
+            await finish(run)
+            assert run.decide(ApprovalStatus.APPROVED)
+            await finish(run)
+            assert server.paid == [X.text] and run.pending_question
+            await forget_x(server, rows)
+            await run.suspend()
+        async with server.open():
+            restored = await server.reopen(run)
+            answer = ClarificationAnswer(
+                question_id=restored.pending_question.question_id, text="한식"
+            )
+            assert await restored.submit_answer(answer)
+            assert (await finish(restored)).status == TaskStatus.COMPLETED
+            assert server.paid == [X.text]
+            final = script.requests[-1]
+            assert len(script.requests) == 3
+            assert [msg["type"] for msg in final] == ["system", "human"]
+            assert final[1]["content"].startswith(X.text) and wire(final).count(X.text) == 1
+            assert X.source not in wire(final) and Y.text in wire(final) and "한식" in wire(final)
+
+    asyncio.run(scenario())
+
+
+def test_unconfirmed_model_reply_never_becomes_an_approval(server):
+    async def scenario():
+        async with server.open():
+            rows = await prepare(server)
+            started, release = asyncio.Event(), asyncio.Event()
+
+            class Late(Capture):
+                async def _agenerate(self, messages, *args, **kwargs):
+                    if not self.tool:
+                        started.set()
+                        await release.wait()
+                    return await super()._agenerate(messages, *args, **kwargs)
+
+            server.use(Late(replies=[pay_call(X.text)]))
+            run = server.start()
+            async with asyncio.timeout(5):
+                await started.wait()
+                await forget_x(server, rows)
+                release.set()
+                await finish(run)
+            assert not run.waiting and run.result.status == TaskStatus.FAILED and not server.paid
+
+    asyncio.run(scenario())

@@ -6,7 +6,6 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import lru_cache
 
 from .config import (
     BEDROCK_CONCURRENCY,
@@ -53,6 +52,7 @@ class WaitBudget:
     retry_at: float = 0
     retry_jitter: float = 0
     before_send: Callable[[], None] | None = None
+    verify_send: Callable[[], Awaitable[None]] | None = None
 
     @property
     def remaining(self) -> float:
@@ -60,6 +60,13 @@ class WaitBudget:
 
 
 _current: ContextVar[WaitBudget | None] = ContextVar("bedrock_wait", default=None)
+
+
+async def verify_evidence() -> None:
+    """현재 판단의 전송과 각 응답 시점에 기억의 근거가 그대로인지 대조한다."""
+    budget = _current.get()
+    if budget and budget.verify_send:
+        await budget.verify_send()
 
 
 def check_before_send() -> None:
@@ -255,11 +262,11 @@ class BedrockLimiter:
                 release(pending)
 
 
-@lru_cache(maxsize=1)
-def _limiter_for_loop(loop: asyncio.AbstractEventLoop) -> BedrockLimiter:
-    # 공용 서버는 이벤트 루프 하나로 동작한다. 테스트나 재시작 시 이전 루프와 분리한다.
-    return BedrockLimiter()
-
-
 def shared_limiter() -> BedrockLimiter:
-    return _limiter_for_loop(asyncio.get_running_loop())
+    # 루프가 직접 보관해야 다른 루프가 호출해도 진행 중인 자리와 429 대기가 유지된다.
+    loop = asyncio.get_running_loop()
+    limiter = getattr(loop, "_hearts_bedrock_limiter", None)
+    if limiter is None:
+        limiter = BedrockLimiter()
+        setattr(loop, "_hearts_bedrock_limiter", limiter)
+    return limiter

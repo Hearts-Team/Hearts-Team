@@ -49,18 +49,28 @@ chmod +x "$tmp/aws"
 docker compose up --wait -d db restore
 {
   echo 'CREATE ROLE hearts_runtime NOLOGIN;'
-  python -m alembic upgrade head --sql
+  python -m alembic upgrade 0004_booking_delivery --sql
+  echo "INSERT INTO proactivity_device_acceptance VALUES (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'result', gen_random_uuid(), 1, now() + interval '1 hour');"
+  python -m alembic upgrade 0004_booking_delivery:head --sql
+  python -m alembic downgrade 0005_device_claims:0004_booking_delivery --sql
+  python -m alembic upgrade 0004_booking_delivery:head --sql
   cat <<'SQL'
 INSERT INTO proactivity_devices VALUES (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'ios', 'test-only');
+INSERT INTO proactivity_device_claims VALUES (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(),
+    'result', gen_random_uuid(), 1, gen_random_uuid(), now() + interval '30 seconds');
 CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
-CREATE TABLE runtime.store (value text);
-INSERT INTO runtime.store VALUES ('old-approval');
+CREATE TABLE runtime.store (prefix text, value jsonb);
+INSERT INTO runtime.store VALUES
+  ('runs', '{"approval":"old-approval"}'),
+  ('memories.' || gen_random_uuid() || '.' || gen_random_uuid() || '.none',
+   '{"text":"private-memory-canary","source":"synthetic"}');
 CREATE ROLE hearts_keys NOLOGIN;
 GRANT SELECT, INSERT, UPDATE (last_used_at, revoked_at) ON developer_keys TO hearts_keys;
 INSERT INTO developer_keys VALUES (gen_random_uuid(), 'demo',
   encode(sha256(('hearts_dev_' || repeat('x',43))::bytea),'hex'), now(), now()+interval '1 day');
 SQL
 } | docker compose exec -T db psql -U agent -d agent -v ON_ERROR_STOP=1 -q
+test "$(docker compose exec -T db psql -U agent -d agent -qAt -c 'SELECT count(*) FROM proactivity_device_acceptance')" = 1
 cd "$tmp"
 export PATH="$tmp:$PATH"
 output=$(bash "$root/deploy/postgres-backup.sh" mock ap-northeast-2)
@@ -70,6 +80,12 @@ archive=$(docker compose exec -T db pg_restore --list < saved.dump)
 grep -Fq ' TABLE public developer_keys ' <<< "$archive"
 if grep -Eq ' SCHEMA - runtime | TABLE (DATA )?runtime | TABLE DATA public proactivity_' <<< "$archive"; then
   echo 'Unexpected runtime data in backup' >&2
+  exit 1
+fi
+# A copy outside runtime would pass the schema check and survive a clean install.
+data=$(docker compose exec -T db pg_restore --data-only --file=- < saved.dump)
+if grep -Eq 'old-approval|private-memory-canary' <<< "$data"; then
+  echo 'Unexpected approval or memory in backup data' >&2
   exit 1
 fi
 
@@ -109,6 +125,7 @@ PY
 test "$("${sql[@]}" -c 'SELECT count(*) FROM developer_keys WHERE last_used_at IS NOT NULL')" = 1
 test "$("${sql[@]}" -c 'SELECT count(*) FROM runtime.store')" = 0
 test "$("${sql[@]}" -c 'SELECT count(*) FROM runtime.checkpoints')" = 0
+test "$("${sql[@]}" -c 'SELECT count(*) FROM proactivity_device_claims')" = 0
 echo 'Restored API startup and key authentication verified'
 
 if CORRUPT=yes bash "$root/deploy/postgres-backup.sh" mock ap-northeast-2; then

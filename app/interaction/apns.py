@@ -111,6 +111,8 @@ class APNs:
                 if isinstance(body, dict) and body.get("reason") == "BadDeviceToken":
                     raise InvalidDevice
             return response.status_code == 200
+        except httpx.TimeoutException:
+            raise TimeoutError from None
         except (httpx.HTTPError, jwt.PyJWTError):
             return False
         finally:

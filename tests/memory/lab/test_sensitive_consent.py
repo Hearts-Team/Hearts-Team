@@ -1,6 +1,7 @@
 """본인의 민감정보는 동의한 동안에만 기억한다. 실제 모델을 호출하지 않는다."""
 
 import asyncio
+import hashlib
 import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -355,3 +356,28 @@ def test_one_user_cannot_choose_for_another(monkeypatch):
         assert client.get(PATH, headers=mine).json()["agreed"] is True
         assert client.get(PATH, headers=yours).json()["agreed"] is False
         assert client.put(PATH, json={"agreed": True}, headers=headers).status_code == 403
+
+
+def test_explicit_forget_blocks_replay_but_withdrawal_adds_no_markers(reopen):
+    async def scenario():
+        async with reopen() as storage:
+            memories = MemoryStore(storage.store, scope())
+            consent = await memories.decide_consent(True, at=NOW)
+            run_id = uuid4()
+            assert await memories.remember_sensitive(run_id, OWN, consent)
+            await memories.remember(run_id, [ORDINARY])
+            keys = list(await memories.load())
+            assert await memories.forget(keys) == keys
+            assert not await memories.remember_sensitive(run_id, OWN, consent)
+            assert await memories.remember(run_id, [ORDINARY]) == 0
+            assert not await memories.load()
+            assert await memories.remember_sensitive(uuid4(), OWN, consent)
+            await memories.decide_consent(False, at=LATER)
+            assert not await memories.load()
+            markers = await storage.store.asearch(("forgotten", *memories.namespace[1:]))
+            assert {m.key for m in markers} == {
+                hashlib.sha256(k.encode()).hexdigest() for k in keys
+            }
+            assert all(m.value == {} for m in markers)
+
+    asyncio.run(scenario())
