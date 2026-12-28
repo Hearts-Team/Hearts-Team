@@ -23,6 +23,7 @@ from app.core.bedrock_limiter import (
     BedrockQueueTimeout,
     RequestTiming,
     WaitBudget,
+    _Ticket,
     defer_retry,
     shared_limiter,
     wait_scope,
@@ -439,6 +440,26 @@ def test_waiter_rechecks_cooldown_after_getting_a_slot():
                     await waiter
 
     asyncio.run(scenario())
+
+
+def test_only_the_oldest_ready_model_can_pass_its_retry_with_a_first_send():
+    limiter = BedrockLimiter()
+    chat, other = limiter._models["chat"], limiter._models["other"]
+    retry = _Ticket(chat, retry=True, retry_at=0, deadline=5, jitter=0)
+    first = _Ticket(chat, retry=False, retry_at=0, deadline=4, jitter=0)
+    limiter._pending.extend(
+        [
+            _Ticket(other, retry=True, retry_at=1, deadline=6, jitter=4),
+            retry,
+            _Ticket(other, retry=False, retry_at=0, deadline=6, jitter=0),
+            _Ticket(chat, retry=False, retry_at=0, deadline=3, jitter=0),
+            first,
+        ]
+    )
+
+    # 두 모델의 상태가 같아도 다른 모델의 첫 전송은 앞지를 수 없다.
+    assert limiter._next(3) is first
+    assert limiter._next(4) is retry
 
 
 def test_first_sends_pass_retries_but_a_ready_retry_gets_every_fifth_turn():

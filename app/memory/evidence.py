@@ -1,6 +1,6 @@
 """모델에 고른 기억만 보낸다. 키·버전·Scope는 서버와 체크포인트 안에서만 쓴다."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import datetime
 
 from langgraph.store.base import BaseStore
@@ -75,8 +75,10 @@ class MemoryInput:
         active = await self._read_current()
         return {key: active[key] for key in self.current.versions}
 
-    async def positions(self) -> set[int]:
+    async def positions(self) -> Collection[int]:
         live = await self._read_current()
+        if not self.changed:
+            return range(len(self.original.versions))
         return {i for i, key in enumerate(self.original.versions) if key in live}
 
     async def verify(self) -> None:

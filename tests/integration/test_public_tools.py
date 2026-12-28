@@ -84,6 +84,28 @@ def test_model_only_sees_selected_fields_and_no_credentials(configured, monkeypa
     configured.assert_called_once()
 
 
+def test_replacing_approval_revokes_previous_tool_and_uses_current_key(configured, monkeypatch):
+    query = "인천공항 주차장과 입국장 혼잡도"
+    monkeypatch.setenv("PUBLIC_DATA_API_IDS", catalog()["kr_icn_parking"]["source"]["id"])
+    (parking,) = asyncio.run(public_tools.select(query))
+    assert parking.tool.name == "kr_icn_parking"
+
+    arrivals_id = catalog()["kr_icn_arrival_crowds"]["source"]["id"]
+    monkeypatch.setenv("PUBLIC_DATA_API_IDS", f"unknown,{arrivals_id}")
+    (arrivals,) = asyncio.run(public_tools.select(query))
+    assert arrivals.tool.name == "kr_icn_arrival_crowds"
+    denied = asyncio.run(parking.tool.ainvoke(call(parking.tool.name)))
+    assert denied.artifact == ToolOutcome.FAILED
+    configured.assert_not_called()
+
+    monkeypatch.setenv("PUBLIC_DATA_SERVICE_KEY", "replacement-key")
+    configured.return_value = {"airport": "가상 공항"}
+    result = asyncio.run(arrivals.tool.ainvoke(call(arrivals.tool.name)))
+    assert result.artifact == ToolOutcome.SUCCEEDED
+    configured.assert_called_once()
+    assert configured.call_args.args[1]["serviceKey"] == "replacement-key"
+
+
 def test_transport_failure_and_unknown_response(configured):
     parking = public_tools.spec("kr_icn_parking").tool
     configured.side_effect = [

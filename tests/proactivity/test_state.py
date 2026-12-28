@@ -7,7 +7,7 @@
 import pytest
 
 from app.proactivity.state import read_case
-from app.proactivity.watch import Kind
+from app.proactivity.watch import Kind, find
 
 from .conftest import NOW
 from .test_grouping import NEW, add, answer
@@ -206,6 +206,32 @@ def test_which_plans_are_left(inbox, watcher, name):  # noqa: F811
     state = read_case(case)
     assert {plan.what for plan in state.plans} == expected
     assert len(state.mismatches) == mismatches
+
+
+def test_waits_share_a_notice_only_for_the_same_time(inbox, watcher, clock):  # noqa: F811
+    put(
+        inbox,
+        [
+            ("의자 발송", None, wait("의자", 3)),
+            ("책상 발송", {}, wait("책상", 2)),
+            ("조명 발송", {}, wait("조명", 3)),
+            ("잔금 안내", {}, due(3)),
+        ],
+    )
+    clock.now = NOW + 3 * DAY
+    cases = inbox.cases(SCOPE.user_id, SCOPE.assistant_id)
+    names = [p.record.what for p in find(cases, clock.now)]
+    assert names == ["잔금 안내", "책상 발송", "조명 발송"]
+
+    watcher.check_time(lambda user, assistant: None)
+    assert [what for _, _, what, _ in found(watcher)] == ["잔금 안내"]
+    watcher.check_time(lambda user, assistant: NOW + 2 * DAY)
+    assert {what for _, _, what, _ in found(watcher)} == {"잔금 안내", "책상 발송"}
+    watcher.check_time(lambda user, assistant: clock.now)
+    watcher.check_time(lambda user, assistant: pytest.fail("이미 알린 일의 수집 상태를 물음"))
+    signals = watcher.open(SCOPE.user_id, SCOPE.assistant_id)
+    [later] = [s for s in signals if s.record.what == "조명 발송"]
+    assert later.reason.endswith(": 의자, 조명")
 
 
 def test_reply_processed_last_is_still_a_reply(inbox, watcher, clock):  # noqa: F811
