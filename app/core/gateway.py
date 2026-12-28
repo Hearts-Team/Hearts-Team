@@ -161,9 +161,10 @@ async def stream(
         async def read():
             nonlocal received
             request = await messages() if callable(messages) else messages
-            async for chunk in chat.astream(request, **options):
-                received = True
-                await verify_evidence()
-                on_chunk(chunk)
+            async with stream_attempt(chat.astream(request, **options)) as chunks:
+                async for chunk in chunks:
+                    received = True
+                    await verify_evidence()
+                    on_chunk(chunk)
 
         await retry_model(read, delays, budget=budget, can_retry=lambda: not received)

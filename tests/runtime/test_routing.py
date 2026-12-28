@@ -108,6 +108,46 @@ def test_calculation_respects_active_memory_in_the_current_scope(api, monkeypatc
     asyncio.run(scenario())
 
 
+def test_calculation_rechecks_deletions_during_model_setup(api, monkeypatch, reopen):
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    sent, replies = api
+    replies.extend(
+        [
+            response(call("Selection", ids=[])),
+            response(message("다섯"), model=LUNA),
+        ]
+    )
+    removed = Memory(text="계산 결과에 별을 붙여 줘", source="chat:1", about_user=True)
+    kept = Memory(text="답을 한글로 읽어 줘", source="chat:2", about_user=True)
+    other = Memory(text="친구는 매운 음식을 좋아해", source="chat:3", about_user=False)
+    build = runs.Run._model
+
+    async def scenario():
+        async with reopen() as storage:
+            owner = new_scope()
+            memories = MemoryStore(storage.store, owner)
+            await memories.remember(uuid4(), [removed, kept, other])
+            key = next(k for k, m in (await memories.load()).items() if m == removed)
+
+            async def during_setup(run):
+                assert not sent
+                await memories.forget([key])
+                return await build(run)
+
+            monkeypatch.setattr(runs.Run, "_model", during_setup)
+            run = runs.Run("2+3", "openai", owner, storage=storage)
+            assert run.worker is not None
+            await run.worker
+            assert run.view().message == "다섯"
+            assert [r["model"] for r in sent] == [TERRA, LUNA]
+            selection, answer = (json.dumps(r["input"], ensure_ascii=False) for r in sent)
+            for body in (selection, answer):
+                assert removed.text not in body and kept.text in body
+            assert other.text in selection and other.text not in answer
+
+    asyncio.run(scenario())
+
+
 def test_calculation_still_selects_relevant_memory_when_scope_is_mixed(api, monkeypatch, reopen):
     monkeypatch.setenv("HEARTS_MEMORY", "1")
     sent, replies = api
