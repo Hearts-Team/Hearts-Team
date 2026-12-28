@@ -2,12 +2,15 @@
 
 import asyncio
 import sqlite3
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from time import monotonic
 from uuid import UUID, uuid4
+
+from langchain_core.utils.aiter import aclosing
 
 from app.contracts.agent_event import (
     BedrockTiming,
@@ -181,8 +184,9 @@ class UsageTracker:
         self.quota_subject = quota_subject
         self.meter: tuple[UsageLedger, UUID] | None = None
         self.routes = routes
-        # SDK 객체는 요청 안에서만 재사용하고 체크포인트에는 저장하지 않는다.
+        # SDK 객체와 초기화 작업은 같은 요청·이벤트 루프 안에서만 공유하고 저장하지 않는다.
         self.clients = {}
+        self.client_builds = {}
         self.background = background
         self.restore_totals(saved)
 
@@ -269,6 +273,7 @@ class _Step:
     role: ModelRole
     call_id: UUID = field(default_factory=uuid4)
     attempts: int = 0
+    stream: AsyncGenerator | None = None
 
 
 active_usage: ContextVar[UsageTracker | None] = ContextVar("active_usage", default=None)
@@ -283,6 +288,25 @@ def model_step(*, role: ModelRole = ModelRole.AGENT, browser: bool = False):
         yield
     finally:
         _step.reset(token)
+
+
+def register_stream(stream: AsyncGenerator) -> AsyncGenerator:
+    # LangChain의 바깥 반복기를 닫아도 안쪽 반복기에 aclose가 전달되지 않는다.
+    if step := _step.get():
+        step.stream = stream
+    return stream
+
+
+@asynccontextmanager
+async def stream_attempt(stream):
+    step = _step.get()
+    try:
+        async with aclosing(stream):
+            yield stream
+    finally:
+        if step and step.stream is not None:
+            inner, step.stream = step.stream, None
+            await inner.aclose()
 
 
 @dataclass
@@ -382,7 +406,9 @@ async def transmission(model, messages, options):
     error_code = None
     started = monotonic()
     try:
-        async with shared_limiter().request(model_id, timing=timing) as wait:
+        async with shared_limiter().request(
+            model_id, timing=timing, cancellable=region == "openai"
+        ) as wait:
             reservation = await tracker.quotas.reserve(
                 tracker.quota_subject,
                 run_id=tracker.run_id,
