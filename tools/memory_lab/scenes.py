@@ -7,7 +7,7 @@ from pydantic import ConfigDict, Field
 
 from app.contracts import TaskStatus
 from app.contracts._base import NonBlank
-from examples.memory_scenes import SCENES, Scene
+from examples.memory_cases import SCENES, Scene
 from tools.memory_lab.schema import Count, Row, Time, Violation, iter_rows
 
 

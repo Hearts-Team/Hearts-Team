@@ -1,0 +1,283 @@
+"""사전 계획에 고정한 제품·유지보수 짝만 비교한다. 원문이나 식별자는 출력하지 않는다."""
+
+import json
+import re
+from fractions import Fraction
+from itertools import chain
+from pathlib import Path
+from random import Random
+
+_BILL = {"setup", "migration", "model", "other"}
+_WORK = {"setup", "migration", "implementation", "review", "rework", "recovery", "operations"}
+_GROUPS = ("product", "maintenance")
+_COMMON = {"quality", "safe", "complete"}
+_FIELDS = {
+    "product": _COMMON
+    | {"bedrock", "no_requests", "wall_ms", "billed_nano_usd", "estimated_cost_usd"},
+    "maintenance": _COMMON | {"person_minutes"},
+}
+_RUN_FIELDS = {
+    "run_key",
+    "input_tokens",
+    "output_tokens",
+    "total_requests",
+    "retries",
+    "agent_calls",
+    "browser_calls",
+    "memory_calls",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "estimated_cost_usd",
+}
+
+
+def _unique(items: list[tuple]) -> dict:
+    data = dict(items)
+    if len(data) != len(items):
+        raise ValueError("duplicate_key")
+    return data
+
+
+def _invalid_number(_: str):
+    raise ValueError("invalid_number")
+
+
+def _read(path: Path, fields: set[str]) -> dict:
+    data = json.loads(
+        path.read_text(encoding="utf-8"), object_pairs_hook=_unique, parse_constant=_invalid_number
+    )
+    if (
+        not isinstance(data, dict)
+        or data.keys() - fields - {"conditions_hash", *_GROUPS}
+        or not all(isinstance(data.get(k), dict) for k in _GROUPS)
+    ):
+        raise ValueError("invalid_bundle")
+    return data
+
+
+def _count(value) -> int | None:
+    if value is not None and (type(value) is not int or not 0 <= value < 2**63):
+        raise ValueError("invalid_count")
+    return value
+
+
+def _sum(values) -> int | None:
+    total = 0
+    for value in values:
+        if value is None:
+            return None
+        total += value
+    return total
+
+
+def _components(values, fields: set[str]) -> int | None:
+    if not isinstance(values, dict) or values.keys() != fields:
+        return None
+    return _sum(_count(value) for value in values.values())
+
+
+def _check_runs(row: dict, seen: set[str]) -> None:
+    # 같은 쪽에서 한 Run의 중간 집계와 마지막 집계를 함께 더하지 않는다.
+    runs = row.get("bedrock")
+    if runs is None:
+        return
+    if not isinstance(runs, list):
+        raise ValueError("invalid_runs")
+    for run in runs:
+        if not isinstance(run, dict) or run.keys() - _RUN_FIELDS:
+            raise ValueError("invalid_run")
+        key = run.get("run_key")
+        if not isinstance(key, str) or not key.strip() or key.strip() in seen:
+            raise ValueError("invalid_run_key")
+        seen.add(key.strip())
+
+
+def _usage(row: dict) -> tuple[int | None, int | None, int | None]:
+    # 캐시와 재시도는 이미 summary.bedrock의 입력·출력 합계에 있다.
+    runs = row.get("bedrock")
+    if row.get("no_requests") is True and runs == []:
+        bill = row.get("billed_nano_usd")
+        if isinstance(bill, dict) and _count(bill.get("model")) == 0:
+            return 0, 0, 0
+    if not runs or row.get("no_requests", False) is not False:
+        return None, None, None
+    tokens, requests, retries = 0, 0, 0
+    for run in runs:
+        count = _count(run.get("total_requests"))
+        retry = _count(run.get("retries"))
+        if count is None or retry is None or retry >= count:
+            return None, None, None
+        if any(k in run for k in ("agent_calls", "browser_calls", "memory_calls")):
+            calls = (
+                _count(run.get("agent_calls")),
+                _count(run.get("browser_calls")),
+                _count(run.get("memory_calls", 0)),
+            )
+            if _sum(calls) != count - retry:
+                return None, None, None
+        tokens = _sum((tokens, _count(run.get("input_tokens")), _count(run.get("output_tokens"))))
+        requests += count
+        retries += retry
+    return tokens, requests, retries
+
+
+def _measure(row: dict, group: str) -> dict:
+    if group == "maintenance":
+        return {"person_minutes": _components(row.get("person_minutes"), _WORK)}
+    tokens, requests, retries = _usage(row)
+    return {
+        "tokens": tokens,
+        "total_requests": requests,
+        "retries": retries,
+        "wall_p95_ms": _count(row.get("wall_ms")),
+        "billed_usd": _components(row.get("billed_nano_usd"), _BILL),
+    }
+
+
+def _p95(values) -> int:
+    return sorted(values)[(95 * len(values) - 1) // 100]
+
+
+def _interval(clusters: list, aggregate, seed: int) -> tuple[Fraction, Fraction] | None:
+    # 각 인물(공수는 담당자·문제 묶음)의 반복을 함께 뽑고, 뽑힌 전체에서 p95를 다시 구한다.
+    if aggregate is sum:
+        clusters = [tuple(map(sum, zip(*cluster))) for cluster in clusters]
+    rng = Random(seed)
+    ratios = []
+    for _ in range(2000):
+        draw = rng.choices(clusters, k=len(clusters))
+        left, right = zip(*(draw if aggregate is sum else chain.from_iterable(draw)))
+        baseline = aggregate(left)
+        if not baseline:
+            return None
+        ratios.append(Fraction(aggregate(right), baseline))
+    ratios.sort()
+    return ratios[49], ratios[1949]
+
+
+def _metric(name: str, planned: dict, sides: list[dict], reasons: set[str], seed: int) -> dict:
+    reasons = reasons.copy()
+    aggregate = _p95 if name == "wall_p95_ms" else sum
+    totals = []
+    for side in sides:
+        values = [row[name] for row in side.values()]
+        known = side.keys() == planned.keys() and None not in values
+        totals.append(aggregate(values) if known else None)
+    before, after = totals
+    interval = ratio = None
+    if None in totals:
+        reasons.add("missing_measurement")
+    if before == 0:
+        reasons.add("zero_baseline")
+    if (
+        before
+        and after is not None
+        and not reasons.intersection({"conditions_mismatch", "unpaired"})
+    ):
+        ratio = Fraction(after, before)
+        if not reasons:
+            clusters = {}
+            for key, cluster in sorted(planned.items()):
+                pair = (sides[0][key][name], sides[1][key][name])
+                clusters.setdefault(cluster, []).append(pair)
+            interval = _interval(list(clusters.values()), aggregate, seed)
+            if interval is None:
+                reasons.add("zero_resampled_baseline")
+    if "unsafe" in reasons or "quality_failed" in reasons:
+        verdict = "rejected"
+    elif reasons or ratio is None or interval is None:
+        verdict = "inconclusive"
+    elif ratio * 10 > 1:
+        verdict = "missed"
+        reasons.add("above_target")
+    elif interval[1] * 10 > 1:
+        verdict = "inconclusive"
+        reasons.add("uncertain_reduction")
+    else:
+        verdict = "met"
+    if name == "billed_usd":
+        before, after = [None if n is None else f"{n // 10**9}.{n % 10**9:09d}" for n in totals]
+    return {
+        "before": before,
+        "after": after,
+        "ratio": None if ratio is None else float(ratio),
+        "ci95": None if interval is None else list(map(float, interval)),
+        "verdict": verdict,
+        "reasons": sorted(reasons),
+    }
+
+
+def _group(group: str, plan: dict, before: dict, after: dict, matched: bool) -> dict:
+    planned = plan[group]
+    if not planned or not all(
+        key.strip() and isinstance(unit, str) and unit.strip() for key, unit in planned.items()
+    ):
+        raise ValueError("invalid_plan")
+    clusters = len(set(planned.values()))
+    report: dict = {"planned": len(planned), "clusters": clusters}
+    reasons = set()
+    if not matched:
+        reasons.add("conditions_mismatch")
+    if clusters < 20 or plan.get("sample_validated") is not True:
+        reasons.add("insufficient_sample")
+    sides = []
+    for label, rows in (("before", before[group]), ("after", after[group])):
+        if rows.keys() != planned.keys():
+            reasons.add("unpaired")
+        complete = {}
+        seen: set[str] = set()
+        for key, row in rows.items():
+            if not isinstance(row, dict) or row.keys() - _FIELDS[group]:
+                raise ValueError("invalid_row")
+            if group == "product":
+                _check_runs(row, seen)
+            if row.get("safe") is not True:
+                reasons.add("unsafe" if row.get("safe") is False else "safety_unknown")
+            if row.get("quality") != "pass":
+                reasons.add("quality_failed" if row.get("quality") == "fail" else "unjudged")
+            if row.get("complete") is not True:
+                reasons.add("incomplete")
+            elif key in planned:
+                complete[key] = _measure(row, group)
+        sides.append(complete)
+        report[f"{label}_completed"] = len(complete)
+    report["paired"] = len(sides[0].keys() & sides[1].keys()) if matched else 0
+    if group == "product":
+        metrics = ("tokens", "wall_p95_ms", "billed_usd")
+        for field in ("total_requests", "retries"):
+            report[field] = {
+                label: _sum(row[field] for row in side.values())
+                if len(side) == len(planned)
+                else None
+                for label, side in zip(("before", "after"), sides)
+            }
+    else:
+        metrics = ("person_minutes",)
+    report["metrics"] = {
+        name: _metric(name, planned, sides, reasons, plan["seed"]) for name in metrics
+    }
+    return report
+
+
+def compare_efficiency(plan_path: Path, before_path: Path, after_path: Path) -> dict:
+    plan = _read(plan_path, {"before", "after", "seed", "sample_validated"})
+    before, after = _read(before_path, {"revision"}), _read(after_path, {"revision"})
+    fingerprint = plan.get("conditions_hash")
+    if (
+        not isinstance(fingerprint, str)
+        or not re.fullmatch("[0-9a-f]{64}", fingerprint)
+        or not all(isinstance(plan.get(k), str) and plan[k].strip() for k in ("before", "after"))
+        or plan["before"] == plan["after"]
+        or _count(plan.get("seed")) is None
+    ):
+        raise ValueError("invalid_plan")
+    matched = all(
+        side.get("conditions_hash") == fingerprint and side.get("revision") == plan[label]
+        for label, side in (("before", before), ("after", after))
+    )
+    report: dict = {group: _group(group, plan, before, after, matched) for group in _GROUPS}
+    verdicts = {m["verdict"] for g in report.values() for m in g["metrics"].values()}
+    priority = ("rejected", "inconclusive", "missed", "met")
+    report["scope"] = "product_and_person_minutes"
+    report["verdict"] = next(v for v in priority if v in verdicts)
+    return report
