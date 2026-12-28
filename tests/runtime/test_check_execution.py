@@ -3,17 +3,18 @@
 import asyncio
 import json
 from dataclasses import replace
+from datetime import timedelta
+from functools import partial
 from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import ToolMessage
 
 from app.contracts import ToolOutcome
-from app.contracts.booking import ApprovedCall, CallEvidence, DialDestination
-from app.runtime import checkpoint
-from app.runtime.check_execution import ExecutionProviders
-from mocks.booking_access import FakeCallAccess
-from mocks.memory import FakeOperationStore
+from app.contracts.booking import CallEvidence
+from app.runtime import AgentRuntime, checkpoint, runs
+from app.runtime.check_execution import CheckExecution
+from mocks.check_fixtures import enable_execution
 
 from .check_fakes import CheckExample, Pause
 from .run_helpers import call, script
@@ -23,50 +24,6 @@ from .test_proposal_source import engine as engine
 from .test_proposal_source import stored
 
 SLOT = {"start": "2030-04-12T11:00:00+09:00", "end": "2030-04-12T11:30:00+09:00"}
-
-
-def enable_execution(scene, *, report=None):
-    """조회 전용 테스트에서 막아 둔 메서드를 대역으로 복원한다. 실제 발신부는 없다."""
-    for provider, names in (
-        (scene.phone, ("invoke", "recover", "can_confirm")),
-        (scene.resources, ("resolve_contact", "update_guarded", "verify")),
-    ):
-        for name in names:
-            delattr(provider, name)
-    access = FakeCallAccess(
-        scene.scope, scene.resources, now=scene.now, permissions=scene.permissions
-    )
-    scene.phone.authorize = access
-    raw = scene.raw
-
-    def bind(action, *args, **kwargs):
-        if not access.bind(action, *args, **kwargs):
-            return False
-        refs = scene.target.refs
-        scene.resources.calls[action.operation_id] = (
-            scene.scope,
-            DialDestination(
-                branch_ref=refs.branch_ref,
-                contact_ref=refs.contact_ref,
-                phone_number="virtual-only",
-            ),
-        )
-        request = ApprovedCall.model_validate(action.arguments)
-        # 확인 전에 독립적으로 등록한 조건과 원본을 유지하고, 보고만 이번 발신에 연결한다.
-        expected, support, _ = scene.phone._fixtures[request.requirements]
-        if report is not None:
-            evidence = report(action)
-        else:
-            inquiry = request.requirements.mode == "inquire_only"
-            data = raw["inquiry_report" if inquiry else "report"].copy()
-            data["operation_id"] = action.operation_id
-            if not inquiry:
-                data["confirmed_at"] = scene.now()
-            evidence = CallEvidence.model_validate(data)
-        scene.phone.register(expected, support, evidence)
-        return True
-
-    return ExecutionProviders(store=FakeOperationStore(), bind=bind)
 
 
 def prepare(*replies):
@@ -202,6 +159,132 @@ def test_saved_decision_executes_one_call_and_one_requested_calendar_change(monk
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
+def test_offer_requires_room_for_the_promised_followup(monkeypatch):
+    # 조회 두 건과 제안까지 모델 2회, 도구 3회. 경계에서 문의와 일정 변경을 구분한다.
+    async def scenario(models, tools, option, allowed):
+        scene = CheckExample()
+        inquiry = option == "inquire_only"
+        model = script(
+            [call("inspect_booking", "target"), call("check_availability", "free")],
+            [proposal(option)],
+            *([] if inquiry else [[call("update_booking_calendar", "write", **SLOT)]]),
+            "확인했습니다.",
+        )
+        monkeypatch.setattr(
+            runs,
+            "AgentRuntime",
+            partial(AgentRuntime, max_model_calls=models, max_tool_calls=tools),
+        )
+        async with serve(
+            monkeypatch,
+            scene,
+            model,
+            checkpoint.memory_storage(),
+            execution=enable_execution(scene),
+        ) as (client, checks):
+            assert (await client.post(path(scene), json=body())).status_code == 202
+            (run,) = checks.runs.values()
+            await run.worker
+            scene.assert_read_only()
+            if not allowed:
+                assert run.closed_check.reason == "followup_limit" and not run.approval
+                assert (await client.get("/api/pending")).json() == []
+                assert "처리 한도" in run.closed_check.result.message
+                assert not run.closed_check.resolve and model.ainvoke.await_count == 2
+                return
+            await approve(client, run, option)
+            assert run.closed_check.status == "completed"
+            assert scene.phone.dial_count == 1 and scene.resources.update_calls == int(not inquiry)
+
+    async def boundaries():
+        await scenario(4, 3, "confirm_within_limits", False)
+        await scenario(3, 4, "confirm_within_limits", False)
+        await scenario(4, 4, "confirm_within_limits", True)
+        await scenario(3, 3, "inquire_only", True)
+
+    asyncio.run(asyncio.wait_for(boundaries(), 10))
+
+
+def test_question_cannot_stall_the_confirmed_change(monkeypatch):
+    scene = CheckExample()
+    model = prepare(
+        [call("ask_user", "question", question="추가 질문", candidate_refs=[])],
+        [call("update_booking_calendar", "write", **SLOT)],
+        "완료",
+    )
+    publish = scene.phone.publish
+
+    def delayed(*args, **kwargs):
+        scene.clock = scene.calendar_before - timedelta(minutes=5)
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(scene.phone, "publish", delayed)
+
+    async def scenario():
+        async with serve(
+            monkeypatch,
+            scene,
+            model,
+            checkpoint.memory_storage(),
+            execution=enable_execution(scene),
+        ) as (client, checks):
+            run = await start(client, checks, scene)
+            await approve(client, run)
+            assert not run.waiting and not run.pending_question
+            assert (
+                run.closed_check.status == "completed" and run.closed_check.execution.repair_entered
+            )
+            assert scene.phone.dial_count == scene.resources.update_calls == 1
+            assert not any("event: clarification" in event for event in run.events)
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_last_calendar_call_is_reserved_even_when_model_asks_for_other_tools(monkeypatch):
+    inspect = AsyncMock(side_effect=AssertionError("일정 반영 기회로 재조회"))
+    monkeypatch.setattr(CheckExecution, "inspect", inspect)
+
+    async def scenario(models, tools, attempts, completed):
+        scene = CheckExample()
+        model = prepare(attempts, [call("update_booking_calendar", "write", **SLOT)], "완료")
+        monkeypatch.setattr(
+            runs,
+            "AgentRuntime",
+            partial(AgentRuntime, max_model_calls=models, max_tool_calls=tools),
+        )
+        async with serve(
+            monkeypatch,
+            scene,
+            model,
+            checkpoint.memory_storage(),
+            execution=enable_execution(scene),
+        ) as (client, checks):
+            run = await start(client, checks, scene)
+            # 승인 뒤 첫 판단에 노출된 명세만 본다. 대역은 명세를 어기는 요청도 반환한다.
+            first_after_approval = model.bind_tools.call_count
+            await approve(client, run)
+            offered = model.bind_tools.call_args_list[first_after_approval].args[0]
+            assert {tool.name for tool in offered} == {"update_booking_calendar"}
+            assert "다시 조회" not in model.ainvoke.await_args_list[2].args[0][1].text
+            inspect.assert_not_awaited()
+            assert scene.phone.dial_count == 1 and not run.pending_question
+            assert scene.resources.update_calls == int(completed)
+            assert run.closed_check.status == ("completed" if completed else "partial_failed")
+            assert run.closed_check.execution.repair_entered == completed
+            assert model.ainvoke.await_count == (5 if completed else 3)
+            if completed:
+                assert run.closed_check.execution.calendar.call_id == "write"
+
+    async def boundaries():
+        read = call("inspect_booking", "extra")
+        await scenario(5, 4, [read], True)
+        await scenario(5, 4, [call("ask_user", "question"), read], True)
+        # 모델 호출이 한 번만 더 남으면 새 쓰기와 결과 확인을 모두 처리할 수 없다.
+        await scenario(4, 6, [read], False)
+
+    asyncio.run(asyncio.wait_for(boundaries(), 10))
+
+
 @pytest.mark.parametrize("option", ["confirm_within_limits", "inquire_only"])
 def test_no_calendar_without_model_request_or_with_inquiry_only(monkeypatch, option):
     scene, storage = CheckExample(), checkpoint.memory_storage()
@@ -226,7 +309,7 @@ def test_no_calendar_without_model_request_or_with_inquiry_only(monkeypatch, opt
             assert result.repair_entered == (not inquiry)
             assert model.ainvoke.await_count == 4
             tools = {tool.name for tool in model.bind_tools.call_args.args[0]}
-            expected = {"inspect_booking", "ask_user"}
+            expected = {"inspect_booking"}
             if not inquiry:
                 expected.add("update_booking_calendar")
             assert tools == expected

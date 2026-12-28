@@ -1,5 +1,8 @@
 """제안 확인 중 수집한 근거를 대조한다. 승인 후보는 실행 권한이 아니다."""
 
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Literal, Self
 from uuid import UUID
@@ -25,10 +28,74 @@ from app.contracts.booking import (
     TargetCandidate,
 )
 from app.contracts.notification import Option
-from app.contracts.operations import RecheckPolicy
+from app.contracts.operations import RecheckPolicy, ResourceReadError
 from app.contracts.proactivity import ProposalEvidence
 
 from .check_selection import CheckSelection as CheckSelection
+
+READ_TIMEOUT_SECONDS = 5
+_cancelled_reads: set[asyncio.Future] = set()
+
+
+class ProposalNotRegistered(ResourceReadError):
+    """새 요청에는 404로 응답하지만 재기동한 실행의 원본 소실을 뜻하지 않는다."""
+
+    def __init__(self):
+        super().__init__("not_found")
+
+
+def read_deadline() -> float:
+    """목록이나 복원에서 대기 건수만큼 조회 제한 시간이 늘지 않도록 공유한다."""
+    return asyncio.get_running_loop().time() + READ_TIMEOUT_SECONDS
+
+
+@asynccontextmanager
+async def limit_reads(
+    now: Callable[[], datetime], expires_at: datetime, *, read_by: float | None = None
+) -> AsyncIterator[None]:
+    """원본을 읽는 동안만 제한한다. 저장·발신·일정 쓰기의 응답은 취소하지 않는다."""
+    loop = asyncio.get_running_loop()
+    until = min(read_deadline(), loop.time() + (expires_at - now()).total_seconds())
+    if read_by is not None:
+        until = min(until, read_by)
+    if until <= loop.time():
+        raise ResourceReadError("unavailable")
+    try:
+        async with asyncio.timeout_at(until):
+            yield
+    except Exception as exc:
+        # 취소를 조건 변경 등으로 변환한 늦은 응답으로 기존 승인을 폐기하지 않는다.
+        if isinstance(exc, TimeoutError) or loop.time() >= until or now() >= expires_at:
+            raise ResourceReadError("unavailable") from None
+        raise
+    if loop.time() >= until or now() >= expires_at:
+        raise ResourceReadError("unavailable")
+
+
+def _discard_read(task: asyncio.Future) -> None:
+    _cancelled_reads.discard(task)
+    if not task.cancelled():
+        task.exception()
+
+
+async def read_with_limit[T](
+    now: Callable[[], datetime],
+    expires_at: datetime,
+    read: Callable[[], Awaitable[T]],
+    *,
+    read_by: float | None = None,
+) -> T:
+    """순수 조회만 분리한다. 제공자가 취소를 늦게 처리해도 호출자는 기한에 복귀한다."""
+    async with limit_reads(now, expires_at, read_by=read_by):
+        task = asyncio.ensure_future(read())
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # 저장이나 공개는 호출자만 수행한다. 뒤늦은 응답은 예외까지 회수하고 버린다.
+            _cancelled_reads.add(task)
+            task.add_done_callback(_discard_read)
+            task.cancel()
+            raise
 
 
 def valid_basis(basis: ProposalEvidence, now: datetime) -> bool:

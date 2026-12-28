@@ -52,7 +52,7 @@ print(decision.model_dump_json(exclude_none=True))
 | 신규 | `POST /api/notifications` | `IncomingNotification` | 202 `{"event_id":"<UUID>"}`. 수신 기록 후 반환. 제안이 없을 수도 있음 |
 | 신규 | `GET /api/proposals/{proposal_id}` | 없음 | 200 `Proposal` |
 | 신규 | `POST /api/proposals/{proposal_id}/check` | `ProposalCheck` | 202 `{"run_id":"<UUID>"}`. `GET /api/runs/{run_id}`로 조회 |
-| 신규 | `GET /api/pending` | 없음 | 200 `BookingApproval[]`. 현재 사용자의 유효한 예약 승인만 반환 |
+| 신규 | `GET /api/pending` | 없음 | 200. 버전 2는 `BookingApprovalView[]`, 기존 형식은 `BookingApproval[]`. 현재 사용자의 유효한 예약 승인만 반환 |
 | 신규 | `POST /api/preferences/answers` | `PreferenceAnswer` | 204. 서버가 발급한 질문과 선택지를 대조 |
 | 확장 | `POST /api/runs/{run_id}/decision` | 예약에는 `BookingDecision`, 나머지는 기존 `DecideRun` | 200 `RunView`. 결정 접수이지 예약 완료가 아님 |
 | 확장 | `GET /api/runs/{run_id}` | 없음 | 200 `RunView`. 버전 2의 승인 상태는 `booking_state`, 종료 결과는 `result_version`과 선택 필드 `booking_result`로 제공 |
@@ -112,7 +112,7 @@ print(decision.model_dump_json(exclude_none=True))
 
 `BookingViewState`는 이전 `latest_decision`과 새 `current`를 분리한다. 앱은 목록과 상세에서 같은 실행의 `view_version`을 비교해 늦은 응답을 버린다. 최초 결정 응답은 저장된 시점, 이후 조회는 최신 시점을 기준으로 한다.
 
-[테스트 라우터](../app/runtime/router.py)에서는 `X-Hearts-Booking-View: 2` 협상안을 사용한다. 제안 확인, 결정 제출과 조회마다 이 헤더를 보내고 응답 헤더를 확인한다.
+[테스트 라우터](../app/runtime/router.py)에서는 `X-Hearts-Booking-View: 2` 협상안을 사용한다. 제안 확인, 결정 제출과 조회마다 이 헤더를 한 번씩 보내고 성공 응답의 같은 헤더를 확인한다. 제안 확인이 활성화된 앱의 [OpenAPI 예시](../app/runtime/check_openapi.py)에는 대기 목록, 승인 결정과 캘린더 반영 실패 결과가 있다. 헤더만으로 비활성화된 API를 켤 수 없다.
 
 - 버전 2에서 `GET /api/pending`은 `BookingApprovalView[]`, `GET /api/runs/{run_id}`는 `booking_state`에 `BookingViewState`를 반환한다. 목록의 각 승인안과 상세의 `current`에서 `allowed_options`에 있는 선택만 표시한다. 제안 확인 실행의 일반 `approval`은 비워 둔다.
 - `POST /api/runs/{run_id}/decision`의 200 응답에서 `booking_state.latest_decision`으로 저장된 승인 ID와 승인 여부, 승인 시 선택 ID를 확인한다. 응답이 끊기거나 503을 받으면 먼저 같은 실행을 조회한다. 저장 여부를 확인하는 동안에는 상세와 목록도 503을 반환할 수 있다.
@@ -148,11 +148,13 @@ print(decision.model_dump_json(exclude_none=True))
 | 기존 예약 변경에서 유효한 대상 조회가 `missing` | 캘린더에서 옮길 일정을 찾지 못했다는 사실과 기존 예약 확인 방법을 알린다. `failed` |
 | 최초 승인 전 조회 권한 회수가 명시적으로 확인됨 | 승인 대기나 결정 직전에도 기존 버튼을 닫고 계정 연결과 권한을 확인하도록 안내한다. 원본을 찾지 못한 경우와 구분한다. `failed` |
 | 원본이나 통화 지원 여부를 조회하는 중 시간 초과나 일시 장애로 가능한 방식을 확인하지 못함 | 확인이 끝났으며 급한 예약은 예약처에 직접 문의하도록 안내한다. `failed` |
+| 마지막 유효한 조회에서 후보 시간대에 다른 일정이 겹침 | 현재 조건으로는 제안할 수 없다고 안내한다. 모든 시간이 불가능하다고 단정하거나 임의로 시간대를 좁히지 않는다. `failed` |
+| 첫 발신 전 일정 반영을 약속할 만큼 모델·도구 호출 여유가 남지 않음 | 처리 한도로 승인 요청 전에 중단했고 전화와 일정 변경이 없었음을 안내한다. `failed` |
 | 확정만 명시적으로 미지원 | 문의가 가능하면 별도 문의 승인만 허용한다. 승인 제안 없이 끝나면 직접 연락을 안내한다. `failed` |
 | 문의와 확정 모두 명시적으로 미지원 | 지원 여부 확인을 마쳤고 전화와 변경은 없었다고 알린다. 직접 연락을 안내한다. `completed` |
 | 근거가 불충분하거나 기한이 지남 | 예약 부재나 권한 회수로 단정하지 않는다. 확인할 수 없었다고 알린다. `failed` |
 
-통화에 진입했다면 아래 결과를 사용한다. 대안이나 재확인을 기다리던 중 권한이 회수되면 첫 통화에서 확인된 대안을 보존하고 재발신하지 않았다는 사실과 계정 재연결 방법을 함께 안내한다.
+통화에 진입했다면 아래 결과를 사용한다. 대안 제안에서 호출 한도에 도달하면 첫 통화에서 확인된 대안을 보존하고 재발신하지 않는다. 대안이나 재확인을 기다리던 중 권한이 회수되면 대안과 함께 재발신하지 않았다는 사실과 계정 재연결 방법을 안내한다. 통화 후 `NEEDS_USER`는 부분 실패로 종료하고 예약처에 필요한 정보와 현재 예약 상태를 직접 확인하도록 안내한다. 새 질문을 열거나 추가 정보를 제공하거나 다시 전화하지 않는다.
 
 | 확인한 사실 | `status` | `booking_result.outcome` / `calendar` |
 | --- | --- | --- |

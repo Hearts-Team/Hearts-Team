@@ -4,7 +4,8 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
+from heapq import nsmallest
 from typing import TYPE_CHECKING, Literal
 from uuid import UUID, uuid4
 
@@ -27,6 +28,7 @@ logger = logging.getLogger(__name__)
 _ATTEMPTS = ("check_delivery",)
 _RETRY = timedelta(seconds=5)
 _MAX_SUBMISSIONS = 3
+_MAX_DELIVERIES = 4
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -100,6 +102,7 @@ class CheckDelivery:
         self._task: asyncio.Task | None = None
         self._closed = False
         self._retry = False
+        self._slots = asyncio.Semaphore(_MAX_DELIVERIES)
 
     def start(self) -> None:
         if self._task is None and not self._closed:
@@ -202,38 +205,107 @@ class CheckDelivery:
             return []
         return [_Request(scope=notice.scope, run_id=run_id, **notice.push.model_dump())]
 
-    async def drain_once(self) -> None:
-        """기동 시에도 저장된 요청만 읽는다. GET·이벤트 구독에 의존하지 않는다."""
+    async def _pending(self) -> dict[UUID, tuple[datetime, UUID | int]]:
+        """페이지 순서와 무관하게 마감을 비교한다. 실제 인계 시점에 원본을 다시 읽는다."""
+        pending = {}
         offset = 0
         while not self._closed:
             page = await self.checks.storage.store.asearch(
                 RUNS, limit=100, offset=offset, refresh_ttl=False
             )
-            pending = []
             for item in page:
                 try:
                     run_id = UUID(item.key)
+                    if run_id in self.checks.ledger.quarantined:
+                        continue
                     run = self.checks.runs.get(run_id)
-                    if (
-                        run
-                        and run._checking_wait
-                        and run.waiting
-                        and run.approval
-                        and not run._submission
-                        and run_id not in self.checks.ledger.quarantined
-                    ):
-                        # 재기동 때 일시적으로 조회가 막힌 승인도 앱 접속 없이 같은 대기만 다시 확인한다.
-                        async with asyncio.timeout(_RETRY.total_seconds()):
-                            await self.checks._visible(run, item.value)
-                    pending.extend(self._requests(run_id, item.value))
-                except (ResourceReadError, TimeoutError, ConnectionError):
-                    self._retry = True
+                    if "closed_check" in item.value:
+                        jobs = self._requests(run_id, item.value)
+                        if jobs:
+                            pending[run_id] = (
+                                min(job.expires_at for job in jobs),
+                                jobs[0].result_version or 0,
+                            )
+                    elif run and run.check and run.waiting and run.approval and not run._submission:
+                        pending[run_id] = run.approval.expires_at, run.approval.approval_id
                 except (ValueError, TypeError, AttributeError):
                     continue
-            await asyncio.gather(*(self._deliver(job) for job in pending))
             if len(page) < 100:
-                return
+                break
             offset += len(page)
+        return pending
+
+    async def drain_once(self) -> None:
+        """한 실행의 검증이나 인계를 기다리는 동안에도 다른 실행의 마감을 지킨다."""
+        pending = await self._pending()
+        active: dict[UUID, asyncio.Task] = {}
+        processed: dict[UUID, UUID | int] = {}
+        background = asyncio.current_task() is self._task
+        rescan = False
+        async with asyncio.TaskGroup() as workers:
+            while not self._closed:
+                if background and self._ready.is_set() and len(active) < _MAX_DELIVERIES:
+                    self._ready.clear()
+                    try:
+                        pending = await self._pending()
+                    except Exception as exc:
+                        # 목록 갱신에 실패해도 이미 선점해 인계 중인 요청을 취소하지 않는다.
+                        self._retry = True
+                        logger.warning("인계 요청 목록 갱신 실패 (%s)", type(exc).__name__)
+                    else:
+                        # 계속 깨워도 같은 승인·결과가 뒤의 요청을 밀어내지 않는다.
+                        # 같은 키로 미접수 대조가 필요할 수 있으므로 다음 차례에 다시 읽는다.
+                        for run_id, version in processed.items():
+                            if run_id in pending and pending[run_id][1] == version:
+                                del pending[run_id]
+                                rescan = True
+                free = _MAX_DELIVERIES - len(active)
+                ready = (run_id for run_id in pending if run_id not in active)
+                for run_id in nsmallest(free, ready, key=lambda key: pending[key][0]):
+                    processed[run_id] = pending.pop(run_id)[1]
+                    active[run_id] = workers.create_task(self._deliver_run(run_id))
+                if not active:
+                    break
+                waiting = set(active.values())
+                wake = None
+                if background and len(active) < _MAX_DELIVERIES:
+                    # 스캔 뒤 도착한 승인·결과도 다른 실행의 지연이나 다음 재시도를 기다리지 않는다.
+                    wake = workers.create_task(self._ready.wait())
+                    waiting.add(wake)
+                done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+                active = {key: task for key, task in active.items() if task not in done}
+                if wake:
+                    wake.cancel()
+        if rescan:
+            self.wake()
+
+    async def _deliver_run(self, run_id: UUID) -> None:
+        async with self._slots:
+            try:
+                if self._closed or run_id in self.checks.ledger.quarantined:
+                    return
+                body = await self.checks.ledger.body(run_id)
+                if not body:
+                    return
+                run = self.checks.runs.get(run_id)
+                if (
+                    run
+                    and run._checking_wait
+                    and run.waiting
+                    and run.approval
+                    and not run._submission
+                    and "closed_check" not in body
+                ):
+                    # 재기동 때 일시적으로 조회가 막힌 승인도 앱 접속 없이 복구한다.
+                    async with asyncio.timeout(_RETRY.total_seconds()):
+                        await self.checks._visible(run, body)
+                for job in self._requests(run_id, body):
+                    await self._deliver(job)
+            except (ResourceReadError, TimeoutError, ConnectionError):
+                self._retry = True
+            except Exception as exc:
+                self._retry = True
+                logger.warning("인계 요청 확인 실패 (%s)", type(exc).__name__)
 
     async def _claim_pending(
         self, job: _Request, *, verified: _ApprovalCheck | None = None

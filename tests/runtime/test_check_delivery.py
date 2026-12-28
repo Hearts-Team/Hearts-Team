@@ -18,9 +18,9 @@ from mocks.proactivity import FakeNotificationHandoff
 
 from .check_fakes import CheckExample, Pause
 from .run_helpers import call, until
-from .test_check_acceptance import serve
+from .test_check_acceptance import body, path, serve
 from .test_check_execution import SLOT, approve, enable_execution, prepare, start
-from .test_proposal_checks import limits_for
+from .test_proposal_checks import limits_for, proposal
 from .test_proposal_source import engine as engine
 from .test_proposal_source import stored
 
@@ -32,6 +32,51 @@ def _handoff(scene, updates=False):
     service.submit = AsyncMock(wraps=service.submit)
     service.lookup = AsyncMock(wraps=service.lookup)
     return service
+
+
+def test_new_approval_handoff_does_not_wait_for_slow_restored_read(monkeypatch):
+    scene, other = CheckExample(), CheckExample()
+    service = _handoff(scene)
+    provider = DeliveryProviders(handoff=service, resolve=AsyncMock())
+    model = prepare(
+        [call("inspect_booking", "target"), call("check_availability", "free")], [proposal()]
+    )
+
+    async def scenario():
+        async with serve(
+            monkeypatch, scene, model, checkpoint.memory_storage(), other_scene=other
+        ) as (client, checks):
+            first = await start(client, checks, scene)
+            first._checking_wait = True
+            pause, verify = Pause(), checks.verify_candidate
+
+            async def delayed(run, *args, **kwargs):
+                if run is first:
+                    await pause()
+                return await verify(run, *args, **kwargs)
+
+            monkeypatch.setattr(checks, "verify_candidate", delayed)
+            checks.delivery = CheckDelivery(checks, provider)
+            checks.delivery.start()
+            async with pause:
+                response = await client.post(path(other), json=body(), headers={"other": "1"})
+                assert response.status_code == 202
+                (second,) = (run for run in checks.runs.values() if run is not first)
+                await second.worker
+                async with asyncio.timeout(2):
+                    await until(lambda: bool(service.accepted))
+                key = HandoffKey(kind="approval", reference_id=second.approval.approval_id)
+                assert service.accepted == [(other.scope, key)]
+            await until(lambda: len(service.accepted) == 2)
+            assert service.accepted[-1] == (
+                scene.scope,
+                HandoffKey(kind="approval", reference_id=first.approval.approval_id),
+            )
+            assert service.submit.await_count == 2
+            scene.assert_read_only()
+            other.assert_read_only()
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
 def test_claimed_approval_can_only_retry_proven_nonacceptance(monkeypatch):

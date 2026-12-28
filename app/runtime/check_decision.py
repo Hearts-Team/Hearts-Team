@@ -21,6 +21,7 @@ from .check_state import (
     requires_v2,
 )
 from .check_store import CheckConflict, CheckCorrupt
+from .checks import limit_reads
 from .grants import select_option
 from .runs import Run, RunRecord, RunView, run_capacity
 
@@ -50,10 +51,13 @@ class DecisionSubmission:
         self.after: RunRecord | ClosedCheck | None = None
         self.written: dict | None = None
 
-    def stop_check(self) -> None:
-        # 취소는 읽기까지만 중단한다. 저장을 시작했으면 거래 결과를 먼저 대조한다.
+    def cancel_read(self) -> None:
+        # 승인 만료는 읽기까지만 중단한다. 저장을 시작했으면 거래 결과를 먼저 대조한다.
         if self._verify:
             self._verify.cancel()
+
+    def stop_check(self) -> None:
+        self.cancel_read()
         if self.slot is not None:
             run_capacity().release(self.slot)
             self.slot = None
@@ -99,34 +103,24 @@ class DecisionSubmission:
             self.slot = run_capacity().reserve()
         run._submission = self
         try:
-            self.expected = await run.checks.ledger.body(run.id)
-            if not self._current() or not self.expected or "closed_check" in self.expected:
-                raise CheckConflict
-            self.expires_at = await run.checks.ledger.expires_at(run.id)
-            self.before = RunRecord.model_validate(self.expected)
-            self.before.validate_check()
-            if (
-                not self.before.waiting
-                or self.before.check != run.check
-                or self.before.approval != run.approval
-                or self.before.view_version != run.view_version
-            ):
-                raise CheckCorrupt("결정할 승인 대기와 저장한 실행이 다릅니다.")
-            if self.decision.approve:
-                # 제공자 조회 중에는 취소·만료 저장을 막지 않는다.
-                self._verify = asyncio.create_task(self._verify_approval())
-                try:
+            try:
+                async with limit_reads(run.now, run.approval.expires_at):
+                    self._verify = asyncio.create_task(self._read_wait())
                     await self._verify
-                except asyncio.CancelledError:
-                    if asyncio.current_task().cancelling():
-                        raise
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                raise CheckConflict from None
+            except (ResourceReadError, ConnectionError):
+                if self._current() and run.now() >= run.approval.expires_at:
                     raise CheckConflict from None
-                except StaleProblem as exc:
-                    self.discard = run.invalid_wait_reason(exc)
-                    if self.discard == "stale" and not run.check.execution:
-                        self.discard = "changed"
-                finally:
-                    self._verify = None
+                raise
+            except StaleProblem as exc:
+                self.discard = run.invalid_wait_reason(exc)
+                if self.discard == "stale" and not run.check.execution:
+                    self.discard = "changed"
+            finally:
+                self._verify = None
             async with run._save_lock:
                 await self._commit()
                 view = await self._publish(booking_v2=booking_v2)
@@ -152,7 +146,23 @@ class DecisionSubmission:
         if self._current() and run.now() < run.approval.expires_at and run.checks.delivery:
             run.checks.delivery.wake()
 
-    async def _verify_approval(self) -> None:
+    async def _read_wait(self) -> None:
+        run = self.run
+        self.expected = await run.checks.ledger.body(run.id)
+        if not self._current() or not self.expected or "closed_check" in self.expected:
+            raise CheckConflict
+        self.expires_at = await run.checks.ledger.expires_at(run.id)
+        self.before = RunRecord.model_validate(self.expected)
+        self.before.validate_check()
+        if (
+            not self.before.waiting
+            or self.before.check != run.check
+            or self.before.approval != run.approval
+            or self.before.view_version != run.view_version
+        ):
+            raise CheckCorrupt("결정할 승인 대기와 저장한 실행이 다릅니다.")
+        if not self.decision.approve:
+            return
         reader = self.run.checks.reader
         snapshot = await reader.graph.aget_state(reader._thread(self.run.id))
         state = self.before.check

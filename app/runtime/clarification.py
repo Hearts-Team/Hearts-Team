@@ -72,7 +72,13 @@ class CheckQuestionInput(BaseModel):
     question: str = Field(max_length=300, pattern=r"\S")
     candidate_refs: list[str] = Field(default_factory=list, max_length=8)
 
-    def prepare(self, selection: CheckSelection, *, now: datetime | None = None) -> Clarification:
+    def prepare(
+        self,
+        selection: CheckSelection,
+        *,
+        now: datetime | None = None,
+        deadline: datetime | None = None,
+    ) -> Clarification:
         if self.candidate_refs != selection.refs:
             raise ValueError("조회한 후보 전체를 순서대로 지정하세요.")
         if selection.choices:
@@ -84,8 +90,13 @@ class CheckQuestionInput(BaseModel):
         else:
             # 자유 문장에는 실행 전에도 완료 주장이나 승인 유도가 들어갈 수 있다.
             question = QuestionInput(question=CHECK_TEXT_TITLE).prepare()
-        if now is not None:
-            question = question.model_copy(update={"expires_at": now + CLARIFICATION_TTL})
+        now = now or datetime.now(UTC)
+        expires_at = now + CLARIFICATION_TTL
+        if deadline is not None:
+            if deadline <= now:
+                raise ValueError("질문에 답할 기한이 지났습니다.")
+            expires_at = min(deadline, expires_at)
+        question = question.model_copy(update={"expires_at": expires_at})
         selection.attach(question)
         return question
 

@@ -4,11 +4,13 @@ import asyncio
 from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 from app.contracts import ToolOutcome
 from app.core import gateway
 from app.runtime import check_execution, check_requests, checkpoint, runs
+from app.runtime import checks as check_limits
 from app.runtime.check_store import CheckStore
 
 from .check_fakes import CheckExample
@@ -228,6 +230,105 @@ def test_restart_recovers_entered_action_without_duplicate_send(monkeypatch, sto
                 assert scene.resources.update_calls == 1
 
     asyncio.run(asyncio.wait_for(scenario(), 12))
+
+
+def test_lost_invoke_response_uses_only_the_original_phone(monkeypatch):
+    async def scenario(error):
+        scene = CheckExample()
+        execution = enable_execution(scene)
+        invoke = scene.phone.invoke
+        recover = AsyncMock(wraps=scene.phone.recover)
+
+        async def lost(action, *, gate):
+            await invoke(action, gate=gate)
+            raise error("lost response")
+
+        monkeypatch.setattr(scene.phone, "invoke", lost)
+        monkeypatch.setattr(scene.phone, "recover", recover)
+        async with serve(
+            monkeypatch,
+            scene,
+            prepare("문의 완료"),
+            checkpoint.memory_storage(),
+            execution=execution,
+        ) as (client, checks):
+            run = await start(client, checks, scene)
+            operation_id = run.approval.action.operation_id
+            await approve(client, run, "inquire_only")
+            recover.assert_awaited_once()
+            assert recover.await_args.args[0].operation_id == operation_id
+            assert run.closed_check.booking_result.outcome == "ANSWERED"
+            assert run.closed_check.status == "completed" and not run.closed_check.recheck
+            assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
+
+    for error in (httpx.ReadError, RuntimeError):
+        asyncio.run(asyncio.wait_for(scenario(error), 5))
+
+
+def test_hung_reads_after_dispatch_release_slot_without_repeating_effects(monkeypatch):
+    async def scenario(stage, patch):
+        scene = CheckExample()
+        execution = enable_execution(scene)
+        invoke = scene.phone.invoke
+        model = prepare([call("update_booking_calendar", "write", **SLOT)], "완료")
+
+        async def hung(*args, **kwargs):
+            await asyncio.Event().wait()
+
+        pending = AsyncMock(side_effect=hung)
+
+        async def sent(action, *, gate):
+            result = await invoke(action, gate=gate)
+            patch.setattr(check_limits, "READ_TIMEOUT_SECONDS", 0.03)
+            if stage == "recover_account":
+                patch.setattr(scene.resources, "list_accounts", pending)
+                patch.setattr(scene.phone, "recover", AsyncMock())
+                raise httpx.ReadError("lost response")
+            if stage == "recover":
+                patch.setattr(scene.phone, "recover", pending)
+                raise RuntimeError("lost response")
+            if stage == "before_write":
+                patch.setattr(scene.resources, "list_accounts", pending)
+            if stage == "after_write":
+                # 읽기 제한보다 느린 쓰기도 완료한 뒤 원본 검증만 중단한다.
+                update = scene.resources.update_guarded
+
+                async def slow_write(*args, **kwargs):
+                    await asyncio.sleep(0.06)
+                    return await update(*args, **kwargs)
+
+                patch.setattr(scene.resources, "update_guarded", slow_write)
+                patch.setattr(scene.resources, "verify", pending)
+            return result
+
+        patch.setattr(scene.phone, "invoke", sent)
+        async with serve(patch, scene, model, checkpoint.memory_storage(), execution=execution) as (
+            client,
+            checks,
+        ):
+            run = await start(client, checks, scene)
+            await approve(client, run)
+            pending.assert_awaited_once()
+            assert run._slot is None and scene.phone.dial_count == 1
+            assert scene.resources.update_calls == int(stage == "after_write")
+            closed = run.closed_check
+            if stage in ("recover", "recover_account"):
+                assert closed.booking_result.outcome == "UNKNOWN"
+                assert closed.recheck.kind == "phone"
+                if stage == "recover_account":
+                    scene.phone.recover.assert_not_awaited()
+            else:
+                assert closed.status == "partial_failed"
+                assert closed.booking_result.outcome == "CONFIRMED"
+                if stage == "before_write":
+                    assert closed.booking_result.calendar == "failed" and not closed.recheck
+                else:
+                    assert closed.booking_result.calendar == "unknown"
+                    assert closed.recheck.kind == "calendar"
+
+    for stage in ("recover_account", "recover", "before_write", "after_write"):
+        with monkeypatch.context() as patch:
+            asyncio.run(asyncio.wait_for(scenario(stage, patch), 5))
 
 
 def test_lost_phone_result_write_keeps_entry_for_query_without_new_change(monkeypatch):

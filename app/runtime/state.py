@@ -7,7 +7,12 @@ from pydantic import JsonValue
 
 Mode = Literal["mock", "openai", "bedrock"]
 CheckFailure = Literal[
-    "target_missing", "access_revoked", "source_unavailable", "confirmation_unsupported"
+    "target_missing",
+    "access_revoked",
+    "source_unavailable",
+    "confirmation_unsupported",
+    "window_conflict",
+    "followup_limit",
 ]
 CheckIssue = Literal[CheckFailure, "call_unsupported"]
 
@@ -52,7 +57,8 @@ class AgentState(MessagesState):
     # messages는 LangGraph가 각 노드의 새 메시지를 기존 대화 뒤에 이어 붙인다.
     model_calls: int
     tool_calls: int
-    # tool_calls는 모델이 요청한 수다. 실제로 시작한 호출만 progress에 집계한다.
+    # tool_calls는 승인 후 질문·재조회 때문에 전체를 차단한 묶음을 제외한 요청 수다.
+    # 실제로 시작한 호출만 progress에 집계한다.
     progress: NotRequired[RunProgress]
     failure: NotRequired[str]
     # 상위 판단에서 Terra를 처음 사용한 위치(0부터). 재개해도 Luna로 돌아가지 않는다.
@@ -68,7 +74,7 @@ class AgentState(MessagesState):
     # 재개한 중단과 서버가 검증한 후속 요청 한 건의 참조. 실행 권한은 서버에서 다시 읽는다.
     check_approved: NotRequired[dict[str, str]]
     authorized_request_ref: NotRequired[str | None]
-    completion_review: NotRequired[ReviewState]
+    completion_review: NotRequired[ReviewState | None]
     # 조건이 바뀌어 실행하지 않은 승인 중단과 원래 호출의 응답을 연결한다.
     check_discard: NotRequired[dict[str, str]]
     # clarify가 실제로 응답한 마지막 중단만 기록한다. 답변 원문은 저장하지 않는다.

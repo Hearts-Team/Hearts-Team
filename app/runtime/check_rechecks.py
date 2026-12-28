@@ -3,21 +3,35 @@
 import asyncio
 import logging
 from datetime import datetime, timedelta
+from heapq import nsmallest
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 from app.contracts.operations import ResourceReadError
+from app.contracts.proactivity import StaleProblem
 
 from .check_end import refresh_result
 from .check_execution import reconcile_once
-from .check_state import ClosedCheck
+from .check_state import ClosedCheck, RevokedProblem
 from .check_store import CheckConflict
+from .checks import ProposalNotRegistered
 
 if TYPE_CHECKING:
-    from .check_requests import CheckRequests
+    from .check_requests import CheckInputs, CheckRequests
 
 logger = logging.getLogger(__name__)
 _LEASE = timedelta(seconds=30)
+_MAX_READS = 4
+_READ_ERRORS = (ResourceReadError, StaleProblem, ValueError, TimeoutError, ConnectionError)
+
+
+def _stop_reason(exc: Exception) -> str | None:
+    """입력 조회와 실제 결과 조회 모두 같은 중단·재시도 정책을 적용한다."""
+    if isinstance(exc, ResourceReadError):
+        return {"revoked": "revoked", "not_found": "conflict"}.get(exc.code)
+    if isinstance(exc, RevokedProblem):
+        return "revoked"
+    return "conflict" if isinstance(exc, (StaleProblem, ValueError)) else None
 
 
 def _claim(old: ClosedCheck, now: datetime) -> ClosedCheck:
@@ -46,17 +60,25 @@ class CheckRechecks:
     def __init__(self, checks: "CheckRequests"):
         self.checks = checks
         self.now = checks.providers.now
-        self._due: dict[UUID, datetime] = {}
+        self._due: dict[UUID, tuple[datetime, datetime]] = {}
+        self._active: dict[UUID, asyncio.Task] = {}
         self._event = asyncio.Event()
         self._worker: asyncio.Task | None = None
+        self._closed = False
 
     def start(self):
-        self._worker = asyncio.create_task(self._loop())
+        if self._worker is None and not self._closed:
+            self._worker = asyncio.create_task(self._loop())
 
     async def close(self):
+        self._closed = True
+        tasks = list(self._active.values())
         if self._worker:
-            self._worker.cancel()
-            await asyncio.gather(self._worker, return_exceptions=True)
+            tasks.append(self._worker)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._active.clear()
 
     def watch(self, closed: ClosedCheck):
         # 통화는 원래 발신부에서 조회한다. 일정은 실행권 저장소가 있는 기동에서만 예약한다.
@@ -66,35 +88,59 @@ class CheckRechecks:
             and not job.stopped
             and (job.kind == "phone" or self.checks.providers.execution is not None)
         ):
-            self._due[closed.run_id] = job.lease_until or job.next_at
+            self._due[closed.run_id] = job.lease_until or job.next_at, job.until
             self._event.set()
         else:
             self._due.pop(closed.run_id, None)
 
     async def _loop(self):
-        while True:
+        while not self._closed:
             self._event.clear()
-            await self.drain_once()
-            delay = None
-            if self._due:
-                delay = max(0, (min(self._due.values()) - self.now()).total_seconds())
+            delay = self._schedule()
             try:
                 async with asyncio.timeout(delay):
                     await self._event.wait()
             except TimeoutError:
                 pass
 
+    def _schedule(self) -> float | None:
+        """다른 조회가 끝나기 전에도 새로 도착하거나 예정 시각이 된 작업을 받는다."""
+        if self._closed or len(self._active) >= _MAX_READS:
+            return None
+        now = self.now()
+        ready = (
+            (until, due, run_id)
+            for run_id, (due, until) in self._due.items()
+            if due <= now and run_id not in self._active
+        )
+        for until, _, run_id in nsmallest(_MAX_READS - len(self._active), ready):
+            del self._due[run_id]
+            self._active[run_id] = asyncio.create_task(self._read_one(run_id, until))
+            if len(self._active) >= _MAX_READS:
+                return None
+        return min(
+            ((due - now).total_seconds() for due, _ in self._due.values() if due > now),
+            default=None,
+        )
+
     async def drain_once(self):
-        for run_id, due in tuple(self._due.items()):
-            if due > self.now() or due != self._due.get(run_id):
-                continue
-            self._due.pop(run_id)
-            try:
-                await self._read(run_id)
-            except Exception:
-                # 조회 또는 저장 응답이 끊겨도 선점의 결과부터 대조한다.
-                logger.warning("종료 결과 재조회 저장 미확정")
-                self._due[run_id] = self.now() + timedelta(seconds=2)
+        """직접 호출한 경우 현재 조회할 수 있는 작업의 결과까지 기다린다."""
+        while not self._closed:
+            self._schedule()
+            if not self._active:
+                return
+            await asyncio.wait(self._active.values(), return_when=asyncio.FIRST_COMPLETED)
+
+    async def _read_one(self, run_id: UUID, until: datetime):
+        try:
+            await self._read(run_id)
+        except Exception:
+            # 조회 또는 저장 응답이 끊겨도 다음 차례에는 선점의 결과부터 대조한다.
+            logger.warning("종료 결과 재조회 저장 미확정")
+            self._due.setdefault(run_id, (self.now() + timedelta(seconds=2), until))
+        finally:
+            self._active.pop(run_id)
+            self._event.set()
 
     async def _load(self, run_id: UUID):
         if run_id in self.checks.ledger.quarantined:
@@ -115,11 +161,26 @@ class CheckRechecks:
         if self.now() < (job.lease_until or job.next_at):
             self.watch(closed)
             return
+        # 등록 지연은 원본 소실이 아니다. 개별 조회를 선점하기 전에 입력을 고정하고
+        # 원래 마감이 지나면 제공자가 없어도 저장소에서 만료를 확정한다.
+        inputs = stopped = None
+        if self.now() < job.until:
+            try:
+                inputs = self.checks.providers.inputs(closed.scope, closed.proposal_id)
+            except ProposalNotRegistered:
+                due = min(job.until, self.now() + timedelta(seconds=2))
+                self._due[run_id] = due, job.until
+                return
+            except Exception as exc:
+                # 아직 등록되지 않은 경우에만 조회 횟수를 쓰지 않는다.
+                if not isinstance(exc, _READ_ERRORS):
+                    logger.warning("재조회 입력 확인 실패 (%s)", type(exc).__name__)
+                stopped = _stop_reason(exc)
         try:
             claimed = await self.checks.ledger.update_closed(closed, _claim)
             if claimed.recheck.stopped:
                 return
-            latest = await self._finish(claimed)
+            latest = await self._finish(claimed, inputs, stopped)
         except Exception:
             # 커밋 응답 유실·다른 인스턴스와의 경합. 새 선점 없이 조회를 반복하지 않는다.
             latest = await self._load(run_id)
@@ -132,21 +193,18 @@ class CheckRechecks:
         else:
             self.watch(latest)
 
-    async def _finish(self, claimed: ClosedCheck) -> ClosedCheck:
-        update = phase = stopped = None
-        try:
-            timeout = (claimed.recheck.lease_until - self.now()).total_seconds()
-            async with asyncio.timeout(timeout):
-                if found := await reconcile_once(claimed, self.checks.providers):
+    async def _finish(
+        self, claimed: ClosedCheck, inputs: "CheckInputs | None", stopped: str | None
+    ) -> ClosedCheck:
+        update = phase = None
+        if inputs is not None:
+            try:
+                # 개별 읽기는 선점 기한 안에서 제한한다. 실행권의 검증 저장은 취소하지 않는다.
+                if found := await reconcile_once(claimed, self.checks.providers, inputs):
                     update, phase = found
                     stopped = "verified"
-        except ResourceReadError as exc:
-            if exc.code in ("revoked", "not_found"):
-                stopped = "revoked" if exc.code == "revoked" else "conflict"
-        except ValueError:
-            stopped = "conflict"
-        except (TimeoutError, ConnectionError):
-            pass
+            except _READ_ERRORS as exc:
+                stopped = _stop_reason(exc)
 
         def commit(old, now):
             job = old.recheck

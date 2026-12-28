@@ -7,11 +7,12 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
+import pytest
 from fastapi import FastAPI
 
 from app.contracts import ApprovalStatus
 from app.runtime import check_requests, checkpoint, router, runs
-from app.runtime.check_requests import CheckInputs, CheckProviders
+from app.runtime.check_requests import CheckInputs, CheckProviders, ProposalRegistry
 from app.runtime.check_state import identify_target
 
 from .check_fakes import CheckExample, Pause
@@ -64,25 +65,28 @@ async def serve(
     model_mode="mock",
     delivery=None,
     other_scene=None,
+    registry=None,
 ):
     @asynccontextmanager
     async def open_storage():
         yield storage
 
     monkeypatch.setattr(router, "open_storage", open_storage)
-    proposals = {
-        (scene.scope, scene.basis.proposal.proposal_id): inputs_for(
-            scene, source=source, limits=limits
+    if registry is None:
+        registry = ProposalRegistry()
+        registry.register(
+            scene.scope,
+            scene.basis.proposal.proposal_id,
+            inputs_for(scene, source=source, limits=limits),
         )
-    }
-    if other_scene is not None:
-        proposals[other_scene.scope, other_scene.basis.proposal.proposal_id] = inputs_for(
-            other_scene
-        )
+        if other_scene is not None:
+            registry.register(
+                other_scene.scope, other_scene.basis.proposal.proposal_id, inputs_for(other_scene)
+            )
     provider = _DecisionOnly if execution is _DECISION_ONLY else CheckProviders
     app = FastAPI()
-    app.state.check_providers = provider.for_proposals(
-        proposals,
+    app.state.check_providers = provider(
+        inputs=registry.lookup,
         now=scene.now,
         mock_model=lambda: model,
         model_mode=model_mode,
@@ -111,6 +115,57 @@ async def serve(
             headers={"X-Hearts-Booking-View": "2"},
         ) as client:
             yield client, state["checks"]
+
+
+def test_live_proposal_registration_and_restart_keep_original_terms(monkeypatch):
+    async def scenario(change):
+        scene, storage = CheckExample(), checkpoint.memory_storage()
+        owner, pid = scene.scope, scene.basis.proposal.proposal_id
+        model = script(
+            [call("inspect_booking", "read"), call("check_availability", "free")], [proposal()]
+        )
+        registry = ProposalRegistry()
+        request = body()
+        async with serve(monkeypatch, scene, model, storage, registry=registry) as (client, checks):
+            assert (await client.post(path(scene), json=request)).status_code == 404
+            original = inputs_for(scene)
+            registry.register(owner, pid, original)
+            other = CheckExample("checkup", scope=owner)
+            registry.register(owner, other.basis.proposal.proposal_id, inputs_for(other))
+            assert registry.lookup(owner, other.basis.proposal.proposal_id).phone is other.phone
+            with pytest.raises(ValueError):
+                registry.register(owner, pid, inputs_for(other))
+            assert registry.lookup(owner, pid) is original
+            assert (
+                await client.post(path(scene), json=request, headers={"other": "1"})
+            ).status_code == 404
+            assert (await client.post(path(scene), json=request)).status_code == 202
+            (run,) = checks.runs.values()
+            await run.worker
+            (view,) = (await client.get("/api/pending")).json()
+            assert view["approval"]["run_id"] == str(run.id)
+
+        # 재기동 직후 제공자 등록이 늦으면 이전 대기를 숨기고 등록 뒤 같은 ID만 살린다.
+        restored = ProposalRegistry()
+        async with serve(monkeypatch, scene, model, storage, registry=restored) as (client, checks):
+            assert (await client.get("/api/pending")).status_code == 503
+            restored.register(owner, pid, inputs_for(scene))
+            assert (await client.get("/api/pending")).json() == [view]
+
+        if change == "windows":
+            scene.windows = scene.windows[1:]
+        else:
+            source = scene.basis.source.model_copy(update={"resource_id": "other"})
+            scene.proposals.add(owner, scene.basis.model_copy(update={"source": source}))
+        changed = ProposalRegistry({(owner, pid): inputs_for(scene)})
+        async with serve(monkeypatch, scene, model, storage, registry=changed) as (client, checks):
+            assert (await client.get("/api/pending")).json() == []
+            assert (await checks.ledger.body(run.id))["closed_check"]["reason"] == "stale"
+            assert model.ainvoke.await_count == 2
+            scene.assert_read_only()
+
+    for change in ("windows", "source"):
+        asyncio.run(asyncio.wait_for(scenario(change), 10))
 
 
 def test_two_devices_one_commit_and_result_after_restart(monkeypatch, engine):

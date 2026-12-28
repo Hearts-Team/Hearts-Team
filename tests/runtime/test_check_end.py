@@ -2,16 +2,19 @@
 
 import asyncio
 import json
+from functools import partial
 from unittest.mock import AsyncMock
 from uuid import UUID
 
 from app.contracts.operations import ResourceReadError
-from app.runtime import checkpoint
+from app.runtime import AgentRuntime, checkpoint, runs
+from app.runtime.check_tools import OFFER_HINT
 
 from .check_fakes import CheckExample
 from .run_helpers import call, script, until
 from .test_check_acceptance import body, path, serve
 from .test_check_execution import SLOT, approve, enable_execution, prepare, start
+from .test_proposal_checks import proposal
 
 
 async def _check_view(client, address, closed):
@@ -38,10 +41,62 @@ async def _check_view(client, address, closed):
     return view
 
 
+def test_missed_offer_requires_fresh_evidence_and_cannot_repeat_after_restart(monkeypatch):
+    async def scenario(case):
+        scene, storage = CheckExample(), checkpoint.memory_storage()
+        model = script(
+            [call("inspect_booking", "target"), call("check_availability", "times")],
+            "확인했습니다.",
+            "이대로 마칩니다.",
+            [proposal()],
+        )
+        entered = asyncio.Event()
+        replies = model.ainvoke.side_effect
+
+        async def respond(messages):
+            if model.ainvoke.await_count == 2:
+                if case == "revoked":
+                    scene.resources.revoked.add(scene.account.account_id)
+                elif case == "expired":
+                    scene.clock = scene.dial_before
+            if case == "interrupted" and model.ainvoke.await_count == 3:
+                entered.set()
+                await asyncio.Event().wait()
+            return next(replies)
+
+        model.ainvoke.side_effect = respond
+        async with serve(monkeypatch, scene, model, storage) as (client, checks):
+            if case == "legacy":
+                del client.headers["X-Hearts-Booking-View"]
+            with monkeypatch.context() as patch:
+                if case == "budget":
+                    # 판단 2회 사용 후 제안·일정 쓰기·결과 확인에 3회가 필요하다.
+                    patch.setattr(runs, "AgentRuntime", partial(AgentRuntime, max_model_calls=4))
+                assert (await client.post(path(scene), json=body())).status_code == 202
+                (run,) = checks.runs.values()
+                if case == "interrupted":
+                    await entered.wait()
+                else:
+                    await run.worker
+        async with serve(monkeypatch, scene, model, storage) as (client, checks):
+            await until(lambda: run.id not in checks.runs)
+            closed = (await checks.ledger.body(run.id))["closed_check"]
+            assert closed["status"] == "failed" and not closed.get("decision"), case
+            assert (await client.get("/api/pending")).json() == []
+            assert model.ainvoke.await_count == (3 if case in ("interrupted", "stop") else 2)
+            scene.assert_read_only()
+
+    for case in ("stop", "interrupted", "revoked", "expired", "budget", "legacy"):
+        asyncio.run(asyncio.wait_for(scenario(case), 5))
+
+
 def test_repair_missing_calendar_once_and_read_same_result_after_restart(monkeypatch):
     scene, storage = CheckExample(), checkpoint.memory_storage()
     execution = enable_execution(scene)
-    model = prepare(
+    model = script(
+        [call("inspect_booking", "target"), call("check_availability", "times")],
+        "조건을 확인했습니다.",
+        [proposal()],
         "이미 캘린더에 반영했습니다.",
         # 승인 밖인 오후 2시와 승인 안이지만 확정되지 않은 오전 10시를 따로 시도한다.
         [
@@ -70,8 +125,18 @@ def test_repair_missing_calendar_once_and_read_same_result_after_restart(monkeyp
             checks,
         ):
             run = await start(client, checks, scene)
+            assert model.ainvoke.await_count == 3
+            assert OFFER_HINT in model.ainvoke.await_args.args[0][-1].text
             address = f"/api/runs/{run.id}"
             await approve(client, run)
+            # 한 실행에서 승인 전 제안 보완을 썼어도 승인 뒤에는 일정 보완 한 번이 남는다.
+            hints = [
+                turn.args[0][-1].text
+                for turn in model.ainvoke.await_args_list
+                if turn.args[0][-1].type == "human" and len(turn.args[0]) > 2
+            ]
+            assert len(hints) == 2 and OFFER_HINT in hints[0] and "일정 반영" in hints[1]
+            assert OFFER_HINT not in str(model.ainvoke.await_args.args[0])
             closed = (await checks.ledger.body(run.id))["closed_check"]
             assert closed["execution"]["repair_entered"] and not closed["missing"]
             assert closed["execution"]["calendar"]["call_id"] == "repair"
@@ -89,7 +154,7 @@ def test_repair_missing_calendar_once_and_read_same_result_after_restart(monkeyp
             assert first == await _check_view(client, address, closed)
             assert (await checks.ledger.body(run.id))["closed_check"] == closed
             assert scene.phone.dial_count == scene.resources.update_calls == 1
-            assert model.ainvoke.await_count == 7
+            assert model.ainvoke.await_count == 8
 
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
@@ -253,6 +318,64 @@ def test_accepted_check_reports_only_the_last_verified_read_failure(monkeypatch)
                 scene.assert_read_only()
 
     asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_window_conflict_requires_current_calendar_evidence(monkeypatch):
+    from app.runtime.runs import Run
+
+    async def scenario(case):
+        scene, storage = CheckExample(), checkpoint.memory_storage()
+        # 목요일만 겹친다. 금요일로 임의로 좁혀 승인하거나 모두 불가능하다고 하지 않는다.
+        busy = scene.target.event.model_copy(
+            update={"event_id": "busy", "title": "비공개 일정", "window": scene.windows[0]}
+        )
+        scene.resources.events[scene.account.account_id, busy.event_id] = busy
+        reads = [[call("inspect_booking", "target")], [call("check_availability", "times")]]
+        if case == "retry":
+            # 첫 조회의 겹침은 이후 불완전한 조회의 근거가 될 수 없다.
+            original = scene.resources.list_events
+
+            async def read_once(scope, period):
+                data = await original(scope, period)
+                if period == scene.windows[0]:
+                    scene.resources.incomplete = True
+                return data
+
+            scene.resources.list_events = read_once
+            reads.append([call("check_availability", "retry")])
+        model = script(*reads, [proposal()], "모든 후보 시간이 불가능합니다.")
+        if case == "expired":
+            invoke = model.ainvoke
+
+            async def delayed(*args, **kwargs):
+                reply = await invoke(*args, **kwargs)
+                if not reply.tool_calls:
+                    scene.clock = scene.dial_before
+                return reply
+
+            model.ainvoke = AsyncMock(side_effect=delayed)
+        async with serve(monkeypatch, scene, model, storage) as (client, checks):
+            with monkeypatch.context() as patch:
+                patch.setattr(Run, "_finish", AsyncMock())
+                assert (await client.post(path(scene), json=body())).status_code == 202
+                (run,) = checks.runs.values()
+                await run.worker
+                assert not run.approval and not run.result
+        scene.resources.events.clear()
+        async with serve(monkeypatch, scene, model, storage) as (client, checks):
+            view = (await client.get(f"/api/runs/{run.id}")).json()
+            closed = (await checks.ledger.body(run.id))["closed_check"]
+            assert closed["reason"] == ("window_conflict" if case == "current" else "unverified")
+            assert closed["missing"] == ["check"] and not closed["resolve"]
+            assert view["status"] == "failed"
+            assert view["result_preview"]["notice"] == view["message"]
+            assert ("다른 일정이 겹쳐" in view["message"]) == (case == "current")
+            assert "모든 후보" not in view["message"] and busy.title not in view["message"]
+            assert model.ainvoke.await_count == len(reads) + 2
+            scene.assert_read_only()
+
+    for case in ("current", "retry", "expired"):
+        asyncio.run(asyncio.wait_for(scenario(case), 10))
 
 
 def test_finished_graph_recovers_verified_changes_without_reopening_providers(monkeypatch):

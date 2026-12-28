@@ -2,17 +2,20 @@
 
 import asyncio
 from datetime import timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import ToolMessage
 
 from app.contracts.operations import ResourceReadError
+from app.contracts.proactivity import StaleProblem
 from app.runtime import check_requests, checkpoint, router, runs
+from app.runtime import checks as check_limits
 
 from .check_fakes import CheckExample
 from .run_helpers import call, script, until
-from .test_check_acceptance import body, path, serve
-from .test_check_execution import SLOT, enable_execution, start
+from .test_check_acceptance import body, inputs_for, path, serve
+from .test_check_execution import SLOT, enable_execution, start, submit_approval
 from .test_check_execution import prepare as execution_model
 from .test_check_pending import prepare
 from .test_proposal_checks import limits_for, proposal
@@ -246,7 +249,161 @@ def test_replacement_after_discard_resumes_same_call_once(monkeypatch, engine):
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
-@pytest.mark.parametrize("change", ["resolved", "no_overlap", "expired", "cancel", "revoked"])
+def test_registration_after_restart_resumes_only_the_saved_step(monkeypatch):
+    monkeypatch.setattr(runs, "ANSWER_RECHECK_SECONDS", 0.01)
+    monkeypatch.setattr(runs, "MAX_ACTIVE", 1)
+
+    async def scenario(approved, expire):
+        scene, storage, request = CheckExample(), checkpoint.memory_storage(), body()
+        execution = enable_execution(scene)
+        model = execution_model("문의했어요.")
+        async with serve(monkeypatch, scene, model, storage, execution=execution) as (
+            client,
+            checks,
+        ):
+            if approved:
+                run = await start(client, checks, scene)
+                original = run.approval
+                monkeypatch.setattr(run, "_approved_checkpoint", AsyncMock())
+                await submit_approval(client, run, "inquire_only")
+                await run.worker
+                deadline = original.expires_at
+            else:
+                interrupted = asyncio.Event()
+
+                async def pause(messages):
+                    interrupted.set()
+                    await asyncio.Event().wait()
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(model.ainvoke, "side_effect", pause)
+                    assert (await client.post(path(scene), json=request)).status_code == 202
+                    await interrupted.wait()
+                (run,) = checks.runs.values()
+                deadline = run.check.check_until
+            saved = await checks.ledger.body(run.id)
+
+        registry = check_requests.ProposalRegistry()
+        async with serve(
+            monkeypatch, scene, model, storage, registry=registry, execution=execution
+        ) as (client, checks):
+            restored = checks.runs[run.id]
+            await until(lambda: not runs.run_capacity().full)
+            assert not restored.worker.done() and not restored.booking_view
+            # 정상 중단 표식의 저장·소진은 버전을 올리지만 기존 결정과 실행 키는 유지한다.
+            current = (await checks.ledger.body(run.id))["check"]
+            assert current.get("decision") == saved["check"].get("decision")
+            assert current["basis_digest"] == saved["check"]["basis_digest"]
+            if expire:
+                scene.clock = deadline
+            else:
+                registry.register(scene.scope, scene.basis.proposal.proposal_id, inputs_for(scene))
+            await restored.worker
+            assert not scene.phone.dial_count and not scene.resources.update_calls
+            if expire:
+                assert restored.closed_check.reason == "expired"
+                assert (await client.get("/api/pending")).json() == []
+                return
+            (view,) = (await client.get("/api/pending")).json()
+            assert view["approval"]["run_id"] == str(run.id)
+            if approved:
+                assert view["reason"] == "reconfirm" and view["allowed_options"] == ["inquire_only"]
+                assert restored.approval.action == original.action
+                assert restored.approval.approval_id != original.approval_id
+                assert restored.approval.expires_at == deadline and model.ainvoke.await_count == 2
+            else:
+                assert view["reason"] == "initial"
+                retry = await client.post(path(scene), json=request)
+                assert retry.json() == {"run_id": str(run.id)}
+
+    for approved in (False, True):
+        for expire in (False, True):
+            asyncio.run(asyncio.wait_for(scenario(approved, expire), 5))
+
+
+def test_hung_reads_leave_the_same_approval_available_after_restart(monkeypatch):
+    scene, model, storage = CheckExample(), prepare(), checkpoint.memory_storage()
+    monkeypatch.setattr(runs, "MAX_ACTIVE", 1)
+
+    async def no_response(*args):
+        await asyncio.Event().wait()
+
+    async def scenario():
+        request = body()
+        async with serve(monkeypatch, scene, model, storage) as (client, checks):
+            with monkeypatch.context() as patch:
+                patch.setattr(check_limits, "READ_TIMEOUT_SECONDS", 0.02)
+                patch.setattr(scene.proposals, "inspect", no_response)
+                assert (await client.post(path(scene), json=request)).status_code == 503
+                assert not checks.runs and not checks.pending_count
+            assert (await client.post(path(scene), json=request)).status_code == 202
+            (run,) = checks.runs.values()
+            await run.worker
+            address = f"/api/runs/{run.id}"
+            (view,) = (await client.get("/api/pending")).json()
+            before = await checks.ledger.body(run.id)
+            with monkeypatch.context() as patch:
+                patch.setattr(check_limits, "READ_TIMEOUT_SECONDS", 0.02)
+                patch.setattr(scene.resources, "inspect_target", no_response)
+                response = await client.post(address + "/decision", json=approve(run))
+                assert response.status_code == 503 and not runs.run_capacity().full
+                assert run._submission is None and await checks.ledger.body(run.id) == before
+
+            # 취소 정리가 느리고 마지막에 조건 변경 예외를 보내도 기존 승인은 유지한다.
+            cancelled, release, ended = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+            async def late_stale(*args):
+                try:
+                    await no_response()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    await release.wait()
+                    ended.set()
+                    raise StaleProblem from None
+
+            with monkeypatch.context() as patch:
+                patch.setattr(check_limits, "READ_TIMEOUT_SECONDS", 0.02)
+                patch.setattr(scene.resources, "inspect_target", late_stale)
+                attempt = asyncio.create_task(client.post(address + "/decision", json=approve(run)))
+                try:
+                    await cancelled.wait()
+                    assert (await asyncio.wait_for(attempt, 1)).status_code == 503
+                    assert not runs.run_capacity().full and run._submission is None
+                finally:
+                    release.set()
+                await ended.wait()
+            assert (await client.get("/api/pending")).json() == [view]
+            assert await checks.ledger.body(run.id) == before and model.ainvoke.await_count == 2
+
+        # 복원과 조회에서는 검증 전 대기를 숨기되 같은 승인 ID와 기한을 보존한다.
+        inspect = scene.resources.inspect_target
+
+        async def late_target(*args, **kwargs):
+            try:
+                await no_response()
+            except asyncio.CancelledError:
+                # 취소와 동시에 도착한 정상 응답도 이번 조회의 근거로 쓰지 않는다.
+                return await inspect(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(check_limits, "READ_TIMEOUT_SECONDS", 0.02)
+            patch.setattr(scene.resources, "inspect_target", late_target)
+            async with serve(monkeypatch, scene, model, storage) as (client, checks):
+                assert checks.runs[run.id]._checking_wait
+                assert (await client.get(address)).status_code == 503
+                assert (await client.get("/api/pending")).status_code == 503
+                patch.undo()
+                assert (await client.get("/api/pending")).json() == [view]
+                assert (await client.get(address)).json()["booking_state"]["current"] == view
+                assert not runs.run_capacity().full and model.ainvoke.await_count == 2
+                scene.assert_read_only()
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+@pytest.mark.parametrize(
+    "change", ["resolved", "no_overlap", "expired", "hung_expired", "cancel", "revoked"]
+)
 def test_recheck_at_click_and_again_under_lock(monkeypatch, engine, change):
     scene, model, storage = CheckExample(), prepare(), checkpoint.memory_storage()
     source = stored(engine, scene)
@@ -290,9 +447,16 @@ def test_recheck_at_click_and_again_under_lock(monkeypatch, engine, change):
                 attempt = asyncio.create_task(client.post(url, json=payload))
                 await reading.wait()
                 assert not run._save_lock.locked() and runs.run_capacity().full
-                assert (await client.post(address + "/cancel")).status_code == 200
-                assert not runs.run_capacity().full
-            response = await attempt if change == "cancel" else await client.post(url, json=payload)
+                if change == "hung_expired":
+                    scene.clock = run.approval.expires_at
+                    await run.close_wait("expired", run.approval.approval_id)
+                else:
+                    assert (await client.post(address + "/cancel")).status_code == 200
+            if change in ("cancel", "hung_expired"):
+                response = await attempt
+                assert run._submission is None and not runs.run_capacity().full
+            else:
+                response = await client.post(url, json=payload)
             assert response.status_code == 409
             closed = (await checks.ledger.body(run.id))["closed_check"]
             assert not closed.get("decision") and "grant" not in closed
@@ -304,7 +468,7 @@ def test_recheck_at_click_and_again_under_lock(monkeypatch, engine, change):
                 assert closed["discards"][0]["reason"] == "access_revoked"
                 assert closed["status"] == "failed" and not closed["resolve"]
                 assert "계정 연결과 권한" in (await client.get(address)).json()["message"]
-            elif change == "expired":
+            elif change in ("expired", "hung_expired"):
                 assert closed["reason"] == "expired"
             assert (await client.get("/api/pending")).json() == []
             assert model.ainvoke.await_count == 2
@@ -326,12 +490,12 @@ def test_late_read_error_cannot_hide_committed_decision(monkeypatch):
             reading, release = asyncio.Event(), asyncio.Event()
             verify = checks.verify_candidate
 
-            async def pause_first(*args):
+            async def pause_first(*args, **kwargs):
                 if not reading.is_set():
                     reading.set()
                     await release.wait()
                     raise ResourceReadError("unavailable")
-                await verify(*args)
+                await verify(*args, **kwargs)
 
             monkeypatch.setattr(checks, "verify_candidate", pause_first)
             old = asyncio.create_task(client.get(url))
