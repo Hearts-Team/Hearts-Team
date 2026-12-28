@@ -404,7 +404,12 @@ class Proposals:
         model: BaseChatModel | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         sleep: Sleep = asyncio.sleep,
+        *,
+        max_lifetime: timedelta | None = None,
     ):
+        if max_lifetime is not None and max_lifetime <= timedelta():
+            raise ValueError("제안 유효기간은 양수여야 합니다.")
+        self._max_lifetime = max_lifetime
         self._store = store
         self._model = model
         self._now = now
@@ -430,6 +435,16 @@ class Proposals:
             # 그사이 바뀐 것이 있으면 다시 비교한다.
             now = self._now()
             draft = _draft(event, facts, decision, now)
+            # 실행부의 마감과 앱이 받는 제안·푸시의 마감을 함께 제한한다.
+            if self._max_lifetime is not None:
+                proposal = draft.saved.proposal
+                expires = min(proposal.expires_at, now + self._max_lifetime)
+                draft = replace(
+                    draft,
+                    saved=replace(
+                        draft.saved, proposal=proposal.model_copy(update={"expires_at": expires})
+                    ),
+                )
             if draft.about <= now:
                 return None
             kind = draft.saved.proposal.kind

@@ -1,0 +1,112 @@
+"""KAT 설정과 요청 형식을 가상 HTTP 응답으로 검증한다. 외부 통화는 없다."""
+
+import asyncio
+import json
+from uuid import uuid4
+
+import httpx
+import pytest
+
+from app.integration.connectors.kat import CallSpec, KatClient, KatError, KatSettings
+
+
+class KatAPI:
+    def __init__(self):
+        self.agents = []
+        self.tools = {}
+        self.dials = []
+
+    def __call__(self, request):
+        path = request.url.path
+        data = json.loads(request.content) if request.content else None
+        if path == "/group":
+            result = [{"id": 1, "channelId": 2, "status": "ACTIVE"}]
+        elif path == "/group/1/agent":
+            if request.method == "POST":
+                agent = len(self.agents) + 1
+                result = {"id": agent, **data}
+                self.agents.append(result)
+                self.tools[agent] = []
+            else:
+                result = self.agents
+        elif path.endswith("/tool"):
+            tools = self.tools[int(path.split("/")[-2])]
+            if request.method == "POST":
+                result = {"hasAuthSecret": bool(data.pop("authSecret")), **data}
+                tools.append(result)
+            else:
+                result = tools
+        elif path == "/group/1/ai-outbound/calls":
+            assert request.headers["Idempotency-Key"] == data["inputs"]["operationId"]
+            self.dials.append(data)
+            result = {"requestId": str(uuid4()), "status": "ACCEPTED"}
+        else:
+            pytest.fail(path)
+        return httpx.Response(200, json={"code": "0", "result": result})
+
+
+def make_client(api):
+    settings = KatSettings("fake", "https://example.invalid/kat/result", "z" * 40)
+    return KatClient(settings, httpx.MockTransport(api))
+
+
+def test_inquiry_uses_separate_agent_and_only_structured_report():
+    api = KatAPI()
+    client = make_client(api)
+    _, _, normal = asyncio.run(client.setup())
+    group, channel, inquiry = asyncio.run(client.setup(inquiry_only=True))
+    assert inquiry != normal
+    assert asyncio.run(client.setup(inquiry_only=True)) == (group, channel, inquiry)
+    assert len(api.agents) == 2
+    assert not api.dials
+    assert "summary" in api.tools[normal][0]["inputSchema"]["properties"]
+    assert len(api.tools[inquiry]) == 1
+    tool = api.tools[inquiry][0]
+    assert tool["inputBindings"] == {
+        "operationId": {"source": "OUTBOUND_INPUT", "field": "operationId"}
+    }
+    schema = tool["inputSchema"]
+    fields = schema["properties"]
+    assert set(schema["required"]) == set(fields) == {"operationId", "outcome", "alternatives"}
+    assert set(fields["outcome"]["enum"]) == {
+        "ANSWERED",
+        "ALTERNATIVE",
+        "DECLINED",
+        "NEEDS_USER",
+        "UNKNOWN",
+    }
+    assert fields["alternatives"]["type"] == "array"
+    assert fields["alternatives"]["items"] == {"type": "string"}
+    operation = uuid4()
+    spec = CallSpec(phone_number="0200000000", objective="가능한 시간만 문의")
+    asyncio.run(client.make_phone_call(group, channel, inquiry, operation, spec))
+    assert len(api.dials) == 1
+    assert api.dials[0]["agentId"] == inquiry
+    assert api.dials[0]["record"] is False
+    assert api.dials[0]["inputs"]["operationId"] == str(operation)
+
+
+@pytest.mark.parametrize("drift", ["extra_tool", "changed_tool", "changed_prompt"])
+def test_inquiry_aborts_if_provider_configuration_changed(drift):
+    api = KatAPI()
+    client = make_client(api)
+    _, _, inquiry = asyncio.run(client.setup(inquiry_only=True))
+    if drift == "extra_tool":
+        api.tools[inquiry].append({"name": "unexpected"})
+    elif drift == "changed_tool":
+        api.tools[inquiry][0]["inputSchema"]["properties"]["outcome"]["enum"].append("CONFIRMED")
+    else:
+        api.agents[0]["prompt"] = "변경된 지침"
+    with pytest.raises(KatError):
+        asyncio.run(client.setup(inquiry_only=True))
+    assert not api.dials
+
+
+@pytest.mark.parametrize("url,secret", [("", ""), ("https://example.invalid/kat/result", "")])
+def test_inquiry_requires_callback_before_any_provider_request(url, secret):
+    def unexpected(_):
+        pytest.fail("결과 수신 설정 없이 KAT에 요청함")
+
+    client = KatClient(KatSettings("fake", url, secret), httpx.MockTransport(unexpected))
+    with pytest.raises(KatError):
+        asyncio.run(client.setup(inquiry_only=True))

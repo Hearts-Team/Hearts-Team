@@ -9,7 +9,7 @@ read_when: 알림 수신, 선제 제안, 예약 승인, 전화 결과와 일정 
 
 **`확인해보기`는 조사만 한다. 다음 알림에서 사용자가 고른 범위 안에서만 전화한다.** 예약을 확정했는지와 캘린더에 반영했는지는 따로 알린다.
 
-[Pydantic 모델](../app/contracts/notification.py), [Python Protocol](../app/contracts/interfaces.py)과 아래 HTTP 약속은 팀 검토용이다. 가상 제공자를 주입한 테스트에서 제안 접수부터 [종료 판정과 결과 갱신](reusable-actions.md#종료-판정과-결과-갱신), [알림 인계와 제안 해결](reusable-actions.md#알림-인계와-제안-해결)까지 연결한다. 실제 KAT 발신, 일정 변경과 휴대폰 푸시는 아직 연결하지 않았다. 아래의 **신규** 경로와 **확장** 필드는 공용 서버에 보내지 않는다.
+[Pydantic 모델](../app/contracts/notification.py), [Python Protocol](../app/contracts/interfaces.py)과 아래 HTTP 약속은 팀 검토용이다. 가상 제공자를 주입한 테스트에서 제안 접수부터 [종료 판정과 결과 갱신](reusable-actions.md#종료-판정과-결과-갱신), [알림 인계와 제안 해결](reusable-actions.md#알림-인계와-제안-해결)까지 연결한다. [선택형 iOS 시연](kat-calls.md#예약-제안에서-가능한-시간만-문의하기)에서는 키워드 수신부터 가상 일정 대조, 팀원에게 시간 문의, APNs 개발 기기 푸시까지 연결한다. 아래의 **신규** 경로와 **확장** 필드는 해당 시연을 켠 API에서만 사용한다. 실제 예약 확정과 일정 변경은 연결하지 않는다.
 
 ## 담당별로 가져다 쓸 것
 
