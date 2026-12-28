@@ -1016,13 +1016,18 @@ class AgentRuntime:
                     bindings=bindings,
                 )
             )
-            self._check_model_deadline()
         except CheckExpired:
             raise
         except Exception as exc:
             # 외부 모델 오류의 본문에 입력이나 인증 정보가 포함될 수 있다.
             logger.warning("모델 호출 실패 (%s)", type(exc).__name__)
             return {"failure": model_failure(exc, "모델 호출에 실패했습니다.")}
+
+        try:
+            self._check_model_deadline()
+        except CheckExpired:
+            # 이미 전송한 판단은 늦은 답과 도구 요청을 버리고, 복원할 수 있게 완료 판정을 남긴다.
+            return {"failure": "응답을 기다리는 동안 확인 근거의 유효 기간이 지났습니다."}
 
         if not isinstance(reply, AIMessage) or reply.invalid_tool_calls:
             return {"failure": "모델의 도구 호출 형식이 올바르지 않습니다."}
