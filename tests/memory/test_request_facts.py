@@ -126,6 +126,39 @@ FACTS = [
     ),
 ]
 
+# 추출 지침을 고친 뒤 처음 보는 문장에도 통하는지 확인한다. 지침을 고치기 전에 정했다.
+FACTS += [
+    ("우리 강아지랑 같이 갈 수 있는 카페 알려 줘", [("우리 강아지", None, None)], "카페"),
+    ("내 갤럭시에 맞는 케이스 골라 줘", [("내 갤럭시", MINE, None)], "케이스"),
+    ("유치원 다니는 조카한테 줄 선물 추천해 줘", [("유치원 다니는 조카", None, None)], "선물"),
+    ("혼자 사는 집에 둘 작은 식탁 찾아 줘", [("혼자 사는 집", MINE, None)], "식탁"),
+    (
+        "여자친구한테 뭐 해 주면 좋을까? 이번에 승진했어.",
+        [("여자친구…이번에 승진했어", OTHERS, None)],
+        "좋을까",
+    ),
+    # '지금'이 오늘만을 뜻하지 않는다.
+    (
+        "지금 다니는 회사가 판교인데 점심 먹을 데 찾아 줘",
+        [("지금 다니는 회사가 판교", MINE, None)],
+        "점심",
+    ),
+    (
+        "지금 사는 집이 너무 추운데 난방 텐트 추천해 줘",
+        [("지금 사는 집이 너무 추", MINE, None)],
+        "텐트",
+    ),
+]
+
+# 앞으로도 지킬 부탁은 부탁하는 말까지 기억해야 한다.
+STANDING = [
+    ("앞으로 식당은 조용한 데로 찾아 줘", "식당은 조용한 데로 찾아 줘", None),
+    ("메일 요약은 매일 아침 9시에 해 줘", "메일 요약은 매일 아침 9시에 해 줘", None),
+    ("이번 주만 메일 요약 10시에 해 줘", "이번 주만 메일 요약 10시에 해 줘", date(2027, 1, 3)),
+    ("회의 잡을 때 점심시간은 항상 빼 줘", "회의 잡을 때 점심시간은 항상 빼 줘", None),
+    ("나 땅콩 알레르기 있다고 기억해 줘", "나 땅콩 알레르기 있", None),
+]
+
 REQUESTS = [
     "토요일 저녁에 둘이 갈 데 찾아 줘",
     "매운 떡볶이 맛집 알려 줘",
@@ -146,7 +179,12 @@ REQUESTS = [
 ]
 
 # 기억하더라도 오늘까지만 남아야 한다.
-TODAY = ["오늘은 매운 거 먹고 싶은데 뭐 먹지?", "나 지금 강남역인데 근처 카페 찾아 줘"]
+TODAY = [
+    "오늘은 매운 거 먹고 싶은데 뭐 먹지?",
+    "나 지금 강남역인데 근처 카페 찾아 줘",
+    "나 지금 공항인데 환전 어디서 해?",
+    "오늘 집에 손님이 오는데 뭐 시켜 먹을까?",
+]
 
 KNOWN = {
     "딸이 요즘 수영도 배우는데 수영복 어디서 사?": [
@@ -189,6 +227,14 @@ def test_only_the_facts_inside_a_request_are_remembered(message, facts, never):
         assert about_user in (None, found[0].about_user), texts
         assert found[0].expires_at == (end_of(last_day) if last_day else None), texts
     assert not [word for word in never.split() if any(word in text for text in texts)], texts
+
+
+@pytest.mark.parametrize(("message", "kept", "last_day"), STANDING)
+def test_request_for_every_time_is_remembered_whole(message, kept, last_day):
+    memories = heard(message)
+    assert [kept in m.text for m in memories] == [True], [m.text for m in memories]
+    assert memories[0].about_user
+    assert memories[0].expires_at == (end_of(last_day) if last_day else None)
 
 
 @pytest.mark.parametrize("message", REQUESTS)
