@@ -110,7 +110,7 @@ server {
     # 웹·API·관리자 모두 runs 하위 경로와 실행 ID 검증을 FastAPI에 맡긴다.
     # 키 관리 등 인증이 다른 기능은 runs 아래에 등록하지 않는다.
     # X-API-Key만 클라이언트 인증에 사용합니다. 키 관리 경로는 포함하지 않습니다.
-    location ~ "^/api/(?:config|devices/[0-9a-fA-F-]{36}|notifications|proposals/[0-9a-fA-F-]{36}(?:/check)?|pending|phone-calls(?:/[0-9a-fA-F-]{36}(?:/(?:decision|end))?)?|runs(?:/[A-Za-z0-9_-]+)*)$" {
+    location ~ "^/api/(?:config|calendar/events(?:/[0-9a-fA-F-]{36})?|devices/[0-9a-fA-F-]{36}|notifications|proposals/[0-9a-fA-F-]{36}(?:/check)?|pending|phone-calls(?:/[0-9a-fA-F-]{36}(?:/(?:decision|end))?)?|runs(?:/[A-Za-z0-9_-]+)*)$" {
         auth_basic off;
         limit_req zone=hearts_dev burst=30 nodelay;
         proxy_pass http://127.0.0.1:8000;

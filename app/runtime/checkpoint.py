@@ -112,12 +112,20 @@ class Storage:
     activities: ActivityHistory = field(default_factory=ActivityHistory)
     usage: UsageLedger = field(default_factory=UsageLedger)
     quotas: QuotaManager = field(default_factory=QuotaManager)
+    shared: bool = False
     # 저장 여부를 모르는 행만 추적한다. 요청 본문과 실행 객체는 보관하지 않는다.
     unconfirmed: dict[tuple[Scope, UUID], tuple[UUID, asyncio.TimerHandle]] = field(
         default_factory=dict, repr=False
     )
     # 메모리 저장소에서 접수 키와 실행 행을 함께 검사하고 한 번에 쓴다.
     check_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
+    widget_events: dict[Scope, asyncio.Event] = field(
+        default_factory=dict, repr=False, compare=False
+    )
+
+    def refresh_widgets(self, scope: Scope) -> None:
+        if event := self.widget_events.get(scope):
+            event.set()
 
     def remember_unconfirmed(self, scope: Scope, request_id: UUID, run_id: UUID) -> None:
         key = (scope, request_id)

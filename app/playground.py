@@ -46,9 +46,10 @@ from app.core.logging import log_key_id
 from app.core.playground_sessions import PlaygroundSessions
 from app.core.server_logging import protect_server_logs
 from app.developer_openapi import SCHEMA_PATH, Config, developer_schema
+from app.integration.connectors import schedule
 from app.integration.connectors import search as search_provider
 from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
-from app.interaction import phone, web_search
+from app.interaction import agenda, phone, web_search
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_DESCRIPTION
 from app.memory import conversation
@@ -127,6 +128,7 @@ def install_playground(
     app: FastAPI, *, shared: bool, check_providers: CheckProviders | None = None
 ) -> None:
     protect_server_logs()
+    app.state.shared = shared
     settings = KatSettings.from_env()
     app.state.phone = phone.PhoneService(KatClient(settings)) if settings else None
     if settings and settings.result_url:
@@ -241,6 +243,8 @@ def install_playground(
                     {"detail": "같은 출처에서만 요청할 수 있습니다."}, status_code=403
                 )
             response = await authenticated(request, call_next, ("local", "local"))
+        if response.status_code == 422 and request.url.path.startswith("/api/calendar/events"):
+            response = JSONResponse({"detail": "일정과 문의 정보를 확인하세요."}, status_code=422)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Frame-Options"] = "DENY"
         return response
@@ -252,7 +256,12 @@ def install_playground(
             model_id = BedrockConfig.from_env(preset=bedrock_preset()).model_id
         except BedrockConfigError:
             model_id = None
-        tools = [{"name": get_schedule.name, "description": get_schedule.description}]
+        tools = [
+            {
+                "name": get_schedule.name,
+                "description": schedule.DESCRIPTION if shared else get_schedule.description,
+            }
+        ]
         if search_provider.provider() is not None:
             tools.append({"name": "web_search", "description": web_search.DESCRIPTION})
         if transport.enabled():
@@ -326,6 +335,7 @@ def install_playground(
             },
         )
         api.get("/config", response_model=Config, tags=["설정"], summary="서버 설정 조회")(config)
+        api.include_router(agenda.router)
         api.include_router(endpoints)
         # 명시적으로 설정한 시연과 인증 테스트만 사용한다. 웹 세션에는 노출하지 않는다.
         if demo:

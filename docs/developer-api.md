@@ -112,6 +112,22 @@ with hearts_client() as client:
 `keys[]`의 `id`는 키 관리 화면의 발급 ID다. 폐기·만료된 키와 사용하지 않은 키도 포함한다.
 `usage_days`를 생략하면 기존 키 관리 목록만 반환한다. [항목별 계산 기준](interfaces.md#api-키별-사용량-조회)과 [보관 방식](privacy.md#키별-사용량)을 참고한다.
 
+## 개인 일정과 마감
+
+일정 원본은 기존 `RUNTIME_DATABASE_URL`의 PostgreSQL에 저장합니다. `X-API-Key`로 인증한 소유자별로 분리되며 Basic 관리자나 웹 세션의 실행과 섞이지 않습니다. 같은 소유자의 `POST /api/runs`에서 날짜를 물으면 해당 일정을 조회할 수 있습니다.
+
+1. 항목마다 UUID를 발급해 `PUT /api/calendar/events/{event_id}`에 `title`과 `window` 또는 `deadline`을 보냅니다. `window`는 `start`와 `end`, `deadline`은 시각 하나입니다. 모든 시각에 시간대를 명시하세요.
+2. 문의가 필요한 경우에만 `inquiry`에 수신처 이름 `destination`, 발신 가능한 국내 번호 `phone_number`, 시간순으로 겹치지 않는 희망 구간 `windows` 1~6개를 넣습니다. 이 정보의 저장만으로 발신을 승인할 수 없습니다.
+3. `GET /api/calendar/events?start=2034-04-15T15:00:00Z&end=2034-04-16T15:00:00Z`는 해당 구간과 겹치는 일정과 구간 내 마감을 돌려줍니다. 그날의 항목이 없으면 빈 목록, DB에 연결할 수 없으면 503입니다.
+4. `GET /api/calendar/events/{event_id}`에서 받은 `revision`을 수정 시 `expected_revision`으로 본문에 추가해 전체 항목을 다시 보냅니다. 삭제 시에는 `DELETE /api/calendar/events/{event_id}?revision=...`을 사용합니다. 409이면 최신 원본을 다시 읽으세요. 삭제한 ID를 새 항목에 재사용하지 마세요.
+
+```json
+{
+  "title": "도예 수업",
+  "window": {"start": "2034-04-16T09:00:00+09:00", "end": "2034-04-16T10:00:00+09:00"}
+}
+```
+
 ## 호출 예시
 
 Postman에서는 Authorization의 API Key 유형에 이름 `X-API-Key`를 지정하고 Header에 추가한다.
