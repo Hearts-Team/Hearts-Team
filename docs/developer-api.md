@@ -21,6 +21,8 @@
 세션은 발급 후 8시간이 지나거나 API가 재시작되면 만료된다. 한 프로세스에서 512개를 넘기면 가장 오래된 세션부터 제거한다.
 웹 요청마다 로그인에 쓴 키의 유효성을 확인한다. 웹과 직접 API 호출의 실행 기록은 서로 분리된다.
 
+[모바일 탐색](mobile-use.md)은 개인 API 키로 기본 제공됩니다. 앱은 모바일 실행마다 `X-Mobile-Token`을 추가로 보냅니다. 웹 로그인과 일반 실행에는 필요 없습니다.
+
 ## Python 클라이언트
 
 저장소 루트의 `.env`에 아래 한 줄을 추가한다. 등호 뒤에는 발급받은 개인 키 원문만 넣는다.
@@ -234,7 +236,7 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
 - 앱은 받은 `api_key`를 기기의 안전한 저장소(iOS Keychain, Android Keystore)에 두고 이후 요청에 `X-API-Key`로 보낸다. 키는 30일 뒤 만료되며 그때 다시 Google로 로그인한다.
 - 활성 키가 5개인 상태에서 다시 로그인하면 그 소유자의 가장 오래된 키를 폐기하고 새 키를 준다.
 - 서버 설정(`/opt/hearts/.env`):
-  - `HEARTS_GOOGLE_CLIENT_IDS`: Google Cloud `hearts-dev`의 iOS·Android OAuth 클라이언트 ID(쉼표 구분). Android 앱이 서버용 ID 토큰을 받는다면 그 웹 클라이언트 ID도 넣는다.
+  - `HEARTS_GOOGLE_CLIENT_IDS`: Google Cloud `hearts-dev`의 iOS 클라이언트 ID와 웹 클라이언트 ID(쉼표 구분). Android 앱의 ID 토큰은 앱에 넣은 웹 클라이언트 ID를 `aud`로 쓰므로, Android 클라이언트(패키지 이름·SHA-1 등록용) ID는 넣지 않아도 된다.
   - `HEARTS_GOOGLE_LOGIN_ALLOW`: `이메일=키 소유자 이름` 목록(쉼표 구분). 소유자 이름은 관리자가 발급하던 이름과 같게 두어야 같은 실행 기록을 본다.
   - 둘 중 하나만 설정하면 서버가 시작하지 않는다. 바꾼 뒤 API 컨테이너를 다시 만든다.
 - 기존 프록시를 쓴다면 [Nginx 예시](../deploy/playground.nginx.conf.example)의 `/api/auth/google` 블록을 적용한다. 로그인과 같은 요청 제한을 쓴다.

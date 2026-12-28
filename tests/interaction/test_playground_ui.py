@@ -489,6 +489,69 @@ def test_budget_alerts_stay_with_answers_even_when_blocked_before_send(playgroun
     assert answers.evaluate_all("rows => rows.every(el => el.scrollWidth <= el.clientWidth)")
 
 
+@pytest.mark.parametrize(
+    "mode,source,kind,expected",
+    [
+        ("openai", "user", "single_choice", "선택한 항목의 이름을 OpenAI에"),
+        ("bedrock", "user", "text", "입력한 답변을 AWS Bedrock에"),
+        ("openai", "proactive", "text", "OpenAI에는 답변을 받았다는 사실만"),
+        ("bedrock", "proactive", "single_choice", "AWS Bedrock에는 답변을 받았다는 사실만"),
+        ("mock", "user", "single_choice", "외부 AI 서비스로 답변을 보내지 않아요"),
+    ],
+)
+def test_answer_notice_uses_run_mode_and_source_before_submission(
+    playground, mode, source, kind, expected
+):
+    from playwright.sync_api import expect
+
+    page, view, answers = playground
+    # 설정의 기본 모드(mock)가 아니라 조회한 실행의 모드를 사용한다.
+    start(page, "일정 확인")
+    caution = "비밀번호나 인증번호 등 민감한 정보는 입력하지 마세요."
+    choice = kind == "single_choice"
+    view.update(
+        mode=mode,
+        status="waiting_clarification",
+        task_preview={"title": "일정 확인", "source": source},
+        clarification={
+            "question_id": "q1",
+            "expires_at": "2030-04-08T12:00:00Z",
+            "preview": {
+                "title": "어느 요일인가요?",
+                "kind": kind,
+                "options": [{"id": "a", "label": "월요일"}, {"id": "b", "label": "화요일"}]
+                if choice
+                else [],
+                "notice": "추가 안내 <b>확인</b>" if choice else caution,
+                "submit_label": "답변",
+            },
+        },
+    )
+    emit(page, "clarification", {"run_id": "r1", "question_id": "q1"})
+    card = page.locator(".clarification-preview")
+    notice = card.locator(".preview-notice")
+    for restored in (False, True):
+        if restored:
+            reload_playground(page)
+        expect(notice).to_be_visible()
+        expect(notice).to_contain_text(expected)
+        expect(card).not_to_contain_text("Invalid Date")
+        assert notice.inner_text().count(caution) == 1
+        if choice:
+            expect(notice).to_contain_text("추가 안내 <b>확인</b>")
+            expect(notice.locator("b")).to_have_count(0)
+        if source == "proactive":
+            expect(notice).not_to_contain_text("선택한 항목의 이름을")
+            expect(notice).not_to_contain_text("입력한 답변을")
+        if mode == "mock":
+            expect(notice).not_to_contain_text("OpenAI")
+            expect(notice).not_to_contain_text("Bedrock")
+        expect(card.locator("fieldset")).to_have_attribute(
+            "aria-describedby", notice.get_attribute("id")
+        )
+        assert not answers
+
+
 @pytest.mark.parametrize("choice", [True, False])
 def test_answer_card_restores_only_run_and_never_sends_approval(playground, choice):
     from playwright.sync_api import expect
