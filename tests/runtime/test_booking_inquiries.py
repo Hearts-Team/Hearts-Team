@@ -20,6 +20,8 @@ from tests.interaction.test_phone import FakeKat, sample_report
 from .api_helpers import issue, shared_client, wait_for_run
 from .openai_helpers import call, message, response
 from .run_helpers import until
+from .test_bedrock import aws_client as aws_client
+from .test_bedrock import response as bedrock_response
 
 TOKEN = "a" * 64
 NUMBER = "020000000"
@@ -371,6 +373,52 @@ def test_owner_linking_empty_ambiguous_changed_or_deleted_data(proxy, live):
         assert client.delete("/api/devices/" + device, headers=owner).status_code == 204
         assert submit(notice).status_code == 404
         assert not kat.events
+
+
+@pytest.mark.runtime_db
+def test_bedrock_config_matches_check_acceptance_and_retry(proxy, live, aws_client, monkeypatch):
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "nova")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("BEDROCK_PROJECT_ID", "invalid")
+
+    def tool(name, **arguments):
+        block = {"toolUse": {"toolUseId": name, "name": name, "input": arguments}}
+        return bedrock_response(block, "tool_use")
+
+    converse = aws_client.return_value.converse
+    converse.side_effect = [
+        tool("inspect_booking"),
+        tool("check_availability"),
+        tool("propose_booking", option="inquire_only"),
+    ]
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"], BOOKING_HEADER: "2"}
+        config = client.get("/api/config", headers=owner).raise_for_status().json()
+        assert config["default_mode"] == "bedrock" and config["bedrock_model"] is None
+        assert config["booking"]["proposals"] and not config["booking"]["inquiry"]
+        device = _device(client, owner)
+        _plan(client, owner, "공방 수업")
+        notice = _notice(device, "공방 수업")
+        received = client.post("/api/notifications", headers=owner, json=notice).raise_for_status()
+        (pid,) = received.json()["proposal_ids"]
+        path = f"/api/proposals/{pid}"
+        request = {"request_id": str(uuid4())}
+        assert client.post(path + "/check", headers=owner, json=request).status_code == 503
+        assert client.get(path, headers=owner).status_code == 200
+        converse.assert_not_called()
+
+        monkeypatch.setenv("BEDROCK_PROJECT_ID", "proj_unit")
+        config = client.get("/api/config", headers=owner).raise_for_status().json()
+        assert config["booking"]["inquiry"]
+        run = client.post(path + "/check", headers=owner, json=request).raise_for_status().json()
+        url = "/api/runs/" + run["run_id"]
+        waiting = wait_for_run(client, url, "waiting_approval", headers=owner, timeout=20)
+        view = waiting["booking_state"]["current"]
+        assert view["allowed_options"] == ["inquire_only"]
+        assert converse.call_args.kwargs["modelId"] == config["bedrock_model"]
+        decision = {"approval_id": view["approval"]["approval_id"], "approve": False}
+        client.post(url + "/decision", headers=owner, json=decision).raise_for_status()
+        assert not live[1].events
 
 
 @pytest.mark.runtime_db

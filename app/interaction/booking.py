@@ -3,7 +3,6 @@
 import asyncio
 import hashlib
 import logging
-import os
 import re
 import unicodedata
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -28,7 +27,14 @@ from app.contracts import (
 )
 from app.contracts.agenda import AgendaEntry
 from app.contracts.operations import ResourceReadError
-from app.core.config import default_mode
+from app.core.config import (
+    BedrockConfig,
+    BedrockConfigError,
+    OpenAIConfigError,
+    bedrock_preset,
+    default_mode,
+    openai_api_key,
+)
 from app.core.database import booking_database
 from app.integration.agenda import Agenda, account_id
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
@@ -167,13 +173,17 @@ class Booking:
     @property
     def inquiry_ready(self) -> bool:
         settings = self.phone and self.phone.client.settings
-        model_key = "OPENAI_API_KEY" if default_mode() == "openai" else "BEDROCK_PROJECT_ID"
-        return bool(
-            settings
-            and settings.result_url
-            and settings.result_secret
-            and os.getenv(model_key, "").strip()
-        )
+        if not (settings and settings.result_url and settings.result_secret):
+            return False
+        # 잘못된 모델 설정으로 접수한 뒤 제안을 보류하지 않도록 생성 시점과 같은 검사를 한다.
+        try:
+            if self.providers.model_mode == "bedrock":
+                BedrockConfig.from_env(preset=bedrock_preset())
+            else:
+                openai_api_key()
+        except (BedrockConfigError, OpenAIConfigError):
+            return False
+        return True
 
     def _bind(self, action, view, decision, *, resource_id, target, **kwargs):
         phone = self._phones.get((action.scope, target.refs.contact_ref))
