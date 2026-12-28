@@ -36,8 +36,9 @@ from app.runtime import checkpoint, runs
 from tests.memory.test_conversation import BUSY, DATABASE, Script, said, scope, task_for
 
 GOAL = "첫 번째 취향은 잊어 줘"
+# X는 고르지 않아도 넘어가는 본인 기억이고, Y는 모델이 골라야 넘어간다.
 X = Memory(text="표지-X 고수를 좋아해", source="chat:source-x", about_user=True)
-Y = Memory(text="표지-Y 창가 자리가 좋아", source="chat:source-y", about_user=True)
+Y = Memory(text="표지-Y 민수는 창가 자리를 좋아해", source="chat:source-y")
 OLD_DONE = (
     "사용자가 기억하거나 잊어 달라고 한 부탁은 이미 처리했습니다. "
     "이 결과와 다르게 말하지 말고 짧게 알리세요. "
@@ -567,7 +568,7 @@ def test_failed_answer_tells_what_was_already_deleted(world):
 
 def test_failure_without_deletion_adds_nothing(world):
     async def scenario():
-        await seed(world.storage.store, world.owner, X)
+        await seed(world.storage.store, world.owner, X, Y)
         world.use(model(broken="Selection"))
         message = (await finish(world.start())).message
         assert message == "기억을 확인하지 못해 답변을 멈췄어요. 다시 시도해 주세요."

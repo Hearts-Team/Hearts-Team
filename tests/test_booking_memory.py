@@ -11,7 +11,15 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
-from app.contracts import Action, BookingDecision, PreferenceAnswer, Scope, Task, Verification
+from app.contracts import (
+    Action,
+    BookingDecision,
+    Memory,
+    PreferenceAnswer,
+    Scope,
+    Task,
+    Verification,
+)
 from app.contracts.booking import AccountChoice, BookingReadError, CalendarDispatch, TargetCandidate
 from app.contracts.interfaces import ActionConflict, DispatchGate, ExecutionClaim, PreferenceStore
 from app.memory import retrieval
@@ -167,7 +175,7 @@ def test_preference_is_a_scoped_memory_not_an_approval(monkeypatch, option, mean
     task = Task(
         task_id=uuid4(), scope=SCOPE, source="proactive", goal="검진 예약", constraints=["올해"]
     )
-    select = AsyncMock(return_value=retrieval.Selection(ids=[1]))
+    select = AsyncMock(return_value=retrieval.Selection(ids=[]))
     monkeypatch.setattr(retrieval.gateway, "structured", select)
 
     def context_for(current):
@@ -180,12 +188,14 @@ def test_preference_is_a_scoped_memory_not_an_approval(monkeypatch, option, mean
     assert task.constraints == ["올해"]
     with pytest.raises(ValidationError):
         BookingDecision.model_validate(memory.model_dump())
-    # 선택한 번호만 반환하는 기존 조회를 사용한다. 실제 모델의 선별 정확도는 시험하지 않는다.
-    select.return_value = retrieval.Selection(ids=[])
-    for current in (task, task.model_copy(update={"goal": "치과 예약"})):
-        assert context_for(current).memories == []
-        request = json.loads(select.await_args.kwargs["messages"][-1].content)
-        assert (request["goal"], request["constraints"]) == (current.goal, current.constraints)
+    # 본인의 취향은 모델이 고르지 않아도 넘어간다. 무엇에 관한 취향인지는 글에 남아 있다.
+    assert context_for(task.model_copy(update={"goal": "치과 예약"})).memories == [memory]
+    select.assert_not_awaited()
+    # 다른 사람의 기억이 섞이면 고르는 모델에 업무를 전달하고, 실패를 빈 맥락으로 바꾸지 않는다.
+    fake.records["other"] = Memory(text="민수는 오후를 선호함", source="chat:minsu")
+    assert context_for(task).memories == [memory]
+    request = json.loads(select.await_args.kwargs["messages"][-1].content)
+    assert (request["goal"], request["constraints"]) == (task.goal, task.constraints)
     select.side_effect = TimeoutError
     with pytest.raises(TimeoutError):
         context_for(task)
