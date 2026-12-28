@@ -69,9 +69,14 @@ class Script(BaseChatModel):
         return "script"
 
 
-def said(spans, about_user=True, expires_on=None):
+def said(spans, about_user=True, expires_on=None, sensitive=False):
     spans = [spans] if isinstance(spans, str) else spans
-    return {"spans": spans, "about_user": about_user, "expires_on": expires_on}
+    return {
+        "spans": spans,
+        "about_user": about_user,
+        "sensitive": sensitive,
+        "expires_on": expires_on,
+    }
 
 
 def pick(message, *statements, records=(), **script):
