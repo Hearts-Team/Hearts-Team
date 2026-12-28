@@ -320,7 +320,7 @@ def test_throttled_selection_is_retried_and_other_errors_are_not(monkeypatch):
 
     monkeypatch.setattr(throttling, "sleep", wait)
     task = task_for(scope(), "저녁 골라 줘")
-    records = [Memory(text="나는 매운 걸 못 먹어", source="chat:0", about_user=True)]
+    records = [Memory(text="민수는 매운 걸 못 먹어", source="chat:0")]
 
     model = Script(errors=[BUSY, BUSY], seen=[])
     context = asyncio.run(build_context(task, records, model, throttle_delays=(1, 2, 4)))

@@ -16,6 +16,8 @@ from .store import is_active
 
 # 기억이 수백 개면 고르기 전 추론만으로 4,096토큰을 넘기도 한다. Ergo는 추론량을 줄일 수 없다.
 SELECT_MAX_TOKENS = 16384
+# 본인 기억의 글자 수 합이 이 이하면 고르지 않고 모두 넘긴다. 고르다 빠뜨리지 않기 위해서다.
+OWN_MAX_CHARS = 4000
 
 SELECT_PROMPT = (
     "당신은 개인 비서가 업무를 처리할 때 참고할 기억을 고릅니다. "
@@ -38,6 +40,12 @@ class Selection(BaseModel):
     ids: list[int] = Field(description="고른 기억의 id. 없으면 빈 목록")
 
 
+def own_memories(records: Sequence[Memory]) -> list[Memory]:
+    """고르지 않고 모두 넘길 본인 기억. 한도를 넘으면 모델이 골라야 하므로 비어 있다."""
+    own = [m for m in records if m.about_user]
+    return own if sum(len(m.text) for m in own) <= OWN_MAX_CHARS else []
+
+
 async def build_context(
     task: Task,
     records: Sequence[Memory],
@@ -46,15 +54,17 @@ async def build_context(
     now: datetime | None = None,
     throttle_delays: Sequence[float] = (),
 ) -> Context:
-    """task에 필요한 기억만 골라 원본 그대로 담는다.
+    """본인 기억은 한도 안에서 모두, 나머지는 task에 필요한 것만 골라 원본 그대로 담는다.
 
     records는 호출자가 task.scope로 이미 조회한 기억이어야 한다. now에 만료된 기억은 모델에 보내지 않는다.
     """
     now = now or datetime.now(UTC)
     usable = [m for m in records if is_active(m, now)]
-    if not usable:
-        return Context(scope=task.scope)
+    own = own_memories(usable)
+    if len(own) == len(usable):
+        return Context(scope=task.scope, memories=usable)
 
+    # 본인 일정에 나온 사람의 기억도 고를 수 있게 본인 기억까지 함께 보낸다.
     request = {
         "goal": task.goal,
         "constraints": task.constraints,
@@ -74,4 +84,5 @@ async def build_context(
     )
 
     chosen = set(selection.ids)
-    return Context(scope=task.scope, memories=[m for i, m in enumerate(usable, 1) if i in chosen])
+    memories = [m for i, m in enumerate(usable, 1) if i in chosen or (own and m.about_user)]
+    return Context(scope=task.scope, memories=memories)
