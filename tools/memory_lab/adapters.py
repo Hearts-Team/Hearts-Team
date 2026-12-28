@@ -19,7 +19,7 @@ from app.contracts import Context, Event, Memory, Scope, Task, TaskSource
 from app.contracts._base import Contract
 from app.memory.conversation import FAILED_NOTE, use_memory
 from app.memory.retrieval import build_context
-from app.memory.store import AlreadyForgotten, MemoryStore
+from app.memory.store import MemoryStore
 from tools.memory_lab.schema import origin
 
 
@@ -246,18 +246,15 @@ class Recorded:
     def __getattr__(self, name: str):
         return getattr(self._store, name)
 
-    async def aput(self, namespace, key, *args, **kwargs) -> None:
-        if namespace[0] != "memories":
-            return await self._store.aput(namespace, key, *args, **kwargs)
+    async def put_memory(self, conn, namespace, key, value, said_at=None) -> bool:
         new = await self._store.aget(namespace, key) is None
         self.keys.append(key)
-        try:
-            await self._store.aput(namespace, key, *args, **kwargs)
-        except AlreadyForgotten:
+        saved = await self._store.put_memory(conn, namespace, key, value, said_at)
+        if not saved:
             self.keys.remove(key)
-            raise
-        if new:
+        elif new:
             self.new_keys.append(key)
+        return saved
 
 
 class Hearts:
