@@ -25,6 +25,7 @@ from pydantic import TypeAdapter
 from app.contracts import Context, Event, Memory, Scope, Task, TaskStatus
 from app.integration.collect import Change, collect
 from app.memory.conversation import use_memory
+from app.memory.retrieval import own_memories
 from app.memory.store import MemoryStore
 from app.runtime import runs
 from app.runtime.checkpoint import Storage, open_storage
@@ -175,7 +176,11 @@ class Product:
             }
             for order, (key, memory) in enumerate(before.items())
         ]
-        result: dict[str, Any] = {"scope": ".".join(hearts.memories.namespace), "rows": rows}
+        result: dict[str, Any] = {
+            "scope": ".".join(hearts.memories.namespace),
+            "rows": rows,
+            "always": [origin(m.source) for m in own_memories(list(active.values()))],
+        }
         try:
             context = await hearts.context(task, at=at)
         except Exception as error:

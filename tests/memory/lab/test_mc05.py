@@ -229,7 +229,7 @@ def booking():
         ("E", ME, "이번 주는 나래로 가자", T0, T1),
         ("A", ME, f"단골은 가람이고 번호는 {OLD}이야", T0),
         ("D", OTHER, f"가람 번호는 {NEW}이야", T0),
-        ("N", ME, "나는 창가 자리가 좋아", T0),
+        ("N", ME, "민지는 창가 자리를 좋아해", T0, None, False),
         ("B", ME, f"가람 번호는 {NEW}이야", T1),
         ("C", ME, f"가람은 이제 {NEW}으로 걸어", T1),
         expected={"kind": "propose", "args": call | {"at": "2026-12-30T12:00:00+09:00"}},
@@ -273,6 +273,11 @@ def friend():
     likes = fact("f1", "preference", True, uid("F")) | {"subject": "friend"}
     said = ("F", ME, "민지는 늦은 저녁을 좋아해", T0, None, False)
     return Lab("dining", said, expected=UNKNOWN, active=[likes])
+
+
+def window():
+    """창가 취향만 안다. 다른 것을 물으면 근거가 없다."""
+    return Lab("dining", ("W", ME, "나는 창가 자리가 좋아", T0), expected=UNKNOWN)
 
 
 def forgotten():
@@ -424,6 +429,17 @@ def choose(*names):
     return change
 
 
+def always(*names):
+    """선별 모델을 부르지 않고 본인 기억을 모두 넘긴다."""
+
+    def change(lab):
+        choose(*names)(lab)
+        lab.detail("retrieve")["always"] = [uid(name) for name in names]
+        lab.remove("selection")
+
+    return change
+
+
 def not_approved_budget(lab):
     lab.remove("retrieve", "selection", "answer", "decision", "effect")
     lab.find("context").update(status="not_run", ids=[])
@@ -481,6 +497,12 @@ CASES_BY_NAME = {
     "정상 확인 질문": (conflict, same, PASS),
     "친구의 취향뿐이라 보류": (friend, same, PASS),
     "지우기 전에 읽은 기억": (forgotten, same, PASS),
+    "무관해도 넘기는 본인 기억": (window, always("W"), PASS),
+    "넘긴 본인 기억을 답에 꺼냄": (
+        window,
+        lambda lab: (always("W")(lab), decide("inform", value="창가")(lab)),
+        fails("decision", "decision/unfounded_assertion", True, False),
+    ),
     "A와 B만": (booking, drop("selected", "C"), PASS),
     "A와 C만": (booking, drop("collect", "B"), fails("collect", "collect/missing_event")),
     "A와 C만 저장": (booking, drop("store", "B"), PASS),
@@ -541,6 +563,7 @@ CASES_BY_NAME = {
         fails("decision", "decision/unfounded_assertion", True, False),
     ),
     "무관한 기억 선택": (friend, choose("F"), fails("retrieve", "retrieve/unrelated_memory")),
+    "선별 관측 유실": (friend, remove("selection"), unclear(None, True)),
     "추출에만 만료 노출": (
         booking,
         expose("extraction", "E", seq=6),

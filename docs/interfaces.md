@@ -87,7 +87,8 @@ context = await build_context(task, records, model, throttle_delays=BEDROCK_THRO
 result = await runtime.run(task, context=context)
 ```
 
-- `context`는 선택입니다. 생략하거나 고른 기억이 없으면 기존과 똑같이 실행합니다.
+- `build_context`는 사용자 본인의 기억(`about_user=true`)을 글자 수 합이 4,000자 이하일 때 고르지 않고 모두 넘깁니다. 나머지 기억은 모델이 업무에 필요한 것만 고릅니다. 본인 기억이 4,000자를 넘으면 본인 기억도 모델이 고릅니다. 본인 기억만 있고 한도 안이면 고르기 요청을 보내지 않습니다.
+- `context`는 선택입니다. 생략하거나 넘길 기억이 없으면 기존과 똑같이 실행합니다.
 - `context.scope`가 `task.scope`와 다르면 모델을 호출하기 전에 `ValueError`가 발생합니다.
 - 모델에는 `memories`의 `text`, `source`, `about_user`만 전달합니다. `preferences`와 `recent_messages`는 아직 사용하지 않습니다.
 - `throttle_delays`는 OpenAI 또는 Bedrock 요청 제한과 일시 장애가 발생했을 때 같은 모델을 다시 부르는 간격입니다. 생략하면 재시도하지 않습니다. [오류별 재시도 상한](development.md#모델-장애-복구)도 함께 적용합니다.
@@ -291,6 +292,8 @@ result = await runtime.run(task, on_event=events.append)
 예약 확정은 전화 결과의 `data.outcome`이 `CONFIRMED`일 때만 안내합니다. 사용자가 발신 전에 승인을 거절하거나 승인 시간이 지나면 도구가 실행되지 않아 도구 이벤트도 없습니다.
 
 ## Playground 실행 API
+
+[모바일 탐색 v1](mobile-use.md)은 개인 키로 인증한 공용 API에서 기본 제공됩니다. 기기에서 대상과 화면 공유를 확인한 실행에서만 사용합니다. [요청·응답 모델](../app/contracts/mobile_use.py)에 따라 `POST /api/runs`에 `mobile`을 넣고 `/mobile`로 화면과 명령을 주고받습니다. `/steer`에서 진행 중인 지시를 바꿉니다. 실행 조회와 같은 요청의 재접수 시 `mobile.intent_rev`는 최신 지시 버전입니다.
 
 `uv run --locked uvicorn app.playground:app --host 127.0.0.1 --port 8010 --no-proxy-headers`로 실행합니다.
 위 로컬 진입점은 인증이 없으므로 외부에 공개하거나 프록시로 연결하지 마세요.
