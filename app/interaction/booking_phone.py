@@ -1,10 +1,13 @@
-"""명시적으로 연결한 시연용 시간 문의. 일반 KAT 대화로 예약 확정을 허용하지 않는다."""
+"""본인이 저장한 수신처에 승인한 시간만 문의한다. 일반 KAT 대화로 예약 확정을 허용하지 않는다."""
 
 import asyncio
+import hmac
+import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
@@ -82,21 +85,23 @@ def _result(
 
 
 def _conditions(req: CallRequirements) -> str:
-    return " / ".join(
-        f"{w.start.isoformat()} ~ {w.end.isoformat()} (종료 시각 제외)" for w in req.windows
+    zone = ZoneInfo("Asia/Seoul")
+    return "한국 시간, 종료 시각 제외. " + " / ".join(
+        f"{w.start.astimezone(zone).isoformat()} ~ {w.end.astimezone(zone).isoformat()}"
+        for w in req.windows
     )
 
 
 class KatBookingPhone:
     """CheckInputs.phone과 ExecutionProviders.bind에 같은 객체와 그 bind를 연결한다.
 
-    inquiry_numbers에는 실제 예약 권한이 없는 팀 시연 수신처만 등록한다.
+    inquiry_numbers는 해당 소유자의 제안 원본에서 확인한 수신처만 포함한다.
     발신 단계에서 통화 중 확정 조건을 강제할 수 없으므로 확정 선택은 지원하지 않는다.
     """
 
     def __init__(
         self,
-        service: PhoneService,
+        service: PhoneService | None,
         owner: Scope,
         resources: BookingResources,
         *,
@@ -106,17 +111,23 @@ class KatBookingPhone:
         self.service = service
         self.owner = owner
         self.resources = resources
-        self.numbers = frozenset(normalize(n) for n in inquiry_numbers)
+        # 등록부에는 발신 시 원본과 일치하는지 확인할 비교값만 둔다.
+        self._key = secrets.token_bytes(32)
+        self._contacts = frozenset(self._tag(normalize(n)) for n in inquiry_numbers)
         self.now = now
         self._bindings: dict[UUID, _Binding] = {}
+
+    def _tag(self, number: str) -> bytes:
+        return hmac.digest(self._key, number.encode(), "sha256")
 
     async def assess(self, scope: Scope, requirements: CallRequirements) -> CallSupport:
         if scope != self.owner:
             raise ResourceReadError("not_found")
-        settings = self.service.client.settings
+        settings = self.service.client.settings if self.service else None
         req = requirements
         if not (
-            self.numbers
+            self._contacts
+            and settings
             and settings.result_url
             and settings.result_secret
             and req.mode == "inquire_only"
@@ -158,7 +169,8 @@ class KatBookingPhone:
         call = ApprovedCall.model_validate(action.arguments)
         req = call.requirements
         if (
-            action.scope != self.owner
+            self.service is None
+            or action.scope != self.owner
             or action.expected_revision is not None
             or action.tool_name != "propose_booking"
             or view.reason == "alternative"
@@ -194,6 +206,8 @@ class KatBookingPhone:
     async def invoke(self, action: Action, *, gate: DispatchGate) -> ToolResult:
         if action.scope != self.owner:
             raise ResourceReadError("not_found")
+        if self.service is None:
+            return _result(action, blocked="unsupported")
         binding = self._bindings.get(action.operation_id)
         if action.operation_id in self.service.calls:
             raise ActionConflict("이미 진입한 전화입니다. 원래 통화만 조회하세요.")
@@ -287,7 +301,7 @@ class KatBookingPhone:
         number = normalize(contact.phone_number)
         if (
             (contact.branch_ref, contact.contact_ref) != (req.branch_ref, req.contact_ref)
-            or number not in self.numbers
+            or self._tag(number) not in self._contacts
             or inspected.checked_at > self.now()
         ):
             return None
@@ -302,6 +316,8 @@ class KatBookingPhone:
     async def recover(self, action: Action) -> ToolResult:
         if action.scope != self.owner:
             raise ResourceReadError("not_found")
+        if self.service is None:
+            raise ResourceReadError("unavailable")
         record = self.service.calls.get(action.operation_id)
         if not record:
             return _result(action)

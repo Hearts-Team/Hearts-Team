@@ -37,9 +37,9 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, kw_only=True)
 class ExecutionProviders:
-    """가상 전송부의 결합 함수와 실행권 저장소. 기본 서버에는 주입하지 않는다."""
+    """승인된 작업의 결합 함수. 일정 변경이 가능한 제공자만 그 실행권 저장소를 연결한다."""
 
-    store: OperationStore
+    store: OperationStore | None = None
     # 발신 없이 승인 원본만 연결하는 동기 함수. 명시적인 True만 허용한다.
     bind: Callable[..., bool]
     # 외부 요청 없이 확인할 수 있는 현재 전송 가능 상태. 결과 재조회는 계속 허용한다.
@@ -228,6 +228,8 @@ async def reconcile_once(
         now=providers.now,
         read_until=job.lease_until,
     )
+    if providers.execution.store is None:
+        raise ResourceReadError("revoked")
     result = await read.recover(expected, providers.execution.store)
     if result.outcome == ToolOutcome.UNKNOWN:
         return None
@@ -367,7 +369,9 @@ async def restore_execution(run: "Run") -> None:
     if state.phone.entered_at and not state.finished and not state.cancelled and not run.waiting:
         # 승인 당시의 원본 참조가 사라졌으면 새 입력으로 기존 그래프를 재개할 수 없다.
         try:
-            inputs = run.checks.providers.inputs(run.check.scope, run.check.proposal_id)
+            inputs = await run.checks.providers.prepared(
+                run.check.scope, run.check.proposal_id, restoring=True
+            )
             action = resolve_action_ref(state, inputs)
         except (ResourceReadError, StaleProblem, TimeoutError, ConnectionError, ValueError):
             # 이미 진입한 작업만 종료 후 원본 대조 경로에서 확인한다.
@@ -992,6 +996,8 @@ class CheckExecution:
         await save_execution(self.run, finish)
 
     async def _calendar(self, args: dict) -> dict:
+        if self.providers.store is None:
+            raise ResourceReadError("revoked")
         step = self.state.calendar
         action = _calendar_ref(self.state, resolve_action_ref(self.state, self.inputs))
         if not step.observed_at:

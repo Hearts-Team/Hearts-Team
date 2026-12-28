@@ -188,7 +188,9 @@ class CheckRechecks:
         inputs = stopped = None
         if self.now() < job.until:
             try:
-                inputs = self.checks.providers.inputs(closed.scope, closed.proposal_id)
+                inputs = await self.checks.providers.prepared(
+                    closed.scope, closed.proposal_id, restoring=True
+                )
             except ProposalNotRegistered:
                 due = min(job.until, self.now() + timedelta(seconds=2))
                 self._due[run_id] = due, job.until

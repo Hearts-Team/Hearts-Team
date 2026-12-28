@@ -3,7 +3,7 @@
 Python 모듈에서 `from app.contracts import Task, Scope` 형태로 가져옵니다.
 Pydantic 모델로 데이터 형식을 검증합니다.
 
-치과 예약 변경과 건강검진 신규 예약의 [공통 규격 초안](notification-contracts.md)과 [예약 인터페이스와 가상 대역](notification-contracts.md#예약-인터페이스와-가상-대역)은 팀 검토용입니다. 가상 제공자를 주입한 테스트에서 [제안 접수와 복원](reusable-actions.md#제안-접수와-복원)부터 [종료 판정과 결과 갱신](reusable-actions.md#종료-판정과-결과-갱신)까지 연결합니다. [승인 후 실행](reusable-actions.md#승인-후-전화와-일정-변경)과 [알림 인계](reusable-actions.md#알림-인계와-제안-해결)는 제공자를 각각 지정합니다. 기본 공용 API에는 제안 확인과 예약 승인 목록을 등록하지 않습니다.
+공용 서버는 [본인의 일정](developer-api.md#개인-일정과-마감)을 기준으로 [알림과 제안](notification-contracts.md#앱과-서버의-http-약속)을 접수합니다. [승인과 결과](reusable-actions.md#제안-접수와-복원)는 실행 기록과 연결합니다. [KAT 예약 문의](kat-calls.md#예약-제안에서-가능한-시간만-문의하기)는 사용자가 승인한 시간 문의만 허용합니다. 예약 확정과 캘린더 변경은 [공통 규격 시험](notification-contracts.md#예약-인터페이스와-가상-대역)에서 구분해 다룹니다.
 
 다른 업무를 추가할 때는 [어디까지 재사용할지](reusable-actions.md) 먼저 확인합니다. 모델이 선택한 도구를 기존 승인 그래프에서 실행하고, 원본 대조가 필요한 경우 `ResourceActions`로 한 번만 전송합니다.
 

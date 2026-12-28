@@ -193,9 +193,10 @@ def test_shared_keys_isolate_and_restore_approval(
         tablet = {"X-API-Key": issue(default)["api_key"]} | v2
         other = {"X-API-Key": issue(default, "dev2")["api_key"]} | v2
         paths = default.get(SCHEMA_PATH).raise_for_status().json()["paths"]
-        assert {CHECK, PENDING}.isdisjoint(paths)
-        assert default.get(PENDING, headers=phone).status_code == 404
-        assert default.post(proposal, headers=phone, json=body()).status_code in (404, 405)
+        # 공용 API의 계약은 고정이다. 이 구성에는 실제 일정 저장소가 없다.
+        assert {CHECK, PENDING} <= paths.keys()
+        assert default.get(PENDING, headers=phone).status_code == 503
+        assert default.post(proposal, headers=phone, json=body()).status_code == 503
 
     # 키 DB에 적용한 마이그레이션의 제안 표를 사용한다. 요청의 소유자는 키 인증으로만 정한다.
     options = scenario_options(engine, scene)
