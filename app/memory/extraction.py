@@ -155,17 +155,22 @@ async def extract(
     now = now.astimezone(SEOUL)
     # 모델에 보내는 번호는 1부터다. 번호로 records의 위치를 찾는다.
     usable = [i for i, m in enumerate(records) if is_active(m, now)]
-    sent = {}
+    sent: Sequence[int] = ()
 
     async def messages():
         nonlocal sent
-        allowed = await live.positions() if live else range(len(records))
-        sent = {n: i for n, i in enumerate(usable, 1) if i in allowed}
-        request = {
-            "today": korean_day(now.date()),
-            "message": message,
-            "memories": [{"id": n, "text": records[i].text} for n, i in sent.items()],
-        }
+        allowed = await live.positions() if live else None
+        memories = [
+            {"id": n, "text": records[i].text}
+            for n, i in enumerate(usable, 1)
+            if allowed is None or i in allowed
+        ]
+        sent = (
+            range(1, len(usable) + 1)
+            if len(memories) == len(usable)
+            else [row["id"] for row in memories]
+        )
+        request = {"today": korean_day(now.date()), "message": message, "memories": memories}
         return [
             SystemMessage(EXTRACT_PROMPT),
             HumanMessage(json.dumps(request, ensure_ascii=False, separators=(",", ":"))),
@@ -213,7 +218,9 @@ async def extract(
             )
         )
     # 부탁받지 않은 삭제는 하지 않는다. 달라진 말은 예전 말과 함께 남긴다.
-    forget = sorted({sent[n] for n in found.forget if n in sent})
-    if not found.asked:
+    if found.asked and found.forget:
+        requested = set(found.forget)
+        forget = [usable[n - 1] for n in sent if n in requested]
+    else:
         forget = []
     return Changes(remember, forget, found.asked, sensitive)

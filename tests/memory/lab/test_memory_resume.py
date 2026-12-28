@@ -163,6 +163,66 @@ def test_busy_retry_keeps_original_ids(server, monkeypatch, role, delete):
     asyncio.run(scenario())
 
 
+def test_busy_retry_recounts_own_text_without_redirecting_ids(server, monkeypatch):
+    async def scenario():
+        async with server.open():
+            at = END - timedelta(microseconds=1)
+            first = X.model_copy(update={"text": "가", "expires_at": END})
+            own = X.model_copy(update={"text": "나" * 4000})
+            picked, forgotten, other, last = [
+                Y.model_copy(update={"source": f"chat:{i}"}) for i in (3, 5, 6, 7)
+            ]
+            records = [first, Y, picked, own, forgotten, other, last]
+            store = await seed(server.storage.store, server.owner, *records)
+            rows = await store.load()
+            assert list(rows.values()) == records
+            attempts = {"Selection": [], "Extraction": []}
+            invalid = [1, 0, -1, 99]
+
+            class Busy(Model):
+                async def _agenerate(self, messages, *args, **kwargs):
+                    sent = attempts[self.tool]
+                    sent.append(json.loads(messages[-1].text)["memories"])
+                    if len(sent) == 1:
+                        raise BUSY
+                    if self.tool == "Selection":
+                        choice = {"ids": [3, 3, *invalid]}
+                        call = {"name": self.tool, "args": choice, "id": "c1"}
+                        return self._reply(AIMessage(content="", tool_calls=[call]))
+                    return await super()._agenerate(messages, *args, **kwargs)
+
+            # 두 요청을 모두 보낸 뒤 첫 기억이 만료되면 본인 기억이 4001자에서 4000자가 된다.
+            blocked = asyncio.Barrier(2)
+
+            async def wait(_):
+                nonlocal at
+                await blocked.wait()
+                at = END
+
+            monkeypatch.setattr(throttling, "sleep", wait)
+            async with asyncio.timeout(5):
+                turn = await use_memory(
+                    task_for(server.owner, "다섯 번째 기억은 잊어 줘"),
+                    uuid4(),
+                    Busy(forget=[5, 5, *invalid], asked=True),
+                    server.storage.store,
+                    clock=lambda: at,
+                    throttle_delays=(1,),
+                )
+            offered = [{"id": i, "text": m.text} for i, m in enumerate(records, 1)]
+            selection = [
+                item | {"source": m.source, "about_user": m.about_user}
+                for item, m in zip(offered, records, strict=True)
+            ]
+            assert attempts["Selection"] == [selection, selection[1:]]
+            assert attempts["Extraction"] == [offered, offered[1:]]
+            assert turn.context.memories == [picked, own]
+            assert "1건을 삭제했습니다" in turn.note
+            assert await store.load() == {k: m for k, m in rows.items() if m != forgotten}
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("change", ["expire", "version", "scope", "unreadable"])
 def test_change_before_approval_fails_closed(server, monkeypatch, change):
     async def scenario():

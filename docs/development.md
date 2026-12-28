@@ -284,6 +284,67 @@ uv run --locked python -S -m tools.memory_lab compare-efficiency \
 - 청구 내역에 맞춘 비용은 10억분의 1달러, 공수는 참여자별 시간을 합한 분 단위입니다. 준비와 이전은 한 번만 배분하고, 추정 비용·자동화 실행 시간을 실비·인시 대신 쓰지 않습니다. 도구는 청구 원본이나 검수 서명의 진위를 확인하지 않습니다. 입력에 대화·영수증·계정 정보는 넣지 않습니다.
 - `product.metrics`의 `tokens`, `wall_p95_us`, `billed_usd`와 `maintenance.metrics.person_minutes`에서 합계 또는 p95의 전후 값, 비율, 95% 구간, 판정과 사유를 확인합니다. 전부 `met`이면 종료 코드 0, 미달·보류·기각은 1, 잘못된 파일은 2입니다. `scope: product_and_person_minutes`는 제품 세 항목과 유지보수 공수만 뜻합니다. 개발 도구의 토큰·시간·비용이나 MC-50의 제품 합격을 판정하지 않습니다.
 
+### 개발 작업 효율 비교
+
+개발 도구의 사용량은 제품과 유지보수 공수에서 분리합니다. 세 파일 모두 `product`·`maintenance` 대신 `development`만 씁니다. 담당자가 전송 기록·청구 내역·검수 근거를 관리하고, 저장소 밖의 비교 파일에는 가상 키와 측정값만 넣습니다.
+
+아래 세 예시를 각각 `$HOME/memory-lab/`에 저장합니다. `dev-plan.json`은 작업을 담당자·문제 묶음에 연결합니다. 같은 묶음의 반복은 한 단위입니다. 위와 같은 표본 조건을 적용하므로 이 예시는 한 쌍뿐이라 보류됩니다(종료 코드 1).
+
+```json
+{
+  "conditions_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "before": "rev1", "after": "rev2", "seed": 42, "sample_validated": false,
+  "development": {"t1": "worker_problem1"}
+}
+```
+
+`dev-before.json`:
+
+```json
+{
+  "conditions_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "revision": "rev1",
+  "development": {"t1": {
+    "quality": "pass", "safe": true, "complete": true, "wall_us": 900000000,
+    "request_ledger": {"r1": 2},
+    "runs": [{"run_key": "r1", "total_requests": 2, "retries": 1, "input_tokens": 800, "output_tokens": 200}],
+    "billed_nano_usd": {"setup": 0, "migration": 0, "model": 800, "other": 200}
+  }}
+}
+```
+
+`dev-after.json`:
+
+```json
+{
+  "conditions_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "revision": "rev2",
+  "development": {"t1": {
+    "quality": "pass", "safe": true, "complete": true, "wall_us": 80000000,
+    "request_ledger": {"r2": 1},
+    "runs": [{"run_key": "r2", "total_requests": 1, "retries": 0, "input_tokens": 60, "output_tokens": 20}],
+    "billed_nano_usd": {"setup": 0, "migration": 0, "model": 60, "other": 20}
+  }}
+}
+```
+
+```bash
+python -S -m tools.memory_lab compare-efficiency \
+  --plan "$HOME/memory-lab/dev-plan.json" --before "$HOME/memory-lab/dev-before.json" \
+  --after "$HOME/memory-lab/dev-after.json"
+```
+
+- `scope`가 `development`인 결과의 `development.metrics`에서 토큰·경과 시간·실비를 봅니다. `wall_us`는 요청 접수부터 검증한 결과를 인계할 때까지입니다. 준비·대기·수정·모든 검수·복구를 포함합니다. 검수가 남았다면 `complete`는 `false`입니다.
+- 제공자나 역할에 관계없이 `runs`에 실행별 전체 사용량을 한 번씩 넣습니다. 파일 안에서 유일한 `run_key`로 독립 전송 기록인 `request_ledger`와 실패·재시도까지 대조합니다. 전송이 없고 모델 청구액도 0임을 확인한 경우에만 `"request_ledger": {}, "runs": [], "no_requests": true`를 씁니다.
+- `input_tokens`에는 캐시 읽기·쓰기 토큰을 포함합니다. 제공자가 입력 합계에서 빼고 따로 보고한 값만 한 번 더합니다. `output_tokens`에는 화면에 보이지 않는 추론 토큰까지 청구 대상인 모든 생성 토큰을 한 번씩 셉니다. 합계를 모르면 화면에 보이는 값 대신 `null`을 씁니다.
+- 추정액은 실제 청구액을 증명하지 못합니다. 모르는 청구액은 0 대신 `null`로 남깁니다. 측정이나 검수가 빠진 작업은 절감 목표를 달성한 것으로 세지 않습니다.
+
+### 개발 작업 점검 순서
+
+- PR마다 원인 하나와 담당자 한 명을 정합니다. 정상 사례와 장애 재현 사례를 짝지어 호출부까지 시험합니다. 저장을 바꾸면 재시작 뒤의 상태를, 전송을 바꾸면 마지막에 실제로 나가는 요청을 반드시 확인합니다. 실모델과 유료 검수는 전송 대상과 재시도 포함 비용 상한을 미리 승인받고 한도에서 멈춥니다.
+- 매주 환경과 입력을 고정하고 후보를 v11과 직전 정상 버전에 각각 비교합니다. 세 버전 모두 같은 필수 안전 수정을 적용합니다. 매월 쓰지 않는 경로와 의존성을 제거합니다.
+- 출시 전 격리 환경에서 백업 복원·삭제·재생을 시험하고 같은 요청을 다시 보내도 외부 작업이 중복되지 않는지 확인합니다. 장애마다 회귀 시험을 남깁니다. 되돌릴 때는 코드를 교체하고 고객이 지운 데이터는 복원하지 않습니다.
+
 ## 실제 Gmail 수집 확인 (로컬)
 개발자 컴퓨터에서 테스트 전용 Gmail 계정으로 새 메일이 Event가 되는지 확인합니다. 서버에는 아직 토큰을 저장하지 않습니다.
 
