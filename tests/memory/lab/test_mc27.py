@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -506,6 +507,41 @@ def test_restart_halfway_finishes_only_the_first_choice(
         assert texts == [m if isinstance(m, str) else m.text for m in left]
         (answer,) = [text for step, text in again.full if step == ""]
         assert counts in answer and clean(answer)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", ["none", "withdrawn", "agreed_again", "off"])
+def test_restart_stores_sensitive_words_only_under_the_same_consent(server, change):
+    at = datetime(2026, 12, 28, 9, tzinfo=UTC)
+
+    async def scenario():
+        async with server.open():
+            store = server.storage.store
+            memories = await seed(store, server.owner, X, Y)
+            await memories.decide_consent(True, at=at)
+            store.hang_delete = 1
+            words = [said("취향"), said("첫", sensitive=True)]
+            server.use(model(forget=[1], remember=words, asked=True))
+            run = server.start()
+            await poll(lambda: store.hung)
+            await stop(run, "crash")
+
+        server.use(model())
+        with server.patch.context() as patch:
+            async with server.open():
+                memories = MemoryStore(server.storage.store, server.owner)
+                if change in ("withdrawn", "agreed_again"):
+                    await memories.decide_consent(False, at=at + timedelta(minutes=1))
+                if change == "agreed_again":
+                    await memories.decide_consent(True, at=at + timedelta(minutes=2))
+                if change == "off":
+                    patch.setenv("HEARTS_MEMORY", "0")
+                result = await finish(await server.reopen(run))
+                assert result.status == TaskStatus.COMPLETED
+                texts = [m.text.split(" (")[0] for m in await server.memories()]
+        expected = {"none": [Y.text, "취향", "첫"], "off": [Y.text]}
+        assert texts == expected.get(change, [Y.text, "취향"])
 
     asyncio.run(scenario())
 

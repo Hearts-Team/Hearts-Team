@@ -11,7 +11,7 @@ from uuid import UUID
 
 from langchain_core.language_models import BaseChatModel
 from langgraph.store.base import BaseStore
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.contracts import Context, Memory, Task, TaskSource
 from app.core.budget import BudgetExceeded
@@ -19,7 +19,7 @@ from app.core.usage import log_phase
 
 from .extraction import SEOUL, extract
 from .retrieval import build_context
-from .store import MemoryStore
+from .store import MemoryStore, SensitiveConsent
 
 logger = logging.getLogger(__name__)
 # 안내에는 처리 종류와 건수만 넣는다. 기억의 글을 넣으면 방금 지운 말이 모델과 실행 기록에 남는다.
@@ -49,6 +49,7 @@ RESULTS = (
     " 기억 {}건은 지우지 못했습니다.",
     " 기억 {}건을 저장했습니다.",
     " 기억 {}건은 저장했는지 확인하지 못했습니다.",
+    " 민감정보 {}건은 저장에 동의했는지 확인되지 않아 저장하지 않았습니다.",
 )
 RESULT_FORMAT = re.compile(
     re.escape(RESULT_NOTE)
@@ -70,6 +71,11 @@ class MemoryPlan(BaseModel):
     remember: list[Memory]
     forget: list[str]
     asked: bool
+    # 본인의 민감정보. 고를 때의 동의인 consent가 저장할 때도 유효해야 저장한다.
+    sensitive: list[Memory] = Field(default_factory=list)
+    consent: SensitiveConsent | None = None
+    # 동의가 없어 sensitive에도 넣지 않은 민감정보의 건수
+    withheld: int = 0
 
 
 class Turn(NamedTuple):
@@ -129,7 +135,7 @@ async def use_memory(
     # 취소되면 둘 다 멈춘 뒤에 돌아간다.
     context, plan = await asyncio.gather(
         selecting,
-        _choose(task.goal, run_id, records, model, now, throttle_delays, save),
+        _choose(task.goal, run_id, memories, records, model, now, throttle_delays, save),
         return_exceptions=True,
     )
     if isinstance(plan, BaseException):
@@ -152,6 +158,7 @@ async def use_memory(
 async def _choose(
     message: str,
     run_id: UUID,
+    memories: MemoryStore,
     records: dict[str, Memory],
     model: BaseChatModel,
     now: datetime,
@@ -159,6 +166,14 @@ async def _choose(
     save: Callable[[MemoryPlan | None, str | None], Awaitable[None]] | None,
 ) -> MemoryPlan | None:
     """저장하고 지울 것을 고른다. 고르지 못했으면 None이다."""
+    consent = None
+    try:
+        # 고르는 동안 한 동의를 이번 말에 적용하지 않도록 먼저 읽는다.
+        consent = await memories.consent()
+    except Exception as exc:
+        # 민감정보만 저장하지 않는다. 다른 말과 잊어 달라는 부탁은 그대로 처리한다.
+        logger.warning("민감정보 동의 확인 실패 (%s)", type(exc).__name__)
+    agreed = consent is not None and consent.agreed
     try:
         changes = await extract(
             message,
@@ -173,9 +188,12 @@ async def _choose(
             remember=changes.remember,
             forget=[order[i] for i in changes.forget],
             asked=changes.asked,
+            sensitive=changes.sensitive if agreed else [],
+            consent=consent if agreed and changes.sensitive else None,
+            withheld=0 if agreed else len(changes.sensitive),
         )
         # 지운 뒤 다시 고르면 같은 번호가 다른 기억을 가리킨다. 저장하지 못하면 바꾸지 않는다.
-        if save and (plan.remember or plan.forget):
+        if save and (plan.remember or plan.sensitive or plan.forget):
             await save(plan, None)
     except BudgetExceeded:
         raise
@@ -197,19 +215,27 @@ async def apply_plan(
     if plan.forget:
         with log_phase("memory_write"):
             keys = await memories.forget(plan.forget)
-    saved = 0
-    if plan.remember:
+    saved, withheld = 0, plan.withheld
+    if plan.remember or plan.sensitive:
         try:
             with log_phase("memory_write"):
                 for memory in plan.remember:
                     await memories.remember(run_id, [memory])
                     saved += 1
+                for memory in plan.sensitive:
+                    if plan.consent and await memories.remember_sensitive(
+                        run_id, memory, plan.consent
+                    ):
+                        saved += 1
+                    else:
+                        withheld += 1
         except Exception as exc:
             logger.warning("기억 저장 실패 (%s)", type(exc).__name__)
     if not plan.asked:
         return "", keys
-    if not plan.remember and not plan.forget:
+    unconfirmed = len(plan.remember) + len(plan.sensitive) + plan.withheld - saved - withheld
+    counts = (len(keys), len(plan.forget) - len(keys), saved, unconfirmed, withheld)
+    if not any(counts):
         return NOTHING_NOTE, keys
-    counts = (len(keys), len(plan.forget) - len(keys), saved, len(plan.remember) - saved)
     done = "".join(line.format(n) for line, n in zip(RESULTS, counts, strict=True) if n)
     return RESULT_NOTE + done, keys
