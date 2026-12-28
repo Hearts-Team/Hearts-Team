@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from app.contracts import PreferenceAnswer
+from app.contracts import Memory, PreferenceAnswer
 from app.main import create_app
 from app.memory.extraction import SEOUL
 from app.memory.personalization import remember_answer
@@ -215,6 +215,21 @@ def test_nothing_is_saved_while_memory_is_off(database, monkeypatch):
             patch.setenv("HEARTS_MEMORY", "0")
             assert client.post(ANSWERS, json=body("first", FIRST)).status_code == 404
         assert shown(client) == {}
+
+
+def test_a_late_upload_does_not_look_newer_than_what_was_said_later(database):
+    async def say_later(storage):
+        said = Memory(text="오늘은 새로운 곳에 가고 싶어", source="chat", about_user=True)
+        await MemoryStore(storage.store, ME).remember(uuid4(), [said], said_at=SECOND)
+
+    async def newest_last(storage):
+        return [m.text for m in (await MemoryStore(storage.store, ME).load()).values()]
+
+    with local_client() as client:
+        on_server(client, say_later)
+        # 연결이 끊긴 동안 앱에 남아 있던 답이다.
+        send(client, "first", FIRST)
+        assert on_server(client, newest_last) == [USUAL, "오늘은 새로운 곳에 가고 싶어"]
 
 
 def test_another_owner_does_not_see_or_replace_the_answer(monkeypatch):

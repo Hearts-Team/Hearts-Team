@@ -119,7 +119,11 @@ async def remember_answer(
             # 시각이 같은 다른 답은 먼저 저장한 쪽을 남긴다. 다시 보낸 요청이 결과를 뒤집지 않는다.
             if any(at <= other for other in times.values()):
                 return False
-            saved = await memories.remember(uuid5(answer.question_id, at.isoformat()), [memory])
+            # 늦게 올라온 답이 그사이 대화에서 한 말보다 최신으로 보이지 않게 고른 시각으로 정렬한다.
+            result = await memories.remember(
+                uuid5(answer.question_id, at.isoformat()), [memory], said_at=min(at, now)
+            )
+            saved = result.count
         older = [key for key, other in times.items() if other < at]
         if len(await memories.forget(older)) != len(older):
             raise RuntimeError("이전 답을 지웠는지 확인하지 못했습니다.")

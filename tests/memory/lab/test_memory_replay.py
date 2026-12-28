@@ -37,11 +37,18 @@ def test_replaying_the_saved_plan_does_not_undo_a_later_deletion(server):
         async with server.open():
             store = server.storage.store
             found = await mc.seed(store, server.owner, mc.Y)
-            store.hang_put = PHRASE
+            remember = MemoryStore.remember
+
+            async def stop_after_commit(self, *args):
+                await remember(self, *args)
+                await store.hang()
+
+            server.patch.setattr(MemoryStore, "remember", stop_after_commit)
             server.use(mc.model(remember=[said(PHRASE)], asked=True))
             run = runs.Run(PHRASE + ". 기억해 줘", "bedrock", server.owner, storage=server.storage)
             await mc.poll(lambda: store.hung)
             await run.suspend()
+            server.patch.setattr(MemoryStore, "remember", remember)
             record = json.loads(await server.record(run))
             assert record["memory_note"] is None
             (remembered,) = record["memory_plan"]["remember"]
@@ -101,17 +108,17 @@ def test_delayed_write_cannot_revive_a_deleted_memory(server, after_commit):
             await a.remember(event, [mc.X])
             (key,) = await a.load()
             started, resume = asyncio.Event(), asyncio.Event()
-            put = a.store.aput
+            remember = a.remember
 
-            async def delayed(*args, **kwargs):
+            async def delayed(*args):
                 if after_commit:
-                    await put(*args, **kwargs)
+                    await remember(*args)
                 started.set()
                 await resume.wait()
                 if not after_commit:
-                    await put(*args, **kwargs)
+                    await remember(*args)
 
-            server.patch.setattr(a.store, "aput", delayed)
+            server.patch.setattr(a, "remember", delayed)
             async with asyncio.timeout(5):
                 task = asyncio.create_task(a.remember(event, [mc.X]))
                 await started.wait()

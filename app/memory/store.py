@@ -5,11 +5,11 @@ import hashlib
 from collections.abc import Collection, Iterable
 from contextlib import nullcontext
 from datetime import UTC, datetime
-from typing import Self
+from typing import NamedTuple, Self
 from uuid import UUID, uuid4, uuid5
 from weakref import WeakValueDictionary
 
-from langgraph.store.base import BaseStore, GetOp
+from langgraph.store.base import BaseStore, GetOp, PutOp
 from langgraph.store.postgres.aio import AsyncPostgresStore
 from psycopg import AsyncConnection
 from psycopg.rows import tuple_row
@@ -23,6 +23,9 @@ NO_LIMIT = 2**31 - 1
 CONSENT_KEY = "sensitive"
 # 민감정보는 저장 키로 구분한다. Memory에 필드를 더하면 이전 버전이 그 사용자의 기억을 모두 읽지 못한다.
 SENSITIVE = "sensitive:"
+# 처리 중인 요청의 표시. 처리를 마친 표시와 해시가 다르고, 처리를 마치면 지운다.
+STARTED = ":start"
+FORGETTING = ":forget"
 
 
 class SensitiveConsent(BaseModel):
@@ -118,6 +121,26 @@ async def _lock_key(conn: AsyncConnection, prefix: str, key: str) -> None:
     )
 
 
+def _request_key(request_id: UUID, stage: str = "") -> str:
+    return _marker_key(f"{request_id}{stage}")
+
+
+class Receipt(NamedTuple):
+    """같은 요청을 전에 받았는지. 실행 기록이 사라져도 남는다."""
+
+    done: bool
+    # 지우기 시작했다. 다시 받아도 지울 기억을 새로 고르지 않는다.
+    forgot: bool
+    # 처음 받은 시각
+    said_at: datetime
+
+
+class Saved(NamedTuple):
+    count: int
+    # 동의가 유효하지 않아 저장하지 않은 민감정보의 건수
+    refused: int
+
+
 class AlreadyForgotten(Exception):
     """이 실행의 이 말은 다른 실행에서 이미 지웠다."""
 
@@ -137,6 +160,34 @@ class MemoryPostgresStore(AsyncPostgresStore):
             return await super().adelete(namespace, key)
         await self._write_memory(namespace, key, None)
 
+    async def put_memory(
+        self,
+        conn: AsyncConnection,
+        namespace,
+        key: str,
+        value: dict,
+        said_at: datetime | None = None,
+    ) -> bool:
+        """열린 트랜잭션에서 한 건을 쓴다. 키를 먼저 잠가야 하며, 이미 잊은 말이면 쓰지 않는다."""
+        written = await conn.execute(
+            # 한 트랜잭션의 now()는 모두 같다. 말한 순서대로 읽도록 문장마다 다른 시각을 남긴다.
+            "INSERT INTO store (prefix, key, value, created_at, updated_at) "
+            "SELECT %s, %s, %s, COALESCE(%s::timestamptz, clock_timestamp()), clock_timestamp() "
+            "WHERE NOT EXISTS "
+            "(SELECT 1 FROM store WHERE prefix=%s AND key=%s) "
+            "ON CONFLICT (prefix, key) DO UPDATE SET value=EXCLUDED.value, "
+            "updated_at=EXCLUDED.updated_at, ttl_minutes=NULL, expires_at=NULL",
+            (
+                ".".join(namespace),
+                key,
+                Jsonb(value),
+                said_at,
+                ".".join(_forgotten(namespace)),
+                _marker_key(key),
+            ),
+        )
+        return written.rowcount == 1
+
     async def _write_memory(self, namespace, key, value):
         prefix = ".".join(namespace)
         marker = ".".join(_forgotten(namespace))
@@ -150,15 +201,7 @@ class MemoryPostgresStore(AsyncPostgresStore):
                 )
                 await conn.execute("DELETE FROM store WHERE prefix=%s AND key=%s", (prefix, key))
                 return
-            written = await conn.execute(
-                "INSERT INTO store (prefix, key, value) "
-                "SELECT %s, %s, %s WHERE NOT EXISTS "
-                "(SELECT 1 FROM store WHERE prefix=%s AND key=%s) "
-                "ON CONFLICT (prefix, key) DO UPDATE SET value=EXCLUDED.value, "
-                "updated_at=now(), ttl_minutes=NULL, expires_at=NULL",
-                (prefix, key, Jsonb(value), marker, _marker_key(key)),
-            )
-            if not written.rowcount:
+            if not await self.put_memory(conn, namespace, key, value):
                 raise AlreadyForgotten
 
 
@@ -177,6 +220,7 @@ class MemoryStore:
         )
         self.namespace = ("memories", *owner)
         self.consent_namespace = ("memory_consent", *owner)
+        self.received_namespace = ("received", *owner)
 
     def _guard(self, key: str):
         if getattr(self.store, "atomic_memory_writes", False):
@@ -203,7 +247,8 @@ class MemoryStore:
                 query += f"AND CASE WHEN {_VALID_END} THEN (value->>'expires_at')::timestamptz > %s ELSE true END "
                 args.append(at)
             if keys is None:
-                query += "ORDER BY created_at, updated_at DESC"
+                # 한 메시지의 기억은 created_at이 같다. 저장한 순서가 말한 순서다.
+                query += "ORDER BY created_at, updated_at"
             async with pool.connection() as conn, conn.cursor(row_factory=tuple_row) as cursor:
                 await cursor.execute(query, args)
                 return await cursor.fetchall()
@@ -300,67 +345,125 @@ class MemoryStore:
                 )
         return decided
 
-    async def remember(self, run_id: UUID, memories: Iterable[Memory]) -> int:
-        """같은 실행의 같은 말은 한 번만 저장하고, 이미 지운 말을 뺀 처리 건수를 반환한다."""
-        saved = 0
-        for memory in memories:
-            key = str(uuid5(run_id, memory.text))
-            async with self._guard(key):
-                if not getattr(self.store, "atomic_memory_writes", False):
-                    (marker,) = await self.store.abatch(
-                        [GetOp(_forgotten(self.namespace), _marker_key(key), False)]
-                    )
-                    if marker is not None:
-                        continue
-                try:
-                    await self.store.aput(
-                        self.namespace, key, memory.model_dump(mode="json"), index=False, ttl=None
-                    )
-                except AlreadyForgotten:
-                    continue
-                saved += 1
-        return saved
-
-    async def remember_sensitive(
-        self, run_id: UUID, memory: Memory, consent: SensitiveConsent
-    ) -> bool:
-        """consent가 지금도 유효한 동의일 때만 저장한다. 철회한 뒤 다시 동의했으면 다른 동의다."""
-        if not consent.agreed:
-            return False
-        key = f"{SENSITIVE}{uuid5(run_id, memory.text)}"
-        value, expected = memory.model_dump(mode="json"), consent.model_dump(mode="json")
+    async def receive(self, request_id: UUID, said_at: datetime) -> Receipt:
+        """처음 받은 요청이면 받은 시각을 남긴다. 처리에 실패해 다시 받아도 그 시각을 쓴다."""
+        done, started, forgetting = (
+            _request_key(request_id, stage) for stage in ("", STARTED, FORGETTING)
+        )
         pool = getattr(self.store, "conn", None)
         if pool is None:
-            saved = self.store.get(self.consent_namespace, CONSENT_KEY)
-            if (
-                saved is None
-                or saved.value != expected
-                or self.store.get(_forgotten(self.namespace), _marker_key(key))
-            ):
-                return False
-            self.store.put(self.namespace, key, value, index=False)
-            return True
+            found = {
+                key: item.created_at
+                for key in (done, started, forgetting)
+                if (item := self.store.get(self.received_namespace, key))
+            }
+            if not found:
+                self.store.put(self.received_namespace, started, {}, index=False)
+                self.store.get(self.received_namespace, started).created_at = said_at
+        else:
+            prefix = ".".join(self.received_namespace)
+            async with pool.connection() as conn, conn.transaction():
+                await conn.execute(
+                    "INSERT INTO store (prefix, key, value, created_at) "
+                    "SELECT %s, %s, '{}'::jsonb, %s "
+                    "WHERE NOT EXISTS (SELECT 1 FROM store WHERE prefix=%s AND key=%s) "
+                    "ON CONFLICT DO NOTHING",
+                    (prefix, started, said_at, prefix, done),
+                )
+                rows = await conn.execute(
+                    "SELECT key, created_at FROM store WHERE prefix=%s AND key = ANY(%s)",
+                    (prefix, [done, started, forgetting]),
+                )
+                found = {row["key"]: row["created_at"] for row in await rows.fetchall()}
+        return Receipt(
+            done in found, forgetting in found, found.get(done) or found.get(started) or said_at
+        )
+
+    async def start_forgetting(self, request_id: UUID) -> None:
+        key = _request_key(request_id, FORGETTING)
+        await self.store.aput(self.received_namespace, key, {}, index=False, ttl=None)
+
+    async def remember(
+        self,
+        run_id: UUID,
+        memories: Iterable[Memory],
+        sensitive: Iterable[Memory] = (),
+        consent: SensitiveConsent | None = None,
+        request_id: UUID | None = None,
+        said_at: datetime | None = None,
+    ) -> Saved:
+        """한 메시지의 기억을 모두 저장하거나 하나도 저장하지 않는다.
+
+        같은 실행의 같은 말은 한 번만 저장한다. 이미 지운 말은 뺀다. sensitive는 consent가 지금도
+        유효한 동의일 때만 저장한다. 철회한 뒤 다시 동의했으면 다른 동의다.
+        request_id를 주면 처리 중 표시를 마친 표시로 함께 바꾼다. said_at은 요청을 받은 시각이다. 늦게
+        저장해도 그사이 고쳐 말한 내용보다 앞에 오도록 저장한 시각 대신 이 시각으로 정렬한다.
+        """
+        said_at = said_at or datetime.now(UTC)
+        sensitive = list(sensitive)
+        rows = {str(uuid5(run_id, m.text)): m.model_dump(mode="json") for m in memories}
+        private = {
+            f"{SENSITIVE}{uuid5(run_id, m.text)}": m.model_dump(mode="json")
+            for m in (sensitive if consent and consent.agreed else ())
+        }
+        expected = consent.model_dump(mode="json") if private else None
+        refused = len(sensitive)
+        pool = getattr(self.store, "conn", None)
+        if pool is None:
+            # 메모리 저장소는 확인부터 저장까지 다른 작업에 양보하지 않는다.
+            if private:
+                chosen = self.store.get(self.consent_namespace, CONSENT_KEY)
+                if chosen and chosen.value == expected:
+                    rows |= private
+                    refused = 0
+            marker = _forgotten(self.namespace)
+            puts = [
+                PutOp(self.namespace, key, value, False)
+                for key, value in rows.items()
+                if self.store.get(marker, _marker_key(key)) is None
+            ]
+            saved = len(puts)
+            if request_id:
+                puts.append(PutOp(self.received_namespace, _request_key(request_id), {}, False))
+            dated = list(puts)
+            if request_id:
+                puts += [
+                    PutOp(self.received_namespace, _request_key(request_id, stage), None)
+                    for stage in (STARTED, FORGETTING)
+                ]
+            await self.store.abatch(puts)
+            for put in dated:
+                # 메모리 저장소는 저장한 시각만 남기므로 저장한 항목의 시각을 바꾼다.
+                self.store.get(put.namespace, put.key).created_at = said_at
+            return Saved(saved, refused)
         async with pool.connection() as conn, conn.transaction():
-            await _lock_key(conn, ".".join(self.namespace), key)
-            # 확인과 저장을 한 문장으로 한다. FOR SHARE는 저장이 끝날 때까지 철회를 기다리게 한다.
-            written = await conn.execute(
-                "INSERT INTO store (prefix, key, value) "
-                "SELECT %s, %s, %s FROM store WHERE prefix = %s AND key = %s AND value = %s "
-                "AND NOT EXISTS (SELECT 1 FROM store WHERE prefix=%s AND key=%s) "
-                "FOR SHARE "
-                "ON CONFLICT (prefix, key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-                (
-                    ".".join(self.namespace),
-                    key,
-                    Jsonb(value),
-                    ".".join(self.consent_namespace),
-                    CONSENT_KEY,
-                    Jsonb(expected),
-                    ".".join(_forgotten(self.namespace)),
-                    _marker_key(key),
-                ),
-            )
-            return written.rowcount == 1
+            # 같은 말을 동시에 저장하는 요청끼리 서로 기다리지 않도록 같은 순서로 잠근다.
+            for key in sorted(rows | private):
+                await _lock_key(conn, ".".join(self.namespace), key)
+            if private:
+                # FOR SHARE는 저장이 끝날 때까지 철회를 기다리게 한다.
+                agreed = await conn.execute(
+                    "SELECT 1 FROM store WHERE prefix=%s AND key=%s AND value=%s FOR SHARE",
+                    (".".join(self.consent_namespace), CONSENT_KEY, Jsonb(expected)),
+                )
+                if await agreed.fetchone():
+                    rows |= private
+                    refused = 0
+            saved = 0
+            for key, value in rows.items():
+                saved += await self.store.put_memory(conn, self.namespace, key, value, said_at)
+            if request_id:
+                prefix = ".".join(self.received_namespace)
+                await conn.execute(
+                    "INSERT INTO store (prefix, key, value, created_at) "
+                    "VALUES (%s, %s, '{}'::jsonb, %s) ON CONFLICT DO NOTHING",
+                    (prefix, _request_key(request_id), said_at),
+                )
+                stages = [_request_key(request_id, stage) for stage in (STARTED, FORGETTING)]
+                await conn.execute(
+                    "DELETE FROM store WHERE prefix=%s AND key = ANY(%s)", (prefix, stages)
+                )
+        return Saved(saved, refused)
 
     async def forget(self, keys: Iterable[str]) -> list[str]:
         """지워진 것이 확인된 키만 반환한다. 지워졌는지 확인할 수 없으면 예외가 난다."""

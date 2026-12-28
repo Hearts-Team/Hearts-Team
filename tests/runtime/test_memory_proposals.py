@@ -186,7 +186,7 @@ def test_only_the_users_own_ordinary_memories_are_sent(lab):
             await one.remember(said("민수는 회를 못 먹어", about_user=False))
             consent = await one.memories.decide_consent(True, at=NOW)
             health = said("나는 땅콩 알레르기가 있어")
-            assert await one.memories.remember_sensitive(uuid4(), health, consent)
+            assert await one.memories.remember(uuid4(), [], [health], consent) == (1, 0)
             await one.remember(said("지난주까지만 채식", expires_at=NOW))
             assert not (await one.read()).checking
             assert one.model.sent == []

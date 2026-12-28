@@ -250,6 +250,8 @@ class RunRecord(BaseModel):
     memory_note: str | None = None
     # 기억을 바꾸기 직전에 저장한다. 처리 결과가 나오면 비운다.
     memory_plan: conversation.MemoryPlan | None = None
+    # 요청을 받은 시각. 재시작한 뒤에도 "이번 주"를 말한 날로 계산한다. 이전 기록에는 없다.
+    received_at: datetime | None = None
     search: web_search.SearchPreview | None = None
     # 기존 승인 대기 기록에는 표시 정보가 없다.
     previews: RunPreviews = Field(default_factory=RunPreviews)
@@ -483,6 +485,7 @@ class Run:
         run_id = prior[0] if prior else uuid4()
         self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
         self.request_id = request_id
+        self.received_at = conversation.now()
         if not learn:
             # 서버가 쓴 문장을 사용자의 말로 기억하지 않는다. 기억을 골라 쓰는 일은 그대로 한다.
             self.memory_note = ""
@@ -531,6 +534,7 @@ class Run:
         self.trace: RunTrace | None = None
         self.memory_note: str | None = None
         self.memory_plan: conversation.MemoryPlan | None = None
+        self.received_at: datetime | None = None
         self.voice_character = voice_character
         self.lookups: list[Lookup] = []
         self.approval: Approval | None = None
@@ -641,6 +645,7 @@ class Run:
         run.waiting = record.waiting
         run.memory_note = conversation.safe_note(record.memory_note)
         run.memory_plan = record.memory_plan
+        run.received_at = record.received_at
         if record.trace is not None:
             run.trace = run._trace(record.trace)
         return run
@@ -1110,6 +1115,7 @@ class Run:
             usage_key_id=self.usage_key_id,
             memory_note=self.memory_note,
             memory_plan=self.memory_plan,
+            received_at=self.received_at,
         )
 
     async def _save_memory(self, plan: conversation.MemoryPlan | None, note: str | None) -> None:
@@ -1128,7 +1134,11 @@ class Run:
             # 구버전의 미완료 저장은 삭제와 구별할 수 없다. 요청한 삭제만 끝낸다.
             plan = plan.model_copy(update={"remember": [], "sensitive": []})
         memories = MemoryStore(self.storage.store, self.task.scope)
-        note, _ = await conversation.apply_plan(plan, self.id, memories)
+        said_at = self.received_at or self.trace.started_at
+        if self.request_id:
+            # 다시 받은 실행이 중단됐을 수 있다. 처음 받은 시각을 쓴다.
+            said_at = (await memories.receive(self.request_id, said_at)).said_at
+        note, _ = await conversation.apply_plan(plan, self.id, memories, self.request_id, said_at)
         if legacy and not plan.forget:
             note = conversation.UNKNOWN_NOTE
         await self._save_memory(None, note)
@@ -1663,6 +1673,8 @@ class Run:
                         model,
                         self.storage.store,
                         note=self.memory_note,
+                        request_id=self.request_id,
+                        said_at=self.received_at or self.trace.started_at,
                         save=self._save_memory,
                         throttle_delays=BEDROCK_THROTTLE_DELAYS,
                         read_only=read_only,
