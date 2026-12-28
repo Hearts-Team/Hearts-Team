@@ -1033,6 +1033,7 @@ def memories(playground):
         "lost": set(),
         "holding": set(),
         "held": [],
+        "refused": None,
     }
     unavailable = {"status": 503, "json": {"detail": "확인하지 못했습니다."}}
 
@@ -1049,6 +1050,20 @@ def memories(playground):
             found = len(left) < len(server["items"])
             server["items"] = left
             return {"status": 204} if found else {"status": 404, "json": {}}
+        if method == "PUT":
+            for item in server["items"]:
+                if path.endswith(item["memory_id"]):
+                    if refused := server["refused"]:
+                        return {"status": refused[0], "json": {"detail": refused[1]}}
+                    day = item["text"].removeprefix(item["content"])
+                    text = data["text"].strip()
+                    item |= {
+                        "memory_id": item["memory_id"] + "-edited",
+                        "text": text + day,
+                        "content": text,
+                    }
+                    return {"json": item}
+            return {"status": 404, "json": {}}
         return {"json": {"items": server["items"]}}
 
     def handle(route):
@@ -1080,6 +1095,7 @@ def saved(memory_id, text, *, sensitive=False, expires_at=None):
     return {
         "memory_id": memory_id,
         "text": text,
+        "content": text.split(" (2026")[0],
         "about_user": True,
         "sensitive": sensitive,
         "expires_at": expires_at,
@@ -1241,7 +1257,7 @@ def test_unanswered_delete_does_not_block_the_screen_forever(memories):
     }""")
     server["holding"].add(("DELETE", "/runs/memory/m1"))
     with page.expect_request("**/runs/memory/m1"):
-        panel.locator("li").get_by_role("button").click()
+        panel.locator("li").get_by_role("button", name="삭제").click()
     page.keyboard.press("Escape")
     opener.click()
     expect(panel).to_contain_text("동의 여부를 불러오는 중입니다")
@@ -1300,7 +1316,7 @@ def test_failed_delete_is_not_reported_after_withdrawal_removed_the_memory(memor
     page.get_by_role("button", name="기억", exact=True).click()
     panel = page.get_by_role("dialog")
     with page.expect_request("**/runs/memory/m1"):
-        panel.locator("li").get_by_role("button").click()
+        panel.locator("li").get_by_role("button", name="삭제").click()
     panel.get_by_role("button", name="동의 철회").click()
     expect(panel).to_contain_text("민감정보는 남아 있지 않습니다")
     deletes.pop().fulfill(status=503, json={})
@@ -1373,7 +1389,7 @@ def test_memories_show_plain_text_and_delete_only_after_confirmation(memories):
     expect(rows.first).to_contain_text("<b>가상</b> 일정")
     assert panel.evaluate("element => element.scrollWidth <= element.clientWidth")
 
-    remove = rows.first.get_by_role("button")
+    remove = rows.first.get_by_role("button", name="삭제")
     page.once("dialog", lambda dialog: dialog.dismiss())
     remove.click()
     assert not server["sent"]
@@ -1385,14 +1401,104 @@ def test_memories_show_plain_text_and_delete_only_after_confirmation(memories):
     server["failing"].clear()
     remove.click()
     expect(rows).to_have_count(2)
-    expect(rows.first.get_by_role("button")).to_be_focused()
+    expect(rows.first.get_by_role("button", name="삭제")).to_be_focused()
     # 다른 탭에서 먼저 지웠으면 404가 온다.
     server["items"] = server["items"][:1]
-    rows.last.get_by_role("button").click()
+    rows.last.get_by_role("button", name="삭제").click()
     expect(rows).to_have_count(1)
-    rows.last.get_by_role("button").click()
+    rows.last.get_by_role("button", name="삭제").click()
     expect(panel).to_contain_text("저장된 기억이 없습니다")
     assert not server["items"]
+
+
+def test_memory_is_edited_in_place(memories):
+    from playwright.sync_api import expect
+
+    page, server = memories
+    day = " (2026-12-24 목요일에 한 말)"
+    server["items"] = [saved("m1", "<b>가상</b> 일정" + day), saved("m2", "가상 취향")]
+    page.get_by_role("button", name="기억", exact=True).click()
+    panel = page.get_by_role("dialog")
+    rows = panel.locator("li")
+    rows.first.get_by_role("button", name="고치기").click()
+    text = panel.get_by_label("고칠 글")
+    # 날짜는 서버가 다시 붙이므로 입력란에 넣지 않는다.
+    expect(text).to_have_value("<b>가상</b> 일정")
+    expect(text).to_be_focused()
+    expect(rows.first).to_contain_text("되돌릴 수 없습니다")
+    save = panel.get_by_role("button", name="저장", exact=True)
+    expect(save).to_be_disabled()
+    text.fill("   ")
+    expect(save).to_be_disabled()
+    panel.get_by_role("button", name="취소").click()
+    expect(rows.first.get_by_role("button", name="고치기")).to_be_focused()
+    assert not server["sent"]
+
+    rows.first.get_by_role("button", name="고치기").click()
+    text.fill("<i>바꾼</i> 일정")
+    # 저장하지 못한 이유를 보여 주고 쓰던 글을 남긴다.
+    server["refused"] = (409, "민감정보 기억에 동의한 뒤 다시 저장해 주세요.")
+    save.click()
+    expect(rows.first).to_contain_text("동의한 뒤 다시 저장해 주세요")
+    expect(text).to_have_value("<i>바꾼</i> 일정")
+    expect(text).to_be_focused()
+    assert panel.evaluate("element => element.scrollWidth <= element.clientWidth")
+    server["refused"] = None
+    save.click()
+    expect(rows.first).to_contain_text("<i>바꾼</i> 일정" + day)
+    expect(rows).to_have_count(2)
+    expect(panel).to_contain_text("기억을 고쳤습니다")
+    expect(rows.first.get_by_role("button", name="고치기")).to_be_focused()
+    # 고친 뒤 바뀐 ID로 다시 고친다.
+    rows.first.get_by_role("button", name="고치기").click()
+    text.fill("또 바꾼 일정")
+    save.click()
+    expect(rows.first).to_contain_text("또 바꾼 일정")
+
+
+def test_unconfirmed_edit_is_not_reported_as_saved_or_refused(memories):
+    from playwright.sync_api import expect
+
+    page, server = memories
+    server["items"] = [saved("m1", "가상 일정"), saved("m2", "가상 취향")]
+    page.get_by_role("button", name="기억", exact=True).click()
+    panel = page.get_by_role("dialog")
+    rows = panel.locator("li")
+    rows.first.get_by_role("button", name="고치기").click()
+    panel.get_by_label("고칠 글").fill("바꾼 일정")
+    save = panel.get_by_role("button", name="저장", exact=True)
+
+    def lose(route):
+        # 서버에는 저장됐지만 응답을 받지 못했다.
+        server["items"][0] = saved("m9", "바꾼 일정")
+        route.abort()
+
+    page.route("**/runs/memory/m1", lose)
+    save.click()
+    expect(rows.first).to_contain_text("고쳤는지 확인하지 못했습니다")
+    page.unroute("**/runs/memory/m1", lose)
+    # 다시 저장하면 서버에 실제로 남은 목록을 보여 준다.
+    save.click()
+    expect(panel).to_contain_text("이미 고쳤거나 지웠거나")
+    expect(rows).to_have_count(2)
+    expect(rows.first).to_contain_text("바꾼 일정")
+    expect(panel.get_by_label("고칠 글")).to_have_count(0)
+
+
+def test_memories_are_read_only_while_the_server_does_not_remember(memories):
+    from playwright.sync_api import expect
+
+    page, server = memories
+    server["items"] = [saved("m1", "가상 일정")]
+    page.route(
+        "**/config",
+        lambda route: route.fulfill(json={"default_mode": "mock", "memory_enabled": False}),
+    )
+    reload_playground(page)
+    page.get_by_role("button", name="기억", exact=True).click()
+    row = page.get_by_role("dialog").locator("li")
+    expect(row.get_by_role("button", name="삭제")).to_be_visible()
+    expect(row.get_by_role("button", name="고치기")).to_have_count(0)
 
 
 def test_failed_memory_list_is_not_shown_as_empty(memories):

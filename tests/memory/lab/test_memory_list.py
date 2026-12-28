@@ -1,6 +1,7 @@
-"""사용자는 자기 기억만 보고 하나씩 지운다. 실제 모델을 호출하지 않는다."""
+"""사용자는 자기 기억만 보고 하나씩 고치거나 지운다. 실제 모델을 호출하지 않는다."""
 
 import asyncio
+import json
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -8,11 +9,14 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage
 
 from app.contracts import Memory
+from app.core import gateway
 from app.main import create_app
 from app.memory.conversation import use_memory
-from app.memory.store import MemoryStore
+from app.memory.extraction import Judgement
+from app.memory.store import ConsentRequired, MemoryStore
 from app.playground import scope_for
 from tests.memory.test_conversation import Script, task_for
 from tests.runtime.api_helpers import HOST, local_client, shared_proxy, web
@@ -101,6 +105,7 @@ def test_only_the_chosen_memory_is_deleted(database):
         assert set(items[SEAT.text]) == {
             "memory_id",
             "text",
+            "content",
             "about_user",
             "sensitive",
             "expires_at",
@@ -207,3 +212,215 @@ def test_one_user_cannot_see_or_delete_the_memories_of_another(monkeypatch):
         assert client.delete(url, headers=web("dev2")).status_code == 204
         assert list(shown(client, headers=web("dev1")).values()) == [mine]
         assert shown(client, headers=web("dev2")) == {}
+
+
+class Judge(Script):
+    """고친 글을 대본대로 분류한다."""
+
+    sensitive: bool = False
+    about_user: bool = True
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.seen.append(json.loads(messages[-1].text))
+        if self.errors and (error := self.errors.pop(0)):
+            raise error
+        args = {"about_user": self.about_user, "sensitive": self.sensitive}
+        call = {"name": self.tool, "args": args, "id": "c1"}
+        return self._reply(AIMessage(content="", tool_calls=[call]))
+
+
+@pytest.fixture
+def judge(monkeypatch):
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    model = Judge(seen=[], errors=[])
+    monkeypatch.setattr(gateway, "build", lambda role, routes: model)
+    return model
+
+
+def put(client, item, text, **kwargs):
+    return client.put(f"{PATH}/{item['memory_id']}", json={"text": text}, **kwargs)
+
+
+async def records(storage, owner):
+    return await MemoryStore(storage.store, owner).load()
+
+
+def test_edit_replaces_the_words_and_keeps_everything_else(database, judge):
+    day = " (2026-12-24 목요일에 한 말)"
+    until = datetime.now(UTC) + timedelta(days=3)
+    old = Memory(text="회의는 오전이 좋아" + day, source="game:7@1", expires_at=until)
+    with local_client() as client:
+        on_server(client, save, ME, SEAT, old, FRIEND)
+        before = shown(client)
+        assert before[old.text]["content"] == "회의는 오전이 좋아"
+        event = asyncio.Event()
+        client.app_state["storage"].widget_events[ME] = event
+
+        response = put(client, before[old.text], "  회의는 오후가 좋아\n")
+        assert response.status_code == 200, response.text
+        new = "회의는 오후가 좋아" + day
+        # 모델에는 고친 글만 보낸다.
+        assert judge.seen == [{"text": "회의는 오후가 좋아"}]
+        assert event.is_set()
+        after = shown(client)
+        assert list(after) == [FRIEND.text, new, SEAT.text]
+        assert after[new] == response.json()
+        assert after[new]["memory_id"] != before[old.text]["memory_id"]
+        assert after[new]["about_user"] and not after[new]["sensitive"]
+        (saved,) = [m for m in on_server(client, records, ME).values() if m.text == new]
+        assert saved == old.model_copy(update={"text": new, "about_user": True})
+        assert on_server(client, answered_with, ME) == {SEAT.text, new, FRIEND.text}
+        # 응답을 잃고 다시 보내도 두 번 저장하지 않는다.
+        assert put(client, before[old.text], "회의는 오후가 좋아").status_code == 404
+        # 바뀐 것이 없으면 모델을 부르지 않는다.
+        assert put(client, after[new], "회의는 오후가 좋아").json() == after[new]
+        assert len(judge.seen) == 1
+
+    if database:
+        with local_client() as client:
+            assert shown(client) == after
+
+
+def test_the_first_run_cannot_bring_the_old_words_back(database, judge):
+    run_id = uuid4()
+
+    async def replay(storage):
+        await MemoryStore(storage.store, ME).remember(run_id, [SEAT])
+
+    with local_client() as client:
+        on_server(client, replay)
+        assert put(client, shown(client)[SEAT.text], "복도 자리가 좋아").status_code == 200
+        on_server(client, replay)
+        assert list(shown(client)) == ["복도 자리가 좋아"]
+
+
+def test_sensitive_words_need_consent_and_follow_withdrawal(database, judge):
+    judge.sensitive = True
+
+    async def decide(storage, agreed):
+        await MemoryStore(storage.store, ME).decide_consent(agreed, at=datetime.now(UTC))
+
+    with local_client() as client:
+        on_server(client, save, ME, SEAT, FRIEND)
+        item = shown(client)[SEAT.text]
+        response = put(client, item, HEALTH.text)
+        assert response.status_code == 409 and "땅콩" not in response.text
+        assert shown(client)[SEAT.text] == item
+
+        on_server(client, decide, True)
+        assert put(client, item, HEALTH.text).json()["sensitive"]
+        assert list(shown(client)) == [FRIEND.text, HEALTH.text]
+        # 민감하지 않게 고친 글은 동의를 철회해도 남는다.
+        judge.sensitive = False
+        assert not put(client, shown(client)[HEALTH.text], SEAT.text).json()["sensitive"]
+        judge.sensitive = True
+        assert put(client, shown(client)[FRIEND.text], HEALTH.text).status_code == 200
+        on_server(client, decide, False)
+        assert list(shown(client)) == [SEAT.text]
+
+
+@pytest.mark.parametrize("text", ["", "   ", "가" * 4001, "비밀번호는 hunter2!야"])
+def test_refused_words_are_not_sent_or_saved(database, judge, text):
+    with local_client() as client:
+        on_server(client, save, ME, SEAT)
+        item = shown(client)[SEAT.text]
+        response = put(client, item, text)
+        assert response.status_code == 422, response.text
+        assert not judge.seen
+        assert shown(client) == {SEAT.text: item}
+
+
+def test_nothing_changes_when_the_edit_cannot_be_judged(database, judge, monkeypatch):
+    with local_client() as client:
+        on_server(client, save, ME, SEAT)
+        item = shown(client)[SEAT.text]
+        judge.errors[:] = [RuntimeError(HEALTH.text)]
+        response = put(client, item, HEALTH.text)
+        assert response.status_code == 503 and "땅콩" not in response.text
+        assert shown(client) == {SEAT.text: item}
+
+        async def slow(text, usage):
+            await asyncio.sleep(5)
+
+        with monkeypatch.context() as patch:
+            patch.setattr("app.memory.router.judge", slow)
+            patch.setattr("app.memory.router.JUDGE_TIMEOUT", 0.01)
+            assert put(client, item, HEALTH.text).status_code == 503
+        assert shown(client) == {SEAT.text: item}
+
+        seen = len(judge.seen)
+        with monkeypatch.context() as patch:
+            patch.setattr("app.runtime.runs.MAX_ACTIVE", 0)
+            assert put(client, item, "복도 자리가 좋아").status_code == 429
+            patch.setenv("HEARTS_MEMORY", "0")
+            assert put(client, item, "복도 자리가 좋아").status_code == 409
+        assert len(judge.seen) == seen
+        # 실패한 요청이 실행 한도를 계속 차지하지 않는다.
+        for i in range(10):
+            judge.errors[:] = [RuntimeError()]
+            assert put(client, item, f"자리 {i}").status_code == 503
+        assert put(client, item, "복도 자리가 좋아").status_code == 200
+
+
+@pytest.mark.parametrize("change", ["delete", "edit", "withdraw"])
+def test_a_change_during_the_judgement_wins(database, judge, monkeypatch, change):
+    with local_client() as client:
+        on_server(client, save, ME, FRIEND)
+        on_server(client, save_sensitive, ME, HEALTH)
+        item = shown(client)[HEALTH.text]
+        memories = MemoryStore(client.app_state["storage"].store, ME)
+
+        async def meanwhile(text, usage):
+            (key,) = [k for k, m in (await memories.load()).items() if m.text == HEALTH.text]
+            if change == "delete":
+                await memories.forget([key])
+            elif change == "edit":
+                consent = await memories.consent()
+                other = HEALTH.model_copy(update={"text": "나는 새우 알레르기가 있어"})
+                await memories.replace(key, other, sensitive=True, consent=consent)
+            else:
+                await memories.decide_consent(False, at=datetime.now(UTC))
+            return Judgement(about_user=True, sensitive=True)
+
+        monkeypatch.setattr("app.memory.router.judge", meanwhile)
+        response = put(client, item, "나는 호두 알레르기가 있어")
+        assert response.status_code == (409 if change == "withdraw" else 404)
+        left = ["나는 새우 알레르기가 있어"] if change == "edit" else []
+        assert list(shown(client)) == [*left, FRIEND.text]
+
+
+def test_an_edit_and_a_withdrawal_at_once_leave_no_sensitive_memory(database):
+    async def race(storage):
+        memories = MemoryStore(storage.store, ME)
+        for _ in range(20):
+            consent = await memories.decide_consent(True, at=datetime.now(UTC))
+            await memories.remember(uuid4(), [SEAT])
+            (key,) = await memories.load()
+            changed, _ = await asyncio.gather(
+                memories.replace(key, HEALTH, sensitive=True, consent=consent),
+                memories.decide_consent(False, at=datetime.now(UTC)),
+                return_exceptions=True,
+            )
+            left = await memories.load()
+            if isinstance(changed, ConsentRequired):
+                # 저장하지 않았으면 옛 글이 그대로 남는다.
+                assert left == {key: SEAT}
+            else:
+                assert isinstance(changed, str) and left == {}
+            await memories.forget(left)
+
+    with local_client() as client:
+        on_server(client, race)
+
+
+def test_one_user_cannot_edit_the_memory_of_another(monkeypatch, judge):
+    monkeypatch.delenv("RUNTIME_DATABASE_URL", raising=False)
+    monkeypatch.delenv("BEDROCK_PROJECT_ID", raising=False)
+    proxy = shared_proxy(monkeypatch)
+    with TestClient(create_app(), base_url=f"http://{HOST}", headers=proxy) as client:
+        on_server(client, save, scope_for("basic", "dev2"), SEAT)
+        (yours,) = shown(client, headers=web("dev2")).values()
+        assert put(client, yours, "바꾼 글", headers=web("dev1")).status_code == 404
+        assert put(client, yours, "바꾼 글", headers={"X-Hearts-User": "dev2"}).status_code == 403
+        assert not judge.seen
+        assert list(shown(client, headers=web("dev2")).values()) == [yours]
