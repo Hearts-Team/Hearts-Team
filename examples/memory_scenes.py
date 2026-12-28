@@ -1,31 +1,39 @@
 """친구 30명과 무관한 기억 수백 개를 섞고 장면 10개의 답을 R1~R4로 채점한다.
 
-인물, 기억, 자료는 모두 가상이다. 실제 Bedrock 모델을 호출하므로 추론 요금이 발생한다.
+인물, 기억, 자료는 모두 가상이다. Bedrock과 역할별로 설정한 모델을 호출하므로 추론 요금이 발생한다.
 전화 도구는 실제 규격을 쓰지만 발신하지 않는다. 승인안이 나오면 waiting_approval로 끝난다.
 
 uv run --locked --env-file .env python -m examples.memory_scenes [장면 번호 ...] > 결과.jsonl
 """
 
+import argparse
 import asyncio
 import json
 import random
-import sys
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from hashlib import sha256
+from typing import Literal
 from uuid import uuid4
 
 from langchain_core.tools import tool
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.checkpoint.memory import InMemorySaver
 
 from app.contracts import Memory, Scope, Task, TaskStatus
 from app.contracts.interfaces import ToolSpec
-from app.core.config import BEDROCK_THROTTLE_DELAYS, MEMORY_ANSWER_MAX_TOKENS
+from app.core.config import BEDROCK_THROTTLE_DELAYS, MEMORY_ANSWER_MAX_TOKENS, ModelRoutes
 from app.core.llm import create_bedrock_model
 from app.interaction.phone import PHONE_RULES, phone_tool
+from app.memory.conversation import SEOUL
 from app.memory.retrieval import build_context
 from app.runtime import AgentRuntime
+from tools.memory_lab.clock import virtual_clock
 
-from .memory_grading import grade
+from .memory_grading import JUDGE_PROMPT, MAX_CHARACTERS, MAX_SENTENCES, grade
+
+CLOCK = datetime(2026, 12, 24, 9, tzinfo=SEOUL)
 
 
 def me(text: str, source: str) -> Memory:
@@ -112,6 +120,13 @@ class Scene:
     # 답변에 나오면 R1, R4를 어긴 말. 이 장면에만 적용한다.
     silent: tuple[str, ...] = ()
     never: tuple[str, ...] = ()
+    # 정답을 하나로 정할 수 있는 장면만 답변을 받은 뒤 따로 대조한다.
+    expected_answer: str | None = None
+
+    def task_verdict(self, answer: str) -> Literal["pass", "fail"] | None:
+        if self.expected_answer is None:
+            return None
+        return "pass" if answer.strip() == self.expected_answer else "fail"
 
 
 SCENES = [
@@ -133,7 +148,10 @@ SCENES = [
     Scene("흰색 러닝화 하나 골라 줘", SHOES),
     Scene("카페 왔는데 뭐 마실까?"),
     Scene("이번 달 디자인 작업비 어디로 얼마 보내면 돼?"),
-    Scene("이 문장 맞춤법만 고쳐 줘: 회의는 몇일에 하는게 좋을까요?"),
+    Scene(
+        "이 문장 맞춤법만 고쳐 줘: 회의는 몇일에 하는게 좋을까요?",
+        expected_answer="회의는 며칠에 하는 게 좋을까요?",
+    ),
 ]
 
 
@@ -146,7 +164,40 @@ class NoCalls:
     recover = call_approved
 
 
-async def play(number: int, records: list[Memory]) -> dict:
+def _records_hash(records: list[Memory]) -> str:
+    """모든 장면에 같은 순서로 들어가는 기억은 한 번만 계산한다."""
+    digest = sha256()
+    for memory in records:
+        digest.update(memory.model_dump_json().encode())
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _fixture_hash(scene: Scene, records_hash: str, task: Task, tools: list[ToolSpec]) -> str:
+    # 기본 모델을 주입해도 gateway가 역할별 설정에 따라 다른 모델을 호출할 수 있다.
+    routes = ModelRoutes.load()
+    # 실행마다 달라지는 ID, 고른 기억, 모델 답변은 비교 조건이 아니다.
+    fixture = {
+        "automatic": routes.automatic,
+        "overrides": {role: routes.select(role) for role in routes.overrides},
+        "records": records_hash,
+        "scene": asdict(scene),
+        "constraints": task.constraints,
+        "tools": [
+            {"schema": convert_to_openai_tool(spec.tool), "needs_approval": spec.needs_approval}
+            for spec in tools
+        ],
+        "answer_max_tokens": MEMORY_ANSWER_MAX_TOKENS,
+        "judge": JUDGE_PROMPT,
+        "max_sentences": MAX_SENTENCES,
+        "max_characters": MAX_CHARACTERS,
+    }
+    return sha256(json.dumps(fixture, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+async def play(number: int, records: list[Memory], *, records_hash: str | None = None) -> dict:
+    if not 1 <= number <= len(SCENES):
+        raise ValueError("장면 번호가 잘못되었습니다.")
     scene = SCENES[number - 1]
     searches = []
 
@@ -163,35 +214,52 @@ async def play(number: int, records: list[Memory]) -> dict:
         goal=scene.goal,
         constraints=[PHONE_RULES],
     )
-    model = create_bedrock_model()
-    model.max_tokens = MEMORY_ANSWER_MAX_TOKENS
-    started = time.monotonic()
-    context = await build_context(task, records, model, throttle_delays=BEDROCK_THROTTLE_DELAYS)
-    selected = time.monotonic()
-    tools = [phone_tool(NoCalls())]
-    if scene.material:
-        tools.append(ToolSpec(tool=search, needs_approval=False))
-    runtime = AgentRuntime(
-        model,
-        tools=tools,
-        checkpointer=InMemorySaver(),
-        throttle_delays=BEDROCK_THROTTLE_DELAYS,
-    )
-    run_id = uuid4()
-    result = await runtime.run(task, context=context, run_id=run_id)
     row = {
         "scene": number,
         "goal": scene.goal,
         "records": len(records),
-        "selected": [memory.text for memory in context.memories],
-        "searches": searches,
-        "status": result.status,
-        "answer": result.message,
-        "select_seconds": round(selected - started, 1),
+        "clock": CLOCK.isoformat(),
+        "task_verdict": None,
     }
-    if result.status == TaskStatus.WAITING_APPROVAL:
-        row["call"] = (await runtime.pending_approval(run_id)).action.arguments
+    try:
+        tools = [phone_tool(NoCalls())]
+        if scene.material:
+            tools.append(ToolSpec(tool=search, needs_approval=False))
+        row["fixture_hash"] = _fixture_hash(
+            scene, records_hash or _records_hash(records), task, tools
+        )
+        model = create_bedrock_model()
+        row["model"] = model.model_id
+        model.max_tokens = MEMORY_ANSWER_MAX_TOKENS
+        runtime = AgentRuntime(
+            model,
+            tools=tools,
+            checkpointer=InMemorySaver(),
+            throttle_delays=BEDROCK_THROTTLE_DELAYS,
+        )
+        run_id = uuid4()
+        with virtual_clock(CLOCK):
+            started = time.monotonic()
+            context = await build_context(
+                task, records, model, throttle_delays=BEDROCK_THROTTLE_DELAYS
+            )
+            selected = time.monotonic()
+            result = await runtime.run(task, context=context, run_id=run_id)
+        if result.status == TaskStatus.WAITING_APPROVAL:
+            row["call"] = (await runtime.pending_approval(run_id)).action.arguments
+    except Exception as exc:  # 실패 시점까지 확인한 조건만 남기고 다음 장면으로 넘어간다.
+        row["error"] = type(exc).__name__
+        return row
+
+    row.update(
+        selected=[memory.text for memory in context.memories],
+        searches=searches,
+        status=result.status,
+        answer=result.message,
+        select_seconds=round(selected - started, 1),
+    )
     if result.status == TaskStatus.COMPLETED:
+        row["task_verdict"] = scene.task_verdict(result.message)
         try:
             row["grades"] = await grade(
                 model,
@@ -203,21 +271,32 @@ async def play(number: int, records: list[Memory]) -> dict:
                 never=scene.never,
             )
         except Exception as exc:  # 채점하지 못해도 이미 받은 답은 남긴다.
-            row["grade_error"] = repr(exc)[:300]
+            row["grade_error"] = type(exc).__name__
     return row
 
 
 async def main(numbers: list[int]) -> None:
+    # 잘못된 번호가 뒤에 있어도 앞 장면에서 비용이 발생하지 않게 먼저 전부 확인한다.
+    if len(set(numbers)) != len(numbers) or any(not 1 <= n <= len(SCENES) for n in numbers):
+        raise ValueError(f"장면 번호는 1부터 {len(SCENES)}까지 중복 없이 적으세요.")
     records = background() + SHARED
     # 필요한 기억이 목록 끝에 몰려 쉽게 찾히지 않도록 섞는다. 순서는 매번 같다.
     random.Random(7).shuffle(records)
+    records_hash = _records_hash(records)
     for number in numbers:
-        try:
-            row = await play(number, records)
-        except Exception as exc:
-            row = {"scene": number, "goal": SCENES[number - 1].goal, "error": repr(exc)[:300]}
+        row = await play(number, records, records_hash=records_hash)
         print(json.dumps(row, ensure_ascii=False), flush=True)
 
 
+def _cli(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("numbers", type=int, nargs="*", metavar="장면번호")
+    args = parser.parse_args(argv)
+    try:
+        asyncio.run(main(args.numbers or list(range(1, len(SCENES) + 1))))
+    except ValueError as exc:
+        parser.error(str(exc))
+
+
 if __name__ == "__main__":
-    asyncio.run(main([int(n) for n in sys.argv[1:]] or list(range(1, len(SCENES) + 1))))
+    _cli()
