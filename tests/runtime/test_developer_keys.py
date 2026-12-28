@@ -313,7 +313,9 @@ def test_public_schema_only_describes_developer_routes(client, proxy):
     assert not any("key" in name.lower() for name in doc["components"]["schemas"])
     assert client.get("/api/config").status_code == 401
     post = public["/api/runs"]["post"]
-    assert post["requestBody"]["content"]["application/json"]["example"]["mode"] == "mock"
+    example = post["requestBody"]["content"]["application/json"]["example"]
+    assert example["message"] and "mode" not in example
+    assert "비용" in doc["info"]["description"]
     voice = schemas["StartRun"]["properties"]["voice"]
     assert voice["type"] == "boolean" and voice["default"] is False
     character = schemas["StartRun"]["properties"]["voice_character"]

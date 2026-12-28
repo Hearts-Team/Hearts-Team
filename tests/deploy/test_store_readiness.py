@@ -11,6 +11,7 @@ from app import deploy_check
 from app.core.budget import DailyLimit, Reservation
 from app.core.developer_keys import keys
 from app.core.key_usage import Counts, UsageLedger, today
+from app.proactivity.store import metadata, receipts
 
 
 @pytest.fixture
@@ -22,6 +23,8 @@ def shared(monkeypatch, tmp_path):
     monkeypatch.setenv("HEARTS_LLM_BACKGROUND_USD", "0")
     engine = sa.create_engine(f"sqlite:///{tmp_path / 'keys.sqlite'}")
     keys.create(engine)
+    metadata.create_all(engine)
+    monkeypatch.setattr(deploy_check, "booking_database", lambda: engine)
     monkeypatch.setattr(deploy_check, "key_database", lambda: engine)
     return engine, path
 
@@ -49,11 +52,15 @@ def test_zero_budget_preserves_spend_holds_and_usage(shared, capsys):
     assert "DEPLOY_CHECK_OK" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("stage", ["key_database", "budget_ledger", "usage_ledger"])
+@pytest.mark.parametrize(
+    "stage", ["key_database", "booking_database", "budget_ledger", "usage_ledger"]
+)
 def test_unavailable_store_fails_without_details(shared, stage):
     engine, path = shared
     if stage == "key_database":
         keys.drop(engine)
+    elif stage == "booking_database":
+        receipts.drop(engine)
     elif stage == "budget_ledger":
         path.mkdir()
     else:

@@ -30,7 +30,7 @@ devices = sa.Table(
     sa.Column("user_id", sa.Uuid, nullable=False),
     sa.Column("assistant_id", sa.Uuid, nullable=False),
     sa.Column("platform", sa.Text, nullable=False),
-    sa.Column("push_token", sa.Text, nullable=False),
+    sa.Column("push_token", sa.Text),
 )
 proposals = sa.Table(
     "proactivity_proposals",
@@ -85,11 +85,42 @@ pushes = sa.Table(
 )
 
 
+receipts = sa.Table(
+    "proactivity_receipts",
+    metadata,
+    sa.Column("event_id", sa.Uuid, primary_key=True),
+    sa.Column("user_id", sa.Uuid, nullable=False),
+    sa.Column("assistant_id", sa.Uuid, nullable=False),
+    sa.Column("notification_id", sa.Uuid, nullable=False),
+    sa.Column("digest", sa.String(64), nullable=False),
+    sa.Column("occurred_at", UtcDateTime, nullable=False),
+    sa.Column("calendar_id", sa.Uuid, nullable=False),
+    sa.Column("revision", sa.Uuid, nullable=False),
+    sa.Column("periods", sa.JSON, nullable=False),
+    sa.Column("review_at", UtcDateTime),
+    sa.Column("expires_at", UtcDateTime, nullable=False),
+    sa.Index("ix_receipts_notification", "user_id", "assistant_id", "notification_id"),
+    sa.Index("ix_receipts_review", "review_at"),
+    sa.Index("ix_receipts_expiry", "expires_at"),
+)
+accepted_devices = sa.Table(
+    "proactivity_device_acceptance",
+    metadata,
+    sa.Column("user_id", sa.Uuid, primary_key=True),
+    sa.Column("assistant_id", sa.Uuid, primary_key=True),
+    sa.Column("device_id", sa.Uuid, primary_key=True),
+    sa.Column("kind", sa.Text, primary_key=True),
+    sa.Column("reference_id", sa.Uuid, primary_key=True),
+    sa.Column("result_version", sa.Integer, primary_key=True, autoincrement=False),
+    sa.Column("expires_at", UtcDateTime, nullable=False),
+)
+
+
 @dataclass(frozen=True)
 class Device:
     device_id: UUID
     platform: str
-    push_token: str = field(repr=False)
+    push_token: str | None = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -188,6 +219,18 @@ class Store:
             "push_token": registration.push_token,
         }
         with self._engine.begin() as conn:
+            # 앱 재설치 뒤 토큰만 같아도 이전 설치·소유자에게 같은 푸시를 보내지 않는다.
+            if registration.push_token:
+                if conn.dialect.name == "postgresql":
+                    token_key = sa.func.hashtextextended(registration.push_token, 1)
+                    conn.execute(sa.select(sa.func.pg_advisory_xact_lock(token_key)))
+                conn.execute(
+                    devices.delete().where(
+                        devices.c.device_id != device_id,
+                        devices.c.platform == registration.platform,
+                        devices.c.push_token == registration.push_token,
+                    )
+                )
             conn.execute(
                 _insert(conn, devices)
                 .values(device_id=device_id, **values)
