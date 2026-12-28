@@ -8,11 +8,14 @@ from uuid import uuid4
 
 import pytest
 from langchain_core.messages import AIMessage
+from langchain_core.tools import tool
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.store.postgres.aio import AsyncPostgresStore
 
 from app.contracts import ApprovalStatus, ClarificationAnswer, TaskStatus
+from app.contracts.interfaces import ToolSpec
 from app.core import throttling
+from app.core.bedrock_limiter import verify_evidence
 from app.core.config import MEMORY_ANSWER_MAX_TOKENS
 from app.memory import conversation
 from app.memory.conversation import SEOUL, use_memory
@@ -296,6 +299,107 @@ def test_old_tool_arguments_are_not_reused_but_same_user_words_survive(server):
             assert [msg["type"] for msg in final] == ["system", "human"]
             assert final[1]["content"].startswith(X.text) and wire(final).count(X.text) == 1
             assert X.source not in wire(final) and Y.text in wire(final) and "한식" in wire(final)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("role", ["", "Selection", "Extraction"])
+def test_unsent_request_drops_only_the_deleted_memory(server, role):
+    """대기 중에 X를 지워도 Y로 이어 간다. 첫 판단 전이면 도구와 승인, 재개도 그대로 된다."""
+
+    async def scenario():
+        waiting, release, sent = asyncio.Event(), asyncio.Event(), []
+
+        class Queue(Capture):
+            async def _agenerate(self, messages, *args, **kwargs):
+                if self.tool == role and not waiting.is_set():
+                    waiting.set()
+                    await release.wait()
+                    await verify_evidence()  # transmission이 SDK 호출 직전에 하는 확인
+                if self.tool == role:
+                    sent.append(messages[-1].text)
+                return await super()._agenerate(messages, *args, **kwargs)
+
+        async with server.open():
+            rows = await prepare(server)
+            script = server.use(Queue(replies=[pay_call("한식")]))
+            run = runs.Run("저녁 추천해 줘", "bedrock", server.owner, storage=server.storage)
+            async with asyncio.timeout(5):
+                await waiting.wait()
+            await forget_x(server, rows)
+            release.set()
+            await finish(run)
+            assert run.waiting
+            # forget_x가 따로 보낸 요청은 다른 모델 대역을 쓴다.
+            assert len(sent) == 1 and X.text not in sent[0] and Y.text in sent[0]
+            assert len(script.requests) == 1 and X.text not in wire(script.requests[0])
+            await run.suspend()
+        async with server.open():
+            script = server.use(Capture())
+            run = await server.reopen(run)
+            assert run.decide(ApprovalStatus.APPROVED)
+            assert (await finish(run)).status == TaskStatus.COMPLETED
+            assert server.paid == ["한식"]
+            # 처음 판단에 X가 없었으므로 도구 결과까지 이어서 본다.
+            (request,) = script.requests
+            assert [m["type"] for m in request] == ["system", "human", "ai", "tool"]
+            assert X.text not in wire(request) and Y.text in wire(request)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_finished_tool_is_not_repeated_after_its_memory_is_deleted(server, monkeypatch, reopen):
+    """도구 실행 중이나 끝난 뒤에 X를 지운다. 다음 판단에는 X에서 나온 인자와 결과도 없다."""
+
+    async def scenario():
+        started, release, reached = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        ran = []
+
+        @tool
+        async def lookup(memo: str) -> str:
+            """찾는다."""
+            ran.append(memo)
+            started.set()
+            await release.wait()
+            return "결과 " + memo
+
+        monkeypatch.setattr(
+            runs.Run, "_tools", lambda run: ([ToolSpec(tool=lookup, needs_approval=False)], [])
+        )
+        call = {"name": "lookup", "args": {"memo": X.text}, "id": "l1"}
+
+        class Stop(Capture):
+            async def _agenerate(self, messages, *args, **kwargs):
+                if reopen and not self.tool and not self.replies:
+                    reached.set()
+                    await asyncio.Future()
+                return await super()._agenerate(messages, *args, **kwargs)
+
+        async with server.open():
+            rows = await prepare(server)
+            script = server.use(Stop(replies=[AIMessage(content="", tool_calls=[call])]))
+            run = runs.Run("저녁 추천해 줘", "bedrock", server.owner, storage=server.storage)
+            async with asyncio.timeout(5):
+                await started.wait()
+                if not reopen:
+                    await forget_x(server, rows)
+                release.set()
+                if reopen:
+                    await reached.wait()
+                    await run.suspend()
+                    await forget_x(server, rows)
+            if not reopen:
+                assert (await finish(run)).status == TaskStatus.COMPLETED
+        if reopen:
+            async with server.open():
+                script = server.use(Capture())
+                run = await server.reopen(run)
+                assert (await finish(run)).status == TaskStatus.COMPLETED
+        assert ran == [X.text]
+        final = script.requests[-1]
+        assert [m["type"] for m in final] == ["system", "human"]
+        assert X.text not in wire(final) and Y.text in wire(final)
 
     asyncio.run(scenario())
 

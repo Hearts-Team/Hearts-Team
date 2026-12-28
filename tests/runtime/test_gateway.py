@@ -16,7 +16,13 @@ from langchain_core.messages import HumanMessage
 from openai import APITimeoutError, InternalServerError
 
 from app.core import budget, gateway, throttling
-from app.core.bedrock_limiter import BedrockQueueTimeout, shared_limiter
+from app.core.bedrock_limiter import (
+    BedrockQueueTimeout,
+    EvidenceChanged,
+    WaitBudget,
+    shared_limiter,
+    verify_evidence,
+)
 from app.core.budget import BudgetExceeded, Reservation
 from app.core.config import LUNA_MODEL_ID, OPENAI_MODEL_ID, ModelRole, ModelRoutes
 from app.core.pricing import PRICES
@@ -372,6 +378,52 @@ def test_structured_retry_stops_at_the_failure_limit(monkeypatch, error, attempt
         )
     assert chain.ainvoke.await_count == attempts
     assert wait.await_count == attempts - 1
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+@pytest.mark.parametrize("moment", ["before_send", "first_chunk", "end", "empty_end"])
+def test_stream_rebuilds_only_an_unsent_request(moment, fixed):
+    """전송 전에 근거가 줄면 새 입력으로 보낸다. 발화를 시작한 답은 반복하지 않는다."""
+    from langchain_core.messages import AIMessageChunk
+
+    evidence, sent, received = ["X", "Y"], [], []
+    checked = 0
+
+    async def verify():
+        nonlocal checked
+        checked += 1
+        if checked == {"before_send": 1, "first_chunk": 2, "end": 3, "empty_end": 2}[moment]:
+            evidence.remove("X")
+            raise EvidenceChanged
+
+    async def messages():
+        return list(evidence)
+
+    class Queued:
+        async def astream(self, request):
+            await verify_evidence()  # transmission이 SDK 호출 직전에 하는 확인
+            sent.append(request)
+            if moment != "empty_end":
+                yield AIMessageChunk(content="답")
+
+    async def run():
+        await gateway.stream(
+            role=ModelRole.ANSWER,
+            model=Queued(),
+            messages=["X", "Y"] if fixed else messages,
+            on_chunk=received.append,
+            delays=(0,),
+            budget=WaitBudget(verify_send=verify),
+        )
+
+    if moment == "before_send" and not fixed:
+        asyncio.run(run())
+        assert sent == [["Y"]] and len(received) == 1
+    else:
+        with pytest.raises(EvidenceChanged):
+            asyncio.run(run())
+        assert sent == ([] if moment == "before_send" else [["X", "Y"]])
+        assert len(received) == (moment == "end")
 
 
 def test_openai_stream_does_not_retry_after_first_chunk():

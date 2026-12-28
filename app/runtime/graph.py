@@ -114,7 +114,12 @@ def _stop_reason(message: AIMessage) -> str | None:
     return metadata.get("stopReason")
 
 
+MEMORY_FAILED = "기억을 확인하지 못해 답변을 멈췄어요. 다시 시도해 주세요."
+
+
 def model_failure(exc: Exception, default: str) -> str:
+    if isinstance(exc, MemoryChanged):
+        return MEMORY_FAILED
     match failure_code(exc):
         case "BUDGET_EXCEEDED":
             return "모델 비용 예산을 확보하지 못해 추가 호출을 중단했습니다."
@@ -868,6 +873,9 @@ class AgentRuntime:
         async def prepare():
             records = await self.memory.refresh()
             outbound = messages
+            if self.memory.changed and len(state["messages"]) == 2:
+                # 모델의 답이 아직 없다. 지운 기억에서 나온 판단도 없으므로 그 기억만 빼고 시작한다.
+                self.memory.accept_current()
             if self.memory.changed:
                 # 모델이 기억을 도구 인자나 관찰에 복사했을 수 있다. 부분 삭제하지 않는다.
                 # 사용자 원문과 직접 입력한 답만 되살려 답변 전용으로 다시 구성한다.
@@ -1118,6 +1126,9 @@ class AgentRuntime:
         }
         if terra_from is not None:
             update["terra_from"] = terra_from
+        if self.memory and len(state["messages"]) == 2:
+            # 첫 판단 전에 뺀 기억을 재개할 때 다시 근거로 삼지 않는다.
+            update["memory_evidence"] = self.memory.original.model_dump(mode="json")
         if blocked:
             # 함께 요청한 도구도 실행하지 않고 완료 검토로 넘긴다.
             update["messages"].extend(
