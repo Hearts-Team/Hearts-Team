@@ -46,6 +46,7 @@ class MobileOffer(MobileSupport):
     session_id: UUID
     platform: Literal["ios", "android"]
     allowed_apps: list[AppKey] = Field(min_length=1, max_length=1)
+    cart_quantity: StrictInt | None = Field(default=None, ge=1, le=99)
 
 
 class MobileGrant(MobileSupport):
@@ -167,6 +168,7 @@ class Update(_Session):
     event_id: UUID
     kind: Literal["update"]
     text: NonBlank = Field(max_length=4000, repr=False)
+    cart_quantity: StrictInt | None = Field(default=None, ge=1, le=99)
 
 
 MobileSteer = Annotated[PauseOrResume | Update, Field(discriminator="kind")]
@@ -174,3 +176,50 @@ MobileSteer = Annotated[PauseOrResume | Update, Field(discriminator="kind")]
 
 class SteerReply(_Session):
     phase: Literal["paused", "awaiting_screen"]
+
+
+class MobileConfig(MobileSupport):
+    """서버가 채팅 전 기기 작업 분류를 제공하는지 알린다."""
+
+    routing: bool
+
+
+class PreviousRequest(Contract):
+    app: NonBlank = Field(max_length=120)
+    message: NonBlank = Field(max_length=4000, repr=False)
+
+
+class RouteRequest(Contract):
+    message: NonBlank = Field(max_length=4000, repr=False)
+    previous: PreviousRequest | None = None
+
+
+class MobileRoute(Contract):
+    """분류 결과만으로는 화면 접근이나 명령 실행 권한을 부여하지 않는다."""
+
+    kind: Literal["chat", "clarify", "device"]
+    app: str = Field(max_length=120)
+    goal: str = Field(max_length=4000, repr=False)
+    cart_quantity: StrictInt | None = Field(ge=1, le=99)
+    message: str = Field(max_length=500, repr=False)
+
+    @model_validator(mode="after")
+    def check_route(self) -> Self:
+        if self.kind == "device":
+            if (
+                not self.app.strip()
+                or self.app != self.app.strip()
+                or not self.app.isprintable()
+                or not self.goal.strip()
+                or self.message
+            ):
+                raise ValueError("앱과 목표를 확인하세요.")
+        elif (
+            self.app
+            or self.goal
+            or self.cart_quantity is not None
+            or (self.kind == "clarify" and not self.message.strip())
+            or (self.kind == "chat" and self.message)
+        ):
+            raise ValueError("채팅 또는 질문에 동작을 포함할 수 없습니다.")
+        return self

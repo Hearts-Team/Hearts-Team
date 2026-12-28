@@ -230,6 +230,12 @@ class KatBookingPhone:
         record = await self.service._add(
             binding.approval, inquiry=InquiryState(recheck=support.recheck)
         )
+        if refused := await self.service.count_dial(action.scope):
+            record.agent = None
+            record.inquiry.blocked = "denied"
+            record.error = refused
+            await self.service._save(record)
+            return _result(action, blocked="denied")
         async with record._lock:
             with log_phase("phone_dial"):
                 try:

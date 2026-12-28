@@ -5,7 +5,7 @@ from typing import Literal
 from fastapi import APIRouter, FastAPI
 from pydantic import BaseModel, Field
 
-from app.contracts.mobile_use import MobileSupport
+from app.contracts.mobile_use import MobileConfig
 
 SCHEMA_PATH = "/_hearts/openapi.json"
 DESCRIPTION = """**Authorize**에 개인 API 키 원문을 입력하세요. **Bearer**는 붙이지 않습니다.
@@ -55,7 +55,7 @@ class Config(BaseModel):
     bedrock_model: str | None
     system_prompt: str
     tools: list[ToolInfo]
-    mobile_use: MobileSupport | None = Field(default=None, exclude_if=lambda value: value is None)
+    mobile_use: MobileConfig | None = Field(default=None, exclude_if=lambda value: value is None)
     browser: BrowserConfig | None
     max_model_calls: int
     max_tool_calls: int
