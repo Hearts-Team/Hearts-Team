@@ -36,6 +36,11 @@ def main(argv: list[str] | None = None) -> int:
     compare = commands.add_parser("compare-scenes", help="장면별 판정과 실패 기준을 비교한다")
     compare.add_argument("--before", type=Path, required=True)
     compare.add_argument("--after", type=Path, required=True)
+    compare.add_argument(
+        "--fail-on-regression",
+        action="store_true",
+        help="새로 실패한 기준이나 사라진 판정이 있으면 1로 끝낸다",
+    )
 
     efficiency = commands.add_parser(
         "compare-efficiency", help="사전 계획과 두 실행의 효율을 비교한다"
@@ -79,7 +84,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "compare-scenes":
             from tools.memory_lab.scenes import compare_scenes
 
-            report = compare_scenes(args.before, args.after)
+            report = compare_scenes(
+                args.before, args.after, fail_on_regression=args.fail_on_regression
+            )
             print(json.dumps(report))
             return 1 if report["unpaired"] else 0
         else:
