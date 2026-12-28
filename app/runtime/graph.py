@@ -63,6 +63,7 @@ from app.core.usage import active_usage
 from app.memory.evidence import MemoryChanged, MemoryInput
 
 from .check_approval import SavedCandidate
+from .check_execution import CheckExecution
 from .check_interrupt import (
     FOLLOW_UP_TOOLS,
     CheckDiscard,
@@ -88,7 +89,6 @@ from .steps import ToolDispatcher, add_leaf, argument_error, pending_calls, vali
 from .trace import EventHandler, RunTrace
 
 if TYPE_CHECKING:
-    from .check_execution import CheckExecution
     from .check_tools import CheckFindings
 
 logger = logging.getLogger(__name__)
@@ -1041,8 +1041,30 @@ class AgentRuntime:
             if isinstance(message, ToolMessage) and message.status == "error":
                 return {"failure": "도구 실행에 실패해 작업을 중단했습니다."}
 
-        extra = {}
+        execution = self.check_execution
         pending = state.get("completion_review")
+        if (
+            isinstance(execution, CheckExecution)
+            and self.routes
+            and self.routes.automatic
+            and not runtime.context.recovering
+            and not runtime.context.restoring_decision
+            and not pending
+            and not state.get("failure")
+            and state.get("approval") is None
+            and state.get("clarification") is None
+            and state.get("authorized_request_ref") is None
+            and state.get("check_candidate") is None
+            and state.get("check_call_id") is None
+            and isinstance(messages[-1], ToolMessage)
+            and state.get("check_approved") == approval_receipt(execution)
+            and not pending_calls(state)
+            and execution._inquiry_needs_no_model_decision(messages[-1])
+        ):
+            # 마지막 도구 결과를 그대로 두면 _route가 완료 검토로 보낸다.
+            return {}
+
+        extra = {}
         if pending and pending["repair"]:
             hint = await self._repair_request(state, runtime.context, pending)
             if not hint:
