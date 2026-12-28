@@ -33,6 +33,7 @@ from app.contracts import (
     TaskStatus,
 )
 from app.contracts.interfaces import ToolSpec
+from app.contracts.mobile_use import MobileGrant
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import StaleProblem
 from app.core import gateway
@@ -102,6 +103,7 @@ from .clarification import public_check_question
 from .demo import DemoModel, schedule_answer, schedule_day, schedule_tool
 from .grants import select_option
 from .graph import AgentRuntime, CheckExpired, model_failure
+from .mobile import MobileSession
 from .previews import RunPreviews
 from .proposal_source import ResolvedProblem
 from .routing import calculate
@@ -198,6 +200,7 @@ class Lookup(BaseModel):
 
 class RunView(BaseModel):
     run_id: UUID
+    mobile: MobileGrant | None = Field(default=None, exclude_if=lambda value: value is None)
     task_id: UUID
     mode: Mode
     status: TaskStatus
@@ -469,6 +472,7 @@ class Run:
         request_id: UUID | None = None,
         log_key_id: UUID | None = None,
         usage_key_id: UUID | None = None,
+        mobile: MobileSession | None = None,
     ):
         task = Task(task_id=uuid4(), scope=scope, source="user", goal=message)
         # 응답과 재조회가 모두 끊긴 시도는 모델 호출 전이다. 다시 써도 한 행만 남긴다.
@@ -476,6 +480,9 @@ class Run:
         run_id = prior[0] if prior else uuid4()
         self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
         self.request_id = request_id
+        self.mobile = mobile
+        if mobile:
+            mobile.publish = self._mobile_result
         self.accepted = False
         self.log_key_id = log_key_id
         self.usage_key_id = usage_key_id
@@ -492,6 +499,7 @@ class Run:
         phone: PhoneService | None,
         storage: Storage | None,
     ) -> None:
+        self.mobile: MobileSession | None = None
         self.check: CheckState | None = None
         self.checks: CheckRequests | None = None
         self.closed_check: ClosedCheck | None = None
@@ -668,7 +676,14 @@ class Run:
                 tracker.quota_subject = QuotaSubject.key(self.usage_key_id)
                 tracker.meter = partial(self.storage.usage.record, self.usage_key_id)
             with using(tracker):
-                await self._execute()
+                if self.mobile is not None:
+                    # 기기 관찰은 일반 그래프, 기억 저장, 활동 기록과 체크포인트를 거치지 않는다.
+                    self.mobile.trace = self.trace
+                    self.accepted = True
+                    self._saved.set_result(True)
+                    await self.mobile.serve()
+                else:
+                    await self._execute()
 
         def release_slot(worker: asyncio.Task) -> None:
             # 최초 예약과 DB 재조회 후 다시 얻은 자리를 같은 순서로 반환한다.
@@ -678,6 +693,17 @@ class Run:
 
         self.worker = asyncio.create_task(execute())
         self.worker.add_done_callback(release_slot)
+
+    def _mobile_result(self, status: TaskStatus, message: str) -> None:
+        self.result = TaskResult(task_id=self.task.task_id, status=status, message=message)
+        if self.trace:
+            self.trace.finish(
+                cancelled=status == TaskStatus.CANCELLED,
+                failure="모바일 탐색 중단" if status == TaskStatus.FAILED else None,
+            )
+            # 취소나 만료 직후 도착한 모델 이벤트가 최종 실행 요약을 덮지 않도록 한다.
+            self.trace.on_event = None
+        self.changed.set()
 
     async def wait_saved(self) -> bool:
         """이번 worker의 첫 저장을 기다린다. 저장 전에 실패하거나 취소되면 False다."""
@@ -698,6 +724,8 @@ class Run:
         """미완료 실행만 확인한다. 조회 실패는 만료와 구분한다."""
         if self.expired:
             return False
+        if self.mobile is not None:
+            return True
         store = self.storage.store
         if not self.accepted or self._ending is not None:
             return True
@@ -878,6 +906,7 @@ class Run:
                 unknown=bool(self.approval and self.approval.recovery_reason == "unknown_outcome"),
             )
         return RunView(
+            mobile=self.mobile.grant if self.mobile else None,
             approval=self.approval if self.checks is None else None,
             booking_approval=current.approval if current else None,
             booking_state=booking_state,
@@ -2283,6 +2312,9 @@ class Run:
         await self._finish(TaskStatus.COMPLETED, "저장한 작업 근거를 확인했습니다.")
 
     async def cancel(self) -> None:
+        if self.mobile:
+            self.mobile.end(TaskStatus.CANCELLED, "실행을 중지했습니다.")
+            return
         if self.result is not None:
             # SSE에 공개한 결과를 바꾸거나 진행 중인 기록 정리를 중단하지 않는다.
             return
@@ -2350,6 +2382,10 @@ class Run:
     async def suspend(self) -> None:
         """서버를 종료할 때 결과를 확정하지 않고 멈춘다. 다음 시작 때 restore로 이어 간다."""
         self.suspending = True
+        if self.mobile:
+            await self.cancel()
+            await asyncio.gather(self.worker, return_exceptions=True)
+            return
         if self._cancellation is not None:
             await asyncio.shield(self._cancellation)
         if not self.accepted and self._ending is None:

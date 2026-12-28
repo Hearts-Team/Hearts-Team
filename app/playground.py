@@ -58,12 +58,13 @@ from app.interaction.computer_use.agent import WEB_DESCRIPTION
 from app.interaction.router import widget_router
 from app.interaction.widget_provider import HeartsWidgets
 from app.memory import conversation
+from app.runtime import mobile
 from app.runtime.check_requests import CheckProviders
 from app.runtime.checkpoint import RuntimeStore
 from app.runtime.clarification import QUESTION_RULES, ask_user
 from app.runtime.demo import get_schedule
 from app.runtime.graph import SYSTEM_PROMPT
-from app.runtime.router import check_router, lifespan, router
+from app.runtime.router import check_router, lifespan, mobile_router, router
 
 WEB = Path(__file__).with_name("web")
 SCOPES = UUID("7d0f5c1e-5a0b-4f0e-9b57-3c1d6d1f2a84")
@@ -197,6 +198,7 @@ def install_playground(
                 return sessions.login(request, key.id)
             request.state.log_key_id = log_key_id(key.id)
             request.state.usage_key_id = usage_id(key.id)
+            request.state.mobile_api = True
             identity = ("api", key.owner)
         elif user := request.headers.get("x-hearts-user"):
             # Nginx는 Basic 인증을 거친 경로에만 이 헤더를 설정한다.
@@ -234,7 +236,19 @@ def install_playground(
             and str(session_key_id) == team_usage_key_id
         )
         request.state.scope = scope_for(*identity)
-        return await call_next(request)
+        path = request.url.path
+        mobile_body = request.method == "POST" and (
+            path.endswith(("/mobile", "/steer")) or "x-mobile-token" in request.headers
+        )
+        if mobile_body:
+            size = request.headers.get("content-length", "")
+            if not size.isdecimal() or len(size) > 8 or int(size) > 48 * 1024:
+                return JSONResponse({"detail": "요청 크기를 확인하세요."}, status_code=413)
+        response = await call_next(request)
+        # FastAPI의 기본 오류에는 거절한 화면과 입력값이 포함될 수 있다.
+        if response.status_code == 422 and mobile_body:
+            return JSONResponse({"detail": "모바일 요청 형식을 확인하세요."}, status_code=422)
+        return response
 
     @app.middleware("http")
     async def check_access(request: Request, call_next):
@@ -299,6 +313,7 @@ def install_playground(
             "bedrock_model": model_id,
             "system_prompt": SYSTEM_PROMPT + QUESTION_RULES,
             "tools": tools,
+            "mobile_use": mobile.SUPPORT if mobile.enabled(request) else None,
             "browser": {
                 "max_steps": MAX_BROWSER_STEPS,
                 "max_model_calls": MAX_BROWSER_MODEL_CALLS,
@@ -370,6 +385,7 @@ def install_playground(
                 503: {"description": "API 키 저장소 연결 실패"},
             },
         )
+        api.include_router(mobile_router)
         api.get("/config", response_model=Config, tags=["설정"], summary="서버 설정 조회")(config)
         api.include_router(agenda.router)
         app.state.widget_provider = widget_provider
