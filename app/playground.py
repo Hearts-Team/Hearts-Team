@@ -11,7 +11,10 @@ from pathlib import Path
 from typing import Annotated
 from uuid import UUID, uuid5
 
+import httpx
 from fastapi import APIRouter, Body, FastAPI, HTTPException, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import SecretStr
@@ -20,6 +23,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.contracts import Scope
+from app.contracts.interfaces import WidgetProvider
 from app.core.config import (
     BROWSER_TIMEOUT,
     MAX_BROWSER_MODEL_CALLS,
@@ -47,15 +51,19 @@ from app.core.playground_sessions import PlaygroundSessions
 from app.core.server_logging import protect_server_logs
 from app.developer_openapi import SCHEMA_PATH, Config, developer_schema
 from app.integration import google_login
+from app.integration.connectors import schedule
 from app.integration.connectors import search as search_provider
 from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
-from app.interaction import phone, web_search
+from app.interaction import agenda, booking, phone, web_search
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_DESCRIPTION
+from app.interaction.router import widget_router
+from app.interaction.widget_provider import HeartsWidgets
 from app.memory import conversation
 from app.memory.router import router as memory_router
 from app.runtime import mobile
 from app.runtime.check_requests import CheckProviders
+from app.runtime.checkpoint import RuntimeStore
 from app.runtime.clarification import QUESTION_RULES, ask_user
 from app.runtime.demo import get_schedule
 from app.runtime.graph import SYSTEM_PROMPT
@@ -127,9 +135,14 @@ def install_openai_key(routes: APIRouter) -> None:
 
 
 def install_playground(
-    app: FastAPI, *, shared: bool, check_providers: CheckProviders | None = None
+    app: FastAPI,
+    *,
+    shared: bool,
+    check_providers: CheckProviders | None = None,
+    widget_provider: WidgetProvider | None = None,
 ) -> None:
     protect_server_logs()
+    app.state.shared = shared
     settings = KatSettings.from_env()
     app.state.phone = phone.PhoneService(KatClient(settings)) if settings else None
     if settings and settings.result_url:
@@ -155,6 +168,16 @@ def install_playground(
 
     if not shared:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
+
+    @app.exception_handler(RequestValidationError)
+    async def private_input(request: Request, exc: RequestValidationError):
+        if request.url.path.startswith(
+            ("/api/calendar/events", "/api/devices/", "/api/notifications")
+        ):
+            return JSONResponse(
+                {"detail": "일정·알림 또는 기기 입력을 확인하세요."}, status_code=422
+            )
+        return await request_validation_exception_handler(request, exc)
 
     sessions = PlaygroundSessions()
 
@@ -277,13 +300,26 @@ def install_playground(
             model_id = BedrockConfig.from_env(preset=bedrock_preset()).model_id
         except BedrockConfigError:
             model_id = None
-        tools = [{"name": get_schedule.name, "description": get_schedule.description}]
+        tools = [
+            {
+                "name": get_schedule.name,
+                "description": schedule.DESCRIPTION if shared else get_schedule.description,
+            }
+        ]
         if search_provider.provider() is not None:
             tools.append({"name": "web_search", "description": web_search.DESCRIPTION})
         if transport.enabled():
             tools.append({"name": "browser_use", "description": WEB_DESCRIPTION})
         tools.append({"name": ask_user.name, "description": ask_user.description})
+        service = (
+            getattr(request.state, "booking", None) if request.url.path == "/api/config" else None
+        )
         return {
+            "booking": {
+                "proposals": service is not None,
+                "inquiry": bool(service and service.inquiry_ready),
+                "push_platforms": sorted(service.outbox.senders) if service else [],
+            },
             "phone_enabled": settings is not None,
             "memory_enabled": conversation.enabled(),
             "shared": shared,
@@ -318,22 +354,29 @@ def install_playground(
     endpoints.include_router(memory_router)
     endpoints.include_router(router)
 
-    demo = None
-    if shared and check_providers is None:
-        from app.interaction.booking_demo import configured_demo
-
-        demo = configured_demo(scope_for, app.state.phone, shared_api=engine is not None)
-        if demo:
-            check_providers = demo.providers
-
     # 두 경로가 동일한 실행 개수 제한과 종료 처리를 공유한다.
     @asynccontextmanager
     async def playground_lifespan(app: FastAPI):
         try:
             async with AsyncExitStack() as stack:
-                if demo:
-                    await stack.enter_async_context(demo.running())
-                yield await stack.enter_async_context(lifespan(app))
+                state = await stack.enter_async_context(lifespan(app))
+                storage = state["storage"]
+                # 공용 앱에서 재시작하면 사라지는 할 일을 만들지 않는다.
+                if (
+                    engine is None
+                    or widget_provider is not None
+                    or not isinstance(storage.store, RuntimeStore)
+                ):
+                    yield state
+                else:
+                    async with httpx.AsyncClient(timeout=5, trust_env=False) as http:
+                        provider = HeartsWidgets(storage, state["runs"], http)
+                        app.state.widget_provider = provider
+                        try:
+                            yield state
+                        finally:
+                            app.state.widget_provider = None
+                            await provider.close()
         finally:
             if engine is not None:
                 await run_in_threadpool(engine.dispose)
@@ -354,13 +397,16 @@ def install_playground(
         )
         api.include_router(mobile_router)
         api.get("/config", response_model=Config, tags=["설정"], summary="서버 설정 조회")(config)
+        api.include_router(agenda.router)
+        app.state.widget_provider = widget_provider
+        api.include_router(widget_router)
         api.include_router(endpoints)
-        # 명시적으로 설정한 시연과 인증 테스트만 사용한다. 웹 세션에는 노출하지 않는다.
-        if demo:
-            api.include_router(demo.router())
         if check_providers is not None:
             app.state.check_providers = check_providers
-            api.include_router(check_router)
+        else:
+            app.state.open_booking = booking.running
+            api.include_router(booking.router)
+        api.include_router(check_router)
         routes.include_router(api)
         # 앱 시작 때 생성해 잘못된 명세는 배포 상태 검사 전에 실패시킨다.
         schema = developer_schema(api)

@@ -159,6 +159,19 @@ def test_calendar_requires_same_account_event_and_entire_verified_interval():
             assert result.result.status == TaskStatus.PARTIAL_FAILED and result.preview.notice
 
 
+def test_inquiry_without_slots_does_not_claim_a_time_was_found():
+    state, _ = approved(inquiry=True)
+    phone = state.execution.phone
+    report = phone.evidence.model_copy(update={"answer": "answered", "alternatives": ()})
+    state.execution = state.execution.model_copy(
+        update={"phone": phone.model_copy(update={"evidence": report})}
+    )
+    projected = project_result(state, TaskStatus.COMPLETED)
+    assert projected.booking.outcome == "ANSWERED"
+    assert "가능한 시각은 확인되지 않았어요" in projected.booking.summary
+    assert projected.booking.confirmed_start is None and not projected.resolve
+
+
 def test_only_matching_timely_confirmation_and_no_unpromised_calendar():
     inquiry, _ = approved(inquiry=True)
     answered = project_result(inquiry, TaskStatus.COMPLETED)

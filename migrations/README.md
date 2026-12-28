@@ -13,17 +13,21 @@
 `0001_developer_keys`를 다운그레이드하면 키 등록 정보가 삭제된다.
 일시 중지할 때는 개발자 키 DB 연결 설정을 비우고 API만 재배포한다.
 
-`0002_proactivity_store`는 제안, 휴대폰의 푸시 토큰, 보낼 알림을 담을 표를 만든다.
-공용 서버에는 아직 적용하지 않았다. 적용하기 전에 다음을 정한다.
+`0002_proactivity_store`는 기기·제안·푸시, `0003_proactivity_problems`는 제안의 원인과 보류 기록, `0004_booking_delivery`는 알림 중복 확인·재검토와 기기별 수신 접수 기록을 추가한다. 푸시를 허용하지 않은 기기는 토큰을 비워 둔다.
 
-- 백업에 데이터를 넣을지. 그대로 적용하면 토큰과 제안 문장이 [S3 백업](../docs/postgres-backup.md)에
-  들어가고, 복구할 때 해제한 기기가 되살아날 수 있다. 뺄 때는 데이터만 뺀다. 표까지 빼면 복구한 DB에
-  리비전은 적용된 것으로 남고 표는 없다.
-- 어떤 DB 계정으로 접근할지. 새 계정에 권한을 주면 백업의 복원 검증에도 그 계정을 만들어야 한다.
+### 공용 서버에 예약 문의를 반영하는 순서
 
-이 리비전을 다운그레이드하면 등록한 기기와 제안, 알림 기록이 삭제된다.
+1. 기존 개발자 키 DB와 같은 DB에 [실행 계정과 스키마](../docs/development.md#실행-상태-저장)를 준비한다. [백업 스크립트](../deploy/postgres-backup.sh)의 `runtime` 제외와 `public.proactivity_*` 데이터 제외를 먼저 반영한다. 해제한 기기, 과거 승인과 알림을 복원하지 않는다. 표 정의와 권한은 백업한다.
+2. `SELECT version_num FROM alembic_version`으로 현재 버전을 확인한다. `0001_developer_keys`라면 `uv run --locked alembic upgrade 0001_developer_keys:head --sql`로 증분 SQL을 생성한다. 이미 다른 리비전을 적용했다면 시작 버전을 해당 값으로 바꾼다. 빈 DB에서만 `uv run --locked alembic upgrade head --sql`을 쓴다.
+3. 관리자가 SQL을 검토하고 해당 DB에서 `psql -X -v ON_ERROR_STOP=1`로 적용한다. 일반 실행 계정에는 마이그레이션 권한을 주지 않는다. `0004`는 기존 `hearts_runtime` 역할이 있을 때 아래 권한을 준다. 나중에 계정을 만든 경우 관리자가 별도로 적용한다.
 
-`0003_proactivity_problems`는 제안의 원인이 된 소식과, 같은 일을 묶는 번호, 재안내 보류를 담을 열을
-더한다. 이것도 공용 서버에 적용하지 않았다. 원인 소식에는 업무명과 예약 시각이 들어 있으므로 위의 백업
-결정을 함께 따른다. 이미 있는 제안은 저마다 다른 일로 본다. 다운그레이드하면 어떤 제안이 같은 일인지와
-보류 기록이 사라진다.
+```sql
+GRANT USAGE ON SCHEMA public TO hearts_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON
+  public.proactivity_devices, public.proactivity_proposals, public.proactivity_pushes,
+  public.proactivity_receipts, public.proactivity_device_acceptance TO hearts_runtime;
+```
+
+4. 새 API 이미지의 [배포 전 검사](../app/deploy_check.py)에서 `booking_database` 통과를 확인한다. [KAT와 기기 설정](../docs/kat-calls.md#예약-제안에서-가능한-시간만-문의하기)을 적용하고 개인 키로 `GET /api/config`와 `GET /api/proposals`를 확인한다.
+
+애플리케이션을 이전 버전으로 돌릴 때는 DB를 유지한다. `0004`를 내리면 토큰 없는 등록과 접수·재검토·기기별 이력이 삭제된다. `0003`을 내리면 제안 간 관계와 보류 기록이 사라지고 `0002`를 내리면 기기·제안·푸시 기록이 삭제된다.

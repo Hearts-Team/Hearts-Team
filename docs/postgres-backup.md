@@ -5,7 +5,7 @@ SSM State Manager로 [백업 스크립트](../deploy/postgres-backup.sh)를 실�
 생성·변경 직후에도 실행합니다. EC2가 꺼져 있거나 SSM이 연결되지 않으면 백업이 누락될 수 있습니다.
 정상 실행 간격은 하루이며, 마지막 성공 이후의 데이터는 복구할 수 없습니다.
 
-- `agent` DB에서 [실행 상태](development.md#실행-상태-저장)를 담은 `runtime` 스키마를 빼고 PostgreSQL 16의 `pg_dump -Fc`로 저장합니다. DB 계정 자체와 비밀번호, 서버의
+- `agent` DB에서 [실행 상태](development.md#실행-상태-저장)를 담은 `runtime` 스키마와 기기·제안·알림을 담은 `public.proactivity_*`의 데이터를 빼고 PostgreSQL 16의 `pg_dump -Fc`로 저장합니다. DB 계정 자체와 비밀번호, 서버의
   `.env`, Nginx 설정은 포함되지 않습니다. 파일에는 개인 키 해시가 있으므로 외부에 공유하지 않습니다.
 - 비공개 S3 버킷의 `agent/` 아래에 UTC 시각과 임의 접미사를 붙여 저장합니다.
   SSE-S3 암호화와 HTTPS를 사용합니다. EC2 역할에는 새 덤프 생성과 읽기만 허용합니다.
@@ -56,7 +56,7 @@ docker exec "$target" psql -X -U agent -d agent -v ON_ERROR_STOP=1 \
   -c 'TABLE alembic_version' -c 'SET ROLE hearts_keys' -c 'SELECT count(*) FROM developer_keys'
 ```
 
-3. 기존 `runtime`이 발견되면 중단합니다. 새 스키마가 비어 있는 상태에서 백업 이후 폐기된 키를
+3. 기존 `runtime`이 발견되거나 `public.proactivity_*` 표에 데이터가 남아 있으면 중단합니다. 예약 관련 표 정의와 [실행 계정 권한](../migrations/README.md)은 유지합니다. 새 스키마가 비어 있는 상태에서 백업 이후 폐기된 키를
    대조하고 다시 비활성화합니다. 이전 승인 대기·통화 기록을 가져오지 않습니다.
 4. 새 DB에 관리자로 접속해 `\password hearts_keys`와 `\password hearts_runtime`으로 서로 다른
    비밀번호를 설정한 뒤 `ALTER ROLE hearts_keys LOGIN;`과 `ALTER ROLE hearts_runtime LOGIN;`을
