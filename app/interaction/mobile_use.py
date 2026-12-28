@@ -46,37 +46,6 @@ class Choice(BaseModel):
     message: str
 
 
-def _mock(screen: Screen, instructions: list[str], previous: dict | None) -> Choice:
-    """외부 호출 없는 확인·열기 시나리오. 가격 상한은 원 단위다."""
-    goal = instructions[0]
-    label = goal.removeprefix("확인 ").removeprefix("열기 ").strip()
-    if previous and previous["status"] == "applied":
-        item = previous["item"]
-        evidence = (item["context"] or item["label"]).split(" · ")[0]
-        matches = [e for e in screen.elements if e.role == "heading" and evidence in e.label]
-    elif goal.startswith("확인 "):
-        matches = [e for e in screen.elements if e.label == label]
-    else:
-        matches = []
-        limit = re.search(r"([\d,]+)\s*(천?)\s*원\s*이하", instructions[-1])
-        for item in screen.elements:
-            if "tap" not in item.actions or item.label != label:
-                continue
-            if limit:
-                price = re.search(r"([\d,]+)\s*원", item.context or "")
-                ceiling = int(limit[1].replace(",", "")) * (1000 if limit[2] else 1)
-                if not price or int(price[1].replace(",", "")) > ceiling:
-                    continue
-            matches.append(item)
-        if goal.startswith("열기 ") and len(matches) == 1:
-            return Choice(op="tap", target=matches[0].id, text="", direction="", message="")
-        matches = []
-    if len(matches) == 1:
-        item = matches[0]
-        return Choice(op="done", target=item.id, text="", direction="", message=item.label)
-    return Choice(op="handoff", target="", text="", direction="", message="직접 확인해 주세요.")
-
-
 async def choose(
     tracker: UsageTracker,
     instructions: list[str],
@@ -84,8 +53,6 @@ async def choose(
     screen: Screen,
     previous: dict | None,
 ) -> Choice:
-    if tracker.routes.main == "mock":
-        return _mock(screen, instructions, previous)
     data = {
         "goal": instructions[0],
         "corrections": instructions[1:],

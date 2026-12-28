@@ -20,13 +20,11 @@ from .openai_helpers import call, response
 @pytest.fixture
 def fixture():
     scene = json.loads((Path(__file__).parents[2] / "examples/mobile-use.json").read_text())
-    scene["start"].update(mode="mock", message="열기 상세 보기")
     return scene
 
 
 @pytest.fixture
-def api_client(proxy, engine, monkeypatch):
-    monkeypatch.setenv("HEARTS_MOBILE_USE", "1")
+def api_client(proxy, engine):
     with shared_client(proxy) as client:
         key = {"X-API-Key": issue(client)["api_key"]}
         yield client, key, key | {"X-Mobile-Token": str(uuid4())}
@@ -40,7 +38,7 @@ def start(client, headers, fixture):
     return "/api/runs/" + view["run_id"]
 
 
-def test_gate_and_scope(api_client, fixture, monkeypatch):
+def test_gate_and_scope(api_client, fixture):
     client, key, headers = api_client
     paths = client.get("/_hearts/openapi.json").json()["paths"]
     for name in ("mobile", "steer"):
@@ -48,15 +46,13 @@ def test_gate_and_scope(api_client, fixture, monkeypatch):
         assert any(p["name"] == "X-Mobile-Token" and p["required"] for p in op["parameters"])
     assert "mobile_use" not in client.get("/config", headers=web()).json()
     assert client.post("/runs", headers=web(), json=fixture["start"]).status_code == 404
-    monkeypatch.delenv("HEARTS_MOBILE_USE")
-    assert "mobile_use" not in client.get("/api/config", headers=key).json()
-    assert client.post("/api/runs", headers=headers, json=fixture["start"]).status_code == 404
-    monkeypatch.setenv("HEARTS_MOBILE_USE", "1")
     assert (
         client.get("/api/config", headers=key).json()["mobile_use"]
         == fixture["config"]["mobile_use"]
     )
     assert client.post("/api/runs", headers=key, json=fixture["start"]).status_code == 401
+    bad = client.post("/api/runs", headers=headers, json=fixture["start"] | {"mode": "mock"})
+    assert bad.status_code == 422
     path = start(client, headers, fixture)
     assert start(client, headers, fixture) == path
     other = headers | {"X-Mobile-Token": str(uuid4())}
@@ -91,8 +87,20 @@ def test_gate_and_scope(api_client, fixture, monkeypatch):
 
 
 @pytest.mark.parametrize("platform", ["ios", "android"])
-def test_new_goal_and_screen(api_client, fixture, platform):
+def test_new_goal_and_screen(api_client, fixture, platform, api, monkeypatch):
     client, key, headers = api_client
+    sent, replies = api
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
+    target = fixture["after"]["screen"]["elements"][0]
+    for op, item, message in [
+        ("tap", "1", ""),
+        ("tap", "2", ""),
+        ("done", target["id"], target["label"]),
+    ]:
+        replies.append(
+            response(call("Choice", op=op, target=item, text="", direction="", message=message))
+        )
     fixture["start"]["mobile"]["platform"] = platform
     path = start(client, headers, fixture)
 
@@ -121,7 +129,8 @@ def test_new_goal_and_screen(api_client, fixture, platform):
     fixture["after"]["previous"]["command_id"] = selected["command_id"]
     assert post("mobile", fixture["after"])["kind"] == "done"
     result = client.get(path, headers=headers).json()
-    assert result["status"] == "completed" and "300g" in result["message"]
+    assert result["status"] == "completed" and result["message"] == target["label"]
+    assert len(sent) == 3 and "7천 원 이하만" in json.dumps(sent[1], ensure_ascii=False)
     assert "7500원" not in str(result) and old["command_id"] not in str(result)
     assert client.get(path, headers=key).status_code == 404
     post("mobile", fixture["after"], 409)
@@ -196,7 +205,6 @@ def test_model_sdk_request(api_client, fixture, api, monkeypatch, run_logs):
     sent, replies = api
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
     monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
-    fixture["start"].pop("mode")
     choice = dict(op="tap", target="2", direction="", message="", text="")
     replies.append(response(call("Choice", **choice)))
     path = start(client, headers, fixture)

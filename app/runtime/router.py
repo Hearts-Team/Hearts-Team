@@ -365,6 +365,8 @@ async def start_run(body: StartRun, request: Request) -> RunView:
         digest = mobile.token_digest(request)
         if not digest:
             raise HTTPException(401, "기기 토큰이 필요합니다.")
+        if body.mode == "mock":
+            raise HTTPException(422, "모바일 탐색에는 실제 모델이 필요합니다.")
         if not body.request_id or body.voice:
             raise HTTPException(422, "모바일 실행에는 요청 ID와 텍스트 지시가 필요합니다.")
         session = mobile.MobileSession(body.mobile, digest, body.message)

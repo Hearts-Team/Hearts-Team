@@ -3,7 +3,6 @@
 import asyncio
 import hashlib
 import hmac
-import os
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from time import monotonic
@@ -42,7 +41,7 @@ STOP = "이 화면은 직접 확인해 주세요."
 
 
 def enabled(request: Request) -> bool:
-    return getattr(request.state, "mobile_api", False) and os.getenv("HEARTS_MOBILE_USE") == "1"
+    return getattr(request.state, "mobile_api", False)
 
 
 def token_digest(request: Request) -> bytes | None:
@@ -201,8 +200,6 @@ class MobileSession:
             call = mobile_use.choose(
                 tracker, instructions, self.grant.capabilities, screen, previous
             )
-            if tracker.routes.main == "mock":
-                return await call
             return await self.trace.invoke_model(call)
         except Exception:
             # 모델·파서 예외에 화면 내용이 포함될 수 있어 본문과 예외를 노출하지 않는다.
