@@ -1000,13 +1000,13 @@ struct RunRecord {
 
 코드로는 알 수 없는 값입니다. 확인한 사람이 결과와 날짜를 이 표에 적습니다. 서버 주소와 비밀값은 적지 않습니다.
 
-| 설정 | 확인하는 방법 |
-| --- | --- |
-| 공용 서버에서 켜진 전화, 기억, 웹 검색, 웹 탐색, 모바일 탐색, 예약 문의, 푸시와 기본 모델 | 개인 API 키로 `GET /api/config` |
-| 음성, 공공데이터, 예산, 역할별 모델, 로그 가명 | 서버의 `.env`. 값은 옮기지 않고 켜짐 여부만 적음 |
-| Bedrock의 보관 모드 | `aws bedrock get-account-data-retention --region ap-northeast-2`와 `aws bedrock get-project --project-identifier <프로젝트 ID>`. 설정하지 않았으면 모델의 기본값을 따름 |
-| Tavily의 검색어 이용 설정, ElevenLabs의 모델 개선 이용 거부 | 각 계정의 설정 화면 |
-| Exa와 KAT에 적용되는 계약 | 계정의 약관과 계약서 |
-| Nginx 로그의 보관 기간 | 서버의 로그 순환 설정 |
-| 진단 로그 전송기가 실행 중인지, 로그와 백업을 열람할 수 있는 사람 | 서버의 서비스 상태와 AWS 권한 |
-| 백업에서 기기·제안·푸시 데이터를 빼는지 | 서버에서 실제로 실행하는 백업 스크립트를 [저장소의 스크립트](../deploy/postgres-backup.sh)와 대조. 예전 스크립트는 `runtime` 스키마만 제외 |
+| 설정 | 확인하는 방법 | 결과 (확인한 날짜, 사람) |
+| --- | --- | --- |
+| 공용 서버에서 켜진 전화, 기억, 웹 검색, 웹 탐색, 모바일 탐색, 예약 문의, 푸시와 기본 모델 | 개인 API 키로 `GET /api/config` | 미확인 |
+| 음성, 공공데이터, 예산, 역할별 모델, 로그 가명 | 서버의 `.env`. 값은 옮기지 않고 켜짐 여부만 적음 | 미확인 |
+| Bedrock의 보관 모드 | `aws bedrock get-account-data-retention --region ap-northeast-2`와 `aws bedrock get-project --project-identifier <프로젝트 ID>`(AWS CLI 2.42.0 이상). 설정하지 않았으면 모델의 기본값을 따름 | 계정 `inherit`, 프로젝트(서버 역할에 허용한 프로젝트와 계정 기본 프로젝트) `inherit`라서 모델 기본값을 따른다. 기본 모델 Nova 2 Lite, Ergo, Titan은 AWS가 [입력과 출력을 보관한다고 적은 모델](https://docs.aws.amazon.com/bedrock/latest/userguide/abuse-detection.html)에 없다. 모델별 기본값은 bedrock-runtime에서 조회할 수 없다. 보관하지 않게 고정하려면 프로젝트 모드를 `none`으로 정한다. (2026-12-28, 조진근) |
+| Tavily의 검색어 이용 설정, ElevenLabs의 모델 개선 이용 거부 | 각 계정의 설정 화면 | 미확인. 계정 주인에게 요청함(#186, 2026-12-28) |
+| Exa와 KAT에 적용되는 계약 | 계정의 약관과 계약서 | 미확인 |
+| Nginx 로그의 보관 기간 | 서버의 로그 순환 설정 | 미확인 |
+| 진단 로그 전송기가 실행 중인지, 로그와 백업을 열람할 수 있는 사람 | 서버의 서비스 상태와 AWS 권한 | 미확인 |
+| 백업에서 기기·제안·푸시 데이터를 빼는지 | 서버에서 실제로 실행하는 백업 스크립트를 [저장소의 스크립트](../deploy/postgres-backup.sh)와 대조. 예전 스크립트는 `runtime` 스키마만 제외 | 미확인 |
