@@ -2,7 +2,7 @@
 
 import asyncio
 import hashlib
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from itertools import count
@@ -80,6 +80,7 @@ class CheckInputs:
     phone: BookingPhone
     permissions: Callable[[], tuple[DisclosurePermission, ...]]
     limits: CheckLimits
+    current: Callable[[], Awaitable[bool]] | None = None
 
     def __post_init__(self):
         # 원인 대조는 실행의 한도 비교보다 먼저 이뤄질 수 있다.
@@ -94,7 +95,7 @@ class CheckInputs:
 class CheckProviders:
     inputs: Callable[[Scope, UUID], CheckInputs]
     now: Callable[[], datetime]
-    mock_model: Callable[[], BaseChatModel]
+    mock_model: Callable[[], BaseChatModel] | None = None
     model_mode: Mode = "mock"
     execution: ExecutionProviders | None = None
     delivery: "DeliveryProviders | None" = None
@@ -298,10 +299,17 @@ class CheckRequests:
             )
             if self.providers.now() >= until:
                 raise StaleProblem
+
+            async def inspect():
+                # 새 접수 직전에만 원본을 검사한다. 이미 접수된 요청은 기존 실행을 돌려준다.
+                if inputs.current is not None and not await inputs.current():
+                    raise StaleProblem
+                return await inputs.proposals.inspect(scope, proposal_id)
+
             basis = await read_with_limit(
                 self.providers.now,
                 until,
-                lambda: inputs.proposals.inspect(scope, proposal_id),
+                inspect,
                 preapproval=True,
             )
         except Exception:

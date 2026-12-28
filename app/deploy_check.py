@@ -5,10 +5,11 @@ import os
 import sqlalchemy as sa
 
 from app.core.budget import check_budget_ledger
-from app.core.database import key_database
+from app.core.database import booking_database, key_database
 from app.core.developer_keys import keys
 from app.core.key_usage import UsageLedger
 from app.core.quota import QuotaSettings
+from app.proactivity.booking_store import BookingStore
 
 
 def check_key_database() -> None:
@@ -35,6 +36,12 @@ def main() -> None:
     stage = "key_database"
     try:
         check_key_database()
+        stage = "booking_database"
+        engine = booking_database()
+        try:
+            BookingStore(engine).check_setup()
+        finally:
+            engine.dispose()
         stage = "budget_config"
         settings = QuotaSettings.load(require_path=True)
         stage = "budget_ledger"
@@ -43,7 +50,7 @@ def main() -> None:
         UsageLedger().check_writable()
     except Exception:
         raise SystemExit(f"DEPLOY_CHECK_FAILED {stage}") from None
-    print("DEPLOY_CHECK_OK key_database budget_ledger usage_ledger")
+    print("DEPLOY_CHECK_OK key_database booking_database budget_ledger usage_ledger")
 
 
 if __name__ == "__main__":

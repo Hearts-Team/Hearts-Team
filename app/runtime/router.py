@@ -1,7 +1,7 @@
 """개발용 단일 프로세스의 Agent 실행 API."""
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Annotated
@@ -64,18 +64,23 @@ async def lifespan(app: FastAPI):
     ModelRoutes.load()
     QuotaSettings.load()
     phone = getattr(app.state, "phone", None)
-    async with open_storage() as storage:
+    async with open_storage() as storage, AsyncExitStack() as stack:
         storage = replace(storage, shared=getattr(app.state, "shared", False))
         if phone:
             await phone.restore(storage.store)
         server = await transport.start_egress(transport.SOCKET_DIR) if transport.enabled() else None
         providers = getattr(app.state, "check_providers", None)
+        booking = None
+        if open_booking := getattr(app.state, "open_booking", None):
+            booking = await stack.enter_async_context(open_booking(storage, phone))
+            if booking:
+                providers = booking.providers
         checks = CheckRequests(storage, providers, require_room) if providers is not None else None
         runs = await restore_runs(storage, phone, checks=checks)
         try:
             if checks:
                 checks.start()
-            yield {"runs": runs, "storage": storage, "checks": checks}
+            yield {"runs": runs, "storage": storage, "checks": checks, "booking": booking}
         finally:
             if checks:
                 await checks.close()
@@ -125,7 +130,6 @@ BookingV2 = Annotated[bool, Depends(booking_v2)]
             "headers": BOOKING_HEADERS,
             "content": {"application/json": {"example": PENDING_EXAMPLE}},
         },
-        404: {"description": "제안 확인을 사용할 수 없습니다."},
         503: {"description": "승인 대기나 현재 조건을 확인하지 못했습니다. 다시 조회하세요."},
     },
 )
@@ -134,7 +138,7 @@ async def pending(
 ) -> list[BookingApprovalView] | list[BookingApproval]:
     checks = getattr(request.state, "checks", None)
     if not checks:
-        raise HTTPException(404, "제안 확인을 사용할 수 없습니다.")
+        raise HTTPException(503, "제안 확인 저장소를 확인할 수 없습니다.")
     try:
         if v2:
             return await checks.pending_views(request.state.scope)
@@ -169,7 +173,7 @@ async def check_proposal(
 ) -> CheckAccepted:
     checks = getattr(request.state, "checks", None)
     if checks is None:
-        raise HTTPException(404, "제안이 없습니다.")
+        raise HTTPException(503, "제안 확인 저장소를 확인할 수 없습니다.")
     try:
         run_id = await checks.check_proposal(
             request.state.scope,
@@ -325,11 +329,7 @@ CurrentRun = Annotated[Run, Depends(get_run)]
     },
     openapi_extra={
         "requestBody": {
-            "content": {
-                "application/json": {
-                    "example": {"message": "화요일 팀 회의는 몇 시야?", "mode": "mock"}
-                }
-            }
+            "content": {"application/json": {"example": {"message": "오늘 내 일정을 알려줘."}}}
         }
     },
 )

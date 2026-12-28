@@ -52,20 +52,23 @@ PostgreSQL을 사용하면 서버 재시작 후 저장된 결과로 같은 실�
 
 ## 예약 제안에서 가능한 시간만 문의하기
 
-[공용 API 시연 설정](../app/interaction/booking_demo.py)은 키 소유자 한 명의 기기와 예약 권한이 없는 팀원 한 명을 연결한다. 일반 배포에서는 꺼져 있다. 실제 병원 번호를 사용하지 않는다. 모델 지시문만으로는 통화 중 예약 확정을 막을 수 없다.
+[공용 API](notification-contracts.md#앱과-서버의-http-약속)에서 본인 일정과 마감을 읽어 문의할 수 있는 시간을 확인한다. 모델이 통화 중 확정 범위를 강제할 수 없어서 승인 선택지는 `inquire_only`와 거절이다. 예약 확정·변경·취소, 개인정보 제공, 캘린더 변경을 허용하지 않는다.
 
 ### 설정
 
-- 기존 공용 API 키 인증과 KAT 결과 수신을 설정한다. `HEARTS_BOOKING_DEMO_OWNER`는 개발 키의 소유자 이름, `HEARTS_BOOKING_DEMO_NUMBER`는 수신에 동의한 팀원의 시연 번호, `HEARTS_BOOKING_DEMO_DB`는 시연 전용 SQLite 파일의 절대 경로다. 한 프로세스만 실행한다. 실행·통화 복원에는 기존 `RUNTIME_DATABASE_URL`도 필요하다.
-- iOS 개발 기기에 보낼 때는 `HEARTS_DEMO_APNS_TEAM_ID`, `HEARTS_DEMO_APNS_KEY_ID`, `HEARTS_DEMO_APNS_TOPIC`(앱 번들 ID), `HEARTS_DEMO_APNS_KEY_FILE`(서버에서 읽을 수 있는 저장소 외부의 서명 키 파일 경로)을 함께 지정한다. 네 값을 모두 비우면 알림을 저장하고 전송하지 않는다. [APNs 개발 환경](https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns)만 사용한다. HTTP 200은 Apple의 접수 상태다.
-- Compose에서는 [시연 설정](../deploy/booking-demo.yml)을 기본 파일에 겹쳐 쓴다. 전용 DB 경로는 설정에 들어 있다. 키 파일은 컨테이너 사용자 10001이 읽을 수 있게 준비한다. `docker compose -f docker-compose.yml -f deploy/booking-demo.yml config --quiet`으로 서버 시작 없이 구성을 검사할 수 있다. 기존 프록시를 쓴다면 [Nginx 예시](../deploy/playground.nginx.conf.example)의 `/api/` 허용 목록과 `/kat/result` 경로도 적용한다.
+1. [실행 DB 계정](development.md#실행-상태-저장)을 준비하고 [마이그레이션](../migrations/README.md)을 적용한다. 예약 제안과 기기·푸시는 해당 DB의 `public.proactivity_*`, 일정·실행·통화는 같은 DB의 `runtime`에 둔다. 실행 서버는 한 프로세스로 운용한다. [Nginx 예시](../deploy/playground.nginx.conf.example)의 일정·기기·알림·제안·승인 경로 및 `/kat/result`를 반영한다.
+2. 기존 대화 모델과 [KAT 결과 수신](#선택-사항--녹음-없이-업무-결과-받기)에 필요한 `KAT_API_KEY`, `KAT_RESULT_URL`, `KAT_RESULT_SECRET`을 설정한다. `GET /api/config`의 `booking`에서 제안 저장소 연결 여부 `proposals`, 문의 설정 여부 `inquiry`, 전송 설정이 있는 `push_platforms`를 확인한다. 이 값은 외부 인증이나 실제 전송 성공을 보장하지 않는다.
+3. 기기 푸시를 쓴다면 Compose의 `HEARTS_PUSH_CREDENTIALS_DIR`에 키 파일만 든 저장소 밖 전용 디렉터리의 절대 경로를 지정한다. API 사용자 10001이 읽을 수 있도록 하고 키 원문을 환경 변수나 저장소에 넣지 않는다. 컨테이너 안의 경로는 `/run/hearts-push`다. [환경 변수 예시](../.env.example)를 참고한다.
+   - iOS는 `HEARTS_APNS_TEAM_ID`, `HEARTS_APNS_KEY_ID`, `HEARTS_APNS_TOPIC`(앱 번들 ID), `HEARTS_APNS_KEY_FILE`(서명 키 경로)을 설정한다. [APNs](https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns)의 기본 환경은 `production`이다. 개발 기기 전용 서버에서만 `HEARTS_APNS_ENVIRONMENT=sandbox`를 지정한다.
+   - Android는 발송 권한이 있는 서비스 계정 JSON 경로를 `HEARTS_FCM_KEY_FILE`로 지정한다. [FCM HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api)에 필요한 짧은 수명의 [OAuth 접근 토큰](https://developers.google.com/identity/protocols/oauth2/service-account)만 발급한다. [등록이 해제된 토큰](https://firebase.google.com/docs/cloud-messaging/error-codes)은 지운다.
 
 ### 서버 동작
 
-1. `PUT /api/devices/{device_id}`로 iOS 토큰을 등록하고 `DELETE`로 해제한다. `POST /api/notifications`는 한 시간 이내의 `치과`, `건강검진` 또는 두 키워드만 받는다. 응답은 202와 `event_id`, `proposal_ids`다. 같은 요청을 보내면 같은 ID를 반환하고 같은 요청 ID에 다른 내용을 보내면 409를 반환한다.
-2. 키워드에는 예약 시각이 없어 한국 시간 수신일 기준으로 가상의 내일 오후 3시 치과·팀 회의 또는 내일까지인 검진 기한을 사용한다. `Proposals`가 충돌과 기한을 판단한다. 첫 푸시에는 제안 ID를 담고 `GET /api/proposals/{proposal_id}`로 시연 표시가 있는 문구를 돌려준다. 제안과 발신 마감은 최대 30분이다.
-3. `POST /api/proposals/{proposal_id}/check`부터 기존 [예약 승인 API](notification-contracts.md)를 쓴다. 확인과 거절은 발신하지 않는다. `inquire_only` 승인 후 지점·연락처·팀원 번호와 중단·마감을 다시 검사한다. 이름·생년월일 제공, 예약 확정과 일정 변경은 허용하지 않는다.
-4. 서버가 같은 `PhoneService`에 승인된 발신, `POST /kat/result`와 복원을 연결한다. 발신 접수 후 `pending`을 반환한다. 통화 종료(`COMPLETED`)와 같은 기록 ID의 보고가 모두 확인돼야 결과를 갱신한다. 응답이 유실돼도 원래 통화만 조회한다. 승인과 결과 푸시는 ID를 사용하며 앱은 인증된 API로 최신 상태를 읽는다. [외부 통신을 대체한 통합 시험](../tests/runtime/test_demo_inquiries.py)
+1. `PUT /api/devices/{device_id}`에 설치별 UUID와 플랫폼을 등록한다. 푸시에 동의하지 않으면 `push_token`을 생략한다. 로그아웃하면 같은 경로에 `DELETE`를 보낸다. 푸시가 없어도 `GET /api/proposals`와 `GET /api/pending`에서 조회할 수 있다.
+2. [개인 일정](developer-api.md#개인-일정과-마감)에 실제 시간·수신처·번호·문의 구간을 등록한다. `POST /api/notifications`에 설치 ID, 요청 ID, 출처, 수신 시각, 최소 발췌를 보낸다. 일정 ID와 버전을 함께 보내면 같은 제목이 여러 개여도 원본을 지정할 수 있다. 발췌의 전화번호를 쓰지 않는다.
+3. 같은 소유자에게 속한 다른 일정과 시간이 겹치거나 마감 또는 첫 희망 시간이 가까워지면 제안을 만든다. 먼 마감은 다음 확인 시각을 DB에 저장하고 30초마다 도래한 항목을 확인한다. 원본이 바뀌거나 충돌이 해소되면 이전 제안은 목록에서 제외한다. 같은 요청 ID와 다른 본문은 409다.
+4. `X-Hearts-Booking-View: 2`를 보내 `POST /api/proposals/{proposal_id}/check`부터 [승인 API](notification-contracts.md#앱과-서버의-http-약속)를 사용한다. 조회와 거절은 발신하지 않는다. 승인 후에도 발신 직전까지 원본 버전, 충돌, 희망 시간, 수신 번호, 중단과 마감을 다시 검사한다.
+5. KAT 발신 접수 직후에는 결과를 기다리는 중이다. 원래 통화의 종료와 같은 기록 ID에 대한 보고를 모두 확인한 뒤 결과를 갱신한다. 응답이 유실돼도 새로 발신하지 않는다. 푸시에는 공통 안내와 참조 정보만 담는다. [통합 시험](../tests/runtime/test_booking_inquiries.py)은 실제 PostgreSQL과 네트워크 경계의 테스트 대역을 사용한다.
 
 문의 전용 도구는 `operationId`, `outcome`, `alternatives`만 보낸다. 결과는 `ANSWERED`, `ALTERNATIVE`, `DECLINED`, `NEEDS_USER`, `UNKNOWN` 중 하나다. 후보는 시간대를 포함한 ISO 8601 시각을 최대 8개까지 허용한다. 후보가 없으면 빈 배열을 보내며 `ALTERNATIVE`에는 최소 한 개가 필요하다. 확정 보고와 자유 요약은 400으로 거절한다.
 

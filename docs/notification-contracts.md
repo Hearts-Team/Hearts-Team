@@ -1,15 +1,15 @@
 ---
-scope: 치과 예약 변경과 건강검진 신규 예약을 알림에서 처리할 때 앱과 서버, 서버 모듈 사이의 규격
+scope: 개인 일정과 마감에서 예약 시간을 문의하는 공용 API 및 예약 확정과 변경을 위한 공통 규격 예시
 status: 2026-12-27 팀 검토용 초안. 합의 전이며 API 배포나 실기기 검증을 뜻하지 않음
 authority: 제안한 필드와 타입은 app/contracts/notification.py 및 booking 계열 모듈, 호출은 app/contracts/interfaces.py가 기준이다. 현재 서비스 동작은 기존 라우터와 docs/interfaces.md를 따른다
 read_when: 알림 수신, 선제 제안, 예약 승인, 전화 결과와 일정 반영을 연결할 때
 ---
 
-# 알림으로 예약하기: 공통 규격 제안
+# 알림으로 예약 시간 문의하기
 
-**`확인해보기`는 조사만 한다. 다음 알림에서 사용자가 고른 범위 안에서만 전화한다.** 예약을 확정했는지와 캘린더에 반영했는지는 따로 알린다.
+**확인해보기는 조사만 한다. 사용자가 문의를 승인한 뒤에만 전화한다.** 공용 서버는 예약 확정, 변경, 취소, 본인 정보 제공 및 일정 수정을 허용하지 않는다.
 
-[Pydantic 모델](../app/contracts/notification.py), [Python Protocol](../app/contracts/interfaces.py)과 아래 HTTP 약속은 팀 검토용이다. 가상 제공자를 주입한 테스트에서 제안 접수부터 [종료 판정과 결과 갱신](reusable-actions.md#종료-판정과-결과-갱신), [알림 인계와 제안 해결](reusable-actions.md#알림-인계와-제안-해결)까지 연결한다. [선택형 iOS 시연](kat-calls.md#예약-제안에서-가능한-시간만-문의하기)에서는 키워드 수신부터 가상 일정 대조, 팀원에게 시간 문의, APNs 개발 기기 푸시까지 연결한다. 아래의 **신규** 경로와 **확장** 필드는 해당 시연을 켠 API에서만 사용한다. 실제 예약 확정과 일정 변경은 연결하지 않는다.
+[공용 서버 설정](kat-calls.md#예약-제안에서-가능한-시간만-문의하기)과 [개인 일정 등록](developer-api.md#개인-일정과-마감)을 먼저 확인한다. 서버는 사용자별 DB 원본에서 제안을 만들고 승인과 [결과 갱신](reusable-actions.md#종료-판정과-결과-갱신)을 처리한다. 아래 치과·검진 예시의 예약 확정과 일정 변경은 공통 규격 시험에서만 다룬다.
 
 ## 담당별로 가져다 쓸 것
 
@@ -47,13 +47,14 @@ print(decision.model_dump_json(exclude_none=True))
 
 | 구분 | 요청 | 본문 | 성공 응답 |
 | --- | --- | --- | --- |
-| 신규 | `PUT /api/devices/{device_id}` | `DeviceRegistration` | 204. 설치별 UUID에 현재 토큰 연결 |
+| 신규 | `PUT /api/devices/{device_id}` | `DeviceRegistration` | 204. 설치별 UUID, 플랫폼과 선택적 토큰 등록 |
 | 신규 | `DELETE /api/devices/{device_id}` | 없음 | 204. 로그아웃, 수신 철회 시 해제 |
-| 신규 | `POST /api/notifications` | `IncomingNotification` | 202 `{"event_id":"<UUID>"}`. 수신 기록 후 반환. 제안이 없을 수도 있음 |
+| 신규 | `POST /api/notifications` | `IncomingNotification` | 202 `{"event_id":"<UUID>","proposal_ids":[]}`. 제안 ID 목록은 비어 있을 수 있음 |
+| 신규 | `GET /api/proposals` | 없음 | 200. 원본과 기한이 유효한 본인의 `Proposal[]` |
 | 신규 | `GET /api/proposals/{proposal_id}` | 없음 | 200 `Proposal` |
 | 신규 | `POST /api/proposals/{proposal_id}/check` | `ProposalCheck` | 202 `{"run_id":"<UUID>"}`. `GET /api/runs/{run_id}`로 조회 |
 | 신규 | `GET /api/pending` | 없음 | 200. 버전 2는 `BookingApprovalView[]`, 기존 형식은 `BookingApproval[]`. 현재 사용자의 유효한 예약 승인만 반환 |
-| 신규 | `POST /api/preferences/answers` | `PreferenceAnswer` | 204. 서버가 발급한 질문과 선택지를 대조 |
+| 설계 예시 | `POST /api/preferences/answers` | `PreferenceAnswer` | 공용 서버 미등록 |
 | 확장 | `POST /api/runs/{run_id}/decision` | 예약에는 `BookingDecision`, 나머지는 기존 `DecideRun` | 200 `RunView`. 결정 접수이지 예약 완료가 아님 |
 | 확장 | `GET /api/runs/{run_id}` | 없음 | 200 `RunView`. 버전 2의 승인 상태는 `booking_state`, 종료 결과는 `result_version`과 선택 필드 `booking_result`로 제공 |
 | 확장 | `GET /api/runs/{run_id}/events` | 없음 | SSE의 마지막 `result`에 조회와 같은 `RunView` 제공 |
@@ -63,15 +64,15 @@ print(decision.model_dump_json(exclude_none=True))
 ### 수신과 전달
 
 - `device_id`는 등록한 설치의 ID다. 앱은 알림 하나를 처음 전송할 때 `request_id`를 만들고 재전송 때 유지한다. `check`는 별도 요청 ID를 쓴다. 서버는 소유자와 요청 종류별로 같은 ID와 같은 본문에는 기존 응답을, 다른 본문에는 409를 반환한다. 여러 기기가 같은 제안을 눌러도 제안 한 건에 실행 한 건만 만든다.
-- 시연은 선택한 문자 앱과 가상 발신자만 허용한다. `excerpt`는 판단에 필요한 발췌다. 전체 본문, 인증번호, 친구 대화는 보내지 않는다. `repr=False`는 저장과 로그를 차단하지 않는다. 원문을 로그나 `Event.payload`에 복사하지 않는다. `Event`에는 `source`, `event_type="notification_received"`, 수신 시각과 중복 식별 근거를 두고 `payload`에는 아래 `NotificationFacts`만 담는다. 판단에 실패하면 지어내지 않는다.
-- `NotificationFacts` 예: `{"subject":"가상치과 예약","starts_at":"2030-04-09T15:00:00+09:00"}`. `subject`는 짧은 업무명이다. 연락처는 `resource_id`로 소유자 범위 안에서 다시 확인한다. 시연에서는 미리 등록한 가상 기관과 팀원 번호만 사용한다. 발췌에 포함된 번호만 믿고 발신하지 않는다.
+- 앱에서 사용자가 허용한 출처의 필요한 부분만 `excerpt`로 보낸다. 전체 본문, 인증번호, 사적인 대화는 보내지 않는다. 발췌와 출처는 로그와 저장된 원인 이벤트에 넣지 않는다.
+- `calendar_event_id`와 선택적인 `calendar_revision`으로 원본을 지정한다. ID가 없으면 공백을 정리한 전체 제목이 발췌에서 구분되는 경우에만 연결한다. 원본이 모호하거나 연락처·희망 시간이 부족하면 422, 지정한 버전이 다르면 409다. 기기 등록과 원본은 본인 것만 조회한다. 전화번호는 해당 원본에서 다시 읽는다.
 - `Proposal`은 표시용이다. 서버는 `proposal_id`에 소유자, 근거 `event_id`, 충돌 일정 또는 마감, 해결 여부를 연결한다. 문자 재전송과 **다른 문자로 같은 예약을 또 알리는 경우**를 구분한다. 이미 처리했거나 유효기간이 지났으면 새 제안을 보내지 않는다.
 - `pushes`는 전송 서비스에 넘기는 공통 참조다. `proposal`은 `proposal_id`로 제안을 조회하고, `approval`은 `GET /api/pending`에서 `approval_id`로 찾고, `result`는 `run_id`로 결과를 조회한다. 인증 후 필요한 내용만 표시한다. 오래된 알림이 새 상태를 덮지 않는다. 외부 푸시에 원문, 이름, 생년월일, 전화번호를 싣지 않는다.
 - iPhone은 [단축어 알림 자동화](https://support.apple.com/en-us/149045)와 [미리 등록한 버튼](https://developer.apple.com/documentation/usernotifications/declaring-your-actionable-notification-types), Android는 알림 접근 허용과 [FCM 데이터 메시지](https://firebase.google.com/docs/cloud-messaging/android/receive)를 기준으로 검토한다. 백그라운드 조회가 실패하면 민감한 내용이나 실행 버튼 없이 앱에서 확인하도록 안내한다. 푸시 도착은 완료의 증거가 아니다.
 
 ## 서버에서 지킬 약속
 
-**알릴 때.** Integration은 `IncomingNotification`을 한 번 해석해 `Event`로 넘긴다. `NotificationFacts`의 `starts_at`은 예약 시작이고 `deadline`은 일을 마쳐야 할 기한이다. Proactivity는 미리 동기화한 `CalendarSnapshot`과 비교한다. 조회 기간 밖이거나 동기화 실패라면 빈 시간으로 취급하지 않는다. 건강검진은 마감이 임박하면 수신 시 판단한다. 취향은 본인의 `PreferenceAnswer`에서 `Context.memories`로 전달한다. 선호 시간은 승인 범위가 아니다.
+**알릴 때.** 공용 서버는 원본의 ID와 버전으로 다른 일정을 구분한다. 겹친 시간대나 마감·첫 희망 시각을 기준으로 안내하고, 아직 이르면 다음 확인 시각을 저장한다. 별도 제공자의 업무명·시작·마감 해석에는 `NotificationFacts`를 사용한다.
 
 **확인할 때.** Runtime은 전화 대상, 빈 시간, 기한, 캘린더 권한과 결과 수신 가능 여부만 확인한다. 발신과 쓰기는 금지한다. 번호가 불분명하면 추측하지 않는다. 처리할 수 없으면 이유와 대안을 알린다. 서버는 `approval_id`에 `run_id`, 소유자, 승인 시각 제한, 표시한 조건, 연락처 참조와 캘린더 대상을 묶어 고정한다. 조건이 바뀌면 기존 승인을 닫는다. 다시 제안하려면 새 승인이 필요하다.
 
@@ -112,12 +113,12 @@ print(decision.model_dump_json(exclude_none=True))
 
 `BookingViewState`는 이전 `latest_decision`과 새 `current`를 분리한다. 앱은 목록과 상세에서 같은 실행의 `view_version`을 비교해 늦은 응답을 버린다. 최초 결정 응답은 저장된 시점, 이후 조회는 최신 시점을 기준으로 한다.
 
-[테스트 라우터](../app/runtime/router.py)에서는 `X-Hearts-Booking-View: 2` 협상안을 사용한다. 제안 확인, 결정 제출과 조회마다 이 헤더를 한 번씩 보내고 성공 응답의 같은 헤더를 확인한다. 제안 확인이 활성화된 앱의 [OpenAPI 예시](../app/runtime/check_openapi.py)에는 대기 목록, 승인 결정과 캘린더 반영 실패 결과가 있다. 헤더만으로 비활성화된 API를 켤 수 없다.
+[공용 라우터](../app/runtime/router.py)에서는 `X-Hearts-Booking-View: 2` 형식을 지원한다. 제안 확인, 결정 제출과 조회마다 이 헤더를 한 번씩 보내고 성공 응답의 같은 헤더를 확인한다. 서버의 [OpenAPI 예시](../app/runtime/check_openapi.py)에는 대기 목록, 승인 결정과 캘린더 반영 실패 결과가 있다. 인증 후에도 원본 저장소를 사용할 수 없으면 503을 반환한다.
 
 - 버전 2에서 `GET /api/pending`은 `BookingApprovalView[]`, `GET /api/runs/{run_id}`는 `booking_state`에 `BookingViewState`를 반환한다. 목록의 각 승인안과 상세의 `current`에서 `allowed_options`에 있는 선택만 표시한다. 제안 확인 실행의 일반 `approval`은 비워 둔다.
 - `POST /api/runs/{run_id}/decision`의 200 응답에서 `booking_state.latest_decision`으로 저장된 승인 ID와 승인 여부, 승인 시 선택 ID를 확인한다. 응답이 끊기거나 503을 받으면 먼저 같은 실행을 조회한다. 저장 여부를 확인하는 동안에는 상세와 목록도 503을 반환할 수 있다.
 - [실행부가 준비되지 않은 경우](reusable-actions.md#승인-후-전화와-일정-변경)에도 새 확인과 승인, 대기 목록·상세가 503을 반환할 수 있다. 기존 버튼을 잠그고 조회로 최신 상태를 확인한다. 승인 요청을 자동으로 반복하지 않는다. 사용자는 이미 받은 유효한 승인 ID로 거절할 수 있다.
-- 가상 실행 제공자를 연결하면 승인 후 작업을 진행하는 동안 `running`으로 표시한다. `verification_pending`은 결과 확인 중인 상태다. [종료 결과](#앱에서-결과를-표시할-때)가 저장될 때까지 예약 변경이나 일정 반영을 완료로 안내하지 않는다.
+- 승인 후 작업을 진행하는 동안 `running`으로 표시한다. `verification_pending`은 결과 확인 중인 상태다. [종료 결과](#앱에서-결과를-표시할-때)가 저장될 때까지 예약 변경이나 일정 반영을 완료로 안내하지 않는다.
 - 헤더가 없으면 목록의 `BookingApproval`과 상세의 `booking_approval`에는 두 선택과 한 마감으로 표현할 수 있는 최초 승인만 보인다. 선택 제한·소요 시간·별도 마감이 필요한데 최초 접수에서 버전 2를 지원하지 않았다면 승인을 열지 않고 종료한다.
 - 버전 2가 필요한 승인안에 `approve: true`를 제출할 때도 이 헤더가 필요하다. 없거나 중복되면 409를 반환하고 대기를 유지한다. 같은 소유자가 현재 승인 ID로 명시적으로 거절할 때는 헤더가 없어도 된다. 헤더는 지원 형식만 나타내며 사용자가 실제로 화면을 읽었는지는 확인할 수 없다.
 

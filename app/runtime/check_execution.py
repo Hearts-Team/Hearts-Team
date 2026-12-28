@@ -37,9 +37,9 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, kw_only=True)
 class ExecutionProviders:
-    """가상 전송부의 결합 함수와 실행권 저장소. 기본 서버에는 주입하지 않는다."""
+    """승인된 작업의 결합 함수. 일정 변경이 가능한 제공자만 그 실행권 저장소를 연결한다."""
 
-    store: OperationStore
+    store: OperationStore | None = None
     # 발신 없이 승인 원본만 연결하는 동기 함수. 명시적인 True만 허용한다.
     bind: Callable[..., bool]
     # 외부 요청 없이 확인할 수 있는 현재 전송 가능 상태. 결과 재조회는 계속 허용한다.
@@ -228,6 +228,8 @@ async def reconcile_once(
         now=providers.now,
         read_until=job.lease_until,
     )
+    if providers.execution.store is None:
+        raise ResourceReadError("revoked")
     result = await read.recover(expected, providers.execution.store)
     if result.outcome == ToolOutcome.UNKNOWN:
         return None
@@ -992,6 +994,8 @@ class CheckExecution:
         await save_execution(self.run, finish)
 
     async def _calendar(self, args: dict) -> dict:
+        if self.providers.store is None:
+            raise ResourceReadError("revoked")
         step = self.state.calendar
         action = _calendar_ref(self.state, resolve_action_ref(self.state, self.inputs))
         if not step.observed_at:

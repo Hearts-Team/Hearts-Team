@@ -24,7 +24,7 @@ if [[ -n ${3:-} ]]; then
 else
   key="agent/$(date -u +%Y-%m-%dT%H%M%SZ)-${work##*.}.dump"
   # Restoring old run state could repeat an approved action. It also holds conversations.
-  docker exec "$db" pg_dump -U agent -d agent -Fc --lock-wait-timeout=10s --exclude-schema=runtime \
+  docker exec "$db" pg_dump -U agent -d agent -Fc --lock-wait-timeout=10s --exclude-schema=runtime --exclude-table-data='public.proactivity_*' \
     > "$work/local.dump"
   test -s "$work/local.dump"
   digest=$(openssl dgst -sha256 -binary "$work/local.dump" | openssl base64 -A)
@@ -60,6 +60,20 @@ SET ROLE hearts_runtime;
 CREATE TABLE runtime.restore_probe (id integer);
 DROP TABLE runtime.restore_probe;
 RESET ROLE;
+-- Legacy dumps may exclude runtime but still revive push tokens and queued prompts.
+DO $$
+DECLARE
+  source_table text;
+  has_rows boolean;
+BEGIN
+  FOR source_table IN
+    SELECT tablename FROM pg_tables
+    WHERE schemaname = 'public' AND starts_with(tablename, 'proactivity_')
+  LOOP
+    EXECUTE format('SELECT EXISTS (SELECT FROM public.%I)', source_table) INTO has_rows;
+    IF has_rows THEN RAISE EXCEPTION 'Unexpected proactivity data'; END IF;
+  END LOOP;
+END $$;
 SELECT 'schema=' || version_num FROM alembic_version;
 SELECT 'keys=' || count(*) FROM developer_keys;
 DO $$
