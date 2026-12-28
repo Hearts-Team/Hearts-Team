@@ -1,14 +1,14 @@
 """사용자별 기억 저장소. 실행 상태와 같은 LangGraph store를 쓰되 보관 기간을 두지 않는다."""
 
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Self
 from uuid import UUID, uuid5
 
 from langgraph.store.base import BaseStore
 from psycopg import AsyncConnection
 from psycopg.types.json import Jsonb
-from pydantic import AwareDatetime, BaseModel, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, Field, ValidationError, model_validator
 
 from app.contracts import Memory, Scope
 
@@ -30,6 +30,19 @@ class SensitiveConsent(BaseModel):
         if self.agreed and self.decided_at is None:
             raise ValueError("동의한 시각이 필요합니다.")
         return self
+
+
+def _decide(saved: dict | None, agreed: bool, at: datetime) -> SensitiveConsent:
+    """이미 한 동의는 그대로 둔다. 새 선택은 이전 선택보다 늦은 시각으로 남겨 서로 구별한다."""
+    try:
+        previous = SensitiveConsent.model_validate(saved or {})
+    except ValidationError:
+        previous = SensitiveConsent()
+    if agreed and previous.agreed:
+        return previous
+    if previous.decided_at is not None:
+        at = max(at, previous.decided_at + timedelta(microseconds=1))
+    return SensitiveConsent(agreed=agreed, decided_at=at)
 
 
 def is_active(memory: Memory, at: datetime) -> bool:
@@ -78,11 +91,12 @@ class MemoryStore:
 
     async def decide_consent(self, agreed: bool, *, at: datetime) -> SensitiveConsent:
         """선택을 저장한다. 동의하지 않으면 저장된 민감정보도 함께 지우며, 실패하면 둘 다 바뀌지 않는다."""
-        decided = SensitiveConsent(agreed=agreed, decided_at=at)
-        value = decided.model_dump(mode="json")
         pool = getattr(self.store, "conn", None)
         if pool is None:
             # 메모리 저장소의 동기 호출 사이에는 다른 작업이 끼어들지 않는다.
+            saved = self.store.get(self.consent_namespace, CONSENT_KEY)
+            decided = _decide(saved and saved.value, agreed, at)
+            value = decided.model_dump(mode="json")
             self.store.put(self.consent_namespace, CONSENT_KEY, value, index=False)
             if not agreed:
                 for item in self.store.search(self.namespace, limit=NO_LIMIT):
@@ -90,6 +104,13 @@ class MemoryStore:
                         self.store.delete(self.namespace, item.key)
             return decided
         async with pool.connection() as conn, conn.transaction():
+            rows = await conn.execute(
+                "SELECT value FROM store WHERE prefix = %s AND key = %s FOR UPDATE",
+                (".".join(self.consent_namespace), CONSENT_KEY),
+            )
+            row = await rows.fetchone()
+            decided = _decide(row and row["value"], agreed, at)
+            value = decided.model_dump(mode="json")
             # 이 행을 잠근 채 지운다. 진행 중인 저장은 먼저 끝나 함께 지워지거나, 끝난 뒤의 선택을 본다.
             await conn.execute(
                 "INSERT INTO store (prefix, key, value) VALUES (%s, %s, %s) "

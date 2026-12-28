@@ -166,9 +166,12 @@ def test_plan_made_before_the_withdrawal_never_stores_it(reopen, again):
                 note, _ = await apply_plan(plan, run_id, memories)
                 assert note == RESULT_NOTE + " 기억 2건을 저장했습니다."
                 assert sorted(await texts(memories)) == sorted([HEALTH, SEAT])
-            await memories.decide_consent(False, at=LATER)
+                # 동의한 채로 다시 동의해도 같은 동의이므로 기다리던 저장을 막지 않는다.
+                assert await memories.decide_consent(True, at=LATER) == consent
+            # 시계가 멈추거나 되돌아가도 철회 전후의 동의를 구별한다.
+            await memories.decide_consent(False, at=NOW)
             if again:
-                await memories.decide_consent(True, at=LATER + timedelta(minutes=1))
+                assert await memories.decide_consent(True, at=NOW) != consent
             note, _ = await apply_plan(plan, run_id, memories)
             assert note == RESULT_NOTE + SAVED + WITHHELD
             assert await texts(memories) == [SEAT]
@@ -176,21 +179,31 @@ def test_plan_made_before_the_withdrawal_never_stores_it(reopen, again):
     asyncio.run(scenario())
 
 
-def test_consent_given_while_choosing_does_not_cover_that_message(reopen):
+@pytest.mark.parametrize("agreed", [False, True])
+def test_choice_changed_while_choosing_keeps_the_words_out_of_the_plan(reopen, agreed):
+    """고르는 사이 동의하거나 철회한다. 어느 쪽이든 이번 말의 민감정보는 남기지 않는다."""
+
     async def scenario():
         async with reopen() as storage:
-            owner = scope()
+            owner, plans = scope(), []
             memories = MemoryStore(storage.store, owner)
+            await memories.decide_consent(not agreed, at=NOW)
+
+            async def save(plan, note):
+                plans.append(plan)
 
             class Slow(Script):
                 async def _agenerate(self, messages, *args, **kwargs):
                     if self.tool == "Extraction":
-                        await memories.decide_consent(True, at=NOW)
+                        await memories.decide_consent(agreed, at=LATER)
                     return self._generate(messages)
 
-            model = Slow(remember=[said(HEALTH, sensitive=True)], seen=[])
-            await tell(storage, owner, model)
-            assert (await memories.consent()).agreed and await texts(memories) == []
+            words = [said(HEALTH, sensitive=True), said(SEAT)]
+            await tell(storage, owner, Slow(remember=words, seen=[]), save=save)
+            assert (await memories.consent()).agreed is agreed
+            assert "땅콩" not in plans[0].model_dump_json()
+            (left,) = await texts(memories)
+            assert left.startswith(SEAT)
 
     asyncio.run(scenario())
 
@@ -218,7 +231,7 @@ def test_saving_waits_for_a_withdrawal_in_progress(postgres):
 
 
 @pytest.mark.memory_db
-def test_withdrawal_waits_for_saving_in_progress_and_deletes_it(postgres, monkeypatch):
+def test_withdrawal_waits_for_saving_in_progress_and_deletes_it(postgres):
     async def scenario():
         async with postgres() as storage, postgres() as other:
             owner = scope()

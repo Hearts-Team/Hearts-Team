@@ -155,6 +155,15 @@ async def use_memory(
     return Turn(context, note)
 
 
+async def _consent(memories: MemoryStore) -> SensitiveConsent:
+    """확인하지 못하면 동의하지 않은 것으로 본다. 다른 말과 잊어 달라는 부탁은 그대로 처리한다."""
+    try:
+        return await memories.consent()
+    except Exception as exc:
+        logger.warning("민감정보 동의 확인 실패 (%s)", type(exc).__name__)
+        return SensitiveConsent()
+
+
 async def _choose(
     message: str,
     run_id: UUID,
@@ -166,14 +175,8 @@ async def _choose(
     save: Callable[[MemoryPlan | None, str | None], Awaitable[None]] | None,
 ) -> MemoryPlan | None:
     """저장하고 지울 것을 고른다. 고르지 못했으면 None이다."""
-    consent = None
-    try:
-        # 고르는 동안 한 동의를 이번 말에 적용하지 않도록 먼저 읽는다.
-        consent = await memories.consent()
-    except Exception as exc:
-        # 민감정보만 저장하지 않는다. 다른 말과 잊어 달라는 부탁은 그대로 처리한다.
-        logger.warning("민감정보 동의 확인 실패 (%s)", type(exc).__name__)
-    agreed = consent is not None and consent.agreed
+    # 고르는 동안 한 동의를 이번 말에 적용하지 않도록 먼저 읽는다.
+    consent = await _consent(memories)
     try:
         changes = await extract(
             message,
@@ -184,12 +187,14 @@ async def _choose(
             throttle_delays=throttle_delays,
         )
         order = list(records)
+        # 고르는 사이 철회했으면 실행 기록에 저장할 계획에도 민감정보를 넣지 않는다.
+        agreed = bool(changes.sensitive) and consent.agreed and await _consent(memories) == consent
         plan = MemoryPlan(
             remember=changes.remember,
             forget=[order[i] for i in changes.forget],
             asked=changes.asked,
             sensitive=changes.sensitive if agreed else [],
-            consent=consent if agreed and changes.sensitive else None,
+            consent=consent if agreed else None,
             withheld=0 if agreed else len(changes.sensitive),
         )
         # 지운 뒤 다시 고르면 같은 번호가 다른 기억을 가리킨다. 저장하지 못하면 바꾸지 않는다.

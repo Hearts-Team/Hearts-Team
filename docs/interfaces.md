@@ -122,7 +122,7 @@ API 키로 호출할 때는 경로 앞에 `/api`를 붙입니다. 소유자는 �
 | 요청 | 동작 |
 | --- | --- |
 | `GET /runs/memory/sensitive-consent` | `{"agreed": false, "decided_at": null}`처럼 현재 선택을 반환합니다. `decided_at`이 `null`이면 아직 고르지 않은 것이며 동의하지 않은 것으로 처리합니다. |
-| `PUT /runs/memory/sensitive-consent` | `{"agreed": true}`는 동의, `{"agreed": false}`는 거부 또는 철회입니다. 바뀐 선택을 반환합니다. |
+| `PUT /runs/memory/sensitive-consent` | `{"agreed": true}`는 동의, `{"agreed": false}`는 거부 또는 철회입니다. 저장된 선택을 반환합니다. 이미 동의했으면 처음 동의한 시각을 그대로 둡니다. |
 
 - 화면은 목적, 항목, 보관 기간, 거부할 권리와 거부할 때의 불이익을 약관과 분리해 알린 뒤에만 동의를 보냅니다. [현재 처리](privacy.md#기억)
 - 동의한 뒤에 처리를 시작한 메시지부터 저장합니다. 철회하면 구분해 둔 민감정보를 바로 지우며 되돌릴 수 없습니다. 철회하기 전에 고른 민감정보는 그 뒤에 다시 동의해도 저장하지 않습니다.
