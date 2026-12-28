@@ -10,7 +10,7 @@ import pytest
 from app.contracts import Memory
 from app.memory.conversation import FAILED_NOTE, SEOUL, use_memory
 from app.memory.extraction import extract
-from app.memory.store import PAGE, MemoryStore
+from app.memory.store import MemoryStore
 from app.runtime import checkpoint
 from tests.memory.test_conversation import Script, said, scope, task_for
 
@@ -129,13 +129,13 @@ def test_all_expired_skips_selection_but_still_learns():
     assert old in left and len(left) == 2
 
 
-def test_paging_counts_rows_before_filtering():
+def test_many_expired_memories_do_not_hide_an_active_one():
     owner = scope()
 
     async def scenario():
         storage = checkpoint.memory_storage()
         store = MemoryStore(storage.store, owner)
-        expired = [WEEK.model_copy(update={"text": f"만료 {i}"}) for i in range(PAGE)]
+        expired = [WEEK.model_copy(update={"text": f"만료 {i}"}) for i in range(500)]
         await store.remember(uuid4(), expired)
         (key,) = await put(store, USUAL)
         other = MemoryStore(storage.store, owner.model_copy(update={"account_id": uuid4()}))

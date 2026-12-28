@@ -3,11 +3,21 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, tzinfo
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 from app.memory import conversation, retrieval
-from app.runtime import graph
+from app.runtime import checkpoint, graph
+
+
+@contextmanager
+def keep_expired_memories() -> Iterator[None]:
+    """안에서는 만료된 기억을 저장소에서 지우지 않는다.
+
+    정리 작업은 실제 시각으로 지운다. 그대로 두면 과거의 가상 시각에는 유효한 기억도 사라진다.
+    """
+    with patch.object(checkpoint, "delete_expired_memories", AsyncMock(return_value=0)):
+        yield
 
 
 @contextmanager

@@ -39,7 +39,7 @@ from tools.memory_lab.adapters import (
     origin,
 )
 from tools.memory_lab.answer import respond
-from tools.memory_lab.clock import virtual_clock
+from tools.memory_lab.clock import keep_expired_memories, virtual_clock
 from tools.memory_lab.db import MARKER
 
 PROBE = ("lab_probe",)
@@ -281,18 +281,19 @@ async def open_target(variant: str | None, run_id: str, token: str) -> AsyncIter
         async with AsyncExitStack() as stack:
             yield Variant(variant, run_id, stack), {"backend": None, "sessions": []}
         return
-    async with open_storage() as storage:
-        # RuntimeStore처럼 PostgreSQL 저장소를 확장해도 같은 백엔드로 검증한다.
-        postgres = isinstance(storage.saver, AsyncPostgresSaver) and isinstance(
-            storage.store, AsyncPostgresStore
-        )
-        info: dict[str, Any] = {"backend": POSTGRES if postgres else None, "sessions": []}
-        if postgres:
-            async with storage.saver.conn.connection() as connection:
-                row = await connection.execute(SESSION)
-                info["sessions"].append((await row.fetchone())["session"])
-            await storage.store.aput(PROBE, token, {"token": token}, index=False, ttl=None)
-        yield Product(storage), info
+    with keep_expired_memories():
+        async with open_storage() as storage:
+            # RuntimeStore처럼 PostgreSQL 저장소를 확장해도 같은 백엔드로 검증한다.
+            postgres = isinstance(storage.saver, AsyncPostgresSaver) and isinstance(
+                storage.store, AsyncPostgresStore
+            )
+            info: dict[str, Any] = {"backend": POSTGRES if postgres else None, "sessions": []}
+            if postgres:
+                async with storage.saver.conn.connection() as connection:
+                    row = await connection.execute(SESSION)
+                    info["sessions"].append((await row.fetchone())["session"])
+                await storage.store.aput(PROBE, token, {"token": token}, index=False, ttl=None)
+            yield Product(storage), info
 
 
 SESSION = (
