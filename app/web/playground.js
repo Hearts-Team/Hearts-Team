@@ -1416,6 +1416,8 @@ function openMemories() {
       try {
         await changeMemory(memoryApi(memoryPath + "/" + item.memory_id, {method:"DELETE"}));
       } catch (error) {
+        // 그사이 목록을 새로 읽었으면 새 목록이 결과를 보여 준다.
+        if (!line.isConnected) return;
         // 404는 이미 지웠거나 기간이 끝났다는 뜻이다.
         if (error.status !== 404) {
           listNotice.textContent = "지웠는지 확인하지 못했습니다. 다시 삭제하거나 잠시 뒤 '기억'을 다시 열어 확인해 주세요.";

@@ -1281,6 +1281,26 @@ def test_stale_answer_does_not_ask_again_after_a_choice_in_another_tab(memories)
     expect(page.locator("#consentPrompt")).to_be_hidden()
 
 
+def test_failed_delete_is_not_reported_after_withdrawal_removed_the_memory(memories):
+    from playwright.sync_api import expect
+
+    page, server = memories
+    server["consent"] = {"agreed": True, "decided_at": "2026-12-28T01:00:00Z"}
+    server["items"] = [saved("m1", "가상 알레르기", sensitive=True)]
+    page.on("dialog", lambda dialog: dialog.accept())
+    deletes = []
+    page.route("**/runs/memory/m1", deletes.append)
+    page.get_by_role("button", name="기억", exact=True).click()
+    panel = page.get_by_role("dialog")
+    with page.expect_request("**/runs/memory/m1"):
+        panel.locator("li").get_by_role("button").click()
+    panel.get_by_role("button", name="동의 철회").click()
+    expect(panel).to_contain_text("민감정보는 남아 있지 않습니다")
+    deletes.pop().fulfill(status=503, json={})
+    expect(panel).to_contain_text("저장된 기억이 없습니다")
+    expect(panel).not_to_contain_text("지웠는지 확인하지 못했습니다")
+
+
 def test_refusal_does_not_erase_memories_agreed_to_in_another_tab(memories):
     from playwright.sync_api import expect
 
