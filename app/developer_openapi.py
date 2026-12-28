@@ -5,7 +5,7 @@ from typing import Literal
 from fastapi import APIRouter, FastAPI
 from pydantic import BaseModel, Field
 
-from app.contracts.mobile_use import MobileSupport
+from app.contracts.mobile_use import MobileConfig
 
 SCHEMA_PATH = "/_hearts/openapi.json"
 DESCRIPTION = """**Authorize**에 개인 API 키 원문을 입력하세요. **Bearer**는 붙이지 않습니다.
@@ -18,7 +18,7 @@ Swagger에서는 SSE 결과가 실행 종료 후 한 번에 표시됩니다.
 실행 상태가 **waiting_clarification**이면 GET으로 질문을 확인하고 **/answer**로 답하세요.
 **waiting_approval**은 별도의 **/decision**에서 승인 또는 거절합니다.
 
-기본 예시는 **mock**입니다. **mode**를 생략하면 서버 기본 모델을 사용합니다.
+기본 예시는 서버 모델로 본인의 일정을 조회합니다. 외부 전송 없는 연결 시험에만 **mode**를 **mock**으로 지정하세요.
 **GET /api/config**의 **default_mode**와 **openai_model** 또는 **bedrock_model**을 확인하세요.
 **openai_auto**가 참이면 OpenAI 모드에서 작업별로 Luna와 Terra를 선택합니다.
 모델을 호출하면 질문과 도구 결과가 선택한 제공자(OpenAI 또는 Bedrock)에게 전송됩니다. 브라우저 판단에는 AWS를 사용합니다.
@@ -36,7 +36,14 @@ class BrowserConfig(BaseModel):
     timeout: int
 
 
+class BookingConfig(BaseModel):
+    proposals: bool = False
+    inquiry: bool = False
+    push_platforms: list[Literal["ios", "android"]] = []
+
+
 class Config(BaseModel):
+    booking: BookingConfig = BookingConfig()
     phone_enabled: bool = False
     memory_enabled: bool = False
     shared: bool
@@ -48,7 +55,7 @@ class Config(BaseModel):
     bedrock_model: str | None
     system_prompt: str
     tools: list[ToolInfo]
-    mobile_use: MobileSupport | None = Field(default=None, exclude_if=lambda value: value is None)
+    mobile_use: MobileConfig | None = Field(default=None, exclude_if=lambda value: value is None)
     browser: BrowserConfig | None
     max_model_calls: int
     max_tool_calls: int

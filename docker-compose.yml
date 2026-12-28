@@ -16,6 +16,8 @@ services:
       PLAYGROUND_HOST: "${PLAYGROUND_HOST:-}"
       PLAYGROUND_PROXY_KEY: "${PLAYGROUND_PROXY_KEY:-}"
       DEVELOPER_KEYS_ADMIN: "${DEVELOPER_KEYS_ADMIN:-}"
+      HEARTS_GOOGLE_CLIENT_IDS: "${HEARTS_GOOGLE_CLIENT_IDS:-}"
+      HEARTS_GOOGLE_LOGIN_ALLOW: "${HEARTS_GOOGLE_LOGIN_ALLOW:-}"
       HEARTS_TEAM_USAGE_KEY_ID: "${HEARTS_TEAM_USAGE_KEY_ID:-}"
       DEVELOPER_KEYS_DATABASE_URL: "${DEVELOPER_KEYS_DATABASE_URL:-}"
       RUNTIME_DATABASE_URL: "${RUNTIME_DATABASE_URL:-}"
@@ -29,6 +31,12 @@ services:
       KAT_API_KEY: "${KAT_API_KEY:-}"
       KAT_RESULT_URL: "${KAT_RESULT_URL:-}"
       KAT_RESULT_SECRET: "${KAT_RESULT_SECRET:-}"
+      HEARTS_APNS_TEAM_ID: "${HEARTS_APNS_TEAM_ID:-}"
+      HEARTS_APNS_KEY_ID: "${HEARTS_APNS_KEY_ID:-}"
+      HEARTS_APNS_KEY_FILE: "${HEARTS_APNS_KEY_FILE:-}"
+      HEARTS_APNS_TOPIC: "${HEARTS_APNS_TOPIC:-}"
+      HEARTS_APNS_ENVIRONMENT: "${HEARTS_APNS_ENVIRONMENT:-production}"
+      HEARTS_FCM_KEY_FILE: "${HEARTS_FCM_KEY_FILE:-}"
       HEARTS_MAIN_MODEL: "${HEARTS_MAIN_MODEL-openai}"
       HEARTS_LLM_MODELS: "${HEARTS_LLM_MODELS:-}"
       HEARTS_LLM_RUN_USD: "${HEARTS_LLM_RUN_USD:-}"
@@ -48,6 +56,7 @@ services:
     volumes:
       - browser-ipc:/run/hearts-browser
       - llm-budget:/var/lib/hearts-llm
+      - "${HEARTS_PUSH_CREDENTIALS_DIR:-push-credentials}:/run/hearts-push:ro"
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
     healthcheck:
@@ -113,6 +122,7 @@ services:
       retries: 10
 
 volumes:
+  push-credentials:
   llm-budget:
   pgdata:
   browser-ipc:

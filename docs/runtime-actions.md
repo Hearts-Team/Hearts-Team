@@ -86,7 +86,7 @@
 
 ## Memory
 
-**할 일** · [idempotency.py](../app/memory/idempotency.py)에 `OperationStore`를 구현합니다. [FakeOperationStore](../mocks/memory.py)는 메모리에만 저장하므로 실제 구현은 프로세스 재시작 후에도 기록을 읽을 수 있어야 합니다.
+[PersistentOperationStore](../app/memory/idempotency.py)는 PostgreSQL에 실행권과 결과를 보존합니다. 테스트에서 `AsyncConnectionPool`을 전달한 뒤 `await store.setup()`으로 준비합니다. 기본 서버에는 연결하지 않았습니다. [FakeOperationStore](../mocks/memory.py)는 한 이벤트 루프에서만 쓰는 대역입니다.
 
 ```python
 from app.contracts import Action, ToolResult, Verification
@@ -100,7 +100,7 @@ class PersistentOperationStore(OperationStore):
     async def record_verification(self, action: Action, verification: Verification) -> None: ...
 ```
 
-`PersistentOperationStore`는 구현체 이름 예시입니다. `ExecutionClaim`은 `operation_id: UUID`와 `claim_id: UUID`를 가지며 최초 선점자에게만 반환합니다. `StoredOperation`은 `Literal["in_progress"] | ToolResult | Verification`입니다.
+`ExecutionClaim`은 `operation_id: UUID`와 `claim_id: UUID`를 가지며 최초 선점자에게만 반환합니다. `StoredOperation`은 `Literal["in_progress"] | ToolResult | Verification`입니다.
 
 | 호출 | 입력 검사와 반환 규칙 |
 |---|---|
@@ -117,7 +117,11 @@ class PersistentOperationStore(OperationStore):
 
 대역의 `retention`은 최초 선점부터 세는 조회 보장 기간입니다. 보장 만료 시 `BookingReadError("incomplete")`로 중단합니다. [실행권·취향 시험](../tests/test_booking_memory.py)은 선점 응답 유실과 선점 후 차단, 본인 답의 출처와 적용 업무를 확인합니다. 취향은 후보 정렬이나 추가 확인에만 쓰며 일정 실행권이나 정보 제공 권한을 만들지 않습니다.
 
-**완료 기준** · 같은 작업을 두 연결에서 동시에 선점해도 한쪽만 실행권을 받습니다. 저장소를 닫고 다시 열어도 같은 ID에 새 실행권을 내주지 않습니다. 실행 기록은 그래프 체크포인트 삭제와 분리합니다. 실제 저장 필드와 보관 기간은 운영 연결 전에 정합니다.
+[저장소 시험](../tests/memory/lab/test_idempotency.py)은 같은 작업의 동시 선점과 검증, 재접속 후 결과 재사용을 확인합니다. 실행 기록은 그래프 체크포인트 삭제와 분리합니다. 운영 연결 전에 [보관 범위와 기간](privacy.md#저장하는-정보)을 정해야 합니다.
+
+```bash
+uv run --locked python -m tools.memory_lab db test -- tests/memory/lab/test_idempotency.py
+```
 
 ## Integration
 
@@ -153,7 +157,8 @@ class GoogleCalendarIntegration(CalendarIntegration):
 
 | 관찰 결과 | `verdict` | Runtime 처리 |
 |---|---|---|
-| 현재 시작 시각이 승인한 시각과 일치 | `applied` | `succeeded`와 `target_matches=true`. 누가 변경했는지는 단정하지 않음 |
+| 현재 시작 시각이 승인한 시각과 일치하고 이 작업의 표식(`operation_id`)이 있음 | `applied` | `succeeded`와 `target_matches=true` |
+| 시각만 같고 표식이 없음, 또는 표식은 있지만 그 뒤 시각이 바뀜 | `unknown` | `unknown` 유지. 다른 사람이 같은 시각으로 옮겼거나 적용 뒤 다시 바뀌었을 수 있음. 재전송 금지 |
 | 시각이 다르고 원본 버전이 승인 당시 그대로임 | `not_applied` | 지연 반영 가능성이 있어 `unknown` 유지 |
 | 다른 버전이거나 원본을 읽을 수 없어 판단 불가 | `unknown` | `unknown` 유지. 재전송 금지 |
 

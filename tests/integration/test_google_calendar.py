@@ -251,10 +251,67 @@ def test_verify_reads_only_and_judges():
     check = run(cal.verify(action))
     assert check.verdict == Verdict.APPLIED and check.checked_at == NOW
     assert check.evidence["revision"] == '"2"' and check.evidence["event_id"] == "dental"
+    assert check.evidence["marked"] is True
+    # 적용 뒤 사용자가 19시로 다시 옮기면 승인한 시각과 달라 적용으로 단정하지 않는다.
     google.event["etag"] = '"3"'
     google.event["start"] = {"dateTime": "2030-04-09T19:00:00+09:00"}
     google.event["end"] = {"dateTime": "2030-04-09T20:00:00+09:00"}
-    assert run(cal.verify(action)).verdict == Verdict.UNKNOWN
+    moved = run(cal.verify(action))
+    assert moved.verdict == Verdict.UNKNOWN and moved.evidence["marked"] is True
+    assert google.puts == 1
+
+
+def test_update_marks_event_and_keeps_other_private_properties():
+    import json
+
+    google = Google()
+    google.event["extendedProperties"] = {"private": {"other_app": "x"}, "shared": {"s": "1"}}
+    sent = []
+    original = google.__call__
+
+    def capture(request):
+        if request.method == "PUT":
+            sent.append(json.loads(request.content))
+        return original(request)
+
+    action = change()
+    run(calendar(capture).update(action))
+    assert sent[0]["extendedProperties"] == {
+        "private": {"other_app": "x", "hearts_operation_id": str(action.operation_id)},
+        "shared": {"s": "1"},
+    }
+
+
+def test_verify_does_not_claim_a_change_someone_else_made_to_the_same_time():
+    from app.contracts import Verdict
+
+    google = Google()
+    # Hearts가 보내기 전에 사용자가 다른 기기에서 똑같이 17~18시로 옮겼다.
+    google.event["etag"] = '"7"'
+    google.event["start"] = {"dateTime": "2030-04-09T17:00:00+09:00"}
+    google.event["end"] = {"dateTime": "2030-04-09T18:00:00+09:00"}
+    check = run(calendar(google).verify(change()))
+    assert check.verdict == Verdict.UNKNOWN and check.evidence["marked"] is False
+
+
+def test_verify_finds_change_applied_before_the_response_was_lost():
+    from app.contracts import ToolOutcome, Verdict
+
+    google = Google()
+    original = google.__call__
+
+    def lost_after_apply(request):
+        response = original(request)
+        if request.method == "PUT":
+            raise httpx.ReadTimeout("lost")  # Google은 반영했지만 응답이 사라짐
+        return response
+
+    cal = calendar(lost_after_apply)
+    action = change()
+    assert run(cal.update(action)).outcome == ToolOutcome.UNKNOWN
+    assert run(cal.verify(action)).verdict == Verdict.APPLIED
+    # 다른 작업의 표식은 우리 적용으로 보지 않는다.
+    assert run(cal.verify(change())).verdict == Verdict.UNKNOWN
     assert google.puts == 1
 
 
@@ -262,3 +319,69 @@ def test_create_is_not_supported():
     from app.contracts import ToolOutcome
 
     assert run(calendar(Google()).create(change())).outcome == ToolOutcome.FAILED
+
+
+def test_list_ignores_widget_only_fields_and_cancellation_on_later_page():
+    def google(request):
+        fields = request.url.params["fields"]
+        assert "etag" in fields and "nextPageToken" in fields
+        assert all(name not in fields for name in ("location", "description", "attendees"))
+        if "pageToken" not in request.url.params:
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        DENTAL,
+                        MEETING | {"location": "비공개 장소", "description": "비공개 메모"},
+                    ],
+                    "nextPageToken": "more",
+                },
+            )
+        return httpx.Response(200, json={"items": [{"id": "dental", "status": "cancelled"}]})
+
+    snapshot = read(calendar(google))
+    assert [(row.event_id, row.revision) for row in snapshot.events] == [
+        ("meeting", MEETING["etag"])
+    ]
+    assert "비공개" not in snapshot.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        {"items": [DENTAL, {"id": "missing-end", "etag": "1"}]},
+        {"items": [DENTAL | {"etag": None}]},
+        {"items": [DENTAL | {"start": {"dateTime": "bad"}}]},
+        {"items": None},
+        {},
+        {"kind": "calendar#event", "items": []},
+        {"items": [DENTAL], "nextPageToken": 123},
+    ],
+)
+def test_partial_calendar_is_not_available_for_booking(page):
+    with pytest.raises(ResourceReadError) as error:
+        read(calendar(lambda _: httpx.Response(200, json=page)))
+    assert error.value.code == "incomplete"
+
+
+@pytest.mark.parametrize("token", ["", "bad token", "invalid\nheader", None])
+def test_invalid_access_is_rejected_before_sending(token):
+    def google(request):
+        raise AssertionError("Google을 호출하면 안 됩니다.")
+
+    with pytest.raises(ResourceReadError) as error:
+        read(calendar(google, {ACCOUNT: lambda: token}))
+    assert error.value.code == "revoked"
+
+
+def test_empty_google_collection_and_page_without_items_are_valid():
+    pages = {
+        None: {"kind": "calendar#events", "nextPageToken": "last"},
+        "last": {"kind": "calendar#events"},
+    }
+
+    def google(request):
+        assert "kind" in request.url.params["fields"]
+        return httpx.Response(200, json=pages[request.url.params.get("pageToken")])
+
+    assert read(calendar(google)).events == ()

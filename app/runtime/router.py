@@ -1,8 +1,10 @@
 """개발용 단일 프로세스의 Agent 실행 API."""
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from typing import Annotated
 from uuid import UUID
 
@@ -31,14 +33,18 @@ from app.contracts import (
 from app.contracts.mobile_use import (
     MobileOffer,
     MobileReply,
+    MobileRoute,
     MobileSteer,
     MobileTurn,
+    RouteRequest,
     SteerReply,
 )
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import StaleProblem
 from app.core.config import ModelRoutes, default_mode
-from app.core.quota import QuotaSettings
+from app.core.quota import QuotaSettings, QuotaSubject
+from app.core.usage import UsageTracker
+from app.interaction import mobile_route
 from app.interaction.computer_use import transport
 from app.interaction.voice import VoiceCharacter
 
@@ -71,17 +77,24 @@ async def lifespan(app: FastAPI):
     ModelRoutes.load()
     QuotaSettings.load()
     phone = getattr(app.state, "phone", None)
-    async with open_storage() as storage:
+    async with open_storage() as storage, AsyncExitStack() as stack:
+        storage = replace(storage, shared=getattr(app.state, "shared", False))
         if phone:
             await phone.restore(storage.store)
         server = await transport.start_egress(transport.SOCKET_DIR) if transport.enabled() else None
         providers = getattr(app.state, "check_providers", None)
+        booking = None
+        if open_booking := getattr(app.state, "open_booking", None):
+            booking = await stack.enter_async_context(open_booking(storage, phone))
+            if booking:
+                providers = booking.providers
         checks = CheckRequests(storage, providers, require_room) if providers is not None else None
         runs = await restore_runs(storage, phone, checks=checks)
         try:
             if checks:
                 checks.start()
-            yield {"runs": runs, "storage": storage, "checks": checks}
+            async with booking.delivering(checks) if booking else nullcontext():
+                yield {"runs": runs, "storage": storage, "checks": checks, "booking": booking}
         finally:
             if checks:
                 await checks.close()
@@ -132,7 +145,6 @@ BookingV2 = Annotated[bool, Depends(booking_v2)]
             "headers": BOOKING_HEADERS,
             "content": {"application/json": {"example": PENDING_EXAMPLE}},
         },
-        404: {"description": "제안 확인을 사용할 수 없습니다."},
         503: {"description": "승인 대기나 현재 조건을 확인하지 못했습니다. 다시 조회하세요."},
     },
 )
@@ -141,7 +153,7 @@ async def pending(
 ) -> list[BookingApprovalView] | list[BookingApproval]:
     checks = getattr(request.state, "checks", None)
     if not checks:
-        raise HTTPException(404, "제안 확인을 사용할 수 없습니다.")
+        raise HTTPException(503, "제안 확인 저장소를 확인할 수 없습니다.")
     try:
         if v2:
             return await checks.pending_views(request.state.scope)
@@ -176,7 +188,7 @@ async def check_proposal(
 ) -> CheckAccepted:
     checks = getattr(request.state, "checks", None)
     if checks is None:
-        raise HTTPException(404, "제안이 없습니다.")
+        raise HTTPException(503, "제안 확인 저장소를 확인할 수 없습니다.")
     try:
         run_id = await checks.check_proposal(
             request.state.scope,
@@ -349,11 +361,7 @@ ConversationRun = Annotated[Run, Depends(conversation_run)]
     },
     openapi_extra={
         "requestBody": {
-            "content": {
-                "application/json": {
-                    "example": {"message": "화요일 팀 회의는 몇 시야?", "mode": "mock"}
-                }
-            }
+            "content": {"application/json": {"example": {"message": "오늘 내 일정을 알려줘."}}}
         }
     },
 )
@@ -456,6 +464,31 @@ async def accepted_view(run: Run) -> RunView:
     return view
 
 
+@mobile_router.post("/mobile-route", summary="기기 작업 여부 판단")
+async def route_mobile(request: Request, body: RouteRequest) -> MobileRoute:
+    if not mobile.enabled(request):
+        raise HTTPException(404, "모바일 탐색을 사용할 수 없습니다.")
+    # 화면이나 실행 토큰 없이 사용자 지시만 분류한다. 실행과 동일한 한도를 적용한다.
+    check_capacity()
+    capacity = run_capacity()
+    slot = capacity.reserve()
+    try:
+        await slot.wait()
+        tracker = UsageTracker()
+        tracker.routes = ModelRoutes.load()
+        tracker.quotas = request.state.storage.quotas
+        key_id = request.state.usage_key_id
+        tracker.quota_subject = QuotaSubject.key(key_id)
+        tracker.meter = partial(request.state.storage.usage.record, key_id)
+        async with asyncio.timeout(25):
+            return await mobile_route.classify(body, tracker)
+    except Exception:
+        # 모델 또는 검증 오류에 들어 있는 요청 내용을 반환하지 않는다.
+        raise HTTPException(503, "모바일 요청을 구분하지 못했습니다.") from None
+    finally:
+        capacity.release(slot)
+
+
 def _mobile_session(request: Request, run: Run) -> mobile.MobileSession:
     if not run.mobile or not mobile.enabled(request):
         raise HTTPException(404, "모바일 실행을 찾을 수 없습니다.")
@@ -499,6 +532,7 @@ async def delete_activity(request: Request, activity_id: UUID) -> Response:
         raise HTTPException(503, "활동 내역 삭제를 확인하지 못했습니다.") from None
     if not deleted:
         raise HTTPException(404, "활동 내역이 없거나 만료되었습니다.")
+    request.state.storage.refresh_widgets(request.state.scope)
     return Response(status_code=204)
 
 

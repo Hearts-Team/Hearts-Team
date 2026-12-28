@@ -847,6 +847,62 @@ def test_old_phone_draft_can_be_rejected_without_edits(playground):
     assert decisions == [{"approval_id": "a2", "approve": False}]
 
 
+def test_hidden_browser_preview_resumes_from_last_frame_until_result(playground):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    requests = []
+    jpeg = page.evaluate("document.createElement('canvas').toDataURL('image/jpeg').split(',')[1]")
+
+    def frame(route):
+        requests.append(urlsplit(route.request.url).query)
+        number = len(requests)
+        route.fulfill(
+            json={
+                "status": "running",
+                "frame": number,
+                "jpeg": jpeg,
+                "browser_progress": str(number),
+            }
+        )
+
+    def hide(hidden):
+        page.evaluate(
+            """hidden => {
+                Object.defineProperty(document, "hidden", {configurable:true, value:hidden});
+                document.dispatchEvent(new Event("visibilitychange"));
+            }""",
+            hidden,
+        )
+
+    page.route("**/runs/r1?after=*", frame)
+    start(page, "웹 탐색")
+    page.clock.install(time="2026-01-01T00:00:00Z")
+    page.clock.pause_at("2026-01-01T00:00:05Z")
+    emit(
+        page,
+        "message",
+        {"sequence": 1, "event_type": "tool_started", "call_index": 1, "tool_name": "browser_use"},
+    )
+    caption = page.locator("figure figcaption")
+    expect(caption).to_have_text("1")
+    hide(True)
+    page.clock.run_for(7000)
+    assert requests == ["after=0"]
+    hide(False)
+    expect(caption).to_have_text("2")
+    page.clock.run_for(700)
+    expect(caption).to_have_text("3")
+    hide(True)
+    emit(page, "result", {"run_id": "r1", "status": "completed", "message": "탐색 완료"})
+    expect(page.locator(".answer")).to_have_text("탐색 완료")
+    hide(False)
+    page.clock.run_for(2100)
+    expect(page.locator("figure")).to_have_count(0)
+    assert requests == ["after=0", "after=1", "after=2"]
+    assert page.evaluate("subscriptions") == ["/runs/r1/events"]
+
+
 def test_run_previews_and_cited_sources(playground):
     from playwright.sync_api import expect
 

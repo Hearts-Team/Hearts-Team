@@ -15,6 +15,7 @@ from .previews import RunPreviews
 
 class ActivityKind(StrEnum):
     SCHEDULE = "가상 일정 조회"
+    CALENDAR = "일정 조회"
     SEARCH = "웹 검색"
     BROWSER = "브라우저 탐색"
     PUBLIC = "공공데이터 조회"

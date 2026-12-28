@@ -581,6 +581,32 @@ def test_manual_phone_edits_do_not_replace_number_or_call(client, fake):
     assert fake.dials[0]["inputs"]["operationId"] == path.split("/")[-1]
 
 
+def test_rejected_phone_keeps_the_original_search(client, monkeypatch, fake):
+    from app.integration.connectors import search
+
+    from .computer_use.test_preview import Script, tool
+
+    monkeypatch.setenv("EXA_API_KEY", "fixture-only")
+    lookup = AsyncMock(return_value=[search.Result(url="https://example.org/hours")])
+    monkeypatch.setattr(search, "search", lookup)
+    model = Script(
+        tool("web_search", query="공방 운영시간"),
+        tool("make_phone_call", phone_number="02-000-0000", objective="영업시간 문의"),
+        tool("web_search", query="공방 영업일"),
+        AIMessage(content='{"message":"전화하지 않았습니다.","source_ids":[1],"preview_id":1}'),
+    )
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    run = client.post("/runs", json={"message": "운영시간 찾아보고 전화해 줘"}).json()
+    path = "/runs/" + run["run_id"]
+    view = wait_run(client, path, "waiting_approval")
+    decide_run(client, path, view["approval"], False).raise_for_status()
+    result = wait_run(client, path, "completed")
+    assert result["search"] == view["search"]
+    assert result["preview_url"] == "https://example.org/hours"
+    lookup.assert_awaited_once_with("공방 운영시간")
+    assert not fake.dials
+
+
 def test_rejected_phone_returns_to_model_without_dial(client, monkeypatch, fake):
     model, path, approval = start_phone_run(client, monkeypatch)
     assert decide_run(client, path, approval, False).status_code == 200
@@ -841,3 +867,41 @@ def test_error_payload_is_redacted(client, fake):
     result = client.post(prepare(client) + "/decision", json={"approve": True})
     assert "AO016" in result.text and "sensitive echo" not in result.text
     assert result.json()["finished"] and not fake.events
+
+
+def test_daily_dial_limit_per_user_and_total(fake, monkeypatch):
+    """KAT 유료 발신: 사람별, 서버 전체 하루 한도를 넘으면 전화하지 않는다."""
+    monkeypatch.setenv("HEARTS_KAT_DAILY_CALLS", "2")
+    monkeypatch.setenv("HEARTS_KAT_DAILY_CALLS_TOTAL", "3")
+
+    async def scenario():
+        service = PhoneService(KatClient(KatSettings("fake"), httpx.MockTransport(fake)))
+        assert (service.daily_per_user, service.daily_total) == (2, 3)
+        first, second = (Scope(user_id=uuid4(), assistant_id=uuid4()) for _ in range(2))
+
+        async def call(owner):
+            spec = CallSpec(phone_number="01000000000", objective="시험")
+            draft = await service.prepare(owner, spec)
+            return await service.decide(service.owned(owner, draft.id), True)
+
+        assert not (await call(first)).error
+        assert not (await call(first)).error
+        assert "발신 한도(2통)" in (await call(first)).error
+        assert not (await call(second)).error
+        assert "서버 전체 발신 한도(3통)" in (await call(second)).error
+        assert len(fake.dials) == 3
+
+        # 통화 기록이 지워지거나 서버가 다시 읽어도 오늘 센 수는 남는다.
+        restarted = PhoneService(KatClient(KatSettings("fake"), httpx.MockTransport(fake)))
+        await restarted.restore(service.store)
+        assert await restarted.count_dial(second)
+        assert len(fake.dials) == 3
+
+    asyncio.run(scenario())
+
+
+def test_daily_dial_limit_defaults(monkeypatch):
+    monkeypatch.delenv("HEARTS_KAT_DAILY_CALLS", raising=False)
+    monkeypatch.setenv("HEARTS_KAT_DAILY_CALLS_TOTAL", "많이")
+    service = PhoneService(Mock())
+    assert (service.daily_per_user, service.daily_total) == (10, 100)
