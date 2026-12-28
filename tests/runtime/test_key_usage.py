@@ -5,7 +5,6 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date, timedelta
-from functools import partial
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -17,6 +16,7 @@ from app.core.budget import BudgetExceeded
 from app.core.config import OPENAI_MODEL_ID
 from app.core.developer_keys import digest, keys
 from app.core.key_usage import Counts, UsageLedger, usage_id
+from app.core.quota import QuotaSubject
 from app.core.usage import UsageTracker, model_step, transmission, using
 
 from .api_helpers import HOST, MANAGE, expire_keys, issue, login, shared_client, wait_for_run, web
@@ -262,11 +262,42 @@ def test_window_and_concurrent_writers(budget_path, monkeypatch):
         b.close()
 
 
+def test_failed_aggregate_rolls_back_settlement_without_resending(
+    budget_path, monkeypatch, run_logs
+):
+    monkeypatch.setenv("HEARTS_LLM_KEY_DAILY_USD", "1")
+    key = usage_id(uuid4())
+    subject = QuotaSubject.key(key)
+    tracker = UsageTracker(quota_subject=subject)
+    model = SimpleNamespace(region_name="openai", model_id=OPENAI_MODEL_ID, max_tokens=32)
+
+    async def send():
+        with using(tracker):
+            async with transmission(model, [], {}) as (_, response):
+                response.usage = dict(input_tokens=10, output_tokens=3)
+
+    with closing(UsageLedger()) as ledger:
+        tracker.meter = ledger, key
+        asyncio.run(send())
+        with closing(sqlite3.connect(budget_path)) as db:
+            db.execute(
+                "CREATE TRIGGER fail BEFORE INSERT ON daily_usage "
+                "BEGIN SELECT RAISE(ABORT, 'offline'); END"
+            )
+        asyncio.run(send())
+        row = tracker.quotas.daily_budgets([subject])[subject]
+        total = ledger.report(1, key)[0].total
+        assert row.reserved_usd > 0
+        assert row.spent_usd == total.known_cost_usd == 0.000025
+        assert total.requests == 1 and tracker.summary().total_requests == 2
+        assert any(r.get("error_code") == "ledger_unavailable" for r in run_logs())
+
+
 def test_transmission_only_once_per_send_and_unknown_totals(monkeypatch, tmp_path):
     monkeypatch.delenv("HEARTS_LLM_BUDGET_PATH", raising=False)
     ledger, key = UsageLedger(), uuid4()
     tracker = UsageTracker()
-    tracker.meter = partial(ledger.record, key)
+    tracker.meter = ledger, key
     model = SimpleNamespace(region_name="openai", model_id=OPENAI_MODEL_ID, max_tokens=32)
 
     async def scenario():
