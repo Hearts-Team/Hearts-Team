@@ -17,6 +17,8 @@
 
 [공통 커넥터](../app/integration/connectors/public_data.py)는 고정된 HTTPS 경로만 사용한다. `apis.data.go.kr`은 GET으로 JSON 또는 지정한 8개 서비스의 XML을 읽는다. `api.odcloud.kr`은 정부24와 청약홈에 GET을 사용하고 국세청 사업자 상태 조회만 공개 사업자등록번호 한 건을 POST로 보낸다. 인증키, 사업자번호, 원본 응답은 모델의 도구 결과에 포함하지 않는다. 허용한 필드와 출처만 최대 5건 전달한다. 리디렉션, DTD가 있는 XML, 512 KiB 초과 응답은 거부한다.
 
+[카탈로그](../app/integration/tool_registry.py)에 페이지와 건수가 함께 있는 GET 도구 128개는 선택 인자 `page`를 받는다. 예를 들어 `kr_icn_parking`에 `{"page": 2}`를 보내면 기존 주차장 API에 `pageNo=2&numOfRows=5`로 요청한다. 생략하면 1페이지다. 양의 정수만 허용하며 페이지당 최대 5건과 서비스별 조회 조건은 그대로다. 다음 페이지가 필요하면 같은 조건으로 페이지 번호만 바꿔 호출한다. 도구를 한 번 호출하면 외부 요청도 한 번만 보낸다. 결과의 `requested_page`는 요청한 번호다. 응답의 일부만 보고 나머지 자료나 끝 페이지를 추정하지 않는다.
+
 빈 응답으로 대상이 없다고 단정하지 않는다. 예를 들어 시외버스는 터미널명으로 ID를 확인한 뒤 두 ID로 [당일 시간표](https://www.data.go.kr/data/15098541/openapi.do)를 조회한다. 터미널 검색 성공만으로 운행 여부를 알 수 없다. 에어코리아는 영문 측정소명을 받는다. 시각과 농도가 확인되지 않으면 수치를 추정하지 않는다.
 
 ## 실행
@@ -28,7 +30,7 @@ uv run --locked python -m tools.public_catalog search '인천공항 주차 가�
 uv run --locked python -m tools.public_catalog evaluate
 ```
 
-[Playground](../README.md#hearts-agent-playground)의 Bedrock 실행에서는 인증키와 승인 ID를 모두 설정해야 공공 조회가 켜진다. 계정이 선택되지 않은 실행에 한해 다음 서버 환경 변수를 읽는다. 키를 소스나 대화에 넣지 않는다.
+[Playground](../README.md#hearts-agent-playground)의 OpenAI와 Bedrock 실행에서는 인증키와 승인 ID를 모두 설정해야 공공 조회가 켜진다. 계정이 선택되지 않은 실행에 한해 다음 서버 환경 변수를 읽는다. 키를 소스나 대화에 넣지 않는다.
 
 | 변수 | 동작 |
 | --- | --- |

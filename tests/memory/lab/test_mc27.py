@@ -160,6 +160,20 @@ def test_note_has_only_the_count_and_the_other_memory_stays():
     assert turn.context.memories == [Y] and left == [Y.text]
 
 
+def test_forgetting_hides_equal_copies_but_keeps_distinct_memories_in_order():
+    other = X.model_copy(update={"about_user": False})
+    expiring = X.model_copy(update={"expires_at": datetime(9999, 1, 1, tzinfo=UTC)})
+    both = expiring.model_copy(update={"about_user": False})
+    kept = [other, Y, expiring, X.model_copy(update={"source": Y.source})]
+    # 서로 다른 키의 X 두 건 중 하나만 지워도 이번 답변에는 같은 기억이 남지 않는다.
+    turn, left = learn(
+        model(forget=[2, 1, 2], asked=True), memories=(X, both, X.model_copy(), *kept)
+    )
+    assert turn.note == RESULT_NOTE + " 기억 2건을 삭제했습니다."
+    assert left == [X.text, *(m.text for m in kept)]
+    assert turn.context.memories == kept
+
+
 def test_saved_words_are_not_in_the_note_either():
     script = model(remember=[said("표지-새말")], forget=[1], asked=True)
     turn, left = learn(script, goal="첫 번째는 잊고 표지-새말 기억해 줘")

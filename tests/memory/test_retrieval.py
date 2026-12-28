@@ -94,8 +94,10 @@ def test_own_memories_over_the_limit_are_selected_again(task, extra, kept):
     """한도를 넘으면 일부만 자르지 않고 모델이 모두 다시 고른다."""
     long = "가" * (OWN_MAX_CHARS - len(SPICY.text) + extra)
     records = [SPICY, Memory(text=long, source="chat:long", about_user=True), MINSU]
-    context = asyncio.run(build_context(task, records, ScriptedModel(ids=[1])))
-    assert context.memories == records[:kept]
+    model = ScriptedModel(ids=[1, 3])
+    context = asyncio.run(build_context(task, records, model))
+    assert [m["source"] for m in model.seen] == [m.source for m in records]
+    assert context.memories == [*records[:kept], MINSU]
 
 
 def test_model_is_told_which_memories_are_not_confirmed_as_the_users(task):

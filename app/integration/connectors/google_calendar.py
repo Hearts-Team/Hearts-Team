@@ -4,17 +4,18 @@
 - update: 승인 당시 버전(etag)이 그대로일 때만 시작·종료를 바꾼다. 쓰기 요청 자체에 If-Match를
   붙이고 자동 재전송하지 않는다. 전송 뒤 응답을 잃으면 unknown으로 돌려 verify에 맡긴다.
 - verify: 같은 계정의 같은 일정을 읽기만 하고 시작·종료·버전과 계정·일정 ID를 근거로 남긴다.
-- create: 신규 일정은 이번 시연 범위가 아니어서 쓰지 않고 실패로 돌려준다.
+- create: 이 커넥터는 등록된 일정의 시간만 바꾼다. 신규 작성 시에는 쓰지 않고 실패로 돌려준다.
 - 계정마다 접근 토큰을 돌려주는 함수를 받는다. 내 PC의 GoogleToken이든 앱이 보낸 토큰이든 같다.
 - 실패는 빈 일정과 구분해 ResourceReadError로 알린다. Google 응답 본문은 담지 않는다.
 - 취소된 일정은 빼고, 반복 일정은 한 번씩 펼친다. revision에는 etag를 쓴다.
 """
 
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from inspect import isawaitable
 from uuid import UUID
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
@@ -28,6 +29,128 @@ MAX_PAGES = 10
 UNTITLED = "(제목 없음)"
 
 TokenSource = Callable[[], str | Awaitable[str]]
+
+
+@dataclass(frozen=True, repr=False)
+class ListedEvent:
+    """기본 일정과 화면용 부가 필드를 구분한다. 예약 조회에는 부가 필드를 요청하지 않는다."""
+
+    event: CalendarEvent
+    all_day: bool
+    location: str | None
+    description: str | None
+
+
+def _when(value: dict | None, zone: ZoneInfo) -> datetime | None:
+    if not isinstance(value, dict):
+        return None
+    try:
+        if "dateTime" in value:
+            moment = datetime.fromisoformat(value["dateTime"])
+            if moment.tzinfo:
+                return moment
+            return moment.replace(
+                tzinfo=ZoneInfo(value["timeZone"]) if value.get("timeZone") else zone
+            )
+        if "date" in value:
+            return datetime.combine(date.fromisoformat(value["date"]), time(), zone)
+    except (ValueError, TypeError, ZoneInfoNotFoundError):
+        pass
+    return None
+
+
+def _listed(item: dict, zone: ZoneInfo, details: bool) -> ListedEvent:
+    start, end = _when(item.get("start"), zone), _when(item.get("end"), zone)
+    if start is None or end is None or end <= start:
+        raise ResourceReadError("incomplete")
+    event = CalendarEvent(
+        event_id=item["id"],
+        revision=item["etag"],
+        title=(item.get("summary") or "").strip() or UNTITLED,
+        window=TimeWindow(start=start, end=end),
+    )
+    return ListedEvent(
+        event,
+        "date" in item["start"],
+        item.get("location") if details else None,
+        item.get("description") if details else None,
+    )
+
+
+def _throttled(response: httpx.Response) -> bool:
+    # Calendar는 할당량 초과와 권한 회수 모두 403을 보낼 수 있다.
+    try:
+        reasons = response.json()["error"]["errors"]
+        return any(
+            row["reason"] in {"rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded"}
+            for row in reasons
+        )
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+async def list_primary_events(
+    http: httpx.AsyncClient,
+    token: str,
+    period: TimeWindow,
+    zone: ZoneInfo,
+    *,
+    details: bool = False,
+) -> tuple[ListedEvent, ...]:
+    """한 계정의 모든 페이지를 대조한다. 불완전한 응답을 빈 시간으로 해석하지 않는다."""
+    fields = "id,etag,status,summary,start,end"
+    if details:
+        fields += ",location,description"
+    params = {
+        "timeMin": period.start.isoformat(),
+        "timeMax": period.end.isoformat(),
+        "singleEvents": "true",
+        "orderBy": "startTime",
+        "maxResults": "250",
+        "timeZone": zone.key,
+        "fields": f"kind,nextPageToken,items({fields})",
+    }
+    found: dict[str, ListedEvent] = {}
+    for _ in range(MAX_PAGES):
+        # 공유 클라이언트의 다른 계정 쿠키·인증 헤더를 요청에 합치지 않는다.
+        request = httpx.Request(
+            "GET", EVENTS, params=params, headers={"Authorization": f"Bearer {token}"}
+        )
+        try:
+            response = await http.send(request, auth=None, follow_redirects=False)
+        except httpx.HTTPError:
+            raise ResourceReadError("unavailable") from None
+        if response.status_code == 401 or (
+            response.status_code == 403 and not _throttled(response)
+        ):
+            raise ResourceReadError("revoked")
+        if response.status_code == 404:
+            raise ResourceReadError("not_found")
+        if response.status_code != 200:
+            raise ResourceReadError("unavailable")
+        try:
+            data = response.json()
+            # 빈 컬렉션과 불완전한 성공 응답을 구분한다.
+            if data.get("kind", "calendar#events") != "calendar#events":
+                raise ResourceReadError("incomplete")
+            items = data.get("items", [] if data.get("kind") else None)
+            if not isinstance(items, list):
+                raise ResourceReadError("incomplete")
+            for item in items:
+                if item.get("status") == "cancelled":
+                    found.pop(item.get("id"), None)
+                    continue
+                row = _listed(item, zone, details)
+                found[row.event.event_id] = row
+            page = data.get("nextPageToken")
+            if page is None or page == "":
+                return tuple(found.values())
+            if not isinstance(page, str) or page == params.get("pageToken"):
+                raise ResourceReadError("incomplete")
+            params["pageToken"] = page
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise ResourceReadError("incomplete") from None
+    raise ResourceReadError("incomplete")
 
 
 class GoogleCalendar:
@@ -48,30 +171,12 @@ class GoogleCalendar:
 
     async def list_events(self, scope: Scope, period: TimeWindow) -> CalendarSnapshot:
         token = await self._account_token(scope)
-        params = {
-            "timeMin": period.start.isoformat(),
-            "timeMax": period.end.isoformat(),
-            "singleEvents": "true",
-            "orderBy": "startTime",
-            "maxResults": "250",
-            "timeZone": self._zone.key,
-        }
-        items: list[dict] = []
-        for _ in range(MAX_PAGES):
-            data = await self._get(token, params)
-            items += data.get("items", [])
-            if not (page := data.get("nextPageToken")):
-                break
-            params["pageToken"] = page
-        else:
-            # 일부만 읽은 목록을 빈 시간으로 오해하지 않게 한다.
-            raise ResourceReadError("incomplete")
-        events = tuple(e for item in items if (e := self._event(item)) is not None)
+        rows = await list_primary_events(self._http, token, period, self._zone)
         return CalendarSnapshot(
             account_id=scope.account_id,
             synced_at=self._now(),
             period=period,
-            events=events,
+            events=tuple(row.event for row in rows),
         )
 
     async def update(self, action: Action) -> ToolResult:
@@ -176,55 +281,10 @@ class GoogleCalendar:
             "event_id": str(body.get("id") or action.arguments.get("event_id")),
             "revision": body.get("etag"),
         }
-        start, end = self._when(body.get("start")), self._when(body.get("end"))
+        start, end = _when(body.get("start"), self._zone), _when(body.get("end"), self._zone)
         if start is not None and end is not None and start < end:
             evidence |= {"start": start.isoformat(), "end": end.isoformat()}
         return evidence
-
-    async def _get(self, token: str, params: dict[str, str]) -> dict:
-        try:
-            response = await self._http.get(
-                EVENTS, params=params, headers={"Authorization": f"Bearer {token}"}
-            )
-        except httpx.HTTPError:
-            raise ResourceReadError("unavailable") from None
-        if response.status_code in (401, 403):
-            raise ResourceReadError("revoked")
-        if response.status_code == 404:
-            raise ResourceReadError("not_found")
-        if response.status_code != 200:
-            raise ResourceReadError("unavailable")
-        try:
-            return response.json()
-        except ValueError:
-            raise ResourceReadError("unavailable") from None
-
-    def _event(self, item: dict) -> CalendarEvent | None:
-        if item.get("status") == "cancelled" or not item.get("id") or not item.get("etag"):
-            return None
-        start, end = self._when(item.get("start")), self._when(item.get("end"))
-        if start is None or end is None or end <= start:
-            return None
-        return CalendarEvent(
-            event_id=item["id"],
-            revision=item["etag"],
-            title=(item.get("summary") or "").strip() or UNTITLED,
-            window=TimeWindow(start=start, end=end),
-        )
-
-    def _when(self, value: dict | None) -> datetime | None:
-        if not value:
-            return None
-        try:
-            if "dateTime" in value:
-                moment = datetime.fromisoformat(value["dateTime"])
-                return moment if moment.tzinfo else moment.replace(tzinfo=self._zone)
-            if "date" in value:
-                # 종일 일정은 이 캘린더 시간대의 자정부터 다음 날 자정 전까지다.
-                return datetime.combine(date.fromisoformat(value["date"]), time(), self._zone)
-        except ValueError:
-            return None
-        return None
 
 
 def _change(action: Action) -> tuple[str, TimeWindow]:
@@ -248,6 +308,14 @@ async def _token(source: TokenSource) -> str:
         value = source()
         if isawaitable(value):
             value = await value
+        if (
+            not isinstance(value, str)
+            or not value
+            or not value.isascii()
+            or not value.isprintable()
+            or " " in value
+        ):
+            raise ValueError
     except Exception:
         # 토큰 오류 메시지에 비밀값이 섞이지 않게 사유 코드만 남긴다.
         raise ResourceReadError("revoked") from None
