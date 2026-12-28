@@ -56,6 +56,7 @@ from app.interaction import agenda, booking, phone, web_search
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_DESCRIPTION
 from app.memory import conversation
+from app.memory.router import router as memory_router
 from app.runtime import mobile
 from app.runtime.check_requests import CheckProviders
 from app.runtime.clarification import QUESTION_RULES, ask_user
@@ -341,6 +342,7 @@ def install_playground(
         endpoints.get(
             "/runs/usage", tags=["Agent Loop"], summary="내 API 키의 모델 사용량과 예상 비용"
         )(personal_usage)
+    endpoints.include_router(memory_router)
     endpoints.include_router(router)
 
     # 두 경로가 동일한 실행 개수 제한과 종료 처리를 공유한다.

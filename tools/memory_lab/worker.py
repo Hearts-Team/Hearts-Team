@@ -67,6 +67,7 @@ class Quote(BaseChatModel):
         self.calls.append(call)
         if phase == "extraction":
             said = {"spans": [utterance], "about_user": utterance.startswith("나는 ")}
+            said["sensitive"] = False
             args = {"remember": [said], "forget": [], "asked": False}
         else:
             args = {"ids": [m["id"] for m in request["memories"]]}

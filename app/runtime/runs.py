@@ -1115,7 +1115,7 @@ class Run:
             return
         if not conversation.enabled():
             # 기억을 껐으면 새로 저장하지 않는다. 잊어 달라는 부탁은 지킨다.
-            plan = plan.model_copy(update={"remember": []})
+            plan = plan.model_copy(update={"remember": [], "sensitive": []})
         memories = MemoryStore(self.storage.store, self.task.scope)
         note, _ = await conversation.apply_plan(plan, self.id, memories)
         await self._save_memory(None, note)
