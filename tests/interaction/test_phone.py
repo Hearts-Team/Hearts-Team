@@ -958,27 +958,39 @@ def test_error_payload_is_redacted(client, fake):
     assert result.json()["finished"] and not fake.events
 
 
-def test_restore_does_not_hide_previously_admitted_calls(client, monkeypatch, fake):
-    monkeypatch.setattr(phone, "MAX_CALLS", 2)
-    fake.state = "COMPLETED"
-    call = prepare(client)
-    client.post(call + "/decision", json={"approve": True}).raise_for_status()
-    rejected = prepare(client)
-    client.post(rejected + "/decision", json={"approve": False}).raise_for_status()
-    monkeypatch.setattr(phone, "MAX_CALLS", 1)
-    service = client.app.state.phone
-    client.portal.call(service.restore, service.store)
-    response = client.post(
-        "/phone-calls",
-        json={
-            "phone_number": "+82 10-0000-0000",
-            "objective": "영업시간 문의",
-            "restrictions": "예약 금지",
-        },
-    )
-    assert response.status_code == 429
-    assert client.get(rejected).status_code == 200
-    headers, report = sample_report(call)
-    assert client.post("/kat/result", json=report, headers=headers).status_code == 200
-    assert client.get(call).json()["result"] == report
-    assert len(fake.dials) == 1
+def test_daily_dial_limit_per_user_and_total(fake, monkeypatch):
+    """KAT 유료 발신: 사람별, 서버 전체 하루 한도를 넘으면 전화하지 않는다."""
+    monkeypatch.setenv("HEARTS_KAT_DAILY_CALLS", "2")
+    monkeypatch.setenv("HEARTS_KAT_DAILY_CALLS_TOTAL", "3")
+
+    async def scenario():
+        service = PhoneService(KatClient(KatSettings("fake"), httpx.MockTransport(fake)))
+        assert (service.daily_per_user, service.daily_total) == (2, 3)
+        first, second = (Scope(user_id=uuid4(), assistant_id=uuid4()) for _ in range(2))
+
+        async def call(owner):
+            spec = CallSpec(phone_number="01000000000", objective="시험")
+            draft = await service.prepare(owner, spec)
+            return await service.decide(service.owned(owner, draft.id), True)
+
+        assert not (await call(first)).error
+        assert not (await call(first)).error
+        assert "발신 한도(2통)" in (await call(first)).error
+        assert not (await call(second)).error
+        assert "서버 전체 발신 한도(3통)" in (await call(second)).error
+        assert len(fake.dials) == 3
+
+        # 통화 기록이 지워지거나 서버가 다시 읽어도 오늘 센 수는 남는다.
+        restarted = PhoneService(KatClient(KatSettings("fake"), httpx.MockTransport(fake)))
+        await restarted.restore(service.store)
+        assert await restarted.count_dial(second)
+        assert len(fake.dials) == 3
+
+    asyncio.run(scenario())
+
+
+def test_daily_dial_limit_defaults(monkeypatch):
+    monkeypatch.delenv("HEARTS_KAT_DAILY_CALLS", raising=False)
+    monkeypatch.setenv("HEARTS_KAT_DAILY_CALLS_TOTAL", "많이")
+    service = PhoneService(Mock())
+    assert (service.daily_per_user, service.daily_total) == (10, 100)

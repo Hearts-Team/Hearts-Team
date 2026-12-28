@@ -1,9 +1,10 @@
 """Hearts 발신 제안, 일회성 승인, 통화 상태와 업무 결과를 분리한다."""
 
 import asyncio
+import os
 import secrets
 from contextlib import suppress
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -53,6 +54,20 @@ RESULT_GRACE_SECONDS = 5
 CALL_WAIT_SECONDS = MAX_SECONDS + 120  # 발신 설정, 연결 대기 및 상태 조회 여유
 MAX_CALLS = 100
 CALLS = ("phone_calls",)
+DIALS = "phone_daily_dials"
+KST = timezone(timedelta(hours=9))
+DIAL_COUNT_MINUTES = 2 * 24 * 60  # 날짜가 바뀐 뒤 하루 더 남기고 지운다.
+
+
+def _limit(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    try:
+        value = int(raw) if raw else default
+    except ValueError:
+        value = default
+    return max(0, value)
+
+
 # 통화 종료 여부와 별개로 상대방이 보고한 업무 결과를 사용한다.
 REPORT_OUTCOMES = {
     "CONFIRMED": ToolOutcome.SUCCEEDED,
@@ -218,6 +233,31 @@ class PhoneService:
         self.client = client
         self.store: BaseStore = InMemoryStore()
         self.calls: dict[UUID, Call] = {}
+        # KAT 유료 발신 비용을 막는다. 0이면 발신하지 않는다.
+        self.daily_per_user = _limit("HEARTS_KAT_DAILY_CALLS", 10)
+        self.daily_total = _limit("HEARTS_KAT_DAILY_CALLS_TOTAL", 100)
+        self._dial_count_lock = asyncio.Lock()
+
+    async def count_dial(self, scope: Scope) -> str | None:
+        """발신 직전에 오늘(KST) 발신 수를 하나 늘린다. 한도를 넘으면 늘리지 않고 사유를 돌려준다.
+
+        기록은 통화 기록과 따로 둔다. 통화 기록은 보관 기한이 지나면 지워지기 때문이다.
+        """
+        namespace = (DIALS, datetime.now(KST).date().isoformat())
+        user = str(scope.user_id)
+        ttl = DIAL_COUNT_MINUTES if self.store.supports_ttl else None
+        async with self._dial_count_lock:
+            total = await self.store.aget(namespace, "total")
+            mine = await self.store.aget(namespace, user)
+            total_count = total.value["count"] if total else 0
+            mine_count = mine.value["count"] if mine else 0
+            if total_count >= self.daily_total:
+                return f"오늘 서버 전체 발신 한도({self.daily_total}통)를 넘어 전화하지 않았습니다."
+            if mine_count >= self.daily_per_user:
+                return f"오늘 발신 한도({self.daily_per_user}통)를 넘어 전화하지 않았습니다."
+            await self.store.aput(namespace, "total", {"count": total_count + 1}, ttl=ttl)
+            await self.store.aput(namespace, user, {"count": mine_count + 1}, ttl=ttl)
+        return None
 
     async def restore(self, store: BaseStore) -> None:
         for old in self.calls.values():
@@ -419,6 +459,10 @@ class PhoneService:
 
     async def _dial(self, call: Call) -> None:
         action = call.approval.action
+        if refused := await self.count_dial(action.scope):
+            call.error = refused
+            await self._save(call)
+            return
         try:
             with log_phase("phone_dial"):
                 call.group, channel, agent = await self.client.setup()
