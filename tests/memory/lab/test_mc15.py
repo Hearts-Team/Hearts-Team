@@ -63,9 +63,13 @@ def test_only_our_marker_and_both_boundaries_resolve_an_unknown_change(edit):
         before = len(source.log)
         for invoke in (recover_change, execute_change):
             result = await invoke(action, store, source.connector())
+            saved = await store.lookup(action)
             if edit == "unchanged":
+                assert saved.verdict == "applied"
                 assert result.outcome == "succeeded" and result.data == {"target_matches": True}
             else:
+                # 미반영을 확인한 경우도 실행 결과는 unknown이므로 저장된 근거를 따로 본다.
+                assert saved.verdict == "unknown"
                 assert result.outcome == "unknown" and not result.data
         read = "unavailable" if source.offline else "read"
         assert source.history[before:] == [read] * (1 if edit == "unchanged" else 2)
