@@ -252,11 +252,12 @@ def test_verify_reads_only_and_judges():
     assert check.verdict == Verdict.APPLIED and check.checked_at == NOW
     assert check.evidence["revision"] == '"2"' and check.evidence["event_id"] == "dental"
     assert check.evidence["marked"] is True
-    # 적용 뒤 사용자가 다시 옮겨도 우리 변경은 한 번 적용된 것이다.
+    # 적용 뒤 사용자가 19시로 다시 옮기면 승인한 시각과 달라 적용으로 단정하지 않는다.
     google.event["etag"] = '"3"'
     google.event["start"] = {"dateTime": "2030-04-09T19:00:00+09:00"}
     google.event["end"] = {"dateTime": "2030-04-09T20:00:00+09:00"}
-    assert run(cal.verify(action)).verdict == Verdict.APPLIED
+    moved = run(cal.verify(action))
+    assert moved.verdict == Verdict.UNKNOWN and moved.evidence["marked"] is True
     assert google.puts == 1
 
 

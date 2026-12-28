@@ -4,8 +4,8 @@
 - update: 승인 당시 버전(etag)이 그대로일 때만 시작·종료를 바꾼다. 쓰기 요청 자체에 If-Match를
   붙이고 자동 재전송하지 않는다. 같은 요청에 작업 ID 표식(extendedProperties.private)을 남긴다.
   전송 뒤 응답을 잃으면 unknown으로 돌려 verify에 맡긴다.
-- verify: 같은 계정의 같은 일정을 읽기만 한다. 우리 표식이 있을 때만 적용으로 본다. 시각이 목표와
-  같아도 표식이 없으면 다른 사람이 바꿨을 수 있어 적용으로 단정하지 않는다.
+- verify: 같은 계정의 같은 일정을 읽기만 한다. 우리 표식이 있고 시각이 승인한 값과 같을 때만
+  적용으로 본다. 시각이 같아도 표식이 없거나, 표식이 있어도 그 뒤 시각이 바뀌었으면 unknown이다.
 - create: 이 커넥터는 등록된 일정의 시간만 바꾼다. 신규 작성 시에는 쓰지 않고 실패로 돌려준다.
 - 계정마다 접근 토큰을 돌려주는 함수를 받는다. 내 PC의 GoogleToken이든 앱이 보낸 토큰이든 같다.
 - 실패는 빈 일정과 구분해 ResourceReadError로 알린다. Google 응답 본문은 담지 않는다.
@@ -248,7 +248,7 @@ class GoogleCalendar:
             )
 
         try:
-            event_id, _ = _change(action)
+            event_id, window = _change(action)
             token = await self._account_token(action.scope)
         except (ValueError, ResourceReadError):
             return result(Verdict.UNKNOWN, "원본을 조회할 수 없음")
@@ -271,9 +271,12 @@ class GoogleCalendar:
         evidence["marked"] = isinstance(private, dict) and private.get(MARK) == str(
             action.operation_id
         )
-        # 목표 시각과 같다는 것만으로는 적용을 단정하지 않는다. 우리 표식이 있어야 한다.
-        if evidence["marked"]:
+        actual = TimeWindow(start=evidence["start"], end=evidence["end"])
+        # 우리 표식과 승인한 시각이 모두 맞아야 적용이다(target_matches). 하나만 맞으면 단정하지 않는다.
+        if evidence["marked"] and actual == window:
             return result(Verdict.APPLIED, evidence=evidence)
+        if evidence["marked"]:
+            return result(Verdict.UNKNOWN, "적용 뒤 시각이 다시 바뀜", evidence)
         if evidence.get("revision") == action.expected_revision:
             return result(Verdict.NOT_APPLIED, evidence=evidence)
         return result(Verdict.UNKNOWN, "승인 이후 다른 변경이 있어 판정할 수 없음", evidence)
