@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from langchain_core.messages import BaseMessage, BaseMessageChunk
 from pydantic import BaseModel
 
-from .bedrock_limiter import WaitBudget, verify_evidence
+from .bedrock_limiter import EvidenceChanged, WaitBudget, verify_evidence
 from .config import BEDROCK_THROTTLE_DELAYS, ModelRole, ModelRoutes
 from .throttling import retry_model
 from .usage import UsageTracker, active_usage, model_step, stream_attempt, using
@@ -89,10 +89,18 @@ class ToolBindings:
 
 async def _attempt(chain, messages, options):
     # 재시도마다 입력을 다시 만든다. 서버의 검증 함수는 LangChain 옵션에 섞지 않는다.
-    request = await messages() if callable(messages) else messages
-    result = await chain.ainvoke(request, **options)
-    await verify_evidence()
-    return result
+    while True:
+        request = await messages() if callable(messages) else messages
+        try:
+            result = await chain.ainvoke(request, **options)
+        except EvidenceChanged:
+            # 전송 순서나 예산을 기다리는 동안 바뀌었다. 보내지 않았으므로 남은 근거로 다시 만든다.
+            if not callable(messages):
+                raise
+            continue
+        # 이미 보낸 요청의 답은 근거가 바뀌었으면 쓰지 않는다.
+        await verify_evidence()
+        return result
 
 
 async def invoke(
@@ -160,11 +168,21 @@ async def stream(
 
         async def read():
             nonlocal received
-            request = await messages() if callable(messages) else messages
-            async with stream_attempt(chat.astream(request, **options)) as chunks:
-                async for chunk in chunks:
-                    received = True
-                    await verify_evidence()
-                    on_chunk(chunk)
+            while True:
+                request = await messages() if callable(messages) else messages
+                try:
+                    async with stream_attempt(chat.astream(request, **options)) as chunks:
+                        async for chunk in chunks:
+                            received = True
+                            await verify_evidence()
+                            on_chunk(chunk)
+                except EvidenceChanged:
+                    # 첫 조각을 받았으면 이미 보낸 요청이다.
+                    if received or not callable(messages):
+                        raise
+                    continue
+                # 마지막 조각 뒤 종료와 정산을 기다리는 동안에도 바뀔 수 있다.
+                await verify_evidence()
+                return
 
         await retry_model(read, delays, budget=budget, can_retry=lambda: not received)

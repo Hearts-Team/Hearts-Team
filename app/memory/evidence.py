@@ -7,12 +7,17 @@ from langgraph.store.base import BaseStore
 from pydantic import BaseModel, ConfigDict
 
 from app.contracts import Memory, Scope
+from app.core.bedrock_limiter import EvidenceChanged
 
 from .store import MemoryStore, is_active
 
 
 class MemoryChanged(RuntimeError):
     """이미 보낸 요청이나 승인안의 근거를 확인할 수 없다."""
+
+
+class MemoryReduced(MemoryChanged, EvidenceChanged):
+    """근거 일부가 지워지거나 만료됐다. 저장소를 읽지 못한 경우와 달리 나머지는 확인했다."""
 
 
 class Evidence(BaseModel):
@@ -39,6 +44,10 @@ class MemoryInput:
     def changed(self) -> bool:
         # 근거를 잃을 때만 current를 새 객체로 바꾼다. 빠진 키를 다시 받지 않는다.
         return self.current is not self.original
+
+    def accept_current(self) -> None:
+        """모델의 답이 아직 없을 때만 부른다. 남은 근거를 처음부터 고른 것으로 삼는다."""
+        self.original = self.current
 
     async def _read_current(self) -> dict[str, Memory]:
         if not self.current.versions:
@@ -75,7 +84,7 @@ class MemoryInput:
         previous = self.current
         await self._read_current()
         if self.current is not previous:
-            raise MemoryChanged
+            raise MemoryReduced
 
     async def require_original(self) -> None:
         await self._read_current()

@@ -102,7 +102,7 @@ from .checks import ProposalNotRegistered, read_deadline
 from .clarification import public_check_question
 from .demo import DemoModel, schedule_answer, schedule_day, schedule_tool
 from .grants import select_option
-from .graph import AgentRuntime, CheckExpired, model_failure
+from .graph import MEMORY_FAILED, AgentRuntime, CheckExpired, model_failure
 from .mobile import MobileSession
 from .previews import RunPreviews
 from .proposal_source import ResolvedProblem
@@ -1129,8 +1129,8 @@ class Run:
 
     async def _memory_failed(self, exc: Exception) -> None:
         self.trace.log.event("memory", "failed", error_code=failure_code(exc))
-        error = "기억을 확인하지 못해 답변을 멈췄어요. 다시 시도해 주세요."
-        await self._finish(TaskStatus.FAILED, model_failure(exc, error), code=failure_code(exc))
+        message = model_failure(exc, MEMORY_FAILED)
+        await self._finish(TaskStatus.FAILED, message, code=failure_code(exc))
 
     async def _finish(self, status: TaskStatus, message: str, *, code: str | None = None) -> None:
         if code and self.trace:
