@@ -1,13 +1,11 @@
 """최종 시각이나 성공 응답으로는 알 수 없는 적용 횟수를 원본에서 센다."""
 
 import asyncio
-import multiprocessing
-import signal
 
 import pytest
 
-from tests.integration.test_google_calendar import DENTAL, NOW, change
-from tests.memory.lab.calendar_origin import CalendarOrigin, connector
+from tests.integration.test_google_calendar import DENTAL, change
+from tests.memory.lab.calendar_origin import CalendarOrigin, interrupt_update
 
 
 @pytest.mark.parametrize(
@@ -39,38 +37,11 @@ def test_restart_observes_the_source_not_the_reply(loss, reply, verdict, history
     assert replay() == replay()
 
 
-def _worker(pipe, action):
-    def dispatch(*request):
-        pipe.send(request)
-        return pipe.recv()
-
-    asyncio.run(connector(action.scope, dispatch, lambda: NOW).update(action))
-
-
 @pytest.mark.parametrize("loss,applied", [("before", False), ("after", True), (None, True)])
 def test_source_survives_worker_kill_before_reply(loss, applied):
     action = change()
     source = CalendarOrigin(action, lose=loss)
-    ctx = multiprocessing.get_context("spawn")
-    parent, child = ctx.Pipe()
-    with parent, child:
-        process = ctx.Process(target=_worker, args=(child, action))
-        process.start()
-        try:
-            assert parent.poll(30)
-            parent.send(source.handle(*parent.recv()))
-            assert parent.poll(10)
-            reply = source.handle(*parent.recv())
-            assert (reply is None) == (loss is not None)
-            if reply is not None:
-                source.record("withheld")
-            assert "attempt" in source.history
-            assert process.is_alive()
-        finally:
-            process.kill()
-            process.join(timeout=10)
-        assert process.exitcode == -signal.SIGKILL
-        process.close()
+    interrupt_update(source, action)
     check = asyncio.run(source.connector().verify(action))
     assert check.verdict == ("applied" if applied else "not_applied")
     assert source.history.count("apply") == int(applied)

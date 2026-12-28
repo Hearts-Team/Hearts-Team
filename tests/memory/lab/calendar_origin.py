@@ -1,6 +1,9 @@
 """작업자와 별개로 시험 진행자가 소유하는 가상 일정. 실제 Google 커넥터의 HTTP 경계만 대체한다."""
 
+import asyncio
 import json
+import multiprocessing
+import signal
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -106,3 +109,37 @@ def connector(scope, dispatch, clock):
         http=httpx.AsyncClient(transport=httpx.MockTransport(send)),
         now=clock,
     )
+
+
+def _worker(pipe, action, write):
+    def dispatch(*request):
+        pipe.send(request)
+        return pipe.recv()
+
+    asyncio.run(write(connector(action.scope, dispatch, lambda: NOW), action))
+
+
+def interrupt_update(source, action, write=GoogleCalendar.update):
+    """원본은 부모에 두고 자식이 변경 응답을 받기 전에 강제 종료한다."""
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe()
+    with parent, child:
+        process = ctx.Process(target=_worker, args=(child, action, write))
+        process.start()
+        child.close()
+        try:
+            assert parent.poll(30)
+            parent.send(source.handle(*parent.recv()))
+            assert parent.poll(10)
+            lost = source.lose is not None
+            reply = source.handle(*parent.recv())
+            assert (reply is None) == lost
+            if reply is not None:
+                source.record("withheld")
+            assert "attempt" in source.history
+            assert process.is_alive()
+        finally:
+            process.kill()
+            process.join(timeout=10)
+        assert process.exitcode == -signal.SIGKILL
+        process.close()
