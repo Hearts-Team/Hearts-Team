@@ -227,7 +227,7 @@ def test_restarted_run_does_not_guess_which_memories_were_sent(storage, monkeypa
 
 
 def test_failed_selection_is_not_shown_as_no_memories_used(lab):
-    lab.store(Memory(text=SPICY, source="chat:old", about_user=True))
+    lab.store(Memory(text="민수는 회를 못 먹어", source="chat:old"))
     lab.ask("저녁 골라 줘")
     assert lab.state()["run"]["memory"] == "on"
     _, result = lab.ask("점심 골라 줘", errors=[RuntimeError("고장")] * 2)

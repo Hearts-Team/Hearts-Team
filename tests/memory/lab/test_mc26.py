@@ -18,6 +18,8 @@ END = datetime(2026, 12, 28, tzinfo=SEOUL)
 TICK = timedelta(microseconds=1)
 USUAL = Memory(text="메일 요약은 9시에 해 줘", source="chat:usual", about_user=True)
 WEEK = Memory(text="이번 주만 10시에 해 줘", source="chat:week", about_user=True, expires_at=END)
+# 본인 기억만 있으면 고르기 요청을 보내지 않는다.
+MINSU = Memory(text="민수는 메일을 안 봐", source="chat:minsu")
 
 
 def requests(model):
@@ -57,10 +59,14 @@ def turn_at(at, *memories, model=None, goal="메일 요약해 줘"):
 @pytest.mark.parametrize("zone", [SEOUL, UTC])
 @pytest.mark.parametrize(
     ("at", "expected"),
-    [(END - TICK, [USUAL, WEEK]), (END, [USUAL]), (END + TICK, [USUAL])],
+    [
+        (END - TICK, [USUAL, WEEK, MINSU]),
+        (END, [USUAL, MINSU]),
+        (END + TICK, [USUAL, MINSU]),
+    ],
 )
 def test_exception_leaves_both_requests_at_the_boundary(at, expected, zone):
-    turn, keys, left, seen = turn_at(at.astimezone(zone), USUAL, WEEK)
+    turn, keys, left, seen = turn_at(at.astimezone(zone), USUAL, WEEK, MINSU)
     sent = [(i, m.text) for i, m in enumerate(expected, 1)]
     assert seen == {"Selection": [sent], "Extraction": [sent]}
     assert turn.context.memories == expected
@@ -167,7 +173,7 @@ def test_failed_reading_or_selection_is_not_an_empty_context(monkeypatch, broken
             )
     else:
         with pytest.raises(RuntimeError):
-            turn_at(END, USUAL, model=Broken(broken=broken, seen=[]))
+            turn_at(END, USUAL, MINSU, model=Broken(broken=broken, seen=[]))
 
 
 def test_failed_extraction_keeps_the_active_context():
