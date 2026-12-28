@@ -68,13 +68,23 @@ EXTRACT_PROMPT = (
 
 # 모델이 놓쳐도 저장하지 않는다. 애매하면 저장하지 않는 쪽을 택한다.
 SECRET = re.compile(
-    r"(?:비밀\s*번호|비번|암호(?!화)|패스워드|인증\s*(?:번호|코드|토큰)|password|passwd|passcode|otp|api[\s_-]*key|token|토큰)"
+    r"(?:비밀\s*번호|비번(?!\s*(?:근무|휴무))|암호(?!화|\s*해독)|패스워드|인증\s*(?:번호|코드|토큰)"
+    r"|password|passwd|passcode|otp|api[\s_-]*key|(?:token|토큰)(?![은는이가을를]?\s*\d{1,6}\s*개))"
     r"[^\n]{0,20}?(?P<value>[0-9A-Za-z!@#$%^&*]{3,})"
     r"|(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)"  # 카드 번호
     r"|(?<!\d)\d{6}\s*-?\s*[1-8]\d{6}(?!\d)"  # 주민등록번호
     r"|(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[A-Za-z0-9_-]{24,}",  # 키와 토큰
     re.IGNORECASE,
 )
+
+
+# 따옴표 안의 말만 떼면 누가 한 말인지 알 수 없다. 영어의 줄임표(don't)는 따옴표로 보지 않는다.
+QUOTE = re.compile(
+    r"(?<![0-9A-Za-z])'(?:[^'\n]|(?<=[A-Za-z])'(?=[A-Za-z]))+'(?![0-9A-Za-z])"
+    r"|\"[^\"\n]+\"|‘[^’]+’|“[^”]+”|「[^」]+」"
+)
+# 붙여 넣은 메일은 어디서 끝나는지 알 수 없으므로 보낸 사람 줄부터 끝까지 남의 글로 본다.
+MAIL = re.compile(r"^[ \t]*(?:보낸[ \t]*사람|발신자|From)[ \t]*[:：]", re.IGNORECASE | re.MULTILINE)
 
 
 class Statement(BaseModel):
@@ -114,12 +124,26 @@ def secret_ranges(message: str) -> list[tuple[int, int]]:
 
 
 def locate(spans: Sequence[str], message: str) -> list[tuple[int, int]] | None:
-    """각 부분의 위치. 하나라도 원문에 없거나 순서가 다르면 None이다."""
+    """사용자가 한 말에서 각 부분의 위치. 하나라도 없거나 순서가 다르면 None이다."""
+    quotes = [match.span() for match in QUOTE.finditer(message)]
+    mail = MAIL.search(message)
+    limit = mail.start() if mail else len(message)
+
+    def cut_from_quote(start: int, end: int) -> bool:
+        # 인용문 밖의 말까지 고른 부분만 남긴다.
+        return any(
+            start < e and b < end and not (start <= b and e <= end and (start, end) != (b, e))
+            for b, e in quotes
+        )
+
     found = []
     end = 0
     for span in spans:
         span = span.strip()
-        start = message.find(span, end)
+        start = message.find(span, end, limit)
+        # 같은 말을 인용문 밖에서도 했으면 그쪽을 쓴다.
+        while span and start >= 0 and cut_from_quote(start, start + len(span)):
+            start = message.find(span, start + 1, limit)
         if not span or start < 0:
             return None
         end = start + len(span)
