@@ -7,6 +7,7 @@ FastAPI 앱 한 개에서 다섯 모듈을 연결합니다. 진입점은 [app/ma
 관리자는 별도 경로 `/admin/`에서 Nginx Basic 인증을 사용합니다. 서버는 웹 세션, Basic 계정,
 직접 API 호출의 실행 기록을 분리하고 각 범위 안에서 사용자별로 Scope를 발급합니다.
 [웹 UI](../app/web/) → [실행 API](../app/runtime/router.py) → [실행 관리](../app/runtime/runs.py) → [Agent Loop](../app/runtime/graph.py) 순으로 연결합니다.
+[모바일 탐색](mobile-use.md)은 공용 실행 API에서 [기기 세션](../app/runtime/mobile.py)과 [화면 판단](../app/interaction/mobile_use.py)을 연결합니다.
 [일정 조회 데모](../app/runtime/demo.py)의 모델과 가상 일정 도구를 CLI와 Playground에서 공유합니다.
 데모는 기본적으로 오프라인에서 실행하며 `--openai` 또는 `--bedrock`을 지정하면 실제 모델과 가상 일정 도구를 연결합니다.
 아래 표는 팀에서 구현할 기능의 위치를 나타냅니다.
