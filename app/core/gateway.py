@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from langchain_core.messages import BaseMessage, BaseMessageChunk
 from pydantic import BaseModel
 
-from .bedrock_limiter import WaitBudget
+from .bedrock_limiter import WaitBudget, verify_evidence
 from .config import BEDROCK_THROTTLE_DELAYS, ModelRole, ModelRoutes
 from .throttling import retry_model
 from .usage import UsageTracker, active_usage, model_step, stream_attempt, using
@@ -87,6 +87,14 @@ class ToolBindings:
         return self._chain
 
 
+async def _attempt(chain, messages, options):
+    # 재시도마다 입력을 다시 만든다. 서버의 검증 함수는 LangChain 옵션에 섞지 않는다.
+    request = await messages() if callable(messages) else messages
+    result = await chain.ainvoke(request, **options)
+    await verify_evidence()
+    return result
+
+
 async def invoke(
     *,
     role: ModelRole,
@@ -109,7 +117,7 @@ async def invoke(
             options.setdefault("max_tokens", model.max_tokens)
         bindings = tools if isinstance(tools, ToolBindings) else ToolBindings(tools)
         chain = bindings.bind(chat)
-        return await retry_model(lambda: chain.ainvoke(messages, **options), delays, budget=budget)
+        return await retry_model(lambda: _attempt(chain, messages, options), delays, budget=budget)
 
 
 async def structured[T: BaseModel](
@@ -120,12 +128,15 @@ async def structured[T: BaseModel](
     context: UsageTracker | None = None,
     model=None,
     delays: Sequence[float] = BEDROCK_THROTTLE_DELAYS,
+    budget: WaitBudget | None = None,
     **options,
 ) -> T:
     with step(role, context):
         chat = await resolve(role, model)
         chain = chat.with_structured_output(schema)
-        result = await retry_model(lambda: chain.ainvoke(messages, **options), delays)
+        result = await retry_model(
+            lambda: _attempt(chain, messages, options), delays, budget=budget
+        )
         if not isinstance(result, schema):
             raise RuntimeError("구조화된 모델 응답이 없습니다.")
         return result
@@ -149,9 +160,10 @@ async def stream(
 
         async def read():
             nonlocal received
-            async with stream_attempt(chat.astream(messages, **options)) as chunks:
-                async for chunk in chunks:
-                    received = True
-                    on_chunk(chunk)
+            request = await messages() if callable(messages) else messages
+            async for chunk in chat.astream(request, **options):
+                received = True
+                await verify_evidence()
+                on_chunk(chunk)
 
         await retry_model(read, delays, budget=budget, can_retry=lambda: not received)

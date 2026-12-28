@@ -62,7 +62,7 @@ from .check_openapi import (
 )
 from .check_requests import CheckRequests
 from .check_store import CheckConflict
-from .checkpoint import open_storage
+from .checkpoint import open_storage, runtime_owner
 from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacity
 
 MAX_RUNS = 50
@@ -77,7 +77,7 @@ async def lifespan(app: FastAPI):
     ModelRoutes.load()
     QuotaSettings.load()
     phone = getattr(app.state, "phone", None)
-    async with open_storage() as storage, AsyncExitStack() as stack:
+    async with runtime_owner(), open_storage() as storage, AsyncExitStack() as stack:
         storage = replace(storage, shared=getattr(app.state, "shared", False))
         if phone:
             await phone.restore(storage.store)

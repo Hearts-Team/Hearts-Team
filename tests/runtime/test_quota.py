@@ -1,7 +1,6 @@
 """계정·요금제 연동 지점을 임시 원장과 가짜 요금제로 검증한다."""
 
 import asyncio
-from functools import partial
 from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -117,7 +116,7 @@ def test_gateway_shares_one_account_quota_and_keeps_key_metrics_separate(ledger,
 
     async def send(key, tokens):
         tracker = UsageTracker(quotas=manager, quota_subject=subject)
-        tracker.meter = partial(metrics.record, key)
+        tracker.meter = metrics, key
         with using(tracker):
             async with transmission(model, [], {}) as (_, response):
                 response.usage = dict(input_tokens=tokens, output_tokens=0)

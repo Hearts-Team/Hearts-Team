@@ -114,6 +114,19 @@ accepted_devices = sa.Table(
     sa.Column("result_version", sa.Integer, primary_key=True, autoincrement=False),
     sa.Column("expires_at", UtcDateTime, nullable=False),
 )
+device_claims = sa.Table(
+    "proactivity_device_claims",
+    metadata,
+    sa.Column("user_id", sa.Uuid, primary_key=True),
+    sa.Column("assistant_id", sa.Uuid, primary_key=True),
+    sa.Column("device_id", sa.Uuid, primary_key=True),
+    sa.Column("kind", sa.Text, primary_key=True),
+    sa.Column("reference_id", sa.Uuid, primary_key=True),
+    sa.Column("result_version", sa.Integer, primary_key=True, autoincrement=False),
+    sa.Column("attempt", sa.Uuid, nullable=False, unique=True),
+    sa.Column("retry_at", UtcDateTime, nullable=False),
+    sa.Index("ix_device_claims_retry", "retry_at"),
+)
 
 
 @dataclass(frozen=True)

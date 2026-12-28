@@ -7,7 +7,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel
@@ -15,6 +15,9 @@ from pydantic import BaseModel
 from app.contracts.agent_event import BudgetAlert
 
 from .pricing import Price
+
+if TYPE_CHECKING:
+    from .key_usage import KeyUsage
 
 KST = timezone(timedelta(hours=9))
 NANO = 1_000_000_000
@@ -189,13 +192,17 @@ class Reservation:
             db.executemany(_ADD_HOLD, [(bucket, amount) for bucket in daily_limits])
         return cls(path, tuple(checks), amount, day, daily_limits)
 
-    def settle(self, actual: int) -> list[BudgetAlert]:
+    def settle(self, actual: int | None, usage: "KeyUsage | None" = None) -> list[BudgetAlert]:
         # 날짜가 넘어갔어도 예약한 날에 정산한다. 미확인 비용은 예약액을 유지한다.
         alerts = []
         with _transaction(self.path) as db:
+            if usage is not None:
+                usage.write(db, self.day)
+            if actual is None:
+                return []
             for bucket, cap in self.daily_limits.items():
                 # 백그라운드 예산은 관리자 화면에서만 보여 주고 업무 응답에 넣지 않는다.
-                if cap.scope == "background":
+                if not actual or cap.scope == "background":
                     continue
                 limit = cap.limit
                 total, held = _balance(db, bucket)
@@ -204,12 +211,14 @@ class Reservation:
                 status = _status(before + actual, limit)
                 if status != _status(before, limit):
                     alerts.append(BudgetAlert(scope=cap.scope, status=status))
-            db.executemany(
+            holds = db.executemany(
                 "UPDATE daily_holds SET amount=amount-? WHERE bucket=?",
                 [(self.amount, key) for key in self.daily_limits],
             )
-            db.executemany(
+            spend = db.executemany(
                 "UPDATE spend SET amount=amount+? WHERE bucket=?",
                 [(actual - self.amount, key) for key in self.buckets],
             )
+            if holds.rowcount != len(self.daily_limits) or spend.rowcount != len(self.buckets):
+                raise BudgetExceeded("ledger_unavailable")
         return alerts

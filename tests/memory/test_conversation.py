@@ -7,7 +7,7 @@ import asyncio
 import json
 import os
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -309,7 +309,7 @@ def test_failed_saving_still_answers_and_failed_selection_does_not():
                 return super()._generate(*args, **kwargs)
 
         turn = await use_memory(task, uuid4(), Broken(broken="Extraction"), storage.store)
-        assert turn == (turn.context, conversation.FAILED_NOTE)
+        assert turn.note == conversation.FAILED_NOTE
         assert turn.context.memories == [memory]
         with pytest.raises(RuntimeError):
             await use_memory(task, uuid4(), Broken(broken="Selection"), storage.store)
@@ -417,3 +417,55 @@ def test_expired_exception_gives_way_to_the_usual_preference():
     for exception, expected in ((later, [usual, later]), (this_week, [usual])):
         context = asyncio.run(build_context(task, [usual, exception], Script(seen=[])))
         assert context.memories == expected
+
+
+def test_only_direct_memory_entries_reach_models_or_deletion(reopen):
+    owner = scope()
+    own = Memory(text="내 기억", source="chat:own")
+    shadow = Memory(text="확장 기록", source="chat:other")
+
+    async def scenario():
+        async with reopen() as storage:
+            memories = MemoryStore(storage.store, owner)
+            await memories.remember(uuid4(), [own])
+            (key,) = await memories.load()
+            extra = (*memories.namespace, "other")
+            await storage.store.aput(extra, key, shadow.model_dump(mode="json"), ttl=None)
+            await storage.store.aput(extra, "only-child", {"status": "other"}, ttl=None)
+            assert await memories.load() == {key: own}
+            model = Script(seen=[], asked=True, forget=[1])
+            turn = await use_memory(task_for(owner, "잊어 줘"), uuid4(), model, storage.store)
+            assert {tool for tool, _ in model.seen} == {"Selection", "Extraction"}
+            for _, text in model.seen:
+                assert own.text in text and shadow.text not in text
+            assert not turn.context.memories and not await memories.load()
+            assert (await storage.store.aget(extra, key)).value == shadow.model_dump(mode="json")
+
+    asyncio.run(scenario())
+
+
+def test_active_read_keeps_original_order_and_exact_instant(reopen):
+    at = datetime(2040, 1, 1, 0, 0, 0, 1, UTC)
+
+    async def scenario():
+        async with reopen() as storage:
+            memories = MemoryStore(storage.store, scope())
+            expected = {}
+            for zone in (UTC, SEOUL):
+                for delta in (-1, 0, 1):
+                    end = (at + timedelta(microseconds=delta)).astimezone(zone)
+                    key = f"{zone}:{delta}"
+                    row = Memory(text=key, source="chat:test", expires_at=end)
+                    await storage.store.aput(
+                        memories.namespace, key, row.model_dump(mode="json"), ttl=None
+                    )
+                    if delta > 0:
+                        expected[key] = row
+            old = {"text": "기한 없는 기존 기억", "source": "chat:old"}
+            await storage.store.aput(memories.namespace, "old", old, ttl=None)
+            expected["old"] = Memory.model_validate(old)
+            active = await memories.load_active(at=at.astimezone(SEOUL))
+            assert list(active.items()) == list(expected.items())
+            assert len(await memories.load()) == 7
+
+    asyncio.run(scenario())

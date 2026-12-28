@@ -189,6 +189,21 @@ def test_chat_browser_and_open_stream_share_eight_slots_even_after_cancellation(
     asyncio.run(scenario())
 
 
+def test_another_loop_does_not_reset_occupied_model_slots():
+    async def other_loop():
+        async with shared_limiter().request("other") as wait:
+            await wait(asyncio.sleep(0))
+
+    async def scenario():
+        async with occupy_slots(shared_limiter(), BEDROCK_CONCURRENCY):
+            await asyncio.to_thread(asyncio.run, other_loop())
+            with wait_scope(WaitBudget(limit=0.03)), pytest.raises(BedrockQueueTimeout):
+                async with shared_limiter().request("chat"):
+                    pytest.fail("다른 루프를 거쳐도 기존 호출이 끝나기 전에는 자리가 나지 않는다.")
+
+    asyncio.run(scenario())
+
+
 def test_model_rate_is_independent_and_spreads_waiters():
     async def scenario():
         limiter = BedrockLimiter(interval=0.02)

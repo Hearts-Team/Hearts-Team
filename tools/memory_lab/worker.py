@@ -197,8 +197,8 @@ class Product:
         model = Quote(calls=[])
         memories = MemoryStore(self.store, task.scope)
         active = await memories.load_active(at=at)
-        context, _ = await use_memory(task, task.task_id, model, self.store, clock=lambda: at)
-        return await _context(task, context, True) | {
+        turn = await use_memory(task, task.task_id, model, self.store, clock=lambda: at)
+        return await _context(task, turn.context, True) | {
             "calls": trace_calls(model, active),
             "stored": [origin(m.source) for m in (await memories.load()).values()],
         }
