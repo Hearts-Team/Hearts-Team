@@ -2,8 +2,10 @@
 
 - list_events: 기간 안 일정을 읽는다.
 - update: 승인 당시 버전(etag)이 그대로일 때만 시작·종료를 바꾼다. 쓰기 요청 자체에 If-Match를
-  붙이고 자동 재전송하지 않는다. 전송 뒤 응답을 잃으면 unknown으로 돌려 verify에 맡긴다.
-- verify: 같은 계정의 같은 일정을 읽기만 하고 시작·종료·버전과 계정·일정 ID를 근거로 남긴다.
+  붙이고 자동 재전송하지 않는다. 같은 요청에 작업 ID 표식(extendedProperties.private)을 남긴다.
+  전송 뒤 응답을 잃으면 unknown으로 돌려 verify에 맡긴다.
+- verify: 같은 계정의 같은 일정을 읽기만 한다. 우리 표식이 있을 때만 적용으로 본다. 시각이 목표와
+  같아도 표식이 없으면 다른 사람이 바꿨을 수 있어 적용으로 단정하지 않는다.
 - create: 이 커넥터는 등록된 일정의 시간만 바꾼다. 신규 작성 시에는 쓰지 않고 실패로 돌려준다.
 - 계정마다 접근 토큰을 돌려주는 함수를 받는다. 내 PC의 GoogleToken이든 앱이 보낸 토큰이든 같다.
 - 실패는 빈 일정과 구분해 ResourceReadError로 알린다. Google 응답 본문은 담지 않는다.
@@ -27,6 +29,8 @@ EVENTS = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
 READ_SCOPE = "https://www.googleapis.com/auth/calendar.events.readonly"
 MAX_PAGES = 10
 UNTITLED = "(제목 없음)"
+# 일정에 남기는 작업 ID 표식. 앱만 읽는 private 속성이며 개인정보를 담지 않는다.
+MARK = "hearts_operation_id"
 
 TokenSource = Callable[[], str | Awaitable[str]]
 
@@ -207,6 +211,12 @@ class GoogleCalendar:
             return result(ToolOutcome.FAILED, "승인 이후 일정이 바뀜")
         body["start"] = {"dateTime": window.start.isoformat()}
         body["end"] = {"dateTime": window.end.isoformat()}
+        extended = body.get("extendedProperties")
+        extended = dict(extended) if isinstance(extended, dict) else {}
+        private = extended.get("private")
+        private = dict(private) if isinstance(private, dict) else {}
+        extended["private"] = private | {MARK: str(action.operation_id)}
+        body["extendedProperties"] = extended
         # 2) 쓰기 요청 자체에도 같은 버전 조건을 건다. 사이에 바뀌면 Google이 412로 거절한다.
         try:
             response = await self._http.put(
@@ -238,7 +248,7 @@ class GoogleCalendar:
             )
 
         try:
-            event_id, window = _change(action)
+            event_id, _ = _change(action)
             token = await self._account_token(action.scope)
         except (ValueError, ResourceReadError):
             return result(Verdict.UNKNOWN, "원본을 조회할 수 없음")
@@ -257,8 +267,12 @@ class GoogleCalendar:
         evidence = self._evidence(action, body)
         if "start" not in evidence or "end" not in evidence:
             return result(Verdict.UNKNOWN, "원본 시각을 읽을 수 없음", evidence)
-        actual = TimeWindow(start=evidence["start"], end=evidence["end"])
-        if actual == window:
+        private = (body.get("extendedProperties") or {}).get("private") or {}
+        evidence["marked"] = isinstance(private, dict) and private.get(MARK) == str(
+            action.operation_id
+        )
+        # 목표 시각과 같다는 것만으로는 적용을 단정하지 않는다. 우리 표식이 있어야 한다.
+        if evidence["marked"]:
             return result(Verdict.APPLIED, evidence=evidence)
         if evidence.get("revision") == action.expected_revision:
             return result(Verdict.NOT_APPLIED, evidence=evidence)

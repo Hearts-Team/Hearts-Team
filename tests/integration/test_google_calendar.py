@@ -251,10 +251,66 @@ def test_verify_reads_only_and_judges():
     check = run(cal.verify(action))
     assert check.verdict == Verdict.APPLIED and check.checked_at == NOW
     assert check.evidence["revision"] == '"2"' and check.evidence["event_id"] == "dental"
+    assert check.evidence["marked"] is True
+    # 적용 뒤 사용자가 다시 옮겨도 우리 변경은 한 번 적용된 것이다.
     google.event["etag"] = '"3"'
     google.event["start"] = {"dateTime": "2030-04-09T19:00:00+09:00"}
     google.event["end"] = {"dateTime": "2030-04-09T20:00:00+09:00"}
-    assert run(cal.verify(action)).verdict == Verdict.UNKNOWN
+    assert run(cal.verify(action)).verdict == Verdict.APPLIED
+    assert google.puts == 1
+
+
+def test_update_marks_event_and_keeps_other_private_properties():
+    import json
+
+    google = Google()
+    google.event["extendedProperties"] = {"private": {"other_app": "x"}, "shared": {"s": "1"}}
+    sent = []
+    original = google.__call__
+
+    def capture(request):
+        if request.method == "PUT":
+            sent.append(json.loads(request.content))
+        return original(request)
+
+    action = change()
+    run(calendar(capture).update(action))
+    assert sent[0]["extendedProperties"] == {
+        "private": {"other_app": "x", "hearts_operation_id": str(action.operation_id)},
+        "shared": {"s": "1"},
+    }
+
+
+def test_verify_does_not_claim_a_change_someone_else_made_to_the_same_time():
+    from app.contracts import Verdict
+
+    google = Google()
+    # Hearts가 보내기 전에 사용자가 다른 기기에서 똑같이 17~18시로 옮겼다.
+    google.event["etag"] = '"7"'
+    google.event["start"] = {"dateTime": "2030-04-09T17:00:00+09:00"}
+    google.event["end"] = {"dateTime": "2030-04-09T18:00:00+09:00"}
+    check = run(calendar(google).verify(change()))
+    assert check.verdict == Verdict.UNKNOWN and check.evidence["marked"] is False
+
+
+def test_verify_finds_change_applied_before_the_response_was_lost():
+    from app.contracts import ToolOutcome, Verdict
+
+    google = Google()
+    original = google.__call__
+
+    def lost_after_apply(request):
+        response = original(request)
+        if request.method == "PUT":
+            raise httpx.ReadTimeout("lost")  # Google은 반영했지만 응답이 사라짐
+        return response
+
+    cal = calendar(lost_after_apply)
+    action = change()
+    assert run(cal.update(action)).outcome == ToolOutcome.UNKNOWN
+    assert run(cal.verify(action)).verdict == Verdict.APPLIED
+    # 다른 작업의 표식은 우리 적용으로 보지 않는다.
+    assert run(cal.verify(change())).verdict == Verdict.UNKNOWN
     assert google.puts == 1
 
 
