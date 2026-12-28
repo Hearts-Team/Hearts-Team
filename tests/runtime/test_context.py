@@ -41,14 +41,15 @@ def memories_in(message):
 
 
 def test_memories_reach_the_model_with_whose_they_are(task, model):
-    context = Context(scope=task.scope, memories=[SPICY, MINSU])
+    preference = SPICY.model_copy(update={"text": '점심: "순한 맛", 저녁은  따로\n정할게'})
+    context = Context(scope=task.scope, memories=[preference, MINSU])
     asyncio.run(AgentRuntime(model).run(task, context=context))
 
     request = model.ainvoke.call_args.args[0][-1]
     assert request.text.startswith(task.goal)
-    assert [(m["text"], m["about_user"]) for m in memories_in(request)] == [
-        (SPICY.text, True),
-        (MINSU.text, False),
+    assert memories_in(request) == [
+        {"text": preference.text, "source": preference.source, "about_user": True},
+        {"text": MINSU.text, "source": MINSU.source, "about_user": False},
     ]
 
 
