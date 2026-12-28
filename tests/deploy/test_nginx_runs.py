@@ -77,6 +77,7 @@ def test_booking_routes_use_only_the_api_key_group():
         f"/calendar/events/{RUN_ID}",
         f"/devices/{RUN_ID}",
         "/notifications",
+        "/proposals",
         f"/proposals/{RUN_ID}",
         f"/proposals/{RUN_ID}/check",
         "/pending",
