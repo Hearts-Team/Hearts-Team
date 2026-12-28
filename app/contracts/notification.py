@@ -1,4 +1,4 @@
-"""알림에서 시작하는 예약 제안 규격 초안. 운영 라우터와 KAT의 전송 형식은 바꾸지 않는다."""
+"""알림에서 시작하는 예약 제안과 승인·결과 규격."""
 
 from typing import Literal, Self
 from uuid import UUID
@@ -13,7 +13,7 @@ DisclosureField = Literal["name", "birth_date"]
 
 class DeviceRegistration(Contract):
     platform: Literal["ios", "android"]
-    push_token: NonBlank = Field(max_length=4096, repr=False)
+    push_token: NonBlank | None = Field(default=None, max_length=4096, repr=False)
 
 
 class IncomingNotification(Contract):
@@ -24,6 +24,14 @@ class IncomingNotification(Contract):
     source: NonBlank = Field(max_length=200)
     occurred_at: AwareDatetime
     excerpt: NonBlank = Field(max_length=1000, repr=False)
+    calendar_event_id: UUID | None = None
+    calendar_revision: UUID | None = None
+
+    @model_validator(mode="after")
+    def check_revision(self) -> Self:
+        if self.calendar_revision is not None and self.calendar_event_id is None:
+            raise ValueError("원본 버전에는 일정 ID가 필요합니다.")
+        return self
 
 
 class _Snapshot(Contract):

@@ -42,8 +42,15 @@ class Selection(BaseModel):
 
 def own_memories(records: Sequence[Memory]) -> list[Memory]:
     """고르지 않고 모두 넘길 본인 기억. 한도를 넘으면 모델이 골라야 하므로 비어 있다."""
-    own = [m for m in records if m.about_user]
-    return own if sum(len(m.text) for m in own) <= OWN_MAX_CHARS else []
+    own = []
+    total = 0
+    for memory in records:
+        if memory.about_user:
+            total += len(memory.text)
+            if total > OWN_MAX_CHARS:
+                return []
+            own.append(memory)
+    return own
 
 
 async def build_context(
@@ -73,7 +80,10 @@ async def build_context(
             for i, m in enumerate(usable, 1)
         ],
     }
-    messages = [SystemMessage(SELECT_PROMPT), HumanMessage(json.dumps(request, ensure_ascii=False))]
+    messages = [
+        SystemMessage(SELECT_PROMPT),
+        HumanMessage(json.dumps(request, ensure_ascii=False, separators=(",", ":"))),
+    ]
     selection = await gateway.structured(
         role=ModelRole.MEMORY_SELECT,
         schema=Selection,
