@@ -55,7 +55,7 @@ async def save(storage, owner, *memories):
 async def save_sensitive(storage, owner, memory):
     memories = MemoryStore(storage.store, owner)
     consent = await memories.decide_consent(True, at=datetime.now(UTC))
-    assert await memories.remember(uuid4(), [], [memory], consent)
+    assert await memories.remember(uuid4(), [], [memory], consent) == (1, 0)
 
 
 async def stored(storage, owner):

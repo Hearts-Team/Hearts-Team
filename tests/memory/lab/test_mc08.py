@@ -4,7 +4,8 @@
 """
 
 import asyncio
-from datetime import datetime, timedelta
+import json
+from datetime import date, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -14,7 +15,7 @@ from app.memory import conversation
 from app.memory.conversation import SEOUL
 from app.memory.store import MemoryStore
 from app.runtime import runs
-from tests.memory.lab.test_mc27 import finish, model, poll, stop
+from tests.memory.lab.test_mc27 import Model, finish, model, poll, stop
 from tests.memory.lab.test_mc27 import server as server
 from tests.memory.lab.test_mc27 import world as world
 from tests.memory.test_conversation import said
@@ -150,13 +151,51 @@ def test_exception_ends_and_the_usual_setting_stays_after_a_late_copy(server, cl
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("how", ["crash", "suspend"])
+@pytest.mark.parametrize("late", [False, True])
+def test_this_week_means_the_week_it_was_said(server, clock, how, late):
+    """이번 주의 마지막 날에 받고 고르기 전에 멈춘다. 다음 주에 재개하면 이미 끝난 예외다."""
+
+    class ByToday(Model):
+        """받은 today가 속한 주의 일요일을 마지막 날로 고른다."""
+
+        def _generate(self, messages, *args, **kwargs):
+            if self.tool == "Extraction":
+                today = date.fromisoformat(json.loads(messages[-1].text)["today"][:10])
+                sunday = today + timedelta(days=6 - today.weekday())
+                self.remember[:] = [said(WEEK, expires_on=sunday.isoformat())]
+            return super()._generate(messages, *args, **kwargs)
+
+    async def scenario():
+        clock.at = datetime(2027, 1, 3, 22, tzinfo=SEOUL)
+        async with server.open():
+            await tell(server, OLD)
+            gates = {"Extraction": asyncio.Event()}
+            script = server.use(ByToday(seen=[], full=[], replies=[], remember=[], gates=gates))
+            run = runs.Run(
+                WEEK, "bedrock", server.owner, storage=server.storage, request_id=uuid4()
+            )
+            await poll(lambda: script.count("Extraction"))
+            await stop(run, how)
+        clock.at += timedelta(hours=3 if late else 1)
+        server.use(ByToday(seen=[], full=[], replies=[], remember=[]))
+        async with server.open():
+            assert (await finish(await server.reopen(run))).status == TaskStatus.COMPLETED
+            memories = MemoryStore(server.storage.store, server.owner)
+            texts = [m.text for m in (await memories.load()).values()]
+        assert len(texts) == (1 if late else 2), texts
+        assert all("2027-01-03 일요일에 한 말" in text for text in texts)
+
+    asyncio.run(scenario())
+
+
 def test_facts_from_one_late_message_keep_their_order(server):
     async def scenario():
         async with server.open():
             memories = MemoryStore(server.storage.store, server.owner)
             facts = [Memory(text=f"말 {i}", source="chat:1") for i in range(5)]
             later = Memory(text="나중에 한 말", source="chat:2")
-            await memories.remember(uuid4(), [later], said_at=START + timedelta(seconds=1))
+            await memories.remember(uuid4(), [later], said_at=START + timedelta(microseconds=1))
             await memories.remember(uuid4(), facts, said_at=START)
             assert list((await memories.load()).values()) == [*facts, later]
 

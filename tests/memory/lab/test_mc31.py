@@ -13,7 +13,7 @@ import pytest
 from app.contracts import TaskStatus
 from app.memory import conversation
 from app.memory.conversation import SEOUL, UNKNOWN_NOTE
-from app.memory.store import MemoryStore
+from app.memory.store import FORGETTING, MemoryStore
 from app.runtime import runs
 from tests.memory.lab.test_mc27 import X, Y, Z, finish, model, poll, seed, stop
 from tests.memory.lab.test_mc27 import server as server
@@ -141,7 +141,8 @@ def test_received_mark_does_not_stop_the_interrupted_run(server):
             request_id = uuid4()
             run = receive(server, request_id)
             await poll(lambda: store.hung)
-            assert await memories.received(request_id)
+            assert await memories.received(request_id, FORGETTING)
+            assert not await memories.received(request_id)
             await stop(run, "crash")
         server.use(model())
         async with server.open():
@@ -151,20 +152,31 @@ def test_received_mark_does_not_stop_the_interrupted_run(server):
     asyncio.run(scenario())
 
 
-def test_message_that_failed_to_save_can_be_received_again(server):
+@pytest.mark.parametrize("forget", [[], [1]])
+def test_message_that_failed_to_save_can_be_received_again(server, forget):
+    """지운 뒤 저장에 실패했으면 다시 받을 때 저장만 한다. 이제 첫 번째인 Y는 지우지 않는다."""
+
     async def scenario():
         request_id = uuid4()
+        rest = [Y.text] if forget else [X.text, Y.text]
         async with server.open():
             store = server.storage.store
+            await seed(store, server.owner, X, Y)
             store.fail_put = FOOD
-            server.use(both())
+            server.use(both(forget=forget, asked=True))
             await finish(receive(server, request_id))
-            assert await words(server) == []
+            assert await words(server) == rest
             assert not await MemoryStore(store, server.owner).received(request_id)
-            store.fail_put = ""
-            server.use(both())
+        async with server.open():
+            server.storage.store.fail_put = ""
+            script = server.use(both(forget=forget, asked=True))
             await finish(receive(server, request_id))
-            assert await words(server) == [SEAT, FOOD]
+            assert await words(server) == [*rest, SEAT, FOOD]
+            assert (UNKNOWN_NOTE in script.full[-1][1]) == bool(forget)
+            # 이제 처리를 마쳤으므로 다시 받아도 바꾸지 않는다.
+            server.use(both(forget=forget, asked=True))
+            await finish(receive(server, request_id))
+            assert await words(server) == [*rest, SEAT, FOOD]
 
     asyncio.run(scenario())
 

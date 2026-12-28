@@ -250,6 +250,8 @@ class RunRecord(BaseModel):
     memory_note: str | None = None
     # 기억을 바꾸기 직전에 저장한다. 처리 결과가 나오면 비운다.
     memory_plan: conversation.MemoryPlan | None = None
+    # 요청을 받은 시각. 재시작한 뒤에도 "이번 주"를 말한 날로 계산한다. 이전 기록에는 없다.
+    received_at: datetime | None = None
     search: web_search.SearchPreview | None = None
     # 기존 승인 대기 기록에는 표시 정보가 없다.
     previews: RunPreviews = Field(default_factory=RunPreviews)
@@ -482,6 +484,7 @@ class Run:
         run_id = prior[0] if prior else uuid4()
         self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
         self.request_id = request_id
+        self.received_at = conversation.now()
         self.mobile = mobile
         if mobile:
             mobile.publish = self._mobile_result
@@ -527,6 +530,7 @@ class Run:
         self.trace: RunTrace | None = None
         self.memory_note: str | None = None
         self.memory_plan: conversation.MemoryPlan | None = None
+        self.received_at: datetime | None = None
         self.voice_character = voice_character
         self.lookups: list[Lookup] = []
         self.approval: Approval | None = None
@@ -637,6 +641,7 @@ class Run:
         run.waiting = record.waiting
         run.memory_note = conversation.safe_note(record.memory_note)
         run.memory_plan = record.memory_plan
+        run.received_at = record.received_at
         if record.trace is not None:
             run.trace = run._trace(record.trace)
         return run
@@ -1106,6 +1111,7 @@ class Run:
             usage_key_id=self.usage_key_id,
             memory_note=self.memory_note,
             memory_plan=self.memory_plan,
+            received_at=self.received_at,
         )
 
     async def _save_memory(self, plan: conversation.MemoryPlan | None, note: str | None) -> None:
@@ -1125,7 +1131,7 @@ class Run:
             plan = plan.model_copy(update={"remember": [], "sensitive": []})
         memories = MemoryStore(self.storage.store, self.task.scope)
         note, _ = await conversation.apply_plan(
-            plan, self.id, memories, self.request_id, self.trace.started_at
+            plan, self.id, memories, self.request_id, self.received_at or self.trace.started_at
         )
         if legacy and not plan.forget:
             note = conversation.UNKNOWN_NOTE
@@ -1662,7 +1668,7 @@ class Run:
                         self.storage.store,
                         note=self.memory_note,
                         request_id=self.request_id,
-                        said_at=self.trace.started_at,
+                        said_at=self.received_at or self.trace.started_at,
                         save=self._save_memory,
                         throttle_delays=BEDROCK_THROTTLE_DELAYS,
                         read_only=read_only,

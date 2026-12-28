@@ -20,7 +20,7 @@ from app.core.usage import log_phase
 from .evidence import Evidence, MemoryChanged, MemoryInput
 from .extraction import SEOUL, extract
 from .retrieval import own_memories, select_indices
-from .store import MemoryStore, SensitiveConsent
+from .store import FORGETTING, MemoryStore, SensitiveConsent
 
 logger = logging.getLogger(__name__)
 # 안내에는 처리 종류와 건수만 넣는다. 기억의 글을 넣으면 방금 지운 말이 모델과 실행 기록에 남는다.
@@ -146,7 +146,7 @@ async def use_memory(
 
     note는 이 실행에서 이미 받은 처리 결과다. 있으면 같은 말을 다시 저장하지 않는다.
     request_id는 다시 받은 요청을 구별한다. 이미 처리한 요청이면 저장하거나 지우지 않는다.
-    said_at은 요청을 받은 시각이다. 재시작한 실행이 늦게 저장해도 말한 순서를 지킨다.
+    said_at은 요청을 받은 시각이다. 재시작한 실행이 늦게 처리해도 말한 순서와 날짜를 지킨다.
     save는 기억을 바꾸기 전에 계획을, 바꾼 뒤에 처리 결과를 저장한다. 그사이 중단됐으면
     저장한 계획을 apply_plan으로 마저 처리하고 그 결과를 note로 넘긴다.
     read_only는 저장·삭제할 내용이 없는 요청에서 답변 선호 등을 확인하려고 미리 읽은 기억이다.
@@ -169,6 +169,8 @@ async def use_memory(
     hears = note is None and task.source == TaskSource.USER and read_only is None
     # 같은 부탁을 다시 처리하면 지운 말이 돌아오거나 "첫 번째"가 남은 다른 기억을 가리킨다.
     again = bool(hears and request_id and await memories.received(request_id))
+    # 지운 뒤 저장에 실패한 요청은 저장만 다시 한다.
+    forgot = bool(hears and request_id and await memories.received(request_id, FORGETTING))
     selecting = select_indices(
         task, candidates, model, live=selection, throttle_delays=throttle_delays
     )
@@ -221,6 +223,8 @@ async def use_memory(
             throttle_delays,
             save,
             extraction,
+            said_at,
+            forgot,
         ),
         return_exceptions=True,
     )
@@ -232,6 +236,9 @@ async def use_memory(
     if plan is not None:
         # 이미 저장한 키만 적용한다. 다른 기억이 지워져도 번호로 다시 고르지 않는다.
         note, forgotten = await apply_plan(plan, run_id, memories, request_id, said_at)
+        if forgot and plan.asked:
+            # 처음 실행에서 몇 건을 지웠는지는 남아 있지 않다.
+            note = UNKNOWN_NOTE
     if save:
         await save(None, note)
     if isinstance(chosen, BaseException):
@@ -259,6 +266,8 @@ async def _choose(
     throttle_delays: Sequence[float],
     save: Callable[[MemoryPlan | None, str | None], Awaitable[None]] | None,
     live: MemoryInput,
+    said_at: datetime | None,
+    forgot: bool,
 ) -> MemoryPlan | None:
     """저장하고 지울 것을 고른다. 고르지 못했으면 None이다."""
     # 고르는 동안 한 동의를 이번 말에 적용하지 않도록 먼저 읽는다.
@@ -271,6 +280,7 @@ async def _choose(
             source=f"chat:{run_id}",
             live=live,
             now=now,
+            said_at=said_at,
             throttle_delays=throttle_delays,
         )
         # 고르는 사이 철회했으면 실행 기록에 저장할 계획에도 민감정보를 넣지 않는다.
@@ -278,7 +288,7 @@ async def _choose(
         plan = MemoryPlan(
             checks_deletions=True,
             remember=changes.remember,
-            forget=[order[i] for i in changes.forget],
+            forget=[] if forgot else [order[i] for i in changes.forget],
             asked=changes.asked,
             sensitive=changes.sensitive if agreed else [],
             consent=consent if agreed else None,
@@ -312,20 +322,17 @@ async def apply_plan(
         with log_phase("memory_write"):
             if request_id:
                 # 일부만 지우고 멈춘 부탁을 다시 받아도 다른 기억을 지우지 않게 먼저 남긴다.
-                await memories.receive(request_id)
-                request_id = None
+                await memories.start_forgetting(request_id)
             keys = await memories.forget(plan.forget)
     saved, withheld = 0, plan.withheld
     unconfirmed = len(plan.remember) + len(plan.sensitive)
     if plan.remember or plan.sensitive or request_id:
         try:
             with log_phase("memory_write"):
-                saved = await memories.remember(
+                saved, refused = await memories.remember(
                     run_id, plan.remember, plan.sensitive, plan.consent, request_id, said_at
                 )
-                unconfirmed -= saved
-                if unconfirmed and plan.sensitive and await memories.consent() != plan.consent:
-                    withheld += len(plan.sensitive)
+                withheld += refused
                 # 유효한 동의가 있어도 이미 잊은 말은 저장·거절 건수에서 모두 뺀다.
                 unconfirmed = 0
         except Exception as exc:

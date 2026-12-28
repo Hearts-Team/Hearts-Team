@@ -3,6 +3,8 @@
 모델은 대역이다. 대본은 모델이 고른 구간이고, 정답은 코드가 남겨야 할 기억이다. 가상 자료만 쓴다.
 """
 
+from time import perf_counter
+
 import pytest
 
 from tests.memory.test_conversation import pick, said
@@ -30,10 +32,60 @@ def test_quoted_words_without_their_speaker_are_dropped(quotes, about_user):
 
 
 @pytest.mark.parametrize(
-    "spans", ["'나는 전화가 싫어'", "전화가 싫어'라고 했어", ["친구가", "나는 전화가 싫어"]]
+    "spans",
+    [
+        "'나는 전화가 싫어'",
+        "전화가 싫어'라고 했어",
+        ["친구가", "나는 전화가 싫어"],
+        # 인용문 전체가 들어 있어도 말한 사람이 빠졌다.
+        "'나는 전화가 싫어'라고",
+        "'나는 전화가 싫어'라고 했어",
+        ["'나는 전화가 싫어'라고", "나는 전화가 편해"],
+    ],
 )
-def test_part_of_a_quote_is_dropped(spans):
+def test_quote_without_its_speaker_is_dropped(spans):
     assert kept(FRIEND, said(spans)) == []
+
+
+def test_words_before_the_speaker_do_not_stand_in_for_the_speaker():
+    message = "나는 친구가 '나는 전화가 싫어'라고 해서 놀랐어"
+    assert kept(message, said(["나는", "'나는 전화가 싫어'라고 해서 놀랐어"])) == []
+
+
+@pytest.mark.parametrize(
+    ("message", "words"),
+    [
+        ('친구가 "안녕.\n나는 전화가 싫어"라고 했어', "나는 전화가 싫어"),
+        ("친구가 '안녕.\n나는 전화가 싫어'라고 했어", "나는 전화가 싫어"),
+        ("친구가 ‘I don’t like calls’라고 했어", "like calls"),
+        ("친구가 'I don't like calls'라고 했어", "like calls"),
+        ("> From: 박선영\n> 저는 해산물을 못 먹어요", "저는 해산물을 못 먹어요"),
+    ],
+)
+def test_long_quotes_and_contractions_are_still_quotes(message, words):
+    assert kept(message, said(words)) == []
+
+
+@pytest.mark.parametrize(
+    ("message", "spans"),
+    [
+        ('내 모니터는 27"이고 나는 창가 자리가 좋아. TV는 42"야', "나는 창가 자리가 좋아"),
+        ("요즘 바쁜데 나는 '창가 자리'가 좋아", "나는 '창가 자리'가 좋아"),
+        (FRIEND, ["친구가", "'나는 전화가 싫어'라고 했어"]),
+        ("'나는 전화가 싫어'라고 친구가 했어. 끝", "'나는 전화가 싫어'라고 친구가 했어"),
+    ],
+)
+def test_words_that_show_who_said_them_are_kept(message, spans):
+    whole = spans if isinstance(spans, str) else " ".join(spans)
+    assert kept(message, said(spans)) == [(whole, True)]
+
+
+def test_many_quotes_do_not_slow_down_one_message():
+    message = '"a" ' * 1000
+    started = perf_counter()
+    assert kept(message, *[said("a")] * 20) == []
+    # 고치기 전에는 비슷한 입력에 약 2초가 걸렸다.
+    assert perf_counter() - started < 1
 
 
 def test_same_words_said_outside_the_quote_are_the_users():
@@ -85,6 +137,11 @@ def test_ordinary_words_and_numbers_are_kept(words):
         "비밀번호는 1234야",
         "비번은 3000이야",
         "토큰은 3000abc야",
+        "토큰은 123456 개인용이야",
+        "토큰은 2개야 값은 hunter22",
+        "비번 근무용은 1234야",
+        "암호 해독키는 482913이야",
+        "password1234 이거야",
         "비번은 20261230이야",
         "OTP 482913 왔어",
         "카드는 4111 1111 1111 1111이야",
