@@ -22,6 +22,7 @@ from app.contracts import Scope
 from app.core.config import RUNTIME_RETENTION_MINUTES
 from app.core.key_usage import UsageLedger
 from app.core.quota import QuotaManager
+from app.memory.store import delete_expired_memories
 
 from .activity import ActivityHistory
 
@@ -81,7 +82,7 @@ class RuntimeStore(AsyncPostgresStore):
             others = await conn.execute(
                 "DELETE FROM store WHERE expires_at <= now() AND prefix <> %s", RUNS
             )
-            removed = others.rowcount
+            removed = others.rowcount + await delete_expired_memories(conn)
             saver = AsyncPostgresSaver(conn)
             # 한 번에 잠그는 실행 수를 제한한다. 실패하면 해당 묶음의 실행 기록도
             # 롤백되어 다음 수거에서 다시 찾을 수 있고 그동안 조회에서는 제외된다.
@@ -189,7 +190,7 @@ async def open_storage() -> AsyncIterator[Storage]:
             await store.setup()
             await store.shorten_legacy_retention()
             await store.start_ttl_sweeper()
-            # 활동은 기록마다 별도 TTL을 지정한다. 기억은 ttl=None으로 저장한다.
+            # 활동은 기록마다 별도 TTL을 지정한다. 기억은 ttl=None으로 저장하고 기억에 적힌 만료 시각으로 지운다.
             history = ActivityHistory(store, minutes=minutes) if minutes else ActivityHistory()
             try:
                 yield Storage(saver, store, history)
