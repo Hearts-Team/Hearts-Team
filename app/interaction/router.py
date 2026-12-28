@@ -1,11 +1,14 @@
 """개인 API 키로 인증된 채팅 위젯 경로."""
 
 import asyncio
+import re
 from collections.abc import AsyncIterator
 from typing import Annotated
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from pydantic import SecretStr
 
 from app.contracts.widget import (
     WidgetAction,
@@ -19,6 +22,7 @@ from app.contracts.widget import (
     WidgetUnavailable,
 )
 
+from .widget_provider import HeartsWidgets
 from .widgets import Widgets, collection, detail, snapshot
 
 widget_router = APIRouter(
@@ -56,6 +60,37 @@ Session = Annotated[Widgets, Depends(_widgets)]
 @widget_router.get("", summary="현재 위젯 전체 조회")
 async def widgets(session: Session) -> WidgetSnapshot:
     return snapshot(await session.read())
+
+
+@widget_router.put("/calendar", summary="이 계정의 Google 기본 일정 읽기 연결")
+async def connect_calendar(
+    session: Session, request: Request, timezone: str = "Asia/Seoul"
+) -> WidgetSnapshot:
+    if not isinstance(session.provider, HeartsWidgets):
+        raise HTTPException(404, "일정 연결을 사용할 수 없습니다.")
+    # 헤더 원문은 FastAPI 검증 오류나 Swagger의 URL과 예시에 남기지 않는다.
+    tokens = request.headers.getlist("x-calendar-access-token")
+    if (
+        len(tokens) != 1
+        or tokens[0] == request.headers.get("x-api-key")
+        or not re.fullmatch(r"[A-Za-z0-9._~+/=-]{1,4096}", tokens[0])
+    ):
+        raise HTTPException(422, "일정 읽기용 접근 토큰이 필요합니다.")
+    try:
+        if len(timezone) > 80 or not re.fullmatch(r"[a-zA-Z0-9_+/-]+", timezone):
+            raise ValueError
+        zone = ZoneInfo(timezone)
+    except (ValueError, ZoneInfoNotFoundError):
+        raise HTTPException(422, "시간대를 확인하세요.") from None
+    data = await session.provider.calendar(session.scope, SecretStr(tokens[0]), zone)
+    return snapshot(data)
+
+
+@widget_router.delete("/calendar", summary="이 계정의 일정 읽기 연결 해제")
+async def disconnect_calendar(session: Session) -> WidgetSnapshot:
+    if not isinstance(session.provider, HeartsWidgets):
+        raise HTTPException(404, "일정 연결을 사용할 수 없습니다.")
+    return snapshot(await session.provider.calendar(session.scope, None))
 
 
 @widget_router.get(

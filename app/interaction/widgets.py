@@ -63,7 +63,12 @@ def _rows(data: WidgetData, group: str) -> list[WidgetCandidate]:
         return [item for item in rows if not item.completed]
     if group == "schedule":
         # 시간 미지정 일정을 먼저 두고, 같은 시각에는 후보 순서를 보존한다.
-        rows.sort(key=lambda item: (item.starts_at is not None, item.starts_at))
+        rows.sort(
+            key=lambda item: (
+                (item.due_at or item.starts_at) is not None,
+                item.due_at or item.starts_at,
+            )
+        )
     return rows
 
 
@@ -95,7 +100,7 @@ def snapshot(data: WidgetData) -> WidgetSnapshot:
     widgets = []
     focus: list[Component] = []
     for item in data.candidates:
-        if not item.completed:
+        if item.focus and not item.completed:
             focus.append(_link(item))
             if len(focus) == 2:
                 break

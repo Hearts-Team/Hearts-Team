@@ -3,13 +3,15 @@
 from datetime import datetime
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.contracts.widget import WidgetUnavailable
 from app.developer_openapi import SCHEMA_PATH
-from app.playground import install_playground
+from app.integration.widget_store import NAMESPACE, owner_key
+from app.playground import install_playground, scope_for
 from mocks.widgets import MockWidgetProvider
 
 from .api_helpers import HOST, issue
@@ -59,11 +61,50 @@ def _count(snapshot):
     )
 
 
-def test_widgets_require_provider(proxy, engine):
+def test_widgets_require_durable_storage(proxy, engine, monkeypatch):
+    monkeypatch.delenv("RUNTIME_DATABASE_URL", raising=False)
     with _client(proxy) as client:
         assert client.get(ROOT, headers=_key(client)).status_code == 404
         paths = client.get(SCHEMA_PATH).raise_for_status().json()["paths"]
-        assert ROOT in paths  # 공급자 등록 전에도 앱에서 연동 규격을 확인한다.
+        assert ROOT in paths
+
+
+@pytest.mark.runtime_db
+def test_shared_widgets_use_postgres_and_isolate_calendar_access(
+    proxy, engine, reopen, monkeypatch
+):
+    # reopen은 시험 DB가 없으면 건너뛰고, 있으면 공용 앱의 DB 주소도 설정한다.
+    names = [uuid4().hex, uuid4().hex]
+    calendar = ROOT + "/calendar"
+    group = ROOT + "/collections/schedule"
+    with _client(proxy) as client:
+        provider = client.app.state.widget_provider
+        me, other = [_key(client, name) for name in names]
+        assert _count(client.get(ROOT, headers=me).raise_for_status().json()) == 0
+        request = _change("create", "today_open_tasks", value={"title": "계획", "body": ""})
+        assert _count(client.post(ACTIONS, headers=me, json=request).json()) == 1
+        assert client.put(calendar).status_code == 401
+        bad = client.put(calendar, headers=me | {"X-Calendar-Access-Token": me["X-API-Key"]})
+        assert bad.status_code == 422 and me["X-API-Key"] not in bad.text
+
+        async def google(request, **kwargs):
+            assert request.url.host == "www.googleapis.com"
+            assert request.headers["authorization"] == "Bearer test-only"
+            return httpx.Response(200, request=request, json={"items": []})
+
+        monkeypatch.setattr(provider.http, "send", google)
+        connected = client.put(calendar, headers=me | {"X-Calendar-Access-Token": "test-only"})
+        assert connected.status_code == 200 and "test-only" not in connected.text
+        assert client.get(group, headers=other).status_code == 404
+        assert client.get(group, headers=me).json()["items"] == []
+        assert client.delete(calendar, headers=me).status_code == 200
+        assert client.get(group, headers=me).status_code == 404
+    with _client(proxy) as client:
+        assert _count(client.post(ACTIONS, headers=me, json=request).json()) == 1
+        assert _count(client.get(ROOT, headers=other).json()) == 0
+        store = client.app.state.widget_provider.storage.store
+        for name in names:
+            client.portal.call(store.adelete, NAMESPACE, owner_key(scope_for("api", name)))
 
 
 def test_widget_schema_and_authentication(widgets):

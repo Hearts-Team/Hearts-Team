@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Annotated
 from uuid import UUID, uuid5
 
+import httpx
 from fastapi import APIRouter, Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -53,8 +54,10 @@ from app.interaction import phone, web_search
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_DESCRIPTION
 from app.interaction.router import widget_router
+from app.interaction.widget_provider import HeartsWidgets
 from app.memory import conversation
 from app.runtime.check_requests import CheckProviders
+from app.runtime.checkpoint import RuntimeStore
 from app.runtime.clarification import QUESTION_RULES, ask_user
 from app.runtime.demo import get_schedule
 from app.runtime.graph import SYSTEM_PROMPT
@@ -302,7 +305,23 @@ def install_playground(
     async def playground_lifespan(app: FastAPI):
         try:
             async with lifespan(app) as state:
-                yield state
+                storage = state["storage"]
+                # 공용 앱에서 재시작하면 사라지는 할 일을 만들지 않는다.
+                if (
+                    engine is None
+                    or widget_provider is not None
+                    or not isinstance(storage.store, RuntimeStore)
+                ):
+                    yield state
+                else:
+                    async with httpx.AsyncClient(timeout=5, trust_env=False) as http:
+                        provider = HeartsWidgets(storage, state["runs"], http)
+                        app.state.widget_provider = provider
+                        try:
+                            yield state
+                        finally:
+                            app.state.widget_provider = None
+                            await provider.close()
         finally:
             if engine is not None:
                 await run_in_threadpool(engine.dispose)

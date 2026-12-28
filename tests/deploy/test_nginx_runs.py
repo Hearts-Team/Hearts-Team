@@ -39,6 +39,7 @@ def test_widgets_only_use_the_api_key_group():
     for path in (
         "/widgets",
         "/widgets/events",
+        "/widgets/calendar",
         "/widgets/collections/today_tasks",
         "/widgets/items/T-1",
         "/widgets/today/actions",

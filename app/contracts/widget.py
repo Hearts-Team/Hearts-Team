@@ -48,6 +48,8 @@ class WidgetDetail(WidgetRow):
 class WidgetCandidate(WidgetDetail):
     short: Title | None = None
     starts_at: AwareDatetime | None = None
+    # 목록에는 남겨도 이미 시작한 일정과 끝난 업무를 다음 행동으로 추천하지 않는다.
+    focus: bool = True
 
 
 class WidgetData(Contract, frozen=True):

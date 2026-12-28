@@ -1,0 +1,264 @@
+"""개인 API 소유자마다 최신 위젯 한 벌을 준비하고 바뀐 경우에만 구독을 깨운다."""
+
+import asyncio
+import hashlib
+import logging
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, time, timedelta
+from typing import TYPE_CHECKING
+from uuid import UUID
+from zoneinfo import ZoneInfo
+
+import httpx
+from pydantic import SecretStr
+
+from app.contracts import Scope
+from app.contracts.widget import (
+    WidgetAction,
+    WidgetConflict,
+    WidgetData,
+    WidgetUnavailable,
+)
+from app.integration.connectors.widget_calendar import INTERVAL, CalendarSession
+from app.integration.widget_store import WidgetRecord, load_record, save_record
+from app.memory import conversation
+from app.memory.store import MemoryStore
+from app.proactivity.widget_priority import IMMINENT, ordered
+from app.runtime.checkpoint import Storage
+from app.runtime.widget_work import work_items
+
+if TYPE_CHECKING:
+    from app.runtime.runs import Run
+
+SEOUL = ZoneInfo("Asia/Seoul")
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _Screen:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    refresh: asyncio.Event = field(default_factory=asyncio.Event)
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    calendar: CalendarSession | None = None
+    data: WidgetData | None = None
+    published: int = -1
+    due: datetime | None = None
+    worker: asyncio.Task | None = None
+    active_until: float = 0
+    timer: asyncio.TimerHandle | None = None
+
+    def schedule(self, due: datetime, now: datetime) -> None:
+        if self.timer:
+            self.timer.cancel()
+        self.due = due
+        self.timer = asyncio.get_running_loop().call_later(
+            max(0.1, (due - now).total_seconds()), self.refresh.set
+        )
+
+
+@dataclass
+class _Write:
+    data: WidgetData
+    previous_digest: str | None
+    record: WidgetRecord
+    provider: "HeartsWidgets"
+    screen: _Screen
+
+    async def commit(self, action: WidgetAction, digest: str) -> WidgetData:
+        if self.previous_digest is not None:
+            raise WidgetConflict
+        async with self.provider._source():
+            updated = self.record.apply(action, digest)
+            # 저장 응답이 끊기더라도 다음 조회에서 DB를 다시 확인한다.
+            self.screen.data = None
+            return await self.provider._build(self.data.scope, self.screen, updated)
+
+
+class HeartsWidgets:
+    def __init__(
+        self,
+        storage: Storage,
+        runs: dict[UUID, "Run"],
+        http: httpx.AsyncClient,
+        *,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ):
+        self.storage = storage
+        self.runs = runs
+        self.http = http
+        self.clock = clock
+        self.screens: dict[Scope, _Screen] = {}
+
+    async def close(self) -> None:
+        workers = []
+        for scope, screen in self.screens.items():
+            self.storage.widget_events.pop(scope, None)
+            if screen.timer:
+                screen.timer.cancel()
+            if screen.worker:
+                screen.worker.cancel()
+                workers.append(screen.worker)
+        await asyncio.gather(*workers, return_exceptions=True)
+        self.screens.clear()
+
+    def _screen(self, scope: Scope) -> _Screen:
+        screen = self.screens.get(scope)
+        if screen is None:
+            screen = self.screens[scope] = _Screen()
+            self.storage.widget_events[scope] = screen.refresh
+            screen.worker = asyncio.create_task(self._watch(scope, screen))
+        screen.active_until = asyncio.get_running_loop().time() + 600
+        return screen
+
+    async def _watch(self, scope: Scope, screen: _Screen) -> None:
+        # 연결된 캘린더는 앱이 닫혀도 권한이 살아 있는 동안 정기 수집한다.
+        loop = asyncio.get_running_loop()
+        while True:
+            wait = screen.active_until - loop.time()
+            if screen.calendar:
+                wait = max(wait, (screen.calendar.expires_at - self.clock()).total_seconds())
+            if wait <= 0 and not screen.lock.locked():
+                if screen.timer:
+                    screen.timer.cancel()
+                self.storage.widget_events.pop(scope, None)
+                self.screens.pop(scope, None)
+                return
+            try:
+                async with asyncio.timeout(max(0.1, wait)):
+                    await screen.refresh.wait()
+            except TimeoutError:
+                continue
+            try:
+                async with screen.lock:
+                    if not self._stale(screen):
+                        continue
+                    async with self._source():
+                        await self._refresh(scope, screen)
+            except (WidgetUnavailable, WidgetConflict):
+                # 원본 오류 내용을 전송하거나 빈 목록을 저장하지 않는다.
+                screen.data = None
+                now = self.clock()
+                screen.schedule(now + timedelta(seconds=15), now)
+                screen.refresh.clear()
+
+    def _stale(self, screen: _Screen) -> bool:
+        return screen.refresh.is_set() or screen.due is None or screen.due <= self.clock()
+
+    @asynccontextmanager
+    async def _source(self):
+        try:
+            yield
+        except (WidgetUnavailable, WidgetConflict):
+            raise
+        except Exception as exc:
+            logger.warning("위젯 저장소 확인 실패 (%s)", type(exc).__name__)
+            raise WidgetUnavailable from None
+
+    async def _refresh(self, scope: Scope, screen: _Screen) -> WidgetData:
+        screen.refresh.clear()
+        screen.data = None
+        if screen.calendar and self.clock() >= screen.calendar.expires_at:
+            screen.calendar = None
+        record = await load_record(self.storage.store, scope, self.clock())
+        return await self._build(scope, screen, record)
+
+    async def _build(self, scope: Scope, screen: _Screen, record: WidgetRecord) -> WidgetData:
+        now = self.clock()
+        calendar = screen.calendar
+        if calendar and now < calendar.expires_at:
+            try:
+                await calendar.refresh(self.http, now)
+            except WidgetUnavailable:
+                pass  # 일정을 확인하지 못해도 Hearts 할 일과 업무는 계속 쓸 수 있다.
+        now = self.clock()
+        if calendar and now >= calendar.expires_at:
+            screen.calendar = calendar = None
+        zone = calendar.zone if calendar else SEOUL
+        local = now.astimezone(zone)
+        midnight = datetime.combine(local.date() + timedelta(days=1), time.min, zone)
+        deadlines = [now + INTERVAL, midnight]
+        available = {"task", "work"}
+        items = [task.candidate() for task in record.tasks]
+        if calendar:
+            deadlines.extend([calendar.next_read, calendar.expires_at])
+            if calendar.events is not None:
+                available.add("schedule")
+                for event in calendar.events:
+                    items.append(event.candidate(now))
+                    deadlines.extend([event.start - IMMINENT, event.start])
+        items.extend(await work_items(self.storage.activities, self.runs, scope, local))
+        memories = []
+        if conversation.enabled():
+            try:
+                active = await MemoryStore(self.storage.store, scope).load_active(at=now)
+                memories = list(active.values())
+                deadlines.extend(m.expires_at for m in memories if m.expires_at and m.about_user)
+            except Exception as exc:
+                logger.warning("위젯 선호 조회 생략 (%s)", type(exc).__name__)
+        data = WidgetData(
+            scope=scope,
+            version=record.version,
+            updated_at=record.updated_at,
+            available=available,
+            candidates=ordered(items, memories, now),
+            allow_create=True,
+        )
+        # 집합의 순서는 프로세스마다 달라질 수 있다.
+        content = data.model_dump_json(exclude={"version", "updated_at", "scope", "available"})
+        fingerprint = hashlib.sha256((",".join(sorted(available)) + content).encode()).hexdigest()
+        if record.fingerprint != fingerprint:
+            data = data.model_copy(update={"version": record.version + 1, "updated_at": now})
+            await save_record(
+                self.storage.store,
+                scope,
+                record.model_copy(
+                    update={"version": data.version, "updated_at": now, "fingerprint": fingerprint}
+                ),
+            )
+        screen.schedule(min(when for when in deadlines if when and when > now), self.clock())
+        if screen.published != data.version:
+            screen.published = data.version
+            screen.changed.set()
+            screen.changed = asyncio.Event()
+        screen.data = data
+        return data
+
+    async def read(self, scope: Scope) -> WidgetData:
+        screen = self._screen(scope)
+        async with screen.lock, self._source():
+            if screen.data is None or self._stale(screen):
+                return await self._refresh(scope, screen)
+            return screen.data
+
+    @asynccontextmanager
+    async def transaction(self, scope: Scope, request_id: UUID) -> AsyncIterator[_Write]:
+        screen = self._screen(scope)
+        async with screen.lock:
+            async with self._source():
+                data = await self._refresh(scope, screen)
+                record = await load_record(self.storage.store, scope, self.clock())
+                if record.version != data.version:
+                    raise WidgetConflict
+            yield _Write(data, record.receipts.get(request_id), record, self, screen)
+
+    async def wait_for_change(self, scope: Scope, after: int) -> None:
+        screen = self._screen(scope)
+        while screen.published <= after:
+            await screen.changed.wait()
+
+    async def calendar(
+        self, scope: Scope, access: SecretStr | None, zone: ZoneInfo = SEOUL
+    ) -> WidgetData:
+        screen = self._screen(scope)
+        async with screen.lock, self._source():
+            if access is not None:
+                now = self.clock()
+                calendar = CalendarSession(access, zone, now + timedelta(hours=1))
+                await calendar.refresh(self.http, now)
+                screen.calendar = calendar
+            else:
+                screen.calendar = None
+            screen.data = None
+            return await self._refresh(scope, screen)

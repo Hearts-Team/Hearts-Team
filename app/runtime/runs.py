@@ -907,6 +907,8 @@ class Run:
             event, approved_tool=self.approval.action.tool_name if approved else None
         )
         self.summary = event
+        if event.tool_name:
+            self.storage.refresh_widgets(self.task.scope)
         self.events.append(f"data: {event.model_dump_json(exclude_none=True)}")
         self.changed.set()
 
@@ -1077,6 +1079,8 @@ class Run:
     async def _save_memory(self, plan: conversation.MemoryPlan | None, note: str | None) -> None:
         self.memory_plan, self.memory_note = plan, note
         await self._save()
+        if plan is None:
+            self.storage.refresh_widgets(self.task.scope)
 
     async def _finish_memory_plan(self) -> None:
         """중단되기 전에 고른 대로 마저 지우고 저장한다. 다른 준비가 실패해도 남지 않게 먼저 한다."""
@@ -1243,6 +1247,7 @@ class Run:
         except Exception:
             if self.trace:
                 self.trace.log.event("activity", "failed", error_code="SAVE_FAILED")
+        self.storage.refresh_widgets(self.task.scope)
 
     def _can_answer_directly(self) -> bool:
         return (
@@ -1426,6 +1431,7 @@ class Run:
             if not self.accepted and self.request_id is not None:
                 self.storage.forget_unconfirmed(self.task.scope, self.request_id)
             self.accepted = True
+            self.storage.refresh_widgets(self.task.scope)
             if self.suspending:
                 return
             if self._restored_stop is not None:
@@ -2028,6 +2034,7 @@ class Run:
 
     def _wait_for_input(self) -> None:
         self.waiting = True
+        self.storage.refresh_widgets(self.task.scope)
         if self._slot is not None:
             self._release(self._slot)
         if question := self.pending_question:

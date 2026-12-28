@@ -14,7 +14,7 @@
 | `/admin/` | Nginx Basic 인증. 키 관리는 지정한 관리자만 허용 |
 | `/developer/keys`와 하위 경로 | 지정한 Nginx 관리자 계정만 허용 |
 | `/api/config`, `/api/runs`와 하위 경로 | 개인별 API 키 |
-| [`/api/widgets`와 하위 경로](interfaces.md#채팅-위젯) | 개인별 API 키. 데이터 제공자 연결 전에는 404 |
+| [`/api/widgets`와 하위 경로](interfaces.md#채팅-위젯) | 개인별 API 키. Runtime PostgreSQL 미설정 시 404 |
 
 로그인하면 서버가 난수 세션 쿠키(`Secure`, `HttpOnly`, `SameSite=Strict`)를 발급한다.
 브라우저의 로컬 저장소에 원문 키를 저장하지 않는다. 오른쪽 위 **로그아웃**을 누르면 `POST /logout`으로 해당 세션만 종료한다.
