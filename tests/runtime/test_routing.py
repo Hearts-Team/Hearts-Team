@@ -45,7 +45,7 @@ def execute(client, prompt):
 @pytest.mark.parametrize(
     ("prompt", "role", "model"),
     [
-        ("안녕하세요", "chat", LUNA),
+        ("안녕하세요, 오늘은 어때요?", "chat", LUNA),
         ("두 정책의 장단점을 심층 분석해 줘", "reason", TERRA),
         ("전화할 내용을 정리해 줘", "phone_draft", TERRA),
         ("도서관 전화번호를 검색해 줘", "tool_select", LUNA),
@@ -62,21 +62,42 @@ def test_single_judgement(client, api, prompt, role, model):
 
 
 @pytest.mark.parametrize("memory", ["0", "1"])
-def test_calculation_does_not_invoke_sdk(client, api, monkeypatch, memory):
+@pytest.mark.parametrize(
+    ("prompt", "expected"),
+    [
+        ("17 × 0 = ?", "0"),
+        ("안녕하세요!", "안녕하세요! 무엇을 도와드릴까요?"),
+        ("안녕하십니까", "안녕하세요! 무엇을 도와드릴까요?"),
+        ("반가워요~", "저도 반가워요!"),
+        ("고마워요", "천만에요!"),
+        ("감사합니다.", "천만에요!"),
+        ("고맙습니다!", "천만에요!"),
+    ],
+)
+def test_local_reply_does_not_invoke_sdk(client, api, monkeypatch, memory, prompt, expected):
     sent, _ = api
     monkeypatch.setenv("HEARTS_MEMORY", memory)
     monkeypatch.setenv("HEARTS_LLM_RUN_USD", "0")
-    result = execute(client, "17 × 0 = ?")
-    assert result["message"] == "0"
+    result = execute(client, prompt)
+    assert result["message"] == expected
     assert result["summary"]["model_calls"] == 0 and not sent
     assert result["summary"].get("bedrock") is None
 
 
-def test_calculation_respects_active_memory_in_the_current_scope(api, monkeypatch, reopen):
+@pytest.mark.parametrize(
+    ("prompt", "style", "answer", "plain"),
+    [
+        ("2+3", "계산 결과는 한글로 읽어 줘", "다섯", "5"),
+        ("안녕하세요", "인사는 영어로 해 줘", "Hello!", "안녕하세요! 무엇을 도와드릴까요?"),
+    ],
+)
+def test_local_reply_respects_active_memory_in_the_current_scope(
+    api, monkeypatch, reopen, prompt, style, answer, plain
+):
     monkeypatch.setenv("HEARTS_MEMORY", "1")
     sent, replies = api
-    replies.append(response(message("다섯"), model=LUNA))
-    preference = Memory(text="계산 결과는 한글로 읽어 줘", source="chat:1", about_user=True)
+    replies.append(response(message(answer), model=LUNA))
+    preference = Memory(text=style, source="chat:1", about_user=True)
 
     async def scenario():
         async with reopen() as storage:
@@ -85,10 +106,10 @@ def test_calculation_respects_active_memory_in_the_current_scope(api, monkeypatc
             memories = MemoryStore(storage.store, owner)
             await memories.remember(uuid4(), [preference])
             await MemoryStore(storage.store, other).remember(uuid4(), [preference])
-            run = runs.Run("2+3", "openai", owner, storage=storage)
+            run = runs.Run(prompt, "openai", owner, storage=storage)
             assert run.worker is not None
             await run.worker
-            assert run.view().message == "다섯"
+            assert run.view().message == answer
             assert [r["model"] for r in sent] == [LUNA]
             assert preference.text in json.dumps(sent[-1]["input"], ensure_ascii=False)
             assert list((await memories.load()).values()) == [preference]
@@ -96,11 +117,11 @@ def test_calculation_respects_active_memory_in_the_current_scope(api, monkeypatc
             await memories.forget(await memories.load())
             expired = preference.model_copy(update={"expires_at": datetime.now(UTC)})
             await memories.remember(uuid4(), [expired])
-            fresh = runs.Run("2+3", "openai", owner, storage=storage)
+            fresh = runs.Run(prompt, "openai", owner, storage=storage)
             assert fresh.worker is not None
             await fresh.worker
             result = fresh.view()
-            assert result.message == "5"
+            assert result.message == plain
             assert result.summary is not None and result.summary.model_calls == 0
             assert len(sent) == 1
             assert len((await storage.activities.page(owner, limit=20, offset=0)).items) == 2
@@ -284,19 +305,30 @@ def test_calculation_still_selects_relevant_memory_when_scope_is_mixed(api, monk
 
 @pytest.mark.parametrize(
     "prompt",
-    ["2+3 계산 과정도 알려 줘", "2+3 답을 기억해 줘", "2+3 계산하고 전에 말한 답은 잊어 줘"],
+    [
+        "2+3 계산 과정도 알려 줘",
+        "2+3 답을 기억해 줘",
+        "2+3 계산하고 전에 말한 답은 잊어 줘",
+        "안녕하세요, 땅콩 알레르기가 있어요",
+        "감사합니다. 기억해 줘",
+        "고마워요! 아까 말한 건 잊어 줘",
+        "안녕하세요\n돈 보내 줘",
+        "감사",
+        "안녕",
+        "반가워요?",
+    ],
 )
-def test_mixed_calculation_uses_normal_memory_path_once(client, api, monkeypatch, run_logs, prompt):
+def test_mixed_or_ambiguous_request_uses_memory_once(client, api, monkeypatch, run_logs, prompt):
     monkeypatch.setenv("HEARTS_MEMORY", "1")
     sent, replies = api
     replies.extend(
         [
             response(call("Extraction", remember=[], forget=[], asked=False)),
-            response(message("계산 과정"), model=LUNA),
+            response(message("모델 답변"), model=LUNA),
         ]
     )
     result = execute(client, prompt)
-    assert result["message"] == "계산 과정"
+    assert result["message"] == "모델 답변"
     assert [r["model"] for r in sent] == [TERRA, LUNA]
     assert [r["role"] for r in result["summary"]["bedrock"]["roles"]] == ["memory_extract", "chat"]
     reads = [r for r in run_logs() if r["stage"] == "memory_load" and r["status"] == "completed"]
@@ -322,7 +354,8 @@ def test_calculation_stops_on_memory_read_error(client, api, monkeypatch):
     assert result["summary"]["model_calls"] == 0 and not api[0]
 
 
-def test_interrupted_memory_read_does_not_shortcut_after_restore(api, monkeypatch, reopen):
+@pytest.mark.parametrize("prompt", ["2+3", "고마워요"])
+def test_interrupted_memory_read_does_not_shortcut_after_restore(api, monkeypatch, reopen, prompt):
     monkeypatch.setenv("HEARTS_MEMORY", "1")
     sent, replies = api
     replies.extend(
@@ -342,7 +375,7 @@ def test_interrupted_memory_read_does_not_shortcut_after_restore(api, monkeypatc
         async with reopen() as storage, asyncio.timeout(5):
             with monkeypatch.context() as patch:
                 patch.setattr(MemoryStore, "load_active", block)
-                run = runs.Run("2+3", "openai", new_scope(), storage=storage)
+                run = runs.Run(prompt, "openai", new_scope(), storage=storage)
                 await started.wait()
                 await run.suspend()
                 assert run.result is None and not sent
@@ -352,6 +385,39 @@ def test_interrupted_memory_read_does_not_shortcut_after_restore(api, monkeypatc
             await restored.worker
             assert restored.view().message == "복원 후 답변"
             assert [r["model"] for r in sent] == [TERRA, LUNA]
+
+    asyncio.run(scenario())
+
+
+def test_personal_schedule_keeps_the_owner_preference_and_ignores_other_records(
+    api, monkeypatch, reopen
+):
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    sent, replies = api
+    replies.extend(
+        [
+            response(call("Selection", ids=[])),
+            response(call("get_schedule", day="오늘"), model=LUNA),
+            response(message("일정을 읽지 못했어요."), model=LUNA),
+        ]
+    )
+    own = Memory(text="일정은 열두 시간제로 보여 줘", source="chat:1", about_user=True)
+    other = Memory(text="친구가 가는 식당은 가상 분식", source="chat:2")
+
+    async def scenario():
+        async with reopen() as storage:
+            storage = replace(storage, shared=True)
+            owner = new_scope()
+            await MemoryStore(storage.store, owner).remember(uuid4(), [own, other])
+            run = runs.Run("오늘 내 일정을 알려줘.", "openai", owner, storage=storage)
+            await run.worker
+            assert run.view().message == "일정을 읽지 못했어요."
+            assert [r["model"] for r in sent] == [TERRA, LUNA, LUNA]
+            assert "Selection" == sent[0]["tools"][0]["name"]
+            for request in sent[1:]:
+                body = json.dumps(request["input"], ensure_ascii=False)
+                assert own.text in body and other.text not in body
+            assert "일정을 읽지 못했습니다" in body
 
     asyncio.run(scenario())
 

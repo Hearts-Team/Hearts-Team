@@ -244,4 +244,4 @@ async def lookup(item: dict, args: dict) -> tuple[str, ToolOutcome]:
     }
     if "page" in args:
         result["requested_page"] = args["page"]
-    return json.dumps(result, ensure_ascii=False), ToolOutcome.SUCCEEDED
+    return json.dumps(result, ensure_ascii=False, separators=(",", ":")), ToolOutcome.SUCCEEDED
