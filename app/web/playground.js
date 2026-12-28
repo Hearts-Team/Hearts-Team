@@ -1260,8 +1260,10 @@ let memoryWork = Promise.resolve();
 let consentDecided = false;
 
 // 응답이 오지 않는 요청 하나가 다음 조회와 철회를 계속 막지 않게 한다.
+// 변경은 서버의 연결 대기(10초)와 문장별 제한(5초)을 모두 합친 시간보다 오래 기다린다.
+// 먼저 포기하면 다시 읽은 뒤에 저장되거나 지워져 화면과 서버가 달라진다.
 function memoryApi(path, options) {
-  return api(path, {...options, signal:AbortSignal.timeout(20000)});
+  return api(path, {...options, signal:AbortSignal.timeout(options?.method ? 90000 : 20000)});
 }
 
 function changeMemory(work) {

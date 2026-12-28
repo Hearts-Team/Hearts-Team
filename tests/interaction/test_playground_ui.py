@@ -1234,7 +1234,8 @@ def test_unanswered_delete_does_not_block_the_screen_forever(memories):
     page.keyboard.press("Escape")
     opener.click()
     expect(panel).to_contain_text("동의 여부를 불러오는 중입니다")
-    assert page.evaluate("limits.length === 1 && limits[0][0] > 0")
+    # 서버가 변경을 끝낼 수 있는 시간(약 55초)보다 먼저 포기하면 다시 읽은 목록이 틀릴 수 있다.
+    assert page.evaluate("limits.length === 1 && limits[0][0] > 60000")
     page.evaluate("limits[0][1].abort()")
     expect(panel.get_by_role("button", name="동의", exact=True)).to_be_visible()
     expect(panel.locator("li")).to_have_count(1)
