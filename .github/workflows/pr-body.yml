@@ -16,5 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          # 머지 커밋과 base를 비교해 새 마이그레이션을 찾는다.
+          fetch-depth: 2
           persist-credentials: false
       - run: python3 -m tools.pr_body

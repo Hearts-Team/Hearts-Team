@@ -4,8 +4,9 @@ import asyncio
 import logging
 import sqlite3
 from datetime import datetime, timedelta
+from threading import Event
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import httpx
@@ -195,12 +196,24 @@ def test_long_context_uses_each_requests_size_and_scales_cached_input():
     assert summary.estimated_cost_usd == 0.0813477
 
 
-def test_parallel_memory_calls_share_the_run_but_have_separate_roles(ledger):
-    tracker = UsageTracker()
+@pytest.fixture
+def auto_tracker(monkeypatch):
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    return UsageTracker(routes=ModelRoutes.load("openai"))
+
+
+def test_parallel_memory_calls_share_the_run_but_have_separate_roles(
+    ledger, auto_tracker, monkeypatch
+):
+    tracker = auto_tracker
+    build = Mock(return_value=MODEL)
+    monkeypatch.setattr(gateway, "build", build)
 
     async def request(role, barrier):
         with gateway.step(role, tracker):
-            async with transmission(MODEL, [], {}) as (_, response):
+            client = await gateway.resolve(role)
+            async with transmission(client, [], {}) as (_, response):
                 await asyncio.wait_for(barrier.wait(), timeout=3)
                 response.observe(
                     SimpleNamespace(usage_metadata={"input_tokens": 10, "output_tokens": 2})
@@ -213,11 +226,94 @@ def test_parallel_memory_calls_share_the_run_but_have_separate_roles(ledger):
         )
 
     asyncio.run(run())
+    build.assert_called_once()
     summary = UsageTracker(tracker.snapshot()).summary()
     assert summary.total_requests == summary.memory_calls == 2
     assert summary.retries == summary.agent_calls == 0
     assert {row.role for row in summary.roles} == {"memory_select", "memory_extract"}
     assert balances(ledger)[f"run:{tracker.run_id}"] == 40000
+
+
+@pytest.mark.parametrize("cancelled", [0, 1], ids=["creator", "waiter"])
+def test_cancelled_resolver_leaves_shared_build_and_other_keys_independent(
+    auto_tracker, monkeypatch, cancelled
+):
+    async def run():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = Event()
+        other = object()
+
+        def build(role, routes):
+            if role == ModelRole.CHAT:
+                return other
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(timeout=3)
+            return MODEL
+
+        factory = Mock(side_effect=build)
+        monkeypatch.setattr(gateway, "build", factory)
+        with gateway.step(ModelRole.MEMORY_SELECT, auto_tracker):
+            calls = [
+                asyncio.create_task(gateway.resolve(role))
+                for role in (ModelRole.MEMORY_SELECT, ModelRole.MEMORY_EXTRACT)
+            ]
+            try:
+                await asyncio.wait_for(started.wait(), timeout=3)
+                calls[cancelled].cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await calls[cancelled]
+                assert await asyncio.wait_for(gateway.resolve(ModelRole.CHAT), timeout=2) is other
+            finally:
+                release.set()
+            assert await calls[1 - cancelled] is MODEL
+            assert await gateway.resolve(ModelRole.MEMORY_SELECT) is MODEL
+            assert factory.call_count == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
+def test_failed_client_build_reaches_both_callers_and_allows_retry(
+    auto_tracker, monkeypatch, failure
+):
+    build = Mock(side_effect=[failure(), MODEL])
+    monkeypatch.setattr(gateway, "build", build)
+
+    async def run():
+        with gateway.step(ModelRole.MEMORY_SELECT, auto_tracker):
+            results = await asyncio.gather(
+                gateway.resolve(ModelRole.MEMORY_SELECT),
+                gateway.resolve(ModelRole.MEMORY_EXTRACT),
+                return_exceptions=True,
+            )
+            assert all(isinstance(result, failure) for result in results)
+            assert await gateway.resolve(ModelRole.MEMORY_EXTRACT) is MODEL
+            assert build.call_count == 2
+
+    asyncio.run(run())
+
+
+def test_clients_do_not_cross_restore_or_event_loops(auto_tracker, monkeypatch):
+    monkeypatch.setattr(gateway, "build", lambda role, routes: object())
+
+    async def resolve(tracker):
+        with gateway.step(ModelRole.MEMORY_SELECT, tracker):
+            client = await gateway.resolve(ModelRole.MEMORY_SELECT)
+            assert await gateway.resolve(ModelRole.MEMORY_EXTRACT, MODEL) is MODEL
+            assert await gateway.resolve(ModelRole.MEMORY_EXTRACT) is client
+            return client
+
+    async def run():
+        first = await resolve(auto_tracker)
+        resumed = UsageTracker(
+            auto_tracker.snapshot(), run_id=auto_tracker.run_id, routes=auto_tracker.routes
+        )
+        assert await resolve(resumed) is not first
+        return first
+
+    first = asyncio.run(run())
+    assert asyncio.run(resolve(auto_tracker)) is not first
 
 
 def test_bedrock_wrapped_throttle_obeys_retry_after_and_keeps_the_shared_limit():
