@@ -93,10 +93,10 @@ async def save_answer(request: Request, answer: PreferenceAnswer) -> Response:
         raise HTTPException(422, "질문과 고른 답, 답한 시각을 확인하세요.") from None
     except Exception:
         # 새 답을 저장한 뒤 이전 답을 지우다가 실패했을 수도 있다.
-        storage.memory_changed(scope)
+        storage.evidence_changed(scope)
         raise HTTPException(503, "답을 저장했는지 확인하지 못했습니다. 다시 요청하세요.") from None
     if changed:
-        storage.memory_changed(scope)
+        storage.evidence_changed(scope)
     return Response(status_code=204)
 
 
@@ -122,7 +122,7 @@ async def delete_memory(request: Request, memory_id: UUID) -> Response:
         raise HTTPException(404, "기억이 없거나 기간이 끝났습니다.")
     if not deleted:
         raise HTTPException(503, "기억을 지웠는지 확인하지 못했습니다.")
-    request.state.storage.memory_changed(request.state.scope)
+    request.state.storage.evidence_changed(request.state.scope)
     return Response(status_code=204)
 
 

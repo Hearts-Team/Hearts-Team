@@ -159,8 +159,8 @@ class Storage:
         default_factory=dict, repr=False, compare=False
     )
 
-    # 기억으로 만든 글을 따로 보관하는 기능이 등록한다. 지운 기억의 글을 바로 지우기 위해서다.
-    memory_listeners: list[Callable[[Scope], None]] = field(
+    # 기억이나 일정으로 만든 글을 따로 보관하는 기능이 등록한다. 근거가 사라진 글을 바로 지운다.
+    evidence_listeners: list[Callable[[Scope], None]] = field(
         default_factory=list, repr=False, compare=False
     )
 
@@ -168,10 +168,10 @@ class Storage:
         if event := self.widget_events.get(scope):
             event.set()
 
-    def memory_changed(self, scope: Scope) -> None:
-        """기억을 저장하거나 지운 뒤 부른다. 위젯은 기억으로 표시 순서를 정한다."""
+    def evidence_changed(self, scope: Scope) -> None:
+        """기억이나 일정을 저장하거나 지운 뒤 부른다. 위젯도 두 자료를 모두 쓴다."""
         self.refresh_widgets(scope)
-        for notify in self.memory_listeners:
+        for notify in self.evidence_listeners:
             notify(scope)
 
     def remember_unconfirmed(self, scope: Scope, request_id: UUID, run_id: UUID) -> None:

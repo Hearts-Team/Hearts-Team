@@ -1114,7 +1114,7 @@ class Run:
         self.memory_plan, self.memory_note = plan, note
         await self._save()
         if plan is None:
-            self.storage.memory_changed(self.task.scope)
+            self.storage.evidence_changed(self.task.scope)
 
     async def _finish_memory_plan(self) -> None:
         """중단되기 전에 고른 대로 마저 지우고 저장한다. 다른 준비가 실패해도 남지 않게 먼저 한다."""
