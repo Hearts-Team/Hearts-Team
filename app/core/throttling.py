@@ -8,7 +8,13 @@ from collections.abc import Awaitable, Callable, Sequence
 from botocore.exceptions import ClientError
 from openai import APIStatusError
 
-from .bedrock_limiter import BedrockQueueTimeout, WaitBudget, defer_retry, wait_scope
+from .bedrock_limiter import (
+    BedrockQueueTimeout,
+    WaitBudget,
+    check_before_send,
+    defer_retry,
+    wait_scope,
+)
 from .bedrock_limiter import is_throttled as throttled
 from .budget import BudgetExceeded
 from .llm_recovery import Failure, classify, retry_after
@@ -60,6 +66,7 @@ async def retry_model[T](
     last_error = None
     with wait_scope(budget) as budget:
         for attempt in range(len(delays) + 1):
+            check_before_send()
             try:
                 return await call()
             except BedrockQueueTimeout as exc:

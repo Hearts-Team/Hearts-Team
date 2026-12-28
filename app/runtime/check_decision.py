@@ -102,6 +102,7 @@ class DecisionSubmission:
         if self.decision.approve:
             self.slot = run_capacity().reserve()
         run._submission = self
+        run.checks.invalidate_wait_reads(run)
         try:
             try:
                 async with limit_reads(run.now, run.approval.expires_at):

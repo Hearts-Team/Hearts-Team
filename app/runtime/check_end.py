@@ -8,7 +8,9 @@ from .check_results import Projection, project_result
 from .check_state import CheckReason, CheckRef, ClosedCheck, ExecutionState, ResultRecheck
 
 
-def _recheck(state: CheckRef, expires_at: datetime) -> ResultRecheck | None:
+def _recheck(
+    state: CheckRef, expires_at: datetime, closed_at: datetime | None
+) -> ResultRecheck | None:
     execution = state.execution
     if not execution:
         return None
@@ -18,6 +20,7 @@ def _recheck(state: CheckRef, expires_at: datetime) -> ResultRecheck | None:
             continue
         if (
             not step.recheck
+            or (kind == "phone" and execution.blocked == "phone_unverified")
             or step.dispatch == "not_sent"
             or step.outcome not in (ToolOutcome.UNKNOWN, None)
             or (step.evidence and step.evidence.report == "final")
@@ -25,8 +28,14 @@ def _recheck(state: CheckRef, expires_at: datetime) -> ResultRecheck | None:
             return None
         policy = step.recheck
         until = min(expires_at, policy.available_until)
-        first = (step.observed_at or step.entered_at) + timedelta(
-            seconds=policy.min_interval_seconds
+        last = step.observed_at or step.entered_at
+        if kind == "phone" and step.reads and closed_at:
+            # 선점 저장 뒤 원본 조회가 늦게 끝나도 마지막 조회와의 간격을 보장한다.
+            last = max(last, closed_at)
+        first = (
+            until
+            if policy.min_interval_seconds >= (until - last).total_seconds()
+            else last + timedelta(seconds=policy.min_interval_seconds)
         )
         stopped = None
         if first >= until:
@@ -62,6 +71,7 @@ def build_closed_check(
     *,
     view_version: int,
     expires_at: datetime,
+    closed_at: datetime | None = None,
 ) -> ClosedCheck:
     """같은 종료 시도에서 전이 ID와 최초 내용 비교값은 한 번만 만든다."""
     projection = project_result(state, status, reason)
@@ -77,7 +87,7 @@ def build_closed_check(
         result_notice=PushNotification(
             kind="result", reference_id=state.run_id, expires_at=expires_at
         ),
-        recheck=_recheck(state, expires_at),
+        recheck=_recheck(state, expires_at, closed_at),
     )
 
 

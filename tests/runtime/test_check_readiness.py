@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from app.contracts.proactivity import HandoffKey
@@ -177,7 +178,9 @@ async def assert_result_once(checks, handoff, run):
     assert handoff.submit.await_count == 2
 
 
-@pytest.mark.parametrize("error", [TimeoutError, ConnectionError])
+@pytest.mark.parametrize(
+    "error", [TimeoutError, ConnectionError, pytest.param(httpx.ReadError("응답 유실"), id="httpx")]
+)
 def test_read_failure_before_phone_entry_finishes_without_dial(monkeypatch, error):
     scene, storage = CheckExample(), checkpoint.memory_storage()
     delivery = DeliveryProviders(handoff=_handoff(scene), resolve=AsyncMock())

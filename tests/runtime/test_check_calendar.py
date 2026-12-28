@@ -156,6 +156,16 @@ def test_bind_only_the_confirmed_interval_of_the_approved_call():
         with pytest.raises(ValueError):
             authorize_request(**(request | changed))
     assert authorize_request(**request) == action
+    # 기존 증거에 계정·일정 식별자도 들어 있으면 원래 작업과 모두 일치해야 한다.
+    proof = _observation(case)
+    assert _matches_interval(action, proof)
+    proof.evidence.update(
+        account_id=str(action.scope.account_id), event_id=action.arguments["event_id"]
+    )
+    assert _matches_interval(action, proof)
+    for field in ("account_id", "event_id"):
+        mismatch = proof.model_copy(update={"evidence": proof.evidence | {field: str(uuid4())}})
+        assert not _matches_interval(action, mismatch)
     scene.assert_read_only()
 
 

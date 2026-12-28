@@ -7,14 +7,18 @@ from datetime import timedelta
 from functools import partial
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from langchain_core.messages import ToolMessage
 
 from app.contracts import ToolOutcome
 from app.contracts.booking import CallEvidence
+from app.contracts.proactivity import HandoffKey
 from app.runtime import AgentRuntime, checkpoint, runs
+from app.runtime.check_delivery import CheckDelivery, DeliveryProviders
 from app.runtime.check_execution import CheckExecution
 from mocks.check_fixtures import enable_execution
+from mocks.proactivity import FakeNotificationHandoff
 
 from .check_fakes import CheckExample, Pause
 from .run_helpers import call, script
@@ -51,6 +55,45 @@ async def submit_approval(client, run, option="confirm_within_limits"):
 async def approve(client, run, option="confirm_within_limits"):
     await submit_approval(client, run, option)
     await run.worker
+
+
+@pytest.mark.parametrize("change", ["expired", "revoked"])
+def test_phone_checks_live_conditions_after_contact_lookup(monkeypatch, change):
+    scene = CheckExample()
+    until = scene.now() + timedelta(seconds=10)
+    scene.basis = scene.basis.model_copy(update={"history_complete_until": until})
+    scene.proposals.add(scene.scope, scene.basis)
+    execution = enable_execution(scene, report=lambda _: None)
+    resolve = scene.resources.resolve_contact
+    pause = Pause()
+
+    async def delayed(*args):
+        contact = await resolve(*args)
+        await pause()
+        return contact
+
+    monkeypatch.setattr(scene.resources, "resolve_contact", delayed)
+
+    async def scenario():
+        async with serve(
+            monkeypatch, scene, prepare("확인"), checkpoint.memory_storage(), execution=execution
+        ) as (client, checks):
+            run = await start(client, checks, scene)
+            await submit_approval(client, run)
+            async with pause:
+                if change == "expired":
+                    scene.clock = until
+                else:
+                    scene.permissions = ()
+            await run.worker
+            closed = run.closed_check
+            assert scene.now() < scene.dial_before
+            assert closed and closed.status == "failed" and not closed.recheck
+            assert closed.execution.phone.dispatch == "not_sent"
+            assert closed.execution.phone.reads == 0 and not closed.execution.calendar
+            assert scene.phone.dial_count == scene.resources.update_calls == 0
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
 def test_cancel_retry_recovers_dispatched_phone_without_starting_calendar(monkeypatch):
@@ -155,6 +198,64 @@ def test_saved_decision_executes_one_call_and_one_requested_calendar_change(monk
                 assert sum(m.tool_call_id == call_id for m in replies) == 1
             for hidden in ("virtual-only", scene.target.destination, "synthetic-1"):
                 assert hidden not in str(messages)
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+@pytest.mark.parametrize("lose_first_read", [False, True])
+def test_calendar_transport_error_rechecks_only_original_change(monkeypatch, lose_first_read):
+    scene = CheckExample()
+    execution = enable_execution(scene)
+    model = prepare([call("update_booking_calendar", "write", **SLOT)], "완료")
+    update, verify = scene.resources.update_guarded, scene.resources.verify
+
+    async def lost_reply(action, **kwargs):
+        await update(action, **kwargs)
+        raise httpx.ReadError("일정 적용 후 응답 유실")
+
+    async def check_original(action):
+        proof = await verify(action)
+        if lose_first_read and scene.resources.verify_calls <= 2:
+            raise httpx.ReadTimeout("최초 검증과 종료 후 첫 검증의 응답 유실")
+        return proof
+
+    send = AsyncMock(side_effect=lost_reply)
+    monkeypatch.setattr(scene.resources, "update_guarded", send)
+    monkeypatch.setattr(scene.resources, "verify", check_original)
+
+    async def scenario():
+        async with serve(
+            monkeypatch, scene, model, checkpoint.memory_storage(), execution=execution
+        ) as (client, checks):
+            run = await start(client, checks, scene)
+            await approve(client, run)
+            closed = run.closed_check
+            assert closed and closed.booking_result.outcome == "CONFIRMED"
+            step = closed.execution.calendar
+            assert step.dispatch == "unknown" and step.reads == 1
+            if lose_first_read:
+                assert closed.status == "partial_failed"
+                assert closed.booking_result.calendar == "unknown"
+                assert closed.recheck.operation_id == step.action.operation_id
+                scene.clock = closed.recheck.next_at
+                await checks.rechecks.drain_once()
+                # HTTP 읽기 시간 초과 후에도 저장 선점 만료가 아닌 원래 재조회 간격을 따른다.
+                assert scene.resources.verify_calls == 2
+                scene.clock += timedelta(seconds=step.recheck.min_interval_seconds)
+                await checks.rechecks.drain_once()
+            else:
+                assert closed.status == "completed" and not closed.recheck
+            view = (await client.get(f"/api/runs/{run.id}")).json()
+            assert view["status"] == "completed" and view["booking_result"]["calendar"] == "updated"
+            service = FakeNotificationHandoff(now=scene.now, lookup_until=scene.calendar_before)
+            delivery = DeliveryProviders(handoff=service, resolve=scene.proposals.resolve)
+            await CheckDelivery(checks, delivery).drain_once()
+            version = 2 if lose_first_read else 1
+            key = HandoffKey(kind="result", reference_id=run.id, result_version=version)
+            assert service.accepted == [(scene.scope, key)]
+            send.assert_awaited_once()
+            assert scene.phone.dial_count == scene.resources.update_calls == 1
+            assert scene.resources.verify_calls == (3 if lose_first_read else 1)
 
     asyncio.run(asyncio.wait_for(scenario(), 10))
 

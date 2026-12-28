@@ -12,7 +12,7 @@ import pytest
 
 from app.contracts.booking import CallEvidence
 from app.contracts.operations import ResourceReadError
-from app.runtime import check_rechecks, checkpoint
+from app.runtime import check_execution, check_rechecks, checkpoint
 from app.runtime.check_execution import resolve_action_ref
 from app.runtime.check_requests import ProposalRegistry
 from app.runtime.check_state import ClosedCheck
@@ -46,7 +46,9 @@ def test_urgent_rechecks_do_not_wait_for_another_run(monkeypatch):
             next_at=scene.now(),
             until=scene.now() + timedelta(seconds=seconds),
         )
-        queue.watch(SimpleNamespace(run_id=run_id, recheck=job))
+        queue.watch(
+            SimpleNamespace(run_id=run_id, scope=scene.scope, proposal_id=run_id, recheck=job)
+        )
 
     async def read(run_id):
         starts.append(run_id)
@@ -66,6 +68,9 @@ def test_urgent_rechecks_do_not_wait_for_another_run(monkeypatch):
             async with blocked:
                 async with second:
                     assert starts == [slow, other]
+                    assert queue.retained_proposals(scene.now()) == {
+                        (scene.scope, pid) for pid in (slow, other, last)
+                    }
                     add(urgent, 10)
                 # 한 건은 계속 멈춰 있고 다른 건은 실패해도 새 마감을 먼저 처리한다.
                 await until(lambda: last in starts)
@@ -220,6 +225,132 @@ def test_late_call_reconciles_original_target_without_calendar_or_model(monkeypa
             assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
 
     asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_cancelled_provider_keeps_original_report_and_recheck_after_restart(monkeypatch):
+    scene, storage = CheckExample(), checkpoint.memory_storage()
+    execution = enable_execution(scene, report=lambda _: None)
+    model = prepare("통화 결과를 기다리고 있어요.")
+
+    async def scenario():
+        async with serve(monkeypatch, scene, model, storage, execution=execution) as (
+            client,
+            checks,
+        ):
+            run = await start(client, checks, scene)
+            await approve(client, run)
+            first = await closed_result(checks, run)
+            inputs = checks.providers.inputs(scene.scope, first.proposal_id)
+            action = resolve_action_ref(first.execution, inputs)
+            calls = model.ainvoke.await_count
+
+        registry = ProposalRegistry(capacity=1)
+        async with serve(
+            monkeypatch, scene, model, storage, registry=registry, execution=execution
+        ) as (_, checks):
+            with pytest.raises(ResourceReadError, match="unavailable"):
+                registry.register(scene.scope, uuid4(), inputs)
+            registry.register(scene.scope, first.proposal_id, inputs)
+            scene.clock = scene.dial_before + timedelta(seconds=1)
+            with monkeypatch.context() as patch:
+                patch.setattr(scene.phone, "recover", AsyncMock(side_effect=asyncio.CancelledError))
+                await checks.rechecks.drain_once()
+            claimed = (await closed_result(checks, run)).recheck
+            assert claimed.attempts == 1 and claimed.lease_until
+            registry.collect()
+            assert registry.lookup(scene.scope, first.proposal_id) is inputs
+            scene.phone.publish(
+                action,
+                CallEvidence.model_validate(
+                    scene.raw["report"] | {"operation_id": action.operation_id}
+                ),
+            )
+            scene.clock = claimed.lease_until - timedelta(seconds=1)
+            await checks.rechecks.drain_once()
+            assert (await closed_result(checks, run)).recheck == claimed
+            scene.clock = claimed.lease_until
+            await checks.rechecks.drain_once()
+            latest = await closed_result(checks, run)
+            assert latest.recheck.stopped == "verified" and latest.recheck.attempts == 2
+            assert latest.result_version == 2 and latest.booking_result.outcome == "CONFIRMED"
+            assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
+            assert model.ainvoke.await_count == calls
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_optional_pending_read_respects_stop_deadline_permission_and_interval(monkeypatch):
+    async def scenario(change):
+        scene = CheckExample()
+        execution = replace(
+            enable_execution(scene, report=lambda _: None), recheck_pending_before_close=True
+        )
+        model = prepare("최종 보고를 확인하지 못했어요.")
+        storage = checkpoint.memory_storage()
+        async with serve(monkeypatch, scene, model, storage, execution=execution) as (
+            client,
+            checks,
+        ):
+            run = await start(client, checks, scene)
+            # 이미 기한이 지난 종료 후 재조회와 종료 전 1회의 관측을 구분한다.
+            await checks.rechecks.close()
+            pause = Pause()
+            original = scene.phone.recover
+            save = checks.ledger.save_execution
+
+            async def wait(seconds):
+                assert not run.active
+                if change == "cancel":
+                    await pause()
+                scene.clock += timedelta(seconds=seconds)
+                if change == "expire":
+
+                    async def expire(*args, **kwargs):
+                        scene.clock = scene.calendar_before
+                        return await save(*args, **kwargs)
+
+                    monkeypatch.setattr(checks.ledger, "save_execution", expire)
+
+            async def delayed(action):
+                scene.clock += timedelta(seconds=3)
+                if change == "revoke":
+                    report = scene.raw["report"] | {
+                        "operation_id": action.operation_id,
+                        "confirmed_at": scene.now(),
+                    }
+                    scene.phone.publish(action, CallEvidence.model_validate(report))
+                    scene.permissions = ()
+                return await original(action)
+
+            recover = AsyncMock(side_effect=delayed)
+            monkeypatch.setattr(check_execution, "sleep", wait)
+            monkeypatch.setattr(scene.phone, "recover", recover)
+            if change == "cancel":
+                await submit_approval(client, run)
+                async with pause:
+                    assert (await client.post(f"/api/runs/{run.id}/cancel")).status_code == 200
+            else:
+                await approve(client, run)
+            closed = await closed_result(checks, run)
+            assert closed.booking_result.outcome == "UNKNOWN" and not closed.execution.calendar
+            assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
+            if change == "revoke":
+                assert closed.execution.blocked == "phone_unverified" and not closed.recheck
+                recover.assert_awaited_once()
+            elif change == "slow":
+                recover.assert_awaited_once()
+                policy = closed.execution.phone.recheck
+                assert closed.recheck.attempts == 1
+                assert closed.recheck.next_at == scene.now() + timedelta(
+                    seconds=policy.min_interval_seconds
+                )
+            else:
+                assert closed.recheck.attempts == 0
+                assert (closed.status == "cancelled") == (change == "cancel")
+                recover.assert_not_awaited()
+
+    for change in ("cancel", "expire", "revoke", "slow"):
+        asyncio.run(asyncio.wait_for(scenario(change), 5))
 
 
 def test_input_errors_follow_the_original_recheck_policy(monkeypatch):

@@ -52,6 +52,7 @@ class WaitBudget:
     sent: int = 0
     retry_at: float = 0
     retry_jitter: float = 0
+    before_send: Callable[[], None] | None = None
 
     @property
     def remaining(self) -> float:
@@ -59,6 +60,13 @@ class WaitBudget:
 
 
 _current: ContextVar[WaitBudget | None] = ContextVar("bedrock_wait", default=None)
+
+
+def check_before_send() -> None:
+    """모델 준비·재시도·할당량 예약을 기다린 뒤에도 이 판단을 전송할 수 있는지 확인한다."""
+    budget = _current.get()
+    if budget and budget.before_send:
+        budget.before_send()
 
 
 @contextmanager
@@ -180,6 +188,7 @@ class BedrockLimiter:
                     raise BedrockQueueTimeout
                 # 단일 이벤트 루프. 순서 확인과 자리 확보 사이에는 양보하지 않는다.
                 if self._active < BEDROCK_CONCURRENCY and self._next(now) is ticket:
+                    check_before_send()
                     self._active += 1
                     model.start(now, self.interval)
                     # 재시도가 실제로 전송 가능한 동안에만 연속 우선권을 센다.
