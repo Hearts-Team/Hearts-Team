@@ -72,7 +72,7 @@ SECRET = re.compile(
     r"(?:비밀\s*번호|패스워드|인증\s*(?:번호|코드|토큰)|password|passwd|passcode|otp|api[\s_-]*key|token"
     # 쉬는 날, 책의 권수, 토큰의 개수는 값이 아니다. 그 부분만 건너뛰고 뒤에 값이 있는지 계속 본다.
     r"|비번(?:\s*(?:근무|휴무)(?:일|날)?[은는이가]?\s*\d{4}-\d{2}-\d{2}(?!\d))?+"
-    r"|암호(?!화)(?:\s*해독[^\n\d]{0,10}\d{1,6}권)?+"
+    r"|암호(?!화)(?:\s*해독\s*책[은는이가을를]?\s*\d{1,6}권)?+"
     r"|토큰(?:\s*\d{1,6}개[를만씩])?+)"
     r"[^\n]{0,20}?(?P<value>[0-9A-Za-z!@#$%^&*]{3,})"
     r"|(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)"  # 카드 번호
@@ -88,8 +88,9 @@ QUOTE = re.compile(
     r"|(?<![0-9A-Za-z])\"[^\"]+\""
     r"|‘(?:[^’]|(?<=[A-Za-z])’(?=[A-Za-z]))+’|“[^”]+”|「[^」]+」"
 )
-# "'창가 자리'가 좋아"처럼 이름이나 강조한 말 뒤에 붙는 조사. 그 밖에는 누군가의 말을 옮긴 것으로 본다.
-PARTICLE = re.compile(r"이(?![라래러렇])|[가을를은는도만의에와과야]|으?로|예요|처럼|부터|까지")
+# "'창가 자리'가 좋아"처럼 이름이나 강조한 말 뒤에 붙는 말. 그 밖에는 누군가의 말을 옮긴 것으로 본다.
+PARTICLE = re.compile(r"이(?![라래러렇])|[가을를은는도만의에와과야인]|으?로|예요|처럼|부터|까지")
+SAYING = re.compile(r"말|했|하[는더며면셨]|해|[그이][랬러]|얘기|이야기")
 SENTENCE_END = re.compile(r"[.!?]+(?=\s|$)|\n[ \t]*\n")
 # 붙여 넣은 메일은 어디서 끝나는지 알 수 없으므로 보낸 사람 줄부터 끝까지 남의 글로 본다.
 MAIL = re.compile(
@@ -151,17 +152,19 @@ class Speech:
         self.limit = mail.start() if mail else len(message)
 
     def _names_speaker(self, quote: tuple[int, int], start: int, end: int) -> bool:
-        """옮긴 말이면 문장의 처음부터 골라야 한다. 인용문으로 시작하는 문장이면 끝까지 골라야 한다."""
+        """문장의 처음부터 골라야 한다. 옮긴 말이면 "친구가 했어"처럼 말했다는 부분까지 골라야 한다."""
         b, e = quote
-        if PARTICLE.match(self.message, e):
-            return (start, end) != quote
         i = bisect_right(self.stops, b)
-        first = self.stops[i - 1]
+        first, last = self.stops[i - 1], self.stops[min(i, len(self.stops) - 1)]
         words = self.message[first:b]
-        if words.strip():
-            return start <= first + len(words) - len(words.lstrip())
-        rest = self.message[e : self.stops[min(i, len(self.stops) - 1)]]
-        return end >= e + len(rest.rstrip(" \t\n.!?")) and bool(rest.strip(" \t\n.!?"))
+        if (start, end) == quote or start > first + len(words) - len(words.lstrip()):
+            return False
+        if PARTICLE.match(self.message, e):
+            return True
+        if saying := SAYING.search(self.message, e, last):
+            return end >= saying.end()
+        rest = self.message[e:last].split("\n")[0]
+        return end >= e + len(rest.rstrip(" \t.!?"))
 
     def _skip_quote(self, start: int, end: int, joined: int) -> int | None:
         """남의 말이 섞였으면 다음에 찾을 위치를 반환한다. joined는 바로 앞 부분까지 이은 시작이다."""
