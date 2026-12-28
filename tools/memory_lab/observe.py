@@ -14,7 +14,6 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from app.contracts import Scope
-from tools.memory_lab.adapters import origin
 from tools.memory_lab.schema import (
     EVENTS,
     QUERIES,
@@ -26,6 +25,7 @@ from tools.memory_lab.schema import (
     TraceRow,
     Violation,
     iter_rows,
+    origin,
     read_manifest,
     validate_run,
 )
