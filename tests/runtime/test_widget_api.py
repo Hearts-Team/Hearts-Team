@@ -224,7 +224,11 @@ def test_widget_read_only_targets_and_invalid_changes(widgets):
         _change("edit", value={"title": "긴 글", "body": "가" * 4001}),
         _change("delete") | {"owner": "dev2"},
     ):
-        assert widgets.post(ACTIONS, headers=key, json=body).status_code == 422
+        invalid = widgets.post(ACTIONS, headers=key, json=body)
+        assert invalid.status_code == 422
+        assert invalid.json() == {"detail": "위젯 요청을 확인하세요."}
+        assert invalid.headers["Cache-Control"] == "no-store"
+        assert invalid.headers["X-Frame-Options"] == "DENY"
     assert widgets.get(ROOT + "/items/invalid.id", headers=key).status_code == 422
     assert widgets.get(ROOT, headers=key).json()["version"] == before["version"]
 

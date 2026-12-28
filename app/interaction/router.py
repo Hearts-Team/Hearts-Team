@@ -7,7 +7,9 @@ from typing import Annotated
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
+from fastapi.routing import APIRoute
 from pydantic import SecretStr
 
 from app.contracts.widget import (
@@ -27,8 +29,25 @@ from app.contracts.widget import (
 from .widget_provider import HeartsWidgets
 from .widgets import Widgets, collection, detail, snapshot
 
+
+class _WidgetRoute(APIRoute):
+    """유효하지 않은 요청의 할 일·선호·토큰을 검증 응답에 싣지 않는다."""
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def validate(request: Request):
+            try:
+                return await handler(request)
+            except RequestValidationError:
+                raise HTTPException(422, "위젯 요청을 확인하세요.") from None
+
+        return validate
+
+
 widget_router = APIRouter(
     prefix="/widgets",
+    route_class=_WidgetRoute,
     tags=["채팅 위젯"],
     responses={
         404: {"description": "조회할 수 없는 대상"},
