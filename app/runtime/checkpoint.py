@@ -112,6 +112,7 @@ class Storage:
     activities: ActivityHistory = field(default_factory=ActivityHistory)
     usage: UsageLedger = field(default_factory=UsageLedger)
     quotas: QuotaManager = field(default_factory=QuotaManager)
+    shared: bool = False
     # 저장 여부를 모르는 행만 추적한다. 요청 본문과 실행 객체는 보관하지 않는다.
     unconfirmed: dict[tuple[Scope, UUID], tuple[UUID, asyncio.TimerHandle]] = field(
         default_factory=dict, repr=False

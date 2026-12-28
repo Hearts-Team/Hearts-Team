@@ -72,6 +72,8 @@ def test_key_management_stays_in_admin_group():
 def test_booking_routes_use_only_the_api_key_group():
     group = matching("/api/config")
     for suffix in (
+        "/calendar/events",
+        f"/calendar/events/{RUN_ID}",
         f"/devices/{RUN_ID}",
         "/notifications",
         f"/proposals/{RUN_ID}",
