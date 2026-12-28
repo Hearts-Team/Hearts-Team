@@ -100,6 +100,8 @@ class Judge:
         self.reviews: list[dict] = []
         self.lost: dict[UUID, Fault] = {}
         self.records: dict[str, Memo] = {}
+        # 고르지 않고 넘긴 본인 기억. 질문과 무관해도 전달은 실패가 아니며 답만 채점한다.
+        self.always: set[UUID] = set()
         # 지운 키와 지운 말의 순번
         self.deleted: dict[str, int] = {}
         self.needed = {
@@ -363,8 +365,12 @@ class Judge:
             for memo in seen.extra.rows or []:
                 if memo.key in self.deleted:
                     self._fail((self.seq, READ), "retrieve", "deleted_memory", seen)
+            self.always.update(seen.extra.always or [])
             asked = any(s.row.detail.phase == "selection" for s in self.view.rows)
-            if not asked and any(self._usable(memo) for memo in seen.extra.rows or []):
+            if not asked and any(
+                self._usable(memo) and memo.event not in self.always
+                for memo in seen.extra.rows or []
+            ):
                 self._absent(SELECT)
             if seen.extra.selected is None:
                 self._absent(SELECTED)
@@ -406,7 +412,7 @@ class Judge:
         return record is None or record.expires_at is None or self.query.at < record.expires_at
 
     def _unrelated(self, spot: Spot, stage: str, ids: Collection[UUID], seen: Seen) -> None:
-        if ids and not self.gold.evidence_sets:
+        if not self.gold.evidence_sets and not self.always.issuperset(ids):
             self._fail(spot, stage, "unrelated_memory", seen)
 
     def _lose(self, spot: Spot, stage: str, rule: str, ids: Collection[UUID], seen: Seen) -> None:

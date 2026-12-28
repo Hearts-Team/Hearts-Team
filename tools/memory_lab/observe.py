@@ -76,6 +76,8 @@ class Extra(_Extra):
     deleted: list[str] | None = None
     scope: str | None = None
     rows: list[Memo] | None = None
+    # 선별 모델이 고르지 않아도 제품이 넘기는 본인 기억. selected에도 들어 있다.
+    always: list[UUID] | None = None
     selected: list[UUID] | None = None
     count: int | None = None
     memories: list[Memo] | None = None
