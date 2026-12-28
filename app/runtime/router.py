@@ -29,6 +29,13 @@ from app.contracts import (
     ClarificationAnswer,
     ProposalCheck,
 )
+from app.contracts.mobile_use import (
+    MobileOffer,
+    MobileReply,
+    MobileSteer,
+    MobileTurn,
+    SteerReply,
+)
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import StaleProblem
 from app.core.config import ModelRoutes, default_mode
@@ -36,6 +43,7 @@ from app.core.quota import QuotaSettings
 from app.interaction.computer_use import transport
 from app.interaction.voice import VoiceCharacter
 
+from . import mobile
 from .activity import ActivityPage
 from .check_decision import DecisionBusy, InvalidChoice
 from .check_openapi import (
@@ -96,6 +104,7 @@ async def lifespan(app: FastAPI):
 
 router = APIRouter(prefix="/runs", tags=["Agent Loop"])
 check_router = APIRouter(tags=["Agent Loop"])
+mobile_router = APIRouter(prefix="/runs", tags=["Mobile Use"])
 
 
 def booking_v2(
@@ -200,6 +209,10 @@ async def check_proposal(
 class StartRun(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     message: str = Field(min_length=1, max_length=4000)
+    mobile: MobileOffer | None = Field(
+        default=None,
+        description="모바일 탐색에만 사용합니다. request_id와 X-Mobile-Token이 필요합니다.",
+    )
     request_id: UUID | None = Field(
         default=None,
         description="같은 요청을 다시 보낼 때만 재사용하는 UUID입니다. 실행 기록이 남아 있는 동안 유효합니다.",
@@ -278,6 +291,11 @@ async def _read_run(
     scope = request.state.scope
     if run is not None and (run.task.scope != scope or (run.expired and not run.checks)):
         raise HTTPException(404, "실행 기록이 없거나 만료되었습니다.")
+    if run is not None and run.mobile is not None:
+        if not run.mobile.authorized(request) or run.usage_key_id != getattr(
+            request.state, "usage_key_id", None
+        ):
+            raise HTTPException(404, "실행 기록이 없거나 만료되었습니다.")
     # 종료 후에는 저장된 최소 기록을 사용한다. 진행 중이면 조회 장애 중에도 먼저 중단한다.
     if checks and (run is None or run.checks is not None):
         if cancelling and run is not None and not run.expired and run.result is None:
@@ -308,14 +326,22 @@ async def get_run(request: Request, run_id: UUID) -> Run:
     return run
 
 
+async def conversation_run(request: Request, run_id: UUID) -> Run:
+    run = await get_run(request, run_id)
+    if run.mobile is not None:
+        raise HTTPException(404, "실행 기록이 없거나 만료되었습니다.")
+    return run
+
+
 async def decision_run(request: Request, run_id: UUID) -> Run:
     run = request.state.runs.get(run_id)
     if run is not None and run.checks is None:
-        return await get_run(request, run_id)
+        return await conversation_run(request, run_id)
     return await _read_run(request, run_id, cancelling=False, deciding=True)
 
 
 CurrentRun = Annotated[Run, Depends(get_run)]
+ConversationRun = Annotated[Run, Depends(conversation_run)]
 
 
 @router.post(
@@ -335,6 +361,20 @@ CurrentRun = Annotated[Run, Depends(get_run)]
     },
 )
 async def start_run(body: StartRun, request: Request) -> RunView:
+    session = None
+    if body.mobile is not None:
+        if not mobile.enabled(request):
+            raise HTTPException(404, "모바일 탐색을 사용할 수 없습니다.")
+        digest = mobile.token_digest(request)
+        if not digest:
+            raise HTTPException(401, "기기 토큰이 필요합니다.")
+        if body.mode == "mock":
+            raise HTTPException(422, "모바일 탐색에는 실제 모델이 필요합니다.")
+        if not body.request_id or body.voice:
+            raise HTTPException(422, "모바일 실행에는 요청 ID와 텍스트 지시가 필요합니다.")
+        session = mobile.MobileSession(body.mobile, digest, body.message)
+    elif "x-mobile-token" in request.headers:
+        raise HTTPException(422, "모바일 실행 정보가 필요합니다.")
     runs: dict[UUID, Run] = request.state.runs
     checks = getattr(request.state, "checks", None)
     if checks and len(runs) + checks.pending_count >= MAX_RUNS:
@@ -349,13 +389,35 @@ async def start_run(body: StartRun, request: Request) -> RunView:
             ):
                 continue
             if (
-                run.task.goal != body.message
+                (run.mobile is None) != (session is None)
+                or (
+                    run.mobile is not None
+                    and (
+                        run.mobile.offer != body.mobile
+                        or not run.mobile.authorized(request)
+                        or run.usage_key_id != request.state.usage_key_id
+                    )
+                )
+                or run.task.goal != body.message
                 or run.mode != body.mode
                 or run.voice_character != (body.voice_character if body.voice else None)
             ):
                 raise HTTPException(409, "다른 요청에 사용한 request_id입니다.")
             return await accepted_view(await get_run(request, run.id))
 
+    if session:
+        if (request.state.scope, body.request_id) in request.state.storage.unconfirmed:
+            raise mobile.conflict()
+        if any(
+            other.mobile
+            and other.task.scope == request.state.scope
+            and (
+                other.mobile.offer.session_id == session.offer.session_id
+                or other.mobile.authorized(request)
+            )
+            for other in runs.values()
+        ):
+            raise mobile.conflict()
     require_room(runs, checks.pending_count if checks else 0)
     run = Run(
         body.message,
@@ -366,6 +428,7 @@ async def start_run(body: StartRun, request: Request) -> RunView:
         phone=getattr(request.app.state, "phone", None),
         storage=request.state.storage,
         request_id=body.request_id,
+        mobile=session,
         log_key_id=getattr(request.state, "log_key_id", None),
         usage_key_id=getattr(request.state, "usage_key_id", None),
     )
@@ -377,6 +440,12 @@ async def start_run(body: StartRun, request: Request) -> RunView:
             runs.pop(run.id, None)
 
     run.worker.add_done_callback(discard_failed)
+    if session:
+        # 짧은 최종 조회 기간 후에는 실행과 기기 검증값까지 버린다.
+        def forget(_):
+            asyncio.get_running_loop().call_later(120, runs.pop, run.id, None)
+
+        run.worker.add_done_callback(forget)
     return await accepted_view(run)
 
 
@@ -388,6 +457,22 @@ async def accepted_view(run: Run) -> RunView:
     if not run.accepted and not await run.wait_saved():
         raise HTTPException(503, "실행 요청의 저장을 확인하지 못했습니다.")
     return view
+
+
+def _mobile_session(request: Request, run: Run) -> mobile.MobileSession:
+    if not run.mobile or not mobile.enabled(request):
+        raise HTTPException(404, "모바일 실행을 찾을 수 없습니다.")
+    return run.mobile
+
+
+@mobile_router.post("/{run_id}/mobile", summary="현재 화면을 보내거나 다음 동작 조회")
+async def mobile_step(request: Request, run: CurrentRun, turn: MobileTurn) -> MobileReply:
+    return await _mobile_session(request, run).turn(turn)
+
+
+@mobile_router.post("/{run_id}/steer", summary="모바일 탐색 일시 정지와 지시 변경")
+async def mobile_steer(request: Request, run: CurrentRun, event: MobileSteer) -> SteerReply:
+    return _mobile_session(request, run).steer(event)
 
 
 @router.get("/activities", summary="내가 마친 활동 목록")
@@ -455,7 +540,7 @@ async def get_status(run: CurrentRun, v2: BookingV2, after: int | None = None) -
     },
 )
 async def events(
-    run: CurrentRun, last_event_id: Annotated[int, Header(ge=0)] = 0, v2: BookingV2 = False
+    run: ConversationRun, last_event_id: Annotated[int, Header(ge=0)] = 0, v2: BookingV2 = False
 ):
     if not run.closed_check and last_event_id > len(run.events) and not run.restored:
         raise HTTPException(400, "실행 이벤트 범위를 벗어났습니다.")
@@ -562,7 +647,7 @@ async def decide_run(
 )
 async def answer_run(
     body: Annotated[ClarificationAnswer, Body(openapi_examples=ANSWER_EXAMPLES)],
-    run: CurrentRun,
+    run: ConversationRun,
     v2: BookingV2,
 ) -> RunView:
     if run.answer_unconfirmed:

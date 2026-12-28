@@ -299,6 +299,8 @@ result = await runtime.run(task, on_event=events.append)
 
 ## Playground 실행 API
 
+[모바일 탐색 v1](mobile-use.md)은 개인 키로 인증한 공용 API에서 기본 제공됩니다. 기기에서 대상과 화면 공유를 확인한 실행에서만 사용합니다. [요청·응답 모델](../app/contracts/mobile_use.py)에 따라 `POST /api/runs`에 `mobile`을 넣고 `/mobile`로 화면과 명령을 주고받습니다. `/steer`에서 진행 중인 지시를 바꿉니다. 실행 조회와 같은 요청의 재접수 시 `mobile.intent_rev`는 최신 지시 버전입니다.
+
 `uv run --locked uvicorn app.playground:app --host 127.0.0.1 --port 8010 --no-proxy-headers`로 실행합니다.
 위 로컬 진입점은 인증이 없으므로 외부에 공개하거나 프록시로 연결하지 마세요.
 [공용 개발 모드](development.md#공용-playground)에서는 `app.main:app`이 같은 API를 등록합니다.

@@ -9,7 +9,7 @@ from time import monotonic, time
 from typing import Any, Protocol, TypeVar
 from uuid import UUID, uuid4
 
-from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 from app.contracts import AgentEvent, AgentEventType, Task, ToolOutcome, ToolResult
 from app.contracts.interfaces import StepDriver
@@ -220,7 +220,7 @@ class RunTrace:
             failure_code=self.model_failure_code if failure else None,
         )
 
-    async def invoke_model(self, call: Awaitable[BaseMessage]) -> BaseMessage:
+    async def invoke_model(self, call: Awaitable[Result]) -> Result:
         self.model_calls += 1
         index = self.model_calls
         started = monotonic()
