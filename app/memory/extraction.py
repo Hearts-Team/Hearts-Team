@@ -17,8 +17,10 @@ from pydantic import BaseModel, Field
 
 from app.contracts import Memory
 from app.core import gateway
+from app.core.bedrock_limiter import WaitBudget
 from app.core.config import ModelRole
 
+from .evidence import MemoryInput
 from .store import is_active
 
 SEOUL = ZoneInfo("Asia/Seoul")
@@ -34,10 +36,13 @@ EXTRACT_PROMPT = (
     "서로 다른 내용은 나누세요.\n"
     "- 이어진 한 부분으로 충분하면 spans에 하나만 넣으세요. 대상과 내용이 떨어져 있으면 "
     "필요한 부분을 message에 나온 순서대로 모두 넣고, 사이에 있는 다른 내용은 빼세요.\n"
-    "- 빼고 읽었을 때 뜻이 달라지는 말은 빼지 마세요. 부정, 조건, 기간, 누구의 말인지가 여기에 해당합니다.\n"
+    "- 빼고 읽었을 때 뜻이 달라지는 말은 빼지 마세요. 부정, 조건, 예외, 기간, 누구의 말인지가 여기에 해당합니다.\n"
     "- 말하지 않은 것을 짐작하지 마세요. 부탁이나 질문에서 취향을 추측하지 마세요. "
-    "이번 일만 부탁하는 말, 질문, 인사, 일반 지식은 고르지 마세요.\n"
-    "- 사용자가 붙여 넣은 메일, 웹 페이지, 다른 사람의 글은 사용자의 말이 아니므로 고르지 마세요.\n"
+    "이번 일만 부탁하는 말과 인원, 예산 같은 조건, 질문, 인사, 일반 지식은 고르지 마세요.\n"
+    "- 부탁이나 질문에 사실이 섞여 있으면 사실만 고르고, 이번 일을 부탁하거나 묻는 말은 spans에서 빼세요. "
+    "앞으로도 지킬 부탁과 '이번 주만'처럼 기간을 정한 부탁은 부탁하는 말까지 고르세요.\n"
+    "- 사용자가 붙여 넣은 메일, 웹 페이지, 다른 사람의 글과 고치거나 번역하거나 봐 달라고 준 글은 "
+    "사용자의 말이 아니므로 고르지 마세요.\n"
     "- about_user는 사용자 본인의 취향, 제약, 상황에 관한 말일 때만 true입니다. "
     "다른 사람에 관한 말이면 false입니다.\n"
     "- sensitive는 사용자 본인의 민감정보가 들어 있으면 true입니다. 건강, 질병, 장애, 복용하는 약, "
@@ -47,7 +52,8 @@ EXTRACT_PROMPT = (
     "말과 다른 사람에 관한 말은 false입니다. 민감정보라는 이유로 remember에서 빼지 마세요. "
     "저장할지는 서버가 정합니다.\n"
     "- '이번 주만'처럼 기간을 말했거나 날짜가 정해진 일정이면 expires_on에 마지막 날을 적으세요. "
-    "한 주는 월요일부터 일요일까지입니다. 기간이 없으면 비우세요.\n"
+    "한 주는 월요일부터 일요일까지입니다. "
+    "지금 있는 곳처럼 오늘만 맞는 말이면 오늘을 적고, 그 밖에는 비우세요.\n"
     "- 비밀번호, 인증번호, OTP, 토큰, 카드 번호, 주민등록번호가 들어간 말은 고르지 마세요.\n"
     "- memories에 있는 가장 최근 말과 뜻이 같으면 다시 고르지 마세요. "
     "예전 말과 달라졌으면 새로 고르세요.\n"
@@ -144,6 +150,7 @@ async def extract(
     source: str,
     now: datetime,
     throttle_delays: Sequence[float] = (),
+    live: MemoryInput | None = None,
 ) -> Changes:
     """now는 시간대를 포함해야 한다. 날짜와 만료 시각은 서울 시간으로 계산한다.
 
@@ -151,23 +158,36 @@ async def extract(
     """
     now = now.astimezone(SEOUL)
     # 모델에 보내는 번호는 1부터다. 번호로 records의 위치를 찾는다.
-    sent = [i for i, m in enumerate(records) if is_active(m, now)]
-    request = {
-        "today": korean_day(now.date()),
-        "message": message,
-        "memories": [{"id": n, "text": records[i].text} for n, i in enumerate(sent, 1)],
-    }
-    messages = [
-        SystemMessage(EXTRACT_PROMPT),
-        HumanMessage(json.dumps(request, ensure_ascii=False, separators=(",", ":"))),
-    ]
+    usable = [i for i, m in enumerate(records) if is_active(m, now)]
+    sent: Sequence[int] = ()
+
+    async def messages():
+        nonlocal sent
+        allowed = await live.positions() if live else None
+        memories = [
+            {"id": n, "text": records[i].text}
+            for n, i in enumerate(usable, 1)
+            if allowed is None or i in allowed
+        ]
+        sent = (
+            range(1, len(usable) + 1)
+            if len(memories) == len(usable)
+            else [row["id"] for row in memories]
+        )
+        request = {"today": korean_day(now.date()), "message": message, "memories": memories}
+        return [
+            SystemMessage(EXTRACT_PROMPT),
+            HumanMessage(json.dumps(request, ensure_ascii=False, separators=(",", ":"))),
+        ]
+
     found = await gateway.structured(
         role=ModelRole.MEMORY_EXTRACT,
         schema=Extraction,
         model=model,
-        messages=messages,
+        messages=messages if live else await messages(),
         max_tokens=EXTRACT_MAX_TOKENS,
         delays=throttle_delays,
+        budget=WaitBudget(verify_send=live.verify) if live else None,
     )
 
     secrets = secret_ranges(message)
@@ -202,7 +222,9 @@ async def extract(
             )
         )
     # 부탁받지 않은 삭제는 하지 않는다. 달라진 말은 예전 말과 함께 남긴다.
-    forget = sorted({sent[n - 1] for n in found.forget if 1 <= n <= len(sent)})
-    if not found.asked:
+    if found.asked and found.forget:
+        requested = set(found.forget)
+        forget = [usable[n - 1] for n in sent if n in requested]
+    else:
         forget = []
     return Changes(remember, forget, found.asked, sensitive)

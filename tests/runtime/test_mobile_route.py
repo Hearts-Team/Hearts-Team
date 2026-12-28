@@ -50,6 +50,9 @@ def test_route_uses_current_text_and_optional_previous_request(routing, api, mon
         assert routed.json() == result
         assert json.loads(sent[-1]["input"][-1]["content"]) == body
     assert len(sent) == 3
+    usage = client.get("/api/runs/usage", headers=headers).json()["total"]
+    assert usage["requests"] == len(sent)
+    assert usage["total_tokens"] == 48
     assert client.get("/api/config", headers=headers).json()["mobile_use"]["routing"]
 
 

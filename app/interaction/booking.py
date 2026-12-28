@@ -378,7 +378,7 @@ async def running(storage: Storage, phone: PhoneService | None):
             await asyncio.to_thread(store.check_setup)
         except sa.exc.SQLAlchemyError:
             logger.error(
-                "예약 DB를 열 수 없습니다. 0004_booking_delivery 적용과 계정 권한을 확인하세요."
+                "예약 DB를 열 수 없습니다. 0005_device_claims 적용과 계정 권한을 확인하세요."
             )
             yield None
             return

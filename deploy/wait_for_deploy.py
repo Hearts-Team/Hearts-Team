@@ -54,16 +54,24 @@ def report(invocation, elapsed, observed):
     interval("서버 종료 → 러너 결과 확인", end, observed)
 
     # Never copy arbitrary output to the job summary. Older documents may have no marks.
+    output = plugin.get("Output") or ""
     marks = {
         key: float(value)
         for key, value in re.findall(
-            r"(?m)^DEPLOY_AT ([a-z]+) ([0-9]{1,12}(?:\.[0-9]{1,6})?)$", plugin.get("Output") or ""
+            r"(?m)^DEPLOY_AT ([a-z]+) ([0-9]{1,12}(?:\.[0-9]{1,6})?)$", output
         )
     }
     previous = "start"
     for key, label in SERVER_STAGES.items():
         interval("서버 실행 중 · " + label, marks.get(previous), marks.get(key))
         previous = key
+    # app.deploy_check prints only a fixed stage name here.
+    if failed := re.search(r"(?m)^DEPLOY_CHECK_FAILED ([a-z_]{1,40})\r?$", output):
+        rows += [
+            "",
+            f"배포 전 저장소 검사 실패: `{failed[1]}`. "
+            "확인할 항목은 docs/development.md의 '배포 전 저장소 검사'에 있습니다.",
+        ]
     return "\n".join(rows) + "\n"
 
 

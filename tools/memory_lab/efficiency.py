@@ -1,4 +1,4 @@
-"""사전 계획에 고정한 제품·유지보수 짝만 비교한다. 원문이나 식별자는 출력하지 않는다."""
+"""사전 계획에 따라 제품·유지보수 또는 개발 작업의 전후 짝을 비교한다. 원문이나 식별자는 출력하지 않는다."""
 
 import json
 import re
@@ -9,32 +9,32 @@ from random import Random
 
 _BILL = {"setup", "migration", "model", "other"}
 _WORK = {"setup", "migration", "implementation", "review", "rework", "recovery", "operations"}
-_GROUPS = ("product", "maintenance")
+_BASE_GROUPS = ("product", "maintenance")
+_RUNS = {"product": "bedrock", "development": "runs"}
 _COMMON = {"quality", "safe", "complete"}
+_USAGE_FIELDS = _COMMON | {
+    "request_ledger",
+    "no_requests",
+    "wall_us",
+    "billed_nano_usd",
+    "estimated_cost_usd",
+}
 _FIELDS = {
-    "product": _COMMON
-    | {
-        "bedrock",
-        "request_ledger",
-        "no_requests",
-        "wall_us",
-        "billed_nano_usd",
-        "estimated_cost_usd",
-    },
+    **{group: _USAGE_FIELDS | {field} for group, field in _RUNS.items()},
     "maintenance": _COMMON | {"person_minutes"},
 }
+_COUNTERS = {"run_key", "input_tokens", "output_tokens", "total_requests", "retries"}
 _RUN_FIELDS = {
-    "run_key",
-    "input_tokens",
-    "output_tokens",
-    "total_requests",
-    "retries",
-    "agent_calls",
-    "browser_calls",
-    "memory_calls",
-    "cache_read_tokens",
-    "cache_write_tokens",
-    "estimated_cost_usd",
+    "development": _COUNTERS,
+    "product": _COUNTERS
+    | {
+        "agent_calls",
+        "browser_calls",
+        "memory_calls",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "estimated_cost_usd",
+    },
 }
 
 
@@ -49,15 +49,11 @@ def _invalid_number(_: str):
     raise ValueError("invalid_number")
 
 
-def _read(path: Path, fields: set[str]) -> dict:
+def _read(path: Path) -> dict:
     data = json.loads(
         path.read_text(encoding="utf-8"), object_pairs_hook=_unique, parse_constant=_invalid_number
     )
-    if (
-        not isinstance(data, dict)
-        or data.keys() - fields - {"conditions_hash", *_GROUPS}
-        or not all(isinstance(data.get(k), dict) for k in _GROUPS)
-    ):
+    if not isinstance(data, dict):
         raise ValueError("invalid_bundle")
     return data
 
@@ -83,16 +79,16 @@ def _components(values, fields: set[str]) -> int | None:
     return _sum(_count(value) for value in values.values())
 
 
-def _reconciled(row: dict, seen: set[str]) -> bool:
+def _reconciled(row: dict, group: str, seen: set[str]) -> bool:
     # 전송 기록은 최종 요약과 별도로 집계한다. 실패한 Run이 통째로 빠져도 잡는다.
-    runs = row.get("bedrock")
+    runs = row.get(_RUNS[group])
     if runs is None:
         return False
     if not isinstance(runs, list):
         raise ValueError("invalid_runs")
     actual = {}
     for run in runs:
-        if not isinstance(run, dict) or run.keys() - _RUN_FIELDS:
+        if not isinstance(run, dict) or not run.keys() <= _RUN_FIELDS[group]:
             raise ValueError("invalid_run")
         key = run.get("run_key")
         if not isinstance(key, str) or not key or key != key.strip() or key in seen:
@@ -105,9 +101,8 @@ def _reconciled(row: dict, seen: set[str]) -> bool:
     return actual == expected
 
 
-def _usage(row: dict) -> tuple[int | None, int | None, int | None]:
-    # 캐시와 재시도는 이미 summary.bedrock의 입력·출력 합계에 있다.
-    runs = row.get("bedrock")
+def _usage(row: dict, runs: list | None) -> tuple[int | None, int | None, int | None]:
+    # 입력·출력 합계에는 캐시, 실패, 재시도까지 포함하므로 다시 더하지 않는다.
     if row.get("no_requests") is True and runs == []:
         bill = row.get("billed_nano_usd")
         if isinstance(bill, dict) and _count(bill.get("model")) == 0:
@@ -137,7 +132,7 @@ def _usage(row: dict) -> tuple[int | None, int | None, int | None]:
 def _measure(row: dict, group: str) -> dict:
     if group == "maintenance":
         return {"person_minutes": _components(row.get("person_minutes"), _WORK)}
-    tokens, requests, retries = _usage(row)
+    tokens, requests, retries = _usage(row, row.get(_RUNS[group]))
     return {
         "tokens": tokens,
         "total_requests": requests,
@@ -243,7 +238,7 @@ def _group(group: str, plan: dict, before: dict, after: dict, matched: bool) -> 
         for key, row in rows.items():
             if not isinstance(row, dict) or row.keys() - _FIELDS[group]:
                 raise ValueError("invalid_row")
-            if group == "product" and not _reconciled(row, seen):
+            if group in _RUNS and not _reconciled(row, group, seen):
                 reasons.add("unreconciled_requests")
             if row.get("safe") is not True:
                 reasons.add("unsafe" if row.get("safe") is False else "safety_unknown")
@@ -256,7 +251,7 @@ def _group(group: str, plan: dict, before: dict, after: dict, matched: bool) -> 
         sides.append(complete)
         report[f"{label}_completed"] = len(complete)
     report["paired"] = len(sides[0].keys() & sides[1].keys()) if matched else 0
-    if group == "product":
+    if group in _RUNS:
         metrics = ("tokens", "wall_p95_us", "billed_usd")
         for field in ("total_requests", "retries"):
             report[field] = {
@@ -274,8 +269,13 @@ def _group(group: str, plan: dict, before: dict, after: dict, matched: bool) -> 
 
 
 def compare_efficiency(plan_path: Path, before_path: Path, after_path: Path) -> dict:
-    plan = _read(plan_path, {"before", "after", "seed", "sample_validated"})
-    before, after = _read(before_path, {"revision"}), _read(after_path, {"revision"})
+    plan, before, after = _read(plan_path), _read(before_path), _read(after_path)
+    groups = ("development",) if "development" in plan else _BASE_GROUPS
+    plan_fields = {"conditions_hash", "before", "after", "seed", "sample_validated", *groups}
+    side_fields = {"conditions_hash", "revision", *groups}
+    for data, fields in ((plan, plan_fields), (before, side_fields), (after, side_fields)):
+        if not data.keys() <= fields or not all(isinstance(data.get(k), dict) for k in groups):
+            raise ValueError("invalid_bundle")
     fingerprint = plan.get("conditions_hash")
     if (
         not isinstance(fingerprint, str)
@@ -289,9 +289,9 @@ def compare_efficiency(plan_path: Path, before_path: Path, after_path: Path) -> 
         side.get("conditions_hash") == fingerprint and side.get("revision") == plan[label]
         for label, side in (("before", before), ("after", after))
     )
-    report: dict = {group: _group(group, plan, before, after, matched) for group in _GROUPS}
+    report: dict = {group: _group(group, plan, before, after, matched) for group in groups}
     verdicts = {m["verdict"] for g in report.values() for m in g["metrics"].values()}
     priority = ("rejected", "inconclusive", "missed", "met")
-    report["scope"] = "product_and_person_minutes"
+    report["scope"] = "product_and_person_minutes" if groups == _BASE_GROUPS else "development"
     report["verdict"] = next(v for v in priority if v in verdicts)
     return report

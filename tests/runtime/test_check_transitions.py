@@ -404,7 +404,7 @@ def test_check_deadline_blocks_model_after_saving_preparing_retrying_or_reservin
             assert not run.approval and (await client.get("/api/pending")).json() == []
             assert model.ainvoke.await_count == int(stage in ("retry", "quota"))
             if stage == "quota":
-                settle.assert_awaited_once_with(reservation, 0)
+                settle.assert_awaited_once_with(reservation, 0, usage=None)
                 assert not shared_limiter()._active and not shared_limiter()._pending
             scene.assert_read_only()
 

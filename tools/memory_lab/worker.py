@@ -1,4 +1,4 @@
-"""재생기가 새 인터프리터로 띄우는 작업자. 지금까지 도착한 공개 사건과 질의만 한 줄씩 받는다.
+"""재생기가 새 프로세스로 띄우는 작업자. 지금까지 도착한 공개 사건과 질의만 한 줄씩 받는다.
 
 DB에 남은 것 말고는 이전 작업자의 상태를 이어받지 않는다. 정답과 묶음의 위치도 모른다.
 """
@@ -6,12 +6,15 @@ DB에 남은 것 말고는 이전 작업자의 상태를 이어받지 않는다.
 import argparse
 import asyncio
 import json
+import multiprocessing
 import os
+import socket
 import sys
 from collections.abc import AsyncIterator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
 from hashlib import sha256
+from multiprocessing.connection import wait
 from typing import Any
 
 import psycopg
@@ -26,8 +29,7 @@ from app.contracts import Context, Event, Memory, Scope, Task, TaskStatus
 from app.integration.collect import Change, collect
 from app.memory.conversation import use_memory
 from app.memory.retrieval import own_memories
-from app.memory.store import MemoryStore
-from app.runtime import runs
+from app.memory.store import MemoryStore, is_active
 from app.runtime.checkpoint import Storage, open_storage
 from tools.memory_lab.adapters import (
     AccessViolation,
@@ -137,7 +139,7 @@ class Product:
         model = Quote(calls=[])
         hearts = Hearts(self.store, event.scope, model)
         before = await hearts.memories.load()
-        active = await hearts.memories.load_active(at=at)
+        active = {key: memory for key, memory in before.items() if is_active(memory, at)}
         reason = None
         try:
             await hearts.ingest(event, at=at)
@@ -167,7 +169,7 @@ class Product:
         model = Quote(calls=[])
         hearts = Hearts(self.store, task.scope, model)
         before = await hearts.memories.load()
-        active = await hearts.memories.load_active(at=at)
+        active = {key: memory for key, memory in before.items() if is_active(memory, at)}
         rows = [
             {
                 "order": order,
@@ -197,14 +199,17 @@ class Product:
         model = Quote(calls=[])
         memories = MemoryStore(self.store, task.scope)
         active = await memories.load_active(at=at)
-        context, _ = await use_memory(task, task.task_id, model, self.store, clock=lambda: at)
-        return await _context(task, context, True) | {
+        turn = await use_memory(task, task.task_id, model, self.store, clock=lambda: at)
+        return await _context(task, turn.context, True) | {
             "calls": trace_calls(model, active),
             "stored": [origin(m.source) for m in (await memories.load()).values()],
         }
 
     async def mock(self, task: Task, at: datetime) -> dict:
         """서버의 mock 모드로 실행한다. 이 모드는 기억을 켜도 Memory를 건너뛴다."""
+        # runs가 불러오는 transport는 모듈을 읽을 때 PREVIEW_SOCKET_DIR을 정한다.
+        from app.runtime import runs
+
         os.environ["HEARTS_MEMORY"] = "1"
         run = runs.Run(task.goal, "mock", task.scope, storage=self.storage)
         await run.worker
@@ -363,6 +368,61 @@ async def _event(target: Product | Variant, message: dict, at: datetime) -> dict
         return result | await target.ingest(event, at)
     except Exception as error:
         return result | failure(error)
+
+
+def _child(channel: int, log: int, unused: tuple[socket.socket, ...]) -> None:
+    for sock in unused:
+        sock.close()
+    os.dup2(log, 1)
+    os.dup2(log, 2)
+    os.close(log)
+    sys.stdout = sys.stderr
+    with socket.socket(fileno=channel) as stream:
+        sys.stdin = stream.makefile("r", encoding="utf-8")
+        env, args, patch = json.loads(sys.stdin.readline())
+        os.environ.clear()
+        os.environ.update(env)
+        sys.argv = [__file__, *args]
+        if patch:
+            # 시험이 지정한 고장은 이번 작업자에만 적용한다.
+            exec(patch, {})
+        sys.stdout = stream.makefile("w", encoding="utf-8")
+        main()
+
+
+def _forkserver(fd: int) -> None:
+    """모듈만 읽어 둔다. 부모가 연결을 닫으면 남은 작업자까지 회수하고 끝난다."""
+    ctx = multiprocessing.get_context("fork")
+    control = socket.socket(fileno=fd)
+    workers = {}
+
+    def stop(watch: socket.socket) -> None:
+        with watch:
+            child = workers.pop(watch)
+            child.kill()
+            child.join()
+            child.close()
+
+    try:
+        while True:
+            for ready in wait([control, *workers]):
+                if ready is not control:
+                    stop(ready)
+                    continue
+                message, files, _, _ = socket.recv_fds(control, 1, 3)
+                if not message:
+                    return
+                channel, log, end = files
+                watch = socket.socket(fileno=end)
+                unused = (control, *workers, watch)
+                child = ctx.Process(target=_child, args=(channel, log, unused))
+                child.start()
+                workers[watch] = child
+                os.close(channel)
+                os.close(log)
+    finally:
+        for watch in list(workers):
+            stop(watch)
 
 
 def main() -> None:

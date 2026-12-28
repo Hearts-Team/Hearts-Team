@@ -148,6 +148,56 @@ def test_before_sweep_expired_work_is_not_restored(storage, monkeypatch):
     asyncio.run(scenario())
 
 
+def test_sweep_skips_locked_call_and_rechecks_expiry_after_unlock(storage):
+    async def scenario():
+        async with storage() as s:
+            locked, renewed, free, run = [str(uuid4()) for _ in range(4)]
+            calls = ("phone_calls",)
+            for key in (locked, renewed, free):
+                await s.store.aput(calls, key, {})
+            await s.store.aput(runs.RUNS, run, {})
+            await expire(s, locked, renewed, free, run)
+            async with s.store.conn.connection() as conn, conn.transaction():
+                await conn.execute(
+                    "SELECT key FROM store WHERE prefix='phone_calls' AND key=ANY(%s) FOR UPDATE",
+                    ([locked, renewed],),
+                )
+                assert await s.store.sweep_ttl() >= 2
+                rows = await conn.execute(
+                    "SELECT key FROM store WHERE key=ANY(%s)", ([locked, renewed, free, run],)
+                )
+                assert {row["key"] for row in await rows.fetchall()} == {locked, renewed}
+                assert await s.store.aget(calls, locked) is None
+                await conn.execute(
+                    "UPDATE store SET expires_at=now()+interval '1 hour' "
+                    "WHERE prefix='phone_calls' AND key=%s",
+                    (renewed,),
+                )
+            await sweep(s, locked)
+            assert await s.store.aget(calls, renewed)
+            await s.store.adelete(calls, renewed)
+
+    asyncio.run(scenario())
+
+
+def test_memory_cleanup_failure_still_removes_run_and_graph(storage, monkeypatch):
+    async def scenario():
+        async with storage() as s:
+            job = runs.Run("일정 알려줘", "mock", new_scope(), storage=s)
+            await job.worker
+            await job.suspend()
+            await expire(s, job.id)
+            assert all(await counts(s, job.id))
+            monkeypatch.setattr(
+                checkpoint, "delete_expired_memories", AsyncMock(side_effect=TimeoutError)
+            )
+            with pytest.raises(TimeoutError):
+                await s.store.sweep_ttl()
+            assert not any(await counts(s, job.id))
+
+    asyncio.run(scenario())
+
+
 def test_sweep_removes_only_expired_graph_and_retries_on_failure(storage, monkeypatch):
     async def scenario():
         owner = new_scope()
@@ -157,6 +207,10 @@ def test_sweep_removes_only_expired_graph_and_retries_on_failure(storage, monkey
             await old.suspend()
             await live.suspend()
             await s.store.aput(("memories",), str(old.id), {"keep": True}, ttl=None)
+            expired = ("memories", str(owner.user_id), str(owner.assistant_id), "none")
+            await s.store.aput(
+                expired, str(old.id), {"expires_at": "2000-01-01T00:00:00Z"}, ttl=None
+            )
             await expire(s, old.id)
             original = await counts(s, old.id)
             assert all(original)
@@ -171,6 +225,7 @@ def test_sweep_removes_only_expired_graph_and_retries_on_failure(storage, monkey
                 with pytest.raises(TimeoutError):
                     await s.store.sweep_ttl()
             assert await counts(s, old.id) == original
+            assert await s.store.aget(expired, str(old.id)) is None
             assert await s.store.aget(runs.RUNS, str(old.id)) is None
             await sweep(s, old.id)
             assert await s.store.sweep_ttl() == 0

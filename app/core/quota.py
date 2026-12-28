@@ -14,7 +14,7 @@ from uuid import UUID, uuid5
 from app.contracts.agent_event import BudgetAlert
 
 from .budget import NANO, BudgetExceeded, DailyBudget, DailyLimit, Reservation, read_daily_budgets
-from .key_usage import usage_id
+from .key_usage import KeyUsage, usage_id
 
 
 def _amount(name: str, value: str) -> int:
@@ -215,10 +215,12 @@ class QuotaManager:
                 pass
             raise
 
-    async def settle(self, reservation: Reservation, actual: int | None) -> list[BudgetAlert]:
-        """금액을 알 수 없는 경우에는 예약을 유지한다. 전송 전 거절은 0으로 정산한다."""
-        if actual is None:
+    async def settle(
+        self, reservation: Reservation, actual: int | None, *, usage: KeyUsage | None = None
+    ) -> list[BudgetAlert]:
+        """금액을 알 수 없으면 예약을 유지하고 확인된 사용량만 집계한다."""
+        if actual is None and usage is None:
             return []
-        if type(actual) is not int or actual < 0:
+        if actual is not None and (type(actual) is not int or actual < 0):
             raise BudgetExceeded("invalid_estimate")
-        return await asyncio.to_thread(reservation.settle, actual)
+        return await asyncio.to_thread(reservation.settle, actual, usage)

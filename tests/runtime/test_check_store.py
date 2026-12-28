@@ -1,14 +1,14 @@
 """제안 확인 접수와 실행 본문의 동시 변경·보관 경계."""
 
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
 
 from app.contracts import Scope
-from app.runtime import check_store
+from app.runtime import check_store, router
 from app.runtime.check_state import identify_target
 from app.runtime.check_store import CheckConflict, CheckCorrupt, CheckStore, TargetChange
 from app.runtime.checkpoint import RUNS, RuntimeStore
@@ -453,7 +453,9 @@ def test_independent_approvals_of_same_reservation_dial_once_and_preserve_histor
         return await save(store, *args, target=target, **kwargs)
 
     async def scenario():
-        async with AsyncExitStack() as stack:
+        # 두 HTTP 대역은 기동 잠금 하나를 공유하고, 발신 거래는 별도 풀에서 경합한다.
+        async with router.runtime_owner(), AsyncExitStack() as stack:
+            monkeypatch.setattr(router, "runtime_owner", nullcontext)
             left, right = (
                 await stack.enter_async_context(reopen()),
                 await stack.enter_async_context(reopen()),
