@@ -302,6 +302,11 @@ DB 기동, 저장소 검사, API·브라우저 기동과 정리 시간도 표시
 서버 세부 시간은 [기존 서버 전환](#기존-서버-전환) 절차로 `RolloutScript`를 반영한 뒤부터 제공됩니다.
 이전 SSM 문서나 잘린 출력에서 확인할 수 없는 구간은 생략합니다. 서버 명령의 원문은 Actions 요약에 남기지 않습니다.
 
+API와 브라우저 기동 시간에는 두 컨테이너의 교체와 상태 확인이 함께 포함됩니다.
+[이미지 빌드](../Dockerfile) 시 Python 표준 라이브러리, 의존성, 앱의 바이트코드를 미리 생성합니다.
+브라우저 워커는 URL에서 쿼리와 프래그먼트를 제거할 때 LangChain을 불러오지 않습니다.
+기동 시간과 함께 이미지 다운로드·로드 시간도 비교하세요.
+
 ### 배포 잠금 대기
 
 [배포 스크립트](../deploy/rollout.sh)는 이미지와 Compose를 변경하기 전에 `/opt/hearts/.deploy.lock`을 잡습니다.
@@ -445,7 +450,8 @@ aws ssm start-session --region ap-northeast-2 --target "$DEV_INSTANCE_ID" \
 ## 공용 Playground
 
 현재 구성은 EC2 한 대에서 HTTPS를 처리하는 Nginx와 Docker API 한 프로세스를 사용합니다.
-팀원은 `https://<공인 IPv4>`에서 개인 API 키로 로그인합니다. 로컬용 `app.playground:app`은 그대로 유지합니다.
+팀원은 `https://<공인 IPv4>`에서 개인 API 키로 로그인합니다.
+공용 서버는 `app.main:app`에만 화면과 API를 등록합니다. 로컬 앱은 `app.playground:app`을 처음 불러올 때 생성합니다.
 
 ```text
 팀원 브라우저 → HTTPS 443 → Nginx → 127.0.0.1:8000 → FastAPI 키 검증 및 세션 발급

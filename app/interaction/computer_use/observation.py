@@ -11,8 +11,7 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Frame, JSHandle, Page
 
 from .actions import SEARCH_PATHS
-from .transport import https
-from .verification import source
+from .transport import https, source
 
 _DOM = Path(__file__).with_name("snapshot.js").read_text(encoding="utf-8")
 _WIDGETS = Path(__file__).with_name("widgets.js").read_text(encoding="utf-8")
