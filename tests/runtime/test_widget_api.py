@@ -436,3 +436,35 @@ def test_widget_timezone_is_owned_and_survives_google_disconnect_and_restart(
             client.delete(uri, headers=me, params={"revision": saved["revision"]}).status_code
             == 204
         )
+
+
+@pytest.mark.runtime_db
+def test_widget_owner_is_the_same_after_google_sign_in(proxy, engine, reopen, monkeypatch):
+    from app.integration import google_login
+
+    from .test_google_login import APP, SIGNER, id_token, login
+
+    owner = uuid4().hex
+    monkeypatch.setenv("HEARTS_GOOGLE_CLIENT_IDS", APP)
+    monkeypatch.setenv("HEARTS_GOOGLE_LOGIN_ALLOW", "teammate@example.com=" + owner)
+    monkeypatch.setattr(
+        google_login, "google_signing_key", lambda: lambda token: SIGNER.public_key()
+    )
+    with _client(proxy) as client:
+        key = _key(client, owner)
+        other = _key(client, uuid4().hex)
+        create = _change("create", "today_open_tasks", value={"title": "채점 준비", "body": ""})
+        client.post(ACTIONS, headers=key, json=create).raise_for_status()
+    with _client(proxy) as client:
+        fresh = login(client, id_token()).raise_for_status().json()
+        assert fresh["developer"] == owner
+        signed = {"X-API-Key": fresh["api_key"]}
+        assert _count(client.get(ROOT, headers=signed).raise_for_status().json()) == 1
+        assert _count(client.get(ROOT, headers=other).raise_for_status().json()) == 0
+        assert client.get(ROOT, headers={"X-API-Key": id_token()}).status_code == 401
+        assert (
+            client.get(ROOT + "/collections/schedule", headers=signed)
+            .raise_for_status()
+            .json()["items"]
+            == []
+        )

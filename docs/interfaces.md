@@ -322,6 +322,7 @@ DB 미설정 시 503를 반환하며 [가상 제공자](../mocks/widgets.py)는 
 
 ### 일정 연결과 표시 순서
 
+[Google 로그인](developer-api.md#앱의-google-로그인)으로 발급받은 개인 키도 같은 소유자의 일정·할 일·설정을 읽습니다. 로그인용 ID 토큰은 캘린더 권한을 주지 않습니다.
 일정 연결 요청에서만 사용자가 허용한 Google 접근 토큰을 `X-Calendar-Access-Token` 헤더로 보냅니다.
 [Google Calendar events.list](https://developers.google.com/workspace/calendar/api/v3/reference/events/list)의 `calendar.events.readonly` 권한을 사용합니다.
 개인 일정·마감, Google 일정, 맡긴 일의 오늘은 같은 시간대를 사용합니다. 초기값은 서울입니다. Google을 쓰지 않아도 선호 설정에서 `"timezone":"America/Los_Angeles"`처럼 지정할 수 있습니다. 생략하면 기존 설정을 유지하고 `null`로 보내면 서울로 돌아갑니다. Google 연결 시 `?timezone=America/Los_Angeles`를 지정해도 같은 설정과 변경 번호를 갱신합니다. 연동 해제·만료·서버 재시작 후에도 이 설정을 유지합니다.
