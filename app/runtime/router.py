@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
@@ -72,6 +73,7 @@ async def lifespan(app: FastAPI):
     QuotaSettings.load()
     phone = getattr(app.state, "phone", None)
     async with open_storage() as storage:
+        storage = replace(storage, shared=getattr(app.state, "shared", False))
         if phone:
             await phone.restore(storage.store)
         server = await transport.start_egress(transport.SOCKET_DIR) if transport.enabled() else None
@@ -499,6 +501,7 @@ async def delete_activity(request: Request, activity_id: UUID) -> Response:
         raise HTTPException(503, "활동 내역 삭제를 확인하지 못했습니다.") from None
     if not deleted:
         raise HTTPException(404, "활동 내역이 없거나 만료되었습니다.")
+    request.state.storage.refresh_widgets(request.state.scope)
     return Response(status_code=204)
 
 
