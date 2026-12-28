@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from examples.memory_scenes import SCENES
+from examples.memory_cases import SCENES
 from tools.memory_lab.__main__ import main
 
 CORRECT = "회의는 며칠에 하는 게 좋을까요?"
