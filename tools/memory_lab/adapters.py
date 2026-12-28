@@ -19,7 +19,8 @@ from app.contracts import Context, Event, Memory, Scope, Task, TaskSource
 from app.contracts._base import Contract
 from app.memory.conversation import FAILED_NOTE, use_memory
 from app.memory.retrieval import build_context
-from app.memory.store import MemoryStore
+from app.memory.store import AlreadyForgotten, MemoryStore
+from tools.memory_lab.schema import origin
 
 
 class ScopeMismatch(ValueError):
@@ -48,14 +49,6 @@ class AccessViolation(Exception):
     def __init__(self, event_ids: list[str]):
         super().__init__("지금 쓸 수 없는 사건이 Context에 있습니다.")
         self.event_ids = event_ids
-
-
-def origin(source: str) -> str | None:
-    """기억을 만든 사건의 ID. 출처 표기로 알 수 없으면 None이다."""
-    try:
-        return str(UUID(source.removeprefix("chat:")))
-    except ValueError:
-        return None
 
 
 @dataclass(frozen=True)
@@ -243,7 +236,7 @@ async def _recent(scope: Scope, run: Run, access: Access) -> AsyncIterator[Adapt
 
 
 class Recorded:
-    """제품이 저장하려 한 키를 남기고 실제 저장소에 그대로 전달한다."""
+    """시도한 저장의 누락을 드러낸다. 삭제 표시와 이미 잊은 말은 저장 시도가 아니다."""
 
     def __init__(self, store: BaseStore):
         self._store = store
@@ -254,10 +247,17 @@ class Recorded:
         return getattr(self._store, name)
 
     async def aput(self, namespace, key, *args, **kwargs) -> None:
+        if namespace[0] != "memories":
+            return await self._store.aput(namespace, key, *args, **kwargs)
+        new = await self._store.aget(namespace, key) is None
         self.keys.append(key)
-        if await self._store.aget(namespace, key) is None:
+        try:
+            await self._store.aput(namespace, key, *args, **kwargs)
+        except AlreadyForgotten:
+            self.keys.remove(key)
+            raise
+        if new:
             self.new_keys.append(key)
-        await self._store.aput(namespace, key, *args, **kwargs)
 
 
 class Hearts:

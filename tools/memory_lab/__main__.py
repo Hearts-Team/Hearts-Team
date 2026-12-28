@@ -5,9 +5,6 @@ import json
 import sys
 from pathlib import Path
 
-from tools.memory_lab import db
-from tools.memory_lab.schema import Violation, validate_run
-
 
 def seq_of_case(value: str) -> tuple[str, int]:
     case_id, _, seq = value.rpartition(":")
@@ -45,6 +42,13 @@ def main(argv: list[str] | None = None) -> int:
         help="새로 실패한 기준이나 사라진 판정이 있으면 1로 끝낸다",
     )
 
+    efficiency = commands.add_parser(
+        "compare-efficiency", help="사전 계획과 두 실행의 효율을 비교한다"
+    )
+    efficiency.add_argument("--plan", type=Path, required=True)
+    efficiency.add_argument("--before", type=Path, required=True)
+    efficiency.add_argument("--after", type=Path, required=True)
+
     database = commands.add_parser("db", help="시험 전용 PostgreSQL")
     actions = database.add_subparsers(dest="action", required=True)
     for name, text in (("up", "켜고 접속 정보를 저장한다"), ("down", "DB와 볼륨을 지운다")):
@@ -53,17 +57,24 @@ def main(argv: list[str] | None = None) -> int:
     test.add_argument("pytest", nargs=argparse.REMAINDER, metavar="-- PYTEST_ARGS")
 
     args = parser.parse_args(argv)
+    if args.command == "compare-efficiency":
+        from tools.memory_lab.efficiency import compare_efficiency
+
+        try:
+            report = compare_efficiency(args.plan, args.before, args.after)
+        except (OSError, ValueError, RecursionError):
+            print("효율 비교 파일을 읽을 수 없거나 형식이 잘못됐습니다.", file=sys.stderr)
+            return 2
+        except KeyboardInterrupt:
+            return 130
+        print(json.dumps(report))
+        return 0 if report["verdict"] == "met" else 1
+
+    from tools.memory_lab.schema import Violation, validate_run
+
     try:
         if args.command == "validate":
             print(json.dumps(validate_run(args.input)))
-        elif args.command == "replay":
-            from tools.memory_lab.replay import replay as run_replay
-
-            return 0 if run_replay(args.input, args.run, args.restart_after, args.variant) else 1
-        elif args.command == "pilot":
-            from tools.memory_lab.pilot import pilot as run_pilot
-
-            return 0 if run_pilot(args.run) else 1
         elif args.command == "grade":
             from tools.memory_lab.grade import grade as run_grade
 
@@ -79,18 +90,38 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(report))
             blocking = ("unpaired", "new_failures", "lost_grades")
             return 1 if any(report.get(name) for name in blocking) else 0
-        elif args.action == "up":
+        else:
+            return _run_with_db(args)
+    except Violation as error:
+        print(error, file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+def _run_with_db(args: argparse.Namespace) -> int:
+    from tools.memory_lab import db
+
+    try:
+        if args.command == "replay":
+            from tools.memory_lab.replay import replay as run_replay
+
+            return 0 if run_replay(args.input, args.run, args.restart_after, args.variant) else 1
+        if args.command == "pilot":
+            from tools.memory_lab.pilot import pilot as run_pilot
+
+            return 0 if run_pilot(args.run) else 1
+        if args.action == "up":
             print(db.up(args.state))
         elif args.action == "down":
             removed = db.remove(args.state)
             print("시험 DB를 지웠습니다." if removed else "지울 시험 DB가 없습니다.")
         else:
             return db.run_tests(args.pytest[args.pytest[:1] == ["--"] :])
-    except (Violation, db.LabError) as error:
+    except db.LabError as error:
         print(error, file=sys.stderr)
         return 2
-    except KeyboardInterrupt:
-        return 130
     return 0
 
 

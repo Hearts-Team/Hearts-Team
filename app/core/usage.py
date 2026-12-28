@@ -2,7 +2,6 @@
 
 import asyncio
 import sqlite3
-from collections.abc import Callable
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
@@ -24,10 +23,11 @@ from .bedrock_limiter import (
     check_before_send,
     is_throttled,
     shared_limiter,
+    verify_evidence,
 )
 from .budget import NANO, BudgetExceeded, estimate
 from .config import MAIL_ROLES, ModelRole, ModelRoutes
-from .key_usage import Counts, today
+from .key_usage import Counts, KeyUsage, UsageLedger, today
 from .logging import RunLog, Stage
 from .pricing import PRICES
 from .quota import QuotaManager, QuotaSubject
@@ -179,7 +179,7 @@ class UsageTracker:
         # 예산 대상과 키별 통계는 독립적이다. Run이 재개할 때마다 다시 연결한다.
         self.quotas = quotas or QuotaManager()
         self.quota_subject = quota_subject
-        self.meter: Callable[[date, str, str, Counts], None] | None = None
+        self.meter: tuple[UsageLedger, UUID] | None = None
         self.routes = routes
         # SDK 객체는 요청 안에서만 재사용하고 체크포인트에는 저장하지 않는다.
         self.clients = {}
@@ -389,6 +389,7 @@ async def transmission(model, messages, options):
                 background=tracker.background or step.role in MAIL_ROLES,
                 amount=lambda: _estimated_cost(model, messages, options),
             )
+            await verify_evidence()
             check_before_send()
             with track_request(region, model_id, step=step, tracker=tracker) as response:
                 # 하위 요청이 겹쳐도 시작 시점의 전송 순번으로 정산한다.
@@ -440,27 +441,9 @@ async def transmission(model, messages, options):
             sdk_ms=round(1000 * timing.sdk_response, 3),
             duration_ms=round(1000 * (monotonic() - started), 3),
         )
-        if reservation is not None:
-            try:
-                alerts = await tracker.quotas.settle(reservation, cost)
-                for alert in alerts:
-                    tracker.add_alert(alert, reservation.day)
-                    tracker.log.event(
-                        "budget",
-                        alert.status,
-                        call_id=step.call_id,
-                        error_code="daily" if alert.scope == "server" else f"{alert.scope}_daily",
-                    )
-            except BudgetExceeded as exc:
-                # 이미 받은 답변을 실패로 바꾸면 호출이 중복될 수 있다. 예약은 그대로 둔다.
-                tracker.log.event(
-                    "settlement",
-                    "deferred",
-                    call_id=step.call_id,
-                    attempt=attempt_number,
-                    error_code=str(exc),
-                )
+        usage = None
         if attempt_number and tracker.meter is not None:
+            ledger, key = tracker.meter
             # 누적 실행 요약을 다시 더하지 않는다. 재개·결과 재조회와 무관하게 전송당 한 번.
             delta = Counts(
                 requests=1,
@@ -475,14 +458,38 @@ async def transmission(model, messages, options):
                 unknown_cache=int(attempt.unknown_cache),
                 unpriced=int(cost is None),
             )
-            try:
-                await asyncio.to_thread(tracker.meter, sent_on, region, model_id, delta)
-            except (OSError, sqlite3.Error, OverflowError):
-                # 집계 저장 실패로 이미 전송한 모델을 재호출하지 않는다.
-                tracker.log.event(
-                    "settlement",
-                    "failed",
-                    call_id=step.call_id,
-                    attempt=attempt_number,
-                    error_code="ledger_unavailable",
-                )
+            usage = KeyUsage(key, region, model_id, delta)
+        try:
+            if reservation is not None:
+                # 예약이 있으면 같은 트랜잭션에서만 집계한다. 커밋 결과가 불명확해도 재기록하지 않는다.
+                alerts = await tracker.quotas.settle(reservation, cost, usage=usage)
+                for alert in alerts:
+                    tracker.add_alert(alert, reservation.day)
+                    tracker.log.event(
+                        "budget",
+                        alert.status,
+                        call_id=step.call_id,
+                        error_code="daily" if alert.scope == "server" else f"{alert.scope}_daily",
+                    )
+                if usage is not None and ledger.needs_cleanup():
+                    await asyncio.to_thread(ledger.cleanup)
+            elif usage is not None:
+                await asyncio.to_thread(ledger.record, key, sent_on, region, model_id, delta)
+        except BudgetExceeded as exc:
+            # 이미 받은 답변을 실패로 바꾸면 호출이 중복될 수 있다. 예약은 그대로 둔다.
+            tracker.log.event(
+                "settlement",
+                "deferred",
+                call_id=step.call_id,
+                attempt=attempt_number,
+                error_code=str(exc),
+            )
+        except (OSError, sqlite3.Error, OverflowError):
+            # 예약 호출은 여기까지 오기 전에 정산과 집계를 함께 커밋했다.
+            tracker.log.event(
+                "cleanup" if reservation is not None else "settlement",
+                "failed",
+                call_id=step.call_id,
+                attempt=attempt_number,
+                error_code="CLEANUP_FAILED" if reservation is not None else "ledger_unavailable",
+            )

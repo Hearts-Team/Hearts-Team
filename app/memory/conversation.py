@@ -5,8 +5,8 @@ import logging
 import os
 import re
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import NamedTuple
 from uuid import UUID
 
 from langchain_core.language_models import BaseChatModel
@@ -17,8 +17,9 @@ from app.contracts import Context, Memory, Task, TaskSource
 from app.core.budget import BudgetExceeded
 from app.core.usage import log_phase
 
+from .evidence import Evidence, MemoryChanged, MemoryInput
 from .extraction import SEOUL, extract
-from .retrieval import build_context
+from .retrieval import select_indices
 from .store import MemoryStore, SensitiveConsent
 
 logger = logging.getLogger(__name__)
@@ -76,12 +77,20 @@ class MemoryPlan(BaseModel):
     consent: SensitiveConsent | None = None
     # 동의가 없어 sensitive에도 넣지 않은 민감정보의 건수
     withheld: int = 0
+    # 구버전이 남긴 계획은 삭제 표시가 없던 시기의 재저장일 수 있다.
+    checks_deletions: bool = False
 
 
-class Turn(NamedTuple):
+@dataclass(frozen=True)
+class Turn:
     context: Context
     # 답변 모델에 전달할 기억 처리 결과. 알릴 것이 없으면 빈 문자열이다.
     note: str
+    evidence: Evidence | None = field(default=None, repr=False, compare=False)
+
+
+def now() -> datetime:
+    return datetime.now(SEOUL)
 
 
 def enabled() -> bool:
@@ -112,7 +121,7 @@ async def use_memory(
     note: str | None = None,
     save: Callable[[MemoryPlan | None, str | None], Awaitable[None]] | None = None,
     throttle_delays: Sequence[float] = (),
-    clock: Callable[[], datetime] = lambda: datetime.now(SEOUL),
+    clock: Callable[[], datetime] = now,
 ) -> Turn:
     """기억을 고르지 못하면 예외가 난다. 알레르기 같은 기억을 빠뜨린 채 답하지 않기 위해서다.
     잊어 달라고 한 기억이 지워졌는지 확인하지 못해도 예외가 난다.
@@ -125,40 +134,68 @@ async def use_memory(
     # 고르기와 저장이 같은 시각, 같은 목록을 쓴다.
     now = clock()
     with log_phase("memory_load"):
-        records = await memories.load_active(at=now)
-    selecting = build_context(
-        task, list(records.values()), model, now=now, throttle_delays=throttle_delays
+        versions = {}
+        records = await memories.load_active(at=now, versions=versions)
+    basis = Evidence(scope=task.scope, versions=versions)
+    selection = MemoryInput(store, basis, clock)
+    order, candidates = list(records), list(records.values())
+    selecting = select_indices(
+        task, candidates, model, live=selection, throttle_delays=throttle_delays
     )
+
+    async def finish(chosen: list[int], result: str, forgotten: Sequence[str] = ()) -> Turn:
+        # 늦게 끝난 다른 판단이나 같은 실행의 삭제가 바꾼 키도 제외한다.
+        live = await selection.refresh()
+        kept = [order[i] for i in chosen if order[i] in live]
+        if forgotten and kept:
+            # 글과 출처가 같아도 만료 시각 또는 본인 여부가 다르면 다른 기억이다.
+            removed: dict[tuple[str, str], list[Memory]] = {}
+            for key in forgotten:
+                memory = records[key]
+                removed.setdefault((memory.text, memory.source), []).append(memory)
+            kept = [
+                key for key in kept if (m := live[key]) not in removed.get((m.text, m.source), ())
+            ]
+        return Turn(
+            Context(scope=task.scope, memories=[live[key] for key in kept]),
+            result,
+            Evidence(scope=task.scope, versions={key: versions[key] for key in kept}),
+        )
+
     if note is not None or task.source != TaskSource.USER:
-        return Turn(await selecting, safe_note(note) or "")
+        return await finish(await selecting, safe_note(note) or "")
 
     # 취소되면 둘 다 멈춘 뒤에 돌아간다.
-    context, plan = await asyncio.gather(
+    extraction = MemoryInput(store, basis, clock)
+    chosen, plan = await asyncio.gather(
         selecting,
-        _choose(task.goal, run_id, memories, records, model, now, throttle_delays, save),
+        _choose(
+            task.goal,
+            run_id,
+            memories,
+            candidates,
+            order,
+            model,
+            now,
+            throttle_delays,
+            save,
+            extraction,
+        ),
         return_exceptions=True,
     )
     if isinstance(plan, BaseException):
         raise plan
     # 고르기 요청은 대기하거나 재시도할 수 있다. 지운 기억이 다시 전송되지 않게 끝난 뒤에 지운다.
     # 고르기가 실패해도 이미 들은 말은 끝까지 처리한다.
-    note, keys = FAILED_NOTE, []
+    note, forgotten = FAILED_NOTE, []
     if plan is not None:
-        note, keys = await apply_plan(plan, run_id, memories)
+        # 이미 저장한 키만 적용한다. 다른 기억이 지워져도 번호로 다시 고르지 않는다.
+        note, forgotten = await apply_plan(plan, run_id, memories)
     if save:
         await save(None, note)
-    if isinstance(context, BaseException):
-        raise context
-    if keys and context.memories:
-        # 지운 기억과 글과 출처가 같은 후보만 찾고, 만료 시각과 본인 여부까지 같아야 뺀다.
-        forgotten: dict[tuple[str, str], list[Memory]] = {}
-        for key in keys:
-            memory = records[key]
-            forgotten.setdefault((memory.text, memory.source), []).append(memory)
-        context.memories = [
-            m for m in context.memories if m not in forgotten.get((m.text, m.source), ())
-        ]
-    return Turn(context, note)
+    if isinstance(chosen, BaseException):
+        raise chosen
+    return await finish(chosen, note, forgotten)
 
 
 async def _consent(memories: MemoryStore) -> SensitiveConsent:
@@ -174,11 +211,13 @@ async def _choose(
     message: str,
     run_id: UUID,
     memories: MemoryStore,
-    records: dict[str, Memory],
+    candidates: Sequence[Memory],
+    order: Sequence[str],
     model: BaseChatModel,
     now: datetime,
     throttle_delays: Sequence[float],
     save: Callable[[MemoryPlan | None, str | None], Awaitable[None]] | None,
+    live: MemoryInput,
 ) -> MemoryPlan | None:
     """저장하고 지울 것을 고른다. 고르지 못했으면 None이다."""
     # 고르는 동안 한 동의를 이번 말에 적용하지 않도록 먼저 읽는다.
@@ -186,16 +225,17 @@ async def _choose(
     try:
         changes = await extract(
             message,
-            list(records.values()),
+            candidates,
             model,
             source=f"chat:{run_id}",
+            live=live,
             now=now,
             throttle_delays=throttle_delays,
         )
-        order = list(records)
         # 고르는 사이 철회했으면 실행 기록에 저장할 계획에도 민감정보를 넣지 않는다.
         agreed = bool(changes.sensitive) and consent.agreed and await _consent(memories) == consent
         plan = MemoryPlan(
+            checks_deletions=True,
             remember=changes.remember,
             forget=[order[i] for i in changes.forget],
             asked=changes.asked,
@@ -206,7 +246,7 @@ async def _choose(
         # 지운 뒤 다시 고르면 같은 번호가 다른 기억을 가리킨다. 저장하지 못하면 바꾸지 않는다.
         if save and (plan.remember or plan.sensitive or plan.forget):
             await save(plan, None)
-    except BudgetExceeded:
+    except (BudgetExceeded, MemoryChanged):
         raise
     except Exception as exc:
         # 저장하지 못해도 답변은 한다. 오류 본문에는 사용자의 말이 들어갈 수 있다.
@@ -227,24 +267,30 @@ async def apply_plan(
         with log_phase("memory_write"):
             keys = await memories.forget(plan.forget)
     saved, withheld = 0, plan.withheld
+    unconfirmed = len(plan.remember) + len(plan.sensitive)
     if plan.remember or plan.sensitive:
         try:
             with log_phase("memory_write"):
                 for memory in plan.remember:
-                    await memories.remember(run_id, [memory])
-                    saved += 1
+                    saved += await memories.remember(run_id, [memory])
+                    unconfirmed -= 1
                 for memory in plan.sensitive:
                     if plan.consent and await memories.remember_sensitive(
                         run_id, memory, plan.consent
                     ):
                         saved += 1
-                    else:
+                    elif (
+                        not plan.consent
+                        or not plan.consent.agreed
+                        or await memories.consent() != plan.consent
+                    ):
                         withheld += 1
+                    # 유효한 동의가 있어도 이미 잊은 말은 저장·거절 건수에서 모두 뺀다.
+                    unconfirmed -= 1
         except Exception as exc:
             logger.warning("기억 저장 실패 (%s)", type(exc).__name__)
     if not plan.asked:
         return "", keys
-    unconfirmed = len(plan.remember) + len(plan.sensitive) + plan.withheld - saved - withheld
     counts = (len(keys), len(plan.forget) - len(keys), saved, unconfirmed, withheld)
     if not any(counts):
         return NOTHING_NOTE, keys

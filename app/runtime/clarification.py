@@ -116,6 +116,12 @@ def clarify(state: AgentState) -> dict:
     calls = state["messages"][-1].tool_calls
     question = next(c for c in calls if c["name"] == ask_user.name)
     return {
+        # 이전 모델이 만든 선택지 문구는 직접 입력한 답과 다르다.
+        **(
+            {"typed_answer": answer}
+            if "memory_evidence" in state and state["clarification"]["preview"]["kind"] == "text"
+            else {}
+        ),
         "clarification": None,
         "messages": [
             ToolMessage(

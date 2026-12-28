@@ -67,7 +67,77 @@ def test_server_deletes_stored_expired_memories_without_a_conversation(monkeypat
     asyncio.run(scenario())
 
 
-def test_deletion_while_loading_does_not_skip_a_valid_memory(monkeypatch):
+def test_sweep_skips_locked_memory_without_exposing_it_or_skipping_another_scope():
+    owner = scope()
+    other = owner.model_copy(update={"account_id": uuid4()})
+
+    async def scenario():
+        async with checkpoint.open_storage() as storage:
+            store = storage.store
+            first, second = MemoryStore(store, owner), MemoryStore(store, other)
+            run = uuid4()
+            await first.remember(run, [EXPIRED, VALID])
+            await second.remember(run, [EXPIRED, FOREVER])
+            async with store.conn.connection() as conn, conn.transaction():
+                await conn.execute(
+                    "SELECT key FROM store WHERE prefix=%s AND value->>'text'=%s FOR UPDATE",
+                    (".".join(first.namespace), EXPIRED.text),
+                )
+                assert await store.sweep_ttl() >= 1
+                assert await texts(store, owner) == {EXPIRED.text, VALID.text}
+                assert list((await first.load_active(at=datetime.now(UTC))).values()) == [VALID]
+                assert await texts(store, other) == {FOREVER.text}
+            assert await store.sweep_ttl() >= 1
+            assert await texts(store, owner) == {VALID.text}
+
+    asyncio.run(scenario())
+
+
+def test_bad_timestamp_does_not_block_deletion_of_other_memories():
+    owner = scope()
+
+    async def scenario():
+        async with checkpoint.open_storage() as storage:
+            prefix = ".".join(MemoryStore(storage.store, owner).namespace)
+            async with (
+                storage.store.conn.connection() as conn,
+                conn.transaction(force_rollback=True),
+            ):
+                invalid = {
+                    "bad",
+                    "2020-02-31T00:00:00Z",
+                    "2020-03-01T24:00:00Z",
+                    "2020-03-01T23:59:60Z",
+                    "-infinity",
+                    "2001-01-01",
+                }
+                for value in invalid:
+                    await conn.execute(
+                        "INSERT INTO store (prefix, key, value) VALUES (%s, %s, %s)",
+                        (prefix, value, Jsonb({"expires_at": value})),
+                    )
+                await conn.execute(
+                    "INSERT INTO store (prefix, key, value) SELECT %s, n::text, %s "
+                    "FROM generate_series(1, 101) n",
+                    (prefix, Jsonb(EXPIRED.model_dump(mode="json"))),
+                )
+                # 같은 키를 가진 하위 경로는 이 사용자의 기억이 아니다.
+                child = prefix + ".child"
+                await conn.execute(
+                    "INSERT INTO store (prefix, key, value) VALUES (%s, '1', %s)",
+                    (child, Jsonb(EXPIRED.model_dump(mode="json"))),
+                )
+                assert await delete_expired_memories(conn) >= 101
+                rows = await conn.execute(
+                    "SELECT prefix, key FROM store WHERE prefix IN (%s, %s)", (prefix, child)
+                )
+                kept = {(prefix, key) for key in invalid} | {(child, "1")}
+                assert {(row["prefix"], row["key"]) for row in await rows.fetchall()} == kept
+
+    asyncio.run(scenario())
+
+
+def test_deletion_while_loading_does_not_skip_a_valid_memory():
     owner = scope()
 
     async def scenario():
@@ -77,16 +147,13 @@ def test_deletion_while_loading_does_not_skip_a_valid_memory(monkeypatch):
             await memories.remember(uuid4(), [FOREVER])
             old = [EXPIRED.model_copy(update={"text": f"만료 {i}"}) for i in range(500)]
             await memories.remember(uuid4(), old)
-            search = store.asearch
-
-            async def search_then_sweep(*args, **kwargs):
-                found = await search(*args, **kwargs)
-                await store.sweep_ttl()
-                return found
-
-            monkeypatch.setattr(store, "asearch", search_then_sweep)
-            active = await memories.load_active(at=datetime.now(UTC))
-            assert list(active.values()) == [FOREVER]
+            # 병렬 연결에서 삭제가 아직 커밋되지 않은 동안에도 같은 목록이어야 한다.
+            async with store.conn.connection() as conn, conn.transaction():
+                assert await delete_expired_memories(conn) >= len(old)
+                assert len(await memories.load()) == len(old) + 1
+                active = await memories.load_active(at=datetime.now(UTC))
+                assert list(active.values()) == [FOREVER]
+            assert await memories.load() == active
 
     asyncio.run(scenario())
 

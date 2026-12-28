@@ -16,6 +16,7 @@ from psycopg import OperationalError
 from app.contracts import PushNotification
 from app.interaction import apns
 from app.interaction.apns import APNs
+from app.proactivity.booking_store import BookingStore
 from app.runtime.check_store import CheckConflict, CheckCorrupt
 
 TOKEN = "ab" * 32
@@ -124,7 +125,11 @@ def test_apns_does_not_follow_redirects_or_claim_delivery(configured, status, ca
                 update={"expires_at": datetime.now(UTC) - timedelta(days=1)}
             )
             assert not await sender.send(TOKEN, expired)
-            assert not await sender.send(TOKEN, notice())
+            if status is None:
+                with pytest.raises(TimeoutError):
+                    await sender.send(TOKEN, notice())
+            else:
+                assert not await sender.send(TOKEN, notice())
         finally:
             await sender.close()
 
@@ -158,12 +163,12 @@ def test_outbox_restores_each_device_and_only_retries_failed_delivery(tmp_path):
     from app.contracts.proactivity import HandoffKey
     from app.interaction.apns import InvalidDevice
     from app.interaction.booking_outbox import BookingOutbox
-    from app.proactivity.store import Store, metadata
+    from app.proactivity.store import metadata
 
     owner = Scope(user_id=uuid4(), assistant_id=uuid4())
     engine = sa.create_engine("sqlite:///" + str(tmp_path / "outbox.db"))
     metadata.create_all(engine)
-    store = Store(engine)
+    store = BookingStore(engine)
     first, second = uuid4(), uuid4()
     for key, token in ((first, "ab" * 32), (second, "cd" * 32)):
         store.register_device(owner, key, DeviceRegistration(platform="ios", push_token=token))
@@ -289,6 +294,8 @@ def test_android_uses_project_and_short_lived_credentials(tmp_path, monkeypatch,
             return httpx.Response(404, json={"error": {"status": "NOT_FOUND"}})
         if count == 4:
             return httpx.Response(307, headers={"location": "https://other.invalid/"})
+        if count == 5:
+            raise httpx.ReadTimeout("synthetic timeout", request=request)
         return httpx.Response(404, json={"error": {"details": [{"errorCode": "UNREGISTERED"}]}})
 
     async def run():
@@ -299,13 +306,15 @@ def test_android_uses_project_and_short_lived_credentials(tmp_path, monkeypatch,
             assert not await client.send(token, push)
             assert not await client.send(token, push)
             assert not await client.send(token, push)
+            with pytest.raises(TimeoutError):
+                await client.send(token, push)
             with pytest.raises(InvalidDevice):
                 await client.send(token, push)
         finally:
             await client.close()
 
     asyncio.run(run())
-    assert len(grants) == 2 and len(received) == 5
+    assert len(grants) == 2 and len(received) == 6
     for hidden in (token, "test-token-value", *grants):
         assert hidden not in caplog.text
     path.write_text("{}")
@@ -322,11 +331,11 @@ def test_unavailable_source_does_not_block_other_users(tmp_path, failure):
     from app.contracts import DeviceRegistration, Scope
     from app.contracts.operations import ResourceReadError
     from app.interaction.booking_outbox import BookingOutbox
-    from app.proactivity.store import Store, metadata
+    from app.proactivity.store import metadata
 
     engine = sa.create_engine("sqlite:///" + str(tmp_path / "queue.db"))
     metadata.create_all(engine)
-    store = Store(engine)
+    store = BookingStore(engine)
     owners = [Scope(user_id=uuid4(), assistant_id=uuid4()) for _ in range(2)]
     sent = []
 
@@ -375,11 +384,11 @@ def test_token_added_after_approval_receives_only_the_latest_result(tmp_path):
 
     from app.contracts import DeviceRegistration, Scope
     from app.interaction.booking_outbox import BookingOutbox
-    from app.proactivity.store import Store, metadata
+    from app.proactivity.store import metadata
 
     engine = sa.create_engine("sqlite:///" + str(tmp_path / "late.db"))
     metadata.create_all(engine)
-    store = Store(engine)
+    store = BookingStore(engine)
     owner = Scope(user_id=uuid4(), assistant_id=uuid4())
     device = uuid4()
     expires = datetime.now(UTC) + timedelta(minutes=10)

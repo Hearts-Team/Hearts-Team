@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import sqlite3
+from contextlib import closing
 from uuid import UUID, uuid4
 
 from app.core.budget import NANO
@@ -102,6 +104,32 @@ def test_web_api_share_key_limit_and_all_keys_share_server_limit(
         personal = c.get("/runs/usage").json()
         assert personal["daily_budget"] == by_key[first["id"]]
         assert "background_daily_budget" not in personal
+
+
+def test_settlement_counts_once_with_unwritable_legacy_usage(
+    proxy, engine, api, budget_path, monkeypatch
+):
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setenv("HEARTS_LLM_KEY_DAILY_USD", "1")
+    sent, replies = api
+    replies.append(_reply(10))
+    with shared_client(proxy) as c:
+        key = issue(c)
+        auth = {"X-API-Key": key["api_key"]}
+        assert c.get("/api/runs/usage", headers=auth).json()["total"]["requests"] == 0
+        with closing(sqlite3.connect(c.app_state["storage"].usage.path)) as legacy:
+            legacy.execute(
+                "CREATE TRIGGER fail BEFORE INSERT ON daily_usage "
+                "BEGIN SELECT RAISE(ABORT, 'offline'); END"
+            )
+            assert _run(c, "/api/runs", auth)["event_type"] == "task_completed"
+    with shared_client(proxy) as c:
+        mine = c.get("/api/runs/usage", headers=auth).json()
+        team = c.get(MANAGE + "?usage_days=1", headers=web()).json()
+        assert mine["daily_budget"]["spent_usd"] == mine["total"]["known_cost_usd"] == 0.1
+        assert mine["daily_budget"]["reserved_usd"] == 0
+        assert mine["total"]["requests"] == len(sent) == 1
+        assert team["keys"][0]["usage"] == team["total"] == mine["total"]
 
 
 def test_admin_background_budget_tracks_holds_and_settlement(

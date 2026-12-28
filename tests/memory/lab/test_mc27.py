@@ -376,7 +376,10 @@ class World:
             return Turn(context, note)
 
         with self.patch.context() as patch:
+            # 옛 서버에는 대화를 검증할 근거가 없었다. 중단한 뒤 새 서버에서만 검사한다.
             patch.setattr(conversation, "use_memory", old)
+            patch.setattr(runs.Run, "_unsafe_checkpoint", AsyncMock(return_value=None))
+            patch.setattr(runs, "MemoryInput", Mock(return_value=None))
             run = self.start()
             async with asyncio.timeout(5):
                 await until(run)

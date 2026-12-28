@@ -104,14 +104,15 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 ```
 
 2. `.env`에 `RUNTIME_DATABASE_URL=postgresql://hearts_runtime:<비밀번호>@<주소>/agent`를 추가합니다. 공용 서버의 주소는 `db`, 로컬은 `127.0.0.1:5433`입니다.
-3. 공용 서버는 [DB 변경 순서](../migrations/README.md)에 따라 `0004_booking_delivery`까지 적용하고 `public.proactivity_*` 5개 표에 실행 계정의 읽기와 쓰기를 허용합니다.
+3. 공용 서버는 [DB 변경 순서](../migrations/README.md)에 따라 `0005_device_claims`까지 적용하고 `public.proactivity_*` 6개 표에 실행 계정의 읽기와 쓰기를 허용합니다.
 4. 서버를 시작하면 LangGraph가 `runtime` 스키마에 테이블을 만들고 갱신합니다. Alembic으로 관리하지 않습니다.
 
-- 저장하는 값에는 대화, 도구 결과, 전화번호와 통화 요약이 포함됩니다. 실행 상태는 실행이 끝나면 지우고, 통화 기록은 마지막 변경 후 2시간이 지나면 조회할 수 없고 다음 정리 때 삭제합니다. `HEARTS_MEMORY=1`이면 사용자가 말한 기억도 저장하며, 사용자가 잊어 달라고 하거나 [목록에서 지우거나](interfaces.md#저장된-기억-보기와-지우기) 유효 기간이 끝날 때까지 남습니다. 기간이 끝난 기억은 다음 정리 때 삭제합니다.
+- 저장하는 값에는 대화, 도구 결과, 전화번호와 통화 요약이 포함됩니다. 실행 상태는 실행이 끝나면 지우고, 통화 기록은 마지막 변경 후 2시간이 지나면 조회할 수 없고 다음 정리 때 삭제합니다. `HEARTS_MEMORY=1`이면 사용자가 말한 기억도 저장하며, 사용자가 잊어 달라고 하거나 [목록에서 지우거나](interfaces.md#저장된-기억-보기와-지우기) 유효 기간이 끝날 때까지 남습니다. 개별 삭제 시에는 [삭제 표시](privacy.md#기억)가 남습니다. 기간이 끝난 기억은 즉시 조회에서 제외하고 아래 주기에 따라 삭제합니다.
 - [RuntimeStore](../app/runtime/checkpoint.py)는 마지막 쓰기부터 2시간이 지난 실행·통화를 조회와 복원에서 제외합니다. 읽어도 기한은 연장되지 않습니다. 복원 대기 중 만료될 수 있으므로 실행 자리를 받은 뒤 다시 확인합니다. 통화는 별도 기록의 만료 시각을 따릅니다. 서버를 시작할 때 기존 실행과 통화 기록도 마지막 저장 후 2시간 이내로 기한을 줄입니다. 이미 만료된 기록은 되살리지 않습니다.
-- 기본 5분 간격으로 만료 항목을 정리합니다. 실행은 한 번에 최대 100건을 잠그고 같은 DB 연결에서 `adelete_thread`로 대화·블롭·쓰기 기록을 지운 뒤 해당 실행 행을 삭제합니다. 실패하면 그 묶음은 롤백하며 다음 주기에 재시도합니다. 실행 ID를 대조할 수 없는 구버전의 잔여 그래프는 일괄 삭제하지 않습니다. 통화와 활동은 각각의 만료 시각에 따라 별도로 정리합니다.
+- PostgreSQL 16 이상에서 기본 5분 간격으로 만료 항목을 정리합니다. 일반 항목, 기억, 실행을 각각 100건씩 최대 10묶음 처리합니다. 잠긴 행은 건너뛰고 한 종류의 실패가 다른 종류의 정리를 막지 않게 합니다. 남은 행은 다음 주기에 다시 확인합니다. 형식이나 시간대가 잘못된 기억의 만료 시각은 추측해 지우지 않습니다. 실행은 묶음마다 같은 DB 연결에서 `adelete_thread`로 대화·블롭·쓰기 기록을 지운 뒤 해당 실행 행을 삭제합니다. 실패하면 그 묶음은 롤백합니다. 실행 ID를 대조할 수 없는 구버전의 잔여 그래프는 일괄 삭제하지 않습니다. 통화와 활동은 각각의 만료 시각에 따라 별도로 정리합니다.
 - 옛 상태를 복원하면 이미 처리한 승인을 다시 실행할 수 있으므로 [백업](postgres-backup.md)에서 `runtime` 스키마와 `public.proactivity_*` 데이터를 제외합니다.
-- 한 DB에는 API 서버를 하나만 연결합니다. 두 서버가 연결되면 같은 실행을 동시에 이어 갈 수 있습니다.
+- 한 DB에는 API 서버를 한 프로세스만 연결합니다. 복원 전에 별도 연결 하나로 PostgreSQL 세션 잠금을 얻고 종료 저장까지 유지합니다. Linux에서는 같은 네트워크 공간과 같은 DB 주소에서 중복 기동도 막습니다. 연결을 잃은 뒤 다른 호스트의 처리를 차단하는 장치는 아닙니다. 다중 워커나 두 버전의 동시 운영은 지원하지 않습니다.
+- 교체 전에는 새 요청을 중지하고 진행 중인 실행과 승인 대기를 마친 뒤 기존 서버를 종료하세요. 구버전이 남긴 미완료 계획에서는 이미 삭제된 말과 아직 저장하지 못한 말을 구별할 수 없어 삭제만 마칩니다. 구버전은 삭제 표시를 확인하지 않으므로 되돌릴 때도 이 동작과 전송 전 확인을 유지하세요.
 - 재시작 시 [실행 기록을 한 건씩 검사](../app/runtime/runs.py)합니다. 현재 버전에서 읽을 수 없거나 실행 ID, 대기 상태, 추적 정보가 잘못된 기록은 [진단 로그](run-logging.md#실행-흐름-읽기)를 남기고 건너뜁니다. 해당 실행의 작업과 만료 타이머는 시작하지 않습니다. 정상 실행은 계속 복원하고, 유효한 종료 표시만 정리합니다. 저장소 조회 자체가 실패하면 기동 오류로 처리합니다.
 - 같은 실행의 진행 저장과 종료 저장은 서버 안에서 순서대로 처리합니다. 종료할 때 `runs`의 복원 정보를 `{"terminal":"cancelled"}`처럼 상태만 있는 값으로 교체합니다. 쓰기 오류 시 재조회하고 확인할 수 없으면 서버가 실행 중인 동안 15초마다 종료 저장만 재시도합니다. 그래프를 먼저 삭제하고 마지막에 종료 표시를 지웁니다. 다음 기동 시 남은 종료 표시는 정리만 재시도합니다.
 - 구 버전은 종료 표시와 [재확인 승인안](interfaces.md#외부-작업-재확인)을 읽지 못합니다. 되돌릴 때는 새 복원 처리를 유지하거나 새 버전에서 미종료 실행과 정리 대상을 모두 처리한 뒤 교체하세요. 이전 승인 기록을 그대로 구 버전에서 복원하면 외부 작업이 실행될 수 있습니다.
@@ -220,7 +221,7 @@ uv run --locked python -m tools.memory_lab db down --state "$STATE"
 
 ### 기억 장면 비교
 
-[가상 장면 10개](../examples/memory_scenes.py)를 실행한 변경 전후의 JSONL을 저장소 밖에 한 파일씩 둡니다. 로컬에서 가상 정보만 씁니다. 결과를 새로 만들 때는 유료 모델을 호출하므로 먼저 별도 승인을 받습니다. `model`은 기본으로 전달한 Bedrock 모델 ID이지만 `HEARTS_MAIN_MODEL=auto` 또는 `HEARTS_LLM_MODELS` 설정에 따라 선별·답변 요청을 다른 제공자에게도 보낼 수 있으므로 실행 전에 역할별 모델과 비용을 확인하세요. 아래 비교는 모델과 DB를 호출하지 않으며 역할별 모델 설정이 다른 실행은 `fixture_hash`로 구분해 비교에서 제외합니다.
+[가상 장면 10개](../examples/memory_cases.py)를 [실행](../examples/memory_scenes.py)한 변경 전후의 JSONL을 저장소 밖에 한 파일씩 둡니다. 로컬에서 가상 정보만 씁니다. 결과를 새로 만들 때는 유료 모델을 호출하므로 먼저 별도 승인을 받습니다. `model`은 기본으로 전달한 Bedrock 모델 ID이지만 `HEARTS_MAIN_MODEL=auto` 또는 `HEARTS_LLM_MODELS` 설정에 따라 선별·답변 요청을 다른 제공자에게도 보낼 수 있으므로 실행 전에 역할별 모델과 비용을 확인하세요. 아래 비교는 모델과 DB를 호출하지 않으며 역할별 모델 설정이 다른 실행은 `fixture_hash`로 구분해 비교에서 제외합니다.
 
 ```bash
 uv run --locked python -m tools.memory_lab compare-scenes \
@@ -233,8 +234,57 @@ uv run --locked python -m tools.memory_lab compare-scenes \
 
 새 실패나 채점 손실도 종료 코드로 확인하려면 위 명령 끝에 `--fail-on-regression`을 붙이세요. 이때만 비교를 마친 장면별로 새로 실패한 기준(`R1`~`R4`, `task`)을 `new_failures`에, `pass` 또는 `fail`에서 `none`으로 바뀐 기준(`R1`~`R4`)을 `lost_grades`에 표시합니다. 같은 장면에서 R1을 고쳤지만 R2가 새로 실패하면 `unchanged`여도 1로 끝납니다. 두 목록과 `unpaired`가 모두 비어 있으면 기존 실패가 남아 있어도 0입니다. 이는 제품 합격을 뜻하지 않습니다. 입력 오류는 그대로 2입니다.
 
-## 실제 Gmail 수집 확인 (로컬)
+### 제품과 유지보수 효율 비교
 
+[실험 설계](memory-experiments.md#효율-판정)에 따라 실행 전에 계획을 고정하고 기준과 후보를 같은 조건으로 측정합니다. 다음 명령은 저장소 밖의 JSON 세 개를 비교합니다. 모델이나 DB에 접속하지 않습니다.
+
+```bash
+uv run --locked python -S -m tools.memory_lab compare-efficiency \
+  --plan "$HOME/memory-lab/plan.json" --before "$HOME/memory-lab/before.json" \
+  --after "$HOME/memory-lab/after.json"
+```
+
+아래는 형식만 보여 주는 가상 자료입니다. 한 쌍은 표본 부족으로 판정을 보류합니다. 계획의 `conditions_hash`는 입력·순서·시계·설정·판정 조건을 고정한 64자리 소문자 16진수입니다. `product`와 `maintenance`는 사례별로 묶어서 뽑을 단위를 지정합니다. 같은 사람의 반복 또는 같은 담당자·문제의 반복은 같은 단위입니다. 각 집단에 독립 단위가 20개 이상 필요하며, 표본 수와 꼬리 지연 추정이 타당한지 따로 검증한 뒤에만 `sample_validated`를 `true`로 둡니다.
+
+```json
+{
+  "conditions_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "before": "rev1", "after": "rev2", "seed": 42, "sample_validated": false,
+  "product": {"p1": "person1"}, "maintenance": {"m1": "worker_problem1"}
+}
+```
+
+두 결과 파일은 같은 형식입니다. 각 `revision`에는 계획에 정한 해당 버전을 씁니다. 아래 수치는 음수가 아닌 정수입니다.
+
+```json
+{
+  "conditions_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "revision": "rev1",
+  "product": {
+    "p1": {
+      "quality": "pass", "safe": true, "complete": true, "wall_us": 1000000,
+      "request_ledger": {"r1": 2},
+      "bedrock": [{"run_key": "r1", "input_tokens": 800, "output_tokens": 200, "total_requests": 2, "retries": 1}],
+      "billed_nano_usd": {"setup": 0, "migration": 0, "model": 800, "other": 200}
+    }
+  },
+  "maintenance": {
+    "m1": {
+      "quality": "pass", "safe": true, "complete": true,
+      "person_minutes": {"setup": 1, "migration": 1, "implementation": 4, "review": 1,
+                         "rework": 1, "recovery": 1, "operations": 1}
+    }
+  }
+}
+```
+
+- `wall_us`는 대기까지 포함한 업무 시작부터 끝까지의 마이크로초입니다. 예를 들어 1.490밀리초는 1490입니다. 밀리초 정수로 반올림하지 않습니다.
+- 전송이 있는 Run마다 결과 파일 안에서 유일한 가상 `run_key`를 붙입니다. `request_ledger`는 최종 요약이 아니라 독립적인 전송 기록에서 실패·취소·재시도를 포함해 Run별로 센 건수입니다. 동일 전송의 중복 로그는 한 번만 셉니다. 전송 기록을 확인할 수 없으면 `null`로 둡니다. Run이나 전송 횟수가 `bedrock`과 다르면 제품 판정을 보류합니다.
+- `bedrock`에는 최종 `summary.bedrock`에서 예시의 수치만 뽑아 한 번씩 넣습니다. 재개 전의 누계·재시도·캐시 토큰을 다시 더하지 않습니다. 전송이 없고 모델 청구액이 0임을 별도로 확인했을 때만 `"request_ledger": {}, "bedrock": [], "no_requests": true`를 씁니다. 취소·실패한 요청의 사용량을 모르면 `null`로 남깁니다.
+- 청구 내역에 맞춘 비용은 10억분의 1달러, 공수는 참여자별 시간을 합한 분 단위입니다. 준비와 이전은 한 번만 배분하고, 추정 비용·자동화 실행 시간을 실비·인시 대신 쓰지 않습니다. 도구는 청구 원본이나 검수 서명의 진위를 확인하지 않습니다. 입력에 대화·영수증·계정 정보는 넣지 않습니다.
+- `product.metrics`의 `tokens`, `wall_p95_us`, `billed_usd`와 `maintenance.metrics.person_minutes`에서 합계 또는 p95의 전후 값, 비율, 95% 구간, 판정과 사유를 확인합니다. 전부 `met`이면 종료 코드 0, 미달·보류·기각은 1, 잘못된 파일은 2입니다. `scope: product_and_person_minutes`는 제품 세 항목과 유지보수 공수만 뜻합니다. 개발 도구의 토큰·시간·비용이나 MC-50의 제품 합격을 판정하지 않습니다.
+
+## 실제 Gmail 수집 확인 (로컬)
 개발자 컴퓨터에서 테스트 전용 Gmail 계정으로 새 메일이 Event가 되는지 확인합니다. 서버에는 아직 토큰을 저장하지 않습니다.
 
 1. Google Cloud `hearts-dev`에서 만든 데스크톱 앱 OAuth 클라이언트 JSON을 `secrets/google_oauth_client.json`에 둡니다. 동의 화면은 테스트 모드이고, 테스트 사용자로 등록한 계정만 로그인할 수 있습니다.
@@ -359,10 +409,10 @@ DEPLOY_LOCK acquired wait_s=7 rc=0
 | --- | --- |
 | `playground_mode` | 서버 모드가 `off` 또는 `shared`인지 확인합니다. |
 | `key_database` | API 전용 계정으로 `developer_keys`의 필수 열을 조회하고 `last_used_at`을 갱신할 수 있어야 합니다. 검사 대상은 0행입니다. |
-| `booking_database` | 실행 DB 주소, [마이그레이션](../migrations/README.md)과 5개 표의 조회·추가·수정·삭제 권한을 확인합니다. |
+| `booking_database` | 실행 DB 주소, [마이그레이션](../migrations/README.md)과 6개 표의 조회·추가·수정·삭제 권한을 확인합니다. |
 | `budget_config` | 일일 한도 설정과 원장의 절대 경로를 확인합니다. |
 | `budget_ledger` | SQLite 비용·예약 테이블의 쓰기, 잔액 조회와 롤백을 확인합니다. |
-| `usage_ledger` | 같은 볼륨의 키별 사용량 파일(`.usage`)에 집계 기록을 쓰고 롤백할 수 있어야 합니다. |
+| `usage_ledger` | 비용 원장과 같은 볼륨의 `.usage` 파일 양쪽에 키별 집계를 쓰고 롤백할 수 있어야 합니다. |
 
 활성 키가 없거나 예산이 0이어도 통과할 수 있습니다. 모델 호출·실행 복원·오래된 기록 정리는 하지 않습니다.
 새 원장 파일은 생길 수 있지만 검사 데이터는 남기지 않습니다. 검사 실패 시 직전 Compose 파일을 복원하고
@@ -687,10 +737,11 @@ async def classify(text: str, context: UsageTracker) -> Classification:
 #### 키별 사용량 저장
 
 [개인 키 사용량](developer-api.md#api-키별-모델-사용량)은 비용 상한과 진단 로그 설정을 켜지 않아도 새로 시작하는 키 인증 실행부터 기록합니다. 이전 로그에서 소급 집계하지 않습니다.
-Compose는 기존 `llm-budget` 볼륨에 `budget.sqlite.usage`를 자동 생성합니다. 같은 볼륨을 유지하면 컨테이너를 교체해도 이어집니다. PostgreSQL 마이그레이션은 필요 없고 기존 DB 백업에는 포함되지 않습니다.
-직접 실행할 때는 `HEARTS_LLM_BUDGET_PATH`의 절대 경로 뒤에 `.usage`를 붙이며 절대 경로가 없으면 서버 메모리에만 보관합니다.
+Compose의 `llm-budget` 볼륨에서 예산을 예약한 전송은 `budget.sqlite`에 비용 정산과 키별 집계를 함께 저장합니다. 사용량이 미확인이면 예약액을 유지하고 미확인 건수를 기록합니다. 예약하지 않은 전송과 이전 버전의 집계는 `budget.sqlite.usage`에 있습니다. 조회 시 두 파일의 합계를 더합니다. 이전 버전으로 되돌리면 해당 버전은 `.usage`의 집계만 읽습니다.
 
-쓰기 실패 시 모델을 다시 호출하지 않고 `settlement` 단계에 `ledger_unavailable`을 기록합니다. 기록하지 못한 전송이나 강제 종료 시 정산이 끝나지 않은 전송은 누락될 수 있습니다. 조회 시 저장소를 읽을 수 없으면 503을 반환합니다.
+컨테이너를 교체할 때 같은 볼륨의 두 파일을 모두 유지하세요. PostgreSQL 백업에는 포함되지 않습니다. 직접 실행할 때는 `HEARTS_LLM_BUDGET_PATH`의 절대 경로와 뒤에 `.usage`를 붙인 경로를 사용하며 절대 경로가 없으면 서버 메모리에만 보관합니다.
+
+쓰기 실패 시 모델을 다시 호출하지 않고 `settlement` 단계에 `ledger_unavailable`을 기록합니다. 저장 전에 종료되거나 정산이 롤백되면 예약액은 유지되고 해당 전송은 집계에서 빠질 수 있습니다. 조회 시 저장소를 읽을 수 없으면 503을 반환합니다.
 
 #### 비용 상한
 
