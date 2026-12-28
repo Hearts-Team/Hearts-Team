@@ -430,15 +430,78 @@ class Proposals:
             if findings.gap and decision.silence is None:
                 raise ResourceReadError("incomplete")
             return None
+        return await self._offer(event, facts, decision)
+
+    def review_at(self, facts: NotificationFacts, first_slot: datetime) -> datetime | None:
+        """문의 시기를 놓치지 않도록 마감과 직접 지정한 첫 구간 중 이른 쪽을 기준으로 삼는다."""
+        if not facts.deadline:
+            return None
+        at = _near_from(min(facts.deadline, first_slot))
+        return at if at > self._now() else None
+
+    async def evaluate_calendar(
+        self, event: Event, calendar: CalendarSnapshot | None, *, until: datetime
+    ) -> Proposal | None:
+        """직접 등록한 항목의 소유권·시각·버전을 사용한다. 같은 제목이어도 ID가 다르면 다른 일정이다."""
+        facts = NotificationFacts.model_validate(event.payload)
+        now = self._now()
+        if facts.starts_at is not None:
+            if facts.starts_at <= now:
+                return None
+            if not calendar or not now - CALENDAR_MAX_AGE <= calendar.synced_at <= now:
+                raise ResourceReadError("incomplete")
+            original = next((e for e in calendar.events if e.event_id == event.resource_id), None)
+            if not original or (
+                original.revision != event.revision
+                or original.title != facts.subject
+                or original.window.start != facts.starts_at
+                or calendar.period != original.window
+            ):
+                raise ResourceReadError("incomplete")
+            overlaps = tuple(
+                Overlap(
+                    ConflictRef(
+                        account_id=calendar.account_id, event_id=e.event_id, revision=e.revision
+                    ),
+                    e.title,
+                    e.window,
+                )
+                for e in calendar.events
+                if e.event_id != original.event_id
+                and e.window.start < original.window.end
+                and original.window.start < e.window.end
+            )
+            decision = Decision(overlaps=overlaps)
+        else:
+            if not facts.deadline or facts.deadline <= now or self.review_at(facts, until):
+                return None
+            decision = Decision(deadline=facts.deadline)
+        if not decision.tell:
+            return None
+        return await self._offer(event, facts, decision, by_id=True, until=until)
+
+    async def _offer(
+        self,
+        event: Event,
+        facts: NotificationFacts,
+        decision: Decision,
+        *,
+        by_id: bool = False,
+        until: datetime | None = None,
+    ) -> Proposal | None:
         while True:
             # 비교하는 동안 LLM을 기다릴 수 있어 사용자의 다른 소식을 막지 않는다. 대신 저장할 때
             # 그사이 바뀐 것이 있으면 다시 비교한다.
             now = self._now()
             draft = _draft(event, facts, decision, now)
             # 실행부의 마감과 앱이 받는 제안·푸시의 마감을 함께 제한한다.
-            if self._max_lifetime is not None:
+            if self._max_lifetime is not None or until is not None:
                 proposal = draft.saved.proposal
-                expires = min(proposal.expires_at, now + self._max_lifetime)
+                expires = min(proposal.expires_at, until or proposal.expires_at)
+                if self._max_lifetime is not None:
+                    expires = min(expires, now + self._max_lifetime)
+                if expires <= now:
+                    return None
                 draft = replace(
                     draft,
                     saved=replace(
@@ -453,7 +516,18 @@ class Proposals:
             )
             if any(record.saved.event_id == event.event_id for record in related):
                 return None
-            earlier = await self._same_problem(draft, related)
+            if by_id:
+                # 같은 시간의 다른 업무를 합치거나 제목을 외부로 보낼 필요가 없다.
+                earlier = [
+                    r
+                    for r in related
+                    if r.source
+                    and r.source.resource_id == event.resource_id
+                    and r.source.revision == event.revision
+                    and r.saved.conflict == draft.saved.conflict
+                ]
+            else:
+                earlier = await self._same_problem(draft, related)
             if not all(_may_offer_again(record, now) for record in earlier):
                 return None
             record = _continue(draft, earlier)

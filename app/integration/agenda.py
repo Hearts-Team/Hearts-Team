@@ -149,3 +149,24 @@ class Agenda:
             synced_at=datetime.now(UTC),
             events=tuple(as_event(item) for item in items if item.window),
         )
+
+    async def context(
+        self, event_id: UUID, periods: tuple[TimeWindow, ...]
+    ) -> tuple[AgendaEntry, tuple[CalendarEvent, ...]]:
+        """한 SQL 스냅샷에서 원본과 관련 구간의 점유 일정만 읽는다."""
+        rows = await self._rows(
+            "SELECT key,value FROM store WHERE prefix=%(scope)s AND expires_at IS NULL "
+            "AND (key=%(id)s OR (value->>'window' IS NOT NULL AND EXISTS ("
+            " SELECT 1 FROM unnest(%(starts)s::timestamptz[],%(ends)s::timestamptz[]) AS w(lo,hi) "
+            " WHERE (value#>>'{window,end}')::timestamptz > w.lo "
+            " AND (value#>>'{window,start}')::timestamptz < w.hi))) "
+            "ORDER BY (value#>>'{window,start}')::timestamptz,key",
+            id=str(event_id),
+            starts=[period.start for period in periods],
+            ends=[period.end for period in periods],
+        )
+        items = [_entry(row) for row in rows]
+        primary = next((item for item in items if item.event_id == event_id), None)
+        if primary is None:
+            raise ResourceReadError("not_found")
+        return primary, tuple(as_event(item) for item in items if item.window)

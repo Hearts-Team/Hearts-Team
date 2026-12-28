@@ -252,7 +252,11 @@ def _booking(state: CheckRef, inputs: "CheckInputs | None") -> BookingResult | N
         return BookingResult(
             outcome="ANSWERED",
             alternatives=report.alternatives,
-            summary="가능한 시간만 문의했어요." + _options(report),
+            summary=(
+                "가능한 시간만 문의했어요." + _options(report)
+                if report.alternatives
+                else "예약처에서 답변을 받았지만 가능한 시각은 확인되지 않았어요."
+            ),
         )
     if report.answer == "alternatives" and report.alternatives:
         return _alternative(report)

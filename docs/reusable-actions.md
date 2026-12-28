@@ -2,7 +2,7 @@
 
 **같은 도구로 같은 제한을 지키고 같은 근거로 결과를 확인할 수 있으면 업무가 바뀌어도 호출 규격을 유지한다.** 모델은 조회와 다음 도구를 선택한다. 서버는 승인할 수 있는 값과 실행 권한을 정하고 제공자는 실제 전송과 원본 검증을 맡는다.
 
-[PR #145](https://github.com/Hearts-Team/Hearts-Team/pull/145)의 앱 규격과 [PR #146](https://github.com/Hearts-Team/Hearts-Team/pull/146)의 예약 예시는 유지한다. 공통 코드는 [Agent Loop](../app/runtime/graph.py)와 메모리 체크포인트에서 가상 제공자로 검증한다. 기본 서버의 도구 목록, 앱 API, 실제 계정·전화·푸시 연결은 그대로다.
+[PR #145](https://github.com/Hearts-Team/Hearts-Team/pull/145)의 앱 규격과 [PR #146](https://github.com/Hearts-Team/Hearts-Team/pull/146)의 예약 예시는 유지한다. 공통 코드는 [Agent Loop](../app/runtime/graph.py)와 메모리 체크포인트에서 가상 제공자로 검증한다. 공용 서버에서는 [개인 일정 기반 문의와 푸시](kat-calls.md#예약-제안에서-가능한-시간만-문의하기)를 연결한다.
 
 ## 어디까지 재사용할까
 
@@ -59,7 +59,9 @@
 
 ### 제안 접수와 복원
 
-[공용 앱 구성 시험](../tests/runtime/test_check_shared.py)은 별도 앱에 가상 제공자를 주입하고 개발자 키 인증을 거쳐 `POST /api/proposals/{proposal_id}/check`와 `GET /api/pending`을 사용한다. 기본 공용 서버와 웹에는 두 경로가 없다. 확인 입력은 `ProposalCheck`의 `request_id` 하나다.
+[공용 앱 구성 시험](../tests/runtime/test_check_shared.py)은 별도 앱에 가상 제공자를 주입하고 개발자 키 인증을 거쳐 `POST /api/proposals/{proposal_id}/check`와 `GET /api/pending`을 사용한다. [기본 공용 API 시험](../tests/runtime/test_booking_inquiries.py)은 두 경로와 기기·원본·수신·발신·재조회까지 확인한다. 확인 입력은 `ProposalCheck`의 `request_id` 하나다.
+
+[공용 서버](../app/interaction/booking.py)는 기동할 때 DB의 제안 전체를 등록하지 않는다. 목록과 푸시는 원본만 조회한다. 확인을 접수하거나 기존 승인과 종료 후 재조회를 복원할 때 소유 범위와 제안 ID로 필요한 입력을 읽는다. [복원 시험](../tests/runtime/test_booking_registry.py)은 원본이 늦게 응답해도 기존 작업의 자리가 유지되고 동시 승인 목록 조회에 같은 제한이 적용되는지 확인한다.
 
 [CheckProviders.for_proposals](../app/runtime/check_requests.py)는 인증된 사용자·비서·계정 범위와 제안 ID 쌍으로 `CheckInputs`를 찾는다. 등록 목록을 복사하며 일치하는 항목이 없으면 404를 반환한다. 동일한 제안을 다시 조립할 때는 서버가 지정한 시간대·원래 조회 구간·마감·동기화 기준·정보 참조를 같은 값으로 제공한다. 실행에는 해당 한도와 근거의 비교값을 저장한다. 현재 권한과 일정 원본은 다시 읽는다.
 
@@ -88,7 +90,7 @@
 
 ### 제안 실행의 모델과 도구
 
-[CheckProviders](../app/runtime/check_requests.py)의 `model_mode`는 서버에서 지정한다. 기본은 `mock`이고, 서버가 `openai` 또는 `bedrock`을 선택한 경우에만 [기존 Gateway](../app/core/gateway.py)를 사용한다. 요청 본문에는 모델이나 비용을 청구할 키를 받지 않는다.
+[CheckProviders](../app/runtime/check_requests.py)의 `model_mode`는 서버에서 지정한다. 공용 API에서는 주 대화 모델 설정에 맞춰 `openai` 또는 `bedrock`으로 [기존 Gateway](../app/core/gateway.py)를 사용한다. 요청 본문에는 모델이나 비용을 청구할 키를 받지 않는다.
 
 - [최초 접수](../app/runtime/runs.py)에서 모드, Bedrock 프리셋과 역할별 모델 경로를 정한다. 승인·답변을 다른 기기에서 제출해도 처음 접수한 키로 사용량과 예산을 계산한다. 자동 선택은 접수 때 저장한 규칙 안에서만 모델을 바꾼다.
 - 다시 시작할 때 저장된 경로와 키 식별자의 비교값을 검사한다. 외부 모델 기록에서 경로가 사라지거나 값이 바뀌면 해당 실행을 격리한다. 이전 모의 기록은 계속 모의 모델로 처리한다. 모델을 준비할 수 없으면 새 발신을 막고, 이미 시작한 작업은 원래 결과만 대조한다.
@@ -157,7 +159,7 @@ uv run python -m tools.runtime_benchmark --checks --case preapproval_stop
 
 [발신 직전](../app/runtime/check_execution.py)에는 원본과 저장된 실행을 합쳐 최대 5초 동안 확인한다. 최초 진입 전 원본 읽기에서 통신 오류가 발생하면 미발신으로 종료한다. 진입 저장의 응답 유실은 별도로 대조한다. 마지막 조회 뒤와 `bind` 직후에도 최신 근거 기한, 발신 마감, 중단과 정보 제공 권한을 확인한다. Interaction은 `invoke` 안의 마지막 비동기 조회가 끝난 뒤 실제 발신 직전에 전달받은 `gate.allows(now)`를 호출해야 한다. 원래 발신 마감은 유지하고 현재 권한과 근거 기한을 함께 판정한다. 승인 입력 시한과 통화 중 확정 마감은 각각 따로 적용한다.
 
-`ExecutionProviders`의 `store`는 일정 작업의 실행권을 저장하고 `bind`는 승인한 전화 한 건을 가상 원본과 연결한다. 선택 항목인 `ready(scope, proposal_id)`는 저장 잠금 안에서도 호출하므로 외부 요청 없이 현재 전송 가능 상태를 반환해야 한다. 이 값은 전송을 막을 수만 있다. 지원 여부와 사용자 권한은 별도로 검사한다. 실제 KAT 발신과 캘린더 쓰기는 연결하지 않았다.
+`ExecutionProviders`의 `store`는 일정 작업의 실행권을 저장하고 `bind`는 승인한 전화 한 건을 가상 원본과 연결한다. 선택 항목인 `ready(scope, proposal_id)`는 저장 잠금 안에서도 호출하므로 외부 요청 없이 현재 전송 가능 상태를 반환해야 한다. 이 값은 전송을 막을 수만 있다. 지원 여부와 사용자 권한은 별도로 검사한다. 공용 API의 승인된 시간 문의는 KAT로 보내고 캘린더에는 쓰지 않는다.
 
 [실행부 중단 시험](../tests/runtime/test_check_readiness.py)에서 `execution`이 없거나 준비 상태를 확인할 수 없으면 새 제안 접수와 승인을 503으로 보류한다. 기존 요청 ID의 조회, 거절·취소, 저장된 결과 조회는 유지한다. 중단 중에는 승인 화면과 승인 알림 인계를 보류하고, 복구 후에는 같은 승인 ID와 기한을 다시 검사한다. 승인 저장만 시험하는 [단위 시험 대역](../tests/runtime/test_check_acceptance.py)은 이 구성과 분리한다.
 
