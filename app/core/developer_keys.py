@@ -180,6 +180,49 @@ def install_team_usage(app: FastAPI, engine: sa.Engine) -> None:
         return _team_usage(request, engine, period.days)
 
 
+class KeyLimit(Exception):
+    """활성 키 한도에 닿았다."""
+
+
+def issue(engine: sa.Engine, owner: str, *, replace_oldest: bool = False) -> IssuedKey:
+    """소유자에게 새 키를 발급한다. replace_oldest면 한도에서 가장 오래된 활성 키를 폐기한다."""
+    token = generate_key()
+    with engine.begin() as conn:
+        # 한 계정에서 동시에 발급해도 활성 키 한도를 넘지 않는다.
+        if engine.dialect.name == "postgresql":
+            conn.execute(sa.select(sa.func.pg_advisory_xact_lock(sa.func.hashtext(owner))))
+        count = conn.scalar(
+            sa.select(sa.func.count()).select_from(keys).where(keys.c.owner == owner, active())
+        )
+        if count >= MAX_ACTIVE_KEYS:
+            if not replace_oldest:
+                raise KeyLimit
+            oldest = conn.scalar(
+                sa.select(keys.c.id)
+                .where(keys.c.owner == owner, active())
+                .order_by(keys.c.created_at)
+                .limit(1)
+            )
+            conn.execute(keys.update().where(keys.c.id == oldest).values(revoked_at=sa.func.now()))
+        now = datetime.now(UTC)
+        row = (
+            conn.execute(
+                keys.insert()
+                .values(
+                    id=uuid4(),
+                    owner=owner,
+                    digest=digest(token),
+                    created_at=now,
+                    expires_at=now + LIFETIME,
+                )
+                .returning(*public_fields)
+            )
+            .mappings()
+            .one()
+        )
+        return IssuedKey(api_key=token, **row)
+
+
 def install_key_management(app: FastAPI, engine: sa.Engine) -> None:
     def require_admin(request: Request) -> None:
         if not request.state.can_manage_keys:
@@ -202,36 +245,12 @@ def install_key_management(app: FastAPI, engine: sa.Engine) -> None:
 
     @router.post("", status_code=201)
     def issue_key(body: KeyRequest) -> IssuedKey:
-        owner = body.developer
-        token = generate_key()
-        with engine.begin() as conn:
-            # 한 계정에서 동시에 발급해도 활성 키 한도를 넘지 않는다.
-            if engine.dialect.name == "postgresql":
-                conn.execute(sa.select(sa.func.pg_advisory_xact_lock(sa.func.hashtext(owner))))
-            count = conn.scalar(
-                sa.select(sa.func.count()).select_from(keys).where(keys.c.owner == owner, active())
-            )
-            if count >= MAX_ACTIVE_KEYS:
-                raise HTTPException(
-                    409, f"활성 키가 {MAX_ACTIVE_KEYS}개입니다. 사용하지 않는 키를 폐기하세요."
-                )
-            now = datetime.now(UTC)
-            row = (
-                conn.execute(
-                    keys.insert()
-                    .values(
-                        id=uuid4(),
-                        owner=owner,
-                        digest=digest(token),
-                        created_at=now,
-                        expires_at=now + LIFETIME,
-                    )
-                    .returning(*public_fields)
-                )
-                .mappings()
-                .one()
-            )
-            return IssuedKey(api_key=token, **row)
+        try:
+            return issue(engine, body.developer)
+        except KeyLimit:
+            raise HTTPException(
+                409, f"활성 키가 {MAX_ACTIVE_KEYS}개입니다. 사용하지 않는 키를 폐기하세요."
+            ) from None
 
     @router.delete("/{key_id}", status_code=204)
     def revoke_key(key_id: UUID):
