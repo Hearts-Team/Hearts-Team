@@ -1011,6 +1011,157 @@ def test_my_activity_only_shows_safe_fields_and_deletes_one_item(playground):
     expect(page.locator("#detail")).to_be_empty()
 
 
+@pytest.fixture
+def memories(playground):
+    """기억이 켜진 가상 서버. failing에 넣은 요청은 처리하지 않고 503을 돌려준다."""
+    page, _, _ = playground
+    server = {
+        "consent": {"agreed": False, "decided_at": None},
+        "items": [],
+        "sent": [],
+        "failing": set(),
+    }
+
+    def handle(route):
+        method = route.request.method
+        path = urlsplit(route.request.url).path
+        if method != "GET":
+            server["sent"].append((method, path, route.request.post_data_json))
+        if (method, path) in server["failing"]:
+            return route.fulfill(status=503, json={"detail": "확인하지 못했습니다."})
+        if path == "/runs/memory/sensitive-consent":
+            if method == "PUT":
+                agreed = route.request.post_data_json["agreed"]
+                server["consent"] = {"agreed": agreed, "decided_at": "2026-12-29T01:00:00Z"}
+                if not agreed:
+                    server["items"] = [i for i in server["items"] if not i["sensitive"]]
+            return route.fulfill(json=server["consent"])
+        if method == "DELETE":
+            left = [i for i in server["items"] if not path.endswith(i["memory_id"])]
+            found = len(left) < len(server["items"])
+            server["items"] = left
+            return route.fulfill(status=204) if found else route.fulfill(status=404, json={})
+        route.fulfill(json={"items": server["items"]})
+
+    page.route(
+        "**/config",
+        lambda route: route.fulfill(json={"default_mode": "mock", "memory_enabled": True}),
+    )
+    page.route("**/runs/memory**", handle)
+    reload_playground(page)
+    return page, server
+
+
+def saved(memory_id, text, *, sensitive=False, expires_at=None):
+    return {
+        "memory_id": memory_id,
+        "text": text,
+        "about_user": True,
+        "sensitive": sensitive,
+        "expires_at": expires_at,
+    }
+
+
+def test_sensitive_consent_is_informed_and_withdrawal_clears_the_list(memories):
+    from playwright.sync_api import expect
+
+    page, server = memories
+    server["items"] = [
+        saved("m1", "가상 알레르기", sensitive=True),
+        saved("m2", "가상 취향"),
+    ]
+    consent = "/runs/memory/sensitive-consent"
+    prompt = page.locator("#consentPrompt")
+    prompt.click()
+    panel = page.get_by_role("dialog")
+    agree = panel.get_by_role("button", name="동의", exact=True)
+    expect(agree).to_be_visible()
+    for fact in ("목적", "항목", "보관 기간", "거부할 권리와 불이익"):
+        expect(panel.get_by_text(fact, exact=True)).to_be_visible()
+    assert panel.evaluate("element => element.scrollWidth <= element.clientWidth")
+    assert not server["sent"]
+
+    server["failing"].add(("PUT", consent))
+    agree.click()
+    expect(panel).to_contain_text("선택을 저장했는지 확인하지 못했습니다")
+    server["failing"].clear()
+    agree.click()
+    expect(panel).to_contain_text("동의함")
+    expect(prompt).to_be_hidden()
+    assert server["sent"] == [("PUT", consent, {"agreed": True})] * 2
+
+    withdraw = panel.get_by_role("button", name="동의 철회")
+    page.once("dialog", lambda dialog: dialog.dismiss())
+    withdraw.click()
+    assert len(server["sent"]) == 2
+    page.once("dialog", lambda dialog: dialog.accept())
+    withdraw.click()
+    expect(panel).to_contain_text("동의하지 않음")
+    expect(panel.locator("li")).to_have_count(1)
+    expect(panel.locator("li")).to_contain_text("가상 취향")
+    assert server["sent"][-1] == ("PUT", consent, {"agreed": False})
+    # 거절도 선택이다. 다시 열 때마다 권하지 않는다.
+    reload_playground(page)
+    page.get_by_role("button", name="기억", exact=True).click()
+    expect(panel).to_contain_text("동의하지 않음")
+    expect(prompt).to_be_hidden()
+
+
+def test_memories_show_plain_text_and_delete_only_after_confirmation(memories):
+    from playwright.sync_api import expect
+
+    page, server = memories
+    server["items"] = [
+        saved("m1", "<b>가상</b> 일정", expires_at="2027-01-03T15:00:00Z"),
+        saved("m2", "가" * 300),
+        saved("m3", "이미 지운 기억"),
+    ]
+    page.get_by_role("button", name="기억", exact=True).click()
+    panel = page.get_by_role("dialog")
+    rows = panel.locator("li")
+    expect(rows).to_have_count(3)
+    expect(rows.first).to_contain_text("<b>가상</b> 일정")
+    # 서울 시간 1월 4일 0시에 끝나므로 마지막 날은 3일이다.
+    expect(rows.first).to_contain_text("2027. 1. 3.까지")
+    assert panel.evaluate("element => element.scrollWidth <= element.clientWidth")
+
+    remove = rows.first.get_by_role("button")
+    page.once("dialog", lambda dialog: dialog.dismiss())
+    remove.click()
+    assert not server["sent"]
+    page.on("dialog", lambda dialog: dialog.accept())
+    server["failing"].add(("DELETE", "/runs/memory/m1"))
+    remove.click()
+    expect(panel).to_contain_text("지웠는지 확인하지 못했습니다")
+    expect(rows).to_have_count(3)
+    server["failing"].clear()
+    remove.click()
+    expect(rows).to_have_count(2)
+    expect(rows.first.get_by_role("button")).to_be_focused()
+    # 다른 탭에서 먼저 지웠으면 404가 온다.
+    server["items"] = server["items"][:1]
+    rows.last.get_by_role("button").click()
+    expect(rows).to_have_count(1)
+    rows.last.get_by_role("button").click()
+    expect(panel).to_contain_text("저장된 기억이 없습니다")
+    assert not server["items"]
+
+
+def test_failed_memory_list_is_not_shown_as_empty(memories):
+    from playwright.sync_api import expect
+
+    page, server = memories
+    server["items"] = [saved("m1", "가상 취향")]
+    server["failing"].add(("GET", "/runs/memory"))
+    page.get_by_role("button", name="기억", exact=True).click()
+    panel = page.get_by_role("dialog")
+    expect(panel).to_contain_text("기억을 불러오지 못했습니다")
+    expect(panel).not_to_contain_text("저장된 기억이 없습니다")
+    server["failing"].clear()
+    panel.get_by_role("button", name="다시 시도").click()
+    expect(panel.locator("li")).to_have_count(1)
+
+
 @pytest.mark.parametrize(
     ("viewer", "team", "path"),
     [
