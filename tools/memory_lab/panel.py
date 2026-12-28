@@ -26,7 +26,7 @@ from app.memory.store import MemoryStore, is_active
 from app.playground import WEB, install_playground
 from app.runtime import runs
 from app.runtime.trace import RunTrace
-from tools.memory_lab.clock import virtual_clock
+from tools.memory_lab.clock import keep_expired_memories, virtual_clock
 
 SCRIPT = Path(__file__).with_name("panel.js")
 
@@ -99,7 +99,11 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        with clock, patch.object(runs, "AgentRuntime", RecordedRuntime):
+        with (
+            keep_expired_memories(),
+            clock,
+            patch.object(runs, "AgentRuntime", RecordedRuntime),
+        ):
             yield
 
     routes = APIRouter(lifespan=lifespan, include_in_schema=False)
