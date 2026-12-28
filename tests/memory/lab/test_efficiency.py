@@ -43,9 +43,10 @@ def evidence():
             "product": {
                 key: dict(
                     judged,
+                    request_ledger={f"private-run-{key}": 3},
                     bedrock=[dict(run, run_key=f"private-run-{key}")],
                     billed_nano_usd=bill.copy(),
-                    wall_ms=scale,
+                    wall_us=scale * 1000,
                 )
                 for key in plan["product"]
             },
@@ -80,6 +81,7 @@ def test_boundary_counts_complete_runs_and_retries_once(tmp_path, capsys, eviden
         extra = dict(runs[0], run_key="private-extra", agent_calls=2)
         del extra["memory_calls"]
         runs.append(extra)
+        side["product"]["p0"]["request_ledger"]["private-extra"] = 3
     after["product"] = dict(reversed(after["product"].items()))
     report = compare(tmp_path, capsys, evidence, code=0)
     assert report["verdict"] == "met"
@@ -91,7 +93,7 @@ def test_boundary_counts_complete_runs_and_retries_once(tmp_path, capsys, eviden
     assert metrics["tokens"]["before"] == 21000
     assert metrics["tokens"]["after"] == 2100
     assert metrics["billed_usd"]["after"] == "0.000000200"
-    assert metrics["wall_p95_ms"]["after"] == 1
+    assert metrics["wall_p95_us"]["after"] == 1000
     assert report["maintenance"]["metrics"]["person_minutes"]["after"] == 140
     for group in ("product", "maintenance"):
         for metric in report[group]["metrics"].values():
@@ -102,16 +104,32 @@ def test_point_miss_and_uncertain_tail_are_not_offset_by_savings(tmp_path, capsy
     after = evidence[2]
     for row in after["product"].values():
         row["bedrock"][0]["output_tokens"] += 1
-    after["product"]["p0"]["wall_ms"] = 100
+    after["product"]["p0"]["wall_us"] = 100_000
     after["maintenance"]["m0"]["person_minutes"]["rework"] += 1
     report = compare(tmp_path, capsys, evidence)
     assert report["verdict"] == "inconclusive"
     metrics = report["product"]["metrics"]
     assert metrics["tokens"]["verdict"] == "missed"
     assert report["maintenance"]["metrics"]["person_minutes"]["verdict"] == "missed"
-    tail = metrics["wall_p95_ms"]
+    tail = metrics["wall_p95_us"]
     assert tail["ratio"] == 0.1 and tail["ci95"][1] > 0.1
     assert tail["verdict"] == "inconclusive"
+
+
+def test_fractional_milliseconds_can_miss_the_target(tmp_path, capsys, evidence):
+    for row in evidence[2]["product"].values():
+        row["wall_us"] = 1490
+    timing = compare(tmp_path, capsys, evidence)["product"]["metrics"]["wall_p95_us"]
+    assert timing["ratio"] == 0.149 and timing["verdict"] == "missed"
+
+
+@pytest.mark.parametrize("ledger", [None, {"private-run-p0": 4}, {"private-run-p0": 3, "lost": 1}])
+def test_missing_failed_run_or_attempt_never_passes(tmp_path, capsys, evidence, ledger):
+    evidence[2]["product"]["p0"]["request_ledger"] = ledger
+    product = compare(tmp_path, capsys, evidence)["product"]
+    for metric in product["metrics"].values():
+        assert metric["verdict"] == "inconclusive"
+        assert "unreconciled_requests" in metric["reasons"]
 
 
 @pytest.mark.parametrize("field", ["quality", "safe", "complete"])
@@ -162,7 +180,7 @@ def test_no_tail_validation_or_unjudged_outcome_blocks_claim(tmp_path, capsys, e
     evidence[2]["maintenance"]["m1"]["quality"] = "unjudged"
     report = compare(tmp_path, capsys, evidence)
     assert report["verdict"] == "inconclusive"
-    assert "insufficient_sample" in report["product"]["metrics"]["wall_p95_ms"]["reasons"]
+    assert "insufficient_sample" in report["product"]["metrics"]["wall_p95_us"]["reasons"]
     assert "unjudged" in report["maintenance"]["metrics"]["person_minutes"]["reasons"]
 
 
@@ -191,14 +209,14 @@ def test_zero_denominator_draw_is_not_discarded(tmp_path, capsys, evidence):
 def test_partial_counters_estimates_and_zero_denominators_are_distinct(tmp_path, capsys, evidence):
     _, before, after = evidence
     for row in before["product"].values():
-        row["wall_ms"] = 0
+        row["wall_us"] = 0
     after["product"]["p0"]["bedrock"][0]["output_tokens"] = None
     del after["product"]["p1"]["billed_nano_usd"]["other"]
     del after["maintenance"]["m0"]["person_minutes"]["migration"]
     report = compare(tmp_path, capsys, evidence)
     metrics = report["product"]["metrics"]
     assert metrics["tokens"]["after"] is metrics["billed_usd"]["after"] is None
-    assert "zero_baseline" in metrics["wall_p95_ms"]["reasons"]
+    assert "zero_baseline" in metrics["wall_p95_us"]["reasons"]
     assert report["maintenance"]["metrics"]["person_minutes"]["after"] is None
     assert report["verdict"] == "inconclusive"
 
@@ -206,6 +224,7 @@ def test_partial_counters_estimates_and_zero_denominators_are_distinct(tmp_path,
 def test_zero_requests_need_separate_confirmation(tmp_path, capsys, evidence):
     for row in evidence[2]["product"].values():
         row["bedrock"] = []
+        row["request_ledger"] = {}
         row["billed_nano_usd"]["model"] = 0
     report = compare(tmp_path, capsys, evidence)
     assert report["product"]["metrics"]["tokens"]["after"] is None
@@ -219,7 +238,7 @@ def test_zero_requests_need_separate_confirmation(tmp_path, capsys, evidence):
 @pytest.mark.parametrize("model_bill", [None, 1])
 def test_zero_requests_need_a_confirmed_zero_model_bill(tmp_path, capsys, evidence, model_bill):
     row = evidence[2]["product"]["p1"]
-    row.update(bedrock=[], no_requests=True)
+    row.update(bedrock=[], request_ledger={}, no_requests=True)
     row["billed_nano_usd"]["model"] = model_bill
     product = compare(tmp_path, capsys, evidence)["product"]
     assert product["total_requests"]["after"] is None

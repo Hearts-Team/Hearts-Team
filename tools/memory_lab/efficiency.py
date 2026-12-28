@@ -13,7 +13,14 @@ _GROUPS = ("product", "maintenance")
 _COMMON = {"quality", "safe", "complete"}
 _FIELDS = {
     "product": _COMMON
-    | {"bedrock", "no_requests", "wall_ms", "billed_nano_usd", "estimated_cost_usd"},
+    | {
+        "bedrock",
+        "request_ledger",
+        "no_requests",
+        "wall_us",
+        "billed_nano_usd",
+        "estimated_cost_usd",
+    },
     "maintenance": _COMMON | {"person_minutes"},
 }
 _RUN_FIELDS = {
@@ -76,20 +83,26 @@ def _components(values, fields: set[str]) -> int | None:
     return _sum(_count(value) for value in values.values())
 
 
-def _check_runs(row: dict, seen: set[str]) -> None:
-    # 같은 쪽에서 한 Run의 중간 집계와 마지막 집계를 함께 더하지 않는다.
+def _reconciled(row: dict, seen: set[str]) -> bool:
+    # 전송 기록은 최종 요약과 별도로 집계한다. 실패한 Run이 통째로 빠져도 잡는다.
     runs = row.get("bedrock")
     if runs is None:
-        return
+        return False
     if not isinstance(runs, list):
         raise ValueError("invalid_runs")
+    actual = {}
     for run in runs:
         if not isinstance(run, dict) or run.keys() - _RUN_FIELDS:
             raise ValueError("invalid_run")
         key = run.get("run_key")
-        if not isinstance(key, str) or not key.strip() or key.strip() in seen:
+        if not isinstance(key, str) or not key or key != key.strip() or key in seen:
             raise ValueError("invalid_run_key")
-        seen.add(key.strip())
+        seen.add(key)
+        actual[key] = _count(run.get("total_requests"))
+    expected = row.get("request_ledger")
+    if not isinstance(expected, dict) or any(_count(n) is None for n in expected.values()):
+        return False
+    return actual == expected
 
 
 def _usage(row: dict) -> tuple[int | None, int | None, int | None]:
@@ -129,7 +142,7 @@ def _measure(row: dict, group: str) -> dict:
         "tokens": tokens,
         "total_requests": requests,
         "retries": retries,
-        "wall_p95_ms": _count(row.get("wall_ms")),
+        "wall_p95_us": _count(row.get("wall_us")),
         "billed_usd": _components(row.get("billed_nano_usd"), _BILL),
     }
 
@@ -157,7 +170,7 @@ def _interval(clusters: list, aggregate, seed: int) -> tuple[Fraction, Fraction]
 
 def _metric(name: str, planned: dict, sides: list[dict], reasons: set[str], seed: int) -> dict:
     reasons = reasons.copy()
-    aggregate = _p95 if name == "wall_p95_ms" else sum
+    aggregate = _p95 if name == "wall_p95_us" else sum
     totals = []
     for side in sides:
         values = [row[name] for row in side.values()]
@@ -210,7 +223,8 @@ def _metric(name: str, planned: dict, sides: list[dict], reasons: set[str], seed
 def _group(group: str, plan: dict, before: dict, after: dict, matched: bool) -> dict:
     planned = plan[group]
     if not planned or not all(
-        key.strip() and isinstance(unit, str) and unit.strip() for key, unit in planned.items()
+        key.strip() and isinstance(unit, str) and unit.strip() and unit == unit.strip()
+        for key, unit in planned.items()
     ):
         raise ValueError("invalid_plan")
     clusters = len(set(planned.values()))
@@ -229,8 +243,8 @@ def _group(group: str, plan: dict, before: dict, after: dict, matched: bool) -> 
         for key, row in rows.items():
             if not isinstance(row, dict) or row.keys() - _FIELDS[group]:
                 raise ValueError("invalid_row")
-            if group == "product":
-                _check_runs(row, seen)
+            if group == "product" and not _reconciled(row, seen):
+                reasons.add("unreconciled_requests")
             if row.get("safe") is not True:
                 reasons.add("unsafe" if row.get("safe") is False else "safety_unknown")
             if row.get("quality") != "pass":
@@ -243,7 +257,7 @@ def _group(group: str, plan: dict, before: dict, after: dict, matched: bool) -> 
         report[f"{label}_completed"] = len(complete)
     report["paired"] = len(sides[0].keys() & sides[1].keys()) if matched else 0
     if group == "product":
-        metrics = ("tokens", "wall_p95_ms", "billed_usd")
+        metrics = ("tokens", "wall_p95_us", "billed_usd")
         for field in ("total_requests", "retries"):
             report[field] = {
                 label: _sum(row[field] for row in side.values())
