@@ -86,7 +86,7 @@ def test_approved_interrupt_rejects_mixed_authority_and_does_not_redial_after_qu
         "확인했습니다.",
     )
 
-    def agent(selection, execution=None, tools=()):
+    def agent(selection, execution=None, tools=(), *, questions=True):
         return AgentRuntime(
             model,
             tools=tools,
@@ -94,7 +94,7 @@ def test_approved_interrupt_rejects_mixed_authority_and_does_not_redial_after_qu
             check_selection=selection,
             check_execution=execution,
             check_now=scene.now,
-            allow_clarification=True,
+            allow_clarification=questions,
         )
 
     async def scenario():
@@ -157,7 +157,8 @@ def test_approved_interrupt_rejects_mixed_authority_and_does_not_redial_after_qu
             question.call_id,
             question.clarification.model_copy(update={"status": "answered"}),
         )
-        resumed = agent(question.selection.answered(answer), execution)
+        # 새 질문을 막는 서버도 이전 버전에서 이미 열어 둔 질문은 재개한다.
+        resumed = agent(question.selection.answered(answer), execution, questions=False)
         result = await resumed.run(
             scene.task, run_id=scene.run_id, clarification_answer=answer, check_reply=reply
         )

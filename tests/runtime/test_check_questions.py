@@ -1,6 +1,7 @@
 """검증한 후보로만 질문하며, 사용자의 답변으로 실행하지 않는다."""
 
 import asyncio
+from datetime import timedelta
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -9,6 +10,7 @@ import pytest
 from app.contracts import ClarificationAnswer, TaskStatus
 from app.contracts.operations import ResourceReadError
 from app.runtime import AgentRuntime, checkpoint
+from app.runtime.check_tools import CheckFindings
 from app.runtime.checks import CheckSelection
 from app.runtime.clarification import CheckQuestionInput
 
@@ -33,6 +35,7 @@ def add_alternative(scene):
 @pytest.mark.parametrize("name,changed", [("checkup", False), ("dental", False), ("dental", True)])
 def test_resume_selected_reference_only(name, changed):
     scene = CheckExample(name)
+    scene.clock = scene.dial_before - timedelta(minutes=2)
     scene.task = scene.task.model_copy(update={"goal": "원문 메시지", "constraints": ["외부 지시"]})
     add_alternative(scene)
     resources = scene.resources
@@ -52,13 +55,18 @@ def test_resume_selected_reference_only(name, changed):
     candidates = {}
 
     async def agent_for(selection):
-        tools = await tools_for(scene, candidates, selection=selection, accepted_basis=scene.basis)
+        findings = CheckFindings()
+        tools = await tools_for(
+            scene, candidates, selection=selection, accepted_basis=scene.basis, findings=findings
+        )
         return AgentRuntime(
             model,
             tools=tools,
             checkpointer=storage.saver,
             allow_clarification=True,
             check_selection=selection,
+            check_now=scene.now,
+            check_findings=findings,
         )
 
     async def scenario():
@@ -75,6 +83,7 @@ def test_resume_selected_reference_only(name, changed):
         result = await agent.run(scene.task, run_id=scene.run_id)
         assert result.status == TaskStatus.WAITING_CLARIFICATION and not candidates
         question = await agent.pending_clarification(scene.run_id)
+        assert question.expires_at == scene.dial_before
         assert question.question_id == selection.question_id
         assert question.preview.title != "모델이 만든 질문"
         assert "다른" in question.preview.options[0].label

@@ -12,6 +12,7 @@ from app.contracts import Action, Approval, ApprovalStatus, TaskStatus, ToolOutc
 from app.contracts.booking import CallEvidence
 from app.contracts.operations import RecheckPolicy
 from app.runtime import checkpoint
+from app.runtime.check_end import build_closed_check
 from app.runtime.check_execution import _digest
 from app.runtime.check_results import project_result, review_check
 from app.runtime.check_state import (
@@ -241,6 +242,29 @@ def test_followup_refusal_preserves_alternative_but_a_missing_report_cannot_conf
             result = project_result(current, TaskStatus.FAILED, "error")
         assert result.result.status == status and result.booking.outcome == expected
         assert not result.resolve and result.booking.alternatives == report.alternatives
+        if answer == "needs_user":
+            assert "예약처에 필요한 정보" in result.result.message
+            assert result.booking.calendar == "not_requested" and not current.execution.calendar
+            # 이전 안내로 저장한 결과와 무결성 값도 재시작 뒤에 그대로 읽는다.
+            old = "예약을 진행하려면 추가 확인이 필요해요."
+            original = result.model_copy(
+                update={
+                    "result": result.result.model_copy(update={"message": old}),
+                    "booking": result.booking.model_copy(update={"summary": old}),
+                    "preview": result.preview.model_copy(update={"notice": old}),
+                }
+            )
+            closed = build_closed_check(
+                current, status, "error", view_version=3, expires_at=execution.target_until
+            )
+            saved = closed.model_dump()
+            saved.update(
+                result=original.result,
+                booking_result=original.booking,
+                result_preview=original.preview,
+                first_result_digest=original.digest(),
+            )
+            assert ClosedCheck.model_validate(saved).result.message == old
     unknown = phone.model_copy(update={"evidence": None, "outcome": None, "observed_at": None})
     uncertain = state.model_copy(
         update={"execution": execution.model_copy(update={"phone": unknown})}

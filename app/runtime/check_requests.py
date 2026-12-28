@@ -35,9 +35,15 @@ from .check_rechecks import CheckRechecks
 from .check_selection import basis_digest
 from .check_state import CheckState, ClosedCheck, requires_v2
 from .check_store import CheckConflict, CheckCorrupt, CheckStore
-from .check_tools import CheckFindings, build_check_tools, refresh_candidate
+from .check_tools import CheckFindings, build_check_tools, check_deadline, refresh_candidate
 from .checkpoint import Storage
-from .checks import ApprovalCandidate, CheckLimits
+from .checks import (
+    ApprovalCandidate,
+    CheckLimits,
+    ProposalNotRegistered,
+    read_deadline,
+    read_with_limit,
+)
 from .demo import DemoModel
 from .graph import AgentRuntime
 from .proposal_source import StoredProposalSource
@@ -70,6 +76,24 @@ class CheckInputs:
             raise ValueError("저장된 제안과 실행의 조회 한도가 다릅니다.")
 
 
+class ProposalRegistry:
+    """서버 내부에서 조립한 제안을 같은 프로세스의 실행과 결과 조회에 연결한다."""
+
+    def __init__(self, proposals: Mapping[tuple[Scope, UUID], CheckInputs] | None = None):
+        self._registered = dict(proposals) if proposals is not None else {}
+
+    def register(self, owner: Scope, proposal_id: UUID, inputs: CheckInputs) -> None:
+        # 대기 중인 결정도, 발신 뒤 원본 결과 조회도 다른 제공자로 갈아타면 안 된다.
+        if self._registered.setdefault((owner, proposal_id), inputs) is not inputs:
+            raise ValueError("이미 등록된 제안의 실행 입력을 교체할 수 없습니다.")
+
+    def lookup(self, owner: Scope, proposal_id: UUID) -> CheckInputs:
+        try:
+            return self._registered[owner, proposal_id]
+        except KeyError:
+            raise ProposalNotRegistered from None
+
+
 @dataclass(frozen=True, kw_only=True)
 class CheckProviders:
     inputs: Callable[[Scope, UUID], CheckInputs]
@@ -91,16 +115,8 @@ class CheckProviders:
         delivery: "DeliveryProviders | None" = None,
     ) -> "CheckProviders":
         """서버가 지정한 제안별 한도를 고정하고 권한과 원본은 매번 다시 읽는다."""
-        registered = dict(proposals)
-
-        def inputs(owner: Scope, proposal_id: UUID) -> CheckInputs:
-            try:
-                return registered[owner, proposal_id]
-            except KeyError:
-                raise ResourceReadError("not_found") from None
-
         return cls(
-            inputs=inputs,
+            inputs=ProposalRegistry(proposals).lookup,
             now=now,
             mock_model=mock_model,
             model_mode=model_mode,
@@ -236,7 +252,13 @@ class CheckRequests:
         try:
             inputs = self.providers.inputs(scope, proposal_id)
             self.providers.require_ready(scope, proposal_id)
-            basis = await inputs.proposals.inspect(scope, proposal_id)
+            if self.providers.now() >= inputs.limits.dial_before:
+                raise StaleProblem
+            basis = await read_with_limit(
+                self.providers.now,
+                inputs.limits.dial_before,
+                lambda: inputs.proposals.inspect(scope, proposal_id),
+            )
         except Exception:
             async with lock:
                 if existing := await self._lookup(*key):
@@ -268,6 +290,7 @@ class CheckRequests:
                     supports_v2=supports_v2,
                     problem_key=hashlib.sha256(basis.problem_ref.encode()).hexdigest(),
                     basis_digest=basis_digest(basis, inputs.limits),
+                    check_until=check_deadline(basis, inputs.limits),
                 )
                 run = Run.from_proposal(state, self, log_key_id, usage_key_id)
                 return await self._reserve(run, state, basis)
@@ -419,37 +442,52 @@ class CheckRequests:
         return run
 
     async def verify_candidate(
-        self, run: Run, state: CheckState, *, inputs: CheckInputs | None = None
+        self,
+        run: Run,
+        state: CheckState,
+        *,
+        inputs: CheckInputs | None = None,
+        read_by: float | None = None,
     ) -> ApprovalCandidate:
         saved = state.candidate
         inputs = inputs or self.providers.inputs(state.scope, state.proposal_id)
+        # 유효한 결정을 이미 저장했다면 입력 기한이 지나도 발신 기한까지는 유효하다.
+        approved = state.execution and state.execution.candidate == saved
+        deadline = inputs.limits.dial_before
+        if not approved:
+            deadline = min(deadline, saved.view.approval.expires_at)
         inquiry_only = bool(
-            state.execution
-            and state.execution.candidate == saved
-            and state.execution.decision.decision.option_id == "inquire_only"
+            approved and state.execution.decision.decision.option_id == "inquire_only"
         )
-        fresh = await refresh_candidate(
-            task=run.task,
-            run_id=run.id,
-            proposal_id=state.proposal_id,
-            limits=inputs.limits,
-            proposals=inputs.proposals,
-            resources=inputs.resources,
-            calendar=inputs.calendar,
-            phone=inputs.phone,
-            permissions=inputs.permissions,
-            now=self.providers.now,
-            selection=state.selection,
-            options=("inquire_only",) if inquiry_only else saved.view.allowed_options,
-            expected_refs=saved.target_refs,
-            event_revision=saved.event_revision,
-            alternative=saved.view.approval.allowed_windows[0] if saved.alternative else None,
+        fresh = await read_with_limit(
+            self.providers.now,
+            deadline,
+            lambda: refresh_candidate(
+                task=run.task,
+                run_id=run.id,
+                proposal_id=state.proposal_id,
+                limits=inputs.limits,
+                proposals=inputs.proposals,
+                resources=inputs.resources,
+                calendar=inputs.calendar,
+                phone=inputs.phone,
+                permissions=inputs.permissions,
+                now=self.providers.now,
+                selection=state.selection,
+                options=("inquire_only",) if inquiry_only else saved.view.allowed_options,
+                expected_refs=saved.target_refs,
+                event_revision=saved.event_revision,
+                alternative=saved.view.approval.allowed_windows[0] if saved.alternative else None,
+            ),
+            read_by=read_by,
         )
         if not saved.matches(fresh, inquiry_only=inquiry_only):
             raise StaleProblem
         return fresh
 
-    async def _visible(self, run: Run, body: dict) -> BookingApprovalView | None:
+    async def _visible(
+        self, run: Run, body: dict, *, read_by: float | None = None
+    ) -> BookingApprovalView | None:
         state = run.check
         if not run.waiting or not run.approval:
             return None
@@ -468,13 +506,16 @@ class CheckRequests:
             raise CheckCorrupt("공개할 대기의 저장 결과가 다릅니다.")
         try:
             self.providers.require_ready(state.scope, state.proposal_id)
-            await self.verify_candidate(run, state)
+            await self.verify_candidate(run, state, read_by=read_by)
         except StaleProblem as exc:
             if run.waiting and run.check is state and not run._submission:
                 await run.close_wait(run.invalid_wait_reason(exc))
             return None
         except (ResourceReadError, TimeoutError, ConnectionError):
             if run.waiting and run.check is state and not run._submission:
+                if run.approval.expires_at <= self.providers.now():
+                    await run.close_wait("expired")
+                    return None
                 run._checking_wait = True
             raise
         if not run.waiting or run.check is not state:
@@ -501,6 +542,7 @@ class CheckRequests:
         for run_id in tuple(self._unverified):
             await self._check_quarantine(scope, run_id)
         visible = []
+        read_by = read_deadline()
         for run in tuple(self.runs.values()):
             if not run.check or run.task.scope != scope:
                 continue
@@ -517,7 +559,7 @@ class CheckRequests:
             if body is None:
                 await run.retained()
                 continue
-            if view := await self._visible(run, body):
+            if view := await self._visible(run, body, read_by=read_by):
                 visible.append((run, view))
         # 다른 실행을 기다리는 동안 취소·만료된 승인도 제거한다.
         return [view for run, view in visible if run.booking_view == view]
@@ -525,11 +567,14 @@ class CheckRequests:
     async def pending(self, scope: Scope) -> list[BookingApproval]:
         return [v.approval for v in await self.pending_views(scope) if not requires_v2(v)]
 
-    async def tools_for(self, run: Run, findings: CheckFindings):
+    async def tools_for(self, run: Run, findings: CheckFindings, inputs: CheckInputs):
         state = run.check
-        inputs = self.providers.inputs(state.scope, state.proposal_id)
         proposals = inputs.proposals
-        basis = await proposals.inspect(state.scope, state.proposal_id)
+        basis = await read_with_limit(
+            self.providers.now,
+            inputs.limits.dial_before,
+            lambda: proposals.inspect(state.scope, state.proposal_id),
+        )
         if (
             basis_digest(basis, inputs.limits) != state.basis_digest
             or hashlib.sha256(basis.problem_ref.encode()).hexdigest() != state.problem_key
@@ -560,6 +605,7 @@ class CheckRequests:
             now=self.providers.now,
             record_candidate=remember,
             findings=findings,
+            supports_v2=state.supports_v2,
             selection=state.selection,
             accepted_basis=basis.model_copy(update={"hold_state": "clear"}),
         )

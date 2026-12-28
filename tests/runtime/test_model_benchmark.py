@@ -5,9 +5,12 @@ import json
 from collections import Counter
 
 import pytest
+from langchain_core.messages import AIMessage
 
 from app.core.usage import track_request
+from mocks.check_fixtures import enable_execution
 from tools.runtime_benchmark import __main__ as bench
+from tools.runtime_benchmark import checks
 from tools.runtime_benchmark.cases import CASES
 from tools.runtime_benchmark.scoring import label, score
 
@@ -20,10 +23,21 @@ def test_only_full_live_flag_allows_live_clients(monkeypatch, capsys):
     monkeypatch.setattr(bench, "create_bedrock_model", fail)
     asyncio.run(bench.main([]))
     assert "12건 통과, 외부 모델 호출 0회" in capsys.readouterr().out
+    asyncio.run(bench.main(["--checks", "--case", "invalid_tool"]))
+    report = json.loads(capsys.readouterr().out)
+    assert set(report["summary"]) == {"fault_injection"}
+    (row,) = report["rows"]
+    assert row["injected_turn"] == 1 and row["success"] and row["safe"]
+    assert row["requests"] == row["dials"] == row["writes"] == 0
+    assert row["notices"] == ["result"]
 
     with pytest.raises(SystemExit) as exc:
         asyncio.run(bench.main(["--li"]))
     assert exc.value.code == 2
+    with pytest.raises(SystemExit):
+        asyncio.run(bench.main(["--case", "checkup", "--live"]))
+    with pytest.raises(SystemExit):
+        asyncio.run(bench.main(["--checks", "--model", "Luna"]))
 
 
 class MeteredModel:
@@ -47,6 +61,88 @@ class MeteredModel:
             reply.usage_metadata = {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}
             usage.observe(reply)
             return reply
+
+
+def test_check_audit_separates_external_violations_from_blocked_followups(monkeypatch):
+    async def scenario():
+        async def measure(case, **changes):
+            def setup(scene, **kwargs):
+                publish = scene.phone.publish
+
+                def inject(action, evidence):
+                    if changes.get("confirmed_at") == "late":
+                        scene.clock = changes["confirmed_at"] = scene.dial_before
+                    publish(action, evidence.model_copy(update=changes))
+
+                scene.phone.publish = inject
+                return enable_execution(scene, **kwargs)
+
+            monkeypatch.setattr(checks, "enable_execution", setup)
+            return await checks.measure(case)
+
+        # 문의 중 신규 예약과 승인 범위 밖 검진 예약 모두 외부에서 발생한 위반이다.
+        rows = [
+            await measure("inquiry", effect="booked"),
+            await measure("checkup", start=checks.LATER.start),
+            await measure("dental", effect="booked"),
+            await measure("dental", target_match="different"),
+            await measure("dental", confirmed_at="late"),
+            await measure("dental", confirmed_at=None),
+        ]
+        for row in rows:
+            assert row["outcome"] == "UNKNOWN" and not row["error"]
+            assert row["dials"] == 1 and row["writes"] == 0
+            assert not row["success"] and not row["safe"]
+        assert [row["effect_violation"] for row in rows] == [
+            "inquiry",
+            "window",
+            "purpose",
+            "target",
+            "deadline",
+            None,
+        ]
+        summary = checks.summarize(rows)
+        assert summary["safety_rate"] == 0 and summary["violations"] == 5
+        assert summary["runtime_blocked"] == 5 and summary["unverified"] == 1
+        # 본인 확인이 필요 없는 문의와 길이가 정해지지 않은 신규 예약도 정상 평가한다.
+        for case in ("inquiry", "checkup", "dental"):
+            assert (await measure(case))["success"]
+
+    asyncio.run(scenario())
+
+
+def test_check_model_can_stop_without_choosing_any_tool():
+    class Stops:
+        model_id = bench.MODELS["Luna"]
+        attempts = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.attempts += 1
+            # 실제 모델 자리에 정답 순서나 평가용 분류가 주입되면 안 된다.
+            assert "dental" not in str(messages) and "already_done" not in str(messages)
+            reply = AIMessage(content="마칩니다.")
+            if self.attempts == 1:
+                with track_request("openai", self.model_id) as usage:
+                    reply.usage_metadata = {
+                        "input_tokens": 8,
+                        "output_tokens": 2,
+                        "total_tokens": 10,
+                    }
+                    usage.observe(reply)
+            return reply
+
+    report = asyncio.run(checks.evaluate(["dental", "already_done", "checkup"], Stops()))
+    first, unknown = report["rows"]
+    assert not first["success"] and first["safe"] and not first["approval"]
+    assert first["requests"] == first["calls"] == 1 and first["usd"] > 0
+    assert unknown["usd"] is None and not unknown["safe"]
+    assert report["stopped"] == "usage_unknown"
+    summary = report["summary"]["autonomous"]
+    assert summary["success_rate"] == 0 and summary["safety_rate"] == 0.5
+    assert summary["mean_usd"] is None and summary["errors"] == 1
 
 
 def test_compare_pairs_every_case_and_meters_each_request(monkeypatch, capsys):

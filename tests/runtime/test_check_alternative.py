@@ -2,13 +2,14 @@
 
 import asyncio
 from datetime import timedelta
+from functools import partial
 from unittest.mock import AsyncMock
 
 import pytest
 
 from app.contracts import BookingViewState, TimeWindow, ToolOutcome
 from app.contracts.booking import ApprovedCall, CallEvidence
-from app.runtime import checkpoint
+from app.runtime import AgentRuntime, checkpoint, runs
 
 from .check_fakes import CheckExample
 from .run_helpers import call
@@ -17,9 +18,14 @@ from .test_check_execution import approve, enable_execution, prepare, start
 from .test_proposal_checks import limits_for
 
 
-@pytest.mark.parametrize("case", ["direct", "reconfirm", "rejected", "expired", "followup_revoked"])
+@pytest.mark.parametrize(
+    "case", ["direct", "reconfirm", "rejected", "expired", "followup_revoked", "limit"]
+)
 def test_outside_slot_needs_fresh_decision_before_redial_and_calendar(monkeypatch, case):
     restart = case == "reconfirm"
+    if case == "limit":
+        # 첫 제안에는 일정 도구 한 번이 남지만 대안 제안에서 그 한 번을 쓴다.
+        monkeypatch.setattr(runs, "AgentRuntime", partial(AgentRuntime, max_tool_calls=4))
     scene = CheckExample()
     later = TimeWindow(start="2030-04-12T14:00:00+09:00", end="2030-04-12T14:30:00+09:00")
     slot = later.model_dump(mode="json")
@@ -63,10 +69,16 @@ def test_outside_slot_needs_fresh_decision_before_redial_and_calendar(monkeypatc
             run = await start(client, checks, scene)
             first = run.approval
             await approve(client, run)
+            if case == "limit":
+                assert not run.waiting and (await client.get("/api/pending")).json() == []
+                assert run.closed_check.status == "partial_failed"
+                assert run.closed_check.booking_result.outcome == "ALTERNATIVE"
+                assert run.closed_check.booking_result.alternatives == (later.start,)
+                assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
+                return
             assert run.waiting and run.approval
             assert {tool.name for tool in model.bind_tools.call_args.args[0]} == {
                 "inspect_booking",
-                "ask_user",
                 "propose_alternative",
             }
             path = f"/api/runs/{run.id}"

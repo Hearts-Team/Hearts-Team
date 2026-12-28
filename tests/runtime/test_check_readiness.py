@@ -114,6 +114,61 @@ def test_disconnect_after_binding_prevents_the_first_dial(monkeypatch):
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
+@pytest.mark.parametrize("stage", ["final_read", "invalid_bind", "async_bind", "lost_response"])
+def test_dispatch_boundary(monkeypatch, stage):
+    scene, storage = CheckExample(), checkpoint.memory_storage()
+    execution = enable_execution(scene)
+    if stage == "invalid_bind":
+        execution = replace(execution, bind=lambda *a, **kw: {"permitted": False})
+    elif stage == "async_bind":
+        execution = replace(execution, bind=AsyncMock(return_value=True))
+    invoke = scene.phone.invoke
+    accounts = scene.resources.list_accounts
+
+    async def lost_response(*args, **kwargs):
+        await invoke(*args, **kwargs)
+        raise TimeoutError
+
+    send = AsyncMock(wraps=lost_response if stage == "lost_response" else invoke)
+    recover = AsyncMock(wraps=scene.phone.recover)
+    monkeypatch.setattr(scene.phone, "invoke", send)
+    monkeypatch.setattr(scene.phone, "recover", recover)
+
+    async def scenario():
+        async with serve(monkeypatch, scene, prepare("확인"), storage, execution=execution) as (
+            client,
+            checks,
+        ):
+            run = await start(client, checks, scene)
+
+            async def final_read(owner):
+                if run.check.execution and run.check.execution.phone.entered_at:
+                    raise TimeoutError
+                return await accounts(owner)
+
+            if stage == "final_read":
+                monkeypatch.setattr(scene.resources, "list_accounts", final_read)
+            await approve(client, run, "inquire_only")
+            closed = run.closed_check
+            phone = closed.execution.phone
+            assert phone.entered_at and not closed.recheck and scene.resources.update_calls == 0
+            if stage == "lost_response":
+                send.assert_awaited_once()
+                recover.assert_awaited_once_with(send.await_args.args[0])
+                assert scene.phone.dial_count == 1 and phone.dispatch == "sent"
+                assert closed.booking_result.outcome == "ANSWERED"
+            else:
+                send.assert_not_called()
+                recover.assert_not_called()
+                assert scene.phone.dial_count == phone.reads == 0
+                assert phone.dispatch == "not_sent" and closed.booking_result is None
+                assert phone.evidence.reason == ("stopped" if stage == "final_read" else "denied")
+                if stage == "async_bind":
+                    execution.bind.assert_not_awaited()
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
 async def assert_result_once(checks, handoff, run):
     await until(lambda: len(handoff.accepted) >= 2)
     await checks.delivery.drain_once()

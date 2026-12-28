@@ -11,7 +11,7 @@ from app.contracts import TaskStatus, TimeWindow
 from app.contracts.interfaces import ActionConflict
 from app.runtime import AgentRuntime, checkpoint, graph, runs
 from app.runtime.check_tools import build_check_tools
-from app.runtime.checks import CheckLimits
+from mocks.check_fixtures import limits_for
 
 from .check_fakes import CheckExample
 from .run_helpers import call, script
@@ -21,19 +21,6 @@ def use_clock(monkeypatch, scene):
     clock = Mock(wraps=datetime)
     clock.now.side_effect = lambda tz: scene.clock.astimezone(tz)
     monkeypatch.setattr(graph, "datetime", clock)
-
-
-def limits_for(scene):
-    return CheckLimits(
-        purpose="reschedule" if scene.basis.conflict else "book",
-        windows=scene.windows,
-        disclosures=scene.disclosures,
-        dial_before=scene.dial_before,
-        confirm_before=scene.dial_before,
-        calendar_before=scene.calendar_before,
-        synced_since=scene.basis.source.occurred_at,
-        original_period=scene.target.event.window if scene.target.event else None,
-    )
 
 
 async def tools_for(scene, recorded, **kwargs):

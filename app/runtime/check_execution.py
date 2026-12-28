@@ -6,6 +6,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from inspect import iscoroutine
 from typing import TYPE_CHECKING, Annotated
 from uuid import UUID, uuid4, uuid5
 
@@ -22,10 +23,10 @@ from .check_approval import SavedCandidate
 from .check_calendar import CalendarRead, invoke_calendar, verify_calendar
 from .check_results import review_check
 from .check_state import ApprovedStep, ClosedCheck, ExecutionState, ExecutionStep
-from .check_store import CheckConflict, TargetChange
-from .checks import valid_basis
+from .check_store import CheckConflict, CheckCorrupt, TargetChange
+from .checks import read_deadline, read_with_limit, valid_basis
 from .completion import CompletionReview
-from .grants import authorize_request
+from .grants import Grant, authorize_request
 
 if TYPE_CHECKING:
     from .check_requests import CheckInputs, CheckProviders
@@ -37,6 +38,7 @@ class ExecutionProviders:
     """가상 전송부의 결합 함수와 실행권 저장소. 기본 서버에는 주입하지 않는다."""
 
     store: OperationStore
+    # 발신 없이 승인 원본만 연결하는 동기 함수. 명시적인 True만 허용한다.
     bind: Callable[..., bool]
     # 외부 요청 없이 확인할 수 있는 현재 전송 가능 상태. 결과 재조회는 계속 허용한다.
     ready: Callable[[Scope, UUID], bool] | None = None
@@ -140,30 +142,53 @@ def _phone_phase(
     return "unknown"
 
 
+async def _recover_phone(
+    action: Action,
+    grant: Grant,
+    inputs: "CheckInputs",
+    now: Callable[[], datetime],
+    until: datetime,
+) -> CallEvidence:
+    """첫 응답 유실과 종료 뒤 조회 모두 원래 발신의 계정과 권한부터 확인한다."""
+    read_by = read_deadline()
+    call = ApprovedCall.model_validate(action.arguments)
+    try:
+        accounts = await read_with_limit(
+            now, until, lambda: inputs.resources.list_accounts(grant.owner), read_by=read_by
+        )
+        if sum(a.account_id == grant.account_id for a in accounts) != 1:
+            raise ResourceReadError("revoked")
+        permissions = inputs.permissions() if call.disclosures else ()
+        if not call.permits_disclosure(grant.owner, permissions, now()):
+            raise ResourceReadError("revoked")
+        result = await read_with_limit(
+            now, until, lambda: inputs.phone.recover(action.model_copy(deep=True)), read_by=read_by
+        )
+    except (CheckConflict, CheckCorrupt, ActionConflict, ResourceReadError, StaleProblem):
+        raise
+    except Exception:
+        # 제공자의 전송 예외는 원래 통화가 실패했다는 증거가 아니다.
+        raise ResourceReadError("unavailable") from None
+    if not isinstance(result, ToolResult):
+        raise ResourceReadError("incomplete")
+    return CallEvidence.from_result(action, result)
+
+
 async def reconcile_once(
     closed: ClosedCheck,
     providers: "CheckProviders",
+    inputs: "CheckInputs | None" = None,
 ) -> tuple[ExecutionState, str | None] | None:
     """닫힌 작업의 원래 보고만 읽는다. 발신·선점·쓰기를 허용하는 경로가 없다."""
     job, state = closed.recheck, closed.execution
     if not job or not job.attempt_id or not job.lease_until or providers.now() >= job.lease_until:
         raise TimeoutError
-    inputs = providers.inputs(closed.scope, closed.proposal_id)
+    inputs = inputs or providers.inputs(closed.scope, closed.proposal_id)
     phone = state.phone
     grant = state.grant
     action = resolve_action_ref(state, inputs)
     if job.kind == "phone":
-        accounts = await inputs.resources.list_accounts(grant.owner)
-        if sum(a.account_id == grant.account_id for a in accounts) != 1:
-            raise ResourceReadError("revoked")
-        if providers.now() >= job.lease_until:
-            raise TimeoutError
-        call = ApprovedCall.model_validate(action.arguments)
-        permissions = inputs.permissions() if call.disclosures else ()
-        if not call.permits_disclosure(grant.owner, permissions, providers.now()):
-            raise ResourceReadError("revoked")
-        result = await inputs.phone.recover(action.model_copy(deep=True))
-        evidence = CallEvidence.from_result(action, result)
+        evidence = await _recover_phone(action, grant, inputs, providers.now, job.lease_until)
         if evidence.report != "final" and evidence.dispatch != "not_sent":
             return None
         if phone.dispatch == "sent" and evidence.dispatch == "not_sent":
@@ -189,7 +214,7 @@ async def reconcile_once(
         inputs=inputs,
         entered_at=step.entered_at,
         now=providers.now,
-        read_allowed=lambda: providers.now() < job.lease_until,
+        read_until=job.lease_until,
     )
     result = await read.recover(expected, providers.execution.store)
     if result.outcome == ToolOutcome.UNKNOWN:
@@ -342,10 +367,10 @@ async def restore_execution(run: "Run") -> None:
 
 
 class CheckExecution:
-    def __init__(self, run: "Run"):
+    def __init__(self, run: "Run", *, inputs: "CheckInputs | None" = None):
         self.run = run
         self.providers = run.checks.providers.execution
-        self.inputs = run.checks.providers.inputs(run.check.scope, run.check.proposal_id)
+        self.inputs = inputs or run.checks.providers.inputs(run.check.scope, run.check.proposal_id)
         self.decision = self.state.approval
         self.interrupt_id = self.state.interrupt_id
         self.call_id = self.state.phone.call_id
@@ -670,11 +695,8 @@ class CheckExecution:
 
         return await save_execution(self.run, enter, target=self._target("entered", until))
 
-    async def _dispatch(self, action: Action, gate: DispatchGate) -> ToolResult | None:
-        try:
-            fresh = await self._bind(action)
-        except (StaleProblem, ResourceReadError, ValueError):
-            return None
+    async def _can_dispatch(self, action: Action, gate: DispatchGate) -> bool:
+        fresh = await self._bind(action)
         previous = self._previous_phone()
         view = self.candidate.view
         # 실제 수신처는 승인 표시용 사본·그래프와 분리하여 실행부에서만 대조한다.
@@ -684,19 +706,49 @@ class CheckExecution:
             not await self._current_entry()
             or not gate.allows(self.run.now())
             or not self._permitted(call)
-            or not self.providers.bind(
-                action.model_copy(deep=True),
-                view.model_copy(update={"approval": public}),
-                self.state.decision.decision,
-                decided_at=self.state.decision.decided_at,
-                resource_id=fresh.context.basis.source.resource_id,
-                target=fresh.target,
-                previous_report=previous.phone.evidence if previous else None,
-            )
-            or not gate.allows(self.run.now())
         ):
+            return False
+        bound = self.providers.bind(
+            action.model_copy(deep=True),
+            view.model_copy(update={"approval": public}),
+            self.state.decision.decision,
+            decided_at=self.state.decision.decided_at,
+            resource_id=fresh.context.basis.source.resource_id,
+            target=fresh.target,
+            previous_report=previous.phone.evidence if previous else None,
+        )
+        if iscoroutine(bound):
+            # 잘못 연결된 비동기 함수의 본문은 실행하지 않는다.
+            bound.close()
+        return bound is True and gate.allows(self.run.now())
+
+    async def _dispatch(self, action: Action, gate: DispatchGate) -> CallEvidence | None:
+        # 진입을 직접 저장한 프로세스만 invoke 전 실패를 미발신으로 판정할 수 있다.
+        try:
+            reason = None if await self._can_dispatch(action, gate) else "denied"
+        except Exception:
+            reason = "stopped"
+        if reason:
+            return CallEvidence(
+                dispatch="not_sent",
+                reason=reason,
+                report="unavailable",
+                target_match="unknown",
+                effect="unknown",
+                answer="unknown",
+                alternatives=(),
+            )
+        # invoke에 진입했다면 응답 유실만으로 미발신을 확정하지 않는다.
+        try:
+            result = await self.inputs.phone.invoke(action.model_copy(deep=True), gate=gate)
+            if not isinstance(result, ToolResult):
+                return None
+            return CallEvidence.from_result(action, result)
+        except (CheckConflict, CheckCorrupt, ActionConflict):
+            raise
+        except Exception:
+            # SDK별 전송 오류와 잘못된 응답은 원래 발신만 조회한다. 취소는 전파한다.
             return None
-        return await self.inputs.phone.invoke(action.model_copy(deep=True), gate=gate)
 
     async def _phone(self) -> dict:
         action = resolve_action_ref(self.state, self.inputs)
@@ -714,45 +766,17 @@ class CheckExecution:
             gate = DispatchGate(
                 send_before=self.grant.phone.requirements.dial_before, stopped=self.stopped
             )
-            evidence = None
-            if direct:
-                try:
-                    result = await self._dispatch(action, gate)
-                    if result is None:
-                        evidence = CallEvidence(
-                            dispatch="not_sent",
-                            reason="denied",
-                            report="unavailable",
-                            target_match="unknown",
-                            effect="unknown",
-                            answer="unknown",
-                            alternatives=(),
-                        )
-                    else:
-                        evidence = CallEvidence.from_result(action, result)
-                except (ValueError, StaleProblem, ResourceReadError, TimeoutError, ConnectionError):
-                    pass
+            evidence = await self._dispatch(action, gate) if direct else None
             recovered = evidence is None
-            if recovered:
+            policy = self.state.phone.recheck
+            if recovered and policy and phone.reads < policy.max_attempts:
                 try:
-                    call = ApprovedCall.model_validate(action.arguments)
-                    policy = self.state.phone.recheck
-                    if (
-                        not policy
-                        or phone.reads >= policy.max_attempts
-                        or self.run.now() >= policy.available_until
-                    ):
-                        raise ValueError
-                    accounts = await self.inputs.resources.list_accounts(self.grant.owner)
-                    if (
-                        sum(a.account_id == self.grant.account_id for a in accounts) != 1
-                        or self.run.now() >= policy.available_until
-                        or not self._permitted(call)
-                    ):
-                        raise ValueError
-                    result = await self.inputs.phone.recover(action.model_copy(deep=True))
-                    evidence = CallEvidence.from_result(action, result)
-                except (ValueError, StaleProblem, ResourceReadError, TimeoutError, ConnectionError):
+                    evidence = await _recover_phone(
+                        action, self.grant, self.inputs, self.run.now, policy.available_until
+                    )
+                except (CheckCorrupt, ActionConflict):
+                    raise
+                except (ValueError, ResourceReadError, StaleProblem):
                     pass
             await self._record_phone(action, evidence, recovered=recovered)
         phone = self.state.phone
@@ -815,15 +839,6 @@ class CheckExecution:
 
         await save_execution(self.run, finish)
 
-    def _can_recheck_calendar(self) -> bool:
-        step = self.state.calendar
-        return bool(
-            step
-            and step.recheck
-            and step.reads < step.recheck.max_attempts
-            and self.run.now() < step.recheck.available_until
-        )
-
     async def _calendar(self, args: dict) -> dict:
         step = self.state.calendar
         action = _calendar_ref(self.state, resolve_action_ref(self.state, self.inputs))
@@ -834,8 +849,12 @@ class CheckExecution:
                 if self.stopped():
                     return {"calendar": "not_sent", "reason": "stopped"}
                 try:
-                    policy, send_before = await verify_calendar(
-                        action, self.grant, self.candidate, self.inputs, self.run.now
+                    policy, send_before = await read_with_limit(
+                        self.run.now,
+                        send_before,
+                        lambda: verify_calendar(
+                            action, self.grant, self.candidate, self.inputs, self.run.now
+                        ),
                     )
                 except (StaleProblem, ResourceReadError, ValueError, TimeoutError, ConnectionError):
                     await self._block("calendar_unverified")
@@ -861,12 +880,17 @@ class CheckExecution:
                 if self.state.blocked:
                     return {"calendar": "not_sent", "reason": "unverified"}
             gate = DispatchGate(send_before=send_before, stopped=self.stopped)
+            current = self.state.calendar
             read = CalendarRead(
                 grant=self.grant,
                 inputs=self.inputs,
-                entered_at=self.state.calendar.entered_at,
+                entered_at=current.entered_at,
                 now=self.run.now,
-                read_allowed=self._can_recheck_calendar,
+                read_until=(
+                    current.recheck.available_until
+                    if current.recheck and current.reads < current.recheck.max_attempts
+                    else current.entered_at
+                ),
             )
             dispatch = []
             result = await invoke_calendar(
