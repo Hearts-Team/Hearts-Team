@@ -166,6 +166,7 @@ class _Case:
     def check(self, row: TraceRow, extra: Extra, query: QueryRow | None) -> str | None:
         """입력과 어긋나면 규칙 이름을 돌려준다."""
         detail = row.detail
+        ids = set(row.ids)
         seq = detail.through_seq
         if query is None:
             if row.stage not in ("collect", "store", "model"):
@@ -174,7 +175,7 @@ class _Case:
                 return "unknown_seq"
             arrived = self.events[seq - 1]
             event, scope, at = arrived.event.event_id, arrived.event.scope, arrived.arrived_at
-            if row.stage != "model" and set(row.ids) - {event}:
+            if row.stage != "model" and ids - {event}:
                 return "event_mismatch"
             if extra.resend is not None and extra.resend != (self.first[event][0] < seq):
                 return "resend_mismatch"
@@ -191,7 +192,7 @@ class _Case:
             return "scope_mismatch"
         memos = [*(extra.stored or []), *(extra.rows or []), *(extra.memories or [])]
         named = {memo.event for memo in memos} - {None}
-        for found in {*row.ids, *(extra.selected or []), *named}:
+        for found in {*row.ids, *(extra.selected or []), *(extra.always or []), *named}:
             if found not in self.first:
                 return "unknown_event"
             if self.first[found][0] > seq:
@@ -202,10 +203,17 @@ class _Case:
         if detail.reason == "unknown_source":
             linked = None
         # 권한이 없어 돌려주지 않은 기억은 ID만 남는다.
-        if linked is not None and (linked or row.status == "ok") and named != set(row.ids):
+        if linked is not None and (linked or row.status == "ok") and named != ids:
             return "ids_mismatch"
-        if set(extra.selected or []) - set(row.ids):
+        selected = set(extra.selected or [])
+        if not selected.issubset(ids):
             return "selected_not_read"
+        if extra.always:
+            always = set(extra.always)
+            if not always.issubset(ids):
+                return "always_not_read"
+            if extra.selected is not None and not always.issubset(selected):
+                return "always_not_selected"
         if any(self._forged(memo) for memo in memos):
             return "source_mismatch"
         return None
