@@ -7,6 +7,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import boto3
 import pytest
@@ -30,7 +31,7 @@ from app.core.config import BEDROCK_CONCURRENCY
 from app.core.llm import create_bedrock_model
 from app.runtime.demo import main
 
-from .api_helpers import local_client, stream_result
+from .api_helpers import issue, local_client, shared_client, stream_result
 from .run_helpers import Bank, new_scope
 
 
@@ -803,6 +804,50 @@ def test_nova_planner_serializes_one_tool(sdk_client, form):
         assert actions["type"] == "array" and actions["items"]["required"] == ["action"]
         assert "click" not in actions["items"]["properties"]["action"]["enum"]
     assert build_model("bedrock").model_id == "global.amazon.ergo-1.0"
+
+
+def test_mobile_planning_uses_server_bedrock_route(proxy, engine, sdk_client, monkeypatch):
+    from app.runtime import mobile
+
+    scene = json.loads((Path(__file__).parents[2] / "examples/mobile-use.json").read_text())
+    scene["first"]["screen"]["elements"][0]["id"] = "local-item"
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "nova")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
+    requests = []
+
+    def capture(params, **kwargs):
+        requests.append(params)
+        choice = {
+            "toolUseId": "call-1",
+            "name": "Choice",
+            "input": dict(op="tap", target="1", direction="", text="", message=""),
+        }
+        return AWSResponse(params["url"], 200, {}, None), response({"toolUse": choice}, "tool_use")
+
+    sdk_client.meta.events.register("before-call.bedrock-runtime.Converse", capture)
+    with shared_client(proxy) as client:
+        headers = {"X-API-Key": issue(client)["api_key"], "X-Mobile-Token": str(uuid4())}
+        run = (
+            client.post("/api/runs", headers=headers, json=scene["start"]).raise_for_status().json()
+        )
+        assert run["mode"] == "bedrock"
+        path = "/api/runs/" + run["run_id"]
+        reply = (
+            client.post(path + "/mobile", headers=headers, json=scene["first"])
+            .raise_for_status()
+            .json()
+        )
+        assert reply.get("target") == "local-item"
+        client.post(path + "/cancel", headers=headers, json={}).raise_for_status()
+    (request,) = requests
+    assert "global.amazon.nova-2-lite-v1" in request["url"]
+    body = json.loads(request["body"])
+    assert body["projectIdentifier"] == "proj_test"
+    (spec,) = body["toolConfig"]["tools"]
+    assert spec["toolSpec"]["name"] == "Choice"
+    for private in ("local-item", "shop.example", *headers.values()):
+        assert private not in str(body)
 
 
 @pytest.mark.parametrize("project_id", ["hearts-dev", "proj_"])
