@@ -5,7 +5,7 @@ import hashlib
 import os
 import socket
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -159,9 +159,20 @@ class Storage:
         default_factory=dict, repr=False, compare=False
     )
 
+    # 기억으로 만든 글을 따로 보관하는 기능이 등록한다. 지운 기억의 글을 바로 지우기 위해서다.
+    memory_listeners: list[Callable[[Scope], None]] = field(
+        default_factory=list, repr=False, compare=False
+    )
+
     def refresh_widgets(self, scope: Scope) -> None:
         if event := self.widget_events.get(scope):
             event.set()
+
+    def memory_changed(self, scope: Scope) -> None:
+        """기억을 저장하거나 지운 뒤 부른다. 위젯은 기억으로 표시 순서를 정한다."""
+        self.refresh_widgets(scope)
+        for notify in self.memory_listeners:
+            notify(scope)
 
     def remember_unconfirmed(self, scope: Scope, request_id: UUID, run_id: UUID) -> None:
         key = (scope, request_id)

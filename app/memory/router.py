@@ -86,8 +86,7 @@ async def delete_memory(request: Request, memory_id: UUID) -> Response:
         raise HTTPException(404, "기억이 없거나 기간이 끝났습니다.")
     if not deleted:
         raise HTTPException(503, "기억을 지웠는지 확인하지 못했습니다.")
-    # 위젯은 기억으로 표시 순서를 정한다.
-    request.state.storage.refresh_widgets(request.state.scope)
+    request.state.storage.memory_changed(request.state.scope)
     return Response(status_code=204)
 
 
