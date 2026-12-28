@@ -149,6 +149,8 @@ def test_greeting_and_missing_permissions_skip_titan(monkeypatch):
     monkeypatch.setenv("PUBLIC_DATA_SERVICE_KEY", "fixture-only")
     for query in (" 안녕! ", "ㅎㅇ", "고마워요~", "HELLO", " "):
         assert not asyncio.run(public_tools.select(query))
+    monkeypatch.setenv("PUBLIC_DATA_API_IDS", "unknown,kr_icn_parking")
+    assert not asyncio.run(public_tools.select("인천공항 주차장"))
     assert not asyncio.run(retrieve("기차", {"unknown"}, mode="hybrid"))
     assert (
         asyncio.run(retrieve("안녕, 인천공항 주차장", set(catalog()), mode="keyword"))[0].tool[

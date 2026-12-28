@@ -2,12 +2,13 @@
 
 import asyncio
 import sqlite3
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from time import monotonic
+from typing import Protocol
 from uuid import UUID, uuid4
 
 from langchain_core.utils.aiter import aclosing
@@ -111,6 +112,21 @@ class _Model:
         if price and self.savings_nano is not None:
             savings = price.savings(inputs, reads, writes)
             self.savings_nano = None if savings is None else self.savings_nano + savings
+
+    def settle(self, attempt: "_Model") -> None:
+        """전송 시작 때 requests와 missing을 올린 행에 끝난 전송 한 건의 증분을 더한다."""
+        self.missing += attempt.missing - 1
+        self.inputs += attempt.inputs
+        self.outputs += attempt.outputs
+        self.reads += attempt.reads
+        self.writes += attempt.writes
+        self.standard_nano += attempt.standard_nano
+        self.unknown_cache |= attempt.unknown_cache
+        # 한 번이라도 확인하지 못한 차액은 이후 호출로 복구하지 않는다.
+        if self.savings_nano is None or attempt.savings_nano is None:
+            self.savings_nano = None
+        else:
+            self.savings_nano += attempt.savings_nano
 
     def cost(self) -> int | None:
         if self.missing or (self.region, self.model_id) not in PRICES:
@@ -312,6 +328,8 @@ async def stream_attempt(stream):
 
 @dataclass
 class _Response:
+    # 이 전송만의 증분이다. track_request가 끝날 때 한 번 계산하고 정산에서도 그대로 쓴다.
+    attempt: _Model
     received: bool = False
     usage: dict | None = None
 
@@ -332,7 +350,7 @@ def track_request(
     """제한기를 통과한 뒤에만 호출한다. 스트림은 마지막 사용량을 한 번만 반영한다."""
     tracker = tracker or active_usage.get() or UsageTracker()
     step = step or _step.get() or _Step(ModelRole.AGENT)
-    response = _Response()
+    response = _Response(_Model(region, model_id, missing=1))
     if step.attempts:
         tracker.retries += 1
     elif step.role == ModelRole.BROWSER_PLAN:
@@ -360,8 +378,9 @@ def track_request(
             response.usage = {"input_tokens": 0, "output_tokens": 0}
         raise
     finally:
+        response.attempt.record(response.usage)
         for row in rows:
-            row.record(response.usage)
+            row.settle(response.attempt)
 
 
 @contextmanager
@@ -393,8 +412,12 @@ def _estimated_cost(model, messages, options) -> int:
     return estimate(messages, options, maximum, rates)
 
 
+class _Wait(Protocol):
+    async def __call__[T](self, call: Awaitable[T], *, stream=None, closing: bool = False) -> T: ...
+
+
 @asynccontextmanager
-async def transmission(model, messages, options):
+async def transmission(model, messages, options) -> AsyncGenerator[tuple[_Wait, _Response], None]:
     """실제 SDK 전송에만 한 번 적용한다. 스트림 종료·예외·취소에서도 정산한다."""
 
     tracker = active_usage.get() or UsageTracker()
@@ -452,9 +475,7 @@ async def transmission(model, messages, options):
             tracker.timing.retry_wait += timing.retry_wait
             tracker.timing.queue_wait += timing.queue_wait
             tracker.timing.sdk_response += timing.sdk_response
-        attempt = _Model(region, model_id, missing=1)
-        if response is not None:
-            attempt.record(response.usage)
+        attempt = response.attempt if response else _Model(region, model_id, missing=1)
         # 예약 후 전송 전에 중단한 경우만 0으로 정산한다. 전송 후 응답 유실은 미확인이다.
         cost = 0 if reservation is not None and response is None else attempt.cost()
         tracker.log.event(

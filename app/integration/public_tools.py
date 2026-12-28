@@ -58,11 +58,20 @@ def spec(name: str) -> ToolSpec:
     return ToolSpec(tool=lookup, needs_approval=False, display_name="공공데이터 조회")
 
 
+@cache
+def _names_by_source() -> dict[str, list[str]]:
+    index = {}
+    for name, item in catalog().items():
+        index.setdefault(item["source"]["id"], []).append(name)
+    return index
+
+
 async def select(query: str) -> list[ToolSpec]:
     approved = public_data.approved_ids()
     if not approved or skip_search(query):
         return []
-    names = {name for name, item in catalog().items() if item["source"]["id"] in approved}
+    by_source = _names_by_source()
+    names = {name for source_id in approved for name in by_source.get(source_id, ())}
     setting = os.getenv("PUBLIC_DATA_SEARCH", "").strip().lower()
     mode = "hybrid" if setting in ("", "hybrid") else "keyword"
     with log_phase("public_select"):

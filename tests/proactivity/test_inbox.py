@@ -85,6 +85,16 @@ def test_same_notice_is_stored_and_judged_once_however_often_it_comes(open_inbox
     assert [row["outcome"] for row in rows(url)] == [Outcome.NEEDED] * 2
 
 
+def test_empty_collection_advances_only_the_current_cursor(open_inbox):
+    inbox = open_inbox()
+    later = NOW + timedelta(minutes=1)
+    assert inbox.advance(SCOPE, "delivery", [], None, "first", NOW) == 0
+    assert inbox.advance(SCOPE, "delivery", iter(()), "first", "next", later) == 0
+    assert inbox.advance(SCOPE, "delivery", [], "first", "stale", NOW) is None
+    assert inbox.cursor(SCOPE, "delivery") == "next"
+    assert inbox.collected_until(SCOPE, "delivery") == later
+
+
 def test_receiving_does_not_wait_for_the_model(open_inbox, url):
     open_inbox().receive([make_event()])
     assert [row["outcome"] for row in rows(url)] == [None]

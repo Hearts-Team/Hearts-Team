@@ -14,6 +14,7 @@ from app.contracts.operations import ResourceReadError
 from app.integration.agenda import Agenda
 
 SEOUL = ZoneInfo("Asia/Seoul")
+_WEEKDAYS = "월화수목금토일"
 DESCRIPTION = (
     "Hearts에 저장된 본인의 하루 일정과 마감을 조회한다. "
     "day는 한국 시간 기준 YYYY-MM-DD, 오늘, 내일, 모레, 어제 또는 요일이다. "
@@ -26,8 +27,8 @@ def resolve_day(text: str, today: date) -> date:
     relative = {"어제": -1, "오늘": 0, "내일": 1, "모레": 2}
     if text in relative:
         return today + timedelta(days=relative[text])
-    if match := re.fullmatch(r"(지난주|이번주|다음주)?([월화수목금토일])요일", text):
-        offset = "월화수목금토일".index(match[2]) - today.weekday()
+    if match := re.fullmatch(rf"(지난주|이번주|다음주)?([{_WEEKDAYS}])요일", text):
+        offset = _WEEKDAYS.index(match[2]) - today.weekday()
         if match[1]:
             offset += {"지난주": -7, "이번주": 0, "다음주": 7}[match[1]]
         else:
@@ -39,7 +40,8 @@ def resolve_day(text: str, today: date) -> date:
 def requested_day(goal: str) -> str | None:
     """날짜와 소유자를 직접 지정한 하루 조회만 허용한다. 변경·검색·요약은 제외한다."""
     match = re.fullmatch(
-        r"(오늘|어제|내일|모레|[0-9]{4}-[0-9]{2}-[0-9]{2}) (?:내|제) 일정"
+        r"(오늘|어제|내일|모레|[0-9]{4}-[0-9]{2}-[0-9]{2}|"
+        rf"(?:(?:지난|이번|다음) ?주 )?[{_WEEKDAYS}]요일) (?:내|제) 일정"
         r"(?: 조회|을? (?:알려|보여) ?(?:줘|주세요))?[.?!]?",
         goal.strip(),
     )
