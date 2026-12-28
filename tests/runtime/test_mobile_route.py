@@ -44,7 +44,7 @@ def test_route_uses_current_text_and_optional_previous_request(routing, api, mon
             dict(kind="clarify", app="", goal="", cart_quantity=None, message="어느 앱인가요?"),
         ),
     ):
-        replies.append(response(call("MobileRoute", **result)))
+        replies.append(response(call("RouteChoice", **result)))
         routed = client.post(PATH, headers=headers, json=body)
         assert routed.status_code == 200, routed.text
         assert routed.json() == result
@@ -64,8 +64,17 @@ def test_no_screen_or_action_on_invalid_route(routing, monkeypatch):
     async def invalid(*, role, context, schema, messages):
         assert role == ModelRole.TOOL_SELECT
         assert context.quota_subject and context.meter and context.routes
-        return schema(kind="chat", app="테스트", goal="", cart_quantity=3, message="")
+        return schema(kind="device", app="테스트", goal="", cart_quantity=3, message="")
 
     monkeypatch.setattr(mobile_route.gateway, "structured", invalid)
     r = client.post(PATH, headers=headers, json=body)
     assert r.status_code == 503 and "테스트" not in r.text
+
+
+@pytest.mark.parametrize("kind,message", [("chat", ""), ("clarify", "어느 앱인가요?")])
+def test_non_device_decisions_never_return_actions(kind, message):
+    result = mobile_route.RouteChoice(
+        kind=kind, message=message, app="가상 상점", goal="담기", cart_quantity=5
+    ).route()
+    assert result.kind == kind and result.message == message
+    assert result.app == result.goal == "" and result.cart_quantity is None
