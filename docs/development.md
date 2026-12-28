@@ -217,6 +217,19 @@ uv run --locked python -m tools.memory_lab db down --state "$STATE"
 - 관측은 `$RUN/observed/trace.jsonl`, 사례별 결과는 `$RUN/report/mc03.json`에 남습니다. 재생에 문제가 있으면 1, 입력이나 DB가 잘못됐으면 2로 끝납니다.
 - DB가 필요한 시험은 `uv run --locked python -m tools.memory_lab db test -- tests/memory/lab`로 실행합니다. 새 DB를 켜고 시험이 끝나면 지웁니다. 건너뛴 시험이 있으면 실패합니다. 일반 `pytest`는 `memory_db` 표시가 있는 시험을 제외합니다.
 
+### 기억 장면 비교
+
+[가상 장면 10개](../examples/memory_scenes.py)를 실행한 변경 전후의 JSONL을 저장소 밖에 한 파일씩 둡니다. 로컬에서 가상 정보만 씁니다. 결과를 새로 만들 때는 유료 모델을 호출하므로 먼저 별도 승인을 받습니다. `model`은 기본으로 전달한 Bedrock 모델 ID이지만 `HEARTS_MAIN_MODEL=auto` 또는 `HEARTS_LLM_MODELS` 설정에 따라 선별·답변 요청을 다른 제공자에게도 보낼 수 있으므로 실행 전에 역할별 모델과 비용을 확인하세요. 아래 비교는 모델과 DB를 호출하지 않으며 역할별 모델 설정이 다른 실행은 `fixture_hash`로 구분해 비교에서 제외합니다.
+
+```bash
+uv run --locked python -m tools.memory_lab compare-scenes \
+  --before "$HOME/memory-before.jsonl" --after "$HOME/memory-after.jsonl"
+```
+
+- `planned`는 전체 장면 수, `paired`는 같은 조건에서 두 번 다 채점을 마친 장면 수입니다. `regressions`, `improvements`, `unchanged`는 R1~R4와 미리 정한 정답(10번 맞춤법)을 함께 본 결과가 나빠진, 좋아진, 그대로인 장면 번호입니다. 제품의 합격 판정은 아닙니다.
+- `unchanged`라도 위반한 기준이 바뀔 수 있습니다. `failures`에서 장면별로 변경 전후에 확인된 실패 기준(`R1`~`R4`, `task`)을 대조하세요. 비교하지 못한 장면도 확인된 실패는 남기며, 빈 목록은 통과를 뜻하지 않습니다.
+- 모두 비교하면 퇴보가 있어도 종료 코드는 0입니다. 누락, 실행 실패, 승인 대기, 채점 누락, 조건이 없거나 달라진 장면은 `unpaired`에 번호와 이유를 남기고 1로 끝납니다. 파일을 읽을 수 없거나 장면 번호가 중복되는 등 형식 오류가 있으면 2로 끝납니다.
+
 ## 실제 Gmail 수집 확인 (로컬)
 
 개발자 컴퓨터에서 테스트 전용 Gmail 계정으로 새 메일이 Event가 되는지 확인합니다. 서버에는 아직 토큰을 저장하지 않습니다.
