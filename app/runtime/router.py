@@ -4,7 +4,6 @@ import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
-from functools import partial
 from typing import Annotated
 from uuid import UUID
 
@@ -479,7 +478,7 @@ async def route_mobile(request: Request, body: RouteRequest) -> MobileRoute:
         tracker.quotas = request.state.storage.quotas
         key_id = request.state.usage_key_id
         tracker.quota_subject = QuotaSubject.key(key_id)
-        tracker.meter = partial(request.state.storage.usage.record, key_id)
+        tracker.meter = request.state.storage.usage, key_id
         async with asyncio.timeout(25):
             return await mobile_route.classify(body, tracker)
     except Exception:
