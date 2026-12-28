@@ -389,15 +389,16 @@ def test_interrupted_memory_read_does_not_shortcut_after_restore(api, monkeypatc
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("day", ["오늘", "다음 주 화요일"])
 def test_personal_schedule_keeps_the_owner_preference_and_ignores_other_records(
-    api, monkeypatch, reopen
+    api, monkeypatch, reopen, day
 ):
     monkeypatch.setenv("HEARTS_MEMORY", "1")
     sent, replies = api
     replies.extend(
         [
             response(call("Selection", ids=[])),
-            response(call("get_schedule", day="오늘"), model=LUNA),
+            response(call("get_schedule", day=day), model=LUNA),
             response(message("일정을 읽지 못했어요."), model=LUNA),
         ]
     )
@@ -409,7 +410,7 @@ def test_personal_schedule_keeps_the_owner_preference_and_ignores_other_records(
             storage = replace(storage, shared=True)
             owner = new_scope()
             await MemoryStore(storage.store, owner).remember(uuid4(), [own, other])
-            run = runs.Run("오늘 내 일정을 알려줘.", "openai", owner, storage=storage)
+            run = runs.Run(f"{day} 내 일정을 알려줘.", "openai", owner, storage=storage)
             await run.worker
             assert run.view().message == "일정을 읽지 못했어요."
             assert [r["model"] for r in sent] == [TERRA, LUNA, LUNA]
@@ -418,6 +419,29 @@ def test_personal_schedule_keeps_the_owner_preference_and_ignores_other_records(
                 body = json.dumps(request["input"], ensure_ascii=False)
                 assert own.text in body and other.text not in body
             assert "일정을 읽지 못했습니다" in body
+
+    asyncio.run(scenario())
+
+
+def test_personal_weekday_with_another_request_still_uses_the_model(api, monkeypatch, reopen):
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    sent, replies = api
+    replies.extend(
+        [
+            response(call("Extraction", remember=[], forget=[], asked=False)),
+            response(message("후속 판단"), model=LUNA),
+        ]
+    )
+
+    async def scenario():
+        async with reopen() as storage:
+            prompt = "다음 주 화요일 내 일정을 알려 줘. 메모도 정리해 줘."
+            run = runs.Run(prompt, "openai", new_scope(), storage=replace(storage, shared=True))
+            assert run.worker is not None
+            await run.worker
+            assert run.view().message == "후속 판단"
+            assert [r["model"] for r in sent] == [TERRA, LUNA]
+            assert sent[0]["tools"][0]["name"] == "Extraction"
 
     asyncio.run(scenario())
 
