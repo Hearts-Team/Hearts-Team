@@ -145,6 +145,7 @@ jobs:
       matrix:
         include:
           - {name: before, ref: ddf1d4072ce772b9c63f287eb54aeec8bedffffc}
+          - {name: dev, ref: f72ea59}
           - {name: after, ref: ""}
     steps:
       - uses: actions/checkout@v7
@@ -159,16 +160,46 @@ jobs:
       - run: |
           mkdir -p "$RUNNER_TEMP/diag"
           cat > "$RUNNER_TEMP/diag/diag_wait.py" <<'PY'
+          import json
           import os
           import time
 
+          import psycopg
           import pytest
+
+          runs = []
+
+
+          def stuck(client):
+              """가상 데이터만 있는 시험 DB에서 멈춘 실행의 화면과 저장 기록을 읽는다."""
+              view = client.get(runs[-1]).json()
+              found = {"view": {k: view.get(k) for k in ("status", "message", "progress_preview")}}
+              found["view"]["approval"] = (view.get("approval") or {}).get("status")
+              key = runs[-1].rsplit("/", 1)[-1]
+              with psycopg.connect(os.environ["HEARTS_TEST_DATABASE_URL"]) as conn:
+                  row = conn.execute(
+                      "SELECT value FROM runtime.store WHERE prefix = 'runs' AND key = %s", (key,)
+                  ).fetchone()
+                  if row:
+                      keep = ("waiting", "accepted", "terminal", "approval", "trace")
+                      found["row"] = {k: row[0].get(k) for k in keep}
+                  found["checkpoints"] = conn.execute(
+                      "SELECT checkpoint_id, metadata FROM runtime.checkpoints "
+                      "WHERE thread_id = %s ORDER BY checkpoint_id",
+                      (key,),
+                  ).fetchall()
+                  found["writes"] = conn.execute(
+                      "SELECT checkpoint_id, task_id, idx, channel FROM runtime.checkpoint_writes "
+                      "WHERE thread_id = %s ORDER BY checkpoint_id, idx",
+                      (key,),
+                  ).fetchall()
+              return json.dumps(found, ensure_ascii=False, default=str)
 
 
           def wait_call(client, approval):
               path = "/phone-calls/" + approval["action"]["operation_id"]
               begin, seen, done = time.monotonic(), [], False
-              while not done and time.monotonic() - begin < 30:
+              while not done and time.monotonic() - begin < 10:
                   reply = client.get(path)
                   body = reply.json()
                   state = f"{reply.status_code}:{body.get('status') or body.get('detail')}"
@@ -179,13 +210,19 @@ jobs:
                       time.sleep(0.01)
               with open(os.environ["DIAG_WAIT_LOG"], "a") as out:
                   print(f"{time.monotonic() - begin:6.2f}s done={done} {seen}", file=out)
-              return path if done else pytest.fail("30초 안에 통화가 시작되지 않았습니다.")
+              return path if done else pytest.fail("STUCK " + stuck(client))
 
 
           def pytest_collection_finish(session):
               import tests.interaction.test_phone as phone
 
-              phone.wait_call = wait_call
+              decide = phone.decide_run
+
+              def decide_run(client, path, *args, **kwargs):
+                  runs.append(path)
+                  return decide(client, path, *args, **kwargs)
+
+              phone.decide_run, phone.wait_call = decide_run, wait_call
           PY
           export PYTHONPATH="$RUNNER_TEMP/diag" DIAG_WAIT_LOG="$RUNNER_TEMP/wait.txt"
           failed=0
