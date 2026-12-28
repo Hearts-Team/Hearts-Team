@@ -34,7 +34,7 @@ LABELS = {
     "role": frozenset(
         (
             "agent chat tool_select answer reason synthesize memory_select memory_extract "
-            "browser_plan mail_classify mail_group mail_compare mail_summary phone_draft"
+            "browser_plan mail_classify mail_group mail_compare mail_summary phone_draft propose"
         ).split()
     ),
     "tool_outcome": {"succeeded", "partial", "failed", "unknown"},
