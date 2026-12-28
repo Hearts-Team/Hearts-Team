@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from itertools import count
@@ -41,8 +42,10 @@ from .check_store import CheckConflict, CheckCorrupt, CheckStore
 from .check_tools import CheckFindings, build_check_tools, check_deadline, refresh_candidate
 from .checkpoint import Storage
 from .checks import (
+    READ_TIMEOUT_SECONDS,
     ApprovalCandidate,
     CheckLimits,
+    ProposalNotRegistered,
     read_deadline,
     read_with_limit,
 )
@@ -99,6 +102,49 @@ class CheckProviders:
     model_mode: Mode = "mock"
     execution: ExecutionProviders | None = None
     delivery: "DeliveryProviders | None" = None
+    load: Callable[[Scope, UUID], Awaitable[CheckInputs]] | None = None
+    register: Callable[[Scope, UUID, CheckInputs, bool], None] | None = None
+
+    async def prepared(
+        self,
+        owner: Scope,
+        proposal_id: UUID,
+        *,
+        restoring: bool,
+        read_by: float | None = None,
+        slot: AbstractAsyncContextManager[None] | None = None,
+    ) -> CheckInputs:
+        """원본 조회만 제한한다. 늦게 돌아온 응답으로 입력을 등록하거나 교체하지 않는다."""
+        try:
+            return self.inputs(owner, proposal_id)
+        except ProposalNotRegistered:
+            if self.load is None or self.register is None:
+                raise
+
+        async def load():
+            async with slot if slot is not None else nullcontext():
+                return await self.load(owner, proposal_id)
+
+        try:
+            inputs = await read_with_limit(
+                self.now,
+                self.now() + timedelta(seconds=READ_TIMEOUT_SECONDS),
+                load,
+                read_by=read_by,
+                preapproval=not restoring,
+            )
+            # 대기 목록과 실행 복구가 동시에 읽은 경우 먼저 등록한 입력만 유지한다.
+            try:
+                return self.inputs(owner, proposal_id)
+            except ProposalNotRegistered:
+                if restoring:
+                    self.register(owner, proposal_id, inputs, True)
+                return inputs
+        except ResourceReadError:
+            if restoring:
+                # 일시적인 조회 장애나 등록 공간 부족으로 접수된 작업을 폐기하지 않는다.
+                raise ProposalNotRegistered from None
+            raise
 
     @classmethod
     def for_proposals(
@@ -271,6 +317,11 @@ class CheckRequests:
             len(self._pending) + len(self._reserved_holds) + len(self._holds) >= MAX_PENDING_HOLDS
         )
 
+    def _accept_until(self, scope: Scope, proposal_id: UUID, inputs: CheckInputs) -> datetime:
+        if self.registry and self.providers.load is None:
+            return self.registry.accept_until(scope, proposal_id)
+        return inputs.limits.dial_before
+
     async def check_proposal(
         self,
         scope: Scope,
@@ -290,13 +341,12 @@ class CheckRequests:
                 raise ResourceReadError("unavailable")
         # 제공자를 기다리는 사이 다른 기기가 이 제안을 접수하거나 보류할 수 있다.
         try:
-            inputs = self.providers.inputs(scope, proposal_id)
-            self.providers.require_ready(scope, proposal_id)
-            until = (
-                self.registry.accept_until(scope, proposal_id)
-                if self.registry
-                else inputs.limits.dial_before
+            read_by = read_deadline()
+            inputs = await self.providers.prepared(
+                scope, proposal_id, restoring=False, read_by=read_by
             )
+            self.providers.require_ready(scope, proposal_id)
+            until = self._accept_until(scope, proposal_id, inputs)
             if self.providers.now() >= until:
                 raise StaleProblem
 
@@ -310,6 +360,7 @@ class CheckRequests:
                 self.providers.now,
                 until,
                 inspect,
+                read_by=read_by,
                 preapproval=True,
             )
         except Exception:
@@ -347,7 +398,7 @@ class CheckRequests:
                     hold_ready=True,
                 )
                 run = Run.from_proposal(state, self, log_key_id, usage_key_id)
-                return await self._reserve(run, state, basis)
+                return await self._reserve(run, state, basis, inputs)
 
         # HTTP 연결이 끊겨도 이미 보낸 쓰기의 결과를 확인한 뒤에만 자리를 반환한다.
         return await asyncio.shield(self._track(accept()))
@@ -361,24 +412,27 @@ class CheckRequests:
             raise ResourceReadError("unavailable")
         return await self.ledger.lookup(scope, proposal_id, request_id)
 
-    async def _reserve(self, run: Run, state: CheckState, basis: ProposalEvidence) -> UUID:
+    async def _reserve(
+        self, run: Run, state: CheckState, basis: ProposalEvidence, inputs: CheckInputs
+    ) -> UUID:
         key = state.scope, state.proposal_id, state.request_id
         record = run._recovery_record().model_dump(mode="json")
         until = max(basis.reference_until, basis.proposal.expires_at, basis.reoffer_until)
         await self.expire_decisions()
         # 마지막 대기 중 기한이 지나 회수된 입력으로 새 접수를 만들지 않는다.
-        if self.registry and self.providers.now() >= self.registry.accept_until(
-            state.scope, state.proposal_id
-        ):
+        if self.providers.now() >= self._accept_until(state.scope, state.proposal_id, inputs):
             raise StaleProblem
         self.providers.require_ready(state.scope, state.proposal_id)
         if self._hold_full():
             raise ResourceReadError("unavailable")
         self.room(self.runs, self.pending_count)
         slot = run_capacity().reserve()
-        self._pending[run.id] = state
         uncertain = False
         try:
+            # 먼저 대기 목록에 올리면 등록부가 신규 접수를 복원 대상으로 오인한다.
+            if self.providers.register:
+                self.providers.register(state.scope, state.proposal_id, inputs, False)
+            self._pending[run.id] = state
             try:
                 winner = await self.ledger.reserve(*key, run.id, record, until)
             except CheckConflict:
@@ -404,7 +458,7 @@ class CheckRequests:
             return winner
         finally:
             if not uncertain:
-                self._pending.pop(run.id)
+                self._pending.pop(run.id, None)
             if slot is not None:
                 run_capacity().release(slot)
 
@@ -514,8 +568,33 @@ class CheckRequests:
         read_by: float | None = None,
         listing: _ListKey | None = None,
     ) -> ApprovalCandidate:
+        @asynccontextmanager
+        async def list_slot():
+            # 바깥의 제한 시간이 끝나도 실제 읽기가 끝나기 전까지 키와 자리를 유지한다.
+            assert listing is not None
+            self._inflight.add(listing)
+            try:
+                slots = self._user_slots.setdefault(
+                    state.scope.user_id, asyncio.Semaphore(MAX_USER_LIST_READS)
+                )
+                async with slots, self._list_slots:
+                    if not run.waiting or run.check is not state or run._submission:
+                        raise ResourceReadError("unavailable")
+                    self.providers.require_ready(state.scope, state.proposal_id)
+                    yield
+            finally:
+                self._inflight.remove(listing)
+
         saved = state.candidate
-        inputs = inputs or self.providers.inputs(state.scope, state.proposal_id)
+        if read_by is None:
+            read_by = read_deadline()
+        inputs = inputs or await self.providers.prepared(
+            state.scope,
+            state.proposal_id,
+            restoring=True,
+            read_by=read_by,
+            slot=list_slot() if listing else None,
+        )
         # 유효한 결정을 이미 저장했다면 입력 기한이 지나도 발신 기한까지는 유효하다.
         approved = state.execution and state.execution.candidate == saved
         deadline = inputs.limits.dial_before
@@ -545,20 +624,8 @@ class CheckRequests:
             )
 
         async def read_for_list():
-            # 바깥의 제한 시간이 끝나도 실제 읽기가 끝나기 전까지 키와 자리를 유지한다.
-            assert listing is not None
-            self._inflight.add(listing)
-            try:
-                slots = self._user_slots.setdefault(
-                    state.scope.user_id, asyncio.Semaphore(MAX_USER_LIST_READS)
-                )
-                async with slots, self._list_slots:
-                    if not run.waiting or run.check is not state or run._submission:
-                        raise ResourceReadError("unavailable")
-                    self.providers.require_ready(state.scope, state.proposal_id)
-                    return await read()
-            finally:
-                self._inflight.remove(listing)
+            async with list_slot():
+                return await read()
 
         fresh = await read_with_limit(
             self.providers.now,

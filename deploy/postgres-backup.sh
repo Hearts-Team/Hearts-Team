@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from the Compose directory. Only the disposable container accepts writes.
+# Run in the Compose directory.
 set -euo pipefail
 umask 077
 bucket=${1:?backup bucket}
@@ -23,7 +23,7 @@ if [[ -n ${3:-} ]]; then
   [[ $key =~ ^agent/[a-zA-Z0-9-]+[.]dump$ ]]
 else
   key="agent/$(date -u +%Y-%m-%dT%H%M%SZ)-${work##*.}.dump"
-  # Restoring old run state could repeat an approved action. It also holds conversations.
+  # Do not restore approvals or notification recipients.
   docker exec "$db" pg_dump -U agent -d agent -Fc --lock-wait-timeout=10s --exclude-schema=runtime --exclude-table-data='public.proactivity_*' \
     > "$work/local.dump"
   test -s "$work/local.dump"
@@ -36,7 +36,7 @@ aws s3api get-object --bucket "$bucket" --key "$key" "$work/remote.dump" >/dev/n
 if [[ -f $work/local.dump ]]; then cmp "$work/local.dump" "$work/remote.dump"; fi
 echo "Checking s3://$bucket/$key"
 
-# No host port, persistent volume, credentials or connection to the live database.
+# No host port or live credentials.
 probe=$(docker run -d --network none --memory 256m --cpus 0.5 --log-driver none \
   --tmpfs /var/lib/postgresql/data:rw,size=128m \
   -e POSTGRES_USER=agent -e POSTGRES_DB=agent -e POSTGRES_HOST_AUTH_METHOD=trust \
@@ -44,34 +44,34 @@ probe=$(docker run -d --network none --memory 256m --cpus 0.5 --log-driver none 
 psql_probe() {
   docker exec -i "$probe" psql -X -qAt -v ON_ERROR_STOP=1 -U agent -d agent "$@"
 }
-# The entrypoint's temporary database during init has no TCP listener.
+# Only the ready DB listens on TCP.
 for attempt in {1..60}; do
   if docker exec "$probe" pg_isready -q -h 127.0.0.1 -U agent -d agent; then break; fi
   sleep 1
 done
 psql_probe -c 'CREATE ROLE hearts_keys NOLOGIN; CREATE ROLE hearts_runtime NOLOGIN' </dev/null
-# Do not send COPY data or SQL values to SSM if the archive fails to restore.
+# Keep restore data out of SSM logs.
 docker exec -i "$probe" pg_restore -U agent -d agent --exit-on-error --single-transaction \
   < "$work/remote.dump" 2>/dev/null || { echo 'pg_restore failed' >&2; exit 1; }
 psql_probe <<'SQL'
--- Fail if the archive brought back old approvals. The app owns a fresh schema.
+-- Reject restored runtime state.
 CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 SET ROLE hearts_runtime;
 CREATE TABLE runtime.restore_probe (id integer);
 DROP TABLE runtime.restore_probe;
 RESET ROLE;
--- Legacy dumps may exclude runtime but still revive push tokens and queued prompts.
+-- Old dumps can contain push tokens.
 DO $$
 DECLARE
-  source_table text;
-  has_rows boolean;
+  t text;
+  populated boolean;
 BEGIN
-  FOR source_table IN
+  FOR t IN
     SELECT tablename FROM pg_tables
     WHERE schemaname = 'public' AND starts_with(tablename, 'proactivity_')
   LOOP
-    EXECUTE format('SELECT EXISTS (SELECT FROM public.%I)', source_table) INTO has_rows;
-    IF has_rows THEN RAISE EXCEPTION 'Unexpected proactivity data'; END IF;
+    EXECUTE format('SELECT EXISTS (SELECT FROM public.%I)', t) INTO populated;
+    IF populated THEN RAISE EXCEPTION 'Unexpected proactivity data'; END IF;
   END LOOP;
 END $$;
 SELECT 'schema=' || version_num FROM alembic_version;

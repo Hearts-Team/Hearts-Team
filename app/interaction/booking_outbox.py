@@ -5,17 +5,20 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 import sqlalchemy as sa
+from psycopg import Error as PsycopgError
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.contracts import PushNotification, Scope
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import HandoffKey, HandoffReceipt
 from app.proactivity.store import Store, _insert, _owned, _owner, accepted_devices, devices, pushes
+from app.runtime.check_store import CheckConflict, CheckCorrupt
 
 from .apns import APNs, InvalidDevice
 from .fcm import FCM
 
 log = logging.getLogger(__name__)
+_STORAGE_ERRORS = (ResourceReadError, SQLAlchemyError, PsycopgError, TimeoutError, ConnectionError)
 
 
 class BookingOutbox:
@@ -25,6 +28,7 @@ class BookingOutbox:
         self.store, self.engine = store, engine
         self.senders = senders
         self.current = None
+        self.pending_views = None
         self.changed = asyncio.Event()
 
     def _accepted(self, item):
@@ -104,24 +108,49 @@ class BookingOutbox:
         self.changed.set()
         return HandoffReceipt(key=key, status="accepted", lookup_until=self.lookup_until)
 
+    def _latest_result(self, item):
+        with self.engine.connect() as conn:
+            return (
+                conn.scalar(
+                    sa.select(sa.func.max(pushes.c.result_version)).where(
+                        _owned(pushes, item.scope),
+                        pushes.c.kind == "result",
+                        pushes.c.reference_id == item.push.reference_id,
+                    )
+                )
+                == item.result_version
+            )
+
+    async def _deliverable(self, item):
+        # 토큰이 나중에 등록되거나 연결이 회복된 시점에도 유효한 안내만 보낸다.
+        push = item.push
+        if push.kind == "proposal":
+            return self.current is not None and await self.current(item.scope, push.reference_id)
+        if push.kind == "approval":
+            if self.pending_views is None:
+                return False
+            return any(
+                view.approval.approval_id == push.reference_id
+                for view in await self.pending_views(item.scope)
+            )
+        return await asyncio.to_thread(self._latest_result, item)
+
     async def _flush(self):
         # 단일 워커에서 한 기기의 실패로 이미 접수된 다른 기기에 다시 보내지 않는다.
         queue = await asyncio.to_thread(self.store.unsent_pushes)
         for item in queue:
-            if item.push.kind == "proposal" and self.current:
-                try:
-                    if not await self.current(item.scope, item.push.reference_id):
-                        continue
-                except ResourceReadError:
-                    # 이 사용자의 일정만 나중에 확인한다. 다른 알림의 기한은 계속 흐른다.
-                    log.warning("제안 원본을 읽을 수 없어 해당 알림을 보류했습니다.")
-                    continue
             registered = [
                 device
                 for device in await asyncio.to_thread(self.store.devices, item.scope)
                 if device.push_token
             ]
             if not registered:
+                continue
+            try:
+                if not await self._deliverable(item):
+                    continue
+            except (CheckConflict, CheckCorrupt, *_STORAGE_ERRORS):
+                log.warning("원본을 읽을 수 없어 해당 알림을 보류했습니다.")
                 continue
             accepted = await asyncio.to_thread(self._accepted, item)
             pending = False
@@ -154,7 +183,7 @@ class BookingOutbox:
             self.changed.clear()
             try:
                 await self._flush()
-            except (ResourceReadError, SQLAlchemyError):
+            except _STORAGE_ERRORS:
                 log.warning("푸시 저장소를 확인하지 못했습니다.")
             try:
                 await asyncio.wait_for(self.changed.wait(), timeout=30)

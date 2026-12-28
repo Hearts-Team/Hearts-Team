@@ -50,7 +50,7 @@ print(decision.model_dump_json(exclude_none=True))
 | 신규 | `PUT /api/devices/{device_id}` | `DeviceRegistration` | 204. 설치별 UUID, 플랫폼과 선택적 토큰 등록 |
 | 신규 | `DELETE /api/devices/{device_id}` | 없음 | 204. 로그아웃, 수신 철회 시 해제 |
 | 신규 | `POST /api/notifications` | `IncomingNotification` | 202 `{"event_id":"<UUID>","proposal_ids":[]}`. 제안 ID 목록은 비어 있을 수 있음 |
-| 신규 | `GET /api/proposals` | 없음 | 200. 원본과 기한이 유효한 본인의 `Proposal[]` |
+| 신규 | `GET /api/proposals` | 없음 | 200. 원본과 기한이 유효하고 보류·해결되지 않은 본인의 `Proposal[]` |
 | 신규 | `GET /api/proposals/{proposal_id}` | 없음 | 200 `Proposal` |
 | 신규 | `POST /api/proposals/{proposal_id}/check` | `ProposalCheck` | 202 `{"run_id":"<UUID>"}`. `GET /api/runs/{run_id}`로 조회 |
 | 신규 | `GET /api/pending` | 없음 | 200. 버전 2는 `BookingApprovalView[]`, 기존 형식은 `BookingApproval[]`. 현재 사용자의 유효한 예약 승인만 반환 |

@@ -14,6 +14,7 @@ from weakref import WeakValueDictionary
 
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, HTTPException, Request
+from psycopg import Error as PsycopgError
 from pydantic import BaseModel
 
 from app.contracts import (
@@ -47,6 +48,14 @@ from .inquiry import InquiryResources
 from .phone import PhoneService
 
 logger = logging.getLogger(__name__)
+_REVIEW_ERRORS = (
+    ResourceReadError,
+    sa.exc.SQLAlchemyError,
+    PsycopgError,
+    ValueError,
+    TimeoutError,
+    ConnectionError,
+)
 
 
 def now() -> datetime:
@@ -73,6 +82,8 @@ async def _match(agenda: Agenda, body: IncomingNotification) -> list[AgendaEntry
     matches = []
     titles = []
     for item in await agenda.entries(after=now()):
+        if not item.inquiry:
+            continue
         title = _text(item.title)
         if title and title in excerpt:
             if any(title in previous or previous in title for previous in titles):
@@ -82,8 +93,18 @@ async def _match(agenda: Agenda, body: IncomingNotification) -> list[AgendaEntry
             matches.append(item)
             titles.append(title)
     if not matches:
-        raise HTTPException(422, "본인 일정을 먼저 저장하거나 calendar_event_id를 지정하세요.")
+        raise HTTPException(
+            422, "문의처와 희망 시간이 있는 본인 일정 또는 calendar_event_id를 확인하세요."
+        )
     return matches
+
+
+def _available(windows, events, at):
+    return tuple(
+        slot
+        for slot in windows
+        if at < slot.start and not any(overlaps(slot, event.window) for event in events)
+    )
 
 
 async def _receipt(
@@ -98,12 +119,7 @@ async def _receipt(
     current, events = await agenda.context(item.event_id, item.inquiry.windows)
     if current.revision != item.revision:
         raise HTTPException(409, "문의할 일정이 바뀌었습니다.")
-    slots = tuple(
-        slot
-        for slot in item.inquiry.windows
-        if at < slot.start and not any(overlaps(slot, event.window) for event in events)
-    )
-    if not slots:
+    if not _available(item.inquiry.windows, events, at):
         raise HTTPException(422, "일정과 겹치지 않는 미래의 희망 시간을 등록하세요.")
     return Receipt(
         event_id=uuid5(notification_id, str(item.event_id)),
@@ -112,7 +128,7 @@ async def _receipt(
         occurred_at=min(at, occurred),
         calendar_id=item.event_id,
         revision=item.revision,
-        periods=Periods(original=item.window, windows=slots),
+        periods=Periods(original=item.window, windows=item.inquiry.windows),
         review_at=at,
         # 제안의 마지막 참조일과 늦게 들어오는 통화 결과 재조회 기간을 모두 포함한다.
         expires_at=end.astimezone(UTC) + timedelta(days=1, hours=2),
@@ -137,6 +153,8 @@ class Booking:
         self._locks: WeakValueDictionary[Scope, asyncio.Lock] = WeakValueDictionary()
         self.providers = CheckProviders(
             inputs=self.registry.lookup,
+            load=self._load,
+            register=self._register,
             now=now,
             model_mode=default_mode(),
             execution=ExecutionProviders(bind=self._bind, ready=self._ready),
@@ -165,70 +183,89 @@ class Booking:
             and phone.resources.authorize(action, resource_id, target)
         )
 
-    async def _register(self, rows, *, restoring=False):
-        for row in rows:
-            if not restoring and (row.proposal_expires <= now() or row.resolved_at):
-                continue
-            owner = Scope(user_id=row.user_id, assistant_id=row.assistant_id)
-            try:
-                self.registry.lookup(owner, row.proposal_id)
-                continue
-            except ProposalNotRegistered:
-                pass
-            agenda = Agenda(self.storage.store, owner)
-            receipt = Receipt.read(row)
-            resources = InquiryResources(
-                agenda,
-                owner,
-                receipt,
-                row.proposal_expires,
-                row.conflict_event_id,
-                row.conflict_revision,
-                now,
-            )
-            # 원본을 지운 뒤에도 이미 발신한 통화는 원래 작업 ID로 결과만 조회할 수 있다.
-            numbers = frozenset()
-            try:
-                item = await agenda.get(receipt.calendar_id)
-            except ResourceReadError as exc:
-                if exc.code != "not_found":
-                    raise
-            else:
-                if item.revision == receipt.revision and item.inquiry:
-                    numbers = frozenset({item.inquiry.phone_number})
-            phone = KatBookingPhone(self.phone, owner, resources, inquiry_numbers=numbers, now=now)
-            inputs = CheckInputs(
-                proposals=self.proposals,
-                resources=resources,
-                calendar=resources,
-                phone=phone,
-                permissions=tuple,
-                limits=resources.limits,
-                current=resources.current,
-            )
-            self.registry.register(owner, row.proposal_id, inputs, expires_at=row.proposal_expires)
-            self._phones[owner, resources.refs.contact_ref] = phone
+    async def _source(self, owner: Scope, proposal_id: UUID) -> InquiryResources:
+        try:
+            rows = await asyncio.to_thread(self.store.sources, owner, proposal_id=proposal_id)
+        except sa.exc.SQLAlchemyError:
+            raise ResourceReadError("unavailable") from None
+        if not rows:
+            raise ProposalNotRegistered
+        (row,) = rows
+        return InquiryResources(
+            Agenda(self.storage.store, owner),
+            owner,
+            Receipt.read(row),
+            row.proposal_expires,
+            row.conflict_event_id,
+            row.conflict_revision,
+            now,
+        )
+
+    async def _load(self, owner: Scope, proposal_id: UUID) -> CheckInputs:
+        resources = await self._source(owner, proposal_id)
+        # 원본이 없어도 이미 발신한 통화는 작업 ID로 결과를 재조회할 수 있다.
+        receipt = resources.receipt
+        numbers = frozenset()
+        try:
+            item = await resources.agenda.get(receipt.calendar_id)
+        except ResourceReadError as exc:
+            if exc.code != "not_found":
+                raise
+        else:
+            if item.revision == receipt.revision and item.inquiry:
+                numbers = frozenset({item.inquiry.phone_number})
+        phone = KatBookingPhone(self.phone, owner, resources, inquiry_numbers=numbers, now=now)
+        return CheckInputs(
+            proposals=self.proposals,
+            resources=resources,
+            calendar=resources,
+            phone=phone,
+            permissions=tuple,
+            limits=resources.limits,
+            current=resources.current,
+        )
+
+    def _register(
+        self, owner: Scope, proposal_id: UUID, inputs: CheckInputs, restoring: bool
+    ) -> None:
+        # 복원한 입력은 기존 실행에만 쓴다. 대기·재조회가 끝나면 다음 복구에 자리를 돌려준다.
+        self.registry.register(owner, proposal_id, inputs, expires_at=now() if restoring else None)
+        self._phones[owner, inputs.resources.refs.contact_ref] = inputs.phone
 
     async def current(self, owner: Scope, proposal_id: UUID) -> bool:
+        # 목록·상세·푸시는 조회 전용이다. 실행 등록 공간이 가득 차도 판단할 수 있다.
         try:
-            inputs = self.registry.lookup(owner, proposal_id)
-        except ProposalNotRegistered:
-            return False
-        return inputs.current is not None and await inputs.current()
+            resources = await self._source(owner, proposal_id)
+            if not await resources.current():
+                return False
+            evidence = await self.proposals.inspect(owner, proposal_id)
+            return evidence.state == "active" and evidence.hold_state == "clear"
+        except ResourceReadError as exc:
+            if exc.code in ("not_found", "revoked"):
+                return False
+            raise
 
     async def _evaluate(self, owner: Scope, receipt: Receipt) -> None:
         original = receipt.periods.original
         agenda = Agenda(self.storage.store, owner)
         try:
             item, events = await agenda.context(
-                receipt.calendar_id, (original,) if original else ()
+                receipt.calendar_id, receipt.periods.windows + ((original,) if original else ())
             )
         except ResourceReadError as exc:
             if exc.code != "not_found":
                 raise
             item = None
         next_time = None
-        if item and item.revision == receipt.revision and receipt.periods.windows[0].start > now():
+        if item and item.revision == receipt.revision:
+            # 재기동 사이 지나간 구간이나 다른 일정이 차지한 구간은 제시하지 않는다.
+            at = now()
+            slots = _available(receipt.periods.windows, events, at)
+            if not slots:
+                last = receipt.periods.windows[-1].start
+                retry = min(last, at + timedelta(minutes=5)) if at < last else None
+                await asyncio.to_thread(self.store.reviewed, owner, receipt, retry)
+                return
             facts = NotificationFacts(
                 subject=item.title,
                 starts_at=original.start if original else None,
@@ -251,14 +288,12 @@ class Booking:
                 if original
                 else None
             )
-            next_time = self.proposals.review_at(facts, receipt.periods.windows[0].start)
+            next_time = self.proposals.review_at(facts, slots[0].start)
             if next_time is None:
-                await self.proposals.evaluate_calendar(
-                    event, calendar, until=receipt.periods.windows[0].start
-                )
-                rows = await asyncio.to_thread(self.store.sources, owner, (receipt.event_id,))
-                await self._register(rows)
-                self.outbox.changed.set()
+                periods = Periods(original=original, windows=slots)
+                if await asyncio.to_thread(self.store.prepare_offer, owner, receipt, periods):
+                    await self.proposals.evaluate_calendar(event, calendar, until=slots[0].start)
+                    self.outbox.changed.set()
         await asyncio.to_thread(self.store.reviewed, owner, receipt, next_time)
 
     async def receive(self, owner: Scope, notice: IncomingNotification) -> Received:
@@ -285,7 +320,6 @@ class Booking:
             rows = await asyncio.to_thread(
                 self.store.sources, owner, tuple(r.event_id for r in receipts)
             )
-            await self._register(rows)
             return Received(event_id=nid, proposal_ids=[row.proposal_id for row in rows])
 
     async def review_due(self):
@@ -293,18 +327,30 @@ class Booking:
             try:
                 async with self._locks.setdefault(owner, asyncio.Lock()):
                     await self._evaluate(owner, receipt)
-            except (ResourceReadError, sa.exc.SQLAlchemyError, ValueError):
+            except _REVIEW_ERRORS:
                 logger.warning("예약 제안 재확인을 연기했습니다.")
                 await asyncio.to_thread(
                     self.store.reviewed, owner, receipt, now() + timedelta(minutes=1)
                 )
+
+    @asynccontextmanager
+    async def delivering(self, checks):
+        # 이전 실행 복원이 끝난 뒤부터 전송한다. 종료 시에는 승인 검증보다 워커를 먼저 닫는다.
+        self.outbox.pending_views = checks.pending_views
+        workers = [asyncio.create_task(self.run()), asyncio.create_task(self.outbox.run())]
+        try:
+            yield
+        finally:
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
 
     async def run(self):
         while True:
             try:
                 await self.review_due()
                 await asyncio.to_thread(self.store.cleanup)
-            except (sa.exc.SQLAlchemyError, ValueError):
+            except _REVIEW_ERRORS:
                 logger.warning("예약 알림 저장소를 확인하지 못했습니다.")
             await asyncio.sleep(30)
 
@@ -334,14 +380,7 @@ async def running(storage: Storage, phone: PhoneService | None):
         outbox = BookingOutbox(store, engine, senders)
         booking = Booking(storage, store, outbox, phone)
         outbox.current = booking.current
-        await booking._register(await asyncio.to_thread(store.sources), restoring=True)
-        workers = [asyncio.create_task(booking.run()), asyncio.create_task(outbox.run())]
-        try:
-            yield booking
-        finally:
-            for worker in workers:
-                worker.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
+        yield booking
 
 
 router = APIRouter(

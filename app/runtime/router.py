@@ -1,7 +1,7 @@
 """개발용 단일 프로세스의 Agent 실행 API."""
 
 import asyncio
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Annotated
@@ -80,7 +80,8 @@ async def lifespan(app: FastAPI):
         try:
             if checks:
                 checks.start()
-            yield {"runs": runs, "storage": storage, "checks": checks, "booking": booking}
+            async with booking.delivering(checks) if booking else nullcontext():
+                yield {"runs": runs, "storage": storage, "checks": checks, "booking": booking}
         finally:
             if checks:
                 await checks.close()

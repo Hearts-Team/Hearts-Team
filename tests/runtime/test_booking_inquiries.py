@@ -185,7 +185,7 @@ def test_shared_inquiry_from_notification_to_recovered_result(proxy, live, keywo
             "request_id": str(uuid4()),
             "source": "notification",
             "occurred_at": datetime.now(UTC).isoformat(),
-            "excerpt": keyword,
+            "excerpt": keyword if deadline else keyword + "과 발표 준비 시간이 겹칩니다.",
         }
         url = "/api/notifications"
         assert client.post(url, json=notice).status_code == 401
@@ -577,3 +577,50 @@ def test_same_request_and_title_deliver_only_to_own_devices(proxy, live):
                 == 404
             )
         assert not kat.events
+
+
+@pytest.mark.runtime_db
+def test_deferred_offer_freezes_only_still_available_slots(proxy, live, monkeypatch):
+    start = datetime.now(UTC).replace(microsecond=0)
+    clock = start
+    monkeypatch.setattr(booking, "now", lambda: clock)
+    first = start + timedelta(days=4)
+    windows = [
+        {
+            "start": (first + timedelta(hours=i)).isoformat(),
+            "end": (first + timedelta(hours=i, minutes=30)).isoformat(),
+        }
+        for i in range(3)
+    ]
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        device = str(uuid4())
+        client.put(
+            "/api/devices/" + device, headers=owner, json={"platform": "android"}
+        ).raise_for_status()
+        plan = {
+            "title": "목공 강좌",
+            "deadline": (first + timedelta(days=2)).isoformat(),
+            "inquiry": {"destination": "시험 공방", "phone_number": NUMBER, "windows": windows},
+        }
+        client.put(f"/api/calendar/events/{uuid4()}", headers=owner, json=plan).raise_for_status()
+        notice = _notice(device, "목공 강좌")
+        result = (
+            client.post("/api/notifications", headers=owner, json=notice).raise_for_status().json()
+        )
+        assert result["proposal_ids"] == []
+        client.put(
+            f"/api/calendar/events/{uuid4()}",
+            headers=owner,
+            json={"title": "다른 일정", "window": windows[1]},
+        ).raise_for_status()
+    clock = first + timedelta(minutes=35)
+    with shared_client(proxy) as client:
+        service = client.app_state["booking"]
+        client.portal.call(service.review_due)
+        (record,) = client.get("/api/proposals", headers=owner).raise_for_status().json()
+        assert datetime.fromisoformat(record["expires_at"]) <= first + timedelta(hours=2)
+        (scope,) = live[0].owners
+        (receipt,) = service.store.receive(scope, UUID(result["event_id"]))
+        assert [w.start for w in receipt.periods.windows] == [first + timedelta(hours=2)]
+        assert not live[1].events

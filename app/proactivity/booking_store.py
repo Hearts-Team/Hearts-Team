@@ -85,6 +85,28 @@ class BookingStore(Store):
                 )
             return list(items)
 
+    def prepare_offer(self, owner: Scope, item: Receipt, periods: Periods) -> bool:
+        """최초 제안을 만들 때만 가능 시간을 고정한다. 재시작·중복 접수로 승인 조건을 바꾸지 않는다."""
+        with self._turn(owner) as conn:
+            offered = (
+                sa.select(proposals.c.proposal_id)
+                .where(_owned(proposals, owner), proposals.c.event_id == item.event_id)
+                .exists()
+            )
+            return (
+                conn.execute(
+                    receipts.update()
+                    .where(
+                        _owned(receipts, owner),
+                        receipts.c.event_id == item.event_id,
+                        receipts.c.review_at == item.review_at,
+                        ~offered,
+                    )
+                    .values(periods=periods.model_dump(mode="json"))
+                ).rowcount
+                == 1
+            )
+
     def due(self) -> list[tuple[Scope, Receipt]]:
         with self._engine.connect() as conn:
             now = self._now()
@@ -111,7 +133,11 @@ class BookingStore(Store):
                 .values(review_at=next_time)
             )
 
-    def sources(self, owner: Scope | None = None, events: tuple[UUID, ...] = ()):
+    def sources(
+        self, owner: Scope, events: tuple[UUID, ...] = (), *, proposal_id: UUID | None = None
+    ):
+        if not events and proposal_id is None:
+            return []
         r, p = receipts.c, proposals.c
         joined = receipts.join(
             proposals,
@@ -129,13 +155,10 @@ class BookingStore(Store):
                 p.resolved_at,
             )
             .select_from(joined)
-            .where(r.expires_at > self._now())
+            .where(_owned(receipts, owner), r.expires_at > self._now())
         )
-        if owner:
-            query = query.where(_owned(receipts, owner))
-        else:
-            # 복원 시 새 접수와 결과 재조회가 가능한 제안만 등록한다.
-            query = query.where(p.expires_at > self._now() - timedelta(hours=2))
+        if proposal_id is not None:
+            query = query.where(p.proposal_id == proposal_id)
         if events:
             query = query.where(r.event_id.in_(events))
         with self._engine.connect() as conn:

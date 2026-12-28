@@ -1,6 +1,8 @@
 """본인이 저장한 수신처에 승인한 시간만 문의한다. 일반 KAT 대화로 예약 확정을 허용하지 않는다."""
 
 import asyncio
+import hmac
+import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -109,9 +111,14 @@ class KatBookingPhone:
         self.service = service
         self.owner = owner
         self.resources = resources
-        self.numbers = frozenset(normalize(n) for n in inquiry_numbers)
+        # 등록부에는 발신 시 원본과 일치하는지 확인할 비교값만 둔다.
+        self._key = secrets.token_bytes(32)
+        self._contacts = frozenset(self._tag(normalize(n)) for n in inquiry_numbers)
         self.now = now
         self._bindings: dict[UUID, _Binding] = {}
+
+    def _tag(self, number: str) -> bytes:
+        return hmac.digest(self._key, number.encode(), "sha256")
 
     async def assess(self, scope: Scope, requirements: CallRequirements) -> CallSupport:
         if scope != self.owner:
@@ -119,7 +126,7 @@ class KatBookingPhone:
         settings = self.service.client.settings if self.service else None
         req = requirements
         if not (
-            self.numbers
+            self._contacts
             and settings
             and settings.result_url
             and settings.result_secret
@@ -294,7 +301,7 @@ class KatBookingPhone:
         number = normalize(contact.phone_number)
         if (
             (contact.branch_ref, contact.contact_ref) != (req.branch_ref, req.contact_ref)
-            or number not in self.numbers
+            or self._tag(number) not in self._contacts
             or inspected.checked_at > self.now()
         ):
             return None

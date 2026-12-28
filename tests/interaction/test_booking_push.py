@@ -11,10 +11,12 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from psycopg import OperationalError
 
 from app.contracts import PushNotification
 from app.interaction import apns
 from app.interaction.apns import APNs
+from app.runtime.check_store import CheckConflict, CheckCorrupt
 
 TOKEN = "ab" * 32
 PREFIX = "HEARTS_APNS_"
@@ -311,7 +313,10 @@ def test_android_uses_project_and_short_lived_credentials(tmp_path, monkeypatch,
         FCM.from_env()
 
 
-def test_unavailable_source_does_not_block_other_users(tmp_path):
+@pytest.mark.parametrize(
+    "failure", [None, OperationalError, CheckConflict, CheckCorrupt, TimeoutError]
+)
+def test_unavailable_source_does_not_block_other_users(tmp_path, failure):
     import sqlalchemy as sa
 
     from app.contracts import DeviceRegistration, Scope
@@ -332,6 +337,8 @@ def test_unavailable_source_does_not_block_other_users(tmp_path):
 
     async def check(scope, _pid):
         if scope == owners[0]:
+            if failure:
+                raise failure()
             raise ResourceReadError("unavailable")
         return True
 
@@ -354,6 +361,54 @@ def test_unavailable_source_does_not_block_other_users(tmp_path):
         await out._flush()
         assert sent == [("cd" * 32, refs[1])]
         assert [s.scope for s in store.unsent_pushes()] == owners[:1]
+
+    try:
+        asyncio.run(run())
+    finally:
+        engine.dispose()
+
+
+def test_token_added_after_approval_receives_only_the_latest_result(tmp_path):
+    from types import SimpleNamespace
+
+    import sqlalchemy as sa
+
+    from app.contracts import DeviceRegistration, Scope
+    from app.interaction.booking_outbox import BookingOutbox
+    from app.proactivity.store import Store, metadata
+
+    engine = sa.create_engine("sqlite:///" + str(tmp_path / "late.db"))
+    metadata.create_all(engine)
+    store = Store(engine)
+    owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+    device = uuid4()
+    expires = datetime.now(UTC) + timedelta(minutes=10)
+    result = PushNotification(kind="result", reference_id=uuid4(), expires_at=expires)
+    approval = PushNotification(kind="approval", reference_id=uuid4(), expires_at=expires)
+    current = PushNotification(kind="approval", reference_id=uuid4(), expires_at=expires)
+    sent = []
+
+    class Sender:
+        async def send(self, token, push):
+            sent.append(push.reference_id)
+            return True
+
+    async def pending(scope):
+        assert scope == owner
+        return [SimpleNamespace(approval=SimpleNamespace(approval_id=current.reference_id))]
+
+    async def run():
+        out = BookingOutbox(store, engine, {"ios": Sender()})
+        out.pending_views = pending
+        store.register_device(owner, device, DeviceRegistration(platform="ios"))
+        for push, version in ((approval, None), (result, 1), (result, 2), (current, None)):
+            await out.submit(owner, push, result_version=version)
+        await out._flush()
+        assert not sent
+        store.register_device(owner, device, DeviceRegistration(platform="ios", push_token=TOKEN))
+        await out._flush()
+        await out._flush()
+        assert len(sent) == 2 and set(sent) == {result.reference_id, current.reference_id}
 
     try:
         asyncio.run(run())

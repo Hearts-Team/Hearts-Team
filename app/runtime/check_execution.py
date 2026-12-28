@@ -369,7 +369,9 @@ async def restore_execution(run: "Run") -> None:
     if state.phone.entered_at and not state.finished and not state.cancelled and not run.waiting:
         # 승인 당시의 원본 참조가 사라졌으면 새 입력으로 기존 그래프를 재개할 수 없다.
         try:
-            inputs = run.checks.providers.inputs(run.check.scope, run.check.proposal_id)
+            inputs = await run.checks.providers.prepared(
+                run.check.scope, run.check.proposal_id, restoring=True
+            )
             action = resolve_action_ref(state, inputs)
         except (ResourceReadError, StaleProblem, TimeoutError, ConnectionError, ValueError):
             # 이미 진입한 작업만 종료 후 원본 대조 경로에서 확인한다.

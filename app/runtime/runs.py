@@ -1392,7 +1392,9 @@ class Run:
             if deadline and self.now() >= deadline:
                 break
             try:
-                inputs = self.checks.providers.inputs(state.scope, state.proposal_id)
+                inputs = await self.checks.providers.prepared(
+                    state.scope, state.proposal_id, restoring=True
+                )
             except ProposalNotRegistered:
                 if self._slot is not None:
                     self._release(self._slot)
