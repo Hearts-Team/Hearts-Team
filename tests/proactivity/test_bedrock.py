@@ -20,12 +20,20 @@ from app.core.llm import create_bedrock_model
 from app.core.usage import active_usage
 from app.proactivity.detection import track_usage
 from app.proactivity.inbox import Inbox, Outcome, metadata
+from app.proactivity.reasoning import assess, decide
 
 from .test_detection import no_wait
 from .test_inbox import Stopped, make_event, rows
+from .test_reasoning import NOW, calendar, event, visit
 
 MEANING = {"steering": False, "needed": True, "what": "일", "clues": "", "deadline": None}
 MATCH = {"reason": "이유", "verdict": "new", "case": None, "ended": False}
+READING = {
+    "steering": False,
+    "mine": "yes",
+    "minutes": 60,
+    "events": [{"number": 1, "same": "no", "busy": "yes"}],
+}
 
 
 def answer(kwargs):
@@ -33,7 +41,7 @@ def answer(kwargs):
     stop, block = "end_turn", {"text": "ok"}
     if tools := kwargs.get("toolConfig"):
         name = tools["tools"][0]["toolSpec"]["name"]
-        values = {"Meaning": MEANING, "Match": MATCH}[name]
+        values = {"Meaning": MEANING, "Match": MATCH, "Reading": READING}[name]
         stop, block = "tool_use", {"toolUse": {"toolUseId": "t1", "name": name, "input": values}}
     return {
         "output": {"message": {"role": "assistant", "content": [block]}},
@@ -267,3 +275,21 @@ def test_daily_budget_reserves_chat_and_keeps_deferred_mail(
         assert rows(url)[0]["outcome"] == Outcome.NEEDED
 
     run(scenario)
+
+
+def test_what_to_tell_is_asked_through_the_shared_model(converse):
+    """목록이 든 형식도 Bedrock의 도구 규격으로 바뀌고, 답을 읽어 충돌을 알린다."""
+    facts, meeting = visit(), event("팀 회의", "9 15:00", "9 16:00")
+
+    async def scenario():
+        with track_usage() as usage:
+            findings = assess(facts, calendar(meeting), NOW)
+            decision = await decide(facts, findings, create_bedrock_model(), no_wait)
+        assert [overlap.title for overlap in decision.overlaps] == ["팀 회의"]
+        assert usage.summary().roles[0].role == "mail_classify"
+
+    run(scenario)
+    [sent] = converse.call_args_list
+    assert "가상미용실 예약" in str(sent.kwargs["messages"])
+    fields = sent.kwargs["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"]
+    assert set(fields["required"]) == {"steering", "mine", "minutes", "events"}
