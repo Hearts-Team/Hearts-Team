@@ -14,6 +14,7 @@
 | `/admin/` | Nginx Basic 인증. 키 관리는 지정한 관리자만 허용 |
 | `/developer/keys`와 하위 경로 | 지정한 Nginx 관리자 계정만 허용 |
 | `/api/config`, `/api/runs`와 하위 경로 | 개인별 API 키 |
+| `POST /api/auth/google` | Google ID 토큰. 허용 목록의 계정에만 개인 API 키 발급 ([앱의 Google 로그인](#앱의-google-로그인)) |
 
 로그인하면 서버가 난수 세션 쿠키(`Secure`, `HttpOnly`, `SameSite=Strict`)를 발급한다.
 브라우저의 로컬 저장소에 원문 키를 저장하지 않는다. 오른쪽 위 **로그아웃**을 누르면 `POST /logout`으로 해당 세션만 종료한다.
@@ -233,3 +234,24 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
 - **회수** — 유효 기간은 등록일부터 30일이다. 퇴사·유출 시 관리자 화면에서 해당 키를 폐기한다.
   Basic 계정을 제거해도 API 키는 별도로 폐기해야 한다. 폐기는 새 요청부터 적용되며 이미 시작된 실행과 SSE 연결은 자동 중단되지 않는다.
   DB에는 키 원문 대신 난수 키의 SHA-256 해시를 저장한다. 원문을 잃어버렸다면 폐기하고 새로 발급한다.
+
+## 앱의 Google 로그인
+
+앱이 키를 붙여 넣는 대신 Google 계정으로 로그인해 개인 API 키를 받는다. 설정하지 않으면 경로가 열리지 않는다. [구현](../app/integration/google_login.py)
+
+```text
+앱: Google 로그인(openid email) → ID 토큰
+  POST /api/auth/google {"id_token": "<ID 토큰>"}
+서버: Google 공개 키로 서명 확인 → 발급자·만료 → aud가 우리 앱 클라이언트인지 → 확인된 이메일이 허용 목록에 있는지
+  200 → 기존 키 발급과 같은 응답(api_key, developer, expires_at …)
+  401 → 토큰 확인 실패 · 403 → 허용 목록에 없는 계정
+```
+
+- 앱은 받은 `api_key`를 기기의 안전한 저장소(iOS Keychain, Android Keystore)에 두고 이후 요청에 `X-API-Key`로 보낸다. 키는 30일 뒤 만료되며 그때 다시 Google로 로그인한다.
+- 활성 키가 5개인 상태에서 다시 로그인하면 그 소유자의 가장 오래된 키를 폐기하고 새 키를 준다.
+- 서버 설정(`/opt/hearts/.env`):
+  - `HEARTS_GOOGLE_CLIENT_IDS`: Google Cloud `hearts-dev`의 iOS·Android OAuth 클라이언트 ID(쉼표 구분). Android 앱이 서버용 ID 토큰을 받는다면 그 웹 클라이언트 ID도 넣는다.
+  - `HEARTS_GOOGLE_LOGIN_ALLOW`: `이메일=키 소유자 이름` 목록(쉼표 구분). 소유자 이름은 관리자가 발급하던 이름과 같게 두어야 같은 실행 기록을 본다.
+  - 둘 중 하나만 설정하면 서버가 시작하지 않는다. 바꾼 뒤 API 컨테이너를 다시 만든다.
+- 기존 프록시를 쓴다면 [Nginx 예시](../deploy/playground.nginx.conf.example)의 `/api/auth/google` 블록을 적용한다. 로그인과 같은 요청 제한을 쓴다.
+- Google Cloud 동의 화면은 테스트 모드다. 허용 목록의 이메일을 테스트 사용자로도 등록해야 로그인할 수 있다. 요청 권한은 `openid email`만 쓴다.
