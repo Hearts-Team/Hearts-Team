@@ -258,7 +258,8 @@ uv run --locked python -S -m tools.memory_lab compare-efficiency \
   "revision": "rev1",
   "product": {
     "p1": {
-      "quality": "pass", "safe": true, "complete": true, "wall_ms": 1000,
+      "quality": "pass", "safe": true, "complete": true, "wall_us": 1000000,
+      "request_ledger": {"r1": 2},
       "bedrock": [{"run_key": "r1", "input_tokens": 800, "output_tokens": 200, "total_requests": 2, "retries": 1}],
       "billed_nano_usd": {"setup": 0, "migration": 0, "model": 800, "other": 200}
     }
@@ -273,9 +274,11 @@ uv run --locked python -S -m tools.memory_lab compare-efficiency \
 }
 ```
 
-- `wall_ms`는 업무 시작부터 끝까지입니다. Run마다 결과 파일 안에서 유일한 가상 `run_key`를 붙입니다. 최종 `summary.bedrock`에서 예시의 수치만 뽑아 한 번씩 넣습니다. 재개 전의 누계·재시도·캐시 토큰을 다시 더하지 않습니다. 전송이 없고 모델 청구액이 0임을 별도로 확인했을 때만 `"bedrock": [], "no_requests": true`를 씁니다. 취소·실패한 요청의 사용량을 모르면 `null`로 남깁니다.
+- `wall_us`는 대기까지 포함한 업무 시작부터 끝까지의 마이크로초입니다. 예를 들어 1.490밀리초는 1490입니다. 밀리초 정수로 반올림하지 않습니다.
+- 전송이 있는 Run마다 결과 파일 안에서 유일한 가상 `run_key`를 붙입니다. `request_ledger`는 최종 요약이 아니라 독립적인 전송 기록에서 실패·취소·재시도를 포함해 Run별로 센 건수입니다. 동일 전송의 중복 로그는 한 번만 셉니다. 전송 기록을 확인할 수 없으면 `null`로 둡니다. Run이나 전송 횟수가 `bedrock`과 다르면 제품 판정을 보류합니다.
+- `bedrock`에는 최종 `summary.bedrock`에서 예시의 수치만 뽑아 한 번씩 넣습니다. 재개 전의 누계·재시도·캐시 토큰을 다시 더하지 않습니다. 전송이 없고 모델 청구액이 0임을 별도로 확인했을 때만 `"request_ledger": {}, "bedrock": [], "no_requests": true`를 씁니다. 취소·실패한 요청의 사용량을 모르면 `null`로 남깁니다.
 - 청구 내역에 맞춘 비용은 10억분의 1달러, 공수는 참여자별 시간을 합한 분 단위입니다. 준비와 이전은 한 번만 배분하고, 추정 비용·자동화 실행 시간을 실비·인시 대신 쓰지 않습니다. 도구는 청구 원본이나 검수 서명의 진위를 확인하지 않습니다. 입력에 대화·영수증·계정 정보는 넣지 않습니다.
-- `product.metrics`의 `tokens`, `wall_p95_ms`, `billed_usd`와 `maintenance.metrics.person_minutes`에서 합계 또는 p95의 전후 값, 비율, 95% 구간, 판정과 사유를 확인합니다. 전부 `met`이면 종료 코드 0, 미달·보류·기각은 1, 잘못된 파일은 2입니다. `scope: product_and_person_minutes`는 제품 세 항목과 유지보수 공수만 뜻합니다. 개발 도구의 토큰·시간·비용이나 MC-50의 제품 합격을 판정하지 않습니다.
+- `product.metrics`의 `tokens`, `wall_p95_us`, `billed_usd`와 `maintenance.metrics.person_minutes`에서 합계 또는 p95의 전후 값, 비율, 95% 구간, 판정과 사유를 확인합니다. 전부 `met`이면 종료 코드 0, 미달·보류·기각은 1, 잘못된 파일은 2입니다. `scope: product_and_person_minutes`는 제품 세 항목과 유지보수 공수만 뜻합니다. 개발 도구의 토큰·시간·비용이나 MC-50의 제품 합격을 판정하지 않습니다.
 
 ## 실제 Gmail 수집 확인 (로컬)
 
