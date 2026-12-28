@@ -262,3 +262,69 @@ def test_create_is_not_supported():
     from app.contracts import ToolOutcome
 
     assert run(calendar(Google()).create(change())).outcome == ToolOutcome.FAILED
+
+
+def test_list_ignores_widget_only_fields_and_cancellation_on_later_page():
+    def google(request):
+        fields = request.url.params["fields"]
+        assert "etag" in fields and "nextPageToken" in fields
+        assert all(name not in fields for name in ("location", "description", "attendees"))
+        if "pageToken" not in request.url.params:
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        DENTAL,
+                        MEETING | {"location": "비공개 장소", "description": "비공개 메모"},
+                    ],
+                    "nextPageToken": "more",
+                },
+            )
+        return httpx.Response(200, json={"items": [{"id": "dental", "status": "cancelled"}]})
+
+    snapshot = read(calendar(google))
+    assert [(row.event_id, row.revision) for row in snapshot.events] == [
+        ("meeting", MEETING["etag"])
+    ]
+    assert "비공개" not in snapshot.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        {"items": [DENTAL, {"id": "missing-end", "etag": "1"}]},
+        {"items": [DENTAL | {"etag": None}]},
+        {"items": [DENTAL | {"start": {"dateTime": "bad"}}]},
+        {"items": None},
+        {},
+        {"kind": "calendar#event", "items": []},
+        {"items": [DENTAL], "nextPageToken": 123},
+    ],
+)
+def test_partial_calendar_is_not_available_for_booking(page):
+    with pytest.raises(ResourceReadError) as error:
+        read(calendar(lambda _: httpx.Response(200, json=page)))
+    assert error.value.code == "incomplete"
+
+
+@pytest.mark.parametrize("token", ["", "bad token", "invalid\nheader", None])
+def test_invalid_access_is_rejected_before_sending(token):
+    def google(request):
+        raise AssertionError("Google을 호출하면 안 됩니다.")
+
+    with pytest.raises(ResourceReadError) as error:
+        read(calendar(google, {ACCOUNT: lambda: token}))
+    assert error.value.code == "revoked"
+
+
+def test_empty_google_collection_and_page_without_items_are_valid():
+    pages = {
+        None: {"kind": "calendar#events", "nextPageToken": "last"},
+        "last": {"kind": "calendar#events"},
+    }
+
+    def google(request):
+        assert "kind" in request.url.params["fields"]
+        return httpx.Response(200, json=pages[request.url.params.get("pageToken")])
+
+    assert read(calendar(google)).events == ()
