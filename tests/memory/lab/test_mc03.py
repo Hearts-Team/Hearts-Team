@@ -360,7 +360,7 @@ def test_a_failed_write_is_sent_again_in_a_new_process(play, monkeypatch, tmp_pa
         monkeypatch,
         f"""
 flag = pathlib.Path({str(tmp_path / "failed")!r})
-from langgraph.store.postgres.aio import AsyncPostgresStore as Store
+from app.runtime.checkpoint import RuntimeStore as Store
 save = Store.aput
 async def aput(self, namespace, key, value, *args, **kwargs):
     if "둘째" in value.get("text", "") and not flag.exists():
@@ -385,7 +385,7 @@ Store.aput = aput
     ("patch", "rule"),
     [
         (
-            "from langgraph.store.postgres.aio import AsyncPostgresStore as Store\n"
+            "from app.runtime.checkpoint import RuntimeStore as Store\n"
             "save = Store.aput\n"
             "async def fail(self, namespace, *a, **k):\n"
             "    if namespace[0] == 'memories': raise ConnectionError\n"

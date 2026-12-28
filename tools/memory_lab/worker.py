@@ -39,11 +39,11 @@ from tools.memory_lab.adapters import (
     Refused,
     Run,
     open_adapter,
-    origin,
 )
 from tools.memory_lab.answer import respond
 from tools.memory_lab.clock import keep_expired_memories, virtual_clock
 from tools.memory_lab.db import MARKER
+from tools.memory_lab.schema import origin
 
 PROBE = ("lab_probe",)
 POSTGRES = [AsyncPostgresSaver.__name__, AsyncPostgresStore.__name__]
@@ -199,8 +199,8 @@ class Product:
         model = Quote(calls=[])
         memories = MemoryStore(self.store, task.scope)
         active = await memories.load_active(at=at)
-        context, _ = await use_memory(task, task.task_id, model, self.store, clock=lambda: at)
-        return await _context(task, context, True) | {
+        turn = await use_memory(task, task.task_id, model, self.store, clock=lambda: at)
+        return await _context(task, turn.context, True) | {
             "calls": trace_calls(model, active),
             "stored": [origin(m.source) for m in (await memories.load()).values()],
         }

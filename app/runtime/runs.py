@@ -6,7 +6,6 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from functools import partial
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 from weakref import WeakKeyDictionary
@@ -62,6 +61,7 @@ from app.interaction.computer_use.agent import WEB_RULES, browser_spec, build_br
 from app.interaction.phone import PHONE_RULES, PhoneService, phone_tool
 from app.interaction.voice import VoiceCharacter, VoiceOutput
 from app.memory import conversation
+from app.memory.evidence import Evidence, MemoryChanged, MemoryInput
 from app.memory.store import MemoryStore
 
 from .check_end import build_closed_check, confirmed_close
@@ -674,7 +674,7 @@ class Run:
             tracker.quotas = self.storage.quotas
             if self.usage_key_id is not None:
                 tracker.quota_subject = QuotaSubject.key(self.usage_key_id)
-                tracker.meter = partial(self.storage.usage.record, self.usage_key_id)
+                tracker.meter = self.storage.usage, self.usage_key_id
             with using(tracker):
                 if self.mobile is not None:
                     # 기기 관찰은 일반 그래프, 기억 저장, 활동 기록과 체크포인트를 거치지 않는다.
@@ -1117,11 +1117,14 @@ class Run:
         plan = self.memory_plan
         if plan is None:
             return
-        if not conversation.enabled():
-            # 기억을 껐으면 새로 저장하지 않는다. 잊어 달라는 부탁은 지킨다.
+        legacy = not plan.checks_deletions and bool(plan.remember or plan.sensitive)
+        if not conversation.enabled() or legacy:
+            # 구버전의 미완료 저장은 삭제와 구별할 수 없다. 요청한 삭제만 끝낸다.
             plan = plan.model_copy(update={"remember": [], "sensitive": []})
         memories = MemoryStore(self.storage.store, self.task.scope)
         note, _ = await conversation.apply_plan(plan, self.id, memories)
+        if legacy and not plan.forget:
+            note = conversation.UNKNOWN_NOTE
         await self._save_memory(None, note)
 
     async def _memory_failed(self, exc: Exception) -> None:
@@ -1362,13 +1365,15 @@ class Run:
         이전 버전의 안내는 요청에 섞여 저장됐고, 이를 읽은 모델의 응답과 도구 인자에도 남을 수 있어
         그 부분만 떼어 낼 수 없다.
         """
-        if self.memory_note != conversation.UNKNOWN_NOTE:
+        if self.memory_note is None:
             return None
         saved = await self.storage.saver.aget_tuple({"configurable": {"thread_id": str(self.id)}})
         values = saved.checkpoint["channel_values"] if saved else {}
         messages = values.get("messages")
-        # 안내를 바꾼 뒤에 시작한 대화는 그대로 이어 간다.
-        if not messages or self.memory_note in messages[1].text.splitlines():
+        # 기억의 출처를 검증할 수 없는 옛 대화는 모델이나 도구에 넘기지 않는다.
+        if not messages:
+            return None
+        if conversation.enabled() and "memory_evidence" in values:
             return None
         reason = "저장된 대화에 지운 기억이 남아 있을 수 있어 이어 가지 않았어요. "
         waiting = (values.get("approval") or {}).get("status") == ApprovalStatus.PENDING
@@ -1599,8 +1604,8 @@ class Run:
                     tools.extend(public)
                     rules.append(public_tools.RULES)
             self.previews.register(tools)
-            context = None
-            # 사용자 입력으로 재개할 때는 고른 기억이 저장된 대화에 이미 들어 있다.
+            context = memory = None
+            # 중단된 그래프는 체크포인트의 키와 버전만 복원한다. 다시 고르거나 학습하지 않는다.
             if (
                 self.check is None
                 and self.mode != "mock"
@@ -1609,7 +1614,7 @@ class Run:
                 and self.clarification is None
             ):
                 try:
-                    context, _ = await conversation.use_memory(
+                    turn = await conversation.use_memory(
                         self.task,
                         self.id,
                         model,
@@ -1618,10 +1623,20 @@ class Run:
                         save=self._save_memory,
                         throttle_delays=BEDROCK_THROTTLE_DELAYS,
                     )
+                    context = turn.context
+                    if turn.evidence is not None:
+                        memory = MemoryInput(self.storage.store, turn.evidence, conversation.now)
                 except Exception as exc:
                     await self._memory_failed(exc)
                     return
                 self.trace.raise_if_stopped()
+            elif self.check is None and self.memory_note is not None and conversation.enabled():
+                memory = MemoryInput(
+                    self.storage.store,
+                    Evidence(scope=self.task.scope, versions={}),
+                    conversation.now,
+                )
+            if context is not None or memory is not None:
                 model.max_tokens = MEMORY_ANSWER_MAX_TOKENS
             if self.check is None and self.memory_note:
                 rules.append(self.memory_note)
@@ -1630,6 +1645,7 @@ class Run:
                 tools=tools,
                 routes=self.routes,
                 answer_rules=self._search_answer_rules if self.check is None else None,
+                memory=memory,
                 checkpointer=self.storage.saver,
                 allow_clarification=True,
                 check_selection=self.check.selection if self.check else None,
@@ -1722,6 +1738,8 @@ class Run:
                     await self._finish(TaskStatus.FAILED, "처리 근거가 부족합니다.")
                 return
             await self._complete(result)
+        except MemoryChanged as exc:
+            await self._memory_failed(exc)
         except CheckExpired:
             await self.expire_unsent()
         except StaleProblem as exc:

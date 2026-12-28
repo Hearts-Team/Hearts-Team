@@ -7,7 +7,7 @@ from pydantic import ConfigDict, Field
 
 from app.contracts import TaskStatus
 from app.contracts._base import NonBlank
-from examples.memory_scenes import SCENES, Scene
+from examples.memory_cases import SCENES, Scene
 from tools.memory_lab.schema import Count, Row, Time, Violation, iter_rows
 
 
@@ -86,10 +86,10 @@ def _problem(row: _Result | None, scene: Scene) -> str | None:
     return None
 
 
-def compare_scenes(before: Path, after: Path) -> dict:
+def compare_scenes(before: Path, after: Path, *, fail_on_regression: bool = False) -> dict:
     baseline, candidate = _read(before, "before"), _read(after, "after")
     regressions, improvements, unchanged, unpaired = [], [], [], []
-    failures = []
+    failures, new_failures, lost_grades = [], [], []
     for number, scene in enumerate(SCENES, 1):
         left, right = baseline.get(number), candidate.get(number)
         old, new = _failures(left), _failures(right)
@@ -112,13 +112,24 @@ def compare_scenes(before: Path, after: Path) -> dict:
         if reasons:
             unpaired.append({"scene": number, "reasons": reasons})
             continue
+        if fail_on_regression:
+            assert left is not None and right is not None
+            if added := [rule for rule in new if rule not in old]:
+                new_failures.append({"scene": number, "rules": added})
+            lost = sorted(
+                rule
+                for rule, grade in left.grades.items()
+                if grade.verdict != "none" and right.grades[rule].verdict == "none"
+            )
+            if lost:
+                lost_grades.append({"scene": number, "rules": lost})
         if new and not old:
             regressions.append(number)
         elif old and not new:
             improvements.append(number)
         else:
             unchanged.append(number)
-    return {
+    report = {
         "planned": len(SCENES),
         "paired": len(SCENES) - len(unpaired),
         "regressions": regressions,
@@ -127,3 +138,6 @@ def compare_scenes(before: Path, after: Path) -> dict:
         "failures": failures,
         "unpaired": unpaired,
     }
+    if fail_on_regression:
+        report |= {"new_failures": new_failures, "lost_grades": lost_grades}
+    return report

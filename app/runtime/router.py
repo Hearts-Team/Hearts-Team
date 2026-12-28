@@ -32,14 +32,18 @@ from app.contracts import (
 from app.contracts.mobile_use import (
     MobileOffer,
     MobileReply,
+    MobileRoute,
     MobileSteer,
     MobileTurn,
+    RouteRequest,
     SteerReply,
 )
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import StaleProblem
 from app.core.config import ModelRoutes, default_mode
-from app.core.quota import QuotaSettings
+from app.core.quota import QuotaSettings, QuotaSubject
+from app.core.usage import UsageTracker
+from app.interaction import mobile_route
 from app.interaction.computer_use import transport
 from app.interaction.voice import VoiceCharacter
 
@@ -57,7 +61,7 @@ from .check_openapi import (
 )
 from .check_requests import CheckRequests
 from .check_store import CheckConflict
-from .checkpoint import open_storage
+from .checkpoint import open_storage, runtime_owner
 from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacity
 
 MAX_RUNS = 50
@@ -72,7 +76,7 @@ async def lifespan(app: FastAPI):
     ModelRoutes.load()
     QuotaSettings.load()
     phone = getattr(app.state, "phone", None)
-    async with open_storage() as storage, AsyncExitStack() as stack:
+    async with runtime_owner(), open_storage() as storage, AsyncExitStack() as stack:
         storage = replace(storage, shared=getattr(app.state, "shared", False))
         if phone:
             await phone.restore(storage.store)
@@ -457,6 +461,31 @@ async def accepted_view(run: Run) -> RunView:
     if not run.accepted and not await run.wait_saved():
         raise HTTPException(503, "실행 요청의 저장을 확인하지 못했습니다.")
     return view
+
+
+@mobile_router.post("/mobile-route", summary="기기 작업 여부 판단")
+async def route_mobile(request: Request, body: RouteRequest) -> MobileRoute:
+    if not mobile.enabled(request):
+        raise HTTPException(404, "모바일 탐색을 사용할 수 없습니다.")
+    # 화면이나 실행 토큰 없이 사용자 지시만 분류한다. 실행과 동일한 한도를 적용한다.
+    check_capacity()
+    capacity = run_capacity()
+    slot = capacity.reserve()
+    try:
+        await slot.wait()
+        tracker = UsageTracker()
+        tracker.routes = ModelRoutes.load()
+        tracker.quotas = request.state.storage.quotas
+        key_id = request.state.usage_key_id
+        tracker.quota_subject = QuotaSubject.key(key_id)
+        tracker.meter = request.state.storage.usage, key_id
+        async with asyncio.timeout(25):
+            return await mobile_route.classify(body, tracker)
+    except Exception:
+        # 모델 또는 검증 오류에 들어 있는 요청 내용을 반환하지 않는다.
+        raise HTTPException(503, "모바일 요청을 구분하지 못했습니다.") from None
+    finally:
+        capacity.release(slot)
 
 
 def _mobile_session(request: Request, run: Run) -> mobile.MobileSession:

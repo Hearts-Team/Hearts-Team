@@ -24,6 +24,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.contracts import Scope
 from app.contracts.interfaces import WidgetProvider
+from app.contracts.mobile_use import MobileConfig
 from app.core.config import (
     BROWSER_TIMEOUT,
     MAX_BROWSER_MODEL_CALLS,
@@ -251,7 +252,8 @@ def install_playground(
         request.state.scope = scope_for(*identity)
         path = request.url.path
         mobile_body = request.method == "POST" and (
-            path.endswith(("/mobile", "/steer")) or "x-mobile-token" in request.headers
+            path.endswith(("/mobile", "/steer", "/mobile-route"))
+            or "x-mobile-token" in request.headers
         )
         if mobile_body:
             size = request.headers.get("content-length", "")
@@ -332,7 +334,9 @@ def install_playground(
             "bedrock_model": model_id,
             "system_prompt": SYSTEM_PROMPT + QUESTION_RULES,
             "tools": tools,
-            "mobile_use": mobile.SUPPORT if mobile.enabled(request) else None,
+            "mobile_use": MobileConfig(**mobile.SUPPORT.model_dump(), routing=True)
+            if mobile.enabled(request)
+            else None,
             "browser": {
                 "max_steps": MAX_BROWSER_STEPS,
                 "max_model_calls": MAX_BROWSER_MODEL_CALLS,

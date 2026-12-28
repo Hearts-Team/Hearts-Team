@@ -309,7 +309,7 @@ jobs:
           PY
             echo "CREATE ROLE hearts_runtime LOGIN PASSWORD '$runtime_password';"
             echo "CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;"
-            echo "GRANT SELECT, INSERT, UPDATE, DELETE ON proactivity_devices, proactivity_proposals, proactivity_pushes, proactivity_receipts, proactivity_device_acceptance TO hearts_runtime;"
+            echo "GRANT SELECT, INSERT, UPDATE, DELETE ON proactivity_devices, proactivity_proposals, proactivity_pushes, proactivity_receipts, proactivity_device_acceptance, proactivity_device_claims TO hearts_runtime;"
             echo "CREATE ROLE hearts_keys LOGIN PASSWORD '$key_password';"
             echo "GRANT SELECT, UPDATE (last_used_at) ON developer_keys TO hearts_keys;"
           } | "${fixture[@]}" exec -T db psql -X -q -v ON_ERROR_STOP=1 -U agent -d agent

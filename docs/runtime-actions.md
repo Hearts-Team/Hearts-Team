@@ -157,7 +157,8 @@ class GoogleCalendarIntegration(CalendarIntegration):
 
 | 관찰 결과 | `verdict` | Runtime 처리 |
 |---|---|---|
-| 현재 시작 시각이 승인한 시각과 일치 | `applied` | `succeeded`와 `target_matches=true`. 누가 변경했는지는 단정하지 않음 |
+| 현재 시작 시각이 승인한 시각과 일치하고 이 작업의 표식(`operation_id`)이 있음 | `applied` | `succeeded`와 `target_matches=true` |
+| 시각만 같고 표식이 없음, 또는 표식은 있지만 그 뒤 시각이 바뀜 | `unknown` | `unknown` 유지. 다른 사람이 같은 시각으로 옮겼거나 적용 뒤 다시 바뀌었을 수 있음. 재전송 금지 |
 | 시각이 다르고 원본 버전이 승인 당시 그대로임 | `not_applied` | 지연 반영 가능성이 있어 `unknown` 유지 |
 | 다른 버전이거나 원본을 읽을 수 없어 판단 불가 | `unknown` | `unknown` 유지. 재전송 금지 |
 
