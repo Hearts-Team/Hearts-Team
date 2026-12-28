@@ -129,6 +129,36 @@ def test_only_the_chosen_memory_is_deleted(database):
             assert again[SEAT.text] == items[SEAT.text]
 
 
+def test_deleting_the_exact_scope_survives_replay_without_touching_a_child(database):
+    run_id = uuid4()
+
+    async def save_both(storage):
+        memories = MemoryStore(storage.store, ME)
+        await memories.remember(run_id, [SEAT])
+        (key,) = await memories.load()
+        await storage.store.aput(
+            (*memories.namespace, "child"), key, FRIEND.model_dump(mode="json")
+        )
+        return key
+
+    async def replay(storage, key):
+        memories = MemoryStore(storage.store, ME)
+        await memories.remember(run_id, [SEAT, COWORKER])
+        child = await storage.store.aget((*memories.namespace, "child"), key)
+        assert Memory.model_validate(child.value) == FRIEND
+
+    with local_client() as client:
+        key = on_server(client, save_both)
+        items = shown(client)
+        assert list(items) == [SEAT.text]
+        url = f"{PATH}/{items[SEAT.text]['memory_id']}"
+        assert client.delete(url).status_code == 204
+        on_server(client, replay, key)
+        assert client.delete(url).status_code == 404
+        assert list(shown(client)) == [COWORKER.text]
+        assert on_server(client, answered_with, ME) == {COWORKER.text}
+
+
 def test_unconfirmed_results_are_errors_without_the_words(database, monkeypatch):
     async def fail(*args, **kwargs):
         raise RuntimeError(HEALTH.text)

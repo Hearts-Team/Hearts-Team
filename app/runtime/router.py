@@ -4,7 +4,6 @@ import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
-from functools import partial
 from typing import Annotated
 from uuid import UUID
 
@@ -62,7 +61,7 @@ from .check_openapi import (
 )
 from .check_requests import CheckRequests
 from .check_store import CheckConflict
-from .checkpoint import open_storage
+from .checkpoint import open_storage, runtime_owner
 from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacity
 
 MAX_RUNS = 50
@@ -77,7 +76,7 @@ async def lifespan(app: FastAPI):
     ModelRoutes.load()
     QuotaSettings.load()
     phone = getattr(app.state, "phone", None)
-    async with open_storage() as storage, AsyncExitStack() as stack:
+    async with runtime_owner(), open_storage() as storage, AsyncExitStack() as stack:
         storage = replace(storage, shared=getattr(app.state, "shared", False))
         if phone:
             await phone.restore(storage.store)
@@ -479,7 +478,7 @@ async def route_mobile(request: Request, body: RouteRequest) -> MobileRoute:
         tracker.quotas = request.state.storage.quotas
         key_id = request.state.usage_key_id
         tracker.quota_subject = QuotaSubject.key(key_id)
-        tracker.meter = partial(request.state.storage.usage.record, key_id)
+        tracker.meter = request.state.storage.usage, key_id
         async with asyncio.timeout(25):
             return await mobile_route.classify(body, tracker)
     except Exception:

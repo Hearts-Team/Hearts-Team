@@ -17,8 +17,10 @@ from pydantic import BaseModel, Field
 
 from app.contracts import Memory
 from app.core import gateway
+from app.core.bedrock_limiter import WaitBudget
 from app.core.config import ModelRole
 
+from .evidence import MemoryInput
 from .store import is_active
 
 SEOUL = ZoneInfo("Asia/Seoul")
@@ -144,6 +146,7 @@ async def extract(
     source: str,
     now: datetime,
     throttle_delays: Sequence[float] = (),
+    live: MemoryInput | None = None,
 ) -> Changes:
     """now는 시간대를 포함해야 한다. 날짜와 만료 시각은 서울 시간으로 계산한다.
 
@@ -151,23 +154,31 @@ async def extract(
     """
     now = now.astimezone(SEOUL)
     # 모델에 보내는 번호는 1부터다. 번호로 records의 위치를 찾는다.
-    sent = [i for i, m in enumerate(records) if is_active(m, now)]
-    request = {
-        "today": korean_day(now.date()),
-        "message": message,
-        "memories": [{"id": n, "text": records[i].text} for n, i in enumerate(sent, 1)],
-    }
-    messages = [
-        SystemMessage(EXTRACT_PROMPT),
-        HumanMessage(json.dumps(request, ensure_ascii=False, separators=(",", ":"))),
-    ]
+    usable = [i for i, m in enumerate(records) if is_active(m, now)]
+    sent = {}
+
+    async def messages():
+        nonlocal sent
+        allowed = await live.positions() if live else range(len(records))
+        sent = {n: i for n, i in enumerate(usable, 1) if i in allowed}
+        request = {
+            "today": korean_day(now.date()),
+            "message": message,
+            "memories": [{"id": n, "text": records[i].text} for n, i in sent.items()],
+        }
+        return [
+            SystemMessage(EXTRACT_PROMPT),
+            HumanMessage(json.dumps(request, ensure_ascii=False, separators=(",", ":"))),
+        ]
+
     found = await gateway.structured(
         role=ModelRole.MEMORY_EXTRACT,
         schema=Extraction,
         model=model,
-        messages=messages,
+        messages=messages if live else await messages(),
         max_tokens=EXTRACT_MAX_TOKENS,
         delays=throttle_delays,
+        budget=WaitBudget(verify_send=live.verify) if live else None,
     )
 
     secrets = secret_ranges(message)
@@ -202,7 +213,7 @@ async def extract(
             )
         )
     # 부탁받지 않은 삭제는 하지 않는다. 달라진 말은 예전 말과 함께 남긴다.
-    forget = sorted({sent[n - 1] for n in found.forget if 1 <= n <= len(sent)})
+    forget = sorted({sent[n] for n in found.forget if n in sent})
     if not found.asked:
         forget = []
     return Changes(remember, forget, found.asked, sensitive)
