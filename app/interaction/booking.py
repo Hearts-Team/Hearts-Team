@@ -568,10 +568,10 @@ class Booking:
                         raise
             return tuple(linked)
 
-        items, unsure = await _match(agenda, notice)
-        if not notice.calendar_event_id and says_cancelled(notice.excerpt):
-            # 취소된 일정이 겹친다고 알리지 않는다. 새 시각을 함께 알렸는지만 글에서 읽는다.
-            items, unsure = [], []
+        items, unsure = [], []
+        # 취소된 일정이 겹친다고 알리지 않는다. 새 시각을 함께 알렸는지만 글에서 읽는다.
+        if notice.calendar_event_id or not says_cancelled(notice.excerpt):
+            items, unsure = await _match(agenda, notice)
         if linked := await link(items):
             return linked
         facts = await read_notice(notice.excerpt, notice.occurred_at)
