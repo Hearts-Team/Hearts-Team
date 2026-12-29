@@ -798,10 +798,18 @@ def test_full_capacity_preserves_valid_decisions_and_defers_expiry(
 
 
 @pytest.mark.parametrize(
-    ("state", "expected"),
-    [("COMPLETED", "unknown"), ("IN_PROGRESS", "unknown"), ("NO_ANSWER", "failed")],
+    ("state", "expected", "maybe_handled"),
+    [
+        ("COMPLETED", "unknown", False),
+        ("IN_PROGRESS", "unknown", False),
+        ("NO_ANSWER", "failed", False),
+        ("CANCELED", "failed", True),
+        ("FAILED", "failed", True),
+    ],
 )
-def test_phone_without_report_is_not_success(client, monkeypatch, fake, state, expected):
+def test_phone_without_report_is_not_success(
+    client, monkeypatch, fake, state, expected, maybe_handled
+):
     monkeypatch.setattr(phone, "RESULT_GRACE_SECONDS", 0.01)
     monkeypatch.setattr(phone, "CALL_WAIT_SECONDS", 0.1)
     model, path, approval = start_phone_run(client, monkeypatch)
@@ -810,6 +818,8 @@ def test_phone_without_report_is_not_success(client, monkeypatch, fake, state, e
     wait_run(client, path, "completed")
     result = phone_result(model)
     assert result["outcome"] == expected and result["error"]
+    # 통화 중에 끊겼을 수 있으면 모델이 '예약은 그대로'라고 단정하지 않도록 알린다.
+    assert ("처리됐는지는 알 수 없습니다" in result["error"]) == maybe_handled
     assert len(fake.dials) == 1
 
 
