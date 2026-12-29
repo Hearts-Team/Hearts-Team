@@ -77,6 +77,7 @@ MAX_SHOWN_TITLE = 40
 # 값이고, 재서 정한 값이 아니다.
 CHANGE_LEAD = timedelta(hours=1)  # 예약을 옮기려면 시작하기 이만큼 전에는 전화해야 한다
 OFFICE_CLOSES = time(17)  # 마감 전에 처리하려면 전화를 받는 시간에 눌러야 한다
+OFFICE_OPENS = time(9)  # 미뤄 둔 마감을 알리는 시각. 자는 동안 울리지 않고, 곧바로 전화할 수 있다
 MIN_ANSWER = timedelta(minutes=30)  # 늦게 온 소식이라도 이만큼은 누를 수 있게 한다
 
 
@@ -436,11 +437,16 @@ class Proposals:
         return await self._offer(event, facts, decision)
 
     def review_at(self, facts: NotificationFacts, first_slot: datetime) -> datetime | None:
-        """문의 시기를 놓치지 않도록 마감과 직접 지정한 첫 구간 중 이른 쪽을 기준으로 삼는다."""
+        """아직 이르면 알릴 시각, 지금 알려야 하면 None. 임박해지는 날의 아침에 알린다.
+
+        문의 시기를 놓치지 않도록 마감과 직접 지정한 첫 구간 중 이른 쪽을 기준으로 삼는다.
+        """
         if not facts.deadline:
             return None
         at = _near_from(min(facts.deadline, first_slot))
-        return at if at > self._now() else None
+        if at <= self._now():
+            return None
+        return datetime.combine(at.date(), OFFICE_OPENS, USER_TIMEZONE)
 
     async def evaluate_calendar(
         self, event: Event, calendar: CalendarSnapshot | None, *, until: datetime
