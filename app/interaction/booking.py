@@ -218,6 +218,16 @@ def _told(row, receipt: Receipt) -> NotificationFacts | None:
     return facts.model_copy(update={other: None})
 
 
+def _same_visit(offered: Receipt, deadline: datetime | None, about: Receipt) -> bool:
+    """문의처가 있는 제안과 같은 예약이나 마감을 말하는 접수인가. 글만 읽은 접수에는 일정이 없어 시각으로 본다."""
+    if about.periods.windows:
+        return offered.calendar_id == about.calendar_id
+    facts, original = about.periods.facts, offered.periods.original
+    if original:
+        return facts.starts_at == original.start
+    return bool(deadline and facts.deadline and _same_deadline(deadline, facts.deadline))
+
+
 def available_windows(windows, events, at):
     return tuple(
         slot
@@ -450,17 +460,19 @@ class Booking:
                 return False
             raise
 
-    async def _close_stale(self, owner: Scope) -> None:
+    async def _close_stale(self, owner: Scope, about: Receipt) -> None:
         """일정이 바뀌어 숨은 제안을 닫는다. 남겨 두면 답할 수 없으면서 같은 일의 다음 문자까지 막는다.
 
-        희망 시간 하나가 차서 숨은 제안도 닫아야 남은 시간으로 다시 돕는다. 확인이나 전화를 맡긴 제안은
-        보류 중이므로 닫지 않는다.
+        희망 시간이 차서 숨은 제안은 그 시간이 다시 비면 되돌아온다. 그래서 지금 판단하는 접수(about)가 같은
+        일을 말할 때만 닫고 남은 시간으로 다시 돕는다. 확인이나 전화를 맡긴 제안은 보류 중이므로 닫지 않는다.
         """
         for record in await asyncio.to_thread(self.store.open_proposals, owner):
             number = record.proposal.proposal_id
             try:
-                await self._row(owner, number)
+                _, receipt = await self._row(owner, number)
             except ProposalNotRegistered:
+                continue
+            if receipt.periods.windows and not _same_visit(receipt, record.deadline, about):
                 continue
             if await self.current(owner, number):
                 continue
@@ -604,7 +616,7 @@ class Booking:
         return await _receipt(agenda, item, proposal_id, digest, receipt.occurred_at)
 
     async def _evaluate(self, owner: Scope, receipt: Receipt, *, announce: bool = True) -> None:
-        await self._close_stale(owner)
+        await self._close_stale(owner, receipt)
         agenda = Agenda(self.storage.store, owner)
         if not receipt.periods.windows:
             # 알림을 받은 뒤 사용자가 문의처를 등록해 두었으면 다시 묻지 않는다.

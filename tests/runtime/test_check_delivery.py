@@ -327,7 +327,10 @@ def test_lifespan_hands_off_references_and_resolves_only_original_proposal(monke
     asyncio.run(asyncio.wait_for(scenario(), 12))
 
 
-@pytest.mark.parametrize("ending", ["expired", "stale", "rejected", "cancelled", "called"])
+@pytest.mark.parametrize(
+    "ending",
+    ["expired", "stale", "unsupported", "call_unsupported", "rejected", "cancelled", "called"],
+)
 def test_only_a_check_that_did_nothing_lets_go_of_its_proposal(monkeypatch, ending):
     """기한이 지났거나 조건이 바뀌어 전화 없이 끝난 일만 다시 제안할 수 있게 놓는다."""
     scene, storage = CheckExample(), checkpoint.memory_storage()
@@ -345,7 +348,7 @@ def test_only_a_check_that_did_nothing_lets_go_of_its_proposal(monkeypatch, endi
         ):
             run = await start(client, checks, scene)
             assert not release.await_count
-            if ending in ("expired", "stale"):
+            if ending in ("expired", "stale", "unsupported", "call_unsupported"):
                 await run.close_wait(ending)
             elif ending == "rejected":
                 decision = {"approval_id": str(run.approval.approval_id), "approve": False}

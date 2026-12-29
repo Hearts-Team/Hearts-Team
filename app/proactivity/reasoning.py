@@ -537,6 +537,8 @@ class Proposals:
             if any(record.saved.event_id == event.event_id for record in related):
                 return None
             if by_id:
+                if _may_have_called(related, draft):
+                    return None
                 # 같은 시간의 다른 업무를 합치거나 제목을 외부로 보낼 필요가 없다.
                 earlier = [r for r in related if _same_plan(r, draft)]
             else:
@@ -675,6 +677,21 @@ def _same_plan(record: ProposalRecord, draft: ProposalRecord) -> bool:
         and record.saved.conflict == draft.saved.conflict
         and (record.source.revision == draft.source.revision or _done_deadline(record, draft))
     )
+
+
+def _may_have_called(related: list[ProposalRecord], draft: ProposalRecord) -> bool:
+    """이 항목을 맡았다 놓았지만, 고치기 전의 제안은 아직 맡긴 채여서 이미 전화했을 수 있는가.
+
+    일정을 고치면 새로 알린다. 그 확인이 전화 없이 끝날 때마다 또 알리면 같은 곳에 되풀이해 전화하게 된다.
+    """
+    entry = draft.source
+    mine = [
+        r
+        for r in related
+        if r.source and r.source.resource_id == entry.resource_id and not r.saved.resolved_at
+    ]
+    let_go = any(r.hold == "released" and r.source.revision == entry.revision for r in mine)
+    return let_go and any(r.hold in ("accepted", "uncertain") for r in mine)
 
 
 def _same_time(a: ProposalRecord, b: ProposalRecord) -> bool:
