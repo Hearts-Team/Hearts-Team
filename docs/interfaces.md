@@ -428,6 +428,8 @@ Hearts 자체 할 일을 [서버 DB](../app/integration/widget_store.py)에 저�
 
 ## Playground 실행 API
 
+iPhone의 [화면 이미지 전송](mobile-use.md#iphone-화면-이미지)은 서버 지원 여부와 계정의 동의 설정, 해당 실행의 iOS 화면 공유 승인를 확인한 후에만 사용합니다.
+
 [모바일 탐색 v1](mobile-use.md)은 개인 키로 인증한 공용 API에서 기본 제공됩니다. 기기는 `mobile_use.routing`이 참이면 실행 전 `POST /api/runs/mobile-route`로 원문을 보내 일반 채팅, 확인 질문, 기기 작업 중 하나를 받습니다. 대상 앱과 화면 공유를 확인한 실행에서만 화면을 보냅니다. [요청·응답 모델](../app/contracts/mobile_use.py)에 따라 `POST /api/runs`에 `mobile`을 넣고 `/mobile`로 화면과 명령을 주고받습니다. `/steer`에서 진행 중인 지시를 바꿉니다. 실행 조회와 같은 요청의 재접수 시 `mobile.intent_rev`는 최신 지시 버전입니다.
 
 `uv run --locked uvicorn app.playground:app --host 127.0.0.1 --port 8010 --no-proxy-headers`로 실행합니다.
