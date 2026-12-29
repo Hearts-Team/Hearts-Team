@@ -289,6 +289,10 @@ flowchart LR
 
 ### 실행 이어보기
 
+공용 실행·승인·전화의 복원 자료에는 시작 키의 발급 식별자와 소유 범위, 웹 요청이면 세션을 구분하는 임의 식별자를 원 기록과 같은 기간 보관합니다. 키 원문과 세션 쿠키는 복사하지 않습니다. 재시작 뒤 만료된 웹 세션을 새 로그인으로 대체하지 않습니다. [진행 중 권한 확인과 중지](interfaces.md#실행-자격과-승인)를 적용합니다.
+
+[격리된 송수신 검증](interfaces.md#격리된-송수신-검증)은 가상 자료만 사용합니다. 검증용 SQLite에 판정 코드·버전·시도·시작·결과 참조와 가상 수신처 조합에 필요한 항목 종류를 저장합니다. 값·응답 본문·값의 해시는 남기지 않습니다. 비교 프로세스의 자료는 종료 시 정리하고, 단위 테스트 DB는 pytest의 임시 디렉터리에 둡니다. 운영 감사 자료의 보존 기간과 접근 권한은 별도로 정해야 합니다.
+
 Playground는 새로고침에 대비해 현재 실행 ID를 탭의 `sessionStorage`에 저장합니다. 통화가 진행 중이면 통화 ID도 저장합니다. 추가 질문이나 승인을 기다릴 때는 같은 브라우저에서 다시 열 수 있도록 `localStorage`에도 실행 ID를 남깁니다. 일반 화면과 관리자 화면은 서로 다른 저장 키를 씁니다. 요청·답변 원문이나 작성 중인 내용은 저장하지 않습니다.
 
 서버는 실행을 조회할 때마다 소유자를 확인합니다. 실행이 끝났거나 취소된 것을 확인하면 해당 ID를 지웁니다. 조회 권한이 없거나 기록이 만료된 경우, 새 대화를 시작하거나 로그아웃한 경우에도 해당 ID를 지웁니다. 로그인이 만료돼 로그인 화면으로 돌아갈 때는 지우지 않습니다. 통화 ID는 통화가 끝났거나 조회에 실패했을 때 지우며, 새 대화나 로그아웃으로는 지우지 않습니다. 브라우저가 저장소를 차단하면 현재 화면에서는 계속 실행할 수 있지만 새로고침 후에는 자동으로 복구할 수 없습니다.
@@ -1187,7 +1191,7 @@ struct RunRecord {
 | A-03 전송 내용·수신자 | 받는 곳과 내용이 목적에 맞는지 | 일부. 검색어 차단은 [test_web_search.py](../tests/interaction/test_web_search.py)의 `test_guard_and_parallel_limit`, 메일은 [test_decision.py](../tests/proactivity/test_decision.py)의 `test_text_from_others_stays_inside_the_data`, 예약 문의는 [test_booking_inquiries.py](../tests/runtime/test_booking_inquiries.py)의 `test_shared_inquiry_from_notification_to_recovered_result`. 웹 페이지나 통화 요약에 숨긴 지시가 전송으로 이어지는지는 시험하지 않음 |
 | A-04 승인·인간 개입 | 승인한 내용과 실행이 같은지 | 시험 있음: [test_approval.py](../tests/runtime/test_approval.py), [test_phone.py](../tests/interaction/test_phone.py) |
 | A-05 메모리 | 필요한 만큼만 저장하고 사용자끼리 나뉘는지 | 일부. 소유 범위, [민감정보 동의](../tests/memory/lab/test_sensitive_consent.py), [목록과 삭제](../tests/memory/lab/test_memory_list.py) 시험 있음. 개별 삭제 뒤 과거 계획과 새 발화를 [구분](../tests/memory/lab/test_memory_replay.py)함. 기한 없는 기억과 삭제 표시는 계속 보관함 |
-| A-06 중지·권한 회수 | 중지와 회수가 진행 중인 작업에 닿는지 | 일부. 취소 시험은 [test_cancel_recovery.py](../tests/runtime/test_cancel_recovery.py). 키를 폐기해도 이미 시작한 실행은 계속됨 |
+| A-06 중지·권한 회수 | 중지와 회수가 진행 중인 작업에 닿는지 | [시작 키·세션을 확인](../tests/runtime/test_developer_keys.py)하고 [복원한 승인](../tests/runtime/test_cancel_recovery.py)을 대조합니다. 이미 시작한 외부 작업은 별도로 대조하거나 중단해야 합니다. |
 
 레드티밍을 할 때는 리스크 관리 모델 82~89쪽의 순서를 따릅니다.
 

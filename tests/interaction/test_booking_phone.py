@@ -82,6 +82,20 @@ class Inquiry:
         return CallEvidence.from_result(self.action, result)
 
 
+def test_real_phone_hold_prevents_offering_or_binding_inquiry():
+    from app.interaction.booking import Booking
+
+    case = Inquiry()
+    case.client.transport = None
+    booking = object.__new__(Booking)
+    booking.phone = case.phone.service
+    assert not booking.inquiry_ready
+    support = asyncio.run(case.phone.assess(case.scene.scope, case.scene.inquiry.requirements))
+    assert support.status == "unsupported"
+    assert not case.bind(case.action)
+    assert not case.fake.dials
+
+
 @pytest.mark.parametrize("listed", [None, "", " , ", "020000001"])
 def test_checkup_requires_explicit_team_number_for_review_and_binding(monkeypatch, listed):
     key = "HEARTS_BOOKING_INQUIRY_NUMBERS"

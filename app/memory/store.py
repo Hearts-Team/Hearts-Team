@@ -2,7 +2,7 @@
 
 import asyncio
 import hashlib
-from collections.abc import Collection, Iterable
+from collections.abc import Awaitable, Callable, Collection, Iterable
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from functools import partial
@@ -29,6 +29,7 @@ SENSITIVE = "sensitive:"
 STARTED = ":start"
 FORGETTING = ":forget"
 _load_memory_json = partial(from_json, cache_strings=False)
+BeforeWrite = Callable[[], Awaitable[None]]
 
 
 class SensitiveConsent(BaseModel):
@@ -419,6 +420,8 @@ class MemoryStore:
         consent: SensitiveConsent | None = None,
         request_id: UUID | None = None,
         said_at: datetime | None = None,
+        *,
+        before_write: BeforeWrite | None = None,
     ) -> Saved:
         """한 메시지의 기억을 모두 저장하거나 하나도 저장하지 않는다.
 
@@ -438,6 +441,8 @@ class MemoryStore:
         refused = len(sensitive)
         pool = getattr(self.store, "conn", None)
         if pool is None:
+            if before_write:
+                await before_write()
             # 메모리 저장소는 확인부터 저장까지 다른 작업에 양보하지 않는다.
             if private:
                 chosen = self.store.get(self.consent_namespace, CONSENT_KEY)
@@ -477,6 +482,8 @@ class MemoryStore:
                 if await agreed.fetchone():
                     rows |= private
                     refused = 0
+            if before_write:
+                await before_write()
             saved = 0
             for key, value in rows.items():
                 saved += await self.store.put_memory(conn, self.namespace, key, value, said_at)
@@ -494,7 +501,13 @@ class MemoryStore:
         return Saved(saved, refused)
 
     async def replace(
-        self, key: str, memory: Memory, *, sensitive: bool, consent: SensitiveConsent
+        self,
+        key: str,
+        memory: Memory,
+        *,
+        sensitive: bool,
+        consent: SensitiveConsent,
+        before_write: BeforeWrite | None = None,
     ) -> str | None:
         """글을 고치고 새 키를 반환한다. 그사이 지워졌거나 기간이 끝났으면 저장하지 않고 None이다.
 
@@ -508,6 +521,8 @@ class MemoryStore:
         forgotten = _forgotten(self.namespace)
         pool = getattr(self.store, "conn", None)
         if pool is None:
+            if before_write:
+                await before_write()
             # 메모리 저장소의 동기 호출 사이에는 다른 작업이 끼어들지 않는다.
             chosen = self.store.get(self.consent_namespace, CONSENT_KEY)
             if sensitive and (chosen is None or chosen.value != expected):
@@ -534,6 +549,8 @@ class MemoryStore:
                 )
                 if not await agreed.fetchone():
                     raise ConsentRequired
+            if before_write:
+                await before_write()
             # 같은 행의 키와 글만 바꾼다. 순서를 정하는 시각은 그대로다.
             changed = await conn.execute(
                 "UPDATE store SET key=%s, value=%s WHERE prefix=%s AND key=%s "

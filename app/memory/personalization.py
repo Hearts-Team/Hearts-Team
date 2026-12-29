@@ -13,7 +13,7 @@ from app.contracts import Memory, PreferenceAnswer
 from app.core.usage import UsageTracker
 
 from .extraction import SECRET, SEOUL, Judgement, korean_day
-from .store import MemoryStore, SensitiveConsent, memory_key
+from .store import BeforeWrite, MemoryStore, SensitiveConsent, memory_key
 
 # 앱의 '오늘의 친해지기' 질문과 같은 글이다. 민감정보를 묻는 질문은 넣지 않는다.
 # ID는 uuid5(NAMESPACE_URL, "https://hearts.app/daily/<앱의 질문 이름>")이다.
@@ -133,7 +133,11 @@ def _choice(answer: PreferenceAnswer, now: datetime) -> Memory:
 
 
 async def remember_answer(
-    memories: MemoryStore, answer: PreferenceAnswer, *, now: datetime
+    memories: MemoryStore,
+    answer: PreferenceAnswer,
+    *,
+    now: datetime,
+    before_write: BeforeWrite | None = None,
 ) -> bool:
     """질문마다 가장 늦게 고른 답 하나만 남긴다. 저장하거나 지운 것이 있으면 True를 반환한다.
 
@@ -160,11 +164,16 @@ async def remember_answer(
                 return False
             # 늦게 올라온 답이 그사이 대화에서 한 말보다 최신으로 보이지 않게 고른 시각으로 정렬한다.
             result = await memories.remember(
-                uuid5(answer.question_id, at.isoformat()), [memory], said_at=min(at, now)
+                uuid5(answer.question_id, at.isoformat()),
+                [memory],
+                said_at=min(at, now),
+                before_write=before_write,
             )
             changed = result.count > 0
         # 목록에서 고친 기억은 키가 바뀐다. 읽은 뒤에 고친 이전 답도 남지 않게 다시 읽으며 지운다.
         while older := [key for key, other in stored.items() if answered(other) < at]:
+            if before_write and not changed:
+                await before_write()
             if len(await memories.forget(older)) != len(older):
                 raise RuntimeError("이전 답을 지웠는지 확인하지 못했습니다.")
             changed = True
@@ -243,7 +252,11 @@ async def _receipt(memories: MemoryStore, request_id: UUID) -> ReasonReceipt:
 
 
 async def remember_reason(
-    memories: MemoryStore, body: PreferenceReason, check: Callable[[str], Awaitable[None]]
+    memories: MemoryStore,
+    body: PreferenceReason,
+    check: Callable[[str], Awaitable[None]],
+    *,
+    before_write: BeforeWrite | None = None,
 ) -> tuple[ReasonReceipt, bool]:
     """선택과 이유를 한 기억에 둬 선택 변경이나 삭제 뒤에 이유만 남지 않게 한다."""
     if not body.agreed:
@@ -270,7 +283,11 @@ async def remember_reason(
             if await _current_answer(memories, body.request_id, body.question_id) != current:
                 raise AnswerChanged
             if not await memories.replace(
-                key, combined, sensitive=False, consent=SensitiveConsent()
+                key,
+                combined,
+                sensitive=False,
+                consent=SensitiveConsent(),
+                before_write=before_write,
             ):
                 raise AnswerChanged
             return await _receipt(memories, body.request_id), True

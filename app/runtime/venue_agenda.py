@@ -21,6 +21,8 @@ from app.contracts._base import Contract
 from app.contracts.agenda import AgendaWrite
 from app.contracts.interfaces import ActionConflict, Arguments, ToolSpec
 from app.contracts.operations import ResourceReadError
+from app.core.approval import check_change
+from app.core.run_access import require_access
 from app.integration.agenda import Agenda, AgendaConflict
 from app.integration.notice_times import SEOUL
 from app.integration.venues import Book, Changed, Reservation, Source
@@ -150,6 +152,8 @@ def agenda_spec(
                     if not await _present(agenda, key, body):
                         if not write:
                             continue
+                        await require_access()
+                        check_change(action)
                         if stopped() or now() >= row.starts_at:
                             raise Changed
                         await agenda.put(key, body)

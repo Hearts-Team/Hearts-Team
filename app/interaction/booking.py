@@ -408,7 +408,12 @@ class Booking:
         if not os.getenv("HEARTS_BOOKING_INQUIRY_NUMBERS", "unrestricted").strip(" ,"):
             return False
         settings = self.phone and self.phone.client.settings
-        if not (settings and settings.result_url and settings.result_secret):
+        if not (
+            settings
+            and self.phone.client.outbound_available
+            and settings.result_url
+            and settings.result_secret
+        ):
             return False
         # 잘못된 모델 설정으로 접수한 뒤 제안을 보류하지 않도록 생성 시점과 같은 검사를 한다.
         try:

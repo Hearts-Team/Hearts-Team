@@ -5,6 +5,9 @@ import hashlib
 import json
 import os
 import re
+from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -264,6 +267,21 @@ def confirm_config(settings: KatSettings) -> tuple[dict, dict]:
     return config, tool
 
 
+_before_request: ContextVar[Callable[[], None] | None] = ContextVar(
+    "kat_before_request", default=None
+)
+
+
+@contextmanager
+def outbound_check(check: Callable[[], None]):
+    """설정 잠금·자격 조회를 기다린 뒤에도 각 요청 직전 원 승인을 동기 확인한다."""
+    token = _before_request.set(check)
+    try:
+        yield
+    finally:
+        _before_request.reset(token)
+
+
 class KatClient:
     def __init__(self, settings: KatSettings, transport: httpx.AsyncBaseTransport | None = None):
         self.settings = settings
@@ -279,6 +297,8 @@ class KatClient:
         if not self.outbound_available:
             raise KatError("실제 전화 설정과 새 발신은 보류 중입니다.")
         await require_access()
+        if check := _before_request.get():
+            check()
         return await self._request(method, path, **kwargs)
 
     async def _request(self, method: str, path: str, **kwargs):

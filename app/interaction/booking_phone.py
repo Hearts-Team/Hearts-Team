@@ -34,7 +34,7 @@ from app.contracts.interfaces import ActionConflict, BookingResources, DispatchG
 from app.contracts.operations import BlockReason, RecheckPolicy, ResourceReadError, same_action
 from app.core.run_access import require_access
 from app.core.usage import log_phase
-from app.integration.connectors.kat import CallSpec, KatError, normalize
+from app.integration.connectors.kat import CallSpec, KatError, normalize, outbound_check
 
 from .phone import CALL_WAIT_SECONDS, FINAL, Call, ConfirmReport, InquiryState, PhoneService
 
@@ -253,6 +253,7 @@ class KatBookingPhone:
         if not (
             self._contacts
             and settings
+            and self.service.client.outbound_available
             and settings.result_url
             and settings.result_secret
             and self._checkup_permitted(req)
@@ -298,6 +299,7 @@ class KatBookingPhone:
         req = call.requirements
         if (
             self.service is None
+            or not self.service.client.outbound_available
             or action.scope != self.owner
             or action.expected_revision is not None
             or action.tool_name != "propose_booking"
@@ -365,8 +367,17 @@ class KatBookingPhone:
             record.error = refused
             await self.service._save(record)
             return _result(action, blocked="denied")
+
+        class Stopped(Exception):
+            pass
+
+        def still_allowed():
+            now = self.now()
+            if not gate.allows(now) or not support.allows(req, now):
+                raise Stopped
+
         async with record._lock:
-            with log_phase("phone_dial"):
+            with log_phase("phone_dial"), outbound_check(still_allowed):
                 try:
                     budget = (req.dial_before - self.now()).total_seconds()
                     async with asyncio.timeout(min(30, max(0, budget))):
@@ -380,6 +391,8 @@ class KatBookingPhone:
                         record.group, record.agent = group, agent
                         await self.service._save(record)
                         destination = await self._destination(binding, req)
+                except Stopped:
+                    return await self._block(record, "stopped")
                 except (KatError, KeyError, TypeError, ValueError, TimeoutError, ConnectionError):
                     return await self._block(record, "unsupported")
                 except ResourceReadError as exc:
@@ -402,10 +415,19 @@ class KatBookingPhone:
                         spec.phone_number, required=True
                     ):
                         return await self._block(record, "target_changed")
+
+                    def still_current():
+                        still_allowed()
+                        if self.now() >= valid_until:
+                            raise Stopped
+
                     try:
-                        record.receipt = await self.service.client.make_phone_call(
-                            group, channel, agent, action.operation_id, spec
-                        )
+                        with outbound_check(still_current):
+                            record.receipt = await self.service.client.make_phone_call(
+                                group, channel, agent, action.operation_id, spec
+                            )
+                    except Stopped:
+                        return await self._block(record, "stopped")
                     except KatError:
                         record.error = "발신 접수 여부를 확인할 수 없습니다."
                     await self.service._save(record)

@@ -60,6 +60,7 @@ from app.integration.connectors.kat import (
     KatClient,
     KatError,
     Receipt,
+    outbound_check,
 )
 
 logger = logging.getLogger(__name__)
@@ -339,7 +340,7 @@ class Call(BaseModel):
             destination=spec.phone_number,
             details=spec,
             reporting=bool(client.settings.result_url),
-            outbound_available=getattr(client, "outbound_available", True),
+            outbound_available=bool(getattr(client, "outbound_available", True)),
             status=status,
             end_reason=receipt.endReason if receipt else None,
             finished=self.finished,
@@ -595,6 +596,12 @@ class PhoneService:
 
     async def _dial(self, call: Call) -> None:
         action = call.approval.action
+
+        def still_allowed():
+            check_change(action)
+            if call._stopped and call._stopped.is_set():
+                raise ChangeBlocked("실행이 중지되어 발신하지 않았습니다.")
+
         try:
             await require_access()
             check_change(action)
@@ -602,7 +609,7 @@ class PhoneService:
                 call.error = refused
                 await self._save(call)
                 return
-            with log_phase("phone_dial"):
+            with log_phase("phone_dial"), outbound_check(still_allowed):
                 await require_access()
                 check_change(action)
                 call.group, channel, agent = await self.client.setup()

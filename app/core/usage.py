@@ -449,8 +449,8 @@ async def transmission(model, messages, options) -> AsyncGenerator[tuple[_Wait, 
                 background=tracker.background or step.role in MAIL_ROLES,
                 amount=lambda: _estimated_cost(model, messages, options),
             )
-            await verify_evidence()
             await require_access()
+            await verify_evidence()
             check_before_send()
             with track_request(region, model_id, step=step, tracker=tracker) as response:
                 # 하위 요청이 겹쳐도 시작 시점의 전송 순번으로 정산한다.

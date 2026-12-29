@@ -100,8 +100,8 @@ async def _attempt(chain, messages, options):
                 raise
             continue
         # 이미 보낸 요청의 답은 근거가 바뀌었으면 쓰지 않는다.
-        await verify_evidence()
         await require_access()
+        await verify_evidence()
         return result
 
 
@@ -176,8 +176,8 @@ async def stream(
                     async with stream_attempt(chat.astream(request, **options)) as chunks:
                         async for chunk in chunks:
                             received = True
-                            await verify_evidence()
                             await require_access()
+                            await verify_evidence()
                             on_chunk(chunk)
                 except EvidenceChanged:
                     # 첫 조각을 받았으면 이미 보낸 요청이다.
@@ -185,8 +185,8 @@ async def stream(
                         raise
                     continue
                 # 마지막 조각 뒤 종료와 정산을 기다리는 동안에도 바뀔 수 있다.
-                await verify_evidence()
                 await require_access()
+                await verify_evidence()
                 return
 
         await retry_model(read, delays, budget=budget, can_retry=lambda: not received)

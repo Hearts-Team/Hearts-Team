@@ -3,10 +3,13 @@
 import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta
+from typing import Annotated
 
 import pytest
+from langchain_core.tools import InjectedToolArg, tool
 
-from app.contracts import ApprovalStatus, TaskStatus, ToolResult
+from app.contracts import Action, ApprovalStatus, TaskStatus, ToolResult
+from app.contracts.interfaces import ToolSpec
 from app.runtime import checkpoint, graph, runs
 from app.runtime.router import DecideRun, decide_run
 
@@ -77,7 +80,37 @@ def test_version_changed_while_waiting_for_user(reopen, monkeypatch):
     asyncio.run(scenario())
 
 
-def test_expiry_and_version_change_do_not_block_lookup_of_sent_action(reopen, monkeypatch):
+def test_restored_decision_after_deadline_does_not_offer_a_new_send(reopen, monkeypatch):
+    bank = Bank()
+    use(monkeypatch, script([call(amount=2)]), bank.spec())
+
+    async def scenario():
+        async with reopen() as storage:
+            job = start(storage)
+            await job.worker
+            deadline = job.approval.expires_at
+            saved = asyncio.Event()
+
+            async def pause():
+                saved.set()
+                await asyncio.Future()
+
+            monkeypatch.setattr(job, "_unsafe_checkpoint", pause)
+            assert job.decide(ApprovalStatus.APPROVED)
+            await until(saved.is_set)
+            await job.suspend()
+        at(monkeypatch, deadline)
+        async with reopen() as storage:
+            restored = (await runs.restore_runs(storage, None))[job.id]
+            await restored.worker
+            assert not restored.waiting and not bank.sent
+            assert restored.result.status == TaskStatus.FAILED and "기한" in restored.result.message
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("outcome", ["succeeded", "unknown"])
+def test_expiry_and_version_change_do_not_block_lookup_of_sent_action(reopen, monkeypatch, outcome):
     bank = Bank()
     bank.block = True
     model = script([call(amount=2)], "완료")
@@ -85,7 +118,7 @@ def test_expiry_and_version_change_do_not_block_lookup_of_sent_action(reopen, mo
 
     async def check(action):
         checked.append(action)
-        return ToolResult(operation_id=action.operation_id, outcome="succeeded")
+        return ToolResult(operation_id=action.operation_id, outcome=outcome)
 
     spec = replace(bank.spec(), recover=check)
     use(monkeypatch, model, spec)
@@ -104,6 +137,7 @@ def test_expiry_and_version_change_do_not_block_lookup_of_sent_action(reopen, mo
             await resumed.worker
             assert resumed.result.status == TaskStatus.COMPLETED
             assert checked == bank.sent == [job.approval.action]
+            assert tool_result(model)["outcome"] == outcome
 
     asyncio.run(scenario())
 
@@ -118,15 +152,18 @@ def test_recheck_after_waiting_for_unknown_result(monkeypatch):
         async def check(action):
             checks.append(action)
             if len(checks) == 2:
-                at(monkeypatch, job.approval.expires_at)
+                at(monkeypatch, deadline)
             return ToolResult(operation_id=action.operation_id, outcome="unknown")
 
         use(monkeypatch, model, replace(bank.spec(), recover=check))
         job = start(checkpoint.memory_storage())
         await job.worker
+        deadline = job.approval.expires_at
+        at(monkeypatch, deadline - timedelta(seconds=60))
         job.decide(ApprovalStatus.APPROVED)
         await job.worker
         assert job.approval.recovery_reason == "unknown_outcome"
+        assert job.approval.expires_at == deadline
         job.decide(ApprovalStatus.APPROVED)
         await job.worker
         assert len(checks) == 2 and len(bank.sent) == 1
@@ -149,6 +186,43 @@ def test_mismatched_revision_stops_before_send(monkeypatch):
         job.decide(ApprovalStatus.APPROVED)
         await job.worker
         assert not bank.sent and job.result.status == TaskStatus.FAILED
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("revision", [2, "2"])
+def test_server_evidence_is_checked_against_execution_schema(monkeypatch, revision):
+    sent = []
+
+    @tool
+    async def save(
+        value: str,
+        *,
+        revision: Annotated[int, InjectedToolArg],
+        action: Annotated[Action, InjectedToolArg],
+    ) -> ToolResult:
+        """서버에서 확인한 버전에 값을 저장한다."""
+        sent.append((value, revision, action))
+        return ToolResult(operation_id=action.operation_id, outcome="succeeded")
+
+    model = script([call("save", value="승인", revision=99)], "완료")
+    spec = ToolSpec(
+        tool=save, needs_approval=True, prepare=lambda args: {**args, "revision": revision}
+    )
+    use(monkeypatch, model, spec)
+
+    async def scenario():
+        job = start(checkpoint.memory_storage())
+        await job.worker
+        action = job.approval.action
+        assert action.arguments == {"value": "승인", "revision": revision}
+        assert job.decide(ApprovalStatus.APPROVED)
+        await job.worker
+        if revision == 2:
+            assert sent == [("승인", 2, action)]
+            assert job.result.status == TaskStatus.COMPLETED
+        else:
+            assert not sent and job.result.status == TaskStatus.FAILED
 
     asyncio.run(scenario())
 

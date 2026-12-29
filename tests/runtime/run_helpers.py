@@ -3,7 +3,8 @@
 import asyncio
 import json
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -15,8 +16,10 @@ from langchain_core.tools import InjectedToolArg, tool
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.store.postgres.aio import AsyncPostgresStore
 
-from app.contracts import Action, Scope, ToolResult
+from app.contracts import Action, Approval, Scope, ToolResult
 from app.contracts.interfaces import ToolSpec
+from app.core import approval
+from app.core.run_access import AccessRevoked, RunAccess, bind_access
 from app.runtime import checkpoint, runs
 
 DATABASE = os.getenv("HEARTS_TEST_DATABASE_URL", "")
@@ -120,6 +123,33 @@ def script(*replies):
 
 def new_scope():
     return Scope(user_id=uuid4(), assistant_id=uuid4())
+
+
+@contextmanager
+def blocked_after_wait(monkeypatch, action, cause):
+    """원본 조회를 기다리는 사이 한 조건만 바꾼다. 실제 시간과 외부 키를 쓰지 않는다."""
+    stopped = asyncio.Event()
+    access = RunAccess(key_id=uuid4(), scope=action.scope)
+    deadline = datetime.now(UTC) + timedelta(minutes=1)
+    accepted = Approval(approval_id=uuid4(), action=action, expires_at=deadline, status="approved")
+    verify = AsyncMock(return_value=True)
+
+    def interrupt():
+        if cause == "expired":
+            monkeypatch.setattr(approval, "datetime", Mock(now=lambda tz: deadline))
+        elif cause == "revoked":
+            verify.return_value = False
+        else:
+            assert cause == "stopped"
+            stopped.set()
+
+    error = AccessRevoked if cause == "revoked" else approval.ChangeBlocked
+    with (
+        bind_access(access, verify),
+        approval.approved_change(accepted, stopped),
+        pytest.raises(error),
+    ):
+        yield interrupt
 
 
 def select_tools(monkeypatch, *specs):

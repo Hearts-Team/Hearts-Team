@@ -22,6 +22,8 @@ from app.contracts import (
 )
 from app.contracts._base import Contract
 from app.contracts.interfaces import ActionConflict, Arguments, ToolSpec
+from app.core.approval import check_change
+from app.core.run_access import require_access
 from app.core.usage import active_usage
 from app.memory.conversation import enabled
 from app.memory.extraction import SEOUL, judge
@@ -231,6 +233,8 @@ def preference_specs(
             usage = active_usage.get()
             if usage is None:
                 return failed("이유를 확인할 수 없어 저장하지 않았습니다.")
+            await require_access()
+            check_change(action)
             try:
                 await check_reason(reason, usage, judge)
             except UnknownAnswer:
@@ -244,8 +248,15 @@ def preference_specs(
             if text != reason or stopped() or not enabled():
                 raise UnknownAnswer
 
+        async def before_write() -> None:
+            # 소유자·기억 키 잠금과 원본 조회가 끝난 뒤 선택과 이유 각각의 저장 직전에 검사한다.
+            await require_access()
+            check_change(action)
+            if stopped() or not enabled():
+                raise UnknownAnswer
+
         try:
-            await remember_answer(memories, confirmed, now=now())
+            await remember_answer(memories, confirmed, now=now(), before_write=before_write)
             if reason:
                 body = PreferenceReason(
                     **confirmed.model_dump(),
@@ -253,7 +264,7 @@ def preference_specs(
                     agreed=True,
                     reason=reason,
                 )
-                await remember_reason(memories, body, checked_reason)
+                await remember_reason(memories, body, checked_reason, before_write=before_write)
         except (UnknownAnswer, AnswerChanged):
             if await answer_is_current(memories, confirmed, now=now()):
                 return ToolResult(

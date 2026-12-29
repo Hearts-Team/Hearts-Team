@@ -365,7 +365,13 @@ class VenueTools(Contract):
                 raise ActionConflict("승인 범위가 다릅니다.")
             try:
                 await book.reserve(
-                    offer, action.operation_id, now, stopped, run_id=run_id, mode=mode
+                    offer,
+                    action.operation_id,
+                    now,
+                    stopped,
+                    run_id=run_id,
+                    mode=mode,
+                    action=action,
                 )
             except Changed:
                 return ToolResult(

@@ -19,7 +19,7 @@ from app.runtime.steps import validate_arguments
 from app.runtime.venue_agenda import agenda_spec
 from app.runtime.venue_tools import VenueTools
 
-from .run_helpers import new_scope
+from .run_helpers import blocked_after_wait, new_scope
 
 NOW = datetime(2031, 5, 1, 8, tzinfo=SEOUL)
 START = NOW + timedelta(days=2, hours=2)
@@ -111,6 +111,49 @@ def action_for(task, spec, ref, rows):
 
 async def invoke(spec, action):
     return await spec.tool.ainvoke({**action.arguments, "action": action})
+
+
+@pytest.mark.parametrize("cause", ["expired", "revoked", "stopped"])
+@pytest.mark.parametrize("destination", ["ledger", "calendar"])
+def test_venue_write_rechecks_after_waiting_for_original(calendar, monkeypatch, cause, destination):
+    async def scenario():
+        storage, task = memory_storage(), request()
+        book = Book(storage, task.scope)
+        if destination == "calendar":
+            venues, spec, ref = await setup(storage, task, calendar.original)
+            action = action_for(task, spec, ref, venues.confirmed[ref])
+        else:
+            view = await book.seed(FixtureRequest(request_id=uuid4()), NOW)
+            venues = VenueTools(round_id=view.round_id)
+            ref = venues.bind(calendar.original)
+            source = venues.events[ref]
+            offer = (await book.read()).offers(source, calendar.original, NOW, 3, 60)[0]
+            slot = str(offer.slot_id)
+            venues.offers[slot] = offer
+            tools = venues.specs(book, task, uuid4(), "openai", now, active, None, None)
+            spec = next(s for s in tools if s.tool.name == "reserve_venue")
+            action = Action(
+                operation_id=uuid4(),
+                task_id=task.task_id,
+                scope=task.scope,
+                tool_name=spec.tool.name,
+                arguments={"slot_id": slot, "offer": offer.model_dump(mode="json")},
+            )
+        before = await book.read()
+        get = calendar.get
+
+        async def delayed(key):
+            item = await get(key)
+            interrupt()
+            return item
+
+        with blocked_after_wait(monkeypatch, action, cause) as interrupt:
+            monkeypatch.setattr(calendar, "get", delayed)
+            await invoke(spec, action)
+        assert calendar.inserts == 0
+        assert await book.read() == before
+
+    asyncio.run(scenario())
 
 
 def test_hearts_schedule_approval_is_separate_and_recovers_without_duplicates(calendar):

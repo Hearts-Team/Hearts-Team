@@ -31,7 +31,7 @@ from app.contracts.interfaces import (
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import ProposalEvidence, StaleProblem
 from app.core.config import RUNTIME_RETENTION_MINUTES
-from app.core.run_access import current_access
+from app.core.run_access import AccessRevoked, AccessUnavailable, current_access
 
 from .check_decision import DecisionSubmission
 from .check_execution import ExecutionProviders
@@ -55,7 +55,7 @@ from .demo import DemoModel
 from .executor import TRANSPORT_ERRORS
 from .graph import AgentRuntime
 from .proposal_source import StoredProposalSource
-from .runs import Run, RunRecord, RunView, run_capacity
+from .runs import Run, RunRecord, RunView, resume_proposal, run_capacity
 from .state import Mode
 
 if TYPE_CHECKING:
@@ -543,6 +543,13 @@ class CheckRequests:
         run = self.runs.get(run_id)
         if not run or run.expired or run.task.scope != scope:
             return None
+        if run._access_hold:
+            if current_access() != run.access or not await resume_proposal(run):
+                raise ResourceReadError("unavailable")
+            # 복원 중 실행 표식이 소진되어 버전이 바뀔 수 있다.
+            body = await self.ledger.body(run_id)
+            if not body or "closed_check" in body:
+                raise ResourceReadError("unavailable")
         if deciding:
             # 소유자·보관 확인만 한다. 거절에는 외부 재조회가 없고 승인만 최신 조건을 검사한다.
             if run._submission and run._submission.uncertain:
@@ -691,7 +698,7 @@ class CheckRequests:
         self, run: Run, body: dict, *, reading: _ListRead | None = None
     ) -> BookingApprovalView | None:
         state = run.check
-        if not run.waiting or not run.approval:
+        if run._access_hold or not run.waiting or not run.approval:
             return None
         if run.id in self.ledger.quarantined:
             raise ResourceReadError("unavailable")
@@ -776,8 +783,14 @@ class CheckRequests:
             # 구독 행이 없는 서버의 알림 처리에는 활성 여부만 적용한다.
             if current_access() is not None and run.access != current_access():
                 continue
+            if run._access_hold and not await resume_proposal(run):
+                continue
             if run.access:
-                await run.authorize()
+                try:
+                    await run.authorize()
+                except (AccessRevoked, AccessUnavailable):
+                    # 원 자격을 확인할 수 없는 카드만 제외한다. 다른 자격으로 대체하지 않는다.
+                    continue
             if not self._listed_wait(run):
                 if run.saving_approval:
                     # 쓰기 결과를 조회할 수 없으면 목록도 미확정이다.
@@ -824,7 +837,13 @@ class CheckRequests:
         if scope in self._unverified.values():
             raise ResourceReadError("unavailable")
         for run in self.runs.values():
-            if run.check and run.task.scope == scope and run.check_unavailable:
+            if (
+                run.check
+                and run.task.scope == scope
+                and not run._access_hold
+                and (current_access() is None or current_access() == run.access)
+                and run.check_unavailable
+            ):
                 raise ResourceReadError("unavailable")
         result = []
         for run, state, view in visible:

@@ -69,6 +69,7 @@ async def serve(
     delivery=None,
     other_scene=None,
     registry=None,
+    verify_access=None,
 ):
     @asynccontextmanager
     async def open_storage():
@@ -88,6 +89,7 @@ async def serve(
             )
     provider = _DecisionOnly if execution is _DECISION_ONLY else CheckProviders
     app = FastAPI()
+    app.state.verify_access = verify_access
     app.state.check_providers = provider(
         inputs=registry.lookup,
         now=scene.now,

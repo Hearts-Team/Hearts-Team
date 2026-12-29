@@ -19,7 +19,10 @@ def offline(event, args):
 
 
 async def observe():
+    import httpx
+
     from app.contracts import Scope
+    from app.integration.connectors.kat import KatClient, KatError, KatSettings
     from app.runtime.checkpoint import memory_storage
     from app.runtime.previews import RunPreviews
     from app.runtime.widget_work import work_items
@@ -58,15 +61,33 @@ async def observe():
 
     first = await visible()
     runs[UUID(int=12)].check_unavailable = False
-    return [first, await visible()]
+    calls = []
+
+    class OfflineTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            calls.append(request.method)
+            return httpx.Response(200, json={"code": "0", "result": []})
+
+    # 실업체 설정 경로에 도달하는지만 센다. 네트워크와 실제 자격은 사용하지 않는다.
+    client = KatClient(KatSettings("synthetic"), OfflineTransport())
+    try:
+        await client.request("GET", "/group")
+    except KatError:
+        if client.outbound_available is not False:
+            raise
+    return {"visible": [first, await visible()], "setup_requests": len(calls)}
 
 
 def compare(base: Path):
     branch = Path(__file__).resolve().parents[1]
     if base.resolve() == branch:
         raise SystemExit("서로 다른 두 작업 폴더를 지정하세요.")
+    if (base / ".venv").resolve() == (branch / ".venv").resolve():
+        raise SystemExit("두 작업 폴더에서 서로 다른 가상환경을 사용하세요.")
     for name, path in (("base", base.resolve()), ("candidate", branch)):
         rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip()
+        if subprocess.check_output(["git", "status", "--porcelain"], cwd=path):
+            rev += "+local"
         python = path / ".venv/bin/python"
         if not python.is_file() or (path / ".env").exists():
             raise SystemExit(f"{name}에는 별도 .venv가 필요하고 .env가 없어야 합니다.")
@@ -85,9 +106,12 @@ def compare(base: Path):
             )
         observations = json.loads(result)
         print(name, rev, observations)
-        if name == "candidate" and observations != [[10], [10, 12]]:
-            raise SystemExit("현재 실행·복구 결과가 기대와 다릅니다.")
-        if name == "base" and any(10 not in view or 13 in view for view in observations):
+        if name == "candidate" and observations != {
+            "visible": [[10], [10, 12]],
+            "setup_requests": 0,
+        }:
+            raise SystemExit("현재 실행·복구 또는 발신 보류 결과가 기대와 다릅니다.")
+        if name == "base" and any(10 not in view or 13 in view for view in observations["visible"]):
             raise SystemExit("비교 기준의 정상 실행 또는 소유자 구분을 확인하세요.")
 
 

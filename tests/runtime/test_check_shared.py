@@ -235,7 +235,8 @@ def test_shared_keys_isolate_and_restore_approval(
         client.portal.call(until, lambda: bool(options["delivery"].handoff.accepted))
         assert len(sent) == 2
         current = client.get(url, headers=phone).json()["booking_state"]["current"]
-        assert client.get(PENDING, headers=tablet).json() == [current]
+        assert client.get(PENDING, headers=phone).json() == [current]
+        assert client.get(PENDING, headers=tablet).json() == []
         aid = current["approval"]["approval_id"]
         decision = {"approval_id": aid, "approve": True, "option_id": "confirm_within_limits"}
         assert client.post(url + "/decision", headers=key, json=decision).status_code == 409
@@ -253,8 +254,10 @@ def test_shared_keys_isolate_and_restore_approval(
     monkeypatch.setenv("HEARTS_LLM_MODELS", '{"tool_select":"luna"}')
     with shared() as client:
         assert client.get(PENDING, headers=phone).json() == [current]
-        assert client.get(url, headers=tablet).json()["booking_state"]["current"] == current
-        assert client.post(url + "/decision", headers=tablet, json=decision).status_code == 200
+        assert client.get(url, headers=tablet).status_code == 403
+        assert client.post(url + "/decision", headers=tablet, json=decision).status_code == 403
+        assert client.get(url, headers=phone).json()["booking_state"]["current"] == current
+        assert client.post(url + "/decision", headers=phone, json=decision).status_code == 200
         client.portal.call(assert_handoffs, options, scene, UUID(run_id), UUID(aid), 1)
         _assert_isolated_requests(sent, scene)
         public.assert_not_awaited()
@@ -274,13 +277,14 @@ def test_shared_keys_isolate_and_restore_approval(
         result = client.get(url, headers=phone).json()
         assert result["mode"] == "openai"
         assert result["status"] == "completed" and result["booking_result"]["calendar"] == "updated"
-        assert stream_result(client.get(url + "/events", headers=tablet).text) == result
+        assert client.get(url + "/events", headers=tablet).status_code == 403
+        assert stream_result(client.get(url + "/events", headers=phone).text) == result
         assert client.get(url, headers=other).status_code == 404
         assert client.get(url + "/events", headers=other).status_code == 404
         assert scene.phone.dial_count == scene.resources.update_calls == 1
         assert builds.call_count == 2 and len(sent) == 4
         mock.assert_not_called()
-        # 승인한 기기가 바뀌어도 확인·실행 모두 최초 접수 키의 사용량과 일 예산에 기록한다.
+        # 다른 키의 결정이 거부된 뒤에도 확인·실행은 최초 접수 키의 사용량과 일 예산에 기록한다.
         mine = client.get("/api/runs/usage", headers=phone).json()
         second_key = client.get("/api/runs/usage", headers=tablet).json()
         assert mine["total"]["requests"] == 4

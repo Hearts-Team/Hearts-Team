@@ -12,6 +12,7 @@ import pytest
 import sqlalchemy as sa
 from fastapi import FastAPI
 
+from app.integration.connectors.kat import KatClient
 from app.interaction import booking
 from app.interaction.apns import APNs
 from app.proactivity.booking_store import BookingStore
@@ -93,6 +94,10 @@ def live(monkeypatch, proxy, engine, reopen, api, check_records):
     monkeypatch.setenv("KAT_RESULT_URL", "https://example.org/kat/result")
     monkeypatch.setenv("KAT_RESULT_SECRET", "z" * 40)
     sink, kat = PushSink(), FakeKat()
+    # 가능 여부를 처음 계산하는 시점부터 모의 전송부를 사용한다.
+    monkeypatch.setattr(
+        "app.playground.KatClient", lambda settings: KatClient(settings, httpx.MockTransport(kat))
+    )
     original = BookingStore.register_device
 
     def track_device(store, scope, device_id, registration):

@@ -4,13 +4,14 @@ import asyncio
 import json
 from datetime import timedelta
 from unittest.mock import AsyncMock, Mock, PropertyMock
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
 from app.contracts import BookingApprovalView, BookingViewState
 from app.contracts.operations import ResourceReadError
 from app.core.config import APPROVAL_TTL
+from app.core.run_access import AccessUnavailable, RunAccess, bind_access
 from app.runtime import check_requests, checkpoint, router, runs
 from app.runtime import checks as check_limits
 
@@ -25,6 +26,79 @@ from .test_proposal_source import stored
 
 LEGACY = {router.BOOKING_HEADER: "1"}
 OTHER = {"other": "1"}
+
+
+@pytest.mark.parametrize("outcome", ["recover", "revoked", "stop"])
+def test_restore_access_failure_only_affects_the_original_proposal(monkeypatch, outcome):
+    scene = CheckExample()
+    other = CheckExample("checkup", scope=scene.scope, anchor=scene.now())
+    model = prepare(runs=2)
+    first, second = (
+        RunAccess(key_id=uuid4(), session_id=uuid4(), scope=scene.scope) for _ in range(2)
+    )
+    state = "active"
+
+    async def verify(access):
+        if access == first and state == "unavailable":
+            raise AccessUnavailable
+        return access != first or state != "revoked"
+
+    async def scenario():
+        nonlocal state
+        storage = checkpoint.memory_storage()
+        options = dict(other_scene=other, verify_access=verify)
+        async with serve(monkeypatch, scene, model, storage, **options) as (client, checks):
+            ids, views = [], []
+            for item, access in ((scene, first), (other, second)):
+                with bind_access(access, verify):
+                    accepted = await client.post(path(item), json=body())
+                    assert accepted.status_code == 202
+                    run_id = UUID(accepted.json()["run_id"])
+                    await checks.runs[run_id].worker
+                    ids.append(run_id)
+                    (view,) = (await client.get("/api/pending")).json()
+                    views.append(view)
+            original = await checks.ledger.body(ids[0])
+        state = "revoked" if outcome == "revoked" else "unavailable"
+        async with serve(monkeypatch, scene, model, storage, **options) as (client, checks):
+            url = f"/api/runs/{ids[0]}"
+            assert not checks.ledger.quarantined
+            with bind_access(second, verify):
+                assert (await client.get("/api/pending")).json() == [views[1]]
+                if outcome == "revoked":
+                    closed = await checks.ledger.body(ids[0])
+                    assert closed["closed_check"]["status"] == "cancelled"
+                    assert ids[0] not in checks.runs
+                else:
+                    held = checks.runs[ids[0]]
+                    assert held.booking_view is None and held.worker is None and held.expiry is None
+                    assert await checks.ledger.body(ids[0]) == original
+                if outcome == "stop":
+                    stopped = await client.post(url + "/cancel")
+                    assert stopped.status_code == 204 and not stopped.content
+                    assert (await checks.ledger.body(ids[0]))["closed_check"][
+                        "status"
+                    ] == "cancelled"
+                    assert (await client.get("/api/pending")).json() == [views[1]]
+            if outcome == "recover":
+                with bind_access(first, verify):
+                    assert (await client.get(url)).status_code == 503
+                    state = "active"
+                    # 2개 요청이 동시에 복원해도 원 기한의 승인 하나만 재개한다.
+                    before = Mock(wraps=held._wait_for_input)
+                    monkeypatch.setattr(held, "_wait_for_input", before)
+                    for reply in await asyncio.gather(
+                        client.get("/api/pending"), client.get("/api/pending")
+                    ):
+                        assert reply.json() == [views[0]]
+                    before.assert_called_once()
+                    assert await checks.ledger.body(ids[0]) == original
+            assert not checks.ledger.quarantined
+            assert model.ainvoke.await_count == 4
+            scene.assert_read_only()
+            other.assert_read_only()
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
 def test_pending_shares_only_concurrent_reads_and_rechecks_each_wait(monkeypatch):

@@ -193,6 +193,48 @@ def test_manual_call_expires_while_setting_up(client, monkeypatch, fake):
     assert fake.agents and not fake.dials
 
 
+@pytest.mark.parametrize("phase", ["setup", "dial"])
+def test_call_expires_during_final_credential_check(client, monkeypatch, fake, phase):
+    from app.core import approval
+    from app.integration.connectors import kat
+
+    path = prepare(client)
+    service = client.app.state.phone
+    deadline = service.calls[UUID(path.split("/")[-1])].approval.expires_at
+    request = service.client.request
+    expired = False
+
+    async def observe(method, url, **kwargs):
+        nonlocal expired
+        if method == "POST" and url.endswith("/agent" if phase == "setup" else "/calls"):
+            expired = True
+        return await request(method, url, **kwargs)
+
+    async def verify():
+        if expired:
+            monkeypatch.setattr(approval, "datetime", Mock(now=lambda tz: deadline))
+
+    monkeypatch.setattr(service.client, "request", observe)
+    monkeypatch.setattr(kat, "require_access", verify)
+    response = client.post(path + "/decision", json={"approve": True})
+    assert expired and response.json()["status"] == "SETUP_FAILED"
+    assert bool(fake.agents) == (phase == "dial")
+    assert not fake.dials
+
+
+def test_call_view_serializes_client_availability_as_boolean():
+    async def scenario():
+        service = PhoneService(Mock())
+        owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+        draft = await service.prepare(owner, CallSpec(phone_number="01000000000", objective="시험"))
+        assert draft.outbound_available is True
+        service.client.outbound_available = False
+        call = service.owned(owner, draft.id)
+        assert call.view(service.client).outbound_available is False
+
+    asyncio.run(scenario())
+
+
 def test_local_call_removed_after_two_hours(fake):
     async def scenario():
         service = PhoneService(KatClient(KatSettings("fake"), httpx.MockTransport(fake)))

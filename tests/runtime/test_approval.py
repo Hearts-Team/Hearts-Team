@@ -420,6 +420,7 @@ def test_crash_after_decision_requires_fresh_approval_of_saved_edits(reopen, mon
             assert approval.status == ApprovalStatus.PENDING
             assert approval.recovery_reason == "unconfirmed_decision"
             assert approval.approval_id != run.approval.approval_id
+            assert approval.expires_at == run.approval.expires_at
             assert approval.action == run.approval.action
             assert model.ainvoke.await_count == 1 and not bank.sent
             await restored.suspend()

@@ -653,16 +653,14 @@ class AgentRuntime:
             ):
                 draft = Approval.model_validate(saved.values["approval"])
                 action = draft.action
+                deadline = min(draft.expires_at, decision.expires_at)
                 if decision.status == ApprovalStatus.APPROVED:
                     spec = self.specs.get(action.tool_name)
                     if spec is None or not spec.needs_approval:
                         raise ChangeBlocked("승인한 도구를 확인할 수 없습니다.")
                     action = _approved_action(draft, decision, spec)
                     # resume의 인자가 노드에서 바뀌어도 승인 근거는 함께 바뀌지 않아야 한다.
-                    trace.approved = decision.model_copy(
-                        deep=True,
-                        update={"expires_at": min(draft.expires_at, decision.expires_at)},
-                    )
+                    trace.approved = decision.model_copy(deep=True, update={"expires_at": deadline})
                 trace.log.event(
                     "approval",
                     decision.status.value,
@@ -673,6 +671,7 @@ class AgentRuntime:
                     resume={
                         "status": decision.status.value,
                         "arguments": action.arguments,
+                        "expires_at": deadline.isoformat(),
                     }
                 )
             if isinstance(graph_input, Command) or trace.recovering:
@@ -1618,6 +1617,8 @@ class AgentRuntime:
         action = draft["action"]
         if status == ApprovalStatus.APPROVED:
             action = {**action, "arguments": decision["arguments"]}
+            # 저장된 결정 쪽의 더 이른 기한도 execute 재시작 때 유지한다.
+            draft = {**draft, "expires_at": decision.get("expires_at", draft["expires_at"])}
         return {"approval": {**draft, "status": status.value, "action": action}}
 
     async def _execute(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
@@ -1656,12 +1657,19 @@ class AgentRuntime:
             spec = self.specs.get(action.tool_name)
             if spec is None or not spec.needs_approval:
                 raise ChangeBlocked("승인한 도구의 실행 조건이 변경되었습니다.")
+            retry = approval.recovery_reason == "unknown_outcome"
             if restored and not recovering:
                 # 승인 저장 뒤 취소 저장에 실패했을 수 있다. 아직 execute에 진입하지 않았다.
-                if approval.recovery_reason != "unknown_outcome":
+                if not retry:
                     self._check_contract(state, spec)
-                return self._reconfirm(approval, approval.recovery_reason or "unconfirmed_decision")
-            retry = approval.recovery_reason == "unknown_outcome"
+                if datetime.now(UTC) < approval.expires_at:
+                    return self._reconfirm(
+                        approval, approval.recovery_reason or "unconfirmed_decision"
+                    )
+                if not retry:
+                    raise ChangeBlocked("실행 기한이 지나 요청을 보내지 않았습니다.")
+                # 앞선 전송의 결과는 원래 기한 뒤에도 조회만 허용한다.
+                recovering = True
             with trace.log.parent(approval.approval_id):
                 if recovering or (retry and spec.recover):
                     # 복구 중이거나 사용자가 다시 승인하는 동안 결과가 도착했을 수 있다.
@@ -1684,7 +1692,11 @@ class AgentRuntime:
                     else:
                         if self._uncertain(result) and spec.recover:
                             result = await self._attempt(trace, spec, action, check=True)
-                if self._uncertain(result) and not retry:
+                if (
+                    self._uncertain(result)
+                    and not retry
+                    and datetime.now(UTC) < approval.expires_at
+                ):
                     return trace.with_progress(self._reconfirm(approval, "unknown_outcome"))
         elif approval.recovery_reason == "unknown_outcome":
             # 거절이나 만료는 추가 시도만 막는다. 최초 요청의 결과는 여전히 모른다.
@@ -1716,7 +1728,7 @@ class AgentRuntime:
             approval_id=uuid4(),
             action=approval.action,
             preview=approval.preview,
-            expires_at=datetime.now(UTC) + APPROVAL_TTL,
+            expires_at=approval.expires_at,
             recovery_reason=reason,
         )
         return {"approval": draft.model_dump(mode="json")}
@@ -1744,7 +1756,12 @@ class AgentRuntime:
         if datetime.now(UTC) >= min(accepted.expires_at, approval.expires_at):
             raise ChangeBlocked("실행 기한이 지나 요청을 보내지 않았습니다.")
         try:
-            args = validate_arguments(spec.tool, action.arguments).model_dump(mode="json")
+            # prepare가 제공한 증빙·대상은 모델 입력에는 숨기지만 실행 시에는 함께 검사한다.
+            candidate = action.model_copy(deep=True)
+            checked = spec.tool.get_input_schema().model_validate(
+                {**candidate.arguments, "action": candidate}
+            )
+            args = checked.model_dump(mode="json", exclude={"action"})
         except ValueError:
             raise ChangeBlocked("승인한 인자가 현재 도구 규격과 다릅니다.") from None
         if not same_arguments(args, action.arguments):

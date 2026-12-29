@@ -22,7 +22,7 @@ from app.runtime.clarification import QuestionInput
 from app.runtime.steps import validate_arguments
 
 from .api_helpers import local_client, stream_result
-from .run_helpers import call, new_scope, script
+from .run_helpers import blocked_after_wait, call, new_scope, script
 
 PREFIX = "관련 선호(참고용, 현재 요청 우선)\n"
 CHOICE = "밖에서 새로운 경험하기"
@@ -196,6 +196,40 @@ def test_reason_requires_matching_direct_input_and_filters_private_text(task, te
         (spec,) = specs(storage, task, *pair)
         with pytest.raises(ValueError):
             draft(task, spec, include_reason=True)
+
+
+@pytest.mark.parametrize("cause", ["expired", "revoked", "stopped"])
+@pytest.mark.parametrize("reason", [False, True])
+def test_preference_rechecks_after_waiting_for_memory(task, monkeypatch, cause, reason):
+    async def scenario():
+        storage = memory_storage()
+        memories = MemoryStore(storage.store, task.scope)
+        (spec,) = specs(storage, task, *reply())
+        action = draft(task, spec, include_reason=reason)
+        judge = AsyncMock(return_value=Judgement(about_user=True, sensitive=False))
+        monkeypatch.setattr(chat_preferences, "judge", judge)
+        # 1차 저장은 소유자 잠금 뒤 조회한다. 이유는 그 선택을 다시 읽은 뒤에만 추가한다.
+        method = "load_active" if reason else "load"
+        read = getattr(MemoryStore, method)
+
+        async def delayed(self, *args, **kwargs):
+            rows = await read(self, *args, **kwargs)
+            if not reason or rows:
+                interrupt()
+            return rows
+
+        with using(UsageTracker()), blocked_after_wait(monkeypatch, action, cause) as interrupt:
+            monkeypatch.setattr(MemoryStore, method, delayed)
+            await approved(spec, action)
+        saved = await read(memories, at=datetime.now(UTC)) if reason else await read(memories)
+        if reason:
+            (choice,) = saved.values()
+            assert CHOICE in choice.text and REASON not in choice.text
+            assert judge.await_count == 1
+        else:
+            assert not saved and not judge.await_count
+
+    asyncio.run(scenario())
 
 
 def test_optional_choice_requires_approval_and_recovery_never_rewrites(task):

@@ -87,7 +87,16 @@ from .check_requests import CheckRequests
 from .check_state import ClosedCheck
 from .check_store import CheckConflict
 from .checkpoint import RUNS, decode_run_entry, open_storage, runtime_owner
-from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacity, watch_access
+from .runs import (
+    AnswerSaveError,
+    Mode,
+    Run,
+    RunView,
+    restore_runs,
+    run_capacity,
+    stop_proposal,
+    watch_access,
+)
 
 MAX_RUNS = 50
 MOBILE_DECISION_SECONDS = 25
@@ -1047,7 +1056,7 @@ async def cancel_run(run: Annotated[Run, Depends(owned_run)], v2: BookingV2) -> 
     reveal = run.access == current_access() and not run._unknown_origin
     # DB 조회 장애 중에도 모델과 도구를 먼저 중단한다.
     active_check = run.checks is not None and run.result is None
-    await run.cancel()
+    await stop_proposal(run)
     if active_check:
         # 중단 신호와 종료 저장이 경합했으면 메모리의 이전 판정 대신 저장된 결과를 사용한다.
         try:

@@ -1,6 +1,9 @@
 """원 자격과 별도 위임의 범위는 키·회차·명령과 함께 확인한다."""
 
+import asyncio
 from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -74,3 +77,28 @@ def test_grant_is_bound_to_its_own_session_and_operation(channel):
 def test_approval_does_not_coerce_boolean_to_number():
     assert not same_arguments({"value": True}, {"value": 1})
     assert same_arguments({"a": 1, "b": 2}, {"b": 2, "a": 1})
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_bad_restoration_does_not_cancel_sibling(reverse):
+    from app.core.run_access import RunAccess
+    from app.runtime import runs
+
+    scope = Scope(user_id=uuid4(), assistant_id=uuid4())
+    access = RunAccess(key_id=uuid4(), scope=scope)
+    verify = AsyncMock(return_value=True)
+
+    def make(bad):
+        run = object.__new__(runs.Run)
+        run._unknown_origin = bad
+        run._access_hold = None
+        run.access, run.verify_access = access, verify
+        run.task = SimpleNamespace(scope=scope)
+        run.cancel = AsyncMock()
+        return run
+
+    bad, good = make(True), make(False)
+    asyncio.run(runs._inspect_access_group([good, bad] if reverse else [bad, good]))
+    good.cancel.assert_not_awaited()
+    bad.cancel.assert_awaited_once_with(revoked=True)
+    verify.assert_awaited_once_with(access)

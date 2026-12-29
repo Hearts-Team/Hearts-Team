@@ -569,6 +569,9 @@ class Run:
         self._restored_stop: CheckInterrupt | None = None
         self._graph_ended = False
         self._checking_wait = False
+        # 저장 검증을 통과했지만 시작 자격을 확인하지 못한 제안이다.
+        # 원 자격이 돌아오면 감시자·조회 중 한 곳에서만 복원을 마친다.
+        self._access_hold: asyncio.Lock | None = None
         self._submission: DecisionSubmission | None = None
         self._pending_check_write: dict | None = None
         self._pending_execution_write: tuple[dict, dict] | None = None
@@ -853,13 +856,16 @@ class Run:
             await self._stop()
         return False
 
-    async def authorize(self) -> None:
+    def _check_origin(self) -> None:
         if self._unknown_origin or (
             self.verify_access and self.access is None and (self.usage_key_id or self.log_key_id)
         ):
             raise AccessRevoked
         if self.access and self.access.scope and self.access.scope != self.task.scope:
             raise AccessRevoked
+
+    async def authorize(self) -> None:
+        self._check_origin()
         await check_access(self.access, self.verify_access)
 
     async def authorize_reader(self, subscriber: RunAccess | None) -> None:
@@ -941,7 +947,8 @@ class Run:
     @property
     def check_unavailable(self) -> bool:
         return self.result is None and bool(
-            self._cancellation
+            self._access_hold
+            or self._cancellation
             or self._ending
             or self._checking_wait
             or self._submission
@@ -959,6 +966,7 @@ class Run:
             and self.waiting
             and self.approval
             and self.check.candidate
+            and not self._access_hold
             and not self._checking_wait
             and not self._submission
             and not self._cancellation
@@ -2842,6 +2850,13 @@ class Run:
                     if self.result is not None or self.expired:
                         return
                 if not self.check.execution.cancelled:
+                    if self.check.execution.suspended_version:
+                        # 복원 보류 중 중지해도 이전 정상 중단 표식은 새 진입 없이 소진한다.
+                        await save_execution(
+                            self,
+                            lambda s, _: s.model_copy(update={"suspended_version": None}),
+                            marker=True,
+                        )
                     await save_execution(
                         self, lambda s, _: s.model_copy(update={"cancelled": True})
                     )
@@ -2890,6 +2905,8 @@ class Run:
             return
         if self._ending is not None:
             return
+        if self._access_hold:
+            return  # 복원을 시작하지 않은 실행에 새 정상 중단 표식을 발급하지 않는다.
         if self.check and self.check.execution and not self.expired and not self.result:
             try:
                 await suspend_execution(self)
@@ -2971,17 +2988,33 @@ class Run:
                 await self.authorize()
 
 
+async def _inspect_access_group(group: list[Run]) -> None:
+    # 원래 범위·도구 선택이 불명확한 복원본은 해당 실행만 차단한다.
+    invalid = []
+    for run in group:
+        try:
+            run._check_origin()
+        except AccessRevoked:
+            invalid.append(run)
+    try:
+        await check_access(group[0].access, group[0].verify_access)
+    except AccessUnavailable:
+        pass  # 일시적 조회 실패를 폐기로 확정하지 않는다.
+    except AccessRevoked:
+        invalid = group
+    else:
+        for run in group:
+            if run._access_hold and run not in invalid:
+                try:
+                    await resume_proposal(run)
+                except Exception as exc:
+                    # 한 실행의 저장소 장애로 전체 회수 감시가 멈추지 않게 한다.
+                    logger.warning("제안 복원 재확인 실패 (%s)", type(exc).__name__)
+    await asyncio.gather(*(stop_proposal(run, revoked=True) for run in invalid))
+
+
 async def watch_access(runs: dict[UUID, Run]) -> None:
     """구독자가 없는 실행과 질문·승인 대기도 회수한다. 실제 전송은 별도로 다시 검사한다."""
-
-    async def inspect_group(group: list[Run]) -> None:
-        try:
-            await group[0].authorize()
-        except AccessUnavailable:
-            # 일시적인 조회 실패를 폐기로 확정하지 않는다.
-            return
-        except AccessRevoked:
-            await asyncio.gather(*(run.cancel(revoked=True) for run in group))
 
     while True:
         groups: dict[RunAccess | None, list[Run]] = {}
@@ -2994,7 +3027,7 @@ async def watch_access(runs: dict[UUID, Run]) -> None:
                 and run.access is not None
             ):
                 groups.setdefault(run.access, []).append(run)
-        await asyncio.gather(*(inspect_group(group) for group in groups.values()))
+        await asyncio.gather(*(_inspect_access_group(group) for group in groups.values()))
         await asyncio.sleep(ACCESS_RECHECK_SECONDS)
 
 
@@ -3051,6 +3084,64 @@ async def _restore_proposal(run: Run, checks: "CheckRequests", read_by: float) -
         await run._close_interrupted_execution()
         return False
     return True
+
+
+def _activate_restored(run: Run) -> None:
+    if run.trace is not None:
+        run.trace.log.event("task", "restored")
+    if run.waiting:
+        run._wait_for_input()
+    elif not (run.check and run.check.decision and not run.check.execution):
+        run._launch(restoring=True)
+
+
+async def stop_proposal(run: Run, *, revoked: bool = False) -> None:
+    """실제 복원과 중지는 직렬화한다. 원 자격 조회나 회복을 기다리지 않는다."""
+    if lock := run._access_hold:
+        async with lock:
+            await run.cancel(revoked=revoked)
+    else:
+        await run.cancel(revoked=revoked)
+
+
+async def resume_proposal(run: Run) -> bool:
+    """자격 조회 장애로 보류한 한 건만 원 기한과 저장 버전으로 다시 검사한다."""
+    lock = run._access_hold
+    if lock is None:
+        return True
+    try:
+        await run.authorize()
+    except AccessUnavailable:
+        return False
+    except AccessRevoked:
+        await stop_proposal(run, revoked=True)
+        return False
+    async with lock:
+        if run._access_hold is None:
+            return True
+        if run.suspending or run.expired or run._cancellation or run._ending or run.checks._closing:
+            return False
+        checks = run.checks
+        body = await checks.ledger.body(run.id)
+        if body is None:
+            await run.retained()
+            return False
+        try:
+            saved = RunRecord.model_validate(body)
+            saved.validate_check()
+            if saved.check != run.check or saved.view_version != run.view_version:
+                raise CheckConflict
+            if not await _restore_proposal(run, checks, read_deadline()):
+                return False
+        except (ValueError, CheckConflict):
+            checks.quarantine(run.id, body)
+            checks.runs.pop(run.id, None)
+            return False
+        if checks._closing or run.suspending:
+            return False
+        run._access_hold = None
+        _activate_restored(run)
+        return True
 
 
 async def restore_runs(
@@ -3117,8 +3208,14 @@ async def restore_runs(
                 run.checks = checks
                 try:
                     await run.authorize()
-                except (AccessRevoked, AccessUnavailable):
-                    isolate(run_id, item.value)
+                except AccessUnavailable:
+                    run._access_hold = asyncio.Lock()
+                    runs[run.id] = run
+                    continue
+                except AccessRevoked:
+                    run._access_hold = asyncio.Lock()
+                    runs[run.id] = run
+                    await run.cancel(revoked=True)
                     continue
             if record.check and not await _restore_proposal(run, checks, read_by):
                 if run._pending_execution_write or (
@@ -3134,11 +3231,6 @@ async def restore_runs(
 
     # 모든 표식을 소진한 다음에만 최초 실행 자리와 대기 타이머를 만든다.
     for run in ready:
-        if run.trace is not None:
-            run.trace.log.event("task", "restored")
-        if run.waiting:
-            run._wait_for_input()
-        elif not (run.check and run.check.decision and not run.check.execution):
-            run._launch(restoring=True)
+        _activate_restored(run)
         runs[run.id] = run
     return runs

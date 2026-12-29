@@ -11,10 +11,12 @@ from uuid import UUID, uuid4, uuid5
 from psycopg.types.json import Jsonb
 from pydantic import AwareDatetime, Field, PositiveInt, model_validator
 
-from app.contracts import Scope
+from app.contracts import Action, Scope
 from app.contracts._base import Contract
 from app.contracts.agenda import AgendaEntry
+from app.core.approval import check_change
 from app.core.config import CLARIFICATION_TTL
+from app.core.run_access import require_access
 from app.integration.agenda import Agenda
 from app.integration.notice_times import SEOUL
 from app.integration.widget_store import owner_key
@@ -394,12 +396,15 @@ class Book:
         *,
         run_id: UUID,
         mode: str,
+        action: Action | None = None,
     ) -> None:
         async with self.storage.venue_lock, Agenda.edit(self.storage.store, self.scope) as agenda:
             ledger, event = await self.current(offer.source, agenda)
             if any(b.reservation.operation_id == operation_id for b in ledger.bookings):
                 ledger.verified(offer, operation_id)
                 return
+            # 장부와 원본 일정을 기다린 뒤 다시 검사한다. 기존 작업의 조회에는 적용하지 않는다.
+            await require_access()
             now = clock().astimezone(SEOUL)
             slot = offer.slot
             minutes = (slot.ends_at - slot.starts_at) // timedelta(minutes=1)
@@ -424,6 +429,10 @@ class Book:
             )
             booked = Booking(source=offer.source, reservation=row)
             updated = ledger.model_copy(update={"bookings": (*ledger.bookings, booked)})
+            if action is not None:
+                check_change(action)
+                if action.operation_id != operation_id or action.scope != self.scope:
+                    raise Changed
             await self._save(updated.link(run_id, offer.source, mode, now), agenda=agenda)
 
     async def carry_over(

@@ -22,6 +22,7 @@ from app.core.bedrock_limiter import (
     WaitBudget,
     shared_limiter,
     verify_evidence,
+    wait_scope,
 )
 from app.core.budget import BudgetExceeded, Reservation
 from app.core.config import LUNA_MODEL_ID, OPENAI_MODEL_ID, ModelRole, ModelRoutes
@@ -108,6 +109,47 @@ def test_missing_usage_holds_reservation_and_does_not_log_text(ledger, caplog):
     )
     assert str(tracker.run_id) in caplog.text
     assert PRIVATE not in caplog.text and PRIVATE.encode() not in ledger.read_bytes()
+
+
+@pytest.mark.parametrize("boundary", ["send", "chunk"])
+def test_memory_change_during_credential_lookup_blocks_use(boundary):
+    from langchain_core.messages import AIMessageChunk
+
+    active = True
+    effects = []
+
+    async def check_key(_):
+        nonlocal active
+        await asyncio.sleep(0)
+        active = False
+        return True
+
+    async def verify():
+        if not active:
+            raise EvidenceChanged
+
+    class Model:
+        async def astream(self, request):
+            yield AIMessageChunk(content="답")
+
+    async def scenario():
+        budget = WaitBudget(verify_send=verify)
+        with bind_access(RunAccess(key_id=uuid4()), check_key), wait_scope(budget):
+            if boundary == "send":
+                async with transmission(MODEL, [], {}):
+                    effects.append("sent")
+            else:
+                await gateway.stream(
+                    role=ModelRole.ANSWER,
+                    messages=["질문"],
+                    model=Model(),
+                    on_chunk=effects.append,
+                    budget=budget,
+                )
+
+    with pytest.raises(EvidenceChanged):
+        asyncio.run(scenario())
+    assert effects == []
 
 
 def test_revoked_after_reservation_never_sends_or_charges(ledger):
