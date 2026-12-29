@@ -24,6 +24,7 @@ from app.interaction.mobile_use import Choice
 from app.memory.extraction import Extraction, Statement
 from app.memory.retrieval import Selection
 from app.proactivity.memory_proposals import ProposalChoice
+from tools.memory_lab.request import read_memory_request
 
 from .evidence import PREFERENCE, refuses
 from .journey import Journey
@@ -304,7 +305,8 @@ class ScriptedModel:
                 remember.append(Statement(spans=[message], about_user=True, sensitive=False))
             return Extraction(remember=remember, forget=[], asked=False)
         if self.schema is Selection:
-            return Selection(ids=[entry["id"] for entry in json.loads(text)["memories"]])
+            memories = read_memory_request(text)["memories"]
+            return Selection(ids=[entry["id"] for entry in memories])
         if self.schema is RouteChoice:
             return _route(json.loads(text))
         if self.schema is Choice:
