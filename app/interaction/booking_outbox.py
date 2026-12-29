@@ -2,7 +2,10 @@
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from typing import Protocol
+from uuid import UUID
 
 import sqlalchemy as sa
 from psycopg import Error as PsycopgError
@@ -15,21 +18,24 @@ from app.proactivity.booking_store import BookingStore
 from app.proactivity.store import _owned, pushes
 from app.runtime.check_store import CheckConflict, CheckCorrupt
 
-from .apns import APNs, InvalidDevice
-from .fcm import FCM
+from .apns import InvalidDevice
 
 log = logging.getLogger(__name__)
 _SEND_TIMEOUT = 15
 _STORAGE_ERRORS = (ResourceReadError, SQLAlchemyError, PsycopgError, TimeoutError, ConnectionError)
 
 
+class Sender(Protocol):
+    async def send(self, token: str, push: PushNotification, /) -> bool: ...
+
+
 class BookingOutbox:
     supports_updates = True
 
-    def __init__(self, store: BookingStore, engine: sa.Engine, senders: dict[str, APNs | FCM]):
+    def __init__(self, store: BookingStore, engine: sa.Engine, senders: dict[str, Sender]):
         self.store, self.engine = store, engine
         self.senders = senders
-        self.current = None
+        self.current: Callable[[Scope, UUID], Awaitable[bool]] | None = None
         self.pending_views = None
         self.changed = asyncio.Event()
 

@@ -21,9 +21,13 @@ from app.integration.connectors.kat import RESULT_PATH
 from app.interaction import mobile_cart
 from app.interaction.mobile_route import RouteChoice
 from app.interaction.mobile_use import Choice
-from app.memory.extraction import Extraction
+from app.memory.extraction import Extraction, Statement
 from app.memory.retrieval import Selection
 from app.proactivity.memory_proposals import ProposalChoice
+
+from .evidence import PREFERENCE
+from .journey import Journey
+from .returns import SELLER_REPLY
 
 OWNER = "phone_lab"
 CLIENT_ID = "phone-lab.apps.googleusercontent.com"
@@ -86,7 +90,8 @@ class Kat:
         self.tools = {}
         self.calls = {}
 
-    async def _talk(self, operation: str, agent: int, receipt: dict):
+    async def _talk(self, inputs: dict, agent: int, receipt: dict):
+        operation = inputs["operationId"]
         # 발신과 조회 중에는 PhoneService가 같은 통화의 잠금을 쥔다. 보고는 별도 작업에서 한다.
         await asyncio.sleep(1)
         if receipt["status"] == "CANCELED":
@@ -103,7 +108,12 @@ class Kat:
             "Idempotency-Key": operation,
         }
         fields = self.tools[agent]["inputSchema"]["properties"]
-        result = {"summary": SUMMARY} if "summary" in fields else {"alternatives": []}
+        if "summary" in fields:
+            is_return = "파손 반품 접수" in inputs["objective"]
+            result = {"summary": SELLER_REPLY if is_return else SUMMARY}
+        else:
+            starts = re.findall(r"(\d{4}-\d\d-\d\dT[\d:.]+\+09:00) ~ ", inputs["conditions"])
+            result = {"alternatives": starts[:1]}
         transport = httpx.ASGITransport(app=self.app, raise_app_exceptions=False)
         async with httpx.AsyncClient(transport=transport, base_url="https://kat.invalid") as api:
             response = await api.post(
@@ -136,9 +146,7 @@ class Kat:
             key = str(uuid4())
             result = {"requestId": key, "status": "CONNECTED", "callHistoryId": key}
             self.calls[key] = result
-            self.tasks.create_task(
-                self._talk(body["inputs"]["operationId"], body["agentId"], result)
-            )
+            self.tasks.create_task(self._talk(body["inputs"], body["agentId"], result))
         elif match := re.fullmatch(r"/group/1/ai-outbound/calls/([^/]+)(/termination)?", path):
             if match[1] not in self.calls:
                 return httpx.Response(404)
@@ -152,8 +160,24 @@ class Kat:
         return httpx.Response(200, json={"code": "0", "result": result})
 
 
-def install_transports(app: FastAPI, google: Google) -> None:
+def install_transports(app: FastAPI, google: Google, *, live_model: bool) -> None:
     original = app.router.lifespan_context
+    open_booking = app.state.open_booking
+    lab = Journey(live_model=live_model)
+    app.state.journey_lab = lab
+
+    @asynccontextmanager
+    async def booking(storage, phone):
+        async with open_booking(storage, phone) as service:
+            if service is None:
+                raise RuntimeError("시험용 예약 저장소를 열지 못했습니다.")
+            lab.connect(service)
+            try:
+                yield service
+            finally:
+                await lab.close()
+
+    app.state.open_booking = booking
 
     @asynccontextmanager
     async def lifespan(instance):
@@ -260,7 +284,17 @@ class ScriptedModel:
     async def ainvoke(self, messages, **options):
         text = messages[1].text
         if self.schema is Extraction:
-            return Extraction(remember=[], forget=[], asked=False)
+            message = json.loads(text)["message"]
+            remember = []
+            if (
+                PHONE.search(message)
+                and PREFERENCE.search(message)
+                and not re.search(
+                    r"친구|보낸 사람|발신자|[<>@0-9]|From:|의사|병원|약물|질병|진료", message
+                )
+            ):
+                remember.append(Statement(spans=[message], about_user=True, sensitive=False))
+            return Extraction(remember=remember, forget=[], asked=False)
         if self.schema is Selection:
             return Selection(ids=[entry["id"] for entry in json.loads(text)["memories"]])
         if self.schema is RouteChoice:
@@ -278,6 +312,8 @@ class ScriptedModel:
             return AIMessage(content=SUMMARY if SUMMARY in result.text else "통화 결과가 없어요.")
         # 업무 제약과 기억 안에 있는 전화·질문 문구는 사용자의 새 요청이 아니다.
         goal = text.splitlines()[0]
+        if PHONE.search(goal) and PREFERENCE.search(goal):
+            return AIMessage(content="알겠어요. 제가 전화하기 전에는 따로 여쭤볼게요.")
         if "make_phone_call" in self.tools and PHONE.search(goal):
             name = "make_phone_call"
             args = {"phone_number": "02-000-0000", "objective": "시험 매장 영업시간 문의"}

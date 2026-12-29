@@ -69,7 +69,7 @@ def _saved(key: str, memory: Memory) -> SavedMemory:
     )
 
 
-def _usage(request: Request) -> UsageTracker:
+def request_usage(request: Request) -> UsageTracker:
     """대화와 같은 예산과 키별 사용량에 넣는다."""
     storage, key_id = request.state.storage, getattr(request.state, "usage_key_id", None)
     tracker = UsageTracker()
@@ -203,7 +203,7 @@ async def edit_memory(request: Request, memory_id: UUID, edit: MemoryEdit) -> Sa
     slot = capacity.reserve()
     try:
         async with asyncio.timeout(JUDGE_TIMEOUT):
-            found = await judge(edit.text, _usage(request))
+            found = await judge(edit.text, request_usage(request))
     except Exception:
         # 모델 오류에는 사용자의 글이 들어 있을 수 있다.
         raise HTTPException(

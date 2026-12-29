@@ -1,5 +1,6 @@
 """Hearts 개인 일정 원본. 기존 Runtime PostgreSQL에 항목별로 버전을 비교해 저장한다."""
 
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from uuid import UUID, uuid4, uuid5
 
@@ -60,6 +61,23 @@ class Agenda:
         except (DatabaseError, TimeoutError):
             raise ResourceReadError("unavailable") from None
 
+    @asynccontextmanager
+    async def _locked(self):
+        """겹침 검사와 저장 사이에 같은 소유자의 다른 쓰기가 끼어들지 못하게 한다."""
+        try:
+            async with self.pool.connection() as db, db.transaction():
+                await db.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (self.prefix,)
+                )
+                yield db
+        except (DatabaseError, TimeoutError):
+            raise ResourceReadError("unavailable") from None
+
+    async def _change(self, query: str, **args):
+        async with self._locked() as db:
+            result = await db.execute(query, {"scope": self.prefix, **args})
+            return await result.fetchall()
+
     async def get(self, event_id: UUID) -> AgendaEntry:
         rows = await self._rows(
             "SELECT key, value FROM store WHERE prefix=%(scope)s AND key=%(id)s AND expires_at IS NULL",
@@ -76,14 +94,14 @@ class Agenda:
         item = AgendaEntry(event_id=event_id, revision=uuid4(), **values)
         encoded = Jsonb(item.model_dump(mode="json"))
         if body.expected_revision is None:
-            rows = await self._rows(
+            rows = await self._change(
                 "INSERT INTO store (prefix,key,value,ttl_minutes,expires_at) "
                 "VALUES (%(scope)s,%(id)s,%(value)s,NULL,NULL) ON CONFLICT DO NOTHING RETURNING key,value",
                 id=str(event_id),
                 value=encoded,
             )
         else:
-            rows = await self._rows(
+            rows = await self._change(
                 "UPDATE store SET value=%(value)s, updated_at=clock_timestamp() "
                 "WHERE prefix=%(scope)s AND key=%(id)s AND expires_at IS NULL AND value->>'revision'=%(revision)s "
                 "RETURNING key,value",
@@ -106,7 +124,7 @@ class Agenda:
 
     async def delete(self, event_id: UUID, revision: UUID) -> None:
         # 늦게 온 생성 재전송으로 지운 정보가 되살아나지 않게 ID만 남긴다.
-        rows = await self._rows(
+        rows = await self._change(
             "UPDATE store SET value='{}'::jsonb, updated_at=clock_timestamp(), "
             "ttl_minutes=1440, expires_at=clock_timestamp()+interval '1 day' "
             "WHERE prefix=%(scope)s AND key=%(id)s AND expires_at IS NULL AND value->>'revision'=%(revision)s "
@@ -117,6 +135,77 @@ class Agenda:
         if not rows:
             await self.get(event_id)
             raise AgendaConflict
+
+    async def book(
+        self,
+        source_id: UUID,
+        source_revision: UUID,
+        window: TimeWindow,
+        *,
+        event_id: UUID,
+        revision: UUID,
+    ) -> None:
+        """확정된 예약을 반영한다. 원본 일정은 시간만 옮기고, 마감은 두고 새 일정을 더한다.
+
+        revision은 이 변경의 고정 ID다. 응답을 잃은 뒤 같은 요청을 다시 보내도 한 번만 반영된다.
+        """
+        move = event_id == source_id
+        async with self._locked() as db:
+            result = await db.execute(
+                "SELECT key,value FROM store WHERE prefix=%(scope)s AND expires_at IS NULL "
+                "AND key=ANY(%(ids)s)",
+                {"scope": self.prefix, "ids": [str(source_id), str(event_id)]},
+            )
+            items = {item.event_id: item for item in map(_entry, await result.fetchall())}
+            saved = items.get(event_id)
+            if saved and saved.revision == revision and saved.window == window:
+                return
+            source = items.get(source_id)
+            if (
+                source is None
+                or source.revision != source_revision
+                or move != (source.window is not None)
+                or (source.deadline and window.end > source.deadline)
+            ):
+                raise AgendaConflict
+            result = await db.execute(
+                "SELECT 1 FROM store WHERE prefix=%(scope)s AND expires_at IS NULL "
+                "AND key<>%(id)s AND (value#>>'{window,end}')::timestamptz > %(start)s "
+                "AND (value#>>'{window,start}')::timestamptz < %(end)s LIMIT 1",
+                {
+                    "scope": self.prefix,
+                    "id": str(source_id),
+                    "start": window.start,
+                    "end": window.end,
+                },
+            )
+            if await result.fetchone():
+                raise AgendaConflict
+            item = (
+                source.model_copy(update={"window": window, "revision": revision})
+                if move
+                else AgendaEntry(
+                    event_id=event_id, revision=revision, title=source.title, window=window
+                )
+            )
+            # 원본 버전은 잠금 안에서 확인했다. 지운 일정의 ID가 남아 있으면 되살리지 않는다.
+            query = (
+                "UPDATE store SET value=%(value)s, updated_at=clock_timestamp() "
+                "WHERE prefix=%(scope)s AND key=%(id)s AND expires_at IS NULL RETURNING key"
+                if move
+                else "INSERT INTO store (prefix,key,value,ttl_minutes,expires_at) "
+                "VALUES (%(scope)s,%(id)s,%(value)s,NULL,NULL) ON CONFLICT DO NOTHING RETURNING key"
+            )
+            result = await db.execute(
+                query,
+                {
+                    "scope": self.prefix,
+                    "id": str(event_id),
+                    "value": Jsonb(item.model_dump(mode="json")),
+                },
+            )
+            if not await result.fetchone():
+                raise AgendaConflict
 
     async def entries(
         self, period: TimeWindow | None = None, *, after: datetime | None = None

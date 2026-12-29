@@ -132,6 +132,16 @@ with hearts_client() as client:
 }
 ```
 
+## 제안함
+
+`GET /api/config`에 `inbox`가 있을 때만 요청합니다. 개인 API 키로 인증합니다. `lab`은 시험 상점과 예약처를 사용할 수 있는지, `live_model`은 실험 자료를 OpenAI로 전송하는지 나타냅니다. 공용 서버에서는 두 값이 모두 `false`입니다.
+
+- `GET /api/runs/inbox`: `cards`와 다음 조회까지의 초 `refresh_after`를 반환합니다. `null`이면 자동 조회하지 않습니다. 각 카드에는 `id`, `kind`, `title`, `message`, `details`와 `actions`가 있습니다. 버튼에는 `action`, `label`, `style`이 있습니다. 서버는 예약 제안, 추가 질문, 시간 문의 승인과 결과를 구분합니다.
+- `POST /api/runs/inbox/actions`: `request_id`(새 UUID), `target_id`(카드 ID), `action`(표시한 버튼 값)을 보냅니다. 신청서 검토는 신청 승인이 아니고, 문의 승인은 예약이나 일정 변경 승인이 아닙니다. 화면에 없던 선택지는 실행할 수 없습니다.
+- `POST /api/runs/inbox/photo`: [휴대폰 시험 서버](../tools/phone_lab/README.md)에서 `style=photo`일 때만 위 두 UUID와 `consent: true`, `image`(최대 43,008바이트 JPEG의 표준 Base64)를 보냅니다. 원본 파일, 위치, 글과 답장은 제외합니다. 일반 메시지에는 사진을 넣지 않습니다.
+
+두 POST 모두 `Content-Length`를 포함한 64 KiB 이하 JSON 요청입니다. 성공하면 최신 목록을 반환합니다. 응답을 놓치면 먼저 조회하고 같은 내용만 같은 `request_id`로 다시 보냅니다. 대상이 바뀌었거나 같은 ID를 다른 요청에 썼으면 409입니다. 새 내용을 확인한 뒤 다시 결정합니다.
+
 ## 호출 예시
 
 Postman에서는 Authorization의 API Key 유형에 이름 `X-API-Key`를 지정하고 Header에 추가한다.

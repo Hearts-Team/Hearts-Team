@@ -1,0 +1,48 @@
+"""제안과 진행 상황의 표시 정보. 실행할 원본과 소유자는 서버가 다시 조회한다."""
+
+from typing import Annotated, Literal
+from uuid import UUID
+
+from pydantic import Field, StrictBool
+
+from ._base import Contract, NonBlank
+
+ActionName = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,71}$")]
+
+
+class InboxConfig(Contract):
+    lab: bool
+    live_model: bool
+
+
+class Button(Contract):
+    action: ActionName
+    label: NonBlank
+    style: Literal["primary", "secondary", "danger", "photo"] = "secondary"
+
+
+class Card(Contract):
+    id: UUID
+    kind: Literal["booking", "delivery", "return", "call", "refund", "lab"]
+    title: NonBlank
+    message: NonBlank
+    details: list[NonBlank] = Field(default_factory=list)
+    actions: list[Button] = Field(default_factory=list)
+
+
+class Page(Contract):
+    cards: list[Card]
+    refresh_after: int | None = Field(default=None, ge=2, le=300)
+
+
+class Command(Contract):
+    request_id: UUID
+    target_id: UUID
+    action: ActionName
+
+
+class Photo(Contract):
+    request_id: UUID
+    target_id: UUID
+    image: str = Field(min_length=4, max_length=57_344, repr=False)
+    consent: StrictBool

@@ -38,6 +38,7 @@ from app.core.config import (
 )
 from app.core.database import booking_database
 from app.integration.agenda import Agenda, account_id
+from app.memory.idempotency import PersistentOperationStore
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
 from app.proactivity.reasoning import Proposals
 from app.runtime.check_delivery import DeliveryProviders
@@ -106,7 +107,7 @@ async def _match(agenda: Agenda, body: IncomingNotification) -> list[AgendaEntry
     return matches
 
 
-def _available(windows, events, at):
+def available_windows(windows, events, at):
     return tuple(
         slot
         for slot in windows
@@ -126,7 +127,7 @@ async def _receipt(
     current, events = await agenda.context(item.event_id, item.inquiry.windows)
     if current.revision != item.revision:
         raise HTTPException(409, "문의할 일정이 바뀌었습니다.")
-    if not _available(item.inquiry.windows, events, at):
+    if not available_windows(item.inquiry.windows, events, at):
         raise HTTPException(422, "일정과 겹치지 않는 미래의 희망 시간을 등록하세요.")
     return Receipt(
         event_id=uuid5(notification_id, str(item.event_id)),
@@ -149,8 +150,10 @@ class Booking:
         store: BookingStore,
         outbox: BookingOutbox,
         phone: PhoneService | None,
+        operations: PersistentOperationStore,
     ):
         self.storage, self.store, self.outbox = storage, store, outbox
+        self.operations = operations
         self.phone = phone
         self.proposals = Proposals(self.store, now=now)
         self.registry = ProposalRegistry()
@@ -164,7 +167,7 @@ class Booking:
             register=self._register,
             now=now,
             model_mode=default_mode(),
-            execution=ExecutionProviders(bind=self._bind, ready=self._ready),
+            execution=ExecutionProviders(store=operations, bind=self._bind, ready=self._ready),
             delivery=DeliveryProviders.with_store(handoff=outbox, store=store),
         )
 
@@ -298,7 +301,7 @@ class Booking:
         if item and item.revision == receipt.revision:
             # 재기동 사이 지나간 구간이나 다른 일정이 차지한 구간은 제시하지 않는다.
             at = now()
-            slots = _available(receipt.periods.windows, events, at)
+            slots = available_windows(receipt.periods.windows, events, at)
             if not slots:
                 last = receipt.periods.windows[-1].start
                 retry = min(last, at + timedelta(minutes=5)) if at < last else None
@@ -416,7 +419,9 @@ async def running(storage: Storage, phone: PhoneService | None):
                 senders[platform] = sender
                 stack.push_async_callback(sender.close)
         outbox = BookingOutbox(store, engine, senders)
-        booking = Booking(storage, store, outbox, phone)
+        operations = PersistentOperationStore(storage.store.conn)
+        await operations.setup()
+        booking = Booking(storage, store, outbox, phone, operations)
         outbox.current = booking.current
         yield booking
 
