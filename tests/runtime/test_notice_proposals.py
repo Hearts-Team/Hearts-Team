@@ -942,6 +942,27 @@ def test_a_new_conflict_is_told_after_the_first_one_was_cleared(proxy, live, api
         assert [p["proposal_id"] for p in offered(client, owner)] == later["proposal_ids"]
 
 
+def test_one_visit_keeps_one_offer_until_its_conflict_is_gone(proxy, live, api):
+    """앞 제안의 회의보다 먼저 시작하는 일정이 또 겹쳤다. 옮길 예약은 하나이므로 또 알리지 않는다."""
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        uri, _, meeting = put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        put_event(client, owner, "도예 수업", at, inquiry=inquiry_at(at + timedelta(hours=5)))
+        device = _device(client, owner)
+        first = submit(client, owner, _notice(device, "도예 수업 안내")).raise_for_status().json()
+        (pid,) = first["proposal_ids"]
+        put_event(client, owner, "면담", at - timedelta(minutes=30))
+        again = submit(client, owner, _notice(device, "도예 수업 알림")).raise_for_status().json()
+        assert again["proposal_ids"] == []
+        assert [item["proposal_id"] for item in offered(client, owner)] == [pid]
+        # 회의를 지워 앞의 충돌이 사라졌으면 남은 면담과 겹친다고 알린다.
+        client.delete(uri, headers=owner, params={"revision": meeting["revision"]})
+        later = submit(client, owner, _notice(device, "도예 수업 소식")).raise_for_status().json()
+        (shown,) = offered(client, owner)
+        assert later["proposal_ids"] == [shown["proposal_id"]] and "면담" in shown["message"]
+
+
 def test_a_meeting_edited_while_it_still_overlaps_is_told_again(proxy, live, api):
     """회의 이름만 바꿔도 숨지만, 다음 문자에서 새 이름으로 다시 알린다."""
     at = soon(3)
