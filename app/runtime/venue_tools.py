@@ -43,8 +43,14 @@ CAPABILITIES = {
 }
 
 RULES = """매장 도구는 시연 자료에만 접근한다. 이 자료를 외부 검색, 전화나 다른 서비스로 보내지 않는다.
-일정 참조는 get_schedule이나 이전 실행에서 확인된 event_ref만 쓴다. 인원과 이용 시간 등 모르는 조건은 지어내지 않는다.
-예약할 때는 ask_user의 options에 조회한 label을 그대로 넣어 사용자가 고른 후보에만 승인을 요청한다.
+일정 참조는 get_schedule이나 이전 실행에서 확인된 event_ref만 쓴다. 제안 수락은 조사에 대한 동의다.
+이미 알려진 일정과 조건은 다시 묻지 않는다. 방문 이력은 visit_history에서 확인하고 선호와 현재 요청을 반영한다.
+조회할 수 없는 필수 조건이 빠졌을 때만 ask_user로 함께 묻는다. 앞 예약의 인원은 사용자가 바꾸지 않으면 이어 쓸 수 있다.
+후보는 venue_availability가 반환한 시간 중에서 고른다. 이용 시간이 바뀌면 분 단위로 다시 조회한다.
+추천 근거는 실제 방문 횟수나 앞 예약에서의 도보 시간처럼 조회된 사실로 짧게 설명한다.
+예약할 때는 ask_user의 질문에 추천 근거를 넣고 options에는 조회한 label을 그대로 넣는다.
+후보가 하나뿐이어도 보류할 선택지를 둔다. 고른 후보와 일치하는 slot_id에만 승인을 요청한다.
+가능한 후보가 없거나 거절하면 기존 예약은 유지한다. 사용자가 여전히 원할 때만 다른 조건을 제안한다.
 한 실행에서 같은 승인 도구를 두 번 요청할 수 없다. 더 할 일이 있으면 다음 대화에서 이어간다.
 예약 성공은 장부에서 확인된 값만 안내한다. 캘린더 미리보기는 실제 저장이나 알림 등록을 뜻하지 않는다."""
 
@@ -316,6 +322,14 @@ class VenueTools(Contract):
         if self.draft and self.draft_source:
             await book.remember(self.draft_source, run_id, mode, now, self.draft)
             return self.draft, False
+        if not approval and not self.receipt and self.previous:
+            # 예약을 조회하고 요청 조건을 조율한 대화에서도 검증한 원본만 이어간다.
+            if rows := self.confirmed.get(event_ref(self.previous)):
+                try:
+                    await book.remember(self.previous, run_id, mode, now, checked_rows=rows)
+                except (Changed, ResourceReadError, DatabaseError, TimeoutError, ConnectionError):
+                    return None, False
+                return None, True
         if not approval or approval.action.tool_name != "reserve_venue":
             return None, bool(self.receipt)
         offer = self.match(approval.action)

@@ -3,7 +3,7 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
@@ -98,7 +98,9 @@ def outputs(request):
     return [item["output"] for item in request["input"] if item["type"] == "function_call_output"]
 
 
-def reserve(client, api, event, book, ref, choice, previous=None, *, stop=None, proposal=None):
+def reserve(
+    client, api, event, book, ref, choice, previous=None, *, stop=None, proposal=None, goal=None
+):
     sent, replies = api
     ledger = client.portal.call(book.read)
     merchant, hour, size, minutes = choice
@@ -135,13 +137,13 @@ def reserve(client, api, event, book, ref, choice, previous=None, *, stop=None, 
     answer = "여기까지 확인할게요." if stop else "선택하신 매장 예약을 확인했어요."
     if stop != "cancel":
         replies.append(response(message(answer)))
-    goal = f"모임 때 갈 수 있는 곳을 골라 보자. {size}명, {minutes}분이야."
     if proposal:
         url = f"/runs/proposals/{proposal}/accept"
         run_id = client.post(url).raise_for_status().json()["run_id"]
         assert client.post(url).raise_for_status().json()["run_id"] == run_id
         path = "/runs/" + run_id
     else:
+        goal = goal or f"모임 때 갈 수 있는 곳을 골라 보자. {size}명, {minutes}분이야."
         path = start(client, goal, previous)
     question = wait_for_run(client, path, "waiting_clarification", timeout=10)["clarification"]
     evidence = [json.loads(output) for output in outputs(sent[-1])]
@@ -287,6 +289,70 @@ def test_model_can_decline_to_use_tools_even_after_a_booking(event, api):
         assert not result.get("venue_calendar") and not result.get("venue_follow_up")
         assert client.get(DATA).json() == before
         assert client.get(path + "/venue-resume").status_code == 404
+
+
+def test_reading_confirmed_visits_keeps_reference_without_extending_deadline(event, api):
+    sent, replies = api
+    with local_client() as client:
+        book, ref = seed(client, event)
+        first = reserve(client, api, event, book, ref, ("yeoul", 12, 2, 60))
+        ledger = client.portal.call(book.read)
+        original = ledger.links[UUID(first["run_id"])]
+        replies.extend(
+            [
+                tool("venue_reservations", event_ref=event_ref(ref)),
+                response(message("확정된 일정을 확인했어요.")),
+            ]
+        )
+        path = start(client, "방금 예약한 곳이 몇 시에 끝나지?", first["run_id"])
+        done = wait_for_run(client, path, "completed")
+        assert done["venue_follow_up"] and "venue_calendar" not in done
+        assert str(original.rows[0].reservation_id) in outputs(sent[-1])[-1]
+        linked = client.portal.call(book.read)
+        assert linked.bookings == ledger.bookings
+        assert linked.links[UUID(done["run_id"])] == original
+        client.app_state["runs"].pop(UUID(done["run_id"]))
+        assert client.get(path + "/venue-resume").json()["stage"] == "continue"
+        with pytest.raises(Changed):
+            client.portal.call(book.restore, UUID(done["run_id"]), original.until)
+        reserve(client, api, event, book, ref, ("corner", 14, 2, 120), done["run_id"])
+        assert client.get(path + "/venue-resume").status_code == 409
+        assert len(client.portal.call(book.read).bookings) == 2
+
+
+@pytest.mark.parametrize(
+    "goal,target",
+    [
+        ("이번 토요일 내 일정 알려줘", "2027-01-02"),
+        ("이번 금요일 제 약속 보여 주세요", "2027-01-01"),
+    ],
+    ids=["saturday", "friday"],
+)
+def test_model_sees_korean_week_and_uses_schedule_without_a_script(
+    event, api, monkeypatch, goal, target
+):
+    from app.memory import conversation
+
+    received = datetime(2026, 12, 29, 16, 15, tzinfo=UTC)
+    monkeypatch.setattr(conversation, "now", lambda: received)
+    day = datetime.fromisoformat(target).replace(tzinfo=SEOUL, hour=14)
+    venues.Agenda.current = event.model_copy(
+        update={"window": TimeWindow(start=day, end=day + timedelta(hours=1))}
+    )
+    sent, replies = api
+    replies.extend([tool("get_schedule", day=target), response(message(event.title))])
+    with local_client() as client:
+        seed(client, event)
+        path = start(client, goal)
+        view = wait_for_run(client, path, "completed")
+        assert view["message"] == event.title and not view["clarification"]
+        assert len(sent) == 2 and not replies
+        request = json.dumps(sent[0]["input"], ensure_ascii=False)
+        assert goal in request and "2026-12-30 01:15" in request
+        assert "금요일 2027-01-01" in request and "토요일 2027-01-02" in request
+        assert {t["name"] for t in sent[0]["tools"]} >= {"get_schedule", "ask_user"}
+        assert json.loads(outputs(sent[1])[0])[0]["start"] == day.isoformat()
+        assert not client.get(DATA).json()["reservations"]
 
 
 def test_venue_tools_require_data_and_cannot_book_on_a_model_choice_alone(event, api):
@@ -486,6 +552,7 @@ def test_daily_answer_to_ordinary_proposal_and_confirmed_reservation(event, api,
         )
         replies.append(tool("ProposalChoice", **choice.model_dump(mode="json")))
         (item,) = proposals(client)
+        assert "준비 여부" in json.dumps(sent[0]["input"], ensure_ascii=False)
         assert "금방 끝나는 일부터" in json.dumps(sent[0], ensure_ascii=False)
         assert not client.get(DATA).json()["reservations"]
         result = reserve(

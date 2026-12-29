@@ -433,9 +433,26 @@ class Book:
         mode: str,
         now: datetime,
         plan: CalendarPlan | None = None,
+        *,
+        checked_rows: tuple[Reservation, ...] | None = None,
     ) -> None:
         async with self.storage.venue_lock:
             ledger, _ = await self.current(source)
+            if checked_rows is not None:
+                # 직전 예약을 다시 읽은 대화가 오래된 링크를 되살리거나 새 예약을 이어받지 않는다.
+                if (
+                    not checked_rows
+                    or ledger.rows(source) != checked_rows
+                    or not any(
+                        link.source == source
+                        and link.rows == checked_rows
+                        and link.mode == mode
+                        and link.until > now
+                        and link.calendar is None
+                        for link in ledger.links.values()
+                    )
+                ):
+                    raise Changed
             if plan and plan != ledger.plan(
                 source, [row.reservation_id for row in plan.reservations], plan.remind_at, now
             ):

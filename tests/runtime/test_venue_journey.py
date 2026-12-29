@@ -1,0 +1,124 @@
+"""mobileQa 1.8의 D1~D5 HTTP 흐름. 일정과 모델 응답은 대역이며 기기 저장·알림은 별도 확인한다."""
+
+import json
+from datetime import datetime, time, timedelta
+from uuid import uuid4
+
+from app.integration import venues
+from app.integration.notice_times import SEOUL
+from app.proactivity.memory_proposals import MemoryProposals
+from app.runtime.venue_tools import event_ref
+from tests.memory.lab.test_daily_answers import REASONS, body, send
+
+from .api_helpers import local_client, wait_for_run
+from .openai_helpers import message, response
+from .test_memory_proposals import offer, proposals
+from .test_venue_tools import DATA, outputs, reserve, seed, start, tool
+from .test_venue_tools import event as event
+
+
+def test_daily_dinner_choice_to_two_approved_visits_and_calendar(event, api, monkeypatch):
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    monkeypatch.delenv("BEDROCK_PROJECT_ID", raising=False)
+    event = event.model_copy(update={"title": "데이트 · 둘이 점심 한 시간"})
+    monkeypatch.setattr(venues.Agenda, "current", event)
+
+    async def schedule(self, scope, period):
+        return await venues.Agenda(self.storage.store, scope).entries(period)
+
+    monkeypatch.setattr(MemoryProposals, "_schedule", schedule)
+    sent, replies = api
+    with local_client() as client:
+        book, ref = seed(client, event)
+
+        # D1. 선택과 동의한 이유를 따로 보내고 같은 답의 저장 확인증을 읽는다.
+        at = datetime.now(SEOUL)
+        send(client, "first", at)
+        reason = "익숙한 메뉴를 먹으면 편해요"
+        request = body("first", at) | {"request_id": str(uuid4())}
+        replies.append(tool("Judgement", about_user=True, sensitive=False))
+        saved = client.post(REASONS, json=request | {"agreed": True, "reason": reason})
+        assert saved.raise_for_status().json() == request | {"saved": True}
+        assert client.get(f"{REASONS}/{request['request_id']}").json() == saved.json()
+        (memory,) = client.get("/runs/memory").raise_for_status().json()["items"]
+        assert "늘 가던 단골집" in memory["text"] and reason in memory["text"]
+
+        # D2. 제안 모델은 취향과 사흘 뒤 일정을 받지만 매장과 시간은 아직 정하지 않는다.
+        choice = offer(
+            [1],
+            [1],
+            message="데이트 때 가실 단골 식당의 빈자리를 알아볼까요?",
+            request=f"{event.window.start:%m월 %d일} 데이트에 둘이 한 시간 식사할 단골집을 알아봐 줘.",
+        )
+        replies.append(tool("ProposalChoice", **choice.model_dump(mode="json")))
+        (proposal,) = proposals(client)
+        context = json.dumps(sent[-1]["input"], ensure_ascii=False)
+        assert memory["text"] in context and event.title in context
+        assert "여울반점" not in context and "모퉁이 보드게임" not in context
+        assert proposal["memory_ids"] == [memory["memory_id"]]
+        assert proposal["message"] == choice.message
+        assert client.get(DATA).raise_for_status().json()["reservations"] == []
+
+        # D3. reserve는 수락 후 ask_user 선택과 별도 승인 사이에 장부가 비었는지도 검사한다.
+        accepted = len(sent)
+        lunch = reserve(
+            client, api, event, book, ref, ("yeoul", 13, 2, 60), proposal=proposal["proposal_id"]
+        )
+        context = json.dumps(sent[accepted]["input"], ensure_ascii=False)
+        assert choice.request in context and memory["text"] in context
+        resume = client.get(f"/runs/{lunch['run_id']}/venue-resume").raise_for_status().json()
+        assert resume["stage"] == "continue"
+
+        # D4. 14시 종료 후 5분을 걸어야 해서 정각마다 받는 매장의 14시 자리는 쓸 수 없다.
+        replies.append(tool("Extraction", remember=[], forget=[], asked=False))
+        games = reserve(
+            client,
+            api,
+            event,
+            book,
+            ref,
+            ("corner", 15, 2, 120),
+            lunch["run_id"],
+            goal="식사 뒤에는 보드게임을 두 시간 하고 싶어.",
+        )
+        offers = json.loads(outputs(sent[-1])[1])
+        nearby = [item for item in offers if item["merchant_id"] == "corner"]
+        assert nearby and all(item["walk_minutes"] == 5 for item in nearby)
+        assert not any("14:00~" in item["label"] for item in nearby)
+        rows = client.get(DATA).raise_for_status().json()["reservations"]
+        first, second = rows
+        assert first["operation_id"] != second["operation_id"]
+        assert first["status"] == second["status"] == "confirmed"
+        assert first["party_size"] == second["party_size"] == 2
+        assert first["ends_at"] == event.window.start.replace(hour=14).isoformat()
+        assert second["starts_at"] == event.window.start.replace(hour=15).isoformat()
+        assert second["ends_at"] == event.window.start.replace(hour=17).isoformat()
+
+        # D5. 내일은 요청일 기준이다. 기기에서 저장하기 직전에 두 확정 건을 다시 읽는다.
+        tomorrow = datetime.now(SEOUL).date() + timedelta(days=1)
+        reminder = datetime.combine(tomorrow, time(9), SEOUL).isoformat()
+        replies.extend(
+            [
+                tool("Extraction", remember=[], forget=[], asked=False),
+                tool("venue_reservations", event_ref=event_ref(ref)),
+                tool(
+                    "prepare_venue_calendar",
+                    event_ref=event_ref(ref),
+                    reservation_ids=[row["reservation_id"] for row in rows],
+                    remind_at=reminder,
+                ),
+                response(message("캘린더에 저장할 내용을 확인해 주세요.")),
+            ]
+        )
+        path = start(client, "두 예약을 캘린더에 넣고 내일 오전 9시에 알려 줘.", games["run_id"])
+        done = wait_for_run(client, path, "completed", timeout=10)
+        context = json.dumps(sent[-3]["input"], ensure_ascii=False)
+        assert event_ref(ref) in context and f"내일은 {tomorrow}" in context
+        reservations, preview = map(json.loads, outputs(sent[-1]))
+        assert [r["reservation_id"] for r in reservations] == [r["reservation_id"] for r in rows]
+        assert preview == {"preview": reservations, "remind_at": reminder, "saved": False}
+        plan = {"round_id": str(ref.round_id), "reservations": rows, "remind_at": reminder}
+        assert done["venue_calendar"] == plan
+        assert client.get(path + "/venue-resume").json()["stage"] == "calendar"
+        assert client.get(path + "/venue-calendar").raise_for_status().json() == plan
+        assert not replies
