@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
-from pydantic import BaseModel, Field, StrictInt
+from pydantic import Field, StrictInt
 
 from app.contracts import Context, Memory, Task
 from app.core import gateway
@@ -14,7 +14,7 @@ from app.core.config import ModelRole
 
 from .evidence import MemoryChanged, MemoryInput
 from .ranking import allocate, distinct_positions, ensure_fits
-from .request import memory_request
+from .request import MemoryResponse, memory_request
 from .store import is_active
 
 # 기억이 수백 개면 고르기 전 추론만으로 4,096토큰을 넘기도 한다. Ergo는 추론량을 줄일 수 없다.
@@ -40,7 +40,7 @@ SELECT_PROMPT = (
 )
 
 
-class Selection(BaseModel):
+class Selection(MemoryResponse):
     """업무에 참고할 기억의 번호."""
 
     ids: list[StrictInt] = Field(description="필수 기억의 id. 충돌하면 양쪽 모두 포함")

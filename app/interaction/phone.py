@@ -890,8 +890,16 @@ def preview_call(action: Action) -> ApprovalPreview:
     )
 
 
+class _PhoneInput(BaseModel):
+    phone_number: str
+    objective: str
+    conditions: str = ""
+    restrictions: str = ""
+    action: Annotated[Action, InjectedToolArg]
+
+
 def phone_tool(service: PhoneService, *, stopped: asyncio.Event | None = None) -> ToolSpec:
-    @tool
+    @tool(args_schema=_PhoneInput)
     async def make_phone_call(
         phone_number: str,
         objective: str,
