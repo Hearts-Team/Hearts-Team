@@ -42,6 +42,8 @@ docker compose up --build api
 - [새 업무에 기존 도구와 승인 규격 재사용하기](docs/reusable-actions.md)
 - [개인 일정과 알림으로 예약 시간 문의하기](docs/notification-contracts.md)
 - [문자 알림과 예약처 시범 연결](docs/booking-pilot.md)
+- 실제 주문 E2E: [확정한 의도](docs/intent/real-e2e.md) · [전체 통과 기준](docs/spec/capability-map.md) — [발표용 시연](tools/phone_lab/README.md#제안함-실험)과 구분합니다.
+  - 명세 초안: [주문 조회](docs/spec/SPEC-order-read.md) · [선제 알림](docs/spec/SPEC-delivery-alert.md) · [반품 화면](docs/spec/SPEC-return-preview.md) · [AI 통화](docs/spec/SPEC-ai-call.md)
 - Memory & Consistency: [요구사항](docs/memory-requirements.md) · [실험 설계안](docs/memory-experiments.md) · [마일스톤과 이슈 초안](docs/memory-milestones.md) · [실험과 이슈 작성 사례](docs/goal-issue-research.md)
 - [Memory & Consistency 용어](docs/memory-glossary.md)
 - [개인정보 처리 현황 · 저장, 전송, 삭제와 개인정보위 안내서 기준](docs/privacy.md)
