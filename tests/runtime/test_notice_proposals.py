@@ -742,6 +742,34 @@ def test_a_new_conflict_is_told_after_the_first_one_was_cleared(proxy, live, api
         assert [p["proposal_id"] for p in offered(client, owner)] == later["proposal_ids"]
 
 
+def test_only_an_all_day_entry_is_asked_about_before_telling(proxy, live, api):
+    """문의처까지 등록한 예약과 종일 일정만 겹쳤다. 묻지 못하면 접수만 하고 뒤에서 다시 묻는다."""
+    sent, replies = api
+    at = soon(3)
+    midnight = at.astimezone(SEOUL).replace(hour=0, minute=0)
+    whole_day = {"start": midnight.isoformat(), "end": (midnight + timedelta(days=1)).isoformat()}
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "엄마 생일", at, window=whole_day)
+        late = inquiry_at(midnight + timedelta(days=1, hours=2))
+        put_event(client, owner, "도예 수업", at, inquiry=late)
+        device = _device(client, owner)
+        replies.append({"status_code": 401, "json": {"error": {"message": "expired"}}})
+        first = submit(client, owner, _notice(device, "도예 수업 안내"))
+        assert first.status_code == 202 and first.json()["proposal_ids"] == []
+        answer = [{"number": 1, "same": "no", "busy": "no"}]
+        asked = call("Reading", steering=False, mine="yes", minutes=None, events=answer)
+        replies.append(response(asked))
+        review(client)
+        assert offered(client, owner) == [] and len(sent) == 2
+        # 팀 약속이 생기면 묻지 않고 그 약속과 겹친다고 알린다.
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        again = submit(client, owner, _notice(device, "도예 수업 알림")).raise_for_status().json()
+        (shown,) = offered(client, owner)
+        assert again["proposal_ids"] == [shown["proposal_id"]]
+        assert "발표 준비" in shown["message"] and len(sent) == 2
+
+
 def test_one_visit_keeps_one_offer_until_its_conflict_is_gone(proxy, live, api):
     """앞 제안의 회의보다 먼저 시작하는 일정이 또 겹쳤다. 옮길 예약은 하나이므로 또 알리지 않는다."""
     at = soon(3)

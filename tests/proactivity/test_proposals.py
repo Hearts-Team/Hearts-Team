@@ -560,6 +560,38 @@ def test_a_conflict_that_was_resolved_is_offered_again_after_an_edit(service):
     assert again.proposal_id != first.proposal_id and inspect(judge, again).state == "active"
 
 
+@pytest.mark.parametrize(
+    ("answers", "meeting", "ending"),
+    [
+        # 생일이나 기념일은 시간을 차지하지 않는다. 도울 일이 없으면 조용히 있는다.
+        ([reading(events=[("no", "no")])], False, None),
+        ([reading(events=[("no", "unsure")])], False, None),
+        ([reading(events=[("no", "yes")])], False, "엄마 생일과 겹칠 수 있어요."),
+        # 겹친 약속이 있으면 묻지 않고 그 약속을 이유로 알린다.
+        ([], True, "팀 회의와 겹쳐요."),
+    ],
+)
+def test_an_all_day_entry_is_not_a_clash_by_itself(service, answers, meeting, ending):
+    judge = service(*answers)
+    one = message("치과 예약", "9 15:00", source="notification", resource_id="own", revision="r1")
+    birthday = event("엄마 생일", "9 00:00", "10 00:00")
+    events = (booked(one), birthday, *([MEETING] if meeting else []))
+    calendar = synced(NOW, *events, period=("9 15:00", "9 15:30"))
+    proposal = asyncio.run(judge.evaluate_calendar(one, calendar, until=at("9 13:00")))
+    assert len(judge._model.prompts) == len(answers)
+    assert (proposal and proposal.message.endswith(ending)) == (ending and True)
+
+
+def test_an_all_day_entry_is_asked_again_after_an_outage(service):
+    judge = service(aws_error("ExpiredTokenException"))
+    one = message("치과 예약", "9 15:00", resource_id="own", revision="r1")
+    birthday = event("엄마 생일", "9 00:00", "10 00:00")
+    calendar = synced(NOW, booked(one), birthday, period=("9 15:00", "9 15:30"))
+    with pytest.raises(ResourceReadError, match="unavailable"):
+        asyncio.run(judge.evaluate_calendar(one, calendar, until=at("9 13:00")))
+    assert saved(judge) == []
+
+
 @pytest.mark.parametrize("state", ["open", "held", "called", "closed", "released", "resolved"])
 def test_one_appointment_has_one_offer_however_many_plans_it_overlaps(service, state):
     """앞 제안의 상대보다 먼저 시작하는 일정이 생겨 겹친 상대가 바뀌었다."""

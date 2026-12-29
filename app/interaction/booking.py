@@ -537,7 +537,15 @@ class Booking:
             )
         return ProposalView(**proposal.model_dump(), inquiry_needed=needed)
 
-    async def complete(self, owner: Scope, proposal_id: UUID, body: ProposalInquiry) -> Proposal:
+    async def complete(
+        self,
+        owner: Scope,
+        proposal_id: UUID,
+        body: ProposalInquiry,
+        *,
+        usage_key_id: UUID | None = None,
+        log_key_id: UUID | None = None,
+    ) -> Proposal:
         """사용자가 확인한 문의처로 본인 일정을 등록하고, 문의할 수 있는 새 제안으로 바꾼다.
 
         새 제안은 앞의 제안과 같은 일로 이어진다. 유효하거나 맡긴 동안에는 다른 문자가 알려도 또 제안하지
@@ -561,7 +569,8 @@ class Booking:
             if saved.digest != digest:
                 raise HTTPException(409, "이미 다른 문의처를 등록했습니다.")
             if saved.review_at:
-                await self._evaluate(owner, saved, announce=False)
+                with using(self._usage(usage_key_id, log_key_id)):
+                    await self._evaluate(owner, saved, announce=False)
             rows = await asyncio.to_thread(self.store.sources, owner, (saved.event_id,))
             if not rows:
                 # 끝나는 시각을 알고 보니 겹치지 않는다. 나중에 정말 겹치면 다시 알린다.
@@ -778,14 +787,12 @@ class Booking:
         return tracker
 
     async def _evaluate_soon(self, owner: Scope, receipt: Receipt) -> None:
-        """글에서 뽑은 일은 저장했으므로, 판단이 늦거나 실패해도 접수는 성공이다. 뒤에서 다시 본다."""
-        if receipt.periods.windows:
-            return await self._evaluate(owner, receipt)
+        """접수는 저장했으므로 판단이 늦거나 실패해도 성공이다. 뒤에서 다시 본다."""
         try:
             async with asyncio.timeout(_JUDGE_TIMEOUT):
                 await self._evaluate(owner, receipt)
         except _REVIEW_ERRORS:
-            logger.warning("알림에서 읽은 일의 판단을 뒤로 미뤘습니다.")
+            logger.warning("접수한 알림의 판단을 뒤로 미뤘습니다.")
 
     async def review_due(self):
         # 조회하는 사이 또 고친 것은 다음 차례에 본다.
@@ -998,4 +1005,10 @@ async def get(request: Request, booking: Service, proposal_id: UUID) -> Proposal
 async def complete(
     request: Request, booking: Service, proposal_id: UUID, body: ProposalInquiry
 ) -> Proposal:
-    return await booking.complete(request.state.scope, proposal_id, body)
+    return await booking.complete(
+        request.state.scope,
+        proposal_id,
+        body,
+        usage_key_id=getattr(request.state, "usage_key_id", None),
+        log_key_id=getattr(request.state, "log_key_id", None),
+    )
