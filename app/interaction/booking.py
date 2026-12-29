@@ -840,6 +840,9 @@ async def _service(request: Request):
         if exc.code in ("not_found", "revoked"):
             raise HTTPException(404, "기기 또는 일정·제안을 확인하세요.") from None
         raise HTTPException(503, "예약 근거를 확인하지 못했습니다.") from None
+    except sa.exc.SQLAlchemyError:
+        # 앱 전체 처리기까지 올라가면 멀쩡한 API 키 저장소의 장애로 답한다.
+        raise HTTPException(503, "예약 저장소를 확인할 수 없습니다.") from None
 
 
 Service = Annotated[Booking, Depends(_service)]

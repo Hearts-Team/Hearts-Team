@@ -588,6 +588,28 @@ def test_missing_phone_or_push_still_lists_real_proposals(proxy, live, monkeypat
 
 
 @pytest.mark.runtime_db
+def test_booking_store_outage_is_not_blamed_on_the_key_store(proxy, live, monkeypatch):
+    def down(*_, **__):
+        raise sa.exc.OperationalError("select 1", {}, ConnectionError())
+
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        device = _device(client, owner)
+        for name in ("register_device", "registered", "open_proposals", "get_proposal"):
+            monkeypatch.setattr(BookingStore, name, down)
+        for method, path, body in (
+            ("PUT", "/api/devices/" + device, {"platform": "ios", "push_token": TOKEN}),
+            ("POST", "/api/notifications", _notice(device, "공방 방문")),
+            ("GET", "/api/proposals", None),
+            ("GET", f"/api/proposals/{uuid4()}", None),
+        ):
+            reply = client.request(method, path, headers=owner, json=body)
+            # 키 저장소는 방금 이 요청을 인증했다.
+            assert reply.status_code == 503, (path, reply.text)
+            assert reply.json() == {"detail": "예약 저장소를 확인할 수 없습니다."}
+
+
+@pytest.mark.runtime_db
 @pytest.mark.parametrize(
     "change,by", [("title", "pending"), ("windows", "pending"), ("title", "decision")]
 )
