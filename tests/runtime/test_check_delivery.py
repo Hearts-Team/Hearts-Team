@@ -343,6 +343,14 @@ def test_older_uncertain_receipt_blocks_new_result_until_lookup(
     provider = DeliveryProviders(handoff=service, resolve=AsyncMock())
     execution = enable_execution(scene, report=lambda _: None)
     model = prepare("문의 결과를 확인하지 못했어요.")
+    invoke = scene.phone.invoke
+
+    async def lost_response(action, *, gate):
+        # 발신 응답을 잃은 실행은 기다릴 통화를 모르므로 미확인을 바로 알린다.
+        await invoke(action, gate=gate)
+        raise TimeoutError
+
+    monkeypatch.setattr(scene.phone, "invoke", lost_response)
 
     async def scenario():
         async with serve(monkeypatch, scene, model, storage, execution=execution) as (
@@ -404,6 +412,65 @@ def test_older_uncertain_receipt_blocks_new_result_until_lookup(
                 mode="json"
             )
             provider.resolve.assert_not_awaited()
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+@pytest.mark.parametrize("ending", ["report", "exhausted", "stalled"])
+def test_result_of_a_run_closed_during_the_call_is_handed_off_once_after_it(monkeypatch, ending):
+    scene, storage = CheckExample(), checkpoint.memory_storage()
+    service = _handoff(scene, updates=True)
+    provider = DeliveryProviders(handoff=service, resolve=AsyncMock())
+    # 통화를 기다리지 않는 구성이다. 기다리던 서버가 재시작한 실행도 같은 기록으로 닫힌다.
+    execution = enable_execution(scene, report=lambda _: None)
+    model = prepare("문의 결과를 확인하지 못했어요.")
+
+    async def scenario():
+        async with serve(monkeypatch, scene, model, storage, execution=execution) as (
+            client,
+            checks,
+        ):
+            run = await start(client, checks, scene)
+            delivery = CheckDelivery(checks, provider)
+            await approve(client, run, "inquire_only")
+
+            async def closed():
+                return ClosedCheck.model_validate(
+                    (await checks.ledger.body(run.id))["closed_check"]
+                )
+
+            first = await closed()
+            assert first.booking_result.outcome == "UNKNOWN" and not first.recheck.stopped
+            await delivery.drain_once()
+            # 벨이 울리는 동안에는 실패한 결과를 알리지 않고 다음 차례에 다시 본다.
+            service.submit.assert_not_awaited()
+            assert delivery._retry
+
+            if ending == "stalled":
+                # 재조회가 이어지지 않아도 결과 알림이 사라지지는 않는다.
+                scene.clock = first.execution.phone.entered_at + timedelta(minutes=10)
+            elif ending == "report":
+                action = resolve_action_ref(
+                    first.execution, checks.providers.inputs(scene.scope, first.proposal_id)
+                )
+                report = scene.raw["inquiry_report"] | {"operation_id": action.operation_id}
+                scene.clock = first.recheck.next_at
+                scene.phone.publish(action, CallEvidence.model_validate(report))
+                await checks.rechecks.drain_once()
+            else:
+                while not (job := (await closed()).recheck).stopped:
+                    scene.clock = max(scene.clock, job.next_at)
+                    await checks.rechecks.drain_once()
+            latest = await closed()
+            for _ in range(2):
+                await delivery.drain_once()
+            told = "ANSWERED" if ending == "report" else "UNKNOWN"
+            assert latest.booking_result.outcome == told
+            key = HandoffKey(
+                kind="result", reference_id=run.id, result_version=latest.result_version
+            )
+            assert service.accepted == [(scene.scope, key)]
+            assert scene.phone.dial_count == 1
 
     asyncio.run(asyncio.wait_for(scenario(), 10))
 

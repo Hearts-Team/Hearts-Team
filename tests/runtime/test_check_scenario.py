@@ -71,7 +71,9 @@ def test_two_devices_share_one_approval_and_one_call(monkeypatch, engine, first_
         assert first.recheck.kind == "phone" and first.recheck.operation_id == action.operation_id
         assert first.execution.calendar is None and scene.resources.update_calls == 0
         calls = model.ainvoke.await_count
-        await until(lambda: len(service.accepted) >= 2)
+        # 통화가 끝나기 전에는 미확인 결과를 인계하지 않는다.
+        await checks.delivery.drain_once()
+        assert len(service.accepted) == 1
         scene.phone.publish(action, final_report(action))
         assert first.recheck.next_at <= scene.now() < scene.calendar_before
         checks.registry.collect()
@@ -81,10 +83,9 @@ def test_two_devices_share_one_approval_and_one_call(monkeypatch, engine, first_
         assert latest.closure_id == first.closure_id and latest.recheck.stopped == "verified"
         assert latest.execution.calendar is None and model.ainvoke.await_count == calls
         recover.assert_awaited_once_with(action)
-        await until(lambda: len(service.accepted) >= 3)
+        await until(lambda: len(service.accepted) >= 2)
         assert service.accepted == [
             (scene.scope, HandoffKey(kind="approval", reference_id=approval_id)),
-            (scene.scope, HandoffKey(kind="result", reference_id=run.id, result_version=1)),
             (scene.scope, HandoffKey(kind="result", reference_id=run.id, result_version=2)),
         ]
 

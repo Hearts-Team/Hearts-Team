@@ -29,6 +29,8 @@ _ATTEMPTS = ("check_delivery",)
 _RETRY = timedelta(seconds=5)
 _MAX_SUBMISSIONS = 3
 _MAX_DELIVERIES = 4
+# 통화와 보고에 걸리는 시간보다 길다. 재조회가 이어지지 않아도 결과 알림을 이보다 미루지 않는다.
+_CALL_LIMIT = timedelta(minutes=10)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -134,6 +136,16 @@ class CheckDelivery:
                 self._retry = True
                 logger.warning("인계 요청 목록 확인 실패 (%s)", type(exc).__name__)
 
+    def _call_in_progress(self, closed: ClosedCheck) -> bool:
+        """통화가 끝나기 전에 닫힌 실행인지 본다. 기다리던 서버가 재시작했거나 사용자가 취소한 경우다."""
+        job = closed.recheck
+        if not job or job.kind != "phone" or job.stopped:
+            return False
+        phone = closed.execution.phone
+        # 닫기 전에 원래 통화를 읽었으면 이미 기다렸다. 같은 결과를 또 미루지 않는다.
+        until = min(job.until, phone.entered_at + _CALL_LIMIT)
+        return not phone.reads and self.checks.providers.now() < until
+
     def _requests(self, run_id: UUID, value: dict | None) -> list[_Request]:
         if not value or run_id in self.checks.ledger.quarantined:
             return []
@@ -143,7 +155,10 @@ class CheckDelivery:
                 return []
             requests = []
             push = closed.result_notice
-            if (
+            if self._call_in_progress(closed):
+                # 벨이 울리는 동안 확인하지 못했다고 알리지 않는다. 재조회가 끝난 결과로 한 번 알린다.
+                self._retry = True
+            elif (
                 push
                 and push.kind == "result"
                 and push.reference_id == run_id

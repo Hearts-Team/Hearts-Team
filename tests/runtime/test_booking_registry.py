@@ -1,6 +1,7 @@
 """기기 조회는 실행 등록부를 점유하지 않고 이미 접수된 작업만 재시작 후 다시 연결한다."""
 
 import asyncio
+import time
 from uuid import UUID, uuid4
 
 import httpx
@@ -234,7 +235,7 @@ def test_restart_above_capacity_preserves_both_approvals(proxy, live, api, monke
 
 @pytest.mark.runtime_db
 def test_result_recovered_after_source_deleted_and_server_restarted(proxy, live, api, monkeypatch):
-    _, kat = live
+    sink, kat = live
     monkeypatch.setattr(
         "app.playground.KatClient", lambda settings: KatClient(settings, httpx.MockTransport(kat))
     )
@@ -257,7 +258,12 @@ def test_result_recovered_after_source_deleted_and_server_restarted(proxy, live,
         (dial,) = kat.dials
         assert dial["destination"] == NUMBER
         client.delete(uri, headers=owner, params={"revision": revision}).raise_for_status()
+    result_push = "result", path.removeprefix("/api/runs/")
     with shared_client(proxy) as client:
+        # 다시 켠 서버는 통화를 기다리지 않지만, 통화 중에 확인하지 못했다고 알리지도 않는다.
+        _outcome(client, path, owner, "UNKNOWN")
+        time.sleep(3)
+        assert result_push not in sink.messages
         operation = dial["inputs"]["operationId"]
         headers, _ = sample_report(operation)
         kat.state = "COMPLETED"
@@ -266,4 +272,7 @@ def test_result_recovered_after_source_deleted_and_server_restarted(proxy, live,
         client.post("/kat/result", headers=headers, json=report).raise_for_status()
         result = _outcome(client, path, owner, "ANSWERED")
         assert result["booking_result"]["alternatives"] == [slot]
+        client.portal.call(until, lambda: result_push in sink.messages)
+        client.portal.call(client.app_state["booking"].outbox._flush)
+        assert sink.messages.count(result_push) == 1
         assert len(kat.dials) == 1
