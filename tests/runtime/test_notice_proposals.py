@@ -28,7 +28,7 @@ def spoken(at):
     return f"{at.month}월 {at.day}일 {at.hour}시 {at.minute}분"
 
 
-def reads(subject, *, starts=None, deadline=None):
+def reads(subject, *, starts=None, deadline=None, cancelled=False):
     """알림을 읽은 모델의 답."""
     return response(
         call(
@@ -39,7 +39,7 @@ def reads(subject, *, starts=None, deadline=None):
             starts_words=[spoken(starts)] if starts else [],
             deadline=deadline and deadline.isoformat(),
             deadline_words=[spoken(deadline)] if deadline else [],
-            cancelled=False,
+            cancelled=cancelled,
         )
     )
 
@@ -282,9 +282,166 @@ def test_a_plan_whose_preferred_times_are_gone_is_asked_again(proxy, live, api):
         put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
         put_event(client, owner, "도예 수업", at, inquiry=inquiry_at(at + timedelta(hours=5)))
         put_event(client, owner, "저녁 모임", at + timedelta(hours=5))
-        api[1].append(reads("도예 수업", starts=at))
-        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업")
+        # 때를 말하지 않아도 어느 일정인지 알므로 모델에 묻지 않는다.
+        body = _notice(_device(client, owner), "도예 수업 안내")
         assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == 1
+        assert offered(client, owner)[0]["inquiry_needed"]["subject"] == "도예 수업"
+        assert api[0] == []
+
+
+@pytest.mark.parametrize(
+    ("text", "answer", "told"),
+    [
+        # 원래 시각을 되풀이해도 옮겼다는 글일 수 있어 모델이 읽는다.
+        ("{at} 도예 수업 예약입니다", {"starts": True}, 1),
+        ("{at} 도예 수업 준비물을 확인하세요", {}, 1),
+        # 적힌 시각이 수업 시각이 아니다. 모델이 때를 찾지 못하면 이름과 날로 잇는다.
+        ("{day} 도예 수업이 있습니다. 운영시간 {hours}", {}, 1),
+        ("{day} 도예 수업은 열리지 않습니다. 운영시간 {hours}", {"cancelled": True}, 0),
+        ("{at} 도예 수업은 열리지 않습니다", {"starts": True, "cancelled": True}, 0),
+        ("{at} 도예 수업은 열리지 않습니다", {"cancelled": True}, 0),
+        ("도예 수업이 취소되었습니다", None, 0),
+        ("도예 수업 예약 상태: 취소", None, 0),
+        ("도예 수업 예약 상태: 확정 (취소는 전화로)", None, 1),
+        # 정규식이 놓친 취소는 한 번 알린다. 진짜 충돌을 놓치는 것보다 낫다.
+        ("도예 수업이 휴강되었습니다", None, 1),
+        ("(광고) 도예 수업 할인", None, 0),
+        ("(광고) {at} 도예 수업 할인", None, 0),
+        ("도예 수업 예약 확인 인증번호 482913을 입력하세요", None, 0),
+    ],
+)
+def test_only_news_about_a_plan_without_preferred_times_is_told(
+    proxy, live, api, text, answer, told
+):
+    """희망 시간이 모두 찬 일정이다. 그 일정을 알리는 글이면 적어 둔 시각으로 제안하고, 아니면 조용히 있는다.
+
+    answer가 None인 글은 모델에 보내지 않는다.
+    """
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        put_event(client, owner, "도예 수업", at, inquiry=inquiry_at(at + timedelta(hours=5)))
+        put_event(client, owner, "저녁 모임", at + timedelta(hours=5))
+        if answer is not None:
+            starts = at if answer.get("starts") else None
+            cancelled = answer.get("cancelled", False)
+            api[1].append(reads("도예 수업", starts=starts, cancelled=cancelled))
+        day = at.astimezone(SEOUL)
+        hours = f"{(day.hour + 2) % 24}시~{(day.hour + 5) % 24}시"
+        text = text.format(at=spoken(at), day=f"{day.month}월 {day.day}일", hours=hours)
+        body = _notice(_device(client, owner), text)
+        assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == told
+        assert len(offered(client, owner)) == told
+        assert len(api[0]) == (answer is not None)
+
+
+def test_a_visit_told_for_a_deadline_plan_is_judged_by_its_time(proxy, live, api):
+    """마감만 적어 둔 일정의 예약 시각을 알리면, 마감이 아니라 그 시각의 충돌을 본다."""
+    at, due = soon(3), soon(11)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        inquiry = inquiry_at(at + timedelta(hours=5))
+        fields = {"window": None, "deadline": due.isoformat(), "inquiry": inquiry}
+        put_event(client, owner, "건강검진", at, **fields)
+        put_event(client, owner, "저녁 모임", at + timedelta(hours=5))
+        api[1].extend([reads("건강검진", starts=at), judges()])
+        text = f"건강검진은 {spoken(due)}까지입니다. 예약은 {spoken(at)}입니다"
+        submit(client, owner, _notice(_device(client, owner), text)).raise_for_status()
+        (shown,) = offered(client, owner)
+        assert shown["kind"] == "schedule_conflict"
+
+
+def test_a_moved_visit_is_read_even_when_the_preferred_times_are_gone(proxy, live, api):
+    """옮긴 예약을 적어 둔 옛 시각으로 판단하면 새 시각의 충돌을 놓친다."""
+    at, moved = soon(3), soon(27)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "도예 수업", at, inquiry=inquiry_at(at + timedelta(hours=5)))
+        put_event(client, owner, "저녁 모임", at + timedelta(hours=5))
+        put_event(client, owner, "발표 준비", moved - timedelta(minutes=10))
+        api[1].extend([reads("도예 수업", starts=moved), judges()])
+        text = f"도예 수업이 {spoken(at)}에서 {spoken(moved)}로 변경되었습니다"
+        body = _notice(_device(client, owner), text)
+        assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == 1
+        needed = offered(client, owner)[0]["inquiry_needed"]
+        assert datetime.fromisoformat(needed["starts_at"]) == moved
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_a_cancelled_visit_is_silent_unless_a_new_time_is_told(proxy, live, api, moved):
+    at, later = soon(3), soon(27)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        put_event(client, owner, "도예 수업", at, inquiry=inquiry_at(at + timedelta(hours=5)))
+        put_event(client, owner, "저녁 모임", later - timedelta(minutes=10))
+        text = f"{spoken(at)} 도예 수업이 취소되었습니다."
+        if moved:
+            text += f" {spoken(later)}에 다시 예약했습니다."
+            api[1].extend([reads("도예 수업", starts=later), judges()])
+        else:
+            api[1].append(reads("도예 수업", starts=at, cancelled=True))
+        body = _notice(_device(client, owner), text)
+        told = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        assert len(told) == (1 if moved else 0)
+        if moved:
+            needed = offered(client, owner)[0]["inquiry_needed"]
+            assert datetime.fromisoformat(needed["starts_at"]) == later
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "(광고) {at} 도예 수업 할인",
+        "(광고) 도예 수업 할인",
+        "{at} 도예 수업 예약 확인 인증번호 482913을 입력하세요",
+        "도예 수업이 취소되었습니다",
+    ],
+)
+def test_a_name_in_an_ad_or_a_code_is_not_news_about_the_plan(proxy, live, api, text):
+    """이름과 날이 맞는 일정이 실제로 겹쳐 있어도, 그 일정을 알리는 글이 아니면 조용히 있는다."""
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        put_event(client, owner, "도예 수업", at, inquiry=inquiry_at(at + timedelta(hours=5)))
+        device = _device(client, owner)
+        body = _notice(device, text.format(at=spoken(at)))
+        assert submit(client, owner, body).raise_for_status().json()["proposal_ids"] == []
+        # 같은 일정을 정말 알리는 글이 오면 제안한다. 앞의 침묵이 다른 까닭이 아니었다.
+        body = _notice(device, f"{spoken(at)} 도예 수업 예약입니다")
+        assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == 1
+        assert api[0] == []
+
+
+def test_a_booking_number_does_not_hide_a_registered_plan(proxy, live, api):
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        put_event(client, owner, "도예 수업", at, inquiry=inquiry_at(at + timedelta(hours=5)))
+        body = _notice(
+            _device(client, owner), f"{spoken(at)} 도예 수업 예약입니다. 확인번호 482913"
+        )
+        assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == 1
+        assert api[0] == []
+
+
+def test_a_cancellation_only_the_model_notices_is_silent(proxy, live, api):
+    """진료 시간만 적힌 줄 알고 이름으로 이었다가, 취소된 예약이 겹친다고 알리지 않는다."""
+    at = soon(3)
+    day = at.astimezone(SEOUL)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        put_event(client, owner, "도예 수업", at, inquiry=inquiry_at(at + timedelta(hours=5)))
+        api[1].append(reads("도예 수업", cancelled=True))
+        hours = f"{(day.hour + 2) % 24}시~{(day.hour + 5) % 24}시"
+        text = f"{day.month}월 {day.day}일 도예 수업은 열리지 않습니다. 운영시간 {hours}"
+        body = _notice(_device(client, owner), text)
+        assert submit(client, owner, body).raise_for_status().json()["proposal_ids"] == []
 
 
 def test_an_unanswered_question_is_asked_again_later(proxy, live, api):
