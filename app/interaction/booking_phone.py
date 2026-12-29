@@ -72,15 +72,18 @@ def _facts(action: Action, record: Call) -> dict:
     facts["target_match"] = {"MATCHED": "same", "MISMATCHED": "different", "UNKNOWN": "unknown"}[
         report.booking
     ]
-    if report.outcome != "CONFIRMED":
+    # 보고가 서로 다르거나 통화가 정상으로 끝나지 않았으면 어느 답도 사실로 쓰지 않는다.
+    unsettled = record.conflicting_outcome or record.receipt.status != "COMPLETED"
+    if unsettled:
+        facts |= {"answer": "unknown", "alternatives": ()}
+    if "CONFIRMED" not in (report.outcome, record.conflicting_outcome):
         # 기존 예약이 그대로인지는 보고에 없다. 유지됐다고 하지 않고 모르는 것으로 둔다.
         return facts
     req = ApprovedCall.model_validate(action.arguments).requirements
-    facts |= {
-        "effect": "rescheduled" if req.purpose == "reschedule" else "booked",
-        "start": report.start,
-        "end": report.end,
-    }
+    facts["effect"] = "rescheduled" if req.purpose == "reschedule" else "booked"
+    if not unsettled:
+        # 시각을 비우면 결과 판정이 성사로 보지 않고 예약처에 확인하라고 안내한다.
+        facts |= {"start": report.start, "end": report.end}
     if record.received_at and record.received_at < req.confirm_before:
         # 확정한 순간은 알 수 없다. 기한 전에 보고를 받았다면 확정은 그보다 앞섰다.
         facts["proof"] = DeadlineProof(
@@ -198,14 +201,18 @@ class KatBookingPhone:
             if call.inquiry is None or call.agent is None or action.scope != self.owner:
                 continue
             old = ApprovedCall.model_validate(action.arguments).requirements
-            ended = call.receipt and call.receipt.status in FINAL - {"COMPLETED"}
             if (
-                old.mode == "confirm_within_limits"
-                and old.service_ref == req.service_ref
-                and old.contact_ref != req.contact_ref
-                and not ended
-                and (call.report is None or call.report.outcome in ("CONFIRMED", "UNKNOWN"))
+                old.mode != "confirm_within_limits"
+                or old.service_ref != req.service_ref
+                or old.contact_ref == req.contact_ref
             ):
+                continue
+            if call.report:
+                # 통화가 끊겼어도 확정했다는 보고가 있으면 예약됐을 수 있다.
+                maybe = call.conflicting_outcome or call.report.outcome in ("CONFIRMED", "UNKNOWN")
+            else:
+                maybe = not (call.receipt and call.receipt.status in FINAL - {"COMPLETED"})
+            if maybe:
                 return True
         return False
 
@@ -445,8 +452,10 @@ class KatBookingPhone:
                 await self.service._save(record)
                 await self.service._poll(record)
                 receipt = record.receipt
+                # 끊긴 통화라도 확정 전화의 보고가 있으면 예약됐을 수 있다. 미확인으로 묻어 두지 않는다.
+                readable = FINAL if isinstance(record.report, ConfirmReport) else {"COMPLETED"}
                 if (
-                    receipt.status == "COMPLETED"
+                    receipt.status in readable
                     and record.report
                     and receipt.callHistoryId
                     and receipt.callHistoryId == record.history_id

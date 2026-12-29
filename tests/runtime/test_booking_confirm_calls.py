@@ -67,9 +67,19 @@ class Visit:
     def __init__(self, client, title="도예 수업", **options):
         self.client = client
         self.owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"], BOOKING_HEADER: "2"}
-        device = _device(client, self.owner)
+        self.device = _device(client, self.owner)
         self.uri, self.plan, self.saved = _plan(client, self.owner, title, **options)
-        received = self.post("/api/notifications", _notice(device, title))
+        self.open(title)
+
+    def rename(self, title):
+        """일정의 제목만 고쳐 다시 알린다. 원본의 버전이 바뀌어 새 제안이 된다."""
+        change = self.plan | {"title": title, "expected_revision": self.saved["revision"]}
+        self.client.put(self.uri, headers=self.owner, json=change).raise_for_status()
+        self.open(title)
+
+    def open(self, title):
+        client = self.client
+        received = self.post("/api/notifications", _notice(self.device, title))
         (self.proposal,) = received["proposal_ids"]
         check = self.post(f"/api/proposals/{self.proposal}/check", {"request_id": str(uuid4())})
         self.path = "/api/runs/" + check["run_id"]
@@ -77,6 +87,16 @@ class Visit:
             client, self.path, "waiting_approval", headers=self.owner, timeout=20
         )
         self.view = waiting["booking_state"]["current"]
+
+    def told(self, ending):
+        """늦게 갱신된 결과까지 기다려, 사용자가 마지막에 읽는 문장을 확인한다."""
+        deadline = time.monotonic() + 15
+        while True:
+            result = self.closed()
+            if result["message"].endswith(ending):
+                return result
+            assert time.monotonic() < deadline, result["message"]
+            time.sleep(0.05)
 
     def post(self, path, body):
         reply = self.client.post(path, headers=self.owner, json=body)
@@ -252,6 +272,65 @@ def test_confirmation_outside_the_approval_is_kept_but_not_told_as_done(proxy, k
         assert summary.endswith("예약처에 확인해 주세요.") and latest["status"] == "failed"
         assert latest["booking_result"].get("confirmed_start") is None
         assert visit.entry() == visit.saved and len(kat.dials) == 1
+
+
+def test_taking_back_the_confirmation_leaves_it_unconfirmed(proxy, live, kat, api, listed):
+    _finish(api)
+    with shared_client(proxy) as client:
+        visit = Visit(client, deadline=True)
+        visit.approve().raise_for_status()
+        visit.outcome("UNKNOWN")
+        assert visit.report(kat, finished=False) == 200
+        # 상대가 말을 바꿨다. 처음 보고를 바꾸지 않되 확정했다고도 하지 않는다.
+        assert visit.report(kat, finished=False, outcome="DECLINED", start="") == 409
+        kat.state = "COMPLETED"
+        result = visit.told("예약처에 확인해 주세요.")
+        assert result["status"] == "failed" and result["booking_result"]["outcome"] == "UNKNOWN"
+        assert result["booking_result"].get("confirmed_start") is None
+        (scope,) = live[0].owners
+        record = client.app_state["booking"].store.get_proposal(scope, UUID(visit.proposal))
+        assert record.resolved_at is None and len(kat.dials) == 1
+
+
+def test_renamed_entry_cannot_be_confirmed_twice(proxy, kat, api, listed):
+    _finish(api)
+    with shared_client(proxy) as client:
+        visit = Visit(client, "건강검진", deadline=True, single=True)
+        assert visit.view["allowed_options"] == BOTH
+        visit.approve().raise_for_status()
+        visit.outcome("UNKNOWN")
+        first = visit.proposal
+        # 아직 통화 중이다. 제목을 고쳐 새로 제안받아도 같은 예약을 또 확정할 수 없다.
+        visit.rename("건강검진 예약")
+        assert visit.proposal != first
+        assert visit.view["allowed_options"] == ["inquire_only"]
+        assert visit.approve().status_code == 422
+        assert len(kat.dials) == 1
+
+
+def test_cancelled_run_still_tells_what_the_call_confirmed(proxy, kat, api, listed, monkeypatch):
+    with shared_client(proxy) as client:
+        service = client.app.state.phone
+        visit = Visit(client, deadline=True)
+        (run,) = client.app_state["checks"].runs.values()
+        dial = service.client.make_phone_call
+        cancelling = []
+
+        async def cancelled_while_dialling(*args):
+            receipt = await dial(*args)
+            cancelling.append(asyncio.create_task(run.cancel()))
+            await asyncio.sleep(0.05)
+            return receipt
+
+        monkeypatch.setattr(service.client, "make_phone_call", cancelled_while_dialling)
+        visit.approve().raise_for_status()
+        assert visit.closed()["status"] == "cancelled"
+        assert visit.report(kat) == 200
+        done = visit.outcome("CONFIRMED")
+        assert done["status"] == "cancelled"
+        assert done["message"].startswith("실행을 중단했어요. ")
+        assert "예약을 확정했어요." in done["message"]
+        assert len(cancelling) == len(kat.dials) == 1
 
 
 def test_choosing_only_the_inquiry_never_confirms(proxy, kat, api, listed):

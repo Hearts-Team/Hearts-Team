@@ -563,12 +563,15 @@ DEPLOY_LOCK acquired wait_s=7 rc=0
 | 실패 코드 (`DEPLOY_CHECK_FAILED` 뒤) | 확인할 항목 |
 | --- | --- |
 | `playground_mode` | 서버 모드가 `off` 또는 `shared`인지 확인합니다. |
+| `phone_config` | `.env`의 `KAT_API_KEY`, `KAT_RESULT_URL`, `KAT_RESULT_SECRET`, `HEARTS_KAT_CONFIRM_NUMBERS` 형식을 확인합니다. 번호 목록 끝에 남은 쉼표도 오류입니다. 비워 둔 값은 통과합니다. |
 | `key_database` | API 전용 계정으로 `developer_keys`의 필수 열을 조회하고 `last_used_at`을 갱신할 수 있어야 합니다. 검사 대상은 0행입니다. |
 | `booking_database` | 실행 DB 주소, [마이그레이션](../migrations/README.md)과 6개 표의 조회·추가·수정·삭제 권한을 확인합니다. |
 | `budget_config` | 일일 한도 설정과 원장의 절대 경로를 확인합니다. |
 | `budget_ledger` | SQLite 비용·예약 테이블의 쓰기, 잔액 조회와 롤백을 확인합니다. |
 | `usage_ledger` | 비용 원장과 같은 볼륨의 `.usage` 파일 양쪽에 키별 집계를 쓰고 롤백할 수 있어야 합니다. |
 
+전화 설정이 잘못되면 새 API도, 같은 `.env`를 쓰는 직전 API도 시작하지 못합니다. 이미지를 배포하지 않고 `.env`만 고쳐
+API를 다시 만들 때도 교체하기 전에 같은 검사 명령을 먼저 실행하세요.
 활성 키가 없거나 예산이 0이어도 통과할 수 있습니다. 모델 호출·실행 복원·오래된 기록 정리는 하지 않습니다.
 새 원장 파일은 생길 수 있지만 검사 데이터는 남기지 않습니다. 검사 실패 시 직전 Compose 파일을 복원하고
 기존 서비스를 유지합니다. SSM 명령 출력에서 실패 코드를 확인하고 원인을 해결한 뒤 다시 배포하세요.
@@ -831,7 +834,7 @@ Runtime, Memory, Browser Use, Proactivity는 [공통 Gateway](../app/core/gatewa
 | `agent` (도구 선택과 채팅 답변) | `HEARTS_MAIN_MODEL`로 지정합니다. 기본은 OpenAI Terra입니다. |
 | `answer` (음성 최종 답변), `memory_select`, `memory_extract` | 실행의 메인 모델 |
 | `propose` ([기억으로 만든 제안](interfaces.md#기억으로-만든-제안)) | 서버의 기본 모델 |
-| `notice_read` ([다른 앱의 알림](../app/integration/notices.py)을 읽고 알릴 일인지, 이미 알린 일인지 판단하기. 아직 서버에 연결하지 않음) | 서버의 기본 모델 |
+| `notice_read` ([다른 앱의 알림](../app/integration/notices.py)에서 업무명과 시각을 뽑고, 알릴 일인지와 이미 알린 일인지 판단하기) | 서버의 기본 모델 |
 | `browser_plan` | `BEDROCK_BROWSER_MODEL_ID`의 Nova 2 Lite |
 | `mail_classify`, `mail_group`, `mail_compare` | `BEDROCK_MODEL_ID`의 Ergo |
 
@@ -860,7 +863,7 @@ HEARTS_LLM_MODELS='{"memory_select":"luna","memory_extract":"luna"}'
 | 전화·통화 관련 초안 | `phone_draft` | Terra |
 | 도구를 두 번 이상 실행했거나 승인 결정을 처리한 뒤의 판단 | `synthesize` | Terra |
 | 기억과 일정에서 제안할 일을 고를 때 | `propose` | Terra |
-| 다른 앱의 알림을 읽고 알릴지 판단할 때 | `notice_read` | Terra |
+| 다른 앱의 알림에서 업무명과 시각을 뽑고 알릴지 판단할 때 | `notice_read` | Terra |
 
 - 상위 판단에서 Terra를 한 번 사용하면 그 실행의 남은 판단과 음성 최종 답변은 Terra가 맡습니다. Luna에서 Terra로의 전환은 최대 한 번입니다. 승인·추가 질문 후 재개할 때도 전환 지점을 유지합니다. 요청 제한이나 오류는 기존 재시도 정책을 따릅니다.
 - `HEARTS_LLM_MODELS`에서 `chat`, `tool_select`, `answer`, `phone_draft`는 `luna` 또는 `openai`로 지정할 수 있습니다. `reason`과 `synthesize`는 `openai`로 고정합니다. 역할 설정이 없으면 기억 선택·추출은 Terra, 브라우저 판단은 Nova 2 Lite, 메일 판단은 기존 Bedrock 모델을 유지합니다.
@@ -925,7 +928,7 @@ HEARTS_LLM_KEY_DAILY_OVERRIDES='{"00000000-0000-4000-8000-000000000001":"2"}'
 | `HEARTS_LLM_DAILY_USD` | 같은 원장을 사용하는 모든 실행의 한국 시간 하루 한도 |
 | `HEARTS_LLM_KEY_DAILY_USD` | 인증한 개인 키마다 독립적으로 적용할 하루 기본 한도. 같은 키로 시작한 웹과 API 호출을 합산합니다. |
 | `HEARTS_LLM_KEY_DAILY_OVERRIDES` | 발급 UUID별 하루 한도를 지정하는 JSON 객체. 해당 키는 기본값 대신 이 금액을 사용합니다. 기본값 없이 일부 키만 지정할 수도 있습니다. |
-| `HEARTS_LLM_BACKGROUND_USD` | 일 한도 안에서 메일 및 백그라운드에 배정할 금액. 일 한도보다 작게 지정합니다. 일 한도만 켜면 배정 전까지 메일을 보류합니다. |
+| `HEARTS_LLM_BACKGROUND_USD` | 일 한도 안에서 메일 및 백그라운드에 배정할 금액. 일 한도보다 작게 지정합니다. 일 한도만 켜면 배정 전까지 메일을 보류합니다. 알림에서 읽은 먼 마감을 나중에 다시 볼 때도 이 금액을 씁니다. 배정하지 않으면 광고인지 묻지 못한 채 마감을 알립니다. |
 | `HEARTS_LLM_BUDGET_PATH` | 직접 실행 시 한도를 설정했다면 쓰기 가능한 전용 디렉터리에 SQLite 파일의 절대 경로를 지정합니다. Compose는 `llm-budget` 볼륨의 `/var/lib/hearts-llm/budget.sqlite`를 사용합니다. |
 
 - 일 한도는 한국 시간 자정에 새로 시작합니다. 예산 기능을 켜기 전의 사용량 기록을 소급해 더하지 않습니다. 승인이나 추가 질문 후 재개 시에도 처음 실행을 시작한 키를 사용합니다. 관리자와 독립 배치처럼 개인 키 없는 요청에는 키별 한도가 적용되지 않습니다.

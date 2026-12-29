@@ -6,7 +6,8 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
-from psycopg import AsyncConnection, OperationalError
+from psycopg import AsyncConnection
+from psycopg import Error as DatabaseError
 from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
@@ -64,13 +65,15 @@ class PersistentOperationStore:
     async def _connection(self) -> AsyncIterator[AsyncConnection]:
         """DB 장애를 실행부가 이미 다루는 전송 오류로 바꾼다. 쓰기가 반영됐는지는 알 수 없다.
 
-        그대로 두면 일정까지 옮긴 실행이 결과 없이 멈춘다. DB 주소가 든 원문도 함께 남기지 않는다.
+        그대로 두면 일정까지 옮긴 실행이 결과 없이 멈춘다. 연결뿐 아니라 읽기 전용 전환, 없는 표,
+        빠진 권한도 같다. DB 주소가 든 원문은 남기지 않으며, 작업이 다르다는 ActionConflict는
+        DB 오류가 아니므로 그대로 나간다.
         """
         try:
             async with self.pool.connection() as conn:
                 yield conn
-        except OperationalError:
-            raise ConnectionError("실행권 저장소에 연결하지 못했습니다.") from None
+        except DatabaseError:
+            raise ConnectionError("실행권 저장소를 확인하지 못했습니다.") from None
 
     async def setup(self) -> None:
         async with self.pool.connection() as conn, conn.transaction():

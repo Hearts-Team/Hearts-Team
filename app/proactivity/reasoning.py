@@ -422,8 +422,8 @@ class Proposals:
     async def evaluate(self, event: Event, calendar: CalendarSnapshot | None) -> Proposal | None:
         """새로 알릴 일이면 제안을 저장하고 돌려준다. 알릴 일이 없거나 이미 알렸으면 None이다.
 
-        일정을 믿을 수 없어 겹치는지 모르면 ResourceReadError를 낸다. 알릴 일이 없는 것과 다르므로
-        일정을 다시 가져와 부른다.
+        일정을 믿을 수 없거나 모델이 답하지 않아 겹치는지 모르면 ResourceReadError를 낸다. 알릴 일이
+        없는 것과 다르므로 나중에 다시 부른다.
         """
         facts = NotificationFacts.model_validate(event.payload)
         if await asyncio.to_thread(self._store.offered, event.scope, event.event_id):
@@ -433,6 +433,9 @@ class Proposals:
         if not decision.tell:
             if findings.gap and decision.silence is None:
                 raise ResourceReadError("incomplete")
+            if decision.held and decision.unknown is UnknownReason.NO_RESPONSE:
+                # 겹치는지 묻지 못했을 뿐이다. 알릴 것이 없는 것과 다르다.
+                raise ResourceReadError("unavailable")
             return None
         return await self._offer(event, facts, decision)
 
@@ -668,7 +671,7 @@ def _last_moment(deadline: datetime) -> datetime:
 
 
 def _done_deadline(record: ProposalRecord, draft: ProposalRecord) -> bool:
-    """이미 처리한 마감이면 제목이나 문의처를 고쳐도 새 일이 아니다. 마감이 바뀌면 새 일이다.
+    """이미 처리한 마감이면 제목, 문의처, 희망 시간을 고쳐도 새 일이 아니다. 마감이 바뀌면 새 일이다.
 
     충돌은 해결된 뒤에도 다시 생길 수 있으므로 여기서 막지 않는다.
     """

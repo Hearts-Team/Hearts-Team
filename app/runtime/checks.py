@@ -276,11 +276,11 @@ def booking_objective(
         text.append("상대가 끝나는 시각을 말하면 그 시각도 허용 시간 안이어야 합니다.")
     if reschedule:
         text.append("어떤 예약인지 확인하려고 상대에게 기존 예약 시각을 알립니다.")
-        text.append(
-            "변경이 확인되면 기존 일정 한 건도 옮깁니다."
-            if calendar
-            else "캘린더 일정은 바꾸지 않습니다."
-        )
+    text.append(
+        "변경이 확인되면 기존 일정 한 건도 옮깁니다."
+        if calendar
+        else "캘린더 일정은 바꾸지 않습니다."
+    )
     if "inquire_only" in options:
         text.append(
             "문의만 선택하면 한 번 전화해 시간만 묻고 "
