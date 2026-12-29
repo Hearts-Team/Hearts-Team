@@ -114,7 +114,7 @@ def test_retry_start_reuses_request_id_only_after_unconfirmed_response(playgroun
             else:
                 route.fulfill(status=503, json={"detail": "저장 미확인"})
             return
-        route.fulfill(status=202, json={"run_id": "r1", "status": "running"})
+        route.fulfill(status=202, json={"run_id": f"r{len(posts)}", "status": "running"})
 
     page.route("**/runs", accept)
     message = "다시 보낼 요청"
@@ -125,9 +125,18 @@ def test_retry_start_reuses_request_id_only_after_unconfirmed_response(playgroun
     assert page.evaluate("({...sessionStorage, ...localStorage})") == {}
     start(page, message)
     assert posts[0] == posts[1]
-    emit(page, "result", {"run_id": "r1", "status": "completed", "message": "처리 완료"})
+    emit(page, "result", {"run_id": "r2", "status": "completed", "message": "처리 완료"})
     start(page, message)
     assert posts[2]["request_id"] != posts[1]["request_id"]
+    # 마지막으로 완료된 답에 이어 말한다. 새 대화를 누르면 잇지 않는다.
+    assert "previous_run_id" not in posts[1] and posts[2]["previous_run_id"] == "r2"
+    emit(page, "result", {"run_id": "r3", "status": "failed", "message": "실패"})
+    start(page, message)
+    assert posts[3]["previous_run_id"] == "r2"
+    emit(page, "result", {"run_id": "r4", "status": "completed", "message": "처리 완료"})
+    page.locator("#reset").click()
+    start(page, message)
+    assert "previous_run_id" not in posts[4]
 
 
 @pytest.mark.parametrize("base", ["", "/admin"])

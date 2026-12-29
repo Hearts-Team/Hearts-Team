@@ -190,7 +190,7 @@ class ToolDispatcher:
                     state = {
                         k: v
                         for k, v in state.items()
-                        if k not in ("memory_evidence", "typed_answer")
+                        if k not in ("memory_evidence", "typed_answer", "recent_messages")
                     }
                 result = await self.plain.ainvoke(state, config)
             else:

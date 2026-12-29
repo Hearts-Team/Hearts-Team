@@ -258,6 +258,11 @@ class StartRun(BaseModel):
         default=None,
         description="같은 요청을 다시 보낼 때만 재사용하는 UUID입니다. 실행 기록이 남아 있는 동안 유효합니다.",
     )
+    previous_run_id: UUID | None = Field(
+        default=None,
+        description="사용자가 바로 앞의 답에 이어 말할 때 그 실행의 run_id입니다. "
+        "끝난 지 30분이 지났거나 이어 갈 수 없는 실행이면 오류 없이 새 대화로 시작합니다.",
+    )
     mode: Mode = Field(
         default_factory=default_mode,
         description="생략하면 서버 설정을 따릅니다. GET /config에서 default_mode를 확인하세요.",
@@ -464,6 +469,12 @@ async def begin_run(body: StartRun, request: Request, *, learn: bool = True) -> 
             for other in runs.values()
         ):
             raise mobile.conflict()
+    # 자리를 비우면서 앞 실행을 지울 수 있으므로 먼저 읽는다.
+    before = runs.get(body.previous_run_id) if body.previous_run_id else None
+    previous = None
+    # 모델 제공자를 바꾸면 앞에서 주고받은 말을 새 제공자에 보내지 않는다.
+    if before and before.task.scope == request.state.scope and before.mode == body.mode:
+        previous = before.exchange()
     require_room(runs, checks.pending_count if checks else 0)
     run = Run(
         body.message,
@@ -478,6 +489,7 @@ async def begin_run(body: StartRun, request: Request, *, learn: bool = True) -> 
         log_key_id=getattr(request.state, "log_key_id", None),
         usage_key_id=getattr(request.state, "usage_key_id", None),
         learn=learn,
+        previous=previous,
     )
     runs[run.id] = run
 

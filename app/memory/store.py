@@ -138,6 +138,11 @@ async def _lock_key(conn: AsyncConnection, prefix: str, key: str) -> None:
     )
 
 
+def memory_key(run_id: UUID, text: str, *, sensitive: bool = False) -> str:
+    """같은 실행의 같은 말은 항상 같은 키다."""
+    return f"{SENSITIVE if sensitive else ''}{uuid5(run_id, text)}"
+
+
 def _request_key(request_id: UUID, stage: str = "") -> str:
     return _marker_key(f"{request_id}{stage}")
 
@@ -424,9 +429,9 @@ class MemoryStore:
         """
         said_at = said_at or datetime.now(UTC)
         sensitive = list(sensitive)
-        rows = {str(uuid5(run_id, m.text)): m.model_dump(mode="json") for m in memories}
+        rows = {memory_key(run_id, m.text): m.model_dump(mode="json") for m in memories}
         private = {
-            f"{SENSITIVE}{uuid5(run_id, m.text)}": m.model_dump(mode="json")
+            memory_key(run_id, m.text, sensitive=True): m.model_dump(mode="json")
             for m in (sensitive if consent and consent.agreed else ())
         }
         expected = consent.model_dump(mode="json") if private else None
