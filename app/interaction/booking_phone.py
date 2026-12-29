@@ -34,7 +34,7 @@ from app.contracts.operations import BlockReason, RecheckPolicy, ResourceReadErr
 from app.core.usage import log_phase
 from app.integration.connectors.kat import CallSpec, KatError, normalize
 
-from .phone import CALL_WAIT_SECONDS, Call, ConfirmReport, InquiryState, PhoneService
+from .phone import CALL_WAIT_SECONDS, FINAL, Call, ConfirmReport, InquiryState, PhoneService
 
 
 @dataclass(frozen=True)
@@ -187,6 +187,28 @@ class KatBookingPhone:
         numbers = self.service.client.settings.confirm_numbers if self.service else ()
         return bool(self._contacts) and self._contacts <= {self._tag(n) for n in numbers}
 
+    def _maybe_booked(self, req: CallRequirements) -> bool:
+        """같은 원본의 다른 제안에서 건 확정 전화가 성사됐거나 결과를 모르는지 확인한다.
+
+        일정 글을 고치면 새 제안이 생겨 같은 예약을 두 번 잡을 수 있다. 통화 기록이 남아 있는
+        동안만 알 수 있다.
+        """
+        for call in self.service.calls.values():
+            action = call.approval.action
+            if call.inquiry is None or call.agent is None or action.scope != self.owner:
+                continue
+            old = ApprovedCall.model_validate(action.arguments).requirements
+            ended = call.receipt and call.receipt.status in FINAL - {"COMPLETED"}
+            if (
+                old.mode == "confirm_within_limits"
+                and old.service_ref == req.service_ref
+                and old.contact_ref != req.contact_ref
+                and not ended
+                and (call.report is None or call.report.outcome in ("CONFIRMED", "UNKNOWN"))
+            ):
+                return True
+        return False
+
     async def assess(self, scope: Scope, requirements: CallRequirements) -> CallSupport:
         if scope != self.owner:
             raise ResourceReadError("not_found")
@@ -198,7 +220,7 @@ class KatBookingPhone:
             and settings
             and settings.result_url
             and settings.result_secret
-            and (not confirm or self._can_confirm())
+            and (not confirm or (self._can_confirm() and not self._maybe_booked(req)))
             and not req.disclosure_fields
             and len(_conditions(req)) <= 600
         ):

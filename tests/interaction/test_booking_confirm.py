@@ -351,6 +351,34 @@ def test_confirm_is_supported_only_for_a_listed_number(listed, contacts, support
     assert not case.fake.events
 
 
+def test_waiting_continues_until_the_call_id_makes_the_report_readable(monkeypatch):
+    monkeypatch.setattr(phone_module, "POLL_SECONDS", 0.01)
+    case = Confirmation()
+    status = case.client.get_call_status
+    asked = []
+
+    async def late_id(group, request_id):
+        # 종료 상태가 먼저 오고 통화 기록 ID는 두 번 더 물은 뒤에 온다.
+        asked.append(request_id)
+        receipt = await status(group, request_id)
+        done = len(asked) > 3
+        return receipt.model_copy(
+            update={"status": "COMPLETED", "callHistoryId": "history" if done else None}
+        )
+
+    monkeypatch.setattr(case.client, "get_call_status", late_id)
+
+    async def scenario():
+        async with case.dialled() as (record, send):
+            record.receipt = record.receipt.model_copy(update={"callHistoryId": None})
+            assert await send(case.body()) == 200
+            await case.service.wait_report(case.action.operation_id)
+            assert record.receipt.callHistoryId == record.history_id == "history"
+
+    _run(scenario)
+    assert not case.fake.dials
+
+
 @pytest.mark.parametrize("ending", ["reported", "silent", "NO_ANSWER", "too-long", "gone"])
 def test_waiting_for_the_report_only_reads_the_same_call(monkeypatch, ending):
     monkeypatch.setattr(phone_module, "POLL_SECONDS", 0.01)
@@ -386,3 +414,47 @@ def test_waiting_for_the_report_only_reads_the_same_call(monkeypatch, ending):
     _run(scenario)
     assert not case.fake.dials
     assert {method for method, _ in case.fake.events} == {"GET"}
+
+
+@pytest.mark.parametrize(
+    "own,told,status,supported",
+    [
+        (True, None, "IN_PROGRESS", True),
+        (False, None, "IN_PROGRESS", False),
+        (False, "CONFIRMED", "COMPLETED", False),
+        (False, "UNKNOWN", "COMPLETED", False),
+        (False, "DECLINED", "COMPLETED", True),
+        (False, None, "NO_ANSWER", True),
+    ],
+    ids=["same-proposal", "on-the-phone", "confirmed", "unknown", "declined", "not-answered"],
+)
+def test_new_offer_cannot_confirm_what_an_earlier_call_may_have_booked(
+    own, told, status, supported
+):
+    case = Confirmation()
+    case.client.settings = replace(case.client.settings, confirm_numbers=frozenset({NUMBER}))
+    phone = KatBookingPhone(
+        case.service,
+        case.scene.scope,
+        case.scene.resources,
+        inquiry_numbers=frozenset({NUMBER}),
+        now=case.scene.now,
+    )
+    # 일정 글을 고쳐 다시 만든 제안은 같은 원본이어도 연락처 참조가 다르다.
+    changes = {"disclosure_fields": ()} | ({} if own else {"contact_ref": "edited"})
+    req = case.scene.confirm.requirements.model_copy(update=changes)
+    asked = case.scene.inquiry.requirements.model_copy(update={"contact_ref": req.contact_ref})
+
+    async def scenario():
+        async with case.dialled() as (record, send):
+            if told:
+                start = case.start.isoformat() if told == "CONFIRMED" else ""
+                assert await send(case.body(outcome=told, start=start)) == 200
+            record.receipt = record.receipt.model_copy(update={"status": status})
+            scope = case.scene.scope
+            assert ((await phone.assess(scope, req)).status == "supported") == supported
+            assert (await phone.assess(scope, asked)).status == "supported"
+            other = req.model_copy(update={"service_ref": "another-entry"})
+            assert (await phone.assess(scope, other)).status == "supported"
+
+    _run(scenario)

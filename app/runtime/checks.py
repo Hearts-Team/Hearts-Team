@@ -272,6 +272,8 @@ def booking_objective(
     # 길이를 모르면 시작만 대조할 수 있다. 예약 전체가 허용 시간에 든다고 약속하지 않는다.
     period = f"{duration}분 전체가 허용 시간 안에 들면" if duration else "허용 시간 안에 시작하는"
     text = [f"한 번 전화해 {period} {action} 한 건을 바로 확정합니다."]
+    if not duration:
+        text.append("상대가 끝나는 시각을 말하면 그 시각도 허용 시간 안이어야 합니다.")
     if reschedule:
         text.append("어떤 예약인지 확인하려고 상대에게 기존 예약 시각을 알립니다.")
         text.append(
