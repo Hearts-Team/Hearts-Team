@@ -1372,7 +1372,33 @@ def test_previously_checked_appointment_gets_one_review_with_new_visit_evidence(
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("omit", ["other_owner", "chat_only", "past", "deleted", "replaced"])
+@pytest.mark.parametrize("with_summary", [False, True])
+def test_starting_the_last_appointment_does_not_trigger_another_check(lab, with_summary):
+    async def scenario():
+        async with lab() as one:
+            one.events = [appointment("모임", NOW + timedelta(hours=1))]
+            await one.remember(said("친구와 같이 할 활동을 좋아해"))
+            await Book(one.storage, one.scope).seed(FixtureRequest(request_id=uuid4()), NOW)
+            record = ProposalRecord(scope=one.scope, day=NOW.date(), count=1)
+            snapshot = await one.service._snapshot(record)
+            assert snapshot.visits
+            checked = snapshot.digest if with_summary else replace(snapshot, visits=()).digest
+            await one.service._save(record.model_copy(update={"checked": checked}))
+            one.now += timedelta(hours=1)
+            assert await one.service.page(one.scope) == ((False, ()), None)
+            assert not one.model.sent
+            # 다른 근거가 생기면 평소대로 검토하되 지난 약속과 요약은 보내지 않는다.
+            await one.remember(said("아침마다 산책해"))
+            assert await one.check() == ()
+            (sent,) = one.model.sent
+            assert "산책" in sent and "모임" not in sent and "과거 방문 요약" not in sent
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "omit", ["other_owner", "chat_only", "past", "starts", "deleted", "replaced"]
+)
 def test_only_send_visit_summary_for_current_owner_and_future_window(lab, monkeypatch, omit):
     async def scenario():
         async with lab() as one:
@@ -1381,12 +1407,14 @@ def test_only_send_visit_summary_for_current_owner_and_future_window(lab, monkey
             book = Book(one.storage, new_scope() if other else one.scope)
             seed = FixtureRequest(request_id=uuid4(), chat_only=omit == "chat_only")
             await book.seed(seed, one.now)
-            start = NOW if omit == "past" else NOW + timedelta(days=1)
+            start = NOW if omit == "past" else NOW + timedelta(hours=1)
             one.events = [appointment("친구와 외출", start)]
             verify = MemoryInput.verify
 
             async def change_before_send(memory):
                 await verify(memory)
+                if omit == "starts":
+                    one.now = start
                 if omit == "deleted" and one.events:
                     one.events.clear()
                     one.storage.evidence_changed(one.scope)

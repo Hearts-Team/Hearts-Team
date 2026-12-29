@@ -11,7 +11,7 @@ import logging
 import math
 from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping
 from contextlib import AsyncExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal, NamedTuple
 from uuid import UUID, uuid4
@@ -728,7 +728,15 @@ class MemoryProposals:
             or (record.day == snapshot.at.date() and record.count >= DAILY_CHECKS)
         ):
             return False
-        return snapshot.digest != record.checked
+        if snapshot.digest == record.checked:
+            return False
+        # 하루 중 약속이 시작돼도 같은 근거로 다시 묻지 않는다. 이전 서버가 검토했고
+        # 이제 요약을 함께 보낼 약속이 없다면 요약 없는 비교값도 그대로 인정한다.
+        if snapshot.visits and not any(
+            e.window and e.window.start > snapshot.at for e in snapshot.entries.values()
+        ):
+            return replace(snapshot, visits=()).digest != record.checked
+        return True
 
     async def _check(
         self,
@@ -834,6 +842,10 @@ class MemoryProposals:
                 await evidence.verify()
                 # 기억과 일정은 따로 읽는다. 한쪽을 읽는 동안 다른 쪽이 바뀌었으면 처음부터 다시 본다.
                 if changes == self._changes:
+                    # 약속 시작은 저장소 변경 알림이 없으므로 마지막 대기 뒤에 시각을 대조한다.
+                    now = self.clock()
+                    if any(_starts(basis.entries[events[i]]) <= now for i in plans):
+                        raise MemoryReduced
                     return
 
         async def messages():
