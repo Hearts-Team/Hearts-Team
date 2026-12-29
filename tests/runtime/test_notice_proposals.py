@@ -198,9 +198,9 @@ def review(client):
 @pytest.mark.parametrize("edit", ["nothing", "same", "phone", "title", "slot", "sooner"])
 def test_editing_a_waiting_deadline_keeps_its_reminder(proxy, live, api, monkeypatch, edit):
     """아직 이른 마감을 미뤄 둔 사이 일정을 고쳤다. 고친 내용으로 임박했을 때 한 번 알린다."""
-    clock = datetime.now(UTC).replace(second=0, microsecond=0)
+    clock = datetime.now(UTC)
     monkeypatch.setattr(booking, "now", lambda: clock)
-    slot, due = clock + timedelta(days=6), clock + timedelta(days=7)
+    slot, due = soon(24 * 6), soon(24 * 7)
     with shared_client(proxy) as client:
         owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
         fields = {"window": None, "deadline": due.isoformat(), "inquiry": inquiry_at(slot)}
@@ -239,9 +239,9 @@ def test_editing_a_waiting_deadline_keeps_its_reminder(proxy, live, api, monkeyp
 
 def test_a_waiting_deadline_without_its_contact_asks_for_it(proxy, live, api, monkeypatch):
     """문의처를 지웠어도 마감은 그대로다. 임박하면 알리고 문의처를 다시 묻는다."""
-    clock = datetime.now(UTC).replace(second=0, microsecond=0)
+    clock = datetime.now(UTC)
     monkeypatch.setattr(booking, "now", lambda: clock)
-    slot, due = clock + timedelta(days=6), clock + timedelta(days=7)
+    slot, due = soon(24 * 6), soon(24 * 7)
     with shared_client(proxy) as client:
         owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
         fields = {"window": None, "deadline": due.isoformat(), "inquiry": inquiry_at(slot)}
@@ -259,9 +259,9 @@ def test_a_waiting_deadline_without_its_contact_asks_for_it(proxy, live, api, mo
 
 @pytest.mark.parametrize("early", [False, True])
 def test_a_contact_added_while_waiting_is_not_asked_again(proxy, live, api, monkeypatch, early):
-    clock = datetime.now(UTC).replace(second=0, microsecond=0)
+    clock = datetime.now(UTC)
     monkeypatch.setattr(booking, "now", lambda: clock)
-    due = clock + timedelta(days=9)
+    due = soon(24 * 9)
     with shared_client(proxy) as client:
         owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
         api[1].append(reads("건강검진", deadline=due))
