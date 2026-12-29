@@ -307,6 +307,27 @@ def test_memories_outlive_the_run_retention(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_missing_sensitive_flag_prevents_both_storage_and_deletion():
+    async def scenario():
+        owner = scope()
+        storage = checkpoint.memory_storage()
+        memories = MemoryStore(storage.store, owner)
+        old = Memory(text="창가가 좋아", source="chat:1", about_user=True)
+        await memories.remember(uuid4(), [old])
+
+        health = "나는 땅콩 알레르기가 있어"
+        incomplete = {"spans": [health], "about_user": True}
+        model = Script(remember=[incomplete], forget=[1], asked=True)
+        turn = await use_memory(
+            task_for(owner, f"창가 얘기는 잊어 줘. {health}"), uuid4(), model, storage.store
+        )
+
+        assert turn.note == conversation.FAILED_NOTE
+        assert list((await memories.load()).values()) == [old]
+
+    asyncio.run(scenario())
+
+
 def test_failed_saving_still_answers_and_failed_selection_does_not():
     owner = scope()
 

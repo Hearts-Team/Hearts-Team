@@ -45,16 +45,15 @@ SENSITIVE_RULE = (
 )
 
 EXTRACT_PROMPT = (
-    "당신은 개인 비서가 다음 대화에서도 알아야 할 사용자의 말을 고릅니다.\n"
+    "개인 비서가 다음 대화에서도 알아야 할 사용자의 말을 고르세요.\n"
     "remember\n"
-    "- 사용자가 직접 말한 취향, 제약, 습관, 사실, 일정, 약속과 주변 사람에 관한 말을 고르세요. "
-    "기억해 달라고 하지 않았거나 농담처럼 말했어도 고르세요.\n"
-    "- spans에는 message의 해당 부분을 한 글자도 바꾸지 말고 그대로 옮기세요. "
-    "나중에 spans만 읽어도 누구의 무엇에 관한 말인지 알 수 있게 충분히 길게 고르세요. "
-    "서로 다른 내용은 나누세요.\n"
-    "- 이어진 한 부분으로 충분하면 spans에 하나만 넣으세요. 대상과 내용이 떨어져 있으면 "
-    "필요한 부분을 message에 나온 순서대로 모두 넣고, 사이에 있는 다른 내용은 빼세요.\n"
-    "- 빼고 읽었을 때 뜻이 달라지는 말은 빼지 마세요. 부정, 조건, 예외, 기간, 누구의 말인지가 여기에 해당합니다. "
+    "- 사용자가 직접 말한 취향, 제약, 습관, 사실, 일정, 약속과 주변 사람에 관한 말은 "
+    "농담처럼 말했거나 기억 요청이 없어도 고르세요.\n"
+    "- spans에는 message 원문을 한 글자도 바꾸지 말고 옮기세요. "
+    "나중에 spans만 읽어도 누구의 무엇인지 알 수 있게 충분히 길게 고르고, 서로 다른 내용은 나누세요.\n"
+    "- 이어진 한 부분이면 충분할 때는 하나만, 대상과 내용이 떨어졌으면 사이의 다른 말만 빼고 "
+    "필요한 부분을 모두 원문 순서대로 넣으세요.\n"
+    "- 부정, 조건, 예외, 기간, 누구의 말인지 등 빼면 뜻이 달라지는 말은 꼭 남기세요. "
     "'버스는 싫어. 30분 안쪽이면 괜찮고'처럼 예외나 조건을 다음 문장에 따로 덧붙였으면 "
     "두 문장을 한 기억으로 고르세요.\n"
     "- 말하지 않은 것을 짐작하지 마세요. 부탁이나 질문에서 취향을 추측하지 마세요. "
@@ -124,10 +123,10 @@ MAIL = re.compile(
 class Statement(BaseModel):
     """기억할 말 하나."""
 
-    spans: list[str] = Field(description="message에서 그대로 옮긴 부분. 나온 순서대로")
-    about_user: bool = Field(description="사용자 본인에 관한 말인지")
-    sensitive: bool = Field(description="사용자 본인의 민감정보가 들어 있는지. 애매하면 true")
-    expires_on: date | None = Field(default=None, description="유효한 마지막 날. 없으면 비움")
+    spans: list[str]
+    about_user: bool
+    sensitive: bool
+    expires_on: date | None = None
 
 
 class Extraction(MemoryResponse):
@@ -135,7 +134,7 @@ class Extraction(MemoryResponse):
 
     remember: list[Statement] = Field(description="기억할 말. 없으면 빈 목록")
     forget: list[int] = Field(description="사용자가 잊어 달라고 한 기억의 id. 없으면 빈 목록")
-    asked: bool = Field(description="사용자가 기억하거나 잊어 달라고 직접 부탁했는지")
+    asked: bool
 
 
 class Changes(NamedTuple):
