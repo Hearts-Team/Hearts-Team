@@ -668,7 +668,7 @@ def _last_moment(deadline: datetime) -> datetime:
 
 
 def _done_deadline(record: ProposalRecord, draft: ProposalRecord) -> bool:
-    """이미 처리한 마감이면 제목이나 문의처를 고쳐도 새 일이 아니다. 마감이 바뀌면 새 일이다.
+    """이미 처리한 마감이면 제목, 문의처, 희망 시간을 고쳐도 새 일이 아니다. 마감이 바뀌면 새 일이다.
 
     충돌은 해결된 뒤에도 다시 생길 수 있으므로 여기서 막지 않는다.
     """

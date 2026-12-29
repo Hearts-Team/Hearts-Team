@@ -182,6 +182,8 @@ def test_only_matching_timely_confirmation_and_no_unpromised_calendar():
     assert booked.booking.outcome == "CONFIRMED" and booked.booking.confirmed_end is None
     assert booked.result.status == TaskStatus.COMPLETED
     assert booked.booking.calendar == "not_requested" and booked.resolve and not booked.missing
+    # 새 예약도 캘린더에 넣지 않았다고 알린다. 사용자가 직접 적어야 하는지 알 수 있어야 한다.
+    assert booked.booking.summary.endswith("예약을 확정했어요. 캘린더 일정은 바꾸지 않았어요.")
     # 확정됐다고 들었어도 승인과 맞지 않으면 끝난 일로 닫지 않는다.
     called = checkup.execution.phone
     outside = called.evidence.model_copy(
