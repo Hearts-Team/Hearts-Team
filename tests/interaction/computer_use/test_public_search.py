@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import tempfile
 from pathlib import Path
 
@@ -14,9 +13,7 @@ from app.runtime import runs
 
 from .test_preview import Script, task, tool
 
-pytestmark = pytest.mark.skipif(
-    not os.environ.get("HEARTS_CHROMIUM_TESTS"), reason="needs the optional Chromium install"
-)
+pytestmark = pytest.mark.chromium
 
 SHOP = "https://shop.example.invalid/"
 FORM = """
