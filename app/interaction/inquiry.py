@@ -139,7 +139,8 @@ class InquiryResources:
                 or not all(w in item.inquiry.windows for w in self.limits.windows)
             )
         ):
-            raise ResourceReadError("revoked")
+            # 본인이 일정을 고친 것이다. 권한 회수로 알리면 연결할 계정이 없는데 다시 연결하라고 한다.
+            raise ResourceReadError("not_found")
         # 매번 DB를 읽되 모든 구간의 버전 집합이 같을 때만 같은 동기화 시각을 쓴다.
         stamp = tuple((e.event_id, e.revision) for e in events)
         if stamp != self._stamp:
@@ -202,7 +203,7 @@ class InquiryResources:
         # 일정은 통화가 끝난 뒤에 옮긴다. 발신 마감은 발신부와 후보 검사가 따로 지킨다.
         until = self.limits.calendar_before or self.limits.dial_before
         if checked >= until:
-            raise ResourceReadError("revoked")
+            raise ResourceReadError("not_found")
         target = TargetCandidate(
             refs=self.refs,
             destination=f"{item.inquiry.destination} · 끝 {item.inquiry.phone_number[-4:]}",
