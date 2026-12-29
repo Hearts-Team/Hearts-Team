@@ -304,6 +304,7 @@ Playground는 새로고침에 대비해 현재 실행 ID를 탭의 `sessionStora
 - 공용 API, 로컬 Playground, 브라우저 미리보기 API는 Uvicorn과 asyncio의 오류를 `UVICORN_ERROR` 또는 `ASYNCIO_ERROR`와 [허용된 분류](../app/core/server_logging.py)로만 기록합니다. 서버 시작·종료 실패는 각각 `startup_failed`, `shutdown_failed`로, 분류할 수 없는 오류는 `other`로 남깁니다. 예외 문구, 원인 예외, 호출 스택, 요청·응답 원문은 오류 로그에 출력하지 않습니다. 이미 저장된 로그는 바뀌지 않습니다.
 - [공용 Nginx 설정](../deploy/playground.nginx.conf.example)은 접근 기록에 시각·허용된 메서드·고정 경로 분류·응답 코드·처리 시간·응답 바이트만 남깁니다. 요청 제한에는 IP를 사용합니다. IP, 로그인 이름, 원본 경로, 쿼리, 헤더는 접근 기록에 넣지 않습니다.
 - HTTPS 서버의 오류 상세는 `crit` 이상으로 제한합니다. 심각한 오류나 서버 선택 전 오류에는 연결 정보가 포함될 수 있습니다. 변경 전 파일은 소급해 가리지 않습니다.
+- KAT 결과 수신부가 보고를 거절하면 응답 코드와 이유 분류(`auth`, `format`, `call`, `headers`, `type`, `agent`, `history`, `expired`, `conflict`)를 한 줄로 남깁니다. 형식 오류에는 틀린 항목의 이름·목록 순번과 오류 종류를 최대 8개까지 덧붙입니다. 보고 값(시각, 결과), 오류 문구, 헤더, 인증값, 통화·작업 ID는 남기지 않습니다. 정해지지 않은 항목을 보내면 그 항목 이름은 남습니다. Compose의 API 로그 파일에만 남고 CloudWatch에는 보내지 않습니다.
 - [Compose](../docker-compose.yml)에서 Uvicorn 접속 기록을 꺼서 경로를 중복 기록하지 않습니다. 공통 실행 로그는 유지합니다. API와 DB는 각각 10 MiB씩 최대 3개, 브라우저는 1 MiB씩 최대 2개 파일을 유지합니다. 보관 일수는 출력량에 따라 달라집니다.
 
 ### 가명과 해시
