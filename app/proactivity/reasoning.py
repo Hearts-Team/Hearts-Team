@@ -520,8 +520,8 @@ class Proposals:
                     for r in related
                     if r.source
                     and r.source.resource_id == event.resource_id
-                    and r.source.revision == event.revision
                     and r.saved.conflict == draft.saved.conflict
+                    and (r.source.revision == event.revision or _done_deadline(r, draft))
                 ]
             else:
                 earlier = await self._same_problem(draft, related)
@@ -645,6 +645,14 @@ def _last_moment(deadline: datetime) -> datetime:
     """0시 마감은 전날의 끝을 뜻하므로 "31일까지"(23:59)와 같게 본다."""
     midnight = deadline.astimezone(USER_TIMEZONE).time() == time()
     return deadline - timedelta(minutes=1) if midnight else deadline
+
+
+def _done_deadline(record: ProposalRecord, draft: ProposalRecord) -> bool:
+    """이미 처리한 마감이면 제목이나 문의처를 고쳐도 새 일이 아니다. 마감이 바뀌면 새 일이다.
+
+    충돌은 해결된 뒤에도 다시 생길 수 있으므로 여기서 막지 않는다.
+    """
+    return bool(record.saved.resolved_at and record.saved.deadline and record.about == draft.about)
 
 
 def _may_offer_again(record: ProposalRecord, now: datetime) -> bool:
