@@ -186,8 +186,9 @@ def test_listed_number_is_confirmed_once_and_reported_back(
             first = visit.outcome("UNKNOWN")
             assert first["booking_result"]["summary"] == "예약 처리 결과를 확인하지 못했어요."
         else:
-            # 통화하는 동안에는 끝났다고 하지 않고, 실행 자리와 일정도 그대로 둔다.
-            time.sleep(0.5)
+            # 통화하는 동안에는 끝났다고 하지 않고, 실행 자리와 일정도 그대로 둔다. 발신부의 최소
+            # 조회 간격(2초)보다 오래 기다려, 한 번 읽고 끝내는 것과 구별한다.
+            time.sleep(3)
             view = client.get(visit.path, headers=visit.owner).raise_for_status().json()
             assert view["status"] == "running" and not view.get("booking_result")
             (run,) = client.app_state["checks"].runs.values()
