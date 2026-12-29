@@ -26,8 +26,28 @@ _CODE = re.compile(
     r"(?<!\d)(?<!\d[:/.-])(?!20\d{6}(?!\d)|20[23]\d(?!\d))"
     r"(?:\d{4,8}|\d{3}[- ]\d{3})(?!\d|[:/.-]\d|\s*(?:년|호(?![가-힣])))"
 )
+# "인증번호 [G7K2QX]"나 "인증번호 12 34 56"처럼 글자가 섞이거나 띄어 쓴 값. 예약번호와 모양이 같아, 이름이
+# 바로 옆에 있을 때만 인증 값으로 본다. "10am"은 시각이고 "10-15분"은 기간이다.
+_MIXED = r"(?!\d{1,2}[ap]m(?![a-z0-9]))(?=[a-z]*\d)(?=\d*[a-z])[a-z0-9]{4,10}(?![a-z0-9])"
+_SPACED = r"(?=(?:\D?\d){4})\d{1,2}(?:[ -]\d{1,2}){1,7}(?!\d|\s*[월일시분초자회개번]|[:/.]\d)"
+_CODE_NAME = (
+    r"(?:(?:인증|보안|로그인|승인|일회용)\s*(?:번호|코드|키|암호)"
+    r"|(?<![a-z])otp(?![a-z])(?:\s*(?:번호|코드))?"
+    r"|(?:verification|security|login|access)\s+code|passcode)"
+)
+_JOIN = r"""[\s은는이가을를:=()\[\]{}<>"'“”‘’]*(?:is\s+)?"""
+_SPELLED_CODE = re.compile(
+    rf"{_CODE_NAME}(?:\s*(?:입력|안내))?{_JOIN}(?:{_MIXED}|{_SPACED})"
+    rf"|(?<![a-z0-9]){_MIXED}[)\]\"'”’]*\s*(?:[은는이가]|is)\s*(?:\S+\s+){{0,3}}?{_CODE_NAME}",
+    re.I,
+)
 _PASSWORD = re.compile(
-    r"((?:비밀\s*번호|비번|암호|(?:확인|접속|출입|입장)\s*코드)[\s은는이가:=(\[]*)(?!20\d\d[-./년])[a-z0-9*#]{3,}",
+    r"((?:비밀\s*번호|비번|암호|패스워드|핀\s*번호|(?:확인|접속|출입|입장)\s*코드|password|passwd"
+    r"|(?<![a-z])(?:pin|p/?w)(?![a-z])(?:\s*(?:번호|코드|number|code))?"
+    rf"|확인\s*번호(?={_JOIN}{_MIXED})){_JOIN})"
+    # 바꿔야 하는 날짜는 값이 아니다.
+    r"(?!20\d\d[-./년]|(?:0?[1-9]|1[0-2])[-./](?:0?[1-9]|[12]\d|3[01])(?![\d-]))"
+    r"[a-z0-9*#!@$%^&~_+=?-]{3,}",
     re.I,
 )
 # 날짜나 시각, 기한을 말하는 표현이 하나도 없으면 읽을 것이 없다.
@@ -125,6 +145,6 @@ def _clean(text: str, auth: re.Pattern[str]) -> str | None:
     ):
         text = pattern.sub(label, text)
     text = " ".join(text.split())
-    if auth.search(text) and _CODE.search(text):
+    if auth.search(text) and (_CODE.search(text) or _SPELLED_CODE.search(text)):
         return None
     return text
