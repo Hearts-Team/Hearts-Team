@@ -1,7 +1,7 @@
-"""승인 화면과 실제 발신을 같은 소유자의 일정 버전·수신처·문의 구간에 고정한다."""
+"""승인 화면과 실제 발신을 같은 소유자의 일정 버전·수신처·희망 구간에 고정한다."""
 
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID, uuid5
 
 from app.contracts import Action, CalendarSnapshot, Scope, TimeWindow
@@ -9,6 +9,7 @@ from app.contracts.booking import (
     AccountChoice,
     ApprovedCall,
     DialDestination,
+    DurationEvidence,
     TargetCandidate,
     TargetInspection,
     TargetQuery,
@@ -19,6 +20,8 @@ from app.contracts.operations import ResourceReadError
 from app.integration.agenda import Agenda, as_event
 from app.proactivity.booking_store import Receipt
 from app.runtime.checks import CheckLimits, overlaps
+
+from .phone import CALL_WAIT_SECONDS
 
 
 class InquiryResources:
@@ -65,9 +68,29 @@ class InquiryResources:
             account_id=agenda.account if period else None,
             event_id=self.resource_id if period else None,
         )
+        self.confirm = False
+        self.duration: DurationEvidence | None = None
         self._approved: set[UUID] = set()
         self._stamp = None
         self._synced_at = now()
+
+    def allow_confirm(self) -> None:
+        """확정 전화를 허용한 번호에만 쓴다. 한도를 승인안에 고정하기 전에 한 번 부른다."""
+        self.confirm = True
+        # 마감 직전에 건 전화도 통화하는 동안 확정될 수 있다. 통화할 시간만큼만 뒤로 둔다.
+        until = self.limits.dial_before + timedelta(seconds=CALL_WAIT_SECONDS)
+        self.limits = self.limits.model_copy(update={"confirm_before": until})
+        if period := self.limits.original_period:
+            minutes, rest = divmod(period.end - period.start, timedelta(minutes=1))
+            if not rest:
+                # 본인이 등록한 예약의 길이다. 새 시간에도 쓴다는 것은 승인 화면에 분으로 적어
+                # 사용자가 정한다. 분으로 나누어지지 않으면 확정을 제안하지 않는다.
+                self.duration = DurationEvidence(
+                    minutes=minutes,
+                    source="booking",
+                    applies_to_new_slot=True,
+                    source_ref=self.resource_id,
+                )
 
     async def _current(self):
         item, events = await self.agenda.context(self.receipt.calendar_id, self.periods)
@@ -144,6 +167,7 @@ class InquiryResources:
             relation="same" if query.previous else "first",
             event=as_event(item) if item.window else None,
             writable_fields=(),
+            duration=self.duration,
         )
         return TargetInspection(
             status="unique",
@@ -160,7 +184,10 @@ class InquiryResources:
             or action.tool_name != "propose_booking"
             or resource_id != self.resource_id
             or target.refs != self.refs
-            or req.mode != "inquire_only"
+            or (
+                req.mode != "inquire_only"
+                and not (self.confirm and req.confirm_before == self.limits.confirm_before)
+            )
             or call.disclosures
             or not target.matches_call(req)
             or req.windows != self.limits.windows

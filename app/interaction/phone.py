@@ -229,6 +229,8 @@ class Call(BaseModel):
     # 확정 보고를 기한 안에 받았는지 판단할 때만 쓴다. 보고 안에 넣으면 같은 보고를 다시 보내도
     # 내용이 달라져 409가 된다.
     received_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
+    # 확정 통화에서 처음과 다른 보고가 또 왔을 때 그 결과 종류. 있으면 어느 쪽도 성사로 보지 않는다.
+    conflicting_outcome: str | None = Field(default=None, exclude_if=lambda value: value is None)
     error: str | None = None
     _lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
     _changed: asyncio.Event = PrivateAttr(default_factory=asyncio.Event)
@@ -438,6 +440,7 @@ class PhoneService:
             raise HTTPException(503, "저장된 통화 결과가 일치하지 않습니다.")
         call.report, call.history_id = stored.report, stored.history_id
         call.received_at = stored.received_at
+        call.conflicting_outcome = stored.conflicting_outcome
         self._schedule_expiry(call, item.updated_at)
         call._changed.set()
 
@@ -757,6 +760,22 @@ class PhoneService:
             if call.report is None:
                 raise HTTPException(503, "통화 결과 저장을 확인하지 못했습니다.") from None
 
+    async def _note_conflict(self, call: Call, report: AnyReport, history: str) -> None:
+        """처음 보고는 그대로 두고, 같은 확정 통화에서 다른 말을 했다는 사실만 남긴다."""
+        if not isinstance(report, ConfirmReport) or call.history_id != history:
+            return
+        first, later = (r.model_dump(exclude={"request_key"}) for r in (call.report, report))
+        if first == later:
+            return
+        # 확정이라는 말이 한 번이라도 있었으면 예약처에 확인하도록 안내해야 한다.
+        if call.conflicting_outcome != "CONFIRMED":
+            call.conflicting_outcome = report.outcome
+        try:
+            await self._save(call)
+        except Exception:
+            # 메모리에는 남겨 성사로 안내하지 않는다. 재시작에도 남도록 같은 보고를 다시 받는다.
+            raise HTTPException(503, "통화 결과 저장을 확인하지 못했습니다.") from None
+
     async def receive(self, request: Request):
         # KAT HTTP 도구는 웹훅 서명 대신 별도 Bearer 인증을 쓴다.
         secret = self.client.settings.result_secret
@@ -789,6 +808,7 @@ class PhoneService:
                 confirming = isinstance(report, ConfirmReport)
                 await self._save_report(call, report, history, received if confirming else None)
             if call.report != report or call.history_id != history:
+                await self._note_conflict(call, report, history)
                 raise HTTPException(409, "이미 결과를 받았습니다.")
         return {"ok": True}
 

@@ -1,4 +1,4 @@
-"""알림을 인증한 소유자의 Hearts 일정에 연결하고 승인된 문의만 전화 서비스에 넘긴다.
+"""알림을 인증한 소유자의 Hearts 일정에 연결하고 승인된 문의와 확정만 전화 서비스에 넘긴다.
 
 문의처를 등록한 일정이 알림에 있으면 그 일정으로 제안한다. 없으면 알림의 글에서 업무명과 시각을 뽑아
 알릴지 판단하고, 사용자가 문의처를 확인해 주면 일정으로 등록해 문의로 잇는다.
@@ -315,6 +315,8 @@ class Booking:
         else:
             if item.revision == receipt.revision and item.inquiry:
                 numbers = frozenset({item.inquiry.phone_number})
+                if self.phone and numbers <= self.phone.client.settings.confirm_numbers:
+                    resources.allow_confirm()
                 # 한 번의 문의에 등록한 구간 전부를 그대로 담을 수 있어야 한다.
                 all_windows = item.inquiry.windows == resources.limits.windows
         phone = KatBookingPhone(self.phone, owner, resources, inquiry_numbers=numbers, now=now)
@@ -346,7 +348,10 @@ class Booking:
             permissions=tuple,
             limits=resources.limits,
             current=resources.current,
-            inquiry_target=inquiry_target if all_windows and self.phone else None,
+            inquiry_target=inquiry_target
+            if self.phone and (all_windows or resources.confirm)
+            else None,
+            offer_both=resources.confirm,
         )
 
     def _register(
