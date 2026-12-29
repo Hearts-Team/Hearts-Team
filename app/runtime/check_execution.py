@@ -3,8 +3,9 @@
 import asyncio
 import hashlib
 import json
+import logging
 from asyncio import sleep
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from inspect import iscoroutine
@@ -35,6 +36,9 @@ if TYPE_CHECKING:
     from .runs import Run
 
 
+logger = logging.getLogger(__name__)
+
+
 @dataclass(frozen=True, kw_only=True)
 class ExecutionProviders:
     """승인된 작업의 결합 함수. 일정 변경이 가능한 제공자만 그 실행권 저장소를 연결한다."""
@@ -46,6 +50,9 @@ class ExecutionProviders:
     ready: Callable[[Scope, UUID], bool] | None = None
     # Interaction이 접수 후 pending을 먼저 반환하기로 한 구성에서만 사용한다.
     recheck_pending_before_close: bool = False
+    # 원래 통화가 끝나고 보고를 읽을 수 있을 때 돌아온다. 결과나 발신·쓰기 권한은 주지 않는다.
+    # 지정하면 위 재조회를 켜고, 최소 간격 대신 이때까지 기다린다. 그동안 실행 자리는 비워 둔다.
+    wait_report: Callable[[Action], Awaitable[None]] | None = None
 
 
 @tool
@@ -895,7 +902,10 @@ class CheckExecution:
                 and evidence.dispatch == "sent"
                 and evidence.report == "pending"
                 and self.grant.calendar
-                and self.providers.recheck_pending_before_close is True
+                and (
+                    self.providers.recheck_pending_before_close is True
+                    or self.providers.wait_report is not None
+                )
                 and not self.stopped()
             ):
                 await self._recheck_pending(action)
@@ -941,11 +951,13 @@ class CheckExecution:
         if due >= until or run.now() >= until or self.stopped():
             return
         remaining = (due - run.now()).total_seconds()
-        if remaining > 0:
+        if remaining > 0 or self.providers.wait_report:
             if run._slot is None:
                 return
             run._release(run._slot)
-            await sleep(remaining)
+            if remaining > 0:
+                await sleep(remaining)
+            await self._wait_report(action, until)
             await run._reacquire()
         if not due <= run.now() < until or self.stopped():
             return
@@ -990,6 +1002,17 @@ class CheckExecution:
             await self._record_phone(action, report, recovered=True, pending=claimed)
         except _PendingReadSkipped:
             return
+
+    async def _wait_report(self, action: Action, until: datetime) -> None:
+        """기다리기만 한다. 기한이 지나거나 실패해도 결과는 이어지는 조회 한 번으로만 판단한다."""
+        if self.providers.wait_report is None:
+            return
+        seconds = (until - self.run.now()).total_seconds()
+        try:
+            async with asyncio.timeout(max(0, seconds)):
+                await self.providers.wait_report(action.model_copy(deep=True))
+        except Exception as exc:
+            logger.warning("통화 보고 대기 중단 (%s)", type(exc).__name__)
 
     async def _record_phone(
         self,

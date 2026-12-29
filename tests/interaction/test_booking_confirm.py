@@ -8,12 +8,13 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 
 from app.contracts import Action, Approval, ApprovalStatus, TaskStatus
 from app.contracts.booking import CallEvidence
 from app.contracts.operations import RecheckPolicy
 from app.integration.connectors.kat import KatClient, KatSettings, Receipt
+from app.interaction import phone as phone_module
 from app.interaction.booking_phone import KatBookingPhone
 from app.interaction.phone import ConfirmReport, InquiryState, PhoneService
 from app.runtime.check_results import project_result
@@ -451,6 +452,101 @@ def test_confirm_is_supported_only_for_a_listed_number(listed, contacts, support
 
     _run(scenario)
     assert not case.fake.events
+
+
+def test_waiting_survives_a_store_failure_while_the_status_changes(monkeypatch):
+    monkeypatch.setattr(phone_module, "POLL_SECONDS", 0.01)
+    case = Confirmation()
+    failures = []
+
+    async def scenario():
+        async with case.dialled() as (record, send):
+            assert await send(case.body()) == 200
+            store = type(case.service.store)
+            put = store.aput
+
+            async def flaky(*args, **kwargs):
+                if len(failures) < 2:
+                    failures.append(record.receipt.status)
+                    raise TimeoutError
+                await put(*args, **kwargs)
+
+            monkeypatch.setattr(store, "aput", flaky)
+            case.fake.state = "COMPLETED"
+            with pytest.raises(HTTPException) as failed:
+                await case.service._refresh(record)
+            # 저장하지 못한 상태로 통화가 끝났다고 하지 않고, 다음 조회에서 다시 저장한다.
+            assert failed.value.status_code == 503 and record.receipt.status == "ACCEPTED"
+            await case.service.wait_report(case.action.operation_id)
+            assert (await case.restored()).receipt.status == "COMPLETED"
+
+    _run(scenario)
+    assert failures == ["COMPLETED", "COMPLETED"] and not case.fake.dials
+
+
+def test_waiting_continues_until_the_call_id_makes_the_report_readable(monkeypatch):
+    monkeypatch.setattr(phone_module, "POLL_SECONDS", 0.01)
+    case = Confirmation()
+    status = case.client.get_call_status
+    asked = []
+
+    async def late_id(group, request_id):
+        # 종료 상태가 먼저 오고 통화 기록 ID는 두 번 더 물은 뒤에 온다.
+        asked.append(request_id)
+        receipt = await status(group, request_id)
+        done = len(asked) > 3
+        return receipt.model_copy(
+            update={"status": "COMPLETED", "callHistoryId": "history" if done else None}
+        )
+
+    monkeypatch.setattr(case.client, "get_call_status", late_id)
+
+    async def scenario():
+        async with case.dialled() as (record, send):
+            record.receipt = record.receipt.model_copy(update={"callHistoryId": None})
+            assert await send(case.body()) == 200
+            await case.service.wait_report(case.action.operation_id)
+            assert record.receipt.callHistoryId == record.history_id == "history"
+
+    _run(scenario)
+    assert not case.fake.dials
+
+
+@pytest.mark.parametrize("ending", ["reported", "silent", "NO_ANSWER", "too-long", "gone"])
+def test_waiting_for_the_report_only_reads_the_same_call(monkeypatch, ending):
+    monkeypatch.setattr(phone_module, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(phone_module, "RESULT_GRACE_SECONDS", 0.05)
+    case = Confirmation()
+
+    async def scenario():
+        async with case.dialled() as (record, send):
+            waiting = asyncio.create_task(case.service.wait_report(case.action.operation_id))
+            await asyncio.sleep(0.05)
+            assert not waiting.done()
+            if ending == "too-long":
+                waiting.cancel()
+                monkeypatch.setattr(phone_module, "CALL_WAIT_SECONDS", 0.05)
+                with pytest.raises(TimeoutError):
+                    await case.service.wait_report(case.action.operation_id)
+                return
+            if ending == "gone":
+                case.service._discard(record)
+                with pytest.raises(HTTPException, match="404"):
+                    await waiting
+                return await case.service.wait_report(case.action.operation_id)
+            if ending == "reported":
+                assert await send(case.body()) == 200
+                await asyncio.sleep(0.03)
+                # 보고를 받았어도 통화가 끝나기 전에는 돌아오지 않는다.
+                assert not waiting.done()
+            case.fake.state = "NO_ANSWER" if ending == "NO_ANSWER" else "COMPLETED"
+            await waiting
+            assert record.finished and bool(record.report) == (ending == "reported")
+            assert record.inquiry.reads == 0
+
+    _run(scenario)
+    assert not case.fake.dials
+    assert {method for method, _ in case.fake.events} == {"GET"}
 
 
 @pytest.mark.parametrize(
