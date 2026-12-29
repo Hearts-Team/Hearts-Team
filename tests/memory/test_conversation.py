@@ -19,8 +19,8 @@ from app.contracts import Memory, Scope, Task, TaskStatus
 from app.core import throttling
 from app.memory import conversation
 from app.memory.conversation import SEOUL, use_memory
-from app.memory.extraction import extract
-from app.memory.retrieval import build_context
+from app.memory.extraction import Extraction, extract
+from app.memory.retrieval import Selection, build_context
 from app.memory.store import MemoryStore
 from app.runtime import checkpoint, runs
 from tools.memory_lab.request import read_memory_request
@@ -110,6 +110,21 @@ def reopen(request, monkeypatch):
         yield storage
 
     return same
+
+
+def test_model_schema_edits_do_not_reach_the_next_memory_request():
+    schema = Extraction.model_json_schema()
+    schema["$defs"]["Statement"]["properties"].pop("sensitive")
+    schema["required"].clear()
+    Selection.model_json_schema()["properties"].pop("ids")
+
+    custom = Extraction.model_json_schema(ref_template="schemas/{model}")
+    assert custom["properties"]["remember"]["items"]["$ref"] == "schemas/Statement"
+    fresh = Extraction.model_json_schema()
+    assert fresh["properties"]["remember"]["items"]["$ref"] == "#/$defs/Statement"
+    assert "sensitive" in fresh["$defs"]["Statement"]["properties"]
+    assert "forget" in fresh["required"]
+    assert "ids" in Selection.model_json_schema()["properties"]
 
 
 def test_only_the_users_exact_words_are_kept():
