@@ -19,8 +19,9 @@ TITLE = "도예 수업"
 
 
 @pytest.fixture(autouse=True)
-def auto(monkeypatch):
+def auto(kat, monkeypatch):
     # 처음부터 새로 접수한 확인이면 모델에 묻지 않고 승인 화면을 연다. 모델을 부르면 시험이 실패한다.
+    # live가 모델을 고정한 뒤에 바꿔야 하므로 kat 다음에 실행한다.
     monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
     monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
 
