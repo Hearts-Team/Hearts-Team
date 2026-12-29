@@ -34,6 +34,8 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 
 ## iPhone 예약 알림과 제안함
 
+Android는 `platform: android` 기기로 등록한 뒤 같은 규격을 사용한다. `source`는 `hearts-android-v1.messages`만 받는다. 이 출처의 본문은 기기에서 만든 예약 종류와 한국 시각이어야 한다. 형식이 다르면 일반 모델로 넘기지 않고 422를 반환한다.
+
 - [알림 전송과 개인 정보](notification-contracts.md#iphone-예약-알림)에서 허용된 업무명과 한국 시간을 보낸다. 모든 시각 처리는 수신 시각 기준이다. 조회한 제안의 ID와 버튼을 검증하는 카드 ID를 바꿔 쓰지 않는다.
 - `Card.reference_id`는 알림에서 해당 제안, 승인 또는 결과를 찾을 때만 쓰는 선택적 UUID다. 제안함 응답은 기존대로 `target_id`에 현재 `Card.id`를 사용한다.
 - `InquiryNeeded.preferred_window`는 저장된 선호에 맞는 빈 구간이 있을 때만 포함하는 `TimeWindow`다. `ContactRequest`도 같은 값을 받는다. 사용자가 바꾼 구간이 우선이며 문의 동작은 승인 단계에서만 가능하다.
