@@ -5,6 +5,7 @@ import os
 import secrets
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta, timezone
+from time import monotonic_ns
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -70,7 +71,7 @@ def _limit(name: str, default: int) -> int:
     return max(0, value)
 
 
-# 통화 종료 여부와 별개로 상대방이 보고한 업무 결과를 사용한다.
+# 같은 통화의 종료 상태와 보고를 대조한 뒤에만 업무 결과를 사용한다.
 REPORT_OUTCOMES = {
     "CONFIRMED": ToolOutcome.SUCCEEDED,
     "ANSWERED": ToolOutcome.SUCCEEDED,
@@ -227,6 +228,7 @@ class Call(BaseModel):
     error: str | None = None
     _lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
     _changed: asyncio.Event = PrivateAttr(default_factory=asyncio.Event)
+    _last_poll_start: int = PrivateAttr(default=0)
     # Agent 실행이 결과를 기다리는 동안에는 서버가 KAT를 조회한다.
     _waiting: bool = PrivateAttr(default=False)
     _dialing: asyncio.Task | None = PrivateAttr(default=None)
@@ -264,6 +266,30 @@ class Call(BaseModel):
             or self.error is not None
         )
 
+    def _result(self) -> Report | None:
+        receipt, report = self.receipt, self.report
+        if (
+            not receipt
+            or receipt.status not in FINAL
+            or not isinstance(report, Report)
+            or not receipt.callHistoryId
+            or receipt.callHistoryId != self.history_id
+            or report.operationId != self.approval.action.operation_id
+            or self.approval.status != ApprovalStatus.CONSUMED
+        ):
+            return None
+        if receipt.status == "COMPLETED" and self.error is None:
+            return report
+        # 실패·취소 전에 이미 예약이 됐을 수도 있다. 재전송 대조에 쓰는 원본은 바꾸지 않는다.
+        return Report(
+            operationId=report.operationId,
+            outcome="UNKNOWN",
+            summary=(
+                "통화 종료 상태와 보고가 달라 요청 결과를 확인하지 못했습니다. "
+                "중복될 수 있으니 다시 요청하기 전에 처리 여부를 확인하세요."
+            ),
+        )
+
     def view(self, client: KatClient):
         self.expire()
         receipt = self.receipt
@@ -284,7 +310,7 @@ class Call(BaseModel):
             status=status,
             end_reason=receipt.endReason if receipt else None,
             finished=self.finished,
-            result=self.report if receipt and receipt.callHistoryId == self.history_id else None,
+            result=self._result(),
             error=self.error,
         )
 
@@ -556,9 +582,12 @@ class PhoneService:
         await self._save(call)
 
     async def refresh(self, call: Call, *, terminate: bool = False) -> CallView:
+        requested = monotonic_ns()
         async with call._lock:
             await self._require_live(call, check_report=True)
-            await self._poll(call, terminate=terminate)
+            # 잠금을 기다리는 동안 새로 시작해 성공한 조회만 공유한다. 종료 요청은 합치지 않는다.
+            if terminate or call._last_poll_start <= requested:
+                await self._poll(call, terminate=terminate)
             return call.view(self.client)
 
     async def _poll(self, call: Call, *, terminate: bool = False) -> None:
@@ -574,6 +603,9 @@ class PhoneService:
             )
         ):
             invoke = self.client.end_call if terminate else self.client.get_call_status
+            # 종료 요청이나 실패한 조회 뒤에는 그보다 앞선 상태를 공유하지 않는다.
+            call._last_poll_start = 0
+            started = monotonic_ns()
             try:
                 updated = await invoke(call.group, call.receipt.requestId)
                 if updated.requestId != call.receipt.requestId or (
@@ -587,6 +619,8 @@ class PhoneService:
             if updated != call.receipt:
                 call.receipt = updated
                 await self._save(call)
+            if not terminate:
+                call._last_poll_start = started
 
     async def call_approved(
         self, action: Action, *, stopped: asyncio.Event | None = None
@@ -696,7 +730,7 @@ class PhoneService:
                 await call.wait_for_change(RESULT_GRACE_SECONDS)
                 view = call.view(self.client)
             data = {"status": view.status, "details": view.details.model_dump()}
-            if view.status == "COMPLETED" and view.result:
+            if view.result:
                 return ToolResult(
                     operation_id=operation_id,
                     outcome=REPORT_OUTCOMES[view.result.outcome],

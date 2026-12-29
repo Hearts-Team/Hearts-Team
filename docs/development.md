@@ -831,7 +831,7 @@ Runtime, Memory, Browser Use, Proactivity는 [공통 Gateway](../app/core/gatewa
 | `agent` (도구 선택과 채팅 답변) | `HEARTS_MAIN_MODEL`로 지정합니다. 기본은 OpenAI Terra입니다. |
 | `answer` (음성 최종 답변), `memory_select`, `memory_extract` | 실행의 메인 모델 |
 | `propose` ([기억으로 만든 제안](interfaces.md#기억으로-만든-제안)) | 서버의 기본 모델 |
-| `notice_read` ([다른 앱의 알림](../app/proactivity/reasoning.py)을 읽고 알릴 일인지, 이미 알린 일인지 판단하기. 아직 서버에 연결하지 않음) | 서버의 기본 모델 |
+| `notice_read` ([다른 앱의 알림](../app/integration/notices.py)을 읽고 알릴 일인지, 이미 알린 일인지 판단하기. 아직 서버에 연결하지 않음) | 서버의 기본 모델 |
 | `browser_plan` | `BEDROCK_BROWSER_MODEL_ID`의 Nova 2 Lite |
 | `mail_classify`, `mail_group`, `mail_compare` | `BEDROCK_MODEL_ID`의 Ergo |
 
