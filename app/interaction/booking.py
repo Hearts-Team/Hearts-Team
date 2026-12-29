@@ -1,7 +1,7 @@
 """알림을 인증한 소유자의 Hearts 일정에 연결하고 승인된 문의만 전화 서비스에 넘긴다.
 
 문의처를 등록한 일정이 알림에 있으면 그 일정으로 제안한다. 없으면 알림의 글에서 업무명과 시각을 뽑아
-알릴지 판단한다.
+알릴지 판단하고, 사용자가 문의처를 확인해 주면 일정으로 등록해 문의로 잇는다.
 """
 
 import asyncio
@@ -18,7 +18,7 @@ from weakref import WeakValueDictionary
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, HTTPException, Request
 from psycopg import Error as PsycopgError
-from pydantic import BaseModel
+from pydantic import AwareDatetime, BaseModel, Field
 
 from app.contracts import (
     CalendarSnapshot,
@@ -30,7 +30,7 @@ from app.contracts import (
     Scope,
     TimeWindow,
 )
-from app.contracts.agenda import AgendaEntry
+from app.contracts.agenda import AgendaEntry, AgendaWrite, ProposalInquiry
 from app.contracts.booking import TargetRefs
 from app.contracts.operations import ResourceReadError
 from app.core.config import (
@@ -45,7 +45,7 @@ from app.core.database import booking_database
 from app.core.logging import RunLog
 from app.core.quota import QuotaSubject
 from app.core.usage import UsageTracker, using
-from app.integration.agenda import Agenda, account_id
+from app.integration.agenda import Agenda, AgendaConflict, account_id
 from app.integration.notices import read_notice
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
 from app.proactivity.reasoning import Proposals
@@ -79,6 +79,23 @@ _JUDGE_TIMEOUT = 25
 
 def now() -> datetime:
     return datetime.now(UTC)
+
+
+class InquiryNeeded(BaseModel):
+    """문의처를 물을 화면에 채워 둘 내용."""
+
+    subject: str
+    starts_at: AwareDatetime | None
+    deadline: AwareDatetime | None
+    ends_at: bool = Field(description="예약이 끝나는 시각도 받아야 하는지")
+
+
+class ProposalView(Proposal):
+    inquiry_needed: InquiryNeeded | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="있으면 확인을 요청하기 전에 PUT으로 문의처와 희망 시간을 보내야 합니다.",
+    )
 
 
 class Received(BaseModel):
@@ -367,7 +384,98 @@ class Booking:
             later = self.proposals.review_at(facts, facts.deadline)
         await asyncio.to_thread(self.store.reviewed, owner, receipt, later)
 
-    async def _evaluate(self, owner: Scope, receipt: Receipt) -> None:
+    async def _told(self, owner: Scope, row, receipt: Receipt) -> NotificationFacts | None:
+        """제안에서 알린 일. 예약과 마감을 함께 읽었어도 하나만 알렸다. 문의처가 있으면 None이다."""
+        if (facts := receipt.periods.facts) is None:
+            return None
+        other = "deadline" if row.conflict_event_id else "starts_at"
+        return facts.model_copy(update={other: None})
+
+    async def view(self, owner: Scope, proposal: Proposal) -> ProposalView:
+        row, receipt = await self._row(owner, proposal.proposal_id)
+        needed = None
+        if facts := await self._told(owner, row, receipt):
+            item = await _registered(Agenda(self.storage.store, owner), facts)
+            needed = InquiryNeeded(
+                **facts.model_dump(), ends_at=facts.starts_at is not None and item is None
+            )
+        return ProposalView(**proposal.model_dump(), inquiry_needed=needed)
+
+    async def complete(self, owner: Scope, proposal_id: UUID, body: ProposalInquiry) -> Proposal:
+        """사용자가 확인한 문의처로 본인 일정을 등록하고, 문의할 수 있는 새 제안으로 바꾼다.
+
+        앞의 제안은 해결된 것으로 닫는다. 같은 예약을 다른 문자가 알려도 다시 제안하지 않는다.
+        """
+        row, receipt = await self._row(owner, proposal_id)
+        facts = await self._told(owner, row, receipt)
+        if facts is None:
+            raise HTTPException(409, "이미 문의처가 있는 제안입니다.")
+        digest = hashlib.sha256(body.model_dump_json().encode()).hexdigest()
+        async with self._locks.setdefault(owner, asyncio.Lock()):
+            saved = await asyncio.to_thread(self.store.receive, owner, proposal_id)
+            if not saved:
+                if not await self.current(owner, proposal_id):
+                    raise HTTPException(409, "제안이 만료되었거나 원본이 변경되었습니다.")
+                saved = [await self._enroll(owner, proposal_id, receipt, facts, body, digest)]
+                saved = await asyncio.to_thread(
+                    self.store.receive, owner, proposal_id, tuple(saved)
+                )
+            (saved,) = saved
+            if saved.digest != digest:
+                raise HTTPException(409, "이미 다른 문의처를 등록했습니다.")
+            if saved.review_at:
+                await self._evaluate(owner, saved, announce=False)
+            rows = await asyncio.to_thread(self.store.sources, owner, (saved.event_id,))
+            if not rows:
+                raise HTTPException(409, "겹치는 일정이 없어졌습니다.")
+            await self.proposals.resolve(owner, proposal_id)
+        return await self.proposals.get_proposal(owner, rows[0].proposal_id)
+
+    async def _enroll(
+        self,
+        owner: Scope,
+        proposal_id: UUID,
+        receipt: Receipt,
+        facts: NotificationFacts,
+        body: ProposalInquiry,
+        digest: str,
+    ) -> Receipt:
+        agenda, windows = Agenda(self.storage.store, owner), body.inquiry.windows
+        item = await _registered(agenda, facts)
+        event_id = item.event_id if item else uuid5(proposal_id, "agenda")
+        # 등록한 뒤에 거절하면 쓰지 못할 일정이 남는다. 희망 시간부터 확인한다.
+        taken = [
+            event
+            for window in windows
+            for event in (await agenda.snapshot(window)).events
+            if event.event_id != str(event_id)
+        ]
+        if not _available(windows, taken, now()):
+            raise HTTPException(422, "일정과 겹치지 않는 미래의 희망 시간을 등록하세요.")
+        window = item.window if item else None
+        if facts.starts_at and window is None:
+            if body.ends_at is None or body.ends_at <= facts.starts_at:
+                raise HTTPException(422, "예약이 끝나는 시각을 확인하세요.")
+            window = TimeWindow(start=facts.starts_at, end=body.ends_at)
+        try:
+            item = await agenda.put(
+                event_id,
+                AgendaWrite(
+                    title=item.title if item else facts.subject,
+                    window=window,
+                    deadline=item.deadline if item else facts.deadline,
+                    inquiry=body.inquiry,
+                    expected_revision=item.revision if item else None,
+                ),
+            )
+        except AgendaConflict:
+            raise HTTPException(409, "일정이 바뀌었습니다. 다시 확인하세요.") from None
+        except ValueError:
+            raise HTTPException(422, "문의할 번호와 마감 전의 희망 시간을 확인하세요.") from None
+        self.storage.evidence_changed(owner)
+        return await _receipt(agenda, item, proposal_id, digest, receipt.occurred_at)
+
+    async def _evaluate(self, owner: Scope, receipt: Receipt, *, announce: bool = True) -> None:
         if not receipt.periods.windows:
             return await self._judge(owner, receipt)
         original = receipt.periods.original
@@ -416,7 +524,9 @@ class Booking:
             if next_time is None:
                 periods = Periods(original=original, windows=slots)
                 if await asyncio.to_thread(self.store.prepare_offer, owner, receipt, periods):
-                    await self.proposals.evaluate_calendar(event, calendar, until=slots[0].start)
+                    await self.proposals.evaluate_calendar(
+                        event, calendar, until=slots[0].start, announce=announce
+                    )
                     self.outbox.changed.set()
         await asyncio.to_thread(self.store.reviewed, owner, receipt, next_time)
 
@@ -606,18 +716,32 @@ async def receive(request: Request, booking: Service, body: IncomingNotification
 
 
 @router.get("/proposals", summary="아직 유효한 내 제안 조회")
-async def proposals(request: Request, booking: Service) -> list[Proposal]:
+async def proposals(request: Request, booking: Service) -> list[ProposalView]:
     records = await asyncio.to_thread(booking.store.open_proposals, request.state.scope)
     return [
-        record.proposal
+        await booking.view(request.state.scope, record.proposal)
         for record in records
         if await booking.current(request.state.scope, record.proposal.proposal_id)
     ]
 
 
 @router.get("/proposals/{proposal_id}", summary="내 제안의 내용과 기한 조회")
-async def get(request: Request, booking: Service, proposal_id: UUID) -> Proposal:
+async def get(request: Request, booking: Service, proposal_id: UUID) -> ProposalView:
     proposal = await booking.proposals.get_proposal(request.state.scope, proposal_id)
     if proposal.expires_at <= now() or not await booking.current(request.state.scope, proposal_id):
         raise HTTPException(409, "제안이 만료되었거나 원본이 변경되었습니다.")
-    return proposal
+    return await booking.view(request.state.scope, proposal)
+
+
+@router.put(
+    "/proposals/{proposal_id}",
+    summary="제안에 문의처와 희망 시간 더하기",
+    description=(
+        "`inquiry_needed`가 있는 제안에 사용자가 확인한 번호와 희망 시간을 보냅니다. 본인 일정에 저장하고 "
+        "문의할 수 있는 새 제안을 돌려줍니다. 돌려받은 proposal_id로 확인을 요청하세요. 전화하지 않습니다."
+    ),
+)
+async def complete(
+    request: Request, booking: Service, proposal_id: UUID, body: ProposalInquiry
+) -> Proposal:
+    return await booking.complete(request.state.scope, proposal_id, body)
