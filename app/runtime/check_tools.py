@@ -90,6 +90,7 @@ class CheckFindings:
     available_at: datetime | None = None
     needs_calendar: bool = False
     recheck_offer: Callable[[], Awaitable[bool]] | None = None
+    can_offer_inquiry: Callable[[], bool] | None = None
 
     @property
     def question_until(self) -> datetime | None:
@@ -164,7 +165,7 @@ async def _read_context(
     selection: CheckSelection | None,
     *,
     refreshing: bool = False,
-) -> CheckContext | None:
+) -> tuple[CheckContext | None, bool]:
     owner = task.scope
     if (
         basis.proposal.proposal_id != proposal_id
@@ -217,7 +218,8 @@ async def _read_context(
         )
         if selection is not None:
             selection.account = ctx.account
-    return ctx
+    # 저장된 선택이나 충돌 계정으로 좁힌 한 건은 최초부터 한 계정이었던 근거가 아니다.
+    return ctx, len(accounts) == 1
 
 
 async def _read_target(
@@ -403,7 +405,7 @@ async def refresh_candidate(
             or now() >= min(basis.proposal.expires_at, limits.dial_before)
         ):
             raise StaleProblem
-        ctx = await _read_context(
+        ctx, _ = await _read_context(
             task, run_id, proposal_id, basis, limits, resources, now, selection, refreshing=True
         )
         if ctx is None:
@@ -487,6 +489,7 @@ async def build_check_tools(
     accepted_basis: ProposalEvidence | None = None,
     findings: CheckFindings | None = None,
     supports_v2: bool = False,
+    inquiry_target: Callable[[CheckContext], TargetRefs | None] | None = None,
 ) -> list[ToolSpec]:
     """접수 전 점검 또는 이미 접수한 실행의 확인용 도구를 구성한다."""
     if task.source != "proactive":
@@ -515,7 +518,11 @@ async def build_check_tools(
     read_until = check_deadline(basis, limits)
     # 취소를 늦게 처리하는 조회는 실행에 저장할 선택을 직접 변경할 수 없다.
     pending = selection.model_copy() if selection else None
-    ctx = await read_with_limit(
+    if inquiry_target and (
+        accepted_basis is None or not supports_v2 or pending != CheckSelection()
+    ):
+        inquiry_target = None
+    ctx, single_account = await read_with_limit(
         now,
         read_until,
         lambda: _read_context(task, run_id, proposal_id, basis, limits, resources, now, pending),
@@ -701,6 +708,45 @@ async def build_check_tools(
         if candidate.calls[-1].requirements.mode != arguments["option"]:
             raise ValueError("확정 조건을 확인할 수 없습니다. 문의만 별도로 제안할 수 있습니다.")
         return candidate
+
+    def can_offer_inquiry() -> bool:
+        # 한쪽의 조회 실패로 문의만 남은 경우와 확정 미지원을 직접 확인한 경우를 구별한다.
+        item = target.target if target else None
+        if (
+            not item
+            or item.relation != "first"
+            or item.refs != original_refs
+            or item.writable_fields
+            or item.calendar_support
+            or not basis.source
+            or (item.event and item.event.revision != basis.source.revision)
+            or findings.support
+            or findings.permission
+            or findings.availability
+            or findings.target != "confirmation_unsupported"
+            or not findings.target_until
+            or now() >= findings.target_until
+        ):
+            return False
+        try:
+            candidate = candidate_for({"option": "inquire_only"})
+        except ValueError:
+            return False
+        return len(candidate.calls) == 1 and candidate.expires_at <= findings.target_until
+
+    if (
+        inquiry_target
+        and ctx
+        and single_account
+        and not ctx.account.writable_fields
+        and len(limits.windows) == 1
+        and not limits.disclosures
+        and limits.calendar_before is None
+        and (original_refs := inquiry_target(ctx)) is not None
+    ):
+        findings.can_offer_inquiry = can_offer_inquiry
+    else:
+        findings.can_offer_inquiry = None
 
     async def recheck_offer(original: ApprovalCandidate) -> bool:
         # 같은 대상·선택·권한만 재검사한다. 원본이 바뀌면 모델에 보완을 요청하지 않는다.
