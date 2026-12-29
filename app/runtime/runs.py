@@ -115,8 +115,8 @@ from .proposal_source import ResolvedProblem
 from .routing import calculate, greeting_reply
 from .state import Mode, RunProgress
 from .trace import RunTrace
+from .venue_tools import CHOICE_RULES, VenueTools, event_ref, review_choice
 from .venue_tools import RULES as VENUE_RULES
-from .venue_tools import VenueTools, event_ref
 
 if TYPE_CHECKING:
     from .check_decision import DecisionSubmission
@@ -1531,6 +1531,7 @@ class Run:
         if self.venues:
             rules.append(VENUE_RULES)
             if not self.chat_only:
+                rules.append(CHOICE_RULES)
                 rules.append(
                     "사용자가 기기 일정 저장을 원하면 장부에서 확인한 예약 번호로 "
                     "prepare_venue_calendar 미리보기를 요청한다. 알림은 요청이 있을 때만 "
@@ -1973,6 +1974,7 @@ class Run:
                 tools=tools,
                 routes=self.routes,
                 answer_rules=self._search_answer_rules if self.check is None else None,
+                choice_review=review_choice if self.venues and not self.chat_only else None,
                 memory=memory,
                 checkpointer=self.storage.saver,
                 allow_clarification=True,

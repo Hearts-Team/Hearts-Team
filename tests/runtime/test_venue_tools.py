@@ -4,6 +4,7 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from uuid import UUID, uuid4
 
 import pytest
@@ -98,6 +99,107 @@ def outputs(request):
     return [item["output"] for item in request["input"] if item["type"] == "function_call_output"]
 
 
+@pytest.mark.parametrize("extra", ["none", "parallel_empty", "parallel_more", "next_visit"])
+def test_missing_choice_stays_in_same_run_until_selection_and_approval(event, api, extra):
+    sent, replies = api
+    with local_client() as client:
+        book, ref = seed(client, event)
+        ledger = client.portal.call(book.read)
+        slot = ledger.offers(ref, event, datetime.now(SEOUL), 3, 90)[0]
+        conditions = dict(event_ref=event_ref(ref), party_size=3, purpose="choose")
+        requests = [call("venue_availability", duration_minutes=90, **conditions)]
+        if extra.startswith("parallel"):
+            minutes = 60 if extra == "parallel_more" else 1
+            requests.append(
+                call("venue_availability", duration_minutes=minutes, **conditions)
+                | {"id": "fc_2", "call_id": "call_2"}
+            )
+        replies.extend(
+            [
+                tool("get_schedule", day=event.window.start.date().isoformat()),
+                response(*requests),
+                response(message("예약 가능한 시간을 채팅으로 적어 드릴게요.")),
+                tool(
+                    "ask_user", question="어느 시간으로 할까요?", options=[slot.slot.label, "보류"]
+                ),
+                tool("reserve_venue", slot_id=str(slot.slot_id)),
+            ]
+        )
+        if extra == "next_visit":
+            replies.append(tool("venue_availability", duration_minutes=60, **conditions))
+        replies.append(response(message("예약을 확인했어요.")))
+        path = start(client, "모임에 세 명이 90분 있을 곳을 예약하고 싶어.")
+        waiting = wait_for_run(client, path, "waiting_clarification")
+        question = waiting["clarification"]
+        assert question["preview"]["kind"] == "single_choice"
+        assert [o["label"] for o in question["preview"]["options"]] == [slot.slot.label, "보류"]
+        assert len(sent) == 4 and outputs(sent[2]) == outputs(sent[3])
+        retry = json.dumps(sent[3]["input"], ensure_ascii=False)
+        assert "채팅으로 적어" not in retry and "선택지를 다시" in retry
+        assert not client.get(DATA).json()["reservations"]
+        client.post(
+            path + "/answer", json={"question_id": question["question_id"], "option_id": "opt_1"}
+        ).raise_for_status()
+        card = wait_for_run(client, path, "waiting_approval")["approval"]
+        assert card["action"]["arguments"]["slot_id"] == str(slot.slot_id)
+        assert not client.get(DATA).json()["reservations"]
+        client.post(
+            path + "/decision", json={"approval_id": card["approval_id"], "approve": True}
+        ).raise_for_status()
+        done = wait_for_run(client, path, "completed")
+        assert done["venue_follow_up"] is True
+        if extra == "next_visit":
+            assert json.loads(outputs(sent[-1])[-1])["choices"]
+        (row,) = client.get(DATA).json()["reservations"]
+        assert row["operation_id"] == card["action"]["operation_id"]
+        assert len(sent) == (7 if extra == "next_visit" else 6) and not replies
+
+
+@pytest.mark.parametrize(
+    "case", ["lookup", "empty", "error", "wrong", "missing", "limit", "tool_limit"]
+)
+def test_choice_review_only_retries_once_for_available_choices(event, api, case, monkeypatch):
+    from app.runtime import runs
+
+    sent, replies = api
+    if case == "limit":
+        # 최초 세 번의 판단 뒤 선택·승인 요청과 결과 확인까지는 한 번이 부족하다.
+        monkeypatch.setattr(runs, "AgentRuntime", partial(runs.AgentRuntime, max_model_calls=5))
+    if case == "tool_limit":
+        monkeypatch.setattr(runs, "AgentRuntime", partial(runs.AgentRuntime, max_tool_calls=4))
+    with local_client() as client:
+        book, ref = seed(client, event)
+        slot = client.portal.call(book.read).offers(ref, event, datetime.now(SEOUL), 3, 90)[0]
+        replies.extend(
+            [
+                tool("get_schedule", day=event.window.start.date().isoformat()),
+                tool(
+                    "venue_availability",
+                    event_ref="unknown" if case == "error" else event_ref(ref),
+                    party_size=999 if case == "empty" else 3,
+                    duration_minutes=90,
+                    purpose="lookup" if case == "lookup" else "choose",
+                ),
+                response(message("조회 결과만 안내할게요.")),
+            ]
+        )
+        if case == "wrong":
+            replies.append(tool("ask_user", question="고를까요?", options=["가짜 후보", "보류"]))
+        if case == "tool_limit":
+            replies[-1] = tool("ask_user", question="고를까요?", options=[])
+        if case == "missing":
+            replies.append(tool("reserve_venue", slot_id=str(slot.slot_id)))
+        path = start(client, "모임 장소를 알아봐 줘.")
+        failed = case in {"wrong", "missing", "limit", "tool_limit"}
+        result = wait_for_run(client, path, "failed" if failed else "completed")
+        if failed:
+            assert "선택지" in result["message"]
+        else:
+            assert result["message"] == "조회 결과만 안내할게요."
+        assert not replies and len(sent) == (4 if case in {"wrong", "missing"} else 3)
+        assert not client.get(DATA).json()["reservations"]
+
+
 def reserve(
     client, api, event, book, ref, choice, previous=None, *, stop=None, proposal=None, goal=None
 ):
@@ -123,13 +225,14 @@ def reserve(
             event_ref=event_ref(ref),
             party_size=size,
             duration_minutes=minutes,
+            purpose="choose",
         )
     )
     replies.append(
         tool(
             "ask_user",
             question="어느 곳과 시간이 좋을까요?",
-            options=[other.slot.label, selected.slot.label, "여기서 멈추기"],
+            options=[other.slot.label, selected.slot.label, "보류"],
         )
     )
     if stop != "choice":
@@ -146,6 +249,12 @@ def reserve(
         goal = goal or f"모임 때 갈 수 있는 곳을 골라 보자. {size}명, {minutes}분이야."
         path = start(client, goal, previous)
     question = wait_for_run(client, path, "waiting_clarification", timeout=10)["clarification"]
+    assert question["preview"]["kind"] == "single_choice"
+    assert [o["label"] for o in question["preview"]["options"]] == [
+        other.slot.label,
+        selected.slot.label,
+        "보류",
+    ]
     evidence = [json.loads(output) for output in outputs(sent[-1])]
     if previous:
         assert [r["reservation_id"] for r in evidence[0]] == [
@@ -162,7 +271,7 @@ def reserve(
         "label": selected.slot.label,
         "visits": selected.visits,
         "walk_minutes": selected.walk_minutes,
-    } in evidence[-1]
+    } in evidence[-1]["choices"]
     option = {"choice": "opt_3", "mismatch": "opt_1"}.get(stop, "opt_2")
     client.post(
         path + "/answer", json={"question_id": question["question_id"], "option_id": option}
@@ -425,6 +534,7 @@ def test_venue_tools_require_data_and_cannot_book_on_a_model_choice_alone(event,
                     event_ref=event_ref(ref),
                     party_size=3,
                     duration_minutes=90,
+                    purpose="lookup",
                 ),
                 tool("reserve_venue", slot_id=str(offer.slot_id)),
                 response(message("먼저 후보를 골라 주세요.")),
@@ -673,6 +783,7 @@ def test_graph_progress_restores_venue_evidence_without_replaying_tools(event, m
                     event_ref=event_ref(ref),
                     party_size=3,
                     duration_minutes=60,
+                    purpose="lookup",
                 )
             ],
             [

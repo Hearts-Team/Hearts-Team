@@ -52,6 +52,7 @@ def test_short_appointment_considers_visit_evidence_before_any_chat(event, api, 
         context = json.dumps(check["input"], ensure_ascii=False)
         assert "데이트" in context and "12:00~18:00" in context and "늘 가던 단골집" in context
         assert "중식당 12:00~15:00 재방문" in context
+        assert "직접 고를 수 있게 선택지" in context
         assert "한식당 12:00~16:00 첫 방문" in context
         ledger = client.portal.call(book.read)
         for venue in ledger.venues:
@@ -59,6 +60,42 @@ def test_short_appointment_considers_visit_evidence_before_any_chat(event, api, 
         assert str(ref.round_id) not in context and "paid_at" not in context
         assert proposal["message"] == choice.message and proposal["request"] == choice.request
         assert not ledger.bookings
+
+        # 수락한 실행 안에서 부족한 조건을 답하고, 조회한 한 곳을 보류한다.
+        slot = ledger.offers(ref, event, datetime.now(SEOUL), 2, 60)[0]
+        replies.extend(
+            [
+                tool("ask_user", question="몇 분이 얼마나 이용하시나요?", options=[]),
+                tool("get_schedule", day=start_at.date().isoformat()),
+                tool(
+                    "venue_availability",
+                    event_ref=event_ref(ref),
+                    party_size=2,
+                    duration_minutes=60,
+                    purpose="choose",
+                ),
+                response(message("빈자리가 있어요.")),
+                tool("ask_user", question="이 시간은 어떠세요?", options=[slot.slot.label, "보류"]),
+                response(message("예약을 보류했어요.")),
+            ]
+        )
+        url = f"/runs/proposals/{proposal['proposal_id']}/accept"
+        path = "/runs/" + client.post(url).raise_for_status().json()["run_id"]
+        missing = wait_for_run(client, path, "waiting_clarification")["clarification"]
+        assert missing["preview"]["kind"] == "text"
+        answer = "두 명이 한 시간 이용할 거야."
+        client.post(
+            path + "/answer", json={"question_id": missing["question_id"], "text": answer}
+        ).raise_for_status()
+        choose = wait_for_run(client, path, "waiting_clarification")["clarification"]
+        assert choose["question_id"] != missing["question_id"]
+        assert choose["preview"]["kind"] == "single_choice"
+        assert answer in outputs(sent[-1])[0]
+        client.post(
+            path + "/answer", json={"question_id": choose["question_id"], "option_id": "opt_2"}
+        ).raise_for_status()
+        wait_for_run(client, path, "completed")
+        assert not replies and not client.get(DATA).json()["reservations"]
 
 
 def test_daily_dinner_choice_to_two_approved_visits_and_calendar(event, api, use_calendar):
@@ -104,6 +141,11 @@ def test_daily_dinner_choice_to_two_approved_visits_and_calendar(event, api, use
         )
         context = json.dumps(sent[accepted]["input"], ensure_ascii=False)
         assert choice.request in context and memory["text"] in context
+        assert "인원과 이용 시간을 추측하지 않는다" in context
+        assert "사용자가 고르는 단계가 필수" in context
+        tools = {t["name"]: t for t in sent[accepted]["tools"]}
+        assert "purpose" in tools["venue_availability"]["parameters"]["required"]
+        assert "직접 후보를 골라야" in tools["ask_user"]["description"]
         resume = client.get(f"/runs/{lunch['run_id']}/venue-resume").raise_for_status().json()
         assert resume["stage"] == "continue"
 
@@ -119,7 +161,7 @@ def test_daily_dinner_choice_to_two_approved_visits_and_calendar(event, api, use
             lunch["run_id"],
             goal="식사 뒤에는 보드게임을 두 시간 하고 싶어.",
         )
-        offers = json.loads(outputs(sent[-1])[1])
+        offers = json.loads(outputs(sent[-1])[1])["choices"]
         nearby = [item for item in offers if item["merchant_id"] == "corner"]
         assert nearby and all(item["walk_minutes"] == 5 for item in nearby)
         assert not any("14:00~" in item["label"] for item in nearby)
