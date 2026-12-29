@@ -564,12 +564,16 @@ class Proposals:
             if any(record.saved.event_id == event.event_id for record in related):
                 return None
             if by_id:
-                if _may_have_called(related, draft):
-                    return None
                 # 옮길 예약이 하나면 제안도 하나다. 앞 제안에 답할 수 있거나 맡긴 동안에는 겹친 일정이 늘어도
                 # 또 알리지 않는다. 앞의 충돌이 사라져 제안을 닫았으면 새 충돌은 알린다.
                 same = [r for r in related if _same_entry(r, draft) and not r.saved.resolved_at]
                 if not all(_may_offer_again(record, now) for record in same):
+                    return None
+                # 일정을 고치면 새로 알리지만, 그 확인이 전화 없이 끝날 때마다 또 알리지는 않는다. 고치기 전의
+                # 제안을 맡은 채면 이미 전화했을 수 있어, 같은 곳에 되풀이해 전화하게 된다.
+                if any(record.hold == "released" for record in same) and await asyncio.to_thread(
+                    self._store.entrusted, event.scope, draft.source.resource_id
+                ):
                     return None
                 # 같은 시간의 다른 업무를 합치거나 제목을 외부로 보낼 필요가 없다.
                 earlier = [r for r in related if _same_plan(r, draft)]
@@ -727,21 +731,6 @@ def _same_entry(record: ProposalRecord, draft: ProposalRecord) -> bool:
     return record.source is not None and all(
         getattr(record.source, name) == getattr(draft.source, name) for name in names
     )
-
-
-def _may_have_called(related: list[ProposalRecord], draft: ProposalRecord) -> bool:
-    """이 항목을 맡았다 놓았지만, 고치기 전의 제안은 아직 맡긴 채여서 이미 전화했을 수 있는가.
-
-    일정을 고치면 새로 알린다. 그 확인이 전화 없이 끝날 때마다 또 알리면 같은 곳에 되풀이해 전화하게 된다.
-    """
-    entry = draft.source
-    mine = [
-        r
-        for r in related
-        if r.source and r.source.resource_id == entry.resource_id and not r.saved.resolved_at
-    ]
-    let_go = any(r.hold == "released" and r.source.revision == entry.revision for r in mine)
-    return let_go and any(r.hold in ("accepted", "uncertain") for r in mine)
 
 
 def _same_time(a: ProposalRecord, b: ProposalRecord) -> bool:
