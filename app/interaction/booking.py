@@ -192,22 +192,23 @@ async def _registered(agenda: Agenda, facts: NotificationFacts) -> AgendaEntry |
 
 
 async def _plan(agenda: Agenda, receipt: Receipt, facts: NotificationFacts) -> AgendaEntry | None:
-    """제안할 때 찾아 둔 본인 일정. 그사이 옮기거나 지웠으면 None이다. 찾아 둔 것이 없으면 지금 찾는다."""
-    if receipt.calendar_id == receipt.event_id:
-        return await _registered(agenda, facts)
-    try:
-        item = await agenda.get(receipt.calendar_id)
-    except ResourceReadError as exc:
-        if exc.code != "not_found":
-            raise
-        return None
-    return item if item.window and item.window.start == facts.starts_at else None
+    """제안할 때 찾아 둔 본인 일정. 그사이 옮기거나 지웠으면 같은 이름과 시각으로 다시 적은 것을 찾는다."""
+    if receipt.calendar_id != receipt.event_id:
+        try:
+            item = await agenda.get(receipt.calendar_id)
+        except ResourceReadError as exc:
+            if exc.code != "not_found":
+                raise
+        else:
+            if item.window and item.window.start == facts.starts_at:
+                return item
+    return await _registered(agenda, facts)
 
 
-async def _moved_by_user(agenda: Agenda, receipt: Receipt) -> bool:
-    """알린 예약을 적어 둔 본인 일정이 있었는데, 본인이 옮기거나 지웠는가. 그러면 이미 해결한 일이다."""
+async def _moved_by_user(agenda: Agenda, row, receipt: Receipt) -> bool:
+    """알린 예약을 적어 둔 본인 일정이 있었는데, 본인이 옮기거나 지워 그 시각에 없는가."""
     linked = receipt.calendar_id != receipt.event_id
-    return linked and await _plan(agenda, receipt, receipt.periods.facts) is None
+    return linked and await _plan(agenda, receipt, _told(row, receipt)) is None
 
 
 async def _visit_planned(agenda: Agenda, facts: NotificationFacts, since: datetime) -> bool:
@@ -265,7 +266,9 @@ def _told(row, receipt: Receipt) -> NotificationFacts | None:
     if (facts := receipt.periods.facts) is None:
         return None
     other = "deadline" if row.conflict_event_id else "starts_at"
-    return facts.model_copy(update={other: None})
+    # 문자가 부른 이름이 일정과 다르면 일정의 이름으로 제안했다.
+    subject = row.proposal_source["facts"]["subject"]
+    return facts.model_copy(update={other: None, "subject": subject})
 
 
 def available_windows(windows, events, at):
@@ -469,7 +472,7 @@ class Booking:
                 item = await agenda.get(UUID(row.conflict_event_id))
                 if str(item.revision) != row.conflict_revision:
                     return False
-                if await _moved_by_user(agenda, receipt):
+                if await _moved_by_user(agenda, row, receipt):
                     return False
             evidence = await self.proposals.inspect(owner, proposal_id)
             return evidence.state == "active" and evidence.hold_state == "clear"
@@ -478,23 +481,25 @@ class Booking:
                 return False
             raise
 
-    async def _close_stale(self, owner: Scope) -> None:
+    async def _close_stale(self, owner: Scope, told: datetime | None) -> None:
         """겹친 일정이 바뀌어 숨은 글 제안을 닫는다. 남겨 두면 다음 문자가 알린 새 충돌까지 막는다.
 
-        문의할 수 있는 제안은 진행 중인 전화가 있을 수 있어 건드리지 않는다.
+        told는 지금 온 알림이 말하는 예약 시각이다. 문의할 수 있는 제안은 진행 중인 전화가 있을 수 있어 건드리지 않는다.
         """
         for record in await asyncio.to_thread(self.store.unresolved, owner):
             number = record.proposal.proposal_id
             try:
-                _, receipt = await self._row(owner, number)
+                row, receipt = await self._row(owner, number)
             except ProposalNotRegistered:
                 continue
             if receipt.periods.windows or await self.current(owner, number):
                 continue
             close = self.store.expire_proposal
-            # 본인이 예약을 옮기거나 지웠으면, 늦게 온 같은 안내로 옛 시각을 또 알리지 않는다. 문의처를 더해
+            # 본인이 예약을 옮기거나 지운 뒤 같은 시각의 안내가 늦게 오면 해결한 일로 닫는다. 다른 알림이 왔을
+            # 때는 만료만 시킨다. 잠깐 옮긴 것이면 되돌린 뒤의 안내에서 다시 도와야 한다. 문의처를 더해
             # 이어진 제안이 있으면 전화로 옮긴 것일 수 있어, 해결됐는지는 그 제안에서 정한다.
-            if await _moved_by_user(Agenda(self.storage.store, owner), receipt):
+            same = receipt.periods.facts.starts_at == told
+            if same and await _moved_by_user(Agenda(self.storage.store, owner), row, receipt):
                 if (await self.proposals.inspect(owner, number)).state != "superseded":
                     close = self.store.resolve_proposal
             await asyncio.to_thread(close, owner, number)
@@ -648,7 +653,8 @@ class Booking:
         return await _receipt(agenda, item, proposal_id, digest, receipt.occurred_at)
 
     async def _evaluate(self, owner: Scope, receipt: Receipt, *, announce: bool = True) -> None:
-        await self._close_stale(owner)
+        heard = receipt.periods.facts
+        await self._close_stale(owner, heard.starts_at if heard else None)
         if not receipt.periods.windows:
             return await self._judge(owner, receipt)
         # 사용자가 문의처를 더한 접수의 번호는 앞 제안의 번호다. 앞 제안을 닫아야 새 제안이 같은 일로
