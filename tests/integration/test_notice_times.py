@@ -191,3 +191,10 @@ def test_midnight_at_the_end_of_a_day():
     assert due("12월 31일까지", "2027-01-01T00:00") == at("2026-12-31T23:59")
     # 0시에 시작하는 일은 전날 밤이 아니다.
     assert start("1월 1일 00:00", "2027-01-02T00:00") is None
+
+
+@pytest.mark.parametrize("answer", ["9999-12-31T23:59:59+00:00", "0001-01-01T00:00:00+09:00"])
+def test_an_impossible_year_is_dropped_without_an_error(answer):
+    for deadline in (False, True):
+        guess = datetime.fromisoformat(answer)
+        assert confirm(guess, ["내일까지"], "내일까지", RECEIVED, deadline=deadline) is None
