@@ -146,6 +146,23 @@ def test_an_outage_is_retried_instead_of_being_forgotten(proxy, live, api):
         assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == 1
 
 
+def test_reading_is_charged_to_the_key_that_sent_it(budget_path, proxy, live, api, monkeypatch):
+    monkeypatch.setenv("HEARTS_LLM_KEY_DAILY_USD", "1")
+    sent, replies = api
+    at = soon(3)
+    with shared_client(proxy) as client:
+        key = issue(client, uuid4().hex)
+        owner = {"X-API-Key": key["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업")
+        replies.extend([reads("도예 수업", starts=at), judges()])
+        submit(client, owner, body).raise_for_status()
+        assert client.get("/api/runs/usage", headers=owner).json()["total"]["requests"] == 2
+        monkeypatch.setenv("HEARTS_LLM_KEY_DAILY_OVERRIDES", json.dumps({key["id"]: "0"}))
+        refused = submit(client, owner, _notice(body["device_id"], f"{spoken(at)} 목공 수업"))
+        assert refused.status_code == 503 and len(sent) == 2
+
+
 def test_a_far_deadline_is_told_when_it_gets_near(proxy, live, api, monkeypatch):
     sent, replies = api
     start = clock = datetime.now(UTC).replace(microsecond=0)
@@ -218,6 +235,76 @@ def test_the_same_name_at_another_time_is_another_visit(proxy, live, api):
             f"/api/proposals/{pid}/check", headers=owner, json={"request_id": str(uuid4())}
         )
         assert check.status_code == 409 and "문의처" in check.text
+
+
+def inquiry_at(start, destination="시험 공방"):
+    slot = {"start": start.isoformat(), "end": (start + timedelta(hours=1)).isoformat()}
+    return {"destination": destination, "phone_number": NUMBER, "windows": [slot]}
+
+
+def test_another_plan_at_the_same_time_never_lends_its_contact(proxy, live, api):
+    at = soon(3)
+    other = [{"number": 1, "same": "no", "busy": "yes"}]
+    answer = call("Reading", steering=False, mine="yes", minutes=60, events=other)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        inquiry = inquiry_at(at + timedelta(hours=5), "다른 업체")
+        put_event(client, owner, "자동차 점검", at, inquiry=inquiry)
+        api[1].extend([reads("도예 수업", starts=at), response(answer)])
+        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업 예약입니다")
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        check = client.post(
+            f"/api/proposals/{pid}/check", headers=owner, json={"request_id": str(uuid4())}
+        )
+        assert check.status_code == 409 and "문의처" in check.text
+
+
+def test_office_hours_do_not_hide_a_registered_plan(proxy, live, api):
+    at = soon(3)
+    day = at.astimezone(SEOUL)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        put_event(client, owner, "도예 수업", at, inquiry=inquiry_at(at + timedelta(hours=5)))
+        api[1].append(reads("도예 수업"))
+        hours = f"{(day.hour + 2) % 24}시~{(day.hour + 5) % 24}시"
+        text = f"{day.month}월 {day.day}일 도예 수업 예약이 있습니다. 운영시간 {hours}"
+        body = _notice(_device(client, owner), text)
+        assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == 1
+
+
+def test_a_plan_whose_preferred_times_are_gone_is_asked_again(proxy, live, api):
+    """등록한 희망 시간이 다른 일정으로 찼어도 겹친 예약은 알리고, 시간을 다시 받는다."""
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        put_event(client, owner, "도예 수업", at, inquiry=inquiry_at(at + timedelta(hours=5)))
+        put_event(client, owner, "저녁 모임", at + timedelta(hours=5))
+        api[1].append(reads("도예 수업", starts=at))
+        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업")
+        assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == 1
+
+
+def test_an_unanswered_question_is_asked_again_later(proxy, live, api):
+    """글은 읽었지만 겹치는지 묻지 못했다. 접수는 성공이고 뒤에서 다시 묻는다."""
+    sent, replies = api
+    at = soon(3)
+    expired = {"status_code": 401, "json": {"error": {"message": "expired"}}}
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        # 예약의 길이를 알아야 겹치는지 정할 수 있다.
+        put_event(client, owner, "발표 준비", at + timedelta(hours=1))
+        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업 예약입니다")
+        replies.extend([reads("도예 수업", starts=at), expired])
+        assert submit(client, owner, body).raise_for_status().json()["proposal_ids"] == []
+
+        long = call("Reading", steering=False, mine="yes", minutes=120, events=[])
+        replies.append(response(long))
+        asked = len(sent)
+        client.portal.call(client.app_state["booking"].review_due)
+        # 이미 읽은 글은 다시 읽지 않고, 묻지 못한 것만 묻는다.
+        assert len(offered(client, owner)) == 1 and len(sent) == asked + 1
 
 
 def test_a_long_trip_in_the_calendar_is_compared_to_its_end(proxy, live, api):

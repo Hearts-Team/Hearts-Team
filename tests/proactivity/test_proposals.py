@@ -524,6 +524,16 @@ def test_the_notice_model_also_compares_two_offers(service, monkeypatch):
     assert roles == [ModelRole.NOTICE_READ]
 
 
+def test_a_question_left_unanswered_is_not_silence(service):
+    """겹치는지 묻지 못했으면 나중에 다시 부르게 한다. 모델이 모른다고 답한 것은 다시 물어도 같다."""
+    dinner = event("저녁 약속", "9 16:30", "9 18:00")
+    movie = message("영화 관람", "9 15:00")
+    with pytest.raises(ResourceReadError) as failed:
+        receive(service(aws_error("ExpiredTokenException")), movie, dinner, listed=False)
+    assert failed.value.code == "unavailable"
+    assert receive(service(reading("unsure")), movie, dinner, listed=False) is None
+
+
 def test_a_conflict_is_chosen_over_a_deadline(service):
     both = message("가상치과 예약", "9 15:00", deadline="9 12:00")
     proposal = receive(service(), both)
