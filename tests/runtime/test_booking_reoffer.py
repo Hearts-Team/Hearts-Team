@@ -1,5 +1,6 @@
 """전화하지 않고 끝난 확인 뒤에 같은 일을 다시 돕기. 실제 PostgreSQL과 가상 KAT로 승인까지 잇는다."""
 
+import asyncio
 from datetime import datetime, timedelta
 from uuid import UUID
 
@@ -124,8 +125,40 @@ def test_a_call_that_may_have_happened_is_never_repeated(proxy, live, kat, api):
         visit.approve("inquire_only").raise_for_status()
         ended = visit.closed()
         assert ended["message"].endswith("전화하거나 일정을 바꾸지 않았어요.")
-        assert hold(visit, live) == "accepted" and again(visit, renamed) == []
+        assert hold(visit, live) == "released" and again(visit, renamed) == []
         assert len(kat.dials) == 1
+
+
+def test_two_checks_that_both_never_dialed_are_offered_again(proxy, live, kat, api, monkeypatch):
+    """먼저 승인한 전화를 준비하는 사이 고친 일정도 승인했다. 두 전화 모두 나가지 않았으면 다시 돕는다."""
+    preparing, ready = asyncio.Event(), asyncio.Event()
+
+    async def broken(self, **kwargs):
+        preparing.set()
+        await ready.wait()
+        raise KatError("가상 장애")
+
+    renamed = TITLE + " 확인"
+    with shared_client(proxy) as client:
+        with monkeypatch.context() as outage:
+            outage.setattr(KatClient, "setup", broken)
+            visit = Visit(client, TITLE)
+            first = visit.path
+            _finish(api)
+            _finish(api)
+            visit.approve("inquire_only").raise_for_status()
+            client.portal.call(preparing.wait)
+            visit.rename(renamed)
+            visit.approve("inquire_only").raise_for_status()
+            # 앞의 전화가 나갔는지 아직 모른다.
+            assert visit.closed()["status"] == "failed"
+            assert hold(visit, live) == "released" and again(visit, renamed) == []
+            client.portal.call(ready.set)
+            second, visit.path = visit.path, first
+            assert visit.closed()["message"].endswith("전화하거나 일정을 바꾸지 않았어요.")
+        assert not kat.dials and hold(visit, live) == "released"
+        visit.open(renamed)
+        assert visit.path not in (first, second)
 
 
 @pytest.mark.parametrize("deadline", [False, True], ids=["reschedule", "new-booking"])

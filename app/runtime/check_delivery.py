@@ -474,12 +474,6 @@ class CheckDelivery:
                 if not project_result(closed, closed.status, closed.reason).resolve:
                     await self._record_delivery(attempt, "rejected")
                     return
-            if job.kind == "release":
-                closed = ClosedCheck.model_validate(body["closed_check"])
-                if await self.checks.ledger.taken_by_other(closed):
-                    # 이미 전화한 예약이다. 다시 제안하면 승인해도 걸 수 없는 화면이 또 열린다.
-                    await self._record_delivery(attempt, "rejected")
-                    return
             try:
                 async with asyncio.timeout(_RETRY.total_seconds()):
                     status = await self._handoff(attempt, lookup)

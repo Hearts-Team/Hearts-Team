@@ -664,21 +664,6 @@ class CheckStore:
             await rows.put(RUNS, str(run_id), record, rows.now + _TTL)
             return run_id
 
-    async def taken_by_other(self, closed: ClosedCheck) -> bool:
-        """같은 예약에 다른 실행이 전화했거나 그 이력을 확인할 수 없는가. 새로 승인해도 걸 수 없다."""
-        if closed.execution is None:
-            return False
-        key = _entry_key(closed, closed.execution)
-        if key in self._guard_gaps:
-            return True
-        async with self._transaction(f"target:{key}") as rows:
-            raw = await rows.get(_TARGETS, key)
-            # 발신한 적이 없으면 상태와 기한만 있다.
-            if raw is None or _deadline(raw) <= rows.now or set(raw) == {"status", "until"}:
-                return False
-            guard = _TargetGuard.model_validate(raw)
-            return guard.run_id != closed.run_id and guard.status != "blocked"
-
     async def body(self, run_id: UUID) -> dict | None:
         async with self._transaction() as rows:
             record = await rows.get(RUNS, str(run_id))
