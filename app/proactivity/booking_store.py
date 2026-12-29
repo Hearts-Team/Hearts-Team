@@ -170,21 +170,18 @@ class BookingStore(Store):
         """다시 볼 때가 된 접수. 그사이 일정을 고친 사용자(edited)의 접수는 때가 되지 않아도 돌려준다."""
         with self._engine.connect() as conn:
             now = self._now()
+            ready = receipts.c.review_at <= now
             changed = sa.or_(sa.false(), *(_owned(receipts, owner) for owner in edited))
-            query = (
+            waiting = (
                 sa.select(receipts)
-                .where(
-                    sa.or_(
-                        receipts.c.review_at <= now,
-                        sa.and_(receipts.c.review_at.is_not(None), changed),
-                    ),
-                    receipts.c.expires_at > now,
-                )
+                .where(receipts.c.expires_at > now)
                 .order_by(receipts.c.review_at, receipts.c.event_id)
-                .limit(100)
             )
+            # 고친 일정은 이번에만 표시되므로 때가 된 접수가 밀려 있어도 빠뜨리지 않는다.
+            queries = waiting.where(ready).limit(100), waiting.where(~ready, changed)
             return [
                 (Scope(user_id=r.user_id, assistant_id=r.assistant_id), Receipt.read(r))
+                for query in queries
                 for r in conn.execute(query).mappings()
             ]
 
