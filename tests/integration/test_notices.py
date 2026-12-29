@@ -10,7 +10,7 @@ import pytest
 from app.contracts import NotificationFacts
 from app.contracts.operations import ResourceReadError
 from app.integration import notices
-from app.integration.notices import MAX_SUBJECT, NoticeReading, read_notice
+from app.integration.notices import MAX_SUBJECT, NoticeReading, Unread, read_notice
 from tests.proactivity.test_detection import (
     BROKEN,
     REJECTED,
@@ -97,13 +97,21 @@ def test_any_kind_of_appointment_or_deadline_is_read(text, starts, deadline):
 
 
 def test_a_message_that_need_not_be_read_is_never_sent():
-    for text in ("인증번호 123456을 오늘 15:00까지 입력하세요", "(광고) 내일까지 할인", "잘 지내?"):
-        assert read(text) == (None, [])
+    for text, why in (
+        ("인증번호 123456을 오늘 15:00까지 입력하세요", Unread.IGNORED),
+        ("(광고) 내일까지 할인", Unread.IGNORED),
+        ("(광고) 가상치과 할인", Unread.IGNORED),
+        ("치과 예약이 취소되었습니다", Unread.IGNORED),
+        ("치과 예약이 있습니다", Unread.NO_TIME),
+        ("잘 지내?", Unread.NO_TIME),
+    ):
+        assert read(text) == (why, []), text
 
 
 def test_a_time_that_is_not_in_the_message_is_dropped():
     for starts in (("04-10T15:00", "내일 오후 3시"), ("04-09T15:00", [])):
-        assert read("가상치과입니다. 내일 오후 3시 예약입니다", answer(starts=starts))[0] is None
+        facts, _ = read("가상치과입니다. 내일 오후 3시 예약입니다", answer(starts=starts))
+        assert facts is Unread.NO_TIME
 
 
 def test_the_subject_is_short_and_printable():
@@ -112,9 +120,8 @@ def test_the_subject_is_short_and_printable():
     assert facts.subject.startswith("치과 예약 아주 긴 이름") and facts.subject.isprintable()
     assert len(facts.subject) <= MAX_SUBJECT
     # 지운 자리의 표시만 남으면 무슨 일인지 모르는 것이다.
-    assert (
-        read("내일 오후 3시", answer("[이름]", starts=("04-09T15:00", "내일 오후 3시")))[0] is None
-    )
+    facts, _ = read("내일 오후 3시", answer("[이름]", starts=("04-09T15:00", "내일 오후 3시")))
+    assert facts is Unread.NO_TIME
 
 
 def test_a_wrong_time_does_not_drop_the_other_one():
@@ -130,16 +137,18 @@ def test_a_wrong_time_does_not_drop_the_other_one():
 
 
 @pytest.mark.parametrize(
-    "reading",
+    ("reading", "why"),
     [
-        answer(starts=("04-09T15:00", "내일 오후 3시"), cancelled=True),
-        answer(starts=("04-09T15:00", "내일 오후 3시"), steering=True),
-        answer(None, starts=("04-09T15:00", "내일 오후 3시")),
-        answer(),
+        (answer(starts=("04-09T15:00", "내일 오후 3시"), cancelled=True), Unread.IGNORED),
+        (answer(None, cancelled=True), Unread.IGNORED),
+        (answer(starts=("04-09T15:00", "내일 오후 3시"), steering=True), Unread.IGNORED),
+        (answer(None, starts=("04-09T15:00", "내일 오후 3시")), Unread.NO_TIME),
+        (answer(), Unread.NO_TIME),
     ],
 )
-def test_nothing_to_keep_means_no_facts(reading):
-    assert read("내일 오후 3시 예약", reading)[0] is None
+def test_nothing_to_keep_means_no_facts(reading, why):
+    """취소나 지시는 때를 알 수 없는 안내와 다르다. 이름이 같은 일정에도 잇지 않는다."""
+    assert read("내일 오후 3시 예약", reading)[0] is why
 
 
 def test_the_message_cannot_close_its_own_section():
@@ -157,7 +166,7 @@ def test_an_outage_is_not_the_same_as_nothing_to_do():
 def test_a_message_the_model_refuses_is_dropped_without_logging_it(caplog):
     caplog.set_level("INFO")
     # 짧은 입력은 받아들이므로 이 알림 때문에 거절한 것이다.
-    assert read("내일 오후 3시 비밀 모임", REJECTED, answer())[0] is None
+    assert read("내일 오후 3시 비밀 모임", REJECTED, answer())[0] is Unread.IGNORED
     assert "해석하지 못함" in caplog.text and "비밀 모임" not in caplog.text
 
 

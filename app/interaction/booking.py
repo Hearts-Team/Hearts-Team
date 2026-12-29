@@ -48,8 +48,9 @@ from app.core.logging import RunLog
 from app.core.quota import QuotaSubject
 from app.core.usage import UsageTracker, using
 from app.integration.agenda import Agenda, AgendaConflict, account_id
+from app.integration.notice_text import names_a_plan
 from app.integration.notice_times import may_mean
-from app.integration.notices import read_notice
+from app.integration.notices import Unread, read_notice
 from app.memory.idempotency import PersistentOperationStore
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
 from app.proactivity.reasoning import Proposals
@@ -562,15 +563,21 @@ class Booking:
                         raise
             return tuple(linked)
 
-        items, unsure = await _match(agenda, notice)
+        items, unsure = [], []
+        # 광고나 취소를 알리는 글에 이름이 있다고 그 일정이 겹친다고 알리지 않는다. 취소하면서 새 시각을
+        # 함께 알렸는지는 글에서 읽는다.
+        if notice.calendar_event_id or names_a_plan(notice.excerpt):
+            items, unsure = await _match(agenda, notice)
         if linked := await link(items):
             return linked
-        facts = await read_notice(notice.excerpt, notice.occurred_at)
+        read = await read_notice(notice.excerpt, notice.occurred_at)
+        facts = None if isinstance(read, Unread) else read
         item = await _registered(agenda, facts) if facts else None
         if item and item.inquiry and (linked := await link([item])):
             return linked
         # 적힌 시각이 예약 시각이 아니라 진료 시간이었다. 이름과 날짜로 잇는다.
-        if (facts is None or facts.starts_at is None) and (linked := await link(unsure)):
+        timeless = read is Unread.NO_TIME or (facts is not None and facts.starts_at is None)
+        if timeless and (linked := await link(unsure)):
             return linked
         return (_reading(nid, digest, notice.occurred_at, facts),)
 
