@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime
 from uuid import UUID, uuid4, uuid5
 
+from psycopg import AsyncConnection
 from psycopg import Error as DatabaseError
 from psycopg.types.json import Jsonb
 
@@ -94,6 +95,13 @@ class Agenda:
                 yield agenda
             finally:
                 agenda._transaction = None
+
+    @property
+    def edit_connection(self) -> AsyncConnection:
+        """일정과 함께 잠그는 원본도 edit의 트랜잭션에 참여한다."""
+        if self._transaction is None:
+            raise RuntimeError("Agenda.edit 안에서만 연결을 사용할 수 있습니다.")
+        return self._transaction
 
     async def _rows(self, query: str, *, write: bool = False, **args):
         if self._transaction is not None:

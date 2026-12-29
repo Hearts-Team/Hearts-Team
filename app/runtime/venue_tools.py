@@ -1,0 +1,395 @@
+"""기존 Agent Loop에 추가하는 매장 도구. 조회와 승인 후 다음 행동은 모델이 정한다."""
+
+import json
+from collections.abc import Callable
+from datetime import date, datetime
+from typing import Annotated
+from uuid import UUID, uuid5
+
+from langchain_core.tools import InjectedToolArg, tool
+from psycopg import Error as DatabaseError
+from pydantic import AwareDatetime, Field, PositiveInt
+
+from app.contracts import (
+    Action,
+    Approval,
+    ApprovalField,
+    ApprovalPreview,
+    ApprovalStatus,
+    Clarification,
+    ClarificationAnswer,
+    Task,
+    TaskStatus,
+    ToolOutcome,
+    ToolResult,
+)
+from app.contracts._base import Contract
+from app.contracts.agenda import AgendaEntry
+from app.contracts.interfaces import ActionConflict, Arguments, ToolSpec
+from app.contracts.operations import ResourceReadError
+from app.integration.venues import Book, CalendarPlan, Changed, Offer, Reservation, Source
+
+from .previews import RunPreviews
+from .venue_agenda import agenda_spec
+
+CHAT_ACTIONS = {"remember_preference", "reserve_venue", "save_venue_schedule"}
+
+CAPABILITIES = {
+    "visit_history": "시연 데이터의 결제처와 방문 횟수, 영업 정보를 조회한다.",
+    "venue_availability": "본인 일정에 맞춰 방문 매장의 잔여 좌석과 이동 가능한 시간을 조회한다.",
+    "reserve_venue": "사용자가 고른 매장 한 건을 별도 승인 후 시연 장부에 예약한다.",
+    "venue_reservations": "본인 일정에 연결된 시연 매장의 예약 원본을 조회한다.",
+    "prepare_venue_calendar": "확인된 예약으로 기기 캘린더에 저장할 내용을 제안한다. 기기에서 따로 승인해야 한다.",
+}
+
+RULES = """매장 도구는 시연 자료에만 접근한다. 이 자료를 외부 검색, 전화나 다른 서비스로 보내지 않는다.
+일정 참조는 get_schedule이나 이전 실행에서 확인된 event_ref만 쓴다. 제안 수락은 조사에 대한 동의다.
+이미 알려진 일정과 조건은 다시 묻지 않는다. 방문 이력은 visit_history에서 확인하고 선호와 현재 요청을 반영한다.
+조회할 수 없는 필수 조건이 빠졌을 때만 ask_user로 함께 묻는다. 앞 예약의 인원은 사용자가 바꾸지 않으면 이어 쓸 수 있다.
+후보는 venue_availability가 반환한 시간 중에서 고른다. 이용 시간이 바뀌면 분 단위로 다시 조회한다.
+추천 근거는 실제 방문 횟수나 앞 예약에서의 도보 시간처럼 조회된 사실로 짧게 설명한다.
+예약할 때는 ask_user의 질문에 추천 근거를 넣고 options에는 조회한 label을 그대로 넣는다.
+후보가 하나뿐이어도 보류할 선택지를 둔다. 고른 후보와 일치하는 slot_id에만 승인을 요청한다.
+가능한 후보가 없거나 거절하면 기존 예약은 유지한다. 사용자가 여전히 원할 때만 다른 조건을 제안한다.
+한 실행에서 같은 승인 도구를 두 번 요청할 수 없다. 요청한 계획에 다음 방문이 남아 있다면
+확정한 종료 시각과 이동 시간을 반영해 제안하고 다음 대화에서 이어간다. 새 방문을 임의로 추가하지 않는다.
+예약 성공은 장부에서 확인된 값만 안내한다. 캘린더 미리보기는 실제 저장이나 알림 등록을 뜻하지 않는다."""
+
+
+class _Reserve(Contract):
+    slot_id: UUID
+    offer: Annotated[Offer, InjectedToolArg]
+    action: Annotated[Action, InjectedToolArg]
+
+
+def event_ref(source: Source) -> str:
+    return uuid5(source.round_id, f"{source.event_id}:{source.revision}").hex
+
+
+def payload(data: object) -> tuple[str, ToolOutcome]:
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":")), ToolOutcome.SUCCEEDED
+
+
+def unavailable() -> tuple[str, ToolOutcome]:
+    return "일정이나 매장 원본, 요청 조건을 다시 확인하세요.", ToolOutcome.FAILED
+
+
+def describe(row: Reservation) -> dict:
+    return row.model_dump(mode="json", exclude={"operation_id"})
+
+
+class VenueTools(Contract):
+    """조회한 참조와 승인 대조값만 실행 체크포인트에 남긴다."""
+
+    round_id: UUID
+    chat_only: bool = False
+    confirmed: dict[str, tuple[Reservation, ...]] = Field(default_factory=dict, repr=False)
+    events: dict[str, Source] = Field(default_factory=dict)
+    offers: dict[str, Offer] = Field(default_factory=dict, repr=False)
+    draft: CalendarPlan | None = None
+    draft_source: Source | None = None
+    previous: Source | None = None
+    previous_run_id: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
+    receipt: Reservation | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    def restore(self, saved: "VenueTools") -> None:
+        """그래프를 재개할 때 이미 바인딩한 도구가 같은 시점의 조회값을 사용한다."""
+        if (
+            saved.round_id != self.round_id
+            or saved.previous != self.previous
+            or saved.previous_run_id != self.previous_run_id
+            or saved.chat_only != self.chat_only
+        ):
+            raise ActionConflict("저장한 매장 조회 범위가 다릅니다.")
+        self.confirmed = saved.confirmed
+        self.receipt = saved.receipt
+        self.events = saved.events
+        self.offers = saved.offers
+        self.draft = saved.draft
+        self.draft_source = saved.draft_source
+
+    def bind(self, event: AgendaEntry) -> str:
+        source = Source(round_id=self.round_id, event_id=event.event_id, revision=event.revision)
+        ref = event_ref(source)
+        self.events[ref] = source
+        return ref
+
+    def match(self, action: Action) -> Offer:
+        offer = Offer.model_validate(action.arguments["offer"])
+        key = str(offer.slot_id)
+        if (
+            action.tool_name != "reserve_venue"
+            or action.arguments.get("slot_id") != key
+            or self.offers.get(key) != offer
+            or offer.source.round_id != self.round_id
+        ):
+            raise ActionConflict("승인한 후보와 다릅니다.")
+        return offer
+
+    def specs(
+        self,
+        book: Book,
+        task: Task,
+        run_id: UUID,
+        mode: str,
+        now: Callable[[], datetime],
+        stopped: Callable[[], bool],
+        question: Clarification | None,
+        answer: ClarificationAnswer | None,
+    ) -> list[ToolSpec]:
+        @tool(response_format="content_and_artifact")
+        async def visit_history() -> tuple[str, ToolOutcome]:
+            """과거 거래에서 방문한 시연 매장의 ID, 업종, 방문 횟수, 한국 영업시간과 이용 가능 분을 조회한다."""
+            ledger = await book.read()
+            if not ledger or ledger.round_id != self.round_id:
+                return unavailable()
+            counts = ledger.visits(now())
+            return payload(
+                [
+                    {
+                        **v.model_dump(mode="json", exclude={"occupied", "walk"}),
+                        "visits": counts[v.merchant_id],
+                    }
+                    for v in ledger.venues
+                    if counts[v.merchant_id]
+                ]
+            )
+
+        @tool(response_format="content_and_artifact")
+        async def venue_availability(
+            event_ref: str,
+            party_size: PositiveInt,
+            duration_minutes: PositiveInt,
+            on_date: date | None = None,
+        ) -> tuple[str, ToolOutcome]:
+            """일정 참조, 인원, 이용 시간(분)에 맞는 결제처별 빈 시간과 앞 예약에서 걸어갈 시간을 확인한다. 한국 날짜(YYYY-MM-DD) 생략 시 매장별 첫 가능일을 조회한다."""
+            try:
+                source = self.events[event_ref]
+                ledger, event = await book.current(source)
+                offers = ledger.offers(
+                    source, event, now(), party_size, duration_minutes, on_date=on_date
+                )
+            except (KeyError, Changed, ResourceReadError):
+                return unavailable()
+            rows = []
+            for offer in offers:
+                slot_id = str(offer.slot_id)
+                self.offers[slot_id] = offer
+                rows.append(
+                    {
+                        "slot_id": slot_id,
+                        "label": offer.slot.label,
+                        "merchant_id": offer.slot.merchant_id,
+                        "visits": offer.visits,
+                        "walk_minutes": offer.walk_minutes,
+                    }
+                )
+            return payload(rows)
+
+        @tool(response_format="content_and_artifact")
+        async def venue_reservations(event_ref: str) -> tuple[str, ToolOutcome]:
+            """일정에 연결된 시연 매장 예약 번호·상태·시간·장소·인원을 장부에서 읽는다."""
+            try:
+                source = self.events[event_ref]
+                ledger, _ = await book.current(source)
+                self.confirmed[event_ref] = ledger.rows(source)
+                return payload([describe(r) for r in self.confirmed[event_ref]])
+            except (KeyError, Changed, ResourceReadError):
+                return unavailable()
+
+        @tool(response_format="content_and_artifact")
+        async def prepare_venue_calendar(
+            event_ref: str, reservation_ids: list[UUID], remind_at: AwareDatetime | None = None
+        ) -> tuple[str, ToolOutcome]:
+            """확정된 예약 번호 목록으로 기기 저장 미리보기를 준비한다. 알림은 요청한 미래 시각(시간대 포함) 또는 null. 저장은 기기에서 승인한다."""
+            try:
+                source = self.events[event_ref]
+                ledger, _ = await book.current(source)
+                plan = ledger.plan(source, reservation_ids, remind_at, now())
+            except (KeyError, Changed, ResourceReadError):
+                return unavailable()
+            if self.draft and self.draft != plan:
+                return "이미 다른 미리보기가 준비되어 있습니다.", ToolOutcome.FAILED
+            self.draft, self.draft_source = plan, source
+            return payload(
+                {
+                    "preview": [describe(r) for r in plan.reservations],
+                    "remind_at": plan.remind_at.isoformat() if plan.remind_at else None,
+                    "saved": False,
+                }
+            )
+
+        def prepare(arguments: Arguments) -> Arguments:
+            candidate = self.offers.get(arguments["slot_id"])
+            if not candidate or candidate.slot.starts_at <= now():
+                raise ValueError("매장과 시간을 다시 조회하세요.")
+            if (
+                not question
+                or question.status != "answered"
+                or not answer
+                or not answer.option_id
+                or question.question_id != answer.question_id
+            ):
+                raise ValueError("조회한 매장과 시간을 ask_user 선택지로 제시하세요.")
+            selected = next(
+                (o.label for o in question.preview.options if o.id == answer.option_id), None
+            )
+            if selected != candidate.slot.label or any(
+                other != candidate and other.slot.label == selected
+                for other in self.offers.values()
+            ):
+                raise ValueError("ask_user에서 사용자가 고른 후보의 slot_id만 허용합니다.")
+            return {**arguments, "offer": candidate.model_dump(mode="json")}
+
+        def preview(action: Action) -> ApprovalPreview:
+            slot = self.match(action).slot
+            minutes = (slot.ends_at - slot.starts_at).seconds // 60
+            return ApprovalPreview(
+                title="시연 매장 예약",
+                fields=(
+                    ApprovalField(label="매장", value=slot.merchant),
+                    ApprovalField(label="장소", value=slot.location),
+                    ApprovalField(
+                        label="한국 시간",
+                        value=f"{slot.starts_at:%Y-%m-%d %H:%M}~{slot.ends_at:%H:%M}",
+                    ),
+                    ApprovalField(
+                        label="인원과 이용 시간", value=f"{slot.party_size}명 · {minutes}분"
+                    ),
+                ),
+                notice="시연 장부에 이 예약 한 건만 등록합니다.",
+                approve_label="한 곳 예약하기",
+            )
+
+        async def recover(action: Action) -> ToolResult:
+            offer = self.match(action)
+            if action.scope != task.scope or action.task_id != task.task_id:
+                raise ActionConflict("다른 실행의 예약입니다.")
+            try:
+                ledger, _ = await book.current(offer.source)
+                row = ledger.verified(offer, action.operation_id)
+                if self.chat_only:
+                    self.receipt = row
+            except (Changed, ResourceReadError):
+                return ToolResult(operation_id=action.operation_id, outcome=ToolOutcome.UNKNOWN)
+            return ToolResult(
+                operation_id=action.operation_id, outcome=ToolOutcome.SUCCEEDED, data=describe(row)
+            )
+
+        @tool(args_schema=_Reserve)
+        async def reserve_venue(slot_id: UUID, *, offer: Offer, action: Action) -> ToolResult:
+            """사용자가 선택한 slot_id 한 건의 승인을 요청하고 승인 후 시연 매장 장부에 등록해 재조회한다."""
+            if (
+                action.scope != task.scope
+                or action.task_id != task.task_id
+                or self.match(action) != offer
+                or offer.slot_id != slot_id
+            ):
+                raise ActionConflict("승인 범위가 다릅니다.")
+            try:
+                await book.reserve(
+                    offer, action.operation_id, now, stopped, run_id=run_id, mode=mode
+                )
+            except Changed:
+                return ToolResult(
+                    operation_id=action.operation_id,
+                    outcome=ToolOutcome.FAILED,
+                    error="약속 또는 좌석이 달라졌거나 요청을 중단했습니다.",
+                )
+            return await recover(action)
+
+        return [
+            ToolSpec(tool=visit_history, needs_approval=False, display_name="결제처 조회"),
+            ToolSpec(tool=venue_availability, needs_approval=False, display_name="매장 좌석 확인"),
+            ToolSpec(tool=venue_reservations, needs_approval=False, display_name="매장 장부 조회"),
+            agenda_spec(self, book, task, now, stopped)
+            if self.chat_only
+            else ToolSpec(
+                tool=prepare_venue_calendar, needs_approval=False, display_name="캘린더 미리보기"
+            ),
+            ToolSpec(
+                tool=reserve_venue,
+                needs_approval=True,
+                display_name="시연 매장 예약",
+                prepare=prepare,
+                preview=preview,
+                recover=recover,
+                retry_on_unknown=False,
+            ),
+        ]
+
+    async def publish(
+        self, book: Book, approval: Approval | None, run_id: UUID, mode: str, now: datetime
+    ) -> tuple[CalendarPlan | None, bool]:
+        """도구가 실제로 만든 결과만 노출한다. 대화 내용이나 다음 도구를 결정하지 않는다."""
+        if self.draft and self.draft_source:
+            await book.remember(self.draft_source, run_id, mode, now, self.draft)
+            return self.draft, False
+        if not approval and not self.receipt and self.previous and self.previous_run_id:
+            # 예약을 조회하고 요청 조건을 조율한 대화에서도 검증한 원본만 이어간다.
+            if rows := self.confirmed.get(event_ref(self.previous)):
+                try:
+                    await book.carry_over(
+                        self.previous_run_id, run_id, self.previous, rows, mode, now
+                    )
+                except (Changed, ResourceReadError, DatabaseError, TimeoutError, ConnectionError):
+                    return None, False
+                return None, True
+        if not approval or approval.action.tool_name != "reserve_venue":
+            return None, bool(self.receipt)
+        offer = self.match(approval.action)
+        self.receipt = None
+        try:
+            ledger, _ = await book.current(offer.source)
+            if approval.status == ApprovalStatus.APPROVED:
+                try:
+                    self.receipt = ledger.verified(offer, approval.action.operation_id)
+                    return None, True
+                except Changed:
+                    if ledger.rows(offer.source) != offer.previous:
+                        return None, False
+            if offer.previous and ledger.rows(offer.source) == offer.previous:
+                await book.remember(offer.source, run_id, mode, now)
+                return None, True
+        except (Changed, ResourceReadError, DatabaseError, TimeoutError, ConnectionError):
+            # 이어가기 확인 실패로 이미 처리한 승인·거절 결과를 덮거나 다시 예약하지 않는다.
+            return None, False
+        return None, False
+
+    def with_booking(self, message: str) -> str:
+        if row := self.receipt:
+            return f"{row.label} · {row.location}\n예약 번호 {row.reservation_id} · {row.status}\n\n{message}"
+        return message
+
+    def chat_receipt(self, approval: Approval | None, previews: RunPreviews) -> str | None:
+        decision = self._decision(approval, previews)
+        if not decision:
+            return None
+        return self.with_booking(decision)
+
+    def _decision(self, approval: Approval | None, previews: RunPreviews) -> str | None:
+        """모델이 쓴 완료 문구와 무관하게 기존 승인 결정과 도구의 실제 결과를 표시한다."""
+        if not approval or approval.action.tool_name not in CHAT_ACTIONS:
+            return None
+        preview = previews.result(
+            TaskStatus.COMPLETED,
+            approval.status,
+            unknown=approval.recovery_reason == "unknown_outcome",
+        )
+        if approval.status in (ApprovalStatus.REJECTED, ApprovalStatus.EXPIRED):
+            return preview.notice
+        card = approval.preview
+        field = previews.calls.get(previews.approval_call)
+        if not field or not card or approval.status != ApprovalStatus.APPROVED:
+            return preview.notice or "처리 결과를 확인하지 못했습니다."
+        summary = f"{field.label} · {field.value}"
+        if field.outcome != ToolOutcome.SUCCEEDED:
+            return summary
+        if approval.action.tool_name == "reserve_venue":
+            row = self.receipt
+            if not row or row.operation_id != approval.action.operation_id:
+                return f"{field.label} · 장부 확인이 필요합니다. 다시 예약하지 말고 예약 내역을 조회하세요."
+            return summary
+        if approval.action.tool_name == "save_venue_schedule":
+            return "\n".join([summary, *(f.value for f in card.fields), card.notice or ""])
+        return summary

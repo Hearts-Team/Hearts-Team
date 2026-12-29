@@ -59,6 +59,36 @@ def test_route_uses_current_text_and_optional_previous_request(routing, api, mon
     assert client.get("/api/config", headers=headers).json()["mobile_use"]["routing"]
 
 
+@pytest.mark.parametrize(
+    "text,app",
+    [
+        ("이번 토요일 내 일정 알려줘", ""),
+        ("두 예약을 캘린더에 넣고 내일 오전 9시에 알려 줘.", ""),
+        ("테스트 달력 앱을 열어서 다음 달 화면으로 넘겨 줘.", "테스트 달력"),
+    ],
+)
+def test_route_distinguishes_hearts_tools_and_external_apps(routing, api, monkeypatch, text, app):
+    client, headers = routing
+    sent, replies = api
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    result = dict(
+        kind="device" if app else "chat",
+        app=app,
+        goal=text if app else "",
+        cart_quantity=None,
+        message="",
+    )
+    replies.append(response(call("RouteChoice", **result)))
+    body = {"message": text}
+    routed = client.post(PATH, headers=headers, json=body)
+    assert routed.raise_for_status().json() == result
+    (request,) = sent
+    assert json.loads(request["input"][-1]["content"]) == body
+    rules = json.dumps(request["input"][:-1], ensure_ascii=False)
+    assert "본인 일정 조회" in rules and "예약을 캘린더에 저장" in rules
+    assert "특정 외부 앱" in rules
+
+
 def test_no_screen_or_action_on_invalid_route(routing, monkeypatch):
     client, headers = routing
     body = {"message": "가상의 기기 명령"}
