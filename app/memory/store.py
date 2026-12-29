@@ -5,6 +5,7 @@ import hashlib
 from collections.abc import Collection, Iterable
 from contextlib import nullcontext
 from datetime import UTC, datetime
+from functools import partial
 from typing import NamedTuple, Self
 from uuid import UUID, uuid4, uuid5
 from weakref import WeakValueDictionary
@@ -13,8 +14,9 @@ from langgraph.store.base import BaseStore, GetOp, PutOp
 from langgraph.store.postgres.aio import AsyncPostgresStore
 from psycopg import AsyncConnection
 from psycopg.rows import tuple_row
-from psycopg.types.json import Jsonb
+from psycopg.types.json import Jsonb, set_json_loads
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError, model_validator
+from pydantic_core import from_json
 
 from app.contracts import Memory, Scope
 
@@ -26,6 +28,7 @@ SENSITIVE = "sensitive:"
 # 처리 중인 요청의 표시. 처리를 마친 표시와 해시가 다르고, 처리를 마치면 지운다.
 STARTED = ":start"
 FORGETTING = ":forget"
+_load_memory_json = partial(from_json, cache_strings=False)
 
 
 class SensitiveConsent(BaseModel):
@@ -257,7 +260,12 @@ class MemoryStore:
             if keys is None:
                 # 한 메시지의 기억은 created_at이 같다. 저장한 순서가 말한 순서다.
                 query += "ORDER BY created_at, updated_at"
-            async with pool.connection() as conn, conn.cursor(row_factory=tuple_row) as cursor:
+            async with (
+                pool.connection() as conn,
+                conn.cursor(row_factory=tuple_row, binary=True) as cursor,
+            ):
+                # 기억의 문자열이 캐시에 남지 않도록 이 조회 커서에만 디코더를 지정한다.
+                set_json_loads(_load_memory_json, context=cursor)
                 await cursor.execute(query, args)
                 return await cursor.fetchall()
 
