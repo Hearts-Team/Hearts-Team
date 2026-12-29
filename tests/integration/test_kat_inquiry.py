@@ -79,6 +79,9 @@ def test_inquiry_uses_separate_agent_and_only_structured_report():
     }
     assert fields["alternatives"]["type"] == "array"
     assert fields["alternatives"]["items"] == {"type": "string"}
+    # 수신부는 한국 시각만 받는다. 지시문이 이를 알리지 않으면 답을 받고도 잃는다.
+    prompt = api.agents[1]["prompt"]
+    assert "+09:00처럼 날짜와 한국 시간대를 붙여" in prompt and "400으로 답하면" in prompt
     operation = uuid4()
     spec = CallSpec(phone_number="0200000000", objective="가능한 시간만 문의")
     asyncio.run(client.make_phone_call(group, channel, inquiry, operation, spec))

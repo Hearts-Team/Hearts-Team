@@ -35,6 +35,11 @@ if TYPE_CHECKING:
     from .check_requests import CheckInputs
 
 
+# (지금 문구, 이전 문구). 종료 기록은 문구까지 다시 대조하므로, 그냥 바꾸면 배포 전에 끝난 실행이
+# 격리된다. 실행의 보관 기한은 2시간이다. 배포하고 그만큼 지나면 이전 문구를 지워도 된다.
+_REWORDED = (("지금은 전화를 걸 수 없어요.", "승인한 방식으로 전화할 수 없어요."),)
+
+
 class Projection(BaseModel, extra="forbid", frozen=True):
     result: TaskResult
     booking: BookingResult | None
@@ -265,6 +270,15 @@ def _booking(state: CheckRef, inputs: "CheckInputs | None") -> BookingResult | N
     return unknown
 
 
+def _as_saved(state: CheckRef, message: str) -> str:
+    """문구를 고치기 전에 끝난 실행에는 그때 저장한 문구를 쓴다. 다른 문구는 인정하지 않는다."""
+    if isinstance(state, ClosedCheck) and state.result:
+        for current, before in _REWORDED:
+            if message.replace(current, before) == state.result.message:
+                return state.result.message
+    return message
+
+
 def _review(
     state: CheckRef,
     booking: BookingResult | None,
@@ -360,7 +374,6 @@ def project_result(
                 "stale": " 조건이 달라져 다시 전화하지 않았어요.",
                 "followup_revoked": " 다시 전화하지 않았어요. " + ACCESS_GUIDANCE,
             }.get(reason, " 다시 전화하지 않았어요." if _not_dialed(execution) else "")
-        booking = booking.model_copy(update={"summary": message})
     else:
         if reason in ("resolved", "unsupported", "call_unsupported"):
             status = TaskStatus.COMPLETED
@@ -376,13 +389,17 @@ def project_result(
             cause = {
                 "expired": "발신 기한이 지났어요.",
                 "target_changed": "전화할 대상이 달라졌어요.",
-                "unsupported": "승인한 방식으로 전화할 수 없어요.",
+                # KAT나 일정을 잠시 읽지 못한 경우도 여기로 온다. 계속 불가능한 것처럼 말하지 않는다.
+                "unsupported": "지금은 전화를 걸 수 없어요.",
                 "denied": "발신이 허용되지 않았어요.",
                 "stopped": "발신 전에 중단했어요.",
             }.get(evidence.reason if evidence else None, "발신 조건을 확인할 수 없었어요.")
             message = (
                 "실행을 중단했어요." if cancelled else cause
             ) + " 전화하거나 일정을 바꾸지 않았어요."
+    message = _as_saved(state, message)
+    if booking:
+        booking = booking.model_copy(update={"summary": message})
     return Projection(
         result=TaskResult(task_id=state.task_id, status=status, message=message),
         booking=booking,

@@ -29,6 +29,7 @@ from .test_bedrock import response as bedrock_response
 from .test_booking_inquiries import (
     NUMBER,
     _device,
+    _korean,
     _notice,
     _outcome,
     _plan,
@@ -352,7 +353,7 @@ def test_choosing_only_the_inquiry_never_confirms(proxy, kat, api, listed):
         assert kat.dials[0]["inputs"]["objective"] == "예약 가능한 시간만 문의합니다."
         assert visit.report(kat) == 400
         operation = kat.dials[0]["inputs"]["operationId"]
-        slot = visit.view["approval"]["allowed_windows"][0]["start"]
+        slot = _korean(visit.view["approval"]["allowed_windows"][0]["start"])
         answer = {"operationId": operation, "outcome": "ANSWERED", "alternatives": [slot]}
         headers, _ = sample_report(operation)
         assert client.post("/kat/result", headers=headers, json=answer).status_code == 200
@@ -378,7 +379,7 @@ def test_number_removed_after_approval_is_not_dialled(proxy, kat, api, listed, m
         closed = visit.closed()
         assert closed["status"] == "failed" and not closed.get("booking_result")
         assert closed["message"] == (
-            "승인한 방식으로 전화할 수 없어요. 전화하거나 일정을 바꾸지 않았어요."
+            "지금은 전화를 걸 수 없어요. 전화하거나 일정을 바꾸지 않았어요."
         )
         assert not kat.dials
 
