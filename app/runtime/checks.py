@@ -269,13 +269,22 @@ def booking_objective(
     if "confirm_within_limits" not in options:
         return "한 번 전화해 가능한 시간만 묻습니다. 개인정보를 제공하거나 예약과 일정을 변경하지 않습니다."
     action = "예약 변경" if reschedule else "신규 예약"
-    period = f"{duration}분 전체가 허용 시간 안에 들면" if duration else "허용 시간 안에서"
-    text = f"한 번 전화해 {period} {action} 한 건을 바로 확정합니다."
-    if calendar:
-        text += "변경이 확인되면 기존 일정 한 건도 옮깁니다."
+    # 길이를 모르면 시작만 대조할 수 있다. 예약 전체가 허용 시간에 든다고 약속하지 않는다.
+    period = f"{duration}분 전체가 허용 시간 안에 들면" if duration else "허용 시간 안에 시작하는"
+    text = [f"한 번 전화해 {period} {action} 한 건을 바로 확정합니다."]
+    if reschedule:
+        text.append("어떤 예약인지 확인하려고 상대에게 기존 예약 시각을 알립니다.")
+        text.append(
+            "변경이 확인되면 기존 일정 한 건도 옮깁니다."
+            if calendar
+            else "캘린더 일정은 바꾸지 않습니다."
+        )
     if "inquire_only" in options:
-        text += "문의만 선택하면 한 번 전화해 시간만 묻고 개인정보를 제공하거나 예약과 일정을 변경하지 않습니다."
-    return text
+        text.append(
+            "문의만 선택하면 한 번 전화해 시간만 묻고 "
+            "개인정보를 제공하거나 예약과 일정을 변경하지 않습니다."
+        )
+    return " ".join(text)
 
 
 class ApprovalCandidate(Contract, frozen=True):
