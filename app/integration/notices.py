@@ -25,7 +25,7 @@ from app.proactivity.detection import (
     ask,
 )
 
-from .notice_text import LABELS, names_a_plan, prepare
+from .notice_text import LABELS, names_a_plan, prepare, says_booked
 from .notice_times import SEOUL, confirm
 
 logger = logging.getLogger(__name__)
@@ -114,6 +114,9 @@ async def read_notice(
     subject = _name(reading.subject or "")
     starts = confirm(reading.starts, reading.starts_words, sent, received)
     deadline = confirm(reading.deadline, reading.deadline_words, sent, received, deadline=True)
+    if starts and deadline and starts < deadline and says_booked(sent):
+        # 기한 전에 가기로 이미 예약했다. 접수 기간처럼 시작과 끝을 적은 글이면 기한을 남긴다.
+        deadline = None
     if not subject or (starts is None and deadline is None):
         return Unread.NO_TIME
     return NotificationFacts(subject=subject, starts_at=starts, deadline=deadline)

@@ -7,7 +7,7 @@ import secrets
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta, timezone
 from time import monotonic_ns
-from typing import Annotated, Literal
+from typing import Annotated, Literal, NoReturn
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -829,38 +829,64 @@ class PhoneService:
         if not secret or not secrets.compare_digest(
             request.headers.get("authorization", "").encode(), f"Bearer {secret}".encode()
         ):
-            raise HTTPException(401, "결과 인증 실패")
+            _reject(401, "결과 인증 실패", "auth")
         received = datetime.now(UTC)
         try:
             report = _REPORT.validate_json(await request.body())
+        except ValidationError as exc:
+            _reject(400, "결과 형식 오류", "format " + _format_reason(exc))
         except ValueError:
-            raise HTTPException(400, "결과 형식 오류") from None
+            _reject(400, "결과 형식 오류", "format json")
         call = self.calls.get(report.operationId)
         history = request.headers.get("x-zerocall-call-id")
         key = request.headers.get("idempotency-key")
-        if not call or not history or not history.strip() or not key or not key.strip():
-            raise HTTPException(404, "일치하는 통화가 없습니다.")
+        if not call:
+            _reject(404, "일치하는 통화가 없습니다.", "call")
+        if not history or not history.strip() or not key or not key.strip():
+            _reject(404, "일치하는 통화가 없습니다.", "headers")
         if not issubclass(call.report_type, type(report)):
-            raise HTTPException(400, "통화 유형과 다른 결과입니다.")
+            _reject(400, "통화 유형과 다른 결과입니다.", "type")
         if isinstance(report, InquiryPayload) and not all(map(_in_korea, report.alternatives)):
             # 받을 때만 막는다. 저장 형식까지 좁히면 이미 저장한 보고를 읽지 못해 서버가 켜지지 않는다.
-            raise HTTPException(400, "한국 시간대의 시각만 허용합니다.")
+            _reject(400, "한국 시간대의 시각만 허용합니다.", "timezone")
         if call.inquiry is not None:
             report = call.report_type(**report.model_dump(), request_key=key)
         async with call._lock:
             if not call.agent or request.headers.get("x-zerocall-agent-id") != str(call.agent):
-                raise HTTPException(404, "일치하는 통화가 없습니다.")
+                _reject(404, "일치하는 통화가 없습니다.", "agent")
             known_history = call.receipt.callHistoryId if call.receipt else None
             if known_history and known_history != history:
-                raise HTTPException(404, "일치하는 통화가 없습니다.")
-            await self._require_live(call, check_report=True)
+                _reject(404, "일치하는 통화가 없습니다.", "history")
+            try:
+                await self._require_live(call, check_report=True)
+            except HTTPException as exc:
+                logger.warning("KAT 결과 거절 %s (expired)", exc.status_code)
+                raise
             if call.report is None:
                 confirming = isinstance(report, ConfirmReport)
                 await self._save_report(call, report, history, received if confirming else None)
             if call.report != report or call.history_id != history:
                 await self._note_conflict(call, report, history)
-                raise HTTPException(409, "이미 결과를 받았습니다.")
+                _reject(409, "이미 결과를 받았습니다.", "conflict")
         return {"ok": True}
+
+
+def _reject(status: int, detail: str, reason: str) -> NoReturn:
+    # 서버 접속 기록을 끄므로 KAT가 결과를 못 남긴 이유는 여기서만 알 수 있다.
+    # 이유 분류와 항목 이름만 남기고 보고 값, 헤더, 통화·작업 ID는 남기지 않는다.
+    logger.warning("KAT 결과 거절 %s (%s)", status, reason)
+    raise HTTPException(status, detail)
+
+
+def _format_reason(exc: ValidationError) -> str:
+    # 위치는 모델·항목 이름과 목록 순번뿐이다. 오류 문구는 입력값을 담을 수 있어 종류만 쓴다.
+    parts = []
+    for error in exc.errors(include_input=False, include_url=False):
+        loc = ".".join(str(part) for part in error["loc"])
+        item = f"{loc[:60]}:{error['type']}"
+        if item not in parts:
+            parts.append(item)
+    return ", ".join(parts[:8]) or "unknown"
 
 
 def check_call(arguments: Arguments) -> Arguments:
