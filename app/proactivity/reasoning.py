@@ -452,7 +452,12 @@ class Proposals:
         return datetime.combine(at.date(), OFFICE_OPENS, USER_TIMEZONE)
 
     async def evaluate_calendar(
-        self, event: Event, calendar: CalendarSnapshot | None, *, until: datetime
+        self,
+        event: Event,
+        calendar: CalendarSnapshot | None,
+        *,
+        until: datetime,
+        announce: bool = True,
     ) -> Proposal | None:
         """직접 등록한 항목의 소유권·시각·버전을 사용한다. 같은 제목이어도 ID가 다르면 다른 일정이다."""
         facts = NotificationFacts.model_validate(event.payload)
@@ -487,7 +492,7 @@ class Proposals:
             if not facts.deadline or facts.deadline <= now or self.review_at(facts, until):
                 return None
             decision = Decision(deadline=facts.deadline)
-        return await self._offer(event, facts, decision, by_id=True, until=until)
+        return await self._offer(event, facts, decision, by_id=True, until=until, announce=announce)
 
     async def _offer(
         self,
@@ -497,6 +502,7 @@ class Proposals:
         *,
         by_id: bool = False,
         until: datetime | None = None,
+        announce: bool = True,
     ) -> Proposal | None:
         while True:
             # 비교하는 동안 LLM을 기다릴 수 있어 사용자의 다른 소식을 막지 않는다. 대신 저장할 때
@@ -540,7 +546,9 @@ class Proposals:
             if not all(_may_offer_again(record, now) for record in earlier):
                 return None
             record = _continue(draft, earlier)
-            if await asyncio.to_thread(self._store.offer, event.scope, record, related):
+            if await asyncio.to_thread(
+                self._store.offer, event.scope, record, related, announce=announce
+            ):
                 return record.saved.proposal
 
     async def get_proposal(self, scope: Scope, proposal_id: UUID) -> Proposal:
