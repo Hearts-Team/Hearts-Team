@@ -227,6 +227,71 @@ def test_refused_push_waits_as_told_but_never_past_expiry(pair, failure, wait, m
     assert first.store.devices(owner)[0].push_token == TOKEN
 
 
+REJECTED = SendFailed(400, "DeviceTokenNotForTopic", "rejected")
+OUTAGE = SendFailed(503, "ServiceUnavailable", least=timedelta(minutes=15))
+
+
+@pytest.mark.parametrize("failure", [REJECTED, OUTAGE])
+@pytest.mark.parametrize("change", ["replaced", "while sending", "logged in again", "lent"])
+def test_new_token_receives_what_the_old_one_could_not(pair, failure, change):
+    owner, installation, _, clock, first, second = pair
+    start, calls = clock.now, []
+
+    def register_new_token():
+        if change == "logged in again":
+            second.store.unregister_device(owner, installation)
+        new = DeviceRegistration(platform="ios", push_token=OTHER)
+        if change == "lent":
+            # 다른 사람이 새 토큰으로 로그인했다가 원래 사용자가 돌아왔다.
+            friend = Scope(user_id=uuid4(), assistant_id=uuid4())
+            second.store.register_device(friend, installation, new)
+        second.store.register_device(owner, installation, new)
+
+    async def send(token, notice):
+        calls.append((token, (clock.now - start).total_seconds()))
+        if token == TOKEN:
+            if change == "while sending":
+                register_new_token()
+                # 앞의 전송이 끝나기 전에는 새 토큰으로도 보내지 않는다.
+                await second._flush()
+                assert len(calls) == 1
+            raise failure
+
+    first.senders = second.senders = {"ios": SimpleNamespace(send=send)}
+
+    async def scenario():
+        await first._flush()
+        clock.now += timedelta(seconds=10)
+        if change != "while sending":
+            register_new_token()
+        for _ in range(3):
+            await first._flush()
+            await second._flush()
+            clock.now += timedelta(seconds=40)
+
+    asyncio.run(scenario())
+    assert calls == [(TOKEN, 0), (OTHER, 10)]
+    assert not first.store.unsent_pushes()
+
+
+def test_registering_the_same_token_does_not_retry_a_rejected_push(pair):
+    owner, installation, _, clock, first, second = pair
+    calls = []
+
+    async def send(token, notice):
+        calls.append(token)
+        raise REJECTED
+
+    first.senders = second.senders = {"ios": SimpleNamespace(send=send)}
+    asyncio.run(first._flush())
+    clock.now += timedelta(minutes=5)
+    second.store.register_device(
+        owner, installation, DeviceRegistration(platform="ios", push_token=TOKEN)
+    )
+    asyncio.run(second._flush())
+    assert calls == [TOKEN]
+
+
 def test_wrong_setting_pauses_only_its_platform_until_restart(pair, monkeypatch, caplog):
     owner, _, _, clock, first, second = pair
     now = 1000.0

@@ -90,7 +90,7 @@ PostgreSQL을 사용하면 서버 재시작 후 저장된 결과로 같은 실�
 | `invalid` | 등록이 해제됐거나 잘못된 기기 토큰 | 토큰을 지운다. |
 | `unknown` | 시간 초과, 연결 끊김, 읽을 수 없는 성공 응답 | 맡은 시각에서 30초 뒤에 다시 보낸다. |
 
-간격은 알림을 맡은 뒤 지난 시간으로 정하므로 서버를 다시 켜도 이어진다. 늦게 등록한 기기는 첫 실패부터 길게 기다릴 수 있다. 기준은 [APNs](https://developer.apple.com/documentation/usernotifications/handling-notification-responses-from-apns)와 [FCM](https://firebase.google.com/docs/cloud-messaging/scale-fcm) 문서를 따른다.
+간격은 알림을 맡은 뒤 지난 시간으로 정하므로 서버를 다시 켜도 이어진다. 늦게 등록한 기기는 첫 실패부터 길게 기다릴 수 있다. 앱이 새 토큰을 등록하거나 다시 로그인하면 `retry`와 `rejected`로 미룬 알림을 바로 다시 보낸다. 같은 토큰을 다시 등록하는 것만으로는 앞당기지 않는다. 기준은 [APNs](https://developer.apple.com/documentation/usernotifications/handling-notification-responses-from-apns)와 [FCM](https://firebase.google.com/docs/cloud-messaging/scale-fcm) 문서를 따른다.
 
 ## 공용 개발 서버에 처음 적용할 때
 
