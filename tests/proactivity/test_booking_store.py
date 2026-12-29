@@ -8,7 +8,7 @@ import sqlalchemy as sa
 
 from app.contracts import NotificationFacts, Proposal, Scope, TimeWindow
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
-from app.proactivity.store import metadata, receipts
+from app.proactivity.store import ProposalRecord, StoredProposal, metadata, receipts
 
 from .conftest import NOW
 
@@ -111,3 +111,26 @@ def test_a_registered_plan_is_saved_as_before(store):
     assert store.prepare_offer(ME, item, changed)
     assert saved(store)["original"] is None and set(saved(store)) == {"original", "windows"}
     assert store.receive(ME, item.notification_id)[0].periods == changed
+
+
+@pytest.mark.parametrize("state", ["valid", "expired", "accepted", "uncertain", "resolved"])
+def test_a_problem_is_free_again_only_when_nobody_answered(store, state):
+    """답하지 않은 채 기간만 지났으면 아직 돕지 못한 일이므로 다시 제안할 수 있다."""
+    number, problem = uuid4(), uuid4()
+    proposal = Proposal(
+        proposal_id=number, kind="schedule_conflict", message="가상 제안", expires_at=WINDOW.start
+    )
+    saved = StoredProposal(proposal, uuid4(), None, None, None)
+    record = ProposalRecord(
+        saved, problem, starts_at=WINDOW.end, reference_until=NOW + timedelta(days=1)
+    )
+    assert store.offer(ME, record, [])
+    if state in ("accepted", "uncertain"):
+        assert store.hold_problem(ME, number, problem, state) == "held"
+    elif state == "resolved":
+        assert store.resolve_proposal(ME, number)
+    if state != "valid":
+        store._now = lambda: WINDOW.start
+    found = [one.saved.proposal.proposal_id for one in store.taken(ME)]
+    assert found == ([] if state == "expired" else [number])
+    assert store.taken(Scope(user_id=uuid4(), assistant_id=ME.assistant_id)) == []

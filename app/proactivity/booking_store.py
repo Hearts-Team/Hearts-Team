@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta
 from random import uniform
+from typing import get_args
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
@@ -9,17 +10,20 @@ from pydantic import AwareDatetime
 
 from app.contracts import NotificationFacts, Scope, TimeWindow
 from app.contracts._base import Contract
+from app.contracts.proactivity import HoldReason
 
 from .state import _same_deadline
 from .store import (
     CLAIM_TIME,
     Device,
+    ProposalRecord,
     Store,
     StoredProposal,
     StoredPush,
     _insert,
     _owned,
     _owner,
+    _record,
     accepted_devices,
     device_claims,
     devices,
@@ -258,6 +262,19 @@ class BookingStore(Store):
             query = query.where(r.event_id.in_(events))
         with self._engine.connect() as conn:
             return conn.execute(query.order_by(p.proposal_id)).mappings().all()
+
+    def taken(self, owner: Scope) -> list[ProposalRecord]:
+        """예약 제안이 맡은 일. 다른 경로로 또 제안하지 않게 할 때 읽는다.
+
+        답하지 않은 채 기간만 지난 제안은 뺀다. 아직 돕지 못한 일이라 다시 제안할 수 있다.
+        """
+        p = proposals.c
+        answered = sa.or_(p.hold.in_(get_args(HoldReason)), p.resolved_at.is_not(None))
+        query = sa.select(proposals).where(
+            _owned(proposals, owner), sa.or_(p.expires_at > self._now(), answered)
+        )
+        with self._engine.connect() as conn:
+            return [_record(row) for row in conn.execute(query).mappings()]
 
     def claim(self, item: StoredPush, device: Device) -> tuple[UUID, datetime] | None:
         """전송 직전의 등록과 접수 상태를 확인한다. 전송 중에는 DB 잠금을 잡지 않는다."""
