@@ -231,6 +231,10 @@ for request_key, support_key in [("inquiry_call", "inquiry_support"), ("approved
 - **Integration과 Memory:** 실제 개인정보를 쓰기 전 수집 대상과 기기 내 필터, 발췌의 외부 전송과 폐기, 계정 연결과 해제, 승인 기록의 보관 기간을 합의한다. 구현 PR에서 [개인정보 처리 현황](privacy.md)을 갱신한다.
 
 
+## Android 예약 알림
+
+기기에서 사용자가 허용한 문자 알림의 예약 종류와 시각만 추린다. `hearts-android-v1.messages`로 보내고 원문·발신자·알림 제목은 보내지 않는다. 푸시 토큰 없이도 기기 등록과 제안함 조회가 가능하다. 아래 iPhone과 같은 두 가지 발췌 형식을 사용한다.
+
 ## iPhone 예약 알림
 
 1. 동의한 설치 ID와 증가하는 순번으로 기기를 등록한다. 토큰은 선택 항목이다. APNs 사용 시 개발 서명에는 sandbox를 지정한다. 발송 범주는 hearts.booking.proposal, hearts.booking.approval, hearts.booking.result다.
