@@ -51,7 +51,7 @@ class ExecutionProviders:
     # Interaction이 접수 후 pending을 먼저 반환하기로 한 구성에서만 사용한다.
     recheck_pending_before_close: bool = False
     # 원래 통화가 끝나고 보고를 읽을 수 있을 때 돌아온다. 결과나 발신·쓰기 권한은 주지 않는다.
-    # 지정하면 위 재조회를 켜고, 최소 간격 대신 이때까지 기다린다. 그동안 실행 자리는 비워 둔다.
+    # 지정하면 위 재조회를 켜고, 최소 간격 이후 보고를 기다린다. 그동안 실행 자리는 비워 둔다.
     wait_report: Callable[[Action], Awaitable[None]] | None = None
 
 
@@ -412,6 +412,15 @@ class CheckExecution:
         self.candidate = self.state.candidate
         self.grant = self.state.grant
         self._direct_phone_result = False
+        # 이미 접수한 통화의 보고 대기·조회 중 재시작했다면 종료 후 조회로만 이어 간다.
+        phone = self.state.phone
+        self.report_only = bool(
+            self.grant.calendar
+            and not self.state.calendar
+            and phone.dispatch == "sent"
+            and phone.evidence
+            and phone.evidence.report == "pending"
+        )
 
     @property
     def state(self) -> ExecutionState:
@@ -438,6 +447,7 @@ class CheckExecution:
         return bool(
             promise
             and now < promise.send_before
+            and not self.report_only
             and not self.stopped()
             and not self.state.calendar
             and not self.state.repair_entered
@@ -447,7 +457,13 @@ class CheckExecution:
         """이번 모델 호출에 보여 줄 명세만 고른다. 요청 시 원본과 실행권은 다시 검사한다."""
         phone = self.state.phone
         report = phone.evidence
-        if self.stopped() or self.state.calendar or not report or not phone.observed_at:
+        if (
+            self.report_only
+            or self.stopped()
+            or self.state.calendar
+            or not report
+            or not phone.observed_at
+        ):
             return None
         now = self.run.now()
         promise = self.grant.calendar
@@ -909,6 +925,9 @@ class CheckExecution:
                 and not self.stopped()
             ):
                 await self._recheck_pending(action)
+                self.report_only = (
+                    not self.run.active or self.run.now() >= self.grant.calendar.send_before
+                )
         phone = self.state.phone
         evidence = phone.evidence
         facts = evidence.for_model() if evidence else {"effect": "unknown"}
@@ -916,7 +935,7 @@ class CheckExecution:
             action, entered_at=phone.entered_at, observed_at=phone.observed_at
         )
         facts["verified_window"] = window.model_dump(mode="json") if window else None
-        facts["calendar_pending"] = bool(window and self.grant.calendar)
+        facts["calendar_pending"] = bool(window and self.grant.calendar and not self.report_only)
         facts["needs_review"] = bool(
             not evidence
             or (
@@ -927,17 +946,17 @@ class CheckExecution:
                 )
             )
         )
-        facts["followup_blocked"] = self.stopped()
+        facts["followup_blocked"] = self.report_only or self.stopped()
         return facts
 
     async def _recheck_pending(self, action: Action) -> None:
-        """일정 반영 여지가 남은 열린 실행에서만 원래 발신을 한 번 조회한다."""
+        """일정 반영을 위한 재개와 원래 발신의 결과 조회에 각각의 마감을 적용한다."""
         run = self.run
         phone = self.state.phone
         policy = phone.recheck
         if not policy or phone.reads >= policy.max_attempts:
             return
-        until = min(policy.available_until, self.grant.calendar.send_before)
+        until = policy.available_until
         if policy.min_interval_seconds >= (until - phone.observed_at).total_seconds():
             return
         due = phone.observed_at + timedelta(seconds=policy.min_interval_seconds)
@@ -950,17 +969,34 @@ class CheckExecution:
         until = min(until, expires_at)
         if due >= until or run.now() >= until or self.stopped():
             return
+        resume_until = min(until, self.grant.calendar.send_before)
         remaining = (due - run.now()).total_seconds()
+        if remaining > 0 and due >= resume_until:
+            # 최소 간격이 끝날 때 이미 쓰기가 불가능하면 종료 후 조회가 이어받는다.
+            return
         if remaining > 0 or self.providers.wait_report:
             if run._slot is None:
                 return
             run._release(run._slot)
             if remaining > 0:
                 await sleep(remaining)
-            await self._wait_report(action, until)
-            await run._reacquire()
+            if self.stopped() or run.now() >= until:
+                return
+            if await self._wait_report(action, resume_until) and not self.stopped():
+                await run.resume_after_report(resume_until)
         if not due <= run.now() < until or self.stopped():
             return
+        if run.active:
+            await self._read_pending(action, phone, due, until)
+        else:
+            with run.checks.rechecks.pending_read() as allowed:
+                if allowed:
+                    await self._read_pending(action, phone, due, until)
+
+    async def _read_pending(
+        self, action: Action, phone: ExecutionStep, due: datetime, until: datetime
+    ) -> None:
+        run = self.run
 
         # 대기 중 취소·종료된 실행에는 진입하지 않는다. 조회 전에 횟수를 저장하므로
         # 조회 도중 중단되더라도 같은 시도를 다시 예약하지 않는다.
@@ -999,20 +1035,26 @@ class CheckExecution:
         if report.report != "final" or self.stopped() or run.now() >= until:
             return
         try:
-            await self._record_phone(action, report, recovered=True, pending=claimed)
+            await self._record_phone(
+                action, report, recovered=True, pending=claimed, read_until=until
+            )
         except _PendingReadSkipped:
             return
 
-    async def _wait_report(self, action: Action, until: datetime) -> None:
-        """기다리기만 한다. 기한이 지나거나 실패해도 결과는 이어지는 조회 한 번으로만 판단한다."""
-        if self.providers.wait_report is None:
-            return
+    async def _wait_report(self, action: Action, until: datetime) -> bool:
+        """재개할 시간이 남았는지만 반환한다. 결과는 원래 발신의 조회로만 판단한다."""
         seconds = (until - self.run.now()).total_seconds()
+        if seconds <= 0:
+            return False
+        if self.providers.wait_report is None:
+            return True
+        timeout = asyncio.timeout(seconds)
         try:
-            async with asyncio.timeout(max(0, seconds)):
+            async with timeout:
                 await self.providers.wait_report(action.model_copy(deep=True))
         except Exception as exc:
             logger.warning("통화 보고 대기 중단 (%s)", type(exc).__name__)
+        return not timeout.expired()
 
     async def _record_phone(
         self,
@@ -1021,6 +1063,7 @@ class CheckExecution:
         *,
         recovered: bool,
         pending: ExecutionStep | None = None,
+        read_until: datetime | None = None,
     ) -> None:
         observed = self.run.now()
         phase = _phone_phase(action, self.state.phone, evidence, observed)
@@ -1040,9 +1083,7 @@ class CheckExecution:
             ):
                 raise CheckConflict
             if pending is not None:
-                if self.stopped() or now >= min(
-                    pending.recheck.available_until, self.grant.calendar.send_before
-                ):
+                if self.stopped() or read_until is None or now >= read_until:
                     raise _PendingReadSkipped
                 try:
                     permitted = self._permitted(ApprovedCall.model_validate(action.arguments))
@@ -1050,6 +1091,9 @@ class CheckExecution:
                     permitted = False
                 if not permitted:
                     raise _PendingReadSkipped
+                if not self.run.active:
+                    # 자리 대기 제한으로 일찍 끝나도 재시작 뒤 새 쓰기를 허용하지 않는다.
+                    state = state.model_copy(update={"blocked": "calendar_unverified"})
             return state.model_copy(
                 update={
                     "phone": state.phone.model_copy(
