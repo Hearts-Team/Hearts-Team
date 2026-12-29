@@ -99,6 +99,7 @@ def test_model_sees_the_request_and_page_but_only_current_numbers_identify_produ
     for request, (body, _) in zip(sent, steps, strict=True):
         seen = evidence(request)
         units = [r.pop("won_per_100ml") for r in seen["rows"]]
+        assert [r.pop("unit_rank") for r in seen["rows"]] == ([1, None] if body["rows"] else [])
         assert [r.pop("row") for r in seen["rows"]] == list(range(1, len(body["rows"]) + 1))
         assert seen == body
         assert units == [r["ml"] and r["price"] * 100 / r["ml"] for r in body["rows"]]
@@ -112,6 +113,11 @@ VERIFIED = turn(
     OK, row(7200, 1000), row(7000, 1000), row(5000, 600, "candidate"), can_scroll=["up"]
 )
 APPROVED = turn(OK, page="approved")
+CANDIDATES = turn(
+    row(4000, 500, "candidate"),
+    row(7200, 1000, "candidate"),
+    row(1000, None, "candidate"),
+)
 SEARCH = answer("search", query="바디 워시 A 500ml")
 SCROLL = answer("scroll", direction="up")
 OPEN = answer("open", 4)
@@ -128,6 +134,8 @@ STOP = answer("stop")
         (turn(page="product"), [SEARCH, STOP]),
         (VERIFIED, [SEARCH, SCROLL, OPEN, COMPARE, STOP]),
         (VERIFIED | {"page": "product"}, [SEARCH, SCROLL, OPEN, COMPARE, STOP]),
+        (CANDIDATES, [answer("compare", 2, 1)]),
+        (VERIFIED, [answer("compare", 3, 4)]),
         (APPROVED, [ADD, STOP]),
     ],
 )
@@ -163,7 +171,9 @@ def test_same_page_follows_each_allowed_choice(shop, api, body, choices):
         (VERIFIED, answer("open", 0)),
         (VERIFIED, answer("compare", 3)),
         (VERIFIED, answer("compare", 3, 3)),
-        (VERIFIED, answer("compare", 3, 4)),
+        (CANDIDATES, answer("compare", 2, 3)),
+        (CANDIDATES, answer("add", 1)),
+        (turn(OK, row(7200, 1000), row(6000, 1000, "candidate")), answer("compare", 2, 1)),
         (VERIFIED, answer("compare", 3, 12)),
         (VERIFIED, answer("compare", 3, 1, 2)),
         # 고른 상품끼리는 순서가 맞지만 가장 저렴한 3번을 빠뜨렸다.
@@ -234,15 +244,18 @@ def test_smallest_unit_price_difference_and_ties(shop, api):
     close = turn(row(98_999_902, 999_999), row(98_999_803, 999_998))
     replies.append(pick("compare", 1, 2))
     assert step(close).json()["rows"] == [1, 2]
-    cheaper, dearer = (r["won_per_100ml"] for r in evidence(sent[-1])["rows"])
+    seen = evidence(sent[-1])["rows"]
+    assert [r["unit_rank"] for r in seen] == [1, 2]
+    cheaper, dearer = (r["won_per_100ml"] for r in seen)
     assert cheaper < dearer and round(cheaper, 6) == round(dearer, 6)
     replies.append(pick("compare", 2, 1))
     assert step(close).status_code == 503
 
-    tied = turn(row(4000, 500), row(8000, 1000))
+    tied = turn(row(4000, 500, "candidate"), row(8000, 1000))
     for rows in ([1, 2], [2, 1]):
         replies.append(pick("compare", *rows))
         assert step(tied).json()["rows"] == rows
+        assert [r["unit_rank"] for r in evidence(sent[-1])["rows"]] == [1, 1]
 
 
 HISTORY = {"action": "open", "query": None, "rows": [1]}

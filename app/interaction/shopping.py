@@ -1,6 +1,7 @@
 """상품 비교의 다음 도구를 모델이 고른다. 서버는 선택을 검사할 뿐 대신 고르지 않는다."""
 
 import json
+from fractions import Fraction
 from itertools import chain, pairwise
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -17,9 +18,13 @@ rows는 지금까지 찾은 상품이고 on_screen은 지금 화면에 보이는
 이번 목록에서만 유효하다. history는 오래된 행동부터 나열하며 거기 적힌 순번은 당시의 것이다.
 새로 찾은 상품이 없는 검색이나 스크롤을 되풀이하지 않는다.
 
-가격은 원, 용량은 mL다. won_per_100ml은 100mL당 가격이고 용량을 모르면 null이다.
-candidate의 가격과 용량은 틀릴 수 있다. 상세에서 다시 확인한 verified만 비교한다.
-검색어를 바꿀지, 화면을 더 볼지, 어떤 상품을 열지, 언제 비교할지는 goal과 관측을 보고 정한다.
+가격은 원이다. ml에는 mL 또는 g 단위의 양이 들어온다. 쓱닷컴에서는 1g을 1mL로 계산하되
+note에는 상품명에 적힌 단위를 쓴다. won_per_100ml은 100mL 또는 100g당 가격이고
+unit_rank는 단가가 낮은 순위다. 양을 모르면 둘 다 null이다.
+검색 결과의 candidate도 ml을 알면 바로 비교할 수 있다. 검색 결과가 틀릴 수 있어 기기가
+담기 전에 사용자가 고른 상품의 상세를 다시 확인한다. verified는 상세에서 확인한 상품이다.
+사용자가 기다리고 있다. 조건에 맞고 양을 아는 상품이 두 개 이상 보이면 바로 compare를 고른다.
+현재 목록만으로 goal에 답할 수 없을 때만 상세를 열거나 스크롤하거나 다시 검색한다.
 
 - search: start, results, product에서 검색한다. query는 category를 포함한 2~40자로,
   한글, 영문, 숫자와 공백만 쓴다. 띄어쓰기는 달라도 된다. 개인정보는 넣지 않는다.
@@ -27,9 +32,9 @@ candidate의 가격과 용량은 틀릴 수 있다. 상세에서 다시 확인�
 - scroll: results, product에서 can_scroll에 있는 direction 하나로 화면을 움직인다.
 - open: results, product에서 visits_left가 남았을 때 candidate 하나의 상세를 연다.
   rows에 그 순번 하나를 넣는다.
-- compare: results, product에서 서로 다른 verified 2~3개를 사용자에게 보여 준다.
-  rows는 won_per_100ml이 낮은 순서다. 첫 상품은 모든 verified 중 가장 저렴해야 한다.
-  끝자리까지 비교하고 동률이면 어느 쪽이 먼저여도 된다.
+- compare: results, product에서 ml을 아는 서로 다른 상품 2~3개를 사용자에게 보여 준다.
+  rows에는 unit_rank가 1인 상품부터 순위가 낮은 숫자 순으로 행 번호(row)를 넣는다.
+  동률이면 어느 쪽이 먼저여도 된다.
 - add: approved에서만 사용자가 승인한 한 상품을 장바구니에 담는다. rows는 [1]이다.
 - stop: 어느 화면에서든 더 진행할 이유가 없으면 멈춘다.
 
@@ -40,9 +45,11 @@ note에는 지금 무엇을 왜 하는지 해요체 한 문장으로 짧게 쓴�
 
 def _evidence(turn: ShoppingTurn) -> str:
     data = turn.model_dump()
-    for number, row in enumerate(data["rows"], 1):
-        # 반올림하면 다른 단가가 같아 보인다. 허용 범위의 나눗셈은 단가의 순서와 동률을 보존한다.
-        row["won_per_100ml"] = row["price"] * 100 / row["ml"] if row["ml"] else None
+    prices = [Fraction(r.price * 100, r.ml) if r.ml else None for r in turn.rows]
+    ranks = {p: i for i, p in enumerate(sorted({p for p in prices if p is not None}), 1)}
+    for number, (row, price) in enumerate(zip(data["rows"], prices, strict=True), 1):
+        row["won_per_100ml"] = float(price) if price is not None else None
+        row["unit_rank"] = ranks[price] if price is not None else None
         row["row"] = number
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
@@ -74,15 +81,11 @@ def _check(choice: ShoppingAction, turn: ShoppingTurn) -> None:
         ):
             raise ValueError("확인할 수 있는 후보가 아닙니다.")
     elif choice.action == "compare":
-        verified = {
-            n: (row.price, row.ml)
-            for n, row in enumerate(turn.rows, 1)
-            if row.state == "verified" and row.ml is not None
-        }
-        if not verified.keys() >= set(choice.rows):
-            raise ValueError("상세 화면에서 확인한 상품이 아닙니다.")
-        picked = [verified[n] for n in choice.rows]
-        ordered = chain(pairwise(picked), ((picked[0], other) for other in verified.values()))
+        known = {n: (row.price, row.ml) for n, row in enumerate(turn.rows, 1) if row.ml is not None}
+        if not all(n in known for n in choice.rows):
+            raise ValueError("용량을 아는 상품만 비교할 수 있습니다.")
+        picked = [known[n] for n in choice.rows]
+        ordered = chain(pairwise(picked), ((picked[0], other) for other in known.values()))
         # 나누지 않고 정수끼리 곱해 비교한다.
         if any(price * other_ml > other * ml for (price, ml), (other, other_ml) in ordered):
             raise ValueError("100mL당 가격 순서가 아닙니다.")
