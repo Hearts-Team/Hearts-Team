@@ -560,6 +560,36 @@ def test_a_conflict_that_was_resolved_is_offered_again_after_an_edit(service):
     assert again.proposal_id != first.proposal_id and inspect(judge, again).state == "active"
 
 
+@pytest.mark.parametrize("state", ["open", "held", "called", "closed", "released", "resolved"])
+def test_one_appointment_has_one_offer_however_many_plans_it_overlaps(service, state):
+    """앞 제안의 상대보다 먼저 시작하는 일정이 생겨 겹친 상대가 바뀌었다."""
+    fields = {"source": "notification", "resource_id": "own", "revision": "r1"}
+
+    def offer(judge, now, *events, until="9 13:00"):
+        one = message("가상 수업", "9 15:00", received=now, **fields)
+        calendar = synced(now, booked(one), *events, period=("9 15:00", "9 15:30"))
+        return asyncio.run(judge.evaluate_calendar(one, calendar, until=at(until)))
+
+    judge = service()
+    first = offer(judge, NOW, MEETING)
+    if state in ("held", "called", "released"):
+        assert take(judge, first) == "held"
+    if state == "closed":
+        # 회의를 옮겨 숨은 제안은 다음 알림을 판단하기 전에 닫힌다.
+        judge._store.expire_proposal(ME, first.proposal_id)
+    elif state == "released":
+        judge._store.release_proposal(ME, first.proposal_id)
+    elif state == "resolved":
+        asyncio.run(judge.resolve(ME, first.proposal_id))
+    # 전화한 일은 제안의 기한이 지나도 다시 맡지 않는다.
+    now = at("9 13:30") if state == "called" else NOW + timedelta(minutes=1)
+    judge = service(now=now)
+    interview = event("면담", "9 14:00", "9 15:30")
+    second = offer(judge, now, interview, MEETING, until="9 14:00")
+    assert (second is not None) == (state in ("closed", "released", "resolved"))
+    assert len(judge._store.open_proposals(ME)) == (state != "called")
+
+
 def test_an_offer_made_on_the_screen_is_saved_without_a_push(service):
     """사용자가 보고 있는 화면에서 만든 제안이다. 저장은 같고 푸시만 없다."""
     judge = service()
