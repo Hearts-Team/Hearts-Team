@@ -48,6 +48,7 @@ from app.core.usage import UsageTracker, using
 from app.integration.agenda import Agenda, account_id
 from app.integration.notice_times import may_mean
 from app.integration.notices import read_notice
+from app.memory.idempotency import PersistentOperationStore
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
 from app.proactivity.reasoning import Proposals
 from app.proactivity.state import _same_deadline, same_name
