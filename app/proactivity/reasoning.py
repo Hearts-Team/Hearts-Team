@@ -37,6 +37,7 @@ from app.contracts.proactivity import (
     ProposalSource,
     StaleProblem,
 )
+from app.core.config import ModelRole
 
 from .detection import (
     AD_LABEL,
@@ -76,6 +77,7 @@ MAX_SHOWN_TITLE = 40
 # 값이고, 재서 정한 값이 아니다.
 CHANGE_LEAD = timedelta(hours=1)  # 예약을 옮기려면 시작하기 이만큼 전에는 전화해야 한다
 OFFICE_CLOSES = time(17)  # 마감 전에 처리하려면 전화를 받는 시간에 눌러야 한다
+OFFICE_OPENS = time(9)  # 미뤄 둔 마감을 알리는 시각. 자는 동안 울리지 않고, 곧바로 전화할 수 있다
 MIN_ANSWER = timedelta(minutes=30)  # 늦게 온 소식이라도 이만큼은 누를 수 있게 한다
 
 
@@ -339,7 +341,9 @@ async def _read(
     sleep: Sleep,
 ) -> Reading | UnknownReason:
     """업무명과 일정의 뜻을 묻는다. 어떤 이유로든 답을 쓸 수 없으면 그 이유를 돌려준다."""
-    reading = await _in_time(ask(model, Reading, _reading_messages(facts, doubtful), sleep))
+    # 알림을 읽은 모델이 판단도 맡는다. 같은 내용을 받는 업체를 늘리지 않는다.
+    messages = _reading_messages(facts, doubtful)
+    reading = await _in_time(ask(model, Reading, messages, sleep, role=ModelRole.NOTICE_READ))
     if isinstance(reading, Reading) and reading.steering:
         return UnknownReason.STEERED
     return reading
@@ -418,8 +422,8 @@ class Proposals:
     async def evaluate(self, event: Event, calendar: CalendarSnapshot | None) -> Proposal | None:
         """새로 알릴 일이면 제안을 저장하고 돌려준다. 알릴 일이 없거나 이미 알렸으면 None이다.
 
-        일정을 믿을 수 없어 겹치는지 모르면 ResourceReadError를 낸다. 알릴 일이 없는 것과 다르므로
-        일정을 다시 가져와 부른다.
+        일정을 믿을 수 없거나 모델이 답하지 않아 겹치는지 모르면 ResourceReadError를 낸다. 알릴 일이
+        없는 것과 다르므로 나중에 다시 부른다.
         """
         facts = NotificationFacts.model_validate(event.payload)
         if await asyncio.to_thread(self._store.offered, event.scope, event.event_id):
@@ -429,18 +433,31 @@ class Proposals:
         if not decision.tell:
             if findings.gap and decision.silence is None:
                 raise ResourceReadError("incomplete")
+            if decision.held and decision.unknown is UnknownReason.NO_RESPONSE:
+                # 겹치는지 묻지 못했을 뿐이다. 알릴 것이 없는 것과 다르다.
+                raise ResourceReadError("unavailable")
             return None
         return await self._offer(event, facts, decision)
 
     def review_at(self, facts: NotificationFacts, first_slot: datetime) -> datetime | None:
-        """문의 시기를 놓치지 않도록 마감과 직접 지정한 첫 구간 중 이른 쪽을 기준으로 삼는다."""
+        """아직 이르면 알릴 시각, 지금 알려야 하면 None. 임박해지는 날의 아침에 알린다.
+
+        문의 시기를 놓치지 않도록 마감과 직접 지정한 첫 구간 중 이른 쪽을 기준으로 삼는다.
+        """
         if not facts.deadline:
             return None
         at = _near_from(min(facts.deadline, first_slot))
-        return at if at > self._now() else None
+        if at <= self._now():
+            return None
+        return datetime.combine(at.date(), OFFICE_OPENS, USER_TIMEZONE)
 
     async def evaluate_calendar(
-        self, event: Event, calendar: CalendarSnapshot | None, *, until: datetime
+        self,
+        event: Event,
+        calendar: CalendarSnapshot | None,
+        *,
+        until: datetime,
+        announce: bool = True,
     ) -> Proposal | None:
         """직접 등록한 항목의 소유권·시각·버전을 사용한다. 같은 제목이어도 ID가 다르면 다른 일정이다."""
         facts = NotificationFacts.model_validate(event.payload)
@@ -458,27 +475,24 @@ class Proposals:
                 or calendar.period != original.window
             ):
                 raise ResourceReadError("incomplete")
-            overlaps = tuple(
-                Overlap(
-                    ConflictRef(
-                        account_id=calendar.account_id, event_id=e.event_id, revision=e.revision
-                    ),
-                    e.title,
-                    e.window,
-                )
-                for e in calendar.events
-                if e.event_id != original.event_id
-                and e.window.start < original.window.end
-                and original.window.start < e.window.end
+            for other in calendar.events:
+                if (
+                    other.event_id != original.event_id
+                    and other.window.start < original.window.end
+                    and original.window.start < other.window.end
+                ):
+                    break
+            else:
+                return None
+            conflict = ConflictRef(
+                account_id=calendar.account_id, event_id=other.event_id, revision=other.revision
             )
-            decision = Decision(overlaps=overlaps)
+            decision = Decision(overlaps=(Overlap(conflict, other.title, other.window),))
         else:
             if not facts.deadline or facts.deadline <= now or self.review_at(facts, until):
                 return None
             decision = Decision(deadline=facts.deadline)
-        if not decision.tell:
-            return None
-        return await self._offer(event, facts, decision, by_id=True, until=until)
+        return await self._offer(event, facts, decision, by_id=True, until=until, announce=announce)
 
     async def _offer(
         self,
@@ -488,6 +502,7 @@ class Proposals:
         *,
         by_id: bool = False,
         until: datetime | None = None,
+        announce: bool = True,
     ) -> Proposal | None:
         while True:
             # 비교하는 동안 LLM을 기다릴 수 있어 사용자의 다른 소식을 막지 않는다. 대신 저장할 때
@@ -531,7 +546,9 @@ class Proposals:
             if not all(_may_offer_again(record, now) for record in earlier):
                 return None
             record = _continue(draft, earlier)
-            if await asyncio.to_thread(self._store.offer, event.scope, record, related):
+            if await asyncio.to_thread(
+                self._store.offer, event.scope, record, related, announce=announce
+            ):
                 return record.saved.proposal
 
     async def get_proposal(self, scope: Scope, proposal_id: UUID) -> Proposal:
@@ -631,7 +648,10 @@ class Proposals:
             Candidate(problem_id, [_entry(record) for record in records])
             for problem_id, records in problems.items()
         ]
-        answer = await _in_time(match(_entry(draft), candidates, self._model, self._sleep))
+        asking = match(
+            _entry(draft), candidates, self._model, self._sleep, role=ModelRole.NOTICE_READ
+        )
+        answer = await _in_time(asking)
         if isinstance(answer, UnknownReason) or answer.verdict != "same":
             return []
         return problems[candidates[answer.case - 1].case_id]

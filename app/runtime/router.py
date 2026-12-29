@@ -365,6 +365,11 @@ ConversationRun = Annotated[Run, Depends(conversation_run)]
     },
 )
 async def start_run(body: StartRun, request: Request) -> RunView:
+    return await begin_run(body, request)
+
+
+async def begin_run(body: StartRun, request: Request, *, learn: bool = True) -> RunView:
+    """learn이 False면 서버가 쓴 부탁이다. 실행은 같고, 그 문장에서 기억을 저장하거나 지우지 않는다."""
     session = None
     if body.mobile is not None:
         if not mobile.enabled(request):
@@ -435,6 +440,7 @@ async def start_run(body: StartRun, request: Request) -> RunView:
         mobile=session,
         log_key_id=getattr(request.state, "log_key_id", None),
         usage_key_id=getattr(request.state, "usage_key_id", None),
+        learn=learn,
     )
     runs[run.id] = run
 

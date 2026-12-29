@@ -180,12 +180,24 @@ class BedrockLimiter:
 
     def _next(self, now: float) -> _Ticket | None:
         # 준비된 가장 오래된 요청의 모델 안에서만 우선순위를 바꾼다.
-        ready = [t for t in self._pending if t.ready_at <= now < t.deadline]
-        if not ready:
+        pending = iter(self._pending)
+        for oldest in pending:
+            if oldest.ready_at <= now < oldest.deadline:
+                break
+        else:
             return None
-        model = ready[0].model
-        prefer_retry = model.first_streak >= BEDROCK_FIRST_BURST
-        return next((t for t in ready if t.model is model and t.retry == prefer_retry), ready[0])
+
+        prefer_retry = oldest.model.first_streak >= BEDROCK_FIRST_BURST
+        if oldest.retry == prefer_retry:
+            return oldest
+        for ticket in pending:
+            if (
+                ticket.model is oldest.model
+                and ticket.retry == prefer_retry
+                and ticket.ready_at <= now < ticket.deadline
+            ):
+                return ticket
+        return oldest
 
     async def _acquire(self, model: _Model, timing: RequestTiming | None) -> float:
         loop = asyncio.get_running_loop()
@@ -205,7 +217,11 @@ class BedrockLimiter:
                     # 이미 마감 안에 전송할 수 없으면 남은 시간 동안 줄을 막지 않는다.
                     raise BedrockQueueTimeout
                 # 단일 이벤트 루프. 순서 확인과 자리 확보 사이에는 양보하지 않는다.
-                if self._active < BEDROCK_CONCURRENCY and self._next(now) is ticket:
+                if (
+                    ready_at <= now
+                    and self._active < BEDROCK_CONCURRENCY
+                    and self._next(now) is ticket
+                ):
                     check_before_send()
                     self._active += 1
                     model.start(now, self.interval)

@@ -20,6 +20,8 @@ from app.contracts.proactivity import ConflictRef, HoldReason, HoldStatus, Propo
 
 from .columns import UtcDateTime
 
+# 한 번의 전송 시도가 기기를 맡는 시간. 이보다 뒤로 미룬 시도는 이미 끝났다.
+CLAIM_TIME = timedelta(seconds=30)
 # 표를 바꾸면 migrations/에 리비전을 추가한다. inbox.py의 표는 마이그레이션이 없어 따로 둔다.
 metadata = sa.MetaData()
 devices = sa.Table(
@@ -231,7 +233,18 @@ class Store:
             "platform": registration.platform,
             "push_token": registration.push_token,
         }
-        with self._engine.begin() as conn:
+        # 같은 사용자의 전송 기록과 차례로 처리한다.
+        with self._turn(scope) as conn:
+            same = sa.select(devices.c.device_id).filter_by(device_id=device_id, **values)
+            if conn.scalar(same) is None:
+                # 이전 등록에서 미룬 알림을 새 토큰으로 바로 보낸다. 앞사람이 미룬 것도 함께 지운다.
+                # 아직 보내는 중일 수 있는 시도는 남겨 두 번 보내지 않는다.
+                conn.execute(
+                    device_claims.delete().where(
+                        device_claims.c.device_id == device_id,
+                        device_claims.c.retry_at > self._now() + CLAIM_TIME,
+                    )
+                )
             # 앱 재설치 뒤 토큰만 같아도 이전 설치·소유자에게 같은 푸시를 보내지 않는다.
             if registration.push_token:
                 if conn.dialect.name == "postgresql":
@@ -298,18 +311,26 @@ class Store:
         with self._engine.connect() as conn:
             return self._related(conn, scope, event_id, kind, about)
 
-    def offer(self, scope: Scope, record: ProposalRecord, seen: list[ProposalRecord]) -> bool:
+    def offer(
+        self,
+        scope: Scope,
+        record: ProposalRecord,
+        seen: list[ProposalRecord],
+        *,
+        announce: bool = True,
+    ) -> bool:
         """비교한 뒤로 바뀐 것이 없을 때만 제안과 푸시를 저장한다.
 
         seen은 related에서 받아 비교에 쓴 목록이다. 그사이 다른 소식이 제안했거나 해결, 보류됐으면
-        저장하지 않고 False를 돌려준다. 부른 쪽은 다시 비교한다.
+        저장하지 않고 False를 돌려준다. 부른 쪽은 다시 비교한다. 사용자가 보고 있는 화면에서 만든
+        제안이면 announce를 끄고 푸시 없이 저장한다.
         """
         saved = record.saved
         with self._turn(scope) as conn:
             kind = saved.proposal.kind
             if self._related(conn, scope, saved.event_id, kind, record.about) != seen:
                 return False
-            self._add(conn, scope, record)
+            self._add(conn, scope, record, announce=announce)
             return True
 
     def get_proposal(self, scope: Scope, proposal_id: UUID) -> StoredProposal | None:
@@ -425,7 +446,9 @@ class Store:
                 conn.execute(sa.select(sa.func.pg_advisory_xact_lock(key)))
             yield conn
 
-    def _add(self, conn: sa.Connection, scope: Scope, record: ProposalRecord) -> None:
+    def _add(
+        self, conn: sa.Connection, scope: Scope, record: ProposalRecord, *, announce: bool = True
+    ) -> None:
         saved, proposal = record.saved, record.saved.proposal
         row = _owner(scope) | proposal.model_dump()
         row |= {name: getattr(saved, name) for name in ("event_id", "deadline", "resolved_at")}
@@ -439,7 +462,8 @@ class Store:
             kind="proposal", reference_id=proposal.proposal_id, expires_at=proposal.expires_at
         )
         conn.execute(proposals.insert().values(row))
-        conn.execute(pushes.insert().values(self._push_row(scope, push, None)))
+        if announce:
+            conn.execute(pushes.insert().values(self._push_row(scope, push, None)))
 
     def _related(
         self, conn: sa.Connection, scope: Scope, event_id: UUID, kind: str, about: datetime

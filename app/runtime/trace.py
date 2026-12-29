@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import monotonic, time
-from typing import Any, Protocol, TypeVar
+from typing import Any, Protocol, TypeVar, overload
 from uuid import UUID, uuid4
 
 from langchain_core.messages import AIMessage, ToolMessage
@@ -124,7 +124,13 @@ class RunTrace:
         self.started_at = datetime.fromisoformat(saved["started_at"])
         self.started -= (now - self.started_at).total_seconds()
 
-    def with_progress(self, update):
+    @overload
+    def with_progress(self, update: dict) -> dict: ...
+
+    @overload
+    def with_progress(self, update: list) -> list: ...
+
+    def with_progress(self, update: dict | list) -> dict | list:
         """노드 결과와 같은 체크포인트에 저장한다. ToolNode의 Command 목록도 유지한다."""
         # 단계형 도구의 중간 동작은 step에 저장한다. 결과가 나온 뒤에만 집계를 덧붙인다.
         if self.progress is None or (isinstance(update, dict) and update.get("step")):

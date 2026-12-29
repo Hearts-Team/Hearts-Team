@@ -24,6 +24,10 @@ def test_runs_share_their_own_config_auth_group(prefix):
     assert matching(prefix + "/runs/memory") == group
     assert matching(f"{prefix}/runs/memory/{RUN_ID}") == group
     assert matching(prefix + "/runs/memory/sensitive-consent") == group
+    assert matching(prefix + "/runs/memory/answers") == group
+    assert matching(prefix + "/runs/proposals") == group
+    assert matching(f"{prefix}/runs/proposals/{RUN_ID}/accept") == group
+    assert matching(f"{prefix}/runs/proposals/{RUN_ID}/dismiss") == group
     assert matching(prefix + "/runs/usage/team") == group
     assert matching(f"{prefix}/runs/activities/{RUN_ID}") == group
     run = f"{prefix}/runs/{RUN_ID}"

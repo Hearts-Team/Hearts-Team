@@ -477,6 +477,7 @@ class Run:
         log_key_id: UUID | None = None,
         usage_key_id: UUID | None = None,
         mobile: MobileSession | None = None,
+        learn: bool = True,
     ):
         task = Task(task_id=uuid4(), scope=scope, source="user", goal=message)
         # 응답과 재조회가 모두 끊긴 시도는 모델 호출 전이다. 다시 써도 한 행만 남긴다.
@@ -485,6 +486,9 @@ class Run:
         self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
         self.request_id = request_id
         self.received_at = conversation.now()
+        if not learn:
+            # 서버가 쓴 문장을 사용자의 말로 기억하지 않는다. 기억을 골라 쓰는 일은 그대로 한다.
+            self.memory_note = ""
         self.mobile = mobile
         if mobile:
             mobile.publish = self._mobile_result
@@ -1118,7 +1122,7 @@ class Run:
         self.memory_plan, self.memory_note = plan, note
         await self._save()
         if plan is None:
-            self.storage.refresh_widgets(self.task.scope)
+            self.storage.evidence_changed(self.task.scope)
 
     async def _finish_memory_plan(self) -> None:
         """중단되기 전에 고른 대로 마저 지우고 저장한다. 다른 준비가 실패해도 남지 않게 먼저 한다."""

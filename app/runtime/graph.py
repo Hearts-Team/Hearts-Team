@@ -63,6 +63,7 @@ from app.core.usage import active_usage
 from app.memory.evidence import MemoryChanged, MemoryInput
 
 from .check_approval import SavedCandidate
+from .check_execution import CheckExecution
 from .check_interrupt import (
     FOLLOW_UP_TOOLS,
     CheckDiscard,
@@ -88,7 +89,6 @@ from .steps import ToolDispatcher, add_leaf, argument_error, pending_calls, vali
 from .trace import EventHandler, RunTrace
 
 if TYPE_CHECKING:
-    from .check_execution import CheckExecution
     from .check_tools import CheckFindings
 
 logger = logging.getLogger(__name__)
@@ -166,13 +166,15 @@ MEMORY_RULES = (
     "- 기억은 말이 아니라 결과로 보여 주세요. 맞지 않는 선택지는 말없이 빼고, "
     "무엇을 기억하는지, 왜 뺐는지 늘어놓지 마세요.\n"
     "- 두세 문장으로 짧게 답하세요. 고를 일이면 가장 맞는 것부터 제안하세요.\n"
+    "- 모르는 것을 물을 때는 그 일에 관해 이미 아는 장소, 날짜, 인원, 물건을 "
+    "'토요일 대구 출장은 몇 시에 끝나세요?'처럼 질문에 넣고, 건강과 취향은 넣지 마세요.\n"
     "- 알레르기처럼 몸에 해로울 수 있는 것은 반드시 빼세요. 남은 선택지도 안전한지 "
     "확인되지 않았으면 안전하다고 말하지 말고, 확인하겠다고 제안하세요.\n"
     "- 확인을 제안할 때 병명, 재료, 못 먹는 음식의 이름은 답변에 쓰지 마세요. "
     "자세한 조건은 도구 인자에만 넣고, 답변에는 "
     "'할머니가 편하게 앉으실 자리가 있는지 제가 물어볼까요?'처럼 할 일만 쓰세요.\n"
     "- 요청에 나온 이름에 해당하는 사람이 기억에 둘 이상이면 한 명으로 단정하지 말고, "
-    "누구인지 짧게 물어보세요.\n"
+    "'사촌 서연'처럼 관계나 소속으로만 구분해 누구인지 짧게 물어보세요.\n"
     "- 남은 확인을 사용자에게 시키지 마세요. 등록된 도구로 할 수 있으면 "
     "직접 하겠다고 제안하고, 필요한 정보가 없으면 그 정보만 물어보세요. "
     "할 수 없는 일을 하겠다고 말하지 마세요.\n"
@@ -259,6 +261,7 @@ class AgentRuntime:
         self.check_execution = check_execution
         self.check_review = check_review
         self.check_findings = check_findings
+        self._inquiry_reads: list[ToolCall] | None = None
         self.check_version = check_version
         self.check_ready = check_ready
         self.check_selection = check_selection.model_copy() if check_execution else check_selection
@@ -472,6 +475,9 @@ class AgentRuntime:
             raise ActionConflict("저장된 승인 중단이 없습니다.")
         if saved.values:
             graph_input = None
+            if self.check_findings:
+                # 조회 도중의 체크포인트도 새 접수로 간주하지 않는다.
+                self.check_findings.can_offer_inquiry = None
             if self.memory is not None:
                 self.memory.restore(saved.values["memory_evidence"], trace.task.scope)
             elif "memory_evidence" in saved.values:
@@ -1030,6 +1036,74 @@ class AgentRuntime:
         trace.raise_if_stopped()
         return HumanMessage("서버가 대조한 사실입니다. " + review.hint)
 
+    def _inquiry_request(self, state: AgentState, trace: RunTrace) -> dict | None:
+        """이번 접수에서 직접 요청한 두 조회의 응답만 단일 문의 제안으로 잇는다."""
+        findings = self.check_findings
+        if (
+            not findings
+            or not findings.can_offer_inquiry
+            or not self.check_selection
+            or self.check_execution
+            or not self.routes
+            or not self.routes.automatic
+            or trace.recovering
+            or trace.restoring_decision
+            or trace.model_calls
+            or state["model_calls"]
+            or trace.tool_calls != state["tool_calls"]
+            or state.get("completion_review")
+            or state.get("requested")
+            or state.get("question_count")
+            or state.get("failure")
+            or not self.check_ready
+            or not self.check_ready()
+        ):
+            return None
+
+        messages = state["messages"]
+        if not state["tool_calls"] and len(messages) == 2:
+            if not self._followup_budget(state, trace, tools=3):
+                return None
+            calls = [
+                ToolCall(name=name, args={}, id=str(uuid4()), type="tool_call")
+                for name in ("inspect_booking", "check_availability")
+            ]
+            self._inquiry_reads = calls
+        else:
+            reads, self._inquiry_reads = self._inquiry_reads, None
+            if (
+                not reads
+                or state["tool_calls"] != 2
+                or len(messages) != 5
+                or not isinstance(messages[2], AIMessage)
+                or messages[2].tool_calls != reads
+                or not all(
+                    isinstance(result, ToolMessage)
+                    and result.status == "success"
+                    and result.tool_call_id == call["id"]
+                    and result.name == call["name"]
+                    for result, call in zip(messages[3:], reads, strict=True)
+                )
+                or not self._followup_budget(state, trace)
+                or not findings.can_offer_inquiry()
+            ):
+                return None
+            calls = [
+                ToolCall(
+                    name="propose_booking",
+                    args={"option": "inquire_only"},
+                    id=str(uuid4()),
+                    type="tool_call",
+                )
+            ]
+
+        count = state["tool_calls"] + len(calls)
+        if self._tool_call_error(calls, state["model_calls"], count):
+            return None
+        self._check_model_deadline()
+        # AIMessage는 ToolNode와 승인 중단이 쓰는 호출 봉투다. 모델 응답이나 권한은 만들지 않는다.
+        return {"messages": [AIMessage(content="", tool_calls=calls)], "tool_calls": count}
+
     async def _reason(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
         """첫 호출에는 질문을, 이후에는 도구 결과까지 포함한 대화를 모델에 보낸다."""
         runtime.context.raise_if_stopped()
@@ -1041,8 +1115,32 @@ class AgentRuntime:
             if isinstance(message, ToolMessage) and message.status == "error":
                 return {"failure": "도구 실행에 실패해 작업을 중단했습니다."}
 
-        extra = {}
+        execution = self.check_execution
         pending = state.get("completion_review")
+        if request := self._inquiry_request(state, runtime.context):
+            return runtime.context.with_progress(request)
+        if (
+            isinstance(execution, CheckExecution)
+            and self.routes
+            and self.routes.automatic
+            and not runtime.context.recovering
+            and not runtime.context.restoring_decision
+            and not pending
+            and not state.get("failure")
+            and state.get("approval") is None
+            and state.get("clarification") is None
+            and state.get("authorized_request_ref") is None
+            and state.get("check_candidate") is None
+            and state.get("check_call_id") is None
+            and isinstance(messages[-1], ToolMessage)
+            and state.get("check_approved") == approval_receipt(execution)
+            and not pending_calls(state)
+            and execution._inquiry_needs_no_model_decision(messages[-1])
+        ):
+            # 마지막 도구 결과를 그대로 두면 _route가 완료 검토로 보낸다.
+            return {}
+
+        extra = {}
         if pending and pending["repair"]:
             hint = await self._repair_request(state, runtime.context, pending)
             if not hint:
@@ -1165,7 +1263,7 @@ class AgentRuntime:
         return runtime.context.with_progress(update)
 
     def _route(self, state: AgentState) -> Literal["call", "ask", "clarify", "review", "stop"]:
-        """모델이 도구를 요청한 경우에만 이동한다. 승인이 필요하면 먼저 승인안을 만든다."""
+        """도구 요청은 같은 경로로 처리한다. 승인이 필요하면 먼저 승인안을 만든다."""
         finish = (
             "review"
             if self.check_review
