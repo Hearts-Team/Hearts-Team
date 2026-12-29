@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 from langchain_core.tools import tool
 from langgraph.store.base import BaseStore
+from pydantic import BaseModel
 
 from app.contracts import Scope, TimeWindow, ToolOutcome
 from app.contracts.agenda import AgendaEntry
@@ -74,8 +75,14 @@ def _display(target: date, entries: list[AgendaEntry]) -> str:
     return "\n".join(lines)
 
 
+class _ScheduleInput(BaseModel):
+    day: str
+
+
 def schedule_tool(store: BaseStore, owner: Scope, *, for_user: bool = False):
-    @tool(response_format="content_and_artifact", description=DESCRIPTION)
+    @tool(
+        args_schema=_ScheduleInput, response_format="content_and_artifact", description=DESCRIPTION
+    )
     async def get_schedule(day: str) -> tuple[str, ToolOutcome]:
         try:
             target = resolve_day(day, datetime.now(SEOUL).date())
