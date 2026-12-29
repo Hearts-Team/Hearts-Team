@@ -7,6 +7,8 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, Field
 
+from app.core.http import direct_transport
+
 RESULT_LIMIT = 8
 EXCERPT_LIMIT = 1200
 Provider = Literal["tavily", "exa"]
@@ -87,7 +89,10 @@ async def _request(selected: Provider, query: str) -> list[Result] | None:
         }
 
     try:
-        async with asyncio.timeout(6), httpx.AsyncClient(trust_env=False) as client:
+        async with (
+            asyncio.timeout(6),
+            httpx.AsyncClient(transport=direct_transport(), trust_env=False) as client,
+        ):
             response = await client.post(url, headers=headers, json=payload)
             response.raise_for_status()
             if selected == "tavily":

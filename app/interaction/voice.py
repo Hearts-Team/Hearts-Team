@@ -10,6 +10,7 @@ from typing import Literal
 
 import httpx
 
+from app.core.http import direct_transport
 from app.core.usage import log_phase
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,7 @@ def _speech_client() -> httpx.AsyncClient:
         base_url="https://api.elevenlabs.io/v1/text-to-speech/",
         headers={"xi-api-key": key},
         timeout=httpx.Timeout(20, connect=3),
+        transport=direct_transport(),
         trust_env=False,
     )
 

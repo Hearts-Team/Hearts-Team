@@ -597,13 +597,17 @@ class PhoneService:
         await self._save(call)
 
     async def refresh(self, call: Call, *, terminate: bool = False) -> CallView:
+        await self._refresh(call, terminate=terminate)
+        return call.view(self.client)
+
+    async def _refresh(self, call: Call, *, terminate: bool = False) -> None:
+        """상태만 새로 읽는다. 예약 통화에는 돌려줄 전화 화면이 없다."""
         requested = monotonic_ns()
         async with call._lock:
             await self._require_live(call, check_report=True)
             # 잠금을 기다리는 동안 새로 시작해 성공한 조회만 공유한다. 종료 요청은 합치지 않는다.
             if terminate or call._last_poll_start <= requested:
                 await self._poll(call, terminate=terminate)
-            return call.view(self.client)
 
     async def _poll(self, call: Call, *, terminate: bool = False) -> None:
         """호출자가 통화 잠금과 보관 기한을 확인한 뒤에만 호출한다."""
@@ -632,8 +636,15 @@ class PhoneService:
             except KatError as exc:
                 raise HTTPException(502, str(exc)) from None
             if updated != call.receipt:
-                call.receipt = updated
-                await self._save(call)
+                previous, call.receipt = call.receipt, updated
+                try:
+                    await self._save(call)
+                except HTTPException:
+                    raise
+                except Exception:
+                    # 저장하지 못한 상태는 남기지 않는다. 다음 조회에서 다시 읽고 저장한다.
+                    call.receipt = previous
+                    raise HTTPException(503, "통화 상태 저장을 확인하지 못했습니다.") from None
             if not terminate:
                 call._last_poll_start = started
 
@@ -690,6 +701,42 @@ class PhoneService:
             error="통화 기록을 확인할 수 없습니다." + CHECK_KAT,
         )
 
+    async def _poll_quietly(self, call: Call) -> None:
+        """KAT나 저장소의 일시 장애는 다음 조회로 넘긴다."""
+        try:
+            await self._refresh(call)
+        except HTTPException as exc:
+            if exc.status_code not in (502, 503):
+                raise
+
+    async def _poll_until_finished(self, call: Call) -> None:
+        while not call.finished:
+            await self._poll_quietly(call)
+            if not call.finished:
+                await call.wait_for_change(POLL_SECONDS)
+
+    async def wait_report(self, operation_id: UUID) -> None:
+        """예약 통화가 끝나고 보고를 읽을 수 있을 때까지 기다린다. 결과는 원래 조회로만 읽는다.
+
+        받지 않은 전화처럼 보고가 올 수 없는 상태면 바로 돌아온다. 제한 시간이 지나면 TimeoutError다.
+        """
+        call = self.calls.get(operation_id)
+        if call is None:
+            return
+        async with asyncio.timeout(CALL_WAIT_SECONDS):
+            await self._poll_until_finished(call)
+        # 종료 상태가 결과 콜백이나 통화 기록 ID보다 먼저 도착할 수 있다. 둘 다 있어야 보고를 읽는다.
+        loop = asyncio.get_running_loop()
+        until = loop.time() + RESULT_GRACE_SECONDS
+        while (
+            call.receipt
+            and call.receipt.status == "COMPLETED"
+            and not (call.report and call.receipt.callHistoryId)
+            and (left := until - loop.time()) > 0
+        ):
+            await call.wait_for_change(min(left, POLL_SECONDS))
+            await self._poll_quietly(call)
+
     async def wait_for_result(self, call: Call) -> ToolResult:
         """통화가 끝날 때까지 상태를 조회한다. 대기 중에는 잠금을 잡지 않는다."""
         async with call._lock:
@@ -699,14 +746,7 @@ class PhoneService:
         try:
             # 화면을 닫아도 서버가 조회한다.
             async with asyncio.timeout(CALL_WAIT_SECONDS):
-                while not call.finished:
-                    try:
-                        await self.refresh(call)
-                    except HTTPException as exc:
-                        if exc.status_code not in (502, 503):
-                            raise
-                    if not call.finished:
-                        await call.wait_for_change(POLL_SECONDS)
+                await self._poll_until_finished(call)
 
             view = call.view(self.client)
             if view.status == "COMPLETED" and view.reporting and not view.result:

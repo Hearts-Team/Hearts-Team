@@ -1,0 +1,195 @@
+"""일정 반영을 약속한 전화는 보고를 기다렸다가 같은 실행에서 한 번만 옮긴다. 기다리는 동안 자리를 비운다."""
+
+import asyncio
+from dataclasses import replace
+from datetime import timedelta
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.contracts.booking import CallEvidence
+from app.runtime import checkpoint
+from mocks.check_fixtures import enable_execution
+
+from .check_fakes import CheckExample
+from .run_helpers import call
+from .test_check_acceptance import serve
+from .test_check_end_recovery import closed_result
+from .test_check_execution import SLOT, approve, prepare, start, submit_approval
+
+
+class Waiting:
+    """발신은 접수만 확인된다. 보고는 시험이 정한 때에 도착한다."""
+
+    def __init__(self, monkeypatch, *, wait=None):
+        self.scene = CheckExample()
+        self.started, self.release = asyncio.Event(), asyncio.Event()
+        self.actions = []
+        self.monkeypatch = monkeypatch
+        self.execution = replace(
+            enable_execution(self.scene, report=lambda _: None), wait_report=wait or self.wait
+        )
+        # 통화를 기다리는 시간은 가상 시계에서만 흐른다.
+        monkeypatch.setattr("app.runtime.check_execution.sleep", self.skip)
+
+    async def skip(self, seconds):
+        self.scene.clock += timedelta(seconds=seconds)
+
+    async def wait(self, action):
+        self.actions.append(action)
+        self.started.set()
+        await self.release.wait()
+
+    def publish(self):
+        # 확정 10:30:59, 확정 마감 10:31, 보고 수신 10:32, 일정 반영 마감 10:40
+        self.scene.clock = self.scene.dial_before + timedelta(minutes=1)
+        (action,) = self.actions
+        report = CallEvidence.model_validate(self.scene.raw["report"])
+        self.scene.phone.publish(
+            action, report.model_copy(update={"operation_id": action.operation_id})
+        )
+
+    def serve(self, model, storage=None):
+        return serve(
+            self.monkeypatch,
+            self.scene,
+            model,
+            storage or checkpoint.memory_storage(),
+            execution=self.execution,
+        )
+
+
+def _run(scenario):
+    asyncio.run(asyncio.wait_for(scenario(), 12))
+
+
+def test_report_during_the_wait_moves_the_entry_in_the_same_run(monkeypatch):
+    case = Waiting(monkeypatch)
+    scene = case.scene
+    model = prepare([call("update_booking_calendar", "write", **SLOT)], "완료")
+
+    async def scenario():
+        async with case.serve(model) as (client, checks):
+            run = await start(client, checks, scene)
+            await submit_approval(client, run)
+            await case.started.wait()
+            # 통화 중에는 실행 자리를 차지하지 않고, 끝났다고 말하지도 않는다.
+            assert not run.active
+            view = (await client.get(f"/api/runs/{run.id}")).json()
+            assert view["status"] == "running" and not view.get("booking_result")
+            assert scene.resources.update_calls == 0
+            recover, held = scene.phone.recover, []
+
+            async def read_with_slot(action):
+                held.append(run.active)
+                return await recover(action)
+
+            monkeypatch.setattr(scene.phone, "recover", read_with_slot)
+            case.publish()
+            case.release.set()
+            await run.worker
+            closed = await closed_result(checks, run)
+            assert closed.result_version == 1 and closed.status == "completed"
+            assert closed.booking_result.calendar == "updated"
+            assert closed.execution.phone.reads == 1
+            # 기다린 뒤에는 다른 실행과 같은 한도 안에서 이어 가야 한다.
+            assert held == [True]
+            assert scene.phone.dial_count == scene.resources.update_calls == 1
+
+    _run(scenario)
+
+
+@pytest.mark.parametrize("ending", ["no-report", "error", "too-long"])
+def test_missing_report_ends_truthfully_and_later_report_never_writes(monkeypatch, ending):
+    case = Waiting(monkeypatch)
+    scene = case.scene
+    model = prepare("기다렸지만 보고가 없었어요.")
+
+    async def wait(action):
+        case.actions.append(action)
+        if ending == "error":
+            raise ConnectionError("비공개 원문")
+        if ending == "too-long":
+            # 일정 반영 마감이 지나면 기다림도 끝난다. 시계가 멈춘 만큼만 실제로 기다린다.
+            await asyncio.Event().wait()
+
+    case.execution = replace(case.execution, wait_report=wait)
+    if ending == "too-long":
+
+        async def nearly(seconds):
+            scene.clock = scene.calendar_before - timedelta(seconds=0.2)
+
+        monkeypatch.setattr("app.runtime.check_execution.sleep", nearly)
+
+    async def scenario():
+        async with case.serve(model) as (client, checks):
+            run = await start(client, checks, scene)
+            await approve(client, run)
+            first = await closed_result(checks, run)
+            assert first.booking_result.outcome == "UNKNOWN" and first.status == "failed"
+            assert first.recheck and not first.recheck.stopped
+            if ending == "too-long":
+                assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
+                return
+            case.publish()
+            scene.clock = max(scene.clock, first.recheck.next_at)
+            await checks.rechecks.drain_once()
+            latest = await closed_result(checks, run)
+            assert latest.booking_result.outcome == "CONFIRMED"
+            assert latest.booking_result.calendar == "failed"
+            assert "캘린더 수정 요청을 보내지 않았어요." in latest.booking_result.summary
+            assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
+
+    _run(scenario)
+
+
+@pytest.mark.parametrize("ending", ["cancel", "restart"])
+def test_stopping_during_the_wait_neither_redials_nor_writes(monkeypatch, ending):
+    case = Waiting(monkeypatch)
+    scene, storage = case.scene, checkpoint.memory_storage()
+    model = prepare("통화 결과를 기다리고 있어요.")
+
+    async def scenario():
+        async with case.serve(model, storage) as (client, checks):
+            run = await start(client, checks, scene)
+            await submit_approval(client, run)
+            await case.started.wait()
+            if ending == "cancel":
+                view = (await client.post(f"/api/runs/{run.id}/cancel")).json()
+                assert view["status"] == "cancelled"
+        case.publish()
+        if ending == "restart":
+            again = AsyncMock()
+            case.execution = replace(case.execution, wait_report=again)
+        async with case.serve(model, storage) as (client, checks):
+            for restored in tuple(checks.runs.values()):
+                await restored.worker
+            closed = await closed_result(checks, run)
+            if closed.recheck and not closed.recheck.stopped:
+                scene.clock = max(scene.clock, closed.recheck.next_at)
+                await checks.rechecks.drain_once()
+                closed = await closed_result(checks, run)
+            assert closed.booking_result.outcome == "CONFIRMED"
+            assert closed.booking_result.calendar == "failed"
+            assert (closed.status == "cancelled") == (ending == "cancel")
+            assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
+            if ending == "restart":
+                # 발신을 접수한 서버만 기다린다. 복원한 실행은 같은 통화를 다시 기다리지 않는다.
+                again.assert_not_awaited()
+
+    _run(scenario)
+
+
+def test_inquiry_does_not_wait(monkeypatch):
+    waited = AsyncMock()
+    case = Waiting(monkeypatch, wait=waited)
+    model = prepare("문의 결과를 기다리고 있어요.")
+
+    async def scenario():
+        async with case.serve(model) as (client, checks):
+            run = await start(client, checks, case.scene)
+            await approve(client, run, "inquire_only")
+            assert (await closed_result(checks, run)).booking_result.outcome == "UNKNOWN"
+            waited.assert_not_awaited()
+
+    _run(scenario)
