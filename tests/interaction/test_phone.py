@@ -997,6 +997,33 @@ def test_disabled_and_validation(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    ("value", "numbers"),
+    [
+        ("", set()),
+        ("  ", set()),
+        ("+82 10-0000-0000", {"01000000000"}),
+        ("010-0000-0000, 02-000-0000,01000000000", {"01000000000", "020000000"}),
+    ],
+)
+def test_confirm_numbers_are_empty_by_default_and_normalized(monkeypatch, value, numbers):
+    monkeypatch.setenv("KAT_API_KEY", "fake")
+    monkeypatch.setenv("HEARTS_KAT_CONFIRM_NUMBERS", value)
+    settings = KatSettings.from_env()
+    assert settings.confirm_numbers == numbers
+    assert all(number not in repr(settings) for number in numbers)
+
+
+@pytest.mark.parametrize("key", ["fake", ""])
+@pytest.mark.parametrize("value", ["112", "010-0000-0000,", "01000000000 020000000", "*"])
+def test_malformed_confirm_numbers_stop_the_server_without_echoing_them(monkeypatch, key, value):
+    monkeypatch.setenv("KAT_API_KEY", key)
+    monkeypatch.setenv("HEARTS_KAT_CONFIRM_NUMBERS", value)
+    with pytest.raises(ValueError, match="HEARTS_KAT_CONFIRM_NUMBERS") as stopped:
+        install_playground(FastAPI(), shared=False)
+    assert value not in str(stopped.value) and stopped.value.__cause__ is None
+
+
+@pytest.mark.parametrize(
     "fields",
     [{}, {"phone_number": ""}, {"phone_number": "0507-0000-0000"}, {"phone_number": "112"}],
 )
