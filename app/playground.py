@@ -179,10 +179,10 @@ def install_playground(
         if request.url.path.startswith("/api/runs/inbox"):
             return JSONResponse({"detail": "제안이나 사진의 형식을 확인하세요."}, status_code=422)
         if request.url.path.startswith(
-            ("/api/calendar/events", "/api/devices/", "/api/notifications")
+            ("/api/calendar/events", "/api/devices/", "/api/notifications", "/api/proposals/")
         ):
             return JSONResponse(
-                {"detail": "일정·알림 또는 기기 입력을 확인하세요."}, status_code=422
+                {"detail": "일정·알림·제안 또는 기기 입력을 확인하세요."}, status_code=422
             )
         if request.url.path.startswith(("/runs/memory", "/api/runs/memory")):
             # 기본 응답에는 사용자가 쓴 글이 들어간다.
