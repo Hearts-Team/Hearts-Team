@@ -21,6 +21,8 @@ from app.contracts.proactivity import ConflictRef, HoldReason, HoldStatus, Propo
 
 from .columns import UtcDateTime
 
+# 한 번의 전송 시도가 기기를 맡는 시간. 이보다 뒤로 미룬 시도는 이미 끝났다.
+CLAIM_TIME = timedelta(seconds=30)
 # 기억할 순번의 수. 넘으면 가장 오래전에 처리한 것부터 잊는다.
 _MAX_ORDERS = 10_000
 # 표를 바꾸면 migrations/에 리비전을 추가한다. inbox.py의 표는 마이그레이션이 없어 따로 둔다.
@@ -245,8 +247,18 @@ class Store:
             "platform": registration.platform,
             "push_token": registration.push_token,
         }
-        order = self._in_order(scope, device_id, registration.sequence)
-        with order, self._engine.begin() as conn:
+        # 늦게 도착한 등록이면 미룬 알림을 건드리기 전에 멈춘다. 같은 사용자의 전송 기록과는 차례로 처리한다.
+        with self._in_order(scope, device_id, registration.sequence), self._turn(scope) as conn:
+            same = sa.select(devices.c.device_id).filter_by(device_id=device_id, **values)
+            if conn.scalar(same) is None:
+                # 이전 등록에서 미룬 알림을 새 토큰으로 바로 보낸다. 앞사람이 미룬 것도 함께 지운다.
+                # 아직 보내는 중일 수 있는 시도는 남겨 두 번 보내지 않는다.
+                conn.execute(
+                    device_claims.delete().where(
+                        device_claims.c.device_id == device_id,
+                        device_claims.c.retry_at > self._now() + CLAIM_TIME,
+                    )
+                )
             # 앱 재설치 뒤 토큰만 같아도 이전 설치·소유자에게 같은 푸시를 보내지 않는다.
             if registration.push_token:
                 if conn.dialect.name == "postgresql":
