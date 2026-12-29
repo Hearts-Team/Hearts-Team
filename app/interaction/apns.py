@@ -15,6 +15,20 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from app.contracts import PushNotification
 
+from .push_failure import InvalidDevice, SendFailed, known
+
+# https://developer.apple.com/documentation/usernotifications/handling-notification-responses-from-apns
+REASONS = frozenset(
+    (
+        "BadCollapseId BadDeviceToken BadExpirationDate BadMessageId BadPriority BadTopic "
+        "DeviceTokenNotForTopic DuplicateHeaders IdleTimeout InvalidPushType MissingDeviceToken "
+        "MissingTopic PayloadEmpty TopicDisallowed BadCertificate BadCertificateEnvironment "
+        "ExpiredProviderToken Forbidden InvalidProviderToken MissingProviderToken "
+        "UnrelatedKeyIdInToken BadEnvironmentKeyIdInToken BadPath MethodNotAllowed ExpiredToken "
+        "Unregistered PayloadTooLarge TooManyProviderTokenUpdates TooManyRequests "
+        "InternalServerError ServiceUnavailable Shutdown"
+    ).split()
+)
 _sending = ContextVar("hearts_apns_sending", default=False)
 
 
@@ -22,8 +36,12 @@ def _outside_apns(_record):
     return not _sending.get()
 
 
-class InvalidDevice(Exception):
-    """현재 토큰이 해당 앱과 전송 환경에서 유효하지 않다."""
+def _reason(response: httpx.Response) -> str:
+    try:
+        body = response.json()
+    except ValueError:
+        return "other"
+    return known(body.get("reason") if isinstance(body, dict) else None, REASONS)
 
 
 class APNs:
@@ -72,11 +90,14 @@ class APNs:
             raise ValueError("APNs 환경은 production 또는 sandbox입니다.")
         return cls(team, kid, key, topic, sandbox=environment == "sandbox", transport=transport)
 
-    async def send(self, token: str, push: PushNotification) -> bool:
+    async def send(self, token: str, push: PushNotification) -> None:
+        """접수하지 않으면 SendFailed, 접수 여부를 모르면 TimeoutError를 낸다."""
         now = int(time())
         expires = int(push.expires_at.timestamp())
-        if expires <= now or not re.fullmatch(r"(?:[a-fA-F0-9]{2}){16,2048}", token):
-            return False
+        if expires <= now:
+            raise SendFailed(code="expired")
+        if not re.fullmatch(r"(?:[a-fA-F0-9]{2}){16,2048}", token):
+            raise SendFailed(code="token_format")
         marker = _sending.set(True)
         try:
             if not self._jwt or not 0 <= now - self._issued < 45 * 60:
@@ -101,20 +122,19 @@ class APNs:
                     **push.model_dump(mode="json", include={"kind", "reference_id", "expires_at"}),
                 },
             )
-            if response.status_code == 410:
-                raise InvalidDevice
-            if response.status_code == 400:
-                try:
-                    body = response.json()
-                except ValueError:
-                    return False
-                if isinstance(body, dict) and body.get("reason") == "BadDeviceToken":
-                    raise InvalidDevice
-            return response.status_code == 200
+            status = response.status_code
+            if status == 200:
+                return
+            reason = _reason(response)
+            if status == 410 or (status == 400 and reason == "BadDeviceToken"):
+                raise InvalidDevice(status, reason)
+            raise SendFailed(status, reason)
         except httpx.TimeoutException:
             raise TimeoutError from None
-        except (httpx.HTTPError, jwt.PyJWTError):
-            return False
+        except httpx.HTTPError:
+            raise SendFailed(code="network") from None
+        except jwt.PyJWTError:
+            raise SendFailed(code="signing") from None
         finally:
             _sending.reset(marker)
 
