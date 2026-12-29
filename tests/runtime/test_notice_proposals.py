@@ -386,6 +386,26 @@ def test_a_booked_time_is_not_told_as_the_deadline_of_the_plan(proxy, live, api,
             assert shown["kind"] == "deadline_approaching" and "inquiry_needed" not in shown
 
 
+@pytest.mark.parametrize("named", [True, False])
+def test_a_plan_due_at_midnight_is_found_by_the_day_before(proxy, live, api, named):
+    """'31일 자정까지'로 적어 둔 일이다. '31일까지'라는 글에도 문의처를 다시 묻지 않는다."""
+    due = tomorrow(23, 59)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        midnight = (due + timedelta(minutes=1)).isoformat()
+        fields = {"window": None, "deadline": midnight, "inquiry": inquiry_at(tomorrow(14))}
+        put_event(client, owner, "건강검진", due, **fields)
+        # 이름이 그대로 적혀 있지 않으면 모델이 읽은 이름으로 찾는다.
+        text = f"건강검진은 {due.month}월 {due.day}일까지입니다"
+        if not named:
+            api[1].append(reads("건강검진", deadline=due))
+            text = f"검진 기한은 {spoken(due)}까지입니다"
+        submit(client, owner, _notice(_device(client, owner), text)).raise_for_status()
+        (shown,) = offered(client, owner)
+        assert shown["kind"] == "deadline_approaching" and "inquiry_needed" not in shown
+        assert len(api[0]) == (0 if named else 1)
+
+
 def test_a_problem_in_progress_is_not_offered_again_from_the_text(proxy, live, api):
     at = soon(3)
     with shared_client(proxy) as client:
