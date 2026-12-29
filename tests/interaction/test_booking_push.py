@@ -52,6 +52,14 @@ def notice():
     )
 
 
+async def refused(sending):
+    """토큰을 지우는 InvalidDevice도 SendFailed에 속하므로 종류까지 확인한다."""
+    with pytest.raises(SendFailed) as failure:
+        await sending
+    assert type(failure.value) is SendFailed
+    return failure.value.status, failure.value.code
+
+
 def test_apns_requires_complete_valid_settings(configured, monkeypatch):
     monkeypatch.setenv(PREFIX + "KEY_FILE", "/invalid/secret.p8")
     with pytest.raises(ValueError) as error:
@@ -121,15 +129,16 @@ def test_apns_does_not_follow_redirects_or_claim_delivery(configured, status, ca
         sender = APNs.from_env(transport=httpx.MockTransport(respond))
         try:
             for token in ("", TOKEN + "f", TOKEN + "/other", TOKEN + "?test"):
-                with pytest.raises(SendFailed):
-                    await sender.send(token, notice())
+                assert await refused(sender.send(token, notice())) == (None, "token_format")
             expired = notice().model_copy(
                 update={"expires_at": datetime.now(UTC) - timedelta(days=1)}
             )
-            with pytest.raises(SendFailed):
-                await sender.send(TOKEN, expired)
-            with pytest.raises(TimeoutError if status is None else SendFailed):
-                await sender.send(TOKEN, notice())
+            assert await refused(sender.send(TOKEN, expired)) == (None, "expired")
+            if status is None:
+                with pytest.raises(TimeoutError):
+                    await sender.send(TOKEN, notice())
+            else:
+                assert await refused(sender.send(TOKEN, notice())) == (status, "other")
         finally:
             await sender.close()
 
@@ -301,14 +310,12 @@ def test_android_uses_project_and_short_lived_credentials(tmp_path, monkeypatch,
     async def run():
         client = FCM.from_env(transport=httpx.MockTransport(respond))
         try:
-            with pytest.raises(SendFailed):
-                await client.send("", push)
+            assert await refused(client.send("", push)) == (None, "token_format")
+            expired = push.model_copy(update={"expires_at": datetime.now(UTC) - timedelta(days=1)})
+            assert await refused(client.send(token, expired)) == (None, "expired")
             await client.send(token, push)
-            for status in (401, 404, 307):
-                with pytest.raises(SendFailed) as failure:
-                    await client.send(token, push)
-                assert failure.value.status == status
-                assert not isinstance(failure.value, InvalidDevice)
+            for answer in ((401, "other"), (404, "NOT_FOUND"), (307, "other")):
+                assert await refused(client.send(token, push)) == answer
             with pytest.raises(TimeoutError):
                 await client.send(token, push)
             with pytest.raises(InvalidDevice):
