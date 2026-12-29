@@ -718,13 +718,15 @@ async def delete_activity(request: Request, activity_id: UUID) -> Response:
     },
 )
 async def get_status(
-    request: Request, run: CurrentRun, v2: BookingV2, after: int | None = None
+    run: CurrentRun, v2: BookingV2, after: int | None = None, *, request: Request = None
 ) -> RunView:
     if run.submitting_answer:
         raise HTTPException(503, ANSWER_UNCONFIRMED)
     if run.chat_only:
         from .chat_transport import text_view
 
+        if request is None:
+            raise HTTPException(404, "실행을 찾을 수 없습니다.")
         return await text_view(request, run)
     return run.view(after, booking_v2=v2)
 
@@ -761,6 +763,8 @@ async def events(
     if run.chat_only:
         from .chat_transport import text_stream
 
+        if request is None:
+            raise HTTPException(404, "실행을 찾을 수 없습니다.")
         stream = text_stream(request, run, stream)
     return StreamingResponse(
         stream,
