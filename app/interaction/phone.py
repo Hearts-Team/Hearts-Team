@@ -51,7 +51,8 @@ from app.integration.connectors.kat import (
     Receipt,
 )
 
-FINAL = {"COMPLETED", "NO_ANSWER", "BUSY", "REJECTED", "CANCELED", "FAILED"}
+INTERRUPTED = {"CANCELED", "FAILED"}
+FINAL = {"COMPLETED", "NO_ANSWER", "BUSY", "REJECTED"} | INTERRUPTED
 POLL_SECONDS = 2.5
 RESULT_GRACE_SECONDS = 5
 CALL_WAIT_SECONDS = MAX_SECONDS + 120  # 발신 설정, 연결 대기 및 상태 조회 여유
@@ -303,6 +304,14 @@ class Call(BaseModel):
         if receipt:
             status = receipt.status
         spec = CallSpec.model_validate(action.arguments)
+        result = self._result()
+        error = self.error
+        if status in INTERRUPTED and self.inquiry is None and not result and not error:
+            # 끊기기 전에 업체가 요청을 처리했을 수 있다. 늦은 보고를 받을 원본은 바꾸지 않는다.
+            error = (
+                "통화를 마치지 못했습니다. 요청이 처리됐는지는 알 수 없습니다. "
+                "자동으로 다시 걸지 않습니다."
+            )
         return CallView(
             id=action.operation_id,
             approval=self.approval.status,
@@ -313,8 +322,8 @@ class Call(BaseModel):
             status=status,
             end_reason=receipt.endReason if receipt else None,
             finished=self.finished,
-            result=self._result(),
-            error=self.error,
+            result=result,
+            error=error,
         )
 
 
@@ -709,23 +718,18 @@ class PhoneService:
                     execution_confirmed=True,
                     data=data | view.result.model_dump(include={"outcome", "summary"}),
                 )
-            unknown = view.status in {"COMPLETED", "UNKNOWN"}
-            if unknown:
-                error = "통화는 끝났지만 업무 결과를 확인하지 못했습니다."
-            elif view.status in {"CANCELED", "FAILED"}:
-                # 끊기기 전에 업체가 요청을 처리했을 수 있다.
-                error = (
-                    "통화를 마치지 못했습니다. 요청이 처리됐는지는 알 수 없습니다. "
-                    "자동으로 다시 걸지 않습니다."
-                )
-            else:
-                error = "통화를 마치지 못했습니다. 자동으로 다시 걸지 않습니다."
+            unknown = view.status in {"COMPLETED", "UNKNOWN"} or view.status in INTERRUPTED
             return ToolResult(
                 operation_id=operation_id,
                 outcome=ToolOutcome.UNKNOWN if unknown else ToolOutcome.FAILED,
                 execution_confirmed=call.receipt is not None,
                 data=data,
-                error=view.error or error,
+                error=view.error
+                or (
+                    "통화는 끝났지만 업무 결과를 확인하지 못했습니다."
+                    if unknown
+                    else "통화를 마치지 못했습니다. 자동으로 다시 걸지 않습니다."
+                ),
             )
         except TimeoutError:
             return ToolResult(
