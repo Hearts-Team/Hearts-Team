@@ -1478,7 +1478,7 @@ function openMemories() {
     const remove = append(actions, "button", "삭제", "outline remove");
     remove.setAttribute("aria-label", "삭제: " + item.text.slice(0, 80));
     remove.onclick = async () => {
-      if (!confirm("이 기억을 지울까요? 되돌릴 수 없습니다. 대화에 남은 글은 함께 지우지 않습니다.")) return;
+      if (!confirm("이 기억을 지울까요? 되돌릴 수 없습니다. 대화에 남은 글은 함께 지우지 않습니다.\n\n바꿔 말하기 전의 말이 목록에 남아 있으면 이 기억을 지운 뒤 그 말이 다시 쓰일 수 있습니다. 필요 없으면 그 기억도 지워 주세요.")) return;
       remove.disabled = true;
       listNotice.textContent = "";
       try {
