@@ -557,11 +557,7 @@ class Booking:
             raise HTTPException(409, "이미 문의처가 있는 제안입니다.")
         digest = hashlib.sha256(body.model_dump_json().encode()).hexdigest()
         async with self._locks.setdefault(owner, asyncio.Lock()):
-            source = proposal_id
-            saved = await asyncio.to_thread(self.store.receive, owner, source)
-            while saved and (ended := await self._lapsed(owner, saved[0])):
-                source = ended
-                saved = await asyncio.to_thread(self.store.receive, owner, source)
+            source, saved = await self._registration(owner, proposal_id)
             if not saved:
                 if source == proposal_id and not await self.current(owner, proposal_id):
                     raise HTTPException(409, "제안이 만료되었거나 원본이 변경되었습니다.")
@@ -581,12 +577,19 @@ class Booking:
                 raise HTTPException(409, "겹치지 않아 더 도울 일이 없습니다.")
         return await self.proposals.get_proposal(owner, rows[0].proposal_id)
 
-    async def _lapsed(self, owner: Scope, receipt: Receipt) -> UUID | None:
-        """이 접수로 만든 제안이 답 없이 끝났으면 그 번호."""
-        rows = await asyncio.to_thread(self.store.sources, owner, (receipt.event_id,))
-        if rows and await self.proposals.lapsed(owner, rows[0].proposal_id):
-            return rows[0].proposal_id
-        return None
+    async def _registration(self, owner: Scope, source: UUID) -> tuple[UUID, list[Receipt]]:
+        """이 제안에 문의처를 더한 마지막 접수. 그것으로 만든 제안도 답 없이 끝났으면 거기에 새로 더한다."""
+        saved = await asyncio.to_thread(self.store.receive, owner, source)
+        while saved:
+            rows = await asyncio.to_thread(self.store.sources, owner, (saved[0].event_id,))
+            if not rows:
+                break
+            made = rows[0].proposal_id
+            following = await asyncio.to_thread(self.store.receive, owner, made)
+            if not following and not await self.proposals.lapsed(owner, made):
+                break
+            source, saved = made, following
+        return source, saved
 
     @staticmethod
     async def _enroll(
