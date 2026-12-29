@@ -72,12 +72,25 @@ def says_cancelled(text: str) -> bool:
     return bool(_CANCELLED.search(unicodedata.normalize("NFKC", text)))
 
 
+def names_a_plan(text: str) -> bool:
+    """적힌 이름만 보고 본인 일정의 소식으로 여겨도 되는 글인가.
+
+    광고, 인증 값이 든 글, 취소를 알리는 글은 이름이 같아도 그 일정을 지키라는 소식이 아니다.
+    """
+    return _clean(text) is not None and not says_cancelled(text)
+
+
 def prepare(text: str) -> str | None:
     """모델에 보낼 글을 돌려준다. 보낼 필요가 없으면 None이다.
 
     인증 값이 든 글, 광고라고 밝힌 글, 때를 말하지 않는 글은 보내지 않는다. 나머지에서도 업무명과 시각을
     읽는 데 필요 없는 것을 지운다. 형식이 정해진 것만 지울 수 있어, 글로 풀어 쓴 개인정보는 남는다.
     """
+    cleaned = _clean(text)
+    return cleaned if cleaned and _WHEN.search(cleaned) else None
+
+
+def _clean(text: str) -> str | None:
     # 전각으로 적은 수와 기호도 같은 규칙으로 읽는다. "①2시"의 ①은 그러다 옆의 수에 붙으므로 먼저 지운다.
     plain = unicodedata.normalize("NFKC", _BULLET.sub(" ", text))
     if len(plain) > MAX_PLAIN:
@@ -99,4 +112,4 @@ def prepare(text: str) -> str | None:
     text = " ".join(text.split())
     if _AUTH.search(text) and _CODE.search(text):
         return None
-    return text if _WHEN.search(text) else None
+    return text

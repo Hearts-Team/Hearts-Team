@@ -2,7 +2,7 @@
 
 import pytest
 
-from app.integration.notice_text import MAX_PLAIN, prepare, says_cancelled
+from app.integration.notice_text import MAX_PLAIN, names_a_plan, prepare, says_cancelled
 
 
 @pytest.mark.parametrize(
@@ -191,3 +191,19 @@ def test_only_a_finished_cancellation_counts():
         "예약이 확정되었습니다",
     ):
         assert not says_cancelled(text), text
+
+
+def test_only_news_about_the_plan_is_tied_to_it_by_name():
+    for text in (
+        "치과 예약이 있습니다",
+        "내일 오후 3시 치과 예약입니다. 문의 02-123-4567",
+        "치과 예약: 취소하시려면 전날까지 연락 주세요",
+    ):
+        assert names_a_plan(text), text
+    for text in (
+        "(광고) 치과 예약 할인",
+        "[Web발신]\n(광고) 내일 치과 예약 할인",
+        "치과 예약 확인 인증번호 482913을 입력하세요",
+        "치과 예약이 취소되었습니다",
+    ):
+        assert not names_a_plan(text), text
