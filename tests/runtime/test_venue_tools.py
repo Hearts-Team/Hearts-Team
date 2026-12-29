@@ -201,14 +201,30 @@ def test_choice_review_only_retries_once_for_available_choices(event, api, case,
 
 
 def reserve(
-    client, api, event, book, ref, choice, previous=None, *, stop=None, proposal=None, goal=None
+    client,
+    api,
+    event,
+    book,
+    ref,
+    choice,
+    previous=None,
+    *,
+    stop=None,
+    proposal=None,
+    goal=None,
+    minute=0,
+    answer="선택하신 매장 예약을 확인했어요.",
 ):
     sent, replies = api
     ledger = client.portal.call(book.read)
     merchant, hour, size, minutes = choice
     offers = ledger.offers(ref, event, datetime.now(SEOUL), size, minutes)
     selected = next(
-        o for o in offers if o.slot.merchant_id == merchant and o.slot.starts_at.hour == hour
+        o
+        for o in offers
+        if o.slot.merchant_id == merchant
+        and o.slot.starts_at.hour == hour
+        and o.slot.starts_at.minute == minute
     )
     other = next(o for o in offers if o.slot_id != selected.slot_id)
     lookup = tool("get_schedule", day=event.window.start.date().isoformat())
@@ -237,7 +253,8 @@ def reserve(
     )
     if stop != "choice":
         replies.append(tool("reserve_venue", slot_id=str(selected.slot_id)))
-    answer = "여기까지 확인할게요." if stop else "선택하신 매장 예약을 확인했어요."
+    if stop:
+        answer = "여기까지 확인할게요."
     if stop != "cancel":
         replies.append(response(message(answer)))
     if proposal:
@@ -304,6 +321,7 @@ def reserve(
     rows = client.portal.call(book.read).rows(ref)
     if stop:
         assert rows == ledger.rows(ref)
+        assert all("next_visits" not in output for output in outputs(sent[-1]))
     else:
         assert rows[:-1] == ledger.rows(ref)
         assert rows[-1].operation_id == UUID(card["action"]["operation_id"])
@@ -312,6 +330,69 @@ def reserve(
         assert str(rows[-1].reservation_id) in outputs(sent[-1])[-1]
         assert done["venue_follow_up"] is True
     return done
+
+
+@pytest.mark.parametrize(
+    "goal,answer,label",
+    [
+        (
+            "세 명이 한 시간 반 체험할 곳을 찾아 줘.",
+            "예약했어요. 여울반점 13:00은요?",
+            "여울반점 13:00",
+        ),
+        ("체험 한 곳만 예약해 줘.", "요청하신 한 곳을 예약했어요.", None),
+        ("체험을 예약해 줘.", "여울반점 13:00 또는 모퉁이 보드게임 14:00은요?", None),
+        ("체험을 예약해 줘.", "여울반점 12:30은요?", None),
+    ],
+)
+def test_only_one_known_visit_can_be_carried_forward(event, api, goal, answer, label):
+    sent, _ = api
+    with local_client() as client:
+        book, ref = seed(client, event)
+        done = reserve(
+            client, api, event, book, ref, ("studio", 11, 3, 90), goal=goal, answer=answer
+        )
+        visits = json.loads(outputs(sent[-1])[-1])["data"]["next_visits"]
+        assert {v["label"] for v in visits} == {"여울반점 13:00", "모퉁이 보드게임 14:00"}
+        assert "한 곳만 원하거나" in json.dumps(sent[-1]["input"], ensure_ascii=False)
+        run = client.app_state["runs"][UUID(done["run_id"])]
+        (row,) = client.portal.call(book.read).rows(ref)
+        expected = (row.reservation_id, label) if label else None
+        assert run.suggested_visit() == expected
+
+
+@pytest.mark.parametrize("no_time", [True, False])
+def test_empty_or_failed_suggestion_keeps_confirmed_visit(event, api, monkeypatch, no_time):
+    sent, _ = api
+    if not no_time:
+
+        def unavailable(*args):
+            raise Changed
+
+        monkeypatch.setattr("app.runtime.venue_tools._next_visits", unavailable)
+    with local_client() as client:
+        book, ref = seed(client, event)
+        done = reserve(client, api, event, book, ref, ("corner", 18 if no_time else 14, 2, 120))
+        assert json.loads(outputs(sent[-1])[-1])["data"]["next_visits"] == []
+        assert done["venue_follow_up"] and len(client.get(DATA).json()["reservations"]) == 1
+
+
+def test_evicted_run_keeps_booking_reference_without_suggested_visit(event, api):
+    sent, replies = api
+    with local_client() as client:
+        book, ref = seed(client, event)
+        done = reserve(
+            client, api, event, book, ref, ("studio", 11, 3, 90), answer="여울반점 13:00은요?"
+        )
+        before = client.app_state["runs"].pop(UUID(done["run_id"]))
+        assert before.suggested_visit() is not None
+        replies.append(response(message("어느 장소를 말씀하시나요?")))
+        path = start(client, "한 시간으로 해줘.", done["run_id"])
+        wait_for_run(client, path, "completed")
+        context = json.dumps(sent[-1]["input"], ensure_ascii=False)
+        assert event_ref(ref) in context and "여울반점" not in context
+        assert "추측하지 말고 묻는다" in context
+        assert len(client.get(DATA).json()["reservations"]) == 1
 
 
 @pytest.mark.parametrize(

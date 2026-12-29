@@ -98,7 +98,10 @@ def test_short_appointment_considers_visit_evidence_before_any_chat(event, api, 
         assert not replies and not client.get(DATA).json()["reservations"]
 
 
-def test_daily_dinner_choice_to_two_approved_visits_and_calendar(event, api, use_calendar):
+@pytest.mark.parametrize("hour,minute,following", [(12, 30, 14), (13, 0, 15)])
+def test_daily_dinner_choice_to_two_approved_visits_and_calendar(
+    event, api, use_calendar, hour, minute, following
+):
     event = event.model_copy(update={"title": "데이트 · 둘이 점심 한 시간"})
     use_calendar(event)
     sent, replies = api
@@ -145,8 +148,18 @@ def test_daily_dinner_choice_to_two_approved_visits_and_calendar(event, api, use
 
         # D3. reserve는 수락 후 ask_user 선택과 별도 승인 사이에 장부가 비었는지도 검사한다.
         accepted = len(sent)
+        label = f"모퉁이 보드게임 {following}:00"
+        suggestion = f"식당 예약을 확인했어요. 도보 5분인 {label}에 가실까요? 얼마나 계실래요?"
         lunch = reserve(
-            client, api, event, book, ref, ("yeoul", 13, 2, 60), proposal=proposal["proposal_id"]
+            client,
+            api,
+            event,
+            book,
+            ref,
+            ("yeoul", hour, 2, 60),
+            minute=minute,
+            proposal=proposal["proposal_id"],
+            answer=suggestion,
         )
         context = json.dumps(sent[accepted]["input"], ensure_ascii=False)
         assert choice.request in context and memory["text"] in context
@@ -158,30 +171,52 @@ def test_daily_dinner_choice_to_two_approved_visits_and_calendar(event, api, use
         resume = client.get(f"/runs/{lunch['run_id']}/venue-resume").raise_for_status().json()
         assert resume["stage"] == "continue"
 
-        # D4. 14시 종료 후 5분을 걸어야 해서 정각마다 받는 매장의 14시 자리는 쓸 수 없다.
+        # D4. 추가 입력 전에 승인 결과를 설명하는 모델이 도보 이동 후 가능한 후보들을 받는다.
+        data = json.loads(outputs(sent[-1])[-1])["data"]
+        visits = data["next_visits"]
+        assert "지금 최종 답변에서 먼저" in json.dumps(sent[-1]["input"], ensure_ascii=False)
+        assert {
+            "label": label,
+            "category": "보드게임",
+            "walk_minutes": 5,
+            "visits": 2,
+            "available_minutes": [60, 120, 180],
+        } in visits
+        assert {v["category"] for v in visits} == {"한식당", "보드게임", "공예"}
+        assert all("slot_id" not in v and "paid_at" not in v for v in visits)
+        assert lunch["message"] == suggestion and lunch["venue_follow_up"]
+        assert len(client.get(DATA).json()["reservations"]) == 1
+
+        # 수락한 원문은 넘기지 않고 앞서 언급한 후보만 연결한다. 조건을 받아 다시 조회한다.
         replies.append(tool("Extraction", remember=[], forget=[], asked=False))
+        follow_up = len(sent) + 1
         games = reserve(
             client,
             api,
             event,
             book,
             ref,
-            ("corner", 15, 2, 120),
+            ("corner", following, 2, 120),
             lunch["run_id"],
-            goal="식사 뒤에는 보드게임을 두 시간 하고 싶어.",
+            goal="두 시간으로 해줘.",
         )
+        context = json.dumps(sent[follow_up]["input"], ensure_ascii=False)
+        assert label in context and event_ref(ref) in context and "두 시간으로 해줘." in context
+        assert choice.request not in context and suggestion not in context
+        assert "next_visits" not in json.loads(outputs(sent[-1])[-1])["data"]
         offers = json.loads(outputs(sent[-1])[1])["choices"]
         nearby = [item for item in offers if item["merchant_id"] == "corner"]
         assert nearby and all(item["walk_minutes"] == 5 for item in nearby)
-        assert not any("14:00~" in item["label"] for item in nearby)
+        assert ("14:00~" in nearby[0]["label"]) == (following == 14)
         rows = client.get(DATA).raise_for_status().json()["reservations"]
         first, second = rows
         assert first["operation_id"] != second["operation_id"]
         assert first["status"] == second["status"] == "confirmed"
         assert first["party_size"] == second["party_size"] == 2
-        assert first["ends_at"] == event.window.start.replace(hour=14).isoformat()
-        assert second["starts_at"] == event.window.start.replace(hour=15).isoformat()
-        assert second["ends_at"] == event.window.start.replace(hour=17).isoformat()
+        lunch_end = event.window.start.replace(hour=hour + 1, minute=minute)
+        assert first["ends_at"] == lunch_end.isoformat()
+        assert second["starts_at"] == event.window.start.replace(hour=following).isoformat()
+        assert second["ends_at"] == event.window.start.replace(hour=following + 2).isoformat()
 
         # D5. 내일은 요청일 기준이다. 기기에서 저장하기 직전에 두 확정 건을 다시 읽는다.
         tomorrow = datetime.now(SEOUL).date() + timedelta(days=1)

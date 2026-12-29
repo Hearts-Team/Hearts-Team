@@ -1,6 +1,7 @@
 """기존 Agent Loop에 추가하는 매장 도구. 조회와 승인 후 다음 행동은 모델이 정한다."""
 
 import json
+import logging
 from collections.abc import Callable, Sequence
 from datetime import date, datetime
 from typing import Annotated, Literal
@@ -9,7 +10,7 @@ from uuid import UUID, uuid5
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.tools import InjectedToolArg, tool
 from psycopg import Error as DatabaseError
-from pydantic import AwareDatetime, Field, PositiveInt
+from pydantic import AwareDatetime, Field, PositiveInt, PrivateAttr
 
 from app.contracts import (
     Action,
@@ -28,7 +29,8 @@ from app.contracts._base import Contract
 from app.contracts.agenda import AgendaEntry
 from app.contracts.interfaces import ActionConflict, Arguments, ToolSpec
 from app.contracts.operations import ResourceReadError
-from app.integration.venues import Book, CalendarPlan, Changed, Offer, Reservation, Source
+from app.integration.notice_times import SEOUL
+from app.integration.venues import Book, CalendarPlan, Changed, Ledger, Offer, Reservation, Source
 
 from .previews import RunPreviews
 from .state import AgentState
@@ -49,14 +51,23 @@ RULES = """매장 도구는 시연 자료에만 접근한다. 이 자료를 외�
 이미 알려진 일정과 조건은 다시 묻지 않는다. 방문 이력은 visit_history에서 확인하고 선호와 현재 요청을 반영한다.
 약속 제목으로 인원과 이용 시간을 추측하지 않는다. 조회해도 모르는 조건만 ask_user로 함께 묻는다.
 앞 예약의 인원은 사용자가 바꾸지 않으면 이어 쓸 수 있다. 시연 매장은 예약 앱을 묻지 않는다.
-후보는 venue_availability가 반환한 시간 중에서 고른다. 이용 시간이 바뀌면 분 단위로 다시 조회한다.
+예약 후보는 venue_availability가 반환한 시간 중에서 고른다. 이용 시간이 바뀌면 분 단위로 다시 조회한다.
 추천 근거는 실제 방문 횟수나 앞 예약에서의 도보 시간처럼 조회된 사실로 짧게 설명한다.
 예약할 때는 ask_user의 질문에 추천 근거를 넣고 options에는 조회한 label을 그대로 넣는다.
 후보가 하나뿐이어도 보류할 선택지를 둔다. 고른 후보와 일치하는 slot_id에만 승인을 요청한다.
 가능한 후보가 없거나 거절하면 기존 예약은 유지한다. 사용자가 여전히 원할 때만 다른 조건을 제안한다.
-한 실행에서 같은 승인 도구를 두 번 요청할 수 없다. 요청한 계획에 다음 방문이 남아 있다면
-확정한 종료 시각과 이동 시간을 반영해 제안하고 다음 대화에서 이어간다. 새 방문을 임의로 추가하지 않는다.
+한 실행에서 같은 승인 도구를 두 번 요청할 수 없다. 다음 방문을 임의로 예약하지 않는다.
 예약 성공은 장부에서 확인된 값만 안내한다. 캘린더 미리보기는 실제 저장이나 알림 등록을 뜻하지 않는다."""
+
+NEXT_VISIT_RULES = """reserve_venue가 성공하면 확정 내역부터 안내한다. 첫 예약 결과의 next_visits는
+같은 인원이 종료 후 걸어서 갈 수 있는 다른 방문처별 첫 가능 시각과 그때 가능한 이용 시간(분)이다.
+이 목록은 제안에만 사용한다. 성공이 확인되지 않았거나 목록이 없으면 다음 장소를 먼저 제안하지 않는다.
+사용자가 다음 활동을 말하지 않았어도 일정의 목적과 남은 시간, 취향, 방문 횟수와 이동 시간을
+고려해 앞 활동과 잘 어울리는 곳이 있으면 지금 최종 답변에서 먼저 한 곳을 제안한다.
+후보의 label을 그대로 한 번 쓰고 추천 이유와 도보 시간을 짧게 알린 뒤 의향과 모르는 조건만 묻는다.
+첫 요청이 한 장소에 관한 것만으로 다음 활동까지 거절했다고 보지 않는다.
+명시적으로 한 곳만 원하거나 거절한 경우, 근거가 부족하거나 맞는 후보가 없으면 제안을 생략한다.
+제안은 예약이 아니다. 이때는 ask_user나 추가 승인을 요청하지 말고 다음 대화에서 이어간다."""
 
 CHOICE_RULES = """장소를 정하는 제안을 수락했거나 매장 선택·예약을 원하면 venue_availability의
 purpose를 choose로 한다. 단순 정보 조회만 원하면 lookup이다. 매장과 시간을 직접 말해도
@@ -147,6 +158,37 @@ def describe(row: Reservation) -> dict:
     return row.model_dump(mode="json", exclude={"operation_id"})
 
 
+def _next_visits(
+    ledger: Ledger, source: Source, event: AgendaEntry, row: Reservation, now: datetime
+) -> list[dict]:
+    """장소를 고르지 않고 매장별 첫 빈자리만 요약한다. 예약 가능한 참조는 발급하지 않는다."""
+    if ledger.rows(source) != (row,):
+        return []
+    categories = {v.merchant_id: v.category for v in ledger.venues}
+    day = row.ends_at.astimezone(SEOUL).date()
+    first: dict[str, Offer] = {}
+    durations: dict[tuple[str, datetime], list[int]] = {}
+    for minutes in sorted({m for v in ledger.venues for m in v.durations}):
+        for offer in ledger.offers(source, event, now, row.party_size, minutes, on_date=day):
+            slot = offer.slot
+            if slot.merchant_id == row.merchant_id:
+                continue
+            durations.setdefault((slot.merchant_id, slot.starts_at), []).append(minutes)
+            earliest = first.get(slot.merchant_id)
+            if not earliest or slot.starts_at < earliest.slot.starts_at:
+                first[slot.merchant_id] = offer
+    return [
+        {
+            "label": f"{offer.slot.merchant} {offer.slot.starts_at:%H:%M}",
+            "category": categories[key],
+            "walk_minutes": offer.walk_minutes,
+            "visits": offer.visits,
+            "available_minutes": durations[key, offer.slot.starts_at],
+        }
+        for key, offer in first.items()
+    ]
+
+
 class VenueTools(Contract):
     """조회한 참조와 승인 대조값만 실행 체크포인트에 남긴다."""
 
@@ -160,6 +202,14 @@ class VenueTools(Contract):
     previous: Source | None = None
     previous_run_id: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     receipt: Reservation | None = Field(default=None, exclude_if=lambda v: v is None)
+    _next_labels: tuple[str, ...] = PrivateAttr(default=())
+
+    def suggested_visit(self, message: str) -> tuple[UUID, str] | None:
+        """제안 수락으로 시작한 대화 원문 대신 장부에서 만든 표시값 한 개만 이어간다."""
+        matches = [label for label in self._next_labels if label in message]
+        if self.receipt and len(matches) == 1:
+            return self.receipt.reservation_id, matches[0]
+        return None
 
     def restore(self, saved: "VenueTools") -> None:
         """그래프를 재개할 때 이미 바인딩한 도구가 같은 시점의 조회값을 사용한다."""
@@ -343,14 +393,24 @@ class VenueTools(Contract):
             if action.scope != task.scope or action.task_id != task.task_id:
                 raise ActionConflict("다른 실행의 예약입니다.")
             try:
-                ledger, _ = await book.current(offer.source)
+                ledger, event = await book.current(offer.source)
                 row = ledger.verified(offer, action.operation_id)
                 if self.chat_only:
                     self.receipt = row
             except (Changed, ResourceReadError):
                 return ToolResult(operation_id=action.operation_id, outcome=ToolOutcome.UNKNOWN)
+            data = describe(row)
+            if not self.chat_only and not offer.previous:
+                try:
+                    visits = _next_visits(ledger, offer.source, event, row, now())
+                except Exception:
+                    # 부가 정보 계산 실패로 확정된 예약에 재승인을 요구하지 않는다.
+                    logging.getLogger(__name__).warning("예약 후 방문 후보 계산 실패")
+                    visits = []
+                self._next_labels = tuple(visit["label"] for visit in visits)
+                data["next_visits"] = visits
             return ToolResult(
-                operation_id=action.operation_id, outcome=ToolOutcome.SUCCEEDED, data=describe(row)
+                operation_id=action.operation_id, outcome=ToolOutcome.SUCCEEDED, data=data
             )
 
         @tool(args_schema=_Reserve)
