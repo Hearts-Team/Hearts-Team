@@ -564,6 +564,7 @@ DEPLOY_LOCK acquired wait_s=7 rc=0
 | 실패 코드 (`DEPLOY_CHECK_FAILED` 뒤) | 확인할 항목 |
 | --- | --- |
 | `playground_mode` | 서버 모드가 `off` 또는 `shared`인지 확인합니다. |
+| `phone_config` | `.env`의 `KAT_API_KEY`, `KAT_RESULT_URL`, `KAT_RESULT_SECRET`, `HEARTS_KAT_CONFIRM_NUMBERS` 형식을 확인합니다. 번호 목록 끝에 남은 쉼표도 오류입니다. 비워 둔 값은 통과합니다. |
 | `key_database` | API 전용 계정으로 `developer_keys`의 필수 열을 조회하고 `last_used_at`을 갱신할 수 있어야 합니다. 검사 대상은 0행입니다. |
 | `booking_database` | 실행 DB 주소, [마이그레이션](../migrations/README.md)과 6개 표의 조회·추가·수정·삭제 권한을 확인합니다. |
 | `budget_config` | 일일 한도 설정과 원장의 절대 경로를 확인합니다. |
@@ -577,6 +578,8 @@ DEPLOY_LOCK acquired wait_s=7 rc=0
 2초마다 다시 확인하며 전체 대기 한도는 60초입니다. 실패하면 통화 상태와 최신 `dev` 배포 여부를 확인한 뒤 미배포 상태인 최신 작업만 다시 실행합니다.
 이 검사는 새 발신을 차단하지 않습니다. 마지막 확인 뒤 시작한 통화, 배포 스크립트를 거치지 않은 재시작이나 터널 장애까지 보호하지는 못합니다.
 
+전화 설정이 잘못되면 새 API도, 같은 `.env`를 쓰는 직전 API도 시작하지 못합니다. 이미지를 배포하지 않고 `.env`만 고쳐
+API를 다시 만들 때도 교체하기 전에 같은 검사 명령을 먼저 실행하세요.
 활성 키가 없거나 예산이 0이어도 통과할 수 있습니다. 모델 호출·실행 복원·오래된 기록 정리는 하지 않습니다.
 새 원장 파일은 생길 수 있지만 검사 데이터는 남기지 않습니다. 검사 실패 시 직전 Compose 파일을 복원하고
 기존 서비스를 유지합니다. SSM 명령 출력에서 실패 코드를 확인하고 원인을 해결한 뒤 다시 배포하세요.
