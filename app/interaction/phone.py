@@ -82,6 +82,9 @@ REPORT_OUTCOMES = {
 }
 CHECK_KAT = " 발신 여부는 KAT 세션에서 확인하세요. 자동으로 다시 걸지 않습니다."
 PHONE_RULES = (
+    "업체나 기관에 물어보거나 요청해야 끝나는 일은 사용자에게 시키지 말고 "
+    "전화 대행을 제안하세요. "
+    "어느 주문이나 예약인지 분명하지 않으면 전화 이야기 없이 그것만 먼저 물으세요. "
     "전화 대행은 make_phone_call을 단독으로 한 번만 호출하세요. "
     "번호가 불분명하면 사용자에게 묻고 추측하거나 대체하지 마세요. "
     "사용자 승인과 통화가 끝나면 결과를 참고해 요청에 남은 조회를 이어가세요. "
@@ -707,17 +710,22 @@ class PhoneService:
                     data=data | view.result.model_dump(include={"outcome", "summary"}),
                 )
             unknown = view.status in {"COMPLETED", "UNKNOWN"}
+            if unknown:
+                error = "통화는 끝났지만 업무 결과를 확인하지 못했습니다."
+            elif view.status in {"CANCELED", "FAILED"}:
+                # 끊기기 전에 업체가 요청을 처리했을 수 있다.
+                error = (
+                    "통화를 마치지 못했습니다. 요청이 처리됐는지는 알 수 없습니다. "
+                    "자동으로 다시 걸지 않습니다."
+                )
+            else:
+                error = "통화를 마치지 못했습니다. 자동으로 다시 걸지 않습니다."
             return ToolResult(
                 operation_id=operation_id,
                 outcome=ToolOutcome.UNKNOWN if unknown else ToolOutcome.FAILED,
                 execution_confirmed=call.receipt is not None,
                 data=data,
-                error=view.error
-                or (
-                    "통화는 끝났지만 업무 결과를 확인하지 못했습니다."
-                    if unknown
-                    else "통화를 마치지 못했습니다. 자동으로 다시 걸지 않습니다."
-                ),
+                error=view.error or error,
             )
         except TimeoutError:
             return ToolResult(

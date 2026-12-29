@@ -373,11 +373,7 @@ def project_result(
         result=TaskResult(task_id=state.task_id, status=status, message=message),
         booking=booking,
         preview=RunPreviews.check_result(status, message),
-        resolve=reason == "resolved"
-        or bool(
-            booking
-            and booking.outcome == "CONFIRMED"
-            and execution.grant.phone.requirements.purpose == "reschedule"
-        ),
+        # 새 예약도 확정되면 마감까지 할 일이 끝난다. 남겨 두면 같은 예약을 또 전화할 수 있다.
+        resolve=reason == "resolved" or bool(booking and booking.outcome == "CONFIRMED"),
         missing=review.unmet,
     )
