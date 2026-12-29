@@ -24,7 +24,7 @@ import psycopg
 from app.contracts import Scope, Task, TaskSource
 from app.memory.extraction import EXTRACT_PROMPT
 from app.memory.retrieval import SELECT_PROMPT
-from app.runtime.graph import MEMORY_RULES, SYSTEM_PROMPT
+from app.runtime.graph import MEMORY_RULES, READ_PROMPTS
 from tools.memory_lab import db
 from tools.memory_lab.adapters import FACTORIES, Access, Refused
 from tools.memory_lab.schema import (
@@ -600,7 +600,7 @@ def replay(
     }
     models = ["offline-quote"] * (variant is None) + ["offline-preference"] * answer
     prompts = [EXTRACT_PROMPT, SELECT_PROMPT] * (variant is None)
-    prompts += [SYSTEM_PROMPT, MEMORY_RULES] * answer
+    prompts += [READ_PROMPTS.system, MEMORY_RULES] * answer
     if models:
         conditions |= {"model": "+".join(models), "prompt": digest(prompts)}
     cases = []

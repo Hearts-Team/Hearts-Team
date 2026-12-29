@@ -422,8 +422,8 @@ class Proposals:
     async def evaluate(self, event: Event, calendar: CalendarSnapshot | None) -> Proposal | None:
         """새로 알릴 일이면 제안을 저장하고 돌려준다. 알릴 일이 없거나 이미 알렸으면 None이다.
 
-        일정을 믿을 수 없어 겹치는지 모르면 ResourceReadError를 낸다. 알릴 일이 없는 것과 다르므로
-        일정을 다시 가져와 부른다.
+        일정을 믿을 수 없거나 모델이 답하지 않아 겹치는지 모르면 ResourceReadError를 낸다. 알릴 일이
+        없는 것과 다르므로 나중에 다시 부른다.
         """
         facts = NotificationFacts.model_validate(event.payload)
         if await asyncio.to_thread(self._store.offered, event.scope, event.event_id):
@@ -433,6 +433,9 @@ class Proposals:
         if not decision.tell:
             if findings.gap and decision.silence is None:
                 raise ResourceReadError("incomplete")
+            if decision.held and decision.unknown is UnknownReason.NO_RESPONSE:
+                # 겹치는지 묻지 못했을 뿐이다. 알릴 것이 없는 것과 다르다.
+                raise ResourceReadError("unavailable")
             return None
         return await self._offer(event, facts, decision)
 
@@ -530,19 +533,15 @@ class Proposals:
                 return None
             if by_id:
                 # 같은 시간의 다른 업무를 합치거나 제목을 외부로 보낼 필요가 없다.
-                earlier = [
-                    r
-                    for r in related
-                    if r.source
-                    and r.source.resource_id == event.resource_id
-                    and r.saved.conflict == draft.saved.conflict
-                    and (r.source.revision == event.revision or _done_deadline(r, draft))
-                ]
+                earlier = [r for r in related if _same_plan(r, draft)]
             else:
                 earlier = await self._same_problem(draft, related)
             if not all(_may_offer_again(record, now) for record in earlier):
                 return None
-            record = _continue(draft, earlier)
+            # 번호를 잇는 것은 그 일의 제안이 모두 이것과 같은 일일 때만이다. 고치기 전의 일정으로 만든
+            # 제안이 섞여 있으면, 그것이 더 늦게 끝나 새 제안을 가릴 수 있다.
+            mixed = {r.problem_id for r in related if r not in earlier}
+            record = _continue(draft, [r for r in earlier if r.problem_id not in mixed])
             if await asyncio.to_thread(
                 self._store.offer, event.scope, record, related, announce=announce
             ):
@@ -652,6 +651,24 @@ class Proposals:
         if isinstance(answer, UnknownReason) or answer.verdict != "same":
             return []
         return problems[candidates[answer.case - 1].case_id]
+
+
+def _same_plan(record: ProposalRecord, draft: ProposalRecord) -> bool:
+    """직접 등록한 항목은 번호와 버전이 같아야 같은 일이다. 이미 처리한 마감은 버전이 바뀌어도 같은 일이다.
+
+    문의처를 모른 채 알림의 글만으로 만든 제안에는 항목이 없으므로 시각과 이름으로 비교한다.
+    """
+    if record.source is None:
+        return False
+    if record.source.resource_id == str(record.saved.event_id):
+        return _same_time(record, draft) and same_name(
+            record.source.facts.subject, draft.source.facts.subject
+        )
+    return (
+        record.source.resource_id == draft.source.resource_id
+        and record.saved.conflict == draft.saved.conflict
+        and (record.source.revision == draft.source.revision or _done_deadline(record, draft))
+    )
 
 
 def _same_time(a: ProposalRecord, b: ProposalRecord) -> bool:
