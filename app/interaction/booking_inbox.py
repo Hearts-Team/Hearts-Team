@@ -81,9 +81,19 @@ def _approval_id(scope: Scope, view: BookingApprovalView) -> UUID:
     return _id(scope, item.approval_id, f"decision:{item.run_id}:{view.view_version}")
 
 
+def _confirmable(view: BookingApprovalView) -> bool:
+    return (
+        "confirm_within_limits" in view.allowed_options
+        and view.confirm_before is not None
+        and not view.approval.disclosure_fields
+        and view.approval.calendar_effect == "none"
+    )
+
+
 def _approval(request: Request, view: BookingApprovalView) -> Card:
     item = view.approval
     inquire = "inquire_only" in view.allowed_options
+    confirm = _confirmable(view)
     details = [f"문의처: {item.destination}"]
     if getattr(request.app.state, "journey_lab", None):
         details.append("모의 전화예요. 실제 번호로 연결되지 않아요.")
@@ -93,27 +103,38 @@ def _approval(request: Request, view: BookingApprovalView) -> Card:
     details.extend(f"{_time(w.start)} ~ {_time(w.end)}" for w in item.allowed_windows)
     details.extend(
         [
-            "전화 1회 · 개인정보 전달, 예약 확정·변경·취소 및 일정 변경 금지",
+            "전화 1회 · 이름과 생년월일은 전달하지 않으며 캘린더는 변경하지 않아요."
+            if confirm
+            else "전화 1회 · 개인정보 전달, 예약 확정·변경·취소 및 일정 변경 금지",
             f"승인 기한: {_time(item.expires_at)} · 발신 마감: {_time(view.dial_before)}",
         ]
     )
     actions = []
     objective = item.objective
     if inquire:
-        if len(view.allowed_options) > 1:
+        if len(view.allowed_options) > 1 and not confirm:
             objective = booking_objective(
                 ("inquire_only",), reschedule=False, duration=None, calendar=False
             )
         actions.append(
             Button(action="booking_inquire_only", label="시간만 전화 문의", style="primary")
         )
+    if confirm and view.confirm_before:
+        details.append(f"전화로 확정할 수 있는 기한: {_time(view.confirm_before)}")
+        actions.append(Button(action="booking_confirm_within_limits", label="전화해서 확정"))
     actions.append(Button(action="booking_decline", label="거절", style="danger"))
     return Card(
         id=_approval_id(request.state.scope, view),
         reference_id=item.approval_id,
         kind="booking",
-        title="전화 문의를 승인할까요?" if inquire else "시간만 문의할 수 없는 조건이에요",
-        message=objective if inquire else "이 화면에서는 예약을 확정하거나 변경할 수 없어요.",
+        title="어디까지 전화로 진행할까요?"
+        if confirm
+        else "전화 문의를 승인할까요?"
+        if inquire
+        else "시간만 문의할 수 없는 조건이에요",
+        message=objective
+        if inquire or confirm
+        else "이 화면에서는 예약을 확정하거나 변경할 수 없어요.",
         details=details,
         actions=actions,
     )
@@ -248,15 +269,18 @@ async def _respond(request: Request, command: Command) -> None:
             view = run.check.candidate.view
             if target != _approval_id(scope, view):
                 continue
-            if action not in ("booking_inquire_only", "booking_decline"):
-                raise _stale()
-            approve = action == "booking_inquire_only"
-            if approve and "inquire_only" not in view.allowed_options:
+            if action == "booking_inquire_only" and "inquire_only" in view.allowed_options:
+                option = "inquire_only"
+            elif action == "booking_confirm_within_limits" and _confirmable(view):
+                option = "confirm_within_limits"
+            elif action == "booking_decline":
+                option = None
+            else:
                 raise _stale()
             decision = BookingDecision(
                 approval_id=view.approval.approval_id,
-                approve=approve,
-                option_id="inquire_only" if approve else None,
+                approve=option is not None,
+                option_id=option,
             )
             # 거절에는 외부 재조회를 요구하지 않는다. 승인 시 Runtime이 원본까지 대조한다.
             owned = await runtime.decision_run(request, run.id)

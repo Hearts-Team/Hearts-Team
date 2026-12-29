@@ -407,3 +407,21 @@ def test_every_other_number_still_only_asks(proxy, kat, monkeypatch, numbers):
         assert visit.view.get("duration_minutes") is None
         assert visit.approve().status_code == 422
         assert not kat.events
+
+
+def test_inbox_confirmation_requires_listed_option_and_current_card(proxy, live, kat, api, listed):
+    from .test_booking_inbox import _actions, _post, _wait
+
+    _finish(api)
+    with shared_client(proxy) as client:
+        visit = Visit(client)
+        action = "booking_confirm_within_limits"
+        card = _wait(client, visit.owner, action)
+        assert _actions(card) == {"booking_decline", "booking_inquire_only", action}
+        assert "확정" in card["message"]
+        assert any("확정할 수 있는 기한" in line for line in card["details"])
+        assert not kat.dials
+        _post(client, visit.owner, card, action)
+        visit.outcome("UNKNOWN")
+        _post(client, visit.owner, card, action, 409)
+        assert len(kat.dials) == 1
