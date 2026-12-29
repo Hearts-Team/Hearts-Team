@@ -6,6 +6,7 @@ from botocore.config import Config
 from langchain_aws import ChatBedrockConverse
 from langchain_core.messages import ToolMessage
 from langchain_openai import ChatOpenAI
+from openai import DefaultAsyncHttpxClient
 
 from .bedrock_limiter import track_http_response
 from .config import (
@@ -96,11 +97,17 @@ class _LimitedOpenAI(_LimitedModel, ChatOpenAI):
         return super().with_structured_output(schema, **kwargs)
 
 
-def create_openai_model(*, model_id: str | None = None) -> ChatOpenAI:
-    """도구 호출 이력은 서버의 체크포인트에서 복원한다. SDK의 중복 재시도는 끈다."""
+def create_openai_model(*, model_id: str | None = None, api_key: str | None = None) -> ChatOpenAI:
+    """별도 키를 주면 실행 환경의 프록시를 쓰지 않는다. SDK의 중복 재시도는 끈다."""
+    transport = {}
+    if api_key is not None:
+        transport["http_async_client"] = DefaultAsyncHttpxClient(
+            trust_env=False, follow_redirects=False
+        )
     model = _LimitedOpenAI(
         model=model_id or openai_model_id(),
-        api_key=openai_api_key(),
+        api_key=openai_api_key() if api_key is None else api_key,
+        **transport,
         base_url="https://api.openai.com/v1",
         use_responses_api=True,
         output_version="responses/v1",

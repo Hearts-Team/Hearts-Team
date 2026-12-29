@@ -799,6 +799,48 @@ def test_an_offer_ends_when_the_user_moves_the_visit(proxy, live, api, change):
         assert [p["proposal_id"] for p in offered(client, owner)] == left
 
 
+@pytest.mark.parametrize(
+    ("change", "unrelated"), [("moved", True), ("rewritten", True), ("rewritten", False)]
+)
+def test_a_visit_put_back_at_the_same_time_is_still_offered(proxy, live, api, change, unrelated):
+    """잠깐 옮겼다가 되돌리거나, 지웠다가 같은 시각으로 다시 적었다. 여전히 겹치니 도울 일이 남아 있다."""
+    at, due = soon(3), soon(24 * 9)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        uri, plan, saved = put_event(client, owner, "도예 수업", at)
+        device = _device(client, owner)
+        api[1].append(reads("도예 수업", starts=at))
+        body = _notice(device, f"{spoken(at)} 도예 수업 예약입니다")
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        if change == "moved":
+            away = {"window": period(at + timedelta(hours=20))}
+            away = plan | away | {"expected_revision": saved["revision"]}
+            saved = client.put(uri, headers=owner, json=away).raise_for_status().json()
+        else:
+            gone = client.delete(uri, headers=owner, params={"revision": saved["revision"]})
+            assert gone.status_code == 204
+        assert offered(client, owner) == []
+        if unrelated:
+            # 그사이 온 다른 알림은 이 예약이 해결됐다는 근거가 아니다.
+            api[1].append(reads("도서 반납", deadline=due))
+            other = _notice(device, f"도서 반납은 {spoken(due)}까지입니다")
+            submit(client, owner, other).raise_for_status()
+        if change == "moved":
+            back = plan | {"expected_revision": saved["revision"]}
+            client.put(uri, headers=owner, json=back).raise_for_status()
+        else:
+            put_event(client, owner, "도예 수업", at)
+        api[1].append(reads("도예 수업", starts=at))
+        again = submit(client, owner, _notice(device, f"[알림톡] {spoken(at)} 도예 수업 안내"))
+        told = again.raise_for_status().json()["proposal_ids"]
+        # 다른 알림이 옛 제안을 닫았으면 새로 제안하고, 아니면 옛 제안이 그대로 남는다.
+        (shown,) = offered(client, owner)
+        assert told == ([shown["proposal_id"]] if unrelated else [])
+        assert (shown["proposal_id"] == pid) is not unrelated
+        assert shown["inquiry_needed"]["ends_at"] is False and api[1] == []
+
+
 def test_a_meeting_edited_while_it_still_overlaps_is_told_again(proxy, live, api):
     """회의 이름만 바꿔도 숨지만, 다음 문자에서 새 이름으로 다시 알린다."""
     at = soon(3)

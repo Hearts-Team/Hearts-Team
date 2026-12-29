@@ -1,6 +1,6 @@
 """사용자 발화만으로 채팅, 추가 질문, 기기 작업을 구분한다."""
 
-from typing import Literal
+from typing import Any, Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, StrictInt
@@ -30,6 +30,18 @@ cart_quantity에는 담기 요청의 개수(생략한 단품은 1)만 넣는다.
 app은 사용자가 부른 표시 이름이다. goal은 원문을 유지하되 후속 지시라면 previous에서
 확인한 앱이나 상품만 보충한다. 사용하지 않는 문자열은 빈 문자열, 수량은 null이다."""
 
+# 장바구니 담기를 미리 허용받은 내부 호출에만 붙인다. 일반 경로의 판단은 바꾸지 않는다.
+CART_ONLY_RULES = """이번 요청에서 허용된 일은 상품을 장바구니에 담는 준비뿐이다.
+아래 규칙이 위 규칙과 다르면 아래를 따른다.
+
+'사 줘', '사다 줘', '구매해 줘'처럼 흔한 구매 부탁은 최종 주문이나 결제가 아니라 장바구니에
+담아 달라는 뜻으로 보고 device를 고른다. 주문과 결제는 나중에 사용자가 직접 한다.
+app에는 사용자가 부른 앱 이름, cart_quantity에는 사용자가 말한 개수를 넣는다.
+goal에는 message를 한 글자도 바꾸지 않고 그대로 넣는다. 상품, 앱, 개수를 보충하거나 바꾸지 않는다.
+
+주문이나 결제를 직접 요구하거나, 하지 말라는 말, 불명확한 개수, 이미 한 주문, 선물, 전화, 신청,
+다른 쇼핑몰, 남의 말을 옮긴 인용이면 device를 고르지 않는다."""
+
 
 class RouteChoice(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -51,14 +63,26 @@ class RouteChoice(BaseModel):
         )
 
 
-async def classify(request: RouteRequest, tracker: UsageTracker) -> MobileRoute:
+async def classify(
+    request: RouteRequest, tracker: UsageTracker, *, model=None, cart_only: bool = False
+) -> MobileRoute:
+    """cart_only는 서버 내부에서만 켠다. 결과는 분류일 뿐 실행 권한이 아니다."""
+    rules = RULES
+    options: dict[str, Any] = {}
+    if cart_only:
+        # 미리 허용받은 한 번의 요청이므로 실패해도 다시 보내지 않는다.
+        rules = f"{RULES}\n\n{CART_ONLY_RULES}"
+        options["delays"] = ()
+    if model is not None:
+        options["model"] = model
     choice = await gateway.structured(
         role=ModelRole.TOOL_SELECT,
         context=tracker,
         schema=RouteChoice,
         messages=[
-            SystemMessage(content=RULES),
+            SystemMessage(content=rules),
             HumanMessage(content=request.model_dump_json(exclude_none=True)),
         ],
+        **options,
     )
     return choice.route()
