@@ -12,7 +12,6 @@ from app.contracts import (
     Verdict,
     Verification,
 )
-from app.contracts.agenda import AgendaWrite
 from app.contracts.booking import (
     AccountChoice,
     ApprovedCall,
@@ -281,7 +280,7 @@ class InquiryResources:
     async def update_guarded(
         self, action: Action, *, expected_target_ref: str, gate: DispatchGate
     ) -> CalendarDispatch:
-        """시작과 종료만 바꾼다. 제목과 문의처는 방금 읽은 원본 그대로 다시 쓴다."""
+        """시작과 종료만 바꾼다. 승인 때의 버전인지, 새 시간이 비었는지는 쓰는 쪽이 잠금 안에서 본다."""
         window = self._moved(action)
         if not self.calendar_support or expected_target_ref != self.refs.target_ref:
             raise ActionConflict("일정 변경을 승인하지 않은 예약입니다.")
@@ -298,30 +297,23 @@ class InquiryResources:
                 ),
             )
 
-        try:
-            item, events = await self._current()
-        except ResourceReadError:
-            return reply("not_sent", "target_changed")
-        if any(overlaps(event.window, window) for event in events):
-            return reply("not_sent", "target_changed")
-        body = AgendaWrite.model_validate(
-            item.model_dump(exclude={"event_id", "revision"})
-            | {"window": window, "expected_revision": item.revision}
-        )
         now = self.now()
         if not gate.allows(now):
             return reply("not_sent", "expired" if now >= gate.send_before else "stopped")
         try:
             # 작업 ID를 버전으로 남겨, 응답을 잃어도 이 작업이 쓴 것인지 원본만 읽고 가린다.
-            saved = await self.agenda.put(item.event_id, body, revision=action.operation_id)
+            await self.agenda.book(
+                self.receipt.calendar_id,
+                self.receipt.revision,
+                window,
+                event_id=self.receipt.calendar_id,
+                revision=action.operation_id,
+            )
         except AgendaConflict:
             return reply("not_sent", "target_changed")
         except ResourceReadError:
             self.changed()
             return reply("unknown")
-        if saved.revision != action.operation_id:
-            # 그사이 본인이 같은 시간으로 옮겼다. 이 작업이 쓴 것은 없다.
-            return reply("not_sent", "target_changed")
         self.changed()
         return reply("sent")
 
