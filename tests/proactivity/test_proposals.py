@@ -541,6 +541,25 @@ def test_the_notice_model_also_compares_two_offers(service, monkeypatch):
     assert roles == [ModelRole.NOTICE_READ]
 
 
+def test_a_conflict_that_was_resolved_is_offered_again_after_an_edit(service):
+    """옮겼던 회의가 되돌아오면 같은 시간에 다시 겹친다. 끝난 마감과 달리 막지 않는다."""
+    judge = service()
+    fields = {"source": "notification", "event_type": "notification", "resource_id": "own"}
+
+    def offer(revision, title):
+        one = message(title, "9 15:00", revision=revision, **fields)
+        own = booked(one).model_copy(update={"revision": revision})
+        calendar = synced(NOW, own, MEETING, period=("9 15:00", "9 15:30"))
+        return asyncio.run(judge.evaluate_calendar(one, calendar, until=at("9 13:00")))
+
+    first = offer("r1", "가상 수업")
+    asyncio.run(judge.resolve(ME, first.proposal_id))
+    again = offer("r2", "가상 수업 (시간 확인)")
+    assert again and again.kind == "schedule_conflict"
+    assert inspect(judge, again).conflict == inspect(judge, first).conflict
+    assert again.proposal_id != first.proposal_id and inspect(judge, again).state == "active"
+
+
 def test_an_offer_made_on_the_screen_is_saved_without_a_push(service):
     """사용자가 보고 있는 화면에서 만든 제안이다. 저장은 같고 푸시만 없다."""
     judge = service()
