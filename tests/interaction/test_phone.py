@@ -14,6 +14,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.tools import StructuredTool
 
 from app.contracts import ApprovalStatus, Scope, ToolOutcome
 from app.contracts.interfaces import StepDriver
@@ -162,7 +163,10 @@ def test_local_call_removed_after_two_hours(fake):
 def test_phone_draft_ignores_model_supplied_action(fake):
     service = PhoneService(KatClient(KatSettings("fake"), httpx.MockTransport(fake)))
     tool = phone.phone_tool(service).tool
-    assert "action" not in tool.tool_call_schema.model_fields
+    inferred = StructuredTool.from_function(coroutine=tool.coroutine)
+    public = tool.tool_call_schema.model_json_schema()
+    assert public == inferred.tool_call_schema.model_json_schema()
+    assert "action" not in public["properties"]
     args = {"phone_number": "02-000-0000", "objective": "영업시간 문의"}
     forged = {"operation_id": str(uuid4()), "arguments": {"phone_number": "070-0000-0000"}}
     checked = validate_arguments(tool, {**args, "action": forged})
