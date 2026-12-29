@@ -710,17 +710,22 @@ class PhoneService:
                     data=data | view.result.model_dump(include={"outcome", "summary"}),
                 )
             unknown = view.status in {"COMPLETED", "UNKNOWN"}
+            if unknown:
+                error = "통화는 끝났지만 업무 결과를 확인하지 못했습니다."
+            elif view.status in {"CANCELED", "FAILED"}:
+                # 끊기기 전에 업체가 요청을 처리했을 수 있다.
+                error = (
+                    "통화를 마치지 못했습니다. 요청이 처리됐는지는 알 수 없습니다. "
+                    "자동으로 다시 걸지 않습니다."
+                )
+            else:
+                error = "통화를 마치지 못했습니다. 자동으로 다시 걸지 않습니다."
             return ToolResult(
                 operation_id=operation_id,
                 outcome=ToolOutcome.UNKNOWN if unknown else ToolOutcome.FAILED,
                 execution_confirmed=call.receipt is not None,
                 data=data,
-                error=view.error
-                or (
-                    "통화는 끝났지만 업무 결과를 확인하지 못했습니다."
-                    if unknown
-                    else "통화를 마치지 못했습니다. 자동으로 다시 걸지 않습니다."
-                ),
+                error=view.error or error,
             )
         except TimeoutError:
             return ToolResult(
