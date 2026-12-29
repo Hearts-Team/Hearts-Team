@@ -306,7 +306,7 @@ class Booking:
         # 원본이 없어도 이미 발신한 통화는 작업 ID로 결과를 재조회할 수 있다.
         receipt = resources.receipt
         numbers = frozenset()
-        single_window = False
+        all_windows = False
         try:
             item = await resources.agenda.get(receipt.calendar_id)
         except ResourceReadError as exc:
@@ -315,11 +315,8 @@ class Booking:
         else:
             if item.revision == receipt.revision and item.inquiry:
                 numbers = frozenset({item.inquiry.phone_number})
-                # 여러 희망 시간 중 겹치지 않는 하나만 남은 경우는 단일 문의가 아니다.
-                single_window = (
-                    len(item.inquiry.windows) == 1
-                    and item.inquiry.windows == resources.limits.windows
-                )
+                # 한 번의 문의에 등록한 구간 전부를 그대로 담을 수 있어야 한다.
+                all_windows = item.inquiry.windows == resources.limits.windows
         phone = KatBookingPhone(self.phone, owner, resources, inquiry_numbers=numbers, now=now)
 
         def inquiry_target(ctx: CheckContext) -> TargetRefs | None:
@@ -349,7 +346,7 @@ class Booking:
             permissions=tuple,
             limits=resources.limits,
             current=resources.current,
-            inquiry_target=inquiry_target if single_window and self.phone else None,
+            inquiry_target=inquiry_target if all_windows and self.phone else None,
         )
 
     def _register(

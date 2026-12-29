@@ -29,9 +29,9 @@ def both(**fields):
     return model(remember=[said(SEAT), said(FOOD)], **fields)
 
 
-def receive(server, request_id, *, owner=None):
+def receive(server, request_id, *, owner=None, goal=MESSAGE):
     return runs.Run(
-        MESSAGE, "bedrock", owner or server.owner, storage=server.storage, request_id=request_id
+        goal, "bedrock", owner or server.owner, storage=server.storage, request_id=request_id
     )
 
 
@@ -108,19 +108,52 @@ def test_resent_message_is_received_once(server, monkeypatch, later, deleted):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("memories", [[], [X, Y]], ids=["empty", "selection-failed"])
+def test_resent_question_is_recognized_without_extraction(server, memories):
+    """고를 기억이 없거나 고르기에 실패해도 질문을 받은 표시는 남는다."""
+
+    async def scenario():
+        request_id, goal = uuid4(), "내가 뭐라고 했지?"
+        async with server.open():
+            await seed(server.storage.store, server.owner, *memories)
+            first = server.use(model(broken="Selection"))
+            run = receive(server, request_id, goal=goal)
+            result = await finish(run)
+            assert first.count("Extraction") == 0 and run.memory_note == ""
+            if memories:
+                assert first.count("Selection") == 1 and first.count("") == 0
+                assert result.status == TaskStatus.FAILED
+                assert "기억을 확인하지 못해" in result.message
+            else:
+                assert first.count("Selection") == 0 and first.count("") == 1
+                assert result.status == TaskStatus.COMPLETED
+        async with server.open():
+            again = server.use(model(remember=[said(goal)]))
+            retry = receive(server, request_id, goal=goal)
+            assert (await finish(retry)).status == TaskStatus.COMPLETED
+            assert again.count("Extraction") == 0
+            (answer,) = [text for step, text in again.full if step == ""]
+            assert UNKNOWN_NOTE in answer and all(m.text in answer for m in memories)
+            assert await server.memories() == memories
+
+    asyncio.run(scenario())
+
+
 def test_resent_deletion_does_not_reach_another_memory(server):
     """남은 Y가 이제 첫 번째다. 같은 부탁을 다시 처리하면 Y까지 지운다."""
 
     async def scenario():
-        request_id = uuid4()
+        request_id, goal = uuid4(), "내가 뭐라고 했지? 첫 번째 취향은 잊어 줘"
         async with server.open():
             await seed(server.storage.store, server.owner, X, Y)
-            server.use(model(forget=[1], asked=True))
-            await finish(receive(server, request_id))
-            assert await words(server) == [Y.text]
+            first = server.use(model(forget=[1], asked=True))
+            run = receive(server, request_id, goal=goal)
+            assert (await finish(run)).status == TaskStatus.COMPLETED
+            assert first.count("Extraction") == 1 and await words(server) == [Y.text]
         async with server.open():
             again = server.use(model(forget=[1], asked=True))
-            assert (await finish(receive(server, request_id))).status == TaskStatus.COMPLETED
+            retry = receive(server, request_id, goal=goal)
+            assert (await finish(retry)).status == TaskStatus.COMPLETED
             assert await words(server) == [Y.text]
         assert again.count("Extraction") == 0
         (answer,) = [text for step, text in again.full if step == ""]

@@ -12,7 +12,6 @@ import sys
 import tempfile
 import threading
 import time
-import xml.etree.ElementTree as ET
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, suppress
@@ -166,19 +165,15 @@ def run_tests(args: Sequence[str], workers: int = 1) -> int:
             env = child_env() | {TEST_WORKERS: json.dumps(labs)}
             # 죽은 작업자를 대신할 새 작업자에게는 맡길 DB가 없으므로 다시 띄우지 않는다.
             parallel = ["-n", str(workers), "--dist", "worksteal", "--max-worker-restart=0"]
-        report = states[0] / "tests.xml"
+        passed = states[0] / "passed"
         # pyproject.toml은 DB가 필요한 시험을 제외한다. 여기서는 그 조건을 푼다.
-        command = [sys.executable, "-m", "pytest", "-q", "-m", "", f"--junitxml={report}"]
-        code = _run_group([*command, *parallel, *args], env)
-        if code == 0:
-            results = ET.parse(report)
-            if skipped := len(results.findall(".//skipped")):
-                print(f"실행하지 않은 시험이 {skipped}개 있어 실패로 처리합니다.", file=sys.stderr)
-                return 1
-            # 시험을 나누기 전에 작업자가 죽으면 xdist는 하나도 실행하지 않고 0으로 끝날 수 있다.
-            if parallel and results.find(".//testcase") is None:
-                print("실행한 시험이 없어 실패로 처리합니다.", file=sys.stderr)
-                return 1
+        runner = "tools.memory_lab.pytest_runner"
+        command = [sys.executable, "-m", runner, str(passed), "-q", "-m", "", *parallel, *args]
+        code = _run_group(command, env)
+        # 시험 도중 0으로 종료한 프로세스와 끝까지 검증한 실행을 구별한다.
+        if code == 0 and not passed.is_file():
+            print("시험이 끝났는지 확인하지 못했습니다.", file=sys.stderr)
+            return 1
         return code
     finally:
         try:

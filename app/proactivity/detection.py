@@ -27,7 +27,7 @@ from app.contracts import Event
 from app.core import gateway
 from app.core.bedrock_limiter import BedrockQueueTimeout, defer_retry, wait_scope
 from app.core.budget import BudgetExceeded
-from app.core.config import ModelRole
+from app.core.config import MAIL_ROLES, ModelRole
 from app.core.llm_recovery import Failure, classify, diagnostic_code, retry_after
 from app.core.usage import UsageTracker, active_usage, using
 
@@ -419,13 +419,21 @@ async def ask[Answer: BaseModel](
     delays = iter(RETRY_DELAYS)
     format_retries = FORMAT_RETRIES
     # 처음 보낸 것과 다시 보낸 것을 모두 판단 한 번으로 센다.
-    with gateway.step(role), wait_scope():
+    with gateway.step(role) as usage, wait_scope():
         try:
             selected = await gateway.resolve(role, model)
             if selected is not model:
                 # 소식 판단은 추론이 길어질 수 있어 스케줄러의 기존 한도를 유지한다.
                 selected.max_tokens = model.max_tokens if model is not None else 8192
-            asker = selected.with_structured_output(schema, include_raw=True)
+            if model is None and usage.background and role in MAIL_ROLES:
+                # 같은 배치·이벤트 루프·역할의 SDK는 Gateway가 보관한다.
+                key = (asyncio.get_running_loop(), role, schema)
+                asker = usage.structured_outputs.get(key)
+                if asker is None:
+                    asker = selected.with_structured_output(schema, include_raw=True)
+                    usage.structured_outputs[key] = asker
+            else:
+                asker = selected.with_structured_output(schema, include_raw=True)
         except Exception as error:
             raise ModelUnavailable(_error_code(error)) from error
         while True:
