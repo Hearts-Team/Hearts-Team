@@ -55,6 +55,9 @@ class Config(BaseModel):
     phone_enabled: bool = False
     memory_enabled: bool = False
     memory: MemoryConfig = MemoryConfig()
+    continues_runs: bool = Field(
+        default=False, description="실행을 시작할 때 previous_run_id를 받을 수 있는지"
+    )
     user_id: UUID = Field(
         description="개인 API 키를 새로 받아도 바뀌지 않는 내 식별자. 앱이 기기에 둔 설정을 이어 쓸 때 사용합니다."
     )

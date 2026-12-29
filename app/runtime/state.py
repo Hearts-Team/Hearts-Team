@@ -60,6 +60,8 @@ class AgentState(MessagesState):
     # 글은 매 전송 때 저장소에서 새로 읽는다. 이전 메시지와 도구 인자는 이 근거에 의존한다.
     memory_evidence: NotRequired[dict[str, JsonValue]]
     typed_answer: NotRequired[str]
+    # 앞 실행에서 주고받은 말. 근거인 기억을 잃으면 비운다.
+    recent_messages: NotRequired[list[dict[str, str]]]
     # tool_calls는 승인 후 질문·재조회 때문에 전체를 차단한 묶음을 제외한 요청 수다.
     # 실제로 시작한 호출만 progress에 집계한다.
     progress: NotRequired[RunProgress]

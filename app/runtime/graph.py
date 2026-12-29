@@ -696,6 +696,8 @@ class AgentRuntime:
         }
         if self.check_selection is not None:
             initial_state["check_selection"] = self.check_selection.model_dump(mode="json")
+        elif context is not None and context.recent_messages:
+            initial_state["recent_messages"] = context.recent_messages
         if self.memory is not None:
             initial_state["memory_evidence"] = self.memory.original.model_dump(mode="json")
 
@@ -900,10 +902,19 @@ class AgentRuntime:
             request = messages[1]
             content = f"{request.text}\n\n답변 지침\n{rules}"
             messages = [messages[0], request.model_copy(update={"content": content}), *messages[2:]]
+        recent = [
+            (AIMessage if m["role"] == "assistant" else HumanMessage)(m["text"])
+            for m in state.get("recent_messages", ())
+        ]
+        if recent and not self.memory:
+            messages = [messages[0], *recent, *messages[1:]]
 
         async def prepare():
             records = await self.memory.refresh()
             outbound = messages
+            if self.memory.changed:
+                # 앞말에도 지운 기억이 들어 있을 수 있다.
+                recent.clear()
             if self.memory.changed and len(state["messages"]) == 2:
                 # 모델의 답이 아직 없다. 지운 기억에서 나온 판단도 없으므로 그 기억만 빼고 시작한다.
                 self.memory.accept_current()
@@ -922,10 +933,10 @@ class AgentRuntime:
                     HumanMessage(request),
                 ]
             if not records:
-                return outbound
+                return [outbound[0], *recent, *outbound[1:]] if recent else outbound
             current = Context(scope=trace.task.scope, memories=list(records.values()))
             request = _with_memories(outbound[1].text, current)
-            return [outbound[0], HumanMessage(request), *outbound[2:]]
+            return [outbound[0], *recent, HumanMessage(request), *outbound[2:]]
 
         budget = WaitBudget(
             limit=min(BEDROCK_QUEUE_TIMEOUT, MAX_THROTTLE_WAIT - trace.throttle_wait),
@@ -1255,6 +1266,8 @@ class AgentRuntime:
         if self.memory and len(state["messages"]) == 2:
             # 첫 판단 전에 뺀 기억을 재개할 때 다시 근거로 삼지 않는다.
             update["memory_evidence"] = self.memory.original.model_dump(mode="json")
+            if update["memory_evidence"] != state.get("memory_evidence"):
+                update["recent_messages"] = []
         if blocked:
             # 함께 요청한 도구도 실행하지 않고 완료 검토로 넘긴다.
             update["messages"].extend(

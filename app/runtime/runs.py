@@ -24,6 +24,7 @@ from app.contracts import (
     BookingViewState,
     Clarification,
     ClarificationAnswer,
+    Context,
     ProgressPreview,
     ResultPreview,
     Scope,
@@ -42,6 +43,7 @@ from app.core.config import (
     APPROVAL_TTL,
     BEDROCK_PRESETS,
     BEDROCK_THROTTLE_DELAYS,
+    CLARIFICATION_TTL,
     MEMORY_ANSWER_MAX_TOKENS,
     BedrockConfigError,
     BedrockPreset,
@@ -118,6 +120,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 MAX_ACTIVE = 8
+# 다음 실행에 넘길 말의 글자 수 합. 바로 앞에서 주고받은 말은 이보다 길어도 모두 넘긴다.
+RECENT_MAX_CHARS = 4000
 END_RETRY_SECONDS = 15
 ANSWER_RECHECK_SECONDS = 2
 
@@ -250,6 +254,8 @@ class RunRecord(BaseModel):
     memory_note: str | None = None
     # 기억을 바꾸기 직전에 저장한다. 처리 결과가 나오면 비운다.
     memory_plan: conversation.MemoryPlan | None = None
+    # 앞 실행에서 넘겨받은 말. 그래프를 시작한 뒤에는 체크포인트의 사본을 쓴다.
+    previous: conversation.Exchange | None = None
     # 요청을 받은 시각. 재시작한 뒤에도 "이번 주"를 말한 날로 계산한다. 이전 기록에는 없다.
     received_at: datetime | None = None
     search: web_search.SearchPreview | None = None
@@ -478,6 +484,8 @@ class Run:
         usage_key_id: UUID | None = None,
         mobile: MobileSession | None = None,
         learn: bool = True,
+        previous: conversation.Exchange | None = None,
+        continues: bool = False,
     ):
         task = Task(task_id=uuid4(), scope=scope, source="user", goal=message)
         # 응답과 재조회가 모두 끊긴 시도는 모델 호출 전이다. 다시 써도 한 행만 남긴다.
@@ -485,10 +493,14 @@ class Run:
         run_id = prior[0] if prior else uuid4()
         self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
         self.request_id = request_id
+        self.previous = previous
+        self._continues = continues
         self.received_at = conversation.now()
         if not learn:
             # 서버가 쓴 문장을 사용자의 말로 기억하지 않는다. 기억을 골라 쓰는 일은 그대로 한다.
             self.memory_note = ""
+            # 서버가 어떤 기억을 보고 쓴 문장인지 이 실행은 모른다.
+            self._sealed = True
         self.mobile = mobile
         if mobile:
             mobile.publish = self._mobile_result
@@ -534,6 +546,14 @@ class Run:
         self.trace: RunTrace | None = None
         self.memory_note: str | None = None
         self.memory_plan: conversation.MemoryPlan | None = None
+        self.previous: conversation.Exchange | None = None
+        # 앱이 앞의 답에 이어 보낸 말이다. 앞말을 넘기지 못했어도 참이다.
+        self._continues = False
+        # 다음 실행에 넘길 추가 질문과 답, 이 대화에 들어 있을 수 있는 기억의 키
+        self._asked: list[dict[str, str]] = []
+        self._memory_keys: set[str] = set()
+        # 지운 기억의 글이 남았을 수 있어 다음 실행에 넘기지 않는다.
+        self._sealed = False
         self.received_at: datetime | None = None
         self.voice_character = voice_character
         self.lookups: list[Lookup] = []
@@ -645,6 +665,7 @@ class Run:
         run.waiting = record.waiting
         run.memory_note = conversation.safe_note(record.memory_note)
         run.memory_plan = record.memory_plan
+        run.previous = record.previous
         run.received_at = record.received_at
         if record.trace is not None:
             run.trace = run._trace(record.trace)
@@ -1115,11 +1136,15 @@ class Run:
             usage_key_id=self.usage_key_id,
             memory_note=self.memory_note,
             memory_plan=self.memory_plan,
+            previous=self.previous,
             received_at=self.received_at,
         )
 
     async def _save_memory(self, plan: conversation.MemoryPlan | None, note: str | None) -> None:
         self.memory_plan, self.memory_note = plan, note
+        if plan is not None:
+            self._sealed = self._sealed or bool(plan.forget)
+            self._memory_keys |= plan.saved_keys(self.id)
         await self._save()
         if plan is None:
             self.storage.evidence_changed(self.task.scope)
@@ -1298,10 +1323,44 @@ class Run:
                 self.trace.log.event("activity", "failed", error_code="SAVE_FAILED")
         self.storage.refresh_widgets(self.task.scope)
 
+    def exchange(self) -> conversation.Exchange | None:
+        """사용자가 이 답에 이어 말할 때 다음 실행에 넘길 말. 넘기면 안 되면 None이다."""
+        if (
+            self.result is None
+            or self.result.status != TaskStatus.COMPLETED
+            or self.checks is not None
+            or self.mobile is not None
+            # 재시작 전에 저장하거나 지운 기억과 주고받은 질문은 기록에 남지 않는다.
+            or self.restored
+            or self._sealed
+            or self.memory_note == conversation.UNKNOWN_NOTE
+            # 서버가 바로 답한 일정은 모델에 보내지 않는다.
+            or not self.trace.model_calls
+            or self.now() - self.summary.occurred_at >= CLARIFICATION_TTL
+        ):
+            return None
+        said = [
+            {"role": "user", "text": self.task.goal},
+            *self._asked,
+            {"role": "assistant", "text": self.result.message},
+        ]
+        # "응" 다음에 번호만 보내도 처음 부탁을 알 수 있게 더 앞의 말도 한도까지 넘긴다.
+        older = self.previous.messages if self.previous else []
+        while older and (
+            older[0]["role"] != "user"
+            or sum(len(m["text"]) for m in (*older, *said)) > RECENT_MAX_CHARS
+        ):
+            older = older[1:]
+        return conversation.Exchange(
+            messages=[*older, *said], memory_keys=sorted(self._memory_keys)
+        )
+
     def _new_request(self) -> bool:
         return (
             self.check is None
             and not self.restored
+            # 앞의 답에 이어 말한 "1588-1234"는 뺄셈이 아니라 전화번호일 수 있다.
+            and not self._continues
             and not self.task.constraints
             and self.approval is None
             and self.clarification is None
@@ -1711,10 +1770,15 @@ class Run:
                         active=active,
                         read_only=reply is not None,
                         skip_extraction=skip_extraction,
+                        previous=self.previous,
                         clock=self.now if active is not None else conversation.now,
                     )
                     context = turn.context
+                    if not context.recent_messages:
+                        self.previous = None
                     if turn.evidence is not None:
+                        # 보내기 직전에 지워져 판단에서 빠진 기억도 앞말에는 남아 있을 수 있다.
+                        self._memory_keys |= turn.evidence.versions.keys()
                         memory = MemoryInput(self.storage.store, turn.evidence, conversation.now)
                 except Exception as exc:
                     await self._memory_failed(exc)
@@ -1731,6 +1795,8 @@ class Run:
                 )
             if context is not None or memory is not None:
                 model.max_tokens = MEMORY_ANSWER_MAX_TOKENS
+            elif self.previous is not None and not self.previous.memory_keys:
+                context = Context(scope=self.task.scope, recent_messages=self.previous.messages)
             if self.check is None and self.memory_note:
                 rules.append(self.memory_note)
             agent = AgentRuntime(
@@ -2291,6 +2357,11 @@ class Run:
         self.clarification = answered
         self.answer = answer
         self._submitting = None
+        if self.check is None:
+            self._asked += [
+                {"role": "assistant", "text": question.preview.title},
+                {"role": "user", "text": question.resolve(answer)},
+            ]
         if self._slot is None:
             # 재조회 중 양보한 실행 자리를 다시 확보한 뒤에만 모델을 호출한다.
             await self._reacquire()

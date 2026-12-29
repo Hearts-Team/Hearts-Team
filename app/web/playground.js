@@ -21,6 +21,8 @@ const toolOutcomeText = {
 };
 let config;
 let current;
+// 마지막으로 완료된 실행의 ID. 다음 말이 실패해도 그 답에 이어 다시 말할 수 있게 한다.
+let answered;
 let busy = false;
 
 function append(parent, tag, text, className = "") {
@@ -953,6 +955,7 @@ $("#phone").onclick = () => {
 function finish(run, result) {
   if (current !== run || !busy) return;
   if (result.run_id) forgetRun(result.run_id);
+  if (result.status === "completed") answered = run.id;
   run.stream?.close();
   clearTimeout(run.refreshTimer);
   run.result = result;
@@ -1108,7 +1111,9 @@ async function start(message) {
   // 접수 응답이 끊긴 뒤 사용자가 같은 요청을 다시 보낼 때만 ID를 유지한다.
   const retry = current?.retryStart;
   const body = retry?.message === message && retry.mode === mode.value
-    ? retry : {message, mode:mode.value, request_id:crypto.randomUUID?.()};
+    ? retry : {
+      message, mode:mode.value, request_id:crypto.randomUUID?.(), previous_run_id:answered,
+    };
   const run = beginRun(message);
   try {
     const data = await api("/runs", {
@@ -1163,6 +1168,7 @@ mode.onchange = () => { showHint(); updateControls(); };
 $("#reset").onclick = () => {
   forgetRun(current?.id ?? previousRun);
   current = null;
+  answered = undefined;
   $("#history").replaceChildren();
   $("#welcome").hidden = false;
   input.value = "";
@@ -1666,8 +1672,8 @@ $("#settings").onclick = () => {
   if (config.browser) section("웹 탐색 1회 한도", "행동 " + config.browser.max_steps + "단계 · 내부 모델 " + config.browser.max_model_calls + "회 · " + config.browser.timeout + "초");
   section("요청별 호출 한도", "모델 " + config.max_model_calls + "회 · 도구 " + config.max_tool_calls + "회");
   section("대화 범위", config.memory_enabled
-    ? "기억한 내용을 다음 질문에도 씁니다. 새 대화는 화면의 기록만 비웁니다."
-    : "각 질문은 독립적으로 실행됩니다. 새 대화는 화면의 기록을 비웁니다.");
+    ? "앞의 답에 30분 안에 이어 말할 수 있습니다. 새 대화를 시작해도 기억한 내용은 씁니다."
+    : "앞의 답에 30분 안에 이어 말할 수 있습니다. 새 대화를 시작하면 앞의 답을 넘기지 않습니다.");
 };
 // 화면 밖에서 서버 설정을 바꾼 경우 안내를 다시 맞춘다.
 addEventListener("hearts:config", async () => {
