@@ -187,6 +187,8 @@ Screenshots are S-tier - when the environment is set up for it and the change is
 
 Execution-based evidence is A-tier. Test results, console output. Show the exact test that now fails and passes, using pseudocode.
 
+Right after you open a PR to `dev`, run the read-only command in [매월 첫 PR의 증거 점검](../../../docs/development.md#매월-첫-pr의-증거-점검). If your PR is the first of the month, add that month's record to Evidence once. Use the existing CI results. Leave missing evidence inconclusive. This check does not block a merge.
+
 ### Merge Danger
 
 A PR is a one-way door when it does any of these. Everything else is two-way.
