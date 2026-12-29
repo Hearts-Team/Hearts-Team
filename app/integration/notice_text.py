@@ -56,7 +56,28 @@ _NAME = re.compile(
     r"(?<![가-힣\d])(?!오늘|말일|월말|연말|이달|주말|금일|당일|내일|명일|익일|모레|글피|[월화수목금토일]요일|오전|오후|새벽|아침|저녁"
     r"|정오|자정|[가-힣]시에)[가-힣]{3}(?:\s*님|씨(?![가-힣])|\s+(?=(?:고객|회원|환자)님))"
 )
+# 놓치면 한 번 더 알릴 뿐이지만 잘못 보면 진짜 충돌을 잃는다. "취소하셨다면"이나 "취소 완료 시"처럼 이어지는
+# 말은 빼고, "취소되었습니다"나 "취소 완료"처럼 끝맺은 말만 본다.
+_CANCELLED = re.compile(
+    r"취소(?:가|를)?\s*(?:정상(?:적으로)?\s*)?(?:(?:처리|접수|신청|요청)(?:가|이)?\s*)?"
+    r"(?:(?:완료|확정|처리)\s*)?"
+    r"(?:(?:되었|됐|되셨|하였|했|하셨|(?:해|하여)\s*드렸)(?:습니다|어요|음(?!에)|으니|사오니)(?!\s*\?)"
+    r"|(?:완료|확정|됨)(?=[^\S\n]*(?:$|\n|[^\s\w?]|\d{1,2}\s*[/.월]|안내)))"
+)
 LABELS = re.compile(r"\[(?:주소|번호|금액|이름)\]")
+
+
+def says_cancelled(text: str) -> bool:
+    """무언가 취소됐다고 말하는가. 새 시각도 함께 알리는 글일 수 있어, 이것만으로 버리지는 않는다."""
+    return bool(_CANCELLED.search(unicodedata.normalize("NFKC", text)))
+
+
+def names_a_plan(text: str) -> bool:
+    """적힌 이름만 보고 본인 일정의 소식으로 여겨도 되는 글인가.
+
+    광고, 인증 값이 든 글, 취소를 알리는 글은 이름이 같아도 그 일정을 지키라는 소식이 아니다.
+    """
+    return _clean(text) is not None and not says_cancelled(text)
 
 
 def prepare(text: str) -> str | None:
@@ -65,6 +86,11 @@ def prepare(text: str) -> str | None:
     인증 값이 든 글, 광고라고 밝힌 글, 때를 말하지 않는 글은 보내지 않는다. 나머지에서도 업무명과 시각을
     읽는 데 필요 없는 것을 지운다. 형식이 정해진 것만 지울 수 있어, 글로 풀어 쓴 개인정보는 남는다.
     """
+    cleaned = _clean(text)
+    return cleaned if cleaned and _WHEN.search(cleaned) else None
+
+
+def _clean(text: str) -> str | None:
     # 전각으로 적은 수와 기호도 같은 규칙으로 읽는다. "①2시"의 ①은 그러다 옆의 수에 붙으므로 먼저 지운다.
     plain = unicodedata.normalize("NFKC", _BULLET.sub(" ", text))
     if len(plain) > MAX_PLAIN:
@@ -86,4 +112,4 @@ def prepare(text: str) -> str | None:
     text = " ".join(text.split())
     if _AUTH.search(text) and _CODE.search(text):
         return None
-    return text if _WHEN.search(text) else None
+    return text
