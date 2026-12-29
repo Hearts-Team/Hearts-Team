@@ -52,17 +52,19 @@ def test_a_check_that_ended_without_a_call_is_offered_again(
         assert again(visit) == []
         first, slots = visit.proposal, visit.view["approval"]["allowed_windows"]
         if ending == "stale":
-            put_event(client, visit.owner, "은행", datetime.fromisoformat(slots[0]["start"]))
+            start = datetime.fromisoformat(slots[0]["start"])
+            uri, _, bank = put_event(client, visit.owner, "은행", start)
         ended = visit.closed()
         assert ended["status"] == "cancelled"
         assert ended["message"].endswith("전화하거나 일정을 바꾸지 않았습니다.")
         assert hold(visit, live) == "released"
         clock.undo()
+        if ending == "stale":
+            client.delete(uri, headers=visit.owner, params={"revision": bank["revision"]})
 
         visit.open(TITLE)
         assert visit.proposal != first
-        left = visit.view["approval"]["allowed_windows"]
-        assert left == (slots[1:] if ending == "stale" else slots)
+        assert visit.view["approval"]["allowed_windows"] == slots
         visit.approve("inquire_only").raise_for_status()
         visit.dialled(kat)
         visit.outcome("UNKNOWN")
