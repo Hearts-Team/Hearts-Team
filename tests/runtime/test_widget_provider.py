@@ -153,19 +153,29 @@ def test_active_personal_preferences_reorder_only_and_expire(monkeypatch):
     asyncio.run(scenario())
 
 
+def summary_run(scope, **changes):
+    run = SimpleNamespace(
+        id=uuid4(),
+        task=SimpleNamespace(scope=scope),
+        accepted=True,
+        result=None,
+        mode="openai",
+        expired=False,
+        check_unavailable=False,
+        events=[],
+    )
+    vars(run).update(changes)
+    return run
+
+
 def test_verified_work_and_pending_approval_are_distinct_from_plain_answers():
     async def scenario():
         storage, scope = memory_storage(), owner()
-        pending = SimpleNamespace(
-            task=SimpleNamespace(scope=scope),
-            accepted=True,
-            result=None,
-            mode="openai",
+        pending = summary_run(
+            scope,
             previews=RunPreviews(labels=["전화 발신"]),
             waiting=True,
             pending_question=None,
-            events=[],
-            id=uuid4(),
         )
         for label, outcome in [
             ("웹 검색", "succeeded"),
@@ -191,6 +201,53 @@ def test_verified_work_and_pending_approval_are_distinct_from_plain_answers():
             pending.result = True
             storage.refresh_widgets(scope)
             assert len((await provider.read(scope)).candidates) == 2
+
+    asyncio.run(scenario())
+
+
+def test_work_summary_checks_the_index_and_scope_before_reading_previews():
+    async def scenario():
+        scope = owner()
+        # 차단할 실행에는 미리보기 자체를 두지 않는다.
+        hidden = summary_run(scope)
+        other = SimpleNamespace(
+            task=SimpleNamespace(scope=scope.model_copy(update={"account_id": uuid4()}))
+        )
+        active = summary_run(scope, previews=RunPreviews(labels=["웹 검색"]), waiting=False)
+        runs = {uuid4(): hidden, uuid4(): other, active.id: active}
+        for excluded in ({"accepted": False}, {"mode": "mock"}, {"result": True}):
+            run = summary_run(scope, **excluded)
+            runs[run.id] = run
+        async with opened(memory_storage(), runs=runs) as provider:
+            data = await provider.read(scope)
+            assert [item.id for item in data.candidates] == [f"run_{active.id.hex}"]
+
+    asyncio.run(scenario())
+
+
+def test_work_summary_skips_expired_and_unconfirmed_runs_until_rechecked():
+    async def scenario():
+        storage, scope = memory_storage(), owner()
+        expired = summary_run(scope, expired=True)
+        uncertain = summary_run(scope, check_unavailable=True)
+        active = summary_run(scope, previews=RunPreviews(labels=["웹 검색"]), waiting=False)
+        runs = {run.id: run for run in (expired, uncertain, active)}
+        async with opened(storage, runs=runs) as provider:
+            # 만료·상태 미확정 실행은 미리보기 없이도 정상 업무의 조회를 막지 않는다.
+            data = await provider.read(scope)
+            assert [item.id for item in data.candidates] == [f"run_{active.id.hex}"]
+
+            uncertain.check_unavailable = False
+            uncertain.previews = RunPreviews()
+            uncertain.waiting = True
+            uncertain.pending_question = "질문 원문 제외"
+            storage.refresh_widgets(scope)
+            refreshed = await provider.read(scope)
+            assert {item.id: item.subtitle for item in refreshed.candidates} == {
+                f"run_{active.id.hex}": "진행 중",
+                f"run_{uncertain.id.hex}": "답변 대기",
+            }
+            assert "질문 원문 제외" not in refreshed.model_dump_json()
 
     asyncio.run(scenario())
 

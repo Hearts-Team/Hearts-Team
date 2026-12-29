@@ -5,7 +5,9 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from app.contracts import ApprovalStatus, Scope, TaskStatus, ToolOutcome
+from app.contracts.policy import Finding, PolicyAction, PolicyContext, Versions
 from app.contracts.widget import WidgetCandidate
+from app.core.policy_rules import WORK_SUMMARY, policy
 
 from .activity import ActivityHistory, ActivityKind
 from .previews import OUTCOMES
@@ -16,6 +18,37 @@ if TYPE_CHECKING:
 TOOLS = {
     kind.value for kind in ActivityKind if kind not in (ActivityKind.SCHEDULE, ActivityKind.OTHER)
 }
+
+
+def _can_read_summary(run_id: UUID, run: "Run", scope: Scope, now: datetime) -> bool:
+    # 다른 소유자의 이벤트와 미리보기에는 접근하지 않는다.
+    if run.task.scope != scope:
+        return False
+    action = PolicyAction(
+        route=WORK_SUMMARY,
+        scope=run.task.scope,
+        target_id=run_id,
+        versions=Versions(rule=1, contract=1, source=len(run.events) + 1),
+        authority="current",
+    )
+    if run.expired or not run.accepted or run.result is not None or run.mode == "mock":
+        active = Finding(check="active", state="blocked")
+    elif run.check_unavailable:
+        active = Finding(check="active", state="unknown")
+    else:
+        active = Finding(check="active", state="verified")
+    context = PolicyContext(
+        now=now,
+        actor=scope,
+        role="runtime.widget",
+        permission="own_summary",
+        checked_action=action,
+        findings=(
+            active,
+            Finding(check="source", state="verified" if run_id == run.id else "blocked"),
+        ),
+    )
+    return policy.authorize(context, action).outcome == "ALLOW"
 
 
 async def work_items(
@@ -64,8 +97,8 @@ async def work_items(
         offset += len(page.items)
 
     active = []
-    for run in runs.values():
-        if run.task.scope != scope or not run.accepted or run.result or run.mode == "mock":
+    for run_id, run in runs.items():
+        if not _can_read_summary(run_id, run, scope, now):
             continue
         labels = [label for label in run.previews.labels if label in TOOLS]
         if not labels and not run.waiting:

@@ -12,6 +12,7 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | 파일 | 모델 | 주요 필드 | 연동 대상 |
 | --- | --- | --- | --- |
 | [task.py](../app/contracts/task.py) | Scope | user_id, assistant_id, account_id(선택) | 전체 |
+| [policy.py](../app/contracts/policy.py) | PolicyAction, PolicyContext, PolicyDecision | 동작·단계·목적·수신처, 서버가 확인한 근거, [한 단계의 판정](#공통-정책-판정) | 서버 내부 |
 | [채팅 위젯](#채팅-위젯) | WidgetData, WidgetSnapshot, WidgetAction | scope, version, candidates, widgets, request_id, expected_revision | integration, memory, proactivity, runtime → interaction |
 | [task.py](../app/contracts/task.py) | Task | task_id, scope, source, goal, constraints | interaction, proactivity → runtime |
 | [event.py](../app/contracts/event.py) | Event | event_id, scope, source, event_type, resource_id, revision, occurred_at, payload | integration → memory, proactivity |
@@ -74,6 +75,27 @@ assert Task.model_validate_json(task.model_dump_json()) == task
 
 위 예시의 UUID는 가상 값입니다. 실제 Scope에는 서버가 확인한 식별자를 넣습니다.
 도구별 필수 인자 검증과 외부 호출은 이 예시에 포함하지 않습니다.
+
+## 공통 정책 판정
+
+[서버 등록부](../app/core/policy_rules.py)에 등록한 경로에서 `policy.authorize(context, action)`을 호출합니다.
+현재 적용 범위는 [진행 중인 내 업무 요약 조회](../app/runtime/widget_work.py) 한 곳입니다.
+위젯을 구성할 때 만료된 실행은 거부하고, 취소·종료 등의 상태를 확인할 수 없는 실행은 보류합니다.
+두 경우 모두 미리보기를 읽지 않습니다. 보류한 실행은 다음 구성 시점에 다시 판단합니다.
+종료 이력은 기존 저장소의 범위 검사를 유지합니다. 다른 경로는 [Security v0.4 적용 조건](security-validation.md)에 따라 개별 연결합니다.
+
+1. 호출부는 실제 행동·단계·목적·수신처로 `Route`를 정합니다. 규칙 ID와 경로는 각각 유일해야 합니다. 버전은 규칙의 내용 또는 수신처의 규격이 달라질 때 올립니다.
+2. 서버가 현재 요청자의 소유 범위와 역할·권한을 확인합니다. `checked_action`은 근거를 조회한 대상입니다. 작업·회차에 고정된 작업 ID, 시작 자격 또는 독립 위임의 실행 자격 참조, 최종본 참조, 원본·위임 버전과 제한 순번을 실제 동작과 대조합니다. 참조에는 원문이나 키를 넣지 않습니다.
+3. `Finding`은 해당 동작에 대해 확인한 사실입니다. 취소나 회수처럼 확정된 금지는 `blocked`, 조회 장애나 접수 불명은 `unknown`입니다. 검사한 적 없는 사실을 `verified`로 채우지 않습니다. `expires_at`에는 적용되는 기한을 넣습니다. 업무·승인·검사 중 가장 이른 만료 시각부터 거부합니다.
+4. [판정 엔진](../app/core/policy.py)은 [거부 → 보류 → 승인 대기 → 허용](security-gateway-handoff.md#요청-한-건의-흐름) 순서로 판단합니다. 내부 사유와 사용자 안내 코드를 구분합니다. `WAIT_APPROVAL`은 아직 유효한 원 요청의 대기 건에만 해당합니다. 카드를 공개할 때도 별도 검사가 필요합니다. 대리 승인·자동 실행은 열지 않습니다.
+
+승인이 필요한 조회에도 최종본 참조가 있어야 합니다. 카드 결정 규칙의 `decision_for`는 원 승인 대상 경로 하나를 지정합니다.
+판정할 때는 원본 증빙을 그대로 두고 명령의 대상·자격·최종값과 원 규칙의 현재 버전까지 대조합니다. 이미 결정한 카드는 다시 결정할 수 없습니다.
+
+`ALLOW`는 그 단계에서만 사용합니다. 승인 소비, 실행권 확보, 실제 송신, 저장, 공개는 별도로 확인합니다.
+기능별 서버로 분리할 때도 호출자가 보낸 판정이나 검사 완료 표시는 신뢰하지 않습니다.
+수신 서버가 인증한 역할과 실제 처리 대상, 최신 검사 근거와 서버 시각으로 다시 판정합니다.
+이 자료형을 공개 API의 입력이나 모델 도구로 등록하지 않습니다.
 
 ## 모듈 간 약속
 
