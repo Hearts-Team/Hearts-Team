@@ -139,7 +139,11 @@ class APNs:
                     "apns-collapse-id": f"{push.kind}-{push.reference_id}",
                 },
                 json={
-                    "aps": {"alert": "Hearts에 새 소식이 있어요.", "sound": "default"},
+                    "aps": {
+                        "alert": "Hearts에 새 소식이 있어요.",
+                        "sound": "default",
+                        "category": "hearts.booking." + push.kind,
+                    },
                     **push.model_dump(mode="json", include={"kind", "reference_id", "expires_at"}),
                 },
             )

@@ -342,3 +342,13 @@ def test_find_leaves_the_age_to_the_caller():
     old = synced(NOW - timedelta(days=1), MEETING)
     findings = find(visit(), old, NOW)
     assert [overlap.title for overlap in findings.overlaps] == ["팀 회의"] and findings.covered
+
+
+def test_clinic_and_team_meeting_at_same_instant_are_distinct():
+    visit_at_three = visit(subject="치과 예약")
+    assert found(visit_at_three, event("팀 회의", "9 15:00", "9 16:00")) == {"팀 회의": ()}
+    ambiguous = "치과 팀 회의"
+    assert found(visit_at_three, event(ambiguous, "9 15:00", "9 16:00")) == {
+        ambiguous: (Doubt.SAME,)
+    }
+    assert found(visit_at_three, event("치과 예약", "9 15:00", "9 16:00")) == {}

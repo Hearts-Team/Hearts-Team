@@ -33,6 +33,8 @@ class Card(Contract):
     message: NonBlank
     details: list[NonBlank] = Field(default_factory=list)
     actions: list[Button] = Field(default_factory=list)
+    # Push reference for deep linking only. Commands always target the versioned card ID.
+    reference_id: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     inquiry_needed: ContactRequest | None = Field(default=None, exclude_if=lambda v: v is None)
 
 

@@ -1,12 +1,15 @@
 """실제 문의 실행이 남긴 결과로 예약 확정과 일정 반영을 따로 승인한다. 외부 연결은 없다."""
 
 import asyncio
+import json
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
+import httpx
 import pytest
 from fastapi import HTTPException
 from psycopg.errors import ReadOnlySqlTransaction
@@ -18,6 +21,7 @@ from app.contracts.interfaces import ActionConflict
 from app.contracts.operations import ResourceReadError
 from app.integration.agenda import Agenda, AgendaConflict
 from app.interaction import clinic
+from app.interaction.booking_partner import Binding, Partner
 from app.playground import scope_for
 from app.runtime.router import BOOKING_HEADER
 from tests.interaction.test_phone import sample_report
@@ -62,7 +66,7 @@ class Journey:
 
     def events(self):
         now = datetime.now(UTC)
-        period = {"start": now.isoformat(), "end": (now + timedelta(days=1)).isoformat()}
+        period = {"start": now.isoformat(), "end": (now + timedelta(days=10)).isoformat()}
         response = self.client.get("/api/calendar/events", headers=self.headers, params=period)
         return {item["event_id"]: item for item in response.raise_for_status().json()}
 
@@ -95,15 +99,67 @@ def journey(proxy, live, monkeypatch):
     monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
 
     @contextmanager
-    def run(*, deadline=False, answer=True):
+    def run(*, deadline=False, answer=True, example=False, subject=None):
         with shared_client(proxy) as client:
             _connect_kat(client, kat)
             name = uuid4().hex
             headers = {"X-API-Key": issue(client, name)["api_key"], BOOKING_HEADER: "2"}
             device = _device(client, headers)
-            title = "건강검진" if deadline else "치과 진료"
-            _, _, saved = _plan(client, headers, title, deadline=deadline, single=True)
-            notice = _notice(device, title)
+            title = subject or ("건강검진" if deadline else "치과 진료")
+            title = "치과 예약" if example and not deadline else title
+            if example:
+                seoul = ZoneInfo("Asia/Seoul")
+                tomorrow = (datetime.now(seoul) + timedelta(days=1)).replace(
+                    second=0, microsecond=0
+                )
+                at = (
+                    tomorrow.replace(hour=23, minute=59)
+                    if deadline
+                    else tomorrow.replace(hour=15, minute=0)
+                )
+                thursday = tomorrow + timedelta(days=(3 - tomorrow.weekday()) % 7 or 7)
+                windows = (
+                    [tomorrow.replace(hour=10, minute=30)]
+                    if deadline
+                    else [
+                        thursday.replace(hour=14, minute=0),
+                        (thursday + timedelta(days=1)).replace(hour=11, minute=0),
+                    ]
+                )
+
+                def period(start):
+                    return dict(
+                        start=start.isoformat(), end=(start + timedelta(minutes=30)).isoformat()
+                    )
+
+                def save(**fields):
+                    return (
+                        client.put(
+                            "/api/calendar/events/" + str(uuid4()), headers=headers, json=fields
+                        )
+                        .raise_for_status()
+                        .json()
+                    )
+
+                if not deadline:
+                    save(title="팀 회의", window=period(at))
+                when = dict(deadline=at.isoformat()) if deadline else dict(window=period(at))
+                saved = save(
+                    title=title,
+                    inquiry=dict(
+                        destination="시험 공방",
+                        phone_number="020000000",
+                        windows=[period(w) for w in windows],
+                    ),
+                    **when,
+                )
+                label = "건강검진 마감" if deadline else title
+                notice = dict(
+                    _notice(device, f"{label} {at:%Y-%m-%d %H:%M}"), source="hearts-ios-v1.messages"
+                )
+            else:
+                _, _, saved = _plan(client, headers, title, deadline=deadline, single=True)
+                notice = _notice(device, title)
             received = client.post("/api/notifications", headers=headers, json=notice)
             (proposal,) = received.raise_for_status().json()["proposal_ids"]
             check = client.post(
@@ -114,6 +170,11 @@ def journey(proxy, live, monkeypatch):
             path = "/api/runs/" + check.json()["run_id"]
             waiting = wait_for_run(client, path, "waiting_approval", headers=headers, timeout=20)
             approval = waiting["booking_state"]["current"]["approval"]
+            assert not kat.dials
+            if example:
+                assert [
+                    datetime.fromisoformat(row["start"]) for row in approval["allowed_windows"]
+                ] == windows
             decision = {
                 "approval_id": approval["approval_id"],
                 "approve": True,
@@ -126,13 +187,14 @@ def journey(proxy, live, monkeypatch):
             report = {
                 "operationId": operation,
                 "outcome": "ANSWERED" if answer else "DECLINED",
-                "alternatives": [approval["allowed_windows"][0]["start"]] if answer else [],
+                "alternatives": [approval["allowed_windows"][-1]["start"]] if answer else [],
             }
             client.post(
                 "/kat/result", headers=sample_report(operation)[0], json=report
             ).raise_for_status()
             _outcome(client, path, headers, "ANSWERED" if answer else "DECLINED")
-            slot = TimeWindow.model_validate(approval["allowed_windows"][0])
+            slot = TimeWindow.model_validate(approval["allowed_windows"][-1])
+            assert len(kat.dials) == 1
             yield Journey(client, scope_for("api", name), headers, saved, slot)
 
     return run
@@ -154,6 +216,11 @@ def test_booking_and_calendar_need_separate_approvals(journey, deadline):
         j.refused(offer, "clinic_book")
         assert j.events() == before
         (confirmed,) = j.cards()
+        if deadline:
+            assert not confirmed.actions and "확정" in confirmed.title
+            j.refused(confirmed, "clinic_calendar")
+            assert j.events() == before
+            return
         assert _actions(confirmed) == ["clinic_calendar", "clinic_skip"]
 
         j.press(confirmed, "clinic_calendar")
@@ -162,20 +229,13 @@ def test_booking_and_calendar_need_separate_approvals(journey, deadline):
         assert not done.actions and "일정을" in done.message
         after = j.events()
         source = j.saved["event_id"]
-        if deadline:
-            (added,) = after.keys() - before.keys()
-            assert {k: v for k, v in after.items() if k != added} == before
-            assert _start(after[added]) == j.slot.start
-            assert after[added]["title"] == j.saved["title"]
-            assert after[added]["inquiry"] is None
-        else:
-            assert after.keys() == before.keys()
-            assert {k: v for k, v in after.items() if k != source} == {
-                k: v for k, v in before.items() if k != source
-            }
-            assert _start(after[source]) == j.slot.start
-            same = ("title", "inquiry", "deadline")
-            assert all(after[source][name] == before[source][name] for name in same)
+        assert after.keys() == before.keys()
+        assert {k: v for k, v in after.items() if k != source} == {
+            k: v for k, v in before.items() if k != source
+        }
+        assert _start(after[source]) == j.slot.start
+        same = ("title", "inquiry", "deadline")
+        assert all(after[source][name] == before[source][name] for name in same)
 
 
 @pytest.mark.runtime_db
@@ -334,7 +394,8 @@ def test_lost_calendar_lock_keeps_what_really_happened(journey, monkeypatch, sen
 def test_lost_calendar_response_is_resolved_from_the_saved_event(
     journey, monkeypatch, deadline, written
 ):
-    with journey(deadline=deadline) as j:
+    # 검진 마감에는 추가 버튼 자체가 없다. 일정 추가의 응답 유실은 일반 수업으로 계속 검사한다.
+    with journey(deadline=deadline, subject="도예 수업" if deadline else None) as j:
         before = j.events()
         (offer,) = j.cards()
         j.press(offer, "clinic_book")
@@ -415,3 +476,129 @@ def test_clinic_keeps_owned_receipts_and_refuses_a_second_move():
         assert await desk.receipt(owner, key) is None
 
     asyncio.run(scenario())
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize("case", ["move", "new", "changed", "lost", "write_failed"])
+def test_partner_through_public_inbox(journey, monkeypatch, case):
+    deadline = case == "new"
+    with journey(deadline=deadline, example=case in {"new", "move"}) as j:
+        before = j.events()
+        monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", "020000000")
+        original = j.saved.get("window")
+        event = (
+            {}
+            if deadline
+            else {
+                "id": "dental001",
+                "etag": "v1",
+                "summary": "치과 진료",
+                "start": {"dateTime": original["start"]},
+                "end": {"dateTime": original["end"]},
+            }
+        )
+        meeting = dict(event, id="meeting002", summary="발표 준비")
+        unchanged = meeting.copy()
+        writes, proofs = [], {}
+        b = Binding(
+            owner=j.scope,
+            source_id=j.saved["event_id"],
+            source_revision=j.saved["revision"],
+            destination="시험 공방",
+            number="020000000",
+            origin="https://partner.invalid",
+            token="fictional-token-0001",
+            clinic="test",
+            name="가상인물",
+            birthday="2000-01-02" if deadline else None,
+            original_reservation=None if deadline else "res01",
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+            google=None
+            if deadline
+            else dict(account_id=uuid4(), event_id="dental001", etag="v1", token="example"),
+        )
+
+        async def exchange(req):
+            if req.url.host == "partner.invalid":
+                op = req.url.path.split("/")[-1]
+                if req.method == "PUT":
+                    assert req.headers["Idempotency-Key"] == op and op not in proofs
+                    body = json.loads(req.content)
+                    assert set(body["person"]) == (
+                        {"name", "date_of_birth"} if deadline else {"name"}
+                    )
+                    assert TimeWindow.model_validate(body["window"]) == j.slot
+                    assert body.get("original_reservation") == b.original_reservation
+                    writes.append("reservation")
+                    proofs[op] = dict(
+                        operation_id=op,
+                        receipt_id=str(uuid4()),
+                        clinic=b.clinic,
+                        window=body["window"],
+                        recorded_at=datetime.now(UTC).isoformat(),
+                        terms=body["terms"],
+                        status="confirmed",
+                    )
+                    if case == "lost":
+                        raise httpx.ReadTimeout("lost reply")
+                return httpx.Response(200, json=proofs[op])
+            assert not deadline and req.url.host == "www.googleapis.com"
+            if req.url.path.endswith("/events"):
+                assert req.method == "GET"
+                start = datetime.fromisoformat(req.url.params["timeMin"])
+                return httpx.Response(
+                    200, json={"items": [event, meeting] if start != j.slot.start else []}
+                )
+            assert req.url.path.endswith("/dental001")
+            if req.method == "PUT":
+                assert req.headers["If-Match"] == "v1"
+                writes.append("calendar")
+                if case == "write_failed":
+                    return httpx.Response(412)
+                event.update(json.loads(req.content))
+                event["etag"] = "v2"
+            return httpx.Response(200, json=event)
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(exchange))
+        monkeypatch.setitem(j.client.app_state, "booking_partner", Partner(b, http))
+        url = "/api/runs/inbox"
+
+        def page():
+            return j.client.get(url, headers=j.headers).raise_for_status().json()["cards"]
+
+        def select(key):
+            cards = page()
+            assert any(a["action"] == key for c in cards for a in c["actions"]), [
+                card["title"] for card in cards
+            ]
+            card = next(c for c in cards if any(a["action"] == key for a in c["actions"]))
+            request = dict(action=key, target_id=card["id"], request_id=str(uuid4()))
+            for _ in range(2):
+                result = j.client.post(url + "/actions", headers=j.headers, json=request)
+                assert result.status_code == 200, result.text
+                assert "가상인물" not in result.text and "2000-01-02" not in result.text
+
+        assert not writes
+        original_request = j.request(desk=False)
+        original_request.state.booking_partner = j.client.app_state["booking_partner"]
+        (trial,) = j.client.portal.call(clinic.cards, original_request)
+        assert _actions(trial) == ["clinic_book", "clinic_decline"], trial.title
+        select("clinic_book")
+        assert writes == ["reservation"]
+        if deadline:
+            assert "clinic_calendar" not in str(page()) and "확정" in str(page())
+        elif case == "changed":
+            event["etag"] = "new"
+            assert "clinic_calendar" not in str(page()) and "변경 보류" in str(page())
+            assert writes == ["reservation"]
+        else:
+            select("clinic_calendar")
+            assert writes == ["reservation", "calendar"]
+            if case == "write_failed":
+                assert "미확인" in str(page()) and event["etag"] == "v1"
+            else:
+                assert "변경을 확인" in str(page())
+                assert datetime.fromisoformat(event["start"]["dateTime"]) == j.slot.start
+            assert meeting == unchanged
+        assert j.events() == before
+        j.client.portal.call(http.aclose)

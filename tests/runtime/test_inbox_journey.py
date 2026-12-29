@@ -417,6 +417,10 @@ def _confirm_and_save(t, action):
     t.request(entry)
     t.request(entry)
     assert t.calendar() == before
+    if action == "lab_checkup":
+        assert not find(t.get(), "clinic_calendar")
+        assert "예약이 확정됐어요" in str(t.get()) and len(t.outbound) == 1
+        return before, t.calendar()
     save = command(t.wait("clinic_calendar"), "clinic_calendar")
     t.request(save)
     t.request(save)
@@ -436,7 +440,7 @@ def test_inquiry_then_provider_confirmation_then_optional_calendar(trial, action
             != meeting["window"]
         )
     else:
-        assert len(after) == 2 and before[0] in after
+        assert after == before
 
 
 def test_notice_keeps_pending_dental_and_accepts_the_documented_window_after_checkup(

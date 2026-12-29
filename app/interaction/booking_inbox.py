@@ -66,6 +66,7 @@ def _offer(scope: Scope, proposal: booking.ProposalView, ready: bool) -> Card:
         actions.append(Button(action="booking_check", label="문의 조건 확인", style="primary"))
     return Card(
         id=_id(scope, proposal.proposal_id, "offer"),
+        reference_id=proposal.proposal_id,
         kind="booking",
         title="일정이 겹쳐요" if proposal.kind == "schedule_conflict" else "마감이 다가와요",
         message=proposal.message,
@@ -109,6 +110,7 @@ def _approval(request: Request, view: BookingApprovalView) -> Card:
     actions.append(Button(action="booking_decline", label="거절", style="danger"))
     return Card(
         id=_approval_id(request.state.scope, view),
+        reference_id=item.approval_id,
         kind="booking",
         title="전화 문의를 승인할까요?" if inquire else "시간만 문의할 수 없는 조건이에요",
         message=objective if inquire else "이 화면에서는 예약을 확정하거나 변경할 수 없어요.",
@@ -223,6 +225,7 @@ async def cards(request: Request) -> list[Card]:
             details.append("새로 전화하지 않고 기존 요청의 결과를 다시 확인하고 있어요.")
         current[closed.run_id] = Card(
             id=_id(scope, closed.run_id, f"result:{closed.result_version}"),
+            reference_id=closed.run_id,
             kind="booking",
             title="예약 문의 결과",
             message=closed.result.message,

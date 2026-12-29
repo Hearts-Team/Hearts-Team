@@ -231,3 +231,76 @@ def test_offer_without_phone_is_not_an_executable_action(proxy, live, monkeypatc
         assert not offer["actions"] and "직접 문의" in " ".join(offer["details"])
         _post(client, owner, offer, "booking_check", 409)
         assert not live[1].events
+
+
+@pytest.mark.parametrize(
+    ("label", "subject", "field"),
+    [("치과 예약", "치과 예약", "starts_at"), ("건강검진 마감", "건강검진", "deadline")],
+)
+def test_ios_without_push_to_inbox(proxy, live, api, monkeypatch, label, subject, field):
+    """The device's private excerpt is never submitted to the free-form notice reader."""
+    sink, kat = live
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    at = soon(24).astimezone(ZoneInfo("Asia/Seoul")).replace(hour=15, minute=0)
+    if field == "deadline":
+        at = soon(24).astimezone(ZoneInfo("Asia/Seoul")).replace(hour=23, minute=59)
+    with shared_client(proxy) as client:
+        _connect_kat(client, kat)
+        owner, other = _owner(client), _owner(client)
+        config = client.get("/api/config", headers=owner).raise_for_status().json()
+        assert config["inbox"]["lab"] is False and config["booking"]["proposals"]
+        device = str(uuid4())
+        url = "/api/devices/" + device
+        client.put(url, headers=owner, json={"platform": "ios", "sequence": 1}).raise_for_status()
+        if field == "starts_at":
+            put_event(client, owner, "팀 회의", at)
+        excerpt = f"{label} {at.astimezone(ZoneInfo('Asia/Seoul')):%Y-%m-%d %H:%M}"
+        body = dict(_notice(device, excerpt), source="hearts-ios-v1.messages")
+        for invalid in ["치과", excerpt + " 인증번호", "건강검진 마감 2030-02-30 10:30"]:
+            reply = client.post(
+                "/api/notifications", headers=owner, json=dict(body, excerpt=invalid)
+            )
+            assert reply.status_code == 422
+        api[1].append(judges())
+        first = (
+            client.post("/api/notifications", headers=owner, json=body).raise_for_status().json()
+        )
+        second = (
+            client.post("/api/notifications", headers=owner, json=body).raise_for_status().json()
+        )
+        assert first == second
+        (card,) = _bookings(_page(client, owner))
+        needed = card["inquiry_needed"]
+        assert needed["proposal_id"] in first["proposal_ids"]
+        assert card["reference_id"] == needed["proposal_id"] != card["id"]
+        assert needed["subject"] == subject and datetime.fromisoformat(needed[field]) == at
+        assert not _bookings(_page(client, other))
+        api[1].append(judges())
+        repeated = client.post(
+            "/api/notifications", headers=owner, json=dict(body, request_id=str(uuid4()))
+        )
+        repeated.raise_for_status()
+        (again,) = _bookings(_page(client, owner))
+        assert again["reference_id"] == card["reference_id"]
+        if field == "deadline":
+            for option, hour in [("first", 10), ("second", 14)]:
+                answer = {
+                    "question_id": "76ba0ce4-3273-589f-9e5b-7c659cd1df75",
+                    "option_id": option,
+                    "answered_at": soon(-2 if option == "first" else -1).isoformat(),
+                }
+                client.post(
+                    "/api/runs/memory/answers", headers=owner, json=answer
+                ).raise_for_status()
+                (latest,) = _bookings(_page(client, owner))
+                window = latest["inquiry_needed"]["preferred_window"]
+                when = datetime.fromisoformat(window["start"]).astimezone(ZoneInfo("Asia/Seoul"))
+                assert (when.hour, when.minute) == (hour, 30)
+        assert not sink.messages and not kat.events
+        client.delete(url + "?sequence=2", headers=owner).raise_for_status()
+        assert (
+            client.put(url, headers=owner, json={"platform": "ios", "sequence": 1}).status_code
+            == 409
+        )

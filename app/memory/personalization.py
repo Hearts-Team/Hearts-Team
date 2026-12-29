@@ -12,7 +12,9 @@ from .store import MemoryStore
 
 # 앱의 '오늘의 친해지기' 질문과 같은 글이다. 민감정보를 묻는 질문은 넣지 않는다.
 # ID는 uuid5(NAMESPACE_URL, "https://hearts.app/daily/<앱의 질문 이름>")이다.
+APPOINTMENT = UUID("76ba0ce4-3273-589f-9e5b-7c659cd1df75")
 QUESTIONS: dict[UUID, tuple[str, dict[str, str]]] = {
+    APPOINTMENT: ("예약 시간은 언제가 좋아요?", {"first": "오전", "second": "오후"}),
     UUID("08b9c601-0315-5705-b47b-27e4f4531b40"): (
         "약속까지 30분이 비면?",
         {"first": "근처 카페 찾기", "second": "할 일 하나 끝내기"},
@@ -135,3 +137,17 @@ async def remember_answer(
             changed = True
             stored = await load()
         return changed
+
+
+async def appointment_hour(memories: MemoryStore) -> int | None:
+    """직접 고른 최신 답만 사용한다. 다른 기억이나 수정한 글에서 시간을 추정하지 않는다."""
+    prefix = f"balance_game_preference:{APPOINTMENT}@"
+    rows = [m for m in (await memories.load()).values() if m.source.startswith(prefix)]
+    if not rows:
+        return None
+    newest = max(rows, key=lambda m: m.source)
+    question, choices = QUESTIONS[APPOINTMENT]
+    for key, hour in (("first", 10), ("second", 14)):
+        if newest.text.startswith(f"'{question}' 질문에 '{choices[key]}'를 고름 ("):
+            return hour
+    return None
