@@ -1298,10 +1298,9 @@ class Run:
                 self.trace.log.event("activity", "failed", error_code="SAVE_FAILED")
         self.storage.refresh_widgets(self.task.scope)
 
-    def _new_automatic_request(self) -> bool:
+    def _new_request(self) -> bool:
         return (
             self.check is None
-            and self.routes.automatic
             and not self.restored
             and not self.task.constraints
             and self.approval is None
@@ -1312,28 +1311,30 @@ class Run:
     def _can_answer_directly(self) -> bool:
         return (
             self.voice_character is None
-            and self._new_automatic_request()
+            and self.routes.automatic
+            and self._new_request()
             and not conversation.enabled()
             and not self.memory_note
         )
 
-    def _local_reply(self) -> Callable[[], Awaitable[None]] | None:
-        """답변에 쓸 기억이 없는지 확인한 다음에만 조회하거나 답한다."""
-        if (
-            not self._new_automatic_request()
-            or self.task.source != "user"
-            or self.memory_note is not None
-        ):
-            return None
-        if (text := local_answer(self.task.goal)) is not None:
-            return partial(self._finish_local_answer, text)
-        if (
-            self.voice_character is None
-            and self.storage.shared
-            and (day := schedule.requested_day(self.task.goal))
-        ):
-            return partial(self._read_schedule, day)
-        return None
+    def _reply_options(self) -> tuple[Callable[[], Awaitable[None]] | None, bool]:
+        """직접 답할 후보와 모델로 답할 때 기억 추출만 생략할지를 구분한다."""
+        if not self._new_request() or self.task.source != "user" or self.memory_note is not None:
+            return None, False
+
+        goal = self.task.goal
+        text = local_answer(goal)
+        if text is not None and self.routes.automatic:
+            return partial(self._finish_local_answer, text), False
+        if self.voice_character is not None:
+            return None, False
+        if text is not None or goal in ("뭐라고 했지?", "내가 뭐라고 했지?"):
+            return None, True
+        if day := schedule.requested_day(goal):
+            if self.routes.automatic and self.storage.shared:
+                return partial(self._read_schedule, day), False
+            return None, True
+        return None, schedule.is_bare_day_query(goal)
 
     def _voice_output(self) -> VoiceOutput | None:
         if self.voice_character is None:
@@ -1613,13 +1614,15 @@ class Run:
                 return
             self.trace.raise_if_stopped()
             reply = active = None
+            skip_extraction = False
             if self.check is None:
                 if reason := await self._unsafe_checkpoint():
                     await self._finish(TaskStatus.FAILED, reason)
                     return
                 try:
                     await self._finish_memory_plan()
-                    reply = self._local_reply()
+                    if self.routes.automatic or (self.mode != "mock" and conversation.enabled()):
+                        reply, skip_extraction = self._reply_options()
                     if reply and conversation.enabled():
                         active = await conversation.load_active(
                             self.task, self.storage.store, self.now()
@@ -1707,6 +1710,7 @@ class Run:
                         throttle_delays=BEDROCK_THROTTLE_DELAYS,
                         active=active,
                         read_only=reply is not None,
+                        skip_extraction=skip_extraction,
                         clock=self.now if active is not None else conversation.now,
                     )
                     context = turn.context
