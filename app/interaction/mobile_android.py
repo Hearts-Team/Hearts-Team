@@ -126,15 +126,18 @@ def _notice(label: str, quantity: int) -> bool:
 
 
 def _listed(target: Element, screen: Screen) -> set[str]:
-    """목록에 있는 담기 버튼이면 그 상품의 이름. 기기는 버튼이 놓인 칸의 글을 context에 적는다."""
+    """목록의 상품 칸에 있는 담기 버튼이면 그 상품의 이름.
+
+    기기는 버튼이 놓인 칸의 글을 context에 적는다. 그 글이 가격까지 모두 적힌 다른 버튼이 상품 칸이다.
+    상품 화면의 담기 버튼 옆에도 가게 이름 같은 글이 있을 수 있어 일부만 같은 것은 목록으로 보지 않는다."""
+    beside = set((target.context or "").split(" · "))
     names = _names(target.context)
-    others = [e for e in screen.elements if e is not target]
-    adds = [e for e in others if control(e.label) == "add"]
-    if not adds and not any(
-        e.role == "button" and names & _names(e.label, e.context) for e in others
-    ):
+    others = [e for e in screen.elements if e is not target and e.role == "button"]
+    cards = [e for e in others if beside <= set(f"{e.label} · {e.context or ''}".split(" · "))]
+    if not names or not cards:
         return set()
-    return names - _names(*(e.context for e in adds)) or names
+    rest = (text for e in others if e not in cards for text in (e.label, e.context))
+    return names - _names(*rest) or names
 
 
 def _same_page(previous: dict | None) -> bool:
@@ -185,7 +188,7 @@ class Notes:
             self.names, self.options, self.count = set(), {}, None
         self.names |= _names(*_texts(screen))
         self.options |= required_options(screen)
-        shown = counts(screen)
+        shown = counts(screen.elements)
         if len(shown) == 1:
             self.count = shown.pop()
         if self.added is not None and in_cart(screen) > self.shelf.in_cart:
@@ -203,17 +206,22 @@ class Notes:
         if control(target.label) == "add":
             listed = _listed(target, screen)
             # 누른 칸과 상품 화면에 모두 있는 글이 상품의 이름이다.
-            self.added = listed or self.names & self.opened.names or self.names.copy()
+            self.added = (
+                listed
+                or self.names & self.opened.names
+                or self.names & _names(target.context)
+                or self.names.copy()
+            )
             self.shelf = self.tapped if listed else self.opened
 
     def quantity(self, kind: str, target: Element, screen: Screen) -> int | None:
         """담을 개수. 화면에 없으면 지나오면서 본 수량이고, 한 번도 보이지 않았으면 한 개다."""
-        if kind == "add" and _listed(target, screen):
-            return 1
-        shown = counts(screen)
+        listed = kind == "add" and bool(_listed(target, screen))
+        # 목록의 다른 칸에 적힌 수량은 이 상품의 것이 아니다.
+        shown = counts([target] if listed else screen.elements)
         if shown or kind != "add":
             return shown.pop() if len(shown) == 1 else None
-        return self.count or 1
+        return 1 if listed else self.count or 1
 
     def refused(self, screen: Screen) -> bool:
         """담기를 누른 바로 다음 화면이 거절인지. 앱은 비어 있는 필수 옵션으로 화면을 옮겨 거절한다.
@@ -250,7 +258,7 @@ class Notes:
         이름은 화면마다 다른 언어로 적힐 수 있어 개수도 근거로 본다."""
         if _notice(target.label, quantity) or self.grew and control(target.label) == "view":
             return True
-        shown = counts(screen)
+        shown = counts(screen.elements)
         # 비어 있는 장바구니에도 같은 이름의 추천 상품이 나올 수 있다.
         if not _is_cart(screen) or _says_empty(screen):
             return False

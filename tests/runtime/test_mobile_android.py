@@ -223,6 +223,19 @@ def test_never_empties_a_cart_that_holds_something_else(phone, question, label):
     assert way_out.kind == "command"
 
 
+def test_buttons_that_empty_the_cart_are_never_sent(phone):
+    for label in (
+        "비우고 담기",
+        "장바구니 비우고 담기",
+        "지우고 담기",
+        "새로 담기",
+        "장바구니 교체",
+    ):
+        page = (text("다른 가게 상품이에요"), button("취소"), button(label))
+        reply = phone().sees(*page, choose=[label] * mobile.ANDROID_CHOICES)
+        assert reply.kind == "handoff", label
+
+
 @pytest.mark.parametrize(
     "note",
     [
@@ -361,6 +374,32 @@ def test_adds_from_a_list_without_opening_the_product(phone, quantity, sent):
         claims = [("done", label, "담았어요.") for label in ("CU", "치즈버거", "새우버거")]
         assert device.sees(*cart, choose=claims).kind == "done"
         assert len(device.asked) == 4
+
+
+def test_the_count_on_a_list_button_counts(phone):
+    card = "새우버거 · 3,600원 · 1개 남음"
+    page = (button(card), button("2개 담기", card))
+    refused = phone().sees(*page, choose=["2개 담기"] * mobile.ANDROID_CHOICES)
+    assert refused.kind == "handoff"
+    assert phone(quantity=2).sees(*page, choose=["2개 담기"]).kind == "command"
+
+
+@pytest.mark.parametrize("extra", [(), (text("수량 2개"),)])
+def test_a_product_page_is_not_a_list(phone, extra):
+    """담기 버튼 옆에 가게 이름이 있고 아래에 추천 상품이 있어도 필수 옵션과 수량을 확인한다."""
+    size = "크기 · 필수"
+    main = button("13,800원 · 담기", "가상버거 시험점 · 배달 최소주문 12,000원")
+    page = (
+        button("가상버거 시험점"),
+        text("치즈버거"),
+        text(size),
+        button("보통", f"{'선택됨' if extra else '선택 안 됨'} · {size}"),
+        *extra,
+        main,
+        *shelf("감자튀김"),
+    )[:-2]
+    reply = phone().sees(*page, choose=[main[1]] * mobile.ANDROID_CHOICES)
+    assert reply.kind == "handoff"
 
 
 def test_a_cart_with_another_product_at_the_same_price_is_no_evidence(phone):

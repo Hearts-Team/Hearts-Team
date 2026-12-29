@@ -106,6 +106,10 @@ def _parts(text: str) -> list[str]:
     return [part for part in unicodedata.normalize("NFKC", text).split(" · ") if _letters(part)]
 
 
+# 담기나 장바구니 보기로 확인되지 않으면 '비우고 담기'나 '장바구니 교체'일 수 있다.
+_CART_WORD = re.compile(r"(?<![a-z])(?:cart|basket)(?![a-z])|장바구니|담기", re.I)
+
+
 def commits(element: Element) -> bool:
     """결제, 삭제, 전송처럼 되돌리기 어렵거나 밖에 영향을 주는 버튼인지 본다."""
     label, context = element.label, element.context or ""
@@ -117,6 +121,8 @@ def commits(element: Element) -> bool:
         parts = _parts(label + context)
     elif len(parts) >= 3:
         parts += _parts(context)
+    elif control(label) is None and _CART_WORD.search(label):
+        return True
     return any(map(_asks if len(parts) >= 3 else _acts, parts))
 
 
@@ -182,10 +188,10 @@ _QUANTITY = re.compile(
 )
 
 
-def counts(screen: Screen) -> set[int]:
-    """화면에 적힌 수량. 담기 버튼에 적힌 개수도 수량이다."""
+def counts(elements: list[Element]) -> set[int]:
+    """항목에 적힌 수량. 담기 버튼에 적힌 개수도 수량이다."""
     found = set()
-    for element in screen.elements:
+    for element in elements:
         # 고르는 칸의 숫자는 찜한 사람 수나 옵션의 이름이다.
         if STATE.fullmatch(element.context or ""):
             continue
