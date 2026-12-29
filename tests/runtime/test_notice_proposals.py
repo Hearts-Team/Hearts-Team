@@ -28,7 +28,7 @@ def spoken(at):
     return f"{at.month}월 {at.day}일 {at.hour}시 {at.minute}분"
 
 
-def reads(subject, *, starts=None, deadline=None):
+def reads(subject, *, starts=None, deadline=None, cancelled=False):
     """알림을 읽은 모델의 답."""
     return response(
         call(
@@ -39,7 +39,7 @@ def reads(subject, *, starts=None, deadline=None):
             starts_words=[spoken(starts)] if starts else [],
             deadline=deadline and deadline.isoformat(),
             deadline_words=[spoken(deadline)] if deadline else [],
-            cancelled=False,
+            cancelled=cancelled,
         )
     )
 
@@ -285,6 +285,25 @@ def test_a_plan_whose_preferred_times_are_gone_is_asked_again(proxy, live, api):
         api[1].append(reads("도예 수업", starts=at))
         body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업")
         assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == 1
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_a_cancelled_visit_is_silent_unless_a_new_time_is_told(proxy, live, api, moved):
+    at, later = soon(3), soon(27)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        put_event(client, owner, "도예 수업", at, inquiry=inquiry_at(at + timedelta(hours=5)))
+        put_event(client, owner, "저녁 모임", later - timedelta(minutes=10))
+        text = f"{spoken(at)} 도예 수업이 취소되었습니다."
+        if moved:
+            text += f" {spoken(later)}에 다시 예약했습니다."
+            api[1].extend([reads("도예 수업", starts=later), judges()])
+        else:
+            api[1].append(reads("도예 수업", starts=at, cancelled=True))
+        body = _notice(_device(client, owner), text)
+        told = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        assert len(told) == (1 if moved else 0)
 
 
 def test_an_unanswered_question_is_asked_again_later(proxy, live, api):

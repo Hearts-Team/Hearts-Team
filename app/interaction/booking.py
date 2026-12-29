@@ -48,6 +48,7 @@ from app.core.logging import RunLog
 from app.core.quota import QuotaSubject
 from app.core.usage import UsageTracker, using
 from app.integration.agenda import Agenda, AgendaConflict, account_id
+from app.integration.notice_text import says_cancelled
 from app.integration.notice_times import may_mean
 from app.integration.notices import read_notice
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
@@ -568,6 +569,9 @@ class Booking:
             return tuple(linked)
 
         items, unsure = await _match(agenda, notice)
+        if not notice.calendar_event_id and says_cancelled(notice.excerpt):
+            # 취소된 일정이 겹친다고 알리지 않는다. 새 시각을 함께 알렸는지만 글에서 읽는다.
+            items, unsure = [], []
         if linked := await link(items):
             return linked
         facts = await read_notice(notice.excerpt, notice.occurred_at)

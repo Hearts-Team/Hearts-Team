@@ -2,7 +2,7 @@
 
 import pytest
 
-from app.integration.notice_text import MAX_PLAIN, prepare
+from app.integration.notice_text import MAX_PLAIN, prepare, says_cancelled
 
 
 @pytest.mark.parametrize(
@@ -155,3 +155,20 @@ def test_names_and_passwords_are_removed():
 )
 def test_a_message_that_need_not_be_read_is_not_prepared(text):
     assert prepare(text) is None
+
+
+def test_only_a_finished_cancellation_counts():
+    for text in (
+        "예약이 취소되었습니다",
+        "예약 취소됐어요",
+        "[취소 완료] 도예 수업",
+        "취소 처리되었습니다",
+    ):
+        assert says_cancelled(text), text
+    for text in (
+        "취소하시려면 연락 주세요",
+        "노쇼 시 예약이 취소됩니다",
+        "하루 전까지 취소 가능",
+        "예약이 확정되었습니다",
+    ):
+        assert not says_cancelled(text), text
