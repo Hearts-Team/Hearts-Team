@@ -412,7 +412,15 @@ class CheckExecution:
         self.candidate = self.state.candidate
         self.grant = self.state.grant
         self._direct_phone_result = False
-        self.report_only = False
+        # 이미 접수한 통화의 보고 대기·조회 중 재시작했다면 종료 후 조회로만 이어 간다.
+        phone = self.state.phone
+        self.report_only = bool(
+            self.grant.calendar
+            and not self.state.calendar
+            and phone.dispatch == "sent"
+            and phone.evidence
+            and phone.evidence.report == "pending"
+        )
 
     @property
     def state(self) -> ExecutionState:

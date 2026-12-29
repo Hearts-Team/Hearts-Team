@@ -319,6 +319,46 @@ def test_stopping_during_the_wait_neither_redials_nor_writes(monkeypatch, ending
     _run(scenario)
 
 
+def test_restart_during_read_only_recovery_preserves_the_attempt_and_skips_the_model(monkeypatch):
+    case = Waiting(monkeypatch)
+    scene, storage = case.scene, checkpoint.memory_storage()
+    model = prepare("결과 확인 중")
+    reading = asyncio.Event()
+
+    async def interrupted(action):
+        reading.set()
+        await asyncio.Event().wait()
+
+    async def scenario():
+        with monkeypatch.context() as patch:
+            patch.setattr(runs, "REPORT_SLOT_TIMEOUT_SECONDS", 0)
+            patch.setattr(scene.phone, "recover", interrupted)
+            async with case.serve(model, storage) as (client, checks):
+                run = await start(client, checks, scene)
+                await submit_approval(client, run)
+                await case.started.wait()
+                calls = model.ainvoke.await_count
+                case.release.set()
+                await reading.wait()
+                assert run.check.execution.phone.reads == 1 and not run.active
+
+        async with case.serve(model, storage) as (_, checks):
+            for restored in tuple(checks.runs.values()):
+                await restored.worker
+            closed = await closed_result(checks, run)
+            assert model.ainvoke.await_count == calls
+            assert closed.recheck.attempts == 1 and closed.recheck.next_at > scene.now()
+            case.publish()
+            scene.clock = max(scene.clock, closed.recheck.next_at)
+            await checks.rechecks.drain_once()
+            final = await closed_result(checks, run)
+            assert final.booking_result.outcome == "CONFIRMED"
+            assert final.booking_result.calendar == "failed"
+            assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
+
+    _run(scenario)
+
+
 def test_inquiry_does_not_wait(monkeypatch):
     waited = AsyncMock()
     case = Waiting(monkeypatch, wait=waited)
