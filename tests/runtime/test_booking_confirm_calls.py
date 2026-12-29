@@ -570,7 +570,7 @@ def test_inbox_confirmation_requires_listed_option_and_current_card(proxy, live,
 
     _finish(api)
     with shared_client(proxy) as client:
-        visit = Visit(client)
+        visit = Visit(client, deadline=True)
         action = "booking_confirm_within_limits"
         card = _wait(client, visit.owner, action)
         assert _actions(card) == {"booking_decline", "booking_inquire_only", action}

@@ -86,7 +86,10 @@ def _confirmable(view: BookingApprovalView) -> bool:
         "confirm_within_limits" in view.allowed_options
         and view.confirm_before is not None
         and not view.approval.disclosure_fields
-        and view.approval.calendar_effect == "none"
+        and (
+            view.approval.calendar_effect == "none"
+            or (view.approval.calendar_effect == "update" and view.calendar_before is not None)
+        )
     )
 
 
@@ -94,6 +97,7 @@ def _approval(request: Request, view: BookingApprovalView) -> Card:
     item = view.approval
     inquire = "inquire_only" in view.allowed_options
     confirm = _confirmable(view)
+    move = confirm and item.calendar_effect == "update"
     details = [f"문의처: {item.destination}"]
     if getattr(request.app.state, "journey_lab", None):
         details.append("모의 전화예요. 실제 번호로 연결되지 않아요.")
@@ -103,7 +107,9 @@ def _approval(request: Request, view: BookingApprovalView) -> Card:
     details.extend(f"{_time(w.start)} ~ {_time(w.end)}" for w in item.allowed_windows)
     details.extend(
         [
-            "전화 1회 · 이름과 생년월일은 전달하지 않으며 캘린더는 변경하지 않아요."
+            "전화 1회 · 이름과 생년월일은 전달하지 않아요. 시간만 문의하면 일정도 바뀌지 않아요."
+            if move
+            else "전화 1회 · 이름과 생년월일은 전달하지 않으며 캘린더는 변경하지 않아요."
             if confirm
             else "전화 1회 · 개인정보 전달, 예약 확정·변경·취소 및 일정 변경 금지",
             f"승인 기한: {_time(item.expires_at)} · 발신 마감: {_time(view.dial_before)}",
@@ -121,7 +127,16 @@ def _approval(request: Request, view: BookingApprovalView) -> Card:
         )
     if confirm and view.confirm_before:
         details.append(f"전화로 확정할 수 있는 기한: {_time(view.confirm_before)}")
-        actions.append(Button(action="booking_confirm_within_limits", label="전화해서 확정"))
+        if move and view.calendar_before:
+            details.append(
+                f"변경 확정 시 기존 일정 한 건만 이동 · 마감: {_time(view.calendar_before)}"
+            )
+        actions.append(
+            Button(
+                action="booking_confirm_within_limits",
+                label="전화로 변경 확정 후 기존 일정 이동" if move else "전화해서 확정",
+            )
+        )
     actions.append(Button(action="booking_decline", label="거절", style="danger"))
     return Card(
         id=_approval_id(request.state.scope, view),
