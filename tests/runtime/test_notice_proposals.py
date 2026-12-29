@@ -335,7 +335,8 @@ def test_an_unfinished_inquiry_can_be_offered_again(proxy, live, api, monkeypatc
     clock = None
     real = booking.now
     monkeypatch.setattr(booking, "now", lambda: clock or real())
-    at = soon(6)
+    # 일정은 가져온 지 5분까지만 믿으므로, 희망 시간을 바로 앞에 두고 시계를 조금만 앞당긴다.
+    at, slot = soon(3), soon(0) + timedelta(minutes=2)
     with shared_client(proxy) as client:
         owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
         put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
@@ -343,12 +344,10 @@ def test_an_unfinished_inquiry_can_be_offered_again(proxy, live, api, monkeypatc
         replies.extend([reads("도예 수업", starts=at), judges()])
         first = submit(client, owner, _notice(device, f"{spoken(at)} 도예 수업")).json()
         (pid,) = first["proposal_ids"]
-        filled = contact(
-            period(at - timedelta(hours=4)), ends_at=(at + timedelta(minutes=50)).isoformat()
-        )
+        filled = contact(period(slot, 0.5), ends_at=(at + timedelta(minutes=50)).isoformat())
         ready = client.put(f"/api/proposals/{pid}", headers=owner, json=filled)
         assert ready.status_code == 200, ready.text
-        clock = at - timedelta(hours=3)
+        clock = slot + timedelta(minutes=1)
         assert offered(client, owner) == []
         later = _notice(device, "도예 수업이 곧 시작합니다")
         later["occurred_at"] = clock.isoformat()
