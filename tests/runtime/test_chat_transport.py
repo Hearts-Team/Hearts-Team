@@ -1,15 +1,21 @@
 """1.5는 질문·승인·이어가기 필드 없이 새 메시지, SSE, 상태 조회만 사용한다."""
 
+import asyncio
+import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from threading import Event
 from uuid import UUID, uuid4
 
 import pytest
 
+from app.core import gateway
+from app.core.config import ModelRole
 from app.integration.notice_times import SEOUL
 from app.integration.venues import Book
 from app.playground import scope_for
-from app.runtime import runs
+from app.runtime import chat_reply, runs
 from app.runtime.venue_tools import event_ref
 
 from .api_helpers import local_client, stream_result
@@ -41,8 +47,30 @@ def exchange(client, text, previous=None):
     return key, reply["message"]
 
 
-def code(message, action):
-    return re.search(action + r" ([a-f0-9]{10})", message)[1]
+@pytest.fixture
+def intents(monkeypatch):
+    pending = []
+    seen = []
+
+    async def classify(*, schema, role, context, messages, delays):
+        data = json.loads(messages[-1].content)
+        seen.append((data, context, role, schema, delays))
+        result = pending.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        decision, option = result
+        return schema(decision=decision, option=option)
+
+    def reply(decision, option=None):
+        pending.append(decision if isinstance(decision, Exception) else (decision, option))
+
+    monkeypatch.setattr(gateway, "structured", classify)
+    yield reply, seen
+    assert not pending
+    assert all(
+        role == ModelRole.TOOL_SELECT and schema is chat_reply.ReplyIntent and not delays
+        for _, _, role, schema, delays in seen
+    )
 
 
 def setup(client, event):
@@ -57,7 +85,8 @@ def setup(client, event):
 
 
 @pytest.mark.parametrize("allow", [True, False])
-def test_text_only_select_then_approve_and_save(monkeypatch, event, calendar, allow):
+def test_text_only_select_then_approve_and_save(monkeypatch, event, calendar, allow, intents):
+    queue, seen = intents
     calendar.items = {event.event_id: event}
     monkeypatch.setenv("BEDROCK_PROJECT_ID", "proj_test")
     with local_client() as client:
@@ -125,20 +154,43 @@ def test_text_only_select_then_approve_and_save(monkeypatch, event, calendar, al
                 first_input = str(model.ainvoke.await_args_list[0].args)
                 assert str(rows()[0].reservation_id) in first_input
                 assert "승인 없이도" not in first_input
-            select = "선택 " + code(question, "선택") + " 1"
-            assert post(client, select + "0").status_code == 409
+            assert not re.search(r"\b[0-9a-f]{10}\b", question)
+            queue("choose", 10)
+            assert exchange(client, "열 번째", run_id)[1] == question
+            queue("approve")
+            assert exchange(client, "응 예약해줘", run_id)[1] == question
+            select = "첫 번째로 해줘"
+            queue("choose", 1)
             _, prompt = exchange(client, select, run_id)
             assert current.waiting and current.approval
             assert chosen.slot.merchant in prompt and "2명" in prompt
+            assert not re.search(r"\b[0-9a-f]{10}\b", prompt)
             assert len(rows()) == index
-            decision = ("승인" if not index or allow else "거절") + " " + code(prompt, "승인")
+            decision = "응 예약해줘" if not index or allow else "아니, 예약하지 마"
+            count = len(seen)
             assert (
                 exchange(client, "Hearts의 이전 메시지\n> " + decision + "\n\n알겠어요", run_id)[1]
                 == prompt
             )
-            assert post(client, select).status_code == 409
+            assert exchange(client, select, run_id)[1] == prompt
+            assert len(seen) == count
+            for text, outcome, option in [
+                ("시간을 바꾸면 어때?", "unclear", None),
+                ("그래", "choose", 1),
+                ("진행해 줘", "approve", 1),
+                ("일단 보류", TimeoutError(), None),
+                (decision, "unclear", None),
+            ]:
+                queue(outcome, option)
+                assert exchange(client, text, run_id)[1] == prompt
             assert len(rows()) == index
+            queue("approve" if not index or allow else "reject")
             receipt = exchange(client, decision, run_id)[1]
+            data, tracker, *_ = seen[-1]
+            assert data["kind"] == "approval" and data["reply"] == decision
+            assert chosen.slot.merchant in data["prompt"] and "2명" in data["prompt"]
+            assert str(chosen.slot_id) not in str(data) and run_id not in str(data)
+            assert tracker.routes == current.routes and tracker.quotas is current.storage.quotas
             assert "승인 없이도" not in receipt
             assert current.result.message == receipt
             if not index or allow:
@@ -162,7 +214,8 @@ def test_text_only_select_then_approve_and_save(monkeypatch, event, calendar, al
         run_id, question = exchange(client, "확정한 내용을 내 일정에 추가해 주세요.")
         assert "Hearts 일정" in question and "알림은 등록하지 않습니다" in question
         assert calendar.inserts == 0
-        decision = ("승인" if allow else "거절") + " " + code(question, "승인")
+        decision = "일정에 추가해 줘" if allow else "저장하지 마"
+        queue("approve" if allow else "reject")
         result = exchange(client, decision, run_id)[1]
         assert "알림도 등록했습니다" not in result
         if allow:
@@ -175,7 +228,7 @@ def test_text_only_select_then_approve_and_save(monkeypatch, event, calendar, al
         assert len(rows()) == len(ids)
 
 
-def test_text_only_no_model_action_and_cancel(monkeypatch, event):
+def test_text_only_no_model_action_and_cancel(monkeypatch, event, intents):
     monkeypatch.setenv("BEDROCK_PROJECT_ID", "proj_test")
     model = script("반가워요.", [call("ask_user", "ask", question="인원은요?", options=[])])
     monkeypatch.setattr(runs, "build_model", lambda mode: model)
@@ -184,14 +237,15 @@ def test_text_only_no_model_action_and_cancel(monkeypatch, event):
         assert exchange(client, "안녕하세요")[1] == "반가워요."
         run_id, prompt = exchange(client, "주말에 갈 곳을 알려 주세요.")
         current = client.app_state["runs"][UUID(run_id)]
-        cancel = "중단 " + code(prompt, "중단")
+        cancel = "그만 물어봐"
+        intents[0]("cancel")
         assert post(client, cancel).json()["status"] == "cancelled"
         assert post(client, cancel).status_code == 409
         assert not current.waiting and model.ainvoke.await_count == 2
         assert not client.portal.call(book.read).rows(ref)
 
 
-def test_text_reply_restores_the_same_question_and_rejects_another_key(monkeypatch, event):
+def test_text_reply_restores_the_same_question_and_rejects_another_key(monkeypatch, event, intents):
     monkeypatch.setenv("BEDROCK_PROJECT_ID", "proj_test")
     model = script(
         [call("ask_user", "ask", question="인원을 알려 주세요.", options=[])], "입력받았어요."
@@ -204,7 +258,7 @@ def test_text_reply_restores_the_same_question_and_rejects_another_key(monkeypat
         run_id, prompt = exchange(client, "인원부터 물어봐 주세요.")
         key = UUID(run_id)
         original = client.app_state["runs"][key]
-        answer = "답변 " + code(prompt, "답변") + " 4명"
+        answer = "4명"
 
         async def restart():
             original.expiry.cancel()
@@ -229,7 +283,10 @@ def test_text_reply_restores_the_same_question_and_rejects_another_key(monkeypat
         )
         assert restored.waiting
         client.app_state["usage_key_id"] = owner
+        assert exchange(client, answer, run_id)[1] == prompt
+        assert not intents[1]
         assert client.get(path).json()["message"] == prompt
+        intents[0]("answer")
         assert exchange(client, answer, run_id)[1] == "입력받았어요."
         assert model.ainvoke.await_count == 2
         assert not client.portal.call(book.read).rows(ref)
@@ -251,7 +308,9 @@ def test_ordinary_chat_survives_unavailable_ledger_but_does_not_forward_codes(mo
         assert model.ainvoke.await_count == 1
 
 
-def test_shared_android_chat_uses_exact_api_key_and_wire_format(proxy, engine, monkeypatch, event):
+def test_shared_android_chat_uses_exact_api_key_and_wire_format(
+    proxy, engine, monkeypatch, event, intents
+):
     from .api_helpers import issue, shared_client
 
     monkeypatch.setenv("BEDROCK_PROJECT_ID", "proj_test")
@@ -276,10 +335,15 @@ def test_shared_android_chat_uses_exact_api_key_and_wire_format(proxy, engine, m
         assert prompt["status"] == "completed" and not prompt.get("clarification")
         assert client.get(status + "?after=0", headers=owner).json()["message"] == prompt["message"]
         assert client.get(status, headers=other).status_code == 404
-        request["message"] = "답변 " + code(prompt["message"], "답변") + " 2명"
+        request["message"] = "2명이에요"
+        intents[0]("answer")
         assert client.post(path, headers=other, json=request).status_code == 409
         accepted = client.post(path, headers=owner, json=request).raise_for_status().json()
         assert accepted["run_id"] == view["run_id"]
+        run = client.app_state["runs"][UUID(view["run_id"])]
+        [(data, tracker, *_)] = intents[1]
+        assert data["kind"] == "text" and data["reply"] == request["message"]
+        assert run.usage_key_id and tracker.meter == (run.storage.usage, run.usage_key_id)
         answer = stream_result(
             client.get(status + "/events", headers=owner).raise_for_status().text
         )
@@ -289,7 +353,7 @@ def test_shared_android_chat_uses_exact_api_key_and_wire_format(proxy, engine, m
 
 @pytest.mark.parametrize("after", ["calendar", "outage", "reject"])
 def test_booking_receipt_survives_later_decision_or_read_failure(
-    monkeypatch, event, calendar, after
+    monkeypatch, event, calendar, after, intents
 ):
     from psycopg import OperationalError
 
@@ -338,7 +402,8 @@ def test_booking_receipt_survives_later_decision_or_read_failure(
         model = script(*steps, "휴대폰에 저장했어요.")
         monkeypatch.setattr(runs, "build_model", lambda mode: model)
         run_id, question = exchange(client, "모임 장소를 예약하고 일정에 추가해 주세요.")
-        _, card = exchange(client, "선택 " + code(question, "선택") + " 1", run_id)
+        intents[0]("choose", 1)
+        _, card = exchange(client, "1번", run_id)
         if after != "calendar":
             current = Book.current
 
@@ -348,12 +413,13 @@ def test_booking_receipt_survives_later_decision_or_read_failure(
                 return await current(self, *args, **kwargs)
 
             monkeypatch.setattr(Book, "current", unavailable_at_publish)
-        _, text = exchange(
-            client, ("거절 " if after == "reject" else "승인 ") + code(card, "승인"), run_id
-        )
+        intents[0]("reject" if after == "reject" else "approve")
+        _, text = exchange(client, "아니" if after == "reject" else "응 예약해줘", run_id)
         if after == "calendar":
             assert str(reservation) in text and "Hearts 일정" in text
-            _, text = exchange(client, "거절 " + code(text, "승인"), run_id)
+            assert exchange(client, "응 예약해줘", run_id)[1] == text
+            intents[0]("reject")
+            _, text = exchange(client, "일정은 추가하지 마", run_id)
             assert str(reservation) in text and "거절" in text
         elif after == "reject":
             assert "거절" in text
@@ -362,3 +428,43 @@ def test_booking_receipt_survives_later_decision_or_read_failure(
         assert "휴대폰에 저장했어요" not in text
         assert len(client.portal.call(book.read).rows(ref)) == int(after != "reject")
         assert calendar.inserts == 0
+
+
+@pytest.mark.parametrize("change", ["cancel", "round"])
+def test_pending_reply_cannot_follow_a_changed_target(monkeypatch, event, change):
+    monkeypatch.setenv("BEDROCK_PROJECT_ID", "proj_test")
+    model = script([call("ask_user", "ask", question="인원은요?", options=[])])
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    started, release = Event(), Event()
+
+    async def delayed(**kwargs):
+        started.set()
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+        return chat_reply.ReplyIntent(decision="answer", option=None)
+
+    monkeypatch.setattr(gateway, "structured", delayed)
+    with local_client() as client, ThreadPoolExecutor(max_workers=1) as pool:
+        book, ref = setup(client, event)
+        key, _ = exchange(client, "몇 명인지 확인해줘")
+        run = client.app_state["runs"][UUID(key)]
+        response = pool.submit(post, client, "두 명")
+        try:
+            assert started.wait(5)
+            assert post(client, "세 명").status_code == 409
+            if change == "cancel":
+                client.post("/runs/" + key + "/cancel").raise_for_status()
+            else:
+                client.post(
+                    DATA,
+                    json={
+                        "request_id": str(uuid4()),
+                        "chat_only": True,
+                        "previous_round_id": str(run.venues.round_id),
+                    },
+                ).raise_for_status()
+        finally:
+            release.set()
+        assert response.result(timeout=5).status_code == 409
+        assert run.answer is None and model.ainvoke.await_count == 1
+        assert not client.portal.call(book.read).rows(ref)

@@ -3,6 +3,7 @@
 import asyncio
 import re
 from collections.abc import AsyncIterator
+from typing import NamedTuple
 from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
 
@@ -16,20 +17,23 @@ from app.integration.venues import Book, Ledger
 from app.memory import conversation
 from app.proactivity.memory_proposals import ProposalClosed, ProposalNotFound
 
-from . import chat_preferences
+from . import chat_preferences, chat_reply
 from . import router as api
 from .runs import Run, RunView
 from .venue_tools import CHAT_ACTIONS
 
 _locks: WeakValueDictionary[Scope, asyncio.Lock] = WeakValueDictionary()
-# 모델이나 인용문의 승인 표현을 해석하지 않는다. 현재 카드의 독립된 제어 메시지만 받는다.
-_COMMAND = re.compile(
-    r"(선택|답변|승인|거절|중단|제안수락|제안거절) ([0-9a-fA-F]{10})(?: (.+))?", re.DOTALL
+# 구버전 지시문을 현재 대기에 대한 새 동의로 오인하지 않는다.
+_LEGACY = re.compile(
+    r"(?:선택|답변|승인|거절|중단|제안수락|제안거절) [0-9a-fA-F]{10}(?: .+)?", re.DOTALL
 )
 
 
-def _ref(identifier: UUID) -> str:
-    return identifier.hex[:10]
+class _Prompt(NamedTuple):
+    identifier: UUID
+    kind: chat_reply.Kind
+    message: str
+    context: str
 
 
 def _matches(request: Request, ledger: Ledger | None) -> bool:
@@ -41,23 +45,21 @@ def _matches(request: Request, ledger: Ledger | None) -> bool:
 
 
 def _conflict():
-    return HTTPException(409, "현재 대기 중인 항목과 번호를 확인해 주세요.")
+    return HTTPException(409, "현재 대기 중인 내용을 다시 확인해 주세요.")
 
 
-def _prompt(run: Run) -> tuple[UUID, str]:
+def _prompt(run: Run) -> _Prompt:
     if question := run.pending_question:
         preview = question.preview
-        ref = _ref(question.question_id)
         lines = [preview.title]
         lines.extend(f"{i}. {option.label}" for i, option in enumerate(preview.options, 1))
-        if preview.options:
-            lines.append(f"번호를 골라 ‘선택 {ref} 번호’로 보내세요.")
-        else:
-            lines.append(f"‘답변 {ref} 내용’으로 보내세요.")
         if preview.notice:
             lines.append(preview.notice)
-        lines.append(f"그만하려면 ‘중단 {ref}’를 보내세요.")
-        return question.question_id, "\n".join(lines)
+        context = "\n".join(lines)
+        lines.append("원하는 항목을 골라 주세요." if preview.options else "채팅으로 답해 주세요.")
+        return _Prompt(
+            question.question_id, "choice" if preview.options else "text", "\n".join(lines), context
+        )
     approval = run.approval
     if (
         not approval
@@ -67,60 +69,122 @@ def _prompt(run: Run) -> tuple[UUID, str]:
     ):
         raise _conflict()
     card = approval.preview
-    ref = _ref(approval.approval_id)
     lines = [f"[승인 대기] {card.title}"]
     lines.extend(f"{f.label} · {f.value}" for f in card.fields)
     if card.notice:
         lines.append(card.notice)
     if approval.recovery_reason == "unknown_outcome":
         lines.append("결과가 불확실합니다. 승인해도 원래 결과만 다시 조회합니다.")
+    # 선택 이유는 사용자에게만 다시 표시한다. 승인 의도 판정에는 저장 대상의 종류만 필요하다.
+    context = card.title if approval.action.tool_name == "remember_preference" else "\n".join(lines)
     lines.append(
-        f"한국 시간 {approval.expires_at.astimezone(SEOUL):%m/%d %H:%M:%S}까지 ‘승인 {ref}’ 또는 ‘거절 {ref}’를 보내세요."
+        f"이대로 진행할까요? (한국 시간 {approval.expires_at.astimezone(SEOUL):%m/%d %H:%M:%S}까지)"
     )
-    return approval.approval_id, "\n".join(lines)
+    return _Prompt(approval.approval_id, "approval", "\n".join(lines), context)
 
 
-async def _reply(request: Request, run: Run, verb: str, code: str, value: str | None) -> RunView:
-    identifier, _ = _prompt(run)
-    if code != _ref(identifier) or not run.waiting or run.submitting_answer:
+def _runs(request: Request, ledger: Ledger, mode: str) -> list[Run]:
+    return [
+        r
+        for r in request.state.runs.values()
+        if r.task.scope == request.state.scope
+        and r.usage_key_id == ledger.chat_key
+        and r.mode == mode
+        and not r.expired
+        and r.chat_only
+        and r.venues.round_id == ledger.round_id
+    ]
+
+
+async def _recheck(request: Request, run: Run, shown: UUID, *, proposal: bool = False) -> None:
+    """모델 판정 중 취소·만료·회차 교체·다른 대기가 생기면 새 대상에 답변을 적용하지 않는다."""
+    if await api.get_run(request, run.id) is not run:
         raise _conflict()
-    if verb == "중단" and not value:
-        await api.cancel_run(run, False)
+    try:
+        ledger = await Book(run.storage, run.task.scope).read()
+    except Exception:
+        raise HTTPException(503, "채팅 상태를 확인하지 못했습니다.") from None
+    if (
+        not _matches(request, ledger)
+        or ledger.round_id != run.venues.round_id
+        or run.chat_shown != shown
+    ):
+        raise _conflict()
+    runs = _runs(request, ledger, run.mode)
+    active = [r for r in runs if r.result is None]
+    if proposal:
+        if active or not runs or runs[-1] is not run:
+            raise _conflict()
+    elif active != [run]:
+        raise _conflict()
+
+
+def _current(run: Run) -> _Prompt:
+    pending = run.pending_question or run.approval
+    if not run.waiting or run.submitting_answer or not pending or run.now() >= pending.expires_at:
+        raise _conflict()
+    return _prompt(run)
+
+
+async def _reply(request: Request, run: Run, text: str | None) -> RunView:
+    prompt = _current(run)
+    if not text or prompt.identifier != run.chat_shown or run.chat_last_reply == hash(text):
         return await text_view(request, run)
+    intent = await chat_reply.classify(run, prompt.kind, prompt.context, text)
+    await _recheck(request, run, prompt.identifier)
+    if _current(run) != prompt:
+        raise _conflict()
     if question := run.pending_question:
         options = question.preview.options
-        if verb == "선택" and value in {str(i) for i in range(1, len(options) + 1)}:
+        if intent.decision == "cancel":
+            await api.cancel_run(run, False)
+        elif intent.decision == "choose" and intent.option and 1 <= intent.option <= len(options):
             answer = ClarificationAnswer(
-                question_id=identifier, option_id=options[int(value) - 1].id
+                question_id=prompt.identifier, option_id=options[intent.option - 1].id
             )
-        elif verb == "답변" and not options and value and len(value) <= 500:
-            answer = ClarificationAnswer(question_id=identifier, text=value)
+            await api.answer_run(answer, run, False)
+        elif intent.decision == "answer" and not options and len(text) <= 500:
+            await api.answer_run(
+                ClarificationAnswer(question_id=prompt.identifier, text=text), run, False
+            )
         else:
-            raise _conflict()
-        await api.answer_run(answer, run, False)
-    elif verb in ("승인", "거절") and not value:
-        await api.decide_run(api.DecideRun(approval_id=identifier, approve=verb == "승인"), run)
+            return await text_view(request, run)
+    elif intent.decision in ("approve", "reject"):
+        await api.decide_run(
+            api.DecideRun(approval_id=prompt.identifier, approve=intent.decision == "approve"), run
+        )
     else:
-        raise _conflict()
+        return await text_view(request, run)
+    run.chat_last_reply = hash(text)
     return await text_view(request, run)
 
 
 async def _proposal(
-    request: Request, body: api.StartRun, ledger: Ledger, verb: str, code: str
-) -> RunView:
-    if not conversation.enabled():
-        raise _conflict()
+    request: Request, body: api.StartRun, ledger: Ledger, run: Run, text: str | None
+) -> RunView | None:
     scope = request.state.scope
     service = request.state.memory_proposals
+    key = run.chat_shown
     items = await service.for_reply(scope)
-    found = [
-        i for i in items if i.draft.round_id == ledger.round_id and _ref(i.proposal_id) == code
-    ]
-    if len(found) != 1:
+    item = next(
+        (i for i in items if i.proposal_id == key and i.draft.round_id == ledger.round_id), None
+    )
+    if not item:
+        run.chat_shown = None
         raise _conflict()
-    key = found[0].proposal_id
-    if verb == "제안거절":
+    if not text:
+        return await text_view(request, run)
+    context = f"{item.draft.message}\n{item.draft.request}"
+    intent = await chat_reply.classify(run, "proposal", context, text)
+    if item not in await service.for_reply(scope):
+        raise _conflict()
+    await _recheck(request, run, key, proposal=True)
+    if intent.decision == "other":
+        return None
+    if intent.decision == "dismiss":
         await service.dismiss(scope, key)
+        run.chat_shown = None
+        run.chat_last_reply = hash(text)
         # 앱이 POST의 응답만 읽고 끝낼 수 있는 수신 확인. 모델 실행이나 외부 동작은 없다.
         return RunView(
             run_id=key,
@@ -133,22 +197,26 @@ async def _proposal(
             summary=None,
         )
 
+    if intent.decision != "accept":
+        return await text_view(request, run)
+
     async def start(message: str) -> UUID:
         task = api.StartRun(message=message, mode=body.mode, request_id=key)
         view = await api.begin_run(task, request, learn=False, chat_round=ledger.round_id)
         return view.run_id
 
     run_id = await service.accept(scope, key, start, chat_round=ledger.round_id)
-    return await text_view(request, await api.get_run(request, run_id))
+    run.chat_shown = None
+    accepted = await api.get_run(request, run_id)
+    accepted.chat_last_reply = hash(text)
+    return await text_view(request, accepted)
 
 
 async def text_request(request: Request, body: api.StartRun) -> RunView | None:
     """시연 계정에서 명시적으로 켠 키에만 적용한다. 앱 버전이나 주제는 추측하지 않는다."""
     scope = request.state.scope
-    command = _COMMAND.fullmatch(body.message)
-    if not command and (answer := chat_preferences.attached_answer(body.message)):
-        # 앱이 직접 답변에 다시 붙인 관련 선호는 이유 본문이 아니다. 승인·수락에는 적용하지 않는다.
-        command = _COMMAND.fullmatch(answer)
+    text = chat_preferences.reply_text(body.message)
+    legacy = _LEGACY.fullmatch(text or "")
 
     def has_chat():
         return any(
@@ -156,44 +224,35 @@ async def text_request(request: Request, body: api.StartRun) -> RunView | None:
             for r in request.state.runs.values()
         )
 
-    async with _locks.setdefault(scope, asyncio.Lock()):
+    lock = _locks.setdefault(scope, asyncio.Lock())
+    # 첫 답변이 새 승인안을 띄워도 동시에 도착한 두 번째 답변을 거기에 적용하지 않는다.
+    if lock.locked() and has_chat():
+        raise _conflict()
+    async with lock:
         try:
             ledger = await Book(request.state.storage, scope).read()
         except Exception:
-            if command or has_chat() or chat_preferences.has_preference_block(body.message):
+            if legacy or has_chat() or chat_preferences.has_preference_block(body.message):
                 raise HTTPException(503, "채팅 상태를 확인하지 못했습니다.") from None
-            # 시연 장부가 없는 기존 대화는 매장 도구를 제외한 일반 실행을 그대로 사용한다.
             return None
         if not _matches(request, ledger):
-            if command and ((ledger and ledger.source.chat_only) or has_chat()):
+            if ledger and ledger.source.chat_only and (legacy or has_chat()):
                 raise _conflict()
             return None
-        # 텍스트 앱은 실행 ID를 보내지 않는다. 같은 키·회차·모드에서만 직전 대화에 연결한다.
-        runs = [
-            r
-            for r in request.state.runs.values()
-            if r.task.scope == scope
-            and r.usage_key_id == ledger.chat_key
-            and r.mode == body.mode
-            and not r.expired
-            and r.chat_only
-            and r.venues.round_id == ledger.round_id
-        ]
+        if legacy:
+            raise _conflict()
+        runs = _runs(request, ledger, body.mode)
         active = [r for r in runs if r.result is None]
         if len(active) > 1:
             raise _conflict()
         if active:
-            run = await api.get_run(request, active[0].id)
-            if not command:
-                if not run.waiting:
-                    raise _conflict()
-                return await text_view(request, run)
-            return await _reply(request, run, command[1], command[2].lower(), command[3])
-        if command:
-            if command[1] not in ("제안거절", "제안수락") or command[3]:
-                raise _conflict()
+            return await _reply(request, await api.get_run(request, active[0].id), text)
+        if runs and text and runs[-1].chat_last_reply == hash(text):
+            raise _conflict()
+        if runs and runs[-1].chat_shown and conversation.enabled():
             try:
-                return await _proposal(request, body, ledger, command[1], command[2].lower())
+                if view := await _proposal(request, body, ledger, runs[-1], text):
+                    return view
             except (ProposalNotFound, ProposalClosed):
                 raise _conflict() from None
             except HTTPException:
@@ -227,12 +286,14 @@ async def text_view(request: Request, run: Run) -> RunView:
     # 선택 이유와 도구 내부 인자 등은 완료·거절·취소 응답에도 싣지 않는다.
     view = run.view().model_copy(update={"approval": None, "clarification": None})
     if run.waiting:
-        _, message = _prompt(run)
-        message = run.venues.with_booking(message)
+        prompt = _prompt(run)
+        run.chat_shown = prompt.identifier
+        message = run.venues.with_booking(prompt.message)
         # completed는 이 채팅 응답에만 쓰며 Run/장부/이벤트의 실제 대기 상태는 바꾸지 않는다.
         return view.model_copy(
             update={"status": TaskStatus.COMPLETED, "message": message, "progress_preview": None}
         )
+    run.chat_shown = None
     if run.result is None or view.status != TaskStatus.COMPLETED or not conversation.enabled():
         return view
     try:
@@ -243,9 +304,9 @@ async def text_view(request: Request, run: Run) -> RunView:
             run.task.scope, usage_key_id=run.usage_key_id, log_key_id=run.log_key_id
         )
         item = next((i for i in page.items if i.draft.round_id == run.venues.round_id), None)
-        if item:
-            ref = _ref(item.proposal_id)
-            message = f"{view.message}\n\n[제안] {item.draft.message}\n{item.draft.request}\n‘제안수락 {ref}’ 또는 ‘제안거절 {ref}’"
+        if item and _runs(request, ledger, run.mode)[-1:] == [run]:
+            run.chat_shown = item.proposal_id
+            message = f"{view.message}\n\n[제안] {item.draft.message}\n{item.draft.request}"
             return view.model_copy(update={"message": message})
     except Exception:
         # 제안 조회가 실패해도 완료된 본래 답은 전달한다.

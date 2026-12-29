@@ -86,12 +86,17 @@ def _choices(text: str) -> dict[str, tuple[UUID, str]]:
     return selected
 
 
-def attached_answer(text: str) -> str | None:
-    """직접 답변에 기기가 붙인 참고 정보만 걷어낸다. 승인 문구나 인용문은 처리하지 않는다."""
-    if not _choices(text):
+def reply_text(text: str) -> str | None:
+    """기기에서 붙인 유효한 선호 한 묶음을 뺀다. 인용이 섞인 답변은 다시 묻는다."""
+    if has_preference_block(text):
+        if not _choices(text):
+            return None
+        text = text.partition("\n\n")[2].strip()
+    if _PREFIX.strip() in text or "Hearts의 이전 메시지" in text:
         return None
-    message = text.partition("\n\n")[2]
-    return message if message.startswith("답변 ") else None
+    if any(line.lstrip().startswith(">") for line in text.splitlines()):
+        return None
+    return text or None
 
 
 class _Remember(Contract):

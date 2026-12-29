@@ -30,7 +30,7 @@ def chat(client, text):
     return view
 
 
-@pytest.mark.parametrize("decision", ["accept", "dismiss", "abstain"])
+@pytest.mark.parametrize("decision", ["accept", "dismiss", "other", "abstain"])
 def test_proposal_in_ordinary_chat(event, api, monkeypatch, decision):
     monkeypatch.setenv("HEARTS_MEMORY", "1")
     monkeypatch.delenv("BEDROCK_PROJECT_ID", raising=False)
@@ -74,28 +74,45 @@ def test_proposal_in_ordinary_chat(event, api, monkeypatch, decision):
             return
 
         text = first["message"]
-        assert text.startswith(answer) and choice.message in text and choice.request in text
-        (code,) = re.findall(r"제안수락 ([0-9a-f]{10})", text)
-        assert f"제안거절 {code}" in text
-        wrong = ("0" if code[0] != "0" else "1") + code[1:]
-        assert post(client, f"제안수락 {wrong}").status_code == 409
-        assert post(client, f"제안수락 {code} 추가 요청").status_code == 409
-        assert len(sent) == 3 and len(client.app_state["runs"]) == 1
+        assert text.startswith(answer) and "[제안]" in text and choice.message in text
+        assert not re.search(r"\b[0-9a-f]{10}\b", text)
+        reply = {
+            "accept": "응, 시작 시간을 알아봐 줘",
+            "dismiss": "아니, 확인하지 않아도 돼",
+            "other": "친구한테 보낼 생일 축하 문구를 써 줘",
+        }[decision]
+        replies.append(tool("ReplyIntent", decision=decision, option=None))
 
         if decision == "accept":
             day = event.window.start.date().isoformat()
             result = f"{event.title}은 {event.window.start:%H:%M}에 시작해요."
             replies.extend([tool("get_schedule", day=day), response(message(result))])
-            accepted = chat(client, f"제안수락 {code}")
-            assert accepted["run_id"] != first["run_id"] and accepted["message"] == result
-            assert choice.request in json.dumps(sent[3]["input"], ensure_ascii=False)
-            (lookup,) = outputs(sent[4])
-            assert json.loads(lookup)[0]["title"] == event.title
-        else:
-            assert "닫았어요" in chat(client, f"제안거절 {code}")["message"]
+        elif decision == "other":
+            result = "생일 축하해! 올해도 함께 즐거운 추억을 만들자."
+            replies.extend(
+                [
+                    tool("Extraction", remember=[], forget=[], asked=False),
+                    response(message(result)),
+                ]
+            )
 
-        # 닫힌 제안을 다시 표시하거나 두 번째 실행을 만들지 않는다.
-        assert client.get(path).raise_for_status().json()["message"] == answer
-        assert post(client, f"제안수락 {code}").status_code == 409
-        assert len(client.app_state["runs"]) == (2 if decision == "accept" else 1)
-        assert len(sent) == (5 if decision == "accept" else 3) and not replies
+        followup = chat(client, reply)
+        prompt = json.dumps(sent[3]["input"], ensure_ascii=False)
+        assert choice.message in prompt and reply in prompt
+        if decision == "dismiss":
+            assert followup["message"] == "제안을 닫았어요."
+            assert len(client.app_state["runs"]) == 1
+        else:
+            assert followup["run_id"] != first["run_id"] and followup["message"].startswith(result)
+            assert len(client.app_state["runs"]) == 2
+            if decision == "accept":
+                assert choice.request in json.dumps(sent[4]["input"], ensure_ascii=False)
+                (lookup,) = outputs(sent[5])
+                assert json.loads(lookup)[0]["title"] == event.title
+            else:
+                assert reply in json.dumps(sent[5]["input"], ensure_ascii=False)
+                assert not outputs(sent[5])
+        if decision != "other":
+            # 닫힌 제안을 다시 표시하지 않는다.
+            assert client.get(path).raise_for_status().json()["message"] == answer
+        assert len(sent) == (4 if decision == "dismiss" else 6) and not replies

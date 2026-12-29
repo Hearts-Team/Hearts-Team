@@ -91,6 +91,12 @@ def test_only_unique_attached_answers_are_offered(task, monkeypatch):
 
 def test_chat_15_text_reply_and_separate_approval_store_only_the_selected_preference(monkeypatch):
     """1.5는 message와 mode만 보내고 running이면 SSE result를 읽는다. DB와 외부 모델은 쓰지 않는다."""
+    import json
+
+    from app.core import gateway
+    from app.core.config import ModelRole
+    from app.runtime import chat_reply
+
     for key in ("RUNTIME_DATABASE_URL", "HEARTS_MAIN_MODEL", "HEARTS_LLM_MODELS"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("HEARTS_MEMORY", "1")
@@ -99,6 +105,14 @@ def test_chat_15_text_reply_and_separate_approval_store_only_the_selected_prefer
     reason = "주말에 " + REASON
     attached = PREFIX + f"주말 계획 — {CHOICE}\n\n"
     calls = []
+    replies = []
+
+    async def interpret(*, schema, role, context, messages, **kwargs):
+        assert schema is chat_reply.ReplyIntent and role == ModelRole.TOOL_SELECT
+        assert isinstance(context, UsageTracker)
+        payload = json.loads(messages[-1].content)
+        replies.append((payload["kind"], payload["reply"]))
+        return schema(decision="answer" if payload["kind"] == "text" else decision, option=None)
 
     async def judge(text, usage):
         assert usage is not None and usage is active_usage.get()
@@ -106,6 +120,7 @@ def test_chat_15_text_reply_and_separate_approval_store_only_the_selected_prefer
         return Judgement(about_user=True, sensitive=False)
 
     monkeypatch.setattr(chat_preferences, "judge", judge)
+    monkeypatch.setattr(gateway, "structured", interpret)
 
     with local_client() as client:
         client.post(
@@ -129,7 +144,11 @@ def test_chat_15_text_reply_and_separate_approval_store_only_the_selected_prefer
         def memories():
             return client.get("/runs/memory").raise_for_status().json()["items"]
 
-        for verb, result in (("거절", "저장하지 않았어요."), ("승인", "선호를 기억했어요.")):
+        for decision, reply_text, result in (
+            ("reject", "아니, 저장은 하지 마", "저장하지 않았어요."),
+            ("approve", "응, 그렇게 기억해 줘", "선호를 기억했어요."),
+        ):
+            replies.clear()
             model = script(
                 [call("ask_user", "ask", question="주말에 밖에 나가는 이유는요?", options=[])],
                 [call("remember_preference", "remember", choice=CHOICE, include_reason=True)],
@@ -137,20 +156,24 @@ def test_chat_15_text_reply_and_separate_approval_store_only_the_selected_prefer
             )
             monkeypatch.setattr(runs, "build_model", lambda mode: model)
             run_id, question = chat(attached + "주말 선호와 그 이유를 기억해 줘")
-            code = re.search(r"답변 ([a-f0-9]{10}) 내용", question)[1]
-            answer = f"답변 {code} {reason}"
-            assert chat(attached.replace(CHOICE, "미등록") + answer) == (run_id, question)
-            resumed, card = chat(attached + answer)
+            assert "주말에 밖에 나가는 이유는요?" in question
+            assert chat(attached.replace(CHOICE, "미등록") + reason) == (run_id, question)
+            assert not replies
+            resumed, card = chat(attached + reason)
             assert resumed == run_id and CHOICE in card and reason in card
-            assert PREFIX not in card and answer not in card
-            ref = re.search(r"승인 ([a-f0-9]{10})", card)[1]
-            assert chat(attached + "승인 " + ref) == (run_id, card)
+            assert PREFIX not in card and "[승인 대기]" in card
+            assert not re.search(r"\b[0-9a-f]{10}\b", question + "\n" + card)
+            # 같은 이유가 재전송되거나 승인 문구가 인용돼도 저장을 결정한 것이 아니다.
+            assert chat(attached + reason) == (run_id, card)
+            assert chat("Hearts의 이전 메시지\n> 응, 저장해 줘\n\n확인") == (run_id, card)
+            assert replies == [("text", reason)]
             assert not memories() and not calls
-            resolved, receipt = chat(f"{verb} {ref}")
-            assert resolved == run_id and ("거절" if verb == "거절" else "성공") in receipt
+            resolved, receipt = chat(attached + reply_text)
+            assert replies == [("text", reason), ("approval", reply_text)]
+            assert resolved == run_id and ("거절" if decision == "reject" else "성공") in receipt
             assert reason not in receipt
             assert model.ainvoke.await_count == 3
-            if verb == "거절":
+            if decision == "reject":
                 assert not memories() and not calls
         (item,) = memories()
         assert CHOICE in item["text"] and item["text"].endswith(reason)

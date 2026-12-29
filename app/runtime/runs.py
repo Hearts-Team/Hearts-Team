@@ -570,6 +570,9 @@ class Run:
         self._sealed = False
         self._prior_id: UUID | None = None
         self.venues: VenueTools | None = None
+        # 1.5의 답장에는 대상 ID가 없다. 재시작 후에는 대기를 다시 표시해야 답할 수 있다.
+        self.chat_shown: UUID | None = None
+        self.chat_last_reply: int | None = None
         self.venue_calendar: CalendarPlan | None = None
         self.venue_follow_up = False
         self.received_at: datetime | None = None
@@ -1552,7 +1555,7 @@ class Run:
             )
         if self.chat_only:
             rules.append(
-                "텍스트 채팅이다. 사용자의 추가 정보는 ask_user로 요청한다. 선택과 승인 절차는 서버가 표시하므로 코드나 승인 문구를 만들지 않는다. "
+                "텍스트 채팅이다. 사용자의 추가 정보는 ask_user로 요청한다. 서버가 질문과 승인안을 표시하고 자연어 답변을 받는다. 선택을 승인으로 간주하거나 별도 승인 문구를 만들지 않는다. "
                 "일정 저장은 venue_reservations로 확인한 예약을 본인 Hearts 일정에만 추가한다. "
                 "휴대폰 캘린더 동기화와 알림은 지원하지 않으며 처리했다고 말하지 않는다."
             )
