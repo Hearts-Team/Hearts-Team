@@ -589,10 +589,16 @@ def test_missing_phone_or_push_still_lists_real_proposals(proxy, live, monkeypat
 
 @pytest.mark.runtime_db
 @pytest.mark.parametrize(
-    "change,by", [("title", "pending"), ("windows", "pending"), ("title", "decision")]
+    "change,by,told",
+    [
+        ("title", "pending", "제안의 조건이 달라져"),
+        ("windows", "pending", "제안의 조건이 달라져"),
+        # 승인을 누르면 지금 조건으로 한 번 더 확인한 뒤에 끝난다.
+        ("title", "decision", "처리 조건을 확인하지 못했습니다."),
+    ],
 )
 def test_own_edit_while_waiting_is_not_told_as_lost_access(
-    proxy, live, api, monkeypatch, change, by
+    proxy, live, api, monkeypatch, change, by, told
 ):
     _, kat = live
     monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
@@ -623,8 +629,8 @@ def test_own_edit_while_waiting_is_not_told_as_lost_access(
             decision = {"approval_id": aid, "option_id": "inquire_only", "approve": True}
             client.post(path + "/decision", headers=owner, json=decision)
         ended = _ended(client, path, owner)
-        # 본인이 고쳤을 뿐이다. 되돌릴 수 없는 권한 문제로 알리지 않는다.
-        assert ended["message"].startswith("제안의 조건이 달라져")
+        assert ended["message"].startswith(told)
+        # 본인이 고쳤을 뿐이다. 계정 연결을 확인하라고 하지 않는다.
         assert "접근 권한" not in ended["message"] and not kat.dials
 
 
