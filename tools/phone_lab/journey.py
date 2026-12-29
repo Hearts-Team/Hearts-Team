@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from uuid import UUID, uuid4, uuid5
 
 from fastapi import HTTPException, Request
@@ -227,7 +228,9 @@ class Journey:
         except ShopError:
             raise stale() from None
 
-    async def photo(self, request: Request, body: Photo) -> None:
+    async def photo(
+        self, request: Request, body: Photo, reserve: Callable[[], Awaitable[None]]
+    ) -> None:
         owner = request.state.scope
         case = await Case.load(self.storage, owner)
         if (
@@ -240,6 +243,10 @@ class Journey:
         ):
             raise stale()
         image = await asyncio.to_thread(photos.sanitize, body.image)
+        # 응답이 유실돼도 전송한 카드의 동의로 다른 요청 ID를 발급해 재분석하지 않는다.
+        await reserve()
+        case.photo_attempt += 1
+        await case.save(self.storage, owner)
         try:
             observation = await photos.inspect(request, image, live=self.live_model)
         except returns.ANALYSIS_FAILURES:

@@ -98,9 +98,11 @@ class Case(BaseModel):
         await storage.store.adelete(_NAMESPACE, owner_key(owner))
         storage.evidence_changed(owner)
 
-    def action(self, owner: Scope, name: str, **arguments) -> Action:
+    def action(
+        self, owner: Scope, name: str, *, approval: UUID | None = None, **arguments
+    ) -> Action:
         return Action(
-            operation_id=uuid5(self.id, name),
+            operation_id=uuid5(approval or self.id, name),
             task_id=self.id,
             scope=owner,
             tool_name=name,
@@ -120,13 +122,14 @@ class Case(BaseModel):
     def widget(self, view: View) -> WidgetCandidate:
         parcel = self.parcel(view)
         label = "배송 완료" if parcel.status == "delivered" else "배송 중"
-        if view.refund:
+        refund = view.refund if view.receipt and view.receipt.order_id == parcel.order_id else None
+        if refund:
             label = {
                 "pending": "반품 접수",
                 "partial": "부분 환불",
                 "refunded": "환불 입금 확인",
                 "denied": "환불 거절",
-            }[view.refund.status]
+            }[refund.status]
         name = f"{parcel.item} · {label}"
         return WidgetCandidate(
             id=f"parcel_{self.parcel_id.hex}",
@@ -136,9 +139,7 @@ class Case(BaseModel):
             title=f"시험 택배 · {name}",
             subtitle="제안함에서 진행 상황 보기",
             body="택배사와 결제사 시험 기록을 확인한 결과예요.",
-            completed=bool(
-                self.closed or (view.refund and view.refund.status in ("refunded", "denied"))
-            ),
+            completed=bool(self.closed or (refund and refund.status in ("refunded", "denied"))),
         )
 
     def matches(self, shop: Shop, owner: Scope, view: View) -> list[Order]:
@@ -173,7 +174,6 @@ class Case(BaseModel):
         self, memories: MemoryStore, observation: Observation, pixels: bytes
     ) -> None:
         self.observation = observation
-        self.photo_attempt += 1
         self.photo_digest = (
             hashlib.sha256(pixels).hexdigest() if observation.condition == "damaged" else None
         )

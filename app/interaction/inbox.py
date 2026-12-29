@@ -79,11 +79,20 @@ async def _dispatch(request: Request, body: Command | Photo) -> Page:
         if previous:
             if previous.value["digest"] != digest:
                 raise HTTPException(409, "이 요청 번호를 다른 내용으로 보냈어요.")
+            if previous.value.get("pending"):
+                raise HTTPException(409, "사진 분석 결과를 확인하지 못해 다시 전송하지 않았어요.")
             return await _page(request)
         if isinstance(body, Photo):
             if lab is None:
                 raise HTTPException(403, "실험실에서만 합성 사진을 보낼 수 있어요.")
-            await lab.photo(request, body)
+
+            async def reserve() -> None:
+                # 분석 직전까지 모든 검증을 끝낸 요청만 남긴다.
+                await store.aput(
+                    namespace, key, {"digest": digest, "pending": True}, index=False, ttl=120
+                )
+
+            await lab.photo(request, body, reserve)
         elif body.action.startswith("booking_"):
             await booking_inbox.act(request, body)
         elif lab and body.action.startswith("clinic_"):

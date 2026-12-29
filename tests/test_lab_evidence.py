@@ -30,6 +30,7 @@ SAMPLES = [
     ("전화하는 게 떨려서 위임하고 싶어", OWN, True, True),
     ("전화 걸기 무서워, 대신 걸어줘", OWN, True, True),
     ("전화는 싫어", OWN, True, False),
+    ("전화하기 부담돼. 대신 문자해 줘", OWN, True, False),
     ("대신 해 줄래", OWN, True, False),
     ("앞으로 통화는 내가 직접 할게", OWN, True, False),
     ("전화하기 편해졌어", OWN, True, False),
@@ -113,6 +114,16 @@ async def scene(text, source, about, expected, *, change=""):
                 uuid4(),
                 [Memory(text="이제 내 대신 전화 걸지 마", source="chat:new", about_user=True)],
             )
+        elif change in ("too_many", "too_long", "long_refusal"):
+            for index in range(65 if change == "too_many" else 3):
+                phrase = "전화 " + "량" * (1 if change == "too_many" else 1500)
+                await memory.remember(
+                    uuid4(), [Memory(text=phrase, source=f"chat:{index}", about_user=True)]
+                )
+            if change == "long_refusal":
+                await memory.remember(
+                    uuid4(), [Memory(text="전화 금지", source="chat:last", about_user=True)]
+                )
         elif change == "noise":
             for day in range(120):
                 await memory.remember(
@@ -154,6 +165,9 @@ def test_distinguish_general_and_personal_offer(text, source, about, expected):
         ("correction", False),
         ("refusal", None),
         ("noise", True),
+        ("too_many", False),
+        ("too_long", False),
+        ("long_refusal", None),
     ],
 )
 def test_revision_scope_and_expiry(change, expected):

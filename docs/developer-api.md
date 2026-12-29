@@ -140,7 +140,7 @@ with hearts_client() as client:
 - `POST /api/runs/inbox/actions`: `request_id`(새 UUID), `target_id`(카드 ID), `action`(표시한 버튼 값)을 보냅니다. 신청서 검토는 신청 승인이 아니고, 문의 승인은 예약이나 일정 변경 승인이 아닙니다. 화면에 없던 선택지는 실행할 수 없습니다.
 - `POST /api/runs/inbox/photo`: [휴대폰 시험 서버](../tools/phone_lab/README.md)에서 `style=photo`일 때만 위 두 UUID와 `consent: true`, `image`(최대 43,008바이트 JPEG의 표준 Base64)를 보냅니다. 원본 파일, 위치, 글과 답장은 제외합니다. 일반 메시지에는 사진을 넣지 않습니다.
 
-두 POST 모두 `Content-Length`를 포함한 64 KiB 이하 JSON 요청입니다. 성공하면 최신 목록을 반환합니다. 응답을 놓치면 먼저 조회하고 같은 내용만 같은 `request_id`로 다시 보냅니다. 대상이 바뀌었거나 같은 ID를 다른 요청에 썼으면 409입니다. 새 내용을 확인한 뒤 다시 결정합니다.
+두 POST 모두 `Content-Length`를 포함한 64 KiB 이하 JSON 요청입니다. 성공하면 최신 목록을 반환합니다. 응답을 놓치면 먼저 조회하고 같은 내용만 같은 `request_id`로 다시 보냅니다. 대상이 바뀌었거나 같은 ID를 다른 요청에 썼으면 409입니다. 사진 분석은 전송 전에 요청을 기록합니다. 결과를 받지 못했을 때 같은 요청이나 이전 카드로 분석을 반복하지 않고 409를 반환합니다. 새 카드를 확인한 뒤 다시 결정합니다.
 
 ## 호출 예시
 

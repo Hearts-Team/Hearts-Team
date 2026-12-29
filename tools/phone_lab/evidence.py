@@ -27,7 +27,7 @@ PREFERENCE = re.compile(
     r"싫|부담|어려|불편|꺼려|겁나|무서|기피|피하|떨려|좋아|직접|괜찮|안\s*해|하지\s*마|말아|맡기"
 )
 _NEGATED = re.compile(
-    r"직접\s*(?:할|하|해|걸)|하지\s*마|걸지\s*마|말아|하지\s*않|싫지\s*않|안\s*싫|안\s*해|금지|괜찮아|취소|철회|본인|친구|메일|다른\s*사람"
+    r"직접\s*(?:할|하|해|걸)|하지\s*마|걸지\s*마|말아|하지\s*않|싫지\s*않|안\s*싫|안\s*해|금지|괜찮아|취소|철회|본인|친구|메일|문자|카톡|메시지|다른\s*사람"
 )
 _AVOID = re.compile(r"싫|부담|어려|불편|꺼려|겁나|무서|기피|피하|떨려")
 _DELEGATE = re.compile(
@@ -134,16 +134,18 @@ async def snapshot(request: Request, facts: Facts, receipt: Receipt) -> Snapshot
         and PHONE.search(m.text)
         and not secret_ranges(m.text)
     }
-    if refuses([m.text for m in relevant.values()]):
+    statements = [m.text for m in relevant.values()]
+    if refuses(statements):
         return None
-    # 필수 발언과 정정 중 하나만 골라 보내지 않는다. 한도를 넘으면 제안하지 않는다.
-    if sum(len(m.text) for m in relevant.values()) > 4000 or len(relevant) > 64:
-        return None
-    essential = [records[k] for k in facts.keys.values()]
-    ensure_fits(scope, [*essential, *relevant.values()])
+    # 정정의 일부만 모델에 보내지 않는다. 한도를 넘으면 원본 대조는 유지하고 일반 제안만 한다.
+    if len(statements) > 64 or sum(map(len, statements)) > 4000:
+        statements = []
+    elif statements:
+        essential = [records[k] for k in facts.keys.values()]
+        ensure_fits(scope, [*essential, *relevant.values()])
     chosen = {**facts.versions, **{k: versions[k] for k in relevant}}
     live = MemoryInput(storage.store, Evidence(scope=scope, versions=chosen), _now)
-    return Snapshot([m.text for m in relevant.values()], live)
+    return Snapshot(statements, live)
 
 
 async def judge(request: Request, current: Snapshot, *, live: bool) -> bool:

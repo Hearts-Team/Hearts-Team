@@ -17,7 +17,7 @@ from app.memory.store import MemoryStore
 
 from . import evidence
 from .orders import Case, local, now, primary, secondary, stale
-from .shop import Receipt, Shop, View
+from .shop import Receipt, Shop, ShopError, View
 
 SELLER_REPLY = "시험 판매자가 파손 반품을 확인하고 환불하겠다고 답했어요."
 ANALYSIS_FAILURES = (
@@ -62,6 +62,7 @@ async def submit(request: Request, case: Case, view: View, shop: Shop, photos: d
     action = case.action(
         scope,
         "submit_return",
+        approval=review.id,
         review=str(review.id),
         order=str(order.id),
         amount=order.amount,
@@ -70,8 +71,16 @@ async def submit(request: Request, case: Case, view: View, shop: Shop, photos: d
     claim = await operations.try_claim(action)
     if not isinstance(claim, ExecutionClaim):
         raise stale()
-    # 상점도 권한, 시각, 사진 해시와 이전 영수증을 제출 직전에 대조한다.
-    receipt = shop.submit_return(scope, case.id, grant.id, review.id, image)
+    # 권한 만료로 거절된 승인과 새 로그인 후의 승인은 서로 다른 작업이다.
+    try:
+        if not await case.facts.valid(memories):
+            raise stale()
+        receipt = shop.submit_return(scope, case.id, grant.id, review.id, image)
+    except (ShopError, HTTPException):
+        await operations.record_result(
+            claim, ToolResult(operation_id=action.operation_id, outcome=ToolOutcome.FAILED)
+        )
+        raise
     photos.pop(case.id, None)
     await operations.record_result(
         claim, ToolResult(operation_id=action.operation_id, outcome=ToolOutcome.SUCCEEDED)

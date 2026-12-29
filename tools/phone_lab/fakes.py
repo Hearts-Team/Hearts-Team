@@ -25,7 +25,7 @@ from app.memory.extraction import Extraction, Statement
 from app.memory.retrieval import Selection
 from app.proactivity.memory_proposals import ProposalChoice
 
-from .evidence import PREFERENCE
+from .evidence import PREFERENCE, refuses
 from .journey import Journey
 from .returns import SELLER_REPLY
 
@@ -33,6 +33,18 @@ OWNER = "phone_lab"
 CLIENT_ID = "phone-lab.apps.googleusercontent.com"
 SUMMARY = "시험 매장은 오후 8시까지 영업해요."
 PHONE = re.compile(r"전화|통화|\b(?:phone|call)\b", re.I)
+# 대역은 민감도를 판정할 수 없다. 전화 선호 실험에 쓰는 표현 밖의 말은 저장하지 않는다.
+_PHONE_ONLY = re.compile(
+    r"(?:나|내가|저는|제가|모르는|낯선|곳에|데|가게에|전화|통화|발신|하는|하기|걸기|거|게|은|는|이|가|을|를|에|"
+    r"진짜|너무|싫어|부담스러워|부담돼서|부담돼|무서워|어려워|불편하니|떨려서|네가|너가|비서가|대신|직접|"
+    r"걸어|해|할게|줘|줄래|주면|몰라도|좋겠어|위임하고|싶어|앞으로|이제|내|하지|걸지|마|말아|금지|"
+    r"제안|원치|않아|절대|요|문자|메시지|카톡|보내|don't|do|not|call|[ㅋㅎ.,!?])++",
+    re.I,
+)
+
+
+def _phone_preference(text: str) -> bool:
+    return bool(PHONE.search(text) and (PREFERENCE.search(text) or refuses([text])))
 
 
 class Google:
@@ -286,13 +298,7 @@ class ScriptedModel:
         if self.schema is Extraction:
             message = json.loads(text)["message"]
             remember = []
-            if (
-                PHONE.search(message)
-                and PREFERENCE.search(message)
-                and not re.search(
-                    r"친구|보낸 사람|발신자|[<>@0-9]|From:|의사|병원|약물|질병|진료", message
-                )
-            ):
+            if _phone_preference(message) and _PHONE_ONLY.fullmatch("".join(message.split())):
                 remember.append(Statement(spans=[message], about_user=True, sensitive=False))
             return Extraction(remember=remember, forget=[], asked=False)
         if self.schema is Selection:
@@ -312,7 +318,7 @@ class ScriptedModel:
             return AIMessage(content=SUMMARY if SUMMARY in result.text else "통화 결과가 없어요.")
         # 업무 제약과 기억 안에 있는 전화·질문 문구는 사용자의 새 요청이 아니다.
         goal = text.splitlines()[0]
-        if PHONE.search(goal) and PREFERENCE.search(goal):
+        if _phone_preference(goal):
             return AIMessage(content="알겠어요. 제가 전화하기 전에는 따로 여쭤볼게요.")
         if "make_phone_call" in self.tools and PHONE.search(goal):
             name = "make_phone_call"

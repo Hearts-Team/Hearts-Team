@@ -11,7 +11,7 @@ from fastapi import FastAPI
 
 from app.core import gateway
 from app.playground import scope_for
-from tools.phone_lab import journey
+from tools.phone_lab import journey, photos
 from tools.phone_lab.fakes import Google, Kat, ScriptedModel, install_transports
 from tools.phone_lab.orders import Case
 from tools.phone_lab.photos import sample
@@ -259,6 +259,67 @@ def test_deleted_preference_invalidates_only_personalized_approval(trial):
     t.act("shop_decline")
     t.request(command(neutral, "shop_call"), 409)
     assert "환불 거절" in str(t.act("shop_denied")) and not t.outbound
+
+
+def test_lost_photo_response_requires_fresh_consent_even_after_reconnect(trial, monkeypatch):
+    trial.receive()
+    body = trial.photo()
+    sends = 0
+    original = photos.inspect
+
+    async def lose_response(*args, **kwargs):
+        nonlocal sends
+        sends += 1
+        raise TimeoutError
+
+    monkeypatch.setattr(photos, "inspect", lose_response)
+    trial.request(body, 503, path="photo")
+    trial.request(body, 409, path="photo")
+    trial.request(body | {"request_id": str(uuid4())}, 409, path="photo")
+    assert sends == 1 and not trial.lab.photos
+    renewed = trial.photo()
+    assert renewed["target_id"] != body["target_id"]
+    monkeypatch.setattr(photos, "inspect", original)
+    assert find(trial.request(renewed, path="photo"), "shop_login")
+
+
+def test_review_that_expires_during_claim_can_be_replaced(trial, monkeypatch):
+    trial.receive()
+    review = find(trial.login(), "shop_submit")
+    shop = trial.lab.shop
+    submit = shop.submit_return
+
+    def expire(*args):
+        at = datetime.now(UTC) + timedelta(minutes=31)
+        monkeypatch.setattr(shop, "_clock", lambda: at)
+        return submit(*args)
+
+    monkeypatch.setattr(shop, "submit_return", expire)
+    trial.request(command(review, "shop_submit"), 409)
+    monkeypatch.setattr(shop, "submit_return", submit)
+    trial.act("shop_login")
+    replacement = find(trial.act("shop_authorize"), "shop_submit")
+    assert replacement and replacement["id"] != review["id"]
+    assert "입금 대기" in str(trial.act("shop_submit"))
+    assert not trial.outbound
+
+
+@pytest.mark.parametrize("refusal", ["전화 금지", "전화 걸지 마", "don't call"])
+def test_chat_refusal_revokes_even_a_previously_displayed_offer(trial, refusal):
+    trial.receive()
+    trial.login()
+    offer = find(trial.act("shop_submit"), "shop_call")
+    assert offer
+    trial.chat(refusal)
+    assert not find(trial.get(), "shop_call")
+    trial.request(command(offer, "shop_call"), 409)
+    assert not trial.outbound
+
+
+def test_scripted_chat_does_not_store_private_context_without_consent(trial):
+    trial.chat("임신해서 전화가 부담돼. 네가 대신 해 줘")
+    assert "임신" not in str(trial.get(MEMORY))
+    assert not trial.outbound
 
 
 @pytest.mark.parametrize("action", ["lab_dental", "lab_checkup"])

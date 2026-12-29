@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 
 from app.contracts.task import Scope
+from tools.phone_lab.orders import Case
 from tools.phone_lab.shop import IMAGE_LIMIT, Shop, ShopError
 
 IMAGE = b"\xff\xd8\xff\xe0synthetic\xff\xd9"
@@ -240,6 +241,22 @@ def test_same_amount_for_another_order_does_not_settle_the_claim(item):
     assert lab.view().refund.status == "pending"
     lab.settle(receipt, "refunded")
     assert lab.view().refund.status == "refunded"
+
+
+@pytest.mark.parametrize("other", ["plate", "mug"])
+def test_settlement_for_another_parcel_does_not_relabel_the_watched_mug(other):
+    lab = Lab(ambiguous=True)
+    watched = lab.parcel("mug", "in_transit")
+    returned = lab.parcel(other, "delivered")
+    lab.shop.advance_delivery(*lab.key, watched.id)
+    grant = lab.login()
+    review = lab.prepare(grant, returned, other)
+    receipt = lab.shop.submit_return(*lab.key, grant.id, review.id, IMAGE)
+    lab.settle(receipt, "refunded")
+    view = lab.view()
+    case = Case(id=lab.key[1], parcel_id=watched.id, expires=view.expires_at)
+    assert view.refund.status == "refunded"
+    assert "배송 완료" in case.widget(view).short
 
 
 def test_discard_and_clear_remove_cases():
