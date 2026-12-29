@@ -437,8 +437,7 @@ def test_navigation_loop(api_client, fixture, api, monkeypatch, case):
     screen["elements"] = [dict(initial[1], id="other-row"), dict(initial[0], id="first-row")]
     if case == "scroll":
         assert step(direction="down")["kind"] == "handoff"
-        data = json.loads(sent[-1]["input"][-1]["content"])
-        assert data["navigation"]["blocked_directions"] == ["down"]
+        assert "direction으로 up만 허용" in json.dumps(sent[-1], ensure_ascii=False)
     elif case == "repeat":
         assert step("2")["kind"] == "handoff"
     elif case == "discarded":
@@ -446,9 +445,7 @@ def test_navigation_loop(api_client, fixture, api, monkeypatch, case):
     else:
         assert step("1").get("target") == "other-row"
         data = json.loads(sent[-1]["input"][-1]["content"])
-        route = data["navigation"]
-        assert [move["page"] for move in route["trail"]] == [1, 2]
-        assert route["current_page"] == 1
+        assert set(data) == {"screen", "previous", "goal", "corrections", "capabilities"}
         assert [item["actions"] for item in data["screen"]["elements"]] == [["tap"], []]
         assert "first-row" not in str(sent) and "other-row" not in str(sent)
 

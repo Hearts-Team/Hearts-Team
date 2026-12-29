@@ -260,10 +260,10 @@ class MobileSession:
             if "target" in args:
                 item = next(e for e in screen.elements if e.id == args["target"])
                 prior_args["item"] = {"label": item.label, "context": item.context}
-            blocked, route = self.navigation.options(screen)
+            blocked, directions = self.navigation.blocked(screen)
             if (
                 choice.target in blocked
-                or choice.direction in route["blocked_directions"]
+                or choice.direction in directions
                 or (
                     same
                     and self.previous["status"] == "applied"
