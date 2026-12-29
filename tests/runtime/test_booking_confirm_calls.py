@@ -342,7 +342,7 @@ def test_two_bookings_are_not_confirmed_at_the_same_time(proxy, kat, api, listed
         checkup.dialled(kat)
         lesson.approve()
         blocked = lesson.closed()
-        assert "전화하거나 일정을 바꾸지 않았어요" in blocked["message"]
+        assert blocked["message"].endswith("전화하거나 일정을 바꾸지 않았습니다.")
         assert len(kat.dials) == 1 and lesson.entry() == lesson.saved
 
         assert checkup.report(kat) == 200
