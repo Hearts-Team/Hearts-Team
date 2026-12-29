@@ -100,17 +100,6 @@ class BookingStore(Store):
                         ):
                             raise sa.exc.SQLAlchemyError("예약 저장소 권한을 확인하세요.")
 
-    def registered(self, owner: Scope, device_id: UUID) -> bool:
-        with self._engine.connect() as conn:
-            return (
-                conn.scalar(
-                    sa.select(devices.c.device_id).where(
-                        _owned(devices, owner), devices.c.device_id == device_id
-                    )
-                )
-                is not None
-            )
-
     def receive(
         self, owner: Scope, notification_id: UUID, items: tuple[Receipt, ...] = ()
     ) -> list[Receipt]:

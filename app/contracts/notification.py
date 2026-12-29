@@ -1,6 +1,6 @@
 """알림에서 시작하는 예약 제안과 승인·결과 규격."""
 
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from pydantic import AwareDatetime, ConfigDict, Field, model_validator
@@ -9,11 +9,14 @@ from ._base import Contract, NonBlank
 
 Option = Literal["inquire_only", "confirm_within_limits"]
 DisclosureField = Literal["name", "birth_date"]
+# 앱이 등록과 해제를 합쳐 매기는 번호. 새 요청마다 1씩 늘린다. 휴대폰 시각은 되돌아갈 수 있어 쓰지 않는다.
+DeviceSequence = Annotated[int, Field(ge=1, le=2**53 - 1)]
 
 
 class DeviceRegistration(Contract):
     platform: Literal["ios", "android"]
     push_token: NonBlank | None = Field(default=None, max_length=4096, repr=False)
+    sequence: DeviceSequence | None = None
 
 
 class IncomingNotification(Contract):
