@@ -15,6 +15,8 @@ from alembic.config import Config
 from app.contracts import CalendarEvent, Event, NotificationFacts, Scope, TimeWindow
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import ConflictRef, StaleProblem
+from app.core.config import ModelRole
+from app.proactivity.detection import UnknownReason
 from app.proactivity.grouping import Match
 from app.proactivity.reasoning import Proposals
 from app.proactivity.store import proposals, pushes
@@ -506,6 +508,20 @@ def test_calendar_offer_skips_touching_events_and_keeps_the_first_conflict(servi
     assert inspect(judge, proposal).conflict == ConflictRef(
         account_id=calendar.account_id, event_id=first.event_id, revision=first.revision
     )
+
+
+def test_the_notice_model_also_compares_two_offers(service, monkeypatch):
+    """같은 일인지 물을 때도 업무명을 다른 업체의 모델에 보내지 않는다."""
+    roles = []
+
+    async def compare(new, candidates, model, sleep, *, role):
+        roles.append(role)
+        return UnknownReason.UNSURE
+
+    monkeypatch.setattr("app.proactivity.reasoning.match", compare)
+    receive(service(), message("가상치과 예약", "9 15:00"))
+    receive(service(), message("스케일링", "9 15:00"))
+    assert roles == [ModelRole.NOTICE_READ]
 
 
 def test_a_conflict_is_chosen_over_a_deadline(service):
