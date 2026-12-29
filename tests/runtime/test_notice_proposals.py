@@ -282,9 +282,11 @@ def test_a_plan_whose_preferred_times_are_gone_is_asked_again(proxy, live, api):
         put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
         put_event(client, owner, "도예 수업", at, inquiry=inquiry_at(at + timedelta(hours=5)))
         put_event(client, owner, "저녁 모임", at + timedelta(hours=5))
-        api[1].append(reads("도예 수업", starts=at))
-        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업")
+        # 때를 말하지 않아도 어느 일정인지 알므로 모델에 묻지 않는다.
+        body = _notice(_device(client, owner), "도예 수업 안내")
         assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == 1
+        assert offered(client, owner)[0]["inquiry_needed"]["subject"] == "도예 수업"
+        assert api[0] == []
 
 
 def test_an_unanswered_question_is_asked_again_later(proxy, live, api):

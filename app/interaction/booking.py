@@ -567,6 +567,15 @@ class Booking:
         items, unsure = await _match(agenda, notice)
         if linked := await link(items):
             return linked
+        if items:
+            # 어느 일정인지 이미 안다. 글을 모델에 보내지 않고 적어 둔 이름과 시각으로 판단한다.
+            item = min(items, key=lambda i: i.window.start if i.window else i.deadline)
+            facts = NotificationFacts(
+                subject=item.title,
+                starts_at=item.window and item.window.start,
+                deadline=item.deadline,
+            )
+            return (_reading(nid, digest, notice.occurred_at, facts),)
         facts = await read_notice(notice.excerpt, notice.occurred_at)
         item = await _registered(agenda, facts) if facts else None
         if item and item.inquiry and (linked := await link([item])):
