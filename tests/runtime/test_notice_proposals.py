@@ -303,6 +303,8 @@ def test_a_plan_whose_preferred_times_are_gone_is_asked_again(proxy, live, api):
         ("{at} 도예 수업은 열리지 않습니다", {"starts": True, "cancelled": True}, 0),
         ("{at} 도예 수업은 열리지 않습니다", {"cancelled": True}, 0),
         ("도예 수업이 취소되었습니다", None, 0),
+        ("도예 수업 예약 상태: 취소", None, 0),
+        ("도예 수업 예약 상태: 확정 (취소는 전날까지)", None, 1),
         # 정규식이 놓친 취소는 한 번 알린다. 진짜 충돌을 놓치는 것보다 낫다.
         ("도예 수업이 휴강되었습니다", None, 1),
         ("(광고) 도예 수업 할인", None, 0),
