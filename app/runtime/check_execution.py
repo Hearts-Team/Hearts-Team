@@ -481,6 +481,7 @@ class CheckExecution:
         """문의의 최종 답변과 발신 접수를 구분해 추가 모델 판단이 필요한지 확인한다.
 
         기다렸다 읽은 보고는 옮길 일정도 새로 제안할 시간도 없으면 어떤 답이든 모델에 보내지 않는다.
+        발신 전에 서버가 재시작해 다시 승인받은 실행의 답도 같다.
         """
         check = self.run.check
         if check is None:
@@ -489,8 +490,7 @@ class CheckExecution:
         phone = state.phone
         if (
             not self._direct_phone_result
-            or self.run.restored
-            or state.history
+            or ((self.run.restored or state.history) and not self.waited_report)
             or state.repair_entered
             or check.decision != state.decision
             or (self.grant.phone.requirements.mode != "inquire_only" and not self.waited_report)

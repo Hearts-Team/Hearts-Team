@@ -271,8 +271,16 @@ def _group(group: str, plan: dict, before: dict, after: dict, matched: bool) -> 
 
 
 def compare_efficiency(plan_path: Path, before_path: Path, after_path: Path) -> dict:
-    plan, before, after = _read(plan_path), _read(before_path), _read(after_path)
-    groups = ("development",) if "development" in plan else _BASE_GROUPS
+    return compare_records(_read(plan_path), _read(before_path), _read(after_path))
+
+
+def plan_groups(plan: dict) -> tuple[str, ...]:
+    return ("development",) if "development" in plan else _BASE_GROUPS
+
+
+def compare_records(plan: dict, before: dict, after: dict) -> dict:
+    """파일과 작업 기록에 같은 짝짓기·판정 기준을 적용한다."""
+    groups = plan_groups(plan)
     plan_fields = {"conditions_hash", "before", "after", "seed", "sample_validated", *groups}
     side_fields = {"conditions_hash", "revision", *groups}
     for data, fields in ((plan, plan_fields), (before, side_fields), (after, side_fields)):
