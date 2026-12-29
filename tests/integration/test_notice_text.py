@@ -44,6 +44,11 @@ from app.integration.notice_text import MAX_PLAIN, names_a_plan, prepare, says_c
         "본인인증 12월 31일까지 완료하세요",
         "비밀번호 12-31까지 변경하세요",
         "1월 10일 15시 치과 예약입니다. 예약번호 K7M2Q9",
+        # 며칠 남았는지나 기간만 말해도 기한이다.
+        "건강검진 신청이 하루 남았습니다",
+        "건강검진 신청이 하루 앞으로 다가왔습니다",
+        "건강검진 D-1",
+        "건강검진을 연내에 받으세요",
     ],
 )
 def test_what_is_needed_to_read_the_message_stays(text):
@@ -185,6 +190,7 @@ def test_the_whole_password_is_removed(text, sent):
         "[광고]내일까지",
         "(광고 ) 내일까지",
         "잘 지내? 언제 밥 먹자",
+        "하루 전에 봤어. 남은 하루 잘 보내",
         "문의 02-000-0000",
     ],
 )

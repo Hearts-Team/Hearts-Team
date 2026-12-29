@@ -154,6 +154,21 @@ def test_part_of_a_number_is_not_a_quote():
         ("2월 말일까지", "2027-02-28"),
         ("2027년 12월 31일까지", "2027-12-31"),
         ("연말까지", "2026-12-31"),
+        ("하루 남았습니다", "2026-12-30"),
+        ("하루밖에 안 남았습니다", "2026-12-30"),
+        ("마감이 하루 앞으로 다가왔습니다", "2026-12-30"),
+        ("마감 하루 전입니다", "2026-12-30"),
+        ("이틀 남음", "2026-12-31"),
+        ("2일 남았습니다", "2026-12-31"),
+        ("D-2", "2026-12-31"),
+        ("[D-Day] 마감", "2026-12-29"),
+        ("12월까지", "2026-12-31"),
+        ("1월 중", "2027-01-31"),
+        ("연내에", "2026-12-31"),
+        ("금년 내", "2026-12-31"),
+        ("2026년 말까지", "2026-12-31"),
+        ("주말까지", "2027-01-03"),
+        ("다음 주말까지", "2027-01-10"),
     ],
 )
 def test_a_day_without_an_hour_is_due_at_its_end(text, day):
@@ -161,6 +176,31 @@ def test_a_day_without_an_hour_is_due_at_its_end(text, day):
         assert due(text, answer) == at(f"{day}T23:59")
     later = (at(f"{day}T18:00") + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M")
     assert due(text, later) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "day"),
+    [
+        # 남은 날을 세는 말이지 3일이라는 날짜가 아니다.
+        ("3일 남았습니다", "2027-01-03"),
+        # 조건이나 설명이지 남은 날이 아니다.
+        ("하루 전까지 취소 가능", "2026-12-30"),
+        ("하루 1회 복용", "2026-12-30"),
+        ("D-1-3 구역", "2026-12-30"),
+        ("12월 안내문", "2026-12-31"),
+        ("12월 중순까지", "2026-12-31"),
+        ("2025년까지", "2026-12-31"),
+        ("다음 주말까지", "2027-01-03"),
+    ],
+)
+def test_words_that_only_look_like_a_deadline_are_not_accepted(text, day):
+    assert due(text, f"{day}T23:59") is None
+
+
+def test_only_a_deadline_ends_with_the_month():
+    """예약한 날을 '12월까지'라고 말하지는 않는다. '하루 남았습니다'는 예약에도 쓴다."""
+    assert start("12월까지 오후 3시", "2026-12-31T15:00") is None
+    assert start("진료가 하루 남았습니다. 오후 3시", "2026-12-30T15:00") == at("2026-12-30T15:00")
 
 
 @pytest.mark.parametrize(
@@ -203,6 +243,9 @@ def test_midnight_at_the_end_of_a_day():
         ("모레 도예 수업", False),
         ("1월 5일 오후 3시 도예 수업", False),
         ("내일 도예 수업이 오후 4시로 바뀌었습니다", False),
+        # 남은 날은 세는 방법이 달라, 이름이 같은 일정을 다른 예약으로 보는 근거로 쓰지 않는다.
+        ("도예 수업이 3일 남았습니다", True),
+        ("도예 수업 D-2. 할인은 1월까지", True),
     ],
 )
 def test_a_plan_with_the_same_name_can_be_another_visit(text, same):

@@ -39,7 +39,10 @@ def confirm(
     if not deadline:
         # "2시~4시"에 시작하는 일은 4시에 시작하지 않는다.
         phrase = _UNTIL.sub(lambda f: f[1] if re.search("[:시]", f[1]) else f"{f[1]}시", phrase)
-    days = _days(phrase, received.astimezone(SEOUL).date())
+    today = received.astimezone(SEOUL).date()
+    days = _days(phrase, today) | _left(phrase, today)
+    if deadline:
+        days |= _period_ends(phrase, today)
     clocks = _clocks(phrase)
     clock, day = (local.hour, local.minute), local.date()
     if clocks:
@@ -153,7 +156,7 @@ _MONTH_DAY = re.compile(
 )
 _MONTH_END = re.compile(r"(?<!\d)(\d{1,2})\s*월\s*말일?")
 _AFTER = re.compile(r"(?<!\d)(\d{1,2})\s*일\s*(?:이내|후|뒤)")
-_DAY = re.compile(r"(?<!\d)(\d{1,2})\s*일(?!\s*(?:간|이내|전|후|뒤|동안))")
+_DAY = re.compile(r"(?<!\d)(\d{1,2})\s*일(?!\s*(?:간|이내|전|후|뒤|동안|(?:밖에\s*(?:안\s*)?)?남))")
 _WEEK = re.compile(r"(이번|다음)\s*주(?:\s*([월화수목금토일])요일)?")
 _WEEKDAY = re.compile(r"([월화수목금토일])요일|\(\s*([월화수목금토일])\s*\)")
 _RELATIVE = {
@@ -195,6 +198,41 @@ def _days(phrase: str, today: date) -> set[date]:
         wanted = {"월화수목금토일".index(a or b) for a, b in _WEEKDAY.findall(phrase)}
         ahead = (today + timedelta(days=n) for n in range(8))
         found = {day for day in ahead if day.weekday() in wanted}
+    return found
+
+
+# "하루 남았습니다", "D-1", "마감 3일 전입니다". "하루 전까지"는 남은 날이 아니라 조건이다.
+_NATIVE = {"하루": 1, "이틀": 2, "사흘": 3, "나흘": 4, "일주일": 7, "열흘": 10}
+_LEFT = re.compile(
+    rf"(?:({'|'.join(_NATIVE)})|(?<!\d)(\d{{1,2}})\s*일)"
+    r"\s*(?:(?:밖에\s*(?:안\s*)?)?남|앞으로|전(?=\s*(?:입니다|이에요|$|[^\w\s])))"
+)
+_D_DAY = re.compile(r"(?<![a-z\d])d\s*[-–]\s*(?:(\d{1,3})(?!\d|[-:./]\d)|day)", re.I)
+
+
+def _left(phrase: str, today: date) -> set[date]:
+    """며칠 남았다고 말한 날. 세는 방법이 보낸 곳마다 달라, 일정과 이름으로 이을 때는 쓰지 않는다."""
+    counts = [_NATIVE.get(word) or int(digits) for word, digits in _LEFT.findall(phrase)]
+    counts += [int(digits or 0) for digits in _D_DAY.findall(phrase)]
+    return {today + timedelta(days=n) for n in counts}
+
+
+_IN_MONTH = re.compile(r"(?<!\d)(\d{1,2})\s*월\s*(?:까지|(?:안|내|중)(?:에|으로|까지)|중(?!\w))")
+_THIS_YEAR = re.compile(r"연내|금년(?!도)|(?:올해|당해)\s*(?:안|내|중)")
+_YEAR_END = re.compile(r"(20\d\d)\s*년\s*(?:말|까지|(?:안|내|중)에)")
+
+
+def _period_ends(phrase: str, today: date) -> set[date]:
+    """'12월까지'나 '연내'처럼 기간만 말한 마감의 마지막 날. 예약한 날은 이렇게 말하지 않는다."""
+    years = (today.year, today.year + 1)
+    months = [int(month) for month in _IN_MONTH.findall(phrase)]
+    found = {_last(year, month) for month in months if 1 <= month <= 12 for year in years}
+    found |= {date(int(year), 12, 31) for year in _YEAR_END.findall(phrase)}
+    if _THIS_YEAR.search(phrase):
+        found.add(date(today.year, 12, 31))
+    if re.search(r"(?<!다음)(?<!다음\s)주말", phrase):
+        sunday = today + timedelta(days=6 - today.weekday())
+        found |= {sunday - timedelta(days=1), sunday}
     return found
 
 
