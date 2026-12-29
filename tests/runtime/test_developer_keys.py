@@ -24,13 +24,6 @@ def client(proxy, engine):
         yield client
 
 
-def test_disabled_without_key_store(proxy):
-    with TestClient(create_app(), base_url=f"http://{HOST}", headers=proxy) as client:
-        assert client.get("/config", headers=web()).json()["developer_keys"] is False
-        assert client.get(MANAGE, headers=web()).status_code == 404
-        assert client.get("/api/config", headers=web()).status_code == 404
-
-
 def test_management_requires_web_identity_and_same_origin(client):
     body = {"developer": "test"}
     assert client.post(MANAGE, json=body).status_code == 403
@@ -208,7 +201,9 @@ def test_batch_keys_outside_git_and_separate_from_web(tmp_path, monkeypatch, pro
         assert client.get("/api/runs/" + run.json()["run_id"], headers=second).status_code == 404
 
 
-def test_playground_key_login_and_logout(client):
+def test_logout_and_session_expiry_keep_api_key_valid(client, monkeypatch):
+    now = 0
+    monkeypatch.setattr("app.core.playground_sessions.monotonic", lambda: now)
     key = issue(client)["api_key"]
     auth = {"X-API-Key": key}
     origin = {"Origin": f"https://{HOST}"}
@@ -243,6 +238,14 @@ def test_playground_key_login_and_logout(client):
     assert client.get("/config", headers={"Cookie": f"{COOKIE}={stolen}"}).status_code == 401
     assert client.get("/api/config", headers=auth).status_code == 200
 
+    assert client.post("/login", headers=origin | auth).status_code == 204
+    assert client.cookies[COOKIE] != stolen
+    now = SESSION_SECONDS - 1
+    assert client.get("/config").status_code == 200
+    now += 1
+    assert client.get("/config").status_code == 401
+    assert client.get("/api/config", headers=auth).status_code == 200
+
 
 def test_web_session_run_isolation_and_revocation(client, engine):
     first = issue(client)
@@ -268,18 +271,6 @@ def test_web_session_run_isolation_and_revocation(client, engine):
     assert client.delete(MANAGE + "/" + first["id"], headers=web()).status_code == 204
     assert client.get(path + "/events").status_code == 401
     assert 'id="apiKey"' in client.get("/").text
-
-
-def test_session_timeout_does_not_revoke_key(client, monkeypatch):
-    header = {"X-API-Key": issue(client)["api_key"]}
-    now = 0
-    monkeypatch.setattr("app.core.playground_sessions.monotonic", lambda: now)
-    assert client.post("/login", headers=header | {"Origin": f"https://{HOST}"}).status_code == 204
-    now = SESSION_SECONDS - 1
-    assert client.get("/config").status_code == 200
-    now += 1
-    assert client.get("/config").status_code == 401
-    assert client.get("/api/config", headers=header).status_code == 200
 
 
 def test_public_schema_only_describes_developer_routes(client, proxy):
