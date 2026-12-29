@@ -162,11 +162,11 @@ def test_time_without_a_zone_is_rejected():
 def test_failed_reading_or_selection_is_not_an_empty_context(monkeypatch, broken):
     if broken == "load":
 
-        async def fail(self):
+        async def fail(self, **_):
             raise RuntimeError("조회 실패")
 
         storage = checkpoint.memory_storage()
-        monkeypatch.setattr(MemoryStore, "load", fail)
+        monkeypatch.setattr(MemoryStore, "load_active", fail)
         with pytest.raises(RuntimeError):
             asyncio.run(
                 use_memory(task_for(scope(), "요약"), uuid4(), Script(seen=[]), storage.store)

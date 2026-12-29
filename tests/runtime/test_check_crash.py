@@ -1,7 +1,7 @@
 """격리된 CI DB에서 정상 종료 뒤 재복원 중인 프로세스를 실제로 중단한다."""
 
 import asyncio
-import multiprocessing
+import os
 import signal
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
@@ -12,6 +12,7 @@ from app.contracts.booking import CallEvidence
 from app.runtime import check_execution, checkpoint, runs
 
 from .check_fakes import CheckExample, Pause
+from .crash_server import server_context
 from .run_helpers import DATABASE, call
 from .test_check_acceptance import body, path, serve
 from .test_check_execution import enable_execution, prepare
@@ -96,7 +97,11 @@ async def _suspend(patch, scene, journal, storage, cut):
     return run_id, run.check
 
 
-def _cancel_in_process(sender, scope, anchor, journal, run_id):
+def _cancel_in_process(sender, scope, anchor, journal, run_id, env):
+    # forkserver는 처음 켤 때의 환경을 물려주므로 지금 시험의 환경으로 바꾼다.
+    os.environ.clear()
+    os.environ.update(env)
+
     async def scenario():
         scene = _LiveExample(scope=scope, anchor=anchor)
         model, execution = _providers(scene, journal)
@@ -138,10 +143,11 @@ def test_consumed_marker_cannot_authorize_after_process_death(monkeypatch, tmp_p
     run_id, before = asyncio.run(first())
     expected = ["ainvoke", "ainvoke", "invoke"] + (["ainvoke"] if cut == "calendar" else [])
     assert journal.read_text().splitlines() == expected
-    ctx = multiprocessing.get_context("spawn")
+    ctx = server_context()
     receiver, sender = ctx.Pipe(duplex=False)
     process = ctx.Process(
-        target=_cancel_in_process, args=(sender, scene.scope, anchor, journal, run_id)
+        target=_cancel_in_process,
+        args=(sender, scene.scope, anchor, journal, run_id, dict(os.environ)),
     )
     process.start()
     sender.close()

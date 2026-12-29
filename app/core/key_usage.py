@@ -3,7 +3,7 @@
 import os
 import sqlite3
 from contextlib import closing
-from dataclasses import asdict, dataclass, fields
+from dataclasses import dataclass, fields
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from threading import Lock
@@ -108,11 +108,50 @@ _UPSERT = (
 _SUM = ", ".join(f"SUM({c})" for c in COLUMNS)
 
 
+def _has_usage(db: sqlite3.Connection) -> bool:
+    query = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='daily_usage'"
+    return db.execute(query).fetchone() is not None
+
+
+def _prune(db: sqlite3.Connection, now: date) -> None:
+    cutoff = (now - timedelta(days=RETENTION_DAYS - 1)).isoformat()
+    if db.execute("SELECT 1 FROM daily_usage WHERE day < ? LIMIT 1", (cutoff,)).fetchone():
+        db.execute("DELETE FROM daily_usage WHERE day < ?", (cutoff,))
+
+
+@dataclass(frozen=True)
+class KeyUsage:
+    """전송 한 건의 증분. 호출자가 연 트랜잭션을 커밋하거나 닫지 않는다."""
+
+    subject: UUID
+    region: str
+    model: str
+    counts: Counts
+
+    def write(self, db: sqlite3.Connection, day: date) -> None:
+        if (today() - day).days >= RETENTION_DAYS:
+            return
+        db.execute(_CREATE)
+        row = db.execute(
+            _UPSERT,
+            dict(
+                day=day.isoformat(),
+                subject=self.subject.hex,
+                region=self.region,
+                model=self.model,
+                **vars(self.counts),
+            ),
+        )
+        if row.rowcount != 1:
+            raise sqlite3.IntegrityError("usage not recorded")
+
+
 class UsageLedger:
     """Compose의 영속 볼륨을 사용하고, 별도 경로 없는 개발 환경에서는 메모리에 둔다."""
 
     def __init__(self):
         budget = Path(os.getenv("HEARTS_LLM_BUDGET_PATH", ""))
+        self._budget = budget if budget.is_absolute() else None
         self.path = budget.with_name(budget.name + ".usage") if budget.is_absolute() else None
         self._lock = Lock()
         self._db: sqlite3.Connection | None = None
@@ -132,51 +171,43 @@ class UsageLedger:
 
     def check_writable(self) -> None:
         """운영 집계와 같은 SQL로 검사하되 보관 기한 정리와 커밋은 하지 않는다."""
-        if self.path is None:
+        if self.path is None or self._budget is None:
             raise ValueError("persistent usage ledger required")
-        with closing(self._open()) as db:
-            db.execute("BEGIN IMMEDIATE")
-            db.execute(_CREATE)
-            db.execute(
-                _UPSERT,
-                dict(
-                    day=today().isoformat(),
-                    subject=uuid4().hex,
-                    region="probe",
-                    model="probe",
-                    **asdict(Counts(requests=1)),
-                ),
-            )
-            db.rollback()
+        for path in (self.path, self._budget):
+            path.touch(mode=0o600, exist_ok=True)
+            with closing(sqlite3.connect(path, timeout=2)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                KeyUsage(uuid4(), "probe", "probe", Counts(requests=1)).write(db, today())
+                db.rollback()
 
-    def _connection(self, now: date) -> sqlite3.Connection:
+    def _connection(self) -> sqlite3.Connection:
         if self._db is None:
             self._db = self._open()
-        db = self._db
-        if self._cleaned != now:
-            with db:
-                db.execute(_CREATE)
-                cutoff = now - timedelta(days=RETENTION_DAYS - 1)
-                db.execute("DELETE FROM daily_usage WHERE day < ?", (cutoff.isoformat(),))
-            self._cleaned = now
-        return db
+        return self._db
 
-    def record(self, subject: UUID, day: date, region: str, model: str, counts: Counts) -> None:
+    def needs_cleanup(self) -> bool:
+        return self._cleaned != today()
+
+    def cleanup(self) -> None:
+        """쓰기 성공과 독립적으로 두 파일의 만료 행을 하루 한 번 정리한다."""
         with self._lock:
             now = today()
-            if (now - day).days >= RETENTION_DAYS:
+            if self._cleaned == now:
                 return
-            with self._connection(now) as db:
-                db.execute(
-                    _UPSERT,
-                    dict(
-                        day=day.isoformat(),
-                        subject=subject.hex,
-                        region=region,
-                        model=model,
-                        **asdict(counts),
-                    ),
-                )
+            if self._budget and self._budget.exists():
+                with closing(sqlite3.connect(self._budget, timeout=2)) as budget, budget:
+                    if _has_usage(budget):
+                        _prune(budget, now)
+            with self._connection() as db:
+                db.execute(_CREATE)
+                _prune(db, now)
+            self._cleaned = now
+
+    def record(self, subject: UUID, day: date, region: str, model: str, counts: Counts) -> None:
+        with self._lock, self._connection() as db:
+            KeyUsage(subject, region, model, counts).write(db, day)
+        if self.needs_cleanup():
+            self.cleanup()
 
     def report(
         self, days: int, subject: UUID | None = None
@@ -191,9 +222,17 @@ class UsageLedger:
         if subject is not None:
             query += " AND subject = ?"
             params.append(subject.hex)
+        if self.needs_cleanup():
+            self.cleanup()
         with self._lock:
-            db = self._connection(end)
-            rows = db.execute(query + " GROUP BY subject, region, model", params).fetchall()
+            db = self._connection()
+            query += " GROUP BY subject, region, model"
+            rows = db.execute(query, params).fetchall()
+            # 이전 버전과 무예약 호출은 .usage에만, 예약 호출은 예산 파일에만 남는다.
+            if self._budget and self._budget.exists():
+                with closing(sqlite3.connect(self._budget, timeout=2)) as budget:
+                    if _has_usage(budget):
+                        rows.extend(budget.execute(query, params))
         total = Counts()
         by_model: dict[tuple[str, str], Counts] = {}
         by_subject: dict[UUID, Counts] = {}

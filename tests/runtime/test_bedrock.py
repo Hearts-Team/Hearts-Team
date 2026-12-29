@@ -23,6 +23,7 @@ from app.core.bedrock_limiter import (
     BedrockQueueTimeout,
     RequestTiming,
     WaitBudget,
+    _Ticket,
     defer_retry,
     shared_limiter,
     wait_scope,
@@ -189,6 +190,21 @@ def test_chat_browser_and_open_stream_share_eight_slots_even_after_cancellation(
     asyncio.run(scenario())
 
 
+def test_another_loop_does_not_reset_occupied_model_slots():
+    async def other_loop():
+        async with shared_limiter().request("other") as wait:
+            await wait(asyncio.sleep(0))
+
+    async def scenario():
+        async with occupy_slots(shared_limiter(), BEDROCK_CONCURRENCY):
+            await asyncio.to_thread(asyncio.run, other_loop())
+            with wait_scope(WaitBudget(limit=0.03)), pytest.raises(BedrockQueueTimeout):
+                async with shared_limiter().request("chat"):
+                    pytest.fail("다른 루프를 거쳐도 기존 호출이 끝나기 전에는 자리가 나지 않는다.")
+
+    asyncio.run(scenario())
+
+
 def test_model_rate_is_independent_and_spreads_waiters():
     async def scenario():
         limiter = BedrockLimiter(interval=0.02)
@@ -266,6 +282,41 @@ def test_parallel_rejections_raise_backoff_once_per_round():
         async with limiter.request("chat") as wait:
             await wait(asyncio.sleep(0))
         assert model.failures == 0
+
+    asyncio.run(scenario())
+
+
+def test_stream_cleanup_cannot_erase_late_throttling(monkeypatch):
+    monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_CONCURRENCY", 1)
+
+    async def scenario():
+        limiter = BedrockLimiter(interval=0, timeout=1)
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def chunks():
+            started.set()
+            await finish.wait()
+            metadata = {"HTTPStatusCode": 429, "HTTPHeaders": {"retry-after": "5"}}
+            raise ClientError({"ResponseMetadata": metadata}, "Converse")
+            yield
+
+        async def read():
+            stream = chunks()
+            async with limiter.request("chat") as wait:
+                await wait(anext(stream), stream=stream)
+
+        job = asyncio.create_task(read())
+        await asyncio.wait_for(started.wait(), 1)
+        job.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+        finish.set()
+        async with limiter.request("other") as wait:
+            assert await wait(asyncio.sleep(0, result="ok")) == "ok"
+        limiter.timeout = 0.05
+        with pytest.raises(BedrockQueueTimeout):
+            async with limiter.request("chat"):
+                pytest.fail("뒤늦은 429를 무시하고 같은 모델에 다시 보냈습니다.")
 
     asyncio.run(scenario())
 
@@ -389,6 +440,26 @@ def test_waiter_rechecks_cooldown_after_getting_a_slot():
                     await waiter
 
     asyncio.run(scenario())
+
+
+def test_only_the_oldest_ready_model_can_pass_its_retry_with_a_first_send():
+    limiter = BedrockLimiter()
+    chat, other = limiter._models["chat"], limiter._models["other"]
+    retry = _Ticket(chat, retry=True, retry_at=0, deadline=5, jitter=0)
+    first = _Ticket(chat, retry=False, retry_at=0, deadline=4, jitter=0)
+    limiter._pending.extend(
+        [
+            _Ticket(other, retry=True, retry_at=1, deadline=6, jitter=4),
+            retry,
+            _Ticket(other, retry=False, retry_at=0, deadline=6, jitter=0),
+            _Ticket(chat, retry=False, retry_at=0, deadline=3, jitter=0),
+            first,
+        ]
+    )
+
+    # 두 모델의 상태가 같아도 다른 모델의 첫 전송은 앞지를 수 없다.
+    assert limiter._next(3) is first
+    assert limiter._next(4) is retry
 
 
 def test_first_sends_pass_retries_but_a_ready_retry_gets_every_fifth_turn():

@@ -349,17 +349,9 @@ def test_unsupported_and_expired_events_are_reported(play):
     assert finding["event_ids"] == [uid("A")]
 
 
-FAULTY = """
-import pathlib, sys
-from tools.memory_lab import worker
-{patch}
-worker.main()
-"""
-
-
 def faulty(monkeypatch, patch):
-    code = FAULTY.format(patch=patch)
-    monkeypatch.setattr(replay, "WORKER", (sys.executable, "-c", code))
+    code = "import pathlib, sys\nfrom tools.memory_lab import worker\n" + patch
+    monkeypatch.setattr(replay, "_PATCH", code)
 
 
 @pytest.mark.memory_db
@@ -368,14 +360,14 @@ def test_a_failed_write_is_sent_again_in_a_new_process(play, monkeypatch, tmp_pa
         monkeypatch,
         f"""
 flag = pathlib.Path({str(tmp_path / "failed")!r})
-from langgraph.store.postgres.aio import AsyncPostgresStore as Store
-save = Store.aput
-async def aput(self, namespace, key, value, *args, **kwargs):
-    if "둘째" in value.get("text", "") and not flag.exists():
+from app.runtime.checkpoint import RuntimeStore as Store
+save = Store.put_memory
+async def put(self, conn, namespace, key, value, said_at=None):
+    if "둘째" in value["text"] and not flag.exists():
         flag.touch()
         raise ConnectionError
-    await save(self, namespace, key, value, *args, **kwargs)
-Store.aput = aput
+    return await save(self, conn, namespace, key, value, said_at)
+Store.put_memory = put
 """,
     )
     events = [(talk("A", ME, "첫째 말"), T0), (talk("B", ME, "둘째 말"), T1)]
@@ -393,12 +385,9 @@ Store.aput = aput
     ("patch", "rule"),
     [
         (
-            "from langgraph.store.postgres.aio import AsyncPostgresStore as Store\n"
-            "save = Store.aput\n"
-            "async def fail(self, namespace, *a, **k):\n"
-            "    if namespace[0] == 'memories': raise ConnectionError\n"
-            "    await save(self, namespace, *a, **k)\n"
-            "Store.aput = fail",
+            "from app.runtime.checkpoint import RuntimeStore as Store\n"
+            "async def fail(*a): raise ConnectionError\n"
+            "Store.put_memory = fail",
             "event_failed",
         ),
         (

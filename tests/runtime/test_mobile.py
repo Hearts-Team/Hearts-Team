@@ -1,6 +1,7 @@
 """공용 앱 API의 실제 인증·실행 루프를 가상 데이터로 확인한다."""
 
 import asyncio
+import base64
 import json
 import time
 from datetime import UTC, datetime, timedelta
@@ -235,6 +236,75 @@ def test_model_sdk_request(api_client, fixture, api, monkeypatch, run_logs):
     assert "6900원" not in str(logs) and headers["X-Mobile-Token"] not in str(logs)
 
 
+# 합성한 1×1 회색 JPEG. 이미지 라이브러리나 기기 화면을 사용하지 않고 전송 형식을 검사한다.
+JPEG = (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwg"
+    "JC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAA"
+    "AAAAAP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AP//Z"
+)
+
+
+def test_vision_sdk_request(api_client, fixture, api, monkeypatch, run_logs, caplog):
+    client, key, headers = api_client
+    sent, replies = api
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
+    assert client.get("/api/config", headers=key).json()["mobile_use"]["vision"] is True
+    app = "org.example.shop"
+    fixture["start"]["mobile"].update(vision=True, allowed_apps=[app])
+    path = start(client, headers, fixture)
+    turn = fixture["first"]
+    screen = turn["screen"]
+    screen["app_key"] = app
+    screen["elements"][1]["id"] = "native-handle"
+    assert client.post(path + "/mobile", json=turn, headers=headers).status_code == 409
+    assert not sent
+    screen["image_jpeg"] = JPEG
+    replies.append(
+        response(call("Choice", op="tap", target="2", direction="", message="", text=""))
+    )
+    result = client.post(path + "/mobile", json=turn, headers=headers).raise_for_status()
+    assert result.json()["target"] == "native-handle" and JPEG not in result.text
+    parts = sent[0]["input"][-1]["content"]
+    images = [part["image_url"] for part in parts if part["type"] == "input_image"]
+    assert images == ["data:image/jpeg;base64," + JPEG]
+    text = next(part["text"] for part in parts if part["type"] == "input_text")
+    assert "6900원" in text and "image_jpeg" not in text and JPEG not in text
+    for private in (app, "native-handle", headers["X-Mobile-Token"], turn["session_id"]):
+        assert private not in str(sent)
+    assert client.post(path + "/steer", json=fixture["pause"], headers=headers).status_code == 200
+    assert client.post(path + "/mobile", json=turn, headers=headers).status_code == 409
+    assert len(sent) == 1
+    client.post(path + "/cancel", headers=headers, json={}).raise_for_status()
+    assert JPEG not in str(run_logs()) and JPEG not in caplog.text
+
+
+def test_vision_scope_and_payload(api_client, fixture, api, caplog):
+    client, _, headers = api_client
+    sent, _ = api
+    app = "org.example.shop"
+    offer = fixture["start"]["mobile"]
+    for platform, target in [("ios", "web:shop.example"), ("android", app)]:
+        offer.update(platform=platform, allowed_apps=[target], vision=True)
+        assert client.post("/api/runs", json=fixture["start"], headers=headers).status_code == 422
+    offer.update(platform="ios", allowed_apps=[app])
+    offer.pop("vision")
+    path = start(client, headers, fixture)
+    turn = fixture["first"]
+    turn["screen"]["app_key"] = app
+    # 정상 JPEG에 주석을 추가해 디코딩한 크기가 32 KiB보다 정확히 한 바이트 크다.
+    jpeg = base64.b64decode(JPEG)
+    size = 32769 - len(jpeg) - 2
+    comment = bytes.fromhex("fffe") + size.to_bytes(2, "big") + bytes(size - 2)
+    large = base64.b64encode(jpeg[:2] + comment + jpeg[2:]).decode()
+    for value, expected in [("bad_base64!", 422), ("bm90LWpwZWc=", 422), (large, 422), (JPEG, 409)]:
+        turn["screen"]["image_jpeg"] = value
+        r = client.post(path + "/mobile", json=turn, headers=headers)
+        assert r.status_code == expected and value not in r.text and value not in caplog.text
+    assert not sent
+    client.post(path + "/cancel", headers=headers, json={}).raise_for_status()
+
+
 def test_timeout(api_client, fixture, monkeypatch):
     client, _, headers = api_client
     monkeypatch.setattr(mobile, "TIMEOUT", 0.04)
@@ -389,6 +459,65 @@ def test_local_element_ids_stay_private_and_cannot_repeat_actions(
     assert "7500원" in raw and "applied" in raw
     for private in (target, "opaque-user-ref", "changed-handle", app_key):
         assert private not in raw
+
+
+@pytest.mark.parametrize("case", ["repeat", "alternative", "scroll", "discarded", "banner"])
+def test_navigation_loop(api_client, fixture, api, monkeypatch, case):
+    client, _, headers = api_client
+    sent, replies = api
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
+    path = start(client, headers, fixture) + "/mobile"
+    turn = fixture["first"]
+    screen = turn["screen"]
+
+    def step(target="", direction=""):
+        op = "scroll" if direction else "tap"
+        replies.append(
+            response(call("Choice", op=op, target=target, text="", direction=direction, message=""))
+        )
+        result = client.post(path, headers=headers, json=turn).raise_for_status().json()
+        if result["kind"] == "command":
+            turn["previous"] = dict(command_id=result["command_id"], status="applied")
+            turn["turn_id"] += 1
+            screen["screen_rev"] += 1
+        return result
+
+    # 같은 이름의 두 버튼을 주변 문구로 구별한다. 돌아오면 순서와 기기 ID가 달라진다.
+    initial = screen["elements"]
+    if case == "banner":
+        for index, expected in enumerate(["command", "command", "handoff"]):
+            screen["elements"] = initial + [
+                dict(id="banner", label=f"프로모션 {index}", role="text", actions=[])
+            ]
+            assert step("1")["kind"] == expected
+        return
+    if case == "scroll":
+        assert step(direction="down").get("direction") == "down"
+    else:
+        assert step("1").get("target") == "1"
+    if case == "discarded":
+        turn["previous"]["status"] = "discarded"
+    else:
+        screen["elements"] = [dict(id="back", label="뒤로가기", role="button", actions=["tap"])]
+        if case == "scroll":
+            assert step(direction="up").get("direction") == "up"
+        else:
+            assert step("1").get("target") == "back"
+    screen["elements"] = [dict(initial[1], id="other-row"), dict(initial[0], id="first-row")]
+    if case == "scroll":
+        assert step(direction="down")["kind"] == "handoff"
+        assert "direction으로 up만 허용" in json.dumps(sent[-1], ensure_ascii=False)
+    elif case == "repeat":
+        assert step("2")["kind"] == "handoff"
+    elif case == "discarded":
+        assert step("2").get("target") == "first-row"
+    else:
+        assert step("1").get("target") == "other-row"
+        data = json.loads(sent[-1]["input"][-1]["content"])
+        assert set(data) == {"screen", "previous", "goal", "corrections", "capabilities"}
+        assert [item["actions"] for item in data["screen"]["elements"]] == [["tap"], []]
+        assert "first-row" not in str(sent) and "other-row" not in str(sent)
 
 
 @pytest.mark.parametrize("late_reply", [False, True])

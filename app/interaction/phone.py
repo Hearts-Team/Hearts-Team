@@ -5,6 +5,7 @@ import os
 import secrets
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta, timezone
+from time import monotonic_ns
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -68,7 +69,7 @@ def _limit(name: str, default: int) -> int:
     return max(0, value)
 
 
-# 통화 종료 여부와 별개로 상대방이 보고한 업무 결과를 사용한다.
+# 같은 통화의 종료 상태와 보고를 대조한 뒤에만 업무 결과를 사용한다.
 REPORT_OUTCOMES = {
     "CONFIRMED": ToolOutcome.SUCCEEDED,
     "ANSWERED": ToolOutcome.SUCCEEDED,
@@ -172,6 +173,7 @@ class Call(BaseModel):
     error: str | None = None
     _lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
     _changed: asyncio.Event = PrivateAttr(default_factory=asyncio.Event)
+    _last_poll_start: int = PrivateAttr(default=0)
     # Agent 실행이 결과를 기다리는 동안에는 서버가 KAT를 조회한다.
     _waiting: bool = PrivateAttr(default=False)
     _dialing: asyncio.Task | None = PrivateAttr(default=None)
@@ -201,6 +203,30 @@ class Call(BaseModel):
             or self.error is not None
         )
 
+    def _result(self) -> Report | None:
+        receipt, report = self.receipt, self.report
+        if (
+            not receipt
+            or receipt.status not in FINAL
+            or not isinstance(report, Report)
+            or not receipt.callHistoryId
+            or receipt.callHistoryId != self.history_id
+            or report.operationId != self.approval.action.operation_id
+            or self.approval.status != ApprovalStatus.CONSUMED
+        ):
+            return None
+        if receipt.status == "COMPLETED" and self.error is None:
+            return report
+        # 실패·취소 전에 이미 예약이 됐을 수도 있다. 재전송 대조에 쓰는 원본은 바꾸지 않는다.
+        return Report(
+            operationId=report.operationId,
+            outcome="UNKNOWN",
+            summary=(
+                "통화 종료 상태와 보고가 달라 요청 결과를 확인하지 못했습니다. "
+                "중복될 수 있으니 다시 요청하기 전에 처리 여부를 확인하세요."
+            ),
+        )
+
     def view(self, client: KatClient):
         self.expire()
         receipt = self.receipt
@@ -221,7 +247,7 @@ class Call(BaseModel):
             status=status,
             end_reason=receipt.endReason if receipt else None,
             finished=self.finished,
-            result=self.report if receipt and receipt.callHistoryId == self.history_id else None,
+            result=self._result(),
             error=self.error,
         )
 
@@ -265,7 +291,8 @@ class PhoneService:
                 old._retention.cancel()
         self.store = store
         self.calls = {}
-        items = await store.asearch(CALLS, limit=MAX_CALLS)
+        # 구버전이 한도보다 많이 받은 통화도 만료까지 결과를 받고 재발신을 막아야 한다.
+        items = await store.asearch(CALLS, limit=2**31 - 1)
         for item in sorted(items, key=lambda item: item.created_at):
             call = Call.model_validate(item.value)
             if (
@@ -359,6 +386,21 @@ class PhoneService:
     def has_approval(self, approval_id: UUID) -> bool:
         return any(c.approval.approval_id == approval_id for c in self.calls.values())
 
+    def _evictable(self, call: Call) -> bool:
+        call.expire()
+        if not call.finished or call._waiting or call._lock.locked():
+            return False
+        if call.inquiry:
+            return datetime.now(UTC) >= call.inquiry.recheck.available_until
+        # 종료 후에도 기존 보관 기한 안에 같은 통화의 업무 결과가 올 수 있다.
+        return not (
+            self.client.settings.result_url
+            and call.receipt
+            and call.receipt.status == "COMPLETED"
+            and call.receipt.callHistoryId
+            and call.report is None
+        )
+
     async def _add(self, approval: Approval, *, inquiry: InquiryState | None = None) -> Call:
         def ensure_new():
             if approval.action.operation_id in self.calls or (
@@ -367,21 +409,31 @@ class PhoneService:
                 raise ActionConflict("이미 처리 중인 전화입니다.")
 
         ensure_new()
-        if len(self.calls) >= MAX_CALLS:
+        if len(self.calls) > MAX_CALLS:
+            raise HTTPException(429, "대기 중인 전화가 많습니다.")
+        if len(self.calls) == MAX_CALLS:
             for key, old in self.calls.items():
-                old.expire()
-                if old.inquiry and datetime.now(UTC) < old.inquiry.recheck.available_until:
-                    continue  # 통화가 끝나도 결과가 늦게 도착할 수 있다.
-                if old.finished and not old._waiting and not old._lock.locked():
+                if not self._evictable(old):
+                    continue
+                # 삭제가 끝나기 전에 다른 요청이 같은 자리를 쓰지 않게 한다.
+                async with old._lock:
+                    try:
+                        await self.store.adelete(CALLS, str(key))
+                    except (Exception, asyncio.CancelledError):
+                        # 삭제가 취소되면 자리를 유지하고, 응답만 유실됐다면 캐시도 비운다.
+                        if await self.store.aget(CALLS, str(key)) is None:
+                            self._discard(old)
+                        raise
                     self._discard(old)
-                    await self.store.adelete(CALLS, str(key))
-                    break
-            else:
+                ensure_new()
+                break
+            if len(self.calls) >= MAX_CALLS:
                 raise HTTPException(429, "대기 중인 전화가 많습니다.")
-            ensure_new()  # 삭제 대기 중 다른 요청이 들어올 수 있다.
         call = Call(approval=approval, inquiry=inquiry)
         self.calls[approval.action.operation_id] = call
-        await self._save(call)
+        # 첫 저장이 끝나기 전의 조회가 기록이 없다고 보고 통화를 지우지 않게 한다.
+        async with call._lock:
+            await self._save(call)
         return call
 
     async def prepare(self, scope: Scope, spec: CallSpec) -> CallView:
@@ -465,9 +517,12 @@ class PhoneService:
         await self._save(call)
 
     async def refresh(self, call: Call, *, terminate: bool = False) -> CallView:
+        requested = monotonic_ns()
         async with call._lock:
             await self._require_live(call, check_report=True)
-            await self._poll(call, terminate=terminate)
+            # 잠금을 기다리는 동안 새로 시작해 성공한 조회만 공유한다. 종료 요청은 합치지 않는다.
+            if terminate or call._last_poll_start <= requested:
+                await self._poll(call, terminate=terminate)
             return call.view(self.client)
 
     async def _poll(self, call: Call, *, terminate: bool = False) -> None:
@@ -483,6 +538,9 @@ class PhoneService:
             )
         ):
             invoke = self.client.end_call if terminate else self.client.get_call_status
+            # 종료 요청이나 실패한 조회 뒤에는 그보다 앞선 상태를 공유하지 않는다.
+            call._last_poll_start = 0
+            started = monotonic_ns()
             try:
                 updated = await invoke(call.group, call.receipt.requestId)
                 if updated.requestId != call.receipt.requestId or (
@@ -496,35 +554,35 @@ class PhoneService:
             if updated != call.receipt:
                 call.receipt = updated
                 await self._save(call)
+            if not terminate:
+                call._last_poll_start = started
 
     async def call_approved(
         self, action: Action, *, stopped: asyncio.Event | None = None
     ) -> ToolResult:
         """사용자가 승인한 Agent의 전화. 같은 operation_id로는 다시 발신하지 않는다."""
-        call = self.calls.get(action.operation_id)
-        if call and (call.inquiry or call.approval.action != action):
-            raise ActionConflict("통화 기록이 승인한 작업과 다릅니다.")
-        if call is None:
-            try:
-                call = await self._add(
-                    Approval(
-                        approval_id=uuid4(),
-                        action=action,
-                        status=ApprovalStatus.CONSUMED,
-                        expires_at=datetime.now(UTC),
-                    )
+        if action.operation_id in self.calls:
+            return await self.recover(action)
+        try:
+            call = await self._add(
+                Approval(
+                    approval_id=uuid4(),
+                    action=action,
+                    status=ApprovalStatus.CONSUMED,
+                    expires_at=datetime.now(UTC),
                 )
-            except HTTPException as exc:
-                return ToolResult(
-                    operation_id=action.operation_id,
-                    outcome=ToolOutcome.FAILED,
-                    data={"details": action.arguments},
-                    error=f"{exc.detail} 발신하지 않았습니다.",
-                )
-            # 발신 도중 실행을 중지해도 통화 ID를 기록해야 사용자가 전화를 끊을 수 있다.
-            call._stopped = stopped
-            call._dialing = asyncio.create_task(self._dial_locked(call))
-            await asyncio.shield(call._dialing)
+            )
+        except HTTPException as exc:
+            return ToolResult(
+                operation_id=action.operation_id,
+                outcome=ToolOutcome.FAILED,
+                data={"details": action.arguments},
+                error=f"{exc.detail} 발신하지 않았습니다.",
+            )
+        # 발신 도중 실행을 중지해도 통화 ID를 기록해야 사용자가 전화를 끊을 수 있다.
+        call._stopped = stopped
+        call._dialing = asyncio.create_task(self._dial_locked(call))
+        await asyncio.shield(call._dialing)
         return await self.wait_for_result(call)
 
     async def drain(self) -> None:
@@ -554,9 +612,10 @@ class PhoneService:
 
     async def wait_for_result(self, call: Call) -> ToolResult:
         """통화가 끝날 때까지 상태를 조회한다. 대기 중에는 잠금을 잡지 않는다."""
-        await self._require_live(call)
+        async with call._lock:
+            await self._require_live(call)
+            call._waiting = True
         operation_id = call.approval.action.operation_id
-        call._waiting = True
         try:
             # 화면을 닫아도 서버가 조회한다.
             async with asyncio.timeout(CALL_WAIT_SECONDS):
@@ -575,7 +634,7 @@ class PhoneService:
                 await call.wait_for_change(RESULT_GRACE_SECONDS)
                 view = call.view(self.client)
             data = {"status": view.status, "details": view.details.model_dump()}
-            if view.status == "COMPLETED" and view.result:
+            if view.result:
                 return ToolResult(
                     operation_id=operation_id,
                     outcome=REPORT_OUTCOMES[view.result.outcome],

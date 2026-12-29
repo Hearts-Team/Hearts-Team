@@ -5,7 +5,6 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date, timedelta
-from functools import partial
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -17,7 +16,8 @@ from app.core.budget import BudgetExceeded
 from app.core.config import OPENAI_MODEL_ID
 from app.core.developer_keys import digest, keys
 from app.core.key_usage import Counts, UsageLedger, usage_id
-from app.core.usage import UsageTracker, model_step, transmission, using
+from app.core.quota import QuotaSubject
+from app.core.usage import UsageTracker, model_step, track_request, transmission, using
 
 from .api_helpers import HOST, MANAGE, expire_keys, issue, login, shared_client, wait_for_run, web
 from .openai_helpers import call, message, response
@@ -262,11 +262,42 @@ def test_window_and_concurrent_writers(budget_path, monkeypatch):
         b.close()
 
 
+def test_failed_aggregate_rolls_back_settlement_without_resending(
+    budget_path, monkeypatch, run_logs
+):
+    monkeypatch.setenv("HEARTS_LLM_KEY_DAILY_USD", "1")
+    key = usage_id(uuid4())
+    subject = QuotaSubject.key(key)
+    tracker = UsageTracker(quota_subject=subject)
+    model = SimpleNamespace(region_name="openai", model_id=OPENAI_MODEL_ID, max_tokens=32)
+
+    async def send():
+        with using(tracker):
+            async with transmission(model, [], {}) as (_, response):
+                response.usage = dict(input_tokens=10, output_tokens=3)
+
+    with closing(UsageLedger()) as ledger:
+        tracker.meter = ledger, key
+        asyncio.run(send())
+        with closing(sqlite3.connect(budget_path)) as db:
+            db.execute(
+                "CREATE TRIGGER fail BEFORE INSERT ON daily_usage "
+                "BEGIN SELECT RAISE(ABORT, 'offline'); END"
+            )
+        asyncio.run(send())
+        row = tracker.quotas.daily_budgets([subject])[subject]
+        total = ledger.report(1, key)[0].total
+        assert row.reserved_usd > 0
+        assert row.spent_usd == total.known_cost_usd == 0.000025
+        assert total.requests == 1 and tracker.summary().total_requests == 2
+        assert any(r.get("error_code") == "ledger_unavailable" for r in run_logs())
+
+
 def test_transmission_only_once_per_send_and_unknown_totals(monkeypatch, tmp_path):
     monkeypatch.delenv("HEARTS_LLM_BUDGET_PATH", raising=False)
     ledger, key = UsageLedger(), uuid4()
     tracker = UsageTracker()
-    tracker.meter = partial(ledger.record, key)
+    tracker.meter = ledger, key
     model = SimpleNamespace(region_name="openai", model_id=OPENAI_MODEL_ID, max_tokens=32)
 
     async def scenario():
@@ -296,3 +327,89 @@ def test_transmission_only_once_per_send_and_unknown_totals(monkeypatch, tmp_pat
         assert summary.estimated_cost_usd is None and summary.known_cost_usd == 0.000057
     finally:
         ledger.close()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_mixed_known_and_unknown_sends_agree_across_all_totals(legacy, monkeypatch):
+    monkeypatch.delenv("HEARTS_LLM_BUDGET_PATH", raising=False)
+    saved = UsageTracker().snapshot()
+    if legacy:
+        saved["roles"] = None
+    tracker, key = UsageTracker(saved), uuid4()
+    model = SimpleNamespace(region_name="openai", model_id=OPENAI_MODEL_ID, max_tokens=32)
+    usages = (
+        # 쓰기 할증만 있으면 절감액이 음수다.
+        dict(input_tokens=10, output_tokens=1, input_token_details={"cache_creation": 2}),
+        # 입력보다 많은 캐시 읽기는 토큰만 합산하고 비용은 추정하지 않는다.
+        dict(input_tokens=20, output_tokens=3, input_token_details={"cache_read": 30}),
+        None,
+    )
+
+    async def scenario():
+        with using(tracker), model_step():
+            for usage in usages:
+                async with transmission(model, [], {}) as (_, response):
+                    response.usage = usage
+            with pytest.raises(ClientError):
+                async with transmission(model, [], {}):
+                    raise ClientError({"Error": {"Code": "ThrottlingException"}}, "Converse")
+
+    with closing(UsageLedger()) as ledger:
+        tracker.meter = ledger, key
+        asyncio.run(scenario())
+        counts = ledger.report(1)[1][key]
+    assert counts == Counts(
+        requests=4,
+        retries=3,
+        inputs=30,
+        outputs=4,
+        writes=2,
+        cost_nano=15_500,
+        savings_nano=-500,
+        missing=1,
+        unknown_cache=1,
+        unpriced=2,
+    )
+    state = UsageTracker(tracker.snapshot()).snapshot()
+    (total,) = state["models"]
+    assert total == dict(
+        region="openai",
+        model_id=OPENAI_MODEL_ID,
+        requests=4,
+        missing=1,
+        inputs=30,
+        outputs=4,
+        reads=0,
+        writes=2,
+        standard_nano=50_000,
+        savings_nano=-500,
+        unknown_cache=True,
+    )
+    if legacy:
+        assert state["roles"] is None
+    else:
+        assert state["roles"] == [total | dict(role="agent", retries=3)]
+
+
+def test_overlapping_requests_keep_live_counts_and_unknown_savings():
+    region, model_id = "ap-northeast-2", "apac.amazon.nova-lite-v1:0"
+    tracker = UsageTracker()
+    with track_request(region, model_id, tracker=tracker) as first:
+        with track_request(region, model_id, tracker=tracker) as second:
+            live = tracker.summary()
+            assert live is not None
+            assert live.total_requests == 2 and live.input_tokens is None
+            # 쓰기 단가가 없는 모델이라 차액을 알 수 없다.
+            second.usage = dict(
+                input_tokens=10, output_tokens=1, input_token_details={"cache_creation": 2}
+            )
+        # 먼저 끝난 요청이 아직 진행 중인 요청의 미확인 표시를 지우면 안 된다.
+        pending = tracker.summary()
+        assert pending is not None and pending.input_tokens is None
+        first.usage = dict(input_tokens=20, output_tokens=2)
+    summary = UsageTracker(tracker.snapshot()).summary()
+    assert summary is not None and summary.roles is not None
+    for row in (summary, summary.models[0], summary.roles[0]):
+        assert (row.input_tokens, row.output_tokens, row.cache_write_tokens) == (30, 3, 2)
+        assert row.standard_cost_usd == 0.000002982
+        assert row.estimated_cost_usd is row.cache_savings_usd is None

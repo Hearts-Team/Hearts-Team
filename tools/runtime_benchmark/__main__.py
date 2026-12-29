@@ -19,6 +19,7 @@ from app.core.llm import create_bedrock_model, create_openai_model
 from app.runtime.graph import AgentRuntime
 from app.runtime.trace import RunTrace
 
+from . import checks
 from .cases import BLOCKS, CASES, DATA
 from .scoring import label, score
 
@@ -83,8 +84,10 @@ class ObservedRuntime(AgentRuntime):
             throttle_delays=(),
         )
 
-    async def _reply(self, trace, messages, *, role, bindings=None, emit=None):
-        reply = await super()._reply(trace, messages, role=role, bindings=bindings, emit=emit)
+    async def _reply(self, trace, messages, *, state, role, bindings=None, emit=None):
+        reply = await super()._reply(
+            trace, messages, state=state, role=role, bindings=bindings, emit=emit
+        )
         batch = []
         for call in reply.tool_calls:
             args = call["args"]
@@ -120,6 +123,13 @@ def prepare(model, name, cid):
         usage = trace.usage.summary()
         if usage and any(m.model_id != MODELS.get(name) for m in usage.models):
             raise RuntimeError("요청한 모델과 사용량에 기록된 모델이 다릅니다.")
+        calls = usage.total_requests if usage else 0
+        if name != "mock" and trace.model_calls:
+            # 재시도는 같은 판단의 추가 전송이므로 다른 판단의 누락을 메울 수 없다.
+            if usage is None or usage.total_requests - usage.retries != trace.model_calls:
+                calls = usage = None
+            if usage is None or usage.estimated_cost_usd is None:
+                error = error or "usage_unknown"
         return {
             "case": cid,
             "error": error,
@@ -127,7 +137,7 @@ def prepare(model, name, cid):
             "proposed": [turn for turn in runtime.turns if turn],
             "executed": runtime.executed,
             "seconds": elapsed,
-            "calls": usage.total_requests if usage else 0,
+            "calls": calls,
             "inputs": usage.input_tokens if usage else None,
             "outputs": usage.output_tokens if usage else None,
             "usd": usage.estimated_cost_usd if usage else None,
@@ -189,18 +199,22 @@ async def compare():
 
     results = {name: [] for name in models}
     elapsed = dict.fromkeys(models, 0.0)
-    known_cost = 0.0
+    spent_nano = 0
     # 같은 네 문항을 두 작업씩 처리하고 모델 순서를 여섯 번 바꾼다.
     for block, order in zip(BLOCKS, permutations(models), strict=True):
         for name in order:
             rows, wall = await run_block(models[name], name, block)
             results[name].extend(rows)
             elapsed[name] += wall
-            known_cost += sum(row["usd"] for row in rows if row["usd"] is not None)
-            if known_cost >= 0.12:
+            spent_nano += sum(
+                checks.cost_nano(row["usd"]) for row in rows if row["usd"] is not None
+            )
+            if spent_nano >= checks.COST_LIMIT_NANO:
                 raise RuntimeError("확인된 예상 비용이 0.12 USD에 도달해 비교를 중단했습니다.")
-            if sum(row["error"] is not None for row in rows) >= 3:
+            if sum(row["error"] not in (None, "usage_unknown") for row in rows) >= 3:
                 raise RuntimeError(f"{name} 실행 실패가 반복되어 비교를 중단했습니다.")
+            if any(row["usd"] is None for row in rows):
+                raise RuntimeError(f"{name} 예상 비용을 확인할 수 없어 비교를 중단했습니다.")
     return {
         name: {"model_id": MODELS[name], "summary": summarize(rows, elapsed[name]), "rows": rows}
         for name, rows in results.items()
@@ -208,8 +222,6 @@ async def compare():
 
 
 async def main(argv=None):
-    from . import checks
-
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--live", action="store_true", help="실제 모델로 가상 업무 실행 (유료)")
     parser.add_argument("--checks", action="store_true", help="제안 확인·승인 판단 평가")

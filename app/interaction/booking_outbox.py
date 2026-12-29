@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 
 import sqlalchemy as sa
 from psycopg import Error as PsycopgError
@@ -11,68 +12,31 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.contracts import PushNotification, Scope
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import HandoffKey, HandoffReceipt
-from app.proactivity.store import Store, _insert, _owned, _owner, accepted_devices, devices, pushes
+from app.proactivity.booking_store import BookingStore
+from app.proactivity.store import _owned, pushes
 from app.runtime.check_store import CheckConflict, CheckCorrupt
 
-from .apns import APNs, InvalidDevice
+from .apns import APNs
 from .fcm import FCM
+from .push_failure import SendFailed
 
 log = logging.getLogger(__name__)
+_SEND_TIMEOUT = 15
+_PAUSE = 10 * 60
 _STORAGE_ERRORS = (ResourceReadError, SQLAlchemyError, PsycopgError, TimeoutError, ConnectionError)
 
 
 class BookingOutbox:
     supports_updates = True
 
-    def __init__(self, store: Store, engine: sa.Engine, senders: dict[str, APNs | FCM]):
+    def __init__(self, store: BookingStore, engine: sa.Engine, senders: dict[str, APNs | FCM]):
         self.store, self.engine = store, engine
         self.senders = senders
         self.current = None
         self.pending_views = None
         self.changed = asyncio.Event()
-
-    def _accepted(self, item):
-        with self.engine.connect() as conn:
-            table = accepted_devices
-            return set(
-                conn.scalars(
-                    sa.select(table.c.device_id).where(
-                        _owned(table, item.scope),
-                        table.c.kind == item.push.kind,
-                        table.c.reference_id == item.push.reference_id,
-                        table.c.result_version == (item.result_version or 0),
-                    )
-                )
-            )
-
-    def _record(self, item, device):
-        with self.engine.begin() as conn:
-            conn.execute(
-                _insert(conn, accepted_devices)
-                .values(
-                    **_owner(item.scope),
-                    device_id=device.device_id,
-                    kind=item.push.kind,
-                    reference_id=item.push.reference_id,
-                    result_version=item.result_version or 0,
-                    expires_at=item.push.expires_at,
-                )
-                .on_conflict_do_nothing()
-            )
-
-    def _retire(self, scope, device):
-        # 전송 중 앱이 새 토큰을 등록했다면 이전 토큰의 거절로 새 등록을 지우지 않는다.
-        with self.engine.begin() as conn:
-            conn.execute(
-                devices.update()
-                .values(push_token=None)
-                .where(
-                    devices.c.user_id == scope.user_id,
-                    devices.c.assistant_id == scope.assistant_id,
-                    devices.c.device_id == device.device_id,
-                    devices.c.push_token == device.push_token,
-                )
-            )
+        # 설정이 잘못된 플랫폼을 다시 시도할 시각. 키를 고치고 서버를 켜면 바로 보내도록 저장하지 않는다.
+        self._paused: dict[str, float] = {}
 
     @property
     def lookup_until(self):
@@ -135,46 +99,73 @@ class BookingOutbox:
             )
         return await asyncio.to_thread(self._latest_result, item)
 
+    async def _send(self, sender, device, push, limit) -> SendFailed | None:
+        """접수되지 않았으면 이유를 남기고 돌려준다."""
+        try:
+            async with asyncio.timeout(limit):
+                await sender.send(device.push_token, push)
+            return None
+        except SendFailed as exc:
+            failure = exc
+        except TimeoutError:
+            failure = SendFailed(code="timeout", outcome="unknown")
+        # 토큰, 사용자, 기기, 알림의 식별자는 적지 않는다.
+        log.log(
+            logging.ERROR if failure.outcome == "config" else logging.WARNING,
+            "푸시 전송 실패 (%s, HTTP %s, %s), 처리: %s",
+            device.platform,
+            failure.status or "-",
+            failure.code,
+            failure.outcome,
+        )
+        return failure
+
     async def _flush(self):
-        # 단일 워커에서 한 기기의 실패로 이미 접수된 다른 기기에 다시 보내지 않는다.
-        queue = await asyncio.to_thread(self.store.unsent_pushes)
-        for item in queue:
-            registered = [
-                device
-                for device in await asyncio.to_thread(self.store.devices, item.scope)
-                if device.push_token
-            ]
-            if not registered:
+        for item in await asyncio.to_thread(self.store.unsent_pushes):
+            registered = await asyncio.to_thread(self.store.devices, item.scope)
+            if not any(device.push_token for device in registered):
                 continue
-            try:
-                if not await self._deliverable(item):
-                    continue
-            except (CheckConflict, CheckCorrupt, *_STORAGE_ERRORS):
-                log.warning("원본을 읽을 수 없어 해당 알림을 보류했습니다.")
-                continue
-            accepted = await asyncio.to_thread(self._accepted, item)
-            pending = False
             for device in registered:
-                if device.device_id in accepted:
-                    continue
-                sender = self.senders.get(device.platform)
-                if not sender:
-                    pending = True
-                    continue
-                # 다른 기기 전송을 기다리는 사이 해제·토큰 교체·계정 변경이 있었는지 다시 본다.
-                if device not in await asyncio.to_thread(self.store.devices, item.scope):
-                    pending = True
-                    continue
                 try:
-                    if await sender.send(device.push_token, item.push):
-                        await asyncio.to_thread(self._record, item, device)
-                    else:
-                        pending = True
-                except InvalidDevice:
-                    await asyncio.to_thread(self._retire, item.scope, device)
-                    pending = True
-            if not pending:
-                await asyncio.to_thread(self.store.mark_sent, item)
+                    if not await self._deliver(item, device):
+                        break
+                except _STORAGE_ERRORS:
+                    raise
+                except Exception as exc:
+                    # 한 기기의 예상하지 못한 오류로 뒤의 전송까지 멈추지 않는다.
+                    log.error("푸시 처리 실패 (%s)", type(exc).__name__)
+            await asyncio.to_thread(self.store.mark_delivered, item)
+
+    async def _deliver(self, item, device) -> bool:
+        """알림을 보낼 때가 지났거나 원본을 읽을 수 없으면 False를 돌려준다."""
+        sender = self.senders.get(device.platform)
+        if not device.push_token or not sender:
+            return True
+        if monotonic() < self._paused.get(device.platform, 0):
+            return True
+        try:
+            if not await self._deliverable(item):
+                return False
+        except (CheckConflict, CheckCorrupt, *_STORAGE_ERRORS):
+            log.warning("원본을 읽을 수 없어 해당 알림을 보류했습니다.")
+            return False
+        claim = await asyncio.to_thread(self.store.claim, item, device)
+        if claim is None:
+            return True
+        attempt, retry_at = claim
+        remaining = (retry_at - datetime.now(UTC)).total_seconds()
+        if remaining <= 0:
+            return True
+        failure = await self._send(sender, device, item.push, min(_SEND_TIMEOUT, remaining))
+        outcome = failure.outcome if failure else "accepted"
+        if outcome == "unknown":
+            # 접수 여부를 모르면 다른 워커도 재시도 시각까지 기다린다.
+            return True
+        if outcome == "config":
+            self._paused[device.platform] = monotonic() + _PAUSE
+        wait = {"least": failure.least, "after": failure.after} if failure else {}
+        await asyncio.to_thread(self.store.finish_delivery, item, device, attempt, outcome, **wait)
+        return True
 
     async def run(self):
         if not self.senders:
@@ -185,6 +176,8 @@ class BookingOutbox:
                 await self._flush()
             except _STORAGE_ERRORS:
                 log.warning("푸시 저장소를 확인하지 못했습니다.")
+            except Exception as exc:
+                log.error("푸시 확인 실패 (%s)", type(exc).__name__)
             try:
                 await asyncio.wait_for(self.changed.wait(), timeout=30)
             except TimeoutError:

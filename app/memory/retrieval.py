@@ -1,7 +1,7 @@
 """현재 업무와 관련된 기억 검색 및 맥락 구성."""
 
 import json
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 
 from langchain_core.language_models import BaseChatModel
@@ -10,8 +10,10 @@ from pydantic import BaseModel, Field
 
 from app.contracts import Context, Memory, Task
 from app.core import gateway
+from app.core.bedrock_limiter import WaitBudget
 from app.core.config import ModelRole
 
+from .evidence import MemoryInput
 from .store import is_active
 
 # 기억이 수백 개면 고르기 전 추론만으로 4,096토큰을 넘기도 한다. Ergo는 추론량을 줄일 수 없다.
@@ -40,7 +42,14 @@ class Selection(BaseModel):
     ids: list[int] = Field(description="고른 기억의 id. 없으면 빈 목록")
 
 
-def own_memories(records: Sequence[Memory]) -> list[Memory]:
+class _SelectionNotNeeded(Exception):
+    """전송 전에 자동으로 포함할 기억만 남으면 그 위치를 돌려준다."""
+
+    def __init__(self, positions: list[int]):
+        self.positions = positions
+
+
+def own_memories(records: Iterable[Memory]) -> list[Memory]:
     """고르지 않고 모두 넘길 본인 기억. 한도를 넘으면 모델이 골라야 하므로 비어 있다."""
     own = []
     total = 0
@@ -67,32 +76,57 @@ async def build_context(
     """
     now = now or datetime.now(UTC)
     usable = [m for m in records if is_active(m, now)]
-    own = own_memories(usable)
-    if len(own) == len(usable):
-        return Context(scope=task.scope, memories=usable)
+    chosen = await select_indices(task, usable, model, throttle_delays=throttle_delays)
+    return Context(scope=task.scope, memories=[usable[i] for i in chosen])
 
-    # 본인 일정에 나온 사람의 기억도 고를 수 있게 본인 기억까지 함께 보낸다.
-    request = {
-        "goal": task.goal,
-        "constraints": task.constraints,
-        "memories": [
-            {"id": i, "text": m.text, "source": m.source, "about_user": m.about_user}
-            for i, m in enumerate(usable, 1)
-        ],
-    }
-    messages = [
-        SystemMessage(SELECT_PROMPT),
-        HumanMessage(json.dumps(request, ensure_ascii=False, separators=(",", ":"))),
-    ]
-    selection = await gateway.structured(
-        role=ModelRole.MEMORY_SELECT,
-        schema=Selection,
-        model=model,
-        messages=messages,
-        max_tokens=SELECT_MAX_TOKENS,
-        delays=throttle_delays,
-    )
+
+async def select_indices(
+    task: Task,
+    usable: Sequence[Memory],
+    model: BaseChatModel,
+    *,
+    throttle_delays: Sequence[float],
+    live: MemoryInput | None = None,
+) -> list[int]:
+    """최초 유효 목록의 위치를 유지한다. 재시도 때 빠진 번호는 다른 기억에 주지 않는다."""
+    own_count = len(own_memories(usable))
+    if own_count == len(usable):
+        return list(range(len(usable)))
+    positions: Sequence[int] = range(len(usable))
+
+    async def messages():
+        nonlocal positions, own_count
+        allowed = await live.positions() if live else None
+        # MemoryInput은 지워지거나 만료된 기억을 다시 넣지 않는다.
+        if allowed is not None and len(allowed) < len(positions):
+            positions = [i for i in positions if i in allowed]
+            own_count = len(own_memories(usable[i] for i in positions))
+            if own_count == len(positions):
+                raise _SelectionNotNeeded(positions)
+        memories = []
+        for i in positions:
+            m = usable[i]
+            memories.append(
+                {"id": i + 1, "text": m.text, "source": m.source, "about_user": m.about_user}
+            )
+        request = {"goal": task.goal, "constraints": task.constraints, "memories": memories}
+        return [
+            SystemMessage(SELECT_PROMPT),
+            HumanMessage(json.dumps(request, ensure_ascii=False, separators=(",", ":"))),
+        ]
+
+    try:
+        selection = await gateway.structured(
+            role=ModelRole.MEMORY_SELECT,
+            schema=Selection,
+            model=model,
+            messages=messages if live else await messages(),
+            max_tokens=SELECT_MAX_TOKENS,
+            delays=throttle_delays,
+            budget=WaitBudget(verify_send=live.verify) if live else None,
+        )
+    except _SelectionNotNeeded as done:
+        return done.positions
 
     chosen = set(selection.ids)
-    memories = [m for i, m in enumerate(usable, 1) if i in chosen or (own and m.about_user)]
-    return Context(scope=task.scope, memories=memories)
+    return [i for i in positions if i + 1 in chosen or (own_count and usable[i].about_user)]

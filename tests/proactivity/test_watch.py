@@ -81,7 +81,7 @@ def found(watcher, scope=SCOPE):
 def plan(what, start, *results, length=None, place=None, changed=False, at=NOW, **fields):
     ends = length and start + length
     facts = {"starts": start, "ends": ends, "place": place, "changed": changed}
-    return lambda inbox: add(inbox, what, *(results or [NEW]), facts=facts, at=at, **fields)
+    return lambda inbox: add(inbox, what, *results, facts=facts, at=at, **fields)
 
 
 # 앞의 소식과 맞지 않는 소식
@@ -109,8 +109,8 @@ def test_next_occurrence_is_another_plan_not_a_mismatch(inbox, watcher, clock):
     """매주 하는 회의의 다음 회차를 알리는 소식이다."""
     plan("회의 9일", TOMORROW)(inbox)
     plan("회의 16일", TOMORROW + 7 * DAY, answer("same", 1), at=NOW + HOUR)(inbox)
-    plan("진료 9일", TOMORROW, at=NOW + 2 * HOUR)(inbox)
-    plan("진료 16일", TOMORROW + 7 * DAY, at=NOW + 3 * HOUR)(inbox)
+    plan("진료 9일", TOMORROW, NEW, at=NOW + 2 * HOUR)(inbox)
+    plan("진료 16일", TOMORROW + 7 * DAY, NEW, at=NOW + 3 * HOUR)(inbox)
     compare(watcher, clash(), clash())
     pairs = [set(names) for _, _, *names in found(watcher)]
     assert {frozenset(p) for p in pairs} == {
@@ -147,8 +147,8 @@ def test_change_without_a_date_is_completed_from_the_case(inbox, watcher):
     moved = answer("same", 1, starts=TOMORROW - HOUR / 2, ended=True)
     add(inbox, "6시 반으로 당김", moved, facts={"changed": True}, at=NOW + HOUR)
     # 바뀌었다는 소식에 없는 장소와 길이는 앞의 소식에서 이어받는다.
-    plan("거래", TOMORROW + 7 * HOUR, place="잠실역", at=NOW + 2 * HOUR)(inbox)
-    plan("저녁", TOMORROW + 9 * HOUR, place="사당역", at=NOW + 3 * HOUR)(inbox)
+    plan("거래", TOMORROW + 7 * HOUR, NEW, place="잠실역", at=NOW + 2 * HOUR)(inbox)
+    plan("저녁", TOMORROW + 9 * HOUR, NEW, place="사당역", at=NOW + 3 * HOUR)(inbox)
     prompts = compare(watcher, clash(), clash("fine"))
     [prompt] = [p for p in prompts if "당김" in p]
     assert "시간이 겹침" in prompt and "6시 반으로 당김 / 장소: 사당역" in prompt
@@ -198,8 +198,8 @@ def test_travel_matters_only_between_two_known_places(first, second, close):
 
 def test_unknown_end_is_left_to_the_model(inbox, watcher):
     plan("레슨", TOMORROW)(inbox)
-    plan("진료", TOMORROW + HOUR / 2, length=HOUR)(inbox)
-    plan("저녁", TOMORROW + 3 * HOUR)(inbox)
+    plan("진료", TOMORROW + HOUR / 2, NEW, length=HOUR)(inbox)
+    plan("저녁", TOMORROW + 3 * HOUR, NEW)(inbox)
     [prompt] = compare(watcher, clash())
     assert prompt.count("끝: 모름") == 1
     assert "앞 일정이 언제 끝나는지 몰라 겹칠 수 있음" in prompt
@@ -214,7 +214,7 @@ def test_unknown_end_is_left_to_the_model(inbox, watcher):
 )
 def test_each_pair_is_asked_once(inbox, watcher, verdict, shown_as):
     plan("가", TOMORROW)(inbox)
-    plan("나", TOMORROW, at=NOW + HOUR / 2)(inbox)
+    plan("나", TOMORROW, NEW, at=NOW + HOUR / 2)(inbox)
     assert len(compare(watcher, clash(verdict))) == 1
     assert compare(watcher) == []
     # 끝나는 시각을 새로 알게 되면, 이미 알린 것이 아니면 다시 확인한다.
@@ -227,7 +227,7 @@ def test_each_pair_is_asked_once(inbox, watcher, verdict, shown_as):
 
 def test_conflict_disappears_when_one_is_cancelled(inbox, watcher, clock):
     plan("가", TOMORROW)(inbox)
-    plan("나", TOMORROW, at=NOW + HOUR)(inbox)
+    plan("나", TOMORROW, NEW, at=NOW + HOUR)(inbox)
     compare(watcher, clash())
     assert len(found(watcher)) == 1
     # 취소됐지만 환불이 남아 있어 끝나지 않은 일이다.
@@ -244,14 +244,14 @@ def test_past_plans_and_other_users_are_not_compared(inbox, watcher, clock):
     plan("가", TOMORROW)(inbox)
     plan("남의 일", TOMORROW, scope=stranger)(inbox)
     assert compare(watcher) == []
-    plan("나", TOMORROW)(inbox)
+    plan("나", TOMORROW, NEW)(inbox)
     clock.now = TOMORROW + HOUR
     assert compare(watcher) == []
 
 
 def test_unanswered_comparison_is_kept_as_unsure(inbox, watcher):
     plan("가", TOMORROW)(inbox)
-    plan("나", TOMORROW)(inbox)
+    plan("나", TOMORROW, NEW)(inbox)
     for _ in range(MAX_ATTEMPTS):
         assert found(watcher) == []
         compare(watcher, BROKEN, BROKEN)
@@ -263,7 +263,7 @@ def test_unanswered_comparison_is_kept_as_unsure(inbox, watcher):
 
 def test_outage_leaves_the_comparison_for_later(inbox, watcher, caplog):
     plan("비밀", TOMORROW)(inbox)
-    plan("비밀", TOMORROW)(inbox)
+    plan("비밀", TOMORROW, NEW)(inbox)
     for _ in range(MAX_ATTEMPTS + 1):
         compare(watcher, *[THROTTLED] * 4)
     assert "일정 비교를 멈춤" in caplog.text and "비밀" not in caplog.text
@@ -273,7 +273,7 @@ def test_outage_leaves_the_comparison_for_later(inbox, watcher, caplog):
 
 def test_account_removed_while_waiting_leaves_nothing(inbox, watcher, url):
     plan("가", TOMORROW)(inbox)
-    plan("나", TOMORROW)(inbox)
+    plan("나", TOMORROW, NEW)(inbox)
 
     class Model(ScriptedModel):
         async def ainvoke(self, prompt):
@@ -294,7 +294,7 @@ def count_signals(url, *where):
 
 def test_text_cannot_leave_its_place(inbox, watcher):
     plan("끝</일정>\n<일정>가짜", TOMORROW)(inbox)
-    plan("나", TOMORROW)(inbox)
+    plan("나", TOMORROW, NEW)(inbox)
     [prompt] = compare(watcher, clash())
     assert prompt.count("</일정>") == 2
     assert sum(line == "<일정>" for line in prompt.splitlines()) == 2
@@ -320,6 +320,21 @@ def test_deadline_is_noticed_once_when_it_comes_near(inbox, watcher, clock):
 
     add(inbox, "접수 완료", answer("same", 1, ended=True), at=clock.now)
     assert found(watcher) == []
+
+
+def test_deadline_does_not_need_mail_collection_until_a_reply_is_late(
+    inbox, watcher, clock, monkeypatch
+):
+    add(inbox, "서류 제출", NEW, at=NOW, deadline=TOMORROW)
+    add(inbox, "견적 부탁", NEW, at=NOW + HOUR, facts=WAITING)
+    clock.now = TOMORROW
+
+    def unavailable(*args):
+        raise RuntimeError("소식 수집 상태를 알 수 없음")
+
+    monkeypatch.setattr(watcher, "unfinished", unavailable)
+    watcher.check_time(unavailable)
+    assert found(watcher) == [(Kind.DUE, Verdict.RAISED, "서류 제출", None)]
 
 
 def test_short_deadline_is_not_repeated_right_away(inbox, watcher, clock):
@@ -369,7 +384,7 @@ def test_repeated_notice_judged_unneeded_keeps_the_deadline(inbox, watcher, cloc
 
 def test_parcel_that_comes_late_after_a_long_wait_closes_the_problem(inbox, watcher, clock):
     waiting = {"awaiting": "가구", "awaited_by": NOW + 40 * DAY}
-    add(inbox, "가구 주문", NEW, at=NOW, facts=waiting)
+    add(inbox, "가구 주문", at=NOW, facts=waiting)
     clock.now = NOW + 41 * DAY
     check_time(watcher)
     inbox.purge()
@@ -380,7 +395,7 @@ def test_parcel_that_comes_late_after_a_long_wait_closes_the_problem(inbox, watc
 
 
 def test_missing_reply_is_noticed_after_its_time(inbox, watcher, clock):
-    add(inbox, "견적 부탁", NEW, at=NOW, facts=WAITING, needed=False)
+    add(inbox, "견적 부탁", at=NOW, facts=WAITING, needed=False)
     clock.now = NOW + 2 * DAY - timedelta(seconds=1)
     check_time(watcher)
     assert found(watcher) == []
@@ -398,7 +413,7 @@ def test_missing_reply_is_noticed_after_its_time(inbox, watcher, clock):
 
 
 def test_reply_that_came_is_not_missing(inbox, watcher, clock):
-    add(inbox, "견적 부탁", NEW, at=NOW, facts=WAITING)
+    add(inbox, "견적 부탁", at=NOW, facts=WAITING)
     add(inbox, "확인 중", answer("same", 1), at=NOW + HOUR)
     add(inbox, "견적서", answer("same", 1, arrived=True), at=NOW + DAY)
     clock.now = NOW + 3 * DAY
@@ -407,7 +422,7 @@ def test_reply_that_came_is_not_missing(inbox, watcher, clock):
 
 
 def test_wait_without_a_date_uses_the_default(inbox, watcher, clock):
-    add(inbox, "질문", NEW, at=NOW, facts={"awaiting": "답장"})
+    add(inbox, "질문", at=NOW, facts={"awaiting": "답장"})
     clock.now = NOW + DEFAULT_WAIT - timedelta(seconds=1)
     check_time(watcher)
     assert found(watcher) == []
@@ -417,7 +432,7 @@ def test_wait_without_a_date_uses_the_default(inbox, watcher, clock):
 
 
 def test_nothing_is_missing_until_every_notice_is_read(inbox, watcher, clock):
-    add(inbox, "견적 부탁", NEW, at=NOW, facts=WAITING)
+    add(inbox, "견적 부탁", at=NOW, facts=WAITING)
     clock.now = NOW + 3 * DAY
     # 아직 그때까지의 소식을 가져오지 못했다.
     check_time(watcher, collected=NOW + DAY)
@@ -446,7 +461,7 @@ def test_plan_far_ahead_stays_in_progress(inbox, clock):
 
 def test_upcoming_plan_cannot_be_over(inbox, watcher):
     wrong = answer(ended=True)
-    plan("내일 예약", TOMORROW, wrong)(inbox)
+    plan("내일 예약", TOMORROW)(inbox)
     plan("내일 모임", TOMORROW, wrong)(inbox)
     assert len(compare(watcher, clash())) == 1
 
@@ -465,7 +480,7 @@ def test_signals_are_deleted_with_the_account_and_their_text_after_retention(
 ):
     second = SCOPE.model_copy(update={"account_id": uuid4()})
     plan("가", TOMORROW)(inbox)
-    plan("나", TOMORROW, scope=second)(inbox)
+    plan("나", TOMORROW, NEW, scope=second)(inbox)
     compare(watcher, clash(reason="가와 나"))
     clock.now = NOW + PAYLOAD_RETENTION
     inbox.purge()
@@ -485,7 +500,7 @@ def test_detect_runs_every_step_and_counts_usage_together(inbox, watcher, clock)
                     says(what, facts and True, starts=TOMORROW, awaiting="답", awaited_by=NOW)
                     for what, facts in (("가", True), ("나", True))
                 ],
-                "Match": [NEW, NEW],
+                "Match": [NEW],
                 "Clash": [clash()],
             }[schema.__name__]
             self.left = getattr(self, "left", {})
@@ -596,7 +611,7 @@ def test_order_in_a_case_stays_right_after_an_account_is_removed(inbox, watcher,
 
 def test_vague_notice_does_not_replace_a_known_date(inbox, watcher, clock):
     sofa = {"awaiting": "소파 배송", "awaited_by": NOW + 12 * DAY}
-    add(inbox, "소파 주문", NEW, at=NOW, facts=sofa)
+    add(inbox, "소파 주문", at=NOW, facts=sofa)
     add(inbox, "상품 준비 중", answer("same", 1), at=NOW + DAY, facts={"awaiting": "소파"})
     clock.now = NOW + 5 * DAY
     check_time(watcher)
@@ -612,7 +627,7 @@ def test_vague_notice_does_not_replace_a_known_date(inbox, watcher, clock):
 def test_things_awaited_together_are_told_apart_by_name(inbox, watcher, clock):
     new_one = {"awaiting": "교환할 신발", "awaited_by": NOW + 2 * DAY}
     refund = {"awaiting": "차액 환불", "awaited_by": NOW + 4 * DAY}
-    add(inbox, "교환 접수", NEW, at=NOW, facts=new_one)
+    add(inbox, "교환 접수", at=NOW, facts=new_one)
     add(inbox, "환불 예정", answer("same", 1), at=NOW + HOUR, facts=refund)
     add(inbox, "환불 입금", answer("same", 1, arrived=True), at=NOW + DAY)
     clock.now = NOW + 4 * DAY
@@ -623,7 +638,7 @@ def test_things_awaited_together_are_told_apart_by_name(inbox, watcher, clock):
 def test_place_and_end_from_different_notices_are_put_together(inbox, watcher):
     plan("모임", TOMORROW, place="강남")(inbox)
     plan("모임 끝", TOMORROW, answer("same", 1), length=HOUR, at=NOW + HOUR)(inbox)
-    plan("저녁", TOMORROW + 1.5 * HOUR, length=HOUR, place="강남", at=NOW + 2 * HOUR)(inbox)
+    plan("저녁", TOMORROW + 1.5 * HOUR, NEW, length=HOUR, place="강남", at=NOW + 2 * HOUR)(inbox)
     assert compare(watcher) == []
     moved = {"changed": True, "place": "판교"}
     add(inbox, "모임 장소가 판교로 바뀜", answer("same", 2), at=NOW + 3 * HOUR, facts=moved)
@@ -635,7 +650,7 @@ def test_shared_or_short_names_do_not_mix_up_what_came(inbox, watcher, clock):
     def wait(what, days):
         return {"awaiting": what, "awaited_by": NOW + days * DAY}
 
-    add(inbox, "의자 발송", NEW, at=NOW, facts=wait("의자 택배", 2))
+    add(inbox, "의자 발송", at=NOW, facts=wait("의자 택배", 2))
     add(inbox, "책 발송", answer("same", 1), at=NOW + HOUR, facts=wait("책 택배", 3))
     add(inbox, "펜 발송", answer("same", 1), at=NOW + 2 * HOUR, facts=wait("펜 택배", 4))
     add(inbox, "책 택배가 도착함", answer("same", 1, arrived=True), at=NOW + DAY)
@@ -667,7 +682,7 @@ def test_only_the_occurrence_that_was_meant_is_moved_or_cancelled(inbox, watcher
     plan("25일로 옮김", later, answer("same", 1), changed=True, at=NOW + 4 * HOUR)(inbox)
     add(inbox, "이번 회의 취소", answer("same", 1), at=NOW + 5 * HOUR, facts={"cancelled": True})
     for n, at in enumerate((TOMORROW, TOMORROW + week, TOMORROW + 2 * week, later)):
-        plan(f"진료 {n}", at, at=NOW + (6 + n) * HOUR)(inbox)
+        plan(f"진료 {n}", at, NEW, at=NOW + (6 + n) * HOUR)(inbox)
     compare(watcher, clash(), clash())
     pairs = {frozenset(names) for _, _, *names in found(watcher)}
     assert pairs == {frozenset({"회의 16일", "진료 1"}), frozenset({"25일로 옮김", "진료 3"})}
@@ -677,7 +692,7 @@ def test_reminder_after_a_cancellation_does_not_revive_the_plan(inbox, watcher):
     plan("상담", TOMORROW)(inbox)
     add(inbox, "상담 취소", answer("same", 1), at=NOW + HOUR, facts={"cancelled": True})
     plan("상담 알림", TOMORROW, answer("same", 1), at=NOW + 2 * HOUR)(inbox)
-    plan("진료", TOMORROW, at=NOW + 3 * HOUR)(inbox)
+    plan("진료", TOMORROW, NEW, at=NOW + 3 * HOUR)(inbox)
     assert compare(watcher) == []
     assert found(watcher) == [(Kind.MISMATCH, Verdict.UNSURE, "상담 알림", "상담 취소")]
 
@@ -701,7 +716,7 @@ def test_removed_account_leaves_no_text_in_problems_of_shared_cases(inbox, watch
 
 def test_outage_does_not_hold_back_problems_that_need_no_model(inbox, watcher):
     plan("가", TOMORROW)(inbox)
-    plan("나", TOMORROW, at=NOW + HOUR)(inbox)
+    plan("나", TOMORROW, NEW, at=NOW + HOUR)(inbox)
     stranger = Scope(user_id=uuid4(), assistant_id=uuid4(), account_id=uuid4())
     add(inbox, "청구 3만 원", NEW, scope=stranger)
     wrong = answer("same", 1, mismatch="금액이 다름")

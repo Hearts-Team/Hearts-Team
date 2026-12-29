@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field, ValidationError, create_model
 from app.contracts import AgentEventType, Task, ToolOutcome
 from app.contracts.interfaces import Arguments, StepDriver, StepSpec, StepStop, ToolSpec
 from app.core.usage import active_usage, using
+from app.memory.evidence import MemoryInput
 
 from .state import AgentState, StepState
 from .trace import RunTrace
@@ -60,6 +61,7 @@ async def _call_tool(
     execute: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     *,
     specs: dict[str, ToolSpec],
+    memory: MemoryInput | None,
 ) -> ToolMessage | Command:
     """인자가 틀린 조회는 실행하지 않고 모델이 고쳐 다시 요청하게 한다. 도구 안의 실패와 구분한다."""
     if request.tool is None:
@@ -76,6 +78,8 @@ async def _call_tool(
     trace.raise_if_stopped()
     # ToolNode의 주입·검증 과정에서 모델 메시지와 체크포인트의 인자가 바뀌지 않게 한다.
     execution = request.override(tool_call=deepcopy(request.tool_call))
+    if memory:
+        await memory.require_original()
     result = await trace.invoke_tool(request.tool.name, execute(execution))
     if isinstance(result, ToolMessage) and isinstance(result.artifact, ToolOutcome):
         # 분류는 이벤트에 기록했다. 체크포인트에 사용자 정의 열거형을 저장하지 않는다.
@@ -124,13 +128,21 @@ def pending_calls(state: AgentState) -> list[ToolCall]:
     return []
 
 
+def add_leaf(builder: StateGraph, name: str, action: Callable) -> None:
+    """하위 그래프가 없는 실행 노드만 등록한다. 중첩 그래프는 add_node로 직접 등록한다."""
+    # LangGraph 1.3.5는 하위 그래프를 찾으려고 함수의 바이트코드를 매번 읽는다.
+    # partial은 실행별 바인딩과 인자 주입을 유지하면서 이 탐색을 건너뛴다.
+    builder.add_node(name, partial(action), input_schema=AgentState)
+
+
 class ToolDispatcher:
-    def __init__(self, specs: dict[str, ToolSpec]):
+    def __init__(self, specs: dict[str, ToolSpec], *, memory: MemoryInput | None = None):
         self.specs = specs
+        self.memory = memory
         self.plain = ToolNode(
             [s.tool for s in specs.values() if not s.needs_approval and s.stepper is None],
             handle_tool_errors="도구 실행 실패",
-            awrap_tool_call=partial(_call_tool, specs=specs),
+            awrap_tool_call=partial(_call_tool, specs=specs, memory=memory),
         )
         longest = max((s.stepper.max_steps for s in specs.values() if s.stepper), default=0)
         # 등록, 행동당 계획·실행, 종료 판단, 복원 시 재관찰 분기.
@@ -138,9 +150,9 @@ class ToolDispatcher:
 
     def register(self, builder: StateGraph, destination: str) -> None:
         # 기존 체크포인트의 next=tools도 같은 경로에서 처리한다.
-        builder.add_node("tools", self.dispatch)
-        builder.add_node("step_plan", self.plan)
-        builder.add_node("step_execute", self.execute)
+        add_leaf(builder, "tools", self.dispatch)
+        add_leaf(builder, "step_plan", self.plan)
+        add_leaf(builder, "step_execute", self.execute)
         for node in ("tools", "step_plan", "step_execute"):
             builder.add_conditional_edges(
                 node,
@@ -174,6 +186,12 @@ class ToolDispatcher:
             if isinstance(state["messages"][-1], AIMessage) and all(
                 c["name"] in self.plain.tools_by_name for c in pending
             ):
+                if self.memory:
+                    state = {
+                        k: v
+                        for k, v in state.items()
+                        if k not in ("memory_evidence", "typed_answer")
+                    }
                 result = await self.plain.ainvoke(state, config)
             else:
                 # 혼합 요청에서 완료된 도구가 다시 실행되지 않도록 한 건만 넘긴다.
@@ -192,6 +210,8 @@ class ToolDispatcher:
             model_calls=0,
             reopened=False,
         )
+        if self.memory:
+            await self.memory.require_original()
         result = await self.start(call, step, runtime.context, spec.stepper)
         return runtime.context.with_progress(result)
 
@@ -250,6 +270,8 @@ class ToolDispatcher:
 
     async def advance(self, state: AgentState, trace: RunTrace, *, execute: bool):
         trace.raise_if_stopped()
+        if self.memory:
+            await self.memory.require_original()
         call = pending_calls(state)[0]
         step = state["step"]
         spec = self.specs.get(call["name"])

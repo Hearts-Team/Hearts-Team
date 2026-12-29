@@ -1,20 +1,71 @@
 """인증된 사용자의 원본 참조와 승인에 필요한 구간만 보관한다."""
 
 from datetime import datetime, timedelta
-from uuid import UUID
+from random import uniform
+from uuid import UUID, uuid4
 
 import sqlalchemy as sa
 from pydantic import AwareDatetime
 
-from app.contracts import Scope, TimeWindow
+from app.contracts import NotificationFacts, Scope, TimeWindow
 from app.contracts._base import Contract
 
-from .store import Store, _owned, _owner, accepted_devices, devices, proposals, pushes, receipts
+from .store import (
+    CLAIM_TIME,
+    Device,
+    Store,
+    StoredPush,
+    _insert,
+    _owned,
+    _owner,
+    accepted_devices,
+    device_claims,
+    devices,
+    proposals,
+    pushes,
+    receipts,
+)
+
+# 장애가 끝난 뒤에도 이보다 오래 기다리지 않는다.
+_LONGEST_WAIT = timedelta(minutes=30)
+
+
+def _wait(elapsed: timedelta, least: timedelta, after: timedelta | None) -> timedelta:
+    """알림을 맡은 뒤 지난 시간만큼 더 기다려 간격을 두 배씩 늘린다.
+
+    시도 횟수를 저장하지 않아도 되고 서버를 다시 켜도 간격이 처음으로 돌아가지 않는다.
+    """
+    wait = min(max(least, elapsed), _LONGEST_WAIT) if after is None else max(after, CLAIM_TIME)
+    # 장애가 끝났을 때 여러 기기의 요청이 한꺼번에 몰리지 않게 한다.
+    return wait * uniform(1, 1.25)
+
+
+def _push_key(item: StoredPush):
+    return _owner(item.scope) | {
+        "kind": item.push.kind,
+        "reference_id": item.push.reference_id,
+        "result_version": item.result_version or 0,
+    }
+
+
+def _registered(scope: Scope, device: Device):
+    return sa.and_(
+        _owned(devices, scope),
+        devices.c.device_id == device.device_id,
+        devices.c.platform == device.platform,
+        devices.c.push_token == device.push_token,
+    )
 
 
 class Periods(Contract, frozen=True):
     original: TimeWindow | None
+    # 문의할 구간. 비어 있으면 문의처를 모르는 채 알림의 글만 읽은 접수다.
     windows: tuple[TimeWindow, ...]
+    # 그 글에서 뽑은 업무명과 시각. 글 자체는 저장하지 않는다. 지킬 시각이 없었으면 비어 있다.
+    facts: NotificationFacts | None = None
+
+    def saved(self) -> dict:
+        return self.model_dump(mode="json", exclude_defaults=True)
 
 
 class Receipt(Contract, frozen=True):
@@ -40,7 +91,7 @@ def _pending():
 class BookingStore(Store):
     def check_setup(self) -> None:
         with self._engine.connect() as conn:
-            for table in (receipts, devices, accepted_devices, proposals, pushes):
+            for table in (receipts, devices, accepted_devices, device_claims, proposals, pushes):
                 conn.execute(sa.select(table).limit(0))
                 if conn.dialect.name == "postgresql":
                     for privilege in ("INSERT", "UPDATE", "DELETE"):
@@ -48,17 +99,6 @@ class BookingStore(Store):
                             sa.select(sa.func.has_table_privilege(table.name, privilege))
                         ):
                             raise sa.exc.SQLAlchemyError("예약 저장소 권한을 확인하세요.")
-
-    def registered(self, owner: Scope, device_id: UUID) -> bool:
-        with self._engine.connect() as conn:
-            return (
-                conn.scalar(
-                    sa.select(devices.c.device_id).where(
-                        _owned(devices, owner), devices.c.device_id == device_id
-                    )
-                )
-                is not None
-            )
 
     def receive(
         self, owner: Scope, notification_id: UUID, items: tuple[Receipt, ...] = ()
@@ -80,7 +120,7 @@ class BookingStore(Store):
                 values = item.model_dump(exclude={"periods"})
                 conn.execute(
                     receipts.insert().values(
-                        **_owner(owner), **values, periods=item.periods.model_dump(mode="json")
+                        **_owner(owner), **values, periods=item.periods.saved()
                     )
                 )
             return list(items)
@@ -102,7 +142,7 @@ class BookingStore(Store):
                         receipts.c.review_at == item.review_at,
                         ~offered,
                     )
-                    .values(periods=periods.model_dump(mode="json"))
+                    .values(periods=periods.saved())
                 ).rowcount
                 == 1
             )
@@ -164,6 +204,106 @@ class BookingStore(Store):
         with self._engine.connect() as conn:
             return conn.execute(query.order_by(p.proposal_id)).mappings().all()
 
+    def claim(self, item: StoredPush, device: Device) -> tuple[UUID, datetime] | None:
+        """전송 직전의 등록과 접수 상태를 확인한다. 전송 중에는 DB 잠금을 잡지 않는다."""
+        with self._turn(item.scope) as conn:
+            now = self._now()
+            if item.push.expires_at <= now:
+                return None
+            push_key = _push_key(item)
+            key = push_key | {"device_id": device.device_id}
+            accepted = sa.select(accepted_devices.c.device_id).filter_by(**key).exists()
+            pending = sa.select(pushes.c.reference_id).filter_by(**push_key, sent_at=None).exists()
+            ready = sa.select(devices.c.device_id).where(
+                _registered(item.scope, device), pending, ~accepted
+            )
+            if conn.scalar(ready) is None:
+                return None
+            attempt, retry_at = uuid4(), min(now + CLAIM_TIME, item.push.expires_at)
+            # 만료된 시도만 교체한다. 두 워커가 같은 기기로 동시에 전송할 수 없다.
+            taken = conn.scalar(
+                _insert(conn, device_claims)
+                .values(**key, attempt=attempt, retry_at=retry_at)
+                .on_conflict_do_update(
+                    index_elements=list(device_claims.primary_key),
+                    set_={"attempt": attempt, "retry_at": retry_at},
+                    where=device_claims.c.retry_at <= now,
+                )
+                .returning(device_claims.c.attempt)
+            )
+            return (attempt, retry_at) if taken else None
+
+    def finish_delivery(
+        self,
+        item: StoredPush,
+        device: Device,
+        attempt: UUID,
+        outcome: str,
+        *,
+        least: timedelta = CLAIM_TIME,
+        after: timedelta | None = None,
+    ) -> None:
+        """접수와 시도 해제를 같이 확정한다. 뒤늦은 응답은 다음 시도를 건드리지 않는다."""
+        with self._turn(item.scope) as conn:
+            current = sa.select(devices.c.device_id).where(_registered(item.scope, device))
+            # 보내는 동안 토큰이 바뀌었으면 미루지 않고 아래에서 맡은 표시를 지운다.
+            if outcome in ("retry", "rejected") and conn.scalar(current) is not None:
+                # 맡은 표시를 다음 시도까지 남긴다. 거절된 알림은 만료될 때까지 다시 맡지 못한다.
+                retry_at = item.push.expires_at
+                if outcome == "retry":
+                    now = self._now()
+                    accepted_at = conn.scalar(
+                        sa.select(pushes.c.accepted_at).filter_by(**_push_key(item))
+                    )
+                    # 전송처가 정한 대기가 아무리 길어도 만료까지만 더한다. 먼 날짜를 더하면 오류가 난다.
+                    wait = min(_wait(now - accepted_at, least, after), retry_at - now)
+                    retry_at = now + wait
+                conn.execute(
+                    device_claims.update()
+                    .where(device_claims.c.attempt == attempt)
+                    .values(retry_at=retry_at)
+                )
+                return
+            claimed = (
+                conn.execute(
+                    device_claims.delete()
+                    .where(device_claims.c.attempt == attempt)
+                    .returning(*device_claims.primary_key)
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if claimed is None or item.push.expires_at <= self._now():
+                return
+            if outcome == "accepted":
+                conn.execute(
+                    _insert(conn, accepted_devices)
+                    .values(**claimed, expires_at=item.push.expires_at)
+                    .on_conflict_do_nothing()
+                )
+            elif outcome == "invalid":
+                # 새로 등록한 토큰은 이전 토큰의 영구 거절로 지우지 않는다.
+                conn.execute(
+                    devices.update().where(_registered(item.scope, device)).values(push_token=None)
+                )
+
+    def mark_delivered(self, item: StoredPush) -> None:
+        """전송 도중 추가된 기기까지 모두 접수한 경우에만 대기열에서 뺀다."""
+        key = _push_key(item)
+        registered = sa.select(devices.c.device_id).where(
+            _owned(devices, item.scope), devices.c.push_token.is_not(None)
+        )
+        accepted = sa.select(accepted_devices.c.device_id).filter_by(**key)
+        missing = registered.where(devices.c.device_id.not_in(accepted))
+        with self._turn(item.scope) as conn:
+            now = self._now()
+            conn.execute(
+                pushes.update()
+                .filter_by(**key, sent_at=None)
+                .where(pushes.c.expires_at > now, registered.exists(), ~missing.exists())
+                .values(sent_at=now)
+            )
+
     def cleanup(self) -> None:
         now = self._now()
         with self._engine.begin() as conn:
@@ -180,5 +320,6 @@ class BookingStore(Store):
             )
             conn.execute(proposals.delete().where(old, proposals.c.reference_until <= now))
             conn.execute(receipts.delete().where(receipts.c.expires_at <= now))
+            conn.execute(device_claims.delete().where(device_claims.c.retry_at <= now))
             conn.execute(accepted_devices.delete().where(accepted_devices.c.expires_at <= now))
             conn.execute(pushes.delete().where(pushes.c.expires_at <= now - timedelta(hours=2)))

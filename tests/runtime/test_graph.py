@@ -313,6 +313,47 @@ def test_concurrent_runs_of_same_task_have_isolated_traces(task):
         assert events[-1].model_calls == 1
 
 
+def test_concurrent_runtimes_isolate_models_tools_and_checkpoints(task):
+    run_id = uuid4()
+    both_reading = asyncio.Barrier(2)
+    other = task.model_copy(update={"task_id": uuid4(), "scope": new_scope()})
+    cases = [
+        (task, "a", "14시 면접", "면접은 두 시입니다."),
+        (other, "b", "16시 회의", "회의는 네 시입니다."),
+    ]
+
+    async def run_one(current, call_id, entry, answer):
+        @tool("read_calendar")
+        async def calendar() -> str:
+            """현재 사용자의 가상 일정을 읽는다."""
+            await both_reading.wait()
+            return entry
+
+        model = model_with(lookup(call_id), AIMessage(content=answer))
+        saver = InMemorySaver()
+        runtime = AgentRuntime(
+            model, tools=[ToolSpec(tool=calendar, needs_approval=False)], checkpointer=saver
+        )
+        result = await runtime.run(current, run_id=run_id)
+        assert result.status == TaskStatus.COMPLETED and result.message == answer
+        return model, saver
+
+    async def run_both():
+        async with asyncio.timeout(5):
+            return await asyncio.gather(*(run_one(*case) for case in cases))
+
+    results = asyncio.run(run_both())
+    for (_, call_id, entry, answer), (model, saver) in zip(cases, results, strict=True):
+        checkpoint = saver.get({"configurable": {"thread_id": str(run_id)}})
+        assert checkpoint is not None
+        saved = checkpoint["channel_values"]["messages"]
+        assert saved[-1].text == answer
+        for messages in (model.ainvoke.await_args.args[0], saved):
+            assert [(m.tool_call_id, m.text) for m in messages if isinstance(m, ToolMessage)] == [
+                (call_id, entry)
+            ]
+
+
 def test_failed_model_and_observer_keep_exception_text_private(task, caplog):
     events = []
     runtime = AgentRuntime(model_with(RuntimeError("private-model"), AIMessage(content="완료")))

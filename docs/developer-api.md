@@ -33,7 +33,7 @@
 HEARTS_API_KEY=
 ```
 
-첫 명령은 인증만 확인한다. 두 번째는 서버의 기본 모델로 개인 일정을 조회한다.
+첫 명령은 인증만 확인한다. 두 번째는 서버의 기본 설정으로 개인 일정을 조회한다.
 질문을 넣고 `--mock`을 생략하면 서버 기본 모델의 추론 비용이 발생할 수 있다.
 
 ```bash
@@ -54,7 +54,7 @@ uv run --locked python -m examples.hearts_api "오늘 내 일정을 알려줘."
 입력 대기 시 예제는 구독만 종료한다. 실행을 취소하거나 자동 승인하지 않는다.
 답변이나 결정을 보낸 뒤에는 같은 실행을 다시 조회한다.
 
-다음 Python 예제도 서버 모델을 호출한다. 질문과 일정 조회 결과가 모델 제공자에게 전송되고 비용이 발생할 수 있다.
+다음 Python 예제도 [자동 선택 조건](development.md#자동-선택)에 따라 서버에서 직접 답하거나 모델을 호출한다. 모델이 조회하면 질문과 일정 조회 결과가 모델 제공자에게 전송되고 비용이 발생할 수 있다.
 
 ```python
 from uuid import uuid4
@@ -135,7 +135,7 @@ with hearts_client() as client:
 ## 호출 예시
 
 Postman에서는 Authorization의 API Key 유형에 이름 `X-API-Key`를 지정하고 Header에 추가한다.
-다음 Bash 예시는 키를 화면이나 명령 기록에 남기지 않고 서버의 기본 모델로 일정을 조회한다. 모델 호출에는 비용이 발생할 수 있다.
+다음 Bash 예시는 키를 화면이나 명령 기록에 남기지 않고 서버의 기본 설정으로 일정을 조회한다. 모델 호출에는 비용이 발생할 수 있다.
 
 ```bash
 base=https://192.0.2.10  # 공용 서버 주소로 교체
@@ -254,6 +254,7 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
 
 - 앱은 받은 `api_key`를 기기의 안전한 저장소(iOS Keychain, Android Keystore)에 두고 이후 요청에 `X-API-Key`로 보낸다. 키는 30일 뒤 만료되며 그때 다시 Google로 로그인한다.
 - 활성 키가 5개인 상태에서 다시 로그인하면 그 소유자의 가장 오래된 키를 폐기하고 새 키를 준다.
+- 키를 새로 받아도 `GET /api/config`의 `user_id`는 같다. 앱은 이 값으로 기기에 저장한 설정을 이어 쓴다.
 - 서버 설정(`/opt/hearts/.env`):
   - `HEARTS_GOOGLE_CLIENT_IDS`: Google Cloud `hearts-dev`의 iOS 클라이언트 ID와 웹 클라이언트 ID(쉼표 구분). Android 앱의 ID 토큰은 앱에 넣은 웹 클라이언트 ID를 `aud`로 쓰므로, Android 클라이언트(패키지 이름·SHA-1 등록용) ID는 넣지 않아도 된다.
   - `HEARTS_GOOGLE_LOGIN_ALLOW`: `이메일=키 소유자 이름` 목록(쉼표 구분). 소유자 이름은 관리자가 발급하던 이름과 같게 두어야 같은 실행 기록을 본다.

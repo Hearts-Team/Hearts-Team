@@ -21,7 +21,7 @@ from app.contracts import (
     ProposalCheck,
     Scope,
 )
-from app.contracts.booking import DisclosurePermission
+from app.contracts.booking import DisclosurePermission, TargetRefs
 from app.contracts.interfaces import (
     BookingCalendar,
     BookingPhone,
@@ -44,6 +44,7 @@ from .checkpoint import Storage
 from .checks import (
     READ_TIMEOUT_SECONDS,
     ApprovalCandidate,
+    CheckContext,
     CheckLimits,
     ProposalNotRegistered,
     read_deadline,
@@ -84,6 +85,7 @@ class CheckInputs:
     permissions: Callable[[], tuple[DisclosurePermission, ...]]
     limits: CheckLimits
     current: Callable[[], Awaitable[bool]] | None = None
+    inquiry_target: Callable[[CheckContext], TargetRefs | None] | None = None
 
     def __post_init__(self):
         # 원인 대조는 실행의 한도 비교보다 먼저 이뤄질 수 있다.
@@ -966,9 +968,25 @@ class CheckRequests:
             task = self._holds.get(run.id)
             if task and not task.done() and not task.cancelling():
                 task.cancel()
-        if basis is None:
-            return None
         state = run.check
+        if basis is None or state is None:
+            return None
+        # 최초 보류를 직접 마친 실행만 허용한다. 복원·보류 대조·질문·폐기 후에는 다시 주지 않는다.
+        inquiry_target = None
+        if (
+            inputs.inquiry_target
+            and not run.restored
+            and run.mode != "mock"
+            and run.routes.automatic
+            and state.supports_v2
+            and state.hold_pending
+            and basis.hold_state == "clear"
+            and not state.discards
+            and not state.execution
+            and self.registry
+            and self.registry.lookup(state.scope, state.proposal_id) is inputs
+        ):
+            inquiry_target = inputs.inquiry_target
 
         def remember(operation_id: UUID, candidate: ApprovalCandidate):
             if candidate.context.run_id != run.id or candidate.operation_id != operation_id:
@@ -989,5 +1007,6 @@ class CheckRequests:
             findings=findings,
             supports_v2=state.supports_v2,
             selection=state.selection,
+            inquiry_target=inquiry_target,
             accepted_basis=basis.model_copy(update={"hold_state": "clear"}),
         )

@@ -4,8 +4,9 @@ import asyncio
 import logging
 import sqlite3
 from datetime import datetime, timedelta
+from threading import Event
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import httpx
@@ -15,7 +16,13 @@ from langchain_core.messages import HumanMessage
 from openai import APITimeoutError, InternalServerError
 
 from app.core import budget, gateway, throttling
-from app.core.bedrock_limiter import BedrockQueueTimeout, shared_limiter
+from app.core.bedrock_limiter import (
+    BedrockQueueTimeout,
+    EvidenceChanged,
+    WaitBudget,
+    shared_limiter,
+    verify_evidence,
+)
 from app.core.budget import BudgetExceeded, Reservation
 from app.core.config import LUNA_MODEL_ID, OPENAI_MODEL_ID, ModelRole, ModelRoutes
 from app.core.pricing import PRICES
@@ -195,12 +202,24 @@ def test_long_context_uses_each_requests_size_and_scales_cached_input():
     assert summary.estimated_cost_usd == 0.0813477
 
 
-def test_parallel_memory_calls_share_the_run_but_have_separate_roles(ledger):
-    tracker = UsageTracker()
+@pytest.fixture
+def auto_tracker(monkeypatch):
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    return UsageTracker(routes=ModelRoutes.load("openai"))
+
+
+def test_parallel_memory_calls_share_the_run_but_have_separate_roles(
+    ledger, auto_tracker, monkeypatch
+):
+    tracker = auto_tracker
+    build = Mock(return_value=MODEL)
+    monkeypatch.setattr(gateway, "build", build)
 
     async def request(role, barrier):
         with gateway.step(role, tracker):
-            async with transmission(MODEL, [], {}) as (_, response):
+            client = await gateway.resolve(role)
+            async with transmission(client, [], {}) as (_, response):
                 await asyncio.wait_for(barrier.wait(), timeout=3)
                 response.observe(
                     SimpleNamespace(usage_metadata={"input_tokens": 10, "output_tokens": 2})
@@ -213,11 +232,94 @@ def test_parallel_memory_calls_share_the_run_but_have_separate_roles(ledger):
         )
 
     asyncio.run(run())
+    build.assert_called_once()
     summary = UsageTracker(tracker.snapshot()).summary()
     assert summary.total_requests == summary.memory_calls == 2
     assert summary.retries == summary.agent_calls == 0
     assert {row.role for row in summary.roles} == {"memory_select", "memory_extract"}
     assert balances(ledger)[f"run:{tracker.run_id}"] == 40000
+
+
+@pytest.mark.parametrize("cancelled", [0, 1], ids=["creator", "waiter"])
+def test_cancelled_resolver_leaves_shared_build_and_other_keys_independent(
+    auto_tracker, monkeypatch, cancelled
+):
+    async def run():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = Event()
+        other = object()
+
+        def build(role, routes):
+            if role == ModelRole.CHAT:
+                return other
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(timeout=3)
+            return MODEL
+
+        factory = Mock(side_effect=build)
+        monkeypatch.setattr(gateway, "build", factory)
+        with gateway.step(ModelRole.MEMORY_SELECT, auto_tracker):
+            calls = [
+                asyncio.create_task(gateway.resolve(role))
+                for role in (ModelRole.MEMORY_SELECT, ModelRole.MEMORY_EXTRACT)
+            ]
+            try:
+                await asyncio.wait_for(started.wait(), timeout=3)
+                calls[cancelled].cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await calls[cancelled]
+                assert await asyncio.wait_for(gateway.resolve(ModelRole.CHAT), timeout=2) is other
+            finally:
+                release.set()
+            assert await calls[1 - cancelled] is MODEL
+            assert await gateway.resolve(ModelRole.MEMORY_SELECT) is MODEL
+            assert factory.call_count == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
+def test_failed_client_build_reaches_both_callers_and_allows_retry(
+    auto_tracker, monkeypatch, failure
+):
+    build = Mock(side_effect=[failure(), MODEL])
+    monkeypatch.setattr(gateway, "build", build)
+
+    async def run():
+        with gateway.step(ModelRole.MEMORY_SELECT, auto_tracker):
+            results = await asyncio.gather(
+                gateway.resolve(ModelRole.MEMORY_SELECT),
+                gateway.resolve(ModelRole.MEMORY_EXTRACT),
+                return_exceptions=True,
+            )
+            assert all(isinstance(result, failure) for result in results)
+            assert await gateway.resolve(ModelRole.MEMORY_EXTRACT) is MODEL
+            assert build.call_count == 2
+
+    asyncio.run(run())
+
+
+def test_clients_do_not_cross_restore_or_event_loops(auto_tracker, monkeypatch):
+    monkeypatch.setattr(gateway, "build", lambda role, routes: object())
+
+    async def resolve(tracker):
+        with gateway.step(ModelRole.MEMORY_SELECT, tracker):
+            client = await gateway.resolve(ModelRole.MEMORY_SELECT)
+            assert await gateway.resolve(ModelRole.MEMORY_EXTRACT, MODEL) is MODEL
+            assert await gateway.resolve(ModelRole.MEMORY_EXTRACT) is client
+            return client
+
+    async def run():
+        first = await resolve(auto_tracker)
+        resumed = UsageTracker(
+            auto_tracker.snapshot(), run_id=auto_tracker.run_id, routes=auto_tracker.routes
+        )
+        assert await resolve(resumed) is not first
+        return first
+
+    first = asyncio.run(run())
+    assert asyncio.run(resolve(auto_tracker)) is not first
 
 
 def test_bedrock_wrapped_throttle_obeys_retry_after_and_keeps_the_shared_limit():
@@ -278,6 +380,52 @@ def test_structured_retry_stops_at_the_failure_limit(monkeypatch, error, attempt
     assert wait.await_count == attempts - 1
 
 
+@pytest.mark.parametrize("fixed", [False, True])
+@pytest.mark.parametrize("moment", ["before_send", "first_chunk", "end", "empty_end"])
+def test_stream_rebuilds_only_an_unsent_request(moment, fixed):
+    """전송 전에 근거가 줄면 새 입력으로 보낸다. 발화를 시작한 답은 반복하지 않는다."""
+    from langchain_core.messages import AIMessageChunk
+
+    evidence, sent, received = ["X", "Y"], [], []
+    checked = 0
+
+    async def verify():
+        nonlocal checked
+        checked += 1
+        if checked == {"before_send": 1, "first_chunk": 2, "end": 3, "empty_end": 2}[moment]:
+            evidence.remove("X")
+            raise EvidenceChanged
+
+    async def messages():
+        return list(evidence)
+
+    class Queued:
+        async def astream(self, request):
+            await verify_evidence()  # transmission이 SDK 호출 직전에 하는 확인
+            sent.append(request)
+            if moment != "empty_end":
+                yield AIMessageChunk(content="답")
+
+    async def run():
+        await gateway.stream(
+            role=ModelRole.ANSWER,
+            model=Queued(),
+            messages=["X", "Y"] if fixed else messages,
+            on_chunk=received.append,
+            delays=(0,),
+            budget=WaitBudget(verify_send=verify),
+        )
+
+    if moment == "before_send" and not fixed:
+        asyncio.run(run())
+        assert sent == [["Y"]] and len(received) == 1
+    else:
+        with pytest.raises(EvidenceChanged):
+            asyncio.run(run())
+        assert sent == ([] if moment == "before_send" else [["X", "Y"]])
+        assert len(received) == (moment == "end")
+
+
 def test_openai_stream_does_not_retry_after_first_chunk():
     from langchain_core.messages import AIMessageChunk
 
@@ -304,3 +452,14 @@ def test_openai_stream_does_not_retry_after_first_chunk():
             )
         )
     assert len(received) == 1
+
+
+def test_notices_are_read_by_the_main_model_not_the_mail_model(monkeypatch):
+    """알림의 내용을 받는 업체가 대화 모델과 같아야 한다."""
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    for choice in ("openai", "auto"):
+        monkeypatch.setenv("HEARTS_MAIN_MODEL", choice)
+        routes = ModelRoutes.load("openai")
+        assert routes.select(ModelRole.NOTICE_READ) == OPENAI_MODEL_ID
+        assert routes.uses_openai(ModelRole.NOTICE_READ)
+        assert not routes.uses_openai(ModelRole.MAIL_CLASSIFY)

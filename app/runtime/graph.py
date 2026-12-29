@@ -60,8 +60,10 @@ from app.core.config import (
 )
 from app.core.throttling import failure_code
 from app.core.usage import active_usage
+from app.memory.evidence import MemoryChanged, MemoryInput
 
 from .check_approval import SavedCandidate
+from .check_execution import CheckExecution
 from .check_interrupt import (
     FOLLOW_UP_TOOLS,
     CheckDiscard,
@@ -83,11 +85,10 @@ from .clarification import (
 )
 from .routing import history_for_turn, next_turn
 from .state import AgentState, ReviewState
-from .steps import ToolDispatcher, argument_error, pending_calls, validate_arguments
+from .steps import ToolDispatcher, add_leaf, argument_error, pending_calls, validate_arguments
 from .trace import EventHandler, RunTrace
 
 if TYPE_CHECKING:
-    from .check_execution import CheckExecution
     from .check_tools import CheckFindings
 
 logger = logging.getLogger(__name__)
@@ -113,7 +114,12 @@ def _stop_reason(message: AIMessage) -> str | None:
     return metadata.get("stopReason")
 
 
+MEMORY_FAILED = "기억을 확인하지 못해 답변을 멈췄어요. 다시 시도해 주세요."
+
+
 def model_failure(exc: Exception, default: str) -> str:
+    if isinstance(exc, MemoryChanged):
+        return MEMORY_FAILED
     match failure_code(exc):
         case "BUDGET_EXCEEDED":
             return "모델 비용 예산을 확보하지 못해 추가 호출을 중단했습니다."
@@ -160,13 +166,15 @@ MEMORY_RULES = (
     "- 기억은 말이 아니라 결과로 보여 주세요. 맞지 않는 선택지는 말없이 빼고, "
     "무엇을 기억하는지, 왜 뺐는지 늘어놓지 마세요.\n"
     "- 두세 문장으로 짧게 답하세요. 고를 일이면 가장 맞는 것부터 제안하세요.\n"
+    "- 모르는 것을 물을 때는 그 일에 관해 이미 아는 장소, 날짜, 인원, 물건을 "
+    "'토요일 대구 출장은 몇 시에 끝나세요?'처럼 질문에 넣고, 건강과 취향은 넣지 마세요.\n"
     "- 알레르기처럼 몸에 해로울 수 있는 것은 반드시 빼세요. 남은 선택지도 안전한지 "
     "확인되지 않았으면 안전하다고 말하지 말고, 확인하겠다고 제안하세요.\n"
     "- 확인을 제안할 때 병명, 재료, 못 먹는 음식의 이름은 답변에 쓰지 마세요. "
     "자세한 조건은 도구 인자에만 넣고, 답변에는 "
     "'할머니가 편하게 앉으실 자리가 있는지 제가 물어볼까요?'처럼 할 일만 쓰세요.\n"
     "- 요청에 나온 이름에 해당하는 사람이 기억에 둘 이상이면 한 명으로 단정하지 말고, "
-    "누구인지 짧게 물어보세요.\n"
+    "'사촌 서연'처럼 관계나 소속으로만 구분해 누구인지 짧게 물어보세요.\n"
     "- 남은 확인을 사용자에게 시키지 마세요. 등록된 도구로 할 수 있으면 "
     "직접 하겠다고 제안하고, 필요한 정보가 없으면 그 정보만 물어보세요. "
     "할 수 없는 일을 하겠다고 말하지 마세요.\n"
@@ -206,6 +214,7 @@ class AgentRuntime:
         tools: Sequence[ToolSpec] = (),
         routes: ModelRoutes | None = None,
         answer_rules: Callable[[], str | None] | None = None,
+        memory: MemoryInput | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
         allow_clarification: bool = False,
         check_selection: CheckSelection | None = None,
@@ -227,6 +236,7 @@ class AgentRuntime:
         self.max_tool_calls = max_tool_calls
         self.throttle_delays = throttle_delays
         self.answer_rules = answer_rules
+        self.memory = memory
 
         self.specs = {spec.tool.name: spec for spec in tools}
         self.allow_clarification = allow_clarification
@@ -251,6 +261,7 @@ class AgentRuntime:
         self.check_execution = check_execution
         self.check_review = check_review
         self.check_findings = check_findings
+        self._inquiry_reads: list[ToolCall] | None = None
         self.check_version = check_version
         self.check_ready = check_ready
         self.check_selection = check_selection.model_copy() if check_execution else check_selection
@@ -271,7 +282,7 @@ class AgentRuntime:
             bindings.append(ask_check_user if check_selection is not None else ask_user)
         self.bindings = gateway.ToolBindings(bindings)
         self.checkpointer = checkpointer
-        self.dispatcher = ToolDispatcher(self.specs)
+        self.dispatcher = ToolDispatcher(self.specs, memory=memory)
         self.graph = self._build_graph()
 
     def _build_graph(self) -> CompiledStateGraph:
@@ -282,16 +293,16 @@ class AgentRuntime:
         재개하면 중단된 노드가 처음부터 다시 실행되므로 approve에는 부수 효과를 두지 않는다.
         """
         builder = StateGraph(AgentState, context_schema=RunTrace)
-        builder.add_node("reason", self._reason)
-        builder.add_node("clarify", self._clarify if self.check_selection is not None else clarify)
+        checking = self.check_selection is not None
+        add_leaf(builder, "reason", self._reason)
+        add_leaf(builder, "clarify", self._clarify if checking else clarify)
         builder.add_edge("clarify", "reason")
         self.dispatcher.register(builder, "reason")
-        builder.add_node("propose", self._propose)
-        checking = self.check_selection is not None
-        builder.add_node("approve", self._check_approve if checking else self._approve)
-        builder.add_node("execute", self._execute)
+        add_leaf(builder, "propose", self._propose)
+        add_leaf(builder, "approve", self._check_approve if checking else self._approve)
+        add_leaf(builder, "execute", self._execute)
         # 복원 전용 reader도 같은 노드 이름을 알아야 저장된 다음 위치를 읽을 수 있다.
-        builder.add_node("review_completion", self._review_completion)
+        add_leaf(builder, "review_completion", self._review_completion)
         builder.add_conditional_edges(
             "review_completion",
             lambda state: "repair" if state["completion_review"]["repair"] else "stop",
@@ -464,6 +475,13 @@ class AgentRuntime:
             raise ActionConflict("저장된 승인 중단이 없습니다.")
         if saved.values:
             graph_input = None
+            if self.check_findings:
+                # 조회 도중의 체크포인트도 새 접수로 간주하지 않는다.
+                self.check_findings.can_offer_inquiry = None
+            if self.memory is not None:
+                self.memory.restore(saved.values["memory_evidence"], trace.task.scope)
+            elif "memory_evidence" in saved.values:
+                raise MemoryChanged
             saved_check = saved.values.get("check_selection")
             if (saved_check is None) != (self.check_selection is None):
                 raise ActionConflict("확인 실행과 일반 실행을 바꿔 재개할 수 없습니다.")
@@ -636,7 +654,10 @@ class AgentRuntime:
             request = task.goal
             if task.constraints:
                 request += "\n업무 제약\n" + "\n".join(task.constraints)
-            if context is not None and context.memories:
+            if self.memory is not None:
+                if self.memory.original.scope != task.scope:
+                    raise MemoryChanged
+            elif context is not None and context.memories:
                 request = _with_memories(request, context)
 
         prompt = ROUTING_PROMPT if answer_stream is not None else SYSTEM_PROMPT
@@ -649,6 +670,8 @@ class AgentRuntime:
         }
         if self.check_selection is not None:
             initial_state["check_selection"] = self.check_selection.model_dump(mode="json")
+        if self.memory is not None:
+            initial_state["memory_evidence"] = self.memory.original.model_dump(mode="json")
 
         if trace.usage and self.routes:
             trace.usage.routes = self.routes
@@ -672,6 +695,9 @@ class AgentRuntime:
                         trace.raise_if_stopped()
                     raise
                 trace.raise_if_stopped()
+                # 마지막 모델 응답이나 직접 답변을 체크포인트에서 복원한 경우도 검사한다.
+                if self.memory and not final_state.get("failure"):
+                    await self.memory.verify()
                 if "__interrupt__" in final_state:
                     if final_state.get("clarification"):
                         trace.log.event(
@@ -713,6 +739,7 @@ class AgentRuntime:
                             self._reply(
                                 trace,
                                 self._answer_messages(final_state),
+                                state=final_state,
                                 role=ModelRole.SYNTHESIZE
                                 if "terra_from" in final_state
                                 else ModelRole.ANSWER,
@@ -812,6 +839,7 @@ class AgentRuntime:
         trace: RunTrace,
         messages: Sequence[BaseMessage],
         *,
+        state: AgentState,
         role: ModelRole,
         bindings: gateway.ToolBindings | None = None,
         emit: Callable[[str], None] | None = None,
@@ -848,8 +876,35 @@ class AgentRuntime:
             content = f"{request.text}\n\n답변 지침\n{rules}"
             messages = [messages[0], request.model_copy(update={"content": content}), *messages[2:]]
 
+        async def prepare():
+            records = await self.memory.refresh()
+            outbound = messages
+            if self.memory.changed and len(state["messages"]) == 2:
+                # 모델의 답이 아직 없다. 지운 기억에서 나온 판단도 없으므로 그 기억만 빼고 시작한다.
+                self.memory.accept_current()
+            if self.memory.changed:
+                # 모델이 기억을 도구 인자나 관찰에 복사했을 수 있다. 부분 삭제하지 않는다.
+                # 사용자 원문과 직접 입력한 답만 되살려 답변 전용으로 다시 구성한다.
+                request = state["messages"][1].text
+                if typed := state.get("typed_answer"):
+                    request += "\n추가 답변: " + json.dumps(typed, ensure_ascii=False)
+                outbound = [
+                    SystemMessage(
+                        ANSWER_PROMPT
+                        + " 기억이 바뀌어 이전 판단을 쓰지 않습니다. 도구나 변경을 요청하지 마세요. "
+                        "이전 작업 결과를 단정하지 말고 변경에는 새 확인이 필요하다고 알리세요."
+                    ),
+                    HumanMessage(request),
+                ]
+            if not records:
+                return outbound
+            current = Context(scope=trace.task.scope, memories=list(records.values()))
+            request = _with_memories(outbound[1].text, current)
+            return [outbound[0], HumanMessage(request), *outbound[2:]]
+
         budget = WaitBudget(
             limit=min(BEDROCK_QUEUE_TIMEOUT, MAX_THROTTLE_WAIT - trace.throttle_wait),
+            verify_send=self.memory.verify if self.memory else None,
             before_send=self._check_model_deadline
             if self.check_findings and self.check_execution is None
             else None,
@@ -872,14 +927,14 @@ class AgentRuntime:
                     role=role,
                     model=self.model,
                     tools=bindings,
-                    messages=messages,
+                    messages=prepare if self.memory else messages,
                     delays=self.throttle_delays,
                     budget=budget,
                 )
             await gateway.stream(
                 role=role,
                 model=self.model,
-                messages=messages,
+                messages=prepare if self.memory else messages,
                 on_chunk=receive,
                 max_tokens=VOICE_ANSWER_MAX_TOKENS,
                 delays=self.throttle_delays,
@@ -981,6 +1036,74 @@ class AgentRuntime:
         trace.raise_if_stopped()
         return HumanMessage("서버가 대조한 사실입니다. " + review.hint)
 
+    def _inquiry_request(self, state: AgentState, trace: RunTrace) -> dict | None:
+        """이번 접수에서 직접 요청한 두 조회의 응답만 단일 문의 제안으로 잇는다."""
+        findings = self.check_findings
+        if (
+            not findings
+            or not findings.can_offer_inquiry
+            or not self.check_selection
+            or self.check_execution
+            or not self.routes
+            or not self.routes.automatic
+            or trace.recovering
+            or trace.restoring_decision
+            or trace.model_calls
+            or state["model_calls"]
+            or trace.tool_calls != state["tool_calls"]
+            or state.get("completion_review")
+            or state.get("requested")
+            or state.get("question_count")
+            or state.get("failure")
+            or not self.check_ready
+            or not self.check_ready()
+        ):
+            return None
+
+        messages = state["messages"]
+        if not state["tool_calls"] and len(messages) == 2:
+            if not self._followup_budget(state, trace, tools=3):
+                return None
+            calls = [
+                ToolCall(name=name, args={}, id=str(uuid4()), type="tool_call")
+                for name in ("inspect_booking", "check_availability")
+            ]
+            self._inquiry_reads = calls
+        else:
+            reads, self._inquiry_reads = self._inquiry_reads, None
+            if (
+                not reads
+                or state["tool_calls"] != 2
+                or len(messages) != 5
+                or not isinstance(messages[2], AIMessage)
+                or messages[2].tool_calls != reads
+                or not all(
+                    isinstance(result, ToolMessage)
+                    and result.status == "success"
+                    and result.tool_call_id == call["id"]
+                    and result.name == call["name"]
+                    for result, call in zip(messages[3:], reads, strict=True)
+                )
+                or not self._followup_budget(state, trace)
+                or not findings.can_offer_inquiry()
+            ):
+                return None
+            calls = [
+                ToolCall(
+                    name="propose_booking",
+                    args={"option": "inquire_only"},
+                    id=str(uuid4()),
+                    type="tool_call",
+                )
+            ]
+
+        count = state["tool_calls"] + len(calls)
+        if self._tool_call_error(calls, state["model_calls"], count):
+            return None
+        self._check_model_deadline()
+        # AIMessage는 ToolNode와 승인 중단이 쓰는 호출 봉투다. 모델 응답이나 권한은 만들지 않는다.
+        return {"messages": [AIMessage(content="", tool_calls=calls)], "tool_calls": count}
+
     async def _reason(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
         """첫 호출에는 질문을, 이후에는 도구 결과까지 포함한 대화를 모델에 보낸다."""
         runtime.context.raise_if_stopped()
@@ -992,8 +1115,32 @@ class AgentRuntime:
             if isinstance(message, ToolMessage) and message.status == "error":
                 return {"failure": "도구 실행에 실패해 작업을 중단했습니다."}
 
-        extra = {}
+        execution = self.check_execution
         pending = state.get("completion_review")
+        if request := self._inquiry_request(state, runtime.context):
+            return runtime.context.with_progress(request)
+        if (
+            isinstance(execution, CheckExecution)
+            and self.routes
+            and self.routes.automatic
+            and not runtime.context.recovering
+            and not runtime.context.restoring_decision
+            and not pending
+            and not state.get("failure")
+            and state.get("approval") is None
+            and state.get("clarification") is None
+            and state.get("authorized_request_ref") is None
+            and state.get("check_candidate") is None
+            and state.get("check_call_id") is None
+            and isinstance(messages[-1], ToolMessage)
+            and state.get("check_approved") == approval_receipt(execution)
+            and not pending_calls(state)
+            and execution._inquiry_needs_no_model_decision(messages[-1])
+        ):
+            # 마지막 도구 결과를 그대로 두면 _route가 완료 검토로 보낸다.
+            return {}
+
+        extra = {}
         if pending and pending["repair"]:
             hint = await self._repair_request(state, runtime.context, pending)
             if not hint:
@@ -1012,6 +1159,7 @@ class AgentRuntime:
                 self._reply(
                     runtime.context,
                     history_for_turn(messages, terra_from),
+                    state=state,
                     role=role,
                     bindings=bindings,
                 )
@@ -1031,6 +1179,8 @@ class AgentRuntime:
 
         if not isinstance(reply, AIMessage) or reply.invalid_tool_calls:
             return {"failure": "모델의 도구 호출 형식이 올바르지 않습니다."}
+        if reply.tool_calls and self.memory and self.memory.changed:
+            return {"failure": "기억이 바뀌어 작업을 중단했습니다. 새로 확인해 주세요."}
 
         # 출력이 잘리거나 차단된 경우에도 본문이 있을 수 있다.
         stop_reason = _stop_reason(reply)
@@ -1074,6 +1224,9 @@ class AgentRuntime:
         }
         if terra_from is not None:
             update["terra_from"] = terra_from
+        if self.memory and len(state["messages"]) == 2:
+            # 첫 판단 전에 뺀 기억을 재개할 때 다시 근거로 삼지 않는다.
+            update["memory_evidence"] = self.memory.original.model_dump(mode="json")
         if blocked:
             # 함께 요청한 도구도 실행하지 않고 완료 검토로 넘긴다.
             update["messages"].extend(
@@ -1110,7 +1263,7 @@ class AgentRuntime:
         return runtime.context.with_progress(update)
 
     def _route(self, state: AgentState) -> Literal["call", "ask", "clarify", "review", "stop"]:
-        """모델이 도구를 요청한 경우에만 이동한다. 승인이 필요하면 먼저 승인안을 만든다."""
+        """도구 요청은 같은 경로로 처리한다. 승인이 필요하면 먼저 승인안을 만든다."""
         finish = (
             "review"
             if self.check_review
@@ -1133,6 +1286,8 @@ class AgentRuntime:
 
     async def _propose(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
         """승인안을 만들어 저장한다. 외부 작업은 하지 않는다."""
+        if self.memory:
+            await self.memory.require_original()
         calls = state["messages"][-1].tool_calls
         call = next(c for c in calls if self.specs[c["name"]].needs_approval)
         name = call["name"]
@@ -1313,6 +1468,20 @@ class AgentRuntime:
             raise ActionConflict("승인한 작업의 범위가 다릅니다.")
         recovering, trace.recovering = trace.recovering, False
         restored, trace.restoring_decision = trace.restoring_decision, False
+        if self.memory:
+            await self.memory.refresh()
+            if self.memory.changed:
+                if recovering or approval.recovery_reason == "unknown_outcome":
+                    return {
+                        "approval": None,
+                        "failure": "작업이 이미 실행됐을 수 있어요. 결과를 먼저 확인해 주세요.",
+                    }
+                return {
+                    "approval": None,
+                    "messages": [
+                        ToolMessage("기억이 바뀌어 실행하지 않았습니다.", tool_call_id=call_id)
+                    ],
+                }
         if approval.status == ApprovalStatus.APPROVED:
             if restored and not recovering:
                 # 승인 저장 뒤 취소 저장에 실패했을 수 있다. 아직 execute에 진입하지 않았다.
@@ -1380,6 +1549,8 @@ class AgentRuntime:
         self, trace: RunTrace, spec: ToolSpec, action: Action, *, check: bool
     ) -> ToolResult:
         trace.raise_if_stopped()
+        if self.memory:
+            await self.memory.require_original()
         try:
             return await trace.invoke_tool(
                 action.tool_name, self._run_approved(spec, action.model_copy(deep=True), check)

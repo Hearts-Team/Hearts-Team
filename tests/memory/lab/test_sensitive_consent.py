@@ -1,6 +1,7 @@
 """본인의 민감정보는 동의한 동안에만 기억한다. 실제 모델을 호출하지 않는다."""
 
 import asyncio
+import hashlib
 import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -20,7 +21,13 @@ from app.memory.conversation import (
     safe_note,
     use_memory,
 )
-from app.memory.store import CONSENT_KEY, SENSITIVE, MemoryStore, SensitiveConsent
+from app.memory.store import (
+    CONSENT_KEY,
+    SENSITIVE,
+    MemoryPostgresStore,
+    MemoryStore,
+    SensitiveConsent,
+)
 from app.runtime import checkpoint
 from tests.memory.test_conversation import Script, said, scope, task_for
 from tests.runtime.api_helpers import HOST, local_client, shared_proxy, web
@@ -126,8 +133,9 @@ def test_consent_keeps_sensitive_words_until_it_is_withdrawn(reopen):
             memories = MemoryStore(storage.store, owner)
             theirs = await MemoryStore(storage.store, other).consent()
             # 다른 계정의 동의로는 저장할 수 없다.
-            assert not await memories.remember_sensitive(uuid4(), expired, theirs)
-            assert await memories.remember_sensitive(uuid4(), expired, await memories.consent())
+            assert await memories.remember(uuid4(), [], [expired], theirs) == (0, 1)
+            agreed = await memories.consent()
+            assert await memories.remember(uuid4(), [], [expired], agreed) == (1, 0)
 
         async with reopen() as storage:
             memories = MemoryStore(storage.store, owner)
@@ -162,7 +170,7 @@ def test_agreeing_again_after_an_unreadable_record_is_a_new_consent(reopen):
             await storage.store.aput(memories.consent_namespace, CONSENT_KEY, broken)
             await memories.decide_consent(False, at=NOW - timedelta(minutes=1))
             await memories.decide_consent(True, at=NOW)
-            assert await memories.remember_sensitive(uuid4(), OWN, old) is False
+            assert await memories.remember(uuid4(), [], [OWN], old) == (0, 1)
             assert await texts(memories) == []
 
     asyncio.run(scenario())
@@ -240,10 +248,10 @@ def test_saving_waits_for_a_withdrawal_in_progress(postgres):
                         "UPDATE store SET value = %s WHERE prefix = %s",
                         (Jsonb(refused), ".".join(memories.consent_namespace)),
                     )
-                    saving = asyncio.create_task(memories.remember_sensitive(uuid4(), OWN, consent))
+                    saving = asyncio.create_task(memories.remember(uuid4(), [], [OWN], consent))
                     await asyncio.sleep(0.2)
                     assert not saving.done()
-            assert await saving is False and await texts(memories) == []
+            assert await saving == (0, 1) and await texts(memories) == []
 
     asyncio.run(scenario())
 
@@ -256,7 +264,8 @@ def on(conn, owner):
         async def connection(self):
             yield conn
 
-    return MemoryStore(type("Store", (), {"conn": Held()})(), owner)
+    members = {"conn": Held(), "put_memory": MemoryPostgresStore.put_memory}
+    return MemoryStore(type("Store", (), members)(), owner)
 
 
 @pytest.mark.memory_db
@@ -291,7 +300,7 @@ def test_withdrawal_waits_for_saving_in_progress_and_deletes_it(postgres):
                 writer = on(conn, owner)
                 async with conn.transaction():
                     # 저장 문장은 실행됐지만 아직 확정되지 않았다.
-                    assert await writer.remember_sensitive(uuid4(), OWN, consent)
+                    assert await writer.remember(uuid4(), [], [OWN], consent) == (1, 0)
                     leaving = asyncio.create_task(memories.decide_consent(False, at=LATER))
                     await asyncio.sleep(0.2)
                     assert not leaving.done()
@@ -307,7 +316,7 @@ def test_failed_deletion_leaves_the_choice_unchanged(postgres):
         async with postgres() as storage, postgres() as other:
             memories = MemoryStore(storage.store, scope())
             consent = await memories.decide_consent(True, at=NOW)
-            await memories.remember_sensitive(uuid4(), OWN, consent)
+            await memories.remember(uuid4(), [], [OWN], consent)
             async with other.store.conn.connection() as conn, conn.transaction():
                 await conn.execute(
                     "SELECT 1 FROM store WHERE prefix = %s AND starts_with(key, %s) FOR UPDATE",
@@ -355,3 +364,28 @@ def test_one_user_cannot_choose_for_another(monkeypatch):
         assert client.get(PATH, headers=mine).json()["agreed"] is True
         assert client.get(PATH, headers=yours).json()["agreed"] is False
         assert client.put(PATH, json={"agreed": True}, headers=headers).status_code == 403
+
+
+def test_explicit_forget_blocks_replay_but_withdrawal_adds_no_markers(reopen):
+    async def scenario():
+        async with reopen() as storage:
+            memories = MemoryStore(storage.store, scope())
+            consent = await memories.decide_consent(True, at=NOW)
+            run_id = uuid4()
+            assert await memories.remember(run_id, [], [OWN], consent) == (1, 0)
+            await memories.remember(run_id, [ORDINARY])
+            keys = list(await memories.load())
+            assert await memories.forget(keys) == keys
+            # 이미 잊은 말은 동의가 없어 저장하지 않은 것이 아니다.
+            assert await memories.remember(run_id, [ORDINARY], [OWN], consent) == (0, 0)
+            assert not await memories.load()
+            assert await memories.remember(uuid4(), [], [OWN], consent) == (1, 0)
+            await memories.decide_consent(False, at=LATER)
+            assert not await memories.load()
+            markers = await storage.store.asearch(("forgotten", *memories.namespace[1:]))
+            assert {m.key for m in markers} == {
+                hashlib.sha256(k.encode()).hexdigest() for k in keys
+            }
+            assert all(m.value == {} for m in markers)
+
+    asyncio.run(scenario())

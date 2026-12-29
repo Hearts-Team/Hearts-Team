@@ -99,17 +99,27 @@ def _link(item: WidgetCandidate) -> WidgetCountdown | WidgetItem:
 def snapshot(data: WidgetData) -> WidgetSnapshot:
     widgets = []
     focus: list[Component] = []
+    schedules = open_tasks = work_total = work_done = 0
     for item in data.candidates:
-        if item.focus and not item.completed:
+        if len(focus) < 2 and item.focus and not item.completed:
             focus.append(_link(item))
-            if len(focus) == 2:
-                break
+        if item.kind == "schedule":
+            schedules += 1
+        elif item.kind == "task":
+            if not item.completed:
+                open_tasks += 1
+        elif item.kind == "work":
+            work_total += 1
+            if item.completed is True:
+                work_done += 1
 
     counts = []
-    for source, group, label in (("schedule", "schedule", "일정"), ("task", TASKS, "할 일")):
+    for source, group, label, size in (
+        ("schedule", "schedule", "일정", schedules),
+        ("task", TASKS, "할 일", open_tasks),
+    ):
         if source not in data.available:
             continue
-        size = len(_rows(data, group))
         count = WidgetCount(
             short=f"{label} {size}개",
             value=size,
@@ -131,12 +141,11 @@ def snapshot(data: WidgetData) -> WidgetSnapshot:
         elif data.google_calendar == "expired":
             day.append(WidgetText(text=" Google 일정을 다시 연결해 주세요."))
         widgets.append(Widget(id="today", layout="day", components=day))
-    if "work" in data.available and (work := _rows(data, "work")):
-        done = sum(row.completed is True for row in work)
+    if "work" in data.available and work_total:
         progress = WidgetProgress(
-            short=f"맡긴 일 {done}/{len(work)} 완료",
-            value=done,
-            total=len(work),
+            short=f"맡긴 일 {work_done}/{work_total} 완료",
+            value=work_done,
+            total=work_total,
             accent="work",
             target=CollectionTarget(kind="collection", id="work"),
         )

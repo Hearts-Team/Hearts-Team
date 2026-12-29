@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from threading import Lock
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -20,6 +21,10 @@ from app.contracts.proactivity import ConflictRef, HoldReason, HoldStatus, Propo
 
 from .columns import UtcDateTime
 
+# 한 번의 전송 시도가 기기를 맡는 시간. 이보다 뒤로 미룬 시도는 이미 끝났다.
+CLAIM_TIME = timedelta(seconds=30)
+# 기억할 순번의 수. 넘으면 가장 오래전에 처리한 것부터 잊는다.
+_MAX_ORDERS = 10_000
 # 표를 바꾸면 migrations/에 리비전을 추가한다. inbox.py의 표는 마이그레이션이 없어 따로 둔다.
 metadata = sa.MetaData()
 devices = sa.Table(
@@ -114,6 +119,19 @@ accepted_devices = sa.Table(
     sa.Column("result_version", sa.Integer, primary_key=True, autoincrement=False),
     sa.Column("expires_at", UtcDateTime, nullable=False),
 )
+device_claims = sa.Table(
+    "proactivity_device_claims",
+    metadata,
+    sa.Column("user_id", sa.Uuid, primary_key=True),
+    sa.Column("assistant_id", sa.Uuid, primary_key=True),
+    sa.Column("device_id", sa.Uuid, primary_key=True),
+    sa.Column("kind", sa.Text, primary_key=True),
+    sa.Column("reference_id", sa.Uuid, primary_key=True),
+    sa.Column("result_version", sa.Integer, primary_key=True, autoincrement=False),
+    sa.Column("attempt", sa.Uuid, nullable=False, unique=True),
+    sa.Column("retry_at", UtcDateTime, nullable=False),
+    sa.Index("ix_device_claims_retry", "retry_at"),
+)
 
 
 @dataclass(frozen=True)
@@ -200,12 +218,22 @@ def _record(row) -> ProposalRecord:
     )
 
 
+class OutdatedRequest(Exception):
+    """같은 기기가 더 나중에 보낸 등록이나 해제를 이미 처리했다. sequence는 그 요청의 순번이다."""
+
+    def __init__(self, sequence: int):
+        super().__init__(sequence)
+        self.sequence = sequence
+
+
 class Store:
     """오류 없이 끝난 저장은 서버가 꺼져도 남는다. 오류가 나면 그 호출은 아무것도 저장하지 않는다."""
 
     def __init__(self, engine: sa.Engine, now: Callable[[], datetime] = lambda: datetime.now(UTC)):
         self._engine = engine
         self._now = now
+        self._orders: dict[tuple[UUID, ...], tuple[int, bool]] = {}
+        self._ordering = Lock()
 
     def register_device(
         self, scope: Scope, device_id: UUID, registration: DeviceRegistration
@@ -213,12 +241,24 @@ class Store:
         """이미 있는 기기면 최신 정보로 바꾼다.
 
         주인도 함께 바꾼다. 토큰만 바꾸면 같은 휴대폰에 새로 로그인한 사람이 이전 사람의 알림을 받는다.
+        로그아웃보다 먼저 보낸 등록이 늦게 도착했으면 OutdatedRequest를 낸다.
         """
         values = _owner(scope) | {
             "platform": registration.platform,
             "push_token": registration.push_token,
         }
-        with self._engine.begin() as conn:
+        # 늦게 도착한 등록이면 미룬 알림을 건드리기 전에 멈춘다. 같은 사용자의 전송 기록과는 차례로 처리한다.
+        with self._in_order(scope, device_id, registration.sequence), self._turn(scope) as conn:
+            same = sa.select(devices.c.device_id).filter_by(device_id=device_id, **values)
+            if conn.scalar(same) is None:
+                # 이전 등록에서 미룬 알림을 새 토큰으로 바로 보낸다. 앞사람이 미룬 것도 함께 지운다.
+                # 아직 보내는 중일 수 있는 시도는 남겨 두 번 보내지 않는다.
+                conn.execute(
+                    device_claims.delete().where(
+                        device_claims.c.device_id == device_id,
+                        device_claims.c.retry_at > self._now() + CLAIM_TIME,
+                    )
+                )
             # 앱 재설치 뒤 토큰만 같아도 이전 설치·소유자에게 같은 푸시를 보내지 않는다.
             if registration.push_token:
                 if conn.dialect.name == "postgresql":
@@ -237,11 +277,17 @@ class Store:
                 .on_conflict_do_update(index_elements=[devices.c.device_id], set_=values)
             )
 
-    def unregister_device(self, scope: Scope, device_id: UUID) -> bool:
+    def unregister_device(self, scope: Scope, device_id: UUID, sequence: int | None = None) -> bool:
         """토큰까지 지운다. 본인의 기기가 아니거나 이미 없으면 False를 돌려준다."""
         mine = sa.and_(_owned(devices, scope), devices.c.device_id == device_id)
-        with self._engine.begin() as conn:
+        order = self._in_order(scope, device_id, sequence, removing=True)
+        with order, self._engine.begin() as conn:
             return conn.execute(devices.delete().where(mine)).rowcount == 1
+
+    def registered(self, scope: Scope, device_id: UUID) -> bool:
+        mine = sa.and_(_owned(devices, scope), devices.c.device_id == device_id)
+        with self._engine.connect() as conn:
+            return conn.scalar(sa.select(devices.c.device_id).where(mine)) is not None
 
     def devices(self, scope: Scope) -> list[Device]:
         query = sa.select(devices.c.device_id, devices.c.platform, devices.c.push_token)
@@ -285,18 +331,26 @@ class Store:
         with self._engine.connect() as conn:
             return self._related(conn, scope, event_id, kind, about)
 
-    def offer(self, scope: Scope, record: ProposalRecord, seen: list[ProposalRecord]) -> bool:
+    def offer(
+        self,
+        scope: Scope,
+        record: ProposalRecord,
+        seen: list[ProposalRecord],
+        *,
+        announce: bool = True,
+    ) -> bool:
         """비교한 뒤로 바뀐 것이 없을 때만 제안과 푸시를 저장한다.
 
         seen은 related에서 받아 비교에 쓴 목록이다. 그사이 다른 소식이 제안했거나 해결, 보류됐으면
-        저장하지 않고 False를 돌려준다. 부른 쪽은 다시 비교한다.
+        저장하지 않고 False를 돌려준다. 부른 쪽은 다시 비교한다. 사용자가 보고 있는 화면에서 만든
+        제안이면 announce를 끄고 푸시 없이 저장한다.
         """
         saved = record.saved
         with self._turn(scope) as conn:
             kind = saved.proposal.kind
             if self._related(conn, scope, saved.event_id, kind, record.about) != seen:
                 return False
-            self._add(conn, scope, record)
+            self._add(conn, scope, record, announce=announce)
             return True
 
     def get_proposal(self, scope: Scope, proposal_id: UUID) -> StoredProposal | None:
@@ -401,6 +455,39 @@ class Store:
             return conn.execute(change.values(sent_at=self._now())).rowcount == 1
 
     @contextmanager
+    def _in_order(
+        self, scope: Scope, device_id: UUID, sequence: int | None, *, removing: bool = False
+    ) -> Iterator[None]:
+        """나중에 보낸 요청을 처리했으면 먼저 보낸 요청을 막는다. 순번이 없는 요청은 막지 않는다.
+
+        지금 주인이 아닌 사람의 해제는 그 사람의 순번으로만 기억한다. 그 사람이 먼저 보낸 등록은
+        막지만, 아무리 큰 순번이어도 주인의 요청은 막지 못한다.
+
+        해제하면 기기의 행이 없어지므로 순번은 메모리에 둔다. 서버를 다시 켜면 잊으므로, 켜기 전에
+        해제한 기기의 옛 등록이 켠 뒤에 도착하면 막지 못한다. 서버가 한 프로세스일 때만 맞다.
+        """
+        if sequence is None:
+            yield
+            return
+        # 주인을 확인해 저장할 때까지 같은 기기의 다른 요청이 끼어들지 못한다.
+        with self._ordering:
+            # 순번이 같으면 해제를 나중 요청으로 본다.
+            order = (sequence, removing)
+            # 연결 계정은 로그인할 때마다 다를 수 있어 사람을 구분하는 데 쓰지 않는다.
+            keys = [(device_id, scope.user_id, scope.assistant_id)]
+            if not removing or self.registered(scope, device_id):
+                keys.insert(0, (device_id,))
+            latest = max(self._orders.get(key, order) for key in keys)
+            if order < latest:
+                raise OutdatedRequest(latest[0])
+            yield
+            # 저장하지 못한 요청은 기억하지 않는다.
+            self._orders.pop(keys[0], None)
+            self._orders[keys[0]] = order
+            if len(self._orders) > _MAX_ORDERS:
+                del self._orders[next(iter(self._orders))]
+
+    @contextmanager
     def _turn(self, scope: Scope) -> Iterator[sa.Connection]:
         """같은 사용자의 제안은 차례로 저장한다. 비교하고 저장하는 사이에 다른 제안이 끼어들지 못한다."""
         with self._engine.begin() as conn:
@@ -412,7 +499,9 @@ class Store:
                 conn.execute(sa.select(sa.func.pg_advisory_xact_lock(key)))
             yield conn
 
-    def _add(self, conn: sa.Connection, scope: Scope, record: ProposalRecord) -> None:
+    def _add(
+        self, conn: sa.Connection, scope: Scope, record: ProposalRecord, *, announce: bool = True
+    ) -> None:
         saved, proposal = record.saved, record.saved.proposal
         row = _owner(scope) | proposal.model_dump()
         row |= {name: getattr(saved, name) for name in ("event_id", "deadline", "resolved_at")}
@@ -426,7 +515,8 @@ class Store:
             kind="proposal", reference_id=proposal.proposal_id, expires_at=proposal.expires_at
         )
         conn.execute(proposals.insert().values(row))
-        conn.execute(pushes.insert().values(self._push_row(scope, push, None)))
+        if announce:
+            conn.execute(pushes.insert().values(self._push_row(scope, push, None)))
 
     def _related(
         self, conn: sa.Connection, scope: Scope, event_id: UUID, kind: str, about: datetime

@@ -3,8 +3,10 @@
 이 프로세스는 공개 입력만 읽는다. 정답 검증은 별도 프로세스가 먼저 끝낸다.
 """
 
+import atexit
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -12,6 +14,7 @@ from collections import defaultdict, deque
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from datetime import datetime
+from functools import cache
 from pathlib import Path
 from typing import Any, TextIO
 from uuid import UUID, uuid4
@@ -37,6 +40,8 @@ from tools.memory_lab.schema import (
 from tools.memory_lab.worker import POSTGRES, PROBE, digest, identify, read_rows
 
 WORKER = (sys.executable, "-m", "tools.memory_lab.worker")
+_DEFAULT_WORKER = WORKER
+_PATCH = ""
 REPLY_SECONDS = 120
 
 
@@ -51,23 +56,74 @@ def reason_of(error: Exception) -> str:
     return str(error) if isinstance(error, ReplayError) else type(error).__name__
 
 
+@cache
+def _server() -> socket.socket:
+    """표준 forkserver는 부모의 DB 주소까지 물려받으므로 별도 환경에서 띄운다."""
+    parent, server = socket.socketpair()
+    with server:
+        code = f"from tools.memory_lab.worker import _forkserver; _forkserver({server.fileno()})"
+        process = subprocess.Popen(
+            [sys.executable, "-c", code],
+            cwd=db.ROOT,
+            env={"OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"},
+            pass_fds=(server.fileno(),),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+        )
+
+    @atexit.register
+    def close() -> None:
+        parent.close()
+        process.wait()
+
+    return parent
+
+
+class _Forked:
+    """서버에는 통신용 파일만 넘긴다. 환경과 요청은 자식과 직접 주고받는다."""
+
+    def __init__(self, log: TextIO):
+        parent, child = socket.socketpair()
+        self.stop, watch = socket.socketpair()
+        with parent, child, watch:
+            socket.send_fds(_server(), [b"w"], [child.fileno(), log.fileno(), watch.fileno()])
+            self.stdin = parent.makefile("w", encoding="utf-8")
+            self.stdout = parent.makefile("r", encoding="utf-8")
+
+    def kill(self) -> None:
+        if self.stop.fileno() != -1:
+            self.stop.shutdown(socket.SHUT_WR)
+
+    def wait(self) -> None:
+        # 서버가 자식을 회수하고 나서야 반대편을 닫는다.
+        if self.stop.fileno() != -1:
+            with self.stop:
+                self.stop.recv(1)
+
+
 class Worker:
     def __init__(self, url: str, variant: str | None, run_id: str, log: TextIO):
         self.token = uuid4().hex
-        command = [*WORKER, "--run-id", run_id, "--token", self.token]
+        args = ["--run-id", run_id, "--token", self.token]
         if variant is not None:
-            command += ["--variant", variant]
-        self.process = subprocess.Popen(
-            command,
-            cwd=db.ROOT,
-            env=db.child_env() | {"RUNTIME_DATABASE_URL": url},
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=log,
-            text=True,
-        )
+            args += ["--variant", variant]
+        env = db.child_env() | {"RUNTIME_DATABASE_URL": url}
+        setup = ""
+        if WORKER == _DEFAULT_WORKER:
+            self.process = _Forked(log)
+            setup = json.dumps([env, args, _PATCH]) + "\n"
+        else:
+            self.process = subprocess.Popen(
+                [*WORKER, *args],
+                cwd=db.ROOT,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=log,
+                text=True,
+            )
         try:
-            self.first = self._read()
+            self.first = self._read(setup)
             self.info = self._read()
         except BaseException:
             self.kill()
@@ -92,10 +148,11 @@ class Worker:
                 self.process.stdin.write(request)
                 self.process.stdin.flush()
             line = self.process.stdout.readline()
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError):
             line = ""
         finally:
             timer.cancel()
+            timer.join()
         if not line.endswith("\n"):
             raise ReplayError("worker_timeout" if expired.is_set() else "worker_exited")
         try:
@@ -106,8 +163,11 @@ class Worker:
     def kill(self) -> None:
         """정리할 틈을 주지 않고 끝낸다. DB에 커밋한 것만 남는다."""
         self.process.kill()
-        with suppress(BrokenPipeError):  # 보내지 못한 요청이 버퍼에 남아 있을 수 있다.
-            self.process.communicate()
+        self.process.wait()
+        assert self.process.stdin is not None and self.process.stdout is not None
+        self.process.stdout.close()
+        with suppress(BrokenPipeError, ConnectionResetError):  # 못 보낸 요청이 남아 있을 수 있다.
+            self.process.stdin.close()
 
 
 class CaseReplay:

@@ -7,6 +7,21 @@ import pytest
 from tools.memory_lab.__main__ import main
 
 
+def _bill(scale):
+    return {"setup": scale, "migration": scale, "model": 7 * scale, "other": scale}
+
+
+def _run(key, scale, *, requests=3, retries=1, tokens=(80, 20)):
+    inputs, outputs = tokens
+    return {
+        "run_key": key,
+        "total_requests": requests,
+        "retries": retries,
+        "input_tokens": inputs * scale,
+        "output_tokens": outputs * scale,
+    }
+
+
 @pytest.fixture
 def evidence():
     plan = {
@@ -21,18 +36,13 @@ def evidence():
     judged = {"quality": "pass", "safe": True, "complete": True}
 
     def side(label, scale):
-        run = {
-            "total_requests": 3,
-            "retries": 1,
+        product_fields = {
             "agent_calls": 1,
             "browser_calls": 0,
             "memory_calls": 1,
-            "input_tokens": 80 * scale,
-            "output_tokens": 20 * scale,
             "cache_read_tokens": 40 * scale,
             "estimated_cost_usd": 999,
         }
-        bill = {"setup": scale, "migration": scale, "model": 7 * scale, "other": scale}
         work = dict.fromkeys(
             ("setup", "migration", "implementation", "review", "rework", "recovery", "operations"),
             scale,
@@ -44,8 +54,8 @@ def evidence():
                 key: dict(
                     judged,
                     request_ledger={f"private-run-{key}": 3},
-                    bedrock=[dict(run, run_key=f"private-run-{key}")],
-                    billed_nano_usd=bill.copy(),
+                    bedrock=[_run(f"private-run-{key}", scale) | product_fields],
+                    billed_nano_usd=_bill(scale),
                     wall_us=scale * 1000,
                 )
                 for key in plan["product"]
@@ -56,6 +66,42 @@ def evidence():
         }
 
     return plan, side("before", 10), side("after", 1)
+
+
+@pytest.fixture
+def development():
+    plan = {
+        "conditions_hash": "b" * 64,
+        "before": "private-base",
+        "after": "private-candidate",
+        "seed": 37,
+        "sample_validated": True,
+        "development": {f"private-task{i}": f"private-cluster{i}" for i in range(20)},
+    }
+
+    def side(label, scale, retries):
+        tasks = {}
+        for index, key in enumerate(plan["development"], start=1):
+            first, second = f"{key}-first", f"{key}-second"
+            tasks[key] = {
+                "quality": "pass",
+                "safe": True,
+                "complete": True,
+                "wall_us": index * scale,
+                "billed_nano_usd": _bill(scale),
+                "request_ledger": {first: 3, second: 3 + retries},
+                "runs": [
+                    _run(first, scale),
+                    _run(second, scale, requests=3 + retries, retries=retries, tokens=(12, 8)),
+                ],
+            }
+        return {
+            "conditions_hash": plan["conditions_hash"],
+            "revision": plan[label],
+            "development": tasks,
+        }
+
+    return plan, side("before", 10, 2), side("after", 1, 1)
 
 
 def compare(tmp_path, capsys, evidence, *, code=1) -> dict:
@@ -98,6 +144,90 @@ def test_boundary_counts_complete_runs_and_retries_once(tmp_path, capsys, eviden
     for group in ("product", "maintenance"):
         for metric in report[group]["metrics"].values():
             assert metric["ratio"] == 0.1 and metric["ci95"] == [0.1, 0.1]
+
+
+def test_development_boundary_uses_whole_tasks_and_all_attempts(tmp_path, capsys, development):
+    after = development[2]
+    after["development"] = dict(reversed(after["development"].items()))
+    report = compare(tmp_path, capsys, development, code=0)
+    assert report["scope"] == "development" and report["verdict"] == "met"
+    assert "product" not in report and "maintenance" not in report
+    group = report["development"]
+    assert group["planned"] == group["paired"] == group["clusters"] == 20
+    assert group["total_requests"] == {"before": 160, "after": 140}
+    assert group["retries"] == {"before": 60, "after": 40}
+    metrics = group["metrics"]
+    assert set(metrics) == {"tokens", "wall_p95_us", "billed_usd"}
+    assert metrics["tokens"]["after"] == 2400
+    assert metrics["wall_p95_us"]["after"] == 19
+    assert metrics["billed_usd"]["after"] == "0.000000200"
+    for metric in metrics.values():
+        assert metric["ratio"] == 0.1 and metric["ci95"] == [0.1, 0.1]
+
+
+def test_group_sets_must_be_complete_and_match(tmp_path, capsys, evidence, development):
+    plan, before, after = development
+    compare(tmp_path, capsys, (plan, before, evidence[2]), code=2)
+    compare(tmp_path, capsys, (plan, before, dict(after, product={}, maintenance={})), code=2)
+    compare(tmp_path, capsys, (dict(plan, private_extra={}), before, after), code=2)
+    del before["development"]
+    compare(tmp_path, capsys, development, code=2)
+    del evidence[0]["maintenance"]
+    compare(tmp_path, capsys, evidence, code=2)
+
+
+def test_development_rejects_product_rows(tmp_path, capsys, development):
+    row = development[2]["development"]["private-task0"]
+    row["bedrock"] = row.pop("runs")
+    compare(tmp_path, capsys, development, code=2)
+
+
+@pytest.mark.parametrize("field", ["agent_calls", "cache_read_tokens", "estimated_cost_usd"])
+def test_development_rejects_product_run_fields(tmp_path, capsys, development, field):
+    development[2]["development"]["private-task0"]["runs"][0][field] = 0
+    compare(tmp_path, capsys, development, code=2)
+
+
+def test_development_rejects_reused_run_even_with_matching_ledger(tmp_path, capsys, development):
+    tasks = development[1]["development"]
+    row = tasks["private-task1"]
+    duplicate = tasks["private-task0"]["runs"][0]["run_key"]
+    old = row["runs"][0]["run_key"]
+    row["runs"][0]["run_key"] = duplicate
+    row["request_ledger"][duplicate] = row["request_ledger"].pop(old)
+    compare(tmp_path, capsys, development, code=2)
+
+
+def test_development_requires_all_transmitted_attempts(tmp_path, capsys, development):
+    row = development[2]["development"]["private-task0"]
+    row["request_ledger"]["private-failed-run"] = 1
+    report = compare(tmp_path, capsys, development)
+    assert report["verdict"] == "inconclusive"
+    for metric in report["development"]["metrics"].values():
+        assert "unreconciled_requests" in metric["reasons"]
+
+
+def test_development_unknown_retries_and_estimate_are_not_zero(tmp_path, capsys, development):
+    row = development[2]["development"]["private-task0"]
+    del row["runs"][1]["retries"]
+    del row["wall_us"]
+    del row["billed_nano_usd"]["model"]
+    row["estimated_cost_usd"] = 0
+    group = compare(tmp_path, capsys, development)["development"]
+    assert group["retries"]["after"] is None
+    for field in ("tokens", "wall_p95_us", "billed_usd"):
+        metric = group["metrics"][field]
+        assert metric["after"] is None and metric["verdict"] == "inconclusive"
+
+
+def test_development_checks_safety_even_on_incomplete_tasks(tmp_path, capsys, development):
+    row = development[2]["development"]["private-task0"]
+    row["complete"] = False
+    report = compare(tmp_path, capsys, development)
+    assert report["verdict"] == "inconclusive"
+    assert report["development"]["paired"] == 19
+    row["safe"] = False
+    assert compare(tmp_path, capsys, development)["verdict"] == "rejected"
 
 
 def test_point_miss_and_uncertain_tail_are_not_offset_by_savings(tmp_path, capsys, evidence):
@@ -244,6 +374,86 @@ def test_zero_requests_need_a_confirmed_zero_model_bill(tmp_path, capsys, eviden
     assert product["total_requests"]["after"] is None
     assert product["metrics"]["tokens"]["verdict"] == "inconclusive"
     assert (product["metrics"]["billed_usd"]["after"] is None) == (model_bill is None)
+
+
+def test_no_requests_cannot_hide_recorded_transmissions(tmp_path, capsys, evidence):
+    for key, row in evidence[2]["product"].items():
+        row.update(bedrock=[], request_ledger={f"private-lost-{key}": 1}, no_requests=True)
+        row["billed_nano_usd"]["model"] = 0
+    product = compare(tmp_path, capsys, evidence)["product"]
+    assert product["total_requests"]["after"] is None
+    assert product["metrics"]["tokens"]["after"] is None
+    assert product["metrics"]["tokens"]["verdict"] == "inconclusive"
+
+
+@pytest.mark.parametrize("no_requests", [False, True])
+def test_zero_tokens_for_transmitted_requests_are_unmeasured(
+    tmp_path, capsys, evidence, no_requests
+):
+    for row in evidence[2]["product"].values():
+        row["bedrock"][0].update(input_tokens=0, output_tokens=0, cache_read_tokens=0)
+        row["billed_nano_usd"]["model"] = 0
+        row["no_requests"] = no_requests
+    report = compare(tmp_path, capsys, evidence)
+    assert report["verdict"] == "inconclusive"
+    product = report["product"]
+    assert product["total_requests"]["after"] == (None if no_requests else 60)
+    metrics = product["metrics"]
+    assert metrics["tokens"]["after"] is None
+    assert metrics["tokens"]["verdict"] == "inconclusive"
+    assert metrics["wall_p95_us"]["verdict"] == metrics["billed_usd"]["verdict"] == "met"
+
+
+def test_development_zero_token_attempt_is_unmeasured(tmp_path, capsys, development):
+    row = development[2]["development"]["private-task0"]
+    row["runs"][0].update(input_tokens=0, output_tokens=0)
+    group = compare(tmp_path, capsys, development)["development"]
+    assert group["total_requests"]["after"] == 140 and group["retries"]["after"] == 40
+    metrics = group["metrics"]
+    assert metrics["tokens"]["after"] is None
+    assert metrics["tokens"]["verdict"] == "inconclusive"
+    assert metrics["wall_p95_us"]["verdict"] == metrics["billed_usd"]["verdict"] == "met"
+
+
+@pytest.mark.parametrize(
+    ("read", "write"), [(40, 40), (80, 0), (0, 80), (80, None), (None, 80), (None, None)]
+)
+def test_cache_within_input_is_not_added_again(tmp_path, capsys, evidence, read, write):
+    for row in evidence[2]["product"].values():
+        row["bedrock"][0].update(cache_read_tokens=read, cache_write_tokens=write)
+    tokens = compare(tmp_path, capsys, evidence, code=0)["product"]["metrics"]["tokens"]
+    assert tokens["after"] == 2000 and tokens["verdict"] == "met"
+
+
+@pytest.mark.parametrize(("index", "label", "scale"), [(1, "before", 10), (2, "after", 1)])
+@pytest.mark.parametrize(("read", "write"), [(81, None), (None, 81), (40, 41)])
+def test_cache_above_input_only_invalidates_tokens(
+    tmp_path, capsys, evidence, index, label, scale, read, write
+):
+    evidence[index]["product"]["p0"]["bedrock"][0].update(
+        cache_read_tokens=read and read * scale, cache_write_tokens=write and write * scale
+    )
+    report = compare(tmp_path, capsys, evidence)
+    assert report["verdict"] == "inconclusive"
+    product = report["product"]
+    assert product["total_requests"] == {"before": 60, "after": 60}
+    assert product["retries"] == {"before": 20, "after": 20}
+    metrics = product["metrics"]
+    assert metrics["tokens"][label] is None
+    assert metrics["tokens"]["verdict"] == "inconclusive"
+    assert metrics["tokens"]["reasons"] == ["missing_measurement"]
+    assert metrics["wall_p95_us"]["verdict"] == metrics["billed_usd"]["verdict"] == "met"
+
+
+@pytest.mark.parametrize("field", ["cache_read_tokens", "cache_write_tokens"])
+@pytest.mark.parametrize("value", [-1, True, 1.0, "1", 2**63])
+def test_invalid_cache_count_is_a_malformed_file(tmp_path, capsys, evidence, field, value):
+    row = evidence[2]["product"]["p0"]
+    row["bedrock"][0][field] = value
+    compare(tmp_path, capsys, evidence, code=2)
+    # 다른 측정값을 몰라도 잘못된 형식을 숨기지 않는다.
+    row["bedrock"][0]["retries"] = None
+    compare(tmp_path, capsys, evidence, code=2)
 
 
 @pytest.mark.parametrize("target", ["p0", "p1"])

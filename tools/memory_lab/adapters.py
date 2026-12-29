@@ -236,7 +236,7 @@ async def _recent(scope: Scope, run: Run, access: Access) -> AsyncIterator[Adapt
 
 
 class Recorded:
-    """제품이 저장하려 한 키를 남기고 실제 저장소에 그대로 전달한다."""
+    """시도한 저장의 누락을 드러낸다. 삭제 표시와 이미 잊은 말은 저장 시도가 아니다."""
 
     def __init__(self, store: BaseStore):
         self._store = store
@@ -246,11 +246,15 @@ class Recorded:
     def __getattr__(self, name: str):
         return getattr(self._store, name)
 
-    async def aput(self, namespace, key, *args, **kwargs) -> None:
+    async def put_memory(self, conn, namespace, key, value, said_at=None) -> bool:
+        new = await self._store.aget(namespace, key) is None
         self.keys.append(key)
-        if await self._store.aget(namespace, key) is None:
+        saved = await self._store.put_memory(conn, namespace, key, value, said_at)
+        if not saved:
+            self.keys.remove(key)
+        elif new:
             self.new_keys.append(key)
-        await self._store.aput(namespace, key, *args, **kwargs)
+        return saved
 
 
 class Hearts:

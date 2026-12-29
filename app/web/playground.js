@@ -1245,6 +1245,292 @@ $("#activities").onclick = () => {
   load();
 };
 
+const memoryPath = "/runs/memory";
+const consentPath = memoryPath + "/sensitive-consent";
+// 법에서 동의 전에 알리도록 정한 네 가지. 항목은 app/memory/extraction.py의 sensitive 기준과 같아야 한다.
+const consentFacts = [
+  ["목적", "알려 준 건강 상태나 신념에 맞춰 다음 대화에 답하기"],
+  ["항목", "본인이 말한 건강, 질병, 장애, 복용하는 약, 알레르기, 임신, 성생활, 종교, 사상과 신념, 정치적 견해, 정당이나 노동조합 가입, 유전정보, 생체정보, 범죄 경력, 인종과 민족"],
+  ["보관 기간", "동의를 철회하거나 직접 지울 때까지. '이번 주만'처럼 기간을 말한 내용은 그 기간이 끝나면 쓰지 않고, 그 뒤 서버가 정리할 때 지웁니다."],
+  ["거부할 권리와 불이익", "동의하지 않아도 대화와 나머지 기억은 그대로 쓸 수 있습니다. 민감정보는 필요할 때마다 다시 알려 줘야 합니다. 동의한 뒤에도 언제든지 철회할 수 있습니다."],
+];
+
+// 창을 닫아도 보낸 변경은 계속된다. 다시 연 창은 변경이 끝난 뒤에 읽는다.
+let memoryWork = Promise.resolve();
+let consentDecided = false;
+
+// 응답이 오지 않는 요청 하나가 다음 조회와 철회를 계속 막지 않게 한다.
+// 변경은 서버의 연결 대기(10초)와 문장별 제한(5초)을 모두 합친 시간보다 오래 기다린다.
+// 먼저 포기하면 다시 읽은 뒤에 저장되거나 지워져 화면과 서버가 달라진다.
+// DB 연결 자체가 더 오래 멈추면 그럴 수 있어, 확인하지 못했을 때는 다시 열어 보라고 안내한다.
+function memoryApi(path, options) {
+  return api(path, {...options, signal:AbortSignal.timeout(options?.method ? 90000 : 20000)});
+}
+
+function changeMemory(work) {
+  // 끝난 것만 알면 된다. 응답을 남기면 지운 기억의 글이 화면을 닫아도 남는다.
+  memoryWork = Promise.allSettled([memoryWork, work]).then(() => {});
+  return work;
+}
+
+function showConsentPrompt(choice) {
+  // 한 번 고르면 고르지 않은 상태로 돌아가지 않는다. 늦게 온 예전 응답으로 다시 권하지 않는다.
+  consentDecided ||= choice.decided_at !== null;
+  $("#consentPrompt").hidden = !config?.memory_enabled || consentDecided;
+}
+
+async function readConsent() {
+  await memoryWork;
+  const choice = await memoryApi(consentPath);
+  showConsentPrompt(choice);
+  return choice;
+}
+
+async function saveConsent(agreed, confirmed) {
+  if (!agreed && !confirmed) {
+    // 다른 탭에서 동의했을 수 있다. 확인받지 않고 저장된 민감정보를 지우지 않는다.
+    const now = await memoryApi(consentPath);
+    if (now.agreed) return now;
+  }
+  return memoryApi(consentPath, {
+    method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({agreed}),
+  });
+}
+
+function openMemories() {
+  const root = append(openDialog("기억"), "div", "", "memories");
+  const about = [
+    config && !config.memory_enabled && "이 서버는 지금 새로 기억하지 않습니다. 이미 저장한 기억은 보고 지울 수 있지만 고칠 수는 없습니다.",
+    config?.shared && "지금 로그인한 방법으로 저장한 기억만 보입니다. 앱이나 API 키로 저장한 기억은 따로 보관합니다.",
+  ].filter(Boolean).join(" ");
+  if (about) append(root, "p", about);
+
+  const status = parent => {
+    const el = append(parent, "div", "", "memory-notice");
+    el.setAttribute("role", "status");
+    return el;
+  };
+  const heading = text => {
+    const el = append(root, "h3", text);
+    el.tabIndex = -1;
+    return el;
+  };
+  const consentTitle = heading("민감정보 기억");
+  const consent = append(root, "div", "", "memory-consent");
+  const consentNotice = status(root);
+  const listTitle = heading("저장된 기억");
+  const summary = append(root, "p", "");
+  const list = append(root, "ul", "");
+  const listNotice = status(root);
+  const retry = append(root, "button", "다시 시도", "outline");
+  let latest = 0;
+
+  function showConsent({agreed, decided_at}) {
+    consent.replaceChildren();
+    const when = decided_at && new Date(decided_at).toLocaleDateString("ko-KR", {dateStyle:"medium"});
+    append(consent, "p", agreed ? "동의함 · " + when
+      : when ? "동의하지 않음 · " + when
+      : "아직 선택하지 않았습니다. 선택하기 전에는 동의하지 않은 것으로 처리합니다.");
+    const details = append(consent, "details", "");
+    details.open = !decided_at;
+    append(details, "summary", "민감정보를 기억하는 목적과 범위");
+    for (const [name, text] of consentFacts) {
+      const fact = append(details, "div", "", "consent-fact");
+      append(fact, "strong", name);
+      append(fact, "span", text);
+    }
+    append(details, "p", "동의는 저장에만 적용합니다. 보낸 메시지는 동의하지 않아도 답변을 만드는 AI 모델에 전송되고, 저장한 기억도 이후 대화에서 전송됩니다. 민감정보인지는 AI가 판단하므로 놓친 내용은 동의 없이 저장될 수 있습니다. 아래 목록에서 확인하고 지워 주세요.");
+    // 동의 버튼은 안내를 펼쳐야 보인다. 철회는 바로 할 수 있게 밖에 둔다.
+    const actions = append(agreed ? consent : details, "div", "", "consent-actions");
+    if (agreed) {
+      append(actions, "button", "동의 철회", "outline").onclick = () => {
+        if (confirm("동의를 철회할까요? 동의를 받아 저장한 민감정보를 바로 모두 지우며 되돌릴 수 없습니다.")) decide(false, true);
+      };
+      return;
+    }
+    append(actions, "button", "동의", "outline").onclick = () => decide(true);
+    if (!decided_at) append(actions, "button", "동의하지 않음", "outline").onclick = () => decide(false);
+  }
+
+  async function decide(agreed, confirmed) {
+    // 응답이 늦어도 예전 선택과 지우는 중인 글을 남겨 두지 않는다.
+    consent.replaceChildren();
+    append(consent, "p", "선택을 저장하는 중입니다.");
+    consentNotice.textContent = "";
+    const saving = changeMemory(saveConsent(agreed, confirmed));
+    if (!agreed) load();
+    let choice;
+    try {
+      choice = await saving;
+      showConsentPrompt(choice);
+    } catch { /* 저장하고 응답만 잃었을 수 있어 아래에서 현재 선택을 다시 읽는다. */ }
+    if (!root.isConnected) return;
+    let known = true;
+    if (choice) showConsent(choice);
+    else known = await loadConsent();
+    consentNotice.textContent = !known ? "선택을 저장했는지 확인하지 못했습니다. '다시 시도'를 눌러 현재 상태를 확인해 주세요."
+      : !choice ? "선택을 저장했는지 확인하지 못했습니다. 위에 표시된 상태가 늦게 바뀔 수 있으니 잠시 뒤 '기억'을 다시 열어 확인해 주세요."
+      : choice.agreed !== agreed ? "다른 화면에서 이미 동의했습니다. 그만두려면 '동의 철회'를 눌러 주세요."
+      : agreed ? "동의를 저장했습니다. 지금 처리 중인 메시지에도 적용될 수 있습니다."
+      : "선택을 저장했습니다. 동의를 받아 저장한 민감정보는 남아 있지 않습니다.";
+    consentTitle.focus();
+  }
+
+  async function loadConsent() {
+    consent.replaceChildren();
+    append(consent, "p", "동의 여부를 불러오는 중입니다.");
+    try {
+      showConsent(await readConsent());
+      return true;
+    } catch {
+      consent.replaceChildren();
+      append(consent, "p", "동의 여부를 불러오지 못했습니다.");
+      append(consent, "button", "다시 시도", "outline").onclick = () => {
+        consentNotice.textContent = "";
+        loadConsent();
+      };
+      return false;
+    }
+  }
+
+  function count() {
+    summary.textContent = list.childElementCount
+      ? list.childElementCount + "건 · 최근에 저장한 순서"
+      : "저장된 기억이 없습니다.";
+  }
+
+  function editor(item, line) {
+    const box = document.createElement("li");
+    box.className = "editing";
+    const text = append(box, "textarea", item.content);
+    text.rows = 3;
+    text.maxLength = 4000;
+    text.setAttribute("aria-label", "고칠 글");
+    append(box, "small", "저장하면 기존 글은 바로 지워지며 되돌릴 수 없습니다. 고친 글은 민감정보인지 판단하도록 AI 모델에 보냅니다.");
+    const actions = append(box, "span", "", "memory-actions");
+    const save = append(actions, "button", "저장", "outline edit");
+    const cancel = append(actions, "button", "취소", "outline edit");
+    const notice = status(box);
+    const check = () => {
+      const now = text.value.trim();
+      save.disabled = !now || now === item.content;
+    };
+    check();
+    text.oninput = check;
+    cancel.onclick = () => {
+      box.replaceWith(line);
+      line.querySelector(".edit").focus();
+    };
+    save.onclick = async () => {
+      save.disabled = cancel.disabled = text.readOnly = true;
+      listNotice.textContent = "";
+      notice.textContent = "저장하는 중입니다.";
+      let changed;
+      try {
+        changed = await changeMemory(memoryApi(memoryPath + "/" + item.memory_id, {
+          method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({text:text.value}),
+        }));
+      } catch (error) {
+        // 그사이 목록을 새로 읽었으면 새 목록이 결과를 보여 준다.
+        if (!box.isConnected) return;
+        if (error.status === 404) {
+          await load();
+          listNotice.textContent = "이미 고쳤거나 지웠거나 기간이 끝난 기억이라 저장하지 않았습니다.";
+          listTitle.focus();
+          return;
+        }
+        // 상태가 없으면 응답을 받지 못한 것이다. 서버에는 저장됐을 수 있다.
+        notice.textContent = error.status ? error.message
+          : "고쳤는지 확인하지 못했습니다. 잠시 뒤 '기억'을 다시 열어 확인해 주세요.";
+        cancel.disabled = text.readOnly = false;
+        check();
+        text.focus();
+        return;
+      }
+      if (!box.isConnected) return;
+      const next = row(changed);
+      box.replaceWith(next);
+      listNotice.textContent = "기억을 고쳤습니다.";
+      next.querySelector(".edit").focus();
+    };
+    return box;
+  }
+
+  function row(item) {
+    const line = document.createElement("li");
+    const info = append(line, "div", "");
+    append(info, "p", item.text);
+    // expires_at은 마지막 날의 다음 날 0시(서울)이다.
+    const until = item.expires_at && new Date(new Date(item.expires_at) - 1)
+      .toLocaleDateString("ko-KR", {dateStyle:"medium", timeZone:"Asia/Seoul"}) + "까지";
+    const labels = [item.sensitive && "민감정보", until].filter(Boolean).join(" · ");
+    if (labels) append(info, "small", labels);
+    const actions = append(line, "span", "", "memory-actions");
+    if (config?.memory_enabled) {
+      const edit = append(actions, "button", "고치기", "outline edit");
+      edit.setAttribute("aria-label", "고치기: " + item.text.slice(0, 80));
+      edit.onclick = () => {
+        const box = editor(item, line);
+        line.replaceWith(box);
+        box.querySelector("textarea").focus();
+      };
+    }
+    const remove = append(actions, "button", "삭제", "outline remove");
+    remove.setAttribute("aria-label", "삭제: " + item.text.slice(0, 80));
+    remove.onclick = async () => {
+      if (!confirm("이 기억을 지울까요? 되돌릴 수 없습니다. 대화에 남은 글은 함께 지우지 않습니다.\n\n바꿔 말하기 전의 말이 목록에 남아 있으면 이 기억을 지운 뒤 그 말이 다시 쓰일 수 있습니다. 필요 없으면 그 기억도 지워 주세요.")) return;
+      remove.disabled = true;
+      listNotice.textContent = "";
+      try {
+        await changeMemory(memoryApi(memoryPath + "/" + item.memory_id, {method:"DELETE"}));
+      } catch (error) {
+        // 그사이 목록을 새로 읽었으면 새 목록이 결과를 보여 준다.
+        if (!line.isConnected) return;
+        // 404는 이미 지웠거나 기간이 끝났다는 뜻이다.
+        if (error.status !== 404) {
+          listNotice.textContent = "지웠는지 확인하지 못했습니다. 다시 삭제하거나 잠시 뒤 '기억'을 다시 열어 확인해 주세요.";
+          remove.disabled = false;
+          return;
+        }
+      }
+      if (!line.isConnected) return;
+      const next = line.nextElementSibling ?? line.previousElementSibling;
+      line.remove();
+      count();
+      listNotice.textContent = "기억을 지웠습니다.";
+      (next?.querySelector("button:last-of-type") ?? listTitle).focus();
+    };
+    return line;
+  }
+
+  async function load() {
+    const request = ++latest;
+    retry.hidden = true;
+    // 새 목록을 받을 때까지 철회로 지운 글을 남겨 두지 않는다.
+    list.replaceChildren();
+    listNotice.textContent = "";
+    summary.textContent = "기억을 불러오는 중입니다.";
+    let items;
+    try {
+      await memoryWork;
+      ({items} = await memoryApi(memoryPath));
+    } catch {
+      if (request !== latest) return;
+      summary.textContent = "기억을 불러오지 못했습니다.";
+      retry.hidden = false;
+      return;
+    }
+    // 철회하기 전에 요청한 목록이 늦게 와도 지운 민감정보를 다시 보여 주지 않는다.
+    if (request !== latest) return;
+    list.append(...items.map(row));
+    count();
+  }
+  retry.onclick = load;
+  loadConsent();
+  load();
+}
+$("#memories").onclick = $("#consentPrompt").onclick = openMemories;
+
 function openUsage(title, path) {
   const panel = openDialog(title);
   const root = append(panel, "div", "", "usage-report");
@@ -1595,6 +1881,8 @@ try {
 }
 showHint(restoreHint);
 updateControls();
+// 확인하지 못하면 권하지 않는다. 고르기 전에는 서버가 민감정보를 저장하지 않는다.
+if (config?.memory_enabled) readConsent().catch(() => {});
 
 $("#logout").onclick = async () => {
   try {

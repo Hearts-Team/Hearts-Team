@@ -187,6 +187,8 @@ Screenshots are S-tier - when the environment is set up for it and the change is
 
 Execution-based evidence is A-tier. Test results, console output. Show the exact test that now fails and passes, using pseudocode.
 
+Right after you open a PR to `dev`, run the read-only command in [매월 첫 PR의 증거 점검](../../../docs/development.md#매월-첫-pr의-증거-점검). If your PR is the first of the month, add that month's record to Evidence once. Use the existing CI results. Leave missing evidence inconclusive. This check does not block a merge.
+
 ### Merge Danger
 
 A PR is a one-way door when it does any of these. Everything else is two-way.
@@ -195,5 +197,7 @@ A PR is a one-way door when it does any of these. Everything else is two-way.
 - Data loss: because of the deployment, user data that is already stored is lost or becomes unusable, and a revert does not bring it back. Deletion that a user asks for, temporary data, test data, and deployment images do not count.
 
 Judge what happens after the merge, not whether the commit can be reverted. Reverting the code does not bring back data that was already sent or deleted. CI fails when the body has no door.
+
+When a PR to `dev` adds a file under `migrations/versions/`, apply it to the server database before the merge (`migrations/README.md`). Then add this line under the door: `**서버 DB:** <revision> 적용함`. Write it only after you saw the new version on the server. The `Door` check fails without it, because a merge without the migration stops every later deploy.
 
 The blast radius is the potential impact or scope of the changes introduced by this PR. Consider all possibilities. Examples are layout shift, breakages for consumers, mobile responsiveness, etc.

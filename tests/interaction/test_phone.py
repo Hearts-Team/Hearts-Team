@@ -15,7 +15,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, ToolMessage
 
-from app.contracts import ApprovalStatus, Scope
+from app.contracts import ApprovalStatus, Scope, ToolOutcome
 from app.contracts.interfaces import StepDriver
 from app.integration.connectors.kat import CallSpec, KatClient, KatSettings, normalize
 from app.interaction import phone
@@ -239,14 +239,19 @@ def test_report_retry_requires_saved_result(client, fake, monkeypatch, committed
         first = client.post("/kat/result", headers=headers, json=body)
         assert first.status_code == (200 if committed else 503)
         assert "private storage error" not in first.text
-        assert client.get(path).json()["result"] == (body if committed else None)
+        snapshot = client.portal.call(store.aget, phone.CALLS, body["operationId"])
+        assert snapshot.value["report"] == (body if committed else None)
+        assert client.get(path).json()["result"] is None
 
     assert client.post("/kat/result", headers=headers, json=body).status_code == 200
     restored = PhoneService(service.client)
     client.portal.call(restored.restore, store)
     stored = restored.calls[UUID(body["operationId"])]
-    assert stored.view(restored.client).result.model_dump(mode="json") == body
+    assert stored.report.model_dump(mode="json") == body
     assert stored.history_id == "history"
+    assert stored.view(restored.client).result is None
+    fake.state = "COMPLETED"
+    assert client.portal.call(restored.refresh, stored).result.model_dump(mode="json") == body
     assert len(fake.dials) == 1
 
 
@@ -270,7 +275,7 @@ def test_concurrent_reports_wait_for_one_write(client, fake, monkeypatch, discon
             await release.wait()
             await put(*args, **kwargs)
 
-        monkeypatch.setattr(type(service.store), "aput", slow_write)
+        patch.setattr(type(service.store), "aput", slow_write)
         app = FastAPI()
         app.post("/kat/result")(service.receive)
         transport = httpx.ASGITransport(app=app)
@@ -288,6 +293,7 @@ def test_concurrent_reports_wait_for_one_write(client, fake, monkeypatch, discon
                     first.cancel()
                 await asyncio.sleep(0)
                 assert not retry.done() and not conflict.done()
+                assert call.report is None
                 assert call.view(service.client).result is None
             finally:
                 release.set()
@@ -300,7 +306,12 @@ def test_concurrent_reports_wait_for_one_write(client, fake, monkeypatch, discon
             assert (await conflict).status_code == 409
             assert writes == 1
 
-    client.portal.call(scenario)
+    with monkeypatch.context() as patch:
+        client.portal.call(scenario)
+    snapshot = client.portal.call(service.store.aget, phone.CALLS, body["operationId"])
+    assert snapshot.value["report"] == body
+    assert client.get(path).json()["result"] is None
+    fake.state = "COMPLETED"
     assert client.get(path).json()["result"] == body
     assert len(fake.dials) == 1
 
@@ -512,6 +523,22 @@ def phone_result(model):
     )
 
 
+def approved_run(client, monkeypatch):
+    model, path, approval = start_phone_run(client, monkeypatch)
+    decide_run(client, path, approval, True).raise_for_status()
+    call = wait_call(client, approval)
+    return model, path, call, sample_report(call)
+
+
+def assert_phone_event(client, path, expected, report):
+    stream = client.get(path + "/events").text
+    events = [json.loads(s[6:]) for s in stream.splitlines() if s.startswith("data: ")]
+    assert [(e["event_type"], e["tool_outcome"]) for e in events if "tool_outcome" in e] == [
+        ("tool_completed", expected)
+    ]
+    assert report["summary"] not in stream
+
+
 @pytest.mark.parametrize(
     ("reported", "expected"),
     [
@@ -525,9 +552,7 @@ def phone_result(model):
 def test_finished_call_and_business_outcome_are_independent(
     client, monkeypatch, fake, reported, expected
 ):
-    model, path, approval = start_phone_run(client, monkeypatch)
-    assert decide_run(client, path, approval, True).status_code == 200
-    headers, report = sample_report(wait_call(client, approval))
+    model, path, call, (headers, report) = approved_run(client, monkeypatch)
     report["outcome"] = reported
     assert client.post("/kat/result", json=report, headers=headers).status_code == 200
     fake.state = "COMPLETED"
@@ -535,12 +560,58 @@ def test_finished_call_and_business_outcome_are_independent(
     assert len(fake.dials) == 1
     result = phone_result(model)
     assert result["outcome"] == expected and result["data"]["outcome"] == reported
-    stream = client.get(path + "/events").text
-    events = [json.loads(s[6:]) for s in stream.splitlines() if s.startswith("data: ")]
-    assert [(e["event_type"], e["tool_outcome"]) for e in events if "tool_outcome" in e] == [
-        ("tool_completed", expected)
-    ]
-    assert report["summary"] not in stream
+    assert result["data"]["summary"] == report["summary"]
+    assert client.get(call).json()["result"] == report
+    assert_phone_event(client, path, expected, report)
+
+
+@pytest.mark.parametrize(
+    ("status", "late"),
+    [
+        ("FAILED", False),
+        ("CANCELED", False),
+        ("REJECTED", False),
+        ("NO_ANSWER", False),
+        ("BUSY", False),
+        ("FAILED", True),
+    ],
+)
+def test_conflicting_confirmation_survives_restart(client, monkeypatch, fake, status, late):
+    model, path, call, (headers, report) = approved_run(client, monkeypatch)
+    report.update(outcome="CONFIRMED", summary="예약 확정 TEST-42")
+    if late:
+        fake.state = status
+        wait_run(client, path, "completed")
+        assert client.get(call).json()["result"] is None
+    assert client.post("/kat/result", json=report, headers=headers).json() == {"ok": True}
+    if not late:
+        assert client.get(call).json()["result"] is None
+        fake.state = status
+        wait_run(client, path, "completed")
+
+    # 종료 후에 온 보고는 이미 끝난 실행을 다시 열지 않는다.
+    expected = "failed" if late else "unknown"
+    result = phone_result(model)
+    assert result["outcome"] == expected and result["data"]["status"] == status
+    assert report["summary"] not in str(result) and "CONFIRMED" not in str(result)
+    assert_phone_event(client, path, expected, report)
+
+    view = client.get(call).json()
+    assert view["finished"] and view["status"] == status
+    assert view["result"]["operationId"] == report["operationId"]
+    assert view["result"]["outcome"] == "UNKNOWN"
+    assert "확인" in view["result"]["summary"] and report["summary"] not in str(view)
+
+    service = client.app.state.phone
+    client.portal.call(service.restore, service.store)
+    stored = service.calls[UUID(report["operationId"])]
+    assert stored.report.model_dump(mode="json") == report
+    assert client.post("/kat/result", json=report, headers=headers).json() == {"ok": True}
+    assert client.get(call).json()["result"] == view["result"]
+    recovered = client.portal.call(service.recover, stored.approval.action)
+    assert recovered.execution_confirmed and recovered.outcome == ToolOutcome.UNKNOWN
+    assert report["summary"] not in recovered.model_dump_json()
+    assert model.ainvoke.await_count == 2 and len(fake.dials) == 1
 
 
 def test_invalid_edits_do_not_consume_approval(client, monkeypatch, fake):
@@ -742,6 +813,95 @@ def test_phone_without_report_is_not_success(client, monkeypatch, fake, state, e
     assert len(fake.dials) == 1
 
 
+def test_late_report_survives_capacity_and_restart(client, monkeypatch, fake):
+    monkeypatch.setattr(phone, "MAX_CALLS", 2)
+    monkeypatch.setattr(phone, "RESULT_GRACE_SECONDS", 0)
+    model, path, approval = start_phone_run(client, monkeypatch)
+    fake.state = "COMPLETED"
+    decide_run(client, path, approval, True).raise_for_status()
+    wait_run(client, path, "completed")
+    assert phone_result(model)["outcome"] == "unknown"
+    call = "/phone-calls/" + approval["action"]["operation_id"]
+    headers, report = sample_report(call)
+    rejected = prepare(client)
+    client.post(rejected + "/decision", json={"approve": False}).raise_for_status()
+    prepare(client)
+
+    service = client.app.state.phone
+    client.portal.call(service.restore, service.store)
+    assert client.get(rejected).status_code == 404
+    assert client.get(call).json()["result"] is None
+    assert (
+        client.post(
+            "/kat/result", json=report, headers=headers | {"X-Zerocall-Call-Id": "other"}
+        ).status_code
+        == 404
+    )
+    assert client.post("/kat/result", json=report, headers=headers).status_code == 200
+    assert client.get(call).json()["result"] == report
+    assert phone_result(model)["outcome"] == "unknown" and model.ainvoke.await_count == 2
+    assert len(fake.dials) == 1
+
+
+def test_capacity_while_only_evictable_call_is_being_removed(fake, monkeypatch):
+    async def scenario():
+        settings = KatSettings("fake", "https://example.org/kat/result", "z" * 40)
+        service = PhoneService(KatClient(settings, httpx.MockTransport(fake)))
+        owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+        spec = CallSpec(phone_number="01000000000", objective="시험")
+        fake.state = "COMPLETED"
+        sent = await service.prepare(owner, spec)
+        await service.decide(service.owned(owner, sent.id), True)
+        rejected = await service.prepare(owner, spec)
+        await service.decide(service.owned(owner, rejected.id), False)
+        deleting, resume = asyncio.Event(), asyncio.Event()
+        delete = service.store.adelete
+
+        async def delayed(store, namespace, key):
+            deleting.set()
+            await asyncio.wait_for(resume.wait(), 2)
+            await delete(namespace, key)
+
+        monkeypatch.setattr(type(service.store), "adelete", delayed)
+        first = asyncio.create_task(service.prepare(owner, spec))
+        await asyncio.wait_for(deleting.wait(), 2)
+        try:
+            with pytest.raises(HTTPException, match="429"):
+                await service.prepare(owner, spec)
+        finally:
+            resume.set()
+            admitted = await first
+        await service.restore(service.store)
+        assert service.owned(owner, admitted.id).approval.status == ApprovalStatus.PENDING
+        assert (await service.refresh(service.owned(owner, sent.id))).status == "COMPLETED"
+        assert len(fake.dials) == 1
+
+    monkeypatch.setattr(phone, "MAX_CALLS", 2)
+    asyncio.run(scenario())
+
+
+def test_evicted_report_is_not_acknowledged_after_delete_reply_is_lost(client, monkeypatch, fake):
+    monkeypatch.setattr(phone, "MAX_CALLS", 1)
+    fake.state = "COMPLETED"
+    path = prepare(client)
+    client.post(path + "/decision", json={"approve": True}).raise_for_status()
+    headers, report = sample_report(path)
+    client.post("/kat/result", json=report, headers=headers).raise_for_status()
+    service = client.app.state.phone
+    delete = service.store.adelete
+
+    async def lost_reply(store, namespace, key):
+        await delete(namespace, key)
+        raise TimeoutError
+
+    monkeypatch.setattr(type(service.store), "adelete", lost_reply)
+    with pytest.raises(TimeoutError):
+        prepare(client)
+    assert client.post("/kat/result", json=report, headers=headers).status_code == 404
+    assert client.get(path).status_code == 404
+    assert len(fake.dials) == 1
+
+
 def test_restart_during_call_reports_result_without_redial(monkeypatch, fake):
     """통화 중 서버가 재시작돼도 기존 통화의 결과를 받아 이어 간다."""
     storage = checkpoint.memory_storage()
@@ -867,6 +1027,32 @@ def test_error_payload_is_redacted(client, fake):
     result = client.post(prepare(client) + "/decision", json={"approve": True})
     assert "AO016" in result.text and "sensitive echo" not in result.text
     assert result.json()["finished"] and not fake.events
+
+
+def test_restore_does_not_hide_previously_admitted_calls(client, monkeypatch, fake):
+    monkeypatch.setattr(phone, "MAX_CALLS", 2)
+    fake.state = "COMPLETED"
+    call = prepare(client)
+    client.post(call + "/decision", json={"approve": True}).raise_for_status()
+    rejected = prepare(client)
+    client.post(rejected + "/decision", json={"approve": False}).raise_for_status()
+    monkeypatch.setattr(phone, "MAX_CALLS", 1)
+    service = client.app.state.phone
+    client.portal.call(service.restore, service.store)
+    response = client.post(
+        "/phone-calls",
+        json={
+            "phone_number": "+82 10-0000-0000",
+            "objective": "영업시간 문의",
+            "restrictions": "예약 금지",
+        },
+    )
+    assert response.status_code == 429
+    assert client.get(rejected).status_code == 200
+    headers, report = sample_report(call)
+    assert client.post("/kat/result", json=report, headers=headers).status_code == 200
+    assert client.get(call).json()["result"] == report
+    assert len(fake.dials) == 1
 
 
 def test_daily_dial_limit_per_user_and_total(fake, monkeypatch):

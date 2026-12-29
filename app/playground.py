@@ -33,6 +33,8 @@ from app.core.config import (
     MAX_TOOL_CALLS,
     BedrockConfig,
     BedrockConfigError,
+    ModelRole,
+    ModelRoutes,
     automatic_routing,
     bedrock_preset,
     default_mode,
@@ -62,6 +64,8 @@ from app.interaction.router import widget_router
 from app.interaction.widget_provider import HeartsWidgets
 from app.memory import conversation
 from app.memory.router import router as memory_router
+from app.proactivity.memory_proposals import MemoryProposals
+from app.proactivity.router import router as proposal_router
 from app.runtime import mobile
 from app.runtime.check_requests import CheckProviders
 from app.runtime.checkpoint import RuntimeStore
@@ -173,10 +177,16 @@ def install_playground(
     @app.exception_handler(RequestValidationError)
     async def private_input(request: Request, exc: RequestValidationError):
         if request.url.path.startswith(
-            ("/api/calendar/events", "/api/devices/", "/api/notifications")
+            ("/api/calendar/events", "/api/devices/", "/api/notifications", "/api/proposals/")
         ):
             return JSONResponse(
-                {"detail": "일정·알림 또는 기기 입력을 확인하세요."}, status_code=422
+                {"detail": "일정·알림·제안 또는 기기 입력을 확인하세요."}, status_code=422
+            )
+        if request.url.path.startswith(("/runs/memory", "/api/runs/memory")):
+            # 기본 응답에는 사용자가 쓴 글이 들어간다.
+            return JSONResponse(
+                {"detail": "기억 요청의 형식을 확인하세요. 글은 1~4,000자로 입력해 주세요."},
+                status_code=422,
             )
         return await request_validation_exception_handler(request, exc)
 
@@ -324,6 +334,8 @@ def install_playground(
             },
             "phone_enabled": settings is not None,
             "memory_enabled": conversation.enabled(),
+            "memory": {"answers": conversation.enabled(), "proposals": conversation.enabled()},
+            "user_id": request.state.scope.user_id,
             "shared": shared,
             "web_session": request.state.web_session,
             "developer_keys": request.state.can_manage_keys,
@@ -334,7 +346,11 @@ def install_playground(
             "bedrock_model": model_id,
             "system_prompt": SYSTEM_PROMPT + QUESTION_RULES,
             "tools": tools,
-            "mobile_use": MobileConfig(**mobile.SUPPORT.model_dump(), routing=True)
+            "mobile_use": MobileConfig(
+                **mobile.SUPPORT.model_dump(),
+                routing=True,
+                vision=ModelRoutes.load(default_mode()).uses_openai(ModelRole.TOOL_SELECT),
+            )
             if mobile.enabled(request)
             else None,
             "browser": {
@@ -356,6 +372,7 @@ def install_playground(
             "/runs/usage", tags=["Agent Loop"], summary="내 API 키의 모델 사용량과 예상 비용"
         )(personal_usage)
     endpoints.include_router(memory_router)
+    endpoints.include_router(proposal_router)
     endpoints.include_router(router)
 
     # 두 경로가 동일한 실행 개수 제한과 종료 처리를 공유한다.
@@ -365,6 +382,13 @@ def install_playground(
             async with AsyncExitStack() as stack:
                 state = await stack.enter_async_context(lifespan(app))
                 storage = state["storage"]
+                proposals = MemoryProposals(
+                    storage, state["runs"], phone=getattr(app.state, "phone", None) is not None
+                )
+                proposals.start()
+                # 저장소와 사용량 원장을 닫기 전에 진행 중인 확인을 멈춘다.
+                stack.push_async_callback(proposals.close)
+                state = {**state, "memory_proposals": proposals}
                 # 공용 앱에서 재시작하면 사라지는 할 일을 만들지 않는다.
                 if (
                     engine is None

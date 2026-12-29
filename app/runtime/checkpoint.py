@@ -1,9 +1,12 @@
 """중단 후 재개할 실행 상태 저장."""
 
 import asyncio
+import hashlib
 import os
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+import socket
+import sys
+from collections.abc import AsyncIterator, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -14,7 +17,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.store.base import BaseStore
 from langgraph.store.memory import InMemoryStore
-from langgraph.store.postgres.aio import AsyncPostgresStore
+from psycopg import AsyncConnection, Error
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
@@ -22,7 +25,7 @@ from app.contracts import Scope
 from app.core.config import RUNTIME_RETENTION_MINUTES
 from app.core.key_usage import UsageLedger
 from app.core.quota import QuotaManager
-from app.memory.store import delete_expired_memories
+from app.memory.store import MemoryPostgresStore, delete_expired_memories
 
 from .activity import ActivityHistory
 
@@ -31,6 +34,8 @@ if TYPE_CHECKING:
     from .runs import RunRecord
 
 RUNS = ("runs",)
+_SWEEP_BATCHES = 10
+_SERVER_LOCK = (0x48525453, 1)  # HRTS. CheckStore의 단일 bigint 잠금과 겹치지 않는다.
 
 
 def decode_run_entry(
@@ -52,7 +57,7 @@ def decode_run_entry(
     return RunRecord.for_restore(key, value, updated_at)
 
 
-class RuntimeStore(AsyncPostgresStore):
+class RuntimeStore(MemoryPostgresStore):
     """만료된 실행과 해당 LangGraph 스레드를 같은 트랜잭션에서 정리한다."""
 
     async def shorten_legacy_retention(self) -> None:
@@ -77,31 +82,61 @@ class RuntimeStore(AsyncPostgresStore):
             return await row.fetchone() is not None
 
     async def sweep_ttl(self) -> int:
-        async with self.conn.connection() as conn:
-            # 실행 외의 만료 항목은 그래프 정리 실패에 영향을 받지 않는다.
-            others = await conn.execute(
-                "DELETE FROM store WHERE expires_at <= now() AND prefix <> %s", RUNS
+        # 다른 종류의 정리는 계속하되 실패는 주기 작업에 돌려준다.
+        removed = 0
+        errors = []
+        for sweep in (_delete_expired_items, delete_expired_memories, _delete_expired_runs):
+            try:
+                async with self.conn.connection() as conn:
+                    removed += await sweep(conn)
+            except Exception as error:
+                errors.append(error)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup("만료 항목 정리에 실패했습니다.", errors)
+        return removed
+
+
+async def _delete_expired_items(conn: AsyncConnection) -> int:
+    removed = 0
+    for _ in range(_SWEEP_BATCHES):
+        rows = await conn.execute(
+            "WITH expired AS ("
+            "SELECT ctid FROM store WHERE expires_at <= now() AND prefix <> %s "
+            "ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED) "
+            "DELETE FROM store USING expired WHERE store.ctid = expired.ctid",
+            RUNS,
+        )
+        removed += rows.rowcount
+        if rows.rowcount < 100:
+            break
+    return removed
+
+
+async def _delete_expired_runs(conn: AsyncConnection) -> int:
+    saver = AsyncPostgresSaver(conn)
+    removed = 0
+    # 실패하면 해당 묶음의 실행 기록도 롤백되어 다음 수거에서 다시 찾을 수 있다.
+    for _ in range(_SWEEP_BATCHES):
+        async with conn.transaction():
+            rows = await conn.execute(
+                "SELECT key FROM store WHERE prefix=%s AND expires_at <= now() "
+                "ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED",
+                RUNS,
             )
-            removed = others.rowcount + await delete_expired_memories(conn)
-            saver = AsyncPostgresSaver(conn)
-            # 한 번에 잠그는 실행 수를 제한한다. 실패하면 해당 묶음의 실행 기록도
-            # 롤백되어 다음 수거에서 다시 찾을 수 있고 그동안 조회에서는 제외된다.
-            while True:
-                async with conn.transaction():
-                    rows = await conn.execute(
-                        "SELECT key FROM store WHERE prefix=%s AND expires_at <= now() "
-                        "ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED",
-                        RUNS,
-                    )
-                    keys = [row["key"] for row in await rows.fetchall()]
-                    if not keys:
-                        return removed
-                    for key in keys:
-                        await saver.adelete_thread(key)
-                    await conn.execute(
-                        "DELETE FROM store WHERE prefix=%s AND key=ANY(%s)", (RUNS[0], keys)
-                    )
-                    removed += len(keys)
+            keys = [row["key"] for row in await rows.fetchall()]
+            if not keys:
+                break
+            for key in keys:
+                await saver.adelete_thread(key)
+            deleted = await conn.execute(
+                "DELETE FROM store WHERE prefix=%s AND key=ANY(%s)", (RUNS[0], keys)
+            )
+            removed += deleted.rowcount
+        if len(keys) < 100:
+            break
+    return removed
 
 
 @dataclass(frozen=True)
@@ -124,9 +159,20 @@ class Storage:
         default_factory=dict, repr=False, compare=False
     )
 
+    # 기억이나 일정으로 만든 글을 따로 보관하는 기능이 등록한다. 근거가 사라진 글을 바로 지운다.
+    evidence_listeners: list[Callable[[Scope], None]] = field(
+        default_factory=list, repr=False, compare=False
+    )
+
     def refresh_widgets(self, scope: Scope) -> None:
         if event := self.widget_events.get(scope):
             event.set()
+
+    def evidence_changed(self, scope: Scope) -> None:
+        """기억이나 일정을 저장하거나 지운 뒤 부른다. 위젯도 두 자료를 모두 쓴다."""
+        self.refresh_widgets(scope)
+        for notify in self.evidence_listeners:
+            notify(scope)
 
     def remember_unconfirmed(self, scope: Scope, request_id: UUID, run_id: UUID) -> None:
         key = (scope, request_id)
@@ -145,10 +191,58 @@ def memory_storage() -> Storage:
     return Storage(InMemorySaver(), InMemoryStore())
 
 
+def _runtime_url() -> str:
+    url = os.getenv("RUNTIME_DATABASE_URL", "").strip()
+    if url and not url.startswith("postgresql://"):
+        raise RuntimeError("RUNTIME_DATABASE_URL에는 postgresql 형식의 주소가 필요합니다.")
+    return url
+
+
+@asynccontextmanager
+async def runtime_owner() -> AsyncIterator[None]:
+    """복원 전부터 종료 저장까지 중복 기동을 막는다. 분산 실행권을 부여하지 않는다."""
+    url = _runtime_url()
+    if not url:
+        yield
+        return
+
+    async with AsyncExitStack() as stack:
+        # 세션 잠금을 작업 풀에 반환하지 않는다. 잠금 대기 없이 기동을 거절한다.
+        try:
+            async with asyncio.timeout(6):
+                conn = await stack.enter_async_context(
+                    await AsyncConnection.connect(
+                        url,
+                        autocommit=True,
+                        connect_timeout=3,
+                        application_name="hearts-runtime-owner",
+                        options="-c statement_timeout=3000",
+                    )
+                )
+                locked = await conn.execute("SELECT pg_try_advisory_lock(%s, %s)", _SERVER_LOCK)
+                if await locked.fetchone() != (True,):
+                    raise RuntimeError("이 Runtime DB를 사용하는 API 서버가 이미 있습니다.")
+        except (Error, TimeoutError):
+            raise RuntimeError("Runtime DB의 서버 잠금을 확인할 수 없습니다.") from None
+
+        if sys.platform == "linux":
+            # 같은 컨테이너의 워커는 DB 연결이 끊겨도 서로 복원하지 않는다.
+            # abstract 주소만 점유한다. listen하지 않고 파일도 남기지 않는다.
+            info = conn.info
+            endpoint = f"{info.host}\0{info.port}\0{info.dbname}".encode()
+            lease = stack.enter_context(socket.socket(socket.AF_UNIX))
+            try:
+                lease.bind(b"\0hearts-runtime-" + hashlib.sha256(endpoint).digest())
+            except OSError:
+                raise RuntimeError("Runtime DB의 로컬 워커 잠금을 얻을 수 없습니다.") from None
+
+        yield
+
+
 @asynccontextmanager
 async def open_storage() -> AsyncIterator[Storage]:
     """RUNTIME_DATABASE_URL이 없으면 메모리에만 저장하며 재시작 후 이어 갈 수 없다."""
-    url = os.getenv("RUNTIME_DATABASE_URL", "").strip()
+    url = _runtime_url()
     value = os.getenv("HEARTS_ACTIVITY_RETENTION_MINUTES", "").strip()
     minutes = None
     if value:
@@ -161,8 +255,6 @@ async def open_storage() -> AsyncIterator[Storage]:
     if not url:
         yield memory_storage()
         return
-    if not url.startswith("postgresql://"):
-        raise RuntimeError("RUNTIME_DATABASE_URL에는 postgresql 형식의 주소가 필요합니다.")
     async with AsyncConnectionPool(
         url,
         min_size=1,

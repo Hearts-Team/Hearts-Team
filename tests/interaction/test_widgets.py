@@ -67,6 +67,23 @@ def test_focus_order_is_independent_of_complete_lists_and_verified_work_count():
     assert not hasattr(collection(data, "schedule").items[0], "body")
 
 
+def test_completed_schedule_counts_but_completed_task_does_not():
+    data = example(owner())
+    meeting, first, second, *_ = data.candidates
+    candidates = (
+        meeting.model_copy(update={"completed": True}),
+        first.model_copy(update={"completed": True}),
+        second,
+    )
+    focus, day = snapshot(data.model_copy(update={"candidates": candidates})).widgets
+    task, group = focus.components
+    assert task.type == "item" and group.type == "count"
+    assert (task.target.id, group.target.id) == ("task_2", "today_open_tasks")
+    schedules, tasks = day.components[1], day.components[3]
+    assert schedules.type == "count" and tasks.type == "count"
+    assert (schedules.value, tasks.value) == (1, 1)
+
+
 def test_reject_unavailable_sources_duplicates_and_ambiguous_versions():
     data = example(owner()).model_dump()
     for patch in (

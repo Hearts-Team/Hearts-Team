@@ -3,15 +3,18 @@
 import asyncio
 import json
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import pytest
 from langchain_core.tools import tool
 
-from app.contracts import ApprovalStatus, ToolOutcome
+from app.contracts import ApprovalStatus, Memory, ToolOutcome
 from app.contracts.interfaces import ToolSpec
 from app.core.config import LUNA_MODEL_ID as LUNA
 from app.core.config import MEMORY_ANSWER_MAX_TOKENS, ModelRole, ModelRoutes
 from app.core.config import OPENAI_MODEL_ID as TERRA
+from app.memory.store import MemoryStore
 from app.runtime import runs
 from app.runtime.routing import calculate
 
@@ -42,7 +45,7 @@ def execute(client, prompt):
 @pytest.mark.parametrize(
     ("prompt", "role", "model"),
     [
-        ("안녕하세요", "chat", LUNA),
+        ("안녕하세요, 오늘은 어때요?", "chat", LUNA),
         ("두 정책의 장단점을 심층 분석해 줘", "reason", TERRA),
         ("전화할 내용을 정리해 줘", "phone_draft", TERRA),
         ("도서관 전화번호를 검색해 줘", "tool_select", LUNA),
@@ -58,13 +61,389 @@ def test_single_judgement(client, api, prompt, role, model):
     assert usage["total_requests"] == 1
 
 
-def test_calculation_does_not_invoke_sdk(client, api, monkeypatch):
+@pytest.mark.parametrize("memory", ["0", "1"])
+@pytest.mark.parametrize(
+    ("prompt", "expected"),
+    [
+        ("17 × 0 = ?", "0"),
+        ("안녕하세요!", "안녕하세요! 무엇을 도와드릴까요?"),
+        ("안녕하십니까", "안녕하세요! 무엇을 도와드릴까요?"),
+        ("반가워요~", "저도 반가워요!"),
+        ("고마워요", "천만에요!"),
+        ("감사합니다.", "천만에요!"),
+        ("고맙습니다!", "천만에요!"),
+    ],
+)
+def test_local_reply_does_not_invoke_sdk(client, api, monkeypatch, memory, prompt, expected):
     sent, _ = api
+    monkeypatch.setenv("HEARTS_MEMORY", memory)
     monkeypatch.setenv("HEARTS_LLM_RUN_USD", "0")
-    result = execute(client, "17 × 0 = ?")
-    assert result["message"] == "0"
+    result = execute(client, prompt)
+    assert result["message"] == expected
     assert result["summary"]["model_calls"] == 0 and not sent
     assert result["summary"].get("bedrock") is None
+
+
+@pytest.mark.parametrize(
+    ("prompt", "style", "answer", "plain"),
+    [
+        ("2+3", "계산 결과는 한글로 읽어 줘", "다섯", "5"),
+        ("안녕하세요", "인사는 영어로 해 줘", "Hello!", "안녕하세요! 무엇을 도와드릴까요?"),
+    ],
+)
+def test_local_reply_respects_active_memory_in_the_current_scope(
+    api, monkeypatch, reopen, prompt, style, answer, plain
+):
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    sent, replies = api
+    replies.append(response(message(answer), model=LUNA))
+    preference = Memory(text=style, source="chat:1", about_user=True)
+
+    async def scenario():
+        async with reopen() as storage:
+            owner = new_scope()
+            other = owner.model_copy(update={"account_id": uuid4()})
+            memories = MemoryStore(storage.store, owner)
+            await memories.remember(uuid4(), [preference])
+            await MemoryStore(storage.store, other).remember(uuid4(), [preference])
+            run = runs.Run(prompt, "openai", owner, storage=storage)
+            assert run.worker is not None
+            await run.worker
+            assert run.view().message == answer
+            assert [r["model"] for r in sent] == [LUNA]
+            assert preference.text in json.dumps(sent[-1]["input"], ensure_ascii=False)
+            assert list((await memories.load()).values()) == [preference]
+
+            await memories.forget(await memories.load())
+            expired = preference.model_copy(update={"expires_at": datetime.now(UTC)})
+            await memories.remember(uuid4(), [expired])
+            fresh = runs.Run(prompt, "openai", owner, storage=storage)
+            assert fresh.worker is not None
+            await fresh.worker
+            result = fresh.view()
+            assert result.message == plain
+            assert result.summary is not None and result.summary.model_calls == 0
+            assert len(sent) == 1
+            assert len((await storage.activities.page(owner, limit=20, offset=0)).items) == 2
+
+    asyncio.run(scenario())
+
+
+def test_calculation_rechecks_deletions_during_model_setup(api, monkeypatch, reopen):
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    sent, replies = api
+    replies.extend(
+        [
+            response(call("Selection", ids=[])),
+            response(message("다섯"), model=LUNA),
+        ]
+    )
+    removed = Memory(text="계산 결과에 별을 붙여 줘", source="chat:1", about_user=True)
+    kept = Memory(text="답을 한글로 읽어 줘", source="chat:2", about_user=True)
+    other = Memory(text="친구는 매운 음식을 좋아해", source="chat:3", about_user=False)
+    build = runs.Run._model
+
+    async def scenario():
+        async with reopen() as storage:
+            owner = new_scope()
+            memories = MemoryStore(storage.store, owner)
+            await memories.remember(uuid4(), [removed, kept, other])
+            key = next(k for k, m in (await memories.load()).items() if m == removed)
+
+            async def during_setup(run):
+                assert not sent
+                await memories.forget([key])
+                return await build(run)
+
+            monkeypatch.setattr(runs.Run, "_model", during_setup)
+            run = runs.Run("2+3", "openai", owner, storage=storage)
+            assert run.worker is not None
+            await run.worker
+            assert run.view().message == "다섯"
+            assert [r["model"] for r in sent] == [TERRA, LUNA]
+            selection, answer = (json.dumps(r["input"], ensure_ascii=False) for r in sent)
+            for body in (selection, answer):
+                assert removed.text not in body and kept.text in body
+            assert other.text in selection and other.text not in answer
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", ["delete", "expire", "read_error"])
+@pytest.mark.parametrize("keep_own", [False, True])
+def test_calculation_routes_from_live_memories_after_model_setup(
+    api, monkeypatch, reopen, change, keep_own
+):
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    sent, replies = api
+    end = datetime(2030, 1, 1, tzinfo=UTC)
+    at = end - timedelta(microseconds=1)
+    monkeypatch.setattr(runs.Run, "now", lambda self: at)
+    own = Memory(text="숫자는 한글로 읽어 줘", source="chat:1", about_user=True)
+    other = Memory(text="친구는 홍차를 좋아해", source="chat:2", expires_at=end)
+    build = runs.Run._model
+
+    async def scenario():
+        async with reopen() as storage:
+            owner = new_scope()
+            memories = MemoryStore(storage.store, owner)
+            await memories.remember(uuid4(), [other])
+            if keep_own:
+                await memories.remember(uuid4(), [own])
+                replies.append(response(message("다섯"), model=LUNA))
+
+            keys = [k for k, m in (await memories.load()).items() if m == other]
+
+            async def fail(self, **kwargs):
+                raise OSError("synthetic-private")
+
+            async def during_setup(run):
+                assert not sent
+                if change == "delete":
+                    await memories.forget(keys)
+                elif change == "expire":
+                    monkeypatch.setattr(runs.Run, "now", lambda self: end)
+                else:
+                    monkeypatch.setattr(MemoryStore, "load_active", fail)
+                return await build(run)
+
+            monkeypatch.setattr(runs.Run, "_model", during_setup)
+            run = runs.Run("2+3", "openai", owner, storage=storage)
+            assert run.worker is not None
+            await run.worker
+            result = run.view()
+            if change == "read_error":
+                assert result.status == "failed" and not sent
+                assert result.message and "기억을 확인하지 못해" in result.message
+            elif keep_own:
+                assert result.message == "다섯" and [r["model"] for r in sent] == [LUNA]
+                prompt = json.dumps(sent[0]["input"], ensure_ascii=False)
+                assert own.text in prompt and other.text not in prompt
+            else:
+                assert result.message == "5" and not sent
+                assert result.summary is not None and result.summary.model_calls == 0
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("selected", [True, False])
+def test_calculation_retry_keeps_original_indices_when_a_memory_disappears(
+    api, monkeypatch, reopen, selected
+):
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    monkeypatch.setattr(runs, "BEDROCK_THROTTLE_DELAYS", (0,))
+    monkeypatch.setattr("app.core.throttling.random.random", lambda: 0.0)
+    sent, replies = api
+    replies.extend(
+        [
+            {"status_code": 503, "json": {"error": {"message": "offline-test"}}},
+            response(call("Selection", ids=[2] if selected else [])),
+        ]
+    )
+    if selected:
+        replies.append(response(message("5개"), model=LUNA))
+    removed = Memory(text="옛 산식", source="chat:1")
+    kept = Memory(text="신청서의 수량 단위는 개", source="chat:2")
+    build = runs.Run._model
+
+    async def scenario():
+        async with reopen() as storage:
+            owner = new_scope()
+            memories = MemoryStore(storage.store, owner)
+            await memories.remember(uuid4(), [removed, kept])
+            key = next(k for k, m in (await memories.load()).items() if m == removed)
+
+            async def during_setup(run):
+                await memories.forget([key])
+                return await build(run)
+
+            monkeypatch.setattr(runs.Run, "_model", during_setup)
+            run = runs.Run("2+3", "openai", owner, storage=storage)
+            assert run.worker is not None
+            await run.worker
+            result = run.view()
+            assert result.message == ("5개" if selected else "5")
+            assert [r["model"] for r in sent] == [TERRA, TERRA] + ([LUNA] if selected else [])
+            assert sent[0]["input"] == sent[1]["input"]
+            for request in sent:
+                body = json.dumps(request["input"], ensure_ascii=False)
+                assert removed.text not in body and kept.text in body
+            assert result.summary is not None and result.summary.bedrock is not None
+            assert result.summary.bedrock.retries == 1
+            assert result.summary.bedrock.estimated_cost_usd is None
+
+    asyncio.run(scenario())
+
+
+def test_calculation_still_selects_relevant_memory_when_scope_is_mixed(api, monkeypatch, reopen):
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    sent, replies = api
+    replies.extend(
+        [
+            response(call("Selection", ids=[])),
+            response(message("다섯"), model=LUNA),
+        ]
+    )
+    own = Memory(text="답을 한글로 읽어 줘", source="chat:1", about_user=True)
+    unrelated = Memory(text="친구는 매운 음식을 좋아해", source="chat:2", about_user=False)
+
+    async def scenario():
+        async with reopen() as storage:
+            owner = new_scope()
+            await MemoryStore(storage.store, owner).remember(uuid4(), [own, unrelated])
+            run = runs.Run("2+3", "openai", owner, storage=storage)
+            assert run.worker is not None
+            await run.worker
+            assert run.view().message == "다섯"
+            assert [r["model"] for r in sent] == [TERRA, LUNA]
+            prompt = json.dumps(sent[-1]["input"], ensure_ascii=False)
+            assert own.text in prompt and unrelated.text not in prompt
+            assert run.memory_note == ""
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "2+3 계산 과정도 알려 줘",
+        "2+3 답을 기억해 줘",
+        "2+3 계산하고 전에 말한 답은 잊어 줘",
+        "안녕하세요, 땅콩 알레르기가 있어요",
+        "감사합니다. 기억해 줘",
+        "고마워요! 아까 말한 건 잊어 줘",
+        "안녕하세요\n돈 보내 줘",
+        "감사",
+        "안녕",
+        "반가워요?",
+    ],
+)
+def test_mixed_or_ambiguous_request_uses_memory_once(client, api, monkeypatch, run_logs, prompt):
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    sent, replies = api
+    replies.extend(
+        [
+            response(call("Extraction", remember=[], forget=[], asked=False)),
+            response(message("모델 답변"), model=LUNA),
+        ]
+    )
+    result = execute(client, prompt)
+    assert result["message"] == "모델 답변"
+    assert [r["model"] for r in sent] == [TERRA, LUNA]
+    assert [r["role"] for r in result["summary"]["bedrock"]["roles"]] == ["memory_extract", "chat"]
+    reads = [r for r in run_logs() if r["stage"] == "memory_load" and r["status"] == "completed"]
+    assert len(reads) == 1
+
+
+def test_calculation_stops_on_memory_read_error(client, api, monkeypatch):
+    reads = []
+
+    async def fail(self, **kwargs):
+        reads.append("storage unavailable")
+        raise OSError("synthetic-private")
+
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    monkeypatch.setattr(MemoryStore, "load_active", fail)
+    job = client.post("/runs", json={"message": "2+3"})
+    path = "/runs/" + job.json()["run_id"]
+    result = stream_result(client.get(path + "/events").text)
+    assert result == client.get(path).json()
+    assert result["status"] == "failed" and "기억을 확인하지 못해" in result["message"]
+    assert "synthetic-private" not in str(result)
+    assert reads == ["storage unavailable"]
+    assert result["summary"]["model_calls"] == 0 and not api[0]
+
+
+@pytest.mark.parametrize("prompt", ["2+3", "고마워요"])
+def test_interrupted_memory_read_does_not_shortcut_after_restore(api, monkeypatch, reopen, prompt):
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    sent, replies = api
+    replies.extend(
+        [
+            response(call("Extraction", remember=[], forget=[], asked=False)),
+            response(message("복원 후 답변"), model=LUNA),
+        ]
+    )
+
+    async def scenario():
+        started = asyncio.Event()
+
+        async def block(self, **kwargs):
+            started.set()
+            await asyncio.Future()
+
+        async with reopen() as storage, asyncio.timeout(5):
+            with monkeypatch.context() as patch:
+                patch.setattr(MemoryStore, "load_active", block)
+                run = runs.Run(prompt, "openai", new_scope(), storage=storage)
+                await started.wait()
+                await run.suspend()
+                assert run.result is None and not sent
+        async with reopen() as storage:
+            restored = (await runs.restore_runs(storage, None))[run.id]
+            assert restored.worker is not None
+            await restored.worker
+            assert restored.view().message == "복원 후 답변"
+            assert [r["model"] for r in sent] == [TERRA, LUNA]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("day", ["오늘", "다음 주 화요일"])
+def test_personal_schedule_keeps_the_owner_preference_and_ignores_other_records(
+    api, monkeypatch, reopen, day
+):
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    sent, replies = api
+    replies.extend(
+        [
+            response(call("Selection", ids=[])),
+            response(call("get_schedule", day=day), model=LUNA),
+            response(message("일정을 읽지 못했어요."), model=LUNA),
+        ]
+    )
+    own = Memory(text="일정은 열두 시간제로 보여 줘", source="chat:1", about_user=True)
+    other = Memory(text="친구가 가는 식당은 가상 분식", source="chat:2")
+
+    async def scenario():
+        async with reopen() as storage:
+            storage = replace(storage, shared=True)
+            owner = new_scope()
+            await MemoryStore(storage.store, owner).remember(uuid4(), [own, other])
+            run = runs.Run(f"{day} 내 일정을 알려줘.", "openai", owner, storage=storage)
+            await run.worker
+            assert run.view().message == "일정을 읽지 못했어요."
+            assert [r["model"] for r in sent] == [TERRA, LUNA, LUNA]
+            assert "Selection" == sent[0]["tools"][0]["name"]
+            for request in sent[1:]:
+                body = json.dumps(request["input"], ensure_ascii=False)
+                assert own.text in body and other.text not in body
+            assert "일정을 읽지 못했습니다" in body
+
+    asyncio.run(scenario())
+
+
+def test_personal_weekday_with_another_request_still_uses_the_model(api, monkeypatch, reopen):
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    sent, replies = api
+    replies.extend(
+        [
+            response(call("Extraction", remember=[], forget=[], asked=False)),
+            response(message("후속 판단"), model=LUNA),
+        ]
+    )
+
+    async def scenario():
+        async with reopen() as storage:
+            prompt = "다음 주 화요일 내 일정을 알려 줘. 메모도 정리해 줘."
+            run = runs.Run(prompt, "openai", new_scope(), storage=replace(storage, shared=True))
+            assert run.worker is not None
+            await run.worker
+            assert run.view().message == "후속 판단"
+            assert [r["model"] for r in sent] == [TERRA, LUNA]
+            assert sent[0]["tools"][0]["name"] == "Extraction"
+
+    asyncio.run(scenario())
 
 
 def test_one_confirmed_lookup_skips_final_model(client, api, monkeypatch):

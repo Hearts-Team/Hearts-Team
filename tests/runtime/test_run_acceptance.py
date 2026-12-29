@@ -2,17 +2,71 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from fastapi import FastAPI
 from langchain_core.messages import AIMessage
 
-from app.runtime import runs
+from app.runtime import router, runs
 
 from .api_helpers import client_for
 from .run_helpers import Bank, call, new_scope, script, use
 
 BODY = {"message": "보내 줘", "mode": "mock"}
+
+
+@pytest.mark.runtime_db
+def test_only_one_server_can_restore_until_drain_finishes(reopen, monkeypatch):
+    model, owner = script("완료"), new_scope()
+    use(monkeypatch, model)
+
+    async def scenario():
+        async with reopen() as storage:
+            seed = runs.Run(BODY["message"], "mock", owner, storage=storage)
+            await seed.suspend()
+        assert not model.ainvoke.await_count
+
+        app, contender = FastAPI(), FastAPI()
+        contender.state.phone = AsyncMock()
+        draining, finish = asyncio.Event(), asyncio.Event()
+
+        async def drain():
+            draining.set()
+            await finish.wait()
+
+        app.state.phone = AsyncMock()
+        app.state.phone.drain.side_effect = drain
+
+        async def busy():
+            with pytest.raises(RuntimeError, match="Runtime DB"):
+                async with router.lifespan(contender):
+                    pytest.fail("동일한 DB를 쓰는 두 번째 서버가 요청을 받았습니다.")
+            contender.state.phone.restore.assert_not_awaited()
+
+        async def serve():
+            async with router.lifespan(app) as state:
+                await busy()
+                run = state["runs"][seed.id]
+                await run.worker
+                async with client_for(owner, state["storage"], state["runs"]) as client:
+                    status = await client.get(f"/runs/{seed.id}")
+                    assert status.json()["status"] == "completed"
+
+        server = asyncio.create_task(serve())
+        try:
+            await asyncio.wait_for(draining.wait(), 5)
+            await busy()
+        finally:
+            finish.set()
+            await server
+
+        async with router.lifespan(contender) as state:
+            contender.state.phone.restore.assert_awaited_once()
+            assert seed.id not in state["runs"] and model.ainvoke.await_count == 1
+
+    asyncio.run(asyncio.wait_for(scenario(), 15))
 
 
 @asynccontextmanager

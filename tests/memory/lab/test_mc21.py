@@ -179,17 +179,9 @@ def test_another_day_and_a_restart_give_the_same_answers(play):
     assert len(first["processes"]) == 2 and answer_inputs(restarted)[0] == [SAID[0]]
 
 
-FAULTY = """
-import sys
-from tools.memory_lab import adapters, answer, worker
-{patch}
-worker.main()
-"""
-
-
 def faulty(monkeypatch, patch):
-    code = FAULTY.format(patch=patch)
-    monkeypatch.setattr(replay, "WORKER", (sys.executable, "-c", code))
+    code = "import sys\nfrom tools.memory_lab import adapters, answer, worker\n" + patch
+    monkeypatch.setattr(replay, "_PATCH", code)
 
 
 @pytest.mark.memory_db
