@@ -288,6 +288,17 @@ def test_cheaper_but_worse_deployment_shows_both_sides():
     assert result.priorities[0].alongside == failed.alongside
 
 
+def test_a_few_records_do_not_make_a_step_the_longest():
+    few = {TOOL: exact(7, ms=9000)}
+    for data, expected in (
+        (few, []),
+        (few | {AGENT: exact(10, ms=3000)}, [(AGENT, "전체 작업 시간의 32%")]),
+    ):
+        result = report([Cell("2026-01-02", "b", "pr-1", step, d) for step, d in data.items()])
+        assert result.steps[0].step == TOOL and result.steps[0].share > 0.6
+        assert [(p.step, p.text) for p in result.priorities] == expected
+
+
 def test_rates_that_only_alternate_between_days_are_not_a_change():
     """날마다 크게 다르지만 앞뒤를 합치면 같은 비율이면 나눌 지점이 없다."""
     cells = timeline(lambda i: {TOOL: exact(4, failed=4 * (i % 2))}, slots=4, per_day=1)
