@@ -12,10 +12,18 @@ from app.contracts.agenda import AgendaWrite, Inquiry
 from app.contracts.inbox import Button, Card, Command
 from app.contracts.operations import ResourceReadError
 from app.integration.agenda import Agenda, AgendaConflict
+from app.integration.notice_times import SEOUL
+
+LESSON = "도예 수업"
+LESSON_TIME = "%Y년 %m월 %d일 %H시 %M분"
 
 _TRIALS = {
     "lab_dental": ("치과 예약", "치과 예약과 팀 회의가 겹치도록 시험 일정을 추가해요."),
     "lab_checkup": ("건강검진", "건강검진 신청 마감을 시험 일정에 추가해요."),
+    "lab_notice": (
+        LESSON,
+        "발표 준비와 겹치는 수업 알림을 받아요. 번호와 희망 시간은 직접 입력해요.",
+    ),
 }
 
 
@@ -43,6 +51,8 @@ async def cards(request: Request) -> list[Card]:
     agenda = Agenda(request.state.storage.store, request.state.scope)
     result = []
     for action, (title, message) in _TRIALS.items():
+        if action == "lab_notice" and request.app.state.journey_lab.live_model:
+            continue
         target = _target(agenda, action)
         if await _start(request, agenda, target) is not None:
             result.append(
@@ -51,7 +61,14 @@ async def cards(request: Request) -> list[Card]:
                     kind="lab",
                     title=f"{title} 실험",
                     message=f"{message} 전화나 예약은 하지 않아요.",
-                    actions=[Button(action=action, label=f"{title} 일정 추가하고 알림 받기")],
+                    actions=[
+                        Button(
+                            action=action,
+                            label="번호 없는 수업 알림 받기"
+                            if action == "lab_notice"
+                            else f"{title} 일정 추가하고 알림 받기",
+                        )
+                    ],
                 )
             )
     return result
@@ -73,16 +90,29 @@ async def act(request: Request, command: Command, device_id: UUID) -> None:
         raise HTTPException(409, "이미 추가한 실험이에요. 제안을 다시 확인해 주세요.")
 
     dental = action == "lab_dental"
-    plan = AgendaWrite(
-        title=_TRIALS[action][0],
-        window=_window(at, 3) if dental else None,
-        deadline=None if dental else at + timedelta(hours=9),
-        inquiry=Inquiry(
-            destination="가상 치과" if dental else "가상 검진센터",
-            phone_number="02-000-0000",
-            windows=(_window(at, 5 if dental else 7),),
-        ),
-    )
+    if action == "lab_notice":
+        # 발표 준비만 먼저 저장한다. 수업은 사용자가 문의처를 등록할 때 처음 생긴다.
+        # 같은 세션에서 먼저 시작한 진료의 마지막 희망 시간(7시간 30분 뒤)을 침범하지 않는다.
+        start = (at + timedelta(hours=10)).replace(second=0)
+        plan = AgendaWrite(
+            title="발표 준비",
+            window=TimeWindow(
+                start=start - timedelta(minutes=10), end=start + timedelta(minutes=30)
+            ),
+        )
+        excerpt = f"{start.astimezone(SEOUL).strftime(LESSON_TIME)} {LESSON} 예약입니다."
+    else:
+        plan = AgendaWrite(
+            title=_TRIALS[action][0],
+            window=_window(at, 3) if dental else None,
+            deadline=None if dental else at + timedelta(hours=9),
+            inquiry=Inquiry(
+                destination="가상 치과" if dental else "가상 검진센터",
+                phone_number="02-000-0000",
+                windows=(_window(at, 5 if dental else 7),),
+            ),
+        )
+        excerpt = plan.title
     namespace = ("lab_appointments", str(agenda.account))
     try:
         if not await asyncio.to_thread(booking.store.registered, scope, device_id):
@@ -105,9 +135,9 @@ async def act(request: Request, command: Command, device_id: UUID) -> None:
                 request_id=target,
                 source="notification",
                 occurred_at=at,
-                excerpt=plan.title,
-                calendar_event_id=saved.event_id,
-                calendar_revision=saved.revision,
+                excerpt=excerpt,
+                calendar_event_id=saved.event_id if plan.inquiry else None,
+                calendar_revision=saved.revision if plan.inquiry else None,
             ),
         )
     except AgendaConflict:
