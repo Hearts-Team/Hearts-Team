@@ -251,3 +251,25 @@ def test_booking_recovery_reuses_proof_without_resending():
             assert case.resources.update_calls == 1
 
     asyncio.run(scenario())
+
+
+@pytest.mark.memory_db
+def test_only_records_unchanged_for_a_day_are_deleted(action):
+    async def scenario():
+        async with postgres() as store:
+            recent = action.model_copy(update={"operation_id": uuid4()})
+            for item in (action, recent):
+                assert isinstance(await store.try_claim(item), ExecutionClaim)
+            async with store.pool.connection() as conn:
+                await conn.execute(
+                    "UPDATE runtime.operation_store "
+                    "SET updated_at = CASE WHEN operation_id = %s "
+                    "THEN now() - interval '25 hours' ELSE now() - interval '23 hours' END "
+                    "WHERE operation_id = ANY(%s)",
+                    (action.operation_id, [action.operation_id, recent.operation_id]),
+                )
+            assert await store.delete_expired() >= 1
+            assert await store.lookup(action) is None
+            assert await store.try_claim(recent) == "in_progress"
+
+    asyncio.run(scenario())

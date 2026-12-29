@@ -12,6 +12,8 @@ from psycopg_pool import AsyncConnectionPool
 from app.contracts import Action, ToolOutcome, ToolResult, Verdict, Verification
 from app.contracts.interfaces import ActionConflict, ExecutionClaim, StoredOperation
 
+RETENTION_HOURS = 24
+
 
 def _digest(action: Action) -> bytes:
     raw = json.dumps(action.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
@@ -79,6 +81,20 @@ class PersistentOperationStore:
                     CHECK ((state = 'in_progress') = (payload IS NULL))
                 )
             """)
+
+    async def delete_expired(self) -> int:
+        """마지막으로 바뀐 지 하루가 지난 기록을 지운다.
+
+        실행과 재조회는 마지막 저장 뒤 2시간이면 끝난다. 그 전에 지우면 같은 변경을 다시 선점할 수
+        있고, 계속 남기면 근거로 적은 일정 시각이 필요 없어진 뒤에도 남는다.
+        """
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "DELETE FROM runtime.operation_store "
+                "WHERE updated_at < clock_timestamp() - make_interval(hours => %s)",
+                (RETENTION_HOURS,),
+            )
+            return cur.rowcount
 
     async def try_claim(self, action: Action) -> ExecutionClaim | StoredOperation:
         claim = ExecutionClaim(operation_id=action.operation_id, claim_id=uuid4())
