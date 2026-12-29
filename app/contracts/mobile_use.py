@@ -1,9 +1,11 @@
 """모바일 탐색 v1의 HTTP 본문. 앱과 공용 API가 공유하는 요청과 응답 형식이다."""
 
+import base64
+import binascii
 from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from pydantic import AwareDatetime, Field, StrictInt, field_validator, model_validator
+from pydantic import AwareDatetime, Field, StrictBool, StrictInt, field_validator, model_validator
 
 from ._base import Contract, NonBlank
 
@@ -47,6 +49,13 @@ class MobileOffer(MobileSupport):
     platform: Literal["ios", "android"]
     allowed_apps: list[AppKey] = Field(min_length=1, max_length=1)
     cart_quantity: StrictInt | None = Field(default=None, ge=1, le=99)
+    vision: StrictBool = False
+
+    @model_validator(mode="after")
+    def check_vision(self) -> Self:
+        if self.vision and (self.platform != "ios" or self.allowed_apps[0].startswith("web:")):
+            raise ValueError("화면 이미지는 iPhone 앱 작업에서만 사용합니다.")
+        return self
 
 
 class MobileGrant(MobileSupport):
@@ -75,6 +84,24 @@ class Screen(Contract):
     app_key: AppKey
     screen_rev: Revision
     elements: list[Element] = Field(max_length=50, repr=False)
+    image_jpeg: str | None = Field(default=None, repr=False, exclude=True, max_length=43692)
+
+    @field_validator("image_jpeg")
+    @classmethod
+    def check_image(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            raw = base64.b64decode(value, validate=True)
+        except (ValueError, binascii.Error):
+            raise ValueError("화면 이미지 형식을 확인하세요.") from None
+        if not (
+            64 <= len(raw) <= 32768
+            and raw.startswith(b"\xff\xd8\xff")
+            and raw.endswith(b"\xff\xd9")
+        ):
+            raise ValueError("32 KiB 이하의 JPEG 화면만 사용할 수 있습니다.")
+        return value
 
     @model_validator(mode="after")
     def check_ids(self) -> Self:
@@ -182,6 +209,7 @@ class MobileConfig(MobileSupport):
     """서버가 채팅 전 기기 작업 분류를 제공하는지 알린다."""
 
     routing: bool
+    vision: bool = False
 
 
 class PreviousRequest(Contract):
