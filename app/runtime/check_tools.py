@@ -770,7 +770,8 @@ async def build_check_tools(
     sole_inquiry = bool(
         ctx
         and not ctx.account.writable_fields
-        and len(limits.windows) == 1
+        # 문의 전용 원본은 모든 구간을 한꺼번에 묻는다. 두 선택을 주는 경로는 그대로 둔다.
+        and (not offer_both or len(limits.windows) == 1)
         and not limits.disclosures
         and limits.calendar_before is None
     )

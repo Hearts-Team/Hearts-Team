@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from datetime import date
+from functools import cached_property
 from time import monotonic
 from typing import Protocol
 from uuid import UUID, uuid4
@@ -206,6 +207,11 @@ class UsageTracker:
         self.client_builds = {}
         self.background = background
         self.restore_totals(saved)
+
+    @cached_property
+    def structured_outputs(self) -> dict:
+        """SDK의 응답 형식만 실행 안에서 재사용한다. 입력과 답은 보관하지 않는다."""
+        return {}
 
     def restore_totals(self, saved: dict | None) -> None:
         """진행 시점의 합계만 복원한다. 실행 중인 원장, 한도, 모델 설정은 그대로 둔다."""

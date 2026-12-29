@@ -306,7 +306,7 @@ class Booking:
         # 원본이 없어도 이미 발신한 통화는 작업 ID로 결과를 재조회할 수 있다.
         receipt = resources.receipt
         numbers = frozenset()
-        single_window = False
+        all_windows = False
         try:
             item = await resources.agenda.get(receipt.calendar_id)
         except ResourceReadError as exc:
@@ -317,11 +317,8 @@ class Booking:
                 numbers = frozenset({item.inquiry.phone_number})
                 if self.phone and numbers <= self.phone.client.settings.confirm_numbers:
                     resources.allow_confirm()
-                # 여러 희망 시간 중 겹치지 않는 하나만 남은 경우는 단일 문의가 아니다.
-                single_window = (
-                    len(item.inquiry.windows) == 1
-                    and item.inquiry.windows == resources.limits.windows
-                )
+                # 한 번의 문의에 등록한 구간 전부를 그대로 담을 수 있어야 한다.
+                all_windows = item.inquiry.windows == resources.limits.windows
         phone = KatBookingPhone(self.phone, owner, resources, inquiry_numbers=numbers, now=now)
 
         def inquiry_target(ctx: CheckContext) -> TargetRefs | None:
@@ -352,7 +349,7 @@ class Booking:
             limits=resources.limits,
             current=resources.current,
             inquiry_target=inquiry_target
-            if self.phone and (single_window or resources.confirm)
+            if self.phone and (all_windows or resources.confirm)
             else None,
             offer_both=resources.confirm,
         )
@@ -382,6 +379,20 @@ class Booking:
             if exc.code in ("not_found", "revoked"):
                 return False
             raise
+
+    async def _close_stale(self, owner: Scope) -> None:
+        """겹친 일정이 바뀌어 숨은 글 제안을 닫는다. 남겨 두면 다음 문자가 알린 새 충돌까지 막는다.
+
+        문의할 수 있는 제안은 진행 중인 전화가 있을 수 있어 건드리지 않는다.
+        """
+        for record in await asyncio.to_thread(self.store.open_proposals, owner):
+            number = record.proposal.proposal_id
+            try:
+                _, receipt = await self._row(owner, number)
+            except ProposalNotRegistered:
+                continue
+            if not receipt.periods.windows and not await self.current(owner, number):
+                await asyncio.to_thread(self.store.expire_proposal, owner, number)
 
     async def _judge(self, owner: Scope, receipt: Receipt) -> None:
         """알림에서 뽑은 일을 본인 일정과 비교한다. 문의처를 몰라도 겹치거나 급하면 먼저 알린다."""
@@ -496,6 +507,7 @@ class Booking:
         return await _receipt(agenda, item, proposal_id, digest, receipt.occurred_at)
 
     async def _evaluate(self, owner: Scope, receipt: Receipt, *, announce: bool = True) -> None:
+        await self._close_stale(owner)
         if not receipt.periods.windows:
             return await self._judge(owner, receipt)
         # 사용자가 문의처를 더한 접수의 번호는 앞 제안의 번호다. 앞 제안을 닫아야 새 제안이 같은 일로
