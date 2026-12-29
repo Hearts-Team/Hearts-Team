@@ -18,8 +18,6 @@ from app.proactivity.booking_store import BookingStore
 from app.proactivity.store import _owned, pushes
 from app.runtime.check_store import CheckConflict, CheckCorrupt
 
-from .apns import APNs
-from .fcm import FCM
 from .push_failure import SendFailed
 
 log = logging.getLogger(__name__)
@@ -28,7 +26,7 @@ _STORAGE_ERRORS = (ResourceReadError, SQLAlchemyError, PsycopgError, TimeoutErro
 
 
 class Sender(Protocol):
-    async def send(self, token: str, push: PushNotification, /) -> bool: ...
+    async def send(self, token: str, push: PushNotification, /) -> None: ...
 
 
 class BookingOutbox:

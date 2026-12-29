@@ -71,10 +71,9 @@ class Journey:
         await asyncio.to_thread(self.booking.store.register_device, owner, device, registration)
         return device
 
-    async def send(self, token: str, push: PushNotification) -> bool:
+    async def send(self, token: str, push: PushNotification) -> None:
         if token.startswith("lab_") and push.expires_at > now():
             self.sent.add(push.reference_id)
-        return True
 
     async def _current(self, owner: Scope, reference_id: UUID) -> bool:
         case = await Case.load(self.storage, owner)
