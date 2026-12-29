@@ -148,9 +148,13 @@ class InquiryReport(InquiryPayload):
     request_key: str = Field(repr=False)
 
 
+def _in_korea(value: datetime) -> bool:
+    return value.utcoffset() == KST.utcoffset(None)
+
+
 def _korean_time(value: datetime) -> datetime:
     # 다른 시간대 표기는 통화에서 들은 한국 시각을 잘못 옮겼을 수 있다. 바꿔 읽지 않고 다시 받는다.
-    if value.utcoffset() != KST.utcoffset(None):
+    if not _in_korea(value):
         raise ValueError("한국 시간대의 시각만 허용합니다.")
     return value
 
@@ -838,6 +842,9 @@ class PhoneService:
             raise HTTPException(404, "일치하는 통화가 없습니다.")
         if not issubclass(call.report_type, type(report)):
             raise HTTPException(400, "통화 유형과 다른 결과입니다.")
+        if isinstance(report, InquiryPayload) and not all(map(_in_korea, report.alternatives)):
+            # 받을 때만 막는다. 저장 형식까지 좁히면 이미 저장한 보고를 읽지 못해 서버가 켜지지 않는다.
+            raise HTTPException(400, "한국 시간대의 시각만 허용합니다.")
         if call.inquiry is not None:
             report = call.report_type(**report.model_dump(), request_key=key)
         async with call._lock:

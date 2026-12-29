@@ -16,6 +16,7 @@ from .test_booking_inquiries import (
     NUMBER,
     _connect_kat,
     _device,
+    _korean,
     _model,
     _notice,
     _outcome,
@@ -152,7 +153,7 @@ def test_only_explicit_inquiry_dials_once_and_projects_late_result(
         operation = dial["inputs"]["operationId"]
         kat.state = "COMPLETED"
         headers, _ = sample_report(operation)
-        report = {"operationId": operation, "outcome": "ANSWERED", "alternatives": [slot]}
+        report = {"operationId": operation, "outcome": "ANSWERED", "alternatives": [_korean(slot)]}
         client.post("/kat/result", headers=headers, json=report).raise_for_status()
         final = _outcome(client, path, v2, "ANSWERED")
         (result,) = _bookings(_page(client, owner))
