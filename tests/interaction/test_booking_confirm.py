@@ -348,3 +348,47 @@ def test_confirm_is_supported_only_for_a_listed_number(listed, contacts, support
 
     _run(scenario)
     assert not case.fake.events
+
+
+@pytest.mark.parametrize(
+    "own,told,status,supported",
+    [
+        (True, None, "IN_PROGRESS", True),
+        (False, None, "IN_PROGRESS", False),
+        (False, "CONFIRMED", "COMPLETED", False),
+        (False, "UNKNOWN", "COMPLETED", False),
+        (False, "DECLINED", "COMPLETED", True),
+        (False, None, "NO_ANSWER", True),
+    ],
+    ids=["same-proposal", "on-the-phone", "confirmed", "unknown", "declined", "not-answered"],
+)
+def test_new_offer_cannot_confirm_what_an_earlier_call_may_have_booked(
+    own, told, status, supported
+):
+    case = Confirmation()
+    case.client.settings = replace(case.client.settings, confirm_numbers=frozenset({NUMBER}))
+    phone = KatBookingPhone(
+        case.service,
+        case.scene.scope,
+        case.scene.resources,
+        inquiry_numbers=frozenset({NUMBER}),
+        now=case.scene.now,
+    )
+    # 일정 글을 고쳐 다시 만든 제안은 같은 원본이어도 연락처 참조가 다르다.
+    changes = {"disclosure_fields": ()} | ({} if own else {"contact_ref": "edited"})
+    req = case.scene.confirm.requirements.model_copy(update=changes)
+    asked = case.scene.inquiry.requirements.model_copy(update={"contact_ref": req.contact_ref})
+
+    async def scenario():
+        async with case.dialled() as (record, send):
+            if told:
+                start = case.start.isoformat() if told == "CONFIRMED" else ""
+                assert await send(case.body(outcome=told, start=start)) == 200
+            record.receipt = record.receipt.model_copy(update={"status": status})
+            scope = case.scene.scope
+            assert ((await phone.assess(scope, req)).status == "supported") == supported
+            assert (await phone.assess(scope, asked)).status == "supported"
+            other = req.model_copy(update={"service_ref": "another-entry"})
+            assert (await phone.assess(scope, other)).status == "supported"
+
+    _run(scenario)
