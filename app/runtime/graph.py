@@ -261,7 +261,7 @@ class AgentRuntime:
         self.check_execution = check_execution
         self.check_review = check_review
         self.check_findings = check_findings
-        self._inquiry_reads: list[ToolCall] | None = None
+        self._direct_reads: list[ToolCall] | None = None
         self.check_version = check_version
         self.check_ready = check_ready
         self.check_selection = check_selection.model_copy() if check_execution else check_selection
@@ -477,7 +477,7 @@ class AgentRuntime:
             graph_input = None
             if self.check_findings:
                 # 조회 도중의 체크포인트도 새 접수로 간주하지 않는다.
-                self.check_findings.can_offer_inquiry = None
+                self.check_findings.direct_option = None
             if self.memory is not None:
                 self.memory.restore(saved.values["memory_evidence"], trace.task.scope)
             elif "memory_evidence" in saved.values:
@@ -1036,16 +1036,19 @@ class AgentRuntime:
         trace.raise_if_stopped()
         return HumanMessage("서버가 대조한 사실입니다. " + review.hint)
 
-    def _inquiry_request(self, state: AgentState, trace: RunTrace) -> dict | None:
-        """이번 접수에서 직접 요청한 두 조회의 응답만 단일 문의 제안으로 잇는다."""
+    def _direct_request(self, state: AgentState, trace: RunTrace) -> dict | None:
+        """이번 접수에서 직접 요청한 두 조회의 응답만 제안 한 건으로 잇는다.
+
+        단일 문의는 자동 선택에서만, 문의와 확정을 함께 보여 줄 제안은 고정 모델에서도 잇는다.
+        """
         findings = self.check_findings
         if (
             not findings
-            or not findings.can_offer_inquiry
+            or not findings.direct_option
             or not self.check_selection
             or self.check_execution
             or not self.routes
-            or not self.routes.automatic
+            or not (self.routes.automatic or findings.offer_both)
             or trace.recovering
             or trace.restoring_decision
             or trace.model_calls
@@ -1068,9 +1071,9 @@ class AgentRuntime:
                 ToolCall(name=name, args={}, id=str(uuid4()), type="tool_call")
                 for name in ("inspect_booking", "check_availability")
             ]
-            self._inquiry_reads = calls
+            self._direct_reads = calls
         else:
-            reads, self._inquiry_reads = self._inquiry_reads, None
+            reads, self._direct_reads = self._direct_reads, None
             if (
                 not reads
                 or state["tool_calls"] != 2
@@ -1085,13 +1088,13 @@ class AgentRuntime:
                     for result, call in zip(messages[3:], reads, strict=True)
                 )
                 or not self._followup_budget(state, trace)
-                or not findings.can_offer_inquiry()
+                or not (option := findings.direct_option())
             ):
                 return None
             calls = [
                 ToolCall(
                     name="propose_booking",
-                    args={"option": "inquire_only"},
+                    args={"option": option},
                     id=str(uuid4()),
                     type="tool_call",
                 )
@@ -1117,7 +1120,7 @@ class AgentRuntime:
 
         execution = self.check_execution
         pending = state.get("completion_review")
-        if request := self._inquiry_request(state, runtime.context):
+        if request := self._direct_request(state, runtime.context):
             return runtime.context.with_progress(request)
         if (
             isinstance(execution, CheckExecution)
