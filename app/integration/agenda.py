@@ -1,7 +1,7 @@
 """Hearts 개인 일정 원본. 기존 Runtime PostgreSQL에 항목별로 버전을 비교해 저장한다."""
 
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime
 from uuid import UUID, uuid4, uuid5
 
@@ -77,14 +77,31 @@ class Agenda:
         if not isinstance(store, RuntimeStore):
             raise ResourceReadError("unavailable")
         self.pool = store.conn
+        self._transaction = None
         self.account = account_id(owner)
         if owner.account_id not in (None, self.account):
             raise ResourceReadError("not_found")
         self.prefix = f"calendar_v1.{owner.user_id}.{owner.assistant_id}"
 
-    async def _rows(self, query: str, **args):
+    @classmethod
+    @asynccontextmanager
+    async def edit(cls, store: RuntimeStore, owner: Scope) -> AsyncGenerator["Agenda"]:
+        """한 계정의 일정 조회, 변경, 결과 검증을 같은 연결에서 처리한다. 실패하면 모두 되돌린다."""
+        agenda = cls(store, owner)
+        async with agenda._locked() as db:
+            agenda._transaction = db
+            try:
+                yield agenda
+            finally:
+                agenda._transaction = None
+
+    async def _rows(self, query: str, *, write: bool = False, **args):
+        if self._transaction is not None:
+            connection = nullcontext(self._transaction)
+        else:
+            connection = self._locked() if write else self.pool.connection()
         try:
-            async with self.pool.connection() as db:
+            async with connection as db:
                 result = await db.execute(query, {"scope": self.prefix, **args})
                 return await result.fetchall()
         except (DatabaseError, TimeoutError):
@@ -102,11 +119,6 @@ class Agenda:
         except (DatabaseError, TimeoutError):
             raise ResourceReadError("unavailable") from None
 
-    async def _change(self, query: str, **args):
-        async with self._locked() as db:
-            result = await db.execute(query, {"scope": self.prefix, **args})
-            return await result.fetchall()
-
     async def get(self, event_id: UUID) -> AgendaEntry:
         rows = await self._rows(
             "SELECT key, value FROM store WHERE prefix=%(scope)s AND key=%(id)s AND expires_at IS NULL",
@@ -123,17 +135,19 @@ class Agenda:
         item = AgendaEntry(event_id=event_id, revision=uuid4(), **values)
         encoded = Jsonb(item.model_dump(mode="json"))
         if body.expected_revision is None:
-            rows = await self._change(
+            rows = await self._rows(
                 "INSERT INTO store (prefix,key,value,ttl_minutes,expires_at) "
                 "VALUES (%(scope)s,%(id)s,%(value)s,NULL,NULL) ON CONFLICT DO NOTHING RETURNING key,value",
+                write=True,
                 id=str(event_id),
                 value=encoded,
             )
         else:
-            rows = await self._change(
+            rows = await self._rows(
                 "UPDATE store SET value=%(value)s, updated_at=clock_timestamp() "
                 "WHERE prefix=%(scope)s AND key=%(id)s AND expires_at IS NULL AND value->>'revision'=%(revision)s "
                 "RETURNING key,value",
+                write=True,
                 id=str(event_id),
                 value=encoded,
                 revision=str(body.expected_revision),
@@ -153,11 +167,12 @@ class Agenda:
 
     async def delete(self, event_id: UUID, revision: UUID) -> None:
         # 늦게 온 생성 재전송으로 지운 정보가 되살아나지 않게 ID만 남긴다.
-        rows = await self._change(
+        rows = await self._rows(
             "UPDATE store SET value='{}'::jsonb, updated_at=clock_timestamp(), "
             "ttl_minutes=1440, expires_at=clock_timestamp()+interval '1 day' "
             "WHERE prefix=%(scope)s AND key=%(id)s AND expires_at IS NULL AND value->>'revision'=%(revision)s "
             "RETURNING key",
+            write=True,
             id=str(event_id),
             revision=str(revision),
         )
