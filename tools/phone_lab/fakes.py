@@ -36,15 +36,17 @@ PHONE = re.compile(r"전화|통화|\b(?:phone|call)\b", re.I)
 # 대역은 민감도를 판정할 수 없다. 전화 선호 실험에 쓰는 표현 밖의 말은 저장하지 않는다.
 _PHONE_ONLY = re.compile(
     r"(?:나|내가|저는|제가|모르는|낯선|곳에|데|가게에|전화|통화|발신|하는|하기|걸기|거|게|은|는|이|가|을|를|에|"
-    r"진짜|너무|싫어|부담스러워|부담돼서|부담돼|무서워|어려워|불편하니|떨려서|네가|너가|비서가|대신|직접|"
+    r"진짜|너무|정말|싫어|부담스러워|부담돼서|부담돼|무서워|어려워|불편하니|떨려서|네가|너가|비서가|대신|직접|"
     r"걸어|해|할게|줘|줄래|주면|몰라도|좋겠어|위임하고|싶어|앞으로|이제|내|하지|걸지|마|말아|금지|"
-    r"제안|원치|않아|절대|건|것|거는|주는|안|돼|요|문자|메시지|카톡|보내|don['’]t|do|not|call|[ㅋㅎ.,!?])++",
+    r"제안|원치|않아|절대|하면|걸면|건|것|도|주는|안|돼|요|문자|메시지|카톡|보내|don['’]t|do|not|call|[ㅋㅎ.,!?])++",
     re.I,
 )
 
 
 def _phone_preference(text: str) -> bool:
-    return bool(PHONE.search(text) and (PREFERENCE.search(text) or refuses(text)))
+    if PHONE.search(text):
+        return bool(PREFERENCE.search(text) or refuses(text))
+    return bool(re.search(r"대신\s*걸|발신", text) and refuses(text))
 
 
 class Google:

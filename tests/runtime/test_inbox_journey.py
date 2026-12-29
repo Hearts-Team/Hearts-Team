@@ -306,7 +306,18 @@ def test_review_that_expires_during_claim_can_be_replaced(trial, monkeypatch):
     assert not trial.outbound
 
 
-@pytest.mark.parametrize("refusal", ["전화 금지", "전화 걸지 마", "don't call"])
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "전화 금지",
+        "전화 걸지 마",
+        "don't call",
+        "대신 걸지 마",
+        "대신 전화하는 거 진짜 싫어",
+        "대신 전화하면 안 돼",
+        "대신 전화하는 것도 정말 싫어",
+    ],
+)
 def test_chat_refusal_revokes_even_a_previously_displayed_offer(trial, refusal):
     trial.receive()
     trial.login()
@@ -329,7 +340,9 @@ def test_a_sensitive_refusal_invalidates_a_shown_offer_without_sharing_it(trial)
         memories = MemoryStore(trial.lab.storage.store, trial.owner)
         consent = await memories.decide_consent(True, at=datetime.now(UTC))
         private = Memory(
-            text="공황장애가 있어서 전화는 절대 하지 마", source="chat:private", about_user=True
+            text="공황장애가 있어서 대신 전화하는 거 진짜 싫어",
+            source="chat:private",
+            about_user=True,
         )
         await memories.remember(uuid4(), [], [private], consent)
 
