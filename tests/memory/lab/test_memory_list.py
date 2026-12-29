@@ -23,6 +23,7 @@ from tests.runtime.api_helpers import HOST, local_client, shared_proxy, web
 from tools.memory_lab import db
 
 PATH = "/runs/memory"
+DISPLAY = f"{PATH}?view=display"
 ME = scope_for("local", "local")
 SEAT = Memory(text="창가 자리가 좋아", source="chat:1", about_user=True)
 # 표시명이 같은 두 사람의 기억. 하나를 지워도 다른 하나는 남아야 한다.
@@ -77,6 +78,67 @@ def shown(client, **kwargs):
     response = client.get(PATH, **kwargs)
     assert response.status_code == 200, response.text
     return {item["text"]: item for item in response.json()["items"]}
+
+
+def test_display_returns_all_active_memories_or_none_over_the_limit(database):
+    now = datetime.now(UTC)
+    ended = FRIEND.model_copy(update={"expires_at": now - timedelta(days=1)})
+    recent = HEALTH.model_copy(update={"expires_at": now + timedelta(days=1)})
+    other = ME.model_copy(update={"account_id": uuid4()})
+    rows = [Memory(text=f"기억 {i}", source=f"chat:{i}") for i in range(99)]
+    with local_client() as client:
+        on_server(client, save, ME, ended)
+        on_server(client, save, other, SEAT)
+        assert client.get(DISPLAY).json() == {"items": []}
+
+        on_server(client, save, ME, *rows)
+        on_server(client, save_sensitive, ME, recent)
+        response = client.get(DISPLAY)
+        assert response.status_code == 200
+        assert response.json() == {
+            "items": [
+                {
+                    "text": recent.text,
+                    "sensitive": True,
+                    "expires_at": recent.model_dump(mode="json")["expires_at"],
+                },
+                *(
+                    {"text": row.text, "sensitive": False, "expires_at": None}
+                    for row in reversed(rows)
+                ),
+            ]
+        }
+
+        on_server(client, save, ME, COWORKER)
+        response = client.get(DISPLAY)
+        assert response.status_code == 409
+        assert response.json() == {"detail": "기억이 많아 한 번에 표시할 수 없습니다."}
+        full = shown(client)
+        assert len(full) == 101
+        assert full[COWORKER.text]["memory_id"]
+        assert full[COWORKER.text]["content"] == COWORKER.text
+        assert shown(client, params={"view": "full"}) == full
+
+        response = client.get(PATH, params={"view": "invalid-private-input"})
+        assert response.status_code == 422
+        assert "invalid-private-input" not in response.text
+
+
+def test_display_limit_counts_encoded_bytes_and_never_truncates(monkeypatch):
+    monkeypatch.delenv("RUNTIME_DATABASE_URL", raising=False)
+    with local_client() as client:
+        row = Memory(text='한글과 "따옴표"가 있는 글', source="chat:1")
+        on_server(client, save, ME, row)
+        body = client.get(DISPLAY).content
+        assert json.loads(body)["items"][0]["text"] == row.text
+        monkeypatch.setattr("app.memory.router.DISPLAY_MAX_BYTES", len(body))
+        assert client.get(DISPLAY).content == body
+        monkeypatch.setattr("app.memory.router.DISPLAY_MAX_BYTES", len(body) - 1)
+        response = client.get(DISPLAY)
+        assert response.status_code == 406
+        assert set(response.json()) == {"detail"}
+        assert "따옴표" not in response.text
+        assert shown(client)[row.text]["content"] == row.text
 
 
 def test_only_the_chosen_memory_is_deleted(database):
@@ -185,7 +247,7 @@ def test_unconfirmed_results_are_errors_without_the_words(database, monkeypatch)
             assert response.status_code == 503 and "땅콩" not in response.text
         with monkeypatch.context() as patch:
             patch.setattr(MemoryStore, "load_active", fail)
-            for response in (client.get(PATH), client.delete(url)):
+            for response in (client.get(PATH), client.get(DISPLAY), client.delete(url)):
                 assert response.status_code == 503 and "땅콩" not in response.text
         # 확인하지 못했던 삭제를 다시 요청하면 지워진다.
         assert client.delete(url).status_code == 204
@@ -207,6 +269,7 @@ def test_one_user_cannot_see_or_delete_the_memories_of_another(monkeypatch):
         assert client.delete(url, headers=web("dev1")).status_code == 404
         # 로그인하지 않았거나 다른 사이트에서 보낸 요청은 거절한다.
         assert client.get(PATH).status_code == 403
+        assert client.get(DISPLAY).status_code == 403
         assert client.delete(url, headers={"X-Hearts-User": "dev2"}).status_code == 403
         assert list(shown(client, headers=web("dev2")).values()) == [yours]
         assert client.delete(url, headers=web("dev2")).status_code == 204
