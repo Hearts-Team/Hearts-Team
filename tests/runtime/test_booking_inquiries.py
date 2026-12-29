@@ -349,8 +349,8 @@ def test_shared_inquiry_from_notification_to_recovered_result(
         assert len(kat.dials) == 1
         assert agenda() == original
         assert client.delete(devices, headers=owner).status_code == 204
-    if not requests:
-        assert not sent
+    # 통화의 답은 승인 전에 부르던 모델에도 보내지 않는다.
+    assert len(sent) == requests
 
 
 @pytest.mark.runtime_db

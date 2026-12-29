@@ -191,14 +191,17 @@ def test_stopping_during_the_wait_neither_redials_nor_writes(monkeypatch, ending
     _run(scenario)
 
 
+@pytest.mark.parametrize("route", ["auto", "openai"])
 @pytest.mark.parametrize(
     "answer,outcome", [("answered", "ANSWERED"), ("declined", "DECLINED"), (None, "UNKNOWN")]
 )
-def test_inquiry_is_told_once_after_the_call_and_never_to_the_model(monkeypatch, answer, outcome):
+def test_inquiry_is_told_once_after_the_call_and_never_to_the_model(
+    monkeypatch, answer, outcome, route
+):
     case = Waiting(monkeypatch)
     scene = case.scene
     model = prepare("쓰지 않는 답변")
-    use_model_route(monkeypatch, model, "auto")
+    use_model_route(monkeypatch, model, route)
 
     async def scenario():
         storage = checkpoint.memory_storage()

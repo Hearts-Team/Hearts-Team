@@ -192,8 +192,6 @@ def test_listed_number_is_confirmed_once_and_reported_back(
             assert visit.view.get("calendar_before") is None
             assert visit.view.get("duration_minutes") is None
             assert "허용 시간 안에 시작하는 신규 예약" in approval["objective"]
-            if route != "auto":
-                _finish(api)
         else:
             assert approval["calendar_effect"] == "update"
             calendar_before = datetime.fromisoformat(visit.view["calendar_before"])
@@ -251,7 +249,7 @@ def test_listed_number_is_confirmed_once_and_reported_back(
             assert booked["summary"].endswith("Hearts 일정에도 같은 시간으로 표시돼요.")
             assert visit.moved_to(window)
         assert "도예" not in json.dumps(api[0], ensure_ascii=False)
-        if deadline and route == "auto":
+        if deadline:
             # 옮길 일정이 없으면 남은 판단도 없다. 확정한 시각을 모델에 보내지 않는다.
             assert not api[0]
         client.portal.call(until, lambda: sink.messages.count(("result", visit.path[10:])) >= 1)
@@ -547,17 +545,17 @@ def test_bedrock_reads_the_offer_the_server_made(proxy, kat, listed, aws_client,
     monkeypatch.setenv("BEDROCK_PROJECT_ID", "proj_unit")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     converse = aws_client.return_value.converse
-    converse.side_effect = [bedrock_response({"text": "확정 결과를 기다립니다."}, "end_turn")]
+    converse.side_effect = [bedrock_response({"text": "확정 결과를 확인했습니다."}, "end_turn")] * 2
     with shared_client(proxy) as client:
-        visit = Visit(client, deadline=True)
+        visit = Visit(client)
         assert visit.view["allowed_options"] == BOTH
         converse.assert_not_called()
         visit.approve().raise_for_status()
         _calling(client, visit.path, visit.owner)
         converse.assert_not_called()
         assert visit.report(kat) == 200
-        assert visit.outcome("CONFIRMED")["status"] == "completed"
-        converse.assert_called_once()
+        # 모델이 일정을 옮기지 않았으므로 확정만 알린다. 한 번 더 물어도 같은 호출 기록을 쓴다.
+        assert visit.outcome("CONFIRMED")["status"] == "partial_failed"
         blocks = [b for m in converse.call_args.kwargs["messages"] for b in m["content"]]
         used = [b["toolUse"]["name"] for b in blocks if "toolUse" in b]
         assert used == ["inspect_booking", "check_availability", "propose_booking"]

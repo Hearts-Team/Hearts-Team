@@ -414,7 +414,7 @@ class CheckExecution:
         self.grant = self.state.grant
         self._direct_phone_result = False
         # 통화가 끝날 때까지 이 실행이 기다렸다가 원래 보고를 읽었는지
-        self._waited_report = False
+        self.waited_report = False
 
     @property
     def state(self) -> ExecutionState:
@@ -493,7 +493,7 @@ class CheckExecution:
             or state.history
             or state.repair_entered
             or check.decision != state.decision
-            or (self.grant.phone.requirements.mode != "inquire_only" and not self._waited_report)
+            or (self.grant.phone.requirements.mode != "inquire_only" and not self.waited_report)
             or self.grant.calendar
             or state.calendar
             or not phone.observed_at
@@ -513,7 +513,7 @@ class CheckExecution:
                 or phone.outcome != ToolOutcome.UNKNOWN
                 or phone.action.operation_id != self.grant.phone.operation_id
                 or not phone.entered_at
-                or (phone.reads and not self._waited_report)
+                or (phone.reads and not self.waited_report)
                 or not policy
                 or phone.reads >= policy.max_attempts
                 or self.run.now() >= policy.available_until
@@ -527,7 +527,7 @@ class CheckExecution:
             except ValueError:
                 return False
         elif phone.evidence.report != "final" or (
-            phone.outcome != ToolOutcome.SUCCEEDED and not self._waited_report
+            phone.outcome != ToolOutcome.SUCCEEDED and not self.waited_report
         ):
             return False
 
@@ -541,7 +541,7 @@ class CheckExecution:
             return False
         if phone.evidence.report == "pending":
             return review.unknown == ("phone",)
-        return self._waited_report or (review.met == ("phone",) and not review.unmet)
+        return self.waited_report or (review.met == ("phone",) and not review.unmet)
 
     async def review_completion(self, *, can_repair: bool) -> CompletionReview:
         return review_check(
@@ -993,7 +993,7 @@ class CheckExecution:
             return
         if not claimed_here or self.stopped() or run.now() >= until:
             return
-        self._waited_report = self.providers.wait_report is not None
+        self.waited_report = self.providers.wait_report is not None
         claimed = self.state.phone
         try:
             report = await _recover_phone(action, self.grant, self.inputs, run.now, until)
@@ -1080,7 +1080,7 @@ class CheckExecution:
         saved = await save_execution(
             self.run, record, target=self._target(phase, self.state.target_until)
         )
-        self._direct_phone_result = saved and (not recovered or self._waited_report)
+        self._direct_phone_result = saved and (not recovered or self.waited_report)
 
     async def _block(self, reason: str) -> None:
         await save_execution(

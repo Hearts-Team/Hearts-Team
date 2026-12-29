@@ -1160,8 +1160,8 @@ class AgentRuntime:
             return runtime.context.with_progress(request)
         if (
             isinstance(execution, CheckExecution)
-            and self.routes
-            and self.routes.automatic
+            # 기다려 읽은 통화의 답은 고정 모델에도 보내지 않는다. 지금까지 보낸 적이 없는 정보다.
+            and (execution.waited_report or (self.routes and self.routes.automatic))
             and not runtime.context.recovering
             and not runtime.context.restoring_decision
             and not pending
