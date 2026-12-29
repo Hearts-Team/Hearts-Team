@@ -51,7 +51,7 @@ from app.core.logging import RunLog
 from app.core.quota import QuotaSubject
 from app.core.usage import UsageTracker, using
 from app.integration.agenda import Agenda, AgendaConflict, account_id
-from app.integration.notice_text import names_a_plan
+from app.integration.notice_text import asks_rebooking, names_a_plan
 from app.integration.notice_times import may_mean
 from app.integration.notices import Unread, read_notice
 from app.memory.conversation import enabled as memory_enabled
@@ -191,8 +191,36 @@ async def _registered(agenda: Agenda, facts: NotificationFacts) -> AgendaEntry |
     return found[0] if len(found) == 1 else None
 
 
+async def _visit_planned(agenda: Agenda, facts: NotificationFacts, since: datetime) -> bool:
+    """마감 전에 그 일을 하러 가는 일정을 이미 적어 두었는가.
+
+    '과제'와 '과제 모임'은 다른 일이다. '필라테스 예약'의 마감도 앞으로 잡을 예약의 것이라, 이미 있는
+    '필라테스' 수업과 다르다. 비슷한 이름까지 같다고 보면 진짜 마감을 놓친다.
+    """
+    if facts.deadline <= since:
+        return False
+
+    def same(title: str) -> bool:
+        return _text(facts.subject) in (title, title.removesuffix("예약"))
+
+    items = await agenda.entries(TimeWindow(start=since, end=facts.deadline))
+    return any(
+        item.window and since <= item.window.start and same(_text(item.title)) for item in items
+    )
+
+
+def _rebooking(notification_id: UUID) -> UUID:
+    """다시 예약하라는 글의 접수에 적는 버전. 마감 전날 다시 볼 때 글은 없으므로 남겨 둔다."""
+    return uuid5(notification_id, "rebooking")
+
+
 def _reading(
-    notification_id: UUID, digest: str, occurred: datetime, facts: NotificationFacts | None
+    notification_id: UUID,
+    digest: str,
+    occurred: datetime,
+    facts: NotificationFacts | None,
+    *,
+    rebook: bool = False,
 ) -> Receipt:
     """알림의 글만 읽은 접수. 지킬 시각이 없어도 남겨, 다시 받은 같은 요청을 또 읽지 않는다."""
     at = now()
@@ -206,7 +234,7 @@ def _reading(
         occurred_at=min(at, occurred),
         # 아직 연결한 일정이 없다.
         calendar_id=notification_id,
-        revision=notification_id,
+        revision=_rebooking(notification_id) if rebook else notification_id,
         periods=Periods(original=None, windows=(), facts=facts),
         review_at=at if facts else None,
         expires_at=last.astimezone(UTC) + timedelta(days=1, hours=2),
@@ -444,10 +472,14 @@ class Booking:
 
     async def _judge(self, owner: Scope, receipt: Receipt) -> None:
         """알림에서 뽑은 일을 본인 일정과 비교한다. 문의처를 몰라도 겹치거나 급하면 먼저 알린다."""
-        facts = receipt.periods.facts
-        calendar = later = None
+        facts = told = receipt.periods.facts
+        agenda, calendar, later = Agenda(self.storage.store, owner), None, None
+        # 취소됐으니 다시 잡으라는 글이면 일정에 남아 있는 방문은 갈 날이 아니다.
+        planned = facts.deadline and receipt.revision != _rebooking(receipt.notification_id)
+        if planned and await _visit_planned(agenda, facts, receipt.occurred_at):
+            told = facts.model_copy(update={"deadline": None})
         if facts.starts_at and facts.starts_at > now():
-            agenda, start = Agenda(self.storage.store, owner), facts.starts_at
+            start = facts.starts_at
             end = start + timedelta(days=1)
             calendar = await agenda.snapshot(TimeWindow(start=start, end=end))
             # 여행처럼 하루보다 긴 예약이 이미 일정에 있으면 끝까지 읽어야 겹치는지 알 수 있다.
@@ -464,7 +496,7 @@ class Booking:
             occurred_at=receipt.occurred_at,
             source="notification",
             event_type="notification",
-            payload=facts.model_dump(mode="json"),
+            payload=told.model_dump(mode="json"),
         )
         if await self.proposals.evaluate(event, calendar):
             self.outbox.changed.set()
@@ -693,7 +725,8 @@ class Booking:
             return linked
         if facts and facts.starts_at is None and (linked := await link(unsure)):
             return linked
-        return (_reading(nid, digest, notice.occurred_at, facts),)
+        rebook = asks_rebooking(notice.excerpt)
+        return (_reading(nid, digest, notice.occurred_at, facts, rebook=rebook),)
 
     async def receive(
         self,

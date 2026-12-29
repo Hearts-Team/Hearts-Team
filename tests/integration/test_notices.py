@@ -124,6 +124,22 @@ def test_the_subject_is_short_and_printable():
     assert facts is Unread.NO_TIME
 
 
+def test_a_booked_visit_is_not_also_a_deadline():
+    """마감 전으로 예약했다고 알리는 글이다. 접수 기간의 시작과 끝을 적은 글이면 마감을 남긴다."""
+    visit, until = ("04-09T10:30", "4월 9일 10시 30분"), ("04-10T23:59", "4월 10일까지")
+    text = "건강검진 예약이 4월 9일 10시 30분으로 확정되었습니다. 기한은 4월 10일까지입니다"
+    facts, _ = read(text, answer("건강검진", starts=visit, deadline=until))
+    assert facts == NotificationFacts(subject="건강검진", starts_at=when(visit[0]))
+    text = "수강 신청은 4월 9일 10시 30분부터 4월 10일까지입니다"
+    facts, _ = read(text, answer("수강 신청", starts=visit, deadline=until))
+    assert facts.starts_at == when(visit[0]) and facts.deadline == when(until[0])
+    # 예약한 때보다 먼저 끝내야 하는 일은 남는다.
+    text = "수업 예약이 4월 10일 15시로 확정되었습니다. 수강료는 4월 9일까지입니다"
+    until, visit = ("04-09T23:59", "4월 9일까지"), ("04-10T15:00", "4월 10일 15시")
+    facts, _ = read(text, answer("수업", starts=visit, deadline=until))
+    assert facts.starts_at == when(visit[0]) and facts.deadline == when(until[0])
+
+
 def test_a_wrong_time_does_not_drop_the_other_one():
     facts, _ = read(
         "내일 오후 3시 설명회, 신청은 오늘 18시까지",
