@@ -35,7 +35,7 @@ def _migrate(state: Path) -> None:
     )
 
 
-def _serve(url: str, directory: Path, port: int, scripted: bool, key: str) -> None:
+def _serve(url: str, directory: Path, port: int, scripted: bool, key: str, budget: str) -> None:
     from app.core import gateway
     from app.core.database import key_database
     from app.core.developer_keys import issue
@@ -53,7 +53,7 @@ def _serve(url: str, directory: Path, port: int, scripted: bool, key: str) -> No
         RUNTIME_DATABASE_URL=url,
         DEVELOPER_KEYS_DATABASE_URL=url.replace("postgresql://", "postgresql+psycopg://", 1),
         HEARTS_MEMORY="1",
-        HEARTS_MAIN_MODEL="openai",
+        HEARTS_MAIN_MODEL="auto",
         HEARTS_GOOGLE_CLIENT_IDS=CLIENT_ID,
         HEARTS_GOOGLE_LOGIN_ALLOW=f"{google.email}={OWNER}",
         KAT_API_KEY=secrets.token_urlsafe(32),
@@ -65,8 +65,13 @@ def _serve(url: str, directory: Path, port: int, scripted: bool, key: str) -> No
     google_login.google_signing_key = google.signing_key
     if scripted:
         gateway.build = lambda role, routes=None: ScriptedModel()
+    else:
+        os.environ.update(
+            HEARTS_LLM_DAILY_USD=budget,
+            HEARTS_LLM_BUDGET_PATH=str(directory.resolve() / "phone-lab-budget.sqlite"),
+        )
     app = create_app()
-    install_transports(app, google)
+    install_transports(app, google, live_model=not scripted)
     proxy = PhoneProxy(app, secret, google.id_token, google.calendar_token)
     with tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix="api-key-") as file:
         os.fchmod(file.fileno(), 0o600)
@@ -103,6 +108,9 @@ def main() -> None:
     parser.add_argument("--state", type=Path)
     parser.add_argument("--port", type=int, default=18081)
     parser.add_argument("--scripted", action="store_true")
+    parser.add_argument(
+        "--budget-usd", default="0.70", help="실험 디렉터리의 한국 날짜별 모델 비용 상한(USD)"
+    )
     args = parser.parse_args()
     key = os.environ.pop("OPENAI_API_KEY", "").strip()
     if not args.scripted and not key:
@@ -139,7 +147,7 @@ def main() -> None:
     try:
         url = db._start_disposable(state)
         _migrate(state)
-        _serve(url, args.state or state, args.port, args.scripted, key)
+        _serve(url, args.state or state, args.port, args.scripted, key, args.budget_usd)
     finally:
         for number in db.STOP_SIGNALS:
             signal.signal(number, signal.SIG_IGN)
