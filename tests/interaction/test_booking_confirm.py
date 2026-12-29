@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta
 from uuid import uuid4
 
@@ -308,3 +309,42 @@ def test_only_a_matching_confirmation_is_told_as_done(name, changes, outcome, ph
         assert booking.summary.endswith("예약처에 확인해 주세요.")
         assert booking.confirmed_start is None and booking.calendar == "not_requested"
     assert not case.fake.dials
+
+
+@pytest.mark.parametrize(
+    "listed,contacts,supported",
+    [
+        ({NUMBER}, {NUMBER}, True),
+        (set(), {NUMBER}, False),
+        ({"020000001"}, {NUMBER}, False),
+        # 원본에서 번호를 확인하지 못했으면 허용 목록이 있어도 확정하지 않는다.
+        ({NUMBER}, set(), False),
+    ],
+    ids=["listed", "empty", "other", "no-contact"],
+)
+def test_confirm_is_supported_only_for_a_listed_number(listed, contacts, supported):
+    case = Confirmation()
+    case.client.settings = replace(case.client.settings, confirm_numbers=frozenset(listed))
+    phone = KatBookingPhone(
+        case.service,
+        case.scene.scope,
+        case.scene.resources,
+        inquiry_numbers=frozenset(contacts),
+        now=case.scene.now,
+    )
+    disclosing = case.scene.confirm.requirements
+    req = disclosing.model_copy(update={"disclosure_fields": ()})
+
+    async def scenario():
+        support = await phone.assess(case.scene.scope, req)
+        assert (support.status == "supported") == supported
+        assert support.allows(req, case.scene.now()) == supported
+        # 이름을 알려야 하는 확정은 시험 번호에도 지원하지 않는다.
+        assert (await phone.assess(case.scene.scope, disclosing)).status == "unsupported"
+        asked = case.scene.inquiry.requirements
+        inquiry = await phone.assess(case.scene.scope, asked)
+        assert inquiry.allows(asked, case.scene.now()) == bool(contacts)
+        assert not inquiry.allows(req, case.scene.now())
+
+    _run(scenario)
+    assert not case.fake.events

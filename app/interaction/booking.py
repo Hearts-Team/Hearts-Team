@@ -1,4 +1,4 @@
-"""알림을 인증한 소유자의 Hearts 일정에 연결하고 승인된 문의만 전화 서비스에 넘긴다."""
+"""알림을 인증한 소유자의 Hearts 일정에 연결하고 승인된 문의와 확정만 전화 서비스에 넘긴다."""
 
 import asyncio
 import hashlib
@@ -226,6 +226,8 @@ class Booking:
         else:
             if item.revision == receipt.revision and item.inquiry:
                 numbers = frozenset({item.inquiry.phone_number})
+                if self.phone and numbers <= self.phone.client.settings.confirm_numbers:
+                    resources.allow_confirm()
                 # 여러 희망 시간 중 겹치지 않는 하나만 남은 경우는 단일 문의가 아니다.
                 single_window = (
                     len(item.inquiry.windows) == 1
@@ -260,7 +262,10 @@ class Booking:
             permissions=tuple,
             limits=resources.limits,
             current=resources.current,
-            inquiry_target=inquiry_target if single_window and self.phone else None,
+            inquiry_target=inquiry_target
+            if self.phone and (single_window or resources.confirm)
+            else None,
+            offer_both=resources.confirm,
         )
 
     def _register(
