@@ -204,6 +204,12 @@ async def _plan(agenda: Agenda, receipt: Receipt, facts: NotificationFacts) -> A
     return item if item.window and item.window.start == facts.starts_at else None
 
 
+async def _moved_by_user(agenda: Agenda, receipt: Receipt) -> bool:
+    """알린 예약을 적어 둔 본인 일정이 있었는데, 본인이 옮기거나 지웠는가. 그러면 이미 해결한 일이다."""
+    linked = receipt.calendar_id != receipt.event_id
+    return linked and await _plan(agenda, receipt, receipt.periods.facts) is None
+
+
 async def _visit_planned(agenda: Agenda, facts: NotificationFacts, since: datetime) -> bool:
     """마감 전에 그 일을 하러 가는 일정을 이미 적어 두었는가.
 
@@ -463,9 +469,7 @@ class Booking:
                 item = await agenda.get(UUID(row.conflict_event_id))
                 if str(item.revision) != row.conflict_revision:
                     return False
-                # 그 예약을 본인이 옮기거나 지웠으면 이미 해결한 일이다.
-                linked = receipt.calendar_id != receipt.event_id
-                if linked and not await _plan(agenda, receipt, receipt.periods.facts):
+                if await _moved_by_user(agenda, receipt):
                     return False
             evidence = await self.proposals.inspect(owner, proposal_id)
             return evidence.state == "active" and evidence.hold_state == "clear"
@@ -479,14 +483,21 @@ class Booking:
 
         문의할 수 있는 제안은 진행 중인 전화가 있을 수 있어 건드리지 않는다.
         """
-        for record in await asyncio.to_thread(self.store.open_proposals, owner):
+        for record in await asyncio.to_thread(self.store.unresolved, owner):
             number = record.proposal.proposal_id
             try:
                 _, receipt = await self._row(owner, number)
             except ProposalNotRegistered:
                 continue
-            if not receipt.periods.windows and not await self.current(owner, number):
-                await asyncio.to_thread(self.store.expire_proposal, owner, number)
+            if receipt.periods.windows or await self.current(owner, number):
+                continue
+            close = self.store.expire_proposal
+            # 본인이 예약을 옮기거나 지웠으면, 늦게 온 같은 안내로 옛 시각을 또 알리지 않는다. 문의처를 더해
+            # 이어진 제안이 있으면 전화로 옮긴 것일 수 있어, 해결됐는지는 그 제안에서 정한다.
+            if await _moved_by_user(Agenda(self.storage.store, owner), receipt):
+                if (await self.proposals.inspect(owner, number)).state != "superseded":
+                    close = self.store.resolve_proposal
+            await asyncio.to_thread(close, owner, number)
 
     async def _judge(self, owner: Scope, receipt: Receipt) -> None:
         """알림에서 뽑은 일을 본인 일정과 비교한다. 문의처를 몰라도 겹치거나 급하면 먼저 알린다."""

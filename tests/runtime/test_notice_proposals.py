@@ -711,7 +711,8 @@ def test_an_offer_ends_when_the_user_moves_the_visit(proxy, live, api, change):
         put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
         uri, plan, saved = put_event(client, owner, "도예 수업", at)
         api[1].append(reads("도예 수업", starts=at))
-        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업 예약입니다")
+        device = _device(client, owner)
+        body = _notice(device, f"{spoken(at)} 도예 수업 예약입니다")
         (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
         assert len(offered(client, owner)) == 1
         if change == "deleted":
@@ -736,6 +737,18 @@ def test_an_offer_ends_when_the_user_moves_the_visit(proxy, live, api, change):
             assert shown[0]["inquiry_needed"]["ends_at"] is False
             assert answer.status_code == 200, answer.text
             assert set(plans(client, owner)) == {"발표 준비", "공방 예약"}
+        # 같은 예약을 알리는 문자가 늦게 또 와도, 해결했거나 돕고 있는 일을 새로 제안하지 않는다. 옛 제안에
+        # 답할 기간이 지난 뒤에도 그렇다.
+        if change == "moved":
+            (owned,) = live[0].owners
+            client.app_state["booking"].store.expire_proposal(owned, UUID(pid))
+        unsure = [{"number": 1, "same": "unsure", "busy": "yes"}]
+        judged = response(call("Reading", steering=False, mine="yes", minutes=60, events=unsure))
+        api[1].extend([reads("도예 수업", starts=at), judged])
+        again = submit(client, owner, _notice(device, f"[알림톡] {spoken(at)} 도예 수업 안내"))
+        assert again.raise_for_status().json()["proposal_ids"] == [] and api[1] == []
+        left = [] if change != "renamed" else [answer.json()["proposal_id"]]
+        assert [p["proposal_id"] for p in offered(client, owner)] == left
 
 
 def test_a_meeting_edited_while_it_still_overlaps_is_told_again(proxy, live, api):
