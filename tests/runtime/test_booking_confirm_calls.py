@@ -363,6 +363,33 @@ def test_restart_after_the_write_checks_the_entry_instead_of_writing_again(
         assert sent == ["sent"] and len(kat.dials) == 1
 
 
+@pytest.mark.parametrize(
+    "broken,calendar", [("record_result", "updated"), ("try_claim", "unknown")]
+)
+def test_store_failure_still_ends_with_a_result(
+    proxy, kat, api, listed, monkeypatch, broken, calendar
+):
+    async def failed(self, *args):
+        raise ConnectionError("실행권 저장소에 연결하지 못했습니다.")
+
+    monkeypatch.setattr(PersistentOperationStore, broken, failed)
+    with shared_client(proxy) as client:
+        visit = Visit(client)
+        slot = visit.view["approval"]["allowed_windows"][0]
+        _move(api, slot)
+        visit.approve().raise_for_status()
+        visit.dialled(kat)
+        assert visit.report(kat) == 200
+        done = visit.outcome("CONFIRMED")
+        assert done["booking_result"]["calendar"] == calendar
+        if calendar == "updated":
+            # 기록만 실패했다. 다시 쓰지 않고 원본의 버전으로 반영을 확인한다.
+            assert visit.moved_to(slot) and done["status"] == "completed"
+        else:
+            assert visit.entry() == visit.saved and done["status"] == "partial_failed"
+        assert len(kat.dials) == 1
+
+
 def test_entry_edited_during_the_call_is_left_alone(proxy, kat, api, listed):
     with shared_client(proxy) as client:
         visit = Visit(client)
