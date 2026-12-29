@@ -251,7 +251,7 @@ def test_listed_number_is_confirmed_once_and_reported_back(
             # 결과는 처음부터 한 번만 알린다. 미확인을 먼저 알리고 고치지 않는다.
             assert done["result_version"] == 1
             assert booked["calendar"] == "updated"
-            assert booked["summary"].endswith("캘린더에도 같은 시간으로 표시돼요.")
+            assert booked["summary"].endswith("Hearts 일정에도 같은 시간으로 표시돼요.")
             assert visit.moved_to(window)
         assert "도예" not in json.dumps(api[0], ensure_ascii=False)
         client.portal.call(until, lambda: sink.messages.count(("result", visit.path[10:])) >= 1)

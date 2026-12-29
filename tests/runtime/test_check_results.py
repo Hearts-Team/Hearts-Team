@@ -150,6 +150,11 @@ def test_calendar_requires_same_account_event_and_entire_verified_interval():
         assert result.preview.status == result.result.status
         if expected == "updated":
             assert result.result.status == TaskStatus.COMPLETED and not result.missing
+            after = "Hearts 일정에도 같은 시간으로 표시돼요."
+            assert result.result.message.endswith(after)
+            before = "캘린더에도 같은 시간으로 표시돼요."
+            row = _closed_as(updated, before, after)
+            assert ClosedCheck.model_validate(row).booking_result.summary.endswith(before)
             stopped = project_result(updated, TaskStatus.CANCELLED)
             assert (
                 stopped.result.status == TaskStatus.CANCELLED

@@ -37,7 +37,10 @@ if TYPE_CHECKING:
 
 # (지금 문구, 이전 문구). 종료 기록은 문구까지 다시 대조하므로, 그냥 바꾸면 배포 전에 끝난 실행이
 # 격리된다. 실행의 보관 기한은 2시간이다. 배포하고 그만큼 지나면 이전 문구를 지워도 된다.
-_REWORDED = (("지금은 전화를 걸 수 없어요.", "승인한 방식으로 전화할 수 없어요."),)
+_REWORDED = (
+    ("지금은 전화를 걸 수 없어요.", "승인한 방식으로 전화할 수 없어요."),
+    ("Hearts 일정에도 같은 시간으로 표시돼요.", "캘린더에도 같은 시간으로 표시돼요."),
+)
 
 
 class Projection(BaseModel, extra="forbid", frozen=True):
@@ -123,7 +126,8 @@ def _calendar(execution: ExecutionState, window: TimeWindow) -> tuple[str, str]:
         and step.observed_at < step.recheck.available_until
     ):
         # 최초 변경 응답만으로는 성공을 저장하지 않는다. 원본의 전체 구간이 일치한 경우다.
-        return "updated", "캘린더에도 같은 시간으로 표시돼요."
+        # 옮긴 곳은 Hearts 일정뿐이다. 같은 예약을 Google 캘린더에도 적어 둔 사용자는 직접 고쳐야 한다.
+        return "updated", "Hearts 일정에도 같은 시간으로 표시돼요."
     return "unknown", "캘린더에 반영됐는지는 확인하지 못했어요."
 
 
