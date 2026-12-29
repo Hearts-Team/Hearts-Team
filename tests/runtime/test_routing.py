@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+import httpx
 import pytest
 from langchain_core.tools import tool
 
@@ -19,7 +20,7 @@ from app.runtime import runs
 from app.runtime.routing import calculate
 
 from .api_helpers import stream_result
-from .openai_helpers import call, message, response
+from .openai_helpers import call, message, mock_openai, response
 from .openai_helpers import client as client
 from .run_helpers import Bank, new_scope
 
@@ -335,7 +336,8 @@ def test_mixed_or_ambiguous_request_uses_memory_once(client, api, monkeypatch, r
     assert len(reads) == 1
 
 
-def test_calculation_stops_on_memory_read_error(client, api, monkeypatch):
+@pytest.mark.parametrize("voice", [False, True])
+def test_calculation_stops_on_memory_read_error(client, api, monkeypatch, elevenlabs, voice):
     reads = []
 
     async def fail(self, **kwargs):
@@ -344,7 +346,7 @@ def test_calculation_stops_on_memory_read_error(client, api, monkeypatch):
 
     monkeypatch.setenv("HEARTS_MEMORY", "1")
     monkeypatch.setattr(MemoryStore, "load_active", fail)
-    job = client.post("/runs", json={"message": "2+3"})
+    job = client.post("/runs", json={"message": "2+3", "voice": voice})
     path = "/runs/" + job.json()["run_id"]
     result = stream_result(client.get(path + "/events").text)
     assert result == client.get(path).json()
@@ -352,6 +354,100 @@ def test_calculation_stops_on_memory_read_error(client, api, monkeypatch):
     assert "synthetic-private" not in str(result)
     assert reads == ["storage unavailable"]
     assert result["summary"]["model_calls"] == 0 and not api[0]
+    elevenlabs.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("prompt", "own"),
+    [
+        ("안녕하세요", True),
+        ("2+3", False),
+        ("안녕하세요, 오늘 일정도 알려 줘", None),
+        ("오늘 내 일정을 알려줘.", None),
+    ],
+)
+def test_voice_keeps_memory_and_model_routing(
+    monkeypatch, reopen, elevenlabs, run_logs, prompt, own
+):
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    memory_calls, decisions = [], []
+
+    async def send(request):
+        body = json.loads(request.content)
+        name = body["tools"][0]["name"]
+        if name in ("Extraction", "Selection"):
+            memory_calls.append(name)
+            if name == "Selection":
+                reply = response(call(name, ids=[]))
+            else:
+                reply = response(call(name, remember=[], forget=[], asked=False))
+        else:
+            decisions.append(json.dumps(body["input"], ensure_ascii=False))
+            reply = response(call("ask_user", question="어떻게 답할까요?", options=[]), model=LUNA)
+        return httpx.Response(request=request, **reply)
+
+    async def scenario():
+        async with reopen() as storage:
+            storage = replace(storage, shared=True)
+            scope = new_scope()
+            text = "인사는 영어로 해 줘" if own else "친구는 수영을 좋아해"
+            if own is not None:
+                record = Memory(text=text, source="chat:1", about_user=own)
+                await MemoryStore(storage.store, scope).remember(uuid4(), [record])
+            run = runs.Run(prompt, "openai", scope, storage=storage, voice=True)
+            assert run.worker is not None
+            await run.worker
+            assert run.view().status == "waiting_clarification"
+            assert sorted(memory_calls) == ["Extraction"] + (["Selection"] if own is False else [])
+            assert len(decisions) == 1 and prompt in decisions[0]
+            if own is not None:
+                assert (text in decisions[0]) is own
+            elevenlabs.assert_not_awaited()
+            await run.cancel()
+
+    with mock_openai(monkeypatch, send):
+        asyncio.run(scenario())
+    reads = [r for r in run_logs() if r["stage"] == "memory_load" and r["status"] == "completed"]
+    assert len(reads) == 1
+
+
+@pytest.mark.parametrize("suspend", [False, True])
+def test_local_voice_stops_before_second_sentence(api, reopen, elevenlabs, suspend):
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def block(request):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    elevenlabs.side_effect = block
+
+    async def scenario():
+        async with reopen() as storage, asyncio.timeout(5):
+            run = runs.Run("안녕하세요", "openai", new_scope(), storage=storage, voice=True)
+            await started.wait()
+            assert run.result is None and not api[0]
+            if suspend:
+                await run.suspend()
+                assert run.result is None
+            else:
+                await run.cancel()
+                assert run.view().status == "cancelled"
+            assert stopped.is_set()
+        if suspend:
+            api[1].append(response(call("ask_user", question="어떻게 답할까요?", options=[])))
+            async with reopen() as storage:
+                restored = (await runs.restore_runs(storage, None))[run.id]
+                assert restored.worker is not None
+                await restored.worker
+                assert restored.view().status == "waiting_clarification"
+                assert not any(event.startswith("event: sentence") for event in restored.events)
+                await restored.cancel()
+        elevenlabs.assert_awaited_once()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("prompt", ["2+3", "고마워요"])

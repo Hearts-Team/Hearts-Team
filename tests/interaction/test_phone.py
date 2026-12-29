@@ -574,6 +574,7 @@ def test_finished_call_and_business_outcome_are_independent(
         ("NO_ANSWER", False),
         ("BUSY", False),
         ("FAILED", True),
+        ("CANCELED", True),
     ],
 )
 def test_conflicting_confirmation_survives_restart(client, monkeypatch, fake, status, late):
@@ -582,7 +583,8 @@ def test_conflicting_confirmation_survives_restart(client, monkeypatch, fake, st
     if late:
         fake.state = status
         wait_run(client, path, "completed")
-        assert client.get(call).json()["result"] is None
+        first = client.get(call).json()
+        assert first["result"] is None and "처리됐는지는 알 수 없습니다" in first["error"]
     assert client.post("/kat/result", json=report, headers=headers).json() == {"ok": True}
     if not late:
         assert client.get(call).json()["result"] is None
@@ -590,14 +592,13 @@ def test_conflicting_confirmation_survives_restart(client, monkeypatch, fake, st
         wait_run(client, path, "completed")
 
     # 종료 후에 온 보고는 이미 끝난 실행을 다시 열지 않는다.
-    expected = "failed" if late else "unknown"
     result = phone_result(model)
-    assert result["outcome"] == expected and result["data"]["status"] == status
+    assert result["outcome"] == "unknown" and result["data"]["status"] == status
     assert report["summary"] not in str(result) and "CONFIRMED" not in str(result)
-    assert_phone_event(client, path, expected, report)
+    assert_phone_event(client, path, "unknown", report)
 
     view = client.get(call).json()
-    assert view["finished"] and view["status"] == status
+    assert view["finished"] and view["status"] == status and view["error"] is None
     assert view["result"]["operationId"] == report["operationId"]
     assert view["result"]["outcome"] == "UNKNOWN"
     assert "확인" in view["result"]["summary"] and report["summary"] not in str(view)
@@ -798,19 +799,37 @@ def test_full_capacity_preserves_valid_decisions_and_defers_expiry(
 
 
 @pytest.mark.parametrize(
-    ("state", "expected"),
-    [("COMPLETED", "unknown"), ("IN_PROGRESS", "unknown"), ("NO_ANSWER", "failed")],
+    ("state", "expected", "maybe_handled"),
+    [
+        ("COMPLETED", "unknown", False),
+        ("IN_PROGRESS", "unknown", False),
+        ("NO_ANSWER", "failed", False),
+        ("BUSY", "failed", False),
+        ("REJECTED", "failed", False),
+        ("CANCELED", "unknown", True),
+        ("FAILED", "unknown", True),
+    ],
 )
-def test_phone_without_report_is_not_success(client, monkeypatch, fake, state, expected):
+def test_phone_without_report_is_not_success(
+    client, monkeypatch, fake, state, expected, maybe_handled
+):
     monkeypatch.setattr(phone, "RESULT_GRACE_SECONDS", 0.01)
     monkeypatch.setattr(phone, "CALL_WAIT_SECONDS", 0.1)
     model, path, approval = start_phone_run(client, monkeypatch)
     fake.state = state
     decide_run(client, path, approval, True)
-    wait_run(client, path, "completed")
+    run = wait_run(client, path, "completed")
     result = phone_result(model)
     assert result["outcome"] == expected and result["error"]
-    assert len(fake.dials) == 1
+    assert [row["outcome"] for row in run["result_preview"]["fields"]] == [expected]
+    call = client.get("/phone-calls/" + approval["action"]["operation_id"]).json()
+    assert call["status"] == state and call["result"] is None
+    if maybe_handled:
+        assert call["error"] == result["error"]
+        assert "처리됐는지는 알 수 없습니다" in call["error"]
+    else:
+        assert call["error"] is None
+    assert model.ainvoke.await_count == 2 and len(fake.dials) == 1
 
 
 def test_late_report_survives_capacity_and_restart(client, monkeypatch, fake):

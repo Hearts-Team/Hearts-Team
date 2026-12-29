@@ -53,7 +53,8 @@ from app.integration.connectors.kat import (
 )
 
 logger = logging.getLogger(__name__)
-FINAL = {"COMPLETED", "NO_ANSWER", "BUSY", "REJECTED", "CANCELED", "FAILED"}
+INTERRUPTED = {"CANCELED", "FAILED"}
+FINAL = {"COMPLETED", "NO_ANSWER", "BUSY", "REJECTED"} | INTERRUPTED
 POLL_SECONDS = 2.5
 RESULT_GRACE_SECONDS = 5
 CALL_WAIT_SECONDS = MAX_SECONDS + 120  # 발신 설정, 연결 대기 및 상태 조회 여유
@@ -84,6 +85,9 @@ REPORT_OUTCOMES = {
 }
 CHECK_KAT = " 발신 여부는 KAT 세션에서 확인하세요. 자동으로 다시 걸지 않습니다."
 PHONE_RULES = (
+    "업체나 기관에 물어보거나 요청해야 끝나는 일은 사용자에게 시키지 말고 "
+    "전화 대행을 제안하세요. "
+    "어느 주문이나 예약인지 분명하지 않으면 전화 이야기 없이 그것만 먼저 물으세요. "
     "전화 대행은 make_phone_call을 단독으로 한 번만 호출하세요. "
     "번호가 불분명하면 사용자에게 묻고 추측하거나 대체하지 마세요. "
     "사용자 승인과 통화가 끝나면 결과를 참고해 요청에 남은 조회를 이어가세요. "
@@ -304,6 +308,14 @@ class Call(BaseModel):
         if receipt:
             status = receipt.status
         spec = CallSpec.model_validate(action.arguments)
+        result = self._result()
+        error = self.error
+        if status in INTERRUPTED and self.inquiry is None and not result and not error:
+            # 끊기기 전에 업체가 요청을 처리했을 수 있다. 늦은 보고를 받을 원본은 바꾸지 않는다.
+            error = (
+                "통화를 마치지 못했습니다. 요청이 처리됐는지는 알 수 없습니다. "
+                "자동으로 다시 걸지 않습니다."
+            )
         return CallView(
             id=action.operation_id,
             approval=self.approval.status,
@@ -314,8 +326,8 @@ class Call(BaseModel):
             status=status,
             end_reason=receipt.endReason if receipt else None,
             finished=self.finished,
-            result=self._result(),
-            error=self.error,
+            result=result,
+            error=error,
         )
 
 
@@ -752,7 +764,7 @@ class PhoneService:
                     execution_confirmed=True,
                     data=data | view.result.model_dump(include={"outcome", "summary"}),
                 )
-            unknown = view.status in {"COMPLETED", "UNKNOWN"}
+            unknown = view.status in {"COMPLETED", "UNKNOWN"} or view.status in INTERRUPTED
             return ToolResult(
                 operation_id=operation_id,
                 outcome=ToolOutcome.UNKNOWN if unknown else ToolOutcome.FAILED,
