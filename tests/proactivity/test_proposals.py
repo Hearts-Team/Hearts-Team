@@ -525,6 +525,23 @@ def test_editing_a_finished_deadline_does_not_offer_it_again(service, resolved, 
     assert (again is not None) == offered
 
 
+def test_an_offer_made_on_the_screen_is_saved_without_a_push(service):
+    """사용자가 보고 있는 화면에서 만든 제안이다. 저장은 같고 푸시만 없다."""
+    judge = service()
+    fields = {"source": "notification", "resource_id": "own", "revision": "r1"}
+    one = message("가상 수업", "9 15:00", **fields)
+    calendar = synced(NOW, booked(one), MEETING, period=("9 15:00", "9 15:30"))
+
+    def offer(event, **options):
+        return asyncio.run(judge.evaluate_calendar(event, calendar, until=at("9 13:00"), **options))
+
+    proposal = offer(one, announce=False)
+    assert saved(judge) and judge._store.unsent_pushes() == []
+    assert inspect(judge, proposal).state == "active"
+    # 뒤에서 다시 보아도 이미 제안했으므로 푸시가 생기지 않는다.
+    assert offer(one) is None and judge._store.unsent_pushes() == []
+
+
 def test_a_conflict_is_chosen_over_a_deadline(service):
     both = message("가상치과 예약", "9 15:00", deadline="9 12:00")
     proposal = receive(service(), both)
@@ -688,3 +705,27 @@ def test_existing_proposals_become_separate_problems(open_store):
     with engine.connect() as conn:
         found = conn.execute(sa.select(proposals.c.proposal_id, proposals.c.problem_id)).all()
     assert set(found) == {(one, one) for one in ids}
+
+
+@pytest.mark.parametrize(
+    ("now", "slot", "told"),
+    [
+        # 임박해지는 날은 마감이나 첫 희망 구간의 전날이다. 0시가 아니라 아침 9시에 알린다.
+        ("8 10:00", "20 18:00", "19 09:00"),
+        ("8 10:00", "12 14:00", "11 09:00"),
+        ("18 23:59", "20 18:00", "19 09:00"),
+        # 이미 임박했으면 밤이나 새벽에 온 소식이라도 기다리지 않는다.
+        ("19 00:00", "20 18:00", None),
+        ("19 03:00", "20 18:00", None),
+        ("20 10:00", "20 18:00", None),
+    ],
+)
+def test_a_far_deadline_waits_for_the_morning_before(now, slot, told):
+    service = Proposals(None, now=lambda: at(now))
+    facts = NotificationFacts(subject="세금 납부", deadline=at("20 18:00"))
+    assert service.review_at(facts, at(slot)) == (told and at(told))
+
+
+def test_a_plan_without_a_deadline_is_not_reviewed_later():
+    facts = NotificationFacts(subject="치과", starts_at=at("20 18:00"))
+    assert Proposals(None, now=lambda: NOW).review_at(facts, at("20 18:00")) is None
