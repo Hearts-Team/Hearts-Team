@@ -93,7 +93,8 @@ def test_objective_promises_only_what_each_choice_can_keep():
     # 새 예약은 길이를 모를 수 있다. 전체가 들어간다고 하지 않고 시작만 약속한다.
     book = booking_objective(both, reschedule=False, duration=None, calendar=False)
     assert book == (
-        "한 번 전화해 허용 시간 안에 시작하는 신규 예약 한 건을 바로 확정합니다. " + ask
+        "한 번 전화해 허용 시간 안에 시작하는 신규 예약 한 건을 바로 확정합니다. "
+        "상대가 끝나는 시각을 말하면 그 시각도 허용 시간 안이어야 합니다. " + ask
     )
     limit = BookingApproval.model_fields["objective"].metadata
     longest = booking_objective(both, reschedule=True, duration=1440, calendar=True)

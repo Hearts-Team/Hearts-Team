@@ -641,15 +641,19 @@ class PhoneService:
             error="통화 기록을 확인할 수 없습니다." + CHECK_KAT,
         )
 
+    async def _poll_quietly(self, call: Call) -> None:
+        """KAT나 저장소의 일시 장애는 다음 조회로 넘긴다."""
+        try:
+            async with call._lock:
+                await self._require_live(call, check_report=True)
+                await self._poll(call)
+        except HTTPException as exc:
+            if exc.status_code not in (502, 503):
+                raise
+
     async def _poll_until_finished(self, call: Call) -> None:
         while not call.finished:
-            try:
-                async with call._lock:
-                    await self._require_live(call, check_report=True)
-                    await self._poll(call)
-            except HTTPException as exc:
-                if exc.status_code not in (502, 503):
-                    raise
+            await self._poll_quietly(call)
             if not call.finished:
                 await call.wait_for_change(POLL_SECONDS)
 
@@ -663,9 +667,17 @@ class PhoneService:
             return
         async with asyncio.timeout(CALL_WAIT_SECONDS):
             await self._poll_until_finished(call)
-        if call.receipt and call.receipt.status == "COMPLETED" and call.report is None:
-            # 종료 상태가 결과 콜백보다 먼저 도착할 수 있다.
-            await call.wait_for_change(RESULT_GRACE_SECONDS)
+        # 종료 상태가 결과 콜백이나 통화 기록 ID보다 먼저 도착할 수 있다. 둘 다 있어야 보고를 읽는다.
+        loop = asyncio.get_running_loop()
+        until = loop.time() + RESULT_GRACE_SECONDS
+        while (
+            call.receipt
+            and call.receipt.status == "COMPLETED"
+            and not (call.report and call.receipt.callHistoryId)
+            and (left := until - loop.time()) > 0
+        ):
+            await call.wait_for_change(min(left, POLL_SECONDS))
+            await self._poll_quietly(call)
 
     async def wait_for_result(self, call: Call) -> ToolResult:
         """통화가 끝날 때까지 상태를 조회한다. 대기 중에는 잠금을 잡지 않는다."""
