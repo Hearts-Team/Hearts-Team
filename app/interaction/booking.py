@@ -596,12 +596,18 @@ class Booking:
             return linked
         read = await read_notice(notice.excerpt, notice.occurred_at)
         facts = None if isinstance(read, Unread) else read
+        if read is Unread.NO_TIME and not items:
+            # 적힌 시각이 예약 시각이 아니라 진료 시간이었다. 이름과 날짜로 잇는다.
+            if linked := await link(unsure):
+                return linked
+            items = unsure
         if items and read is not Unread.IGNORED:
             # 이름과 날이 맞지만 희망 시간이 남지 않은 일정이다. 새 시각을 알리는 글이 아니면 적어 둔 이름과
             # 시각으로 판단한다. 모델이 취소로 읽었거나 해석하지 못한 글은 그 일정을 알리는 글로 보지 않는다.
             plan = min(items, key=lambda i: i.window.start if i.window else i.deadline)
             start = plan.window and plan.window.start
-            told = facts and (facts.starts_at if start else facts.deadline)
+            # 마감만 적어 둔 일이어도 예약한 시각을 알려 왔으면 그 시각의 충돌을 본다.
+            told = facts and (facts.starts_at or (None if start else facts.deadline))
             if told in (None, start or plan.deadline):
                 facts = NotificationFacts(
                     subject=plan.title, starts_at=start, deadline=plan.deadline
@@ -610,9 +616,7 @@ class Booking:
         item = await _registered(agenda, facts) if facts else None
         if item and item.inquiry and (linked := await link([item])):
             return linked
-        # 적힌 시각이 예약 시각이 아니라 진료 시간이었다. 이름과 날짜로 잇는다.
-        timeless = read is Unread.NO_TIME or (facts is not None and facts.starts_at is None)
-        if timeless and (linked := await link(unsure)):
+        if facts and facts.starts_at is None and (linked := await link(unsure)):
             return linked
         return (_reading(nid, digest, notice.occurred_at, facts),)
 
