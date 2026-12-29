@@ -86,6 +86,8 @@ class CheckInputs:
     limits: CheckLimits
     current: Callable[[], Awaitable[bool]] | None = None
     inquiry_target: Callable[[CheckContext], TargetRefs | None] | None = None
+    # 문의와 확정을 모두 지원하면 모델의 선택과 무관하게 사용자에게 두 선택을 함께 보여 준다.
+    offer_both: bool = False
 
     def __post_init__(self):
         # 원인 대조는 실행의 한도 비교보다 먼저 이뤄질 수 있다.
@@ -977,7 +979,7 @@ class CheckRequests:
             inputs.inquiry_target
             and not run.restored
             and run.mode != "mock"
-            and run.routes.automatic
+            and (run.routes.automatic or inputs.offer_both)
             and state.supports_v2
             and state.hold_pending
             and basis.hold_state == "clear"
@@ -1008,5 +1010,6 @@ class CheckRequests:
             supports_v2=state.supports_v2,
             selection=state.selection,
             inquiry_target=inquiry_target,
+            offer_both=inputs.offer_both,
             accepted_basis=basis.model_copy(update={"hold_state": "clear"}),
         )

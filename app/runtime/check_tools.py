@@ -90,7 +90,9 @@ class CheckFindings:
     available_at: datetime | None = None
     needs_calendar: bool = False
     recheck_offer: Callable[[], Awaitable[bool]] | None = None
-    can_offer_inquiry: Callable[[], bool] | None = None
+    # 모델에게 묻지 않고 제안할 한 가지를 조회 근거에서만 고른다. 근거가 모자라면 None이다.
+    direct_option: Callable[[], Option | None] | None = None
+    offer_both: bool = False
 
     @property
     def question_until(self) -> datetime | None:
@@ -490,8 +492,13 @@ async def build_check_tools(
     findings: CheckFindings | None = None,
     supports_v2: bool = False,
     inquiry_target: Callable[[CheckContext], TargetRefs | None] | None = None,
+    offer_both: bool = False,
 ) -> list[ToolSpec]:
-    """접수 전 점검 또는 이미 접수한 실행의 확인용 도구를 구성한다."""
+    """접수 전 점검 또는 이미 접수한 실행의 확인용 도구를 구성한다.
+
+    offer_both면 문의와 확정을 모두 지원할 때 사용자가 두 선택을 함께 본다. 모델이 문의만 골라
+    확정할 수 있다는 사실을 감추지 못한다.
+    """
     if task.source != "proactive":
         raise ValueError("제안에서 시작한 업무가 필요합니다.")
     owner = task.scope
@@ -535,6 +542,7 @@ async def build_check_tools(
         selection.choices = pending.choices
     findings = findings or CheckFindings()
     findings.evidence_until = read_until
+    findings.offer_both = offer_both
     # 서로 다른 조회는 어느 순서든 가능하다. 재조회가 실패하면 옛 근거를 재사용하지 않는다.
     target_lock, calendar_lock = asyncio.Lock(), asyncio.Lock()
     target: TargetEvidence | None = None
@@ -651,6 +659,12 @@ async def build_check_tools(
                     "별도로 제안할 수 있습니다. 아직 전화하지 않았습니다.",
                     ToolOutcome.SUCCEEDED,
                 )
+            if offer_both and len(candidate.calls) == 2:
+                return (
+                    "문의와 확정을 모두 지원합니다. 사용자가 둘 중에서 고르도록 "
+                    "confirm_within_limits로 한 번만 제안하세요. 아직 전화하지 않았습니다.",
+                    ToolOutcome.SUCCEEDED,
+                )
             choices = ", ".join(c.requirements.mode for c in candidate.calls)
             return (
                 f"가능한 통화 방식은 {choices}입니다. 아직 전화하지 않았습니다.",
@@ -707,46 +721,69 @@ async def build_check_tools(
         candidate = validate_candidate(target, allowed, arguments["option"], now())
         if candidate.calls[-1].requirements.mode != arguments["option"]:
             raise ValueError("확정 조건을 확인할 수 없습니다. 문의만 별도로 제안할 수 있습니다.")
+        if offer_both and not confirm and confirmable():
+            raise ValueError(
+                "확정도 할 수 있습니다. 사용자가 고르도록 confirm_within_limits로 제안하세요."
+            )
         return candidate
 
-    def can_offer_inquiry() -> bool:
-        # 한쪽의 조회 실패로 문의만 남은 경우와 확정 미지원을 직접 확인한 경우를 구별한다.
+    def confirmable() -> bool:
+        try:
+            candidate_for({"option": "confirm_within_limits"})
+        except ValueError:
+            return False
+        return True
+
+    def direct_option() -> Option | None:
         item = target.target if target else None
         if (
             not item
             or item.relation != "first"
             or item.refs != original_refs
-            or item.writable_fields
-            or item.calendar_support
             or not basis.source
             or (item.event and item.event.revision != basis.source.revision)
             or findings.support
             or findings.permission
             or findings.availability
+        ):
+            return None
+        if offer_both and findings.target is None and confirmable():
+            return "confirm_within_limits"
+        # 한쪽의 조회 실패로 문의만 남은 경우와 확정 미지원을 직접 확인한 경우를 구별한다.
+        if (
+            not sole_inquiry
+            or item.writable_fields
+            or item.calendar_support
             or findings.target != "confirmation_unsupported"
             or not findings.target_until
             or now() >= findings.target_until
         ):
-            return False
+            return None
         try:
             candidate = candidate_for({"option": "inquire_only"})
         except ValueError:
-            return False
-        return len(candidate.calls) == 1 and candidate.expires_at <= findings.target_until
+            return None
+        if len(candidate.calls) == 1 and candidate.expires_at <= findings.target_until:
+            return "inquire_only"
+        return None
 
-    if (
-        inquiry_target
-        and ctx
-        and single_account
+    sole_inquiry = bool(
+        ctx
         and not ctx.account.writable_fields
         and len(limits.windows) == 1
         and not limits.disclosures
         and limits.calendar_before is None
+    )
+    if (
+        inquiry_target
+        and ctx
+        and single_account
+        and (sole_inquiry or offer_both)
         and (original_refs := inquiry_target(ctx)) is not None
     ):
-        findings.can_offer_inquiry = can_offer_inquiry
+        findings.direct_option = direct_option
     else:
-        findings.can_offer_inquiry = None
+        findings.direct_option = None
 
     async def recheck_offer(original: ApprovalCandidate) -> bool:
         # 같은 대상·선택·권한만 재검사한다. 원본이 바뀌면 모델에 보완을 요청하지 않는다.
