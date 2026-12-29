@@ -92,6 +92,14 @@ PostgreSQL을 사용하면 서버 재시작 후 저장된 결과로 같은 실�
 
 도구 응답 유실이나 5xx에는 같은 인자로 결과만 한 번 더 보내도록 요청한다. 실제 재전송은 보장되지 않는다. 이미 저장한 문의 보고와 멱등 키 또는 내용이 다르면 409로 거절한다.
 
+### 푸시가 오지 않을 때
+
+서버 로그의 `푸시 전송 실패 (플랫폼, HTTP 상태, 오류 코드), 처리: 결과`를 확인한다. 전송처가 접수하면 남기지 않는다. 남기는 값의 범위는 [실행 로그](privacy.md#실행-로그)를 참고한다.
+
+- 오류 코드의 뜻은 [APNs](https://developer.apple.com/documentation/usernotifications/handling-notification-responses-from-apns), [FCM](https://firebase.google.com/docs/cloud-messaging/error-codes), [Google 토큰 발급](https://developers.google.com/identity/protocols/oauth2/service-account) 문서에 있다. 문서에 없는 코드는 `other`다.
+- HTTP 상태가 `-`이면 응답을 받지 못했다. `network`는 연결 실패나 끊김, `timeout`은 시간 초과, `signing`은 서명 실패, `expired`와 `token_format`은 보내기 전 검사에서 멈춘 경우다. `bad_response`는 성공 응답의 내용을 읽지 못한 경우다.
+- 처리 `retry`는 다시 시도, `invalid`는 기기 토큰 삭제, `unknown`은 접수 여부를 몰라 기다린다는 뜻이다.
+
 ## 공용 개발 서버에 처음 적용할 때
 
 1. 서울 리전 EC2에서 `hearts-dev`를 선택하고 Session Manager 셸에 접속한다. 서버 파일 수정과 Nginx 재로드에 sudo 권한이 필요하다. 포트 전달만 허용된 계정으로는 실행할 수 없다.
