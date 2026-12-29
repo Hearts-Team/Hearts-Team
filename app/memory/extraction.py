@@ -23,7 +23,7 @@ from app.core.config import ModelRole
 from app.core.usage import UsageTracker
 
 from .evidence import MemoryInput
-from .request import memory_request
+from .request import MemoryResponse, memory_request
 from .store import is_active
 
 SEOUL = ZoneInfo("Asia/Seoul")
@@ -130,7 +130,7 @@ class Statement(BaseModel):
     expires_on: date | None = Field(default=None, description="유효한 마지막 날. 없으면 비움")
 
 
-class Extraction(BaseModel):
+class Extraction(MemoryResponse):
     """이번 말에서 기억할 부분과 잊을 기억."""
 
     remember: list[Statement] = Field(description="기억할 말. 없으면 빈 목록")
