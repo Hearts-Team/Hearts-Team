@@ -431,7 +431,12 @@ async def start_run(body: StartRun, request: Request) -> RunView:
 
 
 async def begin_run(
-    body: StartRun, request: Request, *, learn: bool = True, chat_round: UUID | None = None
+    body: StartRun,
+    request: Request,
+    *,
+    learn: bool = True,
+    chat_round: UUID | None = None,
+    chat_reply_hash: int | None = None,
 ) -> RunView:
     """learn이 False면 서버가 쓴 부탁이다. 실행은 같고, 그 문장에서 기억을 저장하거나 지우지 않는다."""
     session = None
@@ -533,6 +538,9 @@ async def begin_run(
         previous_run_id=body.previous_run_id,
         chat_round=chat_round,
     )
+    if chat_round and body.request_id and chat_reply_hash is not None:
+        # 제안 수락 기록을 저장하기 전에 연결이 끊겨도 재전송을 새 질문에 적용하지 않는다.
+        run.chat_last_reply = (body.request_id, chat_reply_hash)
     runs[run.id] = run
 
     def discard_failed(_):

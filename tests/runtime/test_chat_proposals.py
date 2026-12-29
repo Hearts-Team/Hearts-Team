@@ -33,7 +33,7 @@ def chat(client, text):
     return view
 
 
-@pytest.mark.parametrize("decision", ["accept", "dismiss", "other", "abstain", "expired"])
+@pytest.mark.parametrize("decision", ["accept", "dismiss", "other", "abstain", "expired", "outage"])
 def test_proposal_in_ordinary_chat(event, api, monkeypatch, decision):
     monkeypatch.setenv("HEARTS_MEMORY", "1")
     monkeypatch.delenv("BEDROCK_PROJECT_ID", raising=False)
@@ -91,6 +91,33 @@ def test_proposal_in_ordinary_chat(event, api, monkeypatch, decision):
             monkeypatch.setattr(MemoryProposals, "for_reply", closed_during_wait)
             assert post(client, "응, 확인해 줘").status_code == 409
             assert len(sent) == 3 and len(client.app_state["runs"]) == 1
+            return
+        if decision == "outage":
+            save = MemoryProposals._save
+
+            async def fail_after_start(self, record):
+                if any(item.run_id for item in record.items):
+                    raise TimeoutError
+                await save(self, record)
+
+            reply = "응"
+            replies.extend(
+                [
+                    tool("ReplyIntent", decision="accept", option=None),
+                    tool("ask_user", question="어느 모임인가요?", options=["첫 번째", "두 번째"]),
+                ]
+            )
+            with monkeypatch.context() as patch:
+                patch.setattr(MemoryProposals, "_save", fail_after_start)
+                assert post(client, reply).status_code == 503
+            initial, accepted = client.app_state["runs"].values()
+            assert str(initial.id) == first["run_id"]
+            events = client.get(f"/runs/{accepted.id}/events").raise_for_status().text
+            assert "어느 모임" in stream_result(events)["message"]
+            repeated = chat(client, reply)
+            assert "다른 말" in repeated["message"] and accepted.pending_question
+            assert len(sent) == 5 and not replies
+            assert not client.get("/runs/venue-data").json()["reservations"]
             return
         reply = {
             "accept": "응, 시작 시간을 알아봐 줘",

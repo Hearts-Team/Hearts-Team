@@ -240,14 +240,14 @@ async def _proposal(
 
     async def start(message: str) -> UUID:
         task = api.StartRun(message=message, mode=body.mode, request_id=key)
-        view = await api.begin_run(task, request, learn=False, chat_round=ledger.round_id)
+        view = await api.begin_run(
+            task, request, learn=False, chat_round=ledger.round_id, chat_reply_hash=hash(text)
+        )
         return view.run_id
 
     run_id = await service.accept(scope, key, start, chat_round=ledger.round_id)
     run.chat_shown = None
-    accepted = await api.get_run(request, run_id)
-    accepted.chat_last_reply = (key, hash(text))
-    return await text_view(request, accepted)
+    return await text_view(request, await api.get_run(request, run_id))
 
 
 async def text_request(request: Request, body: api.StartRun) -> RunView | None:
