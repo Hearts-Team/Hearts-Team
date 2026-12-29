@@ -2,11 +2,15 @@
 
 import asyncio
 import json
+from typing import get_args
 
 import pytest
 
+from app.core.config import ModelRole
+from app.core.logging import Stage
 from tools.runtime_benchmark import checks
-from tools.work_log import capture, inputs, records
+from tools.work_log import capture, inputs, records, runtime
+from tools.work_log.signals import PRODUCT_ROLES, PRODUCT_STAGES
 
 from .api_helpers import stream_result
 from .openai_helpers import call, message, response
@@ -46,6 +50,11 @@ def assert_not_judged(result):
     assert set(result["missing"]) >= JUDGMENTS
 
 
+def test_role_and_stage_names_match_the_application():
+    assert PRODUCT_ROLES == {*ModelRole, "other"}
+    assert PRODUCT_STAGES == set(get_args(Stage.__value__))
+
+
 def test_real_transmissions_reconcile_once_and_partial_logs_stay_unknown(
     client, api, monkeypatch, run_logs
 ):
@@ -80,6 +89,34 @@ def test_real_transmissions_reconcile_once_and_partial_logs_stay_unknown(
     assert_not_judged(result)
     for output in (event, result):
         assert PRIVATE not in json.dumps(output) and summary["run_id"] not in json.dumps(output)
+
+    collected = runtime.collect(summary, iter(logs), 1)
+    signals = collected["signals"]
+    assert {k: v for k, v in collected.items() if k != "signals"} == event
+    for name, total in (
+        ("requests", 3),
+        ("retries", 1),
+        ("input_tokens", 24),
+        ("output_tokens", 8),
+        ("cache_read_tokens", 0),
+    ):
+        assert sum(role[name] for role in signals["roles"].values()) == total
+    assert all(role["sdk_us"] is not None for role in signals["roles"].values())
+    stages = signals["stages"]
+    assert [(stages[n]["count"], stages[n]["failed"]) for n in ("model", "tool", "llm")] == [
+        (2, 0),
+        (1, 0),
+        (3, 1),
+    ]
+    assert all(stages[name]["duration_us"] is not None for name in ("task", "model", "tool", "llm"))
+    assert signals["counters"]["completed"] == 1 and signals["counters"]["parallel_us"] == 0
+    assert signals["counters"]["serial_us"] > 0
+    repeated = runtime.collect(summary, logs + logs, 1)["signals"]
+    own = [row for row in logs if row["run_id"] == summary["run_id"]]
+    assert repeated["counters"].pop("duplicate_logs") == len(own)
+    assert repeated == signals
+    assert summarize(collected)["row"] == result["row"]
+    assert PRIVATE not in json.dumps(collected) and summary["run_id"] not in json.dumps(collected)
 
     # 전송 한 건이나 종료 기록이 빠지면 요약의 합계도 확인한 값으로 쓰지 않는다.
     first = next(row for row in logs if row["stage"] == "llm")
@@ -127,7 +164,13 @@ def test_failed_run_keeps_its_request_but_not_a_zero_cost(client, api, run_logs)
             "json": {"error": {"code": "service_unavailable", "message": PRIVATE}},
         }
     )
-    event = inputs.product(finished(client), run_logs(), 1)
+    summary = finished(client)
+    event = inputs.product(summary, run_logs(), 1)
+    signals = runtime.collect(summary, run_logs(), 1)["signals"]
+    assert signals["counters"]["failures"] == 1 and "completed" not in signals["counters"]
+    assert signals["stages"]["llm"]["failed"] == 1
+    (role,) = signals["roles"].values()
+    assert (role["requests"], role["retries"], role["input_tokens"]) == (1, 0, None)
     assert event["outcome"] == "failed"
     assert event["total_requests"] == event["ledger_requests"] == len(sent) == 1
     assert event["input_tokens"] is event["output_tokens"] is event["estimated_nano_usd"] is None
