@@ -1,0 +1,13 @@
+# Deliberately opt-in. Mount an operator-provisioned file outside the checkout.
+services:
+  api:
+    environment:
+      HEARTS_BOOKING_INQUIRY_NUMBERS: "${HEARTS_BOOKING_INQUIRY_NUMBERS:?Set approved pilot numbers}"
+      HEARTS_BOOKING_PARTNER_FILE: /run/hearts-pilot/partner.json
+    volumes:
+      - type: bind
+        source: "${HEARTS_BOOKING_PARTNER_FILE:?Set absolute path to private pilot binding}"
+        target: /run/hearts-pilot/partner.json
+        read_only: true
+        bind:
+          create_host_path: false

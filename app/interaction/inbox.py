@@ -53,8 +53,10 @@ async def _page(request: Request) -> Page:
     request.state.inbox_poll = False
     cards = await booking_inbox.cards(request)
     lab = getattr(request.app.state, "journey_lab", None)
+    if lab or getattr(request.state, "booking_partner", None):
+        cards = [*await clinic.cards(request), *cards]
     if lab:
-        cards = [*await clinic.cards(request), *cards, *await lab.cards(request)]
+        cards.extend(await lab.cards(request))
     return Page(cards=cards, refresh_after=2 if request.state.inbox_poll else 60)
 
 
@@ -95,7 +97,9 @@ async def _dispatch(request: Request, body: Command | Photo) -> Page:
             await lab.photo(request, body, reserve)
         elif body.action.startswith("booking_"):
             await booking_inbox.act(request, body)
-        elif lab and body.action.startswith("clinic_"):
+        elif (lab or getattr(request.state, "booking_partner", None)) and body.action.startswith(
+            "clinic_"
+        ):
             await clinic.act(request, body)
         elif lab:
             await lab.act(request, body)

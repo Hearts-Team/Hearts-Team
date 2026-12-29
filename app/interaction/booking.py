@@ -7,6 +7,7 @@
 import asyncio
 import hashlib
 import logging
+import os
 import re
 import unicodedata
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -14,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from uuid import UUID, uuid4, uuid5
 from weakref import WeakValueDictionary
+from zoneinfo import ZoneInfo
 
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -52,7 +54,10 @@ from app.integration.agenda import Agenda, AgendaConflict, account_id
 from app.integration.notice_text import names_a_plan
 from app.integration.notice_times import may_mean
 from app.integration.notices import Unread, read_notice
+from app.memory.conversation import enabled as memory_enabled
 from app.memory.idempotency import PersistentOperationStore
+from app.memory.personalization import appointment_hour
+from app.memory.store import MemoryStore
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
 from app.proactivity.reasoning import Proposals
 from app.proactivity.state import _same_deadline, same_name
@@ -134,6 +139,34 @@ async def _match(
             (matches if sure else unsure).append(item)
             titles.append(title)
     return matches, unsure
+
+
+def _device_facts(notice: IncomingNotification) -> NotificationFacts | None:
+    """Only canonical, local Seoul times. A malformed private excerpt must never reach a model."""
+    if not notice.source.startswith("hearts-ios-v1."):
+        return None
+    found = re.fullmatch(
+        r"(치과 예약|건강검진 마감) ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2})",
+        notice.excerpt,
+    )
+    if (
+        not found
+        or notice.calendar_event_id
+        or not re.fullmatch(
+            r"hearts-ios-v1\.(messages|kakaotalk|naver|naver_map|catchtable|gmail|mail|coupang|baemin|toss|korail|kakao_t)",
+            notice.source,
+        )
+    ):
+        raise HTTPException(422, "예약 알림 형식을 확인하세요.")
+    try:
+        at = datetime.strptime(found[2] + "+0900", "%Y-%m-%d %H:%M%z")
+    except ValueError as exc:
+        raise HTTPException(422, "예약 날짜와 시각을 확인하세요.") from exc
+    if not notice.occurred_at < at <= notice.occurred_at + timedelta(days=367):
+        raise HTTPException(422, "수신 시각 이후의 일정을 확인하세요.")
+    if found[1] == "치과 예약":
+        return NotificationFacts(subject="치과 예약", starts_at=at)
+    return NotificationFacts(subject="건강검진", deadline=at)
 
 
 async def _registered(agenda: Agenda, facts: NotificationFacts) -> AgendaEntry | None:
@@ -256,6 +289,8 @@ class Booking:
 
     @property
     def inquiry_ready(self) -> bool:
+        if not os.getenv("HEARTS_BOOKING_INQUIRY_NUMBERS", "unrestricted").strip(" ,"):
+            return False
         settings = self.phone and self.phone.client.settings
         if not (settings and settings.result_url and settings.result_secret):
             return False
@@ -434,6 +469,26 @@ class Booking:
             later = self.proposals.review_at(facts, facts.deadline)
         await asyncio.to_thread(self.store.reviewed, owner, receipt, later)
 
+    async def _suggest_time(self, owner: Scope, deadline: datetime) -> TimeWindow | None:
+        hour = await appointment_hour(MemoryStore(self.storage.store, owner))
+        if hour is None:
+            return None
+        at = now().astimezone(ZoneInfo("Asia/Seoul"))
+        start = (at + timedelta(days=1)).replace(hour=hour, minute=30, second=0, microsecond=0)
+        if start + timedelta(minutes=30) > deadline:
+            return None
+        candidates = []
+        for offset in range(7):
+            proposed = start + timedelta(days=offset)
+            end = proposed + timedelta(minutes=30)
+            if end > deadline:
+                break
+            candidates.append(TimeWindow(start=proposed, end=end))
+        agenda = Agenda(self.storage.store, owner)
+        entries = await agenda.entries(TimeWindow(start=start, end=candidates[-1].end))
+        available = available_windows(candidates, [e for e in entries if e.window], at)
+        return available[0] if available else None
+
     async def view(self, owner: Scope, proposal: Proposal) -> ProposalView:
         row, receipt = await self._row(owner, proposal.proposal_id)
         needed = None
@@ -442,7 +497,11 @@ class Booking:
             deadline = facts.deadline
             if item and item.deadline:
                 deadline = min(deadline, item.deadline)
+            preferred = None
+            if memory_enabled() and deadline and facts.subject == "건강검진":
+                preferred = await self._suggest_time(owner, deadline)
             needed = InquiryNeeded(
+                preferred_window=preferred,
                 subject=facts.subject,
                 starts_at=facts.starts_at,
                 deadline=deadline,
@@ -593,6 +652,12 @@ class Booking:
                     if notice.calendar_event_id or exc.status_code != 422:
                         raise
             return tuple(linked)
+
+        if facts := _device_facts(notice):
+            item = await _registered(agenda, facts)
+            if item and item.inquiry and (linked := await link([item])):
+                return linked
+            return (_reading(nid, digest, notice.occurred_at, facts),)
 
         items, unsure = [], []
         # 광고나 취소를 알리는 글에 이름이 있다고 그 일정이 겹친다고 알리지 않는다. 취소하면서 새 시각을

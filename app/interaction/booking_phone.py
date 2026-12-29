@@ -2,6 +2,7 @@
 
 import asyncio
 import hmac
+import os
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -35,6 +36,14 @@ from app.core.usage import log_phase
 from app.integration.connectors.kat import CallSpec, KatError, normalize
 
 from .phone import CALL_WAIT_SECONDS, FINAL, Call, ConfirmReport, InquiryState, PhoneService
+
+
+def allowed_destination(number: str) -> bool:
+    """When the pilot allowlist is set, even an empty list must fail closed."""
+    allowed = os.environ.get("HEARTS_BOOKING_INQUIRY_NUMBERS")
+    if allowed is None:
+        return True
+    return normalize(number) in {part.strip() for part in allowed.split(",") if part.strip()}
 
 
 @dataclass(frozen=True)
@@ -179,7 +188,9 @@ class KatBookingPhone:
         self.resources = resources
         # 등록부에는 발신 시 원본과 일치하는지 확인할 비교값만 둔다.
         self._key = secrets.token_bytes(32)
-        self._contacts = frozenset(self._tag(normalize(n)) for n in inquiry_numbers)
+        self._contacts = frozenset(
+            self._tag(normalize(n)) for n in inquiry_numbers if allowed_destination(n)
+        )
         self.now = now
         self._bindings: dict[UUID, _Binding] = {}
 
@@ -409,6 +420,7 @@ class KatBookingPhone:
         number = normalize(contact.phone_number)
         if (
             (contact.branch_ref, contact.contact_ref) != (req.branch_ref, req.contact_ref)
+            or not allowed_destination(number)
             or self._tag(number) not in self._contacts
             or inspected.checked_at > self.now()
         ):
