@@ -26,6 +26,7 @@ from app.contracts import (
     Scope,
 )
 from app.contracts.agenda import AgendaEntry
+from app.contracts.booking import TargetRefs
 from app.contracts.operations import ResourceReadError
 from app.core.config import (
     BedrockConfig,
@@ -44,7 +45,7 @@ from app.runtime.check_execution import ExecutionProviders
 from app.runtime.check_registry import ProposalRegistry
 from app.runtime.check_requests import CheckInputs, CheckProviders
 from app.runtime.checkpoint import RuntimeStore, Storage
-from app.runtime.checks import ProposalNotRegistered, overlaps
+from app.runtime.checks import CheckContext, ProposalNotRegistered, overlaps
 
 from .apns import APNs
 from .booking_outbox import BookingOutbox
@@ -216,6 +217,7 @@ class Booking:
         # 원본이 없어도 이미 발신한 통화는 작업 ID로 결과를 재조회할 수 있다.
         receipt = resources.receipt
         numbers = frozenset()
+        single_window = False
         try:
             item = await resources.agenda.get(receipt.calendar_id)
         except ResourceReadError as exc:
@@ -224,7 +226,32 @@ class Booking:
         else:
             if item.revision == receipt.revision and item.inquiry:
                 numbers = frozenset({item.inquiry.phone_number})
+                # 여러 희망 시간 중 겹치지 않는 하나만 남은 경우는 단일 문의가 아니다.
+                single_window = (
+                    len(item.inquiry.windows) == 1
+                    and item.inquiry.windows == resources.limits.windows
+                )
         phone = KatBookingPhone(self.phone, owner, resources, inquiry_numbers=numbers, now=now)
+
+        def inquiry_target(ctx: CheckContext) -> TargetRefs | None:
+            # 등록한 원본과 같은 문의 전용 발신부에만 적용한다. 연락처 값은 보관하지 않는다.
+            source = ctx.basis.source
+            if (
+                ctx.owner == owner
+                and ctx.account == resources.account
+                and ctx.limits == resources.limits
+                and ctx.basis.proposal.proposal_id == proposal_id
+                and source
+                and source.source == "notification"
+                and source.event_id == receipt.event_id
+                and source.resource_id == resources.resource_id
+                and source.revision == str(receipt.revision)
+                and ctx.basis.problem_started_at == source.occurred_at == receipt.occurred_at
+                and self._phones.get((owner, resources.refs.contact_ref)) is phone
+            ):
+                return resources.refs
+            return None
+
         return CheckInputs(
             proposals=self.proposals,
             resources=resources,
@@ -233,6 +260,7 @@ class Booking:
             permissions=tuple,
             limits=resources.limits,
             current=resources.current,
+            inquiry_target=inquiry_target if single_window and self.phone else None,
         )
 
     def _register(

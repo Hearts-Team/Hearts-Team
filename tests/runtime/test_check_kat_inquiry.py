@@ -35,6 +35,8 @@ NUMBER = "020000000"
         pytest.param("dental", NUMBER, "mock", False, id="allowed"),
         pytest.param("dental", "020000001", "mock", False, id="not-listed"),
         pytest.param("checkup", NUMBER, "mock", False, id="scoped-checkup"),
+        # 희망 시간이 하나여도 가상 원본은 서버가 직접 검증한 일정이 아니다.
+        pytest.param("checkup", NUMBER, "auto", False, id="auto-untrusted-single-slot"),
         pytest.param("dental", NUMBER, "auto", False, id="auto-receipt"),
         pytest.param("dental", NUMBER, "openai", False, id="fixed-receipt"),
         pytest.param("dental", NUMBER, "auto", True, id="auto-lost-receipt"),
