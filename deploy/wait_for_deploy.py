@@ -18,6 +18,11 @@ SERVER_STAGES = {
     "services": "API와 브라우저 기동 및 상태 확인",
     "done": "이전 버전 보관 및 정리",
 }
+SERVICE_STAGES = {
+    "stop": "종료 신호 → 종료",
+    "replace": "종료 → 새 컨테이너 시작",
+    "ready": "시작 → 상태 검사 통과",
+}
 
 
 def timestamp(value):
@@ -65,6 +70,19 @@ def report(invocation, elapsed, observed):
     for key, label in SERVER_STAGES.items():
         interval("서버 실행 중 · " + label, marks.get(previous), marks.get(key))
         previous = key
+
+    # These intervals overlap across containers. Only accept one observation
+    # per stage, bounded by the measured Compose window.
+    if "stores" in marks and "services" in marks:
+        window = marks["services"] - marks["stores"]
+        for service, name in (("api", "API"), ("browser", "브라우저")):
+            for stage, label in SERVICE_STAGES.items():
+                values = re.findall(
+                    rf"(?m)^DEPLOY_SERVICE {service} {stage} ([0-9]{{1,6}})ms$", output
+                )
+                if len(values) == 1 and int(values[0]) <= round(window * 1000):
+                    interval(f"{name} · {label}", 0, int(values[0]) / 1000)
+
     # app.deploy_check prints only a fixed stage name here.
     if failed := re.search(r"(?m)^DEPLOY_CHECK_FAILED ([a-z_]{1,40})\r?$", output):
         rows += [
