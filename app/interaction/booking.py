@@ -46,6 +46,7 @@ from app.core.logging import RunLog
 from app.core.quota import QuotaSubject
 from app.core.usage import UsageTracker, using
 from app.integration.agenda import Agenda, account_id
+from app.integration.notice_times import may_mean
 from app.integration.notices import read_notice
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
 from app.proactivity.reasoning import Proposals
@@ -90,6 +91,11 @@ def _text(value: str) -> str:
     return "".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
+def _same_day(item: AgendaEntry, body: IncomingNotification) -> bool:
+    at = item.window.start if item.window else item.deadline
+    return may_mean(at, body.excerpt, body.occurred_at, hour=item.window is not None)
+
+
 async def _match(agenda: Agenda, body: IncomingNotification) -> list[AgendaEntry]:
     if body.calendar_event_id:
         item = await agenda.get(body.calendar_event_id)
@@ -104,7 +110,8 @@ async def _match(agenda: Agenda, body: IncomingNotification) -> list[AgendaEntry
         if not item.inquiry:
             continue
         title = _text(item.title)
-        if title and title in excerpt:
+        # 이름이 같아도 알림에 적힌 때가 다르면 다른 예약이거나 옮긴 예약이다. 글을 읽어 가린다.
+        if title and title in excerpt and _same_day(item, body):
             if any(title in previous or previous in title for previous in titles):
                 raise HTTPException(
                     422, "일정을 구분할 수 없습니다. calendar_event_id를 지정하세요."
@@ -352,9 +359,15 @@ class Booking:
         facts = receipt.periods.facts
         calendar = later = None
         if facts.starts_at and facts.starts_at > now():
-            # 예약이 이미 일정에 있으면 끝나는 시각까지 담기도록 넉넉하게 읽는다.
-            period = TimeWindow(start=facts.starts_at, end=facts.starts_at + timedelta(days=1))
-            calendar = await Agenda(self.storage.store, owner).snapshot(period)
+            agenda, start = Agenda(self.storage.store, owner), facts.starts_at
+            end = start + timedelta(days=1)
+            calendar = await agenda.snapshot(TimeWindow(start=start, end=end))
+            # 여행처럼 하루보다 긴 예약이 이미 일정에 있으면 끝까지 읽어야 겹치는지 알 수 있다.
+            last = max(
+                (e.window.end for e in calendar.events if e.window.start == start), default=end
+            )
+            if last > end:
+                calendar = await agenda.snapshot(TimeWindow(start=start, end=last))
         event = Event(
             scope=owner,
             event_id=receipt.event_id,
