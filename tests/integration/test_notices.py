@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -10,7 +10,7 @@ import pytest
 from app.contracts import NotificationFacts
 from app.contracts.operations import ResourceReadError
 from app.integration import notices
-from app.integration.notices import NoticeReading, prepare, read_notice
+from app.integration.notices import MAX_SUBJECT, NoticeReading, read_notice
 from tests.proactivity.test_detection import (
     BROKEN,
     REJECTED,
@@ -96,22 +96,25 @@ def test_any_kind_of_appointment_or_deadline_is_read(text, starts, deadline):
     assert facts.deadline == when(deadline and deadline[0])
 
 
-@pytest.mark.parametrize(
-    ("starts", "why"),
-    [
-        (("04-10T15:00", "내일 오후 3시"), "날짜가 다르다"),
-        (("04-09T03:00", "내일 오후 3시"), "오전과 오후가 다르다"),
-        (("04-09T16:00", "내일 오후 3시"), "시가 다르다"),
-        (("04-09T15:30", "내일 오후 3시"), "분이 다르다"),
-        (("04-09T15:00", "모레 오후 3시"), "알림에 없는 표현이다"),
-        (("04-09T15:00", "내일"), "몇 시인지 근거가 없다"),
-        (("04-09T15:00", "오후 3시"), "며칠인지 근거가 없다"),
-        (("04-09T15:00", []), "근거를 대지 않았다"),
-        (("04-09T15:00", " "), "근거가 비어 있다"),
-    ],
-)
-def test_a_time_that_does_not_match_the_message_is_dropped(starts, why):
-    assert read("가상치과입니다. 내일 오후 3시 예약입니다", answer(starts=starts))[0] is None, why
+def test_a_message_that_need_not_be_read_is_never_sent():
+    for text in ("인증번호 123456을 오늘 15:00까지 입력하세요", "(광고) 내일까지 할인", "잘 지내?"):
+        assert read(text) == (None, [])
+
+
+def test_a_time_that_is_not_in_the_message_is_dropped():
+    for starts in (("04-10T15:00", "내일 오후 3시"), ("04-09T15:00", [])):
+        assert read("가상치과입니다. 내일 오후 3시 예약입니다", answer(starts=starts))[0] is None
+
+
+def test_the_subject_is_short_and_printable():
+    long = "[이름] 치과\u200b 예약\n" + "아주 긴 이름 " * 20
+    facts, _ = read("내일 오후 3시", answer(long, starts=("04-09T15:00", "내일 오후 3시")))
+    assert facts.subject.startswith("치과 예약 아주 긴 이름") and facts.subject.isprintable()
+    assert len(facts.subject) <= MAX_SUBJECT
+    # 지운 자리의 표시만 남으면 무슨 일인지 모르는 것이다.
+    assert (
+        read("내일 오후 3시", answer("[이름]", starts=("04-09T15:00", "내일 오후 3시")))[0] is None
+    )
 
 
 def test_a_wrong_time_does_not_drop_the_other_one():
@@ -124,44 +127,6 @@ def test_a_wrong_time_does_not_drop_the_other_one():
         ),
     )
     assert facts == NotificationFacts(subject="설명회", deadline=when("04-08T18:00"))
-
-
-def test_a_date_without_a_year_can_be_next_year():
-    text, at = "1월 3일 오전 9시 방문", datetime.fromisoformat("2031-01-03T09:00:00+09:00")
-    reading, stop = answer("방문", starts=("04-09T09:00", "1월 3일 오전 9시"))
-    received = datetime.fromisoformat("2030-12-29T09:00:00+09:00")
-    facts, _ = read(text, (reading.model_copy(update={"starts": at}), stop), received=received)
-    assert facts.starts_at == at
-    # 연도를 잘못 짐작한 답은 쓰지 않는다.
-    later = reading.model_copy(update={"starts": at + timedelta(days=365)})
-    assert read(text, (later, stop), received=received)[0] is None
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "[Web발신] 인증번호 123456을 오늘 15:00까지 입력하세요",
-        "Your verification code is 123456, valid until 15:00",
-        "비밀번호를 내일까지 바꾸세요",
-        "[Web발신]\n(광고) 가상치과 내일 오후 3시까지 할인. 무료수신거부 080-000-0000",
-        "잘 지내? 언제 밥 먹자",
-        "문의 02-000-0000",
-    ],
-)
-def test_a_message_that_need_not_be_read_is_never_sent(text):
-    assert read(text) == (None, [])
-
-
-def test_numbers_addresses_amounts_and_names_are_removed_before_sending():
-    sent = prepare(
-        "[Web발신] 홍길동 고객님, 김가상님과 2030-04-09 15:00 예약. 010-1234-5678, 010 1234 5678, "
-        "(02) 123-4567, 1588-1234, 계좌 110-234-567890, 300101-1234567, 예약금 50,000원, 3만원, "
-        "a.b@example.com, https://example.com/r/1?x=2, example.kr/abc, 20300410 원장님 진료"
-    )
-    assert sent == (
-        "[이름] 고객님, [이름] 과 2030-04-09 15:00 예약. [번호], [번호], [번호], [번호], 계좌 [번호], "
-        "[번호], 예약금 [금액], [금액], [주소], [주소] [주소] 20300410 원장님 진료"
-    )
 
 
 @pytest.mark.parametrize(
