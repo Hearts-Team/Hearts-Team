@@ -76,6 +76,7 @@ MAX_SHOWN_TITLE = 40
 # 값이고, 재서 정한 값이 아니다.
 CHANGE_LEAD = timedelta(hours=1)  # 예약을 옮기려면 시작하기 이만큼 전에는 전화해야 한다
 OFFICE_CLOSES = time(17)  # 마감 전에 처리하려면 전화를 받는 시간에 눌러야 한다
+OFFICE_OPENS = time(9)  # 미뤄 둔 마감을 알리는 시각. 자는 동안 울리지 않고, 곧바로 전화할 수 있다
 MIN_ANSWER = timedelta(minutes=30)  # 늦게 온 소식이라도 이만큼은 누를 수 있게 한다
 
 
@@ -433,14 +434,24 @@ class Proposals:
         return await self._offer(event, facts, decision)
 
     def review_at(self, facts: NotificationFacts, first_slot: datetime) -> datetime | None:
-        """문의 시기를 놓치지 않도록 마감과 직접 지정한 첫 구간 중 이른 쪽을 기준으로 삼는다."""
+        """아직 이르면 알릴 시각, 지금 알려야 하면 None. 임박해지는 날의 아침에 알린다.
+
+        문의 시기를 놓치지 않도록 마감과 직접 지정한 첫 구간 중 이른 쪽을 기준으로 삼는다.
+        """
         if not facts.deadline:
             return None
         at = _near_from(min(facts.deadline, first_slot))
-        return at if at > self._now() else None
+        if at <= self._now():
+            return None
+        return datetime.combine(at.date(), OFFICE_OPENS, USER_TIMEZONE)
 
     async def evaluate_calendar(
-        self, event: Event, calendar: CalendarSnapshot | None, *, until: datetime
+        self,
+        event: Event,
+        calendar: CalendarSnapshot | None,
+        *,
+        until: datetime,
+        announce: bool = True,
     ) -> Proposal | None:
         """직접 등록한 항목의 소유권·시각·버전을 사용한다. 같은 제목이어도 ID가 다르면 다른 일정이다."""
         facts = NotificationFacts.model_validate(event.payload)
@@ -475,7 +486,7 @@ class Proposals:
             if not facts.deadline or facts.deadline <= now or self.review_at(facts, until):
                 return None
             decision = Decision(deadline=facts.deadline)
-        return await self._offer(event, facts, decision, by_id=True, until=until)
+        return await self._offer(event, facts, decision, by_id=True, until=until, announce=announce)
 
     async def _offer(
         self,
@@ -485,6 +496,7 @@ class Proposals:
         *,
         by_id: bool = False,
         until: datetime | None = None,
+        announce: bool = True,
     ) -> Proposal | None:
         while True:
             # 비교하는 동안 LLM을 기다릴 수 있어 사용자의 다른 소식을 막지 않는다. 대신 저장할 때
@@ -528,7 +540,9 @@ class Proposals:
             if not all(_may_offer_again(record, now) for record in earlier):
                 return None
             record = _continue(draft, earlier)
-            if await asyncio.to_thread(self._store.offer, event.scope, record, related):
+            if await asyncio.to_thread(
+                self._store.offer, event.scope, record, related, announce=announce
+            ):
                 return record.saved.proposal
 
     async def get_proposal(self, scope: Scope, proposal_id: UUID) -> Proposal:
