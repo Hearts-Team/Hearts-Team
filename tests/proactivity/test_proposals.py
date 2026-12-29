@@ -15,6 +15,8 @@ from alembic.config import Config
 from app.contracts import CalendarEvent, Event, NotificationFacts, Scope, TimeWindow
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import ConflictRef, StaleProblem
+from app.core.config import ModelRole
+from app.proactivity.detection import UnknownReason
 from app.proactivity.grouping import Match
 from app.proactivity.reasoning import Proposals
 from app.proactivity.store import proposals, pushes
@@ -523,6 +525,20 @@ def test_editing_a_finished_deadline_does_not_offer_it_again(service, resolved, 
     edited = message("건강검진 (예약함)", deadline=deadline, revision="r2", **own)
     again = asyncio.run(service().evaluate_calendar(edited, None, until=at("9 13:00")))
     assert (again is not None) == offered
+
+
+def test_the_notice_model_also_compares_two_offers(service, monkeypatch):
+    """같은 일인지 물을 때도 업무명을 다른 업체의 모델에 보내지 않는다."""
+    roles = []
+
+    async def compare(new, candidates, model, sleep, *, role):
+        roles.append(role)
+        return UnknownReason.UNSURE
+
+    monkeypatch.setattr("app.proactivity.reasoning.match", compare)
+    receive(service(), message("가상치과 예약", "9 15:00"))
+    receive(service(), message("스케일링", "9 15:00"))
+    assert roles == [ModelRole.NOTICE_READ]
 
 
 def test_an_offer_made_on_the_screen_is_saved_without_a_push(service):
