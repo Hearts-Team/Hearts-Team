@@ -1,6 +1,5 @@
 """현재 업무와 관련된 기억 검색 및 맥락 구성."""
 
-import json
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 
@@ -15,6 +14,7 @@ from app.core.config import ModelRole
 
 from .evidence import MemoryChanged, MemoryInput
 from .ranking import allocate, distinct_positions, ensure_fits
+from .request import memory_request
 from .store import is_active
 
 # 기억이 수백 개면 고르기 전 추론만으로 4,096토큰을 넘기도 한다. Ergo는 추론량을 줄일 수 없다.
@@ -117,17 +117,17 @@ async def select_indices(
                 raise _SelectionNotNeeded(positions)
             # 대표로 보낸 행이 삭제되면 남은 같은 기록의 원래 번호를 쓴다.
             candidates = distinct_positions(usable, positions, bool(own_count))
-        memories = []
+        rows = []
         for i in candidates:
             m = usable[i]
-            memories.append(
-                {"id": i + 1, "text": m.text, "source": m.source, "about_user": m.about_user}
-            )
-        request = {"goal": task.goal, "constraints": task.constraints, "memories": memories}
-        return [
-            SystemMessage(SELECT_PROMPT),
-            HumanMessage(json.dumps(request, ensure_ascii=False, separators=(",", ":"))),
-        ]
+            rows.append((i + 1, m.text, m.source, m.about_user))
+        request = memory_request(
+            ("id", "text", "source", "about_user"),
+            rows,
+            goal=task.goal,
+            constraints=task.constraints,
+        )
+        return [SystemMessage(SELECT_PROMPT), HumanMessage(request)]
 
     try:
         selection = await gateway.structured(

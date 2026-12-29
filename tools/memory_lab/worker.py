@@ -43,6 +43,7 @@ from tools.memory_lab.adapters import (
 from tools.memory_lab.answer import respond
 from tools.memory_lab.clock import keep_expired_memories, virtual_clock
 from tools.memory_lab.db import MARKER
+from tools.memory_lab.request import read_memory_request
 from tools.memory_lab.schema import origin
 
 PROBE = ("lab_probe",)
@@ -61,7 +62,7 @@ class Quote(BaseChatModel):
         return self.model_copy(update={"tool": schema.__name__})
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-        request = json.loads(messages[-1].text)
+        request = read_memory_request(messages[-1].text)
         phase = {"Extraction": "extraction", "Selection": "selection"}[self.tool]
         utterance = request["message" if phase == "extraction" else "goal"]
         call = {"phase": phase, "utterance": utterance, "sent": request["memories"]}
