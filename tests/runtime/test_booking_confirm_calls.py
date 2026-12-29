@@ -67,9 +67,12 @@ def route(request, monkeypatch):
 class Visit:
     """알림에서 만든 제안을 확인하고 승인 화면이 열린 상태까지 진행한 한 사용자."""
 
-    def __init__(self, client, title="도예 수업", **options):
+    def __init__(self, client, title="도예 수업", *, owner=None, **options):
         self.client = client
-        self.owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"], BOOKING_HEADER: "2"}
+        self.owner = owner or {
+            "X-API-Key": issue(client, uuid4().hex)["api_key"],
+            BOOKING_HEADER: "2",
+        }
         self.device = _device(client, self.owner)
         self.uri, self.plan, self.saved = _plan(client, self.owner, title, **options)
         self.open(title)
@@ -315,6 +318,30 @@ def test_renamed_entry_cannot_be_confirmed_twice(proxy, kat, api, listed):
         assert visit.proposal != first
         assert visit.view["allowed_options"] == ["inquire_only"]
         assert visit.approve().status_code == 422
+        assert len(kat.dials) == 1
+
+
+def test_two_bookings_are_not_confirmed_at_the_same_time(proxy, kat, api, listed):
+    with shared_client(proxy) as client:
+        checkup = Visit(client, "건강검진", deadline=True, single=True)
+        lesson = Visit(client, owner=checkup.owner, single=True)
+        # 두 승인 화면이 함께 열려 있다. 둘 다 같은 시간에 확정할 수 있다고 보여 준다.
+        assert checkup.view["allowed_options"] == lesson.view["allowed_options"] == BOTH
+        checkup.approve().raise_for_status()
+        checkup.dialled(kat)
+        lesson.approve()
+        blocked = lesson.closed()
+        assert "전화하거나 일정을 바꾸지 않았어요" in blocked["message"]
+        assert len(kat.dials) == 1 and lesson.entry() == lesson.saved
+
+        assert checkup.report(kat) == 200
+        done = checkup.outcome("CONFIRMED")
+        # 일정에 적지 않은 예약이라 다음 제안의 빈 시간에서는 빠지지 않는다.
+        assert done["message"].endswith(
+            "Hearts 일정에는 적지 않았으니 다른 약속을 잡을 때 확인해 주세요."
+        )
+        later = Visit(client, "피아노 수업", owner=checkup.owner, single=True)
+        assert later.view["allowed_options"] == ["inquire_only"]
         assert len(kat.dials) == 1
 
 

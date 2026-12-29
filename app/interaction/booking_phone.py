@@ -19,6 +19,7 @@ from app.contracts import (
     BookingApprovalView,
     BookingDecision,
     Scope,
+    TimeWindow,
     ToolResult,
 )
 from app.contracts.booking import (
@@ -34,6 +35,7 @@ from app.contracts.interfaces import ActionConflict, BookingResources, DispatchG
 from app.contracts.operations import BlockReason, RecheckPolicy, ResourceReadError, same_action
 from app.core.usage import log_phase
 from app.integration.connectors.kat import CallSpec, KatError, normalize
+from app.runtime.checks import overlaps
 
 from .phone import (
     CALL_WAIT_SECONDS,
@@ -154,6 +156,17 @@ def _result(
     return result
 
 
+def _may_take(call: Call, old: CallRequirements, windows: tuple[TimeWindow, ...]) -> bool:
+    """앞선 확정 전화가 잡았거나 잡을 수 있는 시간이 이번 희망 시간과 겹치는지 본다."""
+    report = call.report
+    taken = old.windows
+    if isinstance(report, ConfirmReport) and report.start and not call.conflicting_outcome:
+        # 새 예약은 끝나는 시각을 모를 수 있다. 그때는 시작한 순간만 겹치는지 본다.
+        length = timedelta(minutes=old.duration_minutes or 1)
+        taken = (TimeWindow(start=report.start, end=report.end or report.start + length),)
+    return any(overlaps(slot, window) for slot in taken for window in windows)
+
+
 def _conditions(req: CallRequirements) -> str:
     zone = ZoneInfo("Asia/Seoul")
     return "한국 시간, 종료 시각 제외. " + " / ".join(
@@ -221,21 +234,25 @@ class KatBookingPhone:
         return bool(self._contacts) and self._contacts <= {self._tag(n) for n in numbers}
 
     def _maybe_booked(self, req: CallRequirements) -> bool:
-        """같은 원본의 다른 제안에서 건 확정 전화가 성사됐거나 결과를 모르는지 확인한다.
+        """다른 제안에서 건 확정 전화가 같은 예약이나 같은 시간을 이미 잡았을 수 있는지 확인한다.
 
-        일정 글을 고치면 새 제안이 생겨 같은 예약을 두 번 잡을 수 있다. 통화 기록이 남아 있는
-        동안만 알 수 있다.
+        일정 글을 고치면 새 제안이 생겨 같은 예약을 두 번 잡을 수 있다. 다른 예약이어도 새로 잡은
+        시각은 일정에 적지 않아 빈 시간으로 보인다. 통화 기록이 남아 있는 동안만 알 수 있다.
         """
         for call in self.service.calls.values():
             action = call.approval.action
-            if call.inquiry is None or call.agent is None or action.scope != self.owner:
+            if call.inquiry is None or action.scope != self.owner:
+                continue
+            if call.agent is None and (call.error or not call._lock.locked()):
+                # 걸지 않고 끝났다. 잠금을 잡고 준비하는 중이면 곧 걸 전화이므로 함께 본다.
                 continue
             old = ApprovedCall.model_validate(action.arguments).requirements
-            if (
-                old.mode != "confirm_within_limits"
-                or old.service_ref != req.service_ref
-                or old.contact_ref == req.contact_ref
-            ):
+            if old.mode != "confirm_within_limits":
+                continue
+            if old.service_ref == req.service_ref:
+                if old.contact_ref == req.contact_ref:
+                    continue
+            elif not _may_take(call, old, req.windows):
                 continue
             if call.report:
                 # 통화가 끊겼어도 확정했다는 보고가 있으면 예약됐을 수 있다.
@@ -359,13 +376,14 @@ class KatBookingPhone:
         record = await self.service._add(
             binding.approval, inquiry=InquiryState(recheck=support.recheck)
         )
-        if refused := await self.service.count_dial(action.scope):
-            record.agent = None
-            record.inquiry.blocked = "denied"
-            record.error = refused
-            await self.service._save(record)
-            return _result(action, blocked="denied")
+        # 준비를 시작할 때부터 잠가, 동시에 승인한 다른 확정 전화가 같은 시간을 잡지 않게 한다.
         async with record._lock:
+            if refused := await self.service.count_dial(action.scope):
+                record.agent = None
+                record.inquiry.blocked = "denied"
+                record.error = refused
+                await self.service._save(record)
+                return _result(action, blocked="denied")
             with log_phase("phone_dial"):
                 try:
                     budget = (req.dial_before - self.now()).total_seconds()
