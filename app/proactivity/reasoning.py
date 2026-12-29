@@ -537,9 +537,14 @@ class Proposals:
             if any(record.saved.event_id == event.event_id for record in related):
                 return None
             if by_id:
+                # 옮길 예약이 하나면 제안도 하나다. 앞 제안에 답할 수 있거나 맡긴 동안에는 겹친 일정이 늘어도
+                # 또 알리지 않는다. 앞의 충돌이 사라져 제안을 닫았으면 새 충돌은 알린다.
+                same = [r for r in related if _same_entry(r, draft) and not r.saved.resolved_at]
+                if not all(_may_offer_again(record, now) for record in same):
+                    return None
                 # 일정을 고치면 새로 알리지만, 그 확인이 전화 없이 끝날 때마다 또 알리지는 않는다. 고치기 전의
                 # 제안을 맡은 채면 이미 전화했을 수 있어, 같은 곳에 되풀이해 전화하게 된다.
-                if any(_let_go(record, draft) for record in related) and await asyncio.to_thread(
+                if any(record.hold == "released" for record in same) and await asyncio.to_thread(
                     self._store.entrusted, event.scope, draft.source.resource_id
                 ):
                     return None
@@ -676,18 +681,17 @@ def _same_plan(record: ProposalRecord, draft: ProposalRecord) -> bool:
         return _same_time(record, draft) and same_name(
             record.source.facts.subject, draft.source.facts.subject
         )
-    return (
-        record.source.resource_id == draft.source.resource_id
-        and record.saved.conflict == draft.saved.conflict
-        and (record.source.revision == draft.source.revision or _done_deadline(record, draft))
+    if record.saved.conflict != draft.saved.conflict:
+        return False
+    return _same_entry(record, draft) or _done_deadline(record, draft)
+
+
+def _same_entry(record: ProposalRecord, draft: ProposalRecord) -> bool:
+    """고치지 않은 같은 항목에 대한 제안인가. 겹친 상대는 다를 수 있다."""
+    names = ("resource_id", "revision")
+    return record.source is not None and all(
+        getattr(record.source, name) == getattr(draft.source, name) for name in names
     )
-
-
-def _let_go(record: ProposalRecord, draft: ProposalRecord) -> bool:
-    """고치지 않은 같은 항목을 Runtime이 맡았다 놓은 제안인가."""
-    a, b = record.source, draft.source
-    same = a is not None and (a.resource_id, a.revision) == (b.resource_id, b.revision)
-    return same and record.hold == "released"
 
 
 def _same_time(a: ProposalRecord, b: ProposalRecord) -> bool:
@@ -708,7 +712,12 @@ def _done_deadline(record: ProposalRecord, draft: ProposalRecord) -> bool:
 
     충돌은 해결된 뒤에도 다시 생길 수 있으므로 여기서 막지 않는다.
     """
-    return bool(record.saved.resolved_at and record.saved.deadline and record.about == draft.about)
+    return bool(
+        record.source.resource_id == draft.source.resource_id
+        and record.saved.resolved_at
+        and record.saved.deadline
+        and record.about == draft.about
+    )
 
 
 def _may_offer_again(record: ProposalRecord, now: datetime) -> bool:
