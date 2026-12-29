@@ -86,6 +86,47 @@ def test_bedrock_text_request_does_not_stream_or_synthesize(client, monkeypatch,
     elevenlabs.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("prompt", "sentences", "audio_error"),
+    [
+        ("안녕하세요!", ["안녕하세요!", "무엇을 도와드릴까요?"], False),
+        ("10 - 13", ["-3"], False),
+        ("감사합니다.", ["천만에요!"], True),
+    ],
+)
+def test_automatic_voice_speaks_local_answer_once(
+    api, monkeypatch, elevenlabs, prompt, sentences, audio_error
+):
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    if audio_error:
+        elevenlabs.side_effect = [httpx.Response(403, text="private-error")]
+
+    async def scenario():
+        run = runs.Run(prompt, "openai", new_scope(), voice=True, voice_character="man")
+        assert run.worker is not None
+        await run.worker
+        events = parse("".join([frame async for frame in run.stream(0)]))
+        assert events[-1][0] == "result"
+        result = events[-1][1]
+        assert result["status"] == "completed" and result["message"] == " ".join(sentences)
+        assert result["summary"]["model_calls"] == 0 and not api[0]
+        assert [d["text"] for name, d in events if name == "sentence"] == sentences
+        audio = [(name, d["sentence_id"]) for name, d in events if name.startswith("audio")]
+        expected = [
+            (name, i) for i in range(1, len(sentences) + 1) for name in ("audio", "audio_end")
+        ]
+        assert audio == ([("audio_error", 1)] if audio_error else expected)
+        assert parse("".join([frame async for frame in run.stream(1)])) == events[1:]
+        for sent, text in zip(elevenlabs.await_args_list, sentences, strict=True):
+            request = sent.args[0]
+            assert request.url.path.endswith(f"/{voice.VOICE_IDS['man']}/stream")
+            assert json.loads(request.content)["text"] == text
+
+    asyncio.run(scenario())
+
+
 def test_first_audio_precedes_next_sentence_and_end_of_audio_stream(monkeypatch, elevenlabs):
     # 첫 오디오를 받기 전에는 다음 모델 청크와 다음 PCM 블록을 모두 막아 둔다.
     release = asyncio.Event()

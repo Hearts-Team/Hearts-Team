@@ -23,6 +23,7 @@ from app.core.config import ModelRole
 from app.core.usage import UsageTracker
 
 from .evidence import MemoryInput
+from .request import memory_request
 from .store import is_active
 
 SEOUL = ZoneInfo("Asia/Seoul")
@@ -294,21 +295,12 @@ async def extract(
     async def messages():
         nonlocal sent
         allowed = await live.positions() if live else None
-        memories = [
-            {"id": n, "text": records[i].text}
-            for n, i in enumerate(usable, 1)
-            if allowed is None or i in allowed
+        rows = [
+            (n, records[i].text) for n, i in enumerate(usable, 1) if allowed is None or i in allowed
         ]
-        sent = (
-            range(1, len(usable) + 1)
-            if len(memories) == len(usable)
-            else [row["id"] for row in memories]
-        )
-        request = {"today": korean_day(said_on), "message": message, "memories": memories}
-        return [
-            SystemMessage(EXTRACT_PROMPT),
-            HumanMessage(json.dumps(request, ensure_ascii=False, separators=(",", ":"))),
-        ]
+        sent = range(1, len(usable) + 1) if len(rows) == len(usable) else [n for n, _ in rows]
+        request = memory_request(("id", "text"), rows, today=korean_day(said_on), message=message)
+        return [SystemMessage(EXTRACT_PROMPT), HumanMessage(request)]
 
     found = await gateway.structured(
         role=ModelRole.MEMORY_EXTRACT,
