@@ -4,6 +4,8 @@ import json
 from datetime import datetime, time, timedelta
 from uuid import uuid4
 
+import pytest
+
 from app.integration import venues
 from app.integration.notice_times import SEOUL
 from app.proactivity.memory_proposals import MemoryProposals
@@ -17,16 +19,51 @@ from .test_venue_tools import DATA, outputs, reserve, seed, start, tool
 from .test_venue_tools import event as event
 
 
-def test_daily_dinner_choice_to_two_approved_visits_and_calendar(event, api, monkeypatch):
+@pytest.fixture
+def use_calendar(event, monkeypatch):
     monkeypatch.setenv("HEARTS_MEMORY", "1")
     monkeypatch.delenv("BEDROCK_PROJECT_ID", raising=False)
-    event = event.model_copy(update={"title": "데이트 · 둘이 점심 한 시간"})
-    monkeypatch.setattr(venues.Agenda, "current", event)
 
     async def schedule(self, scope, period):
         return await venues.Agenda(self.storage.store, scope).entries(period)
 
     monkeypatch.setattr(MemoryProposals, "_schedule", schedule)
+    return lambda entry: monkeypatch.setattr(venues.Agenda, "current", entry)
+
+
+def test_short_appointment_considers_visit_evidence_before_any_chat(event, api, use_calendar):
+    start_at = event.window.start.replace(hour=12)
+    window = event.window.model_copy(update={"start": start_at, "end": start_at.replace(hour=18)})
+    event = event.model_copy(update={"title": "데이트", "window": window})
+    use_calendar(event)
+    sent, replies = api
+    with local_client() as client:
+        book, ref = seed(client, event)
+        send(client, "first", datetime.now(SEOUL))
+        choice = offer(
+            [1],
+            [1],
+            message="데이트 때 가기 편한 단골집을 찾아볼까요?",
+            request="데이트 일정에 맞춰 익숙한 곳을 알아봐 줘.",
+        )
+        replies.append(tool("ProposalChoice", **choice.model_dump(mode="json")))
+        (proposal,) = proposals(client)
+        (check,) = sent
+        context = json.dumps(check["input"], ensure_ascii=False)
+        assert "데이트" in context and "12:00~18:00" in context and "늘 가던 단골집" in context
+        assert "중식당 12:00~15:00 재방문" in context
+        assert "한식당 12:00~16:00 첫 방문" in context
+        ledger = client.portal.call(book.read)
+        for venue in ledger.venues:
+            assert venue.name not in context and venue.location not in context
+        assert str(ref.round_id) not in context and "paid_at" not in context
+        assert proposal["message"] == choice.message and proposal["request"] == choice.request
+        assert not ledger.bookings
+
+
+def test_daily_dinner_choice_to_two_approved_visits_and_calendar(event, api, use_calendar):
+    event = event.model_copy(update={"title": "데이트 · 둘이 점심 한 시간"})
+    use_calendar(event)
     sent, replies = api
     with local_client() as client:
         book, ref = seed(client, event)
@@ -54,6 +91,7 @@ def test_daily_dinner_choice_to_two_approved_visits_and_calendar(event, api, mon
         (proposal,) = proposals(client)
         context = json.dumps(sent[-1]["input"], ensure_ascii=False)
         assert memory["text"] in context and event.title in context
+        assert "중식당 12:00~15:00 재방문" in context
         assert "여울반점" not in context and "모퉁이 보드게임" not in context
         assert proposal["memory_ids"] == [memory["memory_id"]]
         assert proposal["message"] == choice.message
