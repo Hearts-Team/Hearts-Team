@@ -329,7 +329,8 @@ def test_chat_refusal_revokes_even_a_previously_displayed_offer(trial, refusal):
     assert not trial.outbound
 
 
-def test_a_sensitive_refusal_invalidates_a_shown_offer_without_sharing_it(trial):
+@pytest.mark.parametrize("ban", ["대신 전화하는 거 진짜 싫어", "전화하면 절대 안 돼"])
+def test_a_sensitive_refusal_invalidates_a_shown_offer_without_sharing_it(trial, ban):
     trial.chat("네가 대신 해 줘. 전화하는 거 진짜 싫어")
     trial.receive()
     trial.login()
@@ -340,7 +341,7 @@ def test_a_sensitive_refusal_invalidates_a_shown_offer_without_sharing_it(trial)
         memories = MemoryStore(trial.lab.storage.store, trial.owner)
         consent = await memories.decide_consent(True, at=datetime.now(UTC))
         private = Memory(
-            text="공황장애가 있어서 대신 전화하는 거 진짜 싫어",
+            text=f"공황장애가 있어서 {ban}",
             source="chat:private",
             about_user=True,
         )

@@ -35,18 +35,20 @@ _DELEGATE = re.compile(
 )
 
 
+# “대신 해 줘. 전화하는 거 싫어”의 불만이나 “대신 해 주면 안 돼?”는 거절이 아니다.
+_CLAUSE = r"[^.!?。！？,;\n]"
+_FORBIDDEN = r"안\s*돼(?!요?\s*[?？])"
+_REFUSAL = re.compile(
+    r"하지\s*마|걸지\s*마|하지\s*말|걸지\s*말|제안하지|금지|원치\s*않|"
+    rf"대신(?:(?!줘|줄래|좋겠|부탁){_CLAUSE}){{0,24}}(?:싫|{_FORBIDDEN})|"
+    rf"(?:전화|통화|발신)(?:를)?\s*(?:하면|걸면){_CLAUSE}{{0,12}}{_FORBIDDEN}|"
+    r"do\s+not\s+call|don['’]t\s+call",
+    re.I,
+)
+
+
 def refuses(text: str) -> bool:
-    # “대신 해 줘. 전화하는 거 싫어”의 싫다는 말은 대행을 거절한 것이 아니다.
-    return bool(
-        re.search(
-            r"하지\s*마|걸지\s*마|하지\s*말|걸지\s*말|제안하지|금지|원치\s*않|"
-            r"대신(?:(?!줘|줄래|좋겠|부탁)[^.!?。！？,;\n]){0,24}(?:싫|안\s*돼)|"
-            r"(?:전화|통화|발신)(?:를)?\s*(?:하면|걸면)\s*안\s*돼|"
-            r"do\s+not\s+call|don['’]t\s+call",
-            text,
-            re.I,
-        )
-    )
+    return _REFUSAL.search(text) is not None
 
 
 def script_preference(messages: list[str]) -> bool:
