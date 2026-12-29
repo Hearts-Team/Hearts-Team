@@ -666,6 +666,46 @@ def test_holding_an_old_proposal_holds_the_new_one_too(service):
     assert inspect(late, first).hold_state == inspect(late, second).hold_state == "uncertain"
 
 
+def test_a_problem_the_runtime_let_go_is_offered_again_as_a_new_one(service):
+    """전화하지 않고 끝난 확인이다. 확인은 번호마다 한 번만 접수하므로 앞 제안의 번호를 잇지 않는다."""
+    first = receive(service(), message("가상치과 예약", "9 15:00"))
+    ref = inspect(service(), first).problem_ref
+    assert take(service(), first) == "held"
+    now = at("8 13:00")
+    judge = service(now=now)
+    again = message("가상치과", "9 15:00", received=now)
+    assert receive(judge, again, now=now) is None
+    judge._store.release_proposal(ME, first.proposal_id)
+    basis = inspect(judge, first)
+    assert (basis.state, basis.hold_state) == ("expired", "clear")
+    # 끝나기 전에 보낸 보류가 뒤늦게 도착해도 다시 막지 못한다.
+    assert take(judge, first, ref=ref) == "stale"
+
+    later = at("8 14:00")
+    judge = service(now=later)
+    second = receive(judge, message("가상치과", "9 15:00", received=later), now=later)
+    basis = inspect(judge, second)
+    assert basis.problem_ref != ref and basis.problem_started_at == later
+    assert basis.can_start(later)
+    # 앞 제안을 다시 놓아도 새로 맡은 일은 그대로다.
+    assert take(judge, second) == "held"
+    judge._store.release_proposal(ME, first.proposal_id)
+    assert inspect(judge, second).hold_state == "accepted"
+    assert receive(judge, message("치과", "9 15:00", received=later), now=later) is None
+
+
+@pytest.mark.parametrize("ended", ["resolved", "uncertain", "other"])
+def test_letting_go_never_reopens_what_may_be_done(service, ended):
+    judge = service()
+    proposal = receive(judge, message("가상치과 예약", "9 15:00"))
+    take(judge, proposal, "uncertain" if ended == "uncertain" else "accepted")
+    if ended == "resolved":
+        asyncio.run(judge.resolve(ME, proposal.proposal_id))
+    before = saved(judge)
+    judge._store.release_proposal(OTHER if ended == "other" else ME, proposal.proposal_id)
+    assert saved(judge) == before
+
+
 def test_simultaneous_holds_are_accepted_once(service):
     proposal = receive(service(), message("가상치과 예약", "9 15:00"))
     ref = inspect(service(), proposal).problem_ref

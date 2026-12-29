@@ -545,7 +545,8 @@ class Proposals:
                 return None
             # 번호를 잇는 것은 그 일의 제안이 모두 이것과 같은 일일 때만이다. 고치기 전의 일정으로 만든
             # 제안이 섞여 있으면, 그것이 더 늦게 끝나 새 제안을 가릴 수 있다.
-            mixed = {r.problem_id for r in related if r not in earlier}
+            # Runtime이 맡았다 놓은 일도 새 번호로 시작한다. 확인은 번호마다 한 번만 접수한다.
+            mixed = {r.problem_id for r in related if r not in earlier or r.hold == "released"}
             record = _continue(draft, [r for r in earlier if r.problem_id not in mixed])
             if await asyncio.to_thread(
                 self._store.offer, event.scope, record, related, announce=announce
@@ -698,9 +699,9 @@ def _done_deadline(record: ProposalRecord, draft: ProposalRecord) -> bool:
 
 
 def _may_offer_again(record: ProposalRecord, now: datetime) -> bool:
-    """해결되지도 맡지도 않은 채 기간만 지났다. 사용자가 알림을 놓쳤을 수 있다."""
-    saved = record.saved
-    return saved.resolved_at is None and record.hold is None and saved.proposal.expires_at <= now
+    """해결되지도 맡기지도 않은 채 기간만 지났거나, 맡은 쪽이 아무것도 하지 않고 놓았다."""
+    saved, free = record.saved, record.hold in (None, "released")
+    return saved.resolved_at is None and free and saved.proposal.expires_at <= now
 
 
 def _entry(record: ProposalRecord) -> Entry:

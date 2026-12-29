@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from threading import Lock
+from typing import Literal
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -66,7 +67,7 @@ proposals = sa.Table(
     # 이때까지 같은 일을 다시 제안할 수 있고, 이때까지 근거를 조회할 수 있다.
     sa.Column("reoffer_until", UtcDateTime),
     sa.Column("reference_until", UtcDateTime),
-    # Runtime이 맡았으면 그 사유. 비어 있으면 보류하지 않았다.
+    # Runtime이 맡았으면 그 사유, 아무것도 하지 않고 놓았으면 released. 비어 있으면 맡긴 적이 없다.
     sa.Column("hold", sa.Text),
     # 한 소식으로는 한 번만 제안한다.
     sa.Index("ux_proactivity_proposals_event", "user_id", "assistant_id", "event_id", unique=True),
@@ -165,7 +166,7 @@ class ProposalRecord:
     starts_at: datetime | None = None
     reoffer_until: datetime | None = None
     reference_until: datetime | None = None
-    hold: HoldReason | None = None
+    hold: HoldReason | Literal["released"] | None = None
 
     @property
     def about(self) -> datetime | None:
@@ -417,6 +418,8 @@ class Store:
             ):
                 return "stale"
             holds = {record.hold for record in records}
+            if "released" in holds:
+                return "stale"
             if holds & {reason, "uncertain"}:
                 return "already_held"
             conn.execute(
@@ -425,6 +428,26 @@ class Store:
                 .values(hold=reason)
             )
             return "held"
+
+    def release_proposal(self, scope: Scope, proposal_id: UUID) -> None:
+        """Runtime이 아무것도 하지 않고 끝낸 제안을 닫고 보류를 푼다. 같은 일을 다시 제안할 수 있다.
+
+        비우지 않고 놓았다고 적는다. 끝나기 전에 보낸 보류가 뒤늦게 저장돼도 다시 막지 못한다. 해결된
+        제안과 맡았는지 모르는 상태(uncertain)는 건드리지 않는다. 여러 번 불러도 결과가 같다.
+        """
+        now = self._now()
+        change = proposals.update().where(
+            _owned(proposals, scope),
+            proposals.c.proposal_id == proposal_id,
+            proposals.c.resolved_at.is_(None),
+            sa.or_(proposals.c.hold.is_(None), proposals.c.hold == "accepted"),
+        )
+        ended = sa.case(
+            (proposals.c.expires_at > now, sa.literal(now, UtcDateTime)),
+            else_=proposals.c.expires_at,
+        )
+        with self._turn(scope) as conn:
+            conn.execute(change.values(hold="released", expires_at=ended))
 
     def add_push(
         self, scope: Scope, push: PushNotification, *, result_version: int | None = None

@@ -299,6 +299,22 @@ def _review(
     )
 
 
+def left_undone(closed: ClosedCheck) -> bool:
+    """전화에 진입하지 않고 끝나, 다음 알림에서 같은 일을 다시 도와도 되는가.
+
+    사용자가 거절하거나 중지한 일, 이미 해결된 일, 처리할 방법이 없다고 확인한 일은 다시 알리지 않는다.
+    """
+    execution = closed.execution
+    if execution and (
+        execution.cancelled
+        or any(step.phone.entered_at for step in (*execution.history, execution))
+    ):
+        return False
+    if closed.reason is None:
+        return closed.status != TaskStatus.CANCELLED
+    return closed.reason not in ("rejected", "resolved", "unsupported", "call_unsupported")
+
+
 def review_check(
     state: CheckRef,
     *,
