@@ -40,12 +40,14 @@ async function detail(tab, offer) {
 async function productTab(id) {
   if (!/^[1-9]\d{0,19}$/.test(id)) throw new Error("invalid product");
   const tab = await openTab(`https://smartstore.naver.com/main/products/${id}`);
-  // The server-rendered title can precede both the signed-in header and purchase controls.
-  await tab.waitForFunction(() =>
-    document.querySelector('a.gnb_mail_address')?.textContent.trim() &&
-    document.querySelector('input[type=number]') &&
-    !!document.querySelector('button[data-shp-area-id=cart]'),
-    null, {timeout:7000}).catch(() => {});
+  // Naver may insert a hidden cart button before the controls finish rendering.
+  await tab.waitForFunction(id => {
+    const button = document.querySelector(`button[data-shp-area-id="cart"][data-shp-contents-id="${id}"]`);
+    return !!button && button.getClientRects().length > 0 &&
+      button.checkVisibility({checkOpacity:true, checkVisibilityCSS:true}) &&
+      !!document.querySelector('a.gnb_mail_address')?.textContent.trim() &&
+      !!document.querySelector('input[type=number]');
+  }, id, {timeout:7000}).catch(() => {});
   return tab;
 }
 

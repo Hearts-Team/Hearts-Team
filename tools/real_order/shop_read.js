@@ -19,8 +19,11 @@ async function readCart(expected) {
   const tab = await openTab(cartUrl);
   try {
     if (tab.url() !== cartUrl) return {status: "login"};
-    await tab.waitForFunction(() => document.querySelector('a.gnb_mail_address')?.textContent.trim() &&
-      !!document.querySelector('div[class*="cart--"] [class*="container--"]'), null, {timeout:5000}).catch(() => {});
+    await tab.waitForFunction(() => {
+      const root = document.querySelector('div[class*="cart--"] [class*="container--"]');
+      return !!document.querySelector('a.gnb_mail_address')?.textContent.trim() &&
+        !!root?.querySelector('[class*="no_result"] h2, [class*="product_item--"] input[type=number]');
+    }, null, {timeout:5000}).catch(() => {});
     const account = await accountOf(tab);
     if (!account) return {status: "login"};
     if (expected && expected.account !== account) return {status: "changed"};
@@ -31,24 +34,32 @@ async function readCart(expected) {
       if (!root || !visible(root) || document.querySelector('input[type="password"]')) return "unknown";
       const empty = [...root.querySelectorAll('[class*="no_result"] h2')].some(h =>
         visible(h) && h.innerText.trim() === "장바구니에 담긴 상품이 없습니다.");
-      const links = [...root.querySelectorAll('a[href]')].filter(a => visible(a) && /\/products\/\d+\/?$/.test(a.pathname));
-      if (!item) return empty && !links.length ? "empty" : "occupied";
-      if (empty) return "unknown";
-      // Require the product link and a single quantity inside the same cart row, not a badge,
-      // a recommendation, a summary or the confirmation toast from the preceding page.
-      const matches = new Set();
-      for (const a of links) {
-        if (!["https://brand.naver.com", "https://smartstore.naver.com"].includes(a.origin) ||
-            !a.pathname.endsWith(`/products/${item.id}`)) continue;
-        const row = a.closest('li, tr, [class*="product_item"], [class*="cart_item"]');
-        if (!row || row.closest('[class*="recommend"], [class*="suggest"]') || !root.contains(row)) continue;
-        const text = row.innerText.replace(/\s+/g, "");
-        if (!text.includes(item.title.replace(/\s+/g, "")) || !/삭제/.test(text)) continue;
-        const counts = [...row.querySelectorAll('input[type=number],button,span')].filter(visible)
-          .map(e => (e.value || e.innerText).trim().match(/^(?:수량\s*)?(\d+)개$/)?.[1]).filter(Boolean);
-        if (counts.length && counts.every(c => c === "1")) matches.add(row);
+      const rows = root.querySelectorAll('div[class*="store_card--"] div[class*="product--"]');
+      if (!item) {
+        const occupied = rows.length || root.querySelector('input[type=number], button[class*="link_product--"]') ||
+          [...root.querySelectorAll('a[href]')].some(a => visible(a) && /\/products\/\d+\/?$/.test(a.pathname));
+        return empty && !occupied ? "empty" : "occupied";
       }
-      return matches.size === 1 ? "verified" : "unknown";
+      // The product link is a button. Its channel product number identifies the item, not the
+      // button for favorites, the cart badge, a recommendation or a count in the order summary.
+      if (empty || rows.length !== 1) return "unknown";
+      const row = rows[0];
+      if (!visible(row) || row.closest('[class*="recommend"], [class*="suggest"]')) return "unknown";
+      const only = selector => {
+        const nodes = row.querySelectorAll(selector);
+        return nodes.length === 1 && visible(nodes[0]) ? nodes[0] : null;
+      };
+      const product = only('button[class*="link_product--"][data-shp-contents-type="chnl_prod_no"]');
+      const title = only('div[class*="title--"]');
+      const line = only('div[class*="product_item--"]');
+      const quantity = only('input[type=number]');
+      const price = only('em[class*="price--"]');
+      if (product?.getAttribute('data-shp-contents-id') !== item.id || !title || !line ||
+          !quantity || !line.contains(quantity) || quantity.value !== "1" ||
+          !price || !line.contains(price) || price.innerText.replace(/\s/g, "") !== `${item.price.toLocaleString("ko-KR")}원`) return "unknown";
+      // Exclude the Npay membership badge nested beside the name.
+      const name = [...title.childNodes].filter(n => n.nodeType === Node.TEXT_NODE).map(n => n.textContent).join("");
+      return name.replace(/\s+/g, " ").trim() === item.title ? "verified" : "unknown";
     }, expected);
     if (tab.url() !== cartUrl || await accountOf(tab) !== account) return {status:"changed"};
     return {status, account};
