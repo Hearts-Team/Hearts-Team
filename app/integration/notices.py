@@ -24,7 +24,8 @@ from app.proactivity.detection import (
     ask,
 )
 
-from .notice_text import LABELS, SEOUL, confirm, prepare
+from .notice_text import LABELS, prepare
+from .notice_times import SEOUL, confirm
 
 logger = logging.getLogger(__name__)
 
