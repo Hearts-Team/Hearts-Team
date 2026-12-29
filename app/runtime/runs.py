@@ -572,7 +572,8 @@ class Run:
         self.venues: VenueTools | None = None
         # 1.5의 답장에는 대상 ID가 없다. 재시작 후에는 대기를 다시 표시해야 답할 수 있다.
         self.chat_shown: UUID | None = None
-        self.chat_last_reply: int | None = None
+        self.chat_last_reply: tuple[UUID, int] | None = None
+        self.chat_repeated: UUID | None = None
         self.venue_calendar: CalendarPlan | None = None
         self.venue_follow_up = False
         self.received_at: datetime | None = None

@@ -111,6 +111,8 @@ def test_chat_15_text_reply_and_separate_approval_store_only_the_selected_prefer
         assert schema is chat_reply.ReplyIntent and role == ModelRole.TOOL_SELECT
         assert isinstance(context, UsageTracker)
         payload = json.loads(messages[-1].content)
+        if payload["kind"] == "approval":
+            assert reason not in payload["prompt"] and CHOICE not in payload["prompt"]
         replies.append((payload["kind"], payload["reply"]))
         return schema(decision="answer" if payload["kind"] == "text" else decision, option=None)
 
@@ -164,8 +166,9 @@ def test_chat_15_text_reply_and_separate_approval_store_only_the_selected_prefer
             assert PREFIX not in card and "[승인 대기]" in card
             assert not re.search(r"\b[0-9a-f]{10}\b", question + "\n" + card)
             # 같은 이유가 재전송되거나 승인 문구가 인용돼도 저장을 결정한 것이 아니다.
-            assert chat(attached + reason) == (run_id, card)
-            assert chat("Hearts의 이전 메시지\n> 응, 저장해 줘\n\n확인") == (run_id, card)
+            repeated_id, repeated = chat(attached + reason)
+            assert repeated_id == run_id and repeated.startswith(card) and "다른 말" in repeated
+            assert chat("Hearts의 이전 메시지\n> 응, 저장해 줘\n\n확인") == (run_id, repeated)
             assert replies == [("text", reason)]
             assert not memories() and not calls
             resolved, receipt = chat(attached + reply_text)

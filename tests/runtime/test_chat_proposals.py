@@ -1,7 +1,10 @@
 """제안함을 열 수 없는 1.5 앱의 일반 채팅과 SSE 결과로 제안을 주고받는다."""
 
+import asyncio
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from uuid import uuid4
 
 import pytest
@@ -30,7 +33,7 @@ def chat(client, text):
     return view
 
 
-@pytest.mark.parametrize("decision", ["accept", "dismiss", "other", "abstain"])
+@pytest.mark.parametrize("decision", ["accept", "dismiss", "other", "abstain", "expired"])
 def test_proposal_in_ordinary_chat(event, api, monkeypatch, decision):
     monkeypatch.setenv("HEARTS_MEMORY", "1")
     monkeypatch.delenv("BEDROCK_PROJECT_ID", raising=False)
@@ -76,6 +79,19 @@ def test_proposal_in_ordinary_chat(event, api, monkeypatch, decision):
         text = first["message"]
         assert text.startswith(answer) and "[제안]" in text and choice.message in text
         assert not re.search(r"\b[0-9a-f]{10}\b", text)
+        if decision == "expired":
+            current = MemoryProposals.for_reply
+
+            async def closed_during_wait(self, scope):
+                items = await current(self, scope)
+                if items:
+                    await self.dismiss(scope, items[0].proposal_id)
+                return items
+
+            monkeypatch.setattr(MemoryProposals, "for_reply", closed_during_wait)
+            assert post(client, "응, 확인해 줘").status_code == 409
+            assert len(sent) == 3 and len(client.app_state["runs"]) == 1
+            return
         reply = {
             "accept": "응, 시작 시간을 알아봐 줘",
             "dismiss": "아니, 확인하지 않아도 돼",
@@ -96,7 +112,30 @@ def test_proposal_in_ordinary_chat(event, api, monkeypatch, decision):
                 ]
             )
 
-        followup = chat(client, reply)
+        if decision == "dismiss":
+            # 재조회 도중에도 방금 확인한 제안의 답변을 새 일반 대화로 넘기지 않는다.
+            started, release = Event(), Event()
+            original = MemoryProposals.in_chat
+
+            async def delay(self, *args, **kwargs):
+                if not started.is_set():
+                    started.set()
+                    async with asyncio.timeout(8):
+                        while not release.is_set():
+                            await asyncio.sleep(0.01)
+                return await original(self, *args, **kwargs)
+
+            with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+                patch.setattr(MemoryProposals, "in_chat", delay)
+                refresh = pool.submit(client.get, path)
+                try:
+                    assert started.wait(5)
+                    followup = chat(client, reply)
+                finally:
+                    release.set()
+                assert refresh.result(timeout=5).json()["message"] == answer
+        else:
+            followup = chat(client, reply)
         prompt = json.dumps(sent[3]["input"], ensure_ascii=False)
         assert choice.message in prompt and reply in prompt
         if decision == "dismiss":

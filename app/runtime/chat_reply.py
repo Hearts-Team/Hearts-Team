@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from typing import Literal
 from uuid import uuid4
 
@@ -9,6 +10,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, StrictInt
 
 from app.core import gateway
+from app.core.bedrock_limiter import WaitBudget
 from app.core.config import ModelRole
 from app.core.logging import RunLog
 from app.core.quota import QuotaSubject
@@ -54,7 +56,9 @@ def _usage(run: Run) -> UsageTracker:
     return usage
 
 
-async def classify(run: Run, kind: Kind, prompt: str, reply: str) -> ReplyIntent:
+async def classify(
+    run: Run, kind: Kind, prompt: str, reply: str, verify: Callable[[], Awaitable[None]]
+) -> ReplyIntent:
     """도구나 식별자를 모델에 주지 않는다. 오류와 잘못된 응답은 재확인으로 돌린다."""
     unclear = ReplyIntent(decision="unclear", option=None)
     capacity = run_capacity()
@@ -71,6 +75,7 @@ async def classify(run: Run, kind: Kind, prompt: str, reply: str) -> ReplyIntent
                 schema=ReplyIntent,
                 messages=[SystemMessage(content=RULES), HumanMessage(content=payload)],
                 delays=(),
+                budget=WaitBudget(verify_send=verify),
             )
         if (intent.decision == "choose") != (intent.option is not None):
             return unclear

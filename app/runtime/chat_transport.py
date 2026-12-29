@@ -36,6 +36,20 @@ class _Prompt(NamedTuple):
     context: str
 
 
+def _repeated(run: Run, target: UUID | None, text: str) -> bool:
+    last = run.chat_last_reply
+    return last is not None and last[0] != target and last[1] == hash(text)
+
+
+def _message(run: Run, identifier: UUID, message: str) -> str:
+    run.chat_shown = identifier
+    if run.chat_repeated == identifier:
+        return (
+            f"{message}\n\n직전 답변과 같아 진행하지 않았어요. 원하는 내용을 다른 말로 알려 주세요."
+        )
+    return message
+
+
 def _matches(request: Request, ledger: Ledger | None) -> bool:
     return bool(
         ledger
@@ -128,12 +142,31 @@ def _current(run: Run) -> _Prompt:
 
 async def _reply(request: Request, run: Run, text: str | None) -> RunView:
     prompt = _current(run)
-    if not text or prompt.identifier != run.chat_shown or run.chat_last_reply == hash(text):
+    if not text or prompt.identifier != run.chat_shown:
         return await text_view(request, run)
-    intent = await chat_reply.classify(run, prompt.kind, prompt.context, text)
-    await _recheck(request, run, prompt.identifier)
-    if _current(run) != prompt:
-        raise _conflict()
+    if _repeated(run, prompt.identifier, text):
+        run.chat_repeated = prompt.identifier
+        return await text_view(request, run)
+    run.chat_repeated = None
+
+    async def verify() -> None:
+        await _recheck(request, run, prompt.identifier)
+        if _current(run) != prompt:
+            raise _conflict()
+
+    intent = await chat_reply.classify(run, prompt.kind, prompt.context, text, verify)
+    await verify()
+    worker = run.worker
+    try:
+        await _submit(run, prompt, intent, text)
+    finally:
+        # HTTP가 저장 중 끊겨도 접수된 worker는 계속된다. 접수 전 거부된 답은 다시 보낼 수 있다.
+        if run.worker is not worker or run.result is not None:
+            run.chat_last_reply = (prompt.identifier, hash(text))
+    return await text_view(request, run)
+
+
+async def _submit(run: Run, prompt: _Prompt, intent: chat_reply.ReplyIntent, text: str) -> None:
     if question := run.pending_question:
         options = question.preview.options
         if intent.decision == "cancel":
@@ -147,16 +180,10 @@ async def _reply(request: Request, run: Run, text: str | None) -> RunView:
             await api.answer_run(
                 ClarificationAnswer(question_id=prompt.identifier, text=text), run, False
             )
-        else:
-            return await text_view(request, run)
     elif intent.decision in ("approve", "reject"):
         await api.decide_run(
             api.DecideRun(approval_id=prompt.identifier, approve=intent.decision == "approve"), run
         )
-    else:
-        return await text_view(request, run)
-    run.chat_last_reply = hash(text)
-    return await text_view(request, run)
 
 
 async def _proposal(
@@ -172,19 +199,30 @@ async def _proposal(
     if not item:
         run.chat_shown = None
         raise _conflict()
-    if not text:
+    if not text or _repeated(run, key, text):
+        if text:
+            run.chat_repeated = key
         return await text_view(request, run)
+    run.chat_repeated = None
+
+    async def verify() -> None:
+        await _recheck(request, run, key, proposal=True)
+        if (
+            not conversation.enabled()
+            or item not in await service.for_reply(scope)
+            or run.chat_shown != key
+        ):
+            raise _conflict()
+
     context = f"{item.draft.message}\n{item.draft.request}"
-    intent = await chat_reply.classify(run, "proposal", context, text)
-    if item not in await service.for_reply(scope):
-        raise _conflict()
-    await _recheck(request, run, key, proposal=True)
+    intent = await chat_reply.classify(run, "proposal", context, text, verify)
+    await verify()
     if intent.decision == "other":
         return None
     if intent.decision == "dismiss":
         await service.dismiss(scope, key)
         run.chat_shown = None
-        run.chat_last_reply = hash(text)
+        run.chat_last_reply = (key, hash(text))
         # 앱이 POST의 응답만 읽고 끝낼 수 있는 수신 확인. 모델 실행이나 외부 동작은 없다.
         return RunView(
             run_id=key,
@@ -208,7 +246,7 @@ async def _proposal(
     run_id = await service.accept(scope, key, start, chat_round=ledger.round_id)
     run.chat_shown = None
     accepted = await api.get_run(request, run_id)
-    accepted.chat_last_reply = hash(text)
+    accepted.chat_last_reply = (key, hash(text))
     return await text_view(request, accepted)
 
 
@@ -218,25 +256,30 @@ async def text_request(request: Request, body: api.StartRun) -> RunView | None:
     text = chat_preferences.reply_text(body.message)
     legacy = _LEGACY.fullmatch(text or "")
 
-    def has_chat():
-        return any(
-            r.chat_only and r.task.scope == scope and not r.expired
-            for r in request.state.runs.values()
-        )
+    # 이번 POST가 먼저 도착했다면 장부를 읽는 사이에 새로 표시한 항목에는 답할 수 없다.
+    shown = {
+        r.id: r.chat_shown
+        for r in request.state.runs.values()
+        if r.chat_only and r.task.scope == scope and not r.expired
+    }
 
     lock = _locks.setdefault(scope, asyncio.Lock())
     # 첫 답변이 새 승인안을 띄워도 동시에 도착한 두 번째 답변을 거기에 적용하지 않는다.
-    if lock.locked() and has_chat():
+    if lock.locked() and shown:
         raise _conflict()
     async with lock:
         try:
             ledger = await Book(request.state.storage, scope).read()
         except Exception:
-            if legacy or has_chat() or chat_preferences.has_preference_block(body.message):
+            if legacy or shown or chat_preferences.has_preference_block(body.message):
                 raise HTTPException(503, "채팅 상태를 확인하지 못했습니다.") from None
             return None
         if not _matches(request, ledger):
-            if ledger and ledger.source.chat_only and (legacy or has_chat()):
+            pending = any(
+                r.id in shown and (r.result is None or r.chat_shown)
+                for r in request.state.runs.values()
+            )
+            if ledger and ledger.source.chat_only and (legacy or pending):
                 raise _conflict()
             return None
         if legacy:
@@ -246,10 +289,13 @@ async def text_request(request: Request, body: api.StartRun) -> RunView | None:
         if len(active) > 1:
             raise _conflict()
         if active:
-            return await _reply(request, await api.get_run(request, active[0].id), text)
-        if runs and text and runs[-1].chat_last_reply == hash(text):
-            raise _conflict()
+            run = await api.get_run(request, active[0].id)
+            if shown.get(run.id) != run.chat_shown:
+                return await text_view(request, run)
+            return await _reply(request, run, text)
         if runs and runs[-1].chat_shown and conversation.enabled():
+            if shown.get(runs[-1].id) != runs[-1].chat_shown:
+                return await text_view(request, runs[-1])
             try:
                 if view := await _proposal(request, body, ledger, runs[-1], text):
                     return view
@@ -259,6 +305,8 @@ async def text_request(request: Request, body: api.StartRun) -> RunView | None:
                 raise
             except Exception:
                 raise HTTPException(503, "제안 처리 결과를 확인하지 못했습니다.") from None
+        if runs and text and _repeated(runs[-1], None, text):
+            raise _conflict()
         previous = None
         if runs:
             last = runs[-1]
@@ -287,14 +335,13 @@ async def text_view(request: Request, run: Run) -> RunView:
     view = run.view().model_copy(update={"approval": None, "clarification": None})
     if run.waiting:
         prompt = _prompt(run)
-        run.chat_shown = prompt.identifier
-        message = run.venues.with_booking(prompt.message)
+        message = _message(run, prompt.identifier, run.venues.with_booking(prompt.message))
         # completed는 이 채팅 응답에만 쓰며 Run/장부/이벤트의 실제 대기 상태는 바꾸지 않는다.
         return view.model_copy(
             update={"status": TaskStatus.COMPLETED, "message": message, "progress_preview": None}
         )
-    run.chat_shown = None
     if run.result is None or view.status != TaskStatus.COMPLETED or not conversation.enabled():
+        run.chat_shown = None
         return view
     try:
         ledger = await Book(run.storage, run.task.scope).read()
@@ -305,9 +352,9 @@ async def text_view(request: Request, run: Run) -> RunView:
         )
         item = next((i for i in page.items if i.draft.round_id == run.venues.round_id), None)
         if item and _runs(request, ledger, run.mode)[-1:] == [run]:
-            run.chat_shown = item.proposal_id
             message = f"{view.message}\n\n[제안] {item.draft.message}\n{item.draft.request}"
-            return view.model_copy(update={"message": message})
+            return view.model_copy(update={"message": _message(run, item.proposal_id, message)})
+        run.chat_shown = None
     except Exception:
         # 제안 조회가 실패해도 완료된 본래 답은 전달한다.
         pass

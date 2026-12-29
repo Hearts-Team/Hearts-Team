@@ -52,7 +52,8 @@ def intents(monkeypatch):
     pending = []
     seen = []
 
-    async def classify(*, schema, role, context, messages, delays):
+    async def classify(*, schema, role, context, messages, delays, budget):
+        await budget.verify_send()
         data = json.loads(messages[-1].content)
         seen.append((data, context, role, schema, delays))
         result = pending.pop(0)
@@ -172,7 +173,8 @@ def test_text_only_select_then_approve_and_save(monkeypatch, event, calendar, al
                 exchange(client, "Hearts의 이전 메시지\n> " + decision + "\n\n알겠어요", run_id)[1]
                 == prompt
             )
-            assert exchange(client, select, run_id)[1] == prompt
+            repeated = exchange(client, select, run_id)[1]
+            assert repeated.startswith(prompt) and "다른 말" in repeated
             assert len(seen) == count
             for text, outcome, option in [
                 ("시간을 바꾸면 어때?", "unclear", None),
@@ -341,8 +343,8 @@ def test_shared_android_chat_uses_exact_api_key_and_wire_format(
         accepted = client.post(path, headers=owner, json=request).raise_for_status().json()
         assert accepted["run_id"] == view["run_id"]
         run = client.app_state["runs"][UUID(view["run_id"])]
-        [(data, tracker, *_)] = intents[1]
-        assert data["kind"] == "text" and data["reply"] == request["message"]
+        [(payload, tracker, *_)] = intents[1]
+        assert payload["kind"] == "text" and payload["reply"] == request["message"]
         assert run.usage_key_id and tracker.meter == (run.storage.usage, run.usage_key_id)
         answer = stream_result(
             client.get(status + "/events", headers=owner).raise_for_status().text
@@ -351,7 +353,7 @@ def test_shared_android_chat_uses_exact_api_key_and_wire_format(
         assert not client.get(data, headers=owner).json()["reservations"]
 
 
-@pytest.mark.parametrize("after", ["calendar", "outage", "reject"])
+@pytest.mark.parametrize("after", ["calendar", "outage", "reject", "disconnect"])
 def test_booking_receipt_survives_later_decision_or_read_failure(
     monkeypatch, event, calendar, after, intents
 ):
@@ -385,7 +387,7 @@ def test_booking_receipt_survives_later_decision_or_read_failure(
             ],
             [call("reserve_venue", "reserve", slot_id=str(choice.slot_id))],
         ]
-        if after == "calendar":
+        if after in ("calendar", "disconnect"):
             steps.extend(
                 [
                     [call("venue_reservations", "verify", event_ref=key)],
@@ -404,7 +406,7 @@ def test_booking_receipt_survives_later_decision_or_read_failure(
         run_id, question = exchange(client, "모임 장소를 예약하고 일정에 추가해 주세요.")
         intents[0]("choose", 1)
         _, card = exchange(client, "1번", run_id)
-        if after != "calendar":
+        if after not in ("calendar", "disconnect"):
             current = Book.current
 
             async def unavailable_at_publish(self, *args, **kwargs):
@@ -414,10 +416,49 @@ def test_booking_receipt_survives_later_decision_or_read_failure(
 
             monkeypatch.setattr(Book, "current", unavailable_at_publish)
         intents[0]("reject" if after == "reject" else "approve")
-        _, text = exchange(client, "아니" if after == "reject" else "응 예약해줘", run_id)
-        if after == "calendar":
+        if after == "disconnect":
+            from fastapi import Request
+
+            from app.runtime.chat_transport import text_request
+            from app.runtime.router import StartRun
+
+            run = client.app_state["runs"][UUID(run_id)]
+
+            async def disconnect():
+                saving, resume = asyncio.Event(), asyncio.Event()
+                save = run._save
+
+                async def delayed_save(*args):
+                    saving.set()
+                    await resume.wait()
+                    await save(*args)
+
+                monkeypatch.setattr(run, "_save", delayed_save)
+                request = Request(
+                    {"type": "http", "state": {**client.app_state, "scope": run.task.scope}}
+                )
+                body = StartRun(message="응 예약해줘", mode="bedrock")
+                post_task = asyncio.create_task(text_request(request, body))
+                async with asyncio.timeout(5):
+                    try:
+                        await saving.wait()
+                        post_task.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await post_task
+                    finally:
+                        resume.set()
+                    await run.worker
+
+            client.portal.call(disconnect)
+            text = client.get("/runs/" + run_id).raise_for_status().json()["message"]
+        else:
+            _, text = exchange(client, "아니" if after == "reject" else "응 예약해줘", run_id)
+        if after in ("calendar", "disconnect"):
             assert str(reservation) in text and "Hearts 일정" in text
-            assert exchange(client, "응 예약해줘", run_id)[1] == text
+            count = len(intents[1])
+            repeated = exchange(client, "응 예약해줘", run_id)[1]
+            assert repeated.startswith(text) and "다른 말" in repeated
+            assert len(intents[1]) == count and not calendar.inserts
             intents[0]("reject")
             _, text = exchange(client, "일정은 추가하지 마", run_id)
             assert str(reservation) in text and "거절" in text
@@ -467,4 +508,6 @@ def test_pending_reply_cannot_follow_a_changed_target(monkeypatch, event, change
             release.set()
         assert response.result(timeout=5).status_code == 409
         assert run.answer is None and model.ainvoke.await_count == 1
-        assert not client.portal.call(book.read).rows(ref)
+        current = client.portal.call(book.read)
+        assert (current.round_id != ref.round_id) == (change == "round")
+        assert not current.bookings
