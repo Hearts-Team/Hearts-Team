@@ -130,7 +130,13 @@ async def _safe():
         yield
     except (ActionConflict, AgendaConflict):
         raise HTTPException(409, "예약 상태가 바뀌었어요. 새로고침해 주세요.") from None
-    except (ResourceReadError, DatabaseError, sa.exc.SQLAlchemyError, TimeoutError):
+    except (
+        ResourceReadError,
+        DatabaseError,
+        sa.exc.SQLAlchemyError,
+        TimeoutError,
+        ConnectionError,
+    ):
         raise HTTPException(503, "예약 상태를 확인하지 못했어요. 다시 시도해 주세요.") from None
 
 

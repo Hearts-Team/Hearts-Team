@@ -8,8 +8,9 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from psycopg import errors
 from psycopg.rows import dict_row
-from psycopg_pool import AsyncConnectionPool
+from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from app.contracts import Action, Scope, ToolResult, Verification
 from app.contracts.interfaces import ActionConflict, ExecutionClaim
@@ -363,3 +364,58 @@ def test_booking_recovery_reuses_proof_without_resending():
             assert case.resources.update_calls == 1
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        PoolTimeout,
+        errors.ReadOnlySqlTransaction,
+        errors.UndefinedTable,
+        errors.InsufficientPrivilege,
+    ],
+)
+def test_database_failure_is_an_ordinary_transport_error(action, error, caplog):
+    """실행부는 전송 오류만 미확인으로 처리한다. DB 드라이버의 오류를 그대로 넘기면 실행이 멈춘다."""
+
+    class Broken:
+        @asynccontextmanager
+        async def connection(self):
+            raise error("postgresql://비공개 주소")
+            yield
+
+    async def scenario():
+        store = PersistentOperationStore(Broken())
+        claim = ExecutionClaim(operation_id=action.operation_id, claim_id=uuid4())
+        result = ToolResult(operation_id=action.operation_id, outcome="unknown")
+        for attempt in (
+            store.try_claim(action),
+            store.lookup(action),
+            store.lookup_choice(action),
+            store.record_result(claim, result),
+            store.record_verification(action, observation(action, 1)),
+        ):
+            with pytest.raises(ConnectionError) as failed:
+                await attempt
+            assert "postgresql" not in str(failed.value) and failed.value.__cause__ is None
+
+    asyncio.run(scenario())
+    # 운영자는 종류로 원인을 가리고, 주소가 들 수 있는 원문은 남지 않는다.
+    assert caplog.text.count(error.__name__) == 5 and "postgresql" not in caplog.text
+
+
+def test_conflict_is_not_mistaken_for_a_database_failure(action):
+    class Empty:
+        rowcount = 0
+
+        async def execute(self, *args):
+            return self
+
+        @asynccontextmanager
+        async def connection(self):
+            yield self
+
+    claim = ExecutionClaim(operation_id=action.operation_id, claim_id=uuid4())
+    result = ToolResult(operation_id=action.operation_id, outcome="unknown")
+    with pytest.raises(ActionConflict):
+        asyncio.run(PersistentOperationStore(Empty()).record_result(claim, result))
