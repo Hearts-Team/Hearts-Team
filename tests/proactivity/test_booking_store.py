@@ -1,0 +1,64 @@
+"""알림의 접수를 저장하고 다시 읽기. 모두 가상 자료다."""
+
+from datetime import timedelta
+from uuid import uuid4
+
+import pytest
+import sqlalchemy as sa
+
+from app.contracts import NotificationFacts, Scope, TimeWindow
+from app.proactivity.booking_store import BookingStore, Periods, Receipt
+from app.proactivity.store import metadata, receipts
+
+from .conftest import NOW
+
+ME = Scope(user_id=uuid4(), assistant_id=uuid4())
+WINDOW = TimeWindow(start=NOW + timedelta(hours=3), end=NOW + timedelta(hours=4))
+
+
+@pytest.fixture
+def store(tmp_path):
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'booking.db'}")
+    metadata.create_all(engine)
+    yield BookingStore(engine, lambda: NOW)
+    engine.dispose()
+
+
+def receipt(periods):
+    number = uuid4()
+    return Receipt(
+        event_id=number,
+        notification_id=number,
+        digest="0" * 64,
+        occurred_at=NOW,
+        calendar_id=uuid4(),
+        revision=uuid4(),
+        periods=periods,
+        review_at=NOW,
+        expires_at=NOW + timedelta(days=1),
+    )
+
+
+def saved(store):
+    with store._engine.connect() as conn:
+        return conn.scalar(sa.select(receipts.c.periods))
+
+
+def test_what_was_read_from_a_message_survives_a_restart(store):
+    facts = NotificationFacts(subject="도예 수업", starts_at=NOW + timedelta(hours=5))
+    item = receipt(Periods(original=None, windows=(), facts=facts))
+    assert store.receive(ME, item.notification_id, (item,)) == [item]
+    assert store.receive(ME, item.notification_id) == [item]
+    [(owner, due)] = store.due()
+    assert owner == ME and due.periods.facts == facts
+
+
+def test_a_registered_plan_is_saved_as_before(store):
+    """앞 버전의 서버로 되돌려도 읽을 수 있게, 쓰지 않는 값은 적지 않는다."""
+    item = receipt(Periods(original=WINDOW, windows=(WINDOW,)))
+    store.receive(ME, item.notification_id, (item,))
+    assert set(saved(store)) == {"original", "windows"}
+    changed = Periods(original=None, windows=(WINDOW,))
+    assert store.prepare_offer(ME, item, changed)
+    assert saved(store)["original"] is None and set(saved(store)) == {"original", "windows"}
+    assert store.receive(ME, item.notification_id)[0].periods == changed
