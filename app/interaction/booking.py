@@ -45,12 +45,8 @@ from app.core.database import booking_database
 from app.core.logging import RunLog
 from app.core.quota import QuotaSubject
 from app.core.usage import UsageTracker, using
-<<<<<<< HEAD
 from app.integration.agenda import Agenda, AgendaConflict, account_id
-=======
-from app.integration.agenda import Agenda, account_id
 from app.integration.notice_times import may_mean
->>>>>>> feature/notice-proposals
 from app.integration.notices import read_notice
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
 from app.proactivity.reasoning import Proposals

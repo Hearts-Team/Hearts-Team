@@ -510,7 +510,6 @@ def test_calendar_offer_skips_touching_events_and_keeps_the_first_conflict(servi
     )
 
 
-<<<<<<< HEAD
 def test_an_offer_made_on_the_screen_is_saved_without_a_push(service):
     """사용자가 보고 있는 화면에서 만든 제안이다. 저장은 같고 푸시만 없다."""
     judge = service()
@@ -526,7 +525,8 @@ def test_an_offer_made_on_the_screen_is_saved_without_a_push(service):
     assert inspect(judge, proposal).state == "active"
     # 뒤에서 다시 보아도 이미 제안했으므로 푸시가 생기지 않는다.
     assert offer(one) is None and judge._store.unsent_pushes() == []
-=======
+
+
 def test_the_notice_model_also_compares_two_offers(service, monkeypatch):
     """같은 일인지 물을 때도 업무명을 다른 업체의 모델에 보내지 않는다."""
     roles = []
@@ -539,7 +539,6 @@ def test_the_notice_model_also_compares_two_offers(service, monkeypatch):
     receive(service(), message("가상치과 예약", "9 15:00"))
     receive(service(), message("스케일링", "9 15:00"))
     assert roles == [ModelRole.NOTICE_READ]
->>>>>>> feature/notice-proposals
 
 
 def test_a_conflict_is_chosen_over_a_deadline(service):
