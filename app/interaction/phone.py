@@ -582,13 +582,17 @@ class PhoneService:
         await self._save(call)
 
     async def refresh(self, call: Call, *, terminate: bool = False) -> CallView:
+        await self._refresh(call, terminate=terminate)
+        return call.view(self.client)
+
+    async def _refresh(self, call: Call, *, terminate: bool = False) -> None:
+        """상태만 새로 읽는다. 예약 통화에는 돌려줄 전화 화면이 없다."""
         requested = monotonic_ns()
         async with call._lock:
             await self._require_live(call, check_report=True)
             # 잠금을 기다리는 동안 새로 시작해 성공한 조회만 공유한다. 종료 요청은 합치지 않는다.
             if terminate or call._last_poll_start <= requested:
                 await self._poll(call, terminate=terminate)
-            return call.view(self.client)
 
     async def _poll(self, call: Call, *, terminate: bool = False) -> None:
         """호출자가 통화 잠금과 보관 기한을 확인한 뒤에만 호출한다."""
@@ -678,9 +682,7 @@ class PhoneService:
     async def _poll_quietly(self, call: Call) -> None:
         """KAT나 저장소의 일시 장애는 다음 조회로 넘긴다."""
         try:
-            async with call._lock:
-                await self._require_live(call, check_report=True)
-                await self._poll(call)
+            await self._refresh(call)
         except HTTPException as exc:
             if exc.status_code not in (502, 503):
                 raise
