@@ -75,5 +75,5 @@ def test_the_runtime_accepts_what_proactivity_offered(engine, name, monkeypatch)
     scene.assert_read_only()
 
 
-async def _mine(model, schema, messages, sleep):
+async def _mine(model, schema, messages, sleep, *, role):
     return schema(steering=False, mine="yes", minutes=None, events=[])
