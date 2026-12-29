@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from threading import Lock
-from typing import Literal
+from typing import Literal, get_args
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -339,6 +339,16 @@ class Store:
         """
         with self._engine.connect() as conn:
             return self._related(conn, scope, event_id, kind, about)
+
+    def entrusted(self, scope: Scope, resource_id: str) -> bool:
+        """이 항목의 제안 가운데 맡은 채인 것이 있는가. 그 뒤 항목을 옮겼거나 그 제안이 해결됐어도 센다."""
+        query = sa.select(proposals.c.proposal_id).where(
+            _owned(proposals, scope),
+            proposals.c.source["resource_id"].as_string() == resource_id,
+            proposals.c.hold.in_(get_args(HoldReason)),
+        )
+        with self._engine.connect() as conn:
+            return conn.scalar(query.limit(1)) is not None
 
     def offer(
         self,
