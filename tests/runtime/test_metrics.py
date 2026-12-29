@@ -14,6 +14,7 @@ from uuid import uuid4
 import pytest
 
 from app.contracts import ToolOutcome
+from app.contracts.shopping import ShoppingAction
 from app.core import gateway, metrics, usage
 from app.core import logging as events
 from app.core.budget import BudgetExceeded
@@ -21,6 +22,15 @@ from app.core.config import OPENAI_MODEL_ID, ModelRole
 from app.core.logging import RunLog, observers
 from app.core.metrics import BOOT, STEPS, MetricsLedger, bucket
 from app.core.usage import UsageTracker, log_phase, transmission, using
+from app.integration.notices import NoticeReading
+from app.interaction.mobile_route import RouteChoice
+from app.interaction.mobile_use import Choice, VisualChoice
+from app.memory.extraction import Extraction, Judgement
+from app.proactivity import detection
+from app.proactivity.grouping import Match
+from app.proactivity.reasoning import Reading
+from app.runtime.chat_reply import ReplyIntent
+from deploy import runtime_logs
 
 DAY = date(2026, 12, 29)
 MODEL = SimpleNamespace(region_name="openai", model_id=OPENAI_MODEL_ID, max_tokens=100)
@@ -125,6 +135,53 @@ def test_model_request_belongs_to_the_plan_step(clock, ledger):
     assert (data["plan"]["wall_us"], data["plan"]["self_us"]) == (250_000, 50_000)
     assert data["llm.browser_plan"]["self_us"] == 200_000
     assert data["tool.browser_use"]["self_us"] == 5_000
+
+
+@pytest.mark.parametrize(
+    "role,schema,step",
+    [
+        (ModelRole.TOOL_SELECT, ReplyIntent, "llm.chat_reply"),
+        (ModelRole.TOOL_SELECT, RouteChoice, "llm.mobile_route"),
+        (ModelRole.TOOL_SELECT, Choice, "llm.mobile_use"),
+        (ModelRole.TOOL_SELECT, VisualChoice, "llm.mobile_use"),
+        (ModelRole.TOOL_SELECT, ShoppingAction, "llm.shopping"),
+        (ModelRole.MEMORY_EXTRACT, Judgement, "llm.memory_judge"),
+        (ModelRole.MEMORY_EXTRACT, Extraction, "llm.memory_extract"),
+        (ModelRole.NOTICE_READ, NoticeReading, "llm.notice_read"),
+        (ModelRole.NOTICE_READ, Reading, "llm.notice_judge"),
+        (ModelRole.NOTICE_READ, Match, "llm.notice_match"),
+        (ModelRole.MAIL_GROUP, Match, "llm.mail_group"),
+    ],
+)
+def test_features_sharing_a_model_role_are_counted_apart(
+    clock, ledger, run_logs, role, schema, step
+):
+    class Model:
+        max_tokens = 100
+
+        def with_structured_output(self, schema, include_raw=False):
+            async def ainvoke(messages, **options):
+                await send(clock, 100, tokens=(10, 2))
+                answer = schema.model_construct()
+                raw = SimpleNamespace(response_metadata={})
+                return {"raw": raw, "parsed": answer} if include_raw else answer
+
+            return SimpleNamespace(ainvoke=ainvoke)
+
+    async def scenario():
+        if role in (ModelRole.NOTICE_READ, ModelRole.MAIL_GROUP):
+            await detection.ask(Model(), schema, [], role=role)
+        else:
+            await gateway.structured(role=role, schema=schema, messages=[], model=Model())
+
+    asyncio.run(scenario())
+    data = read(ledger)
+    assert data.keys() == {step} <= STEPS.keys()
+    assert data[step]["sent"] == 1 and data[step]["input"] == 10
+    # 응답 형식의 이름은 로그에 남지 않는다. 모르는 값이 섞이면 전송기가 그 줄을 버린다.
+    (row,) = run_logs()
+    assert row["role"] == role and schema.__name__ not in row.values()
+    assert all(runtime_logs.allowed(name, value) for name, value in row.items())
 
 
 def test_time_spent_waiting_for_a_person_is_kept_apart(clock, ledger):

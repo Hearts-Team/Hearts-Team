@@ -77,7 +77,9 @@ STEPS = {
     "tool.make_phone_call": Step("전화 걸기", "Interaction"),
     "tool.inspect_booking": Step("예약 대상 확인", "Runtime"),
     "tool.check_availability": Step("예약 후보 시간 확인", "Runtime"),
-    "tool.propose_alternative": Step("다른 예약 시간 제안", "Runtime"),
+    # 모델이 제안할 때가 아니라 사용자가 승인한 전화를 실제로 걸 때 남는다.
+    "tool.propose_booking": Step("예약 문의 전화", "Runtime"),
+    "tool.propose_alternative": Step("다른 시간으로 예약 문의 전화", "Runtime"),
     "tool.update_booking_calendar": Step("확정한 예약을 일정에 반영", "Runtime"),
     "tool.visit_history": Step("결제처 조회", "Runtime", internal=True),
     "tool.venue_availability": Step("매장 좌석 확인", "Runtime", internal=True),
@@ -91,6 +93,10 @@ STEPS = {
     "llm.agent": Step("대화 판단 모델", "Runtime"),
     "llm.chat": Step("일반 대화 모델", "Runtime"),
     "llm.tool_select": Step("도구 선택 모델", "Runtime"),
+    "llm.chat_reply": Step("채팅 답변 뜻 판단 모델", "Runtime"),
+    "llm.mobile_route": Step("기기 작업 구분 모델", "Interaction"),
+    "llm.mobile_use": Step("기기 화면 조작 모델", "Interaction"),
+    "llm.shopping": Step("상품 비교 모델", "Interaction"),
     "llm.answer": Step("조회 뒤 답변 모델", "Runtime"),
     "llm.reason": Step("심층 추론 모델", "Runtime"),
     "llm.synthesize": Step("여러 결과 종합 모델", "Runtime"),
@@ -98,12 +104,28 @@ STEPS = {
     "llm.browser_plan": Step("웹 탐색 판단 모델", "Interaction"),
     "llm.memory_select": Step("쓸 기억 고르기 모델", "Memory"),
     "llm.memory_extract": Step("기억 추출 모델", "Memory"),
+    "llm.memory_judge": Step("직접 쓴 기억 분류 모델", "Memory"),
     "llm.notice_read": Step("알림 읽기 모델", "Integration"),
+    "llm.notice_judge": Step("알림과 일정 비교 모델", "Proactivity"),
+    "llm.notice_match": Step("이어지는 알림 찾기 모델", "Proactivity"),
     "llm.propose": Step("기억으로 제안하기 모델", "Proactivity"),
     "llm.mail_classify": Step("메일 분류 모델", "Proactivity"),
     "llm.mail_group": Step("메일 묶기 모델", "Proactivity"),
     "llm.mail_compare": Step("바뀐 메일 비교 모델", "Proactivity"),
     "llm.mail_summary": Step("메일 요약 모델", "Proactivity"),
+}
+
+
+# 여러 기능이 한 모델 역할을 함께 쓰면 요청한 응답 형식으로 나눈다. 여기 없으면 역할 하나로 합친다.
+ANSWERS = {
+    ("tool_select", "ReplyIntent"): "llm.chat_reply",
+    ("tool_select", "RouteChoice"): "llm.mobile_route",
+    ("tool_select", "Choice"): "llm.mobile_use",
+    ("tool_select", "VisualChoice"): "llm.mobile_use",
+    ("tool_select", "ShoppingAction"): "llm.shopping",
+    ("memory_extract", "Judgement"): "llm.memory_judge",
+    ("notice_read", "Reading"): "llm.notice_judge",
+    ("notice_read", "Match"): "llm.notice_match",
 }
 
 
@@ -164,14 +186,14 @@ def _covered(spans: list[_Span], start: int, end: int) -> int:
     return total
 
 
-def _step(record: dict[str, Any], tool_name: str | None) -> str:
+def _step(record: dict[str, Any], name: str | None) -> str:
     stage = record["stage"]
     if stage == "llm":
-        return f"llm.{record['role']}"
+        return ANSWERS.get((record["role"], name), f"llm.{record['role']}")
     if stage != "tool":
         return stage
     # 저장된 로그를 다시 넣을 때는 로그에 남은 이름을 쓴다.
-    name = tool_name or record.get("tool_name", "other")
+    name = name or record.get("tool_name", "other")
     # 공공 API의 상세 이름은 사용자의 관심사를 드러낼 수 있다.
     step = "tool.public_data" if name.startswith("kr_") else f"tool.{name}"
     return step if step in STEPS else "tool.other"
@@ -206,11 +228,11 @@ class MetricsLedger:
         self._changed.add((day, step))
         return self._cells.setdefault((day, step), defaultdict(int))
 
-    def observe(self, record: dict[str, Any], tool_name: str | None = None) -> None:
-        """시각은 로그에서만 읽는다. 같은 로그를 다시 넣으면 같은 수치가 나온다."""
+    def observe(self, record: dict[str, Any], name: str | None = None) -> None:
+        """시각은 로그에서만 읽는다. 같은 로그와 이름을 다시 넣으면 같은 수치가 나온다."""
         at = datetime.fromisoformat(record["at"])
         day = at.astimezone(KST).date().isoformat()
-        step, status = _step(record, tool_name), record["status"]
+        step, status = _step(record, name), record["status"]
         with self._lock:
             data = self._cell(day, step)
             data[f"s.{status}"] += 1
