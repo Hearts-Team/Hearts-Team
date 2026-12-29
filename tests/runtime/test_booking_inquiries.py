@@ -690,11 +690,14 @@ def test_without_token_and_later_review_after_restart(proxy, live, monkeypatch):
 def test_late_registration_does_not_undo_logout(proxy, live):
     with shared_client(proxy) as client:
         owner, other = ({"X-API-Key": issue(client, uuid4().hex)["api_key"]} for _ in range(2))
-        uri = f"/api/devices/{uuid4()}"
+        uri, refused = f"/api/devices/{uuid4()}", []
 
         def register(headers, **values):
             body = {"platform": "ios", "push_token": TOKEN} | values
-            return client.put(uri, headers=headers, json=body).status_code
+            response = client.put(uri, headers=headers, json=body)
+            if response.status_code == 409:
+                refused.append(response.json())
+            return response.status_code
 
         def registered():
             store = client.app_state["booking"].store
@@ -703,10 +706,18 @@ def test_late_registration_does_not_undo_logout(proxy, live):
         assert register(owner, sequence=1) == 204
         assert client.delete(uri + "?sequence=3", headers=owner).status_code == 204
         assert register(owner, sequence=2) == 409
+        assert refused == [{"detail": "이 기기의 더 최근 요청을 이미 처리했습니다.", "sequence": 3}]
         assert registered() == [0]
         assert register(other, sequence=4) == 204
-        assert client.delete(uri + "?sequence=3", headers=owner).status_code == 409
+        # 기기를 넘긴 앞사람의 해제는 큰 순번이어도 새 주인에게 영향을 주지 않는다.
+        assert client.delete(uri + "?sequence=99", headers=owner).status_code == 204
         assert sorted(registered()) == [0, 1]
+        # 순번이 뒤처진 앱도 응답의 순번에서 이어 세면 로그아웃할 수 있다.
+        behind = client.delete(uri + "?sequence=1", headers=other)
+        assert behind.status_code == 409 and behind.json()["sequence"] == 4
+        assert client.delete(uri + "?sequence=5", headers=other).status_code == 204
+        assert registered() == [0, 0]
+        assert register(other, sequence=6) == 204
         for wrong in (0, 2**53):
             assert register(other, sequence=wrong) == 422
             assert client.delete(f"{uri}?sequence={wrong}", headers=other).status_code == 422

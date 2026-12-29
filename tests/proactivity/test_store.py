@@ -104,6 +104,30 @@ def test_registration_sent_before_logout_does_not_revive_the_phone(open_store):
     assert len(store.devices(ME)) == 1
 
 
+def test_app_with_an_old_counter_learns_where_to_continue(open_store):
+    store, device_id = open_store(), uuid4()
+    store.register_device(ME, device_id, phone(sequence=20))
+    # 백업을 복원해 순번이 10으로 돌아간 앱의 로그아웃과 등록
+    with pytest.raises(OutdatedRequest) as behind:
+        store.unregister_device(ME, device_id, 11)
+    assert behind.value.sequence == 20
+    assert store.unregister_device(ME, device_id, behind.value.sequence + 1)
+    with pytest.raises(OutdatedRequest) as behind:
+        store.register_device(ME, device_id, phone(sequence=12))
+    assert behind.value.sequence == 21
+    store.register_device(ME, device_id, phone(sequence=behind.value.sequence + 1))
+    assert len(store.devices(ME)) == 1
+
+
+def test_stranger_cannot_use_up_the_sequence_of_my_phone(open_store):
+    store, device_id = open_store(), uuid4()
+    store.register_device(ME, device_id, phone(sequence=7))
+    assert not store.unregister_device(OTHER, device_id, 2**53 - 1)
+    store.register_device(ME, device_id, phone("new", sequence=8))
+    assert [device.push_token for device in store.devices(ME)] == ["new"]
+    assert store.unregister_device(ME, device_id, 9)
+
+
 def test_logout_before_the_first_registration_arrives(open_store):
     store, device_id = open_store(), uuid4()
     assert not store.unregister_device(ME, device_id, 2)

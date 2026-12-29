@@ -217,7 +217,11 @@ def _record(row) -> ProposalRecord:
 
 
 class OutdatedRequest(Exception):
-    """같은 기기가 더 나중에 보낸 등록이나 해제를 이미 처리했다."""
+    """같은 기기가 더 나중에 보낸 등록이나 해제를 이미 처리했다. sequence는 그 요청의 순번이다."""
+
+    def __init__(self, sequence: int):
+        super().__init__(sequence)
+        self.sequence = sequence
 
 
 class Store:
@@ -263,6 +267,11 @@ class Store:
     def unregister_device(self, scope: Scope, device_id: UUID, sequence: int | None = None) -> bool:
         """토큰까지 지운다. 본인의 기기가 아니거나 이미 없으면 False를 돌려준다."""
         mine = sa.and_(_owned(devices, scope), devices.c.device_id == device_id)
+        others = sa.and_(~_owned(devices, scope), devices.c.device_id == device_id)
+        with self._engine.connect() as conn:
+            # 다른 사람이 큰 순번을 보내 주인의 등록과 해제를 막지 못하게 한다.
+            if conn.scalar(sa.select(devices.c.device_id).where(others)) is not None:
+                return False
         order = self._in_order(device_id, sequence, removing=True)
         with order, self._engine.begin() as conn:
             return conn.execute(devices.delete().where(mine)).rowcount == 1
@@ -440,8 +449,9 @@ class Store:
         with self._ordering:
             # 순번이 같으면 해제를 나중 요청으로 본다.
             order = (sequence, removing)
-            if order < self._orders.get(device_id, order):
-                raise OutdatedRequest
+            latest = self._orders.get(device_id, order)
+            if order < latest:
+                raise OutdatedRequest(latest[0])
             yield
             # 저장하지 못한 요청은 기억하지 않는다.
             self._orders.pop(device_id, None)
