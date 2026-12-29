@@ -32,8 +32,8 @@ def auto(client, monkeypatch):
     monkeypatch.delenv("HEARTS_MEMORY", raising=False)
 
 
-def execute(client, prompt):
-    job = client.post("/runs", json={"message": prompt})
+def execute(client, prompt, **options):
+    job = client.post("/runs", json={"message": prompt, **options})
     assert job.status_code == 202
     path = "/runs/" + job.json()["run_id"]
     events = client.get(path + "/events").text
@@ -41,6 +41,15 @@ def execute(client, prompt):
     assert result == client.get(path).json()
     assert result["status"] == "completed"
     return result
+
+
+def _empty_extraction():
+    return response(call("Extraction", remember=[], forget=[], asked=False))
+
+
+def _assert_single_memory_load(run_logs):
+    reads = [r for r in run_logs() if r["stage"] == "memory_load" and r["status"] == "completed"]
+    assert len(reads) == 1
 
 
 @pytest.mark.parametrize(
@@ -326,7 +335,7 @@ def test_mixed_or_ambiguous_request_uses_memory_once(client, api, monkeypatch, r
     sent, replies = api
     replies.extend(
         [
-            response(call("Extraction", remember=[], forget=[], asked=False)),
+            _empty_extraction(),
             response(message("모델 답변"), model=LUNA),
         ]
     )
@@ -334,8 +343,7 @@ def test_mixed_or_ambiguous_request_uses_memory_once(client, api, monkeypatch, r
     assert result["message"] == "모델 답변"
     assert [r["model"] for r in sent] == [TERRA, LUNA]
     assert [r["role"] for r in result["summary"]["bedrock"]["roles"]] == ["memory_extract", "chat"]
-    reads = [r for r in run_logs() if r["stage"] == "memory_load" and r["status"] == "completed"]
-    assert len(reads) == 1
+    _assert_single_memory_load(run_logs)
 
 
 @pytest.mark.parametrize("voice", [False, True])
@@ -360,16 +368,19 @@ def test_calculation_stops_on_memory_read_error(client, api, monkeypatch, eleven
 
 
 @pytest.mark.parametrize(
-    ("prompt", "own"),
+    ("prompt", "own", "expected_calls"),
     [
-        ("안녕하세요", True),
-        ("2+3", False),
-        ("안녕하세요, 오늘 일정도 알려 줘", None),
-        ("오늘 내 일정을 알려줘.", None),
+        ("안녕하세요", True, []),
+        ("2+3", False, ["Selection"]),
+        ("17 × 0 = ?", True, []),
+        ("1588-1234", True, ["Extraction"]),
+        ("안녕하세요, 오늘 일정도 알려 줘", None, ["Extraction"]),
+        ("오늘 내 일정을 알려줘.", None, ["Extraction"]),
+        ("감사합니다. 전에 한 말은 잊어 줘", False, ["Extraction", "Selection"]),
     ],
 )
 def test_voice_keeps_memory_and_model_routing(
-    monkeypatch, reopen, elevenlabs, run_logs, prompt, own
+    monkeypatch, reopen, elevenlabs, run_logs, prompt, own, expected_calls
 ):
     monkeypatch.setenv("HEARTS_MEMORY", "1")
     memory_calls, decisions = [], []
@@ -382,7 +393,7 @@ def test_voice_keeps_memory_and_model_routing(
             if name == "Selection":
                 reply = response(call(name, ids=[]))
             else:
-                reply = response(call(name, remember=[], forget=[], asked=False))
+                reply = _empty_extraction()
         else:
             decisions.append(json.dumps(body["input"], ensure_ascii=False))
             reply = response(call("ask_user", question="어떻게 답할까요?", options=[]), model=LUNA)
@@ -400,7 +411,7 @@ def test_voice_keeps_memory_and_model_routing(
             assert run.worker is not None
             await run.worker
             assert run.view().status == "waiting_clarification"
-            assert sorted(memory_calls) == ["Extraction"] + (["Selection"] if own is False else [])
+            assert sorted(memory_calls) == expected_calls
             assert len(decisions) == 1 and prompt in decisions[0]
             if own is not None:
                 assert (text in decisions[0]) is own
@@ -409,8 +420,36 @@ def test_voice_keeps_memory_and_model_routing(
 
     with mock_openai(monkeypatch, send):
         asyncio.run(scenario())
-    reads = [r for r in run_logs() if r["stage"] == "memory_load" and r["status"] == "completed"]
-    assert len(reads) == 1
+    _assert_single_memory_load(run_logs)
+
+
+@pytest.mark.parametrize(
+    ("reply", "extract"),
+    [
+        ("감사합니다!", False),
+        ("반가워요~", False),
+        ("1588-1234", True),
+        ("2+3", True),
+        ("고마워요. 그 번호는 잊어 줘", True),
+    ],
+)
+def test_follow_up_keeps_the_offer_for_the_answer_only(client, api, monkeypatch, reply, extract):
+    sent, replies = api
+    offer = "숙소에 전화해서 확인해 드릴까요?"
+    replies.append(response(message(offer), model=LUNA))
+    first = execute(client, "밤늦게 도착해도 되나?")
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    if extract:
+        replies.append(_empty_extraction())
+    replies.append(response(message("앞말을 보고 답했습니다."), model=LUNA))
+    result = execute(client, reply, previous_run_id=first["run_id"])
+    assert result["message"] == "앞말을 보고 답했습니다."
+    assert len(sent) == 2 + int(extract)
+    if extract:
+        assert sent[1]["tools"][0]["name"] == "Extraction"
+        assert offer not in json.dumps(sent[1]["input"], ensure_ascii=False)
+    answer = json.dumps(sent[-1]["input"], ensure_ascii=False)
+    assert offer in answer and reply in answer
 
 
 @pytest.mark.parametrize("suspend", [False, True])
@@ -458,7 +497,7 @@ def test_interrupted_memory_read_does_not_shortcut_after_restore(api, monkeypatc
     sent, replies = api
     replies.extend(
         [
-            response(call("Extraction", remember=[], forget=[], asked=False)),
+            _empty_extraction(),
             response(message("복원 후 답변"), model=LUNA),
         ]
     )
@@ -553,7 +592,7 @@ def _assert_extraction_before_chat(
     sent, replies = api
     replies.extend(
         [
-            response(call("Extraction", remember=[], forget=[], asked=False)),
+            _empty_extraction(),
             response(message(answer), model=LUNA),
         ]
     )
@@ -705,7 +744,7 @@ def test_partial_result_requires_another_turn(client, api, monkeypatch):
 
 
 def test_local_expression_is_exact_and_approval_is_not_shortcut():
-    assert calculate("10 - 13") == "-3"
+    assert calculate("10 - 13") == ("-3", "-")
     for goal in ("2+3 후 전화해", "2+3+4", "2**3", "1000000000000+1", "2/0"):
         assert calculate(goal) is None
     with pytest.raises(ValueError, match="일반 조회"):

@@ -23,17 +23,18 @@ _LOOKUP = re.compile(
 )
 
 
-def calculate(goal: str) -> str | None:
-    """정수 두 개와 연산자 하나만 허용한다. 임의 표현식이나 자연어를 평가하지 않는다."""
+def calculate(goal: str) -> tuple[str, str] | None:
+    """정수 두 개와 연산자 하나만 허용한다. 답과 원래 연산자를 돌려준다."""
     match = re.fullmatch(r"([0-9]{1,12})\s*([+*×-])\s*([0-9]{1,12})\s*(?:=\s*)?\??", goal.strip())
     if not match:
         return None
     operations = {"+": operator.add, "-": operator.sub, "*": operator.mul, "×": operator.mul}
-    return str(operations[match[2]](int(match[1]), int(match[3])))
+    left, op, right = match.groups()
+    return str(operations[op](int(left), int(right))), op
 
 
-def local_answer(goal: str) -> str | None:
-    """검색을 생략할 수 있는 말보다 좁게, 요청이나 사실이 없는 한마디만 허용한다."""
+def greeting_reply(goal: str) -> str | None:
+    """다른 말이 섞이지 않은 인사나 감사 한마디만 받는다."""
     match goal.strip().rstrip(".!~"):
         case "안녕하세요" | "안녕하십니까":
             return "안녕하세요! 무엇을 도와드릴까요?"
@@ -41,7 +42,7 @@ def local_answer(goal: str) -> str | None:
             return "저도 반가워요!"
         case "감사합니다" | "고마워요" | "고맙습니다":
             return "천만에요!"
-    return calculate(goal)
+    return None
 
 
 def next_turn(

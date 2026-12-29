@@ -29,9 +29,14 @@ def both(**fields):
     return model(remember=[said(SEAT), said(FOOD)], **fields)
 
 
-def receive(server, request_id, *, owner=None, goal=MESSAGE):
+def receive(server, request_id, *, owner=None, goal=MESSAGE, continues=False):
     return runs.Run(
-        goal, "bedrock", owner or server.owner, storage=server.storage, request_id=request_id
+        goal,
+        "bedrock",
+        owner or server.owner,
+        storage=server.storage,
+        request_id=request_id,
+        continues=continues,
     )
 
 
@@ -109,15 +114,18 @@ def test_resent_message_is_received_once(server, monkeypatch, later, deleted):
 
 
 @pytest.mark.parametrize("memories", [[], [X, Y]], ids=["empty", "selection-failed"])
-def test_resent_question_is_recognized_without_extraction(server, memories):
-    """고를 기억이 없거나 고르기에 실패해도 질문을 받은 표시는 남는다."""
+@pytest.mark.parametrize(
+    ("goal", "continues"), [("내가 뭐라고 했지?", False), ("고맙습니다", True)]
+)
+def test_resent_question_is_recognized_without_extraction(server, memories, goal, continues):
+    """앞말을 찾지 못해도, 고를 기억이 없거나 고르기에 실패해도 접수 표시는 남는다."""
 
     async def scenario():
-        request_id, goal = uuid4(), "내가 뭐라고 했지?"
+        request_id = uuid4()
         async with server.open():
             await seed(server.storage.store, server.owner, *memories)
             first = server.use(model(broken="Selection"))
-            run = receive(server, request_id, goal=goal)
+            run = receive(server, request_id, goal=goal, continues=continues)
             result = await finish(run)
             assert first.count("Extraction") == 0 and run.memory_note == ""
             if memories:
@@ -129,7 +137,7 @@ def test_resent_question_is_recognized_without_extraction(server, memories):
                 assert result.status == TaskStatus.COMPLETED
         async with server.open():
             again = server.use(model(remember=[said(goal)]))
-            retry = receive(server, request_id, goal=goal)
+            retry = receive(server, request_id, goal=goal, continues=continues)
             assert (await finish(retry)).status == TaskStatus.COMPLETED
             assert again.count("Extraction") == 0
             (answer,) = [text for step, text in again.full if step == ""]
