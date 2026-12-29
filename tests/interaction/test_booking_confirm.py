@@ -351,6 +351,34 @@ def test_confirm_is_supported_only_for_a_listed_number(listed, contacts, support
     assert not case.fake.events
 
 
+def test_waiting_continues_until_the_call_id_makes_the_report_readable(monkeypatch):
+    monkeypatch.setattr(phone_module, "POLL_SECONDS", 0.01)
+    case = Confirmation()
+    status = case.client.get_call_status
+    asked = []
+
+    async def late_id(group, request_id):
+        # 종료 상태가 먼저 오고 통화 기록 ID는 두 번 더 물은 뒤에 온다.
+        asked.append(request_id)
+        receipt = await status(group, request_id)
+        done = len(asked) > 3
+        return receipt.model_copy(
+            update={"status": "COMPLETED", "callHistoryId": "history" if done else None}
+        )
+
+    monkeypatch.setattr(case.client, "get_call_status", late_id)
+
+    async def scenario():
+        async with case.dialled() as (record, send):
+            record.receipt = record.receipt.model_copy(update={"callHistoryId": None})
+            assert await send(case.body()) == 200
+            await case.service.wait_report(case.action.operation_id)
+            assert record.receipt.callHistoryId == record.history_id == "history"
+
+    _run(scenario)
+    assert not case.fake.dials
+
+
 @pytest.mark.parametrize("ending", ["reported", "silent", "NO_ANSWER", "too-long", "gone"])
 def test_waiting_for_the_report_only_reads_the_same_call(monkeypatch, ending):
     monkeypatch.setattr(phone_module, "POLL_SECONDS", 0.01)
