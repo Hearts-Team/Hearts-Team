@@ -426,8 +426,7 @@ def test_a_contact_saved_halfway_is_finished_later(proxy, live, api, monkeypatch
         filled = contact(period(at + timedelta(hours=3)), ends_at=ends)
         uri = f"/api/proposals/{pid}"
         monkeypatch.setattr(BookingStore, "expire_proposal", once)
-        with pytest.raises(sa.exc.OperationalError):
-            client.put(uri, headers=owner, json=filled)
+        assert client.put(uri, headers=owner, json=filled).status_code == 503
         client.portal.call(client.app_state["booking"].review_due)
         ready = client.put(uri, headers=owner, json=filled)
         assert ready.status_code == 200, ready.text
