@@ -138,6 +138,8 @@ async def match(
     candidates: Sequence[Candidate],
     model: BaseChatModel | None,
     sleep: Sleep = asyncio.sleep,
+    *,
+    role: ModelRole = ModelRole.MAIL_GROUP,
 ) -> Match | UnknownReason:
     """새 소식이 이어지는 사건을 고른다. case는 candidates의 1부터 센 순서다.
 
@@ -145,9 +147,7 @@ async def match(
     """
     cases = "\n".join(_describe(n, c) for n, c in enumerate(candidates, 1)) or "(없음)"
     human = f"<사건들>\n{cases}\n</사건들>\n<소식>\n{_line(new)}\n</소식>"
-    answer = await ask(
-        model, Match, [("system", RULES), ("human", human)], sleep, role=ModelRole.MAIL_GROUP
-    )
+    answer = await ask(model, Match, [("system", RULES), ("human", human)], sleep, role=role)
     if isinstance(answer, Match) and answer.verdict != "new":
         if not 1 <= answer.case <= len(candidates):
             return UnknownReason.BAD_FORMAT
