@@ -4,6 +4,7 @@ import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 from langchain_core.language_models import BaseChatModel
@@ -132,6 +133,22 @@ def test_only_identical_evidence_is_merged_without_renumbering(task):
 
     assert [m["id"] for m in model.seen] == [1, 3, 4, 5, 6, 7]
     assert context.memories == [MINSU, other_source, temporary, opposite, SPICY, SPICY]
+
+
+def test_repeated_wall_time_keeps_both_expiries_but_not_the_same_instant_twice(task):
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/New_York"))
+    second = first.replace(fold=1)
+    records = [
+        MINSU.model_copy(update={"expires_at": at}) for at in (first, second, first.astimezone(UTC))
+    ]
+    model = ScriptedModel(ids=[1, 2, 3])
+    now = datetime(2026, 11, 1, 5, 29, tzinfo=UTC)
+    context = asyncio.run(build_context(task, records, model, now=now))
+    assert [m["id"] for m in model.seen] == [1, 2]
+    assert [m.expires_at.astimezone(UTC) for m in context.memories] == [
+        now + timedelta(minutes=1),
+        now + timedelta(minutes=61),
+    ]
 
 
 def test_duplicate_own_records_count_toward_the_limit_before_dedup(task):

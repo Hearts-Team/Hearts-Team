@@ -2,6 +2,7 @@
 
 from collections import Counter
 from collections.abc import Iterable, Sequence
+from datetime import UTC
 
 from app.contracts import Context, Memory, Scope
 
@@ -20,7 +21,9 @@ def distinct_positions(
     for i in positions:
         m = records[i]
         if not (keep_own and m.about_user):
-            key = (m.source, m.text, m.about_user, m.expires_at)
+            # 서머타임이 끝나는 날 같은 현지 시각이 두 번 올 수 있다.
+            expires = m.expires_at.astimezone(UTC) if m.expires_at is not None else None
+            key = (m.source, m.text, m.about_user, expires)
             if key in seen:
                 continue
             seen.add(key)
