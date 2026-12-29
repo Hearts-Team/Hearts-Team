@@ -106,6 +106,23 @@ def test_last_contact_read_can_still_abort_dispatch(stop):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    "code,reason",
+    [
+        ("not_found", "target_changed"),
+        ("revoked", "target_changed"),
+        ("unavailable", "unsupported"),
+        ("incomplete", "unsupported"),
+    ],
+)
+def test_only_a_changed_source_is_told_as_a_changed_target(code, reason):
+    case = Inquiry()
+    case.scene.resources.resolve_contact.side_effect = ResourceReadError(code)
+    evidence = asyncio.run(case.dial())
+    assert (evidence.dispatch, evidence.reason) == ("not_sent", reason)
+    assert not case.fake.dials
+
+
 def test_lost_dial_receipt_does_not_grant_another_send():
     case = Inquiry()
     case.fake.timeout = True
