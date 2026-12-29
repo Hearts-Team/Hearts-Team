@@ -771,7 +771,9 @@ def list_priorities(
     for failed, calls, step in sorted(failing, key=lambda item: -item[0]):
         yield point(step, f"실패율 {percent(failed / calls)}({calls:,}건 중 {failed:,}건)")
 
-    longest = max(steps, key=lambda s: s.share or 0, default=None)
+    # 몇 건뿐인 단계의 비중은 병목이 아니라 그동안 무엇을 썼는지를 나타낸다.
+    enough = [step for step in steps if (step.calls or 0) >= SIDE]
+    longest = max(enough, key=lambda s: s.share or 0, default=None)
     if longest and longest.share and longest.share >= 0.2:
         # 실행 전체의 자체 시간은 어느 단계에도 기록하지 않은 구간이다.
         name = "단계로 나뉘지 않은 시간이 전체" if longest.step == "task" else "전체 작업 시간"
