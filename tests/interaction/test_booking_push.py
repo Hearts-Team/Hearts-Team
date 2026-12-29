@@ -16,6 +16,7 @@ from psycopg import OperationalError
 from app.contracts import PushNotification
 from app.interaction import apns
 from app.interaction.apns import APNs
+from app.interaction.push_failure import InvalidDevice, SendFailed
 from app.proactivity.booking_store import BookingStore
 from app.runtime.check_store import CheckConflict, CheckCorrupt
 
@@ -49,6 +50,14 @@ def notice():
     return PushNotification(
         kind="proposal", reference_id=uuid4(), expires_at=datetime.now(UTC) + timedelta(hours=2)
     )
+
+
+async def refused(sending):
+    """토큰을 지우는 InvalidDevice도 SendFailed에 속하므로 종류까지 확인한다."""
+    with pytest.raises(SendFailed) as failure:
+        await sending
+    assert type(failure.value) is SendFailed
+    return failure.value.status, failure.value.code
 
 
 def test_apns_requires_complete_valid_settings(configured, monkeypatch):
@@ -87,11 +96,11 @@ def test_production_signed_reference_and_token_reuse(configured, monkeypatch, ca
         nonlocal now
         sender = APNs.from_env(transport=httpx.MockTransport(respond))
         try:
-            assert await sender.send(TOKEN, push)
+            await sender.send(TOKEN, push)
             now += 60
-            assert await sender.send(TOKEN, push)
+            await sender.send(TOKEN, push)
             now += 45 * 60
-            assert await sender.send(TOKEN, push)
+            await sender.send(TOKEN, push)
         finally:
             await sender.close()
 
@@ -120,16 +129,16 @@ def test_apns_does_not_follow_redirects_or_claim_delivery(configured, status, ca
         sender = APNs.from_env(transport=httpx.MockTransport(respond))
         try:
             for token in ("", TOKEN + "f", TOKEN + "/other", TOKEN + "?test"):
-                assert not await sender.send(token, notice())
+                assert await refused(sender.send(token, notice())) == (None, "token_format")
             expired = notice().model_copy(
                 update={"expires_at": datetime.now(UTC) - timedelta(days=1)}
             )
-            assert not await sender.send(TOKEN, expired)
+            assert await refused(sender.send(TOKEN, expired)) == (None, "expired")
             if status is None:
                 with pytest.raises(TimeoutError):
                     await sender.send(TOKEN, notice())
             else:
-                assert not await sender.send(TOKEN, notice())
+                assert await refused(sender.send(TOKEN, notice())) == (status, "other")
         finally:
             await sender.close()
 
@@ -140,8 +149,6 @@ def test_apns_does_not_follow_redirects_or_claim_delivery(configured, status, ca
 
 @pytest.mark.parametrize("status", [400, 410])
 def test_permanent_token_rejection(configured, status):
-    from app.interaction.apns import InvalidDevice
-
     async def run():
         def reject(_):
             return httpx.Response(status, json={"reason": "BadDeviceToken"})
@@ -161,7 +168,6 @@ def test_outbox_restores_each_device_and_only_retries_failed_delivery(tmp_path):
 
     from app.contracts import DeviceRegistration, Scope
     from app.contracts.proactivity import HandoffKey
-    from app.interaction.apns import InvalidDevice
     from app.interaction.booking_outbox import BookingOutbox
     from app.proactivity.store import metadata
 
@@ -184,9 +190,8 @@ def test_outbox_restores_each_device_and_only_retries_failed_delivery(tmp_path):
             assert notification == push
             if token == "cd" * 32:
                 if calls.count(token) == 1:
-                    return False
+                    raise SendFailed(503, "ServiceUnavailable")
                 raise InvalidDevice
-            return True
 
     async def run():
         out = BookingOutbox(store, engine, {"ios": Sender()})
@@ -223,7 +228,7 @@ def test_apns_sandbox_is_explicit(configured, monkeypatch):
 
         sender = APNs.from_env(transport=httpx.MockTransport(respond))
         try:
-            assert await sender.send(TOKEN, notice())
+            await sender.send(TOKEN, notice())
         finally:
             await sender.close()
 
@@ -238,7 +243,7 @@ def test_android_uses_project_and_short_lived_credentials(tmp_path, monkeypatch,
 
     from cryptography.hazmat.primitives.asymmetric import rsa
 
-    from app.interaction.fcm import FCM, SCOPE, TOKEN_URL, InvalidDevice
+    from app.interaction.fcm import FCM, SCOPE, TOKEN_URL
 
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     path = tmp_path / "fcm-test.json"
@@ -301,11 +306,12 @@ def test_android_uses_project_and_short_lived_credentials(tmp_path, monkeypatch,
     async def run():
         client = FCM.from_env(transport=httpx.MockTransport(respond))
         try:
-            assert not await client.send("", push)
-            assert await client.send(token, push)
-            assert not await client.send(token, push)
-            assert not await client.send(token, push)
-            assert not await client.send(token, push)
+            assert await refused(client.send("", push)) == (None, "token_format")
+            expired = push.model_copy(update={"expires_at": datetime.now(UTC) - timedelta(days=1)})
+            assert await refused(client.send(token, expired)) == (None, "expired")
+            await client.send(token, push)
+            for answer in ((401, "other"), (404, "NOT_FOUND"), (307, "other")):
+                assert await refused(client.send(token, push)) == answer
             with pytest.raises(TimeoutError):
                 await client.send(token, push)
             with pytest.raises(InvalidDevice):
@@ -320,6 +326,109 @@ def test_android_uses_project_and_short_lived_credentials(tmp_path, monkeypatch,
     path.write_text("{}")
     with pytest.raises(ValueError):
         FCM.from_env()
+
+
+APPLE, GOOGLE, OAUTH = "api.push.apple.com", "fcm.googleapis.com", "oauth2.googleapis.com"
+LEAK = "sensitive echo"
+
+
+@pytest.mark.parametrize(
+    "host,answer,logged",
+    [
+        (
+            APPLE,
+            (403, {"reason": "InvalidProviderToken"}),
+            "HTTP 403, InvalidProviderToken), 처리: retry",
+        ),
+        (APPLE, (410, {"reason": "Unregistered"}), "HTTP 410, Unregistered), 처리: invalid"),
+        (APPLE, (503, {"reason": LEAK + TOKEN}), "HTTP 503, other), 처리: retry"),
+        (APPLE, (500, [LEAK]), "HTTP 500, other), 처리: retry"),
+        (APPLE, httpx.ConnectError(LEAK), "HTTP -, network), 처리: retry"),
+        (APPLE, httpx.ReadTimeout(LEAK), "HTTP -, timeout), 처리: unknown"),
+        (
+            GOOGLE,
+            (
+                403,
+                {
+                    "error": {
+                        "status": "PERMISSION_DENIED",
+                        "message": LEAK,
+                        "details": [{"reason": LEAK}, {"errorCode": "SENDER_ID_MISMATCH"}],
+                    }
+                },
+            ),
+            "HTTP 403, SENDER_ID_MISMATCH), 처리: retry",
+        ),
+        (
+            GOOGLE,
+            (404, {"error": {"details": [{"errorCode": "UNREGISTERED"}]}}),
+            "HTTP 404, UNREGISTERED), 처리: invalid",
+        ),
+        (
+            GOOGLE,
+            (503, {"error": {"status": "UNAVAILABLE", "details": [{"errorCode": LEAK}]}}),
+            "HTTP 503, UNAVAILABLE), 처리: retry",
+        ),
+        (GOOGLE, (200, {"result": LEAK}), "HTTP 200, bad_response), 처리: retry"),
+        (
+            OAUTH,
+            (400, {"error": "invalid_grant", "error_description": LEAK}),
+            "HTTP 400, invalid_grant), 처리: retry",
+        ),
+        (OAUTH, (400, {"error": LEAK}), "HTTP 400, other), 처리: retry"),
+    ],
+)
+def test_failure_reason_is_logged_without_private_values(tmp_path, caplog, host, answer, logged):
+    import sqlalchemy as sa
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from app.contracts import DeviceRegistration, Scope
+    from app.interaction.booking_outbox import BookingOutbox
+    from app.interaction.fcm import FCM
+    from app.proactivity.store import metadata
+
+    for name in ("app", "httpx"):
+        caplog.set_level(logging.DEBUG, logger=name)
+    engine = sa.create_engine("sqlite:///" + str(tmp_path / "reason.db"))
+    metadata.create_all(engine)
+    store = BookingStore(engine)
+    owner, device = Scope(user_id=uuid4(), assistant_id=uuid4()), uuid4()
+    push = notice().model_copy(update={"kind": "result"})
+
+    def respond(request):
+        if request.url.host != host:
+            return httpx.Response(200, json={"access_token": "test-access", "expires_in": 3600})
+        if isinstance(answer, Exception):
+            raise answer
+        status, body = answer
+        return httpx.Response(status, json=body)
+
+    transport = httpx.MockTransport(respond)
+    if host == APPLE:
+        platform, key = "ios", ec.generate_private_key(ec.SECP256R1())
+        sender = APNs("DEMO123456", "TEST123456", key, "org.example.hearts", transport=transport)
+    else:
+        platform, key = "android", rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        sender = FCM("hearts-tests", "unit@example.invalid", key, transport=transport)
+
+    async def run():
+        try:
+            await BookingOutbox(store, engine, {platform: sender})._flush()
+        finally:
+            await sender.close()
+
+    try:
+        store.register_device(
+            owner, device, DeviceRegistration(platform=platform, push_token=TOKEN)
+        )
+        store.add_push(owner, push, result_version=1)
+        asyncio.run(run())
+        lines = [r.getMessage() for r in caplog.records if r.name.startswith("app.")]
+        assert lines == [f"푸시 전송 실패 ({platform}, {logged}"]
+        private = (LEAK, TOKEN, "test-access", owner.user_id, device, push.reference_id)
+        assert not [value for value in private if str(value) in caplog.text]
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize(
