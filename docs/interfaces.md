@@ -369,11 +369,12 @@ result = await runtime.run(task, on_event=events.append)
 | 브라우저가 자료를 얻지 못했거나 검색 서비스가 실패를 반환함 | `tool_completed` | `failed` |
 | 전화로 예약이 확정됨(`CONFIRMED`) 또는 문의에 답을 받음(`ANSWERED`) | `tool_completed` | `succeeded` |
 | 상대가 대안을 제시하거나 추가 확인을 요청함(`ALTERNATIVE`, `NEEDS_USER`) | `tool_completed` | `partial` |
-| 상대가 거절함(`DECLINED`) 또는 전화를 받지 않음 | `tool_completed` | `failed` |
-| 통화 종료 후 보고가 없거나 결과가 `UNKNOWN`임 | `tool_completed` | `unknown` |
+| 정상 종료 후 상대가 거절함(`DECLINED`) 또는 보고 없이 전화를 받지 않음 | `tool_completed` | `failed` |
+| 정상 종료 후 보고가 없거나 결과가 `UNKNOWN`임 | `tool_completed` | `unknown` |
+| 같은 통화의 보고는 있지만 종료 상태가 실패·취소 등으로 보고와 어긋남 | `tool_completed` | `unknown` |
 | 도구 실행 중 예외가 발생하거나 실행이 취소됨 | `tool_failed` 또는 `tool_cancelled` | `unknown` |
 
-예약 확정은 전화 결과의 `data.outcome`이 `CONFIRMED`일 때만 안내합니다. 사용자가 발신 전에 승인을 거절하거나 승인 시간이 지나면 도구가 실행되지 않아 도구 이벤트도 없습니다.
+예약 확정은 전화 결과의 `data.outcome`이 `CONFIRMED`일 때만 안내합니다. [종료 상태와 보고가 다르면](kat-calls.md) `data.status`는 실제 통화 상태를 유지하고 `data.outcome`은 `UNKNOWN`입니다. 사용자가 발신 전에 승인을 거절하거나 승인 시간이 지나면 도구가 실행되지 않아 도구 이벤트도 없습니다.
 
 ## 채팅 위젯
 
