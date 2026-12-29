@@ -132,7 +132,7 @@ def _owner(scope: Scope) -> str:
     return f"{scope.user_id}:{scope.assistant_id}:{scope.account_id}"
 
 
-def _entry_key(identity: _Identity | ClosedCheck, step: ApprovedStep) -> str:
+def _entry_key(identity: _Identity, step: ApprovedStep) -> str:
     if (
         step.grant.owner != identity.scope
         or step.grant.run_id != identity.run_id

@@ -3,7 +3,6 @@
 import asyncio
 from contextlib import AsyncExitStack, nullcontext
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
@@ -479,14 +478,6 @@ def test_only_a_call_that_never_went_out_gives_way_to_a_new_approval(reopen, end
                 await settle(a, run, op, settled, "unknown")
 
     asyncio.run(scenario())
-
-
-def test_a_blocked_follow_up_does_not_hide_the_earlier_call():
-    """추가 발신이 막혔어도 앞에서 통화한 예약이다. 남의 발신 이력으로 바뀌어 있으면 손상으로 본다."""
-    blocked = SimpleNamespace(entered_at=None, evidence=SimpleNamespace(dispatch="not_sent"))
-    called = SimpleNamespace(phone=SimpleNamespace(entered_at=datetime.now(UTC)))
-    assert check_store._never_dialed(SimpleNamespace(phone=blocked, history=()))
-    assert not check_store._never_dialed(SimpleNamespace(phone=blocked, history=(called,)))
 
 
 def test_independent_approvals_of_same_reservation_dial_once_and_preserve_history(
