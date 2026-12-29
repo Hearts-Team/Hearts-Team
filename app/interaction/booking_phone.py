@@ -1,4 +1,4 @@
-"""본인이 저장한 수신처에 승인한 시간만 문의한다. 일반 KAT 대화로 예약 확정을 허용하지 않는다."""
+"""본인이 저장한 수신처에 승인한 시간만 문의한다. 확정은 서버가 허용한 시험 번호에만 맡긴다."""
 
 import asyncio
 import hmac
@@ -34,7 +34,7 @@ from app.contracts.operations import BlockReason, RecheckPolicy, ResourceReadErr
 from app.core.usage import log_phase
 from app.integration.connectors.kat import CallSpec, KatError, normalize
 
-from .phone import CALL_WAIT_SECONDS, Call, ConfirmReport, InquiryState, PhoneService
+from .phone import CALL_WAIT_SECONDS, FINAL, Call, ConfirmReport, InquiryState, PhoneService
 
 
 @dataclass(frozen=True)
@@ -72,15 +72,18 @@ def _facts(action: Action, record: Call) -> dict:
     facts["target_match"] = {"MATCHED": "same", "MISMATCHED": "different", "UNKNOWN": "unknown"}[
         report.booking
     ]
-    if report.outcome != "CONFIRMED":
+    # 보고가 서로 다르거나 통화가 정상으로 끝나지 않았으면 어느 답도 사실로 쓰지 않는다.
+    unsettled = record.conflicting_outcome or record.receipt.status != "COMPLETED"
+    if unsettled:
+        facts |= {"answer": "unknown", "alternatives": ()}
+    if "CONFIRMED" not in (report.outcome, record.conflicting_outcome):
         # 기존 예약이 그대로인지는 보고에 없다. 유지됐다고 하지 않고 모르는 것으로 둔다.
         return facts
     req = ApprovedCall.model_validate(action.arguments).requirements
-    facts |= {
-        "effect": "rescheduled" if req.purpose == "reschedule" else "booked",
-        "start": report.start,
-        "end": report.end,
-    }
+    facts["effect"] = "rescheduled" if req.purpose == "reschedule" else "booked"
+    if not unsettled:
+        # 시각을 비우면 결과 판정이 성사로 보지 않고 예약처에 확인하라고 안내한다.
+        facts |= {"start": report.start, "end": report.end}
     if record.received_at and record.received_at < req.confirm_before:
         # 확정한 순간은 알 수 없다. 기한 전에 보고를 받았다면 확정은 그보다 앞섰다.
         facts["proof"] = DeadlineProof(
@@ -131,11 +134,35 @@ def _conditions(req: CallRequirements) -> str:
     )
 
 
+def _spec(number: str, req: CallRequirements, target: TargetCandidate) -> CallSpec:
+    # 자유 문구, 전화번호 원문, 계정 식별자와 본인 정보는 모델 입력에 사용하지 않는다.
+    if req.mode == "inquire_only":
+        objective = "예약 가능한 시간만 문의합니다."
+        restrictions = "예약 확정·변경·취소와 개인정보 전달 금지"
+    else:
+        restrictions = "conditions 밖의 시간 확정, 예약 취소, 결제와 개인정보 전달 금지"
+        objective = "새 예약 한 건을 잡습니다."
+        if req.purpose == "reschedule":
+            # 상대가 어떤 예약인지 찾으려면 기존 시각이 필요하다. 승인 문구에 알린다고 적는다.
+            start = target.event.window.start.astimezone(ZoneInfo("Asia/Seoul")).isoformat()
+            objective = f"{start}에 시작하는 기존 예약 한 건의 시간을 변경합니다."
+        if req.duration_minutes:
+            objective += f" 소요 시간은 {req.duration_minutes}분입니다."
+    return CallSpec(
+        phone_number=number,
+        objective=objective,
+        conditions=_conditions(req),
+        restrictions=restrictions,
+    )
+
+
 class KatBookingPhone:
     """CheckInputs.phone과 ExecutionProviders.bind에 같은 객체와 그 bind를 연결한다.
 
     inquiry_numbers는 해당 소유자의 제안 원본에서 확인한 수신처만 포함한다.
-    발신 단계에서 통화 중 확정 조건을 강제할 수 없으므로 확정 선택은 지원하지 않는다.
+    통화 중에 승인 범위를 벗어난 확정을 코드로 막을 수는 없다. 그래서 확정은 받는 사람을 아는
+    시험 번호(KatSettings.confirm_numbers)에만 지원하고, 범위는 보고를 받은 뒤 다시 대조한다.
+    목록은 선택지를 만들 때와 발신 직전에 각각 읽는다.
     """
 
     def __init__(
@@ -159,18 +186,48 @@ class KatBookingPhone:
     def _tag(self, number: str) -> bytes:
         return hmac.digest(self._key, number.encode(), "sha256")
 
+    def _can_confirm(self) -> bool:
+        numbers = self.service.client.settings.confirm_numbers if self.service else ()
+        return bool(self._contacts) and self._contacts <= {self._tag(n) for n in numbers}
+
+    def _maybe_booked(self, req: CallRequirements) -> bool:
+        """같은 원본의 다른 제안에서 건 확정 전화가 성사됐거나 결과를 모르는지 확인한다.
+
+        일정 글을 고치면 새 제안이 생겨 같은 예약을 두 번 잡을 수 있다. 통화 기록이 남아 있는
+        동안만 알 수 있다.
+        """
+        for call in self.service.calls.values():
+            action = call.approval.action
+            if call.inquiry is None or call.agent is None or action.scope != self.owner:
+                continue
+            old = ApprovedCall.model_validate(action.arguments).requirements
+            if (
+                old.mode != "confirm_within_limits"
+                or old.service_ref != req.service_ref
+                or old.contact_ref == req.contact_ref
+            ):
+                continue
+            if call.report:
+                # 통화가 끊겼어도 확정했다는 보고가 있으면 예약됐을 수 있다.
+                maybe = call.conflicting_outcome or call.report.outcome in ("CONFIRMED", "UNKNOWN")
+            else:
+                maybe = not (call.receipt and call.receipt.status in FINAL - {"COMPLETED"})
+            if maybe:
+                return True
+        return False
+
     async def assess(self, scope: Scope, requirements: CallRequirements) -> CallSupport:
         if scope != self.owner:
             raise ResourceReadError("not_found")
         settings = self.service.client.settings if self.service else None
         req = requirements
+        confirm = req.mode == "confirm_within_limits"
         if not (
             self._contacts
             and settings
             and settings.result_url
             and settings.result_secret
-            and req.mode == "inquire_only"
-            and req.purpose == "availability"
+            and (not confirm or (self._can_confirm() and not self._maybe_booked(req)))
             and not req.disclosure_fields
             and len(_conditions(req)) <= 600
         ):
@@ -180,10 +237,13 @@ class KatBookingPhone:
         return CallSupport(
             status="supported",
             valid_until=req.dial_before,
-            enforces=("destination", "dial_deadline", "stop", "disclosure", "inquiry_only"),
-            reports=("dispatch", "answer"),
+            enforces=("destination", "dial_deadline", "stop", "disclosure")
+            + (("target", "whole_window", "confirm_deadline") if confirm else ("inquiry_only",)),
+            reports=("dispatch", "answer")
+            + (("target_match", "effect", "interval", "deadline_proof") if confirm else ()),
             recheck=RecheckPolicy(
-                available_until=req.dial_before + timedelta(seconds=CALL_WAIT_SECONDS),
+                available_until=(req.confirm_before or req.dial_before)
+                + timedelta(seconds=CALL_WAIT_SECONDS),
                 min_interval_seconds=2,
                 max_attempts=CALL_WAIT_SECONDS // 2,
             ),
@@ -214,7 +274,7 @@ class KatBookingPhone:
             or action.tool_name != "propose_booking"
             or view.reason == "alternative"
             or previous_report is not None
-            or req.mode != "inquire_only"
+            or (req.mode != "inquire_only" and not self._can_confirm())
             or call.disclosures
             or not resource_id
             or not decided_at <= now < req.dial_before
@@ -280,7 +340,10 @@ class KatBookingPhone:
                 try:
                     budget = (req.dial_before - self.now()).total_seconds()
                     async with asyncio.timeout(min(30, max(0, budget))):
-                        group, channel, agent = await self.service.client.setup(inquiry_only=True)
+                        confirm = req.mode == "confirm_within_limits"
+                        group, channel, agent = await self.service.client.setup(
+                            inquiry_only=not confirm, confirm=confirm
+                        )
                         record.group, record.agent = group, agent
                         await self.service._save(record)
                         destination = await self._destination(binding, req)
@@ -350,13 +413,10 @@ class KatBookingPhone:
             or inspected.checked_at > self.now()
         ):
             return None
-        # 자유 문구, 전화번호 원문, 계정 식별자와 본인 정보는 모델 입력에 사용하지 않는다.
-        return CallSpec(
-            phone_number=number,
-            objective="예약 가능한 시간만 문의합니다.",
-            conditions=_conditions(req),
-            restrictions="예약 확정·변경·취소와 개인정보 전달 금지",
-        ), inspected.valid_until
+        if req.mode != "inquire_only" and not self._can_confirm():
+            # 승인한 뒤 목록에서 빠졌다. 문의로 바꿔 걸지 않고 전화하지 않는다.
+            raise KatError("확정 전화를 허용한 번호가 아닙니다.")
+        return _spec(number, req, target), inspected.valid_until
 
     async def recover(self, action: Action) -> ToolResult:
         if action.scope != self.owner:
@@ -392,8 +452,10 @@ class KatBookingPhone:
                 await self.service._save(record)
                 await self.service._poll(record)
                 receipt = record.receipt
+                # 끊긴 통화라도 확정 전화의 보고가 있으면 예약됐을 수 있다. 미확인으로 묻어 두지 않는다.
+                readable = FINAL if isinstance(record.report, ConfirmReport) else {"COMPLETED"}
                 if (
-                    receipt.status == "COMPLETED"
+                    receipt.status in readable
                     and record.report
                     and receipt.callHistoryId
                     and receipt.callHistoryId == record.history_id

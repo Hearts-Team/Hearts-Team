@@ -3,7 +3,7 @@
 Python 모듈에서 `from app.contracts import Task, Scope` 형태로 가져옵니다.
 Pydantic 모델로 데이터 형식을 검증합니다.
 
-공용 서버는 [본인의 일정](developer-api.md#개인-일정과-마감)을 기준으로 [알림과 제안](notification-contracts.md#앱과-서버의-http-약속)을 접수합니다. [승인과 결과](reusable-actions.md#제안-접수와-복원)는 실행 기록과 연결합니다. [KAT 예약 문의](kat-calls.md#예약-제안에서-가능한-시간만-문의하기)는 사용자가 승인한 시간 문의만 허용합니다. 예약 확정과 캘린더 변경은 [공통 규격 시험](notification-contracts.md#예약-인터페이스와-가상-대역)에서 구분해 다룹니다.
+공용 서버는 [본인의 일정](developer-api.md#개인-일정과-마감)을 기준으로 [알림과 제안](notification-contracts.md#앱과-서버의-http-약속)을 접수합니다. [승인과 결과](reusable-actions.md#제안-접수와-복원)는 실행 기록과 연결합니다. [KAT 예약 문의](kat-calls.md#예약-제안에서-가능한-시간만-문의하기)는 사용자가 승인한 시간 문의만 허용합니다. 예약 확정은 [서버가 허용한 시험 번호](kat-calls.md#시험-번호에만-예약-확정하기)에만 엽니다. 그 밖의 예약 확정과 캘린더 변경은 [공통 규격 시험](notification-contracts.md#예약-인터페이스와-가상-대역)에서 구분해 다룹니다.
 
 다른 업무를 추가할 때는 [어디까지 재사용할지](reusable-actions.md) 먼저 확인합니다. 모델이 선택한 도구를 기존 승인 그래프에서 실행하고, 원본 대조가 필요한 경우 `ResourceActions`로 한 번만 전송합니다.
 
