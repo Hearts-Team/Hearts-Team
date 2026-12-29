@@ -18,7 +18,9 @@ from app.proactivity.booking_store import BookingStore
 from app.proactivity.store import _owned, pushes
 from app.runtime.check_store import CheckConflict, CheckCorrupt
 
-from .apns import InvalidDevice
+from .apns import APNs
+from .fcm import FCM
+from .push_failure import SendFailed
 
 log = logging.getLogger(__name__)
 _SEND_TIMEOUT = 15
@@ -100,6 +102,26 @@ class BookingOutbox:
             )
         return await asyncio.to_thread(self._latest_result, item)
 
+    async def _send(self, sender, device, push, limit) -> str:
+        """시도의 결과를 돌려준다. 접수되지 않았으면 설정 오류와 장애를 구분할 이유를 남긴다."""
+        try:
+            async with asyncio.timeout(limit):
+                await sender.send(device.push_token, push)
+            return "accepted"
+        except SendFailed as exc:
+            failure, outcome = exc, exc.outcome
+        except TimeoutError:
+            failure, outcome = SendFailed(code="timeout"), "unknown"
+        # 토큰, 사용자, 기기, 알림의 식별자는 적지 않는다.
+        log.warning(
+            "푸시 전송 실패 (%s, HTTP %s, %s), 처리: %s",
+            device.platform,
+            failure.status or "-",
+            failure.code,
+            outcome,
+        )
+        return outcome
+
     async def _flush(self):
         for item in await asyncio.to_thread(self.store.unsent_pushes):
             registered = await asyncio.to_thread(self.store.devices, item.scope)
@@ -122,13 +144,9 @@ class BookingOutbox:
                 remaining = (retry_at - datetime.now(UTC)).total_seconds()
                 if remaining <= 0:
                     continue
-                try:
-                    async with asyncio.timeout(min(_SEND_TIMEOUT, remaining)):
-                        accepted = await sender.send(device.push_token, item.push)
-                    outcome = "accepted" if accepted else "retry"
-                except InvalidDevice:
-                    outcome = "invalid"
-                except TimeoutError:
+                limit = min(_SEND_TIMEOUT, remaining)
+                outcome = await self._send(sender, device, item.push, limit)
+                if outcome == "unknown":
                     # 접수 여부를 모르면 다른 워커도 재시도 시각까지 기다린다.
                     continue
                 await asyncio.to_thread(self.store.finish_delivery, item, device, attempt, outcome)
