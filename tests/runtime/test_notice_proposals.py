@@ -712,7 +712,7 @@ def test_the_plan_the_model_calls_the_same_gets_the_contact(proxy, live, api, kn
         owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
         put_event(client, owner, "팀 회의", at - timedelta(minutes=10))
         fields = {"inquiry": inquiry_at(at + timedelta(hours=8))} if known else {}
-        _, _, plan = put_event(client, owner, "치과 예약", at, **fields)
+        uri, _, plan = put_event(client, owner, "치과 예약", at, **fields)
         device = _device(client, owner)
         api[1].extend([reads("치과 진료 예약", starts=at), answer])
         text = f"[시험치과] {spoken(at)} 진료 예약되어 있습니다"
@@ -720,6 +720,14 @@ def test_the_plan_the_model_calls_the_same_gets_the_contact(proxy, live, api, kn
         (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
         (shown,) = offered(client, owner)
         assert shown["message"].endswith("치과 예약이 팀 회의와 겹쳐요.")
+        assert shown["inquiry_needed"]["ends_at"] is False
+        # 지웠다가 같은 이름과 시각으로 다시 적어도, 문자가 부른 이름과 다를 뿐 그 예약이다.
+        gone = client.delete(uri, headers=owner, params={"revision": plan["revision"]})
+        assert gone.status_code == 204
+        _, _, plan = put_event(client, owner, "치과 예약", at, **fields)
+        (shown,) = offered(client, owner)
+        assert shown["proposal_id"] == pid
+        assert shown["inquiry_needed"]["subject"] == "치과 예약"
         assert shown["inquiry_needed"]["ends_at"] is False
         filled = contact(period(at + timedelta(hours=5)))
         ready = client.put(f"/api/proposals/{pid}", headers=owner, json=filled)
