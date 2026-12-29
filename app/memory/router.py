@@ -2,10 +2,11 @@
 
 import asyncio
 from datetime import UTC, datetime
+from typing import Literal
 from uuid import NAMESPACE_OID, UUID, uuid5
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
 
 from app.contracts import Memory, PreferenceAnswer
 from app.core.config import ModelRoutes
@@ -19,6 +20,8 @@ from .personalization import UnknownAnswer, remember_answer
 from .store import SENSITIVE, ConsentRequired, MemoryStore, SensitiveConsent
 
 JUDGE_TIMEOUT = 25
+DISPLAY_LIMIT = 100
+DISPLAY_MAX_BYTES = 1_048_576
 
 # 공용 서버의 프록시는 runs 아래의 경로만 설정을 바꾸지 않고 전달한다.
 router = APIRouter(prefix="/runs/memory", tags=["기억"])
@@ -47,6 +50,19 @@ class SavedMemory(BaseModel):
 
 class SavedMemories(BaseModel):
     items: list[SavedMemory]
+
+
+class DisplayMemory(BaseModel):
+    text: str
+    sensitive: bool
+    expires_at: AwareDatetime | None
+
+
+class DisplayMemories(BaseModel):
+    items: list[DisplayMemory]
+
+
+_DISPLAY_JSON = TypeAdapter(DisplayMemories)
 
 
 def _memories(request: Request) -> MemoryStore:
@@ -84,14 +100,42 @@ def request_usage(request: Request) -> UsageTracker:
 @router.get(
     "",
     summary="내 기억 목록",
-    responses={503: {"description": "기억을 확인하지 못했습니다."}},
+    response_model=SavedMemories | DisplayMemories,
+    responses={
+        406: {"description": "읽기 전용 목록이 1 MiB를 넘습니다."},
+        409: {"description": "읽기 전용 목록이 100건을 넘습니다."},
+        503: {"description": "기억을 확인하지 못했습니다."},
+    },
 )
-async def list_memories(request: Request) -> SavedMemories:
-    """유효한 기억을 최근에 저장한 순서로 모두 반환합니다."""
+async def list_memories(
+    request: Request, view: Literal["full", "display"] = "full"
+) -> SavedMemories | Response:
+    """유효한 기억을 최근에 저장한 순서로 모두 반환합니다.
+
+    view=display는 글, 민감정보 여부, 만료 시각만 반환합니다. 100건이나 1 MiB를 넘으면 목록을 보내지 않습니다.
+    """
     try:
         active = await _memories(request).load_active(at=datetime.now(UTC))
     except Exception:
         raise HTTPException(503, "기억 목록을 불러오지 못했습니다.") from None
+    if view == "display":
+        if len(active) > DISPLAY_LIMIT:
+            raise HTTPException(409, "기억이 많아 한 번에 표시할 수 없습니다.")
+        display = DisplayMemories(
+            items=[
+                DisplayMemory(
+                    text=memory.text,
+                    sensitive=key.startswith(SENSITIVE),
+                    expires_at=memory.expires_at,
+                )
+                for key, memory in reversed(active.items())
+            ]
+        )
+        # 앱이 읽지 못할 응답은 보내지 않는다. 크기를 확인한 바이트를 그대로 보낸다.
+        body = _DISPLAY_JSON.dump_json(display)
+        if len(body) > DISPLAY_MAX_BYTES:
+            raise HTTPException(406, "기억 목록이 커서 한 번에 표시할 수 없습니다.")
+        return Response(body, media_type="application/json")
     return SavedMemories(items=[_saved(key, memory) for key, memory in reversed(active.items())])
 
 
