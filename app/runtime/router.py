@@ -568,6 +568,7 @@ async def begin_run(
     # 자리를 비우면서 앞 실행을 지울 수 있으므로 먼저 읽는다.
     before = runs.get(body.previous_run_id) if body.previous_run_id else None
     previous = None
+    previous_visit = None
     # 모델 제공자를 바꾸면 앞에서 주고받은 말을 새 제공자에 보내지 않는다.
     if (
         before
@@ -589,6 +590,7 @@ async def begin_run(
         ):
             raise HTTPException(409, "앞선 예약 결과를 먼저 확인하세요.")
         previous = before.exchange()
+        previous_visit = before.suggested_visit()
     require_room(runs, checks.pending_count if checks else 0)
     run = Run(
         body.message,
@@ -608,6 +610,7 @@ async def begin_run(
         previous=previous,
         continues=body.previous_run_id is not None,
         previous_run_id=body.previous_run_id,
+        previous_visit=previous_visit,
         chat_round=chat_round,
     )
     if chat_round and body.request_id and chat_reply_hash is not None:
