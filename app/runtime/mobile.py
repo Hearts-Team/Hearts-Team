@@ -171,6 +171,8 @@ class MobileSession:
         screen = turn.screen
         if self.pending is not None or screen.app_key != self.offer.allowed_apps[0]:
             raise conflict()
+        if (screen.image_jpeg is not None) != self.offer.vision:
+            raise conflict()
         if any(
             action not in self.grant.capabilities for e in screen.elements for action in e.actions
         ):
