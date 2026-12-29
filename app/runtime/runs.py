@@ -2850,7 +2850,7 @@ class Run:
                     if self.result is not None or self.expired:
                         return
                 if not self.check.execution.cancelled:
-                    if self.check.execution.suspended_version:
+                    if self._access_hold and self.check.execution.suspended_version:
                         # 복원 보류 중 중지해도 이전 정상 중단 표식은 새 진입 없이 소진한다.
                         await save_execution(
                             self,
@@ -3006,7 +3006,7 @@ async def _inspect_access_group(group: list[Run]) -> None:
         for run in group:
             if run._access_hold and run not in invalid:
                 try:
-                    await resume_proposal(run)
+                    await _resume_authorized_proposal(run)
                 except Exception as exc:
                     # 한 실행의 저장소 장애로 전체 회수 감시가 멈추지 않게 한다.
                     logger.warning("제안 복원 재확인 실패 (%s)", type(exc).__name__)
@@ -3106,9 +3106,6 @@ async def stop_proposal(run: Run, *, revoked: bool = False) -> None:
 
 async def resume_proposal(run: Run) -> bool:
     """자격 조회 장애로 보류한 한 건만 원 기한과 저장 버전으로 다시 검사한다."""
-    lock = run._access_hold
-    if lock is None:
-        return True
     try:
         await run.authorize()
     except AccessUnavailable:
@@ -3116,20 +3113,44 @@ async def resume_proposal(run: Run) -> bool:
     except AccessRevoked:
         await stop_proposal(run, revoked=True)
         return False
+    return await _resume_authorized_proposal(run)
+
+
+async def _resume_authorized_proposal(run: Run) -> bool:
+    lock = run._access_hold
+    if lock is None:
+        return True
     async with lock:
+        checks = run.checks
+        if (
+            run.suspending
+            or run.expired
+            or run._cancellation
+            or run._ending
+            or checks._closing
+            or checks.runs.get(run.id) is not run
+            or run.id in checks.ledger.quarantined
+        ):
+            return False
         if run._access_hold is None:
             return True
-        if run.suspending or run.expired or run._cancellation or run._ending or run.checks._closing:
-            return False
-        checks = run.checks
         body = await checks.ledger.body(run.id)
         if body is None:
             await run.retained()
             return False
         try:
+            if not await checks.ledger.verify_history(run.id, body):
+                await run.retained()
+                return False
             saved = RunRecord.model_validate(body)
             saved.validate_check()
-            if saved.check != run.check or saved.view_version != run.view_version:
+            if (
+                saved.check != run.check
+                or saved.view_version != run.view_version
+                or saved.waiting != run.waiting
+                or saved.approval != run.approval
+                or saved.clarification != run.clarification
+            ):
                 raise CheckConflict
             if not await _restore_proposal(run, checks, read_deadline()):
                 return False

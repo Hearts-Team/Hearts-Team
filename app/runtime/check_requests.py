@@ -783,9 +783,10 @@ class CheckRequests:
             # 구독 행이 없는 서버의 알림 처리에는 활성 여부만 적용한다.
             if current_access() is not None and run.access != current_access():
                 continue
-            if run._access_hold and not await resume_proposal(run):
-                continue
-            if run.access:
+            if run._access_hold:
+                if not await resume_proposal(run):
+                    continue
+            elif run.access:
                 try:
                     await run.authorize()
                 except (AccessRevoked, AccessUnavailable):
