@@ -221,7 +221,7 @@ uv run python -m tools.runtime_benchmark --checks --case preapproval_stop
 [CheckProviders](../app/runtime/check_requests.py)의 `delivery`는 `execution`과 별도로 지정한다. 생략해도 결과를 조회할 수 있다. [CheckDelivery](../app/runtime/check_delivery.py)는 저장된 현재 승인, 종료 결과, 원래 제안의 해결 요청을 각각 처리한다. [알림 인계 대역](../tests/runtime/test_check_delivery.py)으로 서버의 접수 처리를 확인하며 실제 기기에는 푸시를 보내지 않는다.
 
 - `delivery=DeliveryProviders(handoff=handoff, resolve=resolve)`에서 `handoff`는 `NotificationHandoff` 대역, `resolve(scope, proposal_id)`는 비동기 함수다. 해결 응답이 불명확하고 접수 여부를 확인할 `resolved` 함수가 없으면 재호출을 보류한다.
-- `delivery=DeliveryProviders.with_store(handoff=handoff, store=store)`는 [Proactivity 저장소](../app/proactivity/store.py)의 `get_proposal`로 원래 제안을 대조하고 `resolve_proposal`로 해당 제안만 해결한다. 이미 해결됐다면 다시 처리하지 않는다. 알림 인계 실패로 해결 여부나 공개 결과가 바뀌지 않는다. [재안내와 결과 알림 규칙](notification-contracts.md#재안내와-결과-알림)을 따른다.
+- `delivery=DeliveryProviders.with_store(handoff=handoff, store=store)`는 [Proactivity 저장소](../app/proactivity/store.py)의 `get_proposal`로 원래 제안을 대조하고 `resolve_proposal`로 해당 제안만 해결한다. 이미 해결됐다면 다시 처리하지 않는다. 승인하기 전에 끝난 확인에는 `release_proposal`로 보류를 푼다. 풀기는 종료 기록에 따로 적지 않고 종료 사유에서 매번 판단하며, 응답을 잃으면 같은 요청을 다시 보낸다. 알림 인계 실패로 해결 여부나 공개 결과가 바뀌지 않는다. [재안내와 결과 알림 규칙](notification-contracts.md#재안내와-결과-알림)을 따른다.
 
 ## 제공자를 연결하는 예
 

@@ -17,7 +17,7 @@ from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import HandoffKey, HandoffStatus, StaleProblem
 from app.proactivity.store import Store
 
-from .check_results import project_result
+from .check_results import left_undone, project_result
 from .check_state import ClosedCheck
 from .checkpoint import RUNS
 
@@ -36,6 +36,8 @@ class DeliveryProviders:
     handoff: NotificationHandoff
     resolve: Callable[[Scope, UUID], Awaitable[None]]
     resolved: Callable[[Scope, UUID], Awaitable[bool | None]] | None = None
+    # 아무것도 하지 않고 끝낸 제안의 보류를 푼다. 같은 제안에 여러 번 불러도 결과가 같아야 한다.
+    release: Callable[[Scope, UUID], Awaitable[None]] | None = None
 
     @classmethod
     def with_store(cls, *, handoff: NotificationHandoff, store: Store) -> "DeliveryProviders":
@@ -57,13 +59,16 @@ class DeliveryProviders:
                 if not changed and not await resolved(scope, proposal_id):
                     raise StaleProblem
 
-        return cls(handoff=handoff, resolve=resolve, resolved=resolved)
+        async def release(scope, proposal_id):
+            await asyncio.to_thread(store.release_proposal, scope, proposal_id)
+
+        return cls(handoff=handoff, resolve=resolve, resolved=resolved, release=release)
 
 
 class _Request(BaseModel, extra="forbid", frozen=True):
     scope: Scope
     run_id: UUID
-    kind: Literal["approval", "result", "resolve"]
+    kind: Literal["approval", "result", "resolve", "release"]
     reference_id: UUID
     result_version: int | None = Field(default=None, strict=True, gt=0)
     expires_at: AwareDatetime
@@ -157,12 +162,14 @@ class CheckDelivery:
                         result_version=closed.result_version,
                     )
                 )
-            if closed.resolve:
+            # 풀어 주는 요청은 종료 기록에 따로 적지 않는다. 옛 버전도 같은 기록을 읽을 수 있어야 한다.
+            release = self.provider.release is not None and left_undone(closed)
+            if closed.resolve or release:
                 requests.append(
                     _Request(
                         scope=closed.scope,
                         run_id=run_id,
-                        kind="resolve",
+                        kind="resolve" if closed.resolve else "release",
                         reference_id=closed.proposal_id,
                         expires_at=closed.expires_at,
                     )
@@ -355,7 +362,7 @@ class CheckDelivery:
                         return None
                     number = old.number + 1
             until = min(job.expires_at, rows.run_until)
-            if job.kind != "resolve":
+            if job.kind not in ("resolve", "release"):
                 until = min(until, handoff.lookup_until)
             if rows.now >= until:
                 return None
@@ -406,6 +413,10 @@ class CheckDelivery:
 
     async def _handoff(self, attempt: _Attempt, lookup: bool) -> HandoffStatus:
         job = attempt.request
+        if job.kind == "release":
+            # 응답을 잃었으면 조회하지 않고 다시 푼다. 이미 풀었으면 바뀌는 것이 없다.
+            await self.provider.release(job.scope, job.reference_id)
+            return "accepted"
         if job.kind == "resolve":
             if lookup:
                 result = await self.provider.resolved(job.scope, job.reference_id)
