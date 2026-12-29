@@ -33,6 +33,8 @@ from app.core.config import (
     MAX_TOOL_CALLS,
     BedrockConfig,
     BedrockConfigError,
+    ModelRole,
+    ModelRoutes,
     automatic_routing,
     bedrock_preset,
     default_mode,
@@ -344,7 +346,11 @@ def install_playground(
             "bedrock_model": model_id,
             "system_prompt": SYSTEM_PROMPT + QUESTION_RULES,
             "tools": tools,
-            "mobile_use": MobileConfig(**mobile.SUPPORT.model_dump(), routing=True)
+            "mobile_use": MobileConfig(
+                **mobile.SUPPORT.model_dump(),
+                routing=True,
+                vision=ModelRoutes.load(default_mode()).uses_openai(ModelRole.TOOL_SELECT),
+            )
             if mobile.enabled(request)
             else None,
             "browser": {
