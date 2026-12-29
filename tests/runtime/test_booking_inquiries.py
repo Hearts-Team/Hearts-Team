@@ -711,6 +711,8 @@ def test_late_registration_does_not_undo_logout(proxy, live):
         assert register(other, sequence=4) == 204
         # 기기를 넘긴 앞사람의 해제는 큰 순번이어도 새 주인에게 영향을 주지 않는다.
         assert client.delete(uri + "?sequence=99", headers=owner).status_code == 204
+        # 그 사람이 해제하기 전에 보낸 등록은 막는다.
+        assert register(owner, sequence=98) == 409
         assert sorted(registered()) == [0, 1]
         # 순번이 뒤처진 앱도 응답의 순번에서 이어 세면 로그아웃할 수 있다.
         behind = client.delete(uri + "?sequence=1", headers=other)
