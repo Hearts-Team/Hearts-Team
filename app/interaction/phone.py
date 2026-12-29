@@ -1,6 +1,7 @@
 """Hearts 발신 제안, 일회성 승인, 통화 상태와 업무 결과를 분리한다."""
 
 import asyncio
+import logging
 import os
 import secrets
 from contextlib import suppress
@@ -51,6 +52,7 @@ from app.integration.connectors.kat import (
     Receipt,
 )
 
+logger = logging.getLogger(__name__)
 FINAL = {"COMPLETED", "NO_ANSWER", "BUSY", "REJECTED", "CANCELED", "FAILED"}
 POLL_SECONDS = 2.5
 RESULT_GRACE_SECONDS = 5
@@ -629,8 +631,9 @@ class PhoneService:
                     await self._save(call)
                 except HTTPException:
                     raise
-                except Exception:
+                except Exception as exc:
                     # 저장하지 못한 상태는 남기지 않는다. 다음 조회에서 다시 읽고 저장한다.
+                    logger.warning("통화 상태 저장 실패 (%s)", type(exc).__name__)
                     call.receipt = previous
                     raise HTTPException(503, "통화 상태 저장을 확인하지 못했습니다.") from None
             if not terminate:

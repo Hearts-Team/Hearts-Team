@@ -454,7 +454,7 @@ def test_confirm_is_supported_only_for_a_listed_number(listed, contacts, support
     assert not case.fake.events
 
 
-def test_waiting_survives_a_store_failure_while_the_status_changes(monkeypatch):
+def test_waiting_survives_a_store_failure_while_the_status_changes(monkeypatch, caplog):
     monkeypatch.setattr(phone_module, "POLL_SECONDS", 0.01)
     case = Confirmation()
     failures = []
@@ -468,7 +468,7 @@ def test_waiting_survives_a_store_failure_while_the_status_changes(monkeypatch):
             async def flaky(*args, **kwargs):
                 if len(failures) < 2:
                     failures.append(record.receipt.status)
-                    raise TimeoutError
+                    raise TimeoutError("postgresql://비공개 주소")
                 await put(*args, **kwargs)
 
             monkeypatch.setattr(store, "aput", flaky)
@@ -482,6 +482,8 @@ def test_waiting_survives_a_store_failure_while_the_status_changes(monkeypatch):
 
     _run(scenario)
     assert failures == ["COMPLETED", "COMPLETED"] and not case.fake.dials
+    assert caplog.text.count("통화 상태 저장 실패 (TimeoutError)") == 2
+    assert "postgresql" not in caplog.text
 
 
 def test_waiting_continues_until_the_call_id_makes_the_report_readable(monkeypatch):
