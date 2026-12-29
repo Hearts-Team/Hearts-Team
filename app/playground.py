@@ -71,7 +71,7 @@ from app.runtime.check_requests import CheckProviders
 from app.runtime.checkpoint import RuntimeStore
 from app.runtime.clarification import QUESTION_RULES, ask_user
 from app.runtime.demo import get_schedule
-from app.runtime.graph import SYSTEM_PROMPT
+from app.runtime.graph import ACTION_PROMPTS, READ_PROMPTS
 from app.runtime.router import check_router, lifespan, mobile_router, router
 
 WEB = Path(__file__).with_name("web")
@@ -344,7 +344,7 @@ def install_playground(
             "openai_auto": automatic_routing(),
             "openai_model": openai_model_id() if os.getenv("OPENAI_API_KEY", "").strip() else None,
             "bedrock_model": model_id,
-            "system_prompt": SYSTEM_PROMPT + QUESTION_RULES,
+            "system_prompt": (ACTION_PROMPTS if settings else READ_PROMPTS).system + QUESTION_RULES,
             "tools": tools,
             "mobile_use": MobileConfig(
                 **mobile.SUPPORT.model_dump(),
