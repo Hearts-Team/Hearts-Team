@@ -68,6 +68,8 @@ uv run --locked python -m tools.memory_lab db test --workers 4 -- -m "memory_db 
 
 일반 CI에서는 위 네 가지 표시가 있는 사례를 제외합니다. DB와 Chromium 검사는 필수 묶음의 실행 건수가 0이거나 건너뛴 사례가 있으면 실패합니다.
 
+Ubuntu 러너에서 AppArmor가 사용자 네임스페이스 생성을 제한하면 `Playground UI` 작업은 [Chromium 안내](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)에 따라 설치한 Headless Shell 실행 파일 하나에만 생성 권한을 부여합니다. 워커는 Linux 샌드박스를 켠 채로 실행합니다.
+
 PR과 수동 실행에서는 여섯 검사를 모두 실행합니다. `dev`·`main`에 머지하면 [CI plan](../tools/ci_reuse.py)이
 같은 저장소의 해당 PR에서 마지막으로 실행한 Backend CI를 확인합니다. 여섯 검사가 모두 성공했고
 PR에서 검사한 임시 머지 커밋과 실제 머지 커밋의 Git 트리가 같으면 결과를 재사용합니다.
