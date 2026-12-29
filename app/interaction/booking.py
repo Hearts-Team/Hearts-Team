@@ -212,10 +212,15 @@ class Booking:
         if not rows:
             raise ProposalNotRegistered
         (row,) = rows
+        receipt = Receipt.read(row)
+        if not receipt.periods.windows:
+            # 문의처를 모르는 접수는 아직 다루지 않는다. 그것을 저장하는 다음 버전에서 이 버전으로
+            # 되돌려도 제안 조회와 푸시 전송이 멈추지 않게 한다.
+            raise ResourceReadError("revoked")
         return InquiryResources(
             Agenda(self.storage.store, owner),
             owner,
-            Receipt.read(row),
+            receipt,
             row.proposal_expires,
             row.conflict_event_id,
             row.conflict_revision,
@@ -302,6 +307,8 @@ class Booking:
             raise
 
     async def _evaluate(self, owner: Scope, receipt: Receipt) -> None:
+        if not receipt.periods.windows:
+            return  # 확인 시각을 그대로 두어 다음 버전이 이어서 본다.
         original = receipt.periods.original
         agenda = Agenda(self.storage.store, owner)
         try:
