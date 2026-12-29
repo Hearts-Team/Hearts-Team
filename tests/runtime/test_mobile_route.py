@@ -1,10 +1,13 @@
 """앱 이름·동사 필터 없이 서버가 받은 원문과 직전 작업으로만 판단한다."""
 
+import asyncio
 import json
 
 import pytest
 
+from app.contracts.mobile_use import RouteRequest
 from app.core.config import ModelRole
+from app.core.usage import UsageTracker
 from app.interaction import mobile_route
 
 from .api_helpers import issue, shared_client
@@ -60,7 +63,12 @@ def test_no_screen_or_action_on_invalid_route(routing, monkeypatch):
     client, headers = routing
     body = {"message": "가상의 기기 명령"}
     assert client.post(PATH, json=body).status_code == 401
-    for bad in ({"screen": "비공개"}, {"message": " "}, {"previous": {"app": "상점"}}):
+    for bad in (
+        {"screen": "비공개"},
+        {"message": " "},
+        {"previous": {"app": "상점"}},
+        {"cart_only": True},
+    ):
         r = client.post(PATH, headers=headers, json=body | bad)
         assert r.status_code == 422 and "비공개" not in r.text
 
@@ -72,6 +80,29 @@ def test_no_screen_or_action_on_invalid_route(routing, monkeypatch):
     monkeypatch.setattr(mobile_route.gateway, "structured", invalid)
     r = client.post(PATH, headers=headers, json=body)
     assert r.status_code == 503 and "테스트" not in r.text
+
+
+def test_cart_permission_applies_only_to_the_call_that_asks_for_it(monkeypatch):
+    calls = []
+
+    async def structured(*, schema, messages, **options):
+        calls.append((messages[0].content, options))
+        return schema(kind="chat", app="", goal="", cart_quantity=None, message="")
+
+    monkeypatch.setattr(mobile_route.gateway, "structured", structured)
+    request = RouteRequest(message="가상 상점에서 비누 하나 사 줘")
+    model = object()
+
+    async def run():
+        await mobile_route.classify(request, UsageTracker(), model=model, cart_only=True)
+        await mobile_route.classify(request, UsageTracker())
+
+    asyncio.run(run())
+    (scoped, scoped_options), (normal, normal_options) = calls
+    assert scoped_options["model"] is model and scoped_options["delays"] == ()
+    assert mobile_route.CART_ONLY_RULES in scoped
+    assert normal == mobile_route.RULES
+    assert normal_options.keys() == {"role", "context"}
 
 
 @pytest.mark.parametrize("kind,message", [("chat", ""), ("clarify", "어느 앱인가요?")])

@@ -390,7 +390,10 @@ def install_playground(
                 state = await stack.enter_async_context(lifespan(app))
                 storage = state["storage"]
                 proposals = MemoryProposals(
-                    storage, state["runs"], phone=getattr(app.state, "phone", None) is not None
+                    storage,
+                    state["runs"],
+                    phone=getattr(app.state, "phone", None) is not None,
+                    booked=state["booking"].store.taken if state["booking"] else None,
                 )
                 proposals.start()
                 # 저장소와 사용량 원장을 닫기 전에 진행 중인 확인을 멈춘다.
