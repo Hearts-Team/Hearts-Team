@@ -53,6 +53,21 @@ def test_what_was_read_from_a_message_survives_a_restart(store):
     assert owner == ME and due.periods.facts == facts
 
 
+def test_the_plan_a_message_told_about_is_remembered(store):
+    facts = NotificationFacts(subject="도예 수업", starts_at=NOW + timedelta(hours=5))
+    item = receipt(Periods(original=None, windows=(), facts=facts))
+    other = receipt(Periods(original=None, windows=(), facts=facts))
+    for one in (item, other):
+        store.receive(ME, one.notification_id, (one,))
+    plan, version = uuid4(), uuid4()
+    store.link(Scope(user_id=uuid4(), assistant_id=ME.assistant_id), item, plan, version)
+    assert store.receive(ME, item.notification_id) == [item]
+    store.link(ME, item, plan, version)
+    linked = item.model_copy(update={"calendar_id": plan, "revision": version})
+    assert store.receive(ME, item.notification_id) == [linked]
+    assert store.receive(ME, other.notification_id) == [other]
+
+
 def test_a_registered_plan_is_saved_as_before(store):
     """앞 버전의 서버로 되돌려도 읽을 수 있게, 쓰지 않는 값은 적지 않는다."""
     item = receipt(Periods(original=WINDOW, windows=(WINDOW,)))

@@ -191,6 +191,19 @@ async def _registered(agenda: Agenda, facts: NotificationFacts) -> AgendaEntry |
     return found[0] if len(found) == 1 else None
 
 
+async def _plan(agenda: Agenda, receipt: Receipt, facts: NotificationFacts) -> AgendaEntry | None:
+    """제안할 때 찾아 둔 본인 일정. 그사이 옮기거나 지웠으면 None이다. 찾아 둔 것이 없으면 지금 찾는다."""
+    if receipt.calendar_id == receipt.event_id:
+        return await _registered(agenda, facts)
+    try:
+        item = await agenda.get(receipt.calendar_id)
+    except ResourceReadError as exc:
+        if exc.code != "not_found":
+            raise
+        return None
+    return item if item.window and item.window.start == facts.starts_at else None
+
+
 async def _visit_planned(agenda: Agenda, facts: NotificationFacts, since: datetime) -> bool:
     """마감 전에 그 일을 하러 가는 일정을 이미 적어 두었는가.
 
@@ -436,8 +449,13 @@ class Booking:
                     return False
             elif row.conflict_event_id:
                 # 겹친 일정을 그사이 옮기거나 지웠으면 더 알리지 않는다.
-                item = await Agenda(self.storage.store, owner).get(UUID(row.conflict_event_id))
+                agenda = Agenda(self.storage.store, owner)
+                item = await agenda.get(UUID(row.conflict_event_id))
                 if str(item.revision) != row.conflict_revision:
+                    return False
+                # 그 예약을 본인이 옮기거나 지웠으면 이미 해결한 일이다.
+                linked = receipt.calendar_id != receipt.event_id
+                if linked and not await _plan(agenda, receipt, receipt.periods.facts):
                     return False
             evidence = await self.proposals.inspect(owner, proposal_id)
             return evidence.state == "active" and evidence.hold_state == "clear"
@@ -486,7 +504,10 @@ class Booking:
             event_type="notification",
             payload=told.model_dump(mode="json"),
         )
-        if await self.proposals.evaluate(event, calendar):
+        if proposal := await self.proposals.evaluate(event, calendar):
+            if proposal.kind == "schedule_conflict" and (plan := await _registered(agenda, facts)):
+                link = self.store.link, owner, receipt, plan.event_id, plan.revision
+                await asyncio.to_thread(*link)
             self.outbox.changed.set()
         elif facts.deadline:
             later = self.proposals.review_at(facts, facts.deadline)
@@ -516,7 +537,7 @@ class Booking:
         row, receipt = await self._row(owner, proposal.proposal_id)
         needed = None
         if facts := _told(row, receipt):
-            item = await _registered(Agenda(self.storage.store, owner), facts)
+            item = await _plan(Agenda(self.storage.store, owner), receipt, facts)
             deadline = facts.deadline
             if item and item.deadline:
                 deadline = min(deadline, item.deadline)
@@ -575,7 +596,9 @@ class Booking:
         # 일정에 날짜만 적혀 있어도 알림에 명시한 시각 이후로는 문의하지 않는다.
         if facts.deadline and body.inquiry.windows[-1].end > facts.deadline:
             raise HTTPException(422, "마감 전의 희망 시간을 등록하세요.")
-        item = await _registered(agenda, facts)
+        item = await _plan(agenda, receipt, facts)
+        if item is None and receipt.calendar_id != receipt.event_id:
+            raise HTTPException(409, "일정이 바뀌었습니다. 다시 확인하세요.")
         event_id = item.event_id if item else uuid5(proposal_id, "agenda")
         window, start = item.window if item else None, facts.starts_at
         if start and window is None:

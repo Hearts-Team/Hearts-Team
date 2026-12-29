@@ -173,6 +173,15 @@ class BookingStore(Store):
                 .values(review_at=next_time)
             )
 
+    def link(self, owner: Scope, item: Receipt, event_id: UUID, revision: UUID) -> None:
+        """글로 읽은 일이 본인 일정의 어느 것인지 적는다. 그 일정을 옮기면 제안을 내리기 위해서다."""
+        with self._engine.begin() as conn:
+            conn.execute(
+                receipts.update()
+                .where(_owned(receipts, owner), receipts.c.event_id == item.event_id)
+                .values(calendar_id=event_id, revision=revision)
+            )
+
     def sources(
         self, owner: Scope, events: tuple[UUID, ...] = (), *, proposal_id: UUID | None = None
     ):

@@ -674,6 +674,42 @@ def test_a_new_conflict_is_told_after_the_first_one_was_cleared(proxy, live, api
         assert [p["proposal_id"] for p in offered(client, owner)] == later["proposal_ids"]
 
 
+@pytest.mark.parametrize("change", ["moved", "deleted", "renamed"])
+def test_an_offer_ends_when_the_user_moves_the_visit(proxy, live, api, change):
+    """적어 둔 예약을 스스로 옮기거나 지웠다. 이미 해결한 일을 알리거나 옛 시각으로 문의하지 않는다."""
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        uri, plan, saved = put_event(client, owner, "도예 수업", at)
+        api[1].append(reads("도예 수업", starts=at))
+        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업 예약입니다")
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        assert len(offered(client, owner)) == 1
+        if change == "deleted":
+            gone = client.delete(uri, headers=owner, params={"revision": saved["revision"]})
+            assert gone.status_code == 204
+        else:
+            edited = {"title": "공방 예약"}
+            if change == "moved":
+                edited = {"window": period(at + timedelta(hours=20))}
+            edited = plan | edited | {"expected_revision": saved["revision"]}
+            client.put(uri, headers=owner, json=edited).raise_for_status()
+        shown, before = offered(client, owner), plans(client, owner)
+        filled = contact(period(at + timedelta(hours=5)))
+        if change != "renamed":
+            filled["ends_at"] = (at + timedelta(minutes=50)).isoformat()
+        answer = client.put(f"/api/proposals/{pid}", headers=owner, json=filled)
+        if change != "renamed":
+            assert shown == [] and answer.status_code == 409
+            assert plans(client, owner) == before
+        else:
+            # 이름만 고쳤으면 겹치는 것은 그대로다. 문의처도 고친 그 일정에 저장한다.
+            assert shown[0]["inquiry_needed"]["ends_at"] is False
+            assert answer.status_code == 200, answer.text
+            assert set(plans(client, owner)) == {"발표 준비", "공방 예약"}
+
+
 def test_a_meeting_edited_while_it_still_overlaps_is_told_again(proxy, live, api):
     """회의 이름만 바꿔도 숨지만, 다음 문자에서 새 이름으로 다시 알린다."""
     at = soon(3)
