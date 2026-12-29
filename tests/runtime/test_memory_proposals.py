@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -21,6 +22,7 @@ from app.core.quota import QuotaSubject
 from app.core.usage import active_usage
 from app.integration.agenda import Agenda
 from app.integration.notice_times import SEOUL
+from app.integration.venues import Book, FixtureRequest
 from app.integration.widget_store import owner_key
 from app.interaction import booking
 from app.main import create_app
@@ -1332,9 +1334,126 @@ def test_venue_data_does_not_choose_a_proposal_or_a_run_path(replies, monkeypatc
         assert len(client.get("/runs/memory").json()["items"]) == 1
 
 
-def test_venue_proposals_use_current_evidence_and_the_model_can_abstain(lab):
-    from app.integration.venues import Book, FixtureRequest
+def test_previously_checked_appointment_gets_one_review_with_new_visit_evidence(lab):
+    async def scenario():
+        async with lab(NONE) as one:
+            event = appointment("모임", NOW + timedelta(days=3))
+            one.events = [event]
+            await one.remember(said("함께 만들 수 있는 활동이 좋아"))
+            await Book(one.storage, one.scope).seed(FixtureRequest(request_id=uuid4()), one.now)
+            # 이전 서버는 이미 같은 일정, 기억, 장부 회차를 보고 제안을 보류했다.
+            record = ProposalRecord(scope=one.scope, day=one.now.date(), count=1)
+            snapshot = await one.service._snapshot(record)
+            old = replace(snapshot, visits=()).digest
+            await one.service._save(
+                record.model_copy(
+                    update={"checked": old, "next_check_at": NOW + timedelta(seconds=5)}
+                )
+            )
+            assert await one.service.page(one.scope) == ((False, ()), 5)
+            one.now += timedelta(seconds=5)
+            one.model.ready.clear()
+            assert (await one.read()).checking
+            await until(lambda: one.model.sent)
+            assert (await one.read()).checking
+            one.model.ready.set()
+            assert await one.finished() == ()
+            (sent,) = one.model.sent
+            assert "공예" in sent and event.title in sent
+            assert "공예" not in one.stored()
+            assert json.loads(one.stored())["count"] == 2
 
+        async with lab(storage=one.storage, scope=one.scope) as again:
+            again.now = NOW + timedelta(minutes=5)
+            again.events = [event]
+            assert await again.read() == (False, ())
+            assert not again.model.sent
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("with_summary", [False, True])
+def test_starting_the_last_appointment_does_not_trigger_another_check(lab, with_summary):
+    async def scenario():
+        async with lab() as one:
+            one.events = [appointment("모임", NOW + timedelta(hours=1))]
+            await one.remember(said("친구와 같이 할 활동을 좋아해"))
+            await Book(one.storage, one.scope).seed(FixtureRequest(request_id=uuid4()), NOW)
+            record = ProposalRecord(scope=one.scope, day=NOW.date(), count=1)
+            snapshot = await one.service._snapshot(record)
+            assert snapshot.visits
+            checked = snapshot.digest if with_summary else replace(snapshot, visits=()).digest
+            await one.service._save(record.model_copy(update={"checked": checked}))
+            one.now += timedelta(hours=1)
+            assert await one.service.page(one.scope) == ((False, ()), None)
+            assert not one.model.sent
+            # 다른 근거가 생기면 평소대로 검토하되 지난 약속과 요약은 보내지 않는다.
+            await one.remember(said("아침마다 산책해"))
+            assert await one.check() == ()
+            (sent,) = one.model.sent
+            assert "산책" in sent and "모임" not in sent and "과거 방문 요약" not in sent
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "omit", ["other_owner", "chat_only", "past", "starts", "deleted", "replaced"]
+)
+def test_only_send_visit_summary_for_current_owner_and_future_window(lab, monkeypatch, omit):
+    async def scenario():
+        async with lab() as one:
+            await one.remember(said("친구와 같이 할 활동을 좋아해"))
+            other = omit == "other_owner"
+            book = Book(one.storage, new_scope() if other else one.scope)
+            seed = FixtureRequest(request_id=uuid4(), chat_only=omit == "chat_only")
+            await book.seed(seed, one.now)
+            start = NOW if omit == "past" else NOW + timedelta(hours=1)
+            one.events = [appointment("친구와 외출", start)]
+            verify = MemoryInput.verify
+
+            async def change_before_send(memory):
+                await verify(memory)
+                if omit == "starts":
+                    one.now = start
+                if omit == "deleted" and one.events:
+                    one.events.clear()
+                    one.storage.evidence_changed(one.scope)
+                if omit == "replaced" and (await book.read()).round_id == seed.request_id:
+                    await book.seed(
+                        FixtureRequest(request_id=uuid4(), previous_round_id=seed.request_id), NOW
+                    )
+                    one.storage.evidence_changed(one.scope)
+
+            monkeypatch.setattr(MemoryInput, "verify", change_before_send)
+            assert await one.check() == ()
+            if omit == "replaced":
+                assert not one.model.sent
+            else:
+                (sent,) = one.model.sent
+                assert "과거 방문 요약" not in sent and "중식당" not in sent
+
+    asyncio.run(scenario())
+
+
+def test_proposal_result_log_distinguishes_abstention_from_filtering(lab, caplog):
+    caplog.set_level(logging.INFO, logger="uvicorn.error.hearts.proposals")
+
+    async def scenario():
+        # 기억 번호는 1부터 시작한다. 0은 기억이 추가되어도 유효해지지 않는다.
+        async with lab(NONE, offer([0]), offer([1], last_day=date(2030, 4, 7)), offer([1])) as one:
+            for i in range(4):
+                await one.remember(said(f"오늘의 선택 {i}"))
+                assert len(await one.check()) == (1 if i == 3 else 0)
+                one.now += timedelta(minutes=1)
+
+    asyncio.run(scenario())
+    logs = [r.getMessage() for r in caplog.records if r.name == "uvicorn.error.hearts.proposals"]
+    assert logs == [
+        f"memory_proposal outcome={value}" for value in ("none", "invalid", "expired", "saved")
+    ]
+
+
+def test_venue_proposals_use_current_evidence_and_the_model_can_abstain(lab):
     async def scenario():
         async with lab(NONE, offer([1], [1]), NONE, offer([1], [1])) as one:
             one.events = [appointment("아침 약속", NOW + timedelta(days=3))]
@@ -1354,6 +1473,7 @@ def test_venue_proposals_use_current_evidence_and_the_model_can_abstain(lab):
             one.now += timedelta(seconds=60)
             assert await one.check() == ()
             assert one.events[0].title not in one.model.sent[-1]
+            assert "과거 방문 요약" not in one.model.sent[-1]
             second = FixtureRequest(request_id=uuid4(), previous_round_id=seed.request_id)
             await book.seed(second, one.now)
             one.now += timedelta(seconds=60)
