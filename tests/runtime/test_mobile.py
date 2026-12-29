@@ -391,6 +391,65 @@ def test_local_element_ids_stay_private_and_cannot_repeat_actions(
         assert private not in raw
 
 
+@pytest.mark.parametrize("case", ["repeat", "alternative", "scroll", "discarded", "banner"])
+def test_navigation_loop(api_client, fixture, api, monkeypatch, case):
+    client, _, headers = api_client
+    sent, replies = api
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
+    path = start(client, headers, fixture) + "/mobile"
+    turn = fixture["first"]
+    screen = turn["screen"]
+
+    def step(target="", direction=""):
+        op = "scroll" if direction else "tap"
+        replies.append(
+            response(call("Choice", op=op, target=target, text="", direction=direction, message=""))
+        )
+        result = client.post(path, headers=headers, json=turn).raise_for_status().json()
+        if result["kind"] == "command":
+            turn["previous"] = dict(command_id=result["command_id"], status="applied")
+            turn["turn_id"] += 1
+            screen["screen_rev"] += 1
+        return result
+
+    # 같은 이름의 두 버튼을 주변 문구로 구별한다. 돌아오면 순서와 기기 ID가 달라진다.
+    initial = screen["elements"]
+    if case == "banner":
+        for index, expected in enumerate(["command", "command", "handoff"]):
+            screen["elements"] = initial + [
+                dict(id="banner", label=f"프로모션 {index}", role="text", actions=[])
+            ]
+            assert step("1")["kind"] == expected
+        return
+    if case == "scroll":
+        assert step(direction="down").get("direction") == "down"
+    else:
+        assert step("1").get("target") == "1"
+    if case == "discarded":
+        turn["previous"]["status"] = "discarded"
+    else:
+        screen["elements"] = [dict(id="back", label="뒤로가기", role="button", actions=["tap"])]
+        if case == "scroll":
+            assert step(direction="up").get("direction") == "up"
+        else:
+            assert step("1").get("target") == "back"
+    screen["elements"] = [dict(initial[1], id="other-row"), dict(initial[0], id="first-row")]
+    if case == "scroll":
+        assert step(direction="down")["kind"] == "handoff"
+        assert "direction으로 up만 허용" in json.dumps(sent[-1], ensure_ascii=False)
+    elif case == "repeat":
+        assert step("2")["kind"] == "handoff"
+    elif case == "discarded":
+        assert step("2").get("target") == "first-row"
+    else:
+        assert step("1").get("target") == "other-row"
+        data = json.loads(sent[-1]["input"][-1]["content"])
+        assert set(data) == {"screen", "previous", "goal", "corrections", "capabilities"}
+        assert [item["actions"] for item in data["screen"]["elements"]] == [["tap"], []]
+        assert "first-row" not in str(sent) and "other-row" not in str(sent)
+
+
 @pytest.mark.parametrize("late_reply", [False, True])
 def test_cancelled_summary_survives_late_model_event(api_client, fixture, monkeypatch, late_reply):
     client, _, headers = api_client

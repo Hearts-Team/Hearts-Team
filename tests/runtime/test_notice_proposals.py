@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import pytest
 
-from app.integration.notice_text import SEOUL
+from app.integration.notice_times import SEOUL
 from app.interaction import booking
 from app.runtime.router import BOOKING_HEADER
 
