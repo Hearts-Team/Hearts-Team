@@ -51,7 +51,7 @@ print(decision.model_dump_json(exclude_none=True))
 | 신규 | `DELETE /api/devices/{device_id}` | 없음. 선택적인 쿼리 `sequence` | 204. 로그아웃, 수신 철회 시 해제. 순번이 늦으면 409 |
 | 신규 | `POST /api/notifications` | `IncomingNotification` | 202 `{"event_id":"<UUID>","proposal_ids":[]}`. 제안 ID 목록은 비어 있을 수 있음 |
 | 신규 | `GET /api/proposals` | 없음 | 200. 원본과 기한이 유효하고 보류·해결되지 않은 본인의 `Proposal[]` |
-| 신규 | `GET /api/proposals/{proposal_id}` | 없음 | 200 `Proposal` |
+| 신규 | `GET /api/proposals/{proposal_id}` | 없음 | 200 `Proposal`. 이미 확인을 시작했거나, 만료되었거나, 원본이 바뀐 제안은 409. 확인을 시작했다면 `GET /api/pending`이나 같은 제안의 `check`로 진행 중인 실행을 찾음 |
 | 신규 | `PUT /api/proposals/{proposal_id}` | `ProposalInquiry` | 200. `inquiry_needed`가 있는 제안에 문의처와 희망 시간을 더하고, 문의할 수 있는 새 `Proposal`을 반환 |
 | 신규 | `POST /api/proposals/{proposal_id}/check` | `ProposalCheck` | 202 `{"run_id":"<UUID>"}`. `GET /api/runs/{run_id}`로 조회 |
 | 신규 | `GET /api/pending` | 없음 | 200. 버전 2는 `BookingApprovalView[]`, 기존 형식은 `BookingApproval[]`. 현재 사용자의 유효한 예약 승인만 반환 |

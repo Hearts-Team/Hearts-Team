@@ -99,7 +99,10 @@ def test_only_an_accepted_check_uses_a_slot_across_restart(proxy, live, api, mon
         run_path = f"/api/runs/{run_id}"
         view = wait_for_run(client, run_path, "waiting_approval", headers=first, timeout=20)
         approval = view["booking_state"]["current"]["approval"]
-        assert client.get(path, headers=first).status_code == 409
+        started = client.get(path, headers=first)
+        assert started.status_code == 409
+        # 기한도 원본도 그대로다. 푸시를 늦게 연 기기에 확인 중일 수 있다고 알린다.
+        assert started.json()["detail"].startswith("이미 확인을 시작했거나")
         assert client.get("/api/proposals", headers=first).json() == []
         inputs = client.app_state["booking"].registry.lookup(owner, UUID(pid))
         assert NUMBER not in repr(vars(inputs.phone))
