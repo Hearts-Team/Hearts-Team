@@ -56,7 +56,14 @@ _NAME = re.compile(
     r"(?<![가-힣\d])(?!오늘|말일|월말|연말|이달|주말|금일|당일|내일|명일|익일|모레|글피|[월화수목금토일]요일|오전|오후|새벽|아침|저녁"
     r"|정오|자정|[가-힣]시에)[가-힣]{3}(?:\s*님|씨(?![가-힣])|\s+(?=(?:고객|회원|환자)님))"
 )
+# "취소하시려면", "노쇼 시 취소됩니다"는 아직 취소된 것이 아니다.
+_CANCELLED = re.compile(r"취소\s*(?:되었|됐|완료|처리\s*(?:되었|됐|완료))")
 LABELS = re.compile(r"\[(?:주소|번호|금액|이름)\]")
+
+
+def says_cancelled(text: str) -> bool:
+    """무언가 취소됐다고 말하는가. 새 시각도 함께 알리는 글일 수 있어, 이것만으로 버리지는 않는다."""
+    return bool(_CANCELLED.search(unicodedata.normalize("NFKC", text)))
 
 
 def prepare(text: str) -> str | None:
