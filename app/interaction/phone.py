@@ -13,8 +13,10 @@ from langchain_core.tools import InjectedToolArg, tool
 from langgraph.store.base import BaseStore, Item
 from langgraph.store.memory import InMemoryStore
 from pydantic import (
+    AfterValidator,
     AwareDatetime,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     PrivateAttr,
@@ -104,6 +106,13 @@ class Report(BaseModel):
     summary: str = Field(min_length=1, max_length=2000)
 
 
+def _dated(value):
+    """숫자나 날짜만 있는 값을 시각으로 바꿔 읽지 않는다."""
+    if not isinstance(value, datetime) and (not isinstance(value, str) or "T" not in value):
+        raise ValueError("날짜와 시간대가 있는 시각만 허용합니다.")
+    return value
+
+
 class InquiryPayload(BaseModel):
     """문의에는 자유 요약, 신원, 확정이나 변경 결과를 받을 수 없다."""
 
@@ -115,11 +124,9 @@ class InquiryPayload(BaseModel):
     @field_validator("alternatives", mode="before")
     @classmethod
     def timestamps(cls, values):
-        if not isinstance(values, (tuple, list)) or any(
-            not isinstance(v, datetime) and (not isinstance(v, str) or "T" not in v) for v in values
-        ):
-            raise ValueError("날짜와 시간대가 있는 후보 시각만 허용합니다.")
-        return values
+        if not isinstance(values, (tuple, list)):
+            raise ValueError("후보 시각은 목록으로만 허용합니다.")
+        return [_dated(value) for value in values]
 
     @model_validator(mode="after")
     def consistent(self):
@@ -134,6 +141,50 @@ class InquiryReport(InquiryPayload):
     request_key: str = Field(repr=False)
 
 
+def _korean_time(value: datetime) -> datetime:
+    # 다른 시간대 표기는 통화에서 들은 한국 시각을 잘못 옮겼을 수 있다. 바꿔 읽지 않고 다시 받는다.
+    if value.utcoffset() != KST.utcoffset(None):
+        raise ValueError("한국 시간대의 시각만 허용합니다.")
+    return value
+
+
+KoreanTime = Annotated[AwareDatetime, BeforeValidator(_dated), AfterValidator(_korean_time)]
+
+
+class ConfirmPayload(BaseModel):
+    """확정 전화의 보고. 승인 범위를 벗어난 확정도 그대로 받는다. 성사 여부는 결과 판정이 정한다."""
+
+    model_config = ConfigDict(extra="forbid")
+    operationId: UUID
+    outcome: Literal["CONFIRMED", "ALTERNATIVE", "DECLINED", "NEEDS_USER", "UNKNOWN"]
+    # 상대가 승인한 예약을 찾았는지. 새 예약이면 예약을 받는 곳이 맞는지.
+    booking: Literal["MATCHED", "MISMATCHED", "UNKNOWN"]
+    start: KoreanTime | None
+    end: KoreanTime | None
+    alternatives: tuple[KoreanTime, ...] = Field(max_length=8)
+
+    @field_validator("start", "end", mode="before")
+    @classmethod
+    def optional_time(cls, value):
+        # 통화 도구는 모르는 시각을 빈 문자열로 보낸다.
+        return None if value == "" else value
+
+    @model_validator(mode="after")
+    def consistent(self):
+        # 확정과 대안이 섞인 보고는 어느 쪽인지 알 수 없다. 확정으로 짐작하지 않고 다시 받는다.
+        if self.outcome != "CONFIRMED" and (self.start or self.end):
+            raise ValueError("확정하지 않은 보고에는 확정 시각을 적을 수 없습니다.")
+        if self.end and (not self.start or self.end <= self.start):
+            raise ValueError("종료 시각은 시작 시각보다 뒤여야 합니다.")
+        if (self.outcome == "ALTERNATIVE") != bool(self.alternatives):
+            raise ValueError("대안 보고에만 후보 시각을 하나 이상 적습니다.")
+        return self
+
+
+class ConfirmReport(ConfirmPayload):
+    request_key: str = Field(repr=False)
+
+
 class InquiryState(BaseModel):
     recheck: RecheckPolicy
     reads: int = 0
@@ -141,7 +192,8 @@ class InquiryState(BaseModel):
     blocked: BlockReason | None = None
 
 
-_REPORT = TypeAdapter(Report | InquiryPayload)
+_REPORT = TypeAdapter(Report | InquiryPayload | ConfirmPayload)
+AnyReport = Report | InquiryReport | ConfirmReport
 
 
 class CallView(BaseModel):
@@ -166,9 +218,12 @@ class Call(BaseModel):
     group: int | None = None
     agent: int | None = None
     receipt: Receipt | None = None
-    report: Report | InquiryReport | None = None
+    report: AnyReport | None = None
     inquiry: InquiryState | None = Field(default=None, exclude_if=lambda value: value is None)
     history_id: str | None = None
+    # 확정 보고를 기한 안에 받았는지 판단할 때만 쓴다. 보고 안에 넣으면 같은 보고를 다시 보내도
+    # 내용이 달라져 409가 된다.
+    received_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
     error: str | None = None
     _lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
     _changed: asyncio.Event = PrivateAttr(default_factory=asyncio.Event)
@@ -177,6 +232,14 @@ class Call(BaseModel):
     _dialing: asyncio.Task | None = PrivateAttr(default=None)
     _stopped: asyncio.Event | None = PrivateAttr(default=None)
     _retention: asyncio.TimerHandle | None = PrivateAttr(default=None)
+
+    @property
+    def report_type(self) -> type[AnyReport]:
+        """승인한 방식의 보고만 받는다. 문의만 승인한 통화에는 확정 보고를 저장할 수 없다."""
+        if self.inquiry is None:
+            return Report
+        mode = self.approval.action.arguments["requirements"]["mode"]
+        return ConfirmReport if mode == "confirm_within_limits" else InquiryReport
 
     def decide(self, status: ApprovalStatus):
         self.approval = self.approval.model_copy(update={"status": status})
@@ -330,30 +393,32 @@ class PhoneService:
         if (
             stored.approval.action != call.approval.action
             or stored.agent != call.agent
-            or (call.inquiry is not None) != isinstance(stored.report, InquiryReport)
-            or stored.report is None
+            or type(stored.report) is not call.report_type
             or stored.report.operationId != call.approval.action.operation_id
             or not stored.history_id
         ):
             raise HTTPException(503, "저장된 통화 결과가 일치하지 않습니다.")
         call.report, call.history_id = stored.report, stored.history_id
+        call.received_at = stored.received_at
         self._schedule_expiry(call, item.updated_at)
         call._changed.set()
 
     async def _save(
-        self, call: Call, *, result: tuple[Report | InquiryReport, str] | None = None
+        self, call: Call, *, result: tuple[AnyReport, str, datetime | None] | None = None
     ) -> None:
         if self.calls.get(call.approval.action.operation_id) is not call:
             raise HTTPException(404, "전화 요청이 없습니다.")
         key = str(call.approval.action.operation_id)
         snapshot = call.model_dump(mode="json")
         if result:
-            report, history = result
+            report, history, received = result
             snapshot.update(report=report.model_dump(mode="json"), history_id=history)
+            if received:
+                snapshot["received_at"] = received.isoformat()
         await self.store.aput(CALLS, key, snapshot)
         if result:
             # 조회 API와 실행 대기자는 저장이 확정된 결과만 볼 수 있다.
-            call.report, call.history_id = result
+            call.report, call.history_id, call.received_at = result
         self._schedule_expiry(call, datetime.now(UTC))
         call._changed.set()
 
@@ -631,8 +696,10 @@ class PhoneService:
         finally:
             call._waiting = False
 
-    async def _save_report(self, call: Call, report: Report | InquiryReport, history: str) -> None:
-        write = asyncio.create_task(self._save(call, result=(report, history)))
+    async def _save_report(
+        self, call: Call, report: AnyReport, history: str, received: datetime | None
+    ) -> None:
+        write = asyncio.create_task(self._save(call, result=(report, history, received)))
         try:
             await asyncio.shield(write)
         except (Exception, asyncio.CancelledError):
@@ -651,6 +718,7 @@ class PhoneService:
             request.headers.get("authorization", "").encode(), f"Bearer {secret}".encode()
         ):
             raise HTTPException(401, "결과 인증 실패")
+        received = datetime.now(UTC)
         try:
             report = _REPORT.validate_json(await request.body())
         except ValueError:
@@ -660,10 +728,10 @@ class PhoneService:
         key = request.headers.get("idempotency-key")
         if not call or not history or not history.strip() or not key or not key.strip():
             raise HTTPException(404, "일치하는 통화가 없습니다.")
-        if (call.inquiry is not None) != isinstance(report, InquiryPayload):
+        if not issubclass(call.report_type, type(report)):
             raise HTTPException(400, "통화 유형과 다른 결과입니다.")
-        if isinstance(report, InquiryPayload):
-            report = InquiryReport(**report.model_dump(), request_key=key)
+        if call.inquiry is not None:
+            report = call.report_type(**report.model_dump(), request_key=key)
         async with call._lock:
             if not call.agent or request.headers.get("x-zerocall-agent-id") != str(call.agent):
                 raise HTTPException(404, "일치하는 통화가 없습니다.")
@@ -672,7 +740,8 @@ class PhoneService:
                 raise HTTPException(404, "일치하는 통화가 없습니다.")
             await self._require_live(call, check_report=True)
             if call.report is None:
-                await self._save_report(call, report, history)
+                confirming = isinstance(report, ConfirmReport)
+                await self._save_report(call, report, history, received if confirming else None)
             if call.report != report or call.history_id != history:
                 raise HTTPException(409, "이미 결과를 받았습니다.")
         return {"ok": True}
