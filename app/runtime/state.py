@@ -86,6 +86,8 @@ class AgentState(MessagesState):
     # clarify가 실제로 응답한 마지막 중단만 기록한다. 답변 원문은 저장하지 않는다.
     check_reply: NotRequired[dict[str, str | None]]
     question_count: NotRequired[int]
+    # 선택 질문 보완 지침. 한 번 사용한 실행은 None으로 남겨 재개 시 반복하지 않는다.
+    choice_retry: NotRequired[str | None]
     # 이미 승인을 요청한 도구. 거절하거나 결과를 모르는 요청을 모델이 반복하지 못하게 한다.
     requested: NotRequired[list[str]]
     step: NotRequired[StepState | None]

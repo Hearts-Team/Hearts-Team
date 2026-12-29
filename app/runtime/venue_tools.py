@@ -1,11 +1,12 @@
 """기존 Agent Loop에 추가하는 매장 도구. 조회와 승인 후 다음 행동은 모델이 정한다."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import date, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID, uuid5
 
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.tools import InjectedToolArg, tool
 from psycopg import Error as DatabaseError
 from pydantic import AwareDatetime, Field, PositiveInt
@@ -30,6 +31,7 @@ from app.contracts.operations import ResourceReadError
 from app.integration.venues import Book, CalendarPlan, Changed, Offer, Reservation, Source
 
 from .previews import RunPreviews
+from .state import AgentState
 from .venue_agenda import agenda_spec
 
 CHAT_ACTIONS = {"remember_preference", "reserve_venue", "save_venue_schedule"}
@@ -45,7 +47,8 @@ CAPABILITIES = {
 RULES = """매장 도구는 시연 자료에만 접근한다. 이 자료를 외부 검색, 전화나 다른 서비스로 보내지 않는다.
 일정 참조는 get_schedule이나 이전 실행에서 확인된 event_ref만 쓴다. 제안 수락은 조사에 대한 동의다.
 이미 알려진 일정과 조건은 다시 묻지 않는다. 방문 이력은 visit_history에서 확인하고 선호와 현재 요청을 반영한다.
-조회할 수 없는 필수 조건이 빠졌을 때만 ask_user로 함께 묻는다. 앞 예약의 인원은 사용자가 바꾸지 않으면 이어 쓸 수 있다.
+약속 제목으로 인원과 이용 시간을 추측하지 않는다. 조회해도 모르는 조건만 ask_user로 함께 묻는다.
+앞 예약의 인원은 사용자가 바꾸지 않으면 이어 쓸 수 있다. 시연 매장은 예약 앱을 묻지 않는다.
 후보는 venue_availability가 반환한 시간 중에서 고른다. 이용 시간이 바뀌면 분 단위로 다시 조회한다.
 추천 근거는 실제 방문 횟수나 앞 예약에서의 도보 시간처럼 조회된 사실로 짧게 설명한다.
 예약할 때는 ask_user의 질문에 추천 근거를 넣고 options에는 조회한 label을 그대로 넣는다.
@@ -54,6 +57,72 @@ RULES = """매장 도구는 시연 자료에만 접근한다. 이 자료를 외�
 한 실행에서 같은 승인 도구를 두 번 요청할 수 없다. 요청한 계획에 다음 방문이 남아 있다면
 확정한 종료 시각과 이동 시간을 반영해 제안하고 다음 대화에서 이어간다. 새 방문을 임의로 추가하지 않는다.
 예약 성공은 장부에서 확인된 값만 안내한다. 캘린더 미리보기는 실제 저장이나 알림 등록을 뜻하지 않는다."""
+
+CHOICE_RULES = """장소를 정하는 제안을 수락했거나 매장 선택·예약을 원하면 venue_availability의
+purpose를 choose로 한다. 단순 정보 조회만 원하면 lookup이다. 매장과 시간을 직접 말해도
+예약 전에는 이 실행에서 사용자가 고르는 단계가 필수다. choices에서 요청에 맞는 후보만 골라
+ask_user를 호출한다. options에는 label 원문 1~7개와 마지막에 '보류'를 넣는다.
+채팅으로 나열하고 끝내지 않는다. 요청과 맞는 후보가 없다면 lookup으로 제약을 확인하고
+대신 예약하지 않는다. 보류하면 멈춘다. 선택한 한 건은 reserve_venue로 별도 승인을 받는다."""
+
+
+def _pending_labels(messages: Sequence[BaseMessage]) -> set[str]:
+    """마지막 좌석 조회 턴에서 병렬로 받은 후보를 모은다. 이전 조건의 후보는 섞지 않는다."""
+    labels = set()
+    found = False
+    for result in reversed(messages):
+        if found and isinstance(result, AIMessage):
+            break
+        if not isinstance(result, ToolMessage):
+            continue
+        if result.name == "ask_user":
+            return set()
+        if result.name != "venue_availability":
+            continue
+        found = True
+        try:
+            data = json.loads(result.text)
+        except ValueError:
+            continue  # 조회 실패나 도구 인자 오류
+        if isinstance(data, dict):
+            labels.update(row["label"] for row in data.get("choices", ()))
+    return labels
+
+
+def review_choice(state: AgentState, reply: AIMessage) -> str | None:
+    """선택이 빠졌을 때만 보완을 요청한다. 이미 승인 절차를 거친 실행은 다음 대화로 넘긴다."""
+    if "reserve_venue" in state.get("requested", ()):
+        return None
+    calls = reply.tool_calls
+    if calls and not any(c["name"] in {"ask_user", "reserve_venue"} for c in calls):
+        return None
+    labels = _pending_labels(state["messages"])
+    if not labels:
+        return None
+    if len(calls) == 1 and calls[0]["name"] == "ask_user":
+        options = calls[0]["args"].get("options")
+        if (
+            isinstance(options, list)
+            and 2 <= len(options) <= 8
+            and options[-1] == "보류"
+            and all(isinstance(o, str) and o in labels for o in options[:-1])
+            and len(set(options)) == len(options)
+        ):
+            return None
+    return "직전 조회에 맞게 선택지를 다시 구성하세요. " + CHOICE_RULES
+
+
+class _Lookup(Contract):
+    event_ref: str
+    party_size: PositiveInt
+    duration_minutes: PositiveInt
+    on_date: date | None = None
+
+
+class _Availability(_Lookup):
+    purpose: Literal["lookup", "choose"] = Field(
+        description="방문지 선택·예약은 choose, 단순 조회는 lookup"
+    )
 
 
 class _Reserve(Contract):
@@ -155,14 +224,20 @@ class VenueTools(Contract):
                 ]
             )
 
-        @tool(response_format="content_and_artifact")
+        @tool(
+            args_schema=_Lookup if self.chat_only else _Availability,
+            response_format="content_and_artifact",
+        )
         async def venue_availability(
             event_ref: str,
             party_size: PositiveInt,
             duration_minutes: PositiveInt,
             on_date: date | None = None,
+            purpose: Literal["lookup", "choose"] = "lookup",
         ) -> tuple[str, ToolOutcome]:
-            """일정 참조, 인원, 이용 시간(분)에 맞는 결제처별 빈 시간과 앞 예약에서 걸어갈 시간을 확인한다. 한국 날짜(YYYY-MM-DD) 생략 시 매장별 첫 가능일을 조회한다."""
+            """일정 참조, 인원, 이용 시간(분)에 맞는 결제처별 빈 시간과 앞 예약에서 걸어갈 시간을 확인한다.
+            한국 날짜(YYYY-MM-DD) 생략 시 매장별 첫 가능일을 조회한다.
+            """
             try:
                 source = self.events[event_ref]
                 ledger, event = await book.current(source)
@@ -184,6 +259,8 @@ class VenueTools(Contract):
                         "walk_minutes": offer.walk_minutes,
                     }
                 )
+            if purpose == "choose" and not self.chat_only:
+                return payload({"choices": rows})
             return payload(rows)
 
         @tool(response_format="content_and_artifact")

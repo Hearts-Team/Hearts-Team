@@ -237,6 +237,7 @@ class AgentRuntime:
         tools: Sequence[ToolSpec] = (),
         routes: ModelRoutes | None = None,
         answer_rules: Callable[[], str | None] | None = None,
+        choice_review: Callable[[AgentState, AIMessage], str | None] | None = None,
         memory: MemoryInput | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
         allow_clarification: bool = False,
@@ -259,6 +260,7 @@ class AgentRuntime:
         self.max_tool_calls = max_tool_calls
         self.throttle_delays = throttle_delays
         self.answer_rules = answer_rules
+        self.choice_review = choice_review
         self.memory = memory
 
         self.specs = {spec.tool.name: spec for spec in tools}
@@ -342,6 +344,7 @@ class AgentRuntime:
                 "call": "tools",
                 "ask": "propose",
                 "clarify": "clarify",
+                "retry_choice": "reason",
                 "review": "review_completion",
                 "stop": END,
             },
@@ -901,6 +904,8 @@ class AgentRuntime:
             request = messages[1]
             content = f"{request.text}\n\n답변 지침\n{rules}"
             messages = [messages[0], request.model_copy(update={"content": content}), *messages[2:]]
+        if correction := state.get("choice_retry"):
+            messages = [SystemMessage(f"{messages[0].text}\n{correction}"), *messages[1:]]
         recent = [
             (AIMessage if m["role"] == "assistant" else HumanMessage)(m["text"])
             for m in state.get("recent_messages", ())
@@ -1269,6 +1274,23 @@ class AgentRuntime:
         }
         if terra_from is not None:
             update["terra_from"] = terra_from
+        if state.get("choice_retry"):
+            update["choice_retry"] = None
+        if self.choice_review and not (self.memory and self.memory.changed):
+            correction = self.choice_review(state, reply)
+            if correction:
+                # 버린 답변도 모델 호출과 도구 요청 한도에 포함하되 전송하거나 실행하지 않는다.
+                update["messages"] = []
+                counted = {**state, "model_calls": model_calls, "tool_calls": tool_calls}
+                if (
+                    "choice_retry" not in state
+                    and state.get("question_count", 0) < MAX_CLARIFICATIONS
+                    and self._followup_budget(counted, runtime.context, tools=2)
+                ):
+                    update["choice_retry"] = correction
+                else:
+                    update["failure"] = "선택지를 확인하지 못해 예약을 진행하지 않았습니다."
+                return runtime.context.with_progress(update)
         if self.memory and len(state["messages"]) == 2:
             # 첫 판단 전에 뺀 기억을 재개할 때 다시 근거로 삼지 않는다.
             update["memory_evidence"] = self.memory.original.model_dump(mode="json")
@@ -1309,7 +1331,9 @@ class AgentRuntime:
                 break
         return runtime.context.with_progress(update)
 
-    def _route(self, state: AgentState) -> Literal["call", "ask", "clarify", "review", "stop"]:
+    def _route(
+        self, state: AgentState
+    ) -> Literal["call", "ask", "clarify", "retry_choice", "review", "stop"]:
         """도구 요청은 같은 경로로 처리한다. 승인이 필요하면 먼저 승인안을 만든다."""
         finish = (
             "review"
@@ -1320,6 +1344,8 @@ class AgentRuntime:
         )
         if state.get("failure"):
             return finish
+        if state.get("choice_retry"):
+            return "retry_choice"
         if self.check_execution and isinstance(state["messages"][-1], ToolMessage):
             # 승인 후 차단된 요청에는 이미 거절 응답을 붙였다.
             return finish
