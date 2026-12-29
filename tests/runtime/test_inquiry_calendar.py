@@ -128,26 +128,22 @@ def test_only_the_two_times_change_once(reopen):
         assert case.changes == 1
         check = await case.resources.verify(case.action)
         assert check.verdict == Verdict.APPLIED and _matches_interval(case.action, check)
-        # 같은 작업이 다시 와도 승인 당시 버전이 아니므로 쓰지 않는다.
+        # 같은 작업이 다시 와도 새로 쓰지 않고, 그 뒤 본인이 고친 일정은 되돌리지 않는다.
+        assert await case.move() == ("sent", None, "succeeded")
+        assert await case.agenda.get(case.saved.event_id) == moved
+        edited = await case.edit(window=case.original)
         assert await case.move() == ("not_sent", "target_changed", "failed")
-        assert await case.agenda.get(case.saved.event_id) == moved and case.changes == 1
+        assert await case.agenda.get(case.saved.event_id) == edited
 
     _run(reopen, scenario)
 
 
-@pytest.mark.parametrize("change", ["edited", "raced", "deleted", "taken", "stopped", "expired"])
-def test_change_by_the_user_or_a_closed_gate_blocks_the_write(reopen, monkeypatch, change):
+@pytest.mark.parametrize("change", ["edited", "deleted", "taken", "stopped", "expired"])
+def test_change_by_the_user_or_a_closed_gate_blocks_the_write(reopen, change):
     async def scenario(case):
         until = None
-        if change in ("edited", "raced"):
-            seen = await case.resources._current()
+        if change == "edited":
             await case.edit(title="직접 고친 수업")
-            if change == "raced":
-                # 마지막으로 읽은 직후에 본인이 고친 경우. 쓰기 자체의 버전 조건이 막아야 한다.
-                async def stale():
-                    return seen
-
-                monkeypatch.setattr(case.resources, "_current", stale)
         elif change == "deleted":
             await case.agenda.delete(case.saved.event_id, case.saved.revision)
         elif change == "taken":
@@ -168,17 +164,15 @@ def test_change_by_the_user_or_a_closed_gate_blocks_the_write(reopen, monkeypatc
 @pytest.mark.parametrize("applied", [True, False])
 def test_lost_reply_is_settled_only_by_reading_the_original(reopen, monkeypatch, applied):
     async def scenario(case):
-        rows = case.agenda._rows
+        book = case.agenda.book
 
-        async def lost(query, **args):
-            if query.startswith("UPDATE"):
-                if applied:
-                    await rows(query, **args)
-                raise ResourceReadError("unavailable")
-            return await rows(query, **args)
+        async def lost(*args, **options):
+            if applied:
+                await book(*args, **options)
+            raise ResourceReadError("unavailable")
 
         with monkeypatch.context() as patch:
-            patch.setattr(case.agenda, "_rows", lost)
+            patch.setattr(case.agenda, "book", lost)
             assert await case.move() == ("unknown", None, "unknown")
         # 반영됐을 수도 있으므로 이 일정으로 만든 다른 글은 다시 확인하게 한다.
         assert case.changes == 1

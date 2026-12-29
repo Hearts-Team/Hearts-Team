@@ -143,14 +143,12 @@ class FCM:
             ttl = min(expires - int(time()), 28 * 86400)
             if ttl <= 0:
                 raise SendFailed(code="expired", outcome="rejected")
+            # notification을 함께 보내면 앱이 닫혀 있을 때 Firebase가 문구만 띄우고 앱을 깨우지 않아
+            # [확인해보기]를 붙일 수 없다. 참조만 보내고, 앱이 최신 내용을 조회해 알림을 만든다.
             message = {
                 "token": token,
-                "notification": {"body": "Hearts에 새 소식이 있어요."},
                 "data": push.model_dump(mode="json"),
-                "android": {
-                    "ttl": f"{ttl}s",
-                    "notification": {"tag": f"{push.kind}-{push.reference_id}"},
-                },
+                "android": {"ttl": f"{ttl}s", "priority": "high"},
             }
             response = await self._http.post(
                 self._endpoint,
