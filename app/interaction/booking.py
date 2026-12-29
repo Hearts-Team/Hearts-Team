@@ -172,6 +172,14 @@ def _reading(
     )
 
 
+def _told(row, receipt: Receipt) -> NotificationFacts | None:
+    """제안에서 알린 일. 예약과 마감을 함께 읽었어도 하나만 알렸다. 문의처가 있으면 None이다."""
+    if (facts := receipt.periods.facts) is None:
+        return None
+    other = "deadline" if row.conflict_event_id else "starts_at"
+    return facts.model_copy(update={other: None})
+
+
 def _available(windows, events, at):
     return tuple(
         slot
@@ -388,17 +396,10 @@ class Booking:
             later = self.proposals.review_at(facts, facts.deadline)
         await asyncio.to_thread(self.store.reviewed, owner, receipt, later)
 
-    async def _told(self, owner: Scope, row, receipt: Receipt) -> NotificationFacts | None:
-        """제안에서 알린 일. 예약과 마감을 함께 읽었어도 하나만 알렸다. 문의처가 있으면 None이다."""
-        if (facts := receipt.periods.facts) is None:
-            return None
-        other = "deadline" if row.conflict_event_id else "starts_at"
-        return facts.model_copy(update={other: None})
-
     async def view(self, owner: Scope, proposal: Proposal) -> ProposalView:
         row, receipt = await self._row(owner, proposal.proposal_id)
         needed = None
-        if facts := await self._told(owner, row, receipt):
+        if facts := _told(row, receipt):
             item = await _registered(Agenda(self.storage.store, owner), facts)
             needed = InquiryNeeded(
                 **facts.model_dump(), ends_at=facts.starts_at is not None and item is None
@@ -411,7 +412,7 @@ class Booking:
         앞의 제안은 해결된 것으로 닫는다. 같은 예약을 다른 문자가 알려도 다시 제안하지 않는다.
         """
         row, receipt = await self._row(owner, proposal_id)
-        facts = await self._told(owner, row, receipt)
+        facts = _told(row, receipt)
         if facts is None:
             raise HTTPException(409, "이미 문의처가 있는 제안입니다.")
         digest = hashlib.sha256(body.model_dump_json().encode()).hexdigest()
@@ -420,10 +421,8 @@ class Booking:
             if not saved:
                 if not await self.current(owner, proposal_id):
                     raise HTTPException(409, "제안이 만료되었거나 원본이 변경되었습니다.")
-                saved = [await self._enroll(owner, proposal_id, receipt, facts, body, digest)]
-                saved = await asyncio.to_thread(
-                    self.store.receive, owner, proposal_id, tuple(saved)
-                )
+                new = await self._enroll(owner, proposal_id, receipt, facts, body, digest)
+                saved = await asyncio.to_thread(self.store.receive, owner, proposal_id, (new,))
             (saved,) = saved
             if saved.digest != digest:
                 raise HTTPException(409, "이미 다른 문의처를 등록했습니다.")

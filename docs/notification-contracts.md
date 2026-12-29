@@ -52,6 +52,7 @@ print(decision.model_dump_json(exclude_none=True))
 | 신규 | `POST /api/notifications` | `IncomingNotification` | 202 `{"event_id":"<UUID>","proposal_ids":[]}`. 제안 ID 목록은 비어 있을 수 있음 |
 | 신규 | `GET /api/proposals` | 없음 | 200. 원본과 기한이 유효하고 보류·해결되지 않은 본인의 `Proposal[]` |
 | 신규 | `GET /api/proposals/{proposal_id}` | 없음 | 200 `Proposal` |
+| 신규 | `PUT /api/proposals/{proposal_id}` | `ProposalInquiry` | 200. `inquiry_needed`가 있는 제안에 문의처와 희망 시간을 더하고, 문의할 수 있는 새 `Proposal`을 반환 |
 | 신규 | `POST /api/proposals/{proposal_id}/check` | `ProposalCheck` | 202 `{"run_id":"<UUID>"}`. `GET /api/runs/{run_id}`로 조회 |
 | 신규 | `GET /api/pending` | 없음 | 200. 버전 2는 `BookingApprovalView[]`, 기존 형식은 `BookingApproval[]`. 현재 사용자의 유효한 예약 승인만 반환 |
 | 신규 | `POST /api/runs/memory/answers` | `PreferenceAnswer` | 204. [오늘의 친해지기 답](interfaces.md#오늘의-친해지기-답-기억하기)을 기억에 저장 |
@@ -77,7 +78,9 @@ print(decision.model_dump_json(exclude_none=True))
 1. 인증번호, `(광고)`로 시작하는 글, 날짜나 시각이 없는 글은 모델에 보내지 않고 202와 빈 제안 목록으로 답한다.
 2. 나머지에서 번호, 주소, 금액, 이름을 지우고 모델이 업무명과 시각을 읽는다. 모델이 답한 시각은 발췌에 적힌 표현과 맞을 때만 쓴다. 모델이 답하지 못하면 아무것도 저장하지 않고 503으로 답하므로, 앱은 같은 `request_id`로 다시 보낸다.
 3. 읽은 일을 본인의 Hearts 일정과 비교한다. 겹치거나 마감이 하루 앞이면 제안을 만들고, 아직 이르면 다음 확인 시각을 저장한다. 판단이 25초를 넘으면 202로 먼저 답하고 뒤에서 이어 간다. 이때 제안은 푸시나 `GET /api/proposals`로 확인한다.
-4. 문의처를 모르므로 이 제안의 `check`는 409다. 겹친 일정을 옮기거나 지우면 목록에서 빠진다.
+4. 문의처를 모르므로 제안 조회에 `inquiry_needed`(업무명, 시작 또는 마감, 끝나는 시각도 물어야 하는지)가 함께 온다. 이 제안의 `check`는 409다. 겹친 일정을 옮기거나 지우면 목록에서 빠진다.
+5. 앱은 번호와 희망 시간을 물어 `PUT /api/proposals/{proposal_id}`로 보낸다. 알림에 적힌 번호는 앱에서만 꺼내 보여 주고, 사용자가 맞는지 확인한 것만 보낸다. 서버는 문자 속 번호를 쓰지 않는다. 본인 일정에 같은 예약이 있으면 그 일정에, 없으면 새 일정에 저장한다. 일정과 겹치지 않는 미래의 희망 시간이 없거나 마감 뒤면 422이고 일정을 만들지 않는다.
+6. 응답의 새 `proposal_id`로 `check`를 요청한다. 앞의 제안은 닫히고 새 제안은 푸시로 다시 알리지 않는다. 같은 본문을 다시 보내면 같은 제안을, 다른 본문이면 409를 반환한다.
 
 Google 캘린더에만 있는 일정과는 비교하지 않는다. 예약이 취소됐다는 글은 제안하지 않지만, 앞서 만든 제안을 닫지도 않는다.
 
