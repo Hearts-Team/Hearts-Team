@@ -674,6 +674,43 @@ def test_a_new_conflict_is_told_after_the_first_one_was_cleared(proxy, live, api
         assert [p["proposal_id"] for p in offered(client, owner)] == later["proposal_ids"]
 
 
+@pytest.mark.parametrize("known", [True, False])
+def test_the_plan_the_model_calls_the_same_gets_the_contact(proxy, live, api, known):
+    """이름은 다르지만 모델이 적어 둔 그 예약이라고 답했다. 일정을 새로 만들지 않고 그 일정에 잇는다."""
+    at = soon(3)
+    same = [{"number": 1, "same": "yes", "busy": "yes"}]
+    answer = response(call("Reading", steering=False, mine="yes", minutes=60, events=same))
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "팀 회의", at - timedelta(minutes=10))
+        fields = {"inquiry": inquiry_at(at + timedelta(hours=8))} if known else {}
+        _, _, plan = put_event(client, owner, "치과 예약", at, **fields)
+        device = _device(client, owner)
+        api[1].extend([reads("치과 진료 예약", starts=at), answer])
+        text = f"[시험치과] {spoken(at)} 진료 예약되어 있습니다"
+        body = _notice(device, text)
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        (shown,) = offered(client, owner)
+        assert shown["message"].endswith("치과 예약이 팀 회의와 겹쳐요.")
+        assert shown["inquiry_needed"]["ends_at"] is False
+        filled = contact(period(at + timedelta(hours=5)))
+        ready = client.put(f"/api/proposals/{pid}", headers=owner, json=filled)
+        assert ready.status_code == 200, ready.text
+        assert "팀 회의와 겹쳐요" in ready.json()["message"]
+        saved = plans(client, owner)
+        assert set(saved) == {"팀 회의", "치과 예약"}
+        assert saved["치과 예약"]["event_id"] == plan["event_id"]
+        assert saved["치과 예약"]["window"] == plan["window"]
+        assert datetime.fromisoformat(
+            saved["치과 예약"]["inquiry"]["windows"][0]["start"]
+        ) == at + timedelta(hours=5)
+        # 같은 이름으로 부르는 문자가 또 와도 이미 도운 일이다.
+        api[1].extend([reads("치과 진료 예약", starts=at), answer])
+        again = submit(client, owner, _notice(device, text + ". 늦지 마세요")).raise_for_status()
+        assert again.json()["proposal_ids"] == []
+        assert [p["proposal_id"] for p in offered(client, owner)] == [ready.json()["proposal_id"]]
+
+
 @pytest.mark.parametrize("change", ["moved", "deleted", "renamed"])
 def test_an_offer_ends_when_the_user_moves_the_visit(proxy, live, api, change):
     """적어 둔 예약을 스스로 옮기거나 지웠다. 이미 해결한 일을 알리거나 옛 시각으로 문의하지 않는다."""

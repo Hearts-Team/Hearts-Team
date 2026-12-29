@@ -120,6 +120,24 @@ def saved(service, scope=ME):
         return conn.execute(query.order_by(proposals.c.expires_at)).mappings().all()
 
 
+def test_the_name_the_user_wrote_is_used_for_the_same_visit(service):
+    """LLM이 같은 예약이라고 답한 일정의 이름으로 제안한다. 다음 문자가 또 달리 불러도 한 번만 알린다."""
+    first = message("치과 진료 예약", "9 15:00")
+    own = booked(first, "가상치과 가기")
+    answer = reading(events=[("yes", "yes")])
+    offered = receive(service(answer), first, MEETING, own, listed=False)
+    assert "가상치과 가기가 팀 회의와 겹쳐요" in offered.message
+    assert inspect(service(), offered).source.facts.subject == "가상치과 가기"
+    again = message("스케일링 예약", "9 15:00")
+    assert receive(service(answer), again, MEETING, own, listed=False) is None
+    # 같은 시각의 일정 두 개를 모두 같다고 답하면 어느 것인지 모른다.
+    other = booked(first, "충치 치료").model_copy(update={"event_id": "other"})
+    third = message("검진 안내", "9 15:00")
+    both = reading(events=[("yes", "yes"), ("yes", "yes")])
+    offered = receive(service(both, same("new")), third, MEETING, own, other, listed=False)
+    assert "검진 안내가 팀 회의와" in offered.message
+
+
 def test_dental_example_is_offered_once(service):
     data, evidence, facts, received = scene("dental")
     evidence = evidence | evidence["proposal_evidence"]

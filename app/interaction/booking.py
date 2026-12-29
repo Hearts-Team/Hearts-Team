@@ -505,9 +505,12 @@ class Booking:
             payload=told.model_dump(mode="json"),
         )
         if proposal := await self.proposals.evaluate(event, calendar):
-            if proposal.kind == "schedule_conflict" and (plan := await _registered(agenda, facts)):
-                link = self.store.link, owner, receipt, plan.event_id, plan.revision
-                await asyncio.to_thread(*link)
+            if proposal.kind == "schedule_conflict":
+                # 모델이 같은 예약이라고 답한 일정이 있으면 제안의 근거에 그 이름이 적혀 있다.
+                basis = await self.proposals.inspect(owner, proposal.proposal_id)
+                if plan := await _registered(agenda, basis.source.facts):
+                    link = self.store.link, owner, receipt, plan.event_id, plan.revision
+                    await asyncio.to_thread(*link)
             self.outbox.changed.set()
         elif facts.deadline:
             later = self.proposals.review_at(facts, facts.deadline)

@@ -291,6 +291,8 @@ class Decision:
     held: tuple[Overlap, ...] = ()
     # LLM의 답을 쓰지 못한 이유. 있으면 코드가 확실하게 찾은 것만 알린다.
     unknown: UnknownReason | None = None
+    # 이름은 다르지만 LLM이 그 예약을 적어 둔 것이라고 답한 일정의 제목.
+    own: str | None = None
 
     @property
     def tell(self) -> bool:
@@ -332,10 +334,19 @@ async def decide(
         (overlap, _clashes(overlap, facts.starts_at, reading.minutes, answers.get(number)))
         for number, overlap in enumerate(doubtful, 1)
     ]
+    # 시작하는 때까지 같은 일정이 하나뿐일 때만 그 예약으로 본다.
+    own = [
+        overlap.title
+        for number, overlap in enumerate(doubtful, 1)
+        if overlap.window.start == facts.starts_at
+        and number in answers
+        and answers[number].same is Answer.YES
+    ]
     return Decision(
         sure + tuple(overlap for overlap, clash in clashes if clash is Answer.YES),
         findings.deadline,
         held=tuple(overlap for overlap, clash in clashes if clash is Answer.UNSURE),
+        own=own[0] if len(own) == 1 else None,
     )
 
 
@@ -442,6 +453,9 @@ class Proposals:
                 # 겹치는지 묻지 못했을 뿐이다. 알릴 것이 없는 것과 다르다.
                 raise ResourceReadError("unavailable")
             return None
+        if decision.own:
+            # 문자마다 부르는 이름이 달라도 한 예약으로 잇게, 사용자가 적어 둔 이름으로 제안한다.
+            facts = facts.model_copy(update={"subject": decision.own[:MAX_TITLE]})
         return await self._offer(event, facts, decision)
 
     def review_at(self, facts: NotificationFacts, first_slot: datetime) -> datetime | None:
