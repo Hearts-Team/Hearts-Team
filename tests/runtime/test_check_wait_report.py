@@ -153,7 +153,7 @@ def test_stopping_during_the_wait_neither_redials_nor_writes(monkeypatch, ending
             again = AsyncMock()
             case.execution = replace(case.execution, wait_report=again)
         async with case.serve(model, storage) as (client, checks):
-            for restored in checks.runs.values():
+            for restored in tuple(checks.runs.values()):
                 await restored.worker
             closed = await closed_result(checks, run)
             if closed.recheck and not closed.recheck.stopped:
