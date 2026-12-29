@@ -737,6 +737,17 @@ def test_the_plan_the_model_calls_the_same_gets_the_contact(proxy, live, api, kn
         again = submit(client, owner, _notice(device, text + ". 늦지 마세요")).raise_for_status()
         assert again.json()["proposal_ids"] == []
         assert [p["proposal_id"] for p in offered(client, owner)] == [ready.json()["proposal_id"]]
+        # 전화로 옮긴 뒤 같은 말로 옛 시각을 또 알린다. 일정에 그 예약이 없고 모델에 묻지 않아도 안다.
+        (owned,) = live[0].owners
+        proposals = client.app_state["booking"].proposals
+        client.portal.call(proposals.resolve, owned, UUID(ready.json()["proposal_id"]))
+        moved = {"title": "치과 예약", "window": period(at + timedelta(hours=30))}
+        moved["expected_revision"] = plans(client, owner)["치과 예약"]["revision"]
+        uri = f"/api/calendar/events/{plan['event_id']}"
+        client.put(uri, headers=owner, json=moved).raise_for_status()
+        api[1].extend([reads("치과 진료 예약", starts=at), judges()])
+        last = submit(client, owner, _notice(device, text + ". 꼭 오세요")).raise_for_status()
+        assert last.json()["proposal_ids"] == [] and api[1] == []
 
 
 @pytest.mark.parametrize("change", ["moved", "deleted", "renamed"])

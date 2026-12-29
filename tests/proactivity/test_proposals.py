@@ -138,6 +138,15 @@ def test_the_name_the_user_wrote_is_used_for_the_same_visit(service):
     assert "검진 안내가 팀 회의와" in offered.message
 
 
+def test_the_same_words_are_the_same_visit_after_it_is_written_down(service):
+    """제안한 뒤에 사용자가 그 예약을 다른 이름으로 일정에 적었다. 같은 말로 또 온 문자는 묻지 않아도 안다."""
+    first = message("치과 진료 예약", "9 15:00")
+    assert receive(service(MINE), first, MEETING, listed=False)
+    own, again = booked(first, "가상치과 가기"), message("치과 진료 예약", "9 15:00")
+    answer = reading(events=[("yes", "yes")])
+    assert receive(service(answer), again, MEETING, own, listed=False) is None
+
+
 def test_dental_example_is_offered_once(service):
     data, evidence, facts, received = scene("dental")
     evidence = evidence | evidence["proposal_evidence"]

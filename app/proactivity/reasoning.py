@@ -642,7 +642,6 @@ class Proposals:
 
         LLM도 모르면 다른 일로 본다. 한 번 더 알리는 것이 놓치는 것보다 낫다.
         """
-        subject = draft.source.facts.subject
         problems: dict[UUID, list[ProposalRecord]] = {}
         for record in related:
             if record.source:
@@ -655,7 +654,7 @@ class Proposals:
         named = [
             records
             for records in problems.values()
-            if any(same_name(record.source.facts.subject, subject) for record in records)
+            if any(_named_alike(record, draft) for record in records)
         ]
         if named or not problems:
             return [record for records in named for record in records]
@@ -683,14 +682,21 @@ def _same_plan(record: ProposalRecord, draft: ProposalRecord) -> bool:
     if draft.saved.event_id == uuid5(record.saved.proposal.proposal_id, draft.source.resource_id):
         return True
     if record.source.resource_id == str(record.saved.event_id):
-        return _same_time(record, draft) and same_name(
-            record.source.facts.subject, draft.source.facts.subject
-        )
+        return _same_time(record, draft) and _named_alike(record, draft)
     return (
         record.source.resource_id == draft.source.resource_id
         and record.saved.conflict == draft.saved.conflict
         and (record.source.revision == draft.source.revision or _done_deadline(record, draft))
     )
+
+
+def _named_alike(a: ProposalRecord, b: ProposalRecord) -> bool:
+    """두 제안의 이름이 통하는가. 일정의 이름으로 제안했어도 문자가 부른 이름까지 견준다.
+
+    그래야 같은 말로 또 온 문자를, 모델에 묻지 않고 같은 일로 본다.
+    """
+    names = [(one.source.facts.subject, one.called or one.source.facts.subject) for one in (a, b)]
+    return any(same_name(x, y) for x in names[0] for y in names[1])
 
 
 def _same_time(a: ProposalRecord, b: ProposalRecord) -> bool:
@@ -759,6 +765,7 @@ def _draft(
         reoffer_until=about,
         # 그날 늦게 끝난 전화의 결과도 원래 제안과 대조할 수 있어야 한다.
         reference_until=datetime.combine(last_day + timedelta(days=1), time(), USER_TIMEZONE),
+        called=event.payload["subject"],
     )
 
 
