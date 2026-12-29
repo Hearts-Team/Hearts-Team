@@ -156,7 +156,7 @@ def _change(execution: ExecutionState, evidence: CallEvidence) -> BookingResult:
     if execution.grant.calendar and window:
         calendar, notice = _calendar(execution, window)
         summary += " " + notice
-    elif req.purpose == "reschedule":
+    else:
         summary += " 캘린더 일정은 바꾸지 않았어요."
     return BookingResult(
         outcome="CONFIRMED",
