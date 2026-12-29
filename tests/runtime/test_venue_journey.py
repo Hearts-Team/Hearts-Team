@@ -14,7 +14,7 @@ from tests.memory.lab.test_daily_answers import REASONS, body, send
 
 from .api_helpers import local_client, wait_for_run
 from .openai_helpers import message, response
-from .test_memory_proposals import offer, proposals
+from .test_memory_proposals import NONE, offer, proposals
 from .test_venue_tools import DATA, outputs, reserve, seed, start, tool
 from .test_venue_tools import event as event
 
@@ -107,7 +107,13 @@ def test_daily_dinner_choice_to_two_approved_visits_and_calendar(event, api, use
 
         # D1. 선택과 동의한 이유를 따로 보내고 같은 답의 저장 확인증을 읽는다.
         at = datetime.now(SEOUL)
+        service = client.app_state["memory_proposals"]
+        service.clock = lambda: at
         send(client, "first", at)
+        # 먼저 제안하기가 켜진 앱은 선택 직후에도 조회한다. 이때는 모델이 보류한다.
+        replies.append(tool("ProposalChoice", **NONE.model_dump(mode="json")))
+        assert proposals(client) == []
+        assert len(sent) == 1
         reason = "익숙한 메뉴를 먹으면 편해요"
         request = body("first", at) | {"request_id": str(uuid4())}
         replies.append(tool("Judgement", about_user=True, sensitive=False))
@@ -118,6 +124,9 @@ def test_daily_dinner_choice_to_two_approved_visits_and_calendar(event, api, use
         assert "늘 가던 단골집" in memory["text"] and reason in memory["text"]
 
         # D2. 제안 모델은 취향과 사흘 뒤 일정을 받지만 매장과 시간은 아직 정하지 않는다.
+        page = client.get("/runs/proposals").raise_for_status().json()
+        assert page == {"checking": False, "items": [], "retry_after_seconds": 1}
+        service.clock = lambda: at + timedelta(seconds=page["retry_after_seconds"])
         choice = offer(
             [1],
             [1],

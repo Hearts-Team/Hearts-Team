@@ -22,6 +22,7 @@ from app.core.quota import QuotaSubject
 from app.core.usage import active_usage
 from app.integration.agenda import Agenda
 from app.integration.notice_times import SEOUL
+from app.integration.venues import NAMESPACE as VENUES
 from app.integration.venues import Book, FixtureRequest
 from app.integration.widget_store import owner_key
 from app.interaction import booking
@@ -302,19 +303,23 @@ def test_a_change_in_memory_schedule_or_day_allows_one_more_check(lab):
     asyncio.run(scenario())
 
 
-def test_checks_are_a_minute_apart_and_limited_per_day(lab):
+@pytest.mark.parametrize("venue, seconds", [(False, 60), (True, 1)])
+def test_checks_keep_the_interval_and_daily_limit(lab, venue, seconds):
     async def scenario():
         async with lab() as one:
+            if venue:
+                await Book(one.storage, one.scope).seed(FixtureRequest(request_id=uuid4()), NOW)
             for number in range(24):
                 await one.remember(said(f"가상 습관 {number}"))
                 if number:
-                    one.now += timedelta(seconds=59)
+                    one.now += timedelta(seconds=seconds - 1)
                     assert not (await one.read()).checking
                     one.now += timedelta(seconds=1)
                 await one.check()
             assert len(one.model.sent) == 24
 
             await one.remember(said("하나 더"))
+            assert await one.service.page(one.scope) == ((False, ()), None)
             one.now += timedelta(hours=1)
             assert not (await one.read()).checking
             # 서울의 다음 날에는 다시 확인한다.
@@ -327,13 +332,16 @@ def test_checks_are_a_minute_apart_and_limited_per_day(lab):
     asyncio.run(scenario())
 
 
-def test_a_failed_check_waits_ten_minutes_without_logging_the_words(lab, caplog):
+@pytest.mark.parametrize("venue", [False, True])
+def test_a_failed_check_waits_ten_minutes_without_logging_the_words(lab, caplog, venue):
     async def scenario():
         async with lab(RuntimeError("금요일마다 모임이 있어"), offer([1])) as one:
+            if venue:
+                await Book(one.storage, one.scope).seed(FixtureRequest(request_id=uuid4()), NOW)
             await one.remember(said("금요일마다 모임이 있어"))
             assert await one.check() == ()
             one.now += timedelta(minutes=9, seconds=59)
-            assert not (await one.read()).checking
+            assert await one.service.page(one.scope) == ((False, ()), 1 if venue else None)
             one.now += timedelta(seconds=1)
             assert len(await one.check()) == 1
 
@@ -341,16 +349,21 @@ def test_a_failed_check_waits_ten_minutes_without_logging_the_words(lab, caplog)
     assert "제안 확인 실패" in caplog.text and "모임" not in caplog.text
 
 
-def test_a_check_cut_off_by_a_restart_counts_as_failed(lab):
+@pytest.mark.parametrize("venue", [False, True])
+def test_a_check_cut_off_by_a_restart_counts_as_failed(lab, venue):
     async def scenario():
         async with lab(offer([1])) as one:
+            if venue:
+                await Book(one.storage, one.scope).seed(FixtureRequest(request_id=uuid4()), NOW)
             await one.remember(said("금요일마다 모임이 있어"))
             one.model.ready.clear()
             assert (await one.read()).checking
             await until(lambda: one.model.sent)
         async with lab(offer([1]), storage=one.storage, scope=one.scope) as again:
             assert not (await again.read()).checking
-            again.now += timedelta(minutes=10)
+            again.now += timedelta(minutes=9, seconds=59)
+            assert not (await again.read()).checking
+            again.now += timedelta(seconds=1)
             assert len(await again.check()) == 1
 
     asyncio.run(scenario())
@@ -1364,6 +1377,9 @@ def test_previously_checked_appointment_gets_one_review_with_new_visit_evidence(
             assert json.loads(one.stored())["count"] == 2
 
         async with lab(storage=one.storage, scope=one.scope) as again:
+            # 재시작하고 일정이 달라졌다면 저장된 기본 대기를 그대로 따른다.
+            again.now = one.now + timedelta(seconds=1)
+            assert await again.service.page(one.scope) == ((False, ()), 59)
             again.now = NOW + timedelta(minutes=5)
             again.events = [event]
             assert await again.read() == (False, ())
@@ -1453,6 +1469,94 @@ def test_proposal_result_log_distinguishes_abstention_from_filtering(lab, caplog
     ]
 
 
+def test_venue_answer_revised_during_review_gets_one_prompt_recheck(lab):
+    async def scenario():
+        async with lab(offer([1], [1]), offer([1], [1])) as one:
+            one.events = [appointment("주말 모임", NOW + timedelta(days=2))]
+            await Book(one.storage, one.scope).seed(FixtureRequest(request_id=uuid4()), NOW)
+            await one.remember(said("산책이 좋아"))
+            one.model.ready.clear()
+            assert await one.service.page(one.scope) == ((True, ()), None)
+            await until(lambda: one.model.sent)
+            await one.rewrite("산책이 좋아", said("조용한 길이라 걷기 편해"))
+            assert await one.service.page(one.scope) == ((True, ()), None)
+            one.model.ready.set()
+            assert await one.finished() == ()
+            assert await one.service.page(one.scope) == ((False, ()), 1)
+            assert len(one.model.sent) == 1
+
+            one.now += timedelta(seconds=1)
+            one.model.ready.clear()
+            pages = await asyncio.gather(one.service.page(one.scope), one.service.page(one.scope))
+            assert pages == [((True, ()), None)] * 2
+            one.model.ready.set()
+            (item,) = await one.finished()
+            one.now += timedelta(seconds=2)
+            assert await one.service.page(one.scope) == ((False, (item,)), None)
+            first, second = one.model.sent
+            assert "산책이 좋아" in first and "산책이 좋아" not in second
+            assert "조용한 길" in second and one.events[0].title in second
+            assert json.loads(one.stored())["count"] == 2
+
+    asyncio.run(scenario())
+
+
+def test_venue_deadline_crossed_during_poll_does_not_stop_polling(lab, monkeypatch):
+    async def scenario():
+        async with lab() as one:
+            await Book(one.storage, one.scope).seed(FixtureRequest(request_id=uuid4()), NOW)
+            await one.remember(said("아침에는 걸어서 출근해"))
+            assert await one.check() == ()
+            await one.remember(said("비 오는 날에는 버스를 타"))
+            deadline = NOW + timedelta(seconds=1)
+            settle = one.service._settle
+
+            async def just_before_deadline(record):
+                result = await settle(record)
+                ticks = iter([deadline - timedelta(microseconds=1)])
+                one.service.clock = lambda: next(ticks, deadline)
+                return result
+
+            with monkeypatch.context() as patch:
+                patch.setattr(one.service, "_settle", just_before_deadline)
+                assert await one.service.page(one.scope) == ((False, ()), 1)
+            assert await one.check() == ()
+            assert len(one.model.sent) == 2
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["chat_only", "switch_to_chat", "removed"])
+def test_only_active_regular_venue_ledgers_get_a_short_interval(lab, mode):
+    async def scenario():
+        async with lab() as one:
+            book = Book(one.storage, one.scope)
+            seed = FixtureRequest(request_id=uuid4(), chat_only=mode == "chat_only")
+            await book.seed(seed, NOW)
+            await one.remember(said("아침 산책을 좋아해"))
+            assert await one.check() == ()
+            if mode == "removed":
+                await one.storage.store.adelete(VENUES, book.key)
+            elif mode == "switch_to_chat":
+                await book.seed(
+                    FixtureRequest(
+                        request_id=uuid4(), previous_round_id=seed.request_id, chat_only=True
+                    ),
+                    NOW,
+                )
+            await one.remember(said("한적한 곳을 좋아해"))
+            one.now += timedelta(seconds=1)
+            assert await one.service.page(one.scope) == (
+                (False, ()),
+                None if mode == "removed" else 59,
+            )
+            one.now += timedelta(seconds=59)
+            assert await one.check() == ()
+            assert len(one.model.sent) == 2
+
+    asyncio.run(scenario())
+
+
 def test_venue_proposals_use_current_evidence_and_the_model_can_abstain(lab):
     async def scenario():
         async with lab(NONE, offer([1], [1]), NONE, offer([1], [1])) as one:
@@ -1465,8 +1569,8 @@ def test_venue_proposals_use_current_evidence_and_the_model_can_abstain(lab):
             assert one.events[0].title in one.model.sent[-1]
             await one.remember(said("같이 가는 곳은 한적하면 좋겠어"))
             page, retry = await one.service.page(one.scope)
-            assert not page.checking and retry == 60
-            one.now += timedelta(seconds=60)
+            assert not page.checking and retry == 1
+            one.now += timedelta(seconds=1)
             (item,) = await one.check()
             await one.service.dismiss(one.scope, item.proposal_id)
             await one.remember(said("이번 모임은 세 명이야"))
@@ -1476,7 +1580,7 @@ def test_venue_proposals_use_current_evidence_and_the_model_can_abstain(lab):
             assert "과거 방문 요약" not in one.model.sent[-1]
             second = FixtureRequest(request_id=uuid4(), previous_round_id=seed.request_id)
             await book.seed(second, one.now)
-            one.now += timedelta(seconds=60)
+            one.now += timedelta(seconds=1)
             (new,) = await one.check()
             assert new.proposal_id != item.proposal_id
             await book.seed(
