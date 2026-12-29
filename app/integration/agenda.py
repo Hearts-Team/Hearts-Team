@@ -1,5 +1,6 @@
 """Hearts 개인 일정 원본. 기존 Runtime PostgreSQL에 항목별로 버전을 비교해 저장한다."""
 
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from uuid import UUID, uuid4, uuid5
@@ -12,6 +13,18 @@ from app.contracts.agenda import AgendaEntry, AgendaWrite
 from app.contracts.operations import ResourceReadError
 from app.integration.connectors.kat import normalize
 from app.runtime.checkpoint import RuntimeStore
+
+type Context = tuple[AgendaEntry, tuple[CalendarEvent, ...]]
+
+# 한 SQL 스냅샷에서 원본과 관련 구간의 점유 일정만 읽는다.
+_CONTEXT = (
+    "SELECT key,value FROM store WHERE prefix=%(scope)s AND expires_at IS NULL "
+    "AND (key=%(id)s OR (value->>'window' IS NOT NULL AND EXISTS ("
+    " SELECT 1 FROM unnest(%(starts)s::timestamptz[],%(ends)s::timestamptz[]) AS w(lo,hi) "
+    " WHERE (value#>>'{window,end}')::timestamptz > w.lo "
+    " AND (value#>>'{window,start}')::timestamptz < w.hi))) "
+    "ORDER BY (value#>>'{window,start}')::timestamptz,key"
+)
 
 
 class AgendaConflict(Exception):
@@ -41,6 +54,22 @@ def _entry(row: dict) -> AgendaEntry:
         return item
     except (KeyError, ValueError):
         raise ResourceReadError("incomplete") from None
+
+
+def _context_args(event_id: UUID, periods: tuple[TimeWindow, ...]) -> dict:
+    return {
+        "id": str(event_id),
+        "starts": [period.start for period in periods],
+        "ends": [period.end for period in periods],
+    }
+
+
+def _context(event_id: UUID, rows: list[dict]) -> Context:
+    items = [_entry(row) for row in rows]
+    primary = next((item for item in items if item.event_id == event_id), None)
+    if primary is None:
+        raise ResourceReadError("not_found")
+    return primary, tuple(as_event(item) for item in items if item.window)
 
 
 class Agenda:
@@ -239,23 +268,20 @@ class Agenda:
             events=tuple(as_event(item) for item in items if item.window),
         )
 
-    async def context(
+    async def context(self, event_id: UUID, periods: tuple[TimeWindow, ...]) -> Context:
+        return _context(event_id, await self._rows(_CONTEXT, **_context_args(event_id, periods)))
+
+    @asynccontextmanager
+    async def locked_context(
         self, event_id: UUID, periods: tuple[TimeWindow, ...]
-    ) -> tuple[AgendaEntry, tuple[CalendarEvent, ...]]:
-        """한 SQL 스냅샷에서 원본과 관련 구간의 점유 일정만 읽는다."""
-        rows = await self._rows(
-            "SELECT key,value FROM store WHERE prefix=%(scope)s AND expires_at IS NULL "
-            "AND (key=%(id)s OR (value->>'window' IS NOT NULL AND EXISTS ("
-            " SELECT 1 FROM unnest(%(starts)s::timestamptz[],%(ends)s::timestamptz[]) AS w(lo,hi) "
-            " WHERE (value#>>'{window,end}')::timestamptz > w.lo "
-            " AND (value#>>'{window,start}')::timestamptz < w.hi))) "
-            "ORDER BY (value#>>'{window,start}')::timestamptz,key",
-            id=str(event_id),
-            starts=[period.start for period in periods],
-            ends=[period.end for period in periods],
-        )
-        items = [_entry(row) for row in rows]
-        primary = next((item for item in items if item.event_id == event_id), None)
-        if primary is None:
-            raise ResourceReadError("not_found")
-        return primary, tuple(as_event(item) for item in items if item.window)
+    ) -> AsyncGenerator[Context]:
+        """블록이 끝날 때까지 같은 소유자의 일정 쓰기를 모두 기다리게 한다.
+
+        블록에서는 짧은 로컬 작업만 한다. 같은 연결 풀을 다시 쓰면 잠금을 기다리는 쓰기와
+        서로 막히고, 오래 걸리면 기다리던 쓰기가 DB 제한 시간을 넘겨 실패한다.
+        """
+        async with self._locked() as db:
+            result = await db.execute(
+                _CONTEXT, {"scope": self.prefix, **_context_args(event_id, periods)}
+            )
+            yield _context(event_id, await result.fetchall())

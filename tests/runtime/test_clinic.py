@@ -1,9 +1,10 @@
 """실제 문의 실행이 남긴 결과로 예약 확정과 일정 반영을 따로 승인한다. 외부 연결은 없다."""
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -64,10 +65,17 @@ class Journey:
         response = self.client.get("/api/calendar/events", headers=self.headers, params=period)
         return {item["event_id"]: item for item in response.raise_for_status().json()}
 
-    def put(self, body, event_id=None):
-        return self.client.portal.call(
-            self.agenda.put, event_id or uuid4(), AgendaWrite.model_validate(body)
-        )
+    async def edit(self, change):
+        """캘린더 API와 같은 저장 경로다. 제안함의 소유자 잠금은 거치지 않는다."""
+        source, revision = UUID(self.saved["event_id"]), UUID(self.saved["revision"])
+        if change == "collision":
+            await self.agenda.put(uuid4(), AgendaWrite(title="새 회의", window=self.slot))
+        elif change == "revision":
+            body = {k: v for k, v in self.saved.items() if k not in ("event_id", "revision")}
+            body |= {"title": "치과 재진", "expected_revision": revision}
+            await self.agenda.put(source, AgendaWrite.model_validate(body))
+        else:
+            await self.agenda.delete(source, revision)
 
 
 def _actions(card):
@@ -207,13 +215,7 @@ def test_changed_calendar_blocks_the_old_button(journey, change, booked):
             j.press(card, "clinic_book")
             (card,) = j.cards()
         source, revision = UUID(j.saved["event_id"]), UUID(j.saved["revision"])
-        if change == "collision":
-            j.put({"title": "새 회의", "window": j.slot})
-        elif change == "revision":
-            body = {k: v for k, v in j.saved.items() if k not in ("event_id", "revision")}
-            j.put(body | {"title": "치과 재진", "expected_revision": revision}, source)
-        else:
-            j.client.portal.call(j.agenda.delete, source, revision)
+        j.client.portal.call(j.edit, change)
         before = j.events()
         j.refused(card, "clinic_calendar" if booked else "clinic_book")
 
@@ -227,6 +229,84 @@ def test_changed_calendar_blocks_the_old_button(journey, change, booked):
         assert _actions(blocked) == ["clinic_skip" if booked else "clinic_decline"]
         j.press(blocked, _actions(blocked)[0])
         assert j.events() == before
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize("change", ["collision", "revision", "deleted"])
+def test_calendar_edit_during_the_claim_stops_the_booking(journey, monkeypatch, change):
+    with journey() as j:
+        (offer,) = j.cards()
+        operations = j.client.app_state["operations"]
+        claim, book = operations.try_claim, AsyncMock(wraps=j.desk.book)
+        monkeypatch.setattr(j.desk, "book", book)
+
+        async def edited(action):
+            claimed = await claim(action)
+            await j.edit(change)
+            return claimed
+
+        with monkeypatch.context() as patch:
+            patch.setattr(operations, "try_claim", edited)
+            j.press(offer, "clinic_book")
+        book.assert_not_awaited()
+        (unsent,) = j.cards()
+        assert not unsent.actions and "요청하지 않았어요" in unsent.title
+        # 선점한 시도는 남는다. 이전 버튼으로 다시 보내거나 다른 선택으로 바꾸지 않는다.
+        j.refused(offer, "clinic_book")
+        j.refused(offer, "clinic_decline")
+        book.assert_not_awaited()
+
+
+@pytest.mark.runtime_db
+def test_calendar_writers_wait_until_the_clinic_answers(journey, monkeypatch):
+    with journey() as j:
+        (offer,) = j.cards()
+        pool, book, writers = j.agenda.pool, j.desk.book, []
+
+        async def answer(*args):
+            # 남은 연결을 모두 잠금 대기에 쓴다. 잠금 안에서 연결을 더 요구하면 서로 막힌다.
+            writers.extend(asyncio.create_task(j.edit("collision")) for _ in range(pool.max_size))
+            done, _ = await asyncio.wait(writers, timeout=0.2)
+            assert not done and pool.get_stats()["requests_waiting"]
+            return await book(*args)
+
+        async def finish():
+            await asyncio.gather(*writers)
+
+        monkeypatch.setattr(j.desk, "book", answer)
+        j.press(offer, "clinic_book")
+        j.client.portal.call(finish)
+        # 예약은 확정됐다. 뒤늦게 겹친 일정은 별도 승인인 일정 반영만 막는다.
+        (blocked,) = j.cards()
+        assert _actions(blocked) == ["clinic_skip"]
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize("sent", [False, True])
+def test_lost_calendar_lock_keeps_what_really_happened(journey, monkeypatch, sent):
+    with journey() as j:
+        (offer,) = j.cards()
+        original, book = Agenda.locked_context, AsyncMock(wraps=j.desk.book)
+        monkeypatch.setattr(j.desk, "book", book)
+
+        @asynccontextmanager
+        async def lost(self, *args):
+            if sent:
+                async with original(self, *args) as held:
+                    yield held
+            raise ResourceReadError("unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Agenda, "locked_context", lost)
+            j.press(offer, "clinic_book")
+        j.refused(offer, "clinic_book")
+        assert book.await_count == sent
+        (card,) = j.cards()
+        assert ("clinic_calendar" in _actions(card)) == sent
+        # 예약처 기록이 없어져도 확정된 결과와 보내지 않은 시도를 모르는 결과로 바꾸지 않는다.
+        j.desk.discard(j.scope)
+        assert j.cards() == ([] if sent else [card])
+        j.client.portal.call(j.edit, "collision")
 
 
 @pytest.mark.runtime_db

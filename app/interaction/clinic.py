@@ -17,7 +17,16 @@ from fastapi import HTTPException, Request
 from psycopg import Error as DatabaseError
 from pydantic import AwareDatetime
 
-from app.contracts import Action, Scope, TimeWindow, ToolOutcome, ToolResult, Verdict, Verification
+from app.contracts import (
+    Action,
+    CalendarEvent,
+    Scope,
+    TimeWindow,
+    ToolOutcome,
+    ToolResult,
+    Verdict,
+    Verification,
+)
 from app.contracts._base import Contract
 from app.contracts.agenda import AgendaEntry
 from app.contracts.inbox import Button, Card, Command
@@ -30,6 +39,9 @@ from app.runtime.check_state import ClosedCheck
 from app.runtime.router import completed_checks
 
 from .booking import available_windows
+
+# 예약처를 부르기 전에 멈춘 시도. 예약처가 거절했거나 기록이 지워진 경우와 구분한다.
+_NOT_SENT = {"dispatch": "not_sent"}
 
 
 class Reservation(Contract, frozen=True):
@@ -55,7 +67,10 @@ class ClinicReceipt(Contract, frozen=True):
 
 class ClinicDesk(Protocol):
     async def book(self, operation_id: UUID, booking: Reservation) -> ClinicReceipt:
-        """같은 operation_id에는 처음 만든 기록을 반환한다. 받을 수 없는 시간은 declined다."""
+        """같은 operation_id에는 처음 만든 기록을 반환한다. 받을 수 없는 시간은 declined다.
+
+        소유자의 일정 잠금 안에서 부른다. 네트워크나 Runtime 저장소를 쓰는 예약처는 연결하지 않는다.
+        """
         ...
 
     async def receipt(self, owner: Scope, operation_id: UUID) -> ClinicReceipt | None:
@@ -222,17 +237,22 @@ class _Flow:
         self, slots: tuple[TimeWindow, ...]
     ) -> tuple[AgendaEntry | None, tuple[TimeWindow, ...]]:
         """문의할 때와 같은 버전의 원본과, 아직 다른 일정과 겹치지 않는 시간."""
-        source = self.inquiry.receipt
         try:
-            item, events = await self.agenda.context(source.calendar_id, slots)
+            item, events = await self.agenda.context(self.inquiry.receipt.calendar_id, slots)
         except ResourceReadError as exc:
             if exc.code == "not_found":
                 return None, ()
             raise
+        return item, self._free(item, events, slots)
+
+    def _free(
+        self, item: AgendaEntry, events: tuple[CalendarEvent, ...], slots: tuple[TimeWindow, ...]
+    ) -> tuple[TimeWindow, ...]:
+        source = self.inquiry.receipt
         if item.revision != source.revision:
-            return None, ()
+            return ()
         others = [e for e in events if e.event_id != str(source.calendar_id)]
-        return item, available_windows(slots, others, _now())
+        return available_windows(slots, others, _now())
 
     async def _settle(self, action: Action) -> None:
         """외부 변경이 없는 선택만 기록한다."""
@@ -266,6 +286,16 @@ class _Flow:
         reservation = self.inquiry.reservation(slot)
         receipt = await self.desk.receipt(self.owner, self.book_id)
         if receipt is None:
+            if isinstance(saved, ToolResult) and saved.data == _NOT_SENT:
+                return [
+                    self._step(
+                        "book-unsent",
+                        "예약을 요청하지 않았어요",
+                        "요청하기 직전에 일정이 바뀌었거나 시간이 지났거나, 일정을 확인하지 못했어요. "
+                        "캘린더를 확인해 주세요.",
+                        [f"요청하려던 시간: {_span(slot)}"],
+                    )
+                ]
             # 결과까지 받은 뒤 예약처 기록이 지워졌으면 시험 자료를 비운 것이다.
             if _applied(saved) or _failed(saved):
                 return []
@@ -325,15 +355,22 @@ class _Flow:
     async def _book(self, action: Action, reservation: Reservation) -> None:
         claim = await self.store.try_claim(action)
         if not isinstance(claim, ExecutionClaim):
-            return  # 이미 보낸 요청이다. 다음 조회에서 예약처의 기록만 읽는다.
+            return  # 이미 선점한 시도다. 다음 조회에서 저장된 결과와 예약처의 기록만 읽는다.
+        outcome, data = ToolOutcome.FAILED, _NOT_SENT
+        slots = (reservation.window,)
         try:
-            receipt = await self.desk.book(self.book_id, reservation)
+            # 카드를 만든 뒤나 선점하는 동안 바뀐 일정으로 예약하지 않게 잠금 안에서 다시 확인한다.
+            async with self.agenda.locked_context(reservation.source_id, slots) as current:
+                if self._free(*current, slots):
+                    outcome, data = ToolOutcome.UNKNOWN, {}
+                    receipt = await self.desk.book(self.book_id, reservation)
+                    confirmed = receipt.status == "confirmed"
+                    outcome = ToolOutcome.SUCCEEDED if confirmed else ToolOutcome.FAILED
         except (ResourceReadError, OSError):
-            outcome = ToolOutcome.UNKNOWN
-        else:
-            outcome = ToolOutcome.SUCCEEDED if receipt.status == "confirmed" else ToolOutcome.FAILED
+            pass  # outcome에는 끊기기 전까지 확인한 사실이 남아 있다.
+        # 일정 쓰기가 잠금을 기다리며 연결을 모두 쓸 수 있어, 잠금을 푼 뒤에 결과를 저장한다.
         await self.store.record_result(
-            claim, ToolResult(operation_id=action.operation_id, outcome=outcome)
+            claim, ToolResult(operation_id=action.operation_id, outcome=outcome, data=data)
         )
 
     async def _calendar(self, slot: TimeWindow, receipt: ClinicReceipt) -> _Step:
