@@ -86,7 +86,7 @@
 
 ## Memory
 
-[PersistentOperationStore](../app/memory/idempotency.py)는 PostgreSQL에 실행권과 결과를 보존합니다. 예약 서버를 시작할 때 Runtime 연결 풀로 `await store.setup()`을 호출합니다. 예약 문의 실행과 휴대폰 시험의 반품·전화·예약 확정·일정 반영에 사용합니다. 미확인 작업은 재실행하지 않고 원본을 대조합니다. DB 오류는 `ConnectionError`로 바꿔 실행부가 다른 전송 오류처럼 미확인으로 처리하게 하고, 로그에는 오류 종류만 남깁니다. 보관 기한과 예외는 [개인정보 문서](privacy.md)를 따릅니다. [FakeOperationStore](../mocks/memory.py)는 한 이벤트 루프에서만 쓰는 대역입니다.
+[PersistentOperationStore](../app/memory/idempotency.py)는 PostgreSQL에 실행권과 결과를 보존합니다. 예약 서버를 시작할 때 Runtime 연결 풀로 `await store.setup()`을 호출합니다. 준비하지 못하면 일정 반영을 약속하지 않고 나머지 기능은 그대로 시작합니다. [예약 확정 뒤 본인 일정을 옮길 때](kat-calls.md#시험-번호에만-예약-확정하기)와 휴대폰 시험의 반품·전화·예약 확정·일정 반영에 사용합니다. 미확인 작업은 재실행하지 않고 원본을 대조합니다. DB 오류는 `ConnectionError`로 바꿔 실행부가 다른 전송 오류처럼 미확인으로 처리하게 하고, 로그에는 오류 종류만 남깁니다. 보관 기한과 예외는 [개인정보 문서](privacy.md)를 따릅니다. [FakeOperationStore](../mocks/memory.py)는 한 이벤트 루프에서만 쓰는 대역입니다.
 
 ```python
 from app.contracts import Action, ToolResult, Verification
