@@ -286,7 +286,7 @@ def test_what_to_tell_is_asked_through_the_shared_model(converse):
             findings = assess(facts, calendar(meeting), NOW)
             decision = await decide(facts, findings, create_bedrock_model(), no_wait)
         assert [overlap.title for overlap in decision.overlaps] == ["팀 회의"]
-        assert usage.summary().roles[0].role == "mail_classify"
+        assert usage.summary().roles[0].role == "notice_read"
 
     run(scenario)
     [sent] = converse.call_args_list
