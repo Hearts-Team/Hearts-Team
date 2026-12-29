@@ -183,6 +183,7 @@ Google 캘린더에만 있는 일정과는 비교하지 않는다. 문의처를 
 | 문의에만 답을 받음 | `completed` | `ANSWERED` / `not_requested` |
 | 다른 시간 제안이나 추가 확인이 필요해 종료 | `partial_failed` | `ALTERNATIVE` 또는 `NEEDS_USER` / `not_requested` |
 | 상대가 거절했거나 처리 여부 불명 | `failed` | `DECLINED` 또는 `UNKNOWN` / `not_requested` |
+| 상대가 받지 않았거나 통화 중이어서 연결되지 않음 | `failed` | `UNKNOWN` / `not_requested`. `summary`에 연결되지 않아 하지 못한 일을 적는다 |
 
 승인이나 답변을 기다릴 때는 이 표를 적용하지 않는다. 사용자가 실행을 중지해 `cancelled`로 끝나도 이미 확인한 예약과 일정의 결과는 함께 표시한다. 실행 중지를 예약 취소로 안내하지 않는다.
 

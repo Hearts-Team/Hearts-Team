@@ -35,7 +35,15 @@ from app.contracts.operations import BlockReason, RecheckPolicy, ResourceReadErr
 from app.core.usage import log_phase
 from app.integration.connectors.kat import CallSpec, KatError, normalize
 
-from .phone import CALL_WAIT_SECONDS, FINAL, Call, ConfirmReport, InquiryState, PhoneService
+from .phone import (
+    CALL_WAIT_SECONDS,
+    FINAL,
+    UNREACHED,
+    Call,
+    ConfirmReport,
+    InquiryState,
+    PhoneService,
+)
 
 
 def allowed_destination(number: str) -> bool:
@@ -105,12 +113,23 @@ def _facts(action: Action, record: Call) -> dict:
     return facts
 
 
+def _unreached(action: Action, record: Call) -> dict:
+    """들은 답은 없지만, 연결되지 않은 전화로는 예약이 바뀔 수 없다는 것까지는 안다."""
+    return {
+        "report": "final",
+        "operation_id": action.operation_id,
+        "report_ref": str(record.receipt.requestId),
+        "report_version": 1,
+        "effect": "unchanged",
+    }
+
+
 def _result(
     action: Action,
     *,
     sent: bool | None = None,
     blocked: BlockReason | None = None,
-    reported: Call | None = None,
+    facts: dict | None = None,
 ) -> ToolResult:
     dispatch = "not_sent" if blocked else "sent" if sent else "unknown"
     evidence = CallEvidence.model_validate(
@@ -123,7 +142,7 @@ def _result(
             "answer": "unknown",
             "alternatives": (),
         }
-        | (_facts(action, reported) if reported else {})
+        | (facts or {})
     )
     result = ToolResult(
         operation_id=action.operation_id,
@@ -474,7 +493,9 @@ class KatBookingPhone:
                     and receipt.callHistoryId
                     and receipt.callHistoryId == record.history_id
                 ):
-                    return _result(action, sent=True, reported=record)
+                    return _result(action, sent=True, facts=_facts(action, record))
+                if receipt.status in UNREACHED and not record.report:
+                    return _result(action, sent=True, facts=_unreached(action, record))
                 return _result(action, sent=True)
         except HTTPException as exc:
             if exc.status_code == 404:

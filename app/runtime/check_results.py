@@ -15,7 +15,7 @@ from app.contracts import (
     TimeWindow,
     ToolOutcome,
 )
-from app.contracts.booking import CallEvidence
+from app.contracts.booking import CallEvidence, CallRequirements
 
 from .check_state import (
     ACCESS_GUIDANCE,
@@ -184,6 +184,27 @@ def _alternative(report: CallEvidence) -> BookingResult:
     )
 
 
+def unreached(report: CallEvidence) -> bool:
+    """상대와 말하지 못하고 끝난 전화인가. 답을 듣지 못했는데 예약이 그대로라고 아는 경우는 이것뿐이다."""
+    return report.report == "final" and report.effect == "unchanged" and report.answer == "unknown"
+
+
+def _missed(req: CallRequirements) -> BookingResult:
+    if req.mode == "inquire_only":
+        undone = "가능한 시간을 묻지 못했어요."
+    elif req.purpose == "reschedule":
+        undone = "예약을 옮기지 못했어요."
+    else:
+        undone = "예약하지 못했어요."
+    return BookingResult(
+        outcome="UNKNOWN",
+        summary=(
+            f"상대가 전화를 받지 않았거나 통화 중이어서 {undone} "
+            "자동으로 다시 걸지 않으니 필요하면 직접 연락해 주세요."
+        ),
+    )
+
+
 def _not_dialed(execution: ExecutionState) -> bool:
     phone = execution.phone
     return (
@@ -242,6 +263,8 @@ def _booking(state: CheckRef, inputs: "CheckInputs | None") -> BookingResult | N
         return unknown
     if report.effect in ("booked", "rescheduled"):
         return _change(execution, report)
+    if unreached(report):
+        return _missed(execution.grant.phone.requirements)
     if report.target_match == "different":
         return unknown
     if report.answer == "declined":
