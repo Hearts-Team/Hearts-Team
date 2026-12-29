@@ -5,7 +5,7 @@ import hashlib
 import os
 import socket
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -159,9 +159,20 @@ class Storage:
         default_factory=dict, repr=False, compare=False
     )
 
+    # 기억이나 일정으로 만든 글을 따로 보관하는 기능이 등록한다. 근거가 사라진 글을 바로 지운다.
+    evidence_listeners: list[Callable[[Scope], None]] = field(
+        default_factory=list, repr=False, compare=False
+    )
+
     def refresh_widgets(self, scope: Scope) -> None:
         if event := self.widget_events.get(scope):
             event.set()
+
+    def evidence_changed(self, scope: Scope) -> None:
+        """기억이나 일정을 저장하거나 지운 뒤 부른다. 위젯도 두 자료를 모두 쓴다."""
+        self.refresh_widgets(scope)
+        for notify in self.evidence_listeners:
+            notify(scope)
 
     def remember_unconfirmed(self, scope: Scope, request_id: UUID, run_id: UUID) -> None:
         key = (scope, request_id)

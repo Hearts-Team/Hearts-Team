@@ -1,6 +1,7 @@
 """공용 Swagger에 노출할 라우터만 사용한다. 내부 API와 관리용 모델은 포함하지 않는다."""
 
 from typing import Literal
+from uuid import UUID
 
 from fastapi import APIRouter, FastAPI
 from pydantic import BaseModel, Field
@@ -42,10 +43,19 @@ class BookingConfig(BaseModel):
     push_platforms: list[Literal["ios", "android"]] = []
 
 
+class MemoryConfig(BaseModel):
+    answers: bool = Field(default=False, description="오늘의 친해지기 답을 기억에 저장할 수 있는지")
+    proposals: bool = Field(default=False, description="기억으로 만든 제안을 조회할 수 있는지")
+
+
 class Config(BaseModel):
     booking: BookingConfig = BookingConfig()
     phone_enabled: bool = False
     memory_enabled: bool = False
+    memory: MemoryConfig = MemoryConfig()
+    user_id: UUID = Field(
+        description="개인 API 키를 새로 받아도 바뀌지 않는 내 식별자. 앱이 기기에 둔 설정을 이어 쓸 때 사용합니다."
+    )
     shared: bool
     web_session: bool
     developer_keys: bool

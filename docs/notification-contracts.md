@@ -54,7 +54,7 @@ print(decision.model_dump_json(exclude_none=True))
 | 신규 | `GET /api/proposals/{proposal_id}` | 없음 | 200 `Proposal` |
 | 신규 | `POST /api/proposals/{proposal_id}/check` | `ProposalCheck` | 202 `{"run_id":"<UUID>"}`. `GET /api/runs/{run_id}`로 조회 |
 | 신규 | `GET /api/pending` | 없음 | 200. 버전 2는 `BookingApprovalView[]`, 기존 형식은 `BookingApproval[]`. 현재 사용자의 유효한 예약 승인만 반환 |
-| 설계 예시 | `POST /api/preferences/answers` | `PreferenceAnswer` | 공용 서버 미등록 |
+| 신규 | `POST /api/runs/memory/answers` | `PreferenceAnswer` | 204. [오늘의 친해지기 답](interfaces.md#오늘의-친해지기-답-기억하기)을 기억에 저장 |
 | 확장 | `POST /api/runs/{run_id}/decision` | 예약에는 `BookingDecision`, 나머지는 기존 `DecideRun` | 200 `RunView`. 결정 접수이지 예약 완료가 아님 |
 | 확장 | `GET /api/runs/{run_id}` | 없음 | 200 `RunView`. 버전 2의 승인 상태는 `booking_state`, 종료 결과는 `result_version`과 선택 필드 `booking_result`로 제공 |
 | 확장 | `GET /api/runs/{run_id}/events` | 없음 | SSE의 마지막 `result`에 조회와 같은 `RunView` 제공 |

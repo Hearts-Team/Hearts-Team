@@ -57,7 +57,7 @@ async def save(
 ) -> AgendaEntry:
     try:
         saved = await agenda.put(event_id, body)
-        request.state.storage.refresh_widgets(request.state.scope)
+        request.state.storage.evidence_changed(request.state.scope)
         return saved
     except ValueError:
         raise HTTPException(422, "문의할 수신 번호를 확인하세요.") from None
@@ -66,4 +66,4 @@ async def save(
 @router.delete("/{event_id}", status_code=204, summary="확인한 버전의 일정만 삭제")
 async def remove(request: Request, agenda: PersonalAgenda, event_id: UUID, revision: UUID):
     await agenda.delete(event_id, revision)
-    request.state.storage.refresh_widgets(request.state.scope)
+    request.state.storage.evidence_changed(request.state.scope)
