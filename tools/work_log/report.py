@@ -28,10 +28,12 @@ _FAILED = {
 _MISSING = {
     **{key: f"{what} 확인 후 add로 check 결과를 기록하세요." for key, what in _CHECKS.items()},
     "ci": "필수 CI 검사가 끝나면 같은 커밋의 결과를 pr로 기록하세요.",
+    "memory": "Memory 미실행·미판정 또는 재검수에 남은 사례를 확인하세요.",
     "requests": "독립 전송 기록과 대조해 실행을 기록하고, 무전송이면 모델 청구 0도 확인하세요.",
     "retries": "실행별 재시도 건수를 확인해 같은 --run과 새 --event로 보완하세요.",
     "tokens": "캐시를 한 번만 포함한 토큰 합계를 같은 --run과 새 --event로 보완하세요.",
     "billed": "청구 내역과 대조해 add로 bill에 실제 청구액을 기록하세요.",
+    "focus": "잰 시간을 confirm으로 확인하거나 바로잡으세요.",
     "minutes": "해당 단계의 참여자별 작업 시간을 합산해 add로 time에 분 단위로 기록하세요.",
     "complete": "검증한 결과를 인계한 뒤 finish로 종료 시각을 기록하세요.",
     "wall_us": "요청 접수부터 인계까지의 경과 시간을 확인하세요.",
@@ -63,6 +65,24 @@ def _request_action(row: dict) -> str:
     return "독립 전송 기록과 대조한 건수를 같은 --run과 새 --event로 보완하세요."
 
 
+def _focus_action(focus: dict) -> str:
+    """먼저 시작한 구간부터 안내한다. 재는 중인 구간은 항상 마지막이다."""
+    item = focus["suggestions"][0]
+    span = item["span"]
+    if span == focus["active"]:
+        return f"일을 멈추면 새 --event로 pause --span {span} 실행 후 confirm으로 확인하세요."
+    if item["phase"] is None:
+        return (
+            f"구간 {span}: 잰 시간은 {item['minutes']}분이고 단계를 알 수 없습니다. "
+            f"새 --event로 confirm --span {span} --accept --phase에 실제 단계를 지정하세요. "
+            "시간이 다르면 --accept 대신 --minutes를 쓰세요."
+        )
+    return (
+        f"구간 {span}: {item['phase']} {item['minutes']}분을 제안합니다. 맞으면 새 --event로 "
+        f"confirm --span {span} --accept를, 다르면 --minutes와 --phase로 바로잡으세요."
+    )
+
+
 def _action(summary: dict) -> tuple[str, str]:
     for key in ("risks", "failures", "missing"):
         summary[key].sort(key=_reason_order)
@@ -75,6 +95,8 @@ def _action(summary: dict) -> tuple[str, str]:
         action = _MISSING[code.partition(".")[0]]
         if code == "requests" and summary["facts"].get("runs"):
             action = _request_action(summary["row"])
+        elif code == "focus":
+            action = _focus_action(summary["facts"]["focus"])
         return "P2", f"{code}: {action}"
     return "P3", "사전 계획으로 전후를 비교하세요. 아직 절감 판정 전입니다."
 
