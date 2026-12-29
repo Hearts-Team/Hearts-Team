@@ -582,6 +582,23 @@ def test_an_all_day_entry_is_not_a_clash_by_itself(service, answers, meeting, en
     assert (proposal and proposal.message.endswith(ending)) == (ending and True)
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_only_the_all_day_entry_the_user_answered_is_not_asked_again(service, changed):
+    judge = service(*([reading(events=[("no", "no")])] if changed else []))
+    one = message("치과 예약", "9 15:00", source="notification", resource_id="own", revision="r1")
+    trip = event("가족 여행", "9 00:00", "10 00:00")
+    calendar = synced(NOW, booked(one), trip, period=("9 15:00", "9 15:30"))
+    answered = ConflictRef(
+        account_id=calendar.account_id,
+        event_id=trip.event_id,
+        revision="다른 버전" if changed else trip.revision,
+    )
+    proposal = asyncio.run(
+        judge.evaluate_calendar(one, calendar, until=at("9 13:00"), answered=answered)
+    )
+    assert (proposal is None) is changed
+
+
 def test_an_all_day_entry_is_asked_again_after_an_outage(service):
     judge = service(aws_error("ExpiredTokenException"))
     one = message("치과 예약", "9 15:00", resource_id="own", revision="r1")

@@ -59,7 +59,7 @@ from app.memory.idempotency import PersistentOperationStore
 from app.memory.personalization import appointment_hour
 from app.memory.store import MemoryStore
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
-from app.proactivity.reasoning import Proposals
+from app.proactivity.reasoning import Proposals, Unanswered
 from app.proactivity.state import _same_deadline, same_name
 from app.proactivity.store import OutdatedRequest
 from app.runtime.check_delivery import DeliveryProviders
@@ -642,6 +642,7 @@ class Booking:
         # 이어진다. 해결된 것은 아니어서, 문의를 끝내지 않고 희망 시간이 지나면 다시 도울 수 있다.
         # 여기서 닫으면 저장하다 중단돼도 뒤에서 이어 간다. 알림의 접수에는 맞는 제안이 없다.
         await asyncio.to_thread(self.store.expire_proposal, owner, receipt.notification_id)
+        before = await asyncio.to_thread(self.store.get_proposal, owner, receipt.notification_id)
         original = receipt.periods.original
         try:
             item, events = await agenda.context(
@@ -693,7 +694,11 @@ class Booking:
                 periods = Periods(original=original, windows=slots)
                 if await asyncio.to_thread(self.store.prepare_offer, owner, receipt, periods):
                     await self.proposals.evaluate_calendar(
-                        event, calendar, until=slots[0].start, announce=announce
+                        event,
+                        calendar,
+                        until=slots[0].start,
+                        announce=announce,
+                        answered=before and before.conflict,
                     )
                     self.outbox.changed.set()
         await asyncio.to_thread(self.store.reviewed, owner, receipt, next_time)
@@ -832,10 +837,11 @@ class Booking:
                         continue
                     with using(self._usage()):
                         await self._evaluate(owner, receipt)
-            except _REVIEW_ERRORS:
+            except _REVIEW_ERRORS as exc:
                 logger.warning("예약 제안 재확인을 연기했습니다.")
-                # 글에서 읽은 일은 모델에 다시 물어야 한다. 장애가 이어질 때 자주 묻지 않는다.
-                wait = timedelta(minutes=1 if receipt.periods.windows else 10)
+                # 모델에 다시 물어야 하는 일이다. 장애가 이어질 때 자주 묻지 않는다.
+                asks = isinstance(exc, Unanswered) or not receipt.periods.windows
+                wait = timedelta(minutes=10 if asks else 1)
                 await asyncio.to_thread(self.store.reviewed, owner, receipt, now() + wait)
 
     def entry_changed(self, owner: Scope) -> None:
