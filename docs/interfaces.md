@@ -39,7 +39,7 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 Android는 `platform: android`로 등록한다. [Android 예약 알림](notification-contracts.md#android-예약-알림)은 iPhone과 달리 건강검진 **예약 시각**도 받는다. 검진 마감과 구분한다.
 
 - [알림 전송과 개인 정보](notification-contracts.md#iphone-예약-알림)에서 허용된 업무명과 한국 시간을 보낸다. 모든 시각 처리는 수신 시각 기준이다. 조회한 제안의 ID와 버튼을 검증하는 카드 ID를 바꿔 쓰지 않는다.
-- `Card.reference_id`와 `Card.booking_stage`는 [제안함](developer-api.md#제안함)의 선택 필드다. 현재 카드의 동작을 보낼 때는 `target_id`에 `Card.id`를 쓴다.
+- `Card.reference_id`, `Card.booking_stage`, `Card.checkup_call`은 [제안함](developer-api.md#제안함)의 선택 필드다. 현재 카드의 동작을 보낼 때는 `target_id`에 `Card.id`를 쓴다.
 - `InquiryNeeded.preferred_window`는 저장된 선호에 맞는 빈 구간이 있을 때만 포함하는 `TimeWindow`다. `ContactRequest`도 같은 값을 받는다. 사용자가 바꾼 구간이 우선이며 문의 동작은 승인 단계에서만 가능하다.
 - 등록한 예약처를 통한 확정과 Google 일정 변경은 [예약처 시범 연결](booking-pilot.md)을 따른다. 기존 전화 문의 규격은 유지한다.
 

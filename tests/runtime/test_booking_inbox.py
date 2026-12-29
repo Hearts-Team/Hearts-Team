@@ -102,7 +102,7 @@ def _checkup_sms(client, owner, at):
     )
 
 
-def _checkup_plan(client, owner, at, title="건강검진 예약"):
+def _checkup_plan(client, owner, at, title="건강검진 예약", *, destination="가상 검진센터"):
     windows = [period(at + timedelta(days=day, minutes=30), 0.5) for day in (4, 5)]
     return put_event(
         client,
@@ -110,7 +110,7 @@ def _checkup_plan(client, owner, at, title="건강검진 예약"):
         title,
         at,
         window=period(at, 0.5),
-        inquiry={"destination": "가상 검진센터", "phone_number": _CENTER, "windows": windows},
+        inquiry={"destination": destination, "phone_number": _CENTER, "windows": windows},
     )
 
 
@@ -336,6 +336,7 @@ def test_other_checkup_notices_keep_the_confirmed_number_policy(
         assert _actions(offer) == {"booking_check"}
         _post(client, owner, offer, "booking_check")
         approval = _wait(client, owner, "booking_inquire_only")
+        assert "checkup_call" not in approval
         assert _actions(approval) == {
             "booking_inquire_only",
             "booking_confirm_within_limits",
@@ -444,13 +445,22 @@ def _wait_stage(client, owner, run_id, stage):
             if card.get("reference_id") == run_id and card.get("booking_stage") == stage:
                 assert not card["actions"] and page["refresh_after"] == 2
                 assert _CENTER not in str(card)
+                assert "checkup_call" not in card
                 return
         assert time.monotonic() < deadline, page
         time.sleep(0.1)
 
 
+@pytest.mark.parametrize(
+    ("destination", "display"),
+    [
+        ("가상 검진센터", "가상 검진센터 · 끝 0000"),
+        ("가상 검진센터 010-0000-0000", "가상 검진센터 *** · 끝 0000"),
+        ("가상 검진센터 010/0000/0000", "예약 문의처 · 끝 0000"),
+    ],
+)
 def test_checkup_inquiry_only_follows_same_call_and_never_offers_confirmation(
-    proxy, live, api, monkeypatch
+    proxy, live, api, monkeypatch, destination, display
 ):
     _, kat = live
     monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", _CENTER)
@@ -462,7 +472,7 @@ def test_checkup_inquiry_only_follows_same_call_and_never_offers_confirmation(
         name = uuid4().hex
         owner = {"X-API-Key": issue(client, name)["api_key"]}
         other = _owner(client)
-        _, plan, source = _checkup_plan(client, owner, at)
+        _, plan, source = _checkup_plan(client, owner, at, destination=destination)
         first, second = plan["inquiry"]["windows"]
         put_event(client, owner, "발표", at)
         put_event(client, owner, "다른 일정", datetime.fromisoformat(first["start"]))
@@ -477,18 +487,23 @@ def test_checkup_inquiry_only_follows_same_call_and_never_offers_confirmation(
         (offer,) = _bookings(_page(client, owner))
         assert not _bookings(_page(client, other))
         assert _CENTER not in str(offer) and not sent
+        assert "checkup_call" not in offer
         _post(client, owner, offer, "booking_check")
         approval = _wait(client, owner, "booking_inquire_only")
         assert _actions(approval) == {"booking_inquire_only", "booking_decline"}
         assert "booking_stage" not in approval
         details = " ".join(approval["details"])
-        assert _CENTER in details and "가상 검진센터" in details and "개인정보" in details
+        assert approval["details"][0] == f"문의처: {display}"
+        assert details.count(_CENTER) == 1 and "개인정보" in details
         assert "확정·변경·취소" in details and not kat.events
         v2 = owner | {BOOKING_HEADER: "2"}
         pending = client.get("/api/pending", headers=v2).raise_for_status()
         assert _CENTER not in pending.text and _CENTER not in str(sent)
         (view,) = pending.json()
         assert view["approval"]["approval_id"] == approval["reference_id"]
+        run_id = view["approval"]["run_id"]
+        assert run_id != approval["reference_id"]
+        assert approval["checkup_call"] == {"run_id": run_id, "destination": display}
         assert view["allowed_options"] == ["inquire_only"]
         (window,) = view["approval"]["allowed_windows"]
         assert _korean(window["start"]) == second["start"]
@@ -497,7 +512,6 @@ def test_checkup_inquiry_only_follows_same_call_and_never_offers_confirmation(
         _post(client, owner, approval, "booking_confirm_within_limits", 409)
         assert not kat.events
         _post(client, owner, approval, "booking_inquire_only")
-        run_id = view["approval"]["run_id"]
         path = "/api/runs/" + run_id
         _outcome(client, path, v2, "UNKNOWN")
         _wait_stage(client, owner, run_id, "calling")
@@ -522,6 +536,8 @@ def test_checkup_inquiry_only_follows_same_call_and_never_offers_confirmation(
         result = _outcome(client, path, v2, "ANSWERED")
         (final,) = _bookings(_page(client, owner))
         assert "booking_stage" not in final and not final["actions"]
+        assert "checkup_call" not in final and _CENTER not in str(final)
+        assert final["details"][0] == f"문의처: {display}"
         assert final["reference_id"] == run_id and final["message"] == result["message"]
         assert result["booking_result"]["alternatives"] == [second["start"]]
         assert journey.cards() == [] and journey.events() == initial
@@ -584,6 +600,7 @@ def test_only_explicit_inquiry_dials_once_and_projects_late_result(
         (current,) = client.get("/api/pending", headers=v2).raise_for_status().json()
         approval = current["approval"]
         assert card["message"] == approval["objective"]
+        assert "checkup_call" not in card
         assert len(approval["allowed_windows"]) == 2
         assert len(sent) == (0 if route == "auto" else 2)
         details = " ".join(card["details"])

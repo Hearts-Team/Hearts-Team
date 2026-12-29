@@ -16,7 +16,7 @@ from app.contracts import (
     ProposalCheck,
     Scope,
 )
-from app.contracts.inbox import BookingStage, Button, Card, Command, ContactRequest
+from app.contracts.inbox import BookingStage, Button, Card, CheckupCall, Command, ContactRequest
 from app.contracts.operations import ResourceReadError
 from app.runtime import router as runtime
 from app.runtime.check_state import ExecutionState
@@ -127,14 +127,25 @@ async def _checkup_number(request: Request, view: BookingApprovalView) -> str | 
     return number
 
 
+def _masked_destination(destination: str) -> str:
+    # 일정의 문의처 이름은 자유 입력이다. 구분자를 섞어 번호를 적었어도 노출하지 않는다.
+    name, separator, tail = destination.rpartition(" · 끝 ")
+    if separator and len(tail) == 4 and tail.isdigit() and sum(c.isdigit() for c in name) >= 7:
+        return f"예약 문의처{separator}{tail}"
+    return destination
+
+
 async def _approval(request: Request, view: BookingApprovalView) -> Card:
     item = view.approval
     inquire = "inquire_only" in view.allowed_options
     confirm = _confirmable(view)
     move = confirm and item.calendar_effect == "update"
-    details = [f"문의처: {item.destination}"]
+    destination = _masked_destination(item.destination)
+    details = [f"문의처: {destination}"]
     number = await _checkup_number(request, view)
+    checkup_call = None
     if number:
+        checkup_call = CheckupCall(run_id=item.run_id, destination=destination)
         details.append(f"전화할 번호: {number}")
     if getattr(request.app.state, "journey_lab", None):
         details.append("모의 전화예요. 실제 번호로 연결되지 않아요.")
@@ -177,6 +188,7 @@ async def _approval(request: Request, view: BookingApprovalView) -> Card:
     return Card(
         id=_approval_id(request.state.scope, view),
         reference_id=item.approval_id,
+        checkup_call=checkup_call,
         kind="booking",
         title="어디까지 전화로 진행할까요?"
         if confirm
@@ -332,7 +344,7 @@ async def cards(request: Request) -> list[Card]:
         stage = None
         if closed.execution:
             item = closed.execution.candidate.view.approval
-            details.append(f"문의처: {item.destination}")
+            details.append(f"문의처: {_masked_destination(item.destination)}")
             if closed.execution.decision.decision.option_id == "inquire_only":
                 details.append("시간만 문의한 요청이에요. 예약 확정과 일정 변경은 별도예요.")
         if (
