@@ -1,6 +1,7 @@
 """인증된 사용자의 원본 참조와 승인에 필요한 구간만 보관한다."""
 
 from datetime import datetime, timedelta
+from random import uniform
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
@@ -10,6 +11,7 @@ from app.contracts import NotificationFacts, Scope, TimeWindow
 from app.contracts._base import Contract
 
 from .store import (
+    CLAIM_TIME,
     Device,
     Store,
     StoredPush,
@@ -24,7 +26,18 @@ from .store import (
     receipts,
 )
 
-_RETRY_AFTER = timedelta(seconds=30)
+# 장애가 끝난 뒤에도 이보다 오래 기다리지 않는다.
+_LONGEST_WAIT = timedelta(minutes=30)
+
+
+def _wait(elapsed: timedelta, least: timedelta, after: timedelta | None) -> timedelta:
+    """알림을 맡은 뒤 지난 시간만큼 더 기다려 간격을 두 배씩 늘린다.
+
+    시도 횟수를 저장하지 않아도 되고 서버를 다시 켜도 간격이 처음으로 돌아가지 않는다.
+    """
+    wait = min(max(least, elapsed), _LONGEST_WAIT) if after is None else max(after, CLAIM_TIME)
+    # 장애가 끝났을 때 여러 기기의 요청이 한꺼번에 몰리지 않게 한다.
+    return wait * uniform(1, 1.25)
 
 
 def _push_key(item: StoredPush):
@@ -217,7 +230,7 @@ class BookingStore(Store):
             )
             if conn.scalar(ready) is None:
                 return None
-            attempt, retry_at = uuid4(), min(now + _RETRY_AFTER, item.push.expires_at)
+            attempt, retry_at = uuid4(), min(now + CLAIM_TIME, item.push.expires_at)
             # 만료된 시도만 교체한다. 두 워커가 같은 기기로 동시에 전송할 수 없다.
             taken = conn.scalar(
                 _insert(conn, device_claims)
@@ -232,10 +245,36 @@ class BookingStore(Store):
             return (attempt, retry_at) if taken else None
 
     def finish_delivery(
-        self, item: StoredPush, device: Device, attempt: UUID, outcome: str
+        self,
+        item: StoredPush,
+        device: Device,
+        attempt: UUID,
+        outcome: str,
+        *,
+        least: timedelta = CLAIM_TIME,
+        after: timedelta | None = None,
     ) -> None:
         """접수와 시도 해제를 같이 확정한다. 뒤늦은 응답은 다음 시도를 건드리지 않는다."""
         with self._turn(item.scope) as conn:
+            current = sa.select(devices.c.device_id).where(_registered(item.scope, device))
+            # 보내는 동안 토큰이 바뀌었으면 미루지 않고 아래에서 맡은 표시를 지운다.
+            if outcome in ("retry", "rejected") and conn.scalar(current) is not None:
+                # 맡은 표시를 다음 시도까지 남긴다. 거절된 알림은 만료될 때까지 다시 맡지 못한다.
+                retry_at = item.push.expires_at
+                if outcome == "retry":
+                    now = self._now()
+                    accepted_at = conn.scalar(
+                        sa.select(pushes.c.accepted_at).filter_by(**_push_key(item))
+                    )
+                    # 전송처가 정한 대기가 아무리 길어도 만료까지만 더한다. 먼 날짜를 더하면 오류가 난다.
+                    wait = min(_wait(now - accepted_at, least, after), retry_at - now)
+                    retry_at = now + wait
+                conn.execute(
+                    device_claims.update()
+                    .where(device_claims.c.attempt == attempt)
+                    .values(retry_at=retry_at)
+                )
+                return
             claimed = (
                 conn.execute(
                     device_claims.delete()
