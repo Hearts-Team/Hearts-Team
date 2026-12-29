@@ -1145,15 +1145,22 @@ class AgentRuntime:
     async def _reason(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
         """첫 호출에는 질문을, 이후에는 도구 결과까지 포함한 대화를 모델에 보낸다."""
         runtime.context.raise_if_stopped()
-        # 중단된 실행의 원래 도구 결과만 복원한 뒤에는 새 후속 작업을 제안하지 않는다.
-        if (stopped := getattr(self.check_execution, "stopped", None)) and stopped():
-            return {"failure": "추가 판단을 중지하고 확인한 근거로 마칩니다."}
+        execution = self.check_execution
         messages = state["messages"]
+        if (
+            isinstance(execution, CheckExecution)
+            and execution.report_only
+            and isinstance(messages[-1], ToolMessage)
+        ):
+            # 실행 자리를 얻지 못했거나 일정 마감이 지났다. 저장한 근거로 바로 완료 검토한다.
+            return {}
+        # 중단된 실행의 원래 도구 결과만 복원한 뒤에는 새 후속 작업을 제안하지 않는다.
+        if (stopped := getattr(execution, "stopped", None)) and stopped():
+            return {"failure": "추가 판단을 중지하고 확인한 근거로 마칩니다."}
         for message in messages:
             if isinstance(message, ToolMessage) and message.status == "error":
                 return {"failure": "도구 실행에 실패해 작업을 중단했습니다."}
 
-        execution = self.check_execution
         pending = state.get("completion_review")
         if request := self._direct_request(state, runtime.context):
             return runtime.context.with_progress(request)

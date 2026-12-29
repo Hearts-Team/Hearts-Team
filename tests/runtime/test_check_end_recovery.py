@@ -308,7 +308,7 @@ def test_optional_pending_read_respects_stop_deadline_permission_and_interval(mo
                 if change == "expire":
 
                     async def expire(*args, **kwargs):
-                        scene.clock = scene.calendar_before
+                        scene.clock = run.check.execution.phone.recheck.available_until
                         return await save(*args, **kwargs)
 
                     monkeypatch.setattr(checks.ledger, "save_execution", expire)
