@@ -590,29 +590,38 @@ Playground와 개발자 API는 같은 응답 형식을 사용합니다. API 키�
 - `waiting_clarification`에 같은 질문 ID가 남아 있을 때만 답변을 다시 제출합니다. 최초 만료 시각은 연장되지 않습니다. 이미 실행 중이거나 다음 질문·승인으로 넘어갔다면 이전 답변을 다시 보내지 않습니다. Playground는 같은 질문이 남아 있으면 입력을 유지하고 답변 버튼을 다시 활성화합니다.
 ### 쓱닷컴 비교의 다음 행동
 
-Android의 쓱닷컴 비교에서 `POST /api/runs/shopping-step`은 현재 관찰 하나를 받아 다음 행동 하나를 돌려줍니다. `tool_select` 역할의 모델이 100mL당 가격이 가장 낮은 상품을 찾는 목표로 판단합니다. 인증, 모바일 탐색 사용 조건, 동시 실행 한도, 사용량과 예산은 `mobile-route`와 같습니다. 서버는 단계 사이의 상태를 보관하지 않고 모델 판단을 애플리케이션에서 다시 시도하지 않습니다.
+Android는 `POST /api/runs/shopping-step`으로 사용자 요청과 현재 화면에서 읽은 상품을 보냅니다. `tool_select` 모델이 다음 행동 하나를 고릅니다. 인증, 모바일 탐색 사용 조건, 동시 실행 한도, 사용량과 예산은 `mobile-route`와 같습니다. 서버는 단계 사이의 상태를 보관하지 않고 모델 판단을 다시 시도하지 않습니다.
 
 ```json
-{"category":"바디워시","max_price":null,"min_ml":null,"phase":"results","rows":[{"price":4000,"ml":500,"state":"candidate"},{"price":7200,"ml":1000,"state":"verified"}]}
+{"goal":"쓱닷컴에서 바디워시를 추천해 줘","category":"바디워시","page":"results","query":"바디워시","max_price":null,"min_ml":null,"rows":[{"title":"무향 바디워시","price":4000,"ml":500,"state":"candidate","on_screen":true}],"can_scroll":["down"],"history":[{"action":"search","query":"바디워시","rows":[]}],"visits_left":8}
 ```
 
 ```json
-{"action":"inspect","rows":[1]}
+{"action":"open","query":null,"max_price":null,"min_ml":null,"rows":[1],"direction":null,"note":"단가를 비교하려고 무향 바디워시의 용량을 확인해요."}
 ```
 
-요청의 키는 `null`인 값까지 모두 보냅니다. `category`는 바디워시, 샴푸, 린스, 컨디셔너, 트리트먼트, 핸드워시, 폼클렌징, 바디로션, 핸드크림, 선크림 중 하나입니다. `price`와 `max_price`는 원, `ml`과 `min_ml`은 mL 단위입니다. `candidate`는 검색 결과에서 읽은 행, `verified`는 상품 상세에서 다시 확인한 행입니다. 검색 결과에서 용량을 읽지 못한 `candidate`의 `ml`은 `null`이며 `verified`에는 용량이 있어야 합니다. 상품 ID·이름·주소, 페이지의 글과 화면은 받지 않습니다.
+요청과 응답 모두 `null`인 값까지 모든 키를 보내며 다른 키는 받지 않습니다.
 
-| `phase` | 보내는 행 | 고를 수 있는 `action`과 `rows` |
+- `goal`은 사용자의 요청 원문입니다(공백뿐인 값 제외, 1~400자). `category`는 바디워시, 샴푸, 린스, 컨디셔너, 트리트먼트, 핸드워시, 폼클렌징, 바디로션, 핸드크림, 선크림 중 하나입니다.
+- 요청의 `query`는 현재 검색어(최대 40자)이며 `start`에서만 `null`입니다. `max_price`와 `min_ml`은 직전 검색에서 정한 가격 상한(원)과 최소 용량(mL)입니다. 조건을 벗어난 상품은 받지 않습니다.
+- `rows`는 지금까지 찾은 상품을 사이트 순서로 나열합니다. `title`은 상품명(1~200자), `price`는 원, `ml`은 mL, `on_screen`은 현재 화면에 보이는지입니다. 검색 결과에서 읽은 `candidate`는 용량을 모르면 `ml`이 `null`입니다. 상세에서 확인한 `verified`에는 용량이 있어야 합니다. 서버는 모델에 행 번호와 100mL당 가격을 덧붙입니다.
+- `can_scroll`에는 가능한 방향(`down`, `up`)만 중복 없이 넣습니다. `start`와 `approved`에서는 빈 목록입니다. `visits_left`는 상세를 더 열 수 있는 횟수(0~8)입니다.
+- `history`는 실행한 행동 최대 24개를 오래된 것부터 보냅니다. 각 항목은 `action`, `query`(검색이 아니면 `null`), `rows`입니다. 순번은 1부터 세며, 기록의 순번은 당시 목록을, 응답의 순번은 이번 요청의 목록만 가리킵니다.
+
+| `page` | 보내는 행 | 고를 수 있는 `action` |
 | --- | --- | --- |
-| `search` | 없음 | `search` `[]` 또는 `stop` `[]` |
-| `results` | 1~12개 | 아직 확인하지 않은 `candidate` 1~3개를 `inspect`, 서로 다른 `verified` 2~3개를 `compare`, 또는 `stop` `[]` |
-| `approved` | 사용자가 승인하고 기기가 다시 확인한 `verified` 1개 | `add` `[1]` 또는 `stop` `[]` |
+| `start` | 없음 | `search`, `stop` |
+| `results`, `product` | 0~12개. 상세 화면에서도 전체 목록을 유지 | `search`, `scroll`, `open`, `compare`, `stop` |
+| `approved` | 사용자가 승인하고 기기가 다시 확인한 `verified` 1개 | `add`, `stop` |
 
-- 응답의 `rows`는 이번 요청에 있는 행의 순번이며 1부터 셉니다. 검색어, 주소, 클릭 위치나 설명 문장은 응답에 없습니다. 검색에는 사용자가 허용한 상품 종류만 씁니다.
+- 응답에서 쓰지 않는 `query`, `max_price`, `min_ml`, `direction`은 `null`, `rows`는 `[]`입니다. `note`는 지금 할 일과 이유를 해요체 한 문장으로 보여 주는 설명입니다(1~80자, 제어 문자·주소·9자리 이상 연속 숫자 제외). 지시나 승인이 아닙니다.
+- `search`의 `query`는 한글, 영문, 숫자, 공백으로 된 2~40자입니다. 공백을 빼면 `category`를 포함해야 합니다. 기기 입력에서 막는 개인정보 패턴도 거절합니다. 모델에는 사용자가 말한 `max_price`와 `min_ml`만 정하도록 지시합니다.
+- `scroll`의 `direction`은 `can_scroll` 중 하나입니다. `open`은 `visits_left`가 남았을 때 `candidate` 한 개의 순번을 `rows`로 보냅니다.
+- `compare`는 서로 다른 `verified` 2~3개의 순번을, `add`는 `[1]`을 `rows`로 보냅니다.
 - `compare`의 순서가 화면에 보여 줄 순서입니다. 100mL당 가격이 낮은 순이어야 합니다. 첫 행이 추천이며 요청에 있는 모든 `verified` 중 100mL당 가격이 가장 낮아야 합니다. 같은 가격끼리는 순서를 정하지 않습니다. 순서가 틀리면 서버나 앱이 고쳐 쓰지 않고 거절합니다.
 - `add`는 사용자의 승인을 대신하지 않습니다. 기기는 사용자가 특정 상품을 승인한 뒤에만 `approved`를 보내고, `add`를 받은 뒤에도 [담기 직전 확인](https://github.com/Hearts-Team/hearts-client/blob/dev/docs/mobile-use.md#android-쓱닷컴-장바구니)을 통과해야 한 번 누릅니다.
 - 요청 형식이 틀리면 422, 모델이 실패하거나 허용되지 않은 행동을 고르면 503입니다. 오류 응답과 로그에 요청 내용을 넣지 않습니다. 인증과 한도 오류는 `mobile-route`와 같습니다.
-- 오류, 거절, 잘못된 응답이나 이 경로가 없는 서버에서는 비교를 멈춥니다. 앱이 정해진 순서로 대신 고르거나 담지 않습니다. 비교 한 번에 모델이 고른 상세는 최대 8개 상품까지 열고, 이 경로는 최대 11번 호출합니다.
+- 오류, 거절이나 잘못된 응답을 받으면 앱이 같은 관측으로 한 번만 더 묻고, 다시 실패하면 멈춥니다. 앱이 정해진 순서로 대신 고르거나 담지 않습니다. 주문과 결제는 하지 않습니다.
 
 공용 [`browser_use`](#공용-웹-탐색)나 화면 요소를 누르는 [모바일 탐색](mobile-use.md)과는 다른 경로입니다. 비교 없이 한 개 담기와 장바구니 보기는 기기에서 정해진 절차로 실행하며 이 경로를 호출하지 않습니다.
 

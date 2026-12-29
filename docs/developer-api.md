@@ -25,7 +25,7 @@
 
 [모바일 탐색](mobile-use.md)은 개인 API 키로 기본 제공됩니다. 앱은 모바일 실행마다 `X-Mobile-Token`을 추가로 보냅니다. 웹 로그인과 일반 실행에는 필요 없습니다.
 
-Android의 쓱닷컴 비교는 `POST /api/runs/shopping-step`으로 [다음 행동](interfaces.md#쓱닷컴-비교의-다음-행동)을 하나씩 받습니다. `X-API-Key`만 쓰고 `X-Mobile-Token`은 보내지 않습니다. 실행을 만들지 않으므로 `run_id`가 없고, 호출할 때마다 모델 비용이 발생할 수 있습니다. 응답의 `add`는 사용자 승인이 아닙니다.
+Android는 `POST /api/runs/shopping-step`에 사용자 요청, 쓱닷컴의 현재 화면에서 읽은 상품과 검색 조건, 행동 기록, 남은 상세 조회 횟수를 보냅니다. 모델이 고른 [다음 행동](interfaces.md#쓱닷컴-비교의-다음-행동) 하나와 화면에 표시할 설명(`note`)을 받습니다. `X-API-Key`만 쓰고 `X-Mobile-Token`은 보내지 않습니다. 실행을 만들지 않으므로 `run_id`가 없고, 호출할 때마다 모델 비용이 발생할 수 있습니다. `add`는 사용자가 따로 승인한 상품에만 허용되며 응답 자체는 승인이 아닙니다.
 
 ## Python 클라이언트
 
