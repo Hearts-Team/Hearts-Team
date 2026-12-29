@@ -32,6 +32,7 @@ from app.contracts.booking import (
 )
 from app.contracts.interfaces import ActionConflict, BookingResources, DispatchGate
 from app.contracts.operations import BlockReason, RecheckPolicy, ResourceReadError, same_action
+from app.core.run_access import require_access
 from app.core.usage import log_phase
 from app.integration.connectors.kat import CallSpec, KatError, normalize
 
@@ -369,6 +370,9 @@ class KatBookingPhone:
                 try:
                     budget = (req.dial_before - self.now()).total_seconds()
                     async with asyncio.timeout(min(30, max(0, budget))):
+                        await require_access()
+                        if not gate.allows(self.now()):
+                            return await self._block(record, "stopped")
                         confirm = req.mode == "confirm_within_limits"
                         group, channel, agent = await self.service.client.setup(
                             inquiry_only=not confirm, confirm=confirm
@@ -388,6 +392,7 @@ class KatBookingPhone:
 
                 # 발신 요청이 시작되면 실행 취소나 서버 종료 중에도 접수 ID까지 기록한다.
                 async def send():
+                    await require_access()
                     now = self.now()
                     if now >= valid_until or not support.allows(req, now):
                         return await self._block(record, "expired")

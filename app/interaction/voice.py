@@ -11,6 +11,7 @@ from typing import Literal
 import httpx
 
 from app.core.http import direct_transport
+from app.core.run_access import AccessRevoked, AccessUnavailable, require_access
 from app.core.usage import log_phase
 
 logger = logging.getLogger(__name__)
@@ -155,8 +156,9 @@ class VoiceOutput:
             self.timer.cancel()
             self.timer = None
         self.group.clear()
-        if self.worker and not self.worker.done():
-            self.worker.cancel()
+        if self.worker:
+            if not self.worker.done():
+                self.worker.cancel()
             await asyncio.gather(self.worker, return_exceptions=True)
 
     async def _synthesize(self) -> None:
@@ -170,6 +172,7 @@ class VoiceOutput:
                         raise ValueError("음성 합성 한도 초과")
                     before = remaining
                     with log_phase("speech"):
+                        await require_access()
                         async with client.stream(
                             "POST",
                             f"{self.voice_id}/stream",
@@ -194,6 +197,8 @@ class VoiceOutput:
                         if remaining == before:
                             raise ValueError("빈 음성 응답")
                     self.emit("audio_end", sentence_id=number)
+        except (AccessRevoked, AccessUnavailable):
+            raise
         except Exception as exc:
             # 다른 모델로 재시도하지 않고 텍스트 생성만 계속한다. 오류 본문은 노출하지 않는다.
             if isinstance(exc, httpx.HTTPStatusError):

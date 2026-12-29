@@ -31,6 +31,7 @@ from app.contracts.interfaces import (
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import ProposalEvidence, StaleProblem
 from app.core.config import RUNTIME_RETENTION_MINUTES
+from app.core.run_access import current_access
 
 from .check_decision import DecisionSubmission
 from .check_execution import ExecutionProviders
@@ -389,6 +390,7 @@ class CheckRequests:
                 if not basis.can_start(now):
                     raise ResourceReadError("incomplete")
                 state = CheckState(
+                    access=current_access(),
                     run_id=uuid4(),
                     task_id=uuid4(),
                     scope=scope,
@@ -771,6 +773,11 @@ class CheckRequests:
         for run in tuple(self.runs.values()):
             if not run.check or run.task.scope != scope:
                 continue
+            # 구독 행이 없는 서버의 알림 처리에는 활성 여부만 적용한다.
+            if current_access() is not None and run.access != current_access():
+                continue
+            if run.access:
+                await run.authorize()
             if not self._listed_wait(run):
                 if run.saving_approval:
                     # 쓰기 결과를 조회할 수 없으면 목록도 미확정이다.

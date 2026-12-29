@@ -16,6 +16,7 @@ from pydantic.dataclasses import dataclass
 
 from app.contracts import Scope
 from app.core.config import RUNTIME_RETENTION_MINUTES
+from app.core.run_access import RunAccess
 
 from .check_state import ApprovedStep, ClosedCheck, ExecutionState, identify_target
 from .checkpoint import RUNS, RuntimeStore, Storage
@@ -99,6 +100,7 @@ class _Receipt(_Identity, extra="forbid"):
 
 
 class _Revision(_Identity):
+    access: RunAccess | None = None
     task_id: UUID | None = None
     model_mode: Mode = "mock"
     model_digest: str | None = None
@@ -642,6 +644,7 @@ class CheckStore:
             new.version != old.version + 1
             or old.transition_id == new.transition_id
             or old.task_id != new.task_id
+            or old.access != new.access
             or old.model_mode != new.model_mode
             or ("closed_check" not in record and old.model_digest != new.model_digest)
             or not old.matches(new)

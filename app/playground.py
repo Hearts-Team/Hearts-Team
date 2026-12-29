@@ -1,5 +1,6 @@
 """로컬 개발과 팀 개발 서버가 같은 Playground 화면 및 실행 API를 사용한다."""
 
+import asyncio
 import os
 import re
 import secrets
@@ -51,6 +52,7 @@ from app.core.developer_keys import (
 from app.core.key_usage import usage_id
 from app.core.logging import log_key_id
 from app.core.playground_sessions import PlaygroundSessions
+from app.core.run_access import AccessRevoked, AccessUnavailable, RunAccess, bind_access
 from app.core.server_logging import protect_server_logs
 from app.developer_openapi import SCHEMA_PATH, Config, developer_schema
 from app.integration import google_login
@@ -195,6 +197,33 @@ def install_playground(
 
     sessions = PlaygroundSessions()
 
+    async def verify_access(access: RunAccess) -> bool:
+        if access.session_id is not None and not sessions.active(access):
+            return False
+        if engine is None:
+            raise AccessUnavailable
+        try:
+            async with asyncio.timeout(2):
+                owner = await asyncio.to_thread(session_owner, engine, access.key_id)
+        except (SQLAlchemyError, TimeoutError):
+            raise AccessUnavailable from None
+        kind = "session" if access.session_id else "api"
+        return (
+            owner is not None
+            and access.scope == scope_for(kind, owner)
+            and (access.session_id is None or sessions.active(access))
+        )
+
+    app.state.verify_access = verify_access if shared else None
+
+    @app.exception_handler(AccessRevoked)
+    async def access_revoked(request: Request, exc: AccessRevoked):
+        return JSONResponse({"detail": "실행 권한이 만료되거나 회수되었습니다."}, status_code=403)
+
+    @app.exception_handler(AccessUnavailable)
+    async def access_unavailable(request: Request, exc: AccessUnavailable):
+        return unavailable()
+
     async def shared_request(request: Request, call_next):
         path = request.url.path
         api = path.startswith("/api/")
@@ -208,7 +237,7 @@ def install_playground(
         if google is not None and path == google_login.PATH and request.method == "POST":
             # 키가 없는 앱이 키를 받는 경로다. Google ID 토큰은 경로 안에서 확인한다.
             return await call_next(request)
-        key_id = None
+        access = None
         if api or (path == "/login" and request.method == "POST"):
             if engine is None:
                 return JSONResponse({"detail": "키 인증이 설정되지 않았습니다."}, status_code=404)
@@ -222,7 +251,8 @@ def install_playground(
                     headers={"WWW-Authenticate": "ApiKey"},
                 )
             if not api:
-                return sessions.login(request, key.id)
+                return sessions.login(request, key.id, scope_for("session", key.owner))
+            access = RunAccess(key_id=key.id, scope=scope_for("api", key.owner))
             request.state.log_key_id = log_key_id(key.id)
             request.state.usage_key_id = usage_id(key.id)
             request.state.mobile_api = True
@@ -235,7 +265,8 @@ def install_playground(
         else:
             if path.startswith("/developer/keys") or engine is None:
                 return JSONResponse({"detail": "팀원 인증이 필요합니다."}, status_code=403)
-            key_id = sessions.key_id(request)
+            access = sessions.access(request)
+            key_id = access.key_id if access else None
             owner = await run_in_threadpool(session_owner, engine, key_id) if key_id else None
             if owner is None:
                 if path in {"/", "/index.html"} and request.method in {"GET", "HEAD"}:
@@ -244,7 +275,10 @@ def install_playground(
             request.state.log_key_id = log_key_id(key_id)
             request.state.usage_key_id = usage_id(key_id)
             identity = ("session", owner)
-        return await authenticated(request, call_next, identity, session_key_id=key_id)
+        with bind_access(access, verify_access):
+            return await authenticated(
+                request, call_next, identity, session_key_id=access.key_id if access else None
+            )
 
     async def authenticated(
         request: Request,
@@ -342,6 +376,9 @@ def install_playground(
                 "push_platforms": sorted(service.outbox.senders) if service else [],
             },
             "phone_enabled": settings is not None,
+            "phone_outbound_available": bool(
+                app.state.phone and app.state.phone.client.outbound_available
+            ),
             "memory_enabled": conversation.enabled(),
             "memory": {"answers": conversation.enabled(), "proposals": conversation.enabled()},
             "continues_runs": True,
@@ -442,7 +479,7 @@ def install_playground(
             prefix="/api",
             responses={
                 401: {"description": "개인 API 키 누락, 오류, 만료 또는 폐기"},
-                403: {"description": "프록시 또는 Origin 확인 실패"},
+                403: {"description": "프록시 또는 Origin 확인 실패, 실행 시작 권한 만료·회수"},
                 503: {"description": "API 키 저장소 연결 실패"},
             },
         )

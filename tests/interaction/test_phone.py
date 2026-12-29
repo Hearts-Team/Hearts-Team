@@ -18,6 +18,7 @@ from langchain_core.tools import StructuredTool
 
 from app.contracts import ApprovalStatus, Scope, ToolOutcome
 from app.contracts.interfaces import StepDriver
+from app.core.run_access import RunAccess, bind_access
 from app.integration.connectors.kat import CallSpec, KatClient, KatSettings, normalize
 from app.interaction import phone
 from app.interaction.computer_use import agent
@@ -142,6 +143,54 @@ def test_setup_once_and_end(client, fake, run_logs):
         assert dial["record"] is False and dial["timeLimit"] == 180
         assert dial["destination"] == "01000000000" and dial["callerChannelId"] == 2
         assert dial["inputs"]["restrictions"] == "예약 금지"
+
+
+def test_phone_rechecks_draft_access_after_restore_and_during_setup(fake):
+    async def scenario():
+        service = PhoneService(KatClient(KatSettings("fake"), httpx.MockTransport(fake)))
+        owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+        access = RunAccess(key_id=uuid4(), session_id=uuid4())
+        spec = CallSpec(phone_number="01000000000", objective="시험")
+        with bind_access(access, AsyncMock(return_value=True)):
+            draft = await service.prepare(owner, spec)
+        assert "access" not in draft.model_dump()
+        await service.restore(service.store)
+        call = service.owned(owner, draft.id)
+
+        other = RunAccess(key_id=uuid4(), session_id=uuid4())
+        with bind_access(other, AsyncMock(return_value=True)), pytest.raises(HTTPException) as exc:
+            await service.decide(call, True)
+        assert exc.value.status_code == 409 and not fake.events
+
+        # 준비 시작 때는 유효했지만 KAT 설정을 마치는 사이 권한이 회수된다.
+        verify = AsyncMock(side_effect=lambda _: not fake.agents)
+        with bind_access(access, verify):
+            result = await service.decide(call, True)
+        assert fake.agents and not fake.dials
+        assert result.status == "SETUP_FAILED" and result.finished
+        await service.restore(service.store)
+        assert service.owned(owner, draft.id).agent is None
+
+    asyncio.run(scenario())
+
+
+def test_manual_call_expires_while_setting_up(client, monkeypatch, fake):
+    from app.core import approval
+
+    path = prepare(client)
+    service = client.app.state.phone
+    setup = service.client.setup
+    deadline = service.calls[UUID(path.split("/")[-1])].approval.expires_at
+
+    async def delayed():
+        value = await setup()
+        monkeypatch.setattr(approval, "datetime", Mock(now=lambda tz: deadline))
+        return value
+
+    monkeypatch.setattr(service.client, "setup", delayed)
+    response = client.post(path + "/decision", json={"approve": True})
+    assert response.json()["status"] == "SETUP_FAILED"
+    assert fake.agents and not fake.dials
 
 
 def test_local_call_removed_after_two_hours(fake):
@@ -434,7 +483,7 @@ def wait_run(client, path, status):
     pytest.fail(f"expected {status}, got {view['status']}")
 
 
-def start_phone_run(client, monkeypatch, *, browser=False, mixed=False):
+def phone_model(monkeypatch, *, browser=False, mixed=False):
     model = Mock()
     model.bind_tools.return_value = model
     calls = [
@@ -454,7 +503,13 @@ def start_phone_run(client, monkeypatch, *, browser=False, mixed=False):
     model.ainvoke = AsyncMock(side_effect=[*replies, AIMessage(content="최종 답변")])
     monkeypatch.setattr(runs, "build_model", lambda mode: model)
     monkeypatch.setattr(phone, "POLL_SECONDS", 0.02)
-    run = client.post("/runs", json={"message": "전화로 문의한 뒤 https://example.com 확인"}).json()
+    return model
+
+
+def start_phone_run(client, monkeypatch, *, browser=False, mixed=False):
+    model = phone_model(monkeypatch, browser=browser, mixed=mixed)
+    body = {"message": "전화로 문의한 뒤 https://example.com 확인", "allow_phone_draft": True}
+    run = client.post("/runs", json=body).json()
     path = "/runs/" + run["run_id"]
     waiting = wait_run(client, path, "waiting_approval")
     assert waiting["message"] is None and waiting["summary"] is None
@@ -707,7 +762,9 @@ def test_rejected_phone_keeps_the_original_search(client, monkeypatch, fake):
         AIMessage(content='{"message":"전화하지 않았습니다.","source_ids":[1],"preview_id":1}'),
     )
     monkeypatch.setattr(runs, "build_model", lambda mode: model)
-    run = client.post("/runs", json={"message": "운영시간 찾아보고 전화해 줘"}).json()
+    run = client.post(
+        "/runs", json={"message": "운영시간 찾아보고 전화해 줘", "allow_phone_draft": True}
+    ).json()
     path = "/runs/" + run["run_id"]
     view = wait_run(client, path, "waiting_approval")
     decide_run(client, path, view["approval"], False).raise_for_status()
@@ -764,6 +821,61 @@ def test_cancel_during_dial_stops_only_unsent_request(client, monkeypatch, fake,
         assert status["status"] == "ACCEPTED" and not status["finished"]
     else:
         assert status["finished"] and "발신하지 않았습니다" in status["error"]
+
+
+def test_revoke_during_dial_keeps_receipt_without_redial(monkeypatch, fake):
+    model = phone_model(monkeypatch)
+    service = PhoneService(KatClient(KatSettings("fake"), httpx.MockTransport(fake)))
+    original = service.client.make_phone_call
+    verify = AsyncMock(return_value=True)
+    sent, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed_receipt(*args):
+        receipt = await original(*args)
+        sent.set()
+        await release.wait()
+        return receipt
+
+    monkeypatch.setattr(service.client, "make_phone_call", delayed_receipt)
+
+    async def scenario():
+        storage = checkpoint.memory_storage()
+        await service.restore(storage.store)
+        owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+        run = runs.Run(
+            "전화로 문의",
+            "openai",
+            owner,
+            allow_phone_draft=True,
+            phone=service,
+            storage=storage,
+            access=RunAccess(key_id=uuid4()),
+            verify_access=verify,
+        )
+        await run.worker
+        assert run.decide(ApprovalStatus.APPROVED)
+        await sent.wait()
+        verify.return_value = False
+        watcher = asyncio.create_task(runs.watch_access({run.id: run}))
+        try:
+            while not run.result:
+                await asyncio.sleep(0.01)
+            assert run.result.status == "cancelled"
+        finally:
+            watcher.cancel()
+            release.set()
+            await asyncio.gather(watcher, return_exceptions=True)
+            await service.drain()
+
+        await service.restore(storage.store)
+        call = service.owned(owner, run.approval.action.operation_id)
+        assert str(call.receipt.requestId) == fake.request_id and not call.error
+        assert run.id not in await runs.restore_runs(storage, service, verify)
+        assert len(fake.dials) == model.ainvoke.await_count == 1
+        with bind_access(RunAccess(key_id=uuid4()), AsyncMock(return_value=True)):
+            assert (await service.refresh(call, terminate=True)).finished
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=5))
 
 
 @pytest.mark.parametrize("expired", [False, True])

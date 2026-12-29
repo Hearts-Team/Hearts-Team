@@ -33,7 +33,7 @@ from app.core.llm import create_bedrock_model
 from app.runtime.demo import main
 
 from .api_helpers import issue, local_client, shared_client, stream_result
-from .run_helpers import Bank, new_scope
+from .run_helpers import Bank, new_scope, select_tools
 
 
 @pytest.fixture
@@ -604,7 +604,7 @@ def test_usage_survives_approval_restore_without_recounting(aws_client, monkeypa
     from app.runtime import checkpoint, runs
 
     bank = Bank()
-    monkeypatch.setattr(runs.Run, "_tools", lambda self: ([bank.spec()], []))
+    select_tools(monkeypatch, bank.spec())
     call = {"toolUse": {"toolUseId": "p1", "name": "pay", "input": {"amount": 3}}}
     aws_client.return_value.converse.side_effect = [
         response(call, "tool_use"),

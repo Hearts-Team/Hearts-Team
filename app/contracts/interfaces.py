@@ -139,6 +139,8 @@ class ToolSpec:
 
     tool: BaseTool
     needs_approval: bool
+    # 승인한 인자나 동작의 의미가 호환되지 않게 바뀌면 올린다.
+    approval_version: int = 1
     # 승인안을 만들기 전에 인자를 검사하고 정리한다. ValueError의 문구는 모델에 전달된다.
     prepare: Callable[[Arguments], Arguments | PreparedChange] | None = None
     # 검사가 끝난 실행안의 복사본과 미리 조회한 자료로 카드만 만든다. 외부 호출 금지.
@@ -156,6 +158,8 @@ class ToolSpec:
     display_name: str | None = None
 
     def __post_init__(self):
+        if type(self.approval_version) is not int or self.approval_version < 1:
+            raise ValueError("승인 규격 버전은 양의 정수여야 합니다.")
         if not self.retry_on_unknown and (not self.needs_approval or self.recover is None):
             raise ValueError("재승인 시 조회만 하는 도구는 승인과 결과 조회가 필요합니다.")
         if self.display_name is not None and (

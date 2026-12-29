@@ -26,6 +26,7 @@ from app.contracts import (
     ToolResult,
 )
 from app.contracts.interfaces import ActionConflict, ToolSpec
+from app.core.run_access import AccessRevoked
 from app.runtime import AgentRuntime, checkpoint, graph, runs
 from app.runtime.router import DecideRun, decide_run
 
@@ -35,6 +36,24 @@ from .run_helpers import Bank, call, look, script, start, tool_result, until, us
 @pytest.fixture
 def bank():
     return Bank()
+
+
+def test_revocation_inside_read_tool_stops_before_next_model(monkeypatch):
+    @tool
+    async def read_status() -> str:
+        """가상 상태를 조회한다."""
+        raise AccessRevoked
+
+    model = script([call("read_status")], "완료")
+    use(monkeypatch, model, ToolSpec(tool=read_status, needs_approval=False))
+
+    async def scenario():
+        run = start(checkpoint.memory_storage())
+        await run.worker
+        assert run.result.status == TaskStatus.CANCELLED
+        assert run.trace.tool_calls == model.ainvoke.await_count == 1
+
+    asyncio.run(scenario())
 
 
 def test_approval_flag_is_required_and_needs_a_checkpointer(bank):

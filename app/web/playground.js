@@ -3,6 +3,7 @@ const form = $("form");
 const base = location.pathname === "/admin/" ? "/admin" : "";
 const input = $("#question");
 const mode = $("#mode");
+const phoneDraft = $("#phoneDraft");
 const send = $("#send");
 const hint = $("#hint");
 const defaultHint = hint.textContent;
@@ -73,7 +74,14 @@ function showHint(error = "") {
 function updateControls() {
   mode.disabled = busy;
   $("#reset").disabled = busy || phoneActive;
-  $("#phone").disabled = busy || phoneActive;
+  $("#phone").hidden = !config?.phone_enabled;
+  const held = config?.phone_outbound_available === false;
+  $("#phone").disabled = busy || phoneActive || held;
+  $("#phone").textContent = held ? "실제 발신 보류" : "전화 준비";
+  const canDraft = config?.phone_enabled && !held && mode.value !== "mock" && selectedModel();
+  $("#phoneDraftOption").hidden = !canDraft;
+  phoneDraft.disabled = !canDraft || busy || phoneActive;
+  if (phoneDraft.disabled) phoneDraft.checked = false;
   input.disabled = busy || phoneActive;
   send.classList.toggle("stop", busy);
   send.setAttribute("aria-label", busy ? "실행 중지" : "전송");
@@ -663,7 +671,7 @@ function approvalPreview(approval) {
     title:"다시 확인 · " + preview.title,
     fields:[...preview.fields, ...fields],
     inputs:[],
-    approve_label:retry ? "재시도 승인" : phone ? "전화 걸기" : "확인 후 실행",
+    approve_label:retry ? (phone ? "통화 결과 확인" : "재시도 승인") : phone ? "전화 걸기" : "확인 후 실행",
     reject_label:retry ? "재시도 안 함" : "실행 안 함",
   };
 }
@@ -687,7 +695,7 @@ function showApproval(run, approval) {
     let warning = "서버 재시작 전 이 작업을 취소했는지 확인할 수 없습니다. 계속 실행할지 다시 선택해 주세요.";
     if (approval.recovery_reason === "unknown_outcome") {
       warning = phone
-        ? "이미 발신됐을 수 있습니다. 통화 내역을 먼저 확인해 주세요. 재시도를 승인해도 등록된 통화는 다시 걸지 않고 결과만 조회합니다."
+        ? "이미 발신됐을 수 있습니다. 통화 내역을 먼저 확인해 주세요. 등록된 통화는 다시 걸지 않고 결과만 조회합니다."
         : "이미 처리됐을 수 있습니다. 다시 실행하면 중복될 수 있으니 외부 서비스에서 처리 내역을 먼저 확인해 주세요.";
     }
     append(card, "strong", warning).setAttribute("role", "alert");
@@ -882,6 +890,10 @@ function showPhone(call, run = null) {
       c.status === "COMPLETED" ? "통화가 끝났습니다. 업무 결과는 확인되지 않았습니다." :
       c.finished ? "자동으로 다시 걸지 않습니다." : "통화 상태를 확인하고 있습니다.");
     if (!c.reporting && pending) note.textContent += " 현재 통화 상태만 수신합니다.";
+    if (pending && c.outbound_available === false) {
+      approve.disabled = true;
+      note.textContent = "실제 발신은 보류 중입니다. 초안을 취소할 수 있습니다.";
+    }
     if (run && !pending && !c.finished) note.textContent += " 실행을 중지해도 발신된 전화는 별도로 끊어야 합니다.";
     if (pending) timer = setTimeout(() => update(), Math.max(1000, Date.parse(c.expires_at) - Date.now() + 500));
     else if (!c.finished) timer = setTimeout(() => update(), 2500);
@@ -898,6 +910,7 @@ function showPhone(call, run = null) {
 }
 
 $("#phone").onclick = () => {
+  phoneDraft.checked = false;
   const panel = openDialog("전화 준비");
   const draft = append(panel, "form", "", "phone-form");
   const numberLabel = append(draft, "label", "받는 전화번호");
@@ -1102,7 +1115,7 @@ function attachRun(run, state) {
   subscribe(run);
 }
 
-async function start(message) {
+async function start(message, allowPhoneDraft = false) {
   if (!message || busy || phoneActive) return;
   if (mode.value !== "mock" && !selectedModel()) {
     showHint(modelHint());
@@ -1110,10 +1123,17 @@ async function start(message) {
   }
   // 접수 응답이 끊긴 뒤 사용자가 같은 요청을 다시 보낼 때만 ID를 유지한다.
   const retry = current?.retryStart;
-  const body = retry?.message === message && retry.mode === mode.value
+  const sameMessage = retry?.message === message;
+  if (sameMessage && (Boolean(retry.allow_phone_draft) !== allowPhoneDraft ||
+      (allowPhoneDraft && retry.mode !== mode.value))) {
+    showHint("이전 요청의 접수 여부가 불확실합니다. 같은 모델과 전화 초안 설정으로 다시 보내거나 새 대화를 시작하세요.");
+    return;
+  }
+  const body = sameMessage && retry.mode === mode.value
     ? retry : {
       message, mode:mode.value, request_id:crypto.randomUUID?.(), previous_run_id:answered,
     };
+  if (allowPhoneDraft) body.allow_phone_draft = true;
   const run = beginRun(message);
   try {
     const data = await api("/runs", {
@@ -1124,7 +1144,8 @@ async function start(message) {
   } catch (err) {
     if (!run.id && body.request_id && (!err.status || err.status >= 500)) {
       run.retryStart = body;
-      finish(run, {status:"failed", message:"접수 여부를 확인하지 못했습니다. 같은 모델로 같은 내용을 다시 보내면 기존 실행 기록을 먼저 확인합니다."});
+      finish(run, {status:"failed", message:"접수 여부를 확인하지 못했습니다. 같은 모델과 내용으로 다시 보내면 기존 실행 기록을 먼저 확인합니다." +
+        (allowPhoneDraft ? " 전화 초안 허용도 다시 선택해 주세요." : "")});
       return;
     }
     finish(run, {status:"failed", message:err.message});
@@ -1133,7 +1154,7 @@ async function start(message) {
 
 form.onsubmit = async event => {
   event.preventDefault();
-  if (!busy) return start(input.value.trim());
+  if (!busy) return start(input.value.trim(), !phoneDraft.disabled && phoneDraft.checked);
   const run = current;
   if (!run.path || send.disabled) return;
   send.disabled = true;
@@ -1151,6 +1172,7 @@ form.onsubmit = async event => {
   }
 };
 input.oninput = () => {
+  if (!input.value.trim()) phoneDraft.checked = false;
   input.style.height = "auto";
   input.style.height = input.scrollHeight + "px";
   updateControls();
@@ -1164,8 +1186,9 @@ input.onkeydown = event => {
 for (const button of document.querySelectorAll(".prompts button")) {
   button.onclick = () => start(button.textContent.trim());
 }
-mode.onchange = () => { showHint(); updateControls(); };
+mode.onchange = () => { phoneDraft.checked = false; showHint(); updateControls(); };
 $("#reset").onclick = () => {
+  phoneDraft.checked = false;
   forgetRun(current?.id ?? previousRun);
   current = null;
   answered = undefined;
@@ -2195,7 +2218,6 @@ if (previousRun) {
 try {
   config = await api("/config");
   mode.value = config.default_mode;
-  $("#phone").hidden = !config.phone_enabled;
   if (previousRun) restoreHint = await restoreRun(previousRun);
   const previousCall = !busy && config.phone_enabled && storedId(savedCall);
   if (previousCall && !current?.calls.has(previousCall)) {

@@ -72,6 +72,11 @@
         <div id="history" role="log" aria-live="polite"></div>
       </div>
       <footer>
+        <label id="phoneDraftOption" hidden>
+          <input id="phoneDraft" type="checkbox" autocomplete="off">
+          <span>이번 요청에 전화 초안 허용</span>
+          <span>승인 후 발신</span>
+        </label>
         <form>
           <textarea id="question" aria-label="메시지" rows="1" maxlength="4000" placeholder="Hearts에게 메시지를 보내세요"></textarea>
           <button type="button" class="outline" id="phone" hidden title="입력한 내용으로 전화 초안 만들기">전화 준비</button>

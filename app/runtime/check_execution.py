@@ -839,6 +839,7 @@ class CheckExecution:
         gate = _PhoneGate(
             send_before=dial_before, stopped=stopped, evidence_until=deadline, now=self.run.now
         )
+        await self.run.authorize()
         if not gate.allows(self.run.now()):
             return None
         bound = self.providers.bind(

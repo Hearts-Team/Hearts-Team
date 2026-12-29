@@ -22,6 +22,7 @@ from app.core.bedrock_limiter import BedrockQueueTimeout, defer_retry, wait_scop
 from app.core.budget import BudgetExceeded
 from app.core.config import BROWSER_TIMEOUT, MAX_BROWSER_MODEL_CALLS, MAX_BROWSER_STEPS, ModelRole
 from app.core.llm_recovery import Failure, classify, retry_after
+from app.core.run_access import AccessRevoked, AccessUnavailable
 from app.runtime.graph import AgentRuntime
 from app.runtime.steps import run_step_tool
 
@@ -208,7 +209,7 @@ class Planner:
                         await defer_retry(
                             delay, jitter=random.random() * 0.5, fallback=asyncio.sleep
                         )
-        except StopBrowsing:
+        except (StopBrowsing, AccessRevoked, AccessUnavailable):
             raise
         except BudgetExceeded:
             raise StopBrowsing("model_budget") from None

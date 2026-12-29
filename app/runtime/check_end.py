@@ -125,6 +125,7 @@ def confirmed_close(expected: ClosedCheck, body: dict | None) -> ClosedCheck | N
         and expected.run_id == saved.run_id
         and expected.model_mode == saved.model_mode
         and expected.scope == saved.scope
+        and expected.access == saved.access
         and expected.request_id == saved.request_id
         and expected.problem_key == saved.problem_key
         and expected.expires_at == saved.expires_at

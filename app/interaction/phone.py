@@ -10,7 +10,7 @@ from time import monotonic_ns
 from typing import Annotated, Literal, NoReturn
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from langchain_core.tools import InjectedToolArg, tool
 from langgraph.store.base import BaseStore, Item
 from langgraph.store.memory import InMemoryStore
@@ -41,7 +41,17 @@ from app.contracts import (
 )
 from app.contracts.interfaces import ActionConflict, Arguments, ToolSpec
 from app.contracts.operations import BlockReason, RecheckPolicy
+from app.core.approval import ChangeBlocked, approved_change, check_change
 from app.core.config import RUNTIME_RETENTION_MINUTES
+from app.core.policy_access import same_arguments
+from app.core.run_access import (
+    AccessRevoked,
+    AccessUnavailable,
+    RunAccess,
+    current_access,
+    require_access,
+    require_control,
+)
 from app.core.usage import log_phase
 from app.integration.connectors.kat import (
     MAX_SECONDS,
@@ -216,6 +226,7 @@ class CallView(BaseModel):
     status: str
     max_seconds: int = MAX_SECONDS
     reporting: bool
+    outbound_available: bool
     end_reason: str | None = None
     result: Report | None = None
     error: str | None = None
@@ -226,6 +237,7 @@ class Call(BaseModel):
     """통화 한 건의 기록. 값이 바뀔 때마다 PhoneService가 저장한다."""
 
     approval: Approval
+    access: RunAccess | None = None
     group: int | None = None
     agent: int | None = None
     receipt: Receipt | None = None
@@ -327,6 +339,7 @@ class Call(BaseModel):
             destination=spec.phone_number,
             details=spec,
             reporting=bool(client.settings.result_url),
+            outbound_available=getattr(client, "outbound_available", True),
             status=status,
             end_reason=receipt.endReason if receipt else None,
             finished=self.finished,
@@ -515,7 +528,7 @@ class PhoneService:
                 break
             if len(self.calls) >= MAX_CALLS:
                 raise HTTPException(429, "대기 중인 전화가 많습니다.")
-        call = Call(approval=approval, inquiry=inquiry)
+        call = Call(approval=approval, inquiry=inquiry, access=current_access())
         self.calls[approval.action.operation_id] = call
         # 첫 저장이 끝나기 전의 조회가 기록이 없다고 보고 통화를 지우지 않게 한다.
         async with call._lock:
@@ -551,34 +564,47 @@ class PhoneService:
     ) -> CallView:
         async with call._lock:
             await self._require_live(call)
+            if call.access != current_access():
+                raise HTTPException(409, "전화 요청을 현재 권한으로 다시 작성하세요.")
+            await require_access()
             call.expire()
             if call.approval.status != ApprovalStatus.PENDING:
                 raise HTTPException(409, "이미 처리했거나 만료된 요청입니다.")
+            if approved and not getattr(self.client, "outbound_available", True):
+                raise HTTPException(409, "실제 발신은 보류 중입니다.")
             if edits is not None:
                 if not approved:
                     raise HTTPException(422, "취소할 때는 내용을 수정할 수 없습니다.")
                 action = call.approval.action
                 try:
                     arguments = revise_call(action.arguments, edits)
+                    if not same_arguments(arguments, action.arguments | edits):
+                        raise ValueError
                 except ValueError:
                     raise HTTPException(422, "전화 초안의 수정 항목과 내용을 확인하세요.") from None
                 action = action.model_copy(update={"arguments": arguments})
                 call.approval = call.approval.model_copy(update={"action": action})
             # 외부 작업 전 승인을 소진한다. 응답이 유실되어도 새 발신을 만들지 않는다.
+            final = call.approval
             call.decide(ApprovalStatus.CONSUMED if approved else ApprovalStatus.REJECTED)
             await self._save(call)
             if approved:
-                await self._dial(call)
+                with approved_change(final, asyncio.Event()):
+                    await self._dial(call)
             return call.view(self.client)
 
     async def _dial(self, call: Call) -> None:
         action = call.approval.action
-        if refused := await self.count_dial(action.scope):
-            call.error = refused
-            await self._save(call)
-            return
         try:
+            await require_access()
+            check_change(action)
+            if refused := await self.count_dial(action.scope):
+                call.error = refused
+                await self._save(call)
+                return
             with log_phase("phone_dial"):
+                await require_access()
+                check_change(action)
                 call.group, channel, agent = await self.client.setup()
                 call.agent = agent
                 # 재시작 후 발신을 요청했을 가능성이 있는지 구분할 수 있게 먼저 저장한다.
@@ -589,6 +615,8 @@ class PhoneService:
                     call.error = "실행이 중지되어 발신하지 않았습니다."
                     await self._save(call)
                     return
+                await require_access()
+                check_change(action)
                 call.receipt = await self.client.make_phone_call(
                     call.group,
                     channel,
@@ -596,6 +624,12 @@ class PhoneService:
                     action.operation_id,
                     CallSpec.model_validate(action.arguments),
                 )
+        except (AccessRevoked, AccessUnavailable, ChangeBlocked) as exc:
+            call.agent = None
+            call.error = "실행 기한이나 승인 조건이 유효하지 않아 발신하지 않았습니다."
+            if call._dialing is not None and not isinstance(exc, ChangeBlocked):
+                await self._save(call)
+                raise
         except (KatError, KeyError, ValueError, TypeError) as exc:
             call.error = str(exc) if isinstance(exc, KatError) else "KAT 설정 응답 오류"
             if call.agent:
@@ -627,6 +661,10 @@ class PhoneService:
                 and not call.receipt.callHistoryId
             )
         ):
+            if terminate:
+                await require_control(call.approval.action.scope, call.approval.action.operation_id)
+            else:
+                await require_access()
             invoke = self.client.end_call if terminate else self.client.get_call_status
             # 종료 요청이나 실패한 조회 뒤에는 그보다 앞선 상태를 공유하지 않는다.
             call._last_poll_start = 0
@@ -661,6 +699,8 @@ class PhoneService:
         """사용자가 승인한 Agent의 전화. 같은 operation_id로는 다시 발신하지 않는다."""
         if action.operation_id in self.calls:
             return await self.recover(action)
+        await require_access()
+        check_change(action)
         try:
             call = await self._add(
                 Approval(
@@ -695,6 +735,8 @@ class PhoneService:
     async def recover(self, action: Action) -> ToolResult:
         """기존 통화만 조회한다. 만료되거나 지워진 기록은 미발신의 증거가 아니다."""
         if call := self.calls.get(action.operation_id):
+            if call.access != current_access():
+                raise AccessRevoked
             if call.inquiry or call.approval.action != action:
                 raise ActionConflict("통화 기록이 승인한 작업과 다릅니다.")
             try:
@@ -967,29 +1009,44 @@ class Decision(BaseModel):
 
 @router.post("", status_code=201)
 async def prepare_call(spec: CallSpec, request: Request) -> CallView:
-    return await request.app.state.phone.prepare(request.state.scope, spec)
+    view = await request.app.state.phone.prepare(request.state.scope, spec)
+    await require_access()
+    return view
 
 
 @router.post("/{call_id}/decision")
 async def decide_call(call_id: UUID, body: Decision, request: Request) -> CallView:
     service = request.app.state.phone
-    return await service.decide(
+    view = await service.decide(
         service.owned(request.state.scope, call_id), body.approve, body.edits
     )
+    await require_access()
+    return view
 
 
 @router.get("/{call_id}")
 async def get_call_status(call_id: UUID, request: Request) -> CallView:
     service = request.app.state.phone
     call = service.owned(request.state.scope, call_id)
+    if call.access != current_access():
+        raise HTTPException(403, "처음 사용한 자격으로만 확인할 수 있습니다.")
     # Agent 실행이 이미 KAT를 조회하고 있으면 중복 조회하지 않는다.
     if call._waiting:
         await service._require_live(call)
-        return call.view(service.client)
-    return await service.refresh(call)
+        view = call.view(service.client)
+    else:
+        view = await service.refresh(call)
+    await require_access()
+    return view
 
 
-@router.post("/{call_id}/end")
+@router.post("/{call_id}/end", responses={204: {"description": "통화 본문 없이 종료"}})
 async def end_call(call_id: UUID, request: Request) -> CallView:
     service = request.app.state.phone
-    return await service.refresh(service.owned(request.state.scope, call_id), terminate=True)
+    call = service.owned(request.state.scope, call_id)
+    await require_control(request.state.scope, call_id)
+    await service._refresh(call, terminate=True)
+    if call.access != current_access():
+        return Response(status_code=204)
+    await require_access()
+    return call.view(service.client)

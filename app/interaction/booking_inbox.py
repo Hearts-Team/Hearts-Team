@@ -18,6 +18,7 @@ from app.contracts import (
 )
 from app.contracts.inbox import BookingStage, Button, Card, CheckupCall, Command, ContactRequest
 from app.contracts.operations import ResourceReadError
+from app.core.run_access import current_access
 from app.runtime import router as runtime
 from app.runtime.check_state import ExecutionState
 from app.runtime.checks import booking_objective
@@ -239,6 +240,7 @@ def _active(request: Request) -> list[Run]:
         if run.checks is checks
         and run.check
         and run.check.scope == run.task.scope == scope
+        and run.access == current_access()
         and not run.expired
         and run.id not in checks.ledger.quarantined
     ]

@@ -27,6 +27,7 @@ from app.core.budget import BudgetExceeded, Reservation
 from app.core.config import LUNA_MODEL_ID, OPENAI_MODEL_ID, ModelRole, ModelRoutes
 from app.core.pricing import PRICES
 from app.core.quota import QuotaManager, QuotaSettings
+from app.core.run_access import AccessRevoked, RunAccess, bind_access
 from app.core.usage import UsageTracker, track_request, transmission
 
 MODEL = SimpleNamespace(region_name="openai", model_id=OPENAI_MODEL_ID, max_tokens=100)
@@ -107,6 +108,27 @@ def test_missing_usage_holds_reservation_and_does_not_log_text(ledger, caplog):
     )
     assert str(tracker.run_id) in caplog.text
     assert PRIVATE not in caplog.text and PRIVATE.encode() not in ledger.read_bytes()
+
+
+def test_revoked_after_reservation_never_sends_or_charges(ledger):
+    tracker = UsageTracker()
+    bucket = f"run:{tracker.run_id}"
+    access = RunAccess(key_id=uuid4())
+
+    async def verify(origin):
+        assert origin == access
+        assert balances(ledger)[bucket] > 0
+        return False
+
+    async def send():
+        with bind_access(access, verify), gateway.step(ModelRole.AGENT, tracker):
+            async with transmission(MODEL, [], {}):
+                pytest.fail("권한 회수 후 모델 전송")
+
+    with pytest.raises(AccessRevoked):
+        asyncio.run(send())
+    assert tracker.summary() is None
+    assert balances(ledger)[bucket] == 0
 
 
 def test_unknown_price_and_queue_timeout_never_send(ledger):

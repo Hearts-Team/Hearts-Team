@@ -58,6 +58,9 @@ class Config(BaseModel):
     inbox: InboxConfig | None = Field(default=None, exclude_if=lambda value: value is None)
     booking: BookingConfig = BookingConfig()
     phone_enabled: bool = False
+    phone_outbound_available: bool = Field(
+        default=False, description="새 전화 발신 허용 여부. 공용 전화는 모의만 허용합니다."
+    )
     memory_enabled: bool = False
     memory: MemoryConfig = MemoryConfig()
     continues_runs: bool = Field(

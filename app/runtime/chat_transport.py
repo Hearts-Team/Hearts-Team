@@ -294,6 +294,7 @@ async def text_request(request: Request, body: api.StartRun) -> RunView | None:
                 return await text_view(request, run)
             return await _reply(request, run, text)
         if runs and runs[-1].chat_shown and conversation.enabled():
+            await api.authorize_run(runs[-1])
             if shown.get(runs[-1].id) != runs[-1].chat_shown:
                 return await text_view(request, runs[-1])
             try:
@@ -327,6 +328,12 @@ async def text_request(request: Request, body: api.StartRun) -> RunView | None:
 
 
 async def text_view(request: Request, run: Run) -> RunView:
+    view = await _text_view(request, run)
+    await api.authorize_run(run)
+    return view
+
+
+async def _text_view(request: Request, run: Run) -> RunView:
     if getattr(request.state, "usage_key_id", None) != run.usage_key_id:
         raise HTTPException(404, "실행을 찾을 수 없습니다.")
     if run.waiting and run.worker and not run.worker.done():
@@ -368,5 +375,8 @@ async def text_stream(request: Request, run: Run, stream: AsyncIterator[str]) ->
         if "\nevent: approval\n" not in chunk and "\nevent: clarification\n" not in chunk:
             yield chunk
     if run.waiting or run.result:
-        view = await text_view(request, run)
+        try:
+            view = await text_view(request, run)
+        except HTTPException:
+            return
         yield f"event: result\ndata: {view.model_dump_json()}\n\n"

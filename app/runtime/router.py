@@ -50,6 +50,13 @@ from app.core.key_usage import today
 from app.core.metrics import RETENTION_DAYS
 from app.core.metrics_report import MetricsReport, build
 from app.core.quota import QuotaSettings, QuotaSubject
+from app.core.run_access import (
+    AccessRevoked,
+    AccessUnavailable,
+    current_access,
+    require_access,
+    require_control,
+)
 from app.core.usage import UsageTracker
 from app.integration.venues import (
     Book,
@@ -80,7 +87,7 @@ from .check_requests import CheckRequests
 from .check_state import ClosedCheck
 from .check_store import CheckConflict
 from .checkpoint import RUNS, decode_run_entry, open_storage, runtime_owner
-from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacity
+from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacity, watch_access
 
 MAX_RUNS = 50
 MOBILE_DECISION_SECONDS = 25
@@ -103,7 +110,11 @@ async def lifespan(app: FastAPI):
         storage.metrics.collecting(),
         AsyncExitStack() as stack,
     ):
-        storage = replace(storage, shared=getattr(app.state, "shared", False))
+        storage = replace(
+            storage,
+            shared=getattr(app.state, "shared", False),
+            verify_access=getattr(app.state, "verify_access", None),
+        )
         if phone:
             await phone.restore(storage.store)
         server = await transport.start_egress(transport.SOCKET_DIR) if transport.enabled() else None
@@ -115,12 +126,16 @@ async def lifespan(app: FastAPI):
                 providers = booking.providers
         checks = CheckRequests(storage, providers, require_room) if providers is not None else None
         runs = await restore_runs(storage, phone, checks=checks)
+        watcher = asyncio.create_task(watch_access(runs)) if storage.verify_access else None
         try:
             if checks:
                 checks.start()
             async with booking.delivering(checks) if booking else nullcontext():
                 yield {"runs": runs, "storage": storage, "checks": checks, "booking": booking}
         finally:
+            if watcher:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
             if checks:
                 await checks.close()
             if server:
@@ -181,8 +196,11 @@ async def pending(
         raise HTTPException(503, "제안 확인 저장소를 확인할 수 없습니다.")
     try:
         if v2:
-            return await checks.pending_views(request.state.scope)
-        return await checks.pending(request.state.scope)
+            result = await checks.pending_views(request.state.scope)
+        else:
+            result = await checks.pending(request.state.scope)
+        await require_access()
+        return result
     except Exception:
         raise HTTPException(503, "승인 대기를 확인하지 못했습니다. 다시 조회하세요.") from None
 
@@ -213,11 +231,13 @@ async def completed_checks(request: Request) -> list[ClosedCheck]:
         if (
             isinstance(closed, ClosedCheck)
             and closed.scope == scope
+            and (closed.access is None or closed.access == current_access())
             and closed.result
             and closed.expires_at
             and closed.expires_at > checks.providers.now()
         ):
             results.append(closed)
+    await require_access()
     return results
 
 
@@ -273,6 +293,11 @@ async def check_proposal(
 class StartRun(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     message: str = Field(min_length=1, max_length=4000)
+    allow_phone_draft: bool = Field(
+        default=False,
+        strict=True,
+        description="사용자가 이번 요청에 전화 초안을 직접 선택한 경우에만 true입니다. 실제 발신에는 별도 승인이 필요합니다.",
+    )
     mobile: MobileOffer | None = Field(
         default=None,
         description="모바일 탐색에만 사용합니다. request_id와 X-Mobile-Token이 필요합니다.",
@@ -388,16 +413,24 @@ async def owned_run(request: Request, run_id: UUID) -> Run:
     return await _read_run(request, run_id, cancelling=True)
 
 
+async def authorize_run(run: Run) -> None:
+    try:
+        await run.authorize_reader(current_access())
+    except AccessRevoked:
+        raise HTTPException(403, "실행 권한이 만료되거나 회수되었습니다.") from None
+    except AccessUnavailable:
+        raise HTTPException(503, "실행 권한을 확인하지 못했습니다.") from None
+
+
 async def get_run(request: Request, run_id: UUID) -> Run:
     run = await _read_run(request, run_id, cancelling=False)
-    if run.checks is not None:
-        return run
-    if run.waiting or not run.active:
+    if run.checks is None and (run.waiting or not run.active):
         valid = await run.retained()
         if valid is False:
             raise HTTPException(404, "실행 기록이 없거나 만료되었습니다.")
         if valid is None:
             raise HTTPException(503, RETENTION_UNCONFIRMED)
+    await authorize_run(run)
     return run
 
 
@@ -412,7 +445,9 @@ async def decision_run(request: Request, run_id: UUID) -> Run:
     run = request.state.runs.get(run_id)
     if run is not None and run.checks is None:
         return await conversation_run(request, run_id)
-    return await _read_run(request, run_id, cancelling=False, deciding=True)
+    run = await _read_run(request, run_id, cancelling=False, deciding=True)
+    await authorize_run(run)
+    return run
 
 
 CurrentRun = Annotated[Run, Depends(get_run)]
@@ -473,6 +508,9 @@ async def begin_run(
         await checks.expire_decisions()
     # 조회부터 등록까지 양보하지 않는다. 재전송은 실행 자리를 추가로 쓰지 않는다.
     if body.request_id is not None:
+        previous = request.state.storage.unconfirmed.get((request.state.scope, body.request_id))
+        if previous and previous.allow_phone_draft != body.allow_phone_draft:
+            raise HTTPException(409, "다른 요청에 사용한 request_id입니다.")
         for run in runs.values():
             if (
                 run.checks is not None
@@ -480,6 +518,8 @@ async def begin_run(
                 or run.task.scope != request.state.scope
             ):
                 continue
+            if run.access != current_access():
+                raise HTTPException(403, "다른 자격에서 시작한 실행입니다.")
             if run.chat_only and (
                 run.usage_key_id != getattr(request.state, "usage_key_id", None)
                 or chat_round != run.venues.round_id
@@ -497,6 +537,7 @@ async def begin_run(
                 )
                 or run.task.goal != body.message
                 or run.mode != body.mode
+                or run.allow_phone_draft != body.allow_phone_draft
                 or run.voice_character != (body.voice_character if body.voice else None)
             ):
                 raise HTTPException(409, "다른 요청에 사용한 request_id입니다.")
@@ -519,7 +560,13 @@ async def begin_run(
     before = runs.get(body.previous_run_id) if body.previous_run_id else None
     previous = None
     # 모델 제공자를 바꾸면 앞에서 주고받은 말을 새 제공자에 보내지 않는다.
-    if before and before.task.scope == request.state.scope and before.mode == body.mode:
+    if (
+        before
+        and before.task.scope == request.state.scope
+        and before.mode == body.mode
+        and before.access == current_access()
+        and not before._unknown_origin
+    ):
         if before.chat_only and (
             before.usage_key_id != getattr(request.state, "usage_key_id", None)
             or chat_round != before.venues.round_id
@@ -541,6 +588,8 @@ async def begin_run(
         voice=body.voice,
         voice_character=body.voice_character,
         phone=getattr(request.app.state, "phone", None),
+        allow_phone_draft=body.allow_phone_draft,
+        access=current_access(),
         storage=request.state.storage,
         request_id=body.request_id,
         mobile=session,
@@ -579,6 +628,7 @@ async def accepted_view(run: Run) -> RunView:
     # 복원된 실행이나 이미 접수한 실행은 이후 승인·답변의 저장을 기다리지 않는다.
     if not run.accepted and not await run.wait_saved():
         raise HTTPException(503, "실행 요청의 저장을 확인하지 못했습니다.")
+    await authorize_run(run)
     return view
 
 
@@ -842,7 +892,7 @@ async def events(
     if not run.closed_check and last_event_id > len(run.events) and not run.restored:
         raise HTTPException(400, "실행 이벤트 범위를 벗어났습니다.")
     # 갑자기 재시작되면 마지막 저장 이후의 이벤트가 없을 수 있다. 남은 지점부터 이어 보낸다.
-    stream = run.stream(min(last_event_id, len(run.events)), booking_v2=v2)
+    stream = run.stream(min(last_event_id, len(run.events)), current_access(), booking_v2=v2)
     if run.chat_only:
         from .chat_transport import text_stream
 
@@ -896,7 +946,11 @@ async def decide_run(
         except ValidationError:
             raise HTTPException(422, "예약 승인에는 표시된 선택 하나만 제출하세요.") from None
         try:
-            return await run.checks.decide_view(run, decision, booking_v2=v2)
+            view = await run.checks.decide_view(run, decision, booking_v2=v2)
+            await authorize_run(run)
+            return view
+        except HTTPException:
+            raise
         except InvalidChoice:
             raise HTTPException(422, "현재 승인안에 없는 선택입니다.") from None
         except CheckConflict:
@@ -934,6 +988,7 @@ async def decide_run(
     view = run.view()  # 대기 중 다음 승인안까지 진행돼도 이번 결정의 내용을 반환한다.
     if not await run.wait_saved():
         raise HTTPException(503, "결정 저장을 확인하지 못했습니다. 실행 상태를 확인하세요.")
+    await authorize_run(run)
     return view
 
 
@@ -972,6 +1027,7 @@ async def answer_run(
         raise HTTPException(422, "추가 질문의 선택지와 입력 내용을 확인하세요.") from None
     except AnswerSaveError:
         raise HTTPException(503, ANSWER_UNCONFIRMED) from None
+    await authorize_run(run)
     return run.view(booking_v2=v2)
 
 
@@ -979,12 +1035,16 @@ async def answer_run(
     "/{run_id}/cancel",
     summary="실행 취소",
     responses={
+        204: {"description": "현재 권한으로 중단하고 이전 실행의 본문은 공개하지 않음"},
         **NOT_FOUND,
         200: {"headers": BOOKING_HEADERS},
         503: {"description": "실행 종료 저장 미확정"},
     },
 )
 async def cancel_run(run: Annotated[Run, Depends(owned_run)], v2: BookingV2) -> RunView:
+    # 시작 키가 회수돼도 현재 본인의 별도 중단 권한은 유지한다.
+    await require_control(run.task.scope, run.id)
+    reveal = run.access == current_access() and not run._unknown_origin
     # DB 조회 장애 중에도 모델과 도구를 먼저 중단한다.
     active_check = run.checks is not None and run.result is None
     await run.cancel()
@@ -998,4 +1058,7 @@ async def cancel_run(run: Annotated[Run, Depends(owned_run)], v2: BookingV2) -> 
             raise HTTPException(404, "실행 기록이 없거나 만료되었습니다.")
     if run.result is None:
         raise HTTPException(503, "취소가 확인되지 않았습니다. 같은 실행에서 다시 시도하세요.")
+    if not reveal:
+        return Response(status_code=204)
+    await authorize_run(run)
     return run.view(booking_v2=v2)

@@ -53,7 +53,16 @@ from app.core.config import (
     bedrock_preset,
 )
 from app.core.logging import RunLog
+from app.core.policy_access import same_arguments
 from app.core.quota import QuotaSubject
+from app.core.run_access import (
+    AccessRevoked,
+    AccessUnavailable,
+    AccessVerifier,
+    RunAccess,
+    bind_access,
+    check_access,
+)
 from app.core.throttling import failure_code
 from app.core.usage import UsageTracker, active_usage, using
 from app.integration import public_tools
@@ -115,7 +124,7 @@ from .proposal_source import ResolvedProblem
 from .routing import calculate, greeting_reply
 from .state import Mode, RunProgress
 from .trace import RunTrace
-from .venue_tools import CHOICE_RULES, VenueTools, event_ref, review_choice
+from .venue_tools import CHAT_ACTIONS, CHOICE_RULES, VenueTools, event_ref, review_choice
 from .venue_tools import RULES as VENUE_RULES
 
 if TYPE_CHECKING:
@@ -129,6 +138,7 @@ REPORT_SLOT_TIMEOUT_SECONDS = 5
 RECENT_MAX_CHARS = 4000
 END_RETRY_SECONDS = 15
 ANSWER_RECHECK_SECONDS = 2
+ACCESS_RECHECK_SECONDS = 2
 
 
 class AnswerSaveError(Exception):
@@ -245,6 +255,8 @@ class RunRecord(BaseModel):
     venues: VenueTools | None = Field(default=None, exclude_if=lambda v: v is None)
     task: Task
     mode: Mode
+    allow_phone_draft: bool = Field(default=False, strict=True)
+    access: RunAccess | None = None
     # 기존 기록에는 선택값이 없으므로 기존 Bedrock 설정을 사용한다.
     bedrock_preset: BedrockPreset | None = None
     routes: ModelRoutes | None = None
@@ -301,7 +313,8 @@ class RunRecord(BaseModel):
             raise ValueError("제안 확인의 모델 설정을 복원할 수 없습니다.")
         policy = self.model_dump(
             mode="json",
-            include={"run_id", "mode", "routes", "bedrock_preset", "usage_key_id", "log_key_id"},
+            include={"run_id", "mode", "routes", "bedrock_preset", "usage_key_id", "log_key_id"}
+            | ({"access"} if self.access else set()),
         )
         return hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
 
@@ -317,6 +330,7 @@ class RunRecord(BaseModel):
             or self.request_id != state.request_id
             or self.task != check_task(state.scope, state.task_id)
             or self.mode != state.model_mode
+            or self.access != state.access
             or state.model_digest != self.check_model_digest()
             or self.voice_character is not None
             or self.memory_plan is not None
@@ -486,6 +500,9 @@ class Run:
         voice: bool = False,
         voice_character: VoiceCharacter = "woman",
         phone: PhoneService | None = None,
+        allow_phone_draft: bool = False,
+        access: RunAccess | None = None,
+        verify_access: AccessVerifier | None = None,
         storage: Storage | None = None,
         request_id: UUID | None = None,
         log_key_id: UUID | None = None,
@@ -500,9 +517,16 @@ class Run:
         task = Task(task_id=uuid4(), scope=scope, source="user", goal=message)
         # 응답과 재조회가 모두 끊긴 시도는 모델 호출 전이다. 다시 써도 한 행만 남긴다.
         prior = storage.unconfirmed.get((scope, request_id)) if storage and request_id else None
-        run_id = prior[0] if prior else uuid4()
+        if prior and (prior.access != access or prior.allow_phone_draft != allow_phone_draft):
+            # 저장 응답을 잃은 실행을 다른 키로 덮어쓸 수 없다.
+            raise AccessRevoked
+        run_id = prior.run_id if prior else uuid4()
         self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
         self.request_id = request_id
+        self.allow_phone_draft = allow_phone_draft
+        self.access = access
+        if verify_access:
+            self.verify_access = verify_access
         self.previous = previous
         self._continues = continues
         self._prior_id = previous_run_id
@@ -552,6 +576,10 @@ class Run:
         self.task = task
         self.phone = phone
         self.storage = storage or memory_storage()
+        self.access: RunAccess | None = None
+        self.verify_access = self.storage.verify_access
+        self.allow_phone_draft = False
+        self._unknown_origin = False
         self.mode = mode
         self.events: list[str] = []
         self._event_offset = 0
@@ -616,7 +644,7 @@ class Run:
     ) -> "Run":
         task = check_task(state.scope, state.task_id)
         if isinstance(state, ClosedCheck):
-            # 읽기 전용 결과에는 경로·키가 없다. 현재 서버의 모델 설정도 읽지 않는다.
+            # 읽기 전용 결과의 권한 참조만 복원하고 모델 설정은 읽지 않는다.
             run = cls.__new__(cls)
             run._setup(state.run_id, task, state.model_mode, None, None, checks.storage)
             run.request_id = state.request_id
@@ -626,6 +654,7 @@ class Run:
             run.checks = checks
             run.view_version = run._stored_view_version = state.view_version
             run.closed_check = state
+            run.access = state.access
             run.result = state.result or TaskResult(
                 task_id=state.task_id,
                 status=state.status,
@@ -649,6 +678,7 @@ class Run:
             trace=None,
             log_key_id=log_key_id,
             usage_key_id=usage_key_id,
+            access=state.access,
             check=state,
             view_version=1,
         )
@@ -668,6 +698,18 @@ class Run:
         run._setup(record.run_id, record.task, record.mode, record.voice_character, phone, storage)
         run.request_id = record.request_id
         run.venues = record.venues
+        run.access = record.access
+        run.allow_phone_draft = record.allow_phone_draft
+        # 공용 실행에서 원 자격이 없으면 사용량 가명이나 새 로그인으로 대신하지 않는다.
+        run._unknown_origin = (
+            "access" not in record.model_fields_set and storage.verify_access is not None
+        )
+        if (
+            record.approval
+            and not record.check
+            and record.approval.action.tool_name not in run.selected_actions()
+        ):
+            run._unknown_origin = True
         run.check = record.check
         run.view_version = run._stored_view_version = record.view_version
         run.accepted = True
@@ -678,6 +720,8 @@ class Run:
             record.bedrock_preset or record.mode, legacy=True
         )
         run.restored = True
+        if run._unknown_origin and not record.check:
+            return run
         run.events = record.events
         run.previews = record.previews
         run.lookups = record.lookups
@@ -731,9 +775,10 @@ class Run:
             if self.usage_key_id is not None:
                 tracker.quota_subject = QuotaSubject.key(self.usage_key_id)
                 tracker.meter = self.storage.usage, self.usage_key_id
-            with using(tracker):
+            with using(tracker), bind_access(self.access, self.verify_access):
                 if self.mobile is not None:
                     # 기기 관찰은 일반 그래프, 기억 저장, 활동 기록과 체크포인트를 거치지 않는다.
+                    await self.authorize()
                     self.mobile.trace = self.trace
                     self.accepted = True
                     self._saved.set_result(True)
@@ -807,6 +852,24 @@ class Run:
         if self.worker is not asyncio.current_task():
             await self._stop()
         return False
+
+    async def authorize(self) -> None:
+        if self._unknown_origin or (
+            self.verify_access and self.access is None and (self.usage_key_id or self.log_key_id)
+        ):
+            raise AccessRevoked
+        if self.access and self.access.scope and self.access.scope != self.task.scope:
+            raise AccessRevoked
+        await check_access(self.access, self.verify_access)
+
+    async def authorize_reader(self, subscriber: RunAccess | None) -> None:
+        # 별도 허용된 종료 요약에는 대기 카드나 대화 원문이 없다.
+        if self.closed_check and self.access is None:
+            await check_access(subscriber, self.verify_access)
+            return
+        if self.access != subscriber:
+            raise AccessRevoked
+        await self.authorize()
 
     async def _can_resume(self) -> bool:
         # 복원 목록에 담은 뒤 실행 자리를 기다리던 사이에도 만료될 수 있다.
@@ -1102,7 +1165,13 @@ class Run:
                     if confirmed:
                         return
                     if confirmed is None and self.request_id is not None:
-                        self.storage.remember_unconfirmed(self.task.scope, self.request_id, self.id)
+                        self.storage.remember_unconfirmed(
+                            self.task.scope,
+                            self.request_id,
+                            self.id,
+                            self.access,
+                            self.allow_phone_draft,
+                        )
                 if self.trace:
                     self.trace.log.event("checkpoint", "failed", error_code="SAVE_FAILED")
                 raise
@@ -1188,6 +1257,8 @@ class Run:
             trace=self.trace.snapshot() if self.trace else None,
             log_key_id=self.log_key_id,
             usage_key_id=self.usage_key_id,
+            access=self.access,
+            allow_phone_draft=self.allow_phone_draft,
             memory_note=self.memory_note,
             memory_plan=self.memory_plan,
             previous=self.previous,
@@ -1513,6 +1584,21 @@ class Run:
     def chat_only(self) -> bool:
         return bool(self.venues and self.venues.chat_only)
 
+    def selected_actions(self) -> frozenset[str]:
+        # 별도 시연 장부의 승인은 그 장부와 연결한 실행에서만 사용한다.
+        actions = set()
+        if self.venues:
+            actions.update(CHAT_ACTIONS if self.chat_only else {"reserve_venue"})
+        if (
+            self.allow_phone_draft
+            and self.mode != "mock"
+            and self.phone
+            and not self.chat_only
+            and getattr(self.phone.client, "outbound_available", True)
+        ):
+            actions.add("make_phone_call")
+        return frozenset(actions)
+
     def _tools(self) -> tuple[list[ToolSpec], list[str]]:
         """이 실행에 등록할 도구와 모델에 전달할 사용 규칙."""
         rules = []
@@ -1576,7 +1662,14 @@ class Run:
                     rules.append(chat_preferences.RULES)
             return tools, rules
         if self.mode != "mock" and self.phone:
-            rules.append(PHONE_RULES)
+            if "make_phone_call" in self.selected_actions():
+                rules.append(PHONE_RULES)
+            elif not getattr(self.phone.client, "outbound_available", True):
+                rules.append("실제 전화 발신은 보류 중이다. 전화나 발신 준비를 제안하지 않는다.")
+            else:
+                rules.append(
+                    "전화 요청은 새 요청에서 전화 초안 허용을 선택하도록 안내한다. 임의로 검색하지 않는다."
+                )
             tools.append(
                 phone_tool(self.phone, stopped=self.trace.stop_requested if self.trace else None)
             )
@@ -1769,6 +1862,7 @@ class Run:
         try:
             if self.accepted and not await self._can_resume():
                 return
+            await self.authorize()
             if not self.accepted and self.mode != "mock" and not self.check and not self.mobile:
                 await self._load_venues()
             # 신규 실행과 승인 결정, 답변 모두 복원할 수 있는 상태에서만 접수를 알린다.
@@ -1787,6 +1881,7 @@ class Run:
             self.storage.refresh_widgets(self.task.scope)
             if self.suspending:
                 return
+            await self.authorize()
             if self._restored_stop is not None:
                 stop, self._restored_stop = self._restored_stop, None
                 await self._save_wait(stop=stop, approval=stop.approval)
@@ -1855,6 +1950,8 @@ class Run:
                         if self.voice_character is not None and active.records:
                             # 기억이 있는 음성 요청은 말투 등 선호를 반영하도록 모델이 답한다.
                             reply = None
+                except (AccessRevoked, AccessUnavailable):
+                    raise
                 except Exception as exc:
                     await self._memory_failed(exc)
                     return
@@ -1950,6 +2047,8 @@ class Run:
                         # 보내기 직전에 지워져 판단에서 빠진 기억도 앞말에는 남아 있을 수 있다.
                         self._memory_keys |= turn.evidence.versions.keys()
                         memory = MemoryInput(self.storage.store, turn.evidence, conversation.now)
+                except (AccessRevoked, AccessUnavailable):
+                    raise
                 except Exception as exc:
                     await self._memory_failed(exc)
                     return
@@ -1972,6 +2071,7 @@ class Run:
             agent = AgentRuntime(
                 model,
                 tools=tools,
+                selected_actions=None if self.check else self.selected_actions(),
                 routes=self.routes,
                 answer_rules=self._search_answer_rules if self.check is None else None,
                 choice_review=review_choice if self.venues and not self.chat_only else None,
@@ -2014,6 +2114,7 @@ class Run:
                 if output:
                     await output.cancel()
             self.trace.raise_if_stopped()
+            await self.authorize()
             self.answer = None
             if self.check and (discard := self._check_discard()):
                 snapshot = await agent.graph.aget_state(agent._thread(self.id))
@@ -2086,6 +2187,18 @@ class Run:
         except asyncio.CancelledError:
             if self.accepted and not self.suspending and self._cancellation is None:
                 await self._finish(TaskStatus.CANCELLED, "실행을 중지했습니다.")
+        except (AccessRevoked, AccessUnavailable) as exc:
+            revoked = isinstance(exc, AccessRevoked)
+            self.trace.log.event(
+                "task", "stopped", error_code="ACCESS_REVOKED" if revoked else "ACCESS_UNAVAILABLE"
+            )
+            if self.accepted:
+                if revoked:
+                    await self._finish(
+                        TaskStatus.CANCELLED, "실행 권한이 만료되거나 회수되었습니다."
+                    )
+                else:
+                    await self._finish(TaskStatus.FAILED, "실행 권한을 확인하지 못해 중지했습니다.")
         except (OpenAIConfigError, BedrockConfigError) as exc:
             await self._finish(TaskStatus.FAILED, str(exc))
         except Exception as exc:
@@ -2589,6 +2702,8 @@ class Run:
         ):
             return False
         action = self.approval.action
+        if action.tool_name not in self.selected_actions():
+            raise ValueError("이 요청에서 선택하지 않은 작업입니다.")
         if edits is not None:
             if self.approval.recovery_reason:
                 raise ValueError("재확인 중인 요청은 수정할 수 없습니다.")
@@ -2601,11 +2716,9 @@ class Run:
                 raise ValueError("승인 화면에 없는 항목은 수정할 수 없습니다.")
             # 검증 실패 시 원래 초안과 만료 타이머를 유지한다.
             arguments = spec.revise(action.model_copy(deep=True).arguments, edits.copy())
-            if preview:
-                # 도구가 수정값을 정규화하더라도 사용자가 보내지 않은 인자는 유지한다.
-                changes = {key: arguments[key] for key in edits if key in arguments}
-                if arguments != action.arguments | changes:
-                    raise ValueError("수정 요청과 무관한 항목이 변경되었습니다.")
+            # 미리보기 유무와 관계없이 사용자가 지정한 인자만 바꾼다.
+            if not same_arguments(arguments, action.arguments | edits):
+                raise ValueError("수정 요청과 무관한 항목이 변경되었습니다.")
             action = action.model_copy(update={"arguments": arguments})
             if preview:
                 preview.check_inputs(action)
@@ -2681,7 +2794,7 @@ class Run:
                 logger.warning("중단 작업의 종료 표식 미확인 (%s)", type(exc).__name__)
         await self._finish(TaskStatus.COMPLETED, "저장한 작업 근거를 확인했습니다.")
 
-    async def cancel(self) -> None:
+    async def cancel(self, *, revoked: bool = False) -> None:
         if self.mobile:
             self.mobile.end(TaskStatus.CANCELLED, "실행을 중지했습니다.")
             return
@@ -2695,6 +2808,8 @@ class Run:
             await self._commit_end()
             return
         # 중단을 기다리기 전에 승인·답변과 예약된 실행을 차단한다.
+        if revoked and self.trace:
+            self.trace.log.event("task", "stopped", error_code="ACCESS_REVOKED")
         if self._submission:
             self._submission.stop_check()
         if question := self.pending_question:
@@ -2781,6 +2896,8 @@ class Run:
             except Exception as exc:
                 self._recovery_only = True
                 logger.warning("실행 중단 저장 미확정 (%s)", type(exc).__name__)
+        if self._unknown_origin:
+            return
         if self.check is not None or self._submitting is not None or not await self.retained():
             # 저장 응답을 받기 전 종료하면 기존 DB 행으로 복원한다. 질문으로 덮어쓰지 않는다.
             return
@@ -2791,7 +2908,22 @@ class Run:
         except Exception as exc:
             logger.warning("실행 상태를 저장하지 못함 (%s)", type(exc).__name__)
 
-    async def stream(self, offset: int, *, booking_v2: bool = False) -> AsyncIterator[str]:
+    async def stream(
+        self, offset: int, subscriber: RunAccess | None = None, *, booking_v2: bool = False
+    ) -> AsyncIterator[str]:
+        # 구독자가 느리면 이미 저장한 프레임도 회수 뒤에는 공개할 수 없다.
+        try:
+            async for frame in self._frames(offset, booking_v2=booking_v2):
+                await self.authorize_reader(subscriber)
+                if self.expired:
+                    return
+                yield frame
+        except (AccessRevoked, AccessUnavailable):
+            return
+
+    async def _frames(self, offset: int, *, booking_v2: bool) -> AsyncIterator[str]:
+        clock = asyncio.get_running_loop().time
+        heartbeat = clock() + 15
         while not self.expired:
             while offset < len(self.events) and not self.closed_check:
                 event = self.events[offset]
@@ -2805,6 +2937,7 @@ class Run:
                         != self._event("approval", approval_id=str(view.approval.approval_id))
                     ):
                         continue
+                heartbeat = clock() + 15
                 yield f"id: {offset}\n{event}\n\n"
             if self.result is not None:
                 latest = self
@@ -2823,11 +2956,46 @@ class Run:
                 return
             if self.chat_only and self.waiting:
                 return
+            remaining = heartbeat - clock()
+            if remaining <= 0:
+                heartbeat = clock() + 15
+                yield ": keep-alive\n\n"
+                continue
             self.changed.clear()
             try:
-                await asyncio.wait_for(self.changed.wait(), timeout=15)
+                await asyncio.wait_for(
+                    self.changed.wait(),
+                    timeout=min(remaining, ACCESS_RECHECK_SECONDS) if self.access else remaining,
+                )
             except TimeoutError:
-                yield ": keep-alive\n\n"
+                await self.authorize()
+
+
+async def watch_access(runs: dict[UUID, Run]) -> None:
+    """구독자가 없는 실행과 질문·승인 대기도 회수한다. 실제 전송은 별도로 다시 검사한다."""
+
+    async def inspect_group(group: list[Run]) -> None:
+        try:
+            await group[0].authorize()
+        except AccessUnavailable:
+            # 일시적인 조회 실패를 폐기로 확정하지 않는다.
+            return
+        except AccessRevoked:
+            await asyncio.gather(*(run.cancel(revoked=True) for run in group))
+
+    while True:
+        groups: dict[RunAccess | None, list[Run]] = {}
+        for run in runs.values():
+            if (
+                run.accepted
+                and not run.expired
+                and run._ending is None
+                and run.result is None
+                and run.access is not None
+            ):
+                groups.setdefault(run.access, []).append(run)
+        await asyncio.gather(*(inspect_group(group) for group in groups.values()))
+        await asyncio.sleep(ACCESS_RECHECK_SECONDS)
 
 
 async def _restore_proposal(run: Run, checks: "CheckRequests", read_by: float) -> bool:
@@ -2886,8 +3054,16 @@ async def _restore_proposal(run: Run, checks: "CheckRequests", read_by: float) -
 
 
 async def restore_runs(
-    storage: Storage, phone: PhoneService | None, *, checks: "CheckRequests | None" = None
+    storage: Storage,
+    phone: PhoneService | None,
+    verify_access: AccessVerifier | None = None,
+    *,
+    checks: "CheckRequests | None" = None,
 ) -> dict[UUID, Run]:
+    if verify_access:
+        from dataclasses import replace
+
+        storage = replace(storage, verify_access=verify_access)
     runs = checks.runs if checks else {}
     # 정리로 조회 순서가 바뀌기 전에 전부 수집한다. 같은 행이 겹쳐도 한 번만 예약한다.
     items = {}
@@ -2937,6 +3113,13 @@ async def restore_runs(
             continue
         try:
             run = Run.from_record(record, None if record.check else phone, storage)
+            if record.check:
+                run.checks = checks
+                try:
+                    await run.authorize()
+                except (AccessRevoked, AccessUnavailable):
+                    isolate(run_id, item.value)
+                    continue
             if record.check and not await _restore_proposal(run, checks, read_by):
                 if run._pending_execution_write or (
                     run._ending is not None and run.result is None and not run.expired

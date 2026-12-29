@@ -11,6 +11,7 @@ import boto3
 from botocore.config import Config
 
 from app.core.bedrock_limiter import shared_limiter
+from app.core.run_access import require_access
 
 MODEL_ID = "amazon.titan-embed-text-v2:0"
 REGION = "ap-northeast-2"
@@ -53,4 +54,5 @@ def _invoke(text: str) -> tuple[tuple[float, ...], int]:
 
 async def embed(text: str) -> tuple[tuple[float, ...], int]:
     async with shared_limiter().request(MODEL_ID) as wait:
+        await require_access()
         return await wait(asyncio.to_thread(_invoke, text))

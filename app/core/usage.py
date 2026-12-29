@@ -37,6 +37,7 @@ from .key_usage import Counts, KeyUsage, UsageLedger, today
 from .logging import RunLog, Stage
 from .pricing import PRICES
 from .quota import QuotaManager, QuotaSubject
+from .run_access import AccessRevoked, AccessUnavailable, require_access
 from .throttling import failure_code
 
 
@@ -449,6 +450,7 @@ async def transmission(model, messages, options) -> AsyncGenerator[tuple[_Wait, 
                 amount=lambda: _estimated_cost(model, messages, options),
             )
             await verify_evidence()
+            await require_access()
             check_before_send()
             with track_request(region, model_id, step=step, tracker=tracker) as response:
                 # 하위 요청이 겹쳐도 시작 시점의 전송 순번으로 정산한다.
@@ -466,7 +468,7 @@ async def transmission(model, messages, options) -> AsyncGenerator[tuple[_Wait, 
         status = "queue_timeout"
         error_code = "QUEUE_TIMEOUT"
         raise
-    except EvidenceChanged:
+    except (EvidenceChanged, AccessRevoked, AccessUnavailable):
         # 보내기 전에 그만두었다. Gateway가 남은 근거로 새 요청을 만든다.
         status = "cancelled"
         raise

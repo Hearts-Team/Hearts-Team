@@ -53,6 +53,7 @@ LABELS = {
     ),
     "error_code": frozenset(
         (
+            "ACCESS_REVOKED ACCESS_UNAVAILABLE "
             "BEDROCK_THROTTLED BUDGET_EXCEEDED MODEL_UNAVAILABLE OPENAI_ACCESS OPENAI_QUOTA "
             "OPENAI_THROTTLED QUEUE_TIMEOUT RETRY_EXHAUSTED SAVE_FAILED CLEANUP_FAILED STEP_STOP "
             "TIMEOUT background daily invalid_estimate key_daily ledger_unavailable other "

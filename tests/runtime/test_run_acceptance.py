@@ -3,12 +3,13 @@
 import asyncio
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
 from langchain_core.messages import AIMessage
 
+from app.core.run_access import AccessRevoked, RunAccess
 from app.runtime import router, runs
 
 from .api_helpers import client_for
@@ -172,6 +173,17 @@ def test_retry_after_lost_write_and_unavailable_read_leaves_no_orphan(reopen, mo
                 assert not active and not model.ainvoke.await_count
 
             (original,) = await storage.store.asearch(runs.RUNS)
+            changed = await client.post("/runs", json=body | {"allow_phone_draft": True})
+            assert changed.status_code == 409
+            with pytest.raises(AccessRevoked):
+                runs.Run(
+                    body["message"],
+                    "mock",
+                    next(iter(storage.unconfirmed))[0],
+                    storage=storage,
+                    request_id=UUID(body["request_id"]),
+                    access=RunAccess(key_id=uuid4()),
+                )
             assert (await client.post("/runs", json=body)).status_code == 202
             (run,) = active.values()
             assert str(run.id) == original.key and not storage.unconfirmed
@@ -202,7 +214,12 @@ def test_retry_joins_first_write_even_at_capacity(reopen, monkeypatch):
             retry = asyncio.create_task(client.post("/runs", json=body))
             try:
                 assert (await client.post("/runs", json=BODY)).status_code == 429
-                for change in ({"message": "다른 요청"}, {"voice": True}, {"mode": "openai"}):
+                for change in (
+                    {"message": "다른 요청"},
+                    {"voice": True},
+                    {"mode": "openai"},
+                    {"allow_phone_draft": True},
+                ):
                     assert (await client.post("/runs", json=body | change)).status_code == 409
                 assert not first.done() and not retry.done() and not model.ainvoke.await_count
                 commit.set()

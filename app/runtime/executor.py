@@ -18,6 +18,8 @@ from app.contracts.interfaces import (
     VersionedChange,
 )
 from app.contracts.operations import DispatchState
+from app.core.approval import ChangeBlocked, check_change
+from app.core.run_access import AccessRevoked, AccessUnavailable, require_access
 
 from .recovery import (
     ProofCheck,
@@ -80,6 +82,8 @@ class ResourceActions[Query, Snapshot]:
                 if self.record_dispatch:
                     self.record_dispatch("not_sent")
                 return ToolResult(operation_id=current.operation_id, outcome=ToolOutcome.FAILED)
+            await require_access()
+            check_change(current)
             dispatch = await self.writer.update_guarded(
                 current,
                 expected_target_ref=expected,
@@ -125,6 +129,8 @@ async def _execute_once(
     if action.scope.account_id is None or not (action.expected_revision or "").strip():
         raise ValueError("변경할 계정이나 기준 버전이 없습니다.")
     action = action.model_copy(deep=True)
+    await require_access()
+    check_change(action)
     claim = await store.try_claim(action)
     if claim == "in_progress":
         return unknown(action)
@@ -142,7 +148,14 @@ async def _execute_once(
         raise ActionConflict("다른 작업의 실행권입니다.")
 
     try:
+        await require_access()
+        check_change(action)
         result = await send(action.model_copy(deep=True))
+    except (ChangeBlocked, AccessRevoked, AccessUnavailable):
+        await store.record_result(
+            claim, ToolResult(operation_id=claim.operation_id, outcome=ToolOutcome.FAILED)
+        )
+        raise
     except TRANSPORT_ERRORS:
         result = unknown(action)
     if result.operation_id != action.operation_id:

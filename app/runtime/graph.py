@@ -46,6 +46,7 @@ from app.contracts import (
 )
 from app.contracts.interfaces import ActionConflict, PreparedChange, ToolSpec
 from app.core import gateway
+from app.core.approval import ChangeBlocked, approved_change, check_change
 from app.core.bedrock_limiter import WaitBudget
 from app.core.config import (
     APPROVAL_TTL,
@@ -58,6 +59,8 @@ from app.core.config import (
     ModelRole,
     ModelRoutes,
 )
+from app.core.policy_access import same_arguments, tool_permitted
+from app.core.run_access import AccessRevoked, AccessUnavailable, require_access
 from app.core.throttling import failure_code
 from app.core.usage import active_usage
 from app.memory.evidence import MemoryChanged, MemoryInput
@@ -97,6 +100,42 @@ BUSY_MESSAGE = "모델 요청이 많아 답변을 마치지 못했어요. 잠시
 
 class CheckExpired(Exception):
     """사용자 승인 전 확인에 필요한 근거의 기한이 지났다."""
+
+
+def _approval_contract(spec: ToolSpec) -> dict:
+    return {
+        "version": spec.approval_version,
+        "editable": spec.revise is not None,
+        "retry": spec.retry_on_unknown,
+    }
+
+
+def _approved_action(draft: Approval, decision: Approval, spec: ToolSpec) -> Action:
+    """저장한 작업에서 사용자가 수정할 수 있는 인자만 교체한다."""
+    original = draft.action
+    if decision.action.model_dump(exclude={"arguments"}) != original.model_dump(
+        exclude={"arguments"}
+    ):
+        raise ChangeBlocked("승인한 작업의 대상이나 범위가 달라 실행을 중단했습니다.")
+    final = decision.action.arguments
+    if same_arguments(original.arguments, final):
+        return original
+    if draft.recovery_reason or not spec.revise:
+        raise ChangeBlocked("저장된 승인 내용을 현재 도구로 확인할 수 없습니다.")
+    changes = {k: v for k, v in final.items() if not same_arguments(original.arguments.get(k), v)}
+    if draft.preview and not changes.keys() <= {item.key for item in draft.preview.inputs}:
+        raise ChangeBlocked("승인 화면에서 수정할 수 없는 값이 변경되었습니다.")
+    try:
+        if not all(isinstance(v, str) for v in changes.values()):
+            raise ValueError
+        checked = spec.revise(original.model_copy(deep=True).arguments, changes)
+        if not same_arguments(checked, final):
+            raise ValueError
+        if draft.preview:
+            draft.preview.check_inputs(decision.action)
+    except ValueError:
+        raise ChangeBlocked("승인한 수정 내용을 다시 확인할 수 없습니다.") from None
+    return decision.action.model_copy(deep=True)
 
 
 def _stop_reason(message: AIMessage) -> str | None:
@@ -235,6 +274,7 @@ class AgentRuntime:
         model: BaseChatModel,
         *,
         tools: Sequence[ToolSpec] = (),
+        selected_actions: frozenset[str] | None = None,
         routes: ModelRoutes | None = None,
         answer_rules: Callable[[], str | None] | None = None,
         choice_review: Callable[[AgentState, AIMessage], str | None] | None = None,
@@ -264,8 +304,20 @@ class AgentRuntime:
         self.memory = memory
 
         self.specs = {spec.tool.name: spec for spec in tools}
-        can_act = any(spec.needs_approval for spec in tools)
-        self.prompts = ACTION_PROMPTS if can_act else READ_PROMPTS
+        # 직접 등록하는 호출자는 ToolSpec이 허용 범위다. 제품 실행은 최초 선택과 교집합을 쓴다.
+        allowed = selected_actions if selected_actions is not None else frozenset(self.specs)
+        self.selected_actions = frozenset(
+            name
+            for name, spec in self.specs.items()
+            if spec.needs_approval
+            and tool_permitted(
+                name,
+                needs_approval=True,
+                selected=allowed,
+                mode="direct" if allowed else "read_only",
+            )
+        )
+        self.prompts = ACTION_PROMPTS if self.selected_actions else READ_PROMPTS
         self.allow_clarification = allow_clarification
         if check_execution is not None and (check_selection is None or checkpointer is None):
             raise ValueError("확인 실행에는 저장한 선택과 체크포인트가 필요합니다.")
@@ -304,7 +356,11 @@ class AgentRuntime:
         # 모델에는 도구 명세를 전달하고, 실제 실행은 그래프의 노드가 맡는다.
         self.model = model
         self.routes = routes
-        bindings = [spec.tool for spec in tools]
+        bindings = [
+            spec.tool
+            for spec in tools
+            if not spec.needs_approval or spec.tool.name in self.selected_actions
+        ]
         if allow_clarification:
             bindings.append(ask_check_user if check_selection is not None else ask_user)
         self.bindings = gateway.ToolBindings(bindings)
@@ -355,12 +411,20 @@ class AgentRuntime:
                 return "stop"
             if state.get("authorized_request_ref") is not None:
                 return "execute"
-            return "approve" if state.get("approval") else "reason"
+            if state.get("approval"):
+                return "approve"
+            return "tools" if pending_calls(state) else "reason"
 
         builder.add_conditional_edges(
             "propose",
             after_proposal,
-            {"approve": "approve", "reason": "reason", "execute": "execute", "stop": END},
+            {
+                "approve": "approve",
+                "reason": "reason",
+                "execute": "execute",
+                "tools": "tools",
+                "stop": END,
+            },
         )
         if checking:
             builder.add_conditional_edges(
@@ -501,7 +565,15 @@ class AgentRuntime:
             raise ActionConflict("저장된 질문 없이 답변으로 확인을 시작할 수 없습니다.")
         if (check_discard is not None or self.check_execution is not None) and not saved.values:
             raise ActionConflict("저장된 승인 중단이 없습니다.")
+        trace.approved = None
         if saved.values:
+            draft = saved.values.get("approval")
+            if (
+                self.check_selection is None
+                and draft
+                and draft["action"]["tool_name"] not in self.selected_actions
+            ):
+                raise ChangeBlocked("저장된 승인안이 현재 요청 범위를 벗어났습니다.")
             graph_input = None
             if self.check_findings:
                 # 조회 도중의 체크포인트도 새 접수로 간주하지 않는다.
@@ -579,28 +651,28 @@ class AgentRuntime:
                 and "approve" in saved.next
                 and saved.values["approval"]["approval_id"] == str(decision.approval_id)
             ):
-                # 수정 기능이 없는 도구는 체크포인트에 저장한 승인 원본을 그대로 쓴다.
-                original = saved.values["approval"]["action"]
-                spec = self.specs[original["tool_name"]]
-                if (
-                    trace.restoring_decision
-                    and decision.status == ApprovalStatus.APPROVED
-                    and not spec.revise
-                    and decision.action.arguments != original["arguments"]
-                ):
-                    raise ActionConflict("저장된 수정안을 현재 도구로 확인할 수 없습니다.")
+                draft = Approval.model_validate(saved.values["approval"])
+                action = draft.action
+                if decision.status == ApprovalStatus.APPROVED:
+                    spec = self.specs.get(action.tool_name)
+                    if spec is None or not spec.needs_approval:
+                        raise ChangeBlocked("승인한 도구를 확인할 수 없습니다.")
+                    action = _approved_action(draft, decision, spec)
+                    # resume의 인자가 노드에서 바뀌어도 승인 근거는 함께 바뀌지 않아야 한다.
+                    trace.approved = decision.model_copy(
+                        deep=True,
+                        update={"expires_at": min(draft.expires_at, decision.expires_at)},
+                    )
                 trace.log.event(
                     "approval",
                     decision.status.value,
                     call_id=decision.approval_id,
-                    tool_name=original["tool_name"],
+                    tool_name=action.tool_name,
                 )
                 graph_input = Command(
                     resume={
                         "status": decision.status.value,
-                        "arguments": decision.action.arguments
-                        if spec.revise and not saved.values["approval"].get("recovery_reason")
-                        else original["arguments"],
+                        "arguments": action.arguments,
                     }
                 )
             if isinstance(graph_input, Command) or trace.recovering:
@@ -786,6 +858,8 @@ class AgentRuntime:
                                 answer += "\n\n(답변 길이 제한으로 여기까지 표시했어요.)"
                             else:
                                 failure = "길이 제한으로 첫 문장을 완성하지 못했어요."
+                    except (AccessRevoked, AccessUnavailable):
+                        raise
                     except Exception as exc:
                         logger.warning("최종 답변 생성 실패 (%s)", type(exc).__name__)
                         failure = model_failure(exc, "최종 답변 생성이 중단되었습니다.")
@@ -797,6 +871,9 @@ class AgentRuntime:
                 status=TaskStatus.FAILED if failure else TaskStatus.COMPLETED,
                 message=failure or answer,
             )
+        except ChangeBlocked as exc:
+            failure = str(exc)
+            result = TaskResult(task_id=task.task_id, status=TaskStatus.FAILED, message=failure)
         except CancelledError:
             await trace.close_step(AgentEventType.TOOL_CANCELLED)
             if finish_trace:
@@ -808,6 +885,7 @@ class AgentRuntime:
                 trace.finish(failure="업무 실행 중 내부 오류가 발생했습니다.")
             raise
         finally:
+            trace.approved = None
             active_usage.reset(token)
 
         if finish_trace:
@@ -873,6 +951,7 @@ class AgentRuntime:
         bindings: gateway.ToolBindings | None = None,
         emit: Callable[[str], None] | None = None,
     ) -> AIMessage:
+        await require_access()
         # 이번 추론에만 적용한다. 체크포인트나 재시도에 지침을 누적하지 않는다.
         bindings = bindings or self.bindings
         if self.check_selection is not None:
@@ -1214,7 +1293,7 @@ class AgentRuntime:
                     bindings=bindings,
                 )
             )
-        except CheckExpired:
+        except (AccessRevoked, AccessUnavailable, CheckExpired):
             raise
         except Exception as exc:
             # 외부 모델 오류의 본문에 입력이나 인증 정보가 포함될 수 있다.
@@ -1362,7 +1441,22 @@ class AgentRuntime:
         if self.memory:
             await self.memory.require_original()
         calls = state["messages"][-1].tool_calls
-        call = next(c for c in calls if self.specs[c["name"]].needs_approval)
+        await require_access()
+        call = next((c for c in calls if c["name"] in self.selected_actions), None)
+        if call is None:
+            # 모델이 목록에서 제외한 작업을 요청해도 준비·미리보기 전에 거절한다.
+            # 같이 요청한 조회는 호출 ID에 대응하는 결과가 없으므로 그대로 처리한다.
+            return {
+                "messages": [
+                    ToolMessage(
+                        "이번 요청에서 선택하지 않은 외부 작업입니다. 조회 결과로만 답하세요.",
+                        tool_call_id=c["id"],
+                        name=c["name"],
+                    )
+                    for c in calls
+                    if self.specs[c["name"]].needs_approval
+                ]
+            }
         name = call["name"]
         spec = self.specs[name]
         # 승인 결과에 의존할 수 있는 나머지 요청은 결과를 받은 모델이 인자를 다시 결정한다.
@@ -1467,6 +1561,7 @@ class AgentRuntime:
             return refuse("승인할 내용을 확인할 수 없어 실행하지 않았습니다.")
         update = {"messages": messages, "requested": [*requested, name]}
         if self.check_selection is None:
+            update["approval_contract"] = _approval_contract(spec)
             approval = Approval(
                 approval_id=uuid4(),
                 action=action,
@@ -1537,6 +1632,8 @@ class AgentRuntime:
             raise ValueError("승인안과 응답을 기다리는 도구 호출이 일치하지 않습니다.")
         call_id = pending[0]["id"]
         trace = runtime.context
+        if action.tool_name not in self.selected_actions:
+            raise ChangeBlocked("이 요청에서 선택하지 않은 작업입니다.")
         if action.scope != trace.task.scope or action.task_id != trace.task.task_id:
             raise ActionConflict("승인한 작업의 범위가 다릅니다.")
         recovering, trace.recovering = trace.recovering, False
@@ -1556,12 +1653,14 @@ class AgentRuntime:
                     ],
                 }
         if approval.status == ApprovalStatus.APPROVED:
+            spec = self.specs.get(action.tool_name)
+            if spec is None or not spec.needs_approval:
+                raise ChangeBlocked("승인한 도구의 실행 조건이 변경되었습니다.")
             if restored and not recovering:
                 # 승인 저장 뒤 취소 저장에 실패했을 수 있다. 아직 execute에 진입하지 않았다.
+                if approval.recovery_reason != "unknown_outcome":
+                    self._check_contract(state, spec)
                 return self._reconfirm(approval, approval.recovery_reason or "unconfirmed_decision")
-            spec = self.specs[action.tool_name]
-            if not spec.needs_approval:
-                raise ActionConflict("승인한 도구의 실행 조건이 변경되었습니다.")
             retry = approval.recovery_reason == "unknown_outcome"
             with trace.log.parent(approval.approval_id):
                 if recovering or (retry and spec.recover):
@@ -1574,9 +1673,17 @@ class AgentRuntime:
                 if not recovering and (
                     result is None or (spec.retry_on_unknown and self._uncertain(result))
                 ):
-                    result = await self._attempt(trace, spec, action, check=False)
-                    if self._uncertain(result) and spec.recover:
-                        result = await self._attempt(trace, spec, action, check=True)
+                    try:
+                        self._check_contract(state, spec)
+                        result = await self._send_if_current(trace, spec, approval)
+                    except ChangeBlocked:
+                        if not retry:
+                            raise
+                        # 새 전송을 막아도 이전 시도의 결과가 실패로 확정된 것은 아니다.
+                        result = self._unknown_result(action)
+                    else:
+                        if self._uncertain(result) and spec.recover:
+                            result = await self._attempt(trace, spec, action, check=True)
                 if self._uncertain(result) and not retry:
                     return trace.with_progress(self._reconfirm(approval, "unknown_outcome"))
         elif approval.recovery_reason == "unknown_outcome":
@@ -1618,6 +1725,34 @@ class AgentRuntime:
     def _uncertain(result: ToolResult) -> bool:
         return result.outcome == ToolOutcome.UNKNOWN and not result.execution_confirmed
 
+    @staticmethod
+    def _check_contract(state: AgentState, spec: ToolSpec) -> None:
+        if not same_arguments(state.get("approval_contract"), _approval_contract(spec)):
+            raise ChangeBlocked("승인 당시 도구 규격을 확인할 수 없어 실행을 중단했습니다.")
+
+    async def _send_if_current(
+        self, trace: RunTrace, spec: ToolSpec, approval: Approval
+    ) -> ToolResult:
+        accepted = trace.approved
+        action = approval.action
+        if (
+            not accepted
+            or accepted.approval_id != approval.approval_id
+            or accepted.recovery_reason != approval.recovery_reason
+        ):
+            raise ChangeBlocked("현재 실행에 해당하는 승인을 확인할 수 없습니다.")
+        if datetime.now(UTC) >= min(accepted.expires_at, approval.expires_at):
+            raise ChangeBlocked("실행 기한이 지나 요청을 보내지 않았습니다.")
+        try:
+            args = validate_arguments(spec.tool, action.arguments).model_dump(mode="json")
+        except ValueError:
+            raise ChangeBlocked("승인한 인자가 현재 도구 규격과 다릅니다.") from None
+        if not same_arguments(args, action.arguments):
+            raise ChangeBlocked("승인한 인자를 그대로 실행할 수 없습니다.")
+        with approved_change(accepted, trace.stop_requested):
+            check_change(action)
+            return await self._attempt(trace, spec, action, check=False)
+
     async def _attempt(
         self, trace: RunTrace, spec: ToolSpec, action: Action, *, check: bool
     ) -> ToolResult:
@@ -1628,7 +1763,7 @@ class AgentRuntime:
             return await trace.invoke_tool(
                 action.tool_name, self._run_approved(spec, action.model_copy(deep=True), check)
             )
-        except ActionConflict:
+        except (ActionConflict, AccessRevoked, AccessUnavailable):
             # 확인한 대상이 다른 작업이면 새 승인으로도 우회할 수 없다.
             raise
         except Exception:
@@ -1637,11 +1772,13 @@ class AgentRuntime:
 
     @staticmethod
     async def _run_approved(spec: ToolSpec, action: Action, recovering: bool) -> ToolResult:
+        await require_access()
         if recovering:
             if spec.recover is None:
                 return AgentRuntime._unknown_result(action)
             result = await spec.recover(action)
         else:
+            check_change(action)
             result = await spec.tool.ainvoke({**action.arguments, "action": action})
         if not isinstance(result, ToolResult) or result.operation_id != action.operation_id:
             if recovering:
@@ -1694,6 +1831,7 @@ class AgentRuntime:
         }
 
     async def _execute_check(self, state: AgentState, trace: RunTrace) -> dict:
+        await require_access()
         execution = self.check_execution
         reference = state.get("authorized_request_ref")
         approval = state.get("approval")

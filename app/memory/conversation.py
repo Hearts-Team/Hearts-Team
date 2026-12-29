@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from app.contracts import Context, Memory, Task, TaskSource
 from app.core.budget import BudgetExceeded
+from app.core.run_access import AccessRevoked, AccessUnavailable, require_access
 from app.core.usage import log_phase
 
 from .evidence import Evidence, MemoryChanged, MemoryInput
@@ -290,6 +291,8 @@ async def use_memory(
         (chosen,) = await asyncio.gather(selecting, return_exceptions=True)
     if isinstance(plan, BaseException):
         raise plan
+    if isinstance(chosen, (AccessRevoked, AccessUnavailable)):
+        raise chosen
     # 고르기 요청은 대기하거나 재시도할 수 있다. 지운 기억이 다시 전송되지 않게 끝난 뒤에 지운다.
     # 고르기가 실패해도 이미 들은 말은 끝까지 처리한다.
     note, forgotten = FAILED_NOTE, []
@@ -362,7 +365,7 @@ async def _choose(
         # 지운 뒤 다시 고르면 같은 번호가 다른 기억을 가리킨다. 저장하지 못하면 바꾸지 않는다.
         if save and (plan.remember or plan.sensitive or plan.forget):
             await save(plan, None)
-    except (BudgetExceeded, MemoryChanged):
+    except (BudgetExceeded, MemoryChanged, AccessRevoked, AccessUnavailable):
         raise
     except Exception as exc:
         # 저장하지 못해도 답변은 한다. 오류 본문에는 사용자의 말이 들어갈 수 있다.
@@ -385,21 +388,26 @@ async def apply_plan(
     keys = []
     if plan.forget:
         with log_phase("memory_write"):
+            await require_access()
             if request_id:
                 # 일부만 지우고 멈춘 부탁을 다시 받아도 다른 기억을 지우지 않게 먼저 남긴다.
                 await memories.start_forgetting(request_id)
+            await require_access()
             keys = await memories.forget(plan.forget)
     saved, withheld = 0, plan.withheld
     unconfirmed = len(plan.remember) + len(plan.sensitive)
     if plan.remember or plan.sensitive or request_id:
         try:
             with log_phase("memory_write"):
+                await require_access()
                 saved, refused = await memories.remember(
                     run_id, plan.remember, plan.sensitive, plan.consent, request_id, said_at
                 )
                 withheld += refused
                 # 유효한 동의가 있어도 이미 잊은 말은 저장·거절 건수에서 모두 뺀다.
                 unconfirmed = 0
+        except (AccessRevoked, AccessUnavailable):
+            raise
         except Exception as exc:
             logger.warning("기억 저장 실패 (%s)", type(exc).__name__)
     if not plan.asked:

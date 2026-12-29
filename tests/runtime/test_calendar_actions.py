@@ -1,7 +1,7 @@
 """외부 계정 없이 승인 그래프와 Memory·Integration 호출 규격을 함께 확인한다."""
 
 import asyncio
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -261,5 +261,41 @@ def test_timeout_verifies_once_and_does_not_expose_evidence(change):
         assert first.data == {"target_matches": True}
         assert await execute_change(*change) == first
         assert integration.calendar.update_calls == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reason", ["expired", "changed", "stopped"])
+def test_change_is_checked_after_acquiring_claim(change, monkeypatch, reason):
+    from app.core import approval
+
+    template, store, integration = change
+    spec = calendar_change_spec(template.scope, {"e1": "r1"}, store, integration)
+    model = script([call(spec.tool.name, **template.arguments)])
+    use(monkeypatch, model, spec)
+    claim = store.try_claim
+
+    async def scenario():
+        run = runs.Run("면접 일정을 오후 3시로 변경해 줘", "mock", template.scope)
+        await run.worker
+        approved = run.approval
+        assert approved is not None
+
+        async def delay(action):
+            token = await claim(action)
+            if reason == "expired":
+                monkeypatch.setattr(approval, "datetime", Mock(now=lambda tz: approved.expires_at))
+            elif reason == "stopped":
+                run.trace.stop_requested.set()
+            else:
+                action.arguments["changes"]["start"] = OTHER
+            return token
+
+        monkeypatch.setattr(store, "try_claim", delay)
+        assert run.decide(ApprovalStatus.APPROVED)
+        await run.worker
+        assert integration.calendar.update_calls == 0
+        assert (await store.lookup(approved.action)).outcome == ToolOutcome.FAILED
+        assert model.ainvoke.await_count == 1
 
     asyncio.run(scenario())

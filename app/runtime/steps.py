@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field, ValidationError, create_model
 
 from app.contracts import AgentEventType, Task, ToolOutcome
 from app.contracts.interfaces import Arguments, StepDriver, StepSpec, StepStop, ToolSpec
+from app.core.run_access import AccessRevoked, AccessUnavailable, require_access
 from app.core.usage import active_usage, using
 from app.memory.evidence import MemoryInput
 
@@ -76,6 +77,7 @@ async def _call_tool(
         )
     trace: RunTrace = request.runtime.context
     trace.raise_if_stopped()
+    await require_access()
     # ToolNode의 주입·검증 과정에서 모델 메시지와 체크포인트의 인자가 바뀌지 않게 한다.
     execution = request.override(tool_call=deepcopy(request.tool_call))
     if memory:
@@ -135,13 +137,19 @@ def add_leaf(builder: StateGraph, name: str, action: Callable) -> None:
     builder.add_node(name, partial(action), input_schema=AgentState)
 
 
+def _tool_error(exc: Exception) -> str:
+    if isinstance(exc, (AccessRevoked, AccessUnavailable)):
+        raise exc
+    return "도구 실행 실패"
+
+
 class ToolDispatcher:
     def __init__(self, specs: dict[str, ToolSpec], *, memory: MemoryInput | None = None):
         self.specs = specs
         self.memory = memory
         self.plain = ToolNode(
             [s.tool for s in specs.values() if not s.needs_approval and s.stepper is None],
-            handle_tool_errors="도구 실행 실패",
+            handle_tool_errors=_tool_error,
             awrap_tool_call=partial(_call_tool, specs=specs, memory=memory),
         )
         longest = max((s.stepper.max_steps for s in specs.values() if s.stepper), default=0)
@@ -233,6 +241,7 @@ class ToolDispatcher:
             await trace.close_step(AgentEventType.TOOL_FAILED)
             return self.error(call, exc)
 
+        await require_access()
         session = trace.open_step(call["name"], step)
         if reopen:
             # 세션 유실 시 미확인 명령을 다시 보내지 않는다. 허용된 조회만 새로 관찰한다.
@@ -288,8 +297,11 @@ class ToolDispatcher:
             raise RuntimeError("도구 실행 세션이 일치하지 않습니다.")
 
         try:
+            await require_access()
             with trace.log.call("tool", session.index):
                 result = await self.tick(session.driver, step, spec.stepper, trace, execute=execute)
+        except (AccessRevoked, AccessUnavailable):
+            raise
         except Exception as exc:
             await trace.close_step(AgentEventType.TOOL_FAILED)
             return self.error(call, exc)

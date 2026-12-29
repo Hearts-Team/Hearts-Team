@@ -1,7 +1,7 @@
 """Security v0.4의 단계별 판정. 저장·승인 발급·실행권 선점과 실제 송신은 호출부 책임이다."""
 
 from collections.abc import Iterable
-from datetime import UTC
+from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Self
 
@@ -12,6 +12,7 @@ from app.contracts.policy import (
     Authority,
     Check,
     Code,
+    Finding,
     Outcome,
     PolicyAction,
     PolicyContext,
@@ -80,6 +81,16 @@ _NOTICE = {
     "WAIT_APPROVAL": "confirm",
     "ALLOW": "ok",
 }
+
+
+def finding(check: Check, *facts: bool | None, until: datetime | None = None) -> Finding:
+    """동시에 조회 장애가 있어도 확인된 금지를 유지한다. 근거가 비어 있으면 보류한다."""
+    state = "unknown"
+    if any(fact is False for fact in facts):
+        state = "blocked"
+    elif facts and all(fact is True for fact in facts):
+        state = "verified"
+    return Finding(check=check, state=state, expires_at=until)
 
 
 class PolicyEngine:

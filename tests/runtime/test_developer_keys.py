@@ -1,9 +1,10 @@
 """공용 서버의 프록시·웹·API 인증 경계와 키 수명 주기를 확인한다."""
 
+import asyncio
 import json
 import secrets
-from datetime import timedelta
-from uuid import uuid4
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -12,7 +13,9 @@ from fastapi.testclient import TestClient
 from app.contracts import ClarificationAnswer
 from app.core.developer_keys import digest, keys
 from app.core.playground_sessions import COOKIE, SESSION_SECONDS
+from app.core.run_access import bind_access
 from app.main import create_app
+from app.runtime.router import events as subscribe
 from deploy.issue_keys import prepare
 
 from .api_helpers import HOST, MANAGE, expire_keys, issue, login, shared_client, wait_for_run, web
@@ -105,6 +108,98 @@ def test_authenticated_api_runs_and_isolation(client):
     assert retry.status_code == 202 and retry.json()["run_id"] == run.json()["run_id"]
     assert body["request_id"] not in retry.text
     assert client.post(path + "/cancel", headers=owner).status_code == 200
+
+
+def test_revocation_stops_open_streams_and_pending_answer_for_one_key(client, monkeypatch):
+    monkeypatch.setattr("app.runtime.runs.ACCESS_RECHECK_SECONDS", 0.05)
+    first = issue(client)
+    a = {"X-API-Key": first["api_key"]}
+    b = {"X-API-Key": issue(client)["api_key"]}
+
+    def start(headers, message):
+        response = client.post(
+            "/api/runs", headers=headers, json={"message": message, "mode": "mock"}
+        )
+        assert response.status_code == 202
+        run = client.app_state["runs"][UUID(response.json()["run_id"])]
+        client.portal.call(asyncio.wait_for, run.worker, 3)
+        return run
+
+    waiting = start(a, "일정 알려줘")
+    completed = start(b, "월요일 일정")
+    path = f"/api/runs/{waiting.id}"
+    q = client.get(path, headers=a).json()["clarification"]
+    body = {"question_id": q["question_id"], "option_id": q["preview"]["options"][1]["id"]}
+
+    # 서로 유효한 두 키도 대기 본문과 결정권을 넘겨받을 수 없다.
+    assert client.get(path, headers=b).status_code == 403
+    assert client.get(path + "/events", headers=b).status_code == 403
+    assert client.post(path + "/answer", headers=b, json=body).status_code == 403
+    assert waiting.waiting
+    # TestClient는 SSE를 끝까지 모으므로 앱 이벤트 루프에서 한 프레임씩 읽는다.
+    queued = waiting.stream(0, waiting.access)
+    idle = waiting.stream(len(waiting.events) - 1, waiting.access)
+    finished = start(a, "목요일 일정")
+    with bind_access(waiting.access, client.app.state.verify_access):
+        response = client.portal.call(subscribe, finished, len(finished.events) - 1)
+        final = response.body_iterator
+    assert "event: clarification" in client.portal.call(anext, idle)
+    pending = client.portal.start_task_soon(anext, idle, None)
+    assert client.portal.call(anext, queued).startswith("id: 1\n")
+    assert client.portal.call(anext, final).startswith("id: ")
+
+    assert client.delete(MANAGE + "/" + first["id"], headers=web()).status_code == 204
+    assert pending.result(timeout=3) is None
+    assert client.portal.call(anext, queued, None) is None
+    assert client.portal.call(anext, final, None) is None
+    assert client.post(path + "/answer", headers=a, json=body).status_code == 401
+    assert client.post(path + "/answer", headers=b, json=body).status_code == 403
+    stopped = client.post(path + "/cancel", headers=b)
+    assert stopped.status_code == 204 and not stopped.content
+    events = client.get(f"/api/runs/{completed.id}/events", headers=b).text
+    assert "task_completed" in events and "event: result" in events
+
+
+def test_logout_and_expiration_stop_only_their_own_waiting_runs(client, engine, monkeypatch):
+    monkeypatch.setattr("app.runtime.runs.ACCESS_RECHECK_SECONDS", 0.05)
+    issued = issue(client)
+    headers = {"X-API-Key": issued["api_key"]}
+    origin = {"Origin": f"https://{HOST}"}
+    assert client.post("/login", headers=origin | headers).status_code == 204
+
+    def waiting(path, auth):
+        body = {"message": "일정 알려줘", "mode": "mock"}
+        response = client.post(path, headers=auth, json=body)
+        assert response.status_code == 202
+        run = client.app_state["runs"][UUID(response.json()["run_id"])]
+        client.portal.call(asyncio.wait_for, run.worker, 3)
+        assert run.waiting
+        return run
+
+    web_run = waiting("/runs", origin)
+    api_run = waiting("/api/runs", headers)
+    assert web_run.access.session_id and api_run.access.session_id is None
+    assert web_run.access.key_id == api_run.access.key_id
+    assert client.post("/logout", headers=origin).status_code == 204
+    assert client.post("/login", headers=origin | headers).status_code == 204
+    assert client.get(f"/runs/{web_run.id}").status_code == 403
+
+    async def cancelled(run):
+        async with asyncio.timeout(5):
+            while run.result is None:
+                await asyncio.sleep(0.01)
+            assert run.result.status == "cancelled" and not run.waiting
+
+    client.portal.call(cancelled, web_run)
+    assert api_run.waiting
+    with engine.begin() as conn:
+        conn.execute(
+            keys.update()
+            .where(keys.c.id == UUID(issued["id"]))
+            .values(expires_at=datetime.now(UTC) - timedelta(days=1))
+        )
+    client.portal.call(cancelled, api_run)
+    assert client.get(f"/api/runs/{api_run.id}", headers=headers).status_code == 401
 
 
 def test_answer_requires_owner_and_current_choice_and_capacity(client, monkeypatch):
@@ -388,6 +483,15 @@ def test_phone_schema_stable_and_approval_is_private(monkeypatch, proxy, engine)
         assert api.get(path, headers=other).status_code == 404
         decision = path + "/decision"
         assert api.post(decision, json={"approve": True}, headers=other).status_code == 404
+        assert not call["outbound_available"]
+        assert api.post(decision, json={"approve": True}, headers=owner).status_code == 409
+        replacement = {"X-API-Key": issue(api)["api_key"]}
+        assert api.get(path, headers=replacement).status_code == 403
+        for approve in (True, False):
+            assert (
+                api.post(decision, json={"approve": approve}, headers=replacement).status_code
+                == 409
+            )
         assert api.post(decision, json={"approve": False}, headers=owner).json()["finished"]
 
 

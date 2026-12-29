@@ -122,10 +122,16 @@ def new_scope():
     return Scope(user_id=uuid4(), assistant_id=uuid4())
 
 
+def select_tools(monkeypatch, *specs):
+    """가상 승인 도구를 등록한 시험은 해당 기능을 직접 선택한 상태로 시작한다."""
+    actions = frozenset(spec.tool.name for spec in specs if spec.needs_approval)
+    monkeypatch.setattr(runs.Run, "selected_actions", lambda self: actions)
+    monkeypatch.setattr(runs.Run, "_tools", lambda self: (list(specs), []))
+
+
 def use(monkeypatch, model, *specs):
     monkeypatch.setattr(runs, "build_model", lambda mode: model)
-    tools = [*specs, ToolSpec(tool=look, needs_approval=False)]
-    monkeypatch.setattr(runs.Run, "_tools", lambda self: (tools, []))
+    select_tools(monkeypatch, *specs, ToolSpec(tool=look, needs_approval=False))
 
 
 def start(storage):

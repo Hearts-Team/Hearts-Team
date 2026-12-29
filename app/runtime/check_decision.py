@@ -288,6 +288,9 @@ class DecisionSubmission:
         if not self._current():
             raise CheckConflict
         run = self.run
+        await run.authorize()
+        if not self._current():
+            raise CheckConflict
         try:
             await run.checks.ledger.commit_check_transition(run.id, self.expected, self._build)
         except CheckConflict:

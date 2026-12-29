@@ -14,7 +14,7 @@ from app.memory.retrieval import Selection
 from .api_helpers import stream_result, wait_for_run
 from .openai_helpers import call, message, mock_openai, response
 from .openai_helpers import client as client
-from .run_helpers import Bank, new_scope
+from .run_helpers import Bank, new_scope, select_tools
 
 
 def run(client, message="화요일 일정"):
@@ -677,7 +677,7 @@ def test_openai_resumes_after_approval_without_repeating_tool(
 
     sent, responses = api
     bank = Bank()
-    monkeypatch.setattr(runs.Run, "_tools", lambda self: ([bank.spec()], []))
+    select_tools(monkeypatch, bank.spec())
     first, second = response(call("pay", amount=3)), response(message("완료"))
     first["json"]["usage"]["input_tokens_details"]["cache_write_tokens"] = 4
     second["json"]["usage"]["input_tokens_details"]["cached_tokens"] = 8

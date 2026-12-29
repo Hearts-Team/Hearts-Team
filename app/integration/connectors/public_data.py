@@ -12,6 +12,7 @@ from urllib.parse import urlencode, urlsplit
 from xml.etree import ElementTree as ET
 
 from app.contracts import ToolOutcome
+from app.core.run_access import require_access
 
 HOST = "apis.data.go.kr"
 ODCLOUD = "api.odcloud.kr"
@@ -227,6 +228,7 @@ async def lookup(item: dict, args: dict) -> tuple[str, ToolOutcome]:
     try:
         timeout = _TIMEOUTS.get(urlsplit(req["url"]).path, 10)
         async with asyncio.timeout(timeout + 2):
+            await require_access()
             data = await asyncio.to_thread(_request, item, params)
         rows = _rows(data, item["output_fields"], key)
     except (ValueError, OSError, HTTPException, RecursionError, OverflowError):

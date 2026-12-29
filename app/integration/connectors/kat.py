@@ -13,6 +13,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from app.core.http import direct_transport
+from app.core.run_access import require_access
 
 MAX_SECONDS = 180
 MODEL = "gemini-4-live"
@@ -269,7 +270,18 @@ class KatClient:
         self.transport = transport
         self.setup_lock = asyncio.Lock()
 
+    @property
+    def outbound_available(self) -> bool:
+        # 실제 업체의 입력 선별과 통화 종료 후 권리 처리 증빙은 아직 없다.
+        return isinstance(self.transport, httpx.MockTransport)
+
     async def request(self, method: str, path: str, **kwargs):
+        if not self.outbound_available:
+            raise KatError("실제 전화 설정과 새 발신은 보류 중입니다.")
+        await require_access()
+        return await self._request(method, path, **kwargs)
+
+    async def _request(self, method: str, path: str, **kwargs):
         async with httpx.AsyncClient(
             base_url="https://api.katcloud.kr",
             headers={"x-api-key": self.settings.api_key},
@@ -371,10 +383,12 @@ class KatClient:
 
     async def get_call_status(self, group: int, request_id: UUID) -> Receipt:
         return self.receipt(
-            await self.request("GET", f"/group/{group}/ai-outbound/calls/{request_id}")
+            await self._request("GET", f"/group/{group}/ai-outbound/calls/{request_id}")
         )
 
     async def end_call(self, group: int, request_id: UUID) -> Receipt:
         return self.receipt(
-            await self.request("POST", f"/group/{group}/ai-outbound/calls/{request_id}/termination")
+            await self._request(
+                "POST", f"/group/{group}/ai-outbound/calls/{request_id}/termination"
+            )
         )

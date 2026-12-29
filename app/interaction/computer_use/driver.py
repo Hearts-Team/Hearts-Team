@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
 from app.contracts import Task, ToolOutcome
+from app.core.run_access import require_access
 
 from .actions import SITE_NAMES, NextStep, explicit_filter, requested_search
 from .metrics import BrowserTimings
@@ -173,6 +174,7 @@ class BrowserDriver:
                 self.reader, self.writer = await asyncio.open_unix_connection(
                     self.directory / "worker.sock", limit=MAX_MESSAGE
                 )
+            await require_access()
             self.timings.steps += 1
             self.evidence.before(self.action["action"], self.url)
             self.writer.write(json.dumps(self.action, ensure_ascii=False).encode() + b"\n")
@@ -249,6 +251,7 @@ class BrowserDriver:
             reason = "http_error"
         if reason is None and self.task.scope.account_id is not None:
             try:
+                await require_access()
                 self.writer.write(b'{"action":"finish"}\n')
                 await self.writer.drain()
                 if json.loads(await self.reader.readline()) != {"saved": True}:

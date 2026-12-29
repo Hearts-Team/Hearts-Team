@@ -26,6 +26,7 @@ from app.contracts import (
 from app.contracts.booking import CallEvidence, TargetRefs
 from app.contracts.operations import DispatchState, RecheckPolicy
 from app.contracts.proactivity import StaleProblem
+from app.core.run_access import RunAccess
 
 from .check_approval import Digest, SavedCandidate
 from .check_selection import CheckSelection
@@ -251,6 +252,7 @@ class ExecutionState(ApprovedStep):
 
 class CheckRef(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    access: RunAccess | None = Field(default=None, exclude_if=lambda value: value is None)
     run_id: UUID
     task_id: UUID
     scope: Scope

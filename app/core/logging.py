@@ -26,6 +26,8 @@ SCHEMA = "hearts.run.v1"
 _TOOLS = {"get_schedule", "web_search", "browser_use", "make_phone_call", "update_calendar_event"}
 _MODELS = {OPENAI_MODEL_ID, LUNA_MODEL_ID, *BEDROCK_PRESETS.values(), "apac.amazon.nova-lite-v1:0"}
 _CODES = {
+    "ACCESS_REVOKED",
+    "ACCESS_UNAVAILABLE",
     "BUDGET_EXCEEDED",
     "QUEUE_TIMEOUT",
     "RETRY_EXHAUSTED",

@@ -2,10 +2,14 @@
 
 import asyncio
 import json
+import logging
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
+from app.contracts import Scope
+from app.core.run_access import AccessUnavailable, RunAccess, bind_access
 from app.runtime import runs
 from app.runtime.router import events
 
@@ -23,6 +27,65 @@ async def approved_before_dispatch(storage, monkeypatch):
     saved = await storage.store.aget(runs.RUNS, str(run.id))
     assert saved.value["approval"]["status"] == "approved"
     return run
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize("legacy", [False, True], ids=["revoked", "legacy"])
+def test_original_authority_required_for_approval_and_restart(reopen, monkeypatch, caplog, legacy):
+    bank = Bank()
+    model = script([call(amount=1)], "완료")
+    use(monkeypatch, model, bank.spec())
+    owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+    access = RunAccess(key_id=uuid4())
+    verify = AsyncMock(return_value=True)
+
+    async def scenario():
+        async with reopen() as storage:
+            run = runs.Run(
+                "보내 줘", "mock", owner, storage=storage, access=access, verify_access=verify
+            )
+            await run.worker
+            assert run.waiting and not bank.sent
+            assert str(access.key_id) not in run.view().model_dump_json()
+            with bind_access(RunAccess(key_id=uuid4()), verify):
+                async with client_for(owner, storage, {run.id: run}) as client:
+                    for approve in (True, False):
+                        assert (await decide(client, run, approve)).status_code == 403
+                    assert run.waiting and not bank.sent
+            with bind_access(access, verify):
+                async with client_for(owner, storage, {run.id: run}) as client:
+                    verify.side_effect = AccessUnavailable
+                    assert (await decide(client, run, True)).status_code == 503
+                    assert await anext(run.stream(0, access), None) is None
+                    assert run.waiting and not bank.sent
+                    verify.side_effect = None
+                    # 승인 저장 뒤 아직 발신하지 않은 시점에서 서버를 내린다.
+                    monkeypatch.setattr(run, "_unsafe_checkpoint", asyncio.Event().wait)
+                    assert (await decide(client, run, True)).status_code == 200
+                    await run.suspend()
+            row = (await storage.store.aget(runs.RUNS, str(run.id))).value
+            assert row["access"] == access.model_dump(mode="json")
+            assert row["approval"]["status"] == "approved"
+            if legacy:
+                del row["access"]
+                await storage.store.aput(runs.RUNS, str(run.id), row)
+
+        async with reopen() as storage:
+            # 구버전은 유효한 다른 키가 있어도 원본 발급 ID를 알 수 없다.
+            check = AsyncMock(return_value=legacy)
+            restored = (await runs.restore_runs(storage, None, check))[run.id]
+            await restored.worker
+            if legacy:
+                check.assert_not_awaited()
+            else:
+                check.assert_awaited_with(access)
+            assert restored.result.status == "cancelled" and not bank.sent
+            assert model.ainvoke.await_count == 1
+            assert run.id not in await runs.restore_runs(storage, None, verify)
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.hearts.events"):
+        asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+    assert "ACCESS_REVOKED" in caplog.text and str(access.key_id) not in caplog.text
 
 
 @pytest.mark.runtime_db

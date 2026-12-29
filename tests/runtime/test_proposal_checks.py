@@ -133,7 +133,9 @@ def test_run_stops_with_verified_choices_only(monkeypatch):
         ]
         use_clock(monkeypatch, scene)
         monkeypatch.setattr(runs, "build_model", lambda _: model)
-        monkeypatch.setattr(runs.Run, "_tools", lambda _: (tools, []))
+        from .run_helpers import select_tools
+
+        select_tools(monkeypatch, *tools)
         storage = checkpoint.memory_storage()
         # 제안 접수는 별도 단계다. 기존 Run을 선제 업무로 복원해 그래프와 대기 저장을 거친다.
         record = runs.RunRecord(

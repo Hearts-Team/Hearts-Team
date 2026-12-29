@@ -22,7 +22,7 @@ from app.runtime.routing import calculate, greeting_reply
 from .api_helpers import stream_result
 from .openai_helpers import call, message, mock_openai, response
 from .openai_helpers import client as client
-from .run_helpers import Bank, new_scope
+from .run_helpers import Bank, new_scope, select_tools
 
 
 @pytest.fixture(autouse=True)
@@ -687,7 +687,7 @@ def test_multiple_results_escalate_once_without_losing_tools(client, api):
 def test_decision_uses_pinned_routes_after_restore(api, monkeypatch, reopen):
     sent, replies = api
     bank = Bank()
-    monkeypatch.setattr(runs.Run, "_tools", lambda self: ([bank.spec()], []))
+    select_tools(monkeypatch, bank.spec())
     replies.extend([response(call("pay", amount=3), model=LUNA), response(message("완료"))])
 
     async def scenario():

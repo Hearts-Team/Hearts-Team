@@ -138,6 +138,58 @@ def test_retry_start_reuses_request_id_only_after_unconfirmed_response(playgroun
     assert "previous_run_id" not in posts[4]
 
 
+def test_phone_draft_is_opt_in_for_one_message_and_retry(playground):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    option = page.locator("#phoneDraft")
+    page.locator("#mode").select_option("openai")
+    expect(option).to_be_hidden()
+    config = {"default_mode": "mock", "phone_enabled": True, "openai_model": "gpt-6-luna"}
+    page.route("**/config", lambda route: route.fulfill(json=config))
+    reload_playground(page)
+    expect(option).to_be_hidden()
+    page.locator("#mode").select_option("openai")
+    expect(option).to_be_visible()
+    expect(option).not_to_be_checked()
+    posts = []
+
+    def accept(route):
+        posts.append(route.request.post_data_json)
+        if len(posts) == 2:
+            route.fulfill(status=503, json={"detail": "저장 미확인"})
+            return
+        route.fulfill(status=202, json={"run_id": "r1", "status": "running"})
+
+    page.route("**/runs", accept)
+    option.check()
+    page.locator(".prompts button").first.click()
+    page.wait_for_function("() => !!window.stream")
+    assert "allow_phone_draft" not in posts[0]
+    result = {"run_id": "r1", "status": "completed", "message": "처리 완료"}
+    emit(page, "result", result)
+    expect(option).not_to_be_checked()
+
+    message = "전화로 영업시간을 확인해 줘"
+    page.locator("#question").fill(message)
+    option.check()
+    page.locator("#send").click()
+    expect(page.locator(".answer").last).to_contain_text("접수 여부")
+    assert posts[1]["allow_phone_draft"] is True
+    expect(option).not_to_be_checked()
+    page.locator("#question").fill(message)
+    page.locator("#send").click()
+    expect(page.locator("#hint")).to_contain_text("같은 모델과 전화 초안 설정")
+    assert len(posts) == 2
+    option.check()
+    page.locator("#send").click()
+    page.wait_for_function("() => !!window.stream")
+    assert posts[2] == posts[1]
+    emit(page, "result", result)
+    start(page, message)
+    assert "allow_phone_draft" not in posts[3] and posts[3]["request_id"] != posts[2]["request_id"]
+
+
 @pytest.mark.parametrize("base", ["", "/admin"])
 def test_reload_resumes_running_run_without_resubmitting(playground, base):
     from playwright.sync_api import expect

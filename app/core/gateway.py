@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from .bedrock_limiter import EvidenceChanged, WaitBudget, verify_evidence
 from .config import BEDROCK_THROTTLE_DELAYS, ModelRole, ModelRoutes
+from .run_access import require_access
 from .throttling import retry_model
 from .usage import UsageTracker, active_usage, model_step, stream_attempt, using
 
@@ -100,6 +101,7 @@ async def _attempt(chain, messages, options):
             continue
         # 이미 보낸 요청의 답은 근거가 바뀌었으면 쓰지 않는다.
         await verify_evidence()
+        await require_access()
         return result
 
 
@@ -175,6 +177,7 @@ async def stream(
                         async for chunk in chunks:
                             received = True
                             await verify_evidence()
+                            await require_access()
                             on_chunk(chunk)
                 except EvidenceChanged:
                     # 첫 조각을 받았으면 이미 보낸 요청이다.
@@ -183,6 +186,7 @@ async def stream(
                     continue
                 # 마지막 조각 뒤 종료와 정산을 기다리는 동안에도 바뀔 수 있다.
                 await verify_evidence()
+                await require_access()
                 return
 
         await retry_model(read, delays, budget=budget, can_retry=lambda: not received)

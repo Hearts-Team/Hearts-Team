@@ -72,6 +72,8 @@ class AgentState(MessagesState):
     direct_answer: NotRequired[str]
     # 처리 중인 Approval의 JSON. 결과를 모델에 돌려주면 비운다.
     approval: NotRequired[dict[str, JsonValue] | None]
+    # 제안 시점의 도구 규격. 재확인에도 최초 규격을 유지한다.
+    approval_contract: NotRequired[dict[str, JsonValue]]
     clarification: NotRequired[dict[str, JsonValue] | None]
     # 확인 질문에서만 사용하는 서버의 계정·일정 연결. messages에는 공개 참조만 보낸다.
     check_selection: NotRequired[dict[str, JsonValue]]

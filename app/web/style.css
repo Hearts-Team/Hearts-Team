@@ -402,6 +402,11 @@ dialog:has(.metrics-report) { width:min(94vw,760px) }
   .sources { margin-left:0 }
 }
 
+#phoneDraftOption { display:flex; align-items:center; gap:8px; min-height:40px; padding:0 4px; font-size:13px; cursor:pointer; text-align:left; word-break:keep-all }
+#phoneDraft { width:17px; height:17px; margin:0; flex:none; accent-color:#c83249; cursor:inherit }
+#phoneDraftOption span:last-child { color:#61697a; font-size:12px; margin-left:auto }
+#phoneDraftOption:has(:checked) { color:#b62940; font-weight:600 }
+#phoneDraftOption:has(:disabled) { opacity:.62; cursor:default }
 #phone { flex:none; padding:0 10px; font-size:13px }
 .phone-card { padding:18px; border:1px solid var(--line); border-radius:16px; background:var(--panel); display:grid; gap:8px; overflow-wrap:anywhere }
 .phone-card small { margin-top:0; color:#596174; text-align:left; line-height:1.6 }

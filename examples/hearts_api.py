@@ -97,8 +97,16 @@ def follow_run(client: httpx.Client, run_id: str) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="공용 서버 인증 확인 또는 Agent 실행")
     parser.add_argument("message", nargs="?", help="생략하면 GET /api/config만 호출")
-    parser.add_argument("--mock", action="store_true", help="공용 서버의 가상 일정 Mock 사용")
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument("--mock", action="store_true", help="오프라인 Mock 사용")
+    options.add_argument(
+        "--phone-draft",
+        action="store_true",
+        help="이번 요청에 전화 초안 허용. 발신은 별도 승인 필요",
+    )
     args = parser.parse_args()
+    if args.phone_draft and not args.message:
+        parser.error("--phone-draft 사용 시 요청 내용을 입력하세요.")
     try:
         with hearts_client() as client:
             if args.message is None:
@@ -108,6 +116,8 @@ def main() -> int:
             body = {"message": args.message}
             if args.mock:
                 body["mode"] = "mock"
+            if args.phone_draft:
+                body["allow_phone_draft"] = True
             run = client.post("/api/runs", json=body).raise_for_status().json()
             run_id = run.get("run_id") if isinstance(run, dict) else None
             if not isinstance(run_id, str) or not run_id:
