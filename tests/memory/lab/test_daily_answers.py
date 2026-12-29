@@ -70,6 +70,19 @@ async def sources(storage):
     return [m.source for m in (await MemoryStore(storage.store, ME).load()).values()]
 
 
+@pytest.mark.parametrize(
+    ("option", "choice"), [("first", "눈 딱 감고 전화한다"), ("second", "옆집도 맛집일 거야")]
+)
+def test_phone_booking_records_only_the_hypothetical_choice(database, option, choice):
+    with local_client() as client:
+        send(client, option, FIRST, "cb5a02e3-6513-5387-8855-3ef4e0ed107d")
+        (item,) = shown(client).values()
+        assert item["text"] == (
+            f"'가 보고 싶던 맛집이 전화 예약만 받는대요.' 질문에 '{choice}'를 고름 "
+            "(2025-03-03 월요일에 답함)"
+        )
+
+
 def test_an_answer_is_shown_and_a_resend_changes_nothing(database):
     with local_client() as client:
         event = watch(client)

@@ -806,6 +806,70 @@ def test_a_plan_already_in_the_calendar_gets_the_contact(proxy, live, api):
         assert saved["도예"]["window"] == plan["window"] and saved["도예"]["inquiry"]
 
 
+@pytest.mark.parametrize("precise_notice", [True, False])
+def test_contact_obeys_the_earlier_deadline_without_changing_the_calendar(
+    proxy, live, api, precise_notice
+):
+    early = datetime.now(SEOUL).replace(hour=18, minute=0, second=0, microsecond=0)
+    if early <= datetime.now(SEOUL) + timedelta(hours=2):
+        early += timedelta(days=1)
+    rough = early.replace(hour=23, minute=59)
+    old, told = (rough, early) if precise_notice else (early, rough)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        original = {"title": "건강검진", "deadline": old.isoformat()}
+        uri = f"/api/calendar/events/{uuid4()}"
+        saved = client.put(uri, headers=owner, json=original).raise_for_status().json()
+        api[1].extend([reads("건강검진", deadline=told), judges()])
+        body = _notice(_device(client, owner), f"건강검진은 {spoken(told)}까지입니다")
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        needed = offered(client, owner)[0]["inquiry_needed"]
+        assert datetime.fromisoformat(needed["deadline"]) == early
+        too_late = contact(period(early + timedelta(hours=1)))
+        result = client.put(f"/api/proposals/{pid}", headers=owner, json=too_late)
+        assert result.status_code == 422
+        assert plans(client, owner)["건강검진"] == saved
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_contact_rolls_back_when_the_last_window_starts_during_save(
+    proxy, live, api, monkeypatch, existing
+):
+    at, preferred = soon(3), soon(1)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        fields = {}
+        if existing:
+            put_event(client, owner, "도예 수업", at)
+        else:
+            fields["ends_at"] = (at + timedelta(minutes=40)).isoformat()
+        before = plans(client, owner)
+        api[1].extend([reads("도예 수업", starts=at), judges()])
+        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업입니다")
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        put = booking.Agenda.put
+
+        uri = f"/api/proposals/{pid}"
+        # 재시도 때는 제안 평가와 일정 조회가 다시 같은 시계를 써야 한다.
+        with monkeypatch.context() as clock:
+
+            async def crossing(agenda, *args, **kwargs):
+                saved = await put(agenda, *args, **kwargs)
+                clock.setattr(booking, "now", lambda: preferred)
+                return saved
+
+            clock.setattr(booking, "now", lambda: preferred - timedelta(milliseconds=1))
+            clock.setattr(booking.Agenda, "put", crossing)
+            result = client.put(uri, headers=owner, json=contact(period(preferred), **fields))
+        assert result.status_code == 422
+        assert plans(client, owner) == before
+        retry = contact(period(at + timedelta(hours=3)), **fields)
+        assert client.put(uri, headers=owner, json=retry).status_code == 200
+        assert plans(client, owner)["도예 수업"]["inquiry"]["phone_number"] == NUMBER
+        assert not live[1].events
+
+
 def test_a_deadline_gets_a_contact(proxy, live, api):
     replies = api[1]
     # 자정 바로 앞에서 시험해도 마감이 하루 안에 있다.
