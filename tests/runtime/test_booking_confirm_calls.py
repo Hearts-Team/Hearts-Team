@@ -11,8 +11,10 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 from psycopg import OperationalError
+from psycopg.errors import InsufficientPrivilege
 
 from app import playground
+from app.contracts import Action, Scope
 from app.integration.connectors.kat import KatClient
 from app.interaction import phone
 from app.interaction.inquiry import InquiryResources
@@ -227,10 +229,15 @@ def test_listed_number_is_confirmed_once_and_reported_back(
                 "소요 시간은 30분입니다."
             )
 
+        (scope,) = sink.owners
+        changed = []
+        client.app_state["booking"].storage.evidence_listeners.append(changed.append)
         for _ in range(2):
             assert visit.report(kat) == 200
         done = visit.outcome("CONFIRMED")
         assert done["status"] == "completed"
+        # 일정을 옮겼으면 그 일정으로 만들어 둔 다른 글도 다시 확인하게 한다.
+        assert changed == ([] if deadline else [scope])
         booked = done["booking_result"]
         assert datetime.fromisoformat(booked["confirmed_start"]) == datetime.fromisoformat(
             window["start"]
@@ -251,7 +258,6 @@ def test_listed_number_is_confirmed_once_and_reported_back(
 
         # 확정한 일은 다시 제안하지 않고 다시 전화하지도 않는다.
         store = client.app_state["booking"].store
-        (scope,) = sink.owners
         pid = UUID(visit.proposal)
         client.portal.call(until, lambda: store.get_proposal(scope, pid).resolved_at is not None)
         assert client.get("/api/proposals", headers=visit.owner).json() == []
@@ -274,12 +280,15 @@ def test_confirmation_outside_the_approval_is_kept_but_not_told_as_done(proxy, k
         assert visit.entry() == visit.saved and len(kat.dials) == 1
 
 
-def test_taking_back_the_confirmation_leaves_it_unconfirmed(proxy, live, kat, api, listed):
+@pytest.mark.parametrize("deadline", [False, True], ids=["reschedule", "new-booking"])
+def test_taking_back_the_confirmation_leaves_it_unconfirmed(
+    proxy, live, kat, api, listed, deadline
+):
     _finish(api)
     with shared_client(proxy) as client:
-        visit = Visit(client, deadline=True)
+        visit = Visit(client, deadline=deadline)
         visit.approve().raise_for_status()
-        visit.outcome("UNKNOWN")
+        visit.dialled(kat)
         assert visit.report(kat, finished=False) == 200
         # 상대가 말을 바꿨다. 처음 보고를 바꾸지 않되 확정했다고도 하지 않는다.
         assert visit.report(kat, finished=False, outcome="DECLINED", start="") == 409
@@ -290,6 +299,7 @@ def test_taking_back_the_confirmation_leaves_it_unconfirmed(proxy, live, kat, ap
         (scope,) = live[0].owners
         record = client.app_state["booking"].store.get_proposal(scope, UUID(visit.proposal))
         assert record.resolved_at is None and len(kat.dials) == 1
+        assert visit.entry() == visit.saved
 
 
 def test_renamed_entry_cannot_be_confirmed_twice(proxy, kat, api, listed):
@@ -503,11 +513,42 @@ def test_call_without_a_report_ends_as_unknown(proxy, kat, api, listed, monkeypa
         assert visit.entry() == visit.saved and len(kat.dials) == 1
 
 
+def test_running_server_deletes_old_operation_records(proxy, live):
+    action = Action(
+        operation_id=uuid4(),
+        task_id=uuid4(),
+        scope=Scope(user_id=uuid4(), assistant_id=uuid4(), account_id=uuid4()),
+        tool_name="update_booking_calendar",
+        arguments={"event_id": "e1", "changes": {}},
+        expected_revision="r1",
+    )
+
+    async def leave_old(store):
+        await store.try_claim(action)
+        async with store.pool.connection() as conn:
+            await conn.execute(
+                "UPDATE runtime.operation_store SET updated_at = now() - interval '25 hours' "
+                "WHERE operation_id = %s",
+                (action.operation_id,),
+            )
+
+    async def deleted(store):
+        async with asyncio.timeout(5):
+            while await store.lookup(action) is not None:
+                await asyncio.sleep(0.05)
+
+    with shared_client(proxy) as client:
+        client.portal.call(leave_old, client.app_state["booking"].operations)
+    with shared_client(proxy) as client:
+        client.portal.call(deleted, client.app_state["booking"].operations)
+
+
+@pytest.mark.parametrize("error", [OperationalError, InsufficientPrivilege])
 def test_server_starts_and_promises_no_calendar_without_the_operation_store(
-    proxy, kat, api, listed, monkeypatch
+    proxy, kat, api, listed, monkeypatch, error
 ):
     async def denied(self):
-        raise OperationalError("비공개 원문")
+        raise error("비공개 원문")
 
     monkeypatch.setattr(PersistentOperationStore, "setup", denied)
     with shared_client(proxy) as client:
