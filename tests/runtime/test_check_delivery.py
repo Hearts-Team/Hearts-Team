@@ -328,6 +328,51 @@ def test_lifespan_hands_off_references_and_resolves_only_original_proposal(monke
 
 
 @pytest.mark.parametrize(
+    "ending",
+    ["expired", "stale", "unsupported", "call_unsupported", "rejected", "cancelled", "called"],
+)
+def test_only_a_check_that_did_nothing_lets_go_of_its_proposal(monkeypatch, ending):
+    """기한이 지났거나 조건이 바뀌어 전화 없이 끝난 일만 다시 제안할 수 있게 놓는다."""
+    scene, storage = CheckExample(), checkpoint.memory_storage()
+    # 첫 요청의 응답을 잃어도 같은 요청을 다시 보내 끝까지 놓는다.
+    release = AsyncMock(side_effect=[ConnectionError, None])
+    service, resolve = _handoff(scene), AsyncMock()
+    provider = DeliveryProviders(handoff=service, resolve=resolve, release=release)
+    execution = enable_execution(scene, report=lambda _: None)
+    options = dict(delivery=provider, execution=execution)
+
+    async def scenario():
+        async with serve(monkeypatch, scene, prepare("마쳤습니다."), storage, **options) as (
+            client,
+            checks,
+        ):
+            run = await start(client, checks, scene)
+            assert not release.await_count
+            if ending in ("expired", "stale", "unsupported", "call_unsupported"):
+                await run.close_wait(ending)
+            elif ending == "rejected":
+                decision = {"approval_id": str(run.approval.approval_id), "approve": False}
+                reply = await client.post(f"/api/runs/{run.id}/decision", json=decision)
+                assert reply.status_code == 200
+            elif ending == "cancelled":
+                await client.post(f"/api/runs/{run.id}/cancel")
+            else:
+                await approve(client, run)
+            await until(lambda: any(key.kind == "result" for _, key in service.accepted))
+            for _ in range(3):
+                await checks.delivery.drain_once()
+            resolve.assert_not_awaited()
+            assert scene.phone.dial_count == (ending == "called")
+            if ending in ("expired", "stale"):
+                assert release.await_count == 2
+                release.assert_awaited_with(scene.scope, scene.basis.proposal.proposal_id)
+            else:
+                release.assert_not_awaited()
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+@pytest.mark.parametrize(
     "status,updates,expected",
     [
         ("not_accepted", False, [2]),
