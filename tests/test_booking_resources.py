@@ -297,7 +297,7 @@ def test_read_back_both_times_without_retransmission(booking, lost):
     fake.incomplete = False
     fake.events[key] = updated
     check = run(fake.verify(action))
-    assert check.verdict == Verdict.APPLIED
+    assert check.verdict == Verdict.APPLIED and check.evidence["marked"] is True
     assert check.evidence["end"] == "2030-04-12T02:30:00+00:00"
     query = TargetQuery(resource_id="sms", previous=target.refs)
     fresh = run(fake.inspect_target(action.scope, query)).candidates[0]
@@ -331,6 +331,53 @@ def test_guarded_resource_adapter_verifies_the_booking_action_before_success(boo
     ) == TimeWindow.model_validate(action.arguments["changes"])
     assert run(actions.recover(action)) == run(actions.invoke(action, gate=GATE)) == result
     assert fake.update_calls == fake.verify_calls == 1
+
+
+def test_lost_response_cannot_claim_an_external_edit_to_the_same_interval(booking):
+    fake, target, action = booking
+    key = action.scope.account_id, "dental"
+    window = TimeWindow.model_validate(action.arguments["changes"])
+    other = target.event.model_copy(update={"revision": "r8", "window": window})
+    fake.events[key] = other
+    fake.lose_response = True
+    store = FakeOperationStore()
+    actions = ResourceActions(
+        reader=fake, writer=fake, verifier=fake, store=store, target_ref=lambda _: TARGET
+    )
+
+    # 버전 충돌 응답을 잃어도 시각만으로 우리 작업의 성공을 확정하지 않는다.
+    result = run(actions.invoke(action, gate=GATE))
+    assert result.outcome == "unknown" and not result.data
+    check = run(store.lookup(action))
+    assert check.verdict == Verdict.UNKNOWN and check.evidence["marked"] is False
+    fake.now = lambda: NOW + timedelta(seconds=1)
+    assert run(actions.recover(action)) == result
+    assert fake.events[key] == other and fake.update_calls == 1 and fake.verify_calls == 2
+
+
+def test_only_the_marked_operation_with_both_approved_times_is_applied(booking):
+    fake, _, action = booking
+    key = action.scope.account_id, "dental"
+    run(fake.update_guarded(action, expected_target_ref=TARGET, gate=GATE))
+    updated = fake.events[key]
+
+    # 같은 시각을 요청한 다른 작업은 기존 표식을 가져가거나 덮어쓸 수 없다.
+    other = action.model_copy(update={"operation_id": uuid4()})
+    rejected = run(fake.update_guarded(other, expected_target_ref=TARGET, gate=GATE))
+    assert rejected.result.outcome == "failed"
+    check = run(fake.verify(other))
+    assert check.verdict == Verdict.UNKNOWN and check.evidence["marked"] is False
+    assert run(fake.verify(action)).verdict == Verdict.APPLIED
+
+    # 표식이 그대로 남아도 시작 또는 종료가 달라진 원본은 성공 근거가 아니다.
+    for second, field in enumerate(FIELDS, start=1):
+        now = NOW + timedelta(seconds=second)
+        fake.now = lambda: now
+        moved = getattr(updated.window, field) + timedelta(minutes=5)
+        window = updated.window.model_copy(update={field: moved})
+        fake.events[key] = updated.model_copy(update={"window": window})
+        check = run(fake.verify(action))
+        assert check.verdict == Verdict.UNKNOWN and check.evidence["marked"] is True
 
 
 def test_only_the_first_change_may_be_rechecked(booking):
