@@ -1039,6 +1039,9 @@ class CheckExecution:
     ) -> None:
         observed = self.run.now()
         phase = _phone_phase(action, self.state.phone, evidence, observed)
+        # 응답을 잃어 곧바로 대조했을 때는 통화가 아직 진행 중일 수 있다. 최종 보고가 없으면
+        # 읽은 횟수로 세지 않아, 통화가 끝나기를 기다렸다 읽은 실행과 구분한다.
+        first_read = recovered and evidence is not None and evidence.report == "final"
 
         def record(state, now):
             if state.phone.action_digest != _digest(action):
@@ -1070,7 +1073,7 @@ class CheckExecution:
                             "observed_at": observed,
                             "evidence": evidence,
                             "dispatch": evidence.dispatch if evidence else "unknown",
-                            "reads": pending.reads if pending else int(recovered),
+                            "reads": pending.reads if pending else int(first_read),
                             "outcome": evidence.tool_outcome() if evidence else ToolOutcome.UNKNOWN,
                         }
                     )

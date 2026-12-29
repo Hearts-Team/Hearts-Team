@@ -137,12 +137,16 @@ class CheckDelivery:
                 logger.warning("인계 요청 목록 확인 실패 (%s)", type(exc).__name__)
 
     def _call_in_progress(self, closed: ClosedCheck) -> bool:
-        """통화가 끝나기 전에 닫힌 실행인지 본다. 기다리던 서버가 재시작했거나 사용자가 취소한 경우다."""
+        """통화가 끝나기를 기다리지 못하고 닫힌 실행인지 본다.
+
+        발신 요청이나 통화 중에 사용자가 취소했거나 서버가 재시작한 경우다. 발신 접수를 확인하지
+        못했어도 전화는 걸렸을 수 있으므로 같게 다룬다.
+        """
         job = closed.recheck
         if not job or job.kind != "phone" or job.stopped:
             return False
         phone = closed.execution.phone
-        # 닫기 전에 원래 통화를 읽었으면 이미 기다렸다. 같은 결과를 또 미루지 않는다.
+        # 실행을 닫기 전에 기다렸다 읽었으면 reads가 남는다. 같은 결과를 또 미루지 않는다.
         until = min(job.until, phone.entered_at + _CALL_LIMIT)
         return not phone.reads and self.checks.providers.now() < until
 

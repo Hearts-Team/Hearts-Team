@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from datetime import timedelta
 from uuid import UUID, uuid4
 
 import httpx
@@ -11,7 +12,7 @@ from app.contracts.operations import ResourceReadError
 from app.integration.connectors.kat import KatClient
 from app.interaction import booking
 from app.playground import scope_for
-from app.runtime import checks
+from app.runtime import check_delivery, checks
 from app.runtime.check_execution import CheckExecution
 from app.runtime.check_registry import ProposalRegistry
 from app.runtime.checks import ProposalNotRegistered
@@ -24,6 +25,7 @@ from .test_booking_inquiries import (
     NUMBER,
     TOKEN,
     _calling,
+    _connect_kat,
     _device,
     _korean,
     _model,
@@ -346,3 +348,83 @@ def test_answer_of_a_reconfirmed_call_never_reaches_the_model(proxy, live, api, 
         assert sink.messages.count(("result", run_id)) == 1
         assert len(kat.dials) == 1
     assert len(sent) == asked
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize("ending", ["cancel", "restart"])
+def test_run_closed_while_dialling_is_told_once_after_the_call(
+    proxy, live, api, monkeypatch, ending
+):
+    """발신 요청의 응답을 기다리는 사이에 닫힌 실행도 벨이 울리는 동안 실패했다고 알리지 않는다."""
+    sink, kat = live
+
+    async def slow(request):
+        reply = kat(request)
+        if request.method == "POST" and request.url.path.endswith("/calls"):
+            await asyncio.sleep(1)
+        return reply
+
+    monkeypatch.setattr(
+        "app.playground.KatClient", lambda settings: KatClient(settings, httpx.MockTransport(slow))
+    )
+    _model(api)
+
+    def ring_then_answer(client):
+        _outcome(client, path, owner, "UNKNOWN")
+        time.sleep(3)
+        assert push not in sink.messages
+        _answer(client, kat, approval)
+        result = _outcome(client, path, owner, "ANSWERED")
+        assert (result["status"] == "cancelled") == (ending == "cancel")
+        client.portal.call(until, lambda: push in sink.messages)
+        client.portal.call(client.app_state["booking"].outbox._flush)
+        assert sink.messages.count(push) == 1
+        assert len(kat.dials) == 1
+
+    with shared_client(proxy) as client:
+        owner, _, pid, _, _ = _offer(client, TOKEN)
+        check = client.post(
+            f"/api/proposals/{pid}/check", headers=owner, json={"request_id": str(uuid4())}
+        ).raise_for_status()
+        run_id = check.json()["run_id"]
+        path, push = "/api/runs/" + run_id, ("result", run_id)
+        approval = _waiting(client, owner, path)["approval"]
+        _approve_inquiry(client, owner, path, approval)
+        client.portal.call(until, lambda: bool(kat.dials))
+        if ending == "cancel":
+            client.post(path + "/cancel", headers=owner).raise_for_status()
+            ring_then_answer(client)
+    if ending == "restart":
+        with shared_client(proxy) as client:
+            ring_then_answer(client)
+
+
+@pytest.mark.runtime_db
+def test_unanswered_dial_request_is_not_told_while_the_phone_may_ring(
+    proxy, live, api, monkeypatch
+):
+    """KAT가 발신 요청에 답하지 않아도 전화는 걸렸을 수 있다. 기다릴 기한이 지난 뒤 한 번 알린다."""
+    sink, kat = live
+    kat.timeout = True
+    monkeypatch.setattr(check_delivery, "_CALL_LIMIT", timedelta(seconds=8))
+    _model(api)
+    with shared_client(proxy) as client:
+        _connect_kat(client, kat)
+        owner, _, pid, _, _ = _offer(client, TOKEN)
+        check = client.post(
+            f"/api/proposals/{pid}/check", headers=owner, json={"request_id": str(uuid4())}
+        ).raise_for_status()
+        run_id = check.json()["run_id"]
+        path, push = "/api/runs/" + run_id, ("result", run_id)
+        _approve_inquiry(client, owner, path, _waiting(client, owner, path)["approval"])
+        # 화면은 바로 미확인으로 끝나지만 알림은 미룬다.
+        assert _outcome(client, path, owner, "UNKNOWN")["status"] == "failed"
+        time.sleep(3)
+        assert push not in sink.messages
+        deadline = time.monotonic() + 15
+        while push not in sink.messages:
+            assert time.monotonic() < deadline, sink.messages
+            time.sleep(0.05)
+        client.portal.call(client.app_state["booking"].outbox._flush)
+        assert sink.messages.count(push) == 1
+        assert len(kat.dials) == 1

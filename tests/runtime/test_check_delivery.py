@@ -343,14 +343,8 @@ def test_older_uncertain_receipt_blocks_new_result_until_lookup(
     provider = DeliveryProviders(handoff=service, resolve=AsyncMock())
     execution = enable_execution(scene, report=lambda _: None)
     model = prepare("문의 결과를 확인하지 못했어요.")
-    invoke = scene.phone.invoke
-
-    async def lost_response(action, *, gate):
-        # 발신 응답을 잃은 실행은 기다릴 통화를 모르므로 미확인을 바로 알린다.
-        await invoke(action, gate=gate)
-        raise TimeoutError
-
-    monkeypatch.setattr(scene.phone, "invoke", lost_response)
+    # v1을 인계한 뒤의 순서만 본다. 통화가 끝나기를 기다리는 시간은 없앤다.
+    monkeypatch.setattr(check_delivery, "_CALL_LIMIT", timedelta())
 
     async def scenario():
         async with serve(monkeypatch, scene, model, storage, execution=execution) as (
@@ -416,14 +410,32 @@ def test_older_uncertain_receipt_blocks_new_result_until_lookup(
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
+@pytest.mark.parametrize("reply", ["accepted", "lost", "unread"])
 @pytest.mark.parametrize("ending", ["report", "exhausted", "stalled"])
-def test_result_of_a_run_closed_during_the_call_is_handed_off_once_after_it(monkeypatch, ending):
+def test_result_of_a_run_closed_during_the_call_is_handed_off_once_after_it(
+    monkeypatch, ending, reply
+):
     scene, storage = CheckExample(), checkpoint.memory_storage()
     service = _handoff(scene, updates=True)
     provider = DeliveryProviders(handoff=service, resolve=AsyncMock())
     # 통화를 기다리지 않는 구성이다. 기다리던 서버가 재시작한 실행도 같은 기록으로 닫힌다.
     execution = enable_execution(scene, report=lambda _: None)
     model = prepare("문의 결과를 확인하지 못했어요.")
+    invoke, recover = scene.phone.invoke, scene.phone.recover
+
+    async def lose_reply(action, *, gate):
+        await invoke(action, gate=gate)
+        raise TimeoutError
+
+    async def fail_once(action):
+        monkeypatch.setattr(scene.phone, "recover", recover)
+        raise TimeoutError
+
+    # 발신 응답을 잃고 곧바로 대조해도 통화는 아직 진행 중이다. 대조까지 실패해도 같다.
+    if reply != "accepted":
+        monkeypatch.setattr(scene.phone, "invoke", lose_reply)
+    if reply == "unread":
+        monkeypatch.setattr(scene.phone, "recover", fail_once)
 
     async def scenario():
         async with serve(monkeypatch, scene, model, storage, execution=execution) as (
