@@ -1,7 +1,8 @@
-"""종료 행에 저장된 읽기 요청만 재개한다. 조회 중에는 저장소 잠금을 잡지 않는다."""
+"""종료 후 재조회와 실행 자리를 반환한 통화의 읽기 전용 조회 한도를 관리한다."""
 
 import asyncio
 import logging
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from heapq import nsmallest
 from typing import TYPE_CHECKING
@@ -63,6 +64,7 @@ class CheckRechecks:
         self.now = checks.providers.now
         self._due: dict[UUID, tuple[datetime, datetime]] = {}
         self._active: dict[UUID, asyncio.Task] = {}
+        self._pending_reads = 0
         self._sources: dict[UUID, tuple["ProposalKey", datetime]] = {}
         self._event = asyncio.Event()
         self._worker: asyncio.Task | None = None
@@ -116,9 +118,26 @@ class CheckRechecks:
             except TimeoutError:
                 pass
 
+    @property
+    def _free(self) -> int:
+        return _MAX_READS - len(self._active) - self._pending_reads
+
+    @contextmanager
+    def pending_read(self):
+        """실행 자리가 없으면 빈 조회 자리만 쓴다. 없으면 종료 후 재조회에 맡긴다."""
+        if self._closed or self._free <= 0:
+            yield False
+            return
+        self._pending_reads += 1
+        try:
+            yield True
+        finally:
+            self._pending_reads -= 1
+            self._event.set()
+
     def _schedule(self) -> float | None:
         """다른 조회가 끝나기 전에도 새로 도착하거나 예정 시각이 된 작업을 받는다."""
-        if self._closed or len(self._active) >= _MAX_READS:
+        if self._closed or self._free <= 0:
             return None
         now = self.now()
         ready = (
@@ -126,10 +145,10 @@ class CheckRechecks:
             for run_id, (due, until) in self._due.items()
             if due <= now and run_id not in self._active
         )
-        for until, _, run_id in nsmallest(_MAX_READS - len(self._active), ready):
+        for until, _, run_id in nsmallest(self._free, ready):
             del self._due[run_id]
             self._active[run_id] = asyncio.create_task(self._read_one(run_id, until))
-            if len(self._active) >= _MAX_READS:
+            if self._free <= 0:
                 return None
         return min(
             ((due - now).total_seconds() for due, _ in self._due.values() if due > now),
