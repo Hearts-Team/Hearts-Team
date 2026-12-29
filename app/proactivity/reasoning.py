@@ -221,8 +221,13 @@ def _doubts(
 def _near_from(deadline: datetime) -> datetime:
     """마감이 임박했다고 보기 시작하는 시각. 사용자의 시간대에서 하루가 시작하는 때다."""
     # 0시 마감은 그날이 아니라 전날의 끝을 뜻한다.
-    last_day = (deadline - timedelta(microseconds=1)).astimezone(USER_TIMEZONE).date()
-    return datetime.combine(last_day - timedelta(days=DEADLINE_DAYS), time(), USER_TIMEZONE)
+    day = (deadline - timedelta(microseconds=1)).astimezone(USER_TIMEZONE).date()
+    day -= timedelta(days=DEADLINE_DAYS)
+    # 주말에는 전화를 받지 않는 곳이 많다. 월요일 마감을 일요일에만 알리면 누른 날에는 처리할 수 없으므로
+    # 앞의 금요일부터 알린다. 공휴일은 따지지 않는다.
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return datetime.combine(day, time(), USER_TIMEZONE)
 
 
 class Answer(StrEnum):

@@ -215,7 +215,7 @@ def test_editing_a_waiting_deadline_keeps_its_reminder(proxy, live, api, monkeyp
             slot += timedelta(hours=2)
             plan["inquiry"] = inquiry_at(slot)
         elif edit == "sooner":
-            slot, due = slot - timedelta(days=3), due - timedelta(days=3)
+            slot, due = slot - timedelta(days=2), due - timedelta(days=2)
             plan |= {"deadline": due.isoformat(), "inquiry": inquiry_at(slot)}
         if edit != "nothing":
             change = plan | {"expected_revision": saved["revision"]}
@@ -268,7 +268,7 @@ def test_a_contact_added_while_waiting_is_not_asked_again(proxy, live, api, monk
         body = _notice(_device(client, owner), f"건강검진은 {spoken(due)}까지입니다")
         assert submit(client, owner, body).raise_for_status().json()["proposal_ids"] == []
         # 첫 희망 시간이 마감보다 훨씬 이르면 그 전날에 알려야 한다.
-        slot = due - timedelta(days=5 if early else 0, hours=3)
+        slot = due - timedelta(days=4 if early else 0, hours=3)
         fields = {"window": None, "deadline": due.isoformat(), "inquiry": inquiry_at(slot)}
         put_event(client, owner, "건강검진", slot, **fields)
         review(client)
