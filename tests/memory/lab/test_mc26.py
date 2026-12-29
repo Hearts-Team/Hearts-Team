@@ -4,12 +4,14 @@ import asyncio
 import json
 from datetime import UTC, date, datetime, timedelta
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from app.contracts import Memory
 from app.memory.conversation import FAILED_NOTE, SEOUL, use_memory
 from app.memory.extraction import extract
+from app.memory.retrieval import build_context
 from app.memory.store import MemoryStore
 from app.runtime import checkpoint
 from tests.memory.test_conversation import Script, said, scope, task_for
@@ -105,6 +107,26 @@ def test_stored_times_are_compared_as_they_are():
         turn, _, left, _ = turn_at(at, old)
         assert turn.context.memories == expected
         assert [m.expires_at for m in left.values()] == [stored]
+
+
+@pytest.mark.parametrize(("hour", "minute"), [(5, 30), (5, 32), (6, 5), (6, 30)])
+def test_repeated_hour_neither_hides_a_live_memory_nor_revives_an_expired_one(hour, minute):
+    # 뉴욕의 두 01:30은 UTC로 각각 05:30, 06:30이다.
+    zone = ZoneInfo("America/New_York")
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=zone)
+    old = Memory(text="첫 번째 약속", source="chat:1", expires_at=first)
+    new = Memory(text="두 번째 약속", source="chat:2", expires_at=first.replace(fold=1))
+    at = datetime(2026, 11, 1, hour, minute, tzinfo=UTC).astimezone(zone)
+    model = Script(seen=[])
+    task = task_for(scope(), "남은 약속 알려 줘")
+
+    context = asyncio.run(build_context(task, [old, new], model, now=at))
+
+    if (hour, minute) == (6, 30):
+        assert not model.seen and not context.memories
+    else:
+        assert requests(model)["Selection"] == [[(1, new.text)]]
+        assert context.memories == [new]
 
 
 def test_forgetting_after_an_expired_memory_deletes_the_numbered_one():
