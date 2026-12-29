@@ -15,6 +15,12 @@ _AUTH = re.compile(
     r"|(?:verification|security|login|access)\s+code|passcode",
     re.I,
 )
+# 본인확인이나 예약 확인번호는 진짜 예약 안내에도 적힌다. 이름으로 일정에 이을 때는 인증 값을 보내는 글만 뺀다.
+_SENDS_CODE = re.compile(
+    r"인증\s*(?:번호|코드|키|문자)|본인\s*인증|(?:보안|로그인|일회용)\s*(?:코드|번호|암호)"
+    r"|(?<![a-z])otp(?![a-z])|(?:verification|security|login|access)\s+code|passcode",
+    re.I,
+)
 # 인증 문자에 적히는 값. 번호와 금액을 지운 글에서 찾는다. 날짜, 시각, 연도, 호실은 아니다.
 _CODE = re.compile(
     r"(?<!\d)(?<!\d[:/.-])(?!20\d{6}(?!\d)|20[23]\d(?!\d))"
@@ -75,9 +81,10 @@ def says_cancelled(text: str) -> bool:
 def names_a_plan(text: str) -> bool:
     """적힌 이름만 보고 본인 일정의 소식으로 여겨도 되는 글인가.
 
-    광고, 인증 값이 든 글, 취소를 알리는 글은 이름이 같아도 그 일정을 지키라는 소식이 아니다.
+    광고, 인증 값을 보내는 글, 취소를 알리는 글은 이름이 같아도 그 일정을 지키라는 소식이 아니다. 모델에
+    보내지 않을 글보다 좁게 본다. 여기서는 글을 밖으로 보내지 않고, 잘못 빼면 겹친 일정을 놓친다.
     """
-    return _clean(text) is not None and not says_cancelled(text)
+    return _clean(text, _SENDS_CODE) is not None and not says_cancelled(text)
 
 
 def prepare(text: str) -> str | None:
@@ -86,11 +93,12 @@ def prepare(text: str) -> str | None:
     인증 값이 든 글, 광고라고 밝힌 글, 때를 말하지 않는 글은 보내지 않는다. 나머지에서도 업무명과 시각을
     읽는 데 필요 없는 것을 지운다. 형식이 정해진 것만 지울 수 있어, 글로 풀어 쓴 개인정보는 남는다.
     """
-    cleaned = _clean(text)
+    cleaned = _clean(text, _AUTH)
     return cleaned if cleaned and _WHEN.search(cleaned) else None
 
 
-def _clean(text: str) -> str | None:
+def _clean(text: str, auth: re.Pattern[str]) -> str | None:
+    """필요 없는 것을 지운 글. 광고이거나 auth에 맞는 말과 인증 값이 함께 있으면 None이다."""
     # 전각으로 적은 수와 기호도 같은 규칙으로 읽는다. "①2시"의 ①은 그러다 옆의 수에 붙으므로 먼저 지운다.
     plain = unicodedata.normalize("NFKC", _BULLET.sub(" ", text))
     if len(plain) > MAX_PLAIN:
@@ -110,6 +118,6 @@ def _clean(text: str) -> str | None:
     ):
         text = pattern.sub(label, text)
     text = " ".join(text.split())
-    if _AUTH.search(text) and _CODE.search(text):
+    if auth.search(text) and _CODE.search(text):
         return None
     return text

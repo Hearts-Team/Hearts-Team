@@ -334,6 +334,19 @@ def test_a_name_in_an_ad_or_a_code_is_not_news_about_the_plan(proxy, live, api, 
         assert api[0] == []
 
 
+def test_a_booking_number_does_not_hide_a_registered_plan(proxy, live, api):
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        put_event(client, owner, "도예 수업", at, inquiry=inquiry_at(at + timedelta(hours=5)))
+        body = _notice(
+            _device(client, owner), f"{spoken(at)} 도예 수업 예약입니다. 확인번호 482913"
+        )
+        assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == 1
+        assert api[0] == []
+
+
 def test_a_cancellation_only_the_model_notices_is_silent(proxy, live, api):
     """진료 시간만 적힌 줄 알고 이름으로 이었다가, 취소된 예약이 겹친다고 알리지 않는다."""
     at = soon(3)
