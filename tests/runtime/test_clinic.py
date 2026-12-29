@@ -19,6 +19,7 @@ from app.contracts.agenda import AgendaWrite
 from app.contracts.inbox import Command
 from app.contracts.interfaces import ActionConflict
 from app.contracts.operations import ResourceReadError
+from app.core.run_access import RunAccess, bind_access
 from app.integration.agenda import Agenda, AgendaConflict
 from app.interaction import clinic
 from app.interaction.booking_partner import Binding, Partner
@@ -33,8 +34,9 @@ from .test_booking_inquiries import live as live
 
 
 class Journey:
-    def __init__(self, client, scope, headers, saved, slot):
+    def __init__(self, client, scope, headers, saved, slot, *, key_id):
         self.client, self.scope, self.headers = client, scope, headers
+        self.access = RunAccess(key_id=UUID(key_id), scope=scope)
         self.saved, self.slot, self.desk = saved, slot, Clinic()
         self.agenda = Agenda(client.app_state["storage"].store, scope)
 
@@ -52,12 +54,17 @@ class Journey:
             ),
         )
 
+    def call_clinic(self, handler, *args):
+        # 직접 호출일 때만 HTTP 미들웨어가 설정하는 최초 문의 자격을 연결한다.
+        with bind_access(self.access, self.client.app.state.verify_access):
+            return self.client.portal.call(handler, *args)
+
     def cards(self, **kwargs):
-        return self.client.portal.call(clinic.cards, self.request(**kwargs))
+        return self.call_clinic(clinic.cards, self.request(**kwargs))
 
     def press(self, card, action):
         command = Command(request_id=uuid4(), target_id=card.id, action=action)
-        self.client.portal.call(clinic.act, self.request(), command)
+        self.call_clinic(clinic.act, self.request(), command)
 
     def refused(self, card, action):
         with pytest.raises(HTTPException) as error:
@@ -103,7 +110,8 @@ def journey(proxy, live, monkeypatch):
         with shared_client(proxy) as client:
             _connect_kat(client, kat)
             name = uuid4().hex
-            headers = {"X-API-Key": issue(client, name)["api_key"], BOOKING_HEADER: "2"}
+            issued = issue(client, name)
+            headers = {"X-API-Key": issued["api_key"], BOOKING_HEADER: "2"}
             device = _device(client, headers)
             title = subject or ("건강검진" if deadline else "치과 진료")
             title = "치과 예약" if example and not deadline else title
@@ -197,7 +205,7 @@ def journey(proxy, live, monkeypatch):
             _outcome(client, path, headers, "ANSWERED" if answer else "DECLINED")
             slot = TimeWindow.model_validate(approval["allowed_windows"][-1])
             assert len(kat.dials) == 1
-            yield Journey(client, scope_for("api", name), headers, saved, slot)
+            yield Journey(client, scope_for("api", name), headers, saved, slot, key_id=issued["id"])
 
     return run
 
@@ -207,6 +215,7 @@ def journey(proxy, live, monkeypatch):
 def test_booking_and_calendar_need_separate_approvals(journey, deadline):
     with journey(deadline=deadline) as j:
         before = j.events()
+        assert j.client.portal.call(clinic.cards, j.request()) == []
         assert j.cards(desk=False) == []
         assert j.cards(scope=scope_for("api", uuid4().hex)) == []
         (offer,) = j.cards()
@@ -600,7 +609,7 @@ def test_partner_through_public_inbox(journey, monkeypatch, case):
         assert not writes
         original_request = j.request(desk=False)
         original_request.state.booking_partner = j.client.app_state["booking_partner"]
-        (trial,) = j.client.portal.call(clinic.cards, original_request)
+        (trial,) = j.call_clinic(clinic.cards, original_request)
         assert _actions(trial) == ["clinic_book", "clinic_decline"], trial.title
         select("clinic_book")
         assert writes == ["reservation"]

@@ -470,14 +470,20 @@ def test_checkup_inquiry_only_follows_same_call_and_never_offers_confirmation(
     with shared_client(proxy) as client:
         _connect_kat(client, kat)
         name = uuid4().hex
-        owner = {"X-API-Key": issue(client, name)["api_key"]}
+        issued = issue(client, name)
+        owner = {"X-API-Key": issued["api_key"]}
         other = _owner(client)
         _, plan, source = _checkup_plan(client, owner, at, destination=destination)
         first, second = plan["inquiry"]["windows"]
         put_event(client, owner, "발표", at)
         put_event(client, owner, "다른 일정", datetime.fromisoformat(first["start"]))
         journey = Journey(
-            client, scope_for("api", name), owner, source, TimeWindow.model_validate(second)
+            client,
+            scope_for("api", name),
+            owner,
+            source,
+            TimeWindow.model_validate(second),
+            key_id=issued["id"],
         )
         initial = journey.events()
         body = _checkup_sms(client, owner, at)

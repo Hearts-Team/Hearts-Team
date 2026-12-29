@@ -36,6 +36,7 @@ from app.memory.conversation import (
 from app.memory.store import MemoryStore
 from app.runtime import checkpoint, runs
 from tests.memory.test_conversation import BUSY, Script, said, scope, task_for, use_postgres
+from tests.runtime.run_helpers import select_tools
 
 GOAL = "첫 번째 취향은 잊어 줘"
 # X는 고르지 않아도 넘어가는 본인 기억이고, Y는 모델이 골라야 넘어간다.
@@ -362,9 +363,7 @@ class World:
                 await asyncio.Future()
             return ToolResult(operation_id=action.operation_id, outcome="succeeded")
 
-        monkeypatch.setattr(
-            runs.Run, "_tools", lambda run: ([ToolSpec(tool=pay, needs_approval=True)], [])
-        )
+        select_tools(monkeypatch, ToolSpec(tool=pay, needs_approval=True))
 
     @asynccontextmanager
     async def open(self):
