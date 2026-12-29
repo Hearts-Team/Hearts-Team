@@ -482,6 +482,9 @@ def test_a_cancelled_visit_is_silent_unless_a_new_time_is_told(proxy, live, api,
         body = _notice(_device(client, owner), text)
         told = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
         assert len(told) == (1 if moved else 0)
+        if moved:
+            needed = offered(client, owner)[0]["inquiry_needed"]
+            assert datetime.fromisoformat(needed["starts_at"]) == later
 
 
 def test_an_unanswered_question_is_asked_again_later(proxy, live, api):
