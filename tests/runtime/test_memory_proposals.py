@@ -515,8 +515,7 @@ def test_an_offer_is_refused_once_a_booking_proposal_handles_it(lab, when):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("when", ["offered", "asking"])
-def test_an_offer_returns_when_nobody_answers_the_booking_proposal(lab, when):
+def test_an_offer_returns_when_nobody_answers_the_booking_proposal(lab):
     """예약 제안에 양보했을 뿐 아직 돕지 못한 일이다."""
 
     async def scenario():
@@ -524,15 +523,9 @@ def test_an_offer_returns_when_nobody_answers_the_booking_proposal(lab, when):
             clinic = appointment("치과 예약", NOW + timedelta(days=2))
             one.events.append(clinic)
             await one.remember(said("금요일마다 모임이 있어"))
-            one.model.ready.clear()
-            assert (await one.read()).checking
-            await until(lambda: one.model.sent)
-            if when == "offered":
-                one.model.ready.set()
-                assert len(await one.finished()) == 1
+            await one.check()
             one.service.booked = lambda owner: [booked("치과 예약", starts=clinic.window.start)]
-            one.model.ready.set()
-            assert await one.finished() == ()
+            assert (await one.read()).items == ()
             assert OFFER not in one.stored() and REQUEST not in one.stored()
 
             # 그사이 조회하지 않아 기억과 일정이 처음 확인한 그대로여도 다시 확인한다.

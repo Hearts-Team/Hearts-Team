@@ -8,7 +8,7 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import Awaitable, Callable, Collection, Coroutine
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal, NamedTuple
@@ -140,6 +140,11 @@ class Item(Contract, frozen=True):
     draft: Draft | None = None
     run_id: UUID | None = None
 
+    @property
+    def yielded(self) -> bool:
+        """예약 제안에 양보해 글만 지운 제안. 거절하지 않는 한 같은 근거를 막지 않는다."""
+        return self.state == "open" and self.draft is None
+
     def end(
         self,
         state: Literal["accepted", "dismissed", "closed"],
@@ -196,6 +201,20 @@ def _starts(entry: AgendaEntry) -> datetime:
     return entry.window.start if entry.window else entry.deadline
 
 
+def _hidden(record: BookingRecord, revisions: Mapping[str, str]) -> bool:
+    """근거로 삼은 일정을 고치거나 지워 앱에서 사라진 예약 제안인가. 그 일은 아무도 맡지 않았다.
+
+    확인을 맡겼거나 해결한 제안은 이미 전화했을 수 있으므로 일정이 바뀌어도 맡은 것으로 본다.
+    """
+    saved, source = record.saved, record.source
+    if record.hold or saved.resolved_at:
+        return False
+    basis = {saved.conflict.event_id: saved.conflict.revision} if saved.conflict else {}
+    if source and source.resource_id != str(saved.event_id):  # 본인 일정에 연결한 제안
+        basis[source.resource_id] = source.revision
+    return any(revisions.get(key) != revision for key, revision in basis.items())
+
+
 def _taken(entry: AgendaEntry, booked: Collection[BookingRecord]) -> bool:
     """예약 제안에서 다루는 일정인가. 여기서도 제안하면 같은 곳에 두 번 전화할 수 있다."""
     if entry.inquiry:
@@ -205,8 +224,10 @@ def _taken(entry: AgendaEntry, booked: Collection[BookingRecord]) -> bool:
         known = {saved.conflict and saved.conflict.event_id, source and source.resource_id}
         if str(entry.event_id) in known:
             return True
-        # 문자로만 안 예약에는 일정의 ID가 없다. 사용자가 따로 적어 둔 같은 일은 시각으로 찾는다.
-        if entry.window and entry.window.start == record.starts_at:
+        # 문자로만 안 예약에는 일정의 ID가 없고, 겹친 일정은 여럿이어도 하나만 적는다. 나머지는 시각으로
+        # 찾는다. 예약의 길이는 모르므로 시작할 때 진행 중인 일정까지만 본다.
+        window, starts = entry.window, record.starts_at
+        if window and starts and window.start <= starts < window.end:
             return True
         # 하루의 끝으로 적은 마감은 서로 다른 일이어도 시각이 같으므로 이름도 비교한다.
         if (
@@ -236,6 +257,7 @@ class _Snapshot:
     memories: dict[str, Memory] = field(repr=False)
     versions: dict[str, str] = field(repr=False)
     entries: dict[str, AgendaEntry] = field(repr=False)
+    handled: dict[str, AgendaEntry] = field(repr=False)  # 예약 제안에서 다루어 뺀 일정
 
     @property
     def digest(self) -> str:
@@ -243,11 +265,13 @@ class _Snapshot:
         value = [self.at.date().isoformat(), self.versions, schedule]
         return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
-    def supports(self, draft: Draft) -> bool:
+    def supports(self, draft: Draft, *, handled: bool = False) -> bool:
+        """handled면 예약 제안에서 다루는 일정도 근거로 본다."""
+        entries = self.entries | self.handled if handled else self.entries
         return all(
             self.versions.get(key) == version for key, version in draft.memories.items()
         ) and all(
-            key in self.entries and str(self.entries[key].revision) == revision
+            key in entries and str(entries[key].revision) == revision
             for key, revision in draft.schedule.items()
         )
 
@@ -374,7 +398,7 @@ class MemoryProposals:
         async with self._lock(scope):
             record = await self._load(scope)
             item = record.find(proposal_id)
-            if item.draft is not None:
+            if item.draft is not None or item.yielded:
                 await self._save(record.replace(item.end("dismissed", self.clock())))
 
     def evidence_changed(self, scope: Scope) -> None:
@@ -464,14 +488,22 @@ class MemoryProposals:
             return []
         return await Agenda(self.storage.store, scope).entries(period)
 
-    async def _entries(self, scope: Scope, day: date) -> dict[str, AgendaEntry]:
+    async def _entries(
+        self, scope: Scope, day: date
+    ) -> tuple[dict[str, AgendaEntry], dict[str, AgendaEntry]]:
+        """제안에 쓸 수 있는 일정과, 예약 제안에서 다루어 뺀 일정."""
         # 날짜로 자른다. 지금부터 세면 시간이 흐르는 것만으로 일정이 바뀐 것처럼 보인다.
         start = datetime.combine(day, time.min, SEOUL)
         period = TimeWindow(start=start, end=start + timedelta(days=SCHEDULE_DAYS))
         entries = await self._schedule(scope, period)
         # 예약 제안을 읽지 못하면 예외다. 모르는 채로 제안하면 같은 일을 두 번 제안할 수 있다.
         booked = await asyncio.to_thread(self.booked, scope) if entries and self.booked else ()
-        return {str(entry.event_id): entry for entry in entries if not _taken(entry, booked)}
+        revisions = {str(entry.event_id): str(entry.revision) for entry in entries}
+        booked = [record for record in booked if not _hidden(record, revisions)]
+        free, handled = {}, {}
+        for entry in entries:
+            (handled if _taken(entry, booked) else free)[str(entry.event_id)] = entry
+        return free, handled
 
     async def _snapshot(self, scope: Scope) -> _Snapshot:
         now = self.clock().astimezone(SEOUL)
@@ -482,19 +514,21 @@ class MemoryProposals:
             for key, memory in active.items()
             if not key.startswith(SENSITIVE) and memory.about_user
         }
+        entries, handled = await self._entries(scope, now.date())
         return _Snapshot(
             scope=scope,
             at=now,
             memories=memories,
             versions={key: versions[key] for key in memories},
-            entries=await self._entries(scope, now.date()),
+            entries=entries,
+            handled=handled,
         )
 
     async def _settle(self, record: ProposalRecord) -> tuple[ProposalRecord, _Snapshot]:
         """열린 제안을 지금의 근거와 대조해 닫을 것을 닫는다. 닫으면 글을 저장소에서도 지운다."""
         snapshot = await self._snapshot(record.scope)
         now = self.clock()  # DB를 기다리는 동안에도 만료될 수 있다.
-        items = []
+        items, checked = [], record.checked
         for item in record.items:
             if item.draft is None:
                 if now < item.changed_at + RETENTION:
@@ -502,18 +536,21 @@ class MemoryProposals:
             elif run := self._started(record.scope, item.proposal_id):
                 # 실행을 시작한 뒤 수락을 저장하지 못했다.
                 items.append(item.end("accepted", now, run.id))
-            elif (
-                item.state == "accepted"  # 시작했는지 알 수 없다.
-                or now >= item.draft.expires_at
-                or not snapshot.supports(item.draft)
-            ):
+            elif item.state == "accepted" or now >= item.draft.expires_at:
+                # accepted면 시작했는지 알 수 없다.
                 items.append(item.end("closed", now))
-            else:
+            elif snapshot.supports(item.draft):
                 items.append(item)
+            elif snapshot.supports(item.draft, handled=True):
+                items.append(item.model_copy(update={"changed_at": now, "draft": None}))
+                # 예약 제안이 답 없이 끝나면 기억과 일정이 확인한 때와 같아진다. 그때 다시 확인한다.
+                checked = ""
+            else:
+                items.append(item.end("closed", now))
         if tuple(items) == record.items:
             self._watch(record)
             return record, snapshot
-        record = record.model_copy(update={"items": tuple(items)})
+        record = record.model_copy(update={"items": tuple(items), "checked": checked})
         await self._save(record)
         return record, snapshot
 
@@ -584,7 +621,11 @@ class MemoryProposals:
                     item.draft.expires_at > now
                     and current.supports(item.draft)
                     and len(record.open) < MAX_OPEN
-                    and not any(set(item.evidence) <= set(old.evidence) for old in record.items)
+                    and not any(
+                        set(item.evidence) <= set(old.evidence)
+                        for old in record.items
+                        if not old.yielded
+                    )
                 ):
                     changes["items"] = (*record.items, item)
             await self._save(record.model_copy(update=changes))
@@ -609,7 +650,7 @@ class MemoryProposals:
             """처음 읽은 일정 중 그대로 남아 있는 것의 번호."""
             if not events:
                 return set()
-            entries = await self._entries(basis.scope, basis.at.date())
+            entries, _ = await self._entries(basis.scope, basis.at.date())
             return {
                 i
                 for i, key in enumerate(events)
