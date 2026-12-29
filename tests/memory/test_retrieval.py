@@ -4,13 +4,15 @@ import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
-from app.contracts import Memory, Scope, Task, TaskSource
+from app.contracts import Context, Memory, Scope, Task, TaskSource
+from app.memory import ranking
 from app.memory.retrieval import OWN_MAX_CHARS, build_context
 
 
@@ -18,6 +20,7 @@ class ScriptedModel(BaseChatModel):
     """정해 둔 번호를 고르고, 받은 기억을 남긴다. ids가 None이면 고르지 않고 말로만 답한다."""
 
     ids: list[int] | None
+    supporting_ids: list[int] = []
     seen: list = []
 
     def bind_tools(self, tools, **kwargs):
@@ -27,7 +30,8 @@ class ScriptedModel(BaseChatModel):
         self.seen.extend(json.loads(messages[-1].content)["memories"])
         calls = []
         if self.ids is not None:
-            calls = [{"name": "Selection", "args": {"ids": self.ids}, "id": "call-1"}]
+            args = {"ids": self.ids, "supporting_ids": self.supporting_ids}
+            calls = [{"name": "Selection", "args": args, "id": "call-1"}]
         message = AIMessage(content="", tool_calls=calls)
         return ChatResult(generations=[ChatGeneration(message=message)])
 
@@ -115,3 +119,90 @@ def test_no_usable_memory_skips_the_model(task):
     model = ScriptedModel(ids=None)
     assert asyncio.run(build_context(task, [], model)).memories == []
     assert model.seen == []
+
+
+def test_only_identical_evidence_is_merged_without_renumbering(task):
+    now = datetime(2026, 12, 1, tzinfo=UTC)
+    other_source = MINSU.model_copy(update={"source": "mail:minsu"})
+    temporary = MINSU.model_copy(update={"expires_at": now + timedelta(days=1)})
+    opposite = MINSU.model_copy(update={"text": "친구 민수는 회를 먹어"})
+    records = [MINSU, MINSU, other_source, temporary, opposite, SPICY, SPICY]
+    model = ScriptedModel(ids=[5, 4, 3, 2, 1])
+
+    context = asyncio.run(build_context(task, records, model, now=now))
+
+    assert [m["id"] for m in model.seen] == [1, 3, 4, 5, 6, 7]
+    assert context.memories == [MINSU, other_source, temporary, opposite, SPICY, SPICY]
+
+
+def test_repeated_wall_time_keeps_both_expiries_but_not_the_same_instant_twice(task):
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/New_York"))
+    second = first.replace(fold=1)
+    records = [
+        MINSU.model_copy(update={"expires_at": at}) for at in (first, second, first.astimezone(UTC))
+    ]
+    model = ScriptedModel(ids=[1, 2, 3])
+    now = datetime(2026, 11, 1, 5, 29, tzinfo=UTC)
+    context = asyncio.run(build_context(task, records, model, now=now))
+    assert [m["id"] for m in model.seen] == [1, 2]
+    assert [m.expires_at.astimezone(UTC) for m in context.memories] == [
+        now + timedelta(minutes=1),
+        now + timedelta(minutes=61),
+    ]
+
+
+def test_duplicate_own_records_count_toward_the_limit_before_dedup(task):
+    half = SPICY.model_copy(update={"text": "가" * (OWN_MAX_CHARS // 2)})
+    records = [half, half]
+    model = ScriptedModel(ids=[])
+    assert asyncio.run(build_context(task, records, model)).memories == records
+    assert not model.seen
+
+    context = asyncio.run(build_context(task, [*records, SPICY], model))
+    assert [m["id"] for m in model.seen] == [1, 3]
+    assert not context.memories
+
+
+def _size(task, records):
+    return len(Context(scope=task.scope, memories=records).model_dump_json().encode())
+
+
+@pytest.mark.parametrize("source", ["order", "calendar", "feed"])
+def test_supplementary_evidence_shares_capacity_across_sources(task, monkeypatch, source):
+    flood = [Memory(text=f"상태 {i}", source=f"{source}:{i}") for i in range(3)]
+    chat = Memory(text="새 소식", source="chat:0")
+    # 같은 출처 안에서는 3번의 중요도가 가장 높다. 남는 한 자리는 대화에 쓴다.
+    model = ScriptedModel(ids=[], supporting_ids=[3, 3, 2, 1, 4, 99, -1])
+    expected = [flood[2], chat]
+    monkeypatch.setattr(ranking, "CONTEXT_MAX_TOKENS", _size(task, expected))
+
+    context = asyncio.run(build_context(task, [*flood, chat], model))
+
+    assert context.memories == expected
+
+
+def test_one_byte_short_fails_instead_of_losing_one_side_of_a_conflict(task, monkeypatch):
+    old = Memory(text='행사장 "별관"\\동에 진입 가능', source="notice:1")
+    new = Memory(text='행사장 "별관"\\동에 진입 불가', source="mail:\n2")
+    detail = Memory(text="행사장 안내" * 200, source="map:3")
+    records = [old, detail, SPICY, new]
+    expected = [old, SPICY, new]
+    limit = _size(task, expected)
+    monkeypatch.setattr(ranking, "CONTEXT_MAX_TOKENS", limit)
+    model = ScriptedModel(ids=[4, 1], supporting_ids=[2, 4])
+
+    context = asyncio.run(build_context(task, records, model))
+
+    assert context.memories == expected
+    assert len(context.model_dump_json().encode()) == limit
+    monkeypatch.setattr(ranking, "CONTEXT_MAX_TOKENS", limit - 1)
+    with pytest.raises(RuntimeError, match="Context"):
+        asyncio.run(build_context(task, records, model))
+
+
+def test_oversized_source_cannot_bypass_budget_on_the_own_only_path(task):
+    own = SPICY.model_copy(update={"source": "chat:" + "가" * ranking.CONTEXT_MAX_TOKENS})
+    model = ScriptedModel(ids=None)
+    with pytest.raises(RuntimeError, match="Context"):
+        asyncio.run(build_context(task, [own], model))
+    assert not model.seen
