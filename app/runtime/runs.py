@@ -1752,6 +1752,7 @@ class Run:
                     and link.source.round_id == ledger.round_id
                 ):
                     self.venues.previous = link.source
+                    self.venues.previous_run_id = self._prior_id
                     self.venues.events[event_ref(link.source)] = link.source
         except Exception as exc:
             self.trace.log.event("checkpoint", "failed", error_code=failure_code(exc))

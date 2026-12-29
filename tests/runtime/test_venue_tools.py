@@ -320,6 +320,58 @@ def test_reading_confirmed_visits_keeps_reference_without_extending_deadline(eve
         assert len(client.portal.call(book.read).bookings) == 2
 
 
+@pytest.mark.parametrize("before_read", [True, False])
+def test_in_flight_lookup_cannot_inherit_a_concurrent_booking(event, monkeypatch, before_read):
+    from app.runtime import runs
+
+    from .run_helpers import call as action
+    from .run_helpers import script
+
+    async def scenario():
+        scope = new_scope()
+        storage = memory_storage()
+        book = Book(storage, scope)
+        now = datetime.now(SEOUL)
+        view = await book.seed(FixtureRequest(request_id=uuid4()), now)
+        ref = source(view.round_id, event)
+        first, second = uuid4(), uuid4()
+
+        async def book_next(run_id):
+            offer = (await book.read()).offers(ref, event, now, 2, 60)[0]
+            await book.reserve(
+                offer, uuid4(), lambda: now, lambda: False, run_id=run_id, mode="openai"
+            )
+
+        await book_next(first)
+        model = script(
+            [action("venue_reservations", "read", event_ref=event_ref(ref))],
+            "예약 내역을 확인했어요.",
+        )
+        invoke = model.ainvoke
+
+        async def during_query(*args, **kwargs):
+            # 처음 실행한 예약을 복원한 뒤, 장부를 읽기 직전 또는 직후에 다른 실행이 승인된다.
+            if invoke.await_count == (0 if before_read else 1):
+                await book_next(second)
+            return await invoke(*args, **kwargs)
+
+        model.ainvoke = during_query
+        monkeypatch.setattr(runs, "build_model", lambda mode: model)
+        run = runs.Run(
+            "앞 예약 확인해 줘.", "openai", scope, storage=storage, previous_run_id=first
+        )
+        await run.worker
+        assert run.view().status == "completed" and not run.view().venue_follow_up
+        assert run.venues.previous_run_id == first
+        assert len(run.venues.confirmed[event_ref(ref)]) == (2 if before_read else 1)
+        assert run.id not in (await book.read()).links
+        assert len((await book.restore(second, now)).rows) == 2
+        with pytest.raises(Changed):
+            await book.restore(first, now)
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize(
     "goal,target",
     [

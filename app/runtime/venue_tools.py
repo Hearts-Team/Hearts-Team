@@ -51,7 +51,8 @@ RULES = """매장 도구는 시연 자료에만 접근한다. 이 자료를 외�
 예약할 때는 ask_user의 질문에 추천 근거를 넣고 options에는 조회한 label을 그대로 넣는다.
 후보가 하나뿐이어도 보류할 선택지를 둔다. 고른 후보와 일치하는 slot_id에만 승인을 요청한다.
 가능한 후보가 없거나 거절하면 기존 예약은 유지한다. 사용자가 여전히 원할 때만 다른 조건을 제안한다.
-한 실행에서 같은 승인 도구를 두 번 요청할 수 없다. 더 할 일이 있으면 다음 대화에서 이어간다.
+한 실행에서 같은 승인 도구를 두 번 요청할 수 없다. 요청한 계획에 다음 방문이 남아 있다면
+확정한 종료 시각과 이동 시간을 반영해 제안하고 다음 대화에서 이어간다. 새 방문을 임의로 추가하지 않는다.
 예약 성공은 장부에서 확인된 값만 안내한다. 캘린더 미리보기는 실제 저장이나 알림 등록을 뜻하지 않는다."""
 
 
@@ -88,6 +89,7 @@ class VenueTools(Contract):
     draft: CalendarPlan | None = None
     draft_source: Source | None = None
     previous: Source | None = None
+    previous_run_id: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     receipt: Reservation | None = Field(default=None, exclude_if=lambda v: v is None)
 
     def restore(self, saved: "VenueTools") -> None:
@@ -95,6 +97,7 @@ class VenueTools(Contract):
         if (
             saved.round_id != self.round_id
             or saved.previous != self.previous
+            or saved.previous_run_id != self.previous_run_id
             or saved.chat_only != self.chat_only
         ):
             raise ActionConflict("저장한 매장 조회 범위가 다릅니다.")
@@ -322,11 +325,13 @@ class VenueTools(Contract):
         if self.draft and self.draft_source:
             await book.remember(self.draft_source, run_id, mode, now, self.draft)
             return self.draft, False
-        if not approval and not self.receipt and self.previous:
+        if not approval and not self.receipt and self.previous and self.previous_run_id:
             # 예약을 조회하고 요청 조건을 조율한 대화에서도 검증한 원본만 이어간다.
             if rows := self.confirmed.get(event_ref(self.previous)):
                 try:
-                    await book.remember(self.previous, run_id, mode, now, checked_rows=rows)
+                    await book.carry_over(
+                        self.previous_run_id, run_id, self.previous, rows, mode, now
+                    )
                 except (Changed, ResourceReadError, DatabaseError, TimeoutError, ConnectionError):
                     return None, False
                 return None, True
