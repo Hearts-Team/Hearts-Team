@@ -116,7 +116,7 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 
 2. `.env`에 `RUNTIME_DATABASE_URL=postgresql://hearts_runtime:<비밀번호>@<주소>/agent`를 추가합니다. 공용 서버의 주소는 `db`, 로컬은 `127.0.0.1:5433`입니다.
 3. 공용 서버는 [DB 변경 순서](../migrations/README.md)에 따라 `0005_device_claims`까지 적용하고 `public.proactivity_*` 6개 표에 실행 계정의 읽기와 쓰기를 허용합니다.
-4. 서버를 시작하면 LangGraph가 `runtime` 스키마에 테이블을 만들고 갱신합니다. Alembic으로 관리하지 않습니다.
+4. 서버를 시작하면 LangGraph가 `runtime` 스키마에 테이블을 만들고 갱신합니다. 일정 변경의 중복을 막는 [`runtime.operation_store`](runtime-actions.md#memory)도 같은 계정이 이때 만듭니다. Alembic으로 관리하지 않으며 직접 만들거나 권한을 줄 필요가 없습니다.
 
 - 저장하는 값에는 대화, 도구 결과, 전화번호와 통화 요약이 포함됩니다. 실행 상태는 실행이 끝나면 지우고, 통화 기록은 마지막 변경 후 2시간이 지나면 조회할 수 없고 다음 정리 때 삭제합니다. `HEARTS_MEMORY=1`이면 사용자가 말한 기억도 저장하며, 사용자가 잊어 달라고 하거나 [목록에서 지우거나](interfaces.md#저장된-기억-보기-고치기-지우기) 유효 기간이 끝날 때까지 남습니다. 개별 삭제 시에는 [삭제 표시](privacy.md#기억)가 남습니다. 기간이 끝난 기억은 즉시 조회에서 제외하고 아래 주기에 따라 삭제합니다.
 - [RuntimeStore](../app/runtime/checkpoint.py)는 마지막 쓰기부터 2시간이 지난 실행·통화를 조회와 복원에서 제외합니다. 읽어도 기한은 연장되지 않습니다. 복원 대기 중 만료될 수 있으므로 실행 자리를 받은 뒤 다시 확인합니다. 통화는 별도 기록의 만료 시각을 따릅니다. 서버를 시작할 때 기존 실행과 통화 기록도 마지막 저장 후 2시간 이내로 기한을 줄입니다. 이미 만료된 기록은 되살리지 않습니다.

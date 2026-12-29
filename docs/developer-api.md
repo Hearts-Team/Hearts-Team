@@ -123,7 +123,7 @@ with hearts_client() as client:
 1. 항목마다 UUID를 발급해 `PUT /api/calendar/events/{event_id}`에 `title`과 `window` 또는 `deadline`을 보냅니다. `window`는 `start`와 `end`, `deadline`은 시각 하나입니다. 모든 시각에 시간대를 명시하세요.
 2. 문의가 필요한 경우에만 `inquiry`에 수신처 이름 `destination`, 발신 가능한 국내 번호 `phone_number`, 시간순으로 겹치지 않는 희망 구간 `windows` 1~6개를 넣습니다. 저장 후 [등록한 기기에서 알림을 전송](notification-contracts.md#앱과-서버의-http-약속)합니다. 발신은 제안 확인 후 사용자 승인이 필요합니다.
 3. `GET /api/calendar/events?start=2034-04-15T15:00:00Z&end=2034-04-16T15:00:00Z`는 해당 구간과 겹치는 일정과 구간 내 마감을 돌려줍니다. 그날의 항목이 없으면 빈 목록, DB에 연결할 수 없으면 503입니다.
-4. `GET /api/calendar/events/{event_id}`에서 받은 `revision`을 수정 시 `expected_revision`으로 본문에 추가해 전체 항목을 다시 보냅니다. 삭제 시에는 `DELETE /api/calendar/events/{event_id}?revision=...`을 사용합니다. 409이면 최신 원본을 다시 읽으세요. 삭제한 ID를 새 항목에 재사용하지 마세요.
+4. `GET /api/calendar/events/{event_id}`에서 받은 `revision`을 수정 시 `expected_revision`으로 본문에 추가해 전체 항목을 다시 보냅니다. 삭제 시에는 `DELETE /api/calendar/events/{event_id}?revision=...`을 사용합니다. 409이면 최신 원본을 다시 읽으세요. 사용자가 승인한 [예약 변경 전화](kat-calls.md#시험-번호에만-예약-확정하기)가 확정되면 서버가 시작과 종료를 옮기며 버전도 바뀝니다. 삭제한 ID를 새 항목에 재사용하지 마세요.
 
 ```json
 {

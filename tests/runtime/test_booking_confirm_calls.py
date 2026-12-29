@@ -1,5 +1,6 @@
 """허용한 시험 번호에만 예약을 확정하는 경로. 승인부터 결과까지 실제 PostgreSQL과 가상 KAT로 잇는다."""
 
+import asyncio
 import json
 import time
 from dataclasses import replace
@@ -9,14 +10,18 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
+from psycopg import OperationalError
 
 from app import playground
 from app.integration.connectors.kat import KatClient
+from app.interaction import phone
+from app.interaction.inquiry import InquiryResources
+from app.memory.idempotency import PersistentOperationStore
 from app.runtime.router import BOOKING_HEADER
 from tests.interaction.test_phone import sample_report
 
 from .api_helpers import issue, shared_client, wait_for_run
-from .openai_helpers import message, response
+from .openai_helpers import call, message, response
 from .run_helpers import until
 from .test_booking_inquiries import (
     NUMBER,
@@ -115,10 +120,28 @@ class Visit:
             kat.state = "COMPLETED"
         return self.client.post("/kat/result", headers=headers, json=body).status_code
 
+    def dialled(self, kat):
+        self.client.portal.call(until, lambda: bool(kat.dials))
+
+    def moved_to(self, slot):
+        """시작과 종료만 바뀌고 제목과 문의처는 그대로인지 확인한다."""
+        entry = self.entry()
+        times = {key: datetime.fromisoformat(entry["window"][key]) for key in ("start", "end")}
+        same = {key: entry[key] for key in ("title", "inquiry", "event_id")}
+        assert same == {key: self.saved[key] for key in same}
+        assert entry["revision"] != self.saved["revision"]
+        return times == {key: datetime.fromisoformat(slot[key]) for key in ("start", "end")}
+
 
 def _finish(api):
     # 발신을 접수한 뒤 남은 일을 정리하는 모델 호출 한 번
     api[1].append(response(message("확정 결과를 기다립니다.")))
+
+
+def _move(api, slot):
+    # 확정 보고를 읽은 모델이 일정 반영을 요청하고 결과를 정리한다.
+    api[1].append(response(call("update_booking_calendar", start=slot["start"], end=slot["end"])))
+    _finish(api)
 
 
 @pytest.mark.parametrize("deadline", [False, True], ids=["reschedule", "new-booking"])
@@ -126,31 +149,47 @@ def test_listed_number_is_confirmed_once_and_reported_back(
     proxy, live, kat, api, listed, route, deadline
 ):
     sink = live[0]
-    _finish(api)
     with shared_client(proxy) as client:
         visit = Visit(client, deadline=deadline)
         approval = visit.view["approval"]
+        window = approval["allowed_windows"][0]
         # 모델에게 묻지 않고 두 선택과 희망 시간 전부를 함께 보여 준다.
         assert not api[0] and not kat.events
         assert visit.view["allowed_options"] == BOTH
         assert len(approval["allowed_windows"]) == 2
-        assert approval["calendar_effect"] == "none" and approval["disclosure_fields"] == []
+        assert approval["disclosure_fields"] == []
         assert NUMBER not in json.dumps(visit.view)
         dial_before = datetime.fromisoformat(visit.view["dial_before"])
         confirm_before = datetime.fromisoformat(visit.view["confirm_before"])
         assert confirm_before - dial_before == timedelta(minutes=5)
         if deadline:
+            assert approval["calendar_effect"] == "none"
+            assert visit.view.get("calendar_before") is None
             assert visit.view.get("duration_minutes") is None
             assert "허용 시간 안에 시작하는 신규 예약" in approval["objective"]
+            _finish(api)
         else:
+            assert approval["calendar_effect"] == "update"
+            calendar_before = datetime.fromisoformat(visit.view["calendar_before"])
+            assert calendar_before - confirm_before == timedelta(minutes=2)
             assert visit.view["duration_minutes"] == 30
             assert "30분 전체가 허용 시간 안에 들면" in approval["objective"]
             assert "기존 예약 시각을 알립니다" in approval["objective"]
-            assert "캘린더 일정은 바꾸지 않습니다." in approval["objective"]
+            assert "변경이 확인되면 기존 일정 한 건도 옮깁니다." in approval["objective"]
+            _move(api, window)
 
         assert visit.approve().status_code == 200
-        first = visit.outcome("UNKNOWN")
-        assert first["booking_result"]["summary"] == "예약 처리 결과를 확인하지 못했어요."
+        visit.dialled(kat)
+        if deadline:
+            first = visit.outcome("UNKNOWN")
+            assert first["booking_result"]["summary"] == "예약 처리 결과를 확인하지 못했어요."
+        else:
+            # 통화하는 동안에는 끝났다고 하지 않고, 실행 자리와 일정도 그대로 둔다.
+            time.sleep(0.5)
+            view = client.get(visit.path, headers=visit.owner).raise_for_status().json()
+            assert view["status"] == "running" and not view.get("booking_result")
+            (run,) = client.app_state["checks"].runs.values()
+            assert not run.active and visit.entry() == visit.saved
         (dial,) = kat.dials
         assert dial["destination"] == NUMBER and dial["record"] is False
         assert "확정된 것이 맞습니까?" in kat.agents[0]["prompt"]
@@ -169,21 +208,22 @@ def test_listed_number_is_confirmed_once_and_reported_back(
             assert visit.report(kat) == 200
         done = visit.outcome("CONFIRMED")
         assert done["status"] == "completed"
-        assert done["result_version"] == first["result_version"] + 1
         booked = done["booking_result"]
-        window = approval["allowed_windows"][0]
         assert datetime.fromisoformat(booked["confirmed_start"]) == datetime.fromisoformat(
             window["start"]
         )
         if deadline:
+            assert done["result_version"] == first["result_version"] + 1
             assert booked.get("confirmed_end") is None
+            assert booked["calendar"] == "not_requested"
+            assert visit.entry() == visit.saved
         else:
-            assert datetime.fromisoformat(booked["confirmed_end"]) == datetime.fromisoformat(
-                window["end"]
-            )
-            assert booked["summary"].endswith("캘린더 일정은 바꾸지 않았어요.")
-        assert booked["calendar"] == "not_requested"
-        assert visit.entry() == visit.saved
+            # 결과는 처음부터 한 번만 알린다. 미확인을 먼저 알리고 고치지 않는다.
+            assert done["result_version"] == 1
+            assert booked["calendar"] == "updated"
+            assert booked["summary"].endswith("캘린더에도 같은 시간으로 표시돼요.")
+            assert visit.moved_to(window)
+        assert "도예" not in json.dumps(api[0], ensure_ascii=False)
         client.portal.call(until, lambda: sink.messages.count(("result", visit.path[10:])) >= 1)
 
         # 확정한 일은 다시 제안하지 않고 다시 전화하지도 않는다.
@@ -200,13 +240,10 @@ def test_confirmation_outside_the_approval_is_kept_but_not_told_as_done(proxy, k
     with shared_client(proxy) as client:
         visit = Visit(client)
         visit.approve().raise_for_status()
-        first = visit.outcome("UNKNOWN")
+        visit.dialled(kat)
         outside = (datetime.now(KST) + timedelta(days=3)).replace(microsecond=0)
         assert visit.report(kat, start=outside.isoformat()) == 200
-        deadline = time.monotonic() + 10
-        while (latest := visit.outcome("UNKNOWN"))["result_version"] == first["result_version"]:
-            assert time.monotonic() < deadline
-            time.sleep(0.05)
+        latest = visit.outcome("UNKNOWN")
         summary = latest["booking_result"]["summary"]
         assert "예약을 옮겼다고 연락받았어요. 승인한 시간대를 벗어났어요." in summary
         assert summary.endswith("예약처에 확인해 주세요.") and latest["status"] == "failed"
@@ -277,8 +314,9 @@ def test_report_after_restart_finishes_the_same_call(proxy, kat, api, listed):
     with shared_client(proxy) as client:
         visit = Visit(client)
         visit.approve().raise_for_status()
-        visit.outcome("UNKNOWN")
-        # 서버가 내려가기 직전에 보고만 저장된다. 결과로 옮기는 일은 다음 서버가 한다.
+        visit.dialled(kat)
+        time.sleep(0.5)
+        # 통화 중에 서버가 내려가기 직전 보고만 저장된다. 결과로 옮기는 일은 다음 서버가 한다.
         slot = datetime.fromisoformat(visit.view["approval"]["allowed_windows"][1]["start"])
         start = slot.astimezone(KST).isoformat()
         assert visit.report(kat, finished=False, start=start) == 200
@@ -287,7 +325,87 @@ def test_report_after_restart_finishes_the_same_call(proxy, kat, api, listed):
         visit.client = client
         done = visit.outcome("CONFIRMED")
         assert datetime.fromisoformat(done["booking_result"]["confirmed_start"]) == slot
+        # 다시 기다리지 않으므로 일정은 옮기지 않고, 옮기지 않았다고 알린다.
+        assert done["booking_result"]["calendar"] == "failed"
+        assert done["message"].endswith("캘린더 수정 요청을 보내지 않았어요.")
+        assert visit.entry() == visit.saved
         assert len(kat.dials) == 1
+
+
+def test_restart_after_the_write_checks_the_entry_instead_of_writing_again(
+    proxy, kat, api, listed, monkeypatch
+):
+    write = InquiryResources.update_guarded
+    sent = []
+
+    async def stuck(self, action, **kwargs):
+        reply = await write(self, action, **kwargs)
+        sent.append(reply.dispatch)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(InquiryResources, "update_guarded", stuck)
+    with shared_client(proxy) as client:
+        visit = Visit(client)
+        slot = visit.view["approval"]["allowed_windows"][0]
+        _move(api, slot)
+        visit.approve().raise_for_status()
+        visit.dialled(kat)
+        assert visit.report(kat) == 200
+        client.portal.call(until, lambda: bool(sent))
+    with shared_client(proxy) as client:
+        visit.client = client
+        done = visit.outcome("CONFIRMED")
+        assert done["booking_result"]["calendar"] == "updated" and done["status"] == "completed"
+        assert visit.moved_to(slot)
+        assert sent == ["sent"] and len(kat.dials) == 1
+
+
+def test_entry_edited_during_the_call_is_left_alone(proxy, kat, api, listed):
+    with shared_client(proxy) as client:
+        visit = Visit(client)
+        _move(api, visit.view["approval"]["allowed_windows"][0])
+        visit.approve().raise_for_status()
+        visit.dialled(kat)
+        change = visit.plan | {
+            "title": "직접 고친 수업",
+            "expected_revision": visit.saved["revision"],
+        }
+        edited = client.put(visit.uri, headers=visit.owner, json=change).raise_for_status().json()
+        assert visit.report(kat) == 200
+        done = visit.outcome("CONFIRMED")
+        assert done["status"] == "partial_failed"
+        assert done["booking_result"]["calendar"] == "failed"
+        assert done["message"].endswith("캘린더 수정 요청을 보내지 않았어요.")
+        assert visit.entry() == edited and len(kat.dials) == 1
+
+
+@pytest.mark.parametrize("state", ["COMPLETED", "NO_ANSWER"])
+def test_call_without_a_report_ends_as_unknown(proxy, kat, api, listed, monkeypatch, state):
+    monkeypatch.setattr(phone, "RESULT_GRACE_SECONDS", 0.1)
+    _finish(api)
+    with shared_client(proxy) as client:
+        visit = Visit(client)
+        visit.approve().raise_for_status()
+        visit.dialled(kat)
+        kat.state = state
+        done = visit.outcome("UNKNOWN")
+        assert done["status"] == "failed"
+        assert done["message"] == "예약 처리 결과를 확인하지 못했어요."
+        assert visit.entry() == visit.saved and len(kat.dials) == 1
+
+
+def test_server_starts_and_promises_no_calendar_without_the_operation_store(
+    proxy, kat, api, listed, monkeypatch
+):
+    async def denied(self):
+        raise OperationalError("비공개 원문")
+
+    monkeypatch.setattr(PersistentOperationStore, "setup", denied)
+    with shared_client(proxy) as client:
+        visit = Visit(client)
+        assert visit.view["allowed_options"] == BOTH
+        assert visit.view["approval"]["calendar_effect"] == "none"
+        assert "캘린더 일정은 바꾸지 않습니다." in visit.view["approval"]["objective"]
 
 
 @pytest.mark.parametrize("numbers", ["", "02-000-0001"], ids=["empty", "other-number"])

@@ -86,7 +86,7 @@
 
 ## Memory
 
-[PersistentOperationStore](../app/memory/idempotency.py)는 PostgreSQL에 실행권과 결과를 보존합니다. 테스트에서 `AsyncConnectionPool`을 전달한 뒤 `await store.setup()`으로 준비합니다. `delete_expired()`는 마지막으로 바뀐 지 하루가 지난 기록을 지웁니다. 실행과 재조회가 끝나는 2시간보다 길어 같은 변경을 다시 선점하게 하지 않습니다. 기본 서버에는 연결하지 않았습니다. [FakeOperationStore](../mocks/memory.py)는 한 이벤트 루프에서만 쓰는 대역입니다.
+[PersistentOperationStore](../app/memory/idempotency.py)는 PostgreSQL에 실행권과 결과를 보존합니다. 테스트에서 `AsyncConnectionPool`을 전달한 뒤 `await store.setup()`으로 준비합니다. `delete_expired()`는 마지막으로 바뀐 지 하루가 지난 기록을 지웁니다. 실행과 재조회가 끝나는 2시간보다 길어 같은 변경을 다시 선점하게 하지 않습니다. 공용 서버는 [예약 확정 뒤 본인 일정을 옮길 때](kat-calls.md#시험-번호에만-예약-확정하기) 사용하고 시작할 때 `setup()`으로 표를 준비합니다. 준비하지 못하면 일정 반영을 약속하지 않고 나머지 기능은 그대로 시작합니다. [FakeOperationStore](../mocks/memory.py)는 한 이벤트 루프에서만 쓰는 대역입니다.
 
 ```python
 from app.contracts import Action, ToolResult, Verification

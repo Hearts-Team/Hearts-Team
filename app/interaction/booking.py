@@ -17,6 +17,7 @@ from psycopg import Error as PsycopgError
 from pydantic import BaseModel
 
 from app.contracts import (
+    Action,
     CalendarSnapshot,
     DeviceRegistration,
     Event,
@@ -38,6 +39,7 @@ from app.core.config import (
 )
 from app.core.database import booking_database
 from app.integration.agenda import Agenda, account_id
+from app.memory.idempotency import PersistentOperationStore
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
 from app.proactivity.reasoning import Proposals
 from app.runtime.check_delivery import DeliveryProviders
@@ -149,9 +151,11 @@ class Booking:
         store: BookingStore,
         outbox: BookingOutbox,
         phone: PhoneService | None,
+        operations: PersistentOperationStore | None,
     ):
         self.storage, self.store, self.outbox = storage, store, outbox
         self.phone = phone
+        self.operations = operations
         self.proposals = Proposals(self.store, now=now)
         self.registry = ProposalRegistry()
         self._phones: WeakValueDictionary[tuple[Scope, str], KatBookingPhone] = (
@@ -164,7 +168,9 @@ class Booking:
             register=self._register,
             now=now,
             model_mode=default_mode(),
-            execution=ExecutionProviders(bind=self._bind, ready=self._ready),
+            execution=ExecutionProviders(
+                store=operations, bind=self._bind, ready=self._ready, wait_report=self._wait_report
+            ),
             delivery=DeliveryProviders.with_store(handoff=outbox, store=store),
         )
 
@@ -194,6 +200,10 @@ class Booking:
             and phone.resources.authorize(action, resource_id, target)
         )
 
+    async def _wait_report(self, action: Action) -> None:
+        if self.phone:
+            await self.phone.wait_report(action.operation_id)
+
     async def _source(self, owner: Scope, proposal_id: UUID) -> InquiryResources:
         try:
             rows = await asyncio.to_thread(self.store.sources, owner, proposal_id=proposal_id)
@@ -210,6 +220,7 @@ class Booking:
             row.conflict_event_id,
             row.conflict_revision,
             now,
+            lambda: self.storage.evidence_changed(owner),
         )
 
     async def _load(self, owner: Scope, proposal_id: UUID) -> CheckInputs:
@@ -228,6 +239,8 @@ class Booking:
                 numbers = frozenset({item.inquiry.phone_number})
                 if self.phone and numbers <= self.phone.client.settings.confirm_numbers:
                     resources.allow_confirm()
+                    if self.operations:
+                        resources.allow_calendar()
                 # 여러 희망 시간 중 겹치지 않는 하나만 남은 경우는 단일 문의가 아니다.
                 single_window = (
                     len(item.inquiry.windows) == 1
@@ -393,6 +406,8 @@ class Booking:
             try:
                 await self.review_due()
                 await asyncio.to_thread(self.store.cleanup)
+                if self.operations:
+                    await self.operations.delete_expired()
             except _REVIEW_ERRORS:
                 logger.warning("예약 알림 저장소를 확인하지 못했습니다.")
             await asyncio.sleep(30)
@@ -415,13 +430,22 @@ async def running(storage: Storage, phone: PhoneService | None):
             )
             yield None
             return
+        # LangGraph 표와 같은 계정이 같은 스키마에 만든다. 실패해도 문의와 확정 전화는 계속한다.
+        operations = PersistentOperationStore(storage.store.conn)
+        try:
+            await operations.setup()
+        except (PsycopgError, TimeoutError):
+            logger.error(
+                "일정 실행권 저장소를 열 수 없습니다. 예약을 확정해도 일정은 옮기지 않습니다."
+            )
+            operations = None
         senders = {}
         for platform, sender_type in (("ios", APNs), ("android", FCM)):
             if sender := sender_type.from_env():
                 senders[platform] = sender
                 stack.push_async_callback(sender.close)
         outbox = BookingOutbox(store, engine, senders)
-        booking = Booking(storage, store, outbox, phone)
+        booking = Booking(storage, store, outbox, phone, operations)
         outbox.current = booking.current
         yield booking
 
