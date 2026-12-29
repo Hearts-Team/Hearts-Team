@@ -37,7 +37,9 @@ COPY --link --from=python-deps /service/ /service/
 
 FROM dependencies AS api
 COPY app/ ./app/
-RUN .venv/bin/python -m compileall -q app
+COPY tools/android_demo.py ./tools/
+ENV PATH="/service/.venv/bin:$PATH"
+RUN python -m compileall -q app tools
 USER 10001:10001
 EXPOSE 8000
 CMD ["/service/.venv/bin/uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
