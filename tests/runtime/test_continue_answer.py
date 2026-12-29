@@ -1,6 +1,7 @@
 """앞의 답에 이어 말한 실행이 앞말을 받는지, 받으면 안 될 때 빠지는지 확인한다. 실제 모델은 부르지 않는다."""
 
 import asyncio
+from dataclasses import replace
 from datetime import timedelta
 from uuid import uuid4
 
@@ -9,6 +10,7 @@ from langchain_core.messages import AIMessage
 
 from app.contracts import Memory
 from app.core.config import CLARIFICATION_TTL
+from app.core.run_access import RunAccess, bind_access
 from app.memory import conversation
 from app.memory.store import MemoryStore
 from app.runtime import checkpoint, runs
@@ -63,6 +65,30 @@ def test_yes_continues_the_offer_but_still_needs_approval(monkeypatch):
         assert len(bank.sent) == 1
 
     converse(monkeypatch, model, scenario, bank.spec())
+
+
+@pytest.mark.parametrize("same_key", [True, False])
+def test_previous_visit_and_exchange_require_the_original_key(monkeypatch, same_key):
+    owner = new_scope()
+    first_key, next_key = (RunAccess(key_id=uuid4(), scope=owner) for _ in range(2))
+    model = script(OFFER, "무엇을 도와드릴까요?")
+    visit = (uuid4(), "가상매장 13:00")
+
+    async def active_key(access):
+        return access in (first_key, next_key)
+
+    async def scenario(client, active):
+        with bind_access(first_key, active_key):
+            first = await send(client, active, ASK)
+        monkeypatch.setattr(first, "suggested_visit", lambda: visit)
+        with bind_access(first_key if same_key else next_key, active_key):
+            second = await send(client, active, "응", first)
+        assert second._prior_visit == (visit if same_key else None)
+        expected = [("human", ASK), ("ai", OFFER)] if same_key else []
+        assert texts(model) == [*expected, ("human", "응")]
+
+    storage = replace(checkpoint.memory_storage(), verify_access=active_key)
+    converse(monkeypatch, model, scenario, owner=owner, storage=storage)
 
 
 def test_without_previous_run_id_the_request_is_unchanged(monkeypatch):
