@@ -382,6 +382,18 @@ class Store:
         with self._engine.begin() as conn:
             return conn.execute(change.values(resolved_at=self._now())).rowcount == 1
 
+    def expire_proposal(self, scope: Scope, proposal_id: UUID) -> None:
+        """더 답할 수 없게 지금 닫는다. 해결된 것은 아니므로 같은 일을 다시 제안할 수 있다."""
+        now = self._now()
+        change = proposals.update().where(
+            _owned(proposals, scope),
+            proposals.c.proposal_id == proposal_id,
+            proposals.c.resolved_at.is_(None),
+            proposals.c.expires_at > now,
+        )
+        with self._turn(scope) as conn:
+            conn.execute(change.values(expires_at=now))
+
     def problem(self, scope: Scope, proposal_id: UUID) -> list[ProposalRecord]:
         """이 제안과 같은 일에 대한 제안 모두. 마지막 것이 지금의 제안이다. 없으면 비어 있다."""
         with self._engine.connect() as conn:
