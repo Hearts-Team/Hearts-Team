@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from tools.work_log import storage
+from tools.work_log import records, storage
 
 START = 1_800_000_000_000_000
 OPENING = {
@@ -38,6 +38,50 @@ def set_clock(monkeypatch, micros):
 def test_missing_store_reads_empty_without_creating_it(root):
     assert storage.read(root) == []
     assert not root.parent.exists()
+
+
+def test_size_is_the_whole_ledger_and_unknown_without_one(root):
+    assert storage.size(root) is None
+    assert not root.parent.exists()
+    storage.record(root, 1, OPENING)
+    ledger = root / "ledger.json"
+    assert storage.size(root) == len(ledger.read_bytes())
+    ledger.chmod(0o640)
+    with pytest.raises(OSError):
+        storage.size(root)
+    ledger.unlink()
+    assert storage.size(root) is None
+
+
+def test_signal_totals_out_of_range_are_refused_before_saving(root):
+    def run(number):
+        role = dict.fromkeys(
+            ("retries", "output_tokens", "cache_read_tokens", "cache_write_tokens", "wait_us"), 0
+        )
+        role |= {"requests": 1, "input_tokens": 2**62, "sdk_us": None}
+        return {
+            "event": number,
+            "kind": "run",
+            "run": number,
+            "total_requests": 1,
+            "ledger_requests": 1,
+            "retries": 0,
+            "input_tokens": 2**62,
+            "output_tokens": 0,
+            "estimated_nano_usd": None,
+            "duration_us": None,
+            "signals": {"roles": {"main": role}, "stages": {}, "counters": {}},
+        }
+
+    storage.record(root, 1, OPENING | {"group": "development"})
+    assert storage.record(root, 1, run(1))
+    before = (root / "ledger.json").read_bytes()
+    with pytest.raises(ValueError):
+        storage.record(root, 1, run(2))
+    assert (root / "ledger.json").read_bytes() == before
+    (item,) = storage.read(root)
+    roles = records.summarize(item)["facts"]["signals"]["roles"]
+    assert roles["main"]["input_tokens"] == 2**62
 
 
 def test_new_store_is_private(root, ledger):
@@ -93,6 +137,41 @@ def test_retry_with_automatic_time_keeps_the_first_time(root, monkeypatch):
         with pytest.raises(ValueError):
             storage.record(root, 1, data)
     assert storage.read(root) == before
+
+
+def test_timer_retry_keeps_the_first_automatic_times(root, ledger, monkeypatch):
+    focus = {"event": 1, "kind": "focus", "activity": "edit"}
+    pause = {"event": 2, "kind": "pause", "span": 1}
+    confirm = {"event": 3, "kind": "confirm", "span": 1, "minutes": None, "phase": None}
+    set_clock(monkeypatch, START + 10)
+    assert storage.record(root, 1, focus)
+    set_clock(monkeypatch, START + 50)
+    assert not storage.record(root, 1, focus)
+    assert storage.record_many(root, 1, [focus, pause])
+    set_clock(monkeypatch, START + 90)
+    assert not storage.record_many(root, 1, [pause, focus])
+    assert not storage.record(root, 1, focus | {"at_us": START + 10})
+    assert storage.record(root, 1, confirm)
+    assert not storage.record(root, 1, confirm)
+
+    assert storage.read(root)[0]["events"] == [
+        focus | {"at_us": START + 10},
+        pause | {"at_us": START + 50},
+        confirm,
+    ]
+    before = ledger.read_bytes()
+    for data in (
+        focus | {"at_us": START + 11},
+        focus | {"activity": "fix"},
+        focus | {"at_us": None},
+        pause | {"at_us": START + 90},
+        confirm | {"minutes": 1},
+        {"event": 4, "kind": "confirm", "span": 1, "minutes": 1, "phase": None},
+        {"event": 4, "kind": ["focus"], "activity": "edit"},
+    ):
+        with pytest.raises(ValueError):
+            storage.record(root, 1, data)
+    assert ledger.read_bytes() == before
 
 
 @pytest.mark.parametrize("changed", [{"passed": False}, {"passed": 1}, {"event": True}])

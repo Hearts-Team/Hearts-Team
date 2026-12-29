@@ -2,7 +2,14 @@
 
 import pytest
 
-from app.integration.notice_text import MAX_PLAIN, names_a_plan, prepare, says_cancelled
+from app.integration.notice_text import (
+    MAX_PLAIN,
+    asks_rebooking,
+    names_a_plan,
+    prepare,
+    says_booked,
+    says_cancelled,
+)
 
 
 @pytest.mark.parametrize(
@@ -44,6 +51,11 @@ from app.integration.notice_text import MAX_PLAIN, names_a_plan, prepare, says_c
         "본인인증 12월 31일까지 완료하세요",
         "비밀번호 12-31까지 변경하세요",
         "1월 10일 15시 치과 예약입니다. 예약번호 K7M2Q9",
+        # 며칠 남았는지나 기간만 말해도 기한이다.
+        "건강검진 신청이 하루 남았습니다",
+        "건강검진 신청이 하루 앞으로 다가왔습니다",
+        "건강검진 D-1",
+        "건강검진을 연내에 받으세요",
     ],
 )
 def test_what_is_needed_to_read_the_message_stays(text):
@@ -185,6 +197,7 @@ def test_the_whole_password_is_removed(text, sent):
         "[광고]내일까지",
         "(광고 ) 내일까지",
         "잘 지내? 언제 밥 먹자",
+        "하루 전에 봤어. 남은 하루 잘 보내",
         "문의 02-000-0000",
     ],
 )
@@ -251,6 +264,53 @@ def test_only_a_finished_cancellation_counts():
         "예약이 확정되었습니다",
     ):
         assert not says_cancelled(text), text
+
+
+def test_a_visit_to_book_again_is_noticed():
+    for text in (
+        "건강검진 예약이 취소되었습니다. 12/31까지 다시 예약하세요",
+        "의료진 휴진으로 12/31까지 재예약 부탁드립니다",
+        "장비 고장으로 진료가 어렵습니다. 12/31까지 다시 날짜를 잡아 주세요",
+        "예약하신 12/30 10시 진료가 어렵게 되어 12/31까지 다시 예약해 주시기 바랍니다",
+    ):
+        assert asks_rebooking(text), text
+    for text in (
+        "건강검진 기한은 12/31까지입니다",
+        "현재 예약하신 건강검진은 12/30 10시입니다. 기한은 12/31까지",
+        "예약을 취소하시려면 전날까지 연락 주세요",
+        "예약이 확정되었습니다. 12/30 10시. 재예약은 앱에서 가능합니다",
+        "예약이 확정되었습니다. 다시 예약하시려면 전화 주세요",
+    ):
+        assert not asks_rebooking(text), text
+
+
+def test_only_a_fixed_booking_counts():
+    for text in (
+        "건강검진 예약이 12월 31일 10시 30분으로 확정되었습니다. 검진 기한은 12월 31일까지입니다",
+        "[예약확정] 건강검진 12/31 10:30, 기한 12/31까지",
+        "예약 완료 12/31 10:30 건강검진. 기한 12/31까지",
+        "예약이 12.31(목) 10:30으로 확정됐습니다. 기한 12.31까지",
+        "건강검진 예약을 12/31 10시 30분으로 변경했습니다. 기한 12/31까지",
+        "내일(12/31) 10시 30분 건강검진 예약일입니다. 기한 12/31까지",
+        "예약하신 건강검진은 12/31 10:30입니다. 기한 12/31까지",
+    ):
+        assert says_booked(text), text
+    for text in (
+        # 접수 기간의 시작과 끝이다.
+        "수강신청 12월 30일 10시 ~ 12월 31일 18시",
+        "예약 접수 기간 12/30 10:00 ~ 12/31 18:00",
+        "예약이 시작되었습니다. 12/30 10시 ~ 12/31 18시",
+        # 아직 하지 않은 일이다.
+        "예약 완료 후 12/31까지 입금해 주세요. 12/30 10시 오픈",
+        "예약 확정은 12/31까지 입금해야 합니다. 12/30 10시 오픈",
+        "예약이 확정되면 문자가 갑니다. 12/30 10시 ~ 12/31 18시 접수",
+        "예약일을 선택하세요. 12/30 10시 ~ 12/31 18시",
+        "예약했어요? 12/31까지",
+        # 다시 잡아야 하는 일이다.
+        "12/30 10시 예약이 취소되었습니다. 12/31까지 다시 예약하세요",
+        "예약하신 12/30 10시 진료가 어렵게 되어 12/31까지 다시 예약해 주시기 바랍니다",
+    ):
+        assert not says_booked(text), text
 
 
 def test_only_news_about_the_plan_is_tied_to_it_by_name():
