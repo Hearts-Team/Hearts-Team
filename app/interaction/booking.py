@@ -51,7 +51,6 @@ from app.integration.notices import read_notice
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
 from app.proactivity.reasoning import Proposals
 from app.proactivity.state import _same_deadline, same_name
-from app.proactivity.watch import POSSIBLE_LENGTH
 from app.runtime.check_delivery import DeliveryProviders
 from app.runtime.check_execution import ExecutionProviders
 from app.runtime.check_registry import ProposalRegistry
@@ -370,15 +369,9 @@ class Booking:
                 if not await self._resources(owner, row, receipt).current():
                     return False
             elif row.conflict_event_id:
+                # 겹친 일정을 그사이 옮기거나 지웠으면 더 알리지 않는다.
                 item = await Agenda(self.storage.store, owner).get(UUID(row.conflict_event_id))
-                start = receipt.periods.facts.starts_at
-                # 겹친 일정을 멀리 옮기거나 지웠으면 더 알리지 않는다. 이름을 바꾸거나 조금 옮겨 아직
-                # 겹치면 계속 보여 준다. 숨기면 이미 알린 일로 남아 다음 문자에서도 알리지 못한다.
-                if not (
-                    item.window
-                    and item.window.start < start + POSSIBLE_LENGTH
-                    and start < item.window.end
-                ):
+                if str(item.revision) != row.conflict_revision:
                     return False
             evidence = await self.proposals.inspect(owner, proposal_id)
             return evidence.state == "active" and evidence.hold_state == "clear"
@@ -386,6 +379,20 @@ class Booking:
             if exc.code in ("not_found", "revoked"):
                 return False
             raise
+
+    async def _close_stale(self, owner: Scope) -> None:
+        """겹친 일정이 바뀌어 숨은 글 제안을 닫는다. 남겨 두면 다음 문자가 알린 새 충돌까지 막는다.
+
+        문의할 수 있는 제안은 진행 중인 전화가 있을 수 있어 건드리지 않는다.
+        """
+        for record in await asyncio.to_thread(self.store.open_proposals, owner):
+            number = record.proposal.proposal_id
+            try:
+                _, receipt = await self._row(owner, number)
+            except ProposalNotRegistered:
+                continue
+            if not receipt.periods.windows and not await self.current(owner, number):
+                await asyncio.to_thread(self.store.expire_proposal, owner, number)
 
     async def _judge(self, owner: Scope, receipt: Receipt) -> None:
         """알림에서 뽑은 일을 본인 일정과 비교한다. 문의처를 몰라도 겹치거나 급하면 먼저 알린다."""
@@ -499,6 +506,7 @@ class Booking:
         return await _receipt(agenda, item, proposal_id, digest, receipt.occurred_at)
 
     async def _evaluate(self, owner: Scope, receipt: Receipt, *, announce: bool = True) -> None:
+        await self._close_stale(owner)
         if not receipt.periods.windows:
             return await self._judge(owner, receipt)
         # 사용자가 문의처를 더한 접수의 번호는 앞 제안의 번호다. 앞 제안을 닫아야 새 제안이 같은 일로

@@ -105,16 +105,7 @@ def test_a_message_alone_becomes_one_proposal(proxy, live, api):
         )
         assert check.status_code == 409 and "문의처" in check.text
 
-        # 겹친 일정의 이름을 바꾸고 조금 옮겨도 아직 겹치므로 계속 보여 준다.
-        near = plan | {
-            "title": "발표 연습",
-            "window": period(at - timedelta(minutes=5)),
-            "expected_revision": meeting["revision"],
-        }
-        meeting = client.put(uri, headers=owner, json=near).raise_for_status().json()
-        assert [item["proposal_id"] for item in offered(client, owner)] == [pid]
-
-        # 겹치지 않게 옮기면 더 보여 주지 않는다.
+        # 겹친 일정을 옮기면 더 보여 주지 않는다.
         later = (at + timedelta(hours=5)).isoformat(), (at + timedelta(hours=6)).isoformat()
         moved = plan | {
             "window": dict(zip(("start", "end"), later, strict=True)),
@@ -431,6 +422,47 @@ def test_a_contact_saved_halfway_is_finished_later(proxy, live, api, monkeypatch
         ready = client.put(uri, headers=owner, json=filled)
         assert ready.status_code == 200, ready.text
         assert [p["proposal_id"] for p in offered(client, owner)] == [ready.json()["proposal_id"]]
+
+
+def test_a_new_conflict_is_told_after_the_first_one_was_cleared(proxy, live, api):
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        uri, plan, meeting = put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        device, text = _device(client, owner), f"{spoken(at)} 도예 수업"
+        api[1].extend([reads("도예 수업", starts=at), judges()])
+        first = submit(client, owner, _notice(device, text)).raise_for_status().json()
+        assert len(first["proposal_ids"]) == 1
+        # 사용자가 회의를 두 시간 뒤로 옮겨 스스로 해결했다.
+        moved = plan | {
+            "window": period(at + timedelta(hours=2)),
+            "expected_revision": meeting["revision"],
+        }
+        client.put(uri, headers=owner, json=moved).raise_for_status()
+        assert offered(client, owner) == []
+        # 같은 시간에 다른 일정이 생기면 다음 문자에서 다시 알린다.
+        put_event(client, owner, "저녁 모임", at - timedelta(minutes=10))
+        api[1].extend([reads("도예 수업", starts=at), judges()])
+        later = submit(client, owner, _notice(device, text + " 안내")).raise_for_status().json()
+        assert len(later["proposal_ids"]) == 1
+        assert [p["proposal_id"] for p in offered(client, owner)] == later["proposal_ids"]
+
+
+def test_a_meeting_edited_while_it_still_overlaps_is_told_again(proxy, live, api):
+    """회의 이름만 바꿔도 숨지만, 다음 문자에서 새 이름으로 다시 알린다."""
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        uri, plan, meeting = put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        device, text = _device(client, owner), f"{spoken(at)} 도예 수업"
+        api[1].extend([reads("도예 수업", starts=at), judges()])
+        submit(client, owner, _notice(device, text)).raise_for_status()
+        renamed = plan | {"title": "발표 연습", "expected_revision": meeting["revision"]}
+        client.put(uri, headers=owner, json=renamed).raise_for_status()
+        api[1].extend([reads("도예 수업", starts=at), judges()])
+        submit(client, owner, _notice(device, text + " 안내")).raise_for_status()
+        (shown,) = offered(client, owner)
+        assert "발표 연습" in shown["message"]
 
 
 def test_an_unanswered_question_is_asked_again_later(proxy, live, api):
