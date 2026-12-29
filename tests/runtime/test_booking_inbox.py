@@ -238,7 +238,10 @@ def test_offer_without_phone_is_not_an_executable_action(proxy, live, monkeypatc
     ("label", "subject", "field"),
     [("치과 예약", "치과 예약", "starts_at"), ("건강검진 마감", "건강검진", "deadline")],
 )
-def test_ios_without_push_to_inbox(proxy, live, api, monkeypatch, label, subject, field):
+@pytest.mark.parametrize("platform", ["ios", "android"])
+def test_device_without_push_to_inbox(
+    proxy, live, api, monkeypatch, label, subject, field, platform
+):
     """The device's private excerpt is never submitted to the free-form notice reader."""
     sink, kat = live
     monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
@@ -254,11 +257,13 @@ def test_ios_without_push_to_inbox(proxy, live, api, monkeypatch, label, subject
         assert config["inbox"]["lab"] is False and config["booking"]["proposals"]
         device = str(uuid4())
         url = "/api/devices/" + device
-        client.put(url, headers=owner, json={"platform": "ios", "sequence": 1}).raise_for_status()
+        client.put(
+            url, headers=owner, json={"platform": platform, "sequence": 1}
+        ).raise_for_status()
         if field == "starts_at":
             put_event(client, owner, "팀 회의", at)
         excerpt = f"{label} {at.astimezone(ZoneInfo('Asia/Seoul')):%Y-%m-%d %H:%M}"
-        body = dict(_notice(device, excerpt), source="hearts-ios-v1.messages")
+        body = dict(_notice(device, excerpt), source=f"hearts-{platform}-v1.messages")
         for invalid in ["치과", excerpt + " 인증번호", "건강검진 마감 2030-02-30 10:30"]:
             reply = client.post(
                 "/api/notifications", headers=owner, json=dict(body, excerpt=invalid)
@@ -302,6 +307,6 @@ def test_ios_without_push_to_inbox(proxy, live, api, monkeypatch, label, subject
         assert not sink.messages and not kat.events
         client.delete(url + "?sequence=2", headers=owner).raise_for_status()
         assert (
-            client.put(url, headers=owner, json={"platform": "ios", "sequence": 1}).status_code
+            client.put(url, headers=owner, json={"platform": platform, "sequence": 1}).status_code
             == 409
         )
