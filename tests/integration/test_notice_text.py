@@ -2,7 +2,7 @@
 
 import pytest
 
-from app.integration.notice_text import prepare
+from app.integration.notice_text import MAX_PLAIN, prepare
 
 
 @pytest.mark.parametrize(
@@ -83,8 +83,16 @@ def test_a_bullet_does_not_join_the_number_next_to_it():
 
 
 def test_a_message_does_not_grow():
-    """한 글자가 여러 글자로 풀리는 기호로 채워도 처리할 글이 늘지 않는다."""
-    assert len(prepare("내일 " + "㌖" * 997)) <= 1000
+    """한 글자가 여러 글자로 풀리는 기호로 채워도 처리할 글이 한없이 늘지 않는다."""
+    assert len(prepare("내일 " + "㌖" * 997)) <= MAX_PLAIN
+    # 자르더라도 날짜의 일부만 남기지 않는다.
+    cut = prepare("내일 " + "가" * (MAX_PLAIN - 9) + " 1월 15일")
+    assert cut.endswith("가 1월")
+
+
+def test_a_symbol_that_unfolds_does_not_cut_the_end():
+    assert prepare("㈜가상도서관 반납기한 1월 15일") == "(주)가상도서관 반납기한 1월 15일"
+    assert prepare("안내… 내일 오후 3시") == "안내... 내일 오후 3시"
 
 
 def test_the_carrier_mark_is_not_part_of_the_message():

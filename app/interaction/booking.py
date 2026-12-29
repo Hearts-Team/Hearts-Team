@@ -108,34 +108,35 @@ def _text(value: str) -> str:
     return "".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
-def _same_day(item: AgendaEntry, body: IncomingNotification) -> bool:
-    at = item.window.start if item.window else item.deadline
-    return may_mean(at, body.excerpt, body.occurred_at, hour=item.window is not None)
-
-
-async def _match(agenda: Agenda, body: IncomingNotification) -> list[AgendaEntry]:
+async def _match(
+    agenda: Agenda, body: IncomingNotification
+) -> tuple[list[AgendaEntry], list[AgendaEntry]]:
+    """알림에 이름이 있는 일정과, 그 가운데 적힌 시각이 달라 글을 읽어 봐야 하는 일정."""
     if body.calendar_event_id:
         item = await agenda.get(body.calendar_event_id)
         if body.calendar_revision and body.calendar_revision != item.revision:
             raise HTTPException(409, "일정 버전이 바뀌었습니다. 최신 원본을 확인하세요.")
-        return [item]
+        return [item], []
     # 발췌에서 일정의 시간·번호를 만들어 내지 않는다. 항목 전체 이름이 분명할 때만 연결한다.
     excerpt = _text(body.excerpt)
-    matches = []
+    matches, unsure = [], []
     titles = []
     for item in await agenda.entries(after=now()):
         if not item.inquiry:
             continue
         title = _text(item.title)
-        # 이름이 같아도 알림에 적힌 때가 다르면 다른 예약이거나 옮긴 예약이다. 글을 읽어 가린다.
-        if title and title in excerpt and _same_day(item, body):
+        at = item.window.start if item.window else item.deadline
+        # 이름이 같아도 알림에 적힌 날이 다르면 다른 예약이다.
+        if title and title in excerpt and may_mean(at, body.excerpt, body.occurred_at, hour=False):
             if any(title in previous or previous in title for previous in titles):
                 raise HTTPException(
                     422, "일정을 구분할 수 없습니다. calendar_event_id를 지정하세요."
                 )
-            matches.append(item)
+            hour = item.window is not None
+            sure = may_mean(at, body.excerpt, body.occurred_at, hour=hour)
+            (matches if sure else unsure).append(item)
             titles.append(title)
-    return matches
+    return matches, unsure
 
 
 async def _registered(agenda: Agenda, facts: NotificationFacts) -> AgendaEntry | None:
@@ -551,16 +552,29 @@ class Booking:
         if notice.occurred_at > now() + timedelta(minutes=1):
             raise HTTPException(422, "알림이 도착한 시각을 확인하세요.")
         agenda = Agenda(self.storage.store, owner)
-        items = await _match(agenda, notice)
-        if not items:
-            facts = await read_notice(notice.excerpt, notice.occurred_at)
-            item = await _registered(agenda, facts) if facts else None
-            if item is None or not item.inquiry:
-                return (_reading(nid, digest, notice.occurred_at, facts),)
-            items = [item]
-        return tuple(
-            [await _receipt(agenda, item, nid, digest, notice.occurred_at) for item in items]
-        )
+
+        async def link(items: list[AgendaEntry]) -> tuple[Receipt, ...]:
+            linked = []
+            for item in items:
+                try:
+                    linked.append(await _receipt(agenda, item, nid, digest, notice.occurred_at))
+                except HTTPException as exc:
+                    # 지난 일정이거나 희망 시간이 남지 않았다. 글을 읽어 시간을 다시 묻는다.
+                    if notice.calendar_event_id or exc.status_code != 422:
+                        raise
+            return tuple(linked)
+
+        items, unsure = await _match(agenda, notice)
+        if linked := await link(items):
+            return linked
+        facts = await read_notice(notice.excerpt, notice.occurred_at)
+        item = await _registered(agenda, facts) if facts else None
+        if item and item.inquiry and (linked := await link([item])):
+            return linked
+        # 적힌 시각이 예약 시각이 아니라 진료 시간이었다. 이름과 날짜로 잇는다.
+        if (facts is None or facts.starts_at is None) and (linked := await link(unsure)):
+            return linked
+        return (_reading(nid, digest, notice.occurred_at, facts),)
 
     async def receive(
         self,
@@ -617,13 +631,19 @@ class Booking:
         for owner, receipt in await asyncio.to_thread(self.store.due):
             try:
                 async with self._locks.setdefault(owner, asyncio.Lock()):
+                    # 기다리는 사이 알림 요청이 이미 판단했으면 같은 것을 또 묻지 않는다.
+                    saved = await asyncio.to_thread(
+                        self.store.receive, owner, receipt.notification_id
+                    )
+                    if receipt not in saved:
+                        continue
                     with using(self._usage()):
                         await self._evaluate(owner, receipt)
             except _REVIEW_ERRORS:
                 logger.warning("예약 제안 재확인을 연기했습니다.")
-                await asyncio.to_thread(
-                    self.store.reviewed, owner, receipt, now() + timedelta(minutes=1)
-                )
+                # 글에서 읽은 일은 모델에 다시 물어야 한다. 장애가 이어질 때 자주 묻지 않는다.
+                wait = timedelta(minutes=1 if receipt.periods.windows else 10)
+                await asyncio.to_thread(self.store.reviewed, owner, receipt, now() + wait)
 
     @asynccontextmanager
     async def delivering(self, checks):
