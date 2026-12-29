@@ -22,13 +22,19 @@ from app.runtime.check_state import (
     ExecutionState,
     ExecutionStep,
 )
-from app.runtime.grants import authorize_request, select_option
+from app.runtime.grants import authorize_request, review_grant, select_option
 from app.runtime.previews import RunPreviews
 
-from .check_fakes import EXAMPLES, CheckExample
+from .check_fakes import CheckExample
 from .run_helpers import call
 from .test_check_acceptance import serve
-from .test_check_execution import SLOT, approve, enable_execution, prepare, start
+from .test_check_execution import (
+    SLOT,
+    approve_with_lost_calendar_reply,
+    enable_execution,
+    prepare,
+    start,
+)
 from .test_check_grants import candidate_for
 
 
@@ -54,9 +60,8 @@ def approved(*, inquiry=False, name="dental"):
     )
     selected = scene.inquiry if inquiry else scene.confirm
     original = action.model_copy(update={"arguments": selected.model_dump(mode="json")})
-    raw = json.loads((EXAMPLES / f"{name}-evidence.json").read_text())
     evidence = CallEvidence.model_validate(
-        raw["inquiry_report" if inquiry else "report"] | {"operation_id": op}
+        scene.raw["inquiry_report" if inquiry else "report"] | {"operation_id": op}
     )
     decided = DecisionRecord(
         run_id=scene.run_id,
@@ -100,7 +105,14 @@ def approved(*, inquiry=False, name="dental"):
 def test_calendar_requires_same_account_event_and_entire_verified_interval():
     state, original = approved()
     execution, phone = state.execution, state.execution.phone
-    assert review_check(state, can_repair=True).repair
+    review = review_check(state, can_repair=True)
+    assert review.repair and review.missing == ("calendar",)
+    assert not review_check(state, can_repair=True, waiting=True).repair
+    # 실행 상태가 보완을 막기 전에도 불확실한 통화나 이미 시도한 쓰기는 재요청하지 않는다.
+    flags = dict(version=state.version, can_repair=True, confirmed=True)
+    assert not review_grant(execution.grant, **flags, phone_unknown=True).repair
+    for status in ("failed", "unknown", "updated"):
+        assert not review_grant(execution.grant, **flags, calendar=status).repair
     attempted = execution.model_copy(update={"repair_entered": True})
     assert not review_check(
         state.model_copy(update={"execution": attempted}), can_repair=True
@@ -188,6 +200,9 @@ def test_only_matching_timely_confirmation_and_no_unpromised_calendar():
     assert booked.booking.outcome == "CONFIRMED" and booked.booking.confirmed_end is None
     assert booked.result.status == TaskStatus.COMPLETED
     assert booked.booking.calendar == "not_requested" and booked.resolve and not booked.missing
+    for unpromised in (inquiry, checkup):
+        review = review_check(unpromised, can_repair=True)
+        assert not review.repair and not review.unmet and review.excluded == ("calendar",)
     # 새 예약도 캘린더에 넣지 않았다고 알린다. 사용자가 직접 적어야 하는지 알 수 있어야 한다.
     assert booked.booking.summary.endswith("예약을 확정했어요. 캘린더 일정은 바꾸지 않았어요.")
     # 확정됐다고 들었어도 승인과 맞지 않으면 끝난 일로 닫지 않는다.
@@ -383,12 +398,6 @@ def test_contradictory_closed_result_is_hidden_and_quarantined_after_restart(mon
     scene, storage = CheckExample(), checkpoint.memory_storage()
     execution = enable_execution(scene)
     model = prepare([call("update_booking_calendar", "write", **SLOT)], "완료")
-    scene.resources.lose_response = True
-    verify = scene.resources.verify
-
-    async def incomplete(action):
-        scene.resources.incomplete = True
-        return await verify(action)
 
     def wrong_time(row):
         return dict(row["booking_result"], confirmed_start="2030-04-12T10:00:00+09:00")
@@ -400,9 +409,7 @@ def test_contradictory_closed_result_is_hidden_and_quarantined_after_restart(mon
         ):
             run = await start(client, checks, scene)
             address = f"/api/runs/{run.id}"
-            with monkeypatch.context() as patch:
-                patch.setattr(scene.resources, "verify", incomplete)
-                await approve(client, run)
+            await approve_with_lost_calendar_reply(monkeypatch, client, run, scene)
             first = (await checks.ledger.body(run.id))["closed_check"]
             assert first["result_version"] == 1 and first["status"] == "partial_failed"
             with pytest.raises(ValidationError):

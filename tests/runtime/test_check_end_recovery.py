@@ -17,10 +17,18 @@ from app.runtime.check_execution import resolve_action_ref
 from app.runtime.check_requests import ProposalRegistry
 from app.runtime.check_state import ClosedCheck
 
-from .check_fakes import EXAMPLES, CheckExample, Pause
+from .check_fakes import CheckExample, Pause
 from .run_helpers import call, until
 from .test_check_acceptance import serve
-from .test_check_execution import SLOT, approve, enable_execution, prepare, start, submit_approval
+from .test_check_execution import (
+    SLOT,
+    approve,
+    approve_with_lost_calendar_reply,
+    enable_execution,
+    prepare,
+    start,
+    submit_approval,
+)
 from .test_proposal_checks import limits_for
 from .test_proposal_source import engine as engine
 from .test_proposal_source import stored
@@ -87,20 +95,12 @@ def test_calendar_full_interval_after_restart_never_repeats_write(monkeypatch, e
     execution = enable_execution(scene)
     model = prepare([call("update_booking_calendar", "write", **SLOT)], "반영했습니다.")
     options = dict(source=stored(engine, scene), execution=execution, limits=limits_for(scene))
-    scene.resources.lose_response = True
-    verify = scene.resources.verify
-
-    async def incomplete(action):
-        scene.resources.incomplete = True
-        return await verify(action)
 
     async def scenario():
         async with serve(monkeypatch, scene, model, storage, **options) as (client, checks):
             run = await start(client, checks, scene)
             address = f"/api/runs/{run.id}"
-            with monkeypatch.context() as patch:
-                patch.setattr(scene.resources, "verify", incomplete)
-                await approve(client, run)
+            await approve_with_lost_calendar_reply(monkeypatch, client, run, scene)
             first = await closed_result(checks, run)
             assert first.status == "partial_failed" and first.booking_result.calendar == "unknown"
             assert first.recheck.kind == "calendar" and first.recheck.attempts == 1
@@ -184,10 +184,12 @@ def test_late_call_reconciles_original_target_without_calendar_or_model(monkeypa
             calls = model.ainvoke.await_count
             inputs = checks.providers.inputs(scene.scope, first.proposal_id)
             action = resolve_action_ref(first.execution, inputs)
-            raw = json.loads((EXAMPLES / "dental-evidence.json").read_text())["report"]
-            raw.update(operation_id=action.operation_id, confirmed_at=scene.now())
+            report = CallEvidence.model_validate(
+                scene.raw["report"]
+                | {"operation_id": action.operation_id, "confirmed_at": scene.now()}
+            )
             scene.clock = first.recheck.next_at
-            scene.phone.publish(action, CallEvidence.model_validate(raw))
+            scene.phone.publish(action, report)
             # 조회 자체는 원본 대조를 시작하지 않는다.
             assert (await client.get(f"/api/runs/{run.id}")).json()["result_version"] == 1
             recover.assert_not_called()
