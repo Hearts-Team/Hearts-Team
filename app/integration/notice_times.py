@@ -25,8 +25,11 @@ def confirm(
 
     마감은 날짜만 적혀 있어도 받고 그날의 끝으로 본다.
     """
+    # 0001년 같은 값은 시간대를 바꾸다 오류가 난다.
+    if at is None or not 2000 <= at.year <= 2100:
+        return None
     said = [word for word in words if word.strip()]
-    if at is None or not said or not all(_quoted(word, text) for word in said):
+    if not said or not all(_quoted(word, text) for word in said):
         return None
     phrase, local = " ".join(said), at.astimezone(SEOUL)
     # 연도가 적혀 있으면 짐작한 것이 아니다.

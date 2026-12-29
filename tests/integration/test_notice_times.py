@@ -213,3 +213,10 @@ def test_an_hour_in_the_message_does_not_rule_out_a_deadline():
     text = "건강검진은 12월 31일까지. 접수 시간 09:00~17:00"
     assert may_mean(at("2026-12-31T23:59"), text, RECEIVED, hour=False)
     assert not may_mean(at("2027-01-31T23:59"), text, RECEIVED, hour=False)
+
+
+@pytest.mark.parametrize("answer", ["9999-12-31T23:59:59+00:00", "0001-01-01T00:00:00+09:00"])
+def test_an_impossible_year_is_dropped_without_an_error(answer):
+    for deadline in (False, True):
+        guess = datetime.fromisoformat(answer)
+        assert confirm(guess, ["내일까지"], "내일까지", RECEIVED, deadline=deadline) is None
