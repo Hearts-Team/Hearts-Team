@@ -263,3 +263,21 @@ def test_daily_dial_limit_blocks_recheck_call(monkeypatch):
         assert not case.fake.dials and not case.fake.events
 
     asyncio.run(scenario())
+
+
+def test_removing_pilot_number_between_review_and_dispatch_prevents_dial(monkeypatch):
+    monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", NUMBER)
+    case = Inquiry()
+
+    async def changed(*args):
+        monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", "")
+        return case.contact
+
+    case.scene.resources.resolve_contact.side_effect = changed
+
+    async def scenario():
+        result = await case.dial()
+        assert result.dispatch == "not_sent"
+        assert not case.fake.dials
+
+    asyncio.run(scenario())

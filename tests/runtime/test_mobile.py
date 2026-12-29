@@ -261,7 +261,18 @@ def test_vision_sdk_request(api_client, fixture, api, monkeypatch, run_logs, cap
     assert not sent
     screen["image_jpeg"] = JPEG
     replies.append(
-        response(call("Choice", op="tap", target="2", direction="", message="", text=""))
+        response(
+            call(
+                "VisualChoice",
+                scene="main",
+                route="proceed",
+                op="tap",
+                target="2",
+                direction="",
+                message="",
+                text="",
+            )
+        )
     )
     result = client.post(path + "/mobile", json=turn, headers=headers).raise_for_status()
     assert result.json()["target"] == "native-handle" and JPEG not in result.text
@@ -704,3 +715,70 @@ def test_cart_steering_replaces_scope(api_client, fixture, monkeypatch, quantity
     result = client.post(path + "/mobile", headers=headers, json=turn).raise_for_status().json()
     assert observed == [quantity]
     assert result["kind"] == ("command" if quantity else "handoff")
+
+
+def test_visual_routes_reobserve_popup_detail_and_home(api_client, fixture, api, monkeypatch):
+    client, _, headers = api_client
+    sent, replies = api
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
+    app = "org.example.shop"
+    fixture["start"]["mobile"].update(vision=True, allowed_apps=[app])
+    path = start(client, headers, fixture)
+    turn = fixture["first"]
+    screen = turn["screen"]
+    screen.update(app_key=app, image_jpeg=JPEG)
+
+    def observe(scene, route, labels, index):
+        screen["elements"] = [
+            dict(id=f"native-{i}", label=name, role="button", actions=["tap"])
+            for i, name in enumerate(labels, 1)
+        ]
+        replies.append(
+            response(
+                call(
+                    "VisualChoice",
+                    scene=scene,
+                    route=route,
+                    op="tap",
+                    target=str(index),
+                    direction="",
+                    message="",
+                    text="",
+                )
+            )
+        )
+        reply = client.post(path + "/mobile", json=turn, headers=headers).raise_for_status().json()
+        if reply["kind"] == "command":
+            turn["previous"] = dict(command_id=reply["command_id"], status="applied")
+            screen["screen_rev"] += 1
+            turn["turn_id"] += 1
+        return reply
+
+    assert observe("popup", "dismiss", ["홈", "닫기"], 2)["target"] == "native-2"
+    assert observe("detail", "home", ["홈", "상세"], 1)["target"] == "native-1"
+    prompt = sent[-1]["input"][-1]["content"][0]["text"]
+    assert '"scene":"popup"' in prompt and '"route":"dismiss"' in prompt
+    assert observe("main", "proceed", ["홈", "검색"], 2)["target"] == "native-2"
+    assert observe("popup", "dismiss", ["허용", "닫기"], 1)["kind"] == "handoff"
+
+
+@pytest.mark.parametrize(
+    "scene,route,label",
+    [
+        ("popup", "proceed", "검색"),
+        ("blocked", "dismiss", "닫기"),
+        ("main", "home", "홈"),
+        ("detail", "back", "결제"),
+        ("detail", "proceed", "홈"),
+        ("popup", "home", "홈"),
+    ],
+)
+def test_visual_route_refuses_obscured_or_mismatched_control(scene, route, label):
+    from app.interaction.mobile_use import VisualChoice, _check_route
+
+    choice = VisualChoice(
+        scene=scene, route=route, op="tap", target="1", direction="", message="", text=""
+    )
+    with pytest.raises(ValueError):
+        _check_route(choice, label)

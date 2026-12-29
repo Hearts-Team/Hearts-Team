@@ -58,6 +58,7 @@ from app.integration.connectors import schedule
 from app.integration.connectors import search as search_provider
 from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
 from app.interaction import agenda, booking, inbox, phone, web_search
+from app.interaction.booking_partner import Partner
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_DESCRIPTION
 from app.interaction.router import widget_router
@@ -396,6 +397,12 @@ def install_playground(
                 stack.push_async_callback(proposals.close)
                 state = {**state, "memory_proposals": proposals}
                 state["operations"] = state["booking"].operations if state["booking"] else None
+                if state["booking"] and not getattr(app.state, "journey_lab", None):
+                    if binding := Partner.configured():
+                        partner_http = await stack.enter_async_context(
+                            httpx.AsyncClient(timeout=8, trust_env=False, follow_redirects=False)
+                        )
+                        state["booking_partner"] = Partner(binding, partner_http)
                 # 공용 앱에서 재시작하면 사라지는 할 일을 만들지 않는다.
                 if (
                     engine is None

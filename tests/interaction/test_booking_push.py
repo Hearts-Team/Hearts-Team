@@ -87,7 +87,11 @@ def test_production_signed_reference_and_token_reuse(configured, monkeypatch, ca
         assert req.headers["apns-push-type"] == "alert"
         assert req.headers["apns-expiration"] == str(int(push.expires_at.timestamp()))
         body = json.loads(req.content)
-        assert body.pop("aps") == {"alert": "Hearts에 새 소식이 있어요.", "sound": "default"}
+        assert body.pop("aps") == {
+            "alert": "Hearts에 새 소식이 있어요.",
+            "sound": "default",
+            "category": "hearts.booking." + body["kind"],
+        }
         assert body == push.model_dump(mode="json")
         signatures.append(req.headers["authorization"].removeprefix("bearer "))
         return httpx.Response(200)

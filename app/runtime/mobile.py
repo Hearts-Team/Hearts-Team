@@ -305,6 +305,8 @@ class MobileSession:
         self.issued[command.command_id] = self.grant.intent_rev
         self.awaiting = command.command_id
         self.previous = {"op": choice.op, "screen_rev": screen.screen_rev, "args": prior_args}
+        if isinstance(choice, mobile_use.VisualChoice):
+            self.previous.update(scene=choice.scene, route=choice.route)
         return command
 
     async def turn(self, turn: MobileTurn) -> MobileReply:

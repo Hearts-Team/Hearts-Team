@@ -205,7 +205,12 @@ def _doubts(
         if event.window.start > starts:
             doubts.append(Doubt.LENGTH)
         named_alike = same_name(event.title, subject) or alike(event.title, subject)
-        if event.window.start == starts or named_alike:
+        # 같은 시각이어도 종류가 명확히 다른 업무 일정은 진료 예약의 별칭으로 보류하지 않는다.
+        # 임의 문장, 병원 이름이 붙은 회의와 개인 약속에는 기존의 동일 일정 검사를 유지한다.
+        separate = "".join(subject.split()) in {"치과예약", "치과진료", "건강검진"} and "".join(
+            event.title.split()
+        ) in {"팀회의", "부서회의", "전체회의", "주간회의", "정기회의", "팀미팅", "스탠드업"}
+        if (event.window.start == starts and not separate) or named_alike:
             doubts.append(Doubt.SAME)
     edges = (event.window.start, event.window.end)
     if all(at.astimezone(USER_TIMEZONE).time() == time() for at in edges):

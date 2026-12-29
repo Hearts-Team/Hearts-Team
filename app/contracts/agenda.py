@@ -36,6 +36,7 @@ class InquiryNeeded(Contract, frozen=True):
     subject: str
     starts_at: AwareDatetime | None
     deadline: AwareDatetime | None
+    preferred_window: TimeWindow | None = Field(default=None, exclude_if=lambda v: v is None)
     ends_at: bool = Field(description="예약이 끝나는 시각도 받아야 하는지")
 
 
