@@ -159,7 +159,7 @@ def empties_cart(target: Element, screen: Screen) -> bool:
     if _LEAVE.fullmatch("".join(target.label.lower().split())):
         return False
     texts = (f"{e.label} {e.context or ''}" for e in screen.elements if e.role != "button")
-    return any(map(_EMPTYING.search, (target.label, *texts)))
+    return any(map(_EMPTYING.search, (f"{target.label}{target.context or ''}", *texts)))
 
 
 def control(label: str) -> str | None:

@@ -85,6 +85,7 @@ _NOT = re.compile(
 # 장바구니는 이름 앞뒤에 가격이나 개수를 붙여 적기도 한다.
 _TAG = r"(?:[₩￦] ?\d[\d,]*|\d[\d,]* ?[원개])"
 _TAGS = re.compile(rf"^{_TAG}\s+|\s+{_TAG}$")
+_PRICE = re.compile(r"[₩￦] ?\d[\d,]*|\d[\d,]* ?원")
 
 
 def _name(text: str) -> str:
@@ -130,12 +131,17 @@ def _listed(target: Element, screen: Screen) -> set[str]:
 
     기기는 버튼이 놓인 칸의 글을 context에 적는다. 그 글이 가격까지 모두 적힌 다른 버튼이 상품 칸이다.
     상품 화면의 담기 버튼 옆에는 가게 이름이나 최소주문 금액이 있을 수 있어 가격이 따로 없으면 목록이 아니다."""
-    parts = (target.context or "").split(" · ")
+    beside = set((target.context or "").split(" · "))
     names = _names(target.context)
     others = [e for e in screen.elements if e is not target and e.role == "button"]
     # 이름이 길면 기기가 100자에서 자르고 나머지를 context에 바로 이어 적는다.
-    cards = [e for e in others if all(part in e.label + (e.context or "") for part in parts)]
-    if not names or not cards or not any(re.fullmatch(_TAG, part) for part in parts):
+    cards = [
+        e
+        for e in others
+        if beside
+        <= {*f"{e.label} · {e.context}".split(" · "), *f"{e.label}{e.context}".split(" · ")}
+    ]
+    if not names or not cards or not any(map(_PRICE.fullmatch, beside)):
         return set()
     rest = (text for e in others if e not in cards for text in (e.label, e.context))
     return names - _names(*rest) or names

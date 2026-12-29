@@ -236,6 +236,12 @@ def test_buttons_that_empty_the_cart_are_never_sent(phone):
         page = (text("다른 가게 상품이에요"), button("취소"), button(label))
         reply = phone().sees(*page, choose=[label] * mobile.ANDROID_CHOICES)
         assert reply.kind == "handoff", label
+    # 이름이 길면 기기가 100자에서 자르고 나머지를 context에 적는다.
+    for size in (88, 90, 95):
+        whole = f"가상버거 · {'가' * size} · 비우고 담기"
+        page = (button("취소"), button(whole[:100], whole[100:]))
+        reply = phone().sees(*page, choose=[whole[:100]] * mobile.ANDROID_CHOICES)
+        assert reply.kind == "handoff", size
 
 
 @pytest.mark.parametrize(
@@ -402,14 +408,22 @@ def test_a_long_name_on_a_list_is_still_found_in_the_cart(phone):
     assert device.sees(*cart, choose=claims).kind == "done"
 
 
-@pytest.mark.parametrize("beside", ["가상버거 시험점", "가상버거 시험점 · 배달 최소주문 12,000원"])
+@pytest.mark.parametrize(
+    "beside",
+    [
+        "가상버거 시험점",
+        "가상버거 시험점 · 배달 최소주문 12,000원",
+        "가상버거 시험점 · 1개",
+        "가상버거 시험점 · 2,000원",
+    ],
+)
 @pytest.mark.parametrize("extra", [(), (text("수량 2개"),)])
 def test_a_product_page_is_not_a_list(phone, extra, beside):
     """담기 버튼 옆에 가게 이름이 있고 아래에 추천 상품이 있어도 필수 옵션과 수량을 확인한다."""
     size = "크기 · 필수"
     main = button("13,800원 · 담기", beside)
     page = (
-        button(beside),
+        button(beside.replace("· 2,000원", "· 배달 최소주문 12,000원")),
         text("치즈버거"),
         text(size),
         button("보통", f"{'선택됨' if extra else '선택 안 됨'} · {size}"),
