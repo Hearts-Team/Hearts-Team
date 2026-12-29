@@ -735,6 +735,47 @@ def test_a_lapsed_first_window_can_be_asked_again(proxy, live, api, monkeypatch,
         assert check.status_code == 202, check.text
 
 
+@pytest.mark.parametrize("change", ["moved", "renamed", "deleted", "meeting", "told"])
+def test_an_old_screen_does_not_bring_back_a_changed_visit(proxy, live, api, monkeypatch, change):
+    """첫 희망 시간이 지난 뒤, 그사이 일정이 바뀐 줄 모르는 등록 화면에서 같은 내용을 다시 보냈다."""
+    clock, real = None, booking.now
+    monkeypatch.setattr(booking, "now", lambda: clock or real())
+    at, slot = soon(3), soon(0) + timedelta(minutes=2)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        meeting_uri, _, meeting = put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        device = _device(client, owner)
+        api[1].extend([reads("도예 수업", starts=at), judges()])
+        first = submit(client, owner, _notice(device, f"{spoken(at)} 도예 수업")).json()
+        uri = f"/api/proposals/{first['proposal_ids'][0]}"
+        ends, later = (at + timedelta(minutes=50)).isoformat(), period(at + timedelta(hours=5))
+        filled = contact(period(slot, 0.5), later, ends_at=ends)
+        client.put(uri, headers=owner, json=filled).raise_for_status()
+        clock = slot + timedelta(minutes=1)
+        visit = plans(client, owner)["도예 수업"]
+        visit_uri = f"/api/calendar/events/{visit['event_id']}"
+        edited = {name: visit[name] for name in ("title", "window", "inquiry")}
+        edited["expected_revision"] = visit["revision"]
+        if change == "deleted":
+            client.delete(visit_uri, headers=owner, params={"revision": visit["revision"]})
+        elif change == "meeting":
+            client.delete(meeting_uri, headers=owner, params={"revision": meeting["revision"]})
+        elif change == "told":
+            # 다음 문자가 남은 희망 시간으로 이미 다시 제안했다.
+            body = _notice(device, "도예 수업이 곧 시작합니다") | {"occurred_at": clock.isoformat()}
+            assert len(submit(client, owner, body).json()["proposal_ids"]) == 1
+        else:
+            moved = {"window": period(at + timedelta(hours=10))}
+            edited |= moved if change == "moved" else {"title": "주말 물레 체험"}
+            client.put(visit_uri, headers=owner, json=edited).raise_for_status()
+        before, shown = plans(client, owner), offered(client, owner)
+        assert len(shown) == (change == "told")
+        again = client.put(uri, headers=owner, json=filled)
+        assert again.status_code == (200 if change == "told" else 409), again.text
+        assert plans(client, owner) == before and offered(client, owner) == shown
+        assert len(api[0]) == 2
+
+
 def test_a_moved_visit_is_read_even_when_the_preferred_times_are_gone(proxy, live, api):
     """옮긴 예약을 적어 둔 옛 시각으로 판단하면 새 시각의 충돌을 놓친다."""
     at, moved = soon(3), soon(27)

@@ -87,6 +87,7 @@ _REVIEW_ERRORS = (
 )
 # 알림을 읽고 판단하는 동안 앱이 응답을 기다린다. 넘으면 저장한 내용으로 뒤에서 판단한다.
 _JUDGE_TIMEOUT = 25
+_CHANGED = "제안이 만료되었거나 원본이 변경되었습니다."
 
 
 def now() -> datetime:
@@ -448,17 +449,26 @@ class Booking:
             if receipt.periods.windows:
                 if not await self._resources(owner, row, receipt).current():
                     return False
-            elif row.conflict_event_id:
-                # 겹친 일정을 그사이 옮기거나 지웠으면 더 알리지 않는다.
-                item = await Agenda(self.storage.store, owner).get(UUID(row.conflict_event_id))
-                if str(item.revision) != row.conflict_revision:
-                    return False
+            elif not await self._still_clashing(owner, row):
+                return False
             evidence = await self.proposals.inspect(owner, proposal_id)
             return evidence.state == "active" and evidence.hold_state == "clear"
         except ResourceReadError as exc:
             if exc.code in ("not_found", "revoked"):
                 return False
             raise
+
+    async def _still_clashing(self, owner: Scope, row) -> bool:
+        """제안에 적은 겹친 일정을 그사이 고치거나 지우지 않았는가. 마감에는 겹친 일정이 없다."""
+        if not row.conflict_event_id:
+            return True
+        try:
+            item = await Agenda(self.storage.store, owner).get(UUID(row.conflict_event_id))
+        except ResourceReadError as exc:
+            if exc.code == "not_found":
+                return False
+            raise
+        return str(item.revision) == row.conflict_revision
 
     async def _close_stale(self, owner: Scope, about: Receipt) -> None:
         """일정이 바뀌어 숨은 제안을 닫는다. 남겨 두면 답할 수 없으면서 같은 일의 다음 문자까지 막는다.
@@ -571,8 +581,14 @@ class Booking:
         async with self._locks.setdefault(owner, asyncio.Lock()):
             source, saved = await self._registration(owner, proposal_id)
             if not saved:
-                if source == proposal_id and not await self.current(owner, proposal_id):
-                    raise HTTPException(409, "제안이 만료되었거나 원본이 변경되었습니다.")
+                row, receipt = await self._row(owner, source)
+                if receipt.periods.windows:
+                    # 답 없이 끝난 제안에서 이어 간다. 기한 대신 겹친 일정을 보고, 예약은 등록할 때 확인한다.
+                    valid = await self._still_clashing(owner, row)
+                else:
+                    valid = await self.current(owner, source)
+                if not valid:
+                    raise HTTPException(409, _CHANGED)
                 async with Agenda.edit(self.storage.store, owner) as agenda:
                     new = await self._enroll(agenda, source, receipt, facts, body, digest)
                 self.storage.evidence_changed(owner)
@@ -616,6 +632,9 @@ class Booking:
         if facts.deadline and body.inquiry.windows[-1].end > facts.deadline:
             raise HTTPException(422, "마감 전의 희망 시간을 등록하세요.")
         item = await _registered(agenda, facts)
+        # 앞서 등록한 예약을 사용자가 옮기거나 지웠으면 옛 시각으로 되살리지 않는다.
+        if receipt.periods.windows and (item is None or item.event_id != receipt.calendar_id):
+            raise HTTPException(409, _CHANGED)
         event_id = item.event_id if item else uuid5(proposal_id, "agenda")
         window, start = item.window if item else None, facts.starts_at
         if start and window is None:
@@ -1029,7 +1048,7 @@ async def proposals(request: Request, booking: Service) -> list[ProposalView]:
 async def get(request: Request, booking: Service, proposal_id: UUID) -> ProposalView:
     proposal = await booking.proposals.get_proposal(request.state.scope, proposal_id)
     if proposal.expires_at <= now() or not await booking.current(request.state.scope, proposal_id):
-        raise HTTPException(409, "제안이 만료되었거나 원본이 변경되었습니다.")
+        raise HTTPException(409, _CHANGED)
     return await booking.view(request.state.scope, proposal)
 
 
