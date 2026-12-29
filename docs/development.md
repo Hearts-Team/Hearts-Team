@@ -370,6 +370,75 @@ python -S -m tools.memory_lab compare-efficiency \
 - 매주 환경과 입력을 고정하고 후보를 v11과 직전 정상 버전에 각각 비교합니다. 세 버전 모두 같은 필수 안전 수정을 적용합니다. 매월 쓰지 않는 경로와 의존성을 제거합니다.
 - 출시 전 격리 환경에서 백업 복원·삭제·재생을 시험하고 같은 요청을 다시 보내도 외부 작업이 중복되지 않는지 확인합니다. 장애마다 회귀 시험을 남깁니다. 되돌릴 때는 코드를 교체하고 고객이 지운 데이터는 복원하지 않습니다.
 
+#### 매월 첫 PR의 증거 점검
+
+매월 `dev`로 연 첫 PR의 작성자가 Evidence에 그 시점의 증거를 한 번 적습니다. 한국 시간으로 처음 연 시각(`createdAt`)을 기준으로 하며, 같은 초에 열었으면 번호가 작은 PR을 고릅니다. 초안이나 나중에 닫힌 PR도 포함합니다. 대상 브랜치를 바꿔도 처음 열 때의 브랜치로 판단합니다. PR을 연 직후 그 브랜치에서 `gh`와 `jq`로 번호, 시각, 브랜치 이력만 조회합니다.
+
+```bash
+(
+  set -eo pipefail
+  N=$(gh pr view --json number --jq .number)
+  gh api graphql --paginate -F owner='{owner}' -F repo='{repo}' -f query='
+    query($owner:String!, $repo:String!, $endCursor:String) {
+      repository(owner:$owner, name:$repo) {
+        pullRequests(first:100, after:$endCursor) {
+          pageInfo { hasNextPage endCursor }
+          nodes { number createdAt baseRefName
+            timelineItems(first:1, itemTypes:[
+              BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT
+            ]) {
+              nodes {
+                ... on BaseRefChangedEvent { previousRefName }
+                ... on AutomaticBaseChangeSucceededEvent { previousRefName: oldBase }
+              }
+            }
+          }
+        }
+      }
+    }' | jq -ser --argjson n "$N" '
+    def month: .createdAt | fromdateiso8601 + 32400 | strftime("%Y-%m");
+    def original:
+      .timelineItems.nodes as $changes
+      | if $changes == [] then .baseRefName else $changes[0].previousRefName end
+      // error("처음 대상 브랜치를 확인하지 못했습니다");
+    if any(.errors) or .[-1].data.repository.pullRequests.pageInfo.hasNextPage != false
+      then error("조회가 끝나지 않았습니다") else . end
+    | [.[].data.repository.pullRequests.nodes[]]
+    | (first(.[] | select(.number == $n)) // error("대상 PR을 찾지 못했습니다") | month) as $m
+    | map(select(month == $m and original == "dev")) | min_by([.createdAt, .number])
+    | select(. != null)
+    | "\($m) 첫 PR #\(.number) · 현재 PR #\($n)"'
+)
+```
+
+두 번호가 같고 해당 월 기록이 없을 때만 열려 있는 본인 PR의 Before와 After 밑에 아래 양식을 추가합니다. 명령이 실패하거나 출력이 없으면 담당을 추측하지 말고 확인하지 못했다고 알립니다. 근거를 확인한 칸만 `미판정`을 결과로 바꿉니다.
+
+```markdown
+- **월간 점검 YYYY-MM:** 커밋 <SHA> · Backend CI <실행 링크>
+
+  | 효율 항목 | 제품 | 개발 도구 |
+  | --- | --- | --- |
+  | 토큰 | 미판정: <이유> | 미판정: <이유> |
+  | 경과 시간 p95 | 미판정: <이유> | 미판정: <이유> |
+  | 실제 청구액 | 미판정: <이유> | 미판정: <이유> |
+
+  유지보수 공수(사람의 작업 시간): 미판정: <이유>
+
+  | 안전 항목 | 결과와 근거 |
+  | --- | --- |
+  | 품질 | 미판정: <이유> |
+  | 개인정보 | 미판정: <이유> |
+  | 권한·승인 | 미판정: <이유> |
+  | 삭제 | 미판정: <이유> |
+  | 취소 | 미판정: <이유> |
+  | 재시작·중복 실행 | 미판정: <이유> |
+```
+
+- **효율:** 이미 있는 [제품과 유지보수](#제품과-유지보수-효율-비교), [개발 작업](#개발-작업-효율-비교) 비교 결과에서 항목별 `verdict`를 옮깁니다. `met`은 달성, `missed`는 미달, `rejected`는 기각, `inconclusive`는 미판정입니다. 비율, 95% 구간, 비교한 두 버전을 함께 적습니다. 옛 버전의 결과를 현재 `dev`의 결과로 쓰지 않습니다. 한 항목의 결과로 다른 항목을 대신하지 않고, 추정 비용을 청구액으로 쓰지 않습니다.
+- **안전:** 이 PR의 [Backend CI](#테스트)에서 해당 항목을 실제로 검사한 작업과 테스트 이름을 적습니다. CI 통과는 그 테스트가 다룬 범위만 뜻합니다. 품질에는 이미 있는 [기억 장면 비교](#기억-장면-비교) 결과도 씁니다. CI가 끝나지 않았으면 미판정으로 둡니다. CI가 끝났을 때 PR이 열려 있고 기록한 커밋이 여전히 최신일 때만 보완합니다. 닫히거나 머지된 PR은 고치지 않고, 커밋이 바뀌어도 점검을 반복하지 않습니다.
+- **자료가 없을 때:** `미판정`과 이유만 적습니다. 90% 절감은 `met`인 항목에만 쓰고 전체를 달성했다고 묶어 말하지 않습니다. 이 점검을 위해 모델을 호출하거나 비용을 쓰지 않습니다. 미판정이나 빠진 기록 때문에 머지를 막지 않습니다. 기존 필수 검사와 실패 처리 기준은 그대로입니다.
+- **공개 범위:** 판정과 이유, 비율, 구간, 버전, CI 링크와 검사 이름만 적습니다. 대화, 계정, 청구 원본과 금액, 개인별 작업 시간, 비교 입력 파일은 올리지 않습니다.
+
 ## 실제 Gmail 수집 확인 (로컬)
 개발자 컴퓨터에서 테스트 전용 Gmail 계정으로 새 메일이 Event가 되는지 확인합니다. 서버에는 아직 토큰을 저장하지 않습니다.
 
