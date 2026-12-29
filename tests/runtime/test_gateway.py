@@ -452,3 +452,14 @@ def test_openai_stream_does_not_retry_after_first_chunk():
             )
         )
     assert len(received) == 1
+
+
+def test_notices_are_read_by_the_main_model_not_the_mail_model(monkeypatch):
+    """알림의 내용을 받는 업체가 대화 모델과 같아야 한다."""
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    for choice in ("openai", "auto"):
+        monkeypatch.setenv("HEARTS_MAIN_MODEL", choice)
+        routes = ModelRoutes.load("openai")
+        assert routes.select(ModelRole.NOTICE_READ) == OPENAI_MODEL_ID
+        assert routes.uses_openai(ModelRole.NOTICE_READ)
+        assert not routes.uses_openai(ModelRole.MAIL_CLASSIFY)
