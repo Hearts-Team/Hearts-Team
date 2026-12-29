@@ -16,7 +16,8 @@ from uuid import UUID, uuid4, uuid5
 from weakref import WeakValueDictionary
 
 import sqlalchemy as sa
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from psycopg import Error as PsycopgError
 from pydantic import AwareDatetime, BaseModel, Field
 
@@ -32,6 +33,7 @@ from app.contracts import (
 )
 from app.contracts.agenda import AgendaEntry, AgendaWrite, ProposalInquiry
 from app.contracts.booking import TargetRefs
+from app.contracts.notification import DeviceSequence
 from app.contracts.operations import ResourceReadError
 from app.core.config import (
     BedrockConfig,
@@ -46,11 +48,13 @@ from app.core.logging import RunLog
 from app.core.quota import QuotaSubject
 from app.core.usage import UsageTracker, using
 from app.integration.agenda import Agenda, AgendaConflict, account_id
+from app.integration.notice_text import names_a_plan
 from app.integration.notice_times import may_mean
-from app.integration.notices import read_notice
+from app.integration.notices import Unread, read_notice
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
 from app.proactivity.reasoning import Proposals
 from app.proactivity.state import _same_deadline, same_name
+from app.proactivity.store import OutdatedRequest
 from app.runtime.check_delivery import DeliveryProviders
 from app.runtime.check_execution import ExecutionProviders
 from app.runtime.check_registry import ProposalRegistry
@@ -568,12 +572,18 @@ class Booking:
                         raise
             return tuple(linked)
 
-        items, unsure = await _match(agenda, notice)
+        items, unsure = [], []
+        # 광고나 취소를 알리는 글에 이름이 있다고 그 일정이 겹친다고 알리지 않는다. 취소하면서 새 시각을
+        # 함께 알렸는지는 글에서 읽는다.
+        if notice.calendar_event_id or names_a_plan(notice.excerpt):
+            items, unsure = await _match(agenda, notice)
         if linked := await link(items):
             return linked
-        facts = await read_notice(notice.excerpt, notice.occurred_at)
-        if items:
-            # 이름으로 찾은 일정이다. 옮겼다는 알림이 아니면 적어 둔 이름과 시각으로 판단한다.
+        read = await read_notice(notice.excerpt, notice.occurred_at)
+        facts = None if isinstance(read, Unread) else read
+        if items and read is not Unread.IGNORED:
+            # 이름과 날이 맞지만 희망 시간이 남지 않은 일정이다. 새 시각을 알리는 글이 아니면 적어 둔 이름과
+            # 시각으로 판단한다. 모델이 취소로 읽었거나 해석하지 못한 글은 그 일정을 알리는 글로 보지 않는다.
             plan = min(items, key=lambda i: i.window.start if i.window else i.deadline)
             start = plan.window and plan.window.start
             told = facts and (facts.starts_at if start else facts.deadline)
@@ -586,7 +596,8 @@ class Booking:
         if item and item.inquiry and (linked := await link([item])):
             return linked
         # 적힌 시각이 예약 시각이 아니라 진료 시간이었다. 이름과 날짜로 잇는다.
-        if (facts is None or facts.starts_at is None) and (linked := await link(unsure)):
+        timeless = read is Unread.NO_TIME or (facts is not None and facts.starts_at is None)
+        if timeless and (linked := await link(unsure)):
             return linked
         return (_reading(nid, digest, notice.occurred_at, facts),)
 
@@ -733,7 +744,31 @@ async def _service(request: Request):
 Service = Annotated[Booking, Depends(_service)]
 
 
-@router.put("/devices/{device_id}", status_code=204, summary="기기 등록 또는 푸시 토큰 교체")
+class OutdatedDevice(BaseModel):
+    detail: str
+    sequence: int = Field(description="마지막으로 처리한 순번")
+
+
+_OUTDATED = {409: {"model": OutdatedDevice, "description": "이 기기의 더 최근 요청을 이미 처리함"}}
+
+
+async def _change_device(change, *args) -> JSONResponse | None:
+    """순번이 뒤처진 앱이 이어서 셀 수 있도록 409에 마지막으로 처리한 순번을 담는다."""
+    try:
+        await asyncio.to_thread(change, *args)
+    except OutdatedRequest as exc:
+        detail = "이 기기의 더 최근 요청을 이미 처리했습니다."
+        body = OutdatedDevice(detail=detail, sequence=exc.sequence)
+        return JSONResponse(body.model_dump(), status_code=409)
+    return None
+
+
+@router.put(
+    "/devices/{device_id}",
+    status_code=204,
+    summary="기기 등록 또는 푸시 토큰 교체",
+    responses=_OUTDATED,
+)
 async def register(request: Request, booking: Service, device_id: UUID, body: DeviceRegistration):
     pattern = (
         r"(?:[a-fA-F0-9]{2}){16,2048}" if body.platform == "ios" else r"[A-Za-z0-9_:.=-]{16,4096}"
@@ -745,13 +780,26 @@ async def register(request: Request, booking: Service, device_id: UUID, body: De
         raise HTTPException(422, "기기 푸시 토큰을 확인하세요.")
     if body.platform == "ios" and body.push_token:
         body = body.model_copy(update={"push_token": body.push_token.lower()})
-    await asyncio.to_thread(booking.store.register_device, request.state.scope, device_id, body)
-    booking.outbox.changed.set()
+    scope = request.state.scope
+    outdated = await _change_device(booking.store.register_device, scope, device_id, body)
+    if outdated is None:
+        booking.outbox.changed.set()
+    return outdated
 
 
-@router.delete("/devices/{device_id}", status_code=204, summary="내 기기 등록 해제")
-async def unregister(request: Request, booking: Service, device_id: UUID):
-    await asyncio.to_thread(booking.store.unregister_device, request.state.scope, device_id)
+@router.delete(
+    "/devices/{device_id}", status_code=204, summary="내 기기 등록 해제", responses=_OUTDATED
+)
+async def unregister(
+    request: Request,
+    booking: Service,
+    device_id: UUID,
+    sequence: Annotated[
+        DeviceSequence | None, Query(description="등록할 때 보내는 sequence와 이어지는 순번")
+    ] = None,
+):
+    scope = request.state.scope
+    return await _change_device(booking.store.unregister_device, scope, device_id, sequence)
 
 
 @router.post("/notifications", status_code=202, summary="예약·마감에 관한 알림 접수")

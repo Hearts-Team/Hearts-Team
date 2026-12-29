@@ -2,7 +2,7 @@
 
 import pytest
 
-from app.integration.notice_text import MAX_PLAIN, prepare
+from app.integration.notice_text import MAX_PLAIN, names_a_plan, prepare, says_cancelled
 
 
 @pytest.mark.parametrize(
@@ -155,3 +155,55 @@ def test_names_and_passwords_are_removed():
 )
 def test_a_message_that_need_not_be_read_is_not_prepared(text):
     assert prepare(text) is None
+
+
+def test_only_a_finished_cancellation_counts():
+    for text in (
+        "예약이 취소되었습니다",
+        "예약 취소됐어요",
+        "[취소 완료] 도예 수업",
+        "취소 처리되었습니다",
+        "예약 취소가 완료되었습니다",
+        "예약을 취소하셨습니다",
+        "요청하신 예약을 취소해 드렸습니다",
+        "취소 신청이 완료되었습니다",
+        "예약상태: 취소됨",
+        "취소되었으니 참고 바랍니다",
+        "취소가 확정되었습니다",
+        "예약 취소 완료\n도예 수업 1월 10일",
+    ):
+        assert says_cancelled(text), text
+    for text in (
+        "취소하시려면 연락 주세요",
+        "노쇼 시 예약이 취소됩니다",
+        "하루 전까지 취소 가능",
+        "취소 완료 시 수수료가 발생합니다",
+        "취소되었을 경우 재예약이 어렵습니다",
+        "취소되었던 예약이 다시 확정되었습니다",
+        "이미 취소하셨다면 무시해 주세요",
+        "취소되었거나 변경된 경우 연락 주세요",
+        "예약을 취소하셨나요?",
+        "예약을 취소하셨어요?",
+        "취소했음에도 문자가 올 수 있습니다",
+        "취소 완료되면 안내드립니다",
+        "취소 완료까지 2일 걸립니다",
+        "취소 완료 버튼을 누르세요",
+        "예약이 확정되었습니다",
+    ):
+        assert not says_cancelled(text), text
+
+
+def test_only_news_about_the_plan_is_tied_to_it_by_name():
+    for text in (
+        "치과 예약이 있습니다",
+        "내일 오후 3시 치과 예약입니다. 문의 02-123-4567",
+        "치과 예약: 취소하시려면 전날까지 연락 주세요",
+    ):
+        assert names_a_plan(text), text
+    for text in (
+        "(광고) 치과 예약 할인",
+        "[Web발신]\n(광고) 내일 치과 예약 할인",
+        "치과 예약 확인 인증번호 482913을 입력하세요",
+        "치과 예약이 취소되었습니다",
+    ):
+        assert not names_a_plan(text), text
