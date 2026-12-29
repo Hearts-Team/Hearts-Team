@@ -69,11 +69,14 @@ class Agenda:
             raise ResourceReadError("not_found")
         return _entry(rows[0])
 
-    async def put(self, event_id: UUID, body: AgendaWrite) -> AgendaEntry:
+    async def put(
+        self, event_id: UUID, body: AgendaWrite, *, revision: UUID | None = None
+    ) -> AgendaEntry:
+        """revision은 승인된 작업이 쓴 버전임을 나중에 알아볼 때만 지정한다. 작업마다 달라야 한다."""
         values = body.model_dump(exclude={"expected_revision"})
         if body.inquiry:
             values["inquiry"]["phone_number"] = normalize(body.inquiry.phone_number)
-        item = AgendaEntry(event_id=event_id, revision=uuid4(), **values)
+        item = AgendaEntry(event_id=event_id, revision=revision or uuid4(), **values)
         encoded = Jsonb(item.model_dump(mode="json"))
         if body.expected_revision is None:
             rows = await self._rows(

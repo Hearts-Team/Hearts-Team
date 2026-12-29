@@ -4,10 +4,21 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from uuid import UUID, uuid5
 
-from app.contracts import Action, CalendarSnapshot, Scope, TimeWindow
+from app.contracts import (
+    Action,
+    CalendarSnapshot,
+    Scope,
+    TimeWindow,
+    Verdict,
+    Verification,
+)
+from app.contracts.agenda import AgendaWrite
 from app.contracts.booking import (
     AccountChoice,
     ApprovedCall,
+    CalendarDispatch,
+    CalendarResult,
+    CalendarSupport,
     DialDestination,
     DurationEvidence,
     TargetCandidate,
@@ -16,8 +27,13 @@ from app.contracts.booking import (
     TargetRefs,
 )
 from app.contracts.interfaces import ActionConflict, DispatchGate
-from app.contracts.operations import ResourceReadError
-from app.integration.agenda import Agenda, as_event
+from app.contracts.operations import (
+    BlockReason,
+    DispatchState,
+    RecheckPolicy,
+    ResourceReadError,
+)
+from app.integration.agenda import Agenda, AgendaConflict, as_event
 from app.proactivity.booking_store import Receipt
 from app.runtime.checks import CheckLimits, overlaps
 
@@ -34,8 +50,10 @@ class InquiryResources:
         conflict_id: str | None,
         conflict_revision: str | None,
         now: Callable[[], datetime],
+        changed: Callable[[], None] = lambda: None,
     ):
         self.agenda = agenda
+        self.changed = changed
         self.owner = owner
         self.receipt = receipt
         self.conflict_id = conflict_id
@@ -70,6 +88,7 @@ class InquiryResources:
         )
         self.confirm = False
         self.duration: DurationEvidence | None = None
+        self.calendar_support: CalendarSupport | None = None
         self._approved: set[UUID] = set()
         self._stamp = None
         self._synced_at = now()
@@ -91,6 +110,25 @@ class InquiryResources:
                     applies_to_new_slot=True,
                     source_ref=self.resource_id,
                 )
+
+    def allow_calendar(self) -> None:
+        """확정한 시간으로 같은 일정의 시작과 종료를 옮길 수 있게 한다. allow_confirm 다음에 부른다."""
+        if not self.duration:
+            return  # 새 예약이거나 옮길 길이를 약속할 수 없다.
+        # 마감 직전에 받은 확정 보고를 읽고 일정 반영을 요청할 시간
+        until = self.limits.confirm_before + timedelta(minutes=2)
+        self.limits = self.limits.model_copy(update={"calendar_before": until})
+        self.account = self.account.model_copy(update={"writable_fields": ("start", "end")})
+        self.calendar_support = CalendarSupport(
+            conditional_revision=True,
+            stop_before_send=True,
+            verify_interval=True,
+            recheck=RecheckPolicy(
+                available_until=until + timedelta(minutes=5),
+                min_interval_seconds=2,
+                max_attempts=30,
+            ),
+        )
 
     async def _current(self):
         item, events = await self.agenda.context(self.receipt.calendar_id, self.periods)
@@ -137,7 +175,10 @@ class InquiryResources:
         return [self.account]
 
     async def list_events(self, scope: Scope, period: TimeWindow) -> CalendarSnapshot:
-        if scope != self.selected or period not in self.periods:
+        # 확정된 구간처럼 승인한 구간 안에 드는 것만 읽는다. 그 밖의 일정은 볼 이유가 없다.
+        if scope != self.selected or not any(
+            p.start <= period.start and period.end <= p.end for p in self.periods
+        ):
             raise ResourceReadError("not_found")
         _, events = await self._current()
         return CalendarSnapshot(
@@ -159,21 +200,24 @@ class InquiryResources:
             raise ResourceReadError("revoked")
         item, _ = await self._current()
         checked = self.now()
-        if checked >= self.limits.dial_before:
+        # 일정은 통화가 끝난 뒤에 옮긴다. 발신 마감은 발신부와 후보 검사가 따로 지킨다.
+        until = self.limits.calendar_before or self.limits.dial_before
+        if checked >= until:
             raise ResourceReadError("revoked")
         target = TargetCandidate(
             refs=self.refs,
             destination=f"{item.inquiry.destination} · 끝 {item.inquiry.phone_number[-4:]}",
             relation="same" if query.previous else "first",
             event=as_event(item) if item.window else None,
-            writable_fields=(),
+            writable_fields=self.account.writable_fields,
             duration=self.duration,
+            calendar_support=self.calendar_support,
         )
         return TargetInspection(
             status="unique",
             candidates=(target,),
             checked_at=checked,
-            valid_until=self.limits.dial_before,
+            valid_until=until,
         )
 
     def authorize(self, action: Action, resource_id: str, target: TargetCandidate) -> bool:
@@ -216,13 +260,90 @@ class InquiryResources:
         )
 
     async def create(self, action: Action):
-        raise ActionConflict("시간 문의는 일정을 추가할 수 없습니다.")
+        raise ActionConflict("예약 전화는 일정을 추가할 수 없습니다.")
 
     async def update(self, action: Action):
-        raise ActionConflict("시간 문의는 일정을 변경할 수 없습니다.")
+        raise ActionConflict("승인 조건을 확인하지 않는 일정 변경은 지원하지 않습니다.")
 
-    async def update_guarded(self, action: Action, *, expected_target_ref: str, gate: DispatchGate):
-        raise ActionConflict("시간 문의는 일정을 변경할 수 없습니다.")
+    def _moved(self, action: Action) -> TimeWindow:
+        """이 제안의 원본을 옮기는 작업에서만 새 구간을 읽는다."""
+        arguments = action.arguments
+        if (
+            action.scope != self.selected
+            or action.tool_name != "update_booking_calendar"
+            or action.expected_revision != str(self.receipt.revision)
+            or set(arguments) != {"event_id", "changes"}
+            or arguments["event_id"] != self.resource_id
+        ):
+            raise ActionConflict("승인한 일정의 변경이 아닙니다.")
+        return TimeWindow.model_validate(arguments["changes"])
 
-    async def verify(self, action: Action):
-        raise ResourceReadError("unavailable")
+    async def update_guarded(
+        self, action: Action, *, expected_target_ref: str, gate: DispatchGate
+    ) -> CalendarDispatch:
+        """시작과 종료만 바꾼다. 제목과 문의처는 방금 읽은 원본 그대로 다시 쓴다."""
+        window = self._moved(action)
+        if not self.calendar_support or expected_target_ref != self.refs.target_ref:
+            raise ActionConflict("일정 변경을 승인하지 않은 예약입니다.")
+
+        def reply(dispatch: DispatchState, reason: BlockReason | None = None) -> CalendarDispatch:
+            outcome = {"sent": "succeeded", "not_sent": "failed", "unknown": "unknown"}[dispatch]
+            return CalendarDispatch(
+                dispatch=dispatch,
+                reason=reason,
+                result=CalendarResult(
+                    operation_id=action.operation_id,
+                    outcome=outcome,
+                    execution_confirmed=dispatch == "sent",
+                ),
+            )
+
+        try:
+            item, events = await self._current()
+        except ResourceReadError:
+            return reply("not_sent", "target_changed")
+        if any(overlaps(event.window, window) for event in events):
+            return reply("not_sent", "target_changed")
+        body = AgendaWrite.model_validate(
+            item.model_dump(exclude={"event_id", "revision"})
+            | {"window": window, "expected_revision": item.revision}
+        )
+        now = self.now()
+        if not gate.allows(now):
+            return reply("not_sent", "expired" if now >= gate.send_before else "stopped")
+        try:
+            # 작업 ID를 버전으로 남겨, 응답을 잃어도 이 작업이 쓴 것인지 원본만 읽고 가린다.
+            saved = await self.agenda.put(item.event_id, body, revision=action.operation_id)
+        except AgendaConflict:
+            return reply("not_sent", "target_changed")
+        except ResourceReadError:
+            self.changed()
+            return reply("unknown")
+        if saved.revision != action.operation_id:
+            # 그사이 본인이 같은 시간으로 옮겼다. 이 작업이 쓴 것은 없다.
+            return reply("not_sent", "target_changed")
+        self.changed()
+        return reply("sent")
+
+    async def verify(self, action: Action) -> Verification:
+        """원본을 읽기만 한다. 시각이 같아도 이 작업이 쓴 버전이 아니면 반영됐다고 하지 않는다."""
+        window = self._moved(action)
+        item = await self.agenda.get(self.receipt.calendar_id)
+        verdict = Verdict.UNKNOWN
+        if item.revision == action.operation_id and item.window == window:
+            verdict = Verdict.APPLIED
+        elif str(item.revision) == action.expected_revision:
+            verdict = Verdict.NOT_APPLIED
+        evidence = {
+            "account_id": str(self.agenda.account),
+            "event_id": self.resource_id,
+            "revision": str(item.revision),
+        }
+        if item.window:
+            evidence |= item.window.model_dump(mode="json")
+        return Verification(
+            operation_id=action.operation_id,
+            verdict=verdict,
+            checked_at=self.now(),
+            evidence=evidence,
+        )
