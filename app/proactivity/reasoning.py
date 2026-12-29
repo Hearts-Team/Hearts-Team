@@ -537,6 +537,12 @@ class Proposals:
             if any(record.saved.event_id == event.event_id for record in related):
                 return None
             if by_id:
+                # 일정을 고치면 새로 알리지만, 그 확인이 전화 없이 끝날 때마다 또 알리지는 않는다. 고치기 전의
+                # 제안을 맡은 채면 이미 전화했을 수 있어, 같은 곳에 되풀이해 전화하게 된다.
+                if any(_let_go(record, draft) for record in related) and await asyncio.to_thread(
+                    self._store.entrusted, event.scope, draft.source.resource_id
+                ):
+                    return None
                 # 같은 시간의 다른 업무를 합치거나 제목을 외부로 보낼 필요가 없다.
                 earlier = [r for r in related if _same_plan(r, draft)]
             else:
@@ -545,7 +551,8 @@ class Proposals:
                 return None
             # 번호를 잇는 것은 그 일의 제안이 모두 이것과 같은 일일 때만이다. 고치기 전의 일정으로 만든
             # 제안이 섞여 있으면, 그것이 더 늦게 끝나 새 제안을 가릴 수 있다.
-            mixed = {r.problem_id for r in related if r not in earlier}
+            # Runtime이 맡았다 놓은 일도 새 번호로 시작한다. 확인은 번호마다 한 번만 접수한다.
+            mixed = {r.problem_id for r in related if r not in earlier or r.hold == "released"}
             record = _continue(draft, [r for r in earlier if r.problem_id not in mixed])
             if await asyncio.to_thread(
                 self._store.offer, event.scope, record, related, announce=announce
@@ -676,6 +683,13 @@ def _same_plan(record: ProposalRecord, draft: ProposalRecord) -> bool:
     )
 
 
+def _let_go(record: ProposalRecord, draft: ProposalRecord) -> bool:
+    """고치지 않은 같은 항목을 Runtime이 맡았다 놓은 제안인가."""
+    a, b = record.source, draft.source
+    same = a is not None and (a.resource_id, a.revision) == (b.resource_id, b.revision)
+    return same and record.hold == "released"
+
+
 def _same_time(a: ProposalRecord, b: ProposalRecord) -> bool:
     """종류가 같은 두 제안이 같은 예약 시각이나 같은 마감에 대한 것인가."""
     if b.saved.deadline is None:
@@ -698,9 +712,9 @@ def _done_deadline(record: ProposalRecord, draft: ProposalRecord) -> bool:
 
 
 def _may_offer_again(record: ProposalRecord, now: datetime) -> bool:
-    """해결되지도 맡지도 않은 채 기간만 지났다. 사용자가 알림을 놓쳤을 수 있다."""
-    saved = record.saved
-    return saved.resolved_at is None and record.hold is None and saved.proposal.expires_at <= now
+    """해결되지도 맡기지도 않은 채 기간만 지났거나, 맡은 쪽이 아무것도 하지 않고 놓았다."""
+    saved, free = record.saved, record.hold in (None, "released")
+    return saved.resolved_at is None and free and saved.proposal.expires_at <= now
 
 
 def _entry(record: ProposalRecord) -> Entry:
