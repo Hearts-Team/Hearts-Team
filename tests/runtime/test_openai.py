@@ -17,8 +17,8 @@ from .openai_helpers import client as client
 from .run_helpers import Bank, new_scope
 
 
-def run(client):
-    start = client.post("/runs", json={"message": "화요일 일정"})
+def run(client, message="화요일 일정"):
+    start = client.post("/runs", json={"message": message})
     assert start.status_code == 202
     stream = client.get(f"/runs/{start.json()['run_id']}/events")
     assert "offline-test" not in stream.text
@@ -762,7 +762,7 @@ def test_memory_is_billed_to_same_run_before_main_model(client, api, monkeypatch
     memory = response(call("Extraction", remember=[], forget=[], asked=False), model="gpt-6-luna")
     memory["json"]["usage"]["input_tokens_details"]["cache_write_tokens"] = 8
     responses.extend([memory, response(message("완료"))])
-    result = run(client)
+    result = run(client, "화요일 일정. 나는 오전 회의를 선호해.")
     assert result["status"] == "completed"
     assert [r["model"] for r in sent] == ["gpt-6-luna", "gpt-6.1-terra"]
     usage = result["summary"]["bedrock"]
@@ -776,6 +776,25 @@ def test_memory_is_billed_to_same_run_before_main_model(client, api, monkeypatch
     with sqlite3.connect(budget_path) as db:
         rows = dict(db.execute("SELECT bucket, amount FROM spend"))
     assert rows["run:" + result["run_id"]] == 35400
+
+
+def test_read_only_schedule_bills_only_the_answer(client, api, monkeypatch, budget_path):
+    sent, responses = api
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    monkeypatch.setenv("HEARTS_LLM_MODELS", '{"memory_extract":"luna"}')
+    monkeypatch.setenv("HEARTS_LLM_RUN_USD", "1")
+    responses.append(response(message("완료")))
+    result = run(client, "화요일 일정")
+    assert result["status"] == "completed" and result["message"] == "완료"
+    assert [r["model"] for r in sent] == ["gpt-6.1-terra"]
+    usage = result["summary"]["bedrock"]
+    assert usage["memory_calls"] == 0
+    assert usage["agent_calls"] == usage["total_requests"] == 1
+    assert [row["role"] for row in usage["roles"]] == ["agent"]
+    assert usage["estimated_cost_usd"] == 0.000032
+    with sqlite3.connect(budget_path) as db:
+        rows = dict(db.execute("SELECT bucket, amount FROM spend"))
+    assert rows["run:" + result["run_id"]] == 32000
 
 
 def test_zero_run_limit_stops_before_sdk(client, api, monkeypatch, budget_path):
