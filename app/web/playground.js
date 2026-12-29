@@ -1707,8 +1707,7 @@ function showCauses(parent, {suspects, outside, alongside}) {
     if (outside) append(parent, "small", "이때 바뀐 배포가 없어요. 외부 서비스, 설정, 사용 방식을 먼저 보세요.");
     return;
   }
-  const line = append(parent, "small", "원인 후보 ");
-  suspects.slice(0, 3).forEach(({release, previous}, index) => {
+  const list = (line, items) => items.forEach(({release, previous}, index) => {
     if (index) line.append(", ");
     showRelease(line, release);
     if (!previous) return;
@@ -1716,8 +1715,14 @@ function showCauses(parent, {suspects, outside, alongside}) {
     showRelease(line, previous);
     line.append(" 다음)");
   });
-  if (suspects.length > 3) line.append(" 외 " + (suspects.length - 3) + "개");
+  const line = append(parent, "small", "원인 후보 ");
+  list(line, suspects.slice(0, 3));
   if (outside) line.append(" · 외부 서비스나 사용 방식 때문일 수도 있어요");
+  if (suspects.length <= 3) return;
+  // 실제 원인이 네 번째 뒤에 있는 일도 많아서 나머지도 펼쳐 볼 수 있게 한다.
+  const more = append(parent, "details", "");
+  append(more, "summary", "나머지 후보 " + (suspects.length - 3) + "개");
+  list(append(more, "small", ""), suspects.slice(3));
 }
 
 function knownCost(usage) {

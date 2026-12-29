@@ -1893,7 +1893,11 @@ def test_metrics_shows_changes_and_unknowns_with_release_links(playground):
     expect(status).to_contain_text("서버를 다시 시작하면 사라져요")
     first = panel.locator(".metrics-priorities li")
     expect(first).to_contain_text("실패율 3% → 28%, 1월 6일부터")
-    expect(first).to_contain_text("원인 후보 #301, #300, #299 외 1개 · 외부 서비스나 사용 방식")
+    expect(first).to_contain_text("원인 후보 #301, #300, #299 · 외부 서비스나 사용 방식")
+    fourth = first.get_by_text("#298")
+    expect(fourth).to_be_hidden()
+    first.get_by_text("나머지 후보 1개").press("Enter")
+    expect(fourth).to_be_visible()
     pulls = "https://github.com/Hearts-Team/Hearts-Team/pull/"
     link = first.get_by_role("link", name="#301")
     expect(link).to_have_attribute("href", pulls + "301")
@@ -1908,9 +1912,9 @@ def test_metrics_shows_changes_and_unknowns_with_release_links(playground):
         "href", "https://github.com/Hearts-Team/Hearts-Team/commit/0123456789ab"
     )
     # 형식이 다른 배포 이름은 링크나 태그로 만들지 않는다.
-    expect(worse).to_contain_text("<b>custom</b> 외 2개")
-    expect(worse.locator("a")).to_have_count(4)
-    expect(worse).not_to_contain_text("#304")
+    expect(worse).to_contain_text("<b>custom</b>나머지 후보 2개")
+    expect(worse.locator("a:visible")).to_have_count(4)
+    expect(worse.locator("details a")).to_have_count(4)
     expect(worse).to_contain_text("같은 배포에서 좋아진 점: 대화 판단 모델 요청당 입력")
     expect(worse).not_to_contain_text("외부 서비스")
     expect(better).to_contain_text("좋아짐")
@@ -1918,9 +1922,9 @@ def test_metrics_shows_changes_and_unknowns_with_release_links(playground):
     expect(better).to_contain_text("이때 바뀐 배포가 없어요")
     expect(better).not_to_contain_text("원인 후보")
 
-    expect(panel.locator("details[open]")).to_have_count(0)
+    browsing = panel.locator(".metrics-steps details[open]")
+    expect(browsing).to_have_count(0)
     first.get_by_role("button", name="웹 탐색 근거 보기").press("Enter")
-    browsing = panel.locator("details[open]")
     expect(browsing).to_have_count(1)
     expect(browsing.locator("summary")).to_be_focused()
     expect(browsing).to_contain_text("전체 시간중앙값 1.6분 · p95 2분")

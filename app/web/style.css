@@ -267,6 +267,8 @@ dialog:has(.metrics-report) { width:min(94vw,760px) }
 .metrics-priorities li + li { border-top:1px solid var(--line) }
 .metrics-changes { margin:0; padding:0; list-style:none }
 .metrics-report .metrics-changes li { padding:12px 0; border-top:1px solid var(--line) }
+.metrics-report li details { margin:0; font-size:13px; color:#596174 }
+.metrics-report li summary { width:fit-content; padding:5px 0; border-radius:4px }
 .metrics-tag { padding:1px 8px; border-radius:7px; font-size:13px; font-weight:600 }
 .metrics-tag.worse { background:#ffeaed; color:#b42336 }
 .metrics-tag.better { background:#e1f6ed; color:#136b52 }
