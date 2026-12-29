@@ -14,6 +14,7 @@ from psycopg_pool import AsyncConnectionPool
 from app.contracts import Action, Scope, ToolResult, Verification
 from app.contracts.interfaces import ActionConflict, ExecutionClaim
 from app.memory.idempotency import PersistentOperationStore
+from app.runtime import checkpoint
 from mocks.memory import FakeOperationStore
 from tools.memory_lab import db
 
@@ -227,6 +228,117 @@ def test_concurrent_claim_result_and_verification_survive_reopen(action):
             with pytest.raises(ActionConflict):
                 await restored.record_verification(action, observation(action, 10))
             assert await restored.try_claim(action) == final
+
+    asyncio.run(scenario())
+
+
+async def age(store, *actions):
+    async with store.pool.connection() as conn:
+        await conn.execute(
+            """UPDATE runtime.operation_store
+               SET created_at=now()-interval '3 hours', updated_at=now()-interval '2 hours'
+               WHERE operation_id=ANY(%s)""",
+            ([action.operation_id for action in actions],),
+        )
+
+
+@pytest.mark.memory_db
+def test_sweep_preserves_pending_submission_and_uses_last_write(action, monkeypatch):
+    monkeypatch.setenv("RUNTIME_DATABASE_URL", os.environ[db.TEST_URL])
+
+    async def scenario():
+        async with postgres() as store, checkpoint.open_storage() as storage:
+            pending = action.model_copy(update={"operation_id": uuid4()})
+            abandoned = action.model_copy(update={"operation_id": uuid4()})
+            claim = await store.try_claim(action)
+            late = await store.try_claim(pending)
+            await store.try_claim(abandoned)
+            check = observation(pending, 1, "not_applied")
+            await store.record_verification(pending, check)
+            await age(store, action, pending, abandoned)
+            await storage.store.sweep_ttl()
+            assert await store.lookup(abandoned) is None
+            assert await store.try_claim(action) == "in_progress"
+            assert await store.try_claim(pending) == check
+
+            await store.record_result(
+                claim, ToolResult(operation_id=action.operation_id, outcome="unknown")
+            )
+            result = ToolResult(operation_id=pending.operation_id, outcome="failed")
+            await store.record_result(late, result)
+            proof = Verification(
+                operation_id=action.operation_id, verdict="applied", checked_at=NOW
+            )
+            await store.record_verification(action, proof)
+            await storage.store.sweep_ttl()
+            assert await store.try_claim(action) == proof
+            assert await store.try_claim(pending) == result
+            async with store.pool.connection() as conn:
+                row = await conn.execute(
+                    "SELECT payload FROM runtime.operation_store WHERE operation_id=%s",
+                    (action.operation_id,),
+                )
+                payload = (await row.fetchone())["payload"]
+                assert set(payload) == {"operation_id", "verdict", "checked_at"}
+
+            await age(store, action, pending)
+            assert await store.try_claim(pending) == result
+            async with store.pool.connection() as conn, conn.transaction():
+                # 검증자가 작업 잠금을 잡고 최초 읽기를 하기 직전에도 수거하지 않는다.
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (f"operation:{action.operation_id}",),
+                )
+                await storage.store.sweep_ttl()
+                assert await store.lookup(action) == proof
+                assert await store.lookup(pending) is None
+            await storage.store.sweep_ttl()
+            assert await store.lookup(action) is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.memory_db
+@pytest.mark.parametrize("closed", [False, True])
+def test_sweep_waits_for_open_run_or_recovery_to_disappear(action, closed, monkeypatch):
+    monkeypatch.setenv("RUNTIME_DATABASE_URL", os.environ[db.TEST_URL])
+
+    async def scenario():
+        async with postgres() as store, checkpoint.open_storage() as storage:
+            run = str(uuid4())
+            saved = ToolResult(operation_id=action.operation_id, outcome="unknown")
+            await store.record_result(await store.try_claim(action), saved)
+            other = action.model_copy(update={"operation_id": uuid4()})
+            await store.record_result(
+                await store.try_claim(other),
+                ToolResult(operation_id=other.operation_id, outcome="failed"),
+            )
+            ref = {"operation_id": str(action.operation_id)}
+            value = (
+                {"closed_check": {"recheck": ref}}
+                if closed
+                else {"check": {"execution": {"calendar": {"action": ref}}}}
+            )
+            await storage.store.aput(checkpoint.RUNS, run, value)
+            await age(store, action, other)
+            await storage.store.sweep_ttl()
+            assert await store.try_claim(action) == saved
+            assert await store.lookup(other) is None
+
+            async with store.pool.connection() as conn:
+                await conn.execute(
+                    "UPDATE runtime.store SET expires_at=now() WHERE prefix='runs' AND key=%s",
+                    (run,),
+                )
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT FROM runtime.store WHERE prefix='runs' AND key=%s FOR UPDATE",
+                        (run,),
+                    )
+                    await storage.store.sweep_ttl()
+                    assert await store.try_claim(action) == saved
+            await storage.store.sweep_ttl()
+            assert await store.lookup(action) is None
 
     asyncio.run(scenario())
 

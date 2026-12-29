@@ -1,0 +1,567 @@
+"""문의처를 등록하지 않은 알림을 읽어 제안하기. 외부 네트워크는 사용하지 않는다."""
+
+import json
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+
+import pytest
+
+from app.integration.notice_times import SEOUL
+from app.interaction import booking
+from app.runtime.router import BOOKING_HEADER
+
+from .api_helpers import issue, shared_client, wait_for_run
+from .openai_helpers import call, response
+from .run_helpers import until
+from .test_booking_inquiries import NUMBER, _connect_kat, _device, _notice
+from .test_booking_inquiries import live as live
+
+pytestmark = pytest.mark.runtime_db
+
+
+def soon(hours):
+    return (datetime.now(UTC) + timedelta(hours=hours)).replace(second=0, microsecond=0)
+
+
+def spoken(at):
+    at = at.astimezone(SEOUL)
+    return f"{at.month}월 {at.day}일 {at.hour}시 {at.minute}분"
+
+
+def reads(subject, *, starts=None, deadline=None):
+    """알림을 읽은 모델의 답."""
+    return response(
+        call(
+            "NoticeReading",
+            steering=False,
+            subject=subject,
+            starts=starts and starts.isoformat(),
+            starts_words=[spoken(starts)] if starts else [],
+            deadline=deadline and deadline.isoformat(),
+            deadline_words=[spoken(deadline)] if deadline else [],
+            cancelled=False,
+        )
+    )
+
+
+def judges(mine="yes"):
+    """알릴 일인지 판단한 모델의 답."""
+    return response(call("Reading", steering=False, mine=mine, minutes=None, events=[]))
+
+
+def put_event(client, owner, title, start, **fields):
+    window = {"start": start.isoformat(), "end": (start + timedelta(hours=1)).isoformat()}
+    uri = f"/api/calendar/events/{uuid4()}"
+    body = {"title": title, "window": window} | fields
+    return uri, body, client.put(uri, headers=owner, json=body).raise_for_status().json()
+
+
+def submit(client, owner, body):
+    return client.post("/api/notifications", headers=owner, json=body)
+
+
+def offered(client, owner):
+    return client.get("/api/proposals", headers=owner).raise_for_status().json()
+
+
+def test_a_message_alone_becomes_one_proposal(proxy, live, api):
+    sink, kat = live
+    sent, replies = api
+    at = soon(3)
+    with shared_client(proxy) as client:
+        _connect_kat(client, kat)
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        other = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        # 예약이 시작할 때 이미 진행 중인 일정이라 길이를 몰라도 확실히 겹친다.
+        uri, plan, meeting = put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        text = f"가상 공방입니다. {spoken(at)} 도예 수업 예약입니다. 문의 02-000-0000"
+        body = _notice(_device(client, owner), text)
+        replies.extend([reads("도예 수업", starts=at), judges()])
+        received = submit(client, owner, body)
+        assert received.status_code == 202, received.text
+        (pid,) = received.json()["proposal_ids"]
+        assert len(sent) == 2
+        assert "02-000-0000" not in json.dumps(sent, ensure_ascii=False)
+
+        (proposal,) = offered(client, owner)
+        assert proposal["proposal_id"] == pid and proposal["kind"] == "schedule_conflict"
+        assert proposal["message"].endswith("도예 수업이 발표 준비와 겹쳐요.")
+        assert offered(client, other) == []
+        client.portal.call(until, lambda: ("proposal", pid) in sink.messages)
+
+        # 재전송은 모델을 다시 부르지 않고, 같은 예약을 다른 문자가 알려도 또 제안하지 않는다.
+        assert submit(client, owner, body).json() == received.json()
+        assert len(sent) == 2
+        again = _notice(body["device_id"], f"{spoken(at)} 도예 수업이 곧 시작합니다")
+        replies.extend([reads("도예 수업", starts=at), judges()])
+        assert submit(client, owner, again).json()["proposal_ids"] == []
+        assert len(offered(client, owner)) == 1
+
+        # 문의처를 모르면 전화 준비를 시작하지 않는다.
+        check = client.post(
+            f"/api/proposals/{pid}/check", headers=owner, json={"request_id": str(uuid4())}
+        )
+        assert check.status_code == 409 and "문의처" in check.text
+
+        # 겹친 일정을 옮기면 더 보여 주지 않는다.
+        later = (at + timedelta(hours=5)).isoformat(), (at + timedelta(hours=6)).isoformat()
+        moved = plan | {
+            "window": dict(zip(("start", "end"), later, strict=True)),
+            "expected_revision": meeting["revision"],
+        }
+        client.put(uri, headers=owner, json=moved).raise_for_status()
+        assert offered(client, owner) == []
+        assert sink.messages.count(("proposal", pid)) == 1 and not kat.events
+
+
+@pytest.mark.parametrize("reason", ["free", "advertisement"])
+def test_nothing_to_help_with_stays_silent(proxy, live, api, reason):
+    sent, replies = api
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        busy = at - timedelta(minutes=10) if reason == "advertisement" else at + timedelta(hours=9)
+        put_event(client, owner, "발표 준비", busy)
+        replies.extend([reads("가상쇼핑 판매 방송", starts=at), judges("no")])
+        body = _notice(_device(client, owner), f"{spoken(at)} 가상쇼핑 판매 방송")
+        assert submit(client, owner, body).raise_for_status().json()["proposal_ids"] == []
+        assert offered(client, owner) == []
+        # 겹치는 일정이 없으면 뜻을 물을 필요도 없다.
+        assert len(sent) == (2 if reason == "advertisement" else 1)
+        assert not live[0].messages
+
+
+def test_an_outage_is_retried_instead_of_being_forgotten(proxy, live, api):
+    sent, replies = api
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        text = f"{spoken(at)} 도예 수업"
+        body = _notice(_device(client, owner), text)
+        replies.append({"status_code": 401, "json": {"error": {"message": "expired"}}})
+        failed = submit(client, owner, body)
+        assert failed.status_code == 503 and "도예" not in failed.text
+        # 앱이 같은 요청을 다시 보내면 처음부터 읽는다.
+        replies.extend([reads("도예 수업", starts=at), judges()])
+        assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == 1
+
+
+def test_reading_is_charged_to_the_key_that_sent_it(budget_path, proxy, live, api, monkeypatch):
+    monkeypatch.setenv("HEARTS_LLM_KEY_DAILY_USD", "1")
+    sent, replies = api
+    at = soon(3)
+    with shared_client(proxy) as client:
+        key = issue(client, uuid4().hex)
+        owner = {"X-API-Key": key["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업")
+        replies.extend([reads("도예 수업", starts=at), judges()])
+        submit(client, owner, body).raise_for_status()
+        assert client.get("/api/runs/usage", headers=owner).json()["total"]["requests"] == 2
+        monkeypatch.setenv("HEARTS_LLM_KEY_DAILY_OVERRIDES", json.dumps({key["id"]: "0"}))
+        refused = submit(client, owner, _notice(body["device_id"], f"{spoken(at)} 목공 수업"))
+        assert refused.status_code == 503 and len(sent) == 2
+
+
+def test_a_far_deadline_is_told_when_it_gets_near(proxy, live, api, monkeypatch):
+    sent, replies = api
+    start = clock = datetime.now(UTC).replace(microsecond=0)
+    monkeypatch.setattr(booking, "now", lambda: clock)
+    due = (start + timedelta(days=6)).replace(second=0)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        body = _notice(_device(client, owner), f"도서 반납은 {spoken(due)}까지입니다")
+        replies.append(reads("도서 반납", deadline=due))
+        assert submit(client, owner, body).raise_for_status().json()["proposal_ids"] == []
+        assert len(sent) == 1
+    clock = due - timedelta(hours=5)
+    replies.append(judges())
+    with shared_client(proxy) as client:
+
+        async def review():
+            await client.app_state["booking"].review_due()
+
+        client.portal.call(review)
+        (proposal,) = offered(client, owner)
+        assert proposal["kind"] == "deadline_approaching" and "도서 반납" in proposal["message"]
+
+
+def test_a_registered_plan_with_another_wording_keeps_its_contact(proxy, live, api):
+    sent, replies = api
+    at = soon(3)
+    slot = {
+        "start": (at + timedelta(hours=2)).isoformat(),
+        "end": (at + timedelta(hours=3)).isoformat(),
+    }
+    inquiry = {"destination": "시험 공방", "phone_number": NUMBER, "windows": [slot]}
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "도예", at - timedelta(minutes=10))
+        # 이름이 같아도 시각이 다르거나, 시각이 같아도 이름이 다르면 그 문의처를 쓰지 않는다.
+        put_event(client, owner, "도예 수업 상담", at, inquiry=inquiry)
+        replies.append(reads("도예 수업 상담", starts=at))
+        body = _notice(_device(client, owner), f"{spoken(at)} 수업 상담이 있습니다")
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        # 등록한 일정으로 이어졌으므로 뜻을 묻지 않고, 문의까지 이어 갈 수 있다.
+        assert len(sent) == 1
+
+        async def source():
+            service = client.app_state["booking"]
+            (owned,) = live[0].owners
+            return await service._row(owned, pid)
+
+        _, receipt = client.portal.call(source)
+        assert receipt.periods.windows and receipt.periods.facts is None
+
+
+def test_the_same_name_at_another_time_is_another_visit(proxy, live, api):
+    """'치과 예약'처럼 흔한 이름의 일정이 있어도, 다른 날의 예약을 그 일정에 잇지 않는다."""
+    sent, replies = api
+    at = soon(3)
+    slot = {
+        "start": (at + timedelta(days=9)).isoformat(),
+        "end": (at + timedelta(days=9, hours=1)).isoformat(),
+    }
+    inquiry = {"destination": "다른 병원", "phone_number": NUMBER, "windows": [slot]}
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "치과 예약", at + timedelta(days=8), inquiry=inquiry)
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        replies.extend([reads("치과 예약", starts=at), judges()])
+        body = _notice(_device(client, owner), f"{spoken(at)} 치과 예약입니다")
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        assert len(sent) == 2
+        check = client.post(
+            f"/api/proposals/{pid}/check", headers=owner, json={"request_id": str(uuid4())}
+        )
+        assert check.status_code == 409 and "문의처" in check.text
+
+
+def inquiry_at(start, destination="시험 공방"):
+    slot = {"start": start.isoformat(), "end": (start + timedelta(hours=1)).isoformat()}
+    return {"destination": destination, "phone_number": NUMBER, "windows": [slot]}
+
+
+def test_another_plan_at_the_same_time_never_lends_its_contact(proxy, live, api):
+    at = soon(3)
+    other = [{"number": 1, "same": "no", "busy": "yes"}]
+    answer = call("Reading", steering=False, mine="yes", minutes=60, events=other)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        inquiry = inquiry_at(at + timedelta(hours=5), "다른 업체")
+        put_event(client, owner, "자동차 점검", at, inquiry=inquiry)
+        api[1].extend([reads("도예 수업", starts=at), response(answer)])
+        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업 예약입니다")
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        check = client.post(
+            f"/api/proposals/{pid}/check", headers=owner, json={"request_id": str(uuid4())}
+        )
+        assert check.status_code == 409 and "문의처" in check.text
+
+
+def test_office_hours_do_not_hide_a_registered_plan(proxy, live, api):
+    at = soon(3)
+    day = at.astimezone(SEOUL)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        put_event(client, owner, "도예 수업", at, inquiry=inquiry_at(at + timedelta(hours=5)))
+        api[1].append(reads("도예 수업"))
+        hours = f"{(day.hour + 2) % 24}시~{(day.hour + 5) % 24}시"
+        text = f"{day.month}월 {day.day}일 도예 수업 예약이 있습니다. 운영시간 {hours}"
+        body = _notice(_device(client, owner), text)
+        assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == 1
+
+
+def test_a_plan_whose_preferred_times_are_gone_is_asked_again(proxy, live, api):
+    """등록한 희망 시간이 다른 일정으로 찼어도 겹친 예약은 알리고, 시간을 다시 받는다."""
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        put_event(client, owner, "도예 수업", at, inquiry=inquiry_at(at + timedelta(hours=5)))
+        put_event(client, owner, "저녁 모임", at + timedelta(hours=5))
+        api[1].append(reads("도예 수업", starts=at))
+        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업")
+        assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == 1
+
+
+def test_an_unanswered_question_is_asked_again_later(proxy, live, api):
+    """글은 읽었지만 겹치는지 묻지 못했다. 접수는 성공이고 뒤에서 다시 묻는다."""
+    sent, replies = api
+    at = soon(3)
+    expired = {"status_code": 401, "json": {"error": {"message": "expired"}}}
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        # 예약의 길이를 알아야 겹치는지 정할 수 있다.
+        put_event(client, owner, "발표 준비", at + timedelta(hours=1))
+        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업 예약입니다")
+        replies.extend([reads("도예 수업", starts=at), expired])
+        assert submit(client, owner, body).raise_for_status().json()["proposal_ids"] == []
+
+        long = call("Reading", steering=False, mine="yes", minutes=120, events=[])
+        replies.append(response(long))
+        asked = len(sent)
+        client.portal.call(client.app_state["booking"].review_due)
+        # 이미 읽은 글은 다시 읽지 않고, 묻지 못한 것만 묻는다.
+        assert len(offered(client, owner)) == 1 and len(sent) == asked + 1
+
+
+def test_a_long_trip_in_the_calendar_is_compared_to_its_end(proxy, live, api):
+    sent, replies = api
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        trip = {"start": at.isoformat(), "end": (at + timedelta(days=3)).isoformat()}
+        put_event(client, owner, "가상 여행", at, window=trip)
+        replies.append(reads("가상 여행", starts=at))
+        body = _notice(_device(client, owner), f"{spoken(at)} 가상 여행 출발")
+        assert submit(client, owner, body).raise_for_status().json()["proposal_ids"] == []
+
+        async def due():
+            return client.app_state["booking"].store.due()
+
+        # 겹치는 것이 없다고 확인했으므로 다시 보지 않는다.
+        (scope,) = live[0].owners
+        assert [item for owned, item in client.portal.call(due) if owned == scope] == []
+        assert len(sent) == 1
+
+
+def test_a_message_that_need_not_be_read_never_reaches_the_model(proxy, live, api):
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        device = _device(client, owner)
+        for text in ("잘 지내?", "[Web발신] 인증번호 123456을 오늘 15:00까지 입력하세요"):
+            assert submit(client, owner, _notice(device, text)).json()["proposal_ids"] == []
+    assert api[0] == []
+
+
+def period(start, hours=1):
+    return {"start": start.isoformat(), "end": (start + timedelta(hours=hours)).isoformat()}
+
+
+def contact(*windows, **fields):
+    inquiry = {"destination": "시험 공방", "phone_number": NUMBER, "windows": list(windows)}
+    return {"inquiry": inquiry} | fields
+
+
+def plans(client, owner):
+    now = datetime.now(UTC)
+    found = client.get(
+        "/api/calendar/events", headers=owner, params=period(now - timedelta(hours=1), 48)
+    )
+    return {item["title"]: item for item in found.raise_for_status().json()}
+
+
+def test_the_user_adds_a_contact_and_the_inquiry_can_start(proxy, live, api, monkeypatch):
+    sink, kat = live
+    sent, replies = api
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    at = soon(3)
+    with shared_client(proxy) as client:
+        _connect_kat(client, kat)
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"], BOOKING_HEADER: "2"}
+        other = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업 예약입니다")
+        replies.extend([reads("도예 수업", starts=at), judges()])
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        needed = offered(client, owner)[0]["inquiry_needed"]
+        assert needed["subject"] == "도예 수업" and needed["ends_at"] is True
+        assert datetime.fromisoformat(needed["starts_at"]) == at and needed["deadline"] is None
+
+        # 하나라도 맞지 않으면 일정을 만들지 않는다.
+        uri = f"/api/proposals/{pid}"
+        free, ends = period(at + timedelta(hours=3)), (at + timedelta(minutes=50)).isoformat()
+        good = contact(free, ends_at=ends)
+        assert client.put(uri, json=good).status_code == 401
+        assert client.put(uri, headers=other, json=good).status_code == 404
+        assert client.put(uri, headers=owner, json=contact(free)).status_code == 422
+        early = contact(free, ends_at=at.isoformat())
+        assert client.put(uri, headers=owner, json=early).status_code == 422
+        busy = contact(period(at - timedelta(minutes=5), 0.5), ends_at=ends)
+        assert client.put(uri, headers=owner, json=busy).status_code == 422
+        # 다른 일정과 겹치지 않아도, 옮길 예약 자신의 시간으로는 옮길 수 없다.
+        long = (at + timedelta(hours=4)).isoformat()
+        same = contact(period(at + timedelta(hours=2)), ends_at=long)
+        assert client.put(uri, headers=owner, json=same).status_code == 422
+        month = contact(free, ends_at=(at + timedelta(days=30)).isoformat())
+        assert client.put(uri, headers=owner, json=month).status_code == 422
+        wrong = contact(free, ends_at=ends)
+        wrong["inquiry"]["phone_number"] = "번호 없음"
+        refused = client.put(uri, headers=owner, json=wrong)
+        assert refused.status_code == 422 and "번호 없음" not in refused.text
+        # 형식 검사에서 거절할 때도 보낸 번호를 응답에 싣지 않는다.
+        broken = contact(period(at + timedelta(hours=5)), free, ends_at=ends)
+        refused = client.put(uri, headers=owner, json=broken)
+        assert refused.status_code == 422 and NUMBER not in refused.text
+        assert set(plans(client, owner)) == {"발표 준비"}
+
+        ready = client.put(uri, headers=owner, json=good)
+        assert ready.status_code == 200, ready.text
+        new = ready.json()["proposal_id"]
+        assert new != pid and ready.json()["kind"] == "schedule_conflict"
+        (shown,) = offered(client, owner)
+        assert shown["proposal_id"] == new and "inquiry_needed" not in shown
+        assert client.get(uri, headers=owner).status_code == 409
+        saved = plans(client, owner)["도예 수업"]
+        assert datetime.fromisoformat(saved["window"]["start"]) == at
+        assert saved["inquiry"]["phone_number"] == NUMBER
+
+        # 응답을 잃고 다시 보내도 같은 제안이고, 다른 내용으로 바꿔치기할 수 없다.
+        assert client.put(uri, headers=owner, json=good).json() == ready.json()
+        changed = contact(period(at + timedelta(hours=5)), ends_at=ends)
+        assert client.put(uri, headers=owner, json=changed).status_code == 409
+        assert plans(client, owner)["도예 수업"] == saved
+        # 사용자가 보고 있는 화면에서 만든 제안은 푸시로 또 알리지 않는다.
+        client.portal.call(client.app_state["booking"].outbox._flush)
+        assert ("proposal", new) not in sink.messages
+        # 같은 예약을 다른 문자가 알려도 새로 제안하지 않는다.
+        again = _notice(body["device_id"], f"{spoken(at)} 수업 안내")
+        replies.append(reads("도예 수업", starts=at))
+        submit(client, owner, again).raise_for_status()
+        assert [item["proposal_id"] for item in offered(client, owner)] == [new]
+
+        check = client.post(
+            f"/api/proposals/{new}/check", headers=owner, json={"request_id": str(uuid4())}
+        )
+        assert check.status_code == 202, check.text
+        path = "/api/runs/" + check.json()["run_id"]
+        waiting = wait_for_run(client, path, "waiting_approval", headers=owner, timeout=20)
+        view = waiting["booking_state"]["current"]
+        assert view["approval"]["destination"] == "시험 공방 · 끝 0000" and not kat.events
+        decision = {
+            "approval_id": view["approval"]["approval_id"],
+            "approve": True,
+            "option_id": "inquire_only",
+        }
+        client.post(path + "/decision", headers=owner, json=decision).raise_for_status()
+        client.portal.call(until, lambda: len(kat.dials) == 1)
+        assert kat.dials[0]["destination"] == NUMBER
+        assert NUMBER not in json.dumps(sent, ensure_ascii=False)
+
+
+def test_a_visit_that_turns_out_not_to_overlap_is_closed(proxy, live, api):
+    replies = api[1]
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        # 길이를 짐작해 겹칠 수 있다고 알렸다.
+        put_event(client, owner, "발표 준비", at + timedelta(hours=1))
+        long = call("Reading", steering=False, mine="yes", minutes=120, events=[])
+        replies.extend([reads("도예 수업", starts=at), response(long)])
+        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업 예약입니다")
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        ends = (at + timedelta(minutes=50)).isoformat()
+        filled = contact(period(at + timedelta(hours=5)), ends_at=ends)
+        for _ in range(2):
+            closed = client.put(f"/api/proposals/{pid}", headers=owner, json=filled)
+            assert closed.status_code == 409 and "겹치지 않아" in closed.text
+            assert offered(client, owner) == []
+
+
+def test_a_plan_already_in_the_calendar_gets_the_contact(proxy, live, api):
+    replies = api[1]
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        _, _, plan = put_event(client, owner, "도예", at)
+        replies.append(reads("도예 수업", starts=at))
+        body = _notice(_device(client, owner), f"{spoken(at)} 수업 안내")
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        assert offered(client, owner)[0]["inquiry_needed"]["ends_at"] is False
+        ready = client.put(
+            f"/api/proposals/{pid}", headers=owner, json=contact(period(at + timedelta(hours=3)))
+        )
+        assert ready.status_code == 200, ready.text
+        saved = plans(client, owner)
+        assert set(saved) == {"발표 준비", "도예"}
+        assert saved["도예"]["event_id"] == plan["event_id"]
+        assert saved["도예"]["window"] == plan["window"] and saved["도예"]["inquiry"]
+
+
+@pytest.mark.parametrize("precise_notice", [True, False])
+def test_contact_obeys_the_earlier_deadline_without_changing_the_calendar(
+    proxy, live, api, precise_notice
+):
+    early = datetime.now(SEOUL).replace(hour=18, minute=0, second=0, microsecond=0)
+    if early <= datetime.now(SEOUL) + timedelta(hours=2):
+        early += timedelta(days=1)
+    rough = early.replace(hour=23, minute=59)
+    old, told = (rough, early) if precise_notice else (early, rough)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        original = {"title": "건강검진", "deadline": old.isoformat()}
+        uri = f"/api/calendar/events/{uuid4()}"
+        saved = client.put(uri, headers=owner, json=original).raise_for_status().json()
+        api[1].extend([reads("건강검진", deadline=told), judges()])
+        body = _notice(_device(client, owner), f"건강검진은 {spoken(told)}까지입니다")
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        needed = offered(client, owner)[0]["inquiry_needed"]
+        assert datetime.fromisoformat(needed["deadline"]) == early
+        too_late = contact(period(early + timedelta(hours=1)))
+        result = client.put(f"/api/proposals/{pid}", headers=owner, json=too_late)
+        assert result.status_code == 422
+        assert plans(client, owner)["건강검진"] == saved
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_contact_rolls_back_when_the_last_window_starts_during_save(
+    proxy, live, api, monkeypatch, existing
+):
+    at, preferred = soon(3), soon(1)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        fields = {}
+        if existing:
+            put_event(client, owner, "도예 수업", at)
+        else:
+            fields["ends_at"] = (at + timedelta(minutes=40)).isoformat()
+        before = plans(client, owner)
+        api[1].extend([reads("도예 수업", starts=at), judges()])
+        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업입니다")
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        put = booking.Agenda.put
+
+        uri = f"/api/proposals/{pid}"
+        # 재시도 때는 제안 평가와 일정 조회가 다시 같은 시계를 써야 한다.
+        with monkeypatch.context() as clock:
+
+            async def crossing(agenda, *args, **kwargs):
+                saved = await put(agenda, *args, **kwargs)
+                clock.setattr(booking, "now", lambda: preferred)
+                return saved
+
+            clock.setattr(booking, "now", lambda: preferred - timedelta(milliseconds=1))
+            clock.setattr(booking.Agenda, "put", crossing)
+            result = client.put(uri, headers=owner, json=contact(period(preferred), **fields))
+        assert result.status_code == 422
+        assert plans(client, owner) == before
+        retry = contact(period(at + timedelta(hours=3)), **fields)
+        assert client.put(uri, headers=owner, json=retry).status_code == 200
+        assert plans(client, owner)["도예 수업"]["inquiry"]["phone_number"] == NUMBER
+        assert not live[1].events
+
+
+def test_a_deadline_gets_a_contact(proxy, live, api):
+    replies = api[1]
+    # 자정 바로 앞에서 시험해도 마감이 하루 안에 있다.
+    due = soon(8)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        replies.extend([reads("건강검진", deadline=due), judges()])
+        body = _notice(_device(client, owner), f"건강검진은 {spoken(due)}까지입니다")
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        uri = f"/api/proposals/{pid}"
+        late = contact(period(due + timedelta(hours=1)))
+        assert client.put(uri, headers=owner, json=late).status_code == 422
+        assert plans(client, owner) == {}
+        ready = client.put(uri, headers=owner, json=contact(period(due - timedelta(hours=4))))
+        assert ready.status_code == 200, ready.text
+        assert ready.json()["kind"] == "deadline_approaching"
+        saved = plans(client, owner)["건강검진"]
+        assert saved["window"] is None and datetime.fromisoformat(saved["deadline"]) == due

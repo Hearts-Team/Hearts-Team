@@ -11,10 +11,9 @@ import pytest
 import sqlalchemy as sa
 from fastapi import FastAPI
 
-from app.contracts import NotificationFacts, Proposal
 from app.interaction import booking
 from app.interaction.apns import APNs
-from app.proactivity.booking_store import BookingStore, Periods, Receipt
+from app.proactivity.booking_store import BookingStore
 from app.proactivity.store import metadata
 from app.runtime.router import BOOKING_HEADER
 from tests.interaction.test_phone import FakeKat, sample_report
@@ -357,8 +356,10 @@ def test_delayed_notification_replay_after_restart_and_decline(proxy, live, api)
         body["device_id"] = _device(client, key)
         _plan(client, key, "도예 수업")
         _plan(client, key, "신규 교육", deadline=True)
-        bad = client.post("/api/notifications", headers=key, json=body | {"excerpt": "친구와 대화"})
-        assert bad.status_code == 422 and "친구" not in bad.text
+        chat = body | {"request_id": str(uuid4()), "excerpt": "친구와 대화"}
+        bad = client.post("/api/notifications", headers=key, json=chat)
+        # 때를 말하지 않는 글은 접수만 하고 모델에도 보내지 않는다.
+        assert bad.status_code == 202 and bad.json()["proposal_ids"] == []
         receipt = (
             client.post("/api/notifications", headers=key, json=body).raise_for_status().json()
         )
@@ -422,7 +423,7 @@ def test_owner_linking_empty_ambiguous_changed_or_deleted_data(proxy, live):
         def submit(body, headers=owner):
             return client.post("/api/notifications", headers=headers, json=body)
 
-        assert submit(notice).status_code == 422
+        assert submit(notice).json()["proposal_ids"] == []
         assert submit(notice, other).status_code == 404
         assert "도예" not in submit(notice | {"extra": "private"}).text
         uri, plan, item = _plan(client, owner, "도예 수업", conflict=False)
@@ -688,6 +689,49 @@ def test_without_token_and_later_review_after_restart(proxy, live, monkeypatch):
 
 
 @pytest.mark.runtime_db
+def test_late_registration_does_not_undo_logout(proxy, live):
+    with shared_client(proxy) as client:
+        owner, other = ({"X-API-Key": issue(client, uuid4().hex)["api_key"]} for _ in range(2))
+        uri, refused = f"/api/devices/{uuid4()}", []
+
+        def register(headers, **values):
+            body = {"platform": "ios", "push_token": TOKEN} | values
+            response = client.put(uri, headers=headers, json=body)
+            if response.status_code == 409:
+                refused.append(response.json())
+            return response.status_code
+
+        def registered():
+            store = client.app_state["booking"].store
+            return [len(store.devices(scope)) for scope in live[0].owners]
+
+        assert register(owner, sequence=1) == 204
+        assert client.delete(uri + "?sequence=3", headers=owner).status_code == 204
+        assert register(owner, sequence=2) == 409
+        assert refused == [{"detail": "이 기기의 더 최근 요청을 이미 처리했습니다.", "sequence": 3}]
+        assert registered() == [0]
+        assert register(other, sequence=4) == 204
+        # 기기를 넘긴 앞사람의 해제는 큰 순번이어도 새 주인에게 영향을 주지 않는다.
+        assert client.delete(uri + "?sequence=99", headers=owner).status_code == 204
+        # 그 사람이 해제하기 전에 보낸 등록은 막는다.
+        assert register(owner, sequence=98) == 409
+        assert sorted(registered()) == [0, 1]
+        # 순번이 뒤처진 앱도 응답의 순번에서 이어 세면 로그아웃할 수 있다.
+        behind = client.delete(uri + "?sequence=1", headers=other)
+        assert behind.status_code == 409 and behind.json()["sequence"] == 4
+        assert client.delete(uri + "?sequence=5", headers=other).status_code == 204
+        assert registered() == [0, 0]
+        assert register(other, sequence=6) == 204
+        for wrong in (0, 2**53):
+            assert register(other, sequence=wrong) == 422
+            assert client.delete(f"{uri}?sequence={wrong}", headers=other).status_code == 422
+        # 순번을 보내지 않는 앱은 도착한 순서대로 처리한다.
+        assert client.delete(uri, headers=other).status_code == 204
+        assert register(owner) == 204
+        assert sorted(registered()) == [0, 1]
+
+
+@pytest.mark.runtime_db
 def test_same_request_and_title_deliver_only_to_own_devices(proxy, live):
     sink, kat = live
     with shared_client(proxy) as client:
@@ -722,44 +766,6 @@ def test_same_request_and_title_deliver_only_to_own_devices(proxy, live):
                 == 404
             )
         assert not kat.events
-
-
-@pytest.mark.runtime_db
-def test_a_receipt_without_a_contact_does_not_stop_the_service(proxy, live):
-    """문의처를 모르는 접수가 남아 있어도 조회, 재확인, 푸시 전송은 계속된다."""
-    at = datetime.now(UTC)
-    facts = NotificationFacts(subject="도서 반납", deadline=at + timedelta(hours=9))
-    number, pid = uuid4(), uuid4()
-    receipt = Receipt(
-        event_id=number,
-        notification_id=number,
-        digest="0" * 64,
-        occurred_at=at,
-        calendar_id=number,
-        revision=number,
-        periods=Periods(original=None, windows=(), facts=facts),
-        review_at=at,
-        expires_at=at + timedelta(days=1),
-    )
-    proposal = Proposal(
-        proposal_id=pid,
-        kind="deadline_approaching",
-        message="도서 반납이 오늘까지예요.",
-        expires_at=at + timedelta(hours=5),
-    )
-    with shared_client(proxy) as client:
-        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
-        _device(client, owner)
-        service = client.app_state["booking"]
-        (scope,) = live[0].owners
-        service.store.receive(scope, number, (receipt,))
-        service.store.add_proposal(scope, proposal, number, deadline=facts.deadline)
-        assert client.get("/api/proposals", headers=owner).raise_for_status().json() == []
-        assert client.get(f"/api/proposals/{pid}", headers=owner).status_code == 409
-        client.portal.call(service.review_due)
-        client.portal.call(service.outbox._flush)
-        assert live[0].messages == []
-        assert service.store.receive(scope, number)[0].review_at == receipt.review_at
 
 
 @pytest.mark.runtime_db
