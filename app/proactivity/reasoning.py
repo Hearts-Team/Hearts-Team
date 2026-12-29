@@ -533,19 +533,15 @@ class Proposals:
                 return None
             if by_id:
                 # 같은 시간의 다른 업무를 합치거나 제목을 외부로 보낼 필요가 없다.
-                earlier = [
-                    r
-                    for r in related
-                    if r.source
-                    and r.source.resource_id == event.resource_id
-                    and r.source.revision == event.revision
-                    and r.saved.conflict == draft.saved.conflict
-                ]
+                earlier = [r for r in related if _same_plan(r, draft)]
             else:
                 earlier = await self._same_problem(draft, related)
             if not all(_may_offer_again(record, now) for record in earlier):
                 return None
-            record = _continue(draft, earlier)
+            # 번호를 잇는 것은 그 일의 제안이 모두 이것과 같은 일일 때만이다. 고치기 전의 일정으로 만든
+            # 제안이 섞여 있으면, 그것이 더 늦게 끝나 새 제안을 가릴 수 있다.
+            mixed = {r.problem_id for r in related if r not in earlier}
+            record = _continue(draft, [r for r in earlier if r.problem_id not in mixed])
             if await asyncio.to_thread(
                 self._store.offer, event.scope, record, related, announce=announce
             ):
@@ -657,6 +653,24 @@ class Proposals:
         return problems[candidates[answer.case - 1].case_id]
 
 
+def _same_plan(record: ProposalRecord, draft: ProposalRecord) -> bool:
+    """직접 등록한 항목은 번호와 버전이 같아야 같은 일이다. 이미 처리한 마감은 버전이 바뀌어도 같은 일이다.
+
+    문의처를 모른 채 알림의 글만으로 만든 제안에는 항목이 없으므로 시각과 이름으로 비교한다.
+    """
+    if record.source is None:
+        return False
+    if record.source.resource_id == str(record.saved.event_id):
+        return _same_time(record, draft) and same_name(
+            record.source.facts.subject, draft.source.facts.subject
+        )
+    return (
+        record.source.resource_id == draft.source.resource_id
+        and record.saved.conflict == draft.saved.conflict
+        and (record.source.revision == draft.source.revision or _done_deadline(record, draft))
+    )
+
+
 def _same_time(a: ProposalRecord, b: ProposalRecord) -> bool:
     """종류가 같은 두 제안이 같은 예약 시각이나 같은 마감에 대한 것인가."""
     if b.saved.deadline is None:
@@ -668,6 +682,14 @@ def _last_moment(deadline: datetime) -> datetime:
     """0시 마감은 전날의 끝을 뜻하므로 "31일까지"(23:59)와 같게 본다."""
     midnight = deadline.astimezone(USER_TIMEZONE).time() == time()
     return deadline - timedelta(minutes=1) if midnight else deadline
+
+
+def _done_deadline(record: ProposalRecord, draft: ProposalRecord) -> bool:
+    """이미 처리한 마감이면 제목, 문의처, 희망 시간을 고쳐도 새 일이 아니다. 마감이 바뀌면 새 일이다.
+
+    충돌은 해결된 뒤에도 다시 생길 수 있으므로 여기서 막지 않는다.
+    """
+    return bool(record.saved.resolved_at and record.saved.deadline and record.about == draft.about)
 
 
 def _may_offer_again(record: ProposalRecord, now: datetime) -> bool:

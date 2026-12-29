@@ -369,8 +369,9 @@ result = await runtime.run(task, on_event=events.append)
 | 브라우저가 자료를 얻지 못했거나 검색 서비스가 실패를 반환함 | `tool_completed` | `failed` |
 | 전화로 예약이 확정됨(`CONFIRMED`) 또는 문의에 답을 받음(`ANSWERED`) | `tool_completed` | `succeeded` |
 | 상대가 대안을 제시하거나 추가 확인을 요청함(`ALTERNATIVE`, `NEEDS_USER`) | `tool_completed` | `partial` |
-| 정상 종료 후 상대가 거절함(`DECLINED`) 또는 보고 없이 전화를 받지 않음 | `tool_completed` | `failed` |
+| 정상 종료 후 상대가 거절함(`DECLINED`) 또는 보고 없이 미응답·통화 중·수신 거절(`NO_ANSWER`, `BUSY`, `REJECTED`) | `tool_completed` | `failed` |
 | 정상 종료 후 보고가 없거나 결과가 `UNKNOWN`임 | `tool_completed` | `unknown` |
+| 발신 접수 뒤 `FAILED`나 `CANCELED`로 끝났고 업무 보고가 없음 | `tool_completed` | `unknown` |
 | 같은 통화의 보고는 있지만 종료 상태가 실패·취소 등으로 보고와 어긋남 | `tool_completed` | `unknown` |
 | 도구 실행 중 예외가 발생하거나 실행이 취소됨 | `tool_failed` 또는 `tool_cancelled` | `unknown` |
 
