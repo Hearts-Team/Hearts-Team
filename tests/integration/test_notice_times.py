@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from app.integration.notice_times import confirm
+from app.integration.notice_times import confirm, may_mean
 
 # 2026년 12월 29일 화요일 오전 10시. 연말이라 연도를 틀리기 쉽다.
 RECEIVED = datetime.fromisoformat("2026-12-29T10:00:00+09:00")
@@ -191,3 +191,25 @@ def test_midnight_at_the_end_of_a_day():
     assert due("12월 31일까지", "2027-01-01T00:00") == at("2026-12-31T23:59")
     # 0시에 시작하는 일은 전날 밤이 아니다.
     assert start("1월 1일 00:00", "2027-01-02T00:00") is None
+
+
+@pytest.mark.parametrize(
+    ("text", "same"),
+    [
+        # 때를 말하지 않으면 이름만으로 잇는다.
+        ("도예 수업이 변경되었습니다", True),
+        ("내일 도예 수업", True),
+        ("12월 30일 오후 3시 도예 수업", True),
+        ("모레 도예 수업", False),
+        ("1월 5일 오후 3시 도예 수업", False),
+        ("내일 도예 수업이 오후 4시로 바뀌었습니다", False),
+    ],
+)
+def test_a_plan_with_the_same_name_can_be_another_visit(text, same):
+    assert may_mean(at("2026-12-30T15:00"), text, RECEIVED, hour=True) is same
+
+
+def test_an_hour_in_the_message_does_not_rule_out_a_deadline():
+    text = "건강검진은 12월 31일까지. 접수 시간 09:00~17:00"
+    assert may_mean(at("2026-12-31T23:59"), text, RECEIVED, hour=False)
+    assert not may_mean(at("2027-01-31T23:59"), text, RECEIVED, hour=False)

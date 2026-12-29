@@ -59,6 +59,16 @@ def confirm(
     return datetime.combine(day, time(23, 59), SEOUL)
 
 
+def may_mean(at: datetime, text: str, received: datetime, *, hour: bool) -> bool:
+    """글이 이 때의 일을 말할 수 있는가. 날짜나 시각이 적혀 있는데 맞지 않을 때만 아니라고 한다."""
+    local = at.astimezone(SEOUL)
+    days = _days(text, received.astimezone(SEOUL).date())
+    clocks = _clocks(text) if hour else set()
+    return (not days or local.date() in days) and (
+        not clocks or (local.hour, local.minute) in clocks
+    )
+
+
 def _quoted(word: str, text: str) -> bool:
     """글에 그대로 있는가. "11월 30일"에서 "1월 30일"을 옮긴 것처럼 수를 자른 것은 아니다."""
     word = "".join(word.split())

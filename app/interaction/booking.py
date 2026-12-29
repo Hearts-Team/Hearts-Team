@@ -45,7 +45,12 @@ from app.core.database import booking_database
 from app.core.logging import RunLog
 from app.core.quota import QuotaSubject
 from app.core.usage import UsageTracker, using
+<<<<<<< HEAD
 from app.integration.agenda import Agenda, AgendaConflict, account_id
+=======
+from app.integration.agenda import Agenda, account_id
+from app.integration.notice_times import may_mean
+>>>>>>> feature/notice-proposals
 from app.integration.notices import read_notice
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
 from app.proactivity.reasoning import Proposals
@@ -107,6 +112,11 @@ def _text(value: str) -> str:
     return "".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
+def _same_day(item: AgendaEntry, body: IncomingNotification) -> bool:
+    at = item.window.start if item.window else item.deadline
+    return may_mean(at, body.excerpt, body.occurred_at, hour=item.window is not None)
+
+
 async def _match(agenda: Agenda, body: IncomingNotification) -> list[AgendaEntry]:
     if body.calendar_event_id:
         item = await agenda.get(body.calendar_event_id)
@@ -121,7 +131,8 @@ async def _match(agenda: Agenda, body: IncomingNotification) -> list[AgendaEntry
         if not item.inquiry:
             continue
         title = _text(item.title)
-        if title and title in excerpt:
+        # 이름이 같아도 알림에 적힌 때가 다르면 다른 예약이거나 옮긴 예약이다. 글을 읽어 가린다.
+        if title and title in excerpt and _same_day(item, body):
             if any(title in previous or previous in title for previous in titles):
                 raise HTTPException(
                     422, "일정을 구분할 수 없습니다. calendar_event_id를 지정하세요."
@@ -377,9 +388,15 @@ class Booking:
         facts = receipt.periods.facts
         calendar = later = None
         if facts.starts_at and facts.starts_at > now():
-            # 예약이 이미 일정에 있으면 끝나는 시각까지 담기도록 넉넉하게 읽는다.
-            period = TimeWindow(start=facts.starts_at, end=facts.starts_at + timedelta(days=1))
-            calendar = await Agenda(self.storage.store, owner).snapshot(period)
+            agenda, start = Agenda(self.storage.store, owner), facts.starts_at
+            end = start + timedelta(days=1)
+            calendar = await agenda.snapshot(TimeWindow(start=start, end=end))
+            # 여행처럼 하루보다 긴 예약이 이미 일정에 있으면 끝까지 읽어야 겹치는지 알 수 있다.
+            last = max(
+                (e.window.end for e in calendar.events if e.window.start == start), default=end
+            )
+            if last > end:
+                calendar = await agenda.snapshot(TimeWindow(start=start, end=last))
         event = Event(
             scope=owner,
             event_id=receipt.event_id,
@@ -429,9 +446,10 @@ class Booking:
             if saved.review_at:
                 await self._evaluate(owner, saved, announce=False)
             rows = await asyncio.to_thread(self.store.sources, owner, (saved.event_id,))
-            if not rows:
-                raise HTTPException(409, "겹치는 일정이 없어졌습니다.")
+            # 끝나는 시각을 알고 보니 겹치지 않을 수도 있다. 그때도 답할 수 없는 제안을 남기지 않는다.
             await self.proposals.resolve(owner, proposal_id)
+            if not rows:
+                raise HTTPException(409, "겹치지 않아 더 도울 일이 없습니다.")
         return await self.proposals.get_proposal(owner, rows[0].proposal_id)
 
     async def _enroll(
@@ -446,31 +464,29 @@ class Booking:
         agenda, windows = Agenda(self.storage.store, owner), body.inquiry.windows
         item = await _registered(agenda, facts)
         event_id = item.event_id if item else uuid5(proposal_id, "agenda")
-        # 등록한 뒤에 거절하면 쓰지 못할 일정이 남는다. 희망 시간부터 확인한다.
-        taken = [
-            event
-            for window in windows
-            for event in (await agenda.snapshot(window)).events
-            if event.event_id != str(event_id)
-        ]
-        if not _available(windows, taken, now()):
-            raise HTTPException(422, "일정과 겹치지 않는 미래의 희망 시간을 등록하세요.")
-        window = item.window if item else None
-        if facts.starts_at and window is None:
-            if body.ends_at is None or body.ends_at <= facts.starts_at:
+        window, start = item.window if item else None, facts.starts_at
+        if start and window is None:
+            if body.ends_at is None or not start < body.ends_at <= start + timedelta(days=1):
                 raise HTTPException(422, "예약이 끝나는 시각을 확인하세요.")
-            window = TimeWindow(start=facts.starts_at, end=body.ends_at)
+            window = TimeWindow(start=start, end=body.ends_at)
         try:
-            item = await agenda.put(
-                event_id,
-                AgendaWrite(
-                    title=item.title if item else facts.subject,
-                    window=window,
-                    deadline=item.deadline if item else facts.deadline,
-                    inquiry=body.inquiry,
-                    expected_revision=item.revision if item else None,
-                ),
+            draft = AgendaWrite(
+                title=item.title if item else facts.subject,
+                window=window,
+                deadline=item.deadline if item else facts.deadline,
+                inquiry=body.inquiry,
+                expected_revision=item.revision if item else None,
             )
+            # 등록한 뒤에 거절하면 쓰지 못할 일정이 남는다. 옮길 예약 자신의 시간까지 먼저 비교한다.
+            taken = [
+                event
+                for slot in windows
+                for event in (await agenda.snapshot(slot)).events
+                if event.event_id != str(event_id)
+            ]
+            if not _available(windows, taken + ([draft] if window else []), now()):
+                raise HTTPException(422, "일정과 겹치지 않는 미래의 희망 시간을 등록하세요.")
+            item = await agenda.put(event_id, draft)
         except AgendaConflict:
             raise HTTPException(409, "일정이 바뀌었습니다. 다시 확인하세요.") from None
         except ValueError:

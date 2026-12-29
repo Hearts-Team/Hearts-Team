@@ -198,6 +198,49 @@ def test_a_registered_plan_with_another_wording_keeps_its_contact(proxy, live, a
         assert receipt.periods.windows and receipt.periods.facts is None
 
 
+def test_the_same_name_at_another_time_is_another_visit(proxy, live, api):
+    """'치과 예약'처럼 흔한 이름의 일정이 있어도, 다른 날의 예약을 그 일정에 잇지 않는다."""
+    sent, replies = api
+    at = soon(3)
+    slot = {
+        "start": (at + timedelta(days=9)).isoformat(),
+        "end": (at + timedelta(days=9, hours=1)).isoformat(),
+    }
+    inquiry = {"destination": "다른 병원", "phone_number": NUMBER, "windows": [slot]}
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "치과 예약", at + timedelta(days=8), inquiry=inquiry)
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        replies.extend([reads("치과 예약", starts=at), judges()])
+        body = _notice(_device(client, owner), f"{spoken(at)} 치과 예약입니다")
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        assert len(sent) == 2
+        check = client.post(
+            f"/api/proposals/{pid}/check", headers=owner, json={"request_id": str(uuid4())}
+        )
+        assert check.status_code == 409 and "문의처" in check.text
+
+
+def test_a_long_trip_in_the_calendar_is_compared_to_its_end(proxy, live, api):
+    sent, replies = api
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        trip = {"start": at.isoformat(), "end": (at + timedelta(days=3)).isoformat()}
+        put_event(client, owner, "가상 여행", at, window=trip)
+        replies.append(reads("가상 여행", starts=at))
+        body = _notice(_device(client, owner), f"{spoken(at)} 가상 여행 출발")
+        assert submit(client, owner, body).raise_for_status().json()["proposal_ids"] == []
+
+        async def due():
+            return client.app_state["booking"].store.due()
+
+        # 겹치는 것이 없다고 확인했으므로 다시 보지 않는다.
+        (scope,) = live[0].owners
+        assert [item for owned, item in client.portal.call(due) if owned == scope] == []
+        assert len(sent) == 1
+
+
 def test_a_message_that_need_not_be_read_never_reaches_the_model(proxy, live, api):
     with shared_client(proxy) as client:
         owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
@@ -253,6 +296,12 @@ def test_the_user_adds_a_contact_and_the_inquiry_can_start(proxy, live, api, mon
         assert client.put(uri, headers=owner, json=early).status_code == 422
         busy = contact(period(at - timedelta(minutes=5), 0.5), ends_at=ends)
         assert client.put(uri, headers=owner, json=busy).status_code == 422
+        # 다른 일정과 겹치지 않아도, 옮길 예약 자신의 시간으로는 옮길 수 없다.
+        long = (at + timedelta(hours=4)).isoformat()
+        same = contact(period(at + timedelta(hours=2)), ends_at=long)
+        assert client.put(uri, headers=owner, json=same).status_code == 422
+        month = contact(free, ends_at=(at + timedelta(days=30)).isoformat())
+        assert client.put(uri, headers=owner, json=month).status_code == 422
         wrong = contact(free, ends_at=ends)
         wrong["inquiry"]["phone_number"] = "번호 없음"
         refused = client.put(uri, headers=owner, json=wrong)
@@ -301,6 +350,25 @@ def test_the_user_adds_a_contact_and_the_inquiry_can_start(proxy, live, api, mon
         client.portal.call(until, lambda: len(kat.dials) == 1)
         assert kat.dials[0]["destination"] == NUMBER
         assert NUMBER not in json.dumps(sent, ensure_ascii=False)
+
+
+def test_a_visit_that_turns_out_not_to_overlap_is_closed(proxy, live, api):
+    replies = api[1]
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        # 길이를 짐작해 겹칠 수 있다고 알렸다.
+        put_event(client, owner, "발표 준비", at + timedelta(hours=1))
+        long = call("Reading", steering=False, mine="yes", minutes=120, events=[])
+        replies.extend([reads("도예 수업", starts=at), response(long)])
+        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업 예약입니다")
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        ends = (at + timedelta(minutes=50)).isoformat()
+        filled = contact(period(at + timedelta(hours=5)), ends_at=ends)
+        for _ in range(2):
+            closed = client.put(f"/api/proposals/{pid}", headers=owner, json=filled)
+            assert closed.status_code == 409 and "겹치지 않아" in closed.text
+            assert offered(client, owner) == []
 
 
 def test_a_plan_already_in_the_calendar_gets_the_contact(proxy, live, api):
