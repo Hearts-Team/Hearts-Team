@@ -641,6 +641,32 @@ class PhoneService:
             error="통화 기록을 확인할 수 없습니다." + CHECK_KAT,
         )
 
+    async def _poll_until_finished(self, call: Call) -> None:
+        while not call.finished:
+            try:
+                async with call._lock:
+                    await self._require_live(call, check_report=True)
+                    await self._poll(call)
+            except HTTPException as exc:
+                if exc.status_code not in (502, 503):
+                    raise
+            if not call.finished:
+                await call.wait_for_change(POLL_SECONDS)
+
+    async def wait_report(self, operation_id: UUID) -> None:
+        """예약 통화가 끝나고 보고를 읽을 수 있을 때까지 기다린다. 결과는 원래 조회로만 읽는다.
+
+        받지 않은 전화처럼 보고가 올 수 없는 상태면 바로 돌아온다. 제한 시간이 지나면 TimeoutError다.
+        """
+        call = self.calls.get(operation_id)
+        if call is None:
+            return
+        async with asyncio.timeout(CALL_WAIT_SECONDS):
+            await self._poll_until_finished(call)
+        if call.receipt and call.receipt.status == "COMPLETED" and call.report is None:
+            # 종료 상태가 결과 콜백보다 먼저 도착할 수 있다.
+            await call.wait_for_change(RESULT_GRACE_SECONDS)
+
     async def wait_for_result(self, call: Call) -> ToolResult:
         """통화가 끝날 때까지 상태를 조회한다. 대기 중에는 잠금을 잡지 않는다."""
         async with call._lock:
@@ -650,14 +676,7 @@ class PhoneService:
         try:
             # 화면을 닫아도 서버가 조회한다.
             async with asyncio.timeout(CALL_WAIT_SECONDS):
-                while not call.finished:
-                    try:
-                        await self.refresh(call)
-                    except HTTPException as exc:
-                        if exc.status_code not in (502, 503):
-                            raise
-                    if not call.finished:
-                        await call.wait_for_change(POLL_SECONDS)
+                await self._poll_until_finished(call)
 
             view = call.view(self.client)
             if view.status == "COMPLETED" and view.reporting and not view.result:

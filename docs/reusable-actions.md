@@ -208,6 +208,8 @@ uv run python -m tools.runtime_benchmark --checks --case preapproval_stop
 
 [종료 전 재조회](../tests/runtime/test_check_scenario.py)는 기본으로 꺼져 있다. Interaction과 반환 방식을 합의한 구성에서만 `ExecutionProviders(recheck_pending_before_close=True, ...)`로 켠다. 최초 발신이 `sent`와 `pending`을 반환하고 승인에 일정 변경이 포함된 경우에만 원래 작업을 한 번 조회한다. 제공자의 최소 간격 동안 실행 자리를 반환한다. 실행 보관·원본 조회·일정 반영 기한을 지키며 조회 전에 횟수를 기록한다. 재기동 후에는 이 대기를 반복하지 않는다. 계속 미확인이면 남은 횟수와 간격으로 종료 후 재조회한다. 취소하거나 종료한 실행에서는 보고가 도착해도 새 작업을 시작하지 않는다.
 
+통화가 언제 끝날지 알 수 있는 발신부는 [ExecutionProviders.wait_report](../app/runtime/check_execution.py)를 지정한다. 최소 간격 대신 원래 통화가 끝나 보고를 읽을 수 있을 때까지 자리를 비우고 기다린 뒤 한 번 조회한다. 기다림은 신호일 뿐 결과가 아니며, 실패하거나 기한이 지나도 같은 조회로만 판단한다. [대기 시험](../tests/runtime/test_check_wait_report.py)은 보고 도착, 보고 없음, 취소와 재시작에서 발신과 일정 쓰기 횟수를 확인한다. 기다리던 서버가 재시작하면 다시 기다리지 않고 종료 후 재조회로 넘기므로 예약 결과만 갱신하고 일정은 바꾸지 않는다. 공용 서버는 아직 지정하지 않는다.
+
 [종료 후 재조회](../tests/runtime/test_check_end_recovery.py)에서 제공자 내부 취소가 발생해도 원본 참조와 다음 조회 예약을 유지한다. 저장된 선점 기한이 지나야 같은 작업을 다시 조회한다. 서버 종료나 상위 작업 취소는 그대로 전파한다.
 
 ### 알림 인계와 제안 해결

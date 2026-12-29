@@ -8,12 +8,13 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 
 from app.contracts import Action, Approval, ApprovalStatus, TaskStatus
 from app.contracts.booking import CallEvidence
 from app.contracts.operations import RecheckPolicy
 from app.integration.connectors.kat import KatClient, KatSettings, Receipt
+from app.interaction import phone as phone_module
 from app.interaction.booking_phone import KatBookingPhone
 from app.interaction.phone import ConfirmReport, InquiryState, PhoneService
 from app.runtime.check_results import project_result
@@ -348,3 +349,40 @@ def test_confirm_is_supported_only_for_a_listed_number(listed, contacts, support
 
     _run(scenario)
     assert not case.fake.events
+
+
+@pytest.mark.parametrize("ending", ["reported", "silent", "NO_ANSWER", "too-long", "gone"])
+def test_waiting_for_the_report_only_reads_the_same_call(monkeypatch, ending):
+    monkeypatch.setattr(phone_module, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(phone_module, "RESULT_GRACE_SECONDS", 0.05)
+    case = Confirmation()
+
+    async def scenario():
+        async with case.dialled() as (record, send):
+            waiting = asyncio.create_task(case.service.wait_report(case.action.operation_id))
+            await asyncio.sleep(0.05)
+            assert not waiting.done()
+            if ending == "too-long":
+                waiting.cancel()
+                monkeypatch.setattr(phone_module, "CALL_WAIT_SECONDS", 0.05)
+                with pytest.raises(TimeoutError):
+                    await case.service.wait_report(case.action.operation_id)
+                return
+            if ending == "gone":
+                case.service._discard(record)
+                with pytest.raises(HTTPException, match="404"):
+                    await waiting
+                return await case.service.wait_report(case.action.operation_id)
+            if ending == "reported":
+                assert await send(case.body()) == 200
+                await asyncio.sleep(0.03)
+                # 보고를 받았어도 통화가 끝나기 전에는 돌아오지 않는다.
+                assert not waiting.done()
+            case.fake.state = "NO_ANSWER" if ending == "NO_ANSWER" else "COMPLETED"
+            await waiting
+            assert record.finished and bool(record.report) == (ending == "reported")
+            assert record.inquiry.reads == 0
+
+    _run(scenario)
+    assert not case.fake.dials
+    assert {method for method, _ in case.fake.events} == {"GET"}
