@@ -86,6 +86,10 @@ def test_inquiry_uses_separate_agent_and_only_structured_report():
     assert api.dials[0]["agentId"] == inquiry
     assert api.dials[0]["record"] is False
     assert api.dials[0]["inputs"]["operationId"] == str(operation)
+    # 확정 전화와 같이 시각 예시와 400 재전송을 안내한다. 12/29 시험 통화의 보고가 400으로 끝났다.
+    prompt = api.agents[1]["prompt"]
+    assert "+09:00처럼" in prompt and "400으로 답하면" in prompt
+    assert len(prompt) <= 8000
 
 
 def test_confirm_agent_is_separate_and_its_tool_fits_the_report_we_accept():
