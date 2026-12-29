@@ -387,19 +387,47 @@ def test_a_booked_time_is_not_told_as_the_deadline_of_the_plan(proxy, live, api,
 
 
 @pytest.mark.parametrize(
-    ("title", "told"),
-    [("건강 검진", 0), ("건강검진 예약", 0), ("건강검진 결과 상담", 1), ("팀 회의", 1)],
+    ("subject", "title", "told"),
+    [
+        ("건강검진", "건강 검진", 0),
+        ("건강검진", "건강검진 예약", 0),
+        ("건강검진", "건강검진 결과 상담", 1),
+        ("건강검진", "팀 회의", 1),
+        # 앞으로 잡을 예약의 마감이다. 이미 잡힌 수업을 갈 날로 보지 않는다.
+        ("필라테스 예약", "필라테스", 1),
+    ],
 )
-def test_a_visit_already_planned_is_not_hurried(proxy, live, api, title, told):
+def test_a_visit_already_planned_is_not_hurried(proxy, live, api, subject, title, told):
     """마감 전에 갈 날을 적어 두었으면 조용히 있는다. 이름이 비슷하기만 한 일정은 그 일이 아니다."""
     with shared_client(proxy) as client:
         owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
         put_event(client, owner, title, tomorrow(10, 30))
         due = tomorrow(23, 59)
-        api[1].extend([reads("건강검진", deadline=due)] + [judges()] * told)
-        body = _notice(_device(client, owner), f"건강검진 기한은 {spoken(due)}까지입니다")
+        api[1].extend([reads(subject, deadline=due)] + [judges()] * told)
+        body = _notice(_device(client, owner), f"{subject} 기한은 {spoken(due)}까지입니다")
         assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == told
         assert len(offered(client, owner)) == told
+
+
+@pytest.mark.parametrize("days", [1, 6])
+def test_a_cancelled_visit_does_not_hide_the_deadline(proxy, live, api, monkeypatch, days):
+    """취소됐으니 다시 예약하라는 글이다. 일정에 그 방문이 남아 있어도 마감 전날에는 알린다."""
+    clock = datetime.now(UTC).replace(microsecond=0)
+    monkeypatch.setattr(booking, "now", lambda: clock)
+    due = (clock + timedelta(days=days)).replace(second=0)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "건강검진", due - timedelta(hours=9))
+        api[1].extend([reads("건강검진", deadline=due), judges()])
+        text = f"의료진 사정으로 건강검진 예약이 취소되었습니다. {spoken(due)}까지 다시 예약하세요"
+        body = _notice(_device(client, owner), text)
+        told = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        assert len(told) == (days == 1)
+        if days > 1:
+            clock = due - timedelta(hours=5)
+            client.portal.call(client.app_state["booking"].review_due)
+        (shown,) = offered(client, owner)
+        assert shown["kind"] == "deadline_approaching" and api[1] == []
 
 
 @pytest.mark.parametrize("planned", [True, False])
