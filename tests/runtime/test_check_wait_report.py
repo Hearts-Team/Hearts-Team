@@ -3,16 +3,17 @@
 import asyncio
 from dataclasses import replace
 from datetime import timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from app.contracts.booking import CallEvidence
-from app.runtime import checkpoint
+from app.runtime import check_rechecks, checkpoint, runs
+from app.runtime.runs import MAX_ACTIVE, run_capacity
 from mocks.check_fixtures import enable_execution
 
 from .check_fakes import CheckExample
-from .run_helpers import call
+from .run_helpers import call, until
 from .test_check_acceptance import serve
 from .test_check_end_recovery import closed_result
 from .test_check_execution import SLOT, approve, prepare, start, submit_approval
@@ -99,6 +100,134 @@ def test_report_during_the_wait_moves_the_entry_in_the_same_run(monkeypatch):
     _run(scenario)
 
 
+@pytest.mark.parametrize("when", ["full", "slot-timeout", "calendar-expired", "read-expired"])
+def test_pending_report_has_separate_slot_and_read_deadlines(monkeypatch, when):
+    case = Waiting(monkeypatch)
+    scene = case.scene
+    model = prepare([call("update_booking_calendar", "write", **SLOT)])
+
+    async def scenario():
+        async with case.serve(model) as (client, checks):
+            run = await start(client, checks, scene)
+            await submit_approval(client, run)
+            await case.started.wait()
+            calls = model.ainvoke.await_count
+            recover = AsyncMock(wraps=scene.phone.recover)
+            monkeypatch.setattr(scene.phone, "recover", recover)
+            case.publish()
+            if when == "slot-timeout":
+                monkeypatch.setattr(runs, "REPORT_SLOT_TIMEOUT_SECONDS", 0.1)
+            scene.clock = {
+                "full": scene.calendar_before - timedelta(seconds=0.1),
+                "slot-timeout": scene.clock,
+                "calendar-expired": scene.calendar_before,
+                "read-expired": run.check.execution.phone.recheck.available_until,
+            }[when]
+            capacity = run_capacity()
+            held = [capacity.reserve() for _ in range(MAX_ACTIVE)]
+            reserve = Mock(wraps=capacity.reserve)
+            monkeypatch.setattr(capacity, "reserve", reserve)
+            try:
+                case.release.set()
+                await asyncio.wait_for(asyncio.shield(run.worker), 2)
+                assert run._slot is None and capacity.full
+                # 이미 마감된 실행은 대기열에도 들어가지 않는다.
+                assert reserve.call_count == (0 if when.endswith("-expired") else 1)
+                next_slot = capacity.reserve()
+                held.append(next_slot)
+                capacity.release(held.pop(0))
+                assert next_slot.is_set()
+            finally:
+                for slot in held:
+                    capacity.release(slot)
+            closed = await closed_result(checks, run)
+            assert model.ainvoke.await_count == calls
+            assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
+            if when == "read-expired":
+                recover.assert_not_awaited()
+                assert closed.execution.phone.reads == 0
+                assert closed.booking_result.outcome == "UNKNOWN"
+            else:
+                recover.assert_awaited_once_with(case.actions[0])
+                assert closed.execution.phone.reads == 1 and not closed.recheck
+                assert closed.status == "partial_failed"
+                assert closed.booking_result.outcome == "CONFIRMED"
+                assert closed.booking_result.calendar == "failed"
+
+    _run(scenario)
+
+
+@pytest.mark.parametrize("boundary", ["claim", "record", "read-expired"])
+def test_pending_read_checks_its_own_deadline_at_save(monkeypatch, boundary):
+    case = Waiting(monkeypatch)
+    scene = case.scene
+    model = prepare("조회 마감")
+
+    async def scenario():
+        async with case.serve(model) as (client, checks):
+            run = await start(client, checks, scene)
+            await submit_approval(client, run)
+            await case.started.wait()
+            case.publish()
+            save = checks.ledger.save_execution
+
+            async def cross_deadline(*args, **kwargs):
+                phone = run.check.execution.phone
+                if boundary == "claim" or phone.reads:
+                    scene.clock = (
+                        phone.recheck.available_until
+                        if boundary == "read-expired"
+                        else scene.calendar_before
+                    )
+                return await save(*args, **kwargs)
+
+            monkeypatch.setattr(checks.ledger, "save_execution", cross_deadline)
+            recover = AsyncMock(wraps=scene.phone.recover)
+            monkeypatch.setattr(scene.phone, "recover", recover)
+            case.release.set()
+            await run.worker
+            closed = await closed_result(checks, run)
+            recover.assert_awaited_once_with(case.actions[0])
+            assert closed.execution.phone.reads == 1
+            assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
+            if boundary == "read-expired":
+                assert closed.booking_result.outcome == "UNKNOWN"
+                assert closed.recheck.stopped == "expired"
+            else:
+                assert closed.booking_result.outcome == "CONFIRMED"
+                assert closed.booking_result.calendar == "failed"
+
+    _run(scenario)
+
+
+def test_busy_readers_defer_the_original_call_without_spending_an_attempt(monkeypatch):
+    case = Waiting(monkeypatch)
+    scene = case.scene
+    monkeypatch.setattr(check_rechecks, "_MAX_READS", 1)
+
+    async def scenario():
+        async with case.serve(prepare("대기")) as (client, checks):
+            run = await start(client, checks, scene)
+            await submit_approval(client, run)
+            await case.started.wait()
+            case.publish()
+            scene.clock = scene.calendar_before
+            with checks.rechecks.pending_read() as allowed:
+                assert allowed
+                case.release.set()
+                await run.worker
+                first = await closed_result(checks, run)
+                assert first.booking_result.outcome == "UNKNOWN"
+                assert first.recheck.attempts == 0 and first.execution.phone.reads == 0
+            await checks.rechecks.drain_once()
+            final = await closed_result(checks, run)
+            assert final.booking_result.outcome == "CONFIRMED"
+            assert final.booking_result.calendar == "failed"
+            assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
+
+    _run(scenario)
+
+
 @pytest.mark.parametrize("ending", ["no-report", "error", "too-long"])
 def test_missing_report_ends_truthfully_and_later_report_never_writes(monkeypatch, ending):
     case = Waiting(monkeypatch)
@@ -143,7 +272,7 @@ def test_missing_report_ends_truthfully_and_later_report_never_writes(monkeypatc
     _run(scenario)
 
 
-@pytest.mark.parametrize("ending", ["cancel", "restart"])
+@pytest.mark.parametrize("ending", ["cancel", "restart", "cancel-queued"])
 def test_stopping_during_the_wait_neither_redials_nor_writes(monkeypatch, ending):
     case = Waiting(monkeypatch)
     scene, storage = case.scene, checkpoint.memory_storage()
@@ -154,9 +283,19 @@ def test_stopping_during_the_wait_neither_redials_nor_writes(monkeypatch, ending
             run = await start(client, checks, scene)
             await submit_approval(client, run)
             await case.started.wait()
-            if ending == "cancel":
-                view = (await client.post(f"/api/runs/{run.id}/cancel")).json()
-                assert view["status"] == "cancelled"
+            if ending.startswith("cancel"):
+                capacity = run_capacity()
+                held = []
+                try:
+                    if ending == "cancel-queued":
+                        held = [capacity.reserve() for _ in range(MAX_ACTIVE)]
+                        case.release.set()
+                        await until(lambda: run._slot is not None and not run.active)
+                    view = (await client.post(f"/api/runs/{run.id}/cancel")).json()
+                    assert view["status"] == "cancelled" and run._slot is None
+                finally:
+                    for slot in held:
+                        capacity.release(slot)
         case.publish()
         if ending == "restart":
             again = AsyncMock()
@@ -171,7 +310,7 @@ def test_stopping_during_the_wait_neither_redials_nor_writes(monkeypatch, ending
                 closed = await closed_result(checks, run)
             assert closed.booking_result.outcome == "CONFIRMED"
             assert closed.booking_result.calendar == "failed"
-            assert (closed.status == "cancelled") == (ending == "cancel")
+            assert (closed.status == "cancelled") == ending.startswith("cancel")
             assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
             if ending == "restart":
                 # 발신을 접수한 서버만 기다린다. 복원한 실행은 같은 통화를 다시 기다리지 않는다.

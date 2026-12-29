@@ -120,6 +120,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 MAX_ACTIVE = 8
+REPORT_SLOT_TIMEOUT_SECONDS = 5
 # 다음 실행에 넘길 말의 글자 수 합. 바로 앞에서 주고받은 말은 이보다 길어도 모두 넘긴다.
 RECENT_MAX_CHARS = 4000
 END_RETRY_SECONDS = 15
@@ -803,6 +804,27 @@ class Run:
     async def _reacquire(self) -> None:
         self._slot = run_capacity().reserve()
         await self._slot.wait()
+
+    async def resume_after_report(self, until: datetime) -> bool:
+        """이미 발신한 실행은 자리 대기가 끝나도 미발신으로 만료시키지 않는다."""
+        seconds = min(REPORT_SLOT_TIMEOUT_SECONDS, (until - self.now()).total_seconds())
+        if seconds <= 0:
+            return False
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + seconds
+        slot = self._slot = run_capacity().reserve()
+        acquired = False
+        try:
+            async with asyncio.timeout_at(deadline):
+                await slot.wait()
+            acquired = loop.time() < deadline and self.now() < until
+            return acquired
+        except TimeoutError:
+            return False
+        finally:
+            # 시간 초과와 취소가 자리 배정과 겹쳐도 다음 대기자에게 넘긴다.
+            if not acquired:
+                self._release(slot)
 
     def _search_progress(self, preview: web_search.SearchPreview) -> None:
         if self.voice_character is None:
