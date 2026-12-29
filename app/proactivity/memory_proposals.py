@@ -53,6 +53,7 @@ LIFETIME = timedelta(days=7)
 SCHEDULE_DAYS = 14
 MAX_OPEN = 3
 CHECK_INTERVAL = timedelta(seconds=60)
+VENUE_CHECK_INTERVAL = timedelta(seconds=1)
 FAILURE_WAIT = timedelta(minutes=10)
 DAILY_CHECKS = 24
 CHECK_SECONDS = 60
@@ -395,6 +396,8 @@ class MemoryProposals:
         self.clock = clock
         self._locks: WeakValueDictionary[Scope, asyncio.Lock] = WeakValueDictionary()
         self._checks: dict[Scope, asyncio.Task] = {}
+        # 이 서버에서 마친 시연 검토만 구분한다. 남은 시간만으로는 실패 대기와 구별할 수 없다.
+        self._venue_checks: set[tuple[Scope, datetime]] = set()
         self._timers: dict[Scope, asyncio.TimerHandle] = {}
         self._tasks: set[asyncio.Task] = set()
         self._changes = 0
@@ -409,6 +412,7 @@ class MemoryProposals:
         for timer in self._timers.values():
             timer.cancel()
         self._timers.clear()
+        self._venue_checks.clear()
         tasks = [*self._tasks, *self._checks.values()]
         for task in tasks:
             task.cancel()
@@ -427,29 +431,40 @@ class MemoryProposals:
         async with self._lock(scope):
             record, snapshot = await self._settle(await self._load(scope))
             tools = self._tools(scope, snapshot.round_id, chat_only=snapshot.chat_only)
-            if tools and self._due(record, snapshot):
-                today = snapshot.at.date()
-                record = record.model_copy(
-                    update={
-                        # 끝내지 못하고 서버가 멈춘 확인도 실패로 센다. 끝나면 다시 정한다.
-                        "next_check_at": self.clock() + FAILURE_WAIT,
-                        "day": today,
-                        "count": record.count + 1 if record.day == today else 1,
-                    }
-                )
-                await self._save(record)
-                self._checks[scope] = asyncio.create_task(
-                    self._check(snapshot, tools, usage_key_id, log_key_id)
-                )
-            retry = None
-            # 답 업로드와 직전 확인이 엇갈린 경우에도 60초 간격과 일일 예산을 유지한다.
-            if snapshot.round_id and record.next_check_at and scope not in self._checks:
-                wait = record.next_check_at - self.clock()
-                if timedelta() < wait <= CHECK_INTERVAL and self._due(
-                    record.model_copy(update={"next_check_at": None}), snapshot
+            if not tools or not self._needs_check(record, snapshot):
+                return ProposalList(scope in self._checks, record.open), None
+
+            # 시작할지 다시 조회할지 한 시각으로 결정한다. 사이에 대기가 끝나도 둘 다 놓치지 않는다.
+            now = self.clock()
+            if deadline := record.next_check_at:
+                if (
+                    snapshot.round_id
+                    and not snapshot.chat_only
+                    and (scope, deadline) in self._venue_checks
                 ):
-                    retry = math.ceil(wait.total_seconds())
-            return ProposalList(scope in self._checks, record.open), retry
+                    # 이 조회에만 적용한다. 장부가 없거나 채팅 전용이면 기본 간격을 지킨다.
+                    deadline = deadline - CHECK_INTERVAL + VENUE_CHECK_INTERVAL
+                if now < deadline:
+                    wait = deadline - now
+                    retry = None
+                    if snapshot.round_id and wait <= CHECK_INTERVAL:
+                        retry = math.ceil(wait.total_seconds())
+                    return ProposalList(False, record.open), retry
+
+            today = snapshot.at.date()
+            record = record.model_copy(
+                update={
+                    # 끝내지 못하고 서버가 멈춘 확인도 실패로 센다. 끝나면 다시 정한다.
+                    "next_check_at": now + FAILURE_WAIT,
+                    "day": today,
+                    "count": record.count + 1 if record.day == today else 1,
+                }
+            )
+            await self._save(record)
+            self._checks[scope] = asyncio.create_task(
+                self._check(snapshot, tools, usage_key_id, log_key_id)
+            )
+            return ProposalList(True, record.open), None
 
     async def in_chat(
         self, scope: Scope, *, usage_key_id: UUID | None, log_key_id: UUID | None
@@ -719,13 +734,12 @@ class MemoryProposals:
             tools.extend(CAPABILITIES)
         return tools
 
-    def _due(self, record: ProposalRecord, snapshot: _Snapshot) -> bool:
+    def _needs_check(self, record: ProposalRecord, snapshot: _Snapshot) -> bool:
         if (
             not snapshot.memories
             or record.scope in self._checks
             or len(record.open) >= MAX_OPEN
             or run_capacity().full
-            or (record.next_check_at and self.clock() < record.next_check_at)
             or (record.day == snapshot.at.date() and record.count >= DAILY_CHECKS)
         ):
             return False
@@ -791,6 +805,12 @@ class MemoryProposals:
             else:
                 outcome = result
             await self._save(record.model_copy(update=changes))
+            if current.round_id and not current.chat_only and result != "failed":
+                key = (basis.scope, now + wait)
+                self._venue_checks.add(key)
+                asyncio.get_running_loop().call_later(
+                    CHECK_INTERVAL.total_seconds(), self._venue_checks.discard, key
+                )
             # 모델 전송 성공과 제안 저장은 다르다. 소유자나 판단 근거는 로그에 남기지 않는다.
             decisions.info("memory_proposal outcome=%s", outcome)
 
