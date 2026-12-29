@@ -25,6 +25,7 @@ from app.contracts import Scope
 from app.core.config import RUNTIME_RETENTION_MINUTES
 from app.core.key_usage import UsageLedger
 from app.core.quota import QuotaManager
+from app.memory.idempotency import delete_expired_operations
 from app.memory.store import MemoryPostgresStore, delete_expired_memories
 
 from .activity import ActivityHistory
@@ -85,7 +86,12 @@ class RuntimeStore(MemoryPostgresStore):
         # 다른 종류의 정리는 계속하되 실패는 주기 작업에 돌려준다.
         removed = 0
         errors = []
-        for sweep in (_delete_expired_items, delete_expired_memories, _delete_expired_runs):
+        for sweep in (
+            _delete_expired_items,
+            delete_expired_memories,
+            _delete_expired_runs,
+            delete_expired_operations,
+        ):
             try:
                 async with self.conn.connection() as conn:
                     removed += await sweep(conn)
