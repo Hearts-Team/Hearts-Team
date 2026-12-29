@@ -4,6 +4,7 @@ import pytest
 
 from app.integration.notice_text import (
     MAX_PLAIN,
+    moves_deadline,
     names_a_plan,
     prepare,
     says_booked,
@@ -291,6 +292,36 @@ def test_only_a_fixed_booking_counts():
         "12/30 10시 예약이 취소되었습니다. 12/31까지 다시 예약하세요",
     ):
         assert not says_booked(text), text
+
+
+def test_only_a_moved_deadline_counts():
+    for text in (
+        "건강검진 기한이 1월 31일까지로 연장되었습니다",
+        "건강검진 기한이 1월 31일까지\n연장되었습니다",
+        "[기한 연장] 건강검진 1월 31일까지",
+        "건강검진 기한 연장 안내: 1월 31일까지",
+        "납부 기한이 1.31(금)까지로 연장되어 안내드립니다",
+        "도서 반납 기한 연장이 완료되었습니다. 1월 31일까지",
+        "기한이 2주 연장되었습니다. 1월 31일까지",
+        "과제 마감일을 1월 31일로 바꿨습니다",
+        "건강검진 마감일이 1월 5일로 앞당겨졌습니다",
+    ):
+        assert moves_deadline(text), text
+    for text in (
+        "도서 반납은 1월 8일까지입니다. 연장은 앱에서 가능합니다",
+        "기한 연장을 원하시면 1월 8일까지 신청하세요",
+        "기한 연장 신청 안내: 1월 8일까지",
+        "기한 연장 완료 시 문자를 드립니다. 1월 8일까지",
+        "기한은 연장되지 않습니다. 1월 8일까지",
+        "기한이 연장되면 다시 안내드립니다",
+        "기한을 연장했다면 무시하세요",
+        "기한을 연장하셨나요? 1월 8일까지입니다",
+        # 옮긴 것이 기한이 아니다.
+        "담당자가 변경되었습니다. 건강검진은 12월 31일까지",
+        "기한은 12월 31일까지이며 장소가 변경되었습니다",
+        "비밀번호를 12월 31일까지 변경하세요",
+    ):
+        assert not moves_deadline(text), text
 
 
 def test_only_news_about_the_plan_is_tied_to_it_by_name():
