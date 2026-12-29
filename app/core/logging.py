@@ -20,7 +20,7 @@ from app.contracts.interfaces import StepStop
 from .config import BEDROCK_PRESETS, LUNA_MODEL_ID, OPENAI_MODEL_ID, ModelRole
 
 logger = logging.getLogger("uvicorn.error.hearts.events")
-# 남긴 로그와 허용 목록으로 바꾸기 전의 도구 이름을 받는다. 도구 이름은 그대로 저장하지 않는다.
+# 남긴 로그와, 로그에는 남지 않는 도구나 응답 형식의 원래 이름을 받는다. 이름은 그대로 저장하지 않는다.
 observers: list[Callable[[dict[str, Any], str | None], None]] = []
 SCHEMA = "hearts.run.v1"
 _TOOLS = {"get_schedule", "web_search", "browser_use", "make_phone_call", "update_calendar_event"}
@@ -185,9 +185,13 @@ class RunLog:
         tool_name=None,
         model_id=None,
         error_code=None,
+        answer: str | None = None,
         **fields,
     ) -> None:
-        """단계와 상태는 고정값만 사용한다. 로그 기록 실패가 실행·정산을 바꾸지 않는다."""
+        """단계와 상태는 고정값만 사용한다. 로그 기록 실패가 실행·정산을 바꾸지 않는다.
+
+        answer는 모델에 요청한 응답 형식의 이름이다. 로그에 남기지 않고 observers에만 전달한다.
+        """
         try:
             data = _Fields(
                 run_id=self.run_id,
@@ -221,8 +225,9 @@ class RunLog:
             )
             logger.log(level, "%s", json.dumps(record, separators=(",", ":"), allow_nan=False))
             if not self.mock:
+                name = tool_name if type(tool_name) is str else answer
                 for observe in observers:
-                    observe(record, tool_name if type(tool_name) is str else None)
+                    observe(record, name)
         except Exception:
             # 검증 예외에도 입력값이 들어갈 수 있다. 본문이나 traceback을 출력하지 않는다.
             return
