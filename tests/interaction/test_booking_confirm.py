@@ -9,13 +9,19 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from app.contracts import Action, Approval, ApprovalStatus
+from app.contracts import Action, Approval, ApprovalStatus, TaskStatus
+from app.contracts.booking import CallEvidence
 from app.contracts.operations import RecheckPolicy
 from app.integration.connectors.kat import KatClient, KatSettings, Receipt
+from app.interaction.booking_phone import KatBookingPhone
 from app.interaction.phone import ConfirmReport, InquiryState, PhoneService
+from app.runtime.check_results import project_result
 from mocks.check_fixtures import CheckExample
+from tests.runtime.test_check_results import approved
 
 from .test_phone import FakeKat, sample_report
+
+NUMBER = "020000000"
 
 
 class Confirmation:
@@ -219,3 +225,86 @@ def test_lost_write_reply_keeps_the_first_report_and_its_time(monkeypatch):
             assert (await case.restored()).received_at == record.received_at
 
     _run(scenario)
+
+
+ALTERNATIVE = {"outcome": "ALTERNATIVE", "alternatives": ["2030-04-13T10:00:00+09:00"]}
+
+
+@pytest.mark.parametrize(
+    "name,changes,outcome,phrase",
+    [
+        ("dental", {}, "CONFIRMED", "예약을 4월 12일 금요일 오전 9시로 옮겼어요."),
+        ("checkup", {}, "CONFIRMED", "12월 31일 화요일 오전 9시로 예약을 확정했어요."),
+        # 아래는 모두 확정했다는 보고지만 승인과 맞지 않는다. 성사됐다고 하지 않고 확인을 부탁한다.
+        (
+            "dental",
+            {"start": "2030-04-20T09:00:00+09:00"},
+            "UNKNOWN",
+            "승인한 시간대를 벗어났어요.",
+        ),
+        (
+            "dental",
+            {"start": "2030-04-12T12:00:00+09:00"},
+            "UNKNOWN",
+            "승인한 시간대를 벗어났어요.",
+        ),
+        ("dental", {"start": "2030-04-12T11:45:00+09:00"}, "UNKNOWN", "승인한 조건과 달라요."),
+        ("dental", {"end": "2030-04-12T10:00:00+09:00"}, "UNKNOWN", "승인한 조건과 달라요."),
+        ("checkup", {"end": "2030-12-31T12:30:00+09:00"}, "UNKNOWN", "승인한 조건과 달라요."),
+        ("dental", {"booking": "MISMATCHED"}, "UNKNOWN", "같은 대상인지 확인하지 못했어요."),
+        ("dental", {"booking": "UNKNOWN"}, "UNKNOWN", "같은 대상인지 확인하지 못했어요."),
+        ("checkup", {"booking": "UNKNOWN"}, "UNKNOWN", "같은 대상인지 확인하지 못했어요."),
+        ("dental", {"start": ""}, "UNKNOWN", "확정된 예약 시각을 확인하지 못했어요."),
+        ("dental", {"late": True}, "UNKNOWN", "기한 안에 확정됐는지 확인하지 못했어요."),
+        ("dental", {"start": ""} | ALTERNATIVE, "ALTERNATIVE", "다른 시간을 제안받았어요."),
+        ("dental", {"start": "", "outcome": "DECLINED"}, "DECLINED", "요청을 거절했어요."),
+        ("dental", {"start": "", "outcome": "NEEDS_USER"}, "NEEDS_USER", "추가 확인이 필요해요."),
+        ("dental", {"start": "", "outcome": "UNKNOWN"}, "UNKNOWN", "확인하지 못했어요."),
+    ],
+)
+def test_only_a_matching_confirmation_is_told_as_done(name, changes, outcome, phrase):
+    state, action = approved(name=name)
+    case = Confirmation(name)
+    case.action = action
+    phone = KatBookingPhone(
+        case.service,
+        action.scope,
+        case.scene.resources,
+        inquiry_numbers=frozenset({NUMBER}),
+        now=case.scene.now,
+    )
+    late = "late" in changes
+    changes = {key: value for key, value in changes.items() if key != "late"}
+
+    async def scenario():
+        async with case.dialled() as (record, send):
+            assert await send(case.body(**changes)) == 200
+            if late:
+                # 마감 정각은 기한 안이 아니다.
+                record.received_at = case.scene.confirm.requirements.confirm_before
+            # 통화가 끝났다고 확인하기 전에는 보고가 있어도 결과로 쓰지 않는다.
+            waiting = CallEvidence.from_result(action, await phone.recover(action))
+            assert waiting.report == "pending" and waiting.effect == "unknown"
+            case.fake.state = "COMPLETED"
+            case.scene.clock += timedelta(seconds=3)
+            return CallEvidence.from_result(action, await phone.recover(action))
+
+    evidence = asyncio.run(asyncio.wait_for(scenario(), 10))
+    told = evidence.effect in ("rescheduled", "booked")
+    assert told == (changes.get("outcome", "CONFIRMED") == "CONFIRMED")
+    execution = state.execution
+    called = execution.phone.model_copy(
+        update={"evidence": evidence, "outcome": evidence.tool_outcome()}
+    )
+    window = evidence.confirmed_window(
+        action, entered_at=called.entered_at, observed_at=called.observed_at
+    )
+    # 일정을 옮길 수 있는 근거는 확정됐고 전체 길이를 아는 경우에만 생긴다.
+    assert bool(window) == (outcome == "CONFIRMED" and name == "dental")
+    state.execution = execution.model_copy(update={"phone": called})
+    booking = project_result(state, TaskStatus.COMPLETED).booking
+    assert booking.outcome == outcome and phrase in booking.summary
+    if told and outcome != "CONFIRMED":
+        assert booking.summary.endswith("예약처에 확인해 주세요.")
+        assert booking.confirmed_start is None and booking.calendar == "not_requested"
+    assert not case.fake.dials
