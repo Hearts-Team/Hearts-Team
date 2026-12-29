@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 import sqlalchemy as sa
 from pydantic import AwareDatetime
 
-from app.contracts import Scope, TimeWindow
+from app.contracts import NotificationFacts, Scope, TimeWindow
 from app.contracts._base import Contract
 
 from .store import (
@@ -59,7 +59,13 @@ def _registered(scope: Scope, device: Device):
 
 class Periods(Contract, frozen=True):
     original: TimeWindow | None
+    # 문의할 구간. 비어 있으면 문의처를 모르는 채 알림의 글만 읽은 접수다.
     windows: tuple[TimeWindow, ...]
+    # 그 글에서 뽑은 업무명과 시각. 글 자체는 저장하지 않는다. 지킬 시각이 없었으면 비어 있다.
+    facts: NotificationFacts | None = None
+
+    def saved(self) -> dict:
+        return self.model_dump(mode="json", exclude_defaults=True)
 
 
 class Receipt(Contract, frozen=True):
@@ -125,7 +131,7 @@ class BookingStore(Store):
                 values = item.model_dump(exclude={"periods"})
                 conn.execute(
                     receipts.insert().values(
-                        **_owner(owner), **values, periods=item.periods.model_dump(mode="json")
+                        **_owner(owner), **values, periods=item.periods.saved()
                     )
                 )
             return list(items)
@@ -147,7 +153,7 @@ class BookingStore(Store):
                         receipts.c.review_at == item.review_at,
                         ~offered,
                     )
-                    .values(periods=periods.model_dump(mode="json"))
+                    .values(periods=periods.saved())
                 ).rowcount
                 == 1
             )
