@@ -289,9 +289,9 @@ def test_publish_one_result_only_after_commit(reopen, monkeypatch, phase):
             monkeypatch.setattr(type(storage.store), "aput", hold)
             cancel, arrived = runs.Run.cancel, []
 
-            async def count_cancel(run):
+            async def count_cancel(run, *, revoked=False):
                 arrived.append(run.id)
-                await cancel(run)
+                await cancel(run, revoked=revoked)
 
             monkeypatch.setattr(runs.Run, "cancel", count_cancel)
             run = start(storage)
@@ -305,10 +305,10 @@ def test_publish_one_result_only_after_commit(reopen, monkeypatch, phase):
                 await entered.wait()
             async with run_client(run, storage) as client:
                 requests = [asyncio.create_task(client.post(path + "/cancel")) for _ in range(2)]
-                await entered.wait()
-                # 저장을 붙잡아 둔 동안 두 요청이 모두 들어와야 취소가 겹친다.
-                await until(lambda: len(arrived) == 2)
                 try:
+                    await entered.wait()
+                    # 저장을 붙잡아 둔 동안 두 요청이 모두 들어와야 취소가 겹친다.
+                    await until(lambda: len(arrived) == 2)
                     assert (await client.get(path)).json()["status"] == "running"
                     if phase == "waiting":
                         assert (await decide(client, run, True)).status_code == 409

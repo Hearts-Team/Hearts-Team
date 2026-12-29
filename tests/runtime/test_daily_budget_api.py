@@ -181,8 +181,11 @@ def test_answer_with_another_key_cannot_bypass_original_limit(
         path = "/api/runs/" + start.json()["run_id"]
         view = wait_for_run(c, path, "waiting_clarification", headers=a)
         answer = {"question_id": view["clarification"]["question_id"], "text": "월요일"}
-        assert c.post(path + "/answer", headers=b, json=answer).status_code == 200
-        stream = c.get(path + "/events", headers=b)
+        assert c.post(path + "/answer", headers=b, json=answer).status_code == 403
+        assert c.get(path + "/events", headers=b).status_code == 403
+        assert len(sent) == 1
+        assert c.post(path + "/answer", headers=a, json=answer).status_code == 200
+        stream = c.get(path + "/events", headers=a)
         summary = stream_result(stream.text)["summary"]
         assert summary["failure_code"] == "BUDGET_EXCEEDED"
         assert len(sent) == 1

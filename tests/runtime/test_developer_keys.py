@@ -103,8 +103,11 @@ def test_authenticated_api_runs_and_isolation(client):
     assert "task_completed" in events
     assert "event: sentence" in events
     rotated = {"X-API-Key": issue(client)["api_key"]}
-    assert client.get(path, headers=rotated).json()["status"] == "completed"
-    retry = client.post("/api/runs", headers=rotated, json=body)
+    assert client.get(path, headers=rotated).status_code == 403
+    assert client.get(path + "/events", headers=rotated).status_code == 403
+    assert client.post("/api/runs", headers=rotated, json=body).status_code == 403
+    assert client.get(path, headers=owner).json()["status"] == "completed"
+    retry = client.post("/api/runs", headers=owner, json=body)
     assert retry.status_code == 202 and retry.json()["run_id"] == run.json()["run_id"]
     assert body["request_id"] not in retry.text
     assert client.post(path + "/cancel", headers=owner).status_code == 200

@@ -190,7 +190,7 @@ def test_meter_is_key_specific_across_web_api_and_restart(
     assert str(usage_id(UUID(first["id"]))) not in mine.text + team.text
 
 
-def test_answer_from_rotated_key_keeps_original_key(proxy, engine, api, monkeypatch):
+def test_only_original_key_can_resume_and_is_charged(proxy, engine, api, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
     monkeypatch.delenv("HEARTS_LLM_BUDGET_PATH", raising=False)
     sent, replies = api
@@ -208,8 +208,11 @@ def test_answer_from_rotated_key_keeps_original_key(proxy, engine, api, monkeypa
         view = wait_for_run(c, path, "waiting_clarification", headers=first)
         assert c.get("/api/runs/usage", headers=first).json()["total"]["requests"] == 1
         answer = {"question_id": view["clarification"]["question_id"], "text": "월요일"}
-        assert c.post(path + "/answer", headers=second, json=answer).status_code == 200
-        assert "task_completed" in c.get(path + "/events", headers=second).text
+        assert c.post(path + "/answer", headers=second, json=answer).status_code == 403
+        assert c.get(path + "/events", headers=second).status_code == 403
+        assert len(sent) == 1
+        assert c.post(path + "/answer", headers=first, json=answer).status_code == 200
+        assert "task_completed" in c.get(path + "/events", headers=first).text
         assert c.get("/api/runs/usage", headers=first).json()["total"]["requests"] == len(sent) == 2
         assert c.get("/api/runs/usage", headers=second).json()["total"]["requests"] == 0
 
