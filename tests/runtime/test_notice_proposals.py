@@ -386,6 +386,42 @@ def test_a_booked_time_is_not_told_as_the_deadline_of_the_plan(proxy, live, api,
             assert shown["kind"] == "deadline_approaching" and "inquiry_needed" not in shown
 
 
+@pytest.mark.parametrize(
+    ("title", "told"),
+    [("건강 검진", 0), ("건강검진 예약", 0), ("건강검진 결과 상담", 1), ("팀 회의", 1)],
+)
+def test_a_visit_already_planned_is_not_hurried(proxy, live, api, title, told):
+    """마감 전에 갈 날을 적어 두었으면 조용히 있는다. 이름이 비슷하기만 한 일정은 그 일이 아니다."""
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, title, tomorrow(10, 30))
+        due = tomorrow(23, 59)
+        api[1].extend([reads("건강검진", deadline=due)] + [judges()] * told)
+        body = _notice(_device(client, owner), f"건강검진 기한은 {spoken(due)}까지입니다")
+        assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == told
+        assert len(offered(client, owner)) == told
+
+
+@pytest.mark.parametrize("planned", [True, False])
+def test_a_visit_made_after_the_message_is_not_hurried_later(
+    proxy, live, api, monkeypatch, planned
+):
+    """마감이 먼 안내를 받은 뒤 스스로 예약해 다녀왔다. 마감 전날이 되어도 알리지 않는다."""
+    clock = datetime.now(UTC).replace(microsecond=0)
+    monkeypatch.setattr(booking, "now", lambda: clock)
+    due = (clock + timedelta(days=6)).replace(second=0)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        api[1].append(reads("건강검진", deadline=due))
+        body = _notice(_device(client, owner), f"건강검진 기한은 {spoken(due)}까지입니다")
+        assert submit(client, owner, body).raise_for_status().json()["proposal_ids"] == []
+        put_event(client, owner, "건강검진" if planned else "팀 회의", due - timedelta(days=3))
+        clock = due - timedelta(hours=5)
+        api[1].extend([judges()] * (not planned))
+        client.portal.call(client.app_state["booking"].review_due)
+        assert len(offered(client, owner)) == (0 if planned else 1)
+
+
 @pytest.mark.parametrize("named", [True, False])
 def test_a_plan_due_at_midnight_is_found_by_the_day_before(proxy, live, api, named):
     """'31일 자정까지'로 적어 둔 일이다. '31일까지'라는 글에도 문의처를 다시 묻지 않는다."""

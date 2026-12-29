@@ -99,12 +99,24 @@ _CANCELLED = re.compile(
     r"|취소(?:된\s*(?:예약|일정|건|상태)\s*(?:입니다|이에요|임(?!\w))(?!만|라|\s*\?)"
     r"|하게\s*되었습니다(?!만)|(?:되어|돼|하게\s*되어)\s*(?:안내|연락|알려)\s*드(?:립니다|려요|렸습니다|림))"
 )
+# 이미 잡힌 예약을 알리는 말. 예약을 받는 기간이나 "예약 완료 후 입금"처럼 앞으로 할 일은 아니다.
+_BOOKED = re.compile(
+    r"예약(?:(?:(?![.!?]\s).){0,30}?(?:확정|완료|접수|변경|등록))?\s*"
+    r"(?:되었|됐|되셨|하였|했|하셨)(?:습니다|어요|음(?!에)|으니)(?!\s*\?)"
+    r"|예약(?:(?![.!?]\s).){0,30}?(?:확정|완료)(?:입니다|(?=\s*(?:$|[^\w\s?]|\d|안내)))"
+    r"|예약일(?=입니다|은|이|\s*[:(]|시)|예약(?:하신|된)"
+)
 LABELS = re.compile(r"\[(?:주소|번호|금액|이름)\]")
 
 
 def says_cancelled(text: str) -> bool:
     """무언가 취소됐다고 말하는가. 새 시각도 함께 알리는 글일 수 있어, 이것만으로 버리지는 않는다."""
     return bool(_CANCELLED.search(unicodedata.normalize("NFKC", text)))
+
+
+def says_booked(text: str) -> bool:
+    """이미 잡힌 예약을 알리는 글인가. 그러면 함께 적힌 기한까지 하라고 재촉할 일이 아니다."""
+    return bool(_BOOKED.search(text)) and not says_cancelled(text)
 
 
 def names_a_plan(text: str) -> bool:

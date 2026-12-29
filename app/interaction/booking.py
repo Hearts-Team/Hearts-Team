@@ -191,6 +191,24 @@ async def _registered(agenda: Agenda, facts: NotificationFacts) -> AgendaEntry |
     return found[0] if len(found) == 1 else None
 
 
+async def _visit_planned(agenda: Agenda, facts: NotificationFacts, since: datetime) -> bool:
+    """마감 전에 그 일을 하러 가는 일정을 이미 적어 두었는가.
+
+    '과제'와 '과제 모임'은 다른 일이다. 비슷한 이름까지 같다고 보면 진짜 마감을 놓친다.
+    """
+    if facts.deadline <= since:
+        return False
+
+    def name(title: str) -> str:
+        return _text(title).removesuffix("예약")
+
+    items = await agenda.entries(TimeWindow(start=since, end=facts.deadline))
+    return any(
+        item.window and since <= item.window.start and name(item.title) == name(facts.subject)
+        for item in items
+    )
+
+
 def _reading(
     notification_id: UUID, digest: str, occurred: datetime, facts: NotificationFacts | None
 ) -> Receipt:
@@ -444,10 +462,12 @@ class Booking:
 
     async def _judge(self, owner: Scope, receipt: Receipt) -> None:
         """알림에서 뽑은 일을 본인 일정과 비교한다. 문의처를 몰라도 겹치거나 급하면 먼저 알린다."""
-        facts = receipt.periods.facts
-        calendar = later = None
+        facts = told = receipt.periods.facts
+        agenda, calendar, later = Agenda(self.storage.store, owner), None, None
+        if facts.deadline and await _visit_planned(agenda, facts, receipt.occurred_at):
+            told = facts.model_copy(update={"deadline": None})
         if facts.starts_at and facts.starts_at > now():
-            agenda, start = Agenda(self.storage.store, owner), facts.starts_at
+            start = facts.starts_at
             end = start + timedelta(days=1)
             calendar = await agenda.snapshot(TimeWindow(start=start, end=end))
             # 여행처럼 하루보다 긴 예약이 이미 일정에 있으면 끝까지 읽어야 겹치는지 알 수 있다.
@@ -464,7 +484,7 @@ class Booking:
             occurred_at=receipt.occurred_at,
             source="notification",
             event_type="notification",
-            payload=facts.model_dump(mode="json"),
+            payload=told.model_dump(mode="json"),
         )
         if await self.proposals.evaluate(event, calendar):
             self.outbox.changed.set()
