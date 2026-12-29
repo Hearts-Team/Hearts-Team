@@ -2,6 +2,9 @@
 
 import re
 import unicodedata
+from datetime import datetime
+
+from .notice_times import confirm
 
 # 앱은 1,000자까지 보낸다. '…'나 '㈜'처럼 여러 글자로 풀리는 기호가 있어 그보다 넉넉하게 둔다.
 MAX_PLAIN = 2000
@@ -106,14 +109,28 @@ _BOOKED = re.compile(
     r"|예약(?:(?![.!?]\s).){0,30}?(?:확정|완료)(?:입니다|(?=\s*(?:$|[^\w\s?]|\d|안내)))"
     r"|예약일(?=입니다|은|이|\s*[:(]|시)|예약(?:하신|된)"
 )
-# 기한을 옮겼다고 끝맺은 말. "연장은 앱에서"나 "연장되지 않습니다"처럼 옮기지 않은 글까지 보면, 이름이
-# 같은 다른 일의 마감을 놓친다.
-_NEW_DEADLINE = re.compile(
-    # 옮긴 것이 기한이어야 한다. "기한은 31일까지이며 장소가 변경되었습니다"는 아니다.
-    r"(?:(?:기한|기간|마감일?|날짜)[이은는을]?\s*(?:[가-힣\d]{1,4}(?<![가이은는을를])\s+)?|까지로?\s*|[일시\d)]로\s*)"
+# 옮겼다고 끝맺은 말. "연장은 앱에서"나 "연장되지 않습니다"처럼 옮기지 않은 글까지 보면, 이름이 같은 다른
+# 일의 마감을 놓친다.
+_MOVED = (
+    r"(?:(?:다시|재|더|또|추가로?|자동(?:으로)?|일괄)\s*)*"
     r"(?:(?:연장|연기|변경|조정)(?:[이을]?\s*(?:(?:처리|신청|접수)[가이]?\s*)?(?:완료\s*)?"
-    r"(?:되었|됐|되셨|하였|했|하셨|되어|돼|합니다|됩니다)|(?=\s*(?:$|안내|완료(?!\s*(?:시|후|하))|[)\]])))"
+    r"(?:되었|됐|되셨|하였|했|하셨|(?:해|하여)\s*드렸|되어|돼|합니다|됩니다)"
+    r"|(?=\s*(?:$|안내|완료(?!\s*(?:시|후|하))|[)\]])))"
     r"|늘어났|늘렸|늦춰졌|늦췄|미뤄졌|미뤘|앞당겨졌|앞당겼|당겨졌|바뀌었|바꿨)(?!\s*(?:다면|을|던|나요|지))"
+)
+# "상담 날짜"나 "이벤트 기간"은 기한이 아니다.
+_DUE = (
+    r"(?:(?:기한|마감|만기|납기)|(?:신청|접수|제출|납부|반납|대출|대여|검진|등록|결제|입금|유효)\s*"
+    r"(?:기간|(?:예정)?일(?!정)|날짜))(?:\s*(?:일(?!정)|날짜))?[이가은는을를]?\s*"
+)
+_DEADLINE_MOVED = re.compile(rf"{_DUE}(?:(?:\d+|한|두)\s*(?:일|주일?|개월|달)\s*)?{_MOVED}")
+# 새 날짜와 함께 옮겼다는 말. 다른 말이 끼면 그 날짜로 옮긴 것이 아니다.
+_DATE = (
+    r"(?:[\d\s./:()~∼–-]|[년월화수목금토일시분주달말]|요일|오[전후]|자정|정오|까지|에서|부터|기존|당초|원래"
+    r"|이번|이달|다음|연말|오늘|내일|모레)"
+)
+_MOVED_TO = re.compile(
+    rf"(?:{_DUE}(?:시간[이은을]?\s*)?({_DATE}{{1,40}})로|({_DATE}{{1,40}})까지로?)\s*{_MOVED}"
 )
 # 잡아 둔 예약이 없어져 다시 잡으라는 말. "재예약은 앱에서"처럼 방법만 알리는 글은 아니다.
 _REBOOK = re.compile(
@@ -140,9 +157,14 @@ def asks_rebooking(text: str) -> bool:
     return says_cancelled(text) or bool(_REBOOK.search(unicodedata.normalize("NFKC", text)))
 
 
-def moves_deadline(text: str) -> bool:
-    """기한을 바꿨다고 알리는 글인가. 그러면 앞서 읽은 마감은 이제 틀린 말이다."""
-    return bool(_NEW_DEADLINE.search(" ".join(unicodedata.normalize("NFKC", text).split())))
+def moves_deadline(text: str, deadline: datetime, received: datetime) -> bool:
+    """기한을 deadline으로 바꿨다고 알리는 글인가. 그러면 앞서 읽은 마감은 이제 틀린 말이다."""
+    text = " ".join(unicodedata.normalize("NFKC", text).split())
+    if _DEADLINE_MOVED.search(text):
+        return True
+    # "운영시간이 18시로 변경"이나 "휴관이 31일까지 연장"처럼, 기한이 아닌 것을 옮긴 말이 함께 적힐 수 있다.
+    dates = [found[1] or found[2] for found in _MOVED_TO.finditer(text)]
+    return any(confirm(deadline, [day], day, received, deadline=True) for day in dates)
 
 
 def names_a_plan(text: str) -> bool:

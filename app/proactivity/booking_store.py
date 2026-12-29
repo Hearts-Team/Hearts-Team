@@ -185,15 +185,21 @@ class BookingStore(Store):
             return "".join(facts.subject.casefold().split())
 
         new = item.periods.facts
+        # 이미 알린 마감도 센다. 알림을 보고 그 기한을 늘린 것일 수 있다.
+        offered = (
+            sa.select(proposals.c.proposal_id)
+            .where(_owned(proposals, owner), proposals.c.event_id == receipts.c.event_id)
+            .exists()
+        )
         with self._turn(owner) as conn:
-            waiting = _pending().where(
+            known = _pending().where(
                 _owned(receipts, owner),
-                receipts.c.review_at > self._now(),
+                sa.or_(receipts.c.review_at.is_not(None), offered),
                 receipts.c.event_id != item.event_id,
             )
             old = [
                 (one.event_id, facts.deadline)
-                for one in map(Receipt.read, conn.execute(waiting).mappings())
+                for one in map(Receipt.read, conn.execute(known).mappings())
                 if (facts := one.periods.facts)
                 and facts.deadline
                 and name(facts) == name(new)

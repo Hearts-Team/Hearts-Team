@@ -1,5 +1,7 @@
 """알림의 글에서 보낼 것만 남기기. 모두 가상 자료다."""
 
+from datetime import datetime
+
 import pytest
 
 from app.integration.notice_text import (
@@ -315,6 +317,10 @@ def test_only_a_fixed_booking_counts():
 
 
 def test_only_a_moved_deadline_counts():
+    def moved(text, day):
+        due = datetime.fromisoformat(f"2027-01-{day:02}T23:59:00+09:00")
+        return moves_deadline(text, due, datetime.fromisoformat("2026-12-29T10:00:00+09:00"))
+
     for text in (
         "건강검진 기한이 1월 31일까지로 연장되었습니다",
         "건강검진 기한이 1월 31일까지\n연장되었습니다",
@@ -324,9 +330,12 @@ def test_only_a_moved_deadline_counts():
         "도서 반납 기한 연장이 완료되었습니다. 1월 31일까지",
         "기한이 2주 연장되었습니다. 1월 31일까지",
         "과제 마감일을 1월 31일로 바꿨습니다",
-        "건강검진 마감일이 1월 5일로 앞당겨졌습니다",
+        "납부 기한이 1월 25일(월)에서 1월 31일로 변경되었습니다",
+        "대출 기간이 다음 달 말까지로 자동 연장되었습니다",
+        "검진이 1월 31일까지 연장되었습니다",
     ):
-        assert moves_deadline(text), text
+        assert moved(text, 31), text
+    assert moved("건강검진 마감일이 1월 5일로 앞당겨졌습니다", 5)
     for text in (
         "도서 반납은 1월 8일까지입니다. 연장은 앱에서 가능합니다",
         "기한 연장을 원하시면 1월 8일까지 신청하세요",
@@ -337,11 +346,17 @@ def test_only_a_moved_deadline_counts():
         "기한을 연장했다면 무시하세요",
         "기한을 연장하셨나요? 1월 8일까지입니다",
         # 옮긴 것이 기한이 아니다.
-        "담당자가 변경되었습니다. 건강검진은 12월 31일까지",
-        "기한은 12월 31일까지이며 장소가 변경되었습니다",
-        "비밀번호를 12월 31일까지 변경하세요",
+        "담당자가 변경되었습니다. 건강검진은 1월 8일까지",
+        "기한은 1월 8일까지이며 장소가 변경되었습니다",
+        "비밀번호를 1월 8일까지 변경하세요",
+        "도서 반납 기한은 1월 8일까지입니다. 도서관 운영시간이 18시로 변경되었습니다",
+        "도서 반납 기한은 1월 8일까지입니다. 도서관 마감 시간이 22시까지 연장되었습니다",
+        "상담이 1월 5일 3시로 변경되었습니다. 서류 제출은 1월 8일까지",
+        "상담 날짜 변경 안내. 서류 제출은 1월 8일까지",
+        "휴관이 1월 20일까지 연장되었습니다. 도서 반납은 1월 8일까지",
+        "이벤트 기간이 연장되었습니다. 도서 반납은 1월 8일까지",
     ):
-        assert not moves_deadline(text), text
+        assert not moved(text, 8), text
 
 
 def test_only_news_about_the_plan_is_tied_to_it_by_name():

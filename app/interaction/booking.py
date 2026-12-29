@@ -785,10 +785,10 @@ class Booking:
                 receipts = await asyncio.to_thread(self.store.receive, owner, nid, new)
                 if any(receipt.digest != digest for receipt in receipts):
                     raise HTTPException(409, "같은 요청 ID에 다른 알림을 보낼 수 없습니다.")
-                if new and moves_deadline(notice.excerpt):
-                    for receipt in receipts:
-                        if receipt.periods.facts and receipt.periods.facts.deadline:
-                            await asyncio.to_thread(self.store.replace_deadline, owner, receipt)
+                for receipt in receipts if new else ():
+                    due = receipt.periods.facts and receipt.periods.facts.deadline
+                    if due and moves_deadline(notice.excerpt, due, notice.occurred_at):
+                        await asyncio.to_thread(self.store.replace_deadline, owner, receipt)
                 for receipt in receipts:
                     if receipt.review_at and receipt.review_at <= now():
                         await self._evaluate_soon(owner, receipt)

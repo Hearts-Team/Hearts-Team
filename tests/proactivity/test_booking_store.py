@@ -6,7 +6,7 @@ from uuid import uuid4
 import pytest
 import sqlalchemy as sa
 
-from app.contracts import NotificationFacts, Scope, TimeWindow
+from app.contracts import NotificationFacts, Proposal, Scope, TimeWindow
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
 from app.proactivity.store import metadata, receipts
 
@@ -75,6 +75,16 @@ def test_a_moved_deadline_replaces_only_the_one_it_can_mean(store):
     first, second = told("도서 반납", 5), told("도서 반납", 8)
     store.replace_deadline(ME, told("도서 반납", 20))
     assert waiting(first) and waiting(second)
+    # 하나를 이미 알렸어도 둘이다. 알림을 보고 연장한 것은 알린 쪽일 수 있다.
+    soon, later = told("책 반납", 2), told("책 반납", 5)
+    due = NOW + timedelta(days=2)
+    proposal = Proposal(
+        proposal_id=uuid4(), kind="deadline_approaching", message="책 반납", expires_at=due
+    )
+    store.add_proposal(ME, proposal, soon.event_id, deadline=due)
+    store.reviewed(ME, soon, None)
+    store.replace_deadline(ME, told("책 반납", 20))
+    assert waiting(later)
 
 
 def test_the_plan_a_message_told_about_is_remembered(store):

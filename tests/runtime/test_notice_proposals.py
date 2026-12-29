@@ -213,6 +213,32 @@ def test_an_extended_deadline_is_told_only_near_the_new_one(
             assert api[1] == []
 
 
+def test_extending_the_told_deadline_keeps_the_other_one(proxy, live, api, monkeypatch):
+    """책 두 권 가운데 알림을 받은 한 권만 연장했다. 다른 한 권의 마감도 전날에 알린다."""
+    clock = datetime.now(UTC).replace(microsecond=0)
+    monkeypatch.setattr(booking, "now", lambda: clock)
+    first, second, longer = ((clock + timedelta(days=n)).replace(second=0) for n in (3, 6, 20))
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        device = _device(client, owner)
+
+        def heard(due, ending):
+            api[1].append(reads("도서 반납", deadline=due))
+            body = _notice(device, f"도서 반납 기한이 {spoken(due)}까지{ending}")
+            assert submit(client, owner, body).raise_for_status().json()["proposal_ids"] == []
+
+        heard(first, "입니다")
+        heard(second, "입니다")
+        for due in (first, second):
+            clock = due - timedelta(hours=5)
+            api[1].append(judges())
+            client.portal.call(client.app_state["booking"].review_due)
+            (shown,) = offered(client, owner)
+            assert f"({due.astimezone(SEOUL).day}일)" in shown["message"] and api[1] == []
+            if due == first:
+                heard(longer, "로 연장되었습니다")
+
+
 def test_a_registered_plan_with_another_wording_keeps_its_contact(proxy, live, api):
     sent, replies = api
     at = soon(3)
