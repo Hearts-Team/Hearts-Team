@@ -11,6 +11,7 @@
 | `POST /login` | `X-API-Key` 헤더와 같은 출처의 Origin |
 | `/config`, `/runs`와 하위 경로 | 웹 세션 쿠키 |
 | `GET /runs/usage/team` | 팀 사용량 조회용으로 지정한 키의 웹 세션만 허용 |
+| `GET /runs/metrics`, `GET /api/runs/metrics` | 로그인한 팀원 모두 허용. [기능별 합계](team-metrics.md)이며 사람별 수치는 없음 |
 | `/admin/` | Nginx Basic 인증. 키 관리는 지정한 관리자만 허용 |
 | `/developer/keys`와 하위 경로 | 지정한 Nginx 관리자 계정만 허용 |
 | `/api/` 아래 설정·실행·개인 일정·기기·알림·제안·승인 대기 | 개인별 API 키 |

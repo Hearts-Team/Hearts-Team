@@ -24,6 +24,7 @@ from psycopg_pool import AsyncConnectionPool
 from app.contracts import Scope
 from app.core.config import RUNTIME_RETENTION_MINUTES
 from app.core.key_usage import UsageLedger
+from app.core.metrics import MetricsLedger
 from app.core.quota import QuotaManager
 from app.memory.idempotency import delete_expired_operations
 from app.memory.store import MemoryPostgresStore, delete_expired_memories
@@ -153,6 +154,7 @@ class Storage:
     store: BaseStore
     activities: ActivityHistory = field(default_factory=ActivityHistory)
     usage: UsageLedger = field(default_factory=UsageLedger)
+    metrics: MetricsLedger = field(default_factory=MetricsLedger)
     quotas: QuotaManager = field(default_factory=QuotaManager)
     shared: bool = False
     # 저장 여부를 모르는 행만 추적한다. 요청 본문과 실행 객체는 보관하지 않는다.
