@@ -19,6 +19,7 @@ from app.core.usage import log_phase
 
 from .evidence import Evidence, MemoryChanged, MemoryInput
 from .extraction import SEOUL, extract
+from .ranking import ensure_fits
 from .retrieval import own_memories, select_indices
 from .store import MemoryStore, SensitiveConsent
 
@@ -160,6 +161,7 @@ async def use_memory(
         # SDK를 준비하는 동안 만료·삭제된 기억 때문에 고르기 모델을 부르지 않는다.
         current = list((await selection.refresh()).values())
         if len(own_memories(current)) == len(current):
+            ensure_fits(task.scope, current)
             if current and save:
                 await save(None, "")
             return Turn(Context(scope=task.scope, memories=current), "", selection.current)
