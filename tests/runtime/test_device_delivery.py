@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -16,7 +17,14 @@ from app.interaction.booking_outbox import BookingOutbox
 from app.interaction.push_failure import InvalidDevice, SendFailed
 from app.proactivity import booking_store
 from app.proactivity.booking_store import BookingStore
-from app.proactivity.store import accepted_devices, device_claims, devices, metadata, pushes
+from app.proactivity.store import (
+    OutdatedRequest,
+    accepted_devices,
+    device_claims,
+    devices,
+    metadata,
+    pushes,
+)
 
 TOKEN = "ab" * 32
 OTHER = "ef" * 32
@@ -279,6 +287,45 @@ def test_new_token_receives_what_the_old_one_could_not(pair, failure, change):
     asyncio.run(scenario())
     assert calls == [(TOKEN, 0), (OTHER, 10)]
     assert not first.store.unsent_pushes()
+
+
+def test_late_registration_does_not_release_a_rejected_push(pair):
+    owner, installation, _, clock, box, _ = pair
+    calls = []
+
+    async def send(token, notice):
+        calls.append(token)
+        if token == TOKEN:
+            raise REJECTED
+
+    def register(token, sequence):
+        registration = DeviceRegistration(platform="ios", push_token=token, sequence=sequence)
+        box.store.register_device(owner, installation, registration)
+
+    box.senders = {"ios": SimpleNamespace(send=send)}
+    register(TOKEN, 2)
+    asyncio.run(box._flush())
+    clock.now += timedelta(minutes=1)
+    with pytest.raises(OutdatedRequest):
+        register(OTHER, 1)
+    asyncio.run(box._flush())
+    assert calls == [TOKEN]
+    assert box.store.unregister_device(owner, installation, 3)
+    register(OTHER, 4)
+    asyncio.run(box._flush())
+    asyncio.run(box._flush())
+    assert calls == [TOKEN, OTHER] and not box.store.unsent_pushes()
+
+
+def test_registration_waits_while_a_delivery_is_being_recorded(pair):
+    owner, installation, _, _, first, second = pair
+    new = DeviceRegistration(platform="ios", push_token=OTHER, sequence=1)
+    with ThreadPoolExecutor(1) as pool:
+        with first.store._turn(owner):
+            change = pool.submit(second.store.register_device, owner, installation, new)
+            assert not wait([change], timeout=0.3).done
+        change.result(timeout=5)
+    assert second.store.devices(owner)[0].push_token == OTHER
 
 
 def test_registering_the_same_token_does_not_retry_a_rejected_push(pair):
