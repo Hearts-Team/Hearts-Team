@@ -222,7 +222,7 @@ async def pay(amount: int, *, action: Annotated[Action, InjectedToolArg]) -> Too
 ToolSpec(tool=pay, needs_approval=True)
 ```
 
-- `needs_approval`은 반드시 적습니다. 빠뜨리면 등록할 때 오류가 납니다. 조회처럼 외부에 영향이 없는 도구만 `False`로 등록합니다.
+- `needs_approval`은 반드시 적습니다. 빠뜨리면 등록할 때 오류가 납니다. 조회처럼 외부에 영향이 없는 도구만 `False`로 등록합니다. `True`인 도구가 하나라도 있는 실행에는 변경이나 발송을 등록된 도구로만 할 수 있다는 시스템 지침을, 하나도 없는 실행에는 할 수 없다는 시스템 지침을 보냅니다.
 - 승인이 필요한 도구는 `action` 인자를 받고 `ToolResult`를 반환합니다. `action`은 모델에 보이지 않으며 사용자가 승인한 값과 `operation_id`가 담깁니다. 예외가 발생하거나 반환된 `operation_id`가 승인한 작업과 다르면 `tool_failed`와 `unknown`으로 기록하고 자동 재실행하지 않습니다.
 - `prepare`는 승인안을 만들기 전에 인자를 검사하고 정리합니다. `ValueError`의 문구는 모델에 전달됩니다.
 - `prepare`는 기존 인자 사전 또는 [PreparedChange](../app/contracts/interfaces.py)를 반환합니다. 후자는 실행 범위와 일치하는 계정과 조회 당시 버전을 요구합니다. Runtime은 버전을 승인안의 `Action.expected_revision`에 저장합니다.
@@ -369,8 +369,9 @@ result = await runtime.run(task, on_event=events.append)
 | 브라우저가 자료를 얻지 못했거나 검색 서비스가 실패를 반환함 | `tool_completed` | `failed` |
 | 전화로 예약이 확정됨(`CONFIRMED`) 또는 문의에 답을 받음(`ANSWERED`) | `tool_completed` | `succeeded` |
 | 상대가 대안을 제시하거나 추가 확인을 요청함(`ALTERNATIVE`, `NEEDS_USER`) | `tool_completed` | `partial` |
-| 정상 종료 후 상대가 거절함(`DECLINED`) 또는 보고 없이 전화를 받지 않음 | `tool_completed` | `failed` |
+| 정상 종료 후 상대가 거절함(`DECLINED`) 또는 보고 없이 미응답·통화 중·수신 거절(`NO_ANSWER`, `BUSY`, `REJECTED`) | `tool_completed` | `failed` |
 | 정상 종료 후 보고가 없거나 결과가 `UNKNOWN`임 | `tool_completed` | `unknown` |
+| 발신 접수 뒤 `FAILED`나 `CANCELED`로 끝났고 업무 보고가 없음 | `tool_completed` | `unknown` |
 | 같은 통화의 보고는 있지만 종료 상태가 실패·취소 등으로 보고와 어긋남 | `tool_completed` | `unknown` |
 | 도구 실행 중 예외가 발생하거나 실행이 취소됨 | `tool_failed` 또는 `tool_cancelled` | `unknown` |
 

@@ -59,7 +59,13 @@ def _decide(saved: dict | None, agreed: bool, at: datetime) -> SensitiveConsent:
 
 def is_active(memory: Memory, at: datetime) -> bool:
     """만료 시각이 되는 순간부터 쓰지 않는다."""
-    return memory.expires_at is None or at < memory.expires_at
+    end = memory.expires_at
+    if end is None:
+        return True
+    # 같은 tzinfo끼리는 Python이 시계가 뒤로 간 뒤의 두 번째 시각(fold)을 구별하지 않는다.
+    if at.tzinfo is end.tzinfo:
+        at = at.astimezone(UTC)
+    return at < end
 
 
 # 잘못된 기간을 PostgreSQL이 자정이나 다음 날로 바꾸지 않도록 먼저 형식을 검사한다.
