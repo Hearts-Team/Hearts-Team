@@ -19,6 +19,8 @@ from fastapi import (
     Response,
 )
 from fastapi.responses import StreamingResponse
+from psycopg import Error as DatabaseError
+from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.contracts import (
@@ -60,8 +62,9 @@ from .check_openapi import (
     STATUS_RESPONSE,
 )
 from .check_requests import CheckRequests
+from .check_state import ClosedCheck
 from .check_store import CheckConflict
-from .checkpoint import open_storage, runtime_owner
+from .checkpoint import RUNS, decode_run_entry, open_storage, runtime_owner
 from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacity
 
 MAX_RUNS = 50
@@ -159,6 +162,40 @@ async def pending(
         return await checks.pending(request.state.scope)
     except Exception:
         raise HTTPException(503, "승인 대기를 확인하지 못했습니다. 다시 조회하세요.") from None
+
+
+async def completed_checks(request: Request) -> list[ClosedCheck]:
+    """종료하면 실행 목록에서 빠진다. 소유자의 보관 중인 종료 기록만 읽는다."""
+    checks, scope = request.state.checks, request.state.scope
+    # 원문 대화와 다른 소유자의 실행은 가져오지 않고, 읽기로 TTL을 연장하지 않는다.
+    try:
+        async with checks.storage.store.conn.connection() as db:
+            cursor = await db.execute(
+                "SELECT key, value, updated_at FROM store WHERE prefix=%s "
+                "AND value->'closed_check'->'scope'=%s AND expires_at > now() "
+                "ORDER BY updated_at DESC, key",
+                (RUNS[0], Jsonb(scope.model_dump(mode="json"))),
+            )
+            rows = await cursor.fetchall()
+    except (DatabaseError, TimeoutError):
+        raise HTTPException(503, "저장한 문의 결과를 확인하지 못했어요.") from None
+    results = []
+    for row in rows:
+        try:
+            if UUID(row["key"]) in checks.ledger.quarantined:
+                continue
+            closed = decode_run_entry(row["key"], row["value"], row["updated_at"])
+        except ValueError:
+            raise HTTPException(503, "저장한 문의 결과를 대조하지 못했어요.") from None
+        if (
+            isinstance(closed, ClosedCheck)
+            and closed.scope == scope
+            and closed.result
+            and closed.expires_at
+            and closed.expires_at > checks.providers.now()
+        ):
+            results.append(closed)
+    return results
 
 
 class CheckAccepted(BaseModel):
