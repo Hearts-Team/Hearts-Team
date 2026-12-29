@@ -19,6 +19,7 @@ from app.core.usage import log_phase
 
 from .evidence import Evidence, MemoryChanged, MemoryInput
 from .extraction import SEOUL, extract
+from .ranking import ensure_fits
 from .retrieval import own_memories, select_indices
 from .store import MemoryStore, SensitiveConsent
 
@@ -139,7 +140,8 @@ async def use_memory(
     save: Callable[[MemoryPlan | None, str | None], Awaitable[None]] | None = None,
     throttle_delays: Sequence[float] = (),
     clock: Callable[[], datetime] = now,
-    read_only: ActiveMemories | None = None,
+    active: ActiveMemories | None = None,
+    read_only: bool = False,
 ) -> Turn:
     """기억을 고르지 못하면 예외가 난다. 알레르기 같은 기억을 빠뜨린 채 답하지 않기 위해서다.
     잊어 달라고 한 기억이 지워졌는지 확인하지 못해도 예외가 난다.
@@ -149,24 +151,27 @@ async def use_memory(
     said_at은 요청을 받은 시각이다. 재시작한 실행이 늦게 처리해도 말한 순서와 날짜를 지킨다.
     save는 기억을 바꾸기 전에 계획을, 바꾼 뒤에 처리 결과를 저장한다. 그사이 중단됐으면
     저장한 계획을 apply_plan으로 마저 처리하고 그 결과를 note로 넘긴다.
-    read_only는 저장·삭제할 내용이 없는 요청에서 답변 선호 등을 확인하려고 미리 읽은 기억이다.
+    active는 서버가 바로 답할 수 있는지 확인하면서 미리 읽은 기억이다.
+    read_only인 요청은 답변에 쓸 기억만 고르고 저장·삭제를 판단하지 않는다.
     """
-    active = read_only or await load_active(task, store, clock())
+    if active is None:
+        active = await load_active(task, store, clock())
     basis, records = active.basis, active.records
     if basis.scope != task.scope:
         raise MemoryChanged
     selection = MemoryInput(store, basis, clock)
-    if read_only is not None:
+    if read_only:
         # SDK를 준비하는 동안 만료·삭제된 기억 때문에 고르기 모델을 부르지 않는다.
         current = list((await selection.refresh()).values())
         if len(own_memories(current)) == len(current):
+            ensure_fits(task.scope, current)
             if current and save:
                 await save(None, "")
             return Turn(Context(scope=task.scope, memories=current), "", selection.current)
         # 고르는 경우에는 재시도에서도 최초 번호를 유지한다.
     order, candidates = list(records), list(records.values())
     memories = MemoryStore(store, task.scope)
-    hears = note is None and task.source == TaskSource.USER and read_only is None
+    hears = note is None and task.source == TaskSource.USER and not read_only
     again = forgot = False
     if hears and request_id:
         # 같은 부탁을 다시 처리하면 지운 말이 돌아오거나 "첫 번째"가 남은 다른 기억을 가리킨다.
@@ -197,7 +202,7 @@ async def use_memory(
 
     if note is not None or task.source != TaskSource.USER:
         return await finish(await selecting, safe_note(note) or "")
-    if read_only is not None:
+    if read_only:
         turn = await finish(await selecting, "")
         if turn.context.memories and save:
             await save(None, "")
