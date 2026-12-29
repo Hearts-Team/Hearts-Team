@@ -35,14 +35,29 @@ def normalize(number: str) -> str:
     return number
 
 
+def _confirm_numbers() -> frozenset[str]:
+    """확정 전화를 허용한 시험 번호. 통화 중의 말은 막을 수 없어 받는 사람을 아는 번호로만 좁힌다."""
+    value = os.getenv("HEARTS_KAT_CONFIRM_NUMBERS", "").strip()
+    if not value:
+        return frozenset()
+    try:
+        return frozenset(normalize(number) for number in value.split(","))
+    except ValueError:
+        # 일부만 읽고 시작하면 허용한 번호가 조용히 빠진다. 번호는 오류에 남기지 않는다.
+        raise ValueError("HEARTS_KAT_CONFIRM_NUMBERS 형식을 확인하세요.") from None
+
+
 @dataclass(frozen=True)
 class KatSettings:
     api_key: str = field(repr=False)
     result_url: str = ""
     result_secret: str = field(default="", repr=False)
+    confirm_numbers: frozenset[str] = field(default=frozenset(), repr=False)
 
     @classmethod
     def from_env(cls):
+        # 전화가 꺼져 있어도 잘못된 허용 목록은 켜기 전에 알린다.
+        confirm_numbers = _confirm_numbers()
         key = os.getenv("KAT_API_KEY", "").strip()
         if not key:
             return None
@@ -63,7 +78,7 @@ class KatSettings:
                 or secret == key
             ):
                 raise ValueError("KAT_RESULT_URL과 별도의 KAT_RESULT_SECRET 설정을 확인하세요.")
-        return cls(key, url, secret)
+        return cls(key, url, secret, confirm_numbers)
 
 
 class CallSpec(BaseModel):
