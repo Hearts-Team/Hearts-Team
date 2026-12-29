@@ -7,6 +7,7 @@ import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from langchain_core.language_models import BaseChatModel
@@ -21,7 +22,7 @@ from .evidence import Evidence, MemoryChanged, MemoryInput
 from .extraction import SEOUL, extract
 from .ranking import ensure_fits
 from .retrieval import own_memories, select_indices
-from .store import MemoryStore, SensitiveConsent
+from .store import MemoryStore, SensitiveConsent, memory_key
 
 logger = logging.getLogger(__name__)
 # 안내에는 처리 종류와 건수만 넣는다. 기억의 글을 넣으면 방금 지운 말이 모델과 실행 기록에 남는다.
@@ -80,6 +81,20 @@ class MemoryPlan(BaseModel):
     withheld: int = 0
     # 구버전이 남긴 계획은 삭제 표시가 없던 시기의 재저장일 수 있다.
     checks_deletions: bool = False
+
+    def saved_keys(self, run_id: UUID) -> set[str]:
+        return {memory_key(run_id, m.text) for m in self.remember} | {
+            memory_key(run_id, m.text, sensitive=True) for m in self.sensitive
+        }
+
+
+class Exchange(BaseModel):
+    """앞에서 주고받은 말. 사용자가 그 답에 이어 말할 때만 다음 실행에 넘긴다."""
+
+    # role은 user 또는 assistant다. user로 시작해 번갈아 나온다.
+    messages: list[dict[Literal["role", "text"], str]]
+    # 이 말에 내용이 들어 있을 수 있는 기억. 하나라도 지웠거나 고쳤으면 넘기지 않는다.
+    memory_keys: list[str] = Field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -143,6 +158,7 @@ async def use_memory(
     active: ActiveMemories | None = None,
     read_only: bool = False,
     skip_extraction: bool = False,
+    previous: Exchange | None = None,
 ) -> Turn:
     """기억을 고르지 못하면 예외가 난다. 알레르기 같은 기억을 빠뜨린 채 답하지 않기 위해서다.
     잊어 달라고 한 기억이 지워졌는지 확인하지 못해도 예외가 난다.
@@ -155,6 +171,7 @@ async def use_memory(
     active는 서버가 바로 답할 수 있는지 확인하면서 미리 읽은 기억이다.
     read_only인 요청은 답변에 쓸 기억만 고르고 저장·삭제를 판단하지 않는다.
     skip_extraction은 저장·삭제 판단만 생략한다. 요청 접수와 처리 완료는 그대로 기록한다.
+    previous는 답변 모델에만 넘긴다. 저장하거나 지울 말은 이번 말에서만 고른다.
     """
     if active is None:
         active = await load_active(task, store, clock())
@@ -162,14 +179,30 @@ async def use_memory(
     if basis.scope != task.scope:
         raise MemoryChanged
     selection = MemoryInput(store, basis, clock)
+
+    def with_previous(live: dict[str, Memory], kept: list[str]) -> tuple[list[str], list[dict]]:
+        """앞말의 근거도 함께 넣는다. 실행 도중에 그 기억을 지우면 앞말까지 뺄 수 있다."""
+        if previous is None or not live.keys() >= set(previous.memory_keys):
+            return kept, []
+        needed = {*kept, *previous.memory_keys}
+        both = [key for key in live if key in needed]
+        try:
+            ensure_fits(task.scope, (live[key] for key in both))
+        except RuntimeError:
+            return kept, []
+        return both, previous.messages
+
     if read_only:
         # SDK를 준비하는 동안 만료·삭제된 기억 때문에 고르기 모델을 부르지 않는다.
-        current = list((await selection.refresh()).values())
+        live = await selection.refresh()
+        current = list(live.values())
         if len(own_memories(current)) == len(current):
             ensure_fits(task.scope, current)
             if current and save:
                 await save(None, "")
-            return Turn(Context(scope=task.scope, memories=current), "", selection.current)
+            _, recent = with_previous(live, list(live))
+            context = Context(scope=task.scope, memories=current, recent_messages=recent)
+            return Turn(context, "", selection.current)
         # 고르는 경우에는 재시도에서도 최초 번호를 유지한다.
     order, candidates = list(records), list(records.values())
     memories = MemoryStore(store, task.scope)
@@ -196,8 +229,11 @@ async def use_memory(
             kept = [
                 key for key in kept if (m := live[key]) not in removed.get((m.text, m.source), ())
             ]
+        recent = []
+        if not forgotten:
+            kept, recent = with_previous(live, kept)
         return Turn(
-            Context(scope=task.scope, memories=[live[key] for key in kept]),
+            Context(scope=task.scope, memories=[live[key] for key in kept], recent_messages=recent),
             result,
             Evidence(scope=task.scope, versions={key: basis.versions[key] for key in kept}),
         )
