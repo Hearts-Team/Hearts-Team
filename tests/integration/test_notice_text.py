@@ -36,6 +36,7 @@ from app.integration.notice_text import prepare
         "금일은 고객님의 예약일입니다",
         "내일 오전에 고객님 댁으로 방문",
         "내일 세시에 고객님 댁으로 방문",
+        "말일은 고객님의 납부일입니다",
         "비밀번호는 2026.12.31까지 변경하세요",
     ],
 )
@@ -73,6 +74,17 @@ def test_private_details_are_removed(private, label):
         if label == "[주소]" and before.endswith("."):
             continue
         assert prepare(before + private) == before + label
+
+
+def test_a_bullet_does_not_join_the_number_next_to_it():
+    """'①2시'가 12시가 되면 모델이 맞게 읽어도 틀린 시각이 나간다."""
+    assert prepare("내일 ①2시 ②4시 중 선택") == "내일 2시 4시 중 선택"
+    assert prepare("상담일 ❶12/30 14:00") == "상담일 12/30 14:00"
+
+
+def test_a_message_does_not_grow():
+    """한 글자가 여러 글자로 풀리는 기호로 채워도 처리할 글이 늘지 않는다."""
+    assert len(prepare("내일 " + "㌖" * 997)) <= 1000
 
 
 def test_the_carrier_mark_is_not_part_of_the_message():
@@ -121,6 +133,7 @@ def test_names_and_passwords_are_removed():
         "인증번호는 482913. 15:20까지 입력",
         "Your login code is 482913. Expires 15:20",
         "인증번호 482-913 15:20까지",
+        "인증번호 482913 호출 오늘까지",
         "G-482913은 가상 인증 코드입니다. 오늘까지",
         "인증번호 ４８２９１３ 오늘까지",
         "（광고） 내일까지 할인",
