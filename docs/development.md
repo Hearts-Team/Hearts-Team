@@ -484,6 +484,20 @@ AWS_PROFILE=<프로필> BEDROCK_PROJECT_ID=<프로젝트 ID> uv run --locked pyt
 
 ## 개발 서버 배포
 
+[의존성 캐시 작업](../.github/workflows/dev-image-cache.yml)은 `dev` 푸시마다 [Dockerfile](../Dockerfile)의
+`dependencies` 단계까지만 확인합니다. 기존 캐시를 먼저 읽고 누락되거나 입력이 바뀐 단계만
+다시 빌드합니다. 앱 빌드, 테스트, 이미지 배포는 수행하지 않습니다.
+배포가 이 작업을 기다리지 않으며 성공 여부도 PR 검사 결과로 사용하지 않습니다.
+캐시가 만료됐거나 Python 기반 이미지가 바뀌면 일반 빌드로 검사를 진행합니다.
+공용 캐시는 다음 `dev` 푸시에서 다시 채웁니다. 그 전에 갱신하려면 Actions에서
+`Dev Docker dependency cache`를 `dev`로 실행합니다.
+
+PR과 격리 재빌드는 `hearts-dev-dependencies`와 기존 `hearts-dev` 캐시를 함께 읽습니다.
+PR에서 만든 캐시는 다른 PR과 공유되지 않습니다. Chromium 설치는 잠금 파일에 맞춰 설치한
+Playwright의 드라이버 디렉터리만 읽습니다. Python 버전을 바꾸면 이 경로도 확인하세요.
+후속 PR에서 Docker 로그의 의존성 설치와 Chromium 설치 단계가 각각 `CACHED`인지,
+머지 후에는 ECR에서 해당 레이어가 재사용됐는지 확인합니다.
+
 같은 저장소에서 `dev`로 보내는 PR은 배포가 설정돼 있으면 Docker 검사를 통과한 이미지를
 Actions 아티팩트로 하루 동안 보관합니다. [PR 검사 결과를 재사용](#테스트)할 때는
 `Deploy dev`가 해당 PR 실행의 같은 회차에서 이미지를 직접 받습니다. 아티팩트의 다이제스트를 확인하고
@@ -537,6 +551,16 @@ DB 기동, 저장소 검사, API·브라우저 기동과 정리 시간도 표시
 [배포 전 저장소 검사](#배포-전-저장소-검사)에서 멈췄으면 실패 코드만 함께 표시합니다.
 
 API와 브라우저 기동 시간에는 두 컨테이너의 교체와 상태 확인이 함께 포함됩니다.
+기존 서버에서 세부 시간을 보려면 `RolloutScript`와 `ServiceTimingScript`를 함께 반영합니다.
+[시간 수집 스크립트](../deploy/service-timing.sh)는 성공한 배포의 Compose 실행 구간에 한해
+Docker 이벤트에서 서비스별 종료 신호부터 종료까지, 종료부터 새 컨테이너 시작까지,
+시작부터 상태 검사 통과까지의 시간을 구합니다. 두 서비스가 동시에 진행되므로 합산하지 않습니다.
+최초 기동이나 같은 이미지 재사용 등으로 이벤트가 없거나 짝이 불분명하면 해당 값은 생략합니다.
+계측 오류는 배포 판정을 바꾸지 않습니다.
+
+API는 처음 3초 동안 1초마다, 브라우저는 처음 10초 동안 0.5초마다 상태를 확인합니다.
+처음 성공한 뒤에는 각각 3초와 10초 간격으로 돌아갑니다. API의 HTTP 200과 `status=ok`,
+브라우저의 워커 소켓 연결을 모두 확인하며 서비스 교체의 대기 한도는 90초입니다.
 [이미지 빌드](../Dockerfile) 시 Python 표준 라이브러리, 의존성, 앱의 바이트코드를 미리 생성합니다.
 브라우저 워커는 URL에서 쿼리와 프래그먼트를 제거할 때 LangChain을 불러오지 않습니다.
 기동 시간과 함께 이미지 다운로드·로드 시간도 비교하세요.
@@ -647,7 +671,7 @@ root_volume=$(aws ec2 describe-instances --region ap-northeast-2 --instance-ids 
 aws cloudformation deploy --region ap-northeast-2 --stack-name hearts-dev \
   --template-file deploy/dev.yml --capabilities CAPABILITY_IAM --no-execute-changeset \
   --parameter-overrides ExistingRootVolumeId="$root_volume" RolloutScript="$(cat deploy/rollout.sh)" \
-    RetentionScript="$(cat deploy/retention.sh)"
+    RetentionScript="$(cat deploy/retention.sh)" ServiceTimingScript="$(cat deploy/service-timing.sh)"
 ```
 
 CloudFormation에서 `Images`의 수명 주기 정책과 `DeployCommand`의 문서 내용 변경을 확인합니다. 이 문서를 참조하는
@@ -662,7 +686,7 @@ aws ssm describe-document --region ap-northeast-2 --name HeartsDevDeploy \
   --document-version '$DEFAULT' --query 'Document.Parameters[].Name'
 ```
 
-이후 `deploy/rollout.sh`, `deploy/retention.sh`, `deploy/dev.yml` 중 하나를 수정하면 변경 세트를 다시 검토합니다.
+이후 `deploy/rollout.sh`, `deploy/retention.sh`, `deploy/service-timing.sh`, `deploy/dev.yml` 중 하나를 수정하면 변경 세트를 다시 검토합니다.
 
 ### 새 서버 생성
 
@@ -675,7 +699,8 @@ aws cloudformation deploy --region ap-northeast-2 --stack-name hearts-dev \
   --template-file deploy/dev.yml --capabilities CAPABILITY_IAM --no-execute-changeset \
   --parameter-overrides VpcId="$VPC_ID" SubnetId="$SUBNET_ID" \
     ExistingOidcProviderArn="${OIDC_ARN:-}" \
-    RolloutScript="$(cat deploy/rollout.sh)" RetentionScript="$(cat deploy/retention.sh)"
+    RolloutScript="$(cat deploy/rollout.sh)" RetentionScript="$(cat deploy/retention.sh)" \
+    ServiceTimingScript="$(cat deploy/service-timing.sh)"
 ```
 
 변경 세트를 검토하고 실행한 뒤 SSM에서 서버의 `cloud-init status --wait` 성공을 확인합니다.
@@ -1052,7 +1077,7 @@ OpenAI와 Bedrock의 [오류 분류](../app/core/llm_recovery.py)를 Runtime, Me
 
 공용 실행 경로는 `/runs`입니다. 개인 테스트 API `/preview/tasks`와 별개입니다. `PLAYGROUND_MODE=shared`와 Bedrock이 설정된 dev 서버에 배포할 때 같은 이미지 다이제스트로 API와 브라우저 워커를 실행합니다. 기존 워커가 없는 Compose도 배포할 수 있습니다.
 
-- 처음에는 [기존 서버 전환](#기존-서버-전환) 절차에 따라 `deploy/dev.yml`과 `RolloutScript`, `RetentionScript`를 함께 갱신합니다. 이후에는 dev 머지 시 [개발 서버에 자동 배포](#개발-서버-배포)합니다. PR에서는 서버를 변경하지 않습니다.
+- 처음에는 [기존 서버 전환](#기존-서버-전환) 절차에 따라 `deploy/dev.yml`과 `RolloutScript`, `RetentionScript`, `ServiceTimingScript`를 함께 갱신합니다. 이후에는 dev 머지 시 [개발 서버에 자동 배포](#개발-서버-배포)합니다. PR에서는 서버를 변경하지 않습니다.
 - 새 브라우저 이미지를 내려받기 전에 여유 공간이 2,200MiB 이상인지 확인합니다. 공간이 부족할 때의 처리와 롤백 이미지 보관 기준은 [개발 이미지 자동 정리](#개발-이미지-자동-정리)를 참고하세요.
 - 워커는 별도 포트를 열지 않습니다. API가 제공하는 Unix 소켓에 공개 HTTPS 트래픽만 전달합니다. CI는 샌드박스에서 Chromium을 실행하고 화면을 캡처합니다. 배포 시 워커와 API 상태를 확인하고 실패하면 이전 Compose와 이미지로 복귀를 시도합니다.
 - 배포 후 OpenAI 또는 Bedrock 모드에서 실행 설정의 `browser_use`와 웹 조회 예시를 확인합니다. 브라우저가 없어도 로컬 기본 모드와 Mock은 동작합니다.

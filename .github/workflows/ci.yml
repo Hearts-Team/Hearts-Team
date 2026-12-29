@@ -230,7 +230,9 @@ jobs:
           provenance: false
           tags: ${{ env.API_IMAGE }}
           build-args: HEARTS_RELEASE=${{ env.HEARTS_RELEASE }}
-          cache-from: type=gha,scope=hearts-dev
+          cache-from: |
+            type=gha,scope=hearts-dev-dependencies
+            type=gha,scope=hearts-dev
           cache-to: type=gha,mode=max,scope=hearts-dev
       - name: Verify API, isolated browser and PostgreSQL
         run: |
@@ -264,6 +266,11 @@ jobs:
             echo "GRANT SELECT, UPDATE (last_used_at) ON developer_keys TO hearts_keys;"
           } | "${fixture[@]}" exec -T db psql -X -q -v ON_ERROR_STOP=1 -U agent -d agent
           bash "$GITHUB_WORKSPACE/deploy/rollout.sh" "$API_IMAGE" stage/docker-compose.yml
+          # The fresh Compose project must have real start and healthy events.
+          timeout 10 bash "$GITHUB_WORKSPACE/deploy/service-timing.sh" stage/services.time > times
+          for service in api browser; do
+            grep -Ex "DEPLOY_SERVICE $service ready [0-9]+ms" times
+          done
           docker compose --profile browser exec -T browser /service/.venv/bin/python - <<'PY'
           from playwright.sync_api import sync_playwright
           with sync_playwright() as pw:
