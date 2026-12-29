@@ -1298,12 +1298,11 @@ class Run:
                 self.trace.log.event("activity", "failed", error_code="SAVE_FAILED")
         self.storage.refresh_widgets(self.task.scope)
 
-    def _new_automatic_text(self) -> bool:
+    def _new_automatic_request(self) -> bool:
         return (
             self.check is None
             and self.routes.automatic
             and not self.restored
-            and self.voice_character is None
             and not self.task.constraints
             and self.approval is None
             and self.clarification is None
@@ -1311,21 +1310,47 @@ class Run:
         )
 
     def _can_answer_directly(self) -> bool:
-        return self._new_automatic_text() and not conversation.enabled() and not self.memory_note
+        return (
+            self.voice_character is None
+            and self._new_automatic_request()
+            and not conversation.enabled()
+            and not self.memory_note
+        )
 
     def _local_reply(self) -> Callable[[], Awaitable[None]] | None:
         """답변에 쓸 기억이 없는지 확인한 다음에만 조회하거나 답한다."""
         if (
-            not self._new_automatic_text()
+            not self._new_automatic_request()
             or self.task.source != "user"
             or self.memory_note is not None
         ):
             return None
         if (text := local_answer(self.task.goal)) is not None:
-            return partial(self._finish, TaskStatus.COMPLETED, text)
-        if self.storage.shared and (day := schedule.requested_day(self.task.goal)):
+            return partial(self._finish_local_answer, text)
+        if (
+            self.voice_character is None
+            and self.storage.shared
+            and (day := schedule.requested_day(self.task.goal))
+        ):
             return partial(self._read_schedule, day)
         return None
+
+    def _voice_output(self) -> VoiceOutput | None:
+        if self.voice_character is None:
+            return None
+        return VoiceOutput(
+            self._output, synthesize=self.mode != "mock", character=self.voice_character
+        )
+
+    async def _finish_local_answer(self, text: str) -> None:
+        if output := self._voice_output():
+            try:
+                output.feed(text)
+                await output.finish()
+            finally:
+                await output.cancel()
+            self.trace.raise_if_stopped()
+        await self._finish(TaskStatus.COMPLETED, text)
 
     def _agenda(self, *, for_user: bool = False) -> ToolSpec:
         return ToolSpec(
@@ -1587,7 +1612,7 @@ class Run:
                     logger.warning("승인 실행 기록 대조 필요 (%s)", type(exc).__name__)
                 return
             self.trace.raise_if_stopped()
-            reply = read_only = None
+            reply = active = None
             if self.check is None:
                 if reason := await self._unsafe_checkpoint():
                     await self._finish(TaskStatus.FAILED, reason)
@@ -1596,14 +1621,17 @@ class Run:
                     await self._finish_memory_plan()
                     reply = self._local_reply()
                     if reply and conversation.enabled():
-                        read_only = await conversation.load_active(
+                        active = await conversation.load_active(
                             self.task, self.storage.store, self.now()
                         )
+                        if self.voice_character is not None and active.records:
+                            # 음성은 기억이 하나라도 있으면 기존처럼 선택과 학습을 모두 거친다.
+                            reply = None
                 except Exception as exc:
                     await self._memory_failed(exc)
                     return
                 self.trace.raise_if_stopped()
-                if reply and (read_only is None or not read_only.records):
+                if reply and (active is None or not active.records):
                     await reply()
                     return
             # SDK 인증 확인 중에도 다른 요청과 취소를 처리할 수 있게 한다.
@@ -1677,8 +1705,9 @@ class Run:
                         said_at=self.received_at or self.trace.started_at,
                         save=self._save_memory,
                         throttle_delays=BEDROCK_THROTTLE_DELAYS,
-                        read_only=read_only,
-                        clock=self.now if read_only is not None else conversation.now,
+                        active=active,
+                        read_only=reply is not None,
+                        clock=self.now if active is not None else conversation.now,
                     )
                     context = turn.context
                     if turn.evidence is not None:
@@ -1722,13 +1751,7 @@ class Run:
                 check_view_version=(self.view_version or 1) + 1,
                 throttle_delays=BEDROCK_THROTTLE_DELAYS if self.mode != "mock" else (),
             )
-            output = (
-                VoiceOutput(
-                    self._output, synthesize=self.mode != "mock", character=self.voice_character
-                )
-                if self.voice_character is not None
-                else None
-            )
+            output = self._voice_output()
             try:
                 self._event_offset = len(self.events)
                 result = await agent.run(
