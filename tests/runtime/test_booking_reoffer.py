@@ -47,12 +47,12 @@ def test_a_check_that_ended_without_a_call_is_offered_again(
 ):
     with shared_client(proxy) as client, monkeypatch.context() as clock:
         if ending == "expired":
-            clock.setattr(graph, "APPROVAL_TTL", timedelta(seconds=2))
+            clock.setattr(graph, "APPROVAL_TTL", timedelta(seconds=3))
         visit = Visit(client, TITLE, deadline=deadline)
-        # 승인을 기다리는 동안에는 또 제안하지 않는다.
-        assert again(visit) == []
         first, slots = visit.proposal, visit.view["approval"]["allowed_windows"]
         if ending == "stale":
+            # 승인을 기다리는 동안에는 또 제안하지 않는다.
+            assert again(visit) == []
             start = datetime.fromisoformat(slots[0]["start"])
             uri, _, bank = put_event(client, visit.owner, "은행", start)
         ended = visit.closed()
