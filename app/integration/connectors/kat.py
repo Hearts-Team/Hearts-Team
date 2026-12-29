@@ -12,6 +12,8 @@ from uuid import UUID
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from app.core.http import direct_transport
+
 MAX_SECONDS = 180
 MODEL = "gemini-4-live"
 RESULT_PATH = "/kat/result"
@@ -270,7 +272,7 @@ class KatClient:
             base_url="https://api.katcloud.kr",
             headers={"x-api-key": self.settings.api_key},
             timeout=10,
-            transport=self.transport,
+            transport=self.transport if self.transport is not None else direct_transport(),
             trust_env=False,
         ) as client:
             try:
