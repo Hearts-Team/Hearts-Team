@@ -489,6 +489,28 @@ def test_what_booking_proposals_handle_is_not_offered_again(lab):
     asyncio.run(scenario())
 
 
+def test_an_all_day_entry_with_another_name_is_not_the_booking(lab):
+    """생신 날에 치과 문자가 와도 생신 제안은 남는다. 종일로 적어 둔 치과는 그 예약이다."""
+
+    async def scenario():
+        async with lab(offer([1], [1])) as one:
+            at = NOW + timedelta(days=2)
+            midnight = at.astimezone(SEOUL).replace(hour=0, minute=0)
+            day = TimeWindow(start=midnight, end=midnight + timedelta(days=1))
+            birthday = appointment("엄마 생신", at).model_copy(update={"window": day})
+            clinic = appointment("치과", at).model_copy(update={"window": day})
+            one.events += [birthday, clinic]
+            one.service.booked = lambda owner: [booked("치과", starts=at)]
+            await one.remember(said("엄마는 한식을 좋아하셔"))
+            (item,) = await one.check()
+            (sent,) = one.model.sent
+            assert "엄마 생신" in sent and "치과" not in sent
+            assert list(item.draft.schedule) == [str(birthday.event_id)]
+            assert (await one.read()).items == (item,)
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("when", ["offered", "asking"])
 def test_an_offer_is_refused_once_a_booking_proposal_handles_it(lab, when):
     async def scenario():

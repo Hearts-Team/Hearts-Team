@@ -215,6 +215,10 @@ def _hidden(record: BookingRecord, revisions: Mapping[str, str]) -> bool:
     return any(revisions.get(key) != revision for key, revision in basis.items())
 
 
+def _all_day(window: TimeWindow) -> bool:
+    return all(at.astimezone(SEOUL).time() == time.min for at in (window.start, window.end))
+
+
 def _taken(entry: AgendaEntry, booked: Collection[BookingRecord]) -> bool:
     """예약 제안에서 다루는 일정인가. 여기서도 제안하면 같은 곳에 두 번 전화할 수 있다."""
     if entry.inquiry:
@@ -228,7 +232,9 @@ def _taken(entry: AgendaEntry, booked: Collection[BookingRecord]) -> bool:
         # 찾는다. 예약의 길이는 모르므로 시작할 때 진행 중인 일정까지만 본다.
         window, starts = entry.window, record.starts_at
         if window and starts and window.start <= starts < window.end:
-            return True
+            # 생신이나 여행처럼 종일 적은 일정은 그 예약과 다른 일이다. 예약 자체를 종일로 적은 것만 뺀다.
+            if not _all_day(window) or (source and same_name(entry.title, source.facts.subject)):
+                return True
         # 하루의 끝으로 적은 마감은 서로 다른 일이어도 시각이 같으므로 이름도 비교한다.
         if (
             entry.deadline
