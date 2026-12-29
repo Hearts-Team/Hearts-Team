@@ -219,7 +219,7 @@ def _record(row) -> ProposalRecord:
 
 
 class OutdatedRequest(Exception):
-    """같은 기기가 더 나중에 보낸 등록이나 해제를 이미 처리했다. sequence는 그 요청의 순번이다."""
+    """같은 기기의 더 나중 요청이나 순번이 같은 다른 등록을 이미 처리했다. sequence는 그 순번이다."""
 
     def __init__(self, sequence: int):
         super().__init__(sequence)
@@ -241,7 +241,8 @@ class Store:
         """이미 있는 기기면 최신 정보로 바꾼다.
 
         주인도 함께 바꾼다. 토큰만 바꾸면 같은 휴대폰에 새로 로그인한 사람이 이전 사람의 알림을 받는다.
-        로그아웃보다 먼저 보낸 등록이 늦게 도착했으면 OutdatedRequest를 낸다.
+        로그아웃보다 먼저 보낸 등록이 늦게 도착했거나, 이미 처리한 순번으로 다른 내용을 보냈으면
+        OutdatedRequest를 낸다.
         """
         values = _owner(scope) | {
             "platform": registration.platform,
@@ -251,6 +252,13 @@ class Store:
         with self._in_order(scope, device_id, registration.sequence), self._turn(scope) as conn:
             same = sa.select(devices.c.device_id).filter_by(device_id=device_id, **values)
             if conn.scalar(same) is None:
+                # 백업을 복원한 앱은 이미 쓴 순번을 다른 등록에 또 쓸 수 있다. 둘 중 무엇이 나중인지 알 수
+                # 없으므로 바꾸지 않고, 더 큰 순번으로 다시 보내게 한다.
+                if registration.sequence and self._orders.get((device_id,)) == (
+                    registration.sequence,
+                    False,
+                ):
+                    raise OutdatedRequest(registration.sequence)
                 # 이전 등록에서 미룬 알림을 새 토큰으로 바로 보낸다. 앞사람이 미룬 것도 함께 지운다.
                 # 아직 보내는 중일 수 있는 시도는 남겨 두 번 보내지 않는다.
                 conn.execute(
