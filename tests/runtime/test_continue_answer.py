@@ -309,19 +309,28 @@ def test_words_are_restored_with_the_waiting_run(monkeypatch):
     converse(monkeypatch, model, scenario, bank.spec(), storage=storage)
 
 
-def test_thanks_after_a_question_goes_to_the_model(monkeypatch):
+@pytest.mark.parametrize(
+    ("answer", "reply"), [(OFFER, "감사합니다"), ("전화번호를 알려 주세요.", "1588-1234")]
+)
+def test_a_short_reply_goes_to_the_model(monkeypatch, answer, reply):
+    """이어 말한 번호를 뺄셈으로 계산하거나 대답을 인사로 넘기지 않는다."""
     monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
-    model = script(OFFER, "전화할게요", "완료")
+    model = script(answer, "전화할게요", "무엇을 도와드릴까요?", "어떤 번호인가요?")
 
     async def scenario(client, active):
         first = await send(client, active, ASK, mode="openai")
-        second = await send(client, active, "감사합니다", first, mode="openai")
+        second = await send(client, active, reply, first, mode="openai")
         assert second.result.message == "전화할게요"
-        third = await send(client, active, "감사합니다", second, mode="openai")
+        assert [text for _, text in texts(model)] == [ASK, answer, reply]
+        # 이어 말한 것이 아니면 서버가 바로 답하고, 그 말은 다음 실행에 넘기지 않는다.
+        third = await send(client, active, "감사합니다", mode="openai")
         assert third.result.message == "천만에요!" and model.ainvoke.await_count == 2
-        # 서버가 바로 답한 말은 빼고 그 앞의 말에 이어 간다.
-        await send(client, active, "언제 걸어?", third, mode="openai")
-        said = [text for _, text in texts(model)]
-        assert said == [ASK, OFFER, "감사합니다", "전화할게요", "언제 걸어?"]
+        await send(client, active, "응", third, mode="openai")
+        assert [text for _, text in texts(model)] == ["응"]
+        # 앞말을 넘길 수 없을 때도 이어 말한 번호를 계산하지 않는다.
+        active.clear()
+        last = await send(client, active, reply, first, mode="openai")
+        assert last.result.message == "어떤 번호인가요?"
+        assert [text for _, text in texts(model)] == [reply]
 
     converse(monkeypatch, model, scenario)

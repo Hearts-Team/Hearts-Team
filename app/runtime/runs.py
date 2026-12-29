@@ -485,6 +485,7 @@ class Run:
         mobile: MobileSession | None = None,
         learn: bool = True,
         previous: conversation.Exchange | None = None,
+        continues: bool = False,
     ):
         task = Task(task_id=uuid4(), scope=scope, source="user", goal=message)
         # 응답과 재조회가 모두 끊긴 시도는 모델 호출 전이다. 다시 써도 한 행만 남긴다.
@@ -493,6 +494,7 @@ class Run:
         self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
         self.request_id = request_id
         self.previous = previous
+        self._continues = continues
         self.received_at = conversation.now()
         if not learn:
             # 서버가 쓴 문장을 사용자의 말로 기억하지 않는다. 기억을 골라 쓰는 일은 그대로 한다.
@@ -545,6 +547,8 @@ class Run:
         self.memory_note: str | None = None
         self.memory_plan: conversation.MemoryPlan | None = None
         self.previous: conversation.Exchange | None = None
+        # 앱이 앞의 답에 이어 보낸 말이다. 앞말을 넘기지 못했어도 참이다.
+        self._continues = False
         # 다음 실행에 넘길 추가 질문과 답, 이 대화에 들어 있을 수 있는 기억의 키
         self._asked: list[dict[str, str]] = []
         self._memory_keys: set[str] = set()
@@ -1330,12 +1334,11 @@ class Run:
             or self.restored
             or self._sealed
             or self.memory_note == conversation.UNKNOWN_NOTE
+            # 서버가 바로 답한 일정은 모델에 보내지 않는다.
+            or not self.trace.model_calls
             or self.now() - self.summary.occurred_at >= CLARIFICATION_TTL
         ):
             return None
-        if not self.trace.model_calls:
-            # 서버가 바로 답한 일정은 모델에 보내지 않는다. 그 앞의 말에는 계속 이어 말할 수 있다.
-            return self.previous
         said = [
             {"role": "user", "text": self.task.goal},
             *self._asked,
@@ -1356,8 +1359,8 @@ class Run:
         return (
             self.check is None
             and not self.restored
-            # 앞에서 물었으면 "고마워요"도 그 물음에 대한 답일 수 있다.
-            and not (self.previous and "?" in self.previous.messages[-1]["text"])
+            # 앞의 답에 이어 말한 "1588-1234"는 뺄셈이 아니라 전화번호일 수 있다.
+            and not self._continues
             and not self.task.constraints
             and self.approval is None
             and self.clarification is None

@@ -490,6 +490,7 @@ async def begin_run(body: StartRun, request: Request, *, learn: bool = True) -> 
         usage_key_id=getattr(request.state, "usage_key_id", None),
         learn=learn,
         previous=previous,
+        continues=body.previous_run_id is not None,
     )
     runs[run.id] = run
 
