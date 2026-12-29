@@ -30,6 +30,24 @@ class Inquiry(Contract, frozen=True):
         return self
 
 
+class InquiryNeeded(Contract, frozen=True):
+    """문의처를 물을 화면에 채워 둘 내용."""
+
+    subject: str
+    starts_at: AwareDatetime | None
+    deadline: AwareDatetime | None
+    ends_at: bool = Field(description="예약이 끝나는 시각도 받아야 하는지")
+
+
+class ProposalInquiry(Contract, frozen=True):
+    """문의처를 모르는 제안에 사용자가 더하는 것. 알림에 적힌 번호도 사용자가 확인한 뒤에만 쓴다."""
+
+    inquiry: Inquiry = Field(repr=False)
+    ends_at: AwareDatetime | None = Field(
+        default=None, description="예약이 끝나는 시각. inquiry_needed.ends_at이 true일 때 필요하다."
+    )
+
+
 class AgendaDraft(Contract, frozen=True):
     title: NonBlank = Field(max_length=100)
     window: TimeWindow | None = None

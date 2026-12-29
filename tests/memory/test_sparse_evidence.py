@@ -1,7 +1,6 @@
 """오래된 삭제 대상과 충돌 양쪽이 후보에서 사라지면 안 된다."""
 
 import asyncio
-import json
 from uuid import uuid4
 
 import pytest
@@ -12,6 +11,7 @@ from app.memory.evidence import MemoryChanged
 from app.memory.store import MemoryStore
 from app.runtime.checkpoint import memory_storage
 from tests.memory.test_conversation import NOW, Script, said, scope, task_for
+from tools.memory_lab.request import read_memory_request
 
 
 @pytest.mark.parametrize("during_selection", [False, True])
@@ -43,7 +43,7 @@ def test_distant_forget_and_conflict_survive_unrelated_recent_messages(
 
         def _generate(self, messages, stop=None, run_manager=None, **kwargs):
             if self.tool == "Extraction":
-                rows = json.loads(messages[-1].text)["memories"]
+                rows = read_memory_request(messages[-1].text)["memories"]
                 self.forget = [r["id"] for r in rows if r["text"] == target]
             return super()._generate(messages, stop, run_manager, **kwargs)
 

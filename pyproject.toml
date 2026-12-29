@@ -29,6 +29,7 @@ browser = [
 [dependency-groups]
 dev = [
     "alembic>=1.14,<2",
+    "pillow>=12.2,<14",
     "pytest>=8,<10",
     "pytest-xdist>=3.8,<4",
     "ruff>=0.9,<1",
