@@ -654,7 +654,7 @@ class Proposals:
 
 
 def _same_plan(record: ProposalRecord, draft: ProposalRecord) -> bool:
-    """직접 등록한 항목은 번호와 버전이 같아야 같은 일이다.
+    """직접 등록한 항목은 번호와 버전이 같아야 같은 일이다. 이미 처리한 마감은 버전이 바뀌어도 같은 일이다.
 
     문의처를 모른 채 알림의 글만으로 만든 제안에는 항목이 없으므로 시각과 이름으로 비교한다.
     """
@@ -666,8 +666,8 @@ def _same_plan(record: ProposalRecord, draft: ProposalRecord) -> bool:
         )
     return (
         record.source.resource_id == draft.source.resource_id
-        and record.source.revision == draft.source.revision
         and record.saved.conflict == draft.saved.conflict
+        and (record.source.revision == draft.source.revision or _done_deadline(record, draft))
     )
 
 
@@ -682,6 +682,14 @@ def _last_moment(deadline: datetime) -> datetime:
     """0시 마감은 전날의 끝을 뜻하므로 "31일까지"(23:59)와 같게 본다."""
     midnight = deadline.astimezone(USER_TIMEZONE).time() == time()
     return deadline - timedelta(minutes=1) if midnight else deadline
+
+
+def _done_deadline(record: ProposalRecord, draft: ProposalRecord) -> bool:
+    """이미 처리한 마감이면 제목, 문의처, 희망 시간을 고쳐도 새 일이 아니다. 마감이 바뀌면 새 일이다.
+
+    충돌은 해결된 뒤에도 다시 생길 수 있으므로 여기서 막지 않는다.
+    """
+    return bool(record.saved.resolved_at and record.saved.deadline and record.about == draft.about)
 
 
 def _may_offer_again(record: ProposalRecord, now: datetime) -> bool:

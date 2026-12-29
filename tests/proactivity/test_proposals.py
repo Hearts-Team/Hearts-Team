@@ -510,6 +510,23 @@ def test_calendar_offer_skips_touching_events_and_keeps_the_first_conflict(servi
     )
 
 
+@pytest.mark.parametrize(
+    ("resolved", "deadline", "offered"),
+    [(True, "9 18:00", False), (True, "9 20:00", True), (False, "9 18:00", True)],
+)
+def test_editing_a_finished_deadline_does_not_offer_it_again(service, resolved, deadline, offered):
+    own = {"source": "notification", "event_type": "notification", "resource_id": "own"}
+    one = message("건강검진", deadline="9 18:00", revision="r1", **own)
+    judge = service()
+    first = asyncio.run(judge.evaluate_calendar(one, None, until=at("9 13:00")))
+    assert first.kind == "deadline_approaching"
+    if resolved:
+        asyncio.run(judge.resolve(ME, first.proposal_id))
+    edited = message("건강검진 (예약함)", deadline=deadline, revision="r2", **own)
+    again = asyncio.run(service().evaluate_calendar(edited, None, until=at("9 13:00")))
+    assert (again is not None) == offered
+
+
 def test_the_notice_model_also_compares_two_offers(service, monkeypatch):
     """같은 일인지 물을 때도 업무명을 다른 업체의 모델에 보내지 않는다."""
     roles = []
@@ -522,6 +539,25 @@ def test_the_notice_model_also_compares_two_offers(service, monkeypatch):
     receive(service(), message("가상치과 예약", "9 15:00"))
     receive(service(), message("스케일링", "9 15:00"))
     assert roles == [ModelRole.NOTICE_READ]
+
+
+def test_a_conflict_that_was_resolved_is_offered_again_after_an_edit(service):
+    """옮겼던 회의가 되돌아오면 같은 시간에 다시 겹친다. 끝난 마감과 달리 막지 않는다."""
+    judge = service()
+    fields = {"source": "notification", "event_type": "notification", "resource_id": "own"}
+
+    def offer(revision, title):
+        one = message(title, "9 15:00", revision=revision, **fields)
+        own = booked(one).model_copy(update={"revision": revision})
+        calendar = synced(NOW, own, MEETING, period=("9 15:00", "9 15:30"))
+        return asyncio.run(judge.evaluate_calendar(one, calendar, until=at("9 13:00")))
+
+    first = offer("r1", "가상 수업")
+    asyncio.run(judge.resolve(ME, first.proposal_id))
+    again = offer("r2", "가상 수업 (시간 확인)")
+    assert again and again.kind == "schedule_conflict"
+    assert inspect(judge, again).conflict == inspect(judge, first).conflict
+    assert again.proposal_id != first.proposal_id and inspect(judge, again).state == "active"
 
 
 def test_an_offer_made_on_the_screen_is_saved_without_a_push(service):
