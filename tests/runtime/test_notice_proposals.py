@@ -105,7 +105,16 @@ def test_a_message_alone_becomes_one_proposal(proxy, live, api):
         )
         assert check.status_code == 409 and "문의처" in check.text
 
-        # 겹친 일정을 옮기면 더 보여 주지 않는다.
+        # 겹친 일정의 이름을 바꾸고 조금 옮겨도 아직 겹치므로 계속 보여 준다.
+        near = plan | {
+            "title": "발표 연습",
+            "window": period(at - timedelta(minutes=5)),
+            "expected_revision": meeting["revision"],
+        }
+        meeting = client.put(uri, headers=owner, json=near).raise_for_status().json()
+        assert [item["proposal_id"] for item in offered(client, owner)] == [pid]
+
+        # 겹치지 않게 옮기면 더 보여 주지 않는다.
         later = (at + timedelta(hours=5)).isoformat(), (at + timedelta(hours=6)).isoformat()
         moved = plan | {
             "window": dict(zip(("start", "end"), later, strict=True)),
