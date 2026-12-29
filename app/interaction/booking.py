@@ -930,7 +930,8 @@ async def proposals(request: Request, booking: Service) -> list[ProposalView]:
 async def get(request: Request, booking: Service, proposal_id: UUID) -> ProposalView:
     proposal = await booking.proposals.get_proposal(request.state.scope, proposal_id)
     if proposal.expires_at <= now() or not await booking.current(request.state.scope, proposal_id):
-        raise HTTPException(409, "제안이 만료되었거나 원본이 변경되었습니다.")
+        # 다른 기기에서 확인을 시작한 제안도 여기로 온다. 만료나 변경이라고만 하면 사실이 아니다.
+        raise HTTPException(409, "이미 확인을 시작했거나, 만료되었거나, 원본이 변경된 제안입니다.")
     return await booking.view(request.state.scope, proposal)
 
 
