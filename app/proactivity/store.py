@@ -319,18 +319,26 @@ class Store:
         with self._engine.connect() as conn:
             return self._related(conn, scope, event_id, kind, about)
 
-    def offer(self, scope: Scope, record: ProposalRecord, seen: list[ProposalRecord]) -> bool:
+    def offer(
+        self,
+        scope: Scope,
+        record: ProposalRecord,
+        seen: list[ProposalRecord],
+        *,
+        announce: bool = True,
+    ) -> bool:
         """비교한 뒤로 바뀐 것이 없을 때만 제안과 푸시를 저장한다.
 
         seen은 related에서 받아 비교에 쓴 목록이다. 그사이 다른 소식이 제안했거나 해결, 보류됐으면
-        저장하지 않고 False를 돌려준다. 부른 쪽은 다시 비교한다.
+        저장하지 않고 False를 돌려준다. 부른 쪽은 다시 비교한다. 사용자가 보고 있는 화면에서 만든
+        제안이면 announce를 끄고 푸시 없이 저장한다.
         """
         saved = record.saved
         with self._turn(scope) as conn:
             kind = saved.proposal.kind
             if self._related(conn, scope, saved.event_id, kind, record.about) != seen:
                 return False
-            self._add(conn, scope, record)
+            self._add(conn, scope, record, announce=announce)
             return True
 
     def get_proposal(self, scope: Scope, proposal_id: UUID) -> StoredProposal | None:
@@ -479,7 +487,9 @@ class Store:
                 conn.execute(sa.select(sa.func.pg_advisory_xact_lock(key)))
             yield conn
 
-    def _add(self, conn: sa.Connection, scope: Scope, record: ProposalRecord) -> None:
+    def _add(
+        self, conn: sa.Connection, scope: Scope, record: ProposalRecord, *, announce: bool = True
+    ) -> None:
         saved, proposal = record.saved, record.saved.proposal
         row = _owner(scope) | proposal.model_dump()
         row |= {name: getattr(saved, name) for name in ("event_id", "deadline", "resolved_at")}
@@ -493,7 +503,8 @@ class Store:
             kind="proposal", reference_id=proposal.proposal_id, expires_at=proposal.expires_at
         )
         conn.execute(proposals.insert().values(row))
-        conn.execute(pushes.insert().values(self._push_row(scope, push, None)))
+        if announce:
+            conn.execute(pushes.insert().values(self._push_row(scope, push, None)))
 
     def _related(
         self, conn: sa.Connection, scope: Scope, event_id: UUID, kind: str, about: datetime
