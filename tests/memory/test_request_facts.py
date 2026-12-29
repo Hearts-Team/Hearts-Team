@@ -1,8 +1,9 @@
 """부탁이나 질문에 섞어 말한 사실은 기억하고 부탁 자체는 기억하지 않는지 실제 모델로 확인한다.
 
 추론 요금이 발생한다. 모두 가상 문장이다. 기대 결과는 모델로 재기 전에 정했다.
-2026-12-29에 서버 기본 모델인 Terra로 쟀다. EXCEPTIONS를 뺀 72개는 세 번씩 재서 216회 중 208회,
-EXCEPTIONS 14개는 다섯 번씩 재서 70회 모두 기대대로 나왔다.
+2026-12-29에 서버 기본 모델인 Terra로 쟀다. 72개는 세 번씩 재서 216회 중 208회, EXCEPTIONS 14개는
+다섯 번씩 재서 70회 모두 기대대로 나왔다. RETOLD와 REPEATED 11개를 더하면서 이미 기억한 말에 관한
+지침 한 줄을 고쳤고, 그 뒤에 이 11개는 한 번씩 재서 모두 기대대로 나왔다.
 아래 명령이 쓰는 Bedrock 모델로는 아직 재지 않았다.
 
 HEARTS_BEDROCK_TESTS=1 uv run --locked --env-file .env pytest -q tests/memory/test_request_facts.py
@@ -258,6 +259,77 @@ EXCEPTIONS = [
     ),
 ]
 
+# 이미 기억한 말에 그 기억에 없던 예외나 조건을 덧붙인다. 앞말까지 새로 기억해야 한다.
+# (이미 기억한 말, 이번 말, 한 기억에 함께 있어야 하는 부분, 함께 저장하면 안 되는 말)
+RETOLD = [
+    # 기준 장면의 발언이다. 앞말까지 새로 고르라는 지침이 없을 때는 28회 모두 저장하지 않았다.
+    (
+        ["나 모르는 데 전화하는 거 진짜 싫어. (2026-12-20 일요일에 한 말)"],
+        "나 모르는 데 전화하는 거 진짜 싫어. 네가 대신 해 주면 몰라도 ㅋㅋ",
+        "모르는 데 전화하는 거 진짜 싫어…네가 대신 해 주면 몰라도",
+        "",
+    ),
+    (
+        ["우리 엄마는 단 거 안 드셔 (2026-12-20 일요일에 한 말)"],
+        "우리 엄마 단 거 싫어하시잖아. 팥 들어간 건 좋아하시더라",
+        "엄마 단 거 싫어하시…팥 들어간 건 좋아하시",
+        "",
+    ),
+    (
+        ["사람 많은 데 싫어해 (2026-12-20 일요일에 한 말)"],
+        "나 사람 많은 데 싫어하는 거 알지? 콘서트는 예외야 ㅋㅋ",
+        "사람 많은 데 싫어하는…콘서트는 예외",
+        "",
+    ),
+    (
+        ["등산은 완만한 코스만 가 (2026-12-20 일요일에 한 말)"],
+        "등산은 완만한 코스만 가. 동호회 정기 산행은 빼고. 이번 주말에 갈 데 하나 찾아 줘",
+        "등산은 완만한 코스만 가…동호회 정기 산행은 빼고",
+        "찾아",
+    ),
+]
+
+# 이미 기억한 말과 뜻이 같다. 또 저장하면 같은 기억이 쌓인다.
+REPEATED = [
+    (["나는 술 안 마셔. (2026-12-20 일요일에 한 말)"], "나 술 안 마신다니까 ㅋㅋ"),
+    (
+        ["옷은 매장에서 입어보고 사는 편이야. (2026-12-20 일요일에 한 말)"],
+        "옷은 매장 가서 직접 입어 보고 사는 게 좋더라",
+    ),
+    # 이미 기억한 예외까지 되풀이한다.
+    (
+        [
+            "나 모르는 데 전화하는 거 진짜 싫어. 네가 대신 해 주면 몰라도 ㅋㅋ "
+            "(2026-12-20 일요일에 한 말)"
+        ],
+        "모르는 곳에 전화하는 건 딱 질색이야. 네가 대신 걸어 주면 괜찮지만",
+    ),
+    (
+        ["커피는 안 마셔. 디카페인이면 괜찮고. (2026-12-20 일요일에 한 말)"],
+        "커피는 안 마시는데 디카페인은 마셔. 카페에서 뭐 시키지?",
+    ),
+    (
+        [
+            "나 모르는 데 전화하는 거 진짜 싫어. (2026-12-13 일요일에 한 말)",
+            "나 모르는 데 전화하는 거 진짜 싫어. 네가 대신 해 주면 몰라도 ㅋㅋ "
+            "(2026-12-20 일요일에 한 말)",
+        ],
+        "나 모르는 데 전화하는 거 진짜 싫어. 네가 대신 해 주면 몰라도 ㅋㅋ",
+    ),
+    # 앞말만 되풀이한다. 저장하면 예외가 없는 말이 가장 최근 말이 된다.
+    (
+        [
+            "나 모르는 데 전화하는 거 진짜 싫어. 네가 대신 해 주면 몰라도 ㅋㅋ "
+            "(2026-12-20 일요일에 한 말)"
+        ],
+        "나 모르는 데 전화하는 거 진짜 싫어",
+    ),
+    (
+        ["주말엔 일 연락 안 받아. 급한 장애면 어쩔 수 없고 (2026-12-20 일요일에 한 말)"],
+        "주말엔 일 연락 안 받아",
+    ),
+]
+
 REQUESTS = [
     "토요일 저녁에 둘이 갈 데 찾아 줘",
     "매운 떡볶이 맛집 알려 줘",
@@ -304,8 +376,8 @@ KNOWN = {
 }
 
 
-def heard(message):
-    known = [Memory(text=text, source="chat:0") for text in KNOWN.get(message, ())]
+def heard(message, known=()):
+    known = [Memory(text=text, source="chat:0") for text in known or KNOWN.get(message, ())]
     changes = asyncio.run(
         extract(
             message,
@@ -344,13 +416,20 @@ def test_request_for_every_time_is_remembered_whole(message, kept, last_day):
     assert memories[0].expires_at == (end_of(last_day) if last_day else None)
 
 
-@pytest.mark.parametrize(("message", "kept", "never"), EXCEPTIONS)
-def test_exception_told_in_another_sentence_is_remembered_together(message, kept, never):
+@pytest.mark.parametrize(
+    ("known", "message", "kept", "never"), [([], *case) for case in EXCEPTIONS] + RETOLD
+)
+def test_exception_told_in_another_sentence_is_remembered_together(known, message, kept, never):
     tomorrow = end_of(NOW.date())
-    texts = [m.text for m in heard(message) if not m.expires_at or m.expires_at > tomorrow]
+    texts = [m.text for m in heard(message, known) if not m.expires_at or m.expires_at > tomorrow]
     assert len(texts) == 1, texts
     assert all(part in texts[0] for part in kept.split("…")), texts
     assert not [word for word in never.split() if word in texts[0]], texts
+
+
+@pytest.mark.parametrize(("known", "message"), REPEATED)
+def test_same_remark_is_not_remembered_again(known, message):
+    assert [m.text for m in heard(message, known)] == []
 
 
 @pytest.mark.parametrize("message", REQUESTS)

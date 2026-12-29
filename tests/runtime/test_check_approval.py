@@ -6,12 +6,17 @@ from uuid import uuid4
 
 import pytest
 
-from app.contracts import Action, Approval
+from app.contracts import Action, Approval, BookingApproval
 from app.contracts.booking import DisclosurePermission
 from app.runtime.check_approval import SavedCandidate
 from app.runtime.check_selection import CheckSelection
 from app.runtime.check_state import identify_target
-from app.runtime.checks import CheckContext, TargetEvidence, validate_candidate
+from app.runtime.checks import (
+    CheckContext,
+    TargetEvidence,
+    booking_objective,
+    validate_candidate,
+)
 
 from .check_fakes import CheckExample
 from .test_proposal_checks import limits_for
@@ -68,6 +73,33 @@ def save(scene, draft):
     saved = SavedCandidate.build(candidate, approval, 2)
     saved.validate_for(approval, selection, 2)
     return saved, approval, selection
+
+
+def test_objective_promises_only_what_each_choice_can_keep():
+    both = ("inquire_only", "confirm_within_limits")
+    ask = (
+        "문의만 선택하면 한 번 전화해 시간만 묻고 "
+        "개인정보를 제공하거나 예약과 일정을 변경하지 않습니다."
+    )
+    told = "어떤 예약인지 확인하려고 상대에게 기존 예약 시각을 알립니다."
+    move = "한 번 전화해 30분 전체가 허용 시간 안에 들면 예약 변경 한 건을 바로 확정합니다."
+    terms = {"reschedule": True, "duration": 30}
+    assert booking_objective(both, calendar=True, **terms) == " ".join(
+        [move, told, "변경이 확인되면 기존 일정 한 건도 옮깁니다.", ask]
+    )
+    assert booking_objective(both[1:], calendar=False, **terms) == " ".join(
+        [move, told, "캘린더 일정은 바꾸지 않습니다."]
+    )
+    # 새 예약은 길이를 모를 수 있다. 전체가 들어간다고 하지 않고 시작만 약속한다.
+    book = booking_objective(both, reschedule=False, duration=None, calendar=False)
+    assert book == (
+        "한 번 전화해 허용 시간 안에 시작하는 신규 예약 한 건을 바로 확정합니다. "
+        "상대가 끝나는 시각을 말하면 그 시각도 허용 시간 안이어야 합니다. "
+        "캘린더 일정은 바꾸지 않습니다. " + ask
+    )
+    limit = BookingApproval.model_fields["objective"].metadata
+    longest = booking_objective(both, reschedule=True, duration=1440, calendar=True)
+    assert len(longest) <= next(m.max_length for m in limit if hasattr(m, "max_length"))
 
 
 def test_display_matches_bound_candidate_and_fresh_evidence():
