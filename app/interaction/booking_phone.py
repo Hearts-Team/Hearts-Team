@@ -25,6 +25,7 @@ from app.contracts.booking import (
     CallEvidence,
     CallRequirements,
     CallSupport,
+    DeadlineProof,
     TargetCandidate,
     TargetQuery,
 )
@@ -33,7 +34,7 @@ from app.contracts.operations import BlockReason, RecheckPolicy, ResourceReadErr
 from app.core.usage import log_phase
 from app.integration.connectors.kat import CallSpec, KatError, normalize
 
-from .phone import CALL_WAIT_SECONDS, Call, InquiryReport, InquiryState, PhoneService
+from .phone import CALL_WAIT_SECONDS, Call, ConfirmReport, InquiryState, PhoneService
 
 
 @dataclass(frozen=True)
@@ -44,35 +45,73 @@ class _Binding:
     dial_before: datetime
 
 
+_ANSWERS = {
+    "CONFIRMED": "answered",
+    "ANSWERED": "answered",
+    "ALTERNATIVE": "alternatives",
+    "DECLINED": "declined",
+    "NEEDS_USER": "needs_user",
+    "UNKNOWN": "unknown",
+}
+
+
+def _facts(action: Action, record: Call) -> dict:
+    """상대가 말한 것만 근거로 옮긴다. 승인 범위 안인지는 여기서 정하지 않는다."""
+    report = record.report
+    facts = {
+        "report": "final",
+        "operation_id": report.operationId,
+        "report_ref": record.history_id,
+        # 하나의 통화에는 불변 결과 한 건만 저장한다. 재전송은 새 버전이 아니다.
+        "report_version": 1,
+        "answer": _ANSWERS[report.outcome],
+        "alternatives": report.alternatives,
+    }
+    if not isinstance(report, ConfirmReport):
+        return facts
+    facts["target_match"] = {"MATCHED": "same", "MISMATCHED": "different", "UNKNOWN": "unknown"}[
+        report.booking
+    ]
+    if report.outcome != "CONFIRMED":
+        # 기존 예약이 그대로인지는 보고에 없다. 유지됐다고 하지 않고 모르는 것으로 둔다.
+        return facts
+    req = ApprovedCall.model_validate(action.arguments).requirements
+    facts |= {
+        "effect": "rescheduled" if req.purpose == "reschedule" else "booked",
+        "start": report.start,
+        "end": report.end,
+    }
+    if record.received_at and record.received_at < req.confirm_before:
+        # 확정한 순간은 알 수 없다. 기한 전에 보고를 받았다면 확정은 그보다 앞섰다.
+        facts["proof"] = DeadlineProof(
+            operation_id=report.operationId,
+            report_ref=record.history_id,
+            report_version=1,
+            confirm_before=req.confirm_before,
+            evidence_ref=f"received:{record.received_at.isoformat()}",
+        )
+    return facts
+
+
 def _result(
     action: Action,
     *,
     sent: bool | None = None,
     blocked: BlockReason | None = None,
-    report: InquiryReport | None = None,
-    history: str | None = None,
+    reported: Call | None = None,
 ) -> ToolResult:
     dispatch = "not_sent" if blocked else "sent" if sent else "unknown"
-    evidence = CallEvidence(
-        dispatch=dispatch,
-        report="final" if report else "pending" if sent else "unavailable",
-        operation_id=report.operationId if report else None,
-        report_ref=history if report else None,
-        # 하나의 통화에는 불변 결과 한 건만 저장한다. 재전송은 새 버전이 아니다.
-        report_version=1 if report else None,
-        reason=blocked,
-        target_match="unknown",
-        effect="unknown",
-        answer={
-            "ANSWERED": "answered",
-            "ALTERNATIVE": "alternatives",
-            "DECLINED": "declined",
-            "NEEDS_USER": "needs_user",
-            "UNKNOWN": "unknown",
-        }[report.outcome]
-        if report
-        else "unknown",
-        alternatives=report.alternatives if report else (),
+    evidence = CallEvidence.model_validate(
+        {
+            "dispatch": dispatch,
+            "report": "pending" if sent else "unavailable",
+            "reason": blocked,
+            "target_match": "unknown",
+            "effect": "unknown",
+            "answer": "unknown",
+            "alternatives": (),
+        }
+        | (_facts(action, reported) if reported else {})
     )
     result = ToolResult(
         operation_id=action.operation_id,
@@ -355,13 +394,11 @@ class KatBookingPhone:
                 receipt = record.receipt
                 if (
                     receipt.status == "COMPLETED"
-                    and isinstance(record.report, InquiryReport)
+                    and record.report
                     and receipt.callHistoryId
                     and receipt.callHistoryId == record.history_id
                 ):
-                    return _result(
-                        action, sent=True, report=record.report, history=record.history_id
-                    )
+                    return _result(action, sent=True, reported=record)
                 return _result(action, sent=True)
         except HTTPException as exc:
             if exc.status_code == 404:

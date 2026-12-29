@@ -120,6 +120,29 @@ def test_app_with_an_old_counter_learns_where_to_continue(open_store):
     assert len(store.devices(ME)) == 1
 
 
+def test_a_reused_sequence_does_not_hand_the_phone_back(open_store):
+    """A가 20번으로 등록한 뒤 백업을 복원한 B도 20번을 쓴다. 응답을 잃은 A의 재전송이 뒤에 도착한다."""
+    store, device_id = open_store(), uuid4()
+    store.register_device(ME, device_id, phone("a", sequence=20))
+    with pytest.raises(OutdatedRequest) as reused:
+        store.register_device(OTHER, device_id, phone("b", sequence=20))
+    assert reused.value.sequence == 20
+    # 같은 등록을 그대로 다시 보낸 것은 받는다. 토큰이나 플랫폼만 달라도 다른 등록이다.
+    store.register_device(ME, device_id, phone("a", sequence=20))
+    for other in (phone("new", sequence=20), phone("a", "ios", sequence=20)):
+        with pytest.raises(OutdatedRequest):
+            store.register_device(ME, device_id, other)
+    store.register_device(OTHER, device_id, phone("b", sequence=21))
+    with pytest.raises(OutdatedRequest):
+        store.register_device(ME, device_id, phone("a", sequence=20))
+    assert store.devices(ME) == []
+    assert [device.push_token for device in store.devices(OTHER)] == ["b"]
+    # 순번이 같으면 해제가 먼저다. 상한까지 센 앱도 이렇게 기기를 지우고 새로 시작한다.
+    assert store.unregister_device(OTHER, device_id, 21)
+    with pytest.raises(OutdatedRequest):
+        store.register_device(OTHER, device_id, phone("b", sequence=21))
+
+
 def test_stranger_cannot_use_up_the_sequence_of_my_phone(open_store):
     store, device_id = open_store(), uuid4()
 
