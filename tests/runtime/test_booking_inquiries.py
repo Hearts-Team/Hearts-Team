@@ -62,6 +62,20 @@ def _outcome(client, path, headers, expected):
         time.sleep(0.05)
 
 
+def _calling(client, path, headers):
+    """전화를 걸어 답을 기다리는 화면. 통화가 끝나기 전에 결과가 보이면 바로 실패한다."""
+    deadline = time.monotonic() + 10
+    while True:
+        reply = client.get(path, headers=headers)
+        if reply.status_code != 503:
+            view = reply.raise_for_status().json()
+            assert view["status"] == "running" and not view.get("booking_result"), view
+            if view["message"] == "전화를 걸었고 답을 기다리고 있어요.":
+                return view
+        assert time.monotonic() < deadline, reply.text
+        time.sleep(0.05)
+
+
 def _ended(client, path, headers):
     """승인 대기나 실행이 끝날 때까지 기다린다. 종료 저장 중의 503은 다시 읽는다."""
     deadline = time.monotonic() + 15
@@ -298,12 +312,11 @@ def test_shared_inquiry_from_notification_to_recovered_result(
         accepted = client.post(path + "/decision", headers=owner, json=decision)
         assert accepted.status_code == 200, accepted.text
         assert accepted.headers[BOOKING_HEADER] == "2"
-        first = _outcome(client, path, owner, "UNKNOWN")
-        assert first["status"] == "failed"
-        assert first["booking_result"]["calendar"] == "not_requested"
-        assert first["message"] == first["booking_result"]["summary"]
-        if not requests:
-            assert not sent
+        _calling(client, path, owner)
+        # 발신부의 최소 조회 간격(2초)이 지나도 통화 중에는 결과를 알리지 않는다.
+        time.sleep(3)
+        _calling(client, path, owner)
+        assert ("result", run_id) not in sink.messages
         (dial,) = kat.dials
         assert dial["destination"] == NUMBER
         assert dial["inputs"]["objective"] == "예약 가능한 시간만 문의합니다."
@@ -325,12 +338,14 @@ def test_shared_inquiry_from_notification_to_recovered_result(
         for _ in range(2):
             assert client.post("/kat/result", headers=headers, json=report).status_code == 200
         result = _outcome(client, path, owner, "ANSWERED")
-        assert result["result_version"] == first["result_version"] + 1
+        assert result["result_version"] == 1
         assert result["status"] == "completed"
         assert result["message"] == result["booking_result"]["summary"]
         assert result["booking_result"]["alternatives"] == [slot]
         assert result["booking_result"]["calendar"] == "not_requested"
         client.portal.call(until, lambda: ("result", run_id) in sink.messages)
+        client.portal.call(client.app_state["booking"].outbox._flush)
+        assert sink.messages.count(("result", run_id)) == 1
         assert len(kat.dials) == 1
         assert agenda() == original
         assert client.delete(devices, headers=owner).status_code == 204

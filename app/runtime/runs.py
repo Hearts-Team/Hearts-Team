@@ -876,6 +876,13 @@ class Run:
             decision = decision or execution.decision.decision
             if not self.waiting and not self.result:
                 message = "실행 기록을 확인하고 있습니다. 아직 최종 결과를 안내할 수 없습니다."
+                phone = execution.phone
+                if (
+                    phone.dispatch == "sent"
+                    and phone.evidence
+                    and phone.evidence.report == "pending"
+                ):
+                    message = "전화를 걸었고 답을 기다리고 있어요."
         elif decision and not self.result:
             message = "선택한 승인을 저장했습니다. 아직 전화하거나 일정을 바꾸지 않았습니다."
         booking_state = (

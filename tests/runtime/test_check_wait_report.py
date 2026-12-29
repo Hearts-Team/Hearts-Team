@@ -1,4 +1,4 @@
-"""일정 반영을 약속한 전화는 보고를 기다렸다가 같은 실행에서 한 번만 옮긴다. 기다리는 동안 자리를 비운다."""
+"""통화가 끝날 때까지 자리를 비우고 기다렸다가 결과를 한 번만 알린다. 일정도 같은 실행에서 한 번만 옮긴다."""
 
 import asyncio
 from dataclasses import replace
@@ -16,18 +16,19 @@ from .run_helpers import call
 from .test_check_acceptance import serve
 from .test_check_end_recovery import closed_result
 from .test_check_execution import SLOT, approve, prepare, start, submit_approval
+from .test_check_models import use_model_route
 
 
 class Waiting:
     """발신은 접수만 확인된다. 보고는 시험이 정한 때에 도착한다."""
 
-    def __init__(self, monkeypatch, *, wait=None):
+    def __init__(self, monkeypatch):
         self.scene = CheckExample()
         self.started, self.release = asyncio.Event(), asyncio.Event()
         self.actions = []
         self.monkeypatch = monkeypatch
         self.execution = replace(
-            enable_execution(self.scene, report=lambda _: None), wait_report=wait or self.wait
+            enable_execution(self.scene, report=lambda _: None), wait_report=self.wait
         )
         # 통화를 기다리는 시간은 가상 시계에서만 흐른다.
         monkeypatch.setattr("app.runtime.check_execution.sleep", self.skip)
@@ -39,6 +40,16 @@ class Waiting:
         self.actions.append(action)
         self.started.set()
         await self.release.wait()
+
+    def answer(self, kind):
+        """문의에 대한 답. 문의에는 확정 시각이 없으므로 승인 뒤 언제든 도착할 수 있다."""
+        (action,) = self.actions
+        report = CallEvidence.model_validate(
+            self.scene.raw["inquiry_report"] | {"operation_id": action.operation_id}
+        )
+        if kind != "answered":
+            report = report.model_copy(update={"answer": kind, "alternatives": ()})
+        self.scene.phone.publish(action, report)
 
     def publish(self):
         # 확정 10:30:59, 확정 마감 10:31, 보고 수신 10:32, 일정 반영 마감 10:40
@@ -180,16 +191,37 @@ def test_stopping_during_the_wait_neither_redials_nor_writes(monkeypatch, ending
     _run(scenario)
 
 
-def test_inquiry_does_not_wait(monkeypatch):
-    waited = AsyncMock()
-    case = Waiting(monkeypatch, wait=waited)
-    model = prepare("문의 결과를 기다리고 있어요.")
+@pytest.mark.parametrize(
+    "answer,outcome", [("answered", "ANSWERED"), ("declined", "DECLINED"), (None, "UNKNOWN")]
+)
+def test_inquiry_is_told_once_after_the_call_and_never_to_the_model(monkeypatch, answer, outcome):
+    case = Waiting(monkeypatch)
+    scene = case.scene
+    model = prepare("쓰지 않는 답변")
+    use_model_route(monkeypatch, model, "auto")
 
     async def scenario():
-        async with case.serve(model) as (client, checks):
-            run = await start(client, checks, case.scene)
-            await approve(client, run, "inquire_only")
-            assert (await closed_result(checks, run)).booking_result.outcome == "UNKNOWN"
-            waited.assert_not_awaited()
+        storage = checkpoint.memory_storage()
+        async with serve(
+            monkeypatch, scene, model, storage, execution=case.execution, model_mode="openai"
+        ) as (client, checks):
+            run = await start(client, checks, scene)
+            asked = model.ainvoke.await_count
+            await submit_approval(client, run, "inquire_only")
+            await case.started.wait()
+            # 벨이 울리는 동안 실패한 결과를 보여 주면 사용자가 직접 전화해 같은 일을 두 번 한다.
+            view = (await client.get(f"/api/runs/{run.id}")).json()
+            assert view["status"] == "running" and not view.get("booking_result")
+            assert view["message"] == "전화를 걸었고 답을 기다리고 있어요."
+            assert "closed_check" not in await checks.ledger.body(run.id) and not run.active
+            if answer:
+                case.answer(answer)
+            case.release.set()
+            await run.worker
+            closed = await closed_result(checks, run)
+            assert closed.result_version == 1 and closed.booking_result.outcome == outcome
+            # 통화의 답은 남은 판단이 없으면 모델에 보내지 않는다. 거절과 보고 없음도 같다.
+            assert model.ainvoke.await_count == asked
+            assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
 
     _run(scenario)

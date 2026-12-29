@@ -14,6 +14,7 @@ from .api_helpers import issue, shared_client
 from .openai_helpers import call, response
 from .test_booking_inquiries import (
     NUMBER,
+    _calling,
     _connect_kat,
     _device,
     _korean,
@@ -144,10 +145,10 @@ def test_only_explicit_inquiry_dials_once_and_projects_late_result(
         assert not kat.events
         _post(client, owner, card, "booking_inquire_only")
         path = "/api/runs/" + approval["run_id"]
-        first = _outcome(client, path, v2, "UNKNOWN")
+        first = _calling(client, path, v2)
         waiting = _page(client, owner)
-        (unverified,) = _bookings(waiting)
-        assert unverified["message"] == first["message"] and not unverified["actions"]
+        (calling,) = _bookings(waiting)
+        assert calling["message"] == first["message"] and not calling["actions"]
         _post(client, owner, card, "booking_inquire_only", 409)
         (dial,) = kat.dials
         operation = dial["inputs"]["operationId"]

@@ -21,6 +21,7 @@ from .run_helpers import until
 from .test_booking_inquiries import (
     NUMBER,
     TOKEN,
+    _calling,
     _device,
     _korean,
     _model,
@@ -252,7 +253,7 @@ def test_result_recovered_after_source_deleted_and_server_restarted(proxy, live,
             "option_id": "inquire_only",
         }
         client.post(path + "/decision", headers=owner, json=decision).raise_for_status()
-        first = _outcome(client, path, owner, "UNKNOWN")
+        _calling(client, path, owner)
         (dial,) = kat.dials
         assert dial["destination"] == NUMBER
         client.delete(uri, headers=owner, params={"revision": revision}).raise_for_status()
@@ -264,6 +265,5 @@ def test_result_recovered_after_source_deleted_and_server_restarted(proxy, live,
         report = {"operationId": operation, "outcome": "ANSWERED", "alternatives": [slot]}
         client.post("/kat/result", headers=headers, json=report).raise_for_status()
         result = _outcome(client, path, owner, "ANSWERED")
-        assert result["result_version"] == first["result_version"] + 1
         assert result["booking_result"]["alternatives"] == [slot]
         assert len(kat.dials) == 1

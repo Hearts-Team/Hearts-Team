@@ -1174,7 +1174,7 @@ class AgentRuntime:
             and isinstance(messages[-1], ToolMessage)
             and state.get("check_approved") == approval_receipt(execution)
             and not pending_calls(state)
-            and execution._inquiry_needs_no_model_decision(messages[-1])
+            and execution._needs_no_model_decision(messages[-1])
         ):
             # 마지막 도구 결과를 그대로 두면 _route가 완료 검토로 보낸다.
             return {}

@@ -18,7 +18,7 @@ from langchain_core.tools import InjectedToolArg, tool
 from app.contracts import Action, Approval, Scope, TimeWindow, ToolOutcome, ToolResult
 from app.contracts.booking import ApprovedCall, CallEvidence
 from app.contracts.interfaces import ActionConflict, DispatchGate, OperationStore, ToolSpec
-from app.contracts.operations import ResourceReadError, same_action
+from app.contracts.operations import RecheckPolicy, ResourceReadError, same_action
 from app.contracts.proactivity import StaleProblem
 
 from .check_approval import SavedCandidate
@@ -51,7 +51,8 @@ class ExecutionProviders:
     # Interaction이 접수 후 pending을 먼저 반환하기로 한 구성에서만 사용한다.
     recheck_pending_before_close: bool = False
     # 원래 통화가 끝나고 보고를 읽을 수 있을 때 돌아온다. 결과나 발신·쓰기 권한은 주지 않는다.
-    # 지정하면 위 재조회를 켜고, 최소 간격 대신 이때까지 기다린다. 그동안 실행 자리는 비워 둔다.
+    # 지정하면 위 재조회를 모든 전화에 켜고, 최소 간격 대신 이때까지 기다린다. 통화 중에 결과를
+    # 알리지 않기 위해서다. 그동안 실행 자리는 비워 둔다.
     wait_report: Callable[[Action], Awaitable[None]] | None = None
 
 
@@ -412,6 +413,8 @@ class CheckExecution:
         self.candidate = self.state.candidate
         self.grant = self.state.grant
         self._direct_phone_result = False
+        # 통화가 끝날 때까지 이 실행이 기다렸다가 원래 보고를 읽었는지
+        self._waited_report = False
 
     @property
     def state(self) -> ExecutionState:
@@ -474,8 +477,11 @@ class CheckExecution:
                 return propose_alternative.name
         return None
 
-    def _inquiry_needs_no_model_decision(self, result: ToolMessage) -> bool:
-        """문의의 최종 답변과 발신 접수를 구분해 추가 모델 판단이 필요한지 확인한다."""
+    def _needs_no_model_decision(self, result: ToolMessage) -> bool:
+        """문의의 최종 답변과 발신 접수를 구분해 추가 모델 판단이 필요한지 확인한다.
+
+        기다렸다 읽은 보고는 옮길 일정도 새로 제안할 시간도 없으면 어떤 답이든 모델에 보내지 않는다.
+        """
         check = self.run.check
         if check is None:
             return False
@@ -487,7 +493,7 @@ class CheckExecution:
             or state.history
             or state.repair_entered
             or check.decision != state.decision
-            or self.grant.phone.requirements.mode != "inquire_only"
+            or (self.grant.phone.requirements.mode != "inquire_only" and not self._waited_report)
             or self.grant.calendar
             or state.calendar
             or not phone.observed_at
@@ -507,7 +513,7 @@ class CheckExecution:
                 or phone.outcome != ToolOutcome.UNKNOWN
                 or phone.action.operation_id != self.grant.phone.operation_id
                 or not phone.entered_at
-                or phone.reads
+                or (phone.reads and not self._waited_report)
                 or not policy
                 or phone.reads >= policy.max_attempts
                 or self.run.now() >= policy.available_until
@@ -520,7 +526,9 @@ class CheckExecution:
                 CallEvidence.model_validate(phone.evidence)
             except ValueError:
                 return False
-        elif phone.evidence.report != "final" or phone.outcome != ToolOutcome.SUCCEEDED:
+        elif phone.evidence.report != "final" or (
+            phone.outcome != ToolOutcome.SUCCEEDED and not self._waited_report
+        ):
             return False
 
         review = review_check(check, inputs=self.inputs)
@@ -533,7 +541,7 @@ class CheckExecution:
             return False
         if phone.evidence.report == "pending":
             return review.unknown == ("phone",)
-        return review.met == ("phone",) and not review.unmet
+        return self._waited_report or (review.met == ("phone",) and not review.unmet)
 
     async def review_completion(self, *, can_repair: bool) -> CompletionReview:
         return review_check(
@@ -901,10 +909,10 @@ class CheckExecution:
                 and not recovered
                 and evidence.dispatch == "sent"
                 and evidence.report == "pending"
-                and self.grant.calendar
                 and (
-                    self.providers.recheck_pending_before_close is True
-                    or self.providers.wait_report is not None
+                    self.providers.wait_report is not None
+                    # 통화의 끝을 모르는 발신부에서는 일정을 옮길 때만 한 번 더 읽는다.
+                    or (self.grant.calendar and self.providers.recheck_pending_before_close is True)
                 )
                 and not self.stopped()
             ):
@@ -930,14 +938,20 @@ class CheckExecution:
         facts["followup_blocked"] = self.stopped()
         return facts
 
+    def _report_until(self, policy: RecheckPolicy) -> datetime:
+        """이 실행에서 보고를 쓸 수 있는 기한. 일정을 옮기기로 했으면 그 마감을 넘기지 않는다."""
+        promise = self.grant.calendar
+        until = policy.available_until
+        return min(until, promise.send_before) if promise else until
+
     async def _recheck_pending(self, action: Action) -> None:
-        """일정 반영 여지가 남은 열린 실행에서만 원래 발신을 한 번 조회한다."""
+        """실행을 닫기 전에 원래 발신을 한 번 조회한다. 통화 중에 결과를 알리지 않는다."""
         run = self.run
         phone = self.state.phone
         policy = phone.recheck
         if not policy or phone.reads >= policy.max_attempts:
             return
-        until = min(policy.available_until, self.grant.calendar.send_before)
+        until = self._report_until(policy)
         if policy.min_interval_seconds >= (until - phone.observed_at).total_seconds():
             return
         due = phone.observed_at + timedelta(seconds=policy.min_interval_seconds)
@@ -979,6 +993,7 @@ class CheckExecution:
             return
         if not claimed_here or self.stopped() or run.now() >= until:
             return
+        self._waited_report = self.providers.wait_report is not None
         claimed = self.state.phone
         try:
             report = await _recover_phone(action, self.grant, self.inputs, run.now, until)
@@ -1040,9 +1055,7 @@ class CheckExecution:
             ):
                 raise CheckConflict
             if pending is not None:
-                if self.stopped() or now >= min(
-                    pending.recheck.available_until, self.grant.calendar.send_before
-                ):
+                if self.stopped() or now >= self._report_until(pending.recheck):
                     raise _PendingReadSkipped
                 try:
                     permitted = self._permitted(ApprovedCall.model_validate(action.arguments))
@@ -1067,7 +1080,7 @@ class CheckExecution:
         saved = await save_execution(
             self.run, record, target=self._target(phase, self.state.target_until)
         )
-        self._direct_phone_result = saved and not recovered
+        self._direct_phone_result = saved and (not recovered or self._waited_report)
 
     async def _block(self, reason: str) -> None:
         await save_execution(
