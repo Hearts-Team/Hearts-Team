@@ -855,7 +855,6 @@ struct RunRecord {
   "fcm": {
     "message": {
       "token": "기기 토큰 원문",
-      "notification": {"body": "Hearts에 새 소식이 있어요."},
       "data": {
         "kind": "proposal",
         "reference_id": "14141414-1414-4414-8414-141414141414",
@@ -863,7 +862,7 @@ struct RunRecord {
       },
       "android": {
         "ttl": "3600s",
-        "notification": {"tag": "proposal-14141414-1414-4414-8414-141414141414"}
+        "priority": "high"
       }
     }
   },
