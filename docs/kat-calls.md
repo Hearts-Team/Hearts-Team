@@ -75,6 +75,12 @@ PostgreSQL을 사용하면 서버 재시작 후 저장된 결과로 같은 실�
 
 문의 전용 도구는 `operationId`, `outcome`, `alternatives`만 보낸다. 결과는 `ANSWERED`, `ALTERNATIVE`, `DECLINED`, `NEEDS_USER`, `UNKNOWN` 중 하나다. 후보는 시간대를 포함한 ISO 8601 시각을 최대 8개까지 허용한다. 후보가 없으면 빈 배열을 보내며 `ALTERNATIVE`에는 최소 한 개가 필요하다. 후보 없이 `ANSWERED`만 받으면 답변은 받았으나 가능한 시각은 확인되지 않았다고 표시한다. 확정 보고와 자유 요약은 400으로 거절한다.
 
+확정 전화의 보고는 `operationId`, `outcome`, `booking`, `start`, `end`, `alternatives`로 따로 정했다. 확정을 승인한 통화에서만 받고, 문의 통화에 오면 400으로 거절한다. 지금 서버는 확정 전화를 걸지 않으므로 이 보고를 받을 통화가 없다.
+
+- `outcome`은 `CONFIRMED`, `ALTERNATIVE`, `DECLINED`, `NEEDS_USER`, `UNKNOWN` 중 하나다. `booking`은 상대가 승인한 예약을 찾았는지를 `MATCHED`, `MISMATCHED`, `UNKNOWN`으로 적는다.
+- 시각은 `+09:00`이 붙은 것만 받는다. 모르는 시각은 빈 문자열이다. `start`와 `end`는 `CONFIRMED`에만, `alternatives`는 `ALTERNATIVE`에만 적는다. 섞인 보고는 확정으로 짐작하지 않고 400으로 돌려보내며, 저장하지 않았으므로 고쳐서 다시 보낼 수 있다.
+- 승인한 구간을 벗어난 확정도 200으로 저장한다. 성사로 볼지는 결과를 만들 때 정한다. 보고를 처음 받은 시각은 보고와 따로 저장해 같은 보고의 재전송이 409가 되지 않게 한다.
+
 도구 응답 유실이나 5xx에는 같은 인자로 결과만 한 번 더 보내도록 요청한다. 실제 재전송은 보장되지 않는다. 이미 저장한 문의 보고와 멱등 키 또는 내용이 다르면 409로 거절한다.
 
 ### 푸시가 오지 않을 때
