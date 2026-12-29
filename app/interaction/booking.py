@@ -19,7 +19,7 @@ import sqlalchemy as sa
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from psycopg import Error as PsycopgError
-from pydantic import AwareDatetime, BaseModel, Field
+from pydantic import BaseModel, Field
 
 from app.contracts import (
     CalendarSnapshot,
@@ -31,7 +31,7 @@ from app.contracts import (
     Scope,
     TimeWindow,
 )
-from app.contracts.agenda import AgendaEntry, AgendaWrite, ProposalInquiry
+from app.contracts.agenda import AgendaEntry, AgendaWrite, InquiryNeeded, ProposalInquiry
 from app.contracts.booking import TargetRefs
 from app.contracts.notification import DeviceSequence
 from app.contracts.operations import ResourceReadError
@@ -48,8 +48,10 @@ from app.core.logging import RunLog
 from app.core.quota import QuotaSubject
 from app.core.usage import UsageTracker, using
 from app.integration.agenda import Agenda, AgendaConflict, account_id
+from app.integration.notice_text import names_a_plan
 from app.integration.notice_times import may_mean
-from app.integration.notices import read_notice
+from app.integration.notices import Unread, read_notice
+from app.memory.idempotency import PersistentOperationStore
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
 from app.proactivity.reasoning import Proposals
 from app.proactivity.state import _same_deadline, same_name
@@ -83,15 +85,6 @@ _JUDGE_TIMEOUT = 25
 
 def now() -> datetime:
     return datetime.now(UTC)
-
-
-class InquiryNeeded(BaseModel):
-    """문의처를 물을 화면에 채워 둘 내용."""
-
-    subject: str
-    starts_at: AwareDatetime | None
-    deadline: AwareDatetime | None
-    ends_at: bool = Field(description="예약이 끝나는 시각도 받아야 하는지")
 
 
 class ProposalView(Proposal):
@@ -191,7 +184,7 @@ def _told(row, receipt: Receipt) -> NotificationFacts | None:
     return facts.model_copy(update={other: None})
 
 
-def _available(windows, events, at):
+def available_windows(windows, events, at):
     return tuple(
         slot
         for slot in windows
@@ -202,16 +195,16 @@ def _available(windows, events, at):
 async def _receipt(
     agenda: Agenda, item: AgendaEntry, notification_id: UUID, digest: str, occurred: datetime
 ) -> Receipt:
-    at = now()
-    end = item.window.start if item.window else item.deadline
-    if end <= at:
-        raise HTTPException(422, "이미 시작했거나 마감된 항목입니다.")
     if not item.inquiry:
         raise HTTPException(422, "원본 일정에 문의처와 희망 시간을 등록하세요.")
     current, events = await agenda.context(item.event_id, item.inquiry.windows)
     if current.revision != item.revision:
         raise HTTPException(409, "문의할 일정이 바뀌었습니다.")
-    if not _available(item.inquiry.windows, events, at):
+    at = now()
+    end = item.window.start if item.window else item.deadline
+    if end <= at:
+        raise HTTPException(422, "이미 시작했거나 마감된 항목입니다.")
+    if not available_windows(item.inquiry.windows, events, at):
         raise HTTPException(422, "일정과 겹치지 않는 미래의 희망 시간을 등록하세요.")
     return Receipt(
         event_id=uuid5(notification_id, str(item.event_id)),
@@ -234,8 +227,10 @@ class Booking:
         store: BookingStore,
         outbox: BookingOutbox,
         phone: PhoneService | None,
+        operations: PersistentOperationStore,
     ):
         self.storage, self.store, self.outbox = storage, store, outbox
+        self.operations = operations
         self.phone = phone
         self.proposals = Proposals(self.store, now=now)
         self.registry = ProposalRegistry()
@@ -249,7 +244,7 @@ class Booking:
             register=self._register,
             now=now,
             model_mode=default_mode(),
-            execution=ExecutionProviders(bind=self._bind, ready=self._ready),
+            execution=ExecutionProviders(store=operations, bind=self._bind, ready=self._ready),
             delivery=DeliveryProviders.with_store(handoff=outbox, store=store),
         )
 
@@ -311,7 +306,7 @@ class Booking:
         # 원본이 없어도 이미 발신한 통화는 작업 ID로 결과를 재조회할 수 있다.
         receipt = resources.receipt
         numbers = frozenset()
-        single_window = False
+        all_windows = False
         try:
             item = await resources.agenda.get(receipt.calendar_id)
         except ResourceReadError as exc:
@@ -322,11 +317,8 @@ class Booking:
                 numbers = frozenset({item.inquiry.phone_number})
                 if self.phone and numbers <= self.phone.client.settings.confirm_numbers:
                     resources.allow_confirm()
-                # 여러 희망 시간 중 겹치지 않는 하나만 남은 경우는 단일 문의가 아니다.
-                single_window = (
-                    len(item.inquiry.windows) == 1
-                    and item.inquiry.windows == resources.limits.windows
-                )
+                # 한 번의 문의에 등록한 구간 전부를 그대로 담을 수 있어야 한다.
+                all_windows = item.inquiry.windows == resources.limits.windows
         phone = KatBookingPhone(self.phone, owner, resources, inquiry_numbers=numbers, now=now)
 
         def inquiry_target(ctx: CheckContext) -> TargetRefs | None:
@@ -357,7 +349,7 @@ class Booking:
             limits=resources.limits,
             current=resources.current,
             inquiry_target=inquiry_target
-            if self.phone and (single_window or resources.confirm)
+            if self.phone and (all_windows or resources.confirm)
             else None,
             offer_both=resources.confirm,
         )
@@ -387,6 +379,20 @@ class Booking:
             if exc.code in ("not_found", "revoked"):
                 return False
             raise
+
+    async def _close_stale(self, owner: Scope) -> None:
+        """겹친 일정이 바뀌어 숨은 글 제안을 닫는다. 남겨 두면 다음 문자가 알린 새 충돌까지 막는다.
+
+        문의할 수 있는 제안은 진행 중인 전화가 있을 수 있어 건드리지 않는다.
+        """
+        for record in await asyncio.to_thread(self.store.open_proposals, owner):
+            number = record.proposal.proposal_id
+            try:
+                _, receipt = await self._row(owner, number)
+            except ProposalNotRegistered:
+                continue
+            if not receipt.periods.windows and not await self.current(owner, number):
+                await asyncio.to_thread(self.store.expire_proposal, owner, number)
 
     async def _judge(self, owner: Scope, receipt: Receipt) -> None:
         """알림에서 뽑은 일을 본인 일정과 비교한다. 문의처를 몰라도 겹치거나 급하면 먼저 알린다."""
@@ -423,15 +429,22 @@ class Booking:
         needed = None
         if facts := _told(row, receipt):
             item = await _registered(Agenda(self.storage.store, owner), facts)
+            deadline = facts.deadline
+            if item and item.deadline:
+                deadline = min(deadline, item.deadline)
             needed = InquiryNeeded(
-                **facts.model_dump(), ends_at=facts.starts_at is not None and item is None
+                subject=facts.subject,
+                starts_at=facts.starts_at,
+                deadline=deadline,
+                ends_at=facts.starts_at is not None and item is None,
             )
         return ProposalView(**proposal.model_dump(), inquiry_needed=needed)
 
     async def complete(self, owner: Scope, proposal_id: UUID, body: ProposalInquiry) -> Proposal:
         """사용자가 확인한 문의처로 본인 일정을 등록하고, 문의할 수 있는 새 제안으로 바꾼다.
 
-        앞의 제안은 해결된 것으로 닫는다. 같은 예약을 다른 문자가 알려도 다시 제안하지 않는다.
+        새 제안은 앞의 제안과 같은 일로 이어진다. 유효하거나 맡긴 동안에는 다른 문자가 알려도 또 제안하지
+        않는다.
         """
         row, receipt = await self._row(owner, proposal_id)
         facts = _told(row, receipt)
@@ -443,7 +456,9 @@ class Booking:
             if not saved:
                 if not await self.current(owner, proposal_id):
                     raise HTTPException(409, "제안이 만료되었거나 원본이 변경되었습니다.")
-                new = await self._enroll(owner, proposal_id, receipt, facts, body, digest)
+                async with Agenda.edit(self.storage.store, owner) as agenda:
+                    new = await self._enroll(agenda, proposal_id, receipt, facts, body, digest)
+                self.storage.evidence_changed(owner)
                 saved = await asyncio.to_thread(self.store.receive, owner, proposal_id, (new,))
             (saved,) = saved
             if saved.digest != digest:
@@ -451,22 +466,23 @@ class Booking:
             if saved.review_at:
                 await self._evaluate(owner, saved, announce=False)
             rows = await asyncio.to_thread(self.store.sources, owner, (saved.event_id,))
-            # 끝나는 시각을 알고 보니 겹치지 않을 수도 있다. 그때도 답할 수 없는 제안을 남기지 않는다.
-            await self.proposals.resolve(owner, proposal_id)
             if not rows:
+                # 끝나는 시각을 알고 보니 겹치지 않는다. 나중에 정말 겹치면 다시 알린다.
                 raise HTTPException(409, "겹치지 않아 더 도울 일이 없습니다.")
         return await self.proposals.get_proposal(owner, rows[0].proposal_id)
 
+    @staticmethod
     async def _enroll(
-        self,
-        owner: Scope,
+        agenda: Agenda,
         proposal_id: UUID,
         receipt: Receipt,
         facts: NotificationFacts,
         body: ProposalInquiry,
         digest: str,
     ) -> Receipt:
-        agenda, windows = Agenda(self.storage.store, owner), body.inquiry.windows
+        # 일정에 날짜만 적혀 있어도 알림에 명시한 시각 이후로는 문의하지 않는다.
+        if facts.deadline and body.inquiry.windows[-1].end > facts.deadline:
+            raise HTTPException(422, "마감 전의 희망 시간을 등록하세요.")
         item = await _registered(agenda, facts)
         event_id = item.event_id if item else uuid5(proposal_id, "agenda")
         window, start = item.window if item else None, facts.starts_at
@@ -482,26 +498,22 @@ class Booking:
                 inquiry=body.inquiry,
                 expected_revision=item.revision if item else None,
             )
-            # 등록한 뒤에 거절하면 쓰지 못할 일정이 남는다. 옮길 예약 자신의 시간까지 먼저 비교한다.
-            taken = [
-                event
-                for slot in windows
-                for event in (await agenda.snapshot(slot)).events
-                if event.event_id != str(event_id)
-            ]
-            if not _available(windows, taken + ([draft] if window else []), now()):
-                raise HTTPException(422, "일정과 겹치지 않는 미래의 희망 시간을 등록하세요.")
             item = await agenda.put(event_id, draft)
         except AgendaConflict:
             raise HTTPException(409, "일정이 바뀌었습니다. 다시 확인하세요.") from None
         except ValueError:
             raise HTTPException(422, "문의할 번호와 마감 전의 희망 시간을 확인하세요.") from None
-        self.storage.evidence_changed(owner)
+        # 같은 트랜잭션에서 방금 쓴 일정 자체와 겹치는 구간 및 저장 중 지난 시각을 제외한다.
         return await _receipt(agenda, item, proposal_id, digest, receipt.occurred_at)
 
     async def _evaluate(self, owner: Scope, receipt: Receipt, *, announce: bool = True) -> None:
+        await self._close_stale(owner)
         if not receipt.periods.windows:
             return await self._judge(owner, receipt)
+        # 사용자가 문의처를 더한 접수의 번호는 앞 제안의 번호다. 앞 제안을 닫아야 새 제안이 같은 일로
+        # 이어진다. 해결된 것은 아니어서, 문의를 끝내지 않고 희망 시간이 지나면 다시 도울 수 있다.
+        # 여기서 닫으면 저장하다 중단돼도 뒤에서 이어 간다. 알림의 접수에는 맞는 제안이 없다.
+        await asyncio.to_thread(self.store.expire_proposal, owner, receipt.notification_id)
         original = receipt.periods.original
         agenda = Agenda(self.storage.store, owner)
         try:
@@ -516,7 +528,7 @@ class Booking:
         if item and item.revision == receipt.revision:
             # 재기동 사이 지나간 구간이나 다른 일정이 차지한 구간은 제시하지 않는다.
             at = now()
-            slots = _available(receipt.periods.windows, events, at)
+            slots = available_windows(receipt.periods.windows, events, at)
             if not slots:
                 last = receipt.periods.windows[-1].start
                 retry = min(last, at + timedelta(minutes=5)) if at < last else None
@@ -572,15 +584,36 @@ class Booking:
                         raise
             return tuple(linked)
 
-        items, unsure = await _match(agenda, notice)
+        items, unsure = [], []
+        # 광고나 취소를 알리는 글에 이름이 있다고 그 일정이 겹친다고 알리지 않는다. 취소하면서 새 시각을
+        # 함께 알렸는지는 글에서 읽는다.
+        if notice.calendar_event_id or names_a_plan(notice.excerpt):
+            items, unsure = await _match(agenda, notice)
         if linked := await link(items):
             return linked
-        facts = await read_notice(notice.excerpt, notice.occurred_at)
+        read = await read_notice(notice.excerpt, notice.occurred_at)
+        facts = None if isinstance(read, Unread) else read
+        if read is Unread.NO_TIME and not items:
+            # 적힌 시각이 예약 시각이 아니라 진료 시간이었다. 이름과 날짜로 잇는다.
+            if linked := await link(unsure):
+                return linked
+            items = unsure
+        if items and read is not Unread.IGNORED:
+            # 이름과 날이 맞지만 희망 시간이 남지 않은 일정이다. 새 시각을 알리는 글이 아니면 적어 둔 이름과
+            # 시각으로 판단한다. 모델이 취소로 읽었거나 해석하지 못한 글은 그 일정을 알리는 글로 보지 않는다.
+            plan = min(items, key=lambda i: i.window.start if i.window else i.deadline)
+            start = plan.window and plan.window.start
+            # 마감만 적어 둔 일이어도 예약한 시각을 알려 왔으면 그 시각의 충돌을 본다.
+            told = facts and (facts.starts_at or (None if start else facts.deadline))
+            if told in (None, start or plan.deadline):
+                facts = NotificationFacts(
+                    subject=plan.title, starts_at=start, deadline=plan.deadline
+                )
+                return (_reading(nid, digest, notice.occurred_at, facts),)
         item = await _registered(agenda, facts) if facts else None
         if item and item.inquiry and (linked := await link([item])):
             return linked
-        # 적힌 시각이 예약 시각이 아니라 진료 시간이었다. 이름과 날짜로 잇는다.
-        if (facts is None or facts.starts_at is None) and (linked := await link(unsure)):
+        if facts and facts.starts_at is None and (linked := await link(unsure)):
             return linked
         return (_reading(nid, digest, notice.occurred_at, facts),)
 
@@ -698,7 +731,9 @@ async def running(storage: Storage, phone: PhoneService | None):
                 senders[platform] = sender
                 stack.push_async_callback(sender.close)
         outbox = BookingOutbox(store, engine, senders)
-        booking = Booking(storage, store, outbox, phone)
+        operations = PersistentOperationStore(storage.store.conn)
+        await operations.setup()
+        booking = Booking(storage, store, outbox, phone, operations)
         outbox.current = booking.current
         yield booking
 
