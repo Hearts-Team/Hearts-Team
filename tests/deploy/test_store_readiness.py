@@ -70,6 +70,41 @@ def test_unavailable_store_fails_without_details(shared, stage):
     assert failed.value.code == f"DEPLOY_CHECK_FAILED {stage}"
 
 
+@pytest.mark.parametrize(
+    "values,passes",
+    [
+        ({}, True),
+        ({"KAT_API_KEY": "", "HEARTS_KAT_CONFIRM_NUMBERS": ""}, True),
+        ({"HEARTS_KAT_CONFIRM_NUMBERS": "010-0000-0000"}, True),
+        ({"HEARTS_KAT_CONFIRM_NUMBERS": "010-0000-0000,"}, False),
+        ({"KAT_API_KEY": "fake", "HEARTS_KAT_CONFIRM_NUMBERS": "010-0000-0000,112"}, False),
+        ({"KAT_API_KEY": "fake", "KAT_RESULT_SECRET": "short-secret"}, False),
+    ],
+)
+def test_phone_settings_are_checked_before_the_running_api_is_replaced(
+    shared, monkeypatch, capfd, values, passes
+):
+    for name in (
+        "KAT_API_KEY",
+        "KAT_RESULT_URL",
+        "KAT_RESULT_SECRET",
+        "HEARTS_KAT_CONFIRM_NUMBERS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    if passes:
+        deploy_check.main()
+        assert "DEPLOY_CHECK_OK phone_config" in capfd.readouterr().out
+        return
+    with pytest.raises(SystemExit) as failed:
+        deploy_check.main()
+    assert failed.value.code == "DEPLOY_CHECK_FAILED phone_config"
+    assert failed.value.__cause__ is None
+    output = "".join(capfd.readouterr())
+    assert not any(value and value in output for value in values.values())
+
+
 def test_off_does_not_require_shared_stores(monkeypatch):
     monkeypatch.delenv("DEVELOPER_KEYS_DATABASE_URL", raising=False)
     monkeypatch.setenv("PLAYGROUND_MODE", "off")
