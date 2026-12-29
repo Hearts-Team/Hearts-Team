@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 
 from app.contracts.mobile_use import Element, MobileOffer, Observe, Screen
-from app.interaction import mobile_android, mobile_use
+from app.interaction import mobile_android, mobile_android_buttons, mobile_use
 from app.runtime import mobile
 
 APP = "demo.delivery"
@@ -32,7 +32,9 @@ def screen(*items, revision=1):
                 role=role,
                 label=label,
                 context=context,
-                actions=[{"button": "tap", "search": "type"}[role]] if role != "text" else [],
+                actions=[{"button": "tap", "search": "type"}[role]]
+                if role in ("button", "search")
+                else [],
             )
             for i, (role, label, context) in enumerate(items, start=1)
         ],
@@ -198,13 +200,62 @@ def test_the_count_may_scroll_away_before_adding(phone):
     assert device.asked[-1][1]["seen"] == seen
 
 
-def test_never_empties_a_cart_that_holds_something_else(phone):
-    asks = text("담을 경우 이전에 담은 메뉴가 삭제됩니다.")
+@pytest.mark.parametrize("label", ["담기", "확인", "계속", "새 가게로 바꾸기", "Add"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "담을 경우 이전에 담은 메뉴가 삭제됩니다.",
+        "기존 장바구니를 비울까요?",
+        "비우고 담을까요?",
+        "장바구니에 다른 가게의 메뉴가 있어요. 계속하면 모두 삭제됩니다.",
+        "다른 메뉴가 있어요. 진행 시 모두 삭제됩니다.",
+        "Your basket has other food. Continuing will remove it.",
+        "장바구니에는 같은 가게의 메뉴만 담을 수 있습니다.",
+        "Start a new cart?",
+        "Previously added menus in your cart will be deleted.",
+    ],
+)
+def test_never_empties_a_cart_that_holds_something_else(phone, question, label):
     ask = ("handoff", "", "다른 가게의 메뉴가 담겨 있어요. 비우고 담을까요?")
-    device = phone()
-    reply = device.sees(asks, button("취소"), button("담기"), choose=["담기", ask])
+    reply = phone().sees(text(question), button("취소"), button(label), choose=[label, ask])
     assert reply.kind == "handoff" and reply.message == ask[2]
-    assert phone().sees(text("양파 제거 가능"), button("담기"), choose=["담기"]).kind == "command"
+    way_out = phone().sees(text(question), button("취소"), button(label), choose=["취소"])
+    assert way_out.kind == "command"
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "양파 제거 가능",
+        "먼저 담은 순서대로 보여요",
+        "비타민을 담은 주스",
+        "You can add menus from multiple restaurants.",
+        "다른 가게의 메뉴도 볼 수 있어요.",
+        "Add or remove toppings",
+    ],
+)
+def test_other_notes_do_not_stop_an_add(phone, note):
+    assert phone().sees(text(note), button("담기"), choose=["담기"]).kind == "command"
+
+
+@pytest.mark.parametrize(
+    "label,quantity,sent",
+    [
+        ("담기 · 2개", 1, False),
+        ("담기 · 2개", 2, True),
+        ("담기 · 100개", 1, False),
+        ("담기 13,800", 1, True),
+        ("2개 담기", 1, False),
+        ("2개 · 13,800원 · 담기", 2, True),
+        ("₩6,900 · Add to Cart", 1, True),
+        ("담기 13,800원", 1, True),
+        ("6,900원 (2) 담기", 1, False),
+    ],
+)
+def test_the_count_on_the_add_button_counts(phone, label, quantity, sent):
+    device = phone(quantity=quantity)
+    reply = device.sees(button(label), choose=[label] * mobile.ANDROID_CHOICES)
+    assert reply.kind == ("command" if sent else "handoff")
 
 
 def test_the_model_sees_what_it_has_done(phone):
@@ -241,24 +292,156 @@ def test_the_cart_must_hold_the_product_that_was_added(phone):
     assert device.ended == [("failed", reply.message)]
 
 
+MENU = button("치즈버거 · 두툼한 패티 · 6,900원 · 무료배달")
+
+
+def bought(phone, *page):
+    """메뉴 칸을 눌러 상품을 열고 담기까지 보낸 실행."""
+    device = phone()
+    assert device.sees(MENU, choose=[MENU[1]]).kind == "command"
+    page = page or (text("치즈버거"), text("6,900원"), text("무료배달"), button("담기"))
+    assert device.sees(*page, choose=["담기"]).kind == "command"
+    return device
+
+
 @pytest.mark.parametrize(
     "target,context,items,expected",
     [
         ("치즈버거", "", CART, True),
         ("치즈버거 · 6,900원", "", CART, True),
-        ("6,900원", "치즈버거", CART, True),
+        ("치즈버거 6,900원", "", CART, True),
+        ("6,900원", "치즈버거", CART[:3], True),
         ("수량 1개", "", CART, False),
+        ("6,900원", "", CART, False),
+        ("무료배달", "", CART, False),
+        ("새우버거 1개", "", CART, False),
         ("치즈버거", "", CART[1:], False),
         ("치즈버거", "", (*CART[:-1], text("수량 2개")), False),
         ("치즈버거를 장바구니에 담았어요", "", (), True),
         ("장바구니에 담지 못했어요", "", (), False),
+        ("장바구니에 메뉴를 추가했어요. 장바구니로 이동할까요?", "", (), True),
+        ("Added to cart", "", (), True),
+        ("Not added to cart", "", (), False),
+        ("Couldn't be added to your basket", "", (), False),
+        ("장바구니에 담았나요?", "", (), False),
+        ("장바구니에 2개 담았어요", "", (), False),
+        ("장바구니에 담았던 메뉴", "", (), False),
+        ("장바구니에 담았으면 주문해 보세요", "", (), False),
+        ("Items added to your cart will be kept for 30 days", "", (), False),
+        # 상품 이름 옆의 '담았어요'는 장바구니에 담았다는 안내가 아니다.
+        ("정성을 담았어요", "", (), False),
     ],
 )
-def test_cart_evidence(target, context, items, expected):
-    product = mobile_android.product_names(screen(*options("보통 · +0원")))
-    assert "치즈버거" in product and not product & {"장바구니", "보통", "보통0원", "수량1개"}
-    seen = screen(*items, text(target, context))
-    assert mobile_android.confirmed(seen.elements[-1], seen, 1, product) is expected
+def test_cart_evidence(phone, target, context, items, expected):
+    device = bought(phone)
+    claims = [("done", target, "담았어요.")] * mobile.ANDROID_CHOICES
+    reply = device.sees(*items, text(target, context), choose=claims)
+    assert reply.kind == ("done" if expected else "handoff")
+
+
+def shelf(*names):
+    """상품마다 담기 버튼이 있는 목록. 위에는 지금 열려 있는 탭이 있고 아래로 이어진다."""
+    for name in names:
+        yield button(f"CU · {name} · 3,600원 · 1개 남음")
+        yield button("담기", f"CU · {name} · 3,600원 · 1개 남음")
+    yield text("전체 탭", "선택됨")
+    yield text(mobile_android.MORE)
+
+
+@pytest.mark.parametrize("quantity,sent", [(1, True), (2, False)])
+def test_adds_from_a_list_without_opening_the_product(phone, quantity, sent):
+    device = phone(quantity=quantity)
+    page = tuple(shelf("새우버거", "치즈버거"))
+    # 모델은 이름이 같은 첫 버튼을 고르므로 새우버거를 담는다.
+    reply = device.sees(*page, choose=["담기"] * mobile.ANDROID_CHOICES)
+    assert reply.kind == ("command" if sent else "handoff")
+    if sent:
+        assert reply.target == "2"
+        cart = (text("장바구니"), text("CU"), text("새우버거"), text("치즈버거"), text("수량 1개"))
+        claims = [("done", label, "담았어요.") for label in ("CU", "치즈버거", "새우버거")]
+        assert device.sees(*cart, choose=claims).kind == "done"
+        assert len(device.asked) == 4
+
+
+def test_a_cart_with_another_product_at_the_same_price_is_no_evidence(phone):
+    device = bought(phone)
+    other = (("heading", "장바구니", ""), text("새우버거 1개"), text("6,900원"), text("수량 1개"))
+    claims = [("done", label, "담았어요.") for label in ("새우버거 1개", "6,900원", "수량 1개")]
+    assert device.sees(*other, choose=claims).kind == "handoff"
+
+
+def test_words_on_several_cards_are_not_the_name_of_the_product(phone):
+    shared = button("새우버거 · 국내산 · 오늘의 메뉴")
+    tapped = button("치즈버거 · 국내산 · 오늘의 메뉴")
+    device = phone()
+    device.sees(tapped, shared, choose=[tapped[1]])
+    device.sees(
+        text("치즈버거"), text("국내산"), text("오늘의 메뉴"), button("담기"), choose=["담기"]
+    )
+    other = (text("장바구니"), text("새우버거"), text("국내산"), text("오늘의 메뉴"))
+    claims = [("done", label, "담았어요.") for label in ("국내산", "오늘의 메뉴", "새우버거")]
+    assert device.sees(*other, choose=claims).kind == "handoff"
+
+
+@pytest.mark.parametrize(
+    "before,after,grew",
+    [
+        ("장바구니", "장바구니 · 1", True),
+        ("장바구니 1", "장바구니 2", True),
+        ("장바구니 1", "장바구니 1", False),
+        ("장바구니 1", "장바구니 · 9,900원", False),
+    ],
+)
+def test_a_growing_cart_is_evidence_in_any_language(phone, before, after, grew):
+    """메뉴 화면은 영어이고 장바구니 화면은 한국어일 수 있다."""
+    device = phone()
+    card = button("Cheese Burger · ₩6,900")
+    device.sees(card, button(before), choose=[card[1]])
+    device.sees(text("Cheese Burger"), button("담기"), choose=["담기"])
+    device.sees(card, button(after), choose=[after])
+    claim = [("done", "치즈버거", "담았어요.")] * mobile.ANDROID_CHOICES
+    reply = device.sees(*CART, choose=claim)
+    assert reply.kind == ("done" if grew else "handoff")
+
+
+def test_a_count_on_another_page_is_no_growth(phone):
+    """가게 화면에는 개수가 없고 다른 화면에만 있으면 전부터 담겨 있던 것일 수 있다."""
+    device = phone()
+    card = button("Cheese Burger · ₩6,900")
+    device.sees(card, choose=[card[1]])
+    device.sees(text("Cheese Burger"), button("담기"), choose=["담기"])
+    device.sees(text("Home"), button("장바구니 1"), choose=["장바구니 1"])
+    claim = [("done", "치즈버거", "담았어요.")] * mobile.ANDROID_CHOICES
+    assert device.sees(*CART, choose=claim).kind == "handoff"
+
+
+def test_a_suggestion_in_an_empty_cart_is_no_evidence(phone):
+    device = bought(phone)
+    empty = (text("장바구니"), text("장바구니가 비어 있어요"), button("치즈버거 · 6,900원"))
+    claim = [("done", "치즈버거 · 6,900원", "담았어요.")] * mobile.ANDROID_CHOICES
+    assert device.sees(*empty, choose=claim).kind == "handoff"
+
+
+@pytest.mark.parametrize(
+    "items,again",
+    [
+        ((text("장바구니 · 장바구니가 비어 있어요"),), True),
+        ((text("Cart"), text("No items in the cart")), True),
+        ((text("장바구니"), text("담긴 상품이 없어요")), True),
+        ((text("장바구니"), text("장바구니에 상품이 없습니다")), True),
+        ((*CART, text("담은 상품은 취소할 수 없습니다")), False),
+        ((*CART, text("쿠폰함이 비어 있어요")), False),
+        ((text("장바구니"), button("치즈버거"), text("쿠폰함이 비어 있어요")), False),
+        ((text("장바구니"), button("치즈버거"), text("장바구니가 비어 있어요")), False),
+        ((text("담긴 상품이 없어요"),), False),
+    ],
+)
+def test_only_an_empty_cart_allows_another_add(phone, items, again):
+    device = bought(phone)
+    device.sees(*items, button("둘러보기"), choose=["둘러보기"])
+    page = (text("새우버거"), text("다른 화면"), button("담기"))
+    reply = device.sees(*page, choose=["담기"] * mobile.ANDROID_CHOICES)
+    assert reply.kind == ("command" if again else "handoff")
 
 
 def test_add_is_sent_again_only_when_the_app_points_at_an_unseen_option(phone):
@@ -327,6 +510,9 @@ def test_an_empty_cart_allows_one_more_add(phone):
 @pytest.mark.parametrize(
     "quantity,count,sent",
     [
+        (1, (text("치즈버거 · 수량 2개"),), False),
+        (2, (text("치즈버거 · 수량 · 2"),), True),
+        (1, (text("최대 구매 수량 5개"),), True),
         (1, (), True),
         (2, (), False),
         (2, (text("수량 2개"),), True),
@@ -340,29 +526,95 @@ def test_a_hidden_count_means_one(phone, quantity, count, sent):
     assert reply.kind == ("command" if sent else "handoff")
 
 
+CARD = "치즈버거 · 단품 · "
+
+
+# 기기의 MobileAccessibilityPolicyTest.kt에도 같은 문구가 있다.
 @pytest.mark.parametrize(
     "label",
-    "주문하기|12,900원 · 배달 주문하기|주문하기 버튼|결제하기|결제수단|바로구매|예약하기|가입하기|로그인|전체 삭제|"
-    "장바구니 비우기|보내기|전화 걸기|공유|찜하기|약관 동의|알림 받기|리뷰 작성|Order now|Place order|Checkout|"
-    "Pay ₩12,900|Buy now|Add to favorites|Sign in|Delete|치즈버거 · 두툼한 패티 · 인기 메뉴 · 주문하기|"
-    "치즈버거 · 두툼한 패티 · 인기 메뉴 · Order now".split("|"),
+    (
+        "주문하기|12,900원 · 배달 주문하기|주문하기 버튼|주문하기 (총 1개)|주문합니다|지금 주문하고 할인받기|결제하기|"
+        "결제수단|바로구매|예약하기|가입하기|로그인|전체 삭제|장바구니 비우기|보내기|전화 걸기|공유|찜하기|약관 동의|"
+        "알림 받기|리뷰 작성|Order now|Place order|Checkout|Pay ₩12,900|Buy now|Add to favorites|Sign in|Delete|"
+        "Clear cart|예약주문|선물"
+    ).split("|")
+    + [
+        CARD + act
+        for act in (
+            "주문하기|주문 확정|결제|결제 진행하기|배민페이로 결제|바로 구매|삭제|전체 삭제|상품 제거|구독하기|"
+            "배민클럽 가입하고 할인받기|본인인증|시키기|Order now|Confirm order|Delete|Remove item|Remove burger|"
+            "Empty cart|Replace|Replace them"
+        ).split("|")
+    ],
 )
 def test_controls_with_an_outside_effect_are_never_sent(phone, label):
-    assert mobile_android.commits(screen(button(label)).elements[0])
+    assert mobile_android_buttons.commits(screen(button(label)).elements[0])
     reply = phone().sees(button(label), choose=[label] * mobile.ANDROID_CHOICES)
     assert reply.kind == "handoff"
 
 
 @pytest.mark.parametrize(
     "label",
-    f"{SHOP}|상세 보기|주문 많은 순|구매 후기|저장한 가게|최소주문 금액|닫기|취소|뒤로 가기|Order history|"
-    "Minimum order ₩10,000|Gifting|가상버거 · 치즈버거 · 지금 주문하면 천 원 할인 · Reservation".split(
-        "|"
-    ),
+    [SHOP]
+    + (
+        "상세 보기|주문 많은 순|구매 후기|저장한 가게|최소주문 금액|닫기|취소|뒤로 가기|Order history|"
+        "Minimum order ₩10,000|Gifting"
+    ).split("|")
+    + [
+        CARD + note
+        for note in (
+            "최근 주문 1,000+|1만 회 이상 주문|지금 주문하면 천 원 할인|포장주문|당일예약|선물|HACCP인증|"
+            "Reservation|Pre-order|Group Order"
+        ).split("|")
+    ],
 )
 def test_controls_that_only_look_something_up_are_sent(phone, label):
-    assert not mobile_android.commits(screen(button(label)).elements[0])
+    assert not mobile_android_buttons.commits(screen(button(label)).elements[0])
     assert phone(quantity=None).sees(button(label), choose=[label]).kind == "command"
+
+
+@pytest.mark.parametrize(
+    "label,allowed",
+    [
+        ("양파 제거 · +0원", True),
+        ("선물 포장 · +1,000원", True),
+        ("Remove onion · +₩0", True),
+        ("Papaya · +₩500", True),
+        ("삭제", False),
+        ("허용", False),
+        ("정기배송", False),
+        ("약관에 동의합니다", False),
+        ("I agree to the terms", False),
+    ],
+)
+def test_an_option_is_never_a_consent(label, allowed):
+    chosen = screen(button(label, "선택 안 됨 · 재료 · 선택")).elements[0]
+    assert mobile_android_buttons.commits(chosen) is not allowed
+
+
+@pytest.mark.parametrize(
+    "label,context,blocked",
+    [
+        ("가" * 92 + " · 나 · 주", "문하기", True),
+        ("가" * 96 + " 가입", "하면 배달팁 0원", False),
+        ("치즈버거 · 두툼한 패티 · 6,900원 · 인기 메뉴", "후기 327 · 주문하기", True),
+        ("치즈버거 · 두툼한 패티 · 6,900원 · 인기 메뉴", "후기 327 · 최소주문 12,000원", False),
+        # 짧은 이름의 context는 버튼 옆의 글이다.
+        ("상세 보기", "주문 확정", False),
+    ],
+)
+def test_the_rest_of_a_long_name_counts(label, context, blocked):
+    target = screen(button(label, context)).elements[0]
+    assert mobile_android_buttons.commits(target) is blocked
+
+
+@pytest.mark.parametrize("options", [dict(platform="ios"), dict(app="web:shop.example")])
+@pytest.mark.parametrize("label", ["₩6,900 · Add to Cart", "6,900원 · 담기", "장바구니 1"])
+def test_other_screens_do_not_learn_new_cart_buttons(phone, options, label):
+    device = phone(**options)
+    device.run.offer.allowed_apps[0] = APP
+    reply = device.sees(text("수량 1개"), button(label), choose=[label])
+    assert reply.kind == "handoff" and reply.message == mobile.STOP
 
 
 @pytest.mark.parametrize("options", [dict(platform="ios"), dict(app="web:shop.example")])

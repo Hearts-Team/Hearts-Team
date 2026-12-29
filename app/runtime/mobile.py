@@ -28,7 +28,7 @@ from app.contracts.mobile_use import (
     SteerReply,
     Update,
 )
-from app.interaction import mobile_android, mobile_cart, mobile_use
+from app.interaction import mobile_android, mobile_use
 from app.interaction.mobile_navigation import Navigation, controls_key, page_key
 
 from .trace import RunTrace
@@ -225,9 +225,7 @@ class MobileSession:
             if (
                 self.cart_applied
                 and not self.cart_retried
-                and (
-                    just_added and self.android.refused(screen) or mobile_android.empty_cart(screen)
-                )
+                and (just_added and self.android.refused(screen) or self.android.missing(screen))
             ):
                 self.cart_command = None
                 self.cart_applied = False
@@ -346,10 +344,14 @@ class MobileSession:
             return self._handoff(LOOP)
         except ValueError:
             return self._handoff(self._unconfirmed() or STOP)
-        if choice.op == "tap" and mobile_cart.control(prior_args["item"]["label"]) == "add":
+        if (
+            choice.op == "tap"
+            and mobile_use.cart_control(prior_args["item"]["label"], self.android) == "add"
+        ):
             self.cart_command = command.command_id
-            if self.android:
-                self.android.added = self.android.names
+        if self.android and choice.op == "tap":
+            target = next(e for e in screen.elements if e.id == choice.target)
+            self.android.tap(target, screen)
         self.last_screen = page_key(screen)
         # 수량처럼 텍스트만 바뀌어도 탭이 더 필요한 동작에는 유사 화면 비교를 쓰지 않는다.
         self.last_controls = (

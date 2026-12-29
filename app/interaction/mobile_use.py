@@ -12,7 +12,7 @@ from app.core import gateway
 from app.core.config import ModelRole
 from app.core.usage import UsageTracker
 
-from . import mobile_android, mobile_cart
+from . import mobile_android, mobile_android_buttons, mobile_cart
 from .mobile_navigation import Navigation
 
 # 탐색용 입력란이라도 계정 정보나 인증 번호를 보내지 않는다.
@@ -200,6 +200,10 @@ async def choose(
     return choice
 
 
+def cart_control(label: str, android: mobile_android.Notes | None) -> str | None:
+    return (mobile_android_buttons if android else mobile_cart).control(label)
+
+
 def validate(
     choice: Choice,
     screen: Screen,
@@ -224,12 +228,14 @@ def validate(
             if cart_quantity is not None and not (
                 cart_applied
                 and (
-                    mobile_android.confirmed(target, screen, cart_quantity, android.added)
+                    android.confirmed(target, screen, cart_quantity)
                     if android
                     else mobile_cart.confirmed(target, screen, cart_quantity)
                 )
             ):
-                raise ValueError("담기 결과가 확인되지 않았습니다.")
+                raise ValueError(
+                    "담기 결과가 확인되지 않았습니다. 장바구니에서 담은 상품의 이름을 골라야 합니다."
+                )
         if (
             not choice.message.strip()
             or len(choice.message) > 1500
@@ -245,16 +251,19 @@ def validate(
         return {"direction": choice.direction}
     if not target or choice.op not in target.actions or choice.direction:
         raise ValueError("대상과 동작이 맞지 않습니다.")
-    kind = mobile_cart.control(target.label) if choice.op == "tap" else None
-    writes = mobile_android.commits(target) if android else WRITE.search(target.label)
+    kind = cart_control(target.label, android) if choice.op == "tap" else None
+    writes = mobile_android_buttons.commits(target) if android else WRITE.search(target.label)
     if kind and cart_quantity is not None:
-        # 수량이 한 번도 보이지 않은 Android 앱은 담기 한 번을 한 개로 본다.
-        unseen = (android.count or 1) if android else None
-        mobile_cart.check_tap(kind, cart_quantity, screen, sent=cart_sent, unseen=unseen)
+        count = (
+            android.quantity(kind, target, screen) if android else mobile_cart.visible_count(screen)
+        )
+        mobile_cart.check_tap(kind, cart_quantity, count, sent=cart_sent)
         if android and kind == "add":
-            android.check_add(screen)
+            android.check_add(target, screen)
     elif kind in ("add", "up", "down") or writes:
         raise ValueError("사용자 확인이 필요한 항목입니다.")
+    if android and mobile_android_buttons.empties_cart(target, screen):
+        raise ValueError("기존 장바구니가 비워집니다. 사용자에게 확인을 받아야 합니다.")
     # Android의 context는 버튼 옆의 글이다. 버튼이 하는 일은 기기가 이름과 함께 확인한다.
     if (
         not android
