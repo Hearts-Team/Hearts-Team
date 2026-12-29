@@ -11,8 +11,9 @@ import sqlalchemy as sa
 
 from app.contracts import DeviceRegistration, PushNotification, Scope
 from app.interaction import booking_outbox
-from app.interaction.apns import InvalidDevice
 from app.interaction.booking_outbox import BookingOutbox
+from app.interaction.push_failure import InvalidDevice, SendFailed
+from app.proactivity import booking_store
 from app.proactivity.booking_store import BookingStore
 from app.proactivity.store import accepted_devices, device_claims, devices, metadata, pushes
 
@@ -156,6 +157,124 @@ def test_late_response_cannot_finish_the_successors_attempt(pair, invalid):
     second.store.finish_delivery(item, device, current, "accepted")
     second.store.mark_delivered(item)
     assert not first.store.unsent_pushes()
+
+
+def test_outage_doubles_the_wait_even_after_a_restart(pair, monkeypatch):
+    _, _, push, clock, first, second = pair
+    monkeypatch.setattr(booking_store, "uniform", lambda low, high: low)
+    start, calls = clock.now, []
+
+    async def send(token, notice):
+        calls.append((clock.now - start).total_seconds())
+        raise SendFailed(503, "UNAVAILABLE")
+
+    first.senders = second.senders = {"ios": SimpleNamespace(send=send)}
+
+    async def scenario():
+        # 30초마다 서버를 다시 켠 것처럼 두 전송기가 번갈아 확인한다.
+        for turn in range(121):
+            clock.now = start + timedelta(seconds=30 * turn)
+            await (first, second)[turn % 2]._flush()
+
+    asyncio.run(scenario())
+    # 간격은 30분을 넘지 않고, 알림이 만료되는 1시간 뒤에는 보내지 않는다.
+    assert calls == [0, 30, 60, 120, 240, 480, 960, 1920]
+    assert start + timedelta(hours=1) == push.expires_at
+
+
+@pytest.mark.parametrize(
+    "failure,wait",
+    [
+        (SendFailed(400, "PayloadEmpty", "rejected"), None),
+        (SendFailed(503, "UNAVAILABLE", after=timedelta(hours=5)), None),
+        (SendFailed(503, "UNAVAILABLE", after=timedelta(minutes=2)), 120),
+        (SendFailed(503, "ServiceUnavailable", least=timedelta(minutes=15)), 900),
+    ],
+)
+def test_refused_push_waits_as_told_but_never_past_expiry(pair, failure, wait, monkeypatch):
+    owner, _, push, clock, first, second = pair
+    monkeypatch.setattr(booking_store, "uniform", lambda low, high: low)
+    start, calls = clock.now, []
+
+    async def send(token, notice):
+        calls.append(notice.reference_id)
+        if notice == push:
+            raise failure
+
+    first.senders = second.senders = {"ios": SimpleNamespace(send=send)}
+    other = push.model_copy(update={"reference_id": uuid4()})
+
+    async def scenario():
+        await first._flush()
+        if wait:
+            clock.now = start + timedelta(seconds=wait - 1)
+            await second._flush()
+            assert len(calls) == 1
+            clock.now = start + timedelta(seconds=wait)
+            await second._flush()
+            assert len(calls) == 2
+            return
+        clock.now = push.expires_at - timedelta(seconds=1)
+        await second._flush()
+        # 같은 기기로 가는 다른 알림은 막지 않는다.
+        await second.submit(owner, other, result_version=1)
+        await second._flush()
+        clock.now = push.expires_at
+        await second._flush()
+        assert calls == [push.reference_id, other.reference_id]
+
+    asyncio.run(scenario())
+    assert first.store.devices(owner)[0].push_token == TOKEN
+
+
+def test_wrong_setting_pauses_only_its_platform_until_restart(pair, monkeypatch, caplog):
+    owner, _, _, clock, first, second = pair
+    now = 1000.0
+    monkeypatch.setattr(booking_outbox, "monotonic", lambda: now)
+    for platform, token in (("ios", OTHER), ("android", "test-device:" + "x" * 40)):
+        first.store.register_device(
+            owner, uuid4(), DeviceRegistration(platform=platform, push_token=token)
+        )
+    refused, sent = [], []
+
+    async def refuse(token, notice):
+        refused.append(token)
+        raise SendFailed(403, "InvalidProviderToken", "config")
+
+    async def send(token, notice):
+        sent.append(token)
+
+    first.senders = {
+        "ios": SimpleNamespace(send=refuse),
+        "android": SimpleNamespace(send=send),
+    }
+    # 키를 고치고 다시 켠 서버
+    second.senders = {"ios": SimpleNamespace(send=send)}
+
+    async def scenario():
+        nonlocal now
+        await first._flush()
+        clock.now += timedelta(minutes=5)
+        now += 599
+        await first._flush()
+        # 같은 키를 쓰는 두 기기 중 하나만 시도했고, 다른 플랫폼은 그대로 보냈다.
+        assert len(refused) == len(sent) == 1
+        now += 1
+        await first._flush()
+        assert len(refused) == 2
+        await second._flush()
+        assert sorted(sent[1:]) == sorted([TOKEN, OTHER])
+        assert not second.store.unsent_pushes()
+
+    asyncio.run(scenario())
+    errors = [record.getMessage() for record in caplog.records if record.levelname == "ERROR"]
+    assert errors == ["푸시 전송 실패 (ios, HTTP 403, InvalidProviderToken), 처리: config"] * 2
+
+
+def test_waits_are_spread_out():
+    least = timedelta(minutes=1)
+    waits = {booking_store._wait(timedelta(0), least, None) for _ in range(20)}
+    assert len(waits) > 1 and all(least <= wait <= least * 1.25 for wait in waits)
 
 
 def test_token_rotation_and_expiry_during_send(pair):
