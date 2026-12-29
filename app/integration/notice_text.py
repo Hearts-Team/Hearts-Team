@@ -3,6 +3,9 @@
 import re
 import unicodedata
 
+# 앱은 1,000자까지 보낸다. '…'나 '㈜'처럼 여러 글자로 풀리는 기호가 있어 그보다 넉넉하게 둔다.
+MAX_PLAIN = 2000
+
 _BULLET = re.compile("[①-⒛⓪-⓿❶-➓]")
 # 통신사가 맨 앞에 붙이는 표시. 광고 표시는 그 뒤에 온다.
 _RELAYED = re.compile(r"^\s*\[[^\]]{1,10}발신\]\s*")
@@ -63,8 +66,10 @@ def prepare(text: str) -> str | None:
     읽는 데 필요 없는 것을 지운다. 형식이 정해진 것만 지울 수 있어, 글로 풀어 쓴 개인정보는 남는다.
     """
     # 전각으로 적은 수와 기호도 같은 규칙으로 읽는다. "①2시"의 ①은 그러다 옆의 수에 붙으므로 먼저 지운다.
-    # 한 글자가 여러 글자로 늘어날 수 있어 받은 길이로 자른다.
-    plain = unicodedata.normalize("NFKC", _BULLET.sub(" ", text))[: len(text)]
+    plain = unicodedata.normalize("NFKC", _BULLET.sub(" ", text))
+    if len(plain) > MAX_PLAIN:
+        # "1월 15일"이 "1월 1"로 잘리지 않게, 잘린 자리에 걸친 말은 통째로 버린다.
+        plain = plain[:MAX_PLAIN].rsplit(maxsplit=1)[0]
     text = " ".join(_RELAYED.sub("", plain).split())
     if _AD.match(text):
         return None
