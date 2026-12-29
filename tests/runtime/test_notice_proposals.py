@@ -393,6 +393,10 @@ def test_the_user_adds_a_contact_and_the_inquiry_can_start(proxy, live, api, mon
         wrong["inquiry"]["phone_number"] = "번호 없음"
         refused = client.put(uri, headers=owner, json=wrong)
         assert refused.status_code == 422 and "번호 없음" not in refused.text
+        # 형식 검사에서 거절할 때도 보낸 번호를 응답에 싣지 않는다.
+        broken = contact(period(at + timedelta(hours=5)), free, ends_at=ends)
+        refused = client.put(uri, headers=owner, json=broken)
+        assert refused.status_code == 422 and NUMBER not in refused.text
         assert set(plans(client, owner)) == {"발표 준비"}
 
         ready = client.put(uri, headers=owner, json=good)
