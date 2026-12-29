@@ -23,6 +23,7 @@ from app.core.config import ModelRole
 from app.core.usage import UsageTracker
 
 from .evidence import MemoryInput
+from .request import memory_request
 from .store import is_active
 
 SEOUL = ZoneInfo("Asia/Seoul")
@@ -70,7 +71,8 @@ EXTRACT_PROMPT = (
     "한 주는 월요일부터 일요일까지입니다. "
     "지금 있는 곳처럼 오늘만 맞는 말이면 오늘을 적고, 그 밖에는 비우세요.\n"
     "- 비밀번호, 인증번호, OTP, 토큰, 카드 번호, 주민등록번호가 들어간 말은 고르지 마세요.\n"
-    "- memories에 있는 가장 최근 말과 뜻이 같으면 다시 고르지 마세요. "
+    "- memories에 있는 말을 다시 하면서 거기에 없던 예외나 조건을 덧붙였으면 "
+    "앞말까지 함께 새로 고르세요. 그 밖에는 가장 최근 말과 뜻이 같으면 다시 고르지 말고, "
     "예전 말과 달라졌으면 새로 고르세요.\n"
     "forget\n"
     "- 사용자가 잊거나 지워 달라고 직접 부탁한 기억의 id만 고르세요. "
@@ -294,21 +296,12 @@ async def extract(
     async def messages():
         nonlocal sent
         allowed = await live.positions() if live else None
-        memories = [
-            {"id": n, "text": records[i].text}
-            for n, i in enumerate(usable, 1)
-            if allowed is None or i in allowed
+        rows = [
+            (n, records[i].text) for n, i in enumerate(usable, 1) if allowed is None or i in allowed
         ]
-        sent = (
-            range(1, len(usable) + 1)
-            if len(memories) == len(usable)
-            else [row["id"] for row in memories]
-        )
-        request = {"today": korean_day(said_on), "message": message, "memories": memories}
-        return [
-            SystemMessage(EXTRACT_PROMPT),
-            HumanMessage(json.dumps(request, ensure_ascii=False, separators=(",", ":"))),
-        ]
+        sent = range(1, len(usable) + 1) if len(rows) == len(usable) else [n for n, _ in rows]
+        request = memory_request(("id", "text"), rows, today=korean_day(said_on), message=message)
+        return [SystemMessage(EXTRACT_PROMPT), HumanMessage(request)]
 
     found = await gateway.structured(
         role=ModelRole.MEMORY_EXTRACT,

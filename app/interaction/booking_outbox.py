@@ -2,8 +2,11 @@
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from time import monotonic
+from typing import Protocol
+from uuid import UUID
 
 import sqlalchemy as sa
 from psycopg import Error as PsycopgError
@@ -16,8 +19,6 @@ from app.proactivity.booking_store import BookingStore
 from app.proactivity.store import _owned, pushes
 from app.runtime.check_store import CheckConflict, CheckCorrupt
 
-from .apns import APNs
-from .fcm import FCM
 from .push_failure import SendFailed
 
 log = logging.getLogger(__name__)
@@ -26,13 +27,17 @@ _PAUSE = 10 * 60
 _STORAGE_ERRORS = (ResourceReadError, SQLAlchemyError, PsycopgError, TimeoutError, ConnectionError)
 
 
+class Sender(Protocol):
+    async def send(self, token: str, push: PushNotification, /) -> None: ...
+
+
 class BookingOutbox:
     supports_updates = True
 
-    def __init__(self, store: BookingStore, engine: sa.Engine, senders: dict[str, APNs | FCM]):
+    def __init__(self, store: BookingStore, engine: sa.Engine, senders: dict[str, Sender]):
         self.store, self.engine = store, engine
         self.senders = senders
-        self.current = None
+        self.current: Callable[[Scope, UUID], Awaitable[bool]] | None = None
         self.pending_views = None
         self.changed = asyncio.Event()
         # 설정이 잘못된 플랫폼을 다시 시도할 시각. 키를 고치고 서버를 켜면 바로 보내도록 저장하지 않는다.

@@ -57,7 +57,7 @@ from app.integration import google_login
 from app.integration.connectors import schedule
 from app.integration.connectors import search as search_provider
 from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
-from app.interaction import agenda, booking, phone, web_search
+from app.interaction import agenda, booking, inbox, phone, web_search
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_DESCRIPTION
 from app.interaction.router import widget_router
@@ -71,7 +71,7 @@ from app.runtime.check_requests import CheckProviders
 from app.runtime.checkpoint import RuntimeStore
 from app.runtime.clarification import QUESTION_RULES, ask_user
 from app.runtime.demo import get_schedule
-from app.runtime.graph import SYSTEM_PROMPT
+from app.runtime.graph import ACTION_PROMPTS, READ_PROMPTS
 from app.runtime.router import check_router, lifespan, mobile_router, router
 
 WEB = Path(__file__).with_name("web")
@@ -176,6 +176,8 @@ def install_playground(
 
     @app.exception_handler(RequestValidationError)
     async def private_input(request: Request, exc: RequestValidationError):
+        if request.url.path.startswith("/api/runs/inbox"):
+            return JSONResponse({"detail": "제안이나 사진의 형식을 확인하세요."}, status_code=422)
         if request.url.path.startswith(
             ("/api/calendar/events", "/api/devices/", "/api/notifications", "/api/proposals/")
         ):
@@ -265,9 +267,11 @@ def install_playground(
             path.endswith(("/mobile", "/steer", "/mobile-route"))
             or "x-mobile-token" in request.headers
         )
-        if mobile_body:
+        inbox_body = request.method == "POST" and path.startswith("/api/runs/inbox/")
+        if mobile_body or inbox_body:
             size = request.headers.get("content-length", "")
-            if not size.isdecimal() or len(size) > 8 or int(size) > 48 * 1024:
+            limit = (64 if inbox_body else 48) * 1024
+            if not size.isdecimal() or len(size) > 8 or int(size) > limit:
                 return JSONResponse({"detail": "요청 크기를 확인하세요."}, status_code=413)
         response = await call_next(request)
         # FastAPI의 기본 오류에는 거절한 화면과 입력값이 포함될 수 있다.
@@ -327,6 +331,7 @@ def install_playground(
             getattr(request.state, "booking", None) if request.url.path == "/api/config" else None
         )
         return {
+            "inbox": inbox.config(request) if service else None,
             "booking": {
                 "proposals": service is not None,
                 "inquiry": bool(service and service.inquiry_ready),
@@ -344,7 +349,7 @@ def install_playground(
             "openai_auto": automatic_routing(),
             "openai_model": openai_model_id() if os.getenv("OPENAI_API_KEY", "").strip() else None,
             "bedrock_model": model_id,
-            "system_prompt": SYSTEM_PROMPT + QUESTION_RULES,
+            "system_prompt": (ACTION_PROMPTS if settings else READ_PROMPTS).system + QUESTION_RULES,
             "tools": tools,
             "mobile_use": MobileConfig(
                 **mobile.SUPPORT.model_dump(),
@@ -389,6 +394,7 @@ def install_playground(
                 # 저장소와 사용량 원장을 닫기 전에 진행 중인 확인을 멈춘다.
                 stack.push_async_callback(proposals.close)
                 state = {**state, "memory_proposals": proposals}
+                state["operations"] = state["booking"].operations if state["booking"] else None
                 # 공용 앱에서 재시작하면 사라지는 할 일을 만들지 않는다.
                 if (
                     engine is None
@@ -398,7 +404,10 @@ def install_playground(
                     yield state
                 else:
                     async with httpx.AsyncClient(timeout=5, trust_env=False) as http:
-                        provider = HeartsWidgets(storage, state["runs"], http)
+                        lab = getattr(app.state, "journey_lab", None)
+                        provider = HeartsWidgets(
+                            storage, state["runs"], http, extra_work=lab.widget if lab else None
+                        )
                         app.state.widget_provider = provider
                         try:
                             yield state
@@ -428,6 +437,7 @@ def install_playground(
         api.include_router(agenda.router)
         app.state.widget_provider = widget_provider
         api.include_router(widget_router)
+        api.include_router(inbox.router)
         api.include_router(endpoints)
         if check_providers is not None:
             app.state.check_providers = check_providers

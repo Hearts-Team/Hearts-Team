@@ -69,6 +69,10 @@ QUESTIONS: dict[UUID, tuple[str, dict[str, str]]] = {
         "추천은 몇 개가 좋을까요?",
         {"first": "가장 좋은 하나만", "second": "세 가지를 비교해서"},
     ),
+    UUID("cb5a02e3-6513-5387-8855-3ef4e0ed107d"): (
+        "가 보고 싶던 맛집이 전화 예약만 받는대요.",
+        {"first": "눈 딱 감고 전화한다", "second": "옆집도 맛집일 거야"},
+    ),
 }
 # 기기의 시계가 서버보다 이만큼 빠른 것까지는 받는다.
 CLOCK_SKEW = timedelta(hours=24)

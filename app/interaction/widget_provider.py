@@ -3,7 +3,7 @@
 import asyncio
 import hashlib
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
@@ -112,11 +112,13 @@ class HeartsWidgets:
         http: httpx.AsyncClient,
         *,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        extra_work: Callable[[Scope], Awaitable[WidgetCandidate | None]] | None = None,
     ):
         self.storage = storage
         self.runs = runs
         self.http = http
         self.clock = clock
+        self.extra_work = extra_work
         self.screens: dict[Scope, _Screen] = {}
 
     async def close(self) -> None:
@@ -236,6 +238,9 @@ class HeartsWidgets:
                 for event in calendar.events:
                     items.append(event.candidate(now))
                     deadlines.extend([event.start - IMMINENT, event.start])
+        if self.extra_work and (extra := await self.extra_work(scope)):
+            items.append(extra)
+            deadlines.append(extra.due_at)
         items.extend(await work_items(self.storage.activities, self.runs, scope, local))
         memories = []
         if conversation.enabled():
