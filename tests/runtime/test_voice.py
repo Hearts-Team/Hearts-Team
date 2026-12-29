@@ -299,6 +299,28 @@ def test_audio_limit_stops_only_speech(monkeypatch, elevenlabs):
     emit.assert_called_with("audio_error", sentence_id=2)
 
 
+def test_speech_does_not_reuse_another_runs_key_or_cookies(monkeypatch, elevenlabs):
+    elevenlabs.side_effect = [
+        httpx.Response(200, content=b"\x11\x22", headers={"Set-Cookie": "old=1; Path=/"}),
+        httpx.Response(200, content=b"\x33\x44"),
+    ]
+
+    async def scenario():
+        for key in ("first", "second", ""):
+            monkeypatch.setenv("ELEVENLABS_API_KEY", key)
+            emit = Mock()
+            output = voice.VoiceOutput(emit, synthesize=True)
+            output.feed("안녕하세요.")
+            await output.finish()
+            emit.assert_called_with("audio_end" if key else "audio_error", sentence_id=1)
+
+    asyncio.run(scenario())
+    first, second = (call.args[0] for call in elevenlabs.await_args_list)
+    assert first.headers["xi-api-key"] == "first"
+    assert second.headers["xi-api-key"] == "second"
+    assert "cookie" not in second.headers
+
+
 def test_v4_failure_keeps_text_and_replays_without_new_requests(
     client, monkeypatch, elevenlabs, caplog, run_logs
 ):
