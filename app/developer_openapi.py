@@ -6,6 +6,7 @@ from uuid import UUID
 from fastapi import APIRouter, FastAPI
 from pydantic import BaseModel, Field
 
+from app.contracts.inbox import InboxConfig
 from app.contracts.mobile_use import MobileConfig
 
 SCHEMA_PATH = "/_hearts/openapi.json"
@@ -49,6 +50,7 @@ class MemoryConfig(BaseModel):
 
 
 class Config(BaseModel):
+    inbox: InboxConfig | None = Field(default=None, exclude_if=lambda value: value is None)
     booking: BookingConfig = BookingConfig()
     phone_enabled: bool = False
     memory_enabled: bool = False
