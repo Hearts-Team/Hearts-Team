@@ -31,6 +31,7 @@ from .test_booking_inquiries import (
     _calling,
     _device,
     _korean,
+    _model,
     _notice,
     _outcome,
     _plan,
@@ -322,8 +323,6 @@ def test_renamed_entry_cannot_be_confirmed_twice(proxy, kat, api, listed):
 
 
 def test_two_bookings_are_not_confirmed_at_the_same_time(proxy, kat, api, listed):
-    # 막힌 실행을 정리하는 호출과, 문의만 남은 제안을 확인하는 호출
-    _finish(api)
     _finish(api)
     with shared_client(proxy) as client:
         checkup = Visit(client, "건강검진", deadline=True, single=True)
@@ -343,6 +342,8 @@ def test_two_bookings_are_not_confirmed_at_the_same_time(proxy, kat, api, listed
         assert done["message"].endswith(
             "Hearts 일정에는 적지 않았으니 다른 약속을 잡을 때 확인해 주세요."
         )
+        # 확정할 수 없게 된 예약 변경은 고정 모델이 문의를 제안한다.
+        _model(api)
         later = Visit(client, "피아노 수업", owner=checkup.owner, single=True)
         assert later.view["allowed_options"] == ["inquire_only"]
         assert len(kat.dials) == 1
