@@ -6,9 +6,9 @@ from uuid import uuid4
 import pytest
 import sqlalchemy as sa
 
-from app.contracts import NotificationFacts, Scope, TimeWindow
+from app.contracts import NotificationFacts, Proposal, Scope, TimeWindow
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
-from app.proactivity.store import metadata, receipts
+from app.proactivity.store import ProposalRecord, StoredProposal, metadata, receipts
 
 from .conftest import NOW
 
@@ -62,3 +62,53 @@ def test_a_registered_plan_is_saved_as_before(store):
     assert store.prepare_offer(ME, item, changed)
     assert saved(store)["original"] is None and set(saved(store)) == {"original", "windows"}
     assert store.receive(ME, item.notification_id)[0].periods == changed
+
+
+def test_an_edited_entry_is_looked_at_even_when_many_are_waiting(store):
+    windows = Periods(original=None, windows=(WINDOW,))
+    later, done = (
+        receipt(windows).model_copy(update={"review_at": at}) for at in (WINDOW.start, None)
+    )
+    for item in (later, done, *(receipt(windows) for _ in range(101))):
+        store.receive(ME, item.notification_id, (item,))
+    assert len(store.due()) == 100
+    assert store.due({Scope(user_id=uuid4(), assistant_id=ME.assistant_id)}) == store.due()
+    assert store.due({ME}) == [*store.due(), (ME, later)]
+
+
+def test_a_receipt_follows_the_entry_only_until_it_is_offered(store):
+    """제안한 뒤에 바꾸면 사용자가 본 것과 다른 조건으로 확인하게 된다."""
+    item = receipt(Periods(original=WINDOW, windows=(WINDOW,)))
+    store.receive(ME, item.notification_id, (item,))
+    edited = item.model_copy(update={"revision": uuid4()})
+    assert store.renew(ME, item, edited)
+    assert store.receive(ME, item.notification_id) == [edited]
+    proposal = Proposal(
+        proposal_id=uuid4(), kind="schedule_conflict", message="가상 제안", expires_at=WINDOW.start
+    )
+    store.add_proposal(ME, proposal, item.event_id)
+    assert not store.renew(ME, edited, edited.model_copy(update={"revision": uuid4()}))
+    assert store.receive(ME, item.notification_id) == [edited]
+
+
+@pytest.mark.parametrize("state", ["valid", "expired", "accepted", "uncertain", "resolved"])
+def test_a_problem_is_free_again_only_when_nobody_answered(store, state):
+    """답하지 않은 채 기간만 지났으면 아직 돕지 못한 일이므로 다시 제안할 수 있다."""
+    number, problem = uuid4(), uuid4()
+    proposal = Proposal(
+        proposal_id=number, kind="schedule_conflict", message="가상 제안", expires_at=WINDOW.start
+    )
+    saved = StoredProposal(proposal, uuid4(), None, None, None)
+    record = ProposalRecord(
+        saved, problem, starts_at=WINDOW.end, reference_until=NOW + timedelta(days=1)
+    )
+    assert store.offer(ME, record, [])
+    if state in ("accepted", "uncertain"):
+        assert store.hold_problem(ME, number, problem, state) == "held"
+    elif state == "resolved":
+        assert store.resolve_proposal(ME, number)
+    if state != "valid":
+        store._now = lambda: WINDOW.start
+    found = [one.saved.proposal.proposal_id for one in store.taken(ME)]
+    assert found == ([] if state == "expired" else [number])
+    assert store.taken(Scope(user_id=uuid4(), assistant_id=ME.assistant_id)) == []

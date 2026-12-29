@@ -218,6 +218,16 @@ def _told(row, receipt: Receipt) -> NotificationFacts | None:
     return facts.model_copy(update={other: None})
 
 
+def _same_visit(offered: Receipt, deadline: datetime | None, about: Receipt) -> bool:
+    """문의처가 있는 제안과 같은 예약이나 마감을 말하는 접수인가. 글만 읽은 접수에는 일정이 없어 시각으로 본다."""
+    if about.periods.windows:
+        return offered.calendar_id == about.calendar_id
+    facts, original = about.periods.facts, offered.periods.original
+    if original:
+        return facts.starts_at == original.start
+    return bool(deadline and facts.deadline and _same_deadline(deadline, facts.deadline))
+
+
 def available_windows(windows, events, at):
     return tuple(
         slot
@@ -450,17 +460,19 @@ class Booking:
                 return False
             raise
 
-    async def _close_stale(self, owner: Scope) -> None:
+    async def _close_stale(self, owner: Scope, about: Receipt) -> None:
         """일정이 바뀌어 숨은 제안을 닫는다. 남겨 두면 답할 수 없으면서 같은 일의 다음 문자까지 막는다.
 
-        희망 시간 하나가 차서 숨은 제안도 닫아야 남은 시간으로 다시 돕는다. 확인이나 전화를 맡긴 제안은
-        보류 중이므로 닫지 않는다.
+        희망 시간이 차서 숨은 제안은 그 시간이 다시 비면 되돌아온다. 그래서 지금 판단하는 접수(about)가 같은
+        일을 말할 때만 닫고 남은 시간으로 다시 돕는다. 확인이나 전화를 맡긴 제안은 보류 중이므로 닫지 않는다.
         """
         for record in await asyncio.to_thread(self.store.open_proposals, owner):
             number = record.proposal.proposal_id
             try:
-                await self._row(owner, number)
+                _, receipt = await self._row(owner, number)
             except ProposalNotRegistered:
+                continue
+            if receipt.periods.windows and not _same_visit(receipt, record.deadline, about):
                 continue
             if await self.current(owner, number):
                 continue
@@ -613,13 +625,18 @@ class Booking:
         return await _receipt(agenda, item, proposal_id, digest, receipt.occurred_at)
 
     async def _evaluate(self, owner: Scope, receipt: Receipt, *, announce: bool = True) -> None:
-        await self._close_stale(owner)
+        await self._close_stale(owner, receipt)
         agenda = Agenda(self.storage.store, owner)
         if not receipt.periods.windows:
             # 알림을 받은 뒤 사용자가 문의처를 등록해 두었으면 다시 묻지 않는다.
             item = await _registered(agenda, receipt.periods.facts)
-            if latest := item and await self._renew(owner, agenda, receipt, item):
-                return await self._evaluate(owner, latest, announce=announce)
+            if latest := item and await _latest(agenda, receipt, item):
+                # 아직 이르면 다시 볼 시각만 정한다. 글에서 읽은 업무명과 마감을 지금 덮어쓰면, 기다리는 사이
+                # 그 일정을 지우고 새로 등록했을 때 이 알림이 말한 일을 다시 찾지 못한다.
+                if later := await self._too_early(agenda, latest, item):
+                    return await asyncio.to_thread(self.store.reviewed, owner, receipt, later)
+                if await asyncio.to_thread(self.store.renew, owner, receipt, latest):
+                    return await self._evaluate(owner, latest, announce=announce)
             return await self._judge(owner, receipt)
         # 사용자가 문의처를 더한 접수의 번호는 앞 제안의 번호다. 앞 제안을 닫아야 새 제안이 같은 일로
         # 이어진다. 해결된 것은 아니어서, 문의를 끝내지 않고 희망 시간이 지나면 다시 도울 수 있다.
@@ -637,7 +654,8 @@ class Booking:
         next_time = None
         if item and item.revision != receipt.revision:
             # 버전은 제안한 뒤에만 고정한다. 그 전에 고친 일정은 지금 내용으로 이어서 본다.
-            if latest := await self._renew(owner, agenda, receipt, item):
+            latest = await _latest(agenda, receipt, item)
+            if latest and await asyncio.to_thread(self.store.renew, owner, receipt, latest):
                 return await self._evaluate(owner, latest, announce=announce)
         elif item:
             # 재기동 사이 지나간 구간이나 다른 일정이 차지한 구간은 제시하지 않는다.
@@ -680,13 +698,14 @@ class Booking:
                     self.outbox.changed.set()
         await asyncio.to_thread(self.store.reviewed, owner, receipt, next_time)
 
-    async def _renew(
-        self, owner: Scope, agenda: Agenda, receipt: Receipt, item: AgendaEntry
-    ) -> Receipt | None:
-        latest = await _latest(agenda, receipt, item)
-        if latest and await asyncio.to_thread(self.store.renew, owner, receipt, latest):
-            return latest
-        return None
+    async def _too_early(
+        self, agenda: Agenda, receipt: Receipt, item: AgendaEntry
+    ) -> datetime | None:
+        """등록한 마감과 남은 희망 시간으로 보아 아직 알리기 이르면 다시 볼 시각."""
+        _, events = await agenda.context(item.event_id, receipt.periods.windows)
+        slots = available_windows(receipt.periods.windows, events, now())
+        facts = NotificationFacts(subject=item.title, deadline=item.deadline)
+        return self.proposals.review_at(facts, slots[0].start) if slots else None
 
     async def _accept(
         self, owner: Scope, notice: IncomingNotification, nid: UUID, digest: str
