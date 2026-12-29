@@ -1,4 +1,8 @@
-"""알림을 인증한 소유자의 Hearts 일정에 연결하고 승인된 문의만 전화 서비스에 넘긴다."""
+"""알림을 인증한 소유자의 Hearts 일정에 연결하고 승인된 문의만 전화 서비스에 넘긴다.
+
+문의처를 등록한 일정이 알림에 있으면 그 일정으로 제안한다. 없으면 알림의 글에서 업무명과 시각을 뽑아
+알릴지 판단한다.
+"""
 
 import asyncio
 import hashlib
@@ -8,7 +12,7 @@ import unicodedata
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
-from uuid import UUID, uuid5
+from uuid import UUID, uuid4, uuid5
 from weakref import WeakValueDictionary
 
 import sqlalchemy as sa
@@ -24,6 +28,7 @@ from app.contracts import (
     NotificationFacts,
     Proposal,
     Scope,
+    TimeWindow,
 )
 from app.contracts.agenda import AgendaEntry
 from app.contracts.booking import TargetRefs
@@ -37,9 +42,14 @@ from app.core.config import (
     openai_api_key,
 )
 from app.core.database import booking_database
+from app.core.logging import RunLog
+from app.core.quota import QuotaSubject
+from app.core.usage import UsageTracker, using
 from app.integration.agenda import Agenda, account_id
+from app.integration.notices import read_notice
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
 from app.proactivity.reasoning import Proposals
+from app.proactivity.state import _same_deadline, same_name
 from app.runtime.check_delivery import DeliveryProviders
 from app.runtime.check_execution import ExecutionProviders
 from app.runtime.check_registry import ProposalRegistry
@@ -63,6 +73,8 @@ _REVIEW_ERRORS = (
     TimeoutError,
     ConnectionError,
 )
+# 알림을 읽고 판단하는 동안 앱이 응답을 기다린다. 넘으면 저장한 내용으로 뒤에서 판단한다.
+_JUDGE_TIMEOUT = 25
 
 
 def now() -> datetime:
@@ -99,11 +111,48 @@ async def _match(agenda: Agenda, body: IncomingNotification) -> list[AgendaEntry
                 )
             matches.append(item)
             titles.append(title)
-    if not matches:
-        raise HTTPException(
-            422, "문의처와 희망 시간이 있는 본인 일정 또는 calendar_event_id를 확인하세요."
-        )
     return matches
+
+
+async def _registered(agenda: Agenda, facts: NotificationFacts) -> AgendaEntry | None:
+    """알림이 말하는 일을 사용자가 이미 적어 둔 항목. 하나로 정할 수 없으면 None이다."""
+    at, day = facts.starts_at or facts.deadline, timedelta(days=1)
+    if at <= now():
+        return None
+
+    def same(item: AgendaEntry) -> bool:
+        if facts.starts_at:
+            when = item.window is not None and item.window.start == at
+        else:
+            when = item.deadline is not None and _same_deadline(item.deadline, at)
+        # 이름이 비슷하기만 한 다른 일정의 번호로 전화하지 않는다.
+        return when and same_name(item.title, facts.subject)
+
+    near = await agenda.entries(TimeWindow(start=at - day, end=at + day))
+    found = [item for item in near if same(item)]
+    return found[0] if len(found) == 1 else None
+
+
+def _reading(
+    notification_id: UUID, digest: str, occurred: datetime, facts: NotificationFacts | None
+) -> Receipt:
+    """알림의 글만 읽은 접수. 지킬 시각이 없어도 남겨, 다시 받은 같은 요청을 또 읽지 않는다."""
+    at = now()
+    last = max((t for t in (facts.starts_at, facts.deadline) if t), default=at) if facts else at
+    if last <= at:
+        facts, last = None, at
+    return Receipt(
+        event_id=notification_id,
+        notification_id=notification_id,
+        digest=digest,
+        occurred_at=min(at, occurred),
+        # 아직 연결한 일정이 없다.
+        calendar_id=notification_id,
+        revision=notification_id,
+        periods=Periods(original=None, windows=(), facts=facts),
+        review_at=at if facts else None,
+        expires_at=last.astimezone(UTC) + timedelta(days=1, hours=2),
+    )
 
 
 def _available(windows, events, at):
@@ -194,7 +243,7 @@ class Booking:
             and phone.resources.authorize(action, resource_id, target)
         )
 
-    async def _source(self, owner: Scope, proposal_id: UUID) -> InquiryResources:
+    async def _row(self, owner: Scope, proposal_id: UUID):
         try:
             rows = await asyncio.to_thread(self.store.sources, owner, proposal_id=proposal_id)
         except sa.exc.SQLAlchemyError:
@@ -202,10 +251,13 @@ class Booking:
         if not rows:
             raise ProposalNotRegistered
         (row,) = rows
+        return row, Receipt.read(row)
+
+    def _resources(self, owner: Scope, row, receipt: Receipt) -> InquiryResources:
         return InquiryResources(
             Agenda(self.storage.store, owner),
             owner,
-            Receipt.read(row),
+            receipt,
             row.proposal_expires,
             row.conflict_event_id,
             row.conflict_revision,
@@ -213,9 +265,11 @@ class Booking:
         )
 
     async def _load(self, owner: Scope, proposal_id: UUID) -> CheckInputs:
-        resources = await self._source(owner, proposal_id)
+        row, receipt = await self._row(owner, proposal_id)
+        if not receipt.periods.windows:
+            raise HTTPException(409, "문의처와 희망 시간을 먼저 등록하세요.")
+        resources = self._resources(owner, row, receipt)
         # 원본이 없어도 이미 발신한 통화는 작업 ID로 결과를 재조회할 수 있다.
-        receipt = resources.receipt
         numbers = frozenset()
         single_window = False
         try:
@@ -273,9 +327,15 @@ class Booking:
     async def current(self, owner: Scope, proposal_id: UUID) -> bool:
         # 목록·상세·푸시는 조회 전용이다. 실행 등록 공간이 가득 차도 판단할 수 있다.
         try:
-            resources = await self._source(owner, proposal_id)
-            if not await resources.current():
-                return False
+            row, receipt = await self._row(owner, proposal_id)
+            if receipt.periods.windows:
+                if not await self._resources(owner, row, receipt).current():
+                    return False
+            elif row.conflict_event_id:
+                # 겹친 일정을 그사이 옮기거나 지웠으면 더 알리지 않는다.
+                item = await Agenda(self.storage.store, owner).get(UUID(row.conflict_event_id))
+                if str(item.revision) != row.conflict_revision:
+                    return False
             evidence = await self.proposals.inspect(owner, proposal_id)
             return evidence.state == "active" and evidence.hold_state == "clear"
         except ResourceReadError as exc:
@@ -283,7 +343,33 @@ class Booking:
                 return False
             raise
 
+    async def _judge(self, owner: Scope, receipt: Receipt) -> None:
+        """알림에서 뽑은 일을 본인 일정과 비교한다. 문의처를 몰라도 겹치거나 급하면 먼저 알린다."""
+        facts = receipt.periods.facts
+        calendar = later = None
+        if facts.starts_at and facts.starts_at > now():
+            # 예약이 이미 일정에 있으면 끝나는 시각까지 담기도록 넉넉하게 읽는다.
+            period = TimeWindow(start=facts.starts_at, end=facts.starts_at + timedelta(days=1))
+            calendar = await Agenda(self.storage.store, owner).snapshot(period)
+        event = Event(
+            scope=owner,
+            event_id=receipt.event_id,
+            resource_id=str(receipt.calendar_id),
+            revision=str(receipt.revision),
+            occurred_at=receipt.occurred_at,
+            source="notification",
+            event_type="notification",
+            payload=facts.model_dump(mode="json"),
+        )
+        if await self.proposals.evaluate(event, calendar):
+            self.outbox.changed.set()
+        elif facts.deadline:
+            later = self.proposals.review_at(facts, facts.deadline)
+        await asyncio.to_thread(self.store.reviewed, owner, receipt, later)
+
     async def _evaluate(self, owner: Scope, receipt: Receipt) -> None:
+        if not receipt.periods.windows:
+            return await self._judge(owner, receipt)
         original = receipt.periods.original
         agenda = Agenda(self.storage.store, owner)
         try:
@@ -334,37 +420,80 @@ class Booking:
                     self.outbox.changed.set()
         await asyncio.to_thread(self.store.reviewed, owner, receipt, next_time)
 
-    async def receive(self, owner: Scope, notice: IncomingNotification) -> Received:
+    async def _accept(
+        self, owner: Scope, notice: IncomingNotification, nid: UUID, digest: str
+    ) -> tuple[Receipt, ...]:
+        if notice.occurred_at > now() + timedelta(minutes=1):
+            raise HTTPException(422, "알림이 도착한 시각을 확인하세요.")
+        agenda = Agenda(self.storage.store, owner)
+        items = await _match(agenda, notice)
+        if not items:
+            facts = await read_notice(notice.excerpt, notice.occurred_at)
+            item = await _registered(agenda, facts) if facts else None
+            if item is None or not item.inquiry:
+                return (_reading(nid, digest, notice.occurred_at, facts),)
+            items = [item]
+        return tuple(
+            [await _receipt(agenda, item, nid, digest, notice.occurred_at) for item in items]
+        )
+
+    async def receive(
+        self,
+        owner: Scope,
+        notice: IncomingNotification,
+        *,
+        usage_key_id: UUID | None = None,
+        log_key_id: UUID | None = None,
+    ) -> Received:
         if not await asyncio.to_thread(self.store.registered, owner, notice.device_id):
             raise ResourceReadError("not_found")
         nid = uuid5(account_id(owner), str(notice.request_id))
         digest = hashlib.sha256(notice.model_dump_json().encode()).hexdigest()
-        async with self._locks.setdefault(owner, asyncio.Lock()):
-            receipts = await asyncio.to_thread(self.store.receive, owner, nid)
-            if not receipts:
-                if notice.occurred_at > now() + timedelta(minutes=1):
-                    raise HTTPException(422, "알림이 도착한 시각을 확인하세요.")
-                agenda = Agenda(self.storage.store, owner)
-                new = [
-                    await _receipt(agenda, item, nid, digest, notice.occurred_at)
-                    for item in await _match(agenda, notice)
-                ]
-                receipts = await asyncio.to_thread(self.store.receive, owner, nid, tuple(new))
-            if any(receipt.digest != digest for receipt in receipts):
-                raise HTTPException(409, "같은 요청 ID에 다른 알림을 보낼 수 없습니다.")
-            for receipt in receipts:
-                if receipt.review_at and receipt.review_at <= now():
-                    await self._evaluate(owner, receipt)
+        receipts = await asyncio.to_thread(self.store.receive, owner, nid)
+        with using(self._usage(usage_key_id, log_key_id)):
+            # 모델의 답을 기다리는 동안 같은 사용자의 다른 알림을 막지 않는다.
+            new = () if receipts else await self._accept(owner, notice, nid, digest)
+            async with self._locks.setdefault(owner, asyncio.Lock()):
+                receipts = await asyncio.to_thread(self.store.receive, owner, nid, new)
+                if any(receipt.digest != digest for receipt in receipts):
+                    raise HTTPException(409, "같은 요청 ID에 다른 알림을 보낼 수 없습니다.")
+                for receipt in receipts:
+                    if receipt.review_at and receipt.review_at <= now():
+                        await self._evaluate_soon(owner, receipt)
             rows = await asyncio.to_thread(
                 self.store.sources, owner, tuple(r.event_id for r in receipts)
             )
             return Received(event_id=nid, proposal_ids=[row.proposal_id for row in rows])
 
+    def _usage(self, usage_key_id: UUID | None = None, log_key_id: UUID | None = None):
+        """서버와 키의 하루 한도에 이 호출도 센다. 요청 없이 다시 볼 때는 백그라운드 한도를 쓴다."""
+        call = uuid4()
+        tracker = UsageTracker(
+            log=RunLog(call, call, key_id=log_key_id),
+            quotas=self.storage.quotas,
+            background=usage_key_id is None,
+        )
+        if usage_key_id is not None:
+            tracker.quota_subject = QuotaSubject.key(usage_key_id)
+            tracker.meter = self.storage.usage, usage_key_id
+        return tracker
+
+    async def _evaluate_soon(self, owner: Scope, receipt: Receipt) -> None:
+        """글에서 뽑은 일은 저장했으므로, 판단이 늦거나 실패해도 접수는 성공이다. 뒤에서 다시 본다."""
+        if receipt.periods.windows:
+            return await self._evaluate(owner, receipt)
+        try:
+            async with asyncio.timeout(_JUDGE_TIMEOUT):
+                await self._evaluate(owner, receipt)
+        except _REVIEW_ERRORS:
+            logger.warning("알림에서 읽은 일의 판단을 뒤로 미뤘습니다.")
+
     async def review_due(self):
         for owner, receipt in await asyncio.to_thread(self.store.due):
             try:
                 async with self._locks.setdefault(owner, asyncio.Lock()):
-                    await self._evaluate(owner, receipt)
+                    with using(self._usage()):
+                        await self._evaluate(owner, receipt)
             except _REVIEW_ERRORS:
                 logger.warning("예약 제안 재확인을 연기했습니다.")
                 await asyncio.to_thread(
@@ -466,9 +595,14 @@ async def unregister(request: Request, booking: Service, device_id: UUID):
     await asyncio.to_thread(booking.store.unregister_device, request.state.scope, device_id)
 
 
-@router.post("/notifications", status_code=202, summary="등록한 일정·마감에 관한 알림 접수")
+@router.post("/notifications", status_code=202, summary="예약·마감에 관한 알림 접수")
 async def receive(request: Request, booking: Service, body: IncomingNotification) -> Received:
-    return await booking.receive(request.state.scope, body)
+    return await booking.receive(
+        request.state.scope,
+        body,
+        usage_key_id=getattr(request.state, "usage_key_id", None),
+        log_key_id=getattr(request.state, "log_key_id", None),
+    )
 
 
 @router.get("/proposals", summary="아직 유효한 내 제안 조회")

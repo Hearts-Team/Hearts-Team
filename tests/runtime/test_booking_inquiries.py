@@ -357,7 +357,8 @@ def test_delayed_notification_replay_after_restart_and_decline(proxy, live, api)
         _plan(client, key, "도예 수업")
         _plan(client, key, "신규 교육", deadline=True)
         bad = client.post("/api/notifications", headers=key, json=body | {"excerpt": "친구와 대화"})
-        assert bad.status_code == 422 and "친구" not in bad.text
+        # 때를 말하지 않는 글은 접수만 하고 모델에도 보내지 않는다.
+        assert bad.status_code == 202 and bad.json()["proposal_ids"] == []
         receipt = (
             client.post("/api/notifications", headers=key, json=body).raise_for_status().json()
         )
@@ -421,7 +422,7 @@ def test_owner_linking_empty_ambiguous_changed_or_deleted_data(proxy, live):
         def submit(body, headers=owner):
             return client.post("/api/notifications", headers=headers, json=body)
 
-        assert submit(notice).status_code == 422
+        assert submit(notice).json()["proposal_ids"] == []
         assert submit(notice, other).status_code == 404
         assert "도예" not in submit(notice | {"extra": "private"}).text
         uri, plan, item = _plan(client, owner, "도예 수업", conflict=False)
