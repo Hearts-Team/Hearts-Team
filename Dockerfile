@@ -37,7 +37,9 @@ COPY --link --from=python-deps /service/ /service/
 
 FROM dependencies AS api
 COPY app/ ./app/
-RUN .venv/bin/python -m compileall -q app
+COPY tools/android_demo.py ./tools/
+ENV PATH="/service/.venv/bin:$PATH"
+RUN python -m compileall -q app tools
 # Groups metrics by deployed PR. Declared last so that it never invalidates a cached layer.
 ARG HEARTS_RELEASE=
 ENV HEARTS_RELEASE=$HEARTS_RELEASE

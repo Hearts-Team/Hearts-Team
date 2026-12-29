@@ -142,8 +142,10 @@ def _model(api):
     return sent
 
 
-def _plan(client, owner, title, *, deadline=False, conflict=True, phone=NUMBER, single=False):
-    at = datetime.now(UTC).replace(microsecond=0)
+def _plan(
+    client, owner, title, *, deadline=False, conflict=True, phone=NUMBER, single=False, at=None
+):
+    at = at or datetime.now(UTC).replace(microsecond=0)
 
     def period(hours):
         start = at + timedelta(hours=hours)
@@ -199,6 +201,69 @@ def _assert_allowed_windows(approval, windows):
     for shown, wanted in zip(approval["allowed_windows"], windows, strict=True):
         for bound in ("start", "end"):
             assert datetime.fromisoformat(shown[bound]) == datetime.fromisoformat(wanted[bound])
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize("answer,slot", [("ANSWERED", 0), ("ALTERNATIVE", 1), ("DECLINED", None)])
+def test_checkup_only_relays_the_answer_to_the_approved_inquiry(
+    proxy, live, monkeypatch, answer, slot
+):
+    _, kat = live
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", NUMBER)
+    # 다른 예약에 확정 권한이 있어도 이 검진은 문의만 가능하다.
+    monkeypatch.setenv("HEARTS_KAT_CONFIRM_NUMBERS", NUMBER)
+    with shared_client(proxy) as client:
+        _connect_kat(client, kat)
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"], BOOKING_HEADER: "2"}
+        device = str(uuid4())
+        client.put(
+            "/api/devices/" + device, headers=owner, json={"platform": "android"}
+        ).raise_for_status()
+        at = datetime.now(ZoneInfo("Asia/Seoul")).replace(second=0, microsecond=0)
+        title = "건강검진 예약"
+        uri, plan, saved = _plan(client, owner, title, at=at)
+        start = datetime.fromisoformat(plan["window"]["start"])
+        notice = _notice(device, f"{title} {start:%Y-%m-%d %H:%M}")
+        notice["source"] = "hearts-android-v1.messages"
+        reply = client.post("/api/notifications", headers=owner, json=notice).raise_for_status()
+        (pid,) = reply.json()["proposal_ids"]
+        check = client.post(
+            f"/api/proposals/{pid}/check", headers=owner, json={"request_id": str(uuid4())}
+        ).raise_for_status()
+        path = "/api/runs/" + check.json()["run_id"]
+        waiting = wait_for_run(client, path, "waiting_approval", headers=owner, timeout=20)
+        view = waiting["booking_state"]["current"]
+        assert view["allowed_options"] == ["inquire_only"]
+        approval = view["approval"]
+        assert approval["calendar_effect"] == "none" and not approval["disclosure_fields"]
+        assert not kat.events
+        decision = {
+            "approval_id": approval["approval_id"],
+            "approve": True,
+            "option_id": "inquire_only",
+        }
+        client.post(path + "/decision", headers=owner, json=decision).raise_for_status()
+        _outcome(client, path, owner, "UNKNOWN")
+        (dial,) = kat.dials
+        assert dial["destination"] == NUMBER
+        assert dial["inputs"]["objective"] == "예약 가능한 시간만 문의합니다."
+        operation = dial["inputs"]["operationId"]
+        headers, _ = sample_report(operation)
+        slots = plan["inquiry"]["windows"]
+        times = [] if slot is None else [slots[slot]["start"]]
+        report = {"operationId": operation, "outcome": answer, "alternatives": times}
+        kat.state = "COMPLETED"
+        wrong = report | {"operationId": str(uuid4())}
+        assert client.post("/kat/result", headers=headers, json=wrong).status_code == 404
+        client.post("/kat/result", headers=headers, json=report).raise_for_status()
+        expected = "DECLINED" if answer == "DECLINED" else "ANSWERED"
+        result = _outcome(client, path, owner, expected)["booking_result"]
+        assert result["alternatives"] == times
+        assert result["calendar"] == "not_requested"
+        assert client.get(uri, headers=owner).raise_for_status().json() == saved
+        assert len(kat.dials) == 1
 
 
 @pytest.mark.runtime_db

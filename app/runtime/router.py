@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -43,13 +44,14 @@ from app.contracts.mobile_use import (
 )
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import StaleProblem
+from app.contracts.shopping import ShoppingAction, ShoppingTurn
 from app.core.config import ModelRoutes, default_mode
 from app.core.key_usage import today
 from app.core.metrics import RETENTION_DAYS
 from app.core.metrics_report import MetricsReport, build
 from app.core.quota import QuotaSettings, QuotaSubject
 from app.core.usage import UsageTracker
-from app.interaction import mobile_route
+from app.interaction import mobile_route, shopping
 from app.interaction.computer_use import transport
 from app.interaction.voice import VoiceCharacter
 
@@ -72,6 +74,7 @@ from .checkpoint import RUNS, decode_run_entry, open_storage, runtime_owner
 from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacity
 
 MAX_RUNS = 50
+MOBILE_DECISION_SECONDS = 25
 NOT_FOUND = {404: {"description": "실행 기록이 없거나 만료되었습니다."}}
 ANSWER_UNCONFIRMED = "답변 저장을 확인하지 못했습니다. 실행 상태를 다시 조회하세요."
 RETENTION_UNCONFIRMED = "실행 보관 기한을 확인하지 못했습니다."
@@ -530,11 +533,12 @@ async def accepted_view(run: Run) -> RunView:
     return view
 
 
-@mobile_router.post("/mobile-route", summary="기기 작업 여부 판단")
-async def route_mobile(request: Request, body: RouteRequest) -> MobileRoute:
+async def _mobile_decision[T, R](
+    request: Request, body: T, decide: Callable[[T, UsageTracker], Awaitable[R]], failure: str
+) -> R:
+    """실행을 만들지 않는 모델 판단 한 번. 실행과 동일한 한도와 사용량 집계를 적용한다."""
     if not mobile.enabled(request):
         raise HTTPException(404, "모바일 탐색을 사용할 수 없습니다.")
-    # 화면이나 실행 토큰 없이 사용자 지시만 분류한다. 실행과 동일한 한도를 적용한다.
     check_capacity()
     capacity = run_capacity()
     slot = capacity.reserve()
@@ -546,13 +550,38 @@ async def route_mobile(request: Request, body: RouteRequest) -> MobileRoute:
         key_id = request.state.usage_key_id
         tracker.quota_subject = QuotaSubject.key(key_id)
         tracker.meter = request.state.storage.usage, key_id
-        async with asyncio.timeout(25):
-            return await mobile_route.classify(body, tracker)
+        async with asyncio.timeout(MOBILE_DECISION_SECONDS):
+            return await decide(body, tracker)
     except Exception:
         # 모델 또는 검증 오류에 들어 있는 요청 내용을 반환하지 않는다.
-        raise HTTPException(503, "모바일 요청을 구분하지 못했습니다.") from None
+        raise HTTPException(503, failure) from None
     finally:
         capacity.release(slot)
+
+
+@mobile_router.post("/mobile-route", summary="기기 작업 여부 판단")
+async def route_mobile(request: Request, body: RouteRequest) -> MobileRoute:
+    return await _mobile_decision(
+        request, body, mobile_route.classify, "모바일 요청을 구분하지 못했습니다."
+    )
+
+
+@mobile_router.post(
+    "/shopping-step",
+    summary="상품 비교의 다음 동작 판단",
+    description=(
+        "현재 목록의 가격과 용량으로 다음 동작 하나를 고릅니다. 관측과 선택은 저장하지 않습니다. "
+        "응답은 장바구니에 담을 권한이 아니며 기기가 사용자의 승인을 따로 확인합니다."
+    ),
+    responses={
+        429: {"description": "동시 실행 한도 초과"},
+        503: {"description": "모델 호출 실패 또는 현재 목록에서 할 수 없는 선택"},
+    },
+)
+async def shopping_step(request: Request, body: ShoppingTurn) -> ShoppingAction:
+    return await _mobile_decision(
+        request, body, shopping.choose, "다음 쇼핑 동작을 정하지 못했습니다."
+    )
 
 
 def _mobile_session(request: Request, run: Run) -> mobile.MobileSession:
