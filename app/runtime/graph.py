@@ -259,6 +259,7 @@ class AgentRuntime:
         self.check_execution = check_execution
         self.check_review = check_review
         self.check_findings = check_findings
+        self._inquiry_reads: list[ToolCall] | None = None
         self.check_version = check_version
         self.check_ready = check_ready
         self.check_selection = check_selection.model_copy() if check_execution else check_selection
@@ -472,6 +473,9 @@ class AgentRuntime:
             raise ActionConflict("저장된 승인 중단이 없습니다.")
         if saved.values:
             graph_input = None
+            if self.check_findings:
+                # 조회 도중의 체크포인트도 새 접수로 간주하지 않는다.
+                self.check_findings.can_offer_inquiry = None
             if self.memory is not None:
                 self.memory.restore(saved.values["memory_evidence"], trace.task.scope)
             elif "memory_evidence" in saved.values:
@@ -1030,6 +1034,74 @@ class AgentRuntime:
         trace.raise_if_stopped()
         return HumanMessage("서버가 대조한 사실입니다. " + review.hint)
 
+    def _inquiry_request(self, state: AgentState, trace: RunTrace) -> dict | None:
+        """이번 접수에서 직접 요청한 두 조회의 응답만 단일 문의 제안으로 잇는다."""
+        findings = self.check_findings
+        if (
+            not findings
+            or not findings.can_offer_inquiry
+            or not self.check_selection
+            or self.check_execution
+            or not self.routes
+            or not self.routes.automatic
+            or trace.recovering
+            or trace.restoring_decision
+            or trace.model_calls
+            or state["model_calls"]
+            or trace.tool_calls != state["tool_calls"]
+            or state.get("completion_review")
+            or state.get("requested")
+            or state.get("question_count")
+            or state.get("failure")
+            or not self.check_ready
+            or not self.check_ready()
+        ):
+            return None
+
+        messages = state["messages"]
+        if not state["tool_calls"] and len(messages) == 2:
+            if not self._followup_budget(state, trace, tools=3):
+                return None
+            calls = [
+                ToolCall(name=name, args={}, id=str(uuid4()), type="tool_call")
+                for name in ("inspect_booking", "check_availability")
+            ]
+            self._inquiry_reads = calls
+        else:
+            reads, self._inquiry_reads = self._inquiry_reads, None
+            if (
+                not reads
+                or state["tool_calls"] != 2
+                or len(messages) != 5
+                or not isinstance(messages[2], AIMessage)
+                or messages[2].tool_calls != reads
+                or not all(
+                    isinstance(result, ToolMessage)
+                    and result.status == "success"
+                    and result.tool_call_id == call["id"]
+                    and result.name == call["name"]
+                    for result, call in zip(messages[3:], reads, strict=True)
+                )
+                or not self._followup_budget(state, trace)
+                or not findings.can_offer_inquiry()
+            ):
+                return None
+            calls = [
+                ToolCall(
+                    name="propose_booking",
+                    args={"option": "inquire_only"},
+                    id=str(uuid4()),
+                    type="tool_call",
+                )
+            ]
+
+        count = state["tool_calls"] + len(calls)
+        if self._tool_call_error(calls, state["model_calls"], count):
+            return None
+        self._check_model_deadline()
+        # AIMessage는 ToolNode와 승인 중단이 쓰는 호출 봉투다. 모델 응답이나 권한은 만들지 않는다.
+        return {"messages": [AIMessage(content="", tool_calls=calls)], "tool_calls": count}
+
     async def _reason(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
         """첫 호출에는 질문을, 이후에는 도구 결과까지 포함한 대화를 모델에 보낸다."""
         runtime.context.raise_if_stopped()
@@ -1043,6 +1115,8 @@ class AgentRuntime:
 
         execution = self.check_execution
         pending = state.get("completion_review")
+        if request := self._inquiry_request(state, runtime.context):
+            return runtime.context.with_progress(request)
         if (
             isinstance(execution, CheckExecution)
             and self.routes
@@ -1187,7 +1261,7 @@ class AgentRuntime:
         return runtime.context.with_progress(update)
 
     def _route(self, state: AgentState) -> Literal["call", "ask", "clarify", "review", "stop"]:
-        """모델이 도구를 요청한 경우에만 이동한다. 승인이 필요하면 먼저 승인안을 만든다."""
+        """도구 요청은 같은 경로로 처리한다. 승인이 필요하면 먼저 승인안을 만든다."""
         finish = (
             "review"
             if self.check_review
