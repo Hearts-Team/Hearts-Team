@@ -10,8 +10,11 @@ from uuid import uuid4
 import pytest
 from fastapi import HTTPException
 
+from app import deploy_check
 from app.contracts import ApprovalStatus
+from app.core.database import booking_database
 from app.integration.connectors.kat import CallSpec, Receipt
+from app.interaction import phone
 from app.interaction.phone import PhoneService, phone_tool
 from app.runtime import checkpoint, runs
 from tools.memory_lab import db
@@ -428,6 +431,116 @@ def test_expiry_while_queued_does_not_start_model(storage, monkeypatch, outage):
             model.ainvoke.assert_not_awaited()
             await sweep(s, job.id)
             assert not any(await counts(s, job.id))
+
+    asyncio.run(scenario())
+
+
+@pytest.fixture
+def report_engine(storage, monkeypatch):
+    # 같은 시험 DB에 다른 실행이 남아 있어도 이 통화들만 관찰한다.
+    monkeypatch.setattr(phone, "CALLS", (f"phone_test_{uuid4().hex}",))
+    monkeypatch.setattr(deploy_check, "_REPORT_WAIT_SECONDS", 0)
+    engine = booking_database()
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+def test_api_swap_waits_for_durable_phone_report_without_redial(
+    storage, report_engine, monkeypatch
+):
+    client = Mock()
+    client.setup = AsyncMock(return_value=(1, 2, 3))
+    receipt = Receipt(requestId=uuid4(), status="IN_PROGRESS")
+    client.make_phone_call = AsyncMock(return_value=receipt)
+    owner = new_scope()
+
+    async def scenario():
+        async with storage() as s:
+            service = PhoneService(client)
+            await service.restore(s.store)
+            spec = CallSpec(phone_number="020000000", objective="시험")
+            draft = await service.prepare(owner, spec)
+            call = service.owned(owner, draft.id)
+            deploy_check._wait_for_phone_reports(report_engine)
+            await service.decide(call, True)
+            before = await s.store.aget(phone.CALLS, str(draft.id))
+            with pytest.raises(TimeoutError):
+                deploy_check._wait_for_phone_reports(report_engine)
+            after = await s.store.aget(phone.CALLS, str(draft.id))
+            assert after.updated_at == before.updated_at and after.value == before.value
+            report = phone.Report(operationId=draft.id, outcome="ANSWERED", summary="확인")
+            loop = asyncio.get_running_loop()
+            waits = []
+
+            def receive(seconds):
+                assert not waits
+                waits.append(seconds)
+                write = service._save_report(call, report, "history", None)
+                asyncio.run_coroutine_threadsafe(write, loop).result(timeout=5)
+
+            monkeypatch.setattr(deploy_check, "sleep", receive)
+            monkeypatch.setattr(deploy_check, "_REPORT_WAIT_SECONDS", 60)
+            await asyncio.to_thread(deploy_check._wait_for_phone_reports, report_engine)
+            assert waits == [2]
+            client.make_phone_call.assert_awaited_once()
+            client.get_call_status.assert_not_called()
+            await s.store.adelete(phone.CALLS, str(draft.id))
+
+    asyncio.run(scenario())
+
+
+def test_api_swap_bounds_late_report_grace_and_excludes_inactive_calls(
+    storage, report_engine, monkeypatch
+):
+    namespace = phone.CALLS
+
+    async def scenario():
+        async with storage() as s:
+            pending = {"approval": {"status": "consumed"}, "report": None}
+            key = str(uuid4())
+
+            async def save(**fields):
+                await s.store.aput(namespace, key, pending | fields)
+
+            await save(agent=None, error="setup failed")
+            deploy_check._wait_for_phone_reports(report_engine)
+            await save(agent=1, error="lost acknowledgement")
+            with pytest.raises(TimeoutError):
+                deploy_check._wait_for_phone_reports(report_engine)
+            async with s.store.conn.connection() as conn:
+                await conn.execute(
+                    "UPDATE store SET updated_at=now()-interval '6 minutes' "
+                    "WHERE prefix=%s AND key=%s",
+                    (namespace[0], key),
+                )
+            deploy_check._wait_for_phone_reports(report_engine)
+            await save(receipt={"status": "IN_PROGRESS"})
+            async with s.store.conn.connection() as conn:
+                await conn.execute(
+                    "UPDATE store SET expires_at=now() WHERE prefix=%s AND key=%s",
+                    (namespace[0], key),
+                )
+            deploy_check._wait_for_phone_reports(report_engine)
+            await save(receipt={"status": "BUSY"})
+            deploy_check._wait_for_phone_reports(report_engine)
+            await save(receipt={"status": "COMPLETED"})
+            with pytest.raises(TimeoutError):
+                deploy_check._wait_for_phone_reports(report_engine)
+
+            # 새로 종료된 통화의 시각은 그대로 두고 검사 시계만 진행한다.
+            waits = []
+            monkeypatch.setattr(deploy_check, "monotonic", lambda: sum(waits))
+            monkeypatch.setattr(deploy_check, "sleep", waits.append)
+            monkeypatch.setattr(deploy_check, "_REPORT_WAIT_SECONDS", 60)
+            deploy_check._wait_for_phone_reports(report_engine)
+            assert sum(waits) == phone.RESULT_GRACE_SECONDS
+            # 조회가 전체 기한을 넘기면 종료 보고 유예가 지났어도 교체하지 않는다.
+            monkeypatch.setattr(deploy_check, "sleep", lambda seconds: waits.append(61))
+            with pytest.raises(TimeoutError):
+                deploy_check._wait_for_phone_reports(report_engine)
+            await s.store.adelete(namespace, key)
 
     asyncio.run(scenario())
 

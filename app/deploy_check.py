@@ -1,6 +1,7 @@
 """공용 API 교체 직전에 한 번 실행한다. 서버를 띄우거나 실행을 복원하지 않는다."""
 
 import os
+from time import monotonic, sleep
 
 import sqlalchemy as sa
 
@@ -25,6 +26,64 @@ def check_key_database() -> None:
         engine.dispose()
 
 
+# SSM의 전체 제한은 360초다. 대기가 길어지면 다음 배포로 미루고 기존 API를 유지한다.
+_REPORT_WAIT_SECONDS = 60
+
+
+def _wait_for_phone_reports(engine: sa.Engine) -> None:
+    if not sa.inspect(engine).has_table("store", schema="runtime"):
+        return  # 최초 기동 전에는 Runtime이 아직 표를 만들지 않았다.
+
+    from app.interaction.phone import CALL_WAIT_SECONDS, CALLS, FINAL, RESULT_GRACE_SECONDS
+
+    # 발신 직전부터 접수 응답 유실까지 포함한다. 번호, 통화 ID, 보고 본문은 가져오지 않는다.
+    pending = sa.text("""
+        SELECT bool_or(coalesce(value->'receipt'->>'status', '') <> 'COMPLETED')
+        FROM runtime.store
+        WHERE prefix = :prefix
+          AND (expires_at IS NULL OR expires_at > statement_timestamp())
+          AND updated_at > statement_timestamp() - make_interval(secs => :seconds)
+          AND value->'approval'->>'status' = 'consumed'
+          AND nullif(value->'report', 'null'::jsonb) IS NULL
+          AND (value->>'agent' IS NOT NULL OR value->>'error' IS NULL)
+          AND (
+              coalesce(value->'receipt'->>'status', '') <> ALL(:final)
+              OR (value->'receipt'->>'status' = 'COMPLETED'
+                  AND updated_at > statement_timestamp() - make_interval(secs => :grace))
+          )
+    """)
+    params = {
+        "prefix": CALLS[0],
+        "seconds": CALL_WAIT_SECONDS,
+        "final": list(FINAL),
+        "grace": RESULT_GRACE_SECONDS,
+    }
+    deadline = grace_until = None
+    while True:
+        with engine.connect() as conn:
+            active = conn.scalar(pending, params)
+        now = monotonic()
+        if deadline is not None and now > deadline:
+            raise TimeoutError
+        if active is None:  # 대기할 통화가 없다.
+            return
+        if deadline is None:
+            deadline = now + _REPORT_WAIT_SECONDS
+        remaining = deadline - now
+        if active:
+            grace_until = None
+        else:
+            # 종료된 예약 문의만 남았다면 재조회로 updated_at이 갱신돼도 한 번만 기다린다.
+            if grace_until is None:
+                grace_until = now + RESULT_GRACE_SECONDS
+            if now >= grace_until:
+                return
+            remaining = min(remaining, grace_until - now)
+        if remaining <= 0:
+            raise TimeoutError
+        sleep(min(2, remaining))
+
+
 def main() -> None:
     mode = os.getenv("PLAYGROUND_MODE", "off")
     if mode == "off":
@@ -40,14 +99,16 @@ def main() -> None:
         engine = booking_database()
         try:
             BookingStore(engine).check_setup()
+            stage = "budget_config"
+            settings = QuotaSettings.load(require_path=True)
+            stage = "budget_ledger"
+            check_budget_ledger(settings.path)
+            stage = "usage_ledger"
+            UsageLedger().check_writable()
+            stage = "phone_reports"
+            _wait_for_phone_reports(engine)
         finally:
             engine.dispose()
-        stage = "budget_config"
-        settings = QuotaSettings.load(require_path=True)
-        stage = "budget_ledger"
-        check_budget_ledger(settings.path)
-        stage = "usage_ledger"
-        UsageLedger().check_writable()
     except Exception:
         raise SystemExit(f"DEPLOY_CHECK_FAILED {stage}") from None
     print("DEPLOY_CHECK_OK key_database booking_database budget_ledger usage_ledger")
