@@ -5,6 +5,7 @@ import os
 import time
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -171,6 +172,11 @@ def _plan(client, owner, title, *, deadline=False, conflict=True, phone=NUMBER, 
     return uri, plan, saved
 
 
+def _korean(stamp):
+    """KAT의 보고에 적는 한국 시각. 화면에 보여 준 UTC 시각과 같은 순간이다."""
+    return datetime.fromisoformat(stamp).astimezone(ZoneInfo("Asia/Seoul")).isoformat()
+
+
 def _device(client, owner, token=TOKEN):
     device = str(uuid4())
     client.put(
@@ -314,7 +320,7 @@ def test_shared_inquiry_from_notification_to_recovered_result(
             begin, end = interval.split(" ~ ")
             assert datetime.fromisoformat(begin) == datetime.fromisoformat(window["start"])
             assert datetime.fromisoformat(end) == datetime.fromisoformat(window["end"])
-        slot = approval["allowed_windows"][-1]["start"]
+        slot = _korean(approval["allowed_windows"][-1]["start"])
         report = {"operationId": operation, "outcome": "ANSWERED", "alternatives": [slot]}
         for _ in range(2):
             assert client.post("/kat/result", headers=headers, json=report).status_code == 200

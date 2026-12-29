@@ -192,7 +192,7 @@ def inquiry_config(settings: KatSettings) -> tuple[dict, dict]:
         alternatives={
             "type": "array",
             "items": {"type": "string"},
-            "description": "안내받은 가능 시각만 시간대 포함 ISO 8601로 최대 8개. 없으면 빈 배열.",
+            "description": "안내받은 가능 시각만 한국 시간 ISO 8601로 최대 8개. 없으면 빈 배열.",
         },
     )
     return config, tool
