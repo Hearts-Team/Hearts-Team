@@ -703,6 +703,9 @@ def test_another_booking_avoids_only_the_confirmed_slot(told_end):
 
     async def scenario():
         scope = case.scene.scope
+        opened, restored = offered_to(scope), offered_to(scope)
+        assert (await opened.assess(scope, wanted(0, 0.5))).status == "supported"
+        restored.restored = True
         async with case.dialled() as (record, send):
             end = (case.start + timedelta(hours=1)).isoformat() if told_end else ""
             assert await send(case.body(end=end)) == 200
@@ -715,6 +718,10 @@ def test_another_booking_avoids_only_the_confirmed_slot(told_end):
             ):
                 support = await offered_to(scope).assess(scope, slot)
                 assert (support.status == "supported") == free
+            # 먼저 보여 준 확정은 거두지 않는다. 서버가 재시작해 다시 읽은 화면도 같다.
+            for phone in (opened, restored):
+                support = await phone.assess(scope, wanted(0, 0.5))
+                assert support.status == "supported"
             # 다른 사용자의 예약은 상관없다.
             stranger = scope.model_copy(update={"user_id": uuid4()})
             support = await offered_to(stranger).assess(stranger, wanted(0, 0.5))

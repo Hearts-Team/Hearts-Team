@@ -225,6 +225,9 @@ class KatBookingPhone:
         )
         self.now = now
         self._bindings: dict[UUID, _Binding] = {}
+        # 지원한다고 답해 승인 화면에 보여 준 요청. 재시작 전에 보여 준 것은 목록에 없다.
+        self._offered: set[CallRequirements] = set()
+        self.restored = False
 
     def _tag(self, number: str) -> bytes:
         return hmac.digest(self._key, number.encode(), "sha256")
@@ -233,11 +236,12 @@ class KatBookingPhone:
         numbers = self.service.client.settings.confirm_numbers if self.service else ()
         return bool(self._contacts) and self._contacts <= {self._tag(n) for n in numbers}
 
-    def _maybe_booked(self, req: CallRequirements) -> bool:
+    def _maybe_booked(self, req: CallRequirements, *, others: bool) -> bool:
         """다른 제안에서 건 확정 전화가 같은 예약이나 같은 시간을 이미 잡았을 수 있는지 확인한다.
 
         일정 글을 고치면 새 제안이 생겨 같은 예약을 두 번 잡을 수 있다. 다른 예약이어도 새로 잡은
         시각은 일정에 적지 않아 빈 시간으로 보인다. 통화 기록이 남아 있는 동안만 알 수 있다.
+        others가 거짓이면 다른 예약은 보지 않는다.
         """
         for call in self.service.calls.values():
             action = call.approval.action
@@ -252,7 +256,7 @@ class KatBookingPhone:
             if old.service_ref == req.service_ref:
                 if old.contact_ref == req.contact_ref:
                     continue
-            elif not _may_take(call, old, req.windows):
+            elif not others or not _may_take(call, old, req.windows):
                 continue
             if call.report:
                 # 통화가 끊겼어도 확정했다는 보고가 있으면 예약됐을 수 있다.
@@ -264,6 +268,17 @@ class KatBookingPhone:
         return False
 
     async def assess(self, scope: Scope, requirements: CallRequirements) -> CallSupport:
+        # 열린 승인 화면은 다른 예약의 통화 때문에 닫지 않는다. 그 전화가 성사되지 않으면 이 화면으로
+        # 처리할 수 있어야 한다. 시간이 겹치는지는 발신 직전에 다시 본다.
+        shown = self.restored or requirements in self._offered
+        support = self._support(scope, requirements, others=not shown)
+        if support.status == "supported":
+            self._offered.add(requirements)
+        return support
+
+    def _support(
+        self, scope: Scope, requirements: CallRequirements, *, others: bool
+    ) -> CallSupport:
         if scope != self.owner:
             raise ResourceReadError("not_found")
         settings = self.service.client.settings if self.service else None
@@ -274,7 +289,9 @@ class KatBookingPhone:
             and settings
             and settings.result_url
             and settings.result_secret
-            and (not confirm or (self._can_confirm() and not self._maybe_booked(req)))
+            and (
+                not confirm or (self._can_confirm() and not self._maybe_booked(req, others=others))
+            )
             and not req.disclosure_fields
             and len(_conditions(req)) <= 600
         ):
@@ -362,8 +379,10 @@ class KatBookingPhone:
         del self._bindings[action.operation_id]
         action = binding.approval.action
         req = ApprovedCall.model_validate(action.arguments).requirements
-        support = await self.assess(self.owner, req)
+        support = self._support(self.owner, req, others=True)
         if not support.recheck:
+            # 전화하지 못한 제안을 다시 확인하면, 그때 가능한 선택만 보여 준다.
+            self._offered.discard(req)
             return _result(action, blocked="unsupported")
         if gate.send_before != req.dial_before:
             return _result(action, blocked="denied")
