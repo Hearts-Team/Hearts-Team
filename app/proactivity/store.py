@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from threading import Lock
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -20,6 +21,8 @@ from app.contracts.proactivity import ConflictRef, HoldReason, HoldStatus, Propo
 
 from .columns import UtcDateTime
 
+# 순번을 기억할 기기 수. 넘으면 가장 오래전에 요청한 기기부터 잊는다.
+_MAX_ORDERS = 10_000
 # 표를 바꾸면 migrations/에 리비전을 추가한다. inbox.py의 표는 마이그레이션이 없어 따로 둔다.
 metadata = sa.MetaData()
 devices = sa.Table(
@@ -213,12 +216,18 @@ def _record(row) -> ProposalRecord:
     )
 
 
+class OutdatedRequest(Exception):
+    """같은 기기가 더 나중에 보낸 등록이나 해제를 이미 처리했다."""
+
+
 class Store:
     """오류 없이 끝난 저장은 서버가 꺼져도 남는다. 오류가 나면 그 호출은 아무것도 저장하지 않는다."""
 
     def __init__(self, engine: sa.Engine, now: Callable[[], datetime] = lambda: datetime.now(UTC)):
         self._engine = engine
         self._now = now
+        self._orders: dict[UUID, tuple[int, bool]] = {}
+        self._ordering = Lock()
 
     def register_device(
         self, scope: Scope, device_id: UUID, registration: DeviceRegistration
@@ -226,12 +235,13 @@ class Store:
         """이미 있는 기기면 최신 정보로 바꾼다.
 
         주인도 함께 바꾼다. 토큰만 바꾸면 같은 휴대폰에 새로 로그인한 사람이 이전 사람의 알림을 받는다.
+        로그아웃보다 먼저 보낸 등록이 늦게 도착했으면 OutdatedRequest를 낸다.
         """
         values = _owner(scope) | {
             "platform": registration.platform,
             "push_token": registration.push_token,
         }
-        with self._engine.begin() as conn:
+        with self._in_order(device_id, registration.sequence), self._engine.begin() as conn:
             # 앱 재설치 뒤 토큰만 같아도 이전 설치·소유자에게 같은 푸시를 보내지 않는다.
             if registration.push_token:
                 if conn.dialect.name == "postgresql":
@@ -250,10 +260,11 @@ class Store:
                 .on_conflict_do_update(index_elements=[devices.c.device_id], set_=values)
             )
 
-    def unregister_device(self, scope: Scope, device_id: UUID) -> bool:
+    def unregister_device(self, scope: Scope, device_id: UUID, sequence: int | None = None) -> bool:
         """토큰까지 지운다. 본인의 기기가 아니거나 이미 없으면 False를 돌려준다."""
         mine = sa.and_(_owned(devices, scope), devices.c.device_id == device_id)
-        with self._engine.begin() as conn:
+        order = self._in_order(device_id, sequence, removing=True)
+        with order, self._engine.begin() as conn:
             return conn.execute(devices.delete().where(mine)).rowcount == 1
 
     def devices(self, scope: Scope) -> list[Device]:
@@ -412,6 +423,31 @@ class Store:
         )
         with self._engine.begin() as conn:
             return conn.execute(change.values(sent_at=self._now())).rowcount == 1
+
+    @contextmanager
+    def _in_order(
+        self, device_id: UUID, sequence: int | None, *, removing: bool = False
+    ) -> Iterator[None]:
+        """나중에 보낸 요청을 처리했으면 먼저 보낸 요청을 막는다. 순번이 없는 요청은 막지 않는다.
+
+        해제하면 기기의 행이 없어지므로 순번은 메모리에 둔다. 서버를 다시 켜면 잊으므로, 켜기 전에
+        해제한 기기의 옛 등록이 켠 뒤에 도착하면 막지 못한다. 서버가 한 프로세스일 때만 맞다.
+        """
+        if sequence is None:
+            yield
+            return
+        # 비교하고 저장하는 사이에 같은 기기의 다른 요청이 끼어들지 못한다.
+        with self._ordering:
+            # 순번이 같으면 해제를 나중 요청으로 본다.
+            order = (sequence, removing)
+            if order < self._orders.get(device_id, order):
+                raise OutdatedRequest
+            yield
+            # 저장하지 못한 요청은 기억하지 않는다.
+            self._orders.pop(device_id, None)
+            self._orders[device_id] = order
+            if len(self._orders) > _MAX_ORDERS:
+                del self._orders[next(iter(self._orders))]
 
     @contextmanager
     def _turn(self, scope: Scope) -> Iterator[sa.Connection]:

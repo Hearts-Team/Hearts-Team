@@ -11,7 +11,8 @@ from alembic.config import Config
 
 from app.contracts import DeviceRegistration, Proposal, PushNotification, Scope
 from app.contracts.proactivity import ConflictRef
-from app.proactivity.store import StoredPush, proposals
+from app.proactivity import store as store_module
+from app.proactivity.store import OutdatedRequest, StoredPush, proposals
 
 from .conftest import NOW
 
@@ -19,8 +20,8 @@ ME = Scope(user_id=uuid4(), assistant_id=uuid4())
 OTHER = Scope(user_id=uuid4(), assistant_id=uuid4())
 
 
-def phone(token="token-1", platform="android"):
-    return DeviceRegistration(platform=platform, push_token=token)
+def phone(token="token-1", platform="android", sequence=None):
+    return DeviceRegistration(platform=platform, push_token=token, sequence=sequence)
 
 
 def proposal(kind="schedule_conflict", hours=1):
@@ -78,6 +79,89 @@ def test_unregistering_removes_only_my_device(open_store):
     assert store.unregister_device(ME, device_id)
     assert store.devices(ME) == []
     assert not store.unregister_device(ME, device_id)
+
+
+def test_registration_sent_before_logout_does_not_revive_the_phone(open_store):
+    store, device_id = open_store(), uuid4()
+    store.register_device(ME, device_id, phone(sequence=1))
+    # 2번 등록보다 3번 해제가 먼저 도착했다.
+    assert store.unregister_device(ME, device_id, 3)
+    for late in (1, 2, 3):
+        with pytest.raises(OutdatedRequest):
+            store.register_device(ME, device_id, phone(sequence=late))
+    assert store.devices(ME) == []
+    # 같은 휴대폰에 다른 사람이 새로 로그인하면 등록되고, 앞사람의 늦은 요청은 건드리지 못한다.
+    store.register_device(OTHER, device_id, phone(sequence=4))
+    with pytest.raises(OutdatedRequest):
+        store.register_device(ME, device_id, phone(sequence=2))
+    with pytest.raises(OutdatedRequest):
+        store.unregister_device(OTHER, device_id, 3)
+    assert store.devices(ME) == []
+    assert [device.device_id for device in store.devices(OTHER)] == [device_id]
+    # 응답을 받지 못해 같은 요청을 다시 보내도 된다. 다른 기기의 순번과는 관계없다.
+    store.register_device(OTHER, device_id, phone(sequence=4))
+    store.register_device(ME, uuid4(), phone("tablet", sequence=1))
+    assert len(store.devices(ME)) == 1
+
+
+def test_logout_before_the_first_registration_arrives(open_store):
+    store, device_id = open_store(), uuid4()
+    assert not store.unregister_device(ME, device_id, 2)
+    with pytest.raises(OutdatedRequest):
+        store.register_device(ME, device_id, phone(sequence=1))
+    # 다시 켜면 순번을 잊지만 새 로그인은 막지 않는다.
+    again = open_store()
+    again.register_device(ME, device_id, phone(sequence=3))
+    assert len(again.devices(ME)) == 1
+
+
+def test_requests_without_a_sequence_are_applied_as_they_arrive(open_store):
+    store, device_id = open_store(), uuid4()
+    store.register_device(ME, device_id, phone(sequence=1))
+    assert store.unregister_device(ME, device_id, 2)
+    store.register_device(ME, device_id, phone())
+    assert len(store.devices(ME)) == 1
+    assert store.unregister_device(ME, device_id)
+
+
+def test_logout_wins_when_both_arrive_together(open_store):
+    store = open_store()
+
+    def register(device_id):
+        try:
+            store.register_device(ME, device_id, phone(str(device_id), sequence=1))
+        except OutdatedRequest:
+            pass
+
+    with ThreadPoolExecutor(8) as pool:
+        for device_id in [uuid4() for _ in range(20)]:
+            pool.submit(register, device_id)
+            pool.submit(store.unregister_device, ME, device_id, 2)
+    assert store.devices(ME) == []
+
+
+def test_failed_request_can_be_sent_again(open_store):
+    store, device_id = open_store(), uuid4()
+    store.register_device(ME, device_id, phone(sequence=1))
+
+    def fail(_):
+        raise sa.exc.SQLAlchemyError("저장 중단")
+
+    sa.event.listen(store._engine, "commit", fail, once=True)
+    with pytest.raises(sa.exc.SQLAlchemyError, match="저장 중단"):
+        store.unregister_device(ME, device_id, 2)
+    assert store._orders == {device_id: (1, False)}
+    assert store.unregister_device(ME, device_id, 2)
+    assert store.devices(ME) == []
+
+
+def test_sequences_of_the_oldest_devices_are_forgotten(open_store, monkeypatch):
+    monkeypatch.setattr(store_module, "_MAX_ORDERS", 2)
+    store = open_store()
+    old, kept, new = uuid4(), uuid4(), uuid4()
+    for device_id, sequence in ((old, 1), (kept, 1), (old, 2), (new, 1)):
+        store.unregister_device(ME, device_id, sequence)
+    assert list(store._orders) == [old, new]
 
 
 def test_a_proposal_is_saved_with_its_push(open_store):

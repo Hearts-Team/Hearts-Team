@@ -12,7 +12,7 @@ from uuid import UUID, uuid5
 from weakref import WeakValueDictionary
 
 import sqlalchemy as sa
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from psycopg import Error as PsycopgError
 from pydantic import BaseModel
 
@@ -27,6 +27,7 @@ from app.contracts import (
 )
 from app.contracts.agenda import AgendaEntry
 from app.contracts.booking import TargetRefs
+from app.contracts.notification import DeviceSequence
 from app.contracts.operations import ResourceReadError
 from app.core.config import (
     BedrockConfig,
@@ -40,6 +41,7 @@ from app.core.database import booking_database
 from app.integration.agenda import Agenda, account_id
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
 from app.proactivity.reasoning import Proposals
+from app.proactivity.store import OutdatedRequest
 from app.runtime.check_delivery import DeliveryProviders
 from app.runtime.check_execution import ExecutionProviders
 from app.runtime.check_registry import ProposalRegistry
@@ -425,7 +427,7 @@ router = APIRouter(
     tags=["예약 문의"],
     responses={
         404: {"description": "등록된 기기 또는 일정·제안이 없음"},
-        409: {"description": "원본 변경 또는 요청 ID 충돌"},
+        409: {"description": "원본 변경, 요청 ID 충돌 또는 더 최근의 기기 요청을 처리함"},
         503: {"description": "예약 데이터 저장소 확인 실패"},
     },
 )
@@ -436,6 +438,8 @@ async def _service(request: Request):
         raise HTTPException(503, "예약 저장소를 확인할 수 없습니다.")
     try:
         yield request.state.booking
+    except OutdatedRequest:
+        raise HTTPException(409, "이 기기의 더 최근 요청을 이미 처리했습니다.") from None
     except ResourceReadError as exc:
         if exc.code in ("not_found", "revoked"):
             raise HTTPException(404, "기기 또는 일정·제안을 확인하세요.") from None
@@ -462,8 +466,17 @@ async def register(request: Request, booking: Service, device_id: UUID, body: De
 
 
 @router.delete("/devices/{device_id}", status_code=204, summary="내 기기 등록 해제")
-async def unregister(request: Request, booking: Service, device_id: UUID):
-    await asyncio.to_thread(booking.store.unregister_device, request.state.scope, device_id)
+async def unregister(
+    request: Request,
+    booking: Service,
+    device_id: UUID,
+    sequence: Annotated[
+        DeviceSequence | None, Query(description="등록할 때 보내는 sequence와 이어지는 순번")
+    ] = None,
+):
+    await asyncio.to_thread(
+        booking.store.unregister_device, request.state.scope, device_id, sequence
+    )
 
 
 @router.post("/notifications", status_code=202, summary="등록한 일정·마감에 관한 알림 접수")

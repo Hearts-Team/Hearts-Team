@@ -687,6 +687,36 @@ def test_without_token_and_later_review_after_restart(proxy, live, monkeypatch):
 
 
 @pytest.mark.runtime_db
+def test_late_registration_does_not_undo_logout(proxy, live):
+    with shared_client(proxy) as client:
+        owner, other = ({"X-API-Key": issue(client, uuid4().hex)["api_key"]} for _ in range(2))
+        uri = f"/api/devices/{uuid4()}"
+
+        def register(headers, **values):
+            body = {"platform": "ios", "push_token": TOKEN} | values
+            return client.put(uri, headers=headers, json=body).status_code
+
+        def registered():
+            store = client.app_state["booking"].store
+            return [len(store.devices(scope)) for scope in live[0].owners]
+
+        assert register(owner, sequence=1) == 204
+        assert client.delete(uri + "?sequence=3", headers=owner).status_code == 204
+        assert register(owner, sequence=2) == 409
+        assert registered() == [0]
+        assert register(other, sequence=4) == 204
+        assert client.delete(uri + "?sequence=3", headers=owner).status_code == 409
+        assert sorted(registered()) == [0, 1]
+        for wrong in (0, 2**53):
+            assert register(other, sequence=wrong) == 422
+            assert client.delete(f"{uri}?sequence={wrong}", headers=other).status_code == 422
+        # 순번을 보내지 않는 앱은 도착한 순서대로 처리한다.
+        assert client.delete(uri, headers=other).status_code == 204
+        assert register(owner) == 204
+        assert sorted(registered()) == [0, 1]
+
+
+@pytest.mark.runtime_db
 def test_same_request_and_title_deliver_only_to_own_devices(proxy, live):
     sink, kat = live
     with shared_client(proxy) as client:
