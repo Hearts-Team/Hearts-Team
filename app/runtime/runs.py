@@ -115,8 +115,8 @@ from .proposal_source import ResolvedProblem
 from .routing import calculate, greeting_reply
 from .state import Mode, RunProgress
 from .trace import RunTrace
-from .venue_tools import RULES as VENUE_RULES
 from .venue_tools import CHOICE_RULES, VenueTools, event_ref, review_choice
+from .venue_tools import RULES as VENUE_RULES
 
 if TYPE_CHECKING:
     from .check_decision import DecisionSubmission
