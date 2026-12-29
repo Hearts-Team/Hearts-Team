@@ -134,8 +134,8 @@ async def _match(
                 raise HTTPException(
                     422, "일정을 구분할 수 없습니다. calendar_event_id를 지정하세요."
                 )
-            hour = item.window is not None
-            sure = may_mean(at, body.excerpt, body.occurred_at, hour=hour)
+            # 마감만 적어 둔 일이어도 다른 시각이 적혀 있으면 예약한 시각을 알리는 글일 수 있다.
+            sure = may_mean(at, body.excerpt, body.occurred_at, hour=True)
             (matches if sure else unsure).append(item)
             titles.append(title)
     return matches, unsure
