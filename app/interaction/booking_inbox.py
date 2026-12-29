@@ -13,11 +13,10 @@ from app.contracts import (
     BookingDecision,
     Clarification,
     ClarificationAnswer,
-    Proposal,
     ProposalCheck,
     Scope,
 )
-from app.contracts.inbox import Button, Card, Command
+from app.contracts.inbox import Button, Card, Command, ContactRequest
 from app.contracts.operations import ResourceReadError
 from app.runtime import router as runtime
 from app.runtime.checks import booking_objective
@@ -42,7 +41,7 @@ def _stale() -> HTTPException:
     return HTTPException(409, "제안이나 승인 조건이 바뀌었어요. 다시 확인해 주세요.")
 
 
-async def _offers(request: Request) -> list[Proposal]:
+async def _offers(request: Request) -> list[booking.ProposalView]:
     try:
         offers = await booking.proposals(request, request.state.booking)
     except (ResourceReadError, SQLAlchemyError, DatabaseError, TimeoutError):
@@ -54,21 +53,25 @@ async def _offers(request: Request) -> list[Proposal]:
     return [item for item in offers if item.proposal_id not in started]
 
 
-def _offer(scope: Scope, proposal: Proposal, ready: bool) -> Card:
+def _offer(scope: Scope, proposal: booking.ProposalView, ready: bool) -> Card:
+    actions = []
+    contact = None
+    if not ready:
+        hint = "지금은 전화 문의를 사용할 수 없어요. 예약처에 직접 문의해 주세요."
+    elif needed := proposal.inquiry_needed:
+        hint = "문의처와 희망 시간을 먼저 등록해 주세요. 전화는 따로 승인해야 해요."
+        contact = ContactRequest(proposal_id=proposal.proposal_id, **needed.model_dump())
+    else:
+        hint = "먼저 일정과 문의 조건만 확인해요. 전화는 따로 승인해야 해요."
+        actions.append(Button(action="booking_check", label="문의 조건 확인", style="primary"))
     return Card(
         id=_id(scope, proposal.proposal_id, "offer"),
         kind="booking",
         title="일정이 겹쳐요" if proposal.kind == "schedule_conflict" else "마감이 다가와요",
         message=proposal.message,
-        details=[
-            f"확인 기한(한국 시간): {_time(proposal.expires_at)}",
-            "먼저 일정과 문의 조건만 확인해요. 전화는 따로 승인해야 해요."
-            if ready
-            else "지금은 전화 문의를 사용할 수 없어요. 예약처에 직접 문의해 주세요.",
-        ],
-        actions=[Button(action="booking_check", label="문의 조건 확인", style="primary")]
-        if ready
-        else [],
+        details=[f"확인 기한(한국 시간): {_time(proposal.expires_at)}", hint],
+        actions=actions,
+        inquiry_needed=contact,
     )
 
 
@@ -281,6 +284,8 @@ async def act(request: Request, command: Command) -> None:
             raise _stale()
         for item in await _offers(request):
             if command.target_id == _id(scope, item.proposal_id, "offer"):
+                if item.inquiry_needed:
+                    raise _stale()
                 await runtime.check_proposal(
                     item.proposal_id, ProposalCheck(request_id=command.request_id), request, v2=True
                 )

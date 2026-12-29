@@ -6,6 +6,7 @@ from uuid import UUID
 from pydantic import Field, StrictBool
 
 from ._base import Contract, NonBlank
+from .agenda import InquiryNeeded
 
 ActionName = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,71}$")]
 
@@ -21,6 +22,10 @@ class Button(Contract):
     style: Literal["primary", "secondary", "danger", "photo"] = "secondary"
 
 
+class ContactRequest(InquiryNeeded):
+    proposal_id: UUID
+
+
 class Card(Contract):
     id: UUID
     kind: Literal["booking", "delivery", "return", "call", "refund", "lab"]
@@ -28,6 +33,7 @@ class Card(Contract):
     message: NonBlank
     details: list[NonBlank] = Field(default_factory=list)
     actions: list[Button] = Field(default_factory=list)
+    inquiry_needed: ContactRequest | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class Page(Contract):

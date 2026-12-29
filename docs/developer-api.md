@@ -137,6 +137,7 @@ with hearts_client() as client:
 `GET /api/config`에 `inbox`가 있을 때만 요청합니다. 개인 API 키로 인증합니다. `lab`은 시험 상점과 예약처를 사용할 수 있는지, `live_model`은 실험 자료를 OpenAI로 전송하는지 나타냅니다. 공용 서버에서는 두 값이 모두 `false`입니다.
 
 - `GET /api/runs/inbox`: `cards`와 다음 조회까지의 초 `refresh_after`를 반환합니다. `null`이면 자동 조회하지 않습니다. 각 카드에는 `id`, `kind`, `title`, `message`, `details`와 `actions`가 있습니다. 버튼에는 `action`, `label`, `style`이 있습니다. 서버는 예약 제안, 추가 질문, 시간 문의 승인과 결과를 구분합니다.
+- 예약 카드에 `inquiry_needed`가 있으면 문의 조건 확인 버튼 대신 문의처와 희망 시간을 받습니다. `subject`, `starts_at`, `deadline`, `ends_at`은 [알림에서 읽은 내용](notification-contracts.md#등록하지-않은-일을-읽을-때)입니다. 카드 ID가 아닌 `inquiry_needed.proposal_id`로 `PUT /api/proposals/{proposal_id}`를 보내고 제안함을 다시 조회합니다. 저장은 전화 승인이 아닙니다.
 - `POST /api/runs/inbox/actions`: `request_id`(새 UUID), `target_id`(카드 ID), `action`(표시한 버튼 값)을 보냅니다. 신청서 검토는 신청 승인이 아니고, 문의 승인은 예약이나 일정 변경 승인이 아닙니다. 화면에 없던 선택지는 실행할 수 없습니다.
 - `POST /api/runs/inbox/photo`: [휴대폰 시험 서버](../tools/phone_lab/README.md)에서 `style=photo`일 때만 위 두 UUID와 `consent: true`, `image`(최대 43,008바이트 JPEG의 표준 Base64)를 보냅니다. 원본 파일, 위치, 글과 답장은 제외합니다. 일반 메시지에는 사진을 넣지 않습니다.
 

@@ -1,7 +1,7 @@
 """공용 서버의 실제 제안과 승인, 재기동 뒤의 문의 결과를 새 목록에서 확인한다."""
 
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -22,6 +22,7 @@ from .test_booking_inquiries import (
     _plan,
 )
 from .test_booking_inquiries import live as live
+from .test_notice_proposals import contact, judges, period, put_event, reads, soon, spoken
 
 pytestmark = pytest.mark.runtime_db
 _URL = "/api/runs/inbox"
@@ -175,6 +176,42 @@ def test_question_is_not_approval_or_arbitrary_model_text(proxy, live, api):
         _post(client, owner, question, "booking_checked")
         _wait(client, owner, "booking_decline")
         _post(client, owner, question, "booking_checked", 409)
+        assert not kat.events
+
+
+def test_unregistered_notice_requires_contact_before_checking(proxy, live, api, monkeypatch):
+    _, kat = live
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    at = soon(3)
+    with shared_client(proxy) as client:
+        _connect_kat(client, kat)
+        owner, other = _owner(client), _owner(client)
+        put_event(client, owner, "팀 회의", at - timedelta(minutes=10))
+        api[1].extend([reads("도예 수업", starts=at), judges()])
+        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업 예약입니다")
+        reply = client.post("/api/notifications", headers=owner, json=body).raise_for_status()
+        (pid,) = reply.json()["proposal_ids"]
+        (draft,) = _bookings(_page(client, owner))
+        need = draft["inquiry_needed"]
+        assert need["proposal_id"] == pid and need["subject"] == "도예 수업"
+        assert need["ends_at"] and datetime.fromisoformat(need["starts_at"]) == at
+        assert not draft["actions"] and "문의처" in " ".join(draft["details"])
+        assert not _bookings(_page(client, other))
+        _post(client, owner, draft, "booking_check", 409)
+
+        uri = f"/api/proposals/{pid}"
+        free = period(at + timedelta(hours=3))
+        body = contact(free, ends_at=(at + timedelta(hours=1)).isoformat())
+        assert client.put(uri, headers=other, json=body).status_code == 404
+        assert client.put(uri, headers=owner, json=contact(free)).status_code == 422
+        assert _bookings(_page(client, owner)) == [draft]
+        client.put(uri, headers=owner, json=body).raise_for_status()
+        (ready,) = _bookings(_page(client, owner))
+        assert "inquiry_needed" not in ready and _actions(ready) == {"booking_check"}
+        _post(client, owner, draft, "booking_check", 409)
+        _post(client, owner, ready, "booking_check")
+        _wait(client, owner, "booking_inquire_only")
         assert not kat.events
 
 

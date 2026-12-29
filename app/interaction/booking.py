@@ -18,7 +18,7 @@ from weakref import WeakValueDictionary
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, HTTPException, Request
 from psycopg import Error as PsycopgError
-from pydantic import AwareDatetime, BaseModel, Field
+from pydantic import BaseModel, Field
 
 from app.contracts import (
     CalendarSnapshot,
@@ -30,7 +30,7 @@ from app.contracts import (
     Scope,
     TimeWindow,
 )
-from app.contracts.agenda import AgendaEntry, AgendaWrite, ProposalInquiry
+from app.contracts.agenda import AgendaEntry, AgendaWrite, InquiryNeeded, ProposalInquiry
 from app.contracts.booking import TargetRefs
 from app.contracts.operations import ResourceReadError
 from app.core.config import (
@@ -81,15 +81,6 @@ _JUDGE_TIMEOUT = 25
 
 def now() -> datetime:
     return datetime.now(UTC)
-
-
-class InquiryNeeded(BaseModel):
-    """문의처를 물을 화면에 채워 둘 내용."""
-
-    subject: str
-    starts_at: AwareDatetime | None
-    deadline: AwareDatetime | None
-    ends_at: bool = Field(description="예약이 끝나는 시각도 받아야 하는지")
 
 
 class ProposalView(Proposal):
@@ -189,7 +180,7 @@ def _told(row, receipt: Receipt) -> NotificationFacts | None:
     return facts.model_copy(update={other: None})
 
 
-def _available(windows, events, at):
+def available_windows(windows, events, at):
     return tuple(
         slot
         for slot in windows
@@ -484,7 +475,7 @@ class Booking:
                 for event in (await agenda.snapshot(slot)).events
                 if event.event_id != str(event_id)
             ]
-            if not _available(windows, taken + ([draft] if window else []), now()):
+            if not available_windows(windows, taken + ([draft] if window else []), now()):
                 raise HTTPException(422, "일정과 겹치지 않는 미래의 희망 시간을 등록하세요.")
             item = await agenda.put(event_id, draft)
         except AgendaConflict:
