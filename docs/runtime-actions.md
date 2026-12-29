@@ -86,7 +86,7 @@
 
 ## Memory
 
-[PersistentOperationStore](../app/memory/idempotency.py)는 PostgreSQL에 실행권과 결과를 보존합니다. 테스트에서 `AsyncConnectionPool`을 전달한 뒤 `await store.setup()`으로 준비합니다. 기본 서버에는 연결하지 않았습니다. [FakeOperationStore](../mocks/memory.py)는 한 이벤트 루프에서만 쓰는 대역입니다.
+[PersistentOperationStore](../app/memory/idempotency.py)는 PostgreSQL에 실행권과 결과를 보존합니다. 예약 서버를 시작할 때 Runtime 연결 풀로 `await store.setup()`을 호출합니다. 예약 문의 실행과 휴대폰 시험의 반품·전화·예약 확정·일정 반영에 사용합니다. 미확인 작업은 재실행하지 않고 원본을 대조합니다. 보관 기한과 예외는 [개인정보 문서](privacy.md)를 따릅니다. [FakeOperationStore](../mocks/memory.py)는 한 이벤트 루프에서만 쓰는 대역입니다.
 
 ```python
 from app.contracts import Action, ToolResult, Verification

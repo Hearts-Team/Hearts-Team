@@ -11,8 +11,10 @@ from app.core import bedrock_limiter, throttling
 from app.core.config import ModelRoutes
 from app.core.quota import QuotaManager
 from app.core.usage import UsageTracker, using
-from app.memory.conversation import use_memory
-from app.memory.evidence import MemoryChanged
+from app.memory import ranking
+from app.memory.conversation import load_active, use_memory
+from app.memory.evidence import MemoryChanged, MemoryInput
+from app.memory.retrieval import select_indices
 from app.memory.store import MemoryStore
 from tests.memory.lab.test_mc26 import END, TICK, requests
 from tests.memory.lab.test_mc27 import Store, X, Y, seed
@@ -110,6 +112,68 @@ def test_selection_rechecks_before_sending(ledger, monkeypatch, phase, live, sen
         # 전송 전 취소와 429는 0원이다. 사용량을 알 수 없는 성공만 예약액을 유지한다.
         amounts = balances(ledger).values()
         assert max(amounts) > 0 if send else all(amount == 0 for amount in amounts)
+
+    asyncio.run(scenario())
+
+
+def test_foreign_account_evidence_never_reaches_selection_or_auto_include():
+    async def scenario():
+        owner, store = scope(), Store()
+        other = owner.model_copy(update={"account_id": uuid4()})
+        await seed(store, other, X)
+        active = await load_active(task_for(other, "조회"), store, END)
+        live = MemoryInput(store, active.basis, lambda: END)
+        script = Script(seen=[])
+        with pytest.raises(MemoryChanged):
+            await select_indices(
+                task_for(owner, "추천"),
+                list(active.records.values()),
+                script,
+                throttle_delays=(),
+                live=live,
+            )
+        assert not script.seen
+
+    asyncio.run(scenario())
+
+
+def test_deleted_duplicate_is_replaced_by_its_live_original_id_on_retry(monkeypatch):
+    async def scenario():
+        owner, store = scope(), Store()
+        saved = await seed(store, owner, Y, X, Y)
+        first, second, third = await saved.load()
+        script = Script(errors=[copy(BUSY)], seen=[])
+
+        async def change(*args, **kwargs):
+            await saved.forget([first])
+
+        monkeypatch.setattr(throttling, "defer_retry", change)
+        turn = await use_memory(
+            task_for(owner, "저녁 추천"), uuid4(), script, store, note="", throttle_delays=(1,)
+        )
+
+        assert requests(script)["Selection"] == [
+            [(1, Y.text), (2, X.text)],
+            [(2, X.text), (3, Y.text)],
+        ]
+        assert turn.context.memories == [X, Y]
+        assert list(turn.evidence.versions) == [second, third]
+
+    asyncio.run(scenario())
+
+
+def test_read_only_fast_path_does_not_return_a_partial_context(monkeypatch):
+    async def scenario():
+        owner, store = scope(), Store()
+        task = task_for(owner, "저녁 추천")
+        await seed(store, owner, X, X)
+        current = await load_active(task, store, END)
+        script = Script(seen=[])
+        monkeypatch.setattr(ranking, "CONTEXT_MAX_TOKENS", 1)
+
+        with pytest.raises(RuntimeError, match="Context"):
+            await use_memory(task, uuid4(), script, store, read_only=current)
+        assert not script.seen
 
     asyncio.run(scenario())
 
