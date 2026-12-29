@@ -508,6 +508,23 @@ def test_calendar_offer_skips_touching_events_and_keeps_the_first_conflict(servi
     )
 
 
+def test_an_offer_made_on_the_screen_is_saved_without_a_push(service):
+    """사용자가 보고 있는 화면에서 만든 제안이다. 저장은 같고 푸시만 없다."""
+    judge = service()
+    fields = {"source": "notification", "resource_id": "own", "revision": "r1"}
+    one = message("가상 수업", "9 15:00", **fields)
+    calendar = synced(NOW, booked(one), MEETING, period=("9 15:00", "9 15:30"))
+
+    def offer(event, **options):
+        return asyncio.run(judge.evaluate_calendar(event, calendar, until=at("9 13:00"), **options))
+
+    proposal = offer(one, announce=False)
+    assert saved(judge) and judge._store.unsent_pushes() == []
+    assert inspect(judge, proposal).state == "active"
+    # 뒤에서 다시 보아도 이미 제안했으므로 푸시가 생기지 않는다.
+    assert offer(one) is None and judge._store.unsent_pushes() == []
+
+
 def test_a_conflict_is_chosen_over_a_deadline(service):
     both = message("가상치과 예약", "9 15:00", deadline="9 12:00")
     proposal = receive(service(), both)
