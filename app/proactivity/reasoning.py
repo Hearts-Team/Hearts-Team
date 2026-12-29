@@ -420,6 +420,13 @@ def _clashes(
     return Answer.UNSURE if Answer.UNSURE in checks else Answer.YES
 
 
+class Unanswered(ResourceReadError):
+    """겹치는지 모델에 물었지만 답을 받지 못했다. 다시 부르면 또 묻는다."""
+
+    def __init__(self):
+        super().__init__("unavailable")
+
+
 class Proposals:
     """공통 규격의 ProposalService와 ProposalSupport. 저장까지만 하고 푸시는 보내지 않는다."""
 
@@ -456,7 +463,7 @@ class Proposals:
                 raise ResourceReadError("incomplete")
             if decision.held and decision.unknown is UnknownReason.NO_RESPONSE:
                 # 겹치는지 묻지 못했을 뿐이다. 알릴 것이 없는 것과 다르다.
-                raise ResourceReadError("unavailable")
+                raise Unanswered
             return None
         return await self._offer(event, facts, decision)
 
@@ -479,11 +486,12 @@ class Proposals:
         *,
         until: datetime,
         announce: bool = True,
+        answered: ConflictRef | None = None,
     ) -> Proposal | None:
         """직접 등록한 항목의 소유권·시각·버전을 사용한다. 같은 제목이어도 ID가 다르면 다른 일정이다.
 
-        종일 일정만 겹쳤으면 시간을 차지하는 일인지 모델에 묻는다. 답을 받지 못하면 ResourceReadError를
-        낸다. 겹친 약속이 있으면 묻지 않는다.
+        종일 일정만 겹쳤으면 시간을 차지하는 일인지 모델에 묻는다. 답을 받지 못하면 Unanswered를 낸다. 겹친
+        약속이 있거나, 사용자가 그 종일 일정과 겹친다는 제안(answered)에 이미 답했으면 묻지 않는다.
         """
         facts = NotificationFacts.model_validate(event.payload)
         now = self._now()
@@ -502,11 +510,15 @@ class Proposals:
                 raise ResourceReadError("incomplete")
             window = original.window
             overlaps = _clashing(facts.subject, window.start, window.end, calendar, [original])
-            findings = Findings(tuple(overlaps), in_calendar=True)
-            decision = await decide(facts, findings, self._model, self._sleep)
+            seen = tuple(overlap for overlap in overlaps if overlap.conflict == answered)
+            if seen and all(overlap.doubts for overlap in overlaps):
+                decision = Decision(seen)
+            else:
+                findings = Findings(tuple(overlaps), in_calendar=True)
+                decision = await decide(facts, findings, self._model, self._sleep)
             if not decision.tell:
                 if decision.held and decision.unknown is UnknownReason.NO_RESPONSE:
-                    raise ResourceReadError("unavailable")
+                    raise Unanswered
                 return None
         else:
             if not facts.deadline or facts.deadline <= now or self.review_at(facts, until):
@@ -556,6 +568,12 @@ class Proposals:
                 # 또 알리지 않는다. 앞의 충돌이 사라져 제안을 닫았으면 새 충돌은 알린다.
                 same = [r for r in related if _same_entry(r, draft) and not r.saved.resolved_at]
                 if not all(_may_offer_again(record, now) for record in same):
+                    return None
+                # 일정을 고치면 새로 알리지만, 그 확인이 전화 없이 끝날 때마다 또 알리지는 않는다. 고치기 전의
+                # 제안을 맡은 채면 이미 전화했을 수 있어, 같은 곳에 되풀이해 전화하게 된다.
+                if any(record.hold == "released" for record in same) and await asyncio.to_thread(
+                    self._store.entrusted, event.scope, draft.source.resource_id
+                ):
                     return None
                 # 같은 시간의 다른 업무를 합치거나 제목을 외부로 보낼 필요가 없다.
                 earlier = [r for r in related if _same_plan(r, draft)]

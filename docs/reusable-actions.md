@@ -61,7 +61,7 @@
 
 [공용 앱 구성 시험](../tests/runtime/test_check_shared.py)은 별도 앱에 가상 제공자를 주입하고 개발자 키 인증을 거쳐 `POST /api/proposals/{proposal_id}/check`와 `GET /api/pending`을 사용한다. [기본 공용 API 시험](../tests/runtime/test_booking_inquiries.py)은 두 경로와 기기·원본·수신·발신·재조회까지 확인한다. 확인 입력은 `ProposalCheck`의 `request_id` 하나다.
 
-[공용 서버](../app/interaction/booking.py)는 기동할 때 DB의 제안 전체를 등록하지 않는다. 목록과 푸시는 원본만 조회한다. 확인을 접수하거나 기존 승인과 종료 후 재조회를 복원할 때 소유 범위와 제안 ID로 필요한 입력을 읽는다. [복원 시험](../tests/runtime/test_booking_registry.py)은 원본이 늦게 응답해도 기존 작업의 자리가 유지되고 동시 승인 목록 조회에 같은 제한이 적용되는지 확인한다.
+[공용 서버](../app/interaction/booking.py)는 기동할 때 DB의 제안 전체를 등록하지 않는다. 목록과 푸시는 원본만 조회한다. 확인을 접수하거나 기존 승인과 종료 후 재조회를 복원할 때 소유 범위와 제안 ID로 필요한 입력을 읽는다. 같은 일을 두 번 제안하지 않도록 예약 제안이 맡은 일정은 [기억으로 만든 제안](interfaces.md#기억으로-만든-제안)의 근거에서 뺀다. [복원 시험](../tests/runtime/test_booking_registry.py)은 원본이 늦게 응답해도 기존 작업의 자리가 유지되고 동시 승인 목록 조회에 같은 제한이 적용되는지 확인한다.
 
 [CheckProviders.for_proposals](../app/runtime/check_requests.py)는 인증된 사용자·비서·계정 범위와 제안 ID 쌍으로 `CheckInputs`를 찾는다. 등록 목록을 복사하며 일치하는 항목이 없으면 404를 반환한다. 동일한 제안을 다시 조립할 때는 서버가 지정한 시간대·원래 조회 구간·마감·동기화 기준·정보 참조를 같은 값으로 제공한다. 실행에는 해당 한도와 근거의 비교값을 저장한다. 현재 권한과 일정 원본은 다시 읽는다.
 

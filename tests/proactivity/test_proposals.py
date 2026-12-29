@@ -582,6 +582,23 @@ def test_an_all_day_entry_is_not_a_clash_by_itself(service, answers, meeting, en
     assert (proposal and proposal.message.endswith(ending)) == (ending and True)
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_only_the_all_day_entry_the_user_answered_is_not_asked_again(service, changed):
+    judge = service(*([reading(events=[("no", "no")])] if changed else []))
+    one = message("치과 예약", "9 15:00", source="notification", resource_id="own", revision="r1")
+    trip = event("가족 여행", "9 00:00", "10 00:00")
+    calendar = synced(NOW, booked(one), trip, period=("9 15:00", "9 15:30"))
+    answered = ConflictRef(
+        account_id=calendar.account_id,
+        event_id=trip.event_id,
+        revision="다른 버전" if changed else trip.revision,
+    )
+    proposal = asyncio.run(
+        judge.evaluate_calendar(one, calendar, until=at("9 13:00"), answered=answered)
+    )
+    assert (proposal is None) is changed
+
+
 def test_an_all_day_entry_is_asked_again_after_an_outage(service):
     judge = service(aws_error("ExpiredTokenException"))
     one = message("치과 예약", "9 15:00", resource_id="own", revision="r1")
@@ -754,6 +771,35 @@ def test_a_problem_the_runtime_let_go_is_offered_again_as_a_new_one(service):
     judge._store.release_proposal(ME, first.proposal_id)
     assert inspect(judge, second).hold_state == "accepted"
     assert receive(judge, message("치과", "9 15:00", received=later), now=later) is None
+
+
+@pytest.mark.parametrize("first", ["called", "confirmed", "moved", "let go", "other entry"])
+def test_an_edited_entry_that_may_have_been_called_is_not_offered_again(service, first):
+    """고친 일정의 확인이 전화 없이 끝났다. 고치기 전의 제안으로 이미 전화했을 수 있으면 조용히 있는다."""
+
+    def offer(revision, entry="own", day="9", now=NOW):
+        fields = {"source": "notification", "resource_id": entry, "revision": revision}
+        one = message("가상 수업", f"{day} 15:00", received=now, **fields)
+        own = booked(one).model_copy(update={"event_id": entry, "revision": revision})
+        meeting = event("팀 회의", f"{day} 15:00", f"{day} 16:00")
+        calendar = synced(now, own, meeting, period=(f"{day} 15:00", f"{day} 15:30"))
+        until = at(f"{day} 13:00")
+        return asyncio.run(service(now=now).evaluate_calendar(one, calendar, until=until))
+
+    judge = service()
+    before = offer("r1", "another" if first == "other entry" else "own")
+    take(judge, before)
+    if first == "confirmed":
+        asyncio.run(judge.resolve(ME, before.proposal_id))
+    elif first == "let go":
+        judge._store.release_proposal(ME, before.proposal_id)
+    # 사흘 뒤로 옮긴 예약도 같은 항목이다.
+    edited = {"day": "12", "now": at("11 10:00")} if first == "moved" else {}
+    second = offer("r2", **edited)
+    take(judge, second)
+    judge._store.release_proposal(ME, second.proposal_id)
+    again = offer("r2", **edited)
+    assert (again is not None) is (first in ("let go", "other entry"))
 
 
 @pytest.mark.parametrize("ended", ["resolved", "uncertain", "other"])

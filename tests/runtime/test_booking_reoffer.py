@@ -128,6 +128,25 @@ def test_a_call_that_may_have_happened_is_never_repeated(proxy, live, kat, api):
         assert len(kat.dials) == 1
 
 
+@pytest.mark.parametrize("deadline", [False, True], ids=["reschedule", "new-booking"])
+def test_an_ignored_check_after_a_call_is_not_offered_with_every_message(
+    proxy, live, kat, api, monkeypatch, deadline
+):
+    """전화했지만 결과를 모른다. 제목을 고쳐 다시 나온 확인을 승인하지 않고 두었다."""
+    renamed = TITLE + " 확인"
+    with shared_client(proxy) as client, monkeypatch.context() as clock:
+        visit = Visit(client, TITLE, deadline=deadline)
+        visit.approve("inquire_only").raise_for_status()
+        visit.dialled(kat)
+        visit.outcome("UNKNOWN")
+        clock.setattr(graph, "APPROVAL_TTL", timedelta(seconds=3))
+        visit.rename(renamed)
+        assert visit.closed()["status"] == "cancelled"
+        assert hold(visit, live) == "released"
+        # 앞의 전화로 이미 예약됐을 수 있다. 문자마다 승인 화면을 새로 열지 않는다.
+        assert again(visit, renamed) == [] and len(kat.dials) == 1
+
+
 @pytest.mark.parametrize("ending", ["rejected", "cancelled"])
 def test_a_check_the_user_stopped_stays_quiet(proxy, live, kat, api, ending):
     with shared_client(proxy) as client:

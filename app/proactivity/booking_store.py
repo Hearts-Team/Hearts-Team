@@ -3,6 +3,7 @@
 from collections.abc import Collection
 from datetime import datetime, timedelta
 from random import uniform
+from typing import get_args
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
@@ -10,15 +11,18 @@ from pydantic import AwareDatetime
 
 from app.contracts import NotificationFacts, Scope, TimeWindow
 from app.contracts._base import Contract
+from app.contracts.proactivity import HoldReason
 
 from .store import (
     CLAIM_TIME,
     Device,
+    ProposalRecord,
     Store,
     StoredPush,
     _insert,
     _owned,
     _owner,
+    _record,
     accepted_devices,
     device_claims,
     devices,
@@ -166,21 +170,18 @@ class BookingStore(Store):
         """다시 볼 때가 된 접수. 그사이 일정을 고친 사용자(edited)의 접수는 때가 되지 않아도 돌려준다."""
         with self._engine.connect() as conn:
             now = self._now()
+            ready = receipts.c.review_at <= now
             changed = sa.or_(sa.false(), *(_owned(receipts, owner) for owner in edited))
-            query = (
+            waiting = (
                 sa.select(receipts)
-                .where(
-                    sa.or_(
-                        receipts.c.review_at <= now,
-                        sa.and_(receipts.c.review_at.is_not(None), changed),
-                    ),
-                    receipts.c.expires_at > now,
-                )
+                .where(receipts.c.expires_at > now)
                 .order_by(receipts.c.review_at, receipts.c.event_id)
-                .limit(100)
             )
+            # 고친 일정은 이번에만 표시되므로 때가 된 접수가 밀려 있어도 빠뜨리지 않는다.
+            queries = waiting.where(ready).limit(100), waiting.where(~ready, changed)
             return [
                 (Scope(user_id=r.user_id, assistant_id=r.assistant_id), Receipt.read(r))
+                for query in queries
                 for r in conn.execute(query).mappings()
             ]
 
@@ -226,6 +227,19 @@ class BookingStore(Store):
             query = query.where(r.event_id.in_(events))
         with self._engine.connect() as conn:
             return conn.execute(query.order_by(p.proposal_id)).mappings().all()
+
+    def taken(self, owner: Scope) -> list[ProposalRecord]:
+        """예약 제안이 맡은 일. 다른 경로로 또 제안하지 않게 할 때 읽는다.
+
+        답하지 않은 채 기간만 지난 제안은 뺀다. 아직 돕지 못한 일이라 다시 제안할 수 있다.
+        """
+        p = proposals.c
+        answered = sa.or_(p.hold.in_(get_args(HoldReason)), p.resolved_at.is_not(None))
+        query = sa.select(proposals).where(
+            _owned(proposals, owner), sa.or_(p.expires_at > self._now(), answered)
+        )
+        with self._engine.connect() as conn:
+            return [_record(row) for row in conn.execute(query).mappings()]
 
     def claim(self, item: StoredPush, device: Device) -> tuple[UUID, datetime] | None:
         """전송 직전의 등록과 접수 상태를 확인한다. 전송 중에는 DB 잠금을 잡지 않는다."""
