@@ -3,6 +3,7 @@
     "mobile_use": {
       "version": 1,
       "routing": true,
+      "vision": true,
       "capabilities": [
         "elements",
         "tap",
