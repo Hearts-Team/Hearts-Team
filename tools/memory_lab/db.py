@@ -24,6 +24,7 @@ from psycopg import sql
 ROOT = Path(__file__).resolve().parents[2]
 COMPOSE_FILE = ROOT / "docker-compose.yml"
 DATABASE = "hearts_memory_lab"
+PROACTIVITY_DATABASE = "hearts_proactivity_lab"
 ROLE = "hearts_lab"
 TEST_URL = "HEARTS_TEST_DATABASE_URL"
 TEST_STATE = "HEARTS_LAB_STATE"
@@ -112,6 +113,32 @@ def connect(state: Path, url: str) -> Iterator[psycopg.Connection]:
         yield connection
 
 
+def disposable_state() -> Path | None:
+    """db test가 만든 작업 폴더만 고른다. db up으로 보관하는 DB는 제외한다."""
+    if directory := os.getenv(TEST_STATE):
+        state = Path(directory)
+        if (state / "db-test").is_file() and not (state / "lab.env").exists():
+            return state
+    return None
+
+
+def proactivity_url(url: str) -> str:
+    """db test에서는 작업자의 서버에 스키마 생성이 가능한 별도 DB를 만든다."""
+    if not (state := disposable_state()):
+        return url
+    with connect(state, url):
+        if not (lab := _load(state)):
+            raise LabError("일회용 DB의 기록이 없습니다.")
+        _admin(
+            lab,
+            f"""
+            CREATE DATABASE {PROACTIVITY_DATABASE};
+            GRANT CREATE ON DATABASE {PROACTIVITY_DATABASE} TO {ROLE};
+            """,
+        )
+    return url.removesuffix(DATABASE) + PROACTIVITY_DATABASE
+
+
 def clear(url: str) -> None:
     """시험 역할이 가진 runtime 스키마의 테이블만 지운다. connect로 확인한 주소에만 쓴다."""
     with psycopg.connect(url, autocommit=True, connect_timeout=5) as connection:
@@ -165,6 +192,8 @@ def run_tests(args: Sequence[str], workers: int = 1) -> int:
             env = child_env() | {TEST_WORKERS: json.dumps(labs)}
             # 죽은 작업자를 대신할 새 작업자에게는 맡길 DB가 없으므로 다시 띄우지 않는다.
             parallel = ["-n", str(workers), "--dist", "worksteal", "--max-worker-restart=0"]
+        for state in states:
+            (state / "db-test").touch(mode=0o600)
         passed = states[0] / "passed"
         # pyproject.toml은 DB가 필요한 시험을 제외한다. 여기서는 그 조건을 푼다.
         runner = "tools.memory_lab.pytest_runner"
@@ -283,6 +312,7 @@ def remove(state: Path) -> bool:
     if container and container["State"]["Running"]:
         _wait_unused(lab)
     _compose(lab, "down", "--volumes")
+    (state / "db-test").unlink(missing_ok=True)
     (state / "lab.env").unlink(missing_ok=True)
     _path(state).unlink()
     return True
