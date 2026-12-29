@@ -172,7 +172,7 @@ def test_read_only_fast_path_does_not_return_a_partial_context(monkeypatch):
         monkeypatch.setattr(ranking, "CONTEXT_MAX_TOKENS", 1)
 
         with pytest.raises(RuntimeError, match="Context"):
-            await use_memory(task, uuid4(), script, store, read_only=current)
+            await use_memory(task, uuid4(), script, store, active=current, read_only=True)
         assert not script.seen
 
     asyncio.run(scenario())
