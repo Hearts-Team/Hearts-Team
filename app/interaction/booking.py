@@ -144,7 +144,7 @@ async def _match(
 
 def _device_facts(notice: IncomingNotification) -> NotificationFacts | None:
     """Only canonical, local Seoul times. A malformed private excerpt must never reach a model."""
-    if not notice.source.startswith("hearts-ios-v1."):
+    if not notice.source.startswith(("hearts-ios-v1.", "hearts-android-v1.")):
         return None
     found = re.fullmatch(
         r"(치과 예약|건강검진 마감) ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2})",
@@ -154,7 +154,7 @@ def _device_facts(notice: IncomingNotification) -> NotificationFacts | None:
         not found
         or notice.calendar_event_id
         or not re.fullmatch(
-            r"hearts-ios-v1\.(messages|kakaotalk|naver|naver_map|catchtable|gmail|mail|coupang|baemin|toss|korail|kakao_t)",
+            r"hearts-android-v1\.messages|hearts-ios-v1\.(messages|kakaotalk|naver|naver_map|catchtable|gmail|mail|coupang|baemin|toss|korail|kakao_t)",
             notice.source,
         )
     ):

@@ -13,6 +13,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableLambda
 from langchain_core.tools import tool
 from openai import APITimeoutError
+from pydantic import BaseModel
 
 from app.contracts import Task, TaskResult, TaskStatus
 from app.contracts.interfaces import StepSpec, ToolSpec
@@ -239,6 +240,10 @@ class Planner:
             raise StopBrowsing("invalid_action") from None
 
 
+class _BrowserInput(BaseModel):
+    target: str
+
+
 def _browser_spec(model_factory, task: Task, report, directory: Path, *, preview: bool) -> ToolSpec:
     """Bind the schema and a fresh driver factory to the current run."""
 
@@ -258,7 +263,9 @@ def _browser_spec(model_factory, task: Task, report, directory: Path, *, preview
             max_calls=MAX_BROWSER_MODEL_CALLS,
         )
 
-    @tool(description=PREVIEW_DESCRIPTION if preview else WEB_DESCRIPTION)
+    @tool(
+        args_schema=_BrowserInput, description=PREVIEW_DESCRIPTION if preview else WEB_DESCRIPTION
+    )
     async def browser_use(target: str) -> str:
         # Direct callers use the same nodes. AgentRuntime binds only the schema.
         if task.scope.account_id is not None and not preview:
