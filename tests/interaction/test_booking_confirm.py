@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 
 from app.contracts import Action, Approval, ApprovalStatus, TaskStatus
 from app.contracts.booking import CallEvidence
@@ -80,7 +80,11 @@ class Confirmation:
         await self.service._save(record)
         headers, _ = sample_report(str(self.action.operation_id))
         app = FastAPI()
-        app.post("/kat/result")(self.service.receive)
+
+        @app.post("/kat/result")
+        async def receive(request: Request):
+            return await self.service.receive(request)
+
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://localhost"
         ) as http:
@@ -94,6 +98,13 @@ class Confirmation:
     async def restored(self):
         service = PhoneService(self.client)
         await service.restore(self.service.store)
+        return service.calls[self.action.operation_id]
+
+    async def restart(self):
+        """저장한 기록만 이어받은 새 서버로 바꾼다. 다음 보고부터 새 서버가 받는다."""
+        service = PhoneService(self.client)
+        await service.restore(self.service.store)
+        self.service = service
         return service.calls[self.action.operation_id]
 
 
@@ -312,6 +323,98 @@ def test_only_a_matching_confirmation_is_told_as_done(name, changes, outcome, ph
     assert not case.fake.dials
 
 
+FIRST = {"outcome": "CONFIRMED"}
+REFUSED = {"outcome": "DECLINED", "start": ""}
+CONTACT = "예약처에 확인해 주세요."
+
+
+@pytest.mark.parametrize(
+    "first,later,status,phrase",
+    [
+        (FIRST, REFUSED, "COMPLETED", CONTACT),
+        (FIRST, {"start": "2030-04-12T10:00:00+09:00"}, "COMPLETED", CONTACT),
+        (REFUSED, FIRST, "COMPLETED", CONTACT),
+        (REFUSED, {"start": ""} | ALTERNATIVE, "COMPLETED", "확인하지 못했어요."),
+        # 통화가 끊겼어도 확정했다고 보고했으면 예약됐을 수 있다.
+        (FIRST, None, "FAILED", CONTACT),
+        (FIRST, None, "CANCELED", CONTACT),
+        (REFUSED, None, "FAILED", "확인하지 못했어요."),
+    ],
+    ids=[
+        "taken-back",
+        "other-time",
+        "confirmed-later",
+        "never-confirmed",
+        "failed",
+        "canceled",
+        "failed-unconfirmed",
+    ],
+)
+def test_contradicting_or_cut_off_calls_are_never_told_as_done(first, later, status, phrase):
+    state, action = approved()
+    case = Confirmation()
+    case.action = action
+
+    async def scenario():
+        async with case.dialled() as (record, send):
+            assert await send(case.body(**first)) == 200
+            kept = record.report
+            if later:
+                # 두 보고 사이와 결과를 읽기 전에 서버가 각각 다시 시작한다.
+                await case.restart()
+                assert await send(case.body(**later), **{"Idempotency-Key": "later"}) == 409
+                assert await send(case.body(**first)) == 200
+            record = await case.restart()
+            assert record.report == kept
+            case.fake.state = status
+            phone = KatBookingPhone(
+                case.service,
+                action.scope,
+                case.scene.resources,
+                inquiry_numbers=frozenset({NUMBER}),
+                now=case.scene.now,
+            )
+            return CallEvidence.from_result(action, await phone.recover(action))
+
+    evidence = asyncio.run(asyncio.wait_for(scenario(), 10))
+    assert evidence.report == "final" and evidence.start is None
+    called = state.execution.phone.model_copy(
+        update={"evidence": evidence, "outcome": evidence.tool_outcome()}
+    )
+    # 일정을 옮길 근거도 남기지 않는다.
+    assert not evidence.confirmed_window(
+        action, entered_at=called.entered_at, observed_at=called.observed_at
+    )
+    state.execution = state.execution.model_copy(update={"phone": called})
+    result = project_result(state, TaskStatus.COMPLETED)
+    assert result.booking.outcome == "UNKNOWN" and not result.resolve
+    assert result.booking.summary.endswith(phrase)
+    assert not case.fake.dials
+
+
+def test_contradiction_that_could_not_be_saved_is_asked_again(monkeypatch):
+    case = Confirmation()
+
+    async def scenario():
+        async with case.dialled() as (record, send):
+            assert await send(case.body()) == 200
+            # 내용이 같으면 멱등 키가 달라도 말이 바뀐 것은 아니다.
+            assert await send(case.body(), **{"Idempotency-Key": "other"}) == 409
+            assert record.conflicting_outcome is None
+
+            async def failed(*args, **kwargs):
+                raise TimeoutError
+
+            with monkeypatch.context() as patch:
+                patch.setattr(type(case.service.store), "aput", failed)
+                assert await send(case.body(**REFUSED)) == 503
+            assert (await case.restored()).conflicting_outcome is None
+            assert await send(case.body(**REFUSED)) == 409
+            assert (await case.restored()).conflicting_outcome == "DECLINED"
+
+    _run(scenario)
+
+
 @pytest.mark.parametrize(
     "listed,contacts,supported",
     [
@@ -419,14 +522,17 @@ def test_waiting_for_the_report_only_reads_the_same_call(monkeypatch, ending):
 @pytest.mark.parametrize(
     "own,told,status,supported",
     [
-        (True, None, "IN_PROGRESS", True),
-        (False, None, "IN_PROGRESS", False),
-        (False, "CONFIRMED", "COMPLETED", False),
-        (False, "UNKNOWN", "COMPLETED", False),
-        (False, "DECLINED", "COMPLETED", True),
-        (False, None, "NO_ANSWER", True),
+        (True, (), "IN_PROGRESS", True),
+        (False, (), "IN_PROGRESS", False),
+        (False, ("CONFIRMED",), "COMPLETED", False),
+        (False, ("CONFIRMED",), "FAILED", False),
+        (False, ("CONFIRMED",), "CANCELED", False),
+        (False, ("UNKNOWN",), "COMPLETED", False),
+        (False, ("DECLINED",), "COMPLETED", True),
+        (False, ("DECLINED", "CONFIRMED"), "COMPLETED", False),
+        (False, (), "NO_ANSWER", True),
+        (False, (), "FAILED", True),
     ],
-    ids=["same-proposal", "on-the-phone", "confirmed", "unknown", "declined", "not-answered"],
 )
 def test_new_offer_cannot_confirm_what_an_earlier_call_may_have_booked(
     own, told, status, supported
@@ -447,9 +553,9 @@ def test_new_offer_cannot_confirm_what_an_earlier_call_may_have_booked(
 
     async def scenario():
         async with case.dialled() as (record, send):
-            if told:
-                start = case.start.isoformat() if told == "CONFIRMED" else ""
-                assert await send(case.body(outcome=told, start=start)) == 200
+            for outcome, expected in zip(told, (200, 409), strict=False):
+                start = case.start.isoformat() if outcome == "CONFIRMED" else ""
+                assert await send(case.body(outcome=outcome, start=start)) == expected
             record.receipt = record.receipt.model_copy(update={"status": status})
             scope = case.scene.scope
             assert ((await phone.assess(scope, req)).status == "supported") == supported

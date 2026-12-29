@@ -94,7 +94,8 @@ def test_objective_promises_only_what_each_choice_can_keep():
     book = booking_objective(both, reschedule=False, duration=None, calendar=False)
     assert book == (
         "한 번 전화해 허용 시간 안에 시작하는 신규 예약 한 건을 바로 확정합니다. "
-        "상대가 끝나는 시각을 말하면 그 시각도 허용 시간 안이어야 합니다. " + ask
+        "상대가 끝나는 시각을 말하면 그 시각도 허용 시간 안이어야 합니다. "
+        "캘린더 일정은 바꾸지 않습니다. " + ask
     )
     limit = BookingApproval.model_fields["objective"].metadata
     longest = booking_objective(both, reschedule=True, duration=1440, calendar=True)
