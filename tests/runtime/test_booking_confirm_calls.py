@@ -379,7 +379,7 @@ def test_number_removed_after_approval_is_not_dialled(proxy, kat, api, listed, m
         closed = visit.closed()
         assert closed["status"] == "failed" and not closed.get("booking_result")
         assert closed["message"] == (
-            "승인한 방식으로 전화할 수 없어요. 전화하거나 일정을 바꾸지 않았어요."
+            "지금은 전화를 걸 수 없어요. 전화하거나 일정을 바꾸지 않았어요."
         )
         assert not kat.dials
 
