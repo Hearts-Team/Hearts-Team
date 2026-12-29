@@ -110,14 +110,18 @@ def _parts(text: str) -> list[str]:
 _CART_WORD = re.compile(r"(?<![a-z])(?:cart|basket)(?![a-z])|장바구니|담기", re.I)
 
 
+def _cut(label: str) -> bool:
+    """이름이 길면 기기가 UTF-16 100자에서 자르고, 들어가지 않은 글은 context에 이어 적는다."""
+    return len(label.encode("utf-16-le")) >= 198
+
+
 def commits(element: Element) -> bool:
     """결제, 삭제, 전송처럼 되돌리기 어렵거나 밖에 영향을 주는 버튼인지 본다."""
     label, context = element.label, element.context or ""
     parts = _parts(label)
     if STATE.fullmatch(context):
         return any(_CONSENT.search(part) or _asks(part, option=True) for part in parts)
-    # 이름이 길면 기기가 UTF-16 100자에서 자르고, 들어가지 않은 글은 context에 이어 적는다.
-    if len(label.encode("utf-16-le")) >= 198:
+    if _cut(label):
         parts = _parts(label + context)
     elif len(parts) >= 3:
         parts += _parts(context)
@@ -159,7 +163,8 @@ def empties_cart(target: Element, screen: Screen) -> bool:
     if _LEAVE.fullmatch("".join(target.label.lower().split())):
         return False
     texts = (f"{e.label} {e.context or ''}" for e in screen.elements if e.role != "button")
-    return any(map(_EMPTYING.search, (f"{target.label}{target.context or ''}", *texts)))
+    name = target.label + (target.context or "" if _cut(target.label) else "")
+    return any(map(_EMPTYING.search, (name, *texts)))
 
 
 def control(label: str) -> str | None:

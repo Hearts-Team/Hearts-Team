@@ -259,6 +259,13 @@ def test_other_notes_do_not_stop_an_add(phone, note):
     assert phone().sees(text(note), button("담기"), choose=["담기"]).kind == "command"
 
 
+@pytest.mark.parametrize("label", ["담기", "장바구니 담기", "Add to cart"])
+@pytest.mark.parametrize("name", ["뼈 제거 순살치킨", "Clear broth", "다른 가게 메뉴 모음"])
+def test_the_name_beside_an_add_button_does_not_stop_it(phone, label, name):
+    page = (button(f"{name} · 18,000원"), button(label, f"{name} · 18,000원"))
+    assert phone().sees(*page, choose=[label]).kind == "command"
+
+
 @pytest.mark.parametrize(
     "label,quantity,sent",
     [
