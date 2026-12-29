@@ -274,16 +274,28 @@ def test_openai_mail_retry_uses_same_role_and_respects_server_delay(client, api,
             response(
                 call("Meaning", steering=False, needed=True, what="일정", clues="", deadline=None)
             ),
+            response(
+                call("Meaning", steering=False, needed=False, what="광고", clues="", deadline=None)
+            ),
         ]
     )
     wait = AsyncMock()
-    with track_usage() as usage:
-        answer = asyncio.run(ask(None, Meaning, [("human", "일정")], wait))
-    assert answer.what == "일정"
+
+    async def batch():
+        with track_usage() as usage:
+            first = await ask(None, Meaning, [("human", "일정")], wait)
+            second = await ask(None, Meaning, [("human", "광고")], wait)
+            assert first.what == "일정" and first.needed
+            assert second.what == "광고" and not second.needed
+        return usage.summary()
+
+    summary = asyncio.run(batch())
     wait.assert_awaited_once_with(2.5)
-    assert [r["model"] for r in sent] == ["gpt-6-luna"] * 2
-    assert usage.summary().roles[0].role == "mail_classify"
-    assert usage.summary().retries == 1
+    assert [r["model"] for r in sent] == ["gpt-6-luna"] * 3
+    assert sent[0]["input"] == sent[1]["input"] != sent[2]["input"]
+    assert sent[0]["tools"] == sent[1]["tools"] == sent[2]["tools"]
+    assert summary.roles[0].role == "mail_classify"
+    assert (summary.agent_calls, summary.total_requests, summary.retries) == (2, 3, 1)
 
 
 def test_truncated_tool_is_never_executed(client, api):

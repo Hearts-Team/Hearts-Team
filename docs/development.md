@@ -920,6 +920,8 @@ async def classify(text: str, context: UsageTracker) -> Classification:
 
 한 배치를 따로 실행할 때는 `UsageTracker(background=True)`를 한 번 만들어 공유하고 끝난 뒤 `context.summary()`로 집계합니다. Runtime 내부에서는 `context`를 생략하면 현재 실행을 이어받습니다. `gateway.invoke(..., tools=...)`는 도구 요청까지 반환하며 도구를 실행하지 않습니다. `gateway.stream(..., on_chunk=...)`은 첫 조각 이후 재시도하지 않습니다. 화면 판단과 메일 검증은 `gateway.step`에서 각자의 제한된 재시도 규칙을 한 번만 적용합니다.
 
+메일을 한 배치로 처리할 때는 같은 이벤트 루프에서 같은 역할과 응답 형식에 쓸 SDK 설정만 재사용합니다. 소식의 내용과 모델의 답은 재사용하지 않습니다. 전송, 재시도, 사용량은 소식마다 따로 집계합니다. 호출자가 넘긴 모델에는 적용하지 않습니다.
+
 #### 키별 사용량 저장
 
 [개인 키 사용량](developer-api.md#api-키별-모델-사용량)은 비용 상한과 진단 로그 설정을 켜지 않아도 새로 시작하는 키 인증 실행부터 기록합니다. 이전 로그에서 소급 집계하지 않습니다.

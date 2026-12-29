@@ -15,10 +15,11 @@ import sqlalchemy as sa
 from botocore.exceptions import ClientError
 
 from app.core.bedrock_limiter import shared_limiter
-from app.core.config import BEDROCK_CONCURRENCY
+from app.core.config import BEDROCK_CONCURRENCY, ModelRole
 from app.core.llm import create_bedrock_model
 from app.core.usage import active_usage
-from app.proactivity.detection import track_usage
+from app.proactivity.detection import Meaning, ask, track_usage
+from app.proactivity.grouping import Match
 from app.proactivity.inbox import Inbox, Outcome, metadata
 from app.proactivity.reasoning import assess, decide
 
@@ -165,6 +166,45 @@ def test_429_on_either_side_makes_the_other_wait(open_inbox, converse, monkeypat
     assert min(sent[1:]) - sent[0] >= 0.15
 
 
+def test_mail_batch_keeps_distinct_inputs_answers_and_roles(converse, monkeypatch):
+    monkeypatch.setenv("HEARTS_LLM_MODELS", '{"mail_group":"nova"}')
+
+    def send(**kwargs):
+        reply = answer(kwargs)
+        tool = reply["output"]["message"]["content"][0]["toolUse"]
+        if tool["name"] == "Meaning":
+            text = kwargs["messages"][0]["content"][0]["text"]
+            tool["input"] = MEANING | {"what": text}
+        return reply
+
+    converse.side_effect = send
+
+    async def scenario():
+        with track_usage() as usage:
+            # 같은 형식도 묶기 역할에서는 별도로 설정한 모델을 써야 한다.
+            for text, role in (
+                ("첫 소식", ModelRole.MAIL_CLASSIFY),
+                ("다음 소식", ModelRole.MAIL_CLASSIFY),
+                ("묶을 소식", ModelRole.MAIL_GROUP),
+            ):
+                meaning = await ask(None, Meaning, [("human", text)], role=role)
+                assert isinstance(meaning, Meaning) and meaning.what == text
+            match = await ask(None, Match, [("human", "사건 비교")], role=ModelRole.MAIL_GROUP)
+            assert isinstance(match, Match) and match.verdict == "new"
+        summary = usage.summary()
+        assert (summary.agent_calls, summary.total_requests, summary.retries) == (4, 4, 0)
+        assert (summary.input_tokens, summary.output_tokens) == (40, 20)
+        assert {row.role: row.requests for row in summary.roles} == {
+            "mail_classify": 2,
+            "mail_group": 2,
+        }
+
+    run(scenario)
+    first, second, third, fourth = (c.kwargs for c in converse.call_args_list)
+    assert first["modelId"] == second["modelId"] != third["modelId"] == fourth["modelId"]
+    assert all(c["inferenceConfig"]["maxTokens"] == 8192 for c in (first, second, third, fourth))
+
+
 def test_retry_is_not_counted_as_another_judgement(open_inbox, converse, monkeypatch, url):
     monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_THROTTLE_DELAYS", (0,))
     inbox = inbox_with(open_inbox, 2)
@@ -250,7 +290,6 @@ def test_daily_budget_reserves_chat_and_keeps_deferred_mail(
     open_inbox, converse, monkeypatch, tmp_path, url, caplog
 ):
     from app.core import gateway
-    from app.core.config import ModelRole
 
     monkeypatch.setenv("HEARTS_LLM_DAILY_USD", "1")
     monkeypatch.setenv("HEARTS_LLM_BACKGROUND_USD", "0")
