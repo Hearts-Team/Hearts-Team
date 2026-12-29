@@ -156,10 +156,10 @@ _LEAVE = re.compile(
 
 def empties_cart(target: Element, screen: Screen) -> bool:
     """담으면 기존 장바구니가 비워진다는 물음에서는 버튼 이름과 관계없이 취소와 닫기만 누른다."""
-    return not _LEAVE.fullmatch("".join(target.label.lower().split())) and any(
-        e.role != "button" and _EMPTYING.search(f"{e.label} {e.context or ''}")
-        for e in screen.elements
-    )
+    if _LEAVE.fullmatch("".join(target.label.lower().split())):
+        return False
+    texts = (f"{e.label} {e.context or ''}" for e in screen.elements if e.role != "button")
+    return any(map(_EMPTYING.search, (target.label, *texts)))
 
 
 def control(label: str) -> str | None:

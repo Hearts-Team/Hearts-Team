@@ -129,12 +129,13 @@ def _listed(target: Element, screen: Screen) -> set[str]:
     """목록의 상품 칸에 있는 담기 버튼이면 그 상품의 이름.
 
     기기는 버튼이 놓인 칸의 글을 context에 적는다. 그 글이 가격까지 모두 적힌 다른 버튼이 상품 칸이다.
-    상품 화면의 담기 버튼 옆에도 가게 이름 같은 글이 있을 수 있어 일부만 같은 것은 목록으로 보지 않는다."""
-    beside = set((target.context or "").split(" · "))
+    상품 화면의 담기 버튼 옆에는 가게 이름이나 최소주문 금액이 있을 수 있어 가격이 따로 없으면 목록이 아니다."""
+    parts = (target.context or "").split(" · ")
     names = _names(target.context)
     others = [e for e in screen.elements if e is not target and e.role == "button"]
-    cards = [e for e in others if beside <= set(f"{e.label} · {e.context or ''}".split(" · "))]
-    if not names or not cards:
+    # 이름이 길면 기기가 100자에서 자르고 나머지를 context에 바로 이어 적는다.
+    cards = [e for e in others if all(part in e.label + (e.context or "") for part in parts)]
+    if not names or not cards or not any(re.fullmatch(_TAG, part) for part in parts):
         return set()
     rest = (text for e in others if e not in cards for text in (e.label, e.context))
     return names - _names(*rest) or names
@@ -238,13 +239,13 @@ class Notes:
         return not self.grew and _says_empty(screen) and self.added.isdisjoint(_names(*labels))
 
     def check_add(self, target: Element, screen: Screen) -> None:
-        """필수 옵션을 다 고르기 전에 담으면 앱이 거절한다. 목록에는 고를 옵션이 없다."""
-        if _listed(target, screen):
-            return
+        """필수 옵션을 다 고르기 전에 담으면 앱이 거절한다. 목록은 끝까지 내려 보지 않아도 된다."""
         if not all(self.options.values()):
             raise ValueError(
                 "필수 옵션을 먼저 골라야 합니다. 보이지 않으면 위아래로 내려 찾습니다."
             )
+        if _listed(target, screen):
+            return
         # 제목 없이 '선택됨'만 있는 것은 지금 열려 있는 탭이다.
         options = any(
             STATE.fullmatch(e.context or "") and e.context != "선택됨" for e in screen.elements
