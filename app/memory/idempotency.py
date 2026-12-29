@@ -2,10 +2,14 @@
 
 import hashlib
 import json
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from uuid import uuid4
 from weakref import WeakSet
 
 from psycopg import AsyncConnection
+from psycopg import Error as DatabaseError
 from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
@@ -18,6 +22,8 @@ from app.core.config import RUNTIME_RETENTION_MINUTES
 # Runtime 서버는 DB마다 하나다. 아직 제출할 호출이 들고 있는 실행권만 보호한다.
 # 호출이 중단되거나 서버가 꺼지면 별도 해제 없이 DB의 보관 기한과 실행 기록만 남는다.
 _owners: WeakSet[ExecutionClaim] = WeakSet()
+
+logger = logging.getLogger(__name__)
 
 
 def _digest(action: Action) -> bytes:
@@ -115,6 +121,21 @@ class PersistentOperationStore:
     def __init__(self, pool: AsyncConnectionPool):
         self.pool = pool
 
+    @asynccontextmanager
+    async def _connection(self) -> AsyncIterator[AsyncConnection]:
+        """DB 장애를 실행부가 이미 다루는 전송 오류로 바꾼다. 쓰기가 반영됐는지는 알 수 없다.
+
+        그대로 두면 일정까지 옮긴 실행이 결과 없이 멈춘다. 연결뿐 아니라 읽기 전용 전환, 없는 표,
+        빠진 권한도 같다. DB 주소가 들 수 있는 원문 대신 오류 종류만 기록한다. 작업이 다르다는
+        ActionConflict는 DB 오류가 아니므로 그대로 나간다.
+        """
+        try:
+            async with self.pool.connection() as conn:
+                yield conn
+        except DatabaseError as exc:
+            logger.warning("실행권 저장소 확인 실패 (%s)", type(exc).__name__)
+            raise ConnectionError("실행권 저장소를 확인하지 못했습니다.") from None
+
     async def setup(self) -> None:
         async with self.pool.connection() as conn, conn.transaction():
             await conn.execute(
@@ -142,7 +163,7 @@ class PersistentOperationStore:
     async def try_claim(self, action: Action) -> ExecutionClaim | StoredOperation:
         claim = ExecutionClaim(operation_id=action.operation_id, claim_id=uuid4())
         scope = action.scope
-        async with self.pool.connection() as conn, conn.transaction():
+        async with self._connection() as conn, conn.transaction():
             # 아직 행이 없는 최초 선점과 원본 검증도 같은 순서로 처리한다.
             await _lock_operation(conn, action)
             cur = await conn.execute(
@@ -172,7 +193,7 @@ class PersistentOperationStore:
             return saved
 
     async def lookup(self, action: Action) -> StoredOperation | None:
-        async with self.pool.connection() as conn:
+        async with self._connection() as conn:
             return await _read(conn, action)
 
     async def lookup_choice(
@@ -181,7 +202,7 @@ class PersistentOperationStore:
         """작업 ID가 같은 선택지 중 실제로 저장된 한 건만 대조한다."""
         if any(a.operation_id != first.operation_id for a in alternatives):
             raise ValueError("서로 다른 작업의 선택지입니다.")
-        async with self.pool.connection() as conn:
+        async with self._connection() as conn:
             row = await _row(conn, first)
         if not row:
             return None
@@ -197,7 +218,7 @@ class PersistentOperationStore:
             raise ActionConflict("다른 작업의 실행 결과입니다.")
         # 미확정 제출은 이미 읽은 원본 근거를 덮지 않고 제출권만 소진한다.
         unknown = result.outcome == ToolOutcome.UNKNOWN
-        async with self.pool.connection() as conn:
+        async with self._connection() as conn:
             cur = await conn.execute(
                 """
                 UPDATE runtime.operation_store
@@ -222,7 +243,7 @@ class PersistentOperationStore:
     async def record_verification(self, action: Action, verification: Verification) -> None:
         if action.operation_id != verification.operation_id:
             raise ActionConflict("다른 작업의 검증 결과입니다.")
-        async with self.pool.connection() as conn, conn.transaction():
+        async with self._connection() as conn, conn.transaction():
             await _lock_operation(conn, action)
             saved = await _read(conn, action, lock=True)
             if saved is None:

@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi import HTTPException
+from psycopg.errors import ReadOnlySqlTransaction
 
 from app.contracts import Scope, TimeWindow
 from app.contracts.agenda import AgendaWrite
@@ -255,6 +256,24 @@ def test_calendar_edit_during_the_claim_stops_the_booking(journey, monkeypatch, 
         j.refused(offer, "clinic_book")
         j.refused(offer, "clinic_decline")
         book.assert_not_awaited()
+
+
+@pytest.mark.runtime_db
+def test_store_failure_asks_to_try_again_without_losing_the_offer(journey, monkeypatch):
+    class Broken:
+        @asynccontextmanager
+        async def connection(self):
+            raise ReadOnlySqlTransaction("postgresql://비공개 주소")
+            yield
+
+    with journey() as j:
+        (offer,) = j.cards()
+        with monkeypatch.context() as patch:
+            patch.setattr(j.client.app_state["operations"], "pool", Broken())
+            with pytest.raises(HTTPException) as error:
+                j.cards()
+        assert error.value.status_code == 503 and "postgresql" not in error.value.detail
+        assert j.cards() == [offer]
 
 
 @pytest.mark.runtime_db
