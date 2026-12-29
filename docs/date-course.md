@@ -44,7 +44,7 @@ Content-Type: application/json
 ### 전용 화면이 있는 앱의 사용 경로
 
 - **D1** 오늘의 친해지기 문항에 답합니다. 이유는 [별도 동의와 저장 확인](interfaces.md#오늘의-친해지기-선택-이유)을 거칩니다. 이유 없이도 예약을 요청할 수 있습니다.
-- **D2** `GET /runs/proposals`에서 모델이 기억과 일정 등 근거로 제안 여부를 정합니다. 수락은 기존 `POST /runs/proposals/{proposal_id}/accept`가 반환하는 실행을 엽니다. 거절하면 실행을 만들지 않습니다. 일반 채팅에서도 직접 요청할 수 있습니다.
+- **D2** `GET /runs/proposals`에서 모델이 취향과 다가오는 일정에 맞춰 준비를 도울지 판단합니다. 시간 범위가 있는 약속과 일반 시연 장부가 있으면 [방문 요약](privacy.md#취향과-매장-도구의-정보-및-승인)도 함께 검토합니다. 인원이나 이용 시간은 수락 뒤에 물어볼 수 있습니다. 이전에 요약 없이 확인한 약속도 다음 [조회](interfaces.md#기억으로-만든-제안)에서 기존 간격과 한도 안에 한 번 다시 검토합니다. 같은 근거로 새로고침만 반복하면 추가 모델 호출은 없습니다. 수락은 기존 `POST /runs/proposals/{proposal_id}/accept`가 반환하는 실행을 엽니다. 거절하면 실행을 만들지 않습니다. 일반 채팅에서도 직접 요청할 수 있습니다.
 - **D3** 모델은 `get_schedule(day)`의 일정 참조, `visit_history()`의 결제처 정보, `venue_availability(event_ref, party_size, duration_minutes, on_date)`의 후보를 필요에 따라 조회합니다. 한국 날짜를 생략하면 매장별로 가능한 첫날을 봅니다. 빈 시간은 일정·영업시간·좌석·이용 시간·앞 예약과 이동 시간을 반영합니다. `ask_user`로 받은 선택은 정보 확인입니다. `reserve_venue(slot_id)`는 별도 승인 후 그 한 건을 장부에 기록하고 작업 ID로 재조회합니다.
 - **D4** 같은 승인 도구를 한 실행에서 반복하지 않습니다. 후속 대화는 `previous_run_id`로 연결합니다. 이전 실행의 승인 결과가 유효하면 모델이 `venue_reservations(event_ref)`로 원본을 읽을 수 있습니다. 중간에 종료 시각 등을 물어 장부를 다시 읽어도 원래 연결 기한 안에서 이어갈 수 있습니다. 다음 예약을 거절해도 이전 확정은 남습니다.
 - **D5** 모델이 `prepare_venue_calendar(event_ref, reservation_ids, remind_at)`를 호출한 경우에만 `venue_calendar`를 전달합니다. 알림을 생략하면 기본 알림을 추가하지 않습니다. 기기의 캘린더 선택과 저장 승인이 필요합니다.

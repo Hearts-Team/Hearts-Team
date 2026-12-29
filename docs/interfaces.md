@@ -249,7 +249,7 @@ Android는 첫 답에 하루 10C를 지급합니다. 어떤 문항이든 이유�
 
 | 요청 | 동작 |
 | --- | --- |
-| `GET /runs/proposals` | 유효한 제안을 `items`로 바로 반환합니다. 지난 확인 뒤에 기억, 일정 또는 서울 날짜가 바뀌었으면 확인을 한 번 시작하고 `checking`을 `true`로 보냅니다. |
+| `GET /runs/proposals` | 유효한 제안을 `items`로 바로 반환합니다. 지난 확인 뒤에 기억, 일정, 서울 날짜 또는 시연 장부의 회차·방문 요약이 바뀌었으면 확인을 한 번 시작하고 `checking`을 `true`로 보냅니다. |
 | `POST /runs/proposals/{proposal_id}/accept` | 제안한 일을 실행하고 202와 [실행 조회](#playground-실행-api)와 같은 응답을 반환합니다. 같은 요청을 다시 보내면 같은 실행을 반환합니다. |
 | `POST /runs/proposals/{proposal_id}/dismiss` | 제안을 닫고 204를 반환합니다. |
 
