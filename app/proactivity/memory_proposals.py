@@ -37,6 +37,9 @@ from app.memory.store import SENSITIVE, MemoryStore
 from app.runtime.checkpoint import RuntimeStore, Storage
 from app.runtime.runs import Run, run_capacity
 
+from .state import _same_deadline, same_name
+from .store import ProposalRecord as BookingRecord
+
 logger = logging.getLogger(__name__)
 
 NAMESPACE = ("memory_proposals_v1",)
@@ -193,13 +196,40 @@ def _starts(entry: AgendaEntry) -> datetime:
     return entry.window.start if entry.window else entry.deadline
 
 
+def _taken(entry: AgendaEntry, booked: Collection[BookingRecord]) -> bool:
+    """예약 제안에서 다루는 일정인가. 여기서도 제안하면 같은 곳에 두 번 전화할 수 있다."""
+    if entry.inquiry:
+        return True
+    for record in booked:
+        saved, source = record.saved, record.source
+        known = {saved.conflict and saved.conflict.event_id, source and source.resource_id}
+        if str(entry.event_id) in known:
+            return True
+        # 문자로만 안 예약에는 일정의 ID가 없다. 사용자가 따로 적어 둔 같은 일은 시각으로 찾는다.
+        if entry.window and entry.window.start == record.starts_at:
+            return True
+        # 하루의 끝으로 적은 마감은 서로 다른 일이어도 시각이 같으므로 이름도 비교한다.
+        if (
+            entry.deadline
+            and saved.deadline
+            and source
+            and _same_deadline(entry.deadline, saved.deadline)
+            and same_name(entry.title, source.facts.subject)
+        ):
+            return True
+    return False
+
+
 def _mark(kind: Literal["memory", "schedule"], key: str) -> str:
     return hashlib.sha256(f"{kind}:{key}".encode()).hexdigest()
 
 
 @dataclass(frozen=True)
 class _Snapshot:
-    """제안에 쓸 수 있는 기억과 일정. 민감정보와 본인 것으로 확인되지 않은 기억은 처음부터 없다."""
+    """제안에 쓸 수 있는 기억과 일정.
+
+    민감정보와 본인 것으로 확인되지 않은 기억, 예약 제안에서 다루는 일정은 처음부터 없다.
+    """
 
     scope: Scope
     at: datetime  # 서울 시각
@@ -264,11 +294,13 @@ class MemoryProposals:
         runs: dict[UUID, Run],
         *,
         phone: bool = False,
+        booked: Callable[[Scope], Collection[BookingRecord]] | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ):
         self.storage = storage
         self.runs = runs
         self.phone = phone
+        self.booked = booked  # 예약 저장소를 쓰지 않는 서버에는 없다.
         self.clock = clock
         self._locks: WeakValueDictionary[Scope, asyncio.Lock] = WeakValueDictionary()
         self._checks: dict[Scope, asyncio.Task] = {}
@@ -436,7 +468,10 @@ class MemoryProposals:
         # 날짜로 자른다. 지금부터 세면 시간이 흐르는 것만으로 일정이 바뀐 것처럼 보인다.
         start = datetime.combine(day, time.min, SEOUL)
         period = TimeWindow(start=start, end=start + timedelta(days=SCHEDULE_DAYS))
-        return {str(entry.event_id): entry for entry in await self._schedule(scope, period)}
+        entries = await self._schedule(scope, period)
+        # 예약 제안을 읽지 못하면 예외다. 모르는 채로 제안하면 같은 일을 두 번 제안할 수 있다.
+        booked = await asyncio.to_thread(self.booked, scope) if entries and self.booked else ()
+        return {str(entry.event_id): entry for entry in entries if not _taken(entry, booked)}
 
     async def _snapshot(self, scope: Scope) -> _Snapshot:
         now = self.clock().astimezone(SEOUL)
