@@ -624,8 +624,15 @@ class PhoneService:
             except KatError as exc:
                 raise HTTPException(502, str(exc)) from None
             if updated != call.receipt:
-                call.receipt = updated
-                await self._save(call)
+                previous, call.receipt = call.receipt, updated
+                try:
+                    await self._save(call)
+                except HTTPException:
+                    raise
+                except Exception:
+                    # 저장하지 못한 상태는 남기지 않는다. 다음 조회에서 다시 읽고 저장한다.
+                    call.receipt = previous
+                    raise HTTPException(503, "통화 상태 저장을 확인하지 못했습니다.") from None
             if not terminate:
                 call._last_poll_start = started
 

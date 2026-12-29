@@ -78,6 +78,13 @@ def test_report_during_the_wait_moves_the_entry_in_the_same_run(monkeypatch):
             view = (await client.get(f"/api/runs/{run.id}")).json()
             assert view["status"] == "running" and not view.get("booking_result")
             assert scene.resources.update_calls == 0
+            recover, held = scene.phone.recover, []
+
+            async def read_with_slot(action):
+                held.append(run.active)
+                return await recover(action)
+
+            monkeypatch.setattr(scene.phone, "recover", read_with_slot)
             case.publish()
             case.release.set()
             await run.worker
@@ -85,6 +92,8 @@ def test_report_during_the_wait_moves_the_entry_in_the_same_run(monkeypatch):
             assert closed.result_version == 1 and closed.status == "completed"
             assert closed.booking_result.calendar == "updated"
             assert closed.execution.phone.reads == 1
+            # 기다린 뒤에는 다른 실행과 같은 한도 안에서 이어 가야 한다.
+            assert held == [True]
             assert scene.phone.dial_count == scene.resources.update_calls == 1
 
     _run(scenario)

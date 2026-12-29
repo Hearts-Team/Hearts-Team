@@ -454,6 +454,36 @@ def test_confirm_is_supported_only_for_a_listed_number(listed, contacts, support
     assert not case.fake.events
 
 
+def test_waiting_survives_a_store_failure_while_the_status_changes(monkeypatch):
+    monkeypatch.setattr(phone_module, "POLL_SECONDS", 0.01)
+    case = Confirmation()
+    failures = []
+
+    async def scenario():
+        async with case.dialled() as (record, send):
+            assert await send(case.body()) == 200
+            store = type(case.service.store)
+            put = store.aput
+
+            async def flaky(*args, **kwargs):
+                if len(failures) < 2:
+                    failures.append(record.receipt.status)
+                    raise TimeoutError
+                await put(*args, **kwargs)
+
+            monkeypatch.setattr(store, "aput", flaky)
+            case.fake.state = "COMPLETED"
+            with pytest.raises(HTTPException) as failed:
+                await case.service._refresh(record)
+            # 저장하지 못한 상태로 통화가 끝났다고 하지 않고, 다음 조회에서 다시 저장한다.
+            assert failed.value.status_code == 503 and record.receipt.status == "ACCEPTED"
+            await case.service.wait_report(case.action.operation_id)
+            assert (await case.restored()).receipt.status == "COMPLETED"
+
+    _run(scenario)
+    assert failures == ["COMPLETED", "COMPLETED"] and not case.fake.dials
+
+
 def test_waiting_continues_until_the_call_id_makes_the_report_readable(monkeypatch):
     monkeypatch.setattr(phone_module, "POLL_SECONDS", 0.01)
     case = Confirmation()
