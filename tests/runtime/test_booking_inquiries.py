@@ -356,7 +356,8 @@ def test_delayed_notification_replay_after_restart_and_decline(proxy, live, api)
         body["device_id"] = _device(client, key)
         _plan(client, key, "도예 수업")
         _plan(client, key, "신규 교육", deadline=True)
-        bad = client.post("/api/notifications", headers=key, json=body | {"excerpt": "친구와 대화"})
+        chat = body | {"request_id": str(uuid4()), "excerpt": "친구와 대화"}
+        bad = client.post("/api/notifications", headers=key, json=chat)
         # 때를 말하지 않는 글은 접수만 하고 모델에도 보내지 않는다.
         assert bad.status_code == 202 and bad.json()["proposal_ids"] == []
         receipt = (

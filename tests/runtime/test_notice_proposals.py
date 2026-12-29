@@ -5,9 +5,9 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
+from app.integration.notice_text import SEOUL
 
 from app.interaction import booking
-from app.proactivity.detection import USER_TIMEZONE
 
 from .api_helpers import issue, shared_client
 from .openai_helpers import call, response
@@ -23,7 +23,7 @@ def soon(hours):
 
 
 def spoken(at):
-    at = at.astimezone(USER_TIMEZONE)
+    at = at.astimezone(SEOUL)
     return f"{at.month}월 {at.day}일 {at.hour}시 {at.minute}분"
 
 
