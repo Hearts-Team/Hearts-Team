@@ -70,6 +70,18 @@ def test_unavailable_store_fails_without_details(shared, stage):
     assert failed.value.code == f"DEPLOY_CHECK_FAILED {stage}"
 
 
+def test_report_check_failure_names_only_the_stage(shared, monkeypatch, capsys):
+    def unavailable(engine):
+        raise TimeoutError("private call details")
+
+    monkeypatch.setattr(deploy_check, "_wait_for_phone_reports", unavailable)
+    with pytest.raises(SystemExit) as failed:
+        deploy_check.main()
+    assert failed.value.code == "DEPLOY_CHECK_FAILED phone_reports"
+    captured = capsys.readouterr()
+    assert not captured.out and not captured.err
+
+
 def test_off_does_not_require_shared_stores(monkeypatch):
     monkeypatch.delenv("DEVELOPER_KEYS_DATABASE_URL", raising=False)
     monkeypatch.setenv("PLAYGROUND_MODE", "off")
