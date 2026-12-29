@@ -426,17 +426,20 @@ class Booking:
             raise
 
     async def _close_stale(self, owner: Scope) -> None:
-        """겹친 일정이 바뀌어 숨은 글 제안을 닫는다. 남겨 두면 다음 문자가 알린 새 충돌까지 막는다.
+        """일정이 바뀌어 숨은 제안을 닫는다. 남겨 두면 답할 수 없으면서 같은 일의 다음 문자까지 막는다.
 
-        문의할 수 있는 제안은 진행 중인 전화가 있을 수 있어 건드리지 않는다.
+        희망 시간 하나가 차서 숨은 제안도 닫아야 남은 시간으로 다시 돕는다. 확인이나 전화를 맡긴 제안은
+        보류 중이므로 닫지 않는다.
         """
         for record in await asyncio.to_thread(self.store.open_proposals, owner):
             number = record.proposal.proposal_id
             try:
-                _, receipt = await self._row(owner, number)
+                await self._row(owner, number)
             except ProposalNotRegistered:
                 continue
-            if not receipt.periods.windows and not await self.current(owner, number):
+            if await self.current(owner, number):
+                continue
+            if (await self.proposals.inspect(owner, number)).hold_state == "clear":
                 await asyncio.to_thread(self.store.expire_proposal, owner, number)
 
     async def _judge(self, owner: Scope, receipt: Receipt) -> None:

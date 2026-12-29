@@ -378,6 +378,46 @@ def test_a_problem_in_progress_is_not_offered_again_from_the_text(proxy, live, a
         assert again["proposal_ids"] == [] and offered(client, owner) == []
 
 
+@pytest.mark.parametrize("held", [False, True])
+def test_a_taken_preferred_time_does_not_hide_the_visit_forever(proxy, live, api, held):
+    """희망 시간 하나에 다른 일정이 생겨 제안이 숨었다. 맡긴 확인이 없으면 남은 시간으로 다시 돕는다."""
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        inquiry = inquiry_at(at + timedelta(hours=5))
+        left = period(at + timedelta(hours=7))
+        inquiry["windows"].append(left)
+        put_event(client, owner, "도예 수업", at, inquiry=inquiry)
+        device = _device(client, owner)
+        first = submit(client, owner, _notice(device, "도예 수업 안내")).raise_for_status().json()
+        (pid,) = map(UUID, first["proposal_ids"])
+        service, (scope,) = client.app_state["booking"], live[0].owners
+
+        async def take():
+            basis = await service.proposals.inspect(scope, pid)
+            return await service.proposals.hold(scope, pid, basis.problem_ref, "accepted")
+
+        if held:
+            assert client.portal.call(take) == "held"
+        put_event(client, owner, "저녁 모임", at + timedelta(hours=5))
+        assert offered(client, owner) == []
+        again = submit(client, owner, _notice(device, "도예 수업 알림")).raise_for_status().json()
+        still_open = [record.proposal.proposal_id for record in service.store.open_proposals(scope)]
+        if held:
+            # 확인이나 전화가 진행 중이면 그 제안을 닫지도, 또 제안하지도 않는다.
+            assert again["proposal_ids"] == [] and still_open == [pid]
+            return
+        (new,) = map(UUID, again["proposal_ids"])
+        assert new != pid and still_open == [new]
+        assert [UUID(item["proposal_id"]) for item in offered(client, owner)] == [new]
+        _, receipt = client.portal.call(service._row, scope, new)
+        assert [slot.model_dump(mode="json") for slot in receipt.periods.windows] == [
+            {key: value.replace("+00:00", "Z") for key, value in left.items()}
+        ]
+        assert not live[1].events and api[0] == []
+
+
 def test_freeing_the_preferred_time_does_not_offer_the_same_visit_twice(proxy, live, api):
     """글로 먼저 알린 예약이다. 희망 시간이 비어 문의할 수 있게 되어도 푸시를 또 보내지 않는다."""
     at = soon(3)
