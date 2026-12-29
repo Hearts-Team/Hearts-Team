@@ -427,7 +427,8 @@ class Booking:
     async def complete(self, owner: Scope, proposal_id: UUID, body: ProposalInquiry) -> Proposal:
         """사용자가 확인한 문의처로 본인 일정을 등록하고, 문의할 수 있는 새 제안으로 바꾼다.
 
-        앞의 제안은 해결된 것으로 닫는다. 같은 예약을 다른 문자가 알려도 다시 제안하지 않는다.
+        새 제안은 앞의 제안과 같은 일로 이어진다. 유효하거나 맡긴 동안에는 다른 문자가 알려도 또 제안하지
+        않는다.
         """
         row, receipt = await self._row(owner, proposal_id)
         facts = _told(row, receipt)
@@ -449,9 +450,8 @@ class Booking:
             if saved.review_at:
                 await self._evaluate(owner, saved, announce=False)
             rows = await asyncio.to_thread(self.store.sources, owner, (saved.event_id,))
-            # 끝나는 시각을 알고 보니 겹치지 않을 수도 있다. 그때도 답할 수 없는 제안을 남기지 않는다.
-            await self.proposals.resolve(owner, proposal_id)
             if not rows:
+                # 끝나는 시각을 알고 보니 겹치지 않는다. 나중에 정말 겹치면 다시 알린다.
                 raise HTTPException(409, "겹치지 않아 더 도울 일이 없습니다.")
         return await self.proposals.get_proposal(owner, rows[0].proposal_id)
 
@@ -493,6 +493,10 @@ class Booking:
     async def _evaluate(self, owner: Scope, receipt: Receipt, *, announce: bool = True) -> None:
         if not receipt.periods.windows:
             return await self._judge(owner, receipt)
+        # 사용자가 문의처를 더한 접수의 번호는 앞 제안의 번호다. 앞 제안을 닫아야 새 제안이 같은 일로
+        # 이어진다. 해결된 것은 아니어서, 문의를 끝내지 않고 희망 시간이 지나면 다시 도울 수 있다.
+        # 여기서 닫으면 저장하다 중단돼도 뒤에서 이어 간다. 알림의 접수에는 맞는 제안이 없다.
+        await asyncio.to_thread(self.store.expire_proposal, owner, receipt.notification_id)
         original = receipt.periods.original
         agenda = Agenda(self.storage.store, owner)
         try:
