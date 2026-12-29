@@ -843,6 +843,9 @@ async def _service(request: Request):
         if exc.code in ("not_found", "revoked"):
             raise HTTPException(404, "기기 또는 일정·제안을 확인하세요.") from None
         raise HTTPException(503, "예약 근거를 확인하지 못했습니다.") from None
+    except sa.exc.SQLAlchemyError:
+        # 앱 전체 처리기까지 올라가면 멀쩡한 API 키 저장소의 장애로 답한다.
+        raise HTTPException(503, "예약 저장소를 확인할 수 없습니다.") from None
 
 
 Service = Annotated[Booking, Depends(_service)]
@@ -930,7 +933,8 @@ async def proposals(request: Request, booking: Service) -> list[ProposalView]:
 async def get(request: Request, booking: Service, proposal_id: UUID) -> ProposalView:
     proposal = await booking.proposals.get_proposal(request.state.scope, proposal_id)
     if proposal.expires_at <= now() or not await booking.current(request.state.scope, proposal_id):
-        raise HTTPException(409, "제안이 만료되었거나 원본이 변경되었습니다.")
+        # 다른 기기에서 확인을 시작한 제안도 여기로 온다. 만료나 변경이라고만 하면 사실이 아니다.
+        raise HTTPException(409, "이미 확인을 시작했거나, 만료되었거나, 원본이 변경된 제안입니다.")
     return await booking.view(request.state.scope, proposal)
 
 

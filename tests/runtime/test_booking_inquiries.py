@@ -61,6 +61,20 @@ def _outcome(client, path, headers, expected):
         time.sleep(0.05)
 
 
+def _ended(client, path, headers):
+    """승인 대기나 실행이 끝날 때까지 기다린다. 종료 저장 중의 503은 다시 읽는다."""
+    deadline = time.monotonic() + 15
+    while True:
+        reply = client.get(path, headers=headers)
+        if reply.status_code == 200 and reply.json()["status"] not in (
+            "running",
+            "waiting_approval",
+        ):
+            return reply.json()
+        assert time.monotonic() < deadline, reply.text
+        time.sleep(0.05)
+
+
 @pytest.fixture
 def live(monkeypatch, proxy, engine, reopen, api, check_records):
     # CI용 DB 계정은 runtime 스키마만 소유한다. 동일한 PostgreSQL에서 기존 표를 쓴다.
@@ -574,6 +588,71 @@ def test_missing_phone_or_push_still_lists_real_proposals(proxy, live, monkeypat
 
 
 @pytest.mark.runtime_db
+def test_booking_store_outage_is_not_blamed_on_the_key_store(proxy, live, monkeypatch):
+    def down(*_, **__):
+        raise sa.exc.OperationalError("select 1", {}, ConnectionError())
+
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        device = _device(client, owner)
+        for name in ("register_device", "registered", "open_proposals", "get_proposal"):
+            monkeypatch.setattr(BookingStore, name, down)
+        for method, path, body in (
+            ("PUT", "/api/devices/" + device, {"platform": "ios", "push_token": TOKEN}),
+            ("POST", "/api/notifications", _notice(device, "공방 방문")),
+            ("GET", "/api/proposals", None),
+            ("GET", f"/api/proposals/{uuid4()}", None),
+        ):
+            reply = client.request(method, path, headers=owner, json=body)
+            # 키 저장소는 방금 이 요청을 인증했다.
+            assert reply.status_code == 503, (path, reply.text)
+            assert reply.json() == {"detail": "예약 저장소를 확인할 수 없습니다."}
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize(
+    "change,by", [("title", "pending"), ("windows", "pending"), ("title", "decision")]
+)
+def test_own_edit_while_waiting_is_not_told_as_lost_access(
+    proxy, live, api, monkeypatch, change, by
+):
+    _, kat = live
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    with shared_client(proxy) as client:
+        _connect_kat(client, kat)
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"], BOOKING_HEADER: "2"}
+        device = _device(client, owner)
+        uri, plan, saved = _plan(client, owner, "공방 방문")
+        notice = _notice(device, "공방 방문")
+        receipt = client.post("/api/notifications", headers=owner, json=notice).raise_for_status()
+        (pid,) = receipt.json()["proposal_ids"]
+        check = client.post(
+            f"/api/proposals/{pid}/check", headers=owner, json={"request_id": str(uuid4())}
+        ).raise_for_status()
+        path = "/api/runs/" + check.json()["run_id"]
+        waiting = wait_for_run(client, path, "waiting_approval", headers=owner, timeout=20)
+        if change == "title":
+            edited = {"title": "공방 방문(재료 준비)"}
+        else:
+            edited = {"inquiry": plan["inquiry"] | {"windows": plan["inquiry"]["windows"][1:]}}
+        body = plan | edited | {"expected_revision": saved["revision"]}
+        client.put(uri, headers=owner, json=body).raise_for_status()
+        if by == "pending":
+            client.get("/api/pending", headers=owner)
+        else:
+            aid = waiting["booking_state"]["current"]["approval"]["approval_id"]
+            decision = {"approval_id": aid, "option_id": "inquire_only", "approve": True}
+            client.post(path + "/decision", headers=owner, json=decision)
+        ended = _ended(client, path, owner)
+        # 승인을 먼저 처리했으면 지금 조건으로 한 번 더 확인한 뒤에 끝난다.
+        told = "제안의 조건이 달라져", "처리 조건을 확인하지 못했습니다."
+        assert ended["message"].startswith(told if by == "decision" else told[0])
+        # 본인이 고쳤을 뿐이다. 계정 연결을 확인하라고 하지 않는다.
+        assert "접근 권한" not in ended["message"] and not kat.dials
+
+
+@pytest.mark.runtime_db
 @pytest.mark.parametrize(
     "change,single",
     [
@@ -649,16 +728,7 @@ def test_recheck_between_approval_and_final_dial_blocks_changed_source(
         monkeypatch.setattr(service.client, "setup", setup)
         client.post(path + "/decision", headers=owner, json=decision).raise_for_status()
         client.portal.call(until, lambda: bool(changed))
-        end = time.monotonic() + 15
-        while True:
-            result = client.get(path, headers=owner)
-            if result.status_code == 200 and result.json()["status"] not in (
-                "running",
-                "waiting_approval",
-            ):
-                break
-            assert time.monotonic() < end
-            time.sleep(0.05)
+        _ended(client, path, owner)
         assert changed == [change]
         assert not kat.dials
 
