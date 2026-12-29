@@ -37,6 +37,7 @@ from app.contracts.proactivity import (
     ProposalSource,
     StaleProblem,
 )
+from app.core.config import ModelRole
 
 from .detection import (
     AD_LABEL,
@@ -340,7 +341,9 @@ async def _read(
     sleep: Sleep,
 ) -> Reading | UnknownReason:
     """업무명과 일정의 뜻을 묻는다. 어떤 이유로든 답을 쓸 수 없으면 그 이유를 돌려준다."""
-    reading = await _in_time(ask(model, Reading, _reading_messages(facts, doubtful), sleep))
+    # 알림을 읽은 모델이 판단도 맡는다. 같은 내용을 받는 업체를 늘리지 않는다.
+    messages = _reading_messages(facts, doubtful)
+    reading = await _in_time(ask(model, Reading, messages, sleep, role=ModelRole.NOTICE_READ))
     if isinstance(reading, Reading) and reading.steering:
         return UnknownReason.STEERED
     return reading
@@ -419,8 +422,8 @@ class Proposals:
     async def evaluate(self, event: Event, calendar: CalendarSnapshot | None) -> Proposal | None:
         """새로 알릴 일이면 제안을 저장하고 돌려준다. 알릴 일이 없거나 이미 알렸으면 None이다.
 
-        일정을 믿을 수 없어 겹치는지 모르면 ResourceReadError를 낸다. 알릴 일이 없는 것과 다르므로
-        일정을 다시 가져와 부른다.
+        일정을 믿을 수 없거나 모델이 답하지 않아 겹치는지 모르면 ResourceReadError를 낸다. 알릴 일이
+        없는 것과 다르므로 나중에 다시 부른다.
         """
         facts = NotificationFacts.model_validate(event.payload)
         if await asyncio.to_thread(self._store.offered, event.scope, event.event_id):
@@ -430,6 +433,9 @@ class Proposals:
         if not decision.tell:
             if findings.gap and decision.silence is None:
                 raise ResourceReadError("incomplete")
+            if decision.held and decision.unknown is UnknownReason.NO_RESPONSE:
+                # 겹치는지 묻지 못했을 뿐이다. 알릴 것이 없는 것과 다르다.
+                raise ResourceReadError("unavailable")
             return None
         return await self._offer(event, facts, decision)
 
@@ -642,7 +648,10 @@ class Proposals:
             Candidate(problem_id, [_entry(record) for record in records])
             for problem_id, records in problems.items()
         ]
-        answer = await _in_time(match(_entry(draft), candidates, self._model, self._sleep))
+        asking = match(
+            _entry(draft), candidates, self._model, self._sleep, role=ModelRole.NOTICE_READ
+        )
+        answer = await _in_time(asking)
         if isinstance(answer, UnknownReason) or answer.verdict != "same":
             return []
         return problems[candidates[answer.case - 1].case_id]

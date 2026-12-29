@@ -15,6 +15,8 @@ from alembic.config import Config
 from app.contracts import CalendarEvent, Event, NotificationFacts, Scope, TimeWindow
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import ConflictRef, StaleProblem
+from app.core.config import ModelRole
+from app.proactivity.detection import UnknownReason
 from app.proactivity.grouping import Match
 from app.proactivity.reasoning import Proposals
 from app.proactivity.store import proposals, pushes
@@ -508,6 +510,20 @@ def test_calendar_offer_skips_touching_events_and_keeps_the_first_conflict(servi
     )
 
 
+def test_the_notice_model_also_compares_two_offers(service, monkeypatch):
+    """같은 일인지 물을 때도 업무명을 다른 업체의 모델에 보내지 않는다."""
+    roles = []
+
+    async def compare(new, candidates, model, sleep, *, role):
+        roles.append(role)
+        return UnknownReason.UNSURE
+
+    monkeypatch.setattr("app.proactivity.reasoning.match", compare)
+    receive(service(), message("가상치과 예약", "9 15:00"))
+    receive(service(), message("스케일링", "9 15:00"))
+    assert roles == [ModelRole.NOTICE_READ]
+
+
 def test_an_offer_made_on_the_screen_is_saved_without_a_push(service):
     """사용자가 보고 있는 화면에서 만든 제안이다. 저장은 같고 푸시만 없다."""
     judge = service()
@@ -523,6 +539,16 @@ def test_an_offer_made_on_the_screen_is_saved_without_a_push(service):
     assert inspect(judge, proposal).state == "active"
     # 뒤에서 다시 보아도 이미 제안했으므로 푸시가 생기지 않는다.
     assert offer(one) is None and judge._store.unsent_pushes() == []
+
+
+def test_a_question_left_unanswered_is_not_silence(service):
+    """겹치는지 묻지 못했으면 나중에 다시 부르게 한다. 모델이 모른다고 답한 것은 다시 물어도 같다."""
+    dinner = event("저녁 약속", "9 16:30", "9 18:00")
+    movie = message("영화 관람", "9 15:00")
+    with pytest.raises(ResourceReadError) as failed:
+        receive(service(aws_error("ExpiredTokenException")), movie, dinner, listed=False)
+    assert failed.value.code == "unavailable"
+    assert receive(service(reading("unsure")), movie, dinner, listed=False) is None
 
 
 def test_a_conflict_is_chosen_over_a_deadline(service):
