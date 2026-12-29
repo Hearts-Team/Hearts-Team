@@ -23,6 +23,7 @@ from app.runtime.check_state import (
     ExecutionStep,
 )
 from app.runtime.grants import authorize_request, select_option
+from app.runtime.previews import RunPreviews
 
 from .check_fakes import EXAMPLES, CheckExample
 from .run_helpers import call
@@ -149,6 +150,11 @@ def test_calendar_requires_same_account_event_and_entire_verified_interval():
         assert result.preview.status == result.result.status
         if expected == "updated":
             assert result.result.status == TaskStatus.COMPLETED and not result.missing
+            after = "Hearts 일정에도 같은 시간으로 표시돼요."
+            assert result.result.message.endswith(after)
+            before = "캘린더에도 같은 시간으로 표시돼요."
+            row = _closed_as(updated, before, after)
+            assert ClosedCheck.model_validate(row).booking_result.summary.endswith(before)
             stopped = project_result(updated, TaskStatus.CANCELLED)
             assert (
                 stopped.result.status == TaskStatus.CANCELLED
@@ -315,6 +321,62 @@ def test_followup_refusal_preserves_alternative_but_a_missing_report_cannot_conf
     assert (
         resolved.result.status == TaskStatus.COMPLETED and resolved.resolve and not resolved.booking
     )
+
+
+def _closed_as(state, before, after):
+    """문구를 고치기 전의 서버가 저장한 종료 기록을 만든다."""
+    result = project_result(state, TaskStatus.COMPLETED)
+    now = result.result.message
+    assert after in now
+    old = now.replace(after, before)
+    saved = result.model_copy(
+        update={
+            "result": result.result.model_copy(update={"message": old}),
+            "booking": result.booking and result.booking.model_copy(update={"summary": old}),
+            "preview": RunPreviews.check_result(result.result.status, old),
+        }
+    )
+    closed = build_closed_check(
+        state,
+        TaskStatus.COMPLETED,
+        None,
+        view_version=3,
+        expires_at=state.execution.target_until,
+    )
+    return closed.model_dump() | {
+        "result": saved.result,
+        "booking_result": saved.booking,
+        "result_preview": saved.preview,
+        "first_result_digest": saved.digest(),
+    }
+
+
+def test_blocked_call_is_told_as_for_now_and_the_earlier_sentence_still_loads():
+    state, _ = approved()
+    blocked = CallEvidence(
+        dispatch="not_sent",
+        reason="unsupported",
+        report="unavailable",
+        target_match="unknown",
+        effect="unknown",
+        answer="unknown",
+        alternatives=(),
+    )
+    step = state.execution.phone.model_copy(
+        update={"evidence": blocked, "outcome": ToolOutcome.FAILED}
+    )
+    state = state.model_copy(
+        update={"execution": state.execution.model_copy(update={"phone": step})}
+    )
+    told = project_result(state, TaskStatus.COMPLETED)
+    after = "지금은 전화를 걸 수 없어요."
+    assert told.result.message == after + " 전화하거나 일정을 바꾸지 않았어요."
+    before = "승인한 방식으로 전화할 수 없어요."
+    # 배포 직전에 끝난 실행을 격리하면 그 사용자의 승인 목록까지 503이 된다.
+    row = _closed_as(state, before, after)
+    assert ClosedCheck.model_validate(row).result.message.startswith(before)
+    with pytest.raises(ValueError):
+        ClosedCheck.model_validate(_closed_as(state, "다른 문구.", after))
 
 
 def test_contradictory_closed_result_is_hidden_and_quarantined_after_restart(monkeypatch):

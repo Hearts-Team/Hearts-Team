@@ -18,7 +18,16 @@ from tests.interaction.test_phone import sample_report
 
 from .api_helpers import issue, shared_client, wait_for_run
 from .run_helpers import until
-from .test_booking_inquiries import NUMBER, TOKEN, _device, _model, _notice, _outcome, _plan
+from .test_booking_inquiries import (
+    NUMBER,
+    TOKEN,
+    _device,
+    _korean,
+    _model,
+    _notice,
+    _outcome,
+    _plan,
+)
 from .test_booking_inquiries import live as live
 
 
@@ -251,7 +260,7 @@ def test_result_recovered_after_source_deleted_and_server_restarted(proxy, live,
         operation = dial["inputs"]["operationId"]
         headers, _ = sample_report(operation)
         kat.state = "COMPLETED"
-        slot = approval["allowed_windows"][0]["start"]
+        slot = _korean(approval["allowed_windows"][0]["start"])
         report = {"operationId": operation, "outcome": "ANSWERED", "alternatives": [slot]}
         client.post("/kat/result", headers=headers, json=report).raise_for_status()
         result = _outcome(client, path, owner, "ANSWERED")

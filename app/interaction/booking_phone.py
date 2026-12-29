@@ -360,8 +360,10 @@ class KatBookingPhone:
                         destination = await self._destination(binding, req)
                 except (KatError, KeyError, TypeError, ValueError, TimeoutError, ConnectionError):
                     return await self._block(record, "unsupported")
-                except ResourceReadError:
-                    return await self._block(record, "target_changed")
+                except ResourceReadError as exc:
+                    # 원본을 잠시 읽지 못한 것은 대상이 바뀐 것이 아니다. 어느 쪽이든 전화하지 않는다.
+                    changed = exc.code in ("not_found", "revoked")
+                    return await self._block(record, "target_changed" if changed else "unsupported")
                 if destination is None:
                     return await self._block(record, "target_changed")
                 spec, valid_until = destination
