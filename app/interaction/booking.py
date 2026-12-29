@@ -16,7 +16,8 @@ from uuid import UUID, uuid4, uuid5
 from weakref import WeakValueDictionary
 
 import sqlalchemy as sa
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from psycopg import Error as PsycopgError
 from pydantic import AwareDatetime, BaseModel, Field
 
@@ -32,6 +33,7 @@ from app.contracts import (
 )
 from app.contracts.agenda import AgendaEntry, AgendaWrite, ProposalInquiry
 from app.contracts.booking import TargetRefs
+from app.contracts.notification import DeviceSequence
 from app.contracts.operations import ResourceReadError
 from app.core.config import (
     BedrockConfig,
@@ -51,6 +53,7 @@ from app.integration.notices import read_notice
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
 from app.proactivity.reasoning import Proposals
 from app.proactivity.state import _same_deadline, same_name
+from app.proactivity.store import OutdatedRequest
 from app.runtime.check_delivery import DeliveryProviders
 from app.runtime.check_execution import ExecutionProviders
 from app.runtime.check_registry import ProposalRegistry
@@ -729,7 +732,31 @@ async def _service(request: Request):
 Service = Annotated[Booking, Depends(_service)]
 
 
-@router.put("/devices/{device_id}", status_code=204, summary="기기 등록 또는 푸시 토큰 교체")
+class OutdatedDevice(BaseModel):
+    detail: str
+    sequence: int = Field(description="마지막으로 처리한 순번")
+
+
+_OUTDATED = {409: {"model": OutdatedDevice, "description": "이 기기의 더 최근 요청을 이미 처리함"}}
+
+
+async def _change_device(change, *args) -> JSONResponse | None:
+    """순번이 뒤처진 앱이 이어서 셀 수 있도록 409에 마지막으로 처리한 순번을 담는다."""
+    try:
+        await asyncio.to_thread(change, *args)
+    except OutdatedRequest as exc:
+        detail = "이 기기의 더 최근 요청을 이미 처리했습니다."
+        body = OutdatedDevice(detail=detail, sequence=exc.sequence)
+        return JSONResponse(body.model_dump(), status_code=409)
+    return None
+
+
+@router.put(
+    "/devices/{device_id}",
+    status_code=204,
+    summary="기기 등록 또는 푸시 토큰 교체",
+    responses=_OUTDATED,
+)
 async def register(request: Request, booking: Service, device_id: UUID, body: DeviceRegistration):
     pattern = (
         r"(?:[a-fA-F0-9]{2}){16,2048}" if body.platform == "ios" else r"[A-Za-z0-9_:.=-]{16,4096}"
@@ -741,13 +768,26 @@ async def register(request: Request, booking: Service, device_id: UUID, body: De
         raise HTTPException(422, "기기 푸시 토큰을 확인하세요.")
     if body.platform == "ios" and body.push_token:
         body = body.model_copy(update={"push_token": body.push_token.lower()})
-    await asyncio.to_thread(booking.store.register_device, request.state.scope, device_id, body)
-    booking.outbox.changed.set()
+    scope = request.state.scope
+    outdated = await _change_device(booking.store.register_device, scope, device_id, body)
+    if outdated is None:
+        booking.outbox.changed.set()
+    return outdated
 
 
-@router.delete("/devices/{device_id}", status_code=204, summary="내 기기 등록 해제")
-async def unregister(request: Request, booking: Service, device_id: UUID):
-    await asyncio.to_thread(booking.store.unregister_device, request.state.scope, device_id)
+@router.delete(
+    "/devices/{device_id}", status_code=204, summary="내 기기 등록 해제", responses=_OUTDATED
+)
+async def unregister(
+    request: Request,
+    booking: Service,
+    device_id: UUID,
+    sequence: Annotated[
+        DeviceSequence | None, Query(description="등록할 때 보내는 sequence와 이어지는 순번")
+    ] = None,
+):
+    scope = request.state.scope
+    return await _change_device(booking.store.unregister_device, scope, device_id, sequence)
 
 
 @router.post("/notifications", status_code=202, summary="예약·마감에 관한 알림 접수")

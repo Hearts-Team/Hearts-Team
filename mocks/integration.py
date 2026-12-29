@@ -166,6 +166,8 @@ class FakeBookingResources:
         }
         self.calls: dict[UUID, tuple[Scope, DialDestination]] = {}
         self._changes: dict[UUID, _CalendarChange] = {}
+        # 전송 기록과 달리 원본의 비공개 작업 표식은 쓰기에 성공한 버전에만 남는다.
+        self._event_markers: dict[tuple[UUID, str, str], UUID] = {}
         self.revoked: set[UUID] = set()
         self.offline = False
         self.incomplete = False
@@ -371,9 +373,9 @@ class FakeBookingResources:
         self.update_calls += 1
         outcome = ToolOutcome.FAILED
         if event.revision == action.expected_revision:
-            self.events[key] = event.model_copy(
-                update={"window": window, "revision": f"{event.revision}+"}
-            )
+            revision = f"{event.revision}+"
+            self.events[key] = event.model_copy(update={"window": window, "revision": revision})
+            self._event_markers[account, event_id, revision] = action.operation_id
             self.synced_at = now
             outcome = ToolOutcome.SUCCEEDED
         return CalendarDispatch(
@@ -408,9 +410,11 @@ class FakeBookingResources:
             if not self.incomplete:
                 end = event.window.end.astimezone(UTC)
                 evidence["end"] = end.isoformat()
-                if start == window.start.astimezone(UTC) and end == window.end.astimezone(UTC):
+                marker = self._event_markers.get((account, event_id, event.revision))
+                evidence["marked"] = marker == action.operation_id
+                if evidence["marked"] and event.window == window:
                     verdict = Verdict.APPLIED
-                elif event.revision == action.expected_revision:
+                elif not evidence["marked"] and event.revision == action.expected_revision:
                     verdict = Verdict.NOT_APPLIED
         return Verification(
             operation_id=action.operation_id,
