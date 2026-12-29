@@ -86,6 +86,8 @@ def test_calendar_approval(monkeypatch, change, case, outcome, updates):
         if case == "approve":
             # 외부에서 수정할 수 없는 도구는 중첩 인자가 바뀌어도 저장된 승인 원본으로 실행한다.
             run.approval.action.arguments["changes"]["start"] = OTHER
+            view.approval.action.arguments["changes"]["start"] = OTHER
+            assert run.approval.action.arguments["changes"]["start"] == AFTER
         elif case == "edited_elsewhere":
             calendar.edit("e1", start=OTHER)
             await run.suspend()

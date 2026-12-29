@@ -285,6 +285,8 @@ def test_batch_keys_outside_git_and_separate_from_web(tmp_path, monkeypatch, pro
         conn.exec_driver_sql(statement)
         conn.exec_driver_sql(statement)
         assert conn.scalar(sa.select(sa.func.count()).select_from(keys)) == 2
+        # SQLite는 UUID 리터럴을 그대로 저장한다. SQLAlchemy가 발급 ID를 재조회하는 형식에 맞춘다.
+        conn.exec_driver_sql("UPDATE developer_keys SET id = replace(id, '-', '')")
     monkeypatch.delenv("DEVELOPER_KEYS_ADMIN")
     with TestClient(create_app(), base_url=f"http://{HOST}", headers=proxy) as client:
         assert client.get("/config", headers=web()).json()["developer_keys"] is False

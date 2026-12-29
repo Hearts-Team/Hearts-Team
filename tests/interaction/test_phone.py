@@ -604,7 +604,7 @@ def test_phone_resumes_into_browser(client, monkeypatch, fake, mixed):
     assert decide_run(client, path, approval, "true").status_code == 422
     forged = {"approval_id": approval["approval_id"], "approve": True, "preview": preview}
     assert client.post(path + "/decision", json=forged).status_code == 422
-    decision = decide_run(client, path, approval, True, EDITS)
+    decision = decide_run(client, path, approval, True, EDITS | {"conditions": " 오후 8시 "})
     assert decision.status_code == 200
     final = decision.json()["approval"]
     assert final["approval_id"] == approval["approval_id"]

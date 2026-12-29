@@ -72,7 +72,13 @@ from app.integration.venues import Book, CalendarPlan, Changed
 from app.interaction import web_search
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_RULES, browser_spec, build_browser_model
-from app.interaction.phone import PHONE_RULES, PhoneService, phone_tool
+from app.interaction.phone import (
+    PHONE_RULES,
+    PhoneService,
+    normalize_call_edits,
+    phone_tool,
+    revise_call,
+)
 from app.interaction.voice import VoiceCharacter, VoiceOutput
 from app.memory import conversation
 from app.memory.evidence import Evidence, MemoryChanged, MemoryInput
@@ -620,7 +626,7 @@ class Run:
         self.received_at: datetime | None = None
         self.voice_character = voice_character
         self.lookups: list[Lookup] = []
-        self.approval: Approval | None = None
+        self._approval: Approval | None = None
         self.clarification: Clarification | None = None
         self.answer: ClarificationAnswer | None = None
         self._submitting: ClarificationAnswer | None = None
@@ -941,6 +947,15 @@ class Run:
             self.jpeg = jpeg
 
     @property
+    def approval(self) -> Approval | None:
+        """화면이나 호출부에서 중첩 인자를 바꿔도 대기 중인 승인 원본을 보존한다."""
+        return self._approval.model_copy(deep=True) if self._approval is not None else None
+
+    @approval.setter
+    def approval(self, value: Approval | None) -> None:
+        self._approval = value.model_copy(deep=True) if value is not None else None
+
+    @property
     def active(self) -> bool:
         """동시 실행 한도에 포함되는지. 승인을 기다리는 실행은 자리를 차지하지 않는다."""
         return self._slot is not None and self._slot.is_set()
@@ -1038,6 +1053,7 @@ class Run:
                 if self.pending_question
                 else TaskStatus.WAITING_APPROVAL
             )
+        approval = self.approval
         progress = result = None
         if self.result is None and execution and not self.waiting:
             status = (
@@ -1054,18 +1070,18 @@ class Run:
             progress = self.previews.progress(
                 status=status,
                 active=self.active,
-                resuming=self.restored or self.approval is not None or self.answer is not None,
+                resuming=self.restored or approval is not None or self.answer is not None,
             )
         else:
             status = self.result.status
             result = self.previews.result(
                 status,
-                self.approval.status if self.approval else None,
-                unknown=bool(self.approval and self.approval.recovery_reason == "unknown_outcome"),
+                approval.status if approval else None,
+                unknown=bool(approval and approval.recovery_reason == "unknown_outcome"),
             )
         return RunView(
             mobile=self.mobile.grant if self.mobile else None,
-            approval=self.approval if self.checks is None else None,
+            approval=approval if self.checks is None else None,
             booking_approval=current.approval if current else None,
             booking_state=booking_state,
             clarification=public_check_question(self.pending_question)
@@ -1092,10 +1108,9 @@ class Run:
         )
 
     def _record(self, event: AgentEvent) -> None:
-        approved = self.approval and self.approval.status == ApprovalStatus.APPROVED
-        self.previews.record(
-            event, approved_tool=self.approval.action.tool_name if approved else None
-        )
+        approval = self._approval
+        approved = approval and approval.status == ApprovalStatus.APPROVED
+        self.previews.record(event, approved_tool=approval.action.tool_name if approved else None)
         self.summary = event
         if event.tool_name:
             self.storage.refresh_widgets(self.task.scope)
@@ -2745,27 +2760,25 @@ class Run:
 
     def decide(self, status: ApprovalStatus, edits: dict[str, str] | None = None) -> bool:
         """기다리던 승인안에 결정을 한 번만 적용하고 실행을 이어 간다."""
-        if (
-            self.check is not None
-            or not self.waiting
-            or self.pending_question
-            or self.approval is None
-        ):
+        approval = self.approval
+        if self.check is not None or not self.waiting or self.pending_question or approval is None:
             return False
-        action = self.approval.action
+        action = approval.action
         if action.tool_name not in self.selected_actions():
             raise ValueError("이 요청에서 선택하지 않은 작업입니다.")
         if edits is not None:
-            if self.approval.recovery_reason:
+            if approval.recovery_reason:
                 raise ValueError("재확인 중인 요청은 수정할 수 없습니다.")
             tools, _ = self._tools()
             spec = next((s for s in tools if s.tool.name == action.tool_name), None)
             if status != ApprovalStatus.APPROVED or not spec or not spec.revise:
                 raise ValueError("이 요청은 수정할 수 없습니다.")
-            preview = self.approval.preview
+            preview = approval.preview
             if preview and not edits.keys() <= {item.key for item in preview.inputs}:
                 raise ValueError("승인 화면에 없는 항목은 수정할 수 없습니다.")
             # 검증 실패 시 원래 초안과 만료 타이머를 유지한다.
+            if spec.revise is revise_call:
+                edits = normalize_call_edits(edits)
             arguments = spec.revise(action.model_copy(deep=True).arguments, edits.copy())
             # 미리보기 유무와 관계없이 사용자가 지정한 인자만 바꾼다.
             if not same_arguments(arguments, action.arguments | edits):
@@ -2775,7 +2788,7 @@ class Run:
                 preview.check_inputs(action)
         self.expiry.cancel()
         self.waiting = False
-        self.approval = self.approval.model_copy(update={"status": status, "action": action})
+        self.approval = approval.model_copy(update={"status": status, "action": action})
         self._launch()
         return True
 

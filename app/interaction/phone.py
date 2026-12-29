@@ -578,7 +578,8 @@ class PhoneService:
                     raise HTTPException(422, "취소할 때는 내용을 수정할 수 없습니다.")
                 action = call.approval.action
                 try:
-                    arguments = revise_call(action.arguments, edits)
+                    edits = normalize_call_edits(edits)
+                    arguments = revise_call(action.model_copy(deep=True).arguments, edits.copy())
                     if not same_arguments(arguments, action.arguments | edits):
                         raise ValueError
                 except ValueError:
@@ -947,10 +948,17 @@ def check_call(arguments: Arguments) -> Arguments:
         ) from None
 
 
-def revise_call(arguments: Arguments, edits: dict[str, str]) -> Arguments:
+def normalize_call_edits(edits: dict[str, str]) -> dict[str, str]:
+    """CallSpec과 동일하게 사용자가 편집한 문자열의 앞뒤 공백만 제거한다."""
     if not edits.keys() <= {"objective", "conditions", "restrictions"}:
         raise ValueError("목적, 조건, 제한만 수정할 수 있습니다.")
-    return check_call(arguments | edits)
+    if not all(isinstance(value, str) for value in edits.values()):
+        raise ValueError("전화 초안은 문자열로만 수정할 수 있습니다.")
+    return {name: value.strip() for name, value in edits.items()}
+
+
+def revise_call(arguments: Arguments, edits: dict[str, str]) -> Arguments:
+    return check_call(arguments | normalize_call_edits(edits))
 
 
 def preview_call(action: Action) -> ApprovalPreview:
