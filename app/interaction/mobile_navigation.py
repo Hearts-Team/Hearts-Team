@@ -13,6 +13,9 @@ def _digest(parts: object) -> bytes:
 
 
 def page_key(screen: Screen) -> bytes:
+    if screen.app_key.lower() == "com.apple.calculator" and screen.image_jpeg:
+        # 계산 결과가 접근성 값으로만 제공되면 같은 키 목록에서 표시창만 바뀐다.
+        return _digest(screen.image_jpeg)
     # 네이티브 핸들, 읽기 순서, 일시적으로 비활성화된 actions는 바뀔 수 있다.
     # 수량, 선택한 탭, 행 문구가 바뀌면 새 화면이다.
     return _digest(sorted((e.role, e.label, e.context or "") for e in screen.elements))
