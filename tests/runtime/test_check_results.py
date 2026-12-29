@@ -181,7 +181,17 @@ def test_only_matching_timely_confirmation_and_no_unpromised_calendar():
     booked = project_result(checkup, TaskStatus.COMPLETED)
     assert booked.booking.outcome == "CONFIRMED" and booked.booking.confirmed_end is None
     assert booked.result.status == TaskStatus.COMPLETED
-    assert booked.booking.calendar == "not_requested" and not booked.resolve and not booked.missing
+    assert booked.booking.calendar == "not_requested" and booked.resolve and not booked.missing
+    # 확정됐다고 들었어도 승인과 맞지 않으면 끝난 일로 닫지 않는다.
+    called = checkup.execution.phone
+    outside = called.evidence.model_copy(
+        update={"start": called.evidence.start + timedelta(days=1)}
+    )
+    checkup.execution = checkup.execution.model_copy(
+        update={"phone": called.model_copy(update={"evidence": outside})}
+    )
+    unsure = project_result(checkup, TaskStatus.COMPLETED)
+    assert unsure.booking.outcome == "UNKNOWN" and not unsure.resolve
     state, _ = approved()
     phone = state.execution.phone
     assert answered.booking.alternatives == (phone.evidence.start,)

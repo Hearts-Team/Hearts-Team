@@ -16,6 +16,7 @@ from app.core import gateway
 from app.memory.retrieval import Selection
 from examples import memory_scenes as scenes
 from examples.memory_grading import Judgement, Verdict
+from tools.memory_lab.request import read_memory_request
 
 CORRECT = "회의는 며칠에 하는 게 좋을까요?"
 
@@ -59,7 +60,7 @@ def test_expiry_and_answer_date_use_the_same_seoul_clock(model):
 
     assert row["clock"] == clock and row["model"] == "offline-scene"
     selection = model.select.await_args.args[0][-1].text
-    assert [m["text"] for m in json.loads(selection)["memories"]] == [active.text]
+    assert [m["text"] for m in read_memory_request(selection)["memories"]] == [active.text]
     request = model.ainvoke.await_args.args[0][-1].text
     assert "오늘은 2026-12-24입니다." in request
     assert active.text in request and expired.text not in request

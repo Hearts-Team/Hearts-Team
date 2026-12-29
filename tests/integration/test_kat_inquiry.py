@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+from typing import get_args
 from uuid import uuid4
 
 import httpx
 import pytest
 
 from app.integration.connectors.kat import CallSpec, KatClient, KatError, KatSettings
+from app.interaction.phone import ConfirmPayload
 
 
 class KatAPI:
@@ -86,11 +88,40 @@ def test_inquiry_uses_separate_agent_and_only_structured_report():
     assert api.dials[0]["inputs"]["operationId"] == str(operation)
 
 
-@pytest.mark.parametrize("drift", ["extra_tool", "changed_tool", "changed_prompt"])
-def test_inquiry_aborts_if_provider_configuration_changed(drift):
+def test_confirm_agent_is_separate_and_its_tool_fits_the_report_we_accept():
     api = KatAPI()
     client = make_client(api)
     _, _, inquiry = asyncio.run(client.setup(inquiry_only=True))
+    before = json.dumps([api.agents, api.tools], sort_keys=True)
+    _, _, confirm = asyncio.run(client.setup(confirm=True))
+    assert confirm != inquiry
+    assert asyncio.run(client.setup(confirm=True))[2] == confirm
+    assert len(api.agents) == 2 and not api.dials
+    # 확정 에이전트를 만들어도 문의 전용 에이전트의 지시와 도구는 그대로다.
+    assert json.dumps([api.agents[:1], {1: api.tools[1]}], sort_keys=True) == before
+    prompt = api.agents[1]["prompt"]
+    assert "다시 읽고" in prompt and "확정된 것이 맞습니까?" in prompt
+    # KAT 문서의 한도. 넘으면 에이전트를 만들지 못해 발신이 막힌다.
+    assert len(prompt) <= 8000 and len(api.agents[1]["greeting"]) <= 600
+    (tool,) = api.tools[confirm]
+    fields = tool["inputSchema"]["properties"]
+    assert set(tool["inputSchema"]["required"]) == set(fields) == set(ConfirmPayload.model_fields)
+    allowed = {"type", "description", "enum", "items"}
+    assert all(set(field) <= allowed for field in fields.values())
+    assert all(len(field.get("description", "")) <= 300 for field in fields.values())
+    for name in ("outcome", "booking"):
+        accepted = get_args(ConfirmPayload.model_fields[name].annotation)
+        assert set(fields[name]["enum"]) == set(accepted)
+    with pytest.raises(ValueError):
+        asyncio.run(client.setup(inquiry_only=True, confirm=True))
+
+
+@pytest.mark.parametrize("mode", ["inquiry_only", "confirm"])
+@pytest.mark.parametrize("drift", ["extra_tool", "changed_tool", "changed_prompt"])
+def test_inquiry_aborts_if_provider_configuration_changed(drift, mode):
+    api = KatAPI()
+    client = make_client(api)
+    _, _, inquiry = asyncio.run(client.setup(**{mode: True}))
     if drift == "extra_tool":
         api.tools[inquiry].append({"name": "unexpected"})
     elif drift == "changed_tool":
@@ -98,15 +129,16 @@ def test_inquiry_aborts_if_provider_configuration_changed(drift):
     else:
         api.agents[0]["prompt"] = "변경된 지침"
     with pytest.raises(KatError):
-        asyncio.run(client.setup(inquiry_only=True))
+        asyncio.run(client.setup(**{mode: True}))
     assert not api.dials
 
 
+@pytest.mark.parametrize("mode", ["inquiry_only", "confirm"])
 @pytest.mark.parametrize("url,secret", [("", ""), ("https://example.invalid/kat/result", "")])
-def test_inquiry_requires_callback_before_any_provider_request(url, secret):
+def test_inquiry_requires_callback_before_any_provider_request(url, secret, mode):
     def unexpected(_):
         pytest.fail("결과 수신 설정 없이 KAT에 요청함")
 
     client = KatClient(KatSettings("fake", url, secret), httpx.MockTransport(unexpected))
     with pytest.raises(KatError):
-        asyncio.run(client.setup(inquiry_only=True))
+        asyncio.run(client.setup(**{mode: True}))
