@@ -9,7 +9,9 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import FastAPI
 
+from app.contracts import Memory
 from app.core import gateway
+from app.memory.store import MemoryStore
 from app.playground import scope_for
 from tools.phone_lab import journey, photos
 from tools.phone_lab.fakes import Google, Kat, ScriptedModel, install_transports
@@ -312,6 +314,28 @@ def test_chat_refusal_revokes_even_a_previously_displayed_offer(trial, refusal):
     assert offer
     trial.chat(refusal)
     assert not find(trial.get(), "shop_call")
+    trial.request(command(offer, "shop_call"), 409)
+    assert not trial.outbound
+
+
+def test_a_sensitive_refusal_invalidates_a_shown_offer_without_sharing_it(trial):
+    trial.chat("네가 대신 해 줘. 전화하는 거 진짜 싫어")
+    trial.receive()
+    trial.login()
+    offer = find(trial.act("shop_submit"), "shop_call")
+    assert offer and "대신" in offer["title"]
+
+    async def refuse():
+        memories = MemoryStore(trial.lab.storage.store, trial.owner)
+        consent = await memories.decide_consent(True, at=datetime.now(UTC))
+        private = Memory(
+            text="공황장애가 있어서 전화는 절대 하지 마", source="chat:private", about_user=True
+        )
+        await memories.remember(uuid4(), [], [private], consent)
+
+    trial.client.portal.call(refuse)
+    page = trial.get()
+    assert not find(page, "shop_call") and "공황장애" not in str(page)
     trial.request(command(offer, "shop_call"), 409)
     assert not trial.outbound
 

@@ -29,6 +29,14 @@ SAMPLES = [
     ("전화하기 불편하니 대신 해줘", OWN, True, True),
     ("전화하는 게 떨려서 위임하고 싶어", OWN, True, True),
     ("전화 걸기 무서워, 대신 걸어줘", OWN, True, True),
+    ("네가 대신 해 줘. 전화하는 거 진짜 싫어", OWN, True, True),
+    ("대신 전화해 줘. 전화하는 거 싫어", OWN, True, True),
+    ("대신 전화하는 건 싫어", OWN, True, None),
+    ("대신 전화 걸어 주는 건 싫어", OWN, True, None),
+    ("대신 전화는 안 돼", OWN, True, None),
+    ("전화는 절대 하지 마", "mail:", True, False),
+    ("전화는 절대 하지 마", OWN, False, False),
+    ("인증번호 1234, 전화 금지", OWN, True, None),
     ("전화는 싫어", OWN, True, False),
     ("전화하기 부담돼. 대신 문자해 줘", OWN, True, False),
     ("대신 해 줄래", OWN, True, False),
@@ -114,6 +122,16 @@ async def scene(text, source, about, expected, *, change=""):
                 uuid4(),
                 [Memory(text="이제 내 대신 전화 걸지 마", source="chat:new", about_user=True)],
             )
+        elif change in ("sensitive_refusal", "sensitive_other"):
+            private = (
+                "공황장애가 있어서 전화는 절대 하지 마"
+                if change == "sensitive_refusal"
+                else "건강 때문에 전화하기 부담스러워"
+            )
+            consent = await memory.decide_consent(True, at=t)
+            await memory.remember(
+                uuid4(), [], [Memory(text=private, source="chat:private", about_user=True)], consent
+            )
         elif change in ("too_many", "too_long", "long_refusal"):
             for index in range(65 if change == "too_many" else 3):
                 phrase = "전화 " + "량" * (1 if change == "too_many" else 1500)
@@ -138,6 +156,8 @@ async def scene(text, source, about, expected, *, change=""):
                     said_at=t - timedelta(days=day),
                 )
     current = await snapshot(request, facts, receipt)
+    if change == "sensitive_other":
+        assert current and current.statements == [text]
     actual = await judge(request, current, live=False) if current else None
     assert actual is expected
     if actual:
@@ -164,6 +184,8 @@ def test_distinguish_general_and_personal_offer(text, source, about, expected):
         ("expired", False),
         ("correction", False),
         ("refusal", None),
+        ("sensitive_refusal", None),
+        ("sensitive_other", True),
         ("noise", True),
         ("too_many", False),
         ("too_long", False),

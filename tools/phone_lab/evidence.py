@@ -35,14 +35,17 @@ _DELEGATE = re.compile(
 )
 
 
-def refuses(messages: list[str]) -> bool:
-    return any(
+def refuses(text: str) -> bool:
+    # “대신 해 줘. 전화하는 거 싫어”의 싫다는 말은 대행을 거절한 것이 아니다.
+    return bool(
         re.search(
-            r"하지\s*마|걸지\s*마|하지\s*말|걸지\s*말|제안하지|금지|원치\s*않|대신.{0,20}(?:싫|안\s*돼)|do not call|don't call",
+            r"하지\s*마|걸지\s*마|하지\s*말|걸지\s*말|제안하지|금지|원치\s*않|"
+            r"대신\s*(?:(?:전화|통화|연락)[를는가]?\s*)?"
+            r"(?:(?:하는|거는|해\s*주는|걸어\s*주는)\s*(?:것|거|게|건)[은는이가]?\s*)?"
+            r"(?:싫|안\s*돼)|do\s+not\s+call|don['’]t\s+call",
             text,
             re.I,
         )
-        for text in messages
     )
 
 
@@ -125,18 +128,20 @@ async def snapshot(request: Request, facts: Facts, receipt: Receipt) -> Snapshot
         return None
     if receipt.number not in records[facts.keys["return"]].text:
         return None
-    relevant = {
-        k: m
-        for k, m in records.items()
-        if m.source.startswith("chat:")
-        and m.about_user
-        and not k.startswith(SENSITIVE)
-        and PHONE.search(m.text)
-        and not secret_ranges(m.text)
-    }
+    relevant = {}
+    for key, item in records.items():
+        if (
+            not item.source.startswith("chat:")
+            or not item.about_user
+            or not PHONE.search(item.text)
+        ):
+            continue
+        # 거절은 민감한 발언에 섞여 있어도 이 서버에서 적용한다. 문장 자체는 전송하지 않는다.
+        if refuses(item.text):
+            return None
+        if not key.startswith(SENSITIVE) and not secret_ranges(item.text):
+            relevant[key] = item
     statements = [m.text for m in relevant.values()]
-    if refuses(statements):
-        return None
     # 정정의 일부만 모델에 보내지 않는다. 한도를 넘으면 원본 대조는 유지하고 일반 제안만 한다.
     if len(statements) > 64 or sum(map(len, statements)) > 4000:
         statements = []

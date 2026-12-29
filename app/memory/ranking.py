@@ -7,7 +7,8 @@ from app.contracts import Context, Memory, Scope
 
 # 모델별 어휘를 내려받지 않는다. 비용 예약과 마찬가지로 UTF-8 한 바이트를 한 토큰으로 잡는다.
 # 답변 모델에 보내는 세 필드뿐 아니라 만료 시각과 Scope까지 포함한 Context의 상한이다.
-CONTEXT_MAX_TOKENS = 32_768
+# 짧은 발언을 여러 페이지에서 가져올 때도 출처와 만료 시각이 차지하는 공간을 확보한다.
+CONTEXT_MAX_TOKENS = 65_536
 
 
 def distinct_positions(
