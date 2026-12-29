@@ -4,13 +4,14 @@ import asyncio
 import os
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
+import httpx
 import pytest
 import sqlalchemy as sa
 
 from app.contracts import DeviceRegistration, PushNotification, Scope
-from app.interaction import booking_outbox
+from app.interaction import apns, booking_outbox
 from app.interaction.booking_outbox import BookingOutbox
 from app.interaction.push_failure import InvalidDevice, SendFailed
 from app.proactivity import booking_store
@@ -182,11 +183,17 @@ def test_outage_doubles_the_wait_even_after_a_restart(pair, monkeypatch):
     assert start + timedelta(hours=1) == push.expires_at
 
 
+def told_to_wait(value):
+    return apns._failure(httpx.Response(503, headers={"retry-after": value}, json={}))
+
+
 @pytest.mark.parametrize(
     "failure,wait",
     [
         (SendFailed(400, "PayloadEmpty", "rejected"), None),
         (SendFailed(503, "UNAVAILABLE", after=timedelta(hours=5)), None),
+        (told_to_wait("Fri, 31 Dec 9999 23:59:59 GMT"), None),
+        (told_to_wait("0"), 30),
         (SendFailed(503, "UNAVAILABLE", after=timedelta(minutes=2)), 120),
         (SendFailed(503, "ServiceUnavailable", least=timedelta(minutes=15)), 900),
     ],
@@ -290,6 +297,69 @@ def test_registering_the_same_token_does_not_retry_a_rejected_push(pair):
     )
     asyncio.run(second._flush())
     assert calls == [TOKEN]
+
+
+def test_unexpected_error_does_not_stop_other_pushes(pair, caplog):
+    owner, _, push, _, box, _ = pair
+    # 오류가 나는 기기보다 뒤에 확인한다.
+    last = UUID(int=2**128 - 1)
+    box.store.register_device(owner, last, DeviceRegistration(platform="ios", push_token=OTHER))
+    sent = asyncio.Queue()
+
+    async def send(token, notice):
+        if token == TOKEN:
+            raise RuntimeError("sensitive echo " + token)
+        sent.put_nowait(notice.reference_id)
+
+    box.senders = {"ios": SimpleNamespace(send=send)}
+    later = push.model_copy(update={"reference_id": uuid4()})
+
+    async def scenario():
+        worker = asyncio.create_task(box.run())
+        try:
+            assert await asyncio.wait_for(sent.get(), 5) == push.reference_id
+            await box.submit(owner, later, result_version=1)
+            assert await asyncio.wait_for(sent.get(), 5) == later.reference_id
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(scenario())
+    errors = [record.getMessage() for record in caplog.records if record.levelname == "ERROR"]
+    assert errors == ["푸시 처리 실패 (RuntimeError)"] * 2
+    assert "sensitive echo" not in caplog.text and TOKEN not in caplog.text
+
+
+def test_unreadable_queue_does_not_stop_the_worker(pair, monkeypatch, caplog):
+    owner, _, push, _, box, _ = pair
+    sent = asyncio.Queue()
+
+    async def send(token, notice):
+        sent.put_nowait(notice.reference_id)
+
+    box.senders = {"ios": SimpleNamespace(send=send)}
+    read = box.store.unsent_pushes
+
+    def broken():
+        monkeypatch.setattr(box.store, "unsent_pushes", read)
+        raise ValueError("sensitive echo")
+
+    monkeypatch.setattr(box.store, "unsent_pushes", broken)
+
+    async def scenario():
+        worker = asyncio.create_task(box.run())
+        try:
+            async with asyncio.timeout(5):
+                while "푸시 확인 실패 (ValueError)" not in caplog.text:
+                    await asyncio.sleep(0.01)
+            box.changed.set()
+            assert await asyncio.wait_for(sent.get(), 5) == push.reference_id
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(scenario())
+    assert "sensitive echo" not in caplog.text
 
 
 def test_wrong_setting_pauses_only_its_platform_until_restart(pair, monkeypatch, caplog):

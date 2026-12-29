@@ -247,7 +247,7 @@ Playground는 새로고침에 대비해 현재 실행 ID를 탭의 `sessionStora
 - 전송기는 재수집 중복을 구분하려고 호스트에 마지막 전송 시각과 그 시각의 `segment_id`·`sequence` 쌍을 SHA-256으로 계산한 지문만 저장합니다. 더 최근 시각의 전송이 성공하면 이전 지문을 교체합니다. 위치 파일에 로그 원문과 식별자 원본을 복사하지 않습니다.
 - [CloudWatch 보관 정책](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_PutRetentionPolicy.html)에 따라 만료된 이벤트의 실제 삭제까지는 보통 최대 72시간, 드물게 더 걸릴 수 있습니다. 30일 설정은 CloudWatch 그룹에 적용됩니다. Docker 사본과 접속 기록은 [각각의 순환 정책](#접속-기록과-로그-순환)을 따릅니다.
 - 웹 탐색은 단계 수, 모델 판단 횟수, 걸린 시간, 끝난 이유를 `browser_use` 행으로 따로 남깁니다. CloudWatch에는 보내지 않습니다. 어느 사이트에 접속해 무엇을 입력했는지는 어떤 로그에도 남지 않습니다.
-- 푸시 전송 실패는 플랫폼, HTTP 상태, 오류 코드, 처리 결과만 `푸시 전송 실패 (ios, HTTP 403, InvalidProviderToken), 처리: config`처럼 한 줄로 남깁니다. 오류 코드는 [APNs](../app/interaction/apns.py)와 [FCM](../app/interaction/fcm.py)의 허용 목록에 있을 때만 적고, 나머지는 `other`로 바꿉니다. 응답 본문, 기기 토큰, 요청 주소와 헤더, 사용자·기기·알림 ID, 제안 문구는 남기지 않습니다. CloudWatch에는 보내지 않습니다.
+- 푸시 전송 실패는 플랫폼, HTTP 상태, 오류 코드, 처리 결과만 `푸시 전송 실패 (ios, HTTP 403, InvalidProviderToken), 처리: config`처럼 한 줄로 남깁니다. 오류 코드는 [APNs](../app/interaction/apns.py)와 [FCM](../app/interaction/fcm.py)의 허용 목록에 있을 때만 적고, 나머지는 `other`로 바꿉니다. 예상하지 못한 오류는 예외 종류만 남깁니다. 응답 본문, 기기 토큰, 요청 주소와 헤더, 사용자·기기·알림 ID, 제안 문구는 남기지 않습니다. CloudWatch에는 보내지 않습니다.
 
 ### 접속 기록과 로그 순환
 

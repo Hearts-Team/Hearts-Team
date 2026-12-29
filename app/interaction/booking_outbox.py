@@ -126,37 +126,46 @@ class BookingOutbox:
             if not any(device.push_token for device in registered):
                 continue
             for device in registered:
-                sender = self.senders.get(device.platform)
-                if not device.push_token or not sender:
-                    continue
-                if monotonic() < self._paused.get(device.platform, 0):
-                    continue
                 try:
-                    if not await self._deliverable(item):
+                    if not await self._deliver(item, device):
                         break
-                except (CheckConflict, CheckCorrupt, *_STORAGE_ERRORS):
-                    log.warning("원본을 읽을 수 없어 해당 알림을 보류했습니다.")
-                    break
-                claim = await asyncio.to_thread(self.store.claim, item, device)
-                if claim is None:
-                    continue
-                attempt, retry_at = claim
-                remaining = (retry_at - datetime.now(UTC)).total_seconds()
-                if remaining <= 0:
-                    continue
-                limit = min(_SEND_TIMEOUT, remaining)
-                failure = await self._send(sender, device, item.push, limit)
-                outcome = failure.outcome if failure else "accepted"
-                if outcome == "unknown":
-                    # 접수 여부를 모르면 다른 워커도 재시도 시각까지 기다린다.
-                    continue
-                if outcome == "config":
-                    self._paused[device.platform] = monotonic() + _PAUSE
-                wait = {"least": failure.least, "after": failure.after} if failure else {}
-                await asyncio.to_thread(
-                    self.store.finish_delivery, item, device, attempt, outcome, **wait
-                )
+                except _STORAGE_ERRORS:
+                    raise
+                except Exception as exc:
+                    # 한 기기의 예상하지 못한 오류로 뒤의 전송까지 멈추지 않는다.
+                    log.error("푸시 처리 실패 (%s)", type(exc).__name__)
             await asyncio.to_thread(self.store.mark_delivered, item)
+
+    async def _deliver(self, item, device) -> bool:
+        """알림을 보낼 때가 지났거나 원본을 읽을 수 없으면 False를 돌려준다."""
+        sender = self.senders.get(device.platform)
+        if not device.push_token or not sender:
+            return True
+        if monotonic() < self._paused.get(device.platform, 0):
+            return True
+        try:
+            if not await self._deliverable(item):
+                return False
+        except (CheckConflict, CheckCorrupt, *_STORAGE_ERRORS):
+            log.warning("원본을 읽을 수 없어 해당 알림을 보류했습니다.")
+            return False
+        claim = await asyncio.to_thread(self.store.claim, item, device)
+        if claim is None:
+            return True
+        attempt, retry_at = claim
+        remaining = (retry_at - datetime.now(UTC)).total_seconds()
+        if remaining <= 0:
+            return True
+        failure = await self._send(sender, device, item.push, min(_SEND_TIMEOUT, remaining))
+        outcome = failure.outcome if failure else "accepted"
+        if outcome == "unknown":
+            # 접수 여부를 모르면 다른 워커도 재시도 시각까지 기다린다.
+            return True
+        if outcome == "config":
+            self._paused[device.platform] = monotonic() + _PAUSE
+        wait = {"least": failure.least, "after": failure.after} if failure else {}
+        await asyncio.to_thread(self.store.finish_delivery, item, device, attempt, outcome, **wait)
+        return True
 
     async def run(self):
         if not self.senders:
@@ -167,6 +176,8 @@ class BookingOutbox:
                 await self._flush()
             except _STORAGE_ERRORS:
                 log.warning("푸시 저장소를 확인하지 못했습니다.")
+            except Exception as exc:
+                log.error("푸시 확인 실패 (%s)", type(exc).__name__)
             try:
                 await asyncio.wait_for(self.changed.wait(), timeout=30)
             except TimeoutError:

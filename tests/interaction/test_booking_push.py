@@ -477,6 +477,58 @@ def test_provider_can_choose_the_wait(value, seconds):
     assert fcm._failure(response, issued=False).after == expected
 
 
+@pytest.mark.parametrize("status", [429, 503])
+def test_busy_token_endpoint_does_not_pause_the_platform(tmp_path, status):
+    from types import SimpleNamespace
+
+    import sqlalchemy as sa
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from app.contracts import DeviceRegistration, Scope
+    from app.interaction.booking_outbox import BookingOutbox
+    from app.proactivity.store import metadata
+
+    engine = sa.create_engine("sqlite:///" + str(tmp_path / "busy.db"))
+    metadata.create_all(engine)
+    clock = SimpleNamespace(now=datetime.now(UTC))
+    store = BookingStore(engine, lambda: clock.now)
+    owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+    answers = [
+        httpx.Response(status, json={}),
+        httpx.Response(200, json={"access_token": "test-access", "expires_in": 3600}),
+    ]
+    sent = []
+
+    def respond(request):
+        if request.url.host == OAUTH:
+            return answers.pop(0)
+        sent.append(request)
+        return httpx.Response(200, json={"name": "projects/hearts-tests/messages/test"})
+
+    async def run():
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        transport = httpx.MockTransport(respond)
+        sender = fcm.FCM("hearts-tests", "unit@example.invalid", key, transport=transport)
+        out = BookingOutbox(store, engine, {"android": sender})
+        try:
+            await out._flush()
+            assert not sent
+            clock.now += timedelta(seconds=40)
+            await out._flush()
+        finally:
+            await sender.close()
+
+    try:
+        store.register_device(
+            owner, uuid4(), DeviceRegistration(platform="android", push_token=TOKEN)
+        )
+        store.add_push(owner, notice().model_copy(update={"kind": "result"}), result_version=1)
+        asyncio.run(run())
+        assert len(sent) == 1 and not store.unsent_pushes()
+    finally:
+        engine.dispose()
+
+
 def test_only_a_freshly_issued_access_token_proves_a_wrong_setting():
     from cryptography.hazmat.primitives.asymmetric import rsa
 

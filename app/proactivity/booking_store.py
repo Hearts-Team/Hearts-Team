@@ -260,7 +260,9 @@ class BookingStore(Store):
                     accepted_at = conn.scalar(
                         sa.select(pushes.c.accepted_at).filter_by(**_push_key(item))
                     )
-                    retry_at = min(now + _wait(now - accepted_at, least, after), retry_at)
+                    # 전송처가 정한 대기가 아무리 길어도 만료까지만 더한다. 먼 날짜를 더하면 오류가 난다.
+                    wait = min(_wait(now - accepted_at, least, after), retry_at - now)
+                    retry_at = now + wait
                 conn.execute(
                     device_claims.update()
                     .where(device_claims.c.attempt == attempt)

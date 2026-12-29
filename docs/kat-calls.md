@@ -81,11 +81,12 @@ PostgreSQL을 사용하면 서버 재시작 후 저장된 결과로 같은 실�
 
 - 오류 코드의 뜻은 [APNs](https://developer.apple.com/documentation/usernotifications/handling-notification-responses-from-apns), [FCM](https://firebase.google.com/docs/cloud-messaging/error-codes), [Google 토큰 발급](https://developers.google.com/identity/protocols/oauth2/service-account) 문서에 있다. 문서에 없는 코드는 `other`다.
 - HTTP 상태가 `-`이면 응답을 받지 못했다. `network`는 연결 실패나 끊김, `timeout`은 시간 초과, `signing`은 서명 실패, `expired`와 `token_format`은 보내기 전 검사에서 멈춘 경우다. `bad_response`는 성공 응답의 내용을 읽지 못한 경우다.
+- `푸시 처리 실패 (예외 종류)`와 `푸시 확인 실패 (예외 종류)`는 예상하지 못한 오류다. 그 기기나 이번 확인만 건너뛰고 계속 보낸다.
 
 | 처리 | 이유 | 서버의 동작 |
 | --- | --- | --- |
 | `config` | 서명 키, 권한, 앱 번들 ID, 서버 시각의 오류 | `ERROR`로 남기고 그 플랫폼의 전송을 10분간 멈춘다. 멈춤은 메모리에만 두므로 설정을 고치고 서버를 다시 켜면 바로 보낸다. |
-| `retry` | 429, 5xx, 그 밖의 일시적인 오류 | 첫 간격부터 두 배씩 최대 30분까지 늘리고 0~25%를 무작위로 더한다. 첫 간격은 APNs 5xx가 15분, 429가 1분, 나머지는 30초다. APNs의 서명 토큰 갱신 제한은 20분이다. 전송처가 `Retry-After`를 보내면 그 시간을 따른다. |
+| `retry` | 429, 5xx, 그 밖의 일시적인 오류 | 첫 간격부터 두 배씩 최대 30분까지 늘리고 0~25%를 무작위로 더한다. 첫 간격은 APNs 5xx가 15분, 429가 1분, 나머지는 30초다. APNs의 서명 토큰 갱신 제한은 20분이다. 전송처가 `Retry-After`를 보내면 그 시간을 따르되 30초보다 짧게 기다리거나 알림 만료를 넘기지 않는다. |
 | `rejected` | 다시 보내도 거절될 요청 또는 다른 앱의 토큰 | 이 기기에는 이 알림을 다시 보내지 않는다. 토큰은 남기고 다음 알림은 보낸다. |
 | `invalid` | 등록이 해제됐거나 잘못된 기기 토큰 | 토큰을 지운다. |
 | `unknown` | 시간 초과, 연결 끊김, 읽을 수 없는 성공 응답 | 맡은 시각에서 30초 뒤에 다시 보낸다. |
