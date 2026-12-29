@@ -527,15 +527,18 @@ def test_contact_rolls_back_when_the_last_window_starts_during_save(
         (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
         put = booking.Agenda.put
 
-        async def crossing(agenda, *args, **kwargs):
-            saved = await put(agenda, *args, **kwargs)
-            monkeypatch.setattr(booking, "now", lambda: preferred)
-            return saved
-
-        monkeypatch.setattr(booking, "now", lambda: preferred - timedelta(milliseconds=1))
-        monkeypatch.setattr(booking.Agenda, "put", crossing)
         uri = f"/api/proposals/{pid}"
-        result = client.put(uri, headers=owner, json=contact(period(preferred), **fields))
+        # 재시도 때는 제안 평가와 일정 조회가 다시 같은 시계를 써야 한다.
+        with monkeypatch.context() as clock:
+
+            async def crossing(agenda, *args, **kwargs):
+                saved = await put(agenda, *args, **kwargs)
+                clock.setattr(booking, "now", lambda: preferred)
+                return saved
+
+            clock.setattr(booking, "now", lambda: preferred - timedelta(milliseconds=1))
+            clock.setattr(booking.Agenda, "put", crossing)
+            result = client.put(uri, headers=owner, json=contact(period(preferred), **fields))
         assert result.status_code == 422
         assert plans(client, owner) == before
         retry = contact(period(at + timedelta(hours=3)), **fields)
