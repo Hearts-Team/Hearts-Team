@@ -549,7 +549,7 @@ class Booking:
         """사용자가 확인한 문의처로 본인 일정을 등록하고, 문의할 수 있는 새 제안으로 바꾼다.
 
         새 제안은 앞의 제안과 같은 일로 이어진다. 유효하거나 맡긴 동안에는 다른 문자가 알려도 또 제안하지
-        않는다.
+        않는다. 답하지 않은 채 첫 희망 시간이 지났으면 남은 시간이나 고친 내용으로 다시 등록할 수 있다.
         """
         row, receipt = await self._row(owner, proposal_id)
         facts = _told(row, receipt)
@@ -557,14 +557,18 @@ class Booking:
             raise HTTPException(409, "이미 문의처가 있는 제안입니다.")
         digest = hashlib.sha256(body.model_dump_json().encode()).hexdigest()
         async with self._locks.setdefault(owner, asyncio.Lock()):
-            saved = await asyncio.to_thread(self.store.receive, owner, proposal_id)
+            source = proposal_id
+            saved = await asyncio.to_thread(self.store.receive, owner, source)
+            while saved and (ended := await self._lapsed(owner, saved[0])):
+                source = ended
+                saved = await asyncio.to_thread(self.store.receive, owner, source)
             if not saved:
-                if not await self.current(owner, proposal_id):
+                if source == proposal_id and not await self.current(owner, proposal_id):
                     raise HTTPException(409, "제안이 만료되었거나 원본이 변경되었습니다.")
                 async with Agenda.edit(self.storage.store, owner) as agenda:
-                    new = await self._enroll(agenda, proposal_id, receipt, facts, body, digest)
+                    new = await self._enroll(agenda, source, receipt, facts, body, digest)
                 self.storage.evidence_changed(owner)
-                saved = await asyncio.to_thread(self.store.receive, owner, proposal_id, (new,))
+                saved = await asyncio.to_thread(self.store.receive, owner, source, (new,))
             (saved,) = saved
             if saved.digest != digest:
                 raise HTTPException(409, "이미 다른 문의처를 등록했습니다.")
@@ -576,6 +580,13 @@ class Booking:
                 # 끝나는 시각을 알고 보니 겹치지 않는다. 나중에 정말 겹치면 다시 알린다.
                 raise HTTPException(409, "겹치지 않아 더 도울 일이 없습니다.")
         return await self.proposals.get_proposal(owner, rows[0].proposal_id)
+
+    async def _lapsed(self, owner: Scope, receipt: Receipt) -> UUID | None:
+        """이 접수로 만든 제안이 답 없이 끝났으면 그 번호."""
+        rows = await asyncio.to_thread(self.store.sources, owner, (receipt.event_id,))
+        if rows and await self.proposals.lapsed(owner, rows[0].proposal_id):
+            return rows[0].proposal_id
+        return None
 
     @staticmethod
     async def _enroll(

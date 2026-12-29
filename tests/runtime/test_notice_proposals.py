@@ -578,6 +578,45 @@ def test_an_unfinished_inquiry_can_be_offered_again(proxy, live, api, monkeypatc
         assert offered(client, owner)[0]["inquiry_needed"]["ends_at"] is False
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_a_lapsed_first_window_can_be_asked_again(proxy, live, api, monkeypatch, changed):
+    """승인하기 전에 첫 희망 시간이 지났다. 예약까지 시간이 남았으면 남은 희망 시간으로 이어 간다."""
+    clock, real = None, booking.now
+    monkeypatch.setattr(booking, "now", lambda: clock or real())
+    at, slot = soon(3), soon(0) + timedelta(minutes=2)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        api[1].extend([reads("도예 수업", starts=at), judges()])
+        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업")
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        uri, ends = f"/api/proposals/{pid}", (at + timedelta(minutes=50)).isoformat()
+        later = period(at + timedelta(hours=5))
+        both, rest = contact(period(slot, 0.5), later, ends_at=ends), contact(later, ends_at=ends)
+        first = client.put(uri, headers=owner, json=both).raise_for_status().json()
+        assert client.put(uri, headers=owner, json=rest).status_code == 409
+        clock = slot + timedelta(minutes=1)
+        assert offered(client, owner) == []
+        again = client.put(uri, headers=owner, json=rest if changed else both)
+        assert again.status_code == 200, again.text
+        new = again.json()
+        assert new["proposal_id"] != first["proposal_id"]
+        # 옮길 수 있는 마지막 때까지 답할 수 있다.
+        assert datetime.fromisoformat(new["expires_at"]) == at - timedelta(hours=1)
+        assert [item["proposal_id"] for item in offered(client, owner)] == [new["proposal_id"]]
+        # 응답을 잃고 다시 보내면 같은 제안이고, 유효한 동안 다른 내용으로 바꿔치기할 수 없다.
+        same, other = (rest, both) if changed else (both, rest)
+        assert client.put(uri, headers=owner, json=same).json() == new
+        assert client.put(uri, headers=owner, json=other).status_code == 409
+        assert set(plans(client, owner)) == {"발표 준비", "도예 수업"}
+        check = client.post(
+            f"/api/proposals/{new['proposal_id']}/check",
+            headers=owner,
+            json={"request_id": str(uuid4())},
+        )
+        assert check.status_code == 202, check.text
+
+
 def test_a_moved_visit_is_read_even_when_the_preferred_times_are_gone(proxy, live, api):
     """옮긴 예약을 적어 둔 옛 시각으로 판단하면 새 시각의 충돌을 놓친다."""
     at, moved = soon(3), soon(27)

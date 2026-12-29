@@ -580,6 +580,18 @@ class Proposals:
             raise ResourceReadError("not_found")
         return saved.proposal
 
+    async def lapsed(self, scope: Scope, proposal_id: UUID) -> bool:
+        """해결되지도 맡기지도 않은 채 끝났고, 그 뒤에 같은 항목을 다시 제안하지도 않았는가."""
+        records = await asyncio.to_thread(self._store.problem, scope, proposal_id)
+        record = next(r for r in records if r.saved.proposal.proposal_id == proposal_id)
+        saved, entry = record.saved, record.source.resource_id
+        related = await asyncio.to_thread(
+            self._store.related, scope, saved.event_id, saved.proposal.kind, record.about
+        )
+        # 유효기간의 순서가 제안한 순서다.
+        last = [r for r in related if r.source and r.source.resource_id == entry][-1]
+        return last == record and _may_offer_again(record, self._now())
+
     async def resolve(self, scope: Scope, proposal_id: UUID) -> None:
         """이 일을 다시 제안하지 않는다. 이미 해결됐으면 처음 해결된 시각을 그대로 둔다."""
         if not await asyncio.to_thread(self._store.resolve_proposal, scope, proposal_id):
