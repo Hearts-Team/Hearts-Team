@@ -289,6 +289,22 @@ def test_a_plan_whose_preferred_times_are_gone_is_asked_again(proxy, live, api):
         assert api[0] == []
 
 
+def test_a_moved_visit_is_read_even_when_the_preferred_times_are_gone(proxy, live, api):
+    """옮긴 예약을 적어 둔 옛 시각으로 판단하면 새 시각의 충돌을 놓친다."""
+    at, moved = soon(3), soon(27)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "도예 수업", at, inquiry=inquiry_at(at + timedelta(hours=5)))
+        put_event(client, owner, "저녁 모임", at + timedelta(hours=5))
+        put_event(client, owner, "발표 준비", moved - timedelta(minutes=10))
+        api[1].extend([reads("도예 수업", starts=moved), judges()])
+        text = f"도예 수업이 {spoken(at)}에서 {spoken(moved)}로 변경되었습니다"
+        body = _notice(_device(client, owner), text)
+        assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == 1
+        needed = offered(client, owner)[0]["inquiry_needed"]
+        assert datetime.fromisoformat(needed["starts_at"]) == moved
+
+
 def test_an_unanswered_question_is_asked_again_later(proxy, live, api):
     """글은 읽었지만 겹치는지 묻지 못했다. 접수는 성공이고 뒤에서 다시 묻는다."""
     sent, replies = api
