@@ -115,7 +115,7 @@ from .proposal_source import ResolvedProblem
 from .routing import calculate, greeting_reply
 from .state import Mode, RunProgress
 from .trace import RunTrace
-from .venue_tools import CHOICE_RULES, VenueTools, event_ref, review_choice
+from .venue_tools import CHOICE_RULES, NEXT_VISIT_RULES, VenueTools, event_ref, review_choice
 from .venue_tools import RULES as VENUE_RULES
 
 if TYPE_CHECKING:
@@ -495,6 +495,7 @@ class Run:
         previous: conversation.Exchange | None = None,
         continues: bool = False,
         previous_run_id: UUID | None = None,
+        previous_visit: tuple[UUID, str] | None = None,
         chat_round: UUID | None = None,
     ):
         task = Task(task_id=uuid4(), scope=scope, source="user", goal=message)
@@ -506,6 +507,7 @@ class Run:
         self.previous = previous
         self._continues = continues
         self._prior_id = previous_run_id
+        self._prior_visit = previous_visit
         if chat_round:
             self.venues = VenueTools(round_id=chat_round, chat_only=True)
             self._sealed = chat_preferences.has_preference_block(message)
@@ -569,6 +571,7 @@ class Run:
         # 지운 기억의 글이 남았을 수 있어 다음 실행에 넘기지 않는다.
         self._sealed = False
         self._prior_id: UUID | None = None
+        self._prior_visit: tuple[UUID, str] | None = None
         self.venues: VenueTools | None = None
         # 1.5의 답장에는 대상 ID가 없다. 재시작 후에는 대기를 다시 표시해야 답할 수 있다.
         self.chat_shown: UUID | None = None
@@ -1378,6 +1381,17 @@ class Run:
                 self.trace.log.event("activity", "failed", error_code="SAVE_FAILED")
         self.storage.refresh_widgets(self.task.scope)
 
+    def suggested_visit(self) -> tuple[UUID, str] | None:
+        if (
+            self.result
+            and self.result.status == TaskStatus.COMPLETED
+            and self.venue_follow_up
+            and self.venues
+            and not self.chat_only
+        ):
+            return self.venues.suggested_visit(self.result.message)
+        return None
+
     def exchange(self) -> conversation.Exchange | None:
         """사용자가 이 답에 이어 말할 때 다음 실행에 넘길 말. 넘기면 안 되면 None이다."""
         if (
@@ -1530,8 +1544,13 @@ class Run:
         tools = [agenda]
         if self.venues:
             rules.append(VENUE_RULES)
-            if not self.chat_only:
-                rules.append(CHOICE_RULES)
+            if self.chat_only:
+                rules.append(
+                    "요청한 계획에 다음 방문이 남아 있다면 확정한 종료 시각과 이동 시간을 "
+                    "반영해 제안하고 다음 대화에서 이어간다. 새 방문을 임의로 추가하지 않는다."
+                )
+            else:
+                rules.extend((CHOICE_RULES, NEXT_VISIT_RULES))
                 rules.append(
                     "사용자가 기기 일정 저장을 원하면 장부에서 확인한 예약 번호로 "
                     "prepare_venue_calendar 미리보기를 요청한다. 알림은 요청이 있을 때만 "
@@ -1544,6 +1563,17 @@ class Run:
                     f"직전 예약에 대한 후속 요청이면 venue_reservations(event_ref='{ref}')로 "
                     "확정 내역을 확인한다. 앞 대화가 생략돼도 여기서 날짜와 인원을 알 수 있다."
                 )
+                if self._prior_visit:
+                    rules.append(
+                        f"직전 답변에서 언급한 미예약 후보는 {self._prior_visit[1]}이다. "
+                        "이 제안에 이용 시간 등 조건만 답했다면 장부 확인 후 새 조건으로 "
+                        "venue_availability를 다시 조회하고 선택과 별도 승인을 받는다. "
+                        "사용자의 새 요청을 우선하며 의도가 모호하면 먼저 묻는다."
+                    )
+                elif not self.chat_only:
+                    rules.append(
+                        "조건만 답했을 때 대상 장소를 확인할 수 없으면 추측하지 말고 묻는다."
+                    )
             tools.extend(
                 self.venues.specs(
                     Book(self.storage, self.task.scope),
@@ -1760,6 +1790,12 @@ class Run:
                     self.venues.previous = link.source
                     self.venues.previous_run_id = self._prior_id
                     self.venues.events[event_ref(link.source)] = link.source
+                    if self._prior_visit and (
+                        self.chat_only
+                        or len(link.rows) != 1
+                        or link.rows[0].reservation_id != self._prior_visit[0]
+                    ):
+                        self._prior_visit = None
         except Exception as exc:
             self.trace.log.event("checkpoint", "failed", error_code=failure_code(exc))
             if self.chat_only:
