@@ -295,6 +295,29 @@ async def _receipt(
     )
 
 
+async def _latest(agenda: Agenda, receipt: Receipt, item: AgendaEntry) -> Receipt | None:
+    """접수한 뒤 등록하거나 고친 항목의 지금 내용으로 바꾼 접수. 이어서 볼 일이 아니면 None이다."""
+    before, start = receipt.periods, item.window and item.window.start
+    if before.windows and start != (before.original and before.original.start):
+        return None  # 옮긴 예약이거나 이미 시간을 정한 마감이다. 알림이 말한 일이 아니다.
+    try:
+        found = await _receipt(
+            agenda, item, receipt.notification_id, receipt.digest, receipt.occurred_at
+        )
+    except HTTPException as exc:
+        if exc.status_code != 422:
+            raise ResourceReadError("unavailable") from None
+        if not before.windows:
+            return None
+        # 문의처를 지웠거나 희망 시간이 남지 않았다. 적어 둔 시각으로 알리고 다시 묻는다.
+        facts = NotificationFacts(subject=item.title, starts_at=start, deadline=item.deadline)
+        found = _reading(receipt.event_id, receipt.digest, receipt.occurred_at, facts)
+        if found.periods.facts is None:
+            return None
+    same = {name: getattr(receipt, name) for name in ("event_id", "notification_id", "review_at")}
+    return found.model_copy(update=same)
+
+
 class Booking:
     def __init__(
         self,
@@ -313,6 +336,8 @@ class Booking:
             WeakValueDictionary()
         )
         self._locks: WeakValueDictionary[Scope, asyncio.Lock] = WeakValueDictionary()
+        # 일정을 고친 사용자. 기다리던 접수를 언제 다시 볼지 고친 내용으로 새로 정한다.
+        self._edited: set[Scope] = set()
         self.providers = CheckProviders(
             inputs=self.registry.lookup,
             load=self._load,
@@ -627,14 +652,23 @@ class Booking:
 
     async def _evaluate(self, owner: Scope, receipt: Receipt, *, announce: bool = True) -> None:
         await self._close_stale(owner, receipt)
+        agenda = Agenda(self.storage.store, owner)
         if not receipt.periods.windows:
+            # 알림을 받은 뒤 사용자가 문의처를 등록해 두었으면 다시 묻지 않는다.
+            item = await _registered(agenda, receipt.periods.facts)
+            if latest := item and await _latest(agenda, receipt, item):
+                # 아직 이르면 다시 볼 시각만 정한다. 글에서 읽은 업무명과 마감을 지금 덮어쓰면, 기다리는 사이
+                # 그 일정을 지우고 새로 등록했을 때 이 알림이 말한 일을 다시 찾지 못한다.
+                if later := await self._too_early(agenda, latest, item):
+                    return await asyncio.to_thread(self.store.reviewed, owner, receipt, later)
+                if await asyncio.to_thread(self.store.renew, owner, receipt, latest):
+                    return await self._evaluate(owner, latest, announce=announce)
             return await self._judge(owner, receipt)
         # 사용자가 문의처를 더한 접수의 번호는 앞 제안의 번호다. 앞 제안을 닫아야 새 제안이 같은 일로
         # 이어진다. 해결된 것은 아니어서, 문의를 끝내지 않고 희망 시간이 지나면 다시 도울 수 있다.
         # 여기서 닫으면 저장하다 중단돼도 뒤에서 이어 간다. 알림의 접수에는 맞는 제안이 없다.
         await asyncio.to_thread(self.store.expire_proposal, owner, receipt.notification_id)
         original = receipt.periods.original
-        agenda = Agenda(self.storage.store, owner)
         try:
             item, events = await agenda.context(
                 receipt.calendar_id, receipt.periods.windows + ((original,) if original else ())
@@ -644,7 +678,12 @@ class Booking:
                 raise
             item = None
         next_time = None
-        if item and item.revision == receipt.revision:
+        if item and item.revision != receipt.revision:
+            # 버전은 제안한 뒤에만 고정한다. 그 전에 고친 일정은 지금 내용으로 이어서 본다.
+            latest = await _latest(agenda, receipt, item)
+            if latest and await asyncio.to_thread(self.store.renew, owner, receipt, latest):
+                return await self._evaluate(owner, latest, announce=announce)
+        elif item:
             # 재기동 사이 지나간 구간이나 다른 일정이 차지한 구간은 제시하지 않는다.
             at = now()
             slots = available_windows(receipt.periods.windows, events, at)
@@ -684,6 +723,15 @@ class Booking:
                     )
                     self.outbox.changed.set()
         await asyncio.to_thread(self.store.reviewed, owner, receipt, next_time)
+
+    async def _too_early(
+        self, agenda: Agenda, receipt: Receipt, item: AgendaEntry
+    ) -> datetime | None:
+        """등록한 마감과 남은 희망 시간으로 보아 아직 알리기 이르면 다시 볼 시각."""
+        _, events = await agenda.context(item.event_id, receipt.periods.windows)
+        slots = available_windows(receipt.periods.windows, events, now())
+        facts = NotificationFacts(subject=item.title, deadline=item.deadline)
+        return self.proposals.review_at(facts, slots[0].start) if slots else None
 
     async def _accept(
         self, owner: Scope, notice: IncomingNotification, nid: UUID, digest: str
@@ -795,7 +843,14 @@ class Booking:
             logger.warning("알림에서 읽은 일의 판단을 뒤로 미뤘습니다.")
 
     async def review_due(self):
-        for owner, receipt in await asyncio.to_thread(self.store.due):
+        # 조회하는 사이 또 고친 것은 다음 차례에 본다.
+        edited, self._edited = self._edited, set()
+        try:
+            waiting = await asyncio.to_thread(self.store.due, edited)
+        except sa.exc.SQLAlchemyError:
+            self._edited |= edited
+            raise
+        for owner, receipt in waiting:
             try:
                 async with self._locks.setdefault(owner, asyncio.Lock()):
                     # 기다리는 사이 알림 요청이 이미 판단했으면 같은 것을 또 묻지 않는다.
@@ -811,6 +866,9 @@ class Booking:
                 # 글에서 읽은 일은 모델에 다시 물어야 한다. 장애가 이어질 때 자주 묻지 않는다.
                 wait = timedelta(minutes=1 if receipt.periods.windows else 10)
                 await asyncio.to_thread(self.store.reviewed, owner, receipt, now() + wait)
+
+    def entry_changed(self, owner: Scope) -> None:
+        self._edited.add(owner)
 
     @asynccontextmanager
     async def delivering(self, checks):
@@ -869,6 +927,8 @@ async def running(storage: Storage, phone: PhoneService | None):
             operations = None
         booking = Booking(storage, store, outbox, phone, operations)
         outbox.current = booking.current
+        storage.evidence_listeners.append(booking.entry_changed)
+        stack.callback(storage.evidence_listeners.remove, booking.entry_changed)
         yield booking
 
 

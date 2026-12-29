@@ -1,5 +1,6 @@
 """인증된 사용자의 원본 참조와 승인에 필요한 구간만 보관한다."""
 
+from collections.abc import Collection
 from datetime import datetime, timedelta
 from random import uniform
 from typing import get_args
@@ -131,6 +132,20 @@ class BookingStore(Store):
 
     def prepare_offer(self, owner: Scope, item: Receipt, periods: Periods) -> bool:
         """최초 제안을 만들 때만 가능 시간을 고정한다. 재시작·중복 접수로 승인 조건을 바꾸지 않는다."""
+        return self._revise(owner, item, periods=periods.saved())
+
+    def renew(self, owner: Scope, item: Receipt, latest: Receipt) -> bool:
+        """아직 제안하지 않은 접수를 지금 일정의 내용으로 바꾼다. 제안한 뒤에는 바꾸지 않는다."""
+        return self._revise(
+            owner,
+            item,
+            calendar_id=latest.calendar_id,
+            revision=latest.revision,
+            periods=latest.periods.saved(),
+            expires_at=latest.expires_at,
+        )
+
+    def _revise(self, owner: Scope, item: Receipt, **values) -> bool:
         with self._turn(owner) as conn:
             offered = (
                 sa.select(proposals.c.proposal_id)
@@ -146,22 +161,27 @@ class BookingStore(Store):
                         receipts.c.review_at == item.review_at,
                         ~offered,
                     )
-                    .values(periods=periods.saved())
+                    .values(values)
                 ).rowcount
                 == 1
             )
 
-    def due(self) -> list[tuple[Scope, Receipt]]:
+    def due(self, edited: Collection[Scope] = ()) -> list[tuple[Scope, Receipt]]:
+        """다시 볼 때가 된 접수. 그사이 일정을 고친 사용자(edited)의 접수는 때가 되지 않아도 돌려준다."""
         with self._engine.connect() as conn:
             now = self._now()
-            query = (
+            ready = receipts.c.review_at <= now
+            changed = sa.or_(sa.false(), *(_owned(receipts, owner) for owner in edited))
+            waiting = (
                 sa.select(receipts)
-                .where(receipts.c.review_at <= now, receipts.c.expires_at > now)
+                .where(receipts.c.expires_at > now)
                 .order_by(receipts.c.review_at, receipts.c.event_id)
-                .limit(100)
             )
+            # 고친 일정은 이번에만 표시되므로 때가 된 접수가 밀려 있어도 빠뜨리지 않는다.
+            queries = waiting.where(ready).limit(100), waiting.where(~ready, changed)
             return [
                 (Scope(user_id=r.user_id, assistant_id=r.assistant_id), Receipt.read(r))
+                for query in queries
                 for r in conn.execute(query).mappings()
             ]
 
