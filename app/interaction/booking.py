@@ -59,7 +59,7 @@ from app.memory.idempotency import PersistentOperationStore
 from app.memory.personalization import appointment_hour
 from app.memory.store import MemoryStore
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
-from app.proactivity.reasoning import Proposals
+from app.proactivity.reasoning import Proposals, _last_moment
 from app.proactivity.state import _same_deadline, same_name
 from app.proactivity.store import OutdatedRequest
 from app.runtime.check_delivery import DeliveryProviders
@@ -127,15 +127,16 @@ async def _match(
         if not item.inquiry:
             continue
         title = _text(item.title)
-        at = item.window.start if item.window else item.deadline
+        # 0시 마감은 전날의 끝이다. "31일 자정까지"로 적어 둔 일을 "31일까지"라는 글에서도 찾는다.
+        at = item.window.start if item.window else _last_moment(item.deadline)
         # 이름이 같아도 알림에 적힌 날이 다르면 다른 예약이다.
         if title and title in excerpt and may_mean(at, body.excerpt, body.occurred_at, hour=False):
             if any(title in previous or previous in title for previous in titles):
                 raise HTTPException(
                     422, "일정을 구분할 수 없습니다. calendar_event_id를 지정하세요."
                 )
-            hour = item.window is not None
-            sure = may_mean(at, body.excerpt, body.occurred_at, hour=hour)
+            # 마감만 적어 둔 일이어도 다른 시각이 적혀 있으면 예약한 시각을 알리는 글일 수 있다.
+            sure = may_mean(at, body.excerpt, body.occurred_at, hour=True)
             (matches if sure else unsure).append(item)
             titles.append(title)
     return matches, unsure
@@ -179,7 +180,9 @@ async def _registered(agenda: Agenda, facts: NotificationFacts) -> AgendaEntry |
         if facts.starts_at:
             when = item.window is not None and item.window.start == at
         else:
-            when = item.deadline is not None and _same_deadline(item.deadline, at)
+            when = item.deadline is not None and _same_deadline(
+                _last_moment(item.deadline), _last_moment(at)
+            )
         # 이름이 비슷하기만 한 다른 일정의 번호로 전화하지 않는다.
         return when and same_name(item.title, facts.subject)
 
