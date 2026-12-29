@@ -5,7 +5,7 @@ import json
 import re
 import secrets
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta
 from uuid import uuid4
 
@@ -14,17 +14,23 @@ import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
+from langchain_core.runnables import RunnableLambda
 
 from app.contracts.mobile_use import Screen
 from app.integration.connectors.google_calendar import EVENTS
 from app.integration.connectors.kat import RESULT_PATH
+from app.integration.notice_times import SEOUL
+from app.integration.notices import NoticeReading
 from app.interaction import mobile_cart
 from app.interaction.mobile_route import RouteChoice
 from app.interaction.mobile_use import Choice
 from app.memory.extraction import Extraction, Statement
 from app.memory.retrieval import Selection
 from app.proactivity.memory_proposals import ProposalChoice
+from app.proactivity.reasoning import Reading
+from tools.memory_lab.request import read_memory_request
 
+from .appointments import LESSON, LESSON_TIME
 from .evidence import PREFERENCE, refuses
 from .journey import Journey
 from .returns import SELLER_REPLY
@@ -282,6 +288,31 @@ def _screen(data: dict) -> Choice:
     return choice or _choice("handoff", message="앱 화면을 직접 확인해 주세요.")
 
 
+def _notice(schema, text: str) -> dict:
+    """알림 경로는 모델 원본과 해석을 함께 받는다. 실험용 수업 이외의 글은 추측하지 않는다."""
+    if schema is NoticeReading:
+        pattern = rf'^"(\d{{4}}년 \d\d월 \d\d일 \d\d시 \d\d분) {LESSON} 예약입니다\."$'
+        at = None
+        if found := re.search(pattern, text, re.MULTILINE):
+            with suppress(ValueError):
+                at = datetime.strptime(found[1], LESSON_TIME).replace(tzinfo=SEOUL)
+        answer = NoticeReading(
+            steering=False,
+            subject=LESSON if at else None,
+            starts=at,
+            starts_words=[found[1]] if at else [],
+            deadline=None,
+            deadline_words=[],
+            cancelled=False,
+        )
+    elif schema is Reading:
+        mine = "yes" if f'업무명: "{LESSON}"' in text else "unsure"
+        answer = Reading(steering=False, mine=mine, minutes=None, events=[])
+    else:
+        raise ValueError("실험용 알림에 없는 요청이에요.")
+    return {"raw": AIMessage(content=""), "parsed": answer}
+
+
 class ScriptedModel:
     """실제 Gateway가 구성한 도구와 스키마를 사용한다. 실행과 중단은 Runtime이 맡는다."""
 
@@ -292,7 +323,9 @@ class ScriptedModel:
     def bind_tools(self, tools):
         return ScriptedModel(tools=tools)
 
-    def with_structured_output(self, schema):
+    def with_structured_output(self, schema, *, include_raw=False):
+        if include_raw:
+            return RunnableLambda(lambda messages: _notice(schema, messages[-1][1]))
         return ScriptedModel(schema=schema)
 
     async def ainvoke(self, messages, **options):
@@ -304,7 +337,8 @@ class ScriptedModel:
                 remember.append(Statement(spans=[message], about_user=True, sensitive=False))
             return Extraction(remember=remember, forget=[], asked=False)
         if self.schema is Selection:
-            return Selection(ids=[entry["id"] for entry in json.loads(text)["memories"]])
+            memories = read_memory_request(text)["memories"]
+            return Selection(ids=[entry["id"] for entry in memories])
         if self.schema is RouteChoice:
             return _route(json.loads(text))
         if self.schema is Choice:

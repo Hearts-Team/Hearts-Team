@@ -4,7 +4,6 @@ HEARTS_TEST_DATABASE_URL이 있으면 같은 시나리오를 PostgreSQL에서도
 """
 
 import asyncio
-import json
 import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -24,6 +23,7 @@ from app.memory.extraction import extract
 from app.memory.retrieval import build_context
 from app.memory.store import MemoryStore
 from app.runtime import checkpoint, runs
+from tools.memory_lab.request import read_memory_request
 
 DATABASE = os.getenv("HEARTS_TEST_DATABASE_URL", "")
 NOW = datetime(2026, 12, 24, 15, 0, tzinfo=SEOUL)
@@ -53,7 +53,8 @@ class Script(BaseChatModel):
         if self.tool == "Extraction":
             args = {"remember": self.remember, "forget": self.forget, "asked": self.asked}
         elif self.tool == "Selection":
-            args = {"ids": [m["id"] for m in json.loads(messages[-1].text)["memories"]]}
+            memories = read_memory_request(messages[-1].text)["memories"]
+            args = {"ids": [m["id"] for m in memories]}
         else:
             return self._reply(AIMessage(content="답변"))
         return self._reply(

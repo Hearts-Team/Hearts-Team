@@ -1,7 +1,6 @@
 """모델의 판단과 무관하게 항상 지켜야 하는 규칙. 실제 모델을 호출하지 않는다."""
 
 import asyncio
-import json
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -14,6 +13,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from app.contracts import Context, Memory, Scope, Task, TaskSource
 from app.memory import ranking
 from app.memory.retrieval import OWN_MAX_CHARS, build_context
+from tools.memory_lab.request import read_memory_request
 
 
 class ScriptedModel(BaseChatModel):
@@ -27,7 +27,7 @@ class ScriptedModel(BaseChatModel):
         return self
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-        self.seen.extend(json.loads(messages[-1].content)["memories"])
+        self.seen.extend(read_memory_request(messages[-1].text)["memories"])
         calls = []
         if self.ids is not None:
             args = {"ids": self.ids, "supporting_ids": self.supporting_ids}
