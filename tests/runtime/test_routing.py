@@ -317,6 +317,8 @@ def test_calculation_still_selects_relevant_memory_when_scope_is_mixed(api, monk
         "감사",
         "안녕",
         "반가워요?",
+        "내가 뭐라고 했지? 나는 민트차를 좋아해.",
+        "뭐라고 했지? 전에 한 말은 잊어 줘.",
     ],
 )
 def test_mixed_or_ambiguous_request_uses_memory_once(client, api, monkeypatch, run_logs, prompt):
@@ -519,23 +521,51 @@ def test_personal_schedule_keeps_the_owner_preference_and_ignores_other_records(
     asyncio.run(scenario())
 
 
-def test_personal_weekday_with_another_request_still_uses_the_model(api, monkeypatch, reopen):
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "다음 주 화요일 내 일정을 알려 줘. 메모도 정리해 줘.",
+        "화요일 일정 있어",
+        "화요일 팀 회의는 몇 시야?",
+        '"화요일 일정"',
+    ],
+)
+def test_ambiguous_or_mixed_schedule_still_extracts_memory(api, monkeypatch, reopen, prompt):
+    _assert_extraction_before_chat(api, monkeypatch, reopen, prompt, "후속 판단", shared=True)
+
+
+def test_constrained_recall_still_extracts_memory(api, monkeypatch, reopen):
+    _assert_extraction_before_chat(
+        api,
+        monkeypatch,
+        reopen,
+        "뭐라고 했지?",
+        "제약을 반영한 답변",
+        shared=False,
+        constraints=["한 문장으로 답해 줘"],
+    )
+
+
+def _assert_extraction_before_chat(
+    api, monkeypatch, reopen, prompt, answer, *, shared, constraints=None
+):
     monkeypatch.setenv("HEARTS_MEMORY", "1")
     sent, replies = api
     replies.extend(
         [
             response(call("Extraction", remember=[], forget=[], asked=False)),
-            response(message("후속 판단"), model=LUNA),
+            response(message(answer), model=LUNA),
         ]
     )
 
     async def scenario():
         async with reopen() as storage:
-            prompt = "다음 주 화요일 내 일정을 알려 줘. 메모도 정리해 줘."
-            run = runs.Run(prompt, "openai", new_scope(), storage=replace(storage, shared=True))
+            run = runs.Run(prompt, "openai", new_scope(), storage=replace(storage, shared=shared))
+            if constraints:
+                run.task = run.task.model_copy(update={"constraints": constraints})
             assert run.worker is not None
             await run.worker
-            assert run.view().message == "후속 판단"
+            assert run.view().message == answer
             assert [r["model"] for r in sent] == [TERRA, LUNA]
             assert sent[0]["tools"][0]["name"] == "Extraction"
 
@@ -682,20 +712,58 @@ def test_local_expression_is_exact_and_approval_is_not_shortcut():
         replace(Bank().spec(), direct_answer=lambda *_: "완료")
 
 
+@pytest.mark.parametrize(
+    "prompt", ["안녕하세요!", "2+3", "뭐라고 했지?", "내일 일정을 보여 주세요."]
+)
+def test_fixed_model_still_answers_read_only_requests(client, api, monkeypatch, prompt):
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "openai")
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    sent, replies = api
+    replies.append(response(message("지정 모델 답변")))
+    result = execute(client, prompt)
+    assert result["message"] == "지정 모델 답변"
+    assert [r["model"] for r in sent] == [TERRA]
+
+
+def test_fixed_model_recall_selects_memories_without_extracting(api, monkeypatch, reopen):
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "openai")
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    sent, replies = api
+    replies.extend([response(call("Selection", ids=[])), response(message("민트차를 좋아해요."))])
+    own = Memory(text="민트차를 좋아해", source="chat:1", about_user=True)
+    other = Memory(text="친구가 키우는 고양이는 나비", source="chat:2", about_user=False)
+
+    async def scenario():
+        async with reopen() as storage:
+            owner = new_scope()
+            await MemoryStore(storage.store, owner).remember(uuid4(), [own, other])
+            run = runs.Run("내가 뭐라고 했지?", "openai", owner, storage=storage)
+            assert run.worker is not None
+            await run.worker
+            assert run.view().message == "민트차를 좋아해요."
+            assert [r["model"] for r in sent] == [TERRA, TERRA]
+            assert sent[0]["tools"][0]["name"] == "Selection"
+            body = json.dumps(sent[1]["input"], ensure_ascii=False)
+            assert own.text in body and other.text not in body
+
+    asyncio.run(scenario())
+
+
 def test_memory_disables_shortcut_and_retains_output_limit(client, api, monkeypatch):
     monkeypatch.setenv("HEARTS_MEMORY", "1")
     sent, replies = api
     replies.extend(
         [
-            response(call("Extraction", remember=[], forget=[], asked=False)),
             response(call("get_schedule", day="화요일"), model=LUNA),
             response(message("기억을 반영한 답변"), model=LUNA),
         ]
     )
     result = execute(client, "화요일 일정")
     assert result["message"] == "기억을 반영한 답변"
-    assert [r["model"] for r in sent] == [TERRA, LUNA, LUNA]
-    assert [r["max_output_tokens"] for r in sent[1:]] == [MEMORY_ANSWER_MAX_TOKENS] * 2
+    assert [r["model"] for r in sent] == [LUNA, LUNA]
+    (output,) = [item for item in sent[1]["input"] if item.get("type") == "function_call_output"]
+    assert "오전 10시 팀 회의" in output["output"]
+    assert [r["max_output_tokens"] for r in sent] == [MEMORY_ANSWER_MAX_TOKENS] * 2
 
 
 def test_auto_role_overrides_and_existing_specialists(monkeypatch):

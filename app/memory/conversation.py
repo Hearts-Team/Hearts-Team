@@ -142,6 +142,7 @@ async def use_memory(
     clock: Callable[[], datetime] = now,
     active: ActiveMemories | None = None,
     read_only: bool = False,
+    skip_extraction: bool = False,
 ) -> Turn:
     """기억을 고르지 못하면 예외가 난다. 알레르기 같은 기억을 빠뜨린 채 답하지 않기 위해서다.
     잊어 달라고 한 기억이 지워졌는지 확인하지 못해도 예외가 난다.
@@ -153,6 +154,7 @@ async def use_memory(
     저장한 계획을 apply_plan으로 마저 처리하고 그 결과를 note로 넘긴다.
     active는 서버가 바로 답할 수 있는지 확인하면서 미리 읽은 기억이다.
     read_only인 요청은 답변에 쓸 기억만 고르고 저장·삭제를 판단하지 않는다.
+    skip_extraction은 저장·삭제 판단만 생략한다. 요청 접수와 처리 완료는 그대로 기록한다.
     """
     if active is None:
         active = await load_active(task, store, clock())
@@ -214,26 +216,32 @@ async def use_memory(
             await save(None, turn.note)
         return turn
 
-    # 취소되면 둘 다 멈춘 뒤에 돌아간다.
-    extraction = MemoryInput(store, basis, clock)
-    chosen, plan = await asyncio.gather(
-        selecting,
-        _choose(
-            task.goal,
-            run_id,
-            memories,
-            candidates,
-            order,
-            model,
-            active.at,
-            throttle_delays,
-            save,
-            extraction,
-            said_at,
-            forgot,
-        ),
-        return_exceptions=True,
-    )
+    # 이미 지우기 시작한 요청이면 저장할 말이 남았을 수 있다.
+    if forgot or not skip_extraction:
+        extraction = MemoryInput(store, basis, clock)
+        # 취소되면 둘 다 멈춘 뒤에 돌아간다.
+        chosen, plan = await asyncio.gather(
+            selecting,
+            _choose(
+                task.goal,
+                run_id,
+                memories,
+                candidates,
+                order,
+                model,
+                active.at,
+                throttle_delays,
+                save,
+                extraction,
+                said_at,
+                forgot,
+            ),
+            return_exceptions=True,
+        )
+    else:
+        plan = MemoryPlan(remember=[], forget=[], asked=False, checks_deletions=True)
+        # 고르기가 실패해도 요청 처리를 기록한 뒤에 예외를 낸다.
+        (chosen,) = await asyncio.gather(selecting, return_exceptions=True)
     if isinstance(plan, BaseException):
         raise plan
     # 고르기 요청은 대기하거나 재시도할 수 있다. 지운 기억이 다시 전송되지 않게 끝난 뒤에 지운다.
