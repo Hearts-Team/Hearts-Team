@@ -12,8 +12,9 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from app.contracts import Memory, Scope, TimeWindow
-from app.contracts.agenda import AgendaEntry, AgendaWrite
+from app.contracts import Memory, NotificationFacts, Proposal, Scope, TimeWindow
+from app.contracts.agenda import AgendaEntry, AgendaWrite, Inquiry
+from app.contracts.proactivity import ConflictRef, ProposalSource
 from app.core import gateway
 from app.core.bedrock_limiter import verify_evidence
 from app.core.quota import QuotaSubject
@@ -34,6 +35,8 @@ from app.proactivity.memory_proposals import (
     ProposalNotFound,
     ProposalRecord,
 )
+from app.proactivity.store import ProposalRecord as BookingRecord
+from app.proactivity.store import StoredProposal
 from app.runtime.checkpoint import memory_storage
 
 from .api_helpers import (
@@ -47,6 +50,9 @@ from .api_helpers import (
 )
 from .openai_helpers import call, message, response
 from .run_helpers import until
+from .test_booking_inquiries import _device, _notice
+from .test_booking_inquiries import live as live
+from .test_notice_proposals import offered, put_event, reads, soon, spoken, submit
 
 # 서울 시각으로 2030년 4월 8일 월요일 12시
 NOW = datetime(2030, 4, 8, 3, tzinfo=UTC)
@@ -74,6 +80,28 @@ def said(text, **fields):
 def appointment(title, start):
     window = TimeWindow(start=start, end=start + timedelta(hours=1))
     return AgendaEntry(event_id=uuid4(), revision=uuid4(), title=title, window=window)
+
+
+def booked(subject, *, starts=None, deadline=None, clash=None, entry=None):
+    """예약 제안 하나. clash는 겹친 일정, entry는 문의처를 등록해 연결한 일정이다."""
+    event = uuid4()
+    kind = "schedule_conflict" if starts else "deadline_approaching"
+    source = ProposalSource(
+        event_id=event,
+        resource_id=str(entry.event_id if entry else event),
+        revision=str(uuid4()),
+        source="notification",
+        occurred_at=NOW,
+        facts=NotificationFacts(subject=subject, starts_at=starts, deadline=deadline),
+    )
+    conflict = clash and ConflictRef(
+        account_id=uuid4(), event_id=str(clash.event_id), revision=str(clash.revision)
+    )
+    proposal = Proposal(
+        proposal_id=uuid4(), kind=kind, message="가상 제안", expires_at=starts or deadline
+    )
+    saved = StoredProposal(proposal, event, conflict, deadline, None)
+    return BookingRecord(saved, problem_id=uuid4(), source=source, starts_at=starts)
 
 
 class Model:
@@ -416,6 +444,87 @@ def test_an_appointment_changed_during_the_answer_drops_it(lab):
             one.now += timedelta(seconds=60)
             assert len(await one.check()) == 1
             assert "옮긴 모임" in one.model.sent[1]
+
+    asyncio.run(scenario())
+
+
+def test_what_booking_proposals_handle_is_not_offered_again(lab):
+    async def scenario():
+        async with lab(offer([1], [1])) as one:
+            at, tonight = NOW + timedelta(days=2), NOW.replace(hour=14, minute=59)
+            clinic = appointment("스케일링", at)
+            meeting = appointment("팀 회의", at - timedelta(minutes=30))
+            linked = appointment("도예 수업", at + timedelta(days=1))
+            ids = {"event_id": uuid4(), "revision": uuid4()}
+            checkup = AgendaEntry(title="건강검진", deadline=tonight, **ids)
+            # 마감 시각이 같아도 다른 일이면 그대로 제안한다.
+            essay = AgendaEntry(title="과제 제출", deadline=tonight, **ids | {"event_id": uuid4()})
+            asked = appointment("미용실", at + timedelta(days=2))
+            inquiry = Inquiry(
+                destination="가상 미용실", phone_number="020000000", windows=(asked.window,)
+            )
+            asked = asked.model_copy(update={"inquiry": inquiry})
+            one.events += [clinic, meeting, linked, checkup, asked, essay]
+            one.service.booked = lambda owner: [
+                booked("치과 예약", starts=at, clash=meeting),
+                booked("수업", starts=at + timedelta(days=3), entry=linked),
+                booked("건강검진 마감", deadline=tonight - timedelta(hours=5)),
+            ]
+            await one.remember(said("금요일마다 모임이 있어"))
+            (item,) = await one.check()
+            (sent,) = one.model.sent
+            assert sent.endswith("일정:\n1. 2030-04-08 월요일 23:59 마감 과제 제출")
+            for title in ("스케일링", "팀 회의", "도예 수업", "건강검진", "미용실"):
+                assert title not in sent
+            assert list(item.draft.schedule) == [str(essay.event_id)]
+            assert (await one.read()).items == (item,)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("when", ["offered", "asking"])
+def test_an_offer_is_refused_once_a_booking_proposal_handles_it(lab, when):
+    async def scenario():
+        async with lab(offer([1], [1])) as one:
+            clinic = appointment("치과 예약", NOW + timedelta(days=2))
+            one.events.append(clinic)
+            handled = [booked("치과 예약", starts=clinic.window.start)]
+            await one.remember(said("금요일마다 모임이 있어"))
+            if when == "asking":
+                one.model.ready.clear()
+                assert (await one.read()).checking
+                await until(lambda: one.model.sent)
+                one.service.booked = lambda owner: handled
+                one.model.ready.set()
+                assert await one.finished() == ()
+                return
+            (item,) = await one.check()
+            # 조회하지 않고 바로 수락해도 실행하지 않는다.
+            one.service.booked = lambda owner: handled
+            with pytest.raises(ProposalClosed):
+                await one.service.accept(one.scope, item.proposal_id, pytest.fail)
+            assert OFFER not in one.stored() and REQUEST not in one.stored()
+
+    asyncio.run(scenario())
+
+
+def test_an_unreadable_booking_store_is_not_an_empty_one(lab):
+    def broken(owner):
+        raise ConnectionError
+
+    async def scenario():
+        async with lab(offer([1], [1])) as one:
+            one.events.append(appointment("가상 모임", NOW + timedelta(days=2)))
+            await one.remember(said("금요일마다 모임이 있어"))
+            (item,) = await one.check()
+            one.service.booked = broken
+            with pytest.raises(ConnectionError):
+                await one.read()
+            with pytest.raises(ConnectionError):
+                await one.service.accept(one.scope, item.proposal_id, pytest.fail)
+            # 닫지는 않았으므로 다시 읽을 수 있으면 그대로 보여 준다.
+            one.service.booked = lambda owner: []
+            assert (await one.read()).items == (item,)
 
     asyncio.run(scenario())
 
@@ -920,6 +1029,40 @@ def test_changing_the_appointment_erases_the_text_without_a_read(
             reply = client.put(uri, headers=me, json=body)
         reply.raise_for_status()
         client.portal.call(erased)
+
+
+@pytest.mark.runtime_db
+def test_the_same_conflict_is_offered_by_one_side_only(proxy, live, api):
+    """양쪽에서 제안하면 둘 다 승인했을 때 같은 치과에 두 번 전화한다."""
+    sent, replies = api
+    at, name, path = soon(3), uuid4().hex, "/api" + PATH
+    with shared_client(proxy) as client:
+        me = {"X-API-Key": issue(client, name)["api_key"]}
+        put_event(client, me, "팀 회의", at - timedelta(minutes=10))
+        put_event(client, me, "치과 예약", at)
+        remember(client, scope_for("api", name), said("목요일 회의는 빠지면 안 돼"))
+        replies.append(drafted(1, schedule=[1, 2]))
+        (item,) = proposals(client, path, headers=me)
+        before = json.dumps(sent[-1], ensure_ascii=False)
+        assert "팀 회의" in before and "치과 예약" in before
+
+        replies.append(reads("치과 예약", starts=at))
+        text = f"{spoken(at)} 치과 예약입니다"
+        received = submit(client, me, _notice(_device(client, me), text))
+        (booking_id,) = received.raise_for_status().json()["proposal_ids"]
+
+        assert client.post(f"{path}/{item['proposal_id']}/accept", headers=me).status_code == 409
+        assert proposals(client, path, headers=me) == []
+        assert [one["proposal_id"] for one in offered(client, me)] == [booking_id]
+
+        # 다음 확인에도 예약과 겹친 일정을 모두 보내지 않는다.
+        service = client.app_state["memory_proposals"]
+        service.clock = lambda: datetime.now(UTC) + timedelta(minutes=1)
+        replies.append(response(call("ProposalChoice", **NONE.model_dump(mode="json"))))
+        assert client.get(path, headers=me).json()["checking"]
+        assert proposals(client, path, headers=me) == []
+        after = json.dumps(sent[-1], ensure_ascii=False)
+        assert "빠지면 안 돼" in after and "팀 회의" not in after and "치과 예약" not in after
 
 
 @pytest.mark.runtime_db
