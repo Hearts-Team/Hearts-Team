@@ -411,19 +411,47 @@ def test_a_booked_time_is_not_told_as_the_deadline_of_the_plan(proxy, live, api,
 
 
 @pytest.mark.parametrize(
-    ("title", "told"),
-    [("건강 검진", 0), ("건강검진 예약", 0), ("건강검진 결과 상담", 1), ("팀 회의", 1)],
+    ("subject", "title", "told"),
+    [
+        ("건강검진", "건강 검진", 0),
+        ("건강검진", "건강검진 예약", 0),
+        ("건강검진", "건강검진 결과 상담", 1),
+        ("건강검진", "팀 회의", 1),
+        # 앞으로 잡을 예약의 마감이다. 이미 잡힌 수업을 갈 날로 보지 않는다.
+        ("필라테스 예약", "필라테스", 1),
+    ],
 )
-def test_a_visit_already_planned_is_not_hurried(proxy, live, api, title, told):
+def test_a_visit_already_planned_is_not_hurried(proxy, live, api, subject, title, told):
     """마감 전에 갈 날을 적어 두었으면 조용히 있는다. 이름이 비슷하기만 한 일정은 그 일이 아니다."""
     with shared_client(proxy) as client:
         owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
         put_event(client, owner, title, tomorrow(10, 30))
         due = tomorrow(23, 59)
-        api[1].extend([reads("건강검진", deadline=due)] + [judges()] * told)
-        body = _notice(_device(client, owner), f"건강검진 기한은 {spoken(due)}까지입니다")
+        api[1].extend([reads(subject, deadline=due)] + [judges()] * told)
+        body = _notice(_device(client, owner), f"{subject} 기한은 {spoken(due)}까지입니다")
         assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == told
         assert len(offered(client, owner)) == told
+
+
+@pytest.mark.parametrize("days", [1, 6])
+def test_a_cancelled_visit_does_not_hide_the_deadline(proxy, live, api, monkeypatch, days):
+    """취소됐으니 다시 예약하라는 글이다. 일정에 그 방문이 남아 있어도 마감 전날에는 알린다."""
+    clock = datetime.now(UTC).replace(microsecond=0)
+    monkeypatch.setattr(booking, "now", lambda: clock)
+    due = (clock + timedelta(days=days)).replace(second=0)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "건강검진", due - timedelta(hours=9))
+        api[1].extend([reads("건강검진", deadline=due), judges()])
+        text = f"의료진 사정으로 건강검진 예약이 취소되었습니다. {spoken(due)}까지 다시 예약하세요"
+        body = _notice(_device(client, owner), text)
+        told = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        assert len(told) == (days == 1)
+        if days > 1:
+            clock = due - timedelta(hours=5)
+            client.portal.call(client.app_state["booking"].review_due)
+        (shown,) = offered(client, owner)
+        assert shown["kind"] == "deadline_approaching" and api[1] == []
 
 
 @pytest.mark.parametrize("planned", [True, False])
@@ -733,6 +761,17 @@ def test_the_plan_the_model_calls_the_same_gets_the_contact(proxy, live, api, kn
         again = submit(client, owner, _notice(device, text + ". 늦지 마세요")).raise_for_status()
         assert again.json()["proposal_ids"] == []
         assert [p["proposal_id"] for p in offered(client, owner)] == [ready.json()["proposal_id"]]
+        # 전화로 옮긴 뒤 같은 말로 옛 시각을 또 알린다. 일정에 그 예약이 없고 모델에 묻지 않아도 안다.
+        (owned,) = live[0].owners
+        proposals = client.app_state["booking"].proposals
+        client.portal.call(proposals.resolve, owned, UUID(ready.json()["proposal_id"]))
+        moved = {"title": "치과 예약", "window": period(at + timedelta(hours=30))}
+        moved["expected_revision"] = plans(client, owner)["치과 예약"]["revision"]
+        uri = f"/api/calendar/events/{plan['event_id']}"
+        client.put(uri, headers=owner, json=moved).raise_for_status()
+        api[1].extend([reads("치과 진료 예약", starts=at), judges()])
+        last = submit(client, owner, _notice(device, text + ". 꼭 오세요")).raise_for_status()
+        assert last.json()["proposal_ids"] == [] and api[1] == []
 
 
 @pytest.mark.parametrize("change", ["moved", "deleted", "renamed"])
@@ -744,7 +783,8 @@ def test_an_offer_ends_when_the_user_moves_the_visit(proxy, live, api, change):
         put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
         uri, plan, saved = put_event(client, owner, "도예 수업", at)
         api[1].append(reads("도예 수업", starts=at))
-        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업 예약입니다")
+        device = _device(client, owner)
+        body = _notice(device, f"{spoken(at)} 도예 수업 예약입니다")
         (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
         assert len(offered(client, owner)) == 1
         if change == "deleted":
@@ -769,6 +809,18 @@ def test_an_offer_ends_when_the_user_moves_the_visit(proxy, live, api, change):
             assert shown[0]["inquiry_needed"]["ends_at"] is False
             assert answer.status_code == 200, answer.text
             assert set(plans(client, owner)) == {"발표 준비", "공방 예약"}
+        # 같은 예약을 알리는 문자가 늦게 또 와도, 해결했거나 돕고 있는 일을 새로 제안하지 않는다. 옛 제안에
+        # 답할 기간이 지난 뒤에도 그렇다.
+        if change == "moved":
+            (owned,) = live[0].owners
+            client.app_state["booking"].store.expire_proposal(owned, UUID(pid))
+        unsure = [{"number": 1, "same": "unsure", "busy": "yes"}]
+        judged = response(call("Reading", steering=False, mine="yes", minutes=60, events=unsure))
+        api[1].extend([reads("도예 수업", starts=at), judged])
+        again = submit(client, owner, _notice(device, f"[알림톡] {spoken(at)} 도예 수업 안내"))
+        assert again.raise_for_status().json()["proposal_ids"] == [] and api[1] == []
+        left = [] if change != "renamed" else [answer.json()["proposal_id"]]
+        assert [p["proposal_id"] for p in offered(client, owner)] == left
 
 
 def test_a_meeting_edited_while_it_still_overlaps_is_told_again(proxy, live, api):

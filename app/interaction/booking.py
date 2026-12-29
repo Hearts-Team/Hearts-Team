@@ -51,7 +51,7 @@ from app.core.logging import RunLog
 from app.core.quota import QuotaSubject
 from app.core.usage import UsageTracker, using
 from app.integration.agenda import Agenda, AgendaConflict, account_id
-from app.integration.notice_text import moves_deadline, names_a_plan
+from app.integration.notice_text import asks_rebooking, moves_deadline, names_a_plan
 from app.integration.notice_times import may_mean
 from app.integration.notices import Unread, read_notice
 from app.memory.conversation import enabled as memory_enabled
@@ -204,26 +204,42 @@ async def _plan(agenda: Agenda, receipt: Receipt, facts: NotificationFacts) -> A
     return item if item.window and item.window.start == facts.starts_at else None
 
 
+async def _moved_by_user(agenda: Agenda, receipt: Receipt) -> bool:
+    """알린 예약을 적어 둔 본인 일정이 있었는데, 본인이 옮기거나 지웠는가. 그러면 이미 해결한 일이다."""
+    linked = receipt.calendar_id != receipt.event_id
+    return linked and await _plan(agenda, receipt, receipt.periods.facts) is None
+
+
 async def _visit_planned(agenda: Agenda, facts: NotificationFacts, since: datetime) -> bool:
     """마감 전에 그 일을 하러 가는 일정을 이미 적어 두었는가.
 
-    '과제'와 '과제 모임'은 다른 일이다. 비슷한 이름까지 같다고 보면 진짜 마감을 놓친다.
+    '과제'와 '과제 모임'은 다른 일이다. '필라테스 예약'의 마감도 앞으로 잡을 예약의 것이라, 이미 있는
+    '필라테스' 수업과 다르다. 비슷한 이름까지 같다고 보면 진짜 마감을 놓친다.
     """
     if facts.deadline <= since:
         return False
 
-    def name(title: str) -> str:
-        return _text(title).removesuffix("예약")
+    def same(title: str) -> bool:
+        return _text(facts.subject) in (title, title.removesuffix("예약"))
 
     items = await agenda.entries(TimeWindow(start=since, end=facts.deadline))
     return any(
-        item.window and since <= item.window.start and name(item.title) == name(facts.subject)
-        for item in items
+        item.window and since <= item.window.start and same(_text(item.title)) for item in items
     )
 
 
+def _rebooking(notification_id: UUID) -> UUID:
+    """다시 예약하라는 글의 접수에 적는 버전. 마감 전날 다시 볼 때 글은 없으므로 남겨 둔다."""
+    return uuid5(notification_id, "rebooking")
+
+
 def _reading(
-    notification_id: UUID, digest: str, occurred: datetime, facts: NotificationFacts | None
+    notification_id: UUID,
+    digest: str,
+    occurred: datetime,
+    facts: NotificationFacts | None,
+    *,
+    rebook: bool = False,
 ) -> Receipt:
     """알림의 글만 읽은 접수. 지킬 시각이 없어도 남겨, 다시 받은 같은 요청을 또 읽지 않는다."""
     at = now()
@@ -237,7 +253,7 @@ def _reading(
         occurred_at=min(at, occurred),
         # 아직 연결한 일정이 없다.
         calendar_id=notification_id,
-        revision=notification_id,
+        revision=_rebooking(notification_id) if rebook else notification_id,
         periods=Periods(original=None, windows=(), facts=facts),
         review_at=at if facts else None,
         expires_at=last.astimezone(UTC) + timedelta(days=1, hours=2),
@@ -453,9 +469,7 @@ class Booking:
                 item = await agenda.get(UUID(row.conflict_event_id))
                 if str(item.revision) != row.conflict_revision:
                     return False
-                # 그 예약을 본인이 옮기거나 지웠으면 이미 해결한 일이다.
-                linked = receipt.calendar_id != receipt.event_id
-                if linked and not await _plan(agenda, receipt, receipt.periods.facts):
+                if await _moved_by_user(agenda, receipt):
                     return False
             evidence = await self.proposals.inspect(owner, proposal_id)
             return evidence.state == "active" and evidence.hold_state == "clear"
@@ -469,20 +483,29 @@ class Booking:
 
         문의할 수 있는 제안은 진행 중인 전화가 있을 수 있어 건드리지 않는다.
         """
-        for record in await asyncio.to_thread(self.store.open_proposals, owner):
+        for record in await asyncio.to_thread(self.store.unresolved, owner):
             number = record.proposal.proposal_id
             try:
                 _, receipt = await self._row(owner, number)
             except ProposalNotRegistered:
                 continue
-            if not receipt.periods.windows and not await self.current(owner, number):
-                await asyncio.to_thread(self.store.expire_proposal, owner, number)
+            if receipt.periods.windows or await self.current(owner, number):
+                continue
+            close = self.store.expire_proposal
+            # 본인이 예약을 옮기거나 지웠으면, 늦게 온 같은 안내로 옛 시각을 또 알리지 않는다. 문의처를 더해
+            # 이어진 제안이 있으면 전화로 옮긴 것일 수 있어, 해결됐는지는 그 제안에서 정한다.
+            if await _moved_by_user(Agenda(self.storage.store, owner), receipt):
+                if (await self.proposals.inspect(owner, number)).state != "superseded":
+                    close = self.store.resolve_proposal
+            await asyncio.to_thread(close, owner, number)
 
     async def _judge(self, owner: Scope, receipt: Receipt) -> None:
         """알림에서 뽑은 일을 본인 일정과 비교한다. 문의처를 몰라도 겹치거나 급하면 먼저 알린다."""
         facts = told = receipt.periods.facts
         agenda, calendar, later = Agenda(self.storage.store, owner), None, None
-        if facts.deadline and await _visit_planned(agenda, facts, receipt.occurred_at):
+        # 취소됐으니 다시 잡으라는 글이면 일정에 남아 있는 방문은 갈 날이 아니다.
+        planned = facts.deadline and receipt.revision != _rebooking(receipt.notification_id)
+        if planned and await _visit_planned(agenda, facts, receipt.occurred_at):
             told = facts.model_copy(update={"deadline": None})
         if facts.starts_at and facts.starts_at > now():
             start = facts.starts_at
@@ -739,7 +762,8 @@ class Booking:
             return linked
         if facts and facts.starts_at is None and (linked := await link(unsure)):
             return linked
-        return (_reading(nid, digest, notice.occurred_at, facts),)
+        rebook = asks_rebooking(notice.excerpt)
+        return (_reading(nid, digest, notice.occurred_at, facts, rebook=rebook),)
 
     async def receive(
         self,

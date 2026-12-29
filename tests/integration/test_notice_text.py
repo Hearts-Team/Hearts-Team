@@ -4,6 +4,7 @@ import pytest
 
 from app.integration.notice_text import (
     MAX_PLAIN,
+    asks_rebooking,
     moves_deadline,
     names_a_plan,
     prepare,
@@ -266,6 +267,24 @@ def test_only_a_finished_cancellation_counts():
         assert not says_cancelled(text), text
 
 
+def test_a_visit_to_book_again_is_noticed():
+    for text in (
+        "건강검진 예약이 취소되었습니다. 12/31까지 다시 예약하세요",
+        "의료진 휴진으로 12/31까지 재예약 부탁드립니다",
+        "장비 고장으로 진료가 어렵습니다. 12/31까지 다시 날짜를 잡아 주세요",
+        "예약하신 12/30 10시 진료가 어렵게 되어 12/31까지 다시 예약해 주시기 바랍니다",
+    ):
+        assert asks_rebooking(text), text
+    for text in (
+        "건강검진 기한은 12/31까지입니다",
+        "현재 예약하신 건강검진은 12/30 10시입니다. 기한은 12/31까지",
+        "예약을 취소하시려면 전날까지 연락 주세요",
+        "예약이 확정되었습니다. 12/30 10시. 재예약은 앱에서 가능합니다",
+        "예약이 확정되었습니다. 다시 예약하시려면 전화 주세요",
+    ):
+        assert not asks_rebooking(text), text
+
+
 def test_only_a_fixed_booking_counts():
     for text in (
         "건강검진 예약이 12월 31일 10시 30분으로 확정되었습니다. 검진 기한은 12월 31일까지입니다",
@@ -290,6 +309,7 @@ def test_only_a_fixed_booking_counts():
         "예약했어요? 12/31까지",
         # 다시 잡아야 하는 일이다.
         "12/30 10시 예약이 취소되었습니다. 12/31까지 다시 예약하세요",
+        "예약하신 12/30 10시 진료가 어렵게 되어 12/31까지 다시 예약해 주시기 바랍니다",
     ):
         assert not says_booked(text), text
 

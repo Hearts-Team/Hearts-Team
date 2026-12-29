@@ -115,6 +115,13 @@ _NEW_DEADLINE = re.compile(
     r"(?:되었|됐|되셨|하였|했|하셨|되어|돼|합니다|됩니다)|(?=\s*(?:$|안내|완료(?!\s*(?:시|후|하))|[)\]])))"
     r"|늘어났|늘렸|늦춰졌|늦췄|미뤄졌|미뤘|앞당겨졌|앞당겼|당겨졌|바뀌었|바꿨)(?!\s*(?:다면|을|던|나요|지))"
 )
+# 잡아 둔 예약이 없어져 다시 잡으라는 말. "재예약은 앱에서"처럼 방법만 알리는 글은 아니다.
+_REBOOK = re.compile(
+    r"(?:다시|(?<![가-힣])재)\s*(?:예약|신청|접수)[을를이가]?\s*"
+    r"(?:하세요|하십시오|하시기|하셔야|해야|해\s*주|부탁|바랍니다|바라며|필요)"
+    r"|(?:날짜|일정|예약)[를을]?\s*다시\s*(?:잡아\s*주|잡으|정해\s*주)"
+    r"|다시\s*(?:날짜|일정|예약)[를을]?\s*(?:잡아\s*주|잡으|정해\s*주)"
+)
 LABELS = re.compile(r"\[(?:주소|번호|금액|이름)\]")
 
 
@@ -125,7 +132,12 @@ def says_cancelled(text: str) -> bool:
 
 def says_booked(text: str) -> bool:
     """이미 잡힌 예약을 알리는 글인가. 그러면 함께 적힌 기한까지 하라고 재촉할 일이 아니다."""
-    return bool(_BOOKED.search(text)) and not says_cancelled(text)
+    return bool(_BOOKED.search(text)) and not asks_rebooking(text)
+
+
+def asks_rebooking(text: str) -> bool:
+    """잡아 둔 예약이 없어졌다는 글인가. 그러면 일정에 남아 있는 방문을 갈 날로 믿을 수 없다."""
+    return says_cancelled(text) or bool(_REBOOK.search(unicodedata.normalize("NFKC", text)))
 
 
 def moves_deadline(text: str) -> bool:
