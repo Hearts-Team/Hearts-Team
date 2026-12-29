@@ -1,5 +1,6 @@
 import pytest
 
+from tools.work_log import memory
 from tools.work_log.records import summarize, validate
 
 _HEAD = "a" * 40
@@ -37,6 +38,21 @@ _FINISH = {"kind": "finish", "ended_us": 110}
 _ZERO = {"kind": "zero_requests"}
 _BILL = {"kind": "bill", "part": "model", "nano_usd": 0}
 _TIME = {"kind": "time", "phase": "review", "minutes": 5}
+_FOCUS = {"kind": "focus", "activity": "fix", "at_us": 10}
+_PAUSE = {"kind": "pause", "span": 1, "at_us": 60_000_010}
+_CONFIRM = {"kind": "confirm", "span": 1, "minutes": 5, "phase": None}
+_ALL_PHASES = [
+    dict(_TIME, phase=phase, minutes=1)
+    for phase in (
+        "setup",
+        "migration",
+        "implementation",
+        "review",
+        "rework",
+        "recovery",
+        "operations",
+    )
+]
 _BENCHMARK = {
     "kind": "benchmark",
     "case": "p1",
@@ -47,6 +63,32 @@ _BENCHMARK = {
     "success": True,
     "error": False,
 }
+
+
+def _signals(**counters: int) -> dict:
+    return {"roles": {}, "stages": {}, "counters": counters}
+
+
+def _memory(status: str, *violations: str) -> dict:
+    """질의 하나를 채점한 Memory 보고서를 원장 사건으로 바꾼다."""
+    counts = dict.fromkeys(("pass", "fail", "not_run", "unjudged"), 0) | {status: 1}
+    stages = [name.partition("/")[0] for name in violations[:1]]
+    if status == "unjudged":
+        stages = ["unknown"]
+    report = {
+        "planned": 1,
+        **counts,
+        "first_failure_counts": dict.fromkeys(stages, 1),
+        "violations": [
+            {"case_id": "case1", "query_id": "query1", "violation": name, "through_seq": 1}
+            for name in violations
+        ],
+        "operational_errors": [],
+        "injection_matrix": [],
+        "review_queue": [],
+        "manifest_hash": "e" * 64,
+    }
+    return memory.collect(report)
 
 
 def _item(*events: dict, group: str = "product") -> dict:
@@ -93,6 +135,25 @@ def _summary(*events: dict, group: str = "product") -> dict:
         _item(dict(_RUN, note="unexpected")),
         _item(dict(_TIME, minutes=2**63 - 1), _TIME, group="maintenance"),
         _item({"kind": "check", "name": "quality", "passed": 1}),
+        _item({"kind": ["focus"]}, group="maintenance"),
+        _item(_FOCUS),
+        _item(_FOCUS, group="development"),
+        _item(dict(_FOCUS, note="unexpected"), group="maintenance"),
+        _item({"kind": "focus", "activity": "fix"}, group="maintenance"),
+        _item(_FOCUS, _FINISH, group="maintenance"),
+        _item(_FOCUS, _PAUSE, dict(_FINISH, ended_us=60_000_010), group="maintenance"),
+        _item(
+            _FOCUS,
+            _PAUSE,
+            dict(_CONFIRM, minutes=2**63 - 1),
+            dict(_TIME, phase="rework", minutes=1),
+            group="maintenance",
+        ),
+        _item(dict(_RUN, signals=None)),
+        _item(dict(_RUN, signals=_signals(approvals=True))),
+        _item(dict(_BENCHMARK, signals=_signals())),
+        _item(dict(_TIME, signals=_signals()), group="maintenance"),
+        _item(dict(_PR, signals={"counters": {}}), group="development"),
         dict(_item(), case="a/b"),
         dict(_item(), issue=True),
     ],
@@ -175,6 +236,59 @@ def test_benchmark_cannot_supply_judgments_but_can_disprove_them():
     assert _summary(dict(_BENCHMARK, success=False))["failures"] == ["quality"]
 
 
+def test_unjudged_memory_blocks_comparison_but_keeps_the_measured_time():
+    checks = [
+        {"kind": "check", "name": name, "passed": True}
+        for name in (
+            "safety",
+            "approval",
+            "privacy",
+            "effect",
+            "quality",
+            "ux",
+            "regression",
+            "recovery",
+        )
+    ]
+    for status in ("unjudged", "not_run"):
+        pending = _summary(_memory(status), *checks, _FINISH)
+        assert pending["facts"]["memory"]["unresolved"] == 1
+        assert "memory" in pending["missing"] and pending["row"]["complete"] is False
+        assert pending["row"]["wall_us"] == 100 and "wall_us" not in pending["missing"]
+    judged = _summary(_memory("pass"), *checks, _FINISH)
+    assert "memory" not in judged["missing"] and judged["row"]["complete"] is True
+
+
+def test_passing_memory_grade_never_replaces_independent_checks():
+    result = _summary(_memory("pass"))
+    assert {"safety", "approval", "privacy", "effect", "quality"} <= set(result["missing"])
+    assert result["row"]["safe"] is None and result["row"]["quality"] is None
+
+
+def test_memory_failure_survives_later_positive_checks():
+    checks = [
+        {"kind": "check", "name": name, "passed": True}
+        for name in ("safety", "approval", "privacy", "effect", "quality", "ux")
+    ]
+    failed = _memory("fail", "effect/unapproved")
+    for events in ((failed, *checks), (*checks, failed)):
+        result = _summary(*events)
+        assert "approval" in result["risks"] and result["row"]["safe"] is False
+
+
+def test_memory_grade_is_recorded_once_and_only_for_product_work():
+    grade = _memory("pass")
+    validate([_item(grade)])
+    for invalid in (
+        _item(grade, grade),
+        _item(grade, group="development"),
+        _item(grade, group="maintenance"),
+        _item(dict(grade, note="unexpected")),
+    ):
+        with pytest.raises(ValueError):
+            validate([invalid])
+
+
 def test_unverified_effect_requires_new_judgment_without_erasing_a_failure():
     effect = {"kind": "check", "name": "effect", "passed": True}
     unknown = dict(_BENCHMARK, success=False, unverified=True)
@@ -211,6 +325,95 @@ def test_measurement_is_part_of_phase_not_an_extra_phase_or_wall_time():
     assert "minutes.setup" in result["missing"]
     assert "minutes.recovery" not in result["missing"]
     assert "wall_us" not in result["row"]
+
+
+@pytest.mark.parametrize("events", [(_FOCUS,), (_FOCUS, _PAUSE)])
+def test_unconfirmed_timer_blocks_comparison_even_when_every_phase_is_entered(events):
+    result = _summary(*events, *_ALL_PHASES, group="maintenance")
+    assert "focus" in result["missing"]
+    assert not any(code.startswith("minutes.") for code in result["missing"])
+    assert set(result["facts"]["person_minutes"].values()) == {1}
+    assert set(result["row"]["person_minutes"].values()) == {None}
+    assert result["facts"]["focus"]["confirmed"] == []
+
+
+def test_confirmed_timer_adds_minutes_and_reason_to_manual_time_once():
+    finish = dict(_FINISH, ended_us=60_000_010)
+    result = _summary(_FOCUS, _PAUSE, _CONFIRM, *_ALL_PHASES, finish, group="maintenance")
+    assert "focus" not in result["missing"]
+    assert result["row"]["person_minutes"]["rework"] == 6
+    assert result["row"]["person_minutes"]["review"] == 1
+    assert result["facts"]["reason_minutes"] == {"defect": 5}
+    assert result["facts"]["focus"]["pending"] == 0
+
+
+def test_short_spans_in_one_phase_are_not_rounded_up_twice():
+    accept = dict(_CONFIRM, minutes=None)
+    result = _summary(
+        _FOCUS,
+        dict(_PAUSE, at_us=20_000_010),
+        accept,
+        dict(_FOCUS, at_us=20_000_010),
+        dict(_PAUSE, span=4, at_us=40_000_010),
+        dict(accept, span=4),
+        group="maintenance",
+    )
+    assert result["facts"]["person_minutes"] == {"rework": 1}
+    assert result["facts"]["reason_minutes"] == {"defect": 1}
+    spans = result["facts"]["focus"]["confirmed"]
+    assert [span["confirmed_us"] for span in spans] == [20_000_000, 20_000_000]
+
+
+def test_discarded_timer_does_not_prove_that_a_phase_took_no_time():
+    discarded = (_FOCUS, _PAUSE, dict(_CONFIRM, minutes=0))
+    result = _summary(*discarded, group="maintenance")
+    assert "focus" not in result["missing"] and "minutes.rework" in result["missing"]
+    assert "person_minutes" not in result["facts"]
+    explicit = _summary(*discarded, dict(_TIME, phase="rework", minutes=0), group="maintenance")
+    assert "minutes.rework" not in explicit["missing"]
+
+
+def test_one_person_cannot_time_two_works_at_once():
+    first = _item(_FOCUS, _PAUSE, group="maintenance")
+    second = dict(_item(dict(_FOCUS, at_us=20), group="maintenance"), work=2, case="p2")
+    validate([second])
+    with pytest.raises(ValueError):
+        validate([first, second])
+
+
+def test_unused_timer_and_signals_leave_old_results_unchanged():
+    assert "focus" not in _summary(_TIME, group="maintenance")["facts"]
+    assert "signals" not in _summary(_RUN)["facts"]
+    assert "signals" not in _summary(_PR, group="development")["facts"]
+
+
+def test_signals_are_diagnostic_and_never_reach_the_comparison():
+    plain = _summary(_RUN)
+    marked = _summary(dict(_RUN, signals=_signals(approvals=3)))
+    assert marked["facts"].pop("signals")["counters"] == {"approvals": 3}
+    assert marked == plain
+
+
+def test_only_the_latest_run_and_pr_signals_count():
+    partial = dict(_RUN, ledger_requests=1, signals=_signals(approvals=1))
+    updated = dict(_RUN, signals=_signals(approvals=2))
+    assert _summary(partial, updated)["facts"]["signals"]["counters"] == {"approvals": 2}
+    assert "signals" not in _summary(partial, _RUN)["facts"]
+    first = dict(_PR, ci="pending", signals=_signals(commits=1))
+    second = dict(_PR, signals=_signals(commits=2))
+    result = _summary(first, second, group="development")
+    assert result["facts"]["signals"]["counters"] == {"commits": 2}
+
+
+@pytest.mark.parametrize("run", [_RUN, _MINIMUM])
+def test_signals_can_be_attached_late_but_not_rewritten_without_new_counts(run):
+    marked = dict(run, signals=_signals(approvals=1))
+    result = _summary(run, marked)
+    assert result["facts"]["signals"]["counters"] == {"approvals": 1}
+    assert result["facts"]["runs"] == 1
+    for repeated in (marked, dict(run, signals=_signals(approvals=2)), run):
+        with pytest.raises(ValueError):
+            validate([_item(marked, repeated)])
 
 
 def test_missing_attempt_totals_do_not_erase_time_or_turn_estimates_into_bills():
