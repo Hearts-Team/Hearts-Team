@@ -132,6 +132,67 @@ def test_status_check_during_first_save_keeps_the_approved_call(monkeypatch):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("second", ["success", "timeout", "cancel"])
+def test_overlapping_reads_share_only_a_new_successful_status(second):
+    async def scenario():
+        service, fake, action, spec = approved_call()
+        fake.state = "ACCEPTED"
+        draft = await service.prepare(action.scope, spec)
+        call = service.owned(action.scope, draft.id)
+        await service.decide(call, True)
+        in_flight, queued = asyncio.Event(), asyncio.Event()
+        readers = 10
+        reads = waiters = 0
+
+        async def transport(request):
+            nonlocal reads
+            if request.method == "GET":
+                reads += 1
+                if reads == 1:
+                    # 첫 응답은 대기자들이 도착하기 전에 읽은 값이다.
+                    fake.state = "RINGING"
+                    stale = fake(request)
+                    in_flight.set()
+                    await queued.wait()
+                    return stale
+                if reads == 2:
+                    if second == "timeout":
+                        raise httpx.ReadTimeout("offline")
+                    if second == "cancel":
+                        raise asyncio.CancelledError
+            return fake(request)
+
+        service.client.transport = httpx.MockTransport(transport)
+        initial = asyncio.create_task(service.refresh(call))
+        await in_flight.wait()
+        fake.state = "CONNECTED"
+
+        async def read():
+            nonlocal waiters
+            waiters += 1
+            if waiters == readers:
+                queued.set()
+            return await service.refresh(call)
+
+        results = await asyncio.gather(*(read() for _ in range(readers)), return_exceptions=True)
+        assert (await initial).status == "RINGING"
+        if second == "timeout":
+            error = results.pop(0)
+            assert isinstance(error, HTTPException) and error.status_code == 502
+        elif second == "cancel":
+            assert isinstance(results.pop(0), asyncio.CancelledError)
+        assert all(view.status == "CONNECTED" for view in results)
+        shared_reads = 2 if second == "success" else 3
+        assert reads == shared_reads
+        fake.state = "IN_PROGRESS"
+        assert (await service.refresh(call)).status == "IN_PROGRESS"
+        assert reads == shared_reads + 1
+        assert (await service.refresh(call, terminate=True)).status == "CANCELED"
+        assert len(fake.dials) == 1
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
 def test_same_operation_cannot_dial_twice_while_replacing_calls(monkeypatch):
     async def scenario():
         service, fake, action, spec = approved_call()
