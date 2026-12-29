@@ -50,6 +50,7 @@ docker compose up --build api
 - [개인정보 처리 현황 · 저장, 전송, 삭제와 개인정보위 안내서 기준](docs/privacy.md)
 - 보안 설계안 v0.4 · [승인 모드와 운영 기준](docs/security-v0.4.md) · [LLM Gateway와 WebSocket 인계](docs/security-gateway-handoff.md) · [검증과 적용 조건](docs/security-validation.md)
 - [Python 개발 환경, 테스트, 브랜치 사용법](docs/development.md)
+- [기능별 병목과 배포 전후 변화, 주간 개발 보고](docs/team-metrics.md)
 - [이슈별로 제품 결과·개발 도구 사용량·사람의 공수 기록하기](docs/work-log.md)
 - [Runtime 모델 비교 · Terra, Luna, Nova 2 Lite](docs/runtime-benchmark.md)
 

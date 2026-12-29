@@ -402,7 +402,7 @@ def using(context: UsageTracker | None):
 def log_phase(stage: Stage, *, background: bool = False):
     """현재 실행을 이어받고, 독립 작업이면 이 블록에만 쓸 집계와 로그를 만든다."""
     tracker = active_usage.get() or UsageTracker(background=background)
-    with using(tracker), tracker.log.phase(stage) as call_id, tracker.log.parent(call_id):
+    with using(tracker), tracker.log.phase(stage):
         yield tracker
 
 

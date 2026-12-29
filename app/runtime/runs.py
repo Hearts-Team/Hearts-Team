@@ -702,6 +702,7 @@ class Run:
             saved=saved,
             key_id=self.log_key_id,
             progress=self,
+            mock=self.mode == "mock",
         )
 
     def _launch(

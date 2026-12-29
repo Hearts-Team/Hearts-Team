@@ -4,11 +4,12 @@ import asyncio
 import json
 import logging
 import os
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from time import monotonic
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID, uuid4, uuid5
 
 from pydantic import BaseModel, ConfigDict, NonNegativeFloat, NonNegativeInt, PositiveInt
@@ -19,6 +20,8 @@ from app.contracts.interfaces import StepStop
 from .config import BEDROCK_PRESETS, LUNA_MODEL_ID, OPENAI_MODEL_ID, ModelRole
 
 logger = logging.getLogger("uvicorn.error.hearts.events")
+# 남긴 로그와 허용 목록으로 바꾸기 전의 도구 이름을 받는다. 도구 이름은 그대로 저장하지 않는다.
+observers: list[Callable[[dict[str, Any], str | None], None]] = []
 SCHEMA = "hearts.run.v1"
 _TOOLS = {"get_schedule", "web_search", "browser_use", "make_phone_call", "update_calendar_event"}
 _MODELS = {OPENAI_MODEL_ID, LUNA_MODEL_ID, *BEDROCK_PRESETS.values(), "apac.amazon.nova-lite-v1:0"}
@@ -137,12 +140,20 @@ class RunLog:
     """실행의 이벤트 루프에서 동기적으로 기록한다. SSE의 공개 순번과 독립적이다."""
 
     def __init__(
-        self, run_id: UUID, task_id: UUID, *, key_id: UUID | None = None, sequence: int = 0
+        self,
+        run_id: UUID,
+        task_id: UUID,
+        *,
+        key_id: UUID | None = None,
+        sequence: int = 0,
+        mock: bool = False,
     ):
         self.run_id = run_id
         self.task_id = task_id
         self.key_id = key_id
         self.sequence = sequence
+        # 가짜 모델의 시간이 실제 사용 수치에 섞이지 않게 로그만 남긴다.
+        self.mock = mock
         # 강제 종료 시 마지막 저장 이후의 순번은 복원할 수 없다.
         self.segment_id = uuid4()
 
@@ -209,20 +220,24 @@ class RunLog:
                 else logging.INFO
             )
             logger.log(level, "%s", json.dumps(record, separators=(",", ":"), allow_nan=False))
+            if not self.mock:
+                for observe in observers:
+                    observe(record, tool_name if type(tool_name) is str else None)
         except Exception:
             # 검증 예외에도 입력값이 들어갈 수 있다. 본문이나 traceback을 출력하지 않는다.
             return
 
     @contextmanager
     def phase(self, stage: Stage, *, step: int | None = None):
-        """시작과 종료를 짝지어 중단된 하위 단계를 식별한다."""
+        """시작과 종료를 짝짓고, 본문의 호출을 이 단계의 하위로 기록한다."""
         started = monotonic()
         call_id = uuid4()
         self.event(stage, "started", step=step, call_id=call_id)
         status = "interrupted"
         error_code = None
         try:
-            yield call_id
+            with self.parent(call_id):
+                yield call_id
             status = "completed"
         except asyncio.CancelledError:
             status = "cancelled"

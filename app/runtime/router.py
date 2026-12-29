@@ -1,10 +1,11 @@
 """개발용 단일 프로세스의 Agent 실행 API."""
 
 import asyncio
+import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from uuid import UUID
 
@@ -45,6 +46,9 @@ from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import StaleProblem
 from app.contracts.shopping import ShoppingAction, ShoppingTurn
 from app.core.config import ModelRoutes, default_mode
+from app.core.key_usage import today
+from app.core.metrics import RETENTION_DAYS
+from app.core.metrics_report import MetricsReport, build
 from app.core.quota import QuotaSettings, QuotaSubject
 from app.core.usage import UsageTracker
 from app.integration.venues import (
@@ -83,6 +87,8 @@ MOBILE_DECISION_SECONDS = 25
 NOT_FOUND = {404: {"description": "실행 기록이 없거나 만료되었습니다."}}
 ANSWER_UNCONFIRMED = "답변 저장을 확인하지 못했습니다. 실행 상태를 다시 조회하세요."
 RETENTION_UNCONFIRMED = "실행 보관 기한을 확인하지 못했습니다."
+# 짧은 기간을 골라도 그 전과 비교해 달라진 점을 찾는다.
+BASELINE_DAYS = 30
 
 
 @asynccontextmanager
@@ -91,7 +97,12 @@ async def lifespan(app: FastAPI):
     ModelRoutes.load()
     QuotaSettings.load()
     phone = getattr(app.state, "phone", None)
-    async with runtime_owner(), open_storage() as storage, AsyncExitStack() as stack:
+    async with (
+        runtime_owner(),
+        open_storage() as storage,
+        storage.metrics.collecting(),
+        AsyncExitStack() as stack,
+    ):
         storage = replace(storage, shared=getattr(app.state, "shared", False))
         if phone:
             await phone.restore(storage.store)
@@ -743,6 +754,41 @@ async def delete_activity(request: Request, activity_id: UUID) -> Response:
         raise HTTPException(404, "활동 내역이 없거나 만료되었습니다.")
     request.state.storage.refresh_widgets(request.state.scope)
     return Response(status_code=204)
+
+
+class MetricsPeriod(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    days: int = Field(
+        default=7,
+        ge=1,
+        le=RETENTION_DAYS,
+        description="한국 시간으로 오늘을 포함한 최근 일수",
+    )
+
+
+@router.get(
+    "/metrics",
+    summary="기능별 병목과 배포 전후로 달라진 점",
+    responses={503: {"description": "기능별 수치 저장소 조회 실패"}},
+)
+def read_metrics(request: Request, period: Annotated[MetricsPeriod, Query()]) -> MetricsReport:
+    """팀 전체의 실행을 단계별로 합산한 수치입니다. 사람별 수치, 실행 ID, 대화 내용은 없습니다.
+    suspects는 원인을 확인할 후보이며 원인으로 확정한 배포가 아닙니다. 확인하지 못한 값은
+    null이거나 별도 건수로 표시합니다.
+    """
+    end = today()
+    ledger = request.state.storage.metrics
+    try:
+        cells = ledger.cells(end - timedelta(days=max(period.days, BASELINE_DAYS) - 1))
+    except (OSError, sqlite3.Error):
+        raise HTTPException(503, "기능별 수치를 읽지 못했습니다.") from None
+    return build(
+        cells,
+        start=end - timedelta(days=period.days - 1),
+        end=end,
+        persistent=ledger.persistent,
+        release=ledger.release,
+    )
 
 
 @router.get(
