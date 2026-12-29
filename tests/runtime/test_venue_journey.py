@@ -8,11 +8,12 @@ import pytest
 
 from app.integration import venues
 from app.integration.notice_times import SEOUL
+from app.playground import scope_for
 from app.proactivity.memory_proposals import MemoryProposals
 from app.runtime.venue_tools import event_ref
 from tests.memory.lab.test_daily_answers import REASONS, body, send
 
-from .api_helpers import local_client, wait_for_run
+from .api_helpers import issue, local_client, shared_client, wait_for_run
 from .openai_helpers import message, response
 from .test_memory_proposals import NONE, offer, proposals
 from .test_venue_tools import DATA, outputs, reserve, seed, start, tool
@@ -100,13 +101,16 @@ def test_short_appointment_considers_visit_evidence_before_any_chat(event, api, 
 
 @pytest.mark.parametrize("hour,minute,following", [(12, 30, 14), (13, 0, 15)])
 def test_daily_dinner_choice_to_two_approved_visits_and_calendar(
-    event, api, use_calendar, hour, minute, following
+    event, api, use_calendar, hour, minute, following, proxy, engine
 ):
     event = event.model_copy(update={"title": "데이트 · 둘이 점심 한 시간"})
     use_calendar(event)
     sent, replies = api
-    with local_client() as client:
-        book, ref = seed(client, event)
+    with shared_client(proxy) as client:
+        client.headers["X-API-Key"] = issue(client)["api_key"]
+        client.base_url = client.base_url.join("/api/")
+        assert client.get("/config").raise_for_status().json()["continues_runs"]
+        book, ref = seed(client, event, owner=scope_for("api", "dev1"))
 
         # D1. 선택과 동의한 이유를 따로 보내고 같은 답의 저장 확인증을 읽는다.
         at = datetime.now(SEOUL)
@@ -187,7 +191,25 @@ def test_daily_dinner_choice_to_two_approved_visits_and_calendar(
         assert lunch["message"] == suggestion and lunch["venue_follow_up"]
         assert len(client.get(DATA).json()["reservations"]) == 1
 
-        # 수락한 원문은 넘기지 않고 앞서 언급한 후보만 연결한다. 조건을 받아 다시 조회한다.
+        # APK는 일반 채팅보다 먼저 기기 작업인지 묻는다. 이 요청에는 이전 실행 ID가 없다.
+        reply = "두 시간으로 해줘."
+        replies.append(
+            tool(
+                "RouteChoice",
+                device_basis="none",
+                kind="clarify",
+                app="",
+                goal="",
+                cart_quantity=None,
+                message="어떤 앱에서 할까요?",
+            )
+        )
+        route = client.post("/runs/mobile-route", json={"message": reply})
+        assert route.raise_for_status().json()["kind"] == "chat"
+        assert json.loads(sent[-1]["input"][-1]["content"]) == {"message": reply}
+        assert not replies and len(client.get(DATA).json()["reservations"]) == 1
+
+        # chat을 받은 APK가 같은 원문과 이전 실행 ID로 요청해야만 후보를 이어받는다.
         replies.append(tool("Extraction", remember=[], forget=[], asked=False))
         follow_up = len(sent) + 1
         games = reserve(
@@ -198,7 +220,7 @@ def test_daily_dinner_choice_to_two_approved_visits_and_calendar(
             ref,
             ("corner", following, 2, 120),
             lunch["run_id"],
-            goal="두 시간으로 해줘.",
+            goal=reply,
         )
         context = json.dumps(sent[follow_up]["input"], ensure_ascii=False)
         assert label in context and event_ref(ref) in context and "두 시간으로 해줘." in context

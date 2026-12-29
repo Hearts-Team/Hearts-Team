@@ -72,13 +72,13 @@ def source(round_id, event):
     return Source(round_id=round_id, event_id=event.event_id, revision=event.revision)
 
 
-def seed(client, event):
+def seed(client, event, *, owner=None):
     request = {"request_id": str(uuid4())}
     assert client.get(DATA).status_code == 404
     initial = client.post(DATA, json=request).raise_for_status().json()
     assert initial == {"round_id": request["request_id"], "reservations": []}
     assert client.post(DATA, json=request).json() == initial
-    book = Book(client.app_state["storage"], scope_for("local", "local"))
+    book = Book(client.app_state["storage"], owner or scope_for("local", "local"))
     return book, source(initial["round_id"], event)
 
 
