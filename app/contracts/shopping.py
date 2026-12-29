@@ -7,7 +7,7 @@ from pydantic import AfterValidator, Field, StrictBool, StrictInt, model_validat
 
 from ._base import Contract, NonBlank
 
-# 용량으로 파는 분류만 100mL당 가격을 비교할 수 있다. Android의 목록과 같다.
+# 100mL 또는 100g당 가격을 비교하는 상품 종류다. Android의 목록과 같다.
 Category = Literal[
     "바디워시",
     "샴푸",
@@ -41,7 +41,7 @@ Query = Annotated[str, Field(max_length=40), AfterValidator(_public_query)]
 
 
 class ShoppingRow(Contract):
-    """candidate는 검색 결과, verified는 기기가 상세 화면에서 다시 읽은 상품이다."""
+    """검색 결과(candidate)도 ml을 알면 비교한다. 담기 전에는 상세 확인(verified)이 필요하다."""
 
     title: str = Field(min_length=1, max_length=200)
     price: Won
