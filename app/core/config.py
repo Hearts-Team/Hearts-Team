@@ -142,6 +142,7 @@ class ModelRole(StrEnum):
     MAIL_SUMMARY = "mail_summary"
     PHONE_DRAFT = "phone_draft"
     PROPOSE = "propose"
+    NOTICE_READ = "notice_read"
 
 
 MAIL_ROLES = frozenset(role for role in ModelRole if role.value.startswith("mail_"))
@@ -197,6 +198,7 @@ class ModelRoutes(BaseModel):
                 ModelRole.MEMORY_EXTRACT,
                 ModelRole.PHONE_DRAFT,
                 ModelRole.PROPOSE,
+                ModelRole.NOTICE_READ,
             ):
                 overrides.setdefault(role, "openai")
             for role in (
