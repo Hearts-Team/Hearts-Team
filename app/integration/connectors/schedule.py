@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -79,7 +80,13 @@ class _ScheduleInput(BaseModel):
     day: str
 
 
-def schedule_tool(store: BaseStore, owner: Scope, *, for_user: bool = False):
+def schedule_tool(
+    store: BaseStore,
+    owner: Scope,
+    *,
+    for_user: bool = False,
+    reference: Callable[[AgendaEntry], str] | None = None,
+):
     @tool(
         args_schema=_ScheduleInput, response_format="content_and_artifact", description=DESCRIPTION
     )
@@ -105,6 +112,7 @@ def schedule_tool(store: BaseStore, owner: Scope, *, for_user: bool = False):
         rows = [
             {
                 "title": entry.title,
+                **({"event_ref": reference(entry)} if reference and entry.window else {}),
                 **(
                     {"deadline": entry.deadline.astimezone(SEOUL).isoformat()}
                     if entry.deadline

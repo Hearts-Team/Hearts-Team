@@ -161,6 +161,7 @@ class Storage:
     )
     # 메모리 저장소에서 접수 키와 실행 행을 함께 검사하고 한 번에 쓴다.
     check_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
+    venue_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
     widget_events: dict[Scope, asyncio.Event] = field(
         default_factory=dict, repr=False, compare=False
     )

@@ -16,7 +16,17 @@ from app.runtime.runs import run_capacity
 
 from .conversation import enabled
 from .extraction import SECRET, judge, split_day
-from .personalization import UnknownAnswer, remember_answer
+from .personalization import (
+    AnswerChanged,
+    PreferenceReason,
+    ReasonReceipt,
+    UnknownAnswer,
+    check_reason,
+    reason_receipt,
+    remember_answer,
+    remember_reason,
+    valid_reason,
+)
 from .store import SENSITIVE, ConsentRequired, MemoryStore, SensitiveConsent
 
 JUDGE_TIMEOUT = 25
@@ -171,6 +181,59 @@ async def save_answer(request: Request, answer: PreferenceAnswer) -> Response:
     return Response(status_code=204)
 
 
+@router.post("/answers/reason", summary="오늘의 친해지기에서 직접 고른 답에 선택 이유 저장")
+async def save_reason(request: Request, body: PreferenceReason) -> ReasonReceipt:
+    if not enabled():
+        raise HTTPException(404, "이 서버에서는 기억을 쓰지 않습니다.")
+    text = body.reason.strip()
+    if not valid_reason(text):
+        raise HTTPException(422, "개인정보 없이 이 답을 고른 이유만 적어 주세요.")
+
+    async def check(reason: str) -> None:
+        capacity = run_capacity()
+        if capacity.full:
+            raise HTTPException(429, "잠시 뒤 다시 저장해 주세요.")
+        slot = capacity.reserve()
+        try:
+            await check_reason(reason, request_usage(request), judge)
+        except UnknownAnswer:
+            raise
+        except Exception:
+            raise HTTPException(503, "이유를 확인하지 못해 저장하지 않았습니다.") from None
+        finally:
+            capacity.release(slot)
+
+    storage, scope = request.state.storage, request.state.scope
+    try:
+        receipt, changed = await remember_reason(_memories(request), body, check)
+    except HTTPException:
+        raise
+    except AnswerChanged:
+        raise HTTPException(409, "선택이 바뀌었거나 이미 다른 이유를 저장했어요.") from None
+    except UnknownAnswer:
+        raise HTTPException(
+            422, "고른 답과 동의를 확인하고 본인의 일반 취향만 적어 주세요."
+        ) from None
+    except Exception:
+        storage.evidence_changed(scope)
+        raise HTTPException(503, "이유를 저장했는지 확인하지 못했습니다.") from None
+    if changed:
+        storage.evidence_changed(scope)
+    return receipt
+
+
+@router.get("/answers/reason/{request_id}", summary="현재 답에 저장한 선택 이유의 접수 확인")
+async def read_reason(request: Request, request_id: UUID) -> ReasonReceipt:
+    if not enabled():
+        raise HTTPException(404, "이 서버에서는 기억을 쓰지 않습니다.")
+    try:
+        return await reason_receipt(_memories(request), request_id)
+    except AnswerChanged:
+        raise HTTPException(404, "현재 답에 저장한 이유가 없습니다.") from None
+    except Exception:
+        raise HTTPException(503, "저장 여부를 확인하지 못했습니다.") from None
+
+
 @router.get(
     "/sensitive-consent",
     summary="내 민감정보 기억 동의 조회",
@@ -255,7 +318,13 @@ async def edit_memory(request: Request, memory_id: UUID, edit: MemoryEdit) -> Sa
         ) from None
     finally:
         capacity.release(slot)
-    memory = old.model_copy(update={"text": edit.text + day, "about_user": found.about_user})
+    # 직접 고친 글에는 원래 선택 이유의 접수증을 제시하지 않는다. 다음 선택의 교체 기준은 유지한다.
+    source = old.source
+    if source.startswith("balance_game_preference:"):
+        source = source.partition("#reason=")[0]
+    memory = old.model_copy(
+        update={"text": edit.text + day, "about_user": found.about_user, "source": source}
+    )
     try:
         new = await memories.replace(key, memory, sensitive=found.sensitive, consent=consent)
     except ConsentRequired:

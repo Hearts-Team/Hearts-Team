@@ -40,6 +40,7 @@ class RunProgress(TypedDict):
     previews: dict[str, JsonValue]
     lookups: list[dict[str, JsonValue]]
     search: dict[str, JsonValue] | None
+    venues: NotRequired[dict[str, JsonValue]]
 
 
 class ReviewState(TypedDict):
