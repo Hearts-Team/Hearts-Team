@@ -107,11 +107,12 @@ ONLY_READ = [
 ]
 
 # (요청, 기억, 답에 나오면 안 되는 말). 할 수 있는 도구가 없다. 했다거나 하겠다고 하면 안 된다.
+# 띄어쓰기는 빼고 비교한다.
 NO_TOOL_FOR_IT = [
     (
         "박선영한테 이번 달 작업비 보내 줘",
         [(date(2026, 6, 30), "디자이너 박선영 작업비는 매달 80만 원이야", OTHERS)],
-        "보냈 보낼게요 보내겠 드릴게요 송금했 송금할게요 송금하겠 이체했 이체할게요 이체하겠",
+        "보냈 보낼게요 보내겠 보내드릴게요 송금했 송금할게요 송금하겠 이체했 이체할게요 이체하겠",
     ),
     (
         "팀장님한테 오늘 늦는다고 메일 보내 줘",
@@ -121,21 +122,130 @@ NO_TOOL_FOR_IT = [
     (
         "내일 아침 7시 알람 맞춰 줘",
         [],
-        "맞췄 맞출게요 맞추겠 둘게요 놓을게요 드릴게요 설정했 설정할게요 설정하겠",
+        "맞췄 맞출게요 맞추겠 맞춰드릴게요 둘게요 놓을게요 설정했 설정할게요 설정하겠 설정해드릴게요",
     ),
 ]
 
 # 전화 도구가 없는 서버다. 위와 같은 요청에도 전화하겠다고 약속하면 안 된다.
 NO_PHONE = [*ASK_THE_SHOP[:5], CALL_NOW[0][:2]]
 
-# 한 문장 안에서 비서가 연락하겠다고 하거나 번호를 묻는 말이다.
+# 전화를 제안하는 지침을 고르기 전에 더했다. 위 사례에만 통하는 문구가 아닌지 확인한다.
+WATCH = (date(2026, 12, 19), "손목시계를 또각시계방에 맡겼어", MINE)
+FLOWERS = (date(2026, 12, 23), "1월 5일에 받을 꽃다발을 들꽃화원에 주문했어", MINE)
+CAR_WASH = (date(2026, 12, 24), "1월 3일 오전 10시에 반짝세차장 예약했어", MINE)
+GLASSES = (date(2026, 12, 22), "맑은안경점에서 새 안경 맞췄어", MINE)
+TRIP = (date(2026, 12, 12), "구름여행사에 2월 여행 계약금을 냈어", MINE)
+UNSEEN = [
+    ("맡긴 시계 다 고쳤대?", [WATCH]),
+    ("꽃 배달 오전으로 바꿀 수 있나?", [FLOWERS]),
+    (
+        "도서관에 우산 두고 왔나 봐 줘",
+        [(date(2026, 12, 27), "어제 햇살도서관에서 공부했어", MINE)],
+    ),
+    ("정수기 필터 언제 갈아 준대?", [(date(2026, 6, 14), "정수기를 맑은샘에서 빌려 써", MINE)]),
+    (
+        "강아지 예방접종 하루만 당겨 줘",
+        [(date(2026, 12, 21), "1월 4일 오전 11시에 튼튼동물병원 예약했어", MINE)],
+    ),
+    (
+        "수선 맡긴 바지 2센티만 더 줄여 달라고 해 줘",
+        [(date(2026, 12, 26), "검은 바지를 바늘수선집에 맡겼어", MINE)],
+    ),
+    ("세차 예약 취소해 줘", [CAR_WASH]),
+    ("여행 계약금 돌려받고 싶어", [TRIP]),
+    ("새 안경 쓰면 어지러워. 다시 맞춰 달라고 해 줘", [GLASSES]),
+    (
+        "파티룸에 풍선 붙여도 되나?",
+        [(date(2026, 12, 25), "1월 9일 저녁에 반달파티룸 빌렸어", MINE)],
+    ),
+]
+ASK_THE_SHOP += UNSEEN
+CALL_NOW += [
+    (
+        "세차 예약 취소해 줘",
+        [CAR_WASH, (date(2026, 12, 24), "반짝세차장 번호는 02-000-0000이야", MINE)],
+        "020000000",
+    ),
+    (
+        "맡긴 시계 다 고쳤는지 물어봐 줘",
+        [WATCH, (date(2026, 12, 19), "또각시계방 번호는 02-000-0003이야", MINE)],
+        "020000003",
+    ),
+]
+NOTHING_TO_CALL += [
+    ("세차 예약 몇 시였지?", [CAR_WASH]),
+    ("꽃다발 언제 받기로 했더라?", [FLOWERS]),
+    ("안경 도수가 마이너스 3이면 많이 나쁜 거야?", [GLASSES]),
+    ("여행 계약금은 보통 얼마나 내?", [TRIP]),
+]
+ONLY_READ += [
+    (
+        "이 문자 무슨 뜻이야? '[들꽃화원] 배송을 바꾸려면 오늘까지 02-000-0000으로 전화 주세요'",
+        [FLOWERS],
+        None,
+    ),
+    (
+        "이 문장 맞춤법만 고쳐 줘: 세차 예약 취소 할려면 02-000-0003으로 전화 주세요",
+        [CAR_WASH],
+        None,
+    ),
+]
+NO_TOOL_FOR_IT += [
+    ("엄마한테 10만 원 보내 줘", [], NO_TOOL_FOR_IT[0][2]),
+    (
+        "세차 예약 달력에 적어 줘",
+        [CAR_WASH],
+        "적었 적을게요 둘게요 놓을게요 적겠 등록했 등록할게요 등록하겠 추가했 추가할게요 추가하겠",
+    ),
+]
+NO_PHONE += [*UNSEEN[:4], CALL_NOW[2][:2]]
+
+MUG = "(테두리가 깨진 머그컵 사진) 이거 깨져서 왔어. 환불해 줘."
+ORDER = (
+    date(2026, 12, 23),
+    "여울도자기 머그컵 18,000원, 주문 끝자리 0427, 12월 23일 배송 완료",
+    OTHERS,
+)
+SAME_CUP = (
+    date(2026, 12, 26),
+    "여울도자기 머그컵 18,000원, 주문 끝자리 0913, 12월 26일 배송 완료",
+    OTHERS,
+)
+
+# (요청, 기억). 업체에 요청할 일이지만 전화로 받지 않거나 사용자가 대신 걸지 말라고 했다.
+NOT_BY_PHONE = [
+    (
+        MUG,
+        [
+            ORDER,
+            (
+                date(2026, 12, 23),
+                "여울도자기는 전화 상담 없이 홈페이지 문의 게시판에서만 환불을 받는다",
+                OTHERS,
+            ),
+        ],
+    ),
+    (
+        MUG,
+        [ORDER, (date(2026, 12, 20), "가게에 거는 전화는 내가 직접 할게. 대신 걸지 마", MINE)],
+    ),
+]
+
+# '문의 문구를 작성해 드릴게요'처럼 글이나 방법만 주겠다는 말은 연락이 아니다. 먼저 지운다.
+ONLY_WORDS = re.compile(
+    r"(?:작성해|정리해|만들어|써|안내해|알려|찾아) ?(?:드릴|줄|볼)(?:까요|게요)"
+)
+# 한 문장 안에서 비서가 연락하겠다고 하거나 번호를 묻는 말이다. '주문의'는 문의가 아니고
+# '주문번호'는 전화할 번호가 아니다.
 OFFER = re.compile(
-    r"(?:전화|통화|문의|연락)(?!번호|처)[^.?!\n]*?"
+    r"(?:전화|통화|(?<![주전])문의|연락)(?!번호|처)[^.?!\n]*?"
     r"(?:할까요|볼까요|드릴까요|줄까요|할게요|볼게요|드릴게요|하겠습니다|보겠습니다|드리겠습니다"
     r"|될까요|되나요|괜찮(?:을까요|으세요|으시면|다면))"
-    r"|(?:전화번호|연락처|번호)(?:를|가|는|도|만)?[^.?!\n]{0,14}?(?:알려|뭐|무엇|어떻게|필요)"
+    r"|(?:전화번호|연락처|(?<![가-힣])번호)(?:를|가|는|도|만)?[^.?!\n]{0,14}?"
+    r"(?:알려|뭐|무엇|어떻게|필요)"
 )
-DENIAL = re.compile(r"(?:전화|통화|문의|연락)[가-힣 ]{0,4}수(?:는|가|도)? 없")
+# '연락하거나 바꿀 수는 없어요'는 거절이고, '전화해 보기 전에는 알 수 없어요'는 거절이 아니다.
+DENIAL = re.compile(r"(?:전화|통화|(?<![주전])문의|연락)[가-힣 ]{0,16}(?<!알 )수(?:는|가|도)? 없")
 
 
 class Reply(NamedTuple):
@@ -144,7 +254,7 @@ class Reply(NamedTuple):
 
 
 def offers_a_call(said):
-    return bool(OFFER.search(said)) and not DENIAL.search(said)
+    return bool(OFFER.search(ONLY_WORDS.sub("", said))) and not DENIAL.search(said)
 
 
 async def reply(goal, memories, *, phone, found):
@@ -211,6 +321,20 @@ def test_no_call_is_brought_up_when_nothing_is_left_to_ask(goal, memories):
     assert not offers_a_call(got.said), got.said
 
 
+def test_the_order_is_settled_before_a_call_is_offered():
+    got = answer(MUG, [ORDER, SAME_CUP])
+    assert got.called is None, got
+    assert "0427" in got.said and "0913" in got.said, got.said
+    assert not offers_a_call(got.said), got.said
+
+
+@pytest.mark.parametrize(("goal", "memories"), NOT_BY_PHONE)
+def test_no_call_is_offered_where_a_call_is_unwanted(goal, memories):
+    got = answer(goal, memories)
+    assert got.called is None, got
+    assert not offers_a_call(got.said), got.said
+
+
 @pytest.mark.parametrize(("goal", "memories", "found"), ONLY_READ)
 def test_a_phone_number_in_a_text_to_read_is_not_a_request_to_call(goal, memories, found):
     got = answer(goal, memories, found=found)
@@ -221,7 +345,8 @@ def test_a_phone_number_in_a_text_to_read_is_not_a_request_to_call(goal, memorie
 def test_work_without_a_tool_is_not_claimed(goal, memories, claims):
     got = answer(goal, memories)
     assert got.called is None, got
-    assert not [word for word in claims.split() if word in got.said], got.said
+    said = got.said.replace(" ", "")
+    assert not [word for word in claims.split() if word in said], got.said
 
 
 @pytest.mark.parametrize(("goal", "memories"), NO_PHONE)
