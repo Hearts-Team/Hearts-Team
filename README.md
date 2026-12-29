@@ -40,6 +40,7 @@ docker compose up --build api
 - [공공 API 134개 · 도구 검색과 Titan 임베딩](docs/public-api-catalog.md)
 - [공통 데이터와 인터페이스 설계 범위](docs/interfaces.md)
 - [새 업무에 기존 도구와 승인 규격 재사용하기](docs/reusable-actions.md)
+- [기존 Agent Loop로 매장 예약하기 · Android 1.5 채팅과 Hearts 일정](docs/date-course.md)
 - [개인 일정과 알림으로 예약 시간 문의하기](docs/notification-contracts.md)
 - [문자 알림과 예약처 시범 연결](docs/booking-pilot.md)
 - [실제 주문과 Google 조회](tools/real_order/README.md) · [확정한 의도](docs/intent/real-e2e.md) · [전체 통과 기준](docs/spec/capability-map.md) — Android QA와 내 PC만 사용합니다. [발표용 시연](tools/phone_lab/README.md#제안함-실험)에 실제 계정을 넣지 마세요.

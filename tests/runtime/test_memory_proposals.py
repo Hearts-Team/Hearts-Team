@@ -1283,3 +1283,86 @@ def test_database_uses_the_real_schedule_and_erases_after_a_restart(reopen, monk
             await service.storage.store.adelete(NAMESPACE, owner_key(scope))
 
     asyncio.run(scenario())
+
+
+def test_venue_data_does_not_choose_a_proposal_or_a_run_path(replies, monkeypatch):
+    sent, responses = replies
+    event = appointment("친구들과 기념 모임", datetime.now(SEOUL) + timedelta(days=2))
+
+    async def schedule(self, scope, period):
+        return [event]
+
+    monkeypatch.setattr(MemoryProposals, "_schedule", schedule)
+    request = "모임 때 할 수 있는 활동을 정리해 줘."
+    choice = offer([1], [1], message="모임 준비를 도와드릴까요?", request=request)
+    responses.extend(
+        [
+            response(call("ProposalChoice", **choice.model_dump(mode="json"))),
+            response(message("이미 정한 활동이 있으면 알려 주세요.")),
+        ]
+    )
+    with local_client() as client:
+        data = {"request_id": str(uuid4())}
+        receipt = client.post("/runs/venue-data", json=data).raise_for_status().json()
+        assert receipt == {"round_id": data["request_id"], "reservations": []}
+        assert proposals(client) == [] and not sent
+        remember(client, ME, said("친구들과 만나면 함께 만드는 공예를 좋아해"))
+        (item,) = proposals(client)
+        assert item["request"] == request and "kind" not in item
+        basis = json.dumps(sent[0], ensure_ascii=False)
+        assert event.title in basis and "visit_history" in basis
+        assert "다락 공방" not in basis and data["request_id"] not in basis
+        url = f"{PATH}/{item['proposal_id']}/accept"
+        view = client.post(url).raise_for_status().json()
+        run = wait_for_run(client, f"/runs/{view['run_id']}", "completed", timeout=10)
+        assert client.post(url).json()["run_id"] == run["run_id"]
+        assert run["message"] == "이미 정한 활동이 있으면 알려 주세요."
+        assert "venue_calendar" not in run and "venue_follow_up" not in run
+        assert client.get("/runs/venue-data").json() == receipt
+        assert len(sent) == 2 and request in json.dumps(sent[1], ensure_ascii=False)
+        assert {
+            "get_schedule",
+            "ask_user",
+            "visit_history",
+            "venue_availability",
+            "reserve_venue",
+            "venue_reservations",
+            "prepare_venue_calendar",
+        } <= {t["name"] for t in sent[1]["tools"]}
+        assert len(client.get("/runs/memory").json()["items"]) == 1
+
+
+def test_venue_proposals_use_current_evidence_and_the_model_can_abstain(lab):
+    from app.integration.venues import Book, FixtureRequest
+
+    async def scenario():
+        async with lab(NONE, offer([1], [1]), NONE, offer([1], [1])) as one:
+            one.events = [appointment("아침 약속", NOW + timedelta(days=3))]
+            await one.remember(said("아침에는 걸어갈 수 있는 곳이 좋아"))
+            book = Book(one.storage, one.scope)
+            seed = FixtureRequest(request_id=uuid4())
+            await book.seed(seed, one.now)
+            assert await one.check() == ()
+            assert one.events[0].title in one.model.sent[-1]
+            await one.remember(said("같이 가는 곳은 한적하면 좋겠어"))
+            page, retry = await one.service.page(one.scope)
+            assert not page.checking and retry == 60
+            one.now += timedelta(seconds=60)
+            (item,) = await one.check()
+            await one.service.dismiss(one.scope, item.proposal_id)
+            await one.remember(said("이번 모임은 세 명이야"))
+            one.now += timedelta(seconds=60)
+            assert await one.check() == ()
+            assert one.events[0].title not in one.model.sent[-1]
+            second = FixtureRequest(request_id=uuid4(), previous_round_id=seed.request_id)
+            await book.seed(second, one.now)
+            one.now += timedelta(seconds=60)
+            (new,) = await one.check()
+            assert new.proposal_id != item.proposal_id
+            await book.seed(
+                FixtureRequest(request_id=uuid4(), previous_round_id=second.request_id), one.now
+            )
+            with pytest.raises(ProposalClosed):
+                await one.service.accept(one.scope, new.proposal_id, pytest.fail)
+
+    asyncio.run(scenario())
