@@ -20,7 +20,7 @@ from app.runtime import AgentRuntime, graph
 from app.runtime.steps import ToolDispatcher
 from app.runtime.trace import RunTrace
 
-from .run_helpers import model_with, new_scope, read_pages
+from .run_helpers import Bank, model_with, new_scope, read_pages
 
 
 @pytest.fixture
@@ -187,6 +187,24 @@ def test_default_budget_leaves_room_for_voice_after_20_sequential_tools(task):
         (str(i), "14시 면접") for i in range(20)
     ]
     output.finish.assert_awaited_once()
+
+
+@pytest.mark.parametrize("voice", [False, True])
+@pytest.mark.parametrize("can_act", [False, True])
+def test_only_a_run_without_approval_tools_is_told_it_cannot_act(task, can_act, voice):
+    model = model_with(AIMessage(content="READY"))
+
+    async def stream(messages, *, max_tokens):
+        yield AIMessageChunk(content="done")
+
+    model.astream = Mock(side_effect=stream)
+    tools = [ToolSpec(tool=read_calendar, needs_approval=False)] + [Bank().spec()] * can_act
+    runtime = AgentRuntime(model, tools=tools, checkpointer=InMemorySaver())
+    output = Mock(finish=AsyncMock()) if voice else None
+    asyncio.run(runtime.run(task, answer_stream=output))
+    sent = [*model.ainvoke.await_args_list, *model.astream.call_args_list]
+    told = ["변경이나 발송은 수행할 수 없습니다" in call.args[0][0].text for call in sent]
+    assert told == [not can_act] * (1 + voice)
 
 
 def test_default_tool_budget_is_cumulative_and_rejects_overflow_before_dispatch(task):

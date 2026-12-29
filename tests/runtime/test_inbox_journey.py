@@ -13,13 +13,14 @@ from app.contracts import Memory
 from app.core import gateway
 from app.memory.store import MemoryStore
 from app.playground import scope_for
-from tools.phone_lab import journey, photos
+from tools.phone_lab import appointments, journey, photos
 from tools.phone_lab.fakes import Google, Kat, ScriptedModel, install_transports
 from tools.phone_lab.orders import Case
 from tools.phone_lab.photos import sample
 
 from .api_helpers import issue, shared_client, wait_for_run
 from .test_booking_inquiries import live as live
+from .test_notice_proposals import contact, period
 
 pytestmark = pytest.mark.runtime_db
 INBOX = "/api/runs/inbox"
@@ -360,9 +361,46 @@ def test_scripted_chat_does_not_store_private_context_without_consent(trial):
     assert not trial.outbound
 
 
-@pytest.mark.parametrize("action", ["lab_dental", "lab_checkup"])
-def test_inquiry_then_provider_confirmation_then_optional_calendar(trial, action):
+def test_scripted_notice_cannot_be_sent_to_the_live_model(trial, monkeypatch):
+    start = command(find(trial.get(), "lab_notice"), "lab_notice")
+    monkeypatch.setattr(trial.lab, "live_model", True)
+    assert not find(trial.get(), "lab_notice")
+    trial.request(start, 409)
+    assert trial.calendar() == []
+
+
+def test_notification_without_contact_needs_input_and_a_separate_call_decision(trial):
     t = trial
+    start = command(find(t.get(), "lab_notice"), "lab_notice")
+    other = Trial(t.client)
+    other.request(start, 409)
+    page = t.request(start)
+    (card,) = [c for c in page["cards"] if c.get("inquiry_needed")]
+    needed = card["inquiry_needed"]
+    assert needed["subject"] == "도예 수업" and needed["ends_at"]
+    assert not find(page, "booking_check") and not find(page, "lab_notice")
+    assert not find(t.request(start), "booking_check") and not t.outbound
+    (meeting,) = t.calendar()
+    assert meeting["title"] == "발표 준비" and not meeting["inquiry"]
+    at = datetime.fromisoformat(needed["starts_at"])
+    url = "/api/proposals/" + needed["proposal_id"]
+    ends = (at + timedelta(minutes=45)).isoformat()
+    busy = contact(period(at), ends_at=ends)
+    assert t.client.put(url, headers=t.headers, json=busy).status_code == 422
+    assert t.calendar() == [meeting]
+    good = contact(period(at + timedelta(hours=2)), ends_at=ends)
+    reply = t.client.put(url, headers=t.headers, json=good).raise_for_status().json()
+    assert t.client.put(url, headers=t.headers, json=good).json() == reply
+    assert {e["title"] for e in t.calendar()} == {"발표 준비", "도예 수업"}
+    assert not t.outbound
+    t.act("booking_check")
+    pending = t.wait("booking_inquire_only")
+    assert "시험 공방" in str(pending) and not t.outbound
+    declined = t.request(command(pending, "booking_decline"))
+    assert "거절" in str(declined) and not t.outbound
+
+
+def _confirm_and_save(t, action):
     initial = find(t.get(), action)
     seed = command(initial, action)
     t.request(seed)
@@ -382,7 +420,13 @@ def test_inquiry_then_provider_confirmation_then_optional_calendar(trial, action
     save = command(t.wait("clinic_calendar"), "clinic_calendar")
     t.request(save)
     t.request(save)
-    after = t.calendar()
+    assert len(t.outbound) == 1
+    return before, t.calendar()
+
+
+@pytest.mark.parametrize("action", ["lab_dental", "lab_checkup"])
+def test_inquiry_then_provider_confirmation_then_optional_calendar(trial, action):
+    before, after = _confirm_and_save(trial, action)
     if action == "lab_dental":
         assert len(after) == len(before) == 2
         meeting = next(item for item in before if item["title"] == "팀 회의")
@@ -393,4 +437,28 @@ def test_inquiry_then_provider_confirmation_then_optional_calendar(trial, action
         )
     else:
         assert len(after) == 2 and before[0] in after
-    assert len(t.outbound) == 1
+
+
+def test_notice_keeps_pending_dental_and_accepts_the_documented_window_after_checkup(
+    trial, monkeypatch
+):
+    class Earlier(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) - timedelta(minutes=50)
+
+    with monkeypatch.context() as clock:
+        clock.setattr(appointments, "datetime", Earlier)
+        _confirm_and_save(trial, "lab_checkup")
+        dental = find(trial.act("lab_dental"), "booking_check")
+    page = trial.act("lab_notice")
+    assert find(page, "booking_check") == dental
+    needed = next(c["inquiry_needed"] for c in page["cards"] if c.get("inquiry_needed"))
+    at = datetime.fromisoformat(needed["starts_at"])
+    body = contact(
+        period(at + timedelta(hours=2)), ends_at=(at + timedelta(minutes=45)).isoformat()
+    )
+    trial.client.put(
+        "/api/proposals/" + needed["proposal_id"], headers=trial.headers, json=body
+    ).raise_for_status()
+    assert dental in trial.get()["cards"] and len(trial.outbound) == 1

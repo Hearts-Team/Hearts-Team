@@ -8,6 +8,7 @@
 import asyncio
 import logging
 from datetime import datetime
+from enum import StrEnum
 
 from langchain_core.language_models import BaseChatModel
 from pydantic import AwareDatetime, BaseModel, Field
@@ -24,10 +25,22 @@ from app.proactivity.detection import (
     ask,
 )
 
-from .notice_text import LABELS, prepare
+from .notice_text import LABELS, names_a_plan, prepare
 from .notice_times import SEOUL, confirm
 
 logger = logging.getLogger(__name__)
+
+
+class Unread(StrEnum):
+    """지켜야 할 일을 읽지 못한 까닭."""
+
+    NO_TIME = (
+        "no_time"  # 무슨 일인지, 언제인지 적혀 있지 않다. 이미 아는 일정을 알리는 글일 수는 있다.
+    )
+    IGNORED = (
+        "ignored"  # 광고, 인증 값, 취소, 답을 정해 주려는 글, 해석하지 못한 글. 일정에 잇지 않는다.
+    )
+
 
 # 앱이 응답을 기다리는 동안 답을 받아야 한다. 재서 정한 값이 아니다.
 READ_TIMEOUT = 25.0
@@ -74,14 +87,14 @@ async def read_notice(
     received: datetime,
     model: BaseChatModel | None = None,
     sleep: Sleep = asyncio.sleep,
-) -> NotificationFacts | None:
-    """시간을 지켜야 하는 일이 적혀 있으면 그 내용을, 없으면 None을 돌려준다.
+) -> NotificationFacts | Unread:
+    """시간을 지켜야 하는 일이 적혀 있으면 그 내용을, 없으면 그 까닭을 돌려준다.
 
     모델이 답하지 못해 모르는 것은 일이 없는 것과 다르므로 ResourceReadError를 낸다. 알림은 온전하니
     나중에 똑같이 다시 물으면 된다.
     """
     if (sent := prepare(text)) is None:
-        return None
+        return Unread.NO_TIME if names_a_plan(text) else Unread.IGNORED
     try:
         async with asyncio.timeout(READ_TIMEOUT):
             reading = await ask(
@@ -95,14 +108,14 @@ async def read_notice(
         if reading in RETRYABLE:
             raise ResourceReadError("unavailable")
         logger.info("알림을 해석하지 못함: %s", reading)
-        return None
+        return Unread.IGNORED
+    if reading.steering or reading.cancelled:
+        return Unread.IGNORED
     subject = _name(reading.subject or "")
-    if reading.steering or reading.cancelled or not subject:
-        return None
     starts = confirm(reading.starts, reading.starts_words, sent, received)
     deadline = confirm(reading.deadline, reading.deadline_words, sent, received, deadline=True)
-    if starts is None and deadline is None:
-        return None
+    if not subject or (starts is None and deadline is None):
+        return Unread.NO_TIME
     return NotificationFacts(subject=subject, starts_at=starts, deadline=deadline)
 
 

@@ -222,7 +222,7 @@ async def pay(amount: int, *, action: Annotated[Action, InjectedToolArg]) -> Too
 ToolSpec(tool=pay, needs_approval=True)
 ```
 
-- `needs_approval`은 반드시 적습니다. 빠뜨리면 등록할 때 오류가 납니다. 조회처럼 외부에 영향이 없는 도구만 `False`로 등록합니다.
+- `needs_approval`은 반드시 적습니다. 빠뜨리면 등록할 때 오류가 납니다. 조회처럼 외부에 영향이 없는 도구만 `False`로 등록합니다. `True`인 도구가 하나라도 있는 실행에는 변경이나 발송을 등록된 도구로만 할 수 있다는 시스템 지침을, 하나도 없는 실행에는 할 수 없다는 시스템 지침을 보냅니다.
 - 승인이 필요한 도구는 `action` 인자를 받고 `ToolResult`를 반환합니다. `action`은 모델에 보이지 않으며 사용자가 승인한 값과 `operation_id`가 담깁니다. 예외가 발생하거나 반환된 `operation_id`가 승인한 작업과 다르면 `tool_failed`와 `unknown`으로 기록하고 자동 재실행하지 않습니다.
 - `prepare`는 승인안을 만들기 전에 인자를 검사하고 정리합니다. `ValueError`의 문구는 모델에 전달됩니다.
 - `prepare`는 기존 인자 사전 또는 [PreparedChange](../app/contracts/interfaces.py)를 반환합니다. 후자는 실행 범위와 일치하는 계정과 조회 당시 버전을 요구합니다. Runtime은 버전을 승인안의 `Action.expected_revision`에 저장합니다.
@@ -369,8 +369,9 @@ result = await runtime.run(task, on_event=events.append)
 | 브라우저가 자료를 얻지 못했거나 검색 서비스가 실패를 반환함 | `tool_completed` | `failed` |
 | 전화로 예약이 확정됨(`CONFIRMED`) 또는 문의에 답을 받음(`ANSWERED`) | `tool_completed` | `succeeded` |
 | 상대가 대안을 제시하거나 추가 확인을 요청함(`ALTERNATIVE`, `NEEDS_USER`) | `tool_completed` | `partial` |
-| 정상 종료 후 상대가 거절함(`DECLINED`) 또는 보고 없이 전화를 받지 않음 | `tool_completed` | `failed` |
+| 정상 종료 후 상대가 거절함(`DECLINED`) 또는 보고 없이 미응답·통화 중·수신 거절(`NO_ANSWER`, `BUSY`, `REJECTED`) | `tool_completed` | `failed` |
 | 정상 종료 후 보고가 없거나 결과가 `UNKNOWN`임 | `tool_completed` | `unknown` |
+| 발신 접수 뒤 `FAILED`나 `CANCELED`로 끝났고 업무 보고가 없음 | `tool_completed` | `unknown` |
 | 같은 통화의 보고는 있지만 종료 상태가 실패·취소 등으로 보고와 어긋남 | `tool_completed` | `unknown` |
 | 도구 실행 중 예외가 발생하거나 실행이 취소됨 | `tool_failed` 또는 `tool_cancelled` | `unknown` |
 
@@ -644,7 +645,7 @@ SDK 응답 시간으로 제공자 내부의 추론 시간만 분리할 수는 �
 다음 문장을 기다리는 시간은 묶음마다 최대 0.35초입니다. 답변 생성이 끝나면 기다리지 않고 남은 문장을 보냅니다.
 앱은 전체화면 대화에 표시된 캐릭터를 `voice_character`에 담습니다. `woman`과 `man`만 허용하며, 생략하면 기본 캐릭터인 `woman`을 사용합니다.
 서버가 캐릭터별 Voice ID를 선택하며 모든 문장에 [Eleven v4](https://elevenlabs.io/docs/eleven-api/guides/how-to/text-to-speech/streaming)의 `eleven_v4`를 지정합니다. 요청에 `voice_id`나 `model_id`를 직접 넣으면 422를 반환합니다.
-OpenAI와 Bedrock은 도구 판단과 최종 답변 생성을 분리하므로 모델 호출이 1회 늘며 기존 호출 한도에 포함됩니다. 음성용 최종 답변의 출력 한도는 4,096토큰이며 도구 판단과 일반 채팅은 1,024토큰입니다.
+OpenAI와 Bedrock은 도구 판단과 최종 답변 생성을 분리하므로 모델 호출이 1회 늘며 기존 호출 한도에 포함됩니다. [자동 선택에서 서버가 바로 답하는 음성 요청](development.md#자동-선택)은 예외입니다. `summary.model_calls`가 0이어도 자막과 음성 이벤트를 받고 음성 합성 비용이 발생할 수 있습니다. 음성용 최종 답변의 출력 한도는 4,096토큰이며 도구 판단과 일반 채팅은 1,024토큰입니다.
 ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니다. `mode: "mock"`은 외부 호출 없이 문장 이벤트만 추가합니다.
 
 음성 출력 이벤트의 `data`는 모두 `run_id`와 1부터 시작하는 `sentence_id`를 담은 JSON입니다. 한 묶음의 자막과 음성은 같은 `sentence_id`를 사용합니다.
