@@ -591,7 +591,7 @@ def test_only_one_replay_uses_the_recorded_database(tmp_path, lab, monkeypatch):
 
 
 @pytest.mark.memory_db
-def test_removing_one_database_leaves_the_other(tmp_path, lab):
+def test_removing_one_database_leaves_the_other(tmp_path, lab, monkeypatch):
     state = tmp_path / "second"
     done = cli("db", "up", "--state", state)
     try:
@@ -599,6 +599,11 @@ def test_removing_one_database_leaves_the_other(tmp_path, lab):
         password = json.loads((state / "db.json").read_text())["password"]
         assert password not in done.stdout + done.stderr
         assert {p.stat().st_mode & 0o777 for p in state.iterdir()} == {0o600}
+        # db up으로 보관한 DB에는 이전 시험의 표시가 남아 있어도 초기화하지 않는다.
+        monkeypatch.setenv(db.TEST_STATE, str(state))
+        (state / "db-test").touch(mode=0o600)
+        assert db.disposable_state() is None
+        assert db.proactivity_url(URL) == URL
     finally:
         assert cli("db", "down", "--state", state).returncode == 0
     assert cli("db", "down", "--state", state).returncode == 0  # 다시 지워도 된다.

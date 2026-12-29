@@ -1,6 +1,5 @@
 """실제 Chromium에서 Playground의 카드와 링크를 검증한다. API와 이벤트는 모두 가상이다."""
 
-import os
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -10,7 +9,7 @@ import pytest
 from app.contracts import ApprovalField, ApprovalInput, ApprovalPreview
 
 WEB = Path(__file__).resolve().parents[2] / "app" / "web"
-pytestmark = pytest.mark.skipif(not os.getenv("HEARTS_CHROMIUM_TESTS"), reason="needs Chromium")
+pytestmark = pytest.mark.chromium
 
 
 @pytest.fixture(scope="module")

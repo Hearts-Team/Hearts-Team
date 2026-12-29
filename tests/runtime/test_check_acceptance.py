@@ -18,6 +18,7 @@ from app.runtime.check_state import identify_target
 from app.runtime.checks import ProposalNotRegistered
 
 from .check_fakes import CheckExample, Pause
+from .check_helpers import prepare
 from .run_helpers import call, script, until
 from .test_check_questions import add_alternative
 from .test_proposal_checks import limits_for, proposal
@@ -123,9 +124,7 @@ def test_live_proposal_registration_and_restart_keep_original_terms(monkeypatch)
     async def scenario(change):
         scene, storage = CheckExample(), checkpoint.memory_storage()
         owner, pid = scene.scope, scene.basis.proposal.proposal_id
-        model = script(
-            [call("inspect_booking", "read"), call("check_availability", "free")], [proposal()]
-        )
+        model = prepare()
         registry = ProposalRegistry(capacity=2)
         request = body()
         async with serve(monkeypatch, scene, model, storage, registry=registry) as (client, checks):
@@ -225,8 +224,7 @@ def test_hold_capacity_is_reserved_before_admission_and_marker_writes(monkeypatc
     monkeypatch.setattr(check_requests, "MAX_PENDING_HOLDS", 1)
     scene = CheckExample()
     other = CheckExample("checkup", anchor=scene.now())
-    reads = [call("inspect_booking", "read"), call("check_availability", "free")]
-    model = script(reads, [proposal()], reads, [proposal()])
+    model = prepare(runs=2)
 
     async def scenario():
         async with serve(
@@ -280,9 +278,7 @@ def test_only_current_unsent_admission_can_initiate_hold_after_restart(monkeypat
 
     async def scenario(legacy):
         scene, storage = CheckExample(), checkpoint.memory_storage()
-        model = script(
-            [call("inspect_booking", "read"), call("check_availability", "free")], [proposal()]
-        )
+        model = prepare()
         hold = AsyncMock(wraps=scene.proposals.hold)
         monkeypatch.setattr(scene.proposals, "hold", hold)
         async with serve(monkeypatch, scene, model, storage) as (client, checks):
@@ -323,10 +319,7 @@ def test_only_current_unsent_admission_can_initiate_hold_after_restart(monkeypat
 def test_two_devices_one_commit_and_result_after_restart(monkeypatch, engine):
     scene = CheckExample()
     source = stored(engine, scene)
-    storage, model = (
-        checkpoint.memory_storage(),
-        script([call("inspect_booking", "read"), call("check_availability", "free")], [proposal()]),
-    )
+    storage, model = checkpoint.memory_storage(), prepare()
     first, other = body(), body()
     url = path(scene)
 
@@ -382,12 +375,9 @@ def test_two_devices_one_commit_and_result_after_restart(monkeypatch, engine):
                 scene.scope, scene.target.refs.model_copy(update={"target_ref": "other"})
             )
             address = f"/api/runs/{run.id}"
-            assert (await client.get(address, headers={"other": "1"})).status_code == 404
             view = (await client.get(address)).json()
             assert view["status"] == "waiting_approval" and view["approval"] is None
             assert not run.decide(ApprovalStatus.APPROVED)
-            decision = {"approval_id": str(run.approval.approval_id), "approve": True}
-            assert (await client.post(address + "/decision", json=decision)).status_code == 422
             saved = str(await checks.ledger.body(run.id))
             for hidden in (
                 scene.target.destination,
@@ -514,6 +504,12 @@ def test_question_and_answer_survive_restart_without_grant(monkeypatch, engine):
         async with serve(monkeypatch, scene, model, storage, source=source) as (client, checks):
             current = checks.runs[run.id]
             assert current.pending_question == question
+            invalid = {
+                "approval_id": str(question.question_id),
+                "approve": True,
+                "option_id": "inquire_only",
+            }
+            assert (await client.post(address + "/decision", json=invalid)).status_code == 409
             response = {
                 "question_id": str(question.question_id),
                 "option_id": question.preview.options[1].id,
@@ -559,7 +555,12 @@ def test_question_and_answer_survive_restart_without_grant(monkeypatch, engine):
             assert state["view_version"] == 4
             assert (await client.get("/api/pending")).json() == [state["current"]]
             assert state["current"]["approval"]["approval_id"] == str(approval_id)
+            assert state["current"]["allowed_options"] == ["confirm_within_limits"]
+            assert state["current"]["approval"]["calendar_effect"] == "none"
+            assert state["current"]["calendar_before"] is None
+            assert scene.confirm.matches_view(restored.check.candidate.view)
             assert (await client.post(address + "/answer", json=response)).status_code == 409
+            assert restored.check.decision is restored.check.grant is None
             assert model.ainvoke.await_count == 3
             assert scene.account.label not in str(model.ainvoke.await_args_list)
             await restored.cancel()

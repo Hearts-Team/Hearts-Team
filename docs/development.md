@@ -46,11 +46,13 @@ PostgreSQL이 필요한 시험은 `db test`로 실행합니다. `--workers N`을
 
 ```bash
 uv run --locked python -m tools.memory_lab db test --workers 4 -- -m runtime_db tests/runtime
+uv run --locked python -m tools.memory_lab db test --workers 4 -- -m "memory_db or proactivity_db" tests/memory tests/proactivity
 ```
 
 - `--workers`는 `--` 앞에 적습니다. DB마다 메모리를 쓰므로 기본값은 1입니다. 메모리에 여유가 있을 때만 늘립니다.
 - 결과를 남기려면 `--` 뒤에 `--junitxml=경로`를 붙입니다. 보고서 저장 여부와 관계없이 시험을 하나도 실행하지 않거나 수집·실행 중 건너뛴 시험이 있으면 명령이 실패합니다.
 - 작업자마다 자기 DB만 쓰므로 서로의 기록을 읽거나 지우지 않습니다. 작업자가 도중에 죽으면 새로 띄우지 않고 실패로 끝냅니다.
+- Proactivity는 같은 작업자의 PostgreSQL에 DB를 따로 만듭니다. 이 DB에서만 시험마다 스키마를 만들고 지웁니다. 기억 재시작 시험은 이전 실행을 복구하지 않도록 확인된 일회용 기억 DB를 먼저 비웁니다.
 - 끝나거나 중단되면 켠 DB를 모두 지웁니다. 지우지 못한 DB는 각각 `db down --state` 명령으로 안내합니다.
 - 시험이 끝나면 지우는 DB라서 디스크 기록을 기다리지 않게 설정합니다. `db up`과 Playground의 DB에는 적용하지 않습니다.
 
@@ -58,10 +60,15 @@ uv run --locked python -m tools.memory_lab db test --workers 4 -- -m runtime_db 
 
 | CI 작업 | 검사 범위 |
 | --- | --- |
-| `check` | Ruff, 일반 pytest, 백업과 격리 복원 |
-| `Memory DB`, `Runtime DB` | 각각 독립된 PostgreSQL에서 기억 재생과 실행 복구 |
-| `Playground UI` | 실제 Chromium에서 [화면 테스트](../tests/interaction/test_playground_ui.py) 실행. API와 이벤트는 모의 응답을 사용하며, 수집 0건이나 건너뛴 사례가 있으면 실패 |
+| `check` | Ruff, 일반 pytest(메모리 저장소와 SQLite 포함), 백업과 격리 복원 |
+| `Memory DB` | PostgreSQL에서 기억 재생·대화 복구(`memory_db`)와 Proactivity 큐·저장소(`proactivity_db`) 검사 |
+| `Runtime DB` | PostgreSQL에서 실행 승인과 복구(`runtime_db`) 검사 |
+| `Playground UI` | 실제 Chromium에서 [Playground 화면](../tests/interaction/test_playground_ui.py), 브라우저 도구와 가상 쇼핑몰 주문(`chromium`) 검사 |
 | `Gitleaks`, `Docker` | 커밋 내 비밀값, 이미지 빌드, 서비스 기동과 OpenAPI |
+
+일반 CI에서는 위 네 가지 표시가 있는 사례를 제외합니다. DB와 Chromium 검사는 필수 묶음의 실행 건수가 0이거나 건너뛴 사례가 있으면 실패합니다.
+
+Ubuntu 러너에서 AppArmor가 사용자 네임스페이스 생성을 제한하면 `Playground UI` 작업은 [Chromium 안내](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)에 따라 설치한 Headless Shell 실행 파일 하나에만 생성 권한을 부여합니다. 워커는 Linux 샌드박스를 켠 채로 실행합니다.
 
 PR과 수동 실행에서는 여섯 검사를 모두 실행합니다. `dev`·`main`에 머지하면 [CI plan](../tools/ci_reuse.py)이
 같은 저장소의 해당 PR에서 마지막으로 실행한 Backend CI를 확인합니다. 여섯 검사가 모두 성공했고
@@ -241,7 +248,7 @@ uv run --locked python -m tools.memory_lab db down --state "$STATE"
 - `pilot --run "$RUN"`은 가상 인물 세 명에게 같은 질문을 하고 `hearts`, `none`, `recent`의 답을 관측합니다. 답변도 대역이 만들며, 요약은 `$RUN/report/mc21.json`에 남습니다. 근거가 답변 요청에 도착하지 않거나 세 답이 서로 다르지 않으면 1로 끝납니다.
 - `grade --input "$RUN/data" --run "$RUN/hearts"`는 제품을 다시 부르지 않고 관측을 정답과 비교합니다. 점수는 `report/scores.jsonl`, 최초 실패 단계는 `report/mc05.json`에 남습니다. 제품의 실패를 찾아도 0으로 끝나고, 채점 자료가 잘못됐으면 2로 끝납니다. DB가 필요 없습니다.
 - 관측은 `$RUN/observed/trace.jsonl`, 사례별 결과는 `$RUN/report/mc03.json`에 남습니다. 재생에 문제가 있으면 1, 입력이나 DB가 잘못됐으면 2로 끝납니다.
-- DB가 필요한 시험은 `uv run --locked python -m tools.memory_lab db test -- tests/memory/lab`로 실행합니다. 새 DB를 켜고 시험이 끝나면 지웁니다. 나눠 실행하는 `--workers`는 [테스트](#테스트)를 참고하세요. 건너뛴 시험이 있으면 실패합니다. 일반 `pytest`는 `memory_db` 표시가 있는 시험을 제외합니다.
+- 기억 DB 시험은 `uv run --locked python -m tools.memory_lab db test -- -m memory_db tests/memory`로 실행합니다. 새 DB를 켜고 시험이 끝나면 지웁니다. 나눠 실행하는 `--workers`는 [테스트](#테스트)를 참고하세요. 건너뛴 시험이 있으면 실패합니다. 일반 `pytest`는 `memory_db` 표시가 있는 시험을 제외합니다.
 
 ### 기억 장면 비교
 
