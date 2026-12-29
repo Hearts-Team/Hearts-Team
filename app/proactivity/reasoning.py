@@ -538,7 +538,10 @@ class Proposals:
                 earlier = await self._same_problem(draft, related)
             if not all(_may_offer_again(record, now) for record in earlier):
                 return None
-            record = _continue(draft, earlier)
+            # 번호를 잇는 것은 그 일의 제안이 모두 이것과 같은 일일 때만이다. 고치기 전의 일정으로 만든
+            # 제안이 섞여 있으면, 그것이 더 늦게 끝나 새 제안을 가릴 수 있다.
+            mixed = {r.problem_id for r in related if r not in earlier}
+            record = _continue(draft, [r for r in earlier if r.problem_id not in mixed])
             if await asyncio.to_thread(
                 self._store.offer, event.scope, record, related, announce=announce
             ):

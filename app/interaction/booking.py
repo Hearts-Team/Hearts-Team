@@ -441,15 +441,11 @@ class Booking:
             (saved,) = saved
             if saved.digest != digest:
                 raise HTTPException(409, "이미 다른 문의처를 등록했습니다.")
-            # 앞의 제안을 먼저 닫아야 새 제안이 같은 일로 이어진다. 해결된 것은 아니다. 사용자가 문의를
-            # 끝내지 않은 채 희망 시간이 지나면, 다음 알림에서 다시 도울 수 있어야 한다.
-            await asyncio.to_thread(self.store.expire_proposal, owner, proposal_id)
             if saved.review_at:
                 await self._evaluate(owner, saved, announce=False)
             rows = await asyncio.to_thread(self.store.sources, owner, (saved.event_id,))
             if not rows:
-                # 끝나는 시각을 알고 보니 겹치지 않는다. 같은 알림으로 또 묻지 않는다.
-                await self.proposals.resolve(owner, proposal_id)
+                # 끝나는 시각을 알고 보니 겹치지 않는다. 나중에 정말 겹치면 다시 알린다.
                 raise HTTPException(409, "겹치지 않아 더 도울 일이 없습니다.")
         return await self.proposals.get_proposal(owner, rows[0].proposal_id)
 
@@ -498,6 +494,10 @@ class Booking:
     async def _evaluate(self, owner: Scope, receipt: Receipt, *, announce: bool = True) -> None:
         if not receipt.periods.windows:
             return await self._judge(owner, receipt)
+        # 사용자가 문의처를 더한 접수의 번호는 앞 제안의 번호다. 앞 제안을 닫아야 새 제안이 같은 일로
+        # 이어진다. 해결된 것은 아니어서, 문의를 끝내지 않고 희망 시간이 지나면 다시 도울 수 있다.
+        # 여기서 닫으면 저장하다 중단돼도 뒤에서 이어 간다. 알림의 접수에는 맞는 제안이 없다.
+        await asyncio.to_thread(self.store.expire_proposal, owner, receipt.notification_id)
         original = receipt.periods.original
         agenda = Agenda(self.storage.store, owner)
         try:
@@ -571,16 +571,17 @@ class Booking:
         items, unsure = await _match(agenda, notice)
         if linked := await link(items):
             return linked
-        if items:
-            # 어느 일정인지 이미 안다. 글을 모델에 보내지 않고 적어 둔 이름과 시각으로 판단한다.
-            item = min(items, key=lambda i: i.window.start if i.window else i.deadline)
-            facts = NotificationFacts(
-                subject=item.title,
-                starts_at=item.window and item.window.start,
-                deadline=item.deadline,
-            )
-            return (_reading(nid, digest, notice.occurred_at, facts),)
         facts = await read_notice(notice.excerpt, notice.occurred_at)
+        if items:
+            # 이름으로 찾은 일정이다. 옮겼다는 알림이 아니면 적어 둔 이름과 시각으로 판단한다.
+            plan = min(items, key=lambda i: i.window.start if i.window else i.deadline)
+            start = plan.window and plan.window.start
+            told = facts and (facts.starts_at if start else facts.deadline)
+            if told in (None, start or plan.deadline):
+                facts = NotificationFacts(
+                    subject=plan.title, starts_at=start, deadline=plan.deadline
+                )
+                return (_reading(nid, digest, notice.occurred_at, facts),)
         item = await _registered(agenda, facts) if facts else None
         if item and item.inquiry and (linked := await link([item])):
             return linked
