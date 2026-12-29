@@ -110,7 +110,7 @@ from .graph import MEMORY_FAILED, AgentRuntime, CheckExpired, model_failure
 from .mobile import MobileSession
 from .previews import RunPreviews
 from .proposal_source import ResolvedProblem
-from .routing import local_answer
+from .routing import calculate, greeting_reply
 from .state import Mode, RunProgress
 from .trace import RunTrace
 
@@ -1355,12 +1355,10 @@ class Run:
             messages=[*older, *said], memory_keys=sorted(self._memory_keys)
         )
 
-    def _new_request(self) -> bool:
+    def _unconstrained_start(self) -> bool:
         return (
             self.check is None
             and not self.restored
-            # 앞의 답에 이어 말한 "1588-1234"는 뺄셈이 아니라 전화번호일 수 있다.
-            and not self._continues
             and not self.task.constraints
             and self.approval is None
             and self.clarification is None
@@ -1371,23 +1369,40 @@ class Run:
         return (
             self.voice_character is None
             and self.routes.automatic
-            and self._new_request()
+            and not self._continues
+            and self._unconstrained_start()
             and not conversation.enabled()
             and not self.memory_note
         )
 
     def _reply_options(self) -> tuple[Callable[[], Awaitable[None]] | None, bool]:
         """직접 답할 후보와 모델로 답할 때 기억 추출만 생략할지를 구분한다."""
-        if not self._new_request() or self.task.source != "user" or self.memory_note is not None:
+        if (
+            not self._unconstrained_start()
+            or self.task.source != "user"
+            or self.memory_note is not None
+        ):
             return None, False
 
         goal = self.task.goal
-        text = local_answer(goal)
-        if text is not None and self.routes.automatic:
-            return partial(self._finish_local_answer, text), False
+        text = greeting_reply(goal)
+        if self._continues:
+            # 앞말이 만료됐어도 답은 모델이 한다. 숫자는 앞에서 물어본 전화번호일 수 있다.
+            return None, text is not None
+
+        skip_voice_extraction = text is not None
+        if text is None and (calculation := calculate(goal)):
+            text, op = calculation
+            # "1588-1234"처럼 번호일 수 있는 식은 음성 모델이 답할 때 평소처럼 판단한다.
+            skip_voice_extraction = op in ("+", "*", "×")
+        if text is not None:
+            reply = partial(self._finish_local_answer, text) if self.routes.automatic else None
+            if self.voice_character is not None:
+                return reply, skip_voice_extraction
+            return reply, reply is None
         if self.voice_character is not None:
             return None, False
-        if text is not None or goal in ("뭐라고 했지?", "내가 뭐라고 했지?"):
+        if goal in ("뭐라고 했지?", "내가 뭐라고 했지?"):
             return None, True
         if day := schedule.requested_day(goal):
             if self.routes.automatic and self.storage.shared:
@@ -1680,14 +1695,16 @@ class Run:
                     return
                 try:
                     await self._finish_memory_plan()
-                    if self.routes.automatic or (self.mode != "mock" and conversation.enabled()):
+                    if (self.routes.automatic and not self._continues) or (
+                        self.mode != "mock" and conversation.enabled()
+                    ):
                         reply, skip_extraction = self._reply_options()
                     if reply and conversation.enabled():
                         active = await conversation.load_active(
                             self.task, self.storage.store, self.now()
                         )
                         if self.voice_character is not None and active.records:
-                            # 음성은 기억이 하나라도 있으면 기존처럼 선택과 학습을 모두 거친다.
+                            # 기억이 있는 음성 요청은 말투 등 선호를 반영하도록 모델이 답한다.
                             reply = None
                 except Exception as exc:
                     await self._memory_failed(exc)
