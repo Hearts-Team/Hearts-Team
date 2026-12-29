@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -117,6 +118,34 @@ def test_test_command_fails_on_skips_and_always_removes_the_database(monkeypatch
     with pytest.raises(db.LabError):
         db.run_tests([str(path)])
     assert len(removed) == 6
+
+
+@pytest.fixture
+def run_without_db(monkeypatch):
+    monkeypatch.setattr(db, "start", lambda state: URL)
+    monkeypatch.setattr(db, "remove", lambda state: None)
+    return db.run_tests
+
+
+def test_custom_junit_report_does_not_replace_the_db_test_verdict(run_without_db, tmp_path):
+    report = tmp_path / "results.xml"
+    case = tmp_path / "test_external.py"
+    case.write_text("def test_run(): pass\n")
+    assert run_without_db([str(case), f"--junitxml={report}"]) == 0
+    assert [case.get("name") for case in ET.parse(report).iter("testcase")] == ["test_run"]
+
+    # 이전 성공 보고서가 있어도 이번에 빠진 파일을 놓치지 않는다.
+    skipped = tmp_path / "test_skipped.py"
+    skipped.write_text("import pytest\npytest.skip('not ready', allow_module_level=True)\n")
+    assert run_without_db(["--junit-xml", str(report), str(case), str(skipped)]) == 1
+    assert ET.parse(report).find(".//skipped") is not None
+
+
+@pytest.mark.parametrize("stop", ["os._exit(0)", "pytest.exit('stop', returncode=0)"])
+def test_clean_exit_before_pytest_finishes_is_not_a_pass(run_without_db, tmp_path, stop):
+    path = tmp_path / "test_interrupted.py"
+    path.write_text(f"import os, pytest\ndef test_run(): pass\ndef test_stop(): {stop}\n")
+    assert run_without_db([str(path)]) == 1
 
 
 def test_a_container_replaced_during_an_interrupted_start_can_be_removed(monkeypatch, tmp_path):

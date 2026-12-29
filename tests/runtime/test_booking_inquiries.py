@@ -175,9 +175,17 @@ def _notice(device, title):
     }
 
 
+def _assert_allowed_windows(approval, windows):
+    for shown, wanted in zip(approval["allowed_windows"], windows, strict=True):
+        for bound in ("start", "end"):
+            assert datetime.fromisoformat(shown[bound]) == datetime.fromisoformat(wanted[bound])
+
+
 @pytest.mark.runtime_db
 @pytest.mark.parametrize("keyword,deadline", [("도예 수업", False), ("기술 교육 신청", True)])
-@pytest.mark.parametrize("route,single,requests", [("openai", False, 2), ("auto", True, 0)])
+@pytest.mark.parametrize(
+    "route,single,requests", [("openai", False, 2), ("auto", True, 0), ("auto", False, 0)]
+)
 def test_shared_inquiry_from_notification_to_recovered_result(
     proxy, live, keyword, deadline, api, monkeypatch, route, single, requests
 ):
@@ -255,9 +263,7 @@ def test_shared_inquiry_from_notification_to_recovered_result(
         assert datetime.fromisoformat(view["dial_before"]) == datetime.fromisoformat(
             item["expires_at"]
         )
-        for shown, wanted in zip(approval["allowed_windows"], windows, strict=True):
-            for bound in ("start", "end"):
-                assert datetime.fromisoformat(shown[bound]) == datetime.fromisoformat(wanted[bound])
+        _assert_allowed_windows(approval, windows)
         assert NUMBER not in json.dumps(sent, ensure_ascii=False)
         assert "시험 공방" not in json.dumps(sent, ensure_ascii=False)
         assert len(sent) == requests
@@ -285,7 +291,16 @@ def test_shared_inquiry_from_notification_to_recovered_result(
         kat.state = "COMPLETED"
         operation = dial["inputs"]["operationId"]
         headers, _ = sample_report(operation)
-        slot = approval["allowed_windows"][0]["start"]
+        # 문의에는 모든 구간이 순서대로 실리고, 마지막 구간의 응답도 표시해야 한다.
+        prefix = "한국 시간, 종료 시각 제외. "
+        conditions = dial["inputs"]["conditions"]
+        assert conditions.startswith(prefix)
+        actual = conditions.removeprefix(prefix)
+        for interval, window in zip(actual.split(" / "), windows, strict=True):
+            begin, end = interval.split(" ~ ")
+            assert datetime.fromisoformat(begin) == datetime.fromisoformat(window["start"])
+            assert datetime.fromisoformat(end) == datetime.fromisoformat(window["end"])
+        slot = approval["allowed_windows"][-1]["start"]
         report = {"operationId": operation, "outcome": "ANSWERED", "alternatives": [slot]}
         for _ in range(2):
             assert client.post("/kat/result", headers=headers, json=report).status_code == 200
@@ -305,10 +320,11 @@ def test_shared_inquiry_from_notification_to_recovered_result(
 
 @pytest.mark.runtime_db
 @pytest.mark.parametrize(
-    "route,single,requests", [("auto", True, 0), ("openai", True, 2), ("auto", False, 2)]
+    "route,slots,requests",
+    [("auto", "one", 0), ("openai", "one", 2), ("auto", "both", 0), ("auto", "narrowed", 2)],
 )
 def test_restored_inquiry_keeps_original_approval_until_cancel(
-    proxy, live, api, monkeypatch, route, single, requests
+    proxy, live, api, monkeypatch, route, slots, requests
 ):
     _, kat = live
     monkeypatch.setenv("HEARTS_MAIN_MODEL", route)
@@ -318,7 +334,15 @@ def test_restored_inquiry_keeps_original_approval_until_cancel(
         _connect_kat(client, kat)
         owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"], BOOKING_HEADER: "2"}
         device = _device(client, owner)
-        _plan(client, owner, "공방 방문", deadline=True, single=single)
+        _, plan, _ = _plan(client, owner, "공방 방문", deadline=True, single=slots == "one")
+        windows = plan["inquiry"]["windows"]
+        if slots == "narrowed":
+            client.put(
+                f"/api/calendar/events/{uuid4()}",
+                headers=owner,
+                json={"title": "다른 일정", "window": windows[0]},
+            ).raise_for_status()
+            windows = windows[1:]
         notice = _notice(device, "공방 방문")
         receipt = client.post("/api/notifications", headers=owner, json=notice).raise_for_status()
         (pid,) = receipt.json()["proposal_ids"]
@@ -328,7 +352,7 @@ def test_restored_inquiry_keeps_original_approval_until_cancel(
         path = "/api/runs/" + check.json()["run_id"]
         waiting = wait_for_run(client, path, "waiting_approval", headers=owner, timeout=20)
         view = waiting["booking_state"]["current"]
-        assert len(view["approval"]["allowed_windows"]) == (1 if single else 2)
+        _assert_allowed_windows(view["approval"], windows)
         assert len(sent) == requests and not kat.events
 
     with shared_client(proxy) as client:
@@ -551,13 +575,21 @@ def test_missing_phone_or_push_still_lists_real_proposals(proxy, live, monkeypat
 
 @pytest.mark.runtime_db
 @pytest.mark.parametrize(
-    "change,single", [("contact", False), ("conflict", False), ("delete", False), ("contact", True)]
+    "change,single",
+    [
+        ("contact", False),
+        ("conflict", False),
+        ("delete", False),
+        ("contact", True),
+        ("last_conflict", False),
+    ],
 )
 def test_recheck_between_approval_and_final_dial_blocks_changed_source(
     proxy, live, api, monkeypatch, change, single
 ):
     _, kat = live
-    if single:
+    direct = single or change == "last_conflict"
+    if direct:
         monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
         monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
         api[1].append(response(message("문의 상태를 확인했습니다.")))
@@ -588,7 +620,7 @@ def test_recheck_between_approval_and_final_dial_blocks_changed_source(
             "approve": True,
         }
         assert not kat.events
-        if single:
+        if direct:
             assert not api[0]
         original_setup = service.client.setup
         changed = []
@@ -606,10 +638,9 @@ def test_recheck_between_approval_and_final_dial_blocks_changed_source(
                     "inquiry": plan["inquiry"] | {"phone_number": "020000001"},
                 }
                 await agenda.put(UUID(saved["event_id"]), AgendaWrite.model_validate(modified))
-            elif change == "conflict":
-                await agenda.put(
-                    uuid4(), AgendaWrite(title="새 업무", window=plan["inquiry"]["windows"][0])
-                )
+            elif change in ("conflict", "last_conflict"):
+                slot = plan["inquiry"]["windows"][-1 if change == "last_conflict" else 0]
+                await agenda.put(uuid4(), AgendaWrite(title="새 업무", window=slot))
             else:
                 await agenda.delete(UUID(saved["event_id"]), UUID(saved["revision"]))
             changed.append(change)

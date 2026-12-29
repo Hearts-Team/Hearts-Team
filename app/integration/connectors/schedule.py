@@ -15,6 +15,13 @@ from app.integration.agenda import Agenda
 
 SEOUL = ZoneInfo("Asia/Seoul")
 _WEEKDAYS = "월화수목금토일"
+_DAY = (
+    r"(오늘|어제|내일|모레|[0-9]{4}-[0-9]{2}-[0-9]{2}|"
+    rf"(?:(?:지난|이번|다음) ?주 )?[{_WEEKDAYS}]요일)"
+)
+_SHOW = r"을? (?:알려|보여) ?(?:줘|주세요)"
+_PERSONAL_DAY = re.compile(rf"{_DAY} (?:내|제) 일정(?: 조회|{_SHOW})?[.?!]?")
+_BARE_DAY = re.compile(rf"{_DAY} 일정(?: 조회| 확인|{_SHOW})?[.?!]?")
 DESCRIPTION = (
     "Hearts에 저장된 본인의 하루 일정과 마감을 조회한다. "
     "day는 한국 시간 기준 YYYY-MM-DD, 오늘, 내일, 모레, 어제 또는 요일이다. "
@@ -39,13 +46,13 @@ def resolve_day(text: str, today: date) -> date:
 
 def requested_day(goal: str) -> str | None:
     """날짜와 소유자를 직접 지정한 하루 조회만 허용한다. 변경·검색·요약은 제외한다."""
-    match = re.fullmatch(
-        r"(오늘|어제|내일|모레|[0-9]{4}-[0-9]{2}-[0-9]{2}|"
-        rf"(?:(?:지난|이번|다음) ?주 )?[{_WEEKDAYS}]요일) (?:내|제) 일정"
-        r"(?: 조회|을? (?:알려|보여) ?(?:줘|주세요))?[.?!]?",
-        goal.strip(),
-    )
+    match = _PERSONAL_DAY.fullmatch(goal.strip())
     return match[1] if match else None
+
+
+def is_bare_day_query(goal: str) -> bool:
+    """소유자를 생략한 하루 조회는 직접 조회하지 않는다."""
+    return _BARE_DAY.fullmatch(goal.strip()) is not None
 
 
 def _display(target: date, entries: list[AgendaEntry]) -> str:

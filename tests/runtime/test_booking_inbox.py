@@ -112,9 +112,14 @@ def test_all_offers_stale_commands_and_decline_after_restart(proxy, live, monkey
         assert not kat.events
 
 
-def test_only_explicit_inquiry_dials_once_and_projects_late_result(proxy, live, api):
+@pytest.mark.parametrize("route", ["openai", "auto"])
+def test_only_explicit_inquiry_dials_once_and_projects_late_result(
+    proxy, live, api, monkeypatch, route
+):
     _, kat = live
-    _model(api)
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", route)
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    sent = _model(api)
     with shared_client(proxy) as client:
         _connect_kat(client, kat)
         owner, other = _owner(client), _owner(client)
@@ -125,6 +130,8 @@ def test_only_explicit_inquiry_dials_once_and_projects_late_result(proxy, live, 
         (current,) = client.get("/api/pending", headers=v2).raise_for_status().json()
         approval = current["approval"]
         assert card["message"] == approval["objective"]
+        assert len(approval["allowed_windows"]) == 2
+        assert len(sent) == (0 if route == "auto" else 2)
         details = " ".join(card["details"])
         assert approval["destination"] in details
         assert "개인정보" in details and "발신 마감" in details
