@@ -347,7 +347,7 @@ Playground는 새로고침에 대비해 현재 실행 ID를 탭의 `sessionStora
 | Tavily, Exa | 검색어 | 웹 검색 |
 | 방문한 웹사이트(네이버 검색 포함) | 접속 주소, 입력한 검색어, 날짜·정렬·필터 선택. 페이지가 불러오는 다른 회사의 서버에도 요청이 감 | 웹 탐색 |
 | ElevenLabs | 최종 답변의 글 | 음성 모드 |
-| Apple APNs 또는 Google FCM | 해당 플랫폼 기기 토큰, 공통 안내 문구, 종류, 참조 ID와 만료 정보. Google 인증에는 서비스 계정의 서명된 인증 요청 사용 | 푸시를 설정한 서버에서 본인 기기의 토큰을 등록한 경우 |
+| Apple APNs 또는 Google FCM | 해당 플랫폼 기기 토큰, 공통 안내 문구(APNs만), 종류, 참조 ID와 만료 정보. Google 인증에는 서비스 계정의 서명된 인증 요청 사용 | 푸시를 설정한 서버에서 본인 기기의 토큰을 등록한 경우 |
 | KAT Cloud | 전화번호, 통화 목적, 조건, 제한 | 사용자가 전화를 승인했을 때 |
 | Google Calendar API | 접근 토큰, 조회 기간과 시간대, 다음 페이지 표식. 일정을 바꿀 때는 일정 전체를 읽어 시작·종료를 바꾸고 앱 전용 속성에 작업 ID(적용 확인용 표식)를 넣은 뒤, 제목·설명·장소·참석자를 포함한 본문 전체를 다시 보냄. 승인 당시 버전(etag)과 다르면 Google이 거절 | [캘린더 커넥터](../app/integration/connectors/google_calendar.py)는 위젯에서 사용자가 연결한 기본 캘린더를 읽기만 합니다. 승인된 변경·검증은 별도 개발자 계정에서 실행합니다. |
 | Gmail API, Google 인증 서버 | 접근 토큰, 읽은 위치, 메시지 ID. 로그인할 때 클라이언트 ID·비밀값과 인증 코드 또는 갱신 토큰 | 개발자 컴퓨터의 테스트 계정에서 메일과 캘린더를 읽을 때 |
@@ -863,7 +863,6 @@ struct RunRecord {
   "fcm": {
     "message": {
       "token": "기기 토큰 원문",
-      "notification": {"body": "Hearts에 새 소식이 있어요."},
       "data": {
         "kind": "proposal",
         "reference_id": "14141414-1414-4414-8414-141414141414",
@@ -871,7 +870,7 @@ struct RunRecord {
       },
       "android": {
         "ttl": "3600s",
-        "notification": {"tag": "proposal-14141414-1414-4414-8414-141414141414"}
+        "priority": "high"
       }
     }
   },
