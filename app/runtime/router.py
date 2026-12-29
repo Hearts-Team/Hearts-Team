@@ -695,7 +695,7 @@ async def route_mobile(request: Request, body: RouteRequest) -> MobileRoute:
     "/shopping-step",
     summary="상품 비교의 다음 동작 판단",
     description=(
-        "현재 목록의 가격과 용량으로 다음 동작 하나를 고릅니다. 관측과 선택은 저장하지 않습니다. "
+        "사용자 요청과 현재 화면, 행동 기록으로 다음 동작 하나를 고릅니다. 관측과 선택은 저장하지 않습니다. "
         "응답은 장바구니에 담을 권한이 아니며 기기가 사용자의 승인을 따로 확인합니다."
     ),
     responses={
