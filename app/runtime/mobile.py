@@ -29,6 +29,7 @@ from app.contracts.mobile_use import (
     Update,
 )
 from app.interaction import mobile_cart, mobile_use
+from app.interaction.mobile_navigation import Navigation, controls_key, page_key
 
 from .trace import RunTrace
 
@@ -85,6 +86,8 @@ class MobileSession:
         self.cart_applied = False
         self.cart_quantity = offer.cart_quantity
         self.last_screen: bytes | None = None
+        self.last_controls: bytes | None = None
+        self.navigation = Navigation()
         self.pending: asyncio.Task | None = None
         self.screen: Screen | None = None
         self.closed = asyncio.Event()
@@ -107,6 +110,8 @@ class MobileSession:
         self.screen = None
         self.previous = None
         self.last_screen = None
+        self.last_controls = None
+        self.navigation = Navigation()
         self.awaiting = None
 
     def end(self, status: TaskStatus, message: str) -> None:
@@ -176,6 +181,8 @@ class MobileSession:
                 raise conflict()
             if receipt.status == "unknown":
                 return self._handoff("직전 동작의 결과를 확인하지 못했습니다. 직접 확인해 주세요.")
+            if receipt.status == "applied" and self.last_screen is not None:
+                self.navigation.applied(self.last_screen, self.previous, self.last_controls)
             self.previous["status"] = receipt.status
             self.awaiting = None
         elif receipt:
@@ -207,7 +214,13 @@ class MobileSession:
             if tracker is None or tracker.routes is None:
                 return None
             call = mobile_use.choose(
-                tracker, instructions, self.grant.capabilities, screen, previous, self.cart_quantity
+                tracker,
+                instructions,
+                self.grant.capabilities,
+                screen,
+                previous,
+                self.cart_quantity,
+                self.navigation,
             )
             return await self.trace.invoke_model(call)
         except Exception:
@@ -229,10 +242,7 @@ class MobileSession:
                 cart_quantity=self.cart_quantity,
             )
             # 기기가 다시 읽을 때마다 화면 버전과 항목 ID를 모두 갱신할 수 있다.
-            visible = screen.model_dump_json(
-                include={"elements": {"__all__": {"label", "context", "role", "actions"}}}
-            )
-            fingerprint = hashlib.sha256(visible.encode()).digest()
+            fingerprint = page_key(screen)
             same = self.previous and (
                 self.last_screen == fingerprint or self.previous["screen_rev"] == screen.screen_rev
             )
@@ -250,8 +260,20 @@ class MobileSession:
             if "target" in args:
                 item = next(e for e in screen.elements if e.id == args["target"])
                 prior_args["item"] = {"label": item.label, "context": item.context}
-            if same and self.previous["op"] == choice.op and self.previous["args"] == prior_args:
-                return self._handoff()
+            blocked, route = self.navigation.options(screen)
+            if (
+                choice.target in blocked
+                or choice.direction in route["blocked_directions"]
+                or (
+                    same
+                    and self.previous["status"] == "applied"
+                    and self.previous["op"] == choice.op
+                    and self.previous["args"] == prior_args
+                )
+            ):
+                return self._handoff(
+                    "같은 경로로 돌아왔어요. 원하는 화면을 직접 연 뒤 다시 요청해 주세요."
+                )
             command = COMMAND.validate_python(
                 {
                     **self._envelope(),
@@ -270,6 +292,14 @@ class MobileSession:
         if choice.op == "tap" and mobile_cart.control(prior_args["item"]["label"]) == "add":
             self.cart_command = command.command_id
         self.last_screen = fingerprint
+        # 수량처럼 텍스트만 바뀌어도 탭이 더 필요한 동작에는 유사 화면 비교를 쓰지 않는다.
+        self.last_controls = (
+            controls_key(screen)
+            if choice.op == "tap"
+            and self.cart_quantity is None
+            and screen.app_key != "com.apple.calculator"
+            else None
+        )
         self.issued[command.command_id] = self.grant.intent_rev
         self.awaiting = command.command_id
         self.previous = {"op": choice.op, "screen_rev": screen.screen_rev, "args": prior_args}
