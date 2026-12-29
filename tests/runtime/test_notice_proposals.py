@@ -2,7 +2,7 @@
 
 import json
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -287,6 +287,74 @@ def test_a_plan_whose_preferred_times_are_gone_is_asked_again(proxy, live, api):
         assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == 1
         assert offered(client, owner)[0]["inquiry_needed"]["subject"] == "도예 수업"
         assert api[0] == []
+
+
+def test_a_problem_in_progress_is_not_offered_again_from_the_text(proxy, live, api):
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        put_event(client, owner, "도예 수업", at, inquiry=inquiry_at(at + timedelta(hours=5)))
+        device, text = _device(client, owner), f"{spoken(at)} 도예 수업"
+        first = submit(client, owner, _notice(device, text)).raise_for_status().json()
+        (pid,) = map(UUID, first["proposal_ids"])
+        (scope,) = live[0].owners
+
+        async def take():
+            service = client.app_state["booking"].proposals
+            basis = await service.inspect(scope, pid)
+            return await service.hold(scope, pid, basis.problem_ref, "accepted")
+
+        assert client.portal.call(take) == "held"
+        put_event(client, owner, "저녁 모임", at + timedelta(hours=5))
+        again = submit(client, owner, _notice(device, text + " 안내")).raise_for_status().json()
+        assert again["proposal_ids"] == [] and offered(client, owner) == []
+
+
+def test_freeing_the_preferred_time_does_not_offer_the_same_visit_twice(proxy, live, api):
+    """글로 먼저 알린 예약이다. 희망 시간이 비어 문의할 수 있게 되어도 푸시를 또 보내지 않는다."""
+    at = soon(3)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        put_event(client, owner, "도예 수업", at, inquiry=inquiry_at(at + timedelta(hours=5)))
+        uri, _, busy = put_event(client, owner, "저녁 모임", at + timedelta(hours=5))
+        device = _device(client, owner)
+        first = submit(client, owner, _notice(device, "도예 수업 안내")).raise_for_status().json()
+        assert len(first["proposal_ids"]) == 1
+        gone = client.delete(uri, headers=owner, params={"revision": busy["revision"]})
+        assert gone.status_code == 204
+        again = submit(client, owner, _notice(device, "도예 수업 알림")).raise_for_status().json()
+        assert again["proposal_ids"] == []
+        assert [p["proposal_id"] for p in offered(client, owner)] == first["proposal_ids"]
+
+
+def test_an_unfinished_inquiry_can_be_offered_again(proxy, live, api, monkeypatch):
+    """문의처를 확인하고도 승인하지 않은 채 희망 시간이 지났다. 다음 문자에서 다시 돕는다."""
+    replies = api[1]
+    clock = None
+    real = booking.now
+    monkeypatch.setattr(booking, "now", lambda: clock or real())
+    at = soon(6)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        device = _device(client, owner)
+        replies.extend([reads("도예 수업", starts=at), judges()])
+        first = submit(client, owner, _notice(device, f"{spoken(at)} 도예 수업")).json()
+        (pid,) = first["proposal_ids"]
+        filled = contact(
+            period(at - timedelta(hours=4)), ends_at=(at + timedelta(minutes=50)).isoformat()
+        )
+        ready = client.put(f"/api/proposals/{pid}", headers=owner, json=filled)
+        assert ready.status_code == 200, ready.text
+        clock = at - timedelta(hours=3)
+        assert offered(client, owner) == []
+        later = _notice(device, "도예 수업이 곧 시작합니다")
+        later["occurred_at"] = clock.isoformat()
+        again = submit(client, owner, later).raise_for_status().json()
+        assert len(again["proposal_ids"]) == 1 and again["proposal_ids"] != [pid]
+        assert offered(client, owner)[0]["inquiry_needed"]["ends_at"] is False
 
 
 def test_an_unanswered_question_is_asked_again_later(proxy, live, api):
