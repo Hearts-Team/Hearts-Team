@@ -205,10 +205,10 @@ async def _plan(agenda: Agenda, receipt: Receipt, facts: NotificationFacts) -> A
     return await _registered(agenda, facts)
 
 
-async def _moved_by_user(agenda: Agenda, receipt: Receipt) -> bool:
+async def _moved_by_user(agenda: Agenda, row, receipt: Receipt) -> bool:
     """알린 예약을 적어 둔 본인 일정이 있었는데, 본인이 옮기거나 지워 그 시각에 없는가."""
     linked = receipt.calendar_id != receipt.event_id
-    return linked and await _plan(agenda, receipt, receipt.periods.facts) is None
+    return linked and await _plan(agenda, receipt, _told(row, receipt)) is None
 
 
 async def _visit_planned(agenda: Agenda, facts: NotificationFacts, since: datetime) -> bool:
@@ -266,7 +266,9 @@ def _told(row, receipt: Receipt) -> NotificationFacts | None:
     if (facts := receipt.periods.facts) is None:
         return None
     other = "deadline" if row.conflict_event_id else "starts_at"
-    return facts.model_copy(update={other: None})
+    # 문자가 부른 이름이 일정과 다르면 일정의 이름으로 제안했다.
+    subject = row.proposal_source["facts"]["subject"]
+    return facts.model_copy(update={other: None, "subject": subject})
 
 
 def available_windows(windows, events, at):
@@ -470,7 +472,7 @@ class Booking:
                 item = await agenda.get(UUID(row.conflict_event_id))
                 if str(item.revision) != row.conflict_revision:
                     return False
-                if await _moved_by_user(agenda, receipt):
+                if await _moved_by_user(agenda, row, receipt):
                     return False
             evidence = await self.proposals.inspect(owner, proposal_id)
             return evidence.state == "active" and evidence.hold_state == "clear"
@@ -487,7 +489,7 @@ class Booking:
         for record in await asyncio.to_thread(self.store.unresolved, owner):
             number = record.proposal.proposal_id
             try:
-                _, receipt = await self._row(owner, number)
+                row, receipt = await self._row(owner, number)
             except ProposalNotRegistered:
                 continue
             if receipt.periods.windows or await self.current(owner, number):
@@ -497,7 +499,7 @@ class Booking:
             # 때는 만료만 시킨다. 잠깐 옮긴 것이면 되돌린 뒤의 안내에서 다시 도와야 한다. 문의처를 더해
             # 이어진 제안이 있으면 전화로 옮긴 것일 수 있어, 해결됐는지는 그 제안에서 정한다.
             same = receipt.periods.facts.starts_at == told
-            if same and await _moved_by_user(Agenda(self.storage.store, owner), receipt):
+            if same and await _moved_by_user(Agenda(self.storage.store, owner), row, receipt):
                 if (await self.proposals.inspect(owner, number)).state != "superseded":
                     close = self.store.resolve_proposal
             await asyncio.to_thread(close, owner, number)

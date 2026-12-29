@@ -214,6 +214,7 @@ class BookingStore(Store):
                 p.conflict_event_id,
                 p.conflict_revision,
                 p.resolved_at,
+                p.source.label("proposal_source"),
             )
             .select_from(joined)
             .where(_owned(receipts, owner), r.expires_at > self._now())
