@@ -281,12 +281,16 @@ class Booking:
             now,
         )
 
-    async def _load(self, owner: Scope, proposal_id: UUID) -> CheckInputs:
+    async def _source(self, owner: Scope, proposal_id: UUID) -> InquiryResources:
         row, receipt = await self._row(owner, proposal_id)
         if not receipt.periods.windows:
             raise HTTPException(409, "문의처와 희망 시간을 먼저 등록하세요.")
-        resources = self._resources(owner, row, receipt)
+        return self._resources(owner, row, receipt)
+
+    async def _load(self, owner: Scope, proposal_id: UUID) -> CheckInputs:
+        resources = await self._source(owner, proposal_id)
         # 원본이 없어도 이미 발신한 통화는 작업 ID로 결과를 재조회할 수 있다.
+        receipt = resources.receipt
         numbers = frozenset()
         single_window = False
         try:
