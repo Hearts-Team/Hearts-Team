@@ -277,6 +277,23 @@ def test_store_failure_asks_to_try_again_without_losing_the_offer(journey, monke
 
 
 @pytest.mark.runtime_db
+def test_server_without_the_store_never_books_or_hides_the_clinic(journey, monkeypatch):
+    with journey() as j:
+        (offer,) = j.cards()
+        monkeypatch.setattr(j.desk, "book", book := AsyncMock())
+        with monkeypatch.context() as patch:
+            patch.setitem(j.client.app_state, "operations", None)
+            for attempt in (j.cards, lambda: j.press(offer, "clinic_book")):
+                with pytest.raises(HTTPException) as error:
+                    attempt()
+                assert error.value.status_code == 503
+            # 예약처가 없는 공용 서버의 제안함은 그대로 열린다.
+            assert j.cards(desk=False) == []
+        book.assert_not_awaited()
+        assert j.cards() == [offer]
+
+
+@pytest.mark.runtime_db
 def test_calendar_writers_wait_until_the_clinic_answers(journey, monkeypatch):
     with journey() as j:
         (offer,) = j.cards()

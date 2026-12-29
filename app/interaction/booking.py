@@ -22,6 +22,7 @@ from psycopg import Error as PsycopgError
 from pydantic import BaseModel, Field
 
 from app.contracts import (
+    Action,
     CalendarSnapshot,
     DeviceRegistration,
     Event,
@@ -227,7 +228,7 @@ class Booking:
         store: BookingStore,
         outbox: BookingOutbox,
         phone: PhoneService | None,
-        operations: PersistentOperationStore,
+        operations: PersistentOperationStore | None,
     ):
         self.storage, self.store, self.outbox = storage, store, outbox
         self.operations = operations
@@ -244,7 +245,9 @@ class Booking:
             register=self._register,
             now=now,
             model_mode=default_mode(),
-            execution=ExecutionProviders(store=operations, bind=self._bind, ready=self._ready),
+            execution=ExecutionProviders(
+                store=operations, bind=self._bind, ready=self._ready, wait_report=self._wait_report
+            ),
             delivery=DeliveryProviders.with_store(handoff=outbox, store=store),
         )
 
@@ -274,6 +277,10 @@ class Booking:
             and phone.resources.authorize(action, resource_id, target)
         )
 
+    async def _wait_report(self, action: Action) -> None:
+        if self.phone:
+            await self.phone.wait_report(action.operation_id)
+
     async def _row(self, owner: Scope, proposal_id: UUID):
         try:
             rows = await asyncio.to_thread(self.store.sources, owner, proposal_id=proposal_id)
@@ -293,6 +300,7 @@ class Booking:
             row.conflict_event_id,
             row.conflict_revision,
             now,
+            lambda: self.storage.evidence_changed(owner),
         )
 
     async def _source(self, owner: Scope, proposal_id: UUID) -> InquiryResources:
@@ -317,6 +325,8 @@ class Booking:
                 numbers = frozenset({item.inquiry.phone_number})
                 if self.phone and numbers <= self.phone.client.settings.confirm_numbers:
                     resources.allow_confirm()
+                    if self.operations:
+                        resources.allow_calendar()
                 # 한 번의 문의에 등록한 구간 전부를 그대로 담을 수 있어야 한다.
                 all_windows = item.inquiry.windows == resources.limits.windows
         phone = KatBookingPhone(self.phone, owner, resources, inquiry_numbers=numbers, now=now)
@@ -731,8 +741,16 @@ async def running(storage: Storage, phone: PhoneService | None):
                 senders[platform] = sender
                 stack.push_async_callback(sender.close)
         outbox = BookingOutbox(store, engine, senders)
+        # LangGraph 표와 같은 계정이 같은 스키마에 만든다. 실패해도 문의와 확정 전화는 계속한다.
         operations = PersistentOperationStore(storage.store.conn)
-        await operations.setup()
+        try:
+            await operations.setup()
+        except (PsycopgError, TimeoutError) as exc:
+            logger.error(
+                "실행권 저장소를 열 수 없습니다. 예약을 확정해도 일정은 옮기지 않습니다. (%s)",
+                type(exc).__name__,
+            )
+            operations = None
         booking = Booking(storage, store, outbox, phone, operations)
         outbox.current = booking.current
         yield booking
