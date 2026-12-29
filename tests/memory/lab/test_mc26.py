@@ -15,6 +15,7 @@ from app.memory.retrieval import build_context
 from app.memory.store import MemoryStore
 from app.runtime import checkpoint
 from tests.memory.test_conversation import Script, said, scope, task_for
+from tools.memory_lab.request import read_memory_request
 
 END = datetime(2026, 12, 28, tzinfo=SEOUL)
 TICK = timedelta(microseconds=1)
@@ -28,7 +29,7 @@ def requests(model):
     """단계별로 모델이 받은 기억의 번호와 글."""
     found = {"Selection": [], "Extraction": []}
     for tool, text in model.seen:
-        found[tool].append([(m["id"], m["text"]) for m in json.loads(text)["memories"]])
+        found[tool].append([(m["id"], m["text"]) for m in read_memory_request(text)["memories"]])
     return found
 
 
