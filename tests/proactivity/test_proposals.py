@@ -541,6 +541,25 @@ def test_the_notice_model_also_compares_two_offers(service, monkeypatch):
     assert roles == [ModelRole.NOTICE_READ]
 
 
+def test_a_conflict_that_was_resolved_is_offered_again_after_an_edit(service):
+    """옮겼던 회의가 되돌아오면 같은 시간에 다시 겹친다. 끝난 마감과 달리 막지 않는다."""
+    judge = service()
+    fields = {"source": "notification", "event_type": "notification", "resource_id": "own"}
+
+    def offer(revision, title):
+        one = message(title, "9 15:00", revision=revision, **fields)
+        own = booked(one).model_copy(update={"revision": revision})
+        calendar = synced(NOW, own, MEETING, period=("9 15:00", "9 15:30"))
+        return asyncio.run(judge.evaluate_calendar(one, calendar, until=at("9 13:00")))
+
+    first = offer("r1", "가상 수업")
+    asyncio.run(judge.resolve(ME, first.proposal_id))
+    again = offer("r2", "가상 수업 (시간 확인)")
+    assert again and again.kind == "schedule_conflict"
+    assert inspect(judge, again).conflict == inspect(judge, first).conflict
+    assert again.proposal_id != first.proposal_id and inspect(judge, again).state == "active"
+
+
 def test_an_offer_made_on_the_screen_is_saved_without_a_push(service):
     """사용자가 보고 있는 화면에서 만든 제안이다. 저장은 같고 푸시만 없다."""
     judge = service()
@@ -556,6 +575,16 @@ def test_an_offer_made_on_the_screen_is_saved_without_a_push(service):
     assert inspect(judge, proposal).state == "active"
     # 뒤에서 다시 보아도 이미 제안했으므로 푸시가 생기지 않는다.
     assert offer(one) is None and judge._store.unsent_pushes() == []
+
+
+def test_a_question_left_unanswered_is_not_silence(service):
+    """겹치는지 묻지 못했으면 나중에 다시 부르게 한다. 모델이 모른다고 답한 것은 다시 물어도 같다."""
+    dinner = event("저녁 약속", "9 16:30", "9 18:00")
+    movie = message("영화 관람", "9 15:00")
+    with pytest.raises(ResourceReadError) as failed:
+        receive(service(aws_error("ExpiredTokenException")), movie, dinner, listed=False)
+    assert failed.value.code == "unavailable"
+    assert receive(service(reading("unsure")), movie, dinner, listed=False) is None
 
 
 def test_a_conflict_is_chosen_over_a_deadline(service):
