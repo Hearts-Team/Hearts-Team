@@ -340,6 +340,7 @@ def install_playground(
             "phone_enabled": settings is not None,
             "memory_enabled": conversation.enabled(),
             "memory": {"answers": conversation.enabled(), "proposals": conversation.enabled()},
+            "continues_runs": True,
             "user_id": request.state.scope.user_id,
             "shared": shared,
             "web_session": request.state.web_session,
