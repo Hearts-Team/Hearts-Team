@@ -18,6 +18,8 @@ from tests.interaction.test_phone import sample_report
 from .api_helpers import issue, shared_client, wait_for_run
 from .openai_helpers import message, response
 from .run_helpers import until
+from .test_bedrock import aws_client as aws_client
+from .test_bedrock import response as bedrock_response
 from .test_booking_inquiries import (
     NUMBER,
     _device,
@@ -287,6 +289,29 @@ def test_report_after_restart_finishes_the_same_call(proxy, kat, api, listed):
         visit.client = client
         done = visit.outcome("CONFIRMED")
         assert datetime.fromisoformat(done["booking_result"]["confirmed_start"]) == slot
+        assert len(kat.dials) == 1
+
+
+def test_bedrock_reads_the_offer_the_server_made(proxy, kat, listed, aws_client, monkeypatch):
+    # 고정 모델에서도 서버가 제안을 만든다. 그 호출 기록을 다음 모델 요청에 그대로 실을 수 있어야 한다.
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "nova")
+    monkeypatch.setenv("BEDROCK_PROJECT_ID", "proj_unit")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    converse = aws_client.return_value.converse
+    converse.side_effect = [bedrock_response({"text": "확정 결과를 기다립니다."}, "end_turn")]
+    with shared_client(proxy) as client:
+        visit = Visit(client, deadline=True)
+        assert visit.view["allowed_options"] == BOTH
+        converse.assert_not_called()
+        visit.approve().raise_for_status()
+        visit.outcome("UNKNOWN")
+        converse.assert_called_once()
+        blocks = [b for m in converse.call_args.kwargs["messages"] for b in m["content"]]
+        used = [b["toolUse"]["name"] for b in blocks if "toolUse" in b]
+        assert used == ["inspect_booking", "check_availability", "propose_booking"]
+        assert len([b for b in blocks if "toolResult" in b]) == 3
+        assert visit.report(kat) == 200
+        assert visit.outcome("CONFIRMED")["status"] == "completed"
         assert len(kat.dials) == 1
 
 
