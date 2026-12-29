@@ -145,6 +145,10 @@ def resolve_answer(raw: str, preview: SearchPreview) -> tuple[str, list[SearchSo
     return message, list(selected.values()), preview_url or next(iter(selected), None)
 
 
+class _SearchInput(BaseModel):
+    query: str
+
+
 def search_tool(
     on_search: Callable[[SearchPreview], None] | None = None,
     *,
@@ -153,7 +157,7 @@ def search_tool(
 ):
     used = False
 
-    @tool(description=DESCRIPTION, response_format="content_and_artifact")
+    @tool(args_schema=_SearchInput, description=DESCRIPTION, response_format="content_and_artifact")
     async def web_search(query: str) -> tuple[str, ToolOutcome]:
         nonlocal used
         query = query.strip()
