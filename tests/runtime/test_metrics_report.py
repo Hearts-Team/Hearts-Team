@@ -288,6 +288,14 @@ def test_cheaper_but_worse_deployment_shows_both_sides():
     assert result.priorities[0].alongside == failed.alongside
 
 
+def test_rates_that_only_alternate_between_days_are_not_a_change():
+    """날마다 크게 다르지만 앞뒤를 합치면 같은 비율이면 나눌 지점이 없다."""
+    cells = timeline(lambda i: {TOOL: exact(4, failed=4 * (i % 2))}, slots=4, per_day=1)
+    result = report(cells)
+    assert result.changes == []
+    assert result.steps[0].failed == 8
+
+
 def test_empty_records_stay_empty():
     boots = timeline(lambda i: None, slots=3)
     for cells in ([], boots):

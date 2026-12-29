@@ -590,6 +590,9 @@ def split_rate(rows: Rows, drift: Drift) -> Split | None:
     if not valid:
         return None
     at, _, _, best, k, n, up = max(valid, key=lambda point: point[3])
+    # 앞뒤 비율이 같으면 0이고 반올림 때문에 음수가 되기도 한다.
+    if best <= 0:
+        return None
     p, trust = min(1.0, len(valid) * fisher_p(k, n, hits - k, total - n)), 1.0
     if drift.days:
         z = steady_z(rows, at, drift)
