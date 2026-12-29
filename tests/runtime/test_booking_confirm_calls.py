@@ -14,7 +14,6 @@ from psycopg import OperationalError
 from psycopg.errors import InsufficientPrivilege
 
 from app import playground
-from app.contracts import Action, Scope
 from app.integration.connectors.kat import KatClient
 from app.interaction import phone
 from app.interaction.inquiry import InquiryResources
@@ -513,39 +512,9 @@ def test_call_without_a_report_ends_as_unknown(proxy, kat, api, listed, monkeypa
         assert visit.entry() == visit.saved and len(kat.dials) == 1
 
 
-def test_running_server_deletes_old_operation_records(proxy, live):
-    action = Action(
-        operation_id=uuid4(),
-        task_id=uuid4(),
-        scope=Scope(user_id=uuid4(), assistant_id=uuid4(), account_id=uuid4()),
-        tool_name="update_booking_calendar",
-        arguments={"event_id": "e1", "changes": {}},
-        expected_revision="r1",
-    )
-
-    async def leave_old(store):
-        await store.try_claim(action)
-        async with store.pool.connection() as conn:
-            await conn.execute(
-                "UPDATE runtime.operation_store SET updated_at = now() - interval '25 hours' "
-                "WHERE operation_id = %s",
-                (action.operation_id,),
-            )
-
-    async def deleted(store):
-        async with asyncio.timeout(5):
-            while await store.lookup(action) is not None:
-                await asyncio.sleep(0.05)
-
-    with shared_client(proxy) as client:
-        client.portal.call(leave_old, client.app_state["booking"].operations)
-    with shared_client(proxy) as client:
-        client.portal.call(deleted, client.app_state["booking"].operations)
-
-
 @pytest.mark.parametrize("error", [OperationalError, InsufficientPrivilege])
 def test_server_starts_and_promises_no_calendar_without_the_operation_store(
-    proxy, kat, api, listed, monkeypatch, error
+    proxy, kat, api, listed, monkeypatch, caplog, error
 ):
     async def denied(self):
         raise error("비공개 원문")
@@ -556,6 +525,7 @@ def test_server_starts_and_promises_no_calendar_without_the_operation_store(
         assert visit.view["allowed_options"] == BOTH
         assert visit.view["approval"]["calendar_effect"] == "none"
         assert "캘린더 일정은 바꾸지 않습니다." in visit.view["approval"]["objective"]
+    assert error.__name__ in caplog.text and "비공개 원문" not in caplog.text
 
 
 def test_bedrock_reads_the_offer_the_server_made(proxy, kat, listed, aws_client, monkeypatch):

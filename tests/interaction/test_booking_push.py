@@ -292,7 +292,11 @@ def test_android_uses_project_and_short_lived_credentials(tmp_path, monkeypatch,
         received.append(message)
         assert message["token"] == token
         assert message["data"] == push.model_dump(mode="json")
-        assert message["notification"] == {"body": "Hearts에 새 소식이 있어요."}
+        assert all(type(value) is str for value in message["data"].values())
+        # notification이 어디에라도 있으면 앱이 닫혀 있을 때 버튼 없는 알림이 된다.
+        assert set(message) == {"token", "data", "android"}
+        assert set(message["android"]) == {"ttl", "priority"}
+        assert message["android"]["priority"] == "high"
         assert 0 < int(message["android"]["ttl"][:-1]) <= 7200
         count = len(received)
         if count == 1:

@@ -2,9 +2,11 @@
 
 import hashlib
 import json
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from uuid import uuid4
+from weakref import WeakSet
 
 from psycopg import AsyncConnection
 from psycopg import Error as DatabaseError
@@ -14,8 +16,14 @@ from psycopg_pool import AsyncConnectionPool
 
 from app.contracts import Action, ToolOutcome, ToolResult, Verdict, Verification
 from app.contracts.interfaces import ActionConflict, ExecutionClaim, StoredOperation
+from app.contracts.operations import ResourceReadError
+from app.core.config import RUNTIME_RETENTION_MINUTES
 
-RETENTION_HOURS = 24
+# Runtime 서버는 DB마다 하나다. 아직 제출할 호출이 들고 있는 실행권만 보호한다.
+# 호출이 중단되거나 서버가 꺼지면 별도 해제 없이 DB의 보관 기한과 실행 기록만 남는다.
+_owners: WeakSet[ExecutionClaim] = WeakSet()
+
+logger = logging.getLogger(__name__)
 
 
 def _digest(action: Action) -> bytes:
@@ -31,18 +39,17 @@ async def _lock_operation(conn: AsyncConnection, action: Action) -> None:
     )
 
 
-async def _read(
-    conn: AsyncConnection, action: Action, *, lock: bool = False
-) -> StoredOperation | None:
+async def _row(conn: AsyncConnection, action: Action, *, lock: bool = False):
     query = """SELECT digest_version, action_digest, state, payload
                FROM runtime.operation_store WHERE operation_id = %s"""
     if lock:
         query += " FOR UPDATE"
     async with conn.cursor(row_factory=tuple_row) as cur:
         await cur.execute(query, (action.operation_id,))
-        row = await cur.fetchone()
-    if not row:
-        return None
+        return await cur.fetchone()
+
+
+def _decode(row, action: Action) -> StoredOperation:
     version, digest, state, payload = row
     if version != 1 or digest != _digest(action):
         raise ActionConflict("이미 다른 내용으로 등록된 작업입니다.")
@@ -53,6 +60,59 @@ async def _read(
     if saved.operation_id != action.operation_id:
         raise ActionConflict("저장된 작업이 일치하지 않습니다.")
     return saved
+
+
+async def _read(
+    conn: AsyncConnection, action: Action, *, lock: bool = False
+) -> StoredOperation | None:
+    row = await _row(conn, action, lock=lock)
+    return _decode(row, action) if row else None
+
+
+async def delete_expired_operations(conn: AsyncConnection) -> int:
+    """마지막 쓰기부터 두 시간이 지나고 실행·복구 참조가 사라진 작업만 수거한다."""
+    # 예약 기능이 없는 서버도 같은 Runtime 정리 작업을 사용한다.
+    async with conn.cursor(row_factory=tuple_row) as cursor:
+        await cursor.execute("SELECT to_regclass('runtime.operation_store')")
+        if (await cursor.fetchone())[0] is None:
+            return 0
+
+    # Runtime이 먼저 만료된 실행을 지운다. 잠금이나 롤백으로 남은 행은 다음에 대조한다.
+    # 종료 뒤에만 생성하는 예약처·일정 선택은 원래 종료 행보다 먼저 만료되지 않는다.
+    active = [owner.operation_id for owner in _owners]
+    removed = 0
+    for _ in range(10):
+        rows = await conn.execute(
+            """
+            WITH linked AS (
+                SELECT unnest(ARRAY[
+                    value #>> '{approval,action,operation_id}',
+                    value #>> '{check,execution,phone,action,operation_id}',
+                    value #>> '{check,execution,calendar,action,operation_id}',
+                    value #>> '{closed_check,execution,phone,action,operation_id}',
+                    value #>> '{closed_check,execution,calendar,action,operation_id}',
+                    value #>> '{closed_check,recheck,operation_id}'
+                ]) AS id FROM runtime.store WHERE prefix = 'runs'
+            ), expired AS (
+                SELECT operation_id FROM runtime.operation_store AS op
+                WHERE updated_at <= now() - make_interval(mins => %s)
+                  AND (result_submitted OR payload->>'verdict' = 'applied'
+                       OR operation_id <> ALL(%s::uuid[]))
+                  AND NOT EXISTS (SELECT FROM linked WHERE linked.id = op.operation_id::text)
+                ORDER BY updated_at LIMIT 100 FOR UPDATE SKIP LOCKED
+            )
+            DELETE FROM runtime.operation_store AS op USING expired
+            WHERE op.operation_id = expired.operation_id
+              AND pg_try_advisory_xact_lock(
+                  hashtextextended('operation:' || expired.operation_id::text, 0)
+              )
+            """,
+            (RUNTIME_RETENTION_MINUTES, active),
+        )
+        removed += rows.rowcount
+        if rows.rowcount < 100:
+            break
+    return removed
 
 
 class PersistentOperationStore:
@@ -66,13 +126,14 @@ class PersistentOperationStore:
         """DB 장애를 실행부가 이미 다루는 전송 오류로 바꾼다. 쓰기가 반영됐는지는 알 수 없다.
 
         그대로 두면 일정까지 옮긴 실행이 결과 없이 멈춘다. 연결뿐 아니라 읽기 전용 전환, 없는 표,
-        빠진 권한도 같다. DB 주소가 든 원문은 남기지 않으며, 작업이 다르다는 ActionConflict는
-        DB 오류가 아니므로 그대로 나간다.
+        빠진 권한도 같다. DB 주소가 들 수 있는 원문 대신 오류 종류만 기록한다. 작업이 다르다는
+        ActionConflict는 DB 오류가 아니므로 그대로 나간다.
         """
         try:
             async with self.pool.connection() as conn:
                 yield conn
-        except DatabaseError:
+        except DatabaseError as exc:
+            logger.warning("실행권 저장소 확인 실패 (%s)", type(exc).__name__)
             raise ConnectionError("실행권 저장소를 확인하지 못했습니다.") from None
 
     async def setup(self) -> None:
@@ -99,20 +160,6 @@ class PersistentOperationStore:
                 )
             """)
 
-    async def delete_expired(self) -> int:
-        """마지막으로 바뀐 지 하루가 지난 기록을 지운다.
-
-        실행과 재조회는 마지막 저장 뒤 2시간이면 끝난다. 그 전에 지우면 같은 변경을 다시 선점할 수
-        있고, 계속 남기면 근거로 적은 일정 시각이 필요 없어진 뒤에도 남는다.
-        """
-        async with self._connection() as conn:
-            cur = await conn.execute(
-                "DELETE FROM runtime.operation_store "
-                "WHERE updated_at < clock_timestamp() - make_interval(hours => %s)",
-                (RETENTION_HOURS,),
-            )
-            return cur.rowcount
-
     async def try_claim(self, action: Action) -> ExecutionClaim | StoredOperation:
         claim = ExecutionClaim(operation_id=action.operation_id, claim_id=uuid4())
         scope = action.scope
@@ -137,6 +184,7 @@ class PersistentOperationStore:
                 ),
             )
             if await cur.fetchone():
+                _owners.add(claim)
                 return claim
             # 동시 삽입이 커밋된 뒤의 상태를 보려면 별도 문장으로 읽어야 한다.
             saved = await _read(conn, action)
@@ -147,6 +195,23 @@ class PersistentOperationStore:
     async def lookup(self, action: Action) -> StoredOperation | None:
         async with self._connection() as conn:
             return await _read(conn, action)
+
+    async def lookup_choice(
+        self, first: Action, *alternatives: Action
+    ) -> tuple[Action, StoredOperation] | None:
+        """작업 ID가 같은 선택지 중 실제로 저장된 한 건만 대조한다."""
+        if any(a.operation_id != first.operation_id for a in alternatives):
+            raise ValueError("서로 다른 작업의 선택지입니다.")
+        async with self._connection() as conn:
+            row = await _row(conn, first)
+        if not row:
+            return None
+        for candidate in (first, *alternatives):
+            try:
+                return candidate, _decode(row, candidate)
+            except ActionConflict:
+                continue
+        raise ResourceReadError("incomplete")
 
     async def record_result(self, claim: ExecutionClaim, result: ToolResult) -> None:
         if claim.operation_id != result.operation_id:
@@ -167,7 +232,7 @@ class PersistentOperationStore:
                 (
                     unknown,
                     unknown,
-                    Jsonb(result.model_dump(mode="json")),
+                    Jsonb(result.model_dump(mode="json", exclude_defaults=True)),
                     claim.operation_id,
                     claim.claim_id,
                 ),
@@ -199,5 +264,8 @@ class PersistentOperationStore:
                 """UPDATE runtime.operation_store
                    SET state = 'verification', payload = %s, updated_at = clock_timestamp()
                    WHERE operation_id = %s""",
-                (Jsonb(verification.model_dump(mode="json")), action.operation_id),
+                (
+                    Jsonb(verification.model_dump(mode="json", exclude_defaults=True)),
+                    action.operation_id,
+                ),
             )
