@@ -262,7 +262,7 @@ class Journey:
 
     async def act(self, request: Request, command: Command) -> None:
         owner, action = request.state.scope, command.action
-        if action in ("lab_dental", "lab_checkup"):
+        if action in ("lab_dental", "lab_checkup", "lab_notice"):
             if not any(
                 card.id == command.target_id and card.actions[0].action == action
                 for card in await appointments.cards(request)
