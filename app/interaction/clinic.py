@@ -709,6 +709,9 @@ async def _steps(request: Request) -> list[_Step]:
     desk = _desk(request)
     if desk is None:
         return []
+    if request.state.operations is None:
+        # 이미 확정한 예약이 있을 수 있어, 없는 것처럼 숨기지 않고 다시 시도하게 한다.
+        raise ResourceReadError("unavailable")
     agenda = Agenda(request.state.storage.store, request.state.scope)
     steps = []
     for closed in await completed_checks(request):

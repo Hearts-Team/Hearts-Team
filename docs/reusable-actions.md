@@ -165,7 +165,7 @@ uv run python -m tools.runtime_benchmark --checks --case preapproval_stop
 
 [발신 직전](../app/runtime/check_execution.py)에는 원본과 저장된 실행을 합쳐 최대 5초 동안 확인한다. 최초 진입 전 원본 읽기에서 통신 오류가 발생하면 미발신으로 종료한다. 진입 저장의 응답 유실은 별도로 대조한다. 마지막 조회 뒤와 `bind` 직후에도 최신 근거 기한, 발신 마감, 중단과 정보 제공 권한을 확인한다. Interaction은 `invoke` 안의 마지막 비동기 조회가 끝난 뒤 실제 발신 직전에 전달받은 `gate.allows(now)`를 호출해야 한다. 원래 발신 마감은 유지하고 현재 권한과 근거 기한을 함께 판정한다. 승인 입력 시한과 통화 중 확정 마감은 각각 따로 적용한다.
 
-`ExecutionProviders`의 `store`는 일정 작업의 실행권을 저장하고 `bind`는 승인한 전화 한 건을 가상 원본과 연결한다. 선택 항목인 `ready(scope, proposal_id)`는 저장 잠금 안에서도 호출하므로 외부 요청 없이 현재 전송 가능 상태를 반환해야 한다. 이 값은 전송을 막을 수만 있다. 지원 여부와 사용자 권한은 별도로 검사한다. 공용 API의 승인된 시간 문의는 KAT로 보내고 캘린더에는 쓰지 않는다.
+`ExecutionProviders`의 `store`는 일정 작업의 실행권을 저장하고 `bind`는 승인한 전화 한 건을 가상 원본과 연결한다. 선택 항목인 `ready(scope, proposal_id)`는 저장 잠금 안에서도 호출하므로 외부 요청 없이 현재 전송 가능 상태를 반환해야 한다. 이 값은 전송을 막을 수만 있다. 지원 여부와 사용자 권한은 별도로 검사한다. 공용 API의 승인된 시간 문의는 KAT로 보내고 캘린더에는 쓰지 않는다. [시험 번호의 예약 변경](kat-calls.md#시험-번호에만-예약-확정하기)은 확정된 시간으로 본인의 Hearts 일정 한 건만 옮긴다.
 
 [실행부 중단 시험](../tests/runtime/test_check_readiness.py)에서 `execution`이 없거나 준비 상태를 확인할 수 없으면 새 제안 접수와 승인을 503으로 보류한다. 기존 요청 ID의 조회, 거절·취소, 저장된 결과 조회는 유지한다. 중단 중에는 승인 화면과 승인 알림 인계를 보류하고, 복구 후에는 같은 승인 ID와 기한을 다시 검사한다. 승인 저장만 시험하는 [단위 시험 대역](../tests/runtime/test_check_acceptance.py)은 이 구성과 분리한다.
 
@@ -208,7 +208,7 @@ uv run python -m tools.runtime_benchmark --checks --case preapproval_stop
 
 [종료 전 재조회](../tests/runtime/test_check_scenario.py)는 기본으로 꺼져 있다. Interaction과 반환 방식을 합의한 구성에서만 `ExecutionProviders(recheck_pending_before_close=True, ...)`로 켠다. 최초 발신이 `sent`와 `pending`을 반환하고 승인에 일정 변경이 포함된 경우에만 원래 작업을 한 번 조회한다. 제공자의 최소 간격 동안 실행 자리를 반환한다. 실행 보관·원본 조회·일정 반영 기한을 지키며 조회 전에 횟수를 기록한다. 재기동 후에는 이 대기를 반복하지 않는다. 계속 미확인이면 남은 횟수와 간격으로 종료 후 재조회한다. 취소하거나 종료한 실행에서는 보고가 도착해도 새 작업을 시작하지 않는다.
 
-통화가 언제 끝날지 알 수 있는 발신부는 [ExecutionProviders.wait_report](../app/runtime/check_execution.py)를 지정한다. 최소 간격 대신 원래 통화가 끝나 보고를 읽을 수 있을 때까지 자리를 비우고 기다린 뒤 한 번 조회한다. 기다림은 신호일 뿐 결과가 아니며, 실패하거나 기한이 지나도 같은 조회로만 판단한다. [대기 시험](../tests/runtime/test_check_wait_report.py)은 보고 도착, 보고 없음, 취소와 재시작에서 발신과 일정 쓰기 횟수를 확인한다. 기다리던 서버가 재시작하면 다시 기다리지 않고 종료 후 재조회로 넘기므로 예약 결과만 갱신하고 일정은 바꾸지 않는다. 공용 서버는 아직 지정하지 않는다.
+통화가 언제 끝날지 알 수 있는 발신부는 [ExecutionProviders.wait_report](../app/runtime/check_execution.py)를 지정한다. 최소 간격 대신 원래 통화가 끝나 보고를 읽을 수 있을 때까지 자리를 비우고 기다린 뒤 한 번 조회한다. 기다림은 신호일 뿐 결과가 아니며, 실패하거나 기한이 지나도 같은 조회로만 판단한다. [대기 시험](../tests/runtime/test_check_wait_report.py)은 보고 도착, 보고 없음, 취소와 재시작에서 발신과 일정 쓰기 횟수를 확인한다. 기다리던 서버가 재시작하면 다시 기다리지 않고 종료 후 재조회로 넘기므로 예약 결과만 갱신하고 일정은 바꾸지 않는다. 공용 서버는 [시험 번호의 예약 변경](kat-calls.md#시험-번호에만-예약-확정하기)에서 KAT 통화가 끝날 때까지 기다린다.
 
 [종료 후 재조회](../tests/runtime/test_check_end_recovery.py)에서 제공자 내부 취소가 발생해도 원본 참조와 다음 조회 예약을 유지한다. 저장된 선점 기한이 지나야 같은 작업을 다시 조회한다. 서버 종료나 상위 작업 취소는 그대로 전파한다.
 
