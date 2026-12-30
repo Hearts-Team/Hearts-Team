@@ -108,9 +108,7 @@ def test_day_must_be_today_or_a_few_days_ahead(days):
     assert demo.start_day(None, NEW_YEAR) == NEW_YEAR
 
 
-@pytest.mark.parametrize(
-    "numbers", [None, "", " , ", f"{NUMBER},01000000001", "010-0000-0000", "119"]
-)
+@pytest.mark.parametrize("numbers", [None, "", " , ", f"{NUMBER},01000000001", "119"])
 def test_unclear_number_refuses_before_opening_the_database(
     scope, no_database, monkeypatch, capsys, numbers
 ):
@@ -122,6 +120,11 @@ def test_unclear_number_refuses_before_opening_the_database(
     shown = capsys.readouterr()
     assert "HEARTS_BOOKING_INQUIRY_NUMBERS" in shown.err
     assert not any(part.strip() in shown.err for part in (numbers or "").split(",") if part.strip())
+
+
+def test_the_one_listed_number_is_used_however_it_is_written(monkeypatch):
+    monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", "010-0000-0000")
+    assert demo.team_number() == "01000000000"
 
 
 def test_write_needs_consent_and_a_configured_account(scope, no_database, monkeypatch, capsys):
