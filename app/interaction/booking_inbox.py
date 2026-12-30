@@ -152,14 +152,27 @@ def _masked_destination(destination: str) -> str:
     return destination
 
 
+async def _problem(request: Request, view: BookingApprovalView) -> str:
+    """승인 화면에도 어느 예약을 돕는지 적는다. 예약 시각이 바뀐 안내가 오면 옛 제안도 함께 남는다."""
+    run = request.state.checks.runs[view.approval.run_id]
+    try:
+        proposal = await request.state.booking.proposals.get_proposal(
+            request.state.scope, run.check.proposal_id
+        )
+    except SQLAlchemyError:
+        raise ResourceReadError("unavailable") from None
+    # 확인할지 묻는 말에는 이미 답했다.
+    return proposal.message.removesuffix(" 처리할 방법을 확인할까요?")
+
+
 async def _approval(request: Request, view: BookingApprovalView) -> Card:
     item = view.approval
     inquire = "inquire_only" in view.allowed_options
     confirm = _confirmable(view)
     move = confirm and item.calendar_effect == "update"
     destination = _masked_destination(item.destination)
-    details = [f"문의처: {destination}"]
     number = await _checkup_number(request, view)
+    details = [f"도울 일: {await _problem(request, view)}", f"문의처: {destination}"]
     checkup_call = None
     if number:
         checkup_call = CheckupCall(run_id=item.run_id, destination=destination)
@@ -184,13 +197,6 @@ async def _approval(request: Request, view: BookingApprovalView) -> Card:
         details.append(reason)
     actions = []
     objective = item.objective
-    if inquire:
-        if len(view.allowed_options) > 1 and not confirm:
-            objective = booking_objective(
-                ("inquire_only",), reschedule=False, duration=None, calendar=False
-            )
-        label = "처리하기" if number else "시간만 전화 문의"
-        actions.append(Button(action="booking_inquire_only", label=label, style="primary"))
     if confirm and view.confirm_before:
         details.append(f"전화로 확정할 수 있는 기한: {_time(view.confirm_before)}")
         if move and view.calendar_before:
@@ -201,8 +207,23 @@ async def _approval(request: Request, view: BookingApprovalView) -> Card:
             Button(
                 action="booking_confirm_within_limits",
                 label="전화로 변경 확정 후 기존 일정 이동" if move else "전화해서 확정",
+                style="primary",
             )
         )
+    if inquire:
+        if len(view.allowed_options) > 1 and not confirm:
+            objective = booking_objective(
+                ("inquire_only",), reschedule=False, duration=None, calendar=False
+            )
+        if confirm:
+            details.append(
+                "시간만 문의하면 가능한 시간만 알려 드려요. "
+                "답을 들은 뒤에는 이 예약으로 다시 전화하지 않아요."
+            )
+        # 일을 끝낼 수 있는 선택을 주 버튼으로 둔다. 시간만 문의하면 이 화면으로 돌아올 수 없다.
+        label = "처리하기" if number else "시간만 전화 문의"
+        style = "secondary" if confirm else "primary"
+        actions.append(Button(action="booking_inquire_only", label=label, style=style))
     actions.append(Button(action="booking_decline", label="거절", style="danger"))
     return Card(
         id=_approval_id(request.state.scope, view),
