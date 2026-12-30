@@ -229,7 +229,10 @@ async def _registered(
 
 
 async def _plan(agenda: Agenda, receipt: Receipt, facts: NotificationFacts) -> AgendaEntry | None:
-    """제안할 때 찾아 둔 본인 일정. 그사이 옮기거나 지웠으면 같은 이름과 시각으로 다시 적은 것을 찾는다."""
+    """제안할 때 찾아 둔 본인 일정. 그사이 옮기거나 지웠으면 같은 이름과 시각으로 다시 적은 것을 찾는다.
+
+    일정의 이름(facts)으로 제안했어도, 문자가 부른 이름으로 다시 적었을 수 있어 그 이름으로도 찾는다.
+    """
     if receipt.calendar_id != receipt.event_id:
         try:
             item = await agenda.get(receipt.calendar_id)
@@ -239,7 +242,10 @@ async def _plan(agenda: Agenda, receipt: Receipt, facts: NotificationFacts) -> A
         else:
             if item.window and item.window.start == facts.starts_at:
                 return item
-    return await _registered(agenda, facts)
+    item, read = await _registered(agenda, facts), receipt.periods.facts
+    if item or read is None or read.subject == facts.subject:
+        return item
+    return await _registered(agenda, facts.model_copy(update={"subject": read.subject}))
 
 
 async def _moved_by_user(agenda: Agenda, receipt: Receipt, facts: NotificationFacts) -> bool:
@@ -303,7 +309,9 @@ def _told(row, receipt: Receipt) -> NotificationFacts | None:
     if receipt.periods.windows or (facts := receipt.periods.facts) is None:
         return None
     other = "deadline" if row.conflict_event_id else "starts_at"
-    return facts.model_copy(update={other: None})
+    # 문자가 부른 이름이 일정과 다르면 일정의 이름으로 제안했다.
+    subject = row.proposal_source["facts"]["subject"]
+    return facts.model_copy(update={other: None, "subject": subject})
 
 
 def _same_visit(offered: Receipt, deadline: datetime | None, about: Receipt) -> bool:
@@ -564,7 +572,7 @@ class Booking:
                     return False
             elif not await self._still_clashing(owner, row):
                 return False
-            elif await _moved_by_user(agenda, receipt, receipt.periods.facts):
+            elif await _moved_by_user(agenda, receipt, _told(row, receipt)):
                 return False
             evidence = await self.proposals.inspect(owner, proposal_id)
             return evidence.state == "active" and evidence.hold_state == "clear"
@@ -608,11 +616,13 @@ class Booking:
                 continue
             close = self.store.expire_proposal
             # 본인이 예약을 옮기거나 지운 뒤 같은 시각의 안내가 늦게 오면 해결한 일로 닫는다. 다른 알림이 왔을
-            # 때는 만료만 시킨다. 잠깐 옮긴 것이면 되돌린 뒤의 안내에서 다시 도와야 한다. 문의처를 더해
-            # 이어진 제안이 있으면 전화로 옮긴 것일 수 있어, 해결됐는지는 그 제안에서 정한다.
+            # 때는 만료만 시킨다. 잠깐 옮긴 것이면 되돌린 뒤의 안내에서 다시 도와야 한다. 안내한 예약이 그
+            # 시각에 적혀 있을 때도 이름만 바꿔 다시 적은 것일 수 있어 만료만 시킨다. 문의처를 더해 이어진
+            # 제안이 있으면 전화로 옮긴 것일 수 있어, 해결됐는지는 그 제안에서 정한다.
             facts = basis.source.facts
             if told and facts.starts_at == told and basis.state != "superseded":
-                if await _moved_by_user(agenda, receipt, facts):
+                moved = await _moved_by_user(agenda, receipt, facts)
+                if moved and await _registered(agenda, about.periods.facts) is None:
                     close = self.store.resolve_proposal
             await asyncio.to_thread(close, owner, number)
 
@@ -645,9 +655,12 @@ class Booking:
             payload=told.model_dump(mode="json"),
         )
         if proposal := await self.proposals.evaluate(event, calendar):
-            if proposal.kind == "schedule_conflict" and (plan := await _registered(agenda, facts)):
-                link = self.store.link, owner, receipt, plan.event_id, plan.revision
-                await asyncio.to_thread(*link)
+            if proposal.kind == "schedule_conflict":
+                # 모델이 같은 예약이라고 답한 일정이 있으면 제안의 근거에 그 이름이 적혀 있다.
+                basis = await self.proposals.inspect(owner, proposal.proposal_id)
+                if plan := await _registered(agenda, basis.source.facts):
+                    link = self.store.link, owner, receipt, plan.event_id, plan.revision
+                    await asyncio.to_thread(*link)
             self.outbox.changed.set()
         elif facts.deadline:
             later = self.proposals.review_at(facts, facts.deadline)
