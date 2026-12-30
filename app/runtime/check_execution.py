@@ -415,6 +415,8 @@ class CheckExecution:
         self._direct_phone_result = False
         # 통화가 끝날 때까지 이 실행이 기다렸다가 원래 보고를 읽었는지
         self.waited_report = False
+        # 통화가 끝나기를 기다리는 구성에서는 확정된 시각을 서버가 알고 있다. 일정도 서버가 옮긴다.
+        self._moves_directly = bool(self.providers and self.providers.wait_report)
         # 이미 접수한 통화의 보고 대기·조회 중 재시작했다면 종료 후 조회로만 이어 간다.
         phone = self.state.phone
         self.report_only = bool(
@@ -492,6 +494,29 @@ class CheckExecution:
             if report.supports_alternative(action, req.model_copy(update={"windows": (window,)})):
                 return propose_alternative.name
         return None
+
+    def confirmed_move(self, result: ToolMessage) -> dict | None:
+        """방금 읽은 통화에서 승인한 변경이 확정됐으면 일정에 옮겨 적을 구간. 쓰기 권한은 주지 않는다."""
+        phone = self.state.phone
+        if (
+            not self._moves_directly
+            or result.tool_call_id != phone.call_id
+            or self.offered_followup() != update_booking_calendar.name
+        ):
+            return None
+        window = phone.evidence.confirmed_window(
+            resolve_action_ref(self.state, self.inputs),
+            entered_at=phone.entered_at,
+            observed_at=phone.observed_at,
+        )
+        return window.model_dump(mode="json") if window else None
+
+    @property
+    def settled(self) -> bool:
+        """모델에 더 물을 것 없이 저장한 근거로 완료를 검토할 수 있는지 확인한다."""
+        calendar = self.state.calendar
+        moved = self._moves_directly and calendar and calendar.observed_at
+        return bool(self.report_only or moved)
 
     def _needs_no_model_decision(self, result: ToolMessage) -> bool:
         """문의의 최종 답변과 발신 접수를 구분해 추가 모델 판단이 필요한지 확인한다.
