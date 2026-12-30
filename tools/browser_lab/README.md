@@ -61,7 +61,7 @@ $lab table artifacts/browser-lab/before/results.jsonl --regrade tools/browser_la
 ## 결과를 읽을 때
 
 - 정규식은 맞는 답을 놓칠 수 있습니다. 미달성과 `*`가 붙은 성공은 답을 직접 읽습니다.
-- `navigation_timeout`, 접근 제한, 모델 한도는 판정 불가입니다. 한도에 걸리면 `OPENAI_QUOTA`로 표시합니다.
+- `navigation_timeout`, 접근 제한, 모델 한도는 판정 불가입니다. `model_budget`이나 `BUDGET_EXCEEDED`가 비용 한도 전에 나오면 여러 칸이 비용 장부를 동시에 쓰다 막힌 것입니다. 로그의 `ledger_unavailable`로 확인하고 `--slots`를 줄입니다. 한도에 걸리면 `OPENAI_QUOTA`로 표시합니다.
 - 가격과 순위는 바뀝니다. 다른 날에는 `look`으로 `checked`의 값부터 다시 확인합니다.
 - `artifacts/`에는 공개 페이지 본문과 모델 입력이 남습니다. 커밋하지 않습니다. 개인정보가 든 요청을 넣지 말고, 다 보았으면 폴더를 지웁니다.
 
