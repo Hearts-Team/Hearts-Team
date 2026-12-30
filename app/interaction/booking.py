@@ -12,6 +12,7 @@ import re
 import unicodedata
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from itertools import permutations
 from typing import Annotated
 from uuid import UUID, uuid4, uuid5
 from weakref import WeakValueDictionary
@@ -155,7 +156,6 @@ async def _match(
     # 발췌에서 일정의 시간·번호를 만들어 내지 않는다. 항목 전체 이름이 분명할 때만 연결한다.
     excerpt, moved = _text(body.excerpt), says_moved(body.excerpt)
     matches, unsure = [], []
-    titles = []
     for item in await agenda.entries(after=now()):
         if not item.inquiry:
             continue
@@ -164,17 +164,12 @@ async def _match(
         at = item.window.start if item.window else _last_moment(item.deadline)
         # 이름이 같아도 알림에 적힌 날이 다르면 다른 예약이다.
         if title and title in excerpt and may_mean(at, body.excerpt, body.occurred_at, hour=False):
-            if any(title in previous or previous in title for previous in titles):
-                raise HTTPException(
-                    422, "일정을 구분할 수 없습니다. calendar_event_id를 지정하세요."
-                )
             # 마감만 적어 둔 일이어도 다른 시각이 적혀 있으면 예약한 시각을 알리는 글일 수 있다.
             sure = may_mean(at, body.excerpt, body.occurred_at, hour=True)
             # "31일 15시에서 3일 10시로 변경"에는 옮기기 전의 때도 적혀 있다. 새 때는 글을 읽어야 안다.
             if moved and names_another(at, body.excerpt, body.occurred_at):
                 sure = False
             (matches if sure else unsure).append(item)
-            titles.append(title)
     return matches, unsure
 
 
@@ -965,6 +960,12 @@ class Booking:
         async def link(
             items: list[AgendaEntry], checkup: NotificationFacts | None = None
         ) -> tuple[Receipt, ...]:
+            # 적힌 시각으로도 가려지지 않은 '치과 예약'과 '아이 치과 예약'은 어느 쪽인지 짐작하지 않는다.
+            titles = [_text(item.title) for item in items]
+            if any(one in other for one, other in permutations(titles, 2)):
+                raise HTTPException(
+                    422, "일정을 구분할 수 없습니다. calendar_event_id를 지정하세요."
+                )
             linked = []
             for item in items:
                 try:
