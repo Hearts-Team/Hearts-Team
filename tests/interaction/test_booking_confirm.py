@@ -662,7 +662,11 @@ def test_waiting_for_the_report_only_reads_the_same_call(monkeypatch, ending):
         (False, ("DECLINED",), "COMPLETED", True),
         (False, ("DECLINED", "CONFIRMED"), "COMPLETED", False),
         (False, (), "NO_ANSWER", True),
-        (False, (), "FAILED", True),
+        (False, (), "BUSY", True),
+        (False, (), "REJECTED", True),
+        # 끊기기 전에 예약됐을 수 있다. 연결되지 않은 전화와 다르다.
+        (False, (), "FAILED", False),
+        (False, (), "CANCELED", False),
     ],
 )
 def test_new_offer_cannot_confirm_what_an_earlier_call_may_have_booked(
@@ -693,8 +697,7 @@ def test_new_offer_cannot_confirm_what_an_earlier_call_may_have_booked(
             assert (await phone.assess(scope, asked)).status == "supported"
             # 다른 예약이어도 그 전화가 잡았을 수 있는 시간은 겹쳐 확정하지 않는다.
             other = req.model_copy(update={"service_ref": "another-entry"})
-            # 끊기기 전에 잡았을 수 있는 시간도 같다.
-            free = supported and not own and status != "FAILED"
+            free = supported and not own
             assert ((await phone.assess(scope, other)).status == "supported") == free
             week = timedelta(days=7)
             later = tuple(
