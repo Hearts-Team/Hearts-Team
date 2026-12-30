@@ -6,6 +6,8 @@ from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 
+from app.interaction.computer_use.actions import NextStep, step_tool
+
 pytestmark = pytest.mark.chromium
 
 HOME = "https://www.example.invalid/"
@@ -567,5 +569,53 @@ def test_text_around_a_link_leaves_out_what_the_page_view_leaves_out(extra):
         html = "".join(f'<div>{n} <a href="/{n}">(about)</a>{extra}</div>' for n in ("A", "B"))
         async with site(html) as (_, view, _):
             assert len(view["links"]) == 2 and "개인 메모" not in str(view["links"])
+
+    asyncio.run(scenario())
+
+
+def test_back_returns_from_an_anchor_and_is_not_offered_on_the_first_page():
+    html = '<title>목록</title><a href="#part">절</a><h2 id="part">내용</h2>'
+
+    async def scenario():
+        async with site(html) as (session, view, _):
+            assert view["can_go_back"] is False
+            assert "back" not in step_tool(view)["parameters"]["properties"]["action"]["enum"]
+            with pytest.raises(ValueError, match="no previous page"):
+                NextStep(action="back").command(view)
+            view = await session.step(
+                {"action": "follow", "index": 0, "revision": view["revision"]}
+            )
+            assert view["url"] == HOME + "#part" and view["can_go_back"] is True
+            view = await session.step({"action": "back"})
+            assert (view["url"], view["state"]) == (HOME, "ready")
+            assert view["can_go_back"] is False
+
+    asyncio.run(scenario())
+
+
+def test_only_the_box_that_was_typed_into_can_be_sent():
+    old = '<input type="search" name="keyword" aria-label="검색" value="paper">'
+    refine = '<input type="search" name="again" aria-label="결과 내 재검색">'
+
+    async def scenario():
+        async with site("<p>검색 결과</p>" + old + refine) as (session, view, _):
+            view = await session.step(
+                {"action": "fill", "index": 1, "value": "ink", "revision": view["revision"]}
+            )
+            assert view["state"] == "editing" and offered(view, "enter") == [1]
+
+    asyncio.run(scenario())
+
+
+def test_results_that_are_drawn_after_the_new_document_opens_are_read():
+    late = """<title>검색 결과</title><p>사이트 메뉴</p><div id="list"></div><script>
+      setTimeout(() => { document.querySelector("#list").innerHTML =
+        '<a href="/ink">ink 상품</a>'; }, 1200);</script>"""
+    form = f'<form action="/find">{BOX}<button>검색</button></form>'
+
+    async def scenario():
+        async with site(form, {HOME + "find": late}) as (session, view, _):
+            _, view = await search(session, view)
+            assert view["state"] == "ready" and view["links"] == ["ink 상품"]
 
     asyncio.run(scenario())

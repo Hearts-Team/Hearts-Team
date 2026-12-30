@@ -33,7 +33,7 @@ from .driver import named_link as named_link
 from .guides import site_guide
 from .plans import MAX_PLAN, NextPlan, Pending, can_plan, plan_tool
 from .transport import SOCKET_DIR, source
-from .verification import StopBrowsing
+from .verification import StopBrowsing, navigation
 
 logger = logging.getLogger(__name__)
 WEB_RULES = (
@@ -203,7 +203,10 @@ class Planner:
             ]
             reply = await self._ask(bound, messages)
             try:
-                return self._command(reply, spec, page, multiple)
+                command = self._command(reply, spec, page, multiple)
+                if navigation(command) in tried:
+                    raise ValueError("already tried on this page without a new result")
+                return command
             except ValueError as exc:
                 if self.calls >= MAX_BROWSER_MODEL_CALLS:
                     raise StopBrowsing("invalid_action") from None

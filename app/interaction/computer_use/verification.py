@@ -43,12 +43,25 @@ class StopBrowsing(StepStop):
     pass
 
 
+def navigation(command: dict) -> dict | None:
+    """The part of a move that identifies it within one view. A form has none.
+
+    Never put query values or URLs into recovery instructions. The word of a find is
+    not a query: the model chose it, and it did not leave the browser.
+    """
+    if command["action"] in FORM_ACTIONS:
+        return None
+    keys = ("action", "value") if command["action"] == "find" else ("action", "index")
+    return {k: command[k] for k in keys if k in command}
+
+
 class Evidence:
     def __init__(self):
         self.pages = []
         self.seen = {}
         self.attempted = []
         self.editing = False
+        self.searched_again = False
         self.empty = False
         self.last_start = 0
         self.conditions_only = False
@@ -87,13 +100,25 @@ class Evidence:
         # Keep its tried moves, but do not duplicate evidence or resubmit a form.
         revisiting = marker in self.seen
         self.attempted = self.seen.setdefault(marker, [])
+        entry = {
+            "url": source(page["url"]),
+            "title": page["title"],
+            "text": page["text"],
+        }
         if revisiting:
-            if (
-                self.editing
-                or state != "ready"
-                or action not in {"follow", "back", "scroll", "find", "wait"}
-            ):
+            # Typing into the same box again is a new search until its results repeat.
+            retyped = state == "editing" and action == "fill"
+            if self.searched_again and self.editing or not (retyped or state == "ready"):
                 raise StopBrowsing("repeated")
+            if retyped:
+                return
+            if self.editing:
+                # The same search showed the same page. Take back what it showed and let
+                # the planner go another way, once.
+                self.searched_again, self.editing = True, False
+                self.attempted.append({"action": "fill"})
+                if page["text"] and entry not in self.pages:
+                    self.pages.append(entry)
             self.last_start = len(self.pages)
             return
         if state == "editing":
@@ -102,11 +127,6 @@ class Evidence:
         self.conditions_only = page.get("conditions_only", False)
         self.editing = False
         self.last_start = len(self.pages)
-        entry = {
-            "url": source(page["url"]),
-            "title": page["title"],
-            "text": page["text"],
-        }
         if (page["text"] or self.empty) and entry not in self.pages:
             self.pages.append(entry)
         if not self.empty:
@@ -117,12 +137,9 @@ class Evidence:
 
     def remember(self, command: dict):
         # Indices are comparable only within the identical observation above.
-        # Never put query values or URLs into recovery instructions. The word of a find
-        # is not a query: the model chose it, and it did not leave the browser.
-        if command["action"] in FORM_ACTIONS:
+        move = navigation(command)
+        if move is None:
             return
-        keys = ("action", "value") if command["action"] == "find" else ("action", "index")
-        move = {k: command[k] for k in keys if k in command}
         if move in self.attempted:
             raise StopBrowsing("repeated")
         self.attempted.append(move)

@@ -54,6 +54,7 @@ class LinkCase:
             frames=[],
             state="ready",
             at_end=True,
+            can_go_back=False,
             revision=1,
         )
 

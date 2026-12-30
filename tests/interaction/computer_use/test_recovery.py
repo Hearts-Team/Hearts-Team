@@ -12,6 +12,7 @@ from openai import InternalServerError
 
 from app.interaction.computer_use import agent
 from app.interaction.computer_use.actions import NextStep, explicit_filter
+from app.interaction.computer_use.verification import Evidence, StopBrowsing
 
 from .test_preview import Script, task, tool
 
@@ -209,7 +210,8 @@ def test_link_failure_can_recover_but_never_reissues_the_same_move():
     assert [a["action"] for a in actions] == ["open", "follow", "back", "follow"]
     assert data["status"] == "observed"
     assert [p["text"] for p in data["pages"]] == ["old", "정답"]
-    repeated, actions, _ = exercise([results, broken, results, answer], first, first)
+    # A repeated move is refused once with the reason. Insisting on it ends the search.
+    repeated, actions, _ = exercise([results, broken, results, answer], first, first, first)
     assert repeated["reason"] == "repeated"
     assert len(actions) == 3
     blocked, actions, _ = exercise([results, {"error": "site_blocked"}, results], first)
@@ -223,8 +225,13 @@ def test_same_scroll_can_change_course_but_cannot_spin():
         [screen, screen, page(controls=[], text="found")], scroll, {"action": "follow", "index": 0}
     )
     assert ok["status"] == "observed" and len(actions) == 3
-    failed, actions, _ = exercise([screen, screen, screen], scroll, scroll)
+    failed, actions, _ = exercise([screen, screen, screen], scroll, scroll, scroll)
     assert failed["reason"] == "repeated" and len(actions) == 2
+    found = page(controls=[], text="found")
+    ok, actions, _ = exercise(
+        [screen, screen, found], scroll, scroll, {"action": "follow", "index": 0}
+    )
+    assert ok["status"] == "observed" and [a["action"] for a in actions][1:] == ["scroll", "follow"]
 
 
 def test_broken_link_stays_blocked_after_results_move_and_no_false_success():
@@ -232,7 +239,8 @@ def test_broken_link_stays_blocked_after_results_move_and_no_false_success():
     reordered = dict(results, links=["다른 링크", "오류"])
     responses = [results, {"error": "http_error"}, reordered]
     first = {"action": "follow", "index": 0}
-    failed, actions, _ = exercise(responses, first, {"action": "follow", "index": 1})
+    again = {"action": "follow", "index": 1}
+    failed, actions, _ = exercise(responses, first, again, again)
     assert failed["reason"] == "repeated" and len(actions) == 3
     partial, _, _ = exercise(responses, first, {"action": "done"})
     assert partial["status"] == "partial" and partial["reason"] == "http_error"
@@ -311,3 +319,37 @@ def test_compact_control_list_keeps_worker_indices():
     planner = agent.Planner(lambda: model, GOAL)
     assert asyncio.run(planner.choose(screen, [], "open"))["index"] == 10
     assert "unrelated" not in model.calls[-1][-1].text
+
+
+def test_an_app_that_shows_only_buttons_is_read_once_more_before_the_end():
+    button = [{"role": "button", "name": "메뉴"}]
+    shell = page(controls=button, text="메뉴 옵션")
+    data, actions, _ = exercise([shell, page(controls=button, text="26분 경로")])
+    assert [a["action"] for a in actions] == ["open", "wait"]
+    assert data["status"] == "observed" and data["pages"][-1]["text"] == "26분 경로"
+    data, actions, _ = exercise([shell, shell])
+    assert [a["action"] for a in actions] == ["open", "wait"] and data["status"] == "observed"
+    # A plain document has nothing left to draw.
+    _, actions, _ = exercise([page(controls=[], text="본문")])
+    assert [a["action"] for a in actions] == ["open"]
+
+
+def test_the_same_search_result_is_kept_once_and_ends_only_when_it_repeats():
+    evidence = Evidence()
+    home, typed = page(controls=[], text="홈"), page("editing", text="", controls=[])
+    results = dict(page(controls=[], text="검색 결과"), url=URL + "search")
+
+    def search():
+        evidence.before("fill", URL)
+        evidence.observe(typed, "fill")
+        evidence.before("enter", results["url"])
+        evidence.observe(results, "enter")
+
+    evidence.observe(home, "open")
+    search()
+    evidence.observe(home, "back")
+    search()
+    assert [p["text"] for p in evidence.pages][-1] == "검색 결과" and not evidence.editing
+    assert {"action": "fill"} in evidence.attempted
+    with pytest.raises(StopBrowsing, match="repeated"):
+        search()

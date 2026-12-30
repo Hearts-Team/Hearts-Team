@@ -270,6 +270,16 @@ class Browser:
         self.post_blocked = False
         await self.page.goto(url, wait_until="domcontentloaded")
 
+    async def _has_previous(self) -> bool:
+        """The entry before the first page is Chromium's blank page, not a page of the run."""
+        session = await self.page.context.new_cdp_session(self.page)
+        try:
+            history = await session.send("Page.getNavigationHistory")
+        finally:
+            await session.detach()
+        current = history["currentIndex"]
+        return current > 0 and https(history["entries"][current - 1]["url"])
+
     def _clear(self):
         self.query = self.pending = self.endpoint = self.pending_frame = None
         self.fields = self.sent = self.moving = self.typed_over = None
@@ -330,8 +340,22 @@ class Browser:
             state = await settle(self.pending_frame, previous)
             if self.stayed:
                 continue
+            if arrived and state == "ready":
+                await self._await_results()
             if arrived or not (self.arrived or self.loading or self.moving):
                 return state
+
+    async def _await_results(self) -> None:
+        """A results document can open as an empty frame and draw its list later. A list
+        normally names the searched word. Without it, give the page a little longer."""
+        words = self.query.casefold().split()
+        deadline = monotonic() + 3
+        while monotonic() < deadline:
+            with suppress(PlaywrightError):
+                body = (await self.pending_frame.evaluate(SAMPLE, True))["body"].casefold()
+                if any(word in body for word in words):
+                    return
+            await asyncio.sleep(0.1)
 
     async def _settle_typed(self) -> str:
         """The page searched while Hearts typed, or it did nothing. Compare the whole page:
@@ -550,6 +574,10 @@ class Browser:
         else:
             args = {k: v for k, v in action.items() if k != "revision"}
             choice = NextStep.model_validate(args)
+            if kind == "back":
+                # A link that failed has already moved the page since the last view.
+                can_return = bool(self.tabs.stack) or await self._has_previous()
+                self.snapshot.view["can_go_back"] = can_return
             choice.command(self.snapshot.view)
             if kind in FORM_ACTIONS or kind == "follow":
                 try:
@@ -568,8 +596,9 @@ class Browser:
                 self.document_status = 0
                 if self.tabs.stack:
                     self.page = await self.tabs.back()
-                elif not await page.go_back(wait_until="domcontentloaded"):
-                    raise ValueError("no previous page")
+                else:
+                    # Returning from an anchor has no response, but it did go back.
+                    await page.go_back(wait_until="domcontentloaded")
             elif kind != "wait":
                 raise ValueError("unsupported worker action")
 
@@ -665,6 +694,7 @@ class Browser:
                 view["conditions_only"] = True
         if self.tabs.stack:
             view["can_return_to_tab"] = True
+        view["can_go_back"] = bool(self.tabs.stack) or await self._has_previous()
         view["state"] = state
         view.update(self.found or {})
         # A staged filter, an unchanged list or a stale target is not new evidence.
@@ -684,7 +714,10 @@ class Browser:
                 view["controls"][i]["verified"] = await ref.handle.evaluate(
                     "(s,[i,v])=>s.controls[i].node.value===v", [ref.position, self.dates[field]]
                 )
-        for control in view["controls"]:
+        for ref, control in zip(self.snapshot.controls, view["controls"], strict=True):
+            # Another box on the page can hold an older search. Only the typed one is sent.
+            if control.get("action") == "enter" and not await ref.query_matches(self.query):
+                control.pop("action")
             if self.quick and control.get("action") != "enter":
                 control.pop("action", None)
             if self.sent and control.get("action") in {"click", "enter"}:

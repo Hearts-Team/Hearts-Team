@@ -111,6 +111,8 @@ class NextStep(BaseModel):
             "find",
         }:
             raise ValueError("unconfirmed form")
+        if self.action == "back" and not page.get("can_go_back", True):
+            raise ValueError("no previous page")
         indexed = self.action in FORM_ACTIONS or self.action == "follow"
         if indexed != (self.index is not None):
             raise ValueError("unexpected index")
@@ -284,7 +286,9 @@ def step_tool(page: dict) -> dict:
     """Offer Nova only current operations. NextStep still validates every response."""
     actions = ["wait"]
     if page.get("state") != "editing":
-        actions.extend(["back", "done", "find"])
+        actions.extend(["done", "find"])
+        if page.get("can_go_back", True):
+            actions.append("back")
     if not page.get("at_end"):
         actions.append("scroll")
     if page["links"]:
