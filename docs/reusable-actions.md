@@ -173,7 +173,7 @@ uv run python -m tools.runtime_benchmark --checks --case preapproval_stop
 
 이미 진입한 작업은 원래 결과만 대조한다. [재기동 후 결과 조회](../tests/runtime/test_check_end_recovery.py)에서 발신 기능이 없어도 원래 통화의 보고를 조회한다. 일정 실행권 저장소가 없으면 일정 반영 여부를 미확인으로 유지하고, 저장소를 다시 연결해 기동할 때 남은 기한과 조회 횟수를 확인한다.
 
-1. 전화 작업 P는 결정 때 고정한 작업 ID와 선택을 사용한다. [저장소](../app/runtime/check_store.py)는 예약 이력과 실행 행을 차례로 잠근 뒤 최신 버전·취소 여부·발신 기한을 확인하고 두 곳에 최초 진입을 함께 기록한다. 신규 예약은 문제 키로 구분한다. 최초 이력을 확인할 수 없으면 보류한다. 같은 예약의 새 P에는 [직전 P에서 검증한 대안과 별도 승인](../tests/runtime/test_check_alternative.py)이 필요하다.
+1. 전화 작업 P는 결정 때 고정한 작업 ID와 선택을 사용한다. [저장소](../app/runtime/check_store.py)는 예약 이력과 실행 행을 차례로 잠근 뒤 최신 버전·취소 여부·발신 기한을 확인하고 두 곳에 최초 진입을 함께 기록한다. 신규 예약은 문제 키로 구분한다. 최초 이력을 확인할 수 없으면 보류한다. 같은 예약의 새 P에는 [직전 P에서 검증한 대안과 별도 승인](../tests/runtime/test_check_alternative.py)이 필요하다. 그 예약에 전화가 한 통도 나가지 않았다고 확인된 P(`blocked`) 뒤에는 새로 접수해 승인한 실행이 [처음부터 걸 수 있다](../tests/runtime/test_booking_reoffer.py). 결과를 모르거나 이미 통화한 P 뒤에는 걸지 않는다.
 2. 최초 진입 저장에 성공한 호출만 [승인한 범위](notification-contracts.md#선택한-범위를-실행할-때)로 전화를 넘긴다. 저장 응답이 끊기거나 이미 진입했다면 같은 작업의 결과를 읽는다. 취소 후에도 이미 진입한 작업에서 확인한 사실은 보존한다.
 3. [그래프](../app/runtime/graph.py)가 전화 결과를 모델에 돌려준다. 단, 모델 자동 선택에서 문의만 승인했고 복구 없이 직접 저장한 결과에 후속 판단이 필요 없으면 모델을 다시 호출하지 않고 [완료 여부를 검토한다](#종료-판정과-결과-갱신). 최종 답변으로 문의가 끝난 경우와 현재 KAT처럼 발신 접수만 확인한 경우를 구분한다. 기존 예약의 변경과 확정 시간이 확인되고 사용자가 일정 반영도 승인한 경우에만 모델의 새 요청으로 일정 작업 C를 검토한다. [실행기](../app/runtime/executor.py)는 최초 선점 후에도 전송 조건을 재검사한다. 원래 일정의 시작과 종료가 모두 일치해야 반영을 인정한다.
    [일정 변경 응답이 끊기면](../tests/runtime/test_check_execution.py) HTTPX의 네트워크·시간 초과·프록시·원격 프로토콜 오류도 미확인으로 기록한다. 최초 실행권을 다시 선점하거나 일정을 다시 쓰지 않고 원래 작업 ID로 검증한다. 검증 응답까지 잃으면 예약 확정과 일정 미확인을 구분하고, 조회 가능 기한과 남은 횟수 안에서 결과를 갱신한다.
@@ -226,7 +226,7 @@ uv run python -m tools.runtime_benchmark --checks --case preapproval_stop
 [CheckProviders](../app/runtime/check_requests.py)의 `delivery`는 `execution`과 별도로 지정한다. 생략해도 결과를 조회할 수 있다. [CheckDelivery](../app/runtime/check_delivery.py)는 저장된 현재 승인, 종료 결과, 원래 제안의 해결 요청을 각각 처리한다. [알림 인계 대역](../tests/runtime/test_check_delivery.py)으로 서버의 접수 처리를 확인하며 실제 기기에는 푸시를 보내지 않는다.
 
 - `delivery=DeliveryProviders(handoff=handoff, resolve=resolve)`에서 `handoff`는 `NotificationHandoff` 대역, `resolve(scope, proposal_id)`는 비동기 함수다. 해결 응답이 불명확하고 접수 여부를 확인할 `resolved` 함수가 없으면 재호출을 보류한다.
-- `delivery=DeliveryProviders.with_store(handoff=handoff, store=store)`는 [Proactivity 저장소](../app/proactivity/store.py)의 `get_proposal`로 원래 제안을 대조하고 `resolve_proposal`로 해당 제안만 해결한다. 이미 해결됐다면 다시 처리하지 않는다. 승인하기 전에 끝난 확인에는 `release_proposal`로 보류를 푼다. 풀기는 종료 기록에 따로 적지 않고 종료 사유에서 매번 판단하며, 응답을 잃으면 같은 요청을 다시 보낸다. 알림 인계 실패로 해결 여부나 공개 결과가 바뀌지 않는다. [재안내와 결과 알림 규칙](notification-contracts.md#재안내와-결과-알림)을 따른다.
+- `delivery=DeliveryProviders.with_store(handoff=handoff, store=store)`는 [Proactivity 저장소](../app/proactivity/store.py)의 `get_proposal`로 원래 제안을 대조하고 `resolve_proposal`로 해당 제안만 해결한다. 이미 해결됐다면 다시 처리하지 않는다. 전화하지 않았다고 확인된 채 끝난 확인에는 `release_proposal`로 보류를 푼다. 같은 일정을 고치기 전의 제안으로 이미 전화했을 수 있으면, 보류는 풀지만 Proactivity가 [다시 제안하지 않는다](../tests/runtime/test_booking_reoffer.py). 풀기는 종료 기록에 따로 적지 않고 종료 사유와 예약 결과에서 매번 판단하며, 응답을 잃으면 같은 요청을 다시 보낸다. 알림 인계 실패로 해결 여부나 공개 결과가 바뀌지 않는다. [재안내와 결과 알림 규칙](notification-contracts.md#재안내와-결과-알림)을 따른다.
 
 ## 제공자를 연결하는 예
 
