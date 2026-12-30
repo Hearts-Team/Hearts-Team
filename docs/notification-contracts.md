@@ -52,7 +52,7 @@ print(decision.model_dump_json(exclude_none=True))
 | 신규 | `POST /api/notifications` | `IncomingNotification` | 202 `{"event_id":"<UUID>","proposal_ids":[]}`. 제안 ID 목록은 비어 있을 수 있음 |
 | 신규 | `GET /api/proposals` | 없음 | 200. 원본과 기한이 유효하고 보류·해결되지 않은 본인의 `Proposal[]` |
 | 신규 | `GET /api/proposals/{proposal_id}` | 없음 | 200 `Proposal`. 이미 확인을 시작했거나, 만료되었거나, 원본이 바뀐 제안은 409. 확인을 시작했다면 `GET /api/pending`이나 같은 제안의 `check`로 진행 중인 실행을 찾음 |
-| 신규 | `PUT /api/proposals/{proposal_id}` | `ProposalInquiry` | 200. `inquiry_needed`가 있는 제안에 문의처와 희망 시간을 더하고, 문의할 수 있는 새 `Proposal`을 반환 |
+| 신규 | `PUT /api/proposals/{proposal_id}` | `ProposalInquiry` | 200. `inquiry_needed`가 있는 제안에 문의처와 희망 시간을 더하고, 문의할 수 있는 새 `Proposal`을 반환. 등록할 수 없는 값은 422이며 고쳐서 다시 보낼 수 있음. [앞선 확정 전화와 겹치는 희망 시간](kat-calls.md#시험-번호에만-예약-확정하기)도 같음 |
 | 신규 | `POST /api/proposals/{proposal_id}/check` | `ProposalCheck` | 202 `{"run_id":"<UUID>"}`. `GET /api/runs/{run_id}`로 조회 |
 | 신규 | `GET /api/pending` | 없음 | 200. 버전 2는 `BookingApprovalView[]`, 기존 형식은 `BookingApproval[]`. 현재 사용자의 유효한 예약 승인만 반환 |
 | 신규 | `POST /api/runs/memory/answers` | `PreferenceAnswer` | 204. [오늘의 친해지기 답](interfaces.md#오늘의-친해지기-답-기억하기)을 기억에 저장 |
@@ -151,7 +151,7 @@ Google 캘린더에만 있는 일정과는 비교하지 않는다. 문의처를 
 - [FakeCallAccess](../mocks/booking_access.py)의 `bind`는 저장한 선택과 P를 연결한다. Runtime은 결정 저장 시각을 `decided_at`으로 넘긴다. 입력 기한은 이 시각으로 확인하고 발신 마감은 실제 전송 직전에 다시 검사한다. 전용 발신부의 가상 수신처를 해당 P에만 등록하고 `FakeBookingPhone(..., authorize=access)`로 연결한다. 발신과 `await phone.can_confirm(...)` 직전에 원래 대상·연락처 버전과 정보 허용을 다시 대조한다. 번호 버전이 충돌하거나 다음 조회가 기한 안에 불가능하면 확정하지 않는다.
 - `CallEvidence.from_result(action, result)`는 바깥 ID와 제공자가 확인한 최종 보고의 `operation_id`를 함께 확인한다. 한 가상 제공자의 `report_ref`는 원래 P에 고정한다. `DeadlineProof`는 P·보고 참조·버전·마감과 증빙 참조를 묶는다. 같은 버전의 모순은 미확인으로 보존한다. 거절은 `failed`, 대안·추가 확인은 `partial`, 판단 불가와 보고 대기는 `unknown`이다. [전화 결과 규칙](interfaces.md)을 따른다.
 - `meets_deadline`은 마감 상한만 대조한다. `confirmed_window`는 원래 P와 대상·변경 종류·전체 구간을 확인하고 실제 확정 시각이 발신 진입부터 관측까지의 범위에 있거나 해당 버전의 기한 증명이 있어야 구간을 준다. 위반 보고는 보존한다. 모델에는 검증한 뒤 `for_model()`로 추린 사실만 사용한다. 일반 도구 응답에 내부 참조를 그대로 넣지 않는다.
-- 예약 변경이 확인되고 모델이 새 요청을 해야 승인한 기존 일정의 변경을 검토한다. `TargetCandidate.matches_update`로 대상·두 시각을 대조하고 P와 다른 작업 C에 원래 계정·일정·버전을 고정한다. 최초 선점자만 재검사 후 `update_guarded(c, expected_target_ref=승인_당시_예약키, gate=...)`를 호출한다. 조회 시 새로 얻은 예약 키로 대체하지 않는다. [공통 실행기](../app/runtime/executor.py)의 `ResourceActions`는 전송 응답이 성공이어도 미확정으로 기록한다. 쓰기 마감, 원본 참조 만료, 대상 확인 만료, 확정 구간의 시작 중 가장 이른 시각 전에만 전송한다.
+- 예약 변경이 확인되면 승인한 기존 일정의 변경을 검토한다. 통화가 끝나기를 기다리는 공용 서버는 이미 대조한 확정 구간으로 직접 한 번 요청하므로, 모델이 멈췄거나 다르게 답해도 일정이 옛 시각에 남지 않는다. 기다리지 않는 구성에서는 모델이 새 요청을 해야 한다. 누가 요청하든 아래의 검사는 같다. `TargetCandidate.matches_update`로 대상·두 시각을 대조하고 P와 다른 작업 C에 원래 계정·일정·버전을 고정한다. 최초 선점자만 재검사 후 `update_guarded(c, expected_target_ref=승인_당시_예약키, gate=...)`를 호출한다. 조회 시 새로 얻은 예약 키로 대체하지 않는다. [공통 실행기](../app/runtime/executor.py)의 `ResourceActions`는 전송 응답이 성공이어도 미확정으로 기록한다. 쓰기 마감, 원본 참조 만료, 대상 확인 만료, 확정 구간의 시작 중 가장 이른 시각 전에만 전송한다.
 - `verify(c)`의 대상과 변경된 버전, 시작과 종료를 대조한다. `checked_at`이 C 진입부터 서버의 응답 관측까지에 포함되고 조회 권한과 기한이 유효해야 반영 완료로 표시한다. 최초 조회와 복구 모두 응답 반영 전에 계정 연결과 조회 기한을 다시 검사한다. 확인할 수 없으면 `calendar: "unknown"`으로 남긴다.
 - `DispatchGate`는 기다림을 마친 전송부가 전송 직전에 검사한다. 중단되거나 마감 정각에 이르면 보내지 않는다. `not_sent`는 실제 차단을 입증한 경우만 사용한다. `RecheckPolicy`의 조회 기한·최소 간격·최대 횟수 안에서 같은 작업을 읽는다. 최초 원본 대조도 1회로 센다.
 
