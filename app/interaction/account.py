@@ -69,6 +69,14 @@ async def erase_scope(conn, scope: Scope):
             sql.SQL("DELETE FROM {} WHERE user_id=%s AND assistant_id=%s").format(table), (u, a)
         )
 
+    # 첨부의 포인터를 먼저 지우면 외부 원본을 영영 수거하지 못한다.
+    # 조회는 바로 막고 기존 파일 수거기가 원본부터 지우고 실패하면 재시도한다.
+    await conn.execute(
+        """UPDATE runtime.store SET value=jsonb_set(value,'{expires_at}',value->'uploaded_at')
+           WHERE split_part(prefix,'.',1)='files_v1'
+             AND split_part(prefix,'.',2)=%s AND split_part(prefix,'.',3)=%s""",
+        (str(u), str(a)),
+    )
     rows = await conn.execute(
         """
         DELETE FROM runtime.store

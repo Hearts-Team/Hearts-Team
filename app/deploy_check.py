@@ -12,6 +12,7 @@ from app.core.key_usage import UsageLedger
 from app.core.quota import QuotaSettings
 from app.integration import gmail_connection
 from app.integration.connectors.kat import KatSettings
+from app.integration.files import open_blobs
 from app.proactivity.booking_store import BookingStore
 
 
@@ -99,6 +100,9 @@ def main() -> None:
         # 잘못된 값이면 새 API가 시작하지 못하고, 같은 .env를 쓰는 직전 API로도 되돌릴 수 없다.
         # 전화를 쓰지 않아 값이 하나도 없으면 통과한다.
         KatSettings.from_env()
+        # 첨부 저장소도 같다. 버킷에 접속하지 않고 설정의 형식만 확인한다.
+        stage = "files_config"
+        open_blobs(durable=bool(os.getenv("RUNTIME_DATABASE_URL", "").strip()))
         stage = "key_database"
         check_key_database()
         stage = "gmail_connection"

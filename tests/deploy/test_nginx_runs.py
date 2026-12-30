@@ -5,8 +5,11 @@ from pathlib import Path
 
 import pytest
 
+from app.contracts.files import MAX_FILE_BYTES
+
 CONFIG = Path(__file__).resolve().parents[2] / "deploy" / "playground.nginx.conf.example"
-LOCATIONS = re.findall(r'location ~ "([^"]+)" \{', CONFIG.read_text())
+TEXT = CONFIG.read_text(encoding="utf-8")
+LOCATIONS = re.findall(r'location ~ "([^"]+)" \{', TEXT)
 RUN_ID = "00000000-0000-4000-8000-000000000001"
 
 
@@ -114,3 +117,34 @@ def test_iris_account_and_report_roles():
     for suffix in ("", "/" + RUN_ID):
         assert matching("/admin/developer/answer-reports" + suffix) == matching("/admin/runs")
         assert not matching("/api/developer/answer-reports" + suffix)
+
+
+def directives(start):
+    block = TEXT.split(start, 1)[1].split("\n    }\n", 1)[0]
+    return {line.strip() for line in block.splitlines()[1:]}
+
+
+def test_only_file_uploads_may_exceed_the_shared_body_limit():
+    upload = directives("location = /api/runs/files {")
+    # 10MB를 조금 넘은 파일은 FastAPI까지 보내 한국어 안내를 돌려준다.
+    (limit,) = [d for d in upload if d.startswith("client_max_body_size")]
+    megabytes = int(re.fullmatch(r"client_max_body_size (\d+)m;", limit)[1])
+    assert MAX_FILE_BYTES < megabytes * 1024 * 1024 <= MAX_FILE_BYTES + 1024 * 1024
+    assert re.findall(r"client_max_body_size (\w+);", TEXT) == ["64k", f"{megabytes}m"]
+
+    # 인증 헤더와 요청 제한은 일반 API와 같다.
+    api = directives('location ~ "^/api/')
+    assert api <= upload
+    assert upload - api == {
+        "limit_except POST { deny all; }",
+        limit,
+        "client_body_timeout 30s;",
+        "proxy_request_buffering off;",
+        "proxy_send_timeout 180s;",
+    }
+
+
+def test_deleting_an_uploaded_file_uses_the_api_key_group():
+    group = matching("/api/config")
+    assert matching(f"/api/runs/files/{RUN_ID}") == group
+    assert not matching(f"/api/files/{RUN_ID}")
