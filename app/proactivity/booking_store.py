@@ -70,6 +70,8 @@ class Periods(Contract, frozen=True):
     windows: tuple[TimeWindow, ...]
     # 그 글에서 뽑은 업무명과 시각. 글 자체는 저장하지 않는다. 지킬 시각이 없었으면 비어 있다.
     facts: NotificationFacts | None = None
+    # 예약이 없어져 다시 잡으라는 글로 시작했다. 연결한 일정의 버전을 적는 접수라 revision에 남기지 못한다.
+    rebook: bool = False
 
     def saved(self) -> dict:
         return self.model_dump(mode="json", exclude_defaults=True)
@@ -131,6 +133,12 @@ class BookingStore(Store):
                     )
                 )
             return list(items)
+
+    def known(self, owner: Scope) -> list[Receipt]:
+        """이 사용자에게서 받아 아직 기한이 남은 접수 모두."""
+        kept = _pending().where(_owned(receipts, owner), receipts.c.expires_at > self._now())
+        with self._engine.connect() as conn:
+            return [Receipt.read(row) for row in conn.execute(kept).mappings()]
 
     def prepare_offer(self, owner: Scope, item: Receipt, periods: Periods) -> bool:
         """최초 제안을 만들 때만 가능 시간을 고정한다. 재시작·중복 접수로 승인 조건을 바꾸지 않는다."""
