@@ -18,6 +18,7 @@
 | `POST /api/auth/{apple,kakao}/nonce` | 일회용 로그인 난수 발급 |
 | `POST /api/auth/{apple,kakao}` | 서명된 ID 토큰으로 공개 계정의 개인 API 키 발급 |
 | `POST /api/auth/google` | Google ID 토큰. 기존 팀원과 공개 가입이 허용된 계정에 개인 API 키 발급 ([앱의 Google 로그인](#앱의-google-로그인)) |
+| `GET`·`PUT`·`DELETE /api/connections/gmail` | Gmail 연결 상태, 연결, 끊기 ([앱의 Gmail 연결](#앱의-gmail-연결)) |
 | [`/api/widgets`와 하위 경로](interfaces.md#채팅-위젯) | 개인별 API 키. Runtime PostgreSQL 미설정 시 503 |
 
 로그인하면 서버가 난수 세션 쿠키(`Secure`, `HttpOnly`, `SameSite=Strict`)를 발급한다.
@@ -316,7 +317,7 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
   - `HEARTS_GOOGLE_CLIENT_IDS`: Google Cloud `hearts-dev`의 iOS 클라이언트 ID와 웹 클라이언트 ID(쉼표 구분). Android 앱의 ID 토큰은 앱에 넣은 웹 클라이언트 ID를 `aud`로 쓰므로, Android 클라이언트(패키지 이름·SHA-1 등록용) ID는 넣지 않아도 된다.
   - `HEARTS_GOOGLE_LOGIN_ALLOW`: `이메일=키 소유자 이름` 목록(쉼표 구분). 소유자 이름은 관리자가 발급하던 이름과 같게 두어야 같은 실행 기록을 본다.
   - `HEARTS_GOOGLE_SIGNUP=1`이면 목록에 없는 계정도 첫 로그인 때 개인 키를 받는다. 이때 목록은 생략할 수 있다. 기본값 `0`은 등록된 팀원에게만 발급한다. 설정을 바꾸면 API 컨테이너를 다시 만든다.
-  - 공개 가입자는 이메일이 바뀌어도 같은 Google 계정이면 같은 기록을 본다. 기존 팀원 연결은 우선하므로 목록을 유지하고 공개 가입자의 이메일을 다른 소유자에 연결하지 않는다. 공개 가입자에게는 웹과 API 모두 팀 통계 조회를 허용하지 않는다.
+  - 공개 가입자는 이메일이 바뀌어도 같은 Google 계정이면 같은 기록을 본다. 기존 팀원 연결은 우선하므로 목록을 유지하고 공개 가입자의 이메일을 다른 소유자에 연결하지 않는다. 공개 가입자에게는 웹과 API 모두 팀 통계 조회를 허용하지 않는다. 전화는 [등록한 번호](kat-calls.md#hearts-호출-흐름)로만 걸 수 있다.
   - 공개 가입을 끄면 목록 밖 계정에 새 키를 발급하지 않는다. 이미 발급된 키는 만료 또는 폐기될 때까지 유효하다. 전체 일일 예산은 그대로 적용되며 개인 한도는 같은 소유자의 모든 키를 합산한다.
 - 기존 프록시를 쓴다면 [Nginx 예시](../deploy/playground.nginx.conf.example)의 `/api/auth/google` 블록을 적용한다. 로그인과 같은 요청 제한을 쓴다.
 - Google Cloud 사용자 유형은 외부로 설정한다. [기본 로그인](https://support.google.com/cloud/answer/15549945?hl=ko)은 `openid email`만 요청하므로 테스트 모드에서도 테스트 사용자 등록이 필요 없다. 캘린더 읽기는 별도로 권한을 요청한다.
@@ -328,3 +329,41 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
 1. `POST /api/auth/apple/nonce` 또는 `POST /api/auth/kakao/nonce`로 받은 `nonce`를 그대로 로그인 요청에 넣는다. 서버 한 프로세스에서 5분간 유효하고, 재시작하거나 만료되면 처음부터 다시 한다.
 2. 같은 제공자의 `POST /api/auth/apple` 또는 `POST /api/auth/kakao`에 `id_token` 한 필드만 JSON으로 보낸다. 액세스 토큰은 받지 않는다. 잘못된 토큰과 이미 사용한 난수는 401이다.
 3. 성공하면 Google과 같은 형식의 개인 키를 받는다. 제공자별로 계정이 분리된다. 같은 제공자의 같은 계정은 같은 기록으로 돌아온다. 이메일로 팀원 권한을 주지 않는다.
+
+## 앱의 Gmail 연결
+
+앱이 Google 동의 화면을 띄우고, 받은 1회용 인증 코드를 서버에 넘긴다. 서버가 코드를 갱신 토큰으로 바꿔 [암호화해 보관](privacy.md#저장하는-정보)한다. 동의 화면이 앱으로 돌아오므로 서버 도메인이 없어도 된다. 웹 화면에서는 연결할 수 없다. [구현](../app/integration/gmail_connection.py)
+
+```text
+앱: gmail.metadata 동의 → 인증 코드
+  PUT /api/connections/gmail {"code": "...", "code_verifier": "... (iOS만)"}
+    200 {"status": "connected"} · 400 코드 만료, 다시 동의 · 403 메일 권한을 허락하지 않음 · 503 잠시 후 재시도
+  GET /api/connections/gmail
+    200 {"status": "unavailable | not_connected | connected | reconnect_required"} · 503 잠시 후 재시도
+  DELETE /api/connections/gmail
+    200 {"status": "not_connected", "google_access_revoked": true}
+```
+
+| 상태 | 앱이 할 일 |
+| --- | --- |
+| `unavailable` | 이 서버는 Gmail 연결을 쓰지 않는다. 버튼을 숨긴다 |
+| `not_connected` | **Gmail 연결** 버튼을 보여 준다 |
+| `connected` | **연결 끊기** 버튼을 보여 준다 |
+| `reconnect_required` | "메일을 읽을 수 없으니 다시 연결해 주세요"를 보여 준다. 503과 구분한다 |
+
+- **Android:** `AuthorizationRequest`에 `gmail.metadata`와 `requestOfflineAccess(웹 클라이언트 ID, true)`를 넣고 결과의 `serverAuthCode`를 `code`로 보낸다. `code_verifier`는 보내지 않는다.
+- **iOS:** 지금 로그인과 같은 방식(PKCE, `<뒤집은 클라이언트 ID>:/oauth2redirect`)으로 `access_type=offline`, `prompt=consent`를 요청한다. 앱에서 코드를 토큰으로 바꾸지 말고 `code`와 `code_verifier`를 보낸다. 코드는 한 번만 쓸 수 있다.
+- `google_access_revoked`가 거짓이면 서버의 토큰은 지웠지만 Google의 철회를 확인하지 못한 것이다. [Google 계정의 연결된 앱](https://myaccount.google.com/connections)에서 지우도록 안내한다.
+- Google은 철회할 때 [같은 프로젝트에 준 권한을 모두 없앤다](https://developers.google.com/identity/protocols/oauth2/native-app#tokenrevoke). Gmail을 끊으면 앱의 캘린더 연결도 다시 동의받아야 한다.
+- 동의 화면이 테스트 모드이면 [갱신 토큰이 7일 뒤 만료](https://developers.google.com/identity/protocols/oauth2#expiration)되어 `reconnect_required`가 된다. 테스트 사용자로 등록한 계정만 연결할 수 있다.
+
+서버에서 켜는 순서:
+
+1. [DB 변경 순서](../migrations/README.md)에 따라 백업 스크립트를 먼저 바꾸고 `0006_oauth_connections`를 적용한다.
+2. [개발 스택 갱신 절차](development.md#기존-서버-전환)로 `ConnectionsKey`와 `ConnectionsKeyUser`를 만든다. KMS 열쇠 하나의 비용은 [월 $1](https://aws.amazon.com/kms/pricing/)이고, 열쇠를 지우면 저장한 토큰을 모두 읽을 수 없다.
+3. Google Cloud `hearts-dev`에서 Gmail API를 켜고 동의 화면에 `gmail.metadata`를 추가한다. 제한된 권한이라 테스트 사용자 밖으로 공개하려면 Google 심사가 필요하다.
+4. `/opt/hearts/.env`에 네 값을 모두 넣는다. 일부만 넣으면 서버가 시작하지 않는다.
+   - `HEARTS_GMAIL_KMS_KEY`: 2에서 만든 열쇠의 ARN
+   - `HEARTS_GMAIL_WEB_CLIENT_ID`, `HEARTS_GMAIL_WEB_CLIENT_SECRET`: Android 앱이 코드를 요청할 때 쓰는 웹 클라이언트
+   - `HEARTS_GMAIL_IOS_CLIENT_ID`: iOS 앱의 클라이언트
+5. [Nginx 예시](../deploy/playground.nginx.conf.example)의 `/api/` 블록에 추가한 `connections/gmail` 경로를 서버에 적용한다.

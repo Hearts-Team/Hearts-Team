@@ -6,10 +6,11 @@ from alembic import context
 from sqlalchemy import create_engine, pool
 
 from app.core.developer_keys import keys
+from app.integration.connections import metadata as connections
 from app.proactivity.store import metadata as proactivity
 
 # 여기에 없는 표는 alembic check가 확인하지 않는다.
-tables = [keys.metadata, proactivity]
+tables = [keys.metadata, proactivity, connections]
 
 if context.is_offline_mode():
     context.configure(dialect_name="postgresql", literal_binds=True, target_metadata=tables)

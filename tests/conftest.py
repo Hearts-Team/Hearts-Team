@@ -30,6 +30,17 @@ def pytest_runtest_setup(item):
         pytest.skip("needs Chromium")
 
 
+@pytest.fixture(scope="session")
+def proactivity_url():
+    """시험용 DB를 한 번만 만들어 여러 폴더의 `proactivity_db` 시험이 함께 쓴다."""
+    from tools.memory_lab import db
+
+    address = os.getenv(db.TEST_URL)
+    if not address:
+        pytest.skip("HEARTS_TEST_DATABASE_URL이 없음")
+    return db.proactivity_url(address)
+
+
 @pytest.fixture
 def run_logs(caplog):
     name = "uvicorn.error.hearts.events"

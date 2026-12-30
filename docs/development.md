@@ -46,7 +46,7 @@ PostgreSQL이 필요한 시험은 `db test`로 실행합니다. `--workers N`을
 
 ```bash
 uv run --locked python -m tools.memory_lab db test --workers 4 -- -m runtime_db tests/runtime
-uv run --locked python -m tools.memory_lab db test --workers 4 -- -m "memory_db or proactivity_db" tests/memory tests/proactivity
+uv run --locked python -m tools.memory_lab db test --workers 4 -- -m "memory_db or proactivity_db" tests/memory tests/proactivity tests/integration/test_connections.py
 ```
 
 - `--workers`는 `--` 앞에 적습니다. DB마다 메모리를 쓰므로 기본값은 1입니다. 메모리에 여유가 있을 때만 늘립니다.

@@ -5,7 +5,7 @@ import re
 import secrets
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from functools import cache
+from functools import cache, partial
 from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Annotated
@@ -18,6 +18,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field, SecretStr
+from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -47,6 +48,7 @@ from app.core.developer_keys import (
     authenticate,
     install_key_management,
     install_team_usage,
+    owners_with,
     personal_usage,
     session_owner,
 )
@@ -56,7 +58,7 @@ from app.core.playground_sessions import PlaygroundSessions
 from app.core.server_logging import protect_server_logs
 from app.developer_openapi import SCHEMA_PATH, developer_schema
 from app.developer_openapi import Config as ServerConfig
-from app.integration import google_login, social_login
+from app.integration import gmail_connection, google_login, social_login
 from app.integration.connectors import schedule
 from app.integration.connectors import search as search_provider
 from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
@@ -81,6 +83,9 @@ from app.runtime.router import check_router, lifespan, mobile_router, router
 WEB = Path(__file__).with_name("web")
 SCOPES = UUID("7d0f5c1e-5a0b-4f0e-9b57-3c1d6d1f2a84")
 PUBLIC_ASSETS = {"/style.css", "/heart.svg", "/mascot.svg", "/login.js", "/playground.js"}
+
+# 공개 가입한 계정의 소유자 이름은 이 접두사로 시작한다.
+SIGNUP_PREFIXES = (google_login.PUBLIC_PREFIX, *social_login.PUBLIC_PREFIXES)
 
 
 class Config(ServerConfig):
@@ -126,6 +131,15 @@ def scope_for(kind: str, owner: str) -> Scope:
     )
 
 
+def is_signup(engine: Engine, scope: Scope) -> bool:
+    """공개 가입한 계정의 요청인지 확인한다. 재시작 전에 저장한 요청도 구분한다."""
+    return any(
+        scope.user_id == scope_for(kind, owner).user_id
+        for owner in owners_with(engine, SIGNUP_PREFIXES)
+        for kind in ("api", "session")
+    )
+
+
 def unavailable() -> JSONResponse:
     return JSONResponse(
         {"detail": "API 키 저장소에 연결할 수 없습니다."},
@@ -165,6 +179,8 @@ def install_playground(
     trusted = shared_access() if shared else None
     engine = key_database() if shared else None
     app.state.person_of = KeyPeople(engine) if engine is not None else None
+    if app.state.phone and engine is not None:
+        app.state.phone.is_signup = partial(is_signup, engine)
     admin = os.getenv("DEVELOPER_KEYS_ADMIN", "").strip() if engine is not None else ""
     team_usage_key_id = os.getenv("HEARTS_TEAM_USAGE_KEY_ID", "").strip().lower()
     if engine is not None:
@@ -187,6 +203,7 @@ def install_playground(
         for auth_router in social_login.configured(engine):
             app.include_router(auth_router)
             social_paths.update((auth_router.prefix, auth_router.prefix + "/nonce"))
+    app.state.gmail = gmail_connection.from_env() if engine is not None else None
 
     if not shared:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
@@ -195,6 +212,9 @@ def install_playground(
     async def private_input(request: Request, exc: RequestValidationError):
         if request.url.path.startswith("/api/auth/"):
             return JSONResponse({"detail": "로그인 입력을 확인하세요."}, status_code=422)
+        if request.url.path == gmail_connection.PATH:
+            # 기본 응답에는 거절한 입력, 곧 인증 코드가 들어간다.
+            return JSONResponse({"detail": "Gmail 연결 요청을 확인하세요."}, status_code=422)
         if request.url.path.startswith("/api/runs/inbox"):
             return JSONResponse({"detail": "제안이나 사진의 형식을 확인하세요."}, status_code=422)
         if request.url.path.startswith(
@@ -277,9 +297,7 @@ def install_playground(
     ):
         # 키 소유자와 Basic 관리자의 이름이 같아도 권한과 실행 기록은 분리한다.
         request.state.can_manage_keys = bool(admin) and identity == ("basic", admin)
-        request.state.can_view_metrics = not identity[1].startswith(
-            (google_login.PUBLIC_PREFIX, *social_login.PUBLIC_PREFIXES)
-        )
+        request.state.can_view_metrics = not identity[1].startswith(SIGNUP_PREFIXES)
         request.state.web_session = identity[0] == "session"
         # 유효성을 확인한 로그인 키 하나만 허용한다. 같은 소유자의 다른 키에는 상속하지 않는다.
         request.state.can_view_team_usage = (
@@ -462,6 +480,8 @@ def install_playground(
                             app.state.widget_provider = None
                             await provider.close()
         finally:
+            if app.state.gmail is not None:
+                await run_in_threadpool(app.state.gmail.close)
             if engine is not None:
                 await run_in_threadpool(engine.dispose)
 
@@ -482,6 +502,7 @@ def install_playground(
         api.include_router(mobile_router)
         api.get("/config", response_model=Config, tags=["설정"], summary="서버 설정 조회")(config)
         api.include_router(agenda.router)
+        api.include_router(gmail_connection.router)
         app.state.widget_provider = widget_provider
         api.include_router(widget_router)
         api.include_router(inbox.router)
