@@ -29,6 +29,7 @@ async def offline(monkeypatch, replies):
         questions.append(text)
         route = call(
             "RouteChoice",
+            device_basis="current",
             kind="device",
             app="네이버쇼핑",
             goal=text["message"],

@@ -7,6 +7,10 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from app.contracts import IncomingNotification, TimeWindow
+from app.integration import google_login
+from app.interaction.booking import _device_facts
+from app.playground import scope_for
 from app.runtime.router import BOOKING_HEADER
 from tests.interaction.test_phone import sample_report
 
@@ -16,16 +20,29 @@ from .test_booking_inquiries import (
     NUMBER,
     _connect_kat,
     _device,
+    _korean,
     _model,
     _notice,
     _outcome,
     _plan,
 )
 from .test_booking_inquiries import live as live
-from .test_notice_proposals import contact, judges, period, put_event, reads, soon, spoken
+from .test_clinic import Journey
+from .test_google_login import APP, SIGNER, id_token, login
+from .test_notice_proposals import (
+    contact,
+    judges,
+    period,
+    put_event,
+    reads,
+    soon,
+    spoken,
+)
 
 pytestmark = pytest.mark.runtime_db
 _URL = "/api/runs/inbox"
+_CENTER = "01000000000"
+_SEOUL = ZoneInfo("Asia/Seoul")
 
 
 def _owner(client):
@@ -72,6 +89,459 @@ def _offer(client, owner, *, single=True):
     client.post("/api/notifications", headers=owner, json=notice).raise_for_status()
     (card,) = _bookings(_page(client, owner))
     return card, plan["inquiry"]["windows"][0]["start"]
+
+
+def _checkup_sms(client, owner, at):
+    device = str(uuid4())
+    client.put(
+        "/api/devices/" + device, headers=owner, json={"platform": "android", "sequence": 1}
+    ).raise_for_status()
+    return dict(
+        _notice(device, f"건강검진 예약 {at.astimezone(_SEOUL):%Y-%m-%d %H:%M}"),
+        source="hearts-android-v1.messages",
+    )
+
+
+def _checkup_plan(client, owner, at, title="건강검진 예약", *, destination="가상 검진센터"):
+    windows = [period(at + timedelta(days=day, minutes=30), 0.5) for day in (4, 5)]
+    return put_event(
+        client,
+        owner,
+        title,
+        at,
+        window=period(at, 0.5),
+        inquiry={"destination": destination, "phone_number": _CENTER, "windows": windows},
+    )
+
+
+def _next_morning():
+    return soon(24).astimezone(_SEOUL).replace(hour=10, minute=0)
+
+
+def test_android_checkup_excerpt_keeps_the_new_year_and_local_time():
+    notice = IncomingNotification(
+        device_id=uuid4(),
+        request_id=uuid4(),
+        source="hearts-android-v1.messages",
+        occurred_at=datetime(2026, 12, 31, 23, 55, tzinfo=_SEOUL),
+        excerpt="건강검진 예약 2027-01-01 10:00",
+    )
+    facts = _device_facts(notice)
+    assert facts.subject == "건강검진 예약" and facts.deadline is None
+    assert facts.starts_at.isoformat() == "2027-01-01T10:00:00+09:00"
+
+
+def test_demo_alert_is_only_input_and_never_an_offer_or_permission(proxy, live, monkeypatch):
+    name = uuid4().hex
+    at = _next_morning()
+    monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", _CENTER)
+    monkeypatch.setenv("HEARTS_DEMO_OWNER", name)
+    monkeypatch.setenv("HEARTS_DEMO_ROUND", "button")
+    monkeypatch.setenv("HEARTS_GOOGLE_CLIENT_IDS", APP)
+    monkeypatch.setenv("HEARTS_GOOGLE_LOGIN_ALLOW", f"teammate@example.com={name}")
+    monkeypatch.setattr(
+        google_login, "google_signing_key", lambda: lambda token: SIGNER.public_key()
+    )
+    with shared_client(proxy) as client:
+        signed_in = login(client, id_token()).raise_for_status().json()
+        owner = {"X-API-Key": signed_in["api_key"]}
+        other = _owner(client)
+
+        def send(user, **changes):
+            body = _checkup_sms(client, user, at) | {"source": "hearts-android-v1.demo"}
+            return client.post("/api/notifications", headers=user, json=body | changes)
+
+        assert client.get("/api/config", headers=owner).json()["booking"]["demo_notices"]
+        assert not client.get("/api/config", headers=other).json()["booking"].get("demo_notices")
+        assert send(other).status_code == 404
+        assert send(owner, source="hearts-android-v1.messages").status_code == 404
+        assert send(owner, excerpt=f"치과 예약 {at:%Y-%m-%d %H:%M}").status_code == 422
+        assert send(owner, excerpt="건강검진 예약 내일 오전 10시").status_code == 422
+        assert send(owner, calendar_event_id=str(uuid4())).status_code == 422
+        assert send(owner, action="booking_inquire_only").status_code == 422
+        _checkup_plan(client, owner, at)
+        meeting, draft, saved = put_event(client, owner, "발표", at + timedelta(hours=4))
+        assert not send(owner).raise_for_status().json()["proposal_ids"]
+        assert not _bookings(_page(client, owner))
+        moved = dict(draft, window=period(at), expected_revision=saved["revision"])
+        client.put(meeting, headers=owner, json=moved).raise_for_status()
+        (pid,) = send(owner).raise_for_status().json()["proposal_ids"]
+        (offer,) = _bookings(_page(client, owner))
+        assert offer["reference_id"] == pid and _actions(offer) == {"booking_check"}
+        assert "발표" in offer["message"]
+        assert not send(owner).raise_for_status().json()["proposal_ids"]
+        assert _bookings(_page(client, owner)) == [offer]
+        assert not live[1].events
+        with monkeypatch.context() as env:
+            env.setenv("HEARTS_GOOGLE_LOGIN_ALLOW", "teammate@example.com=another")
+            assert (
+                not client.get("/api/config", headers=owner).json()["booking"].get("demo_notices")
+            )
+            assert send(owner).status_code == 404
+        monkeypatch.delenv("HEARTS_DEMO_ROUND")
+        assert send(owner).status_code == 404
+
+
+def test_checkup_requires_one_exact_appointment_and_another_event(proxy, live, api, monkeypatch):
+    monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", _CENTER)
+    at = _next_morning()
+    with shared_client(proxy) as client:
+        owner = _owner(client)
+        body = _checkup_sms(client, owner, at)
+
+        def submit(**changes):
+            notice = body | {"request_id": str(uuid4())} | changes
+            return client.post("/api/notifications", headers=owner, json=notice)
+
+        for changes in (
+            {"source": "hearts-ios-v1.messages"},
+            {"source": "hearts-android-v1.mail"},
+            {"calendar_event_id": str(uuid4())},
+            {"excerpt": body["excerpt"] + " " + _CENTER},
+            {"excerpt": "건강검진 예약"},
+            {"excerpt": body["excerpt"] + " 11:00"},
+        ):
+            assert submit(**changes).status_code == 422
+        put_event(client, owner, "발표", at)
+        _checkup_plan(client, owner, at, "다른 사람 건강검진 예약")
+        _checkup_plan(client, owner, at + timedelta(hours=2))
+        assert not submit().raise_for_status().json()["proposal_ids"]
+        assert not _bookings(_page(client, owner))
+        # 일정은 있으나 문의처가 없을 때도 문자나 다른 일정의 번호를 쓰지 않는다.
+        put_event(client, owner, "건강검진 예약", at)
+        assert not submit().raise_for_status().json()["proposal_ids"]
+        assert not _bookings(_page(client, owner))
+        _checkup_plan(client, owner, at, "건강 검진 예약")
+        assert not submit().raise_for_status().json()["proposal_ids"]
+        assert not _bookings(_page(client, owner))
+        assert not api[0] and not live[1].events
+
+
+def test_checkup_self_duplicate_conflicts_and_moved_source(proxy, live, monkeypatch):
+    monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", _CENTER)
+    at = _next_morning()
+    with shared_client(proxy) as client:
+        owner = _owner(client)
+        body = _checkup_sms(client, owner, at)
+        uri, plan, source = _checkup_plan(client, owner, at)
+
+        def submit():
+            response = client.post(
+                "/api/notifications", headers=owner, json=dict(body, request_id=str(uuid4()))
+            )
+            return response.raise_for_status().json()["proposal_ids"]
+
+        assert not submit()  # 검진 일정 자체
+        meeting, draft, saved = put_event(client, owner, "발표", at - timedelta(minutes=15))
+        (pid,) = submit()
+        (offer,) = _bookings(_page(client, owner))
+        assert offer["reference_id"] == pid
+        assert "오전 10시" in offer["message"] and "발표" in offer["message"]
+        assert "booking_stage" not in offer and _CENTER not in str(offer)
+        assert _actions(offer) == {"booking_check"}
+        # 더 일찍 시작하는 충돌이 추가돼도 같은 원본의 첫 제안을 중복 발송하지 않는다.
+        other, _, earlier = put_event(client, owner, "준비", at - timedelta(minutes=25))
+        assert not submit()
+        assert _bookings(_page(client, owner)) == [offer]
+        client.delete(
+            other, headers=owner, params={"revision": earlier["revision"]}
+        ).raise_for_status()
+        moved = dict(
+            draft, window=period(at + timedelta(hours=3)), expected_revision=saved["revision"]
+        )
+        client.put(meeting, headers=owner, json=moved).raise_for_status()
+        assert not _bookings(_page(client, owner))
+        _post(client, owner, offer, "booking_check", 409)
+        assert not submit()
+        put_event(client, owner, "재발표", at)
+        (new,) = submit()
+        assert new != pid
+        moved = dict(
+            plan, window=period(at + timedelta(hours=4)), expected_revision=source["revision"]
+        )
+        client.put(uri, headers=owner, json=moved).raise_for_status()
+        assert not submit() and not _bookings(_page(client, owner))
+        assert not live[1].events
+
+
+@pytest.mark.parametrize("allowed", [None, NUMBER])
+def test_checkup_requires_explicitly_allowed_center(proxy, live, monkeypatch, allowed):
+    if allowed is None:
+        monkeypatch.delenv("HEARTS_BOOKING_INQUIRY_NUMBERS", raising=False)
+    else:
+        monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", allowed)
+    at = _next_morning()
+    with shared_client(proxy) as client:
+        owner = _owner(client)
+        _checkup_plan(client, owner, at)
+        put_event(client, owner, "발표", at)
+        body = _checkup_sms(client, owner, at)
+        client.post("/api/notifications", headers=owner, json=body).raise_for_status()
+        (card,) = _bookings(_page(client, owner))
+        assert not card["actions"] and _CENTER not in str(card)
+        assert "inquiry_needed" not in card
+        _post(client, owner, card, "booking_check", 409)
+        assert not live[1].events
+
+
+def _dial_inquiry(client, owner, kat, card):
+    """승인한 문의 한 건을 발신하고, 결과를 기다리는 실행의 경로와 발신 내용을 돌려준다."""
+    v2 = owner | {BOOKING_HEADER: "2"}
+    (view,) = client.get("/api/pending", headers=v2).raise_for_status().json()
+    path = "/api/runs/" + view["approval"]["run_id"]
+    _post(client, owner, card, "booking_inquire_only")
+    _outcome(client, path, v2, "UNKNOWN")
+    (dial,) = kat.dials
+    return path, dial
+
+
+@pytest.mark.parametrize("linked", ["title", "event_id", "contact", "partial_title"])
+def test_other_checkup_notices_keep_the_confirmed_number_policy(
+    proxy, live, api, monkeypatch, linked
+):
+    """제목이 같아도 Android 문자가 아니면 허용 목록을 요구하거나 확정 선택을 없애지 않는다."""
+    _, kat = live
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    monkeypatch.delenv("HEARTS_BOOKING_INQUIRY_NUMBERS", raising=False)
+    monkeypatch.setenv("HEARTS_KAT_CONFIRM_NUMBERS", _CENTER)
+    at = _next_morning()
+    with shared_client(proxy) as client:
+        _connect_kat(client, kat)
+        owner, android = _owner(client), _owner(client)
+        put_event(client, owner, "발표", at - timedelta(minutes=10))
+        device = _device(client, owner)
+        if linked == "contact":
+            # 문의처 없이 알린 뒤, 사용자가 확인한 번호를 제안에 더한다.
+            put_event(client, owner, "건강검진 예약", at, window=period(at, 0.5))
+            api[1].append(reads("건강검진 예약", starts=at))
+            body = _notice(device, f"{spoken(at)} 건강검진 예약입니다")
+        elif linked == "partial_title":
+            # 일반 알림은 전체 일정 이름이 없어도 같은 시각의 유일한 문의처를 쓴다.
+            _checkup_plan(client, owner, at, "가상병원 건강검진 예약")
+            api[1].append(reads("건강검진 예약", starts=at))
+            body = _notice(device, f"{spoken(at)} 건강검진 예약입니다")
+        else:
+            _, _, source = _checkup_plan(client, owner, at)
+            body = _notice(device, "건강검진 예약 안내")
+            if linked == "event_id":
+                body |= {"excerpt": "안내", "calendar_event_id": source["event_id"]}
+        reply = client.post("/api/notifications", headers=owner, json=body).raise_for_status()
+        (pid,) = reply.json()["proposal_ids"]
+        if linked == "contact":
+            added = contact(period(at + timedelta(days=4), 0.5))
+            added["inquiry"]["phone_number"] = _CENTER
+            client.put(f"/api/proposals/{pid}", headers=owner, json=added).raise_for_status()
+        (offer,) = _bookings(_page(client, owner))
+        assert _actions(offer) == {"booking_check"}
+        _post(client, owner, offer, "booking_check")
+        approval = _wait(client, owner, "booking_inquire_only")
+        assert "checkup_call" not in approval
+        assert _actions(approval) == {
+            "booking_inquire_only",
+            "booking_confirm_within_limits",
+            "booking_decline",
+        }
+        _, dial = _dial_inquiry(client, owner, kat, approval)
+        assert dial["destination"] == _CENTER
+
+        # 같은 서버와 같은 번호라도 Android 검진 문자에는 명시적인 허용 목록이 필요하다.
+        _checkup_plan(client, android, at)
+        put_event(client, android, "발표", at - timedelta(minutes=10))
+        body = _checkup_sms(client, android, at)
+        client.post("/api/notifications", headers=android, json=body).raise_for_status()
+        (blocked,) = _bookings(_page(client, android))
+        assert not blocked["actions"]
+        _post(client, android, blocked, "booking_check", 409)
+        assert len(kat.dials) == 1
+
+
+@pytest.mark.parametrize("ending", ["declined", "answered"])
+def test_handled_checkup_stays_quiet_but_a_new_visit_can_be_offered(
+    proxy, live, monkeypatch, ending
+):
+    _, kat = live
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", _CENTER)
+    at = _next_morning()
+    with shared_client(proxy) as client:
+        _connect_kat(client, kat)
+        owner = _owner(client)
+        meeting, _, saved = put_event(client, owner, "발표", at - timedelta(minutes=10))
+        _, plan, _ = _checkup_plan(client, owner, at)
+
+        def submit(when=at):
+            reply = client.post(
+                "/api/notifications", headers=owner, json=_checkup_sms(client, owner, when)
+            )
+            return reply.raise_for_status().json()["proposal_ids"]
+
+        (pid,) = submit()
+        (offer,) = _bookings(_page(client, owner))
+        _post(client, owner, offer, "booking_check")
+        approval = _wait(client, owner, "booking_inquire_only")
+        if ending == "declined":
+            _post(client, owner, approval, "booking_decline")
+        else:
+            path, dial = _dial_inquiry(client, owner, kat, approval)
+            operation = dial["inputs"]["operationId"]
+            kat.state = "COMPLETED"
+            report = {
+                "operationId": operation,
+                "outcome": "ANSWERED",
+                "alternatives": [_korean(plan["inquiry"]["windows"][0]["start"])],
+            }
+            client.post(
+                "/kat/result", headers=sample_report(operation)[0], json=report
+            ).raise_for_status()
+            _outcome(client, path, owner | {BOOKING_HEADER: "2"}, "ANSWERED")
+
+        assert not submit()  # 이미 처리한 같은 충돌
+        client.delete(
+            meeting, headers=owner, params={"revision": saved["revision"]}
+        ).raise_for_status()
+        assert not submit()  # 겹친 일정이 사라졌다.
+        put_event(client, owner, "오전 회의", at - timedelta(minutes=10))
+        assert not submit()  # 거절하거나 이미 문의한 같은 검진에 다시 전화하도록 권하지 않는다.
+        later = at + timedelta(days=1)
+        _checkup_plan(client, owner, later)
+        put_event(client, owner, "출장", later - timedelta(minutes=10))
+        (new,) = submit(later)
+        assert new != pid
+        (fresh,) = [c for c in _bookings(_page(client, owner)) if c.get("reference_id") == new]
+        assert "출장" in fresh["message"] and _actions(fresh) == {"booking_check"}
+        put_event(client, owner, "준비", later - timedelta(minutes=25))
+        assert not submit(later)
+        assert len(kat.dials) == (ending == "answered")
+
+
+def test_checkup_approval_rechecks_ambiguity(proxy, live, monkeypatch):
+    _, kat = live
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", _CENTER)
+    at = _next_morning()
+    with shared_client(proxy) as client:
+        _connect_kat(client, kat)
+        owner = _owner(client)
+        _checkup_plan(client, owner, at)
+        put_event(client, owner, "발표", at)
+        body = _checkup_sms(client, owner, at)
+        client.post("/api/notifications", headers=owner, json=body).raise_for_status()
+        (offer,) = _bookings(_page(client, owner))
+        _post(client, owner, offer, "booking_check")
+        approval = _wait(client, owner, "booking_inquire_only")
+        _checkup_plan(client, owner, at)
+        _post(client, owner, approval, "booking_inquire_only", 409)
+        assert not kat.events
+
+
+def _wait_stage(client, owner, run_id, stage):
+    deadline = time.monotonic() + 10
+    while True:
+        page = _page(client, owner)
+        for card in _bookings(page):
+            if card.get("reference_id") == run_id and card.get("booking_stage") == stage:
+                assert not card["actions"] and page["refresh_after"] == 2
+                assert _CENTER not in str(card)
+                assert "checkup_call" not in card
+                return
+        assert time.monotonic() < deadline, page
+        time.sleep(0.1)
+
+
+@pytest.mark.parametrize(
+    ("destination", "display"),
+    [
+        ("가상 검진센터", "가상 검진센터 · 끝 0000"),
+        ("가상 검진센터 010-0000-0000", "가상 검진센터 *** · 끝 0000"),
+        ("가상 검진센터 010/0000/0000", "예약 문의처 · 끝 0000"),
+    ],
+)
+def test_checkup_inquiry_only_follows_same_call_and_never_offers_confirmation(
+    proxy, live, api, monkeypatch, destination, display
+):
+    _, kat = live
+    monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", _CENTER)
+    monkeypatch.setenv("HEARTS_KAT_CONFIRM_NUMBERS", _CENTER)
+    sent = _model(api)
+    at = _next_morning()
+    with shared_client(proxy) as client:
+        _connect_kat(client, kat)
+        name = uuid4().hex
+        owner = {"X-API-Key": issue(client, name)["api_key"]}
+        other = _owner(client)
+        _, plan, source = _checkup_plan(client, owner, at, destination=destination)
+        first, second = plan["inquiry"]["windows"]
+        put_event(client, owner, "발표", at)
+        put_event(client, owner, "다른 일정", datetime.fromisoformat(first["start"]))
+        journey = Journey(
+            client, scope_for("api", name), owner, source, TimeWindow.model_validate(second)
+        )
+        initial = journey.events()
+        body = _checkup_sms(client, owner, at)
+        receipt = client.post("/api/notifications", headers=owner, json=body).raise_for_status()
+        again = client.post("/api/notifications", headers=owner, json=body).raise_for_status()
+        assert receipt.json() == again.json()
+        (offer,) = _bookings(_page(client, owner))
+        assert not _bookings(_page(client, other))
+        assert _CENTER not in str(offer) and not sent
+        assert "checkup_call" not in offer
+        _post(client, owner, offer, "booking_check")
+        approval = _wait(client, owner, "booking_inquire_only")
+        assert _actions(approval) == {"booking_inquire_only", "booking_decline"}
+        assert "booking_stage" not in approval
+        details = " ".join(approval["details"])
+        assert approval["details"][0] == f"문의처: {display}"
+        assert details.count(_CENTER) == 1 and "개인정보" in details
+        assert "확정·변경·취소" in details and not kat.events
+        v2 = owner | {BOOKING_HEADER: "2"}
+        pending = client.get("/api/pending", headers=v2).raise_for_status()
+        assert _CENTER not in pending.text and _CENTER not in str(sent)
+        (view,) = pending.json()
+        assert view["approval"]["approval_id"] == approval["reference_id"]
+        run_id = view["approval"]["run_id"]
+        assert run_id != approval["reference_id"]
+        assert approval["checkup_call"] == {"run_id": run_id, "destination": display}
+        assert view["allowed_options"] == ["inquire_only"]
+        (window,) = view["approval"]["allowed_windows"]
+        assert _korean(window["start"]) == second["start"]
+        assert not _bookings(_page(client, other))
+        _post(client, other, approval, "booking_inquire_only", 409)
+        _post(client, owner, approval, "booking_confirm_within_limits", 409)
+        assert not kat.events
+        _post(client, owner, approval, "booking_inquire_only")
+        path = "/api/runs/" + run_id
+        _outcome(client, path, v2, "UNKNOWN")
+        _wait_stage(client, owner, run_id, "calling")
+        _post(client, owner, approval, "booking_inquire_only", 409)
+        (dial,) = kat.dials
+        assert dial["destination"] == _CENTER
+        assert second["start"] in dial["inputs"]["conditions"]
+        assert first["start"] not in dial["inputs"]["conditions"]
+        kat.state = "IN_PROGRESS"
+        _wait_stage(client, owner, run_id, "in_call")
+        kat.state = "COMPLETED"
+        _wait_stage(client, owner, run_id, "reporting")
+        operation = dial["inputs"]["operationId"]
+        report = {
+            "operationId": operation,
+            "outcome": "ANSWERED",
+            "alternatives": [second["start"]],
+        }
+        client.post(
+            "/kat/result", headers=sample_report(operation)[0], json=report
+        ).raise_for_status()
+        result = _outcome(client, path, v2, "ANSWERED")
+        (final,) = _bookings(_page(client, owner))
+        assert "booking_stage" not in final and not final["actions"]
+        assert "checkup_call" not in final and _CENTER not in str(final)
+        assert final["details"][0] == f"문의처: {display}"
+        assert final["reference_id"] == run_id and final["message"] == result["message"]
+        assert result["booking_result"]["alternatives"] == [second["start"]]
+        assert journey.cards() == [] and journey.events() == initial
+        assert len(kat.dials) == 1 and not _bookings(_page(client, other))
 
 
 def test_all_offers_stale_commands_and_decline_after_restart(proxy, live, monkeypatch):
@@ -130,6 +600,7 @@ def test_only_explicit_inquiry_dials_once_and_projects_late_result(
         (current,) = client.get("/api/pending", headers=v2).raise_for_status().json()
         approval = current["approval"]
         assert card["message"] == approval["objective"]
+        assert "checkup_call" not in card
         assert len(approval["allowed_windows"]) == 2
         assert len(sent) == (0 if route == "auto" else 2)
         details = " ".join(card["details"])
@@ -152,7 +623,7 @@ def test_only_explicit_inquiry_dials_once_and_projects_late_result(
         operation = dial["inputs"]["operationId"]
         kat.state = "COMPLETED"
         headers, _ = sample_report(operation)
-        report = {"operationId": operation, "outcome": "ANSWERED", "alternatives": [slot]}
+        report = {"operationId": operation, "outcome": "ANSWERED", "alternatives": [_korean(slot)]}
         client.post("/kat/result", headers=headers, json=report).raise_for_status()
         final = _outcome(client, path, v2, "ANSWERED")
         (result,) = _bookings(_page(client, owner))

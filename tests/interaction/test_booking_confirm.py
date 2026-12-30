@@ -3,7 +3,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import httpx
@@ -215,6 +215,28 @@ def test_each_call_accepts_only_the_report_it_was_approved_for():
             free = operation | {"outcome": "CONFIRMED", "summary": "확정했습니다."}
             assert await send(free) == 400
             assert record.report is None
+
+    _run(scenario)
+
+
+def test_inquiry_times_in_another_zone_are_returned_but_stored_ones_still_load():
+    async def scenario():
+        asked = Confirmation(inquiry=True)
+        elsewhere = asked.start.astimezone(UTC)
+        async with asked.dialled() as (record, send):
+            answer = {
+                "operationId": str(asked.action.operation_id),
+                "outcome": "ANSWERED",
+                "alternatives": [asked.start.isoformat(), elsewhere.isoformat()],
+            }
+            # 상대가 말한 오전 11시를 11:00Z로 적으면 오후 8시로 안내하게 된다.
+            assert await send(answer) == 400
+            assert record.report is None
+            assert await send(answer | {"alternatives": [asked.start.isoformat()]}) == 200
+            # 이 검사가 없던 서버가 저장한 보고가 남아 있어도 서버는 켜져야 한다.
+            record.report = record.report.model_copy(update={"alternatives": (elsewhere,)})
+            await asked.service._save(record)
+            assert (await asked.restored()).report.alternatives == (asked.start,)
 
     _run(scenario)
 

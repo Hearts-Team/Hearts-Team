@@ -1,6 +1,6 @@
 """대화에서 들은 말의 저장, 재사용, 삭제. 모델의 판단은 대본으로 대신하고 실제 모델을 호출하지 않는다.
 
-HEARTS_TEST_DATABASE_URL이 있으면 같은 시나리오를 PostgreSQL에서도 실행한다.
+memory_db로 선택하면 같은 시나리오를 PostgreSQL에서도 실행한다.
 """
 
 import asyncio
@@ -23,9 +23,9 @@ from app.memory.extraction import Extraction, extract
 from app.memory.retrieval import Selection, build_context
 from app.memory.store import MemoryStore
 from app.runtime import checkpoint, runs
+from tools.memory_lab import db
 from tools.memory_lab.request import read_memory_request
 
-DATABASE = os.getenv("HEARTS_TEST_DATABASE_URL", "")
 NOW = datetime(2026, 12, 24, 15, 0, tzinfo=SEOUL)
 BUSY = ClientError({"Error": {"Code": "ThrottlingException"}}, "Converse")
 
@@ -93,15 +93,21 @@ def task_for(owner, goal):
     return Task(task_id=uuid4(), scope=owner, source="user", goal=goal)
 
 
-@pytest.fixture(
-    params=[
-        "memory",
-        pytest.param("postgres", marks=pytest.mark.skipif(not DATABASE, reason="DB 주소 없음")),
-    ]
-)
+def use_postgres(monkeypatch):
+    url = os.getenv(db.TEST_URL, "").strip()
+    if not url:
+        pytest.skip("DB 주소 없음")
+    if state := db.disposable_state():
+        # restore_runs는 이전 시험의 실행까지 복구한다. 검증한 일회용 DB만 비운다.
+        with db.connect(state, url):
+            db.clear(url)
+    monkeypatch.setenv("RUNTIME_DATABASE_URL", url)
+
+
+@pytest.fixture(params=["memory", pytest.param("postgres", marks=pytest.mark.memory_db)])
 def reopen(request, monkeypatch):
     if request.param == "postgres":
-        monkeypatch.setenv("RUNTIME_DATABASE_URL", DATABASE)
+        use_postgres(monkeypatch)
         return checkpoint.open_storage
     storage = checkpoint.memory_storage()
 
@@ -288,9 +294,9 @@ def test_many_memories_load_in_order_and_repeats_are_stored_once(reopen):
     asyncio.run(scenario())
 
 
-@pytest.mark.skipif(not DATABASE, reason="DB 주소 없음")
+@pytest.mark.memory_db
 def test_memories_outlive_the_run_retention(monkeypatch):
-    monkeypatch.setenv("RUNTIME_DATABASE_URL", DATABASE)
+    use_postgres(monkeypatch)
     owner = scope()
 
     async def scenario():

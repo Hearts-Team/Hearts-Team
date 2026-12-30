@@ -181,7 +181,11 @@ def remembering(monkeypatch):
         live,
         said_at,
         forgot,
+        *,
+        forget_only=False,
     ):
+        # 기기 선호가 없는 일반 대화는 저장·삭제를 모두 판단한다.
+        assert not forget_only
         plan = (
             plans.pop(0) if plans else conversation.MemoryPlan(remember=[], forget=[], asked=False)
         )
