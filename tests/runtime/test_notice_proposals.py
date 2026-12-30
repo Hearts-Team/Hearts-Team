@@ -672,6 +672,10 @@ def test_a_cancelled_visit_does_not_hide_the_deadline(proxy, live, api, monkeypa
         assert shown["kind"] == "deadline_approaching" and api[1] == []
 
 
+# Android 앱이 문자에서 추려 보내는 정해진 형식.
+ANDROID = "건강검진 예약 {when}"
+
+
 def booked(at, subject="건강검진"):
     return f"{subject} 예약이 {spoken(at)}으로 확정되었습니다"
 
@@ -740,15 +744,15 @@ def test_a_booking_moved_past_the_deadline_does_not_quiet_it(proxy, live, api, m
         assert shown["kind"] == "deadline_approaching" and api[1] == []
 
 
-def hear_booking(client, api, owner, due, visit, registered):
+def hear_booking(client, api, owner, due, visit, registered, subject="건강검진"):
     """마감 안내를 받고 그 전으로 예약했다는 확정 문자를 받았다. registered면 문의처도 등록했다."""
-    device, first = _device(client, owner), reads("건강검진", deadline=due)
+    device, first = _device(client, owner), reads(subject, deadline=due)
     if registered:
         fields = {"window": None, "deadline": due.isoformat()}
         fields["inquiry"] = inquiry_at(due - timedelta(hours=1))
-        put_event(client, owner, "건강검진", due, **fields)
-    api[1].extend([first] * (not registered) + [reads("건강검진", starts=visit)])
-    for text in (f"건강검진 기한은 {spoken(due)}까지입니다", booked(visit)):
+        put_event(client, owner, subject, due, **fields)
+    api[1].extend([first] * (not registered) + [reads(subject, starts=visit)])
+    for text in (f"{subject} 기한은 {spoken(due)}까지입니다", booked(visit, subject)):
         submit(client, owner, _notice(device, text)).raise_for_status()
     assert offered(client, owner) == [] and api[1] == []
     return device
@@ -843,6 +847,7 @@ def test_a_booking_still_before_the_deadline_stays_quiet(
     [
         ("건강검진 예약이 {at}으로 확정되었습니다", "건강검진"),
         ("[가상병원] 고객님의 예약이 {at}로 변경되었습니다", "병원 예약"),
+        (ANDROID, None),
     ],
 )
 def test_a_booking_moved_on_the_day_before_brings_the_deadline_back(
@@ -860,17 +865,44 @@ def test_a_booking_moved_on_the_day_before_brings_the_deadline_back(
         assert offered(client, owner) == []
         clock += timedelta(hours=3)
         moved = due + timedelta(days=9)
-        api[1].extend([reads(subject, starts=moved), judges(), judges()])
-        body = _notice(device, text.format(at=spoken(moved)))
+        if subject:
+            api[1].append(reads(subject, starts=moved))
+        api[1].extend([judges(), judges()])
+        body = _notice(device, text.format(at=spoken(moved), when=f"{moved:%Y-%m-%d %H:%M}"))
+        if text == ANDROID:
+            body["source"] = "hearts-android-v1.messages"
         submit(client, owner, body).raise_for_status()
         review(client)
         (shown,) = offered(client, owner)
         assert shown["kind"] == "deadline_approaching"
 
 
+def test_a_cancellation_without_a_name_brings_back_every_deadline_it_may_mean(
+    proxy, live, api, monkeypatch
+):
+    """예약 두 건을 들어 둔 채 마감 전날을 조용히 넘겼다. 어느 예약인지 적지 않고 취소를 알리면 둘 다 알린다."""
+    clock = datetime.now(UTC)
+    monkeypatch.setattr(booking, "now", lambda: clock)
+    due = tomorrow(18) + timedelta(days=5)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        for subject in ("건강검진", "정기 점검"):
+            visit = due - timedelta(hours=2)
+            device = hear_booking(client, api, owner, due, visit, True, subject)
+        clock = due - timedelta(hours=26)
+        review(client)
+        assert offered(client, owner) == []
+        clock += timedelta(hours=3)
+        body = _notice(device, "[가상병원] 고객님의 예약이 취소되었습니다")
+        submit(client, owner, body).raise_for_status()
+        review(client)
+        assert len(offered(client, owner)) == 2 and api[1] == []
+
+
+@pytest.mark.parametrize("android", [False, True])
 @pytest.mark.parametrize("registered", [False, True])
 def test_an_offer_closed_by_a_booking_returns_when_it_moves_past_the_deadline(
-    proxy, live, api, registered
+    proxy, live, api, registered, android
 ):
     due, visit = tomorrow(23, 59), tomorrow(18)
     moved = visit + timedelta(days=9)
@@ -886,8 +918,11 @@ def test_an_offer_closed_by_a_booking_returns_when_it_moves_past_the_deadline(
         api[1].append(reads("건강검진", starts=visit))
         submit(client, owner, _notice(device, booked(visit))).raise_for_status()
         assert offered(client, owner) == [] and api[1] == []
-        api[1].extend([reads("건강검진", starts=moved), judges()])
         body = _notice(device, f"건강검진 예약이 {spoken(moved)}로 변경되었습니다")
+        if android:
+            body["excerpt"] = ANDROID.format(when=f"{moved:%Y-%m-%d %H:%M}")
+            body["source"] = "hearts-android-v1.messages"
+        api[1].extend([reads("건강검진", starts=moved)] * (not android) + [judges()])
         submit(client, owner, body).raise_for_status()
         (shown,) = offered(client, owner)
         assert shown["kind"] == "deadline_approaching"

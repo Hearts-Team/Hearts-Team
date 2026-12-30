@@ -760,6 +760,19 @@ class Booking:
         first = min(found, key=lambda facts: facts.deadline, default=None)
         return first and first.model_copy(update={"starts_at": None})
 
+    async def _left_over(
+        self, owner: Scope, notice: IncomingNotification, moved: Receipt
+    ) -> tuple[Receipt, ...]:
+        """예약을 마감 뒤로 옮겼으면(moved) 그 마감은 남은 일이다. 앞의 제안은 예약을 들었을 때 닫았을 수 있다."""
+        due, visit = await self._reopened(owner, notice), moved.periods.facts
+        if due is None or visit is None or visit.starts_at < due.deadline:
+            return ()
+        if not _rebooks(moved) and not _visits(visit.subject, due.subject):
+            return ()
+        number = uuid5(moved.event_id, "deadline")
+        left = _reading(number, moved.digest, notice.occurred_at, due, rebook=True)
+        return (left.model_copy(update={"notification_id": moved.notification_id}),)
+
     async def _close_stale(self, owner: Scope, about: Receipt) -> None:
         """일정이 바뀌어 숨은 제안을 닫는다. 남겨 두면 답할 수 없으면서 같은 일의 다음 문자까지 막는다.
 
@@ -1123,7 +1136,12 @@ class Booking:
             read = _reading(nid, digest, notice.occurred_at, facts, booked=bool(facts.starts_at))
             # 검진 예약의 원본·문의처·빈 시간이 불분명하면 새 일정을 만들거나 번호를 묻지 않는다. 그 전에 가기로
             # 했다는 것만 남겨 검진 마감을 재촉하지 않는다.
-            return (read.model_copy(update={"review_at": None}) if checkup else read,)
+            if checkup:
+                read = read.model_copy(update={"review_at": None})
+            known = await asyncio.to_thread(self.store.known, owner)
+            if facts.starts_at and any(_tells_again(facts, one) for one in known):
+                return read, *await self._left_over(owner, notice, read)
+            return (read,)
 
         items, unsure = [], []
         # 광고나 취소를 알리는 글에 이름이 있다고 그 일정이 겹친다고 알리지 않는다. 취소하면서 새 시각을
@@ -1170,18 +1188,14 @@ class Booking:
         rebook = rebook or read is Unread.CANCELLED
         if facts is None:
             rebook = rebook or lost or any(_tells_another_day(notice, one) for one in known)
+            facts = await self._reopened(owner, notice) if rebook else None
         elif shifted and not again:
             rebook = rebook or called or not starts
-        due = await self._reopened(owner, notice) if rebook or again or shifted else None
         booked, occurred = again or says_booked(notice.excerpt), notice.occurred_at
-        found = _reading(nid, digest, occurred, facts or due, rebook=rebook, booked=booked)
-        if not starts or not due or starts < due.deadline:
-            return (found,)
-        if not rebook and not _visits(facts.subject, due.subject):
-            return (found,)
-        # 마감 뒤로 옮겼으면 그 마감은 남은 일이다. 앞의 제안은 예약을 들었을 때 닫았을 수 있어 따로 다시 본다.
-        left = _reading(uuid5(nid, "deadline"), digest, occurred, due, rebook=True)
-        return found, left.model_copy(update={"notification_id": nid})
+        found = _reading(nid, digest, occurred, facts, rebook=rebook, booked=booked)
+        if starts and (rebook or again or shifted):
+            return found, *await self._left_over(owner, notice, found)
+        return (found,)
 
     async def receive(
         self,
