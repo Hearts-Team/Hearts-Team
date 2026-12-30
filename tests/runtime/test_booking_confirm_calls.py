@@ -18,6 +18,7 @@ from app.integration.connectors.kat import KatClient
 from app.interaction import phone
 from app.interaction.inquiry import InquiryResources
 from app.memory.idempotency import PersistentOperationStore
+from app.runtime.check_execution import CheckExecution
 from app.runtime.router import BOOKING_HEADER
 from tests.interaction.test_phone import sample_report
 
@@ -187,12 +188,6 @@ def _finish(api):
     api[1].append(response(message("확정 결과를 기다립니다.")))
 
 
-def _move(api, slot):
-    # 확정 보고를 읽은 모델이 일정 반영을 요청하고 결과를 정리한다.
-    api[1].append(response(call("update_booking_calendar", start=slot["start"], end=slot["end"])))
-    _finish(api)
-
-
 @pytest.mark.parametrize("deadline", [False, True], ids=["reschedule", "new-booking"])
 def test_listed_number_is_confirmed_once_and_reported_back(
     proxy, live, kat, api, listed, route, deadline
@@ -224,7 +219,6 @@ def test_listed_number_is_confirmed_once_and_reported_back(
             assert "30분 전체가 허용 시간 안에 들면" in approval["objective"]
             assert "기존 예약 시각을 알립니다" in approval["objective"]
             assert "변경이 확인되면 기존 일정 한 건도 옮깁니다." in approval["objective"]
-            _move(api, window)
 
         assert visit.approve().status_code == 200
         visit.dialled(kat)
@@ -272,10 +266,8 @@ def test_listed_number_is_confirmed_once_and_reported_back(
             assert booked["calendar"] == "updated"
             assert booked["summary"].endswith("Hearts 일정에도 같은 시간으로 표시돼요.")
             assert visit.moved_to(window)
-        assert "도예" not in json.dumps(api[0], ensure_ascii=False)
-        if deadline:
-            # 옮길 일정이 없으면 남은 판단도 없다. 확정한 시각을 모델에 보내지 않는다.
-            assert not api[0]
+        # 일정도 서버가 확인한 시각으로 옮겨 남은 판단이 없다. 확정한 시각을 모델에 보내지 않는다.
+        assert not api[0]
         client.portal.call(until, lambda: sink.messages.count(("result", visit.path[10:])) >= 1)
 
         # 확정한 일은 다시 제안하지 않고 다시 전화하지도 않는다.
@@ -297,6 +289,63 @@ def test_listed_number_is_confirmed_once_and_reported_back(
         (activity,) = items
         assert activity["status"] == "completed"
         assert {action["outcome"] for action in activity["actions"]} == {"succeeded"}
+
+
+@pytest.mark.parametrize("answer", ["down", "only-text", "other-time"])
+def test_confirmed_change_moves_the_entry_whatever_the_model_would_answer(
+    proxy, kat, api, listed, answer
+):
+    """예약만 옮겨지고 일정이 옛 시각에 남지 않는다. 승인한 시각으로 확정됐는지는 서버가 이미 안다."""
+    with shared_client(proxy) as client:
+        visit = Visit(client)
+        slot, other = visit.view["approval"]["allowed_windows"]
+        reply = {
+            "down": {"status_code": 500, "json": {"error": {"message": "장애"}}},
+            "only-text": response(message("예약을 옮겼습니다.")),
+            "other-time": response(call("update_booking_calendar", **other)),
+        }[answer]
+        api[1].extend([reply] * 4)
+        visit.approve().raise_for_status()
+        visit.dialled(kat)
+        assert visit.report(kat) == 200
+        done = visit.outcome("CONFIRMED")
+        assert done["status"] == "completed", done["message"]
+        assert done["booking_result"]["calendar"] == "updated"
+        assert visit.moved_to(slot) and len(kat.dials) == 1
+
+
+@pytest.mark.parametrize("saved", ["execute_one", "propose"], ids=["confirmed", "requested"])
+def test_restart_before_the_write_still_moves_the_entry_once(
+    proxy, kat, api, listed, monkeypatch, saved
+):
+    """확정이나 일정 요청까지 저장하고 서버가 바뀌었다. 다음 서버가 다시 전화하지 않고 이어서 한 번 옮긴다."""
+    step, write = getattr(CheckExecution, saved), InquiryResources.update_guarded
+    reached, writes = [], []
+
+    async def stuck(self, *args):
+        await step(self, *args)
+        reached.append(saved)
+        await asyncio.Event().wait()
+
+    async def counted(self, action, **kwargs):
+        writes.append(action.operation_id)
+        return await write(self, action, **kwargs)
+
+    monkeypatch.setattr(InquiryResources, "update_guarded", counted)
+    with monkeypatch.context() as patch, shared_client(proxy) as client:
+        patch.setattr(CheckExecution, saved, stuck)
+        visit = Visit(client)
+        visit.approve().raise_for_status()
+        visit.dialled(kat)
+        assert visit.report(kat) == 200
+        client.portal.call(until, lambda: bool(reached))
+        assert not writes
+    with shared_client(proxy) as client:
+        visit.client = client
+        done = visit.outcome("CONFIRMED")
+        assert done["status"] == "completed", done["message"]
+        assert visit.moved_to(visit.view["approval"]["allowed_windows"][0])
+        assert len(writes) == len(kat.dials) == 1
 
 
 def test_confirmation_outside_the_approval_is_kept_but_not_told_as_done(proxy, kat, api, listed):
@@ -579,7 +628,6 @@ def test_restart_after_the_write_checks_the_entry_instead_of_writing_again(
     with shared_client(proxy) as client:
         visit = Visit(client)
         slot = visit.view["approval"]["allowed_windows"][0]
-        _move(api, slot)
         visit.approve().raise_for_status()
         visit.dialled(kat)
         assert visit.report(kat) == 200
@@ -605,7 +653,6 @@ def test_store_failure_still_ends_with_a_result(
     with shared_client(proxy) as client:
         visit = Visit(client)
         slot = visit.view["approval"]["allowed_windows"][0]
-        _move(api, slot)
         visit.approve().raise_for_status()
         visit.dialled(kat)
         assert visit.report(kat) == 200
@@ -619,23 +666,27 @@ def test_store_failure_still_ends_with_a_result(
         assert len(kat.dials) == 1
 
 
-def test_entry_edited_during_the_call_is_left_alone(proxy, kat, api, listed):
+@pytest.mark.parametrize("change", ["edited", "taken"])
+def test_change_by_the_user_during_the_call_is_left_alone(proxy, kat, api, listed, change):
+    """통화하는 동안 본인이 일정을 고쳤거나 확정된 시각에 새 약속을 적었다. 서버가 덮어쓰지 않는다."""
     with shared_client(proxy) as client:
         visit = Visit(client)
-        _move(api, visit.view["approval"]["allowed_windows"][0])
         visit.approve().raise_for_status()
         visit.dialled(kat)
-        change = visit.plan | {
-            "title": "직접 고친 수업",
-            "expected_revision": visit.saved["revision"],
-        }
-        edited = client.put(visit.uri, headers=visit.owner, json=change).raise_for_status().json()
+        if change == "edited":
+            uri, body = visit.uri, visit.plan | {"expected_revision": visit.saved["revision"]}
+        else:
+            uri = f"/api/calendar/events/{uuid4()}"
+            body = {"window": visit.view["approval"]["allowed_windows"][0]}
+        body = body | {"title": "직접 적은 일정"}
+        client.put(uri, headers=visit.owner, json=body).raise_for_status()
+        kept = visit.entry()
         assert visit.report(kat) == 200
         done = visit.outcome("CONFIRMED")
         assert done["status"] == "partial_failed"
         assert done["booking_result"]["calendar"] == "failed"
         assert done["message"].endswith("캘린더 수정 요청을 보내지 않았어요.")
-        assert visit.entry() == edited and len(kat.dials) == 1
+        assert visit.entry() == kept and len(kat.dials) == 1
 
 
 @pytest.mark.parametrize(
@@ -698,9 +749,9 @@ def test_bedrock_reads_the_offer_the_server_made(proxy, kat, listed, aws_client,
         visit.approve().raise_for_status()
         _calling(client, visit.path, visit.owner)
         converse.assert_not_called()
-        assert visit.report(kat) == 200
-        # 모델이 일정을 옮기지 않았으므로 확정만 알린다. 한 번 더 물어도 같은 호출 기록을 쓴다.
-        assert visit.outcome("CONFIRMED")["status"] == "partial_failed"
+        # 변경이 거절되면 옮길 일정이 없다. 마무리는 모델에 맡기며, 이때 앞의 호출 기록을 함께 보낸다.
+        assert visit.report(kat, outcome="DECLINED", start="") == 200
+        assert visit.outcome("DECLINED")["status"] == "failed"
         blocks = [b for m in converse.call_args.kwargs["messages"] for b in m["content"]]
         used = [b["toolUse"]["name"] for b in blocks if "toolUse" in b]
         assert used == ["inspect_booking", "check_availability", "propose_booking"]
