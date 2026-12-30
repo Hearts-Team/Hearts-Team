@@ -301,7 +301,8 @@ def test_a_reported_booking_is_not_made_again_even_if_the_call_says_unanswered(
 ):
     """통화 상태와 어긋나는 확정 보고가 왔다. 이미 예약됐을 수 있어 확정 전화를 다시 걸지 않는다."""
     with shared_client(proxy) as client:
-        visit = Visit(client, TITLE, deadline=True)
+        # 문의만 남았을 때 모델에 묻지 않고 승인 화면을 여는 것은 희망 시간이 하나일 때다.
+        visit = Visit(client, TITLE, deadline=True, single=True)
         visit.approve().raise_for_status()
         _calling(client, visit.path, visit.owner)
         if not late:
