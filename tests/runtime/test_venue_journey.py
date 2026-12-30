@@ -99,9 +99,12 @@ def test_short_appointment_considers_visit_evidence_before_any_chat(event, api, 
         assert not replies and not client.get(DATA).json()["reservations"]
 
 
-@pytest.mark.parametrize("hour,minute,following,alert", [(12, 30, 14, False), (13, 0, 15, True)])
+@pytest.mark.parametrize(
+    "hour,minute,following,alert,early_check",
+    [(12, 30, 14, False, True), (13, 0, 15, True, False)],
+)
 def test_daily_dinner_choice_to_two_approved_visits_and_calendar(
-    event, api, use_calendar, hour, minute, following, alert, proxy, engine
+    event, api, use_calendar, hour, minute, following, alert, early_check, proxy, engine
 ):
     event = event.model_copy(update={"title": "데이트 · 둘이 점심 한 시간"})
     use_calendar(event)
@@ -117,10 +120,12 @@ def test_daily_dinner_choice_to_two_approved_visits_and_calendar(
         service = client.app_state["memory_proposals"]
         service.clock = lambda: at
         send(client, "first", at)
-        # 먼저 제안하기가 켜진 앱은 선택 직후에도 조회한다. 이때는 모델이 보류한다.
-        replies.append(tool("ProposalChoice", **NONE.model_dump(mode="json")))
-        assert proposals(client) == []
-        assert len(sent) == 1
+        if early_check:
+            # 답만 저장했을 때 모델이 보류해도 앱이 받을 제안이 있다.
+            replies.append(tool("ProposalChoice", **NONE.model_dump(mode="json")))
+            (initial,) = proposals(client)
+            assert not initial["memory_ids"] and len(sent) == 1
+            assert event.title not in initial["message"] + initial["request"]
         reason = "익숙한 메뉴를 먹으면 편해요"
         request = body("first", at) | {"request_id": str(uuid4())}
         replies.append(tool("Judgement", about_user=True, sensitive=False))
@@ -131,23 +136,27 @@ def test_daily_dinner_choice_to_two_approved_visits_and_calendar(
         assert "늘 가던 단골집" in memory["text"] and reason in memory["text"]
 
         # D2. 제안 모델은 취향과 사흘 뒤 일정을 받지만 매장과 시간은 아직 정하지 않는다.
-        page = client.get("/runs/proposals").raise_for_status().json()
-        assert page == {"checking": False, "items": [], "retry_after_seconds": 1}
-        service.clock = lambda: at + timedelta(seconds=page["retry_after_seconds"])
-        choice = offer(
-            [1],
-            [1],
-            message="데이트 때 가실 단골 식당의 빈자리를 알아볼까요?",
-            request=f"{event.window.start:%m월 %d일} 데이트에 둘이 한 시간 식사할 단골집을 알아봐 줘.",
-        )
-        replies.append(tool("ProposalChoice", **choice.model_dump(mode="json")))
-        (proposal,) = proposals(client)
-        context = json.dumps(sent[-1]["input"], ensure_ascii=False)
-        assert memory["text"] in context and event.title in context
+        if early_check:
+            (proposal,) = proposals(client)
+            assert proposal == initial and len(sent) == 2
+            context = json.dumps(sent[0]["input"], ensure_ascii=False)
+            assert "늘 가던 단골집" in context and reason not in context
+        else:
+            choice = offer(
+                [1],
+                [1],
+                message="데이트 때 가실 단골 식당의 빈자리를 알아볼까요?",
+                request=f"{event.window.start:%m월 %d일} 데이트에 둘이 한 시간 식사할 단골집을 알아봐 줘.",
+            )
+            replies.append(tool("ProposalChoice", **choice.model_dump(mode="json")))
+            (proposal,) = proposals(client)
+            context = json.dumps(sent[-1]["input"], ensure_ascii=False)
+            assert memory["text"] in context
+            assert proposal["memory_ids"] == [memory["memory_id"]]
+            assert proposal["message"] == choice.message and proposal["request"] == choice.request
+        assert event.title in context
         assert "중식당 12:00~15:00 재방문" in context
         assert "여울반점" not in context and "모퉁이 보드게임" not in context
-        assert proposal["memory_ids"] == [memory["memory_id"]]
-        assert proposal["message"] == choice.message
         assert client.get(DATA).raise_for_status().json()["reservations"] == []
 
         # D3. reserve는 수락 후 ask_user 선택과 별도 승인 사이에 장부가 비었는지도 검사한다.
@@ -166,7 +175,7 @@ def test_daily_dinner_choice_to_two_approved_visits_and_calendar(
             answer=suggestion,
         )
         context = json.dumps(sent[accepted]["input"], ensure_ascii=False)
-        assert choice.request in context and memory["text"] in context
+        assert proposal["request"] in context and memory["text"] in context
         assert "인원과 이용 시간을 추측하지 않는다" in context
         assert "사용자가 고르는 단계가 필수" in context
         tools = {t["name"]: t for t in sent[accepted]["tools"]}
@@ -233,7 +242,7 @@ def test_daily_dinner_choice_to_two_approved_visits_and_calendar(
         )
         context = json.dumps(sent[follow_up]["input"], ensure_ascii=False)
         assert label in context and event_ref(ref) in context and "두 시간으로 해줘." in context
-        assert choice.request not in context and suggestion not in context
+        assert proposal["request"] not in context and suggestion not in context
         assert f"내일은 {tomorrow}" in context
         assert "추가 채팅을 기다리지 말고" in context
         receipt = json.loads(outputs(sent[-2])[-1])["data"]

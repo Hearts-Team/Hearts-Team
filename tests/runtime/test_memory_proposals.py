@@ -853,10 +853,16 @@ def test_a_run_started_before_a_lost_save_is_found_again(lab, monkeypatch):
     asyncio.run(scenario())
 
 
-def test_an_accept_that_was_never_confirmed_does_not_run_again(lab, monkeypatch):
+@pytest.mark.parametrize("demo", [False, True])
+def test_an_accept_that_was_never_confirmed_does_not_run_again(lab, monkeypatch, demo):
     async def scenario():
-        async with lab(offer([1])) as one:
-            await one.remember(said("금요일마다 모임이 있어"))
+        async with lab(NONE if demo else offer([1])) as one:
+            if demo:
+                await one.remember(preference())
+                one.events = [appointment("외출", NOW + timedelta(hours=1))]
+                await Book(one.storage, one.scope).seed(FixtureRequest(request_id=uuid4()), NOW)
+            else:
+                await one.remember(said("금요일마다 모임이 있어"))
             (item,) = await one.check()
             save, started = one.service._save, []
 
@@ -875,10 +881,12 @@ def test_an_accept_that_was_never_confirmed_does_not_run_again(lab, monkeypatch)
                     await one.service.accept(one.scope, item.proposal_id, start)
         # 그 실행은 이미 끝나 기록이 지워졌다.
         async with lab(storage=one.storage, scope=one.scope) as again:
+            again.events = one.events
             await again.erased()
             with pytest.raises(ProposalClosed):
                 await again.service.accept(again.scope, item.proposal_id, start)
-            assert started == [REQUEST]
+            assert await again.read() == (False, ())
+            assert not again.model.sent and started == [item.draft.request]
 
     asyncio.run(scenario())
 
@@ -1612,6 +1620,199 @@ def test_only_active_regular_venue_ledgers_get_a_short_interval(lab, mode):
             one.now += timedelta(seconds=59)
             assert await one.check() == ()
             assert len(one.model.sent) == 2
+
+    asyncio.run(scenario())
+
+
+def preference(text="숲길이 좋아"):
+    return Memory(
+        text=text, source=f"balance_game_preference:walk@{NOW.isoformat()}", about_user=True
+    )
+
+
+def test_checked_demo_recovers_one_offer_across_polls_restart_and_rounds(lab):
+    async def scenario():
+        early = appointment("비공개 모임", NOW + timedelta(hours=4))
+        events = [appointment("나중 약속", NOW + timedelta(days=2)), early]
+        async with lab() as one:
+            one.events = events
+            await one.remember(preference())
+            book = Book(one.storage, one.scope)
+            seed = FixtureRequest(request_id=uuid4())
+            await book.seed(seed, NOW)
+            # 이전 서버가 같은 자료로 보류한 상태. 다시 모델에 보내지 않는다.
+            record = ProposalRecord(scope=one.scope)
+            snapshot = await one.service._snapshot(record)
+            await one.service._save(record.model_copy(update={"checked": snapshot.digest}))
+            pages = await asyncio.gather(one.read(), one.read(), one.read())
+            (item,) = pages[0].items
+            assert all(page == (False, (item,)) for page in pages)
+            assert item.draft.schedule == {str(early.event_id): str(early.revision)}
+            assert item.draft.expires_at == early.window.start
+            assert "16:00" in item.draft.message and "16:00" in item.draft.request
+            assert not item.draft.memories and not one.model.sent
+            assert all(
+                word not in one.stored() for word in (early.title, preference().text, "여울반점")
+            )
+
+        async with lab(storage=one.storage, scope=one.scope) as again:
+            again.events = events
+            await book.seed(seed, NOW)
+            await again.rewrite(preference().text, preference("다른 답"))
+            assert await again.read() == (False, (item,))
+            await again.service.dismiss(again.scope, item.proposal_id)
+            await again.remember(said("새 기억"))
+            assert await again.read() == (False, ())
+            assert not again.model.sent
+            await book.seed(
+                FixtureRequest(request_id=uuid4(), previous_round_id=seed.request_id), NOW
+            )
+            (new,) = await again.check()
+            assert new.proposal_id != item.proposal_id
+            await again.memories.forget([await again.key("다른 답")])
+            with pytest.raises(ProposalClosed):
+                await again.service.accept(again.scope, new.proposal_id, pytest.fail)
+            assert not (await again.read()).items
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("answer", [NONE, offer([0]), offer([1]), RuntimeError("제공자 오류")])
+def test_demo_default_never_uses_rejected_output_or_clears_failure_wait(lab, answer):
+    async def scenario():
+        async with lab(answer) as one:
+            await one.remember(preference())
+            one.events = [appointment("외출", NOW + timedelta(hours=1))]
+            await Book(one.storage, one.scope).seed(FixtureRequest(request_id=uuid4()), NOW)
+            (item,) = await one.check()
+            assert not item.draft.memories
+            assert OFFER not in one.stored() and REQUEST not in one.stored()
+            record = await one.service._load(one.scope)
+            failed = isinstance(answer, Exception)
+            assert record.next_check_at == NOW + timedelta(minutes=10 if failed else 1)
+            assert bool(record.checked) != failed
+            assert len(one.model.sent) == 1
+
+    asyncio.run(scenario())
+
+
+def test_dismissing_a_memory_only_offer_does_not_hide_a_later_appointment(lab):
+    async def scenario():
+        async with lab(offer([1]), NONE) as one:
+            await one.remember(preference())
+            await Book(one.storage, one.scope).seed(FixtureRequest(request_id=uuid4()), NOW)
+            (other,) = await one.check()
+            assert not other.draft.schedule
+            await one.service.dismiss(one.scope, other.proposal_id)
+            event = appointment("산책", NOW + timedelta(hours=1))
+            one.events = [event]
+            one.now += timedelta(seconds=1)
+            (item,) = await one.check()
+            assert item.draft.schedule == {str(event.event_id): str(event.revision)}
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("phase", ["reading", "saving"])
+def test_demo_refresh_does_not_notify_after_last_answer_disappears(lab, phase):
+    async def scenario():
+        async with lab() as one:
+            await one.remember(preference())
+            one.events = [appointment("외출", NOW + timedelta(hours=1))]
+            await Book(one.storage, one.scope).seed(FixtureRequest(request_id=uuid4()), NOW)
+            record = ProposalRecord(scope=one.scope)
+            snapshot = await one.service._snapshot(record)
+            await one.service._save(record.model_copy(update={"checked": snapshot.digest}))
+            key = await one.key(preference().text)
+            original = one.service._schedule if phase == "reading" else one.service._save
+            changed = False
+
+            async def remove_answer(*args):
+                nonlocal changed
+                if not changed:
+                    changed = True
+                    await one.memories.forget([key])
+                    one.storage.evidence_changed(one.scope)
+                return await original(*args)
+
+            if phase == "reading":
+                one.service._schedule = remove_answer
+            else:
+                one.service._save = remove_answer
+            assert not (await one.read()).items and changed
+            assert await one.read() == (False, ())
+            assert not one.model.sent and not (await one.service._load(one.scope)).open
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_late_model_cannot_replace_or_repeat_the_demo_offer(lab, accepted):
+    async def scenario():
+        async with lab(offer([1], [1])) as one:
+            await one.remember(preference())
+            one.events = [appointment("외출", NOW + timedelta(hours=1))]
+            await Book(one.storage, one.scope).seed(FixtureRequest(request_id=uuid4()), NOW)
+            one.model.ready.clear()
+            assert (await one.read()).checking
+            await until(lambda: one.model.sent)
+            one.now += timedelta(seconds=2)
+            assert await one.read() == (True, ())
+            one.now += timedelta(seconds=2)
+            (item,) = (await one.read()).items
+            expected = (item,)
+            if accepted:
+
+                async def start(request):
+                    assert request == item.draft.request
+                    return uuid4()
+
+                run = await one.service.accept(one.scope, item.proposal_id, start)
+                assert await one.service.accept(one.scope, item.proposal_id, pytest.fail) == run
+                expected = ()
+            one.model.ready.set()
+            assert await one.finished() == expected
+            assert OFFER not in one.stored() and len(one.model.sent) == 1
+
+    asyncio.run(scenario())
+
+
+def test_changed_model_evidence_closes_old_offer_before_schedule_only_replacement(lab):
+    async def scenario():
+        async with lab(offer([1], [1])) as one:
+            await one.remember(preference())
+            one.events = [appointment("외출", NOW + timedelta(hours=1))]
+            await Book(one.storage, one.scope).seed(FixtureRequest(request_id=uuid4()), NOW)
+            (old,) = await one.check()
+            assert old.draft.message == OFFER
+            await one.rewrite(preference().text, preference("바뀐 답"))
+            (new,) = (await one.read()).items
+            assert new.proposal_id != old.proposal_id and not new.draft.memories
+            assert OFFER not in one.stored()
+            with pytest.raises(ProposalClosed):
+                await one.service.accept(one.scope, old.proposal_id, pytest.fail)
+            assert await one.read() == (False, (new,))
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("missing", ["other_owner", "chat_only", "past", "deadline", "handled"])
+def test_demo_default_requires_own_regular_ledger_and_free_future_appointment(lab, missing):
+    async def scenario():
+        async with lab() as one:
+            await one.remember(preference())
+            book = Book(one.storage, new_scope() if missing == "other_owner" else one.scope)
+            await book.seed(
+                FixtureRequest(request_id=uuid4(), chat_only=missing == "chat_only"), NOW
+            )
+            start = NOW if missing == "past" else NOW + timedelta(hours=1)
+            entry = appointment("산책", start)
+            if missing == "deadline":
+                entry = entry.model_copy(update={"window": None, "deadline": start})
+            if missing == "handled":
+                one.service.booked = lambda scope: [booked(entry.title, starts=start)]
+            one.events = [entry]
+            assert await one.check() == ()
 
     asyncio.run(scenario())
 

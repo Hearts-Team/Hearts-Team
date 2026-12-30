@@ -54,6 +54,8 @@ SCHEDULE_DAYS = 14
 MAX_OPEN = 3
 CHECK_INTERVAL = timedelta(seconds=60)
 VENUE_CHECK_INTERVAL = timedelta(seconds=1)
+# 앱이 두 번 더 조회할 동안은 모델의 제안을 우선한다.
+VENUE_OFFER_WAIT = timedelta(seconds=4)
 FAILURE_WAIT = timedelta(minutes=10)
 DAILY_CHECKS = 24
 CHECK_SECONDS = 60
@@ -281,7 +283,7 @@ def _taken(entry: AgendaEntry, booked: Collection[BookingRecord]) -> bool:
     return False
 
 
-def _mark(kind: Literal["memory", "schedule", "venue"], key: str) -> str:
+def _mark(kind: Literal["memory", "schedule", "venue", "venue_visit"], key: str) -> str:
     return hashlib.sha256(f"{kind}:{key}".encode()).hexdigest()
 
 
@@ -325,9 +327,43 @@ class _Snapshot:
             value.append(self.visits)
         return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
+    @property
+    def has_demo_preference(self) -> bool:
+        return (
+            self.round_id is not None
+            and not self.chat_only
+            and any(m.source.startswith("balance_game_preference:") for m in self.memories.values())
+        )
+
+    def next_visit(self, now: datetime) -> tuple[datetime, str] | None:
+        if not self.has_demo_preference:
+            return None
+        windows = (
+            (entry.window.start, key)
+            for key, entry in self.entries.items()
+            if entry.window and entry.window.start > now
+        )
+        return min(windows, default=None)
+
+    def offered(self, record: ProposalRecord) -> bool:
+        """일반 시연에서 이미 열려 있거나 사용자가 답한 회차는 다시 알리지 않는다."""
+        if not self.has_demo_preference:
+            return False
+        mark = _mark("venue_visit", str(self.round_id))
+        for item in record.items:
+            if item.state in ("accepted", "dismissed") and mark in item.evidence:
+                return True
+            # 이전 버전에서 만든 미결 제안도 있다. 회차만 같은 기억·마감 제안은 제외한다.
+            if item.draft and any(self.entries[key].window for key in item.draft.schedule):
+                return True
+        return False
+
     def supports(self, draft: Draft, *, handled: bool = False) -> bool:
         """handled면 예약 제안에서 다루는 일정도 근거로 본다."""
         if draft.round_id != self.round_id:
+            return False
+        # 기본 제안은 특정 답의 글이나 버전을 쓰지 않는다. 마지막 답을 지우면 닫는다.
+        if not draft.memories and not (self.has_demo_preference and draft.schedule):
             return False
         entries = self.entries | self.handled if handled else self.entries
         return all(
@@ -363,6 +399,8 @@ def _new_item(pick: _Pick, basis: _Snapshot, now: datetime) -> Item:
     marks += [_mark("schedule", key) for key in pick.schedule]
     if basis.round_id:
         marks.append(_mark("venue", str(basis.round_id)))
+        if basis.has_demo_preference and any(basis.entries[key].window for key in pick.schedule):
+            marks.append(_mark("venue_visit", str(basis.round_id)))
     return Item(
         proposal_id=uuid4(),
         changed_at=now,
@@ -377,6 +415,24 @@ def _new_item(pick: _Pick, basis: _Snapshot, now: datetime) -> Item:
             schedule={key: str(basis.entries[key].revision) for key in pick.schedule},
         ),
     )
+
+
+def _venue_offer(snapshot: _Snapshot, now: datetime) -> Item | None:
+    """모델이 고르지 못해도 약속 준비를 제안한다. 제목과 취향 원문은 부탁에 넣지 않는다."""
+    if not (first := snapshot.next_visit(now)):
+        return None
+    start, key = first
+    at = start.astimezone(SEOUL)
+    when = f"{korean_day(at.date())} {at:%H:%M}"
+    pick = _Pick(
+        [],
+        [key],
+        f"{when} 약속에 맞춰 갈 만한 곳을 알아볼까요?",
+        f"{when} 일정을 확인하고 내 취향과 방문 이력을 참고해 갈 만한 곳을 알아봐 줘. "
+        "필요한 조건은 물어보고 내가 직접 고를 수 있게 선택지로 보여 줘.",
+        None,
+    )
+    return _new_item(pick, snapshot, now)
 
 
 class MemoryProposals:
@@ -430,8 +486,12 @@ class MemoryProposals:
         """지금 유효한 제안을 바로 돌려준다. 확인할 것이 생겼으면 요청과 별개로 한 번 시작한다."""
         async with self._lock(scope):
             record, snapshot = await self._settle(await self._load(scope))
+            if snapshot.offered(record):
+                return ProposalList(False, record.open), None
             tools = self._tools(scope, snapshot.round_id, chat_only=snapshot.chat_only)
             if not tools or not self._needs_check(record, snapshot):
+                if tools and (listing := await self._default_offer(record, snapshot)):
+                    return listing, None
                 return ProposalList(scope in self._checks, record.open), None
 
             # 시작할지 다시 조회할지 한 시각으로 결정한다. 사이에 대기가 끝나도 둘 다 놓치지 않는다.
@@ -446,6 +506,8 @@ class MemoryProposals:
                     deadline = deadline - CHECK_INTERVAL + VENUE_CHECK_INTERVAL
                 if now < deadline:
                     wait = deadline - now
+                    if listing := await self._default_offer(record, snapshot):
+                        return listing, None
                     retry = None
                     if snapshot.round_id and wait <= CHECK_INTERVAL:
                         retry = math.ceil(wait.total_seconds())
@@ -465,6 +527,30 @@ class MemoryProposals:
                 self._check(snapshot, tools, usage_key_id, log_key_id)
             )
             return ProposalList(True, record.open), None
+
+    async def _default_offer(
+        self, record: ProposalRecord, snapshot: _Snapshot
+    ) -> ProposalList | None:
+        """조회 잠금 안에서 이전 서버의 보류와 모델 대기 중에도 같은 규칙을 적용한다."""
+        if not snapshot.has_demo_preference or len(record.open) >= MAX_OPEN:
+            return None
+        now = self.clock()
+        if record.scope in self._checks and record.next_check_at:
+            # 검토를 시작할 때 저장한 실패 대기 시각으로 경과 시간을 계산한다.
+            started = record.next_check_at - FAILURE_WAIT
+            if now < started + VENUE_OFFER_WAIT:
+                return None
+        if not (item := _venue_offer(snapshot, now)):
+            return None
+        changes = self._changes
+        record = record.model_copy(update={"items": (*record.items, item)})
+        await self._save(record)
+        if changes != self._changes or self.clock() >= item.draft.expires_at:
+            record, _ = await self._settle(record)
+            if item not in record.open:
+                return ProposalList(True, record.open)
+        decisions.info("memory_proposal outcome=default_saved")
+        return ProposalList(False, record.open)
 
     async def in_chat(
         self, scope: Scope, *, usage_key_id: UUID | None, log_key_id: UUID | None
@@ -676,7 +762,12 @@ class MemoryProposals:
 
     async def _settle(self, record: ProposalRecord) -> tuple[ProposalRecord, _Snapshot]:
         """열린 제안을 지금의 근거와 대조해 닫을 것을 닫는다. 닫으면 글을 저장소에서도 지운다."""
-        snapshot = await self._snapshot(record)
+        while True:
+            changes = self._changes
+            snapshot = await self._snapshot(record)
+            # 취향을 읽은 뒤 일정이나 장부를 기다리는 동안 답이 지워질 수 있다.
+            if changes == self._changes or not snapshot.has_demo_preference:
+                break
         now = self.clock()  # DB를 기다리는 동안에도 만료될 수 있다.
         items, checked = [], record.checked
         for item in record.items:
@@ -686,8 +777,18 @@ class MemoryProposals:
             elif run := self._started(record.scope, item.proposal_id):
                 # 실행을 시작한 뒤 수락을 저장하지 못했다.
                 items.append(item.end("accepted", now, run.id))
+            elif (
+                item.state == "accepted"
+                and item.draft.round_id
+                and item.draft.schedule
+                and (
+                    _mark("venue_visit", str(item.draft.round_id)) in item.evidence
+                    or snapshot.has_demo_preference
+                )
+            ):
+                # 실행 번호를 복구하지 못해도 사용자 수락은 남겨 새 ID로 재실행하지 않는다.
+                items.append(item.end("accepted", now))
             elif item.state == "accepted" or now >= item.draft.expires_at:
-                # accepted면 시작했는지 알 수 없다.
                 items.append(item.end("closed", now))
             elif snapshot.supports(item.draft):
                 items.append(item)
@@ -796,9 +897,13 @@ class MemoryProposals:
                     outcome = "expired"
                 elif not current.supports(item.draft):
                     outcome = "changed"
+                elif current.next_visit(now) and not any(
+                    current.entries[key].window for key in item.draft.schedule
+                ):
+                    outcome = "unrelated"
                 elif len(record.open) >= MAX_OPEN:
                     outcome = "full"
-                elif any(
+                elif current.offered(record) or any(
                     set(item.evidence) <= set(old.evidence)
                     for old in record.items
                     if not old.yielded
