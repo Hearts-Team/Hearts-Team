@@ -264,6 +264,58 @@ def test_the_model_chooses_which_of_several_is_the_same(service):
         assert first["source"]["facts"]["subject"] in listed
 
 
+@pytest.mark.parametrize("state", ["called", "confirmed", "missed"])
+def test_a_problem_offered_under_two_numbers_is_one_case(service, state):
+    """전화 없이 끝나 새 번호로 다시 제안한 일이다. 모델이 어느 제안을 골라도 맡긴 일을 또 알리지 않는다."""
+    judge = service(MINE)
+    first = receive(judge, message("건강검진", deadline="9 23:59"))
+    take(judge, first)
+    judge._store.release_proposal(ME, first.proposal_id)
+    now = at("8 13:00")
+    judge = service(MINE, now=now)
+    second = receive(judge, message("건강검진", deadline="9 23:59", received=now), now=now)
+    if state != "missed":
+        take(judge, second)
+    if state == "confirmed":
+        asyncio.run(judge.resolve(ME, second.proposal_id))
+    now = at("9 09:00")
+    judge = service(MINE, same(case=1), now=now)
+    later = message("국가검진", deadline="9 23:59", received=now)
+    # 답하지 않고 기간만 지났으면 아직 돕지 못한 일이다.
+    assert (receive(judge, later, now=now) is not None) == (state == "missed")
+    assert judge._model.prompts[1].count("[사건 ") == 1
+
+
+@pytest.mark.parametrize("state", ["called", "confirmed", "asked"])
+def test_entries_registered_apart_are_separate_cases(service, state):
+    """이름이 비슷해도 따로 등록한 항목은 다른 일이다. 하나를 맡겼다고 남은 하나의 마감을 놓치지 않는다."""
+    judge = service()
+
+    def offer(entry, subject, until):
+        fields = {"source": "notification", "resource_id": entry, "revision": "r1"}
+        one = message(subject, deadline="9 23:59", **fields)
+        return asyncio.run(judge.evaluate_calendar(one, None, until=at(until)))
+
+    spouse = offer("spouse", "배우자 건강검진", "8 12:00")
+    own = offer("own", "건강검진", "8 13:00")
+    take(judge, own)
+    if state == "confirmed":
+        asyncio.run(judge.resolve(ME, own.proposal_id))
+    if state == "asked":
+        # 둘 다 전화 없이 끝난 뒤 글만 읽고 다시 물었다. 어느 항목의 일인지 모르므로 둘을 잇지 않는다.
+        take(judge, spouse)
+        for one in (spouse, own):
+            judge._store.release_proposal(ME, one.proposal_id)
+        number = uuid4()
+        fields = {"event_id": number, "resource_id": str(number)}
+        assert receive(service(MINE), message("건강검진", deadline="9 23:59", **fields))
+    now = at("8 14:00")
+    judge = service(MINE, same(case=1), now=now)
+    later = message("배우자 국가검진", deadline="9 23:59", received=now)
+    assert receive(judge, later, now=now)
+    assert judge._model.prompts[1].count("[사건 ") == (3 if state == "asked" else 2)
+
+
 def test_a_visit_and_a_deadline_at_the_same_time_are_different(service):
     assert receive(service(), message("가상 자격시험", "9 15:00"))
     assert receive(service(MINE), message("가상 자격시험", deadline="9 15:00"))

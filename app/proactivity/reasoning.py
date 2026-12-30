@@ -715,9 +715,17 @@ class Proposals:
         ]
         if named or not problems:
             return [record for records in named for record in records]
+        # 전화 없이 끝나 새 번호로 다시 제안한 일은 묶음이 둘이다. 이름이 통하면 한 사건으로 묻는다. 따로 물으면
+        # 모델이 맞게 답하고도 앞 묶음을 골라, 이미 확정했거나 맡긴 일을 또 제안한다.
+        cases: list[list[ProposalRecord]] = []
+        for records in problems.values():
+            joined = [c for c in cases if any(_named_alike(a, b) for a in c for b in records)]
+            # 따로 등록한 '배우자 건강검진'과 '건강검진'은 다른 일이다. 합치면 하나만 맡겨도 남은 마감을 놓친다.
+            if len(_entry_ids(sum(joined, records))) > 1:
+                joined = [c for c in joined if _entry_ids(c) == _entry_ids(records)]
+            cases = [c for c in cases if c not in joined] + [sum(joined, []) + records]
         candidates = [
-            Candidate(problem_id, [_entry(record) for record in records])
-            for problem_id, records in problems.items()
+            Candidate(case[0].problem_id, [_entry(record) for record in case]) for case in cases
         ]
         asking = match(
             _entry(draft), candidates, self._model, self._sleep, role=ModelRole.NOTICE_READ
@@ -725,7 +733,7 @@ class Proposals:
         answer = await _in_time(asking)
         if isinstance(answer, UnknownReason) or answer.verdict != "same":
             return []
-        return problems[candidates[answer.case - 1].case_id]
+        return cases[answer.case - 1]
 
 
 def _same_plan(record: ProposalRecord, draft: ProposalRecord) -> bool:
@@ -751,6 +759,11 @@ def _same_entry(record: ProposalRecord, draft: ProposalRecord) -> bool:
     return record.source is not None and all(
         getattr(record.source, name) == getattr(draft.source, name) for name in names
     )
+
+
+def _entry_ids(records: list[ProposalRecord]) -> set[str]:
+    """제안의 근거로 삼은, 직접 등록한 항목들의 번호. 글만으로 만든 제안에는 항목이 없다."""
+    return {r.source.resource_id for r in records if r.source.resource_id != str(r.saved.event_id)}
 
 
 def _named_alike(a: ProposalRecord, b: ProposalRecord) -> bool:
