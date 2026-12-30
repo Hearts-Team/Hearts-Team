@@ -17,12 +17,13 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.contracts import Scope
+from app.contracts.files import FileSupport
 from app.contracts.interfaces import WidgetProvider
 from app.contracts.mobile_use import MobileConfig
 from app.core.config import (
@@ -53,7 +54,8 @@ from app.core.key_usage import usage_id
 from app.core.logging import log_key_id
 from app.core.playground_sessions import PlaygroundSessions
 from app.core.server_logging import protect_server_logs
-from app.developer_openapi import SCHEMA_PATH, Config, developer_schema
+from app.developer_openapi import SCHEMA_PATH, developer_schema
+from app.developer_openapi import Config as ServerConfig
 from app.integration import google_login, social_login
 from app.integration.connectors import schedule
 from app.integration.connectors import search as search_provider
@@ -68,7 +70,7 @@ from app.memory import conversation
 from app.memory.router import router as memory_router
 from app.proactivity.memory_proposals import MemoryProposals
 from app.proactivity.router import router as proposal_router
-from app.runtime import mobile
+from app.runtime import file_api, mobile
 from app.runtime.check_requests import CheckProviders
 from app.runtime.checkpoint import RuntimeStore
 from app.runtime.clarification import QUESTION_RULES, ask_user
@@ -79,6 +81,12 @@ from app.runtime.router import check_router, lifespan, mobile_router, router
 WEB = Path(__file__).with_name("web")
 SCOPES = UUID("7d0f5c1e-5a0b-4f0e-9b57-3c1d6d1f2a84")
 PUBLIC_ASSETS = {"/style.css", "/heart.svg", "/mascot.svg", "/login.js", "/playground.js"}
+
+
+class Config(ServerConfig):
+    attachments: FileSupport | None = Field(
+        default=None, description="채팅에 파일을 첨부할 수 있는 한도. null이면 보낼 수 없습니다."
+    )
 
 
 class WebConfig(Config):
@@ -195,6 +203,8 @@ def install_playground(
             return JSONResponse(
                 {"detail": "일정·알림·제안 또는 기기 입력을 확인하세요."}, status_code=422
             )
+        if request.url.path.startswith(file_api.UPLOAD_PATHS):
+            return JSONResponse({"detail": "첨부 파일의 번호를 확인하세요."}, status_code=422)
         if request.url.path.startswith(("/runs/memory", "/api/runs/memory")):
             # 기본 응답에는 사용자가 쓴 글이 들어간다.
             return JSONResponse(
@@ -279,6 +289,12 @@ def install_playground(
         )
         request.state.scope = scope_for(*identity)
         path = request.url.path
+        # 첨부는 본문을 읽기 전에 알린 크기로 거절한다. 실제 크기는 라우터가 읽으면서 다시 확인한다.
+        if request.method == "POST" and path in file_api.UPLOAD_PATHS:
+            if refusal := file_api.refused_size(request):
+                status, detail = refusal
+                return JSONResponse({"detail": detail}, status_code=status)
+            return await call_next(request)
         mobile_body = request.method == "POST" and (
             path.endswith(("/mobile", "/steer", "/mobile-route", "/shopping-step"))
             or "x-mobile-token" in request.headers
@@ -378,6 +394,7 @@ def install_playground(
             )
             if mobile.enabled(request)
             else None,
+            "attachments": file_api.support(request),
             "browser": {
                 "max_steps": MAX_BROWSER_STEPS,
                 "max_model_calls": MAX_BROWSER_MODEL_CALLS,
@@ -398,6 +415,7 @@ def install_playground(
         )(personal_usage)
     endpoints.include_router(memory_router)
     endpoints.include_router(proposal_router)
+    endpoints.include_router(file_api.router)
     endpoints.include_router(router)
 
     # 두 경로가 동일한 실행 개수 제한과 종료 처리를 공유한다.
