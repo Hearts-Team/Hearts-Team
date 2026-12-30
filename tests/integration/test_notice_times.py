@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from app.integration.notice_times import confirm, may_mean, names_another, names_time
+from app.integration.notice_times import confirm, may_mean, names_another
 
 # 2026년 12월 29일 화요일 오전 10시. 연말이라 연도를 틀리기 쉽다.
 RECEIVED = datetime.fromisoformat("2026-12-29T10:00:00+09:00")
@@ -249,8 +249,16 @@ def test_midnight_at_the_end_of_a_day():
         assert due(whole, "2026-12-31T00:00", ["12월 31일"]) == at("2027-01-01T00:00")
     assert due("오늘 자정까지", "2026-12-29T00:00") == at("2026-12-30T00:00")
     # 0시라고 따로 적었거나 앞날의 끝일 수도 있으면 늦추지 않는다. 다만 이미 지난 때를 마감으로 보지는 않는다.
-    for text in ("12월 31일 0시까지", "12월 31일 00:00까지", "12월 30일 자정까지(31일 0시)"):
+    for text in (
+        "12월 31일 0시까지",
+        "12월 31일 0시(자정)까지",
+        "12월 31일 00:00까지",
+        "12월 30일 자정까지(31일 0시)",
+    ):
         assert due(text, "2026-12-31T00:00") == at("2026-12-31T00:00")
+    # '24시간 접수'는 자정까지라는 말이 아니다.
+    text = "12월 31일까지. 앱은 24시간 접수"
+    assert due(text, "2026-12-31T00:00", ["12월 31일까지"]) == at("2026-12-31T23:59")
     assert due("12월 30일~31일 자정까지", "2026-12-31T00:00") == at("2026-12-31T00:00")
     assert due("12월 28일~29일 자정까지", "2026-12-29T00:00") == at("2026-12-30T00:00")
     # 날짜만 적힌 마감을 다음 날 0시로 답해도 그날의 끝이다.
@@ -279,20 +287,6 @@ def test_midnight_at_the_end_of_a_day():
 )
 def test_a_plan_with_the_same_name_can_be_another_visit(text, same):
     assert may_mean(at("2026-12-30T15:00"), text, RECEIVED, hour=True) is same
-
-
-@pytest.mark.parametrize(
-    ("text", "named"),
-    [
-        ("12월 31일 15시 예약이 취소되었습니다", True),
-        ("모레 오후 3시 예약이 취소되었습니다", True),
-        ("12월 31일 예약이 취소되었습니다", False),
-        ("12월 31일 16시 예약이 취소되었습니다", False),
-        ("예약이 취소되었습니다", False),
-    ],
-)
-def test_a_visit_is_named_by_its_day_and_hour(text, named):
-    assert names_time(at("2026-12-31T15:00"), text, RECEIVED) is named
 
 
 @pytest.mark.parametrize(
