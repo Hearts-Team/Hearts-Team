@@ -95,3 +95,17 @@ def test_no_routes_without_configuration(proxy, engine, monkeypatch):
     with shared_client(proxy) as client:
         for name in ("apple", "kakao"):
             assert client.post(f"/api/auth/{name}/nonce").status_code in (401, 404)
+
+
+def test_single_apple_audience_during_app_migration(proxy, engine, monkeypatch):
+    monkeypatch.setenv("HEARTS_APPLE_CLIENT_ID", "test-apple, next-app")
+    monkeypatch.setattr(social_login, "signing_key", lambda provider: lambda t: SIGNER.public_key())
+    with shared_client(proxy) as client:
+        old = sign_in(client, social_login.APPLE)
+        new = sign_in(client, social_login.APPLE, aud="next-app")
+        assert old["developer"] == new["developer"]
+        path = "/api/auth/apple"
+        nonce = client.post(path + "/nonce").json()["nonce"]
+        for aud in ["elsewhere", ["test-apple", "elsewhere"]]:
+            proof = token(social_login.APPLE, nonce, aud=aud)
+            assert client.post(path, json={"id_token": proof}).status_code == 401
