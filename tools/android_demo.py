@@ -355,7 +355,9 @@ async def remote_checks(
     ) as client:
         config = mobile_use = None
         try:
-            response = await client.get(f"{server}/api/config", headers={"X-API-Key": key})
+            response = await client.get(
+                f"{server}/api/config", headers={"X-API-Key": key, "X-Hearts-Platform": "android"}
+            )
             body = response.json() if response.status_code == 200 else None
             if isinstance(body, dict):
                 # 모바일 설정이 앱과 맞지 않아도 조회 실패로 뭉뚱그리지 않고 따로 알린다.

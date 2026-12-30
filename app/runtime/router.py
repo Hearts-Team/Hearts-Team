@@ -498,7 +498,7 @@ async def begin_run(
         raise HTTPException(422, "파일은 OpenAI 모드의 텍스트 대화에만 첨부할 수 있습니다.")
     session = None
     if body.mobile is not None:
-        if not mobile.enabled(request):
+        if not mobile.enabled(request, body.mobile.platform):
             raise HTTPException(404, "모바일 탐색을 사용할 수 없습니다.")
         digest = mobile.token_digest(request)
         if not digest:
@@ -776,7 +776,7 @@ async def shopping_step(request: Request, body: ShoppingTurn) -> ShoppingAction:
 
 
 def _mobile_session(request: Request, run: Run) -> mobile.MobileSession:
-    if not run.mobile or not mobile.enabled(request):
+    if not run.mobile or not mobile.enabled(request, run.mobile.offer.platform):
         raise HTTPException(404, "모바일 실행을 찾을 수 없습니다.")
     return run.mobile
 

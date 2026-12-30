@@ -879,6 +879,7 @@ def test_nova_planner_serializes_one_tool(sdk_client, form):
 
 
 def test_mobile_planning_uses_server_bedrock_route(proxy, engine, sdk_client, monkeypatch):
+    monkeypatch.setenv("HEARTS_IPHONE_USE", "1")
     from app.runtime import mobile
 
     scene = json.loads((Path(__file__).parents[2] / "examples/mobile-use.json").read_text())
