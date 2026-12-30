@@ -65,7 +65,7 @@ Google 캘린더는 조회하지 않으므로 그쪽 일정과 겹치는지는 �
                                         서버의 Google 로그인 설정. 허용 목록에서 이메일에
                                         연결한 소유자 이름만 HEARTS_DEMO_OWNER로 받음
   HEARTS_DEMO_DATABASE_URL              그 서버가 쓰는 Runtime DB 주소. seed와 read에 필요
-  HEARTS_BOOKING_INQUIRY_NUMBERS        전화에 동의한 팀원의 번호 하나. 숫자만 적음
+  HEARTS_BOOKING_INQUIRY_NUMBERS        전화에 동의한 팀원의 번호 하나
   HEARTS_DEMO_SERVER, HEARTS_DEMO_API_KEY  check --remote에 쓰는 https 주소와 같은 소유자의 키
 
 서버 컨테이너의 DB 주소를 화면에 드러내지 않고 넘기는 예
@@ -128,14 +128,11 @@ def team_number() -> str:
     listed = os.getenv("HEARTS_BOOKING_INQUIRY_NUMBERS", "").split(",")
     numbers = [number.strip() for number in listed if number.strip()]
     try:
-        # 발신부는 정규화한 번호를 목록의 글자와 비교하므로 표기까지 같아야 한다.
-        if len(numbers) == 1 and normalize(numbers[0]) == numbers[0]:
-            return numbers[0]
+        if len(numbers) == 1:
+            return normalize(numbers[0])
     except ValueError:
         pass
-    raise DemoError(
-        "HEARTS_BOOKING_INQUIRY_NUMBERS에 동의한 팀원의 국내 번호 하나를 숫자로만 지정하세요."
-    )
+    raise DemoError("HEARTS_BOOKING_INQUIRY_NUMBERS에 동의한 팀원의 국내 번호 하나를 지정하세요.")
 
 
 def start_day(value: date | None, today: date) -> date:
