@@ -766,6 +766,7 @@ class Booking:
                     raise HTTPException(409, _CHANGED)
                 async with Agenda.edit(self.storage.store, owner) as agenda:
                     new = await self._enroll(agenda, source, receipt, facts, body, digest)
+                    await self._check_held(agenda, owner, row, new, body.inquiry.phone_number)
                 self.storage.evidence_changed(owner)
                 saved = await asyncio.to_thread(self.store.receive, owner, source, (new,))
             (saved,) = saved
@@ -779,6 +780,27 @@ class Booking:
                 # 끝나는 시각을 알고 보니 겹치지 않는다. 나중에 정말 겹치면 다시 알린다.
                 raise HTTPException(409, "겹치지 않아 더 도울 일이 없습니다.")
         return await self.proposals.get_proposal(owner, rows[0].proposal_id)
+
+    async def _check_held(
+        self, agenda: Agenda, owner: Scope, row, receipt: Receipt, number: str
+    ) -> None:
+        """확정도 맡길 수 있는 번호면 앞선 전화가 잡았을 수 있는 시간은 저장하기 전에 다시 고르게 한다.
+
+        그대로 저장하면 시간만 물을 수 있는데, 물은 뒤에는 이 예약으로 다시 전화하지 않아 일을 끝낼 수 없다.
+        이미 일정에 있어 제안에서 빠질 시간은 보지 않는다. 남은 시간으로는 확정까지 맡길 수 있다.
+        """
+        windows = receipt.periods.windows
+        _, events = await agenda.context(receipt.calendar_id, windows)
+        slots = available_windows(windows, events, now())
+        resources = self._resources(owner, row, receipt)
+        phone = KatBookingPhone(
+            self.phone, owner, resources, inquiry_numbers=frozenset({number}), now=now
+        )
+        if phone.held_by(resources.refs, slots) == "other":
+            raise HTTPException(
+                422,
+                "앞서 맡긴 전화로 잡았거나 잡을 수 있는 시간과 겹쳐요. 겹치지 않는 희망 시간을 골라 주세요.",
+            )
 
     async def _registration(self, owner: Scope, source: UUID) -> tuple[UUID, list[Receipt]]:
         """이 제안에 문의처를 더한 마지막 접수. 그것으로 만든 제안도 답 없이 끝났으면 거기에 새로 더한다."""
@@ -822,6 +844,12 @@ class Booking:
                 raise HTTPException(422, "예약이 끝나는 시각을 확인하세요.")
             window = TimeWindow(start=start, end=body.ends_at)
         try:
+            # 저장하고 나면 번호를 고칠 화면이 없고, 확인이 끝난 일은 다시 제안하지 않는다.
+            if not allowed_destination(body.inquiry.phone_number):
+                raise HTTPException(
+                    422,
+                    "지금은 이 번호로 전화할 수 없어요. 번호를 확인하거나 예약처에 직접 문의해 주세요.",
+                )
             draft = AgendaWrite(
                 title=item.title if item else facts.subject,
                 window=window,

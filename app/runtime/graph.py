@@ -1147,6 +1147,26 @@ class AgentRuntime:
         # AIMessage는 ToolNode와 승인 중단이 쓰는 호출 봉투다. 모델 응답이나 권한은 만들지 않는다.
         return {"messages": [AIMessage(content="", tool_calls=calls)], "tool_calls": count}
 
+    def _confirmed_move(self, state: AgentState) -> dict | None:
+        """확정된 구간은 서버가 이미 대조했다. 모델이 답하지 못해도 승인한 일정 변경을 요청한다.
+
+        요청만 대신한다. 승인과 기한, 일정의 버전과 겹침은 모델의 요청과 같은 경로에서 검사한다.
+        """
+        execution, last = self.check_execution, state["messages"][-1]
+        if (
+            not isinstance(execution, CheckExecution)
+            or not isinstance(last, ToolMessage)
+            or not (window := execution.confirmed_move(last))
+        ):
+            return None
+        call = ToolCall(
+            name="update_booking_calendar", args=window, id=str(uuid4()), type="tool_call"
+        )
+        count = state["tool_calls"] + 1
+        if self._tool_call_error([call], state["model_calls"], count):
+            return None
+        return {"messages": [AIMessage(content="", tool_calls=[call])], "tool_calls": count}
+
     async def _reason(self, state: AgentState, runtime: Runtime[RunTrace]) -> dict:
         """첫 호출에는 질문을, 이후에는 도구 결과까지 포함한 대화를 모델에 보낸다."""
         runtime.context.raise_if_stopped()
@@ -1154,10 +1174,10 @@ class AgentRuntime:
         messages = state["messages"]
         if (
             isinstance(execution, CheckExecution)
-            and execution.report_only
+            and execution.settled
             and isinstance(messages[-1], ToolMessage)
         ):
-            # 실행 자리를 얻지 못했거나 일정 마감이 지났다. 저장한 근거로 바로 완료 검토한다.
+            # 일정까지 옮겼거나, 실행 자리를 얻지 못했거나, 일정 마감이 지났다. 바로 완료 검토한다.
             return {}
         # 중단된 실행의 원래 도구 결과만 복원한 뒤에는 새 후속 작업을 제안하지 않는다.
         if (stopped := getattr(execution, "stopped", None)) and stopped():
@@ -1167,7 +1187,8 @@ class AgentRuntime:
                 return {"failure": "도구 실행에 실패해 작업을 중단했습니다."}
 
         pending = state.get("completion_review")
-        if request := self._direct_request(state, runtime.context):
+        request = self._direct_request(state, runtime.context) or self._confirmed_move(state)
+        if request:
             return runtime.context.with_progress(request)
         if (
             isinstance(execution, CheckExecution)
