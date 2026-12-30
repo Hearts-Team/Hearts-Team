@@ -259,7 +259,7 @@ def test_checkup_only_relays_the_answer_to_the_approved_inquiry(
             "option_id": "inquire_only",
         }
         client.post(path + "/decision", headers=owner, json=decision).raise_for_status()
-        _outcome(client, path, owner, "UNKNOWN")
+        _calling(client, path, owner)
         (dial,) = kat.dials
         assert dial["destination"] == NUMBER
         assert dial["inputs"]["objective"] == "예약 가능한 시간만 문의합니다."
