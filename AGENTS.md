@@ -7,6 +7,13 @@
 - 변경한 동작을 확인하는 최소 테스트를 실행하고 결과를 기록한다. 실행 방법은 docs/development.md에 있다.
 - 테스트 데이터에는 실제 이메일, 대화, OAuth 토큰을 넣지 않는다.
 
+## Hearts autonomy and verification
+
+- Hearts observes the environment, chooses the next action, acts, and checks the result. Keep safety checks. Do not script the expected route or act in place of Hearts to pass a test.
+- Within the approved scope, the development agent runs the actual service path, watches the same live execution, and makes it visible to the user. Diagnose failures, fix the cause, and repeat the check. Do not ask the user to run routine retries or relay results.
+- Logs, fixtures, and Replay help diagnose faults. They do not prove live behavior. If you cannot observe the real execution, report the unverified step and the blocker. Pass these rules to subagents.
+- Before verifying Mobile Use or Browser Use, read [the shared criteria](docs/agent-use-validation.md) and the relevant [device](docs/mobile-use-v2.md) or [worker](docs/browser-use-v2.md) procedure.
+
 ## 문서
 
 - 새 문서는 docs/에 두고 README.md에 링크한다. 한 디렉터리에만 필요한 설명은 그 디렉터리의 README.md에 둔다.
