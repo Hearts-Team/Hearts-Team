@@ -49,6 +49,53 @@ def test_ignore_unrelated_spinner_but_wait_for_busy_result_and_handle_internal_l
               document.body.setAttribute('aria-busy', 'true');
             }""")
             assert await worker.settle(page, timeout=0.45) == "loading"
+            # A new document whose body has not arrived yet.
+            await page.evaluate("document.documentElement.remove()")
+            assert await worker.settle(page, timeout=0.45) == "loading"
+
+    asyncio.run(scenario())
+
+
+@chromium
+def test_idle_progress_bar_does_not_hold_back_changed_results():
+    from app.interaction.computer_use import worker
+
+    async def scenario():
+        async with session({HOME: "<main>start</main>"}) as (b, _):
+            page = b.page
+            before = await page.evaluate(worker.SAMPLE)
+            await page.set_content("""
+                <div role="progressbar" style="width:0;height:4px"></div>
+                <div role="progressbar" style="width:90px;height:4px;opacity:0"></div>
+                <main>새 결과</main>
+            """)
+            assert await worker.settle(page, before, timeout=0.9) == "ready"
+            for style in ("width:90px;height:4px", "width:90px;height:4px;opacity:.5"):
+                await page.locator("div").first.evaluate("(e, s) => e.style = s", style)
+                assert await worker.settle(page, before, timeout=0.45) == "loading"
+
+    asyncio.run(scenario())
+
+
+@chromium
+def test_page_part_that_never_loads_holds_back_only_a_submitted_search():
+    from app.interaction.computer_use import worker
+
+    async def scenario():
+        async with session({HOME: "<main>start</main>"}) as (b, _):
+            page = b.page
+            await page.set_content("""
+                <main>책장 89,900원</main><ul role="list" aria-busy="true"><li>로딩 중...</li></ul>
+            """)
+            assert await worker.settle(page, timeout=0.6) == "ready"
+            before = {"text": "이전 목록", "empty": False, "busy": False, "present": True}
+            assert await worker.settle(page, before, timeout=0.6) == "loading"
+            await page.evaluate("document.querySelector('main').textContent = 'Loading...'")
+            assert await worker.settle(page, timeout=0.6) == "loading"
+            await page.evaluate("""() => { let n = 0;
+                setInterval(() => document.querySelector('main').textContent = '책장 ' + n++, 40);
+            }""")
+            assert await worker.settle(page, timeout=0.6) == "loading"
 
     asyncio.run(scenario())
 

@@ -6,6 +6,7 @@ import json
 import os
 import sys
 from contextlib import asynccontextmanager, suppress
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from time import monotonic
@@ -18,9 +19,17 @@ from playwright.async_api import TimeoutError as PlaywrightTimeout
 from app.core.config import MAX_BROWSER_STEPS
 
 from .actions import FORM_ACTIONS, NextStep
-from .interactions import NATIVE_DATE, Tabs, search_url, type_query
-from .observation import Observation, StaleTarget
-from .transport import SOCKET_DIR, https, tunnel
+from .interactions import (
+    NATIVE_DATE,
+    SearchFields,
+    Tabs,
+    contains_typing,
+    search_url,
+    type_query,
+)
+from .observation import FIND, PLACE, Observation, Reading, StaleTarget
+from .sites import same_site
+from .transport import SOCKET_DIR, https, source, tunnel
 from .waiting import SAMPLE, settle
 
 VIEWPORT = {"width": 960, "height": 600}
@@ -100,6 +109,16 @@ async def guard(route: Route) -> None:
         await route.abort()
 
 
+# The same conditions as a link in snapshot.js: seen, and named by text or a label.
+OFFERED_LINK = """() => [...document.querySelectorAll("a[href]:not([download])")].some(a => {
+  const r = a.getBoundingClientRect();
+  return (a.innerText || a.getAttribute("aria-label") || "").trim() &&
+    r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight * 4 &&
+    r.right > 0 && r.left < innerWidth && !a.closest("[hidden],[inert],[aria-hidden=true]") &&
+    a.checkVisibility({opacityProperty: true, visibilityProperty: true});
+})"""
+
+
 class Browser:
     def __init__(self, page: Page, *, public: bool = True):
         self.page = page
@@ -119,7 +138,42 @@ class Browser:
         self.denied = False
         self.pending = None
         self.document_status = 0
+        self.place = None
+        self.found = None
+        self.fields: SearchFields | None = None
+        self.typed = None  # The box that received the search words.
+        self.destination = None  # Where that box sent a search before Hearts typed.
+        self.sent = None  # The address from which the search was sent.
+        self.moving = None  # The approved navigation.
+        self.typed_over = None  # What the page showed before Hearts typed.
+        self.stayed = False  # Enter only tried to open the same page again.
+        self.answered = self.arrived = False
+        self.loading = set()  # Approved requests of a page that shows results in place.
+        self.fetched = False
+        self._listen(page)
+
+    def _listen(self, page: Page):
         page.on("response", self._status)
+        page.on("framenavigated", self._arrive)
+        page.on("requestfinished", self._loaded)
+        page.on("requestfailed", self._loaded)
+
+    def _loaded(self, request):
+        if request in self.loading:
+            self.loading.discard(request)
+            self.fetched = self.fetched or request.resource_type in {"xhr", "fetch"}
+
+    async def _guard_popup(self, route: Route):
+        """A page's own route does not see the first request of a window that it opens."""
+        if self.endpoint is not None and not self.arrived:
+            try:
+                known = route.request.frame.page in (self.page, *self.tabs.stack)
+            except PlaywrightError:
+                known = False
+            if not known:
+                self.denied = True
+                return await route.abort()
+        await route.fallback()
 
     async def _guard_search(self, route: Route):
         """Check the actual request too. A submit handler can change the form's action."""
@@ -134,7 +188,7 @@ class Browser:
             or (parts.hostname == "www.korail.com" and request.resource_type == "xhr")
         ):
             self.post_blocked = True
-        if self.endpoint is None:
+        if self.endpoint is None or self.arrived:
             return await route.fallback()
         if self.quick and self.endpoint == "kakao":
             if (
@@ -145,49 +199,80 @@ class Browser:
                 if self.query in [v for _, v in parse_qsl(parts.query)]:
                     return await route.fallback()
             return await route.abort()
-        if (
-            request.method == "GET"
-            and parts._replace(query="", fragment="").geturl() == self.endpoint
-            and self.query
+        if request.method == "GET" and self.query and await self._approved(request):
+            if request.is_navigation_request():
+                self.moving = request
+            else:
+                self.loading.add(request)
+            return await route.fallback()
+        # An advertisement can load its own frame meanwhile. That ends no search.
+        if request.is_navigation_request() and request.frame in (
+            self.page.main_frame,
+            self.pending_frame,
         ):
-            fields = parse_qsl(parts.query, keep_blank_values=True)
-            terms = [
-                v
-                for k, v in fields
-                if k.lower() in {"q", "query", "keyword", "search", "search_query"}
-            ]
-            extras = {
-                "sort",
-                "sortby",
-                "sort_by",
-                "order",
-                "stock",
-                "in_stock",
-                "instock",
-                "available",
-            }
-            optional = sum(
-                k.lower() in extras
-                or (k in self.dates and v == self.dates[k])
-                or (
-                    k in {"date", "time", "week", "month", "datetime", "start_date", "end_date"}
-                    and not v
-                )
-                for k, v in fields
-            )
-            if (
-                terms == [self.query]
-                and optional == len(fields) - 1
-                and all(fields.count(item) == 1 for item in self.dates.items())
-            ):
-                return await route.fallback()
-        if request.is_navigation_request():
+            if self._reopens(request):
+                self.stayed = True
+                # Any other error code would replace the results with an error page.
+                return await route.abort("aborted")
             self.denied = True
         await route.abort()
 
+    def _reopens(self, request) -> bool:
+        """A list that filters while typing has a form without a purpose. Enter would only
+        reload the page and lose the results. It is stopped, but it is no other search."""
+        return (
+            self.sent is not None
+            and self.fields is not None
+            and self.typed_over is not None
+            and request.frame == self.pending_frame
+            and request.method == "GET"
+            and source(request.url) == source(self.sent)
+            and self.fields.idle(request.url, self.query)
+        )
+
+    async def _approved(self, request) -> bool:
+        """Let through what the search needs, judged by the request and not by the form."""
+        url, term, fields = request.url, self.query, self.fields
+        moves = request.is_navigation_request()
+        if not https(url) or fields is None or (moves and request.frame != self.pending_frame):
+            return False
+        if self.endpoint not in {"site", "typing"} and source(url) == source(self.endpoint):
+            submit = moves and self.sent is not None and request.frame == self.page.main_frame
+            return fields.declared(url, term, self.dates, submit=submit)
+        kind = request.resource_type
+        # Some pages load the code of their search only when the box gets the focus.
+        code = kind in {"script", "stylesheet"} and not contains_typing(url, term, fields.charset)
+        if not code:
+            # Before the search is sent, a page may not pass on what is being typed.
+            # A form that names its address is searched only there.
+            if self.sent is None or self.endpoint != "site":
+                return False
+            if not moves and kind not in {"xhr", "fetch"}:
+                return False
+            if not fields.undeclared(url, term, self.dates):
+                return False
+        start = self.sent or self.pending_frame.url
+        return await same_site(
+            self.page.context.browser, urlsplit(start).hostname, urlsplit(url).hostname
+        )
+
     def _status(self, response):
-        if response.request.resource_type == "document" and response.frame == self.page.main_frame:
+        request = response.request
+        if request.resource_type == "document" and response.frame == self.page.main_frame:
             self.document_status = response.status
+        self.answered = self.answered or (self.moving is not None and request == self.moving)
+
+    def _http_error(self) -> dict | None:
+        if self.document_status < 400:
+            return None
+        blocked = self.document_status in (401, 403, 429, 451)
+        return {"error": "site_blocked" if blocked else "http_error"}
+
+    def _arrive(self, frame):
+        # The results document replaced the page that knew the typed text. It loads like
+        # any other page. A changed address in the same document does not count.
+        if self.sent and self.answered and frame == self.pending_frame:
+            self.arrived = True
 
     async def _navigate(self, url: str):
         if not https(url):
@@ -197,27 +282,140 @@ class Browser:
         self.post_blocked = False
         await self.page.goto(url, wait_until="domcontentloaded")
 
+    async def _has_previous(self) -> bool:
+        """The entry before the first page is Chromium's blank page, not a page of the run."""
+        session = await self.page.context.new_cdp_session(self.page)
+        try:
+            history = await session.send("Page.getNavigationHistory")
+        finally:
+            await session.detach()
+        current = history["currentIndex"]
+        return current > 0 and https(history["entries"][current - 1]["url"])
+
     def _clear(self):
         self.query = self.pending = self.endpoint = self.pending_frame = None
-        self.quick = self.editing = False
+        self.fields = self.sent = self.moving = self.typed_over = None
+        self.typed = self.destination = None
+        self.stayed = False
+        self.quick = self.editing = self.answered = self.arrived = self.fetched = False
         self.dates.clear()
+        self.loading.clear()
+
+    async def _send(self, ref, press):
+        """The one place that submits a typed search. Never submit a value a page replaced."""
+        if (
+            self.sent is not None
+            or not self.query
+            or not await ref.query_matches(self.query, self.typed)
+        ):
+            raise StaleTarget
+        own = {}
+        for name, value in self.fields.own:
+            own.setdefault(name, []).append(value)
+        if not await ref.handle.evaluate(
+            """(s,[i,dates,own]) => {
+              const form = s.controls[i].query.form;
+              const all = form ? Reflect.get(HTMLFormElement.prototype, "elements", form) : [];
+              const fields = [...all].filter(el => !el.matches(":disabled") &&
+                /^(date|time|datetime-local|month|week)$/.test(el.type));
+              return fields.every(el => el.name in dates ? el.value === dates[el.name]
+                  : (own[el.name] || [""]).includes(el.value)) &&
+                Object.keys(dates).every(name => fields.some(el => el.name === name));
+            }""",
+            [ref.position, self.dates, own],
+        ):
+            raise StaleTarget
+        self.endpoint, self.pending_frame = ref.endpoint, ref.frame
+        self.pending = await ref.frame.evaluate(SAMPLE)
+        # Whatever the page loaded while Hearts was typing is not the answer.
+        self.moving, self.answered, self.fetched = None, False, False
+        self.loading.clear()
+        self.sent = ref.frame.url
+        await press()
+        return "submitted"
+
+    async def _settle_search(self) -> str:
+        """Confirm changed results, and only after the page has actually searched."""
+        deadline = monotonic() + 6
+        previous = self.pending
+        while True:
+            # Closing a suggestion list also changes the text of a page. Without a results
+            # area, wait for the new document, a new address or an answered request.
+            while not (self.denied or self.arrived or self.stayed) and monotonic() < deadline:
+                if self.moving is None and not self.loading:
+                    if previous["present"] or self.pending_frame.url != self.sent or self.fetched:
+                        break
+                await asyncio.sleep(0.05)
+            else:
+                if self.stayed:
+                    return await self._settle_typed()
+                if not self.arrived:
+                    return "loading"
+            if arrived := self.arrived:
+                # A list on the old page says nothing about the new document.
+                previous = {**previous, "present": False}
+            state = await settle(self.pending_frame, previous)
+            if self.stayed:
+                continue
+            if arrived and state == "ready":
+                await self._await_results()
+            if arrived or not (self.arrived or self.loading or self.moving):
+                return state
+
+    async def _await_results(self) -> None:
+        """A results document can open as an empty frame and draw its list later. A list
+        normally names the searched word and has links that the page view can offer. A
+        heading alone can name the word. Without both, give the page a little longer."""
+        words = self.query.casefold().split()
+        deadline = monotonic() + 3
+        while monotonic() < deadline:
+            with suppress(PlaywrightError):
+                body = (await self.pending_frame.evaluate(SAMPLE, True))["body"].casefold()
+                if any(word in body for word in words) and await self.pending_frame.evaluate(
+                    OFFERED_LINK
+                ):
+                    return
+            await asyncio.sleep(0.1)
+
+    async def _settle_typed(self) -> str:
+        """The page searched while Hearts typed, or it did nothing. Compare the whole page:
+        an empty results area can belong to another search box."""
+        deadline, last, since = monotonic() + 4, None, monotonic()
+        while monotonic() < deadline:
+            sample = await self.pending_frame.evaluate(SAMPLE, True)
+            if sample["body"] != last:
+                last, since = sample["body"], monotonic()
+            if last and last != self.typed_over and not sample["busy"]:
+                if monotonic() - since >= 0.25:
+                    return "ready"
+            await asyncio.sleep(0.1)
+        return "loading"
 
     async def _child(self, calendar=None):
         self.page = await self.tabs.open(calendar)
         self._clear()
         self.document_status = 0
         await self.page.route("**/*", self._guard_search)
-        self.page.on("response", self._status)
+        self._listen(self.page)
 
     async def _widget(self, ref, target, value):
         mode = ref.mode
         if mode == "quick":
             if not self.quick:
+                self.fields = await SearchFields.read(ref)
+                self.pending_frame = ref.frame
                 self.query = value
                 self.endpoint = "typing"
+                self.destination = ref.endpoint
                 self.quick = True
-                await type_query(target, value)
+                self.typed_over = (await ref.frame.evaluate(SAMPLE, True))["body"]
+                self.typed = await type_query(target, value)
                 return "editing"
+            if ref.endpoint != self.destination:
+                raise StaleTarget
+            if ref.endpoint:
+                press = partial(target.press, "Enter", timeout=2000, no_wait_after=True)
+                return await self._send(ref, press)
             if not self.query or not await ref.query_matches(self.query):
                 raise StaleTarget
             host = urlsplit(ref.url).hostname
@@ -270,7 +468,9 @@ class Browser:
         kind = command["action"]
         if command.get("revision") != self.revision:
             raise StaleTarget
-        current = await Observation.read(self.page, self.origin, quick=self.quick)
+        current = await Observation.read(
+            self.page, self.origin, quick=self.quick, reading=self.snapshot.reading
+        )
         try:
             ref, target = await self.snapshot.resolve(current, command)
             if kind == "follow":
@@ -289,28 +489,18 @@ class Browser:
                     raise StaleTarget
                 self.endpoint = ref.endpoint
                 self.pending_frame = ref.frame
+                if self.fields is None:
+                    self.fields = await SearchFields.read(ref)
                 if kind == "click":
-                    # Never submit a prefilled value, including one replaced by page script.
-                    if not self.query or not await ref.query_matches(self.query):
-                        raise StaleTarget
-                    if not await target.evaluate(
-                        """(node,dates)=>{
-                        const fields=[...node.form.elements].filter(el=>['date','time','datetime-local','month','week'].includes(el.type));
-                        return fields.every(el=>el.value===(dates[el.name]||'')) &&
-                            Object.keys(dates).every(key=>fields.some(el=>el.name===key));
-                    }""",
-                        self.dates,
-                    ):
-                        raise StaleTarget
-                    self.pending = await ref.frame.evaluate(SAMPLE)
-                    await target.click(timeout=2500)
-                    return "submitted"
+                    # A slow results page is waited for later. It is not a failed click.
+                    press = partial(target.click, timeout=2500, no_wait_after=True)
+                    return await self._send(ref, press)
 
                 if self.pending is None:
                     self.pending = await ref.frame.evaluate(SAMPLE)
                 if kind == "fill":
                     self.query = value
-                    await type_query(target, value)
+                    self.typed = await type_query(target, value)
                 elif kind == "date":
                     if not await target.evaluate(NATIVE_DATE, value):
                         raise StaleTarget
@@ -325,6 +515,8 @@ class Browser:
                     await target.set_checked(value == "on", timeout=2500)
                     if await target.is_checked() != (value == "on"):
                         raise StaleTarget
+                if kind != "fill":
+                    await self.fields.edited(target)
                 return "editing"
             finally:
                 with suppress(PlaywrightError):
@@ -332,11 +524,58 @@ class Browser:
         finally:
             await current.dispose()
 
+    async def _go(self, place, reading: Reading) -> Reading:
+        """Move the reading line to a place on the page. The line can pass the last scroll position."""
+        if self.place:
+            with suppress(PlaywrightError):
+                await self.place.dispose()
+        self.place = place
+        return replace(reading, line=await place.evaluate(PLACE, True))
+
+    async def _scroll(self) -> Reading:
+        """Continue where the last view stopped, so nothing that a limit cut off is skipped."""
+        last = self.snapshot
+        offered = last.reading.offered
+        if last.view["links"]:
+            offered |= {ref.link for ref in last.links}
+        return await self._go(await last.next_place(), Reading(offered=offered))
+
+    async def _find(self, value: str) -> Reading:
+        """Ctrl+F. The word stays in Chromium: no request, no input event, no log."""
+        reading = self.snapshot.reading
+        term = " ".join(value.split())
+        again = self.place is not None and reading.term == term.casefold()
+        self.found = {"found": False}
+        try:
+            hit = await self.page.evaluate_handle(FIND, [term, self.place, again])
+        except PlaywrightError:
+            # The old place went away with a document that the site has replaced.
+            self.place, reading = None, Reading()
+            hit = await self.page.evaluate_handle(FIND, [term, None, False])
+        match = await hit.evaluate("hit => hit?.match")
+        if not match:
+            await hit.dispose()
+            return reading
+        self.found = {"found": True, "match": match}
+        return await self._go(hit, Reading(term=term.casefold()))
+
+    async def _resume(self, reading: Reading, move: bool) -> Reading:
+        """Content that loads after a move can push its target away from the reading line."""
+        if self.place:
+            try:
+                return replace(reading, line=await self.place.evaluate(PLACE, move))
+            except PlaywrightError:
+                self.place = self.found = None
+        return Reading()
+
     async def step(self, action: dict) -> dict:
         started = monotonic()
         kind = action["action"]
         page = self.page
         state = "ready"
+        reading = self.snapshot.reading if self.snapshot else Reading()
+        if kind != "wait":
+            self.found = None
         if self.snapshot is None:
             if kind == "open":
                 url = action["url"]
@@ -349,6 +588,7 @@ class Browser:
                 raise ValueError("expected open or search")
             if self.public:
                 self.origin = urlsplit(url).netloc
+                await page.context.route("**/*", self._guard_popup)
                 await page.route("**/*", self._guard_search)
             await self._navigate(url)
             if kind == "search" and urlsplit(page.url).hostname == "search.naver.com":
@@ -357,6 +597,10 @@ class Browser:
         else:
             args = {k: v for k, v in action.items() if k != "revision"}
             choice = NextStep.model_validate(args)
+            if kind == "back":
+                # A link that failed has already moved the page since the last view.
+                can_return = bool(self.tabs.stack) or await self._has_previous()
+                self.snapshot.view["can_go_back"] = can_return
             choice.command(self.snapshot.view)
             if kind in FORM_ACTIONS or kind == "follow":
                 try:
@@ -364,15 +608,20 @@ class Browser:
                     self.editing = state == "editing"
                 except StaleTarget:
                     state = "stale"
-            elif kind == "scroll":
-                await page.evaluate("window.scrollBy(0, 485)")
+            elif kind in {"scroll", "find"}:
+                # The site can replace its document at any time. Read the new one from its start.
+                with suppress(PlaywrightError):
+                    reading = await (
+                        self._scroll() if kind == "scroll" else self._find(choice.value)
+                    )
             elif kind == "back":
                 self._clear()
                 self.document_status = 0
                 if self.tabs.stack:
                     self.page = await self.tabs.back()
-                elif not await page.go_back(wait_until="domcontentloaded"):
-                    raise ValueError("no previous page")
+                else:
+                    # Returning from an anchor has no response, but it did go back.
+                    await page.go_back(wait_until="domcontentloaded")
             elif kind != "wait":
                 raise ValueError("unsupported worker action")
 
@@ -380,12 +629,8 @@ class Browser:
         acted = monotonic()
         if self.denied:
             return {"error": "invalid_action"}
-        if self.document_status >= 400:
-            return {
-                "error": "site_blocked"
-                if self.document_status in (401, 403, 429, 451)
-                else "http_error"
-            }
+        if error := self._http_error():
+            return error
         if not https(page.url):
             raise ValueError("unsupported destination")
         if state == "submitted" and urlsplit(page.url).hostname == "map.naver.com":
@@ -400,6 +645,8 @@ class Browser:
             state = (
                 "editing"
                 if self.editing
+                else await self._settle_search()
+                if self.sent
                 else await settle(self.pending_frame or page, self.pending)
             )
             if self.post_blocked and urlsplit(page.url).hostname == "map.kakao.com" and self.quick:
@@ -408,11 +655,20 @@ class Browser:
                 self._clear()
         if self.denied:
             return {"error": "invalid_action"}
+        if error := self._http_error():
+            return error
+        if kind in {"scroll", "find", "wait"} or state == "stale":
+            moved = kind == "scroll" or (kind == "find" and self.found["found"])
+            reading = await self._resume(reading, moved)
+        else:
+            self.place, reading = None, Reading()
         settled = monotonic()
         previous = self.snapshot
         self.revision += 1
         try:
-            self.snapshot = await Observation.read(page, self.origin, quick=self.quick)
+            self.snapshot = await Observation.read(
+                page, self.origin, quick=self.quick, reading=reading
+            )
             if (
                 previous
                 and state == "editing"
@@ -461,7 +717,9 @@ class Browser:
                 view["conditions_only"] = True
         if self.tabs.stack:
             view["can_return_to_tab"] = True
+        view["can_go_back"] = bool(self.tabs.stack) or await self._has_previous()
         view["state"] = state
+        view.update(self.found or {})
         # A staged filter, an unchanged list or a stale target is not new evidence.
         if state in {"editing", "loading", "stale"}:
             view["text"] = ""
@@ -479,9 +737,16 @@ class Browser:
                 view["controls"][i]["verified"] = await ref.handle.evaluate(
                     "(s,[i,v])=>s.controls[i].node.value===v", [ref.position, self.dates[field]]
                 )
-        for control in view["controls"]:
+        for ref, control in zip(self.snapshot.controls, view["controls"], strict=True):
+            # Another box on the page can hold an older search. Only the typed one is sent.
+            if control.get("action") == "enter" and not (
+                ref.endpoint == self.destination and await ref.query_matches(self.query, self.typed)
+            ):
+                control.pop("action")
             if self.quick and control.get("action") != "enter":
                 control.pop("action", None)
+            if self.sent and control.get("action") in {"click", "enter"}:
+                control.pop("action")
             if control.get("action") == "click" and not self.query:
                 control.pop("action")
             if control.get("action") == "fill" and self.query and control["filled"]:

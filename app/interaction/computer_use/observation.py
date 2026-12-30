@@ -5,21 +5,34 @@ from collections import Counter
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Frame, JSHandle, Page
 
-from .actions import SEARCH_PATHS
+from .actions import ACTION_WORD
+from .sites import same_site
 from .transport import https, source
 
 _DOM = Path(__file__).with_name("snapshot.js").read_text(encoding="utf-8")
 _WIDGETS = Path(__file__).with_name("widgets.js").read_text(encoding="utf-8")
-SNAPSHOT = f"enhance => ({_DOM})(enhance, {_WIDGETS})"
+_READING = Path(__file__).with_name("reading.js").read_text(encoding="utf-8")
+SNAPSHOT = f"([enhance, line]) => ({_DOM})(enhance, {_WIDGETS}, ({_READING})(), line)"
+FIND = f"([term, last, again]) => ({_READING})().find(term, last, again)"
+PLACE = f"(place, move) => (r => move ? r.go(place) : r.top(place))(({_READING})())"
 
 
 class StaleTarget(Exception):
     """Re-observe instead of resolving an old number against a new node."""
+
+
+@dataclass(frozen=True)
+class Reading:
+    """What the page view starts from, instead of the top of the DOM."""
+
+    line: float | None = None  # Document position. None is the top of the viewport.
+    offered: frozenset = frozenset()  # Links that earlier views already contained.
+    term: str | None = None  # The text that find has just reached.
 
 
 @dataclass
@@ -31,11 +44,35 @@ class Target:
     info: dict
     mode: str | None = None
     endpoint: str | None = None
+    group: int | None = None
+    # Links only: 0 in the results, 1 from the reading line on, 2 in a fixed bar, 3 above.
+    rank: int = 1
+    top: float = 0
+    context: str = ""  # Text around a link whose title other links share.
 
-    async def query_matches(self, query):
-        return await self.handle.evaluate(
-            "(s,[i,q]) => s.controls[i].query?.value === q", [self.position, query]
-        )
+    @property
+    def link(self) -> tuple[str, str]:
+        return self.info["url"], self.info["title"]
+
+    async def query_matches(self, query, typed=None):
+        """Another box can hold the same words. A combobox can take them through the input
+        in its own list. A page may also draw the typed box again: then only a single box
+        with these words that was not there before typing can be the one."""
+        try:
+            return await self.handle.evaluate(
+                """(s,[i,q,typed]) => {
+                  const box = s.controls[i].query;
+                  if (box?.value !== q) return false;
+                  if (!typed || box === typed.box) return true;
+                  const list = box.getRootNode().getElementById(box.getAttribute("aria-controls"));
+                  if (list?.contains(typed.box)) return true;
+                  const same = s.controls.map(c => c.query).filter(b => b?.value === q);
+                  return !typed.box.isConnected && !typed.others.has(box) && new Set(same).size === 1;
+                }""",
+                [self.position, query, typed],
+            )
+        except PlaywrightError:
+            return False  # The typed box belongs to another or a replaced document.
 
 
 # The frame tree and the host element can both change during an action. Playwright
@@ -63,8 +100,12 @@ async def visible_frame(frame: Frame) -> bool:
 
 
 class Observation:
-    def __init__(self, url: str):
+    def __init__(self, url: str, reading: Reading = Reading()):
         self.url = url
+        self.reading = reading
+        self.next_link: Target | None = None
+        self.next_y = 0
+        self.candidates: list[Target] = []
         self.handles = []
         self.controls: list[Target] = []
         self.links: list[Target] = []
@@ -78,18 +119,23 @@ class Observation:
                 await handle.dispose()
 
     @classmethod
-    async def read(cls, page: Page, origin: str | None, *, quick=False):
+    async def read(
+        cls, page: Page, origin: str | None, *, quick=False, reading: Reading = Reading()
+    ):
         # History.replaceState can normalize a route while the frame tree is
         # being collected. Discard the torn snapshot, never replay the action.
         try:
-            return await cls._capture(page, origin, quick)
-        except StaleTarget:
+            return await cls._capture(page, origin, quick, reading)
+        except (StaleTarget, PlaywrightError) as exc:
+            # A slow results document can also replace the page during the reading.
+            if isinstance(exc, PlaywrightError) and "context was destroyed" not in exc.message:
+                raise
             await asyncio.sleep(0.1)
-            return await cls._capture(page, origin, quick)
+            return await cls._capture(page, origin, quick, reading)
 
     @classmethod
-    async def _capture(cls, page, origin, quick):
-        snapshot = cls(page.url)
+    async def _capture(cls, page, origin, quick, reading):
+        snapshot = cls(page.url, reading)
         try:
             await snapshot._read_frame(page.main_frame, origin, quick, main=True)
             if origin:
@@ -102,7 +148,7 @@ class Observation:
                             await snapshot._read_frame(frame, origin, quick, main=False)
             if page.url != snapshot.url:
                 raise StaleTarget
-            snapshot._finish()
+            snapshot._finish(quick)
             return snapshot
         except BaseException:
             await snapshot.dispose()
@@ -111,7 +157,8 @@ class Observation:
     async def _read_frame(self, frame: Frame, origin: str | None, quick: bool, *, main: bool):
         url = frame.url
         writable = bool(origin and urlsplit(self.url).netloc == urlsplit(url).netloc == origin)
-        handle = await frame.evaluate_handle(SNAPSHOT, writable)
+        line = self.reading.line if main else None
+        handle = await frame.evaluate_handle(SNAPSHOT, [writable, line])
         self.handles.append(handle)
         view = await handle.evaluate("s => s.view")
         if frame.url != url:
@@ -120,7 +167,8 @@ class Observation:
             return
         host = urlsplit(url).hostname
         if main:
-            self.view.update(text=view["text"], at_end=view["at_end"])
+            self.view.update(text=view["text"], at_end=view["at_end"] and not view["more"])
+            self.next_y = view["next"]
         elif host == "pcmap.place.naver.com" and "서비스 이용이 제한" in view["text"]:
             # The restriction panel can include a client address. Do not export it.
             self.blocked = urlsplit(self.url).hostname == "map.naver.com"
@@ -129,55 +177,68 @@ class Observation:
             self.view["frames"].append({"url": source(url), "text": view["text"][:900]})
 
         for i, link in enumerate(view["links"]):
+            place = link.pop("place")
             if https(link["url"]) and link["url"] != url:
-                self.links.append(Target(frame, url, handle, i, link))
+                self.links.append(Target(frame, url, handle, i, link, **place))
         if writable and view.get("form"):
             self.forms.append((handle, view["form"]))
         for i, info in enumerate(view["controls"]):
             endpoint = info.pop("endpoint", None)
             mode = info.pop("mode", None)
-            if not writable or not (mode or self._search_endpoint(endpoint, origin)):
+            group = info.pop("group", None)
+            if not writable or not (mode or await self._search_endpoint(frame, endpoint, host)):
                 info.pop("action", None)
-            if mode == "quick" and quick and info.get("action"):
-                info["action"] = "enter"
             if not main:
                 info["frame"] = host
-            self.controls.append(Target(frame, url, handle, i, info, mode, endpoint))
+            self.controls.append(Target(frame, url, handle, i, info, mode, endpoint, group))
 
     @staticmethod
-    def _search_endpoint(endpoint, origin):
+    async def _search_endpoint(frame, endpoint, host):
+        if endpoint == "site":
+            return True
         if not endpoint or not https(endpoint):
             return False
         parts = urlsplit(endpoint)
-        return (
-            parts.netloc == origin
-            and parts.path in SEARCH_PATHS
-            and not parts.query
-            and not parts.fragment
+        return not ACTION_WORD.search(unquote(parts.path)) and await same_site(
+            frame.page.context.browser, host, parts.hostname
         )
 
-    def _finish(self):
-        # Keep space for child results on pages with dozens of navigation links.
-        links = {}
-        for ref in self.links:
-            links.setdefault((ref.info["url"], ref.info["title"]), ref)
-        ordered = list(links.values())
-        if len(ordered) > 32:
-            main, children = [], []
-            for ref in ordered:
-                (children if ref.frame.parent_frame else main).append(ref)
-            split = min(len(main), max(16, 32 - len(children)))
-            ordered = main[:split] + children + main[split:]
-        self.links = ordered[:32]
+    def _offer_searches(self, quick: bool):
+        """Every offered search box can be sent: with its button, or else with Enter."""
+        offered = [t for t in self.controls if t.info.get("action") and t.endpoint]
+        clickable = {(t.handle, t.group) for t in offered if t.info["action"] == "click"}
+        for t in offered:
+            if (t.handle, t.group) not in clickable:
+                if t.info["action"] == "fill":
+                    t.mode = "quick"
+                else:
+                    t.info.pop("action")
+        if quick:
+            for t in self.controls:
+                if t.info.get("action") == "fill" and t.info["filled"]:
+                    t.mode, t.info["action"] = "quick", "enter"
+
+    def _finish(self, quick: bool):
+        self.candidates = self.links
+        self._choose_links()
         self.view["links"] = [
             (f"[{urlsplit(ref.url).hostname}] " if ref.frame.parent_frame else "")
             + ref.info["title"]
+            + (f" · {ref.context}" if ref.context else "")
             for ref in self.links
         ]
         counts = Counter((t.info["role"], t.info["name"]) for t in self.controls)
+        boxes = set()
         for t in self.controls:
-            if counts[t.info["role"], t.info["name"]] != 1:
+            key = t.info["role"], t.info["name"]
+            if t.endpoint and t.info.get("action") == "fill":
+                # A page can repeat its search box. The first one is as good as the others.
+                if key in boxes:
+                    t.info.pop("action")
+                boxes.add(key)
+            elif counts[key] != 1:
                 t.info.pop("action", None)
+        self._offer_searches(quick)
         if len(self.controls) > 32:
             self.controls.sort(key=lambda t: not t.info.get("action"))
         self.controls = self.controls[:32]
@@ -194,6 +255,53 @@ class Observation:
                 self.view["form"] = {key: positions[pos] for key, pos in fields}
         # The planner may narrow its copy of the controls. Retain the original fingerprint.
         self.view["controls"] = [t.info.copy() for t in self.controls]
+
+    def _choose_links(self):
+        links = {}
+        for ref in self.links:
+            same = links.setdefault(ref.link, ref)
+            # A menu can repeat a link of the text. Keep the one at the reading line.
+            if ref.frame is same.frame and ref.rank < same.rank:
+                links[ref.link] = ref
+        main, children = [], []
+        for ref in links.values():
+            (children if ref.frame.parent_frame else main).append(ref)
+
+        term = self.reading.term
+        found = [r for r in main if term and term in " ".join(r.info["title"].split()).casefold()]
+        # A bar repeats on every screen, so its match leads only if the text has none.
+        found = {id(r) for r in found if r.rank < 2 or all(m.rank >= 2 for m in found)}
+
+        def order(ref):
+            if id(ref) in found:
+                return 0
+            return 5 if ref.link in self.reading.offered else 1 + ref.rank
+
+        main.sort(key=lambda r: (order(r), r.top))
+        children.sort(key=order)
+        # Keep space for child results on pages with dozens of navigation links.
+        split = max(16, 32 - len(children))
+        main, rest = main[:split], main[split:]
+        children, unread = children[: 32 - len(main)], children[32 - len(main) :]
+        self.links = sorted(main, key=lambda r: (order(r), r.position)) + children
+
+        # Links that did not fit hold the page end back, and the next scroll starts at the
+        # first of them. Those beside a results area do not slow down reading the results.
+        cut = [r for r in rest if order(r) < 5 and r.rank < 2]
+        if first := min(cut, key=lambda r: (r.rank, r.top), default=None):
+            if first.top < self.next_y:
+                self.next_link = first
+        if cut or any(order(r) < 5 and r.rank < 3 for r in rest + unread):
+            self.view["at_end"] = False
+
+    async def next_place(self) -> JSHandle:
+        """The first content of this page that the view does not contain."""
+        handle, i = self.handles[0], None
+        if self.next_link:
+            handle, i = self.next_link.handle, self.next_link.position
+        return await handle.evaluate_handle(
+            "(s,i) => i===null ? s.next : {at:s.links[i].node, y:s.links[i].place.top}", i
+        )
 
     async def continues_form(self, current: "Observation", action: dict) -> bool:
         """Verify the edit itself and every other field across the two real DOM snapshots."""
@@ -233,7 +341,8 @@ class Observation:
         """Reject replaced frames, moved options and targets covered by other elements."""
         i = action["index"]
         follow = action["action"] == "follow"
-        old, new = (self.links, current.links) if follow else (self.controls, current.controls)
+        # Images that load later can change which links fit into the limit. Compare with all.
+        old, new = (self.links, current.candidates) if follow else (self.controls, current.controls)
         if self.url != current.url or i >= len(old):
             raise StaleTarget
         if not follow and i in self.view.get("form", {}).values() and not current.view.get("form"):
@@ -251,14 +360,16 @@ class Observation:
             and ref.endpoint == a.endpoint
             and ref.mode == a.mode
         ]
-        if len(matches) != 1:
+        if not matches or (len(matches) != 1 and not follow):
             raise StaleTarget
         b = matches[0]
         try:
             if follow:
+                # The same address and label can appear twice. One of them is the chosen node.
                 if not await a.handle.evaluate(
-                    "(s,[t,i,j]) => s.links[i].node===t.links[j].node && s.links[i].node.isConnected",
-                    [b.handle, a.position, b.position],
+                    "(s,[t,i,all]) => s.links[i].node.isConnected && "
+                    "all.some(j => s.links[i].node===t.links[j].node)",
+                    [b.handle, a.position, [ref.position for ref in matches]],
                 ):
                     raise StaleTarget
                 return b, b.info
