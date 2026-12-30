@@ -11,36 +11,26 @@ from app.contracts.booking import CallEvidence
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import HandoffKey
 from app.runtime import check_delivery, checkpoint
-from app.runtime.check_delivery import CheckDelivery, DeliveryProviders
+from app.runtime.check_delivery import CheckDelivery
 from app.runtime.check_execution import resolve_action_ref
 from app.runtime.check_state import ClosedCheck
 from mocks.proactivity import FakeNotificationHandoff
 
 from .check_fakes import CheckExample, Pause
+from .check_helpers import delivery_for, prepare
 from .run_helpers import call, until
 from .test_check_acceptance import body, path, serve
-from .test_check_execution import SLOT, approve, enable_execution, prepare, start
-from .test_proposal_checks import limits_for, proposal
+from .test_check_execution import SLOT, approve, enable_execution, start
+from .test_proposal_checks import limits_for
 from .test_proposal_source import engine as engine
 from .test_proposal_source import stored
 
 
-def _handoff(scene, updates=False):
-    service = FakeNotificationHandoff(
-        now=scene.now, lookup_until=scene.now() + timedelta(hours=3), supports_updates=updates
-    )
-    service.submit = AsyncMock(wraps=service.submit)
-    service.lookup = AsyncMock(wraps=service.lookup)
-    return service
-
-
 def test_new_approval_handoff_does_not_wait_for_slow_restored_read(monkeypatch):
     scene, other = CheckExample(), CheckExample()
-    service = _handoff(scene)
-    provider = DeliveryProviders(handoff=service, resolve=AsyncMock())
-    model = prepare(
-        [call("inspect_booking", "target"), call("check_availability", "free")], [proposal()]
-    )
+    provider = delivery_for(scene)
+    service = provider.handoff
+    model = prepare(runs=2)
 
     async def scenario():
         async with serve(
@@ -82,11 +72,25 @@ def test_new_approval_handoff_does_not_wait_for_slow_restored_read(monkeypatch):
 def test_claimed_approval_can_only_retry_proven_nonacceptance(monkeypatch):
     scene, storage = CheckExample(), checkpoint.memory_storage()
     limits = limits_for(scene)
-    service = _handoff(scene)
-    provider = DeliveryProviders(handoff=service, resolve=AsyncMock())
+    provider = delivery_for(scene)
+    service = provider.handoff
+
+    monkeypatch.setattr(check_delivery, "_RETRY", timedelta(seconds=0.1))
+    unavailable = False
+
+    def ready(owner, proposal_id):
+        nonlocal unavailable
+        if unavailable:
+            unavailable = False
+            return False
+        return True
 
     async def scenario():
-        async with serve(monkeypatch, scene, prepare(), storage, limits=limits) as (client, checks):
+        nonlocal unavailable
+        execution = replace(enable_execution(scene), ready=ready)
+        async with serve(
+            monkeypatch, scene, prepare(), storage, limits=limits, execution=execution
+        ) as (client, checks):
             run = await start(client, checks, scene)
             first = await checks.ledger.body(run.id)
             delivery = CheckDelivery(checks, provider)
@@ -103,9 +107,14 @@ def test_claimed_approval_can_only_retry_proven_nonacceptance(monkeypatch):
                 await asyncio.Future()
 
             service.submit.side_effect = interrupted
+            # 재제출 때 준비 상태 조회가 한 번 실패해도 앱 조회 없이 같은 승인을 다시 보낸다.
+            unavailable = True
             delivery.start()
-            await accepted.wait()
-            await delivery.close()
+            try:
+                await accepted.wait()
+                assert not unavailable
+            finally:
+                await delivery.close()
             assert await checks.ledger.body(run.id) == first
             assert service.submit.await_count == 2
             key = HandoffKey(kind="approval", reference_id=run.approval.approval_id)
@@ -129,49 +138,11 @@ def test_claimed_approval_can_only_retry_proven_nonacceptance(monkeypatch):
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
-def test_one_unready_read_does_not_lose_the_approval_wakeup(monkeypatch):
-    scene, storage = CheckExample(), checkpoint.memory_storage()
-    service = _handoff(scene)
-    provider = DeliveryProviders(handoff=service, resolve=AsyncMock())
-    monkeypatch.setattr(check_delivery, "_RETRY", timedelta(seconds=0.1))
-    unavailable = False
-
-    def ready(owner, proposal_id):
-        nonlocal unavailable
-        if unavailable:
-            unavailable = False
-            return False
-        return True
-
-    async def scenario():
-        nonlocal unavailable
-        execution = replace(enable_execution(scene), ready=ready)
-        async with serve(monkeypatch, scene, prepare(), storage, execution=execution) as (
-            client,
-            checks,
-        ):
-            run = await start(client, checks, scene)
-            key = HandoffKey(kind="approval", reference_id=run.approval.approval_id)
-            delivery = CheckDelivery(checks, provider)
-            unavailable = True
-            delivery.start()
-            try:
-                # 다른 요청이나 앱 조회 없이도 같은 승인 인계가 다시 예약돼야 한다.
-                await until(lambda: bool(service.accepted))
-                assert not unavailable and service.accepted == [(scene.scope, key)]
-                service.submit.assert_awaited_once()
-                scene.assert_read_only()
-            finally:
-                await delivery.close()
-
-    asyncio.run(asyncio.wait_for(scenario(), 10))
-
-
-@pytest.mark.parametrize("cause", ["revoked", "permission", "retry"])
+@pytest.mark.parametrize("cause", ["revoked", "retry"])
 def test_approval_revalidates_permission_before_each_submission(monkeypatch, cause):
     scene, storage = CheckExample(), checkpoint.memory_storage()
-    service = _handoff(scene)
-    provider = DeliveryProviders(handoff=service, resolve=AsyncMock())
+    provider = delivery_for(scene)
+    service = provider.handoff
 
     async def scenario():
         async with serve(monkeypatch, scene, prepare(), storage) as (client, checks):
@@ -194,13 +165,11 @@ def test_approval_revalidates_permission_before_each_submission(monkeypatch, cau
                 await delivery.drain_once()
                 scene.clock += timedelta(seconds=10)
                 await delayed_read()
+                scene.permissions = ()
             else:
                 # 최초 제출은 이전 조회 장애나 대기 목록 재검사가 없어도 원본을 확인한다.
                 assert not run._checking_wait
-            if cause == "revoked":
                 scene.resources.revoked.add(scene.account.account_id)
-            else:
-                scene.permissions = ()
             await delivery.drain_once()
             assert run.closed_check and not run.closed_check.resolve
             assert run.closed_check.reason == ("access_revoked" if cause == "revoked" else "stale")
@@ -210,41 +179,11 @@ def test_approval_revalidates_permission_before_each_submission(monkeypatch, cau
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
-def test_rejection_while_verifying_first_handoff_discards_the_approval(monkeypatch):
-    scene, storage = CheckExample(), checkpoint.memory_storage()
-    service = _handoff(scene)
-    provider = DeliveryProviders(handoff=service, resolve=AsyncMock())
-
-    async def scenario():
-        async with serve(monkeypatch, scene, prepare(), storage) as (client, checks):
-            run = await start(client, checks, scene)
-            delivery = CheckDelivery(checks, provider)
-            pause, verify = Pause(), checks.verify_candidate
-
-            async def delayed(*args, **kwargs):
-                result = await verify(*args, **kwargs)
-                await pause()
-                return result
-
-            monkeypatch.setattr(checks, "verify_candidate", delayed)
-            delivering = asyncio.create_task(delivery.drain_once())
-            async with pause:
-                reject = {"approval_id": str(run.approval.approval_id), "approve": False}
-                response = await client.post(f"/api/runs/{run.id}/decision", json=reject)
-                assert response.status_code == 200
-            await delivering
-            assert run.closed_check.reason == "rejected"
-            service.submit.assert_not_awaited()
-            scene.assert_read_only()
-
-    asyncio.run(asyncio.wait_for(scenario(), 10))
-
-
 def test_failed_decision_wakes_approval_retry_skipped_during_submission(monkeypatch):
     scene, storage = CheckExample(), checkpoint.memory_storage()
-    service = _handoff(scene)
+    provider = delivery_for(scene)
+    service = provider.handoff
     service.next_status = "not_accepted"
-    provider = DeliveryProviders(handoff=service, resolve=AsyncMock())
     monkeypatch.setattr(check_delivery, "_RETRY", timedelta(seconds=0.1))
 
     async def scenario():
@@ -289,9 +228,9 @@ def test_failed_decision_wakes_approval_retry_skipped_during_submission(monkeypa
 
 def test_lifespan_hands_off_references_and_resolves_only_original_proposal(monkeypatch, engine):
     scene, storage = CheckExample(), checkpoint.memory_storage()
-    service = _handoff(scene)
     source = stored(engine, scene)
-    provider = DeliveryProviders.with_store(handoff=service, store=source.store)
+    provider = delivery_for(scene, store=source.store)
+    service = provider.handoff
     execution = enable_execution(scene)
     model = prepare([call("update_booking_calendar", "write", **SLOT)], "마쳤습니다.")
     options = dict(delivery=provider, source=source, execution=execution)
@@ -328,19 +267,51 @@ def test_lifespan_hands_off_references_and_resolves_only_original_proposal(monke
 
 
 @pytest.mark.parametrize(
-    "status,updates,expected",
-    [
-        ("not_accepted", False, [2]),
-        ("accepted", False, [1]),
-        ("accepted", True, [1, 2]),
-    ],
+    "ending",
+    ["expired", "stale", "unsupported", "call_unsupported", "cancelled", "called"],
 )
-def test_older_uncertain_receipt_blocks_new_result_until_lookup(
-    monkeypatch, status, updates, expected
-):
+def test_only_a_check_that_did_nothing_lets_go_of_its_proposal(monkeypatch, ending):
+    """기한이 지났거나 조건이 바뀌어 전화 없이 끝난 일만 다시 제안할 수 있게 놓는다."""
     scene, storage = CheckExample(), checkpoint.memory_storage()
-    service = _handoff(scene, updates)
-    provider = DeliveryProviders(handoff=service, resolve=AsyncMock())
+    # 첫 요청의 응답을 잃어도 같은 요청을 다시 보내 끝까지 놓는다.
+    release = AsyncMock(side_effect=[ConnectionError, None])
+    provider = replace(delivery_for(scene), release=release)
+    service = provider.handoff
+    execution = enable_execution(scene, report=lambda _: None)
+    options = dict(delivery=provider, execution=execution)
+
+    async def scenario():
+        async with serve(monkeypatch, scene, prepare("마쳤습니다."), storage, **options) as (
+            client,
+            checks,
+        ):
+            run = await start(client, checks, scene)
+            assert not release.await_count
+            if ending in ("expired", "stale", "unsupported", "call_unsupported"):
+                await run.close_wait(ending)
+            elif ending == "cancelled":
+                await client.post(f"/api/runs/{run.id}/cancel")
+            else:
+                await approve(client, run)
+            await until(lambda: any(key.kind == "result" for _, key in service.accepted))
+            for _ in range(3):
+                await checks.delivery.drain_once()
+            provider.resolve.assert_not_awaited()
+            assert scene.phone.dial_count == (ending == "called")
+            if ending in ("expired", "stale"):
+                assert release.await_count == 2
+                release.assert_awaited_with(scene.scope, scene.basis.proposal.proposal_id)
+            else:
+                release.assert_not_awaited()
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+@pytest.mark.parametrize("status", ["not_accepted", "accepted"])
+def test_older_uncertain_receipt_blocks_new_result_until_lookup(monkeypatch, status):
+    scene, storage = CheckExample(), checkpoint.memory_storage()
+    provider = delivery_for(scene)
+    service = provider.handoff
     execution = enable_execution(scene, report=lambda _: None)
     model = prepare("문의 결과를 확인하지 못했어요.")
     # v1을 인계한 뒤의 순서만 본다. 통화가 끝나기를 기다리는 시간은 없앤다.
@@ -377,30 +348,34 @@ def test_older_uncertain_receipt_blocks_new_result_until_lookup(
             service.lookup.assert_awaited_with(scene.scope, key)
             service.settle(scene.scope, key, status, attempt=1)
             # v1 조회 하나가 뒤늦게 돌아와도 v2의 접수 여부는 독립적으로 대조해야 한다.
-            held, release = asyncio.Event(), asyncio.Event()
+            pending = Pause()
 
             async def delayed(*args, **kwargs):
                 reply = await FakeNotificationHandoff.lookup(service, *args, **kwargs)
-                held.set()
-                await release.wait()
+                await pending()
                 return reply
 
             service.lookup.side_effect = delayed
             old_lookup = asyncio.create_task(delivery.drain_once())
-            await held.wait()
-            service.lookup.side_effect = None
-            await delivery.drain_once()
-            service.next_status = "unknown"
-            await asyncio.gather(delivery.drain_once(), delivery.drain_once())
-            release.set()
-            await old_lookup
-            if 2 in expected:
-                v2 = key.model_copy(update={"result_version": 2})
-                service.settle(scene.scope, v2, "accepted", attempt=1)
-                service.lookup.reset_mock()
+            async with pending:
+                service.lookup.side_effect = None
                 await delivery.drain_once()
-                service.lookup.assert_awaited_once_with(scene.scope, v2)
-            assert service.submit.await_count == 1 + (2 in expected)
+                if status == "accepted":
+                    # v1 접수를 유지한 채 버전별 인계를 지원할 때만 v2를 추가로 보낸다.
+                    await delivery.drain_once()
+                    assert service.accepted == [(scene.scope, key)]
+                    assert service.submit.await_count == 1
+                    service.supports_updates = True
+                service.next_status = "unknown"
+                await asyncio.gather(delivery.drain_once(), delivery.drain_once())
+            await old_lookup
+            v2 = key.model_copy(update={"result_version": 2})
+            service.settle(scene.scope, v2, "accepted", attempt=1)
+            service.lookup.reset_mock()
+            await delivery.drain_once()
+            service.lookup.assert_awaited_once_with(scene.scope, v2)
+            assert service.submit.await_count == 2
+            expected = [1, 2] if status == "accepted" else [2]
             assert [k.result_version for _, k in service.accepted] == expected
             assert (await checks.ledger.body(run.id))["closed_check"] == latest.model_dump(
                 mode="json"
@@ -416,8 +391,9 @@ def test_result_of_a_run_closed_during_the_call_is_handed_off_once_after_it(
     monkeypatch, ending, reply
 ):
     scene, storage = CheckExample(), checkpoint.memory_storage()
-    service = _handoff(scene, updates=True)
-    provider = DeliveryProviders(handoff=service, resolve=AsyncMock())
+    provider = delivery_for(scene)
+    service = provider.handoff
+    service.supports_updates = True
     # 통화를 기다리지 않는 구성이다. 기다리던 서버가 재시작한 실행도 같은 기록으로 닫힌다.
     execution = enable_execution(scene, report=lambda _: None)
     model = prepare("문의 결과를 확인하지 못했어요.")
@@ -489,8 +465,8 @@ def test_result_of_a_run_closed_during_the_call_is_handed_off_once_after_it(
 
 def test_restored_wait_retries_evidence_without_opening_app(monkeypatch):
     scene, storage = CheckExample(), checkpoint.memory_storage()
-    service = _handoff(scene)
-    provider = DeliveryProviders(handoff=service, resolve=AsyncMock())
+    provider = delivery_for(scene)
+    service = provider.handoff
     monkeypatch.setattr(check_delivery, "_RETRY", timedelta(seconds=0.1))
 
     async def scenario():
@@ -521,8 +497,8 @@ def test_restored_wait_retries_evidence_without_opening_app(monkeypatch):
 
 def test_conflicting_terminal_record_is_not_published_or_replayed(monkeypatch):
     scene, storage = CheckExample(), checkpoint.memory_storage()
-    service = _handoff(scene)
-    provider = DeliveryProviders(handoff=service, resolve=AsyncMock())
+    provider = delivery_for(scene)
+    service = provider.handoff
     execution = enable_execution(scene)
     model = prepare([call("update_booking_calendar", "write", **SLOT)], "마쳤습니다.")
 

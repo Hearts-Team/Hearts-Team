@@ -1648,6 +1648,331 @@ function openUsage(title, path) {
   tabs.lastElementChild.click();
 }
 
+const repository = "https://github.com/Hearts-Team/Hearts-Team";
+const stepStatusText = {
+  started: "시작", completed: "완료", failed: "실패", cancelled: "취소", interrupted: "중간에 끊김",
+  stopped: "중단", throttled: "요청 제한", queue_timeout: "대기 시간 초과", deferred: "보류",
+  waiting: "기다림", approved: "승인", rejected: "거절", expired: "만료", answered: "답변 받음",
+  suspended: "일시 중지", restored: "복원", resumed: "재개", reopened: "다시 열림",
+  recovering: "복구 중", warning: "경고", exhausted: "한도 소진",
+};
+const errorCodeText = {
+  TIMEOUT: "시간 초과", QUEUE_TIMEOUT: "대기 시간 초과", RETRY_EXHAUSTED: "재시도 한도 소진",
+  MODEL_UNAVAILABLE: "모델 응답 실패", OPENAI_ACCESS: "OpenAI 인증·접근 오류",
+  OPENAI_THROTTLED: "OpenAI 요청 제한", OPENAI_QUOTA: "OpenAI 결제 한도·크레딧 부족",
+  BEDROCK_THROTTLED: "Bedrock 요청 제한", BUDGET_EXCEEDED: "예산 초과", STEP_STOP: "단계 중단",
+  SAVE_FAILED: "저장 실패", CLEANUP_FAILED: "정리 실패", run: "실행 예산", daily: "서버 하루 예산",
+  key_daily: "키 하루 예산", user_daily: "사용자 하루 예산", background: "백그라운드 하루 예산",
+  policy_unavailable: "예산 설정 확인 실패", invalid_estimate: "예상 비용 오류",
+  ledger_unavailable: "비용 기록 확인 실패", unknown_price_or_limit: "단가·한도 미확인",
+  unknown: "원인 미확인", other: "그 밖의 오류",
+};
+
+function elapsed(ms) {
+  if (ms == null) return "미확인";
+  if (ms > 0 && ms < 1) return "1ms 미만";
+  if (Math.round(ms) < 1000) return Math.round(ms) + "ms";
+  const seconds = Math.round(ms / 100) / 10;
+  if (seconds < 60) return seconds + "초";
+  return (ms / 60000).toLocaleString("ko-KR", {maximumFractionDigits: 1}) + "분";
+}
+
+function percent(ratio) {
+  if (ratio > 0 && ratio < 0.001) return "0.1% 미만";
+  return Number((ratio * 100).toFixed(1)) + "%";
+}
+
+function times(value) {
+  return value.toLocaleString("ko-KR") + "회";
+}
+
+function monthDay(date) {
+  const [, month, day] = date.split("-").map(Number);
+  return month + "월 " + day + "일";
+}
+
+function showRelease(parent, release) {
+  const pull = /^pr-(\d+)$/.exec(release);
+  const commit = /^sha-([0-9a-f]{12})$/.exec(release);
+  if (!pull && !commit) return append(parent, "span", release ?? "미확인");
+  const link = append(parent, "a", pull ? "#" + pull[1] : commit[1]);
+  link.href = repository + (pull ? "/pull/" + pull[1] : "/commit/" + commit[1]);
+  link.target = "_blank";
+  link.rel = "noreferrer";
+}
+
+function showCauses(parent, {suspects, outside, alongside}) {
+  if (alongside) append(parent, "small", "같은 배포에서 좋아진 점: " + alongside);
+  if (!suspects.length) {
+    if (outside) append(parent, "small", "이때 바뀐 배포가 없어요. 외부 서비스, 설정, 사용 방식을 먼저 보세요.");
+    return;
+  }
+  const list = (line, items) => items.forEach(({release, previous}, index) => {
+    if (index) line.append(", ");
+    showRelease(line, release);
+    if (!previous) return;
+    line.append(" (직전 배포 ");
+    showRelease(line, previous);
+    line.append(" 다음)");
+  });
+  const line = append(parent, "small", "원인 후보 ");
+  list(line, suspects.slice(0, 3));
+  if (outside) line.append(" · 외부 서비스나 사용 방식 때문일 수도 있어요");
+  if (suspects.length <= 3) return;
+  // 실제 원인이 네 번째 뒤에 있는 일도 많아서 나머지도 펼쳐 볼 수 있게 한다.
+  const more = append(parent, "details", "");
+  append(more, "summary", "나머지 후보 " + (suspects.length - 3) + "개");
+  list(append(more, "small", ""), suspects.slice(3));
+}
+
+function knownCost(usage) {
+  if (!usage) return "해당 없음";
+  if (usage.missing_cost && !usage.known_cost_usd) return "미확인";
+  return usd(usage.known_cost_usd) + (usage.missing_cost ? " 이상" : "");
+}
+
+function bar(parent, ratio) {
+  const track = append(parent, "div", "", "metrics-bar");
+  track.setAttribute("aria-hidden", "true");
+  append(track, "div", "").style.width = ratio * 100 + "%";
+  return track;
+}
+
+function stepFacts(parent, step) {
+  const table = append(parent, "table", "", "metrics-facts");
+  const fact = (label, parts, className) => {
+    const row = append(table, "tr", "");
+    append(row, "th", label).scope = "row";
+    append(row, "td", parts.join(" · "), className);
+  };
+  const named = (counts, texts, withCode) => Object.entries(counts).map(([key, count]) => {
+    const text = Object.hasOwn(texts, key) ? texts[key] + (withCode ? " (" + key + ")" : "") : key;
+    return text + " " + times(count);
+  });
+  const {usage, calls, failed} = step;
+  if (calls == null) {
+    append(parent, "small", "실패나 경고만 기록하는 단계라 전체 횟수와 시간은 알 수 없어요.");
+    fact("실패", [times(failed)]);
+  } else {
+    fact("전체 시간", ["중앙값 " + elapsed(step.p50_ms), "p95 " + elapsed(step.p95_ms)]);
+    fact("자체 시간", [
+      "중앙값 " + elapsed(step.self_p50_ms), "p95 " + elapsed(step.self_p95_ms),
+      "합계 " + elapsed(step.self_total_ms),
+    ]);
+    fact("호출", [
+      times(calls), "실패 " + times(failed) + (calls ? " (" + percent(failed / calls) + ")" : ""),
+      "취소 " + times(step.cancelled),
+    ]);
+  }
+  const statuses = named(step.statuses, stepStatusText);
+  if (statuses.length) fact("상태", statuses);
+  const errors = named(step.errors, errorCodeText, true);
+  if (errors.length) fact("오류 코드", errors);
+  const outcomes = named(step.outcomes, toolOutcomeText);
+  if (outcomes.length) fact("업무 결과", outcomes);
+  if (usage) {
+    const number = value => value == null ? "미확인" : Math.round(value).toLocaleString("ko-KR");
+    const tokens = value => usage.missing_usage && !value ? "미확인" :
+      number(value) + (usage.missing_usage ? " 이상" : "");
+    fact("모델 전송", [
+      times(usage.sent), "재시도 " + times(usage.retries), "보내기 전에 멈춤 " + times(usage.held),
+    ]);
+    const models = named(usage.models, {});
+    if (models.length) fact("모델별 요청", models);
+    fact("토큰", [
+      "입력 " + tokens(usage.input_tokens), "출력 " + tokens(usage.output_tokens),
+      "전송당 입력 중앙값 " + number(usage.input_p50),
+    ]);
+    fact("비용", [knownCost(usage)]);
+    fact("대기 시간", [
+      "합계 " + elapsed(usage.wait_ms), "모델 응답 시간 합계 " + elapsed(usage.sdk_ms),
+    ]);
+  }
+  if (calls == null) return;
+  const missing = [
+    ["끝을 확인하지 못한 호출", step.unfinished], ["시간을 모르는 호출", step.untimed],
+    ["토큰", usage?.missing_usage], ["비용", usage?.missing_cost],
+  ].filter(([, count]) => count).map(([label, count]) => label + " " + times(count));
+  fact("미확인", missing.length ? missing : ["없음"], missing.length ? "usage-warning" : "");
+}
+
+function stepDays(parent, days) {
+  const table = append(parent, "table", "", "metrics-days");
+  const head = append(append(table, "thead", ""), "tr", "");
+  for (const label of ["날짜", "호출", "중앙값"]) append(head, "th", label).scope = "col";
+  const rows = append(table, "tbody", "");
+  const most = Math.max(...days.map(day => day.calls));
+  const slowest = Math.max(...days.map(day => day.p50_ms ?? 0));
+  for (const {day, calls, failed, p50_ms} of days) {
+    const row = append(rows, "tr", "");
+    append(row, "th", monthDay(day)).scope = "row";
+    const count = append(row, "td", times(calls) + (failed ? " · 실패 " + times(failed) : ""));
+    if (most) bar(count, calls / most);
+    const time = append(row, "td", elapsed(p50_ms));
+    if (p50_ms != null && slowest) bar(time, p50_ms / slowest);
+  }
+}
+
+// 단계마다 한 번만 만들고 정렬할 때는 순서와 값만 바꾼다. 펼쳐 둔 상세가 닫히지 않게 한다.
+function showSteps(parent, steps) {
+  const sum = amount => steps.reduce((total, step) => total + (amount(step) ?? 0), 0);
+  const cost = ({usage}) => usage?.missing_cost && !usage.known_cost_usd ? null : usage?.known_cost_usd;
+  const failed = step => step.failed;
+  const totalCost = sum(cost);
+  const totalFailed = sum(failed);
+  const views = [
+    ["시간", "자체 시간의 합과, 모든 단계에서 차지하는 비중이에요.", step => step.self_total_ms,
+      step => step.share,
+      step => elapsed(step.self_total_ms) + (step.share == null ? "" : " · " + percent(step.share))],
+    ["비용", "확인된 모델 비용의 합이에요. 막대는 모든 단계의 비용에서 차지하는 비중이에요.", cost,
+      step => cost(step) != null && totalCost ? cost(step) / totalCost : null, step => knownCost(step.usage)],
+    ["실패", "실패한 횟수예요. 막대는 모든 단계의 실패에서 차지하는 비중이에요.", failed,
+      step => totalFailed ? step.failed / totalFailed : null,
+      step => step.calls == null ? "실패 " + times(step.failed) :
+        times(step.calls) + " 중 " + times(step.failed)],
+  ];
+  const head = append(parent, "div", "", "metrics-head");
+  append(head, "h3", "단계별 상태");
+  const tabs = append(head, "div", "", "usage-period");
+  tabs.setAttribute("role", "group");
+  tabs.setAttribute("aria-label", "정렬 기준");
+  const note = append(parent, "small", "");
+  const list = append(parent, "div", "", "metrics-steps");
+  const rows = new Map(steps.map(step => {
+    const row = append(list, "details", "");
+    const summary = append(row, "summary", "");
+    const name = append(summary, "span", "", "metrics-name");
+    append(name, "strong", step.label);
+    append(name, "small", step.area);
+    const value = append(summary, "span", "", "metrics-value");
+    icon(summary, "down");
+    const detail = append(row, "div", "", "metrics-detail");
+    stepFacts(detail, step);
+    if (step.calls != null && step.daily.length > 1) stepDays(detail, step.daily);
+    return [step.step, {step, row, summary, value}];
+  }));
+
+  function sort(button, [, text, amount, share, format]) {
+    for (const choice of tabs.children) choice.setAttribute("aria-pressed", choice === button);
+    note.textContent = text;
+    const order = [...rows.values()].sort((a, b) => (amount(b.step) ?? -1) - (amount(a.step) ?? -1));
+    for (const {step, summary, value} of order) {
+      value.textContent = format(step);
+      summary.querySelector(".metrics-bar")?.remove();
+      const ratio = share(step);
+      if (ratio != null) bar(summary, ratio);
+    }
+    list.append(...order.map(({row}) => row));
+  }
+  for (const view of views) {
+    const button = append(tabs, "button", view[0]);
+    button.onclick = () => sort(button, view);
+  }
+  tabs.firstElementChild.click();
+  return rows;
+}
+
+function openMetrics() {
+  const root = append(openDialog("기능별 병목"), "div", "", "usage-report metrics-report");
+  const tabs = append(root, "div", "", "usage-period");
+  tabs.setAttribute("role", "group");
+  tabs.setAttribute("aria-label", "기간");
+  const status = append(root, "div", "", "metrics-status");
+  status.setAttribute("role", "status");
+  const body = append(root, "div", "");
+
+  function heading(parent, {step, label, area}, rows) {
+    const line = append(parent, "div", "", "metrics-heading");
+    const name = append(line, "span", "", "metrics-name");
+    append(name, "strong", label);
+    append(name, "small", area);
+    const target = rows.get(step);
+    if (!target) return name;
+    const button = append(line, "button", "근거 보기");
+    button.setAttribute("aria-label", label + " 근거 보기");
+    button.onclick = () => {
+      target.row.open = true;
+      target.summary.focus({preventScroll: true});
+      target.row.scrollIntoView();
+    };
+    return name;
+  }
+
+  function showPriorities(parent, items, rows) {
+    append(parent, "h3", "먼저 볼 것");
+    if (!items.length) {
+      append(parent, "small", "지금 먼저 고칠 곳은 찾지 못했어요. 기록이 적으면 문제가 있어도 나타나지 않을 수 있어요.");
+      return;
+    }
+    const list = append(parent, "ol", "", "metrics-priorities");
+    for (const item of items) {
+      const row = append(append(list, "li", ""), "div", "");
+      heading(row, item, rows);
+      append(row, "div", item.text);
+      showCauses(row, {...item, suspects: item.suspects.map(release => ({release}))});
+    }
+  }
+
+  function showChanges(parent, changes, rows) {
+    append(parent, "h3", "달라진 점");
+    if (!changes.length) return append(parent, "small", "이 기간에는 뚜렷한 변화가 없어요.");
+    const list = append(parent, "ul", "", "metrics-changes");
+    for (const change of changes) {
+      const row = append(list, "li", "");
+      const name = heading(row, change, rows);
+      const tag = document.createElement("span");
+      tag.className = "metrics-tag " + (change.worse ? "worse" : "better");
+      tag.textContent = change.worse ? "나빠짐" : "좋아짐";
+      name.prepend(tag);
+      append(row, "div", change.text);
+      const count = value => value.toLocaleString("ko-KR") + "건";
+      append(row, "small", monthDay(change.since) + "부터 · 앞 " + count(change.before_count) + "과 뒤 " +
+        count(change.after_count) + " 비교" + (change.ongoing ? "" : " · 지난 변화"));
+      showCauses(row, change);
+    }
+  }
+
+  async function load(button, days) {
+    for (const choice of tabs.children) choice.setAttribute("aria-pressed", choice === button);
+    const result = document.createElement("div");
+    body.replaceChildren(result);
+    status.textContent = "기능별 수치를 불러오는 중이에요.";
+    let data;
+    try {
+      data = await api("/runs/metrics?days=" + days);
+    } catch (err) {
+      if (result.isConnected) status.textContent = err.message;
+      return;
+    }
+    if (!result.isConnected) return;
+    const {start_date: from, end_date: to, first_date: first} = data;
+    status.textContent = "";
+    const line = append(status, "small", (from === to ? "" : monthDay(from) + " – ") + monthDay(to) + " · 지금 켜진 배포 ");
+    showRelease(line, data.release);
+    if (first > from) append(status, "small", monthDay(first) + "부터 모은 기록이에요.");
+    if (!data.persistent) append(status, "small", "기록이 저장되지 않고 있어서 서버를 다시 시작하면 사라져요.", "usage-warning");
+    if (!data.steps.length) {
+      append(result, "p", "이 기간에는 모은 기록이 없어요. Mock이 아닌 모델로 메시지를 한 번 보내 보면 여기에 나타나요.");
+      return;
+    }
+    const top = append(result, "section", "");
+    const middle = append(result, "section", "");
+    const rows = showSteps(append(result, "section", ""), data.steps);
+    showPriorities(top, data.priorities, rows);
+    showChanges(middle, data.changes, rows);
+    const help = append(result, "small", "자체 시간은 하위 호출을 뺀 시간이고, 사람을 기다린 시간은 넣지 않아요. Mock 실행은 뺀 수치예요. ", "metrics-help");
+    const link = append(help, "a", "사용법 문서");
+    link.href = repository + "/blob/dev/docs/team-metrics.md";
+    link.target = "_blank";
+    link.rel = "noreferrer";
+  }
+  for (const [days, label] of [[1, "오늘"], [7, "최근 7일"], [30, "최근 30일"]]) {
+    const button = append(tabs, "button", label);
+    button.onclick = () => load(button, days);
+  }
+  tabs.children[1].click();
+}
+
 $("#settings").onclick = () => {
   const panel = openDialog("실행 설정");
   if (!config) return append(panel, "p", "설정을 불러올 수 없습니다. 서버 연결을 확인하세요.");
@@ -1661,6 +1986,7 @@ $("#settings").onclick = () => {
     usageButton("팀 API 키 사용량", "/developer/keys?usage_days=");
     append(panel, "button", "팀 API 키 관리 →", "outline keys-link").onclick = openKeys;
   }
+  append(panel, "button", "기능별 병목 →", "outline keys-link").onclick = openMetrics;
   const section = (name, content) => {
     append(panel, "h3", name);
     append(panel, "p", content);

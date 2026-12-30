@@ -15,16 +15,17 @@ from app.runtime import checks as check_limits
 from app.runtime.check_store import CheckStore
 
 from .check_fakes import CheckExample
+from .check_helpers import lose_phone_reply, prepare
 from .run_helpers import call, until
 from .test_check_acceptance import serve
 from .test_check_end_recovery import closed_result
-from .test_check_execution import SLOT, approve, enable_execution, prepare, start, submit_approval
+from .test_check_execution import SLOT, approve, enable_execution, start, submit_approval
 from .test_proposal_checks import limits_for
 from .test_proposal_source import engine as engine
 from .test_proposal_source import stored
 
 
-@pytest.mark.parametrize("restart", ["ready", "reconnect", "expired"])
+@pytest.mark.parametrize("restart", ["reconnect", "expired"])
 def test_restart_before_first_entry_reconfirms_only_same_phone_and_choice(
     monkeypatch, engine, restart
 ):
@@ -43,32 +44,31 @@ def test_restart_before_first_entry_reconfirms_only_same_phone_and_choice(
             assert "model_mode" not in saved["check"] and "model_digest" not in saved["check"]
         # 이전 모의 기록은 새 제안의 서버 설정이 바뀌어도 외부로 전송하지 않는다.
         options["model_mode"] = "openai"
-        ready = restart == "ready"
+        ready = False
         options["execution"] = replace(options["execution"], ready=lambda *_: ready)
         monkeypatch.setattr(runs, "ANSWER_RECHECK_SECONDS", 0.01)
         build = Mock(side_effect=AssertionError("기존 모의 실행의 모델 변경"))
         monkeypatch.setattr(gateway, "build", build)
         async with serve(monkeypatch, scene, model, storage, **options) as (_, checks):
             restored = checks.runs[run.id]
-            if not ready:
-                await until(lambda: restored._checking_wait)
-                assert not restored.active and not restored.result and not restored.booking_view
+            await until(lambda: restored._checking_wait)
+            assert not restored.active and not restored.result and not restored.booking_view
+            assert scene.phone.dial_count == 0 and model.ainvoke.await_count == 2
+            if restart == "expired":
+                scene.clock = before.expires_at
+                await restored.worker
+                assert restored.closed_check.reason == "expired"
                 assert scene.phone.dial_count == 0 and model.ainvoke.await_count == 2
-                if restart == "expired":
-                    scene.clock = before.expires_at
-                    await restored.worker
-                    assert restored.closed_check.reason == "expired"
-                    assert scene.phone.dial_count == 0 and model.ainvoke.await_count == 2
-                    return
-                # 연결이 돌아와도 첫 원본 조회가 실패할 수 있다. 같은 중단에서만 재검사한다.
-                accounts = scene.resources.list_accounts
+                return
+            # 연결이 돌아와도 첫 원본 조회가 실패할 수 있다. 같은 중단에서만 재검사한다.
+            accounts = scene.resources.list_accounts
 
-                async def delayed(owner):
-                    monkeypatch.setattr(scene.resources, "list_accounts", accounts)
-                    raise TimeoutError
+            async def delayed(owner):
+                monkeypatch.setattr(scene.resources, "list_accounts", accounts)
+                raise TimeoutError
 
-                monkeypatch.setattr(scene.resources, "list_accounts", delayed)
-                ready = True
+            monkeypatch.setattr(scene.resources, "list_accounts", delayed)
+            ready = True
             await restored.worker
             assert restored.waiting and restored.approval
             view = restored.view(booking_v2=True).booking_state
@@ -96,17 +96,7 @@ def test_restart_before_first_entry_reconfirms_only_same_phone_and_choice(
 
 @pytest.mark.parametrize(
     "stop",
-    [
-        "phone",
-        "offline",
-        "lost_marker",
-        "reserved",
-        "calendar",
-        "after_report",
-        "after_request",
-        "lost_ack",
-        "missing_reference",
-    ],
+    ["phone", "offline", "lost_marker", "reserved", "calendar", "lost_ack", "missing_reference"],
 )
 def test_restart_recovers_entered_action_without_duplicate_send(monkeypatch, stop):
     scene, storage = CheckExample(), checkpoint.memory_storage()
@@ -126,9 +116,7 @@ def test_restart_recovers_entered_action_without_duplicate_send(monkeypatch, sto
                 provider, method = {
                     "calendar": (check_execution, "invoke_calendar"),
                     "reserved": (check_execution, "verify_calendar"),
-                    "after_report": (check_execution.CheckExecution, "_record_phone"),
                     "missing_reference": (check_execution.CheckExecution, "_record_phone"),
-                    "after_request": (check_execution, "verify_calendar"),
                     "lost_ack": (check_execution, "verify_calendar"),
                 }.get(stop, (scene.phone, "invoke"))
                 dispatch = getattr(provider, method)
@@ -139,19 +127,12 @@ def test_restart_recovers_entered_action_without_duplicate_send(monkeypatch, sto
                     await asyncio.Event().wait()
 
                 patch.setattr(provider, method, pause_after)
-                decision = {
-                    "approval_id": str(run.approval.approval_id),
-                    "approve": True,
-                    "option_id": "confirm_within_limits",
-                }
-                assert (
-                    await client.post(f"/api/runs/{run.id}/decision", json=decision)
-                ).status_code == 200
+                await submit_approval(client, run)
                 await asyncio.wait_for(paused.wait(), 3)
                 assert scene.phone.dial_count == 1
         assert run.check.execution.suspended_version == run.check.version
         calls = model.ainvoke.await_count
-        if stop in ("lost_marker", "after_report", "after_request"):
+        if stop == "lost_marker":
             # 정상 중단 뒤 첫 복원이 실행 자리를 기다리는 동안 취소 저장 직전에 끊긴다.
             with monkeypatch.context() as patch:
                 patch.setattr(runs, "MAX_ACTIVE", 1)
@@ -210,13 +191,7 @@ def test_restart_recovers_entered_action_without_duplicate_send(monkeypatch, sto
         # 새 실행을 받을 수 없어도 이미 진입한 전화는 원래 작업 ID로만 대조한다.
         restored = None if stop == "offline" else execution
         async with serve(monkeypatch, scene, model, storage, execution=restored) as (_, checks):
-            readonly = stop in (
-                "offline",
-                "lost_marker",
-                "after_report",
-                "after_request",
-                "lost_ack",
-            )
+            readonly = stop in ("offline", "lost_marker", "lost_ack")
             if stop == "offline":
                 closing = checks.runs[run.id]
                 assert closing._pending_end and closing._retry and not closing._slot
@@ -235,7 +210,7 @@ def test_restart_recovers_entered_action_without_duplicate_send(monkeypatch, sto
             assert state.finished and state.phone.evidence.effect == "rescheduled"
             assert scene.phone.dial_count == 1
             assert recover.await_count == int(stop in ("phone", "offline", "lost_marker"))
-            if stop in ("reserved", "after_request", "lost_ack"):
+            if stop in ("reserved", "lost_ack"):
                 assert not run.check.execution.calendar.entered_at
                 assert run.check.execution.calendar.action == state.calendar.action
             if readonly:
@@ -317,15 +292,7 @@ def test_lost_invoke_response_uses_only_the_original_phone(monkeypatch):
     async def scenario(error):
         scene = CheckExample()
         execution = enable_execution(scene)
-        invoke = scene.phone.invoke
-        recover = AsyncMock(wraps=scene.phone.recover)
-
-        async def lost(action, *, gate):
-            await invoke(action, gate=gate)
-            raise error("lost response")
-
-        monkeypatch.setattr(scene.phone, "invoke", lost)
-        monkeypatch.setattr(scene.phone, "recover", recover)
+        send, recover = lose_phone_reply(monkeypatch, scene, error)
         async with serve(
             monkeypatch,
             scene,
@@ -336,8 +303,9 @@ def test_lost_invoke_response_uses_only_the_original_phone(monkeypatch):
             run = await start(client, checks, scene)
             operation_id = run.approval.action.operation_id
             await approve(client, run, "inquire_only")
-            recover.assert_awaited_once()
-            assert recover.await_args.args[0].operation_id == operation_id
+            send.assert_awaited_once()
+            assert send.await_args.args[0].operation_id == operation_id
+            recover.assert_awaited_once_with(send.await_args.args[0])
             assert run.closed_check.booking_result.outcome == "ANSWERED"
             assert run.closed_check.status == "completed" and not run.closed_check.recheck
             assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0

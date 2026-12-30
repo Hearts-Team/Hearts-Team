@@ -48,12 +48,17 @@ from .phone import (
 )
 
 
-def allowed_destination(number: str) -> bool:
-    """When the pilot allowlist is set, even an empty list must fail closed."""
+def _pilot_numbers() -> set[str] | None:
     allowed = os.environ.get("HEARTS_BOOKING_INQUIRY_NUMBERS")
     if allowed is None:
-        return True
-    return normalize(number) in {part.strip() for part in allowed.split(",") if part.strip()}
+        return None
+    return {part.strip() for part in allowed.split(",") if part.strip()}
+
+
+def allowed_destination(number: str, *, required: bool = False) -> bool:
+    """An empty list always blocks calls. Checkup inquiries also require an explicit list."""
+    allowed = _pilot_numbers()
+    return not required if allowed is None else normalize(number) in allowed
 
 
 @dataclass(frozen=True)
@@ -213,15 +218,19 @@ class KatBookingPhone:
         resources: BookingResources,
         *,
         inquiry_numbers: frozenset[str],
+        checkup_only: bool = False,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ):
         self.service = service
         self.owner = owner
         self.resources = resources
+        self._checkup_only = checkup_only
         # 등록부에는 발신 시 원본과 일치하는지 확인할 비교값만 둔다.
         self._key = secrets.token_bytes(32)
         self._contacts = frozenset(
-            self._tag(normalize(n)) for n in inquiry_numbers if allowed_destination(n)
+            self._tag(normalize(n))
+            for n in inquiry_numbers
+            if allowed_destination(n, required=checkup_only)
         )
         self.now = now
         self._bindings: dict[UUID, _Binding] = {}
@@ -231,6 +240,13 @@ class KatBookingPhone:
 
     def _tag(self, number: str) -> bytes:
         return hmac.digest(self._key, number.encode(), "sha256")
+
+    def _checkup_permitted(self, req: CallRequirements) -> bool:
+        if not self._checkup_only:
+            return True
+        return req.mode == "inquire_only" and any(
+            self._tag(number) in self._contacts for number in _pilot_numbers() or ()
+        )
 
     def _can_confirm(self) -> bool:
         numbers = self.service.client.settings.confirm_numbers if self.service else ()
@@ -289,6 +305,7 @@ class KatBookingPhone:
             and settings
             and settings.result_url
             and settings.result_secret
+            and self._checkup_permitted(req)
             and (
                 not confirm or (self._can_confirm() and not self._maybe_booked(req, others=others))
             )
@@ -338,6 +355,7 @@ class KatBookingPhone:
             or action.tool_name != "propose_booking"
             or view.reason == "alternative"
             or previous_report is not None
+            or not self._checkup_permitted(req)
             or (req.mode != "inquire_only" and not self._can_confirm())
             or call.disclosures
             or not resource_id
@@ -431,6 +449,10 @@ class KatBookingPhone:
                         return await self._block(record, "expired")
                     if not gate.allows(now):
                         return await self._block(record, "stopped")
+                    if self._checkup_only and not allowed_destination(
+                        spec.phone_number, required=True
+                    ):
+                        return await self._block(record, "target_changed")
                     try:
                         record.receipt = await self.service.client.make_phone_call(
                             group, channel, agent, action.operation_id, spec
@@ -478,7 +500,8 @@ class KatBookingPhone:
         number = normalize(contact.phone_number)
         if (
             (contact.branch_ref, contact.contact_ref) != (req.branch_ref, req.contact_ref)
-            or not allowed_destination(number)
+            or (self._checkup_only and req.mode != "inquire_only")
+            or not allowed_destination(number, required=self._checkup_only)
             or self._tag(number) not in self._contacts
             or inspected.checked_at > self.now()
         ):
@@ -523,10 +546,13 @@ class KatBookingPhone:
                 await self.service._poll(record)
                 receipt = record.receipt
                 # 끊긴 통화라도 확정 전화의 보고가 있으면 예약됐을 수 있다. 미확인으로 묻어 두지 않는다.
-                readable = FINAL if isinstance(record.report, ConfirmReport) else {"COMPLETED"}
+                report = record.report
+                readable = FINAL if isinstance(report, ConfirmReport) else {"COMPLETED"}
                 if (
                     receipt.status in readable
-                    and record.report
+                    and report is not None
+                    and type(report) is record.report_type
+                    and report.operationId == action.operation_id
                     and receipt.callHistoryId
                     and receipt.callHistoryId == record.history_id
                 ):
