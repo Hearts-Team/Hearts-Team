@@ -393,6 +393,7 @@ def test_result_of_a_run_closed_during_the_call_is_handed_off_once_after_it(
     scene, storage = CheckExample(), checkpoint.memory_storage()
     provider = delivery_for(scene)
     service = provider.handoff
+    service.supports_updates = True
     # 통화를 기다리지 않는 구성이다. 기다리던 서버가 재시작한 실행도 같은 기록으로 닫힌다.
     execution = enable_execution(scene, report=lambda _: None)
     model = prepare("문의 결과를 확인하지 못했어요.")
