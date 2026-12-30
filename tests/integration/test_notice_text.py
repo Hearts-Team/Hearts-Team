@@ -12,6 +12,7 @@ from app.integration.notice_text import (
     prepare,
     says_booked,
     says_cancelled,
+    says_moved,
 )
 
 
@@ -314,6 +315,26 @@ def test_only_a_fixed_booking_counts():
         "예약하신 12/30 10시 진료가 어렵게 되어 12/31까지 다시 예약해 주시기 바랍니다",
     ):
         assert not says_booked(text), text
+
+
+def test_a_text_about_a_new_time_is_noticed():
+    for text in (
+        "치과 예약이 12월 31일 15시에서 1월 3일 10시로 변경되었습니다",
+        "치과 예약 변경 전 12월 31일 15시 변경 후 1월 3일 10시",
+        "[예약 변경] 12/31 15:00 → 1/3 10:00 치과",
+        "기존 12/31(목) 15:00 -> 1/3(일) 10:00 치과 예약",
+        "치과 예약이 12/31 15:00에서 1/3 10:00으로 변경 완료",
+        "진료 시간을 1월 3일 10시로 미뤘습니다",
+        "건강검진 기한이 12월 31일에서 1월 29일로 연장되었습니다",
+    ):
+        assert says_moved(text), text
+    for text in (
+        "12월 31일 15시 치과 예약입니다. 변경은 12월 30일 18시까지 연락 주세요",
+        "12월 31일 15시 치과 예약입니다. 변경 후에는 환불되지 않습니다",
+        "12월 31일 15시 치과 예약입니다. 진료 시간 9시~18시",
+        "이미 예약을 변경하셨다면 무시하세요",
+    ):
+        assert not says_moved(text), text
 
 
 def test_only_a_moved_deadline_counts():
