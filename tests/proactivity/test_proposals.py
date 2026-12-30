@@ -576,8 +576,12 @@ def test_the_notice_model_also_compares_two_offers(service, monkeypatch):
     assert roles == [ModelRole.NOTICE_READ]
 
 
-def test_a_conflict_that_was_resolved_is_offered_again_after_an_edit(service):
-    """옮겼던 회의가 되돌아오면 같은 시간에 다시 겹친다. 끝난 마감과 달리 막지 않는다."""
+@pytest.mark.parametrize("by_phone", [False, True])
+def test_a_conflict_that_was_resolved_is_offered_again_after_an_edit(service, by_phone):
+    """옮겼던 회의가 되돌아오면 같은 시간에 다시 겹친다. 끝난 마감과 달리 막지 않는다.
+
+    전화로 옮긴 예약도 같다. 본인이 원래 시각으로 되돌린 것인지, 옛 시각이 남은 것인지 구별할 수 없다.
+    """
     judge = service()
     fields = {"source": "notification", "event_type": "notification", "resource_id": "own"}
 
@@ -588,6 +592,8 @@ def test_a_conflict_that_was_resolved_is_offered_again_after_an_edit(service):
         return asyncio.run(judge.evaluate_calendar(one, calendar, until=at("9 13:00")))
 
     first = offer("r1", "가상 수업")
+    if by_phone:
+        assert take(judge, first) == "held"
     asyncio.run(judge.resolve(ME, first.proposal_id))
     again = offer("r2", "가상 수업 (시간 확인)")
     assert again and again.kind == "schedule_conflict"
