@@ -17,7 +17,9 @@ from app.integration.connectors.kat import KatClient, KatSettings, Receipt
 from app.interaction import phone as phone_module
 from app.interaction.booking_phone import KatBookingPhone
 from app.interaction.phone import ConfirmReport, InquiryState, PhoneService
-from app.runtime.check_results import project_result
+from app.runtime.check_end import build_closed_check
+from app.runtime.check_execution import _phone_phase
+from app.runtime.check_results import left_undone, project_result
 from mocks.check_fixtures import CheckExample
 from tests.runtime.test_check_results import approved
 
@@ -462,6 +464,22 @@ def test_unanswered_call_is_told_apart_from_a_cut_off_one(status, reached, name,
             f"상대가 전화를 받지 않았거나 통화 중이어서 {undone} "
             "자동으로 다시 걸지 않으니 필요하면 직접 연락해 주세요."
         )
+    # 말하지 못한 예약만 다시 제안하고, 새로 승인한 전화에 자리를 내준다.
+    phase = _phone_phase(action, called, evidence, called.observed_at)
+    assert phase == ("unknown" if reached else "blocked")
+
+    def released(**changes):
+        state.execution = state.execution.model_copy(update=changes)
+        until = state.execution.target_until
+        closed = build_closed_check(
+            state, TaskStatus.FAILED, None, view_version=1, expires_at=until
+        )
+        return left_undone(closed)
+
+    assert released() != reached
+    # 앞서 대안을 들은 통화가 있거나 사용자가 중지했으면 풀지 않는다.
+    assert not released(history=(state.execution,))
+    assert not released(history=(), cancelled=True)
     assert not case.fake.dials
 
 

@@ -38,7 +38,7 @@ class DeliveryProviders:
     handoff: NotificationHandoff
     resolve: Callable[[Scope, UUID], Awaitable[None]]
     resolved: Callable[[Scope, UUID], Awaitable[bool | None]] | None = None
-    # 아무것도 하지 않고 끝낸 제안의 보류를 푼다. 같은 제안에 여러 번 불러도 결과가 같아야 한다.
+    # 예약처와 말하지 못하고 끝낸 제안의 보류를 푼다. 같은 제안에 여러 번 불러도 결과가 같아야 한다.
     release: Callable[[Scope, UUID], Awaitable[None]] | None = None
 
     @classmethod

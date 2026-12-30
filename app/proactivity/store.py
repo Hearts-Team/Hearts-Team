@@ -67,7 +67,7 @@ proposals = sa.Table(
     # 이때까지 같은 일을 다시 제안할 수 있고, 이때까지 근거를 조회할 수 있다.
     sa.Column("reoffer_until", UtcDateTime),
     sa.Column("reference_until", UtcDateTime),
-    # Runtime이 맡았으면 그 사유, 아무것도 하지 않고 놓았으면 released. 비어 있으면 맡긴 적이 없다.
+    # Runtime이 맡았으면 그 사유, 예약처와 말하지 못하고 놓았으면 released. 비어 있으면 맡긴 적이 없다.
     sa.Column("hold", sa.Text),
     # 한 소식으로는 한 번만 제안한다.
     sa.Index("ux_proactivity_proposals_event", "user_id", "assistant_id", "event_id", unique=True),
@@ -446,7 +446,7 @@ class Store:
             return "held"
 
     def release_proposal(self, scope: Scope, proposal_id: UUID) -> None:
-        """Runtime이 아무것도 하지 않고 끝낸 제안을 닫고 보류를 푼다. 같은 일을 다시 제안할 수 있다.
+        """Runtime이 예약처와 말하지 못하고 끝낸 제안을 닫고 보류를 푼다. 같은 일을 다시 제안할 수 있다.
 
         비우지 않고 놓았다고 적는다. 끝나기 전에 보낸 보류가 뒤늦게 저장돼도 다시 막지 못한다. 해결된
         제안과 맡았는지 모르는 상태(uncertain)는 건드리지 않는다. 여러 번 불러도 결과가 같다.

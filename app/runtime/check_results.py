@@ -203,6 +203,20 @@ def unreached(report: CallEvidence) -> bool:
     return report.report == "final" and report.effect == "unchanged" and report.answer == "unknown"
 
 
+def never_spoke(step: ApprovedStep) -> bool:
+    """예약처와 한 번도 말하지 않았다고 확인된 실행인가. 걸지 않았거나, 걸었지만 연결되지 않았다.
+
+    이런 전화로는 예약이 바뀔 수 없다. 앞서 통화한 실행의 추가 발신은 해당하지 않는다.
+    """
+    report = step.phone.evidence
+    earlier = getattr(step, "history", ())
+    return bool(
+        report
+        and (report.dispatch == "not_sent" or unreached(report))
+        and not any(previous.phone.entered_at for previous in earlier)
+    )
+
+
 def _missed(req: CallRequirements) -> BookingResult:
     if req.mode == "inquire_only":
         undone = "가능한 시간을 묻지 못했어요."
@@ -358,12 +372,14 @@ def _review(
 
 
 def left_undone(closed: ClosedCheck) -> bool:
-    """전화를 걸지 않았다고 확인된 채 끝나, 다음 알림에서 같은 일을 다시 도와도 되는가.
+    """예약처와 말하지 못했다고 확인된 채 끝나, 다음 알림에서 같은 일을 다시 도와도 되는가.
 
     사용자가 거절하거나 중지한 일, 이미 해결된 일, 처리할 방법이 없다고 확인한 일은 다시 알리지 않는다.
     """
-    # 전화했거나, 했는지 모르면 예약 결과가 있다.
-    if closed.booking_result or (closed.execution and closed.execution.cancelled):
+    if closed.execution and closed.execution.cancelled:
+        return False
+    # 전화했거나, 했는지 모르면 예약 결과가 있다. 그 가운데 연결되지 않은 전화만 하지 않은 것과 같다.
+    if closed.booking_result and not never_spoke(closed.execution):
         return False
     if closed.reason is None:
         return closed.status != TaskStatus.CANCELLED

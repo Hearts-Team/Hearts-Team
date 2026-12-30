@@ -1,4 +1,4 @@
-"""전화하지 않고 끝난 확인 뒤에 같은 일을 다시 돕기. 실제 PostgreSQL과 가상 KAT로 승인까지 잇는다."""
+"""예약처와 말하지 못하고 끝난 확인 뒤에 같은 일을 다시 돕기. 실제 PostgreSQL과 가상 KAT로 승인까지 잇는다."""
 
 import asyncio
 from datetime import datetime, timedelta
@@ -6,19 +6,22 @@ from uuid import UUID
 
 import pytest
 
+from app.contracts import IncomingNotification
 from app.integration.connectors.kat import KatClient, KatError
 from app.interaction import phone
 from app.runtime import graph
 
 from .api_helpers import shared_client
-from .test_booking_confirm_calls import Visit, _finish
+from .test_booking_confirm_calls import BOTH, Visit, _finish
 from .test_booking_confirm_calls import kat as kat
+from .test_booking_confirm_calls import listed as listed
 from .test_booking_inquiries import _calling, _notice
 from .test_booking_inquiries import live as live
 from .test_notice_proposals import put_event
 
 pytestmark = pytest.mark.runtime_db
 TITLE = "도예 수업"
+MISSED = "자동으로 다시 걸지 않으니 필요하면 직접 연락해 주세요."
 
 
 @pytest.fixture(autouse=True)
@@ -40,6 +43,18 @@ def hold(visit, live):
     client.portal.call(client.app_state["checks"].delivery.drain_once)
     records = client.app_state["booking"].store.problem(scope, UUID(visit.proposal))
     return records[-1].hold
+
+
+def together(visit, live):
+    """같은 예약을 알리는 문자 두 통이 동시에 왔을 때의 제안."""
+    client, (scope,) = visit.client, live[0].owners
+    notices = [IncomingNotification(**_notice(visit.device, TITLE)) for _ in range(2)]
+
+    async def receive():
+        booking = client.app_state["booking"]
+        return await asyncio.gather(*(booking.receive(scope, notice) for notice in notices))
+
+    return [str(pid) for received in client.portal.call(receive) for pid in received.proposal_ids]
 
 
 def unanswered(visit, kat, monkeypatch):
@@ -194,3 +209,132 @@ def test_a_check_the_user_stopped_stays_quiet(proxy, live, kat, api, ending):
         assert visit.closed()["status"] == "cancelled"
         assert hold(visit, live) == "accepted" and again(visit) == []
         assert not kat.events and api[0] == []
+
+
+@pytest.mark.parametrize(
+    ("state", "deadline", "option"),
+    [
+        ("NO_ANSWER", False, "confirm_within_limits"),
+        ("BUSY", True, "confirm_within_limits"),
+        ("REJECTED", False, "inquire_only"),
+    ],
+)
+def test_a_call_nobody_answered_can_be_approved_again(
+    proxy, live, kat, api, listed, monkeypatch, state, deadline, option
+):
+    """받지 않아 돕지 못한 일은 다음 문자에서 다시 돕는다. 저절로 제안하거나 다시 걸지는 않는다."""
+    with shared_client(proxy) as client:
+        visit = Visit(client, TITLE, deadline=deadline)
+        first = visit.path
+        for _ in range(2):
+            _finish(api)
+        visit.approve(option).raise_for_status()
+        _calling(client, visit.path, visit.owner)
+        # 벨이 울리는 동안에는 또 제안하지 않는다.
+        assert again(visit) == []
+        kat.state = state
+        ended = visit.outcome("UNKNOWN")
+        assert ended["message"].endswith(MISSED) and hold(visit, live) == "released"
+        client.portal.call(client.app_state["booking"].review_due)
+        assert client.get("/api/proposals", headers=visit.owner).json() == []
+        assert len(kat.dials) == 1
+
+        (proposal,) = together(visit, live)
+        assert again(visit) == []
+        visit.check(proposal)
+        assert visit.path != first and visit.view["allowed_options"] == BOTH
+        assert len(kat.dials) == 1
+        kat.state = "ACCEPTED"
+        monkeypatch.setattr(phone, "RESULT_GRACE_SECONDS", 0.1)
+        visit.approve(option).raise_for_status()
+        _calling(client, visit.path, visit.owner)
+        # 이번에는 통화했지만 결과를 모른다. 이미 바뀌었을 수 있어 더 제안하지 않는다.
+        kat.state = "COMPLETED"
+        assert visit.outcome("UNKNOWN")["message"] == "예약 처리 결과를 확인하지 못했어요."
+        assert hold(visit, live) == "accepted" and again(visit) == []
+        assert len(kat.dials) == 2
+    # 앞 실행의 발신 이력은 새 실행의 것으로 바뀌었다. 다시 켜도 손상으로 보지 않는다.
+    with shared_client(proxy) as client:
+        assert not client.app_state["checks"].ledger.quarantined
+        old = client.get(first, headers=visit.owner).raise_for_status().json()
+        assert old["message"] == ended["message"]
+        assert len(kat.dials) == 2
+
+
+def test_a_call_found_unanswered_after_a_restart_is_offered_again(proxy, live, kat, api):
+    """통화 중에 다시 켜져 미확인으로 닫힌 뒤, 받지 않았다고 확인되면 그때 다시 돕는다."""
+    with shared_client(proxy) as client:
+        visit = Visit(client, TITLE)
+        first = visit.path
+        visit.approve("inquire_only").raise_for_status()
+        _calling(client, visit.path, visit.owner)
+    with shared_client(proxy) as client:
+        visit.client = client
+        visit.outcome("UNKNOWN")
+        assert hold(visit, live) == "accepted" and again(visit) == []
+        kat.state = "NO_ANSWER"
+        visit.told(MISSED)
+        assert hold(visit, live) == "released"
+        visit.open(TITLE)
+        assert visit.path != first
+        kat.state = "ACCEPTED"
+        visit.approve("inquire_only").raise_for_status()
+        _calling(client, visit.path, visit.owner)
+        assert len(kat.dials) == 2
+
+
+def test_a_call_the_user_stopped_stays_quiet_when_nobody_answers(proxy, live, kat, api):
+    with shared_client(proxy) as client:
+        visit = Visit(client, TITLE)
+        visit.approve("inquire_only").raise_for_status()
+        _calling(client, visit.path, visit.owner)
+        visit.post(visit.path + "/cancel", None)
+        kat.state = "NO_ANSWER"
+        assert visit.told(MISSED)["status"] == "cancelled"
+        assert hold(visit, live) == "accepted" and again(visit) == []
+        assert len(kat.dials) == 1
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_a_reported_booking_is_not_made_again_even_if_the_call_says_unanswered(
+    proxy, live, kat, api, listed, late
+):
+    """통화 상태와 어긋나는 확정 보고가 왔다. 이미 예약됐을 수 있어 확정 전화를 다시 걸지 않는다."""
+    with shared_client(proxy) as client:
+        # 문의만 남았을 때 모델에 묻지 않고 승인 화면을 여는 것은 희망 시간이 하나일 때다.
+        visit = Visit(client, TITLE, deadline=True, single=True)
+        visit.approve().raise_for_status()
+        _calling(client, visit.path, visit.owner)
+        if not late:
+            assert visit.report(kat, finished=False) == 200
+            kat.state = "NO_ANSWER"
+            visit.told("예약처에 확인해 주세요.")
+            assert hold(visit, live) == "accepted" and again(visit) == []
+        else:
+            kat.state = "NO_ANSWER"
+            visit.told(MISSED)
+            assert hold(visit, live) == "released"
+            # 보류를 푼 뒤에 온 보고다. 예약됐는지 묻는 전화만 남긴다.
+            assert visit.report(kat, finished=False) == 200
+            visit.open(TITLE)
+            assert visit.view["allowed_options"] == ["inquire_only"]
+            assert visit.approve().status_code == 422
+        assert len(kat.dials) == 1
+
+
+def test_an_unanswered_question_after_an_unknown_call_is_not_offered_again(
+    proxy, live, kat, api, monkeypatch
+):
+    """앞의 전화가 이미 예약했을 수 있는 일은, 다음 전화를 받지 않았어도 문자마다 다시 제안하지 않는다."""
+    renamed = TITLE + " 확인"
+    with shared_client(proxy) as client:
+        visit = Visit(client, TITLE, deadline=True)
+        unanswered(visit, kat, monkeypatch)
+        visit.rename(renamed)
+        kat.state = "ACCEPTED"
+        visit.approve("inquire_only").raise_for_status()
+        _calling(client, visit.path, visit.owner)
+        kat.state = "NO_ANSWER"
+        visit.told(MISSED)
+        assert hold(visit, live) == "released" and again(visit, renamed) == []
+        assert len(kat.dials) == 2
