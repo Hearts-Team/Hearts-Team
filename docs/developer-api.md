@@ -332,3 +332,10 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
    - `HEARTS_GMAIL_WEB_CLIENT_ID`, `HEARTS_GMAIL_WEB_CLIENT_SECRET`: Android 앱이 코드를 요청할 때 쓰는 웹 클라이언트
    - `HEARTS_GMAIL_IOS_CLIENT_ID`: iOS 앱의 클라이언트
 5. [Nginx 예시](../deploy/playground.nginx.conf.example)의 `/api/` 블록에 추가한 `connections/gmail` 경로를 서버에 적용한다.
+
+### Iris의 답변 신고와 회원탈퇴
+
+- `POST /api/answer-reports`는 인증한 개인 키로 `message_id`(앱 말풍선 UUID), `reason`(unsafe, inaccurate, privacy, offensive, other), `answer`(최대 8천 자), 선택한 `details`(500자)를 받는다. 200과 `report_id`를 확인한다. 같은 사용자의 같은 답변을 똑같이 다시 보내면 접수 번호를 돌려준다. 내용을 바꾸면 409, 24시간 동안 보관 중인 신고가 50건이면 429다.
+- 관리자 Basic 인증으로 `GET /admin/developer/answer-reports`에서 오래된 미처리 신고 50개를 읽는다. 답변과 설명은 사용자가 입력한 신뢰할 수 없는 일반 텍스트로만 표시한다. 처리 후 `DELETE /admin/developer/answer-reports/{report_id}`로 지운다. 앱 키로는 읽거나 처리할 수 없다.
+- `DELETE /api/account`는 개인 키와 `X-Confirm-Deletion: delete`를 요구한다. 승인한 본인의 공개 소셜 가입 계정과 API·웹 기록을 함께 지우고 204를 반환한다. 팀 관리 계정은 403, 다른 요청이나 통화가 진행 중이면 409, 영구 저장소를 확인할 수 없으면 503이다. 204 전에 완료를 표시하지 않는다. 삭제 범위는 [처리 현황](privacy.md#iris-답변-신고와-회원탈퇴)을 따른다.
+- 번들 ID 전환 중에는 서버의 `HEARTS_APPLE_CLIENT_ID`를 쉼표로 구분해 설정할 수 있다. 개별 ID 토큰은 정확히 한 개의 허용된 문자열 aud를 가져야 한다.

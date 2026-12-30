@@ -32,3 +32,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
 4. 새 API 이미지의 [배포 전 검사](../app/deploy_check.py)에서 `booking_database` 통과를 확인한다. [KAT와 기기 설정](../docs/kat-calls.md#예약-제안에서-가능한-시간만-문의하기)을 적용하고 개인 키로 `GET /api/config`와 `GET /api/proposals`를 확인한다.
 
 애플리케이션을 이전 버전으로 돌릴 때는 DB를 유지한다. `0005`를 내리면 전송 중인 시도 기록이 사라진다. 전송기를 먼저 멈추고 30초 이상 기다려 미확인 전송의 재시도 기한이 지난 뒤에만 내린다. 접수 여부를 확인하지 못한 알림은 중복될 수 있다. `0004`를 내리면 토큰 없는 등록과 접수·재검토·기기별 이력이 삭제된다. `0003`을 내리면 제안 간 관계와 보류 기록이 사라지고 `0002`를 내리면 기기·제안·푸시 기록이 삭제된다.
+
+### 공개 가입 계정의 키 삭제
+
+`0007_social_key_erasure`는 키와 Runtime이 같은 DB를 사용할 때 적용한다. `alembic upgrade 0006_oauth_connections:head --sql`을 검토해 관리자 권한으로 실행한다. 기존 행은 변경하지 않는다. 함수의 실행 권한은 PUBLIC에서 회수하며 키 저장소에 대한 일반 삭제 권한을 주지 않는다. 나중에 실행 역할을 만들면 `GRANT EXECUTE ON FUNCTION public.erase_iris_keys(text,text) TO hearts_runtime`을 적용한다. Runtime의 신고 전용 표는 다른 Runtime 저장소와 함께 서버 시작 때 생성된다.

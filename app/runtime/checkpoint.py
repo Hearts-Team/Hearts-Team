@@ -88,6 +88,7 @@ class RuntimeStore(MemoryPostgresStore):
         removed = 0
         errors = []
         for sweep in (
+            _delete_expired_reports,
             _delete_expired_items,
             delete_expired_memories,
             _delete_expired_runs,
@@ -103,6 +104,13 @@ class RuntimeStore(MemoryPostgresStore):
         if errors:
             raise ExceptionGroup("만료 항목 정리에 실패했습니다.", errors)
         return removed
+
+
+async def _delete_expired_reports(conn: AsyncConnection) -> int:
+    rows = await conn.execute(
+        "DELETE FROM runtime.answer_reports WHERE created_at <= now() - interval '30 days'"
+    )
+    return rows.rowcount
 
 
 async def _delete_expired_items(conn: AsyncConnection) -> int:
@@ -289,6 +297,22 @@ async def open_storage() -> AsyncIterator[Storage]:
         }
         async with RuntimeStore(pool, ttl=ttl) as store:
             await store.setup()
+            async with pool.connection() as conn:
+                await conn.execute("""
+                    CREATE TABLE IF NOT EXISTS runtime.answer_reports (
+                        report_id uuid PRIMARY KEY,
+                        user_id uuid NOT NULL,
+                        assistant_id uuid NOT NULL,
+                        reason text NOT NULL,
+                        answer varchar(8000) NOT NULL,
+                        details varchar(500) NOT NULL,
+                        created_at timestamptz NOT NULL DEFAULT now()
+                    )
+                """)
+                await conn.execute(
+                    "CREATE INDEX IF NOT EXISTS answer_reports_created "
+                    "ON runtime.answer_reports (created_at)"
+                )
             await store.shorten_legacy_retention()
             await store.start_ttl_sweeper()
             # 활동은 기록마다 별도 TTL을 지정한다. 기억은 ttl=None으로 저장하고 기억에 적힌 만료 시각으로 지운다.

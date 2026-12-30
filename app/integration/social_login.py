@@ -44,6 +44,7 @@ def login_router(provider: Provider, audience: str, engine: sa.Engine) -> APIRou
     prefix = f"/api/auth/{provider.name}"
     router = APIRouter(prefix=prefix, tags=["로그인"])
     key = signing_key(provider)
+    audiences = {part.strip() for part in audience.split(",") if part.strip()}
     # 한 프로세스의 이벤트 루프에서만 읽고 쓴다. 재시작하면 다시 로그인을 시작한다.
     pending: dict[str, float] = {}
 
@@ -62,14 +63,18 @@ def login_router(provider: Provider, audience: str, engine: sa.Engine) -> APIRou
         header = jwt.get_unverified_header(token)
         if header.get("alg") != "RS256" or not isinstance(header.get("kid"), str):
             raise jwt.InvalidTokenError()
-        return jwt.decode(
+        # 여러 앱 ID를 등록하더라도 토큰 자체에는 한 개의 aud만 허용한다.
+        claims = jwt.decode(
             token,
             key(token),
             algorithms=["RS256"],
-            audience=audience,
+            audience=list(audiences),
             issuer=provider.issuer,
-            options={"require": ["exp", "iat", "iss", "aud", "sub", "nonce"], "strict_aud": True},
+            options={"require": ["exp", "iat", "iss", "aud", "sub", "nonce"]},
         )
+        if not isinstance(claims["aud"], str) or claims["aud"] not in audiences:
+            raise jwt.InvalidTokenError()
+        return claims
 
     @router.post("", summary=f"{provider.name} 계정으로 개인 API 키 받기")
     async def login(body: Credential) -> IssuedKey:

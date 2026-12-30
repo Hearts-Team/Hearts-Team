@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from app.core.http import direct_transport
 
@@ -99,6 +99,12 @@ class Receipt(BaseModel):
     status: str = Field(pattern=r"^[A-Z_]{1,40}$")
     endReason: str | None = Field(default=None, pattern=r"^[A-Z_]{1,64}$")
     callHistoryId: str | None = None
+    endedAt: AwareDatetime | None = None
+    answeredAt: AwareDatetime | None = None
+    aiStartedAt: AwareDatetime | None = None
+    terminationRequestedAt: AwareDatetime | None = None
+    answerEstimated: bool | None = None
+    timeLimit: int | None = Field(default=None, gt=0)
 
 
 def schema(**properties):
