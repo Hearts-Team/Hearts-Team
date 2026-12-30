@@ -1713,17 +1713,40 @@ def test_dismissing_a_memory_only_offer_does_not_hide_a_later_appointment(lab):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("phase", ["reading", "saving"])
+def test_existing_visit_offer_still_counts_after_first_preference_and_dismissal(lab):
+    async def scenario():
+        async with lab(offer([1], [1])) as one:
+            await one.remember(said("함께 산책하는 게 좋아"))
+            one.events = [appointment("약속", NOW + timedelta(hours=h)) for h in (1, 3)]
+            await Book(one.storage, one.scope).seed(FixtureRequest(request_id=uuid4()), NOW)
+            (first,) = await one.check()
+            await one.remember(preference())
+            (current,) = (await one.read()).items
+            assert current.proposal_id == first.proposal_id and current.draft == first.draft
+            await one.service.dismiss(one.scope, first.proposal_id)
+            one.now += timedelta(minutes=1)
+            assert await one.read() == (False, ())
+            assert len(one.model.sent) == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("phase", ["reading", "closing", "saving"])
 def test_demo_refresh_does_not_notify_after_last_answer_disappears(lab, phase):
     async def scenario():
-        async with lab() as one:
+        async with lab(offer([1], [1])) as one:
             await one.remember(preference())
             one.events = [appointment("외출", NOW + timedelta(hours=1))]
             await Book(one.storage, one.scope).seed(FixtureRequest(request_id=uuid4()), NOW)
-            record = ProposalRecord(scope=one.scope)
-            snapshot = await one.service._snapshot(record)
-            await one.service._save(record.model_copy(update={"checked": snapshot.digest}))
             key = await one.key(preference().text)
+            if phase == "closing":
+                (old,) = await one.check()
+                assert old.draft.message == OFFER
+                await one.rewrite(preference().text, preference("바뀐 답"))
+            else:
+                record = ProposalRecord(scope=one.scope)
+                snapshot = await one.service._snapshot(record)
+                await one.service._save(record.model_copy(update={"checked": snapshot.digest}))
             original = one.service._schedule if phase == "reading" else one.service._save
             changed = False
 
@@ -1741,7 +1764,8 @@ def test_demo_refresh_does_not_notify_after_last_answer_disappears(lab, phase):
                 one.service._save = remove_answer
             assert not (await one.read()).items and changed
             assert await one.read() == (False, ())
-            assert not one.model.sent and not (await one.service._load(one.scope)).open
+            assert len(one.model.sent) == (1 if phase == "closing" else 0)
+            assert not (await one.service._load(one.scope)).open
 
     asyncio.run(scenario())
 

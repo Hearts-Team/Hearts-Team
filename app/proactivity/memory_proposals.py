@@ -345,18 +345,26 @@ class _Snapshot:
         )
         return min(windows, default=None)
 
+    def mark_visit(self, item: Item) -> Item:
+        """취향 저장 전이나 구버전에서 만든 약속 제안도 답한 뒤에 구별할 수 있게 한다."""
+        if not self.has_demo_preference or not any(
+            self.entries[key].window for key in item.draft.schedule
+        ):
+            return item
+        mark = _mark("venue_visit", str(self.round_id))
+        if mark in item.evidence:
+            return item
+        return item.model_copy(update={"evidence": tuple(sorted((*item.evidence, mark)))})
+
     def offered(self, record: ProposalRecord) -> bool:
         """일반 시연에서 이미 열려 있거나 사용자가 답한 회차는 다시 알리지 않는다."""
         if not self.has_demo_preference:
             return False
         mark = _mark("venue_visit", str(self.round_id))
-        for item in record.items:
-            if item.state in ("accepted", "dismissed") and mark in item.evidence:
-                return True
-            # 이전 버전에서 만든 미결 제안도 있다. 회차만 같은 기억·마감 제안은 제외한다.
-            if item.draft and any(self.entries[key].window for key in item.draft.schedule):
-                return True
-        return False
+        return any(
+            mark in item.evidence and (item.draft or item.state in ("accepted", "dismissed"))
+            for item in record.items
+        )
 
     def supports(self, draft: Draft, *, handled: bool = False) -> bool:
         """handled면 예약 제안에서 다루는 일정도 근거로 본다."""
@@ -399,9 +407,7 @@ def _new_item(pick: _Pick, basis: _Snapshot, now: datetime) -> Item:
     marks += [_mark("schedule", key) for key in pick.schedule]
     if basis.round_id:
         marks.append(_mark("venue", str(basis.round_id)))
-        if basis.has_demo_preference and any(basis.entries[key].window for key in pick.schedule):
-            marks.append(_mark("venue_visit", str(basis.round_id)))
-    return Item(
+    item = Item(
         proposal_id=uuid4(),
         changed_at=now,
         evidence=tuple(sorted(marks)),
@@ -415,6 +421,7 @@ def _new_item(pick: _Pick, basis: _Snapshot, now: datetime) -> Item:
             schedule={key: str(basis.entries[key].revision) for key in pick.schedule},
         ),
     )
+    return basis.mark_visit(item)
 
 
 def _venue_offer(snapshot: _Snapshot, now: datetime) -> Item | None:
@@ -766,8 +773,14 @@ class MemoryProposals:
             changes = self._changes
             snapshot = await self._snapshot(record)
             # 취향을 읽은 뒤 일정이나 장부를 기다리는 동안 답이 지워질 수 있다.
+            if changes != self._changes and snapshot.has_demo_preference:
+                continue
+            record = await self._reconcile(record, snapshot)
+            # 이전 초안을 닫아 저장하는 동안에도 근거가 바뀔 수 있다.
             if changes == self._changes or not snapshot.has_demo_preference:
-                break
+                return record, snapshot
+
+    async def _reconcile(self, record: ProposalRecord, snapshot: _Snapshot) -> ProposalRecord:
         now = self.clock()  # DB를 기다리는 동안에도 만료될 수 있다.
         items, checked = [], record.checked
         for item in record.items:
@@ -791,7 +804,7 @@ class MemoryProposals:
             elif item.state == "accepted" or now >= item.draft.expires_at:
                 items.append(item.end("closed", now))
             elif snapshot.supports(item.draft):
-                items.append(item)
+                items.append(snapshot.mark_visit(item))
             elif snapshot.supports(item.draft, handled=True):
                 items.append(item.model_copy(update={"changed_at": now, "draft": None}))
                 # 예약 제안이 답 없이 끝나면 기억과 일정이 확인한 때와 같아진다. 그때 다시 확인한다.
@@ -800,10 +813,10 @@ class MemoryProposals:
                 items.append(item.end("closed", now))
         if tuple(items) == record.items:
             self._watch(record)
-            return record, snapshot
+            return record
         record = record.model_copy(update={"items": tuple(items), "checked": checked})
         await self._save(record)
-        return record, snapshot
+        return record
 
     def _started(self, scope: Scope, proposal_id: UUID) -> Run | None:
         for run in self.runs.values():
