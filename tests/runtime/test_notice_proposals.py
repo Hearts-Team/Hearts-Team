@@ -1139,6 +1139,52 @@ def test_the_plan_the_model_calls_the_same_gets_the_contact(proxy, live, api, kn
         assert last.json()["proposal_ids"] == [] and api[1] == []
 
 
+@pytest.mark.parametrize(
+    ("written", "contacted"),
+    [("치과 진료 예약", False), ("치과 진료 예약", True), ("스케일링", False)],
+)
+def test_a_visit_written_again_under_another_name_is_still_offered(
+    proxy, live, api, written, contacted
+):
+    """제안한 일정을 지우고 같은 시각에 문자가 부른 이름으로 다시 적었다. 아직 겹치니 해결한 일이 아니다."""
+    at = soon(3)
+    same = [{"number": 1, "same": "yes", "busy": "yes"}]
+    answer = response(call("Reading", steering=False, mine="yes", minutes=60, events=same))
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "팀 회의", at - timedelta(minutes=10))
+        uri, _, _ = put_event(client, owner, "치과 예약", at)
+        device = _device(client, owner)
+        api[1].extend([reads("치과 진료 예약", starts=at), answer])
+        text = f"[시험치과] {spoken(at)} 진료 예약되어 있습니다"
+        body = _notice(device, text)
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        if contacted:
+            filled = contact(period(at + timedelta(hours=5)))
+            client.put(f"/api/proposals/{pid}", headers=owner, json=filled).raise_for_status()
+        version = plans(client, owner)["치과 예약"]["revision"]
+        gone = client.delete(uri, headers=owner, params={"revision": version})
+        assert gone.status_code == 204
+        put_event(client, owner, written, at)
+        # 앞의 문자가 부른 이름이면 그 예약으로 본다. 문의처까지 지웠거나 처음 보는 이름이면 제안을 내렸다가,
+        # 그 이름의 안내가 오면 다시 묻는다.
+        kept = [pid] if written == "치과 진료 예약" and not contacted else []
+        assert [p["proposal_id"] for p in offered(client, owner)] == kept
+        api[1].append(reads(written, starts=at))
+        if written == "스케일링":
+            api[1].append(response(call("Match", reason="", verdict="same", case=1, ended=False)))
+        again = submit(client, owner, _notice(device, text + ". 늦지 마세요")).raise_for_status()
+        (shown,) = offered(client, owner)
+        assert again.json()["proposal_ids"] == ([] if kept else [shown["proposal_id"]])
+        assert (shown["proposal_id"] == pid) is bool(kept)
+        assert shown["inquiry_needed"]["ends_at"] is False and api[1] == []
+        # 문의처는 다시 적은 그 일정에 저장한다.
+        filled = contact(period(at + timedelta(hours=5)))
+        ready = client.put(f"/api/proposals/{shown['proposal_id']}", headers=owner, json=filled)
+        assert ready.status_code == 200, ready.text
+        assert set(plans(client, owner)) == {"팀 회의", written}
+
+
 def test_a_plan_with_another_name_can_be_asked_again(proxy, live, api, monkeypatch):
     """문자와 이름이 다른 일정에 문의처를 등록했지만 첫 희망 시간이 지났다. 그 일정에서 이어 간다."""
     clock, real = None, booking.now

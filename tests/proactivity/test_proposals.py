@@ -138,6 +138,14 @@ def test_the_name_the_user_wrote_is_used_for_the_same_visit(service):
     assert "검진 안내가 팀 회의와" in offered.message
 
 
+def test_a_deadline_keeps_the_name_in_the_message(service):
+    """겹치는 약속이 없어 마감만 알린다. 일정의 이름으로 부르면 무엇의 마감인지 틀린 말이 된다."""
+    one = message("건강검진", "9 15:00", "9 19:00")
+    own, answer = booked(one, "가상병원 방문"), reading(events=[("yes", "yes")])
+    offered = receive(service(answer), one, own, listed=False)
+    assert offered.message.startswith("건강검진이 내일(9일) 오후 7시까지예요")
+
+
 def test_the_same_words_are_the_same_visit_after_it_is_written_down(service):
     """제안한 뒤에 사용자가 그 예약을 다른 이름으로 일정에 적었다. 같은 말로 또 온 문자는 묻지 않아도 안다."""
     first = message("치과 진료 예약", "9 15:00")
