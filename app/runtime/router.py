@@ -772,13 +772,18 @@ class MetricsPeriod(BaseModel):
 @router.get(
     "/metrics",
     summary="기능별 병목과 배포 전후로 달라진 점",
-    responses={503: {"description": "기능별 수치 저장소 조회 실패"}},
+    responses={
+        403: {"description": "팀원 전용"},
+        503: {"description": "기능별 수치 저장소 조회 실패"},
+    },
 )
 def read_metrics(request: Request, period: Annotated[MetricsPeriod, Query()]) -> MetricsReport:
     """팀 전체의 실행을 단계별로 합산한 수치입니다. 사람별 수치, 실행 ID, 대화 내용은 없습니다.
     suspects는 원인을 확인할 후보이며 원인으로 확정한 배포가 아닙니다. 확인하지 못한 값은
     null이거나 별도 건수로 표시합니다.
     """
+    if not request.state.can_view_metrics:
+        raise HTTPException(403, "팀원만 기능별 수치를 볼 수 있습니다.")
     end = today()
     ledger = request.state.storage.metrics
     try:
