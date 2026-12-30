@@ -410,6 +410,76 @@ def test_one_entry_per_target_and_verified_alternative(reopen):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("ended", ["blocked", "unknown", "confirmed", "unchanged", "followup"])
+def test_only_a_call_that_never_went_out_gives_way_to_a_new_approval(reopen, ended):
+    """전화가 나갔거나 나갔는지 모르는 예약에는 다른 실행이 다시 걸지 못한다."""
+
+    async def scenario():
+        now = datetime.now(UTC)
+        until = now + timedelta(days=1)
+        scene = CheckExample()
+        key = identify_target(scene.scope, scene.target.refs)
+        async with reopen() as left, reopen() as right:
+            a, b = CheckStore(left, lambda: now), CheckStore(right, lambda: now)
+
+            def entering(record, op):
+                return lambda at: _progress(
+                    record,
+                    phone={"action": {"operation_id": str(op)}, "entered_at": at.isoformat()},
+                )
+
+            async def enter(store, prepared):
+                run, op, record = prepared
+                target = TargetChange(key, op, until, "entered", history_complete=True)
+                return await store.save_execution(run, 1, entering(record, op), target=target)
+
+            async def settle(store, run, op, record, phase, previous=None):
+                version = record["check"]["version"]
+                target = TargetChange(key, op, until, phase, previous)
+                return await store.save_execution(
+                    run, version, lambda _: _progress(record), target=target
+                )
+
+            first = await _prepared(a, key, until, owner=scene.scope)
+            others = [await _prepared(b, key, until, owner=scene.scope) for _ in range(2)]
+            run, op, _ = first
+            entered = await enter(a, first)
+            with pytest.raises(CheckConflict):
+                await enter(b, others[0])
+            if ended == "followup":
+                # 첫 전화에서 대안을 듣고 새로 승인했지만 두 번째 발신은 막혔다. 이미 통화한 예약이다.
+                heard = await settle(a, run, op, entered, "alternative")
+                again = uuid4()
+                approved = _progress(heard, phone=None)
+                grant = heard["check"]["grant"]
+                phone = dict(grant["phone"], operation_id=str(again))
+                approved["check"]["grant"] = dict(grant, phone=phone)
+                await a.save(run, approved, 3)
+                target = TargetChange(key, again, until, "entered", op, True)
+                redial = await a.save_execution(run, 4, entering(approved, again), target=target)
+                await settle(a, run, again, redial, "blocked", op)
+            else:
+                settled = await settle(a, run, op, entered, ended)
+            if ended != "blocked":
+                with pytest.raises(CheckConflict):
+                    await enter(b, others[0])
+                return
+            # 걸지 않은 실행이 끝난 뒤 승인한 실행 가운데 하나만 건다.
+            race = await asyncio.gather(
+                *(enter(store, one) for store, one in zip((a, b), others, strict=True)),
+                return_exceptions=True,
+            )
+            assert sorted(isinstance(result, CheckConflict) for result in race) == [False, True]
+            guard = (await right.store.aget(check_store._TARGETS, key, refresh_ttl=False)).value
+            winner = next(i for i, result in enumerate(race) if isinstance(result, dict))
+            assert guard["run_id"] == str(others[winner][0]) and guard["status"] == "entered"
+            # 자리를 내준 실행은 새 발신의 이력을 바꾸지 못한다.
+            with pytest.raises(CheckConflict):
+                await settle(a, run, op, settled, "unknown")
+
+    asyncio.run(scenario())
+
+
 def test_independent_approvals_of_same_reservation_dial_once_and_preserve_history(
     reopen, monkeypatch
 ):
