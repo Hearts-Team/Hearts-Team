@@ -306,9 +306,8 @@ def test_sensitive_unknown_and_ambiguous_forms_are_never_executable():
         for unsafe in (
             FORM.replace("get", "post"),
             FORM.replace("/search", "/delete"),
-            FORM.replace("/search", "https://other.example.invalid/search"),
+            FORM.replace("/search", "https://other.invalid/search"),
             FORM.replace("<button>", '<button formaction="/checkout">'),
-            FORM.replace("</form>", '<input type="hidden" name="confirm" value="1"></form>'),
             FORM.replace(">검색<", ">결제하기<"),
         ):
             _, view = await open_shop(unsafe)

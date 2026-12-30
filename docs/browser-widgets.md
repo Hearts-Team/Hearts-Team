@@ -32,10 +32,25 @@
 | --- | --- |
 | 프레임 | [observation.py](../app/interaction/computer_use/observation.py)가 화면에 보이는 중첩 프레임의 문서와 링크를 각각 읽는다. 외부 도메인의 프레임은 출처를 분리하며 입력 권한은 주지 않는다. 상위 화면·프레임·요소가 달라지면 기존 명령을 거부한다. |
 | 동적 입력과 목록 | [interactions.py](../app/interaction/computer_use/interactions.py)가 포커스와 최종 입력값을 확인한다. 연결된 검색 목록 안으로 포커스가 옮겨가면 그 검색칸만 허용한다. [widgets.js](../app/interaction/computer_use/widgets.js)가 확인한 `aria-controls`와 `listbox`·`option` 관계를 바탕으로 `view`와 `pick`을 노출한다. |
-| 검색 실행 | 승인된 조회 양식은 동일 호스트의 GET 요청과 입력값을 다시 확인한다. 네이버 홈·네이버 지도·디시인사이드에서는 `fill` 후 `enter`가 확인된 입력값으로 고정 공개 검색 경로를 연다. 카카오맵에서는 실제 Enter를 보낸다. |
+| 긴 페이지 | `find`는 Ctrl+F처럼 화면에 보이는 문서 전체에서 단어를 찾아 그 위치로 옮긴다. 같은 단어를 다시 찾으면 다음 일치로 가고 끝에서 처음으로 돌아온다. 숨은 글, 입력값, 프레임 안은 찾지 않으며 없으면 `found: false`로 알리고 화면을 그대로 둔다. 단어는 사이트로 보내지 않고 로그에도 남기지 않는다. `scroll`은 본문 4,800자와 링크 32개 한도에 걸려 빠진 첫 항목부터 이어 읽는다. 공통 도우미는 [reading.js](../app/interaction/computer_use/reading.js)에 있다. |
+| 검색 실행 | 사이트를 가리지 않고 [공개 검색창](#일반-사이트의-검색창)에 입력하고 버튼(`click`)이나 Enter(`enter`)로 조회한다. 실제로 나가는 GET 요청을 다시 확인한다. 네이버 홈·네이버 지도·디시인사이드에서는 `fill` 후 `enter`가 확인된 입력값으로 고정 공개 검색 경로를 연다. 카카오맵에서는 실제 Enter를 보낸다. |
 | 날짜 | 브라우저 기본 날짜·시각·월·주·현지 일시 입력은 형식과 유효 범위, 변경 후의 값을 확인한다. 별도 달력은 연결된 그리드에서 연월일을 구별할 수 있는 셀과 SRT의 날짜 버튼을 지원한다. 사용자가 날짜를 지정해야 한다. |
 | 탭·팝업 | 새 탭 링크는 검증된 공개 주소를 새 페이지에서 열고 `back`으로 부모 탭에 돌아간다. 사이트가 직접 여는 팝업은 SRT 달력만 허용한다. 클릭 응답 전에 창이 닫혀도 부모 페이지에서 선택한 날짜가 확인돼야 성공한다. |
 | 제한과 근거 | 미확정 입력과 오래된 결과를 근거에서 빼고 결과 영역의 갱신을 확인한다. SRT는 조회 조건과 좌석 결과를 구분한다. 네이버 지도의 접근 제한 문구와 식별 정보가 있는 화면은 결과로 전달하지 않는다. |
+
+## 일반 사이트의 검색창
+
+검색창인지는 [snapshot.js](../app/interaction/computer_use/snapshot.js)가 화면 구조로 정한다. `type=search`, `role=searchbox`·`combobox`, 검색 영역 안의 입력칸, 이름·라벨·안내 문구에 검색이나 search가 있는 입력칸만 해당한다. 로그인, 비밀번호, 이메일, 전화번호, 주소, 쿠폰, 주문번호, 생년월일을 묻는 칸과 그런 칸이 있는 양식, POST 양식은 제외한다. 숨은 입력이나 모르는 필드는 사이트가 정한 값 그대로 둔다.
+
+요청은 [worker.py](../app/interaction/computer_use/worker.py)의 `_approved`와 [interactions.py](../app/interaction/computer_use/interactions.py)의 `SearchFields`가 검사한다. 같은 사이트인지는 Chromium의 공개 접미사 목록으로 [판정](../app/interaction/computer_use/sites.py)한다. `www.example.co.kr`과 `search.example.co.kr`은 같고 `a.co.kr`과 `b.co.kr`은 다르다.
+
+| 검색창 | 결과가 확인되기 전에 통과하는 요청 |
+| --- | --- |
+| 양식에 주소가 있음 | 그 주소로 가는 GET. 검색어 한 번과 양식의 원래 값. 제출할 때 사이트가 붙인 필드는 3개까지 |
+| 양식이나 주소가 없음 | 전송한 뒤에 같은 사이트로 가는 GET 이동과 `fetch`·`xhr`. 검색어 한 번과 다른 필드 3개까지 |
+| 공통 | 같은 사이트의 스크립트와 스타일. 주소에 검색어나 그 앞 두 글자가 없을 때만 |
+
+추가 필드는 값이 64자 이하이고 검색어의 앞부분이나 `cart`, `confirm`, `delete` 같은 동작 단어가 없어야 한다. 새 결과 문서가 열리거나 결과가 확인되면 이 제한이 풀리고 다른 페이지처럼 불러온다. 남은 위험은 두 가지다. 사이트는 자기 검색 주소에 자기 매개변수를 붙일 수 있다. 주소가 정해지지 않은 검색창에서는 Hearts가 일반 검색 매개변수와 이례적인 매개변수를 구분할 수 없다.
 
 ## 이식 출처와 테스트
 
@@ -43,7 +58,7 @@
 - [browser-harness 0.1.16의 helpers.py](https://github.com/browser-use/browser-harness/blob/7e378be413d4d16eefd72b7592453b8d5cafea17/src/browser_harness/helpers.py)와 [목록 조작 안내](https://github.com/browser-use/browser-harness/blob/7e378be413d4d16eefd72b7592453b8d5cafea17/interaction-skills/dropdowns.md)를 바탕으로 프레임·탭 선택과 입력 동작을 Playwright에 맞췄다. [MIT 라이선스](../app/interaction/computer_use/guides/LICENSE.browser-use)
 - 기존 Chromium 프로세스와 Playwright 핸들을 활용한다. 외부 데몬과 클라우드 계정은 추가하지 않았다. 모델에 임의의 자바스크립트, 선택자, 네트워크 요청을 실행할 권한은 주지 않는다.
 
-[로컬 테스트](../tests/interaction/computer_use/test_widgets.py)는 네트워크를 모의 응답으로 대체한다. 실제 Chromium에서 프레임 재생성, 다른 도메인 링크, 탭 복귀, 연결된 자동완성 창, 잘못된 포커스, 날짜 교체, 비활성 날짜, 팝업 종료 시점을 확인한다.
+[로컬 테스트](../tests/interaction/computer_use/test_widgets.py)는 네트워크를 모의 응답으로 대체한다. 일반 사이트의 검색은 [별도 테스트](../tests/interaction/computer_use/test_site_search.py)에 있다. 실제 Chromium에서 프레임 재생성, 다른 도메인 링크, 탭 복귀, 연결된 자동완성 창, 잘못된 포커스, 날짜 교체, 비활성 날짜, 팝업 종료 시점을 확인한다.
 
 ```bash
 HEARTS_CHROMIUM_TESTS=1 uv run --locked --extra browser pytest -q tests/interaction/computer_use

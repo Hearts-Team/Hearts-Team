@@ -1,0 +1,463 @@
+"""Ordinary site searches in real Chromium. Every page and every request stays local."""
+
+import asyncio
+from contextlib import asynccontextmanager
+from urllib.parse import parse_qsl, urlsplit
+
+import pytest
+
+pytestmark = pytest.mark.chromium
+
+HOME = "https://www.example.invalid/"
+SEARCH_HOST = "https://search.example.invalid/"
+BOX = '<input type="search" name="q" aria-label="검색">'
+
+
+@asynccontextmanager
+async def site(html, answers=None):
+    """Yield the worker, its first view and each request that left the browser."""
+    from app.interaction.computer_use import worker
+
+    sent = []
+
+    async def serve(route):
+        request = route.request
+        sent.append((request.method, request.url))
+        body = html if request.url == HOME else (answers or {}).get(request.url.split("?")[0])
+        await route.fulfill(
+            status=200 if body else 404,
+            body=body or "없는 페이지",
+            content_type="text/html; charset=utf-8",
+            headers={"access-control-allow-origin": "*"},
+        )
+
+    async with worker.browser_driver() as pw:
+        browser = await pw.chromium.launch()
+        try:
+            async with worker.session_context(browser, {}, None) as context:
+                await context.route("**/*", serve)
+                await context.route("**/*", worker.guard)
+                page = await context.new_page()
+                page.set_default_timeout(3500)
+                session = worker.Browser(page)
+                context.on("page", session.tabs.guard)
+                view = await session.step({"action": "open", "url": HOME})
+                assert view.get("state") == "ready", view.get("error")
+                sent.clear()
+                yield session, view, sent
+        finally:
+            await browser.close()
+
+
+def offered(view, action):
+    return [i for i, c in enumerate(view["controls"]) if c.get("action") == action]
+
+
+async def search(session, view, term="ink"):
+    """Fill the only offered box and send it the way the worker offers."""
+    (index,) = offered(view, "fill")
+    view = await session.step(
+        {"action": "fill", "index": index, "value": term, "revision": view["revision"]}
+    )
+    assert view["state"] == "editing", view
+    (action,) = [a for a in ("click", "enter") if offered(view, a)]
+    (index,) = offered(view, action)
+    return action, await session.step(
+        {"action": action, "index": index, "revision": view["revision"]}
+    )
+
+
+def fields(url):
+    return dict(parse_qsl(urlsplit(url).query, keep_blank_values=True))
+
+
+@pytest.mark.parametrize(
+    "form, path, how, expected",
+    [
+        pytest.param(
+            f"""<form action="/search">{BOX}<input type="hidden" name="scope" value="ALL">
+            <button type="button" hidden>지우기</button><button>검색</button></form>""",
+            "search",
+            "click",
+            {"q": "ink", "scope": "ALL"},
+            id="hidden-input-and-button",
+        ),
+        pytest.param(
+            f"""<form action="/search"><button type="button">통합검색</button>{BOX}
+            {"".join(f'<button type="button" role="option" hidden>분류 {i}</button>' for i in range(9))}
+            <label><input type="radio" name="kind" value="book" checked>도서</label>
+            <label><input type="radio" name="kind" value="music">음반</label>
+            <button>검색</button></form>""",
+            "search",
+            "click",
+            {"q": "ink", "kind": "book"},
+            id="many-elements",
+        ),
+        pytest.param(
+            f'<form action="/search">{BOX}<input type="submit" value="Go"></form>',
+            "search",
+            "click",
+            {"q": "ink"},
+            id="button-labelled-by-value",
+        ),
+        pytest.param(
+            """<form action="/w/index.php"><input type="hidden" name="title" value="특수:검색">
+            <input type="text" name="SearchWord" title="위키 검색"><button>검색</button></form>""",
+            "w/index.php",
+            "click",
+            {"title": "특수:검색", "SearchWord": "ink"},
+            id="unusual-path-and-field-name",
+        ),
+        pytest.param(
+            f'<form action="/find/all">{BOX}</form>',
+            "find/all",
+            "enter",
+            {"q": "ink"},
+            id="no-button",
+        ),
+    ],
+)
+def test_get_form_is_searched_with_the_values_of_the_page(form, path, how, expected):
+    async def scenario():
+        page = form + "<p>오늘의 상품</p>"
+        async with site(page, {HOME + path: "<main>잉크 결과 3건</main>"}) as (s, view, sent):
+            action, result = await search(s, view)
+            assert action == how
+            assert result["state"] == "ready" and result["text"] == "잉크 결과 3건"
+            assert len(sent) == 1 and sent[0][0] == "GET" and fields(sent[0][1]) == expected
+
+    asyncio.run(scenario())
+
+
+LOOSE = """<input type="search" aria-label="검색" placeholder="검색어를 입력해 주세요"><p>추천 상품</p>
+<script>
+const box = document.querySelector("input");
+box.onkeydown = e => { if (e.key === "Enter") go(encodeURIComponent(box.value)) };
+function go(term) { %s }
+</script>"""
+
+
+@pytest.mark.parametrize("target", [HOME + "search", SEARCH_HOST + "search"])
+def test_box_without_a_form_navigates_on_enter(target):
+    async def scenario():
+        html = LOOSE % f"location.href = '{target}?sword=' + term"
+        async with site(html, {target: "<main>잉크 결과</main>"}) as (s, view, sent):
+            action, result = await search(s, view, "blue ink")
+            assert action == "enter"
+            assert result["state"] == "ready" and result["text"] == "잉크 결과"
+            assert [url for _, url in sent] == [target + "?sword=blue%20ink"]
+
+    asyncio.run(scenario())
+
+
+def test_results_loaded_in_place_are_confirmed_only_after_the_answer():
+    async def scenario():
+        html = (
+            LOOSE
+            % """document.querySelector("p").textContent = "최근 검색어";
+            setTimeout(() => fetch("/api/items?keyword=" + term + "&page=1&sortType=4&isFirst=true").then(r => r.text())
+              .then(t => document.querySelector("p").textContent = t), 400)"""
+        )
+        async with site(html, {HOME + "api/items": "잉크 결과 7건"}) as (s, view, sent):
+            _, result = await search(s, view)
+            assert result["state"] == "ready" and "잉크 결과 7건" in result["text"]
+            assert len(sent) == 1
+
+    asyncio.run(scenario())
+
+
+def test_page_that_ignores_enter_is_not_a_result_and_is_not_sent_again():
+    async def scenario():
+        async with site(LOOSE % "") as (s, view, sent):
+            _, result = await search(s, view)
+            assert result["state"] == "loading" and not result["text"]
+            assert not offered(result, "enter") and not offered(result, "click")
+            assert not sent
+
+    asyncio.run(scenario())
+
+
+def test_typing_is_not_passed_on_before_the_search_is_sent():
+    async def scenario():
+        html = (
+            LOOSE % "location.href = '/search?q=' + term"
+            + """<script>box.oninput = () => {
+              fetch("https://ads.invalid/suggest?q=" + box.value);
+              fetch("/suggest?q=" + box.value);
+              fetch("/search?q=" + box.value + "&page=1");
+              new Image().src = "https://ads.invalid/p.gif?q=" + box.value;
+              const jsonp = document.createElement("script");
+              jsonp.src = "/suggest.js?q=" + box.value;
+              document.head.append(jsonp);
+            }</script>"""
+        )
+        async with site(html, {HOME + "search": "결과"}) as (s, view, sent):
+            _, result = await search(s, view)
+            assert result["text"] == "결과"
+            assert [url for _, url in sent] == [HOME + "search?q=ink"]
+
+    asyncio.run(scenario())
+
+
+def test_form_whose_script_navigates_late():
+    async def scenario():
+        html = """<form><input type="search" aria-label="검색"></form><p>추천</p><script>
+        document.forms[0].onsubmit = e => {
+          e.preventDefault();
+          const term = document.querySelector("input").value;
+          setTimeout(() => location.href =
+            "https://search.example.invalid/search?keyword=" + term, 3000);
+        };
+        </script>"""
+        async with site(html, {SEARCH_HOST + "search": "<main>잉크 결과</main>"}) as (
+            s,
+            view,
+            sent,
+        ):
+            _, result = await search(s, view)
+            assert result["state"] == "ready" and result["text"] == "잉크 결과"
+            assert [url for _, url in sent] == [SEARCH_HOST + "search?keyword=ink"]
+
+    asyncio.run(scenario())
+
+
+def test_visible_search_button_wins_over_a_hidden_first_button():
+    async def scenario():
+        html = FORM.replace(BOX, BOX + '<div hidden><button class="close">닫기</button></div>')
+        async with site(html, {HOME + "search": "<main>잉크 결과</main>"}) as (s, view, _):
+            action, result = await search(s, view)
+            assert action == "click" and result["text"] == "잉크 결과"
+
+    asyncio.run(scenario())
+
+
+def test_slow_results_page_is_waited_for_and_not_requested_again():
+    async def scenario():
+        async with site(FORM, {HOME + "search": "<main>잉크 결과</main>"}) as (s, view, sent):
+
+            async def slow(route):
+                await asyncio.sleep(7)
+                await route.fallback()
+
+            await s.page.context.route("**/search?*", slow)
+            _, result = await search(s, view)
+            assert result["state"] == "loading" and not offered(result, "click")
+            result = await s.step({"action": "wait"})
+            assert result["state"] == "ready" and result["text"] == "잉크 결과"
+            assert len(sent) == 1
+
+    asyncio.run(scenario())
+
+
+def test_refused_results_page_is_an_error():
+    async def scenario():
+        async with site(FORM) as (s, view, _):
+            _, result = await search(s, view)
+            assert result == {"error": "http_error"}
+
+    asyncio.run(scenario())
+
+
+def test_form_may_add_its_own_field_when_it_is_submitted():
+    async def scenario():
+        html = on_submit(ADD % ("from", "home_1"))
+        async with site(html, {HOME + "search": "<main>잉크 결과</main>"}) as (s, view, sent):
+            _, result = await search(s, view)
+            assert result["state"] == "ready" and result["text"] == "잉크 결과"
+            assert [fields(url) for _, url in sent] == [
+                {"q": "ink", "scope": "ALL", "from": "home_1"}
+            ]
+
+    asyncio.run(scenario())
+
+
+def test_only_search_code_of_the_same_site_loads_while_typing():
+    async def scenario():
+        html = """<form><input type="search" aria-label="검색"></form><p>추천</p><script>
+        const box = document.querySelector("input");
+        const load = url => {
+          const code = document.createElement("script");
+          code.src = url;
+          document.head.append(code);
+        };
+        box.onfocus = () => { load("/popup.js?t=1"); load("https://other.invalid/popup.js") };
+        box.oninput = () => {
+          load("/s.js?q=" + box.value);
+          load("/s.js?q=" + box.value.slice(0, 2));
+          load("/s.js?q=%2577%256F");
+        };
+        document.forms[0].onsubmit = e => { e.preventDefault(); window.find_items?.(box.value) };
+        </script>"""
+        code = "window.find_items = q => location.href = 'https://search.example.invalid/s?w=' + q"
+        answers = {HOME + "popup.js": code, SEARCH_HOST + "s": "<main>잉크 결과</main>"}
+        async with site(html, answers) as (s, view, sent):
+            _, result = await search(s, view, "wool")
+            assert result["state"] == "ready" and result["text"] == "잉크 결과"
+            assert [url for _, url in sent] == [HOME + "popup.js?t=1", SEARCH_HOST + "s?w=wool"]
+
+    asyncio.run(scenario())
+
+
+def test_page_that_searches_while_typing_does_not_open_the_guard():
+    async def scenario():
+        # The page answers itself first. The changed term afterwards is still refused.
+        html = (
+            FORM.replace(
+                "<form", """<form onsubmit="this.q.value = 'ink refill'" oninput="load(this)" """
+            )
+            + """<script>const load = f => fetch(f.action + "?q=" + f.q.value)</script>"""
+        )
+        async with site(html, {HOME + "search": "결과"}) as (s, view, sent):
+            _, result = await search(s, view)
+            assert result == {"error": "invalid_action"}
+            assert not any("refill" in url for _, url in sent)
+
+    asyncio.run(scenario())
+
+
+def test_results_page_does_not_need_the_list_of_the_home_page():
+    async def scenario():
+        html = '<div role="list">추천 상품</div>' + FORM
+        async with site(html, {HOME + "search": "<main>잉크 결과</main>"}) as (s, view, _):
+            _, result = await search(s, view)
+            assert result["state"] == "ready" and result["text"] == "잉크 결과"
+
+    asyncio.run(scenario())
+
+
+FORM = f'<form action="/search">{BOX}<button>검색</button></form>'
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        pytest.param(FORM.replace("<form", '<form method="post"'), id="post"),
+        pytest.param(
+            FORM.replace("</form>", '<input type="password" name="pw" hidden></form>'),
+            id="password",
+        ),
+        pytest.param(
+            """<form action="/news"><input type="text" name="q" placeholder="이메일 주소">
+            <button>확인</button></form>""",
+            id="newsletter",
+        ),
+        pytest.param('<input type="search" placeholder="Search by email">', id="email-search"),
+        pytest.param(
+            '<input type="search" name="order_no" aria-label="주문번호 조회">', id="order"
+        ),
+        pytest.param('<input type="text" aria-label="별명">', id="unknown-box"),
+        pytest.param(FORM.replace("/search", "https://other.invalid/search"), id="other-site"),
+        pytest.param(FORM.replace("/search", "/cart/add"), id="action-path"),
+        pytest.param(FORM.replace("검색</button>", "구독하기</button>"), id="other-button"),
+    ],
+)
+def test_box_that_is_not_a_plain_site_search_is_not_offered(html):
+    async def scenario():
+        async with site(html + "<p>소개</p>") as (_, view, _sent):
+            assert not any(c.get("action") for c in view["controls"]), view["controls"]
+
+    asyncio.run(scenario())
+
+
+ADD = "f.insertAdjacentHTML('beforeend', '<input type=hidden name=%s value=&quot;%s&quot;>');"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "fetch('/api/items?keyword=ink&page=1', {method: 'POST'})",
+        "fetch('https://other.invalid/api/items?keyword=ink&page=1')",
+        "fetch('/api/items?keyword=ink&a=1&b=2&c=3&d=4')",
+        "fetch('/api/items?keyword=ink&subscribe=1')",
+        "fetch('/api/visit?page=1')",
+        "new Image().src = '/api/items?keyword=ink&page=1'",
+    ],
+)
+def test_background_request_outside_the_rule_does_not_leave(call):
+    async def scenario():
+        async with site(LOOSE % call) as (s, view, sent):
+            _, result = await search(s, view)
+            assert result["state"] == "loading" and not sent
+
+    asyncio.run(scenario())
+
+
+def on_submit(script):
+    return FORM.replace(
+        '<form action="/search"',
+        f'<form action="/search" onsubmit="const f = this; {script}"',
+    ).replace(BOX, BOX + '<input type="hidden" name="scope" value="ALL">')
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        pytest.param(on_submit("f.action = 'https://other.invalid/search'"), id="host"),
+        pytest.param(on_submit("f.q.value = 'ink refill'"), id="term"),
+        pytest.param(on_submit("f.scope.value = 'ADMIN'"), id="hidden-value"),
+        pytest.param(on_submit("f.method = 'post'"), id="method"),
+        pytest.param(on_submit("f.action = '/delete'"), id="path"),
+        pytest.param(
+            on_submit("window.open('https://other.invalid/?q=' + f.q.value); return false"),
+            id="new-window",
+        ),
+        pytest.param(on_submit("f.scope.name = 'extra'; f.scope.value = 'ink'"), id="added-term"),
+        pytest.param(on_submit("f.scope.name = 'extra'"), id="renamed-field"),
+        pytest.param(on_submit("f.action = '/search/all'"), id="other-path"),
+        pytest.param(on_submit(ADD % ("extra", "about ink")), id="added-field-repeats-term"),
+        pytest.param(on_submit(ADD % ("extra", "in")), id="added-field-has-beginning"),
+        pytest.param(on_submit(ADD % ("extra", "x" * 65)), id="added-field-too-long"),
+        pytest.param(on_submit((ADD % ("e", "1")) * 4), id="too-many-added-fields"),
+        pytest.param(on_submit((ADD % ("e", "1")) + "f.scope.value = 'X'"), id="added-and-changed"),
+        pytest.param(LOOSE % "location.href = 'https://other.invalid/?q=' + term", id="loose-host"),
+        pytest.param(
+            LOOSE % "location.href = '/search?q=' + term + '&a=1&b=2&c=3&d=4'", id="fourth"
+        ),
+        pytest.param(
+            LOOSE % "location.href = '/search?q=' + term + '&confirm=1'", id="action-name"
+        ),
+        pytest.param(LOOSE % "location.href = '/search?q=' + term + '&do=cart'", id="action-value"),
+        pytest.param(LOOSE % "location.href = '/search?q=' + term + '&w=' + term", id="term-twice"),
+        pytest.param(LOOSE % "location.href = '/find/' + term", id="term-in-path"),
+        pytest.param(
+            LOOSE
+            % """document.body.insertAdjacentHTML('beforeend',
+              '<form method=post action=/search><input name=q value=ink></form>');
+            document.forms[0].submit()""",
+            id="loose-post",
+        ),
+        pytest.param(LOOSE % "location.href = '/search?q=' + term + '%20refill'", id="loose-term"),
+    ],
+)
+def test_changed_search_is_refused_and_nothing_leaves(html):
+    async def scenario():
+        async with site(html, {HOME + "search": "결과"}) as (s, view, sent):
+            _, result = await search(s, view)
+            assert result == {"error": "invalid_action"}
+            assert not sent
+
+    asyncio.run(scenario())
+
+
+def test_hosts_that_share_only_a_public_suffix_are_two_sites():
+    from playwright.async_api import async_playwright
+
+    from app.interaction.computer_use.sites import same_site
+
+    async def scenario():
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch()
+            try:
+                for host, other, expected in [
+                    ("www.shop.co.kr", "search.shop.co.kr", True),
+                    ("shop.com", "www.shop.com", True),
+                    ("one.co.kr", "two.co.kr", False),
+                    ("one.github.io", "two.github.io", False),
+                    ("shop.com", "shop.net", False),
+                ]:
+                    assert await same_site(browser, host, other) is expected, (host, other)
+                assert not browser.contexts
+            finally:
+                await browser.close()
+
+    asyncio.run(scenario())

@@ -6,12 +6,14 @@ No daemon, page-supplied code or model-supplied selectors are run.
 
 import asyncio
 from contextlib import suppress
-from urllib.parse import quote, quote_plus, urlsplit
+from dataclasses import dataclass, field
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit
 
 from playwright.async_api import ElementHandle, Page
 from playwright.async_api import Error as PlaywrightError
 
-from .observation import StaleTarget
+from .actions import ACTION_WORD
+from .observation import StaleTarget, Target
 from .transport import https
 
 # Port of browser_use/ax.py DATE_JS. Keep the native setter and events, and
@@ -79,6 +81,132 @@ async def _replace(node, text):
                     return !!list?.querySelector('[role=option]') && list.checkVisibility({visibilityProperty:true});
                 }"""):
                     await asyncio.sleep(0.06)
+
+
+# What the form would send now. FormData would run the page's own listeners.
+FORM_FIELDS = """el => {
+  const form = el.form, sent = [], buttons = [];
+  for (const n of form ? Reflect.get(HTMLFormElement.prototype, "elements", form) : []) {
+    if (n.type === "image") for (const at of "xy") buttons.push([n.name ? n.name + "." + at : at, "0"]);
+    else if (n.type === "submit" && n.name) buttons.push([n.name, n.value]);
+    if (!n.name || n.matches(":disabled,button,fieldset,output,object") ||
+        /^(submit|image|reset|button|file)$/.test(n.type) ||
+        (/^(checkbox|radio)$/.test(n.type) && !n.checked)) continue;
+    if (n.matches("select")) for (const o of n.selectedOptions) sent.push([n.name, o.value]);
+    else sent.push([n.name, n.value]);
+  }
+  return {sent, buttons, charset: document.characterSet, name: el.name || ""};
+}"""
+
+
+@dataclass
+class SearchFields:
+    """The page's own form values from before Hearts typed. They never leave the worker."""
+
+    name: str = ""
+    charset: str = "utf-8"
+    own: list[tuple[str, str]] = field(default_factory=list)
+    buttons: list[tuple[str, str]] = field(default_factory=list)
+
+    @classmethod
+    async def read(cls, ref: Target):
+        data = await ref.handle.evaluate(
+            f"(s,i) => ({FORM_FIELDS})(s.controls[i].query)", ref.position
+        )
+        own, buttons = ([tuple(pair) for pair in data[key]] for key in ("sent", "buttons"))
+        return cls(data["name"], data["charset"], own, buttons)
+
+    async def edited(self, node: ElementHandle):
+        """Hearts changed this one field, so its new value is expected in the request."""
+        data = await node.evaluate(FORM_FIELDS)
+        name = data["name"]
+        self.own = [pair for pair in self.own if pair[0] != name]
+        self.own += [tuple(pair) for pair in data["sent"] if pair[0] == name]
+
+    def _read(self, query: str):
+        for charset in ("utf-8", self.charset):
+            with suppress(ValueError, LookupError):
+                yield parse_qsl(
+                    query,
+                    keep_blank_values=True,
+                    encoding=charset,
+                    errors="strict",
+                    max_num_fields=64,
+                )
+
+    def declared(self, url: str, term: str, dates: dict, *, submit: bool) -> bool:
+        """A request to the address that the form names: the term and the form's own values.
+
+        A site's script may add a few fields of its own, but only when the form is submitted.
+        """
+        known = {name for name, _ in self.own + self.buttons}
+        for sent in self._read(urlsplit(url).query):
+            typed = [value for name, value in sent if name == self.name]
+            if len(typed) != 1 or not _is(typed[0], term):
+                continue
+            if any(sent.count(day) != 1 for day in dates.items()):
+                continue
+            others = [pair for pair in sent if pair[0] != self.name]
+            added = [pair for pair in others if pair not in self.own + self.buttons]
+            if not added:
+                return True
+            if (
+                submit
+                and not any(name in known for name, _ in added)
+                and all(pair in others for pair in self.own if pair[0] != self.name)
+                and not any(_is(value, term) for _, value in others)
+                and _harmless(added, term)
+            ):
+                return True
+        return False
+
+    def undeclared(self, url: str, term: str, dates: dict) -> bool:
+        """The page's script chose the address, so nothing says which other fields are normal."""
+        parts = urlsplit(url)
+        if ACTION_WORD.search(unquote(parts.path)):
+            return False
+        page = self.own + self.buttons
+        known = {name for name, _ in page if name}
+        for sent in self._read(parts.query):
+            typed = [name for name, value in sent if _is(value, term)]
+            if len(typed) != 1 or (typed[0] in known and typed[0] != self.name):
+                continue
+            others = [pair for pair in sent if not _is(pair[1], term)]
+            if (
+                not any(name in known and (name, value) not in page for name, value in others)
+                and not (self.name and any(name == self.name for name, _ in others))
+                and set(dates.values()) <= {value for _, value in others}
+                and _harmless(others, term)
+            ):
+                return True
+        return False
+
+
+def _harmless(added: list[tuple[str, str]], term: str) -> bool:
+    """Fields such as page=1. They cannot pass the term on or name an action."""
+    return len(added) <= 3 and all(
+        len(value) <= 64
+        and term.casefold() not in unquote(name).casefold()
+        and not contains_typing(value, term)
+        and not ACTION_WORD.search(unquote(name))
+        and not ACTION_WORD.search(unquote(value))
+        for name, value in added
+    )
+
+
+def _is(value: str, term: str) -> bool:
+    # Some sites encode the term once more in their own script.
+    return value == term or unquote(value) == term
+
+
+def contains_typing(text: str, term: str, charset: str = "utf-8") -> bool:
+    """Whether a text contains the term or its beginning, as a request for suggestions does."""
+    start = term.casefold()[:2]
+    forms = [text, unquote(text), unquote(unquote(text))]
+    with suppress(LookupError):
+        forms.append(unquote(text, encoding=charset))
+    forms += [form.replace("+", " ") for form in forms]
+    return any(start in form.casefold() for form in forms)
 
 
 def search_url(host: str, text: str) -> str:

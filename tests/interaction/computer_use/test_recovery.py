@@ -89,6 +89,16 @@ def test_invalid_action_is_never_dispatched(args):
         NextStep.model_validate(args).command(page(), GOAL + " 123456789012345")
 
 
+@pytest.mark.parametrize("value", ["", "null"])
+def test_an_unused_argument_written_as_null_is_ignored(value):
+    step = NextStep.model_validate({"action": "wait", "value": value})
+    assert step.command(page()) == {"action": "wait"}
+    with pytest.raises(ValueError):
+        NextStep.model_validate({"action": "fill", "index": 0, "value": value}).command(
+            page(), GOAL
+        )
+
+
 def test_query_requires_the_requested_host_and_search_intent():
     choice = NextStep(action="fill", index=0, value="연필")
     for goal in ("연필 검색", "https://shop.example.invalid.other/ 연필 검색", URL + " 연필 요약"):
@@ -114,9 +124,36 @@ def test_multiple_actions_and_truncated_output_are_rejected():
     truncated = tool("NextStep", action="click", index=1)
     truncated.response_metadata["stopReason"] = "max_tokens"
     for reply in (batch, truncated):
-        planner = agent.Planner(lambda: Script(reply), GOAL)
+        planner = agent.Planner(lambda reply=reply: Script(reply, reply), GOAL)
         with pytest.raises(agent.StopBrowsing, match="invalid_action"):
             asyncio.run(planner.choose(page(), [], "open"))
+
+
+@pytest.mark.parametrize(
+    "answer, status, reason", [("", "partial", "not_found"), ("연필 450원", "observed", None)]
+)
+def test_finishing_without_an_answer_is_not_a_success(answer, status, reason):
+    result, actions, _ = exercise([page(text="연필 450원")], {"action": "done", "answer": answer})
+    assert [a["action"] for a in actions] == ["open"]
+    assert result["status"] == status and result.get("reason") == reason
+    assert result["pages"][0]["text"] == "연필 450원"
+
+
+def test_a_rejected_choice_is_explained_once_and_never_sent():
+    result, actions, _ = exercise(
+        [page(), page("editing")],
+        {"action": "fill", "index": 0, "value": "요청에 없는 말"},
+        {"action": "fill", "index": 0, "value": "연필"},
+        {"action": "click", "index": 0},
+        {"action": "click", "index": 0},
+    )
+    assert [a.get("value") for a in actions] == [None, "연필"]
+    assert result["reason"] == "invalid_action"
+
+    script = Script(tool("NextStep", action="follow", index=31), tool("NextStep", action="done"))
+    planner = agent.Planner(lambda: script, GOAL)
+    assert asyncio.run(planner.choose(page(), [], "open"))["action"] == "done"
+    assert planner.calls == 2 and "unknown link" in script.calls[-1][-1].text
 
 
 @pytest.mark.parametrize("settled", [True, False])

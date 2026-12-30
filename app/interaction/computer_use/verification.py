@@ -32,6 +32,7 @@ REASONS = {
     "invalid_action": "허용된 동작인지 확인하지 못했어요",
     "stale": "화면이 바뀌어 조작 대상을 확인하지 못했어요",
     "repeated": "같은 화면이 반복되어 탐색을 멈췄어요",
+    "not_found": "읽은 화면에서 요청한 내용을 찾지 못했어요",
     "unverified": "조회 조건에 맞는 결과를 확인하지 못했어요",
     "unsupported_request": "조회 화면에서 현재 허용되지 않는 전송 방식이 감지돼 결과를 확인하지 못했어요",
     "conditions_only": "조회 조건만 확인했어요. 이 화면의 열차 조회는 POST 전송이 필요해 시간표와 잔여석을 확인하지 못했어요",
@@ -79,6 +80,8 @@ class Evidence:
             page["text"],
             state,
             json.dumps([page["links"], page.get("controls"), page.get("frames")], sort_keys=True),
+            # Two matches can share one view. Only a match reached twice is a loop.
+            page.get("match"),
         )
         # A return to an earlier result can legitimately lead to another link.
         # Keep its tried moves, but do not duplicate evidence or resubmit a form.
@@ -88,7 +91,7 @@ class Evidence:
             if (
                 self.editing
                 or state != "ready"
-                or action not in {"follow", "back", "scroll", "wait"}
+                or action not in {"follow", "back", "scroll", "find", "wait"}
             ):
                 raise StopBrowsing("repeated")
             self.last_start = len(self.pages)
@@ -99,14 +102,13 @@ class Evidence:
         self.conditions_only = page.get("conditions_only", False)
         self.editing = False
         self.last_start = len(self.pages)
-        if page["text"] or self.empty:
-            self.pages.append(
-                {
-                    "url": source(page["url"]),
-                    "title": page["title"],
-                    "text": page["text"],
-                }
-            )
+        entry = {
+            "url": source(page["url"]),
+            "title": page["title"],
+            "text": page["text"],
+        }
+        if (page["text"] or self.empty) and entry not in self.pages:
+            self.pages.append(entry)
         if not self.empty:
             self.pages.extend(
                 {"url": f["url"], "title": "iframe", "text": f["text"]}
@@ -115,10 +117,12 @@ class Evidence:
 
     def remember(self, command: dict):
         # Indices are comparable only within the identical observation above.
-        # Never put query values or URLs into recovery instructions.
+        # Never put query values or URLs into recovery instructions. The word of a find
+        # is not a query: the model chose it, and it did not leave the browser.
         if command["action"] in FORM_ACTIONS:
             return
-        move = {k: command[k] for k in ("action", "index") if k in command}
+        keys = ("action", "value") if command["action"] == "find" else ("action", "index")
+        move = {k: command[k] for k in keys if k in command}
         if move in self.attempted:
             raise StopBrowsing("repeated")
         self.attempted.append(move)

@@ -873,7 +873,10 @@ def test_nova_planner_serializes_one_tool(sdk_client, form):
     assert set(schema) == {"type", "required", "properties"}
     if form:
         actions = schema["properties"]["actions"]
-        assert actions["type"] == "array" and actions["items"]["required"] == ["action"]
+        assert actions["type"] == "array" and actions["items"]["required"] == [
+            "answer",
+            "action",
+        ]
         assert "click" not in actions["items"]["properties"]["action"]["enum"]
     assert build_model("bedrock").model_id == "global.amazon.ergo-1.0"
 

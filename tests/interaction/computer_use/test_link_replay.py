@@ -103,7 +103,8 @@ def offline(monkeypatch):
 
 
 def choose(case: LinkCase, proposal: dict) -> tuple[dict, Script]:
-    script = Script(tool("NextStep", **proposal))
+    # A rejected proposal is asked for once more. Repeat it to see the final refusal.
+    script = Script(*[tool("NextStep", **proposal)] * 2)
     planner = agent.Planner(lambda: script, GOAL)
     page = case.page()
     return asyncio.run(planner.choose(page, [page], "open")), script
