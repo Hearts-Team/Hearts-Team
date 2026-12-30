@@ -42,6 +42,7 @@ from app.core.config import (
 )
 from app.core.database import key_database
 from app.core.developer_keys import (
+    KeyPeople,
     authenticate,
     install_key_management,
     install_team_usage,
@@ -155,6 +156,7 @@ def install_playground(
         app.post(RESULT_PATH, include_in_schema=False)(app.state.phone.receive)
     trusted = shared_access() if shared else None
     engine = key_database() if shared else None
+    app.state.person_of = KeyPeople(engine) if engine is not None else None
     admin = os.getenv("DEVELOPER_KEYS_ADMIN", "").strip() if engine is not None else ""
     team_usage_key_id = os.getenv("HEARTS_TEAM_USAGE_KEY_ID", "").strip().lower()
     if engine is not None:
