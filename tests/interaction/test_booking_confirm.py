@@ -712,11 +712,13 @@ def test_new_offer_cannot_confirm_what_an_earlier_call_may_have_booked(
             record.receipt = record.receipt.model_copy(update={"status": status})
             scope = case.scene.scope
             assert ((await phone.assess(scope, req)).status == "supported") == supported
+            assert phone.held_by(req, req.windows) == (None if supported else "same")
             assert (await phone.assess(scope, asked)).status == "supported"
             # 다른 예약이어도 그 전화가 잡았을 수 있는 시간은 겹쳐 확정하지 않는다.
             other = req.model_copy(update={"service_ref": "another-entry"})
             free = supported and not own
             assert ((await phone.assess(scope, other)).status == "supported") == free
+            assert phone.held_by(other, other.windows) == (None if free else "other")
             week = timedelta(days=7)
             later = tuple(
                 TimeWindow(start=window.start + week, end=window.end + week)
@@ -724,6 +726,11 @@ def test_new_offer_cannot_confirm_what_an_earlier_call_may_have_booked(
             )
             apart = other.model_copy(update={"windows": later})
             assert (await phone.assess(scope, apart)).status == "supported"
+            assert phone.held_by(apart, later) is None
+            # 원래 시간만 묻는 번호에서는 앞선 전화를 까닭으로 들지 않는다.
+            settings = replace(case.client.settings, confirm_numbers=frozenset())
+            case.client.settings = settings
+            assert phone.held_by(other, other.windows) is None
 
     _run(scenario)
 

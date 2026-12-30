@@ -160,7 +160,7 @@ def authorize_request(
     entered_at: datetime,
     observed_at: datetime,
 ) -> Action:
-    """모델이 따로 요청한 구간만 심사한다. 계정·대상·버전과 실제 시각은 서버가 고정한다."""
+    """통화와 따로 요청한 구간만 심사한다. 계정·대상·버전과 실제 시각은 서버가 고정한다."""
     promise = calendar_promise(grant, candidate)
     evidence.check_report()
     if (

@@ -75,6 +75,14 @@ def may_mean(at: datetime, text: str, received: datetime, *, hour: bool) -> bool
     )
 
 
+def names_another(at: datetime, text: str, received: datetime) -> bool:
+    """글에 이 때와 다른 날짜나 시각도 적혀 있는가. "3시"는 오전과 오후 가운데 어느 쪽이어도 같게 본다."""
+    local = at.astimezone(SEOUL)
+    days = {(day.month, day.day) for day in _days(text, received.astimezone(SEOUL).date())}
+    clocks = {(hour % 12, minute) for hour, minute in _clocks(text)}
+    return bool(days - {(local.month, local.day)} or clocks - {(local.hour % 12, local.minute)})
+
+
 def states_day(deadline: datetime, text: str, received: datetime) -> bool:
     """글에 이 마감의 날짜가 적혀 있는가. 시각은 보지 않는다."""
     local, today = deadline.astimezone(SEOUL), received.astimezone(SEOUL).date()
