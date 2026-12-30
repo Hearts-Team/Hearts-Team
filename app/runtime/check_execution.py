@@ -51,7 +51,8 @@ class ExecutionProviders:
     # Interaction이 접수 후 pending을 먼저 반환하기로 한 구성에서만 사용한다.
     recheck_pending_before_close: bool = False
     # 원래 통화가 끝나고 보고를 읽을 수 있을 때 돌아온다. 결과나 발신·쓰기 권한은 주지 않는다.
-    # 지정하면 위 재조회를 켜고, 최소 간격 이후 보고를 기다린다. 그동안 실행 자리는 비워 둔다.
+    # 지정하면 위 재조회를 모든 전화에 켜고, 최소 간격 이후 보고를 기다린다. 통화 중에 결과를
+    # 알리지 않기 위해서다. 그동안 실행 자리는 비워 둔다.
     wait_report: Callable[[Action], Awaitable[None]] | None = None
 
 
@@ -412,10 +413,12 @@ class CheckExecution:
         self.candidate = self.state.candidate
         self.grant = self.state.grant
         self._direct_phone_result = False
+        # 통화가 끝날 때까지 이 실행이 기다렸다가 원래 보고를 읽었는지
+        self.waited_report = False
         # 이미 접수한 통화의 보고 대기·조회 중 재시작했다면 종료 후 조회로만 이어 간다.
         phone = self.state.phone
         self.report_only = bool(
-            self.grant.calendar
+            (self.grant.calendar or (self.providers and self.providers.wait_report))
             and not self.state.calendar
             and phone.dispatch == "sent"
             and phone.evidence
@@ -490,8 +493,12 @@ class CheckExecution:
                 return propose_alternative.name
         return None
 
-    def _inquiry_needs_no_model_decision(self, result: ToolMessage) -> bool:
-        """문의의 최종 답변과 발신 접수를 구분해 추가 모델 판단이 필요한지 확인한다."""
+    def _needs_no_model_decision(self, result: ToolMessage) -> bool:
+        """문의의 최종 답변과 발신 접수를 구분해 추가 모델 판단이 필요한지 확인한다.
+
+        기다렸다 읽은 보고는 옮길 일정도 새로 제안할 시간도 없으면 어떤 답이든 모델에 보내지 않는다.
+        발신 전에 서버가 재시작해 다시 승인받은 실행의 답도 같다.
+        """
         check = self.run.check
         if check is None:
             return False
@@ -499,11 +506,10 @@ class CheckExecution:
         phone = state.phone
         if (
             not self._direct_phone_result
-            or self.run.restored
-            or state.history
+            or ((self.run.restored or state.history) and not self.waited_report)
             or state.repair_entered
             or check.decision != state.decision
-            or self.grant.phone.requirements.mode != "inquire_only"
+            or (self.grant.phone.requirements.mode != "inquire_only" and not self.waited_report)
             or self.grant.calendar
             or state.calendar
             or not phone.observed_at
@@ -523,7 +529,7 @@ class CheckExecution:
                 or phone.outcome != ToolOutcome.UNKNOWN
                 or phone.action.operation_id != self.grant.phone.operation_id
                 or not phone.entered_at
-                or phone.reads
+                or (phone.reads and not self.waited_report)
                 or not policy
                 or phone.reads >= policy.max_attempts
                 or self.run.now() >= policy.available_until
@@ -536,7 +542,9 @@ class CheckExecution:
                 CallEvidence.model_validate(phone.evidence)
             except ValueError:
                 return False
-        elif phone.evidence.report != "final" or phone.outcome != ToolOutcome.SUCCEEDED:
+        elif phone.evidence.report != "final" or (
+            phone.outcome != ToolOutcome.SUCCEEDED and not self.waited_report
+        ):
             return False
 
         review = review_check(check, inputs=self.inputs)
@@ -549,7 +557,7 @@ class CheckExecution:
             return False
         if phone.evidence.report == "pending":
             return review.unknown == ("phone",)
-        return review.met == ("phone",) and not review.unmet
+        return self.waited_report or (review.met == ("phone",) and not review.unmet)
 
     async def review_completion(self, *, can_repair: bool) -> CompletionReview:
         return review_check(
@@ -917,16 +925,17 @@ class CheckExecution:
                 and not recovered
                 and evidence.dispatch == "sent"
                 and evidence.report == "pending"
-                and self.grant.calendar
                 and (
-                    self.providers.recheck_pending_before_close is True
-                    or self.providers.wait_report is not None
+                    self.providers.wait_report is not None
+                    # 통화의 끝을 모르는 발신부에서는 일정을 옮길 때만 한 번 더 읽는다.
+                    or (self.grant.calendar and self.providers.recheck_pending_before_close is True)
                 )
                 and not self.stopped()
             ):
                 await self._recheck_pending(action)
-                self.report_only = (
-                    not self.run.active or self.run.now() >= self.grant.calendar.send_before
+                promise = self.grant.calendar
+                self.report_only = not self.run.active or bool(
+                    promise and self.run.now() >= promise.send_before
                 )
         phone = self.state.phone
         evidence = phone.evidence
@@ -950,7 +959,10 @@ class CheckExecution:
         return facts
 
     async def _recheck_pending(self, action: Action) -> None:
-        """일정 반영을 위한 재개와 원래 발신의 결과 조회에 각각의 마감을 적용한다."""
+        """통화 중에 결과를 알리지 않도록 닫기 전에 원래 발신을 한 번 조회한다.
+
+        일정 반영을 위한 재개와 결과 조회에는 각각의 마감을 적용한다.
+        """
         run = self.run
         phone = self.state.phone
         policy = phone.recheck
@@ -969,7 +981,8 @@ class CheckExecution:
         until = min(until, expires_at)
         if due >= until or run.now() >= until or self.stopped():
             return
-        resume_until = min(until, self.grant.calendar.send_before)
+        promise = self.grant.calendar
+        resume_until = min(until, promise.send_before) if promise else until
         remaining = (due - run.now()).total_seconds()
         if remaining > 0 and due >= resume_until:
             # 최소 간격이 끝날 때 이미 쓰기가 불가능하면 종료 후 조회가 이어받는다.
@@ -1015,6 +1028,7 @@ class CheckExecution:
             return
         if not claimed_here or self.stopped() or run.now() >= until:
             return
+        self.waited_report = self.providers.wait_report is not None
         claimed = self.state.phone
         try:
             report = await _recover_phone(action, self.grant, self.inputs, run.now, until)
@@ -1067,6 +1081,9 @@ class CheckExecution:
     ) -> None:
         observed = self.run.now()
         phase = _phone_phase(action, self.state.phone, evidence, observed)
+        # 응답을 잃어 곧바로 대조했을 때는 통화가 아직 진행 중일 수 있다. 최종 보고가 없으면
+        # 읽은 횟수로 세지 않아, 통화가 끝나기를 기다렸다 읽은 실행과 구분한다.
+        first_read = recovered and evidence is not None and evidence.report == "final"
 
         def record(state, now):
             if state.phone.action_digest != _digest(action):
@@ -1101,7 +1118,7 @@ class CheckExecution:
                             "observed_at": observed,
                             "evidence": evidence,
                             "dispatch": evidence.dispatch if evidence else "unknown",
-                            "reads": pending.reads if pending else int(recovered),
+                            "reads": pending.reads if pending else int(first_read),
                             "outcome": evidence.tool_outcome() if evidence else ToolOutcome.UNKNOWN,
                         }
                     )
@@ -1111,7 +1128,7 @@ class CheckExecution:
         saved = await save_execution(
             self.run, record, target=self._target(phase, self.state.target_until)
         )
-        self._direct_phone_result = saved and not recovered
+        self._direct_phone_result = saved and (not recovered or self.waited_report)
 
     async def _block(self, reason: str) -> None:
         await save_execution(

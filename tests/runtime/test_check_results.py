@@ -203,8 +203,12 @@ def test_only_matching_timely_confirmation_and_no_unpromised_calendar():
     for unpromised in (inquiry, checkup):
         review = review_check(unpromised, can_repair=True)
         assert not review.repair and not review.unmet and review.excluded == ("calendar",)
-    # 새 예약도 캘린더에 넣지 않았다고 알린다. 사용자가 직접 적어야 하는지 알 수 있어야 한다.
-    assert booked.booking.summary.endswith("예약을 확정했어요. 캘린더 일정은 바꾸지 않았어요.")
+    # 일정에 적지 않은 시간은 다음 제안에서 빈 시간으로 보인다. 사용자가 알 수 있어야 한다.
+    now = "Hearts 일정에는 적지 않았으니 다른 약속을 잡을 때 확인해 주세요."
+    assert booked.booking.summary.endswith("예약을 확정했어요. " + now)
+    before = "캘린더 일정은 바꾸지 않았어요."
+    row = _closed_as(checkup, before, now)
+    assert ClosedCheck.model_validate(row).result.message.endswith(before)
     # 확정됐다고 들었어도 승인과 맞지 않으면 끝난 일로 닫지 않는다.
     called = checkup.execution.phone
     outside = called.evidence.model_copy(
@@ -364,6 +368,46 @@ def _closed_as(state, before, after):
         "result_preview": saved.preview,
         "first_result_digest": saved.digest(),
     }
+
+
+@pytest.mark.parametrize(
+    "name,change,told,old",
+    [
+        ("dental", {}, "오전 9시 30분으로 옮겼어요.", ("분으로 옮", "분로 옮")),
+        (
+            "checkup",
+            {},
+            "오전 9시 30분으로 예약을 확정했어요. "
+            "Hearts 일정에는 적지 않았으니 다른 약속을 잡을 때 확인해 주세요.",
+            (
+                "분으로 예약을 확정했어요. "
+                "Hearts 일정에는 적지 않았으니 다른 약속을 잡을 때 확인해 주세요.",
+                "분로 예약을 확정했어요. 캘린더 일정은 바꾸지 않았어요.",
+            ),
+        ),
+        (
+            "checkup",
+            {"target_match": "different"},
+            "오전 9시 30분으로 새로 예약했다고",
+            ("분으로 새로", "분로 새로"),
+        ),
+    ],
+)
+def test_time_with_minutes_reads_naturally_and_earlier_results_still_load(name, change, told, old):
+    state, _ = approved(name=name)
+    phone = state.execution.phone
+    start = phone.evidence.start.replace(hour=9, minute=30)
+    end = phone.evidence.end and start + timedelta(minutes=30)
+    evidence = phone.evidence.model_copy(update={"start": start, "end": end} | change)
+    step = phone.model_copy(update={"evidence": evidence, "outcome": evidence.tool_outcome()})
+    state = state.model_copy(
+        update={"execution": state.execution.model_copy(update={"phone": step})}
+    )
+    assert told in project_result(state, TaskStatus.COMPLETED).result.message
+    after, before = old
+    assert before in ClosedCheck.model_validate(_closed_as(state, before, after)).result.message
+    with pytest.raises(ValueError):
+        ClosedCheck.model_validate(_closed_as(state, "분에 ", after))
 
 
 def test_blocked_call_is_told_as_for_now_and_the_earlier_sentence_still_loads():

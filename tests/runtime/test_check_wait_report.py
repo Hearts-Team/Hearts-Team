@@ -1,4 +1,4 @@
-"""일정 반영을 약속한 전화는 보고를 기다렸다가 같은 실행에서 한 번만 옮긴다. 기다리는 동안 자리를 비운다."""
+"""통화가 끝날 때까지 자리를 비우고 기다렸다가 결과를 한 번만 알린다. 일정도 같은 실행에서 한 번만 옮긴다."""
 
 import asyncio
 from dataclasses import replace
@@ -8,27 +8,31 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from app.contracts.booking import CallEvidence
-from app.runtime import check_rechecks, checkpoint, runs
+from app.contracts.proactivity import HandoffKey
+from app.runtime import check_delivery, check_rechecks, checkpoint, runs
+from app.runtime.check_delivery import CheckDelivery
 from app.runtime.runs import MAX_ACTIVE, run_capacity
 from mocks.check_fixtures import enable_execution
 
 from .check_fakes import CheckExample
+from .check_helpers import delivery_for
 from .run_helpers import call, until
 from .test_check_acceptance import serve
 from .test_check_end_recovery import closed_result
 from .test_check_execution import SLOT, approve, prepare, start, submit_approval
+from .test_check_models import use_model_route
 
 
 class Waiting:
     """발신은 접수만 확인된다. 보고는 시험이 정한 때에 도착한다."""
 
-    def __init__(self, monkeypatch, *, wait=None):
+    def __init__(self, monkeypatch):
         self.scene = CheckExample()
         self.started, self.release = asyncio.Event(), asyncio.Event()
         self.actions = []
         self.monkeypatch = monkeypatch
         self.execution = replace(
-            enable_execution(self.scene, report=lambda _: None), wait_report=wait or self.wait
+            enable_execution(self.scene, report=lambda _: None), wait_report=self.wait
         )
         # 통화를 기다리는 시간은 가상 시계에서만 흐른다.
         monkeypatch.setattr("app.runtime.check_execution.sleep", self.skip)
@@ -40,6 +44,16 @@ class Waiting:
         self.actions.append(action)
         self.started.set()
         await self.release.wait()
+
+    def answer(self, kind):
+        """문의에 대한 답. 문의에는 확정 시각이 없으므로 승인 뒤 언제든 도착할 수 있다."""
+        (action,) = self.actions
+        report = CallEvidence.model_validate(
+            self.scene.raw["inquiry_report"] | {"operation_id": action.operation_id}
+        )
+        if kind != "answered":
+            report = report.model_copy(update={"answer": kind, "alternatives": ()})
+        self.scene.phone.publish(action, report)
 
     def publish(self):
         # 확정 10:30:59, 확정 마감 10:31, 보고 수신 10:32, 일정 반영 마감 10:40
@@ -204,6 +218,9 @@ def test_busy_readers_defer_the_original_call_without_spending_an_attempt(monkey
     case = Waiting(monkeypatch)
     scene = case.scene
     monkeypatch.setattr(check_rechecks, "_MAX_READS", 1)
+    provider = delivery_for(scene)
+    # 시계를 일정 마감으로 옮긴다. 그사이 알림을 미루는 기한까지 지난 것으로 보지 않게 한다.
+    monkeypatch.setattr(check_delivery, "_CALL_LIMIT", timedelta(hours=1))
 
     async def scenario():
         async with case.serve(prepare("대기")) as (client, checks):
@@ -219,8 +236,17 @@ def test_busy_readers_defer_the_original_call_without_spending_an_attempt(monkey
                 first = await closed_result(checks, run)
                 assert first.booking_result.outcome == "UNKNOWN"
                 assert first.recheck.attempts == 0 and first.execution.phone.reads == 0
+                # 아직 읽지 못했을 뿐이다. 확인하지 못했다고 먼저 알리지 않는다.
+                delivery = CheckDelivery(checks, provider)
+                await delivery.drain_once()
+                provider.handoff.submit.assert_not_awaited()
             await checks.rechecks.drain_once()
             final = await closed_result(checks, run)
+            await delivery.drain_once()
+            key = HandoffKey(
+                kind="result", reference_id=run.id, result_version=final.result_version
+            )
+            assert provider.handoff.accepted == [(scene.scope, key)]
             assert final.booking_result.outcome == "CONFIRMED"
             assert final.booking_result.calendar == "failed"
             assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
@@ -359,16 +385,85 @@ def test_restart_during_read_only_recovery_preserves_the_attempt_and_skips_the_m
     _run(scenario)
 
 
-def test_inquiry_does_not_wait(monkeypatch):
-    waited = AsyncMock()
-    case = Waiting(monkeypatch, wait=waited)
-    model = prepare("문의 결과를 기다리고 있어요.")
+@pytest.mark.parametrize("route", ["auto", "openai"])
+@pytest.mark.parametrize(
+    "answer,outcome", [("answered", "ANSWERED"), ("declined", "DECLINED"), (None, "UNKNOWN")]
+)
+def test_inquiry_is_told_once_after_the_call_and_never_to_the_model(
+    monkeypatch, answer, outcome, route
+):
+    case = Waiting(monkeypatch)
+    scene = case.scene
+    model = prepare("쓰지 않는 답변")
+    use_model_route(monkeypatch, model, route)
 
     async def scenario():
-        async with case.serve(model) as (client, checks):
-            run = await start(client, checks, case.scene)
-            await approve(client, run, "inquire_only")
-            assert (await closed_result(checks, run)).booking_result.outcome == "UNKNOWN"
-            waited.assert_not_awaited()
+        storage = checkpoint.memory_storage()
+        async with serve(
+            monkeypatch, scene, model, storage, execution=case.execution, model_mode="openai"
+        ) as (client, checks):
+            run = await start(client, checks, scene)
+            asked = model.ainvoke.await_count
+            await submit_approval(client, run, "inquire_only")
+            await case.started.wait()
+            # 벨이 울리는 동안 실패한 결과를 보여 주면 사용자가 직접 전화해 같은 일을 두 번 한다.
+            view = (await client.get(f"/api/runs/{run.id}")).json()
+            assert view["status"] == "running" and not view.get("booking_result")
+            assert view["message"] == "전화를 걸었고 답을 기다리고 있어요."
+            assert "closed_check" not in await checks.ledger.body(run.id) and not run.active
+            if answer:
+                case.answer(answer)
+            case.release.set()
+            await run.worker
+            closed = await closed_result(checks, run)
+            assert closed.result_version == 1 and closed.booking_result.outcome == outcome
+            # 통화의 답은 남은 판단이 없으면 모델에 보내지 않는다. 거절과 보고 없음도 같다.
+            assert model.ainvoke.await_count == asked
+            assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
+
+    _run(scenario)
+
+
+@pytest.mark.parametrize("ending", ["slots-full", "restart", "restart-without-calls"])
+def test_answer_read_without_a_slot_or_after_a_restart_never_reaches_the_model(monkeypatch, ending):
+    case = Waiting(monkeypatch)
+    scene, storage = case.scene, checkpoint.memory_storage()
+    model = prepare("쓰지 않는 답변")
+
+    async def scenario():
+        async with case.serve(model, storage) as (client, checks):
+            run = await start(client, checks, scene)
+            asked = model.ainvoke.await_count
+            await submit_approval(client, run, "inquire_only")
+            await case.started.wait()
+            if ending == "slots-full":
+                monkeypatch.setattr(runs, "REPORT_SLOT_TIMEOUT_SECONDS", 0.1)
+                capacity = run_capacity()
+                held = [capacity.reserve() for _ in range(MAX_ACTIVE)]
+                try:
+                    case.answer("answered")
+                    case.release.set()
+                    await asyncio.wait_for(asyncio.shield(run.worker), 2)
+                finally:
+                    for slot in held:
+                        capacity.release(slot)
+                closed = await closed_result(checks, run)
+                assert closed.result_version == 1 and closed.execution.phone.reads == 1
+        if ending != "slots-full":
+            if ending == "restart-without-calls":
+                # 발신부 없이 켜진 서버도 이미 건 전화의 결과는 정리한다.
+                case.execution = None
+            async with case.serve(model, storage) as (_, checks):
+                for restored in tuple(checks.runs.values()):
+                    await restored.worker
+                closed = await closed_result(checks, run)
+                assert closed.booking_result.outcome == "UNKNOWN" and closed.execution.finished
+                case.answer("answered")
+                scene.clock = max(scene.clock, closed.recheck.next_at)
+                await checks.rechecks.drain_once()
+                closed = await closed_result(checks, run)
+        assert closed.booking_result.outcome == "ANSWERED"
+        assert model.ainvoke.await_count == asked
+        assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
 
     _run(scenario)

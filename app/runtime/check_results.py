@@ -15,7 +15,7 @@ from app.contracts import (
     TimeWindow,
     ToolOutcome,
 )
-from app.contracts.booking import CallEvidence
+from app.contracts.booking import CallEvidence, CallRequirements
 
 from .check_state import (
     ACCESS_GUIDANCE,
@@ -40,6 +40,11 @@ if TYPE_CHECKING:
 _REWORDED = (
     ("지금은 전화를 걸 수 없어요.", "승인한 방식으로 전화할 수 없어요."),
     ("Hearts 일정에도 같은 시간으로 표시돼요.", "캘린더에도 같은 시간으로 표시돼요."),
+    (
+        "Hearts 일정에는 적지 않았으니 다른 약속을 잡을 때 확인해 주세요.",
+        "캘린더 일정은 바꾸지 않았어요.",
+    ),
+    ("분으로 ", "분로 "),
 )
 
 
@@ -60,6 +65,12 @@ def _time(at: datetime) -> str:
     period = "오전" if local.hour < 12 else "오후"
     minute = f" {local.minute}분" if local.minute else ""
     return f"{local.month}월 {local.day}일 {day}요일 {period} {local.hour % 12 or 12}시{minute}"
+
+
+def _to(at: datetime) -> str:
+    """'10시로', '10시 30분으로'처럼 받침에 맞는 조사를 붙인다."""
+    said = _time(at)
+    return said + ("으로" if said.endswith("분") else "로")
 
 
 def _options(evidence: CallEvidence) -> str:
@@ -150,7 +161,7 @@ def _change(execution: ExecutionState, evidence: CallEvidence) -> BookingResult:
         except (ValueError, OverflowError):
             invalid = "예약 전체 구간을 확인하지 못했어요."
     if invalid:
-        when = f"{_time(start)}로 " if start else ""
+        when = f"{_to(start)} " if start else ""
         change = "예약을 옮겼다고" if evidence.effect == "rescheduled" else "새로 예약했다고"
         return BookingResult(
             outcome="UNKNOWN",
@@ -159,12 +170,15 @@ def _change(execution: ExecutionState, evidence: CallEvidence) -> BookingResult:
 
     calendar = "not_requested"
     if req.purpose == "reschedule":
-        summary = f"예약을 {_time(start)}로 옮겼어요."
+        summary = f"예약을 {_to(start)} 옮겼어요."
     else:
-        summary = f"{_time(start)}로 예약을 확정했어요."
+        summary = f"{_to(start)} 예약을 확정했어요."
     if execution.grant.calendar and window:
         calendar, notice = _calendar(execution, window)
         summary += " " + notice
+    elif req.purpose == "book":
+        # 적지 않은 시간은 다음 제안에서 빈 시간으로 보인다. 사용자가 알고 있어야 한다.
+        summary += " Hearts 일정에는 적지 않았으니 다른 약속을 잡을 때 확인해 주세요."
     else:
         summary += " 캘린더 일정은 바꾸지 않았어요."
     return BookingResult(
@@ -181,6 +195,27 @@ def _alternative(report: CallEvidence) -> BookingResult:
         outcome="ALTERNATIVE",
         alternatives=report.alternatives,
         summary="다른 시간을 제안받았어요." + _options(report),
+    )
+
+
+def unreached(report: CallEvidence) -> bool:
+    """상대와 말하지 못하고 끝난 전화인가. 답을 듣지 못했는데 예약이 그대로라고 아는 경우는 이것뿐이다."""
+    return report.report == "final" and report.effect == "unchanged" and report.answer == "unknown"
+
+
+def _missed(req: CallRequirements) -> BookingResult:
+    if req.mode == "inquire_only":
+        undone = "가능한 시간을 묻지 못했어요."
+    elif req.purpose == "reschedule":
+        undone = "예약을 옮기지 못했어요."
+    else:
+        undone = "예약하지 못했어요."
+    return BookingResult(
+        outcome="UNKNOWN",
+        summary=(
+            f"상대가 전화를 받지 않았거나 통화 중이어서 {undone} "
+            "자동으로 다시 걸지 않으니 필요하면 직접 연락해 주세요."
+        ),
     )
 
 
@@ -242,6 +277,8 @@ def _booking(state: CheckRef, inputs: "CheckInputs | None") -> BookingResult | N
         return unknown
     if report.effect in ("booked", "rescheduled"):
         return _change(execution, report)
+    if unreached(report):
+        return _missed(execution.grant.phone.requirements)
     if report.target_match == "different":
         return unknown
     if report.answer == "declined":
@@ -277,9 +314,12 @@ def _booking(state: CheckRef, inputs: "CheckInputs | None") -> BookingResult | N
 def _as_saved(state: CheckRef, message: str) -> str:
     """문구를 고치기 전에 끝난 실행에는 그때 저장한 문구를 쓴다. 다른 문구는 인정하지 않는다."""
     if isinstance(state, ClosedCheck) and state.result:
+        # 문구를 고친 시점이 서로 달라, 저장한 문장에는 이전 문구가 일부만 남아 있을 수 있다.
+        known = {message}
         for current, before in _REWORDED:
-            if message.replace(current, before) == state.result.message:
-                return state.result.message
+            known |= {said.replace(current, before) for said in known}
+        if state.result.message in known:
+            return state.result.message
     return message
 
 

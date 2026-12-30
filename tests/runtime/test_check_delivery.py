@@ -279,6 +279,8 @@ def test_only_a_check_that_did_nothing_lets_go_of_its_proposal(monkeypatch, endi
     service = provider.handoff
     execution = enable_execution(scene, report=lambda _: None)
     options = dict(delivery=provider, execution=execution)
+    # 보류를 놓는지만 본다. 통화가 끝나기를 기다렸다 알리는 시간은 없앤다.
+    monkeypatch.setattr(check_delivery, "_CALL_LIMIT", timedelta())
 
     async def scenario():
         async with serve(monkeypatch, scene, prepare("마쳤습니다."), storage, **options) as (
@@ -314,6 +316,8 @@ def test_older_uncertain_receipt_blocks_new_result_until_lookup(monkeypatch, sta
     service = provider.handoff
     execution = enable_execution(scene, report=lambda _: None)
     model = prepare("문의 결과를 확인하지 못했어요.")
+    # v1을 인계한 뒤의 순서만 본다. 통화가 끝나기를 기다리는 시간은 없앤다.
+    monkeypatch.setattr(check_delivery, "_CALL_LIMIT", timedelta())
 
     async def scenario():
         async with serve(monkeypatch, scene, model, storage, execution=execution) as (
@@ -379,6 +383,84 @@ def test_older_uncertain_receipt_blocks_new_result_until_lookup(monkeypatch, sta
                 mode="json"
             )
             provider.resolve.assert_not_awaited()
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+@pytest.mark.parametrize("reply", ["accepted", "lost", "unread"])
+@pytest.mark.parametrize("ending", ["report", "exhausted", "stalled"])
+def test_result_of_a_run_closed_during_the_call_is_handed_off_once_after_it(
+    monkeypatch, ending, reply
+):
+    scene, storage = CheckExample(), checkpoint.memory_storage()
+    provider = delivery_for(scene)
+    service = provider.handoff
+    service.supports_updates = True
+    # 통화를 기다리지 않는 구성이다. 기다리던 서버가 재시작한 실행도 같은 기록으로 닫힌다.
+    execution = enable_execution(scene, report=lambda _: None)
+    model = prepare("문의 결과를 확인하지 못했어요.")
+    invoke, recover = scene.phone.invoke, scene.phone.recover
+
+    async def lose_reply(action, *, gate):
+        await invoke(action, gate=gate)
+        raise TimeoutError
+
+    async def fail_once(action):
+        monkeypatch.setattr(scene.phone, "recover", recover)
+        raise TimeoutError
+
+    # 발신 응답을 잃고 곧바로 대조해도 통화는 아직 진행 중이다. 대조까지 실패해도 같다.
+    if reply != "accepted":
+        monkeypatch.setattr(scene.phone, "invoke", lose_reply)
+    if reply == "unread":
+        monkeypatch.setattr(scene.phone, "recover", fail_once)
+
+    async def scenario():
+        async with serve(monkeypatch, scene, model, storage, execution=execution) as (
+            client,
+            checks,
+        ):
+            run = await start(client, checks, scene)
+            delivery = CheckDelivery(checks, provider)
+            await approve(client, run, "inquire_only")
+
+            async def closed():
+                return ClosedCheck.model_validate(
+                    (await checks.ledger.body(run.id))["closed_check"]
+                )
+
+            first = await closed()
+            assert first.booking_result.outcome == "UNKNOWN" and not first.recheck.stopped
+            await delivery.drain_once()
+            # 벨이 울리는 동안에는 실패한 결과를 알리지 않고 다음 차례에 다시 본다.
+            service.submit.assert_not_awaited()
+            assert delivery._retry
+
+            if ending == "stalled":
+                # 재조회가 이어지지 않아도 결과 알림이 사라지지는 않는다.
+                scene.clock = first.execution.phone.entered_at + timedelta(minutes=10)
+            elif ending == "report":
+                action = resolve_action_ref(
+                    first.execution, checks.providers.inputs(scene.scope, first.proposal_id)
+                )
+                report = scene.raw["inquiry_report"] | {"operation_id": action.operation_id}
+                scene.clock = first.recheck.next_at
+                scene.phone.publish(action, CallEvidence.model_validate(report))
+                await checks.rechecks.drain_once()
+            else:
+                while not (job := (await closed()).recheck).stopped:
+                    scene.clock = max(scene.clock, job.next_at)
+                    await checks.rechecks.drain_once()
+            latest = await closed()
+            for _ in range(2):
+                await delivery.drain_once()
+            told = "ANSWERED" if ending == "report" else "UNKNOWN"
+            assert latest.booking_result.outcome == told
+            key = HandoffKey(
+                kind="result", reference_id=run.id, result_version=latest.result_version
+            )
+            assert service.accepted == [(scene.scope, key)]
+            assert scene.phone.dial_count == 1
 
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
