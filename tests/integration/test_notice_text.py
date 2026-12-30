@@ -7,6 +7,9 @@ import pytest
 from app.integration.notice_text import (
     MAX_PLAIN,
     asks_rebooking,
+    may_book,
+    may_drop_booking,
+    moves_booking,
     moves_deadline,
     names_a_plan,
     prepare,
@@ -327,6 +330,8 @@ def test_a_text_about_a_new_time_is_noticed():
         "기존 12/31(목) 15:00 -> 1/3(일) 10:00 치과 예약",
         "치과 예약이 12/31 15:00에서 1/3 10:00으로 변경 완료",
         "진료 시간을 1월 3일 10시로 미뤘습니다",
+        "치과 예약을 1월 3일 10시로 옮겼습니다",
+        "치과 예약 기존 12/31 15:00 / 변경 1/3 10:00",
         "건강검진 기한이 12월 31일에서 1월 29일로 연장되었습니다",
     ):
         assert says_moved(text), text
@@ -337,6 +342,56 @@ def test_a_text_about_a_new_time_is_noticed():
         "이미 예약을 변경하셨다면 무시하세요",
     ):
         assert not says_moved(text), text
+
+
+def test_a_booking_that_may_be_gone_is_noticed():
+    """놓치면 이미 없어진 예약을 믿고 진짜 마감에 조용하다."""
+    for text in (
+        "건강검진 예약이 1월 14일로 변경되었습니다",
+        "건강검진 예약이 변경되었습니다. 앱에서 확인하세요",
+        "예약되어 있는 건강검진을 1월 14일로 옮겼습니다",
+        "건강검진 예약 기존 1월 2일 10시 / 변경 1월 14일 10시",
+        "건강검진 예약이 1월 14일로 변경되었습니다. 검진 기한은 1월 5일까지입니다",
+    ):
+        assert moves_booking(text) and may_drop_booking(text), text
+    for text in (
+        "병원 사정으로 1월 2일 10시 건강검진 예약을 취소합니다",
+        "1월 2일 10시 건강검진 예약이 취소 처리됩니다",
+        "건강검진 예약이 취소됨을 알려드립니다. 1월 2일 10시",
+        "1월 2일 10시 건강검진 예약 취소 안내",
+        "건강검진 예약 변경 안내: 1월 14일",
+    ):
+        assert may_drop_booking(text) and not moves_booking(text), text
+    for text in (
+        # 기한이나 장소만 바뀌었다.
+        "건강검진 기한이 1월 5일에서 1월 12일로 변경되었습니다",
+        "건강검진 신청이 1월 12일까지로 변경되었습니다",
+        "건강검진 기간이 연장되었습니다",
+        "건강검진 장소가 변경되었습니다. 앱에서 확인하세요",
+        # 방법과 조건이다.
+        "1월 2일 10시 건강검진 예약입니다. 예약 변경 및 취소 안내: 1월 1일까지",
+        "건강검진 예약입니다. 노쇼 시 예약이 취소됩니다",
+        "미입금 시 자동 취소됩니다",
+        "취소 완료 시 수수료가 발생합니다",
+        "취소되어도 환불되지 않습니다",
+        "건강검진 예약 변경 안내는 앱에서 확인하세요",
+        "[예약취소] [예약변경] [예약확인]",
+        "(광고) 건강검진 예약이 변경되었습니다",
+    ):
+        assert not may_drop_booking(text), text
+
+
+def test_another_kind_of_booking_is_told_apart():
+    for text in (
+        "고객님의 예약이",
+        "[가상병원] 예약이",
+        "1월 2일 10시 진료가",
+        "검진 예약이",
+        "건강 검진이",
+    ):
+        assert may_book("건강검진", f"{text} 1월 14일로 변경되었습니다"), text
+    for text in ("커트 예약이", "치과 진료가", "주문이"):
+        assert not may_book("건강검진", f"{text} 1월 14일로 변경되었습니다"), text
 
 
 def test_only_a_moved_deadline_counts():

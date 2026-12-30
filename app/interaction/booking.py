@@ -54,12 +54,15 @@ from app.integration.agenda import Agenda, AgendaConflict, account_id
 from app.integration.google_login import GoogleLogin
 from app.integration.notice_text import (
     asks_rebooking,
+    may_book,
+    may_drop_booking,
+    moves_booking,
     moves_deadline,
     names_a_plan,
     says_booked,
     says_moved,
 )
-from app.integration.notice_times import may_mean, names_another, names_time
+from app.integration.notice_times import may_mean, names_another, states_day
 from app.integration.notices import Unread, read_notice
 from app.memory.conversation import enabled as memory_enabled
 from app.memory.idempotency import PersistentOperationStore
@@ -282,15 +285,10 @@ def _visits(visit: str, subject: str) -> bool:
     return _text(subject) in (visit, visit.removesuffix("예약"))
 
 
-async def _visit_planned(agenda: Agenda, facts: NotificationFacts, since: datetime) -> bool:
-    """마감 전에 그 일을 하러 가는 일정을 이미 적어 두었는가."""
-    if facts.deadline <= since:
-        return False
-    items = await agenda.entries(TimeWindow(start=since, end=facts.deadline))
-    return any(
-        item.window and since <= item.window.start and _visits(item.title, facts.subject)
-        for item in items
-    )
+async def _visits_planned(agenda: Agenda, subject: str, since: datetime) -> list[datetime]:
+    """그 일을 하러 가는 때로 본인이 일정에 적어 둔 것."""
+    items = await agenda.entries(after=since)
+    return [i.window.start for i in items if i.window and _visits(i.title, subject)]
 
 
 def _rebooking(notification_id: UUID) -> UUID:
@@ -323,19 +321,51 @@ def _visit_told(known: list[Receipt], receipt: Receipt, facts: NotificationFacts
         and not (_rebooks(receipt) and one.occurred_at <= receipt.occurred_at)
     ]
     last = max(told, key=lambda one: one.occurred_at, default=None)
-    if last and receipt.occurred_at <= last.periods.facts.starts_at < facts.deadline:
-        return last
+    for one in told:
+        starts = one.periods.facts.starts_at
+        # 다음 예약을 알리기 전에 이미 다녀온 것이면 그 뒤의 글과 상관없다.
+        if one is last or starts <= last.occurred_at:
+            if receipt.occurred_at <= starts < facts.deadline:
+                return one
     return None
 
 
-def _calls_off(notice: IncomingNotification, visit: Receipt) -> bool:
-    """예약이 없어졌다는 글이 이 방문을 말하는가. 이름이 없으면 날짜와 시각이 모두 맞아야 한다."""
-    if not _books(visit):
+def _tells_again(facts: NotificationFacts, visit: Receipt) -> bool:
+    """글에서 읽은 예약(facts)이 앞서 들은, 아직 가지 않은 이 방문의 새 소식인가."""
+    if not _books(visit) or visit.periods.facts.starts_at <= now():
+        return False
+    one, other = (_text(x.subject).removesuffix("예약") for x in (visit.periods.facts, facts))
+    return one == other
+
+
+def _tells_another_day(notice: IncomingNotification, visit: Receipt) -> bool:
+    """아직 가지 않은 이 방문의 예약을 다른 날로 알리는 글인가. 시각이 없으면 읽지 못해 날짜로만 안다."""
+    if not _books(visit) or not says_booked(notice.excerpt):
         return False
     facts = visit.periods.facts
-    return _text(facts.subject).removesuffix("예약") in _text(notice.excerpt) or names_time(
-        facts.starts_at, notice.excerpt, notice.occurred_at
+    name = _text(facts.subject).removesuffix("예약") + "예약"
+    return (
+        facts.starts_at > now()
+        and name in _text(notice.excerpt)
+        and not may_mean(facts.starts_at, notice.excerpt, notice.occurred_at, hour=False)
     )
+
+
+def _calls_off(notice: IncomingNotification, visit: Receipt) -> bool:
+    """예약을 옮기거나 취소했다는 글이 이 방문을 말하는가.
+
+    이름이 없으면 날짜로 가린다. 날짜도 없으면 이 예약일 수 있다고 보고, 옮겼다는 글의 날짜는 새 날짜일 수
+    있다. 다른 예약의 글이었으면 한 번 더 알릴 뿐이지만, 지나치면 진짜 마감을 놓친다.
+    """
+    if not _books(visit):
+        return False
+    facts, text, received = visit.periods.facts, notice.excerpt, notice.occurred_at
+    name = _text(facts.subject).removesuffix("예약")
+    if name in _text(text) or states_day(facts.starts_at, text, received):
+        return True
+    if may_mean(facts.starts_at, text, received, hour=False):
+        return bool(re.search("예약|진료|방문", text))
+    return says_moved(text) and may_book(facts.subject, text)
 
 
 def _reading(
@@ -488,7 +518,7 @@ class Booking:
             WeakValueDictionary()
         )
         self._locks: WeakValueDictionary[Scope, asyncio.Lock] = WeakValueDictionary()
-        # 일정을 고친 사용자. 기다리던 접수를 언제 다시 볼지 고친 내용으로 새로 정한다.
+        # 일정을 고쳤거나 예약의 새 소식을 받은 사용자. 기다리던 접수를 언제 다시 볼지 새로 정한다.
         self._edited: set[Scope] = set()
         self.providers = CheckProviders(
             inputs=self.registry.lookup,
@@ -673,14 +703,18 @@ class Booking:
     async def _going(self, owner: Scope, receipt: Receipt, facts: NotificationFacts) -> bool:
         """마감(facts) 전에 갈 날을 이미 잡아 두었는가. 그러면 재촉할 일이 아니다.
 
-        취소됐으니 다시 잡으라는 글을 받았으면, 일정에 남아 있는 방문은 갈 날이 아니다. 같은 항목에 이은 다음
-        안내에서도 그렇다. 그 글로 한 제안이 답 없이 끝났을 수 있다.
+        글에서 들은 예약을 본인이 일정에서 마감 뒤로 옮겼으면 일정을 따른다. 취소됐으니 다시 잡으라는 글을
+        받았으면, 일정에 남아 있는 방문은 갈 날이 아니다. 같은 항목에 이은 다음 안내에서도 그렇다. 그 글로 한
+        제안이 답 없이 끝났을 수 있다.
         """
         agenda = Agenda(self.storage.store, owner)
         known = await asyncio.to_thread(self.store.known, owner)
+        planned = await _visits_planned(agenda, facts.subject, receipt.occurred_at)
+        if planned and min(planned) >= facts.deadline:
+            return False
         if _visit_told(known, receipt, facts):
             return True
-        if _rebooks(receipt) or not await _visit_planned(agenda, facts, receipt.occurred_at):
+        if _rebooks(receipt) or not planned:
             return False
         return not any(one.calendar_id == receipt.calendar_id and _rebooks(one) for one in known)
 
@@ -714,7 +748,7 @@ class Booking:
     async def _reopened(
         self, owner: Scope, notice: IncomingNotification
     ) -> NotificationFacts | None:
-        """예약이 없어졌다는 글에 기한이 없으면 앞서 들은 그 일의 마감을 이어서 본다."""
+        """예약이 없어졌거나 마감 뒤로 옮겼다는 글이면 앞서 들은 그 일의 마감을 이어서 본다."""
         known = await asyncio.to_thread(self.store.known, owner)
         visits = [one.periods.facts.subject for one in known if _calls_off(notice, one)]
         found = [
@@ -795,6 +829,9 @@ class Booking:
             self.outbox.changed.set()
         elif facts.deadline:
             later = self.proposals.review_at(facts, facts.deadline)
+            # 갈 날이 있어 조용할 뿐이면 마감까지 남겨 둔다. 그 일정을 옮기거나 지우면 다시 본다.
+            if later is None and told.deadline is None and facts.deadline > now():
+                later = facts.deadline
         await asyncio.to_thread(self.store.reviewed, owner, receipt, later)
 
     async def _suggest_time(self, owner: Scope, deadline: datetime) -> TimeWindow | None:
@@ -1020,9 +1057,9 @@ class Booking:
                 else None
             )
             next_time = self.proposals.review_at(facts, slots[0].start)
-            if next_time is None and not (
-                facts.deadline and await self._going(owner, receipt, facts)
-            ):
+            if next_time is None and facts.deadline and await self._going(owner, receipt, facts):
+                next_time = facts.deadline  # 그 방문을 옮기거나 지우면 다시 본다.
+            elif next_time is None:
                 periods = receipt.periods.model_copy(update={"windows": slots})
                 if await asyncio.to_thread(self.store.prepare_offer, owner, receipt, periods):
                     await self.proposals.evaluate_calendar(
@@ -1051,6 +1088,8 @@ class Booking:
             raise HTTPException(422, "알림이 도착한 시각을 확인하세요.")
         agenda = Agenda(self.storage.store, owner)
         rebook = asks_rebooking(notice.excerpt)
+        # 예약을 옮기거나 취소했다는 글일 수 있다. 새 때를 읽지 못하면 앞서 안 방문을 갈 날로 믿지 않는다.
+        lost = may_drop_booking(notice.excerpt)
 
         async def link(
             items: list[AgendaEntry], checkup: NotificationFacts | None = None
@@ -1066,7 +1105,7 @@ class Booking:
                             digest,
                             notice.occurred_at,
                             checkup=checkup,
-                            rebook=rebook,
+                            rebook=rebook or (lost and not item.window),
                         )
                     )
                 except HTTPException as exc:
@@ -1100,7 +1139,7 @@ class Booking:
             if linked := await link(unsure):
                 return linked
             items = unsure
-        if items and read is not Unread.IGNORED:
+        if items and read not in (Unread.IGNORED, Unread.CANCELLED):
             # 이름과 날이 맞지만 희망 시간이 남지 않은 일정이다. 새 시각을 알리는 글이 아니면 적어 둔 이름과
             # 시각으로 판단한다. 모델이 취소로 읽었거나 해석하지 못한 글은 그 일정을 알리는 글로 보지 않는다.
             plan = min(items, key=lambda i: i.window.start if i.window else i.deadline)
@@ -1111,7 +1150,8 @@ class Booking:
                 facts = NotificationFacts(
                     subject=plan.title, starts_at=start, deadline=plan.deadline
                 )
-                return (_reading(nid, digest, notice.occurred_at, facts),)
+                rebook = rebook or (lost and not start)
+                return (_reading(nid, digest, notice.occurred_at, facts, rebook=rebook),)
         item = await _registered(agenda, facts) if facts else None
         if item and item.inquiry and (linked := await link([item])):
             return linked
@@ -1119,10 +1159,29 @@ class Booking:
         told = [item for item in unsure if facts and _tells(item, facts, moved=moved)]
         if linked := await link(told):
             return linked
-        if rebook and facts is None:
-            facts = await self._reopened(owner, notice)
-        booked = says_booked(notice.excerpt)
-        return (_reading(nid, digest, notice.occurred_at, facts, rebook=rebook, booked=booked),)
+        starts, shifted = facts and facts.starts_at, moves_booking(notice.excerpt)
+        known = await asyncio.to_thread(self.store.known, owner)
+        # 같은 이름의 예약을 다시 알렸으면 이제 그때 간다. 옮겼는데 새 때나 이름을 모르면 앞의 예약을 잊는다.
+        again = bool(starts) and not rebook and any(_tells_again(facts, one) for one in known)
+        called = any(
+            _calls_off(notice, one) and may_book(one.periods.facts.subject, notice.excerpt)
+            for one in known
+        )
+        rebook = rebook or read is Unread.CANCELLED
+        if facts is None:
+            rebook = rebook or lost or any(_tells_another_day(notice, one) for one in known)
+        elif shifted and not again:
+            rebook = rebook or called or not starts
+        due = await self._reopened(owner, notice) if rebook or again or shifted else None
+        booked, occurred = again or says_booked(notice.excerpt), notice.occurred_at
+        found = _reading(nid, digest, occurred, facts or due, rebook=rebook, booked=booked)
+        if not starts or not due or starts < due.deadline:
+            return (found,)
+        if not rebook and not _visits(facts.subject, due.subject):
+            return (found,)
+        # 마감 뒤로 옮겼으면 그 마감은 남은 일이다. 앞의 제안은 예약을 들었을 때 닫았을 수 있어 따로 다시 본다.
+        left = _reading(uuid5(nid, "deadline"), digest, occurred, due, rebook=True)
+        return found, left.model_copy(update={"notification_id": nid})
 
     async def receive(
         self,
@@ -1152,13 +1211,15 @@ class Booking:
                     if due and moves_deadline(notice.excerpt, due, notice.occurred_at):
                         await asyncio.to_thread(self.store.replace_deadline, owner, receipt)
                 if new:
-                    if asks_rebooking(notice.excerpt):
+                    if any(map(_rebooks, receipts)):
                         for one in await asyncio.to_thread(self.store.known, owner):
-                            if _calls_off(notice, one):
+                            if one.notification_id != nid and _calls_off(notice, one):
                                 # 잡힌 예약이라는 표시만 지운다.
                                 plain = one.calendar_id, one.event_id
                                 await asyncio.to_thread(self.store.link, owner, one, *plain)
                     await self._keep_visits(owner)
+                    if any(_rebooks(one) or _books(one) for one in receipts):
+                        self._edited.add(owner)  # 갈 날이 있어 조용히 넘긴 마감을 다시 본다.
                 for receipt in receipts:
                     if receipt.review_at and receipt.review_at <= now():
                         await self._evaluate_soon(owner, receipt)
