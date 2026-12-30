@@ -990,9 +990,40 @@ def test_an_old_screen_does_not_bring_back_a_changed_visit(proxy, live, api, mon
         before, shown = plans(client, owner), offered(client, owner)
         assert len(shown) == (change == "told")
         again = client.put(uri, headers=owner, json=filled)
-        assert again.status_code == (200 if change == "told" else 409), again.text
+        assert again.status_code == 409, again.text
         assert plans(client, owner) == before and offered(client, owner) == shown
         assert len(api[0]) == 2
+
+
+@pytest.mark.parametrize("deadline", [False, True], ids=["visit", "deadline"])
+def test_an_old_screen_does_not_change_the_contact_of_a_newer_offer(proxy, live, api, deadline):
+    """희망 시간이 차서 다시 물은 뒤, 앞 제안의 화면에서 문의처를 보냈다. 거절하면서 일정을 바꾸지 않는다."""
+    at, due = soon(3), soon(8)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        device, when = _device(client, owner), {"deadline": due} if deadline else {"starts": at}
+        api[1].extend([reads("도예 수업", **when), judges()])
+        text = f"도예 수업은 {spoken(due)}까지입니다" if deadline else f"{spoken(at)} 도예 수업"
+        (pid,) = submit(client, owner, _notice(device, text)).json()["proposal_ids"]
+        uri, taken = f"/api/proposals/{pid}", at + timedelta(hours=2)
+        ends = {} if deadline else {"ends_at": (at + timedelta(minutes=50)).isoformat()}
+        filled = contact(period(taken), **ends)
+        client.put(uri, headers=owner, json=filled).raise_for_status()
+        put_event(client, owner, "저녁 모임", taken)
+        api[1].extend([judges()] * deadline)
+        submit(client, owner, _notice(device, "도예 수업 알림")).raise_for_status()
+        (shown,), before = offered(client, owner), plans(client, owner)
+        assert shown["inquiry_needed"]["subject"] == "도예 수업"
+        other = contact(period(at + timedelta(hours=4), 0.5), **ends)
+        for body in (other, filled):
+            refused = client.put(uri, headers=owner, json=body)
+            assert refused.status_code == 409 and "겹치지 않아" not in refused.text
+            assert plans(client, owner) == before and offered(client, owner) == [shown]
+        # 지금 보이는 제안에서는 이어 갈 수 있다.
+        ready = client.put(f"/api/proposals/{shown['proposal_id']}", headers=owner, json=other)
+        assert ready.status_code == 200, ready.text
+        assert [p["proposal_id"] for p in offered(client, owner)] == [ready.json()["proposal_id"]]
 
 
 def test_a_moved_visit_is_read_even_when_the_preferred_times_are_gone(proxy, live, api):

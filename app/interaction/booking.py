@@ -774,6 +774,9 @@ class Booking:
             if not rows:
                 # 끝나는 시각을 알고 보니 겹치지 않는다. 나중에 정말 겹치면 다시 알린다.
                 raise HTTPException(409, "겹치지 않아 더 도울 일이 없습니다.")
+            if await self.proposals.missed(owner, rows[0].proposal_id):
+                # 그 뒤에 나온 제안이 있어 이어 가지 않았다. 확인할 수 없는 옛 번호를 돌려주지 않는다.
+                raise HTTPException(409, _CHANGED)
         return await self.proposals.get_proposal(owner, rows[0].proposal_id)
 
     async def _check_held(
