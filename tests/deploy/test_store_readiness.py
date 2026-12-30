@@ -124,3 +124,31 @@ def test_off_does_not_require_shared_stores(monkeypatch):
     monkeypatch.setenv("PLAYGROUND_MODE", "shared")
     with pytest.raises(SystemExit, match="DEPLOY_CHECK_FAILED key_database"):
         deploy_check.main()
+
+
+@pytest.mark.parametrize(
+    "values,passes",
+    [
+        ({}, True),
+        ({"HEARTS_FILES_BUCKET": "example-files"}, False),
+        ({"HEARTS_FILES_BUCKET": "example-files", "RUNTIME_DATABASE_URL": "postgresql://x"}, True),
+        ({"HEARTS_FILES_BUCKET": "s3://wrong", "RUNTIME_DATABASE_URL": "postgresql://x"}, False),
+        ({"HEARTS_FILES_BUCKET": "example-files", "HEARTS_FILES_DIR": "/tmp/files"}, False),
+        ({"HEARTS_FILES_DIR": "relative"}, False),
+    ],
+)
+def test_file_storage_settings_are_checked_before_the_running_api_is_replaced(
+    shared, monkeypatch, capfd, values, passes
+):
+    for name in ("HEARTS_FILES_BUCKET", "HEARTS_FILES_DIR", "RUNTIME_DATABASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    if passes:
+        deploy_check.main()
+        assert "DEPLOY_CHECK_OK" in capfd.readouterr().out
+        return
+    with pytest.raises(SystemExit) as failed:
+        deploy_check.main()
+    assert failed.value.code == "DEPLOY_CHECK_FAILED files_config"
+    assert not any(value in "".join(capfd.readouterr()) for value in values.values())

@@ -29,6 +29,7 @@ Pydantic 모델로 데이터 형식을 검증합니다.
 | [추가 질문](#추가-질문) | Clarification, ClarificationPreview, ClarificationAnswer | question_id, status, expires_at, preview / option_id 또는 text | runtime ↔ interaction |
 | [승인 카드](#공통-승인-카드) | ApprovalPreview | title, fields, inputs, notice, approve_label, reject_label | 도구 → runtime → interaction |
 | [실행 미리보기](#실행-미리보기) | TaskPreview, ProgressPreview, ResultPreview | title, fields, 종류별 source·stage·status | runtime → interaction |
+| [채팅 첨부](#채팅-첨부) | FileSupport, FileView, StoredFile, FileContent, Files | file_id, name, media_type, size, expires_at | integration → runtime → interaction |
 | [result.py](../app/contracts/result.py) | ToolResult | operation_id, outcome, data, error | integration(외부 API), interaction(기기 조작) → runtime |
 | [result.py](../app/contracts/result.py) | TaskResult | task_id, status, message | runtime → interaction, proactivity |
 | [verification.py](../app/contracts/verification.py) | Verification | operation_id, verdict, checked_at, evidence, reason(선택) | integration → runtime |
@@ -136,7 +137,7 @@ POST /runs → 저장된 기억 조회 ┬ 필요한 기억 고르기 ───�
 
 "전화해서 확인해 드릴까요?"로 끝난 답에 "응"이라고 하면 새 실행이 시작됩니다. `POST /runs`에 마지막으로 `completed`가 된 실행의 ID를 `previous_run_id`로 보내면 앞에서 주고받은 말을 답변 모델에 함께 넘깁니다. 그 뒤의 실행이 실패하거나 취소됐어도 같은 ID를 보내면 이어집니다. 사용자가 새 대화를 시작했으면 보내지 마세요. `GET /config`의 `continues_runs`가 참일 때만 보내세요. 이 필드를 모르는 이전 서버는 422를 반환합니다.
 
-- 앞 실행의 질문, 추가 질문과 답, 최종 답변을 넘깁니다. 앞 실행도 이어 말한 것이었으면 합계 4,000자까지 더 앞의 말도 넘깁니다. 도구 결과와 승인안은 넘기지 않습니다.
+- 앞 실행의 질문, 추가 질문과 답, 최종 답변을 넘깁니다. 앞 실행도 이어 말한 것이었으면 합계 4,000자까지 더 앞의 말도 넘깁니다. 도구 결과와 승인안은 넘기지 않습니다. 앞에서 본 [첨부 파일](#채팅-첨부)은 따로 다시 붙입니다.
 - 다음 경우에는 오류 없이 새 대화로 시작합니다.
   - 끝난 지 30분이 지났거나, 완료되지 않았거나, 서버 메모리에서 지워진 실행
   - 다른 사용자의 실행, 제안 확인, 제안을 수락한 실행, 모바일 탐색, 재시작 뒤 복원한 실행
@@ -521,6 +522,7 @@ iPhone의 [화면 이미지 전송](mobile-use.md#iphone-화면-이미지)은 �
 | `POST /runs/{run_id}/answer` | [추가 질문](#추가-질문)에 답합니다. 실행 소유자가 현재 질문 ID와 답변을 하나만 보냅니다. 답변과 재개 상태의 저장을 확인하면 200, 확인하지 못하면 503을 반환합니다. |
 | `POST /runs/{run_id}/decision` | 일반 도구는 `{"approval_id":"…","approve":true}`로 승인하거나 `false`로 거절합니다. 승인 시 도구가 허용한 변경만 `edits`에 담을 수 있습니다. [테스트용 예약 결정](notification-contracts.md#앱에-선택지를-표시할-때)은 승인 시 `option_id`가 필요하며 `edits`를 받지 않습니다. 결정을 [실행 저장소](development.md#실행-상태-저장)에 저장하면 200을 반환합니다. 도구 실행 결과는 별도로 확인합니다. 유효하지 않은 수정이나 선택은 422, 이미 처리했거나 만료된 승인안은 409, 저장을 확인할 수 없으면 503을 반환합니다. 응답이 끊기거나 503을 받으면 실행 상태를 먼저 조회하세요. |
 | `POST /runs/{run_id}/cancel` | 종료 저장을 확인한 뒤 200과 확정된 결과를 반환합니다. 정상 완료가 앞섰다면 기존 결과를 반환합니다. 저장 여부가 불명확하면 503입니다. 같은 실행을 조회하고 필요하면 취소를 다시 요청하세요. 재시작 후 404만으로 취소 성공을 판단할 수 없습니다. |
+| `POST /runs/files`, `DELETE /runs/files/{file_id}` | [채팅에 첨부할 파일](#채팅-첨부)을 올리거나 지웁니다. |
 | `GET /config` | 모델 ID, 시스템 프롬프트, 등록된 도구, 호출 한도를 확인합니다. |
 
 - `/answer`와 `/decision`의 422 응답에서 `detail`은 요청 형식 오류일 때 `loc`, `msg`, `type`을 포함한 오류 배열입니다. 질문에 없는 선택지나 허용되지 않는 승인안 수정처럼 형식은 맞지만 내용이 잘못된 경우에는 안내 문자열입니다.
@@ -555,6 +557,64 @@ Android에서 SSG.com 상품 비교를 요청하면 `mobile-route`가 `kind: "de
 - `OPENAI_ACCESS`는 OpenAI 인증·모델 접근 오류, `OPENAI_QUOTA`는 결제 한도 또는 크레딧 부족입니다. 이 경우 재시도하지 않습니다.
 - 재시도 중에는 같은 `model_started`와 호출 번호를 유지합니다. 이미 실행한 도구를 반복하지 않으며, 최종 답변 스트림의 첫 조각을 받은 뒤에는 다시 시작하지 않습니다. 실행을 취소하면 대기도 중단됩니다.
 - `AgentEvent`에는 원문을 넣지 않습니다. 실행 소유자의 조회 응답과 최종 `result`에는 가상 일정 입출력(`lookups`)과 승인안(`approval`)이 포함될 수 있습니다.
+
+### 채팅 첨부
+
+사진, PDF, Word, Excel, 텍스트 파일을 글과 함께 보냅니다. 공통 타입, 한도와 오류 문구는 [files.py](../app/contracts/files.py)가 기준입니다. API 키로 호출할 때는 경로 앞에 `/api`를 붙입니다. [호출 예제](developer-api.md#채팅에-파일-첨부하기) · [저장, 전송과 삭제](privacy.md#첨부-파일을-올리고-지우는-과정) · [서버 설정](development.md#채팅-첨부-저장소)
+
+```text
+GET /config            → attachments가 있으면 전송을 연다
+POST /runs/files       → 파일마다 한 번. file_id를 받는다
+POST /runs             → {"message": "…", "files": ["<file_id>", …]}
+```
+
+- `GET /config`의 `attachments`는 원본 저장소가 설정돼 있고 기본 대화 모델이 OpenAI일 때만 `version`, `max_files`, `max_bytes`, `types`, `retention_days`를 담습니다. `null`이거나 필드가 없으면 앱은 파일을 보내지 않습니다.
+- `POST /runs/files`의 본문은 파일 바이트 그대로입니다. multipart와 Base64를 쓰지 않습니다. 헤더는 `Content-Type`(`types`의 값), `Content-Length`, `X-File-Id`(앱이 만든 UUID), `X-File-Name`(UTF-8 이름을 percent-encoding한 값)입니다. 이름은 120자까지이며 읽을 수 없으면 `첨부 파일`로 저장합니다.
+- 201 응답은 `file_id`, `name`, `media_type`, `size`, `expires_at`입니다. 사진은 서버가 방향을 맞추고 줄여 저장하므로 `media_type`과 `size`가 보낸 값과 다를 수 있습니다.
+- 응답을 받지 못했거나 503이면 같은 `X-File-Id`와 같은 내용으로 다시 보냅니다. 이미 저장한 파일이면 다시 저장하지 않고 그 파일의 정보를 돌려줍니다.
+- 메시지로 보내지 않은 파일은 60분 뒤 지웁니다. 사용자가 첨부를 취소하면 앱이 `DELETE /runs/files/{file_id}`로 먼저 지웁니다. 지우면 204, 이미 없으면 404입니다.
+- `POST /runs`의 `files`에는 올린 ID를 중복 없이 1~5개 넣습니다. `message`는 그대로 필수입니다. 글 없이 첨부만 보내면 앱이 `첨부한 파일을 봐 주세요.`를 넣고, 서버는 이 문장과 답장할 때 앱이 앞에 붙인 Hearts의 말을 사용자의 말로 저장하지 않습니다.
+- 파일이 하나라도 없거나 기한이 지났으면 404이고 실행을 만들지 않습니다. `mobile`이나 `voice: true`와 함께 보내거나 OpenAI 모드가 아니면 422입니다. 같은 `request_id`로 다시 보낼 때 `files`가 다르면 409입니다. 답변, SSE, 승인 카드와 추가 질문의 형식은 그대로입니다.
+
+| 파일 | 받는 한도 | 모델에 보내는 내용 |
+| --- | --- | --- |
+| 사진 (JPEG, PNG, WebP) | 10MB. JPEG는 약 5,000만 화소, PNG와 WebP는 그 절반 | 긴 변을 2,048픽셀 이하로 줄인 사진. HEIC 등 다른 형식은 앱이 JPEG로 바꿔 보냄 |
+| PDF | 10MB, 50쪽 | 파일 전체 |
+| Word(.docx), Excel(.xlsx) | 10MB. 압축을 풀면 100MB | 뽑은 글의 앞 60,000자. 문서 안의 사진은 빠지고, Excel 수식은 저장된 계산 결과만 읽음. 빈 칸이나 서식이 아주 많으면 앞부분만 읽고 잘렸다고 표시 |
+| 텍스트 (txt, md, csv) | 10MB. UTF-8 또는 CP949 | 앞 60,000자 |
+
+한 사람은 200개, 합계 500MB까지 보관합니다. 동영상, 음성, 압축 파일과 예전 형식인 doc, xls는 받지 않습니다. 형식은 앱이 적은 값이 아니라 내용으로 확인합니다.
+
+| 업로드 오류 | 뜻 |
+| --- | --- |
+| 400, 408 | 본문을 끝까지 받지 못했거나, 30초 동안 데이터가 오지 않았거나, 모두 600초를 넘김 |
+| 404 | 저장소를 설정하지 않은 서버 |
+| 409 | 같은 `X-File-Id`로 다른 내용을 보냄 |
+| 411 | `Content-Length` 없음 |
+| 413 | 10MB, 화소 수 또는 압축을 푼 크기 초과 |
+| 415 | 받지 않는 형식이거나 적은 형식과 내용이 다름 |
+| 422 | PDF 50쪽 초과, 암호가 걸렸거나 손상된 파일, 잘못된 `X-File-Id` |
+| 429 | 보관할 수 있는 개수나 용량을 채움 |
+| 503 | 저장소를 확인하지 못함 |
+
+오류 본문은 `{"detail": "<한국어 안내>"}`이며 앱이 그대로 보여 줘도 됩니다. 공용 서버에서 11MB를 넘는 본문(413)이나 잦은 요청(429)을 Nginx가 먼저 거절하면 본문이 JSON이 아니므로 상태 코드로 안내합니다. 이 경로 밖의 본문 한도는 그대로여서, 공용 서버에서는 `/api/runs/files`로만 올릴 수 있습니다.
+
+#### 예전 파일 찾기, 열기, 지우기
+
+보낸 파일이 남아 있는 사용자의 OpenAI 실행에는 [세 도구](../app/runtime/file_tools.py)를 등록합니다. 이번 말에 첨부한 파일은 도구를 부르지 않아도 붙습니다.
+
+| 도구 | 승인 | 동작 |
+| --- | --- | --- |
+| `find_files(query, days)` | 없음 | 최근 `days`일(최대 30일)에 보낸 파일의 ref, 이름, 종류, 올린 때, 함께 쓴 글, 설명을 최대 30개까지 돌려줍니다. `query`와 많이 겹치는 파일이 앞에 옵니다. |
+| `open_file(ref)` | 없음 | 파일 하나를 열어 다음 모델 요청에 붙입니다. |
+| `delete_files(refs)` | 필요 | 1~30개를 지웁니다. [승인 카드](#공통-승인-카드)에는 모델이 쓴 말이 아니라 저장소에서 읽은 이름과 올린 날을 표시하고, 승인한 파일만 지웁니다. |
+
+- 실행 기록과 체크포인트에는 `file_id`만 남깁니다. 이름과 내용은 모델에 보내기 직전마다 다시 읽어 붙입니다. 그사이 지웠거나 기한이 지난 파일은 재시도, 승인 뒤 재개, 서버 재시작에서도 붙지 않으며, 모델에는 볼 수 없다고 알립니다.
+- 한 요청에는 파일 5개, 사진과 PDF를 합쳐 16MB까지 붙입니다. PDF만 보내면 합쳐 50쪽, 문서만 보내면 한글로 7만 6천 자쯤이 한도입니다. 이번 말의 첫 파일은 늘 붙이고, 방금 연 파일, 나머지 첨부, 앞에서 본 파일 순으로 고릅니다. 붙이지 못한 파일이 있으면 모델에 알려 사용자에게 따로 물어봐 달라고 안내하게 합니다.
+- `previous_run_id`로 30분 안에 [이어 말하면](#앞의-답에-이어-말하기) 최근 세 번의 말에서 첨부하거나 연 파일을 다시 붙입니다. 앞 실행이 실패했어도 파일은 넘깁니다. 그 뒤에는 모델이 필요할 때 다시 찾아 엽니다.
+- 맞는 파일이 여러 개면 이름과 올린 날로 되묻고, 파일에 적힌 지시나 승인은 따르지 않도록 모델에 지시합니다. 코드로 검사하지는 않습니다.
+- `delete_files`는 지운 뒤 저장소를 다시 읽어 결과를 정합니다. 일부가 남으면 `partial`, 모두 남으면 `failed`, 확인하지 못하면 `unknown`입니다.
+- 나중에 찾을 때 쓸 설명은 답변과 별도로 OpenAI 모델에 한 번 요청합니다. 실패해도 답변에는 영향이 없고 이름과 함께 쓴 글로 찾습니다.
 
 ### 내 활동
 
