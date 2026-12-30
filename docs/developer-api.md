@@ -317,7 +317,7 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
   - `HEARTS_GOOGLE_CLIENT_IDS`: Google Cloud `hearts-dev`의 iOS 클라이언트 ID와 웹 클라이언트 ID(쉼표 구분). Android 앱의 ID 토큰은 앱에 넣은 웹 클라이언트 ID를 `aud`로 쓰므로, Android 클라이언트(패키지 이름·SHA-1 등록용) ID는 넣지 않아도 된다.
   - `HEARTS_GOOGLE_LOGIN_ALLOW`: `이메일=키 소유자 이름` 목록(쉼표 구분). 소유자 이름은 관리자가 발급하던 이름과 같게 두어야 같은 실행 기록을 본다.
   - `HEARTS_GOOGLE_SIGNUP=1`이면 목록에 없는 계정도 첫 로그인 때 개인 키를 받는다. 이때 목록은 생략할 수 있다. 기본값 `0`은 등록된 팀원에게만 발급한다. 설정을 바꾸면 API 컨테이너를 다시 만든다.
-  - 공개 가입자는 이메일이 바뀌어도 같은 Google 계정이면 같은 기록을 본다. 기존 팀원 연결은 우선하므로 목록을 유지하고 공개 가입자의 이메일을 다른 소유자에 연결하지 않는다. 공개 가입자에게는 웹과 API 모두 팀 통계 조회를 허용하지 않는다. 전화는 [등록한 번호](kat-calls.md#hearts-호출-흐름)로만 걸 수 있다.
+  - 공개 가입자는 이메일이 바뀌어도 같은 Google 계정이면 같은 기록을 본다. 기존 팀원 연결은 우선하므로 목록을 유지하고 공개 가입자의 이메일을 다른 소유자에 연결하지 않는다. 공개 가입자에게는 웹과 API 모두 팀 통계 조회를 허용하지 않는다. 일반 전화에는 팀원과 같은 [발신 규칙](kat-calls.md#hearts-호출-흐름)을 적용한다.
   - 공개 가입을 끄면 목록 밖 계정에 새 키를 발급하지 않는다. 이미 발급된 키는 만료 또는 폐기될 때까지 유효하다. 전체 일일 예산은 그대로 적용되며 개인 한도는 같은 소유자의 모든 키를 합산한다.
 - 기존 프록시를 쓴다면 [Nginx 예시](../deploy/playground.nginx.conf.example)의 `/api/auth/google` 블록을 적용한다. 로그인과 같은 요청 제한을 쓴다.
 - Google Cloud 사용자 유형은 외부로 설정한다. [기본 로그인](https://support.google.com/cloud/answer/15549945?hl=ko)은 `openid email`만 요청하므로 테스트 모드에서도 테스트 사용자 등록이 필요 없다. 캘린더 읽기는 별도로 권한을 요청한다.
@@ -335,7 +335,7 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
 앱이 Google 동의 화면을 띄우고, 받은 1회용 인증 코드를 서버에 넘긴다. 서버가 코드를 갱신 토큰으로 바꿔 [암호화해 보관](privacy.md#저장하는-정보)한다. 동의 화면이 앱으로 돌아오므로 서버 도메인이 없어도 된다. 웹 화면에서는 연결할 수 없다. [구현](../app/integration/gmail_connection.py)
 
 ```text
-앱: gmail.metadata 동의 → 인증 코드
+앱: gmail.metadata 또는 gmail.readonly 동의 → 인증 코드
   PUT /api/connections/gmail {"code": "...", "code_verifier": "... (iOS만)"}
     200 {"status": "connected"} · 400 코드 만료, 다시 동의 · 403 메일 권한을 허락하지 않음 · 503 잠시 후 재시도
   GET /api/connections/gmail
@@ -351,7 +351,7 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
 | `connected` | **연결 끊기** 버튼을 보여 준다 |
 | `reconnect_required` | "메일을 읽을 수 없으니 다시 연결해 주세요"를 보여 준다. 503과 구분한다 |
 
-- **Android:** `AuthorizationRequest`에 `gmail.metadata`와 `requestOfflineAccess(웹 클라이언트 ID, true)`를 넣고 결과의 `serverAuthCode`를 `code`로 보낸다. `code_verifier`는 보내지 않는다.
+- **Android:** `AuthorizationRequest`에 메일 권한 하나와 `requestOfflineAccess(웹 클라이언트 ID, true)`를 넣고 결과의 `serverAuthCode`를 `code`로 보낸다. `code_verifier`는 보내지 않는다.
 - **iOS:** 지금 로그인과 같은 방식(PKCE, `<뒤집은 클라이언트 ID>:/oauth2redirect`)으로 `access_type=offline`, `prompt=consent`를 요청한다. 앱에서 코드를 토큰으로 바꾸지 말고 `code`와 `code_verifier`를 보낸다. 코드는 한 번만 쓸 수 있다.
 - `google_access_revoked`가 거짓이면 서버의 토큰은 지웠지만 Google의 철회를 확인하지 못한 것이다. [Google 계정의 연결된 앱](https://myaccount.google.com/connections)에서 지우도록 안내한다.
 - Google은 철회할 때 [같은 프로젝트에 준 권한을 모두 없앤다](https://developers.google.com/identity/protocols/oauth2/native-app#tokenrevoke). Gmail을 끊으면 앱의 캘린더 연결도 다시 동의받아야 한다.
@@ -361,7 +361,7 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
 
 1. [DB 변경 순서](../migrations/README.md)에 따라 백업 스크립트를 먼저 바꾸고 `0006_oauth_connections`를 적용한다.
 2. [개발 스택 갱신 절차](development.md#기존-서버-전환)로 `ConnectionsKey`와 `ConnectionsKeyUser`를 만든다. KMS 열쇠 하나의 비용은 [월 $1](https://aws.amazon.com/kms/pricing/)이고, 열쇠를 지우면 저장한 토큰을 모두 읽을 수 없다.
-3. Google Cloud `hearts-dev`에서 Gmail API를 켜고 동의 화면에 `gmail.metadata`를 추가한다. 제한된 권한이라 테스트 사용자 밖으로 공개하려면 Google 심사가 필요하다.
+3. Google Cloud `hearts-dev`에서 Gmail API를 켜고 동의 화면에 제목과 보낸 사람만 읽을 때는 `gmail.metadata`, 본문까지 시험할 때는 `gmail.readonly`를 추가한다. 제한된 권한이라 테스트 사용자 밖으로 공개하려면 Google 심사가 필요하다.
 4. `/opt/hearts/.env`에 네 값을 모두 넣는다. 일부만 넣으면 서버가 시작하지 않는다.
    - `HEARTS_GMAIL_KMS_KEY`: 2에서 만든 열쇠의 ARN
    - `HEARTS_GMAIL_WEB_CLIENT_ID`, `HEARTS_GMAIL_WEB_CLIENT_SECRET`: Android 앱이 코드를 요청할 때 쓰는 웹 클라이언트
@@ -382,7 +382,7 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
 
 - 웹 Playground에 개인 키로 로그인하고 **실행 설정 → Gmail 새 메일**을 열면 최근 메일의 제목, 보낸 사람, 도착 시각이 보인다. 같은 소유자의 키로 연결한 Gmail만 보인다. 앱용 API는 아직 없다.
 - 신호가 누락되면 다음 신호나 하루 한 번의 신청 때 함께 읽는다. Gmail이 이력을 지울 만큼 오래 읽지 못했으면 그 사이의 메일은 건너뛰고 지금부터 읽는다.
-- 읽은 메일로 모델을 부르거나 알림을 보내지는 않는다.
+- 기본값으로는 모델을 부르지 않는다. 아래 시험을 켜도 알림을 발송하거나 메일·일정을 바꾸지 않는다.
 
 서버에서 켜는 순서. Gmail 연결을 먼저 켠다.
 
@@ -393,6 +393,13 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
    - `HEARTS_GMAIL_PUSH_TOPIC`: `projects/<프로젝트>/topics/<이름>`
    - `HEARTS_GMAIL_PUSH_ACCOUNT`: 신호에 서명할 서비스 계정의 이메일
 5. push 구독을 만든다. 주소와 audience는 모두 `https://<PLAYGROUND_HOST>/gmail/push`이고, 인증에 4의 서비스 계정을 고른다([인증 안내](https://cloud.google.com/pubsub/docs/authenticate-push-subscriptions)). Google이 IP 주소로 된 push 주소를 받는지는 확인하지 않았다.
+
+#### 새 메일 판단 시험
+
+1. 새 메일 신호를 켠 서버에 `OPENAI_API_KEY`를 설정한다. 본문을 읽으려면 앱에서 `https://www.googleapis.com/auth/gmail.readonly`만 요청해 연결한다. `gmail.metadata`도 함께 받은 토큰은 Google이 본문 요청을 거절한다. 이때 본문 조회 실패가 기록되고 판단은 계속된다.
+2. `HEARTS_MAIL_TRIAL_OWNER`에 개인 API 키의 소유자 이름(메일 주소나 키 원문이 아님), `HEARTS_MAIL_TRIAL_MARK`에 시험 제목에만 쓸 6자 이상의 표시를 넣고 서버를 다시 시작한다. 하나만 넣거나 표시가 너무 짧으면 배포 전 검사와 서버 시작이 실패한다. 두 값을 모두 비우면 꺼진다.
+3. 그 소유자의 받은편지함에 제목에 표시가 포함된 새 메일이 오면 서버가 한 통씩 [판단](../app/proactivity/mail_run.py)한다. 표시를 아는 누구나 해당 제목으로 보낼 수 있으므로 시험용 계정과 자료만 쓴다. 제목·보낸 사람·도착 시각을 OpenAI에 보내며, 모델이 선택하면 해당 메일 본문(앞 8천 자까지)과 본인의 하루 일정·마감도 보낸다. 도구를 고르는 순서는 정해 두지 않는다.
+4. 웹의 **Gmail 새 메일 → 새로 고침**에서 판단 중(`running`), 알림 필요(`notify`), 알리지 않음(`quiet`), 추가 질문(`question`), 실패(`failed`)와 문구를 확인한다. **판단 과정**을 펼치면 모델에 새로 보낸 메시지, 선택한 도구와 인자, 결과와 소요 시간, 최종 답변 또는 질문과 선택지를 볼 수 있다. 질문에는 이 화면에서 답할 수 없다. 실행은 대기를 포함해 최대 90초이며 [기록은 최근 메일과 함께 지운다](privacy.md#저장하는-정보).
 
 ### Iris의 답변 신고와 회원탈퇴
 

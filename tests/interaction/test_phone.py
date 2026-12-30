@@ -1176,7 +1176,17 @@ def test_daily_dial_limit_defaults(monkeypatch):
     monkeypatch.delenv("HEARTS_KAT_DAILY_CALLS", raising=False)
     monkeypatch.setenv("HEARTS_KAT_DAILY_CALLS_TOTAL", "많이")
     service = PhoneService(Mock())
-    assert (service.daily_per_user, service.daily_total) == (10, 100)
+    assert (service.daily_per_user, service.daily_total) == (20, 100)
+
+    async def scenario():
+        for _ in range(5):
+            owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+            for _ in range(20):
+                assert await service.count_dial(owner) is None
+        another = Scope(user_id=uuid4(), assistant_id=uuid4())
+        assert "서버 전체 발신 한도(100통)" in await service.count_dial(another)
+
+    asyncio.run(scenario())
 
 
 def test_live_timing_is_forwarded_only_for_the_same_call(client, fake):

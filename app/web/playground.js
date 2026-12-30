@@ -1973,6 +1973,41 @@ function openMetrics() {
   tabs.children[1].click();
 }
 
+function showMailJudgment(item, judgment) {
+  const states = {running:"판단 중", notify:"알림 필요", quiet:"알리지 않음", question:"추가 질문", failed:"판단 실패"};
+  append(item, "p", [states[judgment.status], judgment.message].filter(Boolean).join(" · "));
+  const details = append(item, "details", "");
+  append(details, "summary", `판단 과정 (${judgment.steps.length}단계)`);
+  const list = append(details, "ol", "");
+  for (const step of judgment.steps) {
+    const row = append(list, "li", "");
+    row.style.whiteSpace = "pre-wrap";
+    switch (step.stage) {
+      case "model_input":
+        append(row, "strong", `모델 입력 (전체 ${step.total}건 중 새 메시지)`);
+        for (const message of step.added) append(row, "p", `${message.type}: ${message.text}`);
+        break;
+      case "model_choice":
+        append(row, "strong", "모델 선택");
+        for (const call of step.calls) append(row, "p", `${call.tool} ${JSON.stringify(call.args)}`);
+        if (step.text) append(row, "p", step.text);
+        break;
+      case "model_error":
+        append(row, "strong", `모델 오류: ${step.kind}`);
+        break;
+      case "tool":
+        append(row, "strong", `${step.name} · ${step.event}`);
+        if (step.outcome) append(row, "p", `${step.outcome} · ${step.ms}ms`);
+        break;
+      case "result":
+        append(row, "strong", `결과: ${step.message}`);
+        for (const option of step.question?.options ?? []) append(row, "p", option.label);
+        append(row, "small", `실행 ID: ${step.run_id}`);
+        break;
+    }
+  }
+}
+
 function openGmail() {
   const root = append(openDialog("Gmail 새 메일"), "div", "", "usage-report");
   const refresh = append(root, "button", "새로 고침", "outline");
@@ -1995,8 +2030,9 @@ function openGmail() {
         append(item, "strong", mail.subject || "(제목 없음)");
         append(item, "small", mail.sender);
         append(item, "small", new Date(mail.received_at).toLocaleString("ko-KR", {dateStyle:"medium", timeStyle:"medium"}) + " 도착");
+        if (mail.judgment) showMailJudgment(item, mail.judgment);
       }
-      append(body, "small", "연결한 뒤 도착한 메일을 최근 20건까지 보여 줍니다. 서버를 다시 시작하면 비워집니다.");
+      append(body, "small", "최근 20건과 시험 메일의 판단 과정(조회한 본문·일정 포함)은 서버 메모리에만 둡니다. 연결을 끊거나 다시 연결하면 지워지고 서버를 다시 시작해도 비워집니다.");
     } catch (err) {
       body.textContent = err.message;
     } finally {

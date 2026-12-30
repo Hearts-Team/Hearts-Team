@@ -1,13 +1,18 @@
 """실명과 실제 대화 없이 인증·격리·원자적 삭제를 검증한다."""
 
 import os
+from collections import deque
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from uuid import uuid4
 
+import httpx
 import psycopg
 import pytest
 from sqlalchemy import create_engine
 
 from app.core.developer_keys import issue
+from app.integration.gmail_mail import GmailMail, RecentMail
 from app.playground import scope_for
 
 from .api_helpers import login, shared_client, web
@@ -90,7 +95,16 @@ def test_erasure_and_reports(proxy, monkeypatch):
                     (prefix,),
                 )
         assert not conn.execute("select public.erase_iris_keys(%s,'wrong')", (two,)).fetchone()[0]
+        # 메일 기록은 DB가 아니라 서버 메모리에 있다. 탈퇴 응답을 받았으면 이미 없어야 한다.
+        mail = GmailMail(SimpleNamespace(store=None), "", "", "", None, httpx.Client())
+        for person in (one, two):
+            scope = scope_for("api", person)
+            item = RecentMail(subject="fake", sender="fake", received_at=datetime.now(UTC))
+            mail._recent[scope.user_id, scope.assistant_id] = deque([item])
+        client.app.state.gmail_mail = mail
         assert client.delete(DELETE, headers=key(a) | CONFIRM).status_code == 204
+        kept = scope_for("api", two)
+        assert list(mail._recent) == [(kept.user_id, kept.assistant_id)]
         assert client.get("/api/config", headers=key(a)).status_code == 401
         assert client.get("/api/config", headers=key(b)).status_code == 401
         assert client.get("/config").status_code == 401

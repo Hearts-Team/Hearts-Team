@@ -410,15 +410,14 @@ def test_daily_dial_limit_blocks_recheck_call(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_signup_needs_a_listed_number_for_inquiries(monkeypatch):
+def test_inquiry_can_dial_without_a_pilot_list(monkeypatch):
     monkeypatch.delenv("HEARTS_BOOKING_INQUIRY_NUMBERS", raising=False)
     case = Inquiry()
-    case.phone.service.is_signup = lambda scope: scope == case.action.scope
 
     async def scenario():
         evidence = await case.dial()
-        assert evidence.dispatch == "not_sent" and evidence.reason == "denied"
-        assert not case.fake.dials
+        assert evidence.dispatch == "sent"
+        assert len(case.fake.dials) == 1
 
     asyncio.run(scenario())
 

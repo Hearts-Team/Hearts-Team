@@ -6,7 +6,7 @@ import re
 import secrets
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from functools import cache, partial
+from functools import cache
 from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Annotated
@@ -19,7 +19,6 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field, SecretStr
-from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -49,7 +48,6 @@ from app.core.developer_keys import (
     authenticate,
     install_key_management,
     install_team_usage,
-    owners_with,
     personal_usage,
     session_owner,
 )
@@ -71,6 +69,7 @@ from app.interaction.router import widget_router
 from app.interaction.widget_provider import HeartsWidgets
 from app.memory import conversation
 from app.memory.router import router as memory_router
+from app.proactivity.mail_run import MailRuns
 from app.proactivity.memory_proposals import MemoryProposals
 from app.proactivity.router import router as proposal_router
 from app.runtime import file_api, mobile
@@ -132,15 +131,6 @@ def scope_for(kind: str, owner: str) -> Scope:
     )
 
 
-def is_signup(engine: Engine, scope: Scope) -> bool:
-    """공개 가입한 계정의 요청인지 확인한다. 재시작 전에 저장한 요청도 구분한다."""
-    return any(
-        scope.user_id == scope_for(kind, owner).user_id
-        for owner in owners_with(engine, SIGNUP_PREFIXES)
-        for kind in ("api", "session")
-    )
-
-
 def unavailable() -> JSONResponse:
     return JSONResponse(
         {"detail": "API 키 저장소에 연결할 수 없습니다."},
@@ -180,8 +170,6 @@ def install_playground(
     trusted = shared_access() if shared else None
     engine = key_database() if shared else None
     app.state.person_of = KeyPeople(engine) if engine is not None else None
-    if app.state.phone and engine is not None:
-        app.state.phone.is_signup = partial(is_signup, engine)
     admin = os.getenv("DEVELOPER_KEYS_ADMIN", "").strip() if engine is not None else ""
     team_usage_key_id = os.getenv("HEARTS_TEAM_USAGE_KEY_ID", "").strip().lower()
     if engine is not None:
@@ -206,6 +194,7 @@ def install_playground(
         for auth_router in social_login.configured(engine):
             app.include_router(auth_router)
             social_paths.update((auth_router.prefix, auth_router.prefix + "/nonce"))
+    mail_trial = gmail_mail.trial_settings()
     app.state.gmail = gmail_connection.from_env() if engine is not None else None
     app.state.gmail_mail = None
     if engine is not None:
@@ -304,6 +293,10 @@ def install_playground(
         closing = path == "/api/account" and request.method == "DELETE"
         try:
             with accounts.enter(identity[1], closing):
+                if app.state.phone:
+                    app.state.phone.share_dial_limit(
+                        scope_for("api", identity[1]), scope_for("session", identity[1])
+                    )
                 if closing:
                     request.state.account_owner = identity[1]
                     request.state.web_scope = scope_for("session", identity[1])
@@ -490,6 +483,12 @@ def install_playground(
                 )
                 proposals.start()
                 if app.state.gmail_mail:
+                    if mail_trial:
+                        owner, mark = mail_trial
+                        mail_runs = MailRuns(
+                            storage, app.state.gmail_mail, scope_for("api", owner), mark
+                        )
+                        stack.push_async_callback(mail_runs.close)
                     watching = asyncio.create_task(app.state.gmail_mail.keep_watching())
                     stack.callback(watching.cancel)
                 # 저장소와 사용량 원장을 닫기 전에 진행 중인 확인을 멈춘다.

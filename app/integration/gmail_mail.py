@@ -22,15 +22,16 @@ from collections import deque
 from collections.abc import Callable
 from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
 import httpx
 import jwt
 import sqlalchemy as sa
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue, PrivateAttr
 
-from app.contracts import Event, Scope
+from app.contracts import AgentEventType, ClarificationPreview, Event, Scope, ToolOutcome
 
 from .collect import collect
 from .connections import GMAIL, Connection, TokenUnavailable
@@ -43,6 +44,7 @@ logger = logging.getLogger(__name__)
 
 PUSH_PATH = "/gmail/push"
 SETTINGS = ("HEARTS_GMAIL_PUSH_TOPIC", "HEARTS_GMAIL_PUSH_ACCOUNT")
+TRIAL_SETTINGS = ("HEARTS_MAIL_TRIAL_OWNER", "HEARTS_MAIL_TRIAL_MARK")
 MAX_BODY = 16 * 1024
 RECENT = 20
 # Google은 신청을 7일 뒤에 끝낸다. 하루 한 번 다시 신청하고, 실패하면 다음 확인 때 또 시도한다.
@@ -57,10 +59,81 @@ class PushRejected(Exception):
     """Google이 우리 구독으로 보낸 신호가 아니다."""
 
 
+class MailMessage(BaseModel):
+    type: str
+    text: str
+
+
+class ModelInput(BaseModel):
+    stage: Literal["model_input"] = "model_input"
+    total: int
+    added: list[MailMessage]
+
+
+class MailCall(BaseModel):
+    tool: str
+    args: dict[str, JsonValue]
+
+
+class ModelChoice(BaseModel):
+    stage: Literal["model_choice"] = "model_choice"
+    calls: list[MailCall]
+    text: str
+
+
+class ModelError(BaseModel):
+    stage: Literal["model_error"] = "model_error"
+    kind: str
+
+
+class MailToolStep(BaseModel):
+    stage: Literal["tool"] = "tool"
+    event: AgentEventType
+    name: str
+    outcome: ToolOutcome | None
+    ms: float | None
+
+
+class MailResult(BaseModel):
+    stage: Literal["result"] = "result"
+    run_id: UUID
+    status: Literal["notify", "quiet", "question", "failed"]
+    message: str
+    question: ClarificationPreview | None = None
+
+
+type MailStep = ModelInput | ModelChoice | ModelError | MailToolStep | MailResult
+
+
+class MailJudgment(BaseModel):
+    status: Literal["running", "notify", "quiet", "question", "failed"] = "running"
+    message: str = ""
+    steps: list[MailStep] = []
+
+
 class RecentMail(BaseModel):
     subject: str
     sender: str
     received_at: datetime
+    judgment: MailJudgment | None = None
+    _removed: bool = PrivateAttr(default=False)
+    _task: asyncio.Task | None = PrivateAttr(default=None)
+
+    def track(self, task: asyncio.Task) -> None:
+        # 신호를 받은 스레드에서 넘기는 사이에 연결을 끊었다면 실행하지 않는다.
+        self._task = task
+        task.add_done_callback(self._finished)
+        if self._removed:
+            task.cancel()
+
+    def _finished(self, task: asyncio.Task) -> None:
+        self._task = None
+
+    def forget(self) -> None:
+        self._removed = True
+        if task := self._task:
+            task.get_loop().call_soon_threadsafe(task.cancel)
+        self.judgment = None
 
 
 class RecentMails(BaseModel):
@@ -77,6 +150,17 @@ def settings() -> tuple[str, str] | None:
     ):
         raise RuntimeError("새 메일 신호에는 " + ", ".join(SETTINGS) + "가 모두 필요합니다.")
     return topic, account
+
+
+def trial_settings() -> tuple[str, str] | None:
+    owner, mark = (os.getenv(name, "").strip() for name in TRIAL_SETTINGS)
+    if not owner and not mark:
+        return None
+    if not owner or len(mark) < 6:
+        raise RuntimeError(
+            "메일 판단 시험에는 HEARTS_MAIL_TRIAL_OWNER와 6자 이상의 HEARTS_MAIL_TRIAL_MARK가 모두 필요합니다."
+        )
+    return owner, mark
 
 
 def _owner(scope: Scope):
@@ -103,6 +187,7 @@ class GmailMail:
         self._http = http
         self._now = now
         self._closing = threading.Event()
+        self.on_mail: Callable[[Event, RecentMail], None] | None = None
         # 아래 값을 바꿀 때 쓴다. 위치 저장과 목록 추가도 함께 묶어, 끊은 뒤 제목이 남지 않게 한다.
         self._lock = threading.Lock()
         self._recent: dict[tuple, deque[RecentMail]] = {}
@@ -130,6 +215,9 @@ class GmailMail:
             return value
 
         return GmailApi(token, self._http)
+
+    def body(self, scope: Scope, message_id: str) -> str:
+        return self._api(scope).body(message_id)
 
     def start(self, scope: Scope) -> bool:
         """신호를 신청하고 그동안 놓친 메일을 읽는다. 실패하면 renew가 나중에 다시 한다."""
@@ -161,9 +249,8 @@ class GmailMail:
             connected = self._store.connected(GMAIL)
             # 회원 탈퇴는 연결 행만 지운다. 그 사람의 메일도 메모리에서 비운다.
             owners = {_owner(scope) for scope, _ in connected}
-            for kept in (self._recent, self._watched):
-                for owner in kept.keys() - owners:
-                    del kept[owner]
+            for owner in (self._recent.keys() | self._watched.keys()) - owners:
+                self._forget(owner)
         for scope, connection in connected:
             if self._closing.is_set():
                 return
@@ -190,8 +277,12 @@ class GmailMail:
     def forget(self, scope: Scope) -> None:
         """연결을 지우거나 바꾼 뒤에 부른다."""
         with self._lock:
-            self._recent.pop(_owner(scope), None)
-            self._watched.pop(_owner(scope), None)
+            self._forget(_owner(scope))
+
+    def _forget(self, owner: tuple) -> None:
+        self._watched.pop(owner, None)
+        for mail in self._recent.pop(owner, ()):
+            mail.forget()
 
     # 신호 받기
 
@@ -276,10 +367,20 @@ class GmailMail:
         ]
         with self._lock:
             # 읽는 동안 끊었거나 다른 계정으로 바꿨으면 저장되지 않는다. 읽은 메일도 버린다.
-            if self._store.move_cursor(scope, GMAIL, connection, cursor) and mails:
-                self._recent.setdefault(_owner(scope), deque(maxlen=RECENT)).extend(mails)
-        if mails:
-            logger.info("gmail_read count=%d", len(mails))
+            if not self._store.move_cursor(scope, GMAIL, connection, cursor) or not mails:
+                return
+            recent = self._recent.setdefault(_owner(scope), deque())
+            recent.extend(mails)
+            while len(recent) > RECENT:
+                recent.popleft().forget()
+        logger.info("gmail_read count=%d", len(mails))
+        if hook := self.on_mail:
+            for event, mail in zip(events, mails, strict=True):
+                try:
+                    hook(event, mail)
+                except Exception as error:
+                    # 위치를 이미 옮겼다. 판단 실패로 Google에 재전송을 요청하지 않는다.
+                    logger.warning("gmail_hook_failed reason=%s", type(error).__name__)
 
     def recent(self, scope: Scope) -> RecentMails:
         connection = self._store.load(scope, GMAIL)
