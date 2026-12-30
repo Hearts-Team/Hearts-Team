@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from app.integration.notice_times import confirm, may_mean, names_another, names_time
+from app.integration.notice_times import confirm, may_mean, names_another
 
 # 2026년 12월 29일 화요일 오전 10시. 연말이라 연도를 틀리기 쉽다.
 RECEIVED = datetime.fromisoformat("2026-12-29T10:00:00+09:00")
@@ -261,20 +261,6 @@ def test_midnight_at_the_end_of_a_day():
 )
 def test_a_plan_with_the_same_name_can_be_another_visit(text, same):
     assert may_mean(at("2026-12-30T15:00"), text, RECEIVED, hour=True) is same
-
-
-@pytest.mark.parametrize(
-    ("text", "named"),
-    [
-        ("12월 31일 15시 예약이 취소되었습니다", True),
-        ("모레 오후 3시 예약이 취소되었습니다", True),
-        ("12월 31일 예약이 취소되었습니다", False),
-        ("12월 31일 16시 예약이 취소되었습니다", False),
-        ("예약이 취소되었습니다", False),
-    ],
-)
-def test_a_visit_is_named_by_its_day_and_hour(text, named):
-    assert names_time(at("2026-12-31T15:00"), text, RECEIVED) is named
 
 
 @pytest.mark.parametrize(

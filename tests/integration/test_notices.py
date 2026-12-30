@@ -155,8 +155,9 @@ def test_a_wrong_time_does_not_drop_the_other_one():
 @pytest.mark.parametrize(
     ("reading", "why"),
     [
-        (answer(starts=("04-09T15:00", "내일 오후 3시"), cancelled=True), Unread.IGNORED),
-        (answer(None, cancelled=True), Unread.IGNORED),
+        (answer(starts=("04-09T15:00", "내일 오후 3시"), cancelled=True), Unread.CANCELLED),
+        (answer(None, cancelled=True), Unread.CANCELLED),
+        (answer(None, steering=True, cancelled=True), Unread.IGNORED),
         (answer(starts=("04-09T15:00", "내일 오후 3시"), steering=True), Unread.IGNORED),
         (answer(None, starts=("04-09T15:00", "내일 오후 3시")), Unread.NO_TIME),
         (answer(), Unread.NO_TIME),

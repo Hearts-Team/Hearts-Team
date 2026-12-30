@@ -75,13 +75,6 @@ def may_mean(at: datetime, text: str, received: datetime, *, hour: bool) -> bool
     )
 
 
-def names_time(at: datetime, text: str, received: datetime) -> bool:
-    """글에 이 날짜와 시각이 모두 적혀 있는가."""
-    local = at.astimezone(SEOUL)
-    days = _days(text, received.astimezone(SEOUL).date())
-    return local.date() in days and (local.hour, local.minute) in _clocks(text)
-
-
 def names_another(at: datetime, text: str, received: datetime) -> bool:
     """글에 이 때와 다른 날짜나 시각도 적혀 있는가. "3시"는 오전과 오후 가운데 어느 쪽이어도 같게 본다."""
     local = at.astimezone(SEOUL)

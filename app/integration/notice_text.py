@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from collections.abc import Iterator
 from datetime import datetime
 
 from .notice_times import confirm, states_day
@@ -158,6 +159,28 @@ _MOVED_TO = re.compile(
 _RESCHEDULED = re.compile(
     rf"{_MOVED}|[시분일반\d)]\s*으?로\s*{_CHANGE}|변경\s*후(?!에)"
     r"|(?:기존|변경).{0,40}?(?:→|->|⇒|➡)"
+    rf"|기존\s*:?\s*{_DATE}{{2,40}}변경\s*:?\s*\d|옮(?:겼|겨졌|겨\s*드렸)(?:습니다|어요|음(?!에))"
+)
+# 예약이 아니라 기한이나 장소를 바꿨다는 앞말. "기한이 31일에서 12일로 (변경되었습니다)"
+_NOT_A_VISIT = re.compile(
+    r"(?:기한|마감|만기|납기|기간|장소|위치|담당[가-힣]*|(?:운영|영업|접수)\s*시간)일?[이가은는을를의]?\s*"
+    rf"(?:{_DATE}{{1,40}}(?:으?로)?)?\s*$|까지로?\s*$"
+)
+# 끝맺지 않았어도 예약을 옮기거나 취소한다고 알리는 말. "취소 안내는 앱에서"는 아니다.
+_ANNOUNCED = re.compile(
+    r"(?:취소|변경|연기|조정)\s*(?:처리\s*)?"
+    r"(?:합니다|됩니다|드립니다|되어(?![도야])|됨|완료(?!\s*(?:시|후|하|되|까지|버튼))"
+    r"|(?:안내|알림|통보)(?:\s*드립니다|\s*[\])>.:]?\s*(?:$|\d{1,2}\s*[월/.])))"
+    r"|옮(?:깁니다|겨집니다|겨\s*드립니다)"
+)
+# 그 말이 방법이나 조건만 알리는 앞말. "변경 및 취소 안내", "10분 뒤 자동 취소됩니다"
+_RULE = re.compile(
+    rf"{_IF}|(?:변경|취소|환불|문의)\s*(?:및|[/·,&]|이나|또는|하거나)\s*(?:예약\s*)?$|자동\s*$"
+)
+# 무엇의 예약인지 적은 말과, 어느 예약인지 밝히지 않은 말.
+_BOOKING_OF = re.compile(r"([가-힣A-Za-z]*)\s*(?:예약|진료|방문)")
+_ANY_BOOKING = re.compile(
+    r"^[월시분]?$|(?:님|님의|귀하|귀하의|신|된|로|게|일|기존|이번|해당|오전|오후|병원|의원|센터|온라인|네이버|카카오)$"
 )
 # 잡아 둔 예약이 없어져 다시 잡으라는 말. "재예약은 앱에서"처럼 방법만 알리는 글은 아니다.
 _REBOOK = re.compile(
@@ -189,6 +212,46 @@ def asks_rebooking(text: str) -> bool:
 def says_moved(text: str) -> bool:
     """예약이나 기한을 옮겼다는 글인가. 그러면 적힌 때 가운데 하나는 옛것일 수 있다."""
     return bool(_RESCHEDULED.search(" ".join(unicodedata.normalize("NFKC", text).split())))
+
+
+def moves_booking(text: str) -> bool:
+    """예약을 옮겼다는 글인가. 기한이나 장소만 바꿨다는 글은 아니다."""
+    return any(True for _ in _said_of_a_visit(_RESCHEDULED, text))
+
+
+def may_drop_booking(text: str) -> bool:
+    """예약을 옮기거나 취소한다는 글일 수 있는가. 방법이나 조건만 알리는 글은 아니다.
+
+    예약이 그대로인데 잘못 보면 한 번 더 알릴 뿐이지만 놓치면 진짜 마감을 잃는다. 그래서 says_cancelled보다
+    넓게 본다.
+    """
+    announced = _said_of_a_visit(_ANNOUNCED, text)
+    return moves_booking(text) or any(not _RULE.search(lead) for lead in announced)
+
+
+def _said_of_a_visit(pattern: re.Pattern[str], text: str) -> Iterator[str]:
+    """바꿨다고 알리는 말마다 같은 문장에서 그 앞에 적힌 말. 기한이나 장소를 바꿨다는 말은 뺀다."""
+    if _clean(text, _SENDS_CODE) is None:
+        return  # 광고이거나 인증 값을 보내는 글이다.
+    text = " ".join(unicodedata.normalize("NFKC", text).split())
+    for found in pattern.finditer(text):
+        lead = re.split(r"[.!?]\s", text[: found.start()])[-1]
+        # 연장하는 것은 예약이 아니라 기한이다.
+        if not re.search("연장|늘", found[0]) and not _NOT_A_VISIT.search(lead):
+            yield lead
+
+
+def may_book(subject: str, text: str) -> bool:
+    """글에 적힌 예약이 이 일(subject)의 예약일 수 있는가.
+
+    "고객님의 예약"은 무엇인지 적지 않았고, "검진 예약"은 건강검진을 줄인 말이다. "커트 예약"은 다른 일이다.
+    """
+    text = unicodedata.normalize("NFKC", text)
+    subject = "".join(subject.split()).removesuffix("예약")
+    names = _BOOKING_OF.findall(text)
+    return subject in "".join(text.split()) or any(
+        name in subject or _ANY_BOOKING.search(name) for name in names
+    )
 
 
 def moves_deadline(text: str, deadline: datetime, received: datetime) -> bool:
