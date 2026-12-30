@@ -348,6 +348,31 @@ def test_renamed_entry_cannot_be_confirmed_twice(proxy, kat, api, listed):
         assert len(kat.dials) == 1
 
 
+@pytest.mark.parametrize("ended", ["FAILED", "CANCELED"])
+def test_a_booking_whose_call_was_cut_off_can_only_be_asked_about(
+    proxy, kat, api, listed, monkeypatch, ended
+):
+    """보고 없이 끊긴 확정 전화는 이미 예약했을 수 있다. 확정은 다시 걸지 않고 문의만 남긴다."""
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    monkeypatch.setattr(phone, "RESULT_GRACE_SECONDS", 0.1)
+    with shared_client(proxy) as client:
+        visit = Visit(client, "건강검진", deadline=True, single=True)
+        visit.approve().raise_for_status()
+        _calling(client, visit.path, visit.owner)
+        kat.state = ended
+        assert visit.outcome("UNKNOWN")["message"] == "예약 처리 결과를 확인하지 못했어요."
+        visit.rename("건강검진 예약")
+        assert visit.view["allowed_options"] == ["inquire_only"]
+        assert visit.approve().status_code == 422 and len(kat.dials) == 1
+        # 예약됐는지 물어볼 길은 남는다. 가상 KAT는 도구 목록을 하나만 기억해 새로 준비한다.
+        kat.state, kat.tools = "ACCEPTED", []
+        visit.approve("inquire_only").raise_for_status()
+        client.portal.call(until, lambda: len(kat.dials) == 2)
+        assert kat.dials[1]["inputs"]["objective"] == "예약 가능한 시간만 문의합니다."
+        _calling(client, visit.path, visit.owner)
+
+
 def test_two_bookings_are_not_confirmed_at_the_same_time(proxy, kat, api, listed):
     _finish(api)
     with shared_client(proxy) as client:
