@@ -29,8 +29,11 @@ class MemoryProposal(BaseModel):
 
 
 class MemoryProposalPage(BaseModel):
+    retry_after_seconds: int | None = Field(
+        default=None, exclude_if=lambda v: v is None, description="새 근거를 확인할 때까지 남은 초"
+    )
     checking: bool = Field(
-        description="새로 제안할 일을 확인하고 있는지. true인 동안에만 다시 조회하세요."
+        description="새로 제안할 일을 확인하고 있는지. 확인 중이거나 재조회 시간이 있으면 다시 조회하세요."
     )
     items: list[MemoryProposal] = Field(description="유효한 제안. 오래된 것부터 최대 3개입니다.")
 
@@ -66,14 +69,18 @@ def _shown(item: Item) -> MemoryProposal:
 async def list_proposals(request: Request, service: Service) -> MemoryProposalPage:
     """유효한 제안을 바로 반환합니다. 기억, 일정 또는 날짜가 바뀌었으면 새 제안을 따로 확인합니다."""
     try:
-        found = await service.read(
+        found, retry = await service.page(
             request.state.scope,
             usage_key_id=getattr(request.state, "usage_key_id", None),
             log_key_id=getattr(request.state, "log_key_id", None),
         )
     except Exception:
         raise HTTPException(503, "제안을 확인하지 못했습니다.") from None
-    return MemoryProposalPage(checking=found.checking, items=[_shown(item) for item in found.items])
+    return MemoryProposalPage(
+        retry_after_seconds=retry,
+        checking=found.checking,
+        items=[_shown(item) for item in found.items],
+    )
 
 
 @router.post(

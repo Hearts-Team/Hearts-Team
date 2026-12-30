@@ -117,7 +117,9 @@ def test_two_devices_share_one_approval_and_one_call(monkeypatch, engine, first_
             assert first.json() == second.json() == {"run_id": str(run.id)}
             address = f"/api/runs/{run.id}"
             async with before_wait:
-                assert (await tablet.get("/api/pending")).json() == [] and not service.accepted
+                assert (await tablet.get("/api/pending")).json() == []
+                await checks.delivery.drain_once()
+                service.submit.assert_not_awaited()
                 assert any(
                     c.args[0] == scene.basis.source.facts and meeting in c.args[1].events
                     for c in find.call_args_list

@@ -132,14 +132,22 @@ def test_settlement_counts_once_with_unwritable_legacy_usage(
         assert team["keys"][0]["usage"] == team["total"] == mine["total"]
 
 
-def test_admin_background_budget_tracks_holds_and_settlement(
+def test_admin_background_budget_from_unset_through_settlement(
     proxy, engine, budget_path, monkeypatch
 ):
-    monkeypatch.setenv("HEARTS_LLM_DAILY_USD", "15")
-    monkeypatch.setenv("HEARTS_LLM_BACKGROUND_USD", "3")
-    quotas = QuotaManager()
-    hold = asyncio.run(quotas.reserve(None, run_id=uuid4(), amount=NANO, background=True))
+    monkeypatch.delenv("HEARTS_LLM_DAILY_USD", raising=False)
+    monkeypatch.delenv("HEARTS_LLM_BACKGROUND_USD", raising=False)
     with shared_client(proxy) as c:
+        url = MANAGE + "?usage_days=1"
+        unset = c.get(url, headers=web())
+        assert unset.status_code == 200 and "background_daily_budget" not in unset.json()
+        monkeypatch.setenv("HEARTS_LLM_DAILY_USD", "15")
+        disabled = c.get(url, headers=web()).json()["background_daily_budget"]
+        assert disabled["limit_usd"] == disabled["remaining_usd"] == 0
+
+        monkeypatch.setenv("HEARTS_LLM_BACKGROUND_USD", "3")
+        quotas = QuotaManager()
+        hold = asyncio.run(quotas.reserve(None, run_id=uuid4(), amount=NANO, background=True))
         pending = c.get(MANAGE + "?usage_days=30", headers=web()).json()
         assert pending["background_daily_budget"] == {
             "limit_usd": 3,
@@ -150,25 +158,13 @@ def test_admin_background_budget_tracks_holds_and_settlement(
         }
         assert pending["daily_budget"]["remaining_usd"] == 14
         asyncio.run(quotas.settle(hold, NANO // 4))
-        settled = c.get(MANAGE + "?usage_days=1", headers=web()).json()
+        settled = c.get(url, headers=web()).json()
         background = settled["background_daily_budget"]
         assert background["spent_usd"] == settled["daily_budget"]["spent_usd"] == 0.25
         assert background["reserved_usd"] == 0
         assert background["remaining_usd"] == 2.75
         assert settled["daily_budget"]["remaining_usd"] == 14.75
         assert settled["total"]["requests"] == 0  # 키별 합계에는 포함하지 않는다.
-
-
-def test_background_budget_unset_vs_disabled(proxy, engine, budget_path, monkeypatch):
-    monkeypatch.delenv("HEARTS_LLM_DAILY_USD", raising=False)
-    monkeypatch.delenv("HEARTS_LLM_BACKGROUND_USD", raising=False)
-    with shared_client(proxy) as c:
-        url = MANAGE + "?usage_days=1"
-        unset = c.get(url, headers=web())
-        assert unset.status_code == 200 and "background_daily_budget" not in unset.json()
-        monkeypatch.setenv("HEARTS_LLM_DAILY_USD", "15")
-        disabled = c.get(url, headers=web()).json()["background_daily_budget"]
-        assert disabled["limit_usd"] == disabled["remaining_usd"] == 0
 
 
 def test_answer_with_another_key_cannot_bypass_original_limit(

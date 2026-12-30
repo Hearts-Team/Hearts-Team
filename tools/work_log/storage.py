@@ -21,6 +21,8 @@ from tools.work_log import records
 LEDGER = "ledger.json"
 LOCK = "ledger.lock"
 VERSION = 1
+# 입력에서 생략하면 처음 기록할 때 현재 시각으로 채우는 필드
+_CLOCKS = {"finish": "ended_us", "focus": "at_us", "pause": "at_us"}
 
 # O_PATH는 읽기 권한이 없는 상위 디렉터리도 지나가게 한다. macOS에는 없다.
 _DIRECTORY = os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_PATH", os.O_RDONLY)
@@ -48,6 +50,21 @@ def read(root: Path) -> list[dict]:
     """작업 목록을 돌려준다. 저장소가 아직 없을 때만 빈 목록이다."""
     with _store(root, create=False) as directory:
         return [] if directory is None else _load(directory)
+
+
+def size(root: Path) -> int | None:
+    """기록 파일의 크기다. 읽을 때와 같은 권한·링크 검사를 거친다. 파일이 없으면 None이다."""
+    with _store(root, create=False) as directory:
+        if directory is None:
+            return None
+        try:
+            file = _open(directory, LEDGER, os.O_RDONLY)
+        except FileNotFoundError:
+            return None
+        try:
+            return os.fstat(file).st_size
+        finally:
+            os.close(file)
 
 
 def record(root: Path, work: int, data: dict) -> bool:
@@ -98,7 +115,8 @@ def _add_events(target: list[dict], events: list[dict], now: int) -> bool:
     stored = {event["event"]: event for event in target}
     added = False
     for event in events:  # 새 사건을 찾은 뒤에도 나머지가 충돌하는지 모두 확인한다.
-        clock = "ended_us" if event.get("kind") == "finish" else None
+        kind = event.get("kind")
+        clock = _CLOCKS.get(kind) if isinstance(kind, str) else None
         if _add(target, stored.get(event["event"]), dict(event), clock, now):
             added = True
     return added

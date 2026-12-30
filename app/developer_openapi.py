@@ -41,6 +41,11 @@ class BrowserConfig(BaseModel):
 class BookingConfig(BaseModel):
     proposals: bool = False
     inquiry: bool = False
+    demo_notices: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="이 계정에서 Android 문자 대신 시연용 검진 알림을 받는지",
+    )
     push_platforms: list[Literal["ios", "android"]] = []
 
 

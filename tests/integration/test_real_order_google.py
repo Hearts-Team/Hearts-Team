@@ -103,13 +103,16 @@ def _read(monkeypatch, case):
         async def communicate(self, script):
             setup = f"const test = {json.dumps(case)};\n" + _ASIDE
             check = "if (test === 'wrong' && (reads || printed)) process.exit(85);"
-            result = subprocess.run(
+            # Gmail과 캘린더가 공유하는 이벤트 루프에서 Node 종료를 동기로 기다리지 않는다.
+            result = await asyncio.to_thread(
+                subprocess.run,
                 [node, "--input-type=module", "-"],
                 input=setup.encode() + script + check.encode(),
                 capture_output=True,
                 check=True,
                 env={"TZ": "Asia/Seoul"},
-                timeout=3,
+                # CI에서 Node 기동까지 포함한다. 멈춘 프로세스는 종료하고 실패한다.
+                timeout=10,
             )
             assert b"PRIVATE" not in result.stdout.replace(b"PRIVATE ACCOUNT", b"")
             return result.stdout, None

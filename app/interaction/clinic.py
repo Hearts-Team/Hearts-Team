@@ -40,6 +40,7 @@ from app.runtime.router import completed_checks
 
 from .booking import available_windows
 from .booking_partner import Partner
+from .inquiry import checkup_only
 
 # 예약처를 부르기 전에 멈춘 시도. 예약처가 거절했거나 기록이 지워진 경우와 구분한다.
 _NOT_SENT = {"dispatch": "not_sent"}
@@ -174,6 +175,8 @@ async def _inquiry(request: Request, agenda: Agenda, closed: ClosedCheck) -> _In
     if len(rows) != 1:
         return None
     receipt = Receipt.read(rows[0])
+    if checkup_only(receipt):
+        return None  # 검진 예약 문자에서 시작한 문의는 예약처 확정으로 이어지지 않는다.
     refs = execution.candidate.target_refs
     # 문의한 곳, 일정, 버전이 승인 화면을 만든 접수와 모두 같아야 한다.
     if (
