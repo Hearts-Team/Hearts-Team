@@ -17,7 +17,7 @@
 
 ## 네 파트와 주고받는 것
 
-| 담당 | Runtime이 보내는 것 | 제공자가 돌려주는 것과 책임 |
+| 모듈 | Runtime이 보내는 것 | 제공자가 돌려주는 것과 책임 |
 | --- | --- | --- |
 | Interaction | `GuardedAction[Requirements, Support].assess(scope, requirements)`, 승인 뒤 `invoke(action, gate=...)`, 복구 시 `recover(action)` | 가능 여부를 판단할 근거, 최초 실행 또는 원래 작업의 `ToolResult`. 예약 전화에서는 `BookingPhone`이 시간·제공 항목과 발화 직전 제한을 따로 검사한다. 단일 설정 변경은 기존 `ApprovalPreview`와 승인·거절을 쓴다. |
 | Integration | `TargetReader.inspect_target(scope, query)`, `GuardedWriter.update_guarded(action, expected_target_ref=..., gate=...)`, `ChangeVerifier.verify(action)` | 승인에 필요한 원본, 최소 전송 응답 `ChangeDispatch`, 같은 작업의 `Verification`. 원격 쓰기에서 대상과 버전을 조건으로 검사한다. |

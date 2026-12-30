@@ -263,7 +263,7 @@ class MetricsLedger:
         else:
             data["input"] += tokens
             data["output"] += record["output_tokens"]
-            # 거절된 요청은 0토큰으로 정산한다. 요청이 작아진 것으로 보지 않게 분포에서는 뺀다.
+            # 이전 기록에 남은 0토큰 항목은 입력 크기 분포에서 제외한다.
             if tokens:
                 data[f"h.input.{bucket(tokens)}"] += 1
         if (cost := record.get("cost_nano_usd")) is None:

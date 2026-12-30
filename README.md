@@ -10,15 +10,12 @@
 
 **지금부터 지키는 선.** 전화, 발송, 결제, 일정 변경처럼 외부 서비스의 상태를 바꾸거나 다른 사람에게 연락하는 일은 사용자의 승인 없이 하지 않습니다. 확인하지 못한 결과를 완료라고 말하지 않습니다.
 
-## Roles & Responsibilities
+## 사용자 요청 하나를 맡아 개발하기
 
-| 담당자 | 담당 영역 | 주요 책임 |
-| --- | --- | --- |
-| 안도현 | Interaction & Computer Use | 대화, 멀티모달 입력, 사용자 의도 파악, 업무 위임과 승인, UX, 브라우저와 기기 조작, 실행 환경 격리 |
-| 윤진훈 | Integration & Verification | 인증, 외부 서비스 연동, 이벤트 관찰, 데이터 동기화, 원본 재조회와 결과 검증 |
-| 조진근 | Memory & Consistency | 기억 추출과 저장, 검색, Context Engineering, 개인화, 기억 생명주기, 데이터 정합성 |
-| 유종건 | Proactivity & Orchestration | 상황 인식, 선제적 판단, 개입 시점, 알림, 반복 업무, 작업 배분, 확장성 |
-| 김현광 | Agent Runtime & Recovery | 업무 계획, Agent Loop, 도구 선택, 실행 상태 관리, 장기 실행, 장애 복구, 실행 추적 |
+팀원은 모듈을 나눠 맡지 않습니다. 요청을 맡은 사람이 앱부터 외부 서비스의 결과까지 확인합니다.
+[개발 에이전트](AGENTS.md)는 일반 요청에서 [필요한 절차](.agents/skills/hearts-task/SKILL.md)를 찾습니다.
+예를 들어 상품 비교라면 [기존 쇼핑 도구와 지식](.agents/skills/hearts-task/shopping.md)을 먼저 확인합니다.
+개인 플러그인은 필요 없습니다. [저장소 신뢰와 PR 알림 설정](docs/development.md#브랜치)은 별도입니다.
 
 ## 개발 시작
 
@@ -33,7 +30,7 @@ docker compose up --build api
 다른 터미널에서 `curl http://127.0.0.1:8000/health`를 실행하면 `{"status":"ok"}`가 반환됩니다.
 서버를 종료한 뒤에는 `docker compose down`으로 정리합니다.
 
-- [담당 영역과 디렉터리](docs/architecture.md)
+- [모듈 경계와 면접 일정 변경 예시](docs/architecture.md)
 - [새 도구 만들기 · 공통 Tool 실행 프레임워크](docs/tool-framework.md)
 - [내 활동 조회·삭제와 개발자 진단 로그](docs/run-logging.md) · [키별 모델 사용량](docs/run-logging.md#키별-모델-사용량)
 - [모바일 탐색 v1 · 서버 설정과 앱 연동 예시](docs/mobile-use.md) · [Android 배민 담기 목표](docs/intent/android-mobile-use.md)와 [명세](docs/spec/SPEC-android-mobile-use.md)

@@ -57,6 +57,8 @@ class WaitBudget:
     retry_jitter: float = 0
     before_send: Callable[[], None] | None = None
     verify_send: Callable[[], Awaitable[None]] | None = None
+    # 요청을 준비한 뒤 여러 번 확인할 수 있다. 응답을 읽을 때는 호출하지 않는다.
+    verify_input: Callable[[], Awaitable[None]] | None = None
 
     @property
     def remaining(self) -> float:
@@ -73,11 +75,13 @@ async def track_http_response(response) -> None:
         receiving(response)
 
 
-async def verify_evidence() -> None:
-    """현재 판단의 전송과 각 응답 시점에 기억의 근거가 그대로인지 대조한다."""
+async def verify_evidence(*, before_send: bool = False) -> None:
+    """기억은 전송과 응답에서, 첨부 입력은 전송 직전까지 대조한다."""
     budget = _current.get()
     if budget and budget.verify_send:
         await budget.verify_send()
+    if before_send and budget and budget.verify_input:
+        await budget.verify_input()
 
 
 def check_before_send() -> None:

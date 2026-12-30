@@ -467,7 +467,7 @@ async def start_run(body: StartRun, request: Request) -> RunView:
     return await begin_run(body, request)
 
 
-async def _send_files(body: StartRun, request: Request) -> HTTPException | None:
+async def _send_files(body: StartRun, request: Request) -> dict[UUID, str] | HTTPException:
     """첨부한 파일을 보낸 것으로 바꾼다. 실패는 돌려주기만 하고 먼저 접수한 실행이 있는지 호출자가 본다."""
     check_capacity()  # 실행하지 못할 요청의 파일을 오래 보관하지 않는다.
     files = files_for(request.state.storage, request.state.scope)
@@ -476,13 +476,13 @@ async def _send_files(body: StartRun, request: Request) -> HTTPException | None:
             raise FileProblem("missing")
         # 인용한 Hearts의 답과 앱이 대신 넣은 문장은 사용자가 파일에 대해 한 말이 아니다.
         said = own_words(body.message)
-        await files.send(body.files, "" if said == NO_TEXT else said)
+        sent = await files.send(body.files, "" if said == NO_TEXT else said)
     except FileProblem as exc:
         return HTTPException(exc.status, exc.detail)
     except Exception:
         problem = FileProblem("unavailable")
         return HTTPException(problem.status, problem.detail)
-    return None
+    return {file.file_id: file.revision for file in sent}
 
 
 async def begin_run(
@@ -552,12 +552,16 @@ async def begin_run(
 
     # 재전송이면 그사이 파일이 지워졌어도 처음 접수한 실행을 돌려준다.
     run = accepted_before()
+    file_revisions = {}
     if run is None and body.files:
-        problem = await _send_files(body, request)
+        sent = await _send_files(body, request)
         # 파일을 확인하는 동안 같은 요청이 먼저 접수됐을 수 있다.
         run = accepted_before()
-        if run is None and problem:
-            raise problem
+        if isinstance(sent, HTTPException):
+            if run is None:
+                raise sent
+        else:
+            file_revisions = sent
     if run is not None:
         return await accepted_view(await get_run(request, run.id))
     # 위의 마지막 조회부터 등록까지 양보하지 않는다.
@@ -595,6 +599,10 @@ async def begin_run(
             raise HTTPException(409, "앞선 예약 결과를 먼저 확인하세요.")
         previous = before.exchange()
         previous_files = before.seen_files()
+        for turn in previous_files:
+            for file_id in turn:
+                if file_id in before.file_revisions:
+                    file_revisions.setdefault(file_id, before.file_revisions[file_id])
         previous_visit = before.suggested_visit()
     require_room(runs, checks.pending_count if checks else 0)
     run = Run(
@@ -611,6 +619,7 @@ async def begin_run(
         usage_key_id=getattr(request.state, "usage_key_id", None),
         learn=learn,
         files=body.files or (),
+        file_revisions=file_revisions,
         previous=previous,
         previous_files=previous_files,
         continues=body.previous_run_id is not None,

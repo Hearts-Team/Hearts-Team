@@ -15,6 +15,7 @@ from langchain_core.messages import AIMessageChunk, HumanMessage, ToolMessage
 
 from app.contracts import ApprovalStatus, ClarificationAnswer, Memory, Task
 from app.contracts.files import FileKind, FileProblem
+from app.core.bedrock_limiter import verify_evidence
 from app.core.config import CLARIFICATION_TTL, ModelRole, ModelRoutes
 from app.memory import conversation
 from app.memory.extraction import Changes
@@ -42,7 +43,7 @@ def lab(monkeypatch):
     files = FakeFiles(OWNER)
     files.described = []
 
-    async def describe(service, file_ids, model):
+    async def describe(service, file_ids, model, versions):
         files.described.append(list(file_ids))
 
     for module in (runs, router):
@@ -100,11 +101,22 @@ def test_only_file_ids_are_saved_logged_or_shown(monkeypatch, lab, caplog):
         [call("find_files", "f1", query="")], [call("open_file", "o1", ref=ref)], [question()], "컵"
     )
 
+    # SDK 없는 모델 대역에서도 설명 생성에 필요한 전송 직전 확인을 거친다.
+    replies = model.ainvoke.side_effect
+
+    async def invoke(*args, **kwargs):
+        await verify_evidence(before_send=True)
+        return next(replies)
+
+    model.ainvoke.side_effect = invoke
+
     async def scenario(client, active, storage):
         run = await send(client, active, ASK, **attach(photo))
         assert run.view().status == "waiting_clarification"
         record, checkpoints = await saved(storage, run)
         assert record["files"] == [str(photo.file_id)] and str(old.file_id) in checkpoints
+        assert record["file_revisions"][str(photo.file_id)] == photo.revision
+        assert photo.blob not in json.dumps(record) and old.blob not in json.dumps(record)
 
         kept = json.dumps(record, ensure_ascii=False) + checkpoints
         kept += "".join(run.events) + run.view().model_dump_json() + repr(run.trace.snapshot())
@@ -275,6 +287,26 @@ def test_follow_up_questions_look_at_the_same_photo(monkeypatch, lab):
     talk(monkeypatch, model, scenario)
 
 
+def test_delete_approval_survives_restart_only_for_registered_files(monkeypatch, lab):
+    photo = lab.put(stored())
+    model = script([call("delete_files", "d1", refs=[photo.file_id.hex[:8]])], "유지했어요")
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+
+    async def scenario():
+        storage = checkpoint.memory_storage()
+        run = runs.Run("사진 삭제", "openai", OWNER, storage=storage)
+        await run.worker
+        assert run.waiting and run.approval.action.tool_name == file_tools.DELETE
+        await run.suspend()
+        restored = (await runs.restore_runs(storage, None))[run.id]
+        assert restored.waiting and len(lab.rows) == 1
+        assert restored.decide(ApprovalStatus.REJECTED)
+        await restored.worker
+        assert restored.result.status == "completed" and len(lab.rows) == 1
+
+    asyncio.run(scenario())
+
+
 def test_opened_files_are_also_carried_to_the_next_question(monkeypatch, lab):
     old = lab.put(stored("계약서.pdf", FileKind.PDF))
     model = script([call("open_file", "o1", ref=old.file_id.hex)], "300만 원이에요", "네")
@@ -289,7 +321,7 @@ def test_opened_files_are_also_carried_to_the_next_question(monkeypatch, lab):
     talk(monkeypatch, model, scenario)
 
 
-@pytest.mark.parametrize("why", ["failed", "expired", "unknown", "new", "deleted"])
+@pytest.mark.parametrize("why", ["failed", "expired", "unknown", "new", "deleted", "replaced"])
 def test_which_conversations_carry_files(monkeypatch, lab, why):
     photo = lab.put(stored("SECRET-NAME.jpg", sent=False))
     model = script("" if why == "failed" else "컵", "네")
@@ -301,12 +333,15 @@ def test_which_conversations_carry_files(monkeypatch, lab, why):
             first.summary = first.summary.model_copy(update={"occurred_at": ended})
         if why == "unknown":
             active.clear()
-        if why == "deleted":
+        if why in {"deleted", "replaced"}:
             lab.rows.clear()
+            if why == "replaced":
+                lab.put(stored("replacement.jpg", file_id=photo.file_id))
         await send(client, active, "다시 봐 줘", None if why == "new" else first, mode="openai")
         text, blocks = seen(model)
         assert blocks == (["image_url"] if why == "failed" else [])
-        assert (GONE in text) == (why == "deleted")
+        assert (GONE in text) == (why in {"deleted", "replaced"})
+        assert "replacement.jpg" not in text
         assert ("SECRET-NAME" in text) == (why == "failed")
 
     talk(monkeypatch, model, scenario)
@@ -436,16 +471,21 @@ def test_only_the_users_files_remain_when_memories_are_lost(monkeypatch, lab):
     memories = MemoryStore(storage.store, OWNER)
     own = Memory(text="나는 큰 컵을 좋아해", source="chat:1", about_user=True)
     model = script([call("open_file", "o1", ref=old.file_id.hex)], "네")
-    reads, recent = [], FakeFiles.recent
+    specs = FileInput.specs
 
-    async def forget_while_opening(self):
-        # 등록 전, 첫 요청에 붙일 때, 보내기 직전에 한 번씩 읽고 네 번째가 open_file이다.
-        reads.append(1)
-        if len(reads) == 4:
+    def with_forget(self, *args, **kwargs):
+        tools = specs(self, *args, **kwargs)
+        opening = next(spec.tool for spec in tools if spec.tool.name == file_tools.OPEN)
+        original = opening.coroutine
+
+        async def forget_while_opening(ref):
             await memories.forget(await memories.load())
-        return await recent(self)
+            return await original(ref)
 
-    monkeypatch.setattr(FakeFiles, "recent", forget_while_opening)
+        opening.coroutine = forget_while_opening
+        return tools
+
+    monkeypatch.setattr(FileInput, "specs", with_forget)
 
     async def scenario(client, active, _):
         await memories.remember(uuid4(), [own])
@@ -499,7 +539,89 @@ def test_voice_answers_see_opened_files_and_stay_on_openai(monkeypatch, lab):
 STORES = ["memory", pytest.param("postgres", marks=pytest.mark.runtime_db)]
 
 
-@pytest.mark.parametrize("deleted", [False, True])
+@pytest.mark.parametrize("record_version", ["current", "legacy", "replaced"])
+def test_restore_after_receipt_before_model_keeps_explicit_file(monkeypatch, lab, record_version):
+    photo = lab.put(stored("sent.jpg"))
+    model = script("답")
+    waiting = asyncio.Event()
+
+    async def before_model(self):
+        waiting.set()
+        await asyncio.Future()
+
+    async def scenario():
+        storage = checkpoint.memory_storage()
+        with monkeypatch.context() as patch:
+            patch.setattr(runs.Run, "_model", before_model)
+            run = runs.Run(ASK, "openai", OWNER, storage=storage, files=[photo.file_id])
+            await asyncio.wait_for(waiting.wait(), timeout=2)
+            assert run.accepted and not run.has_file_tools
+            await run.suspend()
+        if record_version != "current":
+            saved = (await storage.store.aget(runs.RUNS, str(run.id))).value
+            saved.pop("file_tools_pending")
+            saved.pop("file_revisions", None)
+            await storage.store.aput(runs.RUNS, str(run.id), saved)
+            if record_version == "replaced":
+                lab.put(stored("other.jpg", file_id=photo.file_id, uploaded_at=datetime.now(UTC)))
+        monkeypatch.setattr(runs, "build_model", lambda mode: model)
+        restored = (await runs.restore_runs(storage, None))[run.id]
+        await until(lambda: restored.result)
+        assert restored.result.message == "답"
+        text, blocks = seen(model)
+        if record_version == "replaced":
+            assert not blocks and "other.jpg" not in text and GONE in text
+        else:
+            assert blocks == ["image_url"] and "sent.jpg" in text
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("attached", [False, True])
+def test_opened_revision_survives_a_newer_graph_checkpoint(monkeypatch, lab, attached):
+    original = lab.put(stored("old.jpg"))
+    photo = lab.put(stored("attached.jpg")) if attached else None
+    model = script([call("open_file", "o1", ref=original.file_id.hex)], [question()], "완료")
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+
+    async def scenario():
+        storage = checkpoint.memory_storage()
+        initial = {}
+        build = runs.Run._model
+
+        async def capture_receipt(self):
+            item = await storage.store.aget(runs.RUNS, str(self.id))
+            initial.update(item.value)
+            return await build(self)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runs.Run, "_model", capture_receipt)
+            run = runs.Run(
+                ASK, "openai", OWNER, storage=storage, files=[photo.file_id] if photo else []
+            )
+            await run.worker
+        assert run.waiting and "old.jpg" in seen(model)[0]
+        await run.suspend()
+        # 그래프는 도구 조회까지 기록했지만 실행 기록은 아직 접수 시점인 상황이다.
+        assert not initial.get("has_file_tools")
+        await storage.store.aput(runs.RUNS, str(run.id), initial)
+        lab.put(stored("changed.jpg", file_id=original.file_id))
+        restored = (await runs.restore_runs(storage, None))[run.id]
+        await until(lambda: restored.waiting or restored.result)
+        assert restored.waiting
+        answer = ClarificationAnswer(question_id=restored.clarification.question_id, text="계속")
+        assert await restored.submit_answer(answer)
+        await restored.worker
+        assert restored.result.message == "완료"
+        text, blocks = seen(model)
+        assert offered(model) & TOOLS == TOOLS
+        assert "changed.jpg" not in text and GONE in text
+        assert blocks == (["image_url"] if attached else [])
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("deleted", [False, True, "replaced"])
 @pytest.mark.parametrize("store", STORES)
 def test_restart_reads_files_again(monkeypatch, lab, reopen, store, deleted):
     photo, old = lab.put(stored("첨부.jpg")), lab.put(stored("예전.jpg"))
@@ -522,6 +644,9 @@ def test_restart_reads_files_again(monkeypatch, lab, reopen, store, deleted):
         if deleted:
             # 답을 기다리는 동안 지운 파일은 다시 보내지 않는다.
             lab.rows.clear()
+            if deleted == "replaced":
+                for original in (photo, old):
+                    lab.put(stored("changed.jpg", file_id=original.file_id))
         async with reopen() as storage:
             restored = (await runs.restore_runs(storage, None))[run.id]
             assert restored.files == [photo.file_id]
@@ -536,38 +661,48 @@ def test_restart_reads_files_again(monkeypatch, lab, reopen, store, deleted):
         text, blocks = seen(model)
         assert blocks == ([] if deleted else ["image_url"] * 2)
         assert ("예전.jpg" in text and "첨부.jpg" in text) == (not deleted)
+        assert "changed.jpg" not in text
         assert GONE in text
 
     asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("had", [False, True])
-@pytest.mark.parametrize("store", STORES)
-def test_restart_keeps_file_tools_only_for_runs_that_had_them(monkeypatch, lab, reopen, store, had):
+@pytest.mark.parametrize("store", ["live", *STORES])
+def test_resume_keeps_file_tools_only_for_runs_that_had_them(monkeypatch, lab, reopen, store, had):
     model = script([question()], "답")
     monkeypatch.setattr(runs, "build_model", lambda mode: model)
     if had:
         lab.put(stored())
 
+    async def resume(run):
+        answer = ClarificationAnswer(question_id=run.clarification.question_id, text="부엌")
+        assert await run.submit_answer(answer)
+        await run.worker
+        assert run.result.message == "답"
+        assert offered(model) & TOOLS == (TOOLS if had else set())
+        assert lab.on_recent.called is had
+
     async def scenario():
         async with reopen() as storage:
             run = runs.Run(ASK, "openai", OWNER, storage=storage)
             await run.worker
-            assert bool(offered(model) & TOOLS) == had
+            assert offered(model) & TOOLS == (TOOLS if had else set())
+            if had:
+                lab.rows.clear()
+            else:
+                lab.put(stored())
+            lab.on_recent = Mock()
+            if store == "live":
+                await resume(run)
+                return
             await run.suspend()
             record = (await storage.store.aget(runs.RUNS, str(run.id))).value
             # 이전 버전의 기록과 파일을 쓰지 않은 실행에는 이 항목이 없다.
             assert record.get("has_file_tools") is (True if had else None)
-        lab.rows.clear()
         async with reopen() as storage:
             restored = (await runs.restore_runs(storage, None))[run.id]
-            answer = ClarificationAnswer(
-                question_id=restored.clarification.question_id, text="부엌"
-            )
-            assert await restored.submit_answer(answer)
-            await restored.worker
-            assert restored.result.message == "답"
-        assert offered(model) & TOOLS == (TOOLS if had else set())
+            await resume(restored)
 
     asyncio.run(scenario())
 
@@ -660,7 +795,16 @@ def test_records_without_files_keep_their_old_shape(monkeypatch, lab):
     async def scenario(client, active, _):
         run = await send(client, active, ASK, mode="openai")
         record = run._recovery_record().model_dump(mode="json")
-        assert not {"files", "previous_files", "has_file_tools"} & record.keys()
+        assert (
+            not {
+                "files",
+                "previous_files",
+                "has_file_tools",
+                "file_tools_pending",
+                "file_revisions",
+            }
+            & record.keys()
+        )
         restored = runs.RunRecord.model_validate(record)
         assert restored.files == restored.previous_files == []
         assert restored.has_file_tools is False

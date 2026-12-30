@@ -20,6 +20,7 @@ map $uri $hearts_route {
     ~^/docs(?:/|$) docs;
     ~^/(?:api/|admin/)?runs(?:/|$) runs;
     ~^/(?:login|logout)$ auth;
+    /gmail/push gmail;
 }
 log_format hearts_private escape=json
     '{"time":"$time_iso8601","method":"$hearts_method","route":"$hearts_route",'

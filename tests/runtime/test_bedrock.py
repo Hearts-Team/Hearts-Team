@@ -2,8 +2,10 @@ import asyncio
 import base64
 import json
 import os
+import sqlite3
 import threading
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, closing
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, Mock
@@ -17,10 +19,11 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 from botocore.session import Session
 
-from app.core import throttling
+from app.core import budget, throttling
 from app.core.bedrock_limiter import (
     BedrockLimiter,
     BedrockQueueTimeout,
+    EvidenceChanged,
     RequestTiming,
     WaitBudget,
     _Ticket,
@@ -125,6 +128,7 @@ def test_bedrock_defaults_and_overrides(aws_client, monkeypatch):
     assert model.config.connect_timeout == 5
     assert model.config.read_timeout == 60
     assert model.config.retries["total_max_attempts"] == 1
+    assert model.config.proxies == {}
 
     monkeypatch.setenv("AWS_REGION", "us-east-1")
     monkeypatch.setenv("BEDROCK_MODEL_ID", "amazon.nova-lite-v1:0")
@@ -135,6 +139,225 @@ def test_bedrock_defaults_and_overrides(aws_client, monkeypatch):
     monkeypatch.setenv("BEDROCK_BROWSER_MODEL_ID", "apac.amazon.nova-lite-v1:0")
     assert create_bedrock_model(browser=True).model_id == "apac.amazon.nova-lite-v1:0"
     assert create_bedrock_model().model_id == "amazon.nova-lite-v1:0"
+
+
+def test_bedrock_sdk_sends_once_on_service_outage(aws_client, sdk_session, monkeypatch):
+    monkeypatch.setenv("AWS_MAX_ATTEMPTS", "5")
+    monkeypatch.setenv("HTTPS_PROXY", "http://example.invalid:8800")
+
+    def unsigned_client(service_name, **kwargs):
+        config = kwargs.get("config") or Config()
+        return sdk_session.create_client(
+            service_name,
+            region_name="ap-northeast-2",
+            config=config.merge(Config(signature_version=UNSIGNED)),
+        )
+
+    aws_client.side_effect = unsigned_client
+    model = create_bedrock_model()
+    assert model.client.meta.config.proxies == {}
+    raw = Mock()
+    raw.stream.return_value = [b"{}"]
+    send = Mock(return_value=AWSResponse("https://example.invalid", 503, {}, raw))
+    monkeypatch.setattr(model.client._endpoint.http_session, "send", send)
+    with pytest.raises(ClientError) as error:
+        model.client.converse(
+            modelId=model.model_id, messages=[{"role": "user", "content": [{"text": "test"}]}]
+        )
+    assert error.value.response["ResponseMetadata"]["HTTPStatusCode"] == 503
+    send.assert_called_once()
+
+
+@pytest.mark.parametrize("rollover", ["before_send", "after_send"])
+def test_bedrock_response_after_midnight_uses_send_day(
+    sdk_client, budget_path, monkeypatch, rollover
+):
+    from app.core.quota import QuotaManager
+    from app.core.usage import UsageTracker, using
+
+    start = datetime(2030, 4, 1, 23, 59, 59, tzinfo=budget.KST)
+    now = start
+    monkeypatch.setattr(budget, "_now", lambda: now)
+    monkeypatch.setenv("HEARTS_LLM_DAILY_USD", "1")
+    model = create_bedrock_model()
+
+    class AcrossMidnight(QuotaManager):
+        async def reserve(self, *args, **kwargs):
+            nonlocal now
+            prepared = await super().reserve(*args, **kwargs)
+            if rollover == "before_send":
+                now += timedelta(seconds=1)
+            return prepared
+
+    tracker = UsageTracker(quotas=AcrossMidnight())
+
+    def finish(request):
+        nonlocal now
+        if rollover == "after_send":
+            now += timedelta(seconds=1)
+        raw = Mock()
+        raw.stream.return_value = [json.dumps(response({"text": "ok"}, "end_turn")).encode()]
+        return AWSResponse("https://example.invalid", 200, {}, raw)
+
+    send = Mock(side_effect=finish)
+    monkeypatch.setattr(sdk_client._endpoint.http_session, "send", send)
+    with using(tracker):
+        asyncio.run(model.ainvoke("synthetic"))
+    send.assert_called_once()
+    cost = round(tracker.summary().estimated_cost_usd * budget.NANO)
+    assert cost > 0 and now.date() != start.date()
+    with closing(sqlite3.connect(budget_path)) as db:
+        spend = dict(db.execute("SELECT bucket, amount FROM spend"))
+        assert spend[f"run:{tracker.run_id}"] == cost
+        assert spend[f"daily:{start.date()}"] == (cost if rollover == "after_send" else 0)
+        assert spend.get(f"daily:{now.date()}", 0) == (cost if rollover == "before_send" else 0)
+        assert not db.execute("SELECT 1 FROM reservation_starts").fetchone()
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_bedrock_rechecks_evidence_after_plan_lookup(sdk_client, budget_path, monkeypatch, changed):
+    from app.core.quota import QuotaManager, QuotaSubject
+    from app.core.usage import UsageTracker, using
+
+    prepared = threading.Event()
+    stale = threading.Event()
+
+    class Plans:
+        def current_generation(self, user):
+            return 1
+
+        def daily_limit_nano(self, user):
+            if prepared.is_set() and changed:
+                stale.set()
+            return budget.NANO
+
+    async def verify():
+        if stale.is_set():
+            raise EvidenceChanged
+
+    model = create_bedrock_model()
+    tracker = UsageTracker(
+        quotas=QuotaManager(plans=Plans()), quota_subject=QuotaSubject.user(uuid4())
+    )
+    sdk_client.meta.events.register_first(
+        "before-send.bedrock-runtime.Converse", lambda **kw: prepared.set()
+    )
+    raw = Mock()
+    raw.stream.return_value = [json.dumps(response({"text": "ok"}, "end_turn")).encode()]
+    send = Mock(return_value=AWSResponse("https://example.invalid", 200, {}, raw))
+    monkeypatch.setattr(sdk_client._endpoint.http_session, "send", send)
+    with using(tracker), wait_scope(WaitBudget(verify_send=verify)):
+        if changed:
+            with pytest.raises(EvidenceChanged):
+                asyncio.run(model.ainvoke("synthetic"))
+            assert tracker.summary() is None
+        else:
+            asyncio.run(model.ainvoke("synthetic"))
+            assert tracker.summary().total_requests == 1
+    assert prepared.is_set() and send.call_count == int(not changed)
+    with closing(sqlite3.connect(budget_path)) as db:
+        assert not db.execute("SELECT 1 FROM open_reservations").fetchone()
+        assert bool(db.execute("SELECT 1 FROM spend WHERE amount > 0").fetchone()) != changed
+
+
+@pytest.mark.parametrize("operation", ["Converse", "ConverseStream"])
+def test_bedrock_rechecks_limit_in_sdk_thread(
+    sdk_client, budget_path, monkeypatch, run_logs, operation
+):
+    from app.core.usage import UsageTracker, using
+
+    monkeypatch.setenv("HEARTS_LLM_DAILY_USD", "1")
+    monkeypatch.delenv("HEARTS_LLM_BACKGROUND_USD", raising=False)
+    private = "synthetic-bedrock-unsent"
+    model = create_bedrock_model()
+    tracker = UsageTracker()
+    prepared = []
+
+    def lower_limit(request, **kwargs):
+        # SDK 스레드에서 요청 조립이 끝난 뒤, Gateway의 마지막 검사 직전에 한도를 낮춘다.
+        assert private.encode() in request.body
+        with closing(sqlite3.connect(budget_path)) as db:
+            ((amount,),) = db.execute("SELECT amount FROM open_reservations")
+            prepared.append(amount)
+        monkeypatch.setenv("HEARTS_LLM_DAILY_USD", "0")
+
+    sdk_client.meta.events.register_first(f"before-send.bedrock-runtime.{operation}", lower_limit)
+    send = Mock(side_effect=AssertionError("한도 하향 뒤 HTTP 전송"))
+    monkeypatch.setattr(sdk_client._endpoint.http_session, "send", send)
+
+    async def scenario():
+        if operation == "Converse":
+            await model.ainvoke(private)
+        else:
+            await anext(model.astream(private))
+
+    with using(tracker), pytest.raises(budget.BudgetExceeded):
+        asyncio.run(scenario())
+    assert len(prepared) == 1 and prepared[0] > 0
+    send.assert_not_called()
+    assert tracker.summary() is None
+    with closing(sqlite3.connect(budget_path)) as db:
+        assert not db.execute("SELECT 1 FROM open_reservations").fetchone()
+        assert not db.execute("SELECT 1 FROM daily_holds WHERE amount <> 0").fetchone()
+        assert not db.execute("SELECT 1 FROM spend WHERE amount <> 0").fetchone()
+    events = run_logs()
+    (attempt,) = [e for e in events if e["stage"] == "llm"]
+    assert attempt["status"] == "deferred" and attempt["attempt"] == 0
+    assert attempt["cost_nano_usd"] == 0
+    assert private not in str(events) and private.encode() not in budget_path.read_bytes()
+
+
+def test_bedrock_cancel_before_send_blocks_late_http(
+    sdk_client, budget_path, monkeypatch, run_logs
+):
+    from app.core.key_usage import UsageLedger
+    from app.core.usage import UsageTracker, using
+
+    monkeypatch.setenv("HEARTS_LLM_DAILY_USD", "1")
+    monkeypatch.delenv("HEARTS_LLM_BACKGROUND_USD", raising=False)
+    monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_CONCURRENCY", 1)
+    model = create_bedrock_model()
+    tracker = UsageTracker()
+    send = Mock(side_effect=AssertionError("취소 반환 뒤 HTTP 전송"))
+    monkeypatch.setattr(sdk_client._endpoint.http_session, "send", send)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        ready = asyncio.Event()
+        resume, resumed = threading.Event(), threading.Event()
+
+        def pause(**kwargs):
+            loop.call_soon_threadsafe(ready.set)
+            assert resume.wait(6)
+            resumed.set()
+
+        sdk_client.meta.events.register_first("before-send.bedrock-runtime.Converse", pause)
+        call = asyncio.create_task(model.ainvoke("synthetic-cancel"))
+        try:
+            await asyncio.wait_for(ready.wait(), 3)
+            call.cancel()
+            await asyncio.wait({call}, timeout=3)
+            assert call.cancelled() and not resumed.is_set()
+        finally:
+            resume.set()
+        # 유일한 자리를 다시 얻기까지 기다려 SDK 스레드의 후속 훅과 정리가 끝났는지 본다.
+        async with asyncio.timeout(3), shared_limiter().request("other"):
+            assert resumed.is_set()
+
+    with closing(UsageLedger()) as meter, using(tracker):
+        tracker.meter = meter, uuid4()
+        asyncio.run(scenario())
+        assert meter.report(2)[0].total.requests == 0
+    send.assert_not_called()
+    assert tracker.summary() is None
+    with closing(sqlite3.connect(budget_path)) as db:
+        assert not db.execute("SELECT 1 FROM open_reservations").fetchone()
+        assert not db.execute("SELECT 1 FROM reservation_starts").fetchone()
+        assert not db.execute("SELECT 1 FROM daily_holds WHERE amount <> 0").fetchone()
+        assert not db.execute("SELECT 1 FROM spend WHERE amount <> 0").fetchone()
+    (attempt,) = [e for e in run_logs() if e["stage"] == "llm"]
+    assert attempt["status"] == "cancelled" and attempt["attempt"] == 0
+    assert attempt["cost_nano_usd"] == 0
 
 
 @asynccontextmanager
@@ -487,10 +710,11 @@ def test_first_sends_pass_retries_but_a_ready_retry_gets_every_fifth_turn():
     asyncio.run(scenario())
 
 
-def test_five_callers_all_send_before_the_first_retry(monkeypatch):
+def test_five_callers_share_cooldown_without_replaying_the_first(monkeypatch):
+    monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_CONCURRENCY", 1)
     monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_THROTTLE_DELAYS", (0.03,))
-    monkeypatch.setattr(throttling.random, "random", lambda: 0)
     order = []
+    throttled = ClientError({"ResponseMetadata": {"HTTPStatusCode": 429}}, "Converse")
 
     async def scenario():
         limiter = BedrockLimiter(interval=0.01, timeout=2)
@@ -498,7 +722,9 @@ def test_five_callers_all_send_before_the_first_retry(monkeypatch):
         async def send(user):
             order.append(user)
             if len(order) == 1:
-                raise ClientError({"ResponseMetadata": {"HTTPStatusCode": 429}}, "Converse")
+                raise throttled
+            until = limiter._models["chat"].cooldown_until
+            assert 0 < until <= asyncio.get_running_loop().time()
             return user
 
         async def call(user):
@@ -509,11 +735,12 @@ def test_five_callers_all_send_before_the_first_retry(monkeypatch):
             *(
                 throttling.retry_throttled(lambda user=user: call(user), (0.01,))
                 for user in range(5)
-            )
+            ),
+            return_exceptions=True,
         )
 
-    assert asyncio.run(scenario()) == [0, 1, 2, 3, 4]
-    assert order == [0, 1, 2, 3, 4, 0]
+    assert asyncio.run(scenario()) == [throttled, 1, 2, 3, 4]
+    assert order == [0, 1, 2, 3, 4]
 
 
 def test_idle_resets_backoff_but_not_an_unexpired_retry_after():
@@ -540,14 +767,10 @@ def test_idle_resets_backoff_but_not_an_unexpired_retry_after():
     asyncio.run(scenario())
 
 
-def test_retry_uses_remaining_budget_and_does_not_sleep_outside_the_queue(monkeypatch):
-    monkeypatch.setattr(throttling.random, "random", lambda: 0)
-    wait = AsyncMock()
-    monkeypatch.setattr(throttling, "sleep", wait)
-
+def test_independent_call_uses_remaining_budget_during_shared_cooldown():
     async def scenario():
         limiter = BedrockLimiter(interval=0, timeout=2)
-        budget = WaitBudget(waited=1.5)
+        first, other = WaitBudget(), WaitBudget(waited=1.5)
         send = AsyncMock(
             side_effect=ClientError({"ResponseMetadata": {"HTTPStatusCode": 429}}, "Converse")
         )
@@ -556,24 +779,27 @@ def test_retry_uses_remaining_budget_and_does_not_sleep_outside_the_queue(monkey
             async with limiter.request("chat") as start:
                 return await start(send())
 
-        # 개별 재시도는 0.01초 뒤 가능해도 공용 대기 1초가 남은 시간보다 길다.
-        with pytest.raises(throttling.BedrockRetryExhausted):
-            await throttling.retry_throttled(call, (0.01,), budget=budget)
-        assert budget.sent == 1
+        with pytest.raises(ClientError) as error:
+            await throttling.retry_throttled(call, (0.01,), budget=first)
+        assert error.value is send.side_effect
+        assert first.sent == 1 and first.retry_at == first.retry_jitter == 0
+        # 다른 판단의 남은 0.5초로는 공용 대기 1초를 감당할 수 없다.
+        with pytest.raises(BedrockQueueTimeout):
+            await throttling.retry_throttled(call, (0.01,), budget=other)
+        assert other.sent == 0 and not limiter._pending
         send.assert_awaited_once()
-        wait.assert_not_awaited()
 
     asyncio.run(scenario())
 
 
-def test_long_retry_after_distinguishes_failed_retry_from_zero_sends_in_sse(aws_client, run_logs):
+def test_long_retry_after_distinguishes_throttling_from_zero_sends_in_sse(aws_client, run_logs):
     converse = aws_client.return_value.converse
     converse.side_effect = ClientError(
         {"ResponseMetadata": {"HTTPStatusCode": 429, "HTTPHeaders": {"Retry-After": "120"}}},
         "Converse",
     )
     with local_client() as web:
-        for code in ("RETRY_EXHAUSTED", "QUEUE_TIMEOUT"):
+        for code in ("BEDROCK_THROTTLED", "QUEUE_TIMEOUT"):
             run = web.post("/runs", json={"mode": "bedrock", "message": "테스트"}).json()
             path = "/runs/" + run["run_id"]
             raw = web.get(path + "/events").text
@@ -587,9 +813,13 @@ def test_long_retry_after_distinguishes_failed_retry_from_zero_sends_in_sse(aws_
                 assert summary["bedrock_timing"]["sdk_response_ms"] == 0
             else:
                 assert summary["bedrock"]["total_requests"] == 1
+                assert summary["bedrock"]["retries"] == 0
+                assert summary["bedrock"].get("estimated_cost_usd") is None
                 assert summary["bedrock_timing"]["sdk_response_ms"] > 0
+                assert summary["bedrock_timing"]["retry_wait_ms"] == 0
     converse.assert_called_once()
     attempts = [e for e in run_logs() if e["stage"] == "llm"]
+    assert attempts[0].get("cost_nano_usd") is None
     assert [(e["attempt"], e["status"], e["error_code"]) for e in attempts] == [
         (1, "throttled", "BEDROCK_THROTTLED"),
         (0, "queue_timeout", "QUEUE_TIMEOUT"),
@@ -711,13 +941,14 @@ def test_missing_usage_never_shows_partial_total_or_cost():
     assert usage.standard_cost_usd is None
 
 
-def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(
-    aws_client, monkeypatch, caplog
-):
+def test_run_reports_only_the_browser_retry_in_sse_and_result(aws_client, monkeypatch, caplog):
     from app.interaction.computer_use import transport
     from tools.log_usage import aggregate
 
     caplog.set_level("INFO", logger="uvicorn.error.hearts")
+
+    # 브라우저가 자체적으로 재시도할 때도 앞선 429의 사용량은 확인되지 않은 채 남는다.
+    monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_THROTTLE_DELAYS", (0.1,))
 
     def tool(name, **args):
         block = {"toolUse": {"toolUseId": name, "name": name, "input": args}}
@@ -743,7 +974,6 @@ def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(
 
     client = aws_client.return_value
     client.converse.side_effect = [
-        ClientError({"Error": {"Code": "ThrottlingException"}}, "Converse"),
         tool("browser_use", target="https://example.com"),
         ClientError({"ResponseMetadata": {"HTTPStatusCode": 429}}, "Converse"),
         tool("NextStep", action="done"),
@@ -775,14 +1005,14 @@ def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(
     assert timing["retry_wait_ms"] > 0
     assert timing["sdk_response_ms"] > 0
     assert sum(timing.values()) <= summary["duration_ms"] + 0.01
-    assert (usage["agent_calls"], usage["browser_calls"], usage["retries"]) == (2, 1, 2)
-    assert usage["total_requests"] == client.converse.call_count == 5
+    assert (usage["agent_calls"], usage["browser_calls"], usage["retries"]) == (2, 1, 1)
+    assert usage["total_requests"] == client.converse.call_count == 4
     assert [(row["role"], row["requests"], row["retries"]) for row in usage["roles"]] == [
-        ("agent", 3, 1),
+        ("agent", 2, 0),
         ("browser_plan", 2, 1),
     ]
-    assert (usage["input_tokens"], usage["output_tokens"]) == (30, 15)
-    assert usage["estimated_cost_usd"] == 0.0000684
+    assert usage["input_tokens"] is usage["output_tokens"] is usage["estimated_cost_usd"] is None
+    assert (usage["roles"][0]["input_tokens"], usage["roles"][0]["output_tokens"]) == (20, 10)
     lines = [r.getMessage() for r in caplog.records if r.name == "uvicorn.error.hearts.events"]
     events = [json.loads(line) for line in lines]
     tool_id = next(e["call_id"] for e in events if e["stage"] == "tool")
@@ -797,6 +1027,7 @@ def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(
     browser = [e for e in events if e.get("role") == "browser_plan"]
     assert [e["attempt"] for e in browser] == [1, 2]
     assert browser[0]["call_id"] == browser[1]["call_id"]
+    assert "cost_nano_usd" not in browser[0] and browser[1]["cost_nano_usd"] == 18_400
     plans = {e["call_id"] for e in phases if e["stage"] == "plan"}
     assert {e["parent_call_id"] for e in browser} <= plans
     (metrics,) = [
@@ -807,13 +1038,14 @@ def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(
     assert metrics["parent_call_id"] == tool_id and metrics["run_id"] == run["run_id"]
     assert "example.com" not in "".join(lines)
     (totals,) = aggregate(lines)
-    assert totals["requests_by_role"] == {"agent": 3, "browser_plan": 2}
+    assert totals["requests_by_role"] == {"agent": 2, "browser_plan": 2}
     assert totals["requests"] == client.converse.call_count
+    assert totals["missing_usage"] == totals["missing_cost"] == 1
     for field in ("retries", "input_tokens", "output_tokens", "estimated_cost_usd"):
         assert totals[field] == usage[field]
     assert [(m["model_id"], m["requests"], m["estimated_cost_usd"]) for m in usage["models"]] == [
-        ("global.amazon.ergo-1.0", 3, 0.00005),
-        ("global.amazon.nova-2-lite-v1:0", 2, 0.0000184),
+        ("global.amazon.ergo-1.0", 2, 0.00005),
+        ("global.amazon.nova-2-lite-v1:0", 2, None),
     ]
 
 
@@ -997,7 +1229,10 @@ def test_bedrock_truncated_reply_is_not_completed(aws_client, capsys):
     assert "미완성 답변" not in output
 
 
-@pytest.mark.parametrize(("busy", "stop_reason"), [(True, "end_turn"), (False, "max_tokens")])
+@pytest.mark.parametrize(
+    ("busy", "stop_reason"),
+    [(None, "end_turn"), (None, "max_tokens"), ("Converse", None), ("ConverseStream", None)],
+)
 def test_voice_uses_v4_only_for_streamed_final_sentences(
     aws_client, sdk_session, monkeypatch, elevenlabs, busy, stop_reason
 ):
@@ -1014,17 +1249,13 @@ def test_voice_uses_v4_only_for_streamed_final_sentences(
     first["output"]["message"]["content"].insert(0, {"text": "내부 조회 문구."})
     decisions = iter([first, response({"text": "READY"}, "end_turn")])
     requests = []
-    wait = AsyncMock()
-    monkeypatch.setattr(throttling, "sleep", wait)
-    rejected = set()
 
     def intercept(model, params, **kwargs):
         body = json.loads(params["body"])
-        # 이미 조회한 자료가 있는 판단과 첫 스트림 요청만 한 번씩 거절한다.
-        if busy and requests and model.name not in rejected:
-            rejected.add(model.name)
-            raise ClientError({"Error": {"Code": "ThrottlingException"}}, model.name)
         requests.append((model.name, body))
+        # 도구 조회 후의 판단과 첫 스트림을 각각 거절한다. 재호출도 횟수에 포함한다.
+        if busy == model.name and len(requests) > 1:
+            raise ClientError({"Error": {"Code": "ThrottlingException"}}, model.name)
         if model.name == "Converse":
             reply = next(decisions)
         elif model.name == "ConverseStream":
@@ -1070,6 +1301,23 @@ def test_voice_uses_v4_only_for_streamed_final_sentences(
         raw = client.get(path + "/events").text
         assert client.get(path + "/events").text == raw
         result = client.get(path).json()
+    usage = result["summary"]["bedrock"]
+    assert usage["retries"] == 0
+    assert usage["total_requests"] == len(requests)
+    assert result["summary"]["tool_calls"] == 1
+    assert len(result["lookups"]) == 1
+    assert "내부 조회 문구" not in raw and "READY" not in raw
+    if busy:
+        expected = ["Converse", "Converse"]
+        if busy == "ConverseStream":
+            expected.append("ConverseStream")
+        assert [name for name, _ in requests] == expected
+        assert result["status"] == "failed"
+        assert result["summary"]["failure_code"] == "BEDROCK_THROTTLED"
+        assert usage.get("estimated_cost_usd") is None
+        assert "event: audio\n" not in raw
+        elevenlabs.assert_not_awaited()
+        return
     notice = "\n\n(답변 길이 제한으로 여기까지 표시했어요.)" if stop_reason == "max_tokens" else ""
     assert result["message"] == "화요일 오전 10시입니다. 팀 회의예요!" + notice
     assert "미완성" not in raw and result["status"] == "completed"
@@ -1077,17 +1325,9 @@ def test_voice_uses_v4_only_for_streamed_final_sentences(
     assert result["summary"]["model_calls"] == 3
     assert result["summary"]["input_tokens"] == 32
     assert result["summary"]["output_tokens"] == 14
-    usage = result["summary"]["bedrock"]
     assert usage["agent_calls"] == 3 and usage["browser_calls"] == 0
-    assert usage["retries"] == (2 if busy else 0)
-    assert usage["total_requests"] == 3 + usage["retries"]
     assert (usage["input_tokens"], usage["output_tokens"]) == (32, 14)
-    assert result["summary"]["tool_calls"] == 1
-    assert len(result["lookups"]) == 1
-    wait.assert_not_awaited()
-    assert rejected == ({"Converse", "ConverseStream"} if busy else set())
     assert "model_failed" not in raw
-    assert "내부 조회 문구" not in raw and "READY" not in raw
     assert [name for name, _ in requests] == [
         "Converse",
         "Converse",

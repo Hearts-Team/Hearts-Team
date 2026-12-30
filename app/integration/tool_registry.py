@@ -3,7 +3,6 @@
 import asyncio
 import hashlib
 import json
-import logging
 import math
 import re
 from collections import Counter
@@ -13,15 +12,13 @@ from itertools import zip_longest
 from pathlib import Path
 from typing import Literal
 
-from botocore.exceptions import BotoCoreError, ClientError
-
+from app.contracts.tool_embedding import ToolTopic
 from app.integration.connectors import titan
 
 CATALOG = Path(__file__).with_name("catalog")
 VECTORS = CATALOG / "titan-v2-512.jsonl"
 TOP_K = 3
 Mode = Literal["keyword", "titan", "hybrid"]
-logger = logging.getLogger(__name__)
 _SOCIAL = re.compile(
     r"(안녕|안녕하세요|안녕하십니까|하이|ㅎㅇ|반가워요?|고마워요?|감사합니다|감사|ㄱㅅ|"
     r"hi|hello|thanks|thank you|ㅋㅋ+|ㅎㅎ+)[.!?~…ㅋㅎ\s]*",
@@ -160,38 +157,57 @@ def merge_candidates(keyword: list[Match], semantic: list[Match]) -> list[Match]
     return list(unique.values())
 
 
-async def _semantic(query: str, names: set[str], *, fallback: bool) -> list[Match]:
-    try:
-        async with asyncio.timeout(2):
-            vector, _ = await titan.embed(query[:1000])
-            return await asyncio.to_thread(rank, query, names, mode="titan", vector=vector)
-    except (
-        BotoCoreError,
-        ClientError,
-        TimeoutError,
-        ValueError,
-        OSError,
-        KeyError,
-        TypeError,
-    ) as exc:
-        if not fallback:
-            raise
-        logger.warning("Titan 검색 실패, 키워드 후보만 사용 (%s)", type(exc).__name__)
-        return []
+# 업무 전체가 일치할 때만 고정된 공개 분류를 사용한다. 문장 일부를 떼거나 원문을 자르지 않는다.
+_PUBLIC_TASKS = {
+    "시외버스 시간표": ToolTopic.INTERCITY,
+    "시외버스 시간표 알려줘": ToolTopic.INTERCITY,
+    "intercity bus timetable": ToolTopic.INTERCITY,
+    "고속버스 시간표": ToolTopic.EXPRESS,
+    "고속버스 시간표 알려줘": ToolTopic.EXPRESS,
+    "express bus timetable": ToolTopic.EXPRESS,
+    "인천공항 주차 현황": ToolTopic.PARKING,
+    "인천공항 주차 현황 알려줘": ToolTopic.PARKING,
+    "icn parking availability": ToolTopic.PARKING,
+}
+_CATEGORY = {
+    ToolTopic.INTERCITY: "교통",
+    ToolTopic.EXPRESS: "교통",
+    ToolTopic.PARKING: "공항",
+}
+
+
+def public_topic(query: str) -> ToolTopic | None:
+    """등록한 문구만 해석한다. 출처나 송신 권한은 이 결과로 추론하지 않는다."""
+    return _PUBLIC_TASKS.get(query.strip(" ").lower())
+
+
+def _local_terms(query: str) -> str:
+    """카탈로그의 표현과 다른 일상어를 내부 검색에서만 보완한다."""
+    words = []
+    if "캐리어" in query or "수화물" in query:
+        words.append("수하물")
+    if re.search(r"[0-9]번\s*버스", query):
+        words.append("시내버스 노선")
+    return " ".join(words)
 
 
 async def retrieve(query: str, names: set[str], *, mode: Mode = "hybrid") -> list[Match]:
-    if skip_search(query) or not (names & catalog().keys()):
+    """실행 경로는 로컬 검색만 쓴다. 저장 벡터의 비교는 rank로 따로 한다."""
+    available = names & catalog().keys()
+    if skip_search(query) or not available or mode == "titan":
         return []
-    if mode == "keyword":
-        return rank(query, names)
-    if mode == "titan":
-        return await _semantic(query, names, fallback=False)
-    if mode != "hybrid":
+    if mode not in ("keyword", "hybrid"):
         raise ValueError("잘못된 검색 방식")
-
-    keyword, semantic = await asyncio.gather(
-        asyncio.to_thread(rank, query, names, mode="keyword"),
-        _semantic(query, names, fallback=True),
-    )
-    return merge_candidates(keyword, semantic)
+    keyword = await asyncio.to_thread(rank, query, available)
+    if mode == "keyword":
+        return keyword
+    topic = public_topic(query)
+    if topic is None:
+        if extra := _local_terms(query):
+            return merge_candidates(keyword, await asyncio.to_thread(rank, extra, available))
+        return keyword
+    category = _CATEGORY[topic]
+    eligible = {name for name in available if catalog()[name]["category"] == category}
+    if not eligible or any(m.tool["name"] in eligible for m in keyword):
+        return keyword
+    return merge_candidates(keyword, await asyncio.to_thread(rank, topic.value, eligible))

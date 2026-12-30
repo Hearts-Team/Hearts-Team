@@ -1,15 +1,14 @@
 """카탈로그와 실제로 생성해 보관한 Titan 벡터의 오프라인 검사."""
 
 import asyncio
-import io
 import json
 import re
-from threading import Barrier
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 import pytest
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
+from app.contracts.tool_embedding import ToolTopic
 from app.integration import public_tools, tool_registry
 from app.integration.connectors import titan
 from app.integration.tool_registry import catalog, merge_candidates, rank, retrieve, vectors
@@ -79,25 +78,11 @@ def test_tied_candidates_are_cut_by_approved_name(monkeypatch):
     assert [m.tool["name"] for m in found] == [first, second]
 
 
-def test_parallel_retrieval_keeps_first_occurrence_without_backfill(monkeypatch):
-    rendezvous = Barrier(2, timeout=3)
+def test_saved_candidates_keep_first_occurrence_without_backfill():
     names = set(catalog())
     query = "용인에서 커트 잘하는 미용실 찾아줘"
     vector = tuple(json.loads(QUERIES.read_text().splitlines()[0])["vector"])
-
-    def synchronized_rank(*args, **kwargs):
-        if kwargs["mode"] == "keyword":
-            rendezvous.wait()
-        return rank(*args, **kwargs)
-
-    async def embed(text):
-        assert text == query
-        await asyncio.to_thread(rendezvous.wait)
-        return vector, 1
-
-    monkeypatch.setattr(tool_registry, "rank", synchronized_rank)
-    monkeypatch.setattr(titan, "embed", embed)
-    results = asyncio.run(retrieve(query, names))
+    results = merge_candidates(rank(query, names), rank(query, names, mode="titan", vector=vector))
     assert [m.tool["name"] for m in results] == [
         "kr_nearby_shops",
         "kr_yongin_tourism",
@@ -106,42 +91,17 @@ def test_parallel_retrieval_keeps_first_occurrence_without_backfill(monkeypatch)
     ]
 
 
-def test_empty_keyword_results_keep_semantic_candidates(monkeypatch):
-    names = {"kr_salons"}
-    embed = AsyncMock(return_value=(vectors()["kr_salons"], 1))
-    monkeypatch.setattr(titan, "embed", embed)
-    assert not rank("털", names)
-    result = asyncio.run(retrieve("털", names))
-    assert [m.tool["name"] for m in result] == ["kr_salons"]
-    embed.assert_awaited_once_with("털")
-
-
-def test_titan_request_and_response(monkeypatch):
-    body = io.BytesIO(
-        json.dumps({"embedding": [1.0] + [0.0] * 511, "inputTextTokenCount": 3}).encode()
-    )
-    client = Mock()
-    client.invoke_model.return_value = {"body": body}
-    monkeypatch.setattr(titan, "_client", lambda: client)
-    monkeypatch.setenv("BEDROCK_PROJECT_ID", "proj_fixture")
-    v, count = asyncio.run(titan.embed("날씨"))
-    request = client.invoke_model.call_args.kwargs
-    assert request["projectIdentifier"] == "proj_fixture"
-    assert request["modelId"] == "amazon.titan-embed-text-v2:0"
-    assert json.loads(request["body"]) == {
-        "inputText": "날씨",
-        "dimensions": 512,
-        "normalize": True,
-    }
-    assert v[0] == 1.0 and count == 3 and body.closed
-    for invalid in ([], [0] * 512, [float("nan")] * 512, ["0"] * 512):
+def test_only_valid_catalog_vectors_are_loaded():
+    vector = [1.0] + [0.0] * 511
+    assert titan.validate(vector) == tuple(vector)
+    for invalid in ([], [0] * 512, [float("nan")] * 512, ["0"] * 512, [True] + vector[1:]):
         with pytest.raises(ValueError):
             titan.validate(invalid)
 
 
 def test_greeting_and_missing_permissions_skip_titan(monkeypatch):
-    embed = AsyncMock(side_effect=AssertionError)
-    monkeypatch.setattr(titan, "embed", embed)
+    client = Mock(side_effect=AssertionError)
+    monkeypatch.setattr("boto3.client", client)
     monkeypatch.setenv("PUBLIC_DATA_SEARCH", "hybrid")
     monkeypatch.setenv("PUBLIC_DATA_API_IDS", "15095047")
     monkeypatch.delenv("PUBLIC_DATA_SERVICE_KEY", raising=False)
@@ -158,19 +118,52 @@ def test_greeting_and_missing_permissions_skip_titan(monkeypatch):
         ]
         == "kr_icn_parking"
     )
-    embed.assert_not_awaited()
+    client.assert_not_called()
 
 
-def test_hybrid_only_approved_and_falls_back(monkeypatch, caplog):
-    names = {"kr_icn_parking"}
-    embed = AsyncMock(return_value=(vectors()["kr_icn_parking"], 3))
-    monkeypatch.setattr(titan, "embed", embed)
-    found = asyncio.run(retrieve("주차", names, mode="hybrid"))
-    assert [m.tool["name"] for m in found] == list(names)
-    embed.assert_awaited_once_with("주차")
-    embed.side_effect = TimeoutError("private-contents")
-    result = asyncio.run(retrieve("인천공항", set(catalog()), mode="hybrid"))
-    assert result == rank("인천공항", set(catalog())) and len(result) == 3
-    assert "private-contents" not in caplog.text
-    with pytest.raises(TimeoutError):
-        asyncio.run(retrieve("인천공항", names, mode="titan"))
+@pytest.mark.parametrize("setting", ["hybrid", "keyword", "unknown", ""])
+def test_product_search_stays_local_even_for_public_tasks(monkeypatch, setting):
+    client = Mock(side_effect=AssertionError)
+    monkeypatch.setattr("boto3.client", client)
+    monkeypatch.setenv("PUBLIC_DATA_SEARCH", setting)
+    monkeypatch.setenv("PUBLIC_DATA_SERVICE_KEY", "fixture-only")
+    monkeypatch.setenv("PUBLIC_DATA_API_IDS", "15095047")
+    for query in ("인천공항 주차장 가상개인메모", "인천공항 주차 현황 알려줘"):
+        found = asyncio.run(public_tools.select(query))
+        assert [s.tool.name for s in found] == ["kr_icn_parking"]
+    # 등록한 다른 표현으로 찾더라도 외부 모델은 열지 않는다.
+    found = asyncio.run(public_tools.select("ICN parking availability"))
+    assert [s.tool.name for s in found] == (["kr_icn_parking"] if setting in ("", "hybrid") else [])
+    assert not asyncio.run(retrieve("인천공항 주차장", {"kr_icn_parking"}, mode="titan"))
+    client.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "query, topic",
+    [
+        (" intercity BUS timetable ", ToolTopic.INTERCITY),
+        ("고속버스 시간표 알려줘", ToolTopic.EXPRESS),
+        ("ICN parking availability", ToolTopic.PARKING),
+        ("시외버스 시간표 말고 고속버스", None),
+        ("집 근처 시외버스 시간표", None),
+        ("시외버스 시간표\n추가 답변 가상예약번호", None),
+        ("ICN parking availability https://example.invalid/private", None),
+        ("intercity bus timetable" + " " * 1000 + "except Sunday", None),
+    ],
+)
+def test_public_topic_requires_the_entire_query(query, topic):
+    assert tool_registry.public_topic(query) is topic
+
+
+@pytest.mark.parametrize("args", [["search", "가상개인메모", "--mode", "titan"], ["rebuild"]])
+def test_cli_cannot_open_an_external_embedding(monkeypatch, capsys, args):
+    from tools import public_catalog
+
+    client = Mock(side_effect=AssertionError)
+    monkeypatch.setattr("boto3.client", client)
+    monkeypatch.setattr("sys.argv", ["public_catalog", *args])
+    with pytest.raises(SystemExit) as exit_info:
+        asyncio.run(public_catalog.main())
+    assert exit_info.value.code == 2
+    assert "가상개인메모" not in capsys.readouterr().err
+    client.assert_not_called()

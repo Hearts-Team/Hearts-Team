@@ -16,6 +16,7 @@ from .config import (
     openai_api_key,
     openai_model_id,
 )
+from .send_guard import check_bedrock_send, check_openai_send
 from .usage import register_stream, transmission
 
 
@@ -34,7 +35,7 @@ class _LimitedModel:
             if message.name == "web_search":
                 kwargs.setdefault("max_tokens", SEARCH_ANSWER_MAX_TOKENS)
                 break
-        async with transmission(self, messages, kwargs) as (wait, usage):
+        async with transmission(self, messages, kwargs, guarded_sdk=True) as (wait, usage):
             generate = super()._agenerate
 
             async def receive():
@@ -49,7 +50,7 @@ class _LimitedModel:
         return register_stream(self._read_stream(messages, stop, run_manager, kwargs))
 
     async def _read_stream(self, messages, stop, run_manager, kwargs):
-        async with transmission(self, messages, kwargs) as (wait, usage):
+        async with transmission(self, messages, kwargs, guarded_sdk=True) as (wait, usage):
             # OpenAI는 Responses만 사용한다. 중간 반복기 대신 HTTP 응답을 소유한 반복기를 닫는다.
             stream = self._astream_responses if isinstance(self, ChatOpenAI) else super()._astream
             chunks = stream(messages, stop=stop, run_manager=run_manager, **kwargs)
@@ -98,16 +99,12 @@ class _LimitedOpenAI(_LimitedModel, ChatOpenAI):
 
 
 def create_openai_model(*, model_id: str | None = None, api_key: str | None = None) -> ChatOpenAI:
-    """별도 키를 주면 실행 환경의 프록시를 쓰지 않는다. SDK의 중복 재시도는 끈다."""
-    transport = {}
-    if api_key is not None:
-        transport["http_async_client"] = DefaultAsyncHttpxClient(
-            trust_env=False, follow_redirects=False
-        )
+    """Gateway의 한 시도가 환경 프록시나 리다이렉트로 다시 전송되지 않게 한다."""
     model = _LimitedOpenAI(
         model=model_id or openai_model_id(),
         api_key=openai_api_key() if api_key is None else api_key,
-        **transport,
+        openai_proxy=None,
+        http_async_client=DefaultAsyncHttpxClient(trust_env=False, follow_redirects=False),
         base_url="https://api.openai.com/v1",
         use_responses_api=True,
         output_version="responses/v1",
@@ -118,7 +115,10 @@ def create_openai_model(*, model_id: str | None = None, api_key: str | None = No
         max_retries=0,
         timeout=60,
     )
-    # LangChain이 구성한 프록시·연결 설정은 그대로 두고 응답 수명만 관찰한다.
+    before = model.root_async_client._client.event_hooks["request"]
+    if check_openai_send not in before:
+        before.append(check_openai_send)
+    # 응답을 받은 뒤 취소되더라도 해당 응답의 사용량만 대조한다.
     hooks = model.root_async_client._client.event_hooks["response"]
     if track_http_response not in hooks:
         hooks.append(track_http_response)
@@ -139,6 +139,7 @@ def create_bedrock_model(
             connect_timeout=settings.connect_timeout,
             read_timeout=settings.read_timeout,
             retries={"total_max_attempts": settings.total_max_attempts},
+            proxies={},
         ),
     )
 
@@ -151,4 +152,7 @@ def create_bedrock_model(
         model.client.meta.events.register(
             f"provide-client-params.bedrock-runtime.{operation}", set_project
         )
+    model.client.meta.events.register_last(
+        "before-send", check_bedrock_send, unique_id="hearts-model-send"
+    )
     return model
