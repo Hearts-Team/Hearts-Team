@@ -1,3 +1,9 @@
+---
+scope: Hearts server development and verification
+authority: Project workflow. Use code and observed results for current behavior.
+decided: 2026-12-31
+---
+
 # Hearts 개발 안내
 
 - 담당 영역은 README.md, 디렉터리 경계는 docs/architecture.md를 확인한다.
@@ -10,6 +16,8 @@
 ## Hearts autonomy and verification
 
 - Hearts observes the environment, chooses the next action, acts, and checks the result. Keep safety checks. Do not script the expected route or act in place of Hearts to pass a test.
+- For Mobile Use and Browser Use, give the model general operating rules, then a relevant task or domain Skill, then a detailed playbook for the current app or site. Keep the user's goal and corrections separate. Guidance cannot grant permission, supply evidence, or decide completion.
+- Change the narrowest layer that explains a failure. Verify the model input and the next observation. Report action success and task success separately. See [how to maintain guidance](docs/agent-use-validation.md#판단에-필요한-지식).
 - Within the approved scope, the development agent runs the actual service path, watches the same live execution, and makes it visible to the user. Diagnose failures, fix the cause, and repeat the check. Do not ask the user to run routine retries or relay results.
 - Logs, fixtures, and Replay help diagnose faults. They do not prove live behavior. If you cannot observe the real execution, report the unverified step and the blocker. Pass these rules to subagents.
 - Before verifying Mobile Use or Browser Use, read [the shared criteria](docs/agent-use-validation.md) and the relevant [device](docs/mobile-use-v2.md) or [worker](docs/browser-use-v2.md) procedure.

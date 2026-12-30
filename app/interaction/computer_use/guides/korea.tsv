@@ -1,10 +1,10 @@
 id	scopes	terms	hint
 naver/search	naver.com www.naver.com search.naver.com m.search.naver.com	*	통합검색 결과에서 검색어를 확인하고 광고를 제외한다. 기관 이름과 도메인이 맞는 공식 링크를 열어 원문 날짜와 본문을 확인한다. ‘새 창 열림’은 링크 설명이다.
-naver-shopping/price	shopping.naver.com search.shopping.naver.com smartstore.naver.com brand.naver.com	가격 최저가 쇼핑 상품 비교 배송 검색 찾아 재고 price	같은 모델·옵션·수량의 판매처만 묶는다. 배송비와 쿠폰 조건이 확인될 때만 총액으로 비교한다. 오류 화면은 상품 목록으로 쓰지 않는다.
-coupang/compare	coupang.com www.coupang.com m.coupang.com	가격 최저가 상품 로켓 배송 와우 비교 검색 찾아 재고 price	검색 목록과 상세의 판매자·옵션·묶음 수를 맞춘다. 와우 전용가와 일반가, 로켓배송과 판매자 배송을 구분한다. 접근 제한 시 확인을 중단한다.
+naver-shopping/price	shopping.naver.com search.shopping.naver.com smartstore.naver.com brand.naver.com	가격 최저가 쇼핑 상품 비교 배송 검색 찾아 재고 price	검색 카드에 여러 쇼핑몰의 최저가만 보이면 가격비교 링크가 판매처별 조건을 확인할 후보이다. 판매처 목록이 보이면 같은 모델·옵션·수량의 판매가와 배송비를 맞춘다. 쿠폰 조건이나 배송비가 불명확하면 총액 순위를 매기지 않는다. 점검 화면은 결과가 아니다.
+coupang/compare	coupang.com www.coupang.com m.coupang.com	가격 최저가 상품 로켓 배송 와우 비교 검색 찾아 재고 price	검색 카드에 개당 가격만 보이면 상품명 링크가 묶음 가격을 확인할 후보이다. 상세에서 선택된 용량·묶음 수와 판매자가 목록과 맞는지 본다. 와우 전용가와 일반가, 로켓배송과 판매자 배송을 구분한다. 접근 제한 화면은 품절의 근거가 아니다.
 danawa/price	danawa.com www.danawa.com search.danawa.com prod.danawa.com	가격 최저가 비교 상품 모델 검색 찾아 배송 재고 price	정확한 모델명과 용량을 확인한다. ‘낮은가격순’과 ‘배송비포함’의 적용 상태를 따로 읽고 단위가격과 구매 총액을 구분한다.
 naver-map/place	map.naver.com m.place.naver.com pcmap.place.naver.com	장소 지점 주소 식당 맛집 카페 가게 영업 휴무 매장 근처 위치 상호 place	지역과 상호로 검색한 뒤 장소 목록에서 지점명과 도로명 주소를 대조한다. 목록 프레임이 제한되거나 읽히지 않으면 제목만으로 영업 여부나 결과 수를 확정하지 않는다.
-naver-map/route	map.naver.com	길찾기 가는법 가는길 경로 소요시간 환승 대중교통 도보 자동차 자전거 route directions	길찾기에서 출발지와 도착지 순서, 대중교통·자동차·도보·자전거 중 선택된 수단을 확인한다. 서버 위치를 쓰지 않는다. 실제 경로가 보여야 시간과 환승을 비교할 수 있다.
+naver-map/route	map.naver.com	길찾기 가는법 가는길 경로 소요시간 환승 대중교통 도보 자동차 자전거 route directions	길찾기 자동완성에 동명 장소가 뜨면 요청 지역·지점과 일치하는 후보가 하나일 때만 고른다. 서버 위치는 쓰지 않는다. 출발·도착 순서와 선택된 교통수단이 요청과 맞는지 다시 읽는다. 경로 카드가 없으면 지도나 장소 목록만으로 소요시간·환승을 추정하지 않는다.
 kakao-map/place	map.kakao.com m.map.kakao.com place.map.kakao.com	장소 지점 주소 식당 맛집 카페 영업 근처 가게 위치 상호 place	지도 검색에서 ‘장소’와 ‘주소’ 결과를 구분한다. 지점명과 지역을 대조한다. ‘검색 결과가 없어요’는 이번 조회에 한정하며 실제 장소가 없다는 근거가 되지 않는다.
 kakao-map/route	map.kakao.com	길찾기 경유지 가는법 가는길 경로 소요시간 환승 대중교통 버스 도보 자동차 자전거 route directions	길찾기에서 ‘출발지 입력’과 ‘도착지 입력’을 구분한다. 경유지 추가 및 출발·도착 순서 바꾸기로 조건이 달라질 수 있다. 실제 경로가 없으면 거리나 소요 시간을 추정하지 않는다.
 korail/timetable	korail.com www.korail.com	기차 열차 코레일 승차권 시간 좌석 운임 요금 예매 ktx itx train	열차조회에서 날짜·출발 시각·두 역·인원을 확인한 뒤 직통과 열차 종류를 대조한다. 해당 스케줄에 열차가 없다는 표시는 매진이나 종일 운휴를 의미하지 않는다. 예매 전 중단한다.
