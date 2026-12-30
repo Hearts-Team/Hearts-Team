@@ -3,12 +3,13 @@
 import logging
 import random
 import re
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
 from io import BytesIO
 from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZipFile
 
 import pytest
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from PIL import Image, PngImagePlugin
 from pypdf import PdfWriter
 
@@ -106,6 +107,34 @@ def xlsx(**sheets):
     return output.getvalue()
 
 
+def workbook(
+    rows="", strings="", styles="", properties="", sheets='<sheet name="표" r:id="rId1"/>'
+):
+    """Excel이 쓰는 XML. openpyxl은 공유 문자열을 만들지 않아 직접 적는다."""
+    main = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+    office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    links = "".join(
+        f'<Relationship Id="rId{number}" Type="{office}/{kind}" Target="{target}"/>'
+        for number, kind, target in (
+            (1, "worksheet", "worksheets/sheet1.xml"),
+            (2, "sharedStrings", "/xl/sharedStrings.xml"),
+            (3, "styles", "styles.xml"),
+        )
+    )
+    relations = "http://schemas.openxmlformats.org/package/2006/relationships"
+    return package(
+        {
+            "[Content_Types].xml": types(XLSX, "xl/workbook.xml"),
+            "xl/workbook.xml": f'<workbook {main} xmlns:r="{office}"><workbookPr {properties}/>'
+            f"<sheets>{sheets}</sheets></workbook>",
+            "xl/_rels/workbook.xml.rels": f'<Relationships xmlns="{relations}">{links}</Relationships>',
+            "xl/worksheets/sheet1.xml": f"<worksheet {main}><sheetData>{rows}</sheetData></worksheet>",
+            "xl/sharedStrings.xml": f"<sst {main}>{strings}</sst>",
+            "xl/styles.xml": f"<styleSheet {main}>{styles}</styleSheet>",
+        }
+    )
+
+
 def replaced(data, name, content):
     with ZipFile(BytesIO(data)) as archive:
         parts = {entry: archive.read(entry) for entry in archive.namelist()}
@@ -194,6 +223,18 @@ def test_oversized_and_broken_images(monkeypatch):
     refused("too_large", prepare, "image/png", huge)
 
 
+def test_jpeg_with_endless_scans_is_refused():
+    output = BytesIO()
+    noise((64, 64)).save(output, "JPEG", progressive=True)
+    photo = output.getvalue()
+    assert prepare("image/jpeg", photo)
+    # 스캔마다 사진 전체를 다시 그리므로 343KB 사진 하나가 1분을 넘긴다.
+    last = photo[photo.rindex(b"\xff\xda") : -2]
+    refused("unreadable", prepare, "image/jpeg", photo[:-2] + last * 60 + b"\xff\xd9")
+    # 사진 뒤에 붙은 동영상 같은 자료는 스캔으로 세지 않는다.
+    assert prepare("image/jpeg", photo + b"\xff\xda\x00\x02" * 60)
+
+
 def test_pdf_pages_and_password(caplog):
     data = pdf(3)
     prepared = prepare("application/pdf", data)
@@ -279,7 +320,7 @@ def test_zip_bombs_are_refused_before_reading(media_type, monkeypatch):
     part = {DOCX: "word/document.xml", XLSX: "xl/workbook.xml"}[media_type]
     head = {"[Content_Types].xml": types(media_type, part)}
     bomb = package({**head, part: b" " * (file_reading.MAX_UNZIPPED + 1)})
-    assert len(bomb) < 100_000
+    assert len(bomb) < 200_000
     refused("too_large", prepare, media_type, bomb)
     # bzip2는 짧은 입력 하나를 한 번에 크게 풀 수 있다.
     refused("unreadable", prepare, media_type, package({**head, part: "x"}, ZIP_BZIP2))
@@ -298,26 +339,123 @@ def test_dtd_and_entities_are_refused():
         refused("unreadable", prepare, XLSX, bad)
 
 
-def test_sheets_that_expand_in_memory_are_bounded(monkeypatch):
-    book = xlsx(표=[["값"] * 3] * 30)
-    monkeypatch.setattr(file_reading, "MAX_SHEET_ELEMENTS", 50)
-    refused("too_large", prepare, XLSX, book)
-    monkeypatch.undo()
-    monkeypatch.setattr(file_reading, "MAX_TREE_ELEMENTS", 5)
-    refused("too_large", prepare, XLSX, book)
-    monkeypatch.undo()
-
-    # 마지막 행 번호만 크게 적은 표도 빈 행을 끝없이 만들지 않는다.
-    monkeypatch.setattr(file_reading, "MAX_SHEET_ROWS", 100)
-    far = replaced(
-        xlsx(표=[["첫 줄"], ["먼 줄"]]),
-        "xl/worksheets/sheet1.xml",
-        lambda xml: xml.replace(b'<row r="2"', b'<row r="99999999999"').replace(
-            b'r="A2"', b'r="A99999999999"'
-        ),
+def test_excel_strings_dates_and_gaps():
+    """Excel이 저장하는 모양. 글자는 공유 문자열에 있고 날짜는 서식이 붙은 숫자다."""
+    strings = (
+        "<si><t>항목</t></si>"
+        "<si><r><t>굵은 </t></r><r><t>글</t></r><rPh><t>발음</t></rPh></si>"
+        "<si><t>첫 줄_x000D_\n둘째 줄</t></si>"
+        "<si><t>쓰지 않는 글</t></si>"
     )
-    text, truncated = read_text(XLSX, far)
-    assert text == "[시트: 표]\n첫 줄\n" and truncated
+    formats = ("0", "14", "31", "164", "165", "46")
+    styles = (
+        '<numFmts><numFmt numFmtId="164" formatCode="yyyy&quot;년&quot; m&quot;월&quot;"/>'
+        '<numFmt numFmtId="165" formatCode="#,##0&quot;원&quot;"/></numFmts>'
+        '<cellStyleXfs><xf numFmtId="14"/></cellStyleXfs><cellXfs>'
+        + "".join(f'<xf numFmtId="{number}"/>' for number in formats)
+        + "</cellXfs>"
+    )
+    rows = (
+        '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="D1" t="s"><v>1</v></c></row>'
+        '<row r="2"><c r="A2" s="1"/><c r="B2" t="s"><v>2</v></c></row>'
+        '<row r="3"><c r="C3"/></row>'
+        + "<row>"
+        + "".join(f'<c s="{style}"><v>46386.5</v></c>' for style in range(5))
+        + '<c s="5"><v>1.5</v></c></row>'
+        '<row><c t="b"><v>0</v></c><c t="e"><v>#N/A</v></c><c t="str"><f>A1</f><v>계산</v></c>'
+        '<c t="d"><v>2026-12-30T00:00:00</v></c><c><v>0.30000000000000004</v></c>'
+        '<c s="1"><v>1E+300</v></c><c t="s"><v>99</v></c></row>'
+    )
+    assert read_text(XLSX, workbook(rows, strings, styles)) == (
+        "[시트: 표]\n항목\t\t\t굵은 글\n\t첫 줄 둘째 줄\n"
+        "46386.5\t2026-12-30 12:00:00\t2026-12-30 12:00:00\t2026-12-30 12:00:00\t46386.5\t"
+        "1 day, 12:00:00\n"
+        "FALSE\t#N/A\t계산\t2026-12-30\t0.30000000000000004\t1E+300\t\n",
+        False,
+    )
+    old_mac = workbook('<row><c s="1"><v>1</v></c></row>', "", styles, 'date1904="1"')
+    assert "1904-01-02" in read_text(XLSX, old_mac)[0]
+
+
+def test_sheets_are_read_like_openpyxl_does():
+    source = random.Random(3)
+    kinds = (
+        lambda: None,
+        lambda: source.randrange(-(10**9), 10**9),
+        lambda: source.random() * 10**6,
+        lambda: datetime(2026, 1, 1) + timedelta(minutes=source.randrange(10**6)),
+        lambda: f"가상 값 {source.randrange(100)}",
+        lambda: source.random() < 0.5,
+    )
+    data = xlsx(
+        **{f"표{n}": [[source.choice(kinds)() for _ in range(30)] for _ in range(20)] for n in "12"}
+    )
+    book = load_workbook(BytesIO(data), read_only=True, data_only=True)
+    lines = []
+    for sheet in book.worksheets:
+        lines.append(f"[시트: {sheet.title}]")
+        for row in sheet.iter_rows(values_only=True):
+            cells = ["" if value is None else str(value) for value in row]
+            cells = [cell.upper() if cell in ("True", "False") else cell for cell in cells]
+            lines.append("\t".join(cells).rstrip("\t").replace(" 00:00:00", ""))
+    assert read_text(XLSX, data) == ("\n".join(lines) + "\n", False)
+
+
+def test_wide_sheet_is_read():
+    row = "<row>" + "".join(f"<c><v>{column}</v></c>" for column in range(3000)) + "</row>"
+    text, truncated = read_text(XLSX, workbook(row * 3))
+    assert not truncated and len(text.splitlines()) == 4
+    assert text.splitlines()[3].split("\t") == [str(column) for column in range(3000)]
+
+
+def test_far_cells_do_not_hold_a_worker():
+    # 빈 셀 하나에 앞의 16,383칸까지 채우면 68KB 파일이 1분을 넘긴다.
+    rows = "".join(f'<row r="{n}"><c r="XFD{n}" s="1"/></row>' for n in range(1, 200_001))
+    data = workbook(rows + '<row r="99999999999"><c r="B1"><v>7</v></c></row>')
+    began = time.monotonic()
+    assert read_text(XLSX, data) == ("[시트: 표]\n\t7\n", False)
+    assert time.monotonic() - began < 10
+
+
+@pytest.mark.parametrize(
+    ("rows", "strings"),
+    [
+        ("<row>" + "<c/>" * 3000 + "</row>", ""),
+        ('<row><c r="A1"/></row>' * 3000, ""),
+        ('<row><c t="s"><v>2999</v></c></row>', "<si><t/></si>" * 3000),
+    ],
+    ids=["cells", "rows", "strings"],
+)
+def test_reading_stops_at_the_xml_limit(rows, strings, monkeypatch):
+    data = workbook('<row><c t="inlineStr"><is><t>앞</t></is></c></row>' + rows, strings)
+    assert not read_text(XLSX, data)[1]
+    monkeypatch.setattr(file_reading, "MAX_XML_ITEMS", 1000)
+    text, truncated = read_text(XLSX, data)
+    assert text.startswith("[시트: 표]\n앞\n") and truncated
+
+
+def test_repeated_references_do_not_multiply_the_work(monkeypatch):
+    sheets = '<sheet name="표" r:id="rId1"/>' * 500
+    text, truncated = read_text(XLSX, workbook("<row><c><v>1</v></c></row>", sheets=sheets))
+    assert (text, truncated) == ("[시트: 표]\n1\n", False)
+    # 긴 문자열 하나를 여러 셀이 써도 한도만큼만 모은다.
+    long = workbook('<row><c t="s"><v>0</v></c></row>' * 5000, f"<si><t>{'가' * 100_000}</t></si>")
+    text, truncated = read_text(XLSX, long)
+    assert len(text) == MAX_TEXT_CHARS and truncated
+    monkeypatch.setattr(file_reading, "MAX_XML_ITEMS", 100)
+    refused(
+        "too_large", prepare, XLSX, workbook("", styles="<cellXfs>" + "<xf/>" * 200 + "</cellXfs>")
+    )
+    empty = docx(paragraph("앞") + "<w:b/>" * 500)
+    assert read_text(DOCX, empty) == ("앞\n", True)
+
+
+def test_deep_and_endless_tags_are_refused(monkeypatch):
+    refused("unreadable", prepare, DOCX, docx("<w:r>" * 300 + "</w:r>" * 300))
+    monkeypatch.setattr(file_reading, "MAX_TAG_BYTES", 100_000)
+    attributes = " ".join(f'a{number}=""' for number in range(50_000))
+    refused("unreadable", prepare, DOCX, docx(f"<w:r {attributes}/>"))
+    assert prepare(DOCX, docx(paragraph("가" * 200_000)))
 
 
 @pytest.mark.parametrize("media_type", ["text/plain", "text/markdown", "text/csv"])

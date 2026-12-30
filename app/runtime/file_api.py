@@ -22,7 +22,10 @@ from app.core.config import ModelRole, ModelRoutes, default_mode
 from app.integration.files import files_for
 
 UPLOAD_PATHS = ("/runs/files", "/api/runs/files")
-BODY_SECONDS = 120
+# 앱이 기다리는 시간과 같다. 10MB를 140kbps로 보내는 연결까지 받는다.
+BODY_SECONDS = 600
+# 멈춘 연결이 업로드 자리를 계속 차지하지 못하게 한다. 공용 서버의 Nginx와 같은 값이다.
+IDLE_SECONDS = 30
 MAX_NAME = 120
 UNNAMED = "첨부 파일"
 
@@ -69,9 +72,12 @@ def file_name(encoded: str | None) -> str:
 async def _body(request: Request) -> bytes:
     # 알린 크기보다 길게 보내도 한도를 넘는 순간 멈춘다.
     chunks, size = [], 0
+    now = asyncio.get_running_loop().time
+    end = now() + BODY_SECONDS
     try:
-        async with asyncio.timeout(BODY_SECONDS):
+        async with asyncio.timeout(IDLE_SECONDS) as limit:
             async for chunk in request.stream():
+                limit.reschedule(min(now() + IDLE_SECONDS, end))
                 size += len(chunk)
                 if size > MAX_FILE_BYTES:
                     raise FileProblem("too_large")

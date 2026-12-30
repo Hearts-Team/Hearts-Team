@@ -1,6 +1,8 @@
 """첨부 원본과 찾기 정보의 저장. 원본은 비공개 S3나 로컬 폴더에, 찾기 정보는 Runtime 저장소에 둔다.
 
-저장은 원본 다음에 기록, 삭제는 원본 다음에 기록 순서다. 가리키는 기록이 없는 원본을 남기지 않는다.
+저장은 만료된 기록, 원본, 실제 기록 순서다. 중간에 서버가 꺼져도 만료된 기록이 원본을 가리키므로 다음
+정리가 함께 지운다. 삭제는 원본 다음에 기록이다. 예외는 두 가지다. 응답을 잃은 S3 쓰기가 삭제보다 늦게
+끝난 원본은 버킷의 수명 주기 규칙이 지운다. DB 없이 실행하다 강제로 끄면 로컬 폴더의 원본이 남는다.
 """
 
 import asyncio
@@ -322,8 +324,11 @@ class OwnerFiles:
                 return file
 
     async def _store(self, file: StoredFile, data: bytes) -> None:
+        """소유자 잠금 안에서만 부른다. 정리도 같은 잠금을 기다리므로 올리는 중인 원본을 지우지 않는다."""
         stored = False
         try:
+            # 사용자에게는 없는 파일이고 정리할 때는 보이는 기록을 원본보다 먼저 남긴다.
+            await self._save([_expired(file)])
             with _available():
                 await self.blobs.put(file.blob, data)
             await self._save([file])
@@ -337,9 +342,9 @@ class OwnerFiles:
         try:
             await self._erase(file)
         except FileProblem:
-            # 만료된 기록은 없는 파일로 다루고, 정리할 때 원본을 다시 지운다.
+            # 만료된 기록으로 되돌려 정리할 때 원본을 다시 지운다.
             with suppress(FileProblem):
-                await self._save([file.model_copy(update={"expires_at": file.uploaded_at})])
+                await self._save([_expired(file)])
 
     async def send(self, file_ids: Sequence[UUID], said: str) -> list[StoredFile]:
         return await _finish(self._send(tuple(file_ids), said))
@@ -399,6 +404,10 @@ class OwnerFiles:
                 return False
             await self._erase(file)
             return True
+
+
+def _expired(file: StoredFile) -> StoredFile:
+    return file.model_copy(update={"expires_at": file.uploaded_at})
 
 
 def _short(text: str, limit: int) -> str:

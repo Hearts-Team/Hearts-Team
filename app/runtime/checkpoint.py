@@ -168,9 +168,9 @@ class Storage:
     shared: bool = False
     # 첨부 원본의 저장소. None이면 첨부를 받지 않는다.
     blobs: Blobs | None = field(default=None, repr=False, compare=False)
-    # 본문을 메모리에 두는 업로드의 수를 제한한다.
+    # 본문을 메모리에 두는 업로드의 수를 제한한다. 느린 연결 몇 개가 자리를 모두 차지하지 않게 여유를 둔다.
     upload_slots: asyncio.Semaphore = field(
-        default_factory=lambda: asyncio.Semaphore(4), repr=False, compare=False
+        default_factory=lambda: asyncio.Semaphore(8), repr=False, compare=False
     )
     # 저장 여부를 모르는 행만 추적한다. 요청 본문과 실행 객체는 보관하지 않는다.
     unconfirmed: dict[tuple[Scope, UUID], tuple[UUID, asyncio.TimerHandle]] = field(

@@ -165,7 +165,7 @@ def test_waiting_uploads_do_not_read_their_bodies(tmp_path, monkeypatch):
             assert [(await first).status_code, (await second).status_code] == [201, 201]
 
             # 본문을 보내다 멈춘 연결이 자리를 계속 차지하지 못한다.
-            monkeypatch.setattr(file_api, "BODY_SECONDS", 0.05)
+            monkeypatch.setattr(file_api, "IDLE_SECONDS", 0.05)
             release.clear()
             stuck = await client.post(
                 "/runs/files", headers=headers(**{"Content-Length": "1"}), content=slow()
@@ -176,6 +176,28 @@ def test_waiting_uploads_do_not_read_their_bodies(tmp_path, monkeypatch):
             ).status_code == 201
 
     asyncio.run(scenario())
+
+
+def test_slow_upload_is_accepted_while_it_makes_progress(tmp_path, monkeypatch):
+    async def slow():
+        for _ in range(6):
+            await asyncio.sleep(0.1)
+            yield b"a"
+
+    async def scenario():
+        async with router_client(LocalBlobs(tmp_path)) as (client, _):
+            sized = {"Content-Length": "6"}
+            monkeypatch.setattr(file_api, "IDLE_SECONDS", 0.4)
+            reply = await client.post("/runs/files", headers=headers(**sized), content=slow())
+            assert reply.status_code == 201
+            # 조금씩 계속 보내도 업로드 자리를 끝없이 쓰지는 못한다.
+            monkeypatch.setattr(file_api, "BODY_SECONDS", 0.25)
+            reply = await client.post("/runs/files", headers=headers(**sized), content=slow())
+            assert reply.status_code == 408
+
+    asyncio.run(scenario())
+    # 앱은 600초까지 기다린다. 약한 이동 통신에서도 10MB를 끝까지 보낼 수 있어야 한다.
+    assert MAX_FILE_BYTES * 8 / 600 <= 150_000
 
 
 @pytest.mark.parametrize(

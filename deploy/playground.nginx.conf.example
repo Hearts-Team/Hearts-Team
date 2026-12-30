@@ -109,7 +109,7 @@ server {
 
     # 채팅에 첨부하는 파일. 본문 한도는 이 경로에서만 올리고, 10MB 검사는 FastAPI가 한다.
     # 임시 파일에 모으지 않고 바로 넘겨 사진이 호스트 디스크에 남지 않게 하고, 키를 본문보다 먼저 확인한다.
-    # FastAPI는 동시에 네 개만 받으므로 차례를 기다리는 동안 연결을 끊지 않는다.
+    # FastAPI는 동시에 여덟 개만 받으므로 차례를 기다리는 동안 연결을 끊지 않는다.
     location = /api/runs/files {
         limit_except POST { deny all; }
         auth_basic off;

@@ -57,17 +57,18 @@ class Blobs:
 
 
 class Store(InMemoryStore):
-    """기록을 저장하는 요청이나 그 응답을 잃는다."""
+    """lose에 적은 순서대로 기록을 저장하는 요청이나 그 응답을 잃는다."""
 
-    lose = None
+    lose = ()
 
     async def abatch(self, ops):
-        ops = list(ops)
-        saving = any(isinstance(op, PutOp) and op.value is not None for op in ops)
-        if saving and self.lose == "request":
+        ops, lost = list(ops), None
+        if self.lose and any(isinstance(op, PutOp) and op.value is not None for op in ops):
+            lost, *self.lose = self.lose
+        if lost == "request":
             raise OSError("fictional-host refused")
         results = await super().abatch(ops)
-        if saving and self.lose == "reply":
+        if lost == "reply":
             raise OSError("fictional-host closed")
         return results
 
@@ -276,10 +277,10 @@ def test_failed_upload_leaves_neither_original_nor_record(clock):
         saved.blobs.fail = set()
 
         # 기록이 저장된 뒤 응답만 잃었어도 원본과 기록을 함께 지운다.
-        for saved.store.lose in ("request", "reply"):
+        for lost in (["request"], ["reply"], [None, "request"], [None, "reply"]):
+            saved.store.lose = lost
             await refused("unavailable", mine.add(file_id, "a.txt", TEXT, b"a"))
-            assert not saved.blobs.data and not rows(saved)
-        saved.store.lose = None
+            assert not saved.blobs.data and not rows(saved) and not saved.store.lose
 
         # 원본도 바로 지우지 못하면 만료된 기록으로 남아 다음 정리에서 지운다.
         saved.blobs.fail = {"put", "delete"}
@@ -289,6 +290,32 @@ def test_failed_upload_leaves_neither_original_nor_record(clock):
         saved.blobs.fail = set()
         assert await files.sweep_memory(saved.store, saved.blobs) == 1
         assert not saved.blobs.data and not rows(saved)
+
+    asyncio.run(scenario())
+
+
+def test_killed_upload_is_found_by_the_next_sweep_but_a_running_one_is_kept(clock):
+    async def scenario():
+        saved = storage()
+        mine, file_id = files_for(saved, scope()), uuid4()
+        saved.blobs.pause = "put"
+        uploading = asyncio.create_task(mine.add(file_id, "a.txt", TEXT, b"a"))
+        await saved.blobs.reached.wait()
+        # 원본만 저장된 순간에 꺼진 서버와 같은 상태다. 사용자에게는 보이지 않고 원본을 가리킨다.
+        (row,) = rows(saved)
+        await refused("missing", mine.get(file_id))
+        assert [row.value["blob"]] == list(saved.blobs.data)
+        restarted = storage(Blobs())
+        restarted.blobs.data = dict(saved.blobs.data)
+        restarted.store.put(row.namespace, row.key, row.value)
+
+        # 올리는 중인 서버의 정리는 업로드가 끝나기를 기다린 뒤 남긴다.
+        assert await files.sweep_memory(saved.store, saved.blobs) == 0
+        assert (await uploading).blob in saved.blobs.data and "delete" not in saved.blobs.log
+        assert (await mine.open(file_id)).text == "a"
+
+        assert await files.sweep_memory(restarted.store, restarted.blobs) == 1
+        assert not restarted.blobs.data and not rows(restarted)
 
     asyncio.run(scenario())
 
