@@ -52,8 +52,13 @@ from app.core.quota import QuotaSubject
 from app.core.usage import UsageTracker, using
 from app.integration.agenda import Agenda, AgendaConflict, account_id
 from app.integration.google_login import GoogleLogin
-from app.integration.notice_text import asks_rebooking, moves_deadline, names_a_plan
-from app.integration.notice_times import may_mean
+from app.integration.notice_text import (
+    asks_rebooking,
+    moves_deadline,
+    names_a_plan,
+    says_moved,
+)
+from app.integration.notice_times import may_mean, names_another
 from app.integration.notices import Unread, read_notice
 from app.memory.conversation import enabled as memory_enabled
 from app.memory.idempotency import PersistentOperationStore
@@ -148,7 +153,7 @@ async def _match(
             raise HTTPException(409, "일정 버전이 바뀌었습니다. 최신 원본을 확인하세요.")
         return [item], []
     # 발췌에서 일정의 시간·번호를 만들어 내지 않는다. 항목 전체 이름이 분명할 때만 연결한다.
-    excerpt = _text(body.excerpt)
+    excerpt, moved = _text(body.excerpt), says_moved(body.excerpt)
     matches, unsure = [], []
     titles = []
     for item in await agenda.entries(after=now()):
@@ -165,9 +170,21 @@ async def _match(
                 )
             # 마감만 적어 둔 일이어도 다른 시각이 적혀 있으면 예약한 시각을 알리는 글일 수 있다.
             sure = may_mean(at, body.excerpt, body.occurred_at, hour=True)
+            # "31일 15시에서 3일 10시로 변경"에는 옮기기 전의 때도 적혀 있다. 새 때는 글을 읽어야 안다.
+            if moved and names_another(at, body.excerpt, body.occurred_at):
+                sure = False
             (matches if sure else unsure).append(item)
             titles.append(title)
     return matches, unsure
+
+
+def _tells(item: AgendaEntry, facts: NotificationFacts, *, moved: bool) -> bool:
+    """이름과 날로 찾은 일정(item)의 지금 소식인가. 글에서 읽은 때(facts)가 그 일정을 옮긴 때이면 아니다."""
+    if facts.starts_at:
+        return item.window is not None and item.window.start == facts.starts_at
+    return not moved or bool(
+        item.deadline and _same_deadline(_last_moment(item.deadline), _last_moment(facts.deadline))
+    )
 
 
 def _device_facts(notice: IncomingNotification) -> NotificationFacts | None:
@@ -1002,7 +1019,9 @@ class Booking:
         item = await _registered(agenda, facts) if facts else None
         if item and item.inquiry and (linked := await link([item])):
             return linked
-        if facts and facts.starts_at is None and (linked := await link(unsure)):
+        moved = says_moved(notice.excerpt)
+        told = [item for item in unsure if facts and _tells(item, facts, moved=moved)]
+        if linked := await link(told):
             return linked
         rebook = asks_rebooking(notice.excerpt)
         return (_reading(nid, digest, notice.occurred_at, facts, rebook=rebook),)

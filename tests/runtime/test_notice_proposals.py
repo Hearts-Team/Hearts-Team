@@ -971,6 +971,51 @@ def test_a_moved_visit_is_read_even_when_the_preferred_times_are_gone(proxy, liv
         assert datetime.fromisoformat(needed["starts_at"]) == moved
 
 
+@pytest.mark.parametrize(
+    ("text", "answer", "told"),
+    [
+        ("도예 수업이 {at}에서 {moved}로 변경되었습니다", "moved", 0),
+        ("도예 수업 예약 변경 전 {at} 변경 후 {moved}", "moved", 0),
+        # 적힌 때가 하나뿐이면 새 시각이다. 그 시각으로 고쳐 둔 일정이므로 읽지 않고 잇는다.
+        ("도예 수업이 {at}로 변경되었습니다", None, 1),
+        # 함께 적힌 시각이 문의 시간이었다. 모델이 다른 이름으로 읽어도 등록한 문의처를 다시 묻지 않는다.
+        ("도예 수업이 {at}로 변경되었습니다. 문의는 {hour}부터", "at", 1),
+    ],
+)
+def test_a_text_with_the_old_and_new_times_is_read(proxy, live, api, text, answer, told):
+    """옛 시각도 적혀 있다고 등록한 일정에 바로 이으면, 이미 옮긴 예약이 겹친다고 알리고 또 옮기자고 한다."""
+    at, moved = soon(3), soon(27)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        put_event(client, owner, "도예 수업", at, inquiry=inquiry_at(at + timedelta(hours=5)))
+        if answer:
+            starts = moved if answer == "moved" else at
+            api[1].append(reads("공방 방문", starts=starts))
+        hour = f"{(at.astimezone(SEOUL).hour + 2) % 24}시"
+        text = text.format(at=spoken(at), moved=spoken(moved), hour=hour)
+        body = _notice(_device(client, owner), text)
+        assert len(submit(client, owner, body).raise_for_status().json()["proposal_ids"]) == told
+        shown = offered(client, owner)
+        assert len(shown) == told and not any("inquiry_needed" in item for item in shown)
+        assert len(api[0]) == (answer is not None)
+
+
+def test_an_extended_deadline_is_not_told_from_the_registered_one(proxy, live, api):
+    """늘어난 기한과 옛 기한이 함께 적힌 글이다. 문의처를 등록한 옛 기한이 내일까지라고 알리지 않는다."""
+    old = tomorrow(23, 59)
+    new = old + timedelta(days=28)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        fields = {"window": None, "deadline": old.isoformat(), "inquiry": inquiry_at(tomorrow(14))}
+        put_event(client, owner, "건강검진", old, **fields)
+        api[1].append(reads("건강검진", deadline=new))
+        text = f"건강검진 기한이 {spoken(old)}에서 {spoken(new)}로 연장되었습니다"
+        body = _notice(_device(client, owner), text)
+        assert submit(client, owner, body).raise_for_status().json()["proposal_ids"] == []
+        assert offered(client, owner) == [] and len(api[0]) == 1
+
+
 @pytest.mark.parametrize("moved", [False, True])
 def test_a_cancelled_visit_is_silent_unless_a_new_time_is_told(proxy, live, api, moved):
     at, later = soon(3), soon(27)
