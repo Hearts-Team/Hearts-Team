@@ -795,6 +795,10 @@ class Booking:
             self.outbox.changed.set()
         elif facts.deadline:
             later = self.proposals.review_at(facts, facts.deadline)
+            if later is None and told.deadline is None and facts.deadline > now():
+                later = (
+                    facts.deadline
+                )  # 갈 날이 있어 조용할 뿐이다. 그 일정을 옮기거나 지우면 다시 본다.
         await asyncio.to_thread(self.store.reviewed, owner, receipt, later)
 
     async def _suggest_time(self, owner: Scope, deadline: datetime) -> TimeWindow | None:
@@ -1020,9 +1024,9 @@ class Booking:
                 else None
             )
             next_time = self.proposals.review_at(facts, slots[0].start)
-            if next_time is None and not (
-                facts.deadline and await self._going(owner, receipt, facts)
-            ):
+            if next_time is None and facts.deadline and await self._going(owner, receipt, facts):
+                next_time = facts.deadline  # 그 방문을 옮기거나 지우면 다시 본다.
+            elif next_time is None:
                 periods = receipt.periods.model_copy(update={"windows": slots})
                 if await asyncio.to_thread(self.store.prepare_offer, owner, receipt, periods):
                     await self.proposals.evaluate_calendar(
