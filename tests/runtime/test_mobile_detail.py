@@ -53,6 +53,7 @@ def lab(proxy, engine, api, monkeypatch):
         key = {"X-API-Key": issue(client)["api_key"]}
     # 준비용 키 발급은 시험 전용 경로에 포함되지 않는다.
     client = shared_client(proxy)
+    client.headers["User-Agent"] = "okhttp/4.12.0"  # Android 앱이 보내는 기본 헤더
     trial = DetailTrial(source="synthetic")
     trial.install(client.app)
     with client:

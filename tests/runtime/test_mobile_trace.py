@@ -44,6 +44,7 @@ def lab(proxy, engine, api, monkeypatch):
     monkeypatch.setattr(gateway, "build", gateway.build)
     before = list(observers)
     client = shared_client(proxy)
+    client.headers["User-Agent"] = "okhttp/4.12.0"  # Android 앱이 보내는 기본 헤더
     Trace(["우유", "Cart"]).install(client.app)
     with client:
         yield client, {"X-API-Key": issue(client)["api_key"]}, *api

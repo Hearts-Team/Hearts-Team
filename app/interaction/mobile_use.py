@@ -230,7 +230,11 @@ def validate(
     if choice.op in ("done", "handoff"):
         if choice.op == "done":
             if choice.goal_status != "met":
-                raise ValueError("전체 요청이 아직 충족되지 않았습니다. 남은 조건을 확인하세요.")
+                # 어느 쪽이 맞는지 서버는 모른다. 서로 맞지 않는 두 값을 알리고 모델이 화면에서 다시 판단하게 한다.
+                raise ValueError(
+                    f"done과 goal_status={choice.goal_status}는 함께 쓸 수 없습니다. 전체 요청을 "
+                    "현재 화면에서 모두 확인했으면 done과 met, 남은 조건이 있으면 다음 동작과 pending입니다."
+                )
             if target is None:
                 raise ValueError("현재 화면에 근거가 없습니다.")
             if cart_quantity is not None and not (
