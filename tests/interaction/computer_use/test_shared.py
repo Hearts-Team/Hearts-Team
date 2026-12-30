@@ -177,7 +177,7 @@ def test_unconfirmed_click_is_never_replayed(monkeypatch, resume, caplog):
         values = saved.checkpoint["channel_values"]
         step = values["step"]
         assert step["action"] == "follow" and step["steps"] == 2 and step["verified"] == 1
-        assert step["model_calls"] == 1
+        assert step["model_calls"] == 2  # The page check and the click.
         assert "private-frame" not in str(values) and "old observation" not in str(values)
         assert "index" not in step and "url" not in step
         return run.id
@@ -227,7 +227,7 @@ def test_unconfirmed_click_is_never_replayed(monkeypatch, resume, caplog):
     ("reason", "steps", "decisions", "pages"),
     [
         ("navigation_failed", 2, 1, 1),
-        ("model_limit", 21, 20, 21),
+        ("model_limit", 20, 19, 20),
         ("step_limit", 30, 14, 15),
     ],
 )

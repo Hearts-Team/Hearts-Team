@@ -125,7 +125,7 @@ def test_current_page_only_and_no_extra_call_or_permission():
             else:
                 assert "site_guide" not in data
             assert "action" not in data["page"]["controls"][0]
-        assert planner.calls == 3
+        assert planner.calls == 6  # One page check and one action for each page.
 
     asyncio.run(scenario())
 

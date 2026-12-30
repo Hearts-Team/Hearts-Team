@@ -25,6 +25,7 @@ from app.core.llm_recovery import Failure, classify, retry_after
 from app.runtime.graph import AgentRuntime
 from app.runtime.steps import run_step_tool
 
+from . import answers
 from .actions import NextStep, requested_search, step_tool
 from .driver import BrowserDriver
 from .driver import initial_action as initial_action
@@ -127,6 +128,7 @@ class Planner:
         self.model = None
         self.calls = 0
         self.pending: Pending | None = None
+        self.checked: set[tuple] = set()
 
     def resume(self, page: dict) -> dict | None:
         pending, self.pending = self.pending, None
@@ -177,6 +179,10 @@ class Planner:
         try:
             if self.model is None:
                 self.model = await asyncio.to_thread(self.factory)
+            if await self._answered(page):
+                return NextStep(action="done").command(page)
+            if self.calls >= MAX_BROWSER_MODEL_CALLS:
+                raise StopBrowsing("model_limit")
             multiple = can_plan(page)
             spec = plan_tool(page) if multiple else step_tool(page)
             bound = self.model.bind_tools([spec], tool_choice=spec["name"])
@@ -190,24 +196,7 @@ class Planner:
                     "링크나 양식 조작은 대상의 index를 반드시 포함하세요."
                 ),
             ]
-            # Only a rejected planning call can be retried here. Never resend an action.
-            with gateway.step(ModelRole.BROWSER_PLAN), wait_scope():
-                for attempt in range(2):
-                    self.calls += 1
-                    try:
-                        reply = await bound.ainvoke(messages)
-                        break
-                    except Exception as exc:
-                        if not classify(exc).retryable:
-                            raise
-                        if attempt or self.calls >= MAX_BROWSER_MODEL_CALLS:
-                            if isinstance(exc, (ReadTimeoutError, APITimeoutError)):
-                                raise
-                            raise StopBrowsing("model_busy") from None
-                        delay = max(0.5, retry_after(exc))
-                        await defer_retry(
-                            delay, jitter=random.random() * 0.5, fallback=asyncio.sleep
-                        )
+            args = await self._ask(bound, messages, spec["name"])
         except StopBrowsing:
             raise
         except BudgetExceeded:
@@ -221,16 +210,7 @@ class Planner:
             if classify(exc) is Failure.ACCESS:
                 raise StopBrowsing("model_denied") from None
             raise StopBrowsing("model_error") from None
-        if (
-            reply.invalid_tool_calls
-            or len(reply.tool_calls) != 1
-            or reply.tool_calls[0]["name"] != spec["name"]
-            or reply.response_metadata.get("status") in {"incomplete", "failed", "cancelled"}
-            or reply.response_metadata.get("stopReason") not in (None, "tool_use")
-        ):
-            raise StopBrowsing("invalid_action")
         try:
-            args = reply.tool_calls[0]["args"]
             if multiple:
                 steps = NextPlan.model_validate(args).prepare(page, self.goal)
                 self.pending = Pending.after(steps, page)
@@ -238,6 +218,56 @@ class Planner:
             return NextStep.model_validate(args).command(page, self.goal)
         except ValueError:
             raise StopBrowsing("invalid_action") from None
+
+    async def _answered(self, page: dict) -> bool:
+        """Judge each new page once, apart from the choice of the next action."""
+        key = (page["url"], *answers.texts(page))
+        # Leave one call for the action itself.
+        if not answers.can_check(page) or key in self.checked:
+            return False
+        if self.calls + 1 >= MAX_BROWSER_MODEL_CALLS:
+            return False
+        self.checked.add(key)
+        name = answers.TOOL["name"]
+        bound = self.model.bind_tools([answers.TOOL], tool_choice=name)
+        messages = [
+            SystemMessage(answers.INSTRUCTIONS),
+            HumanMessage(answers.question(page, self.goal)),
+        ]
+        try:
+            return answers.answered(await self._ask(bound, messages, name), page)
+        except StopBrowsing as stop:
+            # An unreadable judgement is not an answer. Keep browsing as before.
+            if str(stop) == "invalid_action":
+                return False
+            raise
+
+    async def _ask(self, bound, messages: list, name: str) -> dict:
+        # Only a rejected planning call can be retried here. Never resend an action.
+        with gateway.step(ModelRole.BROWSER_PLAN), wait_scope():
+            for attempt in range(2):
+                self.calls += 1
+                try:
+                    reply = await bound.ainvoke(messages)
+                    break
+                except Exception as exc:
+                    if not classify(exc).retryable:
+                        raise
+                    if attempt or self.calls >= MAX_BROWSER_MODEL_CALLS:
+                        if isinstance(exc, (ReadTimeoutError, APITimeoutError)):
+                            raise
+                        raise StopBrowsing("model_busy") from None
+                    delay = max(0.5, retry_after(exc))
+                    await defer_retry(delay, jitter=random.random() * 0.5, fallback=asyncio.sleep)
+        if (
+            reply.invalid_tool_calls
+            or len(reply.tool_calls) != 1
+            or reply.tool_calls[0]["name"] != name
+            or reply.response_metadata.get("status") in {"incomplete", "failed", "cancelled"}
+            or reply.response_metadata.get("stopReason") not in (None, "tool_use")
+        ):
+            raise StopBrowsing("invalid_action")
+        return reply.tool_calls[0]["args"]
 
 
 class _BrowserInput(BaseModel):

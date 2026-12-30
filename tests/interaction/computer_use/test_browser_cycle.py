@@ -85,6 +85,7 @@ def test_browser_decision_cycle(monkeypatch, proxy, sdk_client, run_logs, case, 
     replies = iter(
         [
             tool_use("browser_use", target=URL),
+            tool_use("PageCheck", checks=[], complete=False),
             tool_use("NextStep", action="follow", index=index),
             {"text": "합성 응답"},  # The answer itself is not evidence.
         ]
@@ -106,7 +107,7 @@ def test_browser_decision_cycle(monkeypatch, proxy, sdk_client, run_logs, case, 
             return await asyncio.to_thread(submit, proxy, body), steps
 
     (run_id, tool, result), steps = asyncio.run(scenario())
-    (outer, selection), (plan, original), (answer, _) = calls
+    (outer, selection), (check, _), (plan, original), (answer, _) = calls
     offered = [t["toolSpec"]["name"] for t in outer["toolConfig"]["tools"]]
     assert {"browser_use", "web_search"} <= set(offered)
     assert GOAL in outer["messages"][-1]["content"][0]["text"]
@@ -118,6 +119,8 @@ def test_browser_decision_cycle(monkeypatch, proxy, sdk_client, run_logs, case, 
     opening, first = steps[0]
     assert opening == {"action": "open", "url": selection["toolUse"]["input"]["target"]}
     assert first == case.page()
+    asked = check["messages"][-1]["content"][0]["text"]
+    assert GOAL in asked and first["text"] in asked and "links" not in asked
     goal, raw = plan["messages"][-1]["content"][0]["text"].split("\n\n조회 자료\n")
     data = json.loads(raw.splitlines()[0])
     assert goal == GOAL and data["last_action"] == "open" and data["visited"] == [first["title"]]
@@ -141,8 +144,9 @@ def test_browser_decision_cycle(monkeypatch, proxy, sdk_client, run_logs, case, 
     ]
     trace = [(e["step"], e["stage"], e["status"]) for e in phases]
     assert trace[:3] == [(1, stage, "completed") for stage in ("plan", "action", "verify")]
-    (planner,) = (e for e in logs if e.get("role") == "browser_plan")
-    assert planner["parent_call_id"] == phases[3]["call_id"] and planner["attempt"] == 1
+    judge, planner = (e for e in logs if e.get("role") == "browser_plan")
+    assert planner["attempt"] == judge["attempt"] == 1
+    assert planner["parent_call_id"] == judge["parent_call_id"] == phases[3]["call_id"]
     assert result["frame"] == len(steps) and result["jpeg"] is None
     assert previews == [(run_id, i) for i in range(1, len(steps) + 1)]
     assert URL not in str(logs) and GOAL not in str(logs)

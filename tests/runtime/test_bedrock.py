@@ -746,6 +746,7 @@ def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(
         ClientError({"Error": {"Code": "ThrottlingException"}}, "Converse"),
         tool("browser_use", target="https://example.com"),
         ClientError({"ResponseMetadata": {"HTTPStatusCode": 429}}, "Converse"),
+        tool("PageCheck", checks=[], complete=False),
         tool("NextStep", action="done"),
         response({"text": "ok"}, "end_turn"),
     ]
@@ -775,14 +776,14 @@ def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(
     assert timing["retry_wait_ms"] > 0
     assert timing["sdk_response_ms"] > 0
     assert sum(timing.values()) <= summary["duration_ms"] + 0.01
-    assert (usage["agent_calls"], usage["browser_calls"], usage["retries"]) == (2, 1, 2)
-    assert usage["total_requests"] == client.converse.call_count == 5
+    assert (usage["agent_calls"], usage["browser_calls"], usage["retries"]) == (2, 2, 2)
+    assert usage["total_requests"] == client.converse.call_count == 6
     assert [(row["role"], row["requests"], row["retries"]) for row in usage["roles"]] == [
         ("agent", 3, 1),
-        ("browser_plan", 2, 1),
+        ("browser_plan", 3, 1),
     ]
-    assert (usage["input_tokens"], usage["output_tokens"]) == (30, 15)
-    assert usage["estimated_cost_usd"] == 0.0000684
+    assert (usage["input_tokens"], usage["output_tokens"]) == (40, 20)
+    assert usage["estimated_cost_usd"] == 0.0000868
     lines = [r.getMessage() for r in caplog.records if r.name == "uvicorn.error.hearts.events"]
     events = [json.loads(line) for line in lines]
     tool_id = next(e["call_id"] for e in events if e["stage"] == "tool")
@@ -795,8 +796,8 @@ def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(
     ]
     assert all(e["parent_call_id"] == tool_id for e in phases)
     browser = [e for e in events if e.get("role") == "browser_plan"]
-    assert [e["attempt"] for e in browser] == [1, 2]
-    assert browser[0]["call_id"] == browser[1]["call_id"]
+    assert [e["attempt"] for e in browser] == [1, 2, 1]
+    assert browser[0]["call_id"] == browser[1]["call_id"] != browser[2]["call_id"]
     plans = {e["call_id"] for e in phases if e["stage"] == "plan"}
     assert {e["parent_call_id"] for e in browser} <= plans
     (metrics,) = [
@@ -807,13 +808,13 @@ def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(
     assert metrics["parent_call_id"] == tool_id and metrics["run_id"] == run["run_id"]
     assert "example.com" not in "".join(lines)
     (totals,) = aggregate(lines)
-    assert totals["requests_by_role"] == {"agent": 3, "browser_plan": 2}
+    assert totals["requests_by_role"] == {"agent": 3, "browser_plan": 3}
     assert totals["requests"] == client.converse.call_count
     for field in ("retries", "input_tokens", "output_tokens", "estimated_cost_usd"):
         assert totals[field] == usage[field]
     assert [(m["model_id"], m["requests"], m["estimated_cost_usd"]) for m in usage["models"]] == [
         ("global.amazon.ergo-1.0", 3, 0.00005),
-        ("global.amazon.nova-2-lite-v1:0", 2, 0.0000184),
+        ("global.amazon.nova-2-lite-v1:0", 3, 0.0000368),
     ]
 
 
@@ -829,6 +830,10 @@ def test_nova_planner_serializes_one_tool(sdk_client, form):
 
     def capture(params, **kwargs):
         requests.append(params)
+        if "PageCheck" in str(params["body"]):
+            reply = {"checks": [], "complete": False}
+            use = {"toolUseId": "call-0", "name": "PageCheck", "input": reply}
+            return AWSResponse(params["url"], 200, {}, None), response({"toolUse": use}, "tool_use")
         step = {
             "toolUseId": "call-1",
             "name": name,
@@ -859,7 +864,10 @@ def test_nova_planner_serializes_one_tool(sdk_client, form):
         )
     assert asyncio.run(planner.choose(page, [], "open")) == {**first, "revision": 1}
     assert bool(planner.pending) is form
-    (request,) = requests
+    # An active search form can show old results, so it is not checked for an answer.
+    assert len(requests) == (1 if form else 2)
+    assert "redacted" not in str(requests)
+    request = requests[-1]
     assert "global.amazon.nova-2-lite-v1" in request["url"]
     body = json.loads(request["body"])
     assert "redacted" not in str(body)

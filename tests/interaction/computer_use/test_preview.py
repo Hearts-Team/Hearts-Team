@@ -27,6 +27,8 @@ class Script:
         self.calls = []
 
     def bind_tools(self, tools, **options):
+        if options.get("tool_choice") == "PageCheck":
+            return Unanswered()
         self.calls.append(([getattr(t, "name", t) for t in tools], options))
         return self
 
@@ -38,6 +40,13 @@ class Script:
         if reply == "block":
             await asyncio.Event().wait()
         return reply
+
+
+class Unanswered:
+    """Every page needs a judgement first. Scripts that test navigation answer that it has none."""
+
+    async def ainvoke(self, _):
+        return tool("PageCheck", checks=[], complete=False)
 
 
 def tool(name, **args):
