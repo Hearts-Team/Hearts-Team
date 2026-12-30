@@ -214,6 +214,9 @@ def reserve(
     goal=None,
     minute=0,
     answer="선택하신 매장 예약을 확인했어요.",
+    calendar_request=None,
+    preview=None,
+    expect_calendar=False,
 ):
     sent, replies = api
     ledger = client.portal.call(book.read)
@@ -252,7 +255,11 @@ def reserve(
         )
     )
     if stop != "choice":
-        replies.append(tool("reserve_venue", slot_id=str(selected.slot_id)))
+        replies.append(
+            tool("reserve_venue", slot_id=str(selected.slot_id), calendar_request=calendar_request)
+        )
+    if preview is not None:
+        replies.append(tool("prepare_venue_calendar", event_ref=event_ref(ref), **preview))
     if stop:
         answer = "여기까지 확인할게요."
     if stop != "cancel":
@@ -317,7 +324,7 @@ def reserve(
         client.post(path + "/decision", json=decision).raise_for_status()
         assert client.post(path + "/decision", json=decision).status_code == 409
     done = wait_for_run(client, path, "completed", timeout=10)
-    assert done["message"] == answer and "venue_calendar" not in done
+    assert done["message"] == answer and ("venue_calendar" in done) == expect_calendar
     rows = client.portal.call(book.read).rows(ref)
     if stop:
         assert rows == ledger.rows(ref)
@@ -327,8 +334,11 @@ def reserve(
         assert rows[-1].operation_id == UUID(card["action"]["operation_id"])
         assert rows[-1].starts_at == selected.slot.starts_at
         assert rows[-1].merchant_id == merchant and rows[-1].status == "confirmed"
-        assert str(rows[-1].reservation_id) in outputs(sent[-1])[-1]
-        assert done["venue_follow_up"] is True
+        receipt = outputs(sent[-2] if preview is not None else sent[-1])[-1]
+        assert str(rows[-1].reservation_id) in receipt
+        assert done.get("venue_follow_up", False) is not expect_calendar
+        if not selected.previous:
+            assert "calendar_offer" not in receipt
     return done
 
 
@@ -393,6 +403,178 @@ def test_evicted_run_keeps_booking_reference_without_suggested_visit(event, api)
         assert event_ref(ref) in context and "여울반점" not in context
         assert "추측하지 말고 묻는다" in context
         assert len(client.get(DATA).json()["reservations"]) == 1
+
+
+@pytest.mark.parametrize("requested", [False, True])
+def test_first_booking_needs_explicit_calendar_request(event, api, monkeypatch, requested):
+    with local_client() as client:
+        book, ref = seed(client, event)
+        key = uuid4()
+        monkeypatch.setattr(venues, "uuid4", lambda: key)
+        goal = "세 명이 공방만 90분 이용할래."
+        done = reserve(
+            client,
+            api,
+            event,
+            book,
+            ref,
+            ("studio", 10, 3, 90),
+            goal=goal + (" 이 예약을 캘린더에 바로 넣어 줘." if requested else ""),
+            calendar_request="events_only" if requested else None,
+            preview={"reservation_ids": [str(key)]},
+            expect_calendar=requested,
+        )
+        if requested:
+            assert done["venue_calendar"]["reservations"] == client.get(DATA).json()["reservations"]
+
+
+@pytest.mark.parametrize("change", [None, "events_only", "decline"])
+def test_followup_calendar_uses_only_linked_request(event, api, change):
+    sent, replies = api
+    with local_client() as client:
+        book, ref = seed(client, event)
+        earlier = (event.window.start - timedelta(days=1, minutes=23)).isoformat()
+        first = reserve(
+            client,
+            api,
+            event,
+            book,
+            ref,
+            ("studio", 10, 3, 90),
+            goal="공방을 세 명이 90분 이용할래. 모임 전날 오전 9시 37분에 알려 줘.",
+            calendar_request=earlier,
+        )
+        client.app_state["runs"].pop(UUID(first["run_id"]))
+        goal = "그 다음은 셋이 한 시간 점심을 먹고 싶어."
+        if change == "decline":
+            goal += " 캘린더는 필요 없어."
+        elif change == "events_only":
+            goal += " 알림은 빼 줘."
+        second = reserve(
+            client,
+            api,
+            event,
+            book,
+            ref,
+            ("yeoul", 12, 3, 60),
+            first["run_id"],
+            goal=goal,
+            calendar_request=change,
+            # 모델이 예약 시간과 다른 알림을 임의로 넣어도 앞서 확인한 요청만 반영한다.
+            preview={"remind_at": (event.window.start - timedelta(hours=1)).isoformat()},
+            expect_calendar=change != "decline",
+        )
+        path = "/runs/" + second["run_id"]
+        receipt = json.loads(outputs(sent[-2])[-1])["data"]
+        assert "공방을 세 명이" not in json.dumps(sent[-2]["input"], ensure_ascii=False)
+        assert not replies and len(client.get(DATA).json()["reservations"]) == 2
+        client.app_state["runs"].pop(UUID(second["run_id"]))
+        if change == "decline":
+            assert "calendar_offer" not in receipt
+            assert client.get(path + "/venue-calendar").status_code == 404
+            return
+        plan = second["venue_calendar"]
+        assert plan["remind_at"] == (None if change else earlier)
+        assert plan["reservations"] == client.get(DATA).json()["reservations"]
+        assert client.get(path + "/venue-calendar").raise_for_status().json() == plan
+        # 완료 응답 발행 전에 중단된 경우 같은 작업과 같은 계획만 복원할 수 있다.
+        run_id = UUID(second["run_id"])
+        saved = client.portal.call(book.restore, run_id, datetime.now(SEOUL))
+        client.portal.call(
+            partial(
+                book.remember,
+                ref,
+                run_id,
+                saved.mode,
+                datetime.now(SEOUL),
+                saved.calendar,
+                booking=saved.rows[-1],
+            )
+        )
+        assert client.portal.call(book.restore, run_id, datetime.now(SEOUL)) == saved
+
+
+@pytest.mark.parametrize("case", ["partial", "duplicate", "unavailable", "lost", "no_request"])
+def test_calendar_cannot_change_confirmed_booking(event, api, monkeypatch, case):
+    sent, replies = api
+    with local_client() as client:
+        book, ref = seed(client, event)
+        first = reserve(client, api, event, book, ref, ("studio", 10, 3, 90))
+        key = client.get(DATA).json()["reservations"][0]["reservation_id"]
+        preview = {}
+        if case in {"partial", "duplicate"}:
+            preview["reservation_ids"] = [key] if case == "partial" else [key, key]
+        if case in {"unavailable", "lost"}:
+            remember = Book.remember
+
+            async def fail(*args, **kwargs):
+                if case == "lost":
+                    await remember(*args, **kwargs)
+                raise TimeoutError
+
+            monkeypatch.setattr(Book, "remember", fail)
+        if case == "no_request":
+            preview["remind_at"] = (event.window.start - timedelta(minutes=3)).isoformat()
+        second = reserve(
+            client,
+            api,
+            event,
+            book,
+            ref,
+            ("yeoul", 12, 3, 60),
+            first["run_id"],
+            preview=preview,
+            expect_calendar=case in {"no_request", "lost"},
+        )
+        assert not replies and len(client.portal.call(book.read).bookings) == 2
+        path = "/runs/" + second["run_id"]
+        if case in {"no_request", "lost"}:
+            assert second["venue_calendar"]["remind_at"] is None
+            assert client.get(path + "/venue-calendar").json() == second["venue_calendar"]
+        else:
+            assert client.get(path + "/venue-calendar").status_code == 404
+            assert client.get(path + "/venue-resume").json()["stage"] == "continue"
+        if case == "unavailable":
+            assert json.loads(outputs(sent[-1])[-1])["saved"] is False
+
+
+def test_calendar_offer_rechecks_the_approved_group_before_publish(event):
+    async def scenario():
+        book = Book(memory_storage(), new_scope())
+        now = datetime.now(SEOUL)
+        view = await book.seed(FixtureRequest(request_id=uuid4()), now)
+        ref = source(view.round_id, event)
+
+        async def book_next():
+            run_id = uuid4()
+            offer = min(
+                (await book.read()).offers(ref, event, now, 3, 60),
+                key=lambda choice: choice.slot.starts_at,
+            )
+            await book.reserve(
+                offer, uuid4(), lambda: now, lambda: False, run_id=run_id, mode="openai"
+            )
+            return run_id
+
+        await book_next()
+        run_id = await book_next()
+        ledger = await book.read()
+        first, second = ledger.rows(ref)
+        ids, reminder = ledger.calendar_offer(ref, run_id, "openai", second, now)
+        plan = ledger.plan(ref, ids, reminder, now)
+        assert plan.reservations == (first, second)
+        with pytest.raises(Changed):
+            ledger.calendar_offer(ref, run_id, "bedrock", second, now)
+        with pytest.raises(Changed):
+            ledger.calendar_offer(ref, run_id, "openai", first, now)
+        # 다른 실행의 추가 예약은 직전 승인의 저장 대상에 포함하지 않는다.
+        await book_next()
+        with pytest.raises(Changed):
+            await book.remember(ref, run_id, "openai", now, plan, booking=second)
+        current = await book.read()
+        assert current.links[run_id].calendar is None and len(current.rows(ref)) == 3
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize(

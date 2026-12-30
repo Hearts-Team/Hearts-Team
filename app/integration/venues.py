@@ -101,6 +101,9 @@ class CalendarPlan(Contract, frozen=True):
     remind_at: AwareDatetime | None = None
 
 
+CalendarRequest = Literal["decline", "events_only"] | AwareDatetime
+
+
 class Link(Contract, frozen=True):
     """기존 실행이 정리된 뒤 소유자와 원래 승인 결과를 다시 대조할 때만 쓴다."""
 
@@ -109,6 +112,7 @@ class Link(Contract, frozen=True):
     until: AwareDatetime
     rows: tuple[Reservation, ...]
     calendar: CalendarPlan | None = None
+    calendar_request: CalendarRequest | None = Field(default=None, exclude_if=lambda v: v is None)
 
     def description(self) -> str:
         return "\n".join(f"{row.label} · {row.status} · {row.reservation_id}" for row in self.rows)
@@ -257,6 +261,31 @@ class Ledger(Contract, frozen=True):
             raise Changed
         return row
 
+    def calendar_offer(
+        self, source: Source, run_id: UUID, mode: str, receipt: Reservation, now: datetime
+    ) -> tuple[list[UUID], datetime | None]:
+        """예약과 같은 실행의 장부 스냅샷만 일괄 제안에 쓴다."""
+        link = self.links.get(run_id)
+        if (
+            not link
+            or link.source != source
+            or link.mode != mode
+            or (link.until <= now and not link.calendar)
+            or link.rows != self.rows(source)
+            or not link.rows
+            or link.rows[-1] != receipt
+            or link.calendar_request == "decline"
+            or (link.rows == (receipt,) and link.calendar_request is None and not link.calendar)
+            or link.rows[0].starts_at <= now
+        ):
+            raise Changed
+        reminder = link.calendar.remind_at if link.calendar else link.calendar_request
+        if not isinstance(reminder, datetime) or not valid_reminder(
+            reminder, now, link.rows[0].starts_at
+        ):
+            reminder = None
+        return [row.reservation_id for row in link.rows], reminder
+
     def plan(
         self, source: Source, references: list[UUID], reminder: datetime | None, now: datetime
     ) -> CalendarPlan:
@@ -264,12 +293,7 @@ class Ledger(Contract, frozen=True):
         if not rows or len(rows) != len(references) or any(row.starts_at <= now for row in rows):
             raise Changed
         if reminder is not None:
-            if (
-                reminder.tzinfo is None
-                or reminder.second
-                or reminder.microsecond
-                or not now < reminder < rows[0].starts_at
-            ):
+            if not valid_reminder(reminder, now, rows[0].starts_at):
                 raise Changed
             reminder = reminder.astimezone(SEOUL)
         return CalendarPlan(round_id=self.round_id, reservations=rows, remind_at=reminder)
@@ -281,6 +305,7 @@ class Ledger(Contract, frozen=True):
         mode: str,
         now: datetime,
         calendar: CalendarPlan | None = None,
+        calendar_request: CalendarRequest | None = None,
     ) -> Self:
         rows = self.rows(source)
         if not rows:
@@ -290,8 +315,24 @@ class Ledger(Contract, frozen=True):
             (v.until for v in self.links.values() if v.source == source and v.rows == rows),
             default=now + CLARIFICATION_TTL,
         )
-        links[run_id] = Link(source=source, mode=mode, until=until, rows=rows, calendar=calendar)
+        links[run_id] = Link(
+            source=source,
+            mode=mode,
+            until=until,
+            rows=rows,
+            calendar=calendar,
+            calendar_request=calendar_request,
+        )
         return self.model_copy(update={"links": links})
+
+
+def valid_reminder(reminder: datetime, now: datetime, start: datetime) -> bool:
+    return (
+        reminder.tzinfo is not None
+        and not reminder.second
+        and not reminder.microsecond
+        and now < reminder < start
+    )
 
 
 def history(source: FixtureRequest, now: datetime) -> Ledger:
@@ -394,6 +435,8 @@ class Book:
         *,
         run_id: UUID,
         mode: str,
+        previous_run_id: UUID | None = None,
+        calendar_request: CalendarRequest | None = None,
     ) -> None:
         async with self.storage.venue_lock, Agenda.edit(self.storage.store, self.scope) as agenda:
             ledger, event = await self.current(offer.source, agenda)
@@ -424,7 +467,21 @@ class Book:
             )
             booked = Booking(source=offer.source, reservation=row)
             updated = ledger.model_copy(update={"bookings": (*ledger.bookings, booked)})
-            await self._save(updated.link(run_id, offer.source, mode, now), agenda=agenda)
+            previous = ledger.links.get(previous_run_id) if previous_run_id else None
+            if (
+                calendar_request is None
+                and previous
+                and previous.source == offer.source
+                and previous.mode == mode
+                and previous.until > now
+                and previous.rows == offer.previous
+                and not previous.calendar
+            ):
+                calendar_request = previous.calendar_request
+            await self._save(
+                updated.link(run_id, offer.source, mode, now, calendar_request=calendar_request),
+                agenda=agenda,
+            )
 
     async def carry_over(
         self,
@@ -450,7 +507,9 @@ class Book:
                 or rows != ledger.rows(source)
             ):
                 raise Changed
-            await self._save(ledger.link(run_id, source, mode, now))
+            await self._save(
+                ledger.link(run_id, source, mode, now, calendar_request=link.calendar_request)
+            )
 
     async def remember(
         self,
@@ -459,10 +518,20 @@ class Book:
         mode: str,
         now: datetime,
         plan: CalendarPlan | None = None,
+        *,
+        booking: Reservation | None = None,
     ) -> None:
         async with self.storage.venue_lock:
             ledger, _ = await self.current(source)
-            if plan and plan != ledger.plan(
+            if booking is not None:
+                ids, reminder = ledger.calendar_offer(source, run_id, mode, booking, now)
+                if plan != ledger.plan(source, ids, reminder, now):
+                    raise Changed
+                if saved := ledger.links[run_id].calendar:
+                    if plan != saved:
+                        raise Changed
+                    return
+            elif plan and plan != ledger.plan(
                 source, [row.reservation_id for row in plan.reservations], plan.remind_at, now
             ):
                 raise Changed
