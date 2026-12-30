@@ -27,19 +27,11 @@ git grep -ilE '네이버|naver|site_guide' -- app tools tests docs examples
 git log -5 --oneline -- app/interaction/computer_use/guides tests/interaction/computer_use/test_guides.py
 ```
 
-## Locate the first difference
+## Check one execution
 
 - For Mobile Use or Browser Use, follow [the shared checks](../../../docs/agent-use-validation.md) and the [device](../../../docs/mobile-use-v2.md) or [worker](../../../docs/browser-use-v2.md) procedure before the run. Tell the teammate where to watch that execution. Check build variant, endpoint, model, tool availability, and permissions. The [phone lab](../../../tools/phone_lab/README.md) in scripted mode checks wiring only.
-- For any path, join [events](../../../docs/interfaces.md#agent-실행-이벤트) to [diagnostics](../../../docs/run-logging.md#실행-흐름-읽기) by execution, not time. Inspect the first attempt before retries. Separate restored segments and calls. For an offline example of events, run `uv run --locked python -m examples.trace`. The demo uses a fake model and calendar.
-- Compare the source observation, input at the model boundary, first response, validation, command, and next observation. Distinguish rules from model decisions. If a boundary is invisible, name it and the last confirmed fact. A trace of stages cannot reconstruct missing model input. Use synthetic data to isolate that boundary. Do not log raw content.
-
-| First difference | Correction to investigate |
-| --- | --- |
-| Source lacks the fact, or access failed | Check account, service, permission, freshness, and the observation tool. |
-| Screen shows the price but model input omits it | Compare extraction, filtering, numbering, and truncation. More advice cannot restore the price. |
-| Required action is absent or rejected | Check registration, capability, validation, and approval separately. Preserve a correct refusal. |
-| Facts and actions arrived but the choice is wrong | Check the goal, instruction conflicts, knowledge selection, and model response. Test a changed example before generalizing. |
-| Command succeeded but the result differs | Inspect the target, new observation, and final report. Recover uncertain writes by verification, not repetition. |
+- Compare [events](../../../docs/interfaces.md#agent-실행-이벤트) with [diagnostics](../../../docs/run-logging.md#실행-흐름-읽기) from that execution. For an offline example of events, run `uv run --locked python -m examples.trace`. The demo uses a fake model and calendar.
+- For a reported failure, a mismatch during verification, or a proposed fix for a symptom, use [hearts-diagnose](../hearts-diagnose/SKILL.md) before choosing what to change. Resume here after diagnosis.
 
 ## Deliver knowledge only where Hearts reads it
 
