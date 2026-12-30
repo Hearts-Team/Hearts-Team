@@ -1171,8 +1171,8 @@ class AgentRuntime:
             return runtime.context.with_progress(request)
         if (
             isinstance(execution, CheckExecution)
-            and self.routes
-            and self.routes.automatic
+            # 기다려 읽은 통화의 답은 고정 모델에도 보내지 않는다. 지금까지 보낸 적이 없는 정보다.
+            and (execution.waited_report or (self.routes and self.routes.automatic))
             and not runtime.context.recovering
             and not runtime.context.restoring_decision
             and not pending
@@ -1185,7 +1185,7 @@ class AgentRuntime:
             and isinstance(messages[-1], ToolMessage)
             and state.get("check_approved") == approval_receipt(execution)
             and not pending_calls(state)
-            and execution._inquiry_needs_no_model_decision(messages[-1])
+            and execution._needs_no_model_decision(messages[-1])
         ):
             # 마지막 도구 결과를 그대로 두면 _route가 완료 검토로 보낸다.
             return {}

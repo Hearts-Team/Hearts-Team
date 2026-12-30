@@ -7,12 +7,13 @@ from uuid import UUID
 import pytest
 
 from app.integration.connectors.kat import KatClient, KatError
+from app.interaction import phone
 from app.runtime import graph
 
 from .api_helpers import shared_client
 from .test_booking_confirm_calls import Visit, _finish
 from .test_booking_confirm_calls import kat as kat
-from .test_booking_inquiries import _notice
+from .test_booking_inquiries import _calling, _notice
 from .test_booking_inquiries import live as live
 from .test_notice_proposals import put_event
 
@@ -41,6 +42,15 @@ def hold(visit, live):
     return records[-1].hold
 
 
+def unanswered(visit, kat, monkeypatch):
+    """통화는 끝났지만 보고가 없어 결과를 모른다."""
+    monkeypatch.setattr(phone, "RESULT_GRACE_SECONDS", 0.1)
+    visit.approve("inquire_only").raise_for_status()
+    _calling(visit.client, visit.path, visit.owner)
+    kat.state = "COMPLETED"
+    visit.outcome("UNKNOWN")
+
+
 @pytest.mark.parametrize("deadline", [False, True], ids=["reschedule", "new-booking"])
 @pytest.mark.parametrize("ending", ["expired", "stale"])
 def test_a_check_that_ended_without_a_call_is_offered_again(
@@ -67,9 +77,7 @@ def test_a_check_that_ended_without_a_call_is_offered_again(
         visit.open(TITLE)
         assert visit.proposal != first
         assert visit.view["approval"]["allowed_windows"] == slots
-        visit.approve("inquire_only").raise_for_status()
-        visit.dialled(kat)
-        visit.outcome("UNKNOWN")
+        unanswered(visit, kat, monkeypatch)
         # 전화에 진입한 일은 결과를 몰라도 다시 맡지 않는다.
         assert hold(visit, live) == "accepted" and again(visit) == []
         assert len(kat.dials) == 1 and api[0] == []
@@ -99,9 +107,7 @@ def test_a_call_that_never_went_out_can_be_approved_again(
         visit.open(TITLE)
         assert visit.path != first
         assert visit.view["approval"]["allowed_windows"] == slots
-        visit.approve("inquire_only").raise_for_status()
-        visit.dialled(kat)
-        visit.outcome("UNKNOWN")
+        unanswered(visit, kat, monkeypatch)
         assert hold(visit, live) == "accepted" and again(visit) == []
     # 앞 실행의 발신 이력은 새 실행의 것으로 바뀌었다. 다시 켜도 손상으로 보지 않는다.
     with shared_client(proxy) as client:
@@ -112,13 +118,11 @@ def test_a_call_that_never_went_out_can_be_approved_again(
         assert len(kat.dials) == 1
 
 
-def test_a_call_that_may_have_happened_is_never_repeated(proxy, live, kat, api):
+def test_a_call_that_may_have_happened_is_never_repeated(proxy, live, kat, api, monkeypatch):
     """전화한 뒤 일정을 고치면 새 제안이 생긴다. 승인해도 걸지 않고, 그 뒤로는 또 제안하지 않는다."""
     with shared_client(proxy) as client:
         visit = Visit(client, TITLE)
-        visit.approve("inquire_only").raise_for_status()
-        visit.dialled(kat)
-        visit.outcome("UNKNOWN")
+        unanswered(visit, kat, monkeypatch)
         renamed = TITLE + " 확인"
         visit.rename(renamed)
         _finish(api)
@@ -169,9 +173,7 @@ def test_an_ignored_check_after_a_call_is_not_offered_with_every_message(
     renamed = TITLE + " 확인"
     with shared_client(proxy) as client, monkeypatch.context() as clock:
         visit = Visit(client, TITLE, deadline=deadline)
-        visit.approve("inquire_only").raise_for_status()
-        visit.dialled(kat)
-        visit.outcome("UNKNOWN")
+        unanswered(visit, kat, monkeypatch)
         clock.setattr(graph, "APPROVAL_TTL", timedelta(seconds=3))
         visit.rename(renamed)
         assert visit.closed()["status"] == "cancelled"

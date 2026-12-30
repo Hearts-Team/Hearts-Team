@@ -28,7 +28,15 @@ from tests.interaction.test_phone import sample_report
 from tools.phone_lab.clinic import Clinic
 
 from .api_helpers import issue, shared_client, wait_for_run
-from .test_booking_inquiries import _connect_kat, _device, _korean, _notice, _outcome, _plan
+from .test_booking_inquiries import (
+    _calling,
+    _connect_kat,
+    _device,
+    _korean,
+    _notice,
+    _outcome,
+    _plan,
+)
 from .test_booking_inquiries import live as live
 
 
@@ -181,7 +189,7 @@ def journey(proxy, live, monkeypatch):
                 "option_id": "inquire_only",
             }
             client.post(path + "/decision", headers=headers, json=decision).raise_for_status()
-            _outcome(client, path, headers, "UNKNOWN")
+            _calling(client, path, headers)
             kat.state = "COMPLETED"
             operation = kat.dials[-1]["inputs"]["operationId"]
             report = {

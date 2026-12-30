@@ -11,6 +11,7 @@ from app.integration.connectors.kat import KatClient
 from app.interaction import booking
 from app.playground import scope_for
 from app.runtime import checks
+from app.runtime.check_execution import CheckExecution
 from app.runtime.check_registry import ProposalRegistry
 from app.runtime.checks import ProposalNotRegistered
 from app.runtime.router import BOOKING_HEADER
@@ -21,6 +22,7 @@ from .run_helpers import until
 from .test_booking_inquiries import (
     NUMBER,
     TOKEN,
+    _calling,
     _device,
     _korean,
     _model,
@@ -40,6 +42,31 @@ def _offer(client, token):
     accepted = client.post("/api/notifications", headers=headers, json=notice).raise_for_status()
     (pid,) = accepted.json()["proposal_ids"]
     return headers, scope_for("api", name), pid, uri, item["revision"]
+
+
+def _waiting(client, owner, path):
+    view = wait_for_run(client, path, "waiting_approval", headers=owner, timeout=20)
+    return view["booking_state"]["current"]
+
+
+def _approve_inquiry(client, owner, path, approval):
+    decision = {
+        "approval_id": approval["approval_id"],
+        "approve": True,
+        "option_id": "inquire_only",
+    }
+    client.post(path + "/decision", headers=owner, json=decision).raise_for_status()
+
+
+def _answer(client, kat, approval):
+    """통화가 끝나고 첫 희망 시각이 가능하다는 보고가 도착한다."""
+    (dial,) = kat.dials
+    kat.state = "COMPLETED"
+    operation = dial["inputs"]["operationId"]
+    slot = _korean(approval["allowed_windows"][0]["start"])
+    report = {"operationId": operation, "outcome": "ANSWERED", "alternatives": [slot]}
+    headers, _ = sample_report(operation)
+    client.post("/kat/result", headers=headers, json=report).raise_for_status()
 
 
 def _absent(client, owner, pid):
@@ -252,7 +279,7 @@ def test_result_recovered_after_source_deleted_and_server_restarted(proxy, live,
             "option_id": "inquire_only",
         }
         client.post(path + "/decision", headers=owner, json=decision).raise_for_status()
-        first = _outcome(client, path, owner, "UNKNOWN")
+        _calling(client, path, owner)
         (dial,) = kat.dials
         assert dial["destination"] == NUMBER
         client.delete(uri, headers=owner, params={"revision": revision}).raise_for_status()
@@ -264,6 +291,49 @@ def test_result_recovered_after_source_deleted_and_server_restarted(proxy, live,
         report = {"operationId": operation, "outcome": "ANSWERED", "alternatives": [slot]}
         client.post("/kat/result", headers=headers, json=report).raise_for_status()
         result = _outcome(client, path, owner, "ANSWERED")
-        assert result["result_version"] == first["result_version"] + 1
         assert result["booking_result"]["alternatives"] == [slot]
         assert len(kat.dials) == 1
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize("route", ["auto", "openai"])
+def test_answer_of_a_reconfirmed_call_never_reaches_the_model(proxy, live, api, monkeypatch, route):
+    """발신 전에 서버가 재시작해 다시 승인한 문의도 통화의 답을 모델에 보내지 않는다."""
+    sink, kat = live
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", route)
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    monkeypatch.setattr(
+        "app.playground.KatClient", lambda settings: KatClient(settings, httpx.MockTransport(kat))
+    )
+    sent = _model(api)
+    entering = []
+
+    async def hold(execution, action):
+        entering.append(action.operation_id)
+        await asyncio.Event().wait()
+
+    with shared_client(proxy) as client:
+        owner, _, pid, _, _ = _offer(client, TOKEN)
+        check = client.post(
+            f"/api/proposals/{pid}/check", headers=owner, json={"request_id": str(uuid4())}
+        ).raise_for_status()
+        run_id = check.json()["run_id"]
+        path = "/api/runs/" + run_id
+        view = _waiting(client, owner, path)
+        with monkeypatch.context() as patch:
+            patch.setattr(CheckExecution, "_enter_phone", hold)
+            _approve_inquiry(client, owner, path, view["approval"])
+            client.portal.call(until, lambda: bool(entering))
+    with shared_client(proxy) as client:
+        view = _waiting(client, owner, path)
+        assert view["reason"] == "reconfirm" and not kat.dials
+        asked = len(sent)
+        _approve_inquiry(client, owner, path, view["approval"])
+        _calling(client, path, owner)
+        _answer(client, kat, view["approval"])
+        result = _outcome(client, path, owner, "ANSWERED")
+        assert result["status"] == "completed" and result["result_version"] == 1
+        client.portal.call(until, lambda: ("result", run_id) in sink.messages)
+        assert sink.messages.count(("result", run_id)) == 1
+        assert len(kat.dials) == 1
+    assert len(sent) == asked
