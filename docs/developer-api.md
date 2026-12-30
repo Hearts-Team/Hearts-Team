@@ -15,7 +15,7 @@
 | `/admin/` | Nginx Basic 인증. 키 관리는 지정한 관리자만 허용 |
 | `/developer/keys`와 하위 경로 | 지정한 Nginx 관리자 계정만 허용 |
 | `/api/` 아래 설정·실행·개인 일정·기기·알림·제안·승인 대기 | 개인별 API 키 |
-| `POST /api/auth/google` | Google ID 토큰. 허용 목록의 계정에만 개인 API 키 발급 ([앱의 Google 로그인](#앱의-google-로그인)) |
+| `POST /api/auth/google` | Google ID 토큰. 기존 팀원과 공개 가입이 허용된 계정에 개인 API 키 발급 ([앱의 Google 로그인](#앱의-google-로그인)) |
 | [`/api/widgets`와 하위 경로](interfaces.md#채팅-위젯) | 개인별 API 키. Runtime PostgreSQL 미설정 시 503 |
 
 로그인하면 서버가 난수 세션 쿠키(`Secure`, `HttpOnly`, `SameSite=Strict`)를 발급한다.
@@ -265,9 +265,11 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
 ```text
 앱: Google 로그인(openid email) → ID 토큰
   POST /api/auth/google {"id_token": "<ID 토큰>"}
-서버: Google 공개 키로 서명 확인 → 발급자·만료 → aud가 우리 앱 클라이언트인지 → 확인된 이메일이 허용 목록에 있는지
+서버: Google 서명·발급자·만료·대상 앱·계정 ID·이메일 확인
+  기존 팀원 → 기존 키 소유자
+  그 밖의 계정 → 공개 가입을 켠 경우에만 Google 계정 ID로 소유자 결정
   200 → 기존 키 발급과 같은 응답(api_key, developer, expires_at …)
-  401 → 토큰 확인 실패 · 403 → 허용 목록에 없는 계정
+  401 → 토큰 확인 실패 · 403 → 이메일 미확인 또는 가입 불가
 ```
 
 - 앱은 받은 `api_key`를 기기의 안전한 저장소(iOS Keychain, Android Keystore)에 두고 이후 요청에 `X-API-Key`로 보낸다. 키는 30일 뒤 만료되며 그때 다시 Google로 로그인한다.
@@ -276,6 +278,8 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
 - 서버 설정(`/opt/hearts/.env`):
   - `HEARTS_GOOGLE_CLIENT_IDS`: Google Cloud `hearts-dev`의 iOS 클라이언트 ID와 웹 클라이언트 ID(쉼표 구분). Android 앱의 ID 토큰은 앱에 넣은 웹 클라이언트 ID를 `aud`로 쓰므로, Android 클라이언트(패키지 이름·SHA-1 등록용) ID는 넣지 않아도 된다.
   - `HEARTS_GOOGLE_LOGIN_ALLOW`: `이메일=키 소유자 이름` 목록(쉼표 구분). 소유자 이름은 관리자가 발급하던 이름과 같게 두어야 같은 실행 기록을 본다.
-  - 둘 중 하나만 설정하면 서버가 시작하지 않는다. 바꾼 뒤 API 컨테이너를 다시 만든다.
+  - `HEARTS_GOOGLE_SIGNUP=1`이면 목록에 없는 계정도 첫 로그인 때 개인 키를 받는다. 이때 목록은 생략할 수 있다. 기본값 `0`은 등록된 팀원에게만 발급한다. 설정을 바꾸면 API 컨테이너를 다시 만든다.
+  - 공개 가입자는 이메일이 바뀌어도 같은 Google 계정이면 같은 기록을 본다. 기존 팀원 연결은 우선하므로 목록을 유지하고 공개 가입자의 이메일을 다른 소유자에 연결하지 않는다. 공개 가입자에게는 웹과 API 모두 팀 통계 조회를 허용하지 않는다.
+  - 공개 가입을 끄면 목록 밖 계정에 새 키를 발급하지 않는다. 이미 발급된 키는 만료 또는 폐기될 때까지 유효하다. 전체 일일 예산은 그대로 적용되며 개인 한도는 키마다 따로 계산한다.
 - 기존 프록시를 쓴다면 [Nginx 예시](../deploy/playground.nginx.conf.example)의 `/api/auth/google` 블록을 적용한다. 로그인과 같은 요청 제한을 쓴다.
-- Google Cloud 동의 화면은 테스트 모드다. 허용 목록의 이메일을 테스트 사용자로도 등록해야 로그인할 수 있다. 요청 권한은 `openid email`만 쓴다.
+- Google Cloud 사용자 유형은 외부로 설정한다. [기본 로그인](https://support.google.com/cloud/answer/15549945?hl=ko)은 `openid email`만 요청하므로 테스트 모드에서도 테스트 사용자 등록이 필요 없다. 캘린더 읽기는 별도로 권한을 요청한다.

@@ -255,6 +255,7 @@ def install_playground(
     ):
         # 키 소유자와 Basic 관리자의 이름이 같아도 권한과 실행 기록은 분리한다.
         request.state.can_manage_keys = bool(admin) and identity == ("basic", admin)
+        request.state.can_view_metrics = not identity[1].startswith(google_login.PUBLIC_PREFIX)
         request.state.web_session = identity[0] == "session"
         # 유효성을 확인한 로그인 키 하나만 허용한다. 같은 소유자의 다른 키에는 상속하지 않는다.
         request.state.can_view_team_usage = (
