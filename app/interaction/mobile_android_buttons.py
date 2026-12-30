@@ -120,7 +120,10 @@ def commits(element: Element) -> bool:
     label, context = element.label, element.context or ""
     parts = _parts(label)
     if STATE.fullmatch(context):
-        return any(_CONSENT.search(part) or _asks(part, option=True) for part in parts)
+        # 숫자만 읽히면 무엇을 켜는지 모른다. 찜 버튼은 찜한 사람 수만 읽히기도 한다.
+        return not any(c.isalpha() for c in label) or any(
+            _CONSENT.search(part) or _asks(part, option=True) for part in parts
+        )
     if _cut(label):
         parts = _parts(label + context)
     elif len(parts) >= 3:

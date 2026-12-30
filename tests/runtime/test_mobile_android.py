@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+import sys
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
 from app.contracts.mobile_use import Element, MobileOffer, Observe, Screen
+from app.core.budget import BudgetExceeded
 from app.interaction import mobile_android, mobile_android_buttons, mobile_use
 from app.runtime import mobile
 
@@ -75,8 +77,10 @@ class Phone:
             found = [e["id"] for e in shown["screen"]["elements"] if e["label"] == label]
             direction = "down" if op == "scroll" else ""
             return mobile_use.Choice(
+                goal_status="met" if op == "done" else "pending",
                 op=op,
-                target=found[0] if found else "",
+                # 숫자와 쉼표뿐인 답은 모델이 번호를 잘못 적은 경우다.
+                target=found[0] if found else label if set(label) <= set("0123456789,") else "",
                 text="",
                 direction=direction,
                 message=message,
@@ -122,6 +126,50 @@ def phone(monkeypatch):
     loop.call_soon_threadsafe(loop.stop)
     thread.join()
     loop.close()
+
+
+def test_a_malformed_number_is_asked_again(phone):
+    device = phone(quantity=None)
+    names = (text("치즈버거"), text("6,900원"))
+    reply = device.sees(
+        *names, choose=[("done", "1,2", "찾았어요."), ("done", "치즈버거", "찾았어요.")]
+    )
+    assert reply.kind == "done"
+    assert "하나만" in device.asked[1][0] and "하나만" not in device.asked[0][0]
+    wrong = [("done", "99", "찾았어요.")] * mobile.ANDROID_CHOICES
+    assert phone(quantity=None).sees(*names, choose=wrong).kind == "handoff"
+
+
+def test_the_add_guide_follows_what_the_model_may_tap(phone, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "APP", "com.sampleapp")
+    page = (text("치즈버거 · 6,900원"), button("담기", "치즈버거 · 6,900원"), button("닫기"))
+
+    def guides(quantity, *choose):
+        device = phone(quantity=quantity, app="com.sampleapp")
+        device.sees(*page, choose=choose)
+        return [shown["app_guide"]["id"] for _, shown in device.asked]
+
+    assert guides(1, "담기") == ["product/add"]
+    # 담기를 허락받지 않았거나 서버가 방금 거절했으면 담으라고 안내하지 않는다.
+    assert guides(None, "담기", "닫기") == ["product/list", "product/list"]
+    assert guides(2, "담기", "닫기") == ["product/add", "product/list"]
+
+
+def test_a_spent_model_budget_is_not_reported_as_an_unclear_screen(phone, monkeypatch):
+    device = phone(quantity=None)
+
+    async def refuse(**_):
+        raise BudgetExceeded("화면 비밀")
+
+    monkeypatch.setattr(mobile_use.gateway, "structured", refuse)
+    reply = device.sees(button("가게"), choose=[])
+    assert reply.kind == "handoff" and "예산" in reply.message and "비밀" not in reply.message
+
+
+def test_a_long_search_is_not_cut_by_the_ios_command_limit(phone):
+    device = phone(quantity=None)
+    for i in range(mobile.MAX_COMMANDS + 5):
+        assert device.sees(button(f"가게 {i}"), choose=[f"가게 {i}"]).kind == "command"
 
 
 SHOP = "가상버거 시험점 · 치즈버거, 새우버거 · 평점 4.8 · 최소주문 12,000원 · 예약주문"
@@ -391,6 +439,28 @@ def test_adds_from_a_list_without_opening_the_product(phone, quantity, sent):
         assert len(device.asked) == 4
 
 
+def test_read_only_cart_lookup_can_open_but_not_change_the_cart(phone):
+    device = phone(quantity=None)
+    for label in ("장바구니", "View Cart 1 ₩9,900"):
+        reply = device.sees(button(label), choose=[label])
+        assert reply.kind == "command" and reply.op == "tap"
+    controls = ("담기", "수량 증가", "수량 감소")
+    reply = device.sees(*(button(label) for label in controls), choose=controls)
+    assert reply.kind == "handoff"
+
+
+def test_list_counter_does_not_prove_the_open_cart_contains_the_item(phone):
+    device = phone()
+    card = "사과 · 3,600원"
+    assert device.sees(button(card), button("담기", card), choose=["담기"]).kind == "command"
+    counter = text("1 item in cart", card)
+    choices = [("done", counter[1], "담았어요."), "Cart"]
+    assert device.sees(button(card), counter, button("Cart"), choose=choices).target == "3"
+    claims = [("done", "자두", "담았어요.")] * mobile.ANDROID_CHOICES
+    cart = (text("Cart"), text("자두"), text("수량 1개"))
+    assert device.sees(*cart, choose=claims).kind == "handoff"
+
+
 def test_the_count_on_a_list_button_counts(phone):
     card = "새우버거 · 3,600원 · 1개 남음"
     page = (button(card), button("2개 담기", card))
@@ -440,6 +510,20 @@ def test_a_product_page_is_not_a_list(phone, extra, beside):
     )[:-2]
     reply = phone().sees(*page, choose=[main[1]] * mobile.ANDROID_CHOICES)
     assert reply.kind == "handoff"
+
+
+@pytest.mark.parametrize(
+    "name, quantity, expected",
+    [("치즈버거", 1, "done"), ("새우버거", 1, "handoff"), ("치즈버거", 2, "handoff")],
+)
+def test_next_observation_needs_matching_product_and_quantity(phone, name, quantity, expected):
+    device = bought(phone)
+    device.run.instructions = ["치즈버거 하나 담고 상세 내역까지 확인해줘"]
+    assert device.sees(*CART, button("상세 내역"), choose=["상세 내역"]).kind == "command"
+    claims = [("done", name, "상세 내역을 확인했어요.")] * mobile.ANDROID_CHOICES
+    result = device.sees(text("상세 내역"), text(name), text(f"수량 {quantity}개"), choose=claims)
+    assert device.asked[-1][1]["cart_verified"] is True
+    assert result.kind == expected
 
 
 def test_a_cart_with_another_product_at_the_same_price_is_no_evidence(phone):
@@ -659,6 +743,10 @@ def test_controls_that_only_look_something_up_are_sent(phone, label):
         ("선물 포장 · +1,000원", True),
         ("Remove onion · +₩0", True),
         ("Papaya · +₩500", True),
+        ("10개", True),
+        # 배민 상품 화면의 찜 버튼은 이름 없이 찜한 사람 수만 읽힌다.
+        ("6", False),
+        ("1,024", False),
         ("삭제", False),
         ("허용", False),
         ("정기배송", False),

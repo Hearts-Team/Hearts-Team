@@ -464,7 +464,8 @@ async def begin_run(
             raise HTTPException(422, "모바일 탐색에는 실제 모델이 필요합니다.")
         if not body.request_id or body.voice:
             raise HTTPException(422, "모바일 실행에는 요청 ID와 텍스트 지시가 필요합니다.")
-        session = mobile.MobileSession(body.mobile, digest, body.message)
+        session_factory = getattr(request.app.state, "mobile_session_factory", mobile.MobileSession)
+        session = session_factory(body.mobile, digest, body.message)
     elif "x-mobile-token" in request.headers:
         raise HTTPException(422, "모바일 실행 정보가 필요합니다.")
     runs: dict[UUID, Run] = request.state.runs
