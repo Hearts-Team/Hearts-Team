@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Self
 from uuid import UUID
 
 from fastapi import (
@@ -23,7 +23,7 @@ from fastapi import (
 from fastapi.responses import StreamingResponse
 from psycopg import Error as DatabaseError
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.contracts import (
     ApprovalStatus,
@@ -33,6 +33,7 @@ from app.contracts import (
     ClarificationAnswer,
     ProposalCheck,
 )
+from app.contracts.files import MAX_FILES, FileProblem
 from app.contracts.mobile_use import (
     MobileOffer,
     MobileReply,
@@ -51,6 +52,7 @@ from app.core.metrics import RETENTION_DAYS
 from app.core.metrics_report import MetricsReport, build
 from app.core.quota import QuotaManager, QuotaSettings, QuotaSubject
 from app.core.usage import UsageTracker
+from app.integration.files import files_for
 from app.integration.venues import (
     Book,
     CalendarPlan,
@@ -63,6 +65,7 @@ from app.integration.venues import (
 from app.interaction import mobile_route, shopping
 from app.interaction.computer_use import transport
 from app.interaction.voice import VoiceCharacter
+from app.memory.conversation import own_words
 
 from . import mobile
 from .activity import ActivityPage
@@ -80,6 +83,7 @@ from .check_requests import CheckRequests
 from .check_state import ClosedCheck
 from .check_store import CheckConflict
 from .checkpoint import RUNS, decode_run_entry, open_storage, runtime_owner
+from .file_tools import NO_TEXT
 from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacity
 
 MAX_RUNS = 50
@@ -281,6 +285,13 @@ class StartRun(BaseModel):
         default=None,
         description="모바일 탐색에만 사용합니다. request_id와 X-Mobile-Token이 필요합니다.",
     )
+    files: list[UUID] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_FILES,
+        description="먼저 올린 파일의 file_id입니다. 중복 없이 보냅니다. "
+        "OpenAI 모드의 텍스트 실행에서만 사용할 수 있습니다.",
+    )
     request_id: UUID | None = Field(
         default=None,
         description="같은 요청을 다시 보낼 때만 재사용하는 UUID입니다. 실행 기록이 남아 있는 동안 유효합니다.",
@@ -303,6 +314,12 @@ class StartRun(BaseModel):
         default="woman",
         description="음성 출력에 사용할 캐릭터입니다. voice가 false이면 합성하지 않습니다.",
     )
+
+    @model_validator(mode="after")
+    def unique_files(self) -> Self:
+        if self.files and len(set(self.files)) != len(self.files):
+            raise ValueError("같은 파일을 두 번 첨부할 수 없습니다.")
+        return self
 
 
 class DecideRun(BaseModel):
@@ -428,7 +445,9 @@ ConversationRun = Annotated[Run, Depends(conversation_run)]
     status_code=202,
     summary="Agent Loop 실행",
     responses={
-        404: {"description": "같은 request_id로 접수한 실행이 만료되었습니다."},
+        404: {
+            "description": "같은 request_id로 접수한 실행이 만료되었거나 첨부한 파일이 없습니다."
+        },
         409: {"description": "다른 요청에 사용한 request_id"},
         429: {"description": "동시 실행 한도 초과"},
         503: {"description": "최초 저장 또는 재요청한 실행의 상태를 확인하지 못했습니다."},
@@ -448,6 +467,24 @@ async def start_run(body: StartRun, request: Request) -> RunView:
     return await begin_run(body, request)
 
 
+async def _send_files(body: StartRun, request: Request) -> HTTPException | None:
+    """첨부한 파일을 보낸 것으로 바꾼다. 실패는 돌려주기만 하고 먼저 접수한 실행이 있는지 호출자가 본다."""
+    check_capacity()  # 실행하지 못할 요청의 파일을 오래 보관하지 않는다.
+    files = files_for(request.state.storage, request.state.scope)
+    try:
+        if files is None:
+            raise FileProblem("missing")
+        # 인용한 Hearts의 답과 앱이 대신 넣은 문장은 사용자가 파일에 대해 한 말이 아니다.
+        said = own_words(body.message)
+        await files.send(body.files, "" if said == NO_TEXT else said)
+    except FileProblem as exc:
+        return HTTPException(exc.status, exc.detail)
+    except Exception:
+        problem = FileProblem("unavailable")
+        return HTTPException(problem.status, problem.detail)
+    return None
+
+
 async def begin_run(
     body: StartRun,
     request: Request,
@@ -457,6 +494,8 @@ async def begin_run(
     chat_reply_hash: int | None = None,
 ) -> RunView:
     """learn이 False면 서버가 쓴 부탁이다. 실행은 같고, 그 문장에서 기억을 저장하거나 지우지 않는다."""
+    if body.files and (body.mobile is not None or body.voice or body.mode != "openai"):
+        raise HTTPException(422, "파일은 OpenAI 모드의 텍스트 대화에만 첨부할 수 있습니다.")
     session = None
     if body.mobile is not None:
         if not mobile.enabled(request):
@@ -475,8 +514,11 @@ async def begin_run(
     checks = getattr(request.state, "checks", None)
     if checks and len(runs) + checks.pending_count >= MAX_RUNS:
         await checks.expire_decisions()
-    # 조회부터 등록까지 양보하지 않는다. 재전송은 실행 자리를 추가로 쓰지 않는다.
-    if body.request_id is not None:
+
+    def accepted_before() -> Run | None:
+        """같은 요청으로 이미 접수한 실행. 재전송은 실행 자리를 추가로 쓰지 않는다."""
+        if body.request_id is None:
+            return None
         for run in runs.values():
             if (
                 run.checks is not None
@@ -500,12 +542,25 @@ async def begin_run(
                     )
                 )
                 or run.task.goal != body.message
+                or run.files != (body.files or [])
                 or run.mode != body.mode
                 or run.voice_character != (body.voice_character if body.voice else None)
             ):
                 raise HTTPException(409, "다른 요청에 사용한 request_id입니다.")
-            return await accepted_view(await get_run(request, run.id))
+            return run
+        return None
 
+    # 재전송이면 그사이 파일이 지워졌어도 처음 접수한 실행을 돌려준다.
+    run = accepted_before()
+    if run is None and body.files:
+        problem = await _send_files(body, request)
+        # 파일을 확인하는 동안 같은 요청이 먼저 접수됐을 수 있다.
+        run = accepted_before()
+        if run is None and problem:
+            raise problem
+    if run is not None:
+        return await accepted_view(await get_run(request, run.id))
+    # 위의 마지막 조회부터 등록까지 양보하지 않는다.
     if session:
         if (request.state.scope, body.request_id) in request.state.storage.unconfirmed:
             raise mobile.conflict()
@@ -522,6 +577,7 @@ async def begin_run(
     # 자리를 비우면서 앞 실행을 지울 수 있으므로 먼저 읽는다.
     before = runs.get(body.previous_run_id) if body.previous_run_id else None
     previous = None
+    previous_files = ()
     previous_visit = None
     # 모델 제공자를 바꾸면 앞에서 주고받은 말을 새 제공자에 보내지 않는다.
     if before and before.task.scope == request.state.scope and before.mode == body.mode:
@@ -538,6 +594,7 @@ async def begin_run(
         ):
             raise HTTPException(409, "앞선 예약 결과를 먼저 확인하세요.")
         previous = before.exchange()
+        previous_files = before.seen_files()
         previous_visit = before.suggested_visit()
     require_room(runs, checks.pending_count if checks else 0)
     run = Run(
@@ -553,7 +610,9 @@ async def begin_run(
         log_key_id=getattr(request.state, "log_key_id", None),
         usage_key_id=getattr(request.state, "usage_key_id", None),
         learn=learn,
+        files=body.files or (),
         previous=previous,
+        previous_files=previous_files,
         continues=body.previous_run_id is not None,
         previous_run_id=body.previous_run_id,
         previous_visit=previous_visit,

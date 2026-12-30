@@ -14,7 +14,7 @@
 | `GET /runs/metrics`, `GET /api/runs/metrics` | 로그인한 팀원 모두 허용. [기능별 합계](team-metrics.md)이며 사람별 수치는 없음 |
 | `/admin/` | Nginx Basic 인증. 키 관리는 지정한 관리자만 허용 |
 | `/developer/keys`와 하위 경로 | 지정한 Nginx 관리자 계정만 허용 |
-| `/api/` 아래 설정·실행·개인 일정·기기·알림·제안·승인 대기 | 개인별 API 키 |
+| `/api/` 아래 설정·실행·첨부 파일·개인 일정·기기·알림·제안·승인 대기 | 개인별 API 키 |
 | `POST /api/auth/{apple,kakao}/nonce` | 일회용 로그인 난수 발급 |
 | `POST /api/auth/{apple,kakao}` | 서명된 ID 토큰으로 공개 계정의 개인 API 키 발급 |
 | `POST /api/auth/google` | Google ID 토큰. 기존 팀원과 공개 가입이 허용된 계정에 개인 API 키 발급 ([앱의 Google 로그인](#앱의-google-로그인)) |
@@ -152,6 +152,41 @@ with hearts_client() as client:
 - `POST /api/runs/inbox/photo`: [휴대폰 시험 서버](../tools/phone_lab/README.md)에서 `style=photo`일 때만 위 두 UUID와 `consent: true`, `image`(최대 43,008바이트 JPEG의 표준 Base64)를 보냅니다. 원본 파일, 위치, 글과 답장은 제외합니다. 일반 메시지에는 사진을 넣지 않습니다.
 
 두 POST 모두 `Content-Length`를 포함한 64 KiB 이하 JSON 요청입니다. 성공하면 최신 목록을 반환합니다. 응답을 놓치면 먼저 조회하고 같은 내용만 같은 `request_id`로 다시 보냅니다. 대상이 바뀌었거나 같은 ID를 다른 요청에 썼으면 409입니다. 사진 분석은 전송 전에 요청을 기록합니다. 결과를 받지 못했을 때 같은 요청이나 이전 카드로 분석을 반복하지 않고 409를 반환합니다. 새 카드를 확인한 뒤 다시 결정합니다.
+
+## 채팅에 파일 첨부하기
+
+`GET /api/config`의 `attachments`가 `null`이 아닐 때만 사용합니다. 파일을 하나씩 올린 뒤 그 ID를 `files`에 넣어 메시지를 보냅니다. 지원하는 형식, 한도와 오류는 [채팅 첨부](interfaces.md#채팅-첨부)를 따릅니다. 메시지를 보내면 파일의 내용이 OpenAI로 전송되고 모델 비용이 발생합니다. 시험할 때는 가상 자료만 씁니다.
+
+| 요청 | 동작 |
+| --- | --- |
+| `POST /api/runs/files` | 파일 한 개를 올리고 201로 `file_id`, `name`, `media_type`, `size`, `expires_at`을 받습니다. |
+| `POST /api/runs` | 본문의 `files`에 올린 ID를 1~5개 넣습니다. `message`는 그대로 필수입니다. |
+| `DELETE /api/runs/files/{file_id}` | 보내지 않기로 한 파일을 지웁니다. 204이며 이미 없으면 404입니다. |
+
+```python
+from pathlib import Path
+from urllib.parse import quote
+from uuid import uuid4
+
+from examples.hearts_api import hearts_client
+
+photo = Path("receipt.jpg")
+file_id = str(uuid4())
+with hearts_client() as client:
+    if not client.get("/api/config").raise_for_status().json().get("attachments"):
+        raise SystemExit("이 서버는 파일을 받지 않습니다.")
+    headers = {
+        "Content-Type": "image/jpeg",
+        "X-File-Id": file_id,
+        "X-File-Name": quote(photo.name),
+    }
+    client.post("/api/runs/files", content=photo.read_bytes(), headers=headers).raise_for_status()
+    body = {"message": "이 영수증의 합계가 얼마야?", "files": [file_id], "request_id": str(uuid4())}
+    run = client.post("/api/runs", json=body).raise_for_status().json()
+    print(run["run_id"])
+```
+
+응답을 받지 못했으면 업로드는 같은 `X-File-Id`와 같은 내용으로, 메시지는 같은 `body`로 다시 보냅니다.
 
 ## 호출 예시
 

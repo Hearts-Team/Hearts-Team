@@ -18,6 +18,8 @@ CLIENT_HEADERS = {
     b"origin",
     b"x-api-key",
     b"x-calendar-access-token",
+    b"x-file-id",
+    b"x-file-name",
     b"x-hearts-booking-view",
     b"x-mobile-token",
 }
@@ -74,7 +76,8 @@ class PhoneProxy:
             (name.lower(), value)
             for name, value in scope["headers"]
             if name.lower() in CLIENT_HEADERS
-            and not (path in self.exact and name.lower() == b"x-api-key")
+            # 로그인 전의 경로에는 nginx처럼 키를 넘기지 않는다.
+            and not (path.startswith(("/api/auth/", "/health")) and name.lower() == b"x-api-key")
         ]
         # ASGI의 send와 receive를 그대로 넘겨 SSE 청크와 연결 해제를 지연시키지 않는다.
         trusted = scope | {"headers": forwarded + self.trusted, "scheme": "https"}

@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_nginx_access_log_only_uses_bounded_request_labels():
-    config = (ROOT / "deploy/playground.nginx.conf.example").read_text()
+    config = (ROOT / "deploy/playground.nginx.conf.example").read_text(encoding="utf-8")
     assert re.findall(r"(?m)^\s*access_log\s+([^;]+);", config) == [
         "/var/log/nginx/access.log hearts_private"
     ]
@@ -36,6 +36,12 @@ def test_nginx_access_log_only_uses_bounded_request_labels():
         for rule in mapping[1].split(";"):
             if rule.strip():
                 assert re.fullmatch(r"[a-zA-Z]+", rule.split()[-1])
+
+    # 첨부 파일 ID가 든 경로도 다른 실행 요청과 같은 이름으로만 남는다.
+    (runs,) = re.findall(r"~(\S+) runs;", config)
+    file_id = "00000000-0000-4000-8000-000000000001"
+    for path in ("/api/runs/files", f"/api/runs/files/{file_id}", f"/runs/files/{file_id}"):
+        assert re.match(runs, path)
 
 
 def test_compose_passes_every_documented_phone_setting():

@@ -39,6 +39,7 @@ docker compose up --build api
 - [모바일 탐색 v1 · 서버 설정과 앱 연동 예시](docs/mobile-use.md) · [Android 배민 담기 목표](docs/intent/android-mobile-use.md)와 [명세](docs/spec/SPEC-android-mobile-use.md)
 - [공공 API 134개 · 도구 검색과 Titan 임베딩](docs/public-api-catalog.md)
 - [공통 데이터와 인터페이스 설계 범위](docs/interfaces.md)
+- [채팅에 사진과 파일 첨부하기](docs/interfaces.md#채팅-첨부)
 - [새 업무에 기존 도구와 승인 규격 재사용하기](docs/reusable-actions.md)
 - [기존 Agent Loop로 매장 예약하기 · Android 1.5 채팅과 Hearts 일정](docs/date-course.md)
 - [개인 일정과 알림으로 예약 시간 문의하기](docs/notification-contracts.md)
