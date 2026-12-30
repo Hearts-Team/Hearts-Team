@@ -7,6 +7,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from hashlib import sha256
 from typing import Protocol
 from uuid import UUID
 
@@ -91,6 +92,11 @@ class StoredFile(Contract):
     said: str = Field(default="", max_length=500, repr=False)
     summary: str = Field(default="", max_length=200, repr=False)
 
+    @property
+    def revision(self) -> str:
+        """재업로드를 구분한다. 실행 기록에는 원본 위치나 내용의 해시를 넣지 않는다."""
+        return sha256(f"{self.file_id}:{self.blob}".encode()).hexdigest()
+
     def view(self) -> FileView:
         return FileView(
             file_id=self.file_id,
@@ -157,8 +163,8 @@ class Files(Protocol):
 
     async def open(self, file_id: UUID) -> FileContent: ...
 
-    async def describe(self, file_id: UUID, summary: str) -> None:
-        """그 사이 지워진 파일은 되살리지 않는다."""
+    async def describe(self, file_id: UUID, summary: str, *, revision: str | None = None) -> None:
+        """그 사이 지워졌거나 다른 버전으로 바뀐 파일에 옛 설명을 붙이지 않는다."""
         ...
 
     async def delete(self, file_id: UUID) -> bool:

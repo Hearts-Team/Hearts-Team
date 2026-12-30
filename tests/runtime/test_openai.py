@@ -171,7 +171,7 @@ def test_default_terra_round_trip_with_tool_and_usage(client, api):
 @pytest.mark.parametrize(
     ("status", "code", "failure"),
     [
-        (429, "rate_limit_exceeded", "RETRY_EXHAUSTED"),
+        (429, "rate_limit_exceeded", "OPENAI_THROTTLED"),
         (429, "insufficient_quota", "OPENAI_QUOTA"),
         (429, "billing_hard_limit_reached", "OPENAI_QUOTA"),
         (503, "service_unavailable", "MODEL_UNAVAILABLE"),
@@ -193,17 +193,20 @@ def test_no_hanging_or_leaking_on_rejection(client, api, status, code, failure, 
     events = run_logs()
     assert "offline-test" not in json.dumps(events)
     (attempt,) = [e for e in events if e["stage"] == "llm"]
+    if status == 429:
+        assert not {"cost_nano_usd", "input_tokens", "output_tokens"} & attempt.keys()
     if code == "rate_limit_exceeded":
         assert (attempt["status"], attempt["error_code"]) == ("throttled", "OPENAI_THROTTLED")
     else:
         assert (attempt["status"], attempt["error_code"]) == ("failed", failure)
 
 
-def test_transient_limit_retries_only_the_model_step(client, api, monkeypatch, budget_path):
+def test_transient_limit_keeps_the_hold_without_replaying_tool_or_model(
+    client, api, monkeypatch, budget_path
+):
     monkeypatch.setenv("HEARTS_LLM_RUN_USD", "1")
     monkeypatch.setattr("app.runtime.runs.BEDROCK_THROTTLE_DELAYS", (0,))
     monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_THROTTLE_DELAYS", (0,))
-    monkeypatch.setattr("app.core.throttling.random.random", lambda: 0.0)
     sent, responses = api
     responses.extend(
         [
@@ -216,21 +219,22 @@ def test_transient_limit_retries_only_the_model_step(client, api, monkeypatch, b
         ]
     )
     result = run(client)
-    assert result["status"] == "completed" and len(result["lookups"]) == 1
+    assert result["status"] == "failed" and len(result["lookups"]) == 1
+    assert result["summary"]["failure_code"] == "OPENAI_THROTTLED"
     usage = result["summary"]["bedrock"]
-    assert usage["total_requests"] == len(sent) == 3
-    assert usage["retries"] == 1 and usage["agent_calls"] == 2
-    assert sent[1]["input"] == sent[2]["input"]
-    assert usage["roles"][0]["retries"] == 1
+    assert usage["total_requests"] == len(sent) == 2 and len(responses) == 1
+    assert usage["retries"] == usage["roles"][0]["retries"] == 0 and usage["agent_calls"] == 2
+    assert usage["estimated_cost_usd"] is None
     with sqlite3.connect(budget_path) as db:
-        assert (
-            dict(db.execute("SELECT bucket, amount FROM spend"))["run:" + result["run_id"]] == 64000
-        )
+        ((held,),) = db.execute("SELECT amount FROM open_reservations WHERE pending=1")
+        total = dict(db.execute("SELECT bucket, amount FROM spend"))["run:" + result["run_id"]]
+        assert held > 0 and total == 32_000 + held
 
 
-def test_openai_outage_after_tool_retries_only_the_answer(client, api, monkeypatch, run_logs):
+def test_openai_outage_after_tool_stops_without_repeating_the_answer(
+    client, api, monkeypatch, run_logs
+):
     monkeypatch.setattr("app.runtime.runs.BEDROCK_THROTTLE_DELAYS", (0,))
-    monkeypatch.setattr("app.core.throttling.random.random", lambda: 0.0)
     sent, responses = api
     responses.extend(
         [
@@ -240,16 +244,16 @@ def test_openai_outage_after_tool_retries_only_the_answer(client, api, monkeypat
         ]
     )
     result = run(client)
-    assert result["status"] == "completed" and len(result["lookups"]) == 1
-    assert len(sent) == 3 and sent[1]["input"] == sent[2]["input"]
+    assert result["status"] == "failed" and len(result["lookups"]) == 1
+    assert result["summary"]["failure_code"] == "MODEL_UNAVAILABLE"
+    assert len(sent) == 2 and len(responses) == 1
     attempts = [e for e in run_logs() if e["stage"] == "llm"]
     assert [(e["attempt"], e["status"], e.get("error_code")) for e in attempts] == [
         (1, "completed", None),
         (1, "failed", "MODEL_UNAVAILABLE"),
-        (2, "completed", None),
     ]
     usage = result["summary"]["bedrock"]
-    assert usage["retries"] == 1 and usage["agent_calls"] == 2
+    assert usage["retries"] == 0 and usage["agent_calls"] == 2
     assert usage["estimated_cost_usd"] is None  # 503은 과금 여부를 모른다.
 
 

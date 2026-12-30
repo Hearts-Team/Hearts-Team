@@ -211,9 +211,13 @@ def test_retry_is_not_counted_as_another_judgement(open_inbox, converse, monkeyp
     converse.side_effect = fail_once(throttled())
 
     async def scenario():
-        judged = (await inbox.judge(create_bedrock_model(), sleep=no_wait)).summary()
+        tracker = await inbox.judge(create_bedrock_model(), sleep=no_wait)
+        judged = tracker.summary()
         assert (judged.agent_calls, judged.total_requests, judged.retries) == (2, 3, 1)
-        assert (judged.input_tokens, judged.output_tokens) == (20, 10)
+        assert judged.input_tokens is None and judged.output_tokens is None
+        assert judged.estimated_cost_usd is None
+        (row,) = tracker.models.values()
+        assert (row.inputs, row.outputs, row.missing) == (20, 10, 1)
 
         grouped = (await inbox.group(create_bedrock_model())).summary()
         assert (grouped.agent_calls, grouped.total_requests, grouped.retries) == (2, 2, 0)

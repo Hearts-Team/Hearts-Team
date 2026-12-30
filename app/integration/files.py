@@ -380,15 +380,22 @@ class OwnerFiles:
             text, truncated = await _work(read_text, file.media_type, data)
             data = None
         # 읽는 사이 지웠거나 만료된 파일은 모델에 보내지 않는다.
-        return FileContent(await self.get(file_id), data=data, text=text, truncated=truncated)
+        current = await self.get(file_id)
+        if current.blob != file.blob:
+            raise FileProblem("missing")
+        return FileContent(current, data=data, text=text, truncated=truncated)
 
-    async def describe(self, file_id: UUID, summary: str) -> None:
-        await _finish(self._describe(file_id, summary))
+    async def describe(self, file_id: UUID, summary: str, *, revision: str | None = None) -> None:
+        await _finish(self._describe(file_id, summary, revision))
 
-    async def _describe(self, file_id: UUID, summary: str) -> None:
+    async def _describe(self, file_id: UUID, summary: str, revision: str | None) -> None:
         async with _lock(self.store, self.namespace):
             file = await self._row(file_id)
-            if file and _now() < file.expires_at:
+            if (
+                file
+                and _now() < file.expires_at
+                and (revision is None or file.revision == revision)
+            ):
                 await self._save([file.model_copy(update={"summary": _short(summary, 200)})])
 
     async def delete(self, file_id: UUID) -> bool:

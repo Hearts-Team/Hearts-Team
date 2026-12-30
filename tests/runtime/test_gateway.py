@@ -11,9 +11,9 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
 from langchain_core.messages import HumanMessage
-from openai import APITimeoutError, InternalServerError
+from openai import APIConnectionError, APITimeoutError, InternalServerError
 
 from app.core import budget, gateway, throttling
 from app.core.bedrock_limiter import (
@@ -340,10 +340,12 @@ def test_bedrock_wrapped_throttle_obeys_retry_after_and_keeps_the_shared_limit()
             async with limiter.request("same") as wait:
                 return await wait(send())
 
-        with pytest.raises(throttling.BedrockRetryExhausted):
+        with pytest.raises(ClientError) as raised:
             await gateway.invoke(
                 role=ModelRole.AGENT, messages=[], model=SimpleNamespace(ainvoke=invoke)
             )
+        assert raised.value is error
+        assert throttling.failure_code(error) == "BEDROCK_THROTTLED"
         with pytest.raises(BedrockQueueTimeout):
             await invoke([])
         async with limiter.request("other"):
@@ -354,16 +356,30 @@ def test_bedrock_wrapped_throttle_obeys_retry_after_and_keeps_the_shared_limit()
 
 
 @pytest.mark.parametrize(
-    "error,attempts",
+    "error",
     [
-        (ClientError({"Error": {"Code": "ServiceUnavailableException"}}, "Converse"), 3),
-        (APITimeoutError(httpx.Request("POST", "https://example.invalid")), 2),
-        (ClientError({"ResponseMetadata": {"HTTPStatusCode": 503}}, "GetCallerIdentity"), 1),
+        ClientError({"Error": {"Code": "ThrottlingException"}}, "Converse"),
+        ClientError({"Error": {"Code": "ServiceUnavailableException"}}, "Converse"),
+        ClientError({"Error": {"Code": "ModelTimeoutException"}}, "Converse"),
+        ClientError({"Error": {"Code": "ModelNotReadyException"}}, "ConverseStream"),
+        ClientError({"ResponseMetadata": {"HTTPStatusCode": 503}}, "GetCallerIdentity"),
+        ClientError(
+            {"Error": {"Code": "ThrottlingException"}, "ResponseMetadata": {"HTTPStatusCode": 503}},
+            "Converse",
+        ),
+        ClientError(
+            {"Error": {"Code": "ThrottlingException"}, "ResponseMetadata": {"HTTPStatusCode": 529}},
+            "ConverseStream",
+        ),
+        EndpointConnectionError(endpoint_url="https://example.invalid"),
+        ReadTimeoutError(endpoint_url="https://example.invalid"),
+        APIConnectionError(request=httpx.Request("POST", "https://example.invalid")),
+        APITimeoutError(httpx.Request("POST", "https://example.invalid")),
     ],
 )
-def test_structured_retry_stops_at_the_failure_limit(monkeypatch, error, attempts):
-    wait = AsyncMock()
-    monkeypatch.setattr(throttling, "sleep", wait)
+def test_structured_failure_does_not_schedule_a_retry(monkeypatch, error):
+    defer = AsyncMock()
+    monkeypatch.setattr("app.core.bedrock_limiter.defer_retry", defer)
     chain = SimpleNamespace(ainvoke=AsyncMock(side_effect=error))
     model = SimpleNamespace(with_structured_output=lambda schema: chain)
     with pytest.raises(type(error)):
@@ -376,8 +392,8 @@ def test_structured_retry_stops_at_the_failure_limit(monkeypatch, error, attempt
                 delays=(1, 2, 4),
             )
         )
-    assert chain.ainvoke.await_count == attempts
-    assert wait.await_count == attempts - 1
+    chain.ainvoke.assert_awaited_once()
+    defer.assert_not_awaited()
 
 
 @pytest.mark.parametrize("fixed", [False, True])
@@ -426,7 +442,8 @@ def test_stream_rebuilds_only_an_unsent_request(moment, fixed):
         assert len(received) == (moment == "end")
 
 
-def test_openai_stream_does_not_retry_after_first_chunk():
+@pytest.mark.parametrize("chunk", [None, "", "partial"])
+def test_stream_outage_never_replays_the_request(monkeypatch, chunk):
     from langchain_core.messages import AIMessageChunk
 
     error = InternalServerError(
@@ -435,10 +452,15 @@ def test_openai_stream_does_not_retry_after_first_chunk():
         body=None,
     )
     received = []
+    defer = AsyncMock()
+    monkeypatch.setattr("app.core.bedrock_limiter.defer_retry", defer)
+    sent = []
 
     class BrokenStream:
         async def astream(self, messages):
-            yield AIMessageChunk(content="partial")
+            sent.append(messages)
+            if chunk is not None:
+                yield AIMessageChunk(content=chunk)
             raise error
 
     with pytest.raises(InternalServerError):
@@ -451,7 +473,30 @@ def test_openai_stream_does_not_retry_after_first_chunk():
                 delays=(0,),
             )
         )
-    assert len(received) == 1
+    assert sent == [["test"]]
+    assert [item.content for item in received] == ([] if chunk is None else [chunk])
+    defer.assert_not_awaited()
+
+
+def test_outage_after_throttle_cannot_reuse_the_previous_retry(monkeypatch):
+    limited = ClientError({"Error": {"Code": "ThrottlingException"}}, "Converse")
+    outage = ClientError({"Error": {"Code": "ServiceUnavailableException"}}, "Converse")
+    invoke = AsyncMock(side_effect=[limited, outage, "unexpected"])
+    defer = AsyncMock()
+    monkeypatch.setattr("app.core.bedrock_limiter.defer_retry", defer)
+    for index, expected in enumerate((limited, outage), start=1):
+        with pytest.raises(ClientError) as exc:
+            asyncio.run(
+                gateway.invoke(
+                    role=ModelRole.CHAT,
+                    model=SimpleNamespace(ainvoke=invoke),
+                    messages=["test"],
+                    delays=(0, 0),
+                )
+            )
+        assert exc.value is expected
+        assert invoke.await_count == index
+    defer.assert_not_awaited()
 
 
 def test_notices_are_read_by_the_main_model_not_the_mail_model(monkeypatch):

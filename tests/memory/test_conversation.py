@@ -16,7 +16,6 @@ from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 from app.contracts import Memory, Scope, Task, TaskStatus
-from app.core import throttling
 from app.memory import conversation
 from app.memory.conversation import SEOUL, own_words, use_memory
 from app.memory.extraction import EXTRACT_PROMPT, Extraction, extract
@@ -439,27 +438,17 @@ def test_failed_saving_still_answers_and_failed_selection_does_not():
     asyncio.run(scenario())
 
 
-def test_throttled_selection_is_retried_and_other_errors_are_not(monkeypatch):
-    waits = []
-
-    async def wait(seconds):
-        waits.append(seconds)
-
-    monkeypatch.setattr(throttling, "sleep", wait)
+@pytest.mark.parametrize("code", ["ThrottlingException", "AccessDeniedException"])
+def test_selection_surfaces_first_provider_error_without_resending(code):
     task = task_for(scope(), "저녁 골라 줘")
     records = [Memory(text="민수는 매운 걸 못 먹어", source="chat:0")]
 
-    model = Script(errors=[BUSY, BUSY], seen=[])
-    context = asyncio.run(build_context(task, records, model, throttle_delays=(1, 2, 4)))
-    assert context.memories == records and len(waits) == 2
-
-    with pytest.raises(ClientError):
-        asyncio.run(build_context(task, records, Script(errors=[BUSY] * 3), throttle_delays=(1, 2)))
-    denied = ClientError({"Error": {"Code": "AccessDeniedException"}}, "Converse")
-    waits.clear()
-    with pytest.raises(ClientError):
-        asyncio.run(build_context(task, records, Script(errors=[denied]), throttle_delays=(1, 2)))
-    assert waits == []
+    error = ClientError({"Error": {"Code": code}}, "Converse")
+    model = Script(errors=[error], seen=[])
+    with pytest.raises(ClientError) as raised:
+        asyncio.run(build_context(task, records, model, throttle_delays=(1, 2, 4)))
+    assert raised.value is error
+    assert [role for role, _ in model.seen] == ["Selection"]
 
 
 async def finish(run):

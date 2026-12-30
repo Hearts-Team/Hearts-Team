@@ -43,6 +43,8 @@ _CODES = {
     "key_daily",
     "user_daily",
     "policy_unavailable",
+    "reservation_mismatch",
+    "period_changed",
     "background",
     "invalid_estimate",
     "ledger_unavailable",

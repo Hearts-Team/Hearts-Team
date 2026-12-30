@@ -11,7 +11,7 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError
 
 
 class Failure(Enum):
-    THROTTLED = auto()  # 요청 제한. 출력 전 거절만 공용 대기와 비용 환급 대상이다.
+    THROTTLED = auto()  # 요청 제한. 같은 모델의 후속 호출을 늦춘다.
     OUTAGE = auto()  # 입력에 관계없이 실패하는 일시 장애
     UNCLEAR = auto()  # 특정 입력에서만 실패했을 수도 있다.
     REJECTED = auto()  # 입력 또는 요청 형식 오류
@@ -21,6 +21,7 @@ class Failure(Enum):
 
     @property
     def retryable(self) -> bool:
+        """일시 장애 분류. 사용자 요청의 재전송 가능 여부는 별도로 판단한다."""
         return self in (Failure.THROTTLED, Failure.OUTAGE, Failure.UNCLEAR)
 
     def can_retry_interactive(self, retries: int) -> bool:
@@ -61,7 +62,7 @@ def diagnostic_code(error: Exception) -> str:
 
 
 def classify(error: BaseException | None) -> Failure:
-    """SDK가 식별한 모델 오류만 재시도한다. 일반 TimeoutError나 취소는 포함하지 않는다."""
+    """진단과 전송 허가를 구분한다. 일반 TimeoutError나 취소는 SDK 오류가 아니다."""
     if isinstance(error, (APITimeoutError, HTTPClientError)):
         return Failure.UNCLEAR
     if isinstance(error, (APIConnectionError, BotoConnectionError)):
@@ -73,7 +74,17 @@ def classify(error: BaseException | None) -> Failure:
     elif isinstance(error, ClientError) and error.operation_name in _BEDROCK_OPERATIONS:
         code = error.response.get("Error", {}).get("Code")
         status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        # HTTP 제한을 다른 일시 장애로 해석해 메일 재시도·진단 호출을 보내지 않는다.
+        if status == 429:
+            return Failure.THROTTLED
         # 424로 감싼 응답은 원래 상태를 쓰고, 인증 실패 등은 400보다 세부 코드를 우선한다.
+        if code == "ThrottlingException" and status not in (None, 429):
+            # 상충하는 응답은 무과금 거절도, 메일 입력에 따라 달라지는 오류도 아니다.
+            if status in (401, 403, 404):
+                return Failure.ACCESS
+            if status == 408 or (isinstance(status, int) and 500 <= status < 600):
+                return Failure.OUTAGE
+            return Failure.STOP
         if code == "ModelErrorException":
             if status in (424, None):
                 status = error.response.get("originalStatusCode")

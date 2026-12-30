@@ -323,7 +323,8 @@ def test_transmission_only_once_per_send_and_unknown_totals(monkeypatch, tmp_pat
         asyncio.run(scenario())
         summary = ledger.report(1, key)[0].total
         assert summary.requests == 3 and summary.retries == 1
-        assert summary.total_tokens == 45 and summary.missing_usage_requests == 1
+        assert summary.total_tokens == 45 and summary.missing_usage_requests == 2
+        assert summary.unpriced_requests == 2
         assert summary.estimated_cost_usd is None and summary.known_cost_usd == 0.000057
     finally:
         ledger.close()
@@ -366,9 +367,9 @@ def test_mixed_known_and_unknown_sends_agree_across_all_totals(legacy, monkeypat
         writes=2,
         cost_nano=15_500,
         savings_nano=-500,
-        missing=1,
+        missing=2,
         unknown_cache=1,
-        unpriced=2,
+        unpriced=3,
     )
     state = UsageTracker(tracker.snapshot()).snapshot()
     (total,) = state["models"]
@@ -376,7 +377,7 @@ def test_mixed_known_and_unknown_sends_agree_across_all_totals(legacy, monkeypat
         region="openai",
         model_id=OPENAI_MODEL_ID,
         requests=4,
-        missing=1,
+        missing=2,
         inputs=30,
         outputs=4,
         reads=0,

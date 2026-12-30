@@ -234,19 +234,12 @@ def test_calculation_routes_from_live_memories_after_model_setup(
 
 
 @pytest.mark.parametrize("selected", [True, False])
-def test_calculation_retry_keeps_original_indices_when_a_memory_disappears(
+def test_calculation_keeps_original_indices_when_a_memory_disappears(
     api, monkeypatch, reopen, selected
 ):
     monkeypatch.setenv("HEARTS_MEMORY", "1")
-    monkeypatch.setattr(runs, "BEDROCK_THROTTLE_DELAYS", (0,))
-    monkeypatch.setattr("app.core.throttling.random.random", lambda: 0.0)
     sent, replies = api
-    replies.extend(
-        [
-            {"status_code": 503, "json": {"error": {"message": "offline-test"}}},
-            response(call("Selection", ids=[2] if selected else [])),
-        ]
-    )
+    replies.append(response(call("Selection", ids=[2] if selected else [])))
     if selected:
         replies.append(response(message("5개"), model=LUNA))
     removed = Memory(text="옛 산식", source="chat:1")
@@ -270,14 +263,13 @@ def test_calculation_retry_keeps_original_indices_when_a_memory_disappears(
             await run.worker
             result = run.view()
             assert result.message == ("5개" if selected else "5")
-            assert [r["model"] for r in sent] == [TERRA, TERRA] + ([LUNA] if selected else [])
-            assert sent[0]["input"] == sent[1]["input"]
+            assert [r["model"] for r in sent] == [TERRA] + ([LUNA] if selected else [])
             for request in sent:
                 body = json.dumps(request["input"], ensure_ascii=False)
                 assert removed.text not in body and kept.text in body
             assert result.summary is not None and result.summary.bedrock is not None
-            assert result.summary.bedrock.retries == 1
-            assert result.summary.bedrock.estimated_cost_usd is None
+            assert result.summary.bedrock.retries == 0
+            assert result.summary.bedrock.estimated_cost_usd is not None
 
     asyncio.run(scenario())
 

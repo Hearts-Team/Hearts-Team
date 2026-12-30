@@ -3,7 +3,9 @@
 import asyncio
 import json
 import logging
+import sqlite3
 from base64 import b64encode
+from contextlib import closing
 from copy import copy
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -17,7 +19,7 @@ from app.contracts import Action, Scope, Task, ToolOutcome
 from app.contracts.files import MAX_FILES, FileContent, FileKind, FileProblem, StoredFile
 from app.contracts.interfaces import ActionConflict
 from app.core import budget, gateway, llm
-from app.core.bedrock_limiter import EvidenceChanged, WaitBudget, verify_evidence
+from app.core.bedrock_limiter import EvidenceChanged, WaitBudget, verify_evidence, wait_scope
 from app.core.budget import (
     IMAGE_TOKENS,
     IMAGE_TOKENS_UNSET,
@@ -121,8 +123,9 @@ class FakeFiles:
             return FileContent(file, text=body)
         return FileContent(file, data=body)
 
-    async def describe(self, file_id, summary):
-        if file := self.rows.get((self.scope, file_id)):
+    async def describe(self, file_id, summary, *, revision=None):
+        file = self.rows.get((self.scope, file_id))
+        if file and (revision is None or file.revision == revision):
             self.rows[self.scope, file_id] = file.model_copy(update={"summary": summary})
 
     async def delete(self, file_id):
@@ -231,7 +234,7 @@ def api(monkeypatch):
         return httpx.Response(200, json=body, request=request)
 
     local = httpx.AsyncClient(transport=httpx.MockTransport(send))
-    monkeypatch.setattr(llm, "_LimitedOpenAI", partial(llm._LimitedOpenAI, http_async_client=local))
+    monkeypatch.setattr(llm, "DefaultAsyncHttpxClient", lambda **kwargs: local)
     yield sent, outputs
     asyncio.run(local.aclose())
 
@@ -275,7 +278,9 @@ class Model:
         return self
 
     async def ainvoke(self, messages, **options):
-        await verify_evidence()  # transmission이 비용을 잡은 뒤 SDK 호출 직전에 하는 확인
+        await verify_evidence(
+            before_send=True
+        )  # transmission이 비용을 잡은 뒤 SDK 호출 직전에 하는 확인
         self.sent.append(messages)
         return self.answer
 
@@ -549,6 +554,26 @@ async def use(spec, **args):
     return message, message.artifact
 
 
+def test_open_pins_the_original_even_when_the_next_refresh_fails():
+    async def scenario():
+        files, revisions = FakeFiles(ME), {}
+        old = files.put(stored())
+        files.put(stored("other.jpg"))
+        found = FileInput(files, revisions=revisions)
+        message, result = await use(tools(found)["open_file"], ref=old.file_id.hex)
+        assert result == ToolOutcome.SUCCEEDED
+        files.down = True
+        await found.attach(ASK, [*ASK, message])
+        assert revisions == {old.file_id: old.revision}
+        files.down = False
+        files.put(stored("changed.jpg", file_id=old.file_id))
+        following = FileInput(files, earlier=found.opened, revisions=revisions)
+        text, blocks = parts(await following.attach(ASK, ASK))
+        assert not blocks and file_tools.GONE in text and "changed.jpg" not in text
+
+    asyncio.run(scenario())
+
+
 def test_find_keeps_only_ids_until_the_list_is_sent():
     async def scenario():
         files = FakeFiles(ME)
@@ -559,9 +584,11 @@ def test_find_keeps_only_ids_until_the_list_is_sent():
         ancient = files.put(stored("옛날.jpg", uploaded_at=NOW - timedelta(days=20)))
         files.put(stored("남의 파일.jpg"), scope=ME.model_copy(update={"user_id": uuid4()}))
         unsent = files.put(stored("보내지 않음.jpg", sent=False))
-        found = FileInput(files)
+        revisions = {}
+        found = FileInput(files, revisions=revisions)
         spec = tools(found)["find_files"]
         message, outcome = await use(spec, query="계약서", days=7)
+        assert revisions == {old.file_id: old.revision, new.file_id: new.revision}
         assert outcome == ToolOutcome.SUCCEEDED and not spec.needs_approval
         saved = json.loads(message.text)
         assert saved == {"found": [str(old.file_id), str(new.file_id)], "total": 2}
@@ -735,7 +762,7 @@ def test_a_file_deleted_while_waiting_to_send_is_not_sent(monkeypatch):
                 files.rows.pop((ME, lost.file_id))
 
         files.on_recent = drop
-        budget = WaitBudget(verify_send=found.verify)
+        budget = WaitBudget(verify_input=found.verify)
         assert (await ask(partial(found.attach, ASK, ASK), model, budget=budget)).text == "답변"
 
     asyncio.run(scenario())
@@ -744,6 +771,61 @@ def test_a_file_deleted_while_waiting_to_send_is_not_sent(monkeypatch):
     assert blocks == ["image_url"] and file_tools.GONE in text and "지움.jpg" not in text
     assert b64encode(b"KEPT").decode() in str(request)
     assert b64encode(b"LOST").decode() not in str(request)
+
+
+@pytest.mark.parametrize("change", ["removed", "over", "replaced"])
+def test_gateway_excludes_file_deleted_during_sdk_preparation(
+    api, budget_path, monkeypatch, change
+):
+    """첫 예약 뒤에 지운 파일이 인계되지 않고 다시 만든 요청만 과금된다."""
+    monkeypatch.setenv("HEARTS_LLM_RUN_USD", "1")
+    sent, _ = api
+    files = FakeFiles(ME)
+    photo = files.put(stored("removed.jpg", summary="known"), b"OLD-PHOTO")
+    ids = [photo.file_id]
+    if change == "over":
+        monkeypatch.setattr(file_tools, "MAX_ATTACHED_BYTES", photo.size)
+        ids.insert(0, files.put(stored("keep.jpg", summary="known")).file_id)
+    found = FileInput(files, ids)
+    model = llm.create_openai_model()
+    prepared = []
+
+    async def remove_before_http(request):
+        prepared.append(b"removed.jpg" in request.content)
+        if len(prepared) == 1:
+            assert (b64encode(b"OLD-PHOTO") in request.content) == (change != "over")
+            del files.rows[ME, photo.file_id]
+            if change == "replaced":
+                files.put(stored("new.jpg", file_id=photo.file_id, summary="known"), b"NEW-PHOTO")
+
+    model.root_async_client._client.event_hooks["request"].insert(0, remove_before_http)
+    current = tracker()
+
+    async def run():
+        with using(current):
+            return await gateway.invoke(
+                role=ModelRole.AGENT,
+                model=model,
+                messages=partial(found.attach, ASK, ASK),
+                budget=WaitBudget(verify_input=found.verify),
+            )
+
+    assert asyncio.run(run()).text == "답변"
+    assert prepared == [True, False]
+    assert len(sent) == current.summary().total_requests == 1
+    assert current.summary().retries == 0
+    assert b64encode(b"OLD-PHOTO").decode() not in str(sent)
+    assert "removed.jpg" not in str(sent) and photo.file_id.hex[:8] not in str(sent)
+    assert "new.jpg" not in str(sent) and b64encode(b"NEW-PHOTO").decode() not in str(sent)
+    assert ("keep.jpg" in str(sent)) == (change == "over")
+    with closing(sqlite3.connect(budget_path)) as db:
+        assert not db.execute("SELECT 1 FROM open_reservations").fetchone()
+        spent = dict(db.execute("SELECT bucket, amount FROM spend"))
+        assert (
+            spent[f"run:{current.run_id}"]
+            == round(current.summary().estimated_cost_usd * budget.NANO)
+            > 0
+        )
 
 
 async def nothing(*_):
@@ -756,10 +838,11 @@ def test_only_the_last_check_before_sending_can_reject():
         photo = files.put(stored(summary="설명 있음"))
         found = FileInput(files, [photo.file_id])
         await found.attach(ASK, ASK)
-        await found.verify()
-        files.rows.clear()
-        # 응답을 받은 뒤의 확인이다. 이미 보낸 요청의 답을 버리지 않는다.
-        await found.verify()
+        with wait_scope(WaitBudget(verify_input=found.verify)):
+            await verify_evidence(before_send=True)
+            files.rows.clear()
+            # 응답을 받은 뒤의 확인이다. 이미 보낸 요청의 답을 버리지 않는다.
+            await verify_evidence()
         await found.attach(ASK, ASK)
         files.put(photo)
         await found.attach(ASK, ASK)
@@ -805,6 +888,33 @@ def test_description_starts_with_the_answer_and_is_stored_once():
     label, photo = user.content
     assert "이거 버려야 해?" in label["text"] and photo["image_url"]["detail"] == "low"
     assert "고지서" not in str(user.content)
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_description_cannot_send_a_file_removed_during_sdk_preparation(
+    api, budget_path, monkeypatch, replace
+):
+    monkeypatch.setenv("HEARTS_LLM_RUN_USD", "1")
+    sent, _ = api
+    files = FakeFiles(ME)
+    photo = files.put(stored())
+    current = tracker()
+    model = llm.create_openai_model()
+    prepared = []
+
+    async def remove_before_http(request):
+        prepared.append(request.method)
+        files.rows.clear()
+        if replace:
+            files.put(stored("new.jpg", file_id=photo.file_id))
+
+    model.root_async_client._client.event_hooks["request"].insert(0, remove_before_http)
+    with using(current):
+        asyncio.run(describe(files, [photo.file_id], model))
+    assert prepared == ["POST"] and not sent
+    assert current.summary() is None
+    with closing(sqlite3.connect(budget_path)) as db:
+        assert not db.execute("SELECT 1 FROM open_reservations").fetchone()
 
 
 def test_description_uses_the_runs_tracker_through_the_sdk(api):

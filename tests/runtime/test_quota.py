@@ -1,6 +1,7 @@
 """계정·요금제 연동 지점을 임시 원장과 가짜 요금제로 검증한다."""
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -8,7 +9,7 @@ from uuid import uuid4
 
 import pytest
 
-from app.core.budget import NANO, BudgetExceeded
+from app.core.budget import NANO, BudgetExceeded, VerifiedCharge
 from app.core.config import OPENAI_MODEL_ID
 from app.core.key_usage import UsageLedger
 from app.core.quota import QuotaManager, QuotaSubject
@@ -22,6 +23,46 @@ def ledger(tmp_path, monkeypatch):
         monkeypatch.delenv("HEARTS_LLM_" + name, raising=False)
     monkeypatch.setenv("HEARTS_LLM_BUDGET_PATH", str(path))
     return path
+
+
+@pytest.mark.parametrize("owner", [None, "unknown"])
+def test_unresolved_key_owner_blocks_reservations_and_reports(ledger, monkeypatch, owner):
+    monkeypatch.setenv("HEARTS_LLM_KEY_DAILY_USD", "1")
+    subject = QuotaSubject.key(uuid4())
+    manager = QuotaManager(person_of=lambda _: owner)
+    with pytest.raises(BudgetExceeded, match="^policy_unavailable$"):
+        asyncio.run(manager.reserve(subject, run_id=uuid4(), amount=1))
+    with pytest.raises(BudgetExceeded, match="^policy_unavailable$"):
+        manager.daily_budgets([subject])
+
+
+def test_late_receipt_updates_the_shared_balance_after_key_rotation(ledger, monkeypatch):
+    monkeypatch.setenv("HEARTS_LLM_KEY_DAILY_USD", "1")
+    owner = uuid4()
+    first, second = QuotaSubject.key(uuid4()), QuotaSubject.key(uuid4())
+    receipts = {}
+    manager = QuotaManager(person_of=lambda _: owner, charge_lookup=receipts.get)
+
+    async def scenario():
+        run = uuid4()
+        original = await manager.reserve(first, run_id=run, amount=NANO)
+        hold, _ = await manager.start(
+            original, first, run_id=run, amount=lambda: NANO, background=False
+        )
+        await manager.settle(hold, None)
+        with pytest.raises(BudgetExceeded, match="user_daily"):
+            await manager.reserve(second, run_id=uuid4(), amount=1)
+        until = datetime.now(UTC) + timedelta(hours=1)
+        receipts[hold.attempt_id] = VerifiedCharge(
+            hold.attempt_id, uuid4(), NANO // 2, until, until
+        )
+        assert await manager.reconcile(hold.attempt_id)
+        assert not await manager.reconcile(hold.attempt_id)
+
+    asyncio.run(scenario())
+    rows = manager.daily_budgets([first, second])
+    assert rows[first] == rows[second]
+    assert rows[first].spent_usd == rows[first].remaining_usd == 0.5
 
 
 def test_plan_change_keeps_spending_across_runs_and_isolates_same_plan_users(ledger):

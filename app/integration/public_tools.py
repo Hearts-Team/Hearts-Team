@@ -76,4 +76,5 @@ async def select(query: str) -> list[ToolSpec]:
     mode = "hybrid" if setting in ("", "hybrid") else "keyword"
     with log_phase("public_select"):
         matches = await retrieve(query, names, mode=mode)
-    return [spec(m.tool["name"]) for m in matches]
+    current = public_data.approved_ids()
+    return [spec(m.tool["name"]) for m in matches if m.tool["source"]["id"] in current]

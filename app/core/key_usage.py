@@ -85,7 +85,7 @@ class Counts:
             cache_read_tokens=None if cache_unknown else self.reads,
             cache_write_tokens=None if cache_unknown else self.writes,
             estimated_cost_usd=None if self.unpriced else self.cost_nano / NANO,
-            cache_savings_usd=None if self.unpriced else self.savings_nano / NANO,
+            cache_savings_usd=None if self.unpriced or cache_unknown else self.savings_nano / NANO,
             known_cost_usd=self.cost_nano / NANO,
             missing_usage_requests=self.missing,
             unpriced_requests=self.unpriced,
@@ -144,6 +144,32 @@ class KeyUsage:
         )
         if row.rowcount != 1:
             raise sqlite3.IntegrityError("usage not recorded")
+
+
+def correct_cost(
+    db: sqlite3.Connection,
+    day: date,
+    subject: str,
+    region: str,
+    model: str,
+    actual: int,
+    unrecorded_retry: int | None,
+) -> None:
+    """보유 중인 원 집계에만 금액을 반영한다. 토큰 누락과 전송 횟수는 그대로 둔다."""
+    if (today() - day).days >= RETENTION_DAYS:
+        return
+    if unrecorded_retry is not None:
+        # 최초 쓰기가 롤백된 경우 다른 요청의 미확인 건수를 차감하지 않는다.
+        counts = Counts(requests=1, retries=unrecorded_retry, missing=1, cost_nano=actual)
+        KeyUsage(UUID(subject), region, model, counts).write(db, day)
+        return
+    updated = db.execute(
+        "UPDATE daily_usage SET unpriced=unpriced-1, cost_nano=cost_nano+? "
+        "WHERE day=? AND subject=? AND region=? AND model=? AND unpriced>0",
+        (actual, day.isoformat(), subject, region, model),
+    )
+    if updated.rowcount != 1:
+        raise sqlite3.IntegrityError("missing unpriced request")
 
 
 class UsageLedger:
