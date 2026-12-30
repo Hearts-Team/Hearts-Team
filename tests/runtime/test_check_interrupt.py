@@ -27,61 +27,34 @@ from .run_helpers import Bank, call, look, script
 from .test_proposal_checks import proposal, tools_for
 
 
-def test_approval_interrupt_only_matches_first_unanswered_proposal():
-    scene = CheckExample()
-    model = script(
-        [call("inspect_booking", "target"), call("check_availability", "times")],
-        [
-            proposal("inquire_only"),
-            call("propose_booking", "later", option="confirm_within_limits"),
-        ],
-    )
+def _assert_first_proposal_only(snapshot, stop, run_id):
+    assert stop.interrupt_id == snapshot.interrupts[0].id and stop.call_id == "proposal"
+    assert stop.candidate.view.allowed_options == ("inquire_only",)
 
-    async def scenario():
-        selection, basis = CheckSelection(), scene.basis
-        await scene.proposals.hold(
-            scene.scope, basis.proposal.proposal_id, basis.problem_ref, "accepted"
-        )
-        agent = AgentRuntime(
-            model,
-            tools=await tools_for(scene, {}, selection=selection, accepted_basis=basis),
-            checkpointer=checkpoint.memory_storage().saver,
-            check_selection=selection,
-            check_now=scene.now,
-            allow_clarification=True,
-        )
-        result = await agent.run(scene.task, run_id=scene.run_id)
-        assert result.status == TaskStatus.WAITING_APPROVAL
-        snapshot = await agent.graph.aget_state(agent._thread(scene.run_id))
-        stop = await agent.pending_check(scene.run_id)
-        assert stop.interrupt_id == snapshot.interrupts[0].id and stop.call_id == "proposal"
-        assert stop.candidate.view.allowed_options == ("inquire_only",)
-
-        # ID가 달라졌거나 보류 응답이 유실되면 요청을 추측해 복구하지 않는다.
-        state = snapshot.values
-        for invalid in (
-            snapshot._replace(next=("execute",)),
-            snapshot._replace(interrupts=()),
-            snapshot._replace(values=dict(state, check_call_id="later")),
-            snapshot._replace(values=dict(state, messages=state["messages"][:-1])),
-            snapshot._replace(values=dict(state, check_candidate=None)),
-            snapshot._replace(values=dict(state, authorized_request_ref="unexpected")),
-        ):
-            with pytest.raises(ValueError):
-                read_interrupt(invalid, scene.run_id)
+    # ID가 달라졌거나 보류 응답이 유실되면 요청을 추측해 복구하지 않는다.
+    state = snapshot.values
+    for invalid in (
+        snapshot._replace(next=("execute",)),
+        snapshot._replace(interrupts=()),
+        snapshot._replace(values=dict(state, check_call_id="later")),
+        snapshot._replace(values=dict(state, messages=state["messages"][:-1])),
+        snapshot._replace(values=dict(state, check_candidate=None)),
+        snapshot._replace(values=dict(state, authorized_request_ref="unexpected")),
+    ):
         with pytest.raises(ValueError):
-            read_interrupt(snapshot, uuid4())
-        assert model.ainvoke.await_count == 2
-        scene.assert_read_only()
-
-    asyncio.run(scenario())
+            read_interrupt(invalid, run_id)
+    with pytest.raises(ValueError):
+        read_interrupt(snapshot, uuid4())
 
 
 def test_approved_interrupt_rejects_mixed_authority_and_does_not_redial_after_question():
     scene, storage = CheckExample(), checkpoint.memory_storage()
     model = script(
         [call("inspect_booking", "target"), call("check_availability", "times")],
-        [proposal()],
+        [
+            proposal("inquire_only"),
+            call("propose_booking", "later", option="confirm_within_limits"),
+        ],
         [call("ask_user", "question", question="추가로 확인할 정보가 있나요?")],
         "확인했습니다.",
     )
@@ -114,8 +87,11 @@ def test_approved_interrupt_rejects_mixed_authority_and_does_not_redial_after_qu
                 agent(selection, tools=[bad])
         model.bind_tools.assert_not_called()
         initial = agent(selection, tools=tools)
-        await initial.run(scene.task, run_id=scene.run_id)
+        result = await initial.run(scene.task, run_id=scene.run_id)
+        assert result.status == TaskStatus.WAITING_APPROVAL and model.ainvoke.await_count == 2
+        snapshot = await initial.graph.aget_state(initial._thread(scene.run_id))
         stop = await initial.pending_check(scene.run_id)
+        _assert_first_proposal_only(snapshot, stop, scene.run_id)
         decision = stop.approval.model_copy(update={"status": ApprovalStatus.APPROVED})
         execution = SimpleNamespace(
             decision=decision,

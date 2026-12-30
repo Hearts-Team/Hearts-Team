@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from app.main import create_app
 
-from .api_helpers import HOST, shared_proxy, web
+from .api_helpers import HOST, MANAGE, web
 
 
 def test_shared_requires_explicit_config(monkeypatch):
@@ -21,14 +21,13 @@ def test_shared_requires_explicit_config(monkeypatch):
 
 
 @pytest.fixture
-def shared(monkeypatch):
-    headers = shared_proxy(monkeypatch) | web()
+def shared(monkeypatch, proxy):
     monkeypatch.delenv("BEDROCK_PROJECT_ID", raising=False)
     with TestClient(create_app(), base_url=f"http://{HOST}") as client:
-        yield client, headers
+        yield client, proxy | web()
 
 
-def test_proxy_boundary_and_health(shared):
+def test_shared_access_without_key_store(shared, monkeypatch):
     client, headers = shared
     assert client.get("/health", headers={"host": "127.0.0.1:8000"}).json() == {"status": "ok"}
     for path in ["/", "/config", "/playground.js", "/docs"]:
@@ -46,10 +45,10 @@ def test_proxy_boundary_and_health(shared):
     config = client.get("/config", headers=headers)
     assert config.json()["shared"] is True
     assert headers["X-Hearts-Proxy-Key"] not in config.text
+    assert config.json()["developer_keys"] is False
+    assert client.get(MANAGE, headers=headers).status_code == 404
+    assert client.get("/api/config", headers=headers).status_code == 404
 
-
-def test_shared_server_does_not_accept_an_openai_key(shared, monkeypatch):
-    client, headers = shared
     monkeypatch.setenv("OPENAI_API_KEY", "server-key")
     body = {"key": "sk-synthetic-shared-server"}
     assert client.put("/openai-key", json=body, headers=headers).status_code in {404, 405}

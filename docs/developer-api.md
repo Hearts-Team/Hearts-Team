@@ -11,6 +11,7 @@
 | `POST /login` | `X-API-Key` 헤더와 같은 출처의 Origin |
 | `/config`, `/runs`와 하위 경로 | 웹 세션 쿠키 |
 | `GET /runs/usage/team` | 팀 사용량 조회용으로 지정한 키의 웹 세션만 허용 |
+| `GET /runs/metrics`, `GET /api/runs/metrics` | 로그인한 팀원 모두 허용. [기능별 합계](team-metrics.md)이며 사람별 수치는 없음 |
 | `/admin/` | Nginx Basic 인증. 키 관리는 지정한 관리자만 허용 |
 | `/developer/keys`와 하위 경로 | 지정한 Nginx 관리자 계정만 허용 |
 | `/api/` 아래 설정·실행·개인 일정·기기·알림·제안·승인 대기 | 개인별 API 키 |
@@ -23,6 +24,8 @@
 웹 요청마다 로그인에 쓴 키의 유효성을 확인한다. 웹과 직접 API 호출의 실행 기록은 서로 분리된다.
 
 [모바일 탐색](mobile-use.md)은 개인 API 키로 기본 제공됩니다. 앱은 모바일 실행마다 `X-Mobile-Token`을 추가로 보냅니다. 웹 로그인과 일반 실행에는 필요 없습니다.
+
+Android는 `POST /api/runs/shopping-step`에 사용자 요청, 쓱닷컴의 현재 화면에서 읽은 상품과 검색 조건, 행동 기록, 남은 상세 조회 횟수를 보냅니다. 모델이 고른 [다음 행동](interfaces.md#쓱닷컴-비교의-다음-행동) 하나와 화면에 표시할 설명(`note`)을 받습니다. `X-API-Key`만 쓰고 `X-Mobile-Token`은 보내지 않습니다. 실행을 만들지 않으므로 `run_id`가 없고, 호출할 때마다 모델 비용이 발생할 수 있습니다. `add`는 사용자가 따로 승인한 상품에만 허용되며 응답 자체는 승인이 아닙니다.
 
 ## Python 클라이언트
 
@@ -137,6 +140,9 @@ with hearts_client() as client:
 `GET /api/config`에 `inbox`가 있을 때만 요청합니다. 개인 API 키로 인증합니다. `lab`은 시험 상점과 예약처를 사용할 수 있는지, `live_model`은 실험 자료를 OpenAI로 전송하는지 나타냅니다. 공용 서버에서는 두 값이 모두 `false`입니다.
 
 - `GET /api/runs/inbox`: `cards`와 다음 조회까지의 초 `refresh_after`를 반환합니다. `null`이면 자동 조회하지 않습니다. 각 카드에는 `id`, `kind`, `title`, `message`, `details`와 `actions`가 있습니다. 버튼에는 `action`, `label`, `style`이 있습니다. 서버는 예약 제안, 추가 질문, 시간 문의 승인과 결과를 구분합니다.
+- `reference_id`는 제안이면 `proposal_id`, 승인이면 `approval_id`, 진행·결과면 `run_id`입니다. 알림을 열 때 본인 목록을 다시 읽고 해당 참조와 현재 카드가 일치할 때만 버튼을 보여 줍니다. 옛 카드로 동작을 보내거나 알림을 누른 것만으로 승인하지 않습니다.
+- 서버가 검진 일정과 허용 번호를 다시 확인한 시간 문의 전용 승인 카드에만 `checkup_call`이 있습니다. `run_id`(UUID)는 진행·결과 카드의 `reference_id`와 대조하고 `destination`(예: `가상 검진센터 · 끝 0000`)은 통화 화면에 표시합니다. 승인 카드의 `reference_id`는 그대로 `approval_id`입니다. `checkup_call`은 발신 명령이나 접수 증거가 아닙니다.
+- `booking_stage`는 진행 중이거나 같은 통화를 재확인 중일 때만 올 수 있습니다. `checking`은 승인 전 조건 확인, `calling`은 발신 접수·연결 중, `in_call`은 통화 중, `reporting`은 통화 종료 후 결과 확인 중입니다. 필드가 없으면 단계를 추정하지 않습니다. [건강검진 예약 문의](notification-contracts.md#android-예약-알림)는 확인과 발신 승인을 구분합니다.
 - 예약 카드에 `inquiry_needed`가 있으면 문의 조건 확인 버튼 대신 문의처와 희망 시간을 받습니다. `subject`, `starts_at`, `deadline`, `ends_at`은 [알림에서 읽은 내용](notification-contracts.md#등록하지-않은-일을-읽을-때)입니다. 카드 ID가 아닌 `inquiry_needed.proposal_id`로 `PUT /api/proposals/{proposal_id}`를 보내고 제안함을 다시 조회합니다. 저장은 전화 승인이 아닙니다.
 - `POST /api/runs/inbox/actions`: `request_id`(새 UUID), `target_id`(카드 ID), `action`(표시한 버튼 값)을 보냅니다. 신청서 검토는 신청 승인이 아니고, 문의 승인은 예약이나 일정 변경 승인이 아닙니다. 화면에 없던 선택지는 실행할 수 없습니다.
 - `POST /api/runs/inbox/photo`: [휴대폰 시험 서버](../tools/phone_lab/README.md)에서 `style=photo`일 때만 위 두 UUID와 `consent: true`, `image`(최대 43,008바이트 JPEG의 표준 Base64)를 보냅니다. 원본 파일, 위치, 글과 답장은 제외합니다. 일반 메시지에는 사진을 넣지 않습니다.

@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import tempfile
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -16,9 +15,7 @@ from app.interaction.computer_use import agent
 
 from .test_preview import Script, tool
 
-pytestmark = pytest.mark.skipif(
-    not os.environ.get("HEARTS_CHROMIUM_TESTS"), reason="needs the optional Chromium install"
-)
+pytestmark = pytest.mark.chromium
 
 ORIGIN = "https://shop.example.invalid"
 

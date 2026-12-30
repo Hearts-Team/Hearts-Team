@@ -797,7 +797,8 @@ def test_run_reports_agent_browser_and_retries_once_in_sse_and_result(
     browser = [e for e in events if e.get("role") == "browser_plan"]
     assert [e["attempt"] for e in browser] == [1, 2]
     assert browser[0]["call_id"] == browser[1]["call_id"]
-    assert {e["parent_call_id"] for e in browser} == {tool_id}
+    plans = {e["call_id"] for e in phases if e["stage"] == "plan"}
+    assert {e["parent_call_id"] for e in browser} <= plans
     (metrics,) = [
         json.loads(r.getMessage())
         for r in caplog.records

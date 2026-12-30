@@ -46,11 +46,13 @@ PostgreSQL이 필요한 시험은 `db test`로 실행합니다. `--workers N`을
 
 ```bash
 uv run --locked python -m tools.memory_lab db test --workers 4 -- -m runtime_db tests/runtime
+uv run --locked python -m tools.memory_lab db test --workers 4 -- -m "memory_db or proactivity_db" tests/memory tests/proactivity
 ```
 
 - `--workers`는 `--` 앞에 적습니다. DB마다 메모리를 쓰므로 기본값은 1입니다. 메모리에 여유가 있을 때만 늘립니다.
 - 결과를 남기려면 `--` 뒤에 `--junitxml=경로`를 붙입니다. 보고서 저장 여부와 관계없이 시험을 하나도 실행하지 않거나 수집·실행 중 건너뛴 시험이 있으면 명령이 실패합니다.
 - 작업자마다 자기 DB만 쓰므로 서로의 기록을 읽거나 지우지 않습니다. 작업자가 도중에 죽으면 새로 띄우지 않고 실패로 끝냅니다.
+- Proactivity는 같은 작업자의 PostgreSQL에 DB를 따로 만듭니다. 이 DB에서만 시험마다 스키마를 만들고 지웁니다. 기억 재시작 시험은 이전 실행을 복구하지 않도록 확인된 일회용 기억 DB를 먼저 비웁니다.
 - 끝나거나 중단되면 켠 DB를 모두 지웁니다. 지우지 못한 DB는 각각 `db down --state` 명령으로 안내합니다.
 - 시험이 끝나면 지우는 DB라서 디스크 기록을 기다리지 않게 설정합니다. `db up`과 Playground의 DB에는 적용하지 않습니다.
 
@@ -58,10 +60,15 @@ uv run --locked python -m tools.memory_lab db test --workers 4 -- -m runtime_db 
 
 | CI 작업 | 검사 범위 |
 | --- | --- |
-| `check` | Ruff, 일반 pytest, 백업과 격리 복원 |
-| `Memory DB`, `Runtime DB` | 각각 독립된 PostgreSQL에서 기억 재생과 실행 복구 |
-| `Playground UI` | 실제 Chromium에서 [화면 테스트](../tests/interaction/test_playground_ui.py) 실행. API와 이벤트는 모의 응답을 사용하며, 수집 0건이나 건너뛴 사례가 있으면 실패 |
+| `check` | Ruff, 일반 pytest(메모리 저장소와 SQLite 포함), 백업과 격리 복원 |
+| `Memory DB` | PostgreSQL에서 기억 재생·대화 복구(`memory_db`)와 Proactivity 큐·저장소(`proactivity_db`) 검사 |
+| `Runtime DB` | PostgreSQL에서 실행 승인과 복구(`runtime_db`) 검사 |
+| `Playground UI` | 실제 Chromium에서 [Playground 화면](../tests/interaction/test_playground_ui.py), 브라우저 도구와 가상 쇼핑몰 주문(`chromium`) 검사 |
 | `Gitleaks`, `Docker` | 커밋 내 비밀값, 이미지 빌드, 서비스 기동과 OpenAPI |
+
+일반 CI에서는 위 네 가지 표시가 있는 사례를 제외합니다. DB와 Chromium 검사는 필수 묶음의 실행 건수가 0이거나 건너뛴 사례가 있으면 실패합니다.
+
+Ubuntu 러너에서 AppArmor가 사용자 네임스페이스 생성을 제한하면 `Playground UI` 작업은 [Chromium 안내](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)에 따라 설치한 Headless Shell 실행 파일 하나에만 생성 권한을 부여합니다. 워커는 Linux 샌드박스를 켠 채로 실행합니다.
 
 PR과 수동 실행에서는 여섯 검사를 모두 실행합니다. `dev`·`main`에 머지하면 [CI plan](../tools/ci_reuse.py)이
 같은 저장소의 해당 PR에서 마지막으로 실행한 Backend CI를 확인합니다. 여섯 검사가 모두 성공했고
@@ -223,6 +230,75 @@ uv run --locked python -m tools.phone_lab up --scripted
 - `--scripted`를 빼면 `OPENAI_API_KEY`로 실제 모델을 호출하고 요금이 듭니다. 가상 정보만 입력합니다.
 - 프록시의 인증 헤더와 스트리밍은 `uv run --locked pytest -q tests/test_phone_lab.py`로 확인합니다.
 
+#### 공용 서버에서 Android 시연 준비하기
+
+위의 휴대폰 시험 서버와 달리 실제 모델과 전화를 쓰는 리허설입니다. 발표자가 쓰던 release 앱(`app.hearts.android`)과 Google 로그인을 그대로 씁니다. 서명 키와 OAuth 등록을 바꾸거나 별도 앱, 새 계정을 만들지 않습니다.
+
+[준비 명령](../tools/android_demo.py)은 서버에 지정한 계정에 가상 일정 두 건만 더합니다. 그 계정의 기존 일정과 자료는 고치거나 지우지 않습니다. 제안, 통화 결과, 상품이나 장바구니 자료도 만들지 않습니다. 리허설하는 날이 기준일 D입니다(한국 시간).
+
+| 날짜 | 넣는 일정 |
+| --- | --- |
+| D+1 | 09:00~12:00 발표 |
+| D+1 | 10:00~10:30 건강검진 예약. 문의할 시간은 D+5와 D+6의 10:30~11:00 |
+
+**서버 조건.** [공용 서버](#서버-설정), [Runtime DB](#실행-상태-저장), [대화 모델](#기본-대화-모델-설정), [KAT 결과 수신](kat-calls.md#설정)을 먼저 준비합니다. 아래 값은 서버의 `/opt/hearts/.env`에만 넣고, 바꾼 뒤에는 [API만 다시 생성](#내-활동-보관)합니다.
+
+| 환경 변수 | 값 |
+| --- | --- |
+| `HEARTS_DEMO_OWNER` | 발표자의 Google 로그인에 이미 연결된 소유자 이름. [`HEARTS_GOOGLE_LOGIN_ALLOW`](developer-api.md)의 `이메일=소유자`에서 오른쪽 값과 같아야 합니다. 이메일, 토큰, 키 원문은 넣지 않습니다. |
+| `HEARTS_DEMO_ROUND` | 회차 이름. 영문이나 숫자로 시작하고 영문, 숫자, `_`, `-`로 48자까지 |
+| `HEARTS_BOOKING_INQUIRY_NUMBERS` | 시연 전화에 동의한 팀원 한 명의 국내 번호. 숫자만 적습니다. |
+| `HEARTS_KAT_CONFIRM_NUMBERS` | 비워 둡니다. 시연 전화는 가능한 시간만 묻습니다. |
+| `KAT_API_KEY`, `KAT_RESULT_URL`, `KAT_RESULT_SECRET` | 발신 키, 외부에서 접속할 수 있는 결과 수신 주소와 전용 비밀값 |
+
+소유자와 회차가 모두 맞을 때만 그 계정의 `GET /api/config`에서 `booking.demo_notices`가 `true`입니다. 둘 중 하나라도 비어 있거나 다른 계정이면 시연용 알림을 받지 않습니다. 요청으로는 켤 수 없습니다. 켜 둔 동안 이 계정에서는 문자 앱의 예약 알림을 읽지 않고 서버도 받지 않습니다. FCM은 필수가 아닙니다. 푸시 토큰이 없어도 앱이 [제안함을 조회](notification-contracts.md#android-예약-알림)해 기기에서 알림을 만듭니다. SSG.com 비교에는 `mobile_use.routing`도 참이어야 합니다([앱 조작 판단](mobile-use.md#채팅에서-앱-조작-판단)).
+
+**설정 확인.** 준비 명령은 API 이미지에 들어 있습니다. 서버의 `/opt/hearts`에서 실행합니다. 아래 `--remote` 검사는 선택 사항이며 운영자만 `HEARTS_DEMO_OWNER`와 소유자가 같은 [API 키](developer-api.md)를 입력합니다. 키는 화면과 명령 기록에 남지 않습니다. 휴대폰에는 키를 입력하지 않습니다.
+
+```bash
+read -rsp '같은 소유자의 API 키 입력 ' key
+printf '\n'
+printf '%s\n' "$key" | sudo docker compose exec -T api sh -c '
+  IFS= read -r HEARTS_DEMO_API_KEY
+  HEARTS_DEMO_SERVER="https://$PLAYGROUND_HOST"
+  export HEARTS_DEMO_API_KEY HEARTS_DEMO_SERVER
+  exec python -m tools.android_demo check --remote'
+unset key
+```
+
+- 항목마다 `확인` 또는 `필요`만 표시하고, 하나라도 `필요`이면 1로 끝납니다. `--remote`를 빼면 키 없이 환경 변수만 검사합니다. 두 방식 모두 DB에 접속하거나 모델과 전화를 호출하지 않습니다.
+- 결과 수신 주소에는 인증 없는 빈 요청을 보내 401과 `결과 인증 실패`가 오는지만 봅니다. 서버 안에서 실행했으므로 외부에서도 [같은 응답](kat-calls.md#발신-없이-확인하기)을 확인합니다. KAT 인증과 실제 결과 보고는 통화해야 알 수 있습니다.
+
+**비교, 저장, 조회.** 컨테이너의 DB 주소를 화면에 드러내지 않고 넘기는 함수를 만들어 차례로 실행합니다.
+
+```bash
+demo() {
+  sudo docker compose exec -T api sh -c \
+    'HEARTS_DEMO_DATABASE_URL="$RUNTIME_DATABASE_URL" python -m tools.android_demo "$@"' demo "$@"
+}
+demo seed                      # 비교만 합니다
+demo seed --write --consented  # 팀원에게 동의를 받은 뒤 저장합니다
+demo read                      # 저장된 원본을 다시 읽습니다
+```
+
+- 옵션 없는 `seed`와 `read`는 DB에 읽기 전용으로 접속합니다. `--write`와 `--consented`를 함께 붙일 때만 저장합니다. `--consented`는 동의를 받았다는 운영자의 확인일 뿐이며 앱에서 하는 발신 승인을 대신하지 않습니다.
+- 미리 준비하려면 비교와 저장에 같은 `--day YYYY-MM-DD`를 붙입니다. 오늘부터 3일 뒤까지 지정할 수 있습니다.
+- 두 일정은 함께 저장되거나 모두 저장되지 않습니다. 같은 회차, 기준일, 번호로 다시 저장해도 중복되지 않습니다.
+- 고친 일정, 다른 기준일이나 번호, 시연 시간과 겹치는 다른 일정이 있으면 덮어쓰지 않고 중단합니다. 본인의 기존 일정과 겹치면 그 일정을 지우지 말고 기준일을 바꿉니다. 방금 지운 일정은 비교에서 `없음`으로 보이지만 저장은 거절됩니다.
+- 출력에는 정해 둔 일정 이름, 저장 여부와 시각만 나옵니다. 번호, 키, 주소, 직접 고친 제목은 나오지 않습니다. `docker compose config`나 컨테이너의 `env`는 비밀값을 출력하므로 확인에 쓰지 않습니다.
+
+**검진 알림.** 발표자가 평소 쓰는 Google 계정으로 release 앱에 로그인합니다. 먼저 제안하기를 켭니다. 앱 메뉴의 **예약 알림**에서 연결에 동의하고 Android 알림 접근을 허용한 뒤 **시연 전용** 표시를 확인합니다. 전에 문자용으로 연결했다면 연결을 끊고 다시 연결합니다. 기준일 D에 앱 메뉴의 **가상 검진센터**를 열어 **검진 알림 띄우기**를 누릅니다. 알림은 누른 날의 다음 날 오전 10시 예약을 알리므로 다른 날 누르면 준비한 일정과 맞지 않습니다. 알림 표시 권한이 필요하며 팀원이 문자를 보낼 필요는 없습니다.
+
+버튼은 Android에 원본 알림 하나만 올리고 서버나 감지 기능을 직접 부르지 않습니다. Hearts의 알림 수신 서비스가 Android에서 그 알림을 받아 일정과 대조한 뒤 보내는 충돌 알림은 따로 떠야 합니다. 예약 알림 연결을 끊거나 발표를 오후로 옮긴 상태에서는 새 충돌 알림이 없어야 합니다. 전화 문의는 충돌을 확인하고 따로 승인한 뒤에만 시작합니다.
+
+**다시 시연하거나 끝낼 때.** 일정에는 만료가 없고 검진 일정에는 팀원 번호가 남습니다. 끝나면 앱이나 [개인 일정 API](developer-api.md#개인-일정과-마감)로 준비 명령이 넣은 두 건만 지우고, `HEARTS_DEMO_OWNER`와 `HEARTS_DEMO_ROUND`를 비웁니다. 문자 예약 알림을 다시 쓰려면 그 뒤 앱에서 예약 알림 연결을 끊고 다시 연결합니다. `HEARTS_BOOKING_INQUIRY_NUMBERS`는 `HEARTS_BOOKING_INQUIRY_NUMBERS=`처럼 빈 값으로 남겨야 문의 전화가 모두 막힙니다. 줄을 지우면 Android 검진 예약 알림이 아닌 문의의 번호 제한이 풀립니다. 다시 시연할 때는 이전 회차의 두 건을 지우고 새 회차를 씁니다.
+
+**휴대폰에 남은 확인.** 위 명령이 모두 통과해도 시연 성공은 아닙니다. 실제 기기에서 다음을 관찰한 뒤에만 결과를 기록합니다. 모델 요금, 통화와 장바구니 쓰기는 미리 범위를 정해 승인받습니다.
+
+- 앱의 알림 표시, 알림 접근, 먼저 제안하기와 예약 알림 권한
+- SSG.com에서 고른 상품과 다시 연 장바구니의 일치
+- 버튼이 만든 원본 알림 뒤에 뜨는 충돌 알림, 승인 전 무발신, 승인 후 한 번의 통화, 팀원의 답과 앱에 표시된 시각의 일치
+
 ### 기억 실험 재생
 
 가상 사건 묶음을 시험 전용 PostgreSQL에서 도착 순서대로 재생합니다. 실제 모델 대신 발화를 그대로 인용하는 대역을 쓰므로 비용이 없고, 결과는 모델의 정확도가 아닙니다. 묶음의 형식은 [공통 실행 규격 v2](memory-milestones.md)에 있습니다.
@@ -241,7 +317,7 @@ uv run --locked python -m tools.memory_lab db down --state "$STATE"
 - `pilot --run "$RUN"`은 가상 인물 세 명에게 같은 질문을 하고 `hearts`, `none`, `recent`의 답을 관측합니다. 답변도 대역이 만들며, 요약은 `$RUN/report/mc21.json`에 남습니다. 근거가 답변 요청에 도착하지 않거나 세 답이 서로 다르지 않으면 1로 끝납니다.
 - `grade --input "$RUN/data" --run "$RUN/hearts"`는 제품을 다시 부르지 않고 관측을 정답과 비교합니다. 점수는 `report/scores.jsonl`, 최초 실패 단계는 `report/mc05.json`에 남습니다. 제품의 실패를 찾아도 0으로 끝나고, 채점 자료가 잘못됐으면 2로 끝납니다. DB가 필요 없습니다.
 - 관측은 `$RUN/observed/trace.jsonl`, 사례별 결과는 `$RUN/report/mc03.json`에 남습니다. 재생에 문제가 있으면 1, 입력이나 DB가 잘못됐으면 2로 끝납니다.
-- DB가 필요한 시험은 `uv run --locked python -m tools.memory_lab db test -- tests/memory/lab`로 실행합니다. 새 DB를 켜고 시험이 끝나면 지웁니다. 나눠 실행하는 `--workers`는 [테스트](#테스트)를 참고하세요. 건너뛴 시험이 있으면 실패합니다. 일반 `pytest`는 `memory_db` 표시가 있는 시험을 제외합니다.
+- 기억 DB 시험은 `uv run --locked python -m tools.memory_lab db test -- -m memory_db tests/memory`로 실행합니다. 새 DB를 켜고 시험이 끝나면 지웁니다. 나눠 실행하는 `--workers`는 [테스트](#테스트)를 참고하세요. 건너뛴 시험이 있으면 실패합니다. 일반 `pytest`는 `memory_db` 표시가 있는 시험을 제외합니다.
 
 ### 기억 장면 비교
 
@@ -477,6 +553,20 @@ AWS_PROFILE=<프로필> BEDROCK_PROJECT_ID=<프로젝트 ID> uv run --locked pyt
 
 ## 개발 서버 배포
 
+[의존성 캐시 작업](../.github/workflows/dev-image-cache.yml)은 `dev` 푸시마다 [Dockerfile](../Dockerfile)의
+`dependencies` 단계까지만 확인합니다. 기존 캐시를 먼저 읽고 누락되거나 입력이 바뀐 단계만
+다시 빌드합니다. 앱 빌드, 테스트, 이미지 배포는 수행하지 않습니다.
+배포가 이 작업을 기다리지 않으며 성공 여부도 PR 검사 결과로 사용하지 않습니다.
+캐시가 만료됐거나 Python 기반 이미지가 바뀌면 일반 빌드로 검사를 진행합니다.
+공용 캐시는 다음 `dev` 푸시에서 다시 채웁니다. 그 전에 갱신하려면 Actions에서
+`Dev Docker dependency cache`를 `dev`로 실행합니다.
+
+PR과 격리 재빌드는 `hearts-dev-dependencies`와 기존 `hearts-dev` 캐시를 함께 읽습니다.
+PR에서 만든 캐시는 다른 PR과 공유되지 않습니다. Chromium 설치는 잠금 파일에 맞춰 설치한
+Playwright의 드라이버 디렉터리만 읽습니다. Python 버전을 바꾸면 이 경로도 확인하세요.
+후속 PR에서 Docker 로그의 의존성 설치와 Chromium 설치 단계가 각각 `CACHED`인지,
+머지 후에는 ECR에서 해당 레이어가 재사용됐는지 확인합니다.
+
 같은 저장소에서 `dev`로 보내는 PR은 배포가 설정돼 있으면 Docker 검사를 통과한 이미지를
 Actions 아티팩트로 하루 동안 보관합니다. [PR 검사 결과를 재사용](#테스트)할 때는
 `Deploy dev`가 해당 PR 실행의 같은 회차에서 이미지를 직접 받습니다. 아티팩트의 다이제스트를 확인하고
@@ -530,6 +620,16 @@ DB 기동, 저장소 검사, API·브라우저 기동과 정리 시간도 표시
 [배포 전 저장소 검사](#배포-전-저장소-검사)에서 멈췄으면 실패 코드만 함께 표시합니다.
 
 API와 브라우저 기동 시간에는 두 컨테이너의 교체와 상태 확인이 함께 포함됩니다.
+기존 서버에서 세부 시간을 보려면 `RolloutScript`와 `ServiceTimingScript`를 함께 반영합니다.
+[시간 수집 스크립트](../deploy/service-timing.sh)는 성공한 배포의 Compose 실행 구간에 한해
+Docker 이벤트에서 서비스별 종료 신호부터 종료까지, 종료부터 새 컨테이너 시작까지,
+시작부터 상태 검사 통과까지의 시간을 구합니다. 두 서비스가 동시에 진행되므로 합산하지 않습니다.
+최초 기동이나 같은 이미지 재사용 등으로 이벤트가 없거나 짝이 불분명하면 해당 값은 생략합니다.
+계측 오류는 배포 판정을 바꾸지 않습니다.
+
+API는 처음 3초 동안 1초마다, 브라우저는 처음 10초 동안 0.5초마다 상태를 확인합니다.
+처음 성공한 뒤에는 각각 3초와 10초 간격으로 돌아갑니다. API의 HTTP 200과 `status=ok`,
+브라우저의 워커 소켓 연결을 모두 확인하며 서비스 교체의 대기 한도는 90초입니다.
 [이미지 빌드](../Dockerfile) 시 Python 표준 라이브러리, 의존성, 앱의 바이트코드를 미리 생성합니다.
 브라우저 워커는 URL에서 쿼리와 프래그먼트를 제거할 때 LangChain을 불러오지 않습니다.
 기동 시간과 함께 이미지 다운로드·로드 시간도 비교하세요.
@@ -640,7 +740,7 @@ root_volume=$(aws ec2 describe-instances --region ap-northeast-2 --instance-ids 
 aws cloudformation deploy --region ap-northeast-2 --stack-name hearts-dev \
   --template-file deploy/dev.yml --capabilities CAPABILITY_IAM --no-execute-changeset \
   --parameter-overrides ExistingRootVolumeId="$root_volume" RolloutScript="$(cat deploy/rollout.sh)" \
-    RetentionScript="$(cat deploy/retention.sh)"
+    RetentionScript="$(cat deploy/retention.sh)" ServiceTimingScript="$(cat deploy/service-timing.sh)"
 ```
 
 CloudFormation에서 `Images`의 수명 주기 정책과 `DeployCommand`의 문서 내용 변경을 확인합니다. 이 문서를 참조하는
@@ -655,7 +755,7 @@ aws ssm describe-document --region ap-northeast-2 --name HeartsDevDeploy \
   --document-version '$DEFAULT' --query 'Document.Parameters[].Name'
 ```
 
-이후 `deploy/rollout.sh`, `deploy/retention.sh`, `deploy/dev.yml` 중 하나를 수정하면 변경 세트를 다시 검토합니다.
+이후 `deploy/rollout.sh`, `deploy/retention.sh`, `deploy/service-timing.sh`, `deploy/dev.yml` 중 하나를 수정하면 변경 세트를 다시 검토합니다.
 
 ### 새 서버 생성
 
@@ -668,7 +768,8 @@ aws cloudformation deploy --region ap-northeast-2 --stack-name hearts-dev \
   --template-file deploy/dev.yml --capabilities CAPABILITY_IAM --no-execute-changeset \
   --parameter-overrides VpcId="$VPC_ID" SubnetId="$SUBNET_ID" \
     ExistingOidcProviderArn="${OIDC_ARN:-}" \
-    RolloutScript="$(cat deploy/rollout.sh)" RetentionScript="$(cat deploy/retention.sh)"
+    RolloutScript="$(cat deploy/rollout.sh)" RetentionScript="$(cat deploy/retention.sh)" \
+    ServiceTimingScript="$(cat deploy/service-timing.sh)"
 ```
 
 변경 세트를 검토하고 실행한 뒤 SSM에서 서버의 `cloud-init status --wait` 성공을 확인합니다.
@@ -941,6 +1042,8 @@ Compose의 `llm-budget` 볼륨에서 예산을 예약한 전송은 `budget.sqlit
 
 컨테이너를 교체할 때 같은 볼륨의 두 파일을 모두 유지하세요. PostgreSQL 백업에는 포함되지 않습니다. 직접 실행할 때는 `HEARTS_LLM_BUDGET_PATH`의 절대 경로와 뒤에 `.usage`를 붙인 경로를 사용하며 절대 경로가 없으면 서버 메모리에만 보관합니다.
 
+[기능별 병목](team-metrics.md#저장과-장애)의 합계도 같은 볼륨의 `budget.sqlite.metrics`에 저장합니다. 비용 정산과 독립적이며 지워도 예산과 키별 사용량에는 영향이 없습니다.
+
 쓰기 실패 시 모델을 다시 호출하지 않고 `settlement` 단계에 `ledger_unavailable`을 기록합니다. 저장 전에 종료되거나 정산이 롤백되면 예약액은 유지되고 해당 전송은 집계에서 빠질 수 있습니다. 조회 시 저장소를 읽을 수 없으면 503을 반환합니다.
 
 #### 비용 상한
@@ -1043,7 +1146,7 @@ OpenAI와 Bedrock의 [오류 분류](../app/core/llm_recovery.py)를 Runtime, Me
 
 공용 실행 경로는 `/runs`입니다. 개인 테스트 API `/preview/tasks`와 별개입니다. `PLAYGROUND_MODE=shared`와 Bedrock이 설정된 dev 서버에 배포할 때 같은 이미지 다이제스트로 API와 브라우저 워커를 실행합니다. 기존 워커가 없는 Compose도 배포할 수 있습니다.
 
-- 처음에는 [기존 서버 전환](#기존-서버-전환) 절차에 따라 `deploy/dev.yml`과 `RolloutScript`, `RetentionScript`를 함께 갱신합니다. 이후에는 dev 머지 시 [개발 서버에 자동 배포](#개발-서버-배포)합니다. PR에서는 서버를 변경하지 않습니다.
+- 처음에는 [기존 서버 전환](#기존-서버-전환) 절차에 따라 `deploy/dev.yml`과 `RolloutScript`, `RetentionScript`, `ServiceTimingScript`를 함께 갱신합니다. 이후에는 dev 머지 시 [개발 서버에 자동 배포](#개발-서버-배포)합니다. PR에서는 서버를 변경하지 않습니다.
 - 새 브라우저 이미지를 내려받기 전에 여유 공간이 2,200MiB 이상인지 확인합니다. 공간이 부족할 때의 처리와 롤백 이미지 보관 기준은 [개발 이미지 자동 정리](#개발-이미지-자동-정리)를 참고하세요.
 - 워커는 별도 포트를 열지 않습니다. API가 제공하는 Unix 소켓에 공개 HTTPS 트래픽만 전달합니다. CI는 샌드박스에서 Chromium을 실행하고 화면을 캡처합니다. 배포 시 워커와 API 상태를 확인하고 실패하면 이전 Compose와 이미지로 복귀를 시도합니다.
 - 배포 후 OpenAI 또는 Bedrock 모드에서 실행 설정의 `browser_use`와 웹 조회 예시를 확인합니다. 브라우저가 없어도 로컬 기본 모드와 Mock은 동작합니다.

@@ -5,6 +5,7 @@ Playground 상단의 **내 활동**에서 종료된 실행을 최신순으로 �
 | 목적 | 확인 경로 | 공용 개발 서버의 저장소와 보관 기간 | 내용 |
 | --- | --- | --- | --- |
 | 사용자가 한 일 확인 | 내 활동 · [목록과 삭제 API](interfaces.md#내-활동) | PostgreSQL · 저장 후 30일 | 종료 시각, 요청 출처, 실행 상태, 마지막 승인 상태, 고정 업무명과 도구별 결과 |
+| 팀이 병목과 배포 전후 변화 확인 | [기능별 병목](team-metrics.md) | SQLite · 한국 날짜 기준 90일 | 단계별 횟수, 시간, 실패, 토큰과 예상 비용의 합계. 실행이나 사람을 구분하지 않음 |
 | 담당자가 장애 분석 | CloudWatch Logs · `/hearts/dev/runtime` 그룹의 `api` 스트림 | CloudWatch Logs · 이벤트 시각부터 30일 | 실행·호출 관계, 단계, 소요 시간, 허용한 오류 코드, 모델 사용량 |
 
 활동 내역은 [완료된 실행의 미리보기](../app/runtime/activity.py)에서 정해진 값만 골라 만듭니다. 개발자 로그를 읽어 복원하지 않습니다. 업무명을 추가하려면 고정된 표시 이름인지 확인하고 `ActivityKind`에 등록합니다. 미등록 이름은 ‘도구’로 표시합니다. 사용자 입력이나 외부 서비스 응답에서 표시 이름을 만들지 마세요.
@@ -66,8 +67,8 @@ async def check_once(read, classify):
 ```
 
 - `log_phase`는 시작과 종료 시각·소요 시간을 기록합니다. 예외나 취소가 블록 밖으로 나가면 실패·취소를 기록하고 호출자에게 그대로 전달합니다. 예외를 처리하는 코드는 블록 바깥에 두세요.
-- 병렬 작업은 같은 `run_id` 안에서 각각 다른 `call_id`를 받습니다. 안쪽 단계와 Gateway 전송에는 `parent_call_id`가 붙습니다. 작업이 끝나면 이전 문맥으로 돌아갑니다.
-- 새로운 단계·상태는 [허용 목록](../app/core/logging.py)에 등록하고 [가상 입력으로 검사](../tests/runtime/test_logging.py)하세요. 등록되지 않은 단계와 필드는 기록이 생략됩니다. 미등록 도구명·모델 ID·오류 코드는 `other`로 남습니다. 문자열 원문이나 예외 객체를 로그에 넘기지 마세요.
+- 병렬 작업은 같은 `run_id` 안에서 각각 다른 `call_id`를 받습니다. 안쪽 단계와 Gateway 전송에는 바로 위 단계의 `call_id`가 `parent_call_id`로 붙습니다. 작업이 끝나면 이전 문맥으로 돌아갑니다.
+- 새로운 단계·상태는 [허용 목록](../app/core/logging.py)에 등록하고 [가상 입력으로 검사](../tests/runtime/test_logging.py)하세요. 새 단계, 도구, 모델 역할의 화면 이름은 [기능별 병목](team-metrics.md#새-단계나-도구를-추가할-때)에도 한 줄 더합니다. 등록되지 않은 단계와 필드는 기록이 생략됩니다. 미등록 도구명·모델 ID·오류 코드는 `other`로 남습니다. 문자열 원문이나 예외 객체를 로그에 넘기지 마세요.
 
 ## 로컬 확인
 
@@ -87,7 +88,7 @@ uv run --locked pytest -q -m 'not runtime_db' tests/runtime/test_logging.py --lo
 
 1. `schema=hearts.run.v1`에서 같은 `run_id`를 찾습니다. `task_id`는 업무, `at`은 UTC 시각, `sequence`는 실행 로그 전용 순번입니다. 공개 SSE 순번은 바뀌지 않습니다.
 2. `stage`와 `status`를 순서대로 읽습니다. 예를 들어 `approval.waiting → task.suspended → task.restored → approval.approved → task.resumed → tool.started`는 승인 대기 중 종료한 서버가 복원된 뒤 사용자가 승인한 경우입니다. `clarification`은 추가 질문입니다. 승인된 작업의 결과를 재확인할 때는 `approval.recovering`이 남습니다.
-3. 같은 `call_id`로 시작과 종료를 짝짓고 `parent_call_id`로 상위 호출을 찾습니다. 승인 ID는 해당 도구의 상위 ID입니다. 단계형 도구는 `plan`, `action`, `verify`와 단계 번호 `step`을 남깁니다. 재관찰은 `tool.reopened`입니다. 브라우저의 구체적인 중단 사유는 같은 상위 ID의 [browser_use 요약](development.md#브라우저-실행과-진단)에서 확인합니다.
+3. 같은 `call_id`로 시작과 종료를 짝짓고 `parent_call_id`로 상위 호출을 찾습니다. 승인 ID는 해당 도구의 상위 ID입니다. 단계형 도구는 `plan`, `action`, `verify`와 단계 번호 `step`을 남깁니다. 다음 동작을 정하는 모델 요청의 상위는 도구가 아니라 그 `plan`입니다. 재관찰은 `tool.reopened`입니다. 브라우저의 구체적인 중단 사유는 같은 상위 ID의 [browser_use 요약](development.md#브라우저-실행과-진단)에서 확인합니다.
 4. `duration_ms`와 `error_code`로 지연·실패 지점을 확인합니다. 도구 반환과 외부 반영 여부는 각각 `status`와 `tool_outcome`으로 구분합니다. 실행 중 프로세스가 강제로 종료되면 마지막 저장 이후 순번이 반복될 수 있습니다. 복원마다 새로 발급하는 `segment_id`와 시각을 함께 보세요. 종료 로그가 없으면 결과는 미확인입니다.
 
 같은 모델 호출을 재시도하면 `llm` 로그에 시도별로 `attempt`와 실패 원인이 남습니다. 예를 들어 첫 전송이 503으로 실패하고 두 번째에 성공하면 첫 로그에만 `MODEL_UNAVAILABLE`이 기록됩니다. 요청 제한은 `OPENAI_THROTTLED` 또는 `BEDROCK_THROTTLED`로 표시하고, 재시도 한도를 소진하면 상위 `model`·`task`에 `RETRY_EXHAUSTED`가 남습니다. [공통 분류](../app/core/throttling.py)에 대응하는 코드가 없는 실패는 `unknown`으로 기록합니다. 제공자의 오류 원문은 저장하지 않습니다.

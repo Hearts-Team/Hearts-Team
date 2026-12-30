@@ -90,6 +90,11 @@ def test_keep_active_and_previous_and_skip_other_images(tmp_path, deploy):
     result = deploy()
     assert result.returncode == 0, result.stderr
     assert re.findall(r"(?m)^DEPLOY_AT (\w+) [0-9.]+$", result.stdout) == ["start", *SERVER_STAGES]
+    marks = dict(re.findall(r"(?m)^DEPLOY_AT (\w+) ([0-9.]+)$", result.stdout))
+    assert (tmp_path / "stage/services.time").read_text().split() == [
+        marks["stores"],
+        marks["services"],
+    ]
     assert (tmp_path / "attempts").read_text().splitlines() == ["-n -E 75 9"]
     assert "DEPLOY_LOCK acquired wait_s=" in result.stderr
     assert (tmp_path / "removed").read_text().splitlines() == [OLD]
@@ -142,6 +147,7 @@ def test_repeat_preserves_rollback_even_if_cleanup_fails(tmp_path, deploy):
 def test_rollback_before_discarding_failed_image(tmp_path, deploy):
     result = deploy(FAIL=NEW)
     assert result.returncode != 0
+    assert not (tmp_path / "stage/services.time").exists()
     calls = (tmp_path / "calls").read_text()
     assert calls.index("api " + ACTIVE) < calls.index("image rm")
     assert (tmp_path / "removed").read_text().splitlines() == [NEW]
@@ -185,6 +191,10 @@ def test_cloudformation_retention_inputs():
         "countUnit": "days",
         "countNumber": 1,
     }
-    for name in ("Rollout", "Retention"):
+    for name, script in (
+        ("Rollout", "rollout.sh"),
+        ("Retention", "retention.sh"),
+        ("ServiceTiming", "service-timing.sh"),
+    ):
         assert f"${{{name}Script}}" in template
-        assert (DEPLOY / f"{name.lower()}.sh").stat().st_size <= 4096
+        assert (DEPLOY / script).stat().st_size <= 4096

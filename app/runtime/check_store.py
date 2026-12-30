@@ -158,12 +158,31 @@ def _last_entry(revision: _Revision, record: dict) -> tuple[str, ApprovedStep] |
     return None
 
 
+def _never_dialed(step: ApprovedStep) -> bool:
+    """걸지 않았다고 확인된 최초 발신인가. 앞서 실제로 통화한 실행의 추가 발신은 해당하지 않는다."""
+    report = step.phone.evidence
+    earlier = getattr(step, "history", ())
+    return bool(
+        report
+        and report.dispatch == "not_sent"
+        and not any(previous.phone.entered_at for previous in earlier)
+    )
+
+
 def _verify_guard(revision: _Revision, step: ApprovedStep, raw: dict | None) -> None:
     if not raw:
         raise CheckCorrupt("보관 중인 발신 이력이 없습니다.")
     guard = _TargetGuard.model_validate(raw)
     phone = step.phone
     report = phone.evidence
+    if (
+        guard.run_id != revision.run_id
+        and guard.operation_id != phone.action.operation_id
+        and guard.until >= step.target_until
+        and _never_dialed(step)
+    ):
+        # 걸지 않고 끝난 예약에는 나중에 승인한 실행이 전화할 수 있고, 이력도 그 실행의 것으로 바뀐다.
+        return
     can_follow_up = bool(
         report
         and report.effect == "unchanged"
@@ -255,6 +274,14 @@ def _check_execution(
             raise CheckConflict
 
 
+def _settled(phase: _TargetPhase, called_before: bool) -> _TargetPhase:
+    """blocked는 그 예약에 전화가 한 통도 나가지 않았다는 뜻으로만 남긴다.
+
+    대안을 들은 뒤의 추가 발신이 막혔으면 이미 통화한 예약이다. 다른 실행이 처음부터 다시 걸지 못한다.
+    """
+    return "unchanged" if phase == "blocked" and called_before else phase
+
+
 def _update_guard(
     raw: dict, target: TargetChange, current: dict, record: dict, now: datetime
 ) -> _TargetGuard:
@@ -276,7 +303,7 @@ def _update_guard(
         problem_key=old["problem_key"],
         basis_digest=old["basis_digest"],
         operation_id=target.operation_id,
-        status=target.phase,
+        status=_settled(target.phase, target.previous_operation_id is not None),
         until=max(until, target.until) if target.phase == "entered" else until,
     )
     if set(raw) == {"status", "until"} and raw["status"] == "unknown":
@@ -285,6 +312,16 @@ def _update_guard(
             raise CheckConflict
         return guard
     previous = _TargetGuard.model_validate(raw)
+    if (
+        target.phase == "entered"
+        and previous.status == "blocked"
+        and previous.run_id != guard.run_id
+        and previous.operation_id != guard.operation_id
+        and target.history_complete
+        and target.previous_operation_id is None
+    ):
+        # 앞선 실행이 전화를 걸지 않았다고 확인됐을 때만 새로 승인한 실행에 자리를 내준다.
+        return guard
     if (
         previous.run_id != guard.run_id
         or previous.problem_key != guard.problem_key
@@ -720,9 +757,9 @@ class CheckStore:
                     or guard.until <= rows.now
                 ):
                     raise CheckConflict
-                await rows.put(
-                    _TARGETS, key, dict(raw, status=phone_phase), guard.until, update=True
-                )
+                called = any(step.phone.entered_at for step in old.execution.history)
+                status = _settled(phone_phase, called)
+                await rows.put(_TARGETS, key, dict(raw, status=status), guard.until, update=True)
             elif old.execution and changed.execution.phone != old.execution.phone:
                 raise CheckConflict
             new = changed.model_copy(update={"version": old.version + 1, "transition_id": uuid4()})

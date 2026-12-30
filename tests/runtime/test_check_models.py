@@ -13,9 +13,10 @@ from app.runtime import checkpoint
 from app.runtime.runs import RunRecord
 
 from .check_fakes import CheckExample
+from .check_helpers import lose_phone_reply, prepare
 from .run_helpers import call
 from .test_check_acceptance import serve
-from .test_check_execution import SLOT, approve, enable_execution, prepare, start, submit_approval
+from .test_check_execution import SLOT, approve, enable_execution, start, submit_approval
 
 
 def use_model_route(monkeypatch, model, route):
@@ -49,13 +50,7 @@ def test_only_direct_verified_auto_inquiry_skips_final_judgment(
         report.update(answer="declined", alternatives=[])
     execution = enable_execution(scene)
     if case == "recovered":
-        invoke = scene.phone.invoke
-
-        async def lost_response(action, *, gate):
-            await invoke(action, gate=gate)
-            raise TimeoutError
-
-        monkeypatch.setattr(scene.phone, "invoke", lost_response)
+        send, recover = lose_phone_reply(monkeypatch, scene, TimeoutError)
 
     calendar = case == "calendar"
     option = "confirm_within_limits" if calendar else "inquire_only"
@@ -95,6 +90,12 @@ def test_only_direct_verified_auto_inquiry_skips_final_judgment(
             assert model.ainvoke.await_count == attempts
             assert scene.phone.dial_count == 1
             assert scene.resources.update_calls == scene.resources.verify_calls == int(calendar)
+            if case == "recovered":
+                # 응답 유실 후에도 재발신하지 않고 같은 작업의 결과만 한 번 조회한다.
+                send.assert_awaited_once()
+                recover.assert_awaited_once_with(send.await_args.args[0])
+                phone = saved["execution"]["phone"]
+                assert phone["entered_at"] and phone["dispatch"] == "sent"
 
     asyncio.run(asyncio.wait_for(scenario(), 10))
 

@@ -4,21 +4,22 @@ import asyncio
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.contracts import Memory, PreferenceAnswer
 from app.main import create_app
-from app.memory.extraction import SEOUL
-from app.memory.personalization import remember_answer
+from app.memory.extraction import SEOUL, Judgement
+from app.memory.personalization import reason_receipt, remember_answer
 from app.memory.store import MemoryStore, SensitiveConsent
 from tests.memory.lab.test_memory_list import ME, PATH, on_server, shown
 from tests.runtime.api_helpers import HOST, local_client, shared_proxy, web
 from tools.memory_lab import db
 
 ANSWERS = PATH + "/answers"
+REASONS = ANSWERS + "/reason"
 DINNER = "5f8d4a77-8dfa-519f-b481-28594a29714d"
 HOTEL = "78eed2b3-d599-5c6e-ad1f-42a2af8ee2e3"
 # 한국에서는 이미 다음 날인 3월 3일 월요일이다.
@@ -277,3 +278,186 @@ def test_another_owner_does_not_see_or_replace_the_answer(monkeypatch):
         assert list(shown(client, headers=web("dev2"))) == [NEW]
         # 로그인하지 않은 요청은 저장하지 않는다.
         assert client.post(ANSWERS, json=body("first", THIRD)).status_code == 403
+
+
+@pytest.fixture
+def reason(monkeypatch):
+    calls = []
+
+    async def check(text, usage):
+        calls.append(text)
+        return Judgement(about_user="친구" not in text, sensitive="알레르기" in text)
+
+    monkeypatch.setattr("app.memory.router.judge", check)
+    return {
+        **body("first", FIRST),
+        "request_id": str(uuid4()),
+        "agreed": True,
+        "reason": "조용한 창가가 좋아요",
+    }, calls
+
+
+def test_dinner_reason_retries_only_read_the_same_receipt(database, reason):
+    payload, calls = reason
+    url = f"{REASONS}/{payload['request_id']}"
+    with local_client() as client:
+        send(client, "first", FIRST)
+        assert client.get(url).status_code == 404
+        changed = watch(client)
+        reply = client.post(REASONS, json=payload)
+        assert reply.status_code == 200
+        assert reply.json() == {
+            **body("first", FIRST.astimezone(SEOUL)),
+            "request_id": payload["request_id"],
+            "saved": True,
+        }
+        assert changed.is_set()
+        changed.clear()
+        send(client, "first", FIRST)
+        assert client.post(REASONS, json=payload).json() == client.get(url).json() == reply.json()
+        assert client.post(REASONS, json=payload | {"reason": "다른 글"}).status_code == 409
+        assert client.post(REASONS, json=payload | {"request_id": str(uuid4())}).status_code == 409
+        assert not changed.is_set()
+        assert calls == ["내가 이 답을 고른 이유 조용한 창가가 좋아요"]
+        assert list(shown(client)) == [USUAL + " · 선택 이유 조용한 창가가 좋아요"]
+        send(client, "second", SECOND)
+        assert client.get(url).status_code == 404
+        assert client.post(REASONS, json=payload).status_code == 409
+        assert list(shown(client)) == [NEW]
+
+
+def test_reasons_for_different_questions_keep_distinct_receipts(database, reason):
+    payload, calls = reason
+    with local_client() as client:
+        send(client, "first", FIRST)
+        send(client, "second", FIRST, HOTEL)
+        client.post(REASONS, json=payload).raise_for_status()
+        stay = payload | {"question_id": HOTEL, "option_id": "second", "reason": "숙면이 중요해요"}
+        assert client.post(REASONS, json=stay).status_code == 409
+        stay["request_id"] = str(uuid4())
+        saved = client.post(REASONS, json=stay).raise_for_status().json()
+        assert saved["question_id"] == HOTEL and saved["option_id"] == "second"
+        assert client.get(f"{REASONS}/{stay['request_id']}").json() == saved
+        assert client.get(f"{REASONS}/{payload['request_id']}").json()["question_id"] == DINNER
+        assert len(calls) == 2
+        send(client, "first", SECOND, HOTEL)
+        assert client.get(f"{REASONS}/{stay['request_id']}").status_code == 404
+        assert client.get(f"{REASONS}/{payload['request_id']}").json()["saved"]
+
+
+def test_dinner_reason_requires_consent_and_a_current_personal_choice(database, reason):
+    payload, calls = reason
+    with local_client() as client:
+        assert client.post(REASONS, json=payload).status_code == 409
+        send(client, "first", FIRST)
+        for invalid in (
+            {"agreed": False},
+            {"agreed": 1},
+            {"question_id": str(uuid4())},
+            {"reason": " "},
+            {"reason": "비밀번호 1234"},
+            {"reason": "㉠" * 161},
+        ):
+            reply = client.post(REASONS, json=payload | invalid)
+            assert reply.status_code == 422 and payload["reason"] not in reply.text
+        assert client.post(REASONS, json=payload | {"option_id": "second"}).status_code == 409
+        assert not calls
+        for text in ("친구 취향이에요", "알레르기 때문이에요"):
+            reply = client.post(REASONS, json=payload | {"reason": text})
+            assert reply.status_code == 422 and text not in reply.text
+        assert list(shown(client)) == [USUAL]
+
+
+def test_dinner_reason_does_not_survive_deletion_or_return_on_retry(database, reason):
+    payload, calls = reason
+    with local_client() as client:
+        send(client, "first", FIRST)
+        assert client.post(REASONS, json=payload).status_code == 200
+        (item,) = shown(client).values()
+        assert client.delete(f"{PATH}/{item['memory_id']}").status_code == 204
+        send(client, "first", FIRST)
+        assert client.post(REASONS, json=payload).status_code == 409
+        assert client.get(f"{REASONS}/{payload['request_id']}").status_code == 404
+        assert len(calls) == 1 and shown(client) == {}
+
+
+def test_choice_changed_while_judging_the_reason_wins(database, reason, monkeypatch):
+    payload, _ = reason
+    with local_client() as client:
+        send(client, "first", FIRST)
+
+        async def choose_again(text, usage):
+            memories = MemoryStore(client.app_state["storage"].store, ME)
+            newer = PreferenceAnswer.model_validate(body("second", SECOND))
+            await remember_answer(memories, newer, now=datetime.now(UTC))
+            return Judgement(about_user=True, sensitive=False)
+
+        monkeypatch.setattr("app.memory.router.judge", choose_again)
+        assert client.post(REASONS, json=payload).status_code == 409
+        assert list(shown(client)) == [NEW]
+
+
+def test_reason_receipt_waits_for_the_inflight_submission(database, reason, monkeypatch):
+    payload, _ = reason
+    reads = []
+    with local_client() as client:
+        send(client, "first", FIRST)
+
+        async def judge_and_disconnect(text, usage):
+            memories = MemoryStore(client.app_state["storage"].store, ME)
+            reads.append(asyncio.create_task(reason_receipt(memories, UUID(payload["request_id"]))))
+            await asyncio.sleep(0)
+            assert not reads[0].done()
+            return Judgement(about_user=True, sensitive=False)
+
+        monkeypatch.setattr("app.memory.router.judge", judge_and_disconnect)
+        saved = client.post(REASONS, json=payload).raise_for_status().json()
+
+        async def observed():
+            return (await asyncio.wait_for(reads[0], 2)).model_dump(mode="json")
+
+        assert len(reads) == 1 and client.portal.call(observed) == saved
+        assert client.get(f"{REASONS}/{payload['request_id']}").json() == saved
+
+
+def test_reason_receipt_after_a_lost_response_and_an_edit(database, reason, monkeypatch):
+    payload, calls = reason
+    url = f"{REASONS}/{payload['request_id']}"
+    replace = MemoryStore.replace
+
+    async def lost(self, *args, **kwargs):
+        assert await replace(self, *args, **kwargs)
+        raise RuntimeError(payload["reason"])
+
+    with local_client() as client:
+        send(client, "first", FIRST)
+        with monkeypatch.context() as patch:
+            patch.setattr(MemoryStore, "replace", lost)
+            response = client.post(REASONS, json=payload)
+        assert response.status_code == 503 and payload["reason"] not in response.text
+        receipt = client.get(url)
+        assert receipt.status_code == 200 and receipt.json()["saved"]
+        assert client.post(REASONS, json=payload).json() == receipt.json()
+        assert len(calls) == 1
+        (item,) = shown(client).values()
+        edit = {"text": USUAL + " · 선택 이유 익숙한 메뉴가 좋아요"}
+        assert client.put(f"{PATH}/{item['memory_id']}", json=edit).status_code == 200
+        assert client.get(url).status_code == 404
+        assert client.post(REASONS, json=payload).status_code == 409
+        assert list(shown(client)) == [edit["text"]]
+
+
+def test_dinner_reason_is_scoped_to_the_owner(monkeypatch, reason):
+    payload, _ = reason
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    monkeypatch.delenv("RUNTIME_DATABASE_URL", raising=False)
+    monkeypatch.delenv("BEDROCK_PROJECT_ID", raising=False)
+    proxy = shared_proxy(monkeypatch)
+    with TestClient(create_app(), base_url=f"http://{HOST}", headers=proxy) as client:
+        send(client, "first", FIRST, headers=web("dev1"))
+        assert client.post(REASONS, json=payload, headers=web("dev2")).status_code == 409
+        assert client.post(REASONS, json=payload, headers=web("dev1")).status_code == 200
+        url = f"{REASONS}/{payload['request_id']}"
+        assert client.get(url, headers=web("dev1")).status_code == 200
+        assert client.get(url, headers=web("dev2")).status_code == 404
+        assert shown(client, headers=web("dev2")) == {}

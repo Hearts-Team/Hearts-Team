@@ -178,7 +178,21 @@ def _overlaps(
         if event.window.start == starts and same_name(event.title, subject)
     ]
     ends = max((event.window.end for event in own), default=starts + POSSIBLE_LENGTH)
-    found = [
+    found = _clashing(subject, starts, ends, calendar, own)
+    found.sort(key=lambda overlap: (len(overlap.doubts), overlap.window.start))
+    covered = calendar.period.start <= starts and ends <= calendar.period.end
+    return tuple(found), covered, bool(own)
+
+
+def _clashing(
+    subject: str,
+    starts: datetime,
+    ends: datetime,
+    calendar: CalendarSnapshot,
+    own: list[CalendarEvent],
+) -> list[Overlap]:
+    """예약 자신(own)을 뺀 겹치는 일정."""
+    return [
         Overlap(
             ConflictRef(
                 account_id=calendar.account_id, event_id=event.event_id, revision=event.revision
@@ -191,9 +205,6 @@ def _overlaps(
         # 끝나는 시각은 일정에 넣지 않는다. 15시에 끝나는 일과 15시에 시작하는 일은 겹치지 않는다.
         if event not in own and event.window.start < ends and starts < event.window.end
     ]
-    found.sort(key=lambda overlap: (len(overlap.doubts), overlap.window.start))
-    covered = calendar.period.start <= starts and ends <= calendar.period.end
-    return tuple(found), covered, bool(own)
 
 
 def _doubts(
@@ -221,8 +232,13 @@ def _doubts(
 def _near_from(deadline: datetime) -> datetime:
     """마감이 임박했다고 보기 시작하는 시각. 사용자의 시간대에서 하루가 시작하는 때다."""
     # 0시 마감은 그날이 아니라 전날의 끝을 뜻한다.
-    last_day = (deadline - timedelta(microseconds=1)).astimezone(USER_TIMEZONE).date()
-    return datetime.combine(last_day - timedelta(days=DEADLINE_DAYS), time(), USER_TIMEZONE)
+    day = (deadline - timedelta(microseconds=1)).astimezone(USER_TIMEZONE).date()
+    day -= timedelta(days=DEADLINE_DAYS)
+    # 주말에는 전화를 받지 않는 곳이 많다. 월요일 마감을 일요일에만 알리면 누른 날에는 처리할 수 없으므로
+    # 앞의 금요일부터 알린다. 공휴일은 따지지 않는다.
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return datetime.combine(day, time(), USER_TIMEZONE)
 
 
 class Answer(StrEnum):
@@ -415,6 +431,13 @@ def _clashes(
     return Answer.UNSURE if Answer.UNSURE in checks else Answer.YES
 
 
+class Unanswered(ResourceReadError):
+    """겹치는지 모델에 물었지만 답을 받지 못했다. 다시 부르면 또 묻는다."""
+
+    def __init__(self):
+        super().__init__("unavailable")
+
+
 class Proposals:
     """공통 규격의 ProposalService와 ProposalSupport. 저장까지만 하고 푸시는 보내지 않는다."""
 
@@ -451,7 +474,7 @@ class Proposals:
                 raise ResourceReadError("incomplete")
             if decision.held and decision.unknown is UnknownReason.NO_RESPONSE:
                 # 겹치는지 묻지 못했을 뿐이다. 알릴 것이 없는 것과 다르다.
-                raise ResourceReadError("unavailable")
+                raise Unanswered
             return None
         if decision.own:
             # 문자마다 부르는 이름이 달라도 한 예약으로 잇게, 사용자가 적어 둔 이름으로 제안한다.
@@ -477,8 +500,13 @@ class Proposals:
         *,
         until: datetime,
         announce: bool = True,
+        answered: ConflictRef | None = None,
     ) -> Proposal | None:
-        """직접 등록한 항목의 소유권·시각·버전을 사용한다. 같은 제목이어도 ID가 다르면 다른 일정이다."""
+        """직접 등록한 항목의 소유권·시각·버전을 사용한다. 같은 제목이어도 ID가 다르면 다른 일정이다.
+
+        종일 일정만 겹쳤으면 시간을 차지하는 일인지 모델에 묻는다. 답을 받지 못하면 Unanswered를 낸다. 겹친
+        약속이 있거나, 사용자가 그 종일 일정과 겹친다는 제안(answered)에 이미 답했으면 묻지 않는다.
+        """
         facts = NotificationFacts.model_validate(event.payload)
         now = self._now()
         if facts.starts_at is not None:
@@ -494,19 +522,18 @@ class Proposals:
                 or calendar.period != original.window
             ):
                 raise ResourceReadError("incomplete")
-            for other in calendar.events:
-                if (
-                    other.event_id != original.event_id
-                    and other.window.start < original.window.end
-                    and original.window.start < other.window.end
-                ):
-                    break
+            window = original.window
+            overlaps = _clashing(facts.subject, window.start, window.end, calendar, [original])
+            seen = tuple(overlap for overlap in overlaps if overlap.conflict == answered)
+            if seen and all(overlap.doubts for overlap in overlaps):
+                decision = Decision(seen)
             else:
+                findings = Findings(tuple(overlaps), in_calendar=True)
+                decision = await decide(facts, findings, self._model, self._sleep)
+            if not decision.tell:
+                if decision.held and decision.unknown is UnknownReason.NO_RESPONSE:
+                    raise Unanswered
                 return None
-            conflict = ConflictRef(
-                account_id=calendar.account_id, event_id=other.event_id, revision=other.revision
-            )
-            decision = Decision(overlaps=(Overlap(conflict, other.title, other.window),))
         else:
             if not facts.deadline or facts.deadline <= now or self.review_at(facts, until):
                 return None
@@ -551,6 +578,17 @@ class Proposals:
             if any(record.saved.event_id == event.event_id for record in related):
                 return None
             if by_id:
+                # 옮길 예약이 하나면 제안도 하나다. 앞 제안에 답할 수 있거나 맡긴 동안에는 겹친 일정이 늘어도
+                # 또 알리지 않는다. 앞의 충돌이 사라져 제안을 닫았으면 새 충돌은 알린다.
+                same = [r for r in related if _same_entry(r, draft) and not r.saved.resolved_at]
+                if not all(_may_offer_again(record, now) for record in same):
+                    return None
+                # 일정을 고치면 새로 알리지만, 그 확인이 전화 없이 끝날 때마다 또 알리지는 않는다. 고치기 전의
+                # 제안을 맡은 채면 이미 전화했을 수 있어, 같은 곳에 되풀이해 전화하게 된다.
+                if any(record.hold == "released" for record in same) and await asyncio.to_thread(
+                    self._store.entrusted, event.scope, draft.source.resource_id
+                ):
+                    return None
                 # 같은 시간의 다른 업무를 합치거나 제목을 외부로 보낼 필요가 없다.
                 earlier = [r for r in related if _same_plan(r, draft)]
             else:
@@ -559,7 +597,8 @@ class Proposals:
                 return None
             # 번호를 잇는 것은 그 일의 제안이 모두 이것과 같은 일일 때만이다. 고치기 전의 일정으로 만든
             # 제안이 섞여 있으면, 그것이 더 늦게 끝나 새 제안을 가릴 수 있다.
-            mixed = {r.problem_id for r in related if r not in earlier}
+            # Runtime이 맡았다 놓은 일도 새 번호로 시작한다. 확인은 번호마다 한 번만 접수한다.
+            mixed = {r.problem_id for r in related if r not in earlier or r.hold == "released"}
             record = _continue(draft, [r for r in earlier if r.problem_id not in mixed])
             if await asyncio.to_thread(
                 self._store.offer, event.scope, record, related, announce=announce
@@ -572,6 +611,18 @@ class Proposals:
         if saved is None:
             raise ResourceReadError("not_found")
         return saved.proposal
+
+    async def lapsed(self, scope: Scope, proposal_id: UUID) -> bool:
+        """해결되지도 맡기지도 않은 채 끝났고, 그 뒤에 같은 항목을 다시 제안하지도 않았는가."""
+        records = await asyncio.to_thread(self._store.problem, scope, proposal_id)
+        record = next(r for r in records if r.saved.proposal.proposal_id == proposal_id)
+        saved, entry = record.saved, record.source.resource_id
+        related = await asyncio.to_thread(
+            self._store.related, scope, saved.event_id, saved.proposal.kind, record.about
+        )
+        # 유효기간의 순서가 제안한 순서다.
+        last = [r for r in related if r.source and r.source.resource_id == entry][-1]
+        return last == record and _may_offer_again(record, self._now())
 
     async def resolve(self, scope: Scope, proposal_id: UUID) -> None:
         """이 일을 다시 제안하지 않는다. 이미 해결됐으면 처음 해결된 시각을 그대로 둔다."""
@@ -683,10 +734,16 @@ def _same_plan(record: ProposalRecord, draft: ProposalRecord) -> bool:
         return True
     if record.source.resource_id == str(record.saved.event_id):
         return _same_time(record, draft) and _named_alike(record, draft)
-    return (
-        record.source.resource_id == draft.source.resource_id
-        and record.saved.conflict == draft.saved.conflict
-        and (record.source.revision == draft.source.revision or _done_deadline(record, draft))
+    if record.saved.conflict != draft.saved.conflict:
+        return False
+    return _same_entry(record, draft) or _done_deadline(record, draft)
+
+
+def _same_entry(record: ProposalRecord, draft: ProposalRecord) -> bool:
+    """고치지 않은 같은 항목에 대한 제안인가. 겹친 상대는 다를 수 있다."""
+    names = ("resource_id", "revision")
+    return record.source is not None and all(
+        getattr(record.source, name) == getattr(draft.source, name) for name in names
     )
 
 
@@ -717,13 +774,18 @@ def _done_deadline(record: ProposalRecord, draft: ProposalRecord) -> bool:
 
     충돌은 해결된 뒤에도 다시 생길 수 있으므로 여기서 막지 않는다.
     """
-    return bool(record.saved.resolved_at and record.saved.deadline and record.about == draft.about)
+    return bool(
+        record.source.resource_id == draft.source.resource_id
+        and record.saved.resolved_at
+        and record.saved.deadline
+        and record.about == draft.about
+    )
 
 
 def _may_offer_again(record: ProposalRecord, now: datetime) -> bool:
-    """해결되지도 맡지도 않은 채 기간만 지났다. 사용자가 알림을 놓쳤을 수 있다."""
-    saved = record.saved
-    return saved.resolved_at is None and record.hold is None and saved.proposal.expires_at <= now
+    """해결되지도 맡기지도 않은 채 기간만 지났거나, 맡은 쪽이 아무것도 하지 않고 놓았다."""
+    saved, free = record.saved, record.hold in (None, "released")
+    return saved.resolved_at is None and free and saved.proposal.expires_at <= now
 
 
 def _entry(record: ProposalRecord) -> Entry:

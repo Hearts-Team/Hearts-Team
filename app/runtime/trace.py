@@ -65,12 +65,17 @@ class RunTrace:
         saved: dict[str, Any] | None = None,
         key_id: UUID | None = None,
         progress: ProgressHandler | None = None,
+        mock: bool = False,
     ):
         self.task = task
         self.progress = progress
         self.run_id = run_id or uuid4()
         self.log = RunLog(
-            self.run_id, task.task_id, key_id=key_id, sequence=(saved or {}).get("log_sequence", 0)
+            self.run_id,
+            task.task_id,
+            key_id=key_id,
+            sequence=(saved or {}).get("log_sequence", 0),
+            mock=mock,
         )
         # 재시작 전에 승인된 도구를 실행하던 중이었다면 다시 실행하지 않고 결과만 확인한다.
         self.recovering = False
