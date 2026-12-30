@@ -4,7 +4,7 @@ import re
 import unicodedata
 from datetime import datetime
 
-from .notice_times import confirm
+from .notice_times import confirm, states_day
 
 # 앱은 1,000자까지 보낸다. '…'나 '㈜'처럼 여러 글자로 풀리는 기호가 있어 그보다 넉넉하게 둔다.
 MAX_PLAIN = 2000
@@ -117,7 +117,8 @@ _DONE = r"[이을]?\s*(?:(?:처리|신청|접수)[가이]?\s*)?(?:완료\s*)?"
 _MOVED = (
     rf"{_AGAIN}(?:{_CHANGE}{_DONE}(?:되었|됐|되셨|하였|했|하셨|(?:해|하여)\s*드렸)"
     r"|늘어났|늘렸|늦춰졌|늦췄|미뤄졌|미뤘|앞당겨졌|앞당겼|당겨졌|바뀌었|바꿨)"
-    r"(?!\s*(?:다면|다는|으면|는지|습니까|을|던|나요|지))"
+    # "이미 연장하셨거나 반납하신 경우 무시하세요"처럼 이어지는 말은 옮겼다고 알리는 말이 아니다.
+    r"(?!\s*(?:다면|다는|으면|는지|습니까|을|던|나요|지|거나|더라도|어도|는데|음에도))"
 )
 # "연장됩니다"나 "[기한 연장]"은 옮긴 글에도, "앱에서 신청하면 7일 연장됩니다"처럼 방법만 알리는 글에도 적힌다.
 _MOVING = (
@@ -125,7 +126,11 @@ _MOVING = (
     r"|(?=\s*(?:안내(?!문?[은는을를])|완료(?!\s*(?:시|후|하|되|까지))|[)\]]\s*\S)))"
 )
 # 그런 글에 적히는 조건과 방법.
-_IF = r"(?:하|되|시|으|르|리|이)면(?=[\s,])|려면|(?:[가-힣]\s|신청|요청)시(?=[\s,])|경우|회원(?!님)"
+_IF = (
+    r"(?:하|되|시|으|르|리|이)면(?=[\s,])|려면|(?:[가-힣]\s|신청|요청)시(?=[\s,])|경우|회원(?!님)"
+    # "예약자가 없는 도서는", "예약자가 없을 때"
+    r"|[있없](?:는|을\s*때)"
+)
 _HOW = re.compile(
     rf"{_IF}|신청|요청|가능|자동|[가-힣]\s*수\s*[있없]|\d\s*회|버튼|누르|눌러|참[고조]"
     r"|(?:앱|홈페이지|누리집|창구|전화)(?:에서|[을를]|으?로)"
@@ -179,9 +184,12 @@ def moves_deadline(text: str, deadline: datetime, received: datetime) -> bool:
     text = " ".join(unicodedata.normalize("NFKC", text).split())
     if _DEADLINE_MOVED.search(text):
         return True
-    # "신청 기간"의 '신청'은 방법이 아니다.
-    if _DEADLINE_MOVING.search(text) and not _HOW.search(re.sub(_DUE, " ", text)):
-        return True
+    # 끝맺지 않은 말이면 뒤에 새 마감이 적혀 있어야 옮긴 글이다. "8일까지입니다. 다자녀 가정은 대출 기간이
+    # 7일 연장됩니다"는 대상만 알린다. "신청 기간"의 '신청'은 방법이 아니다.
+    moving = _DEADLINE_MOVING.search(text)
+    if moving and not _HOW.search(re.sub(_DUE, " ", text)):
+        if states_day(deadline, text[moving.end() :], received):
+            return True
     for found in _MOVED_TO.finditer(text):
         # "신청하면 31일까지 연장됩니다"는 아직 옮기지 않은 글이다. 앞의 문장에 적힌 조건은 보지 않는다.
         lead = re.split(r"[.!?]\s", text[: found.start()])[-1]

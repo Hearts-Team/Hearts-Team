@@ -75,6 +75,14 @@ def may_mean(at: datetime, text: str, received: datetime, *, hour: bool) -> bool
     )
 
 
+def states_day(deadline: datetime, text: str, received: datetime) -> bool:
+    """글에 이 마감의 날짜가 적혀 있는가. 시각은 보지 않는다."""
+    local, today = deadline.astimezone(SEOUL), received.astimezone(SEOUL).date()
+    days = _days(text, today) | _left(text, today) | _period_ends(text, today)
+    # 0시 마감은 전날로 적혀 있을 수 있다.
+    return not days.isdisjoint({local.date(), (local - timedelta(minutes=1)).date()})
+
+
 def _quoted(word: str, text: str) -> bool:
     """글에 그대로 있는가. "11월 30일"에서 "1월 30일"을 옮긴 것처럼 수를 자른 것은 아니다."""
     word = "".join(word.split())

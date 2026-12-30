@@ -197,6 +197,8 @@ def test_a_far_deadline_is_told_when_it_gets_near(proxy, live, api, monkeypatch)
         ("로 연장되었습니다", True, True),
         ("입니다. 연장은 앱에서 가능합니다", False, False),
         ("입니다. 앱에서 신청하면 반납일이 7일 연장됩니다", False, False),
+        ("입니다. 이미 대출기간을 연장하셨거나 반납하신 경우 무시하세요", False, False),
+        ("입니다. 예약자가 없는 도서는 대출 기간이 7일 연장됩니다", False, False),
     ],
 )
 def test_an_extended_deadline_is_told_only_near_the_new_one(
