@@ -1,9 +1,11 @@
 """개발용 단일 프로세스의 Agent 실행 API."""
 
 import asyncio
+import sqlite3
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from uuid import UUID
 
@@ -42,10 +44,23 @@ from app.contracts.mobile_use import (
 )
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import StaleProblem
+from app.contracts.shopping import ShoppingAction, ShoppingTurn
 from app.core.config import ModelRoutes, default_mode
+from app.core.key_usage import today
+from app.core.metrics import RETENTION_DAYS
+from app.core.metrics_report import MetricsReport, build
 from app.core.quota import QuotaSettings, QuotaSubject
 from app.core.usage import UsageTracker
-from app.interaction import mobile_route
+from app.integration.venues import (
+    Book,
+    CalendarPlan,
+    Changed,
+    FixtureRequest,
+    LedgerView,
+    Link,
+    ResumeView,
+)
+from app.interaction import mobile_route, shopping
 from app.interaction.computer_use import transport
 from app.interaction.voice import VoiceCharacter
 
@@ -68,9 +83,12 @@ from .checkpoint import RUNS, decode_run_entry, open_storage, runtime_owner
 from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacity
 
 MAX_RUNS = 50
+MOBILE_DECISION_SECONDS = 25
 NOT_FOUND = {404: {"description": "실행 기록이 없거나 만료되었습니다."}}
 ANSWER_UNCONFIRMED = "답변 저장을 확인하지 못했습니다. 실행 상태를 다시 조회하세요."
 RETENTION_UNCONFIRMED = "실행 보관 기한을 확인하지 못했습니다."
+# 짧은 기간을 골라도 그 전과 비교해 달라진 점을 찾는다.
+BASELINE_DAYS = 30
 
 
 @asynccontextmanager
@@ -79,7 +97,12 @@ async def lifespan(app: FastAPI):
     ModelRoutes.load()
     QuotaSettings.load()
     phone = getattr(app.state, "phone", None)
-    async with runtime_owner(), open_storage() as storage, AsyncExitStack() as stack:
+    async with (
+        runtime_owner(),
+        open_storage() as storage,
+        storage.metrics.collecting(),
+        AsyncExitStack() as stack,
+    ):
         storage = replace(storage, shared=getattr(app.state, "shared", False))
         if phone:
             await phone.restore(storage.store)
@@ -337,6 +360,12 @@ async def _read_run(
     scope = request.state.scope
     if run is not None and (run.task.scope != scope or (run.expired and not run.checks)):
         raise HTTPException(404, "실행 기록이 없거나 만료되었습니다.")
+    if (
+        run is not None
+        and run.chat_only
+        and run.usage_key_id != getattr(request.state, "usage_key_id", None)
+    ):
+        raise HTTPException(404, "실행 기록이 없거나 만료되었습니다.")
     if run is not None and run.mobile is not None:
         if not run.mobile.authorized(request) or run.usage_key_id != getattr(
             request.state, "usage_key_id", None
@@ -407,10 +436,22 @@ ConversationRun = Annotated[Run, Depends(conversation_run)]
     },
 )
 async def start_run(body: StartRun, request: Request) -> RunView:
+    if body.model_fields_set == {"message", "mode"} and body.mode != "mock":
+        from .chat_transport import text_request
+
+        if reply := await text_request(request, body):
+            return reply
     return await begin_run(body, request)
 
 
-async def begin_run(body: StartRun, request: Request, *, learn: bool = True) -> RunView:
+async def begin_run(
+    body: StartRun,
+    request: Request,
+    *,
+    learn: bool = True,
+    chat_round: UUID | None = None,
+    chat_reply_hash: int | None = None,
+) -> RunView:
     """learn이 False면 서버가 쓴 부탁이다. 실행은 같고, 그 문장에서 기억을 저장하거나 지우지 않는다."""
     session = None
     if body.mobile is not None:
@@ -439,6 +480,11 @@ async def begin_run(body: StartRun, request: Request, *, learn: bool = True) -> 
                 or run.task.scope != request.state.scope
             ):
                 continue
+            if run.chat_only and (
+                run.usage_key_id != getattr(request.state, "usage_key_id", None)
+                or chat_round != run.venues.round_id
+            ):
+                raise HTTPException(409, "현재 요청과 다른 실행입니다.")
             if (
                 (run.mobile is None) != (session is None)
                 or (
@@ -472,9 +518,23 @@ async def begin_run(body: StartRun, request: Request, *, learn: bool = True) -> 
     # 자리를 비우면서 앞 실행을 지울 수 있으므로 먼저 읽는다.
     before = runs.get(body.previous_run_id) if body.previous_run_id else None
     previous = None
+    previous_visit = None
     # 모델 제공자를 바꾸면 앞에서 주고받은 말을 새 제공자에 보내지 않는다.
     if before and before.task.scope == request.state.scope and before.mode == body.mode:
+        if before.chat_only and (
+            before.usage_key_id != getattr(request.state, "usage_key_id", None)
+            or chat_round != before.venues.round_id
+        ):
+            raise HTTPException(409, "현재 채팅에서 이어 갈 수 없습니다.")
+        if (
+            not session
+            and not before.result
+            and before.approval
+            and before.approval.action.tool_name == "reserve_venue"
+        ):
+            raise HTTPException(409, "앞선 예약 결과를 먼저 확인하세요.")
         previous = before.exchange()
+        previous_visit = before.suggested_visit()
     require_room(runs, checks.pending_count if checks else 0)
     run = Run(
         body.message,
@@ -491,7 +551,13 @@ async def begin_run(body: StartRun, request: Request, *, learn: bool = True) -> 
         learn=learn,
         previous=previous,
         continues=body.previous_run_id is not None,
+        previous_run_id=body.previous_run_id,
+        previous_visit=previous_visit,
+        chat_round=chat_round,
     )
+    if chat_round and body.request_id and chat_reply_hash is not None:
+        # 제안 수락 기록을 저장하기 전에 연결이 끊겨도 재전송을 새 질문에 적용하지 않는다.
+        run.chat_last_reply = (body.request_id, chat_reply_hash)
     runs[run.id] = run
 
     def discard_failed(_):
@@ -519,11 +585,88 @@ async def accepted_view(run: Run) -> RunView:
     return view
 
 
-@mobile_router.post("/mobile-route", summary="기기 작업 여부 판단")
-async def route_mobile(request: Request, body: RouteRequest) -> MobileRoute:
+@router.post("/venue-data", summary="내 시연용 매장 정보와 결제 이력 준비")
+async def seed_venues(request: Request, body: FixtureRequest) -> LedgerView:
+    try:
+        view = await Book(request.state.storage, request.state.scope).seed(
+            body, datetime.now(UTC), key=getattr(request.state, "usage_key_id", None)
+        )
+        request.state.storage.evidence_changed(request.state.scope)
+        return view
+    except Changed:
+        raise HTTPException(409, "기존 자료의 회차를 확인하세요.") from None
+    except Exception:
+        raise HTTPException(
+            503, "처리 여부를 확인할 수 없습니다. 같은 요청 ID로 재시도하세요."
+        ) from None
+
+
+@router.get("/venue-data", summary="내 시연 장부의 예약 번호와 상태 확인")
+async def read_venues(request: Request) -> LedgerView:
+    try:
+        ledger = await Book(request.state.storage, request.state.scope).read()
+    except Exception:
+        raise HTTPException(503, "장부를 다시 조회하세요.") from None
+    if not ledger or (
+        ledger.source.chat_only and ledger.chat_key != getattr(request.state, "usage_key_id", None)
+    ):
+        raise HTTPException(404, "시연 장부가 없습니다.")
+    return ledger.view()
+
+
+async def _venue_link(request: Request, run_id: UUID) -> Link:
+    book = Book(request.state.storage, request.state.scope)
+    run = request.state.runs.get(run_id)
+    if run and run.task.scope == book.scope and not run.result:
+        raise HTTPException(503, "앞선 실행 결과를 다시 확인하세요.")
+    try:
+        ledger = await book.read()
+        if (
+            ledger
+            and ledger.source.chat_only
+            and ledger.chat_key != getattr(request.state, "usage_key_id", None)
+        ):
+            raise KeyError(run_id)
+        link = await book.restore(run_id, datetime.now(UTC))
+        if run and (
+            run.task.scope != book.scope
+            or run.mode != link.mode
+            or run.venue_calendar != link.calendar
+        ):
+            raise Changed
+        return link
+    except KeyError:
+        raise HTTPException(404, "확인한 예약이 없습니다.") from None
+    except ResourceReadError as exc:
+        if exc.code in ("unavailable", "incomplete"):
+            raise HTTPException(503, "일정 원본을 다시 조회하세요.") from None
+        raise HTTPException(409, "일정 원본을 확인할 수 없습니다.") from None
+    except Changed:
+        raise HTTPException(409, "일정이나 예약 원본이 바뀌었거나 기한이 지났습니다.") from None
+    except Exception:
+        raise HTTPException(503, "장부를 다시 조회하세요.") from None
+
+
+@router.get("/{run_id}/venue-resume", summary="예약을 재실행하지 않고 원본에서 확인")
+async def resume_venues(request: Request, run_id: UUID) -> ResumeView:
+    link = await _venue_link(request, run_id)
+    return ResumeView(stage="calendar" if link.calendar else "continue", message=link.description())
+
+
+@router.get("/{run_id}/venue-calendar", summary="기기에 저장하기 전에 승인된 예약 원본 확인")
+async def venue_calendar(request: Request, run_id: UUID) -> CalendarPlan:
+    plan = (await _venue_link(request, run_id)).calendar
+    if not plan:
+        raise HTTPException(404, "저장할 일정이 없습니다.")
+    return plan
+
+
+async def _mobile_decision[T, R](
+    request: Request, body: T, decide: Callable[[T, UsageTracker], Awaitable[R]], failure: str
+) -> R:
+    """실행을 만들지 않는 모델 판단 한 번. 실행과 동일한 한도와 사용량 집계를 적용한다."""
     if not mobile.enabled(request):
         raise HTTPException(404, "모바일 탐색을 사용할 수 없습니다.")
-    # 화면이나 실행 토큰 없이 사용자 지시만 분류한다. 실행과 동일한 한도를 적용한다.
     check_capacity()
     capacity = run_capacity()
     slot = capacity.reserve()
@@ -535,13 +678,38 @@ async def route_mobile(request: Request, body: RouteRequest) -> MobileRoute:
         key_id = request.state.usage_key_id
         tracker.quota_subject = QuotaSubject.key(key_id)
         tracker.meter = request.state.storage.usage, key_id
-        async with asyncio.timeout(25):
-            return await mobile_route.classify(body, tracker)
+        async with asyncio.timeout(MOBILE_DECISION_SECONDS):
+            return await decide(body, tracker)
     except Exception:
         # 모델 또는 검증 오류에 들어 있는 요청 내용을 반환하지 않는다.
-        raise HTTPException(503, "모바일 요청을 구분하지 못했습니다.") from None
+        raise HTTPException(503, failure) from None
     finally:
         capacity.release(slot)
+
+
+@mobile_router.post("/mobile-route", summary="기기 작업 여부 판단")
+async def route_mobile(request: Request, body: RouteRequest) -> MobileRoute:
+    return await _mobile_decision(
+        request, body, mobile_route.classify, "모바일 요청을 구분하지 못했습니다."
+    )
+
+
+@mobile_router.post(
+    "/shopping-step",
+    summary="상품 비교의 다음 동작 판단",
+    description=(
+        "사용자 요청과 현재 화면, 행동 기록으로 다음 동작 하나를 고릅니다. 관측과 선택은 저장하지 않습니다. "
+        "응답은 장바구니에 담을 권한이 아니며 기기가 사용자의 승인을 따로 확인합니다."
+    ),
+    responses={
+        429: {"description": "동시 실행 한도 초과"},
+        503: {"description": "모델 호출 실패 또는 현재 목록에서 할 수 없는 선택"},
+    },
+)
+async def shopping_step(request: Request, body: ShoppingTurn) -> ShoppingAction:
+    return await _mobile_decision(
+        request, body, shopping.choose, "다음 쇼핑 동작을 정하지 못했습니다."
+    )
 
 
 def _mobile_session(request: Request, run: Run) -> mobile.MobileSession:
@@ -591,6 +759,41 @@ async def delete_activity(request: Request, activity_id: UUID) -> Response:
     return Response(status_code=204)
 
 
+class MetricsPeriod(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    days: int = Field(
+        default=7,
+        ge=1,
+        le=RETENTION_DAYS,
+        description="한국 시간으로 오늘을 포함한 최근 일수",
+    )
+
+
+@router.get(
+    "/metrics",
+    summary="기능별 병목과 배포 전후로 달라진 점",
+    responses={503: {"description": "기능별 수치 저장소 조회 실패"}},
+)
+def read_metrics(request: Request, period: Annotated[MetricsPeriod, Query()]) -> MetricsReport:
+    """팀 전체의 실행을 단계별로 합산한 수치입니다. 사람별 수치, 실행 ID, 대화 내용은 없습니다.
+    suspects는 원인을 확인할 후보이며 원인으로 확정한 배포가 아닙니다. 확인하지 못한 값은
+    null이거나 별도 건수로 표시합니다.
+    """
+    end = today()
+    ledger = request.state.storage.metrics
+    try:
+        cells = ledger.cells(end - timedelta(days=max(period.days, BASELINE_DAYS) - 1))
+    except (OSError, sqlite3.Error):
+        raise HTTPException(503, "기능별 수치를 읽지 못했습니다.") from None
+    return build(
+        cells,
+        start=end - timedelta(days=period.days - 1),
+        end=end,
+        persistent=ledger.persistent,
+        release=ledger.release,
+    )
+
+
 @router.get(
     "/{run_id}",
     summary="실행 결과 조회",
@@ -600,9 +803,17 @@ async def delete_activity(request: Request, activity_id: UUID) -> Response:
         503: {"description": "답변 저장, 승인 대기 또는 실행 보관 기한 미확인"},
     },
 )
-async def get_status(run: CurrentRun, v2: BookingV2, after: int | None = None) -> RunView:
+async def get_status(
+    run: CurrentRun, v2: BookingV2, after: int | None = None, *, request: Request = None
+) -> RunView:
     if run.submitting_answer:
         raise HTTPException(503, ANSWER_UNCONFIRMED)
+    if run.chat_only:
+        from .chat_transport import text_view
+
+        if request is None:
+            raise HTTPException(404, "실행을 찾을 수 없습니다.")
+        return await text_view(request, run)
     return run.view(after, booking_v2=v2)
 
 
@@ -626,13 +837,23 @@ async def get_status(run: CurrentRun, v2: BookingV2, after: int | None = None) -
     },
 )
 async def events(
-    run: ConversationRun, last_event_id: Annotated[int, Header(ge=0)] = 0, v2: BookingV2 = False
+    run: ConversationRun,
+    last_event_id: Annotated[int, Header(ge=0)] = 0,
+    v2: BookingV2 = False,
+    request: Request = None,
 ):
     if not run.closed_check and last_event_id > len(run.events) and not run.restored:
         raise HTTPException(400, "실행 이벤트 범위를 벗어났습니다.")
     # 갑자기 재시작되면 마지막 저장 이후의 이벤트가 없을 수 있다. 남은 지점부터 이어 보낸다.
+    stream = run.stream(min(last_event_id, len(run.events)), booking_v2=v2)
+    if run.chat_only:
+        from .chat_transport import text_stream
+
+        if request is None:
+            raise HTTPException(404, "실행을 찾을 수 없습니다.")
+        stream = text_stream(request, run, stream)
     return StreamingResponse(
-        run.stream(min(last_event_id, len(run.events)), booking_v2=v2),
+        stream,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-store",

@@ -46,7 +46,9 @@ pythonpath = ["."]
 addopts = "-m 'not memory_db'"
 markers = [
     "memory_db: 시험 전용 PostgreSQL이 필요하다. python -m tools.memory_lab db test로 실행한다.",
+    "proactivity_db: 시험마다 별도 스키마를 만드는 PostgreSQL 시험이다.",
     "runtime_db: PostgreSQL에서 Runtime 승인과 복구를 시험한다.",
+    "chromium: 실제 Chromium이 필요하다. HEARTS_CHROMIUM_TESTS=1로 실행한다.",
 ]
 
 [tool.ruff]

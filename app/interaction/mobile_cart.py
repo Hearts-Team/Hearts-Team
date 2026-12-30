@@ -36,12 +36,11 @@ def visible_count(screen: Screen) -> int | None:
     return counts.pop() if len(counts) == 1 else None
 
 
-def check_tap(kind: str, quantity: int, screen: Screen, *, sent: bool) -> None:
+def check_tap(kind: str, quantity: int, count: int | None, *, sent: bool) -> None:
     if kind == "view":
         return
     if sent:
         raise ValueError("이미 담기를 요청했습니다.")
-    count = visible_count(screen)
     if kind == "add" and count == quantity:
         return
     if count is not None and (

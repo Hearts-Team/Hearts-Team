@@ -19,7 +19,7 @@ lock_holder() {
 }
 
 SECONDS=0
-mark() { echo "DEPLOY_AT $1 ${EPOCHREALTIME:-$SECONDS}"; }
+mark() { at=${EPOCHREALTIME:-$SECONDS}; echo "DEPLOY_AT $1 $at"; }
 mark start
 rc=0
 flock -n -E 75 9 || rc=$?
@@ -64,7 +64,6 @@ fi
 docker image inspect "$candidate" >/dev/null
 mark image
 if has_browser "$incoming"; then
-  # Pin the browser sandbox before Compose reads it.
   profile="$stage/chromium-v1.json"
   docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
     --entrypoint cat "$candidate" /service/chromium-v1.json > "$profile"
@@ -115,6 +114,7 @@ mark db
 API_IMAGE="$candidate" docker compose run --rm -T --no-deps --pull never \
   api /service/.venv/bin/python -m app.deploy_check
 mark stores
+since=$at
 started=1
 start_services "$candidate"
 mark services
@@ -122,6 +122,7 @@ if [[ -f $backup ]] && has_browser "$backup" && ! has_browser docker-compose.yml
   docker compose --project-directory "$PWD" -f "$backup" --profile browser rm -sf browser
 fi
 trap - EXIT
+echo "$since $at" > "$stage/services.time" || :
 if [[ $# == 3 ]]; then
   retain_releases >&2 || echo 'Warning: image retention incomplete, deployment remains healthy' >&2
 fi

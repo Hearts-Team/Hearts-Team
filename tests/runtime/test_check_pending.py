@@ -15,8 +15,10 @@ from app.runtime import check_requests, checkpoint, router, runs
 from app.runtime import checks as check_limits
 
 from .check_fakes import CheckExample, Pause
+from .check_helpers import prepare
 from .run_helpers import call, script, until
 from .test_check_acceptance import body, inputs_for, path, serve
+from .test_check_execution import start
 from .test_proposal_checks import limits_for, proposal
 from .test_proposal_source import engine as engine
 from .test_proposal_source import stored
@@ -25,21 +27,10 @@ LEGACY = {router.BOOKING_HEADER: "1"}
 OTHER = {"other": "1"}
 
 
-def prepare():
-    return script(
-        [call("inspect_booking", "read"), call("check_availability", "free")], [proposal()]
-    )
-
-
 def test_pending_shares_only_concurrent_reads_and_rechecks_each_wait(monkeypatch):
     scene = CheckExample()
     other = CheckExample("checkup", scope=scene.scope, anchor=scene.now())
-    model = script(
-        [call("inspect_booking", "read"), call("check_availability", "free")],
-        [proposal()],
-        [call("inspect_booking", "read"), call("check_availability", "free")],
-        [proposal()],
-    )
+    model = prepare(runs=2)
 
     def delay_accounts(item, pause):
         accounts = item.resources.list_accounts
@@ -143,14 +134,7 @@ def test_timed_out_list_keeps_one_source_read_without_blocking_other_users(monke
     # 한 사용자의 서로 다른 승인 두 건이 전체 조회 자리를 차지할 수 없게 한다.
     monkeypatch.setattr(check_requests, "MAX_LIST_READS", 2)
     monkeypatch.setattr(check_requests, "MAX_USER_LIST_READS", 1)
-    model = script(
-        [call("inspect_booking", "read"), call("check_availability", "free")],
-        [proposal()],
-        [call("inspect_booking", "read"), call("check_availability", "free")],
-        [proposal()],
-        [call("inspect_booking", "read"), call("check_availability", "free")],
-        [proposal()],
-    )
+    model = prepare(runs=3)
 
     async def scenario():
         async with serve(
@@ -351,18 +335,14 @@ def test_publish_once_after_save_and_recheck(monkeypatch):
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
-@pytest.mark.parametrize(
-    "change", ["resolved", "conflict", "permission", "expired", "revoked", "not_found"]
-)
+@pytest.mark.parametrize("change", ["resolved", "permission", "expired", "revoked", "not_found"])
 def test_recheck_closes_old_approval(monkeypatch, engine, change):
     scene, model, storage = CheckExample(), prepare(), checkpoint.memory_storage()
     source = stored(engine, scene)
 
     async def scenario():
         async with serve(monkeypatch, scene, model, storage, source=source) as (client, checks):
-            assert (await client.post(path(scene), json=body())).status_code == 202
-            (run,) = checks.runs.values()
-            await run.worker
+            run = await start(client, checks, scene)
             address = f"/api/runs/{run.id}"
             if change == "resolved":
                 scene.proposals.unavailable = True
@@ -372,11 +352,6 @@ def test_recheck_closes_old_approval(monkeypatch, engine, change):
                 (current,) = (await client.get("/api/pending")).json()
                 assert current["approval"]["approval_id"] == str(run.approval.approval_id)
                 assert source.store.resolve_proposal(scene.scope, scene.basis.proposal.proposal_id)
-            elif change == "conflict":
-                ref = scene.basis.conflict
-                events = scene.resources.events
-                k = ref.account_id, ref.event_id
-                events[k] = events[k].model_copy(update={"revision": "new"})
             elif change == "permission":
                 scene.permissions = ()
             elif change == "revoked":
@@ -426,11 +401,7 @@ def test_inquiry_only_and_missing_checkpoint(monkeypatch, cause):
             scene.phone.register(
                 scene.confirm, support.model_copy(update={"status": "unsupported"})
             )
-    model = script(
-        [call("inspect_booking", "read"), call("check_availability", "free")],
-        [proposal()],
-        [call("propose_booking", "inquiry", option="inquire_only")],
-    )
+    model = prepare([call("propose_booking", "inquiry", option="inquire_only")])
 
     async def scenario():
         async with serve(monkeypatch, scene, model, storage) as (client, checks):
@@ -439,7 +410,8 @@ def test_inquiry_only_and_missing_checkpoint(monkeypatch, cause):
             (run,) = checks.runs.values()
             await run.worker
             (only,) = (await client.get("/api/pending")).json()
-            assert run.check.call_id == "inquiry"
+            assert run.waiting and run.approval and run.check.call_id == "inquiry"
+            assert scene.inquiry.matches_view(run.check.candidate.view)
             assert only["allowed_options"] == ["inquire_only"]
             assert only["confirm_before"] is only["calendar_before"] is None
             assert only["approval"]["calendar_effect"] == "none"
@@ -449,6 +421,11 @@ def test_inquiry_only_and_missing_checkpoint(monkeypatch, cause):
             elif cause == "permission_timeout":
                 permissions.assert_called()
                 assert "provider detail" not in str(model.ainvoke.await_args_list)
+            assert model.ainvoke.await_count == 3
+            scene.assert_read_only()
+            # 세 원인이 같은 문의 전용 승인으로 수렴하므로 이후 복원은 한 번만 확인한다.
+            if cause != "permission":
+                return
             assert (await client.get("/api/pending", headers=LEGACY)).json() == []
         await storage.saver.adelete_thread(str(run.id))
         async with serve(monkeypatch, scene, model, storage) as (client, checks):

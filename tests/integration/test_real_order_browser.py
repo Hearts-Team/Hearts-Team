@@ -1,7 +1,6 @@
 """가상 주문만 쓴다. 브라우저 시험도 모든 요청을 메모리에서 답하고 외부에 연결하지 않는다."""
 
 import asyncio
-import os
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from types import SimpleNamespace
@@ -27,9 +26,7 @@ from tools.real_order.navigation import (
     same_account,
 )
 
-chromium = pytest.mark.skipif(
-    not os.environ.get("HEARTS_CHROMIUM_TESTS"), reason="needs the optional Chromium install"
-)
+chromium = pytest.mark.chromium
 
 NUMBER = "2099010112345678"
 OTHER = "2099010187654321"

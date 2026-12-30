@@ -9,6 +9,7 @@ from alembic.config import Config
 
 from app.proactivity.inbox import Inbox, metadata
 from app.proactivity.store import Store
+from tools.memory_lab import db
 
 NOW = datetime(2030, 4, 8, 3, tzinfo=UTC)
 
@@ -34,14 +35,21 @@ def open_inbox(url):
         engine.dispose()
 
 
-@pytest.fixture(params=["sqlite", "postgresql"])
+@pytest.fixture(scope="session")
+def proactivity_url():
+    address = os.getenv(db.TEST_URL)
+    if not address:
+        pytest.skip("HEARTS_TEST_DATABASE_URL이 없음")
+    return db.proactivity_url(address)
+
+
+@pytest.fixture(params=["sqlite", pytest.param("postgresql", marks=pytest.mark.proactivity_db)])
 def connect(request, tmp_path):
     """부를 때마다 같은 DB에 새로 연결한다. PostgreSQL은 시험마다 스키마를 새로 만들고 지운다."""
     if request.param == "sqlite":
         url, options, schema = f"sqlite:///{tmp_path / 'jobs.db'}", {}, None
     else:
-        if not (address := os.getenv("HEARTS_TEST_DATABASE_URL")):
-            pytest.skip("HEARTS_TEST_DATABASE_URL이 없음")
+        address = request.getfixturevalue("proactivity_url")
         url = sa.make_url(address).set(drivername="postgresql+psycopg")
         schema = f"proactivity_{uuid4().hex}"
         # 잠금을 잘못 기다리는 코드는 멈추지 않고 5초 뒤에 실패한다.

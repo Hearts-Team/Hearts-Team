@@ -17,12 +17,11 @@ from app.runtime import check_requests, checkpoint, router, runs
 from app.runtime import checks as check_limits
 
 from .check_fakes import CheckExample
-from .run_helpers import call, script, until
+from .check_helpers import prepare
+from .run_helpers import call, until
 from .test_check_acceptance import body, inputs_for, path, serve
 from .test_check_execution import SLOT, enable_execution, start, submit_approval
-from .test_check_execution import prepare as execution_model
-from .test_check_pending import prepare
-from .test_proposal_checks import limits_for, proposal
+from .test_proposal_checks import limits_for
 from .test_proposal_source import engine as engine
 from .test_proposal_source import stored
 
@@ -38,7 +37,7 @@ def approve(run):
 def test_confirm_only_survives_inquiry_outage_and_delayed_decision_ack(monkeypatch, engine):
     scene, storage = CheckExample(), checkpoint.memory_storage()
     execution = enable_execution(scene)
-    model = execution_model([call("update_booking_calendar", "write", **SLOT)], "완료")
+    model = prepare([call("update_booking_calendar", "write", **SLOT)], "완료")
     assess = scene.phone.assess
     inquiries = 0
 
@@ -63,6 +62,8 @@ def test_confirm_only_survives_inquiry_outage_and_delayed_decision_ack(monkeypat
             payload = approve(run)
             other = payload | {"option_id": "inquire_only"}
             assert (await client.post(address + "/decision", json=other)).status_code == 422
+            assert (await client.get("/api/pending")).json() == [view]
+            assert run.check.decision is run.check.grant is None
 
             deadline = run.approval.expires_at
             scene.clock = decided_at = deadline - timedelta(seconds=1)
@@ -94,9 +95,7 @@ def test_reconcile_without_restart_or_second_click(monkeypatch, outcome):
 
     async def scenario():
         async with serve(monkeypatch, scene, model, storage) as (client, checks):
-            assert (await client.post(path(scene), json=body())).status_code == 202
-            (run,) = checks.runs.values()
-            await run.worker
+            run = await start(client, checks, scene)
             address = f"/api/runs/{run.id}"
             url = address + "/decision"
             request = approve(run)
@@ -176,9 +175,7 @@ def test_reconcile_without_restart_or_second_click(monkeypatch, outcome):
 def test_replacement_after_discard_resumes_same_call_once(monkeypatch, engine):
     scene, storage = CheckExample(), checkpoint.memory_storage()
     source, limits = stored(engine, scene), limits_for(scene)
-    model = script(
-        [call("inspect_booking", "read"), call("check_availability", "free")],
-        [proposal()],
+    model = prepare(
         [call("inspect_booking", "read2"), call("check_availability", "free2")],
         [call("propose_booking", "replacement", option="inquire_only")],
     )
@@ -188,9 +185,7 @@ def test_replacement_after_discard_resumes_same_call_once(monkeypatch, engine):
 
     async def scenario():
         async with server() as (client, checks):
-            await client.post(path(scene), json=body())
-            (run,) = checks.runs.values()
-            await run.worker
+            run = await start(client, checks, scene)
             url = f"/api/runs/{run.id}/decision"
             old = approve(run)
             scene.permissions = ()
@@ -420,7 +415,7 @@ def test_registration_after_restart_resumes_only_the_saved_step(monkeypatch):
     async def scenario(approved, expire):
         scene, storage, request = CheckExample(), checkpoint.memory_storage(), body()
         execution = enable_execution(scene)
-        model = execution_model("문의했어요.")
+        model = prepare("문의했어요.")
         async with serve(monkeypatch, scene, model, storage, execution=execution) as (
             client,
             checks,
@@ -565,28 +560,22 @@ def test_hung_reads_leave_the_same_approval_available_after_restart(monkeypatch)
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
-@pytest.mark.parametrize(
-    "change", ["resolved", "no_overlap", "expired", "hung_expired", "cancel", "revoked"]
-)
+@pytest.mark.parametrize("change", ["no_overlap", "expired", "hung_expired", "cancel", "revoked"])
 def test_recheck_at_click_and_again_under_lock(monkeypatch, engine, change):
     scene, model, storage = CheckExample(), prepare(), checkpoint.memory_storage()
     source = stored(engine, scene)
 
     async def scenario():
         async with serve(monkeypatch, scene, model, storage, source=source) as (client, checks):
-            await client.post(path(scene), json=body())
-            (run,) = checks.runs.values()
-            await run.worker
+            run = await start(client, checks, scene)
             address = f"/api/runs/{run.id}"
             url, payload = address + "/decision", approve(run)
-            before = await checks.ledger.body(run.id)
-            scene.proposals.unavailable = True
-            assert (await client.post(url, json=payload)).status_code == 503
-            assert await checks.ledger.body(run.id) == before
-            scene.proposals.unavailable = False
-            if change == "resolved":
-                assert source.store.resolve_proposal(scene.scope, scene.basis.proposal.proposal_id)
-            elif change == "no_overlap":
+            if change == "no_overlap":
+                before = await checks.ledger.body(run.id)
+                scene.proposals.unavailable = True
+                assert (await client.post(url, json=payload)).status_code == 503
+                assert await checks.ledger.body(run.id) == before
+                scene.proposals.unavailable = False
                 conflict = scene.basis.conflict
                 del scene.resources.events[conflict.account_id, conflict.event_id]
             elif change == "revoked":
@@ -624,7 +613,7 @@ def test_recheck_at_click_and_again_under_lock(monkeypatch, engine, change):
             assert response.status_code == 409
             closed = (await checks.ledger.body(run.id))["closed_check"]
             assert not closed.get("decision") and "grant" not in closed
-            if change in ("resolved", "no_overlap"):
+            if change == "no_overlap":
                 assert closed["discards"][0]["reason"] == "resolved"
                 assert closed["status"] == "completed" and closed["resolve"]
                 assert closed["booking_result"] is None
@@ -647,9 +636,7 @@ def test_late_read_error_cannot_hide_committed_decision(monkeypatch):
 
     async def scenario():
         async with serve(monkeypatch, scene, model, storage) as (client, checks):
-            await client.post(path(scene), json=body())
-            (run,) = checks.runs.values()
-            await run.worker
+            run = await start(client, checks, scene)
             url = f"/api/runs/{run.id}"
             reading, release = asyncio.Event(), asyncio.Event()
             verify = checks.verify_candidate

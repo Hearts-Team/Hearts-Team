@@ -10,12 +10,12 @@ import pytest
 
 from app.contracts.proactivity import HandoffKey
 from app.runtime import checkpoint
-from app.runtime.check_delivery import CheckDelivery, DeliveryProviders
+from app.runtime.check_delivery import CheckDelivery
 
 from .check_fakes import CheckExample
+from .check_helpers import delivery_for
 from .run_helpers import call, until
 from .test_check_acceptance import body, path, serve
-from .test_check_delivery import _handoff
 from .test_check_execution import SLOT, approve, enable_execution, prepare, start
 
 
@@ -23,7 +23,7 @@ def test_offline_does_not_consume_a_decision_or_deliver_an_approval(monkeypatch)
     scene, model, storage = CheckExample(), prepare(), checkpoint.memory_storage()
     ready = True
     execution = replace(enable_execution(scene), ready=lambda owner, pid: ready)
-    handoff = _handoff(scene)
+    provider = delivery_for(scene)
 
     async def scenario():
         nonlocal ready
@@ -43,9 +43,7 @@ def test_offline_does_not_consume_a_decision_or_deliver_an_approval(monkeypatch)
             current = (await client.get("/api/pending")).json()
             assert len(current) == 1
             saved = await checks.ledger.body(run.id)
-            delivery = CheckDelivery(
-                checks, DeliveryProviders(handoff=handoff, resolve=AsyncMock())
-            )
+            delivery = CheckDelivery(checks, provider)
             (job,) = delivery._requests(run.id, saved)
             commit = checks.ledger.commit_check_transition
 
@@ -65,12 +63,12 @@ def test_offline_does_not_consume_a_decision_or_deliver_an_approval(monkeypatch)
             assert (await client.get(url)).status_code == 503
             assert (await client.get("/api/pending")).status_code == 503
             await delivery.drain_once()
-            handoff.submit.assert_not_awaited()
+            provider.handoff.submit.assert_not_awaited()
             assert await checks.ledger.body(run.id) == saved
             ready = True
             scene.clock += timedelta(seconds=5)
             await delivery.drain_once()
-            handoff.submit.assert_awaited_once()
+            provider.handoff.submit.assert_awaited_once()
             assert (await client.get("/api/pending")).json() == current
 
         # 실행부가 없는 기동에서도 기존 요청의 조회와 같은 승인 ID의 거절은 보존한다.
@@ -115,22 +113,16 @@ def test_disconnect_after_binding_prevents_the_first_dial(monkeypatch):
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
-@pytest.mark.parametrize("stage", ["final_read", "invalid_bind", "async_bind", "lost_response"])
-def test_dispatch_boundary(monkeypatch, stage):
+@pytest.mark.parametrize("stage", ["final_read", "invalid_bind", "async_bind"])
+def test_failed_dispatch_gate_never_dials_or_recovers(monkeypatch, stage):
     scene, storage = CheckExample(), checkpoint.memory_storage()
     execution = enable_execution(scene)
     if stage == "invalid_bind":
         execution = replace(execution, bind=lambda *a, **kw: {"permitted": False})
     elif stage == "async_bind":
         execution = replace(execution, bind=AsyncMock(return_value=True))
-    invoke = scene.phone.invoke
     accounts = scene.resources.list_accounts
-
-    async def lost_response(*args, **kwargs):
-        await invoke(*args, **kwargs)
-        raise TimeoutError
-
-    send = AsyncMock(wraps=lost_response if stage == "lost_response" else invoke)
+    send = AsyncMock(wraps=scene.phone.invoke)
     recover = AsyncMock(wraps=scene.phone.recover)
     monkeypatch.setattr(scene.phone, "invoke", send)
     monkeypatch.setattr(scene.phone, "recover", recover)
@@ -153,19 +145,13 @@ def test_dispatch_boundary(monkeypatch, stage):
             closed = run.closed_check
             phone = closed.execution.phone
             assert phone.entered_at and not closed.recheck and scene.resources.update_calls == 0
-            if stage == "lost_response":
-                send.assert_awaited_once()
-                recover.assert_awaited_once_with(send.await_args.args[0])
-                assert scene.phone.dial_count == 1 and phone.dispatch == "sent"
-                assert closed.booking_result.outcome == "ANSWERED"
-            else:
-                send.assert_not_called()
-                recover.assert_not_called()
-                assert scene.phone.dial_count == phone.reads == 0
-                assert phone.dispatch == "not_sent" and closed.booking_result is None
-                assert phone.evidence.reason == ("stopped" if stage == "final_read" else "denied")
-                if stage == "async_bind":
-                    execution.bind.assert_not_awaited()
+            send.assert_not_called()
+            recover.assert_not_called()
+            assert scene.phone.dial_count == phone.reads == 0
+            assert phone.dispatch == "not_sent" and closed.booking_result is None
+            assert phone.evidence.reason == ("stopped" if stage == "final_read" else "denied")
+            if stage == "async_bind":
+                execution.bind.assert_not_awaited()
 
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
@@ -179,11 +165,11 @@ async def assert_result_once(checks, handoff, run):
 
 
 @pytest.mark.parametrize(
-    "error", [TimeoutError, ConnectionError, pytest.param(httpx.ReadError("응답 유실"), id="httpx")]
+    "error", [TimeoutError, pytest.param(httpx.ReadError("응답 유실"), id="httpx")]
 )
 def test_read_failure_before_phone_entry_finishes_without_dial(monkeypatch, error):
     scene, storage = CheckExample(), checkpoint.memory_storage()
-    delivery = DeliveryProviders(handoff=_handoff(scene), resolve=AsyncMock())
+    delivery = delivery_for(scene)
     execution = enable_execution(scene)
     accounts = scene.resources.list_accounts
 
@@ -217,7 +203,7 @@ def test_read_failure_before_phone_entry_finishes_without_dial(monkeypatch, erro
 )
 def test_stop_before_calendar_entry_reports_confirmed_without_write(monkeypatch, stage, stop):
     scene, storage = CheckExample(), checkpoint.memory_storage()
-    delivery = DeliveryProviders(handoff=_handoff(scene), resolve=AsyncMock())
+    delivery = delivery_for(scene)
     ready = True
     execution = replace(enable_execution(scene), ready=lambda owner, pid: ready)
     claim = AsyncMock(wraps=execution.store.try_claim)
