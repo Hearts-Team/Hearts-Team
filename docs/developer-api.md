@@ -15,6 +15,8 @@
 | `/admin/` | Nginx Basic 인증. 키 관리는 지정한 관리자만 허용 |
 | `/developer/keys`와 하위 경로 | 지정한 Nginx 관리자 계정만 허용 |
 | `/api/` 아래 설정·실행·개인 일정·기기·알림·제안·승인 대기 | 개인별 API 키 |
+| `POST /api/auth/{apple,kakao}/nonce` | 일회용 로그인 난수 발급 |
+| `POST /api/auth/{apple,kakao}` | 서명된 ID 토큰으로 공개 계정의 개인 API 키 발급 |
 | `POST /api/auth/google` | Google ID 토큰. 기존 팀원과 공개 가입이 허용된 계정에 개인 API 키 발급 ([앱의 Google 로그인](#앱의-google-로그인)) |
 | [`/api/widgets`와 하위 경로](interfaces.md#채팅-위젯) | 개인별 API 키. Runtime PostgreSQL 미설정 시 503 |
 
@@ -283,3 +285,11 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
   - 공개 가입을 끄면 목록 밖 계정에 새 키를 발급하지 않는다. 이미 발급된 키는 만료 또는 폐기될 때까지 유효하다. 전체 일일 예산은 그대로 적용되며 개인 한도는 키마다 따로 계산한다.
 - 기존 프록시를 쓴다면 [Nginx 예시](../deploy/playground.nginx.conf.example)의 `/api/auth/google` 블록을 적용한다. 로그인과 같은 요청 제한을 쓴다.
 - Google Cloud 사용자 유형은 외부로 설정한다. [기본 로그인](https://support.google.com/cloud/answer/15549945?hl=ko)은 `openid email`만 요청하므로 테스트 모드에서도 테스트 사용자 등록이 필요 없다. 캘린더 읽기는 별도로 권한을 요청한다.
+
+## 앱의 Apple 및 카카오 로그인
+
+서버에서 `HEARTS_APPLE_CLIENT_ID`에 iOS 번들 ID, `HEARTS_KAKAO_CLIENT_ID`에 OpenID Connect를 켠 네이티브 앱 키를 각각 지정하면 해당 제공자에 한해 공개 가입을 받는다. 기본값은 닫힘이다. Nginx 예시의 네 경로도 반영한다.
+
+1. `POST /api/auth/apple/nonce` 또는 `POST /api/auth/kakao/nonce`로 받은 `nonce`를 그대로 로그인 요청에 넣는다. 서버 한 프로세스에서 5분간 유효하고, 재시작하거나 만료되면 처음부터 다시 한다.
+2. 같은 제공자의 `POST /api/auth/apple` 또는 `POST /api/auth/kakao`에 `id_token` 한 필드만 JSON으로 보낸다. 액세스 토큰은 받지 않는다. 잘못된 토큰과 이미 사용한 난수는 401이다.
+3. 성공하면 Google과 같은 형식의 개인 키를 받는다. 제공자별로 계정이 분리된다. 같은 제공자의 같은 계정은 같은 기록으로 돌아온다. 이메일로 팀원 권한을 주지 않는다.

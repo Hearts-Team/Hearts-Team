@@ -157,6 +157,71 @@ server {
         proxy_set_header Cookie "";
     }
 
+    # Apple과 카카오 로그인 및 일회용 난수 발급
+    location = /api/auth/apple {
+        limit_except POST { deny all; }
+        auth_basic off;
+        limit_req zone=hearts_login burst=5 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Cookie "";
+    }
+
+    location = /api/auth/apple/nonce {
+        limit_except POST { deny all; }
+        auth_basic off;
+        limit_req zone=hearts_login burst=5 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Cookie "";
+    }
+
+    location = /api/auth/kakao {
+        limit_except POST { deny all; }
+        auth_basic off;
+        limit_req zone=hearts_login burst=5 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Cookie "";
+    }
+
+    location = /api/auth/kakao/nonce {
+        limit_except POST { deny all; }
+        auth_basic off;
+        limit_req zone=hearts_login burst=5 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Cookie "";
+    }
+
     # FastAPI가 로그인 화면을 제공하고 세션 쿠키를 검사한다.
     location ~ "^/(?:index[.]html|style[.]css|login[.]js|playground[.]js|heart[.]svg|mascot[.]svg|config|logout|phone-calls(?:/[0-9a-fA-F-]{36}(?:/(?:decision|end))?)?|runs(?:/[A-Za-z0-9_-]+)*)?$" {
         auth_basic off;

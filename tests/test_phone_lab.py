@@ -57,8 +57,11 @@ def test_only_proxy_can_set_trust_headers():
             assert headers["x-calendar-access-token"] == ["calendar"]
             assert data["method"] == "PUT" and data["body"] == "{}"
             assert data["query"] == "timezone=Asia%2FSeoul"
-            login = await api.post("/api/auth/google", headers={"X-API-Key": "client"})
-            assert "x-api-key" not in login.json()["headers"]
+            for name in ("google", "apple", "apple/nonce", "kakao", "kakao/nonce"):
+                path = "/api/auth/" + name
+                login = await api.post(path, headers={"X-API-Key": "client"})
+                assert "x-api-key" not in login.json()["headers"]
+                assert (await api.get(path)).status_code == 404
             assert (await api.delete("/api/widgets/calendar")).json()["method"] == "DELETE"
 
     asyncio.run(check())
