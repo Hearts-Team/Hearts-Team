@@ -53,7 +53,7 @@ from app.core.logging import log_key_id
 from app.core.playground_sessions import PlaygroundSessions
 from app.core.server_logging import protect_server_logs
 from app.developer_openapi import SCHEMA_PATH, Config, developer_schema
-from app.integration import google_login
+from app.integration import google_login, social_login
 from app.integration.connectors import schedule
 from app.integration.connectors import search as search_provider
 from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
@@ -172,11 +172,19 @@ def install_playground(
             google_login.login_router(google, engine, google_login.google_signing_key())
         )
 
+    social_paths = set()
+    if engine is not None:
+        for auth_router in social_login.configured(engine):
+            app.include_router(auth_router)
+            social_paths.update((auth_router.prefix, auth_router.prefix + "/nonce"))
+
     if not shared:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
 
     @app.exception_handler(RequestValidationError)
     async def private_input(request: Request, exc: RequestValidationError):
+        if request.url.path.startswith("/api/auth/"):
+            return JSONResponse({"detail": "로그인 입력을 확인하세요."}, status_code=422)
         if request.url.path.startswith("/api/runs/inbox"):
             return JSONResponse({"detail": "제안이나 사진의 형식을 확인하세요."}, status_code=422)
         if request.url.path.startswith(
@@ -205,6 +213,8 @@ def install_playground(
 
         if path == "/logout" and request.method == "POST":
             return sessions.logout(request)
+        if request.method == "POST" and path in social_paths:
+            return await call_next(request)
         if google is not None and path == google_login.PATH and request.method == "POST":
             # 키가 없는 앱이 키를 받는 경로다. Google ID 토큰은 경로 안에서 확인한다.
             return await call_next(request)
@@ -255,7 +265,9 @@ def install_playground(
     ):
         # 키 소유자와 Basic 관리자의 이름이 같아도 권한과 실행 기록은 분리한다.
         request.state.can_manage_keys = bool(admin) and identity == ("basic", admin)
-        request.state.can_view_metrics = not identity[1].startswith(google_login.PUBLIC_PREFIX)
+        request.state.can_view_metrics = not identity[1].startswith(
+            (google_login.PUBLIC_PREFIX, *social_login.PUBLIC_PREFIXES)
+        )
         request.state.web_session = identity[0] == "session"
         # 유효성을 확인한 로그인 키 하나만 허용한다. 같은 소유자의 다른 키에는 상속하지 않는다.
         request.state.can_view_team_usage = (

@@ -66,7 +66,7 @@ class PhoneProxy:
         if (
             method not in {"GET", "POST", "PUT", "DELETE"}
             or (path not in self.exact and not self.api.fullmatch(path))
-            or (path == "/api/auth/google" and method != "POST")
+            or (path.startswith("/api/auth/") and method != "POST")
             or (path == "/health" and method != "GET")
         ):
             return await Response(status_code=404)(scope, receive, send)
