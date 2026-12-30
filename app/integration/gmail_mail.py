@@ -27,7 +27,7 @@ from uuid import UUID
 import httpx
 import jwt
 import sqlalchemy as sa
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, JsonValue, PrivateAttr
 
@@ -109,6 +109,8 @@ class MailJudgment(BaseModel):
     status: Literal["running", "notify", "quiet", "question", "failed"] = "running"
     message: str = ""
     steps: list[MailStep] = []
+    # 사용자에게 알리기로 했을 때만 있다. 앱은 푸시로 받은 이 번호로 문구를 조회한다.
+    notice_id: UUID | None = None
 
 
 class RecentMail(BaseModel):
@@ -134,6 +136,10 @@ class RecentMail(BaseModel):
         if task := self._task:
             task.get_loop().call_soon_threadsafe(task.cancel)
         self.judgment = None
+
+
+class MailNotice(BaseModel):
+    message: str
 
 
 class RecentMails(BaseModel):
@@ -382,6 +388,14 @@ class GmailMail:
                     # 위치를 이미 옮겼다. 판단 실패로 Google에 재전송을 요청하지 않는다.
                     logger.warning("gmail_hook_failed reason=%s", type(error).__name__)
 
+    def notice(self, scope: Scope, notice_id: UUID) -> str | None:
+        """알리기로 한 문구. 연결을 끊었거나 메일이 목록에서 밀려났으면 없다."""
+        with self._lock:
+            for mail in self._recent.get(_owner(scope), ()):
+                if mail.judgment and mail.judgment.notice_id == notice_id:
+                    return mail.judgment.message
+        return None
+
     def recent(self, scope: Scope) -> RecentMails:
         connection = self._store.load(scope, GMAIL)
         if connection is None:
@@ -443,6 +457,22 @@ async def push(request: Request) -> Response:
         logger.warning("gmail_push_failed reason=%s", type(error).__name__)
         return Response(status_code=503)
     return Response(status_code=204)
+
+
+router = APIRouter(prefix="/runs/mail-notices", tags=["외부 계정 연결"])
+
+
+@router.get(
+    "/{notice_id}",
+    summary="새 메일 알림의 문구 조회",
+    responses={404: {"description": "내 알림이 아니거나 더 이상 유효하지 않습니다."}},
+)
+def notice(request: Request, notice_id: UUID) -> MailNotice:
+    mail: GmailMail | None = request.app.state.gmail_mail
+    message = mail.notice(request.state.scope, notice_id) if mail else None
+    if message is None:
+        raise HTTPException(404, "알림을 찾을 수 없습니다.")
+    return MailNotice(message=message)
 
 
 def install_recent(app: FastAPI) -> None:

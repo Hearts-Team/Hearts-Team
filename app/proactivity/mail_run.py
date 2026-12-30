@@ -3,18 +3,27 @@
 import asyncio
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
-from uuid import uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.tools import tool
 from langchain_core.tracers.context import register_configure_hook
 from langgraph.checkpoint.memory import InMemorySaver
 
-from app.contracts import AgentEvent, Event, Scope, Task, TaskSource, TaskStatus, ToolOutcome
+from app.contracts import (
+    AgentEvent,
+    Event,
+    PushNotification,
+    Scope,
+    Task,
+    TaskSource,
+    TaskStatus,
+    ToolOutcome,
+)
 from app.contracts.interfaces import ToolSpec
 from app.core import gateway
 from app.core.config import ModelRole, ModelRoutes
@@ -32,6 +41,11 @@ QUIET = "알리지 않음:"
 
 # 긴 메일은 앞부분만 읽는다(임시값).
 MAX_BODY = 8_000
+
+# 늦게 켠 휴대폰에 지난 소식을 띄우지 않는다(임시값).
+NOTICE_FOR = timedelta(hours=2)
+
+type Announce = Callable[[Scope, PushNotification], Awaitable[None]]
 
 GOAL = "사용자의 메일함에 새 메일이 왔다. 사용자를 위해 지금 할 일이 있는지 판단하고 처리한다."
 RULES = (
@@ -190,15 +204,29 @@ async def judge_mail(
     judgment.status = status
 
 
-class MailRuns:
-    """새 메일을 읽는 스레드에서 서버의 이벤트 루프로 넘긴다."""
+def notice_id(event: Event) -> UUID:
+    """같은 메일에는 항상 같은 번호를 준다. 이력에 두 번 나와도 푸시는 한 번만 저장된다."""
+    owner = f"{event.scope.user_id}/{event.scope.assistant_id}"
+    return uuid5(NAMESPACE_URL, f"hearts:mail-notice:{owner}/{event.resource_id}")
 
-    def __init__(self, storage: Storage, mail: gmail.GmailMail, owner: Scope, mark: str):
+
+class MailRuns:
+    """새 메일을 읽는 스레드에서 서버의 이벤트 루프로 넘기고, 알릴 일이면 푸시를 맡긴다."""
+
+    def __init__(
+        self,
+        storage: Storage,
+        mail: gmail.GmailMail,
+        owner: Scope,
+        mark: str,
+        announce: Announce | None = None,
+    ):
         self._loop = asyncio.get_running_loop()
         self._storage = storage
         self._mail = mail
         self._owner = owner
         self._mark = mark
+        self._announce = announce
         self._tasks: set[asyncio.Task] = set()
         mail.on_mail = self._receive
 
@@ -210,11 +238,29 @@ class MailRuns:
         if self._mail.on_mail is None:
             return
         item.judgment = gmail.MailJudgment()
-        body = partial(self._mail.body, event.scope)
-        task = asyncio.create_task(judge_mail(event, body, self._storage, item.judgment))
+        task = asyncio.create_task(self._run(event, item.judgment))
         item.track(task)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    async def _run(self, event: Event, judgment: gmail.MailJudgment) -> None:
+        body = partial(self._mail.body, event.scope)
+        await judge_mail(event, body, self._storage, judgment)
+        # 질문도 사용자가 알아야 할 일이다. 여기서 답을 받을 수는 없어 문구만 알린다.
+        if self._announce is None or judgment.status not in ("notify", "question"):
+            return
+        judgment.notice_id = notice_id(event)
+        push = PushNotification(
+            kind="mail",
+            reference_id=judgment.notice_id,
+            expires_at=datetime.now(UTC) + NOTICE_FOR,
+        )
+        try:
+            await self._announce(event.scope, push)
+        except Exception as error:
+            logger.warning("mail_notice status=failed reason=%s", type(error).__name__)
+        else:
+            logger.info("mail_notice status=queued")
 
     async def close(self) -> None:
         self._mail.on_mail = None

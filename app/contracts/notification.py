@@ -59,8 +59,10 @@ class Proposal(_Snapshot):
 class PushNotification(_Snapshot):
     """플랫폼별 전송 전의 공통 참조. 표시 내용은 인증 후 조회한다."""
 
-    kind: Literal["proposal", "approval", "result"]
-    reference_id: UUID = Field(description="종류에 따라 proposal_id, approval_id, run_id")
+    kind: Literal["proposal", "approval", "result", "mail"]
+    reference_id: UUID = Field(
+        description="종류에 따라 proposal_id, approval_id, run_id, 메일 알림의 notice_id"
+    )
     expires_at: AwareDatetime
 
 
