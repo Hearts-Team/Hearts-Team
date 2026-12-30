@@ -31,6 +31,7 @@ from .test_file_budget import FakeFiles, stored
 ASK = "이게 뭐야?"
 TOOLS = {"find_files", "open_file", "delete_files"}
 OWNER = new_scope()
+QUOTE = "Hearts의 이전 메시지\n> 계약서에 QUOTED-ANSWER라고 적혀 있어요\n\n"
 
 
 @pytest.fixture
@@ -41,8 +42,8 @@ def lab(monkeypatch):
     files = FakeFiles(OWNER)
     files.described = []
 
-    async def describe(service, contents, model):
-        files.described.append([c.file.file_id for c in contents])
+    async def describe(service, file_ids, model):
+        files.described.append(list(file_ids))
 
     for module in (runs, router):
         monkeypatch.setattr(module, "files_for", lambda storage, scope: files.owned_by(scope))
@@ -374,8 +375,9 @@ def test_automatic_routing_keeps_every_chat_role_on_openai(monkeypatch):
         ModelRoutes.load("openai")
 
 
-@pytest.mark.parametrize("message", ["이 컵은 내가 아끼는 거야", NO_TEXT])
-def test_memory_extraction_reads_only_the_typed_words(monkeypatch, lab, message):
+@pytest.mark.parametrize("quote", ["", QUOTE])
+@pytest.mark.parametrize("words", ["이 컵은 내가 아끼는 거야", NO_TEXT])
+def test_memory_is_chosen_only_from_the_typed_words(monkeypatch, lab, quote, words):
     monkeypatch.setenv("HEARTS_MEMORY", "1")
     photo = lab.put(stored("NAME-A.jpg", summary="SUMMARY-A", said="SAID-A"), b"BODY-A")
     note = lab.put(stored("NAME-B.txt", FileKind.DOCUMENT), "나는 땅콩 알레르기가 있어 BODY-B")
@@ -383,24 +385,47 @@ def test_memory_extraction_reads_only_the_typed_words(monkeypatch, lab, message)
     heard = []
 
     async def extract(*args, **options):
-        heard.append((args[0], repr(args) + repr(options)))
+        heard.append((args[0], options["own"], repr(args) + repr(options)))
+        assert options["has_files"] is True
         return Changes(remember=[], forget=[], asked=False, sensitive=[])
 
     monkeypatch.setattr(conversation, "extract", extract)
 
     async def scenario(client, active, storage):
-        await send(client, active, message, **attach(photo, note))
+        await send(client, active, quote + words, **attach(photo, note))
         text, blocks = seen(model)
+        # 답하는 모델에는 인용까지 그대로 보낸다.
+        assert text.startswith(quote + words)
         assert "BODY-B" in text and blocks == ["image_url"]
         assert await MemoryStore(storage.store, OWNER).load() == {}
 
     talk(monkeypatch, model, scenario)
     # 앱이 대신 넣은 문장에는 사용자가 한 말이 없어 고르기를 요청하지 않는다.
-    assert [words for words, _ in heard] == ([] if message == NO_TEXT else [message])
-    for _, everything in heard:
+    own = words if quote else None
+    expected = [] if words == NO_TEXT else [(quote + words, own)]
+    assert [(message, spoken) for message, spoken, _ in heard] == expected
+    for *_, everything in heard:
         for marker in ("NAME-", "SUMMARY-", "SAID-", "BODY-", "땅콩"):
             assert marker not in everything
-    assert lab.sends[0][1] == ("" if message == NO_TEXT else message)
+    assert lab.sends[0][1] == ("" if words == NO_TEXT else words)
+
+
+def test_quotes_are_not_saved_without_files_either(monkeypatch, lab):
+    monkeypatch.setenv("HEARTS_MEMORY", "1")
+    model = script("네")
+    heard = []
+
+    async def extract(message, *_, has_files, own, **__):
+        heard.append((message, own, has_files))
+        return Changes(remember=[], forget=[], asked=False, sensitive=[])
+
+    monkeypatch.setattr(conversation, "extract", extract)
+
+    async def scenario(client, active, _):
+        await send(client, active, QUOTE + "그 계약서 지워 줘", mode="openai")
+
+    talk(monkeypatch, model, scenario)
+    assert heard == [(QUOTE + "그 계약서 지워 줘", "그 계약서 지워 줘", False)]
 
 
 def test_only_the_users_files_remain_when_memories_are_lost(monkeypatch, lab):
@@ -516,6 +541,37 @@ def test_restart_reads_files_again(monkeypatch, lab, reopen, store, deleted):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("had", [False, True])
+@pytest.mark.parametrize("store", STORES)
+def test_restart_keeps_file_tools_only_for_runs_that_had_them(monkeypatch, lab, reopen, store, had):
+    model = script([question()], "답")
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    if had:
+        lab.put(stored())
+
+    async def scenario():
+        async with reopen() as storage:
+            run = runs.Run(ASK, "openai", OWNER, storage=storage)
+            await run.worker
+            assert bool(offered(model) & TOOLS) == had
+            await run.suspend()
+            record = (await storage.store.aget(runs.RUNS, str(run.id))).value
+            # 이전 버전의 기록과 파일을 쓰지 않은 실행에는 이 항목이 없다.
+            assert record.get("has_file_tools") is (True if had else None)
+        lab.rows.clear()
+        async with reopen() as storage:
+            restored = (await runs.restore_runs(storage, None))[run.id]
+            answer = ClarificationAnswer(
+                question_id=restored.clarification.question_id, text="부엌"
+            )
+            assert await restored.submit_answer(answer)
+            await restored.worker
+            assert restored.result.message == "답"
+        assert offered(model) & TOOLS == (TOOLS if had else set())
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("decision", ["approved", "rejected", "partial"])
 def test_deleting_files_needs_approval_and_reports_the_result(monkeypatch, lab, decision):
     rows = [lab.put(stored(f"NAME-{i}.pdf", FileKind.PDF, summary="SUMMARY")) for i in range(2)]
@@ -602,9 +658,10 @@ def test_records_without_files_keep_their_old_shape(monkeypatch, lab):
     async def scenario(client, active, _):
         run = await send(client, active, ASK, mode="openai")
         record = run._recovery_record().model_dump(mode="json")
-        assert "files" not in record and "previous_files" not in record
+        assert not {"files", "previous_files", "has_file_tools"} & record.keys()
         restored = runs.RunRecord.model_validate(record)
-        assert restored.files == [] and restored.previous_files == []
+        assert restored.files == restored.previous_files == []
+        assert restored.has_file_tools is False
 
     talk(monkeypatch, model, scenario)
 

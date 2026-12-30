@@ -275,6 +275,8 @@ class RunRecord(BaseModel):
     # 이번 말에 첨부한 파일과 앞의 말마다 본 파일의 ID. 이름과 내용은 저장하지 않는다.
     files: list[UUID] = Field(default_factory=list, exclude_if=lambda v: not v)
     previous_files: list[list[UUID]] = Field(default_factory=list, exclude_if=lambda v: not v)
+    # 파일 도구를 등록했다. 기다리는 동안 파일이 모두 지워져도 이미 요청한 도구를 마저 처리한다.
+    has_file_tools: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     # 요청을 받은 시각. 재시작한 뒤에도 "이번 주"를 말한 날로 계산한다. 이전 기록에는 없다.
     received_at: datetime | None = None
     search: web_search.SearchPreview | None = None
@@ -583,8 +585,7 @@ class Run:
         self.previous_files: list[list[UUID]] = []
         self._opened_files: list[UUID] = []
         self._file_input: file_tools.FileInput | None = None
-        # 파일 도구를 등록한 실행이 재개되면 파일이 모두 지워졌어도 같은 도구가 필요하다.
-        self._has_file_tools = False
+        self.has_file_tools = False
         # 앱이 앞의 답에 이어 보낸 말이다. 앞말을 넘기지 못했어도 참이다.
         self._continues = False
         # 다음 실행에 넘길 추가 질문과 답, 이 대화에 들어 있을 수 있는 기억의 키
@@ -716,6 +717,7 @@ class Run:
         run.previous = record.previous
         run.files = record.files
         run.previous_files = record.previous_files
+        run.has_file_tools = record.has_file_tools
         run.received_at = record.received_at
         if record.trace is not None:
             run.trace = run._trace(record.trace)
@@ -1227,6 +1229,7 @@ class Run:
             previous=self.previous,
             files=self.files,
             previous_files=self.previous_files,
+            has_file_tools=self.has_file_tools,
             venues=self.venues,
             received_at=self.received_at,
         )
@@ -1508,7 +1511,7 @@ class Run:
         goal = self.task.goal
         if self.files:
             # 인사나 일정을 물었어도 첨부를 함께 봐야 한다. 앱이 대신 넣은 문장에는 기억할 말이 없다.
-            return None, goal == file_tools.NO_TEXT
+            return None, conversation.own_words(goal) == file_tools.NO_TEXT
         text = greeting_reply(goal)
         if self._continues:
             # 앞말이 만료됐어도 답은 모델이 한다. 숫자는 앞에서 물어본 전화번호일 수 있다.
@@ -1657,7 +1660,7 @@ class Run:
         if self._file_input:
             rules.append(file_tools.RULES)
             tools.extend(self._file_input.specs(self.task, self.trace.stop_requested.is_set))
-            self._has_file_tools = True
+            self.has_file_tools = True
         elif self.files:
             rules.append(file_tools.UNREADABLE_RULES)
         if self.mode != "mock" and self.phone:
@@ -1875,8 +1878,7 @@ class Run:
         earlier = [file_id for turn in self.previous_files for file_id in turn]
         found = file_tools.FileInput(files, self.files, earlier)
         await found.refresh()
-        # 재시작한 실행의 체크포인트에는 이미 요청한 파일 도구가 남았을 수 있다.
-        if found.known or found.sent or found.earlier or self._has_file_tools or self.restored:
+        if found.known or found.sent or found.earlier or self.has_file_tools:
             return found
         return None
 
@@ -2019,14 +2021,18 @@ class Run:
                 and not self.chat_only
                 and self.mode != "mock"
                 and self.task.scope.account_id is None
-                and self.task.goal != file_tools.NO_TEXT
+                and conversation.own_words(self.task.goal) != file_tools.NO_TEXT
                 and not (
                     not self.storage.shared
                     and self._can_answer_directly()
                     and schedule_day(self.task.goal)
                 )
             ):
-                public = await public_tools.select(self.task.goal)
+                query = self.task.goal
+                if self._file_input:
+                    # 인용한 답에 옮겨 적은 파일 내용은 후보를 찾는 다른 업체에 보내지 않는다.
+                    query = conversation.own_words(query)
+                public = await public_tools.select(query)
                 self.trace.raise_if_stopped()
                 if public:
                     tools.extend(public)
@@ -2058,6 +2064,9 @@ class Run:
                         forget_only_message=chat_preferences.deletion_message(self.task.goal)
                         if self.chat_only
                         else None,
+                        # 인용한 Hearts의 답에는 파일에서 읽은 내용이 있을 수 있어 저장하지 않는다.
+                        own=conversation.own_words(self.task.goal),
+                        has_files=self.has_file_tools,
                         previous=self.previous,
                         clock=self.now if active is not None else conversation.now,
                     )

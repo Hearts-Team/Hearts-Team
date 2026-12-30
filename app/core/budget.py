@@ -28,8 +28,8 @@ NANO = 1_000_000_000
 IMAGE_TOKENS = {"high": 4_000, "low": 400}
 # detail을 정하지 않으면 원본 크기로 계산한다. 한 장에 30,000조각까지 받는다.
 IMAGE_TOKENS_UNSET = 36_000
-# PDF는 쪽마다 뽑은 글과 화면(high)을 함께 보낸다. 쪽당 화면 3,000토큰에 글 2,000토큰을 더했다.
-PDF_PAGE_TOKENS = 5_000
+# PDF는 쪽마다 뽑은 글과 화면(high)을 함께 보낸다. 쪽당 화면 3,000토큰에 글 1,500토큰을 더했다.
+PDF_PAGE_TOKENS = 4_500
 
 
 class DailyBudget(BaseModel):
@@ -63,26 +63,38 @@ def _media_tokens(block) -> int | None:
     return None
 
 
-def _split_media(message) -> tuple[object, int]:
+def _split_media(content):
     """Base64를 글자 수로 세면 사진 한 장도 한도를 넘는다. 바이트를 빼고 정해 둔 토큰을 잡는다."""
-    if not isinstance(message.content, list):
-        return message, 0
-    sizes = [_media_tokens(block) for block in message.content]
+    if not isinstance(content, list):
+        return content, 0
+    sizes = [_media_tokens(block) for block in content]
     if all(size is None for size in sizes):
-        return message, 0
-    content = [
+        return content, 0
+    texts = [
         block if size is None else {"type": block["type"]}
-        for block, size in zip(message.content, sizes, strict=True)
+        for block, size in zip(content, sizes, strict=True)
     ]
-    return message.model_copy(update={"content": content}), sum(size or 0 for size in sizes)
+    return texts, sum(size or 0 for size in sizes)
+
+
+def content_tokens(content: list) -> int:
+    """estimate가 메시지 내용에 잡는 입력 토큰. 한 요청에 붙일 양도 같은 기준으로 고른다."""
+    texts, media = _split_media(content)
+    return len(json.dumps(texts, ensure_ascii=False).encode()) + media
 
 
 def estimate(messages, options: dict, max_tokens: int, rates: Price) -> int:
     """텍스트·이력·도구 정의의 UTF-8 바이트 수에 프레임 여유와 최대 출력을 합산한다."""
-    texts = [_split_media(m) for m in messages]
-    data = [m.model_dump(mode="json") for m, _ in texts]
+    data = []
+    media = 0
+    for message in messages:
+        content, size = _split_media(message.content)
+        if size:
+            message = message.model_copy(update={"content": content})
+            media += size
+        data.append(message.model_dump(mode="json"))
     payload = json.dumps([data, options], ensure_ascii=False, default=str)
-    inputs = len(payload.encode()) + 256 + 32 * len(messages) + sum(size for _, size in texts)
+    inputs = len(payload.encode()) + 256 + 32 * len(messages) + media
     return rates.reserve(inputs, max_tokens)
 
 

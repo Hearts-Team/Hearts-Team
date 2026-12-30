@@ -15,6 +15,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from uuid import UUID
+from weakref import WeakKeyDictionary
 
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import InjectedToolArg, tool
@@ -42,7 +43,7 @@ from app.contracts.files import (
 from app.contracts.interfaces import ActionConflict, Arguments, ToolSpec
 from app.core import gateway
 from app.core.bedrock_limiter import EvidenceChanged
-from app.core.budget import IMAGE_TOKENS, PDF_PAGE_TOKENS
+from app.core.budget import content_tokens
 from app.core.config import ModelRole
 from app.core.usage import active_usage
 from app.memory.extraction import SECRET, SEOUL
@@ -56,10 +57,12 @@ FIND, OPEN, DELETE = "find_files", "open_file", "delete_files"
 READS = frozenset((FIND, OPEN))
 # 이어 말하면 앞에서 본 파일을 다시 붙이는 횟수. 그 뒤에는 모델이 필요할 때 다시 연다.
 FOLLOW_UPS = 3
-# 한 요청에 붙이는 양의 한도. PDF 100쪽쯤이며 모델이 받는 입력(922,000토큰)의 절반이다.
-MAX_ATTACHED_TOKENS = 500_000
-# OpenAI는 요청 하나의 파일을 합쳐 50MB까지 받는다. Base64로 늘어나는 만큼 줄여 잡는다.
-MAX_PDF_BYTES = 36_000_000
+# 한 요청에 붙이는 양의 한도. 비용을 미리 잡을 때와 같은 기준으로 세며 PDF는 합쳐 50쪽, 한글은 7만 6천 자쯤이다.
+# 입력이 272,000토큰을 넘으면 요금이 두 배가 되므로 지시문, 기억, 앞말과 도구 결과에 42,000을 남긴다.
+MAX_ATTACHED_TOKENS = 230_000
+# 보내는 동안 원본의 네 배쯤을 메모리에 둔다. 2GB 서버에서 여덟 실행이 겹쳐도 견디게 한다.
+# 서버가 줄여 저장한 사진은 한 장에 3MB까지여서 다섯 장은 늘 함께 들어간다.
+MAX_ATTACHED_BYTES = 16 * 1024 * 1024
 MAX_LISTED = 30
 MAX_DELETED = 30
 DESCRIBE_CHARS = 4_000
@@ -85,6 +88,10 @@ UNREADABLE_RULES = (
 GONE = "지워졌거나 보관 기간이 지나 볼 수 없다."
 BROKEN = "지금 읽지 못했다. 내용을 추측하지 않는다."
 OVER = f"한 번에 볼 수 있는 양을 넘어 붙이지 않았다. 필요하면 {OPEN}로 연다."
+FULL = (
+    "다른 파일과 함께 볼 수 있는 양을 넘어 붙이지 못했다. 다시 열지 말고, "
+    "이 파일만 따로 물어봐 달라고 안내한다."
+)
 UNAVAILABLE = "파일 저장소를 확인하지 못했다. 파일이 없다고 판단하지 않는다."
 BAD_REF = f"파일을 찾을 수 없습니다. {FIND}가 알려 준 ref를 그대로 쓰세요."
 KINDS = {FileKind.IMAGE: "사진", FileKind.PDF: "PDF", FileKind.DOCUMENT: "문서"}
@@ -172,15 +179,6 @@ def file_blocks(content: FileContent, label: str, *, detail: str = "high") -> li
     ]
 
 
-def _weight(content: FileContent) -> int:
-    match content.file.kind:
-        case FileKind.IMAGE:
-            return IMAGE_TOKENS["high"]
-        case FileKind.PDF:
-            return PDF_PAGE_TOKENS * (content.file.pages or MAX_PDF_PAGES)
-    return len(content.text or "")
-
-
 def _marks(history: Sequence[BaseMessage], name: str) -> Iterator[tuple[str, dict]]:
     """이 도구가 상태에 남긴 file_id. 인자 오류나 조회 실패의 안내문은 건너뛴다."""
     for message in history:
@@ -196,6 +194,8 @@ def _marks(history: Sequence[BaseMessage], name: str) -> Iterator[tuple[str, dic
 
 # 답을 낸 뒤에도 마치는 중인 설명. 이벤트 루프는 태스크를 약하게만 참조한다.
 _descriptions: set[asyncio.Task] = set()
+# 설명은 급하지 않으므로 서버에서 한 번에 하나만 만든다. 기다리는 동안에는 file_id만 들고 있다.
+_describing: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
 
 
 class FileInput:
@@ -209,7 +209,7 @@ class FileInput:
         self.known: dict[UUID, StoredFile] = {}
         self.model = None
         self._unsent: frozenset[UUID] | None = None
-        self._undescribed: list[FileContent] = []
+        self._undescribed: list[UUID] = []
         self._description: asyncio.Task | None = None
         # 답변을 보내는 문맥에는 그 판단의 대기 한도와 그래프 설정이 있다. 사용량 집계만 이어받는다.
         self._context = copy_context()
@@ -265,7 +265,9 @@ class FileInput:
         found = {UUID(i) for value in listed.values() for i in value["found"]}
         self._unsent = frozenset(contents) | (found & self.known.keys() if ready else frozenset())
         self._undescribed = [
-            c for i, c in contents.items() if i not in self.opened and not c.file.summary
+            i
+            for i in (*self.sent, *self.earlier)
+            if ready and (file := self.known.get(i)) and not file.summary
         ]
 
         rendered = {
@@ -298,35 +300,55 @@ class FileInput:
         return outgoing
 
     async def _read(self) -> tuple[dict[UUID, FileContent], dict[UUID, str]]:
-        """붙일 내용과 붙이지 못한 이유. 방금 연 파일, 이번 말의 첨부, 앞에서 본 파일 순으로 고른다."""
-        order = list(dict.fromkeys([*self.opened, *self.sent, *self.earlier]))
-        missing = {i: GONE for i in order if i not in self.known}
-        live = [i for i in order if i in self.known]
-        missing |= dict.fromkeys(live[MAX_FILES:], OVER)
-        live = live[:MAX_FILES]
-        results = await asyncio.gather(*(self.files.open(i) for i in live), return_exceptions=True)
-        contents = {}
-        tokens = pdf_bytes = 0
-        for file_id, result in zip(live, results, strict=True):
-            if isinstance(result, FileProblem) and result.code == "missing":
+        """붙일 내용과 붙이지 못한 이유.
+
+        이번 말의 첫 파일은 늘 붙인다. 그다음은 방금 연 파일, 나머지 첨부, 앞에서 본 파일 순이다.
+        """
+        contents: dict[UUID, FileContent] = {}
+        missing: dict[UUID, str] = {}
+        tokens = size = 0
+        for file_id in dict.fromkeys([*self.sent[:1], *self.opened, *self.sent, *self.earlier]):
+            file = self.known.get(file_id)
+            if file is None:
                 missing[file_id] = GONE
                 continue
-            if isinstance(result, Exception):
-                logger.warning("파일 읽기 실패 (%s)", type(result).__name__)
-                missing[file_id] = BROKEN
+            extra = 0 if file.kind == FileKind.DOCUMENT else file.size
+            # 사진과 PDF는 기록만으로 양을 안다. 넘치면 원본을 가져오지 않는다.
+            full = bool(contents) and (
+                len(contents) == MAX_FILES
+                or size + extra > MAX_ATTACHED_BYTES
+                or tokens + self._cost(FileContent(file)) > MAX_ATTACHED_TOKENS
+            )
+            cost = 0
+            if not full:
+                try:
+                    content = await self.files.open(file_id)
+                except Exception as exc:
+                    missing[file_id] = GONE
+                    if not isinstance(exc, FileProblem) or exc.code != "missing":
+                        logger.warning("파일 읽기 실패 (%s)", type(exc).__name__)
+                        missing[file_id] = BROKEN
+                    continue
+                # 문서에서 뽑은 글의 양은 읽어야 안다.
+                cost = self._cost(content)
+                full = bool(contents) and tokens + cost > MAX_ATTACHED_TOKENS
+            if full:
+                missing[file_id] = FULL if file_id in self.opened else OVER
                 continue
-            if isinstance(result, BaseException):
-                raise result
-            weight = _weight(result)
-            size = len(result.data or b"") if result.file.kind == FileKind.PDF else 0
-            if contents and (
-                tokens + weight > MAX_ATTACHED_TOKENS or pdf_bytes + size > MAX_PDF_BYTES
-            ):
-                missing[file_id] = OVER
-                continue
-            tokens, pdf_bytes = tokens + weight, pdf_bytes + size
-            contents[file_id] = result
+            tokens, size = tokens + cost, size + extra
+            contents[file_id] = content
         return contents, missing
+
+    def _cost(self, content: FileContent) -> int:
+        blocks = file_blocks(replace(content, data=None), self._label(MAX_FILES, content.file))
+        return content_tokens(blocks)
+
+    def _label(self, number: int, file: StoredFile) -> str:
+        pages = f" {file.pages}쪽" if file.pages else ""
+        return (
+            f"[파일 {number}] {_quoted(file.name)} · {KINDS[file.kind]}{pages} · "
+            f"{self._origin(file.file_id)} · {_day(file):%Y-%m-%d} 올림 · ref {self.ref(file.file_id)}"
+        )
 
     def _origin(self, file_id: UUID) -> str:
         if file_id in self.sent:
@@ -340,13 +362,8 @@ class FileInput:
         order = dict.fromkeys([*self.sent, *self.earlier, *reversed(self.opened)])
         blocks = []
         for number, file_id in enumerate((i for i in order if i in contents), 1):
-            file = contents[file_id].file
-            pages = f" {file.pages}쪽" if file.pages else ""
-            label = (
-                f"[파일 {number}] {_quoted(file.name)} · {KINDS[file.kind]}{pages} · "
-                f"{self._origin(file_id)} · {_day(file):%Y-%m-%d} 올림 · ref {self.ref(file_id)}"
-            )
-            blocks += file_blocks(contents[file_id], label)
+            content = contents[file_id]
+            blocks += file_blocks(content, self._label(number, content.file))
         notes = []
         for file_id in order:
             if not ready:
@@ -393,10 +410,10 @@ class FileInput:
         if unsent and await self.refresh() and not unsent <= self.known.keys():
             raise EvidenceChanged("보내기 전에 파일이 지워졌습니다.")
         # 답변의 비용을 먼저 잡아야 설명 때문에 답을 못 하는 일이 없다.
-        contents, self._undescribed = self._undescribed, []
-        if contents and self._description is None:
+        file_ids, self._undescribed = self._undescribed, []
+        if file_ids and self._description is None:
             task = self._description = asyncio.create_task(
-                describe(self.files, contents, self.model), context=self._context
+                describe(self.files, file_ids, self.model), context=self._context
             )
             _descriptions.add(task)
             task.add_done_callback(_descriptions.discard)
@@ -541,44 +558,60 @@ class FileInput:
         )
 
 
-async def describe(files: Files, contents: Sequence[FileContent], model) -> None:
+async def describe(files: Files, file_ids: Sequence[UUID], model) -> None:
     """나중에 찾을 때 쓸 설명을 파일 기록에만 남긴다. 실패해도 답변에는 영향을 주지 않는다."""
     try:
-        blocks = []
-        pages = 0
-        for number, content in enumerate(contents, 1):
-            file = content.file
-            label = f"[파일 {number}] {_quoted(file.name)} · {KINDS[file.kind]}"
-            if file.said:
-                label += f"\n함께 쓴 글: {_quoted(file.said)}"
-            if file.kind == FileKind.PDF:
-                count = file.pages or MAX_PDF_PAGES
-                if pages + count > DESCRIBE_PAGES:
-                    label += "\n내용은 붙이지 않았다. 이름과 함께 쓴 글로만 적는다."
-                    blocks.append({"type": "text", "text": label})
-                    continue
-                pages += count
-            if content.text is not None:
-                content = replace(content, text=content.text[:DESCRIBE_CHARS], truncated=False)
-            blocks += file_blocks(content, label, detail="low")
-        tracker = active_usage.get()
-        routes = tracker.routes if tracker else None
-        # 고정 모델에서 chat만 다른 제공자로 지정했을 수 있다. 파일은 OpenAI에만 보낸다.
-        role = ModelRole.CHAT if routes and routes.uses_openai(ModelRole.CHAT) else ModelRole.AGENT
-        async with asyncio.timeout(DESCRIBE_SECONDS):
-            notes = await gateway.structured(
-                role=role,
-                model=model,
-                schema=FileNotes,
-                messages=[SystemMessage(DESCRIBE_RULES), HumanMessage(blocks)],
-                max_tokens=DESCRIBE_MAX_TOKENS,
-            )
-        texts = {note.number: " ".join(note.text.split())[:200] for note in notes.files}
-        for number, content in enumerate(contents, 1):
-            text = texts.get(number)
-            # 모델이 지시를 어기고 옮겨 적은 비밀값은 저장하지 않는다.
-            if text and not SECRET.search(text):
-                await files.describe(content.file.file_id, text)
+        lock = _describing.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+        async with lock, asyncio.timeout(DESCRIBE_SECONDS):
+            await _describe(files, file_ids, model)
     except Exception as exc:
         # 오류 본문에는 모델이 읽은 내용이 들어갈 수 있다.
         logger.warning("파일 설명 생성 실패 (%s)", type(exc).__name__)
+
+
+async def _describe(files: Files, file_ids: Sequence[UUID], model) -> None:
+    blocks: list[dict] = []
+    numbers: dict[int, UUID] = {}
+    pages = size = 0
+    for file_id in file_ids:
+        try:
+            file = await files.get(file_id)
+            if file.summary:
+                continue
+            number = len(numbers) + 1
+            label = f"[파일 {number}] {_quoted(file.name)} · {KINDS[file.kind]}"
+            if file.said:
+                label += f"\n함께 쓴 글: {_quoted(file.said)}"
+            count = (file.pages or MAX_PDF_PAGES) if file.kind == FileKind.PDF else 0
+            if pages + count > DESCRIBE_PAGES or size + file.size > MAX_ATTACHED_BYTES:
+                label += "\n내용은 붙이지 않았다. 이름과 함께 쓴 글로만 적는다."
+                blocks.append({"type": "text", "text": label})
+            else:
+                content = await files.open(file_id)
+                if content.text is not None:
+                    text = content.text[:DESCRIBE_CHARS]
+                    content = replace(content, text=text, truncated=False)
+                blocks += file_blocks(content, label, detail="low")
+                pages, size = pages + count, size + file.size
+        except FileProblem:
+            continue  # 그사이 지웠거나 읽지 못한 파일은 다음에 이어 말할 때 다시 시도한다.
+        numbers[number] = file_id
+    if not numbers:
+        return
+    tracker = active_usage.get()
+    routes = tracker.routes if tracker else None
+    # 고정 모델에서 chat만 다른 제공자로 지정했을 수 있다. 파일은 OpenAI에만 보낸다.
+    role = ModelRole.CHAT if routes and routes.uses_openai(ModelRole.CHAT) else ModelRole.AGENT
+    notes = await gateway.structured(
+        role=role,
+        model=model,
+        schema=FileNotes,
+        messages=[SystemMessage(DESCRIBE_RULES), HumanMessage(blocks)],
+        max_tokens=DESCRIBE_MAX_TOKENS,
+    )
+    texts = {note.number: " ".join(note.text.split())[:200] for note in notes.files}
+    for number, file_id in numbers.items():
+        text = texts.get(number)
+        # 모델이 지시를 어기고 옮겨 적은 비밀값은 저장하지 않는다.
+        if text and not SECRET.search(text):
+            await files.describe(file_id, text)

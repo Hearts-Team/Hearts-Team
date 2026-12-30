@@ -18,7 +18,13 @@ from app.contracts.files import MAX_FILES, FileContent, FileKind, FileProblem, S
 from app.contracts.interfaces import ActionConflict
 from app.core import budget, gateway, llm
 from app.core.bedrock_limiter import EvidenceChanged, WaitBudget, verify_evidence
-from app.core.budget import IMAGE_TOKENS, IMAGE_TOKENS_UNSET, PDF_PAGE_TOKENS, estimate
+from app.core.budget import (
+    IMAGE_TOKENS,
+    IMAGE_TOKENS_UNSET,
+    PDF_PAGE_TOKENS,
+    content_tokens,
+    estimate,
+)
 from app.core.config import OPENAI_MODEL_ID, ModelRole, ModelRoutes
 from app.core.pricing import PRICES
 from app.core.usage import UsageTracker, using
@@ -69,6 +75,9 @@ class FakeFiles:
         other = copy(self)
         other.scope = scope
         return other
+
+    def bodies_text(self, file):
+        return isinstance(self.bodies[file.file_id], str)
 
     def put(self, file, body=b"photo", scope=None):
         self.rows[scope or self.scope, file.file_id] = file
@@ -457,21 +466,69 @@ def test_earlier_files_come_after_this_message_and_are_capped():
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("limit", ["tokens", "bytes"])
-def test_large_pdfs_are_left_out_with_a_note(monkeypatch, limit):
+KOREAN = "가"  # UTF-8로 세 바이트
+
+
+@pytest.mark.parametrize(
+    ("files", "attached"),
+    [
+        # (종류, 쪽수 또는 글자 수, 바이트). 합이 넘으면 뒤의 파일을 남긴다.
+        ([("pdf", 40, 10), ("pdf", 40, 10)], [0]),
+        ([("pdf", 25, 10), ("pdf", 25, 10)], [0, 1]),
+        ([("pdf", 50, 10), ("image", 0, 10)], [0, 1]),
+        ([("pdf", None, 10), ("pdf", 1, 10), ("image", 0, 10)], [0, 1]),
+        ([("text", 60_000, 10), ("text", 60_000, 10), ("text", 10_000, 10)], [0, 2]),
+        ([("text", 60_000, 10), ("text", 16_000, 10)], [0, 1]),
+        ([("pdf", 1, 10 << 20), ("pdf", 1, 7 << 20), ("pdf", 1, 6 << 20)], [0, 2]),
+        ([("image", 0, 3 << 20)] * 5, [0, 1, 2, 3, 4]),
+    ],
+)
+def test_one_request_stays_below_the_long_context_price(files, attached):
+    async def scenario():
+        lab = FakeFiles(ME)
+        rows = []
+        for i, (kind, amount, size) in enumerate(files):
+            name = f"N{i}." + {"pdf": "pdf", "image": "jpg", "text": "txt"}[kind]
+            kind = {"pdf": FileKind.PDF, "image": FileKind.IMAGE, "text": FileKind.DOCUMENT}[kind]
+            pages = amount if kind == FileKind.PDF else None
+            body = KOREAN * amount if kind == FileKind.DOCUMENT else b"x"
+            rows.append(lab.put(stored(name, kind, pages=pages, size=size), body))
+        found = FileInput(lab, [f.file_id for f in rows])
+        sent = await found.attach(ASK, ASK)
+        text = parts(sent)[0]
+        head, _, notes = text.partition("붙이지 못한 파일")
+        assert [i for i in range(len(rows)) if f'"N{i}.' in head] == attached
+        assert notes.count(file_tools.OVER) == len(rows) - len(attached)
+        # 사진과 PDF는 붙이지 않을 원본을 가져오지 않는다.
+        skipped = [f for i, f in enumerate(rows) if i not in attached and not lab.bodies_text(f)]
+        assert not {f.file_id for f in skipped} & set(lab.opens)
+        return sent
+
+    sent = asyncio.run(scenario())
+    # 고를 때 센 양과 예약하는 양이 같다. 지시문, 기억, 앞말, 도구에 42,000토큰이 남는다.
+    total = content_tokens(sent[-1].content)
+    assert total <= file_tools.MAX_ATTACHED_TOKENS + 200
+    assert tokens(sent) <= 272_000 - 40_000
+    assert estimate(sent, {}, 4_096, RATES) < 0.36 * budget.NANO  # 하루 1달러 한도에서도 보낸다.
+
+
+def test_the_first_attachment_is_always_seen():
+    """한 파일이 받는 한도까지 커도 답할 수 있고, 다시 열어도 풀리지 않는 파일은 따로 묻게 한다."""
+
     async def scenario():
         files = FakeFiles(ME)
-        if limit == "bytes":
-            monkeypatch.setattr(file_tools, "MAX_PDF_BYTES", 25)
-        pages = 50 if limit == "tokens" else 1
-        papers = [
-            files.put(stored(f"{i}.pdf", FileKind.PDF, pages=pages), b"0123456789")
-            for i in range(3)
-        ]
-        found = FileInput(files, [f.file_id for f in papers])
-        text, blocks = parts(await found.attach(ASK, ASK))
-        assert blocks == ["file", "file"]
-        assert f'"2.pdf" (ref {found.ref(papers[2].file_id)}): {file_tools.OVER}' in text
+        mine = files.put(stored("첨부.pdf", FileKind.PDF, pages=50, size=10 << 20))
+        old = files.put(stored("예전.pdf", FileKind.PDF, pages=30))
+        history = [*ASK, *read("open_file", opened=str(old.file_id))]
+        found = FileInput(files, [mine.file_id])
+        sent = await found.attach(history, history)
+        text, blocks = parts(sent)
+        assert blocks == ["file"] and '[파일 1] "첨부.pdf"' in text
+        assert sent[-1].text == file_tools.FULL and file_tools.FULL in text
+        assert "따로 물어봐" in file_tools.FULL and file_tools.OVER not in text
+        # 이번 말에 첨부가 없으면 방금 연 파일이 먼저다.
+        text, blocks = parts(await FileInput(files, [], [mine.file_id]).attach(history, history))
+        assert blocks == ["file"] and '[파일 1] "예전.pdf"' in text and file_tools.OVER in text
 
     asyncio.run(scenario())
 
@@ -758,7 +815,7 @@ def test_description_uses_the_runs_tracker_through_the_sdk(api):
         files, usage = FakeFiles(ME), tracker()
         cup = files.put(stored("IMG_1.jpg"))
         with using(usage):
-            await describe(files, [await files.open(cup.file_id)], llm.create_openai_model())
+            await describe(files, [cup.file_id], llm.create_openai_model())
         assert files.rows[ME, cup.file_id].summary == "깨진 머그컵 사진"
         assert usage.summary().total_requests == 1  # 답변과 같은 실행에 더한다.
 
@@ -776,7 +833,7 @@ def test_secrets_and_empty_descriptions_are_dropped(note):
         files = FakeFiles(ME)
         file = files.put(stored("메모.txt", FileKind.DOCUMENT), "본문")
         with using(tracker()):
-            await describe(files, [await files.open(file.file_id)], model)
+            await describe(files, [file.file_id], model)
         return files.rows[ME, file.file_id].summary
 
     assert asyncio.run(scenario()) == ("가" * 200 if note.startswith("가") else "")
@@ -791,7 +848,7 @@ def test_a_failed_description_is_silent_and_logs_no_content(caplog, monkeypatch)
             raise RuntimeError("MARKER-BODY")
 
         monkeypatch.setattr(gateway, "structured", fail)
-        await describe(files, [await files.open(file.file_id)], None)
+        await describe(files, [file.file_id], None)
 
     with caplog.at_level(logging.DEBUG, logger="app.runtime.file_tools"):
         asyncio.run(scenario())
@@ -812,9 +869,15 @@ def test_long_documents_and_pdfs_are_shortened_for_the_description(monkeypatch):
         text = files.put(stored("a.txt", FileKind.DOCUMENT), "가" * 9_000)
         short = files.put(stored("b.pdf", FileKind.PDF, pages=15))
         long = files.put(stored("보고서.pdf", FileKind.PDF, pages=30, said="요약해 줘"))
-        contents = [await files.open(f.file_id) for f in (text, short, long)]
-        await describe(files, contents, None)
+        known = files.put(stored("이미 설명함.jpg", summary="설명"))
+        await describe(
+            files, [known.file_id, uuid4(), *(f.file_id for f in (text, short, long))], None
+        )
         assert files.rows[ME, long.file_id].summary == "긴 보고서"
+        assert files.opens == [text.file_id, short.file_id]  # 붙이지 않을 원본은 가져오지 않는다.
+        await describe(
+            files, [known.file_id, uuid4()], None
+        )  # 설명할 것이 없으면 모델을 부르지 않는다.
 
     asyncio.run(scenario())
     ((blocks, options),) = requests
@@ -854,5 +917,44 @@ def test_a_slow_description_does_not_hold_the_answer(monkeypatch, finished):
     asyncio.run(scenario())
 
 
-def test_budget_and_storage_use_the_same_page_limit():
-    assert budget.MAX_PDF_PAGES * PDF_PAGE_TOKENS <= file_tools.MAX_ATTACHED_TOKENS
+def test_descriptions_are_built_one_at_a_time_and_released(monkeypatch):
+    """원본을 든 요청이 답변 수만큼 더 겹치지 않는다. 기다리다 취소돼도 다음 설명을 막지 않는다."""
+    running, most, done = [], [], []
+
+    async def capture(**_):
+        running.append(1)
+        most.append(len(running))
+        await asyncio.sleep(0.01)
+        running.pop()
+        done.append(1)
+        if len(done) == 1:
+            raise RuntimeError("첫 요청 실패")
+        return FileNotes(files=[FileNote(number=1, text="사진")])
+
+    monkeypatch.setattr(gateway, "structured", capture)
+
+    async def scenario():
+        files = FakeFiles(ME)
+        rows = [files.put(stored(f"{i}.jpg")) for i in range(4)]
+        tasks = [asyncio.create_task(describe(files, [f.file_id], None)) for f in rows]
+        await asyncio.sleep(0.005)
+        assert len(files.opens) == 1  # 차례가 오기 전에는 원본을 메모리에 올리지 않는다.
+        tasks[1].cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        return [bool(files.rows[ME, f.file_id].summary) for f in rows]
+
+    assert asyncio.run(scenario()) == [False, False, True, True]
+    assert max(most) == 1
+
+
+def test_attached_bytes_are_released_after_the_request_is_built():
+    async def scenario():
+        files = FakeFiles(ME)
+        photo = files.put(stored())
+        found = FileInput(files, [photo.file_id])
+        await found.attach(ASK, ASK)
+        # 설명을 기다리는 동안에도 원본 대신 ID만 들고 있다.
+        assert found._undescribed == [photo.file_id]
+        assert not any(isinstance(v, (bytes, FileContent)) for v in vars(found).values())
+
+    asyncio.run(scenario())

@@ -65,6 +65,7 @@ from app.integration.venues import (
 from app.interaction import mobile_route, shopping
 from app.interaction.computer_use import transport
 from app.interaction.voice import VoiceCharacter
+from app.memory.conversation import own_words
 
 from . import mobile
 from .activity import ActivityPage
@@ -473,8 +474,9 @@ async def _send_files(body: StartRun, request: Request) -> HTTPException | None:
     try:
         if files is None:
             raise FileProblem("missing")
-        # 앱이 대신 넣은 문장은 나중에 파일을 찾는 데 쓸 말이 아니다.
-        await files.send(body.files, "" if body.message == NO_TEXT else body.message)
+        # 인용한 Hearts의 답과 앱이 대신 넣은 문장은 사용자가 파일에 대해 한 말이 아니다.
+        said = own_words(body.message)
+        await files.send(body.files, "" if said == NO_TEXT else said)
     except FileProblem as exc:
         return HTTPException(exc.status, exc.detail)
     except Exception:

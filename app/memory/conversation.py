@@ -68,6 +68,19 @@ UNFINISHED_NOTICE = (
 )
 
 
+# 앱이 답장 앞에 붙이는 Hearts의 말. iOS, Android, 웹의 requestText가 한 줄로 만들어 같은 형식으로 보낸다.
+# 기기의 선호가 그보다 앞에 올 수 있다. 선호는 그대로 두고 인용만 뺀다.
+_QUOTED = re.compile(
+    r"((?:관련 선호\(참고용, 현재 요청 우선\)\n(?:[^\n]+\n)+\n)?)Hearts의 이전 메시지\n> [^\n]*\n\n"
+)
+
+
+def own_words(message: str) -> str:
+    """앱이 맨 앞에 붙인 인용 한 덩어리를 뺀 사용자의 말. 뒤에 비슷한 글을 직접 썼어도 그대로 둔다."""
+    quoted = _QUOTED.match(message)
+    return quoted[1] + message[quoted.end() :] if quoted else message
+
+
 class MemoryPlan(BaseModel):
     """이번 말에서 저장할 기억과 지울 기억의 키. 중단되면 다시 고르지 않고 이대로 마저 처리한다."""
 
@@ -159,6 +172,8 @@ async def use_memory(
     read_only: bool = False,
     skip_extraction: bool = False,
     forget_only_message: str | None = None,
+    own: str | None = None,
+    has_files: bool = False,
     previous: Exchange | None = None,
 ) -> Turn:
     """기억을 고르지 못하면 예외가 난다. 알레르기 같은 기억을 빠뜨린 채 답하지 않기 위해서다.
@@ -173,6 +188,8 @@ async def use_memory(
     read_only인 요청은 답변에 쓸 기억만 고르고 저장·삭제를 판단하지 않는다.
     skip_extraction은 저장·삭제 판단만 생략한다. 요청 접수와 처리 완료는 그대로 기록한다.
     forget_only_message가 있으면 별도 승인 전에는 이 본문의 기존 기억 삭제 요청만 처리한다.
+    own은 요청에서 사용자가 직접 쓴 부분이다. 저장하는 말은 여기에 있어야 한다. 생략하면 요청 전체를 쓴다.
+    has_files는 이 실행에서 예전 파일을 찾거나 지울 수 있다는 뜻이다.
     previous는 답변 모델에만 넘긴다. 저장하거나 지울 말은 이번 말에서만 고른다.
     """
     if active is None:
@@ -281,6 +298,8 @@ async def use_memory(
                 said_at,
                 forgot,
                 forget_only=forget_only_message is not None,
+                **({"has_files": True} if has_files else {}),
+                **({"own": own} if own not in (None, task.goal) else {}),
             ),
             return_exceptions=True,
         )
@@ -330,6 +349,8 @@ async def _choose(
     forgot: bool,
     *,
     forget_only: bool = False,
+    has_files: bool = False,
+    own: str | None = None,
 ) -> MemoryPlan | None:
     """저장하고 지울 것을 고른다. 고르지 못했으면 None이다."""
     # 고르는 동안 한 동의를 이번 말에 적용하지 않도록 먼저 읽는다.
@@ -344,6 +365,8 @@ async def _choose(
             now=now,
             said_at=said_at,
             throttle_delays=throttle_delays,
+            has_files=has_files,
+            own=own,
         )
         if forget_only:
             # 선택과 이유는 승인 도구가 따로 처리한다. 재개용 계획에도 자동 저장 후보를 넣지 않는다.
