@@ -465,6 +465,32 @@ def test_unanswered_call_is_told_apart_from_a_cut_off_one(status, reached, name,
     assert not case.fake.dials
 
 
+def test_reported_answer_is_never_told_as_an_unreached_call():
+    """답을 보고받았으면 말을 나눈 것이다. 통화 상태가 받지 않음이어도 묻지 못했다고 하지 않는다."""
+    case = Confirmation(inquiry=True)
+    phone = KatBookingPhone(
+        case.service,
+        case.action.scope,
+        case.scene.resources,
+        inquiry_numbers=frozenset({NUMBER}),
+        now=case.scene.now,
+    )
+    answer = {
+        "operationId": str(case.action.operation_id),
+        "outcome": "ANSWERED",
+        "alternatives": [case.start.isoformat()],
+    }
+
+    async def scenario():
+        async with case.dialled() as (_, send):
+            assert await send(answer) == 200
+            case.fake.state = "NO_ANSWER"
+            return CallEvidence.from_result(case.action, await phone.recover(case.action))
+
+    evidence = asyncio.run(asyncio.wait_for(scenario(), 10))
+    assert (evidence.report, evidence.effect) == ("pending", "unknown")
+
+
 def test_contradiction_that_could_not_be_saved_is_asked_again(monkeypatch):
     case = Confirmation()
 
