@@ -279,6 +279,8 @@ def test_only_a_check_that_did_nothing_lets_go_of_its_proposal(monkeypatch, endi
     service = provider.handoff
     execution = enable_execution(scene, report=lambda _: None)
     options = dict(delivery=provider, execution=execution)
+    # 보류를 놓는지만 본다. 통화가 끝나기를 기다렸다 알리는 시간은 없앤다.
+    monkeypatch.setattr(check_delivery, "_CALL_LIMIT", timedelta())
 
     async def scenario():
         async with serve(monkeypatch, scene, prepare("마쳤습니다."), storage, **options) as (
