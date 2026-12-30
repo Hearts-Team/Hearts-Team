@@ -2,6 +2,9 @@
 
 import re
 import unicodedata
+from datetime import datetime
+
+from .notice_times import confirm
 
 # 앱은 1,000자까지 보낸다. '…'나 '㈜'처럼 여러 글자로 풀리는 기호가 있어 그보다 넉넉하게 둔다.
 MAX_PLAIN = 2000
@@ -106,6 +109,46 @@ _BOOKED = re.compile(
     r"|예약(?:(?![.!?]\s).){0,30}?(?:확정|완료)(?:입니다|(?=\s*(?:$|[^\w\s?]|\d|안내)))"
     r"|예약일(?=입니다|은|이|\s*[:(]|시)|예약(?:하신|된)"
 )
+# 옮겼다고 끝맺은 말. "연장은 앱에서"나 "연장되지 않습니다"처럼 옮기지 않은 글까지 보면, 이름이 같은 다른
+# 일의 마감을 놓친다.
+_AGAIN = r"(?:(?:다시|재|더|또|추가로?|자동(?:으로)?|일괄)\s*)*"
+_CHANGE = r"(?:연장|연기|변경|조정)"
+_DONE = r"[이을]?\s*(?:(?:처리|신청|접수)[가이]?\s*)?(?:완료\s*)?"
+_MOVED = (
+    rf"{_AGAIN}(?:{_CHANGE}{_DONE}(?:되었|됐|되셨|하였|했|하셨|(?:해|하여)\s*드렸)"
+    r"|늘어났|늘렸|늦춰졌|늦췄|미뤄졌|미뤘|앞당겨졌|앞당겼|당겨졌|바뀌었|바꿨)"
+    r"(?!\s*(?:다면|다는|으면|는지|습니까|을|던|나요|지))"
+)
+# "연장됩니다"나 "[기한 연장]"은 옮긴 글에도, "앱에서 신청하면 7일 연장됩니다"처럼 방법만 알리는 글에도 적힌다.
+_MOVING = (
+    rf"{_AGAIN}{_CHANGE}(?:{_DONE}(?:합니다|됩니다|(?:되어|돼)(?![야도]))"
+    r"|(?=\s*(?:안내(?!문?[은는을를])|완료(?!\s*(?:시|후|하|되|까지))|[)\]]\s*\S)))"
+)
+# 그런 글에 적히는 조건과 방법.
+_IF = r"(?:하|되|시|으|르|리|이)면(?=[\s,])|려면|(?:[가-힣]\s|신청|요청)시(?=[\s,])|경우|회원(?!님)"
+_HOW = re.compile(
+    rf"{_IF}|신청|요청|가능|자동|[가-힣]\s*수\s*[있없]|\d\s*회|버튼|누르|눌러|참[고조]"
+    r"|(?:앱|홈페이지|누리집|창구|전화)(?:에서|[을를]|으?로)"
+    r"|(?:연장|연기|변경|문의|확인|전화|연락|방문)\s*(?:[은을]|하|해|바랍|주)"
+)
+# "상담 날짜"나 "이벤트 기간"은 기한이 아니다.
+_TASK = r"(?:신청|접수|제출|납부|반납|대출|대여|검진|등록|결제|입금|유효)\s*"
+_DUE = (
+    rf"(?:(?:{_TASK})?(?:기한|마감|만기|납기)|{_TASK}(?:기간|(?:예정)?일(?!정)|날짜))"
+    r"(?:\s*(?:일(?!정)|날짜))?[이가은는을를]?\s*"
+)
+_LONGER = r"(?:(?:\d+|한|두)\s*(?:일|주일?|개월|달)\s*)?"
+_DEADLINE_MOVED = re.compile(_DUE + _LONGER + _MOVED)
+_DEADLINE_MOVING = re.compile(_DUE + _LONGER + _MOVING)
+# 새 날짜와 함께 옮겼다는 말. 다른 말이 끼면 그 날짜로 옮긴 것이 아니다.
+_DATE = (
+    r"(?:[\d\s./:()~∼–-]|[년월화수목금토일시분주달말]|요일|오[전후]|자정|정오|까지|에서|부터|기존|당초|원래"
+    r"|이번|이달|다음|연말|오늘|내일|모레)"
+)
+_MOVED_TO = re.compile(
+    rf"(?:{_DUE}(?:시간[이은을]?\s*)?({_DATE}{{1,40}})로|({_DATE}{{1,40}})까지로?)"
+    rf"\s*(?:{_MOVED}|({_MOVING}|{_CHANGE}\s*$))"
+)
 # 잡아 둔 예약이 없어져 다시 잡으라는 말. "재예약은 앱에서"처럼 방법만 알리는 글은 아니다.
 _REBOOK = re.compile(
     r"(?:다시|(?<![가-힣])재)\s*(?:예약|신청|접수)[을를이가]?\s*"
@@ -129,6 +172,26 @@ def says_booked(text: str) -> bool:
 def asks_rebooking(text: str) -> bool:
     """잡아 둔 예약이 없어졌다는 글인가. 그러면 일정에 남아 있는 방문을 갈 날로 믿을 수 없다."""
     return says_cancelled(text) or bool(_REBOOK.search(unicodedata.normalize("NFKC", text)))
+
+
+def moves_deadline(text: str, deadline: datetime, received: datetime) -> bool:
+    """기한을 deadline으로 바꿨다고 알리는 글인가. 그러면 앞서 읽은 마감은 이제 틀린 말이다."""
+    text = " ".join(unicodedata.normalize("NFKC", text).split())
+    if _DEADLINE_MOVED.search(text):
+        return True
+    # "신청 기간"의 '신청'은 방법이 아니다.
+    if _DEADLINE_MOVING.search(text) and not _HOW.search(re.sub(_DUE, " ", text)):
+        return True
+    for found in _MOVED_TO.finditer(text):
+        # "신청하면 31일까지 연장됩니다"는 아직 옮기지 않은 글이다. 앞의 문장에 적힌 조건은 보지 않는다.
+        lead = re.split(r"[.!?]\s", text[: found.start()])[-1]
+        if found[3] and re.search(_IF, lead + found[0]):
+            continue
+        # "운영시간이 18시로 변경"이나 "휴관이 31일까지 연장"처럼, 기한이 아닌 것을 옮긴 말이 함께 적힐 수 있다.
+        day = found[1] or found[2]
+        if confirm(deadline, [day], day, received, deadline=True):
+            return True
+    return False
 
 
 def names_a_plan(text: str) -> bool:

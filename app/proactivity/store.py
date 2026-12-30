@@ -167,6 +167,9 @@ class ProposalRecord:
     reoffer_until: datetime | None = None
     reference_until: datetime | None = None
     hold: HoldReason | Literal["released"] | None = None
+    # 문자가 부른 이름. 모델이 같은 예약이라고 답한 일정이 있으면 제안은 그 일정의 이름으로 해서 서로 다르다.
+    # 접수를 함께 읽었을 때만 채우므로, 같은 제안인지 견줄 때는 보지 않는다.
+    called: str | None = field(default=None, compare=False)
 
     @property
     def about(self) -> datetime | None:
@@ -210,11 +213,14 @@ def _proposal(row) -> StoredProposal:
 
 def _record(row) -> ProposalRecord:
     source = row["source"]
+    # 접수를 함께 읽었을 때만 있다.
+    heard = (row.get("periods") or {}).get("facts")
     names = ("problem_id", "problem_started_at", "starts_at", "reoffer_until", "reference_until")
     return ProposalRecord(
         saved=_proposal(row),
         source=source and ProposalSource.model_validate(source),
         hold=row["hold"],
+        called=heard and heard["subject"],
         **{name: row[name] for name in names},
     )
 
@@ -576,7 +582,11 @@ class Store:
     ) -> list[ProposalRecord]:
         day = timedelta(days=1)
         near = sa.func.coalesce(proposals.c.deadline, proposals.c.starts_at, type_=UtcDateTime)
-        query = sa.select(proposals).where(
+        heard = sa.and_(_owned(receipts, scope), receipts.c.event_id == proposals.c.event_id)
+        query = sa.select(proposals, receipts.c.periods).select_from(
+            proposals.outerjoin(receipts, heard)
+        )
+        query = query.where(
             _owned(proposals, scope),
             sa.or_(
                 proposals.c.event_id == event_id,
