@@ -71,6 +71,7 @@ from app.interaction.router import widget_router
 from app.interaction.widget_provider import HeartsWidgets
 from app.memory import conversation
 from app.memory.router import router as memory_router
+from app.proactivity.mail_run import MailRuns
 from app.proactivity.memory_proposals import MemoryProposals
 from app.proactivity.router import router as proposal_router
 from app.runtime import file_api, mobile
@@ -206,6 +207,7 @@ def install_playground(
         for auth_router in social_login.configured(engine):
             app.include_router(auth_router)
             social_paths.update((auth_router.prefix, auth_router.prefix + "/nonce"))
+    mail_trial = gmail_mail.trial_settings()
     app.state.gmail = gmail_connection.from_env() if engine is not None else None
     app.state.gmail_mail = None
     if engine is not None:
@@ -490,6 +492,12 @@ def install_playground(
                 )
                 proposals.start()
                 if app.state.gmail_mail:
+                    if mail_trial:
+                        owner, mark = mail_trial
+                        mail_runs = MailRuns(
+                            storage, app.state.gmail_mail, scope_for("api", owner), mark
+                        )
+                        stack.push_async_callback(mail_runs.close)
                     watching = asyncio.create_task(app.state.gmail_mail.keep_watching())
                     stack.callback(watching.cancel)
                 # 저장소와 사용량 원장을 닫기 전에 진행 중인 확인을 멈춘다.

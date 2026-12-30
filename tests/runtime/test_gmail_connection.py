@@ -130,6 +130,12 @@ def test_ios_uses_its_own_client_without_a_secret(client, me, google):
         assert sent["client_id"] == IOS and "client_secret" not in sent
 
 
+def test_readonly_alone_permits_connection(client, me, google):
+    google.scope = "openid https://www.googleapis.com/auth/gmail.readonly"
+    assert client.put(PATH, json={"code": "code-1"}, headers=me).status_code == 200
+    assert status(client, me) == "connected"
+
+
 def test_connection_belongs_to_the_key_owner(client, me):
     other = {"X-API-Key": issue(client, "dev2")["api_key"]}
     client.put(PATH, json={"code": "code-1"}, headers=me)

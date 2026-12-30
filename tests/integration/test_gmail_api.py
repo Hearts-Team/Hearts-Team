@@ -1,5 +1,6 @@
 """실제 Gmail API 어댑터. 네트워크 대신 가짜 응답으로 확인한다. 실제 메일과 토큰은 쓰지 않는다."""
 
+import base64
 import io
 import json
 import socket
@@ -86,6 +87,42 @@ def test_new_inbox_mail_becomes_event_with_headers_only(scope):
     assert read.url.params["format"] == "metadata"
     assert read.url.params.get_list("metadataHeaders") == ["Subject", "From"]
     assert history.headers["Authorization"] == "Bearer access"
+
+
+def part(text, mime="text/plain", **fields):
+    data = base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
+    return {"mimeType": mime, "body": {"data": data}, **fields}
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (part("본문입니다."), "본문입니다."),
+        (
+            part("<style>a{}</style><b>일정</b> &amp; 장소<script>숨김</script>", "text/html"),
+            "일정\n& 장소",
+        ),
+        (
+            {"parts": [{"parts": [part("글"), part("<b>중복</b>", "text/html")]}, part("덧붙임")]},
+            "글\n덧붙임",
+        ),
+        (
+            {
+                "parts": [
+                    part("첨부", filename="memo.txt"),
+                    {"filename": "mail.eml", "parts": [part("다른 메일")]},
+                    part("첨부2", headers=[{"name": "Content-Disposition", "value": "attachment"}]),
+                    part("<b>본문</b>", "text/html"),
+                ]
+            },
+            "본문",
+        ),
+    ],
+)
+def test_body_reads_text_without_attachments(payload, expected):
+    fake = FakeGmail(messages={"m1": {"payload": payload}})
+    assert api(fake).body("m1") == expected
+    assert fake.requests[0].url.params["format"] == "full"
 
 
 def test_follows_every_page(scope):

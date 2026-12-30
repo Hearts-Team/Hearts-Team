@@ -95,8 +95,10 @@ def main() -> None:
         raise SystemExit("DEPLOY_CHECK_FAILED playground_mode")
 
     # SSM 출력에 DB 주소, SQL, 키, 전화번호, 로컬 경로 또는 예외 원문을 남기지 않는다.
-    stage = "phone_config"
+    stage = "mail_trial"
     try:
+        gmail_mail.trial_settings()
+        stage = "phone_config"
         # 잘못된 값이면 새 API가 시작하지 못하고, 같은 .env를 쓰는 직전 API로도 되돌릴 수 없다.
         # 전화를 쓰지 않아 값이 하나도 없으면 통과한다.
         KatSettings.from_env()
