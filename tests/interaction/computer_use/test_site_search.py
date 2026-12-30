@@ -410,6 +410,15 @@ def on_submit(script):
         pytest.param(on_submit(ADD % ("extra", "in")), id="added-field-has-beginning"),
         pytest.param(on_submit(ADD % ("extra", "x" * 65)), id="added-field-too-long"),
         pytest.param(on_submit((ADD % ("e", "1")) * 4), id="too-many-added-fields"),
+        pytest.param(on_submit(ADD % ("query", "paper")), id="added-second-query"),
+        pytest.param(
+            FORM.replace(BOX, BOX + '<input type="hidden" name="query" value="paper">'),
+            id="own-second-query",
+        ),
+        pytest.param(LOOSE % "location.href = '/search?delete=' + term", id="term-in-action"),
+        pytest.param(
+            LOOSE % "location.href = '/search?q=' + term + '&keyword=paper'", id="loose-second"
+        ),
         pytest.param(on_submit((ADD % ("e", "1")) + "f.scope.value = 'X'"), id="added-and-changed"),
         pytest.param(LOOSE % "location.href = 'https://other.invalid/?q=' + term", id="loose-host"),
         pytest.param(
@@ -593,8 +602,9 @@ def test_back_returns_from_an_anchor_and_is_not_offered_on_the_first_page():
     asyncio.run(scenario())
 
 
-def test_only_the_box_that_was_typed_into_can_be_sent():
-    old = '<input type="search" name="keyword" aria-label="검색" value="paper">'
+@pytest.mark.parametrize("held", ["paper", "ink"])
+def test_only_the_box_that_was_typed_into_can_be_sent(held):
+    old = f'<input type="search" name="keyword" aria-label="검색" value="{held}">'
     refine = '<input type="search" name="again" aria-label="결과 내 재검색">'
 
     async def scenario():
@@ -607,10 +617,41 @@ def test_only_the_box_that_was_typed_into_can_be_sent():
     asyncio.run(scenario())
 
 
-def test_results_that_are_drawn_after_the_new_document_opens_are_read():
-    late = """<title>검색 결과</title><p>사이트 메뉴</p><div id="list"></div><script>
-      setTimeout(() => { document.querySelector("#list").innerHTML =
-        '<a href="/ink">ink 상품</a>'; }, 1200);</script>"""
+@pytest.mark.parametrize(
+    "again, sent", [(BOX, [0]), ("", []), (f'<form action="/other">{BOX}</form>', [])]
+)
+def test_a_box_that_the_page_draws_again_is_sent_but_not_another_one(again, sent):
+    twin = BOX.replace(">", ' value="%s">')
+    html = f"""<p>검색</p><div id="typed">{BOX}</div><form action="/other">{twin}</form>
+      <script>const area = document.querySelector("#typed");
+      area.oninput = e => {{ const text = e.target.value; if (text !== "ink") return;
+        area.innerHTML = {again!r}; const box = area.querySelector("input");
+        if (box) box.value = text; }};
+      </script>"""
+
+    async def scenario():
+        async with site(html % ("paper" if again else "ink")) as (session, view, _):
+            view = await session.step(
+                {"action": "fill", "index": 0, "value": "ink", "revision": view["revision"]}
+            )
+            assert offered(view, "enter") == sent
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "사이트 메뉴",
+        "ink 검색 결과",
+        'ink 검색 결과<a href="/" hidden>홈</a>',
+        'ink 검색 결과<a href="/"><svg width="20" height="20"></svg></a>',
+    ],
+)
+def test_results_that_are_drawn_after_the_new_document_opens_are_read(heading):
+    late = f"""<title>검색 결과</title><p>{heading}</p><div id="list"></div><script>
+      setTimeout(() => {{ document.querySelector("#list").innerHTML =
+        '<a href="/ink">ink 상품</a>'; }}, 1200);</script>"""
     form = f'<form action="/find">{BOX}<button>검색</button></form>'
 
     async def scenario():

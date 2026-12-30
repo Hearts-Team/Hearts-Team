@@ -109,6 +109,16 @@ async def guard(route: Route) -> None:
         await route.abort()
 
 
+# The same conditions as a link in snapshot.js: seen, and named by text or a label.
+OFFERED_LINK = """() => [...document.querySelectorAll("a[href]:not([download])")].some(a => {
+  const r = a.getBoundingClientRect();
+  return (a.innerText || a.getAttribute("aria-label") || "").trim() &&
+    r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight * 4 &&
+    r.right > 0 && r.left < innerWidth && !a.closest("[hidden],[inert],[aria-hidden=true]") &&
+    a.checkVisibility({opacityProperty: true, visibilityProperty: true});
+})"""
+
+
 class Browser:
     def __init__(self, page: Page, *, public: bool = True):
         self.page = page
@@ -131,6 +141,8 @@ class Browser:
         self.place = None
         self.found = None
         self.fields: SearchFields | None = None
+        self.typed = None  # The box that received the search words.
+        self.destination = None  # Where that box sent a search before Hearts typed.
         self.sent = None  # The address from which the search was sent.
         self.moving = None  # The approved navigation.
         self.typed_over = None  # What the page showed before Hearts typed.
@@ -283,6 +295,7 @@ class Browser:
     def _clear(self):
         self.query = self.pending = self.endpoint = self.pending_frame = None
         self.fields = self.sent = self.moving = self.typed_over = None
+        self.typed = self.destination = None
         self.stayed = False
         self.quick = self.editing = self.answered = self.arrived = self.fetched = False
         self.dates.clear()
@@ -290,7 +303,11 @@ class Browser:
 
     async def _send(self, ref, press):
         """The one place that submits a typed search. Never submit a value a page replaced."""
-        if self.sent is not None or not self.query or not await ref.query_matches(self.query):
+        if (
+            self.sent is not None
+            or not self.query
+            or not await ref.query_matches(self.query, self.typed)
+        ):
             raise StaleTarget
         own = {}
         for name, value in self.fields.own:
@@ -347,13 +364,16 @@ class Browser:
 
     async def _await_results(self) -> None:
         """A results document can open as an empty frame and draw its list later. A list
-        normally names the searched word. Without it, give the page a little longer."""
+        normally names the searched word and has links that the page view can offer. A
+        heading alone can name the word. Without both, give the page a little longer."""
         words = self.query.casefold().split()
         deadline = monotonic() + 3
         while monotonic() < deadline:
             with suppress(PlaywrightError):
                 body = (await self.pending_frame.evaluate(SAMPLE, True))["body"].casefold()
-                if any(word in body for word in words):
+                if any(word in body for word in words) and await self.pending_frame.evaluate(
+                    OFFERED_LINK
+                ):
                     return
             await asyncio.sleep(0.1)
 
@@ -386,10 +406,13 @@ class Browser:
                 self.pending_frame = ref.frame
                 self.query = value
                 self.endpoint = "typing"
+                self.destination = ref.endpoint
                 self.quick = True
                 self.typed_over = (await ref.frame.evaluate(SAMPLE, True))["body"]
-                await type_query(target, value)
+                self.typed = await type_query(target, value)
                 return "editing"
+            if ref.endpoint != self.destination:
+                raise StaleTarget
             if ref.endpoint:
                 press = partial(target.press, "Enter", timeout=2000, no_wait_after=True)
                 return await self._send(ref, press)
@@ -477,7 +500,7 @@ class Browser:
                     self.pending = await ref.frame.evaluate(SAMPLE)
                 if kind == "fill":
                     self.query = value
-                    await type_query(target, value)
+                    self.typed = await type_query(target, value)
                 elif kind == "date":
                     if not await target.evaluate(NATIVE_DATE, value):
                         raise StaleTarget
@@ -716,7 +739,9 @@ class Browser:
                 )
         for ref, control in zip(self.snapshot.controls, view["controls"], strict=True):
             # Another box on the page can hold an older search. Only the typed one is sent.
-            if control.get("action") == "enter" and not await ref.query_matches(self.query):
+            if control.get("action") == "enter" and not (
+                ref.endpoint == self.destination and await ref.query_matches(self.query, self.typed)
+            ):
                 control.pop("action")
             if self.quick and control.get("action") != "enter":
                 control.pop("action", None)

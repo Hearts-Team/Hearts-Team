@@ -9,7 +9,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit
 
-from playwright.async_api import ElementHandle, Page
+from playwright.async_api import ElementHandle, JSHandle, Page
 from playwright.async_api import Error as PlaywrightError
 
 from .actions import ACTION_WORD
@@ -33,8 +33,9 @@ NATIVE_DATE = """(el, value) => {
 SRT_CALENDAR = "https://etk.srail.kr/hpg/hra/01/selectCalendarInfo.do"
 
 
-async def type_query(node: ElementHandle, text: str):
-    """Honor dynamic inputs' focus and key listeners. Never type into an unrelated overlay."""
+async def type_query(node: ElementHandle, text: str) -> JSHandle:
+    """Honor dynamic inputs' focus and key listeners. Never type into an unrelated overlay.
+    Return the box that received the text and the other boxes that were already there."""
     await node.click(timeout=2200)
     # Some comboboxes move focus to a separate, temporary search input.
     # Follow that transition only inside the explicitly linked listbox.
@@ -52,7 +53,16 @@ async def type_query(node: ElementHandle, text: str):
     try:
         if not field.as_element():
             raise StaleTarget
+        typed = await field.evaluate_handle("""box => {
+            const others = new WeakSet(), roots = [document];
+            for (const root of roots) for (const el of root.querySelectorAll("*")) {
+              if (el.shadowRoot) roots.push(el.shadowRoot);
+              if (el !== box && el.matches("input")) others.add(el);
+            }
+            return {box, others};
+        }""")
         await _replace(field.as_element(), text)
+        return typed
     finally:
         await field.dispose()
 
@@ -82,6 +92,8 @@ async def _replace(node, text):
                 }"""):
                     await asyncio.sleep(0.06)
 
+
+QUERY_NAMES = {"q", "query", "keyword", "search", "search_query"}
 
 # What the form would send now. FormData would run the page's own listeners.
 FORM_FIELDS = """el => {
@@ -148,6 +160,8 @@ class SearchFields:
                 continue
             others = [pair for pair in sent if pair[0] != self.name]
             added = [pair for pair in others if pair not in self.own + self.buttons]
+            if any(_asks_more(pair) for pair in others if pair not in self.buttons):
+                continue
             if not added:
                 return True
             if (
@@ -178,15 +192,24 @@ class SearchFields:
             typed = [name for name, value in sent if _is(value, term)]
             if len(typed) != 1 or (typed[0] in known and typed[0] != self.name):
                 continue
+            if ACTION_WORD.search(unquote(typed[0])):
+                continue
             others = [pair for pair in sent if not _is(pair[1], term)]
             if (
                 not any(name in known and (name, value) not in page for name, value in others)
                 and not (self.name and any(name == self.name for name, _ in others))
                 and set(dates.values()) <= {value for _, value in others}
+                and not any(_asks_more(pair) for pair in others if pair not in self.buttons)
                 and _harmless(others, term)
             ):
                 return True
         return False
+
+
+def _asks_more(pair: tuple[str, str]) -> bool:
+    """A second search word makes the results answer another question."""
+    name, value = pair
+    return bool(value) and unquote(name).casefold() in QUERY_NAMES
 
 
 def _harmless(added: list[tuple[str, str]], term: str) -> bool:

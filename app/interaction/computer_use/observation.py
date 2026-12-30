@@ -54,10 +54,25 @@ class Target:
     def link(self) -> tuple[str, str]:
         return self.info["url"], self.info["title"]
 
-    async def query_matches(self, query):
-        return await self.handle.evaluate(
-            "(s,[i,q]) => s.controls[i].query?.value === q", [self.position, query]
-        )
+    async def query_matches(self, query, typed=None):
+        """Another box can hold the same words. A combobox can take them through the input
+        in its own list. A page may also draw the typed box again: then only a single box
+        with these words that was not there before typing can be the one."""
+        try:
+            return await self.handle.evaluate(
+                """(s,[i,q,typed]) => {
+                  const box = s.controls[i].query;
+                  if (box?.value !== q) return false;
+                  if (!typed || box === typed.box) return true;
+                  const list = box.getRootNode().getElementById(box.getAttribute("aria-controls"));
+                  if (list?.contains(typed.box)) return true;
+                  const same = s.controls.map(c => c.query).filter(b => b?.value === q);
+                  return !typed.box.isConnected && !typed.others.has(box) && new Set(same).size === 1;
+                }""",
+                [self.position, query, typed],
+            )
+        except PlaywrightError:
+            return False  # The typed box belongs to another or a replaced document.
 
 
 # The frame tree and the host element can both change during an action. Playwright

@@ -157,6 +157,15 @@ def test_a_rejected_choice_is_explained_once_and_never_sent():
     assert planner.calls == 2 and "unknown link" in script.calls[-1][-1].text
 
 
+def test_a_search_that_repeated_its_result_is_questioned_once_before_it_is_sent():
+    fill = {"action": "fill", "index": 0, "value": "연필"}
+    script = Script(tool("NextStep", **fill), tool("NextStep", action="done"))
+    planner = agent.Planner(lambda: script, GOAL)
+    choice = asyncio.run(planner.choose(page(), [], "back", tried=[{"action": "fill"}]))
+    assert choice["action"] == "done" and planner.calls == 2
+    assert "already tried" in script.calls[-1][-1].text
+
+
 @pytest.mark.parametrize("settled", [True, False])
 def test_wait_for_new_evidence_without_repeating_submit(settled):
     final = page(text="450원", controls=[]) if settled else page("loading", "old")
