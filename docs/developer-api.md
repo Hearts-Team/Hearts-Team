@@ -141,6 +141,7 @@ with hearts_client() as client:
 
 - `GET /api/runs/inbox`: `cards`와 다음 조회까지의 초 `refresh_after`를 반환합니다. `null`이면 자동 조회하지 않습니다. 각 카드에는 `id`, `kind`, `title`, `message`, `details`와 `actions`가 있습니다. 버튼에는 `action`, `label`, `style`이 있습니다. 서버는 예약 제안, 추가 질문, 시간 문의 승인과 결과를 구분합니다.
 - `reference_id`는 제안이면 `proposal_id`, 승인이면 `approval_id`, 진행·결과면 `run_id`입니다. 알림을 열 때 본인 목록을 다시 읽고 해당 참조와 현재 카드가 일치할 때만 버튼을 보여 줍니다. 옛 카드로 동작을 보내거나 알림을 누른 것만으로 승인하지 않습니다.
+- 승인 카드의 `details` 첫 줄은 `도울 일: `과 제안의 문장입니다. 예약 시각이 바뀌어 비슷한 제안이 둘일 때 어느 예약인지 구별합니다. 확정까지 맡길 수 있으면 확정이 첫 버튼이고 `style`이 `primary`입니다. 이때 시간만 문의하면 답을 들은 뒤 다시 전화하지 않는다고 함께 적습니다. 확정할 수 없으면 시간 문의가 `primary`입니다.
 - 서버가 검진 일정과 허용 번호를 다시 확인한 시간 문의 전용 승인 카드에만 `checkup_call`이 있습니다. `run_id`(UUID)는 진행·결과 카드의 `reference_id`와 대조하고 `destination`(예: `가상 검진센터 · 끝 0000`)은 통화 화면에 표시합니다. 승인 카드의 `reference_id`는 그대로 `approval_id`입니다. `checkup_call`은 발신 명령이나 접수 증거가 아닙니다.
 - `booking_stage`는 진행 중이거나 같은 통화를 재확인 중일 때만 올 수 있습니다. `checking`은 승인 전 조건 확인, `calling`은 발신 접수·연결 중, `in_call`은 통화 중, `reporting`은 통화 종료 후 결과 확인 중입니다. 필드가 없으면 단계를 추정하지 않습니다. [건강검진 예약 문의](notification-contracts.md#android-예약-알림)는 확인과 발신 승인을 구분합니다.
 - 예약 카드에 `inquiry_needed`가 있으면 문의 조건 확인 버튼 대신 문의처와 희망 시간을 받습니다. `subject`, `starts_at`, `deadline`, `ends_at`은 [알림에서 읽은 내용](notification-contracts.md#등록하지-않은-일을-읽을-때)입니다. 카드 ID가 아닌 `inquiry_needed.proposal_id`로 `PUT /api/proposals/{proposal_id}`를 보내고 제안함을 다시 조회합니다. 저장은 전화 승인이 아닙니다.

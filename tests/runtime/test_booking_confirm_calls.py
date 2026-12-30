@@ -862,6 +862,15 @@ def test_every_other_number_still_only_asks(proxy, kat, monkeypatch, numbers):
         assert not kat.events
 
 
+def test_a_number_written_alike_in_both_lists_can_confirm(proxy, live, kat, listed, monkeypatch):
+    monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", "02-000-0000")
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    with shared_client(proxy) as client:
+        assert Visit(client).view["allowed_options"] == BOTH
+        assert not kat.events
+
+
 def test_inbox_confirmation_requires_listed_option_and_current_card(proxy, live, kat, api, listed):
     from .test_booking_inbox import _actions, _post, _wait
 
