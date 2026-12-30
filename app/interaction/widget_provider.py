@@ -133,6 +133,15 @@ class HeartsWidgets:
         await asyncio.gather(*workers, return_exceptions=True)
         self.screens.clear()
 
+    async def stop_for_deletion(self, scope: Scope) -> None:
+        screen = self.screens.pop(scope, None)
+        self.storage.widget_events.pop(scope, None)
+        if screen and screen.timer:
+            screen.timer.cancel()
+        if screen and screen.worker:
+            screen.worker.cancel()
+            await asyncio.gather(screen.worker, return_exceptions=True)
+
     def _screen(self, scope: Scope) -> _Screen:
         screen = self.screens.get(scope)
         if screen is None:

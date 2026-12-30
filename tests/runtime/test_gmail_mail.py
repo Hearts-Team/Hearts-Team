@@ -282,6 +282,16 @@ def test_disconnecting_stops_signals_and_forgets_mail(client, me, google):
     assert subjects(client, me) == []
 
 
+def test_mail_is_forgotten_when_account_deletion_removes_the_row(client, me, google, mail, engine):
+    connect(client, me)
+    google.deliver("탈퇴한 사람의 메일")
+    signal(client, google.latest)
+    with engine.begin() as conn:
+        conn.execute(connections.delete())
+    mail.renew()
+    assert not mail._recent and not mail._watched
+
+
 @pytest.mark.parametrize("change", ["disconnect", "reconnect"])
 def test_mail_read_while_the_connection_changes_is_thrown_away(client, me, google, mail, change):
     connect(client, me)

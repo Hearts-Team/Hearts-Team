@@ -3,8 +3,8 @@
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0007_gmail_watch"
-down_revision = "0006_oauth_connections"
+revision = "0008_gmail_watch"
+down_revision = "0007_social_key_erasure"
 
 
 def upgrade() -> None:

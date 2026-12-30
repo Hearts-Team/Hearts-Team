@@ -222,6 +222,11 @@ class CallView(BaseModel):
     max_seconds: int = MAX_SECONDS
     reporting: bool
     end_reason: str | None = None
+    ended_at: AwareDatetime | None = None
+    connected_at: AwareDatetime | None = None
+    connection_estimated: bool | None = None
+    ai_started_at: AwareDatetime | None = None
+    termination_requested_at: AwareDatetime | None = None
     result: Report | None = None
     error: str | None = None
     finished: bool
@@ -334,6 +339,12 @@ class Call(BaseModel):
             reporting=bool(client.settings.result_url),
             status=status,
             end_reason=receipt.endReason if receipt else None,
+            ended_at=receipt.endedAt if receipt and self.finished else None,
+            connected_at=receipt.answeredAt if receipt else None,
+            connection_estimated=receipt.answerEstimated if receipt else None,
+            ai_started_at=receipt.aiStartedAt if receipt else None,
+            termination_requested_at=receipt.terminationRequestedAt if receipt else None,
+            max_seconds=receipt.timeLimit if receipt and receipt.timeLimit else MAX_SECONDS,
             finished=self.finished,
             result=result,
             error=error,
@@ -674,8 +685,8 @@ class PhoneService:
             try:
                 updated = await invoke(call.group, call.receipt.requestId)
                 if updated.requestId != call.receipt.requestId or (
-                    call.inquiry
-                    and call.receipt.callHistoryId
+                    call.receipt.callHistoryId
+                    and (call.inquiry or updated.callHistoryId)
                     and updated.callHistoryId != call.receipt.callHistoryId
                 ):
                     raise KatError("KAT 통화 ID 불일치")

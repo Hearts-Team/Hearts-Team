@@ -13,7 +13,7 @@
 `0001_developer_keys`를 다운그레이드하면 키 등록 정보가 삭제된다.
 일시 중지할 때는 개발자 키 DB 연결 설정을 비우고 API만 재배포한다.
 
-`0002_proactivity_store`는 기기·제안·푸시, `0003_proactivity_problems`는 제안의 원인과 보류 기록, `0004_booking_delivery`는 알림 중복 확인·재검토와 기기별 수신 접수 기록을 추가한다. 푸시를 허용하지 않은 기기는 토큰을 비워 둔다. `0005_device_claims`는 전송 중인 기기별 시도를 별도 표에 기록한다. 기존 접수 내역은 옮기거나 바꾸지 않는다. `0006_oauth_connections`는 연결한 외부 계정의 암호화한 갱신 토큰을 보관하고, `hearts_runtime` 역할이 있으면 읽기와 쓰기 권한을 준다. 내리면 모든 연결이 지워져 사용자가 다시 연결해야 한다. 토큰을 저장하기 전에 [백업 스크립트](../deploy/postgres-backup.sh)의 `public.oauth_connections` 데이터 제외를 먼저 서버에 반영한다. `0007_gmail_watch`는 같은 표에 Gmail 주소의 HMAC과 마지막으로 읽은 위치를 넣을 빈 열 두 개를 더한다. 이전 버전의 서버도 그대로 동작한다. 내리면 다음 신호 신청 때 다시 채우지만 그 사이에 온 메일은 읽지 않는다.
+`0002_proactivity_store`는 기기·제안·푸시, `0003_proactivity_problems`는 제안의 원인과 보류 기록, `0004_booking_delivery`는 알림 중복 확인·재검토와 기기별 수신 접수 기록을 추가한다. 푸시를 허용하지 않은 기기는 토큰을 비워 둔다. `0005_device_claims`는 전송 중인 기기별 시도를 별도 표에 기록한다. 기존 접수 내역은 옮기거나 바꾸지 않는다. `0006_oauth_connections`는 연결한 외부 계정의 암호화한 갱신 토큰을 보관하고, `hearts_runtime` 역할이 있으면 읽기와 쓰기 권한을 준다. 내리면 모든 연결이 지워져 사용자가 다시 연결해야 한다. 토큰을 저장하기 전에 [백업 스크립트](../deploy/postgres-backup.sh)의 `public.oauth_connections` 데이터 제외를 먼저 서버에 반영한다. `0008_gmail_watch`는 `public.oauth_connections`에 Gmail 주소의 HMAC과 마지막으로 읽은 위치를 넣을 빈 열 두 개를 더한다. 이전 버전의 서버도 그대로 동작한다. 내리면 다음 신호 신청 때 다시 채우지만 그 사이에 온 메일은 읽지 않는다.
 
 ### 공용 서버에 예약 문의를 반영하는 순서
 
@@ -32,3 +32,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
 4. 새 API 이미지의 [배포 전 검사](../app/deploy_check.py)에서 `booking_database` 통과를 확인한다. [KAT와 기기 설정](../docs/kat-calls.md#예약-제안에서-가능한-시간만-문의하기)을 적용하고 개인 키로 `GET /api/config`와 `GET /api/proposals`를 확인한다.
 
 애플리케이션을 이전 버전으로 돌릴 때는 DB를 유지한다. `0005`를 내리면 전송 중인 시도 기록이 사라진다. 전송기를 먼저 멈추고 30초 이상 기다려 미확인 전송의 재시도 기한이 지난 뒤에만 내린다. 접수 여부를 확인하지 못한 알림은 중복될 수 있다. `0004`를 내리면 토큰 없는 등록과 접수·재검토·기기별 이력이 삭제된다. `0003`을 내리면 제안 간 관계와 보류 기록이 사라지고 `0002`를 내리면 기기·제안·푸시 기록이 삭제된다.
+
+### 공개 가입 계정의 키 삭제
+
+`0007_social_key_erasure`는 키와 Runtime이 같은 DB를 사용할 때 적용한다. `alembic upgrade 0006_oauth_connections:head --sql`을 검토해 관리자 권한으로 실행한다. 기존 행은 변경하지 않는다. 함수의 실행 권한은 PUBLIC에서 회수하며 키 저장소에 대한 일반 삭제 권한을 주지 않는다. 나중에 실행 역할을 만들면 `GRANT EXECUTE ON FUNCTION public.erase_iris_keys(text,text) TO hearts_runtime`을 적용한다. Runtime의 신고 전용 표는 다른 Runtime 저장소와 함께 서버 시작 때 생성된다.

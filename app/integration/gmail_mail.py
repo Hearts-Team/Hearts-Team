@@ -157,7 +157,14 @@ class GmailMail:
 
     def renew(self) -> None:
         """신청한 지 하루가 지났거나 아직 신청하지 못한 연결을 모두 신청한다."""
-        for scope, connection in self._store.connected(GMAIL):
+        with self._lock:
+            connected = self._store.connected(GMAIL)
+            # 회원 탈퇴는 연결 행만 지운다. 그 사람의 메일도 메모리에서 비운다.
+            owners = {_owner(scope) for scope, _ in connected}
+            for kept in (self._recent, self._watched):
+                for owner in kept.keys() - owners:
+                    del kept[owner]
+        for scope, connection in connected:
             if self._closing.is_set():
                 return
             token, at = self._watched.get(_owner(scope), (b"", 0.0))

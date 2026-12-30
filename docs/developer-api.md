@@ -386,10 +386,17 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
 
 서버에서 켜는 순서. Gmail 연결을 먼저 켠다.
 
-1. `0007_gmail_watch`를 적용한다.
+1. `0008_gmail_watch`를 적용한다.
 2. Google Cloud `hearts-dev`에서 Pub/Sub API를 켜고 topic을 만든다. `gmail-api-push@system.gserviceaccount.com`에 그 topic의 게시 권한을 준다([Gmail 안내](https://developers.google.com/workspace/gmail/api/guides/push)).
 3. [Nginx 예시](../deploy/playground.nginx.conf.example)의 `location = /gmail/push`를 서버에 적용한다.
 4. `/opt/hearts/.env`에 두 값을 모두 넣고 서버를 다시 시작한다. 일부만 넣으면 시작하지 않는다.
    - `HEARTS_GMAIL_PUSH_TOPIC`: `projects/<프로젝트>/topics/<이름>`
    - `HEARTS_GMAIL_PUSH_ACCOUNT`: 신호에 서명할 서비스 계정의 이메일
 5. push 구독을 만든다. 주소와 audience는 모두 `https://<PLAYGROUND_HOST>/gmail/push`이고, 인증에 4의 서비스 계정을 고른다([인증 안내](https://cloud.google.com/pubsub/docs/authenticate-push-subscriptions)). Google이 IP 주소로 된 push 주소를 받는지는 확인하지 않았다.
+
+### Iris의 답변 신고와 회원탈퇴
+
+- `POST /api/answer-reports`는 인증한 개인 키로 `message_id`(앱 말풍선 UUID), `reason`(unsafe, inaccurate, privacy, offensive, other), `answer`(최대 8천 자), 선택한 `details`(500자)를 받는다. 200과 `report_id`를 확인한다. 같은 사용자의 같은 답변을 똑같이 다시 보내면 접수 번호를 돌려준다. 내용을 바꾸면 409, 24시간 동안 보관 중인 신고가 50건이면 429다.
+- 관리자 Basic 인증으로 `GET /admin/developer/answer-reports`에서 오래된 미처리 신고 50개를 읽는다. 답변과 설명은 사용자가 입력한 신뢰할 수 없는 일반 텍스트로만 표시한다. 처리 후 `DELETE /admin/developer/answer-reports/{report_id}`로 지운다. 앱 키로는 읽거나 처리할 수 없다.
+- `DELETE /api/account`는 개인 키와 `X-Confirm-Deletion: delete`를 요구한다. 승인한 본인의 공개 소셜 가입 계정과 API·웹 기록을 함께 지우고 204를 반환한다. 팀 관리 계정은 403, 다른 요청이나 통화가 진행 중이면 409, 영구 저장소를 확인할 수 없으면 503이다. 204 전에 완료를 표시하지 않는다. 삭제 범위는 [처리 현황](privacy.md#iris-답변-신고와-회원탈퇴)을 따른다.
+- 번들 ID 전환 중에는 서버의 `HEARTS_APPLE_CLIENT_ID`를 쉼표로 구분해 설정할 수 있다. 개별 ID 토큰은 정확히 한 개의 허용된 문자열 aud를 가져야 한다.

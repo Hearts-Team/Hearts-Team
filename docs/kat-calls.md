@@ -133,3 +133,7 @@ PostgreSQL을 사용하면 서버 재시작 후 저장된 결과로 같은 실�
 - 외부에서 인증 없이 `POST https://<서버 주소>/kat/result`에 빈 JSON을 보내면 401과 `결과 인증 실패`가 나와야 한다. 실제 KAT 인증과 통화 성공은 이 검사만으로 확인되지 않는다.
 
 iOS는 승인 후 같은 개인 키로 `GET /api/phone-calls/{id}`를 조회한다. `finished`가 true일 때 `result.outcome`과 `result.summary`를 표시한다. 예를 들어 `ALTERNATIVE`와 “오후 7시는 만석이고 8시에는 두 명 가능”을 받으면 대안으로 표시한다. 예약이 확정됐다고 표시하지 않는다. `result`가 null이면 업무 결과는 미확인이다.
+
+### 통화 중 상태
+
+발신 상태 조회에서 확인된 수신 시각 `connected_at`, 시각 추정 여부 `connection_estimated`, AI 첫 음성 시각 `ai_started_at`, 종료 요청 시각 `termination_requested_at`, 종료 시각 `ended_at`, 실제 제한 시간 `max_seconds`를 본인에게 돌려준다. 종료 요청과 종료 확정은 별개다. KAT의 AI 발신 상태에는 양측 발화 원문이 없다. 실시간 음성 전송은 별도 미디어 스트림 발신 방식이며 여기서는 녹음과 미디어 중계를 켜지 않는다.

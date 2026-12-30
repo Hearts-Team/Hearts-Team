@@ -566,6 +566,13 @@ class MemoryProposals:
             loop = asyncio.get_running_loop()
             self._timers[scope] = loop.call_later(delay, self.evidence_changed, scope)
 
+    async def stop_for_deletion(self, scope: Scope) -> None:
+        if task := self._checks.get(scope):
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        async with self._lock(scope):
+            self._wake(scope, None)
+
     async def _erase(self, scope: Scope) -> None:
         try:
             async with self._lock(scope):

@@ -110,6 +110,15 @@ def test_booking_routes_use_only_the_api_key_group():
     assert not matching("/api/proposals/invalid")
 
 
+def test_iris_account_and_report_roles():
+    for path in ("account", "answer-reports"):
+        assert matching("/api/" + path) == matching("/api/config")
+        assert not matching("/" + path)
+    for suffix in ("", "/" + RUN_ID):
+        assert matching("/admin/developer/answer-reports" + suffix) == matching("/admin/runs")
+        assert not matching("/api/developer/answer-reports" + suffix)
+
+
 def directives(start):
     block = TEXT.split(start, 1)[1].split("\n    }\n", 1)[0]
     return {line.strip() for line in block.splitlines()[1:]}

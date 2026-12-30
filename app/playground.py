@@ -63,7 +63,7 @@ from app.integration import gmail_connection, gmail_mail, google_login, social_l
 from app.integration.connectors import schedule
 from app.integration.connectors import search as search_provider
 from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
-from app.interaction import agenda, booking, inbox, phone, web_search
+from app.interaction import account, agenda, answer_reports, booking, inbox, phone, web_search
 from app.interaction.booking_partner import Partner
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_DESCRIPTION
@@ -188,11 +188,13 @@ def install_playground(
         install_team_usage(app, engine)
         if admin:
             install_key_management(app, engine)
+            app.include_router(answer_reports.admin)
 
         @app.exception_handler(SQLAlchemyError)
         async def database_error(request: Request, exc: SQLAlchemyError):
             return unavailable()
 
+    accounts = account.AccountAccess()
     google = google_login.GoogleLogin.from_env() if engine is not None else None
     if google is not None:
         app.include_router(
@@ -219,6 +221,8 @@ def install_playground(
 
     @app.exception_handler(RequestValidationError)
     async def private_input(request: Request, exc: RequestValidationError):
+        if request.url.path in ("/api/answer-reports", "/api/account"):
+            return JSONResponse({"detail": "요청 형식을 확인하세요."}, status_code=422)
         if request.url.path.startswith("/api/auth/"):
             return JSONResponse({"detail": "로그인 입력을 확인하세요."}, status_code=422)
         if request.url.path == gmail_connection.PATH:
@@ -295,7 +299,17 @@ def install_playground(
             request.state.log_key_id = log_key_id(key_id)
             request.state.usage_key_id = usage_id(key_id)
             identity = ("session", owner)
-        return await authenticated(request, call_next, identity, session_key_id=key_id)
+        if identity[0] == "basic":
+            return await authenticated(request, call_next, identity, session_key_id=key_id)
+        closing = path == "/api/account" and request.method == "DELETE"
+        try:
+            with accounts.enter(identity[1], closing):
+                if closing:
+                    request.state.account_owner = identity[1]
+                    request.state.web_scope = scope_for("session", identity[1])
+                return await authenticated(request, call_next, identity, session_key_id=key_id)
+        except HTTPException as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
 
     async def authenticated(
         request: Request,
@@ -331,6 +345,10 @@ def install_playground(
             or "x-mobile-token" in request.headers
         )
         inbox_body = request.method == "POST" and path.startswith("/api/runs/inbox/")
+        if path == "/api/answer-reports" and request.method == "POST":
+            length = request.headers.get("content-length", "")
+            if not length.isdecimal() or len(length) > 8 or int(length) > 104000:
+                return JSONResponse({"detail": "신고 크기를 확인하세요."}, status_code=413)
         if mobile_body or inbox_body:
             size = request.headers.get("content-length", "")
             limit = (64 if inbox_body else 48) * 1024
@@ -524,6 +542,8 @@ def install_playground(
                 503: {"description": "API 키 저장소 연결 실패"},
             },
         )
+        api.include_router(account.router)
+        api.include_router(answer_reports.router)
         api.include_router(mobile_router)
         api.get("/config", response_model=Config, tags=["설정"], summary="서버 설정 조회")(config)
         api.include_router(agenda.router)
