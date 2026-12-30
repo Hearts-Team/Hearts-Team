@@ -25,11 +25,15 @@ from app.runtime.clarification import public_check_question
 from app.runtime.runs import Run
 
 from . import booking
-from .booking_phone import allowed_destination
+from .booking_phone import KatBookingPhone, allowed_destination
 from .inquiry import InquiryResources, checkup_only
 
 _SEOUL = ZoneInfo("Asia/Seoul")
 _CHECKED = "계정과 예약 정보를 확인했어요"
+_HELD = {
+    "same": "이 예약은 앞선 전화로 이미 처리됐을 수 있어 지금은 시간만 물을 수 있어요.",
+    "other": "앞서 맡긴 전화로 잡았거나 잡을 수 있는 시간과 겹쳐 지금은 시간만 물을 수 있어요.",
+}
 
 
 def _time(value: datetime) -> str:
@@ -135,6 +139,19 @@ def _masked_destination(destination: str) -> str:
     return destination
 
 
+def _why_only_time(request: Request, view: BookingApprovalView) -> str | None:
+    """확정도 맡길 수 있던 번호에서 시간만 묻는 까닭. 말하지 않으면 버튼이 사라져 고장처럼 보인다."""
+    checks, scope = request.state.checks, request.state.scope
+    run = checks.runs.get(view.approval.run_id)
+    if view.allowed_options != ("inquire_only",) or not (run and run.check and run.check.candidate):
+        return None
+    phone = checks.providers.inputs(scope, run.check.proposal_id).phone
+    if not isinstance(phone, KatBookingPhone):
+        return None
+    held = phone.held_by(run.check.candidate.target_refs, view.approval.allowed_windows)
+    return _HELD.get(held)
+
+
 async def _approval(request: Request, view: BookingApprovalView) -> Card:
     item = view.approval
     inquire = "inquire_only" in view.allowed_options
@@ -163,6 +180,8 @@ async def _approval(request: Request, view: BookingApprovalView) -> Card:
             f"승인 기한: {_time(item.expires_at)} · 발신 마감: {_time(view.dial_before)}",
         ]
     )
+    if reason := _why_only_time(request, view):
+        details.append(reason)
     actions = []
     objective = item.objective
     if inquire:

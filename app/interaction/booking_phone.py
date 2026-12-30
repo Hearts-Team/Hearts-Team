@@ -7,6 +7,7 @@ import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -30,6 +31,7 @@ from app.contracts.booking import (
     DeadlineProof,
     TargetCandidate,
     TargetQuery,
+    TargetRefs,
 )
 from app.contracts.interfaces import ActionConflict, BookingResources, DispatchGate
 from app.contracts.operations import BlockReason, RecheckPolicy, ResourceReadError, same_action
@@ -252,7 +254,21 @@ class KatBookingPhone:
         numbers = self.service.client.settings.confirm_numbers if self.service else ()
         return bool(self._contacts) and self._contacts <= {self._tag(n) for n in numbers}
 
-    def _maybe_booked(self, req: CallRequirements, *, others: bool) -> bool:
+    def held_by(
+        self, refs: TargetRefs, windows: tuple[TimeWindow, ...]
+    ) -> Literal["same", "other"] | None:
+        """확정을 허용한 번호인데도 시간만 묻게 하는 앞선 전화가 같은 예약의 것인지, 다른 예약의 것인지."""
+        if self._checkup_only or not self._can_confirm():
+            return None
+        return self._maybe_booked(refs, windows, others=True)
+
+    def _maybe_booked(
+        self,
+        refs: TargetRefs | CallRequirements,
+        windows: tuple[TimeWindow, ...],
+        *,
+        others: bool,
+    ) -> Literal["same", "other"] | None:
         """다른 제안에서 건 확정 전화가 같은 예약이나 같은 시간을 이미 잡았을 수 있는지 확인한다.
 
         일정 글을 고치면 새 제안이 생겨 같은 예약을 두 번 잡을 수 있다. 다른 예약이어도 새로 잡은
@@ -269,10 +285,11 @@ class KatBookingPhone:
             old = ApprovedCall.model_validate(action.arguments).requirements
             if old.mode != "confirm_within_limits":
                 continue
-            if old.service_ref == req.service_ref:
-                if old.contact_ref == req.contact_ref:
+            same = old.service_ref == refs.service_ref
+            if same:
+                if old.contact_ref == refs.contact_ref:
                     continue
-            elif not others or not _may_take(call, old, req.windows):
+            elif not others or not _may_take(call, old, windows):
                 continue
             if call.report:
                 # 통화가 끊겼어도 확정했다는 보고가 있으면 예약됐을 수 있다.
@@ -281,8 +298,8 @@ class KatBookingPhone:
                 # 도중에 끊긴 전화는 이미 예약했을 수 있다. 연결되지 않은 전화만 예약하지 못했다고 본다.
                 maybe = not (call.receipt and call.receipt.status in UNREACHED)
             if maybe:
-                return True
-        return False
+                return "same" if same else "other"
+        return None
 
     async def assess(self, scope: Scope, requirements: CallRequirements) -> CallSupport:
         # 열린 승인 화면은 다른 예약의 통화 때문에 닫지 않는다. 그 전화가 성사되지 않으면 이 화면으로
@@ -308,7 +325,8 @@ class KatBookingPhone:
             and settings.result_secret
             and self._checkup_permitted(req)
             and (
-                not confirm or (self._can_confirm() and not self._maybe_booked(req, others=others))
+                not confirm
+                or (self._can_confirm() and not self._maybe_booked(req, req.windows, others=others))
             )
             and not req.disclosure_fields
             and len(_conditions(req)) <= 600
