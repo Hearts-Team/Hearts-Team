@@ -1,7 +1,6 @@
 """승인과 확정 보고 뒤 별도 요청된 일정 변경 한 건의 전송·조회 경계."""
 
 import asyncio
-import json
 from datetime import timedelta
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -26,7 +25,7 @@ from app.runtime.proposal_source import StoredProposalSource
 from app.runtime.recovery import recover_change
 from mocks.memory import FakeOperationStore
 
-from .check_fakes import EXAMPLES, CheckExample
+from .check_fakes import CheckExample
 from .test_check_grants import candidate_for
 from .test_proposal_checks import limits_for
 
@@ -55,7 +54,7 @@ class CalendarCase:
             tool_name="propose_booking",
             arguments=scene.confirm.model_dump(mode="json"),
         )
-        raw = json.loads((EXAMPLES / "dental-evidence.json").read_text())["report"]
+        raw = scene.raw["report"]
         report = CallEvidence.model_validate(raw | {"operation_id": saved.operation_id})
         observed = scene.now() + timedelta(minutes=32)
         self.request = dict(
@@ -89,6 +88,7 @@ class CalendarCase:
         )
         self.store = FakeOperationStore(now=scene.now)
         self.authorized = AsyncMock(return_value=True)
+        self.dispatch = []
         self.stopped = False
         self.gate = DispatchGate(send_before=scene.calendar_before, stopped=lambda: self.stopped)
         self.inputs = CheckInputs(
@@ -120,6 +120,7 @@ class CalendarCase:
             read=self.read,
             recover=recover,
             authorized=self.authorized if not recover else None,
+            record_dispatch=self.dispatch.append,
         )
 
 
@@ -241,6 +242,7 @@ def test_claim_loss_new_conflict_or_stop_before_send_never_reopens_the_write():
         resources.revoked.clear()
         case.stopped = False
         assert (await case.invoke(recover=True)).outcome == expected
+        assert case.dispatch == ([] if reason == "lost" else ["not_sent"])
         case.store.try_claim.assert_awaited_once()
         assert resources.update_calls == 0
 

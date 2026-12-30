@@ -48,7 +48,7 @@ class QuestionInput(BaseModel):
 
 @tool(args_schema=QuestionInput)
 def ask_user(question: str, options: list[str]) -> str:
-    """업무에 꼭 필요한 정보가 없을 때만 질문 하나를 한국어로 묻는다. 다른 도구와 함께 호출하지 않는다.
+    """필수 정보가 부족하거나 사용자가 직접 후보를 골라야 할 때 질문 하나를 한국어로 묻는다. 다른 도구와 함께 호출하지 않는다.
     options는 사용자가 고를 수 있는 서로 다른 짧은 이름 2~8개, 직접 입력은 빈 배열이다.
     비밀 정보나 실행 승인을 요구하지 않는다. 답변은 정보 보충에만 쓰며 승인으로 간주하지 않는다.
     """
