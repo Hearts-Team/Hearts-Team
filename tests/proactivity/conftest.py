@@ -1,4 +1,3 @@
-import os
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -9,7 +8,6 @@ from alembic.config import Config
 
 from app.proactivity.inbox import Inbox, metadata
 from app.proactivity.store import Store
-from tools.memory_lab import db
 
 NOW = datetime(2030, 4, 8, 3, tzinfo=UTC)
 
@@ -33,14 +31,6 @@ def open_inbox(url):
     yield _open
     for engine in engines:
         engine.dispose()
-
-
-@pytest.fixture(scope="session")
-def proactivity_url():
-    address = os.getenv(db.TEST_URL)
-    if not address:
-        pytest.skip("HEARTS_TEST_DATABASE_URL이 없음")
-    return db.proactivity_url(address)
 
 
 @pytest.fixture(params=["sqlite", pytest.param("postgresql", marks=pytest.mark.proactivity_db)])

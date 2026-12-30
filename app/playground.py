@@ -56,7 +56,7 @@ from app.core.logging import log_key_id
 from app.core.playground_sessions import PlaygroundSessions
 from app.core.server_logging import protect_server_logs
 from app.developer_openapi import SCHEMA_PATH, Config, developer_schema
-from app.integration import google_login, social_login
+from app.integration import gmail_connection, google_login, social_login
 from app.integration.connectors import schedule
 from app.integration.connectors import search as search_provider
 from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
@@ -195,6 +195,7 @@ def install_playground(
         for auth_router in social_login.configured(engine):
             app.include_router(auth_router)
             social_paths.update((auth_router.prefix, auth_router.prefix + "/nonce"))
+    app.state.gmail = gmail_connection.from_env() if engine is not None else None
 
     if not shared:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
@@ -203,6 +204,9 @@ def install_playground(
     async def private_input(request: Request, exc: RequestValidationError):
         if request.url.path.startswith("/api/auth/"):
             return JSONResponse({"detail": "로그인 입력을 확인하세요."}, status_code=422)
+        if request.url.path == gmail_connection.PATH:
+            # 기본 응답에는 거절한 입력, 곧 인증 코드가 들어간다.
+            return JSONResponse({"detail": "Gmail 연결 요청을 확인하세요."}, status_code=422)
         if request.url.path.startswith("/api/runs/inbox"):
             return JSONResponse({"detail": "제안이나 사진의 형식을 확인하세요."}, status_code=422)
         if request.url.path.startswith(
@@ -458,6 +462,8 @@ def install_playground(
                             app.state.widget_provider = None
                             await provider.close()
         finally:
+            if app.state.gmail is not None:
+                await run_in_threadpool(app.state.gmail.close)
             if engine is not None:
                 await run_in_threadpool(engine.dispose)
 
@@ -478,6 +484,7 @@ def install_playground(
         api.include_router(mobile_router)
         api.get("/config", response_model=Config, tags=["설정"], summary="서버 설정 조회")(config)
         api.include_router(agenda.router)
+        api.include_router(gmail_connection.router)
         app.state.widget_provider = widget_provider
         api.include_router(widget_router)
         api.include_router(inbox.router)

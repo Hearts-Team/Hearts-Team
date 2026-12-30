@@ -10,6 +10,7 @@ from app.core.database import booking_database, key_database
 from app.core.developer_keys import keys
 from app.core.key_usage import UsageLedger
 from app.core.quota import QuotaSettings
+from app.integration import gmail_connection
 from app.integration.connectors.kat import KatSettings
 from app.proactivity.booking_store import BookingStore
 
@@ -100,6 +101,13 @@ def main() -> None:
         KatSettings.from_env()
         stage = "key_database"
         check_key_database()
+        stage = "gmail_connection"
+        # 설정하지 않았으면 통과한다. AWS와 Google에는 연결하지 않는다.
+        if gmail := gmail_connection.from_env():
+            try:
+                gmail.store.check_setup()
+            finally:
+                gmail.close()
         stage = "booking_database"
         engine = booking_database()
         try:
