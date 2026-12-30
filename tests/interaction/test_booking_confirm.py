@@ -10,7 +10,7 @@ import httpx
 import pytest
 from fastapi import FastAPI, HTTPException, Request
 
-from app.contracts import Action, Approval, ApprovalStatus, TaskStatus
+from app.contracts import Action, Approval, ApprovalStatus, TaskStatus, TimeWindow
 from app.contracts.booking import CallEvidence
 from app.contracts.operations import RecheckPolicy
 from app.integration.connectors.kat import KatClient, KatSettings, Receipt
@@ -691,7 +691,75 @@ def test_new_offer_cannot_confirm_what_an_earlier_call_may_have_booked(
             scope = case.scene.scope
             assert ((await phone.assess(scope, req)).status == "supported") == supported
             assert (await phone.assess(scope, asked)).status == "supported"
+            # 다른 예약이어도 그 전화가 잡았을 수 있는 시간은 겹쳐 확정하지 않는다.
             other = req.model_copy(update={"service_ref": "another-entry"})
-            assert (await phone.assess(scope, other)).status == "supported"
+            # 끊기기 전에 잡았을 수 있는 시간도 같다.
+            free = supported and not own and status != "FAILED"
+            assert ((await phone.assess(scope, other)).status == "supported") == free
+            week = timedelta(days=7)
+            later = tuple(
+                TimeWindow(start=window.start + week, end=window.end + week)
+                for window in req.windows
+            )
+            apart = other.model_copy(update={"windows": later})
+            assert (await phone.assess(scope, apart)).status == "supported"
+
+    _run(scenario)
+
+
+@pytest.mark.parametrize("told_end", [False, True])
+def test_another_booking_avoids_only_the_confirmed_slot(told_end):
+    case = Confirmation("checkup")
+    case.client.settings = replace(case.client.settings, confirm_numbers=frozenset({NUMBER}))
+
+    def offered_to(scope):
+        return KatBookingPhone(
+            case.service,
+            scope,
+            case.scene.resources,
+            inquiry_numbers=frozenset({NUMBER}),
+            now=case.scene.now,
+        )
+
+    def wanted(start, end):
+        hour = timedelta(hours=1)
+        window = TimeWindow(start=case.start + start * hour, end=case.start + end * hour)
+        return case.scene.confirm.requirements.model_copy(
+            update={"disclosure_fields": (), "service_ref": "dental", "windows": (window,)}
+        )
+
+    async def scenario():
+        scope = case.scene.scope
+        opened, restored = offered_to(scope), offered_to(scope)
+        assert (await opened.assess(scope, wanted(0, 0.5))).status == "supported"
+        restored.restored = True
+        async with case.dialled() as (record, send):
+            end = (case.start + timedelta(hours=1)).isoformat() if told_end else ""
+            assert await send(case.body(end=end)) == 200
+            record.receipt = record.receipt.model_copy(update={"status": "COMPLETED"})
+            for slot, free in (
+                (wanted(0, 0.5), False),
+                # 끝나는 시각을 듣지 못했으면 시작한 순간만 안다.
+                (wanted(0.5, 2), not told_end),
+                (wanted(1, 2), True),
+            ):
+                support = await offered_to(scope).assess(scope, slot)
+                assert (support.status == "supported") == free
+            # 먼저 보여 준 확정은 거두지 않는다. 서버가 재시작해 다시 읽은 화면도 같다.
+            for phone in (opened, restored):
+                support = await phone.assess(scope, wanted(0, 0.5))
+                assert support.status == "supported"
+            # 다른 사용자의 예약은 상관없다.
+            stranger = scope.model_copy(update={"user_id": uuid4()})
+            support = await offered_to(stranger).assess(stranger, wanted(0, 0.5))
+            assert support.status == "supported"
+
+            # 발신을 준비하는 동안에는 곧 걸 전화로 본다. 걸지 않고 끝났으면 자리를 돌려준다.
+            record.agent = record.receipt = record.report = None
+            async with record._lock:
+                support = await offered_to(scope).assess(scope, wanted(0, 0.5))
+                assert support.status == "unsupported"
+            support = await offered_to(scope).assess(scope, wanted(0, 0.5))
+            assert support.status == "supported"
 
     _run(scenario)

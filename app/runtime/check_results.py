@@ -40,6 +40,10 @@ if TYPE_CHECKING:
 _REWORDED = (
     ("지금은 전화를 걸 수 없어요.", "승인한 방식으로 전화할 수 없어요."),
     ("Hearts 일정에도 같은 시간으로 표시돼요.", "캘린더에도 같은 시간으로 표시돼요."),
+    (
+        "Hearts 일정에는 적지 않았으니 다른 약속을 잡을 때 확인해 주세요.",
+        "캘린더 일정은 바꾸지 않았어요.",
+    ),
 )
 
 
@@ -165,6 +169,9 @@ def _change(execution: ExecutionState, evidence: CallEvidence) -> BookingResult:
     if execution.grant.calendar and window:
         calendar, notice = _calendar(execution, window)
         summary += " " + notice
+    elif req.purpose == "book":
+        # 적지 않은 시간은 다음 제안에서 빈 시간으로 보인다. 사용자가 알고 있어야 한다.
+        summary += " Hearts 일정에는 적지 않았으니 다른 약속을 잡을 때 확인해 주세요."
     else:
         summary += " 캘린더 일정은 바꾸지 않았어요."
     return BookingResult(

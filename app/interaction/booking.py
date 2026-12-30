@@ -560,6 +560,7 @@ class Booking:
     ) -> None:
         # 복원한 입력은 기존 실행에만 쓴다. 대기·재조회가 끝나면 다음 복구에 자리를 돌려준다.
         self.registry.register(owner, proposal_id, inputs, expires_at=now() if restoring else None)
+        inputs.phone.restored = restoring
         self._phones[owner, inputs.resources.refs.contact_ref] = inputs.phone
 
     async def current(self, owner: Scope, proposal_id: UUID) -> bool:

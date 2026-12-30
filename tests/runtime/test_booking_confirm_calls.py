@@ -31,6 +31,7 @@ from .test_booking_inquiries import (
     _calling,
     _device,
     _korean,
+    _model,
     _notice,
     _outcome,
     _plan,
@@ -67,9 +68,12 @@ def route(request, monkeypatch):
 class Visit:
     """알림에서 만든 제안을 확인하고 승인 화면이 열린 상태까지 진행한 한 사용자."""
 
-    def __init__(self, client, title="도예 수업", **options):
+    def __init__(self, client, title="도예 수업", *, owner=None, **options):
         self.client = client
-        self.owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"], BOOKING_HEADER: "2"}
+        self.owner = owner or {
+            "X-API-Key": issue(client, uuid4().hex)["api_key"],
+            BOOKING_HEADER: "2",
+        }
         self.device = _device(client, self.owner)
         self.uri, self.plan, self.saved = _plan(client, self.owner, title, **options)
         self.open(title)
@@ -144,6 +148,21 @@ class Visit:
         if finished:
             kat.state = "COMPLETED"
         return self.client.post("/kat/result", headers=headers, json=body).status_code
+
+    def still_open(self):
+        """목록과 상세를 다시 읽어도 처음 보여 준 선택 그대로 승인을 기다리는지 확인한다."""
+        assert self.path[10:] in self._read("/api/pending").text
+        view = self._read(self.path).json()
+        assert view["status"] == "waiting_approval", view["message"]
+        assert view["booking_state"]["current"]["allowed_options"] == BOTH
+
+    def _read(self, path):
+        deadline = time.monotonic() + 10
+        # 다른 실행의 종료를 저장하거나 재시작 직후 복원하는 동안에는 503을 준다.
+        while (reply := self.client.get(path, headers=self.owner)).status_code == 503:
+            assert time.monotonic() < deadline, reply.text
+            time.sleep(0.05)
+        return reply.raise_for_status()
 
     def dialled(self, kat):
         self.client.portal.call(until, lambda: bool(kat.dials))
@@ -316,6 +335,85 @@ def test_renamed_entry_cannot_be_confirmed_twice(proxy, kat, api, listed):
         assert visit.view["allowed_options"] == ["inquire_only"]
         assert visit.approve().status_code == 422
         assert len(kat.dials) == 1
+
+
+def test_two_bookings_are_not_confirmed_at_the_same_time(proxy, kat, api, listed):
+    _finish(api)
+    with shared_client(proxy) as client:
+        checkup = Visit(client, "건강검진", deadline=True, single=True)
+        lesson = Visit(client, owner=checkup.owner, single=True)
+        # 두 승인 화면이 함께 열려 있다. 둘 다 같은 시간에 확정할 수 있다고 보여 준다.
+        assert checkup.view["allowed_options"] == lesson.view["allowed_options"] == BOTH
+        checkup.approve().raise_for_status()
+        checkup.dialled(kat)
+        # 통화 중에 화면을 다시 읽어도 선택은 그대로다. 겹치는지는 발신 직전에 확인한다.
+        lesson.still_open()
+        lesson.approve().raise_for_status()
+        blocked = lesson.closed()
+        assert blocked["message"].startswith("지금은 전화를 걸 수 없어요.")
+        assert len(kat.dials) == 1 and lesson.entry() == lesson.saved
+
+        assert checkup.report(kat) == 200
+        done = checkup.outcome("CONFIRMED")
+        # 일정에 적지 않은 예약이라 다음 제안의 빈 시간에서는 빠지지 않는다.
+        assert done["message"].endswith(
+            "Hearts 일정에는 적지 않았으니 다른 약속을 잡을 때 확인해 주세요."
+        )
+        # 확정할 수 없게 된 예약 변경은 고정 모델이 문의를 제안한다.
+        _model(api)
+        later = Visit(client, "피아노 수업", owner=checkup.owner, single=True)
+        assert later.view["allowed_options"] == ["inquire_only"]
+        assert len(kat.dials) == 1
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_open_offer_outlives_another_call_nobody_answered(
+    proxy, kat, api, listed, monkeypatch, restarted
+):
+    """둘 다 열어 두고 하나만 전화했다. 받지 않아 아무도 잡지 않은 시간은 다른 예약이 쓸 수 있다."""
+    monkeypatch.setattr(phone, "RESULT_GRACE_SECONDS", 0.1)
+    for _ in range(2):
+        _finish(api)
+
+    def finish(client):
+        checkup.client = lesson.client = client
+        lesson.still_open()
+        kat.state = "NO_ANSWER"
+        checkup.told("필요하면 직접 연락해 주세요.")
+        lesson.still_open()
+        assert len(kat.dials) == 1
+        lesson.approve().raise_for_status()
+        client.portal.call(until, lambda: len(kat.dials) == 2)
+
+    with shared_client(proxy) as client:
+        checkup = Visit(client, "건강검진", deadline=True, single=True)
+        lesson = Visit(client, owner=checkup.owner, single=True)
+        checkup.approve().raise_for_status()
+        checkup.dialled(kat)
+        _calling(client, checkup.path, checkup.owner)
+        if not restarted:
+            finish(client)
+    if restarted:
+        with shared_client(proxy) as client:
+            finish(client)
+
+
+def test_open_offer_still_asks_after_another_booking_took_the_time(proxy, kat, api, listed):
+    """다른 예약이 그 시간에 확정돼도 열린 승인 화면은 닫히지 않고, 시간 문의는 그대로 걸 수 있다."""
+    with shared_client(proxy) as client:
+        checkup = Visit(client, "건강검진", deadline=True, single=True)
+        lesson = Visit(client, owner=checkup.owner, single=True)
+        checkup.approve().raise_for_status()
+        checkup.dialled(kat)
+        assert checkup.report(kat) == 200
+        checkup.outcome("CONFIRMED")
+        lesson.still_open()
+        # 가상 KAT는 도구 목록을 하나만 기억한다. 처음 쓰는 문의 에이전트에는 아직 도구가 없다.
+        kat.state, kat.tools = "ACCEPTED", []
+        lesson.approve("inquire_only").raise_for_status()
+        client.portal.call(until, lambda: len(kat.dials) == 2)
+        assert kat.dials[1]["inputs"]["objective"] == "예약 가능한 시간만 문의합니다."
+        _calling(client, lesson.path, lesson.owner)
 
 
 def test_cancelled_run_still_tells_what_the_call_confirmed(proxy, kat, api, listed, monkeypatch):
