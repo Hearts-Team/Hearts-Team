@@ -220,21 +220,28 @@ def _route(data: dict) -> RouteChoice:
     empty = dict(app="", goal="", cart_quantity=None)
     app = re.match(r"^(.{1,120}?)(?:\s*앱)?(?:에서|(?:을|를)?\s*열어|\s*앱\s*켜)", text)
     if PHONE.search(text):
-        return RouteChoice(kind="chat", message="", **empty)
+        return RouteChoice(device_basis="none", kind="chat", message="", **empty)
     cart = re.search(r"장바구니|담아|담기|담자|담을", text)
     count = re.search(r"(\d+|한|두|세|네)\s*개", text)
     if not app and not cart and not (count and previous) and not text.startswith("앱"):
-        return RouteChoice(kind="chat", message="", **empty)
+        return RouteChoice(device_basis="none", kind="chat", message="", **empty)
     name = app[1].strip() if app else previous.get("app", "")
+    basis = "previous" if not app and previous else "current"
     if not name or name in {"앱", "휴대폰", "기기"}:
-        return RouteChoice(kind="clarify", message="어떤 앱에서 할까요?", **empty)
+        return RouteChoice(
+            device_basis=basis, kind="clarify", message="어떤 앱에서 할까요?", **empty
+        )
     quantity = 1 if cart else None
     if count and (cart or previous):
         number = count[1]
         quantity = int(number) if number.isdigit() else {"한": 1, "두": 2, "세": 3, "네": 4}[number]
         if not 1 <= quantity <= 99:
-            return RouteChoice(kind="clarify", message="몇 개 담을까요? (1~99개)", **empty)
-    return RouteChoice(kind="device", app=name, goal=text, cart_quantity=quantity, message="")
+            return RouteChoice(
+                device_basis=basis, kind="clarify", message="몇 개 담을까요? (1~99개)", **empty
+            )
+    return RouteChoice(
+        device_basis=basis, kind="device", app=name, goal=text, cart_quantity=quantity, message=""
+    )
 
 
 def _proposal(text: str) -> ProposalChoice:

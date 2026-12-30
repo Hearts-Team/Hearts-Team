@@ -12,7 +12,7 @@ from app.core import gateway
 from app.core.config import ModelRole
 from app.core.usage import UsageTracker
 
-from . import mobile_cart
+from . import mobile_android, mobile_android_buttons, mobile_cart
 from .mobile_navigation import Navigation
 
 # 탐색용 입력란이라도 계정 정보나 인증 번호를 보내지 않는다.
@@ -129,11 +129,22 @@ async def choose(
     previous: dict | None,
     cart_quantity: int | None = None,
     navigation: Navigation | None = None,
+    *,
+    android: mobile_android.Notes | None = None,
+    added: bool = False,
+    refused: dict[str, str] | None = None,
 ) -> Choice:
+    """Android에서만 쓴다. added는 담기를 이미 눌렀는지, refused는 방금 골랐지만 실행하지 않은 항목의 ID와 이유다."""
     # 네이티브 항목 ID에는 계정 정보나 긴 숫자가 들어갈 수 있다. 순번은 이 화면에만 유효하다.
     view = screen.model_dump(exclude={"app_key", "screen_rev"}, exclude_none=True)
     blocked, directions = (navigation or Navigation()).blocked(screen)
     rules = RULES
+    if android:
+        rules += mobile_android.RULES + (mobile_android.ADDED if added else "")
+    if refused:
+        blocked |= refused.keys()
+        reasons = " ".join(dict.fromkeys(refused.values()))
+        rules += f"\n방금 고른 동작은 실행하지 않았다. 이유: {reasons} 다른 동작을 고른다."
     if "scroll" in capabilities and directions:
         available = {"up", "down"} - directions
         if available:
@@ -156,6 +167,8 @@ async def choose(
     }
     if cart_quantity is not None:
         data["cart_quantity"] = cart_quantity
+    if android:
+        data |= android.data()
     prompt = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     message = HumanMessage(content=prompt)
     if screen.image_jpeg is not None:
@@ -187,6 +200,10 @@ async def choose(
     return choice
 
 
+def cart_control(label: str, android: mobile_android.Notes | None) -> str | None:
+    return (mobile_android_buttons if android else mobile_cart).control(label)
+
+
 def validate(
     choice: Choice,
     screen: Screen,
@@ -196,6 +213,7 @@ def validate(
     cart_sent: bool = False,
     cart_applied: bool = False,
     cart_quantity: int | None = None,
+    android: mobile_android.Notes | None = None,
 ):
     """화면 내용이나 모델이 새 권한을 만들 수 없다. 허용된 선택이면 명령 인자만 돌려준다."""
     target = next((e for e in screen.elements if e.id == choice.target), None)
@@ -207,10 +225,17 @@ def validate(
         if choice.op == "done":
             if target is None:
                 raise ValueError("현재 화면에 근거가 없습니다.")
-            if cart_quantity is not None and (
-                not cart_applied or not mobile_cart.confirmed(target, screen, cart_quantity)
+            if cart_quantity is not None and not (
+                cart_applied
+                and (
+                    android.confirmed(target, screen, cart_quantity)
+                    if android
+                    else mobile_cart.confirmed(target, screen, cart_quantity)
+                )
             ):
-                raise ValueError("담기 결과가 확인되지 않았습니다.")
+                raise ValueError(
+                    "담기 결과가 확인되지 않았습니다. 장바구니에서 담은 상품의 이름을 골라야 합니다."
+                )
         if (
             not choice.message.strip()
             or len(choice.message) > 1500
@@ -226,13 +251,26 @@ def validate(
         return {"direction": choice.direction}
     if not target or choice.op not in target.actions or choice.direction:
         raise ValueError("대상과 동작이 맞지 않습니다.")
-    kind = mobile_cart.control(target.label) if choice.op == "tap" else None
+    kind = cart_control(target.label, android) if choice.op == "tap" else None
+    writes = mobile_android_buttons.commits(target) if android else WRITE.search(target.label)
     if kind and cart_quantity is not None:
-        mobile_cart.check_tap(kind, cart_quantity, screen, sent=cart_sent)
-    elif kind in ("add", "up", "down") or WRITE.search(target.label):
+        count = (
+            android.quantity(kind, target, screen) if android else mobile_cart.visible_count(screen)
+        )
+        mobile_cart.check_tap(kind, cart_quantity, count, sent=cart_sent)
+        if android and kind == "add":
+            android.check_add(target, screen)
+    elif kind in ("add", "up", "down") or writes:
         raise ValueError("사용자 확인이 필요한 항목입니다.")
-    if WRITE.search(target.context or "") and not (
-        kind and cart_quantity is not None and mobile_cart.control(target.context or "") == kind
+    if android and mobile_android_buttons.empties_cart(target, screen):
+        raise ValueError("기존 장바구니가 비워집니다. 사용자에게 확인을 받아야 합니다.")
+    # Android의 context는 버튼 옆의 글이다. 버튼이 하는 일은 기기가 이름과 함께 확인한다.
+    if (
+        not android
+        and WRITE.search(target.context or "")
+        and not (
+            kind and cart_quantity is not None and mobile_cart.control(target.context or "") == kind
+        )
     ):
         raise ValueError("사용자 확인이 필요한 항목입니다.")
     if (

@@ -16,14 +16,17 @@ from app.contracts import (
     ProposalCheck,
     Scope,
 )
-from app.contracts.inbox import Button, Card, Command, ContactRequest
+from app.contracts.inbox import BookingStage, Button, Card, CheckupCall, Command, ContactRequest
 from app.contracts.operations import ResourceReadError
 from app.runtime import router as runtime
+from app.runtime.check_state import ExecutionState
 from app.runtime.checks import booking_objective
 from app.runtime.clarification import public_check_question
 from app.runtime.runs import Run
 
 from . import booking
+from .booking_phone import allowed_destination
+from .inquiry import InquiryResources, checkup_only
 
 _SEOUL = ZoneInfo("Asia/Seoul")
 _CHECKED = "계정과 예약 정보를 확인했어요"
@@ -58,12 +61,15 @@ def _offer(scope: Scope, proposal: booking.ProposalView, ready: bool) -> Card:
     contact = None
     if not ready:
         hint = "지금은 전화 문의를 사용할 수 없어요. 예약처에 직접 문의해 주세요."
+    elif proposal.checkup_eligible is False:
+        hint = "등록한 검진센터 번호로는 전화할 수 없어요. 직접 문의해 주세요."
     elif needed := proposal.inquiry_needed:
         hint = "문의처와 희망 시간을 먼저 등록해 주세요. 전화는 따로 승인해야 해요."
         contact = ContactRequest(proposal_id=proposal.proposal_id, **needed.model_dump())
     else:
         hint = "먼저 일정과 문의 조건만 확인해요. 전화는 따로 승인해야 해요."
-        actions.append(Button(action="booking_check", label="문의 조건 확인", style="primary"))
+        label = "확인해보기" if proposal.checkup_eligible else "문의 조건 확인"
+        actions.append(Button(action="booking_check", label=label, style="primary"))
     return Card(
         id=_id(scope, proposal.proposal_id, "offer"),
         reference_id=proposal.proposal_id,
@@ -93,12 +99,54 @@ def _confirmable(view: BookingApprovalView) -> bool:
     )
 
 
-def _approval(request: Request, view: BookingApprovalView) -> Card:
+async def _checkup_number(request: Request, view: BookingApprovalView) -> str | None:
+    """Runtime이 검증한 승인과 같은 소유자·버전의 검진 일정에서만 다시 읽는다."""
+    checks, scope = request.state.checks, request.state.scope
+    run = checks.runs.get(view.approval.run_id)
+    if (
+        not run
+        or run.checks is not checks
+        or not run.check
+        or run.check.scope != scope
+        or run.task.scope != scope
+        or not run.check.candidate
+        or run.booking_view != view
+    ):
+        raise ResourceReadError("unavailable")
+    candidate = run.check.candidate
+    resources = checks.providers.inputs(scope, run.check.proposal_id).resources
+    if not isinstance(resources, InquiryResources) or not checkup_only(resources.receipt):
+        return None
+    number = await resources.checkup_number(candidate.target_refs)
+    if (
+        run.booking_view != view
+        or view.allowed_options != ("inquire_only",)
+        or not allowed_destination(number, required=True)
+    ):
+        raise ResourceReadError("unavailable")
+    return number
+
+
+def _masked_destination(destination: str) -> str:
+    # 일정의 문의처 이름은 자유 입력이다. 구분자를 섞어 번호를 적었어도 노출하지 않는다.
+    name, separator, tail = destination.rpartition(" · 끝 ")
+    if separator and len(tail) == 4 and tail.isdigit() and sum(c.isdigit() for c in name) >= 7:
+        return f"예약 문의처{separator}{tail}"
+    return destination
+
+
+async def _approval(request: Request, view: BookingApprovalView) -> Card:
     item = view.approval
     inquire = "inquire_only" in view.allowed_options
     confirm = _confirmable(view)
     move = confirm and item.calendar_effect == "update"
-    details = [f"문의처: {item.destination}"]
+    destination = _masked_destination(item.destination)
+    details = [f"문의처: {destination}"]
+    number = await _checkup_number(request, view)
+    checkup_call = None
+    if number:
+        checkup_call = CheckupCall(run_id=item.run_id, destination=destination)
+        details.append(f"전화할 번호: {number}")
     if getattr(request.app.state, "journey_lab", None):
         details.append("모의 전화예요. 실제 번호로 연결되지 않아요.")
     if view.duration_minutes:
@@ -122,9 +170,8 @@ def _approval(request: Request, view: BookingApprovalView) -> Card:
             objective = booking_objective(
                 ("inquire_only",), reschedule=False, duration=None, calendar=False
             )
-        actions.append(
-            Button(action="booking_inquire_only", label="시간만 전화 문의", style="primary")
-        )
+        label = "처리하기" if number else "시간만 전화 문의"
+        actions.append(Button(action="booking_inquire_only", label=label, style="primary"))
     if confirm and view.confirm_before:
         details.append(f"전화로 확정할 수 있는 기한: {_time(view.confirm_before)}")
         if move and view.calendar_before:
@@ -141,6 +188,7 @@ def _approval(request: Request, view: BookingApprovalView) -> Card:
     return Card(
         id=_approval_id(request.state.scope, view),
         reference_id=item.approval_id,
+        checkup_call=checkup_call,
         kind="booking",
         title="어디까지 전화로 진행할까요?"
         if confirm
@@ -196,6 +244,45 @@ def _active(request: Request) -> list[Run]:
     ]
 
 
+_STAGE_TITLES = {
+    "checking": "일정과 문의 조건 확인 중",
+    "calling": "전화 연결 중",
+    "in_call": "통화 중",
+    "reporting": "통화 결과 확인 중",
+}
+
+
+def _phone_stage(request: Request, execution: ExecutionState | None) -> BookingStage | None:
+    """승인·발신 시도만으로 연결이나 통화 중이라고 하지 않는다."""
+    phone, scope = request.state.booking.phone, request.state.scope
+    if not phone or not execution or execution.cancelled or not execution.phone.entered_at:
+        return None
+    action = execution.phone.action
+    call = phone.calls.get(action.operation_id)
+    if (
+        not call
+        or not call.inquiry
+        or call.inquiry.blocked
+        or call.error
+        or not call.receipt
+        or call.approval.approval_id != execution.approval.approval_id
+        or call.approval.action.scope != scope
+        or action.scope != scope
+        or call.approval.action.operation_id != action.operation_id
+        or call.approval.action.task_id != action.task_id
+    ):
+        return None
+    match call.receipt.status:
+        case "ACCEPTED" | "RINGING" | "DIALING":
+            return "calling"
+        case "IN_PROGRESS":
+            return "in_call"
+        case "COMPLETED":
+            return "reporting"
+        case _:
+            return None
+
+
 async def _progress(request: Request) -> dict[UUID, Card]:
     scope = request.state.scope
     try:
@@ -214,7 +301,7 @@ async def _progress(request: Request) -> dict[UUID, Card]:
                 message="승인 대기를 확인하지 못했어요. 잠시 후 다시 확인할게요.",
             )
         }
-    current = {view.approval.run_id: _approval(request, view) for view in pending}
+    current = {view.approval.run_id: await _approval(request, view) for view in pending}
     for run in _active(request):
         if run.id in current:
             continue
@@ -230,13 +317,20 @@ async def _progress(request: Request) -> dict[UUID, Card]:
         if view and view.clarification:
             current[run.id] = _question(scope, view.clarification)
         elif view and view.booking_state and view.booking_state.current:
-            current[run.id] = _approval(request, view.booking_state.current)
+            current[run.id] = await _approval(request, view.booking_state.current)
         else:
             request.state.inbox_poll = True
+            stage = None
+            if view and view.status == "running" and run.check:
+                stage = _phone_stage(request, run.check.execution)
+                if not run.check.decision and not run.check.execution:
+                    stage = "checking"
             current[run.id] = Card(
                 id=_id(scope, run.id, "progress"),
+                reference_id=run.id,
+                booking_stage=stage,
                 kind="booking",
-                title="문의 상태 확인 중",
+                title=_STAGE_TITLES[stage] if stage else "문의 상태 확인 중",
                 message=(view and view.message) or "아직 확인된 결과가 없어요.",
             )
     return current
@@ -247,9 +341,10 @@ async def cards(request: Request) -> list[Card]:
     current = await _progress(request)
     for closed in await runtime.completed_checks(request):
         details = []
+        stage = None
         if closed.execution:
             item = closed.execution.candidate.view.approval
-            details.append(f"문의처: {item.destination}")
+            details.append(f"문의처: {_masked_destination(item.destination)}")
             if closed.execution.decision.decision.option_id == "inquire_only":
                 details.append("시간만 문의한 요청이에요. 예약 확정과 일정 변경은 별도예요.")
         if (
@@ -258,12 +353,16 @@ async def cards(request: Request) -> list[Card]:
             and request.state.checks.providers.now() < closed.recheck.until
         ):
             request.state.inbox_poll = True
+            # 문의는 발신 접수를 저장한 뒤에도 동일 작업의 종료·회신 대조가 계속된다.
+            if closed.recheck.kind == "phone":
+                stage = _phone_stage(request, closed.execution)
             details.append("새로 전화하지 않고 기존 요청의 결과를 다시 확인하고 있어요.")
         current[closed.run_id] = Card(
             id=_id(scope, closed.run_id, f"result:{closed.result_version}"),
             reference_id=closed.run_id,
+            booking_stage=stage,
             kind="booking",
-            title="예약 문의 결과",
+            title=_STAGE_TITLES[stage] if stage else "예약 문의 결과",
             message=closed.result.message,
             details=details,
         )
@@ -326,7 +425,7 @@ async def act(request: Request, command: Command) -> None:
             raise _stale()
         for item in await _offers(request):
             if command.target_id == _id(scope, item.proposal_id, "offer"):
-                if item.inquiry_needed:
+                if item.inquiry_needed or item.checkup_eligible is False:
                     raise _stale()
                 await runtime.check_proposal(
                     item.proposal_id, ProposalCheck(request_id=command.request_id), request, v2=True

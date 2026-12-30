@@ -73,7 +73,12 @@ def test_gray_mask_rounds_outside_the_field_and_cleans_up(monkeypatch):
 
 def test_public_query_and_filters_visible_before_and_after_typing():
     async def scenario():
+        # Keep the sample 8px from the left on white padding, away from antialiased glyphs.
         html = """
+        <style>
+          input, select { background: white; padding-left: 24px; }
+          select { appearance: none; border: 1px solid black; }
+        </style>
         <form action="/search">
           <input name="q" type="search" aria-label="상품 검색">
           <input name="date" type="date" aria-label="날짜">

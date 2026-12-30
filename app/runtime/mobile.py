@@ -28,17 +28,22 @@ from app.contracts.mobile_use import (
     SteerReply,
     Update,
 )
-from app.interaction import mobile_cart, mobile_use
+from app.interaction import mobile_android, mobile_use
 from app.interaction.mobile_navigation import Navigation, controls_key, page_key
 
 from .trace import RunTrace
 
 TIMEOUT = 120
+# 앱에서 가게를 고르고 옵션까지 채우면 단계가 많아진다. Android 앱도 같은 시간을 쓴다.
+ANDROID_TIMEOUT = 180
 MAX_COMMANDS = 30
 WAIT_SECONDS = 0.2
 SUPPORT = MobileSupport(version=1, capabilities=["elements", "tap", "scroll", "type"])
 COMMAND = TypeAdapter(MobileCommand)
 STOP = "이 화면은 직접 확인해 주세요."
+LOOP = "같은 경로로 돌아왔어요. 원하는 화면을 직접 연 뒤 다시 요청해 주세요."
+# Android에서 모델이 누를 수 없는 항목을 고르면 그 항목을 빼고 다시 묻는 횟수까지 센다.
+ANDROID_CHOICES = 3
 
 
 def enabled(request: Request) -> bool:
@@ -62,6 +67,10 @@ def conflict() -> HTTPException:
     return HTTPException(409, "이미 처리했거나 현재 작업과 맞지 않는 요청입니다.")
 
 
+class Repeated(ValueError):
+    """같은 화면에서 이미 보낸 동작을 다시 골랐다."""
+
+
 class MobileSession:
     """화면·명령은 이 실행의 메모리에서만 사용한다. 재시작 뒤 명령을 복구하지 않는다."""
 
@@ -75,6 +84,9 @@ class MobileSession:
             capabilities=[c for c in SUPPORT.capabilities if c in offer.capabilities],
         )
         self.instructions = [goal]
+        # 웹 화면은 두 기기가 같은 규칙을 쓴다.
+        native = offer.platform == "android" and not offer.allowed_apps[0].startswith("web:")
+        self.android = mobile_android.Notes() if native else None
         self.turn_id = 0
         self.paused = False
         self.controls: dict[UUID, tuple[bytes, SteerReply]] = {}
@@ -85,13 +97,14 @@ class MobileSession:
         self.cart_command: UUID | None = None
         self.cart_applied = False
         self.cart_quantity = offer.cart_quantity
+        self.cart_retried = False
         self.last_screen: bytes | None = None
         self.last_controls: bytes | None = None
         self.navigation = Navigation()
         self.pending: asyncio.Task | None = None
         self.screen: Screen | None = None
         self.closed = asyncio.Event()
-        self.deadline = monotonic() + TIMEOUT
+        self.deadline = monotonic() + (ANDROID_TIMEOUT if self.android else TIMEOUT)
         self.trace: RunTrace
         self.publish: Callable[[TaskStatus, str], None]
 
@@ -121,6 +134,8 @@ class MobileSession:
         self.controls.clear()
         self.issued.clear()
         self.instructions.clear()
+        if self.android:
+            self.android = mobile_android.Notes()
         self.closed.set()
         self.publish(status, message)
 
@@ -204,6 +219,18 @@ class MobileSession:
             for part in (element.label, element.context or "")
         ):
             return self._handoff()
+        if self.android:
+            just_added = receipt is not None and receipt.command_id == self.cart_command
+            # 담기지 않았다는 근거가 보일 때만 담기를 한 번 더 허용한다.
+            if (
+                self.cart_applied
+                and not self.cart_retried
+                and (just_added and self.android.refused(screen) or self.android.missing(screen))
+            ):
+                self.cart_command = None
+                self.cart_applied = False
+                self.cart_retried = True
+            self.android.see(screen, self.previous)
         self.screen = screen
         self.pending = asyncio.create_task(
             self._plan(screen, self.instructions.copy(), self.previous)
@@ -211,6 +238,20 @@ class MobileSession:
         return None
 
     async def _plan(self, screen: Screen, instructions: list[str], previous: dict | None):
+        refused: dict[str, str] = {}
+        choice = None
+        for _ in range(ANDROID_CHOICES if self.android else 1):
+            choice = await self._choose(screen, instructions, previous, refused)
+            if choice is None or not self.android:
+                break
+            try:
+                self._arguments(choice, screen)
+                break
+            except ValueError as error:
+                refused[choice.target] = str(error)
+        return choice
+
+    async def _choose(self, screen, instructions, previous, refused) -> mobile_use.Choice | None:
         try:
             tracker = self.trace.usage
             if tracker is None or tracker.routes is None:
@@ -223,59 +264,69 @@ class MobileSession:
                 previous,
                 self.cart_quantity,
                 self.navigation,
+                android=self.android,
+                added=self.cart_command is not None,
+                refused=refused,
             )
             return await self.trace.invoke_model(call)
         except Exception:
             # 모델·파서 예외에 화면 내용이 포함될 수 있어 본문과 예외를 노출하지 않는다.
             return None
 
-    def _issue(self, screen: Screen, choice: mobile_use.Choice | None) -> MobileReply:
-        if choice is None:
-            return self._handoff("다음 동작을 판단할 수 없습니다. 직접 확인해 주세요.")
-        try:
-            args = mobile_use.validate(
-                choice,
-                screen,
-                self.grant.capabilities,
-                self.instructions,
-                cart_sent=self.cart_command is not None,
-                cart_applied=self.cart_applied
-                and self.issued.get(self.cart_command) == self.grant.intent_rev,
-                cart_quantity=self.cart_quantity,
-            )
-            # 기기가 다시 읽을 때마다 화면 버전과 항목 ID를 모두 갱신할 수 있다.
-            fingerprint = page_key(screen)
-            same = self.previous and (
-                self.last_screen == fingerprint or self.previous["screen_rev"] == screen.screen_rev
-            )
-            if choice.op == "handoff":
-                return self._handoff(choice.message)
-            if choice.op == "done":
-                if same:
-                    return self._handoff()
-                self.end(TaskStatus.COMPLETED, choice.message)
-                return Done(**self._envelope(), kind="done")
-            if len(self.issued) >= MAX_COMMANDS:
-                return self._handoff("탐색 횟수 제한에 도달했어요.")
-            # 이전 화면의 항목 ID는 새 화면과 비교하거나 다음 모델 요청에 보내지 않는다.
-            prior_args = {k: v for k, v in args.items() if k != "target"}
+    def _same(self, screen: Screen) -> bool:
+        """직전 동작 뒤에도 화면이 그대로인지. 기기가 다시 읽으면 화면 버전과 항목 ID가 모두 바뀔 수 있다."""
+        return self.previous is not None and (
+            self.last_screen == page_key(screen) or self.previous["screen_rev"] == screen.screen_rev
+        )
+
+    def _arguments(self, choice: mobile_use.Choice, screen: Screen) -> tuple[dict, dict]:
+        """명령 인자와, 다음 화면에서 비교할 직전 인자. 허용하지 않은 선택이면 ValueError다."""
+        args = mobile_use.validate(
+            choice,
+            screen,
+            self.grant.capabilities,
+            self.instructions,
+            cart_sent=self.cart_command is not None,
+            cart_applied=self.cart_applied
+            and self.issued.get(self.cart_command) == self.grant.intent_rev,
+            cart_quantity=self.cart_quantity,
+            android=self.android,
+        )
+        # 이전 화면의 항목 ID는 새 화면과 비교하거나 다음 모델 요청에 보내지 않는다.
+        prior = {k: v for k, v in args.items() if k != "target"}
+        if choice.op == "done":
+            if self._same(screen):
+                raise ValueError("직전 동작 뒤에 화면이 바뀌지 않았습니다.")
+        elif choice.op != "handoff":
             if "target" in args:
                 item = next(e for e in screen.elements if e.id == args["target"])
-                prior_args["item"] = {"label": item.label, "context": item.context}
+                prior["item"] = {"label": item.label, "context": item.context}
             blocked, directions = self.navigation.blocked(screen)
             if (
                 choice.target in blocked
                 or choice.direction in directions
                 or (
-                    same
+                    self._same(screen)
                     and self.previous["status"] == "applied"
                     and self.previous["op"] == choice.op
-                    and self.previous["args"] == prior_args
+                    and self.previous["args"] == prior
                 )
             ):
-                return self._handoff(
-                    "같은 경로로 돌아왔어요. 원하는 화면을 직접 연 뒤 다시 요청해 주세요."
-                )
+                raise Repeated("이미 해 본 동작입니다.")
+        return args, prior
+
+    def _issue(self, screen: Screen, choice: mobile_use.Choice | None) -> MobileReply:
+        if choice is None:
+            return self._handoff("다음 동작을 판단할 수 없습니다. 직접 확인해 주세요.")
+        try:
+            args, prior_args = self._arguments(choice, screen)
+            if choice.op == "handoff":
+                return self._handoff(choice.message)
+            if choice.op == "done":
+                self.end(TaskStatus.COMPLETED, choice.message)
+                return Done(**self._envelope(), kind="done")
+            if len(self.issued) >= MAX_COMMANDS:
+                return self._handoff("탐색 횟수 제한에 도달했어요.")
             command = COMMAND.validate_python(
                 {
                     **self._envelope(),
@@ -289,11 +340,19 @@ class MobileSession:
                     **args,
                 }
             )
+        except Repeated:
+            return self._handoff(LOOP)
         except ValueError:
-            return self._handoff()
-        if choice.op == "tap" and mobile_cart.control(prior_args["item"]["label"]) == "add":
+            return self._handoff(self._unconfirmed() or STOP)
+        if (
+            choice.op == "tap"
+            and mobile_use.cart_control(prior_args["item"]["label"], self.android) == "add"
+        ):
             self.cart_command = command.command_id
-        self.last_screen = fingerprint
+        if self.android and choice.op == "tap":
+            target = next(e for e in screen.elements if e.id == choice.target)
+            self.android.tap(target, screen)
+        self.last_screen = page_key(screen)
         # 수량처럼 텍스트만 바뀌어도 탭이 더 필요한 동작에는 유사 화면 비교를 쓰지 않는다.
         self.last_controls = (
             controls_key(screen)
@@ -308,6 +367,12 @@ class MobileSession:
         if isinstance(choice, mobile_use.VisualChoice):
             self.previous.update(scene=choice.scene, route=choice.route)
         return command
+
+    def _unconfirmed(self) -> str:
+        """Android에서 담기를 누른 뒤 멈추면 장바구니를 직접 보도록 알린다."""
+        if not self.android or self.cart_command is None:
+            return ""
+        return "담기를 눌렀지만 담겼는지 확인하지 못했어요. 장바구니를 확인해 주세요."
 
     async def turn(self, turn: MobileTurn) -> MobileReply:
         self._check(turn.session_id)

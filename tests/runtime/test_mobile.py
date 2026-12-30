@@ -445,7 +445,9 @@ def test_local_element_ids_stay_private_and_cannot_repeat_actions(
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
     monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
     choice = dict(op="tap", target="1", text="", direction="", message="")
-    for _ in range(2):
+    # Android는 누를 수 없는 선택이면 그 항목을 빼고 다시 묻는다. 끝까지 같은 답이면 멈춘다.
+    calls = 2 if platform == "ios" else 1 + mobile.ANDROID_CHOICES
+    for _ in range(calls):
         replies.append(response(call("Choice", **choice)))
     app_key = "org.example.shop"
     fixture["start"]["mobile"].update(platform=platform, allowed_apps=[app_key])
@@ -465,7 +467,7 @@ def test_local_element_ids_stay_private_and_cannot_repeat_actions(
     screen["elements"][0]["id"] = "changed-handle"
     again = client.post(path, headers=headers, json=turn).raise_for_status().json()
     assert again["kind"] == "handoff"
-    assert len(sent) == 2
+    assert len(sent) == calls
     raw = json.dumps(sent, ensure_ascii=False)
     assert "7500원" in raw and "applied" in raw
     for private in (target, "opaque-user-ref", "changed-handle", app_key):

@@ -59,7 +59,7 @@ def test_default_requires_server_key_no_bedrock_fallback(client, monkeypatch):
     assert "OPENAI_API_KEY" in result["message"]
 
 
-def test_local_key_is_used_without_being_shown_and_keeps_bedrock(client, monkeypatch):
+def test_local_key_survives_rejected_changes_until_deleted(client, monkeypatch):
     key, sent = "sk-proj-" + "synthetic_" * 3, []
 
     async def send(request):
@@ -77,6 +77,18 @@ def test_local_key_is_used_without_being_shown_and_keeps_bedrock(client, monkeyp
         assert info.json()["openai_model"] == "gpt-6.1-terra"
         assert info.json()["bedrock_model"] == "global.amazon.ergo-1.0"
 
+        for invalid in ("", "wrong-synthetic-key", "sk-synthetic\nX-Header: value"):
+            denied = client.put("/openai-key", json={"key": invalid})
+            assert denied.status_code == 422
+            assert "synthetic" not in denied.text
+            assert os.environ["OPENAI_API_KEY"] == key
+
+        origin = {"Origin": "https://example.org"}
+        body = {"key": "sk-synthetic-other-site"}
+        assert client.put("/openai-key", json=body, headers=origin).status_code == 403
+        assert client.delete("/openai-key", headers=origin).status_code == 403
+        assert os.environ["OPENAI_API_KEY"] == key
+
         start = client.post("/runs", json={"message": "안녕", "mode": "openai"})
         stream = client.get(f"/runs/{start.json()['run_id']}/events")
         assert "확인했어요" in stream.text and key not in stream.text
@@ -84,22 +96,6 @@ def test_local_key_is_used_without_being_shown_and_keeps_bedrock(client, monkeyp
 
         assert client.delete("/openai-key").status_code == 204
         assert client.get("/config").json()["openai_model"] is None
-
-
-def test_malformed_local_key_is_not_stored_or_echoed(client):
-    for key in ("", "wrong-synthetic-key", "sk-synthetic\nX-Header: value"):
-        denied = client.put("/openai-key", json={"key": key})
-        assert denied.status_code == 422
-        assert "synthetic" not in denied.text
-        assert os.environ["OPENAI_API_KEY"] == "offline-test"
-
-
-def test_other_site_cannot_change_local_key(client):
-    origin = {"Origin": "https://example.org"}
-    body = {"key": "sk-synthetic-other-site"}
-    assert client.put("/openai-key", json=body, headers=origin).status_code == 403
-    assert client.delete("/openai-key", headers=origin).status_code == 403
-    assert os.environ["OPENAI_API_KEY"] == "offline-test"
 
 
 def test_default_model_reads_requested_public_pages_once_with_row_limit(client, api, monkeypatch):

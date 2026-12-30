@@ -1,7 +1,6 @@
 """Synthetic public pages. Exercise the real Chromium worker without any network access."""
 
 import asyncio
-import os
 from contextlib import asynccontextmanager
 
 import pytest
@@ -9,7 +8,7 @@ import pytest
 from app.interaction.computer_use.actions import NextStep, requested_search, valid_date
 from app.interaction.computer_use.verification import Evidence
 
-chromium = pytest.mark.skipif(not os.environ.get("HEARTS_CHROMIUM_TESTS"), reason="needs Chromium")
+chromium = pytest.mark.chromium
 HOME = "https://shop.example.invalid/"
 OTHER = "https://embed.example.invalid/"
 QUERY = '<input type="search" name="q" aria-label="검색">'
