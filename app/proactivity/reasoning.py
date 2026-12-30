@@ -710,9 +710,14 @@ class Proposals:
         ]
         if named or not problems:
             return [record for records in named for record in records]
+        # 전화 없이 끝나 새 번호로 다시 제안한 일은 묶음이 둘이다. 이름이 통하면 한 사건으로 묻는다. 따로 물으면
+        # 모델이 맞게 답하고도 앞 묶음을 골라, 이미 확정했거나 맡긴 일을 또 제안한다.
+        cases: list[list[ProposalRecord]] = []
+        for records in problems.values():
+            joined = [c for c in cases if any(_named_alike(a, b) for a in c for b in records)]
+            cases = [c for c in cases if c not in joined] + [sum(joined, []) + records]
         candidates = [
-            Candidate(problem_id, [_entry(record) for record in records])
-            for problem_id, records in problems.items()
+            Candidate(case[0].problem_id, [_entry(record) for record in case]) for case in cases
         ]
         asking = match(
             _entry(draft), candidates, self._model, self._sleep, role=ModelRole.NOTICE_READ
@@ -720,7 +725,7 @@ class Proposals:
         answer = await _in_time(asking)
         if isinstance(answer, UnknownReason) or answer.verdict != "same":
             return []
-        return problems[candidates[answer.case - 1].case_id]
+        return cases[answer.case - 1]
 
 
 def _same_plan(record: ProposalRecord, draft: ProposalRecord) -> bool:
