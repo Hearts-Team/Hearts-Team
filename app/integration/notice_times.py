@@ -178,7 +178,8 @@ _COMPACT = re.compile(r"(?<!\d)(20\d\d)(\d\d)(\d\d)(?!\d)()")
 _MONTH_DAY = re.compile(
     r"(?<!\d)(\d{1,2})\s*(?:월|[-./])\s*(\d{1,2})(?!\d|\s*(?:[시:%]|개월))" + _TAIL
 )
-_MONTH_END = re.compile(r"(?<!\d)(\d{1,2})\s*월\s*말일?")
+_LAST_DAY = r"(?:의\s*)?마지막\s*날"
+_MONTH_END = re.compile(rf"(?<!\d)(\d{{1,2}})\s*월\s*(?:말일?|{_LAST_DAY})")
 _AFTER = re.compile(r"(?<!\d)(\d{1,2})\s*일\s*(?:이내|후|뒤)")
 # "3일 남았습니다"는 남은 날이고 "31일 남산한의원"은 날짜다. "30일 남은 좌석"은 어느 쪽인지 몰라 둘 다로 읽는다.
 _REMAINS = r"(?:밖에\s*(?:안\s*)?)?남(?:[았음습으네]|아\s*있|겨\s*두|지\s*않|(?![가-힣]))"
@@ -216,7 +217,7 @@ def _days(phrase: str, today: date) -> set[date]:
     for day in _DAY.findall(phrase):
         for year, month in months:
             found |= _dates((year,), month, (day,))
-    if re.search(r"월말|말일|(?:이달|이번\s*달|다음\s*달)(?:\s*말|\s*안|\s*까지)", phrase):
+    if re.search(rf"월말|말일|(?:이달|이번\s*달|다음\s*달)\s*(?:말|안|까지|{_LAST_DAY})", phrase):
         found |= {_last(*month) for month in months}
     if re.search(r"연말|올해", phrase):
         found.add(date(today.year, 12, 31))
@@ -244,7 +245,9 @@ def _left(phrase: str, today: date) -> set[date]:
 
 
 _IN_MONTH = re.compile(r"(?<!\d)(\d{1,2})\s*월\s*(?:까지|(?:안|내|중)(?:에|으로|까지)|중(?!\w))")
-_THIS_YEAR = re.compile(r"연내|금년(?!도)|(?:올해|당해)\s*(?:안|내|중)")
+_THIS_YEAR = re.compile(
+    rf"연내|금년(?!도)|금년도\s*(?:말|{_LAST_DAY})|(?:올해|당해)\s*(?:안|내|중)"
+)
 _YEAR_END = re.compile(r"(20\d\d)\s*년\s*(?:말|까지|(?:안|내|중)에)")
 
 
