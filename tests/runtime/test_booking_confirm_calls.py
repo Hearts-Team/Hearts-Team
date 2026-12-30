@@ -469,6 +469,40 @@ def test_two_bookings_are_not_confirmed_at_the_same_time(proxy, kat, api, listed
         assert len(kat.dials) == 1
 
 
+def test_times_held_by_an_earlier_call_are_refused_before_they_are_saved(
+    proxy, live, kat, api, listed
+):
+    """앞서 확정한 시간을 또 고르면 저장하기 전에 알린다. 저장하면 시간만 묻고 끝나 고칠 화면이 없다."""
+    from . import test_notice_proposals as notices
+
+    with shared_client(proxy) as client:
+        visit = Visit(client, "건강검진", deadline=True, single=True)
+        visit.approve().raise_for_status()
+        visit.dialled(kat)
+        assert visit.report(kat) == 200
+        visit.outcome("CONFIRMED")
+        (taken,) = visit.view["approval"]["allowed_windows"]
+
+        at = notices.soon(3)
+        notices.put_event(client, visit.owner, "발표 준비", at - timedelta(minutes=10))
+        api[1].extend([notices.reads("도예 수업", starts=at), notices.judges()])
+        notice = _notice(visit.device, f"{notices.spoken(at)} 도예 수업 예약입니다")
+        (proposal,) = visit.post("/api/notifications", notice)["proposal_ids"]
+        before = notices.plans(client, visit.owner)
+
+        def choose(window):
+            body = notices.contact(window, ends_at=(at + timedelta(minutes=30)).isoformat())
+            return client.put(f"/api/proposals/{proposal}", headers=visit.owner, json=body)
+
+        refused = choose(taken)
+        assert refused.status_code == 422 and "겹치지 않는 희망 시간" in refused.json()["detail"]
+        assert notices.plans(client, visit.owner) == before
+        # 같은 화면에서 다른 시간을 고르면 확정까지 맡길 수 있다.
+        free = choose(notices.period(at + timedelta(hours=4))).raise_for_status()
+        visit.check(free.json()["proposal_id"])
+        assert visit.view["allowed_options"] == BOTH and len(kat.dials) == 1
+
+
 @pytest.mark.parametrize("restarted", [False, True])
 def test_open_offer_outlives_another_call_nobody_answered(
     proxy, kat, api, listed, monkeypatch, restarted
