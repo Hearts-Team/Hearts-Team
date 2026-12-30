@@ -167,7 +167,7 @@ You may use one of these, you may use several, it is unlikely you will use all o
 
 Name a teammate only when they have something to decide or change. Otherwise omit the section. Their agent shows them only the line with their name, so make that line stand alone. When the door is one-way, Slack also calls them with the PR number, once per person per PR. When it is two-way, Slack stays quiet.
 
-interaction @heldeneye · integration @YoonJinhoon · memory @benjohnbill · proactivity @jonggeonyu · runtime @kimhyungwang
+Check the current task, open PRs, and affected callers. Mention the person who must decide or change something, not a past module owner. Verify each login against [TEAM](../../../tools/pr_body.py). If there is no action, omit the mention.
 
 If the door is two-way, merge without waiting. If it is one-way, write the line as the question to decide. Nothing blocks the merge: the user decides when to merge. If the team already agreed, write the `합의:` line under the door so that the reader knows. Write that line only from what the user told you. Never infer an agreement.
 
@@ -181,11 +181,9 @@ If it says one-way or cannot tell, tell the user the reason and whether you agre
 
 ### Evidence
 
-Concrete evidence that the change works. Show a before and after.
+State the user's goal and forbidden effects. Compare the same case before and after. Give the relevant revisions, environment, command or safe steps, observed outcome, and limits. For a small edit, show the changed result and the focused check.
 
-Screenshots are S-tier - when the environment is set up for it and the change is visual.
-
-Execution-based evidence is A-tier. Test results, console output. Show the exact test that now fails and passes, using pseudocode.
+For live work, say where the teammate could watch the same run. Identify the final screen or source that confirmed the result. Separate actual service behavior from builds, test doubles, and Replay. Name missing observations and blockers. Link the regression case or procedure another agent can use without private logs. Omit private data, raw model input, and credentials. Share images only when safe.
 
 Right after you open a PR to `dev`, run the read-only command in [매월 첫 PR의 증거 점검](../../../docs/development.md#매월-첫-pr의-증거-점검). If your PR is the first of the month, add that month's record to Evidence once. Use the existing CI results. Leave missing evidence inconclusive. This check does not block a merge.
 
