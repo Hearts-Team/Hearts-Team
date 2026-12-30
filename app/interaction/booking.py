@@ -610,8 +610,8 @@ class Booking:
             # 본인이 예약을 옮기거나 지운 뒤 같은 시각의 안내가 늦게 오면 해결한 일로 닫는다. 다른 알림이 왔을
             # 때는 만료만 시킨다. 잠깐 옮긴 것이면 되돌린 뒤의 안내에서 다시 도와야 한다. 문의처를 더해
             # 이어진 제안이 있으면 전화로 옮긴 것일 수 있어, 해결됐는지는 그 제안에서 정한다.
-            facts = None if receipt.periods.windows else receipt.periods.facts
-            if told and facts and facts.starts_at == told and basis.state != "superseded":
+            facts = basis.source.facts
+            if told and facts.starts_at == told and basis.state != "superseded":
                 if await _moved_by_user(agenda, receipt, facts):
                     close = self.store.resolve_proposal
             await asyncio.to_thread(close, owner, number)
