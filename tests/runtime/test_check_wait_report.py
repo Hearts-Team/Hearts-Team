@@ -409,7 +409,7 @@ def test_inquiry_is_told_once_after_the_call_and_never_to_the_model(
     _run(scenario)
 
 
-@pytest.mark.parametrize("ending", ["slots-full", "restart"])
+@pytest.mark.parametrize("ending", ["slots-full", "restart", "restart-without-calls"])
 def test_answer_read_without_a_slot_or_after_a_restart_never_reaches_the_model(monkeypatch, ending):
     case = Waiting(monkeypatch)
     scene, storage = case.scene, checkpoint.memory_storage()
@@ -434,12 +434,15 @@ def test_answer_read_without_a_slot_or_after_a_restart_never_reaches_the_model(m
                         capacity.release(slot)
                 closed = await closed_result(checks, run)
                 assert closed.result_version == 1 and closed.execution.phone.reads == 1
-        if ending == "restart":
+        if ending != "slots-full":
+            if ending == "restart-without-calls":
+                # 발신부 없이 켜진 서버도 이미 건 전화의 결과는 정리한다.
+                case.execution = None
             async with case.serve(model, storage) as (_, checks):
                 for restored in tuple(checks.runs.values()):
                     await restored.worker
                 closed = await closed_result(checks, run)
-                assert closed.booking_result.outcome == "UNKNOWN"
+                assert closed.booking_result.outcome == "UNKNOWN" and closed.execution.finished
                 case.answer("answered")
                 scene.clock = max(scene.clock, closed.recheck.next_at)
                 await checks.rechecks.drain_once()
