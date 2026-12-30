@@ -147,7 +147,10 @@ def main() -> None:
     try:
         url = db._start_disposable(state)
         _migrate(state)
-        _serve(url, args.state or state, args.port, args.scripted, key, args.budget_usd)
+        # 첨부 원본도 시험용 DB와 함께 지운다.
+        with tempfile.TemporaryDirectory(dir=state, prefix="files-") as files:
+            os.environ["HEARTS_FILES_DIR"] = str(Path(files).resolve())
+            _serve(url, args.state or state, args.port, args.scripted, key, args.budget_usd)
     finally:
         for number in db.STOP_SIGNALS:
             signal.signal(number, signal.SIG_IGN)
