@@ -91,7 +91,7 @@ STEPS = {
     "tool.change_setting": Step("설정 변경", "Runtime"),
     "tool.find_files": Step("파일 찾기", "Runtime", internal=True),
     "tool.open_file": Step("파일 열기", "Runtime", internal=True),
-    "tool.delete_files": Step("파일 삭제", "Runtime", internal=True),
+    "tool.delete_files": Step("파일 삭제", "Runtime"),
     "tool.other": Step("그 밖의 도구", "Runtime"),
     "llm.agent": Step("대화 판단 모델", "Runtime"),
     "llm.chat": Step("일반 대화 모델", "Runtime"),

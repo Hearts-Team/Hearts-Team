@@ -156,6 +156,116 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 
 공용 서버의 환경 파일을 바꾼 뒤에는 배포 잠금을 잡고 기존 이미지와 재시작 정책, 브라우저 설정을 유지해 API만 다시 생성합니다. 이때 로그인 세션과 이전 메모리 활동은 사라집니다. 인증한 활동 목록의 `retention_minutes`가 43200인지 확인하세요. DB 컨테이너와 볼륨은 교체하지 않습니다.
 
+### 채팅 첨부 저장소
+
+[채팅 첨부](interfaces.md#채팅-첨부)의 원본을 둘 곳을 정하면 첨부가 켜집니다. 둘 다 비우면 꺼지며 기본값은 꺼짐입니다. 기본 대화 모델이 OpenAI가 아니면 `GET /config`의 `attachments`가 `null`이어서 앱이 파일을 보내지 않습니다.
+
+| 환경 변수 | 쓰는 곳 | 값 |
+| --- | --- | --- |
+| `HEARTS_FILES_DIR` | 로컬 | 전용 폴더의 절대 경로. 없으면 만듭니다. |
+| `HEARTS_FILES_BUCKET` | 공용 서버 | [첨부 파일 스택](../deploy/files.yml)이 만든 S3 버킷의 이름. 인스턴스 역할로 접근하며 키를 적지 않습니다. `RUNTIME_DATABASE_URL`이 필요합니다. |
+
+둘을 함께 적거나, 폴더가 절대 경로가 아니거나, 버킷 이름의 형식이 틀리거나, 버킷을 적고 DB를 비우면 서버를 시작하지 않습니다. 버킷의 존재와 권한은 시작할 때 확인하지 않으므로 켠 뒤에 직접 올려 봅니다.
+
+로컬에서는 가상 파일로 시험합니다. 마지막 명령은 메모 내용을 OpenAI로 보내고 요금이 듭니다.
+
+```bash
+HEARTS_FILES_DIR="$PWD/data/files" uv run --locked --env-file .env \
+  uvicorn app.playground:app --host 127.0.0.1 --port 8010 --no-proxy-headers
+```
+
+```bash
+base=http://127.0.0.1:8010
+id=$(uv run --no-project python -c 'import uuid; print(uuid.uuid4())')
+printf '가상 동아리 회비는 12,000원이고 3월 5일까지 낸다.' > note.txt
+curl -sS "$base/config" | grep -o '"attachments":[^}]*}'
+curl -sS --fail-with-body -H 'Content-Type: text/plain' -H "X-File-Id: $id" -H 'X-File-Name: note.txt' \
+  --data-binary @note.txt "$base/runs/files"
+curl -sS --fail-with-body -H 'Content-Type: application/json' \
+  -d "{\"message\":\"회비가 얼마야?\",\"mode\":\"openai\",\"files\":[\"$id\"]}" "$base/runs"
+```
+
+접수 응답의 `run_id`로 `GET /runs/{run_id}`를 조회해 답을 확인합니다. `RUNTIME_DATABASE_URL`이 없으면 파일의 정보가 메모리에만 있으므로 서버를 끌 때 폴더의 원본도 모두 지웁니다. 강제로 종료했으면 폴더를 직접 비웁니다.
+
+#### 공용 서버에서 첨부 켜기
+
+버킷은 [백업 스택](postgres-backup.md#수동-작업과-로컬-검사)처럼 별도 스택 `hearts-dev-files`로 관리합니다. 권한을 버킷 정책에만 두므로 실행 중인 `hearts-dev` 스택과 호스트 역할은 바꾸지 않습니다. `hearts-dev`를 갱신하면 AMI가 바뀌어 [호스트가 교체될 수 있습니다](#기존-서버-전환). GitHub Actions에는 이 스택을 바꿀 권한이 없으므로 관리자가 직접 실행합니다.
+
+파일을 받기 전에 필요한 것부터 준비합니다. `.env`에 버킷을 적고 배포하는 3번까지는 앱에서 첨부가 열리지 않습니다.
+
+1. 관리 권한이 있는 로컬 셸에서 변경 세트를 만듭니다. 이 명령은 버킷을 만들지 않습니다. 나중에 호스트 역할이 바뀌면 `CREATE` 대신 `UPDATE`로 다시 만듭니다.
+
+   ```bash
+   export AWS_PROFILE=hearts AWS_REGION=ap-northeast-2 AWS_PAGER=""
+   bash deploy/plan-files.sh CREATE
+   ```
+
+   표에 `Files`와 `FilesPolicy`의 `Add` 두 줄만 있으면 실행하고 설정을 확인합니다.
+
+   ```bash
+   change=$(aws cloudformation list-change-sets --stack-name hearts-dev-files \
+     --query 'Summaries[?ExecutionStatus==`AVAILABLE`]|[0].ChangeSetId' --output text)
+   aws cloudformation execute-change-set --change-set-name "$change"
+   aws cloudformation wait stack-create-complete --stack-name hearts-dev-files
+   bucket=$(aws cloudformation describe-stacks --stack-name hearts-dev-files \
+     --query 'Stacks[0].Outputs[?OutputKey==`FilesBucket`].OutputValue' --output text)
+   echo "$bucket"
+   aws s3api get-public-access-block --bucket "$bucket"
+   aws s3api get-bucket-encryption --bucket "$bucket"
+   aws s3api get-bucket-lifecycle-configuration --bucket "$bucket"
+   aws s3api get-bucket-versioning --bucket "$bucket"  # 아무것도 나오지 않아야 합니다
+   ```
+
+   컨테이너가 호스트 역할을 쓰려면 인스턴스의 응답 홉 제한이 2여야 합니다. [Bedrock을 켠 서버](#기존-공용-서버에서-bedrock-활성화)는 이미 2입니다.
+
+2. 호스트의 Nginx에 [예시](../deploy/playground.nginx.conf.example)의 `location = /api/runs/files` 블록을 추가합니다. `/api/` 정규식 블록은 그대로 둡니다. 백업, 검사와 복구는 [실행 경로 설정](#실행-경로-설정)의 2~3번과 같습니다. 적용하지 않으면 64 KiB를 넘는 파일이 413으로 거절됩니다.
+3. 첨부 코드가 `dev`에 배포된 것을 확인하고 `/opt/hearts/.env`에 `HEARTS_FILES_BUCKET=<버킷 이름>`을 추가한 뒤 최신 `dev`를 다시 배포합니다. 이름은 1번의 출력을 그대로 붙여 넣습니다. 형식이 틀리면 새 API는 물론 같은 `.env`를 읽는 직전 API도 시작하지 못합니다.
+4. 개인 API 키로 `GET /api/config`의 `attachments`가 `null`이 아닌지 보고, 아래 명령으로 가상 파일을 올렸다 지웁니다. 모델을 부르지 않으므로 요금이 들지 않습니다. 같은 파일을 두 번 올리면 두 번째에는 저장한 원본을 읽으므로 201, 201, 204가 나오면 Nginx의 본문 한도와 버킷의 쓰기, 읽기, 삭제 권한이 모두 맞는 것입니다. 413이면 Nginx, 503이면 버킷 이름과 권한, 홉 제한을 확인합니다.
+
+   ```bash
+   base=https://192.0.2.10  # 공용 서버 주소로 교체
+   read -rsp '개발자 키 입력 ' key; printf '\n'
+   call() { printf 'X-API-Key: %s\n' "$key" | curl -sS -w '\n%{http_code}\n' -H @- "$@"; }
+   id=$(uv run --no-project python -c 'import uuid; print(uuid.uuid4())')
+   yes 'synthetic attachment' | head -c 200000 > attachment.txt
+   for attempt in 1 2; do
+     call -H 'Content-Type: text/plain' -H "X-File-Id: $id" -H 'X-File-Name: attachment.txt' \
+       --data-binary @attachment.txt "$base/api/runs/files"
+   done
+   call -X DELETE "$base/api/runs/files/$id"
+   unset key
+   ```
+
+호스트 역할에는 객체의 쓰기, 읽기, 삭제만 허용하고 목록 권한을 주지 않습니다. 원본의 이름은 DB에만 있는 무작위 값이어서 역할만으로는 어떤 파일이 있는지 알 수 없습니다. 대신 S3는 없는 객체에도 404가 아니라 403을 돌려주므로, 정보만 남고 원본이 없는 파일은 '없는 파일'이 아니라 '저장소를 확인하지 못함'(503)으로 보입니다. 이 파일도 지우기는 됩니다.
+
+첨부 파일은 백업하지 않습니다. [DB를 복구하면](postgres-backup.md#장애-시-복구) 파일의 정보가 돌아오지 않아 사용자가 찾거나 지울 수 없고, 남은 원본은 S3 수명 주기 규칙이 지웁니다.
+
+#### 공용 서버에서 첨부 끄기
+
+`.env`의 `HEARTS_FILES_BUCKET`을 비우고 최신 `dev`를 다시 배포하면 앱이 전송을 막고 업로드는 404가 됩니다. 파일을 첨부했던 대화의 답과 직접 말한 기억은 그대로입니다. **이때 서버의 정리도 멈추므로** 남은 파일을 어떻게 할지 함께 정합니다.
+
+- **잠시 끌 때:** 같은 버킷으로 다시 켜면 그사이 기한이 지난 파일부터 정리합니다. 원본은 켜지 않아도 올린 지 31일이 지나면 S3 수명 주기 규칙이 지웁니다. DB의 이름과 설명은 다시 켜거나 아래 명령을 실행할 때까지 남으므로 30일 안에 결정합니다.
+- **완전히 끌 때:** 설정을 비우고 배포한 뒤 원본, DB의 정보, 스택 순서로 지웁니다. 되돌릴 수 없으며 모든 사용자의 첨부 파일이 사라집니다. 버킷에 파일이 남아 있으면 S3가 버킷 삭제를 거부해 스택 삭제가 실패합니다.
+
+```bash
+# 관리 권한이 있는 로컬 셸
+aws s3 rm "s3://$bucket" --recursive
+```
+
+```bash
+# EC2의 /opt/hearts
+sudo docker compose --profile db exec -T db psql -X -U agent -d agent -v ON_ERROR_STOP=1 \
+  -c "DELETE FROM runtime.store WHERE prefix LIKE 'files\_v1.%'"
+```
+
+```bash
+# 관리 권한이 있는 로컬 셸
+aws cloudformation delete-stack --stack-name hearts-dev-files
+aws cloudformation wait stack-delete-complete --stack-name hearts-dev-files
+```
+
+Nginx의 업로드 블록은 마지막에 지웁니다. 남겨 두어도 업로드는 404입니다.
+
 ### 공용 서버의 진단 로그 전송
 
 [저장소를 분리한 이유와 전송 범위](run-logging.md#저장소를-분리한-이유) · [개인정보와 삭제](privacy.md#실행-로그)
@@ -667,6 +777,7 @@ DEPLOY_LOCK acquired wait_s=7 rc=0
 | --- | --- |
 | `playground_mode` | 서버 모드가 `off` 또는 `shared`인지 확인합니다. |
 | `phone_config` | `.env`의 `KAT_API_KEY`, `KAT_RESULT_URL`, `KAT_RESULT_SECRET`, `HEARTS_KAT_CONFIRM_NUMBERS` 형식을 확인합니다. 번호 목록 끝에 남은 쉼표도 오류입니다. 비워 둔 값은 통과합니다. |
+| `files_config` | `HEARTS_FILES_BUCKET`에 버킷 이름만 적었는지, `HEARTS_FILES_DIR`과 함께 설정하지 않았는지, `RUNTIME_DATABASE_URL`이 있는지 확인합니다. 비워 둔 값은 통과합니다. 버킷 접속과 권한은 확인하지 않습니다. |
 | `key_database` | API 전용 계정으로 `developer_keys`의 필수 열을 조회하고 `last_used_at`을 갱신할 수 있어야 합니다. 검사 대상은 0행입니다. |
 | `booking_database` | 실행 DB 주소, [마이그레이션](../migrations/README.md)과 6개 표의 조회·추가·수정·삭제 권한을 확인합니다. |
 | `budget_config` | 일일 한도 설정과 원장의 절대 경로를 확인합니다. |
