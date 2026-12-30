@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time, timedelta
 from enum import StrEnum
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel, Field, model_validator
@@ -307,6 +307,8 @@ class Decision:
     held: tuple[Overlap, ...] = ()
     # LLM의 답을 쓰지 못한 이유. 있으면 코드가 확실하게 찾은 것만 알린다.
     unknown: UnknownReason | None = None
+    # 이름은 다르지만 LLM이 그 예약을 적어 둔 것이라고 답한 일정의 제목.
+    own: str | None = None
 
     @property
     def tell(self) -> bool:
@@ -348,10 +350,19 @@ async def decide(
         (overlap, _clashes(overlap, facts.starts_at, reading.minutes, answers.get(number)))
         for number, overlap in enumerate(doubtful, 1)
     ]
+    # 시작하는 때까지 같은 일정이 하나뿐일 때만 그 예약으로 본다.
+    own = [
+        overlap.title
+        for number, overlap in enumerate(doubtful, 1)
+        if overlap.window.start == facts.starts_at
+        and number in answers
+        and answers[number].same is Answer.YES
+    ]
     return Decision(
         sure + tuple(overlap for overlap, clash in clashes if clash is Answer.YES),
         findings.deadline,
         held=tuple(overlap for overlap, clash in clashes if clash is Answer.UNSURE),
+        own=own[0] if len(own) == 1 else None,
     )
 
 
@@ -465,6 +476,10 @@ class Proposals:
                 # 겹치는지 묻지 못했을 뿐이다. 알릴 것이 없는 것과 다르다.
                 raise Unanswered
             return None
+        if decision.own and decision.overlaps:
+            # 문자마다 부르는 이름이 달라도 한 예약으로 잇게, 사용자가 적어 둔 이름으로 제안한다. 마감만 알릴
+            # 때는 글의 이름을 쓴다. 서류 마감을 "병원 방문이 19시까지예요"라고 하면 틀린 말이다.
+            facts = facts.model_copy(update={"subject": decision.own[:MAX_TITLE]})
         return await self._offer(event, facts, decision)
 
     def review_at(self, facts: NotificationFacts, first_slot: datetime) -> datetime | None:
@@ -679,7 +694,6 @@ class Proposals:
 
         LLM도 모르면 다른 일로 본다. 한 번 더 알리는 것이 놓치는 것보다 낫다.
         """
-        subject = draft.source.facts.subject
         problems: dict[UUID, list[ProposalRecord]] = {}
         for record in related:
             if record.source:
@@ -692,7 +706,7 @@ class Proposals:
         named = [
             records
             for records in problems.values()
-            if any(same_name(record.source.facts.subject, subject) for record in records)
+            if any(_named_alike(record, draft) for record in records)
         ]
         if named or not problems:
             return [record for records in named for record in records]
@@ -716,10 +730,11 @@ def _same_plan(record: ProposalRecord, draft: ProposalRecord) -> bool:
     """
     if record.source is None:
         return False
+    # 문의처를 더한 접수의 번호는 앞 제안과 일정의 번호로 만든다. 그사이 일정의 이름을 고쳤어도 이어진다.
+    if draft.saved.event_id == uuid5(record.saved.proposal.proposal_id, draft.source.resource_id):
+        return True
     if record.source.resource_id == str(record.saved.event_id):
-        return _same_time(record, draft) and same_name(
-            record.source.facts.subject, draft.source.facts.subject
-        )
+        return _same_time(record, draft) and _named_alike(record, draft)
     if record.saved.conflict != draft.saved.conflict:
         return False
     return _same_entry(record, draft) or _done_deadline(record, draft)
@@ -731,6 +746,15 @@ def _same_entry(record: ProposalRecord, draft: ProposalRecord) -> bool:
     return record.source is not None and all(
         getattr(record.source, name) == getattr(draft.source, name) for name in names
     )
+
+
+def _named_alike(a: ProposalRecord, b: ProposalRecord) -> bool:
+    """두 제안의 이름이 통하는가. 일정의 이름으로 제안했어도 문자가 부른 이름까지 견준다.
+
+    그래야 같은 말로 또 온 문자를, 모델에 묻지 않고 같은 일로 본다.
+    """
+    names = [(one.source.facts.subject, one.called or one.source.facts.subject) for one in (a, b)]
+    return any(same_name(x, y) for x in names[0] for y in names[1])
 
 
 def _same_time(a: ProposalRecord, b: ProposalRecord) -> bool:
@@ -804,6 +828,7 @@ def _draft(
         reoffer_until=about,
         # 그날 늦게 끝난 전화의 결과도 원래 제안과 대조할 수 있어야 한다.
         reference_until=datetime.combine(last_day + timedelta(days=1), time(), USER_TIMEZONE),
+        called=event.payload["subject"],
     )
 
 
