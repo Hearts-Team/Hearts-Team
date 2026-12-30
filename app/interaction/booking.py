@@ -60,7 +60,7 @@ from app.memory.idempotency import PersistentOperationStore
 from app.memory.personalization import appointment_hour
 from app.memory.store import MemoryStore
 from app.proactivity.booking_store import BookingStore, Periods, Receipt
-from app.proactivity.reasoning import Proposals, _last_moment
+from app.proactivity.reasoning import Proposals, Unanswered, _last_moment
 from app.proactivity.state import _same_deadline, same_name
 from app.proactivity.store import OutdatedRequest
 from app.runtime.check_delivery import DeliveryProviders
@@ -655,7 +655,15 @@ class Booking:
         )
         return ProposalView(**proposal.model_dump(), checkup_eligible=available)
 
-    async def complete(self, owner: Scope, proposal_id: UUID, body: ProposalInquiry) -> Proposal:
+    async def complete(
+        self,
+        owner: Scope,
+        proposal_id: UUID,
+        body: ProposalInquiry,
+        *,
+        usage_key_id: UUID | None = None,
+        log_key_id: UUID | None = None,
+    ) -> Proposal:
         """사용자가 확인한 문의처로 본인 일정을 등록하고, 문의할 수 있는 새 제안으로 바꾼다.
 
         새 제안은 앞의 제안과 같은 일로 이어진다. 유효하거나 맡긴 동안에는 다른 문자가 알려도 또 제안하지
@@ -679,7 +687,8 @@ class Booking:
             if saved.digest != digest:
                 raise HTTPException(409, "이미 다른 문의처를 등록했습니다.")
             if saved.review_at:
-                await self._evaluate(owner, saved, announce=False)
+                with using(self._usage(usage_key_id, log_key_id)):
+                    await self._evaluate(owner, saved, announce=False)
             rows = await asyncio.to_thread(self.store.sources, owner, (saved.event_id,))
             if not rows:
                 # 끝나는 시각을 알고 보니 겹치지 않는다. 나중에 정말 겹치면 다시 알린다.
@@ -739,6 +748,7 @@ class Booking:
         # 이어진다. 해결된 것은 아니어서, 문의를 끝내지 않고 희망 시간이 지나면 다시 도울 수 있다.
         # 여기서 닫으면 저장하다 중단돼도 뒤에서 이어 간다. 알림의 접수에는 맞는 제안이 없다.
         await asyncio.to_thread(self.store.expire_proposal, owner, receipt.notification_id)
+        before = await asyncio.to_thread(self.store.get_proposal, owner, receipt.notification_id)
         original = receipt.periods.original
         try:
             item, events = await agenda.context(
@@ -792,7 +802,11 @@ class Booking:
                 periods = receipt.periods.model_copy(update={"windows": slots})
                 if await asyncio.to_thread(self.store.prepare_offer, owner, receipt, periods):
                     await self.proposals.evaluate_calendar(
-                        event, calendar, until=slots[0].start, announce=announce
+                        event,
+                        calendar,
+                        until=slots[0].start,
+                        announce=announce,
+                        answered=before and before.conflict,
                     )
                     self.outbox.changed.set()
         await asyncio.to_thread(self.store.reviewed, owner, receipt, next_time)
@@ -920,14 +934,12 @@ class Booking:
         return tracker
 
     async def _evaluate_soon(self, owner: Scope, receipt: Receipt) -> None:
-        """글에서 뽑은 일은 저장했으므로, 판단이 늦거나 실패해도 접수는 성공이다. 뒤에서 다시 본다."""
-        if receipt.periods.windows:
-            return await self._evaluate(owner, receipt)
+        """접수는 저장했으므로 판단이 늦거나 실패해도 성공이다. 뒤에서 다시 본다."""
         try:
             async with asyncio.timeout(_JUDGE_TIMEOUT):
                 await self._evaluate(owner, receipt)
         except _REVIEW_ERRORS:
-            logger.warning("알림에서 읽은 일의 판단을 뒤로 미뤘습니다.")
+            logger.warning("접수한 알림의 판단을 뒤로 미뤘습니다.")
 
     async def review_due(self):
         # 조회하는 사이 또 고친 것은 다음 차례에 본다.
@@ -948,10 +960,11 @@ class Booking:
                         continue
                     with using(self._usage()):
                         await self._evaluate(owner, receipt)
-            except _REVIEW_ERRORS:
+            except _REVIEW_ERRORS as exc:
                 logger.warning("예약 제안 재확인을 연기했습니다.")
-                # 글에서 읽은 일은 모델에 다시 물어야 한다. 장애가 이어질 때 자주 묻지 않는다.
-                wait = timedelta(minutes=1 if receipt.periods.windows else 10)
+                # 모델에 다시 물어야 하는 일이다. 장애가 이어질 때 자주 묻지 않는다.
+                asks = isinstance(exc, Unanswered) or not receipt.periods.windows
+                wait = timedelta(minutes=10 if asks else 1)
                 await asyncio.to_thread(self.store.reviewed, owner, receipt, now() + wait)
 
     def entry_changed(self, owner: Scope) -> None:
@@ -1144,4 +1157,10 @@ async def get(request: Request, booking: Service, proposal_id: UUID) -> Proposal
 async def complete(
     request: Request, booking: Service, proposal_id: UUID, body: ProposalInquiry
 ) -> Proposal:
-    return await booking.complete(request.state.scope, proposal_id, body)
+    return await booking.complete(
+        request.state.scope,
+        proposal_id,
+        body,
+        usage_key_id=getattr(request.state, "usage_key_id", None),
+        log_key_id=getattr(request.state, "log_key_id", None),
+    )
