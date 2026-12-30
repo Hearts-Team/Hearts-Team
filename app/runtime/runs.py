@@ -115,7 +115,14 @@ from .proposal_source import ResolvedProblem
 from .routing import calculate, greeting_reply
 from .state import Mode, RunProgress
 from .trace import RunTrace
-from .venue_tools import CHOICE_RULES, NEXT_VISIT_RULES, VenueTools, event_ref, review_choice
+from .venue_tools import (
+    CALENDAR_RULES,
+    CHOICE_RULES,
+    NEXT_VISIT_RULES,
+    VenueTools,
+    event_ref,
+    review_choice,
+)
 from .venue_tools import RULES as VENUE_RULES
 
 if TYPE_CHECKING:
@@ -1550,13 +1557,7 @@ class Run:
                     "반영해 제안하고 다음 대화에서 이어간다. 새 방문을 임의로 추가하지 않는다."
                 )
             else:
-                rules.extend((CHOICE_RULES, NEXT_VISIT_RULES))
-                rules.append(
-                    "사용자가 기기 일정 저장을 원하면 장부에서 확인한 예약 번호로 "
-                    "prepare_venue_calendar 미리보기를 요청한다. 알림은 요청이 있을 때만 "
-                    "요청 시각 기준으로 계산해 한국 시간대가 있는 remind_at으로 전달한다. "
-                    "저장과 알림 등록은 사용자가 기기에서 별도 승인하고 확인한다."
-                )
+                rules.extend((CHOICE_RULES, NEXT_VISIT_RULES, CALENDAR_RULES))
             if self.venues.previous:
                 ref = event_ref(self.venues.previous)
                 rules.append(
@@ -1636,15 +1637,23 @@ class Run:
         # 빈 목록과 조회 실패도 같은 검색의 최종 상태다. 결과를 받기 전에 중단된 요청은 이어 간다.
         return self.search is not None and self.search.status != "searching"
 
-    def _search_answer_rules(self) -> str | None:
-        if not self._search_finished():
-            return None
-        style = (
-            web_search.TEXT_ANSWER_RULES
-            if self.voice_character is None
-            else web_search.VOICE_ANSWER_RULES
-        )
-        return f"{web_search.ANSWER_RULES}\n{style}"
+    def _answer_rules(self) -> str | None:
+        rules = []
+        if self._search_finished():
+            style = (
+                web_search.TEXT_ANSWER_RULES
+                if self.voice_character is None
+                else web_search.VOICE_ANSWER_RULES
+            )
+            rules.append(f"{web_search.ANSWER_RULES}\n{style}")
+        if self.venues and not self.chat_only and self.venues.receipt and not self.venues.draft:
+            rules.append(
+                "직전 예약 결과에 calendar_offer가 있고 방문 계획이 완성되었다면 답변 전에 "
+                "prepare_venue_calendar를 한 번 호출한다. event_ref는 그대로 사용하고 "
+                "reservation_ids와 remind_at은 null로 두면 전체와 요청한 알림만 반영된다. "
+                "거절·보류한 경우 생략하고, 이미 시도했다면 반복하지 않는다."
+            )
+        return "\n".join(rules) or None
 
     async def _unsafe_checkpoint(self) -> str | None:
         """지운 기억의 글이 저장된 대화에 남았을 수 있으면 이어 가지 않는 이유를 반환한다.
@@ -2009,7 +2018,7 @@ class Run:
                 model,
                 tools=tools,
                 routes=self.routes,
-                answer_rules=self._search_answer_rules if self.check is None else None,
+                answer_rules=self._answer_rules if self.check is None else None,
                 choice_review=review_choice if self.venues and not self.chat_only else None,
                 memory=memory,
                 checkpointer=self.storage.saver,

@@ -243,7 +243,7 @@ Android는 첫 답에 하루 10C를 지급합니다. 어떤 문항이든 이유�
 
 ### 기억으로 만든 제안
 
-[매장 자료](date-course.md)를 준비해도 일반 제안과 같은 응답 및 수락 API를 씁니다. 이때 답 저장 시점이 직전 확인과 겹쳐 대기 중이면 `retry_after_seconds`(1~60초)가 추가됩니다. Android는 해당 시간 뒤 한 번 더 조회합니다. 실행 결과에는 예약이 확인되면 `venue_follow_up`, 모델이 기기 저장 미리보기를 요청하면 `venue_calendar`가 올 수 있습니다. 둘 다 선택 필드입니다.
+[매장 자료](date-course.md)를 준비해도 일반 제안과 같은 응답 및 수락 API를 씁니다. 이때 답 저장 시점이 직전 확인과 겹쳐 대기 중이면 `retry_after_seconds`(1~60초)가 추가됩니다. Android는 해당 시간 뒤 한 번 더 조회합니다. 실행 결과에는 예약을 이어갈 때 `venue_follow_up`, 모델이 기기 저장 미리보기를 준비하면 `venue_calendar`가 올 수 있습니다. 둘 다 선택 필드입니다. 후속 예약을 승인한 실행 자체에 [전체 미리보기](date-course.md#전용-화면이-있는-앱의-사용-경로)가 포함될 수 있습니다. `remind_at`이 null이면 알림 없이 제안하며 저장 전 같은 실행의 `GET /runs/{run_id}/venue-calendar`로 대조합니다.
 
 사용자가 부탁하기 전에 도울 일을 제안합니다. `GET /config`의 `memory.proposals`가 참일 때 사용합니다. 알림에서 시작하는 [예약 제안](notification-contracts.md)(`/api/proposals`)과는 규격과 저장소가 다릅니다. API 키로 호출할 때는 경로 앞에 `/api`를 붙입니다.
 

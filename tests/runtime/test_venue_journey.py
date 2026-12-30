@@ -16,7 +16,7 @@ from tests.memory.lab.test_daily_answers import REASONS, body, send
 from .api_helpers import issue, local_client, shared_client, wait_for_run
 from .openai_helpers import message, response
 from .test_memory_proposals import NONE, offer, proposals
-from .test_venue_tools import DATA, outputs, reserve, seed, start, tool
+from .test_venue_tools import DATA, outputs, reserve, seed, tool
 from .test_venue_tools import event as event
 
 
@@ -99,9 +99,9 @@ def test_short_appointment_considers_visit_evidence_before_any_chat(event, api, 
         assert not replies and not client.get(DATA).json()["reservations"]
 
 
-@pytest.mark.parametrize("hour,minute,following", [(12, 30, 14), (13, 0, 15)])
+@pytest.mark.parametrize("hour,minute,following,alert", [(12, 30, 14, False), (13, 0, 15, True)])
 def test_daily_dinner_choice_to_two_approved_visits_and_calendar(
-    event, api, use_calendar, hour, minute, following, proxy, engine
+    event, api, use_calendar, hour, minute, following, alert, proxy, engine
 ):
     event = event.model_copy(update={"title": "데이트 · 둘이 점심 한 시간"})
     use_calendar(event)
@@ -193,6 +193,11 @@ def test_daily_dinner_choice_to_two_approved_visits_and_calendar(
 
         # APK는 일반 채팅보다 먼저 기기 작업인지 묻는다. 이 요청에는 이전 실행 ID가 없다.
         reply = "두 시간으로 해줘."
+        tomorrow = datetime.now(SEOUL).date() + timedelta(days=1)
+        reminder = None
+        if alert:
+            reply += " 내일 오전 9시에 알려 줘."
+            reminder = datetime.combine(tomorrow, time(9), SEOUL).isoformat()
         replies.append(
             tool(
                 "RouteChoice",
@@ -221,11 +226,24 @@ def test_daily_dinner_choice_to_two_approved_visits_and_calendar(
             ("corner", following, 2, 120),
             lunch["run_id"],
             goal=reply,
+            calendar_request=reminder,
+            preview={"reservation_ids": None, "remind_at": None},
+            expect_calendar=True,
+            answer="예약했어요. 캘린더에 저장할 내용을 확인해 주세요.",
         )
         context = json.dumps(sent[follow_up]["input"], ensure_ascii=False)
         assert label in context and event_ref(ref) in context and "두 시간으로 해줘." in context
         assert choice.request not in context and suggestion not in context
-        assert "next_visits" not in json.loads(outputs(sent[-1])[-1])["data"]
+        assert f"내일은 {tomorrow}" in context
+        assert "추가 채팅을 기다리지 말고" in context
+        receipt = json.loads(outputs(sent[-2])[-1])["data"]
+        assert "next_visits" not in receipt
+        assert "답변 전에 prepare_venue_calendar" in json.dumps(
+            sent[-2]["input"], ensure_ascii=False
+        )
+        assert "답변 전에 prepare_venue_calendar" not in json.dumps(
+            sent[-1]["input"], ensure_ascii=False
+        )
         offers = json.loads(outputs(sent[-1])[1])["choices"]
         nearby = [item for item in offers if item["merchant_id"] == "corner"]
         assert nearby and all(item["walk_minutes"] == 5 for item in nearby)
@@ -240,31 +258,18 @@ def test_daily_dinner_choice_to_two_approved_visits_and_calendar(
         assert second["starts_at"] == event.window.start.replace(hour=following).isoformat()
         assert second["ends_at"] == event.window.start.replace(hour=following + 2).isoformat()
 
-        # D5. 내일은 요청일 기준이다. 기기에서 저장하기 직전에 두 확정 건을 다시 읽는다.
-        tomorrow = datetime.now(SEOUL).date() + timedelta(days=1)
-        reminder = datetime.combine(tomorrow, time(9), SEOUL).isoformat()
-        replies.extend(
-            [
-                tool("Extraction", remember=[], forget=[], asked=False),
-                tool("venue_reservations", event_ref=event_ref(ref)),
-                tool(
-                    "prepare_venue_calendar",
-                    event_ref=event_ref(ref),
-                    reservation_ids=[row["reservation_id"] for row in rows],
-                    remind_at=reminder,
-                ),
-                response(message("캘린더에 저장할 내용을 확인해 주세요.")),
-            ]
-        )
-        path = start(client, "두 예약을 캘린더에 넣고 내일 오전 9시에 알려 줘.", games["run_id"])
-        done = wait_for_run(client, path, "completed", timeout=10)
-        context = json.dumps(sent[-3]["input"], ensure_ascii=False)
-        assert event_ref(ref) in context and f"내일은 {tomorrow}" in context
-        reservations, preview = map(json.loads, outputs(sent[-1]))
-        assert [r["reservation_id"] for r in reservations] == [r["reservation_id"] for r in rows]
+        # D5. 별도 POST /runs 없이 두 번째 승인 실행에서 준비한 미리보기를 재조회한다.
+        path = "/runs/" + games["run_id"]
+        assert receipt["calendar_offer"] == {
+            "event_ref": event_ref(ref),
+            "reservation_ids": [row["reservation_id"] for row in rows],
+            "remind_at": reminder,
+        }
+        preview = json.loads(outputs(sent[-1])[-1])
+        reservations = [{k: v for k, v in row.items() if k != "operation_id"} for row in rows]
         assert preview == {"preview": reservations, "remind_at": reminder, "saved": False}
         plan = {"round_id": str(ref.round_id), "reservations": rows, "remind_at": reminder}
-        assert done["venue_calendar"] == plan
+        assert games["venue_calendar"] == plan
         assert client.get(path + "/venue-resume").json()["stage"] == "calendar"
         assert client.get(path + "/venue-calendar").raise_for_status().json() == plan
         assert not replies

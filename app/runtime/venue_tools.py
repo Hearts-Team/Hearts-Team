@@ -30,13 +30,23 @@ from app.contracts.agenda import AgendaEntry
 from app.contracts.interfaces import ActionConflict, Arguments, ToolSpec
 from app.contracts.operations import ResourceReadError
 from app.integration.notice_times import SEOUL
-from app.integration.venues import Book, CalendarPlan, Changed, Ledger, Offer, Reservation, Source
+from app.integration.venues import (
+    Book,
+    CalendarPlan,
+    CalendarRequest,
+    Changed,
+    Ledger,
+    Offer,
+    Reservation,
+    Source,
+)
 
 from .previews import RunPreviews
 from .state import AgentState
 from .venue_agenda import agenda_spec
 
 CHAT_ACTIONS = {"remember_preference", "reserve_venue", "save_venue_schedule"}
+BOOK_ERRORS = (Changed, ResourceReadError, DatabaseError, TimeoutError, ConnectionError)
 
 CAPABILITIES = {
     "visit_history": "시연 데이터의 결제처와 방문 횟수, 영업 정보를 조회한다.",
@@ -68,6 +78,17 @@ NEXT_VISIT_RULES = """reserve_venue가 성공하면 확정 내역부터 안내�
 첫 요청이 한 장소에 관한 것만으로 다음 활동까지 거절했다고 보지 않는다.
 명시적으로 한 곳만 원하거나 거절한 경우, 근거가 부족하거나 맞는 후보가 없으면 제안을 생략한다.
 제안은 예약이 아니다. 이때는 ask_user나 추가 승인을 요청하지 말고 다음 대화에서 이어간다."""
+
+CALENDAR_RULES = """예약할 때 사용자가 이 일정의 알림 시각을 직접 요청했다면 요청일 기준 한국
+시각(시간대 포함)으로 계산해 reserve_venue의 calendar_request에 넣는다. 예약 시각을 알림으로
+쓰지 않는다. 기기 저장 거절은 decline, 알림 없이 일정만 원하면 events_only, 언급이 없으면 null이다.
+첫 예약은 다음 방문 제안을 우선한다. 그 한 건을 바로 저장해 달라고 명시한 경우에만
+calendar_request에 events_only 또는 요청한 알림 시각을 넣고 성공 후 그 예약 번호로 미리보기를 준비한다.
+후속 예약 성공 결과에 calendar_offer가 있고 요청한 방문이 모두 확정됐으면 추가 채팅을 기다리지 말고
+지금 prepare_venue_calendar를 호출한다. 거절·보류하거나 예약이 더 남았으면 생략한다.
+알림은 명시한 유효한 요청만 반영한다. 저장 의향이나 알림 시간을 다시 묻지 않는다.
+별도 대화에서 기기 저장을 요청하면 장부에서 확인한 예약 번호와 요청한 remind_at만 사용한다.
+최종 답변에는 예약 결과와 미리보기 성공 여부를 구분한다. 저장과 알림 등록은 기기에서 별도 승인한다."""
 
 CHOICE_RULES = """장소를 정하는 제안을 수락했거나 매장 선택·예약을 원하면 venue_availability의
 purpose를 choose로 한다. 단순 정보 조회만 원하면 lookup이다. 매장과 시간을 직접 말해도
@@ -140,6 +161,13 @@ class _Reserve(Contract):
     slot_id: UUID
     offer: Annotated[Offer, InjectedToolArg]
     action: Annotated[Action, InjectedToolArg]
+
+
+class _DeviceReserve(_Reserve):
+    calendar_request: CalendarRequest | None = Field(
+        default=None,
+        description="명시한 알림 시각(ISO 8601), 저장 거절은 decline, 알림 제외는 events_only, 그 외 null",
+    )
 
 
 def event_ref(source: Source) -> str:
@@ -326,14 +354,30 @@ class VenueTools(Contract):
 
         @tool(response_format="content_and_artifact")
         async def prepare_venue_calendar(
-            event_ref: str, reservation_ids: list[UUID], remind_at: AwareDatetime | None = None
+            event_ref: str,
+            reservation_ids: list[UUID] | None = None,
+            remind_at: AwareDatetime | None = None,
         ) -> tuple[str, ToolOutcome]:
-            """확정된 예약 번호 목록으로 기기 저장 미리보기를 준비한다. 알림은 요청한 미래 시각(시간대 포함) 또는 null. 저장은 기기에서 승인한다."""
+            """기기 저장 미리보기. 직전 calendar_offer 전체는 예약 번호와 알림을 null로 두어도 된다.
+            별도 요청은 확정된 예약 번호 목록과 요청한 미래 알림 시각(시간대 포함) 또는 null을 쓴다.
+            """
             try:
                 source = self.events[event_ref]
                 ledger, _ = await book.current(source)
-                plan = ledger.plan(source, reservation_ids, remind_at, now())
-            except (KeyError, Changed, ResourceReadError):
+                at = now()
+                if self.receipt:
+                    ids, reminder = ledger.calendar_offer(source, run_id, mode, self.receipt, at)
+                    if reservation_ids is None and ids == [self.receipt.reservation_id]:
+                        return unavailable()
+                    if reservation_ids is not None and (
+                        len(reservation_ids) != len(ids) or set(reservation_ids) != set(ids)
+                    ):
+                        return unavailable()
+                    reservation_ids, remind_at = ids, reminder
+                if not reservation_ids:
+                    return unavailable()
+                plan = ledger.plan(source, reservation_ids, remind_at, at)
+            except (KeyError, *BOOK_ERRORS):
                 return unavailable()
             if self.draft and self.draft != plan:
                 return "이미 다른 미리보기가 준비되어 있습니다.", ToolOutcome.FAILED
@@ -395,8 +439,7 @@ class VenueTools(Contract):
             try:
                 ledger, event = await book.current(offer.source)
                 row = ledger.verified(offer, action.operation_id)
-                if self.chat_only:
-                    self.receipt = row
+                self.receipt = row
             except (Changed, ResourceReadError):
                 return ToolResult(operation_id=action.operation_id, outcome=ToolOutcome.UNKNOWN)
             data = describe(row)
@@ -409,12 +452,29 @@ class VenueTools(Contract):
                     visits = []
                 self._next_labels = tuple(visit["label"] for visit in visits)
                 data["next_visits"] = visits
+            elif not self.chat_only:
+                try:
+                    ids, reminder = ledger.calendar_offer(offer.source, run_id, mode, row, now())
+                except Changed:
+                    pass
+                else:
+                    data["calendar_offer"] = {
+                        "event_ref": event_ref(offer.source),
+                        "reservation_ids": [str(key) for key in ids],
+                        "remind_at": reminder.astimezone(SEOUL).isoformat() if reminder else None,
+                    }
             return ToolResult(
                 operation_id=action.operation_id, outcome=ToolOutcome.SUCCEEDED, data=data
             )
 
-        @tool(args_schema=_Reserve)
-        async def reserve_venue(slot_id: UUID, *, offer: Offer, action: Action) -> ToolResult:
+        @tool(args_schema=_Reserve if self.chat_only else _DeviceReserve)
+        async def reserve_venue(
+            slot_id: UUID,
+            *,
+            offer: Offer,
+            action: Action,
+            calendar_request: CalendarRequest | None = None,
+        ) -> ToolResult:
             """사용자가 선택한 slot_id 한 건의 승인을 요청하고 승인 후 시연 매장 장부에 등록해 재조회한다."""
             if (
                 action.scope != task.scope
@@ -425,7 +485,14 @@ class VenueTools(Contract):
                 raise ActionConflict("승인 범위가 다릅니다.")
             try:
                 await book.reserve(
-                    offer, action.operation_id, now, stopped, run_id=run_id, mode=mode
+                    offer,
+                    action.operation_id,
+                    now,
+                    stopped,
+                    run_id=run_id,
+                    mode=mode,
+                    previous_run_id=self.previous_run_id,
+                    calendar_request=calendar_request,
                 )
             except Changed:
                 return ToolResult(
@@ -459,7 +526,8 @@ class VenueTools(Contract):
         self, book: Book, approval: Approval | None, run_id: UUID, mode: str, now: datetime
     ) -> tuple[CalendarPlan | None, bool]:
         """도구가 실제로 만든 결과만 노출한다. 대화 내용이나 다음 도구를 결정하지 않는다."""
-        if self.draft and self.draft_source:
+        booking = approval and approval.action.tool_name == "reserve_venue"
+        if self.draft and self.draft_source and not booking:
             await book.remember(self.draft_source, run_id, mode, now, self.draft)
             return self.draft, False
         if not approval and not self.receipt and self.previous and self.previous_run_id:
@@ -469,10 +537,10 @@ class VenueTools(Contract):
                     await book.carry_over(
                         self.previous_run_id, run_id, self.previous, rows, mode, now
                     )
-                except (Changed, ResourceReadError, DatabaseError, TimeoutError, ConnectionError):
+                except BOOK_ERRORS:
                     return None, False
                 return None, True
-        if not approval or approval.action.tool_name != "reserve_venue":
+        if not booking:
             return None, bool(self.receipt)
         offer = self.match(approval.action)
         self.receipt = None
@@ -481,16 +549,37 @@ class VenueTools(Contract):
             if approval.status == ApprovalStatus.APPROVED:
                 try:
                     self.receipt = ledger.verified(offer, approval.action.operation_id)
-                    return None, True
                 except Changed:
                     if ledger.rows(offer.source) != offer.previous:
                         return None, False
+            if self.receipt:
+                if not self.draft or self.draft_source != offer.source:
+                    return None, True
+                try:
+                    await book.remember(
+                        offer.source, run_id, mode, now, self.draft, booking=self.receipt
+                    )
+                except (DatabaseError, TimeoutError, ConnectionError):
+                    # 쓰기 응답을 잃었으면 재실행하지 않고 기기에서 읽을 원본과 대조한다.
+                    saved = await book.restore(run_id, now)
+                    if (
+                        saved.source != offer.source
+                        or saved.mode != mode
+                        or saved.calendar != self.draft
+                    ):
+                        return None, True
+                return self.draft, False
             if offer.previous and ledger.rows(offer.source) == offer.previous:
-                await book.remember(offer.source, run_id, mode, now)
+                if self.previous_run_id and self.previous == offer.source:
+                    await book.carry_over(
+                        self.previous_run_id, run_id, offer.source, offer.previous, mode, now
+                    )
+                else:
+                    await book.remember(offer.source, run_id, mode, now)
                 return None, True
-        except (Changed, ResourceReadError, DatabaseError, TimeoutError, ConnectionError):
+        except (KeyError, *BOOK_ERRORS):
             # 이어가기 확인 실패로 이미 처리한 승인·거절 결과를 덮거나 다시 예약하지 않는다.
-            return None, False
+            return None, bool(self.receipt)
         return None, False
 
     def with_booking(self, message: str) -> str:
