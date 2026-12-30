@@ -409,6 +409,23 @@ def test_open_offer_outlives_another_call_nobody_answered(
             finish(client)
 
 
+def test_open_offer_still_asks_after_another_booking_took_the_time(proxy, kat, api, listed):
+    """다른 예약이 그 시간에 확정돼도 열린 승인 화면은 닫히지 않고, 시간 문의는 그대로 걸 수 있다."""
+    with shared_client(proxy) as client:
+        checkup = Visit(client, "건강검진", deadline=True, single=True)
+        lesson = Visit(client, owner=checkup.owner, single=True)
+        checkup.approve().raise_for_status()
+        checkup.dialled(kat)
+        assert checkup.report(kat) == 200
+        checkup.outcome("CONFIRMED")
+        lesson.still_open()
+        kat.state = "ACCEPTED"
+        lesson.approve("inquire_only").raise_for_status()
+        client.portal.call(until, lambda: len(kat.dials) == 2)
+        assert kat.dials[1]["inputs"]["objective"] == "예약 가능한 시간만 문의합니다."
+        _calling(client, lesson.path, lesson.owner)
+
+
 def test_cancelled_run_still_tells_what_the_call_confirmed(proxy, kat, api, listed, monkeypatch):
     with shared_client(proxy) as client:
         service = client.app.state.phone
