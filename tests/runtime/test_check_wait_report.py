@@ -8,11 +8,14 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from app.contracts.booking import CallEvidence
+from app.contracts.proactivity import HandoffKey
 from app.runtime import check_rechecks, checkpoint, runs
+from app.runtime.check_delivery import CheckDelivery
 from app.runtime.runs import MAX_ACTIVE, run_capacity
 from mocks.check_fixtures import enable_execution
 
 from .check_fakes import CheckExample
+from .check_helpers import delivery_for
 from .run_helpers import call, until
 from .test_check_acceptance import serve
 from .test_check_end_recovery import closed_result
@@ -215,6 +218,7 @@ def test_busy_readers_defer_the_original_call_without_spending_an_attempt(monkey
     case = Waiting(monkeypatch)
     scene = case.scene
     monkeypatch.setattr(check_rechecks, "_MAX_READS", 1)
+    provider = delivery_for(scene)
 
     async def scenario():
         async with case.serve(prepare("대기")) as (client, checks):
@@ -230,8 +234,17 @@ def test_busy_readers_defer_the_original_call_without_spending_an_attempt(monkey
                 first = await closed_result(checks, run)
                 assert first.booking_result.outcome == "UNKNOWN"
                 assert first.recheck.attempts == 0 and first.execution.phone.reads == 0
+                # 아직 읽지 못했을 뿐이다. 확인하지 못했다고 먼저 알리지 않는다.
+                delivery = CheckDelivery(checks, provider)
+                await delivery.drain_once()
+                provider.handoff.submit.assert_not_awaited()
             await checks.rechecks.drain_once()
             final = await closed_result(checks, run)
+            await delivery.drain_once()
+            key = HandoffKey(
+                kind="result", reference_id=run.id, result_version=final.result_version
+            )
+            assert provider.handoff.accepted == [(scene.scope, key)]
             assert final.booking_result.outcome == "CONFIRMED"
             assert final.booking_result.calendar == "failed"
             assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
