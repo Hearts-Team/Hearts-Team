@@ -248,6 +248,7 @@ def test_remote_check_only_reads_config_and_probes_without_a_secret(scope):
     config, callback = server.requests
     assert (config.method, str(config.url)) == ("GET", f"{SERVER}/api/config")
     assert config.headers["x-api-key"] == KEY
+    assert config.headers["x-hearts-platform"] == "android"
     # 전화 요청이 아니며 수신부가 결과로 받아들일 내용도 없다.
     assert (callback.method, str(callback.url), callback.content) == ("POST", CALLBACK, b"")
     assert not {"x-api-key", "authorization", "cookie"} & set(callback.headers)
@@ -395,6 +396,7 @@ def test_running_server_reads_the_same_source_for_that_account_only(scope, proxy
     owner = os.environ["HEARTS_DEMO_OWNER"]
     assert demo.account() == scope
     with shared_client(proxy) as client:
+        client.headers["X-Hearts-Platform"] = "android"
         me = {"X-API-Key": issue(client, owner)["api_key"]}
         other = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
         config = client.get("/api/config", headers=me).raise_for_status().json()

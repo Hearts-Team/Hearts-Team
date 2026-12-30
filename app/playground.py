@@ -1,11 +1,12 @@
 """로컬 개발과 팀 개발 서버가 같은 Playground 화면 및 실행 API를 사용한다."""
 
+import asyncio
 import os
 import re
 import secrets
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from functools import cache
+from functools import cache, partial
 from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Annotated
@@ -17,12 +18,14 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
+from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.contracts import Scope
+from app.contracts.files import FileSupport
 from app.contracts.interfaces import WidgetProvider
 from app.contracts.mobile_use import MobileConfig
 from app.core.config import (
@@ -42,9 +45,11 @@ from app.core.config import (
 )
 from app.core.database import key_database
 from app.core.developer_keys import (
+    KeyPeople,
     authenticate,
     install_key_management,
     install_team_usage,
+    owners_with,
     personal_usage,
     session_owner,
 )
@@ -52,12 +57,13 @@ from app.core.key_usage import usage_id
 from app.core.logging import log_key_id
 from app.core.playground_sessions import PlaygroundSessions
 from app.core.server_logging import protect_server_logs
-from app.developer_openapi import SCHEMA_PATH, Config, developer_schema
-from app.integration import google_login
+from app.developer_openapi import SCHEMA_PATH, developer_schema
+from app.developer_openapi import Config as ServerConfig
+from app.integration import gmail_connection, gmail_mail, google_login, social_login
 from app.integration.connectors import schedule
 from app.integration.connectors import search as search_provider
 from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
-from app.interaction import agenda, booking, inbox, phone, web_search
+from app.interaction import account, agenda, answer_reports, booking, inbox, phone, web_search
 from app.interaction.booking_partner import Partner
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_DESCRIPTION
@@ -67,7 +73,7 @@ from app.memory import conversation
 from app.memory.router import router as memory_router
 from app.proactivity.memory_proposals import MemoryProposals
 from app.proactivity.router import router as proposal_router
-from app.runtime import mobile
+from app.runtime import file_api, mobile
 from app.runtime.check_requests import CheckProviders
 from app.runtime.checkpoint import RuntimeStore
 from app.runtime.clarification import QUESTION_RULES, ask_user
@@ -78,6 +84,15 @@ from app.runtime.router import check_router, lifespan, mobile_router, router
 WEB = Path(__file__).with_name("web")
 SCOPES = UUID("7d0f5c1e-5a0b-4f0e-9b57-3c1d6d1f2a84")
 PUBLIC_ASSETS = {"/style.css", "/heart.svg", "/mascot.svg", "/login.js", "/playground.js"}
+
+# 공개 가입한 계정의 소유자 이름은 이 접두사로 시작한다.
+SIGNUP_PREFIXES = (google_login.PUBLIC_PREFIX, *social_login.PUBLIC_PREFIXES)
+
+
+class Config(ServerConfig):
+    attachments: FileSupport | None = Field(
+        default=None, description="채팅에 파일을 첨부할 수 있는 한도. null이면 보낼 수 없습니다."
+    )
 
 
 class WebConfig(Config):
@@ -114,6 +129,15 @@ def scope_for(kind: str, owner: str) -> Scope:
     return Scope(
         user_id=uuid5(SCOPES, f"user:{kind}:{owner}"),
         assistant_id=uuid5(SCOPES, f"assistant:{kind}:{owner}"),
+    )
+
+
+def is_signup(engine: Engine, scope: Scope) -> bool:
+    """공개 가입한 계정의 요청인지 확인한다. 재시작 전에 저장한 요청도 구분한다."""
+    return any(
+        scope.user_id == scope_for(kind, owner).user_id
+        for owner in owners_with(engine, SIGNUP_PREFIXES)
+        for kind in ("api", "session")
     )
 
 
@@ -155,28 +179,55 @@ def install_playground(
         app.post(RESULT_PATH, include_in_schema=False)(app.state.phone.receive)
     trusted = shared_access() if shared else None
     engine = key_database() if shared else None
+    app.state.person_of = KeyPeople(engine) if engine is not None else None
+    if app.state.phone and engine is not None:
+        app.state.phone.is_signup = partial(is_signup, engine)
     admin = os.getenv("DEVELOPER_KEYS_ADMIN", "").strip() if engine is not None else ""
     team_usage_key_id = os.getenv("HEARTS_TEAM_USAGE_KEY_ID", "").strip().lower()
     if engine is not None:
         install_team_usage(app, engine)
         if admin:
             install_key_management(app, engine)
+            app.include_router(answer_reports.admin)
 
         @app.exception_handler(SQLAlchemyError)
         async def database_error(request: Request, exc: SQLAlchemyError):
             return unavailable()
 
+    accounts = account.AccountAccess()
     google = google_login.GoogleLogin.from_env() if engine is not None else None
     if google is not None:
         app.include_router(
             google_login.login_router(google, engine, google_login.google_signing_key())
         )
 
+    social_paths = set()
+    if engine is not None:
+        for auth_router in social_login.configured(engine):
+            app.include_router(auth_router)
+            social_paths.update((auth_router.prefix, auth_router.prefix + "/nonce"))
+    app.state.gmail = gmail_connection.from_env() if engine is not None else None
+    app.state.gmail_mail = None
+    if engine is not None:
+        app.state.gmail_mail = gmail_mail.from_env(
+            app.state.gmail, google_login.google_signing_key()
+        )
+        gmail_mail.install_recent(app)
+    if app.state.gmail_mail:
+        app.post(gmail_mail.PUSH_PATH, include_in_schema=False)(gmail_mail.push)
+
     if not shared:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
 
     @app.exception_handler(RequestValidationError)
     async def private_input(request: Request, exc: RequestValidationError):
+        if request.url.path in ("/api/answer-reports", "/api/account"):
+            return JSONResponse({"detail": "요청 형식을 확인하세요."}, status_code=422)
+        if request.url.path.startswith("/api/auth/"):
+            return JSONResponse({"detail": "로그인 입력을 확인하세요."}, status_code=422)
+        if request.url.path == gmail_connection.PATH:
+            # 기본 응답에는 거절한 입력, 곧 인증 코드가 들어간다.
+            return JSONResponse({"detail": "Gmail 연결 요청을 확인하세요."}, status_code=422)
         if request.url.path.startswith("/api/runs/inbox"):
             return JSONResponse({"detail": "제안이나 사진의 형식을 확인하세요."}, status_code=422)
         if request.url.path.startswith(
@@ -185,6 +236,8 @@ def install_playground(
             return JSONResponse(
                 {"detail": "일정·알림·제안 또는 기기 입력을 확인하세요."}, status_code=422
             )
+        if request.url.path.startswith(file_api.UPLOAD_PATHS):
+            return JSONResponse({"detail": "첨부 파일의 번호를 확인하세요."}, status_code=422)
         if request.url.path.startswith(("/runs/memory", "/api/runs/memory")):
             # 기본 응답에는 사용자가 쓴 글이 들어간다.
             return JSONResponse(
@@ -205,6 +258,8 @@ def install_playground(
 
         if path == "/logout" and request.method == "POST":
             return sessions.logout(request)
+        if request.method == "POST" and path in social_paths:
+            return await call_next(request)
         if google is not None and path == google_login.PATH and request.method == "POST":
             # 키가 없는 앱이 키를 받는 경로다. Google ID 토큰은 경로 안에서 확인한다.
             return await call_next(request)
@@ -244,7 +299,17 @@ def install_playground(
             request.state.log_key_id = log_key_id(key_id)
             request.state.usage_key_id = usage_id(key_id)
             identity = ("session", owner)
-        return await authenticated(request, call_next, identity, session_key_id=key_id)
+        if identity[0] == "basic":
+            return await authenticated(request, call_next, identity, session_key_id=key_id)
+        closing = path == "/api/account" and request.method == "DELETE"
+        try:
+            with accounts.enter(identity[1], closing):
+                if closing:
+                    request.state.account_owner = identity[1]
+                    request.state.web_scope = scope_for("session", identity[1])
+                return await authenticated(request, call_next, identity, session_key_id=key_id)
+        except HTTPException as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
 
     async def authenticated(
         request: Request,
@@ -255,6 +320,7 @@ def install_playground(
     ):
         # 키 소유자와 Basic 관리자의 이름이 같아도 권한과 실행 기록은 분리한다.
         request.state.can_manage_keys = bool(admin) and identity == ("basic", admin)
+        request.state.can_view_metrics = not identity[1].startswith(SIGNUP_PREFIXES)
         request.state.web_session = identity[0] == "session"
         # 유효성을 확인한 로그인 키 하나만 허용한다. 같은 소유자의 다른 키에는 상속하지 않는다.
         request.state.can_view_team_usage = (
@@ -263,12 +329,26 @@ def install_playground(
             and str(session_key_id) == team_usage_key_id
         )
         request.state.scope = scope_for(*identity)
+        # 앱에서 연결한 Gmail은 API 소유 범위에 있다. 같은 키로 로그인한 웹 화면은 조회에만 쓴다.
+        request.state.app_scope = (
+            scope_for("api", identity[1]) if request.state.web_session else None
+        )
         path = request.url.path
+        # 첨부는 본문을 읽기 전에 알린 크기로 거절한다. 실제 크기는 라우터가 읽으면서 다시 확인한다.
+        if request.method == "POST" and path in file_api.UPLOAD_PATHS:
+            if refusal := file_api.refused_size(request):
+                status, detail = refusal
+                return JSONResponse({"detail": detail}, status_code=status)
+            return await call_next(request)
         mobile_body = request.method == "POST" and (
             path.endswith(("/mobile", "/steer", "/mobile-route", "/shopping-step"))
             or "x-mobile-token" in request.headers
         )
         inbox_body = request.method == "POST" and path.startswith("/api/runs/inbox/")
+        if path == "/api/answer-reports" and request.method == "POST":
+            length = request.headers.get("content-length", "")
+            if not length.isdecimal() or len(length) > 8 or int(length) > 104000:
+                return JSONResponse({"detail": "신고 크기를 확인하세요."}, status_code=413)
         if mobile_body or inbox_body:
             size = request.headers.get("content-length", "")
             limit = (64 if inbox_body else 48) * 1024
@@ -289,6 +369,13 @@ def install_playground(
             and request.method == "POST"
         ):
             # 이 단일 경로만 KAT 전용 인증을 거치며 일반 세션을 생성하지 않는다.
+            return await call_next(request)
+        if (
+            app.state.gmail_mail
+            and request.scope["path"] == gmail_mail.PUSH_PATH
+            and request.method == "POST"
+        ):
+            # Google이 서명한 토큰을 경로 안에서 확인한다.
             return await call_next(request)
         if shared and request.scope["path"] == "/health" and request.method == "GET":
             return await call_next(request)
@@ -359,10 +446,12 @@ def install_playground(
             "mobile_use": MobileConfig(
                 **mobile.SUPPORT.model_dump(),
                 routing=True,
-                vision=ModelRoutes.load(default_mode()).uses_openai(ModelRole.TOOL_SELECT),
+                vision=mobile.iphone_enabled()
+                and ModelRoutes.load(default_mode()).uses_openai(ModelRole.TOOL_SELECT),
             )
             if mobile.enabled(request)
             else None,
+            "attachments": file_api.support(request),
             "browser": {
                 "max_steps": MAX_BROWSER_STEPS,
                 "max_model_calls": MAX_BROWSER_MODEL_CALLS,
@@ -383,6 +472,7 @@ def install_playground(
         )(personal_usage)
     endpoints.include_router(memory_router)
     endpoints.include_router(proposal_router)
+    endpoints.include_router(file_api.router)
     endpoints.include_router(router)
 
     # 두 경로가 동일한 실행 개수 제한과 종료 처리를 공유한다.
@@ -399,6 +489,9 @@ def install_playground(
                     booked=state["booking"].store.taken if state["booking"] else None,
                 )
                 proposals.start()
+                if app.state.gmail_mail:
+                    watching = asyncio.create_task(app.state.gmail_mail.keep_watching())
+                    stack.callback(watching.cancel)
                 # 저장소와 사용량 원장을 닫기 전에 진행 중인 확인을 멈춘다.
                 stack.push_async_callback(proposals.close)
                 state = {**state, "memory_proposals": proposals}
@@ -429,6 +522,10 @@ def install_playground(
                             app.state.widget_provider = None
                             await provider.close()
         finally:
+            if app.state.gmail_mail:
+                await run_in_threadpool(app.state.gmail_mail.close)
+            if app.state.gmail is not None:
+                await run_in_threadpool(app.state.gmail.close)
             if engine is not None:
                 await run_in_threadpool(engine.dispose)
 
@@ -446,9 +543,12 @@ def install_playground(
                 503: {"description": "API 키 저장소 연결 실패"},
             },
         )
+        api.include_router(account.router)
+        api.include_router(answer_reports.router)
         api.include_router(mobile_router)
         api.get("/config", response_model=Config, tags=["설정"], summary="서버 설정 조회")(config)
         api.include_router(agenda.router)
+        api.include_router(gmail_connection.router)
         app.state.widget_provider = widget_provider
         api.include_router(widget_router)
         api.include_router(inbox.router)

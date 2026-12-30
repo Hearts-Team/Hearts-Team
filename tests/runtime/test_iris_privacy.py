@@ -1,0 +1,108 @@
+"""실명과 실제 대화 없이 인증·격리·원자적 삭제를 검증한다."""
+
+import os
+from uuid import uuid4
+
+import psycopg
+import pytest
+from sqlalchemy import create_engine
+
+from app.core.developer_keys import issue
+from app.playground import scope_for
+
+from .api_helpers import login, shared_client, web
+
+REPORT = "/api/answer-reports"
+ADMIN = "/developer/answer-reports"
+DELETE = "/api/account"
+CONFIRM = {"X-Confirm-Deletion": "delete"}
+
+
+def key(value):
+    return {"X-API-Key": value.api_key}
+
+
+def body():
+    return dict(message_id=str(uuid4()), reason="unsafe", answer="synthetic sample", details="test")
+
+
+def test_private_routes(proxy, engine):
+    access = key(issue(engine, "google:" + "b" * 64))
+    team = key(issue(engine, "example"))
+    with shared_client(proxy) as client:
+        assert client.post(REPORT, json=body()).status_code == 401
+        assert client.delete(DELETE, headers=CONFIRM).status_code == 401
+        assert client.delete(DELETE, headers=access).status_code == 422
+        assert client.delete(DELETE, headers=team | CONFIRM).status_code == 403
+        assert client.get(ADMIN, headers=web("dev2")).status_code == 403
+        for invalid in [
+            {"reason": "bad"},
+            {"details": "a" * 501},
+            {"answer": "  "},
+            {"owner": "fake"},
+        ]:
+            r = client.post(REPORT, headers=access, json=body() | invalid)
+            assert r.status_code == 422 and "synthetic sample" not in r.text
+        assert client.post(REPORT, headers=access, json=body()).status_code == 503
+        assert client.delete(DELETE, headers=access | CONFIRM).status_code == 503
+        assert client.get("/api/config", headers=access).status_code == 200
+
+
+@pytest.mark.skipif(
+    not os.getenv("IRIS_DISPOSABLE_PG"), reason="전용 빈 DB에서 마이그레이션 후 실행"
+)
+def test_erasure_and_reports(proxy, monkeypatch):
+    url = os.environ["IRIS_DISPOSABLE_PG"]
+    assert "host=/" in url
+    monkeypatch.setenv("RUNTIME_DATABASE_URL", url)
+    dsn = url.replace("postgresql:", "postgresql+psycopg:")
+    monkeypatch.setenv("DEVELOPER_KEYS_DATABASE_URL", dsn)
+    db = create_engine(dsn)
+    one = "apple:" + uuid4().hex + uuid4().hex
+    two = "kakao:" + uuid4().hex + uuid4().hex
+    a, b, other = issue(db, one), issue(db, one), issue(db, two)
+    message = body()
+    with shared_client(proxy) as client:
+        login(client, {"api_key": b.api_key})
+        first = client.post(REPORT, headers=key(a), json=message)
+        assert first.status_code == 200, first.text
+        assert client.post(REPORT, headers=key(b), json=message).json() == first.json()
+        assert (
+            client.post(REPORT, headers=key(a), json=message | {"reason": "privacy"}).status_code
+            == 409
+        )
+        second = client.post(REPORT, headers=key(other), json=message)
+        assert second.status_code == 200 and second.json() != first.json()
+    with shared_client(proxy) as client, psycopg.connect(url, autocommit=True) as conn:
+        login(client, {"api_key": b.api_key})
+        rows = client.get(ADMIN, headers=web()).json()
+        assert len(rows) == 2 and "user_id" not in rows[0]
+        assert (
+            client.delete(ADMIN + "/" + first.json()["report_id"], headers=web("dev2")).status_code
+            == 403
+        )
+        for person in (one, two):
+            for kind in ("api", "session"):
+                scope = scope_for(kind, person)
+                prefix = f"memories.{scope.user_id}.{scope.assistant_id}.none"
+                conn.execute(
+                    "insert into runtime.store(prefix,key,value) values(%s,'fake-private','{}')",
+                    (prefix,),
+                )
+        assert not conn.execute("select public.erase_iris_keys(%s,'wrong')", (two,)).fetchone()[0]
+        assert client.delete(DELETE, headers=key(a) | CONFIRM).status_code == 204
+        assert client.get("/api/config", headers=key(a)).status_code == 401
+        assert client.get("/api/config", headers=key(b)).status_code == 401
+        assert client.get("/config").status_code == 401
+        assert client.get("/api/config", headers=key(other)).status_code == 200
+        assert conn.execute(
+            "select count(*) from runtime.store where key='fake-private'"
+        ).fetchone() == (2,)
+        rows = client.get(ADMIN, headers=web()).json()
+        assert [r["report_id"] for r in rows] == [second.json()["report_id"]]
+        assert client.delete(ADMIN + "/" + rows[0]["report_id"], headers=web()).status_code == 204
+        assert client.get(ADMIN, headers=web()).json() == []
+        assert client.delete(DELETE, headers=key(other) | CONFIRM).status_code == 204
+        assert conn.execute(
+            "select count(*) from runtime.store where key='fake-private'"
+        ).fetchone() == (0,)

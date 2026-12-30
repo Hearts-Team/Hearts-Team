@@ -16,9 +16,14 @@ CLIENT_HEADERS = {
     b"content-type",
     b"last-event-id",
     b"origin",
+    # 서버가 Android 앱인지 구분할 때 쓴다. nginx도 그대로 넘긴다.
+    b"user-agent",
     b"x-api-key",
     b"x-calendar-access-token",
+    b"x-file-id",
+    b"x-file-name",
     b"x-hearts-booking-view",
+    b"x-hearts-platform",
     b"x-mobile-token",
 }
 
@@ -66,7 +71,7 @@ class PhoneProxy:
         if (
             method not in {"GET", "POST", "PUT", "DELETE"}
             or (path not in self.exact and not self.api.fullmatch(path))
-            or (path == "/api/auth/google" and method != "POST")
+            or (path.startswith("/api/auth/") and method != "POST")
             or (path == "/health" and method != "GET")
         ):
             return await Response(status_code=404)(scope, receive, send)
@@ -74,7 +79,8 @@ class PhoneProxy:
             (name.lower(), value)
             for name, value in scope["headers"]
             if name.lower() in CLIENT_HEADERS
-            and not (path in self.exact and name.lower() == b"x-api-key")
+            # 로그인 전의 경로에는 nginx처럼 키를 넘기지 않는다.
+            and not (path.startswith(("/api/auth/", "/health")) and name.lower() == b"x-api-key")
         ]
         # ASGI의 send와 receive를 그대로 넘겨 SSE 청크와 연결 해제를 지연시키지 않는다.
         trusted = scope | {"headers": forwarded + self.trusted, "scheme": "https"}

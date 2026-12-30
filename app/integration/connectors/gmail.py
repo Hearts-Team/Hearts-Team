@@ -82,19 +82,43 @@ class GmailApi:
         self._http = http or httpx.Client(timeout=30)
 
     def _get(self, path: str, params: dict | list | None = None) -> dict:
+        return self._send("GET", path, params=params).json()
+
+    def _send(self, method: str, path: str, **content) -> httpx.Response:
         try:
-            response = self._http.get(
+            response = self._http.request(
+                method,
                 f"{API}/{path}",
-                params=params,
+                **content,
                 headers={"Authorization": f"Bearer {self._access_token()}"},
             )
         except httpx.HTTPError:
             raise GmailError("Gmail에 연결하지 못했습니다.") from None
         if response.status_code == 404:
             raise LookupError(path)
-        if response.status_code != 200:
+        if not response.is_success:
             raise GmailError(f"Gmail 요청이 실패했습니다 (HTTP {response.status_code}).")
-        return response.json()
+        return response
+
+    def profile(self) -> tuple[str, int]:
+        """연결한 메일 주소와 현재 이력 번호."""
+        data = self._get("profile")
+        return data["emailAddress"], int(data["historyId"])
+
+    def watch(self, topic: str) -> None:
+        """받은편지함이 바뀌면 topic으로 신호를 보내게 한다. 7일 안에 다시 불러야 이어진다."""
+        self._send(
+            "POST",
+            "watch",
+            json={
+                "topicName": topic,
+                "labelIds": ["INBOX"],
+                "labelFilterBehavior": "INCLUDE",
+            },
+        )
+
+    def stop(self) -> None:
+        self._send("POST", "stop")
 
     def latest_history_id(self) -> int:
         return int(self._get("profile")["historyId"])

@@ -51,13 +51,14 @@ docker compose up --wait -d db restore
   echo 'CREATE ROLE hearts_runtime NOLOGIN;'
   python -m alembic upgrade 0004_booking_delivery --sql
   echo "INSERT INTO proactivity_device_acceptance VALUES (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'result', gen_random_uuid(), 1, now() + interval '1 hour');"
-  python -m alembic upgrade 0004_booking_delivery:head --sql
+  python -m alembic upgrade 0004_booking_delivery:0005_device_claims --sql
   python -m alembic downgrade 0005_device_claims:0004_booking_delivery --sql
   python -m alembic upgrade 0004_booking_delivery:head --sql
   cat <<'SQL'
 INSERT INTO proactivity_devices VALUES (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'ios', 'test-only');
 INSERT INTO proactivity_device_claims VALUES (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(),
     'result', gen_random_uuid(), 1, gen_random_uuid(), now() + interval '30 seconds');
+INSERT INTO oauth_connections VALUES (gen_random_uuid(), gen_random_uuid(), 'gmail', 'oauth-canary', 'test-only');
 CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 CREATE TABLE runtime.store (prefix text, value jsonb);
 INSERT INTO runtime.store VALUES
@@ -78,7 +79,7 @@ grep -Fx 'active_keys=1' <<< "$output"
 grep -Fx 'Restore verified' <<< "$output"
 archive=$(docker compose exec -T db pg_restore --list < saved.dump)
 grep -Fq ' TABLE public developer_keys ' <<< "$archive"
-if grep -Eq ' SCHEMA - runtime | TABLE (DATA )?runtime | TABLE DATA public proactivity_' <<< "$archive"; then
+if grep -Eq ' SCHEMA - runtime | TABLE (DATA )?runtime | TABLE DATA public (proactivity_|oauth_connections)' <<< "$archive"; then
   echo 'Unexpected runtime data in backup' >&2
   exit 1
 fi
@@ -126,6 +127,7 @@ test "$("${sql[@]}" -c 'SELECT count(*) FROM developer_keys WHERE last_used_at I
 test "$("${sql[@]}" -c 'SELECT count(*) FROM runtime.store')" = 0
 test "$("${sql[@]}" -c 'SELECT count(*) FROM runtime.checkpoints')" = 0
 test "$("${sql[@]}" -c 'SELECT count(*) FROM proactivity_device_claims')" = 0
+test "$("${sql[@]}" -c 'SET ROLE hearts_runtime' -c 'SELECT count(*) FROM oauth_connections' | tail -1)" = 0
 echo 'Restored API startup and key authentication verified'
 
 if CORRUPT=yes bash "$root/deploy/postgres-backup.sh" mock ap-northeast-2; then
@@ -138,8 +140,16 @@ if output=$(bash "$root/deploy/postgres-backup.sh" mock ap-northeast-2 agent/dev
   echo 'Unexpected success restoring old notifications' >&2
   exit 1
 fi
-grep -Fq 'Unexpected proactivity data' <<< "$output"
+grep -Eq 'Unexpected data in (proactivity_|oauth_connections)' <<< "$output"
 echo 'Legacy notification archive rejected'
+# An archive that only leaks connected accounts must be rejected too.
+docker compose exec -T db pg_dump -U agent -d agent -Fc --exclude-schema=runtime --exclude-table-data='public.proactivity_*' > saved.dump
+if output=$(bash "$root/deploy/postgres-backup.sh" mock ap-northeast-2 agent/accounts.dump 2>&1); then
+  echo 'Unexpected success restoring connected accounts' >&2
+  exit 1
+fi
+grep -Fq 'Unexpected data in oauth_connections' <<< "$output"
+echo 'Archive with connected accounts rejected'
 # A legacy dump with runtime must never reach the API startup step.
 docker compose exec -T db pg_dump -U agent -d agent -Fc > saved.dump
 if output=$(bash "$root/deploy/postgres-backup.sh" mock ap-northeast-2 agent/legacy.dump 2>&1); then

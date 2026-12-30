@@ -2,10 +2,8 @@
 
 import asyncio
 import hmac
-import os
 import secrets
 from collections.abc import Callable
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -48,25 +46,9 @@ from .phone import (
     ConfirmReport,
     InquiryState,
     PhoneService,
+    allowed_destination,
+    pilot_numbers,
 )
-
-
-def _pilot_numbers() -> set[str] | None:
-    allowed = os.environ.get("HEARTS_BOOKING_INQUIRY_NUMBERS")
-    if allowed is None:
-        return None
-    numbers = set()
-    for part in allowed.split(","):
-        # 확정 목록처럼 하이픈은 있어도 된다. 전화할 수 없는 번호는 어차피 맞는 곳이 없어 건너뛴다.
-        with suppress(ValueError):
-            numbers.add(normalize(part))
-    return numbers
-
-
-def allowed_destination(number: str, *, required: bool = False) -> bool:
-    """An empty list always blocks calls. Checkup inquiries also require an explicit list."""
-    allowed = _pilot_numbers()
-    return not required if allowed is None else normalize(number) in allowed
 
 
 @dataclass(frozen=True)
@@ -253,7 +235,7 @@ class KatBookingPhone:
         if not self._checkup_only:
             return True
         return req.mode == "inquire_only" and any(
-            self._tag(number) in self._contacts for number in _pilot_numbers() or ()
+            self._tag(number) in self._contacts for number in pilot_numbers() or ()
         )
 
     def _can_confirm(self) -> bool:
@@ -466,6 +448,8 @@ class KatBookingPhone:
                 if destination is None:
                     return await self._block(record, "target_changed")
                 spec, valid_until = destination
+                if await self.service.refuse_number(action.scope, spec.phone_number):
+                    return await self._block(record, "denied")
 
                 # 발신 요청이 시작되면 실행 취소나 서버 종료 중에도 접수 ID까지 기록한다.
                 async def send():

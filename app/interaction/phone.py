@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import secrets
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta, timezone
 from time import monotonic_ns
@@ -50,6 +51,7 @@ from app.integration.connectors.kat import (
     KatClient,
     KatError,
     Receipt,
+    normalize,
 )
 
 logger = logging.getLogger(__name__)
@@ -85,6 +87,7 @@ REPORT_OUTCOMES = {
     "NEEDS_USER": ToolOutcome.PARTIAL,
     "UNKNOWN": ToolOutcome.UNKNOWN,
 }
+SIGNUP_REFUSED = "새로 가입한 계정은 서버에 등록된 번호로만 전화할 수 있어 전화하지 않았습니다."
 CHECK_KAT = " 발신 여부는 KAT 세션에서 확인하세요. 자동으로 다시 걸지 않습니다."
 PHONE_RULES = (
     "업체나 기관에 물어보거나 요청해야 끝나는 일은 사용자에게 시키지 말고 "
@@ -219,6 +222,11 @@ class CallView(BaseModel):
     max_seconds: int = MAX_SECONDS
     reporting: bool
     end_reason: str | None = None
+    ended_at: AwareDatetime | None = None
+    connected_at: AwareDatetime | None = None
+    connection_estimated: bool | None = None
+    ai_started_at: AwareDatetime | None = None
+    termination_requested_at: AwareDatetime | None = None
     result: Report | None = None
     error: str | None = None
     finished: bool
@@ -331,10 +339,34 @@ class Call(BaseModel):
             reporting=bool(client.settings.result_url),
             status=status,
             end_reason=receipt.endReason if receipt else None,
+            ended_at=receipt.endedAt if receipt and self.finished else None,
+            connected_at=receipt.answeredAt if receipt else None,
+            connection_estimated=receipt.answerEstimated if receipt else None,
+            ai_started_at=receipt.aiStartedAt if receipt else None,
+            termination_requested_at=receipt.terminationRequestedAt if receipt else None,
+            max_seconds=receipt.timeLimit if receipt and receipt.timeLimit else MAX_SECONDS,
             finished=self.finished,
             result=result,
             error=error,
         )
+
+
+def pilot_numbers() -> set[str] | None:
+    allowed = os.environ.get("HEARTS_BOOKING_INQUIRY_NUMBERS")
+    if allowed is None:
+        return None
+    numbers = set()
+    for part in allowed.split(","):
+        # 확정 목록처럼 하이픈은 있어도 된다. 전화할 수 없는 번호는 어차피 맞는 곳이 없어 건너뛴다.
+        with suppress(ValueError):
+            numbers.add(normalize(part))
+    return numbers
+
+
+def allowed_destination(number: str, *, required: bool = False) -> bool:
+    """An empty list always blocks calls. Checkup inquiries also require an explicit list."""
+    allowed = pilot_numbers()
+    return not required if allowed is None else normalize(number) in allowed
 
 
 class PhoneService:
@@ -348,6 +380,19 @@ class PhoneService:
         self.daily_per_user = _limit("HEARTS_KAT_DAILY_CALLS", 10)
         self.daily_total = _limit("HEARTS_KAT_DAILY_CALLS_TOTAL", 100)
         self._dial_count_lock = asyncio.Lock()
+        # 공개 가입자인지 확인한다. 로그인이 없는 로컬 서버에는 없다.
+        self.is_signup: Callable[[Scope], bool] | None = None
+
+    async def refuse_number(self, scope: Scope, number: str) -> str | None:
+        """공개 가입자가 등록되지 않은 번호로 걸면 사유를 돌려준다. 팀원에게는 적용하지 않는다."""
+        if self.is_signup is None or allowed_destination(number, required=True):
+            return None
+        try:
+            signup = await asyncio.to_thread(self.is_signup, scope)
+        except Exception as exc:
+            logger.warning("전화 허용 범위 조회 실패 (%s)", type(exc).__name__)
+            return "전화할 수 있는 계정인지 확인하지 못해 전화하지 않았습니다."
+        return SIGNUP_REFUSED if signup else None
 
     async def count_dial(self, scope: Scope) -> str | None:
         """발신 직전에 오늘(KST) 발신 수를 하나 늘린다. 한도를 넘으면 늘리지 않고 사유를 돌려준다.
@@ -526,6 +571,8 @@ class PhoneService:
 
     async def prepare(self, scope: Scope, spec: CallSpec) -> CallView:
         """사용자가 직접 작성한 전화의 승인안. Agent 실행과 무관하다."""
+        if refused := await self.refuse_number(scope, spec.phone_number):
+            raise HTTPException(403, refused)
         action = Action(
             operation_id=uuid4(),
             task_id=uuid4(),
@@ -575,7 +622,9 @@ class PhoneService:
 
     async def _dial(self, call: Call) -> None:
         action = call.approval.action
-        if refused := await self.count_dial(action.scope):
+        # 승인안을 만든 뒤 허용 번호가 바뀌었을 수 있어 발신 직전에 다시 확인한다.
+        refused = await self.refuse_number(action.scope, action.arguments["phone_number"])
+        if refused := refused or await self.count_dial(action.scope):
             call.error = refused
             await self._save(call)
             return
@@ -636,8 +685,8 @@ class PhoneService:
             try:
                 updated = await invoke(call.group, call.receipt.requestId)
                 if updated.requestId != call.receipt.requestId or (
-                    call.inquiry
-                    and call.receipt.callHistoryId
+                    call.receipt.callHistoryId
+                    and (call.inquiry or updated.callHistoryId)
                     and updated.callHistoryId != call.receipt.callHistoryId
                 ):
                     raise KatError("KAT 통화 ID 불일치")

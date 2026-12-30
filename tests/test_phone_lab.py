@@ -6,6 +6,7 @@ import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from app.runtime import mobile
 from tools.phone_lab.proxy import HOST, PhoneProxy
 
 
@@ -57,9 +58,41 @@ def test_only_proxy_can_set_trust_headers():
             assert headers["x-calendar-access-token"] == ["calendar"]
             assert data["method"] == "PUT" and data["body"] == "{}"
             assert data["query"] == "timezone=Asia%2FSeoul"
-            login = await api.post("/api/auth/google", headers={"X-API-Key": "client"})
-            assert "x-api-key" not in login.json()["headers"]
+            for name in ("google", "apple", "apple/nonce", "kakao", "kakao/nonce"):
+                path = "/api/auth/" + name
+                login = await api.post(path, headers={"X-API-Key": "client"})
+                assert "x-api-key" not in login.json()["headers"]
+                assert (await api.get(path)).status_code == 404
             assert (await api.delete("/api/widgets/calendar")).json()["method"] == "DELETE"
+            upload = await api.post(
+                "/api/runs/files",
+                headers={"X-API-Key": "client", "X-File-Id": "file", "X-File-Name": "a.txt"},
+                content=b"text",
+            )
+            headers = upload.json()["headers"]
+            assert headers["x-api-key"] == ["client"]
+            assert headers["x-file-id"] == ["file"] and headers["x-file-name"] == ["a.txt"]
+
+    asyncio.run(check())
+
+
+def test_android_app_can_use_mobile_through_the_proxy(monkeypatch):
+    monkeypatch.delenv("HEARTS_IPHONE_USE", raising=False)
+
+    async def upstream(scope, receive, send):
+        request = Request(scope, receive)
+        request.state.mobile_api = True
+        await JSONResponse(mobile.enabled(request))(scope, receive, send)
+
+    async def check():
+        async with client(upstream) as api:
+            for headers, allowed in (
+                ({"User-Agent": "okhttp/4.12.0"}, True),
+                ({"X-Hearts-Platform": "android"}, True),
+                ({"User-Agent": "okhttp/4.12.0", "X-Hearts-Platform": "ios"}, False),
+                ({"User-Agent": "Hearts/1 CFNetwork"}, False),
+            ):
+                assert (await api.get("/api/config", headers=headers)).json() is allowed
 
     asyncio.run(check())
 

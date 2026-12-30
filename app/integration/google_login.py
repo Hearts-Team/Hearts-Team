@@ -1,17 +1,10 @@
-"""앱의 "Google로 로그인". Google ID 토큰을 확인해 허용 목록의 팀원에게 개인 API 키를 발급한다.
+"""앱의 Google ID 토큰으로 개인 API 키를 발급한다.
 
-    앱 → Google 로그인 → ID 토큰
-       → POST /api/auth/google {"id_token": ...}
-       → 서명·발급자·만료·대상 앱(aud)·이메일 확인 → 허용 목록 → 기존 개인 API 키 발급
-
-- 설정이 없으면 경로를 열지 않는다.
-  - HEARTS_GOOGLE_CLIENT_IDS: 우리 앱의 OAuth 클라이언트 ID 목록(쉼표 구분)
-  - HEARTS_GOOGLE_LOGIN_ALLOW: `이메일=키 소유자 이름` 목록(쉼표 구분)
-- 키 소유자 이름은 관리자가 발급하던 이름과 같게 둔다. 그래야 같은 실행 기록과 통화를 본다.
-- ID 토큰과 이메일은 저장하거나 로그에 남기지 않는다. 키 DB에는 기존처럼 소유자 이름만 남는다.
-- 활성 키가 한도면 그 소유자의 가장 오래된 키를 폐기하고 새로 발급한다.
+기존 팀원은 이메일에 연결된 소유자를 유지한다. 공개 가입을 켠 서버에서는
+그 밖의 계정에 Google 계정별로 고유한 소유자를 부여한다.
 """
 
+import hashlib
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -28,6 +21,9 @@ PATH = "/api/auth/google"
 CERTS = "https://www.googleapis.com/oauth2/v3/certs"
 ISSUERS = {"accounts.google.com", "https://accounts.google.com"}
 
+# 관리자 발급 이름에 쓸 수 없는 구분자로 기존 소유자와 분리한다.
+PUBLIC_PREFIX = "google:"
+
 SigningKey = Callable[[str], object]
 
 
@@ -43,6 +39,7 @@ class LoginRejected(Exception):
 class GoogleLogin:
     client_ids: frozenset[str]
     allow: Mapping[str, str]
+    signup: bool = False
 
     def __repr__(self) -> str:
         return f"GoogleLogin(clients={len(self.client_ids)}, allowed={len(self.allow)})"
@@ -52,6 +49,10 @@ class GoogleLogin:
         ids = frozenset(
             v.strip() for v in os.getenv("HEARTS_GOOGLE_CLIENT_IDS", "").split(",") if v.strip()
         )
+        mode = os.getenv("HEARTS_GOOGLE_SIGNUP", "0").strip()
+        if mode not in {"0", "1"}:
+            raise RuntimeError("HEARTS_GOOGLE_SIGNUP은 0 또는 1이어야 합니다.")
+        signup = mode == "1"
         allow = {}
         for item in os.getenv("HEARTS_GOOGLE_LOGIN_ALLOW", "").split(","):
             if not item.strip():
@@ -59,12 +60,16 @@ class GoogleLogin:
             email, _, owner = item.partition("=")
             if not email.strip() or not owner.strip():
                 raise RuntimeError("HEARTS_GOOGLE_LOGIN_ALLOW는 `이메일=소유자` 목록이어야 합니다.")
+            if owner.strip().startswith(PUBLIC_PREFIX):
+                raise RuntimeError("공개 가입용 소유자 이름은 팀원에게 지정할 수 없습니다.")
             allow[email.strip().lower()] = owner.strip()
-        if not ids and not allow:
+        if not ids and not allow and not signup:
             return None
-        if not ids or not allow:
-            raise RuntimeError("Google 로그인에는 클라이언트 ID와 허용 목록이 모두 필요합니다.")
-        return cls(ids, allow)
+        if not ids or not (allow or signup):
+            raise RuntimeError(
+                "Google 로그인에는 클라이언트 ID와 허용 목록 또는 공개 가입 설정이 필요합니다."
+            )
+        return cls(ids, allow, signup)
 
     def owner(self, id_token: str, signing_key: SigningKey) -> str:
         """ID 토큰을 확인하고 허용된 키 소유자 이름을 돌려준다."""
@@ -79,15 +84,22 @@ class GoogleLogin:
             )
         except jwt.PyJWTError:
             raise LoginRejected("invalid") from None
-        if claims.get("iss") not in ISSUERS:
+        subject = claims["sub"]
+        if claims.get("iss") not in ISSUERS or not isinstance(subject, str) or not subject.strip():
             raise LoginRejected("invalid")
-        # 확인된 이메일만 허용 목록과 비교한다.
-        if claims.get("email_verified") not in (True, "true"):
+        email = claims.get("email")
+        if (
+            not isinstance(email, str)
+            or not email.strip()
+            or claims.get("email_verified") not in (True, "true")
+        ):
             raise LoginRejected("not_allowed")
-        owner = self.allow.get(str(claims.get("email", "")).lower())
-        if owner is None:
+        if owner := self.allow.get(email.lower()):
+            return owner
+        if not self.signup:
             raise LoginRejected("not_allowed")
-        return owner
+        # 같은 계정은 이메일이나 로그인 기기가 바뀌어도 하나의 소유자로 연결한다.
+        return PUBLIC_PREFIX + hashlib.sha256(subject.encode()).hexdigest()
 
 
 def google_signing_key() -> SigningKey:
@@ -109,7 +121,7 @@ def login_router(login: GoogleLogin, engine: sa.Engine, signing_key: SigningKey)
         summary="Google 계정으로 로그인하고 개인 API 키 받기",
         responses={
             401: {"description": "Google 로그인을 확인하지 못했습니다."},
-            403: {"description": "허용 목록에 없는 계정입니다."},
+            403: {"description": "확인된 이메일이 없거나 가입할 수 없는 계정입니다."},
         },
     )
     async def google(body: GoogleLoginRequest) -> IssuedKey:
@@ -117,7 +129,7 @@ def login_router(login: GoogleLogin, engine: sa.Engine, signing_key: SigningKey)
             owner = await run_in_threadpool(login.owner, body.id_token, signing_key)
         except LoginRejected as rejected:
             if rejected.code == "not_allowed":
-                raise HTTPException(403, "허용 목록에 없는 계정입니다.") from None
+                raise HTTPException(403, "이 계정으로 로그인할 수 없습니다.") from None
             raise HTTPException(401, "Google 로그인을 확인하지 못했습니다.") from None
         except jwt.PyJWKClientError:
             raise HTTPException(401, "Google 로그인을 확인하지 못했습니다.") from None

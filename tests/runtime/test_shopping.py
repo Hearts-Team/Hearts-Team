@@ -64,6 +64,7 @@ def evidence(request):
 def shop(proxy, engine, api, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
     with shared_client(proxy) as client:
+        client.headers["User-Agent"] = "okhttp/4.12.0"
         headers = {"X-API-Key": issue(client)["api_key"]}
         yield lambda body: client.post(PATH, headers=headers, json=body), client, headers
 
@@ -365,7 +366,7 @@ def test_timeout_cancels_the_choice_and_returns_the_slot(shop, api, monkeypatch)
     assert step(VERIFIED).status_code == 200
 
 
-def test_spending_is_limited_per_key_and_shared_with_mobile_route(
+def test_spending_is_limited_per_person_and_shared_with_mobile_route(
     proxy, engine, api, budget_path, monkeypatch
 ):
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
@@ -376,9 +377,12 @@ def test_spending_is_limited_per_key_and_shared_with_mobile_route(
     spent["json"]["usage"].update(input_tokens=99_980, total_tokens=99_984)
     replies.extend([spent, pick("stop")])
     with shared_client(proxy) as client:
-        first, second = ({"X-API-Key": issue(client)["api_key"]} for _ in range(2))
+        client.headers["User-Agent"] = "okhttp/4.12.0"
+        first, same_person = ({"X-API-Key": issue(client)["api_key"]} for _ in range(2))
+        second = {"X-API-Key": issue(client, "dev2")["api_key"]}
         assert client.post(PATH, headers=first, json=VERIFIED).status_code == 200
-        assert client.post(PATH, headers=first, json=VERIFIED).status_code == 503
+        for headers in (first, same_person):
+            assert client.post(PATH, headers=headers, json=VERIFIED).status_code == 503
         route = client.post(
             "/api/runs/mobile-route", headers=first, json={"message": "가상의 기기 명령"}
         )
