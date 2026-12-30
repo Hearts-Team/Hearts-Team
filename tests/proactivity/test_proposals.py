@@ -716,6 +716,33 @@ def test_one_appointment_has_one_offer_however_many_plans_it_overlaps(service, s
     assert len(judge._store.open_proposals(ME)) == (state != "called")
 
 
+@pytest.mark.parametrize("released", [False, True])
+def test_an_old_offer_goes_on_only_when_no_newer_one_is_waiting(service, released):
+    """등록한 일정으로 한 제안이 끝난 뒤, 같은 예약을 글만 읽고 다시 제안했다."""
+    fields = {"source": "notification", "resource_id": "own", "revision": "r1"}
+    one, judge = message("가상 수업", "9 15:00", **fields), service()
+    calendar = synced(NOW, booked(one), MEETING, period=("9 15:00", "9 15:30"))
+    old = asyncio.run(judge.evaluate_calendar(one, calendar, until=at("8 13:00")))
+    if released:
+        # 다음 제안은 새 번호로 시작하므로 시각과 이름으로 찾아야 한다.
+        take(judge, old)
+        judge._store.release_proposal(ME, old.proposal_id)
+
+    def lapsed(judge):
+        return asyncio.run(judge.lapsed(ME, old.proposal_id))
+
+    now = at("8 14:00")
+    judge = service(now=now)
+    assert lapsed(judge)
+    newer = receive(judge, message("수업", "9 15:00", received=now), now=now)
+    assert not lapsed(judge) and asyncio.run(judge.missed(ME, old.proposal_id))
+    # 새 제안도 답 없이 끝났으면 앞 제안에서 이어 갈 수 있다. 맡긴 뒤에는 아니다.
+    late = service(now=at("9 14:30"))
+    assert lapsed(late)
+    take(late, newer)
+    assert not lapsed(late)
+
+
 def test_an_offer_made_on_the_screen_is_saved_without_a_push(service):
     """사용자가 보고 있는 화면에서 만든 제안이다. 저장은 같고 푸시만 없다."""
     judge = service()
