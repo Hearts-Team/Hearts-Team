@@ -125,7 +125,9 @@ class Visit:
         while True:
             reply = self.client.get(self.path, headers=self.owner)
             if reply.status_code == 200 and reply.json()["status"] not in (
+                "pending",
                 "running",
+                "verification_pending",
                 "waiting_approval",
             ):
                 return reply.json()
