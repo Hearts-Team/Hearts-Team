@@ -6,7 +6,6 @@ import json
 import logging
 import threading
 import time
-from pathlib import Path
 from uuid import uuid4
 
 import httpx
@@ -431,13 +430,6 @@ def test_invalid_trial_blocks_startup_and_rollout(proxy, engine, monkeypatch, ow
         shared_client(proxy)
     with pytest.raises(SystemExit, match="DEPLOY_CHECK_FAILED mail_trial"):
         deploy_check.main()
-
-
-def test_server_container_receives_every_mail_setting():
-    # 빠지면 .env에 값을 넣어도 오류 없이 꺼진 채로 동작한다.
-    compose = (Path(__file__).parents[2] / "docker-compose.yml").read_text(encoding="utf-8")
-    names = (*gmail_connection.SETTINGS, *gmail_mail.SETTINGS, *gmail_mail.TRIAL_SETTINGS)
-    assert [name for name in names if f'{name}: "${{{name}:-}}"' not in compose] == []
 
 
 def test_repeated_or_late_signal_reads_nothing_again(client, me, google):

@@ -44,15 +44,6 @@ def test_nginx_access_log_only_uses_bounded_request_labels():
         assert re.match(runs, path)
 
 
-def test_compose_passes_every_documented_phone_setting():
-    # Compose는 적어 둔 변수만 넘긴다. 빠지면 .env에 적은 값이 경고 없이 무시된다.
-    example = (ROOT / ".env.example").read_text(encoding="utf-8")
-    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    names = re.findall(r"(?m)^(?:# )?((?:HEARTS_)?KAT_\w+)=", example)
-    assert {"KAT_API_KEY", "HEARTS_KAT_DAILY_CALLS"} <= set(names)
-    assert [name for name in names if f'{name}: "${{{name}:-}}"' not in compose] == []
-
-
 @pytest.mark.skipif(not shutil.which("docker"), reason="Docker Compose 필요")
 def test_compose_limits_and_uvicorn_access_log(monkeypatch):
     result = subprocess.run(

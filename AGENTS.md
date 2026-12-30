@@ -12,6 +12,7 @@
 - Hearts observes the environment, chooses the next action, acts, and checks the result. Keep safety checks. Do not script the expected route or act in place of Hearts to pass a test.
 - Within the approved scope, the development agent runs the actual service path, watches the same live execution, and makes it visible to the user. Diagnose failures, fix the cause, and repeat the check. Do not ask the user to run routine retries or relay results.
 - Logs, fixtures, and Replay help diagnose faults. They do not prove live behavior. If you cannot observe the real execution, report the unverified step and the blocker. Pass these rules to subagents.
+- Before you choose what to build or in which order to verify it, read [the first integration example](docs/architecture.md#첫-통합-예시). It is the end-to-end flow that Hearts must complete by itself.
 - Before verifying Mobile Use or Browser Use, read [the shared criteria](docs/agent-use-validation.md) and the relevant [device](docs/mobile-use-v2.md) or [worker](docs/browser-use-v2.md) procedure.
 
 ## 문서
