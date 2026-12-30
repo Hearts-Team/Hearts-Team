@@ -621,12 +621,14 @@ def test_restart_during_deletion_only_checks_what_is_gone(monkeypatch, lab, reop
     refs = [f.file_id.hex[:8] for f in rows]
     model = script([call("delete_files", "d1", refs=refs)], "확인했어요")
     monkeypatch.setattr(runs, "build_model", lambda mode: model)
-    calls, original = [], FakeFiles.delete
+    started, calls, original = [], [], FakeFiles.delete
 
     async def delete(self, file_id):
-        calls.append(file_id)
-        if len(calls) <= 2 - left:
+        started.append(file_id)
+        if len(started) <= 2 - left:
             await original(self, file_id)
+        # 지운 뒤에 알린다. 먼저 알리면 지우기 전에 서버를 멈출 수 있다.
+        calls.append(file_id)
         if len(calls) == 2:
             await asyncio.Future()  # 응답을 받기 전에 서버가 멈춘다.
         return True
