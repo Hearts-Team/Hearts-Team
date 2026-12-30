@@ -614,16 +614,28 @@ class Proposals:
         return saved.proposal
 
     async def lapsed(self, scope: Scope, proposal_id: UUID) -> bool:
-        """해결되지도 맡기지도 않은 채 끝났고, 그 뒤에 같은 항목을 다시 제안하지도 않았는가."""
+        """해결되지도 맡기지도 않은 채 끝났고, 그 뒤에 같은 일을 다시 제안했어도 모두 그렇게 끝났는가."""
         records = await asyncio.to_thread(self._store.problem, scope, proposal_id)
         record = next(r for r in records if r.saved.proposal.proposal_id == proposal_id)
         saved, entry = record.saved, record.source.resource_id
         related = await asyncio.to_thread(
             self._store.related, scope, saved.event_id, saved.proposal.kind, record.about
         )
-        # 유효기간의 순서가 제안한 순서다.
-        last = [r for r in related if r.source and r.source.resource_id == entry][-1]
-        return last == record and _may_offer_again(record, self._now())
+        # 유효기간의 순서가 제안한 순서다. 글로 만든 제안에는 항목이 없으므로 시각과 이름으로도 찾는다.
+        again = [
+            r
+            for r in related[related.index(record) :]
+            if r.problem_id == record.problem_id
+            or r.source
+            and (r.source.resource_id == entry or _same_time(r, record) and _named_alike(r, record))
+        ]
+        return all(_may_offer_again(r, self._now()) for r in again)
+
+    async def missed(self, scope: Scope, proposal_id: UUID) -> bool:
+        """해결되지도 맡기지도 않은 채 끝났는가. 그 뒤의 제안은 보지 않는다."""
+        records = await asyncio.to_thread(self._store.problem, scope, proposal_id)
+        record = next(r for r in records if r.saved.proposal.proposal_id == proposal_id)
+        return _may_offer_again(record, self._now())
 
     async def resolve(self, scope: Scope, proposal_id: UUID) -> None:
         """이 일을 다시 제안하지 않는다. 이미 해결됐으면 처음 해결된 시각을 그대로 둔다."""
