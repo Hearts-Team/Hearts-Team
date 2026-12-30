@@ -53,6 +53,55 @@ def test_what_was_read_from_a_message_survives_a_restart(store):
     assert owner == ME and due.periods.facts == facts
 
 
+def test_a_moved_deadline_replaces_only_the_one_it_can_mean(store):
+    def told(subject, days, *, review=1, owner=ME):
+        facts = NotificationFacts(subject=subject, deadline=NOW + timedelta(days=days))
+        item = receipt(Periods(original=None, windows=(), facts=facts))
+        item = item.model_copy(update={"review_at": NOW + timedelta(days=review)})
+        store.receive(owner, item.notification_id, (item,))
+        return item
+
+    def waiting(item, owner=ME):
+        return store.receive(owner, item.notification_id)[0].review_at is not None
+
+    other = Scope(user_id=uuid4(), assistant_id=uuid4())
+    old, repeated = told("건강검진", 9), told("건강 검진", 9)
+    different, theirs = told("건강검진 결과 상담", 9), told("건강검진", 9, owner=other)
+    new = told("건강검진", 30)
+    store.replace_deadline(ME, new)
+    assert not waiting(old) and not waiting(repeated)
+    assert waiting(new) and waiting(different) and waiting(theirs, other)
+    # 이름이 같은 마감이 둘이면 어느 것이 바뀌었는지 모른다.
+    first, second = told("도서 반납", 5), told("도서 반납", 8)
+    store.replace_deadline(ME, told("도서 반납", 20))
+    assert waiting(first) and waiting(second)
+    # 하나를 이미 알렸어도 둘이다. 알림을 보고 연장한 것은 알린 쪽일 수 있다.
+    soon, later = told("책 반납", 2), told("책 반납", 5)
+    due = NOW + timedelta(days=2)
+    proposal = Proposal(
+        proposal_id=uuid4(), kind="deadline_approaching", message="책 반납", expires_at=due
+    )
+    store.add_proposal(ME, proposal, soon.event_id, deadline=due)
+    store.reviewed(ME, soon, None)
+    store.replace_deadline(ME, told("책 반납", 20))
+    assert waiting(later)
+
+
+def test_the_plan_a_message_told_about_is_remembered(store):
+    facts = NotificationFacts(subject="도예 수업", starts_at=NOW + timedelta(hours=5))
+    item = receipt(Periods(original=None, windows=(), facts=facts))
+    other = receipt(Periods(original=None, windows=(), facts=facts))
+    for one in (item, other):
+        store.receive(ME, one.notification_id, (one,))
+    plan, version = uuid4(), uuid4()
+    store.link(Scope(user_id=uuid4(), assistant_id=ME.assistant_id), item, plan, version)
+    assert store.receive(ME, item.notification_id) == [item]
+    store.link(ME, item, plan, version)
+    linked = item.model_copy(update={"calendar_id": plan, "revision": version})
+    assert store.receive(ME, item.notification_id) == [linked]
+    assert store.receive(ME, other.notification_id) == [other]
+
+
 def test_a_registered_plan_is_saved_as_before(store):
     """앞 버전의 서버로 되돌려도 읽을 수 있게, 쓰지 않는 값은 적지 않는다."""
     item = receipt(Periods(original=WINDOW, windows=(WINDOW,)))
