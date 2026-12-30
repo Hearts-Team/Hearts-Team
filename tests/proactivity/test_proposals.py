@@ -264,6 +264,28 @@ def test_the_model_chooses_which_of_several_is_the_same(service):
         assert first["source"]["facts"]["subject"] in listed
 
 
+@pytest.mark.parametrize("state", ["called", "confirmed", "missed"])
+def test_a_problem_offered_under_two_numbers_is_one_case(service, state):
+    """전화 없이 끝나 새 번호로 다시 제안한 일이다. 모델이 어느 제안을 골라도 맡긴 일을 또 알리지 않는다."""
+    judge = service(MINE)
+    first = receive(judge, message("건강검진", deadline="9 23:59"))
+    take(judge, first)
+    judge._store.release_proposal(ME, first.proposal_id)
+    now = at("8 13:00")
+    judge = service(MINE, now=now)
+    second = receive(judge, message("건강검진", deadline="9 23:59", received=now), now=now)
+    if state != "missed":
+        take(judge, second)
+    if state == "confirmed":
+        asyncio.run(judge.resolve(ME, second.proposal_id))
+    now = at("9 09:00")
+    judge = service(MINE, same(case=1), now=now)
+    later = message("국가검진", deadline="9 23:59", received=now)
+    # 답하지 않고 기간만 지났으면 아직 돕지 못한 일이다.
+    assert (receive(judge, later, now=now) is not None) == (state == "missed")
+    assert judge._model.prompts[1].count("[사건 ") == 1
+
+
 def test_a_visit_and_a_deadline_at_the_same_time_are_different(service):
     assert receive(service(), message("가상 자격시험", "9 15:00"))
     assert receive(service(MINE), message("가상 자격시험", deadline="9 15:00"))
