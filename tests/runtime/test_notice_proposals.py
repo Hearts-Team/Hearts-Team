@@ -190,9 +190,17 @@ def test_a_far_deadline_is_told_when_it_gets_near(proxy, live, api, monkeypatch)
         assert proposal["kind"] == "deadline_approaching" and "도서 반납" in proposal["message"]
 
 
-@pytest.mark.parametrize(("extended", "registered"), [(True, False), (True, True), (False, False)])
+@pytest.mark.parametrize(
+    ("moved", "extended", "registered"),
+    [
+        ("로 연장되었습니다", True, False),
+        ("로 연장되었습니다", True, True),
+        ("입니다. 연장은 앱에서 가능합니다", False, False),
+        ("입니다. 앱에서 신청하면 반납일이 7일 연장됩니다", False, False),
+    ],
+)
 def test_an_extended_deadline_is_told_only_near_the_new_one(
-    proxy, live, api, monkeypatch, extended, registered
+    proxy, live, api, monkeypatch, moved, extended, registered
 ):
     """기한이 연장됐으면 옛 마감 전날에는 조용하다. 이름이 같은 다른 마감이면 각각 알린다.
 
@@ -204,7 +212,6 @@ def test_an_extended_deadline_is_told_only_near_the_new_one(
     with shared_client(proxy) as client:
         owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
         device = _device(client, owner)
-        moved = "로 연장되었습니다" if extended else "입니다. 연장은 앱에서 가능합니다"
         for due, ending in ((first, "입니다"), (second, moved)):
             api[1].append(reads("도서 반납", deadline=due))
             body = _notice(device, f"도서 반납 기한은 {spoken(due)}까지{ending}")
