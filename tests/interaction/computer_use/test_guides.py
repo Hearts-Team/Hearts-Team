@@ -28,8 +28,8 @@ def test_every_source_and_guide_is_accounted_for():
     korea = rows(GUIDES / "korea.tsv")
     assert [r["id"] for r in sources] == [r["id"] for r in overseas]
     assert len(overseas) == 266
-    assert len(korea) == 17
-    assert len({r["id"] for r in overseas + korea}) == 283
+    assert len(korea) == 18
+    assert len({r["id"] for r in overseas + korea}) == 284
     assert sum(r["browser-harness"] != "-" for r in sources) == 210
     assert sum(r["ui-harness"] != "-" for r in sources) == 181
     versions = [
@@ -72,6 +72,7 @@ def test_every_source_and_guide_is_accounted_for():
         ("www.korail.com/ticket/search/list", "KTX 시간표 확인", "korail/timetable"),
         ("etk.srail.kr/main.do", "SRT 열차 시간", "srt/timetable"),
         ("search.dcinside.com/combine/q/demo", "기차 게시물 찾아줘", "dcinside/search"),
+        ("www.koreabaseball.com/", "2020년 정규시즌 승률 2위 팀", "kbo/team-record"),
     ],
 )
 def test_scoped_intent(scope, goal, expected):
@@ -95,6 +96,9 @@ def test_scoped_intent(scope, goal, expected):
         ("https://www.youtube.com/watch", "채널과 자막"),
         ("https://www.youtube.com/watch", "unrelated"),
         ("https://other.example/?site=naver.com", "네이버 검색"),
+        ("https://www.koreabaseball.com/", "잠실야구장 예매 방법 알려줘"),
+        ("https://www.koreabaseball.com/", "2026년 KBO 홈런 1위 선수"),
+        ("https://statiz.example/", "2020년 정규시즌 승률 2위 팀"),
     ],
 )
 def test_no_guide_on_wrong_site_unrelated_task_or_tie(url, goal):

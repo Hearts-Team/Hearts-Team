@@ -16,3 +16,4 @@ baemin/app	baemin.com www.baemin.com	배민 배달 메뉴 가게 가격 주문 �
 everytime/public	everytime.kr www.everytime.kr	게시판 글 학교 학점 강의 시간표 검색 찾아 에타	공개 안내와 학교 인증이 필요한 게시판을 구분한다. 로그인이나 학교 인증 화면에서 중단한다. 비공개 게시글과 강의평을 추정하지 않는다.
 dcinside/search	dcinside.com www.dcinside.com search.dcinside.com gall.dcinside.com	갤러리 디시 게시물 게시글 글 검색 찾아 최신 반응 gallery post	통합검색에서 글은 ‘게시물’, 커뮤니티는 ‘갤러리’ 링크를 고른다. 파워링크를 제외하고 최신순·정확도순 상태와 실제 글의 날짜, 갤러리 이름을 확인한다.
 blind/public	teamblind.com/kr www.teamblind.com/kr	회사 직장 리뷰 기업 연봉 블라인드 검색 게시글 이직 찾아 review	회사 평가는 기업 리뷰, 공개 게시글은 채널이나 검색 결과로 구분한다. 동일 회사와 작성일을 대조하고 로그인 안내나 검색 일부만으로 본문을 추정하지 않는다.
+kbo/team-record	koreabaseball.com www.koreabaseball.com	순위 승률 성적 시즌 우승 승패	지난 시즌 팀 성적은 ‘역대 기록’의 ‘역대 구단성적’에서 연도별로 읽는다. ‘연도별’ 순위 화면은 최근 시즌만 보인다. 표의 순서는 포스트시즌까지 반영한 최종 순위라 승률 순서와 다를 수 있다. 정규시즌 순위나 승률을 물으면 승패로 승률을 견주고, 최종 순위를 물으면 표의 순서를 쓴다.

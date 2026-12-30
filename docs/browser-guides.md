@@ -30,7 +30,7 @@ python3 tools/browser_guide_sources.py
 
 아래는 사이트 안내를 처음 만들 때의 기록이다. 프레임·검색창·달력·팝업 지원을 추가한 뒤의 결과는 [국내 15개 서비스 재시험](browser-widgets.md)에서 확인할 수 있다.
 
-2026-12-23 한국 시간에 로컬 Playwright Chromium으로 15개 서비스를 열었다. 로그인 정보가 없는 새 세션에 Hearts의 공개 HTTPS 프록시와 GET·HEAD 제한을 적용했다. 7곳은 화면 조작이 가능했고 네이버쇼핑은 오류 화면, 7곳은 HTTP 403이었다. [국내 안내](../app/interaction/computer_use/guides/korea.tsv)는 네이버 지도와 카카오맵의 장소·길찾기를 나눠 총 17개다.
+2026-12-23 한국 시간에 로컬 Playwright Chromium으로 15개 서비스를 열었다. 로그인 정보가 없는 새 세션에 Hearts의 공개 HTTPS 프록시와 GET·HEAD 제한을 적용했다. 7곳은 화면 조작이 가능했고 네이버쇼핑은 오류 화면, 7곳은 HTTP 403이었다. [국내 안내](../app/interaction/computer_use/guides/korea.tsv)는 네이버 지도와 카카오맵의 장소·길찾기를 나눠 17개였다. 이후 [KBO 역대 성적](browser-use-v2.md#등록한-예시-kbo-역대-성적)을 더해 18개다.
 
 표의 **도구**는 실제 `browser_use`와 워커를 통과한 단계다. **직접 조작**은 같은 세션 정책 아래 Playwright로 화면을 확인한 범위다. 워커는 현재 링크와 제한된 조회 양식만 다루므로 직접 조작한 모든 버튼을 모델이 누를 수 있는 것은 아니다. **제한**은 안내에 확인 기준만 남긴 경우다. 환경과 시점에 따라 결과가 달라질 수 있다.
 
@@ -56,6 +56,7 @@ HTTP 403이면 기존 워커가 `site_blocked`를 반환하고 모델이 호출�
 
 ## 검증과 추가 방법
 
+- 추가하기 전에 [비교 도구](../tools/browser_lab/README.md)로 안내 없음, 현재 안내, 후보를 같은 문항에서 실행한다. [후보 네 개 중 하나만 등록한 기록](browser-use-v2.md#안내가-결과를-바꾸는지-비교한-기록)을 예로 참고한다.
 - 실제 사이트에서는 모델 응답을 고정한 테스트 대역으로 `browser_use`의 모델 입력과 페이지 이동을 확인했다. 해외에서는 [GitHub](https://github.com/browser-use/browser-harness)와 [위키백과](https://ko.wikipedia.org/wiki/서울특별시)에서 각각 `github/scraping`과 `wikipedia/scraping`만 선택됐다. 실제 Bedrock의 판단 품질이나 AWS 배포 환경에서의 성공률은 측정하지 않았다.
 - 국내 안내를 추가할 때는 공개 화면에서 직접 확인한 범위와 제한을 적고, `korea.tsv`에 고유 ID, 정확한 호스트와 선택적 경로, 의도 키워드, 한국어 안내를 탭으로 구분해 넣는다. 한 행의 안내는 최대 180자다. 개인 정보, 원문 코드와 실행할 주소는 넣지 않는다.
 - [회귀 테스트](../tests/interaction/computer_use/test_guides.py)에 예시와 제외할 요청을 추가한다. 현재 호스트를 벗어나면 이전 안내가 빠지는지, 조작 권한과 근거에 영향이 없는지 확인한다.
