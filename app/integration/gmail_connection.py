@@ -33,6 +33,7 @@ from .connections import (
 from .oauth import EXPIRY_MARGIN, GMAIL_METADATA, Client, GrantRejected, OAuthError, _exchange
 
 PATH = "/api/connections/gmail"
+GMAIL_READONLY = "https://www.googleapis.com/auth/gmail.readonly"
 TOKEN_URI = "https://oauth2.googleapis.com/token"
 REVOKE_URI = "https://oauth2.googleapis.com/revoke"
 SETTINGS = (
@@ -94,7 +95,7 @@ class GmailConnections:
         token = _exchange(
             client, {"grant_type": "authorization_code", "code": code} | data, self._http
         )
-        if GMAIL_METADATA not in token.get("scope", "").split():
+        if {GMAIL_METADATA, GMAIL_READONLY}.isdisjoint(token.get("scope", "").split()):
             raise ScopeMissing
         if not token.get("refresh_token"):
             raise GrantRejected("갱신 토큰을 받지 못했습니다.")

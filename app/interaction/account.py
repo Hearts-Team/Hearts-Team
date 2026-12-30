@@ -1,5 +1,6 @@
 """공개 가입한 본인 계정만 API와 웹 양쪽에서 삭제한다."""
 
+import asyncio
 import re
 from collections import Counter
 from contextlib import contextmanager
@@ -170,7 +171,11 @@ async def delete_account(request: Request, x_confirm_deletion: Literal["delete"]
         request.state.runs.pop(run.id, None)
     for call in calls:
         phone._discard(call)
+    mail = request.app.state.gmail_mail
     for scope in scopes:
+        if mail:
+            # 진행 중인 메일 판단도 멈춘다. 읽는 스레드의 잠금을 기다릴 수 있어 이벤트 루프 밖에서 부른다.
+            await asyncio.to_thread(mail.forget, scope)
         request.state.storage.activities.recent.pop(scope, None)
         for subject, ref in list(request.state.storage.unconfirmed):
             if subject == scope:

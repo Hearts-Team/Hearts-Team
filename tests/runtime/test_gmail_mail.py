@@ -1,19 +1,29 @@
 """새 메일 신호. 실제 라우터와 인증을 거치고 Google과 KMS는 대역이다. 메일은 모두 지어낸 값이다."""
 
+import asyncio
 import base64
 import json
+import logging
 import threading
 import time
+from uuid import uuid4
 
 import httpx
 import jwt
 import pytest
 import sqlalchemy as sa
 from cryptography.hazmat.primitives.asymmetric import rsa
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+from langchain_core.messages import AIMessage
 
+from app import deploy_check
+from app.contracts.agenda import AgendaEntry
+from app.core import gateway
 from app.integration import gmail_connection, gmail_mail
 from app.integration.connections import ConnectionStore, TokenCipher, connections
+from app.integration.connectors import schedule
 from app.integration.connectors.gmail import API
+from app.playground import scope_for
 from tests.integration.test_connections import FakeKms, error
 
 from .api_helpers import HOST, issue, login, shared_client
@@ -24,6 +34,8 @@ PUSH = gmail_mail.PUSH_PATH
 TOPIC = "projects/fake/topics/mail"
 ACCOUNT = "push@fake.iam.gserviceaccount.com"
 EMAIL = "tester@example.com"
+MARK = "trial-123"
+BODY = "schedule-change-private-body"
 KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 OTHER_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
@@ -70,6 +82,11 @@ class FakeGmail(FakeGoogle):
             self.during_history()
             return httpx.Response(200, json={"history": found, "historyId": latest})
         number = int(path.removeprefix("messages/m"))
+        if request.url.params["format"] == "full":
+            if self.scope != gmail_connection.GMAIL_READONLY:
+                return httpx.Response(403, text="made-up-secret")
+            body = {"data": base64.urlsafe_b64encode(BODY.encode()).decode()}
+            return httpx.Response(200, json={"payload": {"mimeType": "text/plain", "body": body}})
         headers = [
             {"name": "Subject", "value": dict(self.mails)[number]},
             {"name": "From", "value": "friend@example.com"},
@@ -101,6 +118,9 @@ def clock():
 
 @pytest.fixture
 def mail(proxy, engine, monkeypatch, google, kms, clock):
+    monkeypatch.delenv("HEARTS_MAIL_TRIAL_OWNER", raising=False)
+    monkeypatch.delenv("HEARTS_MAIL_TRIAL_MARK", raising=False)
+
     def http():
         return httpx.Client(transport=httpx.MockTransport(google))
 
@@ -190,6 +210,226 @@ def test_new_mail_reaches_the_web_page(client, me, google, engine):
     assert [m["subject"] for m in shown] == ["두 번째", "첫 번째"]
     assert shown[0]["sender"] == "friend@example.com" and shown[0]["received_at"]
     assert row(engine).cursor == str(google.latest)
+
+
+class Script(FakeMessagesListChatModel):
+    seen: list = []
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _generate(self, messages, *args, **kwargs):
+        self.seen.append(messages)
+        return super()._generate(messages, *args, **kwargs)
+
+
+def choose(name, **args):
+    return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": name}])
+
+
+@pytest.fixture
+def trial(proxy, mail, google, monkeypatch):
+    monkeypatch.setenv("HEARTS_MAIL_TRIAL_OWNER", "dev1")
+    monkeypatch.setenv("HEARTS_MAIL_TRIAL_MARK", MARK)
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    script = Script(responses=[])
+    monkeypatch.setattr(gateway, "build", lambda role, routes: script)
+    google.scope = gmail_connection.GMAIL_READONLY
+    with shared_client(proxy) as client:
+        me = {"X-API-Key": issue(client)["api_key"]}
+        yield client, me, script
+
+
+def judged(client, me):
+    login(client, {"api_key": me["X-API-Key"]})
+    deadline = time.monotonic() + 5
+    while True:
+        latest = client.get("/runs/gmail").raise_for_status().json()["mails"][0]
+        judgment = latest["judgment"]
+        if judgment and judgment["status"] != "running":
+            return judgment
+        assert time.monotonic() < deadline, latest
+        time.sleep(0.01)
+
+
+def test_trial_judges_once_and_only_keeps_steps_with_mail(
+    trial, google, engine, caplog, monkeypatch
+):
+    caplog.set_level(logging.INFO)
+    client, me, model = trial
+    storage = client.app_state["storage"]
+
+    class TrialAgenda:
+        def __init__(self, store, owner):
+            assert store is storage.store and owner == scope_for("api", "dev1")
+
+        async def entries(self, period):
+            assert period.start.date().isoformat() == "2030-04-08"
+            return [
+                AgendaEntry(event_id=uuid4(), revision=uuid4(), title="면접", deadline=period.start)
+            ]
+
+    monkeypatch.setattr(schedule, "Agenda", TrialAgenda)
+    model.responses = [
+        choose("read_new_mail"),
+        choose("get_schedule", day="2030-04-08"),
+        AIMessage(content="면접 시각이 바뀌었어요."),
+    ]
+    connect(client, me)
+    google.deliver(f"일정 변경 {MARK}")
+    assert signal(client, google.latest) == signal(client, google.latest) == 204
+
+    judgment = judged(client, me)
+    assert judgment["status"] == "notify"
+    assert judgment["message"] == "면접 시각이 바뀌었어요."
+    steps = judgment["steps"]
+    assert [s["stage"] for s in steps] == [
+        "model_input",
+        "model_choice",
+        "tool",
+        "tool",
+        "model_input",
+        "model_choice",
+        "tool",
+        "tool",
+        "model_input",
+        "model_choice",
+        "result",
+    ]
+    assert len(model.seen) == 3
+    assert BODY not in str(steps[0]) and MARK in str(steps[0])
+    assert steps[1]["calls"] == [{"tool": "read_new_mail", "args": {}}]
+    assert steps[5]["calls"] == [{"tool": "get_schedule", "args": {"day": "2030-04-08"}}]
+    assert BODY in steps[4]["added"][-1]["text"] == model.seen[1][-1].text
+    assert "면접" in steps[8]["added"][-1]["text"] and BODY not in str(steps[8])
+    assert steps[9]["text"] == steps[-1]["message"] == judgment["message"]
+    for step in (steps[3], steps[7]):
+        assert step["outcome"] == "succeeded" and step["ms"] >= 0
+
+    # 공용 체크포인트에는 임시로도 저장하지 않는다.
+    assert not list(storage.saver.list(None))
+    with engine.connect() as conn:
+        assert BODY not in "\n".join(conn.connection.driver_connection.iterdump())
+    assert BODY not in caplog.text and MARK not in caplog.text
+    assert client.delete(CONNECT, headers=me).status_code == 200
+    assert web(client, me)["mails"] == []
+    connect(client, me, "code-2")
+    assert web(client, me)["mails"] == []
+
+
+def test_trial_ignores_unmarked_mail_and_other_owners(trial, google):
+    client, me, model = trial
+    other = {"X-API-Key": issue(client, "dev2")["api_key"]}
+    connect(client, me)
+    connect(client, other, "code-2")
+    google.deliver("평소 메일")
+    assert signal(client, google.latest) == 204
+    assert web(client, me)["mails"][0]["judgment"] is None
+    assert client.delete(CONNECT, headers=me).status_code == 200
+    google.deliver(MARK)
+    assert signal(client, google.latest) == 204
+    received = web(client, other)["mails"][0]
+    assert received["subject"] == MARK and received["judgment"] is None
+    assert not model.seen
+
+
+def test_refused_body_is_a_failed_tool_not_a_failed_judgment(trial, google, caplog):
+    client, me, model = trial
+    google.scope = "https://www.googleapis.com/auth/gmail.metadata"
+    model.responses = [choose("read_new_mail"), AIMessage(content="알리지 않음: 확인할 수 없음")]
+    connect(client, me)
+    google.deliver(MARK)
+    assert signal(client, google.latest) == 204
+    judgment = judged(client, me)
+    assert judgment["status"] == "quiet"
+    assert judgment["steps"][3]["outcome"] == "failed"
+    assert "본문을 읽지 못했습니다" in model.seen[1][-1].text
+    assert "made-up-secret" not in str(judgment) + caplog.text
+
+
+def test_question_and_options_are_kept_with_the_mail(trial, google):
+    client, me, model = trial
+    model.responses = [choose("ask_user", question="어느 날인가요?", options=["월요일", "화요일"])]
+    connect(client, me)
+    google.deliver(MARK)
+    assert signal(client, google.latest) == 204
+    judgment = judged(client, me)
+    assert judgment["status"] == "question" and judgment["message"] == "어느 날인가요?"
+    question = judgment["steps"][-1]["question"]
+    assert [o["label"] for o in question["options"]] == ["월요일", "화요일"]
+
+
+def test_model_error_keeps_only_the_error_type(trial, google, monkeypatch, caplog):
+    client, me, _ = trial
+
+    def fail(*args, **kwargs):
+        raise RuntimeError(BODY)
+
+    monkeypatch.setattr(Script, "_generate", fail)
+    connect(client, me)
+    google.deliver(MARK)
+    assert signal(client, google.latest) == 204
+    judgment = judged(client, me)
+    assert judgment["status"] == "failed"
+    assert {"stage": "model_error", "kind": "RuntimeError"} in judgment["steps"]
+    assert BODY not in str(judgment) + caplog.text
+
+
+@pytest.mark.parametrize("change", ["disconnect", "reconnect", "delete"])
+def test_forgetting_mail_cancels_a_pending_judgment(
+    trial, google, mail, engine, monkeypatch, change
+):
+    client, me, _ = trial
+    started, cancelled = threading.Event(), threading.Event()
+
+    async def pause(*args, **kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(Script, "_agenerate", pause)
+    connect(client, me)
+    google.deliver(MARK)
+    assert signal(client, google.latest) == 204
+    assert started.wait(3)
+    assert web(client, me)["mails"][0]["judgment"]["status"] == "running"
+    if change == "delete":
+        with engine.begin() as conn:
+            conn.execute(connections.delete())
+        mail.renew()
+    elif change == "reconnect":
+        connect(client, me, "code-2")
+    else:
+        assert client.delete(CONNECT, headers=me).status_code == 200
+    assert cancelled.wait(3)
+    assert web(client, me)["mails"] == []
+
+
+def test_hook_failure_does_not_lose_the_mail_or_request_redelivery(
+    client, me, mail, google, caplog
+):
+    def broken(event, item):
+        raise RuntimeError(item.subject)
+
+    mail.on_mail = broken
+    connect(client, me)
+    google.deliver("비밀 제목")
+    assert signal(client, google.latest) == 204
+    assert subjects(client, me) == ["비밀 제목"]
+    assert "비밀 제목" not in caplog.text
+
+
+@pytest.mark.parametrize(("owner", "mark"), [("dev1", ""), ("", MARK), ("dev1", "12345")])
+def test_invalid_trial_blocks_startup_and_rollout(proxy, engine, monkeypatch, owner, mark):
+    monkeypatch.setenv("HEARTS_MAIL_TRIAL_OWNER", owner)
+    monkeypatch.setenv("HEARTS_MAIL_TRIAL_MARK", mark)
+    with pytest.raises(RuntimeError, match="HEARTS_MAIL_TRIAL_MARK"):
+        shared_client(proxy)
+    with pytest.raises(SystemExit, match="DEPLOY_CHECK_FAILED mail_trial"):
+        deploy_check.main()
 
 
 def test_repeated_or_late_signal_reads_nothing_again(client, me, google):
