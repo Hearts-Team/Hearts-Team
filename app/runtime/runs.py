@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -59,6 +59,7 @@ from app.core.usage import UsageTracker, active_usage, using
 from app.integration import public_tools
 from app.integration.connectors import schedule
 from app.integration.connectors import search as search_provider
+from app.integration.files import files_for
 from app.integration.venues import Book, CalendarPlan, Changed
 from app.interaction import web_search
 from app.interaction.computer_use import transport
@@ -69,7 +70,7 @@ from app.memory import conversation
 from app.memory.evidence import Evidence, MemoryChanged, MemoryInput
 from app.memory.store import MemoryStore
 
-from . import chat_preferences
+from . import chat_preferences, file_tools
 from .check_end import build_closed_check, confirmed_close
 from .check_execution import (
     CheckExecution,
@@ -271,6 +272,9 @@ class RunRecord(BaseModel):
     memory_plan: conversation.MemoryPlan | None = None
     # 앞 실행에서 넘겨받은 말. 그래프를 시작한 뒤에는 체크포인트의 사본을 쓴다.
     previous: conversation.Exchange | None = None
+    # 이번 말에 첨부한 파일과 앞의 말마다 본 파일의 ID. 이름과 내용은 저장하지 않는다.
+    files: list[UUID] = Field(default_factory=list, exclude_if=lambda v: not v)
+    previous_files: list[list[UUID]] = Field(default_factory=list, exclude_if=lambda v: not v)
     # 요청을 받은 시각. 재시작한 뒤에도 "이번 주"를 말한 날로 계산한다. 이전 기록에는 없다.
     received_at: datetime | None = None
     search: web_search.SearchPreview | None = None
@@ -499,7 +503,9 @@ class Run:
         usage_key_id: UUID | None = None,
         mobile: MobileSession | None = None,
         learn: bool = True,
+        files: Sequence[UUID] = (),
         previous: conversation.Exchange | None = None,
+        previous_files: Sequence[Sequence[UUID]] = (),
         continues: bool = False,
         previous_run_id: UUID | None = None,
         previous_visit: tuple[UUID, str] | None = None,
@@ -511,7 +517,9 @@ class Run:
         run_id = prior[0] if prior else uuid4()
         self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
         self.request_id = request_id
+        self.files = list(files)
         self.previous = previous
+        self.previous_files = [list(turn) for turn in previous_files]
         self._continues = continues
         self._prior_id = previous_run_id
         self._prior_visit = previous_visit
@@ -570,6 +578,13 @@ class Run:
         self.memory_note: str | None = None
         self.memory_plan: conversation.MemoryPlan | None = None
         self.previous: conversation.Exchange | None = None
+        # 파일은 ID만 들고 있다. previous_files는 가장 최근에 주고받은 말부터다.
+        self.files: list[UUID] = []
+        self.previous_files: list[list[UUID]] = []
+        self._opened_files: list[UUID] = []
+        self._file_input: file_tools.FileInput | None = None
+        # 파일 도구를 등록한 실행이 재개되면 파일이 모두 지워졌어도 같은 도구가 필요하다.
+        self._has_file_tools = False
         # 앱이 앞의 답에 이어 보낸 말이다. 앞말을 넘기지 못했어도 참이다.
         self._continues = False
         # 다음 실행에 넘길 추가 질문과 답, 이 대화에 들어 있을 수 있는 기억의 키
@@ -699,6 +714,8 @@ class Run:
         run.memory_note = conversation.safe_note(record.memory_note)
         run.memory_plan = record.memory_plan
         run.previous = record.previous
+        run.files = record.files
+        run.previous_files = record.previous_files
         run.received_at = record.received_at
         if record.trace is not None:
             run.trace = run._trace(record.trace)
@@ -1208,6 +1225,8 @@ class Run:
             memory_note=self.memory_note,
             memory_plan=self.memory_plan,
             previous=self.previous,
+            files=self.files,
+            previous_files=self.previous_files,
             venues=self.venues,
             received_at=self.received_at,
         )
@@ -1438,6 +1457,23 @@ class Run:
             messages=[*older, *said], memory_keys=sorted(self._memory_keys)
         )
 
+    def seen_files(self) -> list[list[UUID]]:
+        """사용자가 이 답에 이어 말할 때 다시 볼 파일. 말마다 나누어 오래된 것부터 빠지게 한다.
+
+        앞말과 달리 답하지 못했거나 재시작한 실행에서도 넘긴다. 다음 실행이 저장소에서 다시 확인한다.
+        """
+        if (
+            self.result is None
+            or self.checks is not None
+            or self.mobile is not None
+            or self.summary is None
+            or self.now() - self.summary.occurred_at >= CLARIFICATION_TTL
+        ):
+            return []
+        own = list(dict.fromkeys([*self._opened_files, *self.files]))
+        turns = [own, *self.previous_files][: file_tools.FOLLOW_UPS]
+        return turns if any(turns) else []
+
     def _unconstrained_start(self) -> bool:
         return (
             self.check is None
@@ -1452,6 +1488,8 @@ class Run:
         return (
             self.voice_character is None
             and self.routes.automatic
+            # 첨부한 파일은 모델이 봐야 답할 수 있다.
+            and not self.files
             and not self._continues
             and self._unconstrained_start()
             and not conversation.enabled()
@@ -1468,6 +1506,9 @@ class Run:
             return None, False
 
         goal = self.task.goal
+        if self.files:
+            # 인사나 일정을 물었어도 첨부를 함께 봐야 한다. 앱이 대신 넣은 문장에는 기억할 말이 없다.
+            return None, goal == file_tools.NO_TEXT
         text = greeting_reply(goal)
         if self._continues:
             # 앞말이 만료됐어도 답은 모델이 한다. 숫자는 앞에서 물어본 전화번호일 수 있다.
@@ -1613,6 +1654,12 @@ class Run:
                     tools.extend(preferences)
                     rules.append(chat_preferences.RULES)
             return tools, rules
+        if self._file_input:
+            rules.append(file_tools.RULES)
+            tools.extend(self._file_input.specs(self.task, self.trace.stop_requested.is_set))
+            self._has_file_tools = True
+        elif self.files:
+            rules.append(file_tools.UNREADABLE_RULES)
         if self.mode != "mock" and self.phone:
             rules.append(PHONE_RULES)
             tools.append(
@@ -1817,6 +1864,22 @@ class Run:
             if self.chat_only:
                 raise
 
+    async def _load_files(self) -> file_tools.FileInput | None:
+        """파일을 보낸 적이 있을 때만 도구를 붙인다. 내용은 모델에 보낼 때 읽는다."""
+        if self.mode != "openai" or self.chat_only:
+            return None
+        files = files_for(self.storage, self.task.scope)
+        if files is None:
+            return None
+        # 가장 최근의 말에서 본 파일이 앞에 온다. 한 요청의 한도를 넘으면 뒤에서부터 빠진다.
+        earlier = [file_id for turn in self.previous_files for file_id in turn]
+        found = file_tools.FileInput(files, self.files, earlier)
+        await found.refresh()
+        # 재시작한 실행의 체크포인트에는 이미 요청한 파일 도구가 남았을 수 있다.
+        if found.known or found.sent or found.earlier or self._has_file_tools or self.restored:
+            return found
+        return None
+
     async def _execute(self) -> None:
         try:
             if self.accepted and not await self._can_resume():
@@ -1946,6 +2009,8 @@ class Run:
                 model, rules = await self._model(), []
             else:
                 model = await self._model()
+                self._file_input = await self._load_files()
+                self.trace.raise_if_stopped()
                 tools, rules = self._tools()
             # 서버에서 답할 수 있는 요청과 단일 가상 일정은 공공데이터 후보가 필요하지 않다.
             if (
@@ -1954,6 +2019,7 @@ class Run:
                 and not self.chat_only
                 and self.mode != "mock"
                 and self.task.scope.account_id is None
+                and self.task.goal != file_tools.NO_TEXT
                 and not (
                     not self.storage.shared
                     and self._can_answer_directly()
@@ -2015,6 +2081,10 @@ class Run:
                     Evidence(scope=self.task.scope, versions={}),
                     conversation.now,
                 )
+            if self._file_input:
+                # 사진과 문서를 읽을 때도 추론이 길어진다.
+                self._file_input.model = model
+                model.max_tokens = MEMORY_ANSWER_MAX_TOKENS
             if context is not None or memory is not None:
                 model.max_tokens = MEMORY_ANSWER_MAX_TOKENS
             elif self.previous is not None and not self.previous.memory_keys:
@@ -2028,6 +2098,7 @@ class Run:
                 answer_rules=self._answer_rules if self.check is None else None,
                 choice_review=review_choice if self.venues and not self.chat_only else None,
                 memory=memory,
+                files=self._file_input,
                 checkpointer=self.storage.saver,
                 allow_clarification=True,
                 check_selection=self.check.selection if self.check else None,
@@ -2045,6 +2116,7 @@ class Run:
                 throttle_delays=BEDROCK_THROTTLE_DELAYS if self.mode != "mock" else (),
             )
             output = self._voice_output()
+            finished = False
             try:
                 self._event_offset = len(self.events)
                 result = await agent.run(
@@ -2061,10 +2133,16 @@ class Run:
                 if output and self.mode == "mock" and result.status == TaskStatus.COMPLETED:
                     output.feed(result.message)
                     await output.finish()
+                finished = True
             finally:
                 # 결과를 공개하고 DB를 정리하는 동안 늦은 음성이 SSE에 추가되지 않게 한다.
                 if output:
                     await output.cancel()
+                if files := self._file_input:
+                    # 이름과 설명을 든 객체는 끝난 실행에 남기지 않는다. 이어 말할 때 쓸 ID만 옮긴다.
+                    self._file_input = None
+                    self._opened_files = list(files.opened)
+                    await files.close(finished=finished)
             self.trace.raise_if_stopped()
             self.answer = None
             if self.check and (discard := self._check_discard()):
@@ -2158,6 +2236,7 @@ class Run:
 
         finally:
             self.jpeg = None
+            self._file_input = None
 
     @property
     def dial_expired(self) -> bool:

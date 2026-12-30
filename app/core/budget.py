@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel
 
 from app.contracts.agent_event import BudgetAlert
+from app.contracts.files import MAX_PDF_PAGES
 
 from .pricing import Price
 
@@ -21,6 +22,14 @@ if TYPE_CHECKING:
 
 KST = timezone(timedelta(hours=9))
 NANO = 1_000_000_000
+# 사진과 PDF에 미리 잡는 입력 토큰. 2026-12-30에 OpenAI의 images-vision과 file-inputs 문서를 확인했다.
+# 사진은 32픽셀 조각마다 1.2토큰이고 high는 2,500조각, low는 256조각까지 쓴다. 여유를 더해 잡는다.
+# 우리가 쓰는 모델의 배수는 문서에 없어 같은 계열의 값을 썼다.
+IMAGE_TOKENS = {"high": 4_000, "low": 400}
+# detail을 정하지 않으면 원본 크기로 계산한다. 한 장에 30,000조각까지 받는다.
+IMAGE_TOKENS_UNSET = 36_000
+# PDF는 쪽마다 뽑은 글과 화면(high)을 함께 보낸다. 쪽당 화면 3,000토큰에 글 2,000토큰을 더했다.
+PDF_PAGE_TOKENS = 5_000
 
 
 class DailyBudget(BaseModel):
@@ -39,11 +48,41 @@ class BudgetExceeded(RuntimeError):
         self.alert = alert
 
 
+def _media_tokens(block) -> int | None:
+    """사진이나 파일이면 미리 잡을 토큰. 글이면 None이다."""
+    if not isinstance(block, dict):
+        return None
+    if (kind := block.get("type")) in ("image", "image_url", "input_image"):
+        nested = block.get("image_url")
+        detail = nested.get("detail") if isinstance(nested, dict) else block.get("detail")
+        return IMAGE_TOKENS.get(detail, IMAGE_TOKENS_UNSET)
+    if kind in ("file", "input_file"):
+        # 쪽수는 제공자에게 보내지 않는 extras에 있다. 모르면 받을 수 있는 최대로 잡는다.
+        pages = (block.get("extras") or {}).get("pages")
+        return PDF_PAGE_TOKENS * (pages if type(pages) is int and pages > 0 else MAX_PDF_PAGES)
+    return None
+
+
+def _split_media(message) -> tuple[object, int]:
+    """Base64를 글자 수로 세면 사진 한 장도 한도를 넘는다. 바이트를 빼고 정해 둔 토큰을 잡는다."""
+    if not isinstance(message.content, list):
+        return message, 0
+    sizes = [_media_tokens(block) for block in message.content]
+    if all(size is None for size in sizes):
+        return message, 0
+    content = [
+        block if size is None else {"type": block["type"]}
+        for block, size in zip(message.content, sizes, strict=True)
+    ]
+    return message.model_copy(update={"content": content}), sum(size or 0 for size in sizes)
+
+
 def estimate(messages, options: dict, max_tokens: int, rates: Price) -> int:
     """텍스트·이력·도구 정의의 UTF-8 바이트 수에 프레임 여유와 최대 출력을 합산한다."""
-    data = [m.model_dump(mode="json") for m in messages]
+    texts = [_split_media(m) for m in messages]
+    data = [m.model_dump(mode="json") for m, _ in texts]
     payload = json.dumps([data, options], ensure_ascii=False, default=str)
-    inputs = len(payload.encode()) + 256 + 32 * len(messages)
+    inputs = len(payload.encode()) + 256 + 32 * len(messages) + sum(size for _, size in texts)
     return rates.reserve(inputs, max_tokens)
 
 
