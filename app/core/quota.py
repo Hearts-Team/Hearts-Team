@@ -127,6 +127,8 @@ class QuotaManager:
     """조회·예약은 같은 한도를 사용하고 정산은 예약 시점의 대상과 한도를 따른다."""
 
     plans: PlanProvider | None = field(default=None, repr=False)
+    # 키의 집계 가명을 주인의 가명으로 바꾼다. 없으면 키마다 따로 계산한다.
+    person_of: Callable[[UUID], UUID | None] | None = field(default=None, repr=False)
 
     def _settings(self, *, for_user: bool) -> QuotaSettings | None:
         try:
@@ -142,7 +144,12 @@ class QuotaManager:
             return DailyLimit("background", limit) if limit is not None else None
         if subject.kind == "key":
             limit = settings.for_key(subject.id)
-            return DailyLimit("key", limit, subject.id) if limit is not None else None
+            if limit is None:
+                return None
+            # 키를 새로 받아도 한도가 새로 생기지 않도록 같은 사람의 키는 한 잔액을 쓴다.
+            if person := self._person(subject.id):
+                return DailyLimit("user", limit, person)
+            return DailyLimit("key", limit, subject.id)
 
         # 요금제는 한도만 정한다. 같은 요금제의 사용자끼리 잔액을 공유하지 않는다.
         if self.plans is None:
@@ -154,6 +161,14 @@ class QuotaManager:
         if type(limit) is not int or not 0 <= limit <= 2**63 - 1:
             raise BudgetExceeded("policy_unavailable")
         return DailyLimit("user", limit, uuid5(subject.id, "hearts.quota.user.v1"))
+
+    def _person(self, key: UUID) -> UUID | None:
+        if self.person_of is None:
+            return None
+        try:
+            return self.person_of(key)
+        except Exception:
+            raise BudgetExceeded("policy_unavailable") from None
 
     def daily_budgets(self, subjects: Iterable[BudgetTarget]) -> dict[BudgetTarget, DailyBudget]:
         """동기 조회. 서버 합계(None)와 백그라운드는 관리자만 함께 조회한다."""
