@@ -1078,6 +1078,32 @@ def test_the_plan_the_model_calls_the_same_gets_the_contact(proxy, live, api, kn
         assert last.json()["proposal_ids"] == [] and api[1] == []
 
 
+def test_a_plan_with_another_name_can_be_asked_again(proxy, live, api, monkeypatch):
+    """문자와 이름이 다른 일정에 문의처를 등록했지만 첫 희망 시간이 지났다. 그 일정에서 이어 간다."""
+    clock, real = None, booking.now
+    monkeypatch.setattr(booking, "now", lambda: clock or real())
+    at, slot = soon(3), soon(0) + timedelta(minutes=2)
+    same = [{"number": 1, "same": "yes", "busy": "yes"}]
+    answer = response(call("Reading", steering=False, mine="yes", minutes=60, events=same))
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "팀 회의", at - timedelta(minutes=10))
+        put_event(client, owner, "치과 예약", at)
+        api[1].extend([reads("치과 진료 예약", starts=at), answer])
+        body = _notice(_device(client, owner), f"[시험치과] {spoken(at)} 진료 예약되어 있습니다")
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        uri = f"/api/proposals/{pid}"
+        filled = contact(period(slot, 0.5), period(at + timedelta(hours=5)))
+        first = client.put(uri, headers=owner, json=filled).raise_for_status().json()
+        clock = slot + timedelta(minutes=1)
+        assert offered(client, owner) == []
+        again = client.put(uri, headers=owner, json=filled)
+        assert again.status_code == 200, again.text
+        (shown,) = offered(client, owner)
+        assert shown["proposal_id"] == again.json()["proposal_id"] != first["proposal_id"]
+        assert set(plans(client, owner)) == {"팀 회의", "치과 예약"}
+
+
 @pytest.mark.parametrize("change", ["moved", "deleted", "renamed"])
 def test_an_offer_ends_when_the_user_moves_the_visit(proxy, live, api, change):
     """적어 둔 예약을 스스로 옮기거나 지웠다. 이미 해결한 일을 알리거나 옛 시각으로 문의하지 않는다."""
