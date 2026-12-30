@@ -269,20 +269,17 @@ class KatBookingPhone:
             old = ApprovedCall.model_validate(action.arguments).requirements
             if old.mode != "confirm_within_limits":
                 continue
-            unbooked = FINAL - {"COMPLETED"}
             if old.service_ref == req.service_ref:
                 if old.contact_ref == req.contact_ref:
                     continue
             elif not others or not _may_take(call, old, req.windows):
                 continue
-            else:
-                # 도중에 끊긴 전화는 그 시간을 이미 잡았을 수 있다. 연결되지 않은 전화만 비었다고 본다.
-                unbooked = UNREACHED
             if call.report:
                 # 통화가 끊겼어도 확정했다는 보고가 있으면 예약됐을 수 있다.
                 maybe = call.conflicting_outcome or call.report.outcome in ("CONFIRMED", "UNKNOWN")
             else:
-                maybe = not (call.receipt and call.receipt.status in unbooked)
+                # 도중에 끊긴 전화는 이미 예약했을 수 있다. 연결되지 않은 전화만 예약하지 못했다고 본다.
+                maybe = not (call.receipt and call.receipt.status in UNREACHED)
             if maybe:
                 return True
         return False
