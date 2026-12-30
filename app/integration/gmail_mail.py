@@ -44,6 +44,7 @@ logger = logging.getLogger(__name__)
 
 PUSH_PATH = "/gmail/push"
 SETTINGS = ("HEARTS_GMAIL_PUSH_TOPIC", "HEARTS_GMAIL_PUSH_ACCOUNT")
+TRIAL_SETTINGS = ("HEARTS_MAIL_TRIAL_OWNER", "HEARTS_MAIL_TRIAL_MARK")
 MAX_BODY = 16 * 1024
 RECENT = 20
 # Google은 신청을 7일 뒤에 끝낸다. 하루 한 번 다시 신청하고, 실패하면 다음 확인 때 또 시도한다.
@@ -152,8 +153,7 @@ def settings() -> tuple[str, str] | None:
 
 
 def trial_settings() -> tuple[str, str] | None:
-    owner = os.getenv("HEARTS_MAIL_TRIAL_OWNER", "").strip()
-    mark = os.getenv("HEARTS_MAIL_TRIAL_MARK", "").strip()
+    owner, mark = (os.getenv(name, "").strip() for name in TRIAL_SETTINGS)
     if not owner and not mark:
         return None
     if not owner or len(mark) < 6:
