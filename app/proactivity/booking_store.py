@@ -18,6 +18,7 @@ from .store import (
     Device,
     ProposalRecord,
     Store,
+    StoredProposal,
     StoredPush,
     _insert,
     _owned,
@@ -195,6 +196,22 @@ class BookingStore(Store):
                     receipts.c.review_at == item.review_at,
                 )
                 .values(review_at=next_time)
+            )
+
+    def unresolved(self, owner: Scope) -> list[StoredProposal]:
+        """답할 수 있거나, 답할 기간은 지났어도 예약이 아직 시작하지 않아 다시 제안할 수 있는 것."""
+        p, now = proposals.c, self._now()
+        return self._proposals(
+            owner, p.resolved_at.is_(None), sa.or_(p.expires_at > now, p.starts_at > now)
+        )
+
+    def link(self, owner: Scope, item: Receipt, event_id: UUID, revision: UUID) -> None:
+        """글로 읽은 일이 본인 일정의 어느 것인지 적는다. 그 일정을 옮기면 제안을 내리기 위해서다."""
+        with self._engine.begin() as conn:
+            conn.execute(
+                receipts.update()
+                .where(_owned(receipts, owner), receipts.c.event_id == item.event_id)
+                .values(calendar_id=event_id, revision=revision)
             )
 
     def sources(

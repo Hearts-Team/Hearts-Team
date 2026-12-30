@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time, timedelta
 from enum import StrEnum
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel, Field, model_validator
@@ -716,6 +716,9 @@ def _same_plan(record: ProposalRecord, draft: ProposalRecord) -> bool:
     """
     if record.source is None:
         return False
+    # 문의처를 더한 접수의 번호는 앞 제안과 일정의 번호로 만든다. 그사이 일정의 이름을 고쳤어도 이어진다.
+    if draft.saved.event_id == uuid5(record.saved.proposal.proposal_id, draft.source.resource_id):
+        return True
     if record.source.resource_id == str(record.saved.event_id):
         return _same_time(record, draft) and same_name(
             record.source.facts.subject, draft.source.facts.subject

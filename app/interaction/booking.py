@@ -228,6 +228,26 @@ async def _registered(
     return found[0] if len(found) == 1 else None
 
 
+async def _plan(agenda: Agenda, receipt: Receipt, facts: NotificationFacts) -> AgendaEntry | None:
+    """제안할 때 찾아 둔 본인 일정. 그사이 옮기거나 지웠으면 같은 이름과 시각으로 다시 적은 것을 찾는다."""
+    if receipt.calendar_id != receipt.event_id:
+        try:
+            item = await agenda.get(receipt.calendar_id)
+        except ResourceReadError as exc:
+            if exc.code != "not_found":
+                raise
+        else:
+            if item.window and item.window.start == facts.starts_at:
+                return item
+    return await _registered(agenda, facts)
+
+
+async def _moved_by_user(agenda: Agenda, receipt: Receipt, facts: NotificationFacts) -> bool:
+    """알린 예약(facts)을 적어 둔 본인 일정이 있었는데, 본인이 옮기거나 지워 그 시각에 없는가."""
+    linked = receipt.calendar_id != receipt.event_id
+    return linked and await _plan(agenda, receipt, facts) is None
+
+
 async def _visit_planned(agenda: Agenda, facts: NotificationFacts, since: datetime) -> bool:
     """마감 전에 그 일을 하러 가는 일정을 이미 적어 두었는가.
 
@@ -538,10 +558,13 @@ class Booking:
         # 목록·상세·푸시는 조회 전용이다. 실행 등록 공간이 가득 차도 판단할 수 있다.
         try:
             row, receipt = await self._row(owner, proposal_id)
+            agenda = Agenda(self.storage.store, owner)
             if receipt.periods.windows:
                 if not await self._resources(owner, row, receipt).current():
                     return False
             elif not await self._still_clashing(owner, row):
+                return False
+            elif await _moved_by_user(agenda, receipt, receipt.periods.facts):
                 return False
             evidence = await self.proposals.inspect(owner, proposal_id)
             return evidence.state == "active" and evidence.hold_state == "clear"
@@ -568,7 +591,9 @@ class Booking:
         희망 시간이 차서 숨은 제안은 그 시간이 다시 비면 되돌아온다. 그래서 지금 판단하는 접수(about)가 같은
         일을 말할 때만 닫고 남은 시간으로 다시 돕는다. 확인이나 전화를 맡긴 제안은 보류 중이므로 닫지 않는다.
         """
-        for record in await asyncio.to_thread(self.store.open_proposals, owner):
+        agenda = Agenda(self.storage.store, owner)
+        told = about.periods.facts and about.periods.facts.starts_at
+        for record in await asyncio.to_thread(self.store.unresolved, owner):
             number = record.proposal.proposal_id
             try:
                 _, receipt = await self._row(owner, number)
@@ -578,8 +603,18 @@ class Booking:
                 continue
             if await self.current(owner, number):
                 continue
-            if (await self.proposals.inspect(owner, number)).hold_state == "clear":
-                await asyncio.to_thread(self.store.expire_proposal, owner, number)
+            basis = await self.proposals.inspect(owner, number)
+            if basis.hold_state != "clear":
+                continue
+            close = self.store.expire_proposal
+            # 본인이 예약을 옮기거나 지운 뒤 같은 시각의 안내가 늦게 오면 해결한 일로 닫는다. 다른 알림이 왔을
+            # 때는 만료만 시킨다. 잠깐 옮긴 것이면 되돌린 뒤의 안내에서 다시 도와야 한다. 문의처를 더해
+            # 이어진 제안이 있으면 전화로 옮긴 것일 수 있어, 해결됐는지는 그 제안에서 정한다.
+            facts = basis.source.facts
+            if told and facts.starts_at == told and basis.state != "superseded":
+                if await _moved_by_user(agenda, receipt, facts):
+                    close = self.store.resolve_proposal
+            await asyncio.to_thread(close, owner, number)
 
     async def _judge(self, owner: Scope, receipt: Receipt) -> None:
         """알림에서 뽑은 일을 본인 일정과 비교한다. 문의처를 몰라도 겹치거나 급하면 먼저 알린다."""
@@ -609,7 +644,10 @@ class Booking:
             event_type="notification",
             payload=told.model_dump(mode="json"),
         )
-        if await self.proposals.evaluate(event, calendar):
+        if proposal := await self.proposals.evaluate(event, calendar):
+            if proposal.kind == "schedule_conflict" and (plan := await _registered(agenda, facts)):
+                link = self.store.link, owner, receipt, plan.event_id, plan.revision
+                await asyncio.to_thread(*link)
             self.outbox.changed.set()
         elif facts.deadline:
             later = self.proposals.review_at(facts, facts.deadline)
@@ -642,7 +680,7 @@ class Booking:
             return ProposalView(**proposal.model_dump())
         agenda = Agenda(self.storage.store, owner)
         if facts:
-            item = await _registered(agenda, facts)
+            item = await _plan(agenda, receipt, facts)
             deadline = facts.deadline
             if item and item.deadline:
                 deadline = min(deadline, item.deadline)
@@ -737,9 +775,14 @@ class Booking:
         # 일정에 날짜만 적혀 있어도 알림에 명시한 시각 이후로는 문의하지 않는다.
         if facts.deadline and body.inquiry.windows[-1].end > facts.deadline:
             raise HTTPException(422, "마감 전의 희망 시간을 등록하세요.")
-        item = await _registered(agenda, facts)
-        # 앞서 등록한 예약을 사용자가 옮기거나 지웠으면 옛 시각으로 되살리지 않는다.
-        if receipt.periods.windows and (item is None or item.event_id != receipt.calendar_id):
+        if receipt.periods.windows:
+            item = await _registered(agenda, facts)
+            changed = item is None or item.event_id != receipt.calendar_id
+        else:
+            item = await _plan(agenda, receipt, facts)
+            changed = item is None and receipt.calendar_id != receipt.event_id
+        # 알린 예약을 사용자가 옮기거나 지웠으면 옛 시각으로 되살리지 않는다.
+        if changed:
             raise HTTPException(409, _CHANGED)
         event_id = item.event_id if item else uuid5(proposal_id, "agenda")
         window, start = item.window if item else None, facts.starts_at
