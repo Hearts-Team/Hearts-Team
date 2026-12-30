@@ -16,11 +16,14 @@ CLIENT_HEADERS = {
     b"content-type",
     b"last-event-id",
     b"origin",
+    # 서버가 Android 앱인지 구분할 때 쓴다. nginx도 그대로 넘긴다.
+    b"user-agent",
     b"x-api-key",
     b"x-calendar-access-token",
     b"x-file-id",
     b"x-file-name",
     b"x-hearts-booking-view",
+    b"x-hearts-platform",
     b"x-mobile-token",
 }
 
