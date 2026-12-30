@@ -123,6 +123,19 @@ def test_confirm_agent_is_separate_and_its_tool_fits_the_report_we_accept():
         asyncio.run(client.setup(inquiry_only=True, confirm=True))
 
 
+def test_confirm_agent_is_told_what_the_server_checks_for_a_new_booking():
+    """서버는 새 예약도 예약처가 맞는지와 끝나는 시각을 대조한다. 알리지 않으면 잡고도 미확인으로 끝난다."""
+    api = KatAPI()
+    _, _, confirm = asyncio.run(make_client(api).setup(confirm=True))
+    prompt = api.agents[0]["prompt"]
+    assert "새 예약을 잡는 전화면 예약을 받는 곳이 맞는지 먼저 물으세요." in prompt
+    assert "끝나는 시각도 같은 구간 안이어야 합니다." in prompt
+    assert "넘으면 확정하지 말고" in prompt and "구간을 넘겨 끝나는 시간만 가능하면" in prompt
+    (tool,) = api.tools[confirm]
+    _, booking = tool["inputSchema"]["properties"]["booking"]["description"].split("새 예약이면")
+    assert [booking.count(word) for word in (" MATCHED", "MISMATCHED", "UNKNOWN")] == [1, 1, 1]
+
+
 @pytest.mark.parametrize("mode", ["inquiry_only", "confirm"])
 @pytest.mark.parametrize("drift", ["extra_tool", "changed_tool", "changed_prompt"])
 def test_inquiry_aborts_if_provider_configuration_changed(drift, mode):

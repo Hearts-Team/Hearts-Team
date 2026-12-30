@@ -60,7 +60,12 @@ def wait_for_run(client, path, status, *, headers=None, timeout=3, interval=0.01
     """실행 중인 동안만 기다린다. 다른 상태로 끝나면 즉시 실패한다."""
     deadline = time.monotonic() + timeout
     while True:
-        view = client.get(path, headers=headers).raise_for_status().json()
+        reply = client.get(path, headers=headers)
+        # 서버를 다시 켠 직후처럼 상태를 저장하는 중에는 중간 화면 대신 503을 준다.
+        if reply.status_code == 503 and time.monotonic() < deadline:
+            time.sleep(interval)
+            continue
+        view = reply.raise_for_status().json()
         if view["status"] == status:
             return view
         assert view["status"] == "running", view["status"]

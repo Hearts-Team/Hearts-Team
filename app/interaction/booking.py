@@ -53,8 +53,13 @@ from app.core.quota import QuotaSubject
 from app.core.usage import UsageTracker, using
 from app.integration.agenda import Agenda, AgendaConflict, account_id
 from app.integration.google_login import GoogleLogin
-from app.integration.notice_text import asks_rebooking, moves_deadline, names_a_plan
-from app.integration.notice_times import may_mean
+from app.integration.notice_text import (
+    asks_rebooking,
+    moves_deadline,
+    names_a_plan,
+    says_moved,
+)
+from app.integration.notice_times import may_mean, names_another
 from app.integration.notices import Unread, read_notice
 from app.memory.conversation import enabled as memory_enabled
 from app.memory.idempotency import PersistentOperationStore
@@ -149,7 +154,7 @@ async def _match(
             raise HTTPException(409, "일정 버전이 바뀌었습니다. 최신 원본을 확인하세요.")
         return [item], []
     # 발췌에서 일정의 시간·번호를 만들어 내지 않는다. 항목 전체 이름이 분명할 때만 연결한다.
-    excerpt = _text(body.excerpt)
+    excerpt, moved = _text(body.excerpt), says_moved(body.excerpt)
     matches, unsure = [], []
     for item in await agenda.entries(after=now()):
         if not item.inquiry:
@@ -161,8 +166,20 @@ async def _match(
         if title and title in excerpt and may_mean(at, body.excerpt, body.occurred_at, hour=False):
             # 마감만 적어 둔 일이어도 다른 시각이 적혀 있으면 예약한 시각을 알리는 글일 수 있다.
             sure = may_mean(at, body.excerpt, body.occurred_at, hour=True)
+            # "31일 15시에서 3일 10시로 변경"에는 옮기기 전의 때도 적혀 있다. 새 때는 글을 읽어야 안다.
+            if moved and names_another(at, body.excerpt, body.occurred_at):
+                sure = False
             (matches if sure else unsure).append(item)
     return matches, unsure
+
+
+def _tells(item: AgendaEntry, facts: NotificationFacts, *, moved: bool) -> bool:
+    """이름과 날로 찾은 일정(item)의 지금 소식인가. 글에서 읽은 때(facts)가 그 일정을 옮긴 때이면 아니다."""
+    if facts.starts_at:
+        return item.window is not None and item.window.start == facts.starts_at
+    return not moved or bool(
+        item.deadline and _same_deadline(_last_moment(item.deadline), _last_moment(facts.deadline))
+    )
 
 
 def _device_facts(notice: IncomingNotification) -> NotificationFacts | None:
@@ -744,6 +761,7 @@ class Booking:
                     raise HTTPException(409, _CHANGED)
                 async with Agenda.edit(self.storage.store, owner) as agenda:
                     new = await self._enroll(agenda, source, receipt, facts, body, digest)
+                    await self._check_held(agenda, owner, row, new, body.inquiry.phone_number)
                 self.storage.evidence_changed(owner)
                 saved = await asyncio.to_thread(self.store.receive, owner, source, (new,))
             (saved,) = saved
@@ -757,6 +775,27 @@ class Booking:
                 # 끝나는 시각을 알고 보니 겹치지 않는다. 나중에 정말 겹치면 다시 알린다.
                 raise HTTPException(409, "겹치지 않아 더 도울 일이 없습니다.")
         return await self.proposals.get_proposal(owner, rows[0].proposal_id)
+
+    async def _check_held(
+        self, agenda: Agenda, owner: Scope, row, receipt: Receipt, number: str
+    ) -> None:
+        """확정도 맡길 수 있는 번호면 앞선 전화가 잡았을 수 있는 시간은 저장하기 전에 다시 고르게 한다.
+
+        그대로 저장하면 시간만 물을 수 있는데, 물은 뒤에는 이 예약으로 다시 전화하지 않아 일을 끝낼 수 없다.
+        이미 일정에 있어 제안에서 빠질 시간은 보지 않는다. 남은 시간으로는 확정까지 맡길 수 있다.
+        """
+        windows = receipt.periods.windows
+        _, events = await agenda.context(receipt.calendar_id, windows)
+        slots = available_windows(windows, events, now())
+        resources = self._resources(owner, row, receipt)
+        phone = KatBookingPhone(
+            self.phone, owner, resources, inquiry_numbers=frozenset({number}), now=now
+        )
+        if phone.held_by(resources.refs, slots) == "other":
+            raise HTTPException(
+                422,
+                "앞서 맡긴 전화로 잡았거나 잡을 수 있는 시간과 겹쳐요. 겹치지 않는 희망 시간을 골라 주세요.",
+            )
 
     async def _registration(self, owner: Scope, source: UUID) -> tuple[UUID, list[Receipt]]:
         """이 제안에 문의처를 더한 마지막 접수. 그것으로 만든 제안도 답 없이 끝났으면 거기에 새로 더한다."""
@@ -800,6 +839,12 @@ class Booking:
                 raise HTTPException(422, "예약이 끝나는 시각을 확인하세요.")
             window = TimeWindow(start=start, end=body.ends_at)
         try:
+            # 저장하고 나면 번호를 고칠 화면이 없고, 확인이 끝난 일은 다시 제안하지 않는다.
+            if not allowed_destination(body.inquiry.phone_number):
+                raise HTTPException(
+                    422,
+                    "지금은 이 번호로 전화할 수 없어요. 번호를 확인하거나 예약처에 직접 문의해 주세요.",
+                )
             draft = AgendaWrite(
                 title=item.title if item else facts.subject,
                 window=window,
@@ -975,7 +1020,9 @@ class Booking:
         item = await _registered(agenda, facts) if facts else None
         if item and item.inquiry and (linked := await link([item])):
             return linked
-        if facts and facts.starts_at is None and (linked := await link(unsure)):
+        moved = says_moved(notice.excerpt)
+        told = [item for item in unsure if facts and _tells(item, facts, moved=moved)]
+        if linked := await link(told):
             return linked
         rebook = asks_rebooking(notice.excerpt)
         return (_reading(nid, digest, notice.occurred_at, facts, rebook=rebook),)

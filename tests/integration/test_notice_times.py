@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from app.integration.notice_times import confirm, may_mean
+from app.integration.notice_times import confirm, may_mean, names_another
 
 # 2026년 12월 29일 화요일 오전 10시. 연말이라 연도를 틀리기 쉽다.
 RECEIVED = datetime.fromisoformat("2026-12-29T10:00:00+09:00")
@@ -261,6 +261,22 @@ def test_midnight_at_the_end_of_a_day():
 )
 def test_a_plan_with_the_same_name_can_be_another_visit(text, same):
     assert may_mean(at("2026-12-30T15:00"), text, RECEIVED, hour=True) is same
+
+
+@pytest.mark.parametrize(
+    ("text", "another"),
+    [
+        ("치과 예약이 12월 31일 15시에서 1월 3일 10시로 변경되었습니다", True),
+        ("치과 예약이 12월 31일 15시에서 17시로 변경되었습니다", True),
+        ("치과 예약이 12월 31일 3시로 변경되었습니다", False),
+        ("치과 예약이 모레(31일) 오후 3시로 변경되었습니다", True),
+        ("치과 예약이 12/31 15:00로 변경되었습니다", False),
+        ("치과 예약이 변경되었습니다", False),
+    ],
+)
+def test_another_day_or_hour_in_the_message_is_noticed(text, another):
+    """달을 밝히지 않은 날은 다음 달일 수도 있어 다른 날로 본다."""
+    assert names_another(at("2026-12-31T15:00"), text, RECEIVED) is another
 
 
 def test_an_hour_in_the_message_does_not_rule_out_a_deadline():

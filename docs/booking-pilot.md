@@ -6,7 +6,7 @@
 
 1. 운영 사용자와 분리한 시험 계정을 준비한다. API 키를 본인 기기에만 저장한다. `GET /api/config`에서 `inbox.lab=false`, `booking.proposals=true`를 확인한다. 개인 일정 API에 한국 시간 기준 내일 15시부터 16시까지 팀 회의를 만든다. [클라이언트 계약](interfaces.md#iphone-예약-알림과-제안함)을 참조한다.
 2. 개발용 iPhone의 푸시 서명은 development다. `HEARTS_APNS_ENVIRONMENT=sandbox`, `HEARTS_APNS_TOPIC=app.hearts.ios`, `HEARTS_APNS_TEAM_ID`, `HEARTS_APNS_KEY_ID`, `HEARTS_APNS_KEY_FILE`을 함께 설정한다. `booking.push_platforms`에서 ios를 확인한다. 서명과 토큰 등록만으로 도착 여부를 판단하지 않는다.
-3. [KAT 발신 설정](kat-calls.md)에 따라 `KAT_API_KEY`, `KAT_RESULT_URL`, `KAT_RESULT_SECRET`을 설정한다. 시범 서버에는 `HEARTS_BOOKING_INQUIRY_NUMBERS`에 동의받은 팀원 번호만 국내 숫자 형식으로 쉼표로 구분해 등록한다. 빈 값은 발신 차단이다. 미설정 시 기존 공용 서버의 사용자 확인 번호 정책이 유지된다. `booking.inquiry`와 콜백 도달 여부를 확인한다.
+3. [KAT 발신 설정](kat-calls.md)에 따라 `KAT_API_KEY`, `KAT_RESULT_URL`, `KAT_RESULT_SECRET`을 설정한다. 시범 서버에는 `HEARTS_BOOKING_INQUIRY_NUMBERS`에 동의받은 팀원 번호만 쉼표로 구분해 등록한다. 확정을 허용한 번호도 이 목록에 있어야 전화할 수 있다. 빈 값은 발신 차단이다. 미설정 시 기존 공용 서버의 사용자 확인 번호 정책이 유지된다. `booking.inquiry`와 콜백 도달 여부를 확인한다.
 4. `HEARTS_MEMORY=1`에서 본인이 질문에 답한 경우에만 검진 후보에 선호 시간을 적용한다. [문자 예시와 복구](notification-contracts.md#iphone-예약-알림)를 참조한다.
 5. 문의처와 시간을 저장한 뒤 받은 최신 제안을 확인한다. 팀원에게 한 번만 문의하고 결과 보고에 포함된 시각이 승인한 구간의 시작과 일치할 때만 다음 단계의 선택지를 만든다. 범위 밖의 시간은 자동 확정하지 않는다.
 

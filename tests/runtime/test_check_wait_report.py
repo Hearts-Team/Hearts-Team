@@ -81,11 +81,12 @@ def _run(scenario):
 def test_report_during_the_wait_moves_the_entry_in_the_same_run(monkeypatch):
     case = Waiting(monkeypatch)
     scene = case.scene
-    model = prepare([call("update_booking_calendar", "write", **SLOT)], "완료")
+    model = prepare()
 
     async def scenario():
         async with case.serve(model) as (client, checks):
             run = await start(client, checks, scene)
+            asked = model.ainvoke.await_count
             await submit_approval(client, run)
             await case.started.wait()
             # 통화 중에는 실행 자리를 차지하지 않고, 끝났다고 말하지도 않는다.
@@ -110,6 +111,8 @@ def test_report_during_the_wait_moves_the_entry_in_the_same_run(monkeypatch):
             # 기다린 뒤에는 다른 실행과 같은 한도 안에서 이어 가야 한다.
             assert held == [True]
             assert scene.phone.dial_count == scene.resources.update_calls == 1
+            # 확정된 구간은 서버가 대조했다. 모델은 승인안을 만든 뒤로 부르지 않는다.
+            assert model.ainvoke.await_count == asked
 
     _run(scenario)
 

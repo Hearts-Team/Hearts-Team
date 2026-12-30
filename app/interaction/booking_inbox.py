@@ -25,11 +25,15 @@ from app.runtime.clarification import public_check_question
 from app.runtime.runs import Run
 
 from . import booking
-from .booking_phone import allowed_destination
+from .booking_phone import KatBookingPhone, allowed_destination
 from .inquiry import InquiryResources, checkup_only
 
 _SEOUL = ZoneInfo("Asia/Seoul")
 _CHECKED = "계정과 예약 정보를 확인했어요"
+_HELD = {
+    "same": "이 예약은 앞선 전화로 이미 처리됐을 수 있어 지금은 시간만 물을 수 있어요.",
+    "other": "앞서 맡긴 전화로 잡았거나 잡을 수 있는 시간과 겹쳐 지금은 시간만 물을 수 있어요.",
+}
 
 
 def _time(value: datetime) -> str:
@@ -127,6 +131,19 @@ async def _checkup_number(request: Request, view: BookingApprovalView) -> str | 
     return number
 
 
+def _why_only_time(request: Request, view: BookingApprovalView) -> str | None:
+    """확정도 맡길 수 있던 번호에서 시간만 묻는 까닭. 말하지 않으면 버튼이 사라져 고장처럼 보인다."""
+    checks, scope = request.state.checks, request.state.scope
+    run = checks.runs.get(view.approval.run_id)
+    if view.allowed_options != ("inquire_only",) or not (run and run.check and run.check.candidate):
+        return None
+    phone = checks.providers.inputs(scope, run.check.proposal_id).phone
+    if not isinstance(phone, KatBookingPhone):
+        return None
+    held = phone.held_by(run.check.candidate.target_refs, view.approval.allowed_windows)
+    return _HELD.get(held)
+
+
 def _masked_destination(destination: str) -> str:
     # 일정의 문의처 이름은 자유 입력이다. 구분자를 섞어 번호를 적었어도 노출하지 않는다.
     name, separator, tail = destination.rpartition(" · 끝 ")
@@ -135,14 +152,27 @@ def _masked_destination(destination: str) -> str:
     return destination
 
 
+async def _problem(request: Request, view: BookingApprovalView) -> str:
+    """승인 화면에도 어느 예약을 돕는지 적는다. 예약 시각이 바뀐 안내가 오면 옛 제안도 함께 남는다."""
+    run = request.state.checks.runs[view.approval.run_id]
+    try:
+        proposal = await request.state.booking.proposals.get_proposal(
+            request.state.scope, run.check.proposal_id
+        )
+    except SQLAlchemyError:
+        raise ResourceReadError("unavailable") from None
+    # 확인할지 묻는 말에는 이미 답했다.
+    return proposal.message.removesuffix(" 처리할 방법을 확인할까요?")
+
+
 async def _approval(request: Request, view: BookingApprovalView) -> Card:
     item = view.approval
     inquire = "inquire_only" in view.allowed_options
     confirm = _confirmable(view)
     move = confirm and item.calendar_effect == "update"
     destination = _masked_destination(item.destination)
-    details = [f"문의처: {destination}"]
     number = await _checkup_number(request, view)
+    details = [f"도울 일: {await _problem(request, view)}", f"문의처: {destination}"]
     checkup_call = None
     if number:
         checkup_call = CheckupCall(run_id=item.run_id, destination=destination)
@@ -163,15 +193,10 @@ async def _approval(request: Request, view: BookingApprovalView) -> Card:
             f"승인 기한: {_time(item.expires_at)} · 발신 마감: {_time(view.dial_before)}",
         ]
     )
+    if reason := _why_only_time(request, view):
+        details.append(reason)
     actions = []
     objective = item.objective
-    if inquire:
-        if len(view.allowed_options) > 1 and not confirm:
-            objective = booking_objective(
-                ("inquire_only",), reschedule=False, duration=None, calendar=False
-            )
-        label = "처리하기" if number else "시간만 전화 문의"
-        actions.append(Button(action="booking_inquire_only", label=label, style="primary"))
     if confirm and view.confirm_before:
         details.append(f"전화로 확정할 수 있는 기한: {_time(view.confirm_before)}")
         if move and view.calendar_before:
@@ -182,8 +207,23 @@ async def _approval(request: Request, view: BookingApprovalView) -> Card:
             Button(
                 action="booking_confirm_within_limits",
                 label="전화로 변경 확정 후 기존 일정 이동" if move else "전화해서 확정",
+                style="primary",
             )
         )
+    if inquire:
+        if len(view.allowed_options) > 1 and not confirm:
+            objective = booking_objective(
+                ("inquire_only",), reschedule=False, duration=None, calendar=False
+            )
+        if confirm:
+            details.append(
+                "시간만 문의하면 가능한 시간만 알려 드려요. "
+                "답을 들은 뒤에는 이 예약으로 다시 전화하지 않아요."
+            )
+        # 일을 끝낼 수 있는 선택을 주 버튼으로 둔다. 시간만 문의하면 이 화면으로 돌아올 수 없다.
+        label = "처리하기" if number else "시간만 전화 문의"
+        style = "secondary" if confirm else "primary"
+        actions.append(Button(action="booking_inquire_only", label=label, style=style))
     actions.append(Button(action="booking_decline", label="거절", style="danger"))
     return Card(
         id=_approval_id(request.state.scope, view),
