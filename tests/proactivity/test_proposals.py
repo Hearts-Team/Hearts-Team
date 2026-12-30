@@ -595,6 +595,32 @@ def test_a_conflict_that_was_resolved_is_offered_again_after_an_edit(service):
     assert again.proposal_id != first.proposal_id and inspect(judge, again).state == "active"
 
 
+@pytest.mark.parametrize("resolved", [True, False])
+@pytest.mark.parametrize("other", ["edited", "another"])
+def test_a_moved_booking_left_at_its_old_time_is_not_offered_again(service, resolved, other):
+    """전화로 옮겼지만 일정에는 옛 시각이 남았다. 겹친 회의를 고쳐도 이미 옮긴 예약을 또 옮기자고 하지 않는다."""
+    fields = {"source": "notification", "resource_id": "own", "revision": "r1"}
+
+    def offer(judge, meeting):
+        one = message("가상 수업", "9 15:00", **fields)
+        own = booked(one).model_copy(update={"revision": "r1"})
+        calendar = synced(NOW, own, meeting, period=("9 15:00", "9 15:30"))
+        return asyncio.run(judge.evaluate_calendar(one, calendar, until=at("9 13:00")))
+
+    judge = service()
+    first = offer(judge, MEETING)
+    if resolved:
+        asyncio.run(judge.resolve(ME, first.proposal_id))
+    else:
+        judge._store.expire_proposal(ME, first.proposal_id)
+    if other == "edited":
+        meeting = MEETING.model_copy(update={"title": "팀 주간회의", "revision": "m2"})
+    else:
+        meeting = event("면담", "9 15:00", "9 16:00")
+    # 전화하지 않고 닫은 제안이면 여전히 도울 일이다.
+    assert (offer(judge, meeting) is None) is resolved
+
+
 @pytest.mark.parametrize(
     ("answers", "meeting", "ending"),
     [
