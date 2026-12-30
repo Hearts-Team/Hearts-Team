@@ -45,9 +45,15 @@ def confirm(
         days |= _period_ends(phrase, today)
     clocks = _clocks(phrase)
     clock, day = (local.hour, local.minute), local.date()
+    # "31일 24시"와 "31일 자정까지"는 달력으로는 다음 날 0시다.
+    ends_day = bool(_DAY_END.search(phrase if clocks else text))
+    if deadline and ends_day and clock == (0, 0) and day in days:
+        # 모델이 31일 0시라고 답했다. 0시라고 따로 적혀 있거나 "30일~31일 자정"처럼 30일의 끝일 수도 있으면
+        # 늦추지 않는다. 다만 이미 지난 때를 마감이라고 알려 오지는 않는다.
+        before = day - timedelta(days=1) in days and at > received
+        if not before and not _ZERO.search(phrase if clocks else text):
+            return at + timedelta(days=1)
     if clocks:
-        # "31일 24시"와 "31일 자정까지"는 달력으로는 다음 날 0시다.
-        ends_day = bool(re.search(r"자정|24\s*시|24:00|밤\s*12\s*시", phrase))
         if ends_day and clock == (0, 0) and day not in days:
             day -= timedelta(days=1)
         elif clock not in clocks and not (ends_day and deadline and clock == (23, 59)):
@@ -107,6 +113,8 @@ def _quoted(word: str, text: str) -> bool:
     return bool(re.search(before + r"\s*".join(map(re.escape, word)) + after, text))
 
 
+_DAY_END = re.compile(r"자정|24\s*시(?!간)|24:00|밤\s*12\s*시")
+_ZERO = re.compile(r"(?<!\d)0{1,2}(?:\s*시|:00)")
 _KOREAN_HOURS = (
     "열두",
     "열한",
