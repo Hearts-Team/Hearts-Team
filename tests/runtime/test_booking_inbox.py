@@ -438,6 +438,35 @@ def test_checkup_approval_rechecks_ambiguity(proxy, live, monkeypatch):
         assert not kat.events
 
 
+@pytest.mark.parametrize("deadline", [False, True], ids=["reschedule", "new-booking"])
+@pytest.mark.parametrize("listed", [True, False], ids=["may-confirm", "only-asks"])
+def test_approval_names_its_booking_and_leads_to_the_choice_that_finishes_it(
+    proxy, live, monkeypatch, listed, deadline
+):
+    """시각이 바뀐 안내 뒤에는 옛 제안도 남는다. 어느 예약인지, 시간만 물으면 어떻게 되는지 보고 고른다."""
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    monkeypatch.setenv("HEARTS_KAT_CONFIRM_NUMBERS", NUMBER if listed else "")
+    with shared_client(proxy) as client:
+        _connect_kat(client, live[1])
+        owner, title = _owner(client), "도예 수업"
+        _plan(client, owner, title, deadline=deadline)
+        notice = _notice(_device(client, owner), title)
+        client.post("/api/notifications", headers=owner, json=notice).raise_for_status()
+        (offer,) = _bookings(_page(client, owner))
+        _post(client, owner, offer, "booking_check")
+        card = _wait(client, owner, "booking_inquire_only")
+        # 확인할지 묻는 말은 이미 답한 것이라 옮기지 않는다.
+        told = offer["message"].removesuffix(" 처리할 방법을 확인할까요?")
+        assert told.startswith(title) if deadline else told.endswith("겹쳐요.")
+        assert card["details"][0] == "도울 일: " + told
+        main = "booking_confirm_within_limits" if listed else "booking_inquire_only"
+        assert [b["action"] for b in card["actions"] if b["style"] == "primary"] == [main]
+        assert card["actions"][0]["action"] == main
+        assert any("다시 전화하지 않아요" in line for line in card["details"]) == listed
+        assert not live[1].events
+
+
 def _wait_stage(client, owner, run_id, stage):
     deadline = time.monotonic() + 10
     while True:
@@ -494,7 +523,7 @@ def test_checkup_inquiry_only_follows_same_call_and_never_offers_confirmation(
         assert _actions(approval) == {"booking_inquire_only", "booking_decline"}
         assert "booking_stage" not in approval
         details = " ".join(approval["details"])
-        assert approval["details"][0] == f"문의처: {display}"
+        assert approval["details"][:2] == ["도울 일: " + offer["message"], f"문의처: {display}"]
         assert details.count(_CENTER) == 1 and "개인정보" in details
         assert "확정·변경·취소" in details and not kat.events
         v2 = owner | {BOOKING_HEADER: "2"}
