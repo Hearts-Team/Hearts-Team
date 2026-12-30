@@ -28,12 +28,12 @@ def build(role: ModelRole, routes: ModelRoutes | None = None):
 
 
 @contextmanager
-def step(role: ModelRole, context: UsageTracker | None = None):
-    """한 판단 안의 형식 재요청과 429 재시도는 같은 호출 ID를 쓴다."""
+def step(role: ModelRole, context: UsageTracker | None = None, *, answer: type | None = None):
+    """한 판단 안의 형식 재요청과 429 재시도는 같은 호출 ID를 쓴다. answer는 요청할 응답 형식이다."""
     tracker = context or active_usage.get() or UsageTracker()
     if tracker.routes is None:
         tracker.routes = ModelRoutes.load()
-    with using(tracker), model_step(role=role):
+    with using(tracker), model_step(role=role, answer=answer and answer.__name__):
         yield tracker
 
 
@@ -139,7 +139,7 @@ async def structured[T: BaseModel](
     budget: WaitBudget | None = None,
     **options,
 ) -> T:
-    with step(role, context):
+    with step(role, context, answer=schema):
         chat = await resolve(role, model)
         chain = chat.with_structured_output(schema)
         result = await retry_model(

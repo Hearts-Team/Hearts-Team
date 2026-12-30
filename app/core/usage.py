@@ -294,6 +294,7 @@ class UsageTracker:
 @dataclass
 class _Step:
     role: ModelRole
+    answer: str | None = None
     call_id: UUID = field(default_factory=uuid4)
     attempts: int = 0
     stream: AsyncGenerator | None = None
@@ -304,9 +305,11 @@ _step: ContextVar[_Step | None] = ContextVar("model_step", default=None)
 
 
 @contextmanager
-def model_step(*, role: ModelRole = ModelRole.AGENT, browser: bool = False):
+def model_step(
+    *, role: ModelRole = ModelRole.AGENT, browser: bool = False, answer: str | None = None
+):
     """같은 판단 단계의 두 번째 전송부터 재시도다. 병렬 브라우저 판단은 각각 새 단계다."""
-    token = _step.set(_Step(ModelRole.BROWSER_PLAN if browser else role))
+    token = _step.set(_Step(ModelRole.BROWSER_PLAN if browser else role, answer))
     try:
         yield
     finally:
@@ -402,7 +405,7 @@ def using(context: UsageTracker | None):
 def log_phase(stage: Stage, *, background: bool = False):
     """현재 실행을 이어받고, 독립 작업이면 이 블록에만 쓸 집계와 로그를 만든다."""
     tracker = active_usage.get() or UsageTracker(background=background)
-    with using(tracker), tracker.log.phase(stage) as call_id, tracker.log.parent(call_id):
+    with using(tracker), tracker.log.phase(stage):
         yield tracker
 
 
@@ -490,6 +493,7 @@ async def transmission(model, messages, options) -> AsyncGenerator[tuple[_Wait, 
             call_id=step.call_id,
             attempt=attempt_number,
             role=step.role,
+            answer=step.answer,
             model_id=model_id,
             error_code=error_code,
             input_tokens=None if attempt.missing else attempt.inputs,

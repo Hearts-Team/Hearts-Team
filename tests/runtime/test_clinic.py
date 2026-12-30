@@ -28,7 +28,7 @@ from tests.interaction.test_phone import sample_report
 from tools.phone_lab.clinic import Clinic
 
 from .api_helpers import issue, shared_client, wait_for_run
-from .test_booking_inquiries import _connect_kat, _device, _notice, _outcome, _plan
+from .test_booking_inquiries import _connect_kat, _device, _korean, _notice, _outcome, _plan
 from .test_booking_inquiries import live as live
 
 
@@ -187,7 +187,9 @@ def journey(proxy, live, monkeypatch):
             report = {
                 "operationId": operation,
                 "outcome": "ANSWERED" if answer else "DECLINED",
-                "alternatives": [approval["allowed_windows"][-1]["start"]] if answer else [],
+                "alternatives": [_korean(approval["allowed_windows"][-1]["start"])]
+                if answer
+                else [],
             }
             client.post(
                 "/kat/result", headers=sample_report(operation)[0], json=report

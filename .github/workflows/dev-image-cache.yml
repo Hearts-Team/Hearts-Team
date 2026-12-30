@@ -1,0 +1,31 @@
+name: Dev Docker dependency cache
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# PR caches belong to refs/pull/*/merge. Write a separate cache from dev
+# even when Backend CI deploys a tested PR image without running Docker.
+jobs:
+  dependencies:
+    if: github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Let an existing warm-up finish before the latest push reuses it.
+    concurrency: hearts-dev-dependency-cache
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          target: dependencies
+          outputs: type=cacheonly
+          provenance: false
+          cache-from: type=gha,scope=hearts-dev-dependencies
+          cache-to: type=gha,mode=max,scope=hearts-dev-dependencies

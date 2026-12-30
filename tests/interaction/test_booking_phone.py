@@ -1,6 +1,7 @@
 """승인한 문의 한 건만 발신하고, 중단·통신 오류·재시작 후에는 결과만 조회한다."""
 
 import asyncio
+from dataclasses import replace
 from datetime import timedelta
 from uuid import uuid4
 
@@ -14,7 +15,7 @@ from app.contracts.interfaces import ActionConflict, DispatchGate
 from app.contracts.operations import ResourceReadError
 from app.integration.connectors.kat import KatClient, KatSettings
 from app.interaction.booking_phone import KatBookingPhone
-from app.interaction.phone import PhoneService
+from app.interaction.phone import InquiryReport, PhoneService
 from mocks.check_fixtures import CheckExample
 from tests.runtime.test_check_grants import candidate_for
 
@@ -55,12 +56,13 @@ class Inquiry:
         scene.resources.resolve_contact.side_effect = None
         scene.resources.resolve_contact.return_value = self.contact
 
-    def provider(self, service):
+    def provider(self, service, *, checkup_only=False):
         return KatBookingPhone(
             service,
             self.scene.scope,
             self.scene.resources,
             inquiry_numbers=frozenset({NUMBER}),
+            checkup_only=checkup_only,
             now=self.scene.now,
         )
 
@@ -78,6 +80,94 @@ class Inquiry:
         assert self.bind(self.action)
         result = await self.phone.invoke(self.action, gate=self.gate)
         return CallEvidence.from_result(self.action, result)
+
+
+@pytest.mark.parametrize("listed", [None, "", " , ", "020000001"])
+def test_checkup_requires_explicit_team_number_for_review_and_binding(monkeypatch, listed):
+    key = "HEARTS_BOOKING_INQUIRY_NUMBERS"
+    monkeypatch.setenv(key, NUMBER)
+    case = Inquiry()
+    case.phone = case.provider(case.phone.service, checkup_only=True)
+    if listed is None:
+        monkeypatch.delenv(key)
+    else:
+        monkeypatch.setenv(key, listed)
+
+    async def scenario():
+        for phone in (case.phone, case.provider(case.phone.service, checkup_only=True)):
+            case.phone = phone
+            support = await phone.assess(case.scene.scope, case.scene.inquiry.requirements)
+            assert support.status == "unsupported"
+            assert not case.bind(case.action)
+        assert not case.fake.events
+
+    asyncio.run(scenario())
+
+
+def test_checkup_rejects_confirmation_even_if_kat_can_confirm(monkeypatch):
+    monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", NUMBER)
+    case = Inquiry()
+    case.client.settings = replace(case.client.settings, confirm_numbers=frozenset({NUMBER}))
+    strict = case.provider(case.phone.service, checkup_only=True)
+    req = case.scene.confirm.requirements.model_copy(update={"disclosure_fields": ()})
+    call = case.scene.confirm.model_copy(update={"requirements": req, "disclosures": ()})
+    action = case.action.model_copy(update={"arguments": call.model_dump(mode="json")})
+    case.decision = case.decision.model_copy(update={"option_id": "confirm_within_limits"})
+    approval = case.view.approval.model_copy(update={"disclosure_fields": ()})
+    case.view = case.view.model_copy(update={"approval": approval})
+
+    async def scenario():
+        assert (await case.phone.assess(case.scene.scope, req)).status == "supported"
+        assert case.bind(action)
+        case.phone = strict
+        assert (await strict.assess(case.scene.scope, req)).status == "unsupported"
+        assert not case.bind(action)
+        assert not case.fake.events
+
+    asyncio.run(scenario())
+
+
+def test_unsetting_checkup_allowlist_during_last_contact_read_prevents_dial(monkeypatch):
+    key = "HEARTS_BOOKING_INQUIRY_NUMBERS"
+    monkeypatch.setenv(key, NUMBER)
+    case = Inquiry()
+    case.phone = case.provider(case.phone.service, checkup_only=True)
+
+    async def changed(*args):
+        monkeypatch.delenv(key)
+        return case.contact
+
+    case.scene.resources.resolve_contact.side_effect = changed
+    evidence = asyncio.run(case.dial())
+    assert (evidence.dispatch, evidence.reason) == ("not_sent", "target_changed")
+    assert not case.fake.dials
+
+
+@pytest.mark.parametrize("mismatch", ["operation", "history", "missing", "NO_ANSWER", "BUSY"])
+def test_checkup_needs_completed_call_and_matching_report(monkeypatch, mismatch):
+    monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", NUMBER)
+    case = Inquiry()
+    case.phone = case.provider(case.phone.service, checkup_only=True)
+    action = case.action
+
+    async def scenario():
+        assert (await case.dial()).report == "pending"
+        record = case.phone.service.calls[action.operation_id]
+        case.fake.state = mismatch if mismatch in ("NO_ANSWER", "BUSY") else "COMPLETED"
+        if mismatch != "missing":
+            record.history_id = "different" if mismatch == "history" else "history"
+            record.report = InquiryReport(
+                operationId=uuid4() if mismatch == "operation" else action.operation_id,
+                outcome="ANSWERED",
+                alternatives=(case.scene.windows[0].start,),
+                request_key="report",
+            )
+        evidence = CallEvidence.from_result(action, await case.phone.recover(action))
+        assert evidence.dispatch == "sent" and evidence.report == "pending"
+        assert evidence.answer == "unknown" and not evidence.alternatives
+        assert len(case.fake.dials) == 1
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("stop", [True, False], ids=["stopped", "expired"])
@@ -104,6 +194,23 @@ def test_last_contact_read_can_still_abort_dispatch(stop):
         assert not case.fake.dials
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "code,reason",
+    [
+        ("not_found", "target_changed"),
+        ("revoked", "target_changed"),
+        ("unavailable", "unsupported"),
+        ("incomplete", "unsupported"),
+    ],
+)
+def test_only_a_changed_source_is_told_as_a_changed_target(code, reason):
+    case = Inquiry()
+    case.scene.resources.resolve_contact.side_effect = ResourceReadError(code)
+    evidence = asyncio.run(case.dial())
+    assert (evidence.dispatch, evidence.reason) == ("not_sent", reason)
+    assert not case.fake.dials
 
 
 def test_lost_dial_receipt_does_not_grant_another_send():

@@ -92,7 +92,7 @@ def test_missed_offer_requires_fresh_evidence_and_cannot_repeat_after_restart(mo
         asyncio.run(asyncio.wait_for(scenario(case), 5))
 
 
-def test_repair_missing_calendar_once_and_read_same_result_after_restart(monkeypatch):
+def test_restart_after_calendar_repair_only_saves_the_verified_result(monkeypatch):
     scene, storage = CheckExample(), checkpoint.memory_storage()
     execution = enable_execution(scene)
     model = script(
@@ -130,7 +130,12 @@ def test_repair_missing_calendar_once_and_read_same_result_after_restart(monkeyp
             assert model.ainvoke.await_count == 3
             assert OFFER_HINT in model.ainvoke.await_args.args[0][-1].text
             address = f"/api/runs/{run.id}"
-            await approve(client, run)
+            # 일정 보완까지 마친 그래프가 종료 행을 쓰기 직전에 중단된다.
+            with monkeypatch.context() as patch:
+                patch.setattr(run, "_finish", AsyncMock())
+                await approve(client, run)
+            assert run.check.execution.finished and not run.result
+            assert model.ainvoke.await_count == 8
             # 한 실행에서 승인 전 제안 보완을 썼어도 승인 뒤에는 일정 보완 한 번이 남는다.
             hints = [
                 turn.args[0][-1].text
@@ -139,6 +144,11 @@ def test_repair_missing_calendar_once_and_read_same_result_after_restart(monkeyp
             ]
             assert len(hints) == 2 and OFFER_HINT in hints[0] and "일정 반영" in hints[1]
             assert OFFER_HINT not in str(model.ainvoke.await_args.args[0])
+
+        async with serve(monkeypatch, scene, model, storage, execution=execution) as (
+            client,
+            checks,
+        ):
             closed = (await checks.ledger.body(run.id))["closed_check"]
             assert closed["execution"]["repair_entered"] and not closed["missing"]
             assert closed["execution"]["calendar"]["call_id"] == "repair"
@@ -174,6 +184,7 @@ def test_lost_end_reply_and_failed_cleanup_only_retry_cleanup(monkeypatch):
             checks,
         ):
             run = await start(client, checks, scene)
+            address = f"/api/runs/{run.id}"
             save = checks.ledger.save
             attempts = []
 
@@ -192,7 +203,14 @@ def test_lost_end_reply_and_failed_cleanup_only_retry_cleanup(monkeypatch):
             closed = (await checks.ledger.body(run.id))["closed_check"]
             assert attempts == [closed] and closed["cleanup_pending"]
             assert closed["status"] == "partial_failed" and closed["missing"] == ["calendar"]
+            assert closed["booking_result"]["outcome"] == "CONFIRMED"
             assert closed["booking_result"]["calendar"] == "failed" and closed["resolve"]
+            assert closed["execution"]["phone"]["evidence"]["effect"] == "rescheduled"
+            assert closed["execution"]["finished"] and closed["execution"]["calendar"] is None
+            assert {tool.name for tool in model.bind_tools.call_args.args[0]} == {
+                "inspect_booking",
+                "update_booking_calendar",
+            }
             assert run.result.message == closed["booking_result"]["summary"]
             assert run.id not in checks.runs and "캘린더까지 바꿨어요" not in run.result.message
             assert closed["execution"]["repair_entered"] and model.ainvoke.await_count == 4
@@ -207,7 +225,8 @@ def test_lost_end_reply_and_failed_cleanup_only_retry_cleanup(monkeypatch):
             assert not saved["cleanup_pending"] and saved["expires_at"] == closed["expires_at"]
             assert saved["first_result_digest"] == closed["first_result_digest"]
             assert run.id not in checks.runs
-            await _check_view(client, f"/api/runs/{run.id}", closed)
+            view = await _check_view(client, address, closed)
+            assert view["status"] == "partial_failed" and "캘린더까지 바꿨어요" not in str(view)
             activity.assert_awaited_once()
             assert scene.phone.dial_count == 1 and scene.resources.update_calls == 0
             assert model.ainvoke.await_count == 4
@@ -378,32 +397,3 @@ def test_window_conflict_requires_current_calendar_evidence(monkeypatch):
 
     for case in ("current", "retry", "expired"):
         asyncio.run(asyncio.wait_for(scenario(case), 10))
-
-
-def test_finished_graph_recovers_verified_changes_without_reopening_providers(monkeypatch):
-    scene, storage = CheckExample(), checkpoint.memory_storage()
-    execution = enable_execution(scene)
-    model = prepare([call("update_booking_calendar", "write", **SLOT)], "모델 응답")
-
-    async def scenario():
-        async with serve(monkeypatch, scene, model, storage, execution=execution) as (
-            client,
-            checks,
-        ):
-            run = await start(client, checks, scene)
-            with monkeypatch.context() as patch:
-                patch.setattr(run, "_finish", AsyncMock())
-                await approve(client, run)
-            assert run.check.execution.finished and not run.result
-            calls = model.ainvoke.await_count
-        # 승인·발신 모듈을 다시 만들지 않고 저장된 그래프와 최초 승인 근거만 대조한다.
-        async with serve(monkeypatch, scene, model, storage, execution=execution) as (
-            client,
-            checks,
-        ):
-            view = (await client.get(f"/api/runs/{run.id}")).json()
-            assert view["status"] == "completed" and view["booking_result"]["calendar"] == "updated"
-            assert run.id not in checks.runs and model.ainvoke.await_count == calls
-            assert scene.phone.dial_count == scene.resources.update_calls == 1
-
-    asyncio.run(asyncio.wait_for(scenario(), 10))

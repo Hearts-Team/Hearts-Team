@@ -18,7 +18,16 @@ from tests.interaction.test_phone import sample_report
 
 from .api_helpers import issue, shared_client, wait_for_run
 from .run_helpers import until
-from .test_booking_inquiries import NUMBER, TOKEN, _device, _model, _notice, _outcome, _plan
+from .test_booking_inquiries import (
+    NUMBER,
+    TOKEN,
+    _device,
+    _korean,
+    _model,
+    _notice,
+    _outcome,
+    _plan,
+)
 from .test_booking_inquiries import live as live
 
 
@@ -99,7 +108,10 @@ def test_only_an_accepted_check_uses_a_slot_across_restart(proxy, live, api, mon
         run_path = f"/api/runs/{run_id}"
         view = wait_for_run(client, run_path, "waiting_approval", headers=first, timeout=20)
         approval = view["booking_state"]["current"]["approval"]
-        assert client.get(path, headers=first).status_code == 409
+        started = client.get(path, headers=first)
+        assert started.status_code == 409
+        # 기한도 원본도 그대로다. 푸시를 늦게 연 기기에 확인 중일 수 있다고 알린다.
+        assert started.json()["detail"].startswith("이미 확인을 시작했거나")
         assert client.get("/api/proposals", headers=first).json() == []
         inputs = client.app_state["booking"].registry.lookup(owner, UUID(pid))
         assert NUMBER not in repr(vars(inputs.phone))
@@ -248,7 +260,7 @@ def test_result_recovered_after_source_deleted_and_server_restarted(proxy, live,
         operation = dial["inputs"]["operationId"]
         headers, _ = sample_report(operation)
         kat.state = "COMPLETED"
-        slot = approval["allowed_windows"][0]["start"]
+        slot = _korean(approval["allowed_windows"][0]["start"])
         report = {"operationId": operation, "outcome": "ANSWERED", "alternatives": [slot]}
         client.post("/kat/result", headers=headers, json=report).raise_for_status()
         result = _outcome(client, path, owner, "ANSWERED")

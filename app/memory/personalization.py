@@ -1,14 +1,19 @@
 """명시적 선호와 사용자 피드백 관리."""
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 from uuid import UUID, uuid5
 from weakref import WeakValueDictionary
 
-from app.contracts import Memory, PreferenceAnswer
+from pydantic import Field
 
-from .extraction import SEOUL, korean_day
-from .store import MemoryStore
+from app.contracts import Memory, PreferenceAnswer
+from app.core.usage import UsageTracker
+
+from .extraction import SECRET, SEOUL, Judgement, korean_day
+from .store import MemoryStore, SensitiveConsent, memory_key
 
 # 앱의 '오늘의 친해지기' 질문과 같은 글이다. 민감정보를 묻는 질문은 넣지 않는다.
 # ID는 uuid5(NAMESPACE_URL, "https://hearts.app/daily/<앱의 질문 이름>")이다.
@@ -78,6 +83,7 @@ QUESTIONS: dict[UUID, tuple[str, dict[str, str]]] = {
 }
 # 기기의 시계가 서버보다 이만큼 빠른 것까지는 받는다.
 CLOCK_SKEW = timedelta(hours=24)
+REASON_TIMEOUT = 25
 
 # 한 사용자의 답을 읽고 바꾸는 동안 다른 답이 끼어들지 않게 한다. 이 프로세스 안에서만 공유한다.
 _locks = WeakValueDictionary()
@@ -87,6 +93,45 @@ class UnknownAnswer(ValueError):
     """표에 없는 질문이나 선택지, 또는 쓸 수 없는 시각이다. 다시 보내도 저장하지 않는다."""
 
 
+def valid_reason(text: str) -> bool:
+    """기기 제출과 대화의 직접 답변에 같은 기준을 적용한다."""
+    return (
+        0 < len(text) <= 160
+        and text.isprintable()
+        and not SECRET.search(text)
+        and sum(c.isdigit() for c in text) < 6
+        and "@" not in text
+    )
+
+
+async def check_reason(
+    reason: str, usage: UsageTracker, judge: Callable[[str, UsageTracker], Awaitable[Judgement]]
+) -> None:
+    if not valid_reason(reason):
+        raise UnknownAnswer
+    async with asyncio.timeout(REASON_TIMEOUT):
+        found = await judge("내가 이 답을 고른 이유 " + reason, usage)
+    if found.sensitive or not found.about_user:
+        raise UnknownAnswer
+
+
+def _choice(answer: PreferenceAnswer, now: datetime) -> Memory:
+    title, choices = QUESTIONS.get(answer.question_id, ("", {}))
+    choice = choices.get(answer.option_id)
+    if choice is None or answer.answered_at > now + CLOCK_SKEW:
+        raise UnknownAnswer
+    try:
+        at = answer.answered_at.astimezone(UTC)
+        day = korean_day(at.astimezone(SEOUL).date())
+    except OverflowError:
+        raise UnknownAnswer from None
+    return Memory(
+        text=f"'{title}' 질문에 '{choice}'를 고름 ({day}에 답함)",
+        source=f"balance_game_preference:{answer.question_id}@{at.isoformat()}",
+        about_user=True,
+    )
+
+
 async def remember_answer(
     memories: MemoryStore, answer: PreferenceAnswer, *, now: datetime
 ) -> bool:
@@ -94,24 +139,12 @@ async def remember_answer(
 
     중간에 실패하면 이전 답과 새 답이 함께 남을 수 있다. 같은 답을 다시 보내면 마저 지운다.
     """
-    title, choices = QUESTIONS.get(answer.question_id, ("", {}))
-    choice = choices.get(answer.option_id)
-    if choice is None or answer.answered_at > now + CLOCK_SKEW:
-        raise UnknownAnswer
-    try:
-        at = answer.answered_at.astimezone(UTC)
-    except OverflowError:
-        raise UnknownAnswer from None
-    day = korean_day(at.astimezone(SEOUL).date())
+    memory = _choice(answer, now)
+    at = answer.answered_at.astimezone(UTC)
     prefix = f"balance_game_preference:{answer.question_id}@"
-    memory = Memory(
-        text=f"'{title}' 질문에 '{choice}'를 고름 ({day}에 답함)",
-        source=prefix + at.isoformat(),
-        about_user=True,
-    )
 
     def answered(other: Memory) -> datetime:
-        return datetime.fromisoformat(other.source.removeprefix(prefix))
+        return datetime.fromisoformat(other.source.removeprefix(prefix).partition("#")[0])
 
     async def load() -> dict[str, Memory]:
         found = await memories.load()
@@ -137,6 +170,110 @@ async def remember_answer(
             changed = True
             stored = await load()
         return changed
+
+
+class PreferenceReason(PreferenceAnswer):
+    request_id: UUID
+    agreed: bool = Field(strict=True)
+    reason: str = Field(min_length=1, max_length=160, repr=False)
+
+
+class ReasonReceipt(PreferenceAnswer):
+    request_id: UUID
+    saved: Literal[True] = True
+
+
+class AnswerChanged(Exception):
+    """지금의 답이 다르거나 이미 다른 이유를 저장했다."""
+
+
+async def _current_answer(
+    memories: MemoryStore, request_id: UUID, question_id: UUID | None = None
+) -> tuple[UUID, str, Memory]:
+    """조회에는 제출 ID만 쓰고, 저장할 때는 다른 질문에 쓴 제출 ID를 거절한다."""
+    active = await memories.load_active(at=datetime.now(UTC))
+    for memory in active.values():
+        if not memory.source.startswith("balance_game_preference:") or not memory.source.endswith(
+            f"#reason={request_id}"
+        ):
+            continue
+        owner = UUID(memory.source.partition(":")[2].partition("@")[0])
+        if question_id is not None and owner != question_id:
+            raise AnswerChanged
+        question_id = owner
+    if question_id not in QUESTIONS:
+        raise AnswerChanged
+    prefix = f"balance_game_preference:{question_id}@"
+    rows = [(key, value) for key, value in active.items() if value.source.startswith(prefix)]
+    # 새 답을 쓴 뒤 이전 답을 지우지 못한 상태에서는 먼저 선택 저장을 마쳐야 한다.
+    if len(rows) != 1:
+        raise AnswerChanged
+    return question_id, *rows[0]
+
+
+async def answer_is_current(
+    memories: MemoryStore, answer: PreferenceAnswer, *, now: datetime
+) -> bool:
+    """확인 응답을 잃은 경우 삭제·교체된 선택을 다시 쓰지 않고 조회한다."""
+    prefix = f"balance_game_preference:{answer.question_id}@"
+    active = await memories.load_active(at=now)
+    rows = [value for value in active.values() if value.source.startswith(prefix)]
+    return rows == [_choice(answer, now)]
+
+
+async def reason_receipt(memories: MemoryStore, request_id: UUID) -> ReasonReceipt:
+    # 판단 중인 제출을 404로 답하면 기기가 원래 확인증 ID를 잃는다.
+    async with _locks.setdefault((memories.store, memories.namespace, request_id), asyncio.Lock()):
+        return await _receipt(memories, request_id)
+
+
+async def _receipt(memories: MemoryStore, request_id: UUID) -> ReasonReceipt:
+    question_id, _, memory = await _current_answer(memories, request_id)
+    source, _, marker = memory.source.partition("#reason=")
+    if marker != str(request_id):
+        raise AnswerChanged
+    at = datetime.fromisoformat(source.split("@")[1]).astimezone(SEOUL)
+    for option in QUESTIONS[question_id][1]:
+        receipt = ReasonReceipt(
+            request_id=request_id, question_id=question_id, option_id=option, answered_at=at
+        )
+        if memory.text.startswith(_choice(receipt, datetime.now(UTC)).text + " · 선택 이유 "):
+            return receipt
+    raise AnswerChanged
+
+
+async def remember_reason(
+    memories: MemoryStore, body: PreferenceReason, check: Callable[[str], Awaitable[None]]
+) -> tuple[ReasonReceipt, bool]:
+    """선택과 이유를 한 기억에 둬 선택 변경이나 삭제 뒤에 이유만 남지 않게 한다."""
+    if not body.agreed:
+        raise UnknownAnswer
+    initial = _choice(body, datetime.now(UTC))
+    at = body.answered_at.astimezone(UTC)
+    key = memory_key(uuid5(body.question_id, at.isoformat()), initial.text)
+    combined = initial.model_copy(
+        update={
+            "text": initial.text + " · 선택 이유 " + body.reason.strip(),
+            "source": f"{initial.source}#reason={body.request_id}",
+        }
+    )
+    owner = (memories.store, memories.namespace)
+    # 같은 제출의 동시 요청은 모델을 다시 부르지 않는다. 판단 중 새 선택과 삭제는 허용한다.
+    async with _locks.setdefault((*owner, body.request_id), asyncio.Lock()):
+        current = await _current_answer(memories, body.request_id, body.question_id)
+        if current[2] == combined:
+            return await _receipt(memories, body.request_id), False
+        if current != (body.question_id, key, initial):
+            raise AnswerChanged
+        await check(body.reason.strip())
+        async with _locks.setdefault(owner, asyncio.Lock()):
+            if await _current_answer(memories, body.request_id, body.question_id) != current:
+                raise AnswerChanged
+            if not await memories.replace(
+                key, combined, sensitive=False, consent=SensitiveConsent()
+            ):
+                raise AnswerChanged
+            return await _receipt(memories, body.request_id), True
 
 
 async def appointment_hour(memories: MemoryStore) -> int | None:

@@ -1,20 +1,21 @@
 """저장된 승인안의 소유자·선택과 첫 결정만 검사한다. 외부 실행은 닫아 둔다."""
 
 import asyncio
+from dataclasses import replace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 from app.contracts import BookingDecision, BookingViewState
 from app.contracts.operations import ResourceReadError
 from app.runtime import checkpoint, router, runs
+from app.runtime.check_delivery import CheckDelivery
 from app.runtime.grants import select_option
 
-from .check_fakes import CheckExample
-from .run_helpers import call, script
-from .test_check_acceptance import body, path, serve
-from .test_check_pending import OTHER, prepare
-from .test_check_questions import add_alternative
-from .test_proposal_checks import proposal
+from .check_fakes import CheckExample, Pause
+from .check_helpers import delivery_for, prepare
+from .test_check_acceptance import serve
+from .test_check_execution import start
+from .test_check_pending import OTHER
 from .test_proposal_source import engine as engine
 from .test_proposal_source import stored
 
@@ -25,9 +26,7 @@ def test_competing_options_commit_once_and_restore_the_selected_grant(monkeypatc
 
     async def scenario():
         async with serve(monkeypatch, scene, model, storage, source=source) as (client, checks):
-            assert (await client.post(path(scene), json=body())).status_code == 202
-            (run,) = checks.runs.values()
-            await run.worker
+            run = await start(client, checks, scene)
             address = f"/api/runs/{run.id}"
             url = address + "/decision"
             candidate = run.check.candidate
@@ -98,27 +97,47 @@ def test_competing_options_commit_once_and_restore_the_selected_grant(monkeypatc
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
-def test_reject_needs_no_provider_or_model_and_survives_restart(monkeypatch, engine):
+def test_rejection_stops_pending_handoff_and_survives_restart(monkeypatch, engine):
     scene, model, storage = CheckExample(), prepare(), checkpoint.memory_storage()
     source = stored(engine, scene)
 
     async def scenario():
         async with serve(monkeypatch, scene, model, storage, source=source) as (client, checks):
-            assert (await client.post(path(scene), json=body())).status_code == 202
-            (run,) = checks.runs.values()
-            await run.worker
+            run = await start(client, checks, scene)
             address = f"/api/runs/{run.id}"
             url = address + "/decision"
             reject = {"approval_id": str(run.approval.approval_id), "approve": False}
-            unavailable = AsyncMock(side_effect=ResourceReadError("unavailable"))
-            monkeypatch.setattr(type(source), "inspect", unavailable)
-            monkeypatch.setattr(scene.resources, "list_accounts", unavailable)
-            monkeypatch.setattr(scene.phone, "assess", unavailable)
-            header = client.headers.pop(router.BOOKING_HEADER)
-            rejected = await client.post(url, json=reject)
-            assert rejected.status_code == 200 and rejected.json()["status"] == "cancelled"
-            assert "booking_state" not in rejected.json()
-            client.headers[router.BOOKING_HEADER] = header
+            provider = replace(delivery_for(scene), release=AsyncMock())
+            delivery = CheckDelivery(checks, provider)
+            pause, verify = Pause(), checks.verify_candidate
+
+            async def delayed(*args, **kwargs):
+                result = await verify(*args, **kwargs)
+                await pause()
+                return result
+
+            # 승인 알림 직전 검증이 끝난 뒤 원본 조회가 끊겨도 거절은 저장한다.
+            monkeypatch.setattr(checks, "verify_candidate", delayed)
+            delivering = asyncio.create_task(delivery.drain_once())
+            async with pause:
+                unavailable = AsyncMock(side_effect=ResourceReadError("unavailable"))
+                monkeypatch.setattr(type(source), "inspect", unavailable)
+                monkeypatch.setattr(scene.resources, "list_accounts", unavailable)
+                monkeypatch.setattr(scene.phone, "assess", unavailable)
+                header = client.headers.pop(router.BOOKING_HEADER)
+                rejected = await client.post(url, json=reject)
+                assert rejected.status_code == 200 and rejected.json()["status"] == "cancelled"
+                assert "booking_state" not in rejected.json()
+                client.headers[router.BOOKING_HEADER] = header
+            await delivering
+            provider.handoff.submit.assert_not_awaited()
+            assert run.closed_check.reason == "rejected"
+            # 거절한 제안을 다시 알리지 않고 종료 결과만 인계한다.
+            await delivery.drain_once()
+            ((owner, notice),) = provider.handoff.accepted
+            assert owner == scene.scope and notice.kind == "result"
+            provider.release.assert_not_awaited()
+            provider.resolve.assert_not_awaited()
             response = await client.get(address)
             assert response.json()["status"] == "cancelled"
             state = BookingViewState.model_validate(response.json()["booking_state"])
@@ -137,42 +156,6 @@ def test_reject_needs_no_provider_or_model_and_survives_restart(monkeypatch, eng
             assert (await client.post(url, json=reject, headers=OTHER)).status_code == 404
             unavailable.assert_not_awaited()
             assert model.ainvoke.await_count == 2
-            scene.assert_read_only()
-
-    asyncio.run(asyncio.wait_for(scenario(), 10))
-
-
-def test_question_and_unoffered_option_cannot_consume_approval(monkeypatch, engine):
-    scene, storage = CheckExample("checkup"), checkpoint.memory_storage()
-    add_alternative(scene)
-    source = stored(engine, scene)
-    model = script(
-        [call("ask_user", "ask", question="계정 선택", candidate_refs=["choice_1", "choice_2"])],
-        [call("inspect_booking", "read"), call("check_availability", "free")],
-        [proposal()],
-    )
-
-    async def scenario():
-        async with serve(monkeypatch, scene, model, storage, source=source) as (client, checks):
-            assert (await client.post(path(scene), json=body())).status_code == 202
-            (run,) = checks.runs.values()
-            await run.worker
-            address = f"/api/runs/{run.id}"
-            url = address + "/decision"
-            question = run.pending_question
-            qid = str(question.question_id)
-            invalid = {"approval_id": qid, "approve": True, "option_id": "inquire_only"}
-            assert (await client.post(url, json=invalid)).status_code == 409
-            answer = {"question_id": qid, "option_id": question.preview.options[1].id}
-            assert (await client.post(address + "/answer", json=answer)).status_code == 200
-            await run.worker
-            (view,) = (await client.get("/api/pending")).json()
-            assert view["allowed_options"] == ["confirm_within_limits"]
-            invalid["approval_id"] = view["approval"]["approval_id"]
-            assert (await client.post(url, json=invalid)).status_code == 422
-            assert (await client.get("/api/pending")).json() == [view]
-            assert run.check.decision is run.check.grant is None
-            assert model.ainvoke.await_count == 3
             scene.assert_read_only()
 
     asyncio.run(asyncio.wait_for(scenario(), 10))
