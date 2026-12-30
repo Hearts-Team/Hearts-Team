@@ -160,6 +160,13 @@ class SearchFields:
                 return True
         return False
 
+    def idle(self, url: str, term: str) -> bool:
+        """The request passes nothing on: no term, and only values that the form had."""
+        return not contains_typing(url, term, self.charset) and any(
+            all(pair in self.own + self.buttons for pair in sent)
+            for sent in self._read(urlsplit(url).query)
+        )
+
     def undeclared(self, url: str, term: str, dates: dict) -> bool:
         """The page's script chose the address, so nothing says which other fields are normal."""
         parts = urlsplit(url)

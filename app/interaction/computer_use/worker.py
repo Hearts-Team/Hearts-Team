@@ -133,6 +133,8 @@ class Browser:
         self.fields: SearchFields | None = None
         self.sent = None  # The address from which the search was sent.
         self.moving = None  # The approved navigation.
+        self.typed_over = None  # What the page showed before Hearts typed.
+        self.stayed = False  # Enter only tried to open the same page again.
         self.answered = self.arrived = False
         self.loading = set()  # Approved requests of a page that shows results in place.
         self.fetched = False
@@ -196,8 +198,23 @@ class Browser:
             self.page.main_frame,
             self.pending_frame,
         ):
+            if self._reopens(request):
+                self.stayed = True
+                # Any other error code would replace the results with an error page.
+                return await route.abort("aborted")
             self.denied = True
         await route.abort()
+
+    def _reopens(self, request) -> bool:
+        """A list that filters while typing has a form without a purpose. Enter would only
+        reload the page and lose the results. It is stopped, but it is no other search."""
+        return (
+            self.sent is not None
+            and self.fields is not None
+            and request.method == "GET"
+            and source(request.url) == source(self.sent)
+            and self.fields.idle(request.url, self.query)
+        )
 
     async def _approved(self, request) -> bool:
         """Let through what the search needs, judged by the request and not by the form."""
@@ -253,7 +270,8 @@ class Browser:
 
     def _clear(self):
         self.query = self.pending = self.endpoint = self.pending_frame = None
-        self.fields = self.sent = self.moving = None
+        self.fields = self.sent = self.moving = self.typed_over = None
+        self.stayed = False
         self.quick = self.editing = self.answered = self.arrived = self.fetched = False
         self.dates.clear()
         self.loading.clear()
@@ -294,12 +312,14 @@ class Browser:
         while True:
             # Closing a suggestion list also changes the text of a page. Without a results
             # area, wait for the new document, a new address or an answered request.
-            while not self.denied and not self.arrived and monotonic() < deadline:
+            while not (self.denied or self.arrived or self.stayed) and monotonic() < deadline:
                 if self.moving is None and not self.loading:
                     if previous["present"] or self.pending_frame.url != self.sent or self.fetched:
                         break
                 await asyncio.sleep(0.05)
             else:
+                if self.stayed and self.typed_over is not None:
+                    return await self._settle_typed()
                 if not self.arrived:
                     return "loading"
             if arrived := self.arrived:
@@ -308,6 +328,20 @@ class Browser:
             state = await settle(self.pending_frame, previous)
             if arrived or not (self.arrived or self.loading or self.moving):
                 return state
+
+    async def _settle_typed(self) -> str:
+        """The page searched while Hearts typed, or it did nothing. Compare the whole page:
+        an empty results area can belong to another search box."""
+        deadline, last, since = monotonic() + 4, None, monotonic()
+        while monotonic() < deadline:
+            sample = await self.pending_frame.evaluate(SAMPLE, True)
+            if sample["body"] != last:
+                last, since = sample["body"], monotonic()
+            if last and last != self.typed_over and not sample["busy"]:
+                if monotonic() - since >= 0.25:
+                    return "ready"
+            await asyncio.sleep(0.1)
+        return "loading"
 
     async def _child(self, calendar=None):
         self.page = await self.tabs.open(calendar)
@@ -325,6 +359,7 @@ class Browser:
                 self.query = value
                 self.endpoint = "typing"
                 self.quick = True
+                self.typed_over = (await ref.frame.evaluate(SAMPLE, True))["body"]
                 await type_query(target, value)
                 return "editing"
             if ref.endpoint:

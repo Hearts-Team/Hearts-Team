@@ -168,6 +168,17 @@
         group:form ? [...forms.keys()].indexOf(form) : -1, state});
     }
   }
+  // Links such as "Read more" differ only by the text around them.
+  const targets = new Map();
+  for (const l of links) targets.set(l.title, (targets.get(l.title) || new Set()).add(l.url));
+  for (const l of links) {
+    if (targets.get(l.title).size < 2) continue;
+    let box = l.node.parentElement;
+    while (box && box !== document.body && clean(box.innerText) === l.title) box = box.parentElement;
+    // A menu or a list of tags says nothing about one of its links.
+    if (box && box !== document.body && box.querySelectorAll("a[href]").length <= 2)
+      l.place.context = clean(box.innerText);
+  }
   // The worker keeps 32. This only bounds the message for an extreme page.
   if (links.length > 500) {
     links.sort((a,b) => a.place.rank - b.place.rank || a.place.top - b.place.top);

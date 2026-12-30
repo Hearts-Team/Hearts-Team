@@ -68,6 +68,17 @@ async def tunnel(reader, writer, *, upstream: Path | None = None):
             else:
                 header = await reader.readuntil(b"\r\n\r\n")
                 line = header.split(b"\r\n", 1)[0].decode("ascii")
+                plain = re.fullmatch(r"GET http://([a-z0-9.-]+)(/[!-~]*) HTTP/1\.[01]", line)
+                if plain and valid_host(plain[1]):
+                    # Some HTTPS sites redirect to their own http address. Send the browser
+                    # back to HTTPS. Nothing is ever fetched in plain text.
+                    writer.write(
+                        b"HTTP/1.1 307 Temporary Redirect\r\nLocation: https://"
+                        + (plain[1] + plain[2]).encode("ascii")
+                        + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    await writer.drain()
+                    return
                 request = re.fullmatch(r"CONNECT ([a-z0-9.-]+):443 HTTP/1\.[01]", line)
                 if not request:
                     raise ValueError("HTTPS CONNECT required")

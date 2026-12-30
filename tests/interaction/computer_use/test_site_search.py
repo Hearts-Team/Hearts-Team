@@ -461,3 +461,55 @@ def test_hosts_that_share_only_a_public_suffix_are_two_sites():
                 await browser.close()
 
     asyncio.run(scenario())
+
+
+# The empty results area belongs to another search of the same page.
+FILTER = """<div id="search-results" style="height:9px"></div>
+<form><input type="search" placeholder="Search commands"></form><main></main><script>
+const all = ["GET", "GETDEL", "SET"], box = document.querySelector("input");
+const show = () => document.querySelector("main").textContent =
+  all.filter(name => %s).join(" ");
+box.addEventListener("input", show); show();
+</script>"""
+
+
+@pytest.mark.parametrize(
+    "shown, state, text",
+    [("name.includes(box.value)", "ready", "GETDEL"), ("true", "loading", "")],
+    ids=["filters-while-typing", "does-nothing"],
+)
+def test_enter_that_only_reopens_the_page_is_judged_by_the_typed_results(shown, state, text):
+    async def scenario():
+        async with site(FILTER % shown) as (session, view, sent):
+            action, after = await search(session, view, "GETDEL")
+            assert action == "enter" and after.get("state") == state, after
+            assert after["text"] == text and sent == []
+
+    asyncio.run(scenario())
+
+
+def test_enter_that_opens_another_page_without_the_term_is_still_refused():
+    async def scenario():
+        html = f"""<form>{BOX}</form><script>document.querySelector("form").addEventListener(
+          "submit", e => {{e.preventDefault(); location.href = "/other"}})</script>"""
+        async with site(html) as (session, view, sent):
+            _, after = await search(session, view)
+            assert after == {"error": "invalid_action"} and sent == []
+
+    asyncio.run(scenario())
+
+
+def test_links_with_the_same_title_are_told_apart_by_the_text_around_them():
+    async def scenario():
+        html = "".join(
+            f'<p><span>by <b>{name}</b> <a href="/{name}">(about)</a></span></p>'
+            for name in ("Austen", "Einstein")
+        )
+        async with site(html + '<a href="/home">Home</a>') as (_, view, _):
+            assert view["links"] == [
+                "(about) · by Austen (about)",
+                "(about) · by Einstein (about)",
+                "Home",
+            ]
+
+    asyncio.run(scenario())

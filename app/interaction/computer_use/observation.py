@@ -48,6 +48,7 @@ class Target:
     # Links only: 0 in the results, 1 from the reading line on, 2 in a fixed bar, 3 above.
     rank: int = 1
     top: float = 0
+    context: str = ""  # Text around a link whose title other links share.
 
     @property
     def link(self) -> tuple[str, str]:
@@ -208,6 +209,7 @@ class Observation:
         self.view["links"] = [
             (f"[{urlsplit(ref.url).hostname}] " if ref.frame.parent_frame else "")
             + ref.info["title"]
+            + (f" · {ref.context}" if ref.context else "")
             for ref in self.links
         ]
         counts = Counter((t.info["role"], t.info["name"]) for t in self.controls)
