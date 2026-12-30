@@ -1,13 +1,10 @@
 """격리한 Chromium에서 상품 상세, 담기, 새 장바구니의 경계를 확인한다."""
 
-import os
 from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.skipif(
-    not os.environ.get("HEARTS_CHROMIUM_TESTS"), reason="needs the optional Chromium install"
-)
+pytestmark = pytest.mark.chromium
 ROOT = Path(__file__).resolve().parents[2] / "tools/real_order"
 SCRIPT = "\n".join((ROOT / name).read_text() for name in ("shop_read.js", "shop_browser.js"))
 STORE = "https://brand.naver.com/synthetic/products/1001"

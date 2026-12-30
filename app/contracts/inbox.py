@@ -9,6 +9,7 @@ from ._base import Contract, NonBlank
 from .agenda import InquiryNeeded
 
 ActionName = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,71}$")]
+BookingStage = Literal["checking", "calling", "in_call", "reporting"]
 
 
 class InboxConfig(Contract):
@@ -26,6 +27,11 @@ class ContactRequest(InquiryNeeded):
     proposal_id: UUID
 
 
+class CheckupCall(Contract):
+    run_id: UUID
+    destination: NonBlank
+
+
 class Card(Contract):
     id: UUID
     kind: Literal["booking", "delivery", "return", "call", "refund", "lab"]
@@ -35,6 +41,8 @@ class Card(Contract):
     actions: list[Button] = Field(default_factory=list)
     # Push reference for deep linking only. Commands always target the versioned card ID.
     reference_id: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
+    booking_stage: BookingStage | None = Field(default=None, exclude_if=lambda v: v is None)
+    checkup_call: CheckupCall | None = Field(default=None, exclude_if=lambda v: v is None)
     inquiry_needed: ContactRequest | None = Field(default=None, exclude_if=lambda v: v is None)
 
 

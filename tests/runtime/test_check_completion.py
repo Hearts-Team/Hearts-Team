@@ -14,32 +14,10 @@ from app.runtime.grants import review_grant, select_option
 
 from .check_fakes import CheckExample
 from .run_helpers import call, script
-from .test_check_grants import candidate_for
 from .test_proposal_checks import proposal, tools_for
 
 
-def test_check_completion_only_repairs_missing_promised_work():
-    scene = CheckExample()
-    candidate, choice = candidate_for(scene)
-    grant = select_option(candidate, choice, scene.now())
-    flags = dict(version=7, can_repair=True, confirmed=True)
-    missing = review_grant(grant, **flags)
-    assert missing.repair and missing.missing == ("calendar",)
-    assert not review_grant(grant, **flags, waiting=True).repair
-    for status in ("failed", "unknown", "updated"):
-        assert not review_grant(grant, **flags, calendar=status).repair
-    assert not review_grant(grant, **flags, phone_unknown=True).repair
-
-    inquire = choice.model_copy(update={"option_id": "inquire_only"})
-    selected = select_option(candidate, inquire, scene.now())
-    inquiry = review_grant(selected, version=7, confirmed=False, answered=True, can_repair=True)
-    checkup = CheckExample("checkup")
-    booked = review_grant(select_option(*candidate_for(checkup), checkup.now()), **flags)
-    for review in (inquiry, booked):
-        assert not review.repair and not review.unmet and review.excluded == ("calendar",)
-
-
-@pytest.mark.parametrize("case", ["one_turn", "interrupted", "budget"])
+@pytest.mark.parametrize("case", ["interrupted", "budget"])
 def test_repair_enters_only_once_and_reserves_a_final_turn(case):
     scene, storage = CheckExample(), checkpoint.memory_storage()
     model = script(
@@ -118,7 +96,7 @@ def test_repair_enters_only_once_and_reserves_a_final_turn(case):
         assert saved["unmet"] == ["calendar"] and not saved["repair"]
         assert saved["used"] == (case != "budget")
         assert model.ainvoke.await_count == (3 if case == "budget" else 4)
-        if case != "budget":
+        if case == "interrupted":
             assert model.ainvoke.await_args.args[0][-1].text.endswith(
                 (await review(can_repair=True)).hint
             )

@@ -419,7 +419,7 @@ async def ask[Answer: BaseModel](
     delays = iter(RETRY_DELAYS)
     format_retries = FORMAT_RETRIES
     # 처음 보낸 것과 다시 보낸 것을 모두 판단 한 번으로 센다.
-    with gateway.step(role) as usage, wait_scope():
+    with gateway.step(role, answer=schema) as usage, wait_scope():
         try:
             selected = await gateway.resolve(role, model)
             if selected is not model:

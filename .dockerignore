@@ -1,6 +1,7 @@
 *
 !app/
 !app/**
+!tools/android_demo.py
 !pyproject.toml
 !uv.lock
 **/__pycache__/

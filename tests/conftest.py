@@ -24,6 +24,12 @@ def _use_own_lab():
 _use_own_lab()
 
 
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    if item.get_closest_marker("chromium") and not os.getenv("HEARTS_CHROMIUM_TESTS"):
+        pytest.skip("needs Chromium")
+
+
 @pytest.fixture
 def run_logs(caplog):
     name = "uvicorn.error.hearts.events"

@@ -158,6 +158,7 @@ async def use_memory(
     active: ActiveMemories | None = None,
     read_only: bool = False,
     skip_extraction: bool = False,
+    forget_only_message: str | None = None,
     previous: Exchange | None = None,
 ) -> Turn:
     """기억을 고르지 못하면 예외가 난다. 알레르기 같은 기억을 빠뜨린 채 답하지 않기 위해서다.
@@ -171,6 +172,7 @@ async def use_memory(
     active는 서버가 바로 답할 수 있는지 확인하면서 미리 읽은 기억이다.
     read_only인 요청은 답변에 쓸 기억만 고르고 저장·삭제를 판단하지 않는다.
     skip_extraction은 저장·삭제 판단만 생략한다. 요청 접수와 처리 완료는 그대로 기록한다.
+    forget_only_message가 있으면 별도 승인 전에는 이 본문의 기존 기억 삭제 요청만 처리한다.
     previous는 답변 모델에만 넘긴다. 저장하거나 지울 말은 이번 말에서만 고른다.
     """
     if active is None:
@@ -253,13 +255,20 @@ async def use_memory(
         return turn
 
     # 이미 지우기 시작한 요청이면 저장할 말이 남았을 수 있다.
-    if forgot or not skip_extraction:
+    if forget_only_message is None:
+        should_extract = forgot or not skip_extraction
+    else:
+        # 삭제할 후보가 없거나 이미 삭제를 시작했다면 다시 고를 필요가 없다.
+        should_extract = bool(candidates and forget_only_message.strip()) and not (
+            forgot or skip_extraction
+        )
+    if should_extract:
         extraction = MemoryInput(store, basis, clock)
         # 취소되면 둘 다 멈춘 뒤에 돌아간다.
         chosen, plan = await asyncio.gather(
             selecting,
             _choose(
-                task.goal,
+                task.goal if forget_only_message is None else forget_only_message,
                 run_id,
                 memories,
                 candidates,
@@ -271,6 +280,7 @@ async def use_memory(
                 extraction,
                 said_at,
                 forgot,
+                forget_only=forget_only_message is not None,
             ),
             return_exceptions=True,
         )
@@ -318,10 +328,12 @@ async def _choose(
     live: MemoryInput,
     said_at: datetime | None,
     forgot: bool,
+    *,
+    forget_only: bool = False,
 ) -> MemoryPlan | None:
     """저장하고 지울 것을 고른다. 고르지 못했으면 None이다."""
     # 고르는 동안 한 동의를 이번 말에 적용하지 않도록 먼저 읽는다.
-    consent = await _consent(memories)
+    consent = SensitiveConsent() if forget_only else await _consent(memories)
     try:
         changes = await extract(
             message,
@@ -333,6 +345,9 @@ async def _choose(
             said_at=said_at,
             throttle_delays=throttle_delays,
         )
+        if forget_only:
+            # 선택과 이유는 승인 도구가 따로 처리한다. 재개용 계획에도 자동 저장 후보를 넣지 않는다.
+            changes = changes._replace(remember=[], sensitive=[], asked=bool(changes.forget))
         # 고르는 사이 철회했으면 실행 기록에 저장할 계획에도 민감정보를 넣지 않는다.
         agreed = bool(changes.sensitive) and consent.agreed and await _consent(memories) == consent
         plan = MemoryPlan(
