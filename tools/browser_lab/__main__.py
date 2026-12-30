@@ -361,9 +361,17 @@ async def look(url: str, actions: list[dict], frames: Path | None) -> None:
                     key, options = (
                         ("links", page["links"])
                         if action["action"] == "follow"
-                        else ("controls", [c.get("name") for c in page["controls"]])
+                        else (
+                            f"{action['action']}을 쓸 수 있는 controls",
+                            [
+                                c["name"] if c.get("action") == action["action"] else None
+                                for c in page["controls"]
+                            ],
+                        )
                     )
-                    match = [i for i, text in enumerate(options) if text and label in text]
+                    match = [i for i, text in enumerate(options) if text == label] or [
+                        i for i, text in enumerate(options) if text and label in text
+                    ]
                     if not match:
                         return print(f"'{label}'이 {key}에 없습니다.")
                     action["index"] = match[0]
@@ -398,6 +406,19 @@ async def look(url: str, actions: list[dict], frames: Path | None) -> None:
             egress.close()
 
 
+def hint(url: str, request: str, name: str) -> None:
+    """모델 없이 제품의 선택 규칙으로 이 요청과 페이지에 붙는 안내를 본다."""
+    from . import server
+
+    server.ARM.update(arm(name))
+    server.use_arms()
+    for key, found in (
+        ("task_skill", server.agent.task_skill(request)),
+        ("site_guide", server.agent.site_guide(url, request)),
+    ):
+        print(key, json.dumps(found, ensure_ascii=False) if found else "없음")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m tools.browser_lab", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -405,6 +426,10 @@ def main() -> None:
     p.add_argument("url")
     p.add_argument("--do", type=json.loads, action="append", default=[], metavar="JSON")
     p.add_argument("--frames", type=Path, help="화면 이미지를 저장할 폴더")
+    p = commands.add_parser("hint", help="모델 없이 요청과 주소에 붙는 안내를 본다")
+    p.add_argument("url")
+    p.add_argument("request")
+    p.add_argument("--arm", default="both", help="none, skill, guide, both, TSV 경로")
     p = commands.add_parser("run", help="실제 모델로 같은 문항을 안내별로 비교한다(유료)")
     p.add_argument("case", nargs="*")
     p.add_argument("--cases", type=Path, default=CASES)
@@ -426,6 +451,8 @@ def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     if args.command == "look":
         asyncio.run(look(args.url, args.do, args.frames))
+    elif args.command == "hint":
+        hint(args.url, args.request, args.arm)
     elif args.command == "run":
         run(args)
     else:
