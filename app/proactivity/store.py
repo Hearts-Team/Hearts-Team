@@ -390,14 +390,29 @@ class Store:
         )
 
     def resolve_proposal(self, scope: Scope, proposal_id: UUID) -> bool:
-        """처음 해결됐을 때만 시각을 남긴다. 바꾼 것이 없으면 False를 돌려준다."""
-        change = proposals.update().where(
-            _owned(proposals, scope),
-            proposals.c.proposal_id == proposal_id,
-            proposals.c.resolved_at.is_(None),
-        )
-        with self._engine.begin() as conn:
-            return conn.execute(change.values(resolved_at=self._now())).rowcount == 1
+        """처음 해결됐을 때만 시각을 남긴다. 바꾼 것이 없으면 False를 돌려준다.
+
+        처리하는 동안 고친 같은 항목으로 또 만든 제안도 함께 해결로 적는다. 남겨 두면 끝낸 일을 한 번 더 하게
+        되고, 닫기만 하면 같은 문자가 또 왔을 때 돕지 못한 일로 보아 다시 제안한다.
+        """
+        now, p = self._now(), proposals.c
+        waiting = sa.and_(_owned(proposals, scope), p.resolved_at.is_(None))
+        change = proposals.update().where(waiting, p.proposal_id == proposal_id)
+        with self._turn(scope) as conn:
+            done = conn.execute(
+                change.values(resolved_at=now).returning(p.kind, p.source, p.deadline, p.starts_at)
+            ).one_or_none()
+            if done and done.source:
+                same = (
+                    p.kind == done.kind,
+                    p.source["resource_id"].as_string() == done.source["resource_id"],
+                    p.deadline == done.deadline,
+                    p.starts_at == done.starts_at,
+                )
+                # 이미 확인을 맡긴 제안은 그 확인에서 끝낸다.
+                others = proposals.update().where(waiting, p.hold.is_(None), *same)
+                conn.execute(others.values(resolved_at=now))
+            return done is not None
 
     def expire_proposal(self, scope: Scope, proposal_id: UUID) -> None:
         """더 답할 수 없게 지금 닫는다. 해결된 것은 아니므로 같은 일을 다시 제안할 수 있다."""

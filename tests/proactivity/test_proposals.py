@@ -614,6 +614,35 @@ def test_editing_a_finished_deadline_does_not_offer_it_again(service, resolved, 
     assert (again is not None) == offered
 
 
+@pytest.mark.parametrize("finished", ["8 12:00", "8 14:00"], ids=["waiting", "missed"])
+@pytest.mark.parametrize("visit", [False, True], ids=["deadline", "visit"])
+def test_finishing_a_problem_closes_what_was_offered_meanwhile(service, visit, finished):
+    """통화하는 동안 일정을 고치고 같은 문자가 또 왔다. 끝낸 일만 닫고 다른 일과 이미 맡긴 확인은 그대로 둔다."""
+
+    def offer(revision, entry="own", clock="15:00", now=NOW, until="8 13:00"):
+        fields = {"source": "notification", "resource_id": entry, "revision": revision}
+        when = {"starts" if visit else "deadline": f"9 {clock}"}
+        one, calendar = message("건강검진", received=now, **when, **fields), None
+        if visit:
+            own = booked(one).model_copy(update={"event_id": entry, "revision": revision})
+            calendar = synced(now, own, MEETING).model_copy(update={"period": own.window})
+        judge = service(now=now)
+        return asyncio.run(judge.evaluate_calendar(one, calendar, until=at(until)))
+
+    calling, checking, meanwhile = offer("r1"), offer("r2"), offer("r3")
+    another, moved = offer("r1", entry="another"), offer("r4", clock="15:30")
+    take(service(), calling)
+    take(service(), checking)
+    now = at(finished)
+    judge = service(now=now)
+    asyncio.run(judge.resolve(ME, calling.proposal_id))
+    assert inspect(judge, meanwhile).state == "resolved"
+    for one in (checking, another, moved):
+        assert inspect(judge, one).state == ("active" if now < one.expires_at else "expired")
+    # 통화로 옮긴 시각을 일정에 적지 못했어도, 같은 문자가 또 왔다고 옛 시각으로 다시 알리지 않는다.
+    assert offer("r3", now=now, until="9 13:00") is None
+
+
 def test_the_notice_model_also_compares_two_offers(service, monkeypatch):
     """같은 일인지 물을 때도 업무명을 다른 업체의 모델에 보내지 않는다."""
     roles = []

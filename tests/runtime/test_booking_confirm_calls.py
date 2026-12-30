@@ -413,6 +413,39 @@ def test_renamed_entry_cannot_be_confirmed_twice(proxy, kat, api, listed):
         assert len(kat.dials) == 1
 
 
+@pytest.mark.parametrize("deadline", [False, True], ids=["reschedule", "new-booking"])
+def test_an_offer_made_during_the_call_is_closed_once_it_is_booked(
+    proxy, live, kat, api, listed, deadline
+):
+    """통화하는 동안 일정을 고치고 같은 문자가 또 왔다. 확정했다고 하면서 옛 시각이나 마감을 또 알리지 않는다."""
+    title = "건강검진" if deadline else "도예 수업"
+    with shared_client(proxy) as client:
+        visit = Visit(client, title, deadline=deadline, single=True)
+        _finish(api)
+        visit.approve().raise_for_status()
+        visit.dialled(kat)
+        contact = visit.plan["inquiry"] | {"destination": "시험 공방 접수처"}
+        change = visit.plan | {"inquiry": contact, "expected_revision": visit.saved["revision"]}
+        client.put(visit.uri, headers=visit.owner, json=change).raise_for_status()
+
+        def tell():
+            notice = _notice(visit.device, title)
+            return visit.post("/api/notifications", notice)["proposal_ids"]
+
+        def shown():
+            found = client.get("/api/proposals", headers=visit.owner).raise_for_status()
+            return [item["proposal_id"] for item in found.json()]
+
+        new = tell()
+        assert len(new) == 1 and shown() == new
+        assert visit.report(kat) == 200
+        visit.outcome("CONFIRMED")
+        store, (scope,) = client.app_state["booking"].store, live[0].owners
+        pid = UUID(visit.proposal)
+        client.portal.call(until, lambda: store.get_proposal(scope, pid).resolved_at is not None)
+        assert shown() == [] and tell() == [] and len(kat.dials) == 1
+
+
 @pytest.mark.parametrize("ended", ["FAILED", "CANCELED"])
 def test_a_booking_whose_call_was_cut_off_can_only_be_asked_about(
     proxy, kat, api, listed, monkeypatch, ended
