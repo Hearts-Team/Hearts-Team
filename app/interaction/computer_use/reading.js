@@ -203,5 +203,5 @@
     return {at: place, y, match: `${next + 1}/${stops.length}`};
   };
 
-  return {CONTEXT, texts, holder, pieces, pinned, header, top, go, find};
+  return {CONTEXT, SKIP, texts, holder, pieces, pinned, header, top, go, find};
 }

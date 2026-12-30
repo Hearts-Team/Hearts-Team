@@ -168,16 +168,25 @@
         group:form ? [...forms.keys()].indexOf(form) : -1, state});
     }
   }
-  // Links such as "Read more" differ only by the text around them.
+  // Links such as "Read more" differ only by the text around them. Take it from the
+  // same text nodes as the page view, so nothing that the view leaves out gets in.
   const targets = new Map();
   for (const l of links) targets.set(l.title, (targets.get(l.title) || new Set()).add(l.url));
+  const nearby = box => {
+    const walk = document.createTreeWalker(box, NodeFilter.SHOW_TEXT), out = [];
+    for (let node; (node = walk.nextNode());) {
+      const el = node.parentElement;
+      if (el && !el.closest(reading.SKIP) && visible(el)) out.push(node.textContent);
+    }
+    return clean(out.join(" "));
+  };
   for (const l of links) {
     if (targets.get(l.title).size < 2) continue;
-    let box = l.node.parentElement;
-    while (box && box !== document.body && clean(box.innerText) === l.title) box = box.parentElement;
+    let box = l.node.parentElement, text = "";
+    while (box && box !== document.body && (text = nearby(box)) === nearby(l.node)) box = box.parentElement;
     // A menu or a list of tags says nothing about one of its links.
     if (box && box !== document.body && box.querySelectorAll("a[href]").length <= 2)
-      l.place.context = clean(box.innerText);
+      l.place.context = text;
   }
   // The worker keeps 32. This only bounds the message for an extreme page.
   if (links.length > 500) {

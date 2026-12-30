@@ -211,6 +211,8 @@ class Browser:
         return (
             self.sent is not None
             and self.fields is not None
+            and self.typed_over is not None
+            and request.frame == self.pending_frame
             and request.method == "GET"
             and source(request.url) == source(self.sent)
             and self.fields.idle(request.url, self.query)
@@ -318,7 +320,7 @@ class Browser:
                         break
                 await asyncio.sleep(0.05)
             else:
-                if self.stayed and self.typed_over is not None:
+                if self.stayed:
                     return await self._settle_typed()
                 if not self.arrived:
                     return "loading"
@@ -326,6 +328,8 @@ class Browser:
                 # A list on the old page says nothing about the new document.
                 previous = {**previous, "present": False}
             state = await settle(self.pending_frame, previous)
+            if self.stayed:
+                continue
             if arrived or not (self.arrived or self.loading or self.moving):
                 return state
 

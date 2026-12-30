@@ -513,3 +513,59 @@ def test_links_with_the_same_title_are_told_apart_by_the_text_around_them():
             ]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("term", ["example", "https"])
+def test_a_term_that_is_part_of_the_address_can_be_filtered_in_place(term):
+    async def scenario():
+        html = (FILTER % "name.includes(box.value)").replace('"SET"', f'"SET", "{term} result"')
+        async with site(html) as (session, view, sent):
+            _, after = await search(session, view, term)
+            assert after.get("state") == "ready", after
+            assert after["text"] == f"{term} result" and sent == []
+
+    asyncio.run(scenario())
+
+
+def test_a_late_reload_after_enter_still_reads_the_typed_results():
+    async def scenario():
+        late = """<script>document.querySelector("form").addEventListener("submit", e => {
+          e.preventDefault(); setTimeout(() => {location.href = location.pathname + "?"}, 700)})
+          </script>"""
+        html = FILTER % "name.includes(box.value)" + late
+        async with site(html) as (session, view, sent):
+            _, after = await search(session, view, "GETDEL")
+            assert after.get("state") == "ready", after
+            assert after["text"] == "GETDEL" and sent == []
+
+    asyncio.run(scenario())
+
+
+def test_a_search_button_that_only_reopens_the_page_is_refused():
+    async def scenario():
+        html = f"""<form action="/search">{BOX}<button>검색</button></form><script>
+          document.querySelector("form").addEventListener("submit", e => {{
+            e.preventDefault(); location.href = location.pathname + "?"}})</script>"""
+        async with site(html) as (session, view, sent):
+            action, after = await search(session, view)
+            assert action == "click"
+            assert after == {"error": "invalid_action"} and sent == []
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "<div contenteditable>개인 메모</div>",
+        "<select><option>개인 메모</option></select>",
+        "<span aria-hidden=true>개인 메모</span>",
+    ],
+)
+def test_text_around_a_link_leaves_out_what_the_page_view_leaves_out(extra):
+    async def scenario():
+        html = "".join(f'<div>{n} <a href="/{n}">(about)</a>{extra}</div>' for n in ("A", "B"))
+        async with site(html) as (_, view, _):
+            assert len(view["links"]) == 2 and "개인 메모" not in str(view["links"])
+
+    asyncio.run(scenario())
