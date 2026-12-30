@@ -4,7 +4,7 @@ Agree on what matters to the teammate: for example, unit price or total delivere
 
 ## Find the path before changing guidance
 
-For public pages, use the [Browser Use procedure](../../../docs/browser-use-v2.md). Check the actual `POST /api/runs` request and [Run._tools](../../../app/runtime/runs.py). `chat_only` returns before web tools. `browser_use` needs a non-mock run and `HEARTS_BROWSER=1`. Its [driver factory](../../../app/interaction/computer_use/agent.py) rejects account scopes. `web_search` returns search results, not a visit to either product.
+For public pages, follow [Browser Use](../../../docs/browser-use-v2.md). Check the [actual entry point](../../../app/playground.py) (`POST /runs` or `POST /api/runs`) and [Run._tools](../../../app/runtime/runs.py). `chat_only` returns before web tools. `browser_use` needs a non-mock run and `HEARTS_BROWSER=1`. Its [driver factory](../../../app/interaction/computer_use/agent.py) rejects account scopes outside preview. Search results do not prove a visit to either product.
 
 Keep these cases separate:
 
@@ -17,9 +17,11 @@ Use [one decision from the same run](../../../docs/agent-use-validation.md). A [
 
 If a visible price disappears, trace worker extraction, planner input and the pages returned to the answering model. Reproduce stale prices with the [delayed-price case](../../../tests/interaction/computer_use/test_public_search.py) (`999원` must give way to `450원`). Fix observation loss before teaching comparison.
 
-## Author only the missing knowledge
+## Check what reached the browser model
 
-- **Site Playbook:** For a verified Naver screen, describe where the selected option price appears and when it changes. Check [naver-shopping/price](../../../app/interaction/computer_use/guides/korea.tsv) first. Follow the [guide format](../../../docs/browser-guides.md#검증과-추가-방법). `Planner.choose` calls [site_guide](../../../app/interaction/computer_use/guides/__init__.py) with the current URL and task goal. Check the inner model input: `상품 가격` on `search.shopping.naver.com` should get that row's `id` and `hint`. On `search.naver.com`, expect `naver/search` instead. A hint grants no permission and proves no price.
-- **Task Skill:** If both prices reach the model but it compares unequal packs, specify the applicable units, options, shipping conditions and when to withhold a ranking. Try another product and, when permitted, another service. `Run._tools` supplies rules through task constraints. This path has no shared shopping Skill selector. Agree with the Coordinator on the trigger and receiving model before adding one. Check inclusion and exclusion at that model's input. This development file never supplies runtime instructions.
+When [Planner](../../../app/interaction/computer_use/agent.py) asks the inner model to choose, inspect both fields. This file does not supply runtime instructions.
 
-Extend the [synthetic guide cases](../../../tests/interaction/computer_use/test_guides.py) for matching, unrelated intent and changed hosts. Run `uv run --locked pytest -q tests/interaction/computer_use/test_guides.py` from the server root. These cases check lookup and delivery, not live decisions. Update or retire the lesson beside its case when the screen, price semantics or delivery path changes.
+- **Skill:** [task_skill](../../../app/interaction/task_skills.py) selects `shopping/compare` for `생수 가격 비교` from the request, not page text. It stays the same across sites. Check the existing criteria for pack size, options and delivery costs before adding a rule.
+- **Playbook:** [site_guide](../../../app/interaction/computer_use/guides/__init__.py) uses the current URL and the goal. For the same request, expect [naver-shopping/price](../../../app/interaction/computer_use/guides/korea.tsv) on `search.shopping.naver.com` but `naver/search` on `search.naver.com`. A hint grants no permission and proves no price.
+
+Run `uv run --locked pytest -q tests/interaction/test_task_skills.py tests/interaction/computer_use/test_guides.py` for selection and delivery, not live decisions. If the facts reached the right model but it misread them, [compare guidance](../../../tools/browser_lab/README.md) within approval. Check another product and an unrelated request. Follow the [guide format](../../../docs/browser-guides.md#검증과-추가-방법) for site changes.
