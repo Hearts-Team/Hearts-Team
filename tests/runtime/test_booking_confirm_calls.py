@@ -408,7 +408,8 @@ def test_open_offer_still_asks_after_another_booking_took_the_time(proxy, kat, a
         assert checkup.report(kat) == 200
         checkup.outcome("CONFIRMED")
         lesson.still_open()
-        kat.state = "ACCEPTED"
+        # 가상 KAT는 도구 목록을 하나만 기억한다. 처음 쓰는 문의 에이전트에는 아직 도구가 없다.
+        kat.state, kat.tools = "ACCEPTED", []
         lesson.approve("inquire_only").raise_for_status()
         client.portal.call(until, lambda: len(kat.dials) == 2)
         assert kat.dials[1]["inputs"]["objective"] == "예약 가능한 시간만 문의합니다."
