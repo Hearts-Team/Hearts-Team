@@ -1,7 +1,7 @@
 """잊어 달라고 한 기억의 글은 지운 뒤 안내, 답변 요청, 실행 기록에 남지 않는다.
 
 실제 모델을 호출하지 않는다. 지울 것을 고르는 요청에는 지우기 전의 글이 들어간다.
-HEARTS_TEST_DATABASE_URL이 있으면 재시작 시나리오를 PostgreSQL에서도 실행한다.
+memory_db로 선택하면 재시작 시나리오를 PostgreSQL에서도 실행한다.
 """
 
 import asyncio
@@ -35,7 +35,7 @@ from app.memory.conversation import (
 )
 from app.memory.store import MemoryStore
 from app.runtime import checkpoint, runs
-from tests.memory.test_conversation import BUSY, DATABASE, Script, said, scope, task_for
+from tests.memory.test_conversation import BUSY, Script, said, scope, task_for, use_postgres
 
 GOAL = "첫 번째 취향은 잊어 줘"
 # X는 고르지 않아도 넘어가는 본인 기억이고, Y는 모델이 골라야 넘어간다.
@@ -333,16 +333,11 @@ def world(monkeypatch):
     return World(monkeypatch)
 
 
-@pytest.fixture(
-    params=[
-        "memory",
-        pytest.param("postgres", marks=pytest.mark.skipif(not DATABASE, reason="DB 주소 없음")),
-    ]
-)
+@pytest.fixture(params=["memory", pytest.param("postgres", marks=pytest.mark.memory_db)])
 def server(request, world, monkeypatch):
     """world.open()을 다시 부르면 서버를 새로 시작한 것처럼 저장소를 다시 연다."""
     if request.param == "postgres":
-        monkeypatch.setenv("RUNTIME_DATABASE_URL", DATABASE)
+        use_postgres(monkeypatch)
         monkeypatch.setattr(checkpoint, "RuntimeStore", PostgresStore)
         world.connect = checkpoint.open_storage
     return world

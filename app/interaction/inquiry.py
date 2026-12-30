@@ -6,12 +6,14 @@ from uuid import UUID, uuid5
 
 from app.contracts import (
     Action,
+    CalendarEvent,
     CalendarSnapshot,
     Scope,
     TimeWindow,
     Verdict,
     Verification,
 )
+from app.contracts.agenda import AgendaEntry
 from app.contracts.booking import (
     AccountChoice,
     ApprovedCall,
@@ -37,6 +39,29 @@ from app.proactivity.booking_store import Receipt
 from app.runtime.checks import CheckLimits, overlaps
 
 from .phone import CALL_WAIT_SECONDS
+
+
+def checkup_reservation(title: str) -> bool:
+    return "".join(title.split()) == "건강검진예약"
+
+
+def checkup_only(receipt: Receipt) -> bool:
+    """Android 검진 예약 알림으로 만든 접수만 문의 전용이다. 제목이 같은 다른 출처와 구별한다."""
+    facts = receipt.periods.facts
+    return bool(receipt.periods.original and facts and checkup_reservation(facts.subject))
+
+
+def unique_checkup(item: AgendaEntry, events: tuple[CalendarEvent, ...]) -> bool:
+    """같은 조회에서 시각과 이름이 같은 다른 검진을 발견하면 어느 쪽에도 전화하지 않는다."""
+    if not item.window or not checkup_reservation(item.title):
+        return False
+    original = str(item.event_id)
+    return not any(
+        event.event_id != original
+        and event.window.start == item.window.start
+        and checkup_reservation(event.title)
+        for event in events
+    )
 
 
 class InquiryResources:
@@ -138,13 +163,25 @@ class InquiryResources:
                 item.window != self.limits.original_period
                 or not all(w in item.inquiry.windows for w in self.limits.windows)
             )
+            or (checkup_only(self.receipt) and not unique_checkup(item, events))
         ):
-            raise ResourceReadError("revoked")
+            # 본인이 일정을 고친 것이다. 권한 회수로 알리면 연결할 계정이 없는데 다시 연결하라고 한다.
+            raise ResourceReadError("not_found")
         # 매번 DB를 읽되 모든 구간의 버전 집합이 같을 때만 같은 동기화 시각을 쓴다.
         stamp = tuple((e.event_id, e.revision) for e in events)
         if stamp != self._stamp:
             self._stamp, self._synced_at = stamp, self.now()
         return item, events
+
+    async def checkup_number(self, refs: TargetRefs) -> str:
+        """승인 화면에만 번호를 표시한다. 실행 기록이나 모델에 번호를 복사하지 않는다."""
+        if not checkup_only(self.receipt) or refs != self.refs:
+            raise ResourceReadError("not_found")
+        item, events = await self._current()
+        if not self._can_inquire(item, events):
+            raise ResourceReadError("not_found")
+        assert item.inquiry is not None  # _current가 원본의 문의처와 희망 시간을 확인했다.
+        return item.inquiry.phone_number
 
     async def current(self) -> bool:
         """변경·삭제한 원본과 해소된 충돌을 이전 제안으로 계속 보여주지 않는다."""
@@ -163,6 +200,7 @@ class InquiryResources:
             return False
         return item.window is None or any(
             event.event_id == self.conflict_id
+            and event.event_id != self.resource_id
             and event.revision == self.conflict_revision
             and overlaps(event.window, item.window)
             for event in events
@@ -202,7 +240,7 @@ class InquiryResources:
         # 일정은 통화가 끝난 뒤에 옮긴다. 발신 마감은 발신부와 후보 검사가 따로 지킨다.
         until = self.limits.calendar_before or self.limits.dial_before
         if checked >= until:
-            raise ResourceReadError("revoked")
+            raise ResourceReadError("not_found")
         target = TargetCandidate(
             refs=self.refs,
             destination=f"{item.inquiry.destination} · 끝 {item.inquiry.phone_number[-4:]}",

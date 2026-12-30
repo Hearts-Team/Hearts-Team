@@ -236,6 +236,29 @@ def test_report_auth_and_replay(client, fake):
     assert client.get(path).json()["result"] == body
 
 
+def test_report_rejection_logs_reason_without_values(client, fake, caplog):
+    path = prepare(client)
+    client.post(path + "/decision", json={"approve": True})
+    headers, body = sample_report(path)
+    caplog.set_level("WARNING", logger="app.interaction.phone")
+    bad = body | {"summary": "", "alternatives": ["오전 9시 010-0000-0000"]}
+    assert client.post("/kat/result", json=bad, headers=headers).status_code == 400
+    assert (
+        client.post(
+            "/kat/result", json=body, headers=headers | {"Idempotency-Key": " "}
+        ).status_code
+        == 404
+    )
+    assert client.post("/kat/result", json=body).status_code == 401
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("KAT 결과 거절")]
+    assert lines[0].startswith("KAT 결과 거절 400 (format ")
+    assert "summary:string_too_short" in lines[0]
+    assert lines[1:] == ["KAT 결과 거절 404 (headers)", "KAT 결과 거절 401 (auth)"]
+    logged = " ".join(lines) + caplog.text
+    for secret in ("010-0000-0000", "오전 9시", "z" * 40, path.split("/")[-1], "history"):
+        assert secret not in logged
+
+
 @pytest.mark.parametrize("committed", [False, True], ids=["write-failed", "ack-lost"])
 def test_report_retry_requires_saved_result(client, fake, monkeypatch, committed):
     path = prepare(client)

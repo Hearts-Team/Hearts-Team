@@ -560,6 +560,85 @@ def test_a_conflict_that_was_resolved_is_offered_again_after_an_edit(service):
     assert again.proposal_id != first.proposal_id and inspect(judge, again).state == "active"
 
 
+@pytest.mark.parametrize(
+    ("answers", "meeting", "ending"),
+    [
+        # 생일이나 기념일은 시간을 차지하지 않는다. 도울 일이 없으면 조용히 있는다.
+        ([reading(events=[("no", "no")])], False, None),
+        ([reading(events=[("no", "unsure")])], False, None),
+        ([reading(events=[("no", "yes")])], False, "엄마 생일과 겹칠 수 있어요."),
+        # 겹친 약속이 있으면 묻지 않고 그 약속을 이유로 알린다.
+        ([], True, "팀 회의와 겹쳐요."),
+    ],
+)
+def test_an_all_day_entry_is_not_a_clash_by_itself(service, answers, meeting, ending):
+    judge = service(*answers)
+    one = message("치과 예약", "9 15:00", source="notification", resource_id="own", revision="r1")
+    birthday = event("엄마 생일", "9 00:00", "10 00:00")
+    events = (booked(one), birthday, *([MEETING] if meeting else []))
+    calendar = synced(NOW, *events, period=("9 15:00", "9 15:30"))
+    proposal = asyncio.run(judge.evaluate_calendar(one, calendar, until=at("9 13:00")))
+    assert len(judge._model.prompts) == len(answers)
+    assert (proposal and proposal.message.endswith(ending)) == (ending and True)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_only_the_all_day_entry_the_user_answered_is_not_asked_again(service, changed):
+    judge = service(*([reading(events=[("no", "no")])] if changed else []))
+    one = message("치과 예약", "9 15:00", source="notification", resource_id="own", revision="r1")
+    trip = event("가족 여행", "9 00:00", "10 00:00")
+    calendar = synced(NOW, booked(one), trip, period=("9 15:00", "9 15:30"))
+    answered = ConflictRef(
+        account_id=calendar.account_id,
+        event_id=trip.event_id,
+        revision="다른 버전" if changed else trip.revision,
+    )
+    proposal = asyncio.run(
+        judge.evaluate_calendar(one, calendar, until=at("9 13:00"), answered=answered)
+    )
+    assert (proposal is None) is changed
+
+
+def test_an_all_day_entry_is_asked_again_after_an_outage(service):
+    judge = service(aws_error("ExpiredTokenException"))
+    one = message("치과 예약", "9 15:00", resource_id="own", revision="r1")
+    birthday = event("엄마 생일", "9 00:00", "10 00:00")
+    calendar = synced(NOW, booked(one), birthday, period=("9 15:00", "9 15:30"))
+    with pytest.raises(ResourceReadError, match="unavailable"):
+        asyncio.run(judge.evaluate_calendar(one, calendar, until=at("9 13:00")))
+    assert saved(judge) == []
+
+
+@pytest.mark.parametrize("state", ["open", "held", "called", "closed", "released", "resolved"])
+def test_one_appointment_has_one_offer_however_many_plans_it_overlaps(service, state):
+    """앞 제안의 상대보다 먼저 시작하는 일정이 생겨 겹친 상대가 바뀌었다."""
+    fields = {"source": "notification", "resource_id": "own", "revision": "r1"}
+
+    def offer(judge, now, *events, until="9 13:00"):
+        one = message("가상 수업", "9 15:00", received=now, **fields)
+        calendar = synced(now, booked(one), *events, period=("9 15:00", "9 15:30"))
+        return asyncio.run(judge.evaluate_calendar(one, calendar, until=at(until)))
+
+    judge = service()
+    first = offer(judge, NOW, MEETING)
+    if state in ("held", "called", "released"):
+        assert take(judge, first) == "held"
+    if state == "closed":
+        # 회의를 옮겨 숨은 제안은 다음 알림을 판단하기 전에 닫힌다.
+        judge._store.expire_proposal(ME, first.proposal_id)
+    elif state == "released":
+        judge._store.release_proposal(ME, first.proposal_id)
+    elif state == "resolved":
+        asyncio.run(judge.resolve(ME, first.proposal_id))
+    # 전화한 일은 제안의 기한이 지나도 다시 맡지 않는다.
+    now = at("9 13:30") if state == "called" else NOW + timedelta(minutes=1)
+    judge = service(now=now)
+    interview = event("면담", "9 14:00", "9 15:30")
+    second = offer(judge, now, interview, MEETING, until="9 14:00")
+    assert (second is not None) == (state in ("closed", "released", "resolved"))
+    assert len(judge._store.open_proposals(ME)) == (state != "called")
+
+
 def test_an_offer_made_on_the_screen_is_saved_without_a_push(service):
     """사용자가 보고 있는 화면에서 만든 제안이다. 저장은 같고 푸시만 없다."""
     judge = service()
@@ -666,6 +745,75 @@ def test_holding_an_old_proposal_holds_the_new_one_too(service):
     assert inspect(late, first).hold_state == inspect(late, second).hold_state == "uncertain"
 
 
+def test_a_problem_the_runtime_let_go_is_offered_again_as_a_new_one(service):
+    """전화하지 않고 끝난 확인이다. 확인은 번호마다 한 번만 접수하므로 앞 제안의 번호를 잇지 않는다."""
+    first = receive(service(), message("가상치과 예약", "9 15:00"))
+    ref = inspect(service(), first).problem_ref
+    assert take(service(), first) == "held"
+    now = at("8 13:00")
+    judge = service(now=now)
+    again = message("가상치과", "9 15:00", received=now)
+    assert receive(judge, again, now=now) is None
+    judge._store.release_proposal(ME, first.proposal_id)
+    basis = inspect(judge, first)
+    assert (basis.state, basis.hold_state) == ("expired", "clear")
+    # 끝나기 전에 보낸 보류가 뒤늦게 도착해도 다시 막지 못한다.
+    assert take(judge, first, ref=ref) == "stale"
+
+    later = at("8 14:00")
+    judge = service(now=later)
+    second = receive(judge, message("가상치과", "9 15:00", received=later), now=later)
+    basis = inspect(judge, second)
+    assert basis.problem_ref != ref and basis.problem_started_at == later
+    assert basis.can_start(later)
+    # 앞 제안을 다시 놓아도 새로 맡은 일은 그대로다.
+    assert take(judge, second) == "held"
+    judge._store.release_proposal(ME, first.proposal_id)
+    assert inspect(judge, second).hold_state == "accepted"
+    assert receive(judge, message("치과", "9 15:00", received=later), now=later) is None
+
+
+@pytest.mark.parametrize("first", ["called", "confirmed", "moved", "let go", "other entry"])
+def test_an_edited_entry_that_may_have_been_called_is_not_offered_again(service, first):
+    """고친 일정의 확인이 전화 없이 끝났다. 고치기 전의 제안으로 이미 전화했을 수 있으면 조용히 있는다."""
+
+    def offer(revision, entry="own", day="9", now=NOW):
+        fields = {"source": "notification", "resource_id": entry, "revision": revision}
+        one = message("가상 수업", f"{day} 15:00", received=now, **fields)
+        own = booked(one).model_copy(update={"event_id": entry, "revision": revision})
+        meeting = event("팀 회의", f"{day} 15:00", f"{day} 16:00")
+        calendar = synced(now, own, meeting, period=(f"{day} 15:00", f"{day} 15:30"))
+        until = at(f"{day} 13:00")
+        return asyncio.run(service(now=now).evaluate_calendar(one, calendar, until=until))
+
+    judge = service()
+    before = offer("r1", "another" if first == "other entry" else "own")
+    take(judge, before)
+    if first == "confirmed":
+        asyncio.run(judge.resolve(ME, before.proposal_id))
+    elif first == "let go":
+        judge._store.release_proposal(ME, before.proposal_id)
+    # 사흘 뒤로 옮긴 예약도 같은 항목이다.
+    edited = {"day": "12", "now": at("11 10:00")} if first == "moved" else {}
+    second = offer("r2", **edited)
+    take(judge, second)
+    judge._store.release_proposal(ME, second.proposal_id)
+    again = offer("r2", **edited)
+    assert (again is not None) is (first in ("let go", "other entry"))
+
+
+@pytest.mark.parametrize("ended", ["resolved", "uncertain", "other"])
+def test_letting_go_never_reopens_what_may_be_done(service, ended):
+    judge = service()
+    proposal = receive(judge, message("가상치과 예약", "9 15:00"))
+    take(judge, proposal, "uncertain" if ended == "uncertain" else "accepted")
+    if ended == "resolved":
+        asyncio.run(judge.resolve(ME, proposal.proposal_id))
+    before = saved(judge)
+    judge._store.release_proposal(OTHER if ended == "other" else ME, proposal.proposal_id)
+    assert saved(judge) == before
+
+
 def test_simultaneous_holds_are_accepted_once(service):
     proposal = receive(service(), message("가상치과 예약", "9 15:00"))
     ref = inspect(service(), proposal).problem_ref
@@ -759,6 +907,11 @@ def test_existing_proposals_become_separate_problems(open_store):
         ("8 10:00", "20 18:00", "19 09:00"),
         ("8 10:00", "12 14:00", "11 09:00"),
         ("18 23:59", "20 18:00", "19 09:00"),
+        # 8일은 월요일이다. 전날이 주말이면 전화할 수 있는 앞의 금요일에 알린다.
+        ("8 10:00", "15 10:00", "12 09:00"),
+        ("8 10:00", "14 10:00", "12 09:00"),
+        ("8 10:00", "13 10:00", "12 09:00"),
+        ("13 10:00", "15 10:00", None),
         # 이미 임박했으면 밤이나 새벽에 온 소식이라도 기다리지 않는다.
         ("19 00:00", "20 18:00", None),
         ("19 03:00", "20 18:00", None),
