@@ -14,7 +14,7 @@ from app.contracts.booking import CallEvidence, DialDestination
 from app.contracts.interfaces import ActionConflict, DispatchGate
 from app.contracts.operations import ResourceReadError
 from app.integration.connectors.kat import KatClient, KatSettings
-from app.interaction.booking_phone import KatBookingPhone
+from app.interaction.booking_phone import KatBookingPhone, allowed_destination
 from app.interaction.phone import InquiryReport, PhoneService
 from mocks.check_fixtures import CheckExample
 from tests.runtime.test_check_grants import candidate_for
@@ -102,6 +102,14 @@ def test_checkup_requires_explicit_team_number_for_review_and_binding(monkeypatc
         assert not case.fake.events
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("listed", ["02-000-0000", "번호 없음, +82 2-000-0000"])
+def test_listed_number_matches_however_it_is_written(monkeypatch, listed):
+    """확정 목록과 같은 방법으로 비교한다. 잘못 적은 항목이 섞여도 나머지 번호는 쓴다."""
+    monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", listed)
+    assert allowed_destination(NUMBER, required=True)
+    assert not allowed_destination("020000001")
 
 
 def test_checkup_rejects_confirmation_even_if_kat_can_confirm(monkeypatch):
