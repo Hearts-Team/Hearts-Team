@@ -247,7 +247,7 @@ uv run --locked python -m tools.phone_lab up --scripted
 | --- | --- |
 | `HEARTS_DEMO_OWNER` | 발표자의 Google 로그인에 이미 연결된 소유자 이름. [`HEARTS_GOOGLE_LOGIN_ALLOW`](developer-api.md)의 `이메일=소유자`에서 오른쪽 값과 같아야 합니다. 이메일, 토큰, 키 원문은 넣지 않습니다. |
 | `HEARTS_DEMO_ROUND` | 회차 이름. 영문이나 숫자로 시작하고 영문, 숫자, `_`, `-`로 48자까지 |
-| `HEARTS_BOOKING_INQUIRY_NUMBERS` | 시연 전화에 동의한 팀원 한 명의 국내 번호. 숫자만 적습니다. |
+| `HEARTS_BOOKING_INQUIRY_NUMBERS` | 시연 전화에 동의한 팀원 한 명의 국내 번호 |
 | `HEARTS_KAT_CONFIRM_NUMBERS` | 비워 둡니다. 시연 전화는 가능한 시간만 묻습니다. |
 | `KAT_API_KEY`, `KAT_RESULT_URL`, `KAT_RESULT_SECRET` | 발신 키, 외부에서 접속할 수 있는 결과 수신 주소와 전용 비밀값 |
 

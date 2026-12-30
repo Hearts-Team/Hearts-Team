@@ -77,12 +77,14 @@ def _calling(client, path, headers):
 
 
 def _ended(client, path, headers):
-    """승인 대기나 실행이 끝날 때까지 기다린다. 종료 저장 중의 503은 다시 읽는다."""
+    """승인 대기나 실행이 끝날 때까지 기다린다. 종료 저장 중의 503과 확인 대기는 다시 읽는다."""
     deadline = time.monotonic() + 15
     while True:
         reply = client.get(path, headers=headers)
         if reply.status_code == 200 and reply.json()["status"] not in (
+            "pending",
             "running",
+            "verification_pending",
             "waiting_approval",
         ):
             return reply.json()
