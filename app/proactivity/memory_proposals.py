@@ -740,7 +740,12 @@ class MemoryProposals:
             or record.scope in self._checks
             or len(record.open) >= MAX_OPEN
             or run_capacity().full
-            or (record.day == snapshot.at.date() and record.count >= DAILY_CHECKS)
+            # 시연 중에도 횟수는 누적한다. 장부가 만료되면 당일 누계로 제한한다.
+            or (
+                snapshot.round_id is None
+                and record.day == snapshot.at.date()
+                and record.count >= DAILY_CHECKS
+            )
         ):
             return False
         if snapshot.digest == record.checked:

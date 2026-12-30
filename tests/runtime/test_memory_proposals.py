@@ -303,16 +303,15 @@ def test_a_change_in_memory_schedule_or_day_allows_one_more_check(lab):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("venue, seconds", [(False, 60), (True, 1)])
-def test_checks_keep_the_interval_and_daily_limit(lab, venue, seconds):
+def test_checks_without_own_ledger_keep_the_interval_and_daily_limit(lab):
     async def scenario():
         async with lab() as one:
-            if venue:
-                await Book(one.storage, one.scope).seed(FixtureRequest(request_id=uuid4()), NOW)
+            other = one.scope.model_copy(update={"account_id": uuid4()})
+            await Book(one.storage, other).seed(FixtureRequest(request_id=uuid4()), NOW)
             for number in range(24):
                 await one.remember(said(f"가상 습관 {number}"))
                 if number:
-                    one.now += timedelta(seconds=seconds - 1)
+                    one.now += timedelta(seconds=59)
                     assert not (await one.read()).checking
                     one.now += timedelta(seconds=1)
                 await one.check()
@@ -328,6 +327,63 @@ def test_checks_keep_the_interval_and_daily_limit(lab, venue, seconds):
             one.now += timedelta(seconds=1)
             await one.check()
             assert len(one.model.sent) == 25
+            assert json.loads(one.stored())["count"] == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("chat_only, seconds", [(False, 1), (True, 60)])
+def test_only_an_active_venue_ledger_lifts_the_daily_check_limit(lab, chat_only, seconds):
+    async def scenario():
+        async with lab(NONE, offer([1])) as one:
+            await one.remember(said("아침에는 산책을 좋아해"))
+            await one.service._save(ProposalRecord(scope=one.scope, day=NOW.date(), count=24))
+            assert await one.service.page(one.scope) == ((False, ()), None)
+
+            book = Book(one.storage, one.scope)
+            await book.seed(FixtureRequest(request_id=uuid4(), chat_only=chat_only), NOW)
+            # 25번째 검토에서도 모델이 보류하면 제안은 없다.
+            key = uuid4()
+            assert await one.check(usage_key_id=key) == ()
+            assert one.model.usage[0].quota_subject == QuotaSubject.key(key)
+            assert json.loads(one.stored())["count"] == 25
+            one.now += timedelta(seconds=seconds)
+            assert await one.read() == (False, ())
+            assert len(one.model.sent) == 1
+
+            await one.remember(said("주말에는 조용한 곳이 좋아"))
+            (item,) = await one.check()
+            assert item.draft.message == OFFER
+            assert len(one.model.sent) == 2
+            assert json.loads(one.stored())["count"] == 26
+
+            await one.remember(said("산책 후에 책을 읽어"))
+            one.now += timedelta(seconds=seconds - 1)
+            assert await one.service.page(one.scope) == ((False, (item,)), 1)
+            await one.storage.store.adelete(VENUES, book.key)
+            one.now += timedelta(minutes=1)
+            assert await one.service.page(one.scope) == ((False, ()), None)
+            assert len(one.model.sent) == 2
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.runtime_db
+def test_expired_venue_ledger_cannot_lift_the_limit_before_cleanup(reopen, lab):
+    async def scenario():
+        async with reopen() as storage, lab(storage=storage) as one:
+            book = Book(storage, one.scope)
+            await book.seed(FixtureRequest(request_id=uuid4()), NOW)
+            await one.remember(said("아침에 책 읽는 걸 좋아해"))
+            await one.service._save(ProposalRecord(scope=one.scope, day=NOW.date(), count=24))
+            async with storage.store.conn.connection() as conn:
+                result = await conn.execute(
+                    "UPDATE store SET expires_at=now() WHERE prefix=%s AND key=%s",
+                    (VENUES[0], book.key),
+                )
+                assert result.rowcount == 1
+            assert await one.service.page(one.scope) == ((False, ()), None)
+            assert not one.model.sent
 
     asyncio.run(scenario())
 
@@ -355,6 +411,7 @@ def test_a_check_cut_off_by_a_restart_counts_as_failed(lab, venue):
         async with lab(offer([1])) as one:
             if venue:
                 await Book(one.storage, one.scope).seed(FixtureRequest(request_id=uuid4()), NOW)
+                await one.service._save(ProposalRecord(scope=one.scope, day=NOW.date(), count=24))
             await one.remember(said("금요일마다 모임이 있어"))
             one.model.ready.clear()
             assert (await one.read()).checking
@@ -1474,6 +1531,8 @@ def test_venue_answer_revised_during_review_gets_one_prompt_recheck(lab):
         async with lab(offer([1], [1]), offer([1], [1])) as one:
             one.events = [appointment("주말 모임", NOW + timedelta(days=2))]
             await Book(one.storage, one.scope).seed(FixtureRequest(request_id=uuid4()), NOW)
+            # 24번째 검토 도중 이유를 저장해도 새 근거를 한 번만 다시 검토한다.
+            await one.service._save(ProposalRecord(scope=one.scope, day=NOW.date(), count=23))
             await one.remember(said("산책이 좋아"))
             one.model.ready.clear()
             assert await one.service.page(one.scope) == ((True, ()), None)
@@ -1496,7 +1555,7 @@ def test_venue_answer_revised_during_review_gets_one_prompt_recheck(lab):
             first, second = one.model.sent
             assert "산책이 좋아" in first and "산책이 좋아" not in second
             assert "조용한 길" in second and one.events[0].title in second
-            assert json.loads(one.stored())["count"] == 2
+            assert json.loads(one.stored())["count"] == 25
 
     asyncio.run(scenario())
 
