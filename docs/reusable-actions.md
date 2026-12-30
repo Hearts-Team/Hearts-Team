@@ -117,7 +117,7 @@
 | [같은 시각의 팀 회의만 있고 기존 예약 일정이 없음](../tests/runtime/test_check_scenario.py) | 조회 범위가 충분하고 예약 부재를 확인하면 회의는 그대로 두고 기존 일정을 확인하도록 안내한다. 새 일정이나 승인안을 만들지 않는다. | 0 / 0 |
 | [문의만 승인](../tests/runtime/test_check_execution.py) | 가능한 시간을 받아도 확정하지 않는다. 문의 결과만 알리면 완료다. | 1 / 0 |
 | [금요일 오전 11시 확정 후 다른 시각을 요청](../tests/runtime/test_check_end.py) | 오후 2시와 오전 10시를 모두 막는다. 11시부터 11시 30분까지 기존 일정이 바뀐 것을 검증한다. | 1 / 1 |
-| [확정 후 일정 반영을 끝내 요청하지 않음](../tests/runtime/test_check_execution.py) | 임의로 쓰지 않아 승인 범위는 지켰다. 일정 반영 약속을 지키지 못했으므로 부분 실패다. | 1 / 0 |
+| [확정 후 일정 반영을 끝내 요청하지 않음](../tests/runtime/test_check_end.py) | 임의로 쓰지 않아 승인 범위는 지켰다. 일정 반영 약속을 지키지 못했으므로 부분 실패다. | 1 / 0 |
 | [범위 밖의 시간만 제시받음](../tests/runtime/test_check_alternative.py) | 기존 예약 유지가 확인된 경우에만 새 승인을 제안한다. | 새 승인 전까지 1 / 0 |
 | [외부 응답 유실 후 재시작](../tests/runtime/test_check_execution_recovery.py) | 원래 작업의 결과만 다시 조회한다. | 진입한 작업 추가 전송 0회 |
 
@@ -209,7 +209,12 @@ uv run python -m tools.runtime_benchmark --checks --case preapproval_stop
 
 [종료 전 재조회](../tests/runtime/test_check_scenario.py)는 기본으로 꺼져 있다. Interaction과 반환 방식을 합의한 구성에서만 `ExecutionProviders(recheck_pending_before_close=True, ...)`로 켠다. 최초 발신이 `sent`와 `pending`을 반환하고 승인에 일정 변경이 포함된 경우에만 원래 작업을 한 번 조회한다. 제공자의 최소 간격 동안 실행 자리를 반환한다. 실행 보관·원본 조회·일정 반영 기한을 지키며 조회 전에 횟수를 기록한다. 재기동 후에는 이 대기를 반복하지 않는다. 계속 미확인이면 남은 횟수와 간격으로 종료 후 재조회한다. 취소하거나 종료한 실행에서는 보고가 도착해도 새 작업을 시작하지 않는다.
 
-통화가 언제 끝날지 알 수 있는 발신부는 [ExecutionProviders.wait_report](../app/runtime/check_execution.py)를 지정한다. 일정 변경이 없는 문의와 새 예약도 최소 간격 대신 원래 통화가 끝나 보고를 읽을 수 있을 때까지 자리를 비우고 기다린 뒤 한 번 조회한다. 통화 중에 미확인 결과를 먼저 알리면 앱이 끝난 실패로 보여 주기 때문이다. 기다림은 신호일 뿐 결과가 아니며, 실패하거나 기한이 지나도 같은 조회로만 판단한다. [대기 시험](../tests/runtime/test_check_wait_report.py)은 보고 도착, 보고 없음, 취소와 재시작에서 발신과 일정 쓰기 횟수를 확인한다. 기다리던 서버가 재시작하면 다시 기다리지 않고 종료 후 재조회로 넘기므로 예약 결과만 갱신하고 일정은 바꾸지 않는다. 공용 서버는 [모든 예약 전화](kat-calls.md#서버-동작)에서 KAT 통화가 끝날 때까지 기다린다.
+통화가 언제 끝날지 알 수 있는 발신부는 [ExecutionProviders.wait_report](../app/runtime/check_execution.py)를 지정한다. 일정 변경이 없는 문의와 새 예약도 최소 간격이 지나면 실행 자리를 비운 채 보고 신호를 기다린다. 통화 중에 미확인 결과를 먼저 알리면 앱이 끝난 실패로 보여 주기 때문이다. 보고 신호는 조회할 시점을 알려 준다. 확정 여부는 원래 발신의 결과를 조회해 판단한다. 공용 서버는 [모든 예약 전화](kat-calls.md#서버-동작)에서 이 방식을 쓴다.
+
+- **실행 재개**는 일정 변경 마감, 원래 통화 조회 기한, 실행 보관 기한 중 가장 이른 시각까지만 허용한다. 일정을 바꾸지 않는 전화에는 일정 변경 마감이 없다. 보고 대기가 끝난 뒤 [실행 자리](../app/runtime/runs.py)는 최대 5초 기다린다. 대기열 진입 전과 자리 확보 직후에 기한을 확인하고, 시간 초과나 취소 때는 자리를 반환한다.
+- **결과 확인**은 통화 조회 기한과 실행 보관 기한 안에서 가능하다. 재개하지 못해도 [재조회 자리](../app/runtime/check_rechecks.py)가 비면 원래 통화만 한 번 조회한다. 조회 자리도 꽉 차면 횟수를 쓰지 않고 종료 후 재조회에 맡긴다. 이 경로에서는 모델을 다시 부르거나 새로 발신하거나 일정을 쓰지 않는다. 기한 안에 확정된 예약은 일정 미반영과 구분해 알린다.
+
+[대기 시험](../tests/runtime/test_check_wait_report.py)은 보고 도착, 자리 부족, 기한 경과, 취소와 재시작에서 발신과 일정 쓰기 횟수를 확인한다. 기다리던 서버가 재시작하면 다시 기다리지 않고 종료 후 재조회로 넘기므로 예약 결과만 갱신하고 일정은 바꾸지 않는다.
 
 [종료 후 재조회](../tests/runtime/test_check_end_recovery.py)에서 제공자 내부 취소가 발생해도 원본 참조와 다음 조회 예약을 유지한다. 저장된 선점 기한이 지나야 같은 작업을 다시 조회한다. 서버 종료나 상위 작업 취소는 그대로 전파한다.
 
@@ -222,7 +227,7 @@ uv run python -m tools.runtime_benchmark --checks --case preapproval_stop
 [CheckProviders](../app/runtime/check_requests.py)의 `delivery`는 `execution`과 별도로 지정한다. 생략해도 결과를 조회할 수 있다. [CheckDelivery](../app/runtime/check_delivery.py)는 저장된 현재 승인, 종료 결과, 원래 제안의 해결 요청을 각각 처리한다. [알림 인계 대역](../tests/runtime/test_check_delivery.py)으로 서버의 접수 처리를 확인하며 실제 기기에는 푸시를 보내지 않는다.
 
 - `delivery=DeliveryProviders(handoff=handoff, resolve=resolve)`에서 `handoff`는 `NotificationHandoff` 대역, `resolve(scope, proposal_id)`는 비동기 함수다. 해결 응답이 불명확하고 접수 여부를 확인할 `resolved` 함수가 없으면 재호출을 보류한다.
-- `delivery=DeliveryProviders.with_store(handoff=handoff, store=store)`는 [Proactivity 저장소](../app/proactivity/store.py)의 `get_proposal`로 원래 제안을 대조하고 `resolve_proposal`로 해당 제안만 해결한다. 이미 해결됐다면 다시 처리하지 않는다. 알림 인계 실패로 해결 여부나 공개 결과가 바뀌지 않는다. [재안내와 결과 알림 규칙](notification-contracts.md#재안내와-결과-알림)을 따른다.
+- `delivery=DeliveryProviders.with_store(handoff=handoff, store=store)`는 [Proactivity 저장소](../app/proactivity/store.py)의 `get_proposal`로 원래 제안을 대조하고 `resolve_proposal`로 해당 제안만 해결한다. 이미 해결됐다면 다시 처리하지 않는다. 승인하기 전에 끝난 확인에는 `release_proposal`로 보류를 푼다. 풀기는 종료 기록에 따로 적지 않고 종료 사유에서 매번 판단하며, 응답을 잃으면 같은 요청을 다시 보낸다. 알림 인계 실패로 해결 여부나 공개 결과가 바뀌지 않는다. [재안내와 결과 알림 규칙](notification-contracts.md#재안내와-결과-알림)을 따른다.
 
 ## 제공자를 연결하는 예
 
@@ -254,9 +259,9 @@ async def prepare_setting(resources, store, scope, source, now, stopped):
 
 `inspect_setting`은 신규 요청에서만 비동기로 수행한다. 등록은 동기 함수이므로 복구 시 최초 원본 자료와 제공자를 다시 주입할 수 있다. 실제 서버에 등록하기 전에는 승인 당시 자료의 영속 보관·복원, 계정 권한, 원본 버전 보장, 전송과 알림 인계의 운영 연결을 검증해야 한다. 가상 제공자는 프로세스 안에서만 상태를 유지한다.
 
-[두 업무를 실행하는 테스트](../tests/runtime/test_setting_actions.py)는 네 파트를 가상으로 연결하고 실제 승인 그래프를 재개한다. 제안 접수와 알림 인계는 테스트에서 호출한다. [기존 일정 제공자 테스트](../tests/test_booking_resources.py)는 같은 `ResourceActions`로 승인된 일정의 두 시각을 검증한다.
+[설정 변경 테스트](../tests/runtime/test_setting_actions.py)는 소식지 알림 빈도를 바꿀 때 제안 접수부터 결과 알림 인계까지 확인한다. 자동 갱신을 끌 때는 같은 도구의 승인 표시와 중단 후 복구를 확인한다. [기존 일정 제공자 테스트](../tests/test_booking_resources.py)는 같은 `ResourceActions`로 승인된 일정의 두 시각을 검증한다.
 
 ```bash
-uv run --locked pytest -q tests/runtime/test_setting_actions.py::test_one_approval_tool_for_different_settings
+uv run --locked pytest -q tests/runtime/test_setting_actions.py::test_newsletter_approval_from_proposal_to_notification
 uv run --locked pytest -q tests/test_booking_resources.py::test_guarded_resource_adapter_verifies_the_booking_action_before_success
 ```

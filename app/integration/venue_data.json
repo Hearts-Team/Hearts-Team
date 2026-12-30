@@ -1,0 +1,16 @@
+{
+  "venues": [
+    {"merchant_id":"yeoul","name":"여울반점","location":"여울길 8","category":"중식당","opens":"12:00","closes":"15:00","interval_minutes":30,"durations":[60,90],"seats":4,"walk":{"soso":4,"corner":5,"studio":12}},
+    {"merchant_id":"soso","name":"소소식당","location":"여울길 14","category":"한식당","opens":"12:00","closes":"16:00","interval_minutes":30,"durations":[45,60],"seats":2,"walk":{"yeoul":4,"corner":3,"studio":9}},
+    {"merchant_id":"corner","name":"모퉁이 보드게임","location":"여울길 20","category":"보드게임","opens":"14:00","closes":"21:00","interval_minutes":60,"durations":[60,120,180],"seats":4,"walk":{"yeoul":5,"soso":3,"studio":6}},
+    {"merchant_id":"studio","name":"다락 공방","location":"여울길 32","category":"공예","opens":"10:00","closes":"19:00","interval_minutes":30,"durations":[60,90,120],"seats":6,"walk":{"yeoul":12,"soso":9,"corner":6}}
+  ],
+  "payments": [
+    {"merchant_id":"yeoul","days_ago":21},
+    {"merchant_id":"soso","days_ago":14},
+    {"merchant_id":"studio","days_ago":12},
+    {"merchant_id":"yeoul","days_ago":7},
+    {"merchant_id":"corner","days_ago":6},
+    {"merchant_id":"corner","days_ago":3}
+  ]
+}

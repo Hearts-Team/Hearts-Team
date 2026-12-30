@@ -265,7 +265,7 @@ def install_playground(
         request.state.scope = scope_for(*identity)
         path = request.url.path
         mobile_body = request.method == "POST" and (
-            path.endswith(("/mobile", "/steer", "/mobile-route"))
+            path.endswith(("/mobile", "/steer", "/mobile-route", "/shopping-step"))
             or "x-mobile-token" in request.headers
         )
         inbox_body = request.method == "POST" and path.startswith("/api/runs/inbox/")
@@ -336,6 +336,9 @@ def install_playground(
             "booking": {
                 "proposals": service is not None,
                 "inquiry": bool(service and service.inquiry_ready),
+                "demo_notices": bool(
+                    service and booking.demo_round(request.state.scope) is not None
+                ),
                 "push_platforms": sorted(service.outbox.senders) if service else [],
             },
             "phone_enabled": settings is not None,

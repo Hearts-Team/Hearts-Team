@@ -1,14 +1,11 @@
 """가상 검색 결과만 쓴다. 모든 요청을 메모리에서 답하고 네이버에 연결하지 않는다."""
 
-import os
 from pathlib import Path
 from urllib.parse import quote
 
 import pytest
 
-pytestmark = pytest.mark.skipif(
-    not os.environ.get("HEARTS_CHROMIUM_TESTS"), reason="needs the optional Chromium install"
-)
+pytestmark = pytest.mark.chromium
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = (ROOT / "tools/real_order/shop_candidates.js").read_text(encoding="utf-8")

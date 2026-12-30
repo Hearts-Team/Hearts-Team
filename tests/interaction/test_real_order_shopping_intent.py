@@ -32,6 +32,7 @@ class Model:
         if self.error:
             raise self.error
         choice = {
+            "device_basis": "current",
             "kind": "device",
             "app": "네이버 쇼핑",
             "goal": body["message"],
@@ -101,6 +102,8 @@ def test_other_text_never_reaches_the_model(text):
 @pytest.mark.parametrize(
     "changes",
     [
+        {"device_basis": "none"},
+        {"device_basis": "previous"},
         {"kind": "chat"},
         {"kind": "clarify", "message": "어떤 상품인가요?"},
         {"app": "다른 상점"},

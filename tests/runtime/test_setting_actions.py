@@ -64,14 +64,18 @@ def make_tool(snapshot, actions):
     return setting_change_spec(actions, snapshot, now=lambda: NOW, stopped=lambda: False)
 
 
-@pytest.mark.parametrize(
-    "subject,field,option,label",
-    [
-        ("가상 월간 구독", "자동 갱신", "off", "사용 안 함"),
-        ("가상 소식지", "알림 빈도", "weekly", "주 1회"),
-    ],
-)
-def test_one_approval_tool_for_different_settings(subject, field, option, label):
+def assert_setting_preview(approval, snapshot, label):
+    assert approval.action.expected_revision == snapshot.revision
+    assert approval.action.scope == snapshot.scope
+    assert [(f.label, f.before, f.value) for f in approval.preview.fields] == [
+        ("계정", None, snapshot.account_label),
+        ("대상", None, snapshot.subject),
+        (snapshot.field_label, "사용 중", label),
+    ]
+
+
+def test_newsletter_approval_from_proposal_to_notification():
+    subject, field, option, label = "가상 소식지", "알림 빈도", "weekly", "주 1회"
     settings, store, actions = setup_setting(subject, field, option, label)
     original = settings.snapshot
     scope = original.scope
@@ -126,14 +130,9 @@ def test_one_approval_tool_for_different_settings(subject, field, option, label)
         assert (await runtime.run(task, run_id=run_id)).status == TaskStatus.WAITING_APPROVAL
         approval = await runtime.pending_approval(run_id)
         action = approval.action
-        assert action.expected_revision == original.revision
-        assert action.scope == scope and action.task_id == task.task_id
+        assert_setting_preview(approval, original, label)
+        assert action.task_id == task.task_id
         assert settings.update_calls == 0 and await store.lookup(action) is None
-        assert [(f.label, f.before, f.value) for f in approval.preview.fields] == [
-            ("계정", None, original.account_label),
-            ("대상", None, subject),
-            (field, "사용 중", label),
-        ]
         receipt = await notices.submit(
             scope,
             PushNotification(kind="approval", reference_id=approval.approval_id, expires_at=LIMIT),
@@ -170,6 +169,7 @@ def test_decision_and_recovery_follow_the_original_action(monkeypatch, case):
         run = runs.Run("자동 갱신을 꺼 줘", "mock", snapshot.scope, storage=storage)
         await until(lambda: run.waiting)
         action = run.approval.action
+        assert_setting_preview(run.approval, snapshot, "사용 안 함")
         assert settings.update_calls == 0
         assert await store.lookup(action) is None
         with pytest.raises(ValueError):
@@ -212,16 +212,15 @@ def test_decision_and_recovery_follow_the_original_action(monkeypatch, case):
             if case == "expire":
                 assert await store.lookup(action) is None
         else:
-            assert settings.update_calls == 1
             if case == "unknown":
-                assert outcome == "unknown"
+                assert outcome == "unknown" and settings.update_calls == 1
                 settings.verify = verify
                 assert (await actions.recover(action)).outcome == "succeeded"
             else:
                 assert outcome == "succeeded"
             assert (await store.lookup(action)).verdict == Verdict.APPLIED
-            assert settings.verify_calls == 1
-            assert settings.update_calls == 1
+            assert settings.update_calls == settings.verify_calls == 1
+            assert settings.snapshot.current == "off"
 
     asyncio.run(scenario())
 

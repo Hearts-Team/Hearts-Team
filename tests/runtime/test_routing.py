@@ -17,7 +17,7 @@ from app.core.config import MEMORY_ANSWER_MAX_TOKENS, ModelRole, ModelRoutes
 from app.core.config import OPENAI_MODEL_ID as TERRA
 from app.memory.store import MemoryStore
 from app.runtime import runs
-from app.runtime.routing import calculate
+from app.runtime.routing import calculate, greeting_reply
 
 from .api_helpers import stream_result
 from .openai_helpers import call, message, mock_openai, response
@@ -77,11 +77,8 @@ def test_single_judgement(client, api, prompt, role, model):
     [
         ("17 × 0 = ?", "0"),
         ("안녕하세요!", "안녕하세요! 무엇을 도와드릴까요?"),
-        ("안녕하십니까", "안녕하세요! 무엇을 도와드릴까요?"),
         ("반가워요~", "저도 반가워요!"),
-        ("고마워요", "천만에요!"),
         ("감사합니다.", "천만에요!"),
-        ("고맙습니다!", "천만에요!"),
     ],
 )
 def test_local_reply_does_not_invoke_sdk(client, api, monkeypatch, memory, prompt, expected):
@@ -744,6 +741,9 @@ def test_partial_result_requires_another_turn(client, api, monkeypatch):
 
 
 def test_local_expression_is_exact_and_approval_is_not_shortcut():
+    assert greeting_reply("안녕하십니까") == "안녕하세요! 무엇을 도와드릴까요?"
+    assert greeting_reply("고마워요") == greeting_reply("고맙습니다!") == "천만에요!"
+    assert greeting_reply("감사합니다. 내일 일정을 보여 주세요.") is None
     assert calculate("10 - 13") == ("-3", "-")
     for goal in ("2+3 후 전화해", "2+3+4", "2**3", "1000000000000+1", "2/0"):
         assert calculate(goal) is None
