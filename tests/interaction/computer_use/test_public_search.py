@@ -3,6 +3,7 @@
 import asyncio
 import json
 import tempfile
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
@@ -105,12 +106,55 @@ def test_warm_worker_resets_storage_and_restarts_after_a_disconnect(monkeypatch)
         asyncio.run(scenario(Path(d)))
 
 
-@pytest.mark.parametrize("automatic", [True, False])
-def test_run_uses_separate_planner_and_verifies_delayed_results(monkeypatch, automatic):
+@asynccontextmanager
+async def synthetic_worker(monkeypatch, pages):
+    """One real worker, one isolated run. Observe commands after IPC, before page verification."""
     from playwright.async_api import BrowserContext
 
     from app.interaction.computer_use import worker
 
+    original = BrowserContext.new_page
+    step = worker.Browser.step
+    steps = []
+
+    async def fixture(route):
+        request = route.request
+        if request.method != "GET" or request.url not in pages:
+            return await route.abort()
+        await route.fulfill(content_type="text/html; charset=utf-8", body=pages[request.url])
+
+    async def new_page(context):
+        await context.route("**/*", fixture)
+        return await original(context)
+
+    async def observe(browser, command):
+        page = await step(browser, command)
+        steps.append((command, {k: v for k, v in page.items() if k != "jpeg"}))
+        return page
+
+    async def no_egress(host):
+        raise ValueError("synthetic pages only")
+
+    monkeypatch.setattr(BrowserContext, "new_page", new_page)
+    monkeypatch.setattr(worker.Browser, "step", observe)
+    monkeypatch.setattr(transport, "public_address", no_egress)
+    monkeypatch.setenv("HEARTS_BROWSER", "1")
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        directory = Path(tmp)
+        monkeypatch.setattr(transport, "SOCKET_DIR", directory)
+        async with asyncio.TaskGroup() as group:
+            server = group.create_task(worker.serve(directory))
+            try:
+                async with asyncio.timeout(15):
+                    while not (directory / "worker.sock").exists():
+                        await asyncio.sleep(0.02)
+                yield steps
+            finally:
+                server.cancel()
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+def test_run_uses_separate_planner_and_verifies_delayed_results(monkeypatch, automatic):
     outer = Script(tool("browser_use", target=SHOP), AIMessage(content="450원"))
     inner = Script(tool("NextStep", action="done"))
     if not automatic:
@@ -125,29 +169,13 @@ def test_run_uses_separate_planner_and_verifies_delayed_results(monkeypatch, aut
                 ],
             ),
         )
-    monkeypatch.setenv("HEARTS_BROWSER", "1")
     monkeypatch.setattr(runs, "build_model", lambda _: outer)
     monkeypatch.setattr(runs, "build_browser_model", lambda: inner)
-    original = BrowserContext.new_page
+    proposals = [reply.tool_calls[0] for reply in inner.replies]
 
-    async def new_page(context):
-        async def fixture(route):
-            if route.request.url != SHOP:
-                return await route.abort()
-            await route.fulfill(content_type="text/html; charset=utf-8", body=FORM + DYNAMIC)
-
-        await context.route("**/*", fixture)
-        return await original(context)
-
-    monkeypatch.setattr(BrowserContext, "new_page", new_page)
-
-    async def scenario(directory):
-        monkeypatch.setattr(transport, "SOCKET_DIR", directory)
-        server = asyncio.create_task(worker.serve(directory))
-        try:
+    async def scenario():
+        async with synthetic_worker(monkeypatch, {SHOP: FORM + DYNAMIC}) as steps:
             async with asyncio.timeout(15):
-                while not (directory / "worker.sock").exists():
-                    await asyncio.sleep(0.02)
                 run = runs.Run(
                     SHOP
                     + (
@@ -158,8 +186,9 @@ def test_run_uses_separate_planner_and_verifies_delayed_results(monkeypatch, aut
                     "bedrock",
                     task().scope,
                 )
+                assert run.worker is not None
                 await run.worker
-            assert run.result.message == "450원"
+            assert run.result is not None and run.result.message == "450원"
             result = json.loads(outer.calls[-1][-1].text)
             assert result["status"] == "observed", result
             assert "연필 / 낮은 가격순 / true / 450원" in result["pages"][-1]["text"]
@@ -168,8 +197,22 @@ def test_run_uses_separate_planner_and_verifies_delayed_results(monkeypatch, aut
             assert run.frame == 5
             assert len(inner.calls) == (2 if automatic else 4)  # bind + invoke per decision
             assert "jpeg" not in str(inner.calls)
+            commands = [command for command, _ in steps]
+            assert [c["action"] for c in commands] == ["open", "fill", "select", "check", "click"]
+            assert [p["revision"] for _, p in steps] == [1, 2, 3, 4, 5]
+            assert "999원" in steps[0][1]["text"]
+            assert "450원" in steps[-1][1]["text"]
+            last = json.loads(inner.calls[-1][-1].text.split("조회 자료\n")[1].splitlines()[0])
+            assert last["last_action"] == "click" and last["page"]["text"] == steps[-1][1]["text"]
+            print("\n합성 검색:", run.task.goal)
+            print("planner 대역:", [(p["name"], p["args"]) for p in proposals])
+            print("Chromium 수신:", commands, "→", last["page"]["text"])
             if automatic:
                 return
+            assert commands[1:4] == [
+                {**action, "revision": i}
+                for i, action in enumerate(proposals[0]["args"]["actions"], 1)
+            ]
             page = json.loads(inner.calls[1][-1].text.split("조회 자료\n")[1].splitlines()[0])[
                 "page"
             ]
@@ -180,13 +223,8 @@ def test_run_uses_separate_planner_and_verifies_delayed_results(monkeypatch, aut
                 "checkbox",
             ]
             assert page["links"] == [{"index": 0, "label": "상품 상세"}]
-        finally:
-            server.cancel()
-            await asyncio.gather(server, return_exceptions=True)
-            await asyncio.sleep(0.3)
 
-    with tempfile.TemporaryDirectory(dir="/tmp") as d:
-        asyncio.run(scenario(Path(d)))
+    asyncio.run(scenario())
 
 
 async def in_browser(check):
