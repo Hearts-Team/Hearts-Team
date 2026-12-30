@@ -693,7 +693,8 @@ def test_new_offer_cannot_confirm_what_an_earlier_call_may_have_booked(
             assert (await phone.assess(scope, asked)).status == "supported"
             # 다른 예약이어도 그 전화가 잡았을 수 있는 시간은 겹쳐 확정하지 않는다.
             other = req.model_copy(update={"service_ref": "another-entry"})
-            free = supported and not own
+            # 끊기기 전에 잡았을 수 있는 시간도 같다.
+            free = supported and not own and status != "FAILED"
             assert ((await phone.assess(scope, other)).status == "supported") == free
             week = timedelta(days=7)
             later = tuple(
