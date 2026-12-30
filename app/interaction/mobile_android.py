@@ -65,6 +65,8 @@ _NOT = re.compile(
 _TAG = r"(?:[₩￦] ?\d[\d,]*|\d[\d,]* ?[원개])"
 _TAGS = re.compile(rf"^{_TAG}\s+|\s+{_TAG}$")
 _PRICE = re.compile(r"[₩￦] ?\d[\d,]*|\d[\d,]* ?원")
+# 상품 칸을 한 문장으로 읽을 때 이름 바로 뒤에 오는 글. 배달비나 최소주문 금액 뒤에는 이런 말이 없다.
+_CARD_REST = re.compile(rf"(?:{_PRICE.pattern}) (?:별점|리뷰|재고) ?\d")
 
 
 def _name(text: str) -> str:
@@ -122,7 +124,7 @@ def _listed(target: Element, screen: Screen) -> set[str]:
     ]
     # 칸 전체를 "이름 가격 별점 재고"로 한 번에 읽어 주고 이름을 따로 다시 적는 앱도 있다.
     priced = any(map(_PRICE.fullmatch, beside)) or any(
-        _PRICE.match(part.removeprefix(f"{name} "))
+        _CARD_REST.match(part.removeprefix(f"{name} "))
         for name in beside
         for part in beside
         if part.startswith(f"{name} ")
