@@ -74,17 +74,7 @@ def classify(error: BaseException | None) -> Failure:
     elif isinstance(error, ClientError) and error.operation_name in _BEDROCK_OPERATIONS:
         code = error.response.get("Error", {}).get("Code")
         status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-        # HTTP 제한을 다른 일시 장애로 해석해 메일 재시도·진단 호출을 보내지 않는다.
-        if status == 429:
-            return Failure.THROTTLED
         # 424로 감싼 응답은 원래 상태를 쓰고, 인증 실패 등은 400보다 세부 코드를 우선한다.
-        if code == "ThrottlingException" and status not in (None, 429):
-            # 상충하는 응답은 무과금 거절도, 메일 입력에 따라 달라지는 오류도 아니다.
-            if status in (401, 403, 404):
-                return Failure.ACCESS
-            if status == 408 or (isinstance(status, int) and 500 <= status < 600):
-                return Failure.OUTAGE
-            return Failure.STOP
         if code == "ModelErrorException":
             if status in (424, None):
                 status = error.response.get("originalStatusCode")
@@ -105,6 +95,14 @@ def classify(error: BaseException | None) -> Failure:
     if status in (400, 413, 422):
         return Failure.REJECTED
     return Failure.STOP
+
+
+def needs_charge_evidence(exc: BaseException) -> bool:
+    """HTTP 429의 비용은 미확인으로 둔다. 권한 오류 등 기존 진단과 재시도 기준은 유지한다."""
+    if isinstance(exc, ClientError) and exc.operation_name in _BEDROCK_OPERATIONS:
+        if exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 429:
+            return True
+    return classify(exc) in (Failure.THROTTLED, Failure.QUOTA)
 
 
 def is_throttled(exc: BaseException | None) -> TypeGuard[ClientError | APIStatusError]:

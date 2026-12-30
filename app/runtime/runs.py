@@ -726,7 +726,14 @@ class Run:
         run.files = record.files
         run.previous_files = record.previous_files
         run.has_file_tools = record.has_file_tools
-        run.file_tools_pending = record.file_tools_pending
+        # 구버전은 접수 직후 파일 도구 등록 대기 여부를 저장하지 않았다.
+        run.file_tools_pending = record.file_tools_pending or (
+            "file_tools_pending" not in record.model_fields_set
+            and not record.has_file_tools
+            and bool(record.files or any(record.previous_files))
+            and not (record.waiting or record.approval or record.clarification or record.answer)
+            and (record.trace or {}).get("model_calls") == 0
+        )
         run.file_revisions = dict(record.file_revisions)
         run.received_at = record.received_at
         if record.trace is not None:
@@ -1091,6 +1098,8 @@ class Run:
         )
         if self.venues:
             progress["venues"] = self.venues.model_dump(mode="json")
+        if self.has_file_tools:
+            progress["file_revisions"] = {str(k): v for k, v in self.file_revisions.items()}
         return progress
 
     def restore_progress(self, progress: RunProgress) -> None:
@@ -1879,6 +1888,18 @@ class Run:
             if self.chat_only:
                 raise
 
+    async def _restore_file_input(self) -> None:
+        """그래프가 실행 기록보다 앞서 저장한 도구와 원본을 모델 구성 전에 복원한다."""
+        saved = await self.storage.saver.aget_tuple({"configurable": {"thread_id": str(self.id)}})
+        progress = saved.checkpoint["channel_values"].get("progress") if saved else None
+        if not progress or progress["trace"]["sequence"] <= self.trace.sequence:
+            return
+        if "file_revisions" in progress:
+            self.has_file_tools = True
+            for key, version in progress["file_revisions"].items():
+                if self.file_revisions.setdefault(UUID(key), version) != version:
+                    raise ValueError("저장된 파일 버전이 일치하지 않습니다.")
+
     async def _load_files(self) -> file_tools.FileInput | None:
         """파일을 보낸 적이 있을 때만 도구를 붙인다. 내용은 모델에 보낼 때 읽는다."""
         if self.mode != "openai" or self.chat_only:
@@ -1888,7 +1909,13 @@ class Run:
             return None
         # 가장 최근의 말에서 본 파일이 앞에 온다. 한 요청의 한도를 넘으면 뒤에서부터 빠진다.
         earlier = [file_id for turn in self.previous_files for file_id in turn]
-        found = file_tools.FileInput(files, self.files, earlier, revisions=self.file_revisions)
+        found = file_tools.FileInput(
+            files,
+            self.files,
+            earlier,
+            revisions=self.file_revisions,
+            received_at=self.received_at if self.restored else None,
+        )
         await found.refresh()
         if found.known or found.sent or found.earlier or self.has_file_tools:
             return found
@@ -1913,6 +1940,13 @@ class Run:
             if not self.accepted and self.request_id is not None:
                 self.storage.forget_unconfirmed(self.task.scope, self.request_id)
             # 승인·답변 대기 중 새 파일이 생겨도 최초에 등록하지 않은 도구는 추가하지 않는다.
+            if (
+                self.restored
+                and self.mode == "openai"
+                and not self.chat_only
+                and self.check is None
+            ):
+                await self._restore_file_input()
             load_file_tools = not self.accepted or self.has_file_tools or self.file_tools_pending
             self.accepted = True
             self.storage.refresh_widgets(self.task.scope)

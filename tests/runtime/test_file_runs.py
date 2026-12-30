@@ -539,7 +539,8 @@ def test_voice_answers_see_opened_files_and_stay_on_openai(monkeypatch, lab):
 STORES = ["memory", pytest.param("postgres", marks=pytest.mark.runtime_db)]
 
 
-def test_restore_after_receipt_before_model_keeps_explicit_file(monkeypatch, lab):
+@pytest.mark.parametrize("record_version", ["current", "legacy", "replaced"])
+def test_restore_after_receipt_before_model_keeps_explicit_file(monkeypatch, lab, record_version):
     photo = lab.put(stored("sent.jpg"))
     model = script("답")
     waiting = asyncio.Event()
@@ -556,12 +557,66 @@ def test_restore_after_receipt_before_model_keeps_explicit_file(monkeypatch, lab
             await asyncio.wait_for(waiting.wait(), timeout=2)
             assert run.accepted and not run.has_file_tools
             await run.suspend()
+        if record_version != "current":
+            saved = (await storage.store.aget(runs.RUNS, str(run.id))).value
+            saved.pop("file_tools_pending")
+            saved.pop("file_revisions", None)
+            await storage.store.aput(runs.RUNS, str(run.id), saved)
+            if record_version == "replaced":
+                lab.put(stored("other.jpg", file_id=photo.file_id, uploaded_at=datetime.now(UTC)))
         monkeypatch.setattr(runs, "build_model", lambda mode: model)
         restored = (await runs.restore_runs(storage, None))[run.id]
         await until(lambda: restored.result)
         assert restored.result.message == "답"
         text, blocks = seen(model)
-        assert blocks == ["image_url"] and "sent.jpg" in text
+        if record_version == "replaced":
+            assert not blocks and "other.jpg" not in text and GONE in text
+        else:
+            assert blocks == ["image_url"] and "sent.jpg" in text
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("attached", [False, True])
+def test_opened_revision_survives_a_newer_graph_checkpoint(monkeypatch, lab, attached):
+    original = lab.put(stored("old.jpg"))
+    photo = lab.put(stored("attached.jpg")) if attached else None
+    model = script([call("open_file", "o1", ref=original.file_id.hex)], [question()], "완료")
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+
+    async def scenario():
+        storage = checkpoint.memory_storage()
+        initial = {}
+        build = runs.Run._model
+
+        async def capture_receipt(self):
+            item = await storage.store.aget(runs.RUNS, str(self.id))
+            initial.update(item.value)
+            return await build(self)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runs.Run, "_model", capture_receipt)
+            run = runs.Run(
+                ASK, "openai", OWNER, storage=storage, files=[photo.file_id] if photo else []
+            )
+            await run.worker
+        assert run.waiting and "old.jpg" in seen(model)[0]
+        await run.suspend()
+        # 그래프는 도구 조회까지 기록했지만 실행 기록은 아직 접수 시점인 상황이다.
+        assert not initial.get("has_file_tools")
+        await storage.store.aput(runs.RUNS, str(run.id), initial)
+        lab.put(stored("changed.jpg", file_id=original.file_id))
+        restored = (await runs.restore_runs(storage, None))[run.id]
+        await until(lambda: restored.waiting or restored.result)
+        assert restored.waiting
+        answer = ClarificationAnswer(question_id=restored.clarification.question_id, text="계속")
+        assert await restored.submit_answer(answer)
+        await restored.worker
+        assert restored.result.message == "완료"
+        text, blocks = seen(model)
+        assert offered(model) & TOOLS == TOOLS
+        assert "changed.jpg" not in text and GONE in text
+        assert blocks == (["image_url"] if attached else [])
 
     asyncio.run(scenario())
 

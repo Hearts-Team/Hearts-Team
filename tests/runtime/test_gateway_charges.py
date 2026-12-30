@@ -15,8 +15,24 @@ from app.core import budget, key_usage
 from app.core.budget import NANO, BudgetExceeded, VerifiedCharge
 from app.core.config import OPENAI_MODEL_ID
 from app.core.key_usage import UsageLedger
+from app.core.llm_recovery import Failure, classify
 from app.core.quota import QuotaManager, QuotaSubject
-from app.core.usage import UsageTracker, transmission, using
+from app.core.usage import UsageTracker, track_request, transmission, using
+
+
+def test_access_error_with_http_429_cannot_enable_retry_or_confirm_cost():
+    error = ClientError(
+        {"Error": {"Code": "AccessDeniedException"}, "ResponseMetadata": {"HTTPStatusCode": 429}},
+        "Converse",
+    )
+    assert classify(error) is Failure.ACCESS and not classify(error).retryable
+    tracker = UsageTracker()
+    with pytest.raises(ClientError), track_request("region", "model", tracker=tracker) as reply:
+        reply.observe(SimpleNamespace(usage_metadata={"input_tokens": 5, "output_tokens": 1}))
+        raise error
+    summary = tracker.summary()
+    assert summary.total_requests == 1 and summary.retries == 0
+    assert summary.input_tokens is None and summary.estimated_cost_usd is None
 
 
 def test_activating_daily_limits_does_not_confirm_an_old_429(budget_path, monkeypatch):

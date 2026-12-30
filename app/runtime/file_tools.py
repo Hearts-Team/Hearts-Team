@@ -208,6 +208,7 @@ class FileInput:
         earlier: Sequence[UUID] = (),
         *,
         revisions: dict[UUID, str] | None = None,
+        received_at: datetime | None = None,
     ):
         self.files = files
         self.sent = tuple(dict.fromkeys(sent))
@@ -217,6 +218,7 @@ class FileInput:
         # 실행에는 실제 첨부·열기·목록에 쓰인 버전만 남긴다. 전체 보관함은 저장하지 않는다.
         self._revisions = revisions if revisions is not None else {}
         self._versions = dict(self._revisions)
+        self._received_at = received_at
         self.model = None
         self._unsent: frozenset[UUID] | None = None
         self._undescribed: list[UUID] = []
@@ -234,6 +236,14 @@ class FileInput:
         # 삭제 후 같은 ID로 올린 다른 원본은 기존 판단에 자동으로 붙이지 않는다.
         self.known = {}
         for file in recent:
+            # 옛 기록에서 원본 버전이 없더라도 접수 뒤 올라온 파일은 기존 첨부일 수 없다.
+            if (
+                self._received_at is not None
+                and file.file_id not in self._versions
+                and (file.file_id in self.sent or file.file_id in self.earlier)
+                and file.uploaded_at > self._received_at
+            ):
+                self._versions[file.file_id] = "missing"
             revision = file.revision
             if self._versions.setdefault(file.file_id, revision) == revision:
                 self.known[file.file_id] = file

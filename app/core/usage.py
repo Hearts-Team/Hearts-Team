@@ -32,7 +32,7 @@ from .bedrock_limiter import (
 from .budget import NANO, BudgetExceeded, estimate
 from .config import MAIL_ROLES, ModelRole, ModelRoutes
 from .key_usage import Counts, KeyUsage, UsageLedger, today
-from .llm_recovery import Failure, classify
+from .llm_recovery import needs_charge_evidence
 from .logging import RunLog, Stage
 from .pricing import PRICES, Price
 from .quota import QuotaManager, QuotaSubject
@@ -388,7 +388,7 @@ def track_request(
         yield response
     except Exception as exc:
         # 429와 결제 한도 오류에는 최종 청구 근거가 없다. 앞선 조각의 임시 사용량도 확정하지 않는다.
-        if classify(exc) in (Failure.THROTTLED, Failure.QUOTA):
+        if needs_charge_evidence(exc):
             response.usage = None
         raise
     finally:
