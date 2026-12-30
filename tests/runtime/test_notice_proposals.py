@@ -494,6 +494,46 @@ def inquiry_at(start, destination="시험 공방"):
     return {"destination": destination, "phone_number": NUMBER, "windows": [slot]}
 
 
+@pytest.mark.parametrize("hour", [17, 19, None], ids=["registered", "moved", "day-only"])
+def test_the_told_time_picks_one_of_two_similar_names(proxy, live, api, hour):
+    """이름이 서로 들어 있는 예약이 같은 날 둘이다. 적힌 시각으로 정할 수 있으면 거절하지 않고 겹침을 알린다."""
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        for title, at in (("치과 예약", tomorrow(15)), ("아이 치과 예약", tomorrow(17))):
+            put_event(client, owner, title, at, inquiry=inquiry_at(tomorrow(10)))
+        put_event(client, owner, "팀 회의", tomorrow(hour or 17) - timedelta(minutes=10))
+        day = tomorrow(17)
+        when = spoken(tomorrow(hour)) if hour else f"{day.month}월 {day.day}일"
+        if hour == 19:
+            # 등록한 어느 시각도 아니면 글을 읽어 그 시각으로 판단한다.
+            api[1].extend([reads("아이 치과 예약", starts=tomorrow(19)), judges()])
+        body = _notice(_device(client, owner), f"{when} 아이 치과 예약 안내입니다")
+        reply = submit(client, owner, body)
+        if hour is None:
+            assert reply.status_code == 422 and offered(client, owner) == []
+            return
+        assert reply.status_code == 202, reply.text
+        (shown,) = offered(client, owner)
+        assert reply.json()["proposal_ids"] == [shown["proposal_id"]]
+        assert f"오후 {hour - 12}시 아이 치과 예약이 팀 회의와 겹쳐요" in shown["message"]
+        assert ("inquiry_needed" in shown) == (hour == 19) and api[1] == []
+
+
+def test_a_visit_is_told_apart_from_the_deadline_with_the_same_name(proxy, live, api):
+    """'건강검진'의 마감과 '건강검진 예약'을 같은 날에 적어 두었다. 예약 시각이 적힌 글은 예약을 말한다."""
+    at, due = tomorrow(15), tomorrow(23, 59)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "팀 회의", at)
+        fields = {"window": None, "deadline": due.isoformat()}
+        put_event(client, owner, "건강검진", due, inquiry=inquiry_at(tomorrow(10)), **fields)
+        put_event(client, owner, "건강검진 예약", at, inquiry=inquiry_at(tomorrow(10)))
+        body = _notice(_device(client, owner), f"{spoken(at)} 건강검진 예약 안내입니다")
+        assert submit(client, owner, body).status_code == 202
+        (shown,) = offered(client, owner)
+        assert "오후 3시 건강검진 예약이 팀 회의와 겹쳐요" in shown["message"] and api[0] == []
+
+
 def test_another_plan_at_the_same_time_never_lends_its_contact(proxy, live, api):
     at = soon(3)
     other = [{"number": 1, "same": "no", "busy": "yes"}]
