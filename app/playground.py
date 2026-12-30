@@ -1,5 +1,6 @@
 """로컬 개발과 팀 개발 서버가 같은 Playground 화면 및 실행 API를 사용한다."""
 
+import asyncio
 import os
 import re
 import secrets
@@ -58,7 +59,7 @@ from app.core.playground_sessions import PlaygroundSessions
 from app.core.server_logging import protect_server_logs
 from app.developer_openapi import SCHEMA_PATH, developer_schema
 from app.developer_openapi import Config as ServerConfig
-from app.integration import gmail_connection, google_login, social_login
+from app.integration import gmail_connection, gmail_mail, google_login, social_login
 from app.integration.connectors import schedule
 from app.integration.connectors import search as search_provider
 from app.integration.connectors.kat import RESULT_PATH, KatClient, KatSettings
@@ -206,6 +207,14 @@ def install_playground(
             app.include_router(auth_router)
             social_paths.update((auth_router.prefix, auth_router.prefix + "/nonce"))
     app.state.gmail = gmail_connection.from_env() if engine is not None else None
+    app.state.gmail_mail = None
+    if engine is not None:
+        app.state.gmail_mail = gmail_mail.from_env(
+            app.state.gmail, google_login.google_signing_key()
+        )
+        gmail_mail.install_recent(app)
+    if app.state.gmail_mail:
+        app.post(gmail_mail.PUSH_PATH, include_in_schema=False)(gmail_mail.push)
 
     if not shared:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
@@ -320,6 +329,10 @@ def install_playground(
             and str(session_key_id) == team_usage_key_id
         )
         request.state.scope = scope_for(*identity)
+        # 앱에서 연결한 Gmail은 API 소유 범위에 있다. 같은 키로 로그인한 웹 화면은 조회에만 쓴다.
+        request.state.app_scope = (
+            scope_for("api", identity[1]) if request.state.web_session else None
+        )
         path = request.url.path
         # 첨부는 본문을 읽기 전에 알린 크기로 거절한다. 실제 크기는 라우터가 읽으면서 다시 확인한다.
         if request.method == "POST" and path in file_api.UPLOAD_PATHS:
@@ -356,6 +369,13 @@ def install_playground(
             and request.method == "POST"
         ):
             # 이 단일 경로만 KAT 전용 인증을 거치며 일반 세션을 생성하지 않는다.
+            return await call_next(request)
+        if (
+            app.state.gmail_mail
+            and request.scope["path"] == gmail_mail.PUSH_PATH
+            and request.method == "POST"
+        ):
+            # Google이 서명한 토큰을 경로 안에서 확인한다.
             return await call_next(request)
         if shared and request.scope["path"] == "/health" and request.method == "GET":
             return await call_next(request)
@@ -469,6 +489,9 @@ def install_playground(
                     booked=state["booking"].store.taken if state["booking"] else None,
                 )
                 proposals.start()
+                if app.state.gmail_mail:
+                    watching = asyncio.create_task(app.state.gmail_mail.keep_watching())
+                    stack.callback(watching.cancel)
                 # 저장소와 사용량 원장을 닫기 전에 진행 중인 확인을 멈춘다.
                 stack.push_async_callback(proposals.close)
                 state = {**state, "memory_proposals": proposals}
@@ -499,6 +522,8 @@ def install_playground(
                             app.state.widget_provider = None
                             await provider.close()
         finally:
+            if app.state.gmail_mail:
+                await run_in_threadpool(app.state.gmail_mail.close)
             if app.state.gmail is not None:
                 await run_in_threadpool(app.state.gmail.close)
             if engine is not None:

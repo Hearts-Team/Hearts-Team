@@ -13,7 +13,7 @@
 `0001_developer_keys`를 다운그레이드하면 키 등록 정보가 삭제된다.
 일시 중지할 때는 개발자 키 DB 연결 설정을 비우고 API만 재배포한다.
 
-`0002_proactivity_store`는 기기·제안·푸시, `0003_proactivity_problems`는 제안의 원인과 보류 기록, `0004_booking_delivery`는 알림 중복 확인·재검토와 기기별 수신 접수 기록을 추가한다. 푸시를 허용하지 않은 기기는 토큰을 비워 둔다. `0005_device_claims`는 전송 중인 기기별 시도를 별도 표에 기록한다. 기존 접수 내역은 옮기거나 바꾸지 않는다. `0006_oauth_connections`는 연결한 외부 계정의 암호화한 갱신 토큰을 보관하고, `hearts_runtime` 역할이 있으면 읽기와 쓰기 권한을 준다. 내리면 모든 연결이 지워져 사용자가 다시 연결해야 한다. 토큰을 저장하기 전에 [백업 스크립트](../deploy/postgres-backup.sh)의 `public.oauth_connections` 데이터 제외를 먼저 서버에 반영한다.
+`0002_proactivity_store`는 기기·제안·푸시, `0003_proactivity_problems`는 제안의 원인과 보류 기록, `0004_booking_delivery`는 알림 중복 확인·재검토와 기기별 수신 접수 기록을 추가한다. 푸시를 허용하지 않은 기기는 토큰을 비워 둔다. `0005_device_claims`는 전송 중인 기기별 시도를 별도 표에 기록한다. 기존 접수 내역은 옮기거나 바꾸지 않는다. `0006_oauth_connections`는 연결한 외부 계정의 암호화한 갱신 토큰을 보관하고, `hearts_runtime` 역할이 있으면 읽기와 쓰기 권한을 준다. 내리면 모든 연결이 지워져 사용자가 다시 연결해야 한다. 토큰을 저장하기 전에 [백업 스크립트](../deploy/postgres-backup.sh)의 `public.oauth_connections` 데이터 제외를 먼저 서버에 반영한다. `0008_gmail_watch`는 `public.oauth_connections`에 Gmail 주소의 HMAC과 마지막으로 읽은 위치를 넣을 빈 열 두 개를 더한다. 이전 버전의 서버도 그대로 동작한다. 내리면 다음 신호 신청 때 다시 채우지만 그 사이에 온 메일은 읽지 않는다.
 
 ### 공용 서버에 예약 문의를 반영하는 순서
 

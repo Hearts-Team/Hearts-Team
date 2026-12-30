@@ -28,6 +28,9 @@ connections = sa.Table(
     sa.Column("encrypted_token", sa.LargeBinary, nullable=False),
     # 토큰을 발급받은 앱. 갱신할 때 같은 클라이언트를 써야 한다.
     sa.Column("client_id", sa.String(255), nullable=False),
+    # 새 메일 신호의 계정을 찾는 값(메일 주소의 HMAC)과 마지막으로 읽은 위치. 신호를 신청할 때 채운다.
+    sa.Column("account_key", sa.String(64), index=True),
+    sa.Column("cursor", sa.String(32)),
 )
 
 
@@ -43,6 +46,7 @@ class TokenUnreadable(Exception):
 class Connection:
     client_id: str
     encrypted_token: bytes = field(repr=False)
+    cursor: str | None = None
 
 
 def kms_client():
@@ -126,6 +130,9 @@ class ConnectionStore:
         values = {
             "encrypted_token": self._cipher.encrypt(scope, service, refresh_token),
             "client_id": client_id,
+            # 다른 계정으로 바꿨을 수 있으므로 처음부터 다시 정한다.
+            "account_key": None,
+            "cursor": None,
         }
         dialect = postgresql if self._engine.dialect.name == "postgresql" else sqlite
         with self._engine.begin() as conn:
@@ -144,13 +151,57 @@ class ConnectionStore:
         """연결하지 않았으면 None을 돌려준다. 토큰은 refresh_token을 부를 때만 복호화한다."""
         with self._engine.connect() as conn:
             row = conn.execute(
-                sa.select(connections.c.client_id, connections.c.encrypted_token).where(
-                    self._owned(scope, service)
-                )
+                sa.select(connections).where(self._owned(scope, service))
             ).one_or_none()
-        if row is None:
-            return None
-        return Connection(row.client_id, bytes(row.encrypted_token))
+        return None if row is None else self._connection(row)
+
+    @staticmethod
+    def _connection(row) -> Connection:
+        return Connection(row.client_id, bytes(row.encrypted_token), row.cursor)
+
+    def _all(self, *where) -> list[tuple[Scope, Connection]]:
+        with self._engine.connect() as conn:
+            rows = conn.execute(sa.select(connections).where(*where)).all()
+        return [
+            (Scope(user_id=row.user_id, assistant_id=row.assistant_id), self._connection(row))
+            for row in rows
+        ]
+
+    def connected(self, service: str) -> list[tuple[Scope, Connection]]:
+        return self._all(connections.c.service == service)
+
+    def find(self, service: str, account_key: str) -> list[tuple[Scope, Connection]]:
+        """같은 외부 계정을 연결한 사용자. 여러 명이 한 계정을 연결할 수 있다."""
+        return self._all(connections.c.service == service, connections.c.account_key == account_key)
+
+    def _update(self, scope: Scope, service: str, connection: Connection, **values) -> bool:
+        """그 사이 연결을 끊거나 바꿨으면 아무것도 바꾸지 않고 False를 돌려준다."""
+        with self._engine.begin() as conn:
+            return bool(
+                conn.execute(
+                    connections.update()
+                    .where(
+                        self._owned(scope, service),
+                        connections.c.encrypted_token == connection.encrypted_token,
+                    )
+                    .values(**values)
+                ).rowcount
+            )
+
+    def set_account(
+        self, scope: Scope, service: str, connection: Connection, account_key: str, cursor: str
+    ) -> bool:
+        """신호의 계정과 연결을 잇는다. 이미 읽던 위치가 있으면 그대로 둔다."""
+        return self._update(
+            scope,
+            service,
+            connection,
+            account_key=account_key,
+            cursor=sa.func.coalesce(connections.c.cursor, cursor),
+        )
+
+    def move_cursor(self, scope: Scope, service: str, connection: Connection, cursor: str) -> bool:
+        return self._update(scope, service, connection, cursor=cursor)
 
     def refresh_token(self, scope: Scope, service: str, connection: Connection) -> str:
         return self._cipher.decrypt(scope, service, connection.encrypted_token)

@@ -7,6 +7,7 @@
 설정이 없으면 상태는 unavailable이고 연결 요청은 503이다. 네 값을 모두 넣어야 켜진다.
 """
 
+import hashlib
 import os
 import time
 from collections.abc import Callable
@@ -15,7 +16,7 @@ from uuid import UUID
 
 import httpx
 import sqlalchemy as sa
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.contracts import Scope
@@ -69,6 +70,10 @@ class GmailConnections:
         self._ios = ios
         self._http = http
         self._now = now
+        # 메일 주소를 저장하지 않고 알아보는 데 쓴다. 비밀값이 바뀌면 다음 신호 신청 때 다시 계산한다.
+        self.hash_key = hashlib.sha256(
+            b"hearts:gmail-account:" + web.client_secret.encode()
+        ).digest()
         self._dispose = dispose
         # 접근 토큰은 메모리에만 둔다. 암호문이 바뀌면 쓰지 않으므로 끊거나 다시 연결하면 바로 무효다.
         # 토큰이 None이면 Google이 거절한 연결이다. 다시 묻지 않아 KMS와 Google 호출이 늘지 않는다.
@@ -235,7 +240,9 @@ def status(request: Request) -> GmailStatus:
         403: {"description": "사용자가 메일 권한을 허락하지 않았습니다."},
     },
 )
-def connect(body: GmailConnectRequest, request: Request, service: Service) -> GmailStatus:
+def connect(
+    body: GmailConnectRequest, request: Request, service: Service, after: BackgroundTasks
+) -> GmailStatus:
     try:
         service.connect(request.state.scope, body.code, body.code_verifier)
     except ScopeMissing:
@@ -244,13 +251,21 @@ def connect(body: GmailConnectRequest, request: Request, service: Service) -> Gm
         raise HTTPException(400, "Google 동의가 만료되었습니다. 다시 연결해 주세요.") from None
     except (OAuthError, TokenUnavailable, sa.exc.SQLAlchemyError):
         raise _unavailable() from None
+    if mail := request.app.state.gmail_mail:
+        mail.forget(request.state.scope)
+        after.add_task(mail.start, request.state.scope)
     return GmailStatus(status="connected")
 
 
 @router.delete("", summary="Gmail 연결 끊기")
 def disconnect(request: Request, service: Service) -> GmailDisconnected:
+    mail = request.app.state.gmail_mail
+    if mail:
+        mail.stop(request.state.scope)
     try:
         revoked = service.disconnect(request.state.scope)
     except sa.exc.SQLAlchemyError:
         raise _unavailable() from None
+    if mail:
+        mail.forget(request.state.scope)
     return GmailDisconnected(google_access_revoked=revoked)
