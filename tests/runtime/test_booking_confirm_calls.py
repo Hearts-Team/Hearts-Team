@@ -282,6 +282,17 @@ def test_listed_number_is_confirmed_once_and_reported_back(
         client.portal.call(client.app_state["booking"].outbox._flush)
         assert sink.messages.count(("result", visit.path[10:])) == 1
 
+        # 내 활동은 실행이 끝날 때 한 번만 저장한다. 통화 결과를 보고 끝내야 실패로 남지 않는다.
+        limit = time.monotonic() + 5
+        while not (
+            items := client.get("/api/runs/activities", headers=visit.owner).json()["items"]
+        ):
+            assert time.monotonic() < limit
+            time.sleep(0.05)
+        (activity,) = items
+        assert activity["status"] == "completed"
+        assert {action["outcome"] for action in activity["actions"]} == {"succeeded"}
+
 
 def test_confirmation_outside_the_approval_is_kept_but_not_told_as_done(proxy, kat, api, listed):
     _finish(api)
