@@ -584,6 +584,26 @@ def test_editing_a_finished_deadline_does_not_offer_it_again(service, resolved, 
     assert (again is not None) == offered
 
 
+def test_finishing_a_problem_closes_what_was_offered_meanwhile(service):
+    """통화하는 동안 일정을 고치고 같은 문자가 또 왔다. 끝낸 일만 닫고 다른 일과 이미 맡긴 확인은 그대로 둔다."""
+    judge = service()
+
+    def offer(revision, entry="own", deadline="9 18:00"):
+        fields = {"source": "notification", "resource_id": entry, "revision": revision}
+        one = message("건강검진", deadline=deadline, **fields)
+        return asyncio.run(judge.evaluate_calendar(one, None, until=at("9 13:00")))
+
+    calling, checking, meanwhile = offer("r1"), offer("r2"), offer("r3")
+    another, moved = offer("r1", entry="another"), offer("r4", deadline="9 20:00")
+    take(judge, calling)
+    take(judge, checking)
+    asyncio.run(judge.resolve(ME, calling.proposal_id))
+    assert inspect(judge, meanwhile).state == "expired"
+    for one in (checking, another, moved):
+        assert inspect(judge, one).state == "active"
+    assert offer("r5") is None
+
+
 def test_the_notice_model_also_compares_two_offers(service, monkeypatch):
     """같은 일인지 물을 때도 업무명을 다른 업체의 모델에 보내지 않는다."""
     roles = []
