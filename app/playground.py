@@ -485,8 +485,13 @@ def install_playground(
                 if app.state.gmail_mail:
                     if mail_trial:
                         owner, mark = mail_trial
+                        announce = None
+                        if state["booking"]:
+                            outbox = state["booking"].outbox
+                            outbox.mail_notice = app.state.gmail_mail.notice
+                            announce = outbox.announce
                         mail_runs = MailRuns(
-                            storage, app.state.gmail_mail, scope_for("api", owner), mark
+                            storage, app.state.gmail_mail, scope_for("api", owner), mark, announce
                         )
                         stack.push_async_callback(mail_runs.close)
                     watching = asyncio.create_task(app.state.gmail_mail.keep_watching())
@@ -551,6 +556,7 @@ def install_playground(
         app.state.widget_provider = widget_provider
         api.include_router(widget_router)
         api.include_router(inbox.router)
+        api.include_router(gmail_mail.router)
         api.include_router(endpoints)
         if check_providers is not None:
             app.state.check_providers = check_providers

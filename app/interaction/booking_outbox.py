@@ -39,6 +39,8 @@ class BookingOutbox:
         self.senders = senders
         self.current: Callable[[Scope, UUID], Awaitable[bool]] | None = None
         self.pending_views = None
+        # 메일 알림의 문구. 서버 메모리에만 있어 재시작하거나 연결을 끊으면 없다.
+        self.mail_notice: Callable[[Scope, UUID], str | None] | None = None
         self.changed = asyncio.Event()
         # 설정이 잘못된 플랫폼을 다시 시도할 시각. 키를 고치고 서버를 켜면 바로 보내도록 저장하지 않는다.
         self._paused: dict[str, float] = {}
@@ -77,6 +79,11 @@ class BookingOutbox:
         self.changed.set()
         return HandoffReceipt(key=key, status="accepted", lookup_until=self.lookup_until)
 
+    async def announce(self, scope: Scope, push: PushNotification) -> None:
+        """이미 맡은 알림이면 아무것도 하지 않는다."""
+        if await asyncio.to_thread(self.store.add_push, scope, push):
+            self.changed.set()
+
     def _latest_result(self, item):
         with self.engine.connect() as conn:
             return (
@@ -95,6 +102,10 @@ class BookingOutbox:
         push = item.push
         if push.kind == "proposal":
             return self.current is not None and await self.current(item.scope, push.reference_id)
+        if push.kind == "mail":
+            return self.mail_notice is not None and bool(
+                await asyncio.to_thread(self.mail_notice, item.scope, push.reference_id)
+            )
         if push.kind == "approval":
             if self.pending_views is None:
                 return False
@@ -145,6 +156,9 @@ class BookingOutbox:
         """알림을 보낼 때가 지났거나 원본을 읽을 수 없으면 False를 돌려준다."""
         sender = self.senders.get(device.platform)
         if not device.push_token or not sender:
+            return True
+        # iOS 앱은 아직 메일 알림을 모른다. 보내면 눌러도 볼 내용이 없는 안내만 뜬다.
+        if item.push.kind == "mail" and device.platform != "android":
             return True
         if monotonic() < self._paused.get(device.platform, 0):
             return True
