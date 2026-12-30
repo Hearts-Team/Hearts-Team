@@ -580,8 +580,9 @@ class Proposals:
                 return None
             if by_id:
                 # 옮길 예약이 하나면 제안도 하나다. 앞 제안에 답할 수 있거나 맡긴 동안에는 겹친 일정이 늘어도
-                # 또 알리지 않는다. 앞의 충돌이 사라져 제안을 닫았으면 새 충돌은 알린다.
-                same = [r for r in related if _same_entry(r, draft) and not r.saved.resolved_at]
+                # 또 알리지 않는다. 앞의 충돌이 사라져 제안을 닫았으면 새 충돌은 알린다. 전화로 옮긴 예약은 일정에
+                # 옛 시각이 남아 있어도 해결한 일이다.
+                same = [r for r in related if _same_entry(r, draft)]
                 if not all(_may_offer_again(record, now) for record in same):
                     return None
                 # 일정을 고치면 새로 알리지만, 그 확인이 통화 없이 끝날 때마다 또 알리지는 않는다. 고치기 전의
