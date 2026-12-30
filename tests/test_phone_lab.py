@@ -63,6 +63,14 @@ def test_only_proxy_can_set_trust_headers():
                 assert "x-api-key" not in login.json()["headers"]
                 assert (await api.get(path)).status_code == 404
             assert (await api.delete("/api/widgets/calendar")).json()["method"] == "DELETE"
+            upload = await api.post(
+                "/api/runs/files",
+                headers={"X-API-Key": "client", "X-File-Id": "file", "X-File-Name": "a.txt"},
+                content=b"text",
+            )
+            headers = upload.json()["headers"]
+            assert headers["x-api-key"] == ["client"]
+            assert headers["x-file-id"] == ["file"] and headers["x-file-name"] == ["a.txt"]
 
     asyncio.run(check())
 
