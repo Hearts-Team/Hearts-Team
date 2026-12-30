@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from app.contracts import ToolOutcome
 from app.integration import public_tools
 from app.integration.connectors import public_data, titan
-from app.integration.tool_registry import catalog
+from app.integration.tool_registry import catalog, merge_candidates, rank
 from app.runtime import AgentRuntime, runs
 from tests.interaction.computer_use.test_preview import Script, task
 from tools.public_catalog import CATALOG_QUERIES
@@ -104,6 +104,23 @@ def test_replacing_approval_revokes_previous_tool_and_uses_current_key(configure
     assert result.artifact == ToolOutcome.SUCCEEDED
     configured.assert_called_once()
     assert configured.call_args.args[1]["serviceKey"] == "replacement-key"
+
+
+@pytest.mark.parametrize("withdrawn", ["PUBLIC_DATA_API_IDS", "PUBLIC_DATA_SERVICE_KEY"])
+def test_selection_rechecks_approval_after_ranking(configured, monkeypatch, withdrawn):
+    monkeypatch.setenv("PUBLIC_DATA_SEARCH", "hybrid")
+    monkeypatch.setenv("PUBLIC_DATA_API_IDS", catalog()["kr_icn_parking"]["source"]["id"])
+    retrieve = public_tools.retrieve
+
+    async def withdraw_after_ranking(*args, **kwargs):
+        matches = await retrieve(*args, **kwargs)
+        assert [m.tool["name"] for m in matches] == ["kr_icn_parking"]
+        monkeypatch.delenv(withdrawn)
+        return matches
+
+    monkeypatch.setattr(public_tools, "retrieve", withdraw_after_ranking)
+    assert not asyncio.run(public_tools.select("ICN parking availability"))
+    configured.assert_not_called()
 
 
 def test_transport_failure_and_unknown_response(configured):
@@ -237,13 +254,19 @@ def test_no_approval_or_arbitrary_url(configured):
     ("expected_tool", "count"),
     [("kr_icn_arrival_details", 6), ("kr_bus_route", 5), ("kr_pet_grooming", 3)],
 )
-def test_agent_binds_union_once_without_executing_candidates(
+def test_agent_binds_local_candidates_once_without_executing_them(
     monkeypatch, configured, expected_tool, count
 ):
     cases = [json.loads(line) for line in CATALOG_QUERIES.read_text().splitlines()]
     case = next(c for c in cases if c["expected"] == [expected_tool])
-    embed = AsyncMock(return_value=(tuple(case["vector"]), 1))
-    monkeypatch.setattr(titan, "embed", embed)
+    # 저장된 합성 벡터의 과거 합집합과 현재 제품의 키워드 후보를 구분한다.
+    names = set(catalog())
+    keyword = rank(case["query"], names)
+    semantic = rank(case["query"], names, mode="titan", vector=titan.validate(case["vector"]))
+    saved = merge_candidates(keyword, semantic)
+    assert len(saved) == count and expected_tool in {m.tool["name"] for m in saved}
+    sdk = Mock(side_effect=AssertionError)
+    monkeypatch.setattr("boto3.client", sdk)
     monkeypatch.delenv("PUBLIC_DATA_SEARCH")
     monkeypatch.setenv(
         "PUBLIC_DATA_API_IDS", ",".join(t["source"]["id"] for t in catalog().values())
@@ -259,9 +282,10 @@ def test_agent_binds_union_once_without_executing_candidates(
     asyncio.run(run())
     tools = model.calls[0][0]
     public = [name for name in tools if name.startswith("kr_")]
-    assert len(set(public)) == len(public) == count
+    assert len(set(public)) == len(public) <= 6
+    assert {m.tool["name"] for m in keyword} <= set(public)
     assert expected_tool in public and "get_schedule" in tools
-    embed.assert_awaited_once_with(case["query"])
+    sdk.assert_not_called()
     configured.assert_not_called()
 
 

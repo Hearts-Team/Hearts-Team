@@ -42,7 +42,7 @@ from app.contracts.files import (
 )
 from app.contracts.interfaces import ActionConflict, Arguments, ToolSpec
 from app.core import gateway
-from app.core.bedrock_limiter import EvidenceChanged
+from app.core.bedrock_limiter import EvidenceChanged, WaitBudget
 from app.core.budget import content_tokens
 from app.core.config import ModelRole
 from app.core.usage import active_usage
@@ -201,12 +201,24 @@ _describing: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKe
 class FileInput:
     """실행 한 번이 볼 수 있는 파일. 이름과 내용은 실행 기록에 넣지 않는 이 객체에만 둔다."""
 
-    def __init__(self, files: Files, sent: Sequence[UUID] = (), earlier: Sequence[UUID] = ()):
+    def __init__(
+        self,
+        files: Files,
+        sent: Sequence[UUID] = (),
+        earlier: Sequence[UUID] = (),
+        *,
+        revisions: dict[UUID, str] | None = None,
+        received_at: datetime | None = None,
+    ):
         self.files = files
         self.sent = tuple(dict.fromkeys(sent))
         self.earlier = tuple(i for i in dict.fromkeys(earlier) if i not in self.sent)
         self.opened: tuple[UUID, ...] = ()
         self.known: dict[UUID, StoredFile] = {}
+        # 실행에는 실제 첨부·열기·목록에 쓰인 버전만 남긴다. 전체 보관함은 저장하지 않는다.
+        self._revisions = revisions if revisions is not None else {}
+        self._versions = dict(self._revisions)
+        self._received_at = received_at
         self.model = None
         self._unsent: frozenset[UUID] | None = None
         self._undescribed: list[UUID] = []
@@ -221,7 +233,20 @@ class FileInput:
         except Exception as exc:
             logger.warning("파일 목록 조회 실패 (%s)", type(exc).__name__)
             return False
-        self.known = {file.file_id: file for file in recent}
+        # 삭제 후 같은 ID로 올린 다른 원본은 기존 판단에 자동으로 붙이지 않는다.
+        self.known = {}
+        for file in recent:
+            # 옛 기록에서 원본 버전이 없더라도 접수 뒤 올라온 파일은 기존 첨부일 수 없다.
+            if (
+                self._received_at is not None
+                and file.file_id not in self._versions
+                and (file.file_id in self.sent or file.file_id in self.earlier)
+                and file.uploaded_at > self._received_at
+            ):
+                self._versions[file.file_id] = "missing"
+            revision = file.revision
+            if self._versions.setdefault(file.file_id, revision) == revision:
+                self.known[file.file_id] = file
         return True
 
     def ref(self, file_id: UUID) -> str:
@@ -263,7 +288,12 @@ class FileInput:
         contents, missing = await self._read() if ready else ({}, {})
         listed = {key: value for key, value in _marks(history, FIND) if "found" in value}
         found = {UUID(i) for value in listed.values() for i in value["found"]}
-        self._unsent = frozenset(contents) | (found & self.known.keys() if ready else frozenset())
+        if ready:
+            for i in (*self.sent, *self.earlier, *self.opened, *found):
+                self._revisions.setdefault(i, self._versions.setdefault(i, "missing"))
+        # 용량 초과나 읽기 실패로 내용 대신 이름·ref만 적은 경우도 전송 대상이다.
+        named = {i for i, reason in missing.items() if reason != GONE}
+        self._unsent = frozenset(contents) | named | (found & self.known.keys() if ready else set())
         self._undescribed = [
             i
             for i in (*self.sent, *self.earlier)
@@ -323,6 +353,8 @@ class FileInput:
             if not full:
                 try:
                     content = await self.files.open(file_id)
+                    if content.file.blob != file.blob:
+                        raise FileProblem("missing")
                 except Exception as exc:
                     missing[file_id] = GONE
                     if not isinstance(exc, FileProblem) or exc.code != "missing":
@@ -400,20 +432,17 @@ class FileInput:
         return _dump(listing)
 
     async def verify(self) -> None:
-        """비용을 잡고 보내기 직전에 부른다. 그사이 지운 파일이 있으면 남은 파일로 다시 만든다.
-
-        응답을 받은 뒤에도 불리지만 이미 보낸 요청이므로 첫 번째만 확인한다.
-        """
-        unsent, self._unsent = self._unsent, None
-        if unsent is None:
+        """예산 대기 및 SDK 준비가 끝날 때마다 첨부를 다시 대조한다."""
+        if self._unsent is None:
             return
-        if unsent and await self.refresh() and not unsent <= self.known.keys():
-            raise EvidenceChanged("보내기 전에 파일이 지워졌습니다.")
+        if self._unsent and (not await self.refresh() or not self._unsent <= self.known.keys()):
+            raise EvidenceChanged("보내기 전에 파일을 다시 확인할 수 없습니다.")
         # 답변의 비용을 먼저 잡아야 설명 때문에 답을 못 하는 일이 없다.
         file_ids, self._undescribed = self._undescribed, []
         if file_ids and self._description is None:
+            versions = {i: self._versions[i] for i in file_ids}
             task = self._description = asyncio.create_task(
-                describe(self.files, file_ids, self.model), context=self._context
+                describe(self.files, file_ids, self.model, versions), context=self._context
             )
             _descriptions.add(task)
             task.add_done_callback(_descriptions.discard)
@@ -450,7 +479,10 @@ class FileInput:
                 return sum(word not in text for word in words)
 
             files.sort(key=misses)
-            ids = [str(file.file_id) for file in files[:MAX_LISTED]]
+            ids = []
+            for file in files[:MAX_LISTED]:
+                self._revisions.setdefault(file.file_id, file.revision)
+                ids.append(str(file.file_id))
             return _dump({"found": ids, "total": len(files)}), ToolOutcome.SUCCEEDED
 
         @tool(args_schema=_Open, response_format="content_and_artifact")
@@ -462,6 +494,8 @@ class FileInput:
                 file = self.resolve(ref)
             except ValueError as exc:
                 return str(exc), ToolOutcome.FAILED
+            # 다음 모델 요청에서 저장소를 못 읽어도 이 도구가 고른 버전을 유지한다.
+            self._revisions.setdefault(file.file_id, file.revision)
             return _dump({"opened": str(file.file_id)}), ToolOutcome.SUCCEEDED
 
         return [
@@ -558,25 +592,30 @@ class FileInput:
         )
 
 
-async def describe(files: Files, file_ids: Sequence[UUID], model) -> None:
+async def describe(
+    files: Files, file_ids: Sequence[UUID], model, versions: dict[UUID, str] | None = None
+) -> None:
     """나중에 찾을 때 쓸 설명을 파일 기록에만 남긴다. 실패해도 답변에는 영향을 주지 않는다."""
     try:
         lock = _describing.setdefault(asyncio.get_running_loop(), asyncio.Lock())
         async with lock, asyncio.timeout(DESCRIBE_SECONDS):
-            await _describe(files, file_ids, model)
+            await _describe(files, file_ids, model, versions)
     except Exception as exc:
         # 오류 본문에는 모델이 읽은 내용이 들어갈 수 있다.
         logger.warning("파일 설명 생성 실패 (%s)", type(exc).__name__)
 
 
-async def _describe(files: Files, file_ids: Sequence[UUID], model) -> None:
+async def _describe(
+    files: Files, file_ids: Sequence[UUID], model, versions: dict[UUID, str] | None
+) -> None:
     blocks: list[dict] = []
     numbers: dict[int, UUID] = {}
+    revisions: dict[UUID, str] = {}
     pages = size = 0
     for file_id in file_ids:
         try:
             file = await files.get(file_id)
-            if file.summary:
+            if file.summary or (versions is not None and versions.get(file_id) != file.revision):
                 continue
             number = len(numbers) + 1
             label = f"[파일 {number}] {_quoted(file.name)} · {KINDS[file.kind]}"
@@ -588,6 +627,8 @@ async def _describe(files: Files, file_ids: Sequence[UUID], model) -> None:
                 blocks.append({"type": "text", "text": label})
             else:
                 content = await files.open(file_id)
+                if content.file.blob != file.blob:
+                    continue
                 if content.text is not None:
                     text = content.text[:DESCRIBE_CHARS]
                     content = replace(content, text=text, truncated=False)
@@ -596,14 +637,23 @@ async def _describe(files: Files, file_ids: Sequence[UUID], model) -> None:
         except FileProblem:
             continue  # 그사이 지웠거나 읽지 못한 파일은 다음에 이어 말할 때 다시 시도한다.
         numbers[number] = file_id
+        revisions[file_id] = file.revision
     if not numbers:
         return
     tracker = active_usage.get()
     routes = tracker.routes if tracker else None
     # 고정 모델에서 chat만 다른 제공자로 지정했을 수 있다. 파일은 OpenAI에만 보낸다.
     role = ModelRole.CHAT if routes and routes.uses_openai(ModelRole.CHAT) else ModelRole.AGENT
+
+    async def verify_files():
+        # 별도로 시작한 설명 요청도 대기 중 삭제된 파일을 보내지 않는다.
+        for file_id, revision in revisions.items():
+            if (await files.get(file_id)).revision != revision:
+                raise FileProblem("missing")
+
     notes = await gateway.structured(
         role=role,
+        budget=WaitBudget(verify_input=verify_files),
         model=model,
         schema=FileNotes,
         messages=[SystemMessage(DESCRIBE_RULES), HumanMessage(blocks)],
@@ -614,4 +664,4 @@ async def _describe(files: Files, file_ids: Sequence[UUID], model) -> None:
         text = texts.get(number)
         # 모델이 지시를 어기고 옮겨 적은 비밀값은 저장하지 않는다.
         if text and not SECRET.search(text):
-            await files.describe(file_id, text)
+            await files.describe(file_id, text, revision=revisions[file_id])

@@ -277,6 +277,9 @@ class RunRecord(BaseModel):
     previous_files: list[list[UUID]] = Field(default_factory=list, exclude_if=lambda v: not v)
     # 파일 도구를 등록했다. 기다리는 동안 파일이 모두 지워져도 이미 요청한 도구를 마저 처리한다.
     has_file_tools: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
+    # 접수 직후 중단과 등록을 마친 뒤 도구 없이 대기하는 상태를 구분한다.
+    file_tools_pending: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
+    file_revisions: dict[UUID, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
     # 요청을 받은 시각. 재시작한 뒤에도 "이번 주"를 말한 날로 계산한다. 이전 기록에는 없다.
     received_at: datetime | None = None
     search: web_search.SearchPreview | None = None
@@ -506,6 +509,7 @@ class Run:
         mobile: MobileSession | None = None,
         learn: bool = True,
         files: Sequence[UUID] = (),
+        file_revisions: dict[UUID, str] | None = None,
         previous: conversation.Exchange | None = None,
         previous_files: Sequence[Sequence[UUID]] = (),
         continues: bool = False,
@@ -520,6 +524,8 @@ class Run:
         self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
         self.request_id = request_id
         self.files = list(files)
+        self.file_revisions = dict(file_revisions or {})
+        self.file_tools_pending = bool(files or any(previous_files))
         self.previous = previous
         self.previous_files = [list(turn) for turn in previous_files]
         self._continues = continues
@@ -586,6 +592,8 @@ class Run:
         self._opened_files: list[UUID] = []
         self._file_input: file_tools.FileInput | None = None
         self.has_file_tools = False
+        self.file_tools_pending = False
+        self.file_revisions: dict[UUID, str] = {}
         # 앱이 앞의 답에 이어 보낸 말이다. 앞말을 넘기지 못했어도 참이다.
         self._continues = False
         # 다음 실행에 넘길 추가 질문과 답, 이 대화에 들어 있을 수 있는 기억의 키
@@ -718,6 +726,15 @@ class Run:
         run.files = record.files
         run.previous_files = record.previous_files
         run.has_file_tools = record.has_file_tools
+        # 구버전은 접수 직후 파일 도구 등록 대기 여부를 저장하지 않았다.
+        run.file_tools_pending = record.file_tools_pending or (
+            "file_tools_pending" not in record.model_fields_set
+            and not record.has_file_tools
+            and bool(record.files or any(record.previous_files))
+            and not (record.waiting or record.approval or record.clarification or record.answer)
+            and (record.trace or {}).get("model_calls") == 0
+        )
+        run.file_revisions = dict(record.file_revisions)
         run.received_at = record.received_at
         if record.trace is not None:
             run.trace = run._trace(record.trace)
@@ -1081,6 +1098,8 @@ class Run:
         )
         if self.venues:
             progress["venues"] = self.venues.model_dump(mode="json")
+        if self.has_file_tools:
+            progress["file_revisions"] = {str(k): v for k, v in self.file_revisions.items()}
         return progress
 
     def restore_progress(self, progress: RunProgress) -> None:
@@ -1230,6 +1249,8 @@ class Run:
             files=self.files,
             previous_files=self.previous_files,
             has_file_tools=self.has_file_tools,
+            file_tools_pending=self.file_tools_pending,
+            file_revisions=self.file_revisions,
             venues=self.venues,
             received_at=self.received_at,
         )
@@ -1867,6 +1888,18 @@ class Run:
             if self.chat_only:
                 raise
 
+    async def _restore_file_input(self) -> None:
+        """그래프가 실행 기록보다 앞서 저장한 도구와 원본을 모델 구성 전에 복원한다."""
+        saved = await self.storage.saver.aget_tuple({"configurable": {"thread_id": str(self.id)}})
+        progress = saved.checkpoint["channel_values"].get("progress") if saved else None
+        if not progress or progress["trace"]["sequence"] <= self.trace.sequence:
+            return
+        if "file_revisions" in progress:
+            self.has_file_tools = True
+            for key, version in progress["file_revisions"].items():
+                if self.file_revisions.setdefault(UUID(key), version) != version:
+                    raise ValueError("저장된 파일 버전이 일치하지 않습니다.")
+
     async def _load_files(self) -> file_tools.FileInput | None:
         """파일을 보낸 적이 있을 때만 도구를 붙인다. 내용은 모델에 보낼 때 읽는다."""
         if self.mode != "openai" or self.chat_only:
@@ -1876,7 +1909,13 @@ class Run:
             return None
         # 가장 최근의 말에서 본 파일이 앞에 온다. 한 요청의 한도를 넘으면 뒤에서부터 빠진다.
         earlier = [file_id for turn in self.previous_files for file_id in turn]
-        found = file_tools.FileInput(files, self.files, earlier)
+        found = file_tools.FileInput(
+            files,
+            self.files,
+            earlier,
+            revisions=self.file_revisions,
+            received_at=self.received_at if self.restored else None,
+        )
         await found.refresh()
         if found.known or found.sent or found.earlier or self.has_file_tools:
             return found
@@ -1900,6 +1939,15 @@ class Run:
                 self._saved.set_result(True)
             if not self.accepted and self.request_id is not None:
                 self.storage.forget_unconfirmed(self.task.scope, self.request_id)
+            # 승인·답변 대기 중 새 파일이 생겨도 최초에 등록하지 않은 도구는 추가하지 않는다.
+            if (
+                self.restored
+                and self.mode == "openai"
+                and not self.chat_only
+                and self.check is None
+            ):
+                await self._restore_file_input()
+            load_file_tools = not self.accepted or self.has_file_tools or self.file_tools_pending
             self.accepted = True
             self.storage.refresh_widgets(self.task.scope)
             if self.suspending:
@@ -2011,9 +2059,10 @@ class Run:
                 model, rules = await self._model(), []
             else:
                 model = await self._model()
-                self._file_input = await self._load_files()
+                self._file_input = await self._load_files() if load_file_tools else None
                 self.trace.raise_if_stopped()
                 tools, rules = self._tools()
+                self.file_tools_pending = False
             # 서버에서 답할 수 있는 요청과 단일 가상 일정은 공공데이터 후보가 필요하지 않다.
             if (
                 self.check is None

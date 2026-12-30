@@ -114,7 +114,9 @@ def test_background_holds_and_limits_are_independent_of_key_usage(key, monkeypat
     assert denied.value.alert is None
     assert quotas.daily_budgets([None])[None].remaining_usd == 1
 
-    assert pending.settle(200_000_000) == []
+    end = datetime.now(budget.KST) + timedelta(hours=1)
+    receipt = budget.VerifiedCharge(pending.attempt_id, uuid4(), 200_000_000, end, end)
+    assert asyncio.run(QuotaManager(charge_lookup=lambda _: receipt).reconcile(pending.attempt_id))
     assert quotas.daily_budgets(["background"])["background"].status == "exhausted"
     personal = asyncio.run(quotas.reserve(QuotaSubject.key(key), run_id=uuid4(), amount=1))
     assert personal.settle(1) == []
@@ -138,9 +140,7 @@ def test_rejected_unknown_and_unkeyed_sends(key, monkeypatch):
             with pytest.raises(ClientError):
                 async with transmission(model, [], {}):
                     raise ClientError({"Error": {"Code": "ThrottlingException"}}, "Converse")
-            assert quotas.daily_budgets([subject])[subject].reserved_usd == 0
-            async with transmission(model, [], {}):
-                pass  # 사용량 미확인
+            assert quotas.daily_budgets([subject])[subject].reserved_usd > 0.005
             with pytest.raises(BudgetExceeded, match="key_daily"):
                 async with transmission(model, [], {}):
                     pytest.fail("잔액을 초과한 요청을 전송했습니다.")
@@ -177,10 +177,11 @@ def test_threshold_is_logged_once_and_visible_after_insufficient_balance(
     assert str(key) not in json.dumps(run_logs()) and key.hex not in json.dumps(run_logs())
 
 
-def test_legacy_key_balance_keeps_confirmed_spend_and_holds(key, budget_path):
+def test_legacy_key_balance_keeps_confirmed_spend_and_holds(key, budget_path, monkeypatch):
     import sqlite3
 
-    day = budget._now().date()
+    now = budget._now()
+    day = now.date()
     bucket = f"key_daily:{day}:{key.hex}"
     with sqlite3.connect(budget_path) as db:
         db.execute("CREATE TABLE spend (bucket TEXT PRIMARY KEY, amount INTEGER, touched INTEGER)")
@@ -193,3 +194,11 @@ def test_legacy_key_balance_keeps_confirmed_spend_and_holds(key, budget_path):
     assert (row.spent_usd, row.reserved_usd, row.remaining_usd) == (0.8, 0.2, 0)
     with pytest.raises(BudgetExceeded, match="key_daily"):
         asyncio.run(quotas.reserve(subject, run_id=uuid4(), amount=1))
+
+    monkeypatch.setattr(budget, "_now", lambda: now + timedelta(hours=73))
+    asyncio.run(quotas.reserve(subject, run_id=uuid4(), amount=1))
+    with sqlite3.connect(budget_path) as db:
+        assert budget._balance(db, bucket) == (NANO, 200_000_000)
+        assert not db.execute(
+            "SELECT 1 FROM reservation_buckets WHERE bucket=?", (bucket,)
+        ).fetchall()

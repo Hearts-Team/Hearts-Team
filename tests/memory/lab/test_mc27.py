@@ -22,7 +22,7 @@ from langgraph.store.memory import InMemoryStore
 
 from app.contracts import Action, ApprovalStatus, Context, Memory, TaskStatus, ToolResult
 from app.contracts.interfaces import ToolSpec
-from app.core import throttling
+from app.core.bedrock_limiter import verify_evidence
 from app.memory import conversation
 from app.memory.conversation import (
     FAILED_NOTE,
@@ -35,7 +35,7 @@ from app.memory.conversation import (
 )
 from app.memory.store import MemoryStore
 from app.runtime import checkpoint, runs
-from tests.memory.test_conversation import BUSY, Script, said, scope, task_for, use_postgres
+from tests.memory.test_conversation import Script, said, scope, task_for, use_postgres
 
 GOAL = "첫 번째 취향은 잊어 줘"
 # X는 고르지 않아도 넘어가는 본인 기억이고, Y는 모델이 골라야 넘어간다.
@@ -223,29 +223,30 @@ def test_deletion_waits_until_both_requests_are_done(slow):
     asyncio.run(scenario())
 
 
-def test_retried_selection_never_sends_a_deleted_memory(monkeypatch):
+def test_queued_selection_finishes_before_same_turn_deletion():
     async def scenario():
         owner, store = scope(), Store()
         found = await seed(store, owner, X, Y)
+        extracted = asyncio.Event()
         sent = []
 
-        class Busy(Model):
+        class Queued(Model):
             async def _agenerate(self, messages, *args, **kwargs):
                 if self.tool == "Selection":
+                    await extracted.wait()
+                    await verify_evidence()
                     sent.append((X.text in messages[-1].text, X in (await found.load()).values()))
-                    if len(sent) == 1:
-                        raise BUSY
-                return await super()._agenerate(messages, *args, **kwargs)
+                reply = await super()._agenerate(messages, *args, **kwargs)
+                if self.tool == "Extraction":
+                    extracted.set()
+                return reply
 
-        async def wait(seconds):
-            await asyncio.sleep(0.02)  # 저장할 말 고르기는 그사이 끝난다.
-
-        monkeypatch.setattr(throttling, "sleep", wait)
-        script = Busy(seen=[], full=[], replies=[], forget=[1], asked=True)
-        turn = await use_memory(
-            task_for(owner, GOAL), uuid4(), script, store, throttle_delays=(1, 2)
-        )
-        assert sent == [(True, True), (True, True)]  # 두 번 모두 지우기 전이다.
+        script = Queued(seen=[], full=[], replies=[], forget=[1], asked=True)
+        async with asyncio.timeout(5):
+            turn = await use_memory(
+                task_for(owner, GOAL), uuid4(), script, store, throttle_delays=(1, 2)
+            )
+        assert sent == [(True, True)] and script.count("Extraction") == 1
         assert turn.context.memories == [Y] and list((await found.load()).values()) == [Y]
 
     asyncio.run(scenario())

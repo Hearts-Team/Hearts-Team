@@ -20,7 +20,8 @@ from pydantic import BaseModel, Field
 
 from app.core.config import BEDROCK_THROTTLE_DELAYS
 from app.core.llm import create_bedrock_model
-from app.core.throttling import retry_throttled, throttled
+from app.core.llm_recovery import is_throttled
+from app.core.throttling import retry_throttled
 
 MAX_SENTENCES = 3
 MAX_CHARACTERS = 200
@@ -239,7 +240,7 @@ async def main() -> None:
         try:
             grades = await grade(model, case.goal, case.memories, case.answer)
         except ClientError as exc:
-            if not throttled(exc):
+            if not is_throttled(exc):
                 raise
             # 채점하지 못한 답은 맞은 것으로도 틀린 것으로도 세지 않는다.
             print(f"[{case.judge}] 요청 제한으로 채점하지 못함 {case.answer[:40]!r}")

@@ -137,6 +137,30 @@ def test_upload_send_find_and_read(clock, tmp_path):
     asyncio.run(scenario())
 
 
+def test_replacement_does_not_inherit_an_old_read_or_description(monkeypatch):
+    async def scenario():
+        saved = storage()
+        mine, file_id = files_for(saved, scope()), uuid4()
+        old = await mine.add(file_id, "old.txt", TEXT, b"old")
+        read = saved.blobs.get
+
+        async def replace_after_read(name):
+            data = await read(name)
+            await mine.delete(file_id)
+            await mine.add(file_id, "new.txt", TEXT, b"new")
+            return data
+
+        monkeypatch.setattr(saved.blobs, "get", replace_after_read)
+        await refused("missing", mine.open(file_id))
+        await mine.describe(file_id, "옛 설명", revision=old.revision)
+        new = await mine.get(file_id)
+        assert new.revision != old.revision and not new.summary
+        await mine.describe(file_id, "새 설명", revision=new.revision)
+        assert (await mine.get(file_id)).summary == "새 설명"
+
+    asyncio.run(scenario())
+
+
 def test_same_upload_is_answered_once_and_other_content_conflicts():
     async def scenario():
         saved = storage()

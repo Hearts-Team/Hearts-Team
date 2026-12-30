@@ -14,7 +14,7 @@ from langgraph.store.postgres.aio import AsyncPostgresStore
 
 from app.contracts import ApprovalStatus, ClarificationAnswer, TaskStatus
 from app.contracts.interfaces import ToolSpec
-from app.core import gateway, throttling
+from app.core import gateway
 from app.core.bedrock_limiter import verify_evidence
 from app.core.config import MEMORY_ANSWER_MAX_TOKENS
 from app.memory import conversation
@@ -25,7 +25,7 @@ from tests.memory.lab.test_mc27 import GOAL, Model, X, Z, finish, model, pay_cal
 from tests.memory.lab.test_mc27 import Y as ORIGINAL_Y
 from tests.memory.lab.test_mc27 import server as server
 from tests.memory.lab.test_mc27 import world as world
-from tests.memory.test_conversation import BUSY, task_for
+from tests.memory.test_conversation import task_for
 from tests.runtime.run_helpers import question
 from tools.memory_lab.request import read_memory_request
 
@@ -121,28 +121,36 @@ def test_waiting_uses_only_live_memories(server, pause, reopen, delete):
 
 @pytest.mark.parametrize("role", ["Selection", "Extraction"])
 @pytest.mark.parametrize("delete", [False, True])
-def test_busy_retry_keeps_original_ids(server, monkeypatch, role, delete):
+def test_waiting_for_first_send_keeps_original_ids(server, monkeypatch, role, delete):
     async def scenario():
         async with server.open():
             rows = await prepare(server)
-            attempts = []
+            prepared, sent = [], []
             blocked, release = asyncio.Event(), asyncio.Event()
+            other_done = asyncio.Event()
+            structured = gateway.structured
 
-            class Busy(Model):
+            async def judge(**kwargs):
+                result = await structured(**kwargs)
+                other_done.set()
+                return result
+
+            monkeypatch.setattr(gateway, "structured", judge)
+
+            class Queued(Model):
                 async def _agenerate(self, messages, *args, **kwargs):
                     if self.tool == role:
                         memories = read_memory_request(messages[-1].text)["memories"]
-                        attempts.append([(m["id"], m["text"]) for m in memories])
-                        if len(attempts) == 1:
-                            raise BUSY
+                        prepared.append([(m["id"], m["text"]) for m in memories])
+                        blocked.set()
+                        await release.wait()
+                        await verify_evidence()
+                        sent.append(prepared[-1])
                     return await super()._agenerate(messages, *args, **kwargs)
 
-            async def wait(_):
-                blocked.set()
-                await release.wait()
-
-            monkeypatch.setattr(throttling, "sleep", wait)
-            script = Busy(seen=[], full=[], forget=[1] if role == "Extraction" else [], asked=True)
+            script = Queued(
+                seen=[], full=[], forget=[1] if role == "Extraction" else [], asked=True
+            )
             async with asyncio.timeout(5):
                 task = asyncio.create_task(
                     use_memory(
@@ -154,13 +162,15 @@ def test_busy_retry_keeps_original_ids(server, monkeypatch, role, delete):
                     )
                 )
                 await blocked.wait()
+                await other_done.wait()
+                assert not sent
                 if delete:
                     await forget_x(server, rows)
                 release.set()
                 turn = await task
             original = [(1, X.text), (2, Y.text)]
-            expected = [original, original[1:] if delete else original]
-            assert attempts == expected, (attempts, expected)
+            assert prepared == ([original, original[1:]] if delete else [original])
+            assert sent == [original[1:] if delete else original]
             left = [Y] if delete or role == "Extraction" else [X, Y]
             assert turn.context.memories == left and await server.memories() == left
 
@@ -176,45 +186,45 @@ def _offered_rows(records):
     return offered, selection
 
 
-async def _retry_at_expiry(server, monkeypatch, task, *, ids, forget, private=()):
-    """선별과 추출이 모두 429를 받은 사이 첫 기억이 만료된다."""
+async def _expire_before_send(server, task, *, ids, forget, private=()):
+    """두 판단이 첫 전송을 기다리는 동안 첫 기억이 만료된다."""
     at = END - timedelta(microseconds=1)
     blocked = asyncio.Barrier(2)
-    attempts = {"Selection": [], "Extraction": []}
+    prepared = {"Selection": [], "Extraction": []}
+    sent = {"Selection": [], "Extraction": []}
 
-    class Busy(Model):
+    class Queued(Model):
         async def _agenerate(self, messages, *args, **kwargs):
-            sent = attempts[self.tool]
-            sent.append(messages[-1].text)
+            nonlocal at
+            prepared[self.tool].append(messages[-1].text)
             if private:
                 body = wire([m.model_dump(mode="json") for m in messages])
                 assert all(value not in body for value in private)
-            if len(sent) == 1:
-                raise BUSY
+            if len(prepared[self.tool]) == 1:
+                await blocked.wait()
+                at = END
+            await verify_evidence()
+            sent[self.tool].append(messages[-1].text)
             if self.tool == "Selection":
                 call = {"name": self.tool, "args": {"ids": ids}, "id": "c1"}
                 return self._reply(AIMessage(content="", tool_calls=[call]))
             return await super()._agenerate(messages, *args, **kwargs)
 
-    async def wait(_):
-        nonlocal at
-        await blocked.wait()
-        at = END
-
-    monkeypatch.setattr(throttling, "sleep", wait)
     async with asyncio.timeout(5):
         turn = await use_memory(
             task,
             uuid4(),
-            Busy(forget=forget, asked=True),
+            Queued(forget=forget, asked=True),
             server.storage.store,
             clock=lambda: at,
             throttle_delays=(1,),
         )
-    return turn, attempts
+    for role, drafts in prepared.items():
+        assert len(drafts) == 2 and sent[role] == [drafts[1]]
+    return turn, prepared
 
 
-def test_busy_retry_recounts_own_text_without_redirecting_ids(server, monkeypatch):
+def test_queued_request_recounts_own_text_without_redirecting_ids(server):
     async def scenario():
         async with server.open():
             first = X.model_copy(update={"text": "가", "expires_at": END})
@@ -228,16 +238,15 @@ def test_busy_retry_recounts_own_text_without_redirecting_ids(server, monkeypatc
             assert list(rows.values()) == records
             invalid = [1, 0, -1, 99]
             # 첫 기억이 만료되면 본인 기억이 4001자에서 4000자가 된다.
-            turn, sent = await _retry_at_expiry(
+            turn, prepared = await _expire_before_send(
                 server,
-                monkeypatch,
                 task_for(server.owner, "다섯 번째 기억은 잊어 줘"),
                 ids=[3, 3, *invalid],
                 forget=[5, 5, *invalid],
             )
             attempts = {
                 role: [read_memory_request(text)["memories"] for text in texts]
-                for role, texts in sent.items()
+                for role, texts in prepared.items()
             }
             offered, selection = _offered_rows(records)
             assert attempts["Selection"] == [selection, selection[1:]]
@@ -249,7 +258,7 @@ def test_busy_retry_recounts_own_text_without_redirecting_ids(server, monkeypatc
     asyncio.run(scenario())
 
 
-def test_retry_below_row_limit_keeps_values_and_original_ids(server, monkeypatch):
+def test_rebuilding_below_row_limit_keeps_values_and_original_ids(server):
     """4건이 3건으로 줄어 표기가 바뀌어도 값과 번호, 실제 선택·삭제 대상은 같아야 한다."""
 
     async def scenario():
@@ -273,9 +282,8 @@ def test_retry_below_row_limit_keeps_values_and_original_ids(server, monkeypatch
             assert list(rows.values()) == records
             goal, constraints = '"세 번째" 기억은\n잊어 줘', ['조용한 "창가"\n자리']
             task = task_for(server.owner, goal).model_copy(update={"constraints": constraints})
-            turn, attempts = await _retry_at_expiry(
+            turn, prepared = await _expire_before_send(
                 server,
-                monkeypatch,
                 task,
                 ids=[1, 4],
                 forget=[1, 3],
@@ -288,16 +296,17 @@ def test_retry_below_row_limit_keeps_values_and_original_ids(server, monkeypatch
                     "memory_fields": list(rows[0]),
                     "memories": [list(row.values()) for row in rows],
                 }
-                retry = header | {"memories": rows[1:]}
+                rebuilt = header | {"memories": rows[1:]}
                 return [
-                    json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in (first, retry)
+                    json.dumps(r, ensure_ascii=False, separators=(",", ":"))
+                    for r in (first, rebuilt)
                 ]
 
             offered, selection = _offered_rows(records)
-            assert attempts["Selection"] == expected(
+            assert prepared["Selection"] == expected(
                 {"goal": goal, "constraints": constraints}, selection
             )
-            assert attempts["Extraction"] == expected(
+            assert prepared["Extraction"] == expected(
                 {"today": "2026-12-27 일요일", "message": goal}, offered
             )
 

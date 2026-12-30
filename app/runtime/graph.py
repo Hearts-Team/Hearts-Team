@@ -957,16 +957,9 @@ class AgentRuntime:
                 history = history[:2]
             return await self.files.attach(outbound, history)
 
-        async def verify():
-            if self.memory:
-                await self.memory.verify()
-            await self.files.verify()
-
-        outgoing, verify_send = messages, None
-        if self.memory:
-            outgoing, verify_send = prepare, self.memory.verify
+        outgoing = prepare if self.memory else messages
         if self.files:
-            outgoing, verify_send = with_files, verify
+            outgoing = with_files
             if (
                 self.routes
                 and not self.routes.uses_openai(role)
@@ -976,7 +969,8 @@ class AgentRuntime:
                 role = ModelRole.AGENT
         budget = WaitBudget(
             limit=min(BEDROCK_QUEUE_TIMEOUT, MAX_THROTTLE_WAIT - trace.throttle_wait),
-            verify_send=verify_send,
+            verify_send=self.memory.verify if self.memory else None,
+            verify_input=self.files.verify if self.files else None,
             before_send=self._check_model_deadline
             if self.check_findings and self.check_execution is None
             else None,
