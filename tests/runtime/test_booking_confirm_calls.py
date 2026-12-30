@@ -85,9 +85,12 @@ class Visit:
         self.open(title)
 
     def open(self, title):
-        client = self.client
         received = self.post("/api/notifications", _notice(self.device, title))
-        (self.proposal,) = received["proposal_ids"]
+        (proposal,) = received["proposal_ids"]
+        self.check(proposal)
+
+    def check(self, proposal):
+        client, self.proposal = self.client, proposal
         check = self.post(f"/api/proposals/{self.proposal}/check", {"request_id": str(uuid4())})
         self.path = "/api/runs/" + check["run_id"]
         waiting = wait_for_run(
