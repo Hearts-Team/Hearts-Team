@@ -6,7 +6,7 @@ import secrets
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
@@ -18,6 +18,7 @@ from .quota import BudgetTarget, QuotaSubject
 
 LIFETIME = timedelta(days=30)
 MAX_ACTIVE_KEYS = 5
+PEOPLE = UUID("5b0c2f5e-7c55-4c0e-8a86-0f3a4d0b9e71")
 keys = sa.Table(
     "developer_keys",
     sa.MetaData(),
@@ -110,6 +111,22 @@ def session_owner(engine: sa.Engine, key_id: UUID) -> str | None:
     # 같은 소유자의 다른 활성 키가 있어도 로그인에 사용한 키만 검사한다.
     with engine.connect() as conn:
         return conn.scalar(sa.select(keys.c.owner).where(keys.c.id == key_id, active()))
+
+
+class KeyPeople:
+    """키의 집계 가명으로 주인의 예산용 가명을 찾는다. 폐기·만료된 키도 같은 주인으로 본다."""
+
+    def __init__(self, engine: sa.Engine):
+        self._engine = engine
+        self._people: dict[UUID, UUID] = {}
+
+    def __call__(self, usage_key_id: UUID) -> UUID | None:
+        # 키의 주인은 바뀌지 않으므로 처음 보는 키일 때만 DB를 읽는다.
+        if usage_key_id not in self._people:
+            with self._engine.connect() as conn:
+                rows = conn.execute(sa.select(keys.c.id, keys.c.owner)).all()
+            self._people = {usage_id(key): uuid5(PEOPLE, owner) for key, owner in rows}
+        return self._people.get(usage_key_id)
 
 
 def _report(

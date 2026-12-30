@@ -49,7 +49,7 @@ from app.core.config import ModelRoutes, default_mode
 from app.core.key_usage import today
 from app.core.metrics import RETENTION_DAYS
 from app.core.metrics_report import MetricsReport, build
-from app.core.quota import QuotaSettings, QuotaSubject
+from app.core.quota import QuotaManager, QuotaSettings, QuotaSubject
 from app.core.usage import UsageTracker
 from app.integration.venues import (
     Book,
@@ -103,7 +103,11 @@ async def lifespan(app: FastAPI):
         storage.metrics.collecting(),
         AsyncExitStack() as stack,
     ):
-        storage = replace(storage, shared=getattr(app.state, "shared", False))
+        storage = replace(
+            storage,
+            shared=getattr(app.state, "shared", False),
+            quotas=QuotaManager(person_of=getattr(app.state, "person_of", None)),
+        )
         if phone:
             await phone.restore(storage.store)
         server = await transport.start_egress(transport.SOCKET_DIR) if transport.enabled() else None

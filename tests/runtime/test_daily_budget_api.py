@@ -29,7 +29,7 @@ def _run(client, path, headers):
     return stream_result(stream.text)["summary"]
 
 
-def test_web_api_share_key_limit_and_all_keys_share_server_limit(
+def test_web_api_share_personal_limit_and_everyone_shares_server_limit(
     proxy, engine, api, budget_path, monkeypatch
 ):
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
@@ -40,7 +40,7 @@ def test_web_api_share_key_limit_and_all_keys_share_server_limit(
     replies.extend(_reply(cents) for cents in (20, 5, 15, 10))
     origin = {"Origin": f"https://{HOST}"}
     with shared_client(proxy) as c:
-        first, second = issue(c), issue(c)  # 같은 소유자의 서로 다른 키
+        first, second = issue(c), issue(c, "dev2")
     a = {"X-API-Key": first["api_key"], "X-Key-Id": second["id"]}
     b = {"X-API-Key": second["api_key"]}
     monkeypatch.setenv("HEARTS_LLM_KEY_DAILY_OVERRIDES", json.dumps({first["id"]: "0.25"}))
@@ -49,7 +49,7 @@ def test_web_api_share_key_limit_and_all_keys_share_server_limit(
     with shared_client(proxy) as c:
         assert c.post("/login", headers=origin | a).status_code == 204
         warning = _run(c, "/api/runs", a)
-        assert warning["budget_alerts"] == [{"scope": "key", "status": "warning"}]
+        assert warning["budget_alerts"] == [{"scope": "user", "status": "warning"}]
         assert c.get("/runs/usage?days=7").json()["daily_budget"] == {
             "limit_usd": 0.25,
             "spent_usd": 0.20,
@@ -59,9 +59,9 @@ def test_web_api_share_key_limit_and_all_keys_share_server_limit(
         }
         final = _run(c, "/runs", origin)
         assert final["event_type"] == "task_completed"
-        assert final["budget_alerts"] == [{"scope": "key", "status": "exhausted"}]
+        assert final["budget_alerts"] == [{"scope": "user", "status": "exhausted"}]
 
-    # 재시작해도 소진된 키만 막히고 두 번째 키는 계속 사용할 수 있다.
+    # 재시작해도 한도를 다 쓴 사람만 막히고 다른 사람은 계속 사용할 수 있다.
     with shared_client(proxy) as c:
         assert _run(c, "/api/runs", a)["failure_code"] == "BUDGET_EXCEEDED"
         assert len(sent) == 2
@@ -186,4 +186,29 @@ def test_answer_with_another_key_cannot_bypass_original_limit(
         summary = stream_result(stream.text)["summary"]
         assert summary["failure_code"] == "BUDGET_EXCEEDED"
         assert len(sent) == 1
-        assert c.get("/api/runs/usage", headers=b).json()["daily_budget"]["spent_usd"] == 0
+        assert c.get("/api/runs/usage", headers=b).json()["daily_budget"]["spent_usd"] == 0.25
+
+
+def test_new_key_does_not_give_the_same_person_a_new_budget(
+    proxy, engine, api, budget_path, monkeypatch
+):
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setenv("HEARTS_LLM_KEY_DAILY_USD", "0.25")
+    sent, replies = api
+    replies.extend([_reply(25), _reply(5)])
+    with shared_client(proxy) as c:
+        old = issue(c)
+        assert _run(c, "/api/runs", {"X-API-Key": old["api_key"]})["event_type"] == "task_completed"
+        assert c.delete(f"{MANAGE}/{old['id']}", headers=web()).status_code == 204
+        # 서버가 이미 다른 키를 본 뒤에 새 키를 받아도 같은 잔액을 쓴다.
+        new = {"X-API-Key": issue(c)["api_key"]}
+        assert c.get("/api/runs/usage", headers=new).json()["daily_budget"]["remaining_usd"] == 0
+        assert _run(c, "/api/runs", new)["failure_code"] == "BUDGET_EXCEEDED"
+    # 다시 켠 서버에서도 이어지고, 다른 사람의 잔액은 줄지 않는다.
+    with shared_client(proxy) as c:
+        assert _run(c, "/api/runs", new)["failure_code"] == "BUDGET_EXCEEDED"
+        assert len(sent) == 1
+        other = {"X-API-Key": issue(c, "dev2")["api_key"]}
+        assert _run(c, "/api/runs", other)["event_type"] == "task_completed"
+        spent = c.get("/api/runs/usage", headers=other).json()["daily_budget"]["spent_usd"]
+        assert spent == 0.05

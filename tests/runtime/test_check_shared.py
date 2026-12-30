@@ -280,10 +280,13 @@ def test_shared_keys_isolate_and_restore_approval(
         assert scene.phone.dial_count == scene.resources.update_calls == 1
         assert builds.call_count == 2 and len(sent) == 4
         mock.assert_not_called()
-        # 승인한 기기가 바뀌어도 확인·실행 모두 최초 접수 키의 사용량과 일 예산에 기록한다.
+        # 승인한 기기가 바뀌어도 확인·실행 모두 최초 접수 키의 사용량에 기록한다. 일 예산은 같은 사람의 키가 함께 쓴다.
         mine = client.get("/api/runs/usage", headers=phone).json()
         second_key = client.get("/api/runs/usage", headers=tablet).json()
         assert mine["total"]["requests"] == 4
         assert mine["daily_budget"]["spent_usd"] == mine["total"]["estimated_cost_usd"] > 0
-        assert second_key["total"]["requests"] == second_key["daily_budget"]["spent_usd"] == 0
+        assert second_key["total"]["requests"] == 0
+        assert second_key["daily_budget"] == mine["daily_budget"]
+        others = client.get("/api/runs/usage", headers=other).json()
+        assert others["total"]["requests"] == others["daily_budget"]["spent_usd"] == 0
         _ordinary_approval(client, phone, monkeypatch)
