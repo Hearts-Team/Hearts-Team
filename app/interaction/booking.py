@@ -749,7 +749,7 @@ class Booking:
                     raise HTTPException(409, _CHANGED)
                 async with Agenda.edit(self.storage.store, owner) as agenda:
                     new = await self._enroll(agenda, source, receipt, facts, body, digest)
-                    self._check_held(owner, row, new, body.inquiry.phone_number)
+                    await self._check_held(agenda, owner, row, new, body.inquiry.phone_number)
                 self.storage.evidence_changed(owner)
                 saved = await asyncio.to_thread(self.store.receive, owner, source, (new,))
             (saved,) = saved
@@ -764,16 +764,22 @@ class Booking:
                 raise HTTPException(409, "겹치지 않아 더 도울 일이 없습니다.")
         return await self.proposals.get_proposal(owner, rows[0].proposal_id)
 
-    def _check_held(self, owner: Scope, row, receipt: Receipt, number: str) -> None:
+    async def _check_held(
+        self, agenda: Agenda, owner: Scope, row, receipt: Receipt, number: str
+    ) -> None:
         """확정도 맡길 수 있는 번호면 앞선 전화가 잡았을 수 있는 시간은 저장하기 전에 다시 고르게 한다.
 
         그대로 저장하면 시간만 물을 수 있는데, 물은 뒤에는 이 예약으로 다시 전화하지 않아 일을 끝낼 수 없다.
+        이미 일정에 있어 제안에서 빠질 시간은 보지 않는다. 남은 시간으로는 확정까지 맡길 수 있다.
         """
+        windows = receipt.periods.windows
+        _, events = await agenda.context(receipt.calendar_id, windows)
+        slots = available_windows(windows, events, now())
         resources = self._resources(owner, row, receipt)
         phone = KatBookingPhone(
             self.phone, owner, resources, inquiry_numbers=frozenset({number}), now=now
         )
-        if phone.held_by(resources.refs, receipt.periods.windows) == "other":
+        if phone.held_by(resources.refs, slots) == "other":
             raise HTTPException(
                 422,
                 "앞서 맡긴 전화로 잡았거나 잡을 수 있는 시간과 겹쳐요. 겹치지 않는 희망 시간을 골라 주세요.",
