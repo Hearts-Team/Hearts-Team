@@ -6,6 +6,8 @@ import json
 import logging
 import threading
 import time
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -17,13 +19,18 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage
 
 from app import deploy_check
+from app.contracts import DeviceRegistration
 from app.contracts.agenda import AgendaEntry
 from app.core import gateway
 from app.integration import gmail_connection, gmail_mail
 from app.integration.connections import ConnectionStore, TokenCipher, connections
 from app.integration.connectors import schedule
 from app.integration.connectors.gmail import API
+from app.interaction import booking
+from app.interaction.booking_outbox import BookingOutbox
 from app.playground import scope_for
+from app.proactivity.booking_store import BookingStore
+from app.proactivity.store import metadata
 from tests.integration.test_connections import FakeKms, error
 
 from .api_helpers import HOST, issue, login, shared_client
@@ -315,6 +322,112 @@ def test_trial_judges_once_and_only_keeps_steps_with_mail(
     assert web(client, me)["mails"] == []
     connect(client, me, "code-2")
     assert web(client, me)["mails"] == []
+
+
+@pytest.fixture
+def phone(tmp_path, monkeypatch):
+    """발송함과 DB는 실제 코드이고 Google로 나가는 전송만 대역이다."""
+    db = sa.create_engine(f"sqlite:///{tmp_path / 'push.db'}", hide_parameters=True)
+    metadata.create_all(db)
+    sent = []
+
+    async def send(token, push):
+        sent.append((token, push))
+
+    sender = SimpleNamespace(send=send)
+    outbox = BookingOutbox(BookingStore(db), db, {"android": sender, "ios": sender})
+
+    @asynccontextmanager
+    async def delivering(checks):
+        worker = asyncio.create_task(outbox.run())
+        try:
+            yield
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    @asynccontextmanager
+    async def running(storage, phone):
+        yield SimpleNamespace(
+            providers=None,
+            store=outbox.store,
+            outbox=outbox,
+            operations=None,
+            inquiry_ready=False,
+            delivering=delivering,
+        )
+
+    monkeypatch.setattr(booking, "running", running)
+    for platform, token in (("android", "test-device:" + "x" * 40), ("ios", "ab" * 32)):
+        outbox.store.register_device(
+            scope_for("api", "dev1"),
+            uuid4(),
+            DeviceRegistration(platform=platform, push_token=token),
+        )
+    yield SimpleNamespace(sent=sent, outbox=outbox)
+    db.dispose()
+
+
+def pushed(phone, count):
+    deadline = time.monotonic() + 5
+    while len(phone.sent) < count:
+        assert time.monotonic() < deadline, phone.sent
+        time.sleep(0.01)
+    return phone.sent
+
+
+def test_worthwhile_mail_reaches_only_its_owners_android_phone_once(phone, trial, google, engine):
+    client, me, model = trial
+    model.responses = [
+        AIMessage(content="알리지 않음: 광고"),
+        AIMessage(content="회의가 발표와 겹쳐요."),
+        choose("ask_user", question="어느 쪽을 옮길까요?", options=["회의", "발표"]),
+    ]
+    connect(client, me)
+    google.deliver(f"광고 {MARK}")
+    assert signal(client, google.latest) == 204
+    assert judged(client, me)["status"] == "quiet"
+
+    google.deliver(f"회의 {MARK}")
+    assert signal(client, google.latest) == signal(client, google.latest) == 204
+    judgment = judged(client, me)
+    ((token, push),) = pushed(phone, 1)
+    assert token.startswith("test-device:") and push.kind == "mail"
+    assert str(push.reference_id) == judgment["notice_id"]
+    # Google에는 번호만 가고 문구는 본인 키로만 읽는다.
+    assert "발표" not in push.model_dump_json()
+    path = f"/api/runs/mail-notices/{push.reference_id}"
+    assert client.get(path, headers=me).json() == {"message": "회의가 발표와 겹쳐요."}
+    other = {"X-API-Key": issue(client, "dev2")["api_key"]}
+    assert client.get(path, headers=other).status_code == 404
+
+    # Gmail이 같은 메일을 이력에 다시 적어도 같은 알림이다.
+    asyncio.run(phone.outbox.announce(scope_for("api", "dev1"), push))
+    google.deliver(f"질문 {MARK}")
+    assert signal(client, google.latest) == 204
+    sent = pushed(phone, 2)
+    assert len({p.reference_id for _, p in sent}) == len(sent) == 2
+
+    assert client.delete(CONNECT, headers=me).status_code == 200
+    assert client.get(path, headers=me).status_code == 404
+
+
+def test_notice_is_not_sent_after_the_mail_is_forgotten(phone, trial, google):
+    client, me, model = trial
+    model.responses = [AIMessage(content="회의가 발표와 겹쳐요.")]
+    phone.outbox.senders = {}
+    connect(client, me)
+    google.deliver(MARK)
+    assert signal(client, google.latest) == 204
+    judged(client, me)
+    deadline = time.monotonic() + 5
+    while not phone.outbox.store.unsent_pushes():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    (item,) = phone.outbox.store.unsent_pushes()
+    assert asyncio.run(phone.outbox._deliverable(item))
+    assert client.delete(CONNECT, headers=me).status_code == 200
+    assert not asyncio.run(phone.outbox._deliverable(item))
 
 
 def test_trial_ignores_unmarked_mail_and_other_owners(trial, google):
