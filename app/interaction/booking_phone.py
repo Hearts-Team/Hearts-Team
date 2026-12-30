@@ -5,6 +5,7 @@ import hmac
 import os
 import secrets
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
@@ -52,7 +53,12 @@ def _pilot_numbers() -> set[str] | None:
     allowed = os.environ.get("HEARTS_BOOKING_INQUIRY_NUMBERS")
     if allowed is None:
         return None
-    return {part.strip() for part in allowed.split(",") if part.strip()}
+    numbers = set()
+    for part in allowed.split(","):
+        # 확정 목록처럼 하이픈은 있어도 된다. 전화할 수 없는 번호는 어차피 맞는 곳이 없어 건너뛴다.
+        with suppress(ValueError):
+            numbers.add(normalize(part))
+    return numbers
 
 
 def allowed_destination(number: str, *, required: bool = False) -> bool:
@@ -529,6 +535,9 @@ class KatBookingPhone:
                 if state.blocked:
                     return _result(action, blocked=state.blocked)
                 if not record.receipt:
+                    if record.agent is None and record.error:
+                        # 발신 직전에 저장하는 agent가 없는 채로 다시 켜졌다. 걸지 않은 것이 확실하다.
+                        return _result(action, blocked="stopped")
                     return _result(action)
                 policy = state.recheck
                 now = self.now()

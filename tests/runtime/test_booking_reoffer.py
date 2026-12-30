@@ -133,6 +133,38 @@ def test_a_call_that_never_went_out_can_be_approved_again(
         assert len(kat.dials) == 1
 
 
+@pytest.mark.parametrize("deadline", [False, True], ids=["reschedule", "new-booking"])
+def test_a_call_the_restart_stopped_before_dialing_can_be_approved_again(
+    proxy, live, kat, api, monkeypatch, deadline
+):
+    """전화를 준비하는 사이 서버가 내려갔다. 걸지 않은 것이 확인되므로 모른다고 하지 않고 다시 돕는다."""
+    preparing = asyncio.Event()
+
+    async def stuck(self, **kwargs):
+        preparing.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as halt, shared_client(proxy) as client:
+        halt.setattr(KatClient, "setup", stuck)
+        visit = Visit(client, TITLE, deadline=deadline)
+        first = visit.path
+        visit.approve("inquire_only").raise_for_status()
+        client.portal.call(preparing.wait)
+    _finish(api)
+    with shared_client(proxy) as client:
+        visit.client = client
+        ended = visit.closed()
+        assert ended["status"] == "failed" and not ended.get("booking_result")
+        assert ended["message"].endswith("전화하거나 일정을 바꾸지 않았어요.")
+        assert hold(visit, live) == "released" and not kat.events
+
+        visit.open(TITLE)
+        assert visit.path != first
+        visit.approve("inquire_only").raise_for_status()
+        _calling(client, visit.path, visit.owner)
+        assert len(kat.dials) == 1
+
+
 def test_a_call_that_may_have_happened_is_never_repeated(proxy, live, kat, api, monkeypatch):
     """전화한 뒤 일정을 고치면 새 제안이 생긴다. 승인해도 걸지 않고, 그 뒤로는 또 제안하지 않는다."""
     with shared_client(proxy) as client:
