@@ -286,12 +286,12 @@ def test_checkup_requires_explicitly_allowed_center(proxy, live, monkeypatch, al
 
 
 def _dial_inquiry(client, owner, kat, card):
-    """승인한 문의 한 건을 발신하고, 결과를 기다리는 실행의 경로와 발신 내용을 돌려준다."""
+    """승인한 문의 한 건을 발신하고, 통화가 끝나기를 기다리는 실행의 경로와 발신 내용을 돌려준다."""
     v2 = owner | {BOOKING_HEADER: "2"}
     (view,) = client.get("/api/pending", headers=v2).raise_for_status().json()
     path = "/api/runs/" + view["approval"]["run_id"]
     _post(client, owner, card, "booking_inquire_only")
-    _outcome(client, path, v2, "UNKNOWN")
+    _calling(client, path, v2)
     (dial,) = kat.dials
     return path, dial
 
@@ -514,7 +514,7 @@ def test_checkup_inquiry_only_follows_same_call_and_never_offers_confirmation(
         assert not kat.events
         _post(client, owner, approval, "booking_inquire_only")
         path = "/api/runs/" + run_id
-        _outcome(client, path, v2, "UNKNOWN")
+        _calling(client, path, v2)
         _wait_stage(client, owner, run_id, "calling")
         _post(client, owner, approval, "booking_inquire_only", 409)
         (dial,) = kat.dials
