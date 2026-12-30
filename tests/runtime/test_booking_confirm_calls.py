@@ -183,6 +183,15 @@ class Visit:
         return times == {key: datetime.fromisoformat(slot[key]) for key in ("start", "end")}
 
 
+def _asking_card(visit):
+    """시간만 물을 수 있는 승인 카드의 상세 문구."""
+    from .test_booking_inbox import _actions, _wait
+
+    card = _wait(visit.client, visit.owner, "booking_inquire_only")
+    assert _actions(card) == {"booking_decline", "booking_inquire_only"}
+    return card["details"]
+
+
 def _finish(api):
     # 발신을 접수한 뒤 남은 일을 정리하는 모델 호출 한 번
     api[1].append(response(message("확정 결과를 기다립니다.")))
@@ -398,6 +407,8 @@ def test_renamed_entry_cannot_be_confirmed_twice(proxy, kat, api, listed):
         visit.rename("건강검진 예약")
         assert visit.proposal != first
         assert visit.view["allowed_options"] == ["inquire_only"]
+        told = "이 예약은 앞선 전화로 이미 처리됐을 수 있어 지금은 시간만 물을 수 있어요."
+        assert told in _asking_card(visit)
         assert visit.approve().status_code == 422
         assert len(kat.dials) == 1
 
@@ -453,6 +464,8 @@ def test_two_bookings_are_not_confirmed_at_the_same_time(proxy, kat, api, listed
         _model(api)
         later = Visit(client, "피아노 수업", owner=checkup.owner, single=True)
         assert later.view["allowed_options"] == ["inquire_only"]
+        # 확정 버튼이 없는 까닭을 승인 화면에서 말한다.
+        assert any("잡을 수 있는 시간과 겹쳐" in line for line in _asking_card(later))
         assert len(kat.dials) == 1
 
 
