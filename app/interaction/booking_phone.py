@@ -529,6 +529,9 @@ class KatBookingPhone:
                 if state.blocked:
                     return _result(action, blocked=state.blocked)
                 if not record.receipt:
+                    if record.agent is None and record.error:
+                        # 발신 직전에 저장하는 agent가 없는 채로 다시 켜졌다. 걸지 않은 것이 확실하다.
+                        return _result(action, blocked="stopped")
                     return _result(action)
                 policy = state.recheck
                 now = self.now()
