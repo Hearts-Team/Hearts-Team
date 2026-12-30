@@ -43,7 +43,7 @@ git log -5 --oneline -- app/interaction/computer_use/guides tests/interaction/co
 
 ## Deliver knowledge only where Hearts reads it
 
-Keep operations and safety checks in tools. For a runtime Skill, state the task, required facts, decision rule, and when to abstain. For a Playbook, scope an observed cue to a service, screen, and condition that makes it invalid. Find the loader and the actual consumer before editing. If neither exists, show the missing contract to the Coordinator instead of shipping an unread file. Check selection, absence on unrelated requests, another example, and another service when possible. Keep site-only evidence local to the site.
+Keep operations and safety checks in tools. For a runtime Skill, state the task, required facts, decision rule, and when to abstain. For a Playbook, scope an observed cue to a service, screen, and condition that makes it invalid. Find the loader and the actual consumer before editing. If neither exists, show the missing contract to the Coordinator instead of shipping an unread file. Check selection, absence on unrelated requests, another example, and another service when possible. Keep site-only evidence local to the site. Follow [how to maintain guidance](../../../docs/agent-use-validation.md#판단에-필요한-지식). For a Browser Use hint, compare no hint, the current hint, and the candidate with the [browser lab](../../../tools/browser_lab/README.md) before you register it.
 
 ## Leave a reproducible result
 

@@ -1,0 +1,2 @@
+id	scopes	terms	hint
+kubernetes/version	kubernetes.io	버전 쿠버네티스 kubernetes version	요청한 버전이 현재 문서와 다르면 ‘가용 문서 버전’이나 ‘Available Documentation Versions’에서 그 버전을 연다. 주소가 v1-35처럼 바뀌어야 이전 버전이다. 이전 버전에서는 개념·태스크 목록을 따라가고, 한국어 문서에 없으면 영어 문서를 본다. 버전을 말하지 않았으면 현재 문서를 쓴다.

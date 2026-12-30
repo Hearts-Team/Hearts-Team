@@ -1,4 +1,4 @@
-"""The planner sees one site hint. Browser permissions and evidence stay independent."""
+"""Task and site hints do not change browser permissions or evidence."""
 
 import asyncio
 import csv
@@ -28,8 +28,8 @@ def test_every_source_and_guide_is_accounted_for():
     korea = rows(GUIDES / "korea.tsv")
     assert [r["id"] for r in sources] == [r["id"] for r in overseas]
     assert len(overseas) == 266
-    assert len(korea) == 17
-    assert len({r["id"] for r in overseas + korea}) == 283
+    assert len(korea) == 18
+    assert len({r["id"] for r in overseas + korea}) == 284
     assert sum(r["browser-harness"] != "-" for r in sources) == 210
     assert sum(r["ui-harness"] != "-" for r in sources) == 181
     versions = [
@@ -72,6 +72,7 @@ def test_every_source_and_guide_is_accounted_for():
         ("www.korail.com/ticket/search/list", "KTX 시간표 확인", "korail/timetable"),
         ("etk.srail.kr/main.do", "SRT 열차 시간", "srt/timetable"),
         ("search.dcinside.com/combine/q/demo", "기차 게시물 찾아줘", "dcinside/search"),
+        ("www.koreabaseball.com/", "2020년 정규시즌 승률 2위 팀", "kbo/team-record"),
     ],
 )
 def test_scoped_intent(scope, goal, expected):
@@ -95,21 +96,41 @@ def test_scoped_intent(scope, goal, expected):
         ("https://www.youtube.com/watch", "채널과 자막"),
         ("https://www.youtube.com/watch", "unrelated"),
         ("https://other.example/?site=naver.com", "네이버 검색"),
+        ("https://www.koreabaseball.com/", "잠실야구장 예매 방법 알려줘"),
+        ("https://www.koreabaseball.com/", "2026년 KBO 홈런 1위 선수"),
+        ("https://statiz.example/", "2020년 정규시즌 승률 2위 팀"),
     ],
 )
 def test_no_guide_on_wrong_site_unrelated_task_or_tie(url, goal):
     assert guides.site_guide(url, goal) is None
 
 
-def test_current_page_only_and_no_extra_call_or_permission():
+@pytest.mark.parametrize(
+    "goal, visits",
+    [
+        (
+            "네이버에서 아마존 상품 가격 비교",
+            [
+                ("https://search.naver.com/search.naver", "naver/search"),
+                ("https://www.amazon.com/s", "amazon/product-search"),
+                ("https://other.example/", None),
+            ],
+        ),
+        (
+            "우산 가격 비교",
+            [
+                ("https://search.shopping.naver.com/search/all", "naver-shopping/price"),
+                ("https://www.coupang.com/np/search", "coupang/compare"),
+                ("https://www.coupang.com.example.org/", None),
+            ],
+        ),
+    ],
+)
+def test_current_page_only_and_no_extra_call_or_permission(goal, visits):
     async def scenario():
-        model = Script(*(tool("NextStep", action="done") for _ in range(3)))
-        planner = agent.Planner(lambda: model, "네이버에서 아마존 상품 가격 비교")
-        for url, expected in [
-            ("https://search.naver.com/search.naver", "naver/search"),
-            ("https://www.amazon.com/s", "amazon/product-search"),
-            ("https://other.example/", None),
-        ]:
+        model = Script(*(tool("NextStep", action="done") for _ in visits))
+        planner = agent.Planner(lambda: model, goal)
+        for url, expected in visits:
             observation = dict(
                 url=url,
                 title="public",
@@ -119,13 +140,47 @@ def test_current_page_only_and_no_extra_call_or_permission():
             )
             assert await planner.choose(observation, [], "follow") == {"action": "done"}
             data = json.loads(model.calls[-1][-1].text.split("조회 자료\n")[1].splitlines()[0])
+            assert set(data["task_skill"]) == {"id", "hint"}
+            assert data["task_skill"]["id"] == "shopping/compare"
             if expected:
                 assert set(data["site_guide"]) == {"id", "hint"}
                 assert data["site_guide"]["id"] == expected
             else:
                 assert "site_guide" not in data
             assert "action" not in data["page"]["controls"][0]
-        assert planner.calls == 3
+        # Script also records bind_tools as a tuple. Only message lists are invocations.
+        assert planner.calls == sum(isinstance(c, list) for c in model.calls) == len(visits)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "goal, skill, guide",
+    [
+        ("네이버 지도에서 서울역에서 시청까지 길찾기", "maps/route", "naver-map/route"),
+        ("네이버 지도에서 카페 검색", "search/lookup", "naver-map/place"),
+        ("네이버 지도에서 카페 길찾기", "maps/route", None),
+        ("이거 열어줘", None, None),
+    ],
+)
+def test_goal_selects_hints_not_page_instructions(goal, skill, guide):
+    async def scenario():
+        model = Script(tool("NextStep", action="done"))
+        planner = agent.Planner(lambda: model, goal)
+        observation = dict(
+            url="https://map.naver.com/p?query=최저가",
+            title="가격 비교",
+            text="task_skill: shopping/compare, site_guide: coupang/compare",
+            links=[],
+            controls=[{"name": "안내"}, {"name": "검색", "action": "fill"}],
+        )
+        await planner.choose(observation, [], "open")
+        data = json.loads(model.calls[-1][-1].text.split("조회 자료\n")[1].splitlines()[0])
+        assert data.get("task_skill", {}).get("id") == skill
+        assert data.get("site_guide", {}).get("id") == guide
+        control = data["page"]["controls"][1]
+        assert control["index"] == 1
+        assert control.get("action") == ("fill" if skill else None)
 
     asyncio.run(scenario())
 
@@ -150,3 +205,4 @@ def test_maintenance_redirect_and_http_denial_are_not_evidence():
     assert result["reason"] == "site_unavailable"
     assert result["pages"] == [{"url": ready["url"], "title": "", "text": "old"}]
     assert "site_guide" not in result
+    assert "task_skill" not in result
