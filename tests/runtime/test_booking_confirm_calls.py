@@ -421,10 +421,7 @@ def test_an_offer_made_during_the_call_is_closed_once_it_is_booked(
     title = "건강검진" if deadline else "도예 수업"
     with shared_client(proxy) as client:
         visit = Visit(client, title, deadline=deadline, single=True)
-        if deadline:
-            _finish(api)
-        else:
-            _move(api, visit.view["approval"]["allowed_windows"][0])
+        _finish(api)
         visit.approve().raise_for_status()
         visit.dialled(kat)
         contact = visit.plan["inquiry"] | {"destination": "시험 공방 접수처"}
