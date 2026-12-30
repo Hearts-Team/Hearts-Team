@@ -23,7 +23,7 @@ from app.contracts.proactivity import StaleProblem
 
 from .check_approval import SavedCandidate
 from .check_calendar import CalendarRead, invoke_calendar, verify_calendar
-from .check_results import review_check
+from .check_results import review_check, unreached
 from .check_state import ApprovedStep, ClosedCheck, ExecutionState, ExecutionStep
 from .check_store import CheckConflict, CheckCorrupt, TargetChange
 from .checks import read_deadline, read_with_limit, valid_basis
@@ -147,7 +147,7 @@ def _phone_phase(
         return "unknown"
     if evidence.confirmed_window(action, entered_at=phone.entered_at, observed_at=observed):
         return "confirmed"
-    if evidence.dispatch == "not_sent":
+    if evidence.dispatch == "not_sent" or unreached(evidence):
         return "blocked"
     if evidence.effect == "unchanged" and evidence.target_match == "same":
         return "alternative" if evidence.answer == "alternatives" else "unchanged"

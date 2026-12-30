@@ -584,7 +584,7 @@ class Proposals:
                 same = [r for r in related if _same_entry(r, draft) and not r.saved.resolved_at]
                 if not all(_may_offer_again(record, now) for record in same):
                     return None
-                # 일정을 고치면 새로 알리지만, 그 확인이 전화 없이 끝날 때마다 또 알리지는 않는다. 고치기 전의
+                # 일정을 고치면 새로 알리지만, 그 확인이 통화 없이 끝날 때마다 또 알리지는 않는다. 고치기 전의
                 # 제안을 맡은 채면 이미 전화했을 수 있어, 같은 곳에 되풀이해 전화하게 된다.
                 if any(record.hold == "released" for record in same) and await asyncio.to_thread(
                     self._store.entrusted, event.scope, draft.source.resource_id
@@ -784,7 +784,7 @@ def _done_deadline(record: ProposalRecord, draft: ProposalRecord) -> bool:
 
 
 def _may_offer_again(record: ProposalRecord, now: datetime) -> bool:
-    """해결되지도 맡기지도 않은 채 기간만 지났거나, 맡은 쪽이 아무것도 하지 않고 놓았다."""
+    """해결되지도 맡기지도 않은 채 기간만 지났거나, 맡은 쪽이 예약처와 말하지 못하고 놓았다."""
     saved, free = record.saved, record.hold in (None, "released")
     return saved.resolved_at is None and free and saved.proposal.expires_at <= now
 
