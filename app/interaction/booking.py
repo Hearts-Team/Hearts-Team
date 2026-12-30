@@ -805,6 +805,12 @@ class Booking:
                 raise HTTPException(422, "예약이 끝나는 시각을 확인하세요.")
             window = TimeWindow(start=start, end=body.ends_at)
         try:
+            # 저장하고 나면 번호를 고칠 화면이 없고, 확인이 끝난 일은 다시 제안하지 않는다.
+            if not allowed_destination(body.inquiry.phone_number):
+                raise HTTPException(
+                    422,
+                    "지금은 이 번호로 전화할 수 없어요. 번호를 확인하거나 예약처에 직접 문의해 주세요.",
+                )
             draft = AgendaWrite(
                 title=item.title if item else facts.subject,
                 window=window,

@@ -14,7 +14,7 @@ from app.contracts.booking import CallEvidence, DialDestination
 from app.contracts.interfaces import ActionConflict, DispatchGate
 from app.contracts.operations import ResourceReadError
 from app.integration.connectors.kat import KatClient, KatSettings
-from app.interaction.booking_phone import KatBookingPhone
+from app.interaction.booking_phone import KatBookingPhone, allowed_destination
 from app.interaction.phone import InquiryReport, PhoneService
 from mocks.check_fixtures import CheckExample
 from tests.runtime.test_check_grants import candidate_for
@@ -102,6 +102,14 @@ def test_checkup_requires_explicit_team_number_for_review_and_binding(monkeypatc
         assert not case.fake.events
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("listed", ["02-000-0000", "번호 없음, +82 2-000-0000"])
+def test_listed_number_matches_however_it_is_written(monkeypatch, listed):
+    """확정 목록과 같은 방법으로 비교한다. 잘못 적은 항목이 섞여도 나머지 번호는 쓴다."""
+    monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", listed)
+    assert allowed_destination(NUMBER, required=True)
+    assert not allowed_destination("020000001")
 
 
 def test_checkup_rejects_confirmation_even_if_kat_can_confirm(monkeypatch):
@@ -295,6 +303,36 @@ def test_failed_save_replays_only_report_then_recovers_after_restart(monkeypatch
             await phone.recover(action)
         assert [method for method, _ in case.fake.events[first:]] == ["GET"]
         assert len(case.fake.dials) == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("stage", "dispatch"), [("setup", "not_sent"), ("contact", "unknown")])
+def test_restart_tells_a_call_undialed_only_when_it_is_certain(monkeypatch, stage, dispatch):
+    """발신 직전에 저장하는 값이 없으면 걸지 않은 것이다. 저장한 뒤에 멈췄으면 걸었는지 모른다."""
+    case = Inquiry()
+    reached = asyncio.Event()
+
+    async def stuck(*args, **kwargs):
+        reached.set()
+        await asyncio.Event().wait()
+
+    if stage == "setup":
+        monkeypatch.setattr(case.client, "setup", stuck)
+    else:
+        case.scene.resources.resolve_contact.side_effect = stuck
+
+    async def scenario():
+        dialing = asyncio.create_task(case.dial())
+        await asyncio.wait_for(reached.wait(), 5)
+        dialing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await dialing
+        restarted = PhoneService(case.client)
+        await restarted.restore(case.phone.service.store)
+        result = await case.provider(restarted).recover(case.action)
+        assert CallEvidence.from_result(case.action, result).dispatch == dispatch
+        assert not case.fake.dials
 
     asyncio.run(scenario())
 

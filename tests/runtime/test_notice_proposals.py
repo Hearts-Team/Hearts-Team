@@ -1726,6 +1726,51 @@ def test_contact_rolls_back_when_the_last_window_starts_during_save(
         assert not live[1].events
 
 
+@pytest.mark.parametrize("kind", ["conflict", "deadline"])
+def test_a_number_we_may_not_call_is_refused_before_it_is_saved(
+    proxy, live, api, monkeypatch, kind
+):
+    """저장한 뒤에는 번호를 고칠 화면이 없다. 전화할 수 없는 번호면 같은 화면에서 다시 적게 한다."""
+    kat, replies = live[1], api[1]
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
+    monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", NUMBER)
+    at = soon(8)
+    with shared_client(proxy) as client:
+        _connect_kat(client, kat)
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"], BOOKING_HEADER: "2"}
+        if kind == "conflict":
+            put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+            replies.extend([reads("도예 수업", starts=at), judges()])
+            text = f"{spoken(at)} 도예 수업 예약입니다"
+            slot, fields = at + timedelta(hours=3), {"ends_at": period(at)["end"]}
+        else:
+            replies.extend([reads("건강검진", deadline=at), judges()])
+            text = f"건강검진은 {spoken(at)}까지입니다"
+            slot, fields = at - timedelta(hours=4), {}
+        body = _notice(_device(client, owner), text)
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        before, shown = plans(client, owner), offered(client, owner)
+        uri, filled = f"/api/proposals/{pid}", contact(period(slot), **fields)
+        typo = filled | {"inquiry": filled["inquiry"] | {"phone_number": "02-000-0001"}}
+        refused = client.put(uri, headers=owner, json=typo)
+        assert refused.status_code == 422, refused.text
+        assert refused.json()["detail"].startswith("지금은 이 번호로 전화할 수 없어요.")
+        assert "0001" not in refused.text
+        assert plans(client, owner) == before and offered(client, owner) == shown
+        assert shown[0]["proposal_id"] == pid and shown[0]["inquiry_needed"]
+
+        ready = client.put(uri, headers=owner, json=filled).raise_for_status().json()
+        check = client.post(
+            f"/api/proposals/{ready['proposal_id']}/check",
+            headers=owner,
+            json={"request_id": str(uuid4())},
+        )
+        path = "/api/runs/" + check.raise_for_status().json()["run_id"]
+        wait_for_run(client, path, "waiting_approval", headers=owner, timeout=20)
+        assert not kat.events
+
+
 def test_a_deadline_gets_a_contact(proxy, live, api):
     replies = api[1]
     # 자정 바로 앞에서 시험해도 마감이 하루 안에 있다.
