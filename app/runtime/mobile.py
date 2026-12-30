@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import hmac
+import os
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from time import monotonic
@@ -46,8 +47,24 @@ LOOP = "같은 경로로 돌아왔어요. 원하는 화면을 직접 연 뒤 다
 ANDROID_CHOICES = 3
 
 
-def enabled(request: Request) -> bool:
-    return getattr(request.state, "mobile_api", False)
+def iphone_enabled() -> bool:
+    # iPhone 제어를 개발 환경에서만 명시적으로 다시 켤 수 있다.
+    return os.getenv("HEARTS_IPHONE_USE", "") == "1"
+
+
+def enabled(request: Request, platform: str | None = None) -> bool:
+    if not getattr(request.state, "mobile_api", False):
+        return False
+    if iphone_enabled():
+        return True
+    # 실행 시에는 본문의 플랫폼을 우선한다. 그 전에는 기존 Android 앱의
+    # OkHttp 기본 헤더도 지원한다. 플랫폼 표시는 인증이나 작업 승인을 대신하지 않는다.
+    client = request.headers.get("x-hearts-platform")
+    if client is not None and client.lower() != "android":
+        return False
+    if platform is not None:
+        return platform == "android"
+    return client is not None or request.headers.get("user-agent", "").lower().startswith("okhttp/")
 
 
 def token_digest(request: Request) -> bytes | None:

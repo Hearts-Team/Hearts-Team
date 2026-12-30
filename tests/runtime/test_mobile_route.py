@@ -19,6 +19,7 @@ PATH = "/api/runs/mobile-route"
 @pytest.fixture
 def routing(proxy, engine):
     with shared_client(proxy) as client:
+        client.headers["X-Hearts-Platform"] = "android"
         yield client, {"X-API-Key": issue(client)["api_key"]}
 
 
