@@ -729,6 +729,7 @@ def test_a_booking_moved_past_the_deadline_does_not_quiet_it(proxy, live, api, m
         text = f"건강검진 기한은 {spoken(due)}까지입니다"
         submit(client, owner, _notice(device, text)).raise_for_status()
         for visit in (due - timedelta(days=3), due + timedelta(days=3)):
+            clock += timedelta(minutes=1)
             api[1].append(reads("건강검진", starts=visit))
             submit(client, owner, _notice(device, booked(visit))).raise_for_status()
         clock = due - timedelta(hours=5)
