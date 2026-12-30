@@ -299,6 +299,36 @@ def test_failed_save_replays_only_report_then_recovers_after_restart(monkeypatch
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(("stage", "dispatch"), [("setup", "not_sent"), ("contact", "unknown")])
+def test_restart_tells_a_call_undialed_only_when_it_is_certain(monkeypatch, stage, dispatch):
+    """발신 직전에 저장하는 값이 없으면 걸지 않은 것이다. 저장한 뒤에 멈췄으면 걸었는지 모른다."""
+    case = Inquiry()
+    reached = asyncio.Event()
+
+    async def stuck(*args, **kwargs):
+        reached.set()
+        await asyncio.Event().wait()
+
+    if stage == "setup":
+        monkeypatch.setattr(case.client, "setup", stuck)
+    else:
+        case.scene.resources.resolve_contact.side_effect = stuck
+
+    async def scenario():
+        dialing = asyncio.create_task(case.dial())
+        await asyncio.wait_for(reached.wait(), 5)
+        dialing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await dialing
+        restarted = PhoneService(case.client)
+        await restarted.restore(case.phone.service.store)
+        result = await case.provider(restarted).recover(case.action)
+        assert CallEvidence.from_result(case.action, result).dispatch == dispatch
+        assert not case.fake.dials
+
+    asyncio.run(scenario())
+
+
 def test_cancellation_after_dispatch_preserves_the_receipt(monkeypatch):
     case = Inquiry()
     started, release = asyncio.Event(), asyncio.Event()
