@@ -154,6 +154,11 @@ _MOVED_TO = re.compile(
     rf"(?:{_DUE}(?:시간[이은을]?\s*)?({_DATE}{{1,40}})로|({_DATE}{{1,40}})까지로?)"
     rf"\s*(?:{_MOVED}|({_MOVING}|{_CHANGE}\s*$))"
 )
+# 옛 때와 새 때를 함께 적는 말. "변경은 전날 18시까지"는 방법이고 "변경 후에는"은 조건이다.
+_RESCHEDULED = re.compile(
+    rf"{_MOVED}|[시분일반\d)]\s*으?로\s*{_CHANGE}|변경\s*후(?!에)"
+    r"|(?:기존|변경).{0,40}?(?:→|->|⇒|➡)"
+)
 # 잡아 둔 예약이 없어져 다시 잡으라는 말. "재예약은 앱에서"처럼 방법만 알리는 글은 아니다.
 _REBOOK = re.compile(
     r"(?:다시|(?<![가-힣])재)\s*(?:예약|신청|접수)[을를이가]?\s*"
@@ -177,6 +182,11 @@ def says_booked(text: str) -> bool:
 def asks_rebooking(text: str) -> bool:
     """잡아 둔 예약이 없어졌다는 글인가. 그러면 일정에 남아 있는 방문을 갈 날로 믿을 수 없다."""
     return says_cancelled(text) or bool(_REBOOK.search(unicodedata.normalize("NFKC", text)))
+
+
+def says_moved(text: str) -> bool:
+    """예약이나 기한을 옮겼다는 글인가. 그러면 적힌 때 가운데 하나는 옛것일 수 있다."""
+    return bool(_RESCHEDULED.search(" ".join(unicodedata.normalize("NFKC", text).split())))
 
 
 def moves_deadline(text: str, deadline: datetime, received: datetime) -> bool:
