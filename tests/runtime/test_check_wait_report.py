@@ -9,7 +9,7 @@ import pytest
 
 from app.contracts.booking import CallEvidence
 from app.contracts.proactivity import HandoffKey
-from app.runtime import check_rechecks, checkpoint, runs
+from app.runtime import check_delivery, check_rechecks, checkpoint, runs
 from app.runtime.check_delivery import CheckDelivery
 from app.runtime.runs import MAX_ACTIVE, run_capacity
 from mocks.check_fixtures import enable_execution
@@ -219,6 +219,8 @@ def test_busy_readers_defer_the_original_call_without_spending_an_attempt(monkey
     scene = case.scene
     monkeypatch.setattr(check_rechecks, "_MAX_READS", 1)
     provider = delivery_for(scene)
+    # 시계를 일정 마감으로 옮긴다. 그사이 알림을 미루는 기한까지 지난 것으로 보지 않게 한다.
+    monkeypatch.setattr(check_delivery, "_CALL_LIMIT", timedelta(hours=1))
 
     async def scenario():
         async with case.serve(prepare("대기")) as (client, checks):
