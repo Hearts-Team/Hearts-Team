@@ -332,3 +332,29 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
    - `HEARTS_GMAIL_WEB_CLIENT_ID`, `HEARTS_GMAIL_WEB_CLIENT_SECRET`: Android 앱이 코드를 요청할 때 쓰는 웹 클라이언트
    - `HEARTS_GMAIL_IOS_CLIENT_ID`: iOS 앱의 클라이언트
 5. [Nginx 예시](../deploy/playground.nginx.conf.example)의 `/api/` 블록에 추가한 `connections/gmail` 경로를 서버에 적용한다.
+
+### 새 메일 신호
+
+연결한 Gmail에 메일이 오면 Google이 서버로 신호를 보내고, 서버가 제목과 보낸 사람을 읽는다. [구현](../app/integration/gmail_mail.py)
+
+```text
+연결 직후와 하루 한 번: 서버 → Gmail watch (받은편지함이 바뀌면 신호를 보내 달라는 신청, 7일 뒤 만료)
+새 메일 → Google Pub/Sub → POST /gmail/push {메일 주소, 이력 번호}
+  Google 서명·구독의 서비스 계정·받는 주소 확인 (틀리면 401)
+  저장한 위치 다음부터 Gmail에서 읽기 → 최근 20건은 서버 메모리, 위치는 DB
+  204 처리함 또는 버림 · 503 일시 장애, Google이 다시 보냄
+```
+
+- 웹 Playground에 개인 키로 로그인하고 **실행 설정 → Gmail 새 메일**을 열면 최근 메일의 제목, 보낸 사람, 도착 시각이 보인다. 같은 소유자의 키로 연결한 Gmail만 보인다. 앱용 API는 아직 없다.
+- 신호가 누락되면 다음 신호나 하루 한 번의 신청 때 함께 읽는다. Gmail이 이력을 지울 만큼 오래 읽지 못했으면 그 사이의 메일은 건너뛰고 지금부터 읽는다.
+- 읽은 메일로 모델을 부르거나 알림을 보내지는 않는다.
+
+서버에서 켜는 순서. Gmail 연결을 먼저 켠다.
+
+1. `0007_gmail_watch`를 적용한다.
+2. Google Cloud `hearts-dev`에서 Pub/Sub API를 켜고 topic을 만든다. `gmail-api-push@system.gserviceaccount.com`에 그 topic의 게시 권한을 준다([Gmail 안내](https://developers.google.com/workspace/gmail/api/guides/push)).
+3. [Nginx 예시](../deploy/playground.nginx.conf.example)의 `location = /gmail/push`를 서버에 적용한다.
+4. `/opt/hearts/.env`에 두 값을 모두 넣고 서버를 다시 시작한다. 일부만 넣으면 시작하지 않는다.
+   - `HEARTS_GMAIL_PUSH_TOPIC`: `projects/<프로젝트>/topics/<이름>`
+   - `HEARTS_GMAIL_PUSH_ACCOUNT`: 신호에 서명할 서비스 계정의 이메일
+5. push 구독을 만든다. 주소와 audience는 모두 `https://<PLAYGROUND_HOST>/gmail/push`이고, 인증에 4의 서비스 계정을 고른다([인증 안내](https://cloud.google.com/pubsub/docs/authenticate-push-subscriptions)). Google이 IP 주소로 된 push 주소를 받는지는 확인하지 않았다.

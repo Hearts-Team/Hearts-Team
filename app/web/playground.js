@@ -1973,6 +1973,39 @@ function openMetrics() {
   tabs.children[1].click();
 }
 
+function openGmail() {
+  const root = append(openDialog("Gmail 새 메일"), "div", "", "usage-report");
+  const refresh = append(root, "button", "새로 고침", "outline");
+  const body = append(root, "div", "");
+  body.setAttribute("aria-live", "polite");
+  const states = {
+    unavailable: "이 서버에서는 새 메일 확인을 아직 켜지 않았습니다.",
+    not_connected: "연결한 Gmail이 없습니다. 앱에서 Gmail을 연결해 주세요.",
+    waiting: "Gmail은 연결했지만 새 메일 신호를 아직 신청하지 못했습니다. 자동으로 다시 시도합니다.",
+    watching: "새 메일을 기다리는 중입니다.",
+  };
+  refresh.onclick = async () => {
+    refresh.disabled = true;
+    try {
+      const data = await api("/runs/gmail");
+      body.replaceChildren();
+      append(body, "p", states[data.status]);
+      for (const mail of data.mails) {
+        const item = append(body, "div", "", "usage-item");
+        append(item, "strong", mail.subject || "(제목 없음)");
+        append(item, "small", mail.sender);
+        append(item, "small", new Date(mail.received_at).toLocaleString("ko-KR", {dateStyle:"medium", timeStyle:"medium"}) + " 도착");
+      }
+      append(body, "small", "연결한 뒤 도착한 메일을 최근 20건까지 보여 줍니다. 서버를 다시 시작하면 비워집니다.");
+    } catch (err) {
+      body.textContent = err.message;
+    } finally {
+      refresh.disabled = false;
+    }
+  };
+  refresh.click();
+}
+
 $("#settings").onclick = () => {
   const panel = openDialog("실행 설정");
   if (!config) return append(panel, "p", "설정을 불러올 수 없습니다. 서버 연결을 확인하세요.");
@@ -1982,6 +2015,7 @@ $("#settings").onclick = () => {
   if (config.web_session) {
     usageButton("내 API 키 사용량", "/runs/usage?days=");
     if (config.team_usage) usageButton("팀 API 키 사용량", "/runs/usage/team?days=");
+    append(panel, "button", "Gmail 새 메일 →", "outline keys-link").onclick = openGmail;
   } else if (config.developer_keys) {
     usageButton("팀 API 키 사용량", "/developer/keys?usage_days=");
     append(panel, "button", "팀 API 키 관리 →", "outline keys-link").onclick = openKeys;

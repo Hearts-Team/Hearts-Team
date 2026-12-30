@@ -99,6 +99,19 @@ server {
         proxy_set_header Cookie "";
     }
 
+    # Google Pub/Sub의 새 메일 신호 전용. 앱에서 Google이 서명한 토큰을 확인한다.
+    location = /gmail/push {
+        auth_basic off;
+        client_max_body_size 16k;
+        limit_except POST { deny all; }
+        limit_req zone=hearts_dev burst=30 nodelay;
+        proxy_pass http://127.0.0.1:8000/gmail/push;
+        proxy_set_header Host $host;
+        proxy_set_header X-Hearts-User "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Cookie "";
+    }
+
     location = /health {
         limit_except GET { deny all; }
         proxy_pass http://127.0.0.1:8000/health;

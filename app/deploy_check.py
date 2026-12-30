@@ -10,7 +10,7 @@ from app.core.database import booking_database, key_database
 from app.core.developer_keys import keys
 from app.core.key_usage import UsageLedger
 from app.core.quota import QuotaSettings
-from app.integration import gmail_connection
+from app.integration import gmail_connection, gmail_mail
 from app.integration.connectors.kat import KatSettings
 from app.proactivity.booking_store import BookingStore
 
@@ -108,6 +108,8 @@ def main() -> None:
                 gmail.store.check_setup()
             finally:
                 gmail.close()
+        if gmail_mail.settings() and not gmail:
+            raise RuntimeError("Gmail 연결 설정이 필요합니다.")
         stage = "booking_database"
         engine = booking_database()
         try:
