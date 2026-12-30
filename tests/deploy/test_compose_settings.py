@@ -25,10 +25,12 @@ NOT_PASSED = {
     "HEARTS_RELEASE": "Dockerfile이 이미지에 넣는다",
     "POSTGRES_PASSWORD": "DB 컨테이너만 받는다",
     "POSTGRES_PORT": "Compose가 포트를 열 때만 쓴다",
-    "PREVIEW_DIGEST": "로컬 미리보기 API만 읽는다",
-    "PREVIEW_EXPIRES": "로컬 미리보기 API만 읽는다",
-    "SSLKEYLOGFILE": "켜져 있으면 앱이 시작을 거부한다",
+    "PREVIEW_DIGEST": "따로 띄우는 미리보기 API만 읽는다",
+    "PREVIEW_EXPIRES": "따로 띄우는 미리보기 API만 읽는다",
+    "SSLKEYLOGFILE": "PC에서 TLS를 진단할 때만 쓴다",
 }
+# .env와 관계없이 컨테이너 안에서 늘 같은 값.
+FIXED = {"HEARTS_LLM_BUDGET_PATH", "PREVIEW_SOCKET_DIR", "UVICORN_ACCESS_LOG"}
 
 
 def names_read(source: str) -> set[str]:
@@ -62,9 +64,10 @@ def test_server_container_receives_every_setting():
     # 예외 목록도 실제와 같아야 한다. 넘기기 시작했거나 사라진 이름은 목록에서 지운다.
     assert names - passed.keys() == NOT_PASSED.keys()
 
-    crossed = {
-        name: value
+    # 값을 비워 둔 이름은 Compose가 .env의 같은 이름을 그대로 넘긴다.
+    ignores_env = {
+        name
         for name, value in passed.items()
-        if value and "$" in value and not re.match(rf"\$\{{{name}[:}}-]", value)
+        if value is not None and not re.fullmatch(rf"\$\{{{name}(?::?-[^${{}}]*)?\}}", value)
     }
-    assert crossed == {}
+    assert ignores_env == FIXED
