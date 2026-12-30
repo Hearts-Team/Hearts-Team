@@ -190,6 +190,74 @@ def test_a_far_deadline_is_told_when_it_gets_near(proxy, live, api, monkeypatch)
         assert proposal["kind"] == "deadline_approaching" and "도서 반납" in proposal["message"]
 
 
+@pytest.mark.parametrize(
+    ("moved", "extended", "registered"),
+    [
+        ("로 연장되었습니다", True, False),
+        ("로 연장되었습니다", True, True),
+        ("입니다. 연장은 앱에서 가능합니다", False, False),
+        ("입니다. 앱에서 신청하면 반납일이 7일 연장됩니다", False, False),
+    ],
+)
+def test_an_extended_deadline_is_told_only_near_the_new_one(
+    proxy, live, api, monkeypatch, moved, extended, registered
+):
+    """기한이 연장됐으면 옛 마감 전날에는 조용하다. 이름이 같은 다른 마감이면 각각 알린다.
+
+    기다리는 사이 옛 마감으로 문의처를 등록해 두었어도 연장 안내를 따른다.
+    """
+    clock = datetime.now(UTC).replace(microsecond=0)
+    monkeypatch.setattr(booking, "now", lambda: clock)
+    first, second = ((clock + timedelta(days=n)).replace(second=0) for n in (6, 28))
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        device = _device(client, owner)
+        for due, ending in ((first, "입니다"), (second, moved)):
+            api[1].append(reads("도서 반납", deadline=due))
+            body = _notice(device, f"도서 반납 기한은 {spoken(due)}까지{ending}")
+            assert submit(client, owner, body).raise_for_status().json()["proposal_ids"] == []
+            if registered and due == first:
+                fields = {"window": None, "deadline": due.isoformat()}
+                fields["inquiry"] = inquiry_at(due - timedelta(hours=3))
+                put_event(client, owner, "도서 반납", due, **fields)
+                review(client)
+        for due, told in ((first, not extended), (second, True)):
+            api[1].extend([judges()] * told)
+            clock = due - timedelta(hours=5)
+            review(client)
+            assert len(offered(client, owner)) == told
+            assert api[1] == []
+
+
+def test_extending_the_told_deadline_keeps_the_other_one(proxy, live, api, monkeypatch):
+    """책 두 권 가운데 알림을 받은 한 권만 연장했다. 다른 한 권의 마감도 전날에 알린다."""
+    clock = datetime.now(UTC).replace(microsecond=0)
+    monkeypatch.setattr(booking, "now", lambda: clock)
+    first = soon(24 * 3)
+    # 앞의 마감을 목요일로 맞춘다. 주말이 끼면 뒤의 마감도 금요일부터 알려 둘이 겹칠 수 있다.
+    first += timedelta(days=(3 - first.astimezone(SEOUL).weekday()) % 7)
+    second, longer = first + timedelta(days=5), first + timedelta(days=19)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        device = _device(client, owner)
+
+        def heard(due, ending):
+            api[1].append(reads("도서 반납", deadline=due))
+            body = _notice(device, f"도서 반납 기한이 {spoken(due)}까지{ending}")
+            assert submit(client, owner, body).raise_for_status().json()["proposal_ids"] == []
+
+        heard(first, "입니다")
+        heard(second, "입니다")
+        for due in (first, second):
+            clock = due - timedelta(hours=5)
+            api[1].append(judges())
+            review(client)
+            (shown,) = offered(client, owner)
+            assert f"({due.astimezone(SEOUL).day}일)" in shown["message"] and api[1] == []
+            if due == first:
+                heard(longer, "로 연장되었습니다")
+
+
 def review(client):
     """서버가 30초마다 하는 재확인."""
     client.portal.call(client.app_state["booking"].review_due)

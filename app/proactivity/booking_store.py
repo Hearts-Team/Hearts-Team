@@ -13,6 +13,7 @@ from app.contracts import NotificationFacts, Scope, TimeWindow
 from app.contracts._base import Contract
 from app.contracts.proactivity import HoldReason
 
+from .state import _same_deadline
 from .store import (
     CLAIM_TIME,
     Device,
@@ -197,6 +198,43 @@ class BookingStore(Store):
                 )
                 .values(review_at=next_time)
             )
+
+    def replace_deadline(self, owner: Scope, item: Receipt) -> None:
+        """기한이 바뀐 일의 앞 마감은 다시 알리지 않는다. 같은 이름의 마감이 여럿이면 모두 남긴다.
+
+        빌린 책마다 오는 반납 안내처럼 이름이 같은 다른 일일 수 있다. 틀린 알림 한 번이 놓치는 것보다 낫다.
+        """
+
+        def name(facts: NotificationFacts) -> str:
+            return "".join(facts.subject.casefold().split())
+
+        new = item.periods.facts
+        # 이미 알린 마감도 센다. 알림을 보고 그 기한을 늘린 것일 수 있다.
+        offered = (
+            sa.select(proposals.c.proposal_id)
+            .where(_owned(proposals, owner), proposals.c.event_id == receipts.c.event_id)
+            .exists()
+        )
+        with self._turn(owner) as conn:
+            known = _pending().where(
+                _owned(receipts, owner),
+                sa.or_(receipts.c.review_at.is_not(None), offered),
+                receipts.c.event_id != item.event_id,
+            )
+            old = [
+                (one.event_id, facts.deadline)
+                for one in map(Receipt.read, conn.execute(known).mappings())
+                if (facts := one.periods.facts)
+                and facts.deadline
+                and name(facts) == name(new)
+                and not _same_deadline(facts.deadline, new.deadline)
+            ]
+            if old and all(_same_deadline(old[0][1], deadline) for _, deadline in old):
+                conn.execute(
+                    receipts.update()
+                    .where(receipts.c.event_id.in_([number for number, _ in old]))
+                    .values(review_at=None)
+                )
 
     def unresolved(self, owner: Scope) -> list[StoredProposal]:
         """답할 수 있거나, 답할 기간은 지났어도 예약이 아직 시작하지 않아 다시 제안할 수 있는 것."""
