@@ -942,6 +942,89 @@ def test_a_new_conflict_is_told_after_the_first_one_was_cleared(proxy, live, api
         assert [p["proposal_id"] for p in offered(client, owner)] == later["proposal_ids"]
 
 
+def test_only_an_all_day_entry_is_asked_about_before_telling(proxy, live, api):
+    """문의처까지 등록한 예약과 종일 일정만 겹쳤다. 묻지 못하면 접수만 하고 뒤에서 다시 묻는다."""
+    sent, replies = api
+    at = soon(3)
+    midnight = at.astimezone(SEOUL).replace(hour=0, minute=0)
+    whole_day = {"start": midnight.isoformat(), "end": (midnight + timedelta(days=1)).isoformat()}
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "엄마 생일", at, window=whole_day)
+        late = inquiry_at(midnight + timedelta(days=1, hours=2))
+        put_event(client, owner, "도예 수업", at, inquiry=late)
+        device = _device(client, owner)
+        replies.append({"status_code": 401, "json": {"error": {"message": "expired"}}})
+        first = submit(client, owner, _notice(device, "도예 수업 안내"))
+        assert first.status_code == 202 and first.json()["proposal_ids"] == []
+        answer = [{"number": 1, "same": "no", "busy": "no"}]
+        asked = call("Reading", steering=False, mine="yes", minutes=None, events=answer)
+        replies.append(response(asked))
+        review(client)
+        assert offered(client, owner) == [] and len(sent) == 2
+        # 팀 약속이 생기면 묻지 않고 그 약속과 겹친다고 알린다.
+        put_event(client, owner, "발표 준비", at - timedelta(minutes=10))
+        again = submit(client, owner, _notice(device, "도예 수업 알림")).raise_for_status().json()
+        (shown,) = offered(client, owner)
+        assert again["proposal_ids"] == [shown["proposal_id"]]
+        assert "발표 준비" in shown["message"] and len(sent) == 2
+
+
+def test_an_all_day_entry_is_not_asked_about_every_minute(proxy, live, api):
+    """모델 장애가 이어지면 문의처를 등록한 예약도 글에서 읽은 일처럼 간격을 두고 묻는다."""
+    at = soon(3)
+    midnight = at.astimezone(SEOUL).replace(hour=0, minute=0)
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "엄마 생일", at, window=period(midnight, 24))
+        late = inquiry_at(midnight + timedelta(days=1, hours=2))
+        put_event(client, owner, "도예 수업", at, inquiry=late)
+        api[1].extend([{"status_code": 401, "json": {"error": {"message": "expired"}}}] * 2)
+        body = _notice(_device(client, owner), "도예 수업 안내")
+        received = submit(client, owner, body).raise_for_status().json()
+        review(client)
+        assert len(api[0]) == 2
+        (scope,) = live[0].owners
+        store = client.app_state["booking"].store
+        (waiting,) = store.receive(scope, UUID(received["event_id"]))
+        assert waiting.review_at > datetime.now(UTC) + timedelta(minutes=5)
+
+
+@pytest.mark.parametrize("halfway", [False, True])
+def test_an_answered_all_day_clash_is_not_judged_again(proxy, live, api, monkeypatch, halfway):
+    """종일 여행과 겹칠 수 있다는 제안에 문의처를 적었다. 모델이 멈췄거나 답이 바뀌어도 그대로 잇는다."""
+    at, expire = soon(3), BookingStore.expire_proposal
+    midnight = at.astimezone(SEOUL).replace(hour=0, minute=0)
+    broken = iter([halfway])
+
+    def once(store, *args):
+        if next(broken, False):
+            raise sa.exc.OperationalError("stop", {}, Exception())
+        return expire(store, *args)
+
+    with shared_client(proxy) as client:
+        owner = {"X-API-Key": issue(client, uuid4().hex)["api_key"]}
+        put_event(client, owner, "가족 여행", at, window=period(midnight, 24))
+        busy = [{"number": 1, "same": "no", "busy": "yes"}]
+        asked = call("Reading", steering=False, mine="yes", minutes=60, events=busy)
+        api[1].extend([reads("도예 수업", starts=at), response(asked)])
+        body = _notice(_device(client, owner), f"{spoken(at)} 도예 수업")
+        (pid,) = submit(client, owner, body).raise_for_status().json()["proposal_ids"]
+        ends = (at + timedelta(minutes=50)).isoformat()
+        filled = contact(period(midnight + timedelta(days=1, hours=10)), ends_at=ends)
+        uri = f"/api/proposals/{pid}"
+        monkeypatch.setattr(BookingStore, "expire_proposal", once)
+        if halfway:
+            assert client.put(uri, headers=owner, json=filled).status_code == 503
+            review(client)
+        ready = client.put(uri, headers=owner, json=filled)
+        assert ready.status_code == 200, ready.text
+        (shown,) = offered(client, owner)
+        assert shown["proposal_id"] == ready.json()["proposal_id"] != pid
+        assert shown["message"].endswith("도예 수업이 가족 여행과 겹칠 수 있어요.")
+        assert len(api[0]) == 2
+
+
 def test_one_visit_keeps_one_offer_until_its_conflict_is_gone(proxy, live, api):
     """앞 제안의 회의보다 먼저 시작하는 일정이 또 겹쳤다. 옮길 예약은 하나이므로 또 알리지 않는다."""
     at = soon(3)
