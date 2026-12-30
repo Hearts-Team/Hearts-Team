@@ -351,11 +351,18 @@ def test_renamed_entry_cannot_be_confirmed_twice(proxy, kat, api, listed):
         assert len(kat.dials) == 1
 
 
-def test_an_offer_made_during_the_call_is_closed_once_it_is_booked(proxy, live, kat, api, listed):
-    """통화하는 동안 일정을 고치고 같은 문자가 또 왔다. 확정했다고 하면서 마감이 다가온다고 하지 않는다."""
-    _finish(api)
+@pytest.mark.parametrize("deadline", [False, True], ids=["reschedule", "new-booking"])
+def test_an_offer_made_during_the_call_is_closed_once_it_is_booked(
+    proxy, live, kat, api, listed, deadline
+):
+    """통화하는 동안 일정을 고치고 같은 문자가 또 왔다. 확정했다고 하면서 옛 시각이나 마감을 또 알리지 않는다."""
+    title = "건강검진" if deadline else "도예 수업"
     with shared_client(proxy) as client:
-        visit = Visit(client, "건강검진", deadline=True, single=True)
+        visit = Visit(client, title, deadline=deadline, single=True)
+        if deadline:
+            _finish(api)
+        else:
+            _move(api, visit.view["approval"]["allowed_windows"][0])
         visit.approve().raise_for_status()
         visit.dialled(kat)
         contact = visit.plan["inquiry"] | {"destination": "시험 공방 접수처"}
@@ -363,7 +370,7 @@ def test_an_offer_made_during_the_call_is_closed_once_it_is_booked(proxy, live, 
         client.put(visit.uri, headers=visit.owner, json=change).raise_for_status()
 
         def tell():
-            notice = _notice(visit.device, "건강검진")
+            notice = _notice(visit.device, title)
             return visit.post("/api/notifications", notice)["proposal_ids"]
 
         def shown():
