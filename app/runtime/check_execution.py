@@ -418,7 +418,7 @@ class CheckExecution:
         # 이미 접수한 통화의 보고 대기·조회 중 재시작했다면 종료 후 조회로만 이어 간다.
         phone = self.state.phone
         self.report_only = bool(
-            (self.grant.calendar or self.providers.wait_report)
+            (self.grant.calendar or (self.providers and self.providers.wait_report))
             and not self.state.calendar
             and phone.dispatch == "sent"
             and phone.evidence
