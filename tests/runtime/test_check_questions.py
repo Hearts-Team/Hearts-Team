@@ -76,10 +76,11 @@ def test_resume_selected_reference_only(name, changed):
             scene.scope, basis.proposal.proposal_id, basis.problem_ref, "accepted"
         )
         agent = await agent_for(selection)
-        other = scene.scope.model_copy(update={"assistant_id": uuid4()})
-        with pytest.raises(ResourceReadError):
-            await agent.run(scene.task.model_copy(update={"scope": other}), run_id=scene.run_id)
-        model.ainvoke.assert_not_awaited()
+        if not scene.target.event:
+            other = scene.scope.model_copy(update={"assistant_id": uuid4()})
+            with pytest.raises(ResourceReadError):
+                await agent.run(scene.task.model_copy(update={"scope": other}), run_id=scene.run_id)
+            model.ainvoke.assert_not_awaited()
         result = await agent.run(scene.task, run_id=scene.run_id)
         assert result.status == TaskStatus.WAITING_CLARIFICATION and not candidates
         question = await agent.pending_clarification(scene.run_id)
@@ -97,27 +98,29 @@ def test_resume_selected_reference_only(name, changed):
         assert repeat.status == TaskStatus.WAITING_CLARIFICATION
         assert await again.pending_clarification(scene.run_id) == question
         assert restored == selection
-        with pytest.raises(ValueError):
-            CheckQuestionInput(question="누락", candidate_refs=["choice_1"]).prepare(restored)
-        with pytest.raises(ValueError):
-            restored.answered(ClarificationAnswer(question_id=question.question_id, text="opt_2"))
-
         answer = ClarificationAnswer(question_id=question.question_id, option_id="opt_2")
         selected = restored.answered(answer)
         assert selected.account == scene.account
-        with pytest.raises(ResourceReadError):
-            await tools_for(
-                scene,
-                candidates,
-                selection=selected,
-                accepted_basis=basis.model_copy(update={"basis_revision": "changed"}),
-            )
         if changed:
             event = scene.target.event
             resources.events[scene.account.account_id, event.event_id] = event.model_copy(
                 update={"revision": "changed"}
             )
         elif not scene.target.event:
+            # 계정과 일정이 공통으로 거부하는 입력은 계정 선택에서 한 번 확인한다.
+            with pytest.raises(ValueError):
+                CheckQuestionInput(question="누락", candidate_refs=["choice_1"]).prepare(restored)
+            with pytest.raises(ValueError):
+                restored.answered(
+                    ClarificationAnswer(question_id=question.question_id, text="opt_2")
+                )
+            with pytest.raises(ResourceReadError):
+                await tools_for(
+                    scene,
+                    candidates,
+                    selection=selected,
+                    accepted_basis=basis.model_copy(update={"basis_revision": "changed"}),
+                )
             resources.revoked.add(scene.account.account_id)
             with pytest.raises(ResourceReadError):
                 await agent_for(selected)

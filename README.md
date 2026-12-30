@@ -36,10 +36,11 @@ docker compose up --build api
 - [담당 영역과 디렉터리](docs/architecture.md)
 - [새 도구 만들기 · 공통 Tool 실행 프레임워크](docs/tool-framework.md)
 - [내 활동 조회·삭제와 개발자 진단 로그](docs/run-logging.md) · [키별 모델 사용량](docs/run-logging.md#키별-모델-사용량)
-- [모바일 탐색 v1 · 서버 설정과 앱 연동 예시](docs/mobile-use.md)
+- [모바일 탐색 v1 · 서버 설정과 앱 연동 예시](docs/mobile-use.md) · [Android 배민 담기 목표](docs/intent/android-mobile-use.md)와 [명세](docs/spec/SPEC-android-mobile-use.md)
 - [공공 API 134개 · 도구 검색과 Titan 임베딩](docs/public-api-catalog.md)
 - [공통 데이터와 인터페이스 설계 범위](docs/interfaces.md)
 - [새 업무에 기존 도구와 승인 규격 재사용하기](docs/reusable-actions.md)
+- [기존 Agent Loop로 매장 예약하기 · Android 1.5 채팅과 Hearts 일정](docs/date-course.md)
 - [개인 일정과 알림으로 예약 시간 문의하기](docs/notification-contracts.md)
 - [문자 알림과 예약처 시범 연결](docs/booking-pilot.md)
 - [실제 주문과 Google 조회](tools/real_order/README.md) · [확정한 의도](docs/intent/real-e2e.md) · [전체 통과 기준](docs/spec/capability-map.md) — Android QA와 내 PC만 사용합니다. [발표용 시연](tools/phone_lab/README.md#제안함-실험)에 실제 계정을 넣지 마세요.
@@ -49,6 +50,7 @@ docker compose up --build api
 - [개인정보 처리 현황 · 저장, 전송, 삭제와 개인정보위 안내서 기준](docs/privacy.md)
 - 보안 설계안 v0.4 · [승인 모드와 운영 기준](docs/security-v0.4.md) · [LLM Gateway와 WebSocket 인계](docs/security-gateway-handoff.md) · [검증과 적용 조건](docs/security-validation.md)
 - [Python 개발 환경, 테스트, 브랜치 사용법](docs/development.md)
+- [기능별 병목과 배포 전후 변화, 주간 개발 보고](docs/team-metrics.md)
 - [이슈별로 제품 결과·개발 도구 사용량·사람의 공수 기록하기](docs/work-log.md)
 - [Runtime 모델 비교 · Terra, Luna, Nova 2 Lite](docs/runtime-benchmark.md)
 
