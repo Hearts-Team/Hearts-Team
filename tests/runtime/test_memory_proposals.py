@@ -368,6 +368,26 @@ def test_only_an_active_venue_ledger_lifts_the_daily_check_limit(lab, chat_only,
     asyncio.run(scenario())
 
 
+@pytest.mark.runtime_db
+def test_expired_venue_ledger_cannot_lift_the_limit_before_cleanup(reopen, lab):
+    async def scenario():
+        async with reopen() as storage, lab(storage=storage) as one:
+            book = Book(storage, one.scope)
+            await book.seed(FixtureRequest(request_id=uuid4()), NOW)
+            await one.remember(said("아침에 책 읽는 걸 좋아해"))
+            await one.service._save(ProposalRecord(scope=one.scope, day=NOW.date(), count=24))
+            async with storage.store.conn.connection() as conn:
+                result = await conn.execute(
+                    "UPDATE store SET expires_at=now() WHERE prefix=%s AND key=%s",
+                    (VENUES[0], book.key),
+                )
+                assert result.rowcount == 1
+            assert await one.service.page(one.scope) == ((False, ()), None)
+            assert not one.model.sent
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("venue", [False, True])
 def test_a_failed_check_waits_ten_minutes_without_logging_the_words(lab, caplog, venue):
     async def scenario():
