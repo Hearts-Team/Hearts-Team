@@ -360,6 +360,7 @@ CONTACT = "예약처에 확인해 주세요."
         # 통화가 끊겼어도 확정했다고 보고했으면 예약됐을 수 있다.
         (FIRST, None, "FAILED", CONTACT),
         (FIRST, None, "CANCELED", CONTACT),
+        (FIRST, None, "NO_ANSWER", CONTACT),
         (REFUSED, None, "FAILED", "확인하지 못했어요."),
     ],
     ids=[
@@ -369,6 +370,7 @@ CONTACT = "예약처에 확인해 주세요."
         "never-confirmed",
         "failed",
         "canceled",
+        "no-answer",
         "failed-unconfirmed",
     ],
 )
@@ -412,6 +414,81 @@ def test_contradicting_or_cut_off_calls_are_never_told_as_done(first, later, sta
     assert result.booking.outcome == "UNKNOWN" and not result.resolve
     assert result.booking.summary.endswith(phrase)
     assert not case.fake.dials
+
+
+@pytest.mark.parametrize(
+    "status,reached",
+    [("NO_ANSWER", False), ("BUSY", False), ("REJECTED", False), ("FAILED", True)],
+)
+@pytest.mark.parametrize(
+    "name,inquiry,undone",
+    [
+        ("dental", False, "예약을 옮기지 못했어요."),
+        ("checkup", False, "예약하지 못했어요."),
+        ("dental", True, "가능한 시간을 묻지 못했어요."),
+    ],
+)
+def test_unanswered_call_is_told_apart_from_a_cut_off_one(status, reached, name, inquiry, undone):
+    state, action = approved(name=name, inquiry=inquiry)
+    case = Confirmation(name, inquiry=inquiry)
+    case.action = action
+    phone = KatBookingPhone(
+        case.service,
+        action.scope,
+        case.scene.resources,
+        inquiry_numbers=frozenset({NUMBER}),
+        now=case.scene.now,
+    )
+
+    async def scenario():
+        async with case.dialled():
+            case.fake.state = status
+            return CallEvidence.from_result(action, await phone.recover(action))
+
+    evidence = asyncio.run(asyncio.wait_for(scenario(), 10))
+    assert evidence.report == ("pending" if reached else "final")
+    called = state.execution.phone.model_copy(
+        update={"evidence": evidence, "outcome": evidence.tool_outcome()}
+    )
+    state.execution = state.execution.model_copy(update={"phone": called})
+    result = project_result(state, TaskStatus.COMPLETED)
+    assert result.result.status == TaskStatus.FAILED and not result.resolve
+    assert result.booking.outcome == "UNKNOWN" and result.booking.confirmed_start is None
+    if reached:
+        # 끊기기 전에 예약됐을 수 있다. 그대로라고 하지 않는다.
+        assert result.booking.summary == "예약 처리 결과를 확인하지 못했어요."
+    else:
+        assert result.booking.summary == (
+            f"상대가 전화를 받지 않았거나 통화 중이어서 {undone} "
+            "자동으로 다시 걸지 않으니 필요하면 직접 연락해 주세요."
+        )
+    assert not case.fake.dials
+
+
+def test_reported_answer_is_never_told_as_an_unreached_call():
+    """답을 보고받았으면 말을 나눈 것이다. 통화 상태가 받지 않음이어도 묻지 못했다고 하지 않는다."""
+    case = Confirmation(inquiry=True)
+    phone = KatBookingPhone(
+        case.service,
+        case.action.scope,
+        case.scene.resources,
+        inquiry_numbers=frozenset({NUMBER}),
+        now=case.scene.now,
+    )
+    answer = {
+        "operationId": str(case.action.operation_id),
+        "outcome": "ANSWERED",
+        "alternatives": [case.start.isoformat()],
+    }
+
+    async def scenario():
+        async with case.dialled() as (_, send):
+            assert await send(answer) == 200
+            case.fake.state = "NO_ANSWER"
+            return CallEvidence.from_result(case.action, await phone.recover(case.action))
+
+    evidence = asyncio.run(asyncio.wait_for(scenario(), 10))
+    assert (evidence.report, evidence.effect) == ("pending", "unknown")
 
 
 def test_contradiction_that_could_not_be_saved_is_asked_again(monkeypatch):

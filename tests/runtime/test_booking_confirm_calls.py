@@ -500,10 +500,16 @@ def test_entry_edited_during_the_call_is_left_alone(proxy, kat, api, listed):
 
 
 @pytest.mark.parametrize(
-    "state,deadline", [("COMPLETED", False), ("NO_ANSWER", False), ("COMPLETED", True)]
+    "state,deadline,told",
+    [
+        ("COMPLETED", False, "예약 처리 결과를 확인하지 못했어요."),
+        ("COMPLETED", True, "예약 처리 결과를 확인하지 못했어요."),
+        ("NO_ANSWER", False, "상대가 전화를 받지 않았거나 통화 중이어서 예약을 옮기지 못했어요."),
+        ("BUSY", True, "상대가 전화를 받지 않았거나 통화 중이어서 예약하지 못했어요."),
+    ],
 )
-def test_call_without_a_report_ends_as_unknown(
-    proxy, live, kat, api, listed, monkeypatch, state, deadline
+def test_call_without_a_report_is_told_as_unknown_or_not_reached(
+    proxy, live, kat, api, listed, monkeypatch, state, deadline, told
 ):
     sink = live[0]
     monkeypatch.setattr(phone, "RESULT_GRACE_SECONDS", 0.1)
@@ -516,7 +522,7 @@ def test_call_without_a_report_ends_as_unknown(
         kat.state = state
         done = visit.outcome("UNKNOWN")
         assert done["status"] == "failed"
-        assert done["message"] == "예약 처리 결과를 확인하지 못했어요."
+        assert done["message"].startswith(told)
         # 보고가 끝내 없어도 결과 알림은 한 번 간다.
         client.portal.call(until, lambda: ("result", visit.path[10:]) in sink.messages)
         assert done["result_version"] == 1

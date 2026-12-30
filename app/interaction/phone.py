@@ -54,7 +54,9 @@ from app.integration.connectors.kat import (
 
 logger = logging.getLogger(__name__)
 INTERRUPTED = {"CANCELED", "FAILED"}
-FINAL = {"COMPLETED", "NO_ANSWER", "BUSY", "REJECTED"} | INTERRUPTED
+# 상대와 말하지 못하고 끝난 통화. INTERRUPTED는 끊기기 전에 처리됐을 수 있어 여기에 넣지 않는다.
+UNREACHED = {"NO_ANSWER", "BUSY", "REJECTED"}
+FINAL = {"COMPLETED"} | UNREACHED | INTERRUPTED
 POLL_SECONDS = 2.5
 RESULT_GRACE_SECONDS = 5
 CALL_WAIT_SECONDS = MAX_SECONDS + 120  # 발신 설정, 연결 대기 및 상태 조회 여유
