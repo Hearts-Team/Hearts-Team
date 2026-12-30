@@ -717,7 +717,8 @@ CARD = "치즈버거 · 단품 · "
     (
         "주문하기|12,900원 · 배달 주문하기|주문하기 버튼|주문하기 (총 1개)|주문합니다|지금 주문하고 할인받기|결제하기|"
         "결제수단|바로구매|예약하기|가입하기|로그인|전체 삭제|장바구니 비우기|보내기|전화 걸기|공유|찜하기|약관 동의|"
-        "알림 받기|리뷰 작성|Order now|Place order|Checkout|Pay ₩12,900|Buy now|Add to favorites|Sign in|Delete|"
+        "알림 받기|리뷰 작성|Order now|Place order|Checkout|Pay ₩12,900|Buy now|Add to favorites|Add to favorite|Favorite|Favourite button|"
+        "Sign in|Delete|"
         "Clear cart|예약주문|선물"
     ).split("|")
     + [
@@ -740,7 +741,7 @@ def test_controls_with_an_outside_effect_are_never_sent(phone, label):
     [SHOP]
     + (
         "상세 보기|주문 많은 순|구매 후기|저장한 가게|최소주문 금액|닫기|취소|뒤로 가기|Order history|"
-        "Minimum order ₩10,000|Gifting"
+        "Minimum order ₩10,000|Gifting|Customer favorite"
     ).split("|")
     + [
         CARD + note

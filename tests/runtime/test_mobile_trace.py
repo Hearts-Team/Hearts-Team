@@ -22,14 +22,14 @@ def item(key, label, role="text", context=None):
     return dict(id=key, label=label, role=role, context=context, actions=actions)
 
 
-def answer(op, number="", message=""):
+def answer(op, number="", message="", direction=""):
     return response(
         call(
             "Choice",
             goal_status="met" if op == "done" else "pending",
             op=op,
             target=number,
-            direction="",
+            direction=direction,
             text="",
             message=message,
         )
@@ -129,6 +129,39 @@ def test_trace_links_one_run_without_screen_text(lab, capsys):
     assert calls == [e["call"] for e in by["llm"] if e["run"] == run[:8]]
     assert len({e["run"] for e in log if e["stage"] not in ("route", "start", "llm")}) == 1
     assert len(sent) == 4
+
+
+def test_screen_text_in_the_number_or_direction_is_not_printed(lab, capsys):
+    """모델이 번호나 방향 자리에 화면 글을 적어도 원문 대신 잘못된 값이라는 표시만 남긴다."""
+    client, key, _, replies = lab
+    offer = dict(
+        version=1,
+        platform="android",
+        session_id=str(uuid4()),
+        capabilities=["elements", "tap", "scroll"],
+        allowed_apps=["app.example.market"],
+    )
+    headers = key | {"X-Mobile-Token": str(uuid4())}
+    body = dict(message=GOAL, request_id=str(uuid4()), mobile=offer)
+    run = client.post("/api/runs", headers=headers, json=body).raise_for_status().json()["run_id"]
+    replies += [
+        answer("tap", "1 (비밀주소)"),
+        answer("scroll", direction="비밀주소 쪽으로"),
+        answer("scroll", direction="down"),
+    ]
+    screen = dict(app_key="app.example.market", screen_rev=1, elements=[item("a", "비밀주소")])
+    data = dict(
+        kind="observe", turn_id=1, intent_rev=1, session_id=offer["session_id"], screen=screen
+    )
+    client.post(f"/api/runs/{run}/mobile", headers=headers, json=data).raise_for_status()
+    text = capsys.readouterr().out
+    assert "비밀" not in text
+    log = [json.loads(line) for line in text.splitlines() if line.startswith('{"t"')]
+    assert [(e["number"], e["direction"]) for e in log if e["stage"] == "choice"] == [
+        ("invalid", None),
+        (None, "invalid"),
+        (None, "down"),
+    ]
 
 
 def test_compare_separates_missing_text_from_removed_actions():

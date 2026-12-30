@@ -138,7 +138,7 @@ class Trace:
             cart_verified=data.get("cart_verified", False),
             words=self.places(elements),
         )
-        target = picked.get("target") or ""
+        target, direction = picked.get("target") or "", picked.get("direction")
         item = (
             elements[int(target) - 1]
             if target.isdecimal() and 0 < int(target) <= len(elements)
@@ -151,8 +151,11 @@ class Trace:
             blocks=blocks,
             goal_status=picked.get("goal_status"),
             op=picked.get("op"),
-            number=target or None,
-            direction=picked.get("direction") or None,
+            # 모델이 번호나 방향 자리에 화면 글을 적을 수 있다. 약속한 값만 그대로 출력한다.
+            number=target if item else ("invalid" if target else None),
+            direction=direction
+            if direction in ("up", "down")
+            else ("invalid" if direction else None),
             label=self.named(item.get("label")),
             context=self.named(item.get("context")),
             message=self.named(picked.get("message")),

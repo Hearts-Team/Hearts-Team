@@ -29,7 +29,9 @@ _WORDS = (
     r"log ?(?:in|out)|register|join|book|reserve|send|share|post|publish|submit|delete|remove|erase|discard|"
     r"(?:clear|empty|reset|replace)(?= ?(?:all|everything|items?|cart|basket|your|the|my|them|it)(?![a-z])|$)|"
     r"install|uninstall|download|update|agree|accept|allow|approve|authori[sz]e|consent|transfer|donate|"
-    r"withdraw|deposit|renew|call|save|follow|gift|refund|notify|favou?rites|wish ?list"
+    r"withdraw|deposit|renew|call|save|follow|gift|refund|notify|wish ?list|"
+    # 상품 칸의 "Customer favorite"은 설명일 뿐이다.
+    r"favou?rites|add to favou?rite|(?<!.)(?:un)?favou?rite(?= ?button|$)"
 )
 _WORD = re.compile(rf"(?<![a-z])(?:{_WORDS})(?![a-z])", re.I)
 _HARMLESS = re.compile(
