@@ -5,6 +5,7 @@ import hmac
 import os
 import secrets
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
@@ -52,7 +53,12 @@ def _pilot_numbers() -> set[str] | None:
     allowed = os.environ.get("HEARTS_BOOKING_INQUIRY_NUMBERS")
     if allowed is None:
         return None
-    return {part.strip() for part in allowed.split(",") if part.strip()}
+    numbers = set()
+    for part in allowed.split(","):
+        # 확정 목록처럼 하이픈은 있어도 된다. 전화할 수 없는 번호는 어차피 맞는 곳이 없어 건너뛴다.
+        with suppress(ValueError):
+            numbers.add(normalize(part))
+    return numbers
 
 
 def allowed_destination(number: str, *, required: bool = False) -> bool:
