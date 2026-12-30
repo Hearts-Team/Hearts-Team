@@ -2,14 +2,14 @@
 
 ## 브랜치
 
-저장소를 복제한 뒤 최신 dev에서 담당 작업을 시작합니다. 예시는 실행 엔진 작업입니다.
+최신 `dev`에서 사용자 요청별로 분기합니다. 예시는 면접 일정 변경입니다.
 
 ```bash
 git clone https://github.com/Hearts-Team/Hearts-Team.git
 cd Hearts-Team
 git switch dev
 git pull --ff-only
-git switch -c feature/runtime
+git switch -c feature/reschedule-interview
 ```
 
 처음 한 번 `gh auth login`으로 GitHub에 로그인하고, 쓰는 에이전트에서 이 저장소의 hook을 허용합니다. 세션을 시작하거나 대화가 압축될 때 나에게 온 PR 요청을 에이전트에게 보여주는 hook입니다.
@@ -18,7 +18,9 @@ git switch -c feature/runtime
 - **Codex:** 저장소 폴더를 신뢰하고 `/hooks`에서 hook을 승인합니다. 승인하기 전에는 실행되지 않습니다.
 - **omp:** 저장소 루트에서 실행합니다.
 
-각 담당자는 `feature/interaction`, `feature/integration`, `feature/memory`, `feature/proactivity`, `feature/runtime` 중 자기 영역에 맞는 이름을 사용합니다. 작업 브랜치에서 dev로 PR을 열고 통합한 뒤 dev에서 main으로 반영합니다.
+신뢰하기 전에 저장소의 설정과 실행할 명령을 검토합니다. 루트에서 시작하면 Claude Code는 `CLAUDE.md`를 통해, Codex와 omp는 `AGENTS.md`에서 [작업 규칙](../AGENTS.md)을 읽습니다. Skill 목록에 없어도 규칙의 링크로 절차를 엽니다. PR 알림은 별개입니다. `uv`와 인증한 `gh`가 필요합니다. hook을 쓸 수 없으면 루트에서 `uv run --no-project python -m tools.pr_inbox`를 실행합니다. 조회 실패는 요청이 없다는 뜻이 아닙니다.
+
+앱에서 시작하면 [클라이언트 작업 규칙](https://github.com/Hearts-Team/hearts-client/blob/dev/AGENTS.md)도 확인합니다. 각 저장소에서 `gh pr list --base dev`로 겹치는 작업을 찾습니다. 작업 브랜치에서 `dev`로 PR을 열고 통합한 뒤 `dev`에서 `main`으로 반영합니다. 머지 절차는 각 저장소의 규칙을 따릅니다.
 
 ## Python으로 실행
 
