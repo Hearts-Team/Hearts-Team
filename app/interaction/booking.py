@@ -88,6 +88,7 @@ _REVIEW_ERRORS = (
 )
 # 알림을 읽고 판단하는 동안 앱이 응답을 기다린다. 넘으면 저장한 내용으로 뒤에서 판단한다.
 _JUDGE_TIMEOUT = 25
+_CHANGED = "제안이 만료되었거나 원본이 변경되었습니다."
 _DEMO_SOURCE = "hearts-android-v1.demo"
 
 
@@ -541,17 +542,26 @@ class Booking:
             if receipt.periods.windows:
                 if not await self._resources(owner, row, receipt).current():
                     return False
-            elif row.conflict_event_id:
-                # 겹친 일정을 그사이 옮기거나 지웠으면 더 알리지 않는다.
-                item = await Agenda(self.storage.store, owner).get(UUID(row.conflict_event_id))
-                if str(item.revision) != row.conflict_revision:
-                    return False
+            elif not await self._still_clashing(owner, row):
+                return False
             evidence = await self.proposals.inspect(owner, proposal_id)
             return evidence.state == "active" and evidence.hold_state == "clear"
         except ResourceReadError as exc:
             if exc.code in ("not_found", "revoked"):
                 return False
             raise
+
+    async def _still_clashing(self, owner: Scope, row) -> bool:
+        """제안에 적은 겹친 일정을 그사이 고치거나 지우지 않았는가. 마감에는 겹친 일정이 없다."""
+        if not row.conflict_event_id:
+            return True
+        try:
+            item = await Agenda(self.storage.store, owner).get(UUID(row.conflict_event_id))
+        except ResourceReadError as exc:
+            if exc.code == "not_found":
+                return False
+            raise
+        return str(item.revision) == row.conflict_revision
 
     async def _close_stale(self, owner: Scope, about: Receipt) -> None:
         """일정이 바뀌어 숨은 제안을 닫는다. 남겨 두면 답할 수 없으면서 같은 일의 다음 문자까지 막는다.
@@ -668,7 +678,7 @@ class Booking:
         """사용자가 확인한 문의처로 본인 일정을 등록하고, 문의할 수 있는 새 제안으로 바꾼다.
 
         새 제안은 앞의 제안과 같은 일로 이어진다. 유효하거나 맡긴 동안에는 다른 문자가 알려도 또 제안하지
-        않는다.
+        않는다. 답하지 않은 채 첫 희망 시간이 지났으면 남은 시간이나 고친 내용으로 다시 등록할 수 있다.
         """
         row, receipt = await self._row(owner, proposal_id)
         facts = _told(row, receipt)
@@ -676,14 +686,20 @@ class Booking:
             raise HTTPException(409, "이미 문의처가 있는 제안입니다.")
         digest = hashlib.sha256(body.model_dump_json().encode()).hexdigest()
         async with self._locks.setdefault(owner, asyncio.Lock()):
-            saved = await asyncio.to_thread(self.store.receive, owner, proposal_id)
+            source, saved = await self._registration(owner, proposal_id)
             if not saved:
-                if not await self.current(owner, proposal_id):
-                    raise HTTPException(409, "제안이 만료되었거나 원본이 변경되었습니다.")
+                row, receipt = await self._row(owner, source)
+                if receipt.periods.windows:
+                    # 답 없이 끝난 제안에서 이어 간다. 기한 대신 겹친 일정을 보고, 예약은 등록할 때 확인한다.
+                    valid = await self._still_clashing(owner, row)
+                else:
+                    valid = await self.current(owner, source)
+                if not valid:
+                    raise HTTPException(409, _CHANGED)
                 async with Agenda.edit(self.storage.store, owner) as agenda:
-                    new = await self._enroll(agenda, proposal_id, receipt, facts, body, digest)
+                    new = await self._enroll(agenda, source, receipt, facts, body, digest)
                 self.storage.evidence_changed(owner)
-                saved = await asyncio.to_thread(self.store.receive, owner, proposal_id, (new,))
+                saved = await asyncio.to_thread(self.store.receive, owner, source, (new,))
             (saved,) = saved
             if saved.digest != digest:
                 raise HTTPException(409, "이미 다른 문의처를 등록했습니다.")
@@ -695,6 +711,20 @@ class Booking:
                 # 끝나는 시각을 알고 보니 겹치지 않는다. 나중에 정말 겹치면 다시 알린다.
                 raise HTTPException(409, "겹치지 않아 더 도울 일이 없습니다.")
         return await self.proposals.get_proposal(owner, rows[0].proposal_id)
+
+    async def _registration(self, owner: Scope, source: UUID) -> tuple[UUID, list[Receipt]]:
+        """이 제안에 문의처를 더한 마지막 접수. 그것으로 만든 제안도 답 없이 끝났으면 거기에 새로 더한다."""
+        saved = await asyncio.to_thread(self.store.receive, owner, source)
+        while saved:
+            rows = await asyncio.to_thread(self.store.sources, owner, (saved[0].event_id,))
+            if not rows:
+                break
+            made = rows[0].proposal_id
+            following = await asyncio.to_thread(self.store.receive, owner, made)
+            if not following and not await self.proposals.lapsed(owner, made):
+                break
+            source, saved = made, following
+        return source, saved
 
     @staticmethod
     async def _enroll(
@@ -709,6 +739,9 @@ class Booking:
         if facts.deadline and body.inquiry.windows[-1].end > facts.deadline:
             raise HTTPException(422, "마감 전의 희망 시간을 등록하세요.")
         item = await _registered(agenda, facts)
+        # 앞서 등록한 예약을 사용자가 옮기거나 지웠으면 옛 시각으로 되살리지 않는다.
+        if receipt.periods.windows and (item is None or item.event_id != receipt.calendar_id):
+            raise HTTPException(409, _CHANGED)
         event_id = item.event_id if item else uuid5(proposal_id, "agenda")
         window, start = item.window if item else None, facts.starts_at
         if start and window is None:
