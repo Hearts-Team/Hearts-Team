@@ -1117,6 +1117,11 @@ def test_a_visit_written_again_under_another_name_is_still_offered(
         assert again.json()["proposal_ids"] == ([] if kept else [shown["proposal_id"]])
         assert (shown["proposal_id"] == pid) is bool(kept)
         assert shown["inquiry_needed"]["ends_at"] is False and api[1] == []
+        # 문의처는 다시 적은 그 일정에 저장한다.
+        filled = contact(period(at + timedelta(hours=5)))
+        ready = client.put(f"/api/proposals/{shown['proposal_id']}", headers=owner, json=filled)
+        assert ready.status_code == 200, ready.text
+        assert set(plans(client, owner)) == {"팀 회의", written}
 
 
 def test_a_plan_with_another_name_can_be_asked_again(proxy, live, api, monkeypatch):

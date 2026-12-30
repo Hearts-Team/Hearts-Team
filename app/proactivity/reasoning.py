@@ -476,8 +476,9 @@ class Proposals:
                 # 겹치는지 묻지 못했을 뿐이다. 알릴 것이 없는 것과 다르다.
                 raise Unanswered
             return None
-        if decision.own:
-            # 문자마다 부르는 이름이 달라도 한 예약으로 잇게, 사용자가 적어 둔 이름으로 제안한다.
+        if decision.own and decision.overlaps:
+            # 문자마다 부르는 이름이 달라도 한 예약으로 잇게, 사용자가 적어 둔 이름으로 제안한다. 마감만 알릴
+            # 때는 글의 이름을 쓴다. 서류 마감을 "병원 방문이 19시까지예요"라고 하면 틀린 말이다.
             facts = facts.model_copy(update={"subject": decision.own[:MAX_TITLE]})
         return await self._offer(event, facts, decision)
 

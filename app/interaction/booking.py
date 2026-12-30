@@ -229,7 +229,10 @@ async def _registered(
 
 
 async def _plan(agenda: Agenda, receipt: Receipt, facts: NotificationFacts) -> AgendaEntry | None:
-    """제안할 때 찾아 둔 본인 일정. 그사이 옮기거나 지웠으면 같은 이름과 시각으로 다시 적은 것을 찾는다."""
+    """제안할 때 찾아 둔 본인 일정. 그사이 옮기거나 지웠으면 같은 이름과 시각으로 다시 적은 것을 찾는다.
+
+    일정의 이름(facts)으로 제안했어도, 문자가 부른 이름으로 다시 적었을 수 있어 그 이름으로도 찾는다.
+    """
     if receipt.calendar_id != receipt.event_id:
         try:
             item = await agenda.get(receipt.calendar_id)
@@ -239,7 +242,10 @@ async def _plan(agenda: Agenda, receipt: Receipt, facts: NotificationFacts) -> A
         else:
             if item.window and item.window.start == facts.starts_at:
                 return item
-    return await _registered(agenda, facts)
+    item, read = await _registered(agenda, facts), receipt.periods.facts
+    if item or read is None or read.subject == facts.subject:
+        return item
+    return await _registered(agenda, facts.model_copy(update={"subject": read.subject}))
 
 
 async def _moved_by_user(agenda: Agenda, receipt: Receipt, facts: NotificationFacts) -> bool:
@@ -610,11 +616,13 @@ class Booking:
                 continue
             close = self.store.expire_proposal
             # 본인이 예약을 옮기거나 지운 뒤 같은 시각의 안내가 늦게 오면 해결한 일로 닫는다. 다른 알림이 왔을
-            # 때는 만료만 시킨다. 잠깐 옮긴 것이면 되돌린 뒤의 안내에서 다시 도와야 한다. 문의처를 더해
-            # 이어진 제안이 있으면 전화로 옮긴 것일 수 있어, 해결됐는지는 그 제안에서 정한다.
+            # 때는 만료만 시킨다. 잠깐 옮긴 것이면 되돌린 뒤의 안내에서 다시 도와야 한다. 안내한 예약이 그
+            # 시각에 적혀 있을 때도 이름만 바꿔 다시 적은 것일 수 있어 만료만 시킨다. 문의처를 더해 이어진
+            # 제안이 있으면 전화로 옮긴 것일 수 있어, 해결됐는지는 그 제안에서 정한다.
             facts = basis.source.facts
             if told and facts.starts_at == told and basis.state != "superseded":
-                if await _moved_by_user(agenda, receipt, facts):
+                moved = await _moved_by_user(agenda, receipt, facts)
+                if moved and await _registered(agenda, about.periods.facts) is None:
                     close = self.store.resolve_proposal
             await asyncio.to_thread(close, owner, number)
 
