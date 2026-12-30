@@ -37,6 +37,7 @@ docker compose up --build api
 - [새 도구 만들기 · 공통 Tool 실행 프레임워크](docs/tool-framework.md)
 - [내 활동 조회·삭제와 개발자 진단 로그](docs/run-logging.md) · [키별 모델 사용량](docs/run-logging.md#키별-모델-사용량)
 - [모바일 탐색 v1 · 서버 설정과 앱 연동 예시](docs/mobile-use.md) · [Android 배민 담기 목표](docs/intent/android-mobile-use.md)와 [명세](docs/spec/SPEC-android-mobile-use.md)
+- [에이전트의 한 번의 판단 검증](docs/agent-use-validation.md) · [Mobile Use 실기기 확인](docs/mobile-use-v2.md) · [Browser Use 공개 웹 확인](docs/browser-use-v2.md)
 - [공공 API 134개 · 도구 검색과 Titan 임베딩](docs/public-api-catalog.md)
 - [공통 데이터와 인터페이스 설계 범위](docs/interfaces.md)
 - [채팅에 사진과 파일 첨부하기](docs/interfaces.md#채팅-첨부)
