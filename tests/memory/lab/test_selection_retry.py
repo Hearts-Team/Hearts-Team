@@ -1,13 +1,15 @@
-"""예산 예약 뒤와 429 재시도 직전에 남은 기억으로 Selection 전송 여부를 다시 정한다."""
+"""자리 대기와 예산 예약 뒤 남은 기억을 다시 확인한다. 429는 추가 전송을 허용하지 않는다."""
 
 import asyncio
 from copy import copy
 from uuid import uuid4
 
 import pytest
+from botocore.exceptions import ClientError
 from langchain_core.messages import AIMessage
 
-from app.core import bedrock_limiter, throttling
+from app.core import bedrock_limiter
+from app.core.bedrock_limiter import verify_evidence
 from app.core.config import ModelRoutes
 from app.core.quota import QuotaManager
 from app.core.usage import UsageTracker, using
@@ -20,6 +22,7 @@ from tests.memory.lab.test_mc26 import END, TICK, requests
 from tests.memory.lab.test_mc27 import Store, X, Y, seed
 from tests.memory.lab.test_memory_transmission import Limited
 from tests.memory.test_conversation import BUSY, Script, scope, task_for
+from tests.runtime.run_helpers import until
 from tests.runtime.test_gateway import balances
 from tests.runtime.test_gateway import ledger as ledger
 
@@ -40,11 +43,11 @@ class PickFourth(Limited):
     [
         ("reserved", (), False, ()),
         ("reserved", (2, 4), False, (2, 4)),
-        ("retry", (), False, ()),
-        ("retry", (2, 4), False, (2, 4)),  # 본인 기억 4000자
-        ("retry", (1, 2, 4), True, (4,)),  # 4001자면 고른 것만 남는다.
-        ("retry", (2, 4, 5), True, (2, 4)),  # 5번은 다른 사람의 기억이다.
-        ("retry", None, False, None),  # 조회 실패는 빈 목록이 아니다.
+        ("queue", (), False, ()),
+        ("queue", (2, 4), False, (2, 4)),  # 본인 기억 4000자
+        ("queue", (1, 2, 4), True, (4,)),  # 4001자면 고른 것만 남는다.
+        ("queue", (2, 4, 5), True, (2, 4)),  # 5번은 다른 사람의 기억이다.
+        ("queue", None, False, None),  # 조회 실패는 빈 목록이 아니다.
     ],
 )
 def test_selection_rechecks_before_sending(ledger, monkeypatch, phase, live, send, kept):
@@ -59,11 +62,10 @@ def test_selection_rechecks_before_sending(ledger, monkeypatch, phase, live, sen
         ]
         saved = await seed(store, owner, *records)
         keys = list(await saved.load())
-        retry = phase == "retry"
-        script = PickFourth(seen=[], full=[], errors=[copy(BUSY)] if retry else [])
+        script = PickFourth(seen=[], full=[])
         tracker = UsageTracker(routes=ModelRoutes.load("mock"))
 
-        async def change(*args, **kwargs):
+        async def change():
             if live is None:
                 load = MemoryStore.load_active
 
@@ -76,12 +78,10 @@ def test_selection_rechecks_before_sending(ledger, monkeypatch, phase, live, sen
             else:
                 await saved.forget([key for i, key in enumerate(keys, 1) if i not in live])
 
-        # 실제 제한기와 SQLite 정산을 거치되 재시도 시각까지 기다리지는 않는다.
-        bedrock_limiter.shared_limiter().interval = 0
-        monkeypatch.setattr(bedrock_limiter, "BEDROCK_THROTTLE_DELAYS", (0,))
-        if retry:
-            monkeypatch.setattr(throttling, "defer_retry", change)
-        else:
+        limiter = bedrock_limiter.shared_limiter()
+        limiter.interval = 0
+        monkeypatch.setattr(bedrock_limiter, "BEDROCK_CONCURRENCY", 1)
+        if phase == "reserved":
             reserve = QuotaManager.reserve
 
             async def after_reservation(*args, **kwargs):
@@ -93,25 +93,58 @@ def test_selection_rechecks_before_sending(ledger, monkeypatch, phase, live, sen
             monkeypatch.setattr(QuotaManager, "reserve", after_reservation)
 
         with using(tracker):
-            request = use_memory(
-                task_for(owner, "저녁 추천"), uuid4(), script, store, note="", throttle_delays=(1,)
-            )
+            async with limiter.request("other"):
+                request = asyncio.create_task(
+                    use_memory(
+                        task_for(owner, "저녁 추천"),
+                        uuid4(),
+                        script,
+                        store,
+                        note="",
+                        throttle_delays=(1,),
+                    )
+                )
+                await until(lambda: limiter._pending)
+                assert not script.seen and not limiter._pending[0].retry
+                if phase == "queue":
+                    await change()
             if live is None:
                 with pytest.raises(MemoryChanged):
                     await request
             else:
                 assert (await request).context.memories == [records[i - 1] for i in kept]
 
-        expected = [[(i, m.text) for i, m in enumerate(records, 1)]] if retry else []
+        expected = []
         if send:
             assert live is not None
             expected.append([(i, records[i - 1].text) for i in live])
         assert requests(script) == {"Selection": expected, "Extraction": []}
-        assert tracker.memory_calls == int(retry)
-        assert tracker.retries == int(send)
-        # 전송 전 취소와 429는 0원이다. 사용량을 알 수 없는 성공만 예약액을 유지한다.
+        assert tracker.memory_calls == int(send)
+        assert tracker.retries == 0
+        # 전송 전에 폐기한 요청은 예약을 풀고, 사용량을 알 수 없는 성공은 예약액을 유지한다.
         amounts = balances(ledger).values()
         assert max(amounts) > 0 if send else all(amount == 0 for amount in amounts)
+
+    asyncio.run(scenario())
+
+
+def test_throttled_selection_keeps_original_reservation_without_resending(ledger):
+    async def scenario():
+        owner, store = scope(), Store()
+        await seed(store, owner, X, Y)
+        script = PickFourth(seen=[], full=[], errors=[copy(BUSY)])
+        tracker = UsageTracker(routes=ModelRoutes.load("mock"))
+        with using(tracker), pytest.raises(ClientError) as error:
+            await use_memory(
+                task_for(owner, "저녁 추천"), uuid4(), script, store, note="", throttle_delays=(1,)
+            )
+        assert error.value.response["Error"]["Code"] == "ThrottlingException"
+        assert requests(script) == {"Selection": [[(1, X.text), (2, Y.text)]], "Extraction": []}
+        assert tracker.memory_calls == 1 and tracker.retries == 0
+        assert tracker.summary().estimated_cost_usd is None
+        budget = tracker.quotas.daily_budgets([None])[None]
+        assert budget.spent_usd == 0 and budget.reserved_usd > 0
+        assert max(balances(ledger).values()) == round(budget.reserved_usd * 1_000_000_000)
 
     asyncio.run(scenario())
 
@@ -137,25 +170,28 @@ def test_foreign_account_evidence_never_reaches_selection_or_auto_include():
     asyncio.run(scenario())
 
 
-def test_deleted_duplicate_is_replaced_by_its_live_original_id_on_retry(monkeypatch):
+def test_deleted_duplicate_is_replaced_by_its_live_original_id_before_send():
     async def scenario():
         owner, store = scope(), Store()
         saved = await seed(store, owner, Y, X, Y)
         first, second, third = await saved.load()
-        script = Script(errors=[copy(BUSY)], seen=[])
+        prepared = Script(seen=[])
 
-        async def change(*args, **kwargs):
-            await saved.forget([first])
+        class Queued(Script):
+            async def _agenerate(self, messages, *args, **kwargs):
+                if not prepared.seen:
+                    prepared.seen.append((self.tool, messages[-1].text))
+                    await saved.forget([first])
+                await verify_evidence()
+                return await super()._agenerate(messages, *args, **kwargs)
 
-        monkeypatch.setattr(throttling, "defer_retry", change)
+        script = Queued(seen=[])
         turn = await use_memory(
             task_for(owner, "저녁 추천"), uuid4(), script, store, note="", throttle_delays=(1,)
         )
 
-        assert requests(script)["Selection"] == [
-            [(1, Y.text), (2, X.text)],
-            [(2, X.text), (3, Y.text)],
-        ]
+        assert requests(prepared)["Selection"] == [[(1, Y.text), (2, X.text)]]
+        assert requests(script)["Selection"] == [[(2, X.text), (3, Y.text)]]
         assert turn.context.memories == [X, Y]
         assert list(turn.evidence.versions) == [second, third]
 
@@ -178,7 +214,7 @@ def test_read_only_fast_path_does_not_return_a_partial_context(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_skipping_selection_still_retries_an_explicit_deletion(monkeypatch):
+def test_skipping_selection_still_sends_an_explicit_deletion():
     async def scenario():
         owner, store = scope(), Store()
         first = Y.model_copy(update={"expires_at": END})
@@ -186,13 +222,16 @@ def test_skipping_selection_still_retries_an_explicit_deletion(monkeypatch):
         at = END - TICK
         both = asyncio.Barrier(2)
 
-        async def wait(_):
-            nonlocal at
-            await both.wait()
-            at = END
+        class Queued(Script):
+            async def _agenerate(self, messages, *args, **kwargs):
+                nonlocal at
+                if at < END:
+                    await both.wait()
+                    at = END
+                await verify_evidence()
+                return await super()._agenerate(messages, *args, **kwargs)
 
-        monkeypatch.setattr(throttling, "sleep", wait)
-        script = Script(errors=[copy(BUSY), copy(BUSY)], seen=[], asked=True, forget=[2])
+        script = Queued(seen=[], asked=True, forget=[2])
         async with asyncio.timeout(5):
             turn = await use_memory(
                 task_for(owner, "두 번째 기억을 지워 줘"),
@@ -202,8 +241,7 @@ def test_skipping_selection_still_retries_an_explicit_deletion(monkeypatch):
                 clock=lambda: at,
                 throttle_delays=(1,),
             )
-        original = [(1, first.text), (2, X.text)]
-        assert requests(script) == {"Selection": [original], "Extraction": [original, original[1:]]}
+        assert requests(script) == {"Selection": [], "Extraction": [[(2, X.text)]]}
         assert turn.context.memories == [] and "1건을 삭제했습니다" in turn.note
         assert list((await saved.load()).values()) == [first]
 

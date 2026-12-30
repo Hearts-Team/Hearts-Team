@@ -10,7 +10,9 @@ from app.core.database import booking_database, key_database
 from app.core.developer_keys import keys
 from app.core.key_usage import UsageLedger
 from app.core.quota import QuotaSettings
+from app.integration import gmail_connection, gmail_mail
 from app.integration.connectors.kat import KatSettings
+from app.integration.files import open_blobs
 from app.proactivity.booking_store import BookingStore
 
 
@@ -93,13 +95,27 @@ def main() -> None:
         raise SystemExit("DEPLOY_CHECK_FAILED playground_mode")
 
     # SSM 출력에 DB 주소, SQL, 키, 전화번호, 로컬 경로 또는 예외 원문을 남기지 않는다.
-    stage = "phone_config"
+    stage = "mail_trial"
     try:
+        gmail_mail.trial_settings()
+        stage = "phone_config"
         # 잘못된 값이면 새 API가 시작하지 못하고, 같은 .env를 쓰는 직전 API로도 되돌릴 수 없다.
         # 전화를 쓰지 않아 값이 하나도 없으면 통과한다.
         KatSettings.from_env()
+        # 첨부 저장소도 같다. 버킷에 접속하지 않고 설정의 형식만 확인한다.
+        stage = "files_config"
+        open_blobs(durable=bool(os.getenv("RUNTIME_DATABASE_URL", "").strip()))
         stage = "key_database"
         check_key_database()
+        stage = "gmail_connection"
+        # 설정하지 않았으면 통과한다. AWS와 Google에는 연결하지 않는다.
+        if gmail := gmail_connection.from_env():
+            try:
+                gmail.store.check_setup()
+            finally:
+                gmail.close()
+        if gmail_mail.settings() and not gmail:
+            raise RuntimeError("Gmail 연결 설정이 필요합니다.")
         stage = "booking_database"
         engine = booking_database()
         try:

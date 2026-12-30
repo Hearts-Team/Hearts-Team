@@ -26,17 +26,17 @@ from .bedrock_limiter import (
     BedrockQueueTimeout,
     EvidenceChanged,
     RequestTiming,
-    check_before_send,
     is_throttled,
     shared_limiter,
-    verify_evidence,
 )
 from .budget import NANO, BudgetExceeded, estimate
 from .config import MAIL_ROLES, ModelRole, ModelRoutes
 from .key_usage import Counts, KeyUsage, UsageLedger, today
+from .llm_recovery import needs_charge_evidence
 from .logging import RunLog, Stage
-from .pricing import PRICES
+from .pricing import PRICES, Price
 from .quota import QuotaManager, QuotaSubject
+from .send_guard import SendGuard, check_input
 from .throttling import failure_code
 
 
@@ -84,12 +84,15 @@ class _Model:
         if "cached" in data:
             data["unknown_cache"] = data.pop("cached")
         row = cls(**data)
-        if "standard_nano" not in data and (price := PRICES.get((row.region, row.model_id))):
+        price = PRICES.get((row.region, row.model_id))
+        if "standard_nano" not in data and price:
             # 이전 버전은 호출별 입력 길이를 저장하지 않았다. 기존 일반 단가를 유지한다.
             row.standard_nano = row.inputs * price.input + row.outputs * price.output
+        elif not price and not row.standard_nano:
+            row.savings_nano = None
         return row
 
-    def record(self, usage: dict | None) -> None:
+    def record(self, usage: dict | None, price: Price | None) -> None:
         if (
             not usage
             or not _count(usage.get("input_tokens"))
@@ -100,9 +103,10 @@ class _Model:
         self.inputs += inputs
         self.outputs += outputs
         self.missing -= 1
-        price = PRICES.get((self.region, self.model_id))
         if price:
             self.standard_nano += price.standard(inputs, outputs)
+        else:
+            self.savings_nano = None
         counts = _cache_counts(usage, self.model_id)
         if counts is None:
             self.unknown_cache = True
@@ -130,7 +134,7 @@ class _Model:
             self.savings_nano += attempt.savings_nano
 
     def cost(self) -> int | None:
-        if self.missing or (self.region, self.model_id) not in PRICES:
+        if self.missing:
             return None
         if self.unknown_cache or self.savings_nano is None:
             return None
@@ -158,7 +162,7 @@ def _totals(rows: list[_Model]) -> dict:
             cache_read_tokens=sum(row.reads for row in rows),
             cache_write_tokens=sum(row.writes for row in rows),
         )
-    if any((row.region, row.model_id) not in PRICES for row in rows):
+    if any(row.savings_nano is None and not row.standard_nano for row in rows):
         return result
     baseline = sum(row.standard_nano for row in rows)
     if any(row.unknown_cache or row.reads or row.writes for row in rows):
@@ -339,11 +343,10 @@ async def stream_attempt(stream):
 class _Response:
     # 이 전송만의 증분이다. track_request가 끝날 때 한 번 계산하고 정산에서도 그대로 쓴다.
     attempt: _Model
-    received: bool = False
     usage: dict | None = None
+    unsent: bool = False
 
     def observe(self, message) -> None:
-        self.received = True
         if metadata := getattr(message, "usage_metadata", None):
             self.usage = metadata
 
@@ -360,14 +363,16 @@ def track_request(
     tracker = tracker or active_usage.get() or UsageTracker()
     step = step or _step.get() or _Step(ModelRole.AGENT)
     response = _Response(_Model(region, model_id, missing=1))
+    price = PRICES.get((region, model_id))
     if step.attempts:
-        tracker.retries += 1
+        counter = "retries"
     elif step.role == ModelRole.BROWSER_PLAN:
-        tracker.browser_calls += 1
+        counter = "browser_calls"
     elif step.role in (ModelRole.MEMORY_SELECT, ModelRole.MEMORY_EXTRACT):
-        tracker.memory_calls += 1
+        counter = "memory_calls"
     else:
-        tracker.agent_calls += 1
+        counter = "agent_calls"
+    setattr(tracker, counter, getattr(tracker, counter) + 1)
     rows = [tracker.models.setdefault((region, model_id), _Model(region, model_id))]
     if tracker.roles is not None:
         role = tracker.roles.setdefault(
@@ -382,14 +387,28 @@ def track_request(
     try:
         yield response
     except Exception as exc:
-        # 출력 전 거절만 사용량 없이 확정한다. 일부 출력 후 실패한 스트림은 미확인이다.
-        if not response.received and is_throttled(exc):
-            response.usage = {"input_tokens": 0, "output_tokens": 0}
+        # 429와 결제 한도 오류에는 최종 청구 근거가 없다. 앞선 조각의 임시 사용량도 확정하지 않는다.
+        if needs_charge_evidence(exc):
+            response.usage = None
         raise
     finally:
-        response.attempt.record(response.usage)
-        for row in rows:
-            row.settle(response.attempt)
+        if response.unsent:
+            # SDK가 인계 전에 차단한 요청은 전송·재시도·사용량 통계에 남기지 않는다.
+            step.attempts -= 1
+            setattr(tracker, counter, getattr(tracker, counter) - 1)
+            for row in rows:
+                row.requests -= 1
+                row.missing -= 1
+            if not rows[0].requests:
+                del tracker.models[region, model_id]
+            if tracker.roles is not None:
+                role.retries -= int(counter == "retries")
+                if not role.requests:
+                    del tracker.roles[step.role, region, model_id]
+        else:
+            response.attempt.record(response.usage, price)
+            for row in rows:
+                row.settle(response.attempt)
 
 
 @contextmanager
@@ -409,14 +428,16 @@ def log_phase(stage: Stage, *, background: bool = False):
         yield tracker
 
 
+def _output_limit(model, options):
+    return options.get(
+        "max_tokens", options.get("max_completion_tokens", getattr(model, "max_tokens", None))
+    )
+
+
 def _estimated_cost(model, messages, options) -> int:
     rates = PRICES.get((model.region_name, model.model_id))
-    maximum = (
-        options.get("max_tokens")
-        or options.get("max_completion_tokens")
-        or getattr(model, "max_tokens", None)
-    )
-    if not rates or not maximum:
+    maximum = _output_limit(model, options)
+    if not rates or type(maximum) is not int or maximum <= 0:
         raise BudgetExceeded("unknown_price_or_limit")
     return estimate(messages, options, maximum, rates)
 
@@ -426,7 +447,9 @@ class _Wait(Protocol):
 
 
 @asynccontextmanager
-async def transmission(model, messages, options) -> AsyncGenerator[tuple[_Wait, _Response], None]:
+async def transmission(
+    model, messages, options, *, guarded_sdk: bool = False
+) -> AsyncGenerator[tuple[_Wait, _Response], None]:
     """실제 SDK 전송에만 한 번 적용한다. 스트림 종료·예외·취소에서도 정산한다."""
 
     tracker = active_usage.get() or UsageTracker()
@@ -442,25 +465,70 @@ async def transmission(model, messages, options) -> AsyncGenerator[tuple[_Wait, 
         async with shared_limiter().request(
             model_id, timing=timing, cancellable=region == "openai"
         ) as wait:
-            reservation = await tracker.quotas.reserve(
-                tracker.quota_subject,
-                run_id=tracker.run_id,
-                background=tracker.background or step.role in MAIL_ROLES,
-                amount=lambda: _estimated_cost(model, messages, options),
+            manager, subject, run_id = tracker.quotas, tracker.quota_subject, tracker.run_id
+            background = tracker.background or step.role in MAIL_ROLES
+
+            def amount():
+                return _estimated_cost(model, messages, options)
+
+            reservation = await manager.reserve(
+                subject,
+                run_id=run_id,
+                background=background,
+                amount=amount,
             )
-            await verify_evidence()
-            check_before_send()
+            await check_input()
+            price = PRICES.get((region, model_id))
+            maximum = _output_limit(model, options)
+
+            def check_model():
+                if (model.region_name, model.model_id) != (
+                    region,
+                    model_id,
+                ) or maximum != _output_limit(model, options):
+                    raise BudgetExceeded("unknown_price_or_limit")
+
+            reservation, settings = await manager.start(
+                reservation,
+                subject,
+                run_id=run_id,
+                background=background,
+                amount=amount,
+            )
+            guard = SendGuard(
+                manager, reservation, subject, background, (region, model_id), check_model
+            )
+            if guard.price != price:
+                raise BudgetExceeded("unknown_price_or_limit")
+            if reservation:
+                await check_input()
+            guard.check_snapshot(settings)
+
+            async def guarded_wait(call, *, stream=None, closing=False):
+                with guard.bind():
+                    return await wait(call, stream=stream, closing=closing)
+
             with track_request(region, model_id, step=step, tracker=tracker) as response:
-                # 하위 요청이 겹쳐도 시작 시점의 전송 순번으로 정산한다.
-                sent_on = reservation.day if reservation else today()
+                sent_on = guard.day
                 attempt_number = step.attempts
-                yield wait, response
+                sdk_cancelled = False
+                try:
+                    yield guarded_wait, response
+                except asyncio.CancelledError:
+                    # 두 SDK는 닫힌 훅을 지나서 전송할 수 없다. 직접 호출의 접수 여부는 추측하지 않는다.
+                    sdk_cancelled = guarded_sdk
+                    raise
+                finally:
+                    if guard.close(sdk_cancelled=sdk_cancelled):
+                        response.unsent = True
+                        attempt_number = 0
+                    reservation = guard.hold
             status = "completed"
     except BudgetExceeded as exc:
         status = "deferred"
         error_code = str(exc)
         if exc.alert:
-            tracker.add_alert(exc.alert, today())
+            tracker.add_alert(exc.alert, exc.day or today())
         raise
     except BedrockQueueTimeout:
         status = "queue_timeout"
@@ -485,8 +553,8 @@ async def transmission(model, messages, options) -> AsyncGenerator[tuple[_Wait, 
             tracker.timing.queue_wait += timing.queue_wait
             tracker.timing.sdk_response += timing.sdk_response
         attempt = response.attempt if response else _Model(region, model_id, missing=1)
-        # 예약 후 전송 전에 중단한 경우만 0으로 정산한다. 전송 후 응답 유실은 미확인이다.
-        cost = 0 if reservation is not None and response is None else attempt.cost()
+        # SDK 진입 전이거나 HTTP 인계 전에 시작권을 닫은 경우에만 미사용분을 돌려준다.
+        cost = 0 if reservation is not None and not attempt_number else attempt.cost()
         tracker.log.event(
             "llm",
             status,
@@ -524,7 +592,7 @@ async def transmission(model, messages, options) -> AsyncGenerator[tuple[_Wait, 
         try:
             if reservation is not None:
                 # 예약이 있으면 같은 트랜잭션에서만 집계한다. 커밋 결과가 불명확해도 재기록하지 않는다.
-                alerts = await tracker.quotas.settle(reservation, cost, usage=usage)
+                alerts = await manager.settle(reservation, cost, usage=usage)
                 for alert in alerts:
                     tracker.add_alert(alert, reservation.day)
                     tracker.log.event(

@@ -234,13 +234,18 @@ class BrowserDriver:
             return False
         if state == "empty":
             return True
-        return bool(
+        finished = bool(
             state == "ready"
             and not page["links"]
             and not any(c.get("action") for c in page.get("controls", []))
             and page.get("at_end")
             and not page.get("can_return_to_tab")
         )
+        if finished and page.get("controls") and kind != "wait":
+            # Buttons without a single link are an app that may still be drawing its answer.
+            self.forced = {"action": "wait"}
+            return False
+        return finished
 
     async def finish(self, reason: str | None) -> tuple[str, ToolOutcome]:
         if reason == "timeout" and self.queued:

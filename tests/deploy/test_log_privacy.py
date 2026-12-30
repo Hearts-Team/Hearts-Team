@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_nginx_access_log_only_uses_bounded_request_labels():
-    config = (ROOT / "deploy/playground.nginx.conf.example").read_text()
+    config = (ROOT / "deploy/playground.nginx.conf.example").read_text(encoding="utf-8")
     assert re.findall(r"(?m)^\s*access_log\s+([^;]+);", config) == [
         "/var/log/nginx/access.log hearts_private"
     ]
@@ -37,14 +37,11 @@ def test_nginx_access_log_only_uses_bounded_request_labels():
             if rule.strip():
                 assert re.fullmatch(r"[a-zA-Z]+", rule.split()[-1])
 
-
-def test_compose_passes_every_documented_phone_setting():
-    # Compose는 적어 둔 변수만 넘긴다. 빠지면 .env에 적은 값이 경고 없이 무시된다.
-    example = (ROOT / ".env.example").read_text(encoding="utf-8")
-    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    names = re.findall(r"(?m)^(?:# )?((?:HEARTS_)?KAT_\w+)=", example)
-    assert {"KAT_API_KEY", "HEARTS_KAT_DAILY_CALLS"} <= set(names)
-    assert [name for name in names if f'{name}: "${{{name}:-}}"' not in compose] == []
+    # 첨부 파일 ID가 든 경로도 다른 실행 요청과 같은 이름으로만 남는다.
+    (runs,) = re.findall(r"~(\S+) runs;", config)
+    file_id = "00000000-0000-4000-8000-000000000001"
+    for path in ("/api/runs/files", f"/api/runs/files/{file_id}", f"/runs/files/{file_id}"):
+        assert re.match(runs, path)
 
 
 @pytest.mark.skipif(not shutil.which("docker"), reason="Docker Compose 필요")

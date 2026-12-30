@@ -2,14 +2,14 @@
 
 ## 브랜치
 
-저장소를 복제한 뒤 최신 dev에서 담당 작업을 시작합니다. 예시는 실행 엔진 작업입니다.
+최신 `dev`에서 사용자 요청별로 분기합니다. 예시는 면접 일정 변경입니다.
 
 ```bash
 git clone https://github.com/Hearts-Team/Hearts-Team.git
 cd Hearts-Team
 git switch dev
 git pull --ff-only
-git switch -c feature/runtime
+git switch -c feature/reschedule-interview
 ```
 
 처음 한 번 `gh auth login`으로 GitHub에 로그인하고, 쓰는 에이전트에서 이 저장소의 hook을 허용합니다. 세션을 시작하거나 대화가 압축될 때 나에게 온 PR 요청을 에이전트에게 보여주는 hook입니다.
@@ -18,7 +18,9 @@ git switch -c feature/runtime
 - **Codex:** 저장소 폴더를 신뢰하고 `/hooks`에서 hook을 승인합니다. 승인하기 전에는 실행되지 않습니다.
 - **omp:** 저장소 루트에서 실행합니다.
 
-각 담당자는 `feature/interaction`, `feature/integration`, `feature/memory`, `feature/proactivity`, `feature/runtime` 중 자기 영역에 맞는 이름을 사용합니다. 작업 브랜치에서 dev로 PR을 열고 통합한 뒤 dev에서 main으로 반영합니다.
+신뢰하기 전에 저장소의 설정과 실행할 명령을 검토합니다. 루트에서 시작하면 Claude Code는 `CLAUDE.md`를 통해, Codex와 omp는 `AGENTS.md`에서 [작업 규칙](../AGENTS.md)을 읽습니다. Skill 목록에 없어도 규칙의 링크로 절차를 엽니다. PR 알림은 별개입니다. `uv`와 인증한 `gh`가 필요합니다. hook을 쓸 수 없으면 루트에서 `uv run --no-project python -m tools.pr_inbox`를 실행합니다. 조회 실패는 요청이 없다는 뜻이 아닙니다.
+
+앱에서 시작하면 [클라이언트 작업 규칙](https://github.com/Hearts-Team/hearts-client/blob/dev/AGENTS.md)도 확인합니다. 각 저장소에서 `gh pr list --base dev`로 겹치는 작업을 찾습니다. 작업 브랜치에서 `dev`로 PR을 열고 통합한 뒤 `dev`에서 `main`으로 반영합니다. 머지 절차는 각 저장소의 규칙을 따릅니다.
 
 ## Python으로 실행
 
@@ -46,7 +48,7 @@ PostgreSQL이 필요한 시험은 `db test`로 실행합니다. `--workers N`을
 
 ```bash
 uv run --locked python -m tools.memory_lab db test --workers 4 -- -m runtime_db tests/runtime
-uv run --locked python -m tools.memory_lab db test --workers 4 -- -m "memory_db or proactivity_db" tests/memory tests/proactivity
+uv run --locked python -m tools.memory_lab db test --workers 4 -- -m "memory_db or proactivity_db" tests/memory tests/proactivity tests/integration/test_connections.py
 ```
 
 - `--workers`는 `--` 앞에 적습니다. DB마다 메모리를 쓰므로 기본값은 1입니다. 메모리에 여유가 있을 때만 늘립니다.
@@ -155,6 +157,116 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 시간 설정은 새 항목에 적용됩니다. 설정을 비우면 기존 DB 항목은 활동 화면에서 보이지 않으며 최초 설정한 만료 시각까지 남을 수 있습니다. DB 보관을 중단하기 전 사용자 삭제 요청과 남은 항목을 확인하세요. [활동 API](interfaces.md#내-활동)와 [정보별 보관 범위](privacy.md#내-활동)를 참고하세요.
 
 공용 서버의 환경 파일을 바꾼 뒤에는 배포 잠금을 잡고 기존 이미지와 재시작 정책, 브라우저 설정을 유지해 API만 다시 생성합니다. 이때 로그인 세션과 이전 메모리 활동은 사라집니다. 인증한 활동 목록의 `retention_minutes`가 43200인지 확인하세요. DB 컨테이너와 볼륨은 교체하지 않습니다.
+
+### 채팅 첨부 저장소
+
+[채팅 첨부](interfaces.md#채팅-첨부)의 원본을 둘 곳을 정하면 첨부가 켜집니다. 둘 다 비우면 꺼지며 기본값은 꺼짐입니다. 기본 대화 모델이 OpenAI가 아니면 `GET /config`의 `attachments`가 `null`이어서 앱이 파일을 보내지 않습니다.
+
+| 환경 변수 | 쓰는 곳 | 값 |
+| --- | --- | --- |
+| `HEARTS_FILES_DIR` | 로컬 | 전용 폴더의 절대 경로. 없으면 만듭니다. |
+| `HEARTS_FILES_BUCKET` | 공용 서버 | [첨부 파일 스택](../deploy/files.yml)이 만든 S3 버킷의 이름. 인스턴스 역할로 접근하며 키를 적지 않습니다. `RUNTIME_DATABASE_URL`이 필요합니다. |
+
+둘을 함께 적거나, 폴더가 절대 경로가 아니거나, 버킷 이름의 형식이 틀리거나, 버킷을 적고 DB를 비우면 서버를 시작하지 않습니다. 버킷의 존재와 권한은 시작할 때 확인하지 않으므로 켠 뒤에 직접 올려 봅니다.
+
+로컬에서는 가상 파일로 시험합니다. 마지막 명령은 메모 내용을 OpenAI로 보내고 요금이 듭니다.
+
+```bash
+HEARTS_FILES_DIR="$PWD/data/files" uv run --locked --env-file .env \
+  uvicorn app.playground:app --host 127.0.0.1 --port 8010 --no-proxy-headers
+```
+
+```bash
+base=http://127.0.0.1:8010
+id=$(uv run --no-project python -c 'import uuid; print(uuid.uuid4())')
+printf '가상 동아리 회비는 12,000원이고 3월 5일까지 낸다.' > note.txt
+curl -sS "$base/config" | grep -o '"attachments":[^}]*}'
+curl -sS --fail-with-body -H 'Content-Type: text/plain' -H "X-File-Id: $id" -H 'X-File-Name: note.txt' \
+  --data-binary @note.txt "$base/runs/files"
+curl -sS --fail-with-body -H 'Content-Type: application/json' \
+  -d "{\"message\":\"회비가 얼마야?\",\"mode\":\"openai\",\"files\":[\"$id\"]}" "$base/runs"
+```
+
+접수 응답의 `run_id`로 `GET /runs/{run_id}`를 조회해 답을 확인합니다. `RUNTIME_DATABASE_URL`이 없으면 파일의 정보가 메모리에만 있으므로 서버를 끌 때 폴더의 원본도 모두 지웁니다. 강제로 종료했으면 폴더를 직접 비웁니다.
+
+#### 공용 서버에서 첨부 켜기
+
+버킷은 [백업 스택](postgres-backup.md#수동-작업과-로컬-검사)처럼 별도 스택 `hearts-dev-files`로 관리합니다. 권한을 버킷 정책에만 두므로 실행 중인 `hearts-dev` 스택과 호스트 역할은 바꾸지 않습니다. `hearts-dev`를 갱신하면 AMI가 바뀌어 [호스트가 교체될 수 있습니다](#기존-서버-전환). GitHub Actions에는 이 스택을 바꿀 권한이 없으므로 관리자가 직접 실행합니다.
+
+파일을 받기 전에 필요한 것부터 준비합니다. `.env`에 버킷을 적고 배포하는 3번까지는 앱에서 첨부가 열리지 않습니다.
+
+1. 관리 권한이 있는 로컬 셸에서 변경 세트를 만듭니다. 이 명령은 버킷을 만들지 않습니다. 나중에 호스트 역할이 바뀌면 `CREATE` 대신 `UPDATE`로 다시 만듭니다.
+
+   ```bash
+   export AWS_PROFILE=hearts AWS_REGION=ap-northeast-2 AWS_PAGER=""
+   bash deploy/plan-files.sh CREATE
+   ```
+
+   표에 `Files`와 `FilesPolicy`의 `Add` 두 줄만 있으면 실행하고 설정을 확인합니다.
+
+   ```bash
+   change=$(aws cloudformation list-change-sets --stack-name hearts-dev-files \
+     --query 'Summaries[?ExecutionStatus==`AVAILABLE`]|[0].ChangeSetId' --output text)
+   aws cloudformation execute-change-set --change-set-name "$change"
+   aws cloudformation wait stack-create-complete --stack-name hearts-dev-files
+   bucket=$(aws cloudformation describe-stacks --stack-name hearts-dev-files \
+     --query 'Stacks[0].Outputs[?OutputKey==`FilesBucket`].OutputValue' --output text)
+   echo "$bucket"
+   aws s3api get-public-access-block --bucket "$bucket"
+   aws s3api get-bucket-encryption --bucket "$bucket"
+   aws s3api get-bucket-lifecycle-configuration --bucket "$bucket"
+   aws s3api get-bucket-versioning --bucket "$bucket"  # 아무것도 나오지 않아야 합니다
+   ```
+
+   컨테이너가 호스트 역할을 쓰려면 인스턴스의 응답 홉 제한이 2여야 합니다. [Bedrock을 켠 서버](#기존-공용-서버에서-bedrock-활성화)는 이미 2입니다.
+
+2. 호스트의 Nginx에 [예시](../deploy/playground.nginx.conf.example)의 `location = /api/runs/files` 블록을 추가합니다. `/api/` 정규식 블록은 그대로 둡니다. 백업, 검사와 복구는 [실행 경로 설정](#실행-경로-설정)의 2~3번과 같습니다. 적용하지 않으면 64 KiB를 넘는 파일이 413으로 거절됩니다.
+3. 첨부 코드가 `dev`에 배포된 것을 확인하고 `/opt/hearts/.env`에 `HEARTS_FILES_BUCKET=<버킷 이름>`을 추가한 뒤 최신 `dev`를 다시 배포합니다. 이름은 1번의 출력을 그대로 붙여 넣습니다. 형식이 틀리면 새 API는 물론 같은 `.env`를 읽는 직전 API도 시작하지 못합니다.
+4. 개인 API 키로 `GET /api/config`의 `attachments`가 `null`이 아닌지 보고, 아래 명령으로 가상 파일을 올렸다 지웁니다. 모델을 부르지 않으므로 요금이 들지 않습니다. 같은 파일을 두 번 올리면 두 번째에는 저장한 원본을 읽으므로 201, 201, 204가 나오면 Nginx의 본문 한도와 버킷의 쓰기, 읽기, 삭제 권한이 모두 맞는 것입니다. 413이면 Nginx, 503이면 버킷 이름과 권한, 홉 제한을 확인합니다.
+
+   ```bash
+   base=https://192.0.2.10  # 공용 서버 주소로 교체
+   read -rsp '개발자 키 입력 ' key; printf '\n'
+   call() { printf 'X-API-Key: %s\n' "$key" | curl -sS -w '\n%{http_code}\n' -H @- "$@"; }
+   id=$(uv run --no-project python -c 'import uuid; print(uuid.uuid4())')
+   yes 'synthetic attachment' | head -c 200000 > attachment.txt
+   for attempt in 1 2; do
+     call -H 'Content-Type: text/plain' -H "X-File-Id: $id" -H 'X-File-Name: attachment.txt' \
+       --data-binary @attachment.txt "$base/api/runs/files"
+   done
+   call -X DELETE "$base/api/runs/files/$id"
+   unset key
+   ```
+
+호스트 역할에는 객체의 쓰기, 읽기, 삭제만 허용하고 목록 권한을 주지 않습니다. 원본의 이름은 DB에만 있는 무작위 값이어서 역할만으로는 어떤 파일이 있는지 알 수 없습니다. 대신 S3는 없는 객체에도 404가 아니라 403을 돌려주므로, 정보만 남고 원본이 없는 파일은 '없는 파일'이 아니라 '저장소를 확인하지 못함'(503)으로 보입니다. 이 파일도 지우기는 됩니다.
+
+첨부 파일은 백업하지 않습니다. [DB를 복구하면](postgres-backup.md#장애-시-복구) 파일의 정보가 돌아오지 않아 사용자가 찾거나 지울 수 없고, 남은 원본은 S3 수명 주기 규칙이 지웁니다.
+
+#### 공용 서버에서 첨부 끄기
+
+`.env`의 `HEARTS_FILES_BUCKET`을 비우고 최신 `dev`를 다시 배포하면 앱이 전송을 막고 업로드는 404가 됩니다. 파일을 첨부했던 대화의 답과 직접 말한 기억은 그대로입니다. **이때 서버의 정리도 멈추므로** 남은 파일을 어떻게 할지 함께 정합니다.
+
+- **잠시 끌 때:** 같은 버킷으로 다시 켜면 그사이 기한이 지난 파일부터 정리합니다. 원본은 켜지 않아도 올린 지 31일이 지나면 S3 수명 주기 규칙이 지웁니다. DB의 이름과 설명은 다시 켜거나 아래 명령을 실행할 때까지 남으므로 30일 안에 결정합니다.
+- **완전히 끌 때:** 설정을 비우고 배포한 뒤 원본, DB의 정보, 스택 순서로 지웁니다. 되돌릴 수 없으며 모든 사용자의 첨부 파일이 사라집니다. 버킷에 파일이 남아 있으면 S3가 버킷 삭제를 거부해 스택 삭제가 실패합니다.
+
+```bash
+# 관리 권한이 있는 로컬 셸
+aws s3 rm "s3://$bucket" --recursive
+```
+
+```bash
+# EC2의 /opt/hearts
+sudo docker compose --profile db exec -T db psql -X -U agent -d agent -v ON_ERROR_STOP=1 \
+  -c "DELETE FROM runtime.store WHERE prefix LIKE 'files\_v1.%'"
+```
+
+```bash
+# 관리 권한이 있는 로컬 셸
+aws cloudformation delete-stack --stack-name hearts-dev-files
+aws cloudformation wait stack-delete-complete --stack-name hearts-dev-files
+```
+
+Nginx의 업로드 블록은 마지막에 지웁니다. 남겨 두어도 업로드는 404입니다.
 
 ### 공용 서버의 진단 로그 전송
 
@@ -667,6 +779,7 @@ DEPLOY_LOCK acquired wait_s=7 rc=0
 | --- | --- |
 | `playground_mode` | 서버 모드가 `off` 또는 `shared`인지 확인합니다. |
 | `phone_config` | `.env`의 `KAT_API_KEY`, `KAT_RESULT_URL`, `KAT_RESULT_SECRET`, `HEARTS_KAT_CONFIRM_NUMBERS` 형식을 확인합니다. 번호 목록 끝에 남은 쉼표도 오류입니다. 비워 둔 값은 통과합니다. |
+| `files_config` | `HEARTS_FILES_BUCKET`에 버킷 이름만 적었는지, `HEARTS_FILES_DIR`과 함께 설정하지 않았는지, `RUNTIME_DATABASE_URL`이 있는지 확인합니다. 비워 둔 값은 통과합니다. 버킷 접속과 권한은 확인하지 않습니다. |
 | `key_database` | API 전용 계정으로 `developer_keys`의 필수 열을 조회하고 `last_used_at`을 갱신할 수 있어야 합니다. 검사 대상은 0행입니다. |
 | `booking_database` | 실행 DB 주소, [마이그레이션](../migrations/README.md)과 6개 표의 조회·추가·수정·삭제 권한을 확인합니다. |
 | `budget_config` | 일일 한도 설정과 원장의 절대 경로를 확인합니다. |
@@ -976,7 +1089,7 @@ HEARTS_LLM_MODELS='{"memory_select":"luna","memory_extract":"luna"}'
 | 기억과 일정에서 제안할 일을 고를 때 | `propose` | Terra |
 | 다른 앱의 알림에서 업무명과 시각을 뽑고 알릴지 판단할 때 | `notice_read` | Terra |
 
-- 상위 판단에서 Terra를 한 번 사용하면 그 실행의 남은 판단과 음성 최종 답변은 Terra가 맡습니다. Luna에서 Terra로의 전환은 최대 한 번입니다. 승인·추가 질문 후 재개할 때도 전환 지점을 유지합니다. 요청 제한이나 오류는 기존 재시도 정책을 따릅니다.
+- 상위 판단에서 Terra를 한 번 사용하면 그 실행의 남은 판단과 음성 최종 답변은 Terra가 맡습니다. Luna에서 Terra로의 전환은 최대 한 번입니다. 승인·추가 질문 후 재개할 때도 전환 지점을 유지합니다. 요청 제한이나 오류를 이유로 모델을 교체하지 않습니다.
 - `HEARTS_LLM_MODELS`에서 `chat`, `tool_select`, `answer`, `phone_draft`는 `luna` 또는 `openai`로 지정할 수 있습니다. `reason`과 `synthesize`는 `openai`로 고정합니다. 역할 설정이 없으면 기억 선택·추출은 Terra, 브라우저 판단은 Nova 2 Lite, 메일 판단은 기존 Bedrock 모델을 유지합니다.
 - 별도 제약이 없는 새 텍스트 요청 전체가 아래 형식 중 하나면 기억 저장·삭제 판단과 공공데이터 후보 검색을 생략합니다. [앞의 답에 이어 말한 요청](interfaces.md#앞의-답에-이어-말하기), 중단 후 재개, 승인·추가 답변, 다른 부탁이나 사실이 섞인 문장은 해당하지 않습니다.
   - `17 × 0 = ?`처럼 0 이상 12자리 이하 정수 두 개의 덧셈·뺄셈·곱셈.
@@ -1031,7 +1144,7 @@ async def classify(text: str, context: UsageTracker) -> Classification:
     )
 ```
 
-한 배치를 따로 실행할 때는 `UsageTracker(background=True)`를 한 번 만들어 공유하고 끝난 뒤 `context.summary()`로 집계합니다. Runtime 내부에서는 `context`를 생략하면 현재 실행을 이어받습니다. `gateway.invoke(..., tools=...)`는 도구 요청까지 반환하며 도구를 실행하지 않습니다. `gateway.stream(..., on_chunk=...)`은 첫 조각 이후 재시도하지 않습니다. 화면 판단과 메일 검증은 `gateway.step`에서 각자의 제한된 재시도 규칙을 한 번만 적용합니다.
+한 배치를 따로 실행할 때는 `UsageTracker(background=True)`를 한 번 만들어 공유하고 끝난 뒤 `context.summary()`로 집계합니다. Runtime 내부에서는 `context`를 생략하면 현재 실행을 이어받습니다. `gateway.invoke(..., tools=...)`는 도구 요청까지 반환하며 도구를 실행하지 않습니다. 일반·구조화·스트림 요청은 [모델 장애 복구 규칙](#모델-장애-복구)을 따릅니다.
 
 메일을 한 배치로 처리할 때는 같은 이벤트 루프에서 같은 역할과 응답 형식에 쓸 SDK 설정만 재사용합니다. 소식의 내용과 모델의 답은 재사용하지 않습니다. 전송, 재시도, 사용량은 소식마다 따로 집계합니다. 호출자가 넘긴 모델에는 적용하지 않습니다.
 
@@ -1048,7 +1161,7 @@ Compose의 `llm-budget` 볼륨에서 예산을 예약한 전송은 `budget.sqlit
 
 #### 비용 상한
 
-서버의 `.env`에 USD 금액을 소수점 9자리까지 입력합니다. 한도를 모두 비우면 사용량만 집계합니다. 명시적인 0은 해당 범위의 호출을 차단합니다. 아래는 서버 하루 5달러, 개인 키당 1달러, 특정 키만 2달러로 설정하는 예시입니다.
+서버의 `.env`에 USD 금액을 소수점 9자리까지 입력합니다. 한도를 모두 비우면 사용량만 집계합니다. 명시적인 0은 해당 범위의 호출을 차단합니다. 아래는 서버 하루 5달러, 한 사람당 1달러, 특정 키로 쓸 때만 2달러로 설정하는 예시입니다.
 
 ```dotenv
 HEARTS_LLM_DAILY_USD=5
@@ -1062,30 +1175,51 @@ HEARTS_LLM_KEY_DAILY_OVERRIDES='{"00000000-0000-4000-8000-000000000001":"2"}'
 | --- | --- |
 | `HEARTS_LLM_RUN_USD` | 실행 ID별 누적 한도. Memory·브라우저·재시도·승인 후 재개를 합칩니다. |
 | `HEARTS_LLM_DAILY_USD` | 같은 원장을 사용하는 모든 실행의 한국 시간 하루 한도 |
-| `HEARTS_LLM_KEY_DAILY_USD` | 인증한 개인 키마다 독립적으로 적용할 하루 기본 한도. 같은 키로 시작한 웹과 API 호출을 합산합니다. |
-| `HEARTS_LLM_KEY_DAILY_OVERRIDES` | 발급 UUID별 하루 한도를 지정하는 JSON 객체. 해당 키는 기본값 대신 이 금액을 사용합니다. 기본값 없이 일부 키만 지정할 수도 있습니다. |
+| `HEARTS_LLM_KEY_DAILY_USD` | 사람마다 적용할 하루 기본 한도. 같은 소유자의 모든 키로 시작한 웹과 API 호출을 합산하므로 다시 로그인해 키를 새로 받아도 한도가 새로 생기지 않습니다. |
+| `HEARTS_LLM_KEY_DAILY_OVERRIDES` | 발급 UUID별 하루 한도를 지정하는 JSON 객체. 해당 키로 시작한 실행은 기본값 대신 이 금액을 한도로 씁니다. 사용액은 같은 사람의 다른 키와 합산하고, 새로 받은 키에는 기본값을 적용합니다. 기본값 없이 일부 키만 지정할 수도 있습니다. |
 | `HEARTS_LLM_BACKGROUND_USD` | 일 한도 안에서 메일 및 백그라운드에 배정할 금액. 일 한도보다 작게 지정합니다. 일 한도만 켜면 배정 전까지 메일을 보류합니다. 알림에서 읽은 먼 마감을 나중에 다시 볼 때도 이 금액을 씁니다. 배정하지 않으면 광고인지 묻지 못한 채 마감을 알립니다. |
 | `HEARTS_LLM_BUDGET_PATH` | 직접 실행 시 한도를 설정했다면 쓰기 가능한 전용 디렉터리에 SQLite 파일의 절대 경로를 지정합니다. Compose는 `llm-budget` 볼륨의 `/var/lib/hearts-llm/budget.sqlite`를 사용합니다. |
 
 - 일 한도는 한국 시간 자정에 새로 시작합니다. 예산 기능을 켜기 전의 사용량 기록을 소급해 더하지 않습니다. 승인이나 추가 질문 후 재개 시에도 처음 실행을 시작한 키를 사용합니다. 관리자와 독립 배치처럼 개인 키 없는 요청에는 키별 한도가 적용되지 않습니다.
 - 정산액이 80%에 도달하면 경고합니다. 100%에 도달하면 해당 키 또는 서버 전체의 새 모델 전송을 차단합니다. 한 번에 두 기준을 넘으면 소진 안내를 보냅니다. 잔액보다 예상 예약액이 크면 한도에 도달하기 전에도 그 호출을 보류합니다. [응답 규격](interfaces.md#일일-예산-안내)과 [진단 로그](run-logging.md#로컬-확인)를 참고하세요.
-- 동일 호스트에서 API와 배치가 **같은 파일과 같은 한도 설정**을 사용해야 합산됩니다. 다른 컴퓨터에서 실행한 배치는 별도입니다. 컨테이너 재생성 시 볼륨을 유지하세요. 볼륨 삭제나 경로 변경 시 잔액을 이어받을 수 없습니다.
+- 현재는 **한 서버에서 API와 배치가 같은 SQLite 파일과 같은 한도 설정**을 써야 합산됩니다. 컨테이너 재생성 시 볼륨과 경로를 유지하세요. 서버를 분리하려면 모든 전송 경로가 한 번에 잔액을 확인하고 예약할 수 있는 공유 원장이 필요합니다.
 - [관리자 화면](developer-api.md#basic-관리자)은 기존 백그라운드 일별 합계를 유지합니다. 구버전에서 사용액과 분리해 기록하지 않은 미정산 예약은 사용액에 포함될 수 있습니다. 새 버전을 적용한 뒤 예약한 금액부터 따로 표시합니다.
-- 전송 직전에 대화 이력과 도구 정의의 UTF-8 바이트 수, 형식 여유분, 최대 출력 토큰으로 비용을 보수적으로 추정합니다. 캐시 읽기 할인은 예약 단계에서 제외하고 일반 입력보다 비싼 쓰기 단가와 해당 모델의 장문 할증은 반영합니다. SQLite 쓰기 트랜잭션에서 모든 한도를 확인하고 한 번에 예약합니다. 한도는 전송을 시작한 한국 날짜에 적용하고 응답의 [캐시 읽기·쓰기와 입출력 사용량](interfaces.md#캐시-적용-비용-계산)으로 정산합니다. 재시도 가능한 429로 출력 전에 거절되면 예약액을 돌려줍니다.
+- [비용을 예약할 때](#예약과-전송-시작)는 대화 이력과 도구 정의의 UTF-8 바이트 수, 형식 여유분, 최대 출력 토큰으로 비용을 추정합니다. 캐시 읽기 할인은 제외하고 일반 입력보다 비싼 쓰기 단가와 해당 모델의 장문 할증은 반영합니다.
 - 단가나 출력 상한을 모르거나 원장을 열지 못하면 한도가 적용되는 요청을 보내지 않습니다. 전송 후 사용량이 없거나 캐시 요금이 불확실하면 예약액을 유지합니다. 실제 사용량이 추정치를 넘으면 전액 반영하고 다음 전송부터 잔액을 검사합니다. **청구액을 보장하는 한도는 아닙니다.** 음성 합성, 실시간 전화, 임베딩과 외부 도구 요금은 제외합니다.
+- 전송하지 않았고 뒤늦게 전송될 수도 없을 때만 미사용 예약액을 돌려줍니다. 전송 후 요청 제한이나 결제 한도 오류가 나면 스트림 조각의 임시 사용량도 확정하지 않습니다. [미결 비용 정산](#미결-비용-정산)을 참고하세요.
 - 상위 모델의 비용 확보 실패는 `BUDGET_EXCEEDED`로 종료합니다. 브라우저는 `model_budget`으로 탐색을 중단합니다. 메일은 처리 완료로 표시하지 않고 다음 점검 때 다시 확인합니다. [실행별 사용량](interfaces.md#실행별-모델-사용량)과 전송 보류 로그를 확인하세요.
+
+#### 예약과 전송 시작
+
+1. **준비** 적용할 한도가 있으면 [Gateway](../app/core/usage.py)가 `reserve`로 모델 호출 한 번에 필요한 최대 예상액을 확보합니다. [SQLite 원장](../app/core/budget.py)은 시도마다 UUID를 발급하고 적용되는 모든 한도를 한 트랜잭션에서 확인합니다. 이때는 아직 전송할 수 없습니다.
+2. **내부 시작 확정** `start`에서 한국 날짜·단가·출력 상한과 현재 한도를 다시 확인합니다. 낮아진 한도는 바로 적용하고, 한도를 올려도 이미 예약한 시도에는 기존 상한을 유지합니다. 적용하던 한도가 사라지거나 원장 경로가 바뀌면 보류합니다. 자정이 지났다면 새 날짜의 확정액과 다른 예약액을 모두 반영한 뒤 잔액이 충분할 때만 같은 UUID로 예약을 옮깁니다. 실행 누적액은 자정에 초기화하지 않습니다.
+3. **SDK의 마지막 확인** OpenAI의 HTTP 요청 훅과 Bedrock의 `before-send` 훅에서 [전송 조건](../app/core/send_guard.py)을 다시 확인합니다. 전송 기한과 입력 근거를 확인한 뒤 요금제·한도와 다른 시도의 확정액을 조회합니다. 조회 대기 중에 변한 기한과 입력 근거를 다시 검사하고, 마지막으로 해당 시도와 잔액을 읽기 전용으로 대조합니다. 마지막 읽기에서 원장 잠금을 기다려야 하면 전송을 보류합니다. 시작 확정 후 한국 날짜나 단가가 달라졌거나 한도가 부족하면 HTTP 전송부로 넘기지 않습니다. 같은 시도를 새 날짜로 옮겨 다시 시작하지 않습니다.
+
+Gateway가 확인하는 마지막 시점은 SDK가 HTTP 전송부에 요청을 넘기기 직전입니다. 첫 바이트가 네트워크에 나간 시각이나 업체의 접수 시각은 확인하지 못합니다. 인계 후 자정을 넘어 응답을 받아도 시작할 때 확인한 한국 날짜와 단가로 [사용량을 정산](interfaces.md#캐시-적용-비용-계산)합니다.
+
+최종 인계에 적용한 일 한도로 80%·100% 경고를 계산합니다. 자정 전의 잔액 부족은 다음 날의 경고로 표시하지 않습니다. 두 SDK에서 취소 시 전송부에 넘기지 않았고 지연 송신도 차단했다면 예약을 해제하고 요청을 집계하지 않습니다. 인계 후에는 취소만으로 환급하지 않습니다.
+
+#### 미결 비용 정산
+
+[원장에 남은 시작 표시](privacy.md#키별-사용량)만으로 업체 접수 여부를 알 수 없습니다. 구버전 기록에 시작 표시가 없어도 미전송으로 판단하지 않습니다. 중단된 시도와 미결 예약은 자정이나 일반 정리 기한이 지나도 자동으로 풀거나 재사용하지 않습니다. 구버전의 일별 보류액도 특정 시도에 임의로 연결하지 않습니다.
+
+사후 정산 함수 `reconcile_charge`는 원 업체·계정·모델과 단건 청구를 별도로 인증한 로컬 증빙을 입력으로 받습니다. 원 시도 UUID와 영수증 가명 UUID, 보유·정산 기한을 확인하고 최종 비용을 원래 한도 항목에 한 번만 반영합니다. 0원도 같은 증빙이 필요합니다. 원래 날짜의 키별 집계가 보유 기간 안에 있으면 비용과 비용 미확인 건수만 조정하고 요청 수와 토큰 누락 건수는 유지합니다.
+
+사용량 집계 쓰기만 실패한 429는 원 예약과 집계 누락 여부를 함께 보존합니다. 유효한 증빙이 오면 보유 기간 안에서 빠진 요청 한 건을 비용과 함께 기록합니다. 원장 전체가 중단돼 미결 상태를 저장하지 못한 경우에는 예약을 유지하며 송신 중인 시도와 구분하기 전까지 자동 정산하지 않습니다.
+
+실제 업체 영수증 발급·인증 연동은 지원하지 않습니다. [미결 기록의 장기 보유 근거와 만료 후 격리](privacy.md#키별-사용량), 분리된 서버 간 정산은 후속 검증(V-4) 대상입니다.
 
 #### Quota Manager와 계정별 한도
 
-[QuotaManager](../app/core/quota.py)는 실행·서버·백그라운드 한도와 개인 한도를 함께 확인합니다. [Gateway 전송 경로](../app/core/usage.py)가 전송 전에 `reserve`, 응답 후에 `settle`을 호출합니다. 모듈에서는 같은 `UsageTracker`를 전달하세요. 각 모듈이 별도로 예약하면 한 호출이 두 번 차감됩니다.
+[QuotaManager](../app/core/quota.py)는 실행·서버·백그라운드 한도와 개인 한도를 함께 확인합니다. Gateway가 [예약과 전송 시작](#예약과-전송-시작)을 관리하고 호출이 끝나면 예약에 대해 `settle`을 호출합니다. 모듈에서는 같은 `UsageTracker`를 전달하세요. 각 모듈이 별도로 예약하면 한 호출이 두 번 차감됩니다.
 
 | 서버가 정한 개인 한도 대상 | 한도 출처 | 잔액을 함께 쓰는 범위 |
 | --- | --- | --- |
-| `QuotaSubject.key(usage_key_id)` | 위 환경 변수의 개별 설정 또는 기본값 | 같은 키로 인증한 웹과 API |
+| `QuotaSubject.key(usage_key_id)` | 위 환경 변수의 개별 설정 또는 기본값 | 공용 서버에서는 같은 소유자의 모든 키. 키 DB가 없으면 같은 키로 인증한 웹과 API |
 | `QuotaSubject.user(user_id)` | `PlanProvider.daily_limit_nano(user_id)` | 같은 계정에서 시작한 모든 실행 |
 | `None` | 개인 한도 없음 | 실행·서버·백그라운드 한도는 계속 검사 |
 
-현재 Runtime은 실행을 시작한 키의 집계 가명을 복원합니다. 계정별 정책은 향후 회원 인증을 위한 연결 지점입니다. 지금은 회원 DB나 요금제 DB에 접속하지 않습니다. 웹과 API에서 각각 만든 `Scope.user_id`는 같은 사람도 다를 수 있습니다. 계정 연동 시 인증 서버에서 확인한 고정 UUID를 사용하고, 승인·추가 질문 후 재개할 때도 최초 실행의 계정으로 복원하세요. 클라이언트가 보낸 식별자나 소유자 표시 이름으로 한도를 정하지 않습니다.
+현재 Runtime은 실행을 시작한 키의 집계 가명을 복원합니다. 공용 서버의 `QuotaManager`는 [키 DB](../app/core/developer_keys.py)에서 그 키의 소유자를 찾아 잔액을 묶습니다. 소유자를 확인하지 못하면 모델 전송을 보류합니다. Google, Apple, 카카오 계정은 서로 다른 소유자이므로 한도도 따로입니다. 계정별 정책은 향후 회원 인증을 위한 연결 지점입니다. 지금은 회원 DB나 요금제 DB에 접속하지 않습니다. 웹과 API에서 각각 만든 `Scope.user_id`는 같은 사람도 다를 수 있습니다. 계정 연동 시 인증 서버에서 확인한 고정 UUID를 사용하고, 승인·추가 질문 후 재개할 때도 최초 실행의 계정으로 복원하세요. 클라이언트가 보낸 식별자나 소유자 표시 이름으로 한도를 정하지 않습니다.
 
 아래 예시는 계정 인증이 연결된 호출부에서 사용합니다. `plans`는 DB에서 해당 사용자의 현재 요금제를 조회하는 구현체입니다.
 
@@ -1104,7 +1238,8 @@ def account_context(user_id: UUID, plans: PlanProvider) -> UsageTracker:
 ```
 
 - `daily_limit_nano`는 동기 함수이며 1달러를 정수 `1_000_000_000`으로 반환합니다. 전송 시 별도 스레드에서 조회하며 원장 쓰기 잠금은 조회 후에 잡습니다. 조회 실패·미등록·잘못된 금액은 전송을 보류합니다. 한도가 0인 요금제도 추가 전송을 차단합니다.
-- 계정 한도만 사용하는 경우에도 `HEARTS_LLM_BUDGET_PATH`가 필요합니다. 요금제를 바꾸면 다음 예약부터 새 한도를 적용하고 그날 정산액과 진행 중인 예약은 유지합니다. 사용자마다 잔액이 독립적입니다.
+- 계정 요금제를 실제 SDK에 연결할 때는 변경 주체가 관리하는 `current_generation(user_id)`도 구현해야 합니다. 요금제가 바뀔 때마다 증가하는 0 이상의 정수를 대기 없이 반환해야 합니다. SDK에서 요금제를 조회하기 직전과 최종 인계 시점의 값이 다르거나 확인할 수 없으면 보류합니다. 기존 키별 예산에는 이 요건이 적용되지 않습니다.
+- 계정 한도만 사용하는 경우에도 `HEARTS_LLM_BUDGET_PATH`가 필요합니다. 예약·내부 시작 확정·SDK 인계 직전에 현재 요금제를 조회합니다. 요금제를 바꿔도 계정별로 그날 정산액과 진행 중인 예약을 유지합니다. 요금제 조회와 SQLite 잔액 확인은 별도 작업이므로 두 작업 사이의 변경을 원장 잠금으로 막을 수는 없습니다. 자격·기억 저장소와 원장도 서로 다른 트랜잭션을 씁니다. 분리 서버에서는 변경 순서를 공유하는 전송 권한과 공통 원장을 함께 검증해야 합니다.
 - 인증한 대상의 오늘 예산은 `manager.daily_budgets([subject])`로 조회합니다. 동기 함수이므로 비동기 호출부에서는 `asyncio.to_thread`를 사용합니다. 기존 30일 키별 사용량 통계는 개인 한도와 별도로 유지합니다. [모의 연동 테스트](../tests/runtime/test_quota.py)에서 한 계정에 속한 두 키의 예산과 통계를 비교할 수 있습니다.
 
 ### 공통 실행 로그
@@ -1113,28 +1248,29 @@ def account_context(user_id: UUID, plans: PlanProvider) -> UsageTracker:
 
 ### 모델 장애 복구
 
-OpenAI와 Bedrock의 [오류 분류](../app/core/llm_recovery.py)를 Runtime, Memory, 브라우저 판단, 메일 처리에서 공유합니다. 현재 모델의 같은 요청만 재시도합니다. 제공자 전환, 도구·브라우저 행동 재실행, 이미 시작한 답변 스트림의 재전송은 하지 않습니다.
+OpenAI와 Bedrock의 [오류 분류](../app/core/llm_recovery.py)를 Runtime, Memory, 브라우저 판단, 메일 처리에서 공유합니다. 모델 장애로 제공자를 바꾸거나 도구와 브라우저 행동을 다시 실행하지 않습니다.
 
-| 오류 | Runtime·Memory에서 재시도가 켜진 경우 |
+| 오류 | 기존 Agent Loop와 Memory가 Gateway를 통해 호출한 경우 |
 | --- | --- |
-| 일시적 429 또는 Bedrock 요청 제한 | 모델별 공용 대기와 기존 재시도 간격을 적용합니다. |
-| 연결 실패, 502·503·504, 모델 준비 중 | 최대 2회 더 시도합니다. |
-| 응답 시간 초과, 408·500 등 결과가 불확실한 오류 | 과금됐을 가능성을 고려해 최대 1회만 더 시도합니다. |
+| 일시적인 HTTP 429 또는 Bedrock `ThrottlingException` | 해당 호출을 중단합니다. `Retry-After`는 같은 모델의 후속 요청이 기다릴 시간을 정할 때만 사용합니다. |
+| 연결 실패, 502·503·504, 모델 준비 중 | 접수 여부가 불명확하므로 즉시 중단합니다. `Retry-After`가 있어도 다시 보내지 않습니다. |
+| 응답 시간 초과, 408·500 등 결과가 불확실한 오류 | 첫 조각을 받기 전에도 추가 대기·비용 예약·송신을 하지 않습니다. 사용량을 모르면 원래 예약을 유지합니다. |
 | 요청 형식, 인증·접근 권한, 결제 한도, 비용 예산, 미분류 오류 | 즉시 중단합니다. OpenAI의 크레딧 부족도 여기에 포함됩니다. |
 
-- 여러 종류의 오류가 이어져도 앞선 시도 횟수와 대기 시간을 이어 씁니다. Bedrock이 424로 감싼 모델 오류는 원래 상태를 확인합니다. `Retry-After`와 `retry-after-ms`가 있으면 더 긴 대기를 지키며, 대기 예산을 초과하면 다시 보내지 않습니다.
-- [브라우저 판단](../app/interaction/computer_use/agent.py)은 한 번만 더 시도하며 모델 호출 한도에 포함합니다. [메일 처리](#모델-장애-후-메일-처리)는 입력별 오류 확인과 다음 주기 재개 절차를 따릅니다.
-- 재시도는 같은 판단에 집계하지만 전송할 때마다 비용 한도를 확인합니다. 출력 전 일시적인 요청 제한으로 거절된 경우만 비용 0으로 처리하고, 사용량을 모르면 기존 예약액을 유지합니다.
+- 공통 Gateway의 일반·구조화·스트림 호출에 적용됩니다. 첫 조각을 받기 전에도 같은 요청을 자동 재전송하지 않습니다. 429만으로 접수 여부나 최종 비용을 알 수 없으므로 [예약액을 유지합니다](#미결-비용-정산).
+- [브라우저 내부 판단](../app/interaction/computer_use/agent.py)과 [메일 배치](#모델-장애-후-메일-처리)는 별도 재시도 규칙을 사용합니다. 이 경로에서 다시 호출해도 앞서 받은 429의 비용은 미확인 상태로 둡니다.
+- Bedrock이 424로 감싼 모델 오류는 원래 상태를 확인합니다. Bedrock 오류 코드가 접근 거절이면 HTTP 429가 함께 와도 재시도를 허용하지 않고 비용은 미확인 상태로 둡니다. OpenAI의 결제 한도·크레딧 부족은 HTTP 429여도 `OPENAI_QUOTA`로 구분하며 공용 대기를 늘리지 않습니다.
+- OpenAI 비동기 전송과 Bedrock Converse는 SDK 재시도와 환경 프록시를 끄며 OpenAI는 HTTP 리다이렉트도 따르지 않습니다. 프록시가 필수인 환경에서는 배포 전에 전송 경로와 중복 송신 여부를 따로 확인하세요.
 
 ### 모델 호출 제한
 
 - API 워커 하나에서 OpenAI와 Bedrock 모델이 동시 호출 8자리를 공유합니다. Agent 동시 실행 한도와 별도로 적용합니다. 스트림은 종료까지 한 자리를 사용합니다. 취소하면 진행 중인 OpenAI 비동기 요청과 스트림 읽기도 중단을 요청합니다. 스레드에서 동작하는 Bedrock 호출은 응답을 기다립니다. 두 경우 모두 SDK 작업이 끝나야 자리를 반환합니다. 이미 보낸 요청의 사용량을 모르면 예약액을 유지합니다.
 - `BEDROCK_MIN_INTERVAL`의 기본값은 `0.0`초입니다. 빈자리가 있고 429 대기 중이 아니면 같은 모델의 요청도 고정 간격 없이 시작합니다.
 - 같은 모델에서 전송할 준비가 된 첫 시도와 재시도가 함께 기다리면 첫 시도 최대 4건 뒤에 재시도 1건을 보냅니다. 각 그룹 안에서는 줄을 선 순서를 따릅니다. 대기 중에 취소하면 즉시 줄에서 빠집니다.
-- 일시적인 HTTP 429 또는 `ThrottlingException`을 받으면 해당 모델의 새 전송을 1초간 멈춥니다. 대기 시작 전에 보낸 요청이 5건 모두 거절돼도 한 단계만 올립니다. 대기 종료 후 새로 보낸 요청이 다시 거절될 때마다 2초, 4초, 8초, 최대 16초까지 늘립니다. 늦게 도착한 응답도 더 긴 `Retry-After`를 지정하면 종료 시각을 연장합니다. 대기 후 시작한 호출이 성공하거나 진행 중인 호출 없이 60초가 지나면 다음 제한은 다시 1초부터 시작합니다.
-- 공용 대기와 개별 재시도 대기 중 더 늦게 끝나는 시각에 재시도별 무작위 지연을 한 번 더합니다. 예를 들어 공용 8초, 개별 2초, 무작위 지연 0.3초이면 8.3초 뒤부터 빈자리를 쓸 수 있습니다. 대기 중 공용 종료 시각이 바뀌어도 같은 지연 값을 씁니다. 첫 전송에는 이 지연이 없습니다.
-- 각 모델 판단에서 첫 전송과 재시도를 합쳐 최대 30초까지 전송을 기다립니다. 무작위 지연도 이 한도에 포함하며 남은 시간 안에 전송이 불가능하면 바로 종료합니다. 이미 전송한 요청의 응답 시간은 제외합니다.
-- 대기·도구 실행·사용자 승인 중에는 모델 호출 자리를 쓰지 않습니다. 요청 제한으로 재시도할 때는 같은 모델을 사용합니다. 대체 모델을 사용하려면 도구 및 스트리밍 지원, 프로젝트 권한, 비용을 먼저 확인해야 합니다.
+- 일시적인 HTTP 429 또는 `ThrottlingException`을 받으면 해당 모델의 새 전송을 1초간 멈춥니다. 대기 시작 전에 보낸 요청이 5건 모두 요청 제한을 받아도 한 단계만 올립니다. 대기가 끝난 뒤 새 요청이 다시 제한될 때마다 2초, 4초, 8초, 최대 16초까지 늘립니다. 늦게 도착한 응답도 더 긴 `Retry-After`를 지정하면 종료 시각을 연장합니다. 대기 후 시작한 호출이 성공하거나 진행 중인 호출 없이 60초가 지나면 다음 제한은 다시 1초부터 시작합니다.
+- `Retry-After`와 `retry-after-ms`를 함께 받으면 더 긴 쪽을 적용합니다. 브라우저와 메일의 별도 장애 재시도 시각과 공용 대기가 겹치면 둘 다 끝날 때까지 기다립니다.
+- 모델 판단마다 전송을 최대 30초 기다립니다. 브라우저와 메일에서 허용된 재시도도 같은 한도를 씁니다. 이미 전송한 요청의 응답 시간은 제외합니다.
+- 대기·도구 실행·사용자 승인 중에는 모델 호출 자리를 쓰지 않습니다. 대체 모델을 사용하려면 도구 및 스트리밍 지원, 프로젝트 권한, 비용을 먼저 확인해야 합니다.
 - 기준값은 [공통 설정](../app/core/config.py)에서 관리합니다. 제한 상태는 API 프로세스의 이벤트 루프에만 유지됩니다. 여러 워커나 다른 서버에서 발생한 요청, 계정의 분당 토큰 사용량은 합산하지 않습니다.
 - Playground 실행 요약에서 기억 처리까지 포함한 요청 합계와 재시도 횟수를 확인하세요. **모델별 예상 비용**을 펼치면 모델별 요청 수와 입출력 토큰을 볼 수 있습니다. [실행별 모델 사용량과 단가 기준](interfaces.md#실행별-모델-사용량)
 
@@ -1171,7 +1307,7 @@ OpenAI와 Bedrock의 [오류 분류](../app/core/llm_recovery.py)를 Runtime, Me
 
 [사이트별 브라우저 안내](browser-guides.md)는 현재 주소와 사용자 요청에 맞는 안내를 최대 한 건 골라 내부 모델에 전달합니다. 안내를 추가해도 워커의 허용 동작과 도구 호출 한도는 유지됩니다.
 
-사용자가 사이트를 지정하면 시작 주소와 동일한 호스트의 [허용된 GET 조회 양식](../app/interaction/computer_use/actions.py)에서 검색창, 정렬 목록, 날짜와 재고 체크박스를 조작할 수 있습니다. [프레임·동적 입력·달력·탭과 국내 서비스별 지원 범위](browser-widgets.md)는 별도 문서에 정리했습니다. 이름이 중복되거나 가려진 요소, 비활성 필드, 숨은 입력, 계정 프로필, 임의의 전송 버튼에는 새 조작을 허용하지 않습니다.
+사용자가 사이트를 지정하면 시작 주소와 동일한 호스트의 [공개 검색창](browser-widgets.md#일반-사이트의-검색창)에서 검색창, 정렬 목록, 날짜와 재고 체크박스를 조작할 수 있습니다. [프레임·동적 입력·달력·탭과 국내 서비스별 지원 범위](browser-widgets.md)는 별도 문서에 정리했습니다. 가려진 요소, 비활성 필드, 숨은 입력, 계정 프로필, 임의의 전송 버튼에는 새 조작을 허용하지 않습니다.
 
 공개 검색의 각 단계에서는 다음 순서로 동작을 고릅니다.
 

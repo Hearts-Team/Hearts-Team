@@ -107,6 +107,7 @@ def test_daily_dinner_choice_to_two_approved_visits_and_calendar(
     use_calendar(event)
     sent, replies = api
     with shared_client(proxy) as client:
+        client.headers["X-Hearts-Platform"] = "android"
         client.headers["X-API-Key"] = issue(client)["api_key"]
         client.base_url = client.base_url.join("/api/")
         assert client.get("/config").raise_for_status().json()["continues_runs"]

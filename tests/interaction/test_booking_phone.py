@@ -410,6 +410,18 @@ def test_daily_dial_limit_blocks_recheck_call(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_inquiry_can_dial_without_a_pilot_list(monkeypatch):
+    monkeypatch.delenv("HEARTS_BOOKING_INQUIRY_NUMBERS", raising=False)
+    case = Inquiry()
+
+    async def scenario():
+        evidence = await case.dial()
+        assert evidence.dispatch == "sent"
+        assert len(case.fake.dials) == 1
+
+    asyncio.run(scenario())
+
+
 def test_removing_pilot_number_between_review_and_dispatch_prevents_dial(monkeypatch):
     monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", NUMBER)
     case = Inquiry()

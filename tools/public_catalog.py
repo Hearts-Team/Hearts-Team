@@ -1,19 +1,15 @@
-"""공공 API 후보 검색, 실제 임베딩 생성과 합성 질문을 이용한 오프라인 비교."""
+"""공공 API 로컬 후보 검색과 저장된 합성 질문 벡터를 이용한 오프라인 비교."""
 
 import argparse
 import asyncio
 import json
 from pathlib import Path
 from statistics import mean
-from tempfile import NamedTemporaryFile
 
 from app.integration.connectors import titan
 from app.integration.tool_registry import (
     TOP_K,
-    VECTORS,
     catalog,
-    digest,
-    document,
     merge_candidates,
     rank,
     retrieve,
@@ -22,27 +18,6 @@ from app.integration.tool_registry import (
 
 QUERIES = Path(__file__).resolve().parents[1] / "tests/integration/tool_queries.jsonl"
 CATALOG_QUERIES = QUERIES.with_name("catalog_queries.jsonl")
-
-
-def compact(data) -> str:
-    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-
-
-async def rebuild():
-    # 전체 요청이 성공해야 기존 파일을 교체한다.
-    lines = []
-    tokens = 0
-    for name, item in catalog().items():
-        vector, used = await titan.embed(document(item))
-        tokens += used
-        row = dict(
-            name=name, digest=digest(item), tokens=used, vector=[round(v, 7) for v in vector]
-        )
-        lines.append(compact(row))
-    with NamedTemporaryFile("w", dir=VECTORS.parent, encoding="utf-8", delete=False) as f:
-        f.write("\n".join(lines) + "\n")
-    Path(f.name).replace(VECTORS)
-    print(f"{len(lines)} tools, {tokens} input tokens")
 
 
 def evaluate():
@@ -72,9 +47,7 @@ def evaluate():
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    sub.add_parser(
-        "rebuild", help="모든 도구를 서울 Titan으로 임베딩합니다. AWS 요금이 발생합니다."
-    )
+    sub.add_parser("rebuild", help="독립 전송 경로 승인 전까지 사용할 수 없습니다.")
     sub.add_parser("evaluate", help="저장된 평가용 벡터로 비교합니다. 외부 호출이 없습니다.")
     search = sub.add_parser("search", help="전체 명세에서 검색합니다. API 실행은 하지 않습니다.")
     search.add_argument("query")
@@ -82,12 +55,14 @@ async def main():
         "--mode",
         choices=["keyword", "titan", "hybrid"],
         default="keyword",
-        help="기본 keyword는 오프라인입니다. titan과 hybrid는 AWS 요금이 발생합니다.",
+        help="keyword와 hybrid 모두 로컬 전용입니다. titan은 현재 중지 상태입니다.",
     )
     if (args := parser.parse_args()).action == "rebuild":
-        await rebuild()
+        parser.error("카탈로그 재생성은 전용 자격과 예산이 확인될 때까지 중지합니다.")
     elif args.action == "evaluate":
         evaluate()
+    elif args.mode == "titan":
+        parser.error("외부 임베딩은 중지했습니다. keyword 또는 hybrid를 사용하세요.")
     else:
         for result in await retrieve(args.query, set(catalog()), mode=args.mode):
             item = result.tool

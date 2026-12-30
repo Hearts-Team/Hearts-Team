@@ -26,10 +26,33 @@ def fixture():
 
 
 @pytest.fixture
-def api_client(proxy, engine):
+def api_client(proxy, engine, monkeypatch):
+    monkeypatch.setenv("HEARTS_IPHONE_USE", "1")
     with shared_client(proxy) as client:
         key = {"X-API-Key": issue(client)["api_key"]}
         yield client, key, key | {"X-Mobile-Token": str(uuid4())}
+
+
+def test_iphone_paused_before_routing_and_run(proxy, engine, fixture, api, monkeypatch):
+    monkeypatch.delenv("HEARTS_IPHONE_USE", raising=False)
+    with shared_client(proxy) as client:
+        key = {"X-API-Key": issue(client)["api_key"]}
+        ios = key | {"X-Hearts-Platform": "ios"}
+        android = key | {"User-Agent": "okhttp/4.12.0"}
+        for hdr in (ios, key | {"User-Agent": "Iris/23 CFNetwork Darwin"}, key):
+            assert client.get("/api/config", headers=hdr).json().get("mobile_use") is None
+            response = client.post(
+                "/api/runs/mobile-route", headers=hdr, json={"message": "가상 앱에서 찾기"}
+            )
+            assert response.status_code == 404
+        support = client.get("/api/config", headers=android).json()["mobile_use"]
+        assert support["routing"] and not support.get("vision")
+        fixture["start"]["mobile"]["platform"] = "ios"
+        for hdr in (ios, android, key):
+            headers = hdr | {"X-Mobile-Token": str(uuid4())}
+            r = client.post("/api/runs", headers=headers, json=fixture["start"])
+            assert r.status_code == 404
+        assert not api[0]
 
 
 def start(client, headers, fixture):

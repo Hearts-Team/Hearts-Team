@@ -144,6 +144,31 @@ Resources:
                     StringEquals:
                       aws:RequestedRegion: !Ref AWS::Region
           - !Ref AWS::NoValue
+  # One key for every connected account. Losing it makes all stored tokens unreadable.
+  ConnectionsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: Encrypts refresh tokens of connected accounts
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'}
+            Action: kms:*
+            Resource: '*'
+  ConnectionsKeyUser:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      RoleName: !Ref HostRole
+      PolicyName: EncryptConnectedAccounts
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [kms:Encrypt, kms:Decrypt]
+            Resource: !GetAtt ConnectionsKey.Arn
   RuntimeLogGroup:
     Type: AWS::Logs::LogGroup
     DeletionPolicy: RetainExceptOnCreate

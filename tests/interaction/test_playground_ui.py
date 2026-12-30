@@ -2074,3 +2074,75 @@ def test_metrics_fits_a_phone_without_widening_other_dialogs(playground):
     page.locator("#close").click()
     page.locator("#settings").click()
     assert page.locator("dialog").bounding_box()["width"] == 580
+
+
+def test_new_gmail_is_listed_as_plain_text(playground):
+    from playwright.sync_api import expect
+
+    page, _, errors = playground
+    config = dict(
+        default_mode="mock",
+        shared=True,
+        web_session=True,
+        tools=[],
+        system_prompt="테스트",
+        max_model_calls=2,
+        max_tool_calls=1,
+    )
+    mail = dict(
+        subject="<img src=x> 회의 시간 변경",
+        sender="friend@example.com",
+        received_at="2026-12-30T05:30:00Z",
+        judgment=dict(
+            status="notify",
+            message="<img src=y> 일정을 확인하세요.",
+            steps=[
+                dict(
+                    stage="model_input", total=1, added=[dict(type="tool", text="<img src=z> 본문")]
+                ),
+                dict(stage="model_choice", calls=[dict(tool="get_schedule", args={"day": "내일"})]),
+                dict(
+                    stage="tool",
+                    name="get_schedule",
+                    event="tool_completed",
+                    outcome="succeeded",
+                    ms=12,
+                ),
+                dict(stage="result", run_id="r1", message="일정을 확인하세요."),
+            ],
+        ),
+    )
+    replies = [
+        dict(json=dict(status="watching", mails=[mail])),
+        dict(json=dict(status="not_connected", mails=[])),
+        dict(status=503, json={"detail": "조회 실패"}),
+    ]
+    page.route("**/config", lambda route: route.fulfill(json=config))
+    page.route("**/runs/gmail", lambda route: route.fulfill(**replies.pop(0)))
+    page.goto("https://playground.example.invalid/")
+    page.locator("#connection.ready").wait_for()
+    page.locator("#settings").click()
+    page.get_by_role("button", name="Gmail 새 메일").click()
+    panel = page.locator(".usage-report")
+    expect(panel).to_contain_text("새 메일을 기다리는 중")
+    expect(panel.locator(".usage-item")).to_contain_text("<img src=x> 회의 시간 변경")
+    expect(panel.locator(".usage-item")).to_contain_text("friend@example.com")
+    expect(panel).to_contain_text("알림 필요")
+    expect(panel).to_contain_text("<img src=y> 일정을 확인하세요.")
+    steps = panel.locator("details ol")
+    expect(steps).to_be_hidden()
+    panel.get_by_text("판단 과정 (4단계)").click()
+    expect(steps).to_be_visible()
+    expect(steps).to_contain_text("<img src=z> 본문")
+    expect(steps).to_contain_text('get_schedule {"day":"내일"}')
+    expect(steps).to_contain_text("succeeded · 12ms")
+    expect(steps).to_contain_text("실행 ID: r1")
+    expect(panel.locator("img")).to_have_count(0)
+    assert panel.evaluate("element => element.scrollWidth <= element.clientWidth")
+    refresh = panel.get_by_role("button", name="새로 고침")
+    refresh.click()
+    expect(panel).to_contain_text("연결한 Gmail이 없습니다")
+    expect(panel.locator(".usage-item")).to_have_count(0)
+    refresh.click()
+    expect(panel).to_contain_text("조회 실패")
+    assert errors == []

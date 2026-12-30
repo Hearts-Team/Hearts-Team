@@ -83,6 +83,7 @@ from .clarification import (
     ask_user,
     clarify,
 )
+from .file_tools import READS, FileInput
 from .routing import history_for_turn, next_turn
 from .state import AgentState, ReviewState
 from .steps import ToolDispatcher, add_leaf, argument_error, pending_calls, validate_arguments
@@ -239,6 +240,7 @@ class AgentRuntime:
         answer_rules: Callable[[], str | None] | None = None,
         choice_review: Callable[[AgentState, AIMessage], str | None] | None = None,
         memory: MemoryInput | None = None,
+        files: FileInput | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
         allow_clarification: bool = False,
         check_selection: CheckSelection | None = None,
@@ -262,6 +264,7 @@ class AgentRuntime:
         self.answer_rules = answer_rules
         self.choice_review = choice_review
         self.memory = memory
+        self.files = files
 
         self.specs = {spec.tool.name: spec for spec in tools}
         can_act = any(spec.needs_approval for spec in tools)
@@ -825,6 +828,9 @@ class AgentRuntime:
                 calls = {call["id"]: call for call in message.tool_calls}
             elif isinstance(message, ToolMessage):
                 call = calls[message.tool_call_id]
+                if call["name"] in READS:
+                    # 상태에는 file_id만 있다. 목록과 내용은 보내기 직전에 붙인다.
+                    continue
                 observations.append(
                     {"tool": call["name"], "input": call["args"], "output": message.text}
                 )
@@ -942,9 +948,29 @@ class AgentRuntime:
             request = _with_memories(outbound[1].text, current)
             return [outbound[0], *recent, HumanMessage(request), *outbound[2:]]
 
+        async def with_files():
+            # 재시도할 때마다 다시 읽는다. 붙인 내용은 이 요청에만 있고 상태에는 돌아가지 않는다.
+            outbound = await prepare() if self.memory else messages
+            history = state["messages"]
+            if self.memory and self.memory.changed:
+                # 이전 판단을 버렸으므로 모델이 찾거나 연 파일도 빼고 사용자의 첨부만 붙인다.
+                history = history[:2]
+            return await self.files.attach(outbound, history)
+
+        outgoing = prepare if self.memory else messages
+        if self.files:
+            outgoing = with_files
+            if (
+                self.routes
+                and not self.routes.uses_openai(role)
+                and self.files.wanted(state["messages"])
+            ):
+                # 음성 답변만 다른 제공자로 지정했을 수 있다. 파일은 사진을 읽는 OpenAI 모델에만 보낸다.
+                role = ModelRole.AGENT
         budget = WaitBudget(
             limit=min(BEDROCK_QUEUE_TIMEOUT, MAX_THROTTLE_WAIT - trace.throttle_wait),
             verify_send=self.memory.verify if self.memory else None,
+            verify_input=self.files.verify if self.files else None,
             before_send=self._check_model_deadline
             if self.check_findings and self.check_execution is None
             else None,
@@ -967,14 +993,14 @@ class AgentRuntime:
                     role=role,
                     model=self.model,
                     tools=bindings,
-                    messages=prepare if self.memory else messages,
+                    messages=outgoing,
                     delays=self.throttle_delays,
                     budget=budget,
                 )
             await gateway.stream(
                 role=role,
                 model=self.model,
-                messages=prepare if self.memory else messages,
+                messages=outgoing,
                 on_chunk=receive,
                 max_tokens=VOICE_ANSWER_MAX_TOKENS,
                 delays=self.throttle_delays,

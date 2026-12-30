@@ -16,13 +16,13 @@ from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 from app.contracts import Memory, Scope, Task, TaskStatus
-from app.core import throttling
 from app.memory import conversation
-from app.memory.conversation import SEOUL, use_memory
-from app.memory.extraction import Extraction, extract
+from app.memory.conversation import SEOUL, own_words, use_memory
+from app.memory.extraction import EXTRACT_PROMPT, Extraction, extract
 from app.memory.retrieval import Selection, build_context
 from app.memory.store import MemoryStore
 from app.runtime import checkpoint, runs
+from app.runtime.chat_preferences import _PREFIX
 from tools.memory_lab import db
 from tools.memory_lab.request import read_memory_request
 
@@ -228,6 +228,84 @@ def test_forgetting_needs_an_explicit_request():
     assert pick("커피 얘기 잊어 줘", records=[old], forget=[1, 1, 9, 0], asked=True).forget == [0]
 
 
+QUOTE = "Hearts의 이전 메시지\n> 계약서의 위약금은 300만 원이에요\n\n"
+
+
+@pytest.mark.parametrize(
+    ("message", "words"),
+    [
+        (QUOTE + "이걸로 할게", "이걸로 할게"),
+        (QUOTE + "첫 줄\n\n둘째 줄", "첫 줄\n\n둘째 줄"),
+        (QUOTE + "\n빈 줄로 시작", "\n빈 줄로 시작"),
+        ("Hearts의 이전 메시지\n> \n\n좋아", "좋아"),
+        (f"{_PREFIX}여행 계획 — 바다\n\n{QUOTE}좋아", f"{_PREFIX}여행 계획 — 바다\n\n좋아"),
+        # 앱이 맨 앞에 붙인 한 덩어리만 뺀다. 직접 쓴 글은 비슷해도 남긴다.
+        (QUOTE + QUOTE + "좋아", QUOTE + "좋아"),
+        ("이거 봐\n" + QUOTE + "좋아", None),
+        ("Hearts의 이전 메시지\n계약서 얘기\n\n좋아", None),
+        ("Hearts의 이전 메시지\n> 첫 줄\n> 둘째 줄\n\n좋아", None),
+        ("Hearts의 이전 메시지\n> 답이 없는 인용", None),
+        ("> 계약서\n\n좋아", None),
+        (f"{_PREFIX}여행 계획 — 바다\n\n좋아", None),
+        ("그냥 하는 말", None),
+    ],
+)
+def test_only_the_quote_added_by_the_app_is_removed(message, words):
+    assert own_words(message) == (message if words is None else words)
+
+
+def test_quoted_answers_are_never_saved_and_spans_stay_exact(reopen):
+    goal = QUOTE + "나는 매운 걸 못 먹어. 위약금은 300만 원 말고 200만 원이었어"
+
+    async def scenario():
+        async with reopen() as storage:
+            owner = scope()
+            model = Script(
+                remember=[
+                    said("계약서의 위약금은 300만 원이에요"),
+                    said("나는 매운 걸 못 먹어"),
+                    said(["위약금은", "200만 원이었어"]),
+                ],
+                seen=[],
+            )
+            task = task_for(owner, goal)
+            await use_memory(task, uuid4(), model, storage.store, own=own_words(goal))
+            ((_, request),) = model.seen
+            # "그거 잊어 줘"의 뜻을 알 수 있게 모델에는 인용까지 보낸다.
+            assert read_memory_request(request)["message"] == goal
+            texts = [m.text for m in (await MemoryStore(storage.store, owner).load()).values()]
+            assert sorted(text.split(" (")[0] for text in texts) == [
+                "나는 매운 걸 못 먹어",
+                "위약금은 … 200만 원이었어",
+            ]
+
+    asyncio.run(scenario())
+
+
+def test_requests_about_files_are_told_apart_from_memories(monkeypatch):
+    """파일 도구가 없으면 지시문이 한 글자도 바뀌지 않는다. 구분하는 것은 모델이다."""
+    prompts = []
+
+    async def capture(*, messages, **_):
+        prompts.append((messages if isinstance(messages, list) else await messages())[0].text)
+        return Extraction(remember=[], forget=[], asked=False)
+
+    monkeypatch.setattr("app.memory.extraction.gateway.structured", capture)
+
+    async def scenario():
+        storage = checkpoint.memory_storage()
+        for options in ({}, {"has_files": False}, {"has_files": True}):
+            task = task_for(scope(), "그 계약서 지워 줘")
+            await use_memory(task, uuid4(), Script(seen=[]), storage.store, **options)
+
+    asyncio.run(scenario())
+    assert prompts[:2] == [EXTRACT_PROMPT] * 2
+    assert prompts[2].startswith(EXTRACT_PROMPT)
+    rule = prompts[2].removeprefix(EXTRACT_PROMPT)
+    for words in ("사진, 파일, 문서", "forget은 비우고", "asked는 false", "기억도 분명히"):
+        assert words in rule
+
+
 def test_words_from_one_conversation_reach_a_new_one_until_forgotten(reopen):
     owner = scope()
 
@@ -360,27 +438,17 @@ def test_failed_saving_still_answers_and_failed_selection_does_not():
     asyncio.run(scenario())
 
 
-def test_throttled_selection_is_retried_and_other_errors_are_not(monkeypatch):
-    waits = []
-
-    async def wait(seconds):
-        waits.append(seconds)
-
-    monkeypatch.setattr(throttling, "sleep", wait)
+@pytest.mark.parametrize("code", ["ThrottlingException", "AccessDeniedException"])
+def test_selection_surfaces_first_provider_error_without_resending(code):
     task = task_for(scope(), "저녁 골라 줘")
     records = [Memory(text="민수는 매운 걸 못 먹어", source="chat:0")]
 
-    model = Script(errors=[BUSY, BUSY], seen=[])
-    context = asyncio.run(build_context(task, records, model, throttle_delays=(1, 2, 4)))
-    assert context.memories == records and len(waits) == 2
-
-    with pytest.raises(ClientError):
-        asyncio.run(build_context(task, records, Script(errors=[BUSY] * 3), throttle_delays=(1, 2)))
-    denied = ClientError({"Error": {"Code": "AccessDeniedException"}}, "Converse")
-    waits.clear()
-    with pytest.raises(ClientError):
-        asyncio.run(build_context(task, records, Script(errors=[denied]), throttle_delays=(1, 2)))
-    assert waits == []
+    error = ClientError({"Error": {"Code": code}}, "Converse")
+    model = Script(errors=[error], seen=[])
+    with pytest.raises(ClientError) as raised:
+        asyncio.run(build_context(task, records, model, throttle_delays=(1, 2, 4)))
+    assert raised.value is error
+    assert [role for role, _ in model.seen] == ["Selection"]
 
 
 async def finish(run):

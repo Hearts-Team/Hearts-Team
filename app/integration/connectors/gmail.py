@@ -1,9 +1,11 @@
 """Gmail 서비스 연동."""
 
+import base64
 import json
 import sys
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Protocol, TextIO
 from uuid import NAMESPACE_URL, uuid5
@@ -71,10 +73,47 @@ class HistoryExpired(GmailError):
     """cursor가 너무 오래되어 Gmail이 이력을 지웠다. 지금부터 다시 수집해야 한다."""
 
 
+class _PageText(HTMLParser):
+    """HTML 메일에서 화면에 보이는 글만 모은다."""
+
+    def __init__(self):
+        super().__init__()
+        self.parts: list[str] = []
+        self._hidden = 0
+
+    def handle_starttag(self, tag, attrs):
+        self._hidden += tag in ("style", "script")
+
+    def handle_endtag(self, tag):
+        if tag in ("style", "script") and self._hidden:
+            self._hidden -= 1
+
+    def handle_data(self, data):
+        if not self._hidden and (text := data.strip()):
+            self.parts.append(text)
+
+
+def _texts(part: dict, mime: str) -> list[str]:
+    """첨부 파일을 뺀 본문 조각. 답장이나 첨부가 있으면 조각이 여러 겹으로 들어 있다."""
+    if part.get("filename") or any(
+        header.get("name", "").lower() == "content-disposition"
+        and header.get("value", "").lower().startswith("attachment")
+        for header in part.get("headers", ())
+    ):
+        return []
+    found = []
+    data = part.get("body", {}).get("data")
+    if data and part.get("mimeType") == mime:
+        found.append(base64.urlsafe_b64decode(data + "==").decode(errors="replace"))
+    for inner in part.get("parts", []):
+        found += _texts(inner, mime)
+    return found
+
+
 class GmailApi:
     """실제 Gmail 메일함. FakeMailbox와 같은 모양의 기록을 돌려준다.
 
-    받은편지함(INBOX)에 새로 들어온 메일만 보고, 머리글(제목, 보낸 사람)만 읽는다.
+    받은편지함(INBOX)의 변경 이력에서는 머리글만 읽고, 본문은 따로 요청할 때만 읽는다.
     """
 
     def __init__(self, access_token: Callable[[], str], http: httpx.Client | None = None):
@@ -82,19 +121,43 @@ class GmailApi:
         self._http = http or httpx.Client(timeout=30)
 
     def _get(self, path: str, params: dict | list | None = None) -> dict:
+        return self._send("GET", path, params=params).json()
+
+    def _send(self, method: str, path: str, **content) -> httpx.Response:
         try:
-            response = self._http.get(
+            response = self._http.request(
+                method,
                 f"{API}/{path}",
-                params=params,
+                **content,
                 headers={"Authorization": f"Bearer {self._access_token()}"},
             )
         except httpx.HTTPError:
             raise GmailError("Gmail에 연결하지 못했습니다.") from None
         if response.status_code == 404:
             raise LookupError(path)
-        if response.status_code != 200:
+        if not response.is_success:
             raise GmailError(f"Gmail 요청이 실패했습니다 (HTTP {response.status_code}).")
-        return response.json()
+        return response
+
+    def profile(self) -> tuple[str, int]:
+        """연결한 메일 주소와 현재 이력 번호."""
+        data = self._get("profile")
+        return data["emailAddress"], int(data["historyId"])
+
+    def watch(self, topic: str) -> None:
+        """받은편지함이 바뀌면 topic으로 신호를 보내게 한다. 7일 안에 다시 불러야 이어진다."""
+        self._send(
+            "POST",
+            "watch",
+            json={
+                "topicName": topic,
+                "labelIds": ["INBOX"],
+                "labelFilterBehavior": "INCLUDE",
+            },
+        )
+
+    def stop(self) -> None:
+        self._send("POST", "stop")
 
     def latest_history_id(self) -> int:
         return int(self._get("profile")["historyId"])
@@ -130,6 +193,16 @@ class GmailApi:
         # 새 메일이 없는 동안 cursor가 낡아 Gmail이 이력을 지울 수 있다.
         records.append({"id": seen, "type": "checkpoint"})
         return records
+
+    def body(self, message_id: str) -> str:
+        """메일 본문의 글. gmail.readonly 권한이 필요하다. 지워진 메일이면 LookupError를 낸다."""
+        payload = self._get(f"messages/{message_id}", {"format": "full"}).get("payload", {})
+        if plain := "\n".join(_texts(payload, "text/plain")).strip():
+            return plain
+        page = _PageText()
+        page.feed("\n".join(_texts(payload, "text/html")))
+        page.close()
+        return "\n".join(page.parts)
 
     def _message(self, message_id: str) -> dict[str, JsonValue] | None:
         try:

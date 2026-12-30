@@ -6,12 +6,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from botocore.exceptions import ClientError
 from langchain_core.messages import ToolMessage
 
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import StaleProblem
-from app.core import gateway, throttling, usage
+from app.core import usage
 from app.core.bedrock_limiter import shared_limiter
 from app.runtime import check_requests, checkpoint, router, runs
 from app.runtime import checks as check_limits
@@ -340,7 +339,7 @@ def test_hold_timeout_releases_slot_and_only_rechecks_original_proposal(monkeypa
             asyncio.run(asyncio.wait_for(scenario(stage, patch), 5))
 
 
-def test_check_deadline_blocks_model_after_saving_preparing_retrying_or_reserving(monkeypatch):
+def test_check_deadline_blocks_model_after_saving_preparing_waiting_or_reserving(monkeypatch):
     async def scenario(stage, patch):
         scene, storage, model = CheckExample(), checkpoint.memory_storage(), prepare()
         deadline = scene.now() + timedelta(seconds=10)
@@ -353,27 +352,20 @@ def test_check_deadline_blocks_model_after_saving_preparing_retrying_or_reservin
             return reservation
 
         reservation, settle = object(), AsyncMock(return_value=[])
-        if stage == "quota":
-            # 모의 모델도 SDK와 같은 전송 경계를 지난다. 예약 후 만료되면 요청·과금은 없다.
+        limiter = shared_limiter()
+        reserve = AsyncMock(side_effect=expire)
+        if stage in ("queue", "quota"):
+            # 모의 모델도 SDK와 같은 전송 경계를 지난다. 대기 중 만료되면 예약도 없다.
+            if stage == "queue":
+                limiter._models["mock"].cooldown_until = asyncio.get_running_loop().time() + 10
+
             async def limited(messages):
-                usage.active_usage.get().quotas = SimpleNamespace(reserve=expire, settle=settle)
+                usage.active_usage.get().quotas = SimpleNamespace(reserve=reserve, settle=settle)
                 stub = SimpleNamespace(region_name="mock", model_id="mock")
                 async with usage.transmission(stub, messages, {}):
                     pytest.fail("확인 기한이 지난 요청을 전송했습니다.")
 
             model.ainvoke.side_effect = limited
-        elif stage == "retry":
-            invoke = gateway.invoke
-
-            async def retry(**kwargs):
-                kwargs["delays"] = (0.01,)
-                return await invoke(**kwargs)
-
-            patch.setattr(gateway, "invoke", retry)
-            patch.setattr(throttling, "sleep", expire)
-            model.ainvoke.side_effect = ClientError(
-                {"Error": {"Code": "ThrottlingException"}}, "Converse"
-            )
         elif stage == "prepare":
 
             async def late_model(run):
@@ -394,16 +386,24 @@ def test_check_deadline_blocks_model_after_saving_preparing_retrying_or_reservin
                 patch.setattr(checks.ledger, "save", delayed)
             assert (await client.post(path(scene), json=body())).status_code == 202
             (run,) = checks.runs.values()
+            if stage == "queue":
+                await until(lambda: limiter._pending)
+                scene.clock = deadline
+                limiter._models["mock"].cooldown_until = 0
+                limiter._changed.set()
             await run.worker
             assert run.closed_check.reason == "expired"
             assert not run.approval and (await client.get("/api/pending")).json() == []
-            assert model.ainvoke.await_count == int(stage in ("retry", "quota"))
+            assert model.ainvoke.await_count == int(stage in ("queue", "quota"))
+            assert reserve.await_count == int(stage == "quota")
             if stage == "quota":
                 settle.assert_awaited_once_with(reservation, 0, usage=None)
-                assert not shared_limiter()._active and not shared_limiter()._pending
+            else:
+                settle.assert_not_awaited()
+            assert not limiter._active and not limiter._pending
             scene.assert_read_only()
 
-    for stage in ("save", "prepare", "retry", "quota"):
+    for stage in ("save", "prepare", "queue", "quota"):
         with monkeypatch.context() as patch:
             asyncio.run(asyncio.wait_for(scenario(stage, patch), 5))
 

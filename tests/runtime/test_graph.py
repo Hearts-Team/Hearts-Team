@@ -14,13 +14,13 @@ from pydantic import BaseModel, ConfigDict, field_validator
 
 from app.contracts import AgentEvent, Task, TaskStatus, ToolOutcome
 from app.contracts.interfaces import StepDriver, StepSpec, ToolSpec
-from app.core import throttling
+from app.core.bedrock_limiter import BedrockLimiter, defer_retry
 from app.core.config import BEDROCK_THROTTLE_DELAYS
 from app.runtime import AgentRuntime, graph
 from app.runtime.steps import ToolDispatcher
 from app.runtime.trace import RunTrace
 
-from .run_helpers import Bank, model_with, new_scope, read_pages
+from .run_helpers import Bank, model_with, new_scope, read_pages, until
 
 
 @pytest.fixture
@@ -391,22 +391,17 @@ def rejected(code="ThrottlingException", operation="Converse"):
     return ClientError({"Error": {"Code": code, "Message": "private-model"}}, operation)
 
 
-def test_throttle_retries_stop_before_step_wait_limit(task, monkeypatch, caplog):
-    wait = AsyncMock()
-    monkeypatch.setattr(throttling, "sleep", wait)
+def test_throttle_stops_after_one_attempt_without_waiting(task, caplog):
     model = model_with()
     model.ainvoke.side_effect = rejected()
     runtime = AgentRuntime(model, throttle_delays=BEDROCK_THROTTLE_DELAYS)
     events = []
-    result = asyncio.run(runtime.run(task, on_event=events.append))
+    trace = RunTrace(task, events.append)
+    result = asyncio.run(runtime.run(task, trace=trace))
     assert result.status == TaskStatus.FAILED
-    assert events[-1].failure_code == "RETRY_EXHAUSTED"
-    assert events[-2].failure_code == "RETRY_EXHAUSTED"
-    assert model.ainvoke.await_count == 5
-    waits = [c.args[0] for c in wait.await_args_list]
-    assert sum(waits) < 30 <= sum(waits) + 16
-    for delay, base in zip(waits, (1, 2, 4, 8), strict=True):
-        assert base <= delay < base + 1
+    assert events[-1].failure_code == events[-2].failure_code == "BEDROCK_THROTTLED"
+    model.ainvoke.assert_awaited_once()
+    assert trace.throttle_wait == 0
     assert [e.event_type for e in events] == [
         "task_started",
         "model_started",
@@ -418,38 +413,43 @@ def test_throttle_retries_stop_before_step_wait_limit(task, monkeypatch, caplog)
 
 def test_wait_budget_is_shared_across_steps_but_not_runs(task, monkeypatch):
     wait = AsyncMock()
-    monkeypatch.setattr(throttling, "sleep", wait)
     monkeypatch.setattr(graph, "MAX_THROTTLE_WAIT", 3)
-    replies = [rejected(), lookup("once"), rejected()]
-    model = model_with(*replies, *replies)
+    model = model_with()
+
+    async def queued(messages):
+        # 매 단계 첫 송신 전에 2초씩 필요하다. 두 번째는 남은 1초로 시작할 수 없다.
+        await defer_retry(2, fallback=wait)
+        return lookup("once")
+
+    model.ainvoke.side_effect = queued
     runtime = AgentRuntime(
         model, tools=[ToolSpec(tool=read_calendar, needs_approval=False)], throttle_delays=(2, 2)
     )
     for _ in range(2):
         events = []
-        result = asyncio.run(runtime.run(task, on_event=events.append))
+        trace = RunTrace(task, events.append)
+        result = asyncio.run(runtime.run(task, trace=trace))
         assert result.status == TaskStatus.FAILED
-        assert events[-1].failure_code == "RETRY_EXHAUSTED"
+        assert events[-1].failure_code == "QUEUE_TIMEOUT"
+        assert trace.throttle_wait == 2
         assert events[-1].tool_calls == 1
         assert events[-1].model_calls == 2
     assert wait.await_count == 2
-    assert all(2 <= c.args[0] < 3 for c in wait.await_args_list)
+    assert model.ainvoke.await_count == 4
+    assert all(c.args == (2,) for c in wait.await_args_list)
 
 
-def test_plain_timeout_is_not_retried_as_a_model_error(task, monkeypatch):
-    wait = AsyncMock()
-    monkeypatch.setattr(throttling, "sleep", wait)
+def test_plain_timeout_is_not_retried_as_a_model_error(task):
+    trace = RunTrace(task, None)
     model = model_with(TimeoutError())
     runtime = AgentRuntime(model, throttle_delays=BEDROCK_THROTTLE_DELAYS)
-    result = asyncio.run(runtime.run(task))
+    result = asyncio.run(runtime.run(task, trace=trace))
     assert result.message == "모델 호출에 실패했습니다."
     model.ainvoke.assert_awaited_once()
-    wait.assert_not_awaited()
+    assert trace.throttle_wait == 0
 
 
-def test_throttle_after_first_chunk_never_replays_speech(task, monkeypatch):
-    wait = AsyncMock()
-    monkeypatch.setattr(throttling, "sleep", wait)
+def test_throttle_after_first_chunk_never_replays_speech(task):
     model = model_with()
 
     async def partial(messages, *, max_tokens):
@@ -460,32 +460,36 @@ def test_throttle_after_first_chunk_never_replays_speech(task, monkeypatch):
     output = Mock()
     runtime = AgentRuntime(model, throttle_delays=BEDROCK_THROTTLE_DELAYS)
     events = []
-    result = asyncio.run(runtime.run(task, answer_stream=output, on_event=events.append))
+    trace = RunTrace(task, events.append)
+    result = asyncio.run(runtime.run(task, answer_stream=output, trace=trace))
     assert result.status == TaskStatus.FAILED
     assert events[-1].failure_code == "BEDROCK_THROTTLED"
     output.feed.assert_called_once_with("첫 문장.")
     model.astream.assert_called_once()
-    wait.assert_not_awaited()
+    assert trace.throttle_wait == 0
 
 
-def test_cancel_while_throttled_stops_pending_retry(task, monkeypatch):
+def test_cancel_during_shared_cooldown_removes_unsent_request(task):
     events = []
-    model = model_with(rejected(), AIMessage(content="늦은 답변"))
+    model = model_with()
     runtime = AgentRuntime(model, throttle_delays=BEDROCK_THROTTLE_DELAYS)
 
     async def scenario():
-        started = asyncio.Event()
+        limiter = BedrockLimiter()
+        limiter._models["chat"].cooldown_until = asyncio.get_running_loop().time() + 10
 
-        async def wait(delay):
-            started.set()
-            await asyncio.Future()
+        async def queued(messages):
+            async with limiter.request("chat"):
+                pytest.fail("대기 중 취소한 요청을 전송했습니다.")
 
-        monkeypatch.setattr(throttling, "sleep", wait)
+        model.ainvoke.side_effect = queued
         running = asyncio.create_task(runtime.run(task, on_event=events.append))
-        await asyncio.wait_for(started.wait(), timeout=2)
+        await until(lambda: limiter._pending)
+        assert not limiter._pending[0].retry
         running.cancel()
         with pytest.raises(asyncio.CancelledError):
             await running
+        assert not limiter._pending and not limiter._active
 
     asyncio.run(scenario())
     model.ainvoke.assert_awaited_once()

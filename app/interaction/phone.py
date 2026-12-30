@@ -219,6 +219,11 @@ class CallView(BaseModel):
     max_seconds: int = MAX_SECONDS
     reporting: bool
     end_reason: str | None = None
+    ended_at: AwareDatetime | None = None
+    connected_at: AwareDatetime | None = None
+    connection_estimated: bool | None = None
+    ai_started_at: AwareDatetime | None = None
+    termination_requested_at: AwareDatetime | None = None
     result: Report | None = None
     error: str | None = None
     finished: bool
@@ -331,6 +336,12 @@ class Call(BaseModel):
             reporting=bool(client.settings.result_url),
             status=status,
             end_reason=receipt.endReason if receipt else None,
+            ended_at=receipt.endedAt if receipt and self.finished else None,
+            connected_at=receipt.answeredAt if receipt else None,
+            connection_estimated=receipt.answerEstimated if receipt else None,
+            ai_started_at=receipt.aiStartedAt if receipt else None,
+            termination_requested_at=receipt.terminationRequestedAt if receipt else None,
+            max_seconds=receipt.timeLimit if receipt and receipt.timeLimit else MAX_SECONDS,
             finished=self.finished,
             result=result,
             error=error,
@@ -345,9 +356,15 @@ class PhoneService:
         self.store: BaseStore = InMemoryStore()
         self.calls: dict[UUID, Call] = {}
         # KAT 유료 발신 비용을 막는다. 0이면 발신하지 않는다.
-        self.daily_per_user = _limit("HEARTS_KAT_DAILY_CALLS", 10)
+        self.daily_per_user = _limit("HEARTS_KAT_DAILY_CALLS", 20)
         self.daily_total = _limit("HEARTS_KAT_DAILY_CALLS_TOTAL", 100)
         self._dial_count_lock = asyncio.Lock()
+        self._paired_users: dict[UUID, UUID] = {}
+
+    def share_dial_limit(self, api: Scope, web: Scope) -> None:
+        """같은 계정의 두 범위는 통화 기록을 분리하고 발신 횟수만 합산한다."""
+        self._paired_users[api.user_id] = web.user_id
+        self._paired_users[web.user_id] = api.user_id
 
     async def count_dial(self, scope: Scope) -> str | None:
         """발신 직전에 오늘(KST) 발신 수를 하나 늘린다. 한도를 넘으면 늘리지 않고 사유를 돌려준다.
@@ -364,7 +381,12 @@ class PhoneService:
             mine_count = mine.value["count"] if mine else 0
             if total_count >= self.daily_total:
                 return f"오늘 서버 전체 발신 한도({self.daily_total}통)를 넘어 전화하지 않았습니다."
-            if mine_count >= self.daily_per_user:
+            # 기존에 각 범위로 저장한 오늘의 횟수도 그대로 센다.
+            other_count = 0
+            if paired := self._paired_users.get(scope.user_id):
+                other = await self.store.aget(namespace, str(paired))
+                other_count = other.value["count"] if other else 0
+            if mine_count + other_count >= self.daily_per_user:
                 return f"오늘 발신 한도({self.daily_per_user}통)를 넘어 전화하지 않았습니다."
             await self.store.aput(namespace, "total", {"count": total_count + 1}, ttl=ttl)
             await self.store.aput(namespace, user, {"count": mine_count + 1}, ttl=ttl)
@@ -636,8 +658,8 @@ class PhoneService:
             try:
                 updated = await invoke(call.group, call.receipt.requestId)
                 if updated.requestId != call.receipt.requestId or (
-                    call.inquiry
-                    and call.receipt.callHistoryId
+                    call.receipt.callHistoryId
+                    and (call.inquiry or updated.callHistoryId)
                     and updated.callHistoryId != call.receipt.callHistoryId
                 ):
                     raise KatError("KAT 통화 ID 불일치")

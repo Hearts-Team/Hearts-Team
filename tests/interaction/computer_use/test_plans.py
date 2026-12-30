@@ -52,19 +52,17 @@ def plan(*steps):
     ],
 )
 def test_invalid_tail_rejects_the_entire_plan(steps):
-    model = Script(plan(*steps))
+    model = Script(plan(*steps), plan(*steps))
     planner = agent.Planner(lambda: model, GOAL)
     with pytest.raises(agent.StopBrowsing, match="invalid_action"):
         asyncio.run(planner.choose(initial(), [], "open"))
-    assert planner.pending is None and planner.calls == 1
+    assert planner.pending is None and planner.calls == 2
 
 
 def test_submit_is_terminal_and_already_checked_values_are_skipped():
     view = edited()
     view["controls"][3]["checked"] = True
     planner = agent.Planner(lambda: Script(plan(SUBMIT, SORT), plan(CHECK, SORT, SUBMIT)), GOAL)
-    with pytest.raises(agent.StopBrowsing, match="invalid_action"):
-        asyncio.run(planner.choose(view, [], "fill"))
     assert asyncio.run(planner.choose(view, [], "fill")) == dict(**SORT, revision=2)
     next_view = deepcopy(view)
     next_view["revision"] += 1

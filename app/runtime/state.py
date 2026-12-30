@@ -41,6 +41,8 @@ class RunProgress(TypedDict):
     lookups: list[dict[str, JsonValue]]
     search: dict[str, JsonValue] | None
     venues: NotRequired[dict[str, JsonValue]]
+    # 등록한 파일 도구의 조회 결과와 같은 체크포인트에 저장한다. 이름·경로·본문은 제외한다.
+    file_revisions: NotRequired[dict[str, str]]
 
 
 class ReviewState(TypedDict):

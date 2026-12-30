@@ -55,36 +55,27 @@ def test_role_and_stage_names_match_the_application():
     assert PRODUCT_STAGES == set(get_args(Stage.__value__))
 
 
-def test_real_transmissions_reconcile_once_and_partial_logs_stay_unknown(
-    client, api, monkeypatch, run_logs
-):
-    monkeypatch.setattr("app.runtime.runs.BEDROCK_THROTTLE_DELAYS", (0,))
-    monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_THROTTLE_DELAYS", (0,))
-    monkeypatch.setattr("app.core.throttling.random.random", lambda: 0.0)
+def test_real_transmissions_reconcile_once_and_partial_logs_stay_unknown(client, api, run_logs):
     sent, responses = api
     responses.extend(
         [
             response(call("get_schedule", day="화요일")),
-            {
-                "status_code": 429,
-                "json": {"error": {"code": "rate_limit_exceeded", "message": PRIVATE}},
-            },
             response(message(PRIVATE)),
         ]
     )
     summary = finished(client)
     logs = run_logs()
-    assert len(sent) == 3 and PRIVATE in json.dumps(sent[0])
+    assert len(sent) == 2 and PRIVATE in json.dumps(sent[0])
 
     event = inputs.product(summary, logs, 1)
     assert event == inputs.product(summary, logs + logs, 1)
     assert event["outcome"] == "completed" and event["duration_us"] > 0
     assert event["total_requests"] == event["ledger_requests"] == len(sent)
-    assert (event["retries"], event["input_tokens"], event["output_tokens"]) == (1, 24, 8)
+    assert (event["retries"], event["input_tokens"], event["output_tokens"]) == (0, 24, 8)
     assert event["estimated_nano_usd"] == 64_000
 
     result = summarize(event)
-    assert (result["facts"]["requests"], result["facts"]["tokens"]) == (3, 32)
+    assert (result["facts"]["requests"], result["facts"]["tokens"]) == (2, 32)
     assert not {"requests", "tokens", "retries"} & set(result["missing"])
     assert_not_judged(result)
     for output in (event, result):
@@ -94,8 +85,8 @@ def test_real_transmissions_reconcile_once_and_partial_logs_stay_unknown(
     signals = collected["signals"]
     assert {k: v for k, v in collected.items() if k != "signals"} == event
     for name, total in (
-        ("requests", 3),
-        ("retries", 1),
+        ("requests", 2),
+        ("retries", 0),
         ("input_tokens", 24),
         ("output_tokens", 8),
         ("cache_read_tokens", 0),
@@ -106,7 +97,7 @@ def test_real_transmissions_reconcile_once_and_partial_logs_stay_unknown(
     assert [(stages[n]["count"], stages[n]["failed"]) for n in ("model", "tool", "llm")] == [
         (2, 0),
         (1, 0),
-        (3, 1),
+        (2, 0),
     ]
     assert all(stages[name]["duration_us"] is not None for name in ("task", "model", "tool", "llm"))
     assert signals["counters"]["completed"] == 1 and signals["counters"]["parallel_us"] == 0
@@ -121,9 +112,9 @@ def test_real_transmissions_reconcile_once_and_partial_logs_stay_unknown(
     # 전송 한 건이나 종료 기록이 빠지면 요약의 합계도 확인한 값으로 쓰지 않는다.
     first = next(row for row in logs if row["stage"] == "llm")
     unfinished = [r for r in logs if (r["stage"], r["status"]) != ("task", "completed")]
-    for rows, ledger in (([r for r in logs if r is not first], 2), (unfinished, None)):
+    for rows, ledger in (([r for r in logs if r is not first], 1), (unfinished, None)):
         partial = inputs.product(summary, rows, 1)
-        assert (partial["total_requests"], partial["ledger_requests"]) == (3, ledger)
+        assert (partial["total_requests"], partial["ledger_requests"]) == (2, ledger)
         unknown = summarize(partial)
         assert unknown["facts"]["tokens"] is unknown["facts"]["estimated_nano_usd"] is None
         assert set(unknown["missing"]) >= {"requests", "tokens", "retries"}
@@ -134,7 +125,7 @@ def test_real_transmissions_reconcile_once_and_partial_logs_stay_unknown(
     # 요약보다 많은 전송은 종료 기록이 없어도 남긴다. 요약과 맞는 일부 로그로 덮을 수 없다.
     usage = {
         **summary["bedrock"],
-        "total_requests": 2,
+        "total_requests": 1,
         "retries": 0,
         "input_tokens": 12,
         "output_tokens": 4,
@@ -142,26 +133,29 @@ def test_real_transmissions_reconcile_once_and_partial_logs_stay_unknown(
     }
     short = {**summary, "bedrock": usage}
     excess = inputs.product(short, unfinished, 1)
-    assert (excess["total_requests"], excess["ledger_requests"]) == (2, 3)
+    assert (excess["total_requests"], excess["ledger_requests"]) == (1, 2)
     over = summarize(excess)
-    assert over["row"]["request_ledger"] == {"r1": 3} and "requests" in over["missing"]
+    assert over["row"]["request_ledger"] == {"r1": 2} and "requests" in over["missing"]
     assert_not_judged(over)
 
     last = [row for row in logs if row["stage"] == "llm"][-1]
     narrow = inputs.product(short, [r for r in logs if r is not last], 1)
-    assert narrow["total_requests"] == narrow["ledger_requests"] == 2
+    assert narrow["total_requests"] == narrow["ledger_requests"] == 1
     assert "requests" not in summarize(narrow)["missing"]
     with pytest.raises(ValueError, match="invalid_record"):
         summarize(excess, narrow)
 
 
-def test_failed_run_keeps_its_request_but_not_a_zero_cost(client, api, run_logs):
+@pytest.mark.parametrize(
+    "status,code", [(429, "rate_limit_exceeded"), (503, "service_unavailable")]
+)
+def test_failed_run_keeps_its_request_but_not_a_zero_cost(client, api, run_logs, status, code):
     sent, responses = api
     responses.append(
         {
-            "status_code": 503,
+            "status_code": status,
             "headers": {"retry-after": "120"},
-            "json": {"error": {"code": "service_unavailable", "message": PRIVATE}},
+            "json": {"error": {"code": code, "message": PRIVATE}},
         }
     )
     summary = finished(client)

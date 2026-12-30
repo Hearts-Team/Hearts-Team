@@ -1,7 +1,7 @@
 """외부 서비스 접근 동의와 토큰 관리.
 
 지금은 개발자 컴퓨터에서 테스트 계정으로 Google에 로그인하는 흐름만 있다.
-서버에 토큰을 저장하는 방식은 개인정보 결정(보관 위치와 암호화) 뒤에 만든다.
+서버에서 사용자별 토큰을 암호화해 보관하는 저장소는 connections.py에 있다.
 
     uv run --locked python -m app.integration.oauth login
 
@@ -40,9 +40,13 @@ class OAuthError(Exception):
     """응답 본문과 비밀값을 담지 않는 오류. 무슨 일이 실패했는지만 알린다."""
 
 
+class GrantRejected(OAuthError):
+    """코드나 갱신 토큰이 만료됐거나 사용자가 권한을 철회했다. 다시 동의받아야 한다."""
+
+
 @dataclass(frozen=True)
 class Client:
-    """Google Cloud에서 받은 데스크톱 앱 신분증."""
+    """Google Cloud에서 받은 앱 신분증. iOS 앱에는 비밀값이 없다."""
 
     client_id: str
     client_secret: str = field(repr=False)
@@ -129,12 +133,23 @@ def _wait_for_code(server: HTTPServer, state: str, timeout: float) -> str:
     raise OAuthError("로그인 시간이 지났습니다. 다시 시도하세요.")
 
 
+def _error(response: httpx.Response) -> str | None:
+    try:
+        return response.json().get("error")
+    except (ValueError, AttributeError):
+        return None
+
+
 def _exchange(client: Client, data: dict[str, str], http: httpx.Client) -> dict:
-    payload = {"client_id": client.client_id, "client_secret": client.client_secret} | data
+    payload = {"client_id": client.client_id} | data
+    if client.client_secret:
+        payload["client_secret"] = client.client_secret
     try:
         response = http.post(client.token_uri, data=payload)
     except httpx.HTTPError:
         raise OAuthError("Google 토큰 서버에 연결하지 못했습니다.") from None
+    if response.status_code == 400 and _error(response) == "invalid_grant":
+        raise GrantRejected("Google 권한이 만료되었거나 철회되었습니다.")
     if response.status_code != 200:
         # 본문에 요청 정보가 섞일 수 있어 상태 코드만 알린다.
         raise OAuthError(f"토큰을 받지 못했습니다 (HTTP {response.status_code}).")

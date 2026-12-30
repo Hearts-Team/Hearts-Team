@@ -20,6 +20,7 @@ map $uri $hearts_route {
     ~^/docs(?:/|$) docs;
     ~^/(?:api/|admin/)?runs(?:/|$) runs;
     ~^/(?:login|logout)$ auth;
+    /gmail/push gmail;
 }
 log_format hearts_private escape=json
     '{"time":"$time_iso8601","method":"$hearts_method","route":"$hearts_route",'
@@ -99,6 +100,18 @@ server {
         proxy_set_header Cookie "";
     }
 
+    # Google Pub/Sub의 새 메일 신호 전용. 앱에서 Google이 서명한 토큰을 확인한다.
+    location = /gmail/push {
+        auth_basic off;
+        limit_except POST { deny all; }
+        limit_req zone=hearts_dev burst=30 nodelay;
+        proxy_pass http://127.0.0.1:8000/gmail/push;
+        proxy_set_header Host $host;
+        proxy_set_header X-Hearts-User "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Cookie "";
+    }
+
     location = /health {
         limit_except GET { deny all; }
         proxy_pass http://127.0.0.1:8000/health;
@@ -107,11 +120,33 @@ server {
         proxy_set_header X-Forwarded-Proto https;
     }
 
+    # 채팅에 첨부하는 파일. 본문 한도는 이 경로에서만 올리고, 10MB 검사는 FastAPI가 한다.
+    # 임시 파일에 모으지 않고 바로 넘겨 사진이 호스트 디스크에 남지 않게 하고, 키를 본문보다 먼저 확인한다.
+    # FastAPI는 동시에 여덟 개만 받으므로 차례를 기다리는 동안 연결을 끊지 않는다.
+    location = /api/runs/files {
+        limit_except POST { deny all; }
+        auth_basic off;
+        client_max_body_size 11m;
+        client_body_timeout 30s;
+        proxy_request_buffering off;
+        proxy_send_timeout 180s;
+        limit_req zone=hearts_dev burst=30 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header Authorization "";
+        proxy_set_header Cookie "";
+    }
+
     # 웹·API·관리자 모두 runs 하위 경로와 실행 ID 검증을 FastAPI에 맡긴다.
     # 키 관리 등 인증이 다른 기능은 runs 아래에 등록하지 않는다.
     # X-API-Key만 클라이언트 인증에 사용합니다. 키 관리 경로는 포함하지 않습니다.
     # 위젯은 API 키 경로에서만 허용한다.
-    location ~ "^/api/(?:config|calendar/events(?:/[0-9a-fA-F-]{36})?|devices/[0-9a-fA-F-]{36}|notifications|proposals(?:/[0-9a-fA-F-]{36}(?:/check)?)?|pending|phone-calls(?:/[0-9a-fA-F-]{36}(?:/(?:decision|end))?)?|widgets(?:/events|/calendar|/preferences|/(?:collections|items)/[A-Za-z0-9_-]{1,100}|/[A-Za-z0-9_-]{1,100}/actions)?|runs(?:/[A-Za-z0-9_-]+)*)$" {
+    location ~ "^/api/(?:account|answer-reports|config|connections/gmail|calendar/events(?:/[0-9a-fA-F-]{36})?|devices/[0-9a-fA-F-]{36}|notifications|proposals(?:/[0-9a-fA-F-]{36}(?:/check)?)?|pending|phone-calls(?:/[0-9a-fA-F-]{36}(?:/(?:decision|end))?)?|widgets(?:/events|/calendar|/preferences|/(?:collections|items)/[A-Za-z0-9_-]{1,100}|/[A-Za-z0-9_-]{1,100}/actions)?|runs(?:/[A-Za-z0-9_-]+)*)$" {
         auth_basic off;
         limit_req zone=hearts_dev burst=30 nodelay;
         proxy_pass http://127.0.0.1:8000;
@@ -157,6 +192,71 @@ server {
         proxy_set_header Cookie "";
     }
 
+    # Apple과 카카오 로그인 및 일회용 난수 발급
+    location = /api/auth/apple {
+        limit_except POST { deny all; }
+        auth_basic off;
+        limit_req zone=hearts_login burst=5 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Cookie "";
+    }
+
+    location = /api/auth/apple/nonce {
+        limit_except POST { deny all; }
+        auth_basic off;
+        limit_req zone=hearts_login burst=5 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Cookie "";
+    }
+
+    location = /api/auth/kakao {
+        limit_except POST { deny all; }
+        auth_basic off;
+        limit_req zone=hearts_login burst=5 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Cookie "";
+    }
+
+    location = /api/auth/kakao/nonce {
+        limit_except POST { deny all; }
+        auth_basic off;
+        limit_req zone=hearts_login burst=5 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Hearts-User "";
+        include /etc/nginx/hearts-proxy-key.conf;
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Cookie "";
+    }
+
     # FastAPI가 로그인 화면을 제공하고 세션 쿠키를 검사한다.
     location ~ "^/(?:index[.]html|style[.]css|login[.]js|playground[.]js|heart[.]svg|mascot[.]svg|config|logout|phone-calls(?:/[0-9a-fA-F-]{36}(?:/(?:decision|end))?)?|runs(?:/[A-Za-z0-9_-]+)*)?$" {
         auth_basic off;
@@ -173,7 +273,7 @@ server {
     }
 
     # 관리자 화면과 기존 키 관리 API는 Basic 인증만 사용한다.
-    location ~ "^/(?:admin/(?:config|phone-calls(?:/[0-9a-fA-F-]{36}(?:/(?:decision|end))?)?|runs(?:/[A-Za-z0-9_-]+)*)?|(?:admin/)?developer/keys(?:/[0-9a-fA-F-]{36})?)$" {
+    location ~ "^/(?:admin/(?:config|phone-calls(?:/[0-9a-fA-F-]{36}(?:/(?:decision|end))?)?|runs(?:/[A-Za-z0-9_-]+)*)?|(?:admin/)?developer/(?:keys|answer-reports)(?:/[0-9a-fA-F-]{36})?)$" {
         rewrite ^/admin(/.*)$ $1 break;
         auth_basic "Hearts dev";
         auth_basic_user_file /etc/nginx/hearts.htpasswd;

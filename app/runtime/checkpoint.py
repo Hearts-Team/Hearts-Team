@@ -7,8 +7,9 @@ import socket
 import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
+from functools import partial
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -26,6 +27,7 @@ from app.core.config import RUNTIME_RETENTION_MINUTES
 from app.core.key_usage import UsageLedger
 from app.core.metrics import MetricsLedger
 from app.core.quota import QuotaManager
+from app.integration.files import Blobs, delete_expired_files, memory_files, open_blobs
 from app.memory.idempotency import delete_expired_operations
 from app.memory.store import MemoryPostgresStore, delete_expired_memories
 
@@ -62,6 +64,9 @@ def decode_run_entry(
 class RuntimeStore(MemoryPostgresStore):
     """만료된 실행과 해당 LangGraph 스레드를 같은 트랜잭션에서 정리한다."""
 
+    # 설정하지 않으면 첨부 기록을 그대로 둔다. 원본을 지울 수 없는데 기록만 지우면 찾지 못한다.
+    blobs: Blobs | None = None
+
     async def shorten_legacy_retention(self) -> None:
         # 기본 TTL 변경만으로는 이미 저장된 행의 만료 시각이 바뀌지 않는다.
         # 마지막 쓰기 기준으로 줄이되 만료된 기록을 되살리거나 활동 기한을 바꾸지 않는다.
@@ -87,12 +92,17 @@ class RuntimeStore(MemoryPostgresStore):
         # 다른 종류의 정리는 계속하되 실패는 주기 작업에 돌려준다.
         removed = 0
         errors = []
-        for sweep in (
+        sweeps = [
+            _delete_expired_reports,
             _delete_expired_items,
             delete_expired_memories,
             _delete_expired_runs,
             delete_expired_operations,
-        ):
+        ]
+        if self.blobs is not None:
+            # 외부 저장소를 기다리므로 마지막에 둔다.
+            sweeps.append(partial(delete_expired_files, store=self, blobs=self.blobs))
+        for sweep in sweeps:
             try:
                 async with self.conn.connection() as conn:
                     removed += await sweep(conn)
@@ -103,6 +113,13 @@ class RuntimeStore(MemoryPostgresStore):
         if errors:
             raise ExceptionGroup("만료 항목 정리에 실패했습니다.", errors)
         return removed
+
+
+async def _delete_expired_reports(conn: AsyncConnection) -> int:
+    rows = await conn.execute(
+        "DELETE FROM runtime.answer_reports WHERE created_at <= now() - interval '30 days'"
+    )
+    return rows.rowcount
 
 
 async def _delete_expired_items(conn: AsyncConnection) -> int:
@@ -157,6 +174,12 @@ class Storage:
     metrics: MetricsLedger = field(default_factory=MetricsLedger)
     quotas: QuotaManager = field(default_factory=QuotaManager)
     shared: bool = False
+    # 첨부 원본의 저장소. None이면 첨부를 받지 않는다.
+    blobs: Blobs | None = field(default=None, repr=False, compare=False)
+    # 본문을 메모리에 두는 업로드의 수를 제한한다. 느린 연결 몇 개가 자리를 모두 차지하지 않게 여유를 둔다.
+    upload_slots: asyncio.Semaphore = field(
+        default_factory=lambda: asyncio.Semaphore(8), repr=False, compare=False
+    )
     # 저장 여부를 모르는 행만 추적한다. 요청 본문과 실행 객체는 보관하지 않는다.
     unconfirmed: dict[tuple[Scope, UUID], tuple[UUID, asyncio.TimerHandle]] = field(
         default_factory=dict, repr=False
@@ -261,8 +284,15 @@ async def open_storage() -> AsyncIterator[Storage]:
         minutes = int(value)
         if not 0 < minutes <= 2_147_483_647:
             raise ValueError("활동 내역 보관 시간(분)이 허용 범위를 벗어났습니다.")
+    blobs = await asyncio.to_thread(open_blobs, durable=bool(url))
     if not url:
-        yield memory_storage()
+        storage = memory_storage()
+        if blobs is None:
+            yield storage
+            return
+        storage = replace(storage, blobs=blobs)
+        async with memory_files(storage.store, blobs):
+            yield storage
         return
     async with AsyncConnectionPool(
         url,
@@ -289,11 +319,28 @@ async def open_storage() -> AsyncIterator[Storage]:
         }
         async with RuntimeStore(pool, ttl=ttl) as store:
             await store.setup()
+            async with pool.connection() as conn:
+                await conn.execute("""
+                    CREATE TABLE IF NOT EXISTS runtime.answer_reports (
+                        report_id uuid PRIMARY KEY,
+                        user_id uuid NOT NULL,
+                        assistant_id uuid NOT NULL,
+                        reason text NOT NULL,
+                        answer varchar(8000) NOT NULL,
+                        details varchar(500) NOT NULL,
+                        created_at timestamptz NOT NULL DEFAULT now()
+                    )
+                """)
+                await conn.execute(
+                    "CREATE INDEX IF NOT EXISTS answer_reports_created "
+                    "ON runtime.answer_reports (created_at)"
+                )
             await store.shorten_legacy_retention()
+            store.blobs = blobs
             await store.start_ttl_sweeper()
             # 활동은 기록마다 별도 TTL을 지정한다. 기억은 ttl=None으로 저장하고 기억에 적힌 만료 시각으로 지운다.
             history = ActivityHistory(store, minutes=minutes) if minutes else ActivityHistory()
             try:
-                yield Storage(saver, store, history)
+                yield Storage(saver, store, history, blobs=blobs)
             finally:
                 await store.stop_ttl_sweeper()

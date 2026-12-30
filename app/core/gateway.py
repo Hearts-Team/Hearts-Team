@@ -29,7 +29,7 @@ def build(role: ModelRole, routes: ModelRoutes | None = None):
 
 @contextmanager
 def step(role: ModelRole, context: UsageTracker | None = None, *, answer: type | None = None):
-    """한 판단 안의 형식 재요청과 429 재시도는 같은 호출 ID를 쓴다. answer는 요청할 응답 형식이다."""
+    """한 판단 안의 형식 재요청은 같은 호출 ID를 쓴다. answer는 요청할 응답 형식이다."""
     tracker = context or active_usage.get() or UsageTracker()
     if tracker.routes is None:
         tracker.routes = ModelRoutes.load()
@@ -88,7 +88,7 @@ class ToolBindings:
 
 
 async def _attempt(chain, messages, options):
-    # 재시도마다 입력을 다시 만든다. 서버의 검증 함수는 LangChain 옵션에 섞지 않는다.
+    # 서버의 검증 함수는 LangChain 옵션에 섞지 않는다.
     while True:
         request = await messages() if callable(messages) else messages
         try:
@@ -161,7 +161,7 @@ async def stream(
     budget: WaitBudget | None = None,
     **options,
 ) -> None:
-    """첫 조각을 받기 전까지만 재시도한다. 소비자 오류로 발화가 반복되지 않는다."""
+    """미전송 상태에서 근거가 바뀐 경우만 입력을 다시 만든다. 빈 조각도 수신으로 본다."""
     received = False
     with step(role, context):
         chat = await resolve(role, model)
@@ -185,4 +185,4 @@ async def stream(
                 await verify_evidence()
                 return
 
-        await retry_model(read, delays, budget=budget, can_retry=lambda: not received)
+        await retry_model(read, delays, budget=budget)

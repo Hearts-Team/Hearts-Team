@@ -73,6 +73,7 @@ class FakeKat:
                 "requestId": self.request_id,
                 "status": self.state,
                 "callHistoryId": "history",
+                **getattr(self, "timing", {}),
             }
         else:
             pytest.fail(path)
@@ -1175,4 +1176,43 @@ def test_daily_dial_limit_defaults(monkeypatch):
     monkeypatch.delenv("HEARTS_KAT_DAILY_CALLS", raising=False)
     monkeypatch.setenv("HEARTS_KAT_DAILY_CALLS_TOTAL", "많이")
     service = PhoneService(Mock())
-    assert (service.daily_per_user, service.daily_total) == (10, 100)
+    assert (service.daily_per_user, service.daily_total) == (20, 100)
+
+    async def scenario():
+        for _ in range(5):
+            owner = Scope(user_id=uuid4(), assistant_id=uuid4())
+            for _ in range(20):
+                assert await service.count_dial(owner) is None
+        another = Scope(user_id=uuid4(), assistant_id=uuid4())
+        assert "서버 전체 발신 한도(100통)" in await service.count_dial(another)
+
+    asyncio.run(scenario())
+
+
+def test_live_timing_is_forwarded_only_for_the_same_call(client, fake):
+    path = prepare(client)
+    fake.state = "RINGING"
+    first = client.post(path + "/decision", json={"approve": True}).json()
+    assert first["connected_at"] is None
+    fake.timing = {
+        "answeredAt": "2026-12-01T01:02:03Z",
+        "answerEstimated": False,
+        "timeLimit": 120,
+        "aiStartedAt": "2026-12-01T01:02:04Z",
+        "terminationRequestedAt": "2026-12-01T01:02:25Z",
+    }
+    fake.state = "IN_PROGRESS"
+    live = client.get(path).json()
+    assert live["connected_at"] == fake.timing["answeredAt"]
+    assert live["ai_started_at"] == fake.timing["aiStartedAt"]
+    assert live["termination_requested_at"] == fake.timing["terminationRequestedAt"]
+    assert live["max_seconds"] == 120 and live["connection_estimated"] is False
+    assert live["result"] is None and not live["finished"]
+    assert "transcript" not in live
+    fake.timing["callHistoryId"] = "different-history"
+    assert client.get(path).status_code == 502
+    assert len(fake.dials) == 1
+    del fake.timing["callHistoryId"]
+    fake.timing["endedAt"] = "2026-12-01T01:02:30Z"
+    fake.state = "COMPLETED"
+    assert client.get(path).json()["ended_at"] == fake.timing["endedAt"]

@@ -89,6 +89,9 @@ STEPS = {
     "tool.save_venue_schedule": Step("Hearts 일정 저장", "Runtime", internal=True),
     "tool.remember_preference": Step("선호 기억", "Runtime"),
     "tool.change_setting": Step("설정 변경", "Runtime"),
+    "tool.find_files": Step("파일 찾기", "Runtime", internal=True),
+    "tool.open_file": Step("파일 열기", "Runtime", internal=True),
+    "tool.delete_files": Step("파일 삭제", "Runtime"),
     "tool.other": Step("그 밖의 도구", "Runtime"),
     "llm.agent": Step("대화 판단 모델", "Runtime"),
     "llm.chat": Step("일반 대화 모델", "Runtime"),
@@ -260,7 +263,7 @@ class MetricsLedger:
         else:
             data["input"] += tokens
             data["output"] += record["output_tokens"]
-            # 거절된 요청은 0토큰으로 정산한다. 요청이 작아진 것으로 보지 않게 분포에서는 뺀다.
+            # 이전 기록에 남은 0토큰 항목은 입력 크기 분포에서 제외한다.
             if tokens:
                 data[f"h.input.{bucket(tokens)}"] += 1
         if (cost := record.get("cost_nano_usd")) is None:

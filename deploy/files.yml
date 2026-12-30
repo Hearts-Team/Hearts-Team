@@ -1,0 +1,65 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Hearts dev private storage for files attached to chats
+Parameters:
+  HostRoleArn:
+    Type: String
+    AllowedPattern: 'arn:aws:iam::[0-9]{12}:role/hearts-dev-HostRole-[a-zA-Z0-9]+'
+
+Resources:
+  # Versioning stays off: a deleted photo must not survive as an old version.
+  Files:
+    Type: AWS::S3::Bucket
+    # Not retained. S3 refuses to delete a bucket that still holds objects, so deleting the
+    # stack fails until an operator empties it instead of leaving files nobody manages.
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          # Safety net. The API deletes files within 30 days of sending, at most an hour after upload.
+          - Id: ExpireFiles
+            Status: Enabled
+            ExpirationInDays: 31
+          - Id: AbortIncompleteUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+  FilesPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Files
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: RequireTLS
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt Files.Arn
+              - !Sub '${Files.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+          # No s3:ListBucket. Object names are random and only the API's own records hold them, so
+          # the role alone cannot enumerate files. S3 answers 403, not 404, for a missing object.
+          - Sid: StoreReadAndDeleteFiles
+            Effect: Allow
+            Principal: {AWS: !Ref HostRoleArn}
+            Action: [s3:PutObject, s3:GetObject, s3:DeleteObject]
+            Resource: !Sub '${Files.Arn}/*'
+Outputs:
+  FilesBucket:
+    Value: !Ref Files
