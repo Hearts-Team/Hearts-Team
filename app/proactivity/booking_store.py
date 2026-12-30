@@ -140,6 +140,19 @@ class BookingStore(Store):
         with self._engine.connect() as conn:
             return [Receipt.read(row) for row in conn.execute(kept).mappings()]
 
+    def keep(self, owner: Scope, item: Receipt, until: datetime) -> None:
+        """그때까지 이 접수를 지우지 않는다. 이미 더 오래 남길 접수는 그대로 둔다."""
+        with self._engine.begin() as conn:
+            conn.execute(
+                receipts.update()
+                .where(
+                    _owned(receipts, owner),
+                    receipts.c.event_id == item.event_id,
+                    receipts.c.expires_at < until,
+                )
+                .values(expires_at=until)
+            )
+
     def prepare_offer(self, owner: Scope, item: Receipt, periods: Periods) -> bool:
         """최초 제안을 만들 때만 가능 시간을 고정한다. 재시작·중복 접수로 승인 조건을 바꾸지 않는다."""
         return self._revise(owner, item, periods=periods.saved())

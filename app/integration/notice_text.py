@@ -181,6 +181,8 @@ def says_booked(text: str) -> bool:
 
 def asks_rebooking(text: str) -> bool:
     """잡아 둔 예약이 없어졌다는 글인가. 그러면 일정에 남아 있는 방문을 갈 날로 믿을 수 없다."""
+    if _clean(text, _SENDS_CODE) is None:
+        return False  # 광고이거나 인증 값을 보내는 글이다.
     return says_cancelled(text) or bool(_REBOOK.search(unicodedata.normalize("NFKC", text)))
 
 
