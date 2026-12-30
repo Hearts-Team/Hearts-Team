@@ -1,4 +1,4 @@
-"""공개 가입한 계정은 서버에 등록한 번호로만 전화한다. 실제 KAT와 로그인 서비스에 접속하지 않는다."""
+"""일반 전화는 모든 계정에 같은 발신 규칙을 적용한다. 실제 KAT와 로그인 서비스에 접속하지 않는다."""
 
 from uuid import uuid4
 
@@ -6,13 +6,12 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app.contracts import Action, ToolOutcome
+from app.contracts import Action
 from app.core.developer_keys import issue
-from app.interaction.phone import SIGNUP_REFUSED
 from app.playground import scope_for
 from tests.interaction.test_phone import FakeKat
 
-from .api_helpers import HOST, create_app
+from .api_helpers import HOST, create_app, login
 
 LISTED, OTHER = "01000000001", "01000000000"
 SIGNUPS = ("google:a", "apple:a", "kakao:a")
@@ -47,38 +46,29 @@ def approve(client, headers, response):
     return client.post(url, headers=headers, json={"approve": True}).raise_for_status().json()
 
 
-@pytest.mark.parametrize("owner", SIGNUPS)
+@pytest.mark.parametrize("owner", [*SIGNUPS, "dev2"])
 @pytest.mark.parametrize("listed", [LISTED, "", None])
-def test_signup_cannot_draft_a_call_to_an_unlisted_number(
-    client, engine, monkeypatch, fake, owner, listed
-):
+def test_unlisted_call_requires_only_approval(client, engine, monkeypatch, fake, owner, listed):
     if listed is None:
         monkeypatch.delenv("HEARTS_BOOKING_INQUIRY_NUMBERS")
     else:
         monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", listed)
-    _, response = draft(client, engine, owner, OTHER)
-    assert response.status_code == 403
-    assert response.json()["detail"] == SIGNUP_REFUSED
-    assert not fake.events
-
-
-@pytest.mark.parametrize(("owner", "number"), [("google:a", LISTED), ("dev2", OTHER)])
-def test_listed_numbers_and_teammates_still_call(client, engine, fake, owner, number):
-    headers, response = draft(client, engine, owner, number)
+    headers, response = draft(client, engine, owner, OTHER)
     assert response.status_code == 201
+    assert not fake.events
     assert not approve(client, headers, response)["error"]
-    assert [dial["destination"] for dial in fake.dials] == [number]
+    assert [dial["destination"] for dial in fake.dials] == [OTHER]
 
 
-def test_number_removed_after_the_draft_is_not_called(client, engine, monkeypatch, fake):
+def test_booking_list_change_does_not_block_an_approved_call(client, engine, monkeypatch, fake):
     headers, response = draft(client, engine, "google:a", LISTED)
     monkeypatch.setenv("HEARTS_BOOKING_INQUIRY_NUMBERS", "")
-    assert approve(client, headers, response)["error"] == SIGNUP_REFUSED
-    assert not fake.events
+    assert not approve(client, headers, response)["error"]
+    assert [dial["destination"] for dial in fake.dials] == [LISTED]
 
 
 @pytest.mark.parametrize("kind", ["api", "session"])
-@pytest.mark.parametrize("owner", SIGNUPS)
+@pytest.mark.parametrize("owner", [*SIGNUPS, "dev2"])
 def test_agent_call_uses_the_same_rule(client, engine, fake, kind, owner):
     issue(engine, owner)
     action = Action(
@@ -93,16 +83,30 @@ def test_agent_call_uses_the_same_rule(client, engine, fake, kind, owner):
             "restrictions": "",
         },
     )
+    fake.state = "COMPLETED"
     result = client.portal.call(client.app.state.phone.call_approved, action)
-    assert result.outcome == ToolOutcome.FAILED and SIGNUP_REFUSED in result.error
-    assert not fake.events
+    assert result.execution_confirmed
+    assert [dial["destination"] for dial in fake.dials] == [OTHER]
 
 
-def test_unknown_account_type_blocks_the_call(client, engine, fake):
-    def broken(scope):
-        raise ConnectionError
+def test_api_and_web_share_twenty_calls(client, engine, fake):
+    owner = "apple:a"
+    key = issue(engine, owner).api_key
+    login(client, {"api_key": key})
+    service = client.app.state.phone
+    for _ in range(19):
+        assert client.portal.call(service.count_dial, scope_for("api", owner)) is None
 
-    headers, response = draft(client, engine, "dev2", OTHER)
-    client.app.state.phone.is_signup = broken
-    assert "확인하지 못해" in approve(client, headers, response)["error"]
-    assert not fake.events
+    body = {"phone_number": OTHER, "objective": "영업시간 문의"}
+    headers = {"Origin": f"https://{HOST}"}
+    draft_id = (
+        client.post("/phone-calls", headers=headers, json=body).raise_for_status().json()["id"]
+    )
+    response = client.post(
+        f"/phone-calls/{draft_id}/decision", headers=headers, json={"approve": True}
+    )
+    assert not response.raise_for_status().json()["error"]
+    headers = {"X-API-Key": key}
+    response = client.post(CALLS, headers=headers, json=body)
+    assert "발신 한도(20통)" in approve(client, headers, response)["error"]
+    assert len(fake.dials) == 1
