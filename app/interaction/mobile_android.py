@@ -120,7 +120,14 @@ def _listed(target: Element, screen: Screen) -> set[str]:
         if beside
         <= {*f"{e.label} · {e.context}".split(" · "), *f"{e.label}{e.context}".split(" · ")}
     ]
-    if not names or not cards or not any(map(_PRICE.fullmatch, beside)):
+    # 칸 전체를 "이름 가격 별점 재고"로 한 번에 읽어 주고 이름을 따로 다시 적는 앱도 있다.
+    priced = any(map(_PRICE.fullmatch, beside)) or any(
+        _PRICE.match(part.removeprefix(f"{name} "))
+        for name in beside
+        for part in beside
+        if part.startswith(f"{name} ")
+    )
+    if not names or not cards or not priced:
         return set()
     rest = (text for e in others if e not in cards for text in (e.label, e.context))
     return names - _names(*rest) or names

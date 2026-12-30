@@ -485,6 +485,21 @@ def test_a_long_name_on_a_list_is_still_found_in_the_cart(phone):
     assert device.sees(*cart, choose=claims).kind == "done"
 
 
+def test_a_card_read_as_one_sentence_is_still_a_list(phone):
+    """이름, 가격, 별점, 재고를 한 문장으로 읽어 주고 이름을 다시 적는 상품 칸이 있다."""
+    cards = [
+        f"{name} ₩1,800 별점 4.9점 리뷰 7,561개 재고 15개 남음 · {name}"
+        for name in ("바나나우유 240ml", "딸기우유 240ml")
+    ]
+    page = [e for card in cards for e in (button(card), button("담기", card))]
+    device = phone()
+    assert device.sees(text("인기 상품"), *page, choose=["담기"]).target == "3"
+    cart = (text("장바구니"), text("인기 상품"), text("딸기우유 240ml"), text("바나나우유 240ml"))
+    claims = [("done", e[1], "담았어요.") for e in cart[1:]]
+    assert device.sees(*cart, text("수량 1개"), choose=claims).kind == "done"
+    assert len(device.asked) == 4
+
+
 @pytest.mark.parametrize(
     "beside",
     [
