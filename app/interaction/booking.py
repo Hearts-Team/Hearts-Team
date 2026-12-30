@@ -338,6 +338,19 @@ def _tells_again(facts: NotificationFacts, visit: Receipt) -> bool:
     return one == other
 
 
+def _tells_another_day(notice: IncomingNotification, visit: Receipt) -> bool:
+    """아직 가지 않은 이 방문의 예약을 다른 날로 알리는 글인가. 시각이 없으면 읽지 못해 날짜로만 안다."""
+    if not _books(visit) or not says_booked(notice.excerpt):
+        return False
+    facts = visit.periods.facts
+    name = _text(facts.subject).removesuffix("예약") + "예약"
+    return (
+        facts.starts_at > now()
+        and name in _text(notice.excerpt)
+        and not may_mean(facts.starts_at, notice.excerpt, notice.occurred_at, hour=False)
+    )
+
+
 def _calls_off(notice: IncomingNotification, visit: Receipt) -> bool:
     """예약을 옮기거나 취소했다는 글이 이 방문을 말하는가.
 
@@ -1155,7 +1168,9 @@ class Booking:
             for one in known
         )
         rebook = rebook or read is Unread.CANCELLED
-        if (shifted if facts else lost) and not again:
+        if facts is None:
+            rebook = rebook or lost or any(_tells_another_day(notice, one) for one in known)
+        elif shifted and not again:
             rebook = rebook or called or not starts
         due = await self._reopened(owner, notice) if rebook or again or shifted else None
         booked, occurred = again or says_booked(notice.excerpt), notice.occurred_at
