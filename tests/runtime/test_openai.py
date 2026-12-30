@@ -416,9 +416,6 @@ def test_cancel_after_read_before_consumer_keeps_slot_through_close(monkeypatch)
     from contextlib import closing as close_ledger
     from uuid import uuid4
 
-    from langchain_core.messages import AIMessageChunk
-    from langchain_core.outputs import ChatGenerationChunk
-
     from app.core.bedrock_limiter import BedrockQueueTimeout, shared_limiter
     from app.core.key_usage import UsageLedger
     from app.core.usage import UsageTracker, using
@@ -428,22 +425,36 @@ def test_cancel_after_read_before_consumer_keeps_slot_through_close(monkeypatch)
     monkeypatch.setattr("app.core.bedrock_limiter.BEDROCK_CONCURRENCY", 1)
     closing, finish = asyncio.Event(), asyncio.Event()
     tracker, key = UsageTracker(), uuid4()
+    consumer: asyncio.Future
+    calls = []
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            event = {
+                "type": "response.completed",
+                "sequence_number": 1,
+                "response": response(message("미전달"))["json"],
+            }
+            # 실제 SDK의 송신 훅을 거쳐 사용량을 읽되 소비자가 조각을 받기 직전에 취소한다.
+            asyncio.get_running_loop().call_soon(consumer.cancel)
+            yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+            pytest.fail("취소 후 응답을 다시 읽었습니다.")
+
+        async def aclose(self):
+            calls.append("closing")
+            closing.set()
+            await finish.wait()
+            calls.append("closed")
+
+    async def send(request):
+        assert json.loads(request.content)["stream"]
+        calls.append("send")
+        return httpx.Response(
+            200, request=request, headers={"content-type": "text/event-stream"}, stream=Body()
+        )
 
     async def scenario():
-        async def response_stream(self, *args, **kwargs):
-            try:
-                asyncio.get_running_loop().call_soon(consumer.cancel)
-                yield ChatGenerationChunk(
-                    message=AIMessageChunk(
-                        content="미전달",
-                        usage_metadata={"input_tokens": 12, "output_tokens": 4, "total_tokens": 16},
-                    )
-                )
-            finally:
-                closing.set()
-                await finish.wait()
-
-        monkeypatch.setattr(llm._LimitedOpenAI, "_astream_responses", response_stream)
+        nonlocal consumer
         limiter = shared_limiter()
         stream = llm.create_openai_model().astream("가상 일정")
         consumer = asyncio.ensure_future(anext(stream))
@@ -461,9 +472,10 @@ def test_cancel_after_read_before_consumer_keeps_slot_through_close(monkeypatch)
         async with limiter.request("other") as wait:
             assert await wait(asyncio.sleep(0, result="ok")) == "ok"
 
-    with close_ledger(UsageLedger()) as ledger, using(tracker):
+    with close_ledger(UsageLedger()) as ledger, using(tracker), mock_openai(monkeypatch, send):
         tracker.meter = ledger, key
         asyncio.run(scenario())
+        assert calls == ["send", "closing", "closed"]
         summary = ledger.report(1, key)[0].total
         assert summary.requests == 1 and summary.total_tokens == 16
         assert summary.missing_usage_requests == 0
