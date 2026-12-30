@@ -5,7 +5,7 @@ import re
 import secrets
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from functools import cache
+from functools import cache, partial
 from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Annotated
@@ -18,6 +18,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import SecretStr
+from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -46,6 +47,7 @@ from app.core.developer_keys import (
     authenticate,
     install_key_management,
     install_team_usage,
+    owners_with,
     personal_usage,
     session_owner,
 )
@@ -79,6 +81,9 @@ from app.runtime.router import check_router, lifespan, mobile_router, router
 WEB = Path(__file__).with_name("web")
 SCOPES = UUID("7d0f5c1e-5a0b-4f0e-9b57-3c1d6d1f2a84")
 PUBLIC_ASSETS = {"/style.css", "/heart.svg", "/mascot.svg", "/login.js", "/playground.js"}
+
+# 공개 가입한 계정의 소유자 이름은 이 접두사로 시작한다.
+SIGNUP_PREFIXES = (google_login.PUBLIC_PREFIX, *social_login.PUBLIC_PREFIXES)
 
 
 class WebConfig(Config):
@@ -115,6 +120,15 @@ def scope_for(kind: str, owner: str) -> Scope:
     return Scope(
         user_id=uuid5(SCOPES, f"user:{kind}:{owner}"),
         assistant_id=uuid5(SCOPES, f"assistant:{kind}:{owner}"),
+    )
+
+
+def is_signup(engine: Engine, scope: Scope) -> bool:
+    """공개 가입한 계정의 요청인지 확인한다. 재시작 전에 저장한 요청도 구분한다."""
+    return any(
+        scope.user_id == scope_for(kind, owner).user_id
+        for owner in owners_with(engine, SIGNUP_PREFIXES)
+        for kind in ("api", "session")
     )
 
 
@@ -157,6 +171,8 @@ def install_playground(
     trusted = shared_access() if shared else None
     engine = key_database() if shared else None
     app.state.person_of = KeyPeople(engine) if engine is not None else None
+    if app.state.phone and engine is not None:
+        app.state.phone.is_signup = partial(is_signup, engine)
     admin = os.getenv("DEVELOPER_KEYS_ADMIN", "").strip() if engine is not None else ""
     team_usage_key_id = os.getenv("HEARTS_TEAM_USAGE_KEY_ID", "").strip().lower()
     if engine is not None:
@@ -267,9 +283,7 @@ def install_playground(
     ):
         # 키 소유자와 Basic 관리자의 이름이 같아도 권한과 실행 기록은 분리한다.
         request.state.can_manage_keys = bool(admin) and identity == ("basic", admin)
-        request.state.can_view_metrics = not identity[1].startswith(
-            (google_login.PUBLIC_PREFIX, *social_login.PUBLIC_PREFIXES)
-        )
+        request.state.can_view_metrics = not identity[1].startswith(SIGNUP_PREFIXES)
         request.state.web_session = identity[0] == "session"
         # 유효성을 확인한 로그인 키 하나만 허용한다. 같은 소유자의 다른 키에는 상속하지 않는다.
         request.state.can_view_team_usage = (

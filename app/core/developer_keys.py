@@ -113,6 +113,18 @@ def session_owner(engine: sa.Engine, key_id: UUID) -> str | None:
         return conn.scalar(sa.select(keys.c.owner).where(keys.c.id == key_id, active()))
 
 
+def owners_with(engine: sa.Engine, prefixes: tuple[str, ...]) -> list[str]:
+    """이름이 주어진 접두사로 시작하는 소유자. 폐기·만료된 키의 소유자도 포함한다."""
+    with engine.connect() as conn:
+        return list(
+            conn.scalars(
+                sa.select(keys.c.owner)
+                .where(sa.or_(*(keys.c.owner.startswith(p, autoescape=True) for p in prefixes)))
+                .distinct()
+            )
+        )
+
+
 class KeyPeople:
     """키의 집계 가명으로 주인의 예산용 가명을 찾는다. 폐기·만료된 키도 같은 주인으로 본다."""
 
