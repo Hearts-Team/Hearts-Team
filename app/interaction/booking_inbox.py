@@ -131,14 +131,6 @@ async def _checkup_number(request: Request, view: BookingApprovalView) -> str | 
     return number
 
 
-def _masked_destination(destination: str) -> str:
-    # 일정의 문의처 이름은 자유 입력이다. 구분자를 섞어 번호를 적었어도 노출하지 않는다.
-    name, separator, tail = destination.rpartition(" · 끝 ")
-    if separator and len(tail) == 4 and tail.isdigit() and sum(c.isdigit() for c in name) >= 7:
-        return f"예약 문의처{separator}{tail}"
-    return destination
-
-
 def _why_only_time(request: Request, view: BookingApprovalView) -> str | None:
     """확정도 맡길 수 있던 번호에서 시간만 묻는 까닭. 말하지 않으면 버튼이 사라져 고장처럼 보인다."""
     checks, scope = request.state.checks, request.state.scope
@@ -150,6 +142,14 @@ def _why_only_time(request: Request, view: BookingApprovalView) -> str | None:
         return None
     held = phone.held_by(run.check.candidate.target_refs, view.approval.allowed_windows)
     return _HELD.get(held)
+
+
+def _masked_destination(destination: str) -> str:
+    # 일정의 문의처 이름은 자유 입력이다. 구분자를 섞어 번호를 적었어도 노출하지 않는다.
+    name, separator, tail = destination.rpartition(" · 끝 ")
+    if separator and len(tail) == 4 and tail.isdigit() and sum(c.isdigit() for c in name) >= 7:
+        return f"예약 문의처{separator}{tail}"
+    return destination
 
 
 async def _approval(request: Request, view: BookingApprovalView) -> Card:
