@@ -709,10 +709,9 @@ class Booking:
             self.outbox.changed.set()
         elif facts.deadline:
             later = self.proposals.review_at(facts, facts.deadline)
+            # 갈 날이 있어 조용할 뿐이면 마감까지 남겨 둔다. 그 일정을 옮기거나 지우면 다시 본다.
             if later is None and told.deadline is None and facts.deadline > now():
-                later = (
-                    facts.deadline
-                )  # 갈 날이 있어 조용할 뿐이다. 그 일정을 옮기거나 지우면 다시 본다.
+                later = facts.deadline
         await asyncio.to_thread(self.store.reviewed, owner, receipt, later)
 
     async def _suggest_time(self, owner: Scope, deadline: datetime) -> TimeWindow | None:
