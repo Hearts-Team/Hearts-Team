@@ -6,6 +6,7 @@ import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from app.runtime import mobile
 from tools.phone_lab.proxy import HOST, PhoneProxy
 
 
@@ -71,6 +72,27 @@ def test_only_proxy_can_set_trust_headers():
             headers = upload.json()["headers"]
             assert headers["x-api-key"] == ["client"]
             assert headers["x-file-id"] == ["file"] and headers["x-file-name"] == ["a.txt"]
+
+    asyncio.run(check())
+
+
+def test_android_app_can_use_mobile_through_the_proxy(monkeypatch):
+    monkeypatch.delenv("HEARTS_IPHONE_USE", raising=False)
+
+    async def upstream(scope, receive, send):
+        request = Request(scope, receive)
+        request.state.mobile_api = True
+        await JSONResponse(mobile.enabled(request))(scope, receive, send)
+
+    async def check():
+        async with client(upstream) as api:
+            for headers, allowed in (
+                ({"User-Agent": "okhttp/4.12.0"}, True),
+                ({"X-Hearts-Platform": "android"}, True),
+                ({"User-Agent": "okhttp/4.12.0", "X-Hearts-Platform": "ios"}, False),
+                ({"User-Agent": "Hearts/1 CFNetwork"}, False),
+            ):
+                assert (await api.get("/api/config", headers=headers)).json() is allowed
 
     asyncio.run(check())
 
