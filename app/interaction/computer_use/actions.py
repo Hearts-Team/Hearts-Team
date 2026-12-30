@@ -5,7 +5,7 @@ from datetime import date, datetime, time
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from . import intent
 
@@ -19,7 +19,13 @@ SITE_NAMES = {
     "www.korail.com": ("코레일", "ktx"),
     "etk.srail.kr": ("srt", "에스알티"),
 }
-SEARCH_PATHS = {"/search", "/search/", "/search.html", "/3/search.html", "/search.naver"}
+# A GET request can still change something. A search never needs one of these words
+# in its path or in a field that a page adds.
+ACTION_WORD = re.compile(
+    r"(?:^|[\W_])(?:delete|remove|cart|checkout|confirm|order|pay(?:ment)?|log-?(?:in|out)|"
+    r"sign-?(?:in|up|out)|register|(?:un)?subscribe)(?:$|[\W_])",
+    re.I,
+)
 PUBLIC_QUERY = re.compile(r"[\w가-힣 .,+()-]{1,100}")
 PRIVATE = re.compile(r"\d(?:[- .]?\d){8,}|[a-z0-9_-]{28,}|password|token|비밀번호|인증번호", re.I)
 
@@ -65,6 +71,7 @@ class NextStep(BaseModel):
     action: Literal[
         "follow",
         "scroll",
+        "find",
         "back",
         "wait",
         "fill",
@@ -79,16 +86,42 @@ class NextStep(BaseModel):
     ]
     index: int | None = Field(default=None, ge=0, lt=32)
     value: str | None = Field(default=None, min_length=1, max_length=100)
+    # Written before the action so the page is checked against the request first.
+    # It never reaches the worker or counts as evidence.
+    answer: str | None = Field(default=None, exclude=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def drop_written_null(cls, data):
+        """Nova writes an unused argument as "" or "null". Any other extra value is still refused."""
+        if (
+            isinstance(data, dict)
+            and data.get("action") in {"follow", "scroll", "back", "wait", "done"}
+            and data.get("value") in ("", "null")
+        ):
+            return {k: v for k, v in data.items() if k != "value"}
+        return data
 
     def command(self, page: dict, goal: str | None = None) -> dict:
         """Validate on both sides of IPC. User intent is available only in the API."""
-        if page.get("state") == "editing" and self.action in {"back", "done", "follow"}:
+        if page.get("state") == "editing" and self.action in {
+            "back",
+            "done",
+            "follow",
+            "find",
+        }:
             raise ValueError("unconfirmed form")
+        if self.action == "back" and not page.get("can_go_back", True):
+            raise ValueError("no previous page")
         indexed = self.action in FORM_ACTIONS or self.action == "follow"
         if indexed != (self.index is not None):
             raise ValueError("unexpected index")
-        if (self.action in {"fill", "select", "check", "pick", "date"}) != (self.value is not None):
+        if (self.action in {"fill", "select", "check", "pick", "date", "find"}) != (
+            self.value is not None
+        ):
             raise ValueError("unexpected value")
+        if self.action == "find" and not self.value.strip():
+            raise ValueError("expected a word to find")
         if self.action == "follow" and self.index >= len(page["links"]):
             raise ValueError("unknown link")
         if self.action in FORM_ACTIONS:
@@ -253,7 +286,9 @@ def step_tool(page: dict) -> dict:
     """Offer Nova only current operations. NextStep still validates every response."""
     actions = ["wait"]
     if page.get("state") != "editing":
-        actions.extend(["back", "done"])
+        actions.extend(["done", "find"])
+        if page.get("can_go_back", True):
+            actions.append("back")
     if not page.get("at_end"):
         actions.append("scroll")
     if page["links"]:
@@ -261,14 +296,22 @@ def step_tool(page: dict) -> dict:
     for control in page.get("controls", []):
         if (action := control.get("action")) and action not in actions:
             actions.append(action)
+    judged = {}
+    if "done" in actions:
+        judged["answer"] = {
+            "type": "string",
+            "description": "Quote the part of page.text that answers the user's request. "
+            "Empty string if page.text does not contain it.",
+        }
     # Nova v1 accepts a subset of JSON Schema.
     return {
         "name": "NextStep",
         "description": NextStep.__doc__,
         "parameters": {
             "type": "object",
-            "required": ["action"],
+            "required": [*judged, "action"],
             "properties": {
+                **judged,
                 "action": {"type": "string", "enum": actions},
                 "index": {
                     "type": "integer",
@@ -276,7 +319,9 @@ def step_tool(page: dict) -> dict:
                 },
                 "value": {
                     "type": "string",
-                    "description": "fill: user term, select/pick: exact label, date: requested ISO value, check: on/off",
+                    "description": "fill: user term, select/pick: exact label, date: requested ISO value, "
+                    "check: on/off, find: short text to look for in the whole page, like Ctrl+F. "
+                    "The same find again goes to the next match",
                 },
             },
         },
