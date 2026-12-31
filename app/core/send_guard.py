@@ -5,12 +5,16 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Lock, get_ident
+from typing import TYPE_CHECKING
 
 from . import budget
 from .bedrock_limiter import check_before_send, verify_evidence
 from .budget import BudgetExceeded, Reservation
 from .pricing import PRICES
 from .quota import QuotaManager, QuotaSettings, QuotaSubject
+
+if TYPE_CHECKING:
+    from .plan_transport import PlanTransfer
 
 
 async def check_input() -> None:
@@ -29,6 +33,8 @@ class SendGuard:
         background: bool,
         route: tuple[str, str],
         check_model: Callable[[], None],
+        *,
+        plan: "PlanTransfer | None" = None,
     ):
         self.manager = manager
         self.hold = hold
@@ -37,6 +43,7 @@ class SendGuard:
         self.route = route
         self.price = PRICES.get(route)
         self.check_model = check_model
+        self.plan = plan
         self.loop_thread = get_ident()
         self.day = hold.day if hold else budget._now().date()
         self.loop = asyncio.get_running_loop()
@@ -71,17 +78,29 @@ class SendGuard:
             self.checking = True
 
     def allow(
-        self, hold: Reservation | None, settings: QuotaSettings | None, generation: int | None
+        self,
+        hold: Reservation | None,
+        settings: QuotaSettings | None,
+        generation: int | None,
+        *,
+        body: bytes | None = None,
     ) -> None:
         check_before_send()
         if generation != self.manager.plan_generation(self.subject):
             raise BudgetExceeded("policy_unavailable")
+        if self.plan is not None:
+            if body is None:
+                raise BudgetExceeded("invalid_plan_input")
+            self.plan.check_body(body)
+            self.plan.confirm(hold)
         with self.lock:
             if self.closed:
                 raise BudgetExceeded("reservation_mismatch")
             self.check_snapshot(settings)
             self.hold = hold
             self.sent = True
+            if self.plan is not None:
+                self.plan.sent = True
 
     def close(self, *, sdk_cancelled: bool) -> bool:
         """HTTP 인계 전 차단을 확인한 경우에만 미사용으로 처리한다."""
@@ -101,17 +120,21 @@ async def check_openai_send(request) -> None:
     # 입력을 대조하는 동안 요금제나 타 시도의 확정액이 달라질 수 있다.
     await check_input()
     generation = guard.manager.plan_generation(guard.subject)
-    if guard.hold is None and guard.manager.settings_for(guard.subject) is None:
+    if guard.plan is not None:
+        settings = guard.manager.settings_for(guard.subject)
+        hold = await guard.plan.dispatch(guard.hold, request.content)
+    elif guard.hold is None and guard.manager.settings_for(guard.subject) is None:
         guard.allow(None, None, generation)
         return
-    hold, settings = await asyncio.to_thread(
-        guard.manager.check_dispatch, guard.hold, guard.subject, guard.background
-    )
+    else:
+        hold, settings = await asyncio.to_thread(
+            guard.manager.check_dispatch, guard.hold, guard.subject, guard.background
+        )
     # 요금제와 원장을 기다리는 동안 바뀐 입력을 확인한다. 이때 SQLite 잠금을 잡지 않는다.
     await check_input()
     if hold:
         await asyncio.to_thread(hold.confirm_balance)
-    guard.allow(hold, settings, generation)
+    guard.allow(hold, settings, generation, body=request.content if guard.plan else None)
 
 
 def check_bedrock_send(**kwargs) -> None:

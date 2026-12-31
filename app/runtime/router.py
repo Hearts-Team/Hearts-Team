@@ -525,6 +525,8 @@ class StartGateway(BaseModel):
 
 async def start_gateway(body: StartGateway, request: Request) -> RunView:
     read_loop = body.agent_loop == "7c"
+    if body.llm_gateway == "hybrid" and not read_loop:
+        raise HTTPException(422, "혼합 정책은 7c 조회에서만 사용할 수 있습니다.")
     if read_loop and body.previous_run_id is not None:
         raise HTTPException(422, "7c는 이전 대화를 이어갈 수 없습니다.")
     start = StartRun(
@@ -652,7 +654,15 @@ async def begin_run(
         try:
             openai_api_key()
             gateway_routes = ModelRoutes.load(body.mode, llm_gateway=llm_gateway)
+            if llm_gateway == "hybrid":
+                # 이 실행만 혼합 접수와 일반 호출에 같은 비용 원장을 사용한다.
+                settings = QuotaSettings.load(require_path=True)
+                storage = replace(storage, quotas=replace(storage.quotas, plan_path=settings.path))
         except ValueError:
+            if llm_gateway == "hybrid":
+                raise HTTPException(
+                    422, "OpenAI 키와 혼합 정책의 모델·비용 원장 설정을 확인하세요."
+                ) from None
             raise HTTPException(422, "OpenAI 키와 Gateway 역할별 모델 설정을 확인하세요.") from None
     if read_loop:
         if (request.state.scope, body.request_id) in storage.unconfirmed:

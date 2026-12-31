@@ -135,7 +135,10 @@ class ReadPlan(BaseModel):
 
 def plan_tool(options: Sequence[ReadOption]) -> type[ReadPlan]:
     """제공자에게도 해당 요청에서 허용한 이름의 목록을 스키마로 전달한다."""
-    names = tuple(option.description for option in options)
+    return tool_for_labels(tuple(option.description for option in options))
+
+
+def tool_for_labels(names: tuple[str, ...]) -> type[ReadPlan]:
     choice = Literal[*names]
     part = create_model("ReadPart", __base__=Part, choices=(list[choice], ...))
     return create_model(

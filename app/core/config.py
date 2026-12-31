@@ -148,7 +148,7 @@ class ModelRole(StrEnum):
 
 MAIL_ROLES = frozenset(role for role in ModelRole if role.value.startswith("mail_"))
 type ModelChoice = Literal["openai", "luna", "ergo", "nova"]
-type GatewayPolicy = Literal["auto", "luna", "terra"]
+type GatewayPolicy = Literal["auto", "luna", "terra", "hybrid"]
 
 
 class ModelRoutes(BaseModel):
@@ -206,6 +206,8 @@ class ModelRoutes(BaseModel):
             if llm_gateway is not None
             else mode == "openai" and not legacy and automatic_routing()
         )
+        if llm_gateway == "hybrid" and overrides.setdefault(ModelRole.REASON, "openai") != "openai":
+            raise ValueError("혼합 정책의 심층 계획은 openai로 고정됩니다.")
         if automatic:
             # 상위 대화의 추론·종합은 고정하고, 나머지 전문 역할은 명시한 모델을 우선한다.
             for role in (ModelRole.REASON, ModelRole.SYNTHESIZE):
