@@ -5,6 +5,7 @@ import json
 import re
 from collections.abc import Callable
 from contextlib import suppress
+from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
@@ -112,6 +113,7 @@ class BrowserDriver:
         self.page = None
         self.url = ""
         self.action = None
+        self._prepared = None
         self.forced = None
         self.reason = "cancelled"
 
@@ -121,6 +123,7 @@ class BrowserDriver:
 
     async def plan_one(self) -> str | None:
         """Keep the actual command local, including any form values and indices."""
+        self._prepared = None
         if self.page is None:
             try:
                 self.action = initial_action(self.target, self.task.goal)
@@ -142,6 +145,8 @@ class BrowserDriver:
             if kind == "scroll" and self.page.get("at_end"):
                 raise StopBrowsing("repeated")
             self.evidence.remember(self.action)
+        # A plan and its selected view stay local until the Runtime requests the action.
+        self._prepared = (deepcopy(self.action), deepcopy(self.page))
         return self.action["action"]
 
     async def _choose(self) -> dict:
@@ -163,16 +168,26 @@ class BrowserDriver:
                     self.evidence.remember(move)
         with self.timings.measure("plan"):
             return await self.planner.choose(
-                page, self.evidence.pages, self.action["action"], tried=self.evidence.attempted
+                page,
+                self.evidence.pages,
+                self.action["action"],
+                tried=self.evidence.attempted,
+                current=lambda: self.page,
             )
 
     async def act_one(self) -> None:
         """Send exactly one action. Queue notices are not additional commands."""
+        prepared, self._prepared = self._prepared, None
+        if prepared is None:
+            raise StopBrowsing("stale")
         try:
             if self.writer is None:
                 self.reader, self.writer = await asyncio.open_unix_connection(
                     self.directory / "worker.sock", limit=MAX_MESSAGE
                 )
+            if prepared != (self.action, self.page):
+                self.planner.pending = None
+                raise StopBrowsing("stale")
             self.timings.steps += 1
             self.evidence.before(self.action["action"], self.url)
             self.writer.write(json.dumps(self.action, ensure_ascii=False).encode() + b"\n")

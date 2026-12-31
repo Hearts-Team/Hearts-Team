@@ -1,5 +1,6 @@
 """A short, per-request plan. Only one validated NextStep ever crosses the worker socket."""
 
+from copy import deepcopy
 from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -94,7 +95,7 @@ class Pending:
         if len(steps) == 1:
             return None
         step = steps[0]
-        expected = [dict(c) for c in page["controls"]]
+        expected = deepcopy(page["controls"])
         field = expected[step.index]
         if step.action == "fill":
             field.pop("action")
@@ -106,7 +107,7 @@ class Pending:
             field["selected"] = step.value
         elif step.action == "check":
             field["checked"] = step.value == "on"
-        return cls(steps[1:], page["url"], page["revision"] + 1, page["form"], expected)
+        return cls(steps[1:], page["url"], page["revision"] + 1, page["form"].copy(), expected)
 
     def confirmed(self, page: dict) -> bool:
         # The worker checks identity and private values. Never infer continuity

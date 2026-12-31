@@ -16,8 +16,8 @@ from pydantic import AwareDatetime, BaseModel, Field
 from app.contracts import NotificationFacts
 from app.contracts.operations import ResourceReadError
 from app.core.config import ModelRole
+from app.core.structured_gateway import observe_submission
 from app.proactivity.detection import (
-    RETRYABLE,
     ModelUnavailable,
     Sleep,
     UnknownReason,
@@ -29,6 +29,13 @@ from .notice_text import LABELS, names_a_plan, prepare, says_booked
 from .notice_times import SEOUL, confirm
 
 logger = logging.getLogger(__name__)
+
+
+class UnconfirmedRead(ResourceReadError):
+    """모델을 이미 불렀거나 접수 여부가 불명확하다. 같은 발췌를 다시 보내지 않는다."""
+
+    def __init__(self):
+        super().__init__("unavailable")
 
 
 class Unread(StrEnum):
@@ -90,23 +97,29 @@ async def read_notice(
 ) -> NotificationFacts | Unread:
     """시간을 지켜야 하는 일이 적혀 있으면 그 내용을, 없으면 그 까닭을 돌려준다.
 
-    모델이 답하지 못해 모르는 것은 일이 없는 것과 다르므로 ResourceReadError를 낸다. 알림은 온전하니
-    나중에 똑같이 다시 물으면 된다.
+    미송신과 전송 결과 미확인을 구분한다. 둘 다 일정이 없다는 뜻으로 사용하지 않는다.
     """
     if (sent := prepare(text)) is None:
         return Unread.NO_TIME if names_a_plan(text) else Unread.IGNORED
     try:
-        async with asyncio.timeout(READ_TIMEOUT):
-            reading = await ask(
-                model, NoticeReading, _messages(sent, received), sleep, role=ModelRole.NOTICE_READ
-            )
+        with observe_submission() as submitted:
+            async with asyncio.timeout(READ_TIMEOUT):
+                reading = await ask(
+                    model,
+                    NoticeReading,
+                    _messages(sent, received),
+                    sleep,
+                    role=ModelRole.NOTICE_READ,
+                )
     except (ModelUnavailable, TimeoutError) as error:
         # 오류 코드만 남는다. 알림의 글은 들어 있지 않다.
         logger.warning("알림을 읽을 모델의 답을 받지 못함: %s", str(error) or "시간 초과")
-        raise ResourceReadError("unavailable") from None
+        if not submitted.attempted:
+            raise ResourceReadError("unavailable") from None
+        raise UnconfirmedRead from None
     if isinstance(reading, UnknownReason):
-        if reading in RETRYABLE:
-            raise ResourceReadError("unavailable")
+        if reading in (UnknownReason.NO_RESPONSE, UnknownReason.BAD_FORMAT, UnknownReason.REJECTED):
+            raise UnconfirmedRead
         logger.info("알림을 해석하지 못함: %s", reading)
         return Unread.IGNORED
     if reading.steering or reading.cancelled:

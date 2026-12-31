@@ -50,6 +50,7 @@ from app.core.config import (
 from app.core.database import booking_database
 from app.core.logging import RunLog
 from app.core.quota import QuotaSubject
+from app.core.structured_gateway import observe_submission
 from app.core.usage import UsageTracker, using
 from app.integration.agenda import Agenda, AgendaConflict, account_id
 from app.integration.google_login import GoogleLogin
@@ -60,7 +61,7 @@ from app.integration.notice_text import (
     says_moved,
 )
 from app.integration.notice_times import may_mean, names_another
-from app.integration.notices import Unread, read_notice
+from app.integration.notices import UnconfirmedRead, Unread, read_notice
 from app.memory.conversation import enabled as memory_enabled
 from app.memory.idempotency import PersistentOperationStore
 from app.memory.personalization import appointment_hour
@@ -289,6 +290,30 @@ def _rebooking(notification_id: UUID) -> UUID:
     return uuid5(notification_id, "rebooking")
 
 
+# 판독이 끝나고 일정에 연결할 때 발생하는 두 가지 확정 오류. 문구는 저장하지 않는다.
+_READ_ERRORS = {
+    409: "문의할 일정이 바뀌었습니다.",
+    422: "일정을 구분할 수 없습니다. calendar_event_id를 지정하세요.",
+}
+
+
+def _failed_read(notification_id: UUID, status: int) -> UUID:
+    """아직 일정이 없는 접수에만 쓰는 판독 버전. 일정의 버전이나 실행권으로 쓰지 않는다."""
+    return uuid5(notification_id, f"read-failed-{status}")
+
+
+def _check_reading(receipt: Receipt, digest: str) -> None:
+    if receipt.digest != digest:
+        raise HTTPException(409, "같은 요청 ID에 다른 알림을 보낼 수 없습니다.")
+    if receipt.event_id != receipt.notification_id or receipt.periods.facts is not None:
+        return
+    if receipt.revision == _failed_read(receipt.notification_id, 503):
+        raise UnconfirmedRead
+    for status, detail in _READ_ERRORS.items():
+        if receipt.revision == _failed_read(receipt.notification_id, status):
+            raise HTTPException(status, detail)
+
+
 def _reading(
     notification_id: UUID,
     digest: str,
@@ -358,7 +383,7 @@ async def _receipt(
         raise HTTPException(422, "원본 일정에 문의처와 희망 시간을 등록하세요.")
     current, events = await agenda.context(item.event_id, item.inquiry.windows)
     if current.revision != item.revision:
-        raise HTTPException(409, "문의할 일정이 바뀌었습니다.")
+        raise HTTPException(409, _READ_ERRORS[409])
     at = now()
     end = item.window.start if item.window else item.deadline
     if end <= at:
@@ -427,6 +452,12 @@ class Booking:
             WeakValueDictionary()
         )
         self._locks: WeakValueDictionary[Scope, asyncio.Lock] = WeakValueDictionary()
+        self._reading_locks: WeakValueDictionary[tuple[Scope, UUID], asyncio.Lock] = (
+            WeakValueDictionary()
+        )
+        # 전송한 판단의 종료 기록만 쓰지 못한 경우에 한한다. 발췌나 모델 답은 담지 않는다.
+        self._unsaved_reads: dict[UUID, tuple[str, int, datetime]] = {}
+        self._unsaved_reviews: dict[tuple[UUID, UUID, datetime | None], datetime] = {}
         # 일정을 고친 사용자. 기다리던 접수를 언제 다시 볼지 고친 내용으로 새로 정한다.
         self._edited: set[Scope] = set()
         self.providers = CheckProviders(
@@ -769,7 +800,7 @@ class Booking:
                 raise HTTPException(409, "이미 다른 문의처를 등록했습니다.")
             if saved.review_at:
                 with using(self._usage(usage_key_id, log_key_id)):
-                    await self._evaluate(owner, saved, announce=False)
+                    await self._review_once(owner, saved, announce=False)
             rows = await asyncio.to_thread(self.store.sources, owner, (saved.event_id,))
             if not rows:
                 # 끝나는 시각을 알고 보니 겹치지 않는다. 나중에 정말 겹치면 다시 알린다.
@@ -863,7 +894,10 @@ class Booking:
         # 같은 트랜잭션에서 방금 쓴 일정 자체와 겹치는 구간 및 저장 중 지난 시각을 제외한다.
         return await _receipt(agenda, item, proposal_id, digest, receipt.occurred_at)
 
-    async def _evaluate(self, owner: Scope, receipt: Receipt, *, announce: bool = True) -> None:
+    async def _evaluate(
+        self, owner: Scope, receipt: Receipt, *, announce: bool = True
+    ) -> Receipt | None:
+        """판단 전에 일정이 갱신되면 같은 검토 차례에서 이어 볼 최신 접수를 돌려준다."""
         await self._close_stale(owner, receipt)
         agenda = Agenda(self.storage.store, owner)
         if not receipt.periods.windows:
@@ -875,7 +909,7 @@ class Booking:
                 if later := await self._too_early(agenda, latest, item):
                     return await asyncio.to_thread(self.store.reviewed, owner, receipt, later)
                 if await asyncio.to_thread(self.store.renew, owner, receipt, latest):
-                    return await self._evaluate(owner, latest, announce=announce)
+                    return latest
             return await self._judge(owner, receipt)
         # 사용자가 문의처를 더한 접수의 번호는 앞 제안의 번호다. 앞 제안을 닫아야 새 제안이 같은 일로
         # 이어진다. 해결된 것은 아니어서, 문의를 끝내지 않고 희망 시간이 지나면 다시 도울 수 있다.
@@ -896,7 +930,7 @@ class Booking:
             # 버전은 제안한 뒤에만 고정한다. 그 전에 고친 일정은 지금 내용으로 이어서 본다.
             latest = await _latest(agenda, receipt, item)
             if latest and await asyncio.to_thread(self.store.renew, owner, receipt, latest):
-                return await self._evaluate(owner, latest, announce=announce)
+                return latest
         else:
             if checkup_only(receipt) and not unique_checkup(item, events):
                 return await asyncio.to_thread(self.store.reviewed, owner, receipt, None)
@@ -966,9 +1000,7 @@ class Booking:
             # 적힌 시각으로도 가려지지 않은 '치과 예약'과 '아이 치과 예약'은 어느 쪽인지 짐작하지 않는다.
             titles = [_text(item.title) for item in items]
             if any(one in other for one, other in permutations(titles, 2)):
-                raise HTTPException(
-                    422, "일정을 구분할 수 없습니다. calendar_event_id를 지정하세요."
-                )
+                raise HTTPException(422, _READ_ERRORS[422])
             linked = []
             for item in items:
                 try:
@@ -1045,21 +1077,56 @@ class Booking:
             raise ResourceReadError("not_found")
         nid = uuid5(account_id(owner), str(notice.request_id))
         digest = hashlib.sha256(notice.model_dump_json().encode()).hexdigest()
-        receipts = await asyncio.to_thread(self.store.receive, owner, nid)
         with using(self._usage(usage_key_id, log_key_id)):
-            # 모델의 답을 기다리는 동안 같은 사용자의 다른 알림을 막지 않는다.
-            new = () if receipts else await self._accept(owner, notice, nid, digest)
-            async with self._locks.setdefault(owner, asyncio.Lock()):
-                receipts = await asyncio.to_thread(self.store.receive, owner, nid, new)
-                if any(receipt.digest != digest for receipt in receipts):
-                    raise HTTPException(409, "같은 요청 ID에 다른 알림을 보낼 수 없습니다.")
-                for receipt in receipts if new else ():
-                    due = receipt.periods.facts and receipt.periods.facts.deadline
-                    if due and moves_deadline(notice.excerpt, due, notice.occurred_at):
-                        await asyncio.to_thread(self.store.replace_deadline, owner, receipt)
-                for receipt in receipts:
-                    if receipt.review_at and receipt.review_at <= now():
-                        await self._evaluate_soon(owner, receipt)
+            # 같은 접수의 동시 재요청만 기다린다. 다른 알림의 모델 대기는 서로 독립이다.
+            async with self._reading_locks.setdefault((owner, nid), asyncio.Lock()):
+                receipts = await asyncio.to_thread(self.store.receive, owner, nid)
+                pending = self._unsaved_reads.get(nid)
+                if pending and not receipts and pending[2] > now():
+                    prior_digest, status, expires = pending
+                    if prior_digest != digest:
+                        raise HTTPException(409, "같은 요청 ID에 다른 알림을 보낼 수 없습니다.")
+                    failed = _reading(nid, digest, notice.occurred_at, None).model_copy(
+                        update={"revision": _failed_read(nid, status), "expires_at": expires}
+                    )
+                    receipts = await asyncio.to_thread(self.store.receive, owner, nid, (failed,))
+                self._unsaved_reads.pop(nid, None)
+                try:
+                    with observe_submission() as submitted:
+                        new = () if receipts else await self._accept(owner, notice, nid, digest)
+                    async with self._locks.setdefault(owner, asyncio.Lock()):
+                        receipts = await asyncio.to_thread(self.store.receive, owner, nid, new)
+                        for receipt in receipts:
+                            _check_reading(receipt, digest)
+                        for receipt in receipts if new else ():
+                            due = receipt.periods.facts and receipt.periods.facts.deadline
+                            if due and moves_deadline(notice.excerpt, due, notice.occurred_at):
+                                await asyncio.to_thread(self.store.replace_deadline, owner, receipt)
+                        for receipt in receipts:
+                            if receipt.review_at and receipt.review_at <= now():
+                                await self._evaluate_soon(owner, receipt)
+                except (*_REVIEW_ERRORS, HTTPException, asyncio.CancelledError) as error:
+                    if receipts or not submitted.attempted:
+                        raise
+                    # 판독 후 일정 조회·연결에 실패해도 같은 발췌를 다시 보내지 않는다.
+                    status = (
+                        error.status_code
+                        if isinstance(error, HTTPException) and error.status_code in _READ_ERRORS
+                        else 503
+                    )
+                    failed = _reading(nid, digest, notice.occurred_at, None)
+                    failed = failed.model_copy(update={"revision": _failed_read(nid, status)})
+                    self._unsaved_reads[nid] = (digest, status, failed.expires_at)
+                    try:
+                        await asyncio.to_thread(self.store.receive, owner, nid, (failed,))
+                    except _REVIEW_ERRORS:
+                        if isinstance(error, asyncio.CancelledError):
+                            raise error from None
+                        raise UnconfirmedRead from None
+                    self._unsaved_reads.pop(nid, None)
+                    if isinstance(error, (asyncio.CancelledError, HTTPException)):
+                        raise
+                    raise UnconfirmedRead from None
             rows = await asyncio.to_thread(
                 self.store.sources, owner, tuple(r.event_id for r in receipts)
             )
@@ -1078,15 +1145,47 @@ class Booking:
             tracker.meter = self.storage.usage, usage_key_id
         return tracker
 
-    async def _evaluate_soon(self, owner: Scope, receipt: Receipt) -> None:
-        """접수는 저장했으므로 판단이 늦거나 실패해도 성공이다. 뒤에서 다시 본다."""
+    async def _review_once(
+        self, owner: Scope, receipt: Receipt, timeout: float | None = None, *, announce: bool = True
+    ) -> None:
+        # renew가 보존하고 reviewed가 대조하는 같은 검토 차례를 사용한다.
+        key = (account_id(owner), receipt.event_id, receipt.review_at)
+        if key in self._unsaved_reviews:
+            await asyncio.to_thread(self.store.reviewed, owner, receipt, None)
+            self._unsaved_reviews.pop(key, None)
+            return
         try:
-            async with asyncio.timeout(_JUDGE_TIMEOUT):
-                await self._evaluate(owner, receipt)
+            with observe_submission() as submitted:
+                async with asyncio.timeout(timeout):
+                    while latest := await self._evaluate(owner, receipt, announce=announce):
+                        receipt = latest
+        except (*_REVIEW_ERRORS, asyncio.CancelledError) as error:
+            # 모델 대기 중 취소나 응답 뒤 저장 실패를 다음 모델 판단으로 넘기지 않는다.
+            if not submitted.attempted and not isinstance(error, Unanswered):
+                raise
+            self._unsaved_reviews[key] = receipt.expires_at
+            try:
+                await asyncio.to_thread(self.store.reviewed, owner, receipt, None)
+            except _REVIEW_ERRORS:
+                if isinstance(error, asyncio.CancelledError):
+                    raise error from None
+                raise
+            self._unsaved_reviews.pop(key, None)
+            if isinstance(error, asyncio.CancelledError) or not announce:
+                raise
+            logger.warning("전송한 예약 판단을 확인하지 못해 같은 입력의 재질문을 중단했습니다.")
+
+    async def _evaluate_soon(self, owner: Scope, receipt: Receipt) -> None:
+        """접수 후 미시작 판단만 뒤로 미룬다."""
+        try:
+            await self._review_once(owner, receipt, _JUDGE_TIMEOUT)
         except _REVIEW_ERRORS:
             logger.warning("접수한 알림의 판단을 뒤로 미뤘습니다.")
 
     async def review_due(self):
+        at = now()
+        self._unsaved_reads = {k: v for k, v in self._unsaved_reads.items() if v[2] > at}
+        self._unsaved_reviews = {k: v for k, v in self._unsaved_reviews.items() if v > at}
         # 조회하는 사이 또 고친 것은 다음 차례에 본다.
         edited, self._edited = self._edited, set()
         try:
@@ -1104,12 +1203,17 @@ class Booking:
                     if receipt not in saved:
                         continue
                     with using(self._usage()):
-                        await self._evaluate(owner, receipt)
-            except _REVIEW_ERRORS as exc:
+                        await self._review_once(owner, receipt)
+            except _REVIEW_ERRORS:
+                if (
+                    account_id(owner),
+                    receipt.event_id,
+                    receipt.review_at,
+                ) in self._unsaved_reviews:
+                    logger.warning("예약 판단의 종료 기록만 다시 시도합니다.")
+                    continue
                 logger.warning("예약 제안 재확인을 연기했습니다.")
-                # 모델에 다시 물어야 하는 일이다. 장애가 이어질 때 자주 묻지 않는다.
-                asks = isinstance(exc, Unanswered) or not receipt.periods.windows
-                wait = timedelta(minutes=10 if asks else 1)
+                wait = timedelta(minutes=1 if receipt.periods.windows else 10)
                 await asyncio.to_thread(self.store.reviewed, owner, receipt, now() + wait)
 
     def entry_changed(self, owner: Scope) -> None:

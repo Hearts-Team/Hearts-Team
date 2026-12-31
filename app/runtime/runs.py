@@ -813,6 +813,19 @@ class Run:
             tracker = self.trace.usage or UsageTracker(log=self.trace.log)
             tracker.routes = self.routes
             tracker.quotas = self.storage.quotas
+            tracker.direct_request = self.task.source == "user"
+            tracker.short_candidate = (
+                tracker.direct_request
+                and not restoring
+                and self._can_answer_directly()
+                and not self.previous
+                and self.mobile is None
+                and self.venues is None
+            )
+            # First-turn chat still has these standard capabilities. Never remove
+            # tools or skip evidence checks just to qualify for a shorter wait.
+            if tracker.short_candidate:
+                tracker.default_chat_tools = frozenset({"ask_user", "get_schedule"})
             if self.usage_key_id is not None:
                 tracker.quota_subject = QuotaSubject.key(self.usage_key_id)
                 tracker.meter = self.storage.usage, self.usage_key_id

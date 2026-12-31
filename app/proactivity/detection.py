@@ -3,32 +3,27 @@
 import asyncio
 import json
 import logging
-import random
 import re
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from functools import cache
 from zoneinfo import ZoneInfo
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.runnables import Runnable
 from pydantic import (
     AwareDatetime,
     BaseModel,
     Field,
     JsonValue,
-    ValidationError,
     model_validator,
 )
 
 from app.contracts import Event
-from app.core import gateway
-from app.core.bedrock_limiter import BedrockQueueTimeout, defer_retry, wait_scope
-from app.core.budget import BudgetExceeded
-from app.core.config import MAIL_ROLES, ModelRole
-from app.core.llm_recovery import Failure, classify, diagnostic_code, retry_after
+from app.core.config import ModelRole
+from app.core.structured_gateway import ModelUnavailable, NoticeGateway, StructuredFailure
 from app.core.usage import UsageTracker, active_usage, using
 
 logger = logging.getLogger(__name__)
@@ -195,11 +190,6 @@ def screen(
     return passed, skipped
 
 
-# 기다리면 나아질 수 있는 실패를 다시 시도하는 간격(초)과, 형식이 틀린 답을 다시 받는 횟수.
-RETRY_DELAYS = (1, 2, 4)
-FORMAT_RETRIES = 1
-
-
 def plausible(at: datetime | None) -> datetime | None:
     """달력에 있을 법한 시각만 남긴다. 0001년 같은 값은 시간대를 바꾸다 오류가 나 뒤의 소식까지 막는다."""
     return at if at and 2000 <= at.year <= 2100 else None
@@ -283,11 +273,10 @@ class UnknownReason(StrEnum):
     NO_RESPONSE = "모델이 응답하지 않음"
     BAD_FORMAT = "답의 형식이 틀림"
     CUT_OFF = "답이 출력 한도에서 끊김"
-    REJECTED = "모델이 입력을 거절함"
-
-
-# 입력은 온전하므로 나중에 똑같이 다시 물으면 답을 얻을 수 있는 이유.
-RETRYABLE = frozenset({UnknownReason.NO_RESPONSE, UnknownReason.BAD_FORMAT})
+    REJECTED = "모델 요청이 거절됨"
+    TOO_LARGE = "요청 크기 한도 초과"
+    UNAVAILABLE = "모델 서비스 사용 불가"
+    DEFERRED = "모델 전송 전 보류"
 
 
 @dataclass(frozen=True)
@@ -296,19 +285,6 @@ class Unknown:
 
     notice: Notice
     reason: UnknownReason
-
-    @property
-    def retryable(self) -> bool:
-        """소식은 온전하므로 나중에 똑같이 다시 물으면 알 수 있는가."""
-        return self.reason in RETRYABLE
-
-
-class ModelUnavailable(Exception):
-    """어떤 소식을 보내도 지금은 답을 받을 수 없다. 로그인 만료, 틀린 모델 설정, 이어지는 장애."""
-
-
-# 모델과 설정에 문제가 없으면 실패할 이유가 없는 짧은 입력. 소식의 내용은 넣지 않는다.
-PROBE = [("system", "정해진 형식으로 아무 답이나 하세요."), ("human", "확인")]
 
 
 RULES = """사용자에게 온 소식을 읽고 사용자가 알아야 하는 일인지 판단하세요.
@@ -333,25 +309,6 @@ def _messages(notice: Notice) -> list[tuple[str, str]]:
     return [("system", RULES), ("human", f"<소식>\n{body}\n</소식>")]
 
 
-def _error_code(error: Exception) -> str:
-    if isinstance(error, BudgetExceeded):
-        return f"budget_{error}"
-    return diagnostic_code(error)
-
-
-def _format_problem(error: Exception | None, schema: type[BaseModel]) -> str:
-    """형식이 왜 틀렸는지. 소식의 내용이 로그에 남지 않게 필드 이름과 오류의 종류만 적는다."""
-    if isinstance(error, ValidationError):
-        found = error.errors(include_input=False, include_url=False, include_context=False)
-        # 추가 필드와 중첩된 키에는 모델이 복사한 원문이 들어갈 수 있다.
-        fields = schema.model_fields
-        return ", ".join(
-            f"{e['loc'][0] if e['loc'] and e['loc'][0] in fields else '전체'}={e['type']}"
-            for e in found
-        )
-    return type(error).__name__ if error else "답이 없음"
-
-
 @contextmanager
 def track_usage() -> Iterator[UsageTracker]:
     """안에서 부른 모델의 사용량을 모은다. 이미 모으고 있는 실행이 있으면 거기에 더한다."""
@@ -363,44 +320,18 @@ def track_usage() -> Iterator[UsageTracker]:
         yield usage
 
 
-async def _send(asker: Runnable, messages, delays: Iterator[float], sleep: Sleep) -> dict:
-    """기다리면 나아질 수 있는 실패는 delays의 간격으로 다시 시도한다."""
-    while True:
-        try:
-            return await asker.ainvoke(messages)
-        except Exception as error:
-            failure = classify(error)
-            waitable = failure.retryable or isinstance(error, BedrockQueueTimeout)
-            delay = next(delays, None) if waitable else None
-            if delay is None:
-                raise
-            delay = max(delay, retry_after(error))
-            if sleep is asyncio.sleep:
-                jitter = random.random() if failure is Failure.THROTTLED else 0
-                await defer_retry(delay, jitter=jitter, fallback=sleep)
-            else:
-                await sleep(delay)
+@cache
+def _gateway() -> NoticeGateway:
+    """기존 로컬 B01 진입점만 연결한다. 각 소비자가 정의한 형식은 초기화 후 참조한다."""
+    from app.integration.notices import NoticeReading
 
+    from .grouping import Match
+    from .reasoning import Reading
+    from .watch import Clash
 
-async def _blame(asker: Runnable, error: Exception, sleep: Sleep) -> UnknownReason:
-    """실패한 까닭이 그 소식일 때만 이유를 돌려준다. 아니면 ModelUnavailable을 낸다.
-
-    모델 ID가 틀려도, 입력이 너무 길어도 같은 ValidationException이 온다. 오류의 문구는 정해진
-    값이 아니어서 언제든 바뀔 수 있으므로, 짧은 입력을 보내 그것도 실패하는지로 가린다.
-    """
-    kind = classify(error)
-    if kind is Failure.REJECTED:
-        reason = UnknownReason.REJECTED
-    elif kind is Failure.UNCLEAR:
-        reason = UnknownReason.NO_RESPONSE
-    else:
-        raise ModelUnavailable(_error_code(error)) from error
-    try:
-        await _send(asker, PROBE, iter(RETRY_DELAYS), sleep)
-    except Exception as probed:
-        codes = f"{_error_code(error)}, 짧은 입력도 실패함: {_error_code(probed)}"
-        raise ModelUnavailable(codes) from probed
-    return reason
+    return NoticeGateway(
+        meaning=Meaning, match=Match, clash=Clash, notice_reading=NoticeReading, reading=Reading
+    )
 
 
 async def ask[Answer: BaseModel](
@@ -411,46 +342,13 @@ async def ask[Answer: BaseModel](
     *,
     role: ModelRole = ModelRole.MAIL_CLASSIFY,
 ) -> Answer | UnknownReason:
-    """LLM의 답을 schema로 받는다. 답을 쓸 수 없으면 그 이유를 돌려준다.
-
-    다른 소식을 보내도 실패할 상황이면 ModelUnavailable을 낸다.
-    동시 호출 제한은 공통 모델(app/core/llm.py)이 비동기 호출에만 적용한다.
-    """
-    delays = iter(RETRY_DELAYS)
-    format_retries = FORMAT_RETRIES
-    # 처음 보낸 것과 다시 보낸 것을 모두 판단 한 번으로 센다.
-    with gateway.step(role, answer=schema) as usage, wait_scope():
-        try:
-            selected = await gateway.resolve(role, model)
-            if selected is not model:
-                # 소식 판단은 추론이 길어질 수 있어 스케줄러의 기존 한도를 유지한다.
-                selected.max_tokens = model.max_tokens if model is not None else 8192
-            if model is None and usage.background and role in MAIL_ROLES:
-                # 같은 배치·이벤트 루프·역할의 SDK는 Gateway가 보관한다.
-                key = (asyncio.get_running_loop(), role, schema)
-                asker = usage.structured_outputs.get(key)
-                if asker is None:
-                    asker = selected.with_structured_output(schema, include_raw=True)
-                    usage.structured_outputs[key] = asker
-            else:
-                asker = selected.with_structured_output(schema, include_raw=True)
-        except Exception as error:
-            raise ModelUnavailable(_error_code(error)) from error
-        while True:
-            try:
-                reply = await _send(asker, messages, delays, sleep)
-            except Exception as error:
-                return await _blame(asker, error, sleep)
-            metadata = reply["raw"].response_metadata
-            if metadata.get("stopReason") == "max_tokens" or metadata.get("status") == "incomplete":
-                return UnknownReason.CUT_OFF
-            if reply["parsed"] is not None:
-                return reply["parsed"]
-            problem = _format_problem(reply.get("parsing_error"), schema)
-            logger.warning("%s의 형식이 틀린 답: %s", schema.__name__, problem)
-            if format_retries == 0:
-                return UnknownReason.BAD_FORMAT
-            format_retries -= 1
+    """기존 호출부의 sleep 인자는 호환용이다. 재시도나 확인용 모델 호출은 하지 않는다."""
+    result = await _gateway().structured_once(
+        role=role, schema=schema, messages=messages, model=model
+    )
+    if isinstance(result, StructuredFailure):
+        return UnknownReason[result.name]
+    return result
 
 
 async def understand(
@@ -486,11 +384,15 @@ async def understand_all(
         try:
             result = await understand(notice, model, sleep)
         except ModelUnavailable as error:
-            pending = list(notices[index:])
+            if not error.unsent:
+                unknown.append(Unknown(notice, UnknownReason.UNAVAILABLE))
+            pending = list(notices[index if error.unsent else index + 1 :])
             logger.error("모델을 부를 수 없어 소식 %d개를 남겨 둠: %s", len(pending), error)
             return understood, unknown, pending
         if isinstance(result, Unknown):
             unknown.append(result)
+            if result.reason is UnknownReason.REJECTED:
+                return understood, unknown, list(notices[index + 1 :])
         else:
             understood.append(Understood(notice, result))
     return understood, unknown, []
