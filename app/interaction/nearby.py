@@ -52,6 +52,10 @@ def _meters(a: Point, b: Point) -> int:
     return round(EARTH_RADIUS * hypot(north, east) / 10) * 10
 
 
+def _link(url: str) -> str:
+    return url.replace("http://", "https://", 1)
+
+
 def nearby_tool(locate: Callable[[], Awaitable[Point | None]] | None = None):
     """locate는 이 기기에서 위치 사용을 허용한 경우에만 넘긴다. 좌표는 이 도구 밖에 남기지 않는다."""
     lock = asyncio.Lock()
