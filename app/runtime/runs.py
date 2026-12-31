@@ -658,6 +658,7 @@ class Run:
         self.location = False
         self.location_request: LocationRequest | None = None
         self._location: asyncio.Future[LocationReply] | None = None
+        self.nearby: nearby.Found | None = None
         self.voice_character = voice_character
         self.lookups: list[Lookup] = []
         self.approval: Approval | None = None
