@@ -3,14 +3,50 @@
 import asyncio
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
+from datetime import datetime
 
 from langchain_core.messages import BaseMessage, BaseMessageChunk
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
+from . import plan_routing
 from .bedrock_limiter import EvidenceChanged, WaitBudget, verify_evidence
 from .config import BEDROCK_THROTTLE_DELAYS, ModelRole, ModelRoutes
 from .throttling import retry_model
 from .usage import UsageTracker, active_usage, model_step, stream_attempt, using
+
+
+def select_plan(
+    request: dict[str, object], *, evidence: plan_routing.Evidence, now: datetime
+) -> plan_routing.Decision:
+    """혼합 정책의 배정 전 판정만 반환한다. evidence는 인증한 서버 기록에서 구성한다."""
+    if not isinstance(evidence, plan_routing.Evidence):
+        return plan_routing.Decision("deny", "invalid_evidence")
+    try:
+        # 검증을 건너뛰는 model_copy(update=...)로 만든 내부 자료도 그대로 신뢰하지 않는다.
+        evidence = plan_routing.Evidence.model_validate(evidence)
+    except ValidationError:
+        return plan_routing.Decision("deny", "invalid_evidence")
+    call = evidence.call
+    role = ModelRole.AGENT if evidence.purpose == "initial_read" else ModelRole.REASON
+    expected = {
+        "schema": "feature.v1",
+        "model_call_id": call.model_call_id,
+        "role": role.value,
+        "input_ref": call.input_ref,
+        "input_version": call.input_version,
+        "output": "plan_candidate",
+    }
+    # Python에서 True와 1, 1.0은 같지만 선별본 버전에서는 구분한다.
+    if (
+        type(request) is not dict
+        or request.keys() != expected.keys()
+        or any(
+            type(request[key]) is not type(value) or request[key] != value
+            for key, value in expected.items()
+        )
+    ):
+        return plan_routing.Decision("deny", "request_mismatch")
+    return plan_routing.evaluate(evidence, now=now)
 
 
 def build(role: ModelRole, routes: ModelRoutes | None = None):
@@ -118,6 +154,13 @@ async def invoke(
     budget: WaitBudget | None = None,
     **options,
 ) -> BaseMessage:
+    from .plan_transport import PlanBinding, invoke_plan
+
+    if isinstance(tools, PlanBinding):
+        # 최초 계획과 심층 계획만 서버가 명시적으로 등록한다. 교정·대안 요청은 기존 경로다.
+        if options:
+            raise ValueError("등록된 계획의 전송 옵션은 Gateway가 정합니다.")
+        return await invoke_plan(tools, role, messages, context or active_usage.get(), budget)
     with step(role, context):
         chat = await resolve(role, model)
         # 기억이 있는 실행에서 확장한 한도만 전달한다. 평상시에는 검색 전용 한도를 덮지 않는다.

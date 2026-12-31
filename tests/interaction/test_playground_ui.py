@@ -2655,19 +2655,67 @@ def test_gateway_only_changes_explicit_openai_starts(playground):
     expect(gateway.locator("option:checked")).to_have_text("OpenAI 설정 필요")
 
 
-def test_gateway_read_loop_restores_websocket_without_resubmitting(websocket):
+def test_hybrid_gateway_requires_openai_and_read_loop(playground):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    mode = page.locator("#mode")
+    gateway = page.locator("#llmGateway")
+    hybrid = gateway.locator('option[value="hybrid"]')
+    hint = page.locator("#hint")
+    mode.select_option("openai")
+    expect(hybrid).to_be_disabled()
+    gateway.select_option("luna")
+    page.locator("#readLoop").check()
+    expect(gateway).to_have_value("luna")
+    expect(hybrid).to_be_enabled()
+    gateway.select_option("hybrid")
+    mode.select_option("bedrock")
+    expect(hybrid).to_be_disabled()
+    expect(gateway).to_have_value("")
+    mode.select_option("openai")
+    expect(gateway).to_have_value("")
+    gateway.select_option("hybrid")
+    expect(page.locator("#modeNote")).to_contain_text("혼합 · 7c")
+    expect(hint).to_contain_text("첫 계획은 Luna")
+    expect(hint).to_contain_text("심층 계획이 필요하다고 판단할 때만 Terra를 최대 한 번")
+    expect(hint).to_contain_text("OpenAI에 전송하며 요금이 발생합니다")
+    view.update(mode="openai", llm_gateway="hybrid", agent_loop="7c")
+    page.route("**/runs/gateway", lambda route: route.fulfill(json=view))
+    with page.expect_request("**/runs/gateway") as request:
+        start(page, "월요일 일정")
+    body = request.value.post_data_json
+    assert body["llm_gateway"] == "hybrid" and body["agent_loop"] == "7c"
+    assert page.evaluate("subscriptions") == ["/runs/r1/events"]
+    emit(page, "result", {**view, "status": "completed", "message": "가상 조회 완료"})
+
+    page.locator("#defaultLoop").check()
+    expect(hybrid).to_be_disabled()
+    expect(gateway).to_have_value("")
+    expect(hint).not_to_contain_text("심층 계획")
+    view.clear()
+    view.update(run_id="r2", status="running", mode="openai")
+    with page.expect_request("**/runs") as default:
+        start(page, "다시 조회")
+    assert set(default.value.post_data_json) == {"message", "mode", "request_id"}
+
+
+@pytest.mark.parametrize(
+    ("selection", "hint"), [("auto", "역할에 따라"), ("hybrid", "첫 계획은 Luna")]
+)
+def test_gateway_read_loop_restores_websocket_without_resubmitting(websocket, selection, hint):
     from playwright.sync_api import expect
 
     page, view, _, _, requests = websocket
     page.goto(page.url + "admin/")
     page.locator("#connection.ready").wait_for()
-    view.update(mode="openai", llm_gateway="auto", agent_loop="7c")
+    view.update(mode="openai", llm_gateway=selection, agent_loop="7c")
     page.route("**/runs/gateway", lambda route: route.fulfill(json=view))
     page.locator("#mode").select_option("openai")
     page.locator("#readLoop").check()
     gateway = page.locator("#llmGateway")
-    gateway.select_option("auto")
-    expect(page.locator("#hint")).to_contain_text("역할에 따라")
+    gateway.select_option(selection)
+    expect(page.locator("#hint")).to_contain_text(hint)
     expect(page.locator("#hint")).to_contain_text("가상 조회")
     with page.expect_request("**/admin/runs/gateway") as request:
         start_socket(page)
@@ -2676,13 +2724,14 @@ def test_gateway_read_loop_restores_websocket_without_resubmitting(websocket):
     assert body == {
         "message": "일정 알려줘",
         "mode": "openai",
-        "llm_gateway": "auto",
+        "llm_gateway": selection,
         "agent_loop": "7c",
     }
     apply_frame(page, socket_hello(page, "/admin"), view)
     reload_playground(page)
     subscription = socket_hello(page, "/admin")
-    expect(gateway).to_have_value("auto")
+    expect(gateway).to_have_value(selection)
+    expect(page.locator("#hint")).to_contain_text(hint)
     expect(gateway).to_be_disabled()
     expect(page.locator("#readLoop")).to_be_checked()
     expect(page.locator("#wsTransport")).to_be_checked()
@@ -2694,12 +2743,15 @@ def test_gateway_read_loop_restores_websocket_without_resubmitting(websocket):
     assert [url for method, url in requests if method == "POST"] == ["/admin/runs/gateway"]
 
 
-def test_gateway_retries_keep_id_only_for_same_selection(playground):
+@pytest.mark.parametrize(("first", "changed"), [("luna", "terra"), ("hybrid", "auto")])
+def test_gateway_retries_keep_id_only_for_same_selection(playground, first, changed):
     from playwright.sync_api import expect
 
     page, _, _ = playground
     page.evaluate("() => { Object.defineProperty(crypto, 'randomUUID', {value:undefined}); }")
     page.locator("#mode").select_option("openai")
+    if first == "hybrid":
+        page.locator("#readLoop").check()
     posts = []
 
     def fail(route):
@@ -2710,13 +2762,13 @@ def test_gateway_retries_keep_id_only_for_same_selection(playground):
             route.fulfill(status=422, json={"detail": "서버의 역할별 설정과 충돌합니다."})
 
     page.route("**/runs/gateway", fail)
-    for index, selection in enumerate(["luna", "luna", "terra"]):
+    for index, selection in enumerate([first, first, changed]):
         page.locator("#llmGateway").select_option(selection)
         page.locator("#question").fill("같은 질문")
         page.locator("#send").click()
         message = "접수 여부" if index < 2 else "서버의 역할별 설정과 충돌합니다."
         expect(page.locator(".answer").nth(index)).to_contain_text(message)
-    assert posts[0] == posts[1] and posts[0]["llm_gateway"] == "luna"
-    assert posts[2]["llm_gateway"] == "terra"
+    assert posts[0] == posts[1] and posts[0]["llm_gateway"] == first
+    assert posts[2]["llm_gateway"] == changed
     assert UUID(posts[0]["request_id"]).version == UUID(posts[2]["request_id"]).version == 4
     assert posts[0]["request_id"] != posts[2]["request_id"]

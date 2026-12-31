@@ -369,6 +369,20 @@ async def read_schedule(task: Task, *, routes: ModelRoutes, model=None, trace=No
     from .read_plan import ReadCondition, ReadInput, ReadOption, ReadValue
     from .read_review import NoMatch, ReadCause, ReplanReview
 
+    if routes.main_openai and routes.llm_gateway == "hybrid" and model is not None:
+        from .demo_conflict import interview_catalog
+
+        if catalog := interview_catalog(task):
+            return await run_read_request(
+                task,
+                model,
+                trace=trace,
+                tools=catalog.tools,
+                options=catalog.options,
+                coverage=catalog.coverage,
+                routes=routes,
+            )
+
     scope = _schedule_request(task.goal)
     ask_day = trace is not None and bool(
         re.fullmatch(

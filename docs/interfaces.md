@@ -527,9 +527,10 @@ Hearts 자체 할 일을 [서버 DB](../app/integration/widget_store.py)에 저�
 
 ### Playground에서 LLM Gateway 고르기
 
-**서버 기본**에서는 기존 루프는 `POST /runs`, 7c는 `POST /runs/read`로 보냅니다. 둘 다 기존 공통 Gateway를 사용합니다. OpenAI가 설정돼 있으면 **자동 · Luna / Terra**, **Luna 고정**, **Terra 고정** 중 하나로 새 실행의 [모델 선택 방식](development.md#llm-gateway)을 바꿀 수 있습니다. 수신 방식은 SSE와 7b 중에서 따로 고릅니다.
+**서버 기본**에서는 기존 루프는 `POST /runs`, 7c는 `POST /runs/read`로 보냅니다. 둘 다 기존 공통 Gateway를 사용합니다. OpenAI가 설정돼 있으면 **자동 · Luna / Terra**, **Luna 고정**, **Terra 고정** 중 하나로 새 실행의 [모델 선택 방식](development.md#llm-gateway)을 바꿀 수 있습니다. 7c에서는 **혼합 · 7c**도 선택할 수 있습니다. 수신 방식은 SSE와 7b 중에서 따로 고릅니다.
 
 - 직접 고르면 웹 전용 `POST /runs/gateway`에 `message`, `mode` 값 `openai`, `request_id`와 `llm_gateway` 값 `auto`, `luna`, `terra` 중 하나를 보냅니다. 기존 루프에서는 `previous_run_id`로 같은 제공자의 대화를 이을 수 있습니다. 7c는 `agent_loop` 값 `7c`를 보내고 이전 대화를 받지 않습니다.
+- 혼합은 같은 경로에 `agent_loop` 값 `7c`와 `llm_gateway` 값 `hybrid`를 함께 보냅니다. 기존 루프에서는 422를 반환합니다. 앱과 개발자 API 및 서버 기본 설정은 그대로입니다.
 - 실행 조회와 결과에는 직접 고른 경우에만 `llm_gateway`가 포함됩니다. 실제 사용한 모델과 호출 수는 실행 요약에서 확인합니다. 같은 실행을 다시 구독하거나 질문에 답할 때는 모델을 다시 선택하지 않습니다.
 - 같은 소유자의 같은 요청 ID로 선택 방식을 바꾸면 409를 반환합니다. 서버 기본과 같은 모델을 직접 골라도 다른 선택입니다. OpenAI 키가 없거나 자동 선택과 역할 설정이 충돌하면 새 실행 전에 422를 반환합니다. 다른 모델이나 루프로 자동 전환하지 않습니다.
 

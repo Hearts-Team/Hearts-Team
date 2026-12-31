@@ -4,6 +4,7 @@ const base = location.pathname === "/admin/" ? "/admin" : "";
 const input = $("#question");
 const mode = $("#mode");
 const llmGateway = $("#llmGateway");
+const hybridGateway = $("#llmGateway option[value=hybrid]");
 const readLoop = $("#readLoop");
 const defaultLoop = $("#defaultLoop");
 const sseTransport = $("#sseTransport");
@@ -107,7 +108,10 @@ function updateControls() {
   mode.disabled = busy;
   const gatewayReady = mode.value === "openai" && !!config?.openai_model;
   llmGateway.disabled = busy || phoneActive || !gatewayReady;
-  if (!gatewayReady && !busy) llmGateway.value = "";
+  hybridGateway.disabled = !gatewayReady || !readLoop.checked;
+  if (!busy && (!gatewayReady || (hybridGateway.disabled && hybridGateway.selected))) {
+    llmGateway.value = "";
+  }
   llmGateway.options[0].textContent = mode.value !== "openai" ? "OpenAI 전용" :
     gatewayReady ? "서버 기본" : "OpenAI 설정 필요";
   defaultLoop.disabled = readLoop.disabled = busy || phoneActive;
@@ -1259,7 +1263,10 @@ function modelHint() {
       : ".env에서 BEDROCK_PROJECT_ID와 모델 설정을 확인하고 서버를 다시 시작하세요.";
   }
   let gateway = "";
-  if (openai && llmGateway.value) {
+  if (openai && hybridGateway.selected) {
+    gateway = "첫 계획은 Luna가 세웁니다. 서버가 심층 계획이 필요하다고 판단할 때만 Terra를 최대 한 번 호출합니다. "
+      + "가상 자료로 ‘월요일 면접 시간과 장소를 교차 확인해 줘’를 시도해 보세요. ";
+  } else if (openai && llmGateway.value) {
     gateway = llmGateway.value === "auto" ? "역할에 따라 상위 모델을 자동 선택합니다. "
       : "상위 모델을 고정합니다. 역할별 서버 설정은 유지합니다. ";
   }
@@ -1391,8 +1398,8 @@ sseTransport.onchange = wsTransport.onchange = () => { transportNotice.textConte
 defaultLoop.onchange = readLoop.onchange = () => {
   answered = undefined;
   showLoop();
-  showHint();
   updateControls();
+  showHint();
 };
 $("#reset").onclick = () => {
   forgetRun(current?.id ?? previousRun);
