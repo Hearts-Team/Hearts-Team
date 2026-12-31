@@ -93,8 +93,8 @@ def is_cart(screen: Screen) -> bool:
     return sum(_TITLE.fullmatch(_name(text)) is not None for text in _texts(screen)) == 1
 
 
-def _says_empty(screen: Screen) -> bool:
-    return is_cart(screen) and any(_EMPTY.search(_name(text)) for text in _texts(screen))
+def _says_empty(cart: Screen) -> bool:
+    return any(_EMPTY.search(_name(text)) for text in _texts(cart))
 
 
 def _notice(label: str, quantity: int) -> bool:
@@ -124,10 +124,9 @@ def _listed(target: Element, screen: Screen) -> set[str]:
     ]
     # 칸 전체를 "이름 가격 별점 재고"로 한 번에 읽어 주고 이름을 따로 다시 적는 앱도 있다.
     priced = any(map(_PRICE.fullmatch, beside)) or any(
-        _CARD_REST.match(part.removeprefix(f"{name} "))
+        part.startswith(f"{name} ") and _CARD_REST.match(part, len(name) + 1)
         for name in beside
         for part in beside
-        if part.startswith(f"{name} ")
     )
     if not names or not cards or not priced:
         return set()
@@ -233,7 +232,12 @@ class Notes:
     def missing(self, screen: Screen) -> bool:
         """장바구니를 열었는데 비어 있는지. 담은 상품의 이름이 어디든 보이면 비어 있지 않다."""
         labels = (part for e in screen.elements for part in (e.label, e.context))
-        return not self.grew and _says_empty(screen) and self.added.isdisjoint(_names(*labels))
+        return (
+            not self.grew
+            and is_cart(screen)
+            and _says_empty(screen)
+            and self.added.isdisjoint(_names(*labels))
+        )
 
     def check_add(self, target: Element, screen: Screen) -> None:
         """필수 옵션을 다 고르기 전에 담으면 앱이 거절한다. 목록은 끝까지 내려 보지 않아도 된다."""

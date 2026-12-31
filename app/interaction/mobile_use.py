@@ -163,18 +163,13 @@ async def choose(
         data |= android.data()
     if skill := task_skill(instructions[-1]):
         data["task_skill"] = skill
-        if android:
-            # 안내도 모델이 실제로 고를 수 있는 동작을 기준으로 고른다. 수량을 허락받지 않았으면 담을 수 없다.
-            usable = [
-                e.model_copy(update={"actions": []})
-                if e.id in blocked
-                or (cart_quantity is None and cart_control(e.label, android) == "add")
-                else e
-                for e in screen.elements
-            ]
-            shown = screen.model_copy(update={"elements": usable})
-            if guide := mobile_guides.app_guide(shown, skill["id"]):
-                data["app_guide"] = guide
+        # 안내도 모델이 실제로 고를 수 있는 동작을 기준으로 고른다. 수량을 허락받지 않았으면 담을 수 없다.
+        if android and (
+            guide := mobile_guides.app_guide(
+                screen, skill["id"], blocked, cart_quantity is not None
+            )
+        ):
+            data["app_guide"] = guide
     prompt = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     message = HumanMessage(content=prompt)
     if screen.image_jpeg is not None:

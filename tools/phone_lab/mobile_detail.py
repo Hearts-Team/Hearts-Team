@@ -17,6 +17,8 @@ from app.interaction.mobile_route import RouteChoice
 from app.interaction.mobile_use import Choice
 from app.runtime.mobile import MobileSession, Repeated
 
+from .mobile_trace import element_number
+
 APP = "app.hearts.testshop"
 GOAL = "테스트 가게 앱에서 딸기 300g 상세 화면만 열어 줘"
 TITLE = "딸기 300g 상세 정보"
@@ -58,10 +60,6 @@ def _goal_form(goal):
         if compact == prefix + "딸기300g상세화면만열어줘":
             return "exact" if goal == GOAL else "equivalent"
     return "other"
-
-
-def _index(screen, target):
-    return next((i for i, e in enumerate(screen.elements, 1) if e.id == target), None)
 
 
 class DetailTrial:
@@ -289,16 +287,15 @@ class DetailSession(MobileSession):
                 "rejected",
                 call_index=self.trace.model_calls,
                 reason="repeated" if isinstance(error, Repeated) else "validation",
-                index=_index(screen, choice.target),
+                index=element_number(screen, choice.target),
             )
             raise
 
     def _issue(self, screen, choice):
-        index = _index(screen, choice.target) if choice else None
         receipt = self.previous and self.previous["status"]
         reply = super()._issue(screen, choice)
         if reply.kind == "command":
-            index = _index(screen, getattr(reply, "target", None))
+            index = element_number(screen, getattr(reply, "target", None))
             item = screen.elements[index - 1] if index else None
             if not (
                 len(self.issued) == 1
@@ -319,6 +316,7 @@ class DetailSession(MobileSession):
                 screen_rev=reply.screen_rev,
             )
         elif reply.kind == "done":
+            index = element_number(screen, choice.target)
             self.trial.emit(
                 "evidence",
                 call_index=self.trace.model_calls,
