@@ -44,3 +44,10 @@ class MapPlace(MapPoint, frozen=True):
     address: str = ""
     distance_m: int = Field(ge=0)
     url: str = Field(pattern=r"^https://place\.map\.kakao\.com/\d+$")
+
+
+class NearbyMap(Contract, frozen=True):
+    """답변에 나온 장소. 현재 위치를 기준으로 찾았으면 center가 없고 앱이 자기 위치를 그린다."""
+
+    center: MapPoint | None = None
+    places: tuple[MapPlace, ...] = Field(min_length=1, max_length=5)

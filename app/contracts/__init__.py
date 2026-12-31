@@ -12,7 +12,7 @@ from .clarification import (
 )
 from .context import Context, Memory
 from .event import Event
-from .location import LocationReply, LocationRequest, MapPlace, MapPoint
+from .location import LocationReply, LocationRequest, MapPlace, MapPoint, NearbyMap
 from .notification import (
     BookingApproval,
     BookingDecision,
@@ -62,6 +62,7 @@ __all__ = [
     "MapPlace",
     "MapPoint",
     "Memory",
+    "NearbyMap",
     "NotificationFacts",
     "PreferenceAnswer",
     "PreviewField",
