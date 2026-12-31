@@ -32,6 +32,26 @@ connections = sa.Table(
     sa.Column("account_key", sa.String(64), index=True),
     sa.Column("cursor", sa.String(32)),
 )
+# 새 메일로 사용자에게 알린 내용. 연결과 함께 지워야 해서 여기에 둔다. 읽고 쓰는 곳은 mail_notices.py다.
+# 이름이 proactivity_로 시작하는 표의 데이터는 백업하지 않는다.
+mail_notices = sa.Table(
+    "proactivity_mail_notices",
+    metadata,
+    sa.Column("notice_id", sa.Uuid, primary_key=True),
+    sa.Column("user_id", sa.Uuid, nullable=False),
+    sa.Column("assistant_id", sa.Uuid, nullable=False),
+    # 어떤 일인가. 앞 알림을 대신하면 그 알림의 값을 이어받는다.
+    sa.Column("matter_id", sa.Uuid, nullable=False),
+    # 보낸 주소의 HMAC. 같은 주소에서 온 앞 알림을 찾는 데만 쓴다.
+    sa.Column("sender_key", sa.String(64), nullable=False),
+    sa.Column("encrypted_content", sa.LargeBinary, nullable=False),
+    sa.Column("received_at", sa.DateTime(timezone=True), nullable=False),
+    # 이 알림을 대신한 새 알림. 비어 있으면 아직 유효하다.
+    sa.Column("replaced_by", sa.Uuid),
+    sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+    sa.Index("ix_mail_notices_sender", "user_id", "assistant_id", "sender_key"),
+    sa.Index("ix_mail_notices_expiry", "expires_at"),
+)
 
 
 class TokenUnavailable(Exception):
@@ -104,8 +124,8 @@ class ConnectionStore:
     """사용자와 비서마다 서비스별 연결을 하나씩 둔다. 이 표를 읽고 쓰는 곳은 여기뿐이다."""
 
     def __init__(self, engine: sa.Engine, cipher: TokenCipher):
-        self._engine = engine
-        self._cipher = cipher
+        self.engine = engine
+        self.cipher = cipher
 
     @staticmethod
     def _owned(scope: Scope, service: str):
@@ -116,26 +136,39 @@ class ConnectionStore:
         )
 
     def check_setup(self) -> None:
-        with self._engine.connect() as conn:
-            conn.execute(sa.select(connections).limit(0))
-            if conn.dialect.name == "postgresql":
+        with self.engine.connect() as conn:
+            for table in (connections, mail_notices):
+                conn.execute(sa.select(table).limit(0))
+                if conn.dialect.name != "postgresql":
+                    continue
                 for privilege in ("INSERT", "UPDATE", "DELETE"):
                     if not conn.scalar(
-                        sa.select(sa.func.has_table_privilege(connections.name, privilege))
+                        sa.select(sa.func.has_table_privilege(table.name, privilege))
                     ):
                         raise sa.exc.SQLAlchemyError("연결 저장소 권한을 확인하세요.")
+
+    @staticmethod
+    def _forget_notices(conn: sa.Connection, scope: Scope, service: str) -> None:
+        # 연결 행을 바꾼 뒤에 지운다. 그 행을 잠그고 알림을 저장하던 중이었다면 끝난 뒤에 지우게 된다.
+        if service == GMAIL:
+            conn.execute(
+                mail_notices.delete().where(
+                    mail_notices.c.user_id == scope.user_id,
+                    mail_notices.c.assistant_id == scope.assistant_id,
+                )
+            )
 
     def save(self, scope: Scope, service: str, client_id: str, refresh_token: str) -> None:
         """이미 연결돼 있으면 새 토큰으로 바꾼다. 암호화에 실패하면 이전 연결을 그대로 둔다."""
         values = {
-            "encrypted_token": self._cipher.encrypt(scope, service, refresh_token),
+            "encrypted_token": self.cipher.encrypt(scope, service, refresh_token),
             "client_id": client_id,
             # 다른 계정으로 바꿨을 수 있으므로 처음부터 다시 정한다.
             "account_key": None,
             "cursor": None,
         }
-        dialect = postgresql if self._engine.dialect.name == "postgresql" else sqlite
-        with self._engine.begin() as conn:
+        dialect = postgresql if self.engine.dialect.name == "postgresql" else sqlite
+        with self.engine.begin() as conn:
             conn.execute(
                 dialect.insert(connections)
                 .values(
@@ -146,10 +179,11 @@ class ConnectionStore:
                 )
                 .on_conflict_do_update(index_elements=list(connections.primary_key), set_=values)
             )
+            self._forget_notices(conn, scope, service)
 
     def load(self, scope: Scope, service: str) -> Connection | None:
         """연결하지 않았으면 None을 돌려준다. 토큰은 refresh_token을 부를 때만 복호화한다."""
-        with self._engine.connect() as conn:
+        with self.engine.connect() as conn:
             row = conn.execute(
                 sa.select(connections).where(self._owned(scope, service))
             ).one_or_none()
@@ -160,7 +194,7 @@ class ConnectionStore:
         return Connection(row.client_id, bytes(row.encrypted_token), row.cursor)
 
     def _all(self, *where) -> list[tuple[Scope, Connection]]:
-        with self._engine.connect() as conn:
+        with self.engine.connect() as conn:
             rows = conn.execute(sa.select(connections).where(*where)).all()
         return [
             (Scope(user_id=row.user_id, assistant_id=row.assistant_id), self._connection(row))
@@ -176,7 +210,7 @@ class ConnectionStore:
 
     def _update(self, scope: Scope, service: str, connection: Connection, **values) -> bool:
         """그 사이 연결을 끊거나 바꿨으면 아무것도 바꾸지 않고 False를 돌려준다."""
-        with self._engine.begin() as conn:
+        with self.engine.begin() as conn:
             return bool(
                 conn.execute(
                     connections.update()
@@ -204,11 +238,11 @@ class ConnectionStore:
         return self._update(scope, service, connection, cursor=cursor)
 
     def refresh_token(self, scope: Scope, service: str, connection: Connection) -> str:
-        return self._cipher.decrypt(scope, service, connection.encrypted_token)
+        return self.cipher.decrypt(scope, service, connection.encrypted_token)
 
     def delete(self, scope: Scope, service: str) -> bool:
-        """토큰까지 지운다. KMS가 멈춰도 지울 수 있다. 연결이 없었으면 False를 돌려준다."""
-        with self._engine.begin() as conn:
-            return bool(
-                conn.execute(connections.delete().where(self._owned(scope, service))).rowcount
-            )
+        """토큰과 그 연결로 만든 알림을 지운다. KMS가 멈춰도 지울 수 있다. 연결이 없었으면 False."""
+        with self.engine.begin() as conn:
+            deleted = conn.execute(connections.delete().where(self._owned(scope, service)))
+            self._forget_notices(conn, scope, service)
+            return bool(deleted.rowcount)

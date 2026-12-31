@@ -94,7 +94,7 @@ def _check(choice: ShoppingAction, turn: ShoppingTurn) -> None:
 async def choose(turn: ShoppingTurn, tracker: UsageTracker) -> ShoppingAction:
     """관측 한 번에 모델을 한 번만 부른다. 잘못된 선택도 다시 묻지 않는다."""
     choice = await gateway.structured(
-        role=ModelRole.TOOL_SELECT,
+        role=ModelRole.MOBILE_PLAN,
         context=tracker,
         schema=ShoppingAction,
         messages=[SystemMessage(content=RULES), HumanMessage(content=_evidence(turn))],

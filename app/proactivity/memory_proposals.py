@@ -922,6 +922,8 @@ class MemoryProposals:
             routes=ModelRoutes.load(),
             quotas=self.storage.quotas,
         )
+        if self.storage.records:
+            tracker.record = self.storage.records.bind(basis.scope, check_id)
         if usage_key_id is not None:
             tracker.quota_subject = QuotaSubject.key(usage_key_id)
             tracker.meter = self.storage.usage, usage_key_id

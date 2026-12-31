@@ -18,7 +18,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from app.core.config import MAX_BROWSER_STEPS
 
-from .actions import FORM_ACTIONS, NextStep
+from .actions import FORM_ACTIONS, NextStep, google_maps
 from .interactions import (
     NATIVE_DATE,
     SearchFields,
@@ -95,6 +95,14 @@ FIRST_RESULT = """() => {
     result?.scrollIntoView({block: 'center', behavior: 'instant'});
     return true;
 }"""
+
+
+# The map draws its panel late, then rewrites its own address once. A target that was read
+# before the new address is stale.
+MAPS_READY = """() => new URLSearchParams(location.search).has("entry") &&
+    (!/^\\/maps\\/(search|place|dir)\\/./.test(location.pathname) ||
+     [...document.querySelectorAll("[role=main]")]
+       .some(panel => panel.getClientRects().length && panel.innerText.trim().length > 20))"""
 
 
 async def guard(route: Route) -> None:
@@ -644,6 +652,10 @@ class Browser:
                     .locator("body")
                     .wait_for(state="visible", timeout=4500)
                 )
+        if kind not in {"wait", "scroll", "find"} and state in {"ready", "submitted"}:
+            if google_maps(page.url):
+                with suppress(PlaywrightTimeout):
+                    await page.wait_for_function(MAPS_READY, timeout=6000)
         if state not in {"editing", "stale"}:
             state = (
                 "editing"

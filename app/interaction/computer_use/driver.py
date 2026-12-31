@@ -12,13 +12,16 @@ from urllib.parse import parse_qs, urlsplit
 
 from app.contracts import Task, ToolOutcome
 
-from .actions import SITE_NAMES, NextStep, explicit_filter, requested_search
+from .actions import NextStep, explicit_filter, google_maps, requested_search, site_names
 from .metrics import BrowserTimings
 from .transport import MAX_MESSAGE, https, source
 from .verification import REASONS, Evidence, StopBrowsing
 
 if TYPE_CHECKING:
     from .agent import Planner
+
+
+GOOGLE_MAPS = "https://www.google.com/maps"
 
 
 def initial_action(target: str, question: str) -> dict:
@@ -35,23 +38,26 @@ def initial_action(target: str, question: str) -> dict:
             if len(terms) != 1:
                 raise ValueError("expected one search term")
             target = terms[0].strip()
+        elif target.rstrip("/") not in question and google_maps(target):
+            return {"action": "open", "url": GOOGLE_MAPS}
         elif target.rstrip("/") not in question and (parts.path not in {"", "/"} or parts.query):
-            raise ValueError("only requested deep links are allowed")
+            # The user named the site, not this address. Send none of the model's path or query.
+            return {"action": "open", "url": f"https://{parts.hostname}/"}
         else:
             return {"action": "open", "url": target}
     if not target or len(target) > 200 or "://" in target:
         raise ValueError("expected a public HTTPS URL or short search query")
     # A bare term normally means Naver. Preserve an explicitly requested in-site search.
     compact = "".join(question.casefold().split())
-    for host in (
-        "www.dcinside.com",
-        "map.naver.com",
-        "map.kakao.com",
-        "www.korail.com",
-        "etk.srail.kr",
+    for home in (
+        "https://www.dcinside.com/",
+        "https://map.naver.com/",
+        "https://map.kakao.com/",
+        "https://www.korail.com/",
+        "https://etk.srail.kr/",
+        GOOGLE_MAPS,
     ):
-        home = f"https://{host}/"
-        if any(compact.startswith(name + "에서") for name in SITE_NAMES[host]) and requested_search(
+        if any(compact.startswith(name + "에서") for name in site_names(home)) and requested_search(
             home, question
         ):
             return {"action": "open", "url": home}

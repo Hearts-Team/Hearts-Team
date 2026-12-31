@@ -6,6 +6,11 @@ on:
   push:
     branches: [main, dev]
   workflow_dispatch:
+    inputs:
+      auto_merge_sha:
+        description: 자동 머지가 요청한 배포 커밋 (수동 재배포는 비워 둠)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -26,6 +31,11 @@ jobs:
       image_sha: ${{ steps.reuse.outputs.image_sha }}
       openapi_sha: ${{ steps.reuse.outputs.openapi_sha }}
     steps:
+      - name: Reject a superseded auto-merge deployment
+        if: github.event_name == 'workflow_dispatch' && inputs.auto_merge_sha != ''
+        env:
+          EXPECTED_SHA: ${{ inputs.auto_merge_sha }}
+        run: test "$GITHUB_SHA" = "$EXPECTED_SHA"
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -35,7 +45,10 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Find a successful PR run for this tree
         id: reuse
-        if: github.event_name == 'push' && !github.event.forced && !github.event.created
+        if: >-
+          (github.event_name == 'push' && !github.event.forced && !github.event.created) ||
+          (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' &&
+           inputs.auto_merge_sha != '')
         env:
           GH_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
@@ -200,6 +213,7 @@ jobs:
         needs.plan.outputs.image_sha == '' || needs.plan.outputs.openapi_sha == ''))
     outputs: &docker-outputs
       openapi_sha: ${{ steps.swagger.outputs.sha }}
+      dev_build: ${{ steps.dev_image.outputs.build }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env: &docker-env
@@ -326,12 +340,16 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Save freshly tested image for dev
+        id: dev_image
         if: github.ref == 'refs/heads/dev' && vars.AWS_DEPLOY_ROLE_ARN != ''
-        run: docker save "$API_IMAGE" -o "$RUNNER_TEMP/api.tar"
+        run: |
+          docker save "$API_IMAGE" -o "$RUNNER_TEMP/api.tar"
+          # A rebuild in the same run must not overwrite or reuse the first archive.
+          echo "build=$GITHUB_JOB-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.ref == 'refs/heads/dev' && vars.AWS_DEPLOY_ROLE_ARN != ''
         with:
-          name: dev-api
+          name: dev-api-${{ steps.dev_image.outputs.build }}
           path: ${{ runner.temp }}/api.tar
           if-no-files-found: error
           retention-days: 1
@@ -361,6 +379,7 @@ jobs:
       rebuild: ${{ steps.fallback.outputs.rebuild }}
     env:
       PR_RUN: ${{ needs.docker.result == 'skipped' && needs.plan.outputs.run_id || '' }}
+      DEV_BUILD: ${{ needs.docker.outputs.dev_build }}
       OPENAPI_SHA: >-
         ${{ needs.docker.result == 'skipped' && needs.plan.outputs.openapi_sha ||
             needs.docker.outputs.openapi_sha }}
@@ -383,6 +402,7 @@ jobs:
       - name: Download the tested PR image
         id: download
         if: env.PR_RUN != ''
+        timeout-minutes: 3
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -393,15 +413,18 @@ jobs:
           digest-mismatch: error
           skip-decompress: true
       - name: Download the freshly tested image
+        id: fresh
         if: env.PR_RUN == ''
+        timeout-minutes: 3
+        continue-on-error: ${{ github.job == 'deploy' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dev-api
+          name: dev-api-${{ env.DEV_BUILD }}
           path: ${{ runner.temp }}
           digest-mismatch: error
       - name: Verify and load the tested image before AWS authentication
         id: image
-        if: env.PR_RUN == '' || steps.download.outcome == 'success'
+        if: steps.download.outcome == 'success' || steps.fresh.outcome == 'success'
         continue-on-error: ${{ env.PR_RUN != '' }}
         env:
           EXPECTED: ${{ needs.plan.outputs.image_sha }}
@@ -423,23 +446,24 @@ jobs:
             docker tag "hearts-api:$TESTED" "hearts-api:$GITHUB_SHA"
           fi
           docker image inspect "hearts-api:$GITHUB_SHA" > /dev/null
-      - name: Request an isolated rebuild if the PR image is unavailable or invalid
+      - name: Request an isolated rebuild if the download or PR image verification failed
         id: fallback
-        if: env.PR_RUN != '' && steps.image.outcome != 'success'
+        if: github.job == 'deploy' && steps.image.outcome != 'success'
         run: |
-          echo "::warning::PR image could not be verified. Rebuilding and testing before deployment."
+          echo "::warning::Image download or PR image verification failed. Rebuilding and testing before deployment."
           echo "rebuild=true" >> "$GITHUB_OUTPUT"
       - name: Recheck dev after loading the image and detect pending backup changes
         id: backup
         if: steps.image.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
+          AUTO_MERGE_SHA: ${{ inputs.auto_merge_sha }}
         run: |
           set -euo pipefail
           test "$(gh api "repos/$GITHUB_REPOSITORY/branches/dev" --jq .commit.sha)" = "$GITHUB_SHA"
           base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=dev&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty')
           required=true
-          if [[ "$GITHUB_EVENT_NAME" == push && -n "$base" ]] && git merge-base --is-ancestor "$base" HEAD; then
+          if [[ ( "$GITHUB_EVENT_NAME" == push || ( "$GITHUB_EVENT_NAME" == workflow_dispatch && -n "$AUTO_MERGE_SHA" ) ) && -n "$base" ]] && git merge-base --is-ancestor "$base" HEAD; then
             # Reconcile on first installation too, even if the backup script merged earlier.
             changed=$(git rev-list -1 --full-history "$base..HEAD" -- \
               deploy/postgres-backup.yml deploy/postgres-backup.sh deploy/backup_ci.py)
@@ -563,9 +587,11 @@ jobs:
     needs: [plan, rebuild]
     if: >-
       !cancelled() && needs.rebuild.result == 'success' &&
-      github.event_name == 'push' && github.ref == 'refs/heads/dev' && vars.AWS_DEPLOY_ROLE_ARN != ''
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/dev' && vars.AWS_DEPLOY_ROLE_ARN != ''
     env:
       PR_RUN: ''
+      DEV_BUILD: ${{ needs.rebuild.outputs.dev_build }}
       OPENAPI_SHA: ${{ needs.rebuild.outputs.openapi_sha }}
     runs-on: ubuntu-latest
     timeout-minutes: 45

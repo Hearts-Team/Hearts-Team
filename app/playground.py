@@ -6,7 +6,7 @@ import re
 import secrets
 from collections import Counter
 from collections.abc import Callable
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from functools import cache
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -80,8 +80,18 @@ from app.runtime.checkpoint import RuntimeStore
 from app.runtime.clarification import QUESTION_RULES, ask_user
 from app.runtime.demo import get_schedule
 from app.runtime.graph import ACTION_PROMPTS, READ_PROMPTS
-from app.runtime.router import check_router, lifespan, mobile_router, router, start_read
+from app.runtime.router import (
+    check_router,
+    lifespan,
+    mobile_router,
+    router,
+    start_gateway,
+    start_queue,
+    start_read,
+    start_tools,
+)
 from app.websocket_v1 import PROTOCOL
+from app.websocket_v1.control import CommandBook
 from app.websocket_v1.playground import follow_run, timeline
 
 WEB = Path(__file__).with_name("web")
@@ -100,6 +110,8 @@ class Config(ServerConfig):
 
 class WebConfig(Config):
     team_usage: bool
+    read_tools: dict[str, bool]
+    runtime_7a: bool
 
 
 def shared_access() -> Callable[[HTTPConnection, bool], bool]:
@@ -176,6 +188,19 @@ def install_playground(
     app.state.person_of = KeyPeople(engine) if engine is not None else None
     admin = os.getenv("DEVELOPER_KEYS_ADMIN", "").strip() if engine is not None else ""
     team_usage_key_id = os.getenv("HEARTS_TEAM_USAGE_KEY_ID", "").strip().lower()
+    android_all = os.getenv("HEARTS_ANDROID_7A_ALL") == "1"
+    android_queue_user = os.getenv("HEARTS_ANDROID_7A_USER_ID", "").strip().lower()
+    android_gateway_user = os.getenv("HEARTS_ANDROID_GATEWAY_USER_ID", "").strip().lower()
+    android_gateway = os.getenv("HEARTS_ANDROID_GATEWAY_POLICY", "").strip().lower()
+    # 전체 적용 시 한 계정에만 지정한 고정 모델을 다른 사용자에게 전파하지 않는다.
+    if android_all:
+        android_gateway = "auto"
+    elif android_gateway_user != android_queue_user or android_gateway not in (
+        "auto",
+        "luna",
+        "terra",
+    ):
+        android_gateway = None
     if engine is not None:
         install_team_usage(app, engine)
         if admin:
@@ -218,6 +243,9 @@ def install_playground(
             "/api/answer-reports",
             "/api/account",
             "/runs/read",
+            "/runs/tools",
+            "/runs/gateway",
+            "/runs/queue",
             "/runs/status",
             "/api/runs/status",
         ):
@@ -339,6 +367,11 @@ def install_playground(
             and str(session_key_id) == team_usage_key_id
         )
         request.state.scope = scope_for(*identity)
+        # 인증된 API 사용자만 대상이다. 플랫폼과 일반 채팅 형식은 실행 접수 시 확인한다.
+        request.state.android_queue = identity[0] == "api" and (
+            android_all or str(request.state.scope.user_id) == android_queue_user
+        )
+        request.state.android_gateway = android_gateway if request.state.android_queue else None
         # 앱에서 연결한 Gmail은 API 소유 범위에 있다. 같은 키로 로그인한 웹 화면은 조회에만 쓴다.
         request.state.app_scope = (
             scope_for("api", identity[1]) if request.state.web_session else None
@@ -442,12 +475,19 @@ def install_playground(
             "phone_enabled": settings is not None,
             "memory_enabled": conversation.enabled(),
             "memory": {"answers": conversation.enabled(), "proposals": conversation.enabled()},
+            "runtime_7a": bool(
+                request.state.storage.turns and request.state.storage.turns.available
+            ),
             "continues_runs": True,
             "user_id": request.state.scope.user_id,
             "shared": shared,
             "web_session": request.state.web_session,
             "developer_keys": request.state.can_manage_keys,
             "team_usage": request.state.can_view_team_usage,
+            "read_tools": {
+                "browser": transport.enabled() and request.state.scope.account_id is None,
+                "calendar": isinstance(request.state.storage.store, RuntimeStore),
+            },
             "default_mode": default_mode(),
             "openai_auto": automatic_routing(),
             "openai_model": openai_model_id() if os.getenv("OPENAI_API_KEY", "").strip() else None,
@@ -460,7 +500,7 @@ def install_playground(
                 **mobile.SUPPORT.model_dump(),
                 routing=True,
                 vision=mobile.iphone_enabled()
-                and ModelRoutes.load(default_mode()).uses_openai(ModelRole.TOOL_SELECT),
+                and ModelRoutes.load(default_mode()).uses_openai(ModelRole.MOBILE_PLAN),
             )
             if mobile.enabled(request)
             else None,
@@ -508,7 +548,7 @@ def install_playground(
                         announce = None
                         if state["booking"]:
                             outbox = state["booking"].outbox
-                            outbox.mail_notice = app.state.gmail_mail.notice
+                            outbox.mail_notice = app.state.gmail_mail.notices.valid
                             announce = outbox.announce
                         mail_runs = MailRuns(
                             storage, app.state.gmail_mail, scope_for("api", owner), mark, announce
@@ -518,7 +558,7 @@ def install_playground(
                     stack.callback(watching.cancel)
                 # 저장소와 사용량 원장을 닫기 전에 진행 중인 확인을 멈춘다.
                 stack.push_async_callback(proposals.close)
-                state = {**state, "memory_proposals": proposals}
+                state = {**state, "memory_proposals": proposals, "ws_commands": CommandBook()}
                 state["operations"] = state["booking"].operations if state["booking"] else None
                 if state["booking"] and not getattr(app.state, "journey_lab", None):
                     if binding := Partner.configured():
@@ -556,6 +596,9 @@ def install_playground(
     routes = APIRouter(lifespan=playground_lifespan)
     routes.get("/config", response_model=WebConfig, tags=["설정"], summary="서버 설정 조회")(config)
     routes.post("/runs/read", status_code=202, include_in_schema=False)(start_read)
+    routes.post("/runs/tools", status_code=202, include_in_schema=False)(start_tools)
+    routes.post("/runs/gateway", status_code=202, include_in_schema=False)(start_gateway)
+    routes.post("/runs/queue", status_code=202, include_in_schema=False)(start_queue)
     routes.get("/runs/{run_id}/timeline", include_in_schema=False)(timeline)
 
     @routes.websocket("/runs/ws")
@@ -615,10 +658,14 @@ def install_playground(
             with accounts.enter(identity[1], False):
                 return await session_user(socket, key_id) == identity[1]
 
+        def command_access():
+            # HTTP와 같이 명령 처리와 계정 삭제가 겹치지 않게 한다. 구독 중에는 점유하지 않는다.
+            return accounts.enter(identity[1], False) if key_id is not None else nullcontext()
+
         sockets[scope] += 1
         try:
             socket.state.scope = scope
-            await follow_run(socket, allowed)
+            await follow_run(socket, allowed, socket.state.ws_commands, command_access)
         finally:
             sockets[scope] -= 1
             if not sockets[scope]:

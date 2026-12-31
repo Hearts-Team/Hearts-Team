@@ -7,7 +7,6 @@ import logging
 import threading
 import time
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -20,19 +19,24 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage
 
 from app import deploy_check
-from app.contracts import DeviceRegistration, Event
+from app.contracts import DeviceRegistration
 from app.contracts.agenda import AgendaEntry
 from app.core import gateway
 from app.integration import gmail_connection, gmail_mail
-from app.integration.connections import ConnectionStore, TokenCipher, connections
+from app.integration.connections import (
+    ConnectionStore,
+    TokenCipher,
+    connections,
+    mail_notices,
+)
 from app.integration.connectors import schedule
 from app.integration.connectors.gmail import API
+from app.integration.mail_notices import CHECK_MAIL
 from app.interaction import booking
 from app.interaction.booking_outbox import BookingOutbox
 from app.playground import scope_for
+from app.proactivity import mail_run
 from app.proactivity.booking_store import BookingStore
-from app.proactivity.mail_run import told_before
-from app.proactivity.store import metadata
 from tests.integration.test_connections import FakeKms, error
 
 from .api_helpers import HOST, issue, login, shared_client
@@ -327,10 +331,9 @@ def test_trial_judges_once_and_only_keeps_steps_with_mail(
 
 
 @pytest.fixture
-def phone(tmp_path, monkeypatch):
-    """발송함과 DB는 실제 코드이고 Google로 나가는 전송만 대역이다."""
-    db = sa.create_engine(f"sqlite:///{tmp_path / 'push.db'}", hide_parameters=True)
-    metadata.create_all(db)
+def phone(engine, monkeypatch):
+    """발송함과 DB는 실제 코드이고 Google로 나가는 전송만 대역이다. 서버처럼 연결과 같은 DB를 쓴다."""
+    db = engine
     sent = []
 
     async def send(token, push):
@@ -366,8 +369,7 @@ def phone(tmp_path, monkeypatch):
             uuid4(),
             DeviceRegistration(platform=platform, push_token=token),
         )
-    yield SimpleNamespace(sent=sent, outbox=outbox)
-    db.dispose()
+    return SimpleNamespace(sent=sent, outbox=outbox)
 
 
 def pushed(phone, count):
@@ -406,8 +408,6 @@ def test_worthwhile_mail_reaches_only_its_owners_android_phone_once(phone, trial
     other = {"X-API-Key": issue(client, "dev2")["api_key"]}
     assert client.get(path, headers=other).status_code == 404
 
-    # Gmail이 같은 메일을 이력에 다시 적어도 같은 알림이다.
-    asyncio.run(phone.outbox.announce(scope_for("api", "dev1"), push))
     google.deliver(f"질문 {MARK}")
     assert signal(client, google.latest) == 204
     sent = pushed(phone, 2)
@@ -491,7 +491,7 @@ def test_replaced_notice_that_was_not_sent_yet_is_dropped(phone, trial, google):
         ([AIMessage(content="다른 일이에요.")], 2),
     ],
 )
-def test_earlier_notice_stays_unless_it_is_replaced(trial, google, answers, left):
+def test_earlier_notice_stays_unless_it_is_replaced(phone, trial, google, answers, left):
     client, me, model = trial
     model.responses = [AIMessage(content="장소가 B홀로 바뀌었어요."), *answers]
     connect(client, me)
@@ -504,31 +504,59 @@ def test_earlier_notice_stays_unless_it_is_replaced(trial, google, answers, left
     assert len([m for m in mails if m["judgment"]["notice_id"]]) == left
 
 
-def test_only_the_same_address_can_replace_a_notice():
-    scope = scope_for("api", "dev1")
-    judgment = gmail_mail.MailJudgment(status="notify", message="B홀", notice_id=uuid4())
-    now = datetime.now(UTC)
-    told = gmail_mail.RecentMail(
-        subject="변경", sender="운영팀 <Staff@meetup.example>", received_at=now, judgment=judgment
-    )
+def test_correction_after_a_restart_still_finds_the_earlier_notice(phone, trial, google, mail):
+    client, me, model = trial
+    model.responses = [
+        AIMessage(content="장소가 B홀로 바뀌었어요."),
+        choose("replace_notice", number=1),
+        AIMessage(content="장소가 C홀로 정정됐어요."),
+    ]
+    connect(client, me)
+    google.deliver(f"변경 {MARK}")
+    assert signal(client, google.latest) == 204
+    ((_, first),) = pushed(phone, 1)
+    mail._recent.clear()  # 서버를 다시 켜면 메모리는 비어 있다.
+    google.deliver(f"정정 {MARK}")
+    assert signal(client, google.latest) == 204
+    _, (_, second) = pushed(phone, 2)
 
-    def before(sender):
-        event = Event(
-            event_id=uuid4(),
-            scope=scope,
-            source="gmail",
-            event_type="message_added",
-            resource_id="next",
-            revision="1",
-            occurred_at=now,
-            payload={"subject": "정정", "from": sender},
-        )
-        return told_before(event, [told])
+    def read(push):
+        return client.get(f"/api/runs/mail-notices/{push.reference_id}", headers=me)
 
-    assert [t.message for t in before("다른 이름 <staff@meetup.example>")] == ["B홀"]
-    assert before("운영팀 <staff@other.example>") == []
-    assert before('"staff@meetup.example" <ad@other.example>') == []
-    assert before("") == []
+    assert read(first).status_code == 404
+    assert read(second).json() == {
+        "message": "장소가 C홀로 정정됐어요.",
+        "replaces": [str(first.reference_id)],
+    }
+
+
+def test_wrong_notice_is_withdrawn_when_the_correction_cannot_be_encrypted(
+    phone, trial, google, kms, monkeypatch
+):
+    client, me, model = trial
+    model.responses = [
+        AIMessage(content="장소가 B홀로 바뀌었어요."),
+        choose("replace_notice", number=1),
+        AIMessage(content="장소가 C홀로 정정됐어요."),
+    ]
+    monkeypatch.setattr(mail_run, "RETRY_AFTER", (0.01,) * 5)
+    connect(client, me)
+    google.deliver(f"변경 {MARK}")
+    assert signal(client, google.latest) == 204
+    ((_, first),) = pushed(phone, 1)
+
+    def refuse(**kwargs):
+        raise error("ThrottlingException", "Encrypt")
+
+    monkeypatch.setattr(kms, "encrypt", refuse)
+    google.deliver(f"정정 {MARK}")
+    assert signal(client, google.latest) == 204
+    _, (_, second) = pushed(phone, 2)
+    assert client.get(f"/api/runs/mail-notices/{first.reference_id}", headers=me).status_code == 404
+    assert client.get(f"/api/runs/mail-notices/{second.reference_id}", headers=me).json() == {
+        "message": CHECK_MAIL,
+        "replaces": [str(first.reference_id)],
+    }
 
 
 def test_notice_is_not_sent_after_the_mail_is_forgotten(phone, trial, google):
@@ -547,6 +575,80 @@ def test_notice_is_not_sent_after_the_mail_is_forgotten(phone, trial, google):
     assert asyncio.run(phone.outbox._deliverable(item))
     assert client.delete(CONNECT, headers=me).status_code == 200
     assert not asyncio.run(phone.outbox._deliverable(item))
+
+
+def test_notice_survives_a_restart_and_a_full_inbox(phone, trial, google, mail, engine):
+    client, me, model = trial
+    model.responses = [AIMessage(content="장소가 B홀로 바뀌었어요.")]
+    connect(client, me)
+    google.deliver(f"비밀 제목 {MARK}")
+    assert signal(client, google.latest) == 204
+    ((_, push),) = pushed(phone, 1)
+    for n in range(gmail_mail.RECENT + 1):
+        google.deliver(f"평소 메일 {n}")
+    assert signal(client, google.latest) == 204
+    mail._recent.clear()  # 서버를 다시 켜면 메모리는 비어 있다.
+    path = f"/api/runs/mail-notices/{push.reference_id}"
+    assert client.get(path, headers=me).json() == {
+        "message": "장소가 B홀로 바뀌었어요.",
+        "replaces": [],
+    }
+    (found,) = mail.notices.from_sender(scope_for("api", "dev1"), "Friend <FRIEND@example.com>")
+    assert found.subject == f"비밀 제목 {MARK}"
+    with engine.connect() as conn:
+        stored = repr(tuple(conn.execute(sa.select(mail_notices)).one()))
+    for secret in ("B홀", "비밀 제목", "friend@example.com", BODY):
+        assert secret not in stored
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_failed_save_is_retried_and_sent_once(
+    phone, trial, google, kms, engine, monkeypatch, caplog, recovers
+):
+    caplog.set_level(logging.INFO)
+    client, me, model = trial
+    model.responses = [AIMessage(content="장소가 C홀로 정정됐어요.")]
+    connect(client, me)
+    monkeypatch.setattr(mail_run, "RETRY_AFTER", (0.01, 0.01, 0.01))
+    attempts = []
+
+    def encrypt(**kwargs):
+        attempts.append(1)
+        if not recovers or len(attempts) < 3:
+            raise error("ThrottlingException", "Encrypt")
+        return FakeKms.encrypt(kms, **kwargs)
+
+    monkeypatch.setattr(kms, "encrypt", encrypt)
+    google.deliver(MARK)
+    assert signal(client, google.latest) == 204
+    deadline = time.monotonic() + 5
+    last = "status=queued" if recovers else "status=failed"
+    while not any(last in r.getMessage() for r in caplog.records if r.name == mail_run.__name__):
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    with engine.connect() as conn:
+        saved = conn.execute(sa.select(mail_notices)).all()
+    if recovers:
+        ((_, push),) = pushed(phone, 1)
+        assert [row.notice_id for row in saved] == [push.reference_id] and len(attempts) == 3
+    else:
+        assert saved == [] and phone.sent == [] and len(attempts) == 4
+        assert judged(client, me)["notice_id"] is None
+    assert "C홀" not in caplog.text
+
+
+def test_kms_outage_is_not_reported_as_a_missing_notice(phone, trial, google, kms):
+    client, me, model = trial
+    model.responses = [AIMessage(content="회의가 발표와 겹쳐요.")]
+    connect(client, me)
+    google.deliver(MARK)
+    assert signal(client, google.latest) == 204
+    ((_, push),) = pushed(phone, 1)
+    path = f"/api/runs/mail-notices/{push.reference_id}"
+    kms.failure = error("ThrottlingException")
+    assert client.get(path, headers=me).status_code == 503
+    kms.failure = None
+    assert client.get(path, headers=me).status_code == 200
 
 
 def test_trial_ignores_unmarked_mail_and_other_owners(trial, google):
@@ -638,6 +740,30 @@ def test_forgetting_mail_cancels_a_pending_judgment(
         assert client.delete(CONNECT, headers=me).status_code == 200
     assert cancelled.wait(3)
     assert web(client, me)["mails"] == []
+
+
+def test_only_mail_of_the_same_person_waits_for_its_turn():
+    async def check():
+        runs = mail_run.MailRuns(None, SimpleNamespace(), scope_for("api", "a"), MARK)
+        started, release = [], asyncio.Event()
+
+        async def handle(event, item, judgment):
+            started.append(item)
+            await release.wait()
+
+        runs._handle = handle
+        tasks = [
+            asyncio.create_task(runs._run(SimpleNamespace(scope=scope), name, None))
+            for scope, name in ((scope_for("api", n[0]), n) for n in ("a1", "a2", "b1"))
+        ]
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert started == ["a1", "b1"]
+        release.set()
+        await asyncio.gather(*tasks)
+        assert started == ["a1", "b1", "a2"]
+
+    asyncio.run(check())
 
 
 def test_hook_failure_does_not_lose_the_mail_or_request_redelivery(

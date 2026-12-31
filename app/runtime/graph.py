@@ -1906,7 +1906,9 @@ class AgentRuntime:
             await self.memory.require_original()
         try:
             return await trace.invoke_tool(
-                action.tool_name, self._run_approved(spec, action.model_copy(deep=True), check)
+                action.tool_name,
+                self._run_approved(spec, action.model_copy(deep=True), check),
+                action.arguments,
             )
         except ActionConflict:
             # 확인한 대상이 다른 작업이면 새 승인으로도 우회할 수 없다.

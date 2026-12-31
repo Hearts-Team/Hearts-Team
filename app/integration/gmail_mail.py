@@ -19,7 +19,7 @@ import re
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
@@ -38,6 +38,7 @@ from .connections import GMAIL, Connection, TokenUnavailable
 from .connectors.gmail import GmailApi, GmailChanges, GmailError, HistoryExpired
 from .gmail_connection import GmailConnections, ReconnectRequired
 from .google_login import ISSUERS, SigningKey
+from .mail_notices import MailNotices
 from .oauth import OAuthError
 
 logger = logging.getLogger(__name__)
@@ -122,6 +123,8 @@ class RecentMail(BaseModel):
     judgment: MailJudgment | None = None
     _removed: bool = PrivateAttr(default=False)
     _task: asyncio.Task | None = PrivateAttr(default=None)
+    # 이 메일을 읽을 때의 연결. 판단하는 동안 끊거나 바꿨으면 알림을 저장하지 않는다.
+    _connection: Connection | None = PrivateAttr(default=None)
 
     def track(self, task: asyncio.Task) -> None:
         # 신호를 받은 스레드에서 넘기는 사이에 연결을 끊었다면 실행하지 않는다.
@@ -138,13 +141,6 @@ class RecentMail(BaseModel):
         if task := self._task:
             task.get_loop().call_soon_threadsafe(task.cancel)
         self.judgment = None
-
-
-def standing(mails: Iterable[RecentMail]) -> list[RecentMail]:
-    """알리기로 한 메일 중 뒤에 온 메일이 대신하지 않은 것."""
-    told = [mail for mail in mails if mail.judgment and mail.judgment.notice_id]
-    replaced = {notice for mail in told for notice in mail.judgment.replaces}
-    return [mail for mail in told if mail.judgment.notice_id not in replaced]
 
 
 class MailNotice(BaseModel):
@@ -199,6 +195,7 @@ class GmailMail:
     ):
         self._gmail = gmail
         self._store = gmail.store
+        self.notices = MailNotices(gmail.store, gmail.hash_key)
         self._topic = topic
         self._account = account
         self._audience = audience
@@ -284,6 +281,10 @@ class GmailMail:
             except Exception as error:
                 # 한 번의 실패로 갱신이 멈추면 7일 뒤 모든 신호가 끊긴다.
                 logger.warning("gmail_renew_failed reason=%s", type(error).__name__)
+            try:
+                await run_in_threadpool(self.notices.purge)
+            except Exception as error:
+                logger.warning("mail_notice_purge_failed reason=%s", type(error).__name__)
             await asyncio.sleep(CHECK_EVERY)
 
     def stop(self, scope: Scope) -> None:
@@ -384,6 +385,8 @@ class GmailMail:
             )
             for event in events
         ]
+        for mail in mails:
+            mail._connection = connection
         with self._lock:
             # 읽는 동안 끊었거나 다른 계정으로 바꿨으면 저장되지 않는다. 읽은 메일도 버린다.
             if not self._store.move_cursor(scope, GMAIL, connection, cursor) or not mails:
@@ -400,18 +403,6 @@ class GmailMail:
                 except Exception as error:
                     # 위치를 이미 옮겼다. 판단 실패로 Google에 재전송을 요청하지 않는다.
                     logger.warning("gmail_hook_failed reason=%s", type(error).__name__)
-
-    def standing(self, scope: Scope) -> list[RecentMail]:
-        with self._lock:
-            return standing(self._recent.get(_owner(scope), ()))
-
-    def notice(self, scope: Scope, notice_id: UUID) -> MailNotice | None:
-        """알릴 내용. 연결을 끊었거나 메일이 목록에서 밀려났거나 새 알림이 대신하면 없다."""
-        for mail in self.standing(scope):
-            judgment = mail.judgment
-            if judgment and judgment.notice_id == notice_id:
-                return MailNotice(message=judgment.message, replaces=judgment.replaces)
-        return None
 
     def recent(self, scope: Scope) -> RecentMails:
         connection = self._store.load(scope, GMAIL)
@@ -482,14 +473,20 @@ router = APIRouter(prefix="/runs/mail-notices", tags=["외부 계정 연결"])
 @router.get(
     "/{notice_id}",
     summary="새 메일 알림의 문구 조회",
-    responses={404: {"description": "내 알림이 아니거나 더 이상 유효하지 않습니다."}},
+    responses={
+        404: {"description": "내 알림이 아니거나 더 이상 유효하지 않습니다."},
+        503: {"description": "지금 문구를 읽을 수 없습니다. 잠시 후 다시 조회하세요."},
+    },
 )
 def notice(request: Request, notice_id: UUID) -> MailNotice:
     mail: GmailMail | None = request.app.state.gmail_mail
-    found = mail.notice(request.state.scope, notice_id) if mail else None
-    if found is None:
+    try:
+        saved = mail.notices.get(request.state.scope, notice_id) if mail else None
+    except (TokenUnavailable, sa.exc.SQLAlchemyError):
+        raise HTTPException(503, "지금은 알림을 읽을 수 없습니다.") from None
+    if saved is None:
         raise HTTPException(404, "알림을 찾을 수 없습니다.")
-    return found
+    return MailNotice(message=saved.message, replaces=list(saved.replaces))
 
 
 def install_recent(app: FastAPI) -> None:

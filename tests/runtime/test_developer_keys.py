@@ -286,6 +286,7 @@ def test_public_schema_only_describes_developer_routes(client, proxy):
     doc = response.json()
     schemas = doc["components"]["schemas"]
     view = schemas["RunView"]["properties"]
+    assert "llm_gateway" not in view and "llm_gateway" not in schemas["StartRun"]["properties"]
     for model, key in (
         ("TaskPreview", "task_preview"),
         ("ProgressPreview", "progress_preview"),

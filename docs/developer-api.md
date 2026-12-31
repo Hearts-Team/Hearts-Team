@@ -386,7 +386,7 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
 
 서버에서 켜는 순서. Gmail 연결을 먼저 켠다.
 
-1. `0008_gmail_watch`를 적용한다.
+1. `0009_mail_notices`까지 적용한다.
 2. Google Cloud `hearts-dev`에서 Pub/Sub API를 켜고 topic을 만든다. `gmail-api-push@system.gserviceaccount.com`에 그 topic의 게시 권한을 준다([Gmail 안내](https://developers.google.com/workspace/gmail/api/guides/push)).
 3. [Nginx 예시](../deploy/playground.nginx.conf.example)의 `location = /gmail/push`를 서버에 적용한다.
 4. `/opt/hearts/.env`에 두 값을 모두 넣고 서버를 다시 시작한다. 일부만 넣으면 시작하지 않는다.
@@ -400,7 +400,7 @@ DEVELOPER_KEYS_ADMIN=<개인별 Basic 계정 중 관리자 한 명의 아이디>
 2. `HEARTS_MAIL_TRIAL_OWNER`에 개인 API 키의 소유자 이름(메일 주소나 키 원문이 아님), `HEARTS_MAIL_TRIAL_MARK`에 시험 제목에만 쓸 6자 이상의 표시를 넣고 서버를 다시 시작한다. 하나만 넣거나 표시가 너무 짧으면 배포 전 검사와 서버 시작이 실패한다. 두 값을 모두 비우면 꺼진다.
 3. 그 소유자의 받은편지함에 제목에 표시가 포함된 새 메일이 오면 서버가 한 통씩 [판단](../app/proactivity/mail_run.py)한다. 표시를 아는 누구나 해당 제목으로 보낼 수 있으므로 시험용 계정과 자료만 쓴다. 제목·보낸 사람·도착 시각과, 같은 주소에서 온 메일로 이미 알린 내용(제목·도착 시각·문구)을 OpenAI에 보내며, 모델이 선택하면 해당 메일 본문(앞 8천 자까지)과 본인의 하루 일정·마감도 보낸다. 도구를 고르는 순서는 정해 두지 않는다.
 4. 웹의 **Gmail 새 메일 → 새로 고침**에서 판단 중(`running`), 알림 필요(`notify`), 알리지 않음(`quiet`), 추가 질문(`question`), 실패(`failed`)와 문구를 확인한다. **판단 과정**을 펼치면 모델에 새로 보낸 메시지, 선택한 도구와 인자, 결과와 소요 시간, 최종 답변 또는 질문과 선택지를 볼 수 있다. 질문에는 이 화면에서 답할 수 없다. 실행은 대기를 포함해 최대 90초이며 [기록은 최근 메일과 함께 지운다](privacy.md#저장하는-정보).
-5. [기기 푸시](kat-calls.md#설정)에 `HEARTS_FCM_KEY_FILE`을 설정했고 그 소유자의 Android 앱이 푸시 토큰을 등록했으면, `notify`와 `question`일 때 휴대폰에 알린다. 푸시에는 `kind="mail"`과 번호만 있다. 앱이 본인 키로 `GET /api/runs/mail-notices/{notice_id}`에서 문구를 읽어 알림을 만든다. 같은 메일은 한 번만 알리고 2시간이 지나면 보내지 않는다. 같은 주소에서 앞서 알린 일을 정정·변경·취소하는 메일이 오면 모델이 `replace_notice`로 옛 알림을 고른다. 새 알림은 새 번호로 보내고 응답의 `replaces`에 옛 번호를 담는다. 앱은 새 알림을 띄우고 화면에 남은 옛 알림을 지운다. 옛 번호는 404가 되며 아직 보내지 않았으면 보내지 않는다. 다른 주소에서 온 정정은 묶지 않고 따로 알린다. 문구는 서버 메모리에만 있어 서버를 다시 켜거나 Gmail을 끊으면 404다. iOS에는 아직 보내지 않는다. 서버 로그의 `mail_judgment status=…`와 `mail_notice status=queued`로 어디까지 진행됐는지 확인한다.
+5. [기기 푸시](kat-calls.md#설정)에 `HEARTS_FCM_KEY_FILE`을 설정했고 그 소유자의 Android 앱이 푸시 토큰을 등록했으면, `notify`와 `question`일 때 휴대폰에 알린다. 푸시에는 `kind="mail"`과 번호만 있다. 앱이 본인 키로 `GET /api/runs/mail-notices/{notice_id}`에서 문구를 읽어 알림을 만든다. 같은 메일은 한 번만 알리고 2시간이 지나면 보내지 않는다. 같은 주소에서 앞서 알린 일을 정정·변경·취소하는 메일이 오면 모델이 `replace_notice`로 옛 알림을 고른다. 새 알림은 새 번호로 보내고 응답의 `replaces`에 같은 일의 옛 번호를 모두 담는다. 앱은 새 알림을 띄우고 화면에 남은 옛 알림을 지운다. 옛 번호는 404가 되며 아직 보내지 않았으면 보내지 않는다. 다른 주소에서 온 정정은 묶지 않고 따로 알리므로 옛 알림이 함께 남을 수 있다. 정정 내용을 암호화하지 못한 채 약 36초가 지나면 옛 알림을 "메일을 직접 확인해 주세요"로 바꾼다. 문구는 [암호화해 30일 동안 저장](../app/integration/mail_notices.py)하므로 서버를 다시 켜도 조회할 수 있다. 문구와 발송 요청은 한 트랜잭션으로 저장한다. DB나 KMS 장애로 실패하면 약 13분 동안 다섯 번 더 시도한다. 그사이 서버가 꺼지면 그 알림은 보내지 못한다. Gmail을 끊거나 다시 연결했거나 30일이 지났으면 404, 지금 복호화할 수 없으면 503이다. iOS에는 아직 보내지 않는다. 서버 로그의 `mail_judgment status=…`와 `mail_notice status=queued`(다시 시도 중이면 `retry`)로 어디까지 진행됐는지 확인한다.
 
 ### Iris의 답변 신고와 회원탈퇴
 

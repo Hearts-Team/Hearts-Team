@@ -98,6 +98,16 @@ def reload_playground(page):
     page.locator("#connection.ready").wait_for()
 
 
+def enable_queue(page):
+    config = {
+        "default_mode": "mock",
+        "openai_model": "gpt-6-luna",
+        "bedrock_model": "test",
+        "runtime_7a": True,
+    }
+    page.route("**/config", lambda route: route.fulfill(json=config))
+
+
 @pytest.fixture
 def websocket(playground):
     page, view, decisions = playground
@@ -136,13 +146,13 @@ def websocket(playground):
     return page, view, decisions, events, requests
 
 
-def start_socket(page):
-    page.locator("#wsTransport").check()
+def start_socket(page, *, commands=False):
+    page.locator("#commandTransport" if commands else "#wsTransport").check()
     page.locator("#question").fill("일정 알려줘")
     page.locator("#send").click()
 
 
-def socket_hello(page, base=""):
+def socket_hello(page, base="", *, commands=False):
     page.wait_for_function("() => !!window.socket")
     assert page.evaluate("[socket.url, socket.protocol, socket.sent]") == [
         f"wss://playground.example.invalid{base}/runs/ws",
@@ -150,16 +160,26 @@ def socket_hello(page, base=""):
         [],
     ]
     page.evaluate("""socket.receive({
-        type:'hello', connection_id:'c', features:['playground.timeline'],
+        type:'hello', connection_id:'c', features:['playground.timeline'], feature_negotiation:true,
         limits:{subscriptions:1, unapplied_per_run:64},
     })""")
-    [message] = page.evaluate("socket.sent")
+    accepted = {}
+    if commands:
+        assert page.evaluate("socket.sent") == [
+            {"type": "client.features", "features": ["playground.commands"]}
+        ]
+        accepted = {"features_id": "f1"}
+        page.evaluate("""socket.receive({
+            type:'features.accepted', features:['playground.commands'], features_id:'f1',
+        })""")
+    message = page.evaluate("socket.sent.at(-1)")
     subscription = {"run_id": "r1", "sub_id": message["sub_id"]}
-    assert message["sub_id"] and message == {"type": "subscribe", **subscription}
+    assert message["sub_id"] and message == {"type": "subscribe", **subscription, **accepted}
+    assert len(page.evaluate("socket.sent")) == 1 + int(commands)
     return subscription
 
 
-def apply_frame(page, subscription, view, seq=0, kind=None):
+def apply_frame(page, subscription, view, seq=0, kind=None, *, revision=None):
     status = {"status": view["status"]}
     if not seq:
         frame = {"type": "sync", "mode": "snapshot", "view_id": "v", "through": 0, "view": status}
@@ -175,7 +195,9 @@ def apply_frame(page, subscription, view, seq=0, kind=None):
             key = "question_id" if kind == "clarification" else "approval_id"
             data = {field: view[kind][field] for field in (key, "expires_at")}
         frame = {"type": "event", "seq": seq, "kind": kind, "data": data}
-    page.evaluate("frame => socket.receive(frame)", {**subscription, **frame, "revision": seq + 1})
+    page.evaluate(
+        "frame => socket.receive(frame)", {**subscription, **frame, "revision": revision or seq + 1}
+    )
     page.wait_for_function("n => socket.sent.at(-1).seq === n", arg=seq)
     assert page.evaluate("socket.sent.at(-1)") == {"type": "applied", **subscription, "seq": seq}
 
@@ -269,6 +291,240 @@ def test_websocket_hydrates_trace_resumes_and_answers_once(websocket, base, read
     reload_playground(page)
     expect(page.locator("#sseTransport")).to_be_checked()
     assert page.evaluate("!window.socket")
+
+
+def sent_command(page, sub, action, data):
+    command = page.evaluate("socket.sent.at(-1)")
+    command_id = command.pop("command_id")
+    assert UUID(command_id).version == 4
+    assert command == {
+        **sub,
+        "type": "command",
+        "action": action,
+        "data": data,
+        "expected_revision": 1,
+    }
+    return {**sub, "command_id": command_id}
+
+
+def test_websocket_commands_restore_and_look_up_answer_without_resending(websocket):
+    from playwright.sync_api import expect
+
+    page, view, _, _, requests = websocket
+    page.goto(page.url + "admin/")
+    page.locator("#connection.ready").wait_for()
+    view.update(mode="openai", llm_gateway="hybrid", agent_loop="7c")
+    page.route("**/runs/gateway", lambda route: route.fulfill(json=view))
+    page.locator("#mode").select_option("openai")
+    page.locator("#readLoop").check()
+    page.locator("#llmGateway").select_option("hybrid")
+    start_socket(page, commands=True)
+    first = socket_hello(page, "/admin", commands=True)
+    expect(page.locator("#send")).to_be_disabled()
+    apply_frame(page, first, view)
+    reload_playground(page)
+    sub = socket_hello(page, "/admin", commands=True)
+    assert sub != first
+    expect(page.locator("#commandTransport")).to_be_checked()
+    expect(page.locator("#commandTransport")).to_be_disabled()
+    expect(page.locator("#llmGateway")).to_have_value("hybrid")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    apply_frame(page, sub, view)
+    view.update(
+        status="waiting_clarification",
+        clarification={
+            "question_id": "q1",
+            "expires_at": "2030-04-08T12:00:00Z",
+            "preview": {"title": "어느 요일인가요?", "kind": "text", "submit_label": "답변"},
+        },
+    )
+    apply_frame(page, sub, view, 1, "clarification", revision=1)
+    page.clock.install()
+    card = page.locator(".clarification-preview")
+    card.get_by_label("추가 질문 답변").fill("월요일")
+    card.get_by_role("button", name="답변").click()
+    ids = sent_command(page, sub, "answer", {"question_id": "q1", "text": "월요일"})
+    page.clock.fast_forward(11000)
+    assert page.evaluate("socket.sent.at(-1)") == {**ids, "type": "command.status"}
+    assert page.evaluate("({...sessionStorage})") == {
+        "hearts-run/admin": "r1",
+        "hearts-run-transport/admin": "7b-commands",
+    }
+    view.update(status="running", clarification=None)
+    with page.expect_response("**/admin/runs/r1"):
+        page.evaluate("ids => socket.receive({...ids,type:'ack',status:'accepted'})", ids)
+    expect(card).to_have_count(0)
+    view.update(status="completed", message="확인 완료")
+    apply_frame(page, sub, view, 2, "result", revision=1)
+    expect(page.locator(".answer")).to_have_text("확인 완료")
+    assert page.evaluate("socket.sent.filter(f => f.type === 'command').length") == 1
+    assert page.evaluate("socket.closed && !subscriptions.length && !sessionStorage.length")
+    assert [p for method, p in requests if method == "POST"] == ["/admin/runs/gateway"]
+
+
+def test_websocket_command_error_allows_manual_correction_and_late_ack_keeps_new_question(
+    websocket,
+):
+    from playwright.sync_api import expect
+
+    page, view, _, _, requests = websocket
+    start_socket(page, commands=True)
+    sub = socket_hello(page, commands=True)
+    view.update(
+        status="waiting_clarification",
+        clarification={
+            "question_id": "q1",
+            "expires_at": "2030-04-08T12:00:00Z",
+            "preview": {"title": "어느 요일인가요?", "kind": "text", "submit_label": "답변"},
+        },
+    )
+    apply_frame(page, sub, view)
+    card = page.locator(".clarification-preview")
+    card.get_by_label("추가 질문 답변").fill("잘못된 입력")
+    card.get_by_role("button", name="답변").click()
+    first = sent_command(page, sub, "answer", {"question_id": "q1", "text": "잘못된 입력"})
+    page.evaluate(
+        "ids => socket.receive({...ids,type:'error',code:'invalid_input',retryable:false})", first
+    )
+    expect(card).to_contain_text("입력 내용을 확인")
+    card.get_by_label("추가 질문 답변").fill("화요일")
+    card.get_by_role("button", name="답변").click()
+    second = sent_command(page, sub, "answer", {"question_id": "q1", "text": "화요일"})
+    assert second != first
+    view["clarification"]["question_id"] = "q2"
+    view["clarification"]["preview"]["title"] = "어느 시간인가요?"
+    apply_frame(page, sub, view, 1, "clarification", revision=1)
+    card.get_by_label("추가 질문 답변").fill("오후")
+    page.evaluate("ids => socket.receive({...ids,type:'ack',status:'accepted'})", second)
+    expect(card.get_by_label("추가 질문 답변")).to_have_value("오후")
+    assert [p for method, p in requests if method == "POST"] == ["/runs"]
+    assert page.evaluate("socket.sent.filter(f => f.type === 'command').length") == 2
+
+
+@pytest.mark.parametrize("intent", ["approve", "approve_with_edits", "reject"])
+def test_websocket_commands_decide_and_cancel_once(websocket, intent):
+    from playwright.sync_api import expect
+
+    page, view, _, _, requests = websocket
+    start_socket(page, commands=True)
+    sub = socket_hello(page, commands=True)
+    edit = intent == "approve_with_edits"
+    approved = intent != "reject"
+    view.update(
+        status="waiting_approval",
+        approval={
+            "approval_id": "a1",
+            "status": "pending",
+            "action": {"tool_name": "move_room", "arguments": {"room": "회의실 1"}},
+            "preview": {
+                "title": "회의실 변경",
+                "approve_label": "변경 승인",
+                "reject_label": "거절",
+                "inputs": [{"label": "장소", "key": "room", "max_length": 40}] if edit else [],
+            },
+        },
+    )
+    apply_frame(page, sub, view)
+    card = page.locator(".approval-preview")
+    data = {"approval_id": "a1", "intent": intent}
+    if edit:
+        card.get_by_label("장소").fill("회의실 2")
+        data["edits"] = {"room": "회의실 2"}
+        expect(card).to_contain_text("수정 내용 승인")
+    card.get_by_role("button", name="변경 승인" if approved else "거절").click()
+    decision = sent_command(page, sub, "decision", data)
+    view["status"] = "running"
+    view["approval"]["status"] = "approved" if approved else "rejected"
+    view["approval"]["action"]["arguments"].update(data.get("edits", {}))
+    page.evaluate("ids => socket.receive({...ids,type:'ack',status:'accepted'})", decision)
+    expect(card).to_contain_text("승인함" if approved else "거절함")
+    if edit:
+        expect(card).to_contain_text("회의실 2")
+    page.locator("#send").click()
+    cancel = sent_command(page, sub, "cancel", {})
+    assert decision != cancel
+    view.update(status="cancelled", message="중지 확인")
+    page.evaluate("ids => socket.receive({...ids,type:'ack',status:'accepted'})", cancel)
+    expect(page.locator("#transportNotice")).to_contain_text("불러오고 있습니다")
+    apply_frame(page, sub, view, 1, "result", revision=1)
+    expect(page.locator(".answer")).to_have_text("중지 확인")
+    assert page.evaluate("socket.sent.filter(f => f.type === 'command').length") == 2
+    assert [p for method, p in requests if method == "POST"] == ["/runs"]
+
+
+@pytest.mark.parametrize("cause", ["no_negotiation", "wrong_target", "timeout"])
+def test_websocket_command_fallback_never_posts_the_command(websocket, cause):
+    from playwright.sync_api import expect
+
+    page, view, _, _, requests = websocket
+    page.clock.install()
+    start_socket(page, commands=True)
+    if cause == "no_negotiation":
+        page.wait_for_function("() => !!window.socket")
+        page.evaluate("socket.receive({type:'hello',features:['playground.timeline']})")
+        assert page.evaluate("socket.sent") == []
+    else:
+        sub = socket_hello(page, commands=True)
+        apply_frame(page, sub, view)
+        page.locator("#send").click()
+        ids = sent_command(page, sub, "cancel", {})
+        if cause == "wrong_target":
+            page.evaluate(
+                "ids => socket.receive({...ids,sub_id:'other',type:'ack',status:'accepted'})", ids
+            )
+        else:
+            page.clock.fast_forward(11000)
+            page.clock.fast_forward(11000)
+        assert page.evaluate("socket.sent.filter(f => f.type === 'command').length") == 1
+    expect(page.locator("#sseTransport")).to_be_checked()
+    assert page.evaluate("subscriptions") == ["/runs/r1/events"]
+    emit(page, "result", {**view, "status": "completed", "message": "확인한 결과"})
+    expect(page.locator(".answer")).to_have_text("확인한 결과")
+    assert [p for method, p in requests if method == "POST"] == ["/runs"]
+
+
+@pytest.mark.parametrize("cause", ["unknown", "no_response", "stalled_lookup"])
+def test_websocket_unconfirmed_stop_offers_manual_http_stop_only(websocket, cause):
+    from playwright.sync_api import expect
+
+    page, view, _, _, requests = websocket
+    page.clock.install()
+    start_socket(page, commands=True)
+    sub = socket_hello(page, commands=True)
+    apply_frame(page, sub, view)
+    held = []
+    page.route("**/runs/r1", held.append)
+    page.locator("#send").click()
+    ids = sent_command(page, sub, "cancel", {})
+    if cause == "stalled_lookup":
+        with page.expect_request("**/runs/r1"):
+            page.evaluate("ids => socket.receive({...ids,type:'ack',status:'accepted'})", ids)
+        page.clock.fast_forward(4000)
+    elif cause == "no_response":
+        page.clock.fast_forward(11000)
+        page.clock.fast_forward(11000)
+    else:
+        page.evaluate(
+            "ids => socket.receive({...ids,type:'error',code:'unknown_outcome',retryable:false})",
+            ids,
+        )
+    expect(page.locator("#transportNotice")).to_contain_text("다시 중지")
+    page.evaluate("() => { EventSource.OPEN = 1; stream.readyState = 1; stream.onopen(); }")
+    expect(page.locator("#hint")).to_contain_text("실행 중지 여부를 확인하지 못했습니다")
+    expect(page.locator("#send")).to_be_enabled()
+    assert len(held) == int(cause == "stalled_lookup")
+    expect(page.locator("#sseTransport")).to_be_checked()
+    assert [p for method, p in requests if method == "POST"] == ["/runs"]
+    view.update(status="cancelled", message="중지 확인")
+    page.route("**/runs/r1/cancel", lambda route: route.fulfill(json=view))
+    with page.expect_request("**/runs/r1/cancel"):
+        page.locator("#send").click()
+    assert [p for method, p in requests if method == "POST"] == ["/runs", "/runs/r1/cancel"]
+    assert page.evaluate("socket.sent.filter(f => f.type === 'command').length") == 1
+    emit(page, "result", view)
+    expect(page.locator(".answer")).to_have_text("중지 확인")
+    expect(page.locator("#hint")).not_to_contain_text("실행 중지 여부")
+    expect(page.locator("#transportNotice")).to_be_empty()
 
 
 def test_websocket_manual_retry_keeps_finished_post_without_reconnecting(websocket):
@@ -1203,7 +1459,9 @@ def test_reload_follows_an_active_call_once_after_run_cancellation(playground, r
     page, view, decisions = playground
     page.route(
         "**/config",
-        lambda route: route.fulfill(json={"default_mode": "mock", "phone_enabled": True}),
+        lambda route: route.fulfill(
+            json={"default_mode": "openai", "openai_model": "gpt-6-luna", "phone_enabled": True}
+        ),
     )
     if restore_run:
         start(page, "전화 상태 확인")
@@ -1237,6 +1495,7 @@ def test_reload_follows_an_active_call_once_after_run_cancellation(playground, r
     reload_playground(page)
     expect(page.get_by_role("button", name="전화 끊기")).to_have_count(1)
     expect(page.locator("#wsTransport")).to_be_disabled()
+    expect(page.locator("#llmGateway")).to_be_disabled()
     assert requests == [("GET", "/phone-calls/c1")]
     assert not decisions
 
@@ -2602,3 +2861,520 @@ def test_playground_loop_picker_is_explicit_and_restores_the_same_run(playground
     start(page, "월요일 일정")
     assert sent[2][0] == "/runs" and "previous_run_id" not in sent[2][1]
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
+def test_gateway_only_changes_explicit_openai_starts(playground):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    mode = page.locator("#mode")
+    gateway = page.get_by_role("combobox", name="LLM Gateway")
+    expect(gateway).to_be_disabled()
+    expect(gateway.locator("option:checked")).to_have_text("OpenAI 전용")
+    mode.select_option("openai")
+    expect(gateway).to_have_value("")
+    expect(gateway.locator("option:checked")).to_have_text("서버 기본")
+    expect(page.locator("#modeNote")).to_have_text("Luna · Terra 자동 선택")
+    with page.expect_request("**/runs") as default:
+        start(page, "일정 조회")
+    assert set(default.value.post_data_json) == {"message", "mode", "request_id"}
+    emit(page, "result", {"run_id": "r1", "status": "completed", "message": "조회 완료"})
+
+    gateway.select_option("terra")
+    expect(page.locator("#modeNote")).to_contain_text("Terra 고정")
+    expect(page.locator("#hint")).to_contain_text("요금이 발생합니다")
+    view.update(run_id="r2", mode="openai", llm_gateway="terra")
+    page.route("**/runs/gateway", lambda route: route.fulfill(json=view))
+    with page.expect_request("**/runs/gateway") as override:
+        start(page, "다시 조회")
+    body = override.value.post_data_json
+    assert UUID(body.pop("request_id")).version == 4
+    assert body == {
+        "message": "다시 조회",
+        "mode": "openai",
+        "llm_gateway": "terra",
+        "previous_run_id": "r1",
+    }
+    expect(gateway).to_be_disabled()
+    assert page.evaluate("subscriptions.at(-1)") == "/runs/r2/events"
+    # 선택한 모델로 실제 호출 내역을 추측하지 않는다.
+    summary = {"model_calls": 0, "tool_calls": 0, "duration_ms": 20}
+    emit(page, "result", {**view, "status": "completed", "message": "완료", "summary": summary})
+    expect(page.locator(".answer-model")).to_have_text("모델 호출 없음")
+    expect(page.locator(".answer-cost")).to_have_text("예상 비용 $0.00")
+    expect(gateway).to_be_enabled()
+
+    mode.select_option("bedrock")
+    expect(gateway).to_be_disabled()
+    expect(gateway).to_have_value("")
+    mode.select_option("mock")
+    view.pop("llm_gateway")
+    view.update(run_id="r3", mode="mock")
+    with page.expect_request("**/runs") as offline:
+        start(page, "가상 조회")
+    assert "llm_gateway" not in offline.value.post_data_json
+    emit(page, "result", {**view, "status": "completed", "message": "완료"})
+    mode.select_option("openai")
+    expect(gateway).to_have_value("")
+    gateway.select_option("luna")
+    page.route("**/config", lambda route: route.fulfill(json={"openai_model": None}))
+    page.evaluate("dispatchEvent(new Event('hearts:config'))")
+    expect(gateway).to_be_disabled()
+    expect(gateway.locator("option:checked")).to_have_text("OpenAI 설정 필요")
+
+
+def test_hybrid_gateway_requires_openai_and_read_loop(playground):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    mode = page.locator("#mode")
+    gateway = page.locator("#llmGateway")
+    hybrid = gateway.locator('option[value="hybrid"]')
+    hint = page.locator("#hint")
+    mode.select_option("openai")
+    expect(hybrid).to_be_disabled()
+    gateway.select_option("luna")
+    page.locator("#readLoop").check()
+    expect(gateway).to_have_value("luna")
+    expect(hybrid).to_be_enabled()
+    gateway.select_option("hybrid")
+    mode.select_option("bedrock")
+    expect(hybrid).to_be_disabled()
+    expect(gateway).to_have_value("")
+    mode.select_option("openai")
+    expect(gateway).to_have_value("")
+    gateway.select_option("hybrid")
+    expect(page.locator("#modeNote")).to_contain_text("혼합 · 7c")
+    expect(hint).to_contain_text("첫 계획은 Luna")
+    expect(hint).to_contain_text("심층 계획이 필요하다고 판단할 때만 Terra를 최대 한 번")
+    expect(hint).to_contain_text("OpenAI에 전송하며 요금이 발생합니다")
+    view.update(mode="openai", llm_gateway="hybrid", agent_loop="7c")
+    page.route("**/runs/gateway", lambda route: route.fulfill(json=view))
+    with page.expect_request("**/runs/gateway") as request:
+        start(page, "월요일 일정")
+    body = request.value.post_data_json
+    assert body["llm_gateway"] == "hybrid" and body["agent_loop"] == "7c"
+    assert page.evaluate("subscriptions") == ["/runs/r1/events"]
+    emit(page, "result", {**view, "status": "completed", "message": "가상 조회 완료"})
+
+    page.locator("#defaultLoop").check()
+    expect(hybrid).to_be_disabled()
+    expect(gateway).to_have_value("")
+    expect(hint).not_to_contain_text("심층 계획")
+    view.clear()
+    view.update(run_id="r2", status="running", mode="openai")
+    with page.expect_request("**/runs") as default:
+        start(page, "다시 조회")
+    assert set(default.value.post_data_json) == {"message", "mode", "request_id"}
+
+
+@pytest.mark.parametrize(
+    ("selection", "hint", "queued"),
+    [
+        ("auto", "역할에 따라", False),
+        ("hybrid", "첫 계획은 Luna", False),
+        ("hybrid", "첫 계획은 Luna", True),
+    ],
+)
+def test_gateway_read_loop_restores_websocket_without_resubmitting(
+    websocket, selection, hint, queued
+):
+    from playwright.sync_api import expect
+
+    page, view, _, _, requests = websocket
+    enable_queue(page)
+    page.goto(page.url + "admin/")
+    page.locator("#connection.ready").wait_for()
+    view.update(mode="openai", llm_gateway=selection, agent_loop="7c")
+    path = "/admin/runs/queue" if queued else "/admin/runs/gateway"
+    if queued:
+        page.locator("#queueRuntime").check()
+        view["runtime"] = "7a"
+    page.route("**" + path, lambda route: route.fulfill(json=view))
+    page.locator("#mode").select_option("openai")
+    page.locator("#readLoop").check()
+    gateway = page.locator("#llmGateway")
+    gateway.select_option(selection)
+    expect(page.locator("#hint")).to_contain_text(hint)
+    expect(page.locator("#hint")).to_contain_text("가상 조회")
+    with page.expect_request("**" + path) as request:
+        start_socket(page)
+    body = request.value.post_data_json
+    assert UUID(body.pop("request_id")).version == 4
+    if queued:
+        assert body.pop("runtime") == "7a"
+    assert body == {
+        "message": "일정 알려줘",
+        "mode": "openai",
+        "llm_gateway": selection,
+        "agent_loop": "7c",
+    }
+    apply_frame(page, socket_hello(page, "/admin"), view)
+    reload_playground(page)
+    subscription = socket_hello(page, "/admin")
+    expect(gateway).to_have_value(selection)
+    expect(page.locator("#hint")).to_contain_text(hint)
+    expect(gateway).to_be_disabled()
+    expect(page.locator("#readLoop")).to_be_checked()
+    expect(page.locator("#wsTransport")).to_be_checked()
+    expect(page.locator("#queueRuntime" if queued else "#defaultRuntime")).to_be_checked()
+    expect(page.locator("#queueRuntime")).to_be_disabled()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    view.update(status="completed", message="가상 조회 완료")
+    apply_frame(page, subscription, view)
+    expect(gateway).to_be_enabled()
+    expect(page.locator(".answer")).to_have_text("가상 조회 완료")
+    assert [url for method, url in requests if method == "POST"] == [path]
+
+
+@pytest.mark.parametrize(("first", "changed"), [("luna", "terra"), ("hybrid", "auto")])
+def test_gateway_retries_keep_id_only_for_same_selection(playground, first, changed):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    page.evaluate("() => { Object.defineProperty(crypto, 'randomUUID', {value:undefined}); }")
+    page.locator("#mode").select_option("openai")
+    if first == "hybrid":
+        page.locator("#readLoop").check()
+    posts = []
+
+    def fail(route):
+        posts.append(route.request.post_data_json)
+        if len(posts) < 3:
+            route.abort()
+        else:
+            route.fulfill(status=422, json={"detail": "서버의 역할별 설정과 충돌합니다."})
+
+    page.route("**/runs/gateway", fail)
+    for index, selection in enumerate([first, first, changed]):
+        page.locator("#llmGateway").select_option(selection)
+        page.locator("#question").fill("같은 질문")
+        page.locator("#send").click()
+        message = "접수 여부" if index < 2 else "서버의 역할별 설정과 충돌합니다."
+        expect(page.locator(".answer").nth(index)).to_contain_text(message)
+    assert posts[0] == posts[1] and posts[0]["llm_gateway"] == first
+    assert posts[2]["llm_gateway"] == changed
+    assert UUID(posts[0]["request_id"]).version == UUID(posts[2]["request_id"]).version == 4
+    assert posts[0]["request_id"] != posts[2]["request_id"]
+
+
+def test_tools_loop_requires_current_web_capability_and_configured_model(playground):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    tools = page.get_by_role("radio", name="7c · 실제 조회")
+    mode = page.locator("#mode")
+    mode.select_option("openai")
+    expect(tools).to_be_disabled()  # 이전 서버에는 read_tools가 없다.
+    config = {
+        "default_mode": "mock",
+        "openai_model": "gpt-6-luna",
+        "read_tools": {"browser": True, "calendar": True},
+        "phone_enabled": True,
+    }
+    page.route("**/config", lambda route: route.fulfill(json=config))
+    reload_playground(page)
+    expect(tools).to_be_disabled()
+    mode.select_option("bedrock")
+    expect(tools).to_be_disabled()
+    mode.select_option("openai")
+    tools.check()
+    expect(mode.locator("option[value=mock]")).to_be_disabled()
+    expect(mode.locator("option[value=bedrock]")).to_be_disabled()
+    expect(page.locator("#phone")).to_be_hidden()
+    expect(page.locator(".prompts button:visible")).to_have_count(2)
+    page.locator("#question").fill("내일 내 일정 알려줘")
+    expect(page.locator("#send")).to_be_enabled()
+
+    config["read_tools"] = {"browser": False, "calendar": False}
+    page.evaluate("dispatchEvent(new Event('hearts:config'))")
+    expect(tools).to_be_disabled()
+    expect(tools).to_be_checked()
+    expect(page.locator("#send")).to_be_disabled()
+    expect(page.locator(".prompts button:visible")).to_have_count(0)
+    page.locator("#question").press("Enter")
+    expect(page.locator(".answer")).to_have_count(0)
+    page.locator("#defaultLoop").check()
+    expect(page.locator("#phone")).to_be_visible()
+    expect(mode.locator("option[value=mock]")).to_be_enabled()
+    expect(page.locator(".prompts button:visible")).to_have_count(4)
+
+
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize(
+    ("mode", "tool", "example", "notice"),
+    [
+        ("openai", "browser", "https://example.com/ 문서 제목 알려줘", "AWS Bedrock 또는 OpenAI"),
+        ("bedrock", "calendar", "내일 내 일정 알려줘", "내 일정 결과는 모델에 보내지 않습니다"),
+    ],
+)
+def test_tools_loop_sends_only_available_example_and_restores_sse(
+    playground, mode, tool, example, notice, queued
+):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    config = {"default_mode": mode, f"{mode}_model": "test", "read_tools": {tool: True}}
+    posts = []
+
+    def accept(route):
+        posts.append(route.request.post_data_json)
+        route.fulfill(status=202, json=view)
+
+    if queued:
+        config["runtime_7a"] = True
+        view["runtime"] = "7a"
+    page.route("**/config", lambda route: route.fulfill(json=config))
+    page.route("**/runs/queue" if queued else "**/runs/tools", accept)
+    view.update(mode=mode, agent_loop="7c-tools")
+    reload_playground(page)
+    if queued:
+        page.locator("#queueRuntime").check()
+    tools = page.locator("#toolsLoop")
+    tools.check()
+    hint = page.locator("#hint")
+    expect(hint).to_contain_text("로그인, 변경, 파일, 이전 대화 미지원")
+    expect(hint).to_contain_text("요금이 발생합니다")
+    expect(hint).to_contain_text(notice)
+    if mode == "bedrock":
+        expect(page.locator("#llmGateway")).to_be_disabled()
+    prompt = page.locator(".prompts button:visible")
+    expect(prompt).to_have_text([example])
+    page.evaluate("() => { Object.defineProperty(crypto, 'randomUUID', {value:undefined}); }")
+    prompt.click()
+    page.wait_for_function("() => !!window.stream")
+    [body] = posts
+    assert UUID(body.pop("request_id")).version == 4
+    if queued:
+        assert body.pop("runtime") == "7a"
+    assert body == {"message": example, "mode": mode, "agent_loop": "7c-tools"}
+    expect(page.locator("#readLoop")).to_be_disabled()
+    reload_playground(page)
+    expect(tools).to_be_checked()
+    expect(tools).to_be_disabled()
+    expect(page.locator("#queueRuntime" if queued else "#defaultRuntime")).to_be_checked()
+    expect(page.locator("#mode")).to_have_value(mode)
+    assert len(posts) == 1 and page.evaluate("subscriptions") == ["/runs/r1/events"]
+    emit(page, "result", {**view, "status": "completed", "message": "조회 완료"})
+    expect(page.locator(".answer.tools-loop")).to_have_text("조회 완료")
+    page.locator("#defaultLoop").check()
+    page.locator("#defaultRuntime").check()
+    with page.expect_request("**/runs") as new_run:
+        start(page, example)
+    assert set(new_run.value.post_data_json) == {"message", "mode", "request_id"}
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_tools_loop_gateway_retries_and_restores_websocket(websocket, queued):
+    from playwright.sync_api import expect
+
+    page, view, _, _, requests = websocket
+    config = {"default_mode": "openai", "openai_model": "test", "read_tools": {"calendar": True}}
+    posts = []
+
+    def accept(route):
+        posts.append(route.request.post_data_json)
+        if len(posts) < 3:
+            route.abort()
+        else:
+            route.fulfill(status=202, json=view)
+
+    if queued:
+        config["runtime_7a"] = True
+        view["runtime"] = "7a"
+        page.route("**/runs/queue", accept)
+    page.route("**/config", lambda route: route.fulfill(json=config))
+    page.route("**/runs/tools", accept)
+    page.route("**/runs/gateway", accept)
+    view.update(mode="openai", llm_gateway="hybrid", agent_loop="7c-tools")
+    page.goto(page.url + "admin/")
+    page.locator("#connection.ready").wait_for()
+    if queued:
+        page.locator("#queueRuntime").check()
+    page.locator("#wsTransport").check()
+    gateway = page.locator("#llmGateway")
+    for index, loop in enumerate(["#readLoop", "#toolsLoop", "#toolsLoop"]):
+        page.locator(loop).check()
+        gateway.select_option("hybrid")
+        page.locator("#question").fill("내일 내 일정 알려줘")
+        page.locator("#send").click()
+        if index < 2:
+            expect(page.locator(".answer").nth(index)).to_contain_text("접수 여부")
+    apply_frame(page, socket_hello(page, "/admin"), view)
+    assert posts[0]["agent_loop"] == "7c"
+    assert posts[0]["request_id"] != posts[1]["request_id"]
+    assert posts[1] == posts[2] and UUID(posts[2]["request_id"]).version == 4
+    assert posts[2]["agent_loop"] == "7c-tools" and posts[2]["llm_gateway"] == "hybrid"
+    if queued:
+        assert all(body["runtime"] == "7a" for body in posts)
+    reload_playground(page)
+    subscription = socket_hello(page, "/admin")
+    expect(page.locator("#toolsLoop")).to_be_checked()
+    expect(page.locator("#queueRuntime" if queued else "#defaultRuntime")).to_be_checked()
+    expect(page.locator("#wsTransport")).to_be_checked()
+    expect(gateway).to_have_value("hybrid")
+    expect(gateway).to_be_disabled()
+    expect(page.locator("#hint")).not_to_contain_text("가상")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    view.update(status="completed", message="조회 완료")
+    apply_frame(page, subscription, view)
+    expect(page.locator(".answer")).to_have_text("조회 완료")
+    expect(gateway).to_be_enabled()
+    expected = ["queue"] * 3 if queued else ["gateway", "tools", "tools"]
+    assert [url for method, url in requests if method == "POST"] == [
+        "/admin/runs/" + path for path in expected
+    ]
+
+
+def test_queue_requires_server_support_and_never_falls_back_silently(playground):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    queue = page.get_by_role("radiogroup", name="Runtime").get_by_role(
+        "radio", name="7a · 큐 + Worker"
+    )
+    expect(page.locator("#defaultRuntime")).to_be_checked()
+    expect(queue).to_be_disabled()
+    enable_queue(page)
+    reload_playground(page)
+    queue.check()
+    page.route("**/config", lambda route: route.fulfill(json={"runtime_7a": False}))
+    page.evaluate("dispatchEvent(new Event('hearts:config'))")
+    expect(queue).to_be_disabled()
+    expect(queue).to_be_checked()
+    page.locator("#question").fill("월요일 일정")
+    page.locator("#send").click()
+    expect(page.locator("#hint")).to_contain_text("7a를 사용할 수 없습니다")
+    assert page.evaluate("subscriptions") == []
+    page.locator("#defaultRuntime").check()
+    with page.expect_request("**/runs") as request:
+        start(page, "월요일 일정")
+    assert set(request.value.post_data_json) == {"message", "mode", "request_id"}
+
+
+def test_queue_preserves_conversation_and_resumes_question_over_sse(playground):
+    from playwright.sync_api import expect
+
+    page, view, answers = playground
+    enable_queue(page)
+    reload_playground(page)
+    queue = page.locator("#queueRuntime")
+    default = page.locator("#defaultRuntime")
+    expect(queue).to_be_enabled()
+    expect(default).to_be_checked()
+    page.locator("#mode").select_option("bedrock")
+    view.update(run_id="r0", mode="bedrock")
+    with page.expect_request("**/runs") as first:
+        start(page, "일정 조회")
+    assert set(first.value.post_data_json) == {"message", "mode", "request_id"}
+    emit(page, "result", {**view, "status": "completed", "message": "조회 완료"})
+
+    page.evaluate("() => { Object.defineProperty(crypto, 'randomUUID', {value:undefined}); }")
+    queue.check()
+    view.update(run_id="r1", runtime="7a")
+    page.route("**/runs/queue", lambda route: route.fulfill(json=view))
+    with page.expect_request("**/runs/queue") as queued:
+        start(page, "다음 일정")
+    body = queued.value.post_data_json
+    assert UUID(body.pop("request_id")).version == 4
+    assert body == {
+        "message": "다음 일정",
+        "mode": "bedrock",
+        "runtime": "7a",
+        "previous_run_id": "r0",
+    }
+    expect(default).to_be_disabled()
+    expect(queue).to_be_disabled()
+    view.update(
+        status="waiting_clarification",
+        clarification={
+            "question_id": "q1",
+            "expires_at": "2030-04-08T12:00:00Z",
+            "preview": {"title": "어느 요일인가요?", "kind": "text", "submit_label": "답변"},
+        },
+    )
+    emit(page, "clarification", {"run_id": "r1", "question_id": "q1"})
+    card = page.locator(".clarification-preview")
+    expect(card).to_have_count(1)
+    reload_playground(page)
+    assert page.evaluate("subscriptions") == ["/runs/r1/events"]
+    expect(queue).to_be_checked()
+    expect(default).to_be_disabled()
+    expect(page.locator("#mode")).to_have_value("bedrock")
+    card.get_by_label("추가 질문 답변").fill("월요일")
+    card.get_by_role("button", name="답변").click()
+    expect(card).to_have_count(0)
+    assert answers == [{"question_id": "q1", "text": "월요일"}]
+    emit(page, "result", {**view, "status": "completed", "message": "월요일 회의"})
+    expect(page.locator(".answer")).to_have_text("월요일 회의")
+    default.check()
+    view.pop("runtime")
+    view.update(run_id="r2")
+    with page.expect_request("**/runs") as legacy:
+        start(page, "회의 시간")
+    body = legacy.value.post_data_json
+    assert "runtime" not in body and body["previous_run_id"] == "r1"
+
+
+def test_queue_retries_reuse_id_only_for_the_same_runtime(playground):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    enable_queue(page)
+    reload_playground(page)
+    page.locator("#readLoop").check()
+    posts = []
+
+    def fail(route):
+        posts.append((urlsplit(route.request.url).path, route.request.post_data_json))
+        route.abort()
+
+    page.route("**/runs/queue", fail)
+    page.route("**/runs/read", fail)
+    for index, runtime in enumerate(["#queueRuntime", "#queueRuntime", "#defaultRuntime"]):
+        page.locator(runtime).check()
+        page.locator("#question").fill("같은 질문")
+        page.locator("#send").click()
+        expect(page.locator(".answer").nth(index)).to_contain_text("접수 여부")
+    assert posts[0] == posts[1]
+    (path, body), _, (legacy, default) = posts
+    assert path == "/runs/queue"
+    assert body["request_id"] != default["request_id"]
+    assert UUID(body.pop("request_id")).version == UUID(default.pop("request_id")).version == 4
+    assert body == {"message": "같은 질문", "mode": "mock", "runtime": "7a", "agent_loop": "7c"}
+    assert legacy == "/runs/read" and default == {"message": "같은 질문", "mode": "mock"}
+
+
+def test_tools_retry_separates_runtime_and_provider_without_gateway(playground):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    config = {
+        "default_mode": "openai",
+        "openai_model": "test",
+        "bedrock_model": "test",
+        "read_tools": {"calendar": True},
+        "runtime_7a": True,
+    }
+    posts = []
+
+    def fail(route):
+        posts.append((urlsplit(route.request.url).path, route.request.post_data_json))
+        route.abort()
+
+    page.route("**/config", lambda route: route.fulfill(json=config))
+    page.route("**/runs/queue", fail)
+    page.route("**/runs/tools", fail)
+    reload_playground(page)
+    page.locator("#toolsLoop").check()
+    for index, mode in enumerate(["openai", "openai", "bedrock", "bedrock"]):
+        if index == 1:
+            page.locator("#queueRuntime").check()
+        page.locator("#mode").select_option(mode)
+        page.locator("#question").fill("내일 내 일정 알려줘")
+        page.locator("#send").click()
+        expect(page.locator(".answer").nth(index)).to_contain_text("접수 여부")
+    assert [path for path, _ in posts] == ["/runs/tools"] + ["/runs/queue"] * 3
+    assert len({body["request_id"] for _, body in posts[:3]}) == 3
+    assert posts[2] == posts[3]
+    assert all(body["agent_loop"] == "7c-tools" and "llm_gateway" not in body for _, body in posts)

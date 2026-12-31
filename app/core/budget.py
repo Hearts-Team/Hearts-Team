@@ -3,7 +3,7 @@
 import json
 import sqlite3
 from collections.abc import Callable, Iterable
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -127,6 +127,14 @@ def _transaction(path: Path, *, final_read: bool = False):
                 "amount INTEGER NOT NULL CHECK(amount >= 0), touched INTEGER NOT NULL)"
             )
             db.execute("CREATE INDEX IF NOT EXISTS spend_age ON spend(touched)")
+            # 긴 실행 중에는 마지막 정산이 72시간을 넘겨도 같은 실행의 비용을 이어 쓴다.
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS plan_runs (bucket TEXT PRIMARY KEY, "
+                "owner BLOB NOT NULL, expires INTEGER NOT NULL, calls INTEGER NOT NULL, "
+                "deep INTEGER NOT NULL, tokens INTEGER NOT NULL, cost INTEGER NOT NULL, "
+                "other_calls INTEGER NOT NULL, other_deep INTEGER NOT NULL, other_tokens INTEGER NOT NULL)"
+            )
+            db.execute("CREATE INDEX IF NOT EXISTS plan_expiry ON plan_runs(expires)")
             # 기존 spend는 예약 포함 합계다. 구버전 장부의 금액은 그대로 보존한다.
             db.execute(
                 "CREATE TABLE IF NOT EXISTS daily_holds (bucket TEXT PRIMARY KEY "
@@ -243,6 +251,14 @@ def _check_limit(
     raise BudgetExceeded(bucket.split(":")[0], alert, day=day)
 
 
+def _run_cap(db: sqlite3.Connection, bucket: str, limit: int | None) -> int | None:
+    # 일반 호출도 같은 실행에서 이미 확정한 혼합 한도의 잔액만 사용할 수 있다.
+    row = db.execute("SELECT cost FROM plan_runs WHERE bucket=?", (bucket,)).fetchone()
+    if row is None:
+        return limit
+    return row[0] if limit is None else min(limit, row[0])
+
+
 @dataclass(frozen=True)
 class Reservation:
     path: Path
@@ -276,10 +292,12 @@ class Reservation:
         daily: list[DailyLimit],
         previous: "Reservation | None" = None,
         starting: bool = False,
+        _db: sqlite3.Connection | None = None,
     ) -> "Reservation":
         if type(amount) is not int or amount <= 0:
             raise BudgetExceeded("invalid_estimate")
-        with _transaction(path) as db:
+        # 혼합 계획의 시도 연결은 원 예약과 함께 커밋하거나 함께 되돌린다.
+        with _transaction(path) if _db is None else nullcontext(_db) as db:
             now = _now()
             day = now.date()
             stamp = int(now.timestamp())
@@ -290,9 +308,10 @@ class Reservation:
                 db.execute(
                     "DELETE FROM spend WHERE touched < ? AND NOT EXISTS "
                     "(SELECT 1 FROM reservation_buckets WHERE bucket=spend.bucket) "
+                    "AND NOT EXISTS (SELECT 1 FROM plan_runs WHERE bucket=spend.bucket AND expires>?) "
                     # 구버전이 이미 보류한 일별 합계를 임의로 풀거나 새 시도에 넘기지 않는다.
                     "AND NOT EXISTS (SELECT 1 FROM daily_holds WHERE bucket=spend.bucket AND amount>0)",
-                    (stamp - 72 * 3600,),
+                    (stamp - 72 * 3600, _epoch_us(now)),
                 )
             # 기존 원장처럼 한도 설정 전에도 활성 실행의 서버 총액을 남긴다.
             run_bucket = f"run:{run_id}"
@@ -322,7 +341,7 @@ class Reservation:
                     else cap
                     for cap in daily
                 ]
-            checks = {run_bucket: run_limit, f"daily:{day}": None}
+            checks = {run_bucket: _run_cap(db, run_bucket, run_limit), f"daily:{day}": None}
             daily_limits = {cap.bucket(day): cap for cap in daily}
             checks.update({bucket: cap.limit for bucket, cap in daily_limits.items()})
             if background:
@@ -360,10 +379,19 @@ class Reservation:
         return result
 
     def check_dispatch(
-        self, run_limit: int | None, daily: list[DailyLimit], *, final_read: bool = False
+        self,
+        run_limit: int | None,
+        daily: list[DailyLimit],
+        *,
+        final_read: bool = False,
+        _db: sqlite3.Connection | None = None,
     ) -> "Reservation":
         """SDK 준비 중 하향된 한도와 다른 시도의 정산도 포함한다. 여기서는 이동하지 않는다."""
-        with _transaction(self.path, final_read=final_read) as db:
+        with (
+            _transaction(self.path, final_read=final_read)
+            if _db is None
+            else nullcontext(_db) as db
+        ):
             if _now().date() != self.day:
                 raise BudgetExceeded("period_changed")
             if not self.started or not self._owns(db):
@@ -372,8 +400,9 @@ class Reservation:
                 if run_limit is None:
                     raise BudgetExceeded("policy_unavailable")
                 run_limit = min(self.run_limit, run_limit)
-            if run_limit is not None:
-                _check_limit(db, self.buckets[0], run_limit, 0, None, self.day)
+            cap = _run_cap(db, self.buckets[0], run_limit)
+            if cap is not None:
+                _check_limit(db, self.buckets[0], cap, 0, None, self.day)
             latest = {cap.bucket(self.day): cap for cap in daily}
             if not self.daily_limits.keys() <= latest.keys():
                 raise BudgetExceeded("policy_unavailable")

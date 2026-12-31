@@ -130,6 +130,42 @@
       "title": "Approve",
       "type": "object"
     },
+    "ApproveWithEdits": {
+      "additionalProperties": false,
+      "description": "웹의 명시적인 수정 후 승인. edit만으로는 실행하지 않는다.",
+      "properties": {
+        "approval_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Approval Id",
+          "type": "string"
+        },
+        "intent": {
+          "const": "approve_with_edits",
+          "title": "Intent",
+          "type": "string"
+        },
+        "edits": {
+          "additionalProperties": false,
+          "maxProperties": 16,
+          "minProperties": 1,
+          "patternProperties": {
+            "\\S": {
+              "type": "string"
+            }
+          },
+          "title": "Edits",
+          "type": "object"
+        }
+      },
+      "required": [
+        "approval_id",
+        "intent",
+        "edits"
+      ],
+      "title": "ApproveWithEdits",
+      "type": "object"
+    },
     "BrowserControl": {
       "additionalProperties": false,
       "properties": {
@@ -658,6 +694,7 @@
           "discriminator": {
             "mapping": {
               "approve": "#/$defs/Approve",
+              "approve_with_edits": "#/$defs/ApproveWithEdits",
               "edit": "#/$defs/Edit",
               "reject": "#/$defs/Reject"
             },
@@ -669,6 +706,9 @@
             },
             {
               "$ref": "#/$defs/Approve"
+            },
+            {
+              "$ref": "#/$defs/ApproveWithEdits"
             },
             {
               "$ref": "#/$defs/Reject"

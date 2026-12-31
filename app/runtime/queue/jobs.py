@@ -317,7 +317,7 @@ class JobQueue(Commands):
             await notify(cur)
             return True
 
-    async def recover(self):
+    async def recover(self, *, handler: str | None = None):
         """동시에 최대 8개의 미반납 티켓만 있다. 후보는 잠금 뒤 다시 대조한다."""
         async with self.transaction() as cur:
             await cur.execute("""
@@ -339,7 +339,7 @@ class JobQueue(Commands):
                 if not node or not node["exit_proof"]:
                     continue
                 run, row = await locked(cur, ticket, recovery=True)
-                if not row or row["valid"]:
+                if not row or row["valid"] or (handler is not None and run["handler"] != handler):
                     continue
                 if not row["settled"] and run["state"] != "ended":
                     if run["state"] != "busy" or any(

@@ -31,9 +31,10 @@ from app.integration.agenda import Agenda
 from app.integration.collect import collect
 from app.integration.connectors.gmail import GmailApi, GmailChanges
 from app.integration.connectors.schedule import SEOUL
-from app.integration.gmail_mail import MailJudgment, MailStep, RecentMail, standing
+from app.integration.gmail_mail import MailJudgment, MailStep
+from app.integration.mail_notices import SavedNotice, address
 from app.integration.oauth import Client, GoogleToken
-from app.proactivity.mail_run import judge_mail, told_before
+from app.proactivity.mail_run import judge_mail
 from app.runtime.checkpoint import open_storage
 from tools.memory_lab import db
 
@@ -122,22 +123,26 @@ async def run_fake(args) -> None:
                 await Agenda(storage.store, scope).put(uuid4(), entry)
             mails = fake_mails(args.mails, scope, datetime.now(UTC))
             bodies = {event.resource_id: body for event, body in mails}
-            received, total = [], 0.0
+            notices, total = [], 0.0
             for event, _ in mails:
                 steps.emit("mail_event", mail=event.resource_id, subject=event.payload["subject"])
                 judgment = MailJudgment()
-                told = told_before(event, received)
-                received.append(
-                    RecentMail(
-                        subject=event.payload["subject"],
-                        sender=event.payload["from"],
-                        received_at=event.occurred_at,
-                        judgment=judgment,
-                    )
-                )
+                sender = event.payload["from"]
+                told = [old for old in notices if address(old.sender) == address(sender)]
                 await judge_mail(
                     event, bodies.__getitem__, storage, judgment, told=told, report=steps.report
                 )
+                if judgment.notice_id:
+                    notices = [old for old in notices if old.notice_id not in judgment.replaces]
+                    notices.append(
+                        SavedNotice(
+                            notice_id=judgment.notice_id,
+                            received_at=event.occurred_at,
+                            message=judgment.message,
+                            subject=event.payload["subject"],
+                            sender=sender,
+                        )
+                    )
                 usd = spent(judgment.steps[-1].run_id)
                 total += usd or 0
                 steps.emit(
@@ -147,7 +152,7 @@ async def run_fake(args) -> None:
                     replaces=len(judgment.replaces),
                     usd=usd,
                 )
-            left = [mail.judgment.message for mail in standing(received)]
+            left = [notice.message for notice in notices]
             steps.emit("summary", mails=len(mails), notices=left, usd=round(total, 6))
 
 
