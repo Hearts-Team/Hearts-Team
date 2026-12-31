@@ -189,6 +189,15 @@ def install_playground(
     admin = os.getenv("DEVELOPER_KEYS_ADMIN", "").strip() if engine is not None else ""
     team_usage_key_id = os.getenv("HEARTS_TEAM_USAGE_KEY_ID", "").strip().lower()
     android_queue_user = os.getenv("HEARTS_ANDROID_7A_USER_ID", "").strip().lower()
+    android_gateway_user = os.getenv("HEARTS_ANDROID_GATEWAY_USER_ID", "").strip().lower()
+    android_gateway = os.getenv("HEARTS_ANDROID_GATEWAY_POLICY", "").strip().lower()
+    # 7a 시험 대상을 바꿔도 이전 계정의 Gateway 정책은 따라가지 않는다.
+    if android_gateway_user != android_queue_user or android_gateway not in (
+        "auto",
+        "luna",
+        "terra",
+    ):
+        android_gateway = None
     if engine is not None:
         install_team_usage(app, engine)
         if admin:
@@ -359,6 +368,7 @@ def install_playground(
         request.state.android_queue = (
             identity[0] == "api" and str(request.state.scope.user_id) == android_queue_user
         )
+        request.state.android_gateway = android_gateway if request.state.android_queue else None
         # 앱에서 연결한 Gmail은 API 소유 범위에 있다. 같은 키로 로그인한 웹 화면은 조회에만 쓴다.
         request.state.app_scope = (
             scope_for("api", identity[1]) if request.state.web_session else None

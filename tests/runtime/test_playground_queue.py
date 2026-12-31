@@ -1,7 +1,8 @@
-"""Playground에서 선택한 7a의 HTTP 실행과 격리된 PostgreSQL의 실제 Worker 기록을 대조한다."""
+"""Playground와 Android 시험 계정의 7a 실행을 격리된 PostgreSQL의 Worker 기록과 대조한다."""
 
 import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from uuid import UUID, uuid4
 
@@ -300,11 +301,18 @@ def gateway_api(api, monkeypatch):
     monkeypatch.setenv("HEARTS_MAIN_MODEL", "openai")
     monkeypatch.delenv("HEARTS_LLM_MODELS", raising=False)
     monkeypatch.delenv("HEARTS_MEMORY", raising=False)
+    monkeypatch.delenv("HEARTS_ANDROID_GATEWAY_USER_ID", raising=False)
+    monkeypatch.delenv("HEARTS_ANDROID_GATEWAY_POLICY", raising=False)
     return api
 
 
 ANDROID = {"X-Hearts-Platform": "android"}
 ANDROID_USER = "HEARTS_ANDROID_7A_USER_ID"
+
+
+def android_gateway(monkeypatch, policy, user="dev1"):
+    monkeypatch.setenv("HEARTS_ANDROID_GATEWAY_USER_ID", str(scope_for("api", user).user_id))
+    monkeypatch.setenv("HEARTS_ANDROID_GATEWAY_POLICY", policy)
 
 
 def android_request(**extra):
@@ -318,6 +326,7 @@ def test_android_queue_is_off_unless_the_authenticated_user_matches(
     proxy, engine, monkeypatch, target, gateway_api, budget_path
 ):
     monkeypatch.delenv("RUNTIME_DATABASE_URL", raising=False)
+    android_gateway(monkeypatch, "auto")
     if target is None:
         monkeypatch.delenv(ANDROID_USER, raising=False)
     else:
@@ -327,6 +336,7 @@ def test_android_queue_is_off_unless_the_authenticated_user_matches(
         auth = ANDROID | {"X-API-Key": issue(client)["api_key"]}
         reply = client.post("/api/runs", headers=auth, json=android_request())
         assert reply.status_code == 202 and "runtime" not in reply.json()
+        assert "llm_gateway" not in reply.json()
         path = "/api/runs/" + reply.json()["run_id"]
         wait_for_run(client, path, "completed", headers=auth)
 
@@ -336,6 +346,7 @@ def test_android_queue_filters_the_client_before_requiring_postgres(
 ):
     monkeypatch.delenv("RUNTIME_DATABASE_URL", raising=False)
     monkeypatch.setenv(ANDROID_USER, str(scope_for("api", "dev1").user_id))
+    android_gateway(monkeypatch, "auto")
     sent, replies = gateway_api
     with shared_client(proxy) as client:
         key = {"X-API-Key": issue(client)["api_key"]}
@@ -371,20 +382,26 @@ def test_android_queue_filters_the_client_before_requiring_postgres(
             replies.append(response(message("정상 응답")))
             reply = client.post("/api/runs", headers=headers, json=android_request(**change))
             assert reply.status_code == 202 and "runtime" not in reply.json()
+            assert "llm_gateway" not in reply.json()
             path = "/api/runs/" + reply.json()["run_id"]
             wait_for_run(client, path, "completed", headers=other if headers == other else key)
 
 
 @pytest.mark.runtime_db
-def test_android_queue_reuses_the_original_run_and_sse_after_switch_off(
-    postgres, proxy, engine, monkeypatch, gateway_api, budget_path
+@pytest.mark.parametrize(
+    ("initial", "later"),
+    [("", None), ("luna", None), ("", "luna"), ("luna", ""), ("luna", "terra")],
+)
+def test_android_queue_reuses_the_original_run_and_sse_after_config_change(
+    postgres, proxy, engine, monkeypatch, gateway_api, budget_path, initial, later
 ):
     sent, replies = gateway_api
+    android_gateway(monkeypatch, initial)
+    model = LUNA_MODEL_ID if initial == "luna" else OPENAI_MODEL_ID
     replies.extend(
         [
-            response(model_call("ask_user", question="어느 요일인가요?", options=[])),
-            response(message("화요일은 정상 운영합니다.")),
-            response(message("새 일반 채팅")),
+            response(model_call("ask_user", question="어느 요일인가요?", options=[]), model=model),
+            response(message("화요일은 정상 운영합니다."), model=model),
         ]
     )
     monkeypatch.setenv(ANDROID_USER, str(scope_for("api", "dev1").user_id))
@@ -397,6 +414,7 @@ def test_android_queue_reuses_the_original_run_and_sse_after_switch_off(
         run_id = reply.json()["run_id"]
         path = "/api/runs/" + run_id
         waiting = wait_for_run(client, path, "waiting_clarification", headers=auth, timeout=10)
+        assert waiting.get("llm_gateway") == (initial or None)
         assert client.get(path, headers=other).status_code == 404
         assert client.post(path + "/cancel", headers=other).status_code == 404
         assert client.post("/api/runs", headers=auth, json=body).json()["run_id"] == run_id
@@ -405,10 +423,16 @@ def test_android_queue_reuses_the_original_run_and_sse_after_switch_off(
     assert_completed_turns(postgres, body, 1)
     assert len(sent) == 1
 
-    monkeypatch.delenv(ANDROID_USER)
+    if later is None:
+        monkeypatch.delenv(ANDROID_USER)
+    else:
+        android_gateway(monkeypatch, later)
     with shared_client(proxy) as client:
-        resumed = client.post("/api/runs", headers=auth, json=body).raise_for_status().json()
+        with monkeypatch.context() as patch:
+            patch.delenv("OPENAI_API_KEY")
+            resumed = client.post("/api/runs", headers=auth, json=body).raise_for_status().json()
         assert resumed["run_id"] == run_id and resumed["runtime"] == "7a"
+        assert resumed.get("llm_gateway") == (initial or None)
         assert resumed["clarification"] == waiting["clarification"]
         assert client.post("/api/runs", headers=auth, json=changed).status_code == 409
         answer = {"question_id": waiting["clarification"]["question_id"], "text": "화요일"}
@@ -416,11 +440,16 @@ def test_android_queue_reuses_the_original_run_and_sse_after_switch_off(
         assert client.post(path + "/answer", headers=auth, json=answer).status_code == 409
         final = stream_result(client.get(path + "/events", headers=auth).text)
         assert final["run_id"] == run_id and final["runtime"] == "7a"
+        assert final.get("llm_gateway") == (initial or None)
         assert final["status"] == "completed" and final["message"] == "화요일은 정상 운영합니다."
-        regular = client.post("/api/runs", headers=auth, json=android_request()).json()
-        assert "runtime" not in regular
-        wait_for_run(client, "/api/runs/" + regular["run_id"], "completed", headers=auth)
-    assert len(sent) == 3
+        if later is None:
+            replies.append(response(message("새 일반 채팅")))
+            regular = client.post("/api/runs", headers=auth, json=android_request()).json()
+            assert "runtime" not in regular and "llm_gateway" not in regular
+            wait_for_run(client, "/api/runs/" + regular["run_id"], "completed", headers=auth)
+    assert [r["model"] for r in sent] == [model, model] + (
+        [OPENAI_MODEL_ID] if later is None else []
+    )
     assert_completed_turns(postgres, body, 2)
     assert all(row["result_id"] == UUID(run_id) for row in turns(postgres))
 
@@ -451,11 +480,13 @@ def test_enabling_android_queue_does_not_move_a_restored_direct_followup(
         assert "runtime" not in waiting
 
     monkeypatch.setenv(ANDROID_USER, str(scope_for("api", "dev1").user_id))
+    android_gateway(monkeypatch, "luna")
     with shared_client(proxy) as client:
         retry = client.post("/api/runs", headers=auth, json=body)
         assert retry.status_code == 202 and retry.json()["run_id"] == start["run_id"]
         assert (
             "runtime" not in retry.json()
+            and "llm_gateway" not in retry.json()
             and retry.json()["clarification"] == waiting["clarification"]
         )
         answer = {"question_id": waiting["clarification"]["question_id"], "text": "월요일"}
@@ -467,12 +498,27 @@ def test_enabling_android_queue_does_not_move_a_restored_direct_followup(
 
 
 @pytest.mark.runtime_db
+@pytest.mark.parametrize(
+    ("policy", "owner", "expected", "model"),
+    [
+        ("", "dev1", None, OPENAI_MODEL_ID),
+        ("auto", "dev2", None, OPENAI_MODEL_ID),
+        ("hybrid", "dev1", None, OPENAI_MODEL_ID),
+        ("auto", "dev1", "auto", LUNA_MODEL_ID),
+        ("luna", "dev1", "luna", LUNA_MODEL_ID),
+        ("terra", "dev1", "terra", OPENAI_MODEL_ID),
+    ],
+)
 def test_android_queue_preserves_context_model_and_usage_when_changing_platform(
-    postgres, proxy, engine, monkeypatch, gateway_api, budget_path
+    postgres, proxy, engine, monkeypatch, gateway_api, budget_path, policy, owner, expected, model
 ):
     sent, replies = gateway_api
+    android_gateway(monkeypatch, policy, owner)
     replies.extend(
-        [response(message("가상 도서관은 월요일에 쉽니다.")), response(message("화요일입니다."))]
+        [
+            response(message("가상 도서관은 월요일에 쉽니다.")),
+            response(message("화요일입니다."), model=model),
+        ]
     )
     monkeypatch.setenv(ANDROID_USER, str(scope_for("api", "dev1").user_id))
     with shared_client(proxy) as client:
@@ -481,7 +527,7 @@ def test_android_queue_preserves_context_model_and_usage_when_changing_platform(
         first = (
             client.post("/api/runs", headers=key, json=android_request()).raise_for_status().json()
         )
-        assert "runtime" not in first
+        assert "runtime" not in first and "llm_gateway" not in first
         detail = wait_for_run(client, "/api/runs/" + first["run_id"], "completed", headers=key)
         body = android_request(message="다음 날은요?", previous_run_id=first["run_id"])
 
@@ -493,17 +539,147 @@ def test_android_queue_preserves_context_model_and_usage_when_changing_platform(
             assert client.post("/api/runs", headers=auth, json=body).status_code == 429
             assert len(sent) == 1 and not turns(postgres)
         start = client.post("/api/runs", headers=auth, json=body).raise_for_status().json()
-        assert start["runtime"] == "7a"
+        assert start["runtime"] == "7a" and start.get("llm_gateway") == expected
         path = "/api/runs/" + start["run_id"]
         final = wait_for_run(client, path, "completed", headers=auth, timeout=10)
-        assert final["runtime"] == "7a" and "llm_gateway" not in final and "agent_loop" not in final
+        assert final["runtime"] == "7a" and "agent_loop" not in final
+        assert final.get("llm_gateway") == expected
+        if expected is None:
+            assert "llm_gateway" not in final
+        role = "chat" if expected == "auto" else "agent"
+        usage = final["summary"]["bedrock"]
+        assert [(r["role"], r["model_id"]) for r in usage["roles"]] == [(role, model)]
         assert client.post("/api/runs", headers=auth, json=body).json()["run_id"] == final["run_id"]
         assert client.post("/api/runs", headers=key, json=body).status_code == 409
         another_key = ANDROID | {"X-API-Key": issue(client)["api_key"]}
         assert client.post("/api/runs", headers=another_key, json=body).status_code == 409
         assert client.get("/api/runs/usage", headers=auth).json()["total"]["requests"] == 2
-    assert [r["model"] for r in sent] == [OPENAI_MODEL_ID, OPENAI_MODEL_ID]
+    assert [r["model"] for r in sent] == [OPENAI_MODEL_ID, model]
     assert detail["message"] in json.dumps(sent[1]["input"], ensure_ascii=False)
+    assert_completed_turns(postgres, body, 1)
+
+
+@pytest.mark.runtime_db
+def test_android_auto_matches_server_default_and_concurrent_retry_only_runs_once(
+    postgres, proxy, engine, monkeypatch, gateway_api, budget_path
+):
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.setenv(ANDROID_USER, str(scope_for("api", "dev1").user_id))
+    android_gateway(monkeypatch, "auto")
+    sent, replies = gateway_api
+    replies.append(response(message("정상 응답"), model=LUNA_MODEL_ID))
+    body = android_request()
+    # 두 접수가 모두 최초 중복 검사를 지난 뒤 같은 요청을 한 번만 등록해야 한다.
+    prepared = asyncio.Barrier(2)
+    prepare = queued_turn.TurnQueue.prepare
+
+    async def prepare_together(queue, scope):
+        await prepare(queue, scope)
+        await asyncio.wait_for(prepared.wait(), timeout=10)
+
+    monkeypatch.setattr(queued_turn.TurnQueue, "prepare", prepare_together)
+    with shared_client(proxy) as client:
+        auth = ANDROID | {"X-API-Key": issue(client)["api_key"]}
+        with ThreadPoolExecutor(2) as pool:
+            submissions = [
+                pool.submit(client.post, "/api/runs", headers=auth, json=body) for _ in range(2)
+            ]
+            first, retry = [job.result().raise_for_status().json() for job in submissions]
+        assert first["run_id"] == retry["run_id"]
+        for view in (first, retry):
+            assert view["runtime"] == "7a" and view["llm_gateway"] == "auto"
+        wait_for_run(client, "/api/runs/" + first["run_id"], "completed", headers=auth, timeout=10)
+        assert client.get("/api/runs/usage", headers=auth).json()["total"]["requests"] == 1
+    assert [r["model"] for r in sent] == [LUNA_MODEL_ID]
+    assert_completed_turns(postgres, body, 1)
+
+
+@pytest.mark.runtime_db
+def test_android_auto_requires_valid_settings_and_routes_reasoning_only_for_target(
+    postgres, proxy, engine, monkeypatch, gateway_api, budget_path
+):
+    sent, replies = gateway_api
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "luna")
+    monkeypatch.setenv(ANDROID_USER, str(scope_for("api", "dev1").user_id))
+    android_gateway(monkeypatch, "auto")
+    body = android_request(message="두 정책의 장단점을 심층 분석해 줘")
+    with shared_client(proxy) as client:
+        auth = ANDROID | {"X-API-Key": issue(client)["api_key"]}
+        other = ANDROID | {"X-API-Key": issue(client, "dev2")["api_key"]}
+        with monkeypatch.context() as patch:
+            patch.setenv("HEARTS_LLM_MODELS", '{"reason":"luna"}')
+            assert client.post("/api/runs", headers=auth, json=body).status_code == 422
+        with monkeypatch.context() as patch:
+            patch.delenv("OPENAI_API_KEY")
+            assert client.post("/api/runs", headers=auth, json=body).status_code == 422
+        assert not sent and not client.app_state["runs"] and not turns(postgres)
+        for headers, model, role in [
+            (auth, OPENAI_MODEL_ID, "reason"),
+            (other, LUNA_MODEL_ID, "agent"),
+        ]:
+            replies.append(response(message("분석 결과"), model=model))
+            view = client.post("/api/runs", headers=headers, json=body).raise_for_status().json()
+            assert view.get("runtime") == ("7a" if headers == auth else None)
+            assert view.get("llm_gateway") == ("auto" if headers == auth else None)
+            path = "/api/runs/" + view["run_id"]
+            result = wait_for_run(client, path, "completed", headers=headers, timeout=10)
+            assert result["summary"]["bedrock"]["roles"][0]["role"] == role
+            assert client.get("/api/runs/usage", headers=headers).json()["total"]["requests"] == 1
+    assert [r["model"] for r in sent] == [OPENAI_MODEL_ID, LUNA_MODEL_ID]
+    assert_completed_turns(postgres, body, 1)
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize("cancel", [True, False])
+def test_android_auto_stops_or_declines_without_running_the_tool(
+    postgres, proxy, engine, monkeypatch, gateway_api, budget_path, cancel
+):
+    bank = Bank()
+    monkeypatch.setattr(runs.Run, "_tools", lambda self: ([bank.spec()], []))
+    monkeypatch.setenv(ANDROID_USER, str(scope_for("api", "dev1").user_id))
+    android_gateway(monkeypatch, "auto")
+    sent, replies = gateway_api
+    replies.append(response(model_call("pay", amount=3), model=LUNA_MODEL_ID))
+    body = android_request(message="가상 이체")
+    with shared_client(proxy) as client:
+        auth = ANDROID | {"X-API-Key": issue(client)["api_key"]}
+        start = client.post("/api/runs", headers=auth, json=body).raise_for_status().json()
+        path = "/api/runs/" + start["run_id"]
+        waiting = wait_for_run(client, path, "waiting_approval", headers=auth, timeout=10)
+        assert waiting["runtime"] == "7a" and waiting["llm_gateway"] == "auto"
+    android_gateway(monkeypatch, "")
+    with shared_client(proxy) as client:
+        if cancel:
+            assert client.post(path + "/cancel", headers=auth).status_code == 200
+        else:
+            replies.append(response(message("요청을 거절했습니다.")))
+            decision = {"approval_id": waiting["approval"]["approval_id"], "approve": False}
+            assert client.post(path + "/decision", headers=auth, json=decision).status_code == 200
+            assert client.post(path + "/decision", headers=auth, json=decision).status_code == 409
+        status = "cancelled" if cancel else "completed"
+        result = wait_for_run(client, path, status, headers=auth, timeout=10)
+        assert result["runtime"] == "7a" and result["llm_gateway"] == "auto"
+    assert not bank.sent and len(sent) == (1 if cancel else 2)
+    assert_completed_turns(postgres, body, 1 if cancel else 2)
+
+
+@pytest.mark.runtime_db
+def test_android_gateway_leaves_bedrock_on_7a(
+    postgres, proxy, engine, monkeypatch, gateway_api, budget_path
+):
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "ergo")
+    monkeypatch.setenv(ANDROID_USER, str(scope_for("api", "dev1").user_id))
+    monkeypatch.delenv("OPENAI_API_KEY")
+    android_gateway(monkeypatch, "auto")
+    use(monkeypatch, script("기존 모델"))
+    body = android_request()
+    with shared_client(proxy) as client:
+        auth = ANDROID | {"X-API-Key": issue(client)["api_key"]}
+        start = client.post("/api/runs", headers=auth, json=body).raise_for_status().json()
+        path = "/api/runs/" + start["run_id"]
+        final = wait_for_run(client, path, "completed", headers=auth, timeout=10)
+        assert final["mode"] == "bedrock" and final["runtime"] == "7a"
+        assert "llm_gateway" not in final and not gateway_api[0]
     assert_completed_turns(postgres, body, 1)
 
 
