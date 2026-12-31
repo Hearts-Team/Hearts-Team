@@ -31,10 +31,17 @@ def test_only_the_first_deploy_can_recover_from_download_timeout():
     assert "needs.deploy.outputs.rebuild == 'true'" in JOBS["rebuild"]["if"]
 
 
+def test_rebuilt_deploy_allows_both_push_and_manual_dev_runs():
+    assert " ".join(JOBS["deploy-rebuilt"]["if"].split()) == (
+        "!cancelled() && needs.rebuild.result == 'success' && "
+        "(github.event_name == 'push' || github.event_name == 'workflow_dispatch') && "
+        "github.ref == 'refs/heads/dev' && vars.AWS_DEPLOY_ROLE_ARN != ''"
+    )
+
+
 def test_rebuilt_image_uses_its_own_archive_and_schema():
     assert JOBS["docker"]["steps"] == JOBS["rebuild"]["steps"]
     rebuilt = JOBS["deploy-rebuilt"]
-    assert "needs.rebuild.result == 'success'" in rebuilt["if"]
     assert rebuilt["env"]["PR_RUN"] == ""
     assert rebuilt["env"]["DEV_BUILD"] == "${{ needs.rebuild.outputs.dev_build }}"
     assert rebuilt["env"]["OPENAPI_SHA"] == "${{ needs.rebuild.outputs.openapi_sha }}"
