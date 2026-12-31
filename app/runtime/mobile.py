@@ -256,11 +256,7 @@ class MobileSession:
                 self.cart_retried = True
                 self.android.cart_verified = False
             self.android.see(screen, self.previous)
-            if (
-                self.cart_applied
-                and self.cart_quantity
-                and self.issued.get(self.cart_command) == self.grant.intent_rev
-            ):
+            if self.cart_quantity and self._cart_applied_now():
                 self.android.observe_cart(screen, self.cart_quantity)
         self.screen = screen
         self.pending = asyncio.create_task(
@@ -278,6 +274,11 @@ class MobileSession:
                 choice = None
                 refused[""] = str(error)
                 continue
+            except Exception as error:
+                # 모델·파서 예외에 화면 내용이 포함될 수 있어 본문과 예외를 노출하지 않는다.
+                # 비용 한도처럼 분류된 원인만 고정 문구로 알린다.
+                self.undecided = model_failure(error, UNDECIDED)
+                return None
             if choice is None or not self.android:
                 break
             try:
@@ -288,30 +289,26 @@ class MobileSession:
         return choice
 
     async def _choose(self, screen, instructions, previous, refused) -> mobile_use.Choice | None:
-        try:
-            tracker = self.trace.usage
-            if tracker is None or tracker.routes is None:
-                return None
-            call = mobile_use.choose(
-                tracker,
-                instructions,
-                self.grant.capabilities,
-                screen,
-                previous,
-                self.cart_quantity,
-                self.navigation,
-                android=self.android,
-                added=self.cart_command is not None,
-                refused=refused,
-            )
-            return await self.trace.invoke_model(call)
-        except mobile_use.UnknownTarget:
-            raise
-        except Exception as error:
-            # 모델·파서 예외에 화면 내용이 포함될 수 있어 본문과 예외를 노출하지 않는다.
-            # 비용 한도처럼 분류된 원인만 고정 문구로 알린다.
-            self.undecided = model_failure(error, UNDECIDED)
+        tracker = self.trace.usage
+        if tracker is None or tracker.routes is None:
             return None
+        call = mobile_use.choose(
+            tracker,
+            instructions,
+            self.grant.capabilities,
+            screen,
+            previous,
+            self.cart_quantity,
+            self.navigation,
+            android=self.android,
+            added=self.cart_command is not None,
+            refused=refused,
+        )
+        return await self.trace.invoke_model(call)
+
+    def _cart_applied_now(self) -> bool:
+        """담기가 지금 지시에서 실행됐는지. 지시가 바뀌면 이전 담기는 근거가 아니다."""
+        return self.cart_applied and self.issued.get(self.cart_command) == self.grant.intent_rev
 
     def _same(self, screen: Screen) -> bool:
         """직전 동작 뒤에도 화면이 그대로인지. 기기가 다시 읽으면 화면 버전과 항목 ID가 모두 바뀔 수 있다."""
@@ -327,8 +324,7 @@ class MobileSession:
             self.grant.capabilities,
             self.instructions,
             cart_sent=self.cart_command is not None,
-            cart_applied=self.cart_applied
-            and self.issued.get(self.cart_command) == self.grant.intent_rev,
+            cart_applied=self._cart_applied_now(),
             cart_quantity=self.cart_quantity,
             android=self.android,
         )
