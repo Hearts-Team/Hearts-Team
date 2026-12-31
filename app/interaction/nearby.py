@@ -63,6 +63,15 @@ class Found(BaseModel):
     center: MapPoint | None
     places: list[MapPlace]
 
+    def merged(self, later: "Found") -> "Found":
+        """같은 기준으로 여러 업종을 찾으면 한 지도에 모으고, 기준이 바뀌면 나중 것만 쓴다."""
+        if self.center != later.center:
+            return later
+        known = {place.url for place in self.places}
+        return Found(
+            center=self.center, places=self.places + [p for p in later.places if p.url not in known]
+        )
+
     def shown(self, answer: str) -> NearbyMap | None:
         named = [place for place in self.places if place.name in answer]
         places = (named or self.places)[:MAP_LIMIT]
