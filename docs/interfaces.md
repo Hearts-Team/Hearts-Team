@@ -512,9 +512,9 @@ Hearts 자체 할 일을 [서버 DB](../app/integration/widget_store.py)에 저�
 
 ### 기존 실행
 
-iPhone의 [화면 이미지 전송](mobile-use.md#iphone-화면-이미지)은 서버 지원 여부와 계정의 동의 설정, 해당 실행의 iOS 화면 공유 승인를 확인한 후에만 사용합니다.
+iPhone의 [화면 이미지 전송](mobile-use.md#iphone-화면-이미지)은 서버 지원 여부와 계정의 동의 설정, 해당 실행의 iOS 화면 공유 승인을 확인한 후에만 사용합니다.
 
-[모바일 탐색 v1](mobile-use.md)은 개인 키로 인증한 Android 앱에서 제공합니다. iPhone 앱 조작은 기본적으로 꺼져 있으며 iOS의 구성 응답에서 제외합니다. Android는 `X-Hearts-Platform: android`를 보냅니다. 이전 Android 앱의 OkHttp 기본 헤더도 지원합니다. iOS나 플랫폼 미확인 요청의 사전 분류와 `mobile.platform = ios`인 실행은 모델 호출 전에 404로 거절합니다. 별도의 개발 환경에서만 `HEARTS_IPHONE_USE=1`로 iPhone 연동 검사를 켤 수 있습니다. 기기는 `mobile_use.routing`이 참이면 실행 전 `POST /api/runs/mobile-route`로 원문을 보내 일반 채팅, 확인 질문, 기기 작업 중 하나를 받습니다. 대상 앱과 화면 공유를 확인한 실행에서만 화면을 보냅니다. [요청·응답 모델](../app/contracts/mobile_use.py)에 따라 `POST /api/runs`에 `mobile`을 넣고 `/mobile`로 화면과 명령을 주고받습니다. `/steer`에서 진행 중인 지시를 바꿉니다. 실행 조회와 같은 요청의 재접수 시 `mobile.intent_rev`는 최신 지시 버전입니다.
+[모바일 탐색 v1](mobile-use.md)은 개인 키로 인증한 Android 앱에서 제공합니다. iPhone 앱 조작은 기본적으로 꺼져 있으며 iOS의 구성 응답에서 제외합니다. Android는 `X-Hearts-Platform: android`를 보냅니다. 이전 Android 앱의 OkHttp 기본 헤더도 지원합니다. iOS나 플랫폼 미확인 요청의 사전 분류와 `mobile.platform = ios`인 실행은 모델 호출 전에 404로 거절합니다. 별도의 개발 환경에서만 `HEARTS_IPHONE_USE=1`로 iPhone 연동 검사를 켤 수 있습니다. 이때도 원래 플랫폼과 앱 ID를 보냅니다. 두 플랫폼은 [네이티브 앱의 다음 행동과 완료 판정](mobile-use.md#네이티브-앱)을 공유하며 `web:` 화면에는 기존 웹 규칙을 적용합니다. 기기는 `mobile_use.routing`이 참이면 실행 전 `POST /api/runs/mobile-route`로 원문을 보내 일반 채팅, 확인 질문, 기기 작업 중 하나를 받습니다. 대상 앱과 화면 공유를 확인한 실행에서만 화면을 보냅니다. [요청·응답 모델](../app/contracts/mobile_use.py)에 따라 `POST /api/runs`에 `mobile`을 넣고 `/mobile`로 화면과 명령을 주고받습니다. `/steer`에서 진행 중인 지시를 바꿉니다. 실행 조회와 같은 요청의 재접수 시 `mobile.intent_rev`는 최신 지시 버전입니다.
 
 `uv run --locked uvicorn app.playground:app --host 127.0.0.1 --port 8010 --no-proxy-headers`로 실행합니다.
 위 로컬 진입점은 인증이 없으므로 외부에 공개하거나 프록시로 연결하지 마세요.

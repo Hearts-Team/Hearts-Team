@@ -1,8 +1,7 @@
-"""Android 앱에서 가게와 상품을 고르고 한 번 담은 뒤 장바구니에서 확인하는 흐름. 화면은 모두 가상이다."""
+"""네이티브 앱에서 가게와 상품을 고르고 한 번 담은 뒤 장바구니에서 확인하는 흐름. 화면은 모두 가상이다."""
 
 import asyncio
 import json
-import sys
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -10,7 +9,7 @@ import pytest
 
 from app.contracts.mobile_use import Element, MobileOffer, Observe, Screen
 from app.core.budget import BudgetExceeded
-from app.interaction import mobile_android, mobile_android_buttons, mobile_use
+from app.interaction import mobile_native, mobile_native_buttons, mobile_use
 from app.runtime import mobile
 
 APP = "demo.delivery"
@@ -24,9 +23,9 @@ def button(label, context=""):
     return ("button", label, context)
 
 
-def screen(*items, revision=1):
+def screen(*items, revision=1, app=APP):
     return Screen(
-        app_key=APP,
+        app_key=app,
         screen_rev=revision,
         elements=[
             Element(
@@ -46,8 +45,9 @@ def screen(*items, revision=1):
 class Phone:
     """화면을 차례로 보내고 모델이 고른 항목을 이름으로 정한다. 실제 세션의 검사를 모두 거친다."""
 
-    def __init__(self, monkeypatch, *, quantity=1, app=APP, platform="android"):
+    def __init__(self, monkeypatch, *, platform, quantity=1, app=APP):
         self.session = uuid4()
+        self.app = app
         self.run = mobile.MobileSession(
             MobileOffer(
                 version=1,
@@ -97,7 +97,7 @@ class Phone:
             "session_id": self.session,
             "intent_rev": 1,
             "turn_id": self.revision,
-            "screen": screen(*items, revision=self.revision),
+            "screen": screen(*items, revision=self.revision, app=self.app),
         }
         if self.previous:
             turn["previous"] = {"command_id": self.previous, "status": status}
@@ -108,8 +108,13 @@ class Phone:
         return reply
 
 
+@pytest.fixture(params=["android", "ios"])
+def platform(request):
+    return request.param
+
+
 @pytest.fixture
-def phone(monkeypatch):
+def phone(monkeypatch, platform):
     import threading
 
     monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
@@ -118,7 +123,7 @@ def phone(monkeypatch):
     thread.start()
 
     def make(**options):
-        made = Phone(monkeypatch, **options)
+        made = Phone(monkeypatch, platform=platform, **options)
         made.loop = loop
         return made
 
@@ -126,6 +131,15 @@ def phone(monkeypatch):
     loop.call_soon_threadsafe(loop.stop)
     thread.join()
     loop.close()
+
+
+@pytest.mark.parametrize("context", ["결제", "주문 확정", "계정 삭제", "Confirm payment"])
+def test_iphone_row_cannot_turn_confirmation_into_an_allowed_tap(context):
+    original = screen(button("확인", context), button("가게", "최소주문 12,000원"))
+    shown = mobile_native.Notes("ios").normalize(original)
+    assert original.elements[0].actions == ["tap"]
+    assert shown.elements[0].actions == []
+    assert shown.elements[1].actions == ["tap"]
 
 
 def test_a_malformed_number_is_asked_again(phone):
@@ -136,7 +150,7 @@ def test_a_malformed_number_is_asked_again(phone):
     )
     assert reply.kind == "done"
     assert "하나만" in device.asked[1][0] and "하나만" not in device.asked[0][0]
-    wrong = [("done", "99", "찾았어요.")] * mobile.ANDROID_CHOICES
+    wrong = [("done", "99", "찾았어요.")] * mobile.NATIVE_CHOICES
     assert phone(quantity=None).sees(*names, choose=wrong).kind == "handoff"
 
 
@@ -149,12 +163,12 @@ def test_a_number_beside_a_scroll_does_not_waste_the_choice(phone):
         assert len(device.asked) == 1
 
 
-def test_the_add_guide_follows_what_the_model_may_tap(phone, monkeypatch):
-    monkeypatch.setattr(sys.modules[__name__], "APP", "com.sampleapp")
+def test_the_add_guide_follows_what_the_model_may_tap(phone, platform):
+    app = "com.sampleapp" if platform == "android" else "com.jawebs.baedal"
     page = (text("치즈버거 · 6,900원"), button("담기", "치즈버거 · 6,900원"), button("닫기"))
 
     def guides(quantity, *choose):
-        device = phone(quantity=quantity, app="com.sampleapp")
+        device = phone(quantity=quantity, app=app)
         device.sees(*page, choose=choose)
         return [shown["app_guide"]["id"] for _, shown in device.asked]
 
@@ -175,10 +189,12 @@ def test_a_spent_model_budget_is_not_reported_as_an_unclear_screen(phone, monkey
     assert reply.kind == "handoff" and "예산" in reply.message and "비밀" not in reply.message
 
 
-def test_a_long_search_is_not_cut_by_the_ios_command_limit(phone):
+def test_native_session_respects_the_device_command_limit(phone):
     device = phone(quantity=None)
-    for i in range(mobile.MAX_COMMANDS + 5):
+    limit = 90 if device.run.offer.platform == "android" else 30
+    for i in range(limit):
         assert device.sees(button(f"가게 {i}"), choose=[f"가게 {i}"]).kind == "command"
+    assert device.sees(button("마지막 가게"), choose=["마지막 가게"]).kind == "handoff"
 
 
 SHOP = "가상버거 시험점 · 치즈버거, 새우버거 · 평점 4.8 · 최소주문 12,000원 · 예약주문"
@@ -237,11 +253,11 @@ def test_picks_a_shop_fills_the_required_option_and_checks_the_cart(phone):
 def test_the_name_may_scroll_away_before_adding(phone):
     add = "6,900원 · 담기"
     device = phone()
-    device.sees(*options("보통 · +0원"), text(mobile_android.MORE), choose=[("scroll", "", "")])
+    device.sees(*options("보통 · +0원"), text(mobile_native.MORE), choose=[("scroll", "", "")])
     below = (text("맵기 · 필수"), button("순한맛", "선택됨 · 맵기 · 필수"), button(add))
     assert device.sees(*below, choose=[add]).target == "3"
     assert device.sees(*CART, choose=[("done", "치즈버거", "담았어요.")]).kind == "done"
-    assert device.run.android == mobile_android.Notes()
+    assert device.run.native == mobile_native.Notes(device.run.offer.platform)
 
 
 def test_the_count_may_scroll_away_before_adding(phone):
@@ -291,13 +307,13 @@ def test_buttons_that_empty_the_cart_are_never_sent(phone):
         "가상버거 · 기존 메뉴 · 장바구니 교체",
     ):
         page = (text("다른 가게 상품이에요"), button("취소"), button(label))
-        reply = phone().sees(*page, choose=[label] * mobile.ANDROID_CHOICES)
+        reply = phone().sees(*page, choose=[label] * mobile.NATIVE_CHOICES)
         assert reply.kind == "handoff", label
     # 이름이 길면 기기가 100자에서 자르고 나머지를 context에 적는다.
     for size in (88, 90, 95):
         whole = f"가상버거 · {'가' * size} · 비우고 담기"
         page = (button("취소"), button(whole[:100], whole[100:]))
-        reply = phone().sees(*page, choose=[whole[:100]] * mobile.ANDROID_CHOICES)
+        reply = phone().sees(*page, choose=[whole[:100]] * mobile.NATIVE_CHOICES)
         assert reply.kind == "handoff", size
 
 
@@ -339,7 +355,7 @@ def test_the_name_beside_an_add_button_does_not_stop_it(phone, label, name):
 )
 def test_the_count_on_the_add_button_counts(phone, label, quantity, sent):
     device = phone(quantity=quantity)
-    reply = device.sees(button(label), choose=[label] * mobile.ANDROID_CHOICES)
+    reply = device.sees(button(label), choose=[label] * mobile.NATIVE_CHOICES)
     assert reply.kind == ("command" if sent else "handoff")
 
 
@@ -353,7 +369,7 @@ def test_the_model_sees_what_it_has_done(phone):
     device.sees(button("치즈버거"), choose=["치즈버거"])
     assert device.asked[-1][1]["steps"] == [f"tap {SHOP[:60]}", "scroll down"]
     device.sees(text("치즈버거"), choose=[("handoff", "", "확인해 주세요.")])
-    assert device.run.android == mobile_android.Notes()
+    assert device.run.native == mobile_native.Notes(device.run.offer.platform)
 
 
 def test_another_product_starts_with_its_own_options(phone):
@@ -419,7 +435,7 @@ def bought(phone, *page):
 )
 def test_cart_evidence(phone, target, context, items, expected):
     device = bought(phone)
-    claims = [("done", target, "담았어요.")] * mobile.ANDROID_CHOICES
+    claims = [("done", target, "담았어요.")] * mobile.NATIVE_CHOICES
     reply = device.sees(*items, text(target, context), choose=claims)
     assert reply.kind == ("done" if expected else "handoff")
 
@@ -430,7 +446,7 @@ def shelf(*names):
         yield button(f"CU · {name} · 3,600원 · 1개 남음")
         yield button("담기", f"CU · {name} · 3,600원 · 1개 남음")
     yield text("전체 탭", "선택됨")
-    yield text(mobile_android.MORE)
+    yield text(mobile_native.MORE)
 
 
 @pytest.mark.parametrize("quantity,sent", [(1, True), (2, False)])
@@ -438,7 +454,7 @@ def test_adds_from_a_list_without_opening_the_product(phone, quantity, sent):
     device = phone(quantity=quantity)
     page = tuple(shelf("새우버거", "치즈버거"))
     # 모델은 이름이 같은 첫 버튼을 고르므로 새우버거를 담는다.
-    reply = device.sees(*page, choose=["담기"] * mobile.ANDROID_CHOICES)
+    reply = device.sees(*page, choose=["담기"] * mobile.NATIVE_CHOICES)
     assert reply.kind == ("command" if sent else "handoff")
     if sent:
         assert reply.target == "2"
@@ -465,7 +481,7 @@ def test_list_counter_does_not_prove_the_open_cart_contains_the_item(phone):
     counter = text("1 item in cart", card)
     choices = [("done", counter[1], "담았어요."), "Cart"]
     assert device.sees(button(card), counter, button("Cart"), choose=choices).target == "3"
-    claims = [("done", "자두", "담았어요.")] * mobile.ANDROID_CHOICES
+    claims = [("done", "자두", "담았어요.")] * mobile.NATIVE_CHOICES
     cart = (text("Cart"), text("자두"), text("수량 1개"))
     assert device.sees(*cart, choose=claims).kind == "handoff"
 
@@ -473,7 +489,7 @@ def test_list_counter_does_not_prove_the_open_cart_contains_the_item(phone):
 def test_the_count_on_a_list_button_counts(phone):
     card = "새우버거 · 3,600원 · 1개 남음"
     page = (button(card), button("2개 담기", card))
-    refused = phone().sees(*page, choose=["2개 담기"] * mobile.ANDROID_CHOICES)
+    refused = phone().sees(*page, choose=["2개 담기"] * mobile.NATIVE_CHOICES)
     assert refused.kind == "handoff"
     assert phone(quantity=2).sees(*page, choose=["2개 담기"]).kind == "command"
 
@@ -536,7 +552,7 @@ def test_a_product_page_is_not_a_list(phone, extra, beside):
         main,
         *shelf("감자튀김"),
     )[:-2]
-    reply = phone().sees(*page, choose=[main[1]] * mobile.ANDROID_CHOICES)
+    reply = phone().sees(*page, choose=[main[1]] * mobile.NATIVE_CHOICES)
     assert reply.kind == "handoff"
 
 
@@ -548,7 +564,7 @@ def test_next_observation_needs_matching_product_and_quantity(phone, name, quant
     device = bought(phone)
     device.run.instructions = ["치즈버거 하나 담고 상세 내역까지 확인해줘"]
     assert device.sees(*CART, button("상세 내역"), choose=["상세 내역"]).kind == "command"
-    claims = [("done", name, "상세 내역을 확인했어요.")] * mobile.ANDROID_CHOICES
+    claims = [("done", name, "상세 내역을 확인했어요.")] * mobile.NATIVE_CHOICES
     result = device.sees(text("상세 내역"), text(name), text(f"수량 {quantity}개"), choose=claims)
     assert device.asked[-1][1]["cart_verified"] is True
     assert result.kind == expected
@@ -590,7 +606,7 @@ def test_a_growing_cart_is_evidence_in_any_language(phone, before, after, grew):
     device.sees(card, button(before), choose=[card[1]])
     device.sees(text("Cheese Burger"), button("담기"), choose=["담기"])
     device.sees(card, button(after), choose=[after])
-    claim = [("done", "치즈버거", "담았어요.")] * mobile.ANDROID_CHOICES
+    claim = [("done", "치즈버거", "담았어요.")] * mobile.NATIVE_CHOICES
     reply = device.sees(*CART, choose=claim)
     assert reply.kind == ("done" if grew else "handoff")
 
@@ -602,14 +618,14 @@ def test_a_count_on_another_page_is_no_growth(phone):
     device.sees(card, choose=[card[1]])
     device.sees(text("Cheese Burger"), button("담기"), choose=["담기"])
     device.sees(text("Home"), button("장바구니 1"), choose=["장바구니 1"])
-    claim = [("done", "치즈버거", "담았어요.")] * mobile.ANDROID_CHOICES
+    claim = [("done", "치즈버거", "담았어요.")] * mobile.NATIVE_CHOICES
     assert device.sees(*CART, choose=claim).kind == "handoff"
 
 
 def test_a_suggestion_in_an_empty_cart_is_no_evidence(phone):
     device = bought(phone)
     empty = (text("장바구니"), text("장바구니가 비어 있어요"), button("치즈버거 · 6,900원"))
-    claim = [("done", "치즈버거 · 6,900원", "담았어요.")] * mobile.ANDROID_CHOICES
+    claim = [("done", "치즈버거 · 6,900원", "담았어요.")] * mobile.NATIVE_CHOICES
     assert device.sees(*empty, choose=claim).kind == "handoff"
 
 
@@ -631,7 +647,7 @@ def test_only_an_empty_cart_allows_another_add(phone, items, again):
     device = bought(phone)
     device.sees(*items, button("둘러보기"), choose=["둘러보기"])
     page = (text("새우버거"), text("다른 화면"), button("담기"))
-    reply = device.sees(*page, choose=["담기"] * mobile.ANDROID_CHOICES)
+    reply = device.sees(*page, choose=["담기"] * mobile.NATIVE_CHOICES)
     assert reply.kind == ("command" if again else "handoff")
 
 
@@ -651,14 +667,14 @@ def test_add_is_sent_again_only_when_the_app_points_at_an_unseen_option(phone):
     assert reopened.sees(button(SHOP), button("닫기"), choose=["닫기"]).kind == "command"
     assert "담기는 이미 눌렀다" in reopened.asked[-1][0]
     assert reopened.sees(*options(), choose=["보통 · +0원"]).kind == "command"
-    reply = reopened.sees(*options("보통 · +0원"), choose=[add] * mobile.ANDROID_CHOICES)
+    reply = reopened.sees(*options("보통 · +0원"), choose=[add] * mobile.NATIVE_CHOICES)
     assert reply.kind == "handoff" and "장바구니를 확인해 주세요" in reply.message
 
     # 담은 뒤 앱이 선택을 지운 화면은 처음 보는 묶음이 아니다. 두 번 담지 않는다.
     cleared = phone()
     cleared.sees(*options("보통 · +0원"), choose=[add])
     assert cleared.sees(*options(), choose=["보통 · +0원"]).kind == "command"
-    reply = cleared.sees(*options("보통 · +0원"), choose=[add] * mobile.ANDROID_CHOICES)
+    reply = cleared.sees(*options("보통 · +0원"), choose=[add] * mobile.NATIVE_CHOICES)
     assert reply.kind == "handoff" and "장바구니를 확인해 주세요" in reply.message
 
 
@@ -666,7 +682,7 @@ def test_looks_for_more_required_options_before_adding(phone):
     add = "6,900원 · 담기"
     down = ("scroll", "", "")
     device = phone()
-    more = (*options("보통 · +0원"), text(mobile_android.MORE))
+    more = (*options("보통 · +0원"), text(mobile_native.MORE))
     reply = device.sees(*more, choose=[add, down])
     assert reply.op == "scroll" and "아래로 내려" in device.asked[-1][0]
     mild = "맵기 · 필수"
@@ -695,7 +711,7 @@ def test_an_empty_cart_allows_one_more_add(phone):
     device.sees(button("장바구니"), text("가상버거"), choose=["장바구니"])
     device.sees(*empty, button("둘러보기"), choose=["둘러보기"])
     page = options("보통 · +0원", count=(text("수량 1개"),))
-    assert device.sees(*page, choose=[add] * mobile.ANDROID_CHOICES).kind == "handoff"
+    assert device.sees(*page, choose=[add] * mobile.NATIVE_CHOICES).kind == "handoff"
 
 
 @pytest.mark.parametrize(
@@ -713,7 +729,7 @@ def test_an_empty_cart_allows_one_more_add(phone):
 def test_a_hidden_count_means_one(phone, quantity, count, sent):
     device = phone(quantity=quantity)
     page = options("보통 · +0원", count=count)
-    reply = device.sees(*page, choose=["6,900원 · 담기"] * mobile.ANDROID_CHOICES)
+    reply = device.sees(*page, choose=["6,900원 · 담기"] * mobile.NATIVE_CHOICES)
     assert reply.kind == ("command" if sent else "handoff")
 
 
@@ -740,8 +756,8 @@ CARD = "치즈버거 · 단품 · "
     ],
 )
 def test_controls_with_an_outside_effect_are_never_sent(phone, label):
-    assert mobile_android_buttons.commits(screen(button(label)).elements[0])
-    reply = phone().sees(button(label), choose=[label] * mobile.ANDROID_CHOICES)
+    assert mobile_native_buttons.commits(screen(button(label)).elements[0])
+    reply = phone().sees(button(label), choose=[label] * mobile.NATIVE_CHOICES)
     assert reply.kind == "handoff"
 
 
@@ -761,7 +777,7 @@ def test_controls_with_an_outside_effect_are_never_sent(phone, label):
     ],
 )
 def test_controls_that_only_look_something_up_are_sent(phone, label):
-    assert not mobile_android_buttons.commits(screen(button(label)).elements[0])
+    assert not mobile_native_buttons.commits(screen(button(label)).elements[0])
     assert phone(quantity=None).sees(button(label), choose=[label]).kind == "command"
 
 
@@ -785,7 +801,7 @@ def test_controls_that_only_look_something_up_are_sent(phone, label):
 )
 def test_an_option_is_never_a_consent(label, allowed):
     chosen = screen(button(label, "선택 안 됨 · 재료 · 선택")).elements[0]
-    assert mobile_android_buttons.commits(chosen) is not allowed
+    assert mobile_native_buttons.commits(chosen) is not allowed
 
 
 @pytest.mark.parametrize(
@@ -801,22 +817,18 @@ def test_an_option_is_never_a_consent(label, allowed):
 )
 def test_the_rest_of_a_long_name_counts(label, context, blocked):
     target = screen(button(label, context)).elements[0]
-    assert mobile_android_buttons.commits(target) is blocked
+    assert mobile_native_buttons.commits(target) is blocked
 
 
-@pytest.mark.parametrize("options", [dict(platform="ios"), dict(app="web:shop.example")])
 @pytest.mark.parametrize("label", ["₩6,900 · Add to Cart", "6,900원 · 담기", "장바구니 1"])
-def test_other_screens_do_not_learn_new_cart_buttons(phone, options, label):
-    device = phone(**options)
-    device.run.offer.allowed_apps[0] = APP
+def test_web_does_not_learn_new_cart_buttons(phone, label):
+    device = phone(app="web:shop.example")
     reply = device.sees(text("수량 1개"), button(label), choose=[label])
     assert reply.kind == "handoff" and reply.message == mobile.STOP
 
 
-@pytest.mark.parametrize("options", [dict(platform="ios"), dict(app="web:shop.example")])
-def test_other_screens_keep_their_rules(phone, options):
-    device = phone(**options)
-    device.run.offer.allowed_apps[0] = APP
+def test_web_keeps_its_rules(phone):
+    device = phone(app="web:shop.example")
     reply = device.sees(button(SHOP), choose=[SHOP])
     assert reply.kind == "handoff" and reply.message == mobile.STOP
-    assert mobile_android.RULES not in device.asked[0][0] and len(device.asked) == 1
+    assert mobile_native.RULES not in device.asked[0][0] and len(device.asked) == 1

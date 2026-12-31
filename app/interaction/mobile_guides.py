@@ -5,33 +5,45 @@ from collections.abc import Collection, Iterator
 
 from app.contracts.mobile_use import Screen
 
-from . import mobile_android
-from .mobile_android_buttons import control
+from . import mobile_native
+from .mobile_native_buttons import control
 
 _ADDING = {"shopping/cart", "food/order", "shopping/review"}
 _SKILLS = _ADDING | {"shopping/compare", "search/lookup"}
+# 같은 서비스의 패키지명과 번들 ID만 연결한다. 명령과 화면 검증에는 원래 ID를 쓴다.
+_BAEMIN = {"android": "com.sampleapp", "ios": "com.jawebs.baedal"}
 _MINIMUM = re.compile(r"최소\s*주문|최소\s*금액|\bminimum order\b", re.I)
 _COUNTER = re.compile(r"\d+ items? in cart", re.I)
 _SEARCH = re.compile(r"검색|search\b", re.I)
 
 
 def app_guide(
-    screen: Screen, skill_id: str, blocked: Collection[str] = (), may_add: bool = True
+    screen: Screen,
+    skill_id: str,
+    blocked: Collection[str] = (),
+    may_add: bool = True,
+    *,
+    platform: str = "android",
 ) -> dict[str, str] | None:
     """현재 화면과 업무에 해당하는 설명 한 가지만 고른다."""
-    return next(candidates(screen, skill_id, blocked, may_add), None)
+    return next(candidates(screen, skill_id, blocked, may_add, platform=platform), None)
 
 
 def candidates(
-    screen: Screen, skill_id: str, blocked: Collection[str] = (), may_add: bool = True
+    screen: Screen,
+    skill_id: str,
+    blocked: Collection[str] = (),
+    may_add: bool = True,
+    *,
+    platform: str = "android",
 ) -> Iterator[dict[str, str]]:
     """현재 화면과 업무에 맞는 설명. 앞에 있을수록 이 화면에 더 구체적이다.
 
     blocked는 모델이 고를 수 없는 항목의 ID, may_add는 담기를 허락받았는지다."""
-    if screen.app_key != "com.sampleapp" or skill_id not in _SKILLS:
+    if screen.app_key != _BAEMIN.get(platform) or skill_id not in _SKILLS:
         return
 
-    if mobile_android.is_cart(screen):
+    if mobile_native.is_cart(screen):
         if skill_id == "shopping/compare":
             yield {
                 "id": "cart/price",
@@ -61,7 +73,7 @@ def candidates(
             "수량을 확인한다. 기존 상품만 보고 교체가 필요하다고 추정하지 않는다.",
         }
 
-    if mobile_android.required_options(screen):
+    if mobile_native.required_options(screen):
         yield {
             "id": "product/options",
             "hint": "필수 옵션은 묶음별 선택 상태를 구분한다. 아래에 내용이 더 있다면 보이지 않는 묶음도 "
