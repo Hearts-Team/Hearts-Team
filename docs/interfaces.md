@@ -864,7 +864,7 @@ ElevenLabs에 보내는 텍스트는 최종 답변의 문장으로 한정합니�
 
 ### 주변 장소 찾기
 
-서버에 `KAKAO_REST_API_KEY`가 있으면 `GET /config`의 `location_requests`가 true이고 `tools`에 `find_nearby_places`가 있습니다. 거리순으로 이름, 주소, 직선거리와 카카오맵 링크를 찾습니다. 평점과 영업시간은 없습니다. 규격은 [LocationRequest, LocationReply와 NearbyMap](../app/contracts/location.py)입니다.
+서버에 `KAKAO_REST_API_KEY`가 있으면 `GET /config`의 `location_requests`가 true이고 `tools`에 `find_nearby_places`가 있습니다. 거리순으로 이름, 주소, 직선거리와 카카오맵 링크를 찾습니다. 1km 안에 없으면 3km, 10km로 넓혀 찾고, 사용자가 거리를 말했으면 그 안에서만 찾습니다. 평점과 영업시간은 없습니다. 규격은 [LocationRequest, LocationReply와 NearbyMap](../app/contracts/location.py)입니다.
 
 1. 사용자가 앱에서 현재 위치 사용을 허용했으면 `POST /runs`에 `"location": true`를 넣습니다. 좌표는 넣지 않습니다. `location_requests`가 없는 서버는 이 필드를 422로 거절하므로 먼저 확인합니다.
 2. 사용자가 “강남역 근처 카페”처럼 장소를 말하면 기기 위치를 요청하지 않습니다. 장소가 없고 위치 사용을 허용했으면 SSE로 `location_request`를 보내고 실행 조회에도 같은 `request_id`와 `expires_at`을 표시합니다. 실행 상태는 `running`입니다.

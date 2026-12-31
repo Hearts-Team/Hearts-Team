@@ -16,6 +16,8 @@ from .web_search import PRIVATE, SECRET
 Point = tuple[float, float]  # 위도, 경도
 PLACE_LIMIT = 8
 MAP_LIMIT = 5
+# 가까운 곳에 하나도 없을 때만 다음 반경(m)으로 넓혀 찾는다.
+RADII = (1000, 3000, 10_000)
 EARTH_RADIUS = 6_371_000
 
 DESCRIPTION = "카페, 음식점, 약국처럼 특정 지점에서 가까운 장소를 거리순으로 찾습니다."
@@ -24,6 +26,8 @@ RULES = (
     "find_nearby_places를 사용하세요. query에는 '카페'처럼 업종이나 상호만 넣으세요. "
     "사용자가 말한 지역, 역, 건물은 near에 넣으세요. 집이나 회사처럼 주소를 알 수 없는 곳은 "
     "ask_user로 지역을 물으세요. 기억이나 일정에서 알게 된 집 주소를 넣지 마세요. "
+    "radius_m은 사용자가 거리를 말했을 때만 넣으세요. 넣지 않으면 1km 안에 없을 때 10km까지 넓혀 찾습니다. "
+    "결과의 radius_m이 1000보다 크면 가까운 곳에 없어 넓혀 찾았다고 밝히세요. "
     "distance_m은 기준 지점부터의 직선거리입니다. 도보 시간으로 바꾸지 마세요. "
     "평점, 영업 여부, 분위기는 결과에 없으므로 추측하지 마세요. "
     "개수를 말하지 않았으면 가까운 순서로 최대 5곳의 이름, 거리, 주소와 링크를 답하고 "
@@ -40,7 +44,12 @@ class _NearbyInput(BaseModel):
     near: str | None = Field(
         default=None, description="사용자가 말한 기준 장소. 예: 강남역. 말하지 않았으면 null"
     )
-    radius_m: int = Field(default=1000, ge=100, le=5000, description="기준 지점부터의 반경(m)")
+    radius_m: int | None = Field(
+        default=None,
+        ge=100,
+        le=10_000,
+        description="사용자가 말한 반경(m). 거리를 말하지 않았으면 null",
+    )
 
 
 def _public(text: str) -> bool:
@@ -51,6 +60,13 @@ def _meters(a: Point, b: Point) -> int:
     north = radians(b[0] - a[0])
     east = radians(b[1] - a[1]) * cos(radians((a[0] + b[0]) / 2))
     return round(EARTH_RADIUS * hypot(north, east) / 10) * 10
+
+
+def _wanted(query: str, places: list[kakao_local.Place]) -> list[kakao_local.Place]:
+    """상호로 찾으면 '가상모텔 주차장'처럼 딸린 주차장이 먼저 나올 수 있다."""
+    if "주차" in query:
+        return places
+    return [place for place in places if not place.category_name.endswith("주차장")]
 
 
 def _link(url: str) -> str:
@@ -117,7 +133,7 @@ def nearby_tool(
 
     @tool(args_schema=_NearbyInput, description=DESCRIPTION, response_format="content_and_artifact")
     async def find_nearby_places(
-        query: str, near: str | None = None, radius_m: int = 1000
+        query: str, near: str | None = None, radius_m: int | None = None
     ) -> tuple[str, ToolOutcome]:
         query, near = query.strip(), (near or "").strip()
         if not _public(query) or (near and not _public(near)):
@@ -145,9 +161,12 @@ def nearby_tool(
         elif (point := await here()) is None:
             return NO_LOCATION, ToolOutcome.FAILED
 
-        places = await kakao_local.search(query, point, radius_m)
-        if places is None:
-            return "장소 검색에 실패했습니다. 확인할 수 없습니다.", ToolOutcome.FAILED
+        for radius in (radius_m,) if radius_m else RADII:
+            places = await kakao_local.search(query, point, radius)
+            if places is None:
+                return "장소 검색에 실패했습니다. 확인할 수 없습니다.", ToolOutcome.FAILED
+            if places := _wanted(query, places):
+                break
         # 업체에는 줄인 좌표를 보냈으므로 거리와 순서는 원래 지점에서 다시 계산한다.
         ranked = sorted(
             ((_meters(point, (p.latitude, p.longitude)), p) for p in places), key=lambda x: x[0]
@@ -166,7 +185,7 @@ def nearby_tool(
         if found:
             found(Found(center=marker, places=_candidates(ranked[:PLACE_LIMIT])))
         text = json.dumps(
-            {"center": center, "radius_m": radius_m, "places": rows},
+            {"center": center, "radius_m": radius, "places": rows},
             ensure_ascii=False,
             separators=(",", ":"),
         )
