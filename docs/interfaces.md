@@ -589,7 +589,14 @@ Playground의 **전송 방식**은 기존 Agent Loop와 7c, Gateway 선택과 �
 - 웹 전용 `/runs/ws`에서 [hearts.v1](../app/websocket_v1/README.md)로 연결합니다. `hello` 뒤에 실행 ID와 구독 ID로 `subscribe`하면 새 화면의 현재 상태(`sync`)를 받고, 이후 `event`로 변경을 알립니다. 여러 변경이 알림 하나에 합쳐질 수 있습니다.
 - 알림을 받으면 같은 소유자의 `GET /runs/{run_id}/timeline?after=0`에서 현재 화면과 공개 추적을 함께 읽습니다. 이후 `after`에는 마지막으로 표시한 AgentEvent의 `sequence`를 넣습니다. 화면을 갱신한 뒤 보내는 `applied.seq`는 구독 안의 알림 번호입니다. 두 번호 모두 SSE의 `Last-Event-ID`와 구별합니다.
 - 같은 탭을 새로고침하면 저장된 실행 ID를 먼저 조회하고 새 구독으로 이어봅니다. 연결이나 동기화가 실패하면 화면에 알리고 동일한 실행의 SSE로 전환합니다. 실행이나 명령을 다시 보내지 않습니다. HTTP로 종료 결과를 이미 받았다면 마지막 추적을 최대 3초 기다린 뒤 결과를 표시합니다. 기존 루프와 7c의 서버 재시작 시 복구 범위는 각각 유지됩니다.
-- 개발자 API, 모바일, 음성, 통화와 예약 확인에는 이 구독을 추가하지 않습니다. 관리자는 `/admin` 접두사를 사용합니다. 공용 호스트는 [Nginx 예시](../deploy/playground.nginx.conf.example)의 `/runs/ws`와 `/admin/runs/ws` 두 전용 경로에서만 Upgrade를 전달해야 합니다. 앱 배포와 별도로 호스트 설정에 두 블록을 반영하고 `nginx -t` 성공 후 다시 읽습니다. 되돌릴 때는 두 블록을 제거하고 같은 절차를 따릅니다.
+- 웹·관리자 구독은 각각 `/runs/ws`와 `/admin/runs/ws`에서만 허용합니다. 앱의 API 키를 받지 않습니다. [Nginx 예시](../deploy/playground.nginx.conf.example)의 전용 경로만 Upgrade를 전달합니다. 호스트 설정을 별도로 반영하고 `nginx -t` 성공 후 다시 읽습니다.
+
+### Android 일반 채팅의 7b 수신
+
+1. [시험 계정](development.md#android-일반-채팅의-7b-구독)의 `GET /api/config`만 `android_7b: true`를 반환합니다. 일반 채팅을 기존 HTTP로 한 번 접수하고 실행 중인 `runtime=7a` 응답만 구독합니다. 음성·파일·기기 작업·예약 확인·위젯과 기존 앱은 그대로입니다.
+2. 앱은 같은 호스트의 `/api/runs/ws`에서 `hearts.v1`, `X-Hearts-Platform: android`, 원 실행의 `X-API-Key`로 연결합니다. 쿼리, 웹 세션, 명령 협상은 허용하지 않습니다. `hello`의 `android.timeline`을 확인하고 실행 ID와 새 구독 ID로 `subscribe`합니다.
+3. `sync`와 `event`마다 `GET /api/runs/{run_id}/timeline?after=0`에서 같은 키의 현재 화면(`view`), 검색·탐색 신호(`events`), 마지막 SSE 위치(`through`)를 받습니다. 다음 조회의 `after`는 반영한 `through`입니다. 화면 반영 후 `applied.seq`로 구독 알림 순번을 확인합니다. 첫 동기화 순번은 0입니다.
+4. 연결·동기화·조회 실패나 수신 지연 시 같은 실행의 SSE를 이어봅니다. `Last-Event-ID`는 마지막으로 반영한 `through`이며 구독 순번과 구분합니다. 브라우저 화면은 기존 HTTP 조회로 받습니다. 답변·승인·거절·취소는 기존 HTTP로만 보내고 연결 실패로 재제출하지 않습니다.
 
 ### 기존 실행
 

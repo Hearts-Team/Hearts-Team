@@ -1,11 +1,11 @@
-"""한 연결에서 한 웹 실행을 구독한다. 명령은 기능을 합의한 연결에서만 받는다."""
+"""한 연결에서 실행 하나를 구독한다. 명령은 기능을 합의한 웹 연결에서만 받는다."""
 
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager, suppress
 from uuid import UUID, uuid4
 
-from fastapi import HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, JsonValue
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -63,6 +63,43 @@ def _eligible(run: Run) -> bool:
         and not run.chat_only
         and run.voice_character is None
     )
+
+
+def _android_run(run: Run, key_id: UUID) -> bool:
+    return (
+        _eligible(run)
+        and run.queued
+        and not run.read_loop
+        and run.tool_read is None
+        and run.usage_key_id == key_id
+    )
+
+
+class AndroidTimeline(Timeline):
+    through: int
+
+
+async def android_timeline(
+    request: Request, run: CurrentRun, after: int = Query(0, ge=0)
+) -> AndroidTimeline:
+    """같은 시점의 화면과 Android가 표시하는 검색·탐색 신호만 반환한다. 위치는 SSE id다."""
+    if not request.state.android_7b or not _android_run(run, request.state.usage_key_id):
+        raise HTTPException(404, "조회할 실행이 없습니다.")
+    if run.submitting_answer:
+        raise HTTPException(503, "답변 저장을 확인하고 있습니다.")
+    events = []
+    for event in run.events.saved:
+        if event.sse_id <= after:
+            continue
+        data = event.data
+        if event.kind == "search":
+            events.append({"kind": "search", "search": data["search"]})
+        elif event.kind == "agent" and data.get("event_type") == "tool_started":
+            if data.get("tool_name") == "browser_use":
+                events.append({"kind": "browser_use"})
+            elif data.get("tool_name") == "web_search":
+                events.append({"kind": "web_search", "search": data.get("search")})
+    return AndroidTimeline(view=run.view(), events=events, through=run.events.last_sse_id)
 
 
 async def timeline(run: CurrentRun, after: int = Query(0, ge=0)) -> Timeline:
@@ -141,17 +178,21 @@ async def _watch(
     transport: WebSocketTransport,
     allowed: CheckAccess,
     sub: Subscribe,
-    commands: CommandBook,
+    commands: CommandBook | None,
     access: CommandAccess,
 ):
     run = socket.state.runs.get(UUID(sub.run_id))
-    if run is None or run.task.scope != socket.state.scope or not _eligible(run):
+    if run is None or run.task.scope != socket.state.scope:
+        raise HTTPException(404)
+    if not (_android_run(run, socket.state.usage_key_id) if commands is None else _eligible(run)):
         raise HTTPException(404)
 
     async def authorized():
         return await _authorized(socket, run, allowed)
 
     async def handle(command):
+        if commands is None:
+            raise InvalidMessage("unsupported_features")
         # 계정 삭제와 경합하지 않는다. ID 선점 뒤 실행 직전에도 권한을 확인한다.
         with access():
             if not await authorized():
@@ -273,7 +314,7 @@ async def _watch(
 
 
 async def follow_run(
-    socket: WebSocket, allowed: CheckAccess, commands: CommandBook, access: CommandAccess
+    socket: WebSocket, allowed: CheckAccess, commands: CommandBook | None, access: CommandAccess
 ) -> None:
     await socket.accept(subprotocol=PROTOCOL)
     transport = WebSocketTransport(socket, max_receive_bytes=4096)
@@ -282,8 +323,8 @@ async def follow_run(
             Hello(
                 type="hello",
                 connection_id=str(uuid4()),
-                features=["playground.timeline"],
-                feature_negotiation=True,
+                features=["android.timeline" if commands is None else "playground.timeline"],
+                feature_negotiation=commands is not None,
                 limits={"subscriptions": 1, "unapplied_per_run": WINDOW},
             )
         )
@@ -291,7 +332,7 @@ async def follow_run(
         async with asyncio.timeout(10):
             sub = await transport.receive()
             if isinstance(sub, ClientFeatures):
-                if sub.features != [FEATURE] or not await allowed():
+                if commands is None or sub.features != [FEATURE] or not await allowed():
                     raise InvalidMessage("unsupported_features")
                 grant = str(uuid4())
                 await transport.send(

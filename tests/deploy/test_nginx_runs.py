@@ -252,8 +252,19 @@ def test_deleting_an_uploaded_file_uses_the_api_key_group():
     assert not matching(f"/api/files/{RUN_ID}")
 
 
-def test_only_the_two_playground_sockets_forward_upgrade():
-    assert TEXT.count("proxy_set_header Upgrade") == 2
+def test_only_the_android_and_two_playground_sockets_forward_upgrade():
+    assert TEXT.count("proxy_set_header Upgrade") == 3
+    android = directives("location = /api/runs/ws {")
+    api = directives('location ~ "^/api/')
+    assert 'proxy_set_header Connection "";' not in android
+    assert android - (api - {'proxy_set_header Connection "";'}) == {
+        'if ($http_upgrade !~* "^websocket$") { return 404; }',
+        "if ($is_args) { return 404; }",
+        "proxy_set_header Upgrade $http_upgrade;",
+        'proxy_set_header Connection "upgrade";',
+    }
+    assert api - android == {'proxy_set_header Connection "";'}
+    assert matching(f"/api/runs/{RUN_ID}/timeline") == matching("/api/config")
     assert "proxy_http_version 1.1;" in TEXT
     for prefix in ("", "/admin"):
         block = TEXT.split(f"location = {prefix}/runs/ws {{", 1)[1].split("\n    }", 1)[0]

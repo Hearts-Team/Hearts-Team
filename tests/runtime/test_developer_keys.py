@@ -294,6 +294,8 @@ def test_public_schema_only_describes_developer_routes(client, proxy):
     ):
         assert model in schemas and key in view and key not in schemas["StartRun"]["properties"]
     public = doc["paths"]
+    assert "/api/runs/ws" not in public
+    assert "/api/runs/{run_id}/timeline" not in public
     assert "clarification" in view and "ClarificationPreview" in schemas
     assert "post" in public["/api/runs/{run_id}/answer"]
     assert "503" in public["/api/runs/{run_id}/answer"]["post"]["responses"]

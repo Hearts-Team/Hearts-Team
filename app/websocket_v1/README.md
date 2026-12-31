@@ -1,6 +1,6 @@
 # hearts.v1 메시지 검증
 
-앱과 서버가 주고받는 WebSocket 텍스트 한 건을 연결 없이 검사한다. [Playground 7b](../../docs/interfaces.md#playground에서-실시간-수신-고르기)는 이 규격 중 실행 구독과 선택한 양방향 명령을 지원한다. 나머지 메시지는 개발용 예시로, HTTP·SSE 경로와 앱은 그대로 동작한다.
+앱과 서버가 주고받는 WebSocket 텍스트 한 건을 연결 없이 검사한다. [Playground 7b](../../docs/interfaces.md#playground에서-실시간-수신-고르기)는 실행 구독과 선택한 양방향 명령을 지원한다. [Android 7b](../../docs/interfaces.md#android-일반-채팅의-7b-수신)는 지정 사용자에 한해 `/api/runs/ws`에서 구독만 지원한다. 나머지 메시지는 개발용 예시다.
 
 ## 앱 연동에 쓰는 파일
 

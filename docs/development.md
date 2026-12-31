@@ -390,6 +390,12 @@ uv run --locked python -m tools.phone_lab up --scripted
 3. 이전 한 계정으로 되돌리려면 기존 UUID와 정책을 유지하고 `HEARTS_ANDROID_7A_ALL=0`으로 API를 교체합니다. 완전히 끌 때는 계정별 설정도 비웁니다. 이미 접수한 실행과 저장된 질문·승인은 최초 배정을 유지합니다. 처리 중 API가 종료된 요청은 처리 여부를 확인하기 전에 다시 보내지 않습니다.
 
 
+#### Android 일반 채팅의 7b 구독
+
+[7a 대상](#android-채팅의-7a-배정) 중 한 계정의 API `user_id` UUID를 `HEARTS_ANDROID_7B_USER_ID`에 지정합니다. 기본값은 빈 문자열입니다. 7a·7c 전체 설정으로 7b를 넓힐 수 없습니다. [Nginx 예시](../deploy/playground.nginx.conf.example)의 `/api/runs/ws` 전용 위치를 호스트에 별도로 반영하고 구문 검사 후 다시 읽습니다. API 배포와 [7b 수신](interfaces.md#android-일반-채팅의-7b-수신)을 지원하는 Android 앱이 모두 필요합니다.
+
+시험 계정과 다른 계정에서 각각 일반 텍스트를 보냅니다. 시험 계정에서만 연결 101과 같은 실행의 화면 조회를 확인합니다. 연결을 끊으면 같은 실행의 SSE로 이어지고 생성·답변·승인·도구 실행이 늘지 않아야 합니다. 되돌릴 때는 UUID를 비운 후 API를 재배포합니다. 앱에서 설정을 다시 읽으면 SSE로 시작합니다. 이전 설정으로 접속을 시도해도 소켓이 거절되면 SSE로 돌아갑니다.
+
 #### Android 일반 채팅의 7c 조회 판단
 
 기존 Agent Loop의 조회 판단만 바꿉니다. [7a 배정](#android-채팅의-7a-배정)을 받은 인증된 Android 일반 채팅에만 적용하며 모델 선택과 승인 절차는 그대로입니다.
