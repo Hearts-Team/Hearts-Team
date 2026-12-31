@@ -38,6 +38,7 @@ docker compose up --build api
 
 - [모듈 경계와 면접 일정 변경 예시](docs/architecture.md)
 - [새 도구 만들기 · 공통 Tool 실행 프레임워크](docs/tool-framework.md)
+- [Iris 관리자 접속과 배포](docs/dashboard-access.md) · [경로와 단계별 병목](docs/dashboard-records.md) · [AWS 지표와 진단 이벤트](docs/dashboard-aws.md)
 - [내 활동 조회·삭제와 개발자 진단 로그](docs/run-logging.md) · [개선용 사용 기록 찾기](docs/run-logging.md#개선용-사용-기록) · [키별 모델 사용량](docs/run-logging.md#키별-모델-사용량)
 - [모바일 탐색 v1 · 서버 설정과 앱 연동 예시](docs/mobile-use.md) · [Android 배민 담기 목표](docs/intent/android-mobile-use.md)와 [명세](docs/spec/SPEC-android-mobile-use.md)
 - [Iris와 실시간으로 말하면서 일 맡기기 명세](docs/spec/SPEC-live-voice.md) — [Android 로컬 QA에서 대화만 시험하기](tools/phone_lab/README.md#실시간-음성-대화)

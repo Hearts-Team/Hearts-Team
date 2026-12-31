@@ -1,0 +1,608 @@
+import {
+  esc,
+  num,
+  ms,
+  date,
+  stages,
+  routes,
+  verdicts,
+  statuses,
+  causes,
+  dimensions,
+  label,
+  options,
+  table,
+  stageOf,
+} from "./shared.js";
+import { overview, heatmap, serverSummary } from "./analysis.js";
+import { traceBody, initialEvent } from "./trace.js";
+import { cloud } from "./cloud.js";
+import { operations } from "./operations.js";
+const $ = (s) => document.querySelector(s);
+const adminHome =
+  location.hostname === "admin.heyiris.xyz" &&
+  location.protocol === "https:" &&
+  ["/", "/index.html"].includes(location.pathname);
+const pages = {
+  overview: ["전체 흐름", "M12 8v4m-7 4v-4h14v4M9 3h6v5H9zM2 16h6v5H2zm14 0h6v5h-6z"],
+  records: ["실행 기록", "M5 2h10l4 4v16H5zM9 8h3m-3 4h6m-6 4h6"],
+  matrix: ["업무별 분석", "M3 3h7v7H3zm11 0h7v7h-7zM3 14h7v7H3zm11 0h7v7h-7z"],
+  catalog: ["모델과 도구", "m12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5"],
+  reports: ["답변 신고", "M4 22V4c5-5 10 5 16 0v10c-6 5-10-5-16 0"],
+  performance: ["단계별 시간", "M21 12a9 9 0 1 1-9-9 9 9 0 0 1 9 9M12 7v5l4 2"],
+  cost: ["모델 비용", "M3 6a9 4 0 0 0 18 0 9 4 0 0 0-18 0m0 0v12a9 4 0 0 0 18 0V6M3 12c0 5 18 5 18 0"],
+  tools: ["도구와 승인", "m12 2 8 3v7q0 6-8 10-8-4-8-10V5zM8 12l3 3 5-6"],
+  changes: [
+    "배포 비교",
+    "M6 3v12m0 0a3 3 0 1 1 0 6 3 3 0 0 1 0-6m12-6a3 3 0 1 1 0-6 3 3 0 0 1 0 6c0 6-10 3-10 7",
+  ],
+  aws: ["AWS CloudWatch", "M6 18a4.5 4.5 0 0 1-1-9 7 7 0 0 1 13 1 4 4 0 0 1 0 8z"],
+};
+function icon(path) {
+  return `<svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" fill="none"><path d="${path}"/></svg>`;
+}
+function brand() {
+  const patterns = [
+    "11111 00000 00100 00000",
+    "00100 00000 00000 00000",
+    "00100 10111 11100 01111",
+    "00100 11000 00100 10000",
+    "00100 10000 00100 01110",
+    "00100 10000 00100 00001",
+    "11111 10000 11111 11110",
+  ];
+  return `<svg viewBox="0 0 92 28" width="92" height="28" fill="currentColor" aria-hidden="true">${patterns.map((line, y) => [...line].map((v, x) => (v === "1" ? `<circle cx="${x * 4 + 2}" cy="${y * 4 + 2}" r="1.72"/>` : "")).join("")).join("")}</svg>`;
+}
+const signals = {
+  failed: "단계 실패",
+  retry: "재시도",
+  refused: "거절",
+  repeated: "행동 반복",
+  missing_end: "종료 미확인",
+};
+const filterNames = {
+  route: "경로",
+  status: "서버 상태",
+  verdict: "목표 검토",
+  stage: "관측 단계",
+  first_mismatch: "첫 이탈",
+  signal: "이상 신호",
+  min_ms: "이벤트 최소 시간(ms)",
+  ...Object.fromEntries(Object.values(dimensions).map(([name, k]) => [k, name])),
+};
+const maps = {
+  route: routes,
+  status: statuses,
+  verdict: verdicts,
+  stage: stages,
+  first_mismatch: stages,
+  cause: causes,
+  signal: signals,
+};
+const pageFromURL = () =>
+  Object.hasOwn(pages, location.hash.slice(1)) ? location.hash.slice(1) : "overview";
+const state = {
+  page: pageFromURL(),
+  days: 7,
+  filters: {},
+  offset: 0,
+  mode: "statuses",
+  axis: "skills",
+  rate: false,
+  cloud: { hours: 6, runId: "", errorsOnly: false },
+};
+let generation = 0,
+  controller,
+  current,
+  team,
+  trace,
+  rawSearch;
+const main = $("#content"),
+  modal = $("dialog"),
+  detail = $("#detail");
+const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
+const loading = '<p class="empty" role="status">불러오는 중…</p>';
+function errMessage(error) {
+  return (
+    {
+      401: "다시 로그인해 주세요.",
+      403: "관리자 권한이 필요합니다.",
+      404: "기록이 없거나 보관 기한이 지났습니다. 서버 경로도 확인해 주세요.",
+      422: "조회 조건과 ID 형식을 확인해 주세요.",
+      429: "조회 요청이 많습니다. 잠시 후 새로고침해 주세요.",
+      503: "서버에서 조회하지 못했습니다. 조회 기간을 줄이거나 기록 저장 설정을 확인해 주세요.",
+    }[error.status] || "서버에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요."
+  );
+}
+async function api(path, params, body, signal) {
+  if (!adminHome) throw new Error("잘못된 관리자 경로");
+  const search = new URLSearchParams(params ?? {});
+  const res = await fetch("/admin/" + path + (search.size ? "?" + search : ""), {
+    mode: "same-origin",
+    credentials: "same-origin",
+    cache: "no-store",
+    redirect: "error",
+    signal,
+    ...(body
+      ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
+      : {}),
+  });
+  if (!res.ok) throw Object.assign(new Error(), { status: res.status });
+  return res.status === 204 ? null : res.json();
+}
+function filterBar(d) {
+  const keys = Object.entries(state.filters);
+  const buckets = { ...maps };
+  for (const [axis, [, key]] of Object.entries(dimensions)) {
+    buckets[key] = Object.fromEntries(
+      (d.dimensions[axis] || []).map((row) => [
+        row.name,
+        key === "cause" ? causes[row.name] || row.name : row.name,
+      ]),
+    );
+  }
+  buckets.status = {
+    ...statuses,
+    ...Object.fromEntries(Object.keys(d.statuses).map((k) => [k, statuses[k] || k])),
+  };
+  return `<div class="filters">
+    <details id="filter-box"><summary>${icon("M4 6h16M7 12h10m-7 6h4")} 필터${keys.length ? " " + keys.length : ""}</summary>
+      <form id="filters" class="tools">${Object.entries(filterNames)
+        .map(([k, v]) => {
+          const selected = state.filters[k];
+          if (k === "min_ms")
+            return `<label>${v}<input name="min_ms" type="number" value="${esc(selected || "")}" min="0" step="any"></label>`;
+          const items = { ...buckets[k] };
+          if (selected && !Object.hasOwn(items, selected)) items[selected] = selected;
+          return `<label>${v}<select name="${k}">${options(items, selected, "전체")}</select></label>`;
+        })
+        .join("")}<button class="primary">적용</button><button type="button" data-reset>초기화</button></form>
+    </details>
+    <div class="applied">${keys.map(([key, val]) => `<button data-off="${key}">${filterNames[key]} · ${key === "min_ms" ? num(+val) : label(maps[key] || {}, val)} ×</button>`).join("")}${keys.length ? '<button data-reset class="text">모두 해제</button>' : ""}</div>
+    ${!keys.length ? "<small>동의한 실행 기준 · 한국 시간</small>" : ""}
+    </div>`;
+}
+function runList(d) {
+  const count = d.examples.length;
+  const search = `<details class="search-box"><summary>실행 ID · 요청 원문 · 파일 찾기</summary>
+    <form id="search" class="tools" autocomplete="off"><select name="field" aria-label="검색 범위">${options({ run_id: "실행 ID", text: "기록 본문", request_key: "요청 키", file_id: "파일 ID" })}</select>
+    <input type="search" spellcheck="false" name="value" maxlength="200" required placeholder="검색어 또는 UUID" aria-label="검색어"><button>찾기</button></form>
+    <small>원문 검색은 위 필터와 독립적으로 조회 기간 내 최대 50건을 찾습니다. 실행 ID는 전체 보관 기간에서 찾습니다. 검색과 열람 이력이 남습니다.</small>
+    <div id="matches"></div></details>`;
+  return `${search}<div class="row"><h2>실행 ${num(d.runs)}건</h2><small>최근 순 · 상세를 열면 원문을 조회합니다.</small></div>
+    <div class="signals">${Object.entries(signals)
+      .map(
+        ([k, name]) =>
+          `<button class="text" data-pick="signal" data-value="${k}">${name} ${num(d.signals?.[k])}</button>`,
+      )
+      .join("")}</div>
+    ${
+      count
+        ? table(
+            [
+              "시작 시각",
+              "실행 ID",
+              "경로",
+              "서버 상태",
+              "목표 검토",
+              "첫 이탈",
+              "이벤트",
+              "소요 시간",
+              "배포",
+            ],
+            d.examples
+              .map(
+                (a) => `<tr>
+      <th><button class="text" data-trace="${esc(a.run_id)}">${date(a.started_at)}</button></th>
+      <td><button class="plain mono" data-trace="${esc(a.run_id)}" title="${esc(a.run_id)}">${esc(a.run_id.slice(-8))}</button></td>
+      <td>${label(routes, a.route)}</td><td class="${a.status === "failed" ? "bad" : ""}">${label(statuses, a.status)}</td><td class="${a.verdict === "missed" ? "bad" : ""}">${label(verdicts, a.verdict)}</td>
+      <td>${label(stages, a.first_mismatch)}</td><td>${num(a.events)}</td><td>${ms(a.elapsed_ms)}</td><td class="mono">${esc(a.release?.slice(0, 10))}</td></tr>`,
+              )
+              .join(""),
+            "runs",
+          )
+        : '<p class="empty">조회된 실행이 없습니다.</p>'
+    }
+    <div class="pager"><button data-move="-1" ${state.offset ? "" : "disabled"}>이전</button> ${count ? num(state.offset + 1) + "–" + num(state.offset + count) : "0"} / ${num(d.runs)} <button data-move="1" ${state.offset + count < d.runs ? "" : "disabled"}>다음</button></div>`;
+}
+function catalog(d) {
+  return `<p class="muted">각 항목을 누르면 조건에 맞는 실행을 확인할 수 있습니다. 실행 수 기준 상위 100개까지 표시합니다.</p>
+    <div class="catalog">${Object.entries(dimensions)
+      .map(([axis, [title, key]]) => {
+        const rows = d.dimensions[axis] || [];
+        const top = rows[0]?.runs || 1;
+        return `<section><h2>${title}</h2>${
+          rows.length
+            ? `<div class="long">${rows
+                .map(
+                  (r) => `<button class="catalog-line" data-pick="${key}" data-value="${esc(r.name)}">
+        <span>${key === "cause" ? label(causes, r.name) : esc(r.name)}</span><meter min="0" max="${top}" value="${r.runs}"></meter><span>${num(r.runs)}건</span></button>`,
+                )
+                .join("")}</div>`
+            : '<p class="muted">기록 없음</p>'
+        }</section>`;
+      })
+      .join("")}</div>`;
+}
+function reports(data) {
+  return `<p class="muted">최근 30일에 접수된 미처리 신고 중 오래된 순으로 최대 50건을 표시합니다.</p>
+    ${
+      data
+        .map(
+          (
+            a,
+          ) => `<details><summary>${date(a.created_at)} · ${label({ inaccurate: "부정확한 답변", unsafe: "위험한 내용", privacy: "개인정보", offensive: "불쾌한 내용", other: "기타" }, a.reason)}</summary>
+    <h3>신고된 답변</h3><pre>${esc(a.answer)}</pre><h3>신고 내용</h3><pre>${esc(a.details || "상세 내용 없음")}</pre></details>`,
+        )
+        .join("") || '<p class="empty">미처리 신고가 없습니다.</p>'
+    }`;
+}
+function paint() {
+  const { page, mode, axis, rate } = state;
+  const render = {
+    overview: () => overview(current, mode),
+    records: () => runList(current),
+    matrix: () => heatmap(current, axis, rate),
+    catalog: () => catalog(current),
+  };
+  if (page === "overview") {
+    const all = serverSummary(team.value, team.reason && errMessage(team.reason), !current?.runs);
+    const filtered = !!Object.keys(state.filters).length;
+    const heading =
+      '<div class="row record-heading"><h2>상세 실행 흐름</h2><small>기록에 동의한 실행만 표시 · 필터는 이 영역에만 적용</small></div>';
+    const message = !current
+      ? `상세 조회 실패 · ${esc(errMessage(team.recordError))} <button data-retry>다시 조회</button>`
+      : filtered
+        ? "이 조건에 맞는 실행이 없습니다. <button data-reset>필터 해제</button>"
+        : `최근 ${state.days}일간 상세 기록 0건 · 기록에 동의한 뒤 시작한 실행부터 경로와 단계별 로그가 표시됩니다.`;
+    main.innerHTML =
+      all +
+      heading +
+      (current && (current.runs || filtered) ? filterBar(current) : "") +
+      (current?.runs ? render.overview() : `<p class="server-note" role="status">${message}</p>`);
+    return;
+  }
+  main.innerHTML = filterBar(current) + render[page]();
+}
+async function load() {
+  const request = ++generation,
+    { page, days } = state;
+  controller?.abort();
+  controller = new AbortController();
+  const { signal } = controller;
+  current = undefined;
+  rawSearch?.abort();
+  $("h1").textContent = pages[page][0];
+  document.title = `${pages[page][0]} · Iris`;
+  $("#days").hidden = ["aws", "reports"].includes(page);
+  document
+    .querySelectorAll("nav a")
+    .forEach((a) => a.setAttribute("aria-current", a.hash === "#" + page ? "page" : "false"));
+  main.innerHTML = loading;
+  try {
+    let html;
+    if (["overview", "matrix", "records", "catalog"].includes(page)) {
+      const filters = {
+        days,
+        ...state.filters,
+        offset: page === "records" ? state.offset : 0,
+        limit: page === "records" ? 50 : 1,
+      };
+      if (page === "overview") {
+        const [records, metrics] = await Promise.allSettled([
+          api("runs/dashboard", filters, null, signal),
+          api("runs/metrics", { days }, null, signal),
+        ]);
+        if (request !== generation) return;
+        current = records.value;
+        team = { ...metrics, recordError: records.reason };
+        return paint();
+      }
+      const data = await api("runs/dashboard", filters, null, signal);
+      if (request !== generation) return;
+      current = data;
+      if (page === "records" && !data.examples.length && state.offset) {
+        state.offset = 0;
+        return load();
+      }
+      return paint();
+    } else if (page === "reports") {
+      html = reports(await api("developer/answer-reports", {}, null, signal));
+    } else if (page === "aws") {
+      const { hours, runId, errorsOnly } = state.cloud;
+      const data = await api(
+        "runs/dashboard/aws",
+        { hours, ...(runId ? { run_id: runId } : {}), errors_only: errorsOnly },
+        null,
+        signal,
+      );
+      html = cloud(data, state.cloud);
+    } else {
+      const [report, usage] = await Promise.allSettled([
+        api("runs/metrics", { days }, null, signal),
+        page === "cost" ? api("runs/dashboard/usage", { days }, null, signal) : null,
+      ]);
+      if (signal.aborted) return;
+      html = operations(page, report.value, usage.value, {
+        days,
+        reportError: report.status === "rejected" ? errMessage(report.reason) : null,
+        usageError: usage.status === "rejected" ? errMessage(usage.reason) : null,
+      });
+    }
+    if (request === generation) main.innerHTML = html;
+  } catch (err) {
+    if (request !== generation) return;
+    const reset =
+      err.status === 422 && Object.keys(state.filters).length
+        ? "<button data-reset>조건 초기화</button>"
+        : "";
+    main.innerHTML =
+      page === "aws"
+        ? cloud(null, { ...state.cloud, error: errMessage(err) })
+        : `<div class="empty" role="alert">${errMessage(err)} ${reset}<button data-retry>다시 조회</button></div>`;
+  }
+}
+function go(page) {
+  if (state.page === page) return load();
+  location.hash = page;
+}
+function navigate() {
+  if (modal.open) modal.close();
+  state.page = pageFromURL();
+  window.scrollTo(0, 0);
+  load();
+}
+function setTrace(index, scope = "", query = "") {
+  const data = trace;
+  const draft = $("#note")?.elements.text.value;
+  const review = $("#review") && Object.fromEntries(new FormData($("#review")));
+  data.index = index;
+  $("#trace-body").innerHTML = traceBody(data.id, data.rows, index, query, scope);
+  if (draft) $("#note").elements.text.value = draft;
+  if (review) {
+    for (const [k, v] of Object.entries(review)) $("#review").elements[k].value = v;
+    for (const k of ["first_mismatch", "cause"])
+      $("#review").elements[k].disabled = review.verdict !== "missed";
+  }
+  const list = $(".events"),
+    selected = $(".events [aria-pressed=true]");
+  if (list && selected) list.scrollTop = selected.offsetTop - list.clientHeight / 2;
+}
+async function openTrace(id) {
+  if (!uuid.test(id)) return;
+  trace?.abort.abort();
+  const t = (trace = { id, rows: [], abort: new AbortController() });
+  detail.innerHTML = `<div class="row trace-title"><div><h2 id="trace-title">실행 상세</h2><small class="mono">${esc(id)}</small></div><button data-close>닫기 ×</button></div>
+    <div id="notice" role="status"></div><div id="trace-body">${loading}</div>`;
+  if (!modal.open) modal.showModal();
+  modal.scrollTop = 0;
+  try {
+    const data = await api("runs/records/" + id, null, null, t.abort.signal);
+    if (trace !== t) return;
+    if (!data?.length) throw Object.assign(new Error(), { status: 404 });
+    t.rows = data;
+    const f = state.filters;
+    const slow =
+      state.page === "records" && f.min_ms
+        ? data.findIndex((row) => (!f.stage || stageOf(row) === f.stage) && row.data.duration_ms >= +f.min_ms)
+        : -1;
+    setTrace(slow >= 0 ? slow : initialEvent(data));
+  } catch (e) {
+    if (trace === t)
+      $("#trace-body").innerHTML =
+        `<p class="empty">${state.page === "aws" && e.status === 404 ? "이 ID에 연결된 개선용 기록이 없습니다. 진단 로그와 동의한 실행 기록은 수집 범위가 다릅니다." : errMessage(e)}</p>`;
+  }
+}
+async function save(form) {
+  const t = trace,
+    kind = form.id,
+    payload = Object.fromEntries(new FormData(form));
+  if (kind === "review") {
+    payload.first_mismatch = payload.first_mismatch || null;
+    payload.cause = payload.cause || null;
+  }
+  if (kind === "note" && !payload.text.trim()) return;
+  if (t.busy) return;
+  t.busy = true;
+  const btn = form.querySelector("button");
+  btn.disabled = true;
+  const notice = $("#notice");
+  try {
+    await api("runs/records/" + t.id + "/" + kind, null, payload);
+    if (current) load();
+    if (t !== trace) return;
+    if (kind === "note") form.reset();
+    notice.textContent = "저장했습니다.";
+    try {
+      const rows = await api("runs/records/" + t.id, null, null, t.abort.signal);
+      if (t !== trace) return;
+      if (!rows?.length) throw Object.assign(new Error(), { status: 404 });
+      t.rows = rows;
+      setTrace(t.index);
+    } catch (e) {
+      notice.textContent = "저장했지만 기록을 새로 불러오지 못했습니다. " + errMessage(e);
+    }
+  } catch (e) {
+    notice.textContent = errMessage(e);
+  } finally {
+    t.busy = false;
+    btn.disabled = false;
+  }
+}
+async function search(form) {
+  const field = form.elements.field.value,
+    val = form.elements.value.value.trim();
+  const target = $("#matches");
+  if (field !== "text" && !uuid.test(val)) {
+    target.textContent = "UUID 형식의 ID를 입력해 주세요.";
+    return;
+  }
+  if (!val) return;
+  if (field === "run_id") return openTrace(val);
+  rawSearch?.abort();
+  const ctrl = (rawSearch = new AbortController());
+  const params = { days: state.days, [field]: val, limit: 50 };
+  target.innerHTML = loading;
+  try {
+    const rows = await api("runs/records/search", null, params, ctrl.signal);
+    if (ctrl.signal.aborted) return;
+    target.innerHTML = rows.length
+      ? table(
+          ["시작 시각", "요청", "서버 상태", "도구"],
+          rows
+            .map(
+              (
+                a,
+              ) => `<tr><th><button class="text" data-trace="${esc(a.run_id)}">${date(a.started_at)}</button></th>
+      <td>${esc(a.request?.slice(0, 80))}</td><td>${label(statuses, a.status)}</td><td>${esc(a.tools?.join(", "))}</td></tr>`,
+            )
+            .join(""),
+        )
+      : '<p class="muted">검색 결과가 없습니다.</p>';
+  } catch (e) {
+    if (!ctrl.signal.aborted) target.textContent = errMessage(e);
+  }
+}
+function filter(f, page = state.page) {
+  state.offset = 0;
+  state.filters = Object.fromEntries(Object.entries(f).filter(([, v]) => v));
+  go(page);
+}
+async function related(key) {
+  const target = $("#related"),
+    params = { days: 30, request_key: key, limit: 50 };
+  target.innerHTML = loading;
+  try {
+    const result = await api("runs/records/search", null, params, trace.abort.signal);
+    target.innerHTML =
+      '<p class="muted">요청 키가 같은 다른 실행 · 최근 30일, 최대 50건 중</p>' +
+      (result
+        .filter((r) => r.run_id !== trace.id)
+        .map(
+          (r) =>
+            `<button data-trace="${esc(r.run_id)}">${date(r.started_at)} · ${esc(r.features?.join(", "))}</button>`,
+        )
+        .join(" ") || "<p>다른 실행이 없습니다.</p>");
+  } catch (e) {
+    target.textContent = errMessage(e);
+  }
+}
+function click(e) {
+  const btn = e.target.closest("button,[data-field],[data-route],[data-reset]");
+  if (!btn || btn.disabled) return;
+  const a = btn.dataset;
+  if ("close" in a) return modal.close();
+  if (a.trace) return openTrace(a.trace);
+  if ("retry" in a) return load();
+  if (a.service) {
+    const scope = btn.closest(".ops");
+    const heading = Array.from(scope.querySelectorAll("[data-region]")).find(
+      (h) => h.dataset.region === a.service,
+    );
+    return heading?.scrollIntoView({ block: "start" });
+  }
+  if ("logList" in a) return $("#log-list")?.scrollIntoView();
+  if (a.related && uuid.test(a.related)) return related(a.related);
+  if (a.cloud) {
+    state.cloud = { hours: 24, runId: a.cloud, errorsOnly: false };
+    modal.close();
+    return go("aws");
+  }
+  if (a.event) {
+    const outside = !btn.closest(".events");
+    return setTrace(
+      +a.event,
+      outside ? "" : $("#event-scope").value,
+      outside ? "" : $("#event-search").value,
+    );
+  }
+  if (a.page) return go(a.page);
+  if ("reset" in a) return filter({});
+  if (a.off) return filter({ ...state.filters, [a.off]: "" });
+  if (a.move) {
+    state.offset = Math.max(0, state.offset + Number(a.move) * 50);
+    window.scrollTo(0, 0);
+    return load();
+  }
+  if (a.mode) {
+    state.mode = a.mode;
+    return paint();
+  }
+  if (a.rate) {
+    state.rate = a.rate === "1";
+    return paint();
+  }
+  const f = { ...state.filters };
+  if (a.route) f.route = a.route;
+  if (a.field) f[a.field] = a.value;
+  if (a.pick) {
+    f[a.pick] = a.value;
+    if (a.signal) f.signal = a.signal;
+    if (a.time) f.min_ms = a.time;
+    if (a.first) f.first_mismatch = a.first;
+    return filter(f, "records");
+  }
+  if (a.route || a.field) return filter(f);
+}
+document.addEventListener("click", click);
+document.addEventListener("keydown", (e) => {
+  if (["Enter", " "].includes(e.key) && e.target.matches("g.node")) {
+    e.preventDefault();
+    e.target.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  }
+});
+document.addEventListener("change", (e) => {
+  const el = e.target;
+  if (el.id === "days") {
+    state.days = Number(el.value);
+    state.offset = 0;
+    load();
+  }
+  if (el.id === "axis") {
+    state.axis = el.value;
+    paint();
+  }
+  if (el.id === "event-scope") setTrace(trace.index, el.value, $("#event-search").value);
+  if (el.form?.id === "review" && el.name === "verdict") {
+    for (const name of ["first_mismatch", "cause"]) el.form.elements[name].disabled = el.value !== "missed";
+  }
+});
+document.addEventListener("input", (e) => {
+  const el = e.target;
+  if (el.id === "event-search" && !e.isComposing) {
+    const pos = el.selectionStart;
+    setTrace(trace.index, $("#event-scope").value, el.value);
+    $("#event-search").focus({ preventScroll: true });
+    $("#event-search").setSelectionRange(pos, pos);
+  }
+});
+document.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const form = e.target;
+  const fields = Object.fromEntries(new FormData(form));
+  if (form.id === "search") return search(form);
+  if (form.id === "review" || form.id === "note") return save(form);
+  if (form.id === "filters") return filter(fields);
+  if (form.id === "cloud-filter") {
+    state.cloud = { hours: +fields.hours, runId: fields.run_id.trim(), errorsOnly: !!fields.errors_only };
+    load();
+  }
+});
+modal.addEventListener("close", () => {
+  trace?.abort.abort();
+  trace = undefined;
+  detail.replaceChildren();
+});
+window.addEventListener("hashchange", navigate);
+$(".brand").innerHTML = brand();
+$("nav").innerHTML = Object.entries(pages)
+  .map(
+    ([key, [title, path]]) =>
+      (key === "performance" ? '<div class="group">서버 운영</div>' : "") +
+      `<a href="#${key}">${icon(path)} ${title}</a>`,
+  )
+  .join("");
+if (adminHome) $("footer").innerHTML = '<a href="/cdn-cgi/access/logout">로그아웃</a>';
+$("#refresh").innerHTML = icon("M20 11a8 8 0 1 0-1 5M20 4v7h-7");
+$("#refresh").onclick = load;
+navigate();
