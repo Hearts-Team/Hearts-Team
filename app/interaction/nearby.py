@@ -78,23 +78,27 @@ class Found(BaseModel):
 
     center: MapPoint | None
     places: list[MapPlace]
+    # 이름으로 고른 장소는 답변에서 다르게 불러도 모두 보여 준다.
+    chosen: bool = False
 
     def merged(self, later: "Found") -> "Found":
-        """같은 기준으로 여러 업종을 찾으면 한 지도에 모으고, 기준이 바뀌면 나중 것만 쓴다."""
-        if self.center != later.center:
+        """같은 기준으로 여러 번 찾으면 한 지도에 모으고, 기준이나 찾는 방법이 바뀌면 나중 것만 쓴다."""
+        if (self.center, self.chosen) != (later.center, later.chosen):
             return later
         known = {place.url for place in self.places}
         return Found(
-            center=self.center, places=self.places + [p for p in later.places if p.url not in known]
+            center=self.center,
+            places=self.places + [p for p in later.places if p.url not in known],
+            chosen=self.chosen,
         )
 
     def shown(self, answer: str) -> NearbyMap | None:
-        named = [place for place in self.places if place.name in answer]
+        named = [place for place in self.places if self.chosen or place.name in answer]
         places = (named or self.places)[:MAP_LIMIT]
         return NearbyMap(center=self.center, places=tuple(places)) if places else None
 
 
-def _candidates(ranked: list[tuple[int, kakao_local.Place]]) -> list[MapPlace]:
+def _candidates(ranked: list[tuple[int | None, kakao_local.Place]]) -> list[MapPlace]:
     places = []
     for distance, place in ranked:
         try:

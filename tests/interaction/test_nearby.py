@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import time
 from datetime import timedelta
 from unittest.mock import AsyncMock
@@ -266,7 +267,9 @@ def test_location_is_requested_once_and_leaves_no_trace(client, send, monkeypatc
     assert client.post(path + "/location", json=body).status_code == 409
     events = client.get(path + "/events").text
     assert events.count("event: location_request\n") == 1
-    for shown in (events, str(model.calls), json.dumps(result)):
+    # 실행 시각의 초가 좌표와 같은 숫자일 수 있어 시각은 빼고 본다.
+    timeless = re.sub(r"\d{4}-\d\d-\d\dT[\d:.]+", "", events)
+    for shown in (timeless, str(model.calls), json.dumps(result)):
         assert "37.12" not in shown and "127.65" not in shown
     assert nearby.HERE_RULES in str(model.calls)
 
