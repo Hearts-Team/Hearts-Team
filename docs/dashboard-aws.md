@@ -53,8 +53,12 @@ EC2의 인스턴스 역할을 쓰는 경우 API 컨테이너가 IMDSv2에 접근
 `GET /admin/runs/dashboard/aws?hours=6&errors_only=true`는 최근 6시간의 리소스 지표와 해당 기간의 오류·경고·지연 이벤트를 반환합니다. 관리자 도메인의 프록시가 `/admin`을 제거해 서버의 `/runs/dashboard/aws`로 전달합니다. 응답은 `Cache-Control: no-store`입니다.
 
 - `hours`는 1~24 사이의 정수이며 기본값은 6입니다. `run_id`에 실행 UUID를 지정하면 해당 실행의 이벤트만 봅니다. 두 로그 필터 모두 리소스 지표에는 적용되지 않습니다.
+- `GET /admin/runs/dashboard/aws?days=7&step=llm.chat`은 리소스 지표를 조회하지 않고 실행 로그만 반환합니다. `days`는 오늘을 포함해 1·7·14·30일 중 하나입니다. 시작은 첫날 한국 시간 자정이고 끝은 최초 조회 시각인 `observed_at`입니다. `hours`와 함께 쓸 수 없습니다.
+- `days` 조회에서 `run_id` 대신 `step`으로 집계 단계 하나를 지정할 수 있습니다. [집계 단계 목록](../app/core/metrics.py)의 `STEPS`에 있는 값만 허용합니다. 응답의 `logs.step`은 실제로 검색한 범위입니다. 진단 로그에 응답 형식이 없어 `llm.mobile_use`는 `llm.mobile_plan`, `llm.mobile_route`는 `llm.tool_select` 역할 전체를 보여 줍니다. 진단 로그에서 이름을 구분하지 않는 도구는 `tool.other`로 묶입니다. 단계를 지정하지 않으면 `logs.step`은 `null`입니다.
 - `errors_only=true`는 `failed`, `warning`, `deferred`, `exhausted`, `throttled`, `queue_timeout`, `interrupted` 상태와 도구의 실패·부분 실패 또는 오류 코드가 있는 이벤트를 찾습니다.
-- 로그는 최신순으로 최대 3쪽, 쪽당 최대 100건을 읽습니다. 같은 실행·구간의 동일 순번은 한 번만 표시합니다. `logs.truncated=true`면 더 오래된 결과가 있을 수 있습니다. 표본 건수를 전체 실패율 계산에 쓰지 않습니다.
+- 요청마다 로그를 최신순으로 최대 3쪽, 쪽당 최대 100건 읽습니다. 같은 응답 안에서 중복된 `run_id`·`segment_id`·`sequence` 조합은 한 번만 표시합니다. 여러 응답을 합칠 때도 이 조합으로 중복을 제거합니다. 표본 건수를 전체 실패율 계산에 쓰지 않습니다.
+- `logs.truncated=true`면 더 오래된 결과가 있을 수 있습니다. `days` 조회에서 `logs.cursor`가 있으면 최초 요청의 필터를 그대로 유지하고 `cursor`를 추가해 같은 기간을 이어 읽습니다. 이벤트가 비어 있어도 다음 쪽이 올 수 있습니다. 커서가 없으면 이어 읽을 수 없습니다.
+- 서버는 AWS 토큰 대신 임의의 커서를 발급합니다. 커서는 발급받은 관리자와 리전, 조회 조건에 한해 5분간 유효합니다. 프로세스마다 최대 256개를 유지하므로 재시작, 다른 프로세스로 연결, 용량 초과로 더 일찍 만료될 수 있습니다. HTTP 410이면 첫 쪽부터 다시 조회하고, HTTP 422이면 조회 조건을 확인합니다.
 - [진단 이벤트](privacy.md#실행-로그)는 고정 스키마와 허용 필드를 검증한 뒤 반환합니다. `run_id`로 대조해도 원문 열람은 [개선용 사용 기록](privacy.md#개선용-사용-기록)의 별도 동의와 보관 범위를 따릅니다.
 
 `metrics.status`와 `logs.status`를 각각 확인합니다. `ok`는 조회 완료, `partial`은 일부 결과 누락 또는 검증 탈락, `disabled`는 기능 꺼짐, `denied`는 자격 증명이나 권한 부족, `unconfigured`는 리전 설정 오류나 대상 없음, `unavailable`은 연결 실패 등으로 조회하지 못한 상태입니다. 한쪽이 실패해도 다른 쪽의 결과는 유지합니다.

@@ -15,9 +15,9 @@ import {
   stageOf,
 } from "./shared.js";
 import { overview, heatmap, serverSummary } from "./analysis.js";
-import { traceBody, initialEvent } from "./trace.js";
-import { cloud } from "./cloud.js";
-import { operations } from "./operations.js";
+import { traceBody, initialEvent, diagnosticDetail, diagnosticRuns } from "./trace.js";
+import { cloud, diagnosticList, mergeLogs, logWarning } from "./cloud.js";
+import { operations, modelCatalog, workMatrix } from "./operations.js";
 const $ = (s) => document.querySelector(s);
 const adminHome =
   location.hostname === "admin.heyiris.xyz" &&
@@ -89,12 +89,16 @@ const state = {
   mode: "statuses",
   axis: "skills",
   rate: false,
+  workArea: "",
+  consentPage: "",
+  diagnostic: newQuery(),
   cloud: { hours: 6, runId: "", errorsOnly: false },
 };
 let generation = 0,
   controller,
   current,
   team,
+  sample,
   trace,
   rawSearch;
 const main = $("#content"),
@@ -108,6 +112,7 @@ function errMessage(error) {
       401: "다시 로그인해 주세요.",
       403: "관리자 권한이 필요합니다.",
       404: "기록이 없거나 보관 기한이 지났습니다. 서버 경로도 확인해 주세요.",
+      410: "이전 조회가 만료됐습니다.",
       422: "조회 조건과 ID 형식을 확인해 주세요.",
       429: "조회 요청이 많습니다. 잠시 후 새로고침해 주세요.",
       503: "서버에서 조회하지 못했습니다. 조회 기간을 줄이거나 기록 저장 설정을 확인해 주세요.",
@@ -237,32 +242,126 @@ function reports(data) {
         .join("") || '<p class="empty">미처리 신고가 없습니다.</p>'
     }`;
 }
-function paint() {
-  const { page, mode, axis, rate } = state;
-  const render = {
-    overview: () => overview(current, mode),
-    records: () => runList(current),
-    matrix: () => heatmap(current, axis, rate),
-    catalog: () => catalog(current),
+function newQuery(step = "", errors = false) {
+  return { step, errors, kind: "all", order: "recent", limit: 50 };
+}
+function browse(step = "", errors = false) {
+  state.consentPage = "";
+  state.diagnostic = newQuery(step, errors);
+  go("records");
+}
+function paintLogs() {
+  const target = $("#diagnostic-list");
+  if (target)
+    target.innerHTML = diagnosticList(sample, sample.settings, team.value?.steps, state.page === "overview");
+}
+async function loadLogs(target, more = false) {
+  if (target.loading) return;
+  const { step, errors } = target.settings;
+  target.loading = true;
+  if (!more) target.logs = undefined;
+  target.error = null;
+  const render = () => {
+    if (target === sample) paintLogs();
+    else if (target === trace) paintDiagnostic(target);
   };
-  if (page === "overview") {
-    const all = serverSummary(team.value, team.reason && errMessage(team.reason), !current?.runs);
-    const filtered = !!Object.keys(state.filters).length;
-    const heading =
-      '<div class="row record-heading"><h2>상세 실행 흐름</h2><small>기록에 동의한 실행만 표시 · 필터는 이 영역에만 적용</small></div>';
-    const message = !current
-      ? `상세 조회 실패 · ${esc(errMessage(team.recordError))} <button data-retry>다시 조회</button>`
-      : filtered
-        ? "이 조건에 맞는 실행이 없습니다. <button data-reset>필터 해제</button>"
-        : `최근 ${state.days}일간 상세 기록 0건 · 기록에 동의한 뒤 시작한 실행부터 경로와 단계별 로그가 표시됩니다.`;
-    main.innerHTML =
-      all +
-      heading +
-      (current && (current.runs || filtered) ? filterBar(current) : "") +
-      (current?.runs ? render.overview() : `<p class="server-note" role="status">${message}</p>`);
-    return;
+  render();
+  try {
+    const params = {
+      days: target.days,
+      ...(target.id ? { run_id: target.id } : {}),
+      ...(step ? { step } : {}),
+      ...(errors ? { errors_only: true } : {}),
+      ...(more ? { cursor: target.logs.cursor } : {}),
+    };
+    const data = await api("runs/dashboard/aws", params, null, target.abort.signal);
+    if (target.abort.signal.aborted) return;
+    target.observed_at = data.observed_at;
+    target.logs = mergeLogs(target.logs, data.logs);
+  } catch (err) {
+    target.error = errMessage(err);
+  } finally {
+    target.loading = false;
+    if (!target.abort.signal.aborted) render();
   }
-  main.innerHTML = filterBar(current) + render[page]();
+}
+function paintDiagnostic(t) {
+  const result = diagnosticRuns(t.logs?.events).find((r) => r.id === t.id);
+  const more = t.logs?.truncated;
+  const error = t.error
+    ? `<p role="alert">${esc(t.error)} <button data-log-retry>다시 조회</button></p>`
+    : "";
+  $("#diagnosis").innerHTML =
+    logWarning(t.logs) +
+    error +
+    (more
+      ? `<p class="server-note">일부 이벤트만 표시했습니다. ${t.logs.cursor && !t.error ? `<button data-log-more ${t.loading ? "disabled" : ""}>앞선 이벤트 더 보기</button>` : ""}</p>`
+      : "") +
+    (t.loading ? loading : "") +
+    (result
+      ? diagnosticDetail({ ...result, partial: result.partial || more || t.logs.status !== "ok" })
+      : !t.loading && !error && t.logs?.status === "ok"
+        ? '<p class="empty">이 ID에 해당하는 진단 로그를 찾지 못했습니다.</p>'
+        : "");
+}
+function openDiagnostic(id) {
+  if (!uuid.test(id)) return;
+  trace?.abort.abort();
+  const t = (trace = { id: id.toLowerCase(), settings: newQuery(), days: 30, abort: new AbortController() });
+  detail.innerHTML = `<div class="row trace-title"><div><h2 id="trace-title">실행별 진단 흐름</h2><small class="mono">${esc(t.id)}</small></div><div class="controls"><small>CloudWatch · 최근 30일</small><button data-close>닫기 ×</button></div></div>
+  <div id="diagnosis"></div><div class="row record-heading"><small>요청·답변 원문은 별도로 동의한 실행에만 저장됩니다.</small><button class="text" data-trace="${esc(t.id)}">동의 기록 확인 →</button></div>`;
+  if (!modal.open) modal.showModal();
+  modal.scrollTop = 0;
+  loadLogs(t);
+}
+function consentView() {
+  const { page, mode, axis, rate, filters, days } = state;
+  const filtered = Object.keys(filters).length > 0;
+  if (!current)
+    return `<p class="server-note" role="alert">동의 기록 조회 실패 · ${esc(errMessage(team.recordError))} <button data-retry>다시 조회</button>${filtered ? " <button data-reset>필터 해제</button>" : ""}</p>`;
+  const bar = current.runs || filtered ? filterBar(current) : "";
+  const empty = filtered
+    ? "이 조건에 맞는 동의 기록이 없습니다. <button data-reset>필터 해제</button>"
+    : `최근 ${days}일간 상세 기록 0건 · 기록에 동의한 뒤 시작한 실행부터 요청 원문과 검토 내역이 표시됩니다.`;
+  if (!current.runs)
+    return bar + `<p class="server-note">${empty}</p>` + (page === "records" ? runList(current) : "");
+  if (page === "records") return bar + runList(current);
+  if (page === "matrix") return bar + heatmap(current, axis, rate);
+  if (page === "catalog") return bar + catalog(current);
+  return bar + overview(current, mode);
+}
+function paint() {
+  const { page } = state;
+  const diag = `<div id="diagnostic-list"></div>`;
+  if (page === "overview") {
+    main.innerHTML =
+      serverSummary(team.value, team.reason && errMessage(team.reason), true) +
+      diag +
+      '<div class="row record-heading"><h2>동의한 실행의 상세 흐름</h2><small>요청 원문 · 목표 검토</small></div>' +
+      consentView();
+    return paintLogs();
+  }
+  const consent = state.consentPage === page;
+  const source = page === "records" ? "실행별 진단" : "서버 전체";
+  const tabs = `<div class="row sources"><div class="tabs">
+    <button data-source="server" aria-pressed="${!consent}">${source}</button>
+    <button data-source="consent" aria-pressed="${consent}">동의 기록${current ? ` · ${num(current.runs)}건` : ""}</button>
+    </div><small>${consent ? "원문 저장에 동의한 실행만 표시" : page === "records" ? "한국 시간 · 최근 이벤트부터 조회" : "한국 시간 · 모든 서버 호출 기준"}</small></div>`;
+  const warning = (label, error) =>
+    error
+      ? `<p role="alert">${label} · ${esc(errMessage(error))} <button data-retry>다시 조회</button></p>`
+      : "";
+  main.innerHTML =
+    tabs +
+    (consent
+      ? consentView()
+      : warning("서버 전체 집계", team.reason) +
+        (page === "records"
+          ? diag
+          : page === "matrix"
+            ? workMatrix(team.value, state.workArea)
+            : warning("키별 사용량", team.usageError) + modelCatalog(team.value, team.usage)));
+  if (!consent && page === "records") paintLogs();
 }
 async function load() {
   const request = ++generation,
@@ -271,6 +370,7 @@ async function load() {
   controller = new AbortController();
   const { signal } = controller;
   current = undefined;
+  sample = undefined;
   rawSearch?.abort();
   $("h1").textContent = pages[page][0];
   document.title = `${pages[page][0]} · Iris`;
@@ -288,23 +388,24 @@ async function load() {
         offset: page === "records" ? state.offset : 0,
         limit: page === "records" ? 50 : 1,
       };
-      if (page === "overview") {
-        const [records, metrics] = await Promise.allSettled([
-          api("runs/dashboard", filters, null, signal),
-          api("runs/metrics", { days }, null, signal),
-        ]);
-        if (request !== generation) return;
-        current = records.value;
-        team = { ...metrics, recordError: records.reason };
-        return paint();
-      }
-      const data = await api("runs/dashboard", filters, null, signal);
+
+      const [records, metrics, usage] = await Promise.allSettled([
+        api("runs/dashboard", filters, null, signal),
+        api("runs/metrics", { days }, null, signal),
+        page === "catalog" ? api("runs/dashboard/usage", { days }, null, signal) : null,
+      ]);
       if (request !== generation) return;
-      current = data;
-      if (page === "records" && !data.examples.length && state.offset) {
+      current = records.value;
+      team = { ...metrics, recordError: records.reason, usage: usage.value, usageError: usage.reason };
+      if (page === "records" && current && !current.examples.length && state.offset) {
         state.offset = 0;
         return load();
       }
+      if (page === "matrix" && current?.runs && !current.dimensions[state.axis]?.length) {
+        state.axis = Object.keys(dimensions).find((k) => current.dimensions[k]?.length) || "skills";
+      }
+      sample = { days, settings: page === "records" ? state.diagnostic : newQuery(), abort: controller };
+      if (page === "overview" || (page === "records" && state.consentPage !== page)) loadLogs(sample);
       return paint();
     } else if (page === "reports") {
       html = reports(await api("developer/answer-reports", {}, null, signal));
@@ -349,6 +450,8 @@ function go(page) {
 function navigate() {
   if (modal.open) modal.close();
   state.page = pageFromURL();
+  if (state.page !== state.consentPage) state.consentPage = "";
+  if (state.page !== "records") state.diagnostic = newQuery();
   window.scrollTo(0, 0);
   load();
 }
@@ -390,7 +493,7 @@ async function openTrace(id) {
   } catch (e) {
     if (trace === t)
       $("#trace-body").innerHTML =
-        `<p class="empty">${state.page === "aws" && e.status === 404 ? "이 ID에 연결된 개선용 기록이 없습니다. 진단 로그와 동의한 실행 기록은 수집 범위가 다릅니다." : errMessage(e)}</p>`;
+        `<p class="empty">${e.status === 404 ? "이 ID에 연결된 개선용 기록이 없습니다. 진단 로그와 동의한 실행 기록은 수집 범위가 다릅니다." : errMessage(e)} <button class="text" data-diagnostic="${esc(id)}">진단 흐름 보기 →</button></p>`;
   }
 }
 async function save(form) {
@@ -464,6 +567,7 @@ async function search(form) {
   }
 }
 function filter(f, page = state.page) {
+  state.consentPage = page;
   state.offset = 0;
   state.filters = Object.fromEntries(Object.entries(f).filter(([, v]) => v));
   go(page);
@@ -492,6 +596,32 @@ function click(e) {
   if (!btn || btn.disabled) return;
   const a = btn.dataset;
   if ("close" in a) return modal.close();
+  if (a.jump != null) {
+    const item = $(".diag-timeline")?.children[Number(a.jump)]?.querySelector("details");
+    if (item) {
+      item.open = true;
+      item.querySelector("summary").focus({ preventScroll: true });
+      item.scrollIntoView({ block: "center" });
+    }
+    return;
+  }
+  if (a.source) {
+    state.consentPage = a.source === "consent" ? state.page : "";
+    if (!state.consentPage && state.page === "records" && !sample.logs && !sample.loading) loadLogs(sample);
+    return paint();
+  }
+  if ("browse" in a) return browse();
+  if (a.diagnosticStep) return browse(a.diagnosticStep, "failures" in a);
+  if (a.diagnostic) return openDiagnostic(a.diagnostic);
+  if ("logMore" in a || "logRetry" in a) {
+    const target = btn.closest("dialog") ? trace : sample;
+    if ("logMore" in a && target === sample) state.diagnostic.limit += 50;
+    return loadLogs(target, "logMore" in a);
+  }
+  if ("showMore" in a) {
+    state.diagnostic.limit += 50;
+    return paintLogs();
+  }
   if (a.trace) return openTrace(a.trace);
   if ("retry" in a) return load();
   if (a.service) {
@@ -503,11 +633,7 @@ function click(e) {
   }
   if ("logList" in a) return $("#log-list")?.scrollIntoView();
   if (a.related && uuid.test(a.related)) return related(a.related);
-  if (a.cloud) {
-    state.cloud = { hours: 24, runId: a.cloud, errorsOnly: false };
-    modal.close();
-    return go("aws");
-  }
+  if (a.cloud) return openDiagnostic(a.cloud);
   if (a.event) {
     const outside = !btn.closest(".events");
     return setTrace(
@@ -516,7 +642,7 @@ function click(e) {
       outside ? "" : $("#event-search").value,
     );
   }
-  if (a.page) return go(a.page);
+  if (a.page) return filter(state.filters, a.page);
   if ("reset" in a) return filter({});
   if (a.off) return filter({ ...state.filters, [a.off]: "" });
   if (a.move) {
@@ -536,6 +662,10 @@ function click(e) {
   if (a.route) f.route = a.route;
   if (a.field) f[a.field] = a.value;
   if (a.pick) {
+    if (a.pick === "signal" || a.pick === "stage") {
+      delete f.min_ms;
+      delete f.signal;
+    }
     f[a.pick] = a.value;
     if (a.signal) f.signal = a.signal;
     if (a.time) f.min_ms = a.time;
@@ -553,10 +683,22 @@ document.addEventListener("keydown", (e) => {
 });
 document.addEventListener("change", (e) => {
   const el = e.target;
+  if (el.id === "diag-kind" || el.id === "diag-sort") {
+    state.diagnostic[el.id === "diag-kind" ? "kind" : "order"] = el.value;
+    state.diagnostic.limit = 50;
+    paintLogs();
+    $("#" + el.id)?.focus({ preventScroll: true });
+    return;
+  }
   if (el.id === "days") {
     state.days = Number(el.value);
     state.offset = 0;
     load();
+  }
+  if (el.id === "work-area") {
+    state.workArea = el.value;
+    paint();
+    $("#work-area")?.focus({ preventScroll: true });
   }
   if (el.id === "axis") {
     state.axis = el.value;
@@ -580,6 +722,8 @@ document.addEventListener("submit", (e) => {
   e.preventDefault();
   const form = e.target;
   const fields = Object.fromEntries(new FormData(form));
+  if (form.id === "diag-open") return openDiagnostic(fields.run);
+  if (form.id === "diag-query") return browse(fields.step, !!fields.errors);
   if (form.id === "search") return search(form);
   if (form.id === "review" || form.id === "note") return save(form);
   if (form.id === "filters") return filter(fields);

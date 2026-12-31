@@ -1,4 +1,5 @@
 import { esc, ms, date, stages, verdicts, causes, label, options, stageOf } from "./shared.js";
+import { number, statusNames, time } from "./operations.js";
 const eventLabel = {
   request: "사용자 요청",
   observation: "화면 관찰",
@@ -206,3 +207,297 @@ function initialEvent(rows) {
   return match !== -1 ? match : Math.max(0, rows.findIndex(blocked));
 }
 export { traceBody, initialEvent };
+
+// CloudWatch 진단 표본은 동의 기반 원문과 따로 다룬다. 로그 순번은 구간 안에서만 고유하다.
+const diagnosticNames = {
+  task: "실행",
+  model: "행동 판단",
+  tool: "도구 실행",
+  llm: "모델 요청",
+  approval: "사용자 승인",
+  clarification: "추가 질문",
+  plan: "웹 동작 판단",
+  action: "웹 동작",
+  verify: "결과 확인",
+  checkpoint: "상태 저장",
+  cleanup: "정리",
+  activity: "활동 저장",
+  settlement: "비용 정산",
+  budget: "예산",
+  memory: "기억 처리",
+  memory_load: "기억 조회",
+  memory_write: "기억 저장",
+  public_select: "공공데이터 선택",
+  speech: "음성 합성",
+  phone_dial: "전화 발신",
+  scheduler: "정기 확인",
+  collect: "수집",
+  mail_classify: "메일 분류",
+  mail_group: "메일 묶기",
+  mail_compare: "메일 비교",
+  check_time: "기한 확인",
+  decision_7c: "채팅 조회 판단",
+};
+const roleNames = {
+  mobile_plan: "기기 동작 판단",
+  browser_plan: "웹 탐색 판단",
+  tool_select: "도구 선택",
+  agent: "대화 판단",
+  chat: "일반 대화",
+  answer: "답변 작성",
+  reason: "추론",
+  synthesize: "결과 종합",
+  memory_select: "기억 선택",
+  memory_extract: "기억 추출",
+  phone_draft: "전화 초안",
+  notice_read: "알림 읽기",
+  mail_classify: "메일 분류",
+  mail_group: "메일 묶기",
+  mail_compare: "메일 비교",
+  mail_summary: "메일 요약",
+  propose: "제안 생성",
+};
+const toolNames = {
+  browser_use: "웹 탐색",
+  get_schedule: "일정 조회",
+  make_phone_call: "전화 걸기",
+  public_data: "공공데이터",
+  update_calendar_event: "일정 변경",
+  web_search: "웹 검색",
+  other: "기타 도구",
+};
+const nameOf = (map, key) => (Object.hasOwn(map, key) ? map[key] : key);
+export function diagnosticLabel(e) {
+  return [nameOf(diagnosticNames, e.stage), nameOf(roleNames, e.role), nameOf(toolNames, e.tool_name)]
+    .filter(Boolean)
+    .join(" · ");
+}
+const problemStates = new Set([
+  "failed",
+  "warning",
+  "deferred",
+  "exhausted",
+  "throttled",
+  "queue_timeout",
+  "interrupted",
+]);
+export const issue = (e) =>
+  !!e.error_code || problemStates.has(e.status) || ["partial", "failed"].includes(e.tool_outcome);
+const retry = (e) => e.stage === "llm" && e.attempt > 1;
+const measured = (n) => Number.isFinite(n) && n >= 0;
+const hasStart = (e) => e.stage === "task" && e.status === "started";
+const terminal = (e) => e.stage === "task" && ["completed", "failed", "cancelled"].includes(e.status);
+function stepKey(e) {
+  // 서버 지표의 세부 역할 분기에 쓰이는 응답 형식은 진단 로그에 없다.
+  if (e.stage === "llm") return e.role ? "llm." + e.role : null;
+  if (e.stage === "tool") return "tool." + (e.tool_name || "other");
+  return e.stage;
+}
+function gapsBefore(events) {
+  const previous = new Map();
+  return events.map(({ segment_id, sequence }) => {
+    const last = previous.get(segment_id);
+    previous.set(segment_id, sequence);
+    return last === undefined ? 0 : Math.max(0, sequence - last - 1);
+  });
+}
+// 서버는 UTC ISO 문자열을 내려 준다. Date.parse가 잘라낸 밀리초 미만도 정렬에 반영한다.
+function chronological(a, b) {
+  return Date.parse(a) - Date.parse(b) || (a < b ? -1 : a > b ? 1 : 0);
+}
+function summarizeRun(id, rows) {
+  const events = [...rows.values()].sort((a, b) => chronological(a.at, b.at) || a.sequence - b.sequence);
+  const end = events.findLast(terminal);
+  const standalone = !events.some((e) => e.stage === "task");
+  const gaps = gapsBefore(events).reduce((total, n) => total + n, 0);
+  const slow = events.reduce(
+    (winner, e) =>
+      e.stage !== "task" && measured(e.duration_ms) && (!winner || e.duration_ms > winner.duration_ms)
+        ? e
+        : winner,
+    null,
+  );
+  const priced = events.filter((e) => e.stage === "llm" && measured(e.cost_nano_usd));
+  return {
+    id,
+    events,
+    first: events[0].at,
+    last: events.at(-1).at,
+    status: end?.status ?? "unknown",
+    duration: measured(end?.duration_ms) ? end.duration_ms : null,
+    slow,
+    issues: events.filter(issue).length,
+    steps: [...new Set(events.map(stepKey).filter(Boolean))],
+    gaps,
+    standalone,
+    partial: !end || !events.some(hasStart) || gaps > 0,
+    retries: events.filter(retry).length,
+    cost: priced.length ? priced.reduce((sum, e) => sum + e.cost_nano_usd, 0) / 1e9 : null,
+  };
+}
+export function diagnosticRuns(events) {
+  const groups = new Map();
+  for (const e of events ?? []) {
+    if (
+      !e?.run_id ||
+      !e.segment_id ||
+      !Number.isSafeInteger(e.sequence) ||
+      e.sequence < 1 ||
+      !Number.isFinite(Date.parse(e.at))
+    )
+      continue;
+    if (!groups.has(e.run_id)) groups.set(e.run_id, new Map());
+    const rows = groups.get(e.run_id);
+    const key = e.segment_id + "/" + e.sequence;
+    if (!rows.has(key)) rows.set(key, e);
+  }
+  return Array.from(groups, ([id, rows]) => summarizeRun(id, rows)).sort((a, b) =>
+    chronological(b.last, a.last),
+  );
+}
+
+const stageName = (e) => esc(diagnosticLabel(e));
+const eventState = (e) =>
+  [e.status, e.tool_outcome]
+    .filter(Boolean)
+    .map((s) => label(statusNames, s))
+    .join(" · ");
+const highlight = (run, e) => (issue(e) ? " warn" : "") + (e === run.slow ? " slow" : "");
+const dollars = (n) => (measured(n) ? "$" + number(n, 9) : "미확인");
+function diagnosticFlow(run, gaps) {
+  // 긴 실행의 중간을 생략할 때 서로 이어진 단계로 보이지 않게 한다.
+  const { events, slow } = run;
+  const indices = new Set([0, events.length - 1]);
+  for (const i of [events.findIndex(issue), events.indexOf(slow), events.findIndex(retry)]) {
+    if (i < 0) continue;
+    for (const j of [i - 1, i, i + 1]) if (events[j]) indices.add(j);
+  }
+  for (let i = 1; i < events.length && indices.size < 8; i++) indices.add(i);
+  const nodes = [...indices]
+    .sort((a, b) => a - b)
+    .map((i, position, order) => {
+      const e = events[i],
+        prior = order[position - 1];
+      const arrow = !position
+        ? ""
+        : i > prior + 1
+          ? `<i>… ${i - prior - 1}건 생략</i>`
+          : gaps[i]
+            ? `<i class="bad">순번 ${number(gaps[i])}개 누락</i>`
+            : e.segment_id !== events[prior].segment_id
+              ? "<i>구간 전환</i>"
+              : '<i aria-hidden="true">→</i>';
+      return `${arrow}<button type="button" data-jump="${i}" class="diag-node${highlight(run, e)}">#${i + 1} ${stageName(e)}
+      <small>${eventState(e)}${retry(e) ? " · 재시도" : ""}${e === slow ? " · 최장" : ""}</small></button>`;
+    });
+  return `<div class="diag-flow" role="group" aria-label="주요 이벤트 관측 순서">${nodes.join("")}</div>`;
+}
+
+function diagnosticTimeline(run, gaps) {
+  const segments = new Map(),
+    calls = new Map();
+  run.events.forEach((e, i) => {
+    if (!segments.has(e.segment_id)) segments.set(e.segment_id, segments.size + 1);
+    if (e.call_id && !calls.has(e.call_id)) calls.set(e.call_id, i + 1);
+  });
+  const prop = (k, v) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`;
+  const lines = run.events.map((e, i) => {
+    const segment = segments.get(e.segment_id);
+    const parent = calls.get(e.parent_call_id);
+    const attempt =
+      e.stage !== "llm" || e.attempt == null
+        ? null
+        : e.attempt === 0
+          ? "전송 전 중단"
+          : `${retry(e) ? "재시도 · " : ""}${number(e.attempt)}차 전송`;
+    const context = [
+      `구간 ${segment} · 순번 ${number(e.sequence)}`,
+      e.tool_name,
+      e.model_id,
+      e.role,
+      attempt,
+      parent ? `상위 호출 #${parent}` : e.parent_call_id ? "상위 호출 미관측" : null,
+      e.error_code,
+      e === run.slow && run.events.length > 1 ? "최장" : null,
+    ]
+      .filter(Boolean)
+      .map(esc)
+      .join(" · ");
+    const fields = [
+      ["기록 시각 · 한국 시간", date(e.at)],
+      ["단계", e.stage],
+      ["상태", e.status],
+      ["모델", e.model_id],
+      ["역할", e.role],
+      ["도구", e.tool_name],
+      ["도구 결과", e.tool_outcome],
+      ["오류 코드", e.error_code],
+      ["호출 순서", e.call_index],
+      ["단계 번호", e.step],
+      ["전송", attempt],
+      ["대기", measured(e.wait_ms) ? time(e.wait_ms) : null],
+      ["모델 응답", measured(e.sdk_ms) ? time(e.sdk_ms) : null],
+      ["입력 토큰", e.input_tokens],
+      ["출력 토큰", e.output_tokens],
+      ["추정 비용", measured(e.cost_nano_usd) ? dollars(e.cost_nano_usd / 1e9) : null],
+      ["구간 ID", e.segment_id],
+      ["호출 ID", e.call_id],
+      ["상위 호출 ID", e.parent_call_id],
+    ];
+    const gap = gaps[i] ? `<p class="diag-gap">구간 ${segment}에서 순번 ${number(gaps[i])}개 누락</p>` : "";
+    const duration = measured(e.duration_ms) ? time(e.duration_ms) : "—";
+    const maxTime = run.slow?.duration_ms;
+    const bar =
+      e.stage !== "task" && measured(e.duration_ms) && maxTime > 0
+        ? `<svg class="duration" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="100" height="6"/><rect width="${(e.duration_ms * 100) / maxTime}" height="6"/></svg>`
+        : "";
+    return `<li class="${highlight(run, e).trim()}">${gap}<details${run.events.length === 1 ? " open" : ""}>
+      <summary><time datetime="${esc(e.at)}">${esc(date(e.at).slice(-8))}</time>
+        <span><strong>#${i + 1} ${stageName(e)}</strong><small>${context}</small></span>
+        <b>${eventState(e)}</b><em>${duration}${bar}</em></summary>
+      <dl class="props">${fields
+        .filter(([, v]) => v != null)
+        .map(([k, v]) => prop(k, v))
+        .join("")}</dl>
+    </details></li>`;
+  });
+  return `<ol class="diag-timeline" aria-label="진단 이벤트 시간순">${lines.join("")}</ol>`;
+}
+
+export function diagnosticDetail(run) {
+  if (!run?.events?.length) return '<p class="server-note">조회한 범위에 진단 이벤트가 없습니다.</p>';
+  const { events, slow } = run;
+  const gaps = gapsBefore(events);
+  const firstIssue = events.find(issue);
+  const position = (e) => `#${events.indexOf(e) + 1} ${stageName(e)}`;
+  const caution = [
+    !run.standalone && !events.some(hasStart) && "시작 미확인",
+    !run.standalone && !events.some(terminal) && "종료 미확인",
+    run.gaps > 0 && `구간 내 순번 ${number(run.gaps)}개 누락`,
+  ].filter(Boolean);
+  const state = run.standalone
+    ? events.length === 1
+      ? "단독 관측"
+      : "실행 경계 미관측"
+    : run.status === "unknown"
+      ? "종료 미확인"
+      : label(statusNames, run.status);
+  const notice = run.standalone
+    ? "실행 경계 미관측 · 사용자 요청이나 실행 결과는 확인할 수 없습니다."
+    : "일부 기록만 표시";
+  const kpi = (name, value) => `<div><dt>${name}</dt><dd>${value}</dd></div>`;
+  return `<section class="diag-detail">
+    <dl class="kpis">${kpi("서버 상태", state)}${kpi("실행 시간", time(run.duration))}
+      ${kpi("이상 이벤트", number(run.issues) + "건")}${kpi("모델 재시도", number(run.retries) + "회")}
+      ${kpi("관측 비용 · 추정", run.cost > 0 && run.cost < 0.0001 ? "$0.0001 미만" : dollars(run.cost))}</dl>
+    ${run.partial || caution.length ? `<p class="server-note">${notice}${caution.length ? " · " + caution.join(" · ") : ""}</p>` : ""}
+    <div class="diag-summary">
+      ${firstIssue ? `<p class="bad"><strong>첫 이상</strong> · ${position(firstIssue)} · ${eventState(firstIssue)} ${esc(firstIssue.error_code ?? "")}</p>` : ""}
+      ${slow ? `<p><strong>${events.length === 1 ? "관측 시간" : "가장 오래 걸린 단계"}</strong> · ${position(slow)} · ${time(slow.duration_ms)}${["approval", "clarification"].includes(slow.stage) ? " · 사용자 응답 대기" : ""}</p>` : ""}
+    </div>
+    ${events.length > 1 ? diagnosticFlow(run, gaps) : ""}
+    <div class="row"><h2>진단 이벤트 ${number(events.length)}건</h2><small>한국 시간 · 관측 순서 · 행을 펼쳐 호출 관계 확인</small></div>
+    <p class="muted">CloudWatch 표본 기준입니다. 막대는 가장 긴 하위 단계 대비 소요 시간입니다. 중첩된 호출은 시간이 겹칠 수 있습니다.</p>
+    ${diagnosticTimeline(run, gaps)}
+  </section>`;
+}

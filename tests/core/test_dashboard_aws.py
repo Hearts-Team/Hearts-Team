@@ -4,6 +4,7 @@ import json
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -21,12 +22,14 @@ from app.core import dashboard_aws
 PATH = "/runs/dashboard/aws"
 
 
-def _client(view=True, *, manage_keys=False):
+def _client(view=True, *, manage_keys=False, actor=None):
     app = FastAPI()
+    actor = actor or uuid4()
 
     @app.middleware("http")
     async def auth(request, call_next):
         request.state.can_manage_keys = manage_keys
+        request.state.scope = SimpleNamespace(user_id=actor)
         if view is not None:
             request.state.can_view_dashboard = view
         return await call_next(request)
@@ -145,6 +148,15 @@ def test_opt_in_before_aws(aws, monkeypatch):
         {"region": "private-input"},
         {"filterPattern": "private-input"},
         {"logGroupName": "private-input"},
+        {"days": 0},
+        {"days": 6},
+        {"days": 31},
+        {"days": 1, "hours": 1},
+        {"hours": 1, "cursor": "a" * 32},
+        {"hours": 1, "step": "task"},
+        {"days": 1, "cursor": "private-input"},
+        {"days": 1, "step": "private-input"},
+        {"days": 1, "run_id": str(uuid4()), "step": "task"},
     ],
 )
 def test_no_custom_queries_or_validation_echo(aws, params):
@@ -350,3 +362,168 @@ def test_read_stack_grants_only_seoul_telemetry_to_host():
     assert grants["logs:FilterLogEvents"]["Resource"] == {
         "Fn::Sub": "arn:${AWS::Partition}:logs:ap-northeast-2:${AWS::AccountId}:log-group:/hearts/dev/runtime:*"
     }
+
+
+@pytest.mark.parametrize("days", [1, 7, 14, 30])
+def test_days_start_at_kst_midnight_with_no_metrics(aws, days, monkeypatch):
+    _, logs, metrics = aws
+    clock = Mock()
+    clock.now.return_value = datetime(2026, 1, 31, 15, 3, 1, tzinfo=UTC)
+    monkeypatch.setattr(dashboard_aws, "datetime", clock)
+    result = _client().get(PATH, params={"days": days}).json()
+    assert result["days"] == days and "hours" not in result and "metrics" not in result
+    assert result["logs"]["step"] is None and result["logs"]["cursor"] is None
+    args = logs.filter_log_events.call_args.kwargs
+    expected = datetime(2026, 1, 31, 15, tzinfo=UTC) - timedelta(days=days - 1)
+    assert args["startTime"] == int(expected.timestamp() * 1000)
+    assert args["endTime"] == int(clock.now.return_value.timestamp() * 1000)
+    assert args["startFromHead"] is False
+    metrics.get_metric_data.assert_not_called()
+
+
+def test_days_sdk_paging_pins_window_and_never_returns_aws_token(monkeypatch):
+    monkeypatch.setenv("HEARTS_DASHBOARD_AWS", "1")
+    monkeypatch.setenv("AWS_REGION", "ap-northeast-2")
+    session = dashboard_aws.boto3.Session(
+        aws_access_key_id="test", aws_secret_access_key="test", region_name="ap-northeast-2"
+    )
+    logs = session.client("logs", config=dashboard_aws._CONFIG)
+    monkeypatch.setattr(session, "client", lambda name, **kw: {"logs": logs}[name])
+    monkeypatch.setattr(dashboard_aws.boto3, "Session", lambda **kw: session)
+    before = datetime(2026, 1, 31, 14, 59, tzinfo=UTC)
+    clock = Mock()
+    clock.now.side_effect = [before, before + timedelta(minutes=2)]
+    monkeypatch.setattr(dashboard_aws, "datetime", clock)
+    event = _record()
+    params = {"days": 7, "run_id": event["run_id"]}
+    expected = {
+        "logGroupName": "/hearts/dev/runtime",
+        "logStreamNames": ["api"],
+        "startTime": int(datetime(2026, 1, 24, 15, tzinfo=UTC).timestamp() * 1000),
+        "endTime": int(before.timestamp() * 1000),
+        "filterPattern": '{ $.schema = "hearts.run.v1" && $.run_id = "' + event["run_id"] + '" }',
+        "limit": 100,
+        "unmask": False,
+        "startFromHead": False,
+    }
+    client = _client()
+    with Stubber(logs) as api:
+        for i in range(4):
+            item = dict(event, sequence=4 - i, at=(before - timedelta(seconds=i)).isoformat())
+            page = {"events": [] if i == 1 else [{"message": json.dumps(item)}]}
+            if i != 3:
+                page["nextToken"] = f"private-next-{i + 1}"
+            args = {"nextToken": f"private-next-{i}"} if i else {}
+            api.add_response("filter_log_events", page, expected | args)
+        response = client.get(PATH, params=params)
+        assert response.status_code == 200 and "private-next" not in response.text
+        first = response.json()["logs"]
+        assert first["truncated"] and re.fullmatch(r"[A-Za-z0-9_-]{32}", first["cursor"])
+        assert [e["sequence"] for e in first["events"]] == [4, 2]
+        older = client.get(PATH, params=params | {"cursor": first["cursor"]}).json()
+        assert older["observed_at"] == before.isoformat()
+        assert not older["logs"]["truncated"] and older["logs"]["cursor"] is None
+        assert [e["sequence"] for e in older["logs"]["events"]] == [1]
+        api.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize(
+    "step,actual,fields",
+    [
+        ("llm.chat", "llm.chat", {"stage": "llm", "role": "chat"}),
+        ("llm.mobile_use", "llm.mobile_plan", {"stage": "llm", "role": "mobile_plan"}),
+        ("llm.mobile_route", "llm.tool_select", {"stage": "llm", "role": "tool_select"}),
+        ("tool.inspect_booking", "tool.other", {"stage": "tool", "tool_name": "other"}),
+        ("tool.public_data", "tool.public_data", {"stage": "tool", "tool_name": "public_data"}),
+        ("task", "task", {"stage": "task"}),
+    ],
+)
+def test_days_step_is_filtered_upstream_and_checked_locally(aws, step, actual, fields):
+    _, logs, _ = aws
+    valid = _record() | fields
+    logs.filter_log_events.return_value = {
+        "events": [{"message": json.dumps(r)} for r in (valid, _record())]
+    }
+    result = _client().get(PATH, params={"days": 14, "step": step, "errors_only": True}).json()
+    assert result["logs"]["step"] == actual
+    assert [e["run_id"] for e in result["logs"]["events"]] == [valid["run_id"]]
+    pattern = logs.filter_log_events.call_args.kwargs["filterPattern"]
+    assert all(f'$.{key} = "{value}"' in pattern for key, value in fields.items())
+    assert "inspect_booking" not in pattern and "failed" in pattern
+
+
+def test_cursor_is_bound_to_actor_filters_and_region_and_expires(aws, monkeypatch):
+    session, logs, _ = aws
+    monkeypatch.setattr(dashboard_aws, "_cursors", {})
+    now = Mock(return_value=100.0)
+    monkeypatch.setattr(dashboard_aws, "monotonic", now)
+    logs.filter_log_events.side_effect = [{"nextToken": f"private-{i}"} for i in range(3)]
+    client = _client()
+    query = {"days": 7, "step": "llm.mobile_use", "errors_only": True}
+    cursor = client.get(PATH, params=query).json()["logs"]["cursor"]
+    assert cursor
+    params = query | {"cursor": cursor}
+    session.reset_mock()
+    for choices in ({"days": 1}, {"step": "llm.shopping"}, {"errors_only": False}):
+        assert client.get(PATH, params=params | choices).status_code == 410
+    assert _client().get(PATH, params=params).status_code == 410
+    monkeypatch.setenv("AWS_REGION", "us-west-2")
+    assert client.get(PATH, params=params).status_code == 410
+    monkeypatch.setenv("AWS_REGION", "ap-northeast-2")
+    now.return_value += 300
+    expired = client.get(PATH, params=params)
+    assert expired.status_code == 410 and expired.headers["cache-control"] == "no-store"
+    assert cursor not in expired.text and not dashboard_aws._cursors
+    session.assert_not_called()
+
+
+def test_days_limit_cache_eviction_and_stalled_pagination(aws, monkeypatch):
+    _, logs, _ = aws
+    monkeypatch.setattr(dashboard_aws, "_cursors", {})
+    monkeypatch.setattr(dashboard_aws, "_CURSOR_LIMIT", 1)
+    event = _record()
+
+    def page(index):
+        return {
+            "events": [
+                {"message": json.dumps(dict(event, sequence=100 * index + n))}
+                for n in range(1, 101)
+            ],
+            "nextToken": f"private-{index}",
+        }
+
+    logs.filter_log_events.side_effect = [
+        *(page(index) for index in range(6)),
+        {"nextToken": "private-5"},
+    ]
+    params = {"days": 1, "run_id": event["run_id"]}
+    client = _client()
+    first = client.get(PATH, params=params).json()["logs"]
+    assert first["truncated"] and len(first["events"]) == 300
+    second = client.get(PATH, params=params | {"cursor": first["cursor"]}).json()["logs"]
+    assert second["truncated"] and len(second["events"]) == 300
+    assert len(dashboard_aws._cursors) == 1
+    assert client.get(PATH, params=params | {"cursor": first["cursor"]}).status_code == 410
+    assert (
+        client.get(
+            PATH, params={"days": 1, "run_id": str(uuid4()), "cursor": second["cursor"]}
+        ).status_code
+        == 410
+    )
+    last = client.get(PATH, params=params | {"cursor": second["cursor"]}).json()["logs"]
+    assert last["truncated"] and last["cursor"] is None and last["status"] == "partial"
+
+
+def test_aws_expired_token_is_not_exposed(aws):
+    _, logs, _ = aws
+    logs.filter_log_events.side_effect = [
+        *({"nextToken": f"private-{n}"} for n in range(3)),
+        ClientError(
+            {"Error": {"Code": "InvalidParameterException", "Message": "private-2"}},
+            "FilterLogEvents",
+        ),
+    ]
+    client = _client()
+    cursor = client.get(PATH, params={"days": 1}).json()["logs"]["cursor"]
+    response = client.get(PATH, params={"days": 1, "cursor": cursor})
+    assert response.status_code == 410 and "private" not in response.text

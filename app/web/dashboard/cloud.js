@@ -1,5 +1,8 @@
 import { escape, number, time, table, section, note, toggle, line, statusNames } from "./operations.js";
 
+import { diagnosticRuns, diagnosticLabel, issue as problems } from "./trace.js";
+import { options as choices, table as grid } from "./shared.js";
+
 const labels = {
   CPUUtilization: "CPU 사용률",
   CPUCreditBalance: "CPU 크레딧 잔액",
@@ -212,7 +215,15 @@ function metrics(report) {
       const headline =
         service === "Logs" ? "CloudWatch Logs" : service === "S3" ? "S3 · 최근 3일" : escape(service);
       return section(
-        '<span data-region="' + escape(service) + '">' + headline + "</span>",
+        '<span data-region="' +
+          escape(service) +
+          '">' +
+          headline +
+          "</span> <small>" +
+          number(items.filter((x) => x.points.length).length) +
+          " / " +
+          number(items.length) +
+          "개 관측</small>",
         '<div class="cloud-series"> ' +
           items.map((item) => graph(item, Date.parse(report.observed_at), report.hours)).join("") +
           "</div>" +
@@ -233,7 +244,7 @@ function metrics(report) {
 function row(event) {
   const id = event.run_id;
   const link = valid.test(id)
-    ? '<button type="button" data-trace="' +
+    ? '<button type="button" data-diagnostic="' +
       id +
       '" title="' +
       id +
@@ -293,7 +304,9 @@ function logs({ status, truncated, events }) {
     count || status === "ok" ? "실행 로그 · " + number(count) + "건" : "실행 로그",
     info +
       (truncated
-        ? note("최신 표본만 표시했습니다. 실행 ID 또는 더 짧은 기간으로 다시 조회할 수 있습니다.")
+        ? note(
+            '최신 표본입니다. <button class="text" data-browse>실행 기록에서 이전 이벤트 더 보기 →</button>',
+          )
         : "") +
       (count
         ? table(
@@ -303,7 +316,9 @@ function logs({ status, truncated, events }) {
               .map(row),
           )
         : status === "ok"
-          ? note("조건에 맞는 로그가 없습니다.")
+          ? note(
+              '이 시간 범위에 일치하는 이벤트가 없습니다. <button class="text" data-browse>실행 기록에서 기간을 늘려 찾기 →</button>',
+            )
           : ""),
   );
 }
@@ -325,8 +340,10 @@ export function cloud(report, ctx = {}) {
         ? "<details" +
           (ctx.runId || ctx.errorsOnly ? "" : " open") +
           "><summary>CloudWatch 지표 · " +
+          number(report.metrics.series.filter((item) => item.points.length).length) +
+          " / " +
           number(count) +
-          "개</summary>" +
+          "개 관측</summary>" +
           metrics(report) +
           "</details>"
         : metrics(report);
@@ -350,4 +367,158 @@ export function cloud(report, ctx = {}) {
       "</div>";
   }
   return '<div class="ops">' + form + body + "</div>";
+}
+
+// A page may repeat the last event or cut a run in two.
+export function mergeLogs(before, next) {
+  const seen = new Map();
+  for (const e of [...(before?.events ?? []), ...next.events])
+    seen.set(`${e.run_id}/${e.segment_id}/${e.sequence}`, e);
+  return {
+    ...next,
+    events: [...seen.values()],
+    status: before?.status === "partial" && next.status === "ok" ? "partial" : next.status,
+  };
+}
+export function logWarning(logs) {
+  if (!logs || logs.status === "ok") return "";
+  return `<p class="server-note bad" role="alert">CloudWatch · ${lookup(messages, logs.status)} <button class="text" data-log-retry>다시 조회</button></p>`;
+}
+const observedTask = (r) => !r.standalone;
+function outcome(r, filtered) {
+  if (!observedTask(r)) {
+    if (filtered) return "단계만 관측";
+    return r.events.length === 1 ? "단독 관측" : "경계 미관측";
+  }
+  return r.status === "unknown" ? "종료 미확인" : lookup(statusNames, r.status);
+}
+
+// Keep observed order and never draw a direct edge across a cut.
+function preview(run) {
+  const stops = [];
+  let prev;
+  for (const e of run.events) {
+    if (prev && (prev.segment_id !== e.segment_id || e.sequence !== prev.sequence + 1))
+      stops.push({ title: "…", cls: "break" });
+    prev = e;
+    const title = e.stage === "task" ? lookup(statusNames, e.status) : escape(diagnosticLabel(e));
+    const cls = problems(e) ? "warn" : e === run.slow ? "slow" : "";
+    if (stops.at(-1)?.title === title) {
+      if (cls && stops.at(-1).cls !== "warn") stops.at(-1).cls = cls;
+    } else stops.push({ title, cls });
+  }
+  const focus = stops.findIndex((s) => s.cls === "warn");
+  const pivot = focus < 0 ? stops.findIndex((s) => s.cls === "slow") : focus;
+  const offset = Math.max(0, Math.min(stops.length - 3, pivot - 1));
+  const cut = '<span class="break">…</span>';
+  return `<span class="flow-mini">${offset ? cut : ""}${stops
+    .slice(offset, offset + 3)
+    .map(
+      (s, i, range) =>
+        `${i && s.cls !== "break" && range[i - 1].cls !== "break" ? '<i aria-hidden="true">→</i>' : ""}<span class="${s.cls}">${s.title}</span>`,
+    )
+    .join("")}${offset + 3 < stops.length ? cut : ""}</span>`;
+}
+function diagnosticRow(run, filtered) {
+  const flag = run.events.find(problems);
+  const first = flag ? escape(flag.error_code || diagnosticLabel(flag)) : "";
+  const slow = run.slow;
+  const name = outcome(run, filtered);
+  const id = escape(run.id);
+  const title = `진단 흐름 열기 · ${id}`;
+  return `<tr>
+    <th scope="row"><button class="text" data-diagnostic="${id}" title="${title}">${stamp(run.last, true)}<small class="mono">${id.slice(-8)} ↗</small></button></th>
+    <td><button class="plain" data-diagnostic="${id}" aria-label="${title}">${preview(run)}</button></td>
+    <td class="${run.status === "failed" ? "bad" : run.status === "completed" ? "good" : ""}">${name}<small>${number(run.events.length)}건${run.gaps && !filtered ? " · 순번 누락" : ""}</small></td>
+    <td>${flag ? `<b class="bad">${number(run.issues)}건</b><small>${first}</small>` : "—"}</td>
+    <td>${slow ? `${time(slow.duration_ms)}<small>${escape(diagnosticLabel(slow))}</small>` : "—"}</td>
+    <td>${time(run.duration)}</td>
+  </tr>`;
+}
+export function diagnosticList(data, settings, steps, compact = false) {
+  const { logs, error, loading, observed_at } = data;
+  const { step, errors, order, kind } = settings;
+  const filtered = Boolean(step || errors);
+  const runs = logs?.events ? diagnosticRuns(logs.events) : [];
+  const byType = {
+    all: "모든 ID",
+    task: "실행 이벤트 있음",
+    isolated: "실행 경계 미관측",
+    failed: "실행 실패",
+    cancelled: "실행 취소",
+    issues: "이상 신호",
+    retry: "모델 재시도",
+  };
+  const selected = compact ? "task" : filtered ? "all" : kind;
+  const rows = runs.filter(
+    (r) =>
+      ({
+        all: true,
+        task: observedTask(r),
+        isolated: !observedTask(r),
+        failed: r.status === "failed",
+        cancelled: r.status === "cancelled",
+        issues: r.issues > 0,
+        retry: r.retries > 0,
+      })[selected],
+  );
+  if (compact && !rows.length) rows.push(...runs);
+  if (compact || order === "issues") rows.sort((a, b) => b.issues - a.issues);
+  else if (order === "slow") rows.sort((a, b) => (b.slow?.duration_ms ?? -1) - (a.slow?.duration_ms ?? -1));
+  else if (order === "elapsed") rows.sort((a, b) => (b.duration ?? -1) - (a.duration ?? -1));
+  const items = rows.slice(0, compact ? 4 : settings.limit);
+  const labels = Object.fromEntries((steps || []).map((s) => [s.step, s.label]));
+  if (step && !Object.hasOwn(labels, step)) labels[step] = step;
+  const find = `<form id="diag-query" class="tools">
+    <label>관측 단계<select name="step">${choices(labels, step, "전체 단계")}</select></label>
+    <label class="check"><input name="errors" type="checkbox" ${errors ? "checked" : ""}>오류·경고만</label>
+    <button>조회</button>${filtered ? '<button class="text" type="button" data-browse>조건 해제</button>' : ""}</form>
+    <form class="tools" id="diag-open"><input name="run" aria-label="실행 UUID" type="search" placeholder="실행 UUID로 바로 찾기" pattern="${uuid}" required maxlength="36" autocomplete="off" spellcheck="false"><button>흐름 열기</button></form>`;
+  const messages = [
+    observed_at ? `${stamp(observed_at, true)} KST 기준` : "",
+    logs ? `이벤트 ${number(logs.events.length)}건 · 실행 ID ${number(runs.length)}개` : "",
+    logs?.truncated ? "일부 조회" : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const controls = `<div class="controls">
+    ${!filtered ? `<select aria-label="불러온 기록 분류" id="diag-kind">${choices(byType, kind)}</select>` : ""}
+    <select aria-label="불러온 기록 정렬" id="diag-sort">${choices({ recent: "최근 관측순", issues: "이상 신호순", slow: "단계 시간순", ...(!filtered ? { elapsed: "실행 시간순" } : {}) }, order)}</select>
+  </div>`;
+  const warning =
+    logWarning(logs) +
+    (error
+      ? `<p role="alert">${escape(error)} <button class="text" data-log-retry>처음부터 조회</button></p>`
+      : "");
+  const match = logs?.step;
+  const scope = filtered
+    ? `조건에 맞는 이벤트만 표시합니다. 실행을 열면 같은 ID의 전체 단계를 다시 조회합니다.${match ? ` 진단 로그의 <code>${escape(match)}</code> 분류는 여러 업무를 포함할 수 있습니다.` : ""}`
+    : "시각은 마지막 관측 기준입니다. 실행을 열면 전체 순서와 상위 호출을 확인할 수 있습니다.";
+  const body = !items.length
+    ? !warning && !loading
+      ? `<p class="server-note">${runs.length ? "불러온 이벤트에서 이 분류에 해당하는 기록이 없습니다." : "조회 범위에서 일치하는 이벤트를 찾지 못했습니다."}</p>`
+      : ""
+    : grid(
+        ["마지막 관측 · ID", "관측 순서 일부", "상태 · 이벤트", "이상 신호", "최장 관측 단계", "실행 시간"],
+        items.map((r) => diagnosticRow(r, filtered)).join(""),
+        "diag-runs",
+      );
+  return `<section class="diagnostics">
+     ${compact ? "" : `<div class="row diag-find">${find}</div>`}
+     <div class="row"><h2>${compact ? "최근 실행 흐름" : "진단 이벤트"} <small>CloudWatch</small></h2>
+      ${compact ? '<button data-browse class="text">실행 기록 전체 보기 →</button>' : controls}</div>
+     <p class="muted">${messages} ${compact ? " · 이상 신호가 많은 실행 우선" : ""}</p>
+     ${compact ? "" : `<p class="muted">${scope}</p>`}
+     ${warning}${body}
+     ${loading ? '<p role="status" class="muted">진단 이벤트를 불러오는 중…</p>' : ""}
+     ${logs?.truncated && !logs.cursor ? '<p class="muted">이전 기록이 더 있을 수 있습니다. 기간이나 단계를 좁혀 다시 조회하세요.</p>' : ""}
+     ${
+       compact
+         ? ""
+         : `<div class="pager">${items.length ? `불러온 ID ${number(rows.length)}개 중 ${number(items.length)}개` : ""}
+     ${rows.length > items.length ? "<button data-show-more>50개 더 보기</button>" : ""}
+     ${logs?.cursor && !error ? `<button data-log-more ${loading ? "disabled" : ""}>이전 이벤트 더 불러오기</button>` : ""}
+     </div>`
+     }
+  </section>`;
 }
