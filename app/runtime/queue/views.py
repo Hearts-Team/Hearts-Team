@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, Field
 
-from app.contracts import Scope
+from app.contracts import ApprovalStatus, Scope
 from app.runtime.events import EventHistory, RunEvent
 
 from . import store
@@ -322,12 +322,21 @@ class Views:
         # 옛 실행에는 공개 이력이 없다. SSE 위치와 무관하게 매번 새 화면을 준다.
         status = "running"
         if grant.interactive and record.waiting:
-            if record.approval and await store.one(
-                cur, "SELECT 1 WHERE %s>clock_timestamp()", (record.approval.expires_at,)
+            approval, question = record.approval, record.clarification
+            if (
+                approval
+                and approval.status == ApprovalStatus.PENDING
+                and await store.one(
+                    cur, "SELECT 1 WHERE %s>clock_timestamp()", (approval.expires_at,)
+                )
             ):
                 status = "waiting_approval"
-            elif record.clarification and await store.one(
-                cur, "SELECT 1 WHERE %s>clock_timestamp()", (record.clarification.expires_at,)
+            elif (
+                question
+                and question.status == "pending"
+                and await store.one(
+                    cur, "SELECT 1 WHERE %s>clock_timestamp()", (question.expires_at,)
+                )
             ):
                 status = "waiting_clarification"
         return Sync(

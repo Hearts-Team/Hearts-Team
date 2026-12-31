@@ -1,14 +1,26 @@
 """Playground가 명시적으로 요청한 경우에만 읽기 전용 그래프를 실행한다."""
 
 import asyncio
+from contextlib import asynccontextmanager
+from dataclasses import replace
 from threading import Event
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
-from app.runtime import demo, runs
+from app.runtime import demo, router, runs
 
-from .api_helpers import shared_client, stream_result, wait_for_run, web
+from .api_helpers import (
+    HOST,
+    issue,
+    local_client,
+    login,
+    shared_client,
+    stream_result,
+    wait_for_run,
+    web,
+)
+from .openai_helpers import call, response
 
 
 def request(message="월요일 일정과 그 장소의 날씨 알려줘"):
@@ -70,9 +82,61 @@ def test_read_question_keeps_one_scope_and_one_run(proxy):
         assert result["agent_loop"] == "7c"
         assert "팀 회의" in result["message"] and "면접" not in result["message"]
         assert result["summary"]["tool_calls"] == 1
-    # 일반 그래프로 돌아가서 재시작하지 않는다.
+
+
+def test_restart_only_recovers_default_waiting_run(monkeypatch):
+    original = runs.memory_storage()
+
+    @asynccontextmanager
+    async def reopen():
+        yield replace(runs.memory_storage(), store=original.store, saver=original.saver)
+
+    monkeypatch.setattr(router, "open_storage", reopen)
+    with local_client() as client:
+        body = request("일정 알려줘")
+        regular = client.post("/runs", json=body).json()["run_id"]
+        default_path = "/runs/" + regular
+        question = wait_for_run(client, default_path, "waiting_clarification")["clarification"]
+        read_path = begin(client, request("일정 알려줘"))
+        read_id = wait_for_run(client, read_path, "waiting_clarification")["run_id"]
+        assert client.portal.call(original.store.aget, runs.RUNS, regular) is not None
+        assert client.portal.call(original.store.aget, runs.RUNS, read_id) is None
+
+    def forbid_restart(*args, **kwargs):
+        pytest.fail("복원 시 모델을 호출했습니다.")
+
+    monkeypatch.setattr(runs, "build_model", forbid_restart)
+    monkeypatch.setattr(demo, "read_schedule", forbid_restart)
+    with local_client() as client:
+        assert client.get(read_path).status_code == 404
+        resumed = wait_for_run(client, default_path, "waiting_clarification")
+        assert resumed["clarification"] == question and "agent_loop" not in resumed
+        assert set(client.app_state["runs"]) == {UUID(regular)}
+
+
+def test_read_uses_selected_provider_and_meters_one_request(
+    proxy, engine, api, budget_path, monkeypatch
+):
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "openai")
+    sent, responses = api
+    body = request("월요일 일정") | {"mode": "openai"}
+    plan = {"text": body["message"], "choices": ["월요일 일정"], "remainder": "none"}
+    responses.append(response(call("ReadPlan", parts=[plan])))
     with shared_client(proxy) as client:
-        assert client.get(path, headers=web()).status_code == 404
+        login(client, issue(client))
+        origin = {"Origin": f"https://{HOST}"}
+        path = begin(client, body, headers=origin)
+        result = wait_for_run(client, path, "completed")
+        assert result["mode"] == "openai" and "면접" in result["message"]
+        assert begin(client, body, headers=origin) == path
+        run = client.app_state["runs"][UUID(result["run_id"])]
+        storage = client.app_state["storage"]
+        assert run.storage.quotas is run.trace.usage.quotas is storage.quotas
+        assert run.trace.usage.meter == (storage.usage, run.usage_key_id)
+        assert len(sent) == 1 and [t["name"] for t in sent[0]["tools"]] == ["ReadPlan"]
+        usage = client.get("/runs/usage").json()["total"]
+        assert usage["requests"] == 1 and usage["total_tokens"] == 16
 
 
 def test_read_rejects_writes_and_attachments_without_fallback(client):

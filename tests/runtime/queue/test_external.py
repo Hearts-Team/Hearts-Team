@@ -41,6 +41,34 @@ def event(report, value):
     return report.model_copy(update={"event_id": uuid4(), "value": value})
 
 
+@pytest.mark.parametrize(
+    "status,outcome",
+    [
+        ("FAILED", "executed_unknown"),
+        ("CANCELED", "executed_unknown"),
+        ("NO_ANSWER", "failed"),
+        ("BUSY", "failed"),
+        ("REJECTED", "failed"),
+        ("NOT_DIALED", "failed"),
+    ],
+)
+def test_end_without_report_releases_line_but_never_redials(reopen, status, outcome):
+    async def check():
+        async with database(reopen) as (a, b):
+            scope, node = actor(), await activate(a)
+            ticket, handoff, origin = await call(a, node, scope)
+            assert await a.settle(ticket, handoff)
+            assert await a.release(ticket)
+            ended = event(origin, status)
+            assert await receive(b, scope, ended) == "stored"
+            assert await receive(a, scope, ended) == "duplicate"
+            assert (await slot(b, ticket))["proof_id"] == ended.event_id
+            assert (await a.snapshot(scope, ticket.run_id)).outcome == outcome
+            assert not await b.claim(node, 1, uuid4())
+
+    asyncio.run(check())
+
+
 def test_inconsistent_no_dial_proof_does_not_release_line(reopen):
     async def check():
         async with database(reopen) as (a, b):

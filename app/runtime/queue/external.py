@@ -198,6 +198,9 @@ def _decision(row, now, end, report):
         return "executed_unknown", None
     if not end or end["received_at"] >= deadline:
         return ("executed_unknown", None) if now >= deadline else (None, deadline)
+    if end["value"] in {"FAILED", "CANCELED"}:
+        # 접수한 통화가 끊기기 전에 상대가 이미 처리했을 수 있다.
+        return "executed_unknown", None
     if end["value"] != "COMPLETED":
         return ("executed_unknown" if report else "failed"), None
     cutoff = min(deadline, end["received_at"] + timedelta(seconds=5))

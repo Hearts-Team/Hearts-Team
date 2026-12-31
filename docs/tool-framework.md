@@ -82,8 +82,14 @@ tools = ReadTools(
     calendar=CalendarDays(store, received_date_kst, ("오늘", "내일"), calendar_revision),
 )
 session = ReadSession(
-    task, model, catalog=tools, authorize=current_grant, limits=limits,
-    quotas=quotas, quota_subject=subject, usage_ledger=key_ledger,
+    task,
+    model,
+    catalog=tools,
+    authorize=current_grant,
+    limits=limits,
+    quotas=quotas,
+    quota_subject=subject,
+    usage_ledger=key_ledger,
 )
 report = await session.wait()
 ```
@@ -103,8 +109,13 @@ report = await session.wait()
 
 ```python
 session = ReadSession(
-    task, model, catalog=lambda current: trip_catalog(current, fetch),
-    authorize=current_grant, limits=limits, quotas=quotas, quota_subject=subject,
+    task,
+    model,
+    catalog=lambda current: trip_catalog(current, fetch),
+    authorize=current_grant,
+    limits=limits,
+    quotas=quotas,
+    quota_subject=subject,
     usage_ledger=key_ledger,
 )
 shown = session.target
@@ -189,8 +200,8 @@ when = ReadCondition(source="weather", true_codes=("rain",), false_codes=("clear
 단일 서버의 자유 요청 경로에서 기능 모듈이 아래 두 필드를 함께 지정하면 종료 전에 대안을 요청할 수 있습니다. 원 요청과 제약, 권한 안에서 다른 근거를 얻을 수 있는 읽기 방법만 등록합니다. 각 이름은 등록한 모든 실패 원인에 허용돼야 합니다. 허용 범위나 방식이 바뀌면 `revision`을 증가시키세요.
 
 ```python
-replan_on=(ReadCause.NO_MATCH,),
-alternative_methods=("같은 지역의 다른 카페 목록 조회",),
+replan_on = (ReadCause.NO_MATCH,)
+alternative_methods = ("같은 지역의 다른 카페 목록 조회",)
 ```
 
 1. `review.action`이 `replan`인 경우에만 `targets` 중 공개 방법이 등록된 목표를 모읍니다. 방법이 없으면 기존 판단까지만 합니다. 결과 불명이나 사용자 답변 대기 중에는 대안을 요청하지 않습니다.

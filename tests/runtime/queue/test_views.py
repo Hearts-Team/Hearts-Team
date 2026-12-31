@@ -10,6 +10,7 @@ import psycopg
 import pytest
 
 from app.runtime import runs
+from app.runtime.clarification import QuestionInput
 from app.runtime.events import RunEvent
 from app.runtime.queue import views
 from app.runtime.queue.commands import Decision, Done, Next, Recorded, Registry, Rejected
@@ -323,6 +324,33 @@ def test_terminal_progress_matches_the_original_effect(reopen, cause, expected):
                 "agent" if expected == "verification_pending" else "result"
             )
             assert (await api.recover(scope, rid)).status == expected
+
+    asyncio.run(check())
+
+
+def test_legacy_answer_wait_after_an_approval_does_not_request_approval_again(reopen, monkeypatch):
+    model = script([call(amount=3)])
+    use(monkeypatch, model, Bank().spec())
+
+    async def check():
+        async with database(reopen) as (a, _), reopen() as storage:
+            rights = grant()
+            api = Views(a, lambda *_: rights)
+            run, row = await pending_record(storage)
+            key = str(run.id)
+            row["approval"]["status"] = "approved"
+            row["clarification"] = (
+                QuestionInput(question="어느 항목인가요?").prepare().model_dump(mode="json")
+            )
+            await storage.store.aput(runs.RUNS, key, row)
+            assert (await api.recover(run.task.scope, run.id)).status == "waiting_clarification"
+            row["clarification"]["expires_at"] = (
+                datetime.now(UTC) - timedelta(seconds=1)
+            ).isoformat()
+            await storage.store.aput(runs.RUNS, key, row)
+            assert (await api.recover(run.task.scope, run.id)).status == "running"
+            assert model.ainvoke.await_count == 1
+            await storage.store.adelete(runs.RUNS, key)
 
     asyncio.run(check())
 

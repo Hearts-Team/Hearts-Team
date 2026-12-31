@@ -91,8 +91,8 @@ function showHint(error = "") {
   }
   if (!error && readLoop.checked) {
     hint.className = "";
-    const model = mode.value === "mock" ? "오프라인" : "선택한 모델에 요청 전송";
-    hint.textContent = model + " · 가상 조회만 가능 · 이전 대화와 분리 · 서버 재시작 시 종료";
+    const model = mode.value === "mock" ? "오프라인" : modelHint();
+    hint.textContent = "가상 조회만 가능 · 이전 대화와 분리 · 서버 재시작 시 종료 · " + model;
     return;
   }
   hint.className = error ? "error" : "";
@@ -1094,6 +1094,9 @@ function modelHint() {
     if (config.shared) return "공용 서버에 " + provider + " 설정이 필요합니다. 서버 담당자에게 문의하세요.";
     return openai ? "위의 'OpenAI 키 입력'을 눌러 키를 넣으세요."
       : ".env에서 BEDROCK_PROJECT_ID와 모델 설정을 확인하고 서버를 다시 시작하세요.";
+  }
+  if (readLoop.checked) {
+    return "질문을 " + provider + "에 전송하며 요금이 발생합니다. 개인 정보와 비공개 링크는 입력하지 마세요.";
   }
   const memory = config.memory_enabled ? "기억을 다음 대화에도 씁니다. '잊어 줘'라고 하면 지웁니다. " : "";
   const browser = config.browser ? "브라우저 판단에는 AWS를 사용합니다. " : "";
