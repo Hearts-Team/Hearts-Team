@@ -12,7 +12,7 @@ from app.core import gateway
 from app.core.config import ModelRole
 from app.core.usage import UsageTracker
 
-from . import mobile_android, mobile_android_buttons, mobile_cart, mobile_guides
+from . import mobile_cart, mobile_guides, mobile_native, mobile_native_buttons
 from .mobile_navigation import Navigation
 from .task_skills import task_skill
 
@@ -122,17 +122,17 @@ async def choose(
     cart_quantity: int | None = None,
     navigation: Navigation | None = None,
     *,
-    android: mobile_android.Notes | None = None,
+    native: mobile_native.Notes | None = None,
     added: bool = False,
     refused: dict[str, str] | None = None,
 ) -> Choice:
-    """현재 화면에서 한 동작을 고른다. Android에서는 거절된 항목과 이유도 보낸다."""
+    """현재 화면에서 한 동작을 고른다. 네이티브 앱에서는 거절된 항목과 이유도 보낸다."""
     # 네이티브 항목 ID에는 계정 정보나 긴 숫자가 들어갈 수 있다. 순번은 이 화면에만 유효하다.
     view = screen.model_dump(exclude={"app_key", "screen_rev"}, exclude_none=True)
     blocked, directions = (navigation or Navigation()).blocked(screen)
     rules = RULES
-    if android:
-        rules += mobile_android.RULES + (mobile_android.ADDED if added else "")
+    if native:
+        rules += native.rules() + (mobile_native.ADDED if added else "")
     if refused:
         blocked |= refused.keys()
         reasons = " ".join(dict.fromkeys(refused.values()))
@@ -159,14 +159,14 @@ async def choose(
     }
     if cart_quantity is not None:
         data["cart_quantity"] = cart_quantity
-    if android:
-        data |= android.data()
+    if native:
+        data |= native.data()
     if skill := task_skill(instructions[-1]):
         data["task_skill"] = skill
         # 안내도 모델이 실제로 고를 수 있는 동작을 기준으로 고른다. 수량을 허락받지 않았으면 담을 수 없다.
-        if android and (
+        if native and (
             guide := mobile_guides.app_guide(
-                screen, skill["id"], blocked, cart_quantity is not None
+                screen, skill["id"], blocked, cart_quantity is not None, platform=native.platform
             )
         ):
             data["app_guide"] = guide
@@ -204,8 +204,8 @@ async def choose(
     return choice
 
 
-def cart_control(label: str, android: mobile_android.Notes | None) -> str | None:
-    return (mobile_android_buttons if android else mobile_cart).control(label)
+def cart_control(label: str, native: mobile_native.Notes | None) -> str | None:
+    return (mobile_native_buttons if native else mobile_cart).control(label)
 
 
 def validate(
@@ -217,7 +217,7 @@ def validate(
     cart_sent: bool = False,
     cart_applied: bool = False,
     cart_quantity: int | None = None,
-    android: mobile_android.Notes | None = None,
+    native: mobile_native.Notes | None = None,
 ):
     """화면 내용이나 모델이 새 권한을 만들 수 없다. 허용된 선택이면 명령 인자만 돌려준다."""
     target = next((e for e in screen.elements if e.id == choice.target), None)
@@ -238,8 +238,8 @@ def validate(
             if cart_quantity is not None and not (
                 cart_applied
                 and (
-                    android.confirmed(target, screen, cart_quantity)
-                    if android
+                    native.confirmed(target, screen, cart_quantity)
+                    if native
                     else mobile_cart.confirmed(target, screen, cart_quantity)
                 )
             ):
@@ -263,22 +263,22 @@ def validate(
         return {"direction": choice.direction}
     if not target or choice.op not in target.actions or choice.direction:
         raise ValueError("대상과 동작이 맞지 않습니다.")
-    kind = cart_control(target.label, android) if choice.op == "tap" else None
-    writes = mobile_android_buttons.commits(target) if android else WRITE.search(target.label)
+    kind = cart_control(target.label, native) if choice.op == "tap" else None
+    writes = mobile_native_buttons.commits(target) if native else WRITE.search(target.label)
     if kind and cart_quantity is not None:
         count = (
-            android.quantity(kind, target, screen) if android else mobile_cart.visible_count(screen)
+            native.quantity(kind, target, screen) if native else mobile_cart.visible_count(screen)
         )
         mobile_cart.check_tap(kind, cart_quantity, count, sent=cart_sent)
-        if android and kind == "add":
-            android.check_add(target, screen)
+        if native and kind == "add":
+            native.check_add(target, screen)
     elif kind in ("add", "up", "down") or writes:
         raise ValueError("사용자 확인이 필요한 항목입니다.")
-    if android and mobile_android_buttons.empties_cart(target, screen):
+    if native and mobile_native_buttons.empties_cart(target, screen):
         raise ValueError("기존 장바구니가 비워집니다. 사용자에게 확인을 받아야 합니다.")
-    # Android의 context는 버튼 옆의 글이다. 버튼이 하는 일은 기기가 이름과 함께 확인한다.
+    # 네이티브 앱의 context는 버튼 옆의 글이다. 버튼이 하는 일은 기기가 이름과 함께 확인한다.
     if (
-        not android
+        not native
         and WRITE.search(target.context or "")
         and not (
             kind and cart_quantity is not None and mobile_cart.control(target.context or "") == kind

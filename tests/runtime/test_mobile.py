@@ -257,17 +257,20 @@ def test_pause_during_model_and_poll(api_client, fixture, monkeypatch):
         ("버거를 한 개 담아줘", "shopping/cart", "cart/tabs", None, "handoff"),
     ],
 )
-def test_android_guidance_and_partial_outcome(
-    api_client, fixture, api, monkeypatch, goal, skill, guide, status, expected
+@pytest.mark.parametrize(
+    "platform,app", [("android", "com.sampleapp"), ("ios", "com.jawebs.baedal")]
+)
+def test_native_guidance_and_partial_outcome(
+    api_client, fixture, api, monkeypatch, goal, skill, guide, status, expected, platform, app
 ):
     """실제 SDK 요청과 합성 응답. 같은 담기 근거가 있어도 전체 요청이 미완료이면 종료를 거절한다."""
     client, _, headers = api_client
     sent, replies = api
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
     monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
-    app = "com.sampleapp"
+    headers = headers | {"X-Hearts-Platform": platform}
     fixture["start"]["message"] = goal
-    fixture["start"]["mobile"].update(platform="android", allowed_apps=[app], cart_quantity=1)
+    fixture["start"]["mobile"].update(platform=platform, allowed_apps=[app], cart_quantity=1)
     path = start(client, headers, fixture)
     turn = fixture["first"]
     screen = turn["screen"]
@@ -398,6 +401,64 @@ def test_vision_sdk_request(api_client, fixture, api, monkeypatch, run_logs, cap
     assert len(sent) == 1
     client.post(path + "/cancel", headers=headers, json={}).raise_for_status()
     assert JPEG not in str(run_logs()) and JPEG not in caplog.text
+
+
+def test_iphone_vision_uses_native_options_and_preserves_device_handles(
+    api_client, fixture, api, monkeypatch
+):
+    client, _, headers = api_client
+    sent, replies = api
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
+    app = "com.jawebs.baedal"
+    fixture["start"]["message"] = "버거 한 개 담아줘"
+    fixture["start"]["mobile"].update(vision=True, allowed_apps=[app], cart_quantity=1)
+    path = start(client, headers, fixture)
+    turn = fixture["first"]
+    turn["screen"].update(
+        app_key=app,
+        image_jpeg=JPEG,
+        elements=[
+            dict(id="title", role="text", label="버거", actions=[]),
+            dict(
+                id="option",
+                role="link",
+                label="기본",
+                context="현재 선택됨 · 크기 필수",
+                actions=[],
+            ),
+            dict(id="basket", role="link", label="담기", actions=["tap"]),
+        ],
+    )
+    replies.append(
+        response(
+            call(
+                "VisualChoice",
+                scene="task_sheet",
+                route="proceed",
+                op="tap",
+                target="3",
+                direction="",
+                text="",
+                message="",
+            )
+        )
+    )
+    result = client.post(path + "/mobile", json=turn, headers=headers).raise_for_status().json()
+    assert result["target"] == "basket" and result["app_key"] == app
+    assert len(sent) == 1
+    system = str(sent[0]["input"][0])
+    assert "Android" not in system and "이미지 없이" not in system and "popup" in system
+    parts = sent[0]["input"][-1]["content"]
+    assert [p["image_url"] for p in parts if p["type"] == "input_image"] == [
+        "data:image/jpeg;base64," + JPEG
+    ]
+    body = json.loads(next(p["text"] for p in parts if p["type"] == "input_text"))
+    assert body["seen"]["required"] == {"크기 필수": "선택됨"}
+    assert body["app_guide"]["id"] == "product/options"
+    assert body["screen"]["elements"][1]["actions"] == []
+    assert app not in str(sent)
+    client.post(path + "/cancel", headers=headers, json={}).raise_for_status()
 
 
 def test_vision_scope_and_payload(api_client, fixture, api, caplog):
@@ -555,8 +616,8 @@ def test_local_element_ids_stay_private_and_cannot_repeat_actions(
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
     monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
     choice = dict(op="tap", target="1", text="", direction="", message="")
-    # Android는 누를 수 없는 선택이면 그 항목을 빼고 다시 묻는다. 끝까지 같은 답이면 멈춘다.
-    calls = 2 if platform == "ios" else 1 + mobile.ANDROID_CHOICES
+    # 네이티브 앱에서 누를 수 없는 선택이면 그 항목을 빼고 다시 묻는다. 끝까지 같은 답이면 멈춘다.
+    calls = 1 + mobile.NATIVE_CHOICES
     for _ in range(calls):
         replies.append(response(call("Choice", **choice)))
     app_key = "org.example.shop"

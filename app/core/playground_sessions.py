@@ -6,6 +6,7 @@ from time import monotonic
 from uuid import UUID
 
 from fastapi import Request, Response
+from starlette.requests import HTTPConnection
 
 COOKIE = "__Host-hearts-session"
 SESSION_SECONDS = 8 * 60 * 60
@@ -28,7 +29,7 @@ class PlaygroundSessions:
         )
         return response
 
-    def key_id(self, request: Request) -> UUID | None:
+    def key_id(self, request: HTTPConnection) -> UUID | None:
         token = request.cookies.get(COOKIE, "")
         session = self._sessions.get(token)
         if session is None:

@@ -163,7 +163,8 @@ jobs:
           uv run --locked --extra browser pytest -q -n 4 --dist worksteal --max-worker-restart=0 \
             -m chromium tests/interaction tests/integration --junitxml="$report"
           python tools/ci_test_report.py "$report" \
-            tests.interaction.test_playground_ui tests.interaction.computer_use tests.integration \
+            tests.interaction.test_playground_ui tests.interaction.test_playground_socket_live \
+            tests.interaction.computer_use tests.integration \
             tests.interaction.computer_use.test_{automatic,chromium,masking,plans,public_search,widgets} \
             tests.integration.test_real_order_{browser,shop_browser,shop_candidates}
 

@@ -736,7 +736,7 @@ def test_deleting_files_needs_approval_and_reports_the_result(monkeypatch, lab, 
         status = ApprovalStatus.REJECTED if decision == "rejected" else ApprovalStatus.APPROVED
         assert run.decide(status)
         await run.worker
-        assert run.result.status == "completed"
+        assert run.result.status == ("partial_failed" if decision == "partial" else "completed")
         result = tool_result(model, "d1")
         left = {"approved": 0, "rejected": 2, "partial": 1}[decision]
         assert len(lab.rows) == left
@@ -780,7 +780,11 @@ def test_restart_during_deletion_only_checks_what_is_gone(monkeypatch, lab, reop
         async with reopen() as storage:
             restored = (await runs.restore_runs(storage, None))[run.id]
             await until(lambda: restored.result)
-            assert restored.result.message == "확인했어요"
+            if left:
+                assert restored.result.status == "partial_failed"
+                assert "일부" in restored.result.message
+            else:
+                assert restored.result.message == "확인했어요"
 
     asyncio.run(scenario())
     assert len(calls) == 2 and len(lab.rows) == left

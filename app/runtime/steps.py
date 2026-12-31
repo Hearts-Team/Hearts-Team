@@ -106,7 +106,15 @@ async def _call_tool(
     result = await trace.invoke_tool(request.tool.name, execute(execution))
     if isinstance(result, ToolMessage) and isinstance(result.artifact, ToolOutcome):
         # 분류는 이벤트에 기록했다. 체크포인트에 사용자 정의 열거형을 저장하지 않는다.
-        clean = result.model_copy(update={"artifact": None})
+        clean = result.model_copy(
+            update={
+                "artifact": None,
+                "response_metadata": {
+                    **result.response_metadata,
+                    "read_outcome": result.artifact.value,
+                },
+            }
+        )
         if observer is not None:
             if result.tool_call_id == request.tool_call["id"] and result.name == request.tool.name:
                 observer.completed(result.tool_call_id, result.artifact)
@@ -341,9 +349,14 @@ class ToolDispatcher:
             return {"step": result}
 
         content, outcome = result
+        message = ToolMessage(
+            content,
+            tool_call_id=call["id"],
+            name=call["name"],
+            response_metadata={"read_outcome": outcome.value},
+        )
         if self.observer is not None:
             self.observer.completed(call["id"], outcome)
-        message = ToolMessage(content, tool_call_id=call["id"], name=call["name"])
         await trace.close_step(AgentEventType.TOOL_COMPLETED, tool_outcome=outcome)
         return {"step": None, "messages": [message]}
 

@@ -72,13 +72,23 @@
         <div id="history" role="log" aria-live="polite"></div>
       </div>
       <footer>
-        <div class="loop-bar">
-          <span id="loopLabel">Agent Loop</span>
-          <div class="loop-options" role="radiogroup" aria-labelledby="loopLabel">
-            <label><input type="radio" name="loop" value="default" id="defaultLoop" autocomplete="off" checked><span>기존</span></label>
-            <label><input type="radio" name="loop" value="7c" id="readLoop" autocomplete="off"><span>7c · 읽기 전용</span></label>
+        <div class="run-options">
+          <div class="loop-bar">
+            <span id="loopLabel">Agent Loop</span>
+            <div class="loop-options" role="radiogroup" aria-labelledby="loopLabel">
+              <label><input type="radio" name="loop" value="default" id="defaultLoop" autocomplete="off" checked><span>기존</span></label>
+              <label><input type="radio" name="loop" value="7c" id="readLoop" autocomplete="off"><span>7c · 읽기 전용</span></label>
+            </div>
+          </div>
+          <div class="loop-bar">
+            <span id="transportLabel">수신 방식</span>
+            <div class="loop-options" role="radiogroup" aria-labelledby="transportLabel">
+              <label><input type="radio" name="transport" value="sse" id="sseTransport" autocomplete="off" checked><span>SSE</span></label>
+              <label><input type="radio" name="transport" value="7b" id="wsTransport" autocomplete="off"><span>7b · WebSocket</span></label>
+            </div>
           </div>
         </div>
+        <p id="transportNotice" role="status"></p>
         <form>
           <textarea id="question" aria-label="메시지" rows="1" maxlength="4000" placeholder="Hearts에게 메시지를 보내세요"></textarea>
           <button type="button" class="outline" id="phone" hidden title="입력한 내용으로 전화 초안 만들기">전화 준비</button>
