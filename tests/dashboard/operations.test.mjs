@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { diagnosticList } from "../../app/web/dashboard/cloud.js";
 import { modelCatalog, workMatrix } from "../../app/web/dashboard/operations.js";
 
 const interval = { start_date: "2026-12-31", end_date: "2027-01-02", persistent: true };
@@ -197,4 +198,22 @@ test("업무 필터는 전체 실행 행을 유지하고 해당 업무의 관측
     Array.from(html.matchAll(/data-diagnostic-step="([^"]+)"/g), (m) => m[1]),
     ["task", "llm.mobile_use", "llm.shopping"],
   );
+});
+
+test("diagnostic coverage keeps server counts distinct from partial, filtered and missing logs", () => {
+  const steps = [step("llm.mobile_use", { label: "<mobile>", p95_ms: null, failed: 2 })];
+  const view = (extra = {}, errors = false) =>
+    diagnosticList(
+      { logs: { status: "ok", events: [], step: "llm.mobile_plan", ...extra } },
+      { step: "llm.mobile_use", errors, limit: 50 },
+      steps,
+    );
+  assert.match(view(), /&lt;mobile&gt;.*종료 12건.*실패 2건.*P95 —/);
+  assert.match(view(), /모의 실행을 제외/);
+  assert.match(view(), /실행별 순서를 확인할 수 없습니다/);
+  assert.match(view({ cursor: "next", truncated: true }), /이전 이벤트를 더 불러오세요/);
+  for (const html of [view({ status: "denied" }), view({}, true), view({ truncated: true })]) {
+    assert.match(html, /종료 12건/);
+    assert.doesNotMatch(html, /실행별 순서를 확인할 수 없습니다|<mobile>/);
+  }
 });
