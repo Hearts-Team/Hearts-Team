@@ -114,6 +114,7 @@ def test_replan_respects_budget_and_does_not_accept_unsupported_completion(limit
         "다시 성공했어요.",
     )
     result, trace = run(model, reader(old_index), max_model_calls=limit)
+    assert "가능한 조회 단계는 1" in model.ainvoke.await_args_list[1].args[0][0].text
     assert trace.model_calls == expected and trace.tool_calls == 1
     assert result.status == "partial_failed" and "실패" in result.message
 
@@ -152,3 +153,59 @@ def test_confirmed_change_allows_same_read_again_on_the_original_run():
         assert [a.operation_id for a in sent] == [approval.action.operation_id]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("resolved", [False, True])
+def test_unplanned_unknown_cannot_be_cleared_by_model_or_unrelated_success(resolved):
+    seen = []
+
+    @tool(response_format="content_and_artifact")
+    def source(number: int):
+        """요청한 자료의 근거를 확인한다."""
+        seen.append(number)
+        if number == 1:
+            return "근거 없음", ToolOutcome.UNKNOWN
+        return "새 조건 확인", ToolOutcome.SUCCEEDED
+
+    sent = []
+    model = script(
+        [call("source", "original", number=1)],
+        [call("source", "again", number=1)],
+        [call("lookup", "unrelated")],
+        send("early"),
+        *([[call("source", "new", number=2)]] if resolved else []),
+        "확인했습니다.",
+    )
+    result, trace = run(model, reader(source), reader(lookup), submit_spec(sent))
+    assert not sent and "미확인" in model.ainvoke.await_args_list[4].args[0][-1].text
+    assert seen == ([1, 2] if resolved else [1])
+    assert trace.tool_calls == (3 if resolved else 2)
+    assert result.status == ("completed" if resolved else "partial_failed")
+    if not resolved:
+        assert "확인하지 못했어요" in result.message
+
+
+@pytest.mark.parametrize("outcome", [ToolOutcome.UNKNOWN, ToolOutcome.FAILED])
+def test_one_source_cannot_verify_another_goal_and_unlock_approval(outcome):
+    sent, seen = [], []
+
+    @tool(response_format="content_and_artifact")
+    def source(number: int):
+        """가상 자료 번호로 조회한다."""
+        seen.append(number)
+        return "자료", outcome if number == 1 else ToolOutcome.SUCCEEDED
+
+    model = script(
+        plan(step("A", "source"), step("B", "source"), step("A 신청", "submit", 1)),
+        [call("source", "a", number=1)],
+        [call("source", "b", number=2)],
+        send("north"),
+        "신청했습니다.",
+    )
+    result, trace = run(model, reader(source), submit_spec(sent), max_model_calls=5)
+    assert result.status == "partial_failed" and not sent
+    assert seen == [1] and trace.tool_calls == 1
+    history = [c.args[0] for c in model.ainvoke.await_args_list]
+    assert "가능한 조회 단계는 2" not in history[2][0].text
+    assert "구분할 수 없어" in history[3][-1].text
+    assert "선행" in history[4][-1].text

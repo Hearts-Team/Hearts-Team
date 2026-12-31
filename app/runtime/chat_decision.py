@@ -50,8 +50,31 @@ def intercept(
     if any(c["name"] not in specs or specs[c["name"]].needs_approval for c in calls):
         return {}
     previous = None
-    if len(calls) == 1 and not specs[calls[0]["name"]].stepper:
-        previous = _previous(state, calls[0])
+    plan = state.get("plan", [])
+    if len(calls) == 1:
+        call = calls[0]
+        name = call["name"]
+        index = planner.select(plan, name)
+        # 관찰은 도구 이름으로 첫 미완료 단계에 귀속된다. 앞 조회가 불확실할 때
+        # 다른 목표의 성공을 그 근거로 쓰지 않도록 먼저 계획에서 도구를 구분한다.
+        if (
+            index is not None
+            and plan[index]["outcome"] != "pending"
+            and any(s["tool"] == name and planner.ready(plan, s) for s in plan[index + 1 :])
+        ):
+            trace.log.event("decision_7c", "stopped")
+            return {
+                "messages": [
+                    ToolMessage(
+                        "같은 도구의 미완료 단계를 구분할 수 없어 조회하지 않았습니다. "
+                        "계획에서 조회 방법을 구분하거나 미확인 결과를 안내하세요.",
+                        name=name,
+                        tool_call_id=call["id"],
+                    )
+                ]
+            }
+        if not specs[name].stepper:
+            previous = _previous(state, call)
     refs = tuple(str(i) for i in range(len(calls)))
     snapshot = ReadSnapshot(
         basis=_basis(trace, state),
@@ -81,6 +104,19 @@ def intercept(
     }
 
 
+def unconfirmed(state: AgentState) -> bool:
+    """미확인이라 생략한 조회는 동일 도구의 새 성공 근거가 있어야 해소된다."""
+    pending = set()
+    for message in state["messages"]:
+        if not isinstance(message, ToolMessage) or message.status != "success":
+            continue
+        if message.response_metadata.get("7c_skip") == ToolOutcome.UNKNOWN:
+            pending.add(message.name)
+        elif message.response_metadata.get("read_outcome") == ToolOutcome.SUCCEEDED:
+            pending.discard(message.name)
+    return bool(pending)
+
+
 @dataclass(frozen=True)
 class Review:
     guidance: str
@@ -88,7 +124,12 @@ class Review:
 
 
 def review(
-    state: AgentState, specs: dict[str, ToolSpec], trace: RunTrace, *, budget: bool
+    state: AgentState,
+    specs: dict[str, ToolSpec],
+    trace: RunTrace,
+    *,
+    budget: bool,
+    prompting: bool = False,
 ) -> Review | None:
     """모델이 만든 목표 문장 대신 서버가 확인한 단계 번호·의존성·결과만 사용한다."""
     plan = state.get("plan", [])
@@ -108,7 +149,7 @@ def review(
         outcome = step["outcome"]
         if outcome == "succeeded":
             causes[ref] = ReadCause.MET
-        elif not planner.ready(plan, step):
+        elif planner.select(plan, step["tool"]) != i - 1:
             causes[ref] = ReadCause.PREREQUISITE
         elif outcome == "pending":
             causes[ref] = ReadCause.OMITTED
@@ -137,7 +178,10 @@ def review(
             model_available=budget,
         )
     )
-    retry = budget and state.get("plan_repairs", 0) < ReadLimits().max_replans
+    # 보완 기회는 예약할 때 차감된다. 해당 프롬프트를 만들 때만 이번 한 건을 반영한다.
+    used = state.get("plan_repairs", 0)
+    reserved = prompting and state.get("retry_plan", False)
+    retry = budget and used - int(reserved) < ReadLimits().max_replans
     assessment = review_reads(basis, causes, alternatives, budget_available=retry, stopped=None)
     trace.log.event("decision_7c", "completed")
     # 쓰기·승인과 그 선행 조건의 보완은 기존 계획기가 계속 담당한다.
@@ -148,7 +192,10 @@ def review(
     )
     if proposal.kind == "read":
         numbers = ", ".join(proposal.evidence_refs)
-        return Review(f"지금 가능한 조회 단계는 {numbers}입니다. 확인한 단계는 재사용하세요.", True)
+        hint = f"지금 가능한 조회 단계는 {numbers}입니다. 확인한 단계는 재사용하세요."
+        if assessment.action == "verify":
+            hint += " 미확인 결과를 성공으로 간주하지 마세요."
+        return Review(hint, True)
     if assessment.action == "verify":
         return Review("조회 결과가 미확인입니다. 성공으로 간주하지 마세요.", action)
     if assessment.action == "replan":
