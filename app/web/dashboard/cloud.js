@@ -490,13 +490,22 @@ export function diagnosticList(data, settings, steps, compact = false) {
     (error
       ? `<p role="alert">${escape(error)} <button class="text" data-log-retry>처음부터 조회</button></p>`
       : "");
+  const metric = step && steps?.find((s) => s.step === step);
+  const context = metric
+    ? `<p class="diag-metrics"><strong>서버 집계 · ${escape(metric.label)}</strong> · 종료 ${number(metric.calls)}건 · 실패 ${number(metric.failed)}건 · P95 ${time(metric.p95_ms)}</p>`
+    : "";
   const match = logs?.step;
   const scope = filtered
     ? `조건에 맞는 이벤트만 표시합니다. 실행을 열면 같은 ID의 전체 단계를 다시 조회합니다.${match ? ` 진단 로그의 <code>${escape(match)}</code> 분류는 여러 업무를 포함할 수 있습니다.` : ""}`
     : "시각은 마지막 관측 기준입니다. 실행을 열면 전체 순서와 상위 호출을 확인할 수 있습니다.";
+  let empty = "조회 범위에서 일치하는 이벤트를 찾지 못했습니다.";
+  if (runs.length) empty = "불러온 이벤트에서 이 분류에 해당하는 기록이 없습니다.";
+  else if (logs?.cursor) empty = "이 페이지에 일치하는 이벤트가 없습니다. 이전 이벤트를 더 불러오세요.";
+  else if (logs?.status === "ok" && !logs.truncated && metric?.calls > 0 && !errors)
+    empty = "서버에 호출 집계가 있지만 이 기간의 CloudWatch 진단 이벤트가 없어 실행별 순서를 확인할 수 없습니다.";
   const body = !items.length
     ? !warning && !loading
-      ? `<p class="server-note">${runs.length ? "불러온 이벤트에서 이 분류에 해당하는 기록이 없습니다." : "조회 범위에서 일치하는 이벤트를 찾지 못했습니다."}</p>`
+      ? `<p class="server-note">${empty}</p>`
       : ""
     : grid(
         ["마지막 관측 · ID", "관측 순서 일부", "상태 · 이벤트", "이상 신호", "최장 관측 단계", "실행 시간"],
@@ -505,9 +514,11 @@ export function diagnosticList(data, settings, steps, compact = false) {
       );
   return `<section class="diagnostics">
      ${compact ? "" : `<div class="row diag-find">${find}</div>`}
+     ${context}
      <div class="row"><h2>${compact ? "최근 실행 흐름" : "진단 이벤트"} <small>CloudWatch</small></h2>
       ${compact ? '<button data-browse class="text">실행 기록 전체 보기 →</button>' : controls}</div>
      <p class="muted">${messages} ${compact ? " · 이상 신호가 많은 실행 우선" : ""}</p>
+     <p class="muted">서버 집계는 모의 실행을 제외합니다. 진단 로그는 모의 실행이 섞이거나 일부 단계가 빠질 수 있습니다.</p>
      ${compact ? "" : `<p class="muted">${scope}</p>`}
      ${warning}${body}
      ${loading ? '<p role="status" class="muted">진단 이벤트를 불러오는 중…</p>' : ""}

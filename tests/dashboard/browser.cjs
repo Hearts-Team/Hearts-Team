@@ -83,10 +83,13 @@ function diagnostic(query) {
     error_code: "TIMEOUT",
     duration_ms: 980,
   });
-  const events = filtered
-    ? [tool]
-    : [event(1, "task", "started"), tool, event(3, "task", "failed", { duration_ms: 1300 })];
-  const truncated = !!filtered && !more;
+  const missing = filtered === "llm.mobile_use";
+  const events = missing
+    ? []
+    : filtered
+      ? [tool]
+      : [event(1, "task", "started"), tool, event(3, "task", "failed", { duration_ms: 1300 })];
+  const truncated = !!filtered && !more && !missing;
   return {
     enabled: true,
     region: "ap-northeast-2",
@@ -164,7 +167,17 @@ test("server data, diagnostics, pagination and independent outages with no conse
     await visible('.ops [data-diagnostic-step="llm.mobile_use"]');
     assert.match(await page.locator("#content").innerText(), /North/);
 
-    await nav("records");
+    await page.locator('.ops [data-diagnostic-step="llm.mobile_use"]').first().click();
+    await page.getByText(/실행별 순서를 확인할 수 없습니다/).waitFor();
+    const scope = await page.locator(".diag-metrics").innerText();
+    assert.match(scope, /기기 화면 조작 모델/);
+    assert.match(scope, /종료 3건/);
+    assert.match(scope, /실패 1건/);
+    assert.match(scope, /P95 1\.25초/);
+    assert.equal(await page.locator(".diag-runs").count(), 0);
+    await page.locator("#diag-query [data-browse]").click();
+    await diagnosticRow(run).waitFor();
+    assert.equal(await page.locator(".diag-metrics").count(), 0);
     await diagnosticRow(run).click();
     await page.locator("dialog").getByText("진단 이벤트 3건").waitFor();
     assert.match(await page.locator("dialog").innerText(), /TIMEOUT/);
