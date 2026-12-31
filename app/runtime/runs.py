@@ -1833,7 +1833,7 @@ class Run:
             tools.append(ToolSpec(tool=tool, needs_approval=False, display_name="웹 검색"))
         if self.mode != "mock" and self.task.scope.account_id is None and kakao_local.enabled():
             here = nearby.HERE_RULES if self.location else nearby.ASK_RULES
-            rules.append(nearby.SHOW_RULES + nearby.RULES + here)
+            rules.append(nearby.MAP_RULES + nearby.SHOW_RULES + nearby.RULES + here)
             tools.append(
                 ToolSpec(
                     tool=nearby.nearby_tool(
