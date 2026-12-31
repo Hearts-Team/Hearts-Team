@@ -174,6 +174,15 @@ def site_names(url: str) -> tuple[str, ...]:
     return SITE_NAMES.get("www.google.com/maps" if google_maps(url) else urlsplit(url).hostname, ())
 
 
+def _site_address(url: str) -> str:
+    """The pattern for the site's address in a request. Neither Google site stands for the other."""
+    if google_maps(url):
+        return r"(?:(?:www\.)?google\.com/maps|maps\.google\.com)(?![a-z0-9_.-])"
+    host = urlsplit(url).hostname
+    other = r"(?!/maps(?![a-z0-9_.-]))" if host in {"google.com", "www.google.com"} else ""
+    return re.escape(host) + r"(?![a-z0-9_.-])" + other
+
+
 def requested_search(url: str, goal: str) -> bool:
     """A model or a linked page cannot choose a third-party recipient for typed text."""
     host = urlsplit(url).hostname
@@ -189,7 +198,7 @@ def requested_search(url: str, goal: str) -> bool:
     ):
         return False
     return bool(
-        re.search(rf"(?<![a-z0-9_.-]){re.escape(host)}(?![a-z0-9_.-])", goal, re.I)
+        re.search(rf"(?<![a-z0-9_.-]){_site_address(url)}", goal, re.I)
         or any(name in "".join(goal.casefold().split()) for name in site_names(url))
     )
 

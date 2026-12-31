@@ -212,6 +212,13 @@ def test_google_maps_is_named_apart_from_google_search():
     assert not requested_search("https://www.google.com/mapsfake", asked)
     assert not requested_search(maps, "네이버 지도에서 강남역까지 얼마나 걸려?")
     assert not requested_search(maps, "구글 지도 검색하지 마")
+    # An address of the map does not allow typing into web search on the same host.
+    for goal in (given + " 소요시간 알려줘", "https://maps.google.com/ 에서 서울역 찾아줘"):
+        assert requested_search(maps + "/@37.5,126.9,15z", goal)
+        assert not requested_search("https://www.google.com/", goal)
+        assert not requested_search("https://www.google.com/search?q=a", goal)
+    web = "https://www.google.com/ 에서 연필 검색"
+    assert requested_search("https://www.google.com/", web) and not requested_search(maps, web)
 
 
 @chromium
@@ -230,7 +237,7 @@ def test_google_maps_search_waits_until_the_map_has_its_address_and_panel():
             }}, 1200)</script>"""
 
         routes = {
-            maps: later("/maps/"),
+            maps: later("/maps/@37.5,126.9,15z"),
             place: later(
                 "/maps/place/station/", f'<div role="main">{"서울역 지하철역 " * 4}</div>'
             ),
