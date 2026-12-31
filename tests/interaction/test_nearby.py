@@ -425,6 +425,26 @@ def test_chat_that_needs_no_map_gets_none(client, send, monkeypatch):
     send.assert_not_awaited()
 
 
+def test_shown_place_and_the_search_around_it_share_one_run(client, send, monkeypatch):
+    palace = place("가상궁", *HERE, place_url="https://place.map.kakao.com/1")
+    pharmacy = place(
+        "가상약국", HERE[0] + 0.001, HERE[1], place_url="https://place.map.kakao.com/2"
+    )
+    send.side_effect = [found(palace), found(palace), found(pharmacy)]
+    _, path = begin(
+        client,
+        monkeypatch,
+        tool("show_on_map", places=["가상궁"]),
+        tool("find_nearby_places", query="약국", near="가상궁"),
+        AIMessage(content="가상궁에서 110m 거리에 가상약국이 있어요."),
+        location=True,
+    )
+    result = wait_for_run(client, path, "completed")
+    assert result["nearby_map"]["center"]["name"] == "가상궁"
+    assert [p["name"] for p in result["nearby_map"]["places"]] == ["가상약국"]
+    assert "event: location_request\n" not in client.get(path + "/events").text
+
+
 def test_kakao_categories_are_known_codes():
     assert kakao_local.CATEGORIES["카페"] == "CE7"
     assert all(len(code) == 3 for code in kakao_local.CATEGORIES.values())
