@@ -89,12 +89,12 @@ def test_agent_call_uses_the_same_rule(client, engine, fake, kind, owner):
     assert [dial["destination"] for dial in fake.dials] == [OTHER]
 
 
-def test_api_and_web_share_twenty_calls(client, engine, fake):
+def test_api_and_web_share_the_daily_calls(client, engine, fake):
     owner = "apple:a"
     key = issue(engine, owner).api_key
     login(client, {"api_key": key})
     service = client.app.state.phone
-    for _ in range(19):
+    for _ in range(4):
         assert client.portal.call(service.count_dial, scope_for("api", owner)) is None
 
     body = {"phone_number": OTHER, "objective": "영업시간 문의"}
@@ -108,5 +108,5 @@ def test_api_and_web_share_twenty_calls(client, engine, fake):
     assert not response.raise_for_status().json()["error"]
     headers = {"X-API-Key": key}
     response = client.post(CALLS, headers=headers, json=body)
-    assert "발신 한도(20통)" in approve(client, headers, response)["error"]
+    assert "발신 한도(5통)" in approve(client, headers, response)["error"]
     assert len(fake.dials) == 1

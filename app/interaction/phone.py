@@ -358,8 +358,8 @@ class PhoneService:
         self.store: BaseStore = InMemoryStore()
         self.calls: dict[UUID, Call] = {}
         # KAT 유료 발신 비용을 막는다. 0이면 발신하지 않는다.
-        self.daily_per_user = _limit("HEARTS_KAT_DAILY_CALLS", 20)
-        self.daily_total = _limit("HEARTS_KAT_DAILY_CALLS_TOTAL", 100)
+        self.daily_per_user = _limit("HEARTS_KAT_DAILY_CALLS", 5)
+        self.daily_total = _limit("HEARTS_KAT_DAILY_CALLS_TOTAL", 30)
         self._dial_count_lock = asyncio.Lock()
         self._paired_users: dict[UUID, UUID] = {}
 
