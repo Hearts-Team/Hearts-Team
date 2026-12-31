@@ -37,6 +37,8 @@ git log -5 --oneline -- app/interaction/computer_use/guides tests/interaction/co
 
 Keep operations and safety checks in tools. For a runtime Skill, state the task, required facts, decision rule, and when to abstain. For a Playbook, scope an observed cue to a service, screen, and condition that makes it invalid. Find the loader and the actual consumer before editing. If neither exists, show the missing contract to the Coordinator instead of shipping an unread file. Check selection, absence on unrelated requests, another example, and another service when possible. Keep site-only evidence local to the site. Follow [how to maintain guidance](../../../docs/agent-use-validation.md#판단에-필요한-지식). For a Browser Use hint, compare no hint, the current hint, and the candidate with the [browser lab](../../../tools/browser_lab/README.md) before you register it.
 
+When runtime knowledge changes, search tracked docs, README files, development skills (including .agents) and tests by old and new IDs, consumer symbols and task terms. Check present-tense claims against the active code, including claims that a capability is absent. Correct only contradicted claims; preserve dated observations.
+
 ## Leave a reproducible result
 
 Run the smallest relevant check, then repeat the approved live path. Distinguish failure, success, and missing evidence for the environment and for Hearts. Report replacements and the final source of truth. For repeated failures across deployments, use [team metrics](../../../docs/team-metrics.md), not one run. Keep [local work records](../../../docs/work-log.md) private.

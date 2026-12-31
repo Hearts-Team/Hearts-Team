@@ -499,6 +499,8 @@ class Browser:
                 if self.pending is None:
                     self.pending = await ref.frame.evaluate(SAMPLE)
                 if kind == "fill":
+                    # A filter that was set first can have changed the address.
+                    self.fields.address = ref.frame.url
                     self.query = value
                     self.typed = await type_query(target, value)
                 elif kind == "date":
