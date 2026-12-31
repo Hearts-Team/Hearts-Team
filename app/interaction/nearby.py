@@ -1,4 +1,4 @@
-"""사용자가 말한 장소나 요청한 순간의 현재 위치 주변을 찾는다."""
+"""상황에 맞는 장소를 찾아 답변과 함께 지도에 보여 준다."""
 
 import asyncio
 import json
@@ -21,8 +21,25 @@ RADII = (1000, 3000, 10_000)
 EARTH_RADIUS = 6_371_000
 
 DESCRIPTION = "카페, 음식점, 약국처럼 특정 지점에서 가까운 장소를 거리순으로 찾습니다."
+MAP_DESCRIPTION = "이름을 아는 장소가 어디 있는지 지도에 보여 줍니다."
+# 낱말이 아니라 상황으로 판단하게 한다. 예시는 판단 기준을 보여 줄 뿐 정해진 답이 아니다.
+MAP_RULES = (
+    "find_nearby_places나 show_on_map을 쓰면 답변에 지도가 자동으로 붙습니다. "
+    "사용자가 곧 어딘가로 움직이거나, 갈 곳을 고르거나, 어디 있는지 알아야 하는 상황이면 "
+    "'지도'나 '근처'라는 말이 없어도 먼저 장소를 찾아 보여 주세요. 배가 고프다, 약이 필요하다, "
+    "비를 피하고 싶다, 만날 곳을 정한다 같은 말이 그런 상황입니다. "
+    "무엇을 찾을지 말하지 않았으면 상황에 맞는 업종을 스스로 정하세요. "
+    "장소가 이야깃거리일 뿐이거나 이미 끝난 일이거나 집에서 해결할 일이면 지도를 띄우지 마세요. "
+    "지도를 보여 줄 수 없다고 말하거나 지도 앱을 직접 열어 보라고 하지 마세요. "
+)
+SHOW_RULES = (
+    "이름이 정해진 장소의 위치를 물었거나, 앞에서 말한 장소를 지도로 보고 싶어 하면 show_on_map을 쓰세요. "
+    "평판이나 분위기가 중요한 추천은 web_search로 찾은 뒤 답변에 넣을 실제 장소 이름을 show_on_map에 넘기세요. "
+    "같은 이름이 여러 곳이면 지역을 붙이세요. 찾은 이름과 주소가 대화의 장소와 다르면 그대로 답하지 말고 "
+    "지역을 붙여 다시 찾거나 어느 곳인지 물으세요. 사용자의 집이나 기억, 일정에서만 알게 된 장소는 넣지 마세요. "
+)
 RULES = (
-    "'근처', '주변', '가까운'처럼 거리가 중요한 장소 요청은 web_search나 kr_ 도구 대신 "
+    "가까운 곳에서 고를 때는 web_search나 kr_ 도구 대신 "
     "find_nearby_places를 사용하세요. query에는 '카페'처럼 업종이나 상호만 넣으세요. "
     "사용자가 말한 지역, 역, 건물은 near에 넣으세요. 집이나 회사처럼 주소를 알 수 없는 곳은 "
     "ask_user로 지역을 물으세요. 기억이나 일정에서 알게 된 집 주소를 넣지 마세요. "
@@ -36,6 +53,15 @@ RULES = (
 HERE_RULES = "사용자가 장소를 말하지 않았으면 near를 null로 두세요. 앱에 현재 위치를 요청합니다."
 ASK_RULES = "사용자가 장소를 말하지 않았으면 먼저 ask_user로 어느 지역인지 물으세요."
 NO_LOCATION = "현재 위치를 확인하지 못했습니다. ask_user로 어느 지역인지 물으세요."
+
+
+class _MapInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    places: list[str] = Field(
+        min_length=1,
+        max_length=MAP_LIMIT,
+        description="지도에 보여 줄 장소 이름. 예: 강남역, 용인 에버랜드",
+    )
 
 
 class _NearbyInput(BaseModel):
@@ -78,23 +104,27 @@ class Found(BaseModel):
 
     center: MapPoint | None
     places: list[MapPlace]
+    # 이름으로 고른 장소는 답변에서 다르게 불러도 모두 보여 준다.
+    chosen: bool = False
 
     def merged(self, later: "Found") -> "Found":
-        """같은 기준으로 여러 업종을 찾으면 한 지도에 모으고, 기준이 바뀌면 나중 것만 쓴다."""
-        if self.center != later.center:
+        """같은 기준으로 여러 번 찾으면 한 지도에 모으고, 기준이나 찾는 방법이 바뀌면 나중 것만 쓴다."""
+        if (self.center, self.chosen) != (later.center, later.chosen):
             return later
         known = {place.url for place in self.places}
         return Found(
-            center=self.center, places=self.places + [p for p in later.places if p.url not in known]
+            center=self.center,
+            places=self.places + [p for p in later.places if p.url not in known],
+            chosen=self.chosen,
         )
 
     def shown(self, answer: str) -> NearbyMap | None:
-        named = [place for place in self.places if place.name in answer]
+        named = [place for place in self.places if self.chosen or place.name in answer]
         places = (named or self.places)[:MAP_LIMIT]
         return NearbyMap(center=self.center, places=tuple(places)) if places else None
 
 
-def _candidates(ranked: list[tuple[int, kakao_local.Place]]) -> list[MapPlace]:
+def _candidates(ranked: list[tuple[int | None, kakao_local.Place]]) -> list[MapPlace]:
     places = []
     for distance, place in ranked:
         try:
@@ -111,6 +141,50 @@ def _candidates(ranked: list[tuple[int, kakao_local.Place]]) -> list[MapPlace]:
         except ValidationError:
             continue  # 지도에 그릴 수 없는 장소도 글 답변에는 남는다.
     return places
+
+
+def map_tool(found: Callable[[Found], None] | None = None):
+    """이름을 아는 장소를 찾는다. 사용자의 위치를 요청하지 않는다."""
+
+    @tool(
+        args_schema=_MapInput, description=MAP_DESCRIPTION, response_format="content_and_artifact"
+    )
+    async def show_on_map(places: list[str]) -> tuple[str, ToolOutcome]:
+        names = list(dict.fromkeys(name.strip() for name in places))
+        if not all(map(_public, names)):
+            return (
+                "지도를 찾지 않았습니다. 공개된 장소 이름만 넣으세요.",
+                ToolOutcome.FAILED,
+            )
+        results = await asyncio.gather(*map(kakao_local.search, names))
+        if None in results:
+            return "장소 검색에 실패했습니다. 확인할 수 없습니다.", ToolOutcome.FAILED
+        matched = [(name, result[0]) for name, result in zip(names, results, strict=True) if result]
+        if found and matched:
+            places_found = _candidates([(None, place) for _, place in matched])
+            found(Found(center=None, places=places_found, chosen=True))
+        text = json.dumps(
+            {
+                "shown": [
+                    {
+                        "asked": name,
+                        "name": place.place_name,
+                        "category": place.category_name,
+                        "address": place.road_address_name or place.address_name,
+                        "url": _link(place.place_url),
+                    }
+                    for name, place in matched
+                ],
+                "not_found": [
+                    name for name, result in zip(names, results, strict=True) if not result
+                ],
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return text, ToolOutcome.SUCCEEDED if matched else ToolOutcome.FAILED
+
+    return show_on_map
 
 
 def nearby_tool(
