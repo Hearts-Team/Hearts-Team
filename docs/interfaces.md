@@ -180,6 +180,7 @@ API 키로 호출할 때는 경로 앞에 `/api`를 붙입니다. 소유자는 �
 | --- | --- |
 | `GET /runs/memory/sensitive-consent` | `{"agreed": false, "decided_at": null}`처럼 현재 선택을 반환합니다. `decided_at`이 `null`이면 아직 고르지 않은 것이며 동의하지 않은 것으로 처리합니다. |
 | `PUT /runs/memory/sensitive-consent` | `{"agreed": true}`는 동의, `{"agreed": false}`는 거부 또는 철회입니다. 저장된 선택을 반환합니다. 이미 동의했으면 처음 동의한 시각을 그대로 둡니다. |
+| `POST /runs/mobile-route`의 선택 헤더 `X-Hearts-Request-Id` | 이어지는 `POST /runs`의 `request_id`와 같은 UUID를 보내면 동의한 소유자의 [개선용 사용 기록](run-logging.md#개선용-사용-기록)에서 두 실행을 연결합니다. 없거나 UUID가 아니면 무시합니다. 분류와 권한, 중복 처리에는 쓰지 않습니다. |
 | `GET /runs/record-consent` | [개선용 사용 기록](privacy.md#개선용-사용-기록) 동의를 같은 형식으로 반환합니다. 기록을 남기지 않는 서버는 404입니다. |
 | `PUT /runs/record-consent` | `{"agreed": true}`는 동의, `{"agreed": false}`는 거부 또는 철회입니다. 철회하면 남긴 기록도 지웁니다. 503이면 바뀌었는지 확인되지 않은 것이므로 다시 요청하세요. |
 
