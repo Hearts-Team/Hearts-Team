@@ -44,6 +44,7 @@ docker compose up --build api
 - [Mobile Use 세션 인계 · Note20에서 앱별 업무 지식 검증하기](docs/mobile-use-handoff.md)
 - [Browser Use 세션 인계 · Chromium 워커에서 사이트별 업무 지식 검증하기](docs/browser-use-handoff.md)
 - [에이전트의 한 번의 판단 검증](docs/agent-use-validation.md) · [Mobile Use 실기기 확인](docs/mobile-use-v2.md) · [Browser Use 공개 웹 확인](docs/browser-use-v2.md)
+- [Browser Use와 Mobile Use에서 잘 된 요청 문장](docs/agent-use-good-prompts.md)
 - [공공 API 134개 · 도구 검색과 Titan 임베딩](docs/public-api-catalog.md)
 - [공통 데이터와 인터페이스 설계 범위](docs/interfaces.md)
 - [채팅에 사진과 파일 첨부하기](docs/interfaces.md#채팅-첨부)
