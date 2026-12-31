@@ -224,6 +224,14 @@ def test_private_text_is_not_shown_on_a_map(send, name):
     send.assert_not_awaited()
 
 
+def test_map_lookup_failure_is_not_a_missing_place(send):
+    send.return_value = httpx.Response(401)
+    assert "not_found" not in show("가상역")[0]
+    send.return_value = found()
+    text, outcome = show("없는 곳")
+    assert json.loads(text)["not_found"] == ["없는 곳"] and outcome == ToolOutcome.FAILED
+
+
 def test_two_searches_share_one_location_request(send):
     locate = AsyncMock(return_value=HERE)
     send.return_value = found()
