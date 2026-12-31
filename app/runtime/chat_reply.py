@@ -48,6 +48,8 @@ def _usage(run: Run) -> UsageTracker:
     else:
         check_id = uuid4()
         usage = UsageTracker(log=RunLog(check_id, check_id, key_id=run.log_key_id))
+    # 재시작 뒤 복원한 대기 실행은 아직 연결돼 있지 않다.
+    usage.record = run.recorder
     usage.routes = run.routes
     usage.quotas = run.storage.quotas
     if run.usage_key_id is not None:

@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict
 from app.contracts.mobile_use import Screen
 from app.core import gateway
 from app.core.config import ModelRole
-from app.core.usage import UsageTracker
+from app.core.usage import UsageTracker, guided_by
 
 from . import mobile_cart, mobile_guides, mobile_native, mobile_native_buttons
 from .mobile_navigation import Navigation
@@ -161,6 +161,7 @@ async def choose(
         data["cart_quantity"] = cart_quantity
     if native:
         data |= native.data()
+    guide = None
     if skill := task_skill(instructions[-1]):
         data["task_skill"] = skill
         # 안내도 모델이 실제로 고를 수 있는 동작을 기준으로 고른다. 수량을 허락받지 않았으면 담을 수 없다.
@@ -185,15 +186,16 @@ async def choose(
                 },
             ]
         )
-    choice = await gateway.structured(
-        role=ModelRole.MOBILE_PLAN,
-        context=tracker,
-        schema=VisualChoice if screen.image_jpeg is not None else Choice,
-        messages=[
-            SystemMessage(content=rules),
-            message,
-        ],
-    )
+    with guided_by(skill, guide):
+        choice = await gateway.structured(
+            role=ModelRole.MOBILE_PLAN,
+            context=tracker,
+            schema=VisualChoice if screen.image_jpeg is not None else Choice,
+            messages=[
+                SystemMessage(content=rules),
+                message,
+            ],
+        )
     if choice.op == "scroll":
         # 스크롤은 화면 전체를 움직인다. 함께 적힌 번호는 쓰이지 않으므로 방향까지 버리지 않는다.
         return choice.model_copy(update={"target": ""})

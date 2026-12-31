@@ -283,11 +283,13 @@ class MobileSession:
             except mobile_use.UnknownTarget as error:
                 choice = None
                 refused[""] = str(error)
+                self.trace.keep("refused", reason=str(error))
                 continue
             except Exception as error:
                 # 모델·파서 예외에 화면 내용이 포함될 수 있어 본문과 예외를 노출하지 않는다.
                 # 비용 한도처럼 분류된 원인만 고정 문구로 알린다.
                 self.undecided = model_failure(error, UNDECIDED)
+                self.trace.keep("refused", reason=f"{type(error).__name__}: {error}")
                 return None
             if choice is None or not self.native:
                 break
@@ -296,6 +298,7 @@ class MobileSession:
                 break
             except ValueError as error:
                 refused[choice.target] = str(error)
+                self.trace.keep("refused", op=choice.op, reason=str(error))
         return choice
 
     async def _choose(self, screen, instructions, previous, refused) -> mobile_use.Choice | None:
@@ -388,7 +391,8 @@ class MobileSession:
             )
         except Repeated:
             return self._handoff(LOOP)
-        except ValueError:
+        except ValueError as error:
+            self.trace.keep("refused", op=choice.op, reason=str(error))
             return self._handoff(self._unconfirmed() or STOP)
         if (
             choice.op == "tap"
@@ -412,6 +416,8 @@ class MobileSession:
         self.previous = {"op": choice.op, "screen_rev": screen.screen_rev, "args": prior_args}
         if isinstance(choice, mobile_use.VisualChoice):
             self.previous.update(scene=choice.scene, route=choice.route)
+        # 기기가 실행한 결과는 다음 판단의 입력에 previous.status로 남는다.
+        self.trace.keep("command", op=choice.op, app=screen.app_key, args=prior_args)
         return command
 
     def _unconfirmed(self) -> str:

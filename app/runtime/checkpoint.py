@@ -32,6 +32,8 @@ from app.memory.idempotency import delete_expired_operations
 from app.memory.store import MemoryPostgresStore, delete_expired_memories
 
 from .activity import ActivityHistory
+from .run_records import SCHEMA as RECORDS_SCHEMA
+from .run_records import RunRecords, delete_expired_records
 
 if TYPE_CHECKING:
     from .check_state import ClosedCheck
@@ -123,6 +125,7 @@ class RuntimeStore(MemoryPostgresStore):
         errors = []
         sweeps = [
             _delete_expired_reports,
+            delete_expired_records,
             _delete_expired_items,
             delete_expired_memories,
             _delete_expired_runs,
@@ -210,6 +213,8 @@ class Storage:
     metrics: MetricsLedger = field(default_factory=MetricsLedger)
     quotas: QuotaManager = field(default_factory=QuotaManager)
     shared: bool = False
+    # 동의한 사용자의 실행 원문. PostgreSQL이 없으면 남기지 않는다.
+    records: RunRecords | None = field(default=None, repr=False, compare=False)
     # 첨부 원본의 저장소. None이면 첨부를 받지 않는다.
     blobs: Blobs | None = field(default=None, repr=False, compare=False)
     # 본문을 메모리에 두는 업로드의 수를 제한한다. 느린 연결 몇 개가 자리를 모두 차지하지 않게 여유를 둔다.
@@ -371,12 +376,16 @@ async def open_storage() -> AsyncIterator[Storage]:
                     "CREATE INDEX IF NOT EXISTS answer_reports_created "
                     "ON runtime.answer_reports (created_at)"
                 )
+                for statement in RECORDS_SCHEMA:
+                    await conn.execute(statement)
             await store.shorten_legacy_retention()
             store.blobs = blobs
             await store.start_ttl_sweeper()
             # 활동은 기록마다 별도 TTL을 지정한다. 기억은 ttl=None으로 저장하고 기억에 적힌 만료 시각으로 지운다.
             history = ActivityHistory(store, minutes=minutes) if minutes else ActivityHistory()
+            records = RunRecords(pool)
             try:
-                yield Storage(saver, store, history, blobs=blobs)
+                async with records.writing():
+                    yield Storage(saver, store, history, blobs=blobs, records=records)
             finally:
                 await store.stop_ttl_sweeper()
