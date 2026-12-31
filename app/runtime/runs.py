@@ -987,6 +987,9 @@ class Run:
         finally:
             self.location_request = self._location = None
 
+    def _nearby_found(self, found: nearby.Found) -> None:
+        self.nearby = found
+
     def submit_location(self, reply: LocationReply) -> bool:
         request = self.location_request
         if not request or request.request_id != reply.request_id or self._location.done():
