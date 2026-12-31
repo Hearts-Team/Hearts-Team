@@ -60,6 +60,7 @@ from app.integration import public_tools
 from app.integration.connectors import schedule
 from app.integration.connectors import search as search_provider
 from app.integration.files import files_for
+from app.integration.gmail_mail import RecentMail
 from app.integration.venues import Book, CalendarPlan, Changed
 from app.interaction import web_search
 from app.interaction.computer_use import transport
@@ -70,7 +71,7 @@ from app.memory import conversation
 from app.memory.evidence import Evidence, MemoryChanged, MemoryInput
 from app.memory.store import MemoryStore
 
-from . import chat_preferences, file_tools, planner
+from . import chat_preferences, file_tools, mail_notices, planner
 from .check_end import build_closed_check, confirmed_close
 from .check_execution import (
     CheckExecution,
@@ -547,6 +548,7 @@ class Run:
         previous_run_id: UUID | None = None,
         previous_visit: tuple[UUID, str] | None = None,
         chat_round: UUID | None = None,
+        read_mail_notices: Callable[[], list[RecentMail]] | None = None,
     ):
         task = Task(task_id=uuid4(), scope=scope, source="user", goal=message)
         # 응답과 재조회가 모두 끊긴 시도는 모델 호출 전이다. 다시 써도 한 행만 남긴다.
@@ -554,6 +556,7 @@ class Run:
         run_id = prior[0] if prior else uuid4()
         self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
         self.read_loop = read_loop
+        self.read_mail_notices = read_mail_notices
         self.request_id = request_id
         self.files = list(files)
         self.file_revisions = dict(file_revisions or {})
@@ -592,6 +595,8 @@ class Run:
         storage: Storage | None,
     ) -> None:
         self.read_loop = False
+        # 서버를 다시 시작하면 알림도 사라지므로 복원한 실행에는 없다.
+        self.read_mail_notices: Callable[[], list[RecentMail]] | None = None
         self._pending_read = None
         self.mobile: MobileSession | None = None
         self.check: CheckState | None = None
@@ -827,7 +832,7 @@ class Run:
             # First-turn chat still has these standard capabilities. Never remove
             # tools or skip evidence checks just to qualify for a shorter wait.
             if tracker.short_candidate:
-                defaults = {"ask_user", "get_schedule"}
+                defaults = {"ask_user", "get_schedule", mail_notices.NAME}
                 if not self.read_loop:
                     defaults.add(planner.plan_task.name)
                 tracker.default_chat_tools = frozenset(defaults)
@@ -1783,6 +1788,9 @@ class Run:
                     tools.extend(preferences)
                     rules.append(chat_preferences.RULES)
             return tools, rules
+        if self.mode != "mock" and self.read_mail_notices:
+            rules.append(mail_notices.RULES)
+            tools.append(mail_notices.mail_notices_tool(self.read_mail_notices))
         if self._file_input:
             rules.append(file_tools.RULES)
             tools.extend(self._file_input.specs(self.task, self.trace.stop_requested.is_set))

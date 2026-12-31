@@ -456,6 +456,53 @@ def test_correction_replaces_the_earlier_notice(phone, trial, google):
     }
 
 
+def ask(client, me, message):
+    started = client.post("/api/runs", json={"message": message, "mode": "openai"}, headers=me)
+    assert started.status_code == 202, started.text
+    path = f"/api/runs/{started.json()['run_id']}"
+    client.get(path + "/events", headers=me).raise_for_status()
+    return client.get(path, headers=me).raise_for_status().json()
+
+
+def test_chat_answers_from_the_notice_that_still_stands(trial, google):
+    client, me, model = trial
+    model.responses = [
+        AIMessage(content="장소가 B홀로 바뀌었어요."),
+        choose("replace_notice", number=1),
+        AIMessage(content="장소가 C홀로 정정됐어요."),
+        choose("get_mail_notices"),
+        AIMessage(content="C홀로 가시면 돼요."),
+        choose("get_mail_notices"),
+        AIMessage(content="확인할 수 있는 알림이 없어요."),
+    ]
+    connect(client, me)
+    for subject in ("변경", "정정"):
+        google.deliver(f"{subject} {MARK}")
+        assert signal(client, google.latest) == 204
+        judged(client, me)
+
+    model.seen.clear()
+    assert ask(client, me, "그래서 어디로 가?")["message"] == "C홀로 가시면 돼요."
+    # 도구를 부르기 전에는 메일 알림을 모델에 보내지 않는다.
+    assert "C홀" not in str(model.seen[0])
+    shown = model.seen[1][-1].text
+    assert "장소가 C홀로 정정됐어요." in shown and f"정정 {MARK}" in shown
+    assert "B홀" not in shown and BODY not in str(model.seen)
+
+    assert client.delete(CONNECT, headers=me).status_code == 200
+    assert ask(client, me, "그래서 어디로 가?")["status"] == "completed"
+    assert "확인할 수 있는 메일 알림이 없습니다" in model.seen[-1][-1].text
+
+
+def test_chat_of_other_owners_has_no_mail_notices(trial):
+    client, _, model = trial
+    other = {"X-API-Key": issue(client, "dev2")["api_key"]}
+    model.responses = [choose("get_mail_notices"), AIMessage(content="알 수 없어요.")]
+    ask(client, other, "그래서 어디로 가?")
+    assert "get_mail_notices" not in str(model.seen[0])
+    assert "notice" not in model.seen[-1][-1].text.replace("get_mail_notices", "")
+
+
 def test_replaced_notice_that_was_not_sent_yet_is_dropped(phone, trial, google):
     client, me, model = trial
     model.responses = [

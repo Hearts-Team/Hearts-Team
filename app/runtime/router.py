@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Annotated, Self
 from uuid import UUID
 
@@ -53,6 +54,7 @@ from app.core.metrics_report import MetricsReport, build
 from app.core.quota import QuotaManager, QuotaSettings, QuotaSubject
 from app.core.usage import UsageTracker
 from app.integration.files import files_for
+from app.integration.gmail_mail import RecentMail
 from app.integration.venues import (
     Book,
     CalendarPlan,
@@ -369,6 +371,14 @@ def check_capacity() -> None:
         )
 
 
+def _mail_notices(request: Request) -> Callable[[], list[RecentMail]] | None:
+    """메일 판단 시험의 대상에게만 알림을 대화에서 다시 보여 준다."""
+    mail = getattr(request.app.state, "gmail_mail", None)
+    owner = getattr(request.app.state, "mail_notices_owner", None)
+    scope = request.state.scope
+    return partial(mail.standing, scope) if mail and owner and scope == owner else None
+
+
 def require_room(runs: dict[UUID, Run], pending: int) -> None:
     check_capacity()
     while len(runs) + pending >= MAX_RUNS:
@@ -682,6 +692,7 @@ async def begin_run(
         previous_run_id=body.previous_run_id,
         previous_visit=previous_visit,
         chat_round=chat_round,
+        read_mail_notices=_mail_notices(request),
     )
     if chat_round and body.request_id and chat_reply_hash is not None:
         # 제안 수락 기록을 저장하기 전에 연결이 끊겨도 재전송을 새 질문에 적용하지 않는다.

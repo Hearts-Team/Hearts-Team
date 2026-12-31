@@ -89,6 +89,7 @@ STEPS = {
     "tool.save_venue_schedule": Step("Hearts 일정 저장", "Runtime", internal=True),
     "tool.remember_preference": Step("선호 기억", "Runtime"),
     "tool.change_setting": Step("설정 변경", "Runtime"),
+    "tool.get_mail_notices": Step("메일 알림 확인", "Runtime", internal=True),
     "tool.find_files": Step("파일 찾기", "Runtime", internal=True),
     "tool.open_file": Step("파일 열기", "Runtime", internal=True),
     "tool.delete_files": Step("파일 삭제", "Runtime"),
