@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Callable
 from typing import Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -129,6 +130,7 @@ async def choose(
     native: mobile_native.Notes | None = None,
     added: bool = False,
     refused: dict[str, str] | None = None,
+    keep: Callable[..., None],
 ) -> Choice:
     """현재 화면에서 한 동작을 고른다. 네이티브 앱에서는 거절된 항목과 이유도 보낸다."""
     # 네이티브 항목 ID에는 계정 정보나 긴 숫자가 들어갈 수 있다. 순번은 이 화면에만 유효하다.
@@ -141,19 +143,35 @@ async def choose(
         blocked |= refused.keys()
         reasons = " ".join(dict.fromkeys(refused.values()))
         rules += f"\n방금 고른 동작은 실행하지 않았다. 이유: {reasons} 다른 동작을 고른다."
-    if "scroll" in capabilities and directions:
+    scroll_removed = len(directions) if "scroll" in capabilities else 0
+    if scroll_removed:
         available = {"up", "down"} - directions
         if available:
             rules += f"\n현재 화면에서는 scroll의 direction으로 {available.pop()}만 허용한다."
         else:
             capabilities = [op for op in capabilities if op != "scroll"]
     targets = {}
+    removed = 0
     for index, element in enumerate(view["elements"], start=1):
         key = str(index)
         if element["id"] in blocked:
+            removed += len(element["actions"])
             element["actions"] = []
         targets[key] = element["id"]
         element["id"] = key
+    if removed or scroll_removed:
+        # 같은 관찰도 이동 기록과 직전 거절에 따라 매 판단에서 허용한 동작이 다르다.
+        keep(
+            "observation",
+            app=screen.app_key,
+            screen_rev=screen.screen_rev,
+            by="server",
+            status="filtered",
+            items=len(screen.elements),
+            actions=sum(len(e.actions) for e in screen.elements),
+            actions_removed=removed,
+            scroll_directions_removed=scroll_removed,
+        )
     data = {
         "goal": instructions[0],
         "corrections": instructions[1:],

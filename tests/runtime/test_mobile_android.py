@@ -65,11 +65,18 @@ class Phone:
         self.answers = []
         self.revision = 0
         self.previous = None
-        self.run.publish = lambda status, message: self.ended.append((status.value, message))
+        self.records = []
+        self.causes = []
+
+        def publish(status, message):
+            self.causes.append(self.run.trace.termination)
+            self.ended.append((status.value, message))
+
+        self.run.publish = publish
         self.run.trace = SimpleNamespace(
             usage=SimpleNamespace(routes=object()),
             invoke_model=lambda call: call,
-            keep=lambda kind, **data: None,
+            keep=lambda kind, **data: self.records.append((kind, data)),
         )
 
         async def structured(*, messages, **_):
@@ -144,6 +151,68 @@ def test_iphone_row_cannot_turn_confirmation_into_an_allowed_tap(context):
     assert shown.elements[1].actions == ["tap"]
 
 
+@pytest.mark.parametrize(
+    "status,items,cause",
+    [
+        ("unknown", [text("기기 결과 미확인")], ("device", "receipt_unknown")),
+        ("applied", [], ("device", "empty_screen")),
+        ("discarded", [button("비밀항목", "인증번호 123456")], ("server", "sensitive_screen")),
+    ],
+)
+def test_receipt_survives_a_stop_before_the_next_model_call(phone, status, items, cause):
+    device = phone(quantity=None)
+    issued = device.sees(text("보기"), button("선택", "설명"), choose=["선택"])
+    reply = device.sees(*items, choose=[], status=status)
+    assert reply.kind == "handoff" and device.causes == [cause] and len(device.asked) == 1
+    assert [kind for kind, _ in device.records] == [
+        "observation",
+        "command",
+        "receipt",
+        "observation",
+    ]
+    first, command, receipt, last = [row for _, row in device.records]
+    assert command["command_id"] == receipt["command_id"] == str(issued.command_id)
+    assert first["screen_rev"] == command["screen_rev"] == issued.screen_rev
+    assert command["target_index"] == 2
+    assert command["args"]["item"] == {"label": "선택", "context": "설명"}
+    assert receipt["status"] == status and receipt["by"] == "device"
+    assert receipt["screen_rev"] == last["screen_rev"] == 2
+    assert (last["by"], last["reason"]) == cause and last["items"] == len(items)
+    assert "비밀항목" not in str(device.records) and "123456" not in str(device.records)
+
+
+def test_filtered_actions_are_distinct_from_an_empty_screen(phone, platform):
+    device = phone(quantity=None)
+    page = [button("가상목록"), button("확인", "결제")]
+    device.sees(*page, choose=["가상목록"])
+    device.sees(*page, choose=[("handoff", "", "직접 확인해 주세요.")])
+    seen = [data for kind, data in device.records if kind == "observation"]
+    assert [row["status"] for row in seen] == ["received", "received", "filtered"]
+    assert seen[0]["items"] == seen[0]["actions"] == 2
+    assert seen[0]["actions_removed"] == (1 if platform == "ios" else 0)
+    assert seen[-1]["actions_removed"] == 1 and seen[-1]["by"] == "server"
+    assert not device.asked[-1][1]["screen"]["elements"][0]["actions"]
+    assert "결제" not in str(seen) and device.causes == [("model", "handoff")]
+
+
+def test_last_refusal_is_counted_once_per_choice(phone):
+    device = phone(quantity=None)
+    answer = device.sees(text("읽기전용"), choose=["읽기전용"] * mobile.NATIVE_CHOICES)
+    refused = [data for kind, data in device.records if kind == "refused"]
+    assert answer.kind == "handoff" and device.causes == [("server", "wrong_action")]
+    assert [r["reason"] for r in refused] == ["wrong_action"] * len(device.asked)
+    assert "읽기전용" not in str(device.records)
+
+
+def test_mobile_expiration_keeps_the_first_cause(phone):
+    expired = phone(quantity=None)
+    expired.run.deadline = 0
+    asyncio.run_coroutine_threadsafe(expired.run.serve(), expired.loop).result(5)
+    expired.run.end(mobile.TaskStatus.CANCELLED, "중지")
+    assert expired.causes == [("system", "time_limit")]
+    assert expired.run.trace.termination == expired.causes[0]
+
+
 def test_a_malformed_number_is_asked_again(phone):
     device = phone(quantity=None)
     names = (text("치즈버거"), text("6,900원"))
@@ -151,6 +220,7 @@ def test_a_malformed_number_is_asked_again(phone):
         *names, choose=[("done", "1,2", "찾았어요."), ("done", "치즈버거", "찾았어요.")]
     )
     assert reply.kind == "done"
+    assert device.causes == [("model", "done")]
     assert "하나만" in device.asked[1][0] and "하나만" not in device.asked[0][0]
     wrong = [("done", "99", "찾았어요.")] * mobile.NATIVE_CHOICES
     assert phone(quantity=None).sees(*names, choose=wrong).kind == "handoff"
@@ -203,6 +273,8 @@ def test_a_spent_model_budget_is_not_reported_as_an_unclear_screen(phone, monkey
     monkeypatch.setattr(mobile_use.gateway, "structured", refuse)
     reply = device.sees(button("가게"), choose=[])
     assert reply.kind == "handoff" and "예산" in reply.message and "비밀" not in reply.message
+    assert device.causes == [("system", "budget_exceeded")]
+    assert "비밀" not in str(device.records)
 
 
 def test_native_session_respects_the_device_command_limit(phone):
@@ -211,6 +283,7 @@ def test_native_session_respects_the_device_command_limit(phone):
     for i in range(limit):
         assert device.sees(button(f"가게 {i}"), choose=[f"가게 {i}"]).kind == "command"
     assert device.sees(button("마지막 가게"), choose=["마지막 가게"]).kind == "handoff"
+    assert device.causes == [("system", "command_limit")]
 
 
 SHOP = "가상버거 시험점 · 치즈버거, 새우버거 · 평점 4.8 · 최소주문 12,000원 · 예약주문"

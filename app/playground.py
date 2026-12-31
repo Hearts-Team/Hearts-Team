@@ -190,6 +190,7 @@ def install_playground(
     team_usage_key_id = os.getenv("HEARTS_TEAM_USAGE_KEY_ID", "").strip().lower()
     android_all = os.getenv("HEARTS_ANDROID_7A_ALL") == "1"
     android_queue_user = os.getenv("HEARTS_ANDROID_7A_USER_ID", "").strip().lower()
+    android_decision_user = os.getenv("HEARTS_ANDROID_7C_USER_ID", "").strip().lower()
     android_gateway_user = os.getenv("HEARTS_ANDROID_GATEWAY_USER_ID", "").strip().lower()
     android_gateway = os.getenv("HEARTS_ANDROID_GATEWAY_POLICY", "").strip().lower()
     # 전체 적용 시 한 계정에만 지정한 고정 모델을 다른 사용자에게 전파하지 않는다.
@@ -266,6 +267,8 @@ def install_playground(
                 {"detail": "일정·알림·제안 또는 기기 입력을 확인하세요."}, status_code=422
             )
         if request.url.path.startswith(file_api.UPLOAD_PATHS):
+            if request.method == "POST" and request.url.path in file_api.UPLOAD_PATHS:
+                file_api.record_upload_refusal(request, 422)
             return JSONResponse({"detail": "첨부 파일의 번호를 확인하세요."}, status_code=422)
         if request.url.path.startswith(("/runs/memory", "/api/runs/memory")):
             # 기본 응답에는 사용자가 쓴 글이 들어간다.
@@ -374,6 +377,11 @@ def install_playground(
             android_all or str(request.state.scope.user_id) == android_queue_user
         )
         request.state.android_gateway = android_gateway if request.state.android_queue else None
+        # 전체 7a 설정이나 클라이언트 입력으로 판단 실험을 확대하지 않는다.
+        request.state.android_decision = (
+            request.state.android_queue
+            and str(request.state.scope.user_id) == android_decision_user
+        )
         # 앱에서 연결한 Gmail은 API 소유 범위에 있다. 같은 키로 로그인한 웹 화면은 조회에만 쓴다.
         request.state.app_scope = (
             scope_for("api", identity[1]) if request.state.web_session else None
@@ -383,6 +391,7 @@ def install_playground(
         if request.method == "POST" and path in file_api.UPLOAD_PATHS:
             if refusal := file_api.refused_size(request):
                 status, detail = refusal
+                file_api.record_upload_refusal(request, status)
                 return JSONResponse({"detail": detail}, status_code=status)
             return await call_next(request)
         mobile_body = request.method == "POST" and (

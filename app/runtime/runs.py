@@ -243,6 +243,9 @@ class RunView(BaseModel):
     runtime: SkipJsonSchema[Literal["7a"] | None] = Field(
         default=None, exclude_if=lambda v: v is None
     )
+    decision_policy: SkipJsonSchema[Literal["7c"] | None] = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     llm_gateway: SkipJsonSchema[GatewayPolicy | None] = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -282,6 +285,7 @@ class RunRecord(BaseModel):
     run_id: UUID
     request_id: UUID | None = None
     worker_turn: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
+    decision_7c: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     queued_previous: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     venues: VenueTools | None = Field(default=None, exclude_if=lambda v: v is None)
     task: Task
@@ -563,6 +567,7 @@ class Run:
         read_loop: bool = False,
         tool_read: "PlaygroundRead | None" = None,
         queued: bool = False,
+        decision_7c: bool = False,
         gateway_routes: ModelRoutes | None = None,
         files: Sequence[UUID] = (),
         file_revisions: dict[UUID, str] | None = None,
@@ -570,6 +575,7 @@ class Run:
         previous_files: Sequence[Sequence[UUID]] = (),
         continues: bool = False,
         previous_run_id: UUID | None = None,
+        record_start: datetime | None = None,
         previous_visit: tuple[UUID, str] | None = None,
         chat_round: UUID | None = None,
         read_mail_notices: mail_notices.Read | None = None,
@@ -586,12 +592,8 @@ class Run:
         self.read_loop = read_loop
         self.read_mail_notices = read_mail_notices
         self.tool_read = tool_read
-        if tool_read and self.storage.records is not None:
-            # 질문 대기 중에 한 동의를 이미 시작한 실제 조회에 소급하지 않는다.
-            self._tool_recorder = self.storage.records.bind(
-                scope, run_id, started_at=datetime.now(UTC)
-            )
         self.queued = queued
+        self.decision_7c = decision_7c
         self.request_id = request_id
         self.files = list(files)
         self.file_revisions = dict(file_revisions or {})
@@ -604,7 +606,10 @@ class Run:
         if chat_round:
             self.venues = VenueTools(round_id=chat_round, chat_only=True)
             self._sealed = chat_preferences.has_preference_block(message)
-        self.received_at = tool_read.received_at if tool_read else conversation.now()
+        self.received_at = (
+            tool_read.received_at if tool_read else record_start or conversation.now()
+        )
+        self._bind_recorder(self.received_at)
         if not learn:
             # 서버가 쓴 문장을 사용자의 말로 기억하지 않는다. 기억을 골라 쓰는 일은 그대로 한다.
             self.memory_note = ""
@@ -624,7 +629,13 @@ class Run:
             source="user",
             voice=voice,
             files=len(self.files),
+            file_ids=self.files,
+            previous_run_id=previous_run_id,
             previous=previous,
+            input_type=None
+            if self.files and conversation.own_words(message) == file_tools.NO_TEXT
+            else "text",
+            feature="mobile" if mobile else "chat",
             mobile=mobile.offer.allowed_apps if mobile else None,
         )
         self._launch()
@@ -641,8 +652,9 @@ class Run:
         self.read_loop = False
         self.read_mail_notices: mail_notices.Read | None = None
         self.tool_read: PlaygroundRead | None = None
-        self._tool_recorder: Callable[..., None] | None = None
+        self.recorder: Callable[..., None] | None = None
         self.queued = False
+        self.decision_7c = False
         self._turn_key: UUID | None = None
         self._turn_task: asyncio.Task | None = None
         self._queued_wait = False
@@ -762,6 +774,7 @@ class Run:
         record = RunRecord(
             run_id=state.run_id,
             request_id=state.request_id,
+            received_at=conversation.now(),
             task=task,
             mode=state.model_mode,
             bedrock_preset=preset,
@@ -793,6 +806,8 @@ class Run:
         run = cls.__new__(cls)
         run._setup(record.run_id, record.task, record.mode, record.voice_character, phone, storage)
         run.request_id = record.request_id
+        if record.decision_7c and record.worker_turn is None:
+            raise ValueError("7c 판단에는 원래 7a 실행이 필요합니다.")
         if record.worker_turn is not None:
             if (
                 record.check
@@ -802,6 +817,7 @@ class Run:
             ):
                 raise ValueError("잘못된 7a 큐 실행입니다.")
             run.queued = True
+            run.decision_7c = record.decision_7c
             run._turn_key = record.worker_turn
             run._prior_id = record.queued_previous
         run.venues = record.venues
@@ -843,19 +859,18 @@ class Run:
         )
         run.file_revisions = dict(record.file_revisions)
         run.received_at = record.received_at
+        run._bind_recorder(run.received_at)
         if record.trace is not None:
             run.trace = run._trace(record.trace)
         return run
 
-    @property
-    def recorder(self) -> Callable[..., None] | None:
-        """동의한 사용자의 원문을 남길 곳. 동의 여부는 쓰기 직전에 저장소가 확인한다."""
+    def _bind_recorder(self, start: datetime | None) -> None:
+        # 질문 대기 중 동의해도 앞서 접수한 실행을 소급하지 않는다. 구형 시각 미상도 제외한다.
         records = self.storage.records
-        if records is None or self.mode == "mock":
-            return None
-        if self.tool_read:
-            return self._tool_recorder
-        return records.bind(self.task.scope, self.id)
+        if records is not None and self.mode != "mock" and start is not None:
+            self.recorder = records.bind(
+                self.task.scope, self.id, started_at=start, request_id=self.request_id
+            )
 
     def _keep(self, kind: str, **data) -> None:
         if record := self.recorder:
@@ -947,7 +962,7 @@ class Run:
 
     def _mobile_result(self, status: TaskStatus, message: str) -> None:
         self.result = TaskResult(task_id=self.task.task_id, status=status, message=message)
-        self._keep("end", status=status.value, message=message)
+        self._record_end(self.result)
         if self.trace:
             self.trace.finish(
                 cancelled=status == TaskStatus.CANCELLED,
@@ -1208,6 +1223,7 @@ class Run:
             )
         return RunView(
             runtime="7a" if self.queued else None,
+            decision_policy="7c" if self.decision_7c else None,
             llm_gateway=self.routes.llm_gateway if self.routes else None,
             agent_loop="7c-tools" if self.tool_read else "7c" if self.read_loop else None,
             mobile=self.mobile.grant if self.mobile else None,
@@ -1432,6 +1448,7 @@ class Run:
         return RunRecord(
             run_id=self.id,
             worker_turn=self._turn_key,
+            decision_7c=self.decision_7c,
             queued_previous=self._prior_id if self.queued else None,
             check=self.check,
             view_version=self.view_version,
@@ -1619,6 +1636,37 @@ class Run:
             self._ending = result = self.closed_check.result
         await self._publish_end(result)
 
+    def _record_end(self, result: TaskResult) -> None:
+        if not self.recorder:
+            return
+        trace = self.trace
+        code = trace.model_failure_code if trace else None
+        cause = trace.termination if trace else None
+        if cause is None and result.status == TaskStatus.CANCELLED:
+            # 슬롯을 받기 전에는 trace가 없다. 종료 저장 중 서버가 멈춰도 기존 원인을 지킨다.
+            if self.suspending:
+                cause = ("server", "shutdown")
+            elif self.mobile:
+                cause = ("user", "cancelled")
+        if cause is None:
+            if code:
+                cause = ("system", code.lower())
+            elif result.status == TaskStatus.COMPLETED:
+                cause = ("server", "completed")
+            else:
+                # 종료 상태만으로 사용자 취소나 모델의 포기를 추정하지 않는다.
+                cause = ("unknown", result.status.value)
+        self._keep(
+            "end",
+            status=result.status.value,
+            message=result.message,
+            failure_code=code,
+            by=cause[0],
+            reason=cause[1],
+            model_calls=trace.model_calls if trace else 0,
+            tool_calls=trace.tool_calls if trace else 0,
+        )
+
     async def _publish_end(self, result: TaskResult) -> None:
         key = str(self.id)
         # 이벤트와 결과는 같은 이벤트 루프 차례에 공개한다.
@@ -1628,12 +1676,7 @@ class Run:
             cancelled=result.status == TaskStatus.CANCELLED,
             failure=result.message if result.status == TaskStatus.FAILED else None,
         )
-        self._keep(
-            "end",
-            status=result.status.value,
-            message=result.message,
-            failure_code=self.trace.model_failure_code,
-        )
+        self._record_end(result)
         if self.closed_check:
             self.view_version = self.closed_check.view_version
             self.approval = self.clarification = None
@@ -2133,6 +2176,10 @@ class Run:
             return None
         files = files_for(self.storage, self.task.scope)
         if files is None:
+            if self.files or self.previous_files:
+                self._keep(
+                    "attachment", stage="read", status="failed", reason="storage_off", by="server"
+                )
             return None
         # 가장 최근의 말에서 본 파일이 앞에 온다. 한 요청의 한도를 넘으면 뒤에서부터 빠진다.
         earlier = [file_id for turn in self.previous_files for file_id in turn]
@@ -2265,6 +2312,7 @@ class Run:
                 error = "OpenAI를 시작할 수 없습니다. 서버 설정을 확인하세요."
             elif self.mode == "bedrock" and not self.trace.model_calls:
                 error = "Bedrock을 시작할 수 없습니다. 서버의 AWS 인증 설정을 확인하세요."
+            self.trace.termination = ("system", "execution_error")
             await self._finish(TaskStatus.FAILED, error)
 
         finally:
@@ -2507,6 +2555,7 @@ class Run:
                 model,
                 tools=tools,
                 routes=self.routes,
+                decision_7c=self.decision_7c,
                 answer_rules=self._answer_rules if self.check is None else None,
                 choice_review=review_choice if self.venues and not self.chat_only else None,
                 wait_for_result=self._wait_for_result,
@@ -3017,6 +3066,7 @@ class Run:
             self.check_reason = "expired"
         self.clarification = question.model_copy(update={"status": "expired"})
         if self.trace:
+            self.trace.termination = ("server", "clarification_expired")
             self.trace.log.event("clarification", "expired", call_id=question.question_id)
         previous = self.worker
 
@@ -3160,7 +3210,14 @@ class Run:
         self.expiry.cancel()
         self.waiting = False
         self.approval = self.approval.model_copy(update={"status": status, "action": action})
-        self._keep("decision", status=status.value, edits=edits)
+        # 거절 뒤에도 모델이 다음 판단을 할 수 있다. 결정과 실행의 종료 사유는 별개다.
+        self._keep(
+            "decision",
+            status=status.value,
+            edits=edits,
+            by="server" if status == ApprovalStatus.EXPIRED else "user",
+            reason=f"approval_{status.value}",
+        )
         self._launch()
         return True
 

@@ -21,10 +21,13 @@ Playground 상단의 **내 활동**에서 종료된 실행을 최신순으로 �
 | --- | --- | --- |
 | `request` | 실행이나 기기 작업 분류를 시작할 때 | 사용자가 한 말, 앞 대화 |
 | `model` | 모델에 한 번 보낼 때마다 | 입력, 답, 역할(`role`), 업무별 Skill(`skill`), 플레이북(`guide`), 모델, 오류 코드, 시간 |
-| `tool` | 도구가 끝날 때 | 인자, 결과나 오류 |
-| `command`, `refused` | 휴대폰에 명령을 보내거나 서버가 선택을 거절할 때 | 동작과 대상, 거절 이유. 명령의 실행 결과는 다음 `model` 입력의 `previous.status` |
+| `attachment` | 업로드, 모델 입력 준비, 전송 전 재검사 | 파일 ID, 형식, 크기, 거절·생략·잘림 이유. `included`는 입력 준비일 뿐 실제 전송 확인은 아님 |
+| `tool`, `refused` | 도구가 끝나거나 잘못된 인자를 거절할 때 | 호출 ID, 인자, 결과, 소요 시간 또는 거절 이유 |
+| `api` | 검색, 공공데이터, Hearts 일정, Google Calendar를 호출할 때 | 제공자, 동작, 소요 시간, 받은 HTTP 상태와 실패 이유. 재시도와 검증은 시도마다 한 행 |
+| `browser` | 워커에 보낸 동작, 응답, 종료 | 동작을 고른 주체, 대상 순번, 필터 전 링크와 조작 항목 수, 화면 상태나 실패 이유. 모델에 준 항목은 `model`에서 대조 |
+| `observation`, `command`, `receipt`, `refused` | 기기 화면을 받거나 명령을 발급·거절하고 결과를 받을 때 | 화면 순번과 항목 수, 제외한 동작 수, 선택 대상, 명령 ID, 기기 처리 결과와 다음 화면. 처리 성공과 목표 달성은 별개 |
 | `wait`, `decision` | 승인이나 질문을 기다리고 답을 받을 때 | 승인안, 질문, 사용자의 결정 |
-| `end` | 끝날 때 | 상태와 마지막 답 |
+| `end` | 끝날 때 | 상태, 종료 주체(`by`), 이유(`reason`), 마지막 답. 근거가 없으면 주체는 `unknown` |
 | `note` | 개발자가 덧붙일 때 | 확인한 원인, 고친 PR |
 
 `skill`과 `guide`는 그 판단의 입력에 실제로 넣은 ID입니다. 한 실행에서도 화면마다 달라집니다. 배포한 버전은 `release`에 남습니다. 서버는 실패 원인을 판정하지 않습니다. `completed`여도 답이 틀릴 수 있으므로 원문을 읽고 `note`로 남기세요.
@@ -36,12 +39,22 @@ read -rs HEARTS_ADMIN_PASSWORD && export HEARTS_ADMIN_PASSWORD
 
 uv run --locked python -m tools.run_records find "바나나우유" --days 2
 uv run --locked python -m tools.run_records find --role mobile_plan --guide product/add --status failed
+uv run --locked python -m tools.run_records find --input-type image --feature chat
+uv run --locked python -m tools.run_records find --feature api --tool web_search --reason timeout
+uv run --locked python -m tools.run_records find --feature mobile --app org.example.shop
+uv run --locked python -m tools.run_records find --feature browser
+uv run --locked python -m tools.run_records find --request-key <연결 키>
+uv run --locked python -m tools.run_records find --file-id <파일 ID>
 uv run --locked python -m tools.run_records show <run_id>
 uv run --locked python -m tools.run_records show <run_id> --full   # 모델 입력 전체
 uv run --locked python -m tools.run_records note <run_id> "목록의 담기를 두고 상세 화면을 엶. PR #000에서 수정"
 ```
 
-로컬 DB는 위 세 값 대신 `RUNTIME_DATABASE_URL`로 읽습니다. 휴대폰의 요청은 기기 작업 분류와 탐색이 서로 다른 실행 ID로 남습니다. 같은 말로 찾으면 둘 다 나옵니다.
+로컬 DB는 위 세 값 대신 `RUNTIME_DATABASE_URL`로 읽습니다. `find` 조건은 한 실행 안에서 각각 맞으면 됩니다. 예를 들어 `--reason timeout`은 실행이 성공했어도 도중에 시간 초과가 있었다면 찾습니다. `--status`는 실행의 마지막 상태만 봅니다.
+
+- 분류와 후속 실행의 ID는 다릅니다. 앱이 분류에 [같은 요청 ID](interfaces.md)를 보내야 `--request-key`로 함께 찾을 수 있습니다. 예전 기록이나 헤더가 없는 요청은 문장이나 시간으로 연결하지 않습니다.
+- 업로드는 별도 기록이라 `end`가 없습니다. 유효한 파일 ID가 있으면 `--file-id`로 첨부 실행과 함께 찾습니다. 파일을 읽지 못해 형식을 모르면 `file`로 표시합니다.
+- `show`는 같은 기록 구간에서 순번이 건너뛰면 누락 수를 표시합니다. 마지막 행이 빠졌거나 구간 전체가 없으면 개수를 알 수 없습니다. 종료 행이 없다고 실패한 것은 아닙니다.
 
 - 쓰기는 실행과 분리돼 있습니다. DB가 느리거나 멈추면 기록만 빠지고 실행은 계속됩니다. 서버가 강제로 종료되면 저장을 기다리던 마지막 기록이 없을 수 있습니다.
 - 비밀번호, 인증번호, 카드번호, 토큰처럼 [형식으로 알아볼 수 있는 값](../app/memory/extraction.py)은 가리고 이미지와 파일은 저장하지 않습니다. 이름, 메일, 주문 내용은 그대로 남습니다. 출력을 Git, PR, 다른 외부 서비스에 붙이지 마세요.
@@ -125,6 +138,8 @@ uv run --locked pytest -q -m 'not runtime_db' tests/runtime/test_logging.py --lo
 2. `stage`와 `status`를 순서대로 읽습니다. 예를 들어 `approval.waiting → task.suspended → task.restored → approval.approved → task.resumed → tool.started`는 승인 대기 중 종료한 서버가 복원된 뒤 사용자가 승인한 경우입니다. `clarification`은 추가 질문입니다. 승인된 작업의 결과를 재확인할 때는 `approval.recovering`이 남습니다.
 3. 같은 `call_id`로 시작과 종료를 짝짓고 `parent_call_id`로 상위 호출을 찾습니다. 승인 ID는 해당 도구의 상위 ID입니다. 단계형 도구는 `plan`, `action`, `verify`와 단계 번호 `step`을 남깁니다. 다음 동작을 정하는 모델 요청의 상위는 도구가 아니라 그 `plan`입니다. 재관찰은 `tool.reopened`입니다. 브라우저의 구체적인 중단 사유는 같은 상위 ID의 [browser_use 요약](development.md#브라우저-실행과-진단)에서 확인합니다.
 4. `duration_ms`와 `error_code`로 지연·실패 지점을 확인합니다. 도구 반환과 외부 반영 여부는 각각 `status`와 `tool_outcome`으로 구분합니다. 실행 중 프로세스가 강제로 종료되면 마지막 저장 이후 순번이 반복될 수 있습니다. 복원마다 새로 발급하는 `segment_id`와 시각을 함께 보세요. 종료 로그가 없으면 결과는 미확인입니다.
+
+Android의 `decision_policy=7c`는 배정을 나타냅니다. 같은 실행의 API 진단 로그 `decision_7c.completed`는 조회 요청이나 계획을 실제로 판단한 기록이며 `decision_7c.stopped`는 연속 중복 조회나 단계를 구분할 수 없는 조회를 생략한 기록입니다. 도구 실행 횟수는 `tool` 단계로 확인합니다. 전송기 교체 전에는 새 단계가 CloudWatch에서 빠질 수 있습니다.
 
 `llm` 로그의 `attempt`는 같은 모델 판단 안의 전송 순번입니다. 예를 들어 첫 전송이 일시적인 429로 끝나면 `attempt=1`, `status=throttled`와 `OPENAI_THROTTLED` 또는 `BEDROCK_THROTTLED`가 남습니다. 상위 대화와 기억 판단은 이 요청을 자동으로 다시 보내지 않습니다. OpenAI의 결제 한도는 `OPENAI_QUOTA`로 구분합니다. 두 경우 모두 조각의 임시 사용량이나 0원을 기록하지 않고 토큰과 비용을 미확인으로 둡니다.
 

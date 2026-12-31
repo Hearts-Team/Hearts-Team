@@ -324,6 +324,13 @@ _step: ContextVar[_Step | None] = ContextVar("model_step", default=None)
 _guidance: ContextVar[tuple[str | None, str | None]] = ContextVar("guidance", default=(None, None))
 
 
+def keep_event(kind: str, **data) -> None:
+    """동의한 실행의 부가 정보만 남긴다. 호출 바깥에서는 아무것도 쓰지 않는다."""
+    tracker = active_usage.get()
+    if tracker and tracker.record:
+        tracker.record(kind, parent_call_id=tracker.log.parent_call_id, **data)
+
+
 @contextmanager
 def guided_by(skill: dict[str, str] | None, guide: dict[str, str] | None):
     """이 판단의 입력에 실제로 넣은 업무별 Skill과 플레이북의 ID를 원문 기록에 붙인다."""
@@ -722,6 +729,7 @@ async def transmission(
                 skill=skill,
                 guide=guide,
                 call_id=str(step.call_id),
+                parent_call_id=tracker.log.parent_call_id,
                 attempt=attempt_number,
                 model=model_id,
                 status=status,
