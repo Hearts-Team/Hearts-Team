@@ -27,6 +27,7 @@ _TOOLS = {
     "get_schedule",
     "web_search",
     "find_nearby_places",
+    "show_on_map",
     "browser_use",
     "make_phone_call",
     "update_calendar_event",
