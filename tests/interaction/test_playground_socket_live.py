@@ -1,0 +1,112 @@
+"""실제 Chromium과 로컬 Playground 사이의 7b 연결을 가상 일정으로 확인한다."""
+
+import json
+import socket
+import threading
+import time
+from urllib.parse import urlsplit
+
+import pytest
+import uvicorn
+
+from .test_playground_ui import browser as browser
+
+pytestmark = pytest.mark.chromium
+
+
+@pytest.fixture
+def playground_url(monkeypatch):
+    # 별도 실행 환경의 저장소나 브라우저 워커를 사용하지 않는다.
+    for key in (
+        "RUNTIME_DATABASE_URL",
+        "HEARTS_ACTIVITY_RETENTION_MINUTES",
+        "HEARTS_BROWSER",
+        "HEARTS_FILES_DIR",
+        "HEARTS_FILES_BUCKET",
+        "HEARTS_MEMORY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    config = uvicorn.Config(
+        "app.playground:app",
+        log_config=None,
+        access_log=False,
+        proxy_headers=False,
+        lifespan="on",
+        timeout_graceful_shutdown=2,
+    )
+    server = uvicorn.Server(config)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 20
+            while thread.is_alive() and not server.started and time.monotonic() < deadline:
+                thread.join(0.02)
+            assert server.started and thread.is_alive(), "로컬 Playground 시작 실패"
+            yield f"http://127.0.0.1:{port}"
+        finally:
+            server.should_exit = True
+            thread.join(5)
+            if thread.is_alive():
+                server.force_exit = True
+                thread.join(3)
+            assert not thread.is_alive(), "로컬 Playground 종료 실패"
+
+
+@pytest.mark.parametrize("start_path", ["/runs", "/runs/read"])
+def test_websocket_mock_question_to_result(browser, playground_url, start_path):
+    from playwright.sync_api import expect
+
+    sockets, sent, received, requests, errors = [], [], [], [], []
+
+    def observe(ws):
+        sockets.append(ws.url)
+        ws.on("framesent", lambda frame: sent.append(json.loads(frame)))
+        ws.on("framereceived", lambda frame: received.append(json.loads(frame)))
+        ws.on("socketerror", errors.append)
+
+    with browser.new_context() as context:
+        page = context.new_page()
+        page.on("websocket", observe)
+        page.on("pageerror", errors.append)
+        page.on("request", lambda req: requests.append((req.method, urlsplit(req.url).path)))
+        page.goto(playground_url)
+        page.locator("#connection.ready").wait_for()
+        page.locator("#mode").select_option("mock")
+        if start_path == "/runs/read":
+            page.locator("#readLoop").check()
+        page.locator("#wsTransport").check()
+        page.locator("#question").fill("일정 알려줘")
+        with page.expect_response(
+            lambda res: urlsplit(res.url).path.endswith("/timeline")
+        ) as first:
+            page.locator("#send").click()
+        assert first.value.ok and urlsplit(first.value.url).query == "after=0"
+        card = page.locator(".clarification-preview")
+        card.get_by_role("radio", name="화요일").check()
+        expect(page.locator("#status")).to_have_text("답변 대기")
+        card.get_by_role("button", name="답변").click()
+        expect(page.locator("#status")).to_have_text("완료", timeout=15000)
+        expect(page.locator(".answer")).to_contain_text("오전 10시 팀 회의")
+        expect(page.locator(".answer-usage")).to_have_count(1)
+        expect(page.locator("#steps li.completed").first).to_be_visible()
+        expect(page.locator("#wsTransport")).to_be_checked()
+        expect(page.locator("#transportNotice")).to_be_empty()
+
+    assert not errors
+    assert sockets == [playground_url.replace("http:", "ws:") + "/runs/ws"]
+    assert [f["type"] for f in received[:2]] == ["hello", "sync"]
+    assert any(f["type"] == "event" for f in received)
+    assert sent[0]["type"] == "subscribe"
+    assert all(f["type"] == "applied" for f in sent[1:])
+    assert sent[1]["seq"] == 0 and sent[-1]["seq"] > 0
+    run = "/runs/" + sent[0]["run_id"]
+    assert all(
+        (frame["run_id"], frame["sub_id"]) == (sent[0]["run_id"], sent[0]["sub_id"])
+        for frame in received[1:] + sent[1:]
+    )
+    assert [path for method, path in requests if method == "POST"] == [start_path, run + "/answer"]
+    assert requests.count(("GET", run + "/timeline")) >= 2
+    assert not any(path.endswith("/events") for _, path in requests)
