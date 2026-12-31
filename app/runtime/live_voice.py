@@ -24,18 +24,21 @@ from app.contracts._base import Contract
 from app.core.budget import KST
 from app.core.config import openai_api_key
 
-from .live_speech import SpeechGate
 from .live_time import MINIMUM_SECONDS, LiveTime
 
 PATH = "/api/live-voice"
 LIMIT = 64 * 1024
 INSTRUCTIONS = (
     "당신은 AI 음성 비서 아이리스입니다. 한국어 존댓말로 짧고 자연스럽게 대화하세요. "
-    "이번 시험은 음성 대화만 됩니다. 검색, 재생, 기기 조작, 저장, 전송 등 외부 작업은 "
-    "시작하거나 수행할 수 없습니다. 작업을 요청하면 '지금은 대화만 가능해요.'라고 답하세요. "
-    "작업을 했거나 하고 있다고 말하지 마세요. 비밀이나 개인정보를 요구하지 마세요."
+    "일상 대화와 질문에는 직접 답하고, 사용자가 끼어들면 듣고 새 말에 맞춰 답하세요. "
+    "비밀이나 개인정보를 요구하지 마세요. 이번 시험은 대화 전용입니다. "
+    "사용자가 실제 검색, 재생, 기기 조작, 저장, 전송 등 외부 작업을 요청하면 "
+    "Hearts에 위임해 실행 여부를 확인하세요. 기다리는 동안 대화를 이어가되 "
+    "사용자의 말이나 자신의 답변을 작업의 접수, 진행, 완료 근거로 삼지 마세요. "
+    "Hearts의 결과가 앞서 한 말과 다르면 사용자가 다시 묻기 전에 잘못 말한 부분을 "
+    "바로 정정하고 실제 상태를 알려 주세요. 이미 정확히 안내한 내용은 반복하지 마세요."
 )
-UNAVAILABLE = "외부 작업을 할 수 없습니다. '지금은 대화만 가능해요.'라고 답하세요."
+NOT_EXECUTED = "Hearts 확인 결과: 대화 전용 시험이라 요청한 외부 작업을 시작하지 않았습니다."
 LOST_CLIENT_SECONDS = 45
 CONNECTION_ERRORS = (TimeoutError, OSError, OpenAIError, WebSocketException, ValueError)
 
@@ -55,7 +58,7 @@ async def _receive(socket: AsyncSidebandConnection, timeout: float) -> dict:
         async with asyncio.timeout(timeout):
             event = json.loads(await socket.recv_bytes())
     except TimeoutError:
-        return {}  # Feed the segment timer even when the provider sends no frames.
+        return {}  # Check stop, keepalive and deadlines even during silence.
     if not isinstance(event, dict) or not isinstance(event.get("type"), str):
         raise ValueError("invalid event")
     return event
@@ -66,8 +69,7 @@ class Conversation:
         self.deadline = deadline
         self.seconds: int | None = None
         self.closed = False
-        self.input_parts = self.output_parts = self.audio_chunks = 0
-        self.released = self.blocked = 0
+        self.input_parts = self.output_parts = self.feedback_sent = 0
 
     def _closed(self, event: dict) -> bool:
         if event.get("type") != "session.closed":
@@ -89,7 +91,6 @@ class Conversation:
                 pass
 
     async def _listen(self, socket: AsyncSidebandConnection):
-        gate = SpeechGate()
         started = False
         now = monotonic()
         ping = now + 5
@@ -120,43 +121,37 @@ class Conversation:
                 yield _line(type="ready")
             if not started:
                 continue
-            if kind == "session.output_audio.delta":
-                self.audio_chunks += 1
-            elif kind == "session.output_transcript.delta":
-                self.output_parts += 1
-            if kind == "session.input_transcript.delta":
-                text = event.get("delta")
-                if not isinstance(text, str) or not text:
-                    continue
-                if now - last_word > 0.8:
-                    phrase = ""
-                phrase = (phrase + text)[-128:]
-                last_word = now
-                if text.strip():
-                    self.input_parts += 1
-                    gate.interrupt()
-                    expires = now + LOST_CLIENT_SECONDS
-                yield _line(type="user", text=text)
+            # Only captions travel over HTTP. They may precede or lag WebRTC audio.
+            text = event.get("delta")
+            if isinstance(text, str) and text:
+                if kind == "session.input_transcript.delta":
+                    if now - last_word > 0.8:
+                        phrase = ""
+                    phrase = (phrase + text)[-128:]
+                    last_word = now
+                    if text.strip():
+                        self.input_parts += 1
+                        expires = now + LOST_CLIENT_SECONDS
+                    yield _line(type="user", text=text)
+                elif kind == "session.output_transcript.delta":
+                    self.output_parts += 1
+                    if text.strip():
+                        expires = now + LOST_CLIENT_SECONDS
+                    yield _line(type="assistant", text=text)
             if now - last_word >= 0.8 and phrase.strip(" \n.!?。") == "그만":
                 yield _line(type="end", reason="stop")
                 return
             if kind == "session.delegation.created":
                 delegation = event.get("delegation")
-                if not isinstance(delegation, dict) or not isinstance(delegation.get("id"), str):
+                if not isinstance(delegation, dict) or delegation.get("target") != "client":
+                    raise ValueError("expected client delegation")
+                request_id = delegation.get("id")
+                if not isinstance(request_id, str) or not request_id.strip():
                     raise ValueError("missing client delegation")
                 await socket.session.commentary.append(
-                    delegation_id=delegation["id"], content=UNAVAILABLE
+                    delegation_id=request_id, content=NOT_EXECUTED
                 )
-            for chunk in gate.feed(event, now):
-                if chunk["type"] == "speech":
-                    self.released += 1
-                    expires = now + LOST_CLIENT_SECONDS
-                else:
-                    self.blocked += 1
-                    await socket.session.instructions.append(
-                        delegation_id=None, content=UNAVAILABLE
-                    )
-                yield _line(**chunk)
+                self.feedback_sent += 1
 
     async def run(self, offer: Offer):
         async with AsyncOpenAI(
@@ -180,7 +175,7 @@ class Conversation:
                 if 400 <= exc.status_code < 500:
                     self.seconds = 0
                 raise
-            # Never release the SDP answer before the server can police playback.
+            # Attach before Android can speak so the first delegation cannot be missed.
             async with client.live.sideband.connect(
                 session_id=result.session.id,
                 max_retries=0,
@@ -213,12 +208,10 @@ class _TrialStream(StreamingResponse):
             await send({"type": "http.response.body", "body": _line(type="end", reason="error")})
         finally:
             logging.getLogger("uvicorn.error").warning(
-                "live_trial input_parts=%d output_parts=%d audio_chunks=%d released=%d blocked=%d",
+                "live_trial input_parts=%d output_parts=%d feedback_sent=%d",
                 self.call.input_parts,
                 self.call.output_parts,
-                self.call.audio_chunks,
-                self.call.released,
-                self.call.blocked,
+                self.call.feedback_sent,
             )
             if self.call.seconds is not None:
                 with anyio.CancelScope(shield=True):

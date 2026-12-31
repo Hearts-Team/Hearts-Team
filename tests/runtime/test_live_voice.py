@@ -90,7 +90,7 @@ class Transport:
 
     async def send(self, data):
         command = json.loads(data)
-        self.sent.append(command["type"])
+        self.sent.append(command)
         if command["type"] == "session.close":
             self.emit("session.closed", reason="close_requested", usage={"seconds": 28})
 
@@ -127,7 +127,12 @@ def test_qa_stream_never_forwards_mic_or_executes_delegation(app, engine, transp
     transport.emit("session.started")
     transport.emit("session.input_audio.append", audio="private")
     transport.emit("session.input_transcript.delta", delta="시험")
-    transport.emit("session.delegation.created", delegation={"id": "trial"})
+    # No audio timestamps or complete sentences required. Never relay sideband audio.
+    transport.emit("session.output_transcript.delta", delta="틀었")
+    transport.emit("session.output_audio.delta", delta="private")
+    transport.emit("session.output_transcript.delta", delta="어요.")
+    transport.emit("session.delegation.created", delegation={"id": "trial", "target": "client"})
+    transport.emit("session.output_transcript.delta", delta="정정할게요. 시작하지 않았어요.")
     transport.emit("session.closed", reason="remote_hangup", usage={"seconds": 17})
     payload = offer()
     with TestClient(app, headers={"X-API-Key": issue(engine, "trial").api_key}) as client:
@@ -136,17 +141,36 @@ def test_qa_stream_never_forwards_mic_or_executes_delegation(app, engine, transp
             {"type": "answer", "sdp": "answer"},
             {"type": "ready"},
             {"type": "user", "text": "시험"},
+            {"type": "assistant", "text": "틀었"},
+            {"type": "assistant", "text": "어요."},
+            {"type": "assistant", "text": "정정할게요. 시작하지 않았어요."},
             {"type": "end", "reason": "closed"},
         ]
         assert client.post(live_voice.PATH, json=payload).status_code == 409
-    assert (
-        "live_trial input_parts=1 output_parts=0 audio_chunks=0 released=0 blocked=0" in caplog.text
-    )
-    assert "private" not in caplog.text and "시험" not in caplog.text
+    assert "live_trial input_parts=1 output_parts=3 feedback_sent=1" in caplog.text
+    assert not any(part in caplog.text for part in ("private", "시험", "틀었", "정정할게요"))
     (sent,) = transport.requests
     assert sent["session"]["store"] is False
     assert sent["session"]["delegation"] == {"type": "client"}
-    assert transport.sent == ["session.commentary.append"]
+    (feedback,) = transport.sent
+    assert feedback["type"] == "session.commentary.append"
+    assert feedback["delegation_id"] == "trial"
+    assert "시작하지 않았습니다" in feedback["content"]
+
+
+def test_each_delegation_gets_its_own_result_without_transcripts(app, engine, transport):
+    transport.emit("session.started")
+    for request in ("one", "two"):
+        transport.emit("session.delegation.created", delegation={"id": request, "target": "client"})
+    transport.emit("session.closed", reason="remote_hangup", usage={"seconds": 15})
+    with TestClient(app, headers={"X-API-Key": issue(engine, "trial").api_key}) as client:
+        result = client.post(live_voice.PATH, json=offer())
+        assert [json.loads(line)["type"] for line in result.iter_lines()] == [
+            "answer",
+            "ready",
+            "end",
+        ]
+    assert [command["delegation_id"] for command in transport.sent] == ["one", "two"]
 
 
 def test_missing_final_usage_blocks_reconnection(app, engine, transport):
@@ -166,12 +190,15 @@ def test_stop_is_a_whole_utterance_and_closes_the_provider(app, engine, transpor
     transport.emit("session.started")
     for part in ("그", "만", "해도 괜찮아요"):
         transport.emit("session.input_transcript.delta", delta=part)
-    transport.emit("session.delegation.created", delegation={"id": "trial"})
+    transport.emit("session.delegation.created", delegation={"id": "trial", "target": "client"})
     transport.emit("session.input_transcript.delta", delta="그만.")
     with TestClient(app, headers={"X-API-Key": issue(engine, "trial").api_key}) as client:
         result = client.post(live_voice.PATH, json=offer())
         assert json.loads(result.text.splitlines()[-1]) == {"type": "end", "reason": "stop"}
-    assert transport.sent == ["session.commentary.append", "session.close"]
+    assert [event["type"] for event in transport.sent] == [
+        "session.commentary.append",
+        "session.close",
+    ]
 
 
 def test_client_disconnect_stops_provider_and_settles_time(tmp_path, transport):
@@ -193,7 +220,7 @@ def test_client_disconnect_stops_provider_and_settles_time(tmp_path, transport):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert transport.sent == ["session.close"]
+        assert [event["type"] for event in transport.sent] == ["session.close"]
         assert LiveTime(clock.path, clock.owner, uuid4()).reserve(now) == DAILY_SECONDS - 28
 
     asyncio.run(scenario())
