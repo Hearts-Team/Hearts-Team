@@ -164,7 +164,7 @@ def test_verified_work_and_pending_approval_are_distinct_from_plain_answers():
             previews=RunPreviews(labels=["전화 발신"]),
             waiting=True,
             pending_question=None,
-            events=[],
+            events=SimpleNamespace(last_sse_id=4),
             id=uuid4(),
         )
         for label, outcome in [
@@ -184,6 +184,7 @@ def test_verified_work_and_pending_approval_are_distinct_from_plain_answers():
         ) as provider:
             data = await provider.read(scope)
             assert data.candidates[0].subtitle == "승인 대기"
+            assert data.candidates[0].revision == "5"
             progress = snapshot(data).widgets[-1].components[0]
             assert (progress.value, progress.total) == (1, 3)
             assert "원본 제외" not in data.model_dump_json()

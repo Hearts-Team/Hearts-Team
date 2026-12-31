@@ -3,9 +3,11 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from copy import deepcopy
 from functools import partial
 from time import time
+from typing import Protocol
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage, ToolCall, ToolMessage
@@ -20,6 +22,7 @@ from pydantic import BaseModel, Field, ValidationError, create_model
 
 from app.contracts import AgentEventType, Task, ToolOutcome
 from app.contracts.interfaces import Arguments, StepDriver, StepSpec, StepStop, ToolSpec
+from app.core.bedrock_limiter import guard_sends
 from app.core.usage import active_usage, using
 from app.memory.evidence import MemoryInput
 
@@ -27,6 +30,18 @@ from .state import AgentState, StepState
 from .trace import RunTrace
 
 logger = logging.getLogger(__name__)
+
+
+class ReadObserver(Protocol):
+    """현재 실행에서만 결과를 대조한다. 도구나 모델에서 보낸 명령을 받지 않는다."""
+
+    def allowed(self, call_id: str, task: Task, *, admitted: int | None = None) -> bool: ...
+
+    def before_step(self, call_id: str, driver: StepDriver, *, execute: bool) -> None: ...
+
+    def reached(self, call_id: str, driver: StepDriver, *, finished: bool) -> bool: ...
+
+    def completed(self, call_id: str, outcome: ToolOutcome) -> None: ...
 
 
 def validate_arguments(tool: BaseTool, args: Arguments) -> BaseModel:
@@ -62,6 +77,7 @@ async def _call_tool(
     *,
     specs: dict[str, ToolSpec],
     memory: MemoryInput | None,
+    observer: ReadObserver | None = None,
 ) -> ToolMessage | Command:
     """인자가 틀린 조회는 실행하지 않고 모델이 고쳐 다시 요청하게 한다. 도구 안의 실패와 구분한다."""
     if request.tool is None:
@@ -80,10 +96,21 @@ async def _call_tool(
     execution = request.override(tool_call=deepcopy(request.tool_call))
     if memory:
         await memory.require_original()
+    if observer is not None and not observer.allowed(request.tool_call["id"], trace.task):
+        return ToolMessage(
+            "조회 조건이 변경됐습니다.",
+            status="error",
+            tool_call_id=request.tool_call["id"],
+            name=request.tool.name,
+        )
     result = await trace.invoke_tool(request.tool.name, execute(execution))
     if isinstance(result, ToolMessage) and isinstance(result.artifact, ToolOutcome):
         # 분류는 이벤트에 기록했다. 체크포인트에 사용자 정의 열거형을 저장하지 않는다.
         clean = result.model_copy(update={"artifact": None})
+        if observer is not None:
+            if result.tool_call_id == request.tool_call["id"] and result.name == request.tool.name:
+                observer.completed(result.tool_call_id, result.artifact)
+            return clean
         formatter = specs[request.tool.name].direct_answer
         state = request.state
         if (
@@ -136,13 +163,20 @@ def add_leaf(builder: StateGraph, name: str, action: Callable) -> None:
 
 
 class ToolDispatcher:
-    def __init__(self, specs: dict[str, ToolSpec], *, memory: MemoryInput | None = None):
+    def __init__(
+        self,
+        specs: dict[str, ToolSpec],
+        *,
+        memory: MemoryInput | None = None,
+        observer: ReadObserver | None = None,
+    ):
         self.specs = specs
         self.memory = memory
+        self.observer = observer
         self.plain = ToolNode(
             [s.tool for s in specs.values() if not s.needs_approval and s.stepper is None],
             handle_tool_errors="도구 실행 실패",
-            awrap_tool_call=partial(_call_tool, specs=specs, memory=memory),
+            awrap_tool_call=partial(_call_tool, specs=specs, memory=memory, observer=observer),
         )
         longest = max((s.stepper.max_steps for s in specs.values() if s.stepper), default=0)
         # 등록, 행동당 계획·실행, 종료 판단, 복원 시 재관찰 분기.
@@ -233,6 +267,8 @@ class ToolDispatcher:
             await trace.close_step(AgentEventType.TOOL_FAILED)
             return self.error(call, exc)
 
+        if self.observer is not None and not self.observer.allowed(call["id"], trace.task):
+            return self.error(call)
         session = trace.open_step(call["name"], step)
         if reopen:
             # 세션 유실 시 미확인 명령을 다시 보내지 않는다. 허용된 조회만 새로 관찰한다.
@@ -289,7 +325,14 @@ class ToolDispatcher:
 
         try:
             with trace.log.call("tool", session.index):
-                result = await self.tick(session.driver, step, spec.stepper, trace, execute=execute)
+                result = await self.tick(
+                    session.driver,
+                    step,
+                    spec.stepper,
+                    trace,
+                    execute=execute,
+                    observer=self.observer,
+                )
         except Exception as exc:
             await trace.close_step(AgentEventType.TOOL_FAILED)
             return self.error(call, exc)
@@ -298,13 +341,21 @@ class ToolDispatcher:
             return {"step": result}
 
         content, outcome = result
+        if self.observer is not None:
+            self.observer.completed(call["id"], outcome)
         message = ToolMessage(content, tool_call_id=call["id"], name=call["name"])
         await trace.close_step(AgentEventType.TOOL_COMPLETED, tool_outcome=outcome)
         return {"step": None, "messages": [message]}
 
     @staticmethod
     async def tick(
-        driver: StepDriver, step: StepState, policy: StepSpec, trace: RunTrace, *, execute: bool
+        driver: StepDriver,
+        step: StepState,
+        policy: StepSpec,
+        trace: RunTrace,
+        *,
+        execute: bool,
+        observer: ReadObserver | None = None,
     ) -> StepState | tuple[str, ToolOutcome]:
         """계속할 때만 체크포인트를 갱신한다. 끝나면 상위 모델에 전달할 결과를 반환한다."""
         # 모든 단계가 같은 기한을 쓴다. 로그보다 안쪽에서 기한이 일으킨 취소만
@@ -317,14 +368,41 @@ class ToolDispatcher:
                 raise TimeoutError
             return asyncio.timeout_at(deadline)
 
+        def require_current(*, admitted: int | None = None):
+            trace.raise_if_stopped()
+            if observer is not None and not observer.allowed(
+                step["call_id"], trace.task, admitted=admitted
+            ):
+                # advance가 세션을 닫는다. 폐기한 계획의 행동이나 마무리를 보내지 않는다.
+                raise ValueError("단계형 조회의 선행 조건이 바뀌었습니다.")
+
+        def planning_scope():
+            if observer is None:
+                return nullcontext()
+            summary = trace.usage.summary() if trace.usage else None
+            admitted = summary.total_requests if summary else 0
+
+            def check():
+                if loop.time() >= deadline:
+                    raise TimeoutError
+                require_current(admitted=admitted)
+                observer.before_step(step["call_id"], driver, execute=False)
+
+            return guard_sends(check)
+
         try:
+            require_current()
+            if observer is not None:
+                observer.before_step(step["call_id"], driver, execute=execute)
             if execute:
                 with trace.log.phase("action", step=step["steps"]):
                     async with within_deadline():
                         await driver.act_one()
-                trace.raise_if_stopped()
+                require_current()
                 with trace.log.phase("verify", step=step["steps"]):
                     finished = driver.verify_one()
+                    if observer is not None:
+                        finished = observer.reached(step["call_id"], driver, finished=finished)
                 if not finished:
                     return {**step, "action": None, "verified": step["verified"] + 1}
             else:
@@ -332,8 +410,9 @@ class ToolDispatcher:
                     raise StepStop("step_limit")
                 with trace.log.phase("plan", step=step["steps"] + 1):
                     async with within_deadline():
-                        action = await driver.plan_one()
-                trace.raise_if_stopped()
+                        with planning_scope():
+                            action = await driver.plan_one()
+                require_current()
                 if action is not None:
                     # 행동을 보내기 전에 한도를 차감하고 종류만 저장한다.
                     return {
@@ -345,7 +424,7 @@ class ToolDispatcher:
             async with within_deadline():
                 result = await driver.finish(None)
         except (StepStop, TimeoutError) as exc:
-            trace.raise_if_stopped()
+            require_current()
             reason = "timeout" if isinstance(exc, TimeoutError) else str(exc)
             result = await driver.finish(reason)
 

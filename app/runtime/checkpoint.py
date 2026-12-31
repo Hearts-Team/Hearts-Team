@@ -61,6 +61,35 @@ def decode_run_entry(
     return RunRecord.for_restore(key, value, updated_at)
 
 
+async def saved_progress(cur, scope: Scope, run_id: UUID):
+    """구형 실행의 첫 화면만 복원한다. 체크포인트 실행과 TTL 갱신은 하지 않는다."""
+    from psycopg.types.json import Jsonb
+
+    from .events import EventHistory
+    from .runs import RunRecord
+
+    key = str(run_id)
+    await cur.execute(
+        """SELECT value,updated_at FROM store WHERE prefix=%s AND key=%s
+           AND value->'task'->'scope'=%s AND expires_at>clock_timestamp()
+           AND updated_at>clock_timestamp()-interval '2 hours' FOR SHARE""",
+        (RUNS[0], key, Jsonb(scope.model_dump(mode="json"))),
+    )
+    row = await cur.fetchone()
+    if not row:
+        return None
+    record = decode_run_entry(key, row["value"], row["updated_at"])
+    if not isinstance(record, RunRecord) or record.task.scope != scope:
+        return None
+    history = EventHistory(run_id, record.task.task_id)
+    history.extend(
+        record.events,
+        last_sse_id=record.last_sse_id,
+        trace_sequence=(record.trace or {}).get("sequence", 0),
+    )
+    return record
+
+
 class RuntimeStore(MemoryPostgresStore):
     """만료된 실행과 해당 LangGraph 스레드를 같은 트랜잭션에서 정리한다."""
 

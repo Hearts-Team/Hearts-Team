@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from threading import get_ident
 
 from .budget import BudgetExceeded
 from .config import (
@@ -69,6 +70,7 @@ class WaitBudget:
 
 
 _current: ContextVar[WaitBudget | None] = ContextVar("bedrock_wait", default=None)
+_guards: ContextVar[tuple[Callable[[], None], ...]] = ContextVar("send_guards", default=())
 _receiving: ContextVar[Callable | None] = ContextVar("openai_response", default=None)
 
 
@@ -87,8 +89,57 @@ async def verify_evidence(*, before_send: bool = False) -> None:
         await budget.verify_input()
 
 
+def on_owner_loop(check: Callable[[], None]) -> Callable[[], None]:
+    """Bedrock SDK 스레드의 마지막 송신 검사도 원 이벤트 루프에서 실행한다."""
+    loop = asyncio.get_running_loop()
+    owner = get_ident()
+
+    async def check_on_loop():
+        check()
+
+    def verify():
+        if not loop.is_running():
+            raise EvidenceChanged("원 실행을 확인할 수 없습니다.")
+        if get_ident() == owner:
+            check()
+            return
+        request = check_on_loop()
+        try:
+            pending = asyncio.run_coroutine_threadsafe(request, loop)
+        except RuntimeError:
+            request.close()
+            raise EvidenceChanged("원 실행을 확인할 수 없습니다.") from None
+        try:
+            pending.result(timeout=60)
+        except TimeoutError:
+            pending.cancel()
+            raise
+
+    return verify
+
+
+@contextmanager
+def guard_sends(check: Callable[[], None]):
+    """하위 판단이 독립적인 대기 한도를 열어도 상위 실행 조건을 함께 적용한다."""
+    active = True
+
+    def require_active() -> None:
+        if not active:
+            raise EvidenceChanged("상위 실행 구간이 끝났습니다.")
+        check()
+
+    token = _guards.set((*_guards.get(), on_owner_loop(require_active)))
+    try:
+        yield
+    finally:
+        active = False
+        _guards.reset(token)
+
+
 def check_before_send() -> None:
     """모델 준비·재시도·할당량 예약을 기다린 뒤에도 이 판단을 전송할 수 있는지 확인한다."""
+    for guard in _guards.get():
+        guard()
     budget = _current.get()
     if budget and budget.before_send:
         budget.before_send()

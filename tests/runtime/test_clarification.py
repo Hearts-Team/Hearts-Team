@@ -127,7 +127,7 @@ def test_text_is_one_use_and_question_count_is_bounded(monkeypatch):
             await run.worker
             assert json.loads(model.ainvoke.await_args.args[0][-1].text) == {"answer": "가상 답변"}
         assert run.result.status == TaskStatus.FAILED and "질문 한도" in run.result.message
-        assert "가상 답변" not in str(run.events)
+        assert "가상 답변" not in "".join(run.events)
         assert run.view().clarification is None
 
     asyncio.run(scenario())
