@@ -230,17 +230,13 @@ def test_link_failure_can_recover_but_never_reissues_the_same_move():
 def test_same_scroll_can_change_course_but_cannot_spin():
     screen = dict(page(controls=[]), at_end=False, links=["다음"])
     scroll = {"action": "scroll"}
-    ok, actions, _ = exercise(
-        [screen, screen, page(controls=[], text="found")], scroll, {"action": "follow", "index": 0}
-    )
-    assert ok["status"] == "observed" and len(actions) == 3
     failed, actions, _ = exercise([screen, screen, screen], scroll, scroll, scroll)
     assert failed["reason"] == "repeated" and len(actions) == 2
-    found = page(controls=[], text="found")
-    ok, actions, _ = exercise(
-        [screen, screen, found], scroll, scroll, {"action": "follow", "index": 0}
-    )
-    assert ok["status"] == "observed" and [a["action"] for a in actions][1:] == ["scroll", "follow"]
+    found, follow = page(controls=[], text="found"), {"action": "follow", "index": 0}
+    for scrolls in ([scroll], [scroll, scroll]):
+        ok, actions, _ = exercise([screen, screen, found], *scrolls, follow)
+        assert ok["status"] == "observed"
+        assert [a["action"] for a in actions] == ["open", "scroll", "follow"]
 
 
 def test_broken_link_stays_blocked_after_results_move_and_no_false_success():

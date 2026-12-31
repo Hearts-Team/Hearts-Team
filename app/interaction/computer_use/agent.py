@@ -205,7 +205,7 @@ class Planner:
             try:
                 command = self._command(reply, spec, page, multiple)
                 # A repeated search is marked without its words, so a new one can insist.
-                if (navigation(command) or {"action": command["action"]}) in tried:
+                if navigation(command) in tried:
                     raise ValueError("already tried on this page without a new result")
                 return command
             except ValueError as exc:
