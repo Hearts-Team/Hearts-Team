@@ -133,7 +133,17 @@ def test_new_goal_and_screen(api_client, fixture, platform, api, monkeypatch):
         ("done", target["id"], target["label"]),
     ]:
         replies.append(
-            response(call("Choice", op=op, target=item, text="", direction="", message=message))
+            response(
+                call(
+                    "Choice",
+                    goal_status="met" if op == "done" else "pending",
+                    op=op,
+                    target=item,
+                    text="",
+                    direction="",
+                    message=message,
+                )
+            )
         )
     fixture["start"]["mobile"]["platform"] = platform
     path = start(client, headers, fixture)
@@ -236,6 +246,83 @@ def test_pause_during_model_and_poll(api_client, fixture, monkeypatch):
     assert "7천 원 이하만" in calls[1]["messages"][1].content
     assert headers["X-Mobile-Token"] not in str(calls)
     assert post("cancel", {})["status"] == "cancelled"
+
+
+@pytest.mark.parametrize(
+    "goal, skill, guide, status, expected",
+    [
+        ("버거를 한 개 담아줘", "shopping/cart", "cart/tabs", "met", "done"),
+        ("버거를 담고 주문서를 확인해줘", "shopping/review", "cart/minimum", "pending", "handoff"),
+        ("버거를 담고 주문서를 확인해줘", "shopping/review", "cart/minimum", "blocked", "handoff"),
+        ("버거를 한 개 담아줘", "shopping/cart", "cart/tabs", None, "handoff"),
+    ],
+)
+def test_android_guidance_and_partial_outcome(
+    api_client, fixture, api, monkeypatch, goal, skill, guide, status, expected
+):
+    """실제 SDK 요청과 합성 응답. 같은 담기 근거가 있어도 전체 요청이 미완료이면 종료를 거절한다."""
+    client, _, headers = api_client
+    sent, replies = api
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
+    app = "com.sampleapp"
+    fixture["start"]["message"] = goal
+    fixture["start"]["mobile"].update(platform="android", allowed_apps=[app], cart_quantity=1)
+    path = start(client, headers, fixture)
+    turn = fixture["first"]
+    screen = turn["screen"]
+    screen.update(
+        app_key=app,
+        elements=[
+            dict(id="title", role="text", label="버거", actions=[]),
+            dict(id="native-add", role="button", label="담기", actions=["tap"]),
+        ],
+    )
+    replies.append(
+        response(call("Choice", op="tap", target="2", text="", direction="", message=""))
+    )
+    command = client.post(path + "/mobile", headers=headers, json=turn).raise_for_status().json()
+    assert command["target"] == "native-add"
+    first = json.loads(sent[0]["input"][-1]["content"])
+    assert first["goal"] == goal and first["task_skill"]["id"] == skill
+    assert first["app_guide"]["id"] == "product/add"
+    assert first["screen"]["elements"][1]["actions"] == ["tap"]
+    turn["previous"] = dict(command_id=command["command_id"], status="applied")
+    turn["turn_id"] += 1
+    screen["screen_rev"] += 1
+    screen["elements"] = [
+        dict(id=f"row-{i}", role="text", label=label, actions=[])
+        for i, label in enumerate(("장바구니", "버거", "수량 1개", "최소 주문 금액 부족"))
+    ]
+    args = dict(op="done", target="2", text="", direction="", message="버거를 담았어요.")
+    if status:
+        args["goal_status"] = status
+    replies.append(response(call("Choice", **args)))
+    if expected == "handoff":
+        replies.append(
+            response(
+                call(
+                    "Choice",
+                    goal_status="blocked",
+                    op="handoff",
+                    target="",
+                    text="",
+                    direction="",
+                    message="주문서를 확인하지 못했어요.",
+                )
+            )
+        )
+    reply = client.post(path + "/mobile", headers=headers, json=turn).raise_for_status().json()
+    assert reply["kind"] == expected
+    assert len(sent) == (2 if expected == "done" else 3)
+    after = json.loads(sent[1]["input"][-1]["content"])
+    assert after["previous"]["status"] == "applied"
+    assert after["app_guide"]["id"] == guide and after["task_skill"] == first["task_skill"]
+    assert "native-add" not in str(sent) and app not in str(sent)
+    assert all(not e["actions"] for e in after["screen"]["elements"])
+    if expected == "handoff":
+        assert "전체 요청" in str(sent[-1]["input"][0])
+        assert client.get(path, headers=headers).json()["status"] == "failed"
 
 
 def test_model_sdk_request(api_client, fixture, api, monkeypatch, run_logs):
@@ -422,7 +509,7 @@ def test_model_cannot_grant_actions(api_client, fixture, monkeypatch, reason):
         a.update(role="search", actions=["type"])
         choice.update(op="type", text="모델이 임의로 정한 검색어")
     elif reason == "no_evidence":
-        choice.update(op="done", target="9", message="상품을 열었습니다.")
+        choice.update(op="done", goal_status="met", target="9", message="상품을 열었습니다.")
 
     async def plan(**kwargs):
         if reason == "bad_model":
@@ -551,6 +638,7 @@ def test_navigation_loop(api_client, fixture, api, monkeypatch, case):
     else:
         assert step("1").get("target") == "other-row"
         data = json.loads(sent[-1]["input"][-1]["content"])
+        assert data.pop("task_skill")["id"] == "search/lookup"
         assert set(data) == {"screen", "previous", "goal", "corrections", "capabilities"}
         assert [item["actions"] for item in data["screen"]["elements"]] == [["tap"], []]
         assert "first-row" not in str(sent) and "other-row" not in str(sent)
@@ -644,6 +732,7 @@ def test_cart_quantity_and_confirmation(api_client, fixture, api, monkeypatch, l
         response(
             call(
                 "Choice",
+                goal_status="met",
                 op="done",
                 target="1",
                 text="",
@@ -693,7 +782,12 @@ def test_cart_requires_fresh_evidence(fixture):
     current.label = "수량 5개"
     tap = mobile_use.Choice(op="tap", target=button.id, text="", direction="", message="")
     done = mobile_use.Choice(
-        op="done", target=current.id, text="", direction="", message="5개 담았어요."
+        goal_status="met",
+        op="done",
+        target=current.id,
+        text="",
+        direction="",
+        message="5개 담았어요.",
     )
 
     def check(choice, **kwargs):

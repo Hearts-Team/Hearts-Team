@@ -257,7 +257,14 @@ def _proposal(text: str) -> ProposalChoice:
 
 
 def _choice(op: str, target: str = "", *, message: str = "", text: str = "") -> Choice:
-    return Choice(op=op, target=target, text=text, direction="", message=message)
+    return Choice(
+        goal_status="met" if op == "done" else "pending",
+        op=op,
+        target=target,
+        text=text,
+        direction="",
+        message=message,
+    )
 
 
 def _cart(screen: Screen, goal: str, quantity: int, previous: str | None) -> Choice | None:

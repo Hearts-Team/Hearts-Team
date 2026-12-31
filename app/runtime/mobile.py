@@ -32,16 +32,20 @@ from app.contracts.mobile_use import (
 from app.interaction import mobile_android, mobile_use
 from app.interaction.mobile_navigation import Navigation, controls_key, page_key
 
+from .graph import model_failure
 from .trace import RunTrace
 
 TIMEOUT = 120
 # 앱에서 가게를 고르고 옵션까지 채우면 단계가 많아진다. Android 앱도 같은 시간을 쓴다.
 ANDROID_TIMEOUT = 180
 MAX_COMMANDS = 30
+# Android에서는 제한 시간이 먼저 끝나게 둔다. 실기기에서 한 동작은 보통 2초를 넘는다.
+ANDROID_MAX_COMMANDS = 90
 WAIT_SECONDS = 0.2
 SUPPORT = MobileSupport(version=1, capabilities=["elements", "tap", "scroll", "type"])
 COMMAND = TypeAdapter(MobileCommand)
 STOP = "이 화면은 직접 확인해 주세요."
+UNDECIDED = "다음 동작을 판단할 수 없습니다. 직접 확인해 주세요."
 LOOP = "같은 경로로 돌아왔어요. 원하는 화면을 직접 연 뒤 다시 요청해 주세요."
 # Android에서 모델이 누를 수 없는 항목을 고르면 그 항목을 빼고 다시 묻는 횟수까지 센다.
 ANDROID_CHOICES = 3
@@ -118,6 +122,7 @@ class MobileSession:
         self.last_screen: bytes | None = None
         self.last_controls: bytes | None = None
         self.navigation = Navigation()
+        self.undecided = UNDECIDED
         self.pending: asyncio.Task | None = None
         self.screen: Screen | None = None
         self.closed = asyncio.Event()
@@ -181,6 +186,8 @@ class MobileSession:
         if event.kind == "pause" and not self.paused:
             self.paused = True
             self.grant.intent_rev += 1
+            if self.android:
+                self.android.cart_verified = False
             self._discard()
         elif event.kind in ("resume", "update") and self.paused:
             if isinstance(event, Update):
@@ -247,7 +254,14 @@ class MobileSession:
                 self.cart_command = None
                 self.cart_applied = False
                 self.cart_retried = True
+                self.android.cart_verified = False
             self.android.see(screen, self.previous)
+            if (
+                self.cart_applied
+                and self.cart_quantity
+                and self.issued.get(self.cart_command) == self.grant.intent_rev
+            ):
+                self.android.observe_cart(screen, self.cart_quantity)
         self.screen = screen
         self.pending = asyncio.create_task(
             self._plan(screen, self.instructions.copy(), self.previous)
@@ -258,7 +272,12 @@ class MobileSession:
         refused: dict[str, str] = {}
         choice = None
         for _ in range(ANDROID_CHOICES if self.android else 1):
-            choice = await self._choose(screen, instructions, previous, refused)
+            try:
+                choice = await self._choose(screen, instructions, previous, refused)
+            except mobile_use.UnknownTarget as error:
+                choice = None
+                refused[""] = str(error)
+                continue
             if choice is None or not self.android:
                 break
             try:
@@ -286,8 +305,12 @@ class MobileSession:
                 refused=refused,
             )
             return await self.trace.invoke_model(call)
-        except Exception:
+        except mobile_use.UnknownTarget:
+            raise
+        except Exception as error:
             # 모델·파서 예외에 화면 내용이 포함될 수 있어 본문과 예외를 노출하지 않는다.
+            # 비용 한도처럼 분류된 원인만 고정 문구로 알린다.
+            self.undecided = model_failure(error, UNDECIDED)
             return None
 
     def _same(self, screen: Screen) -> bool:
@@ -334,7 +357,7 @@ class MobileSession:
 
     def _issue(self, screen: Screen, choice: mobile_use.Choice | None) -> MobileReply:
         if choice is None:
-            return self._handoff("다음 동작을 판단할 수 없습니다. 직접 확인해 주세요.")
+            return self._handoff(" ".join(filter(None, (self.undecided, self._unconfirmed()))))
         try:
             args, prior_args = self._arguments(choice, screen)
             if choice.op == "handoff":
@@ -342,7 +365,7 @@ class MobileSession:
             if choice.op == "done":
                 self.end(TaskStatus.COMPLETED, choice.message)
                 return Done(**self._envelope(), kind="done")
-            if len(self.issued) >= MAX_COMMANDS:
+            if len(self.issued) >= (ANDROID_MAX_COMMANDS if self.android else MAX_COMMANDS):
                 return self._handoff("탐색 횟수 제한에 도달했어요.")
             command = COMMAND.validate_python(
                 {

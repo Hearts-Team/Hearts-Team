@@ -35,7 +35,17 @@ def _migrate(state: Path) -> None:
     )
 
 
-def _serve(url: str, directory: Path, port: int, scripted: bool, key: str, budget: str) -> None:
+def _serve(
+    url: str,
+    directory: Path,
+    port: int,
+    scripted: bool,
+    key: str,
+    budget: str,
+    mobile_detail: bool,
+    trace: str | None,
+    compare_guide: str | None,
+) -> None:
     from app.core import gateway
     from app.core.database import key_database
     from app.core.developer_keys import issue
@@ -72,6 +82,15 @@ def _serve(url: str, directory: Path, port: int, scripted: bool, key: str, budge
         )
     app = create_app()
     install_transports(app, google, live_model=not scripted)
+    if mobile_detail:
+        from .mobile_detail import DetailTrial
+
+        DetailTrial(source="openai").install(app)
+    if trace is not None:
+        from .mobile_trace import Trace
+
+        words = [word.strip() for word in trace.split(",") if word.strip()]
+        Trace(words, compare_guide).install(app)
     proxy = PhoneProxy(app, secret, google.id_token, google.calendar_token)
     with tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix="api-key-") as file:
         os.fchmod(file.fileno(), 0o600)
@@ -107,12 +126,37 @@ def main() -> None:
     parser.add_argument("command", choices=["up"])
     parser.add_argument("--state", type=Path)
     parser.add_argument("--port", type=int, default=18081)
-    parser.add_argument("--scripted", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--scripted", action="store_true")
+    mode.add_argument(
+        "--mobile-detail", action="store_true", help="Android 테스트 가게의 상세 보기 한 번만 허용"
+    )
+    mode.add_argument(
+        "--trace",
+        metavar="WORDS",
+        help="앱 탐색의 관찰, 전송, 선택과 결과를 출력. 화면에서는 쉼표로 나눈 낱말의 위치만 표시",
+    )
     parser.add_argument(
-        "--budget-usd", default="0.70", help="실험 디렉터리의 한국 날짜별 모델 비용 상한(USD)"
+        "--compare-guide",
+        metavar="ID",
+        help="--trace에서 실행마다 이 앱 안내를 빼고(A) 넣기(B)를 번갈아 비교",
+    )
+    parser.add_argument(
+        "--budget-usd",
+        help="한국 날짜별 모델 비용 상한(USD), 기본 0.70, --mobile-detail은 0.10 고정",
     )
     args = parser.parse_args()
     key = os.environ.pop("OPENAI_API_KEY", "").strip()
+    if args.compare_guide and args.trace is None:
+        parser.error("--compare-guide는 --trace와 함께 사용합니다.")
+    if args.mobile_detail:
+        if args.state is None:
+            parser.error("--mobile-detail에는 예산을 보존할 --state가 필요합니다.")
+        if args.budget_usd not in (None, "0.10"):
+            parser.error("--mobile-detail의 일일 예산은 0.10달러입니다.")
+        args.budget_usd = "0.10"
+    elif args.budget_usd is None:
+        args.budget_usd = "0.70"
     if not args.scripted and not key:
         parser.error("OPENAI_API_KEY를 설정하거나 --scripted로 실행해 주세요.")
     if not 1 <= args.port <= 65535:
@@ -150,7 +194,17 @@ def main() -> None:
         # 첨부 원본도 시험용 DB와 함께 지운다.
         with tempfile.TemporaryDirectory(dir=state, prefix="files-") as files:
             os.environ["HEARTS_FILES_DIR"] = str(Path(files).resolve())
-            _serve(url, args.state or state, args.port, args.scripted, key, args.budget_usd)
+            _serve(
+                url,
+                args.state or state,
+                args.port,
+                args.scripted,
+                key,
+                args.budget_usd,
+                args.mobile_detail,
+                args.trace,
+                args.compare_guide,
+            )
     finally:
         for number in db.STOP_SIGNALS:
             signal.signal(number, signal.SIG_IGN)
