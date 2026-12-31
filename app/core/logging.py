@@ -23,7 +23,14 @@ logger = logging.getLogger("uvicorn.error.hearts.events")
 # 남긴 로그와, 로그에는 남지 않는 도구나 응답 형식의 원래 이름을 받는다. 이름은 그대로 저장하지 않는다.
 observers: list[Callable[[dict[str, Any], str | None], None]] = []
 SCHEMA = "hearts.run.v1"
-_TOOLS = {"get_schedule", "web_search", "browser_use", "make_phone_call", "update_calendar_event"}
+_TOOLS = {
+    "get_schedule",
+    "web_search",
+    "find_nearby_places",
+    "browser_use",
+    "make_phone_call",
+    "update_calendar_event",
+}
 _MODELS = {OPENAI_MODEL_ID, LUNA_MODEL_ID, *BEDROCK_PRESETS.values(), "apac.amazon.nova-lite-v1:0"}
 _CODES = {
     "BUDGET_EXCEEDED",
