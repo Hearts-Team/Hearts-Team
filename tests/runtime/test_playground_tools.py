@@ -28,6 +28,8 @@ from .test_bedrock import response as bedrock_response
 from .test_playground_gateway import offline as offline
 from .test_playground_gateway import request
 from .test_playground_hybrid import wire as wire
+from .test_playground_queue import QUEUE, assert_completed_turns, turns
+from .test_playground_queue import postgres as postgres
 from .test_playground_websocket import SESSION, connect, result, snapshot
 
 TOOLS = "/runs/tools"
@@ -46,11 +48,13 @@ def tools(text=TITLE, **options):
 
 
 def begin(client, body, headers=None):
-    start = client.post(TOOLS, json=body, headers=headers)
+    route = QUEUE if body.get("runtime") == "7a" else TOOLS
+    start = client.post(route, json=body, headers=headers)
     assert start.status_code == 202
     view = start.json()
     assert view["agent_loop"] == "7c-tools" and view["mode"] == body["mode"]
     assert view.get("llm_gateway") == body.get("llm_gateway")
+    assert view.get("runtime") == body.get("runtime")
     return "/runs/" + view["run_id"]
 
 
@@ -133,6 +137,27 @@ def clarify(client, replies, body):
     option = question["preview"]["options"][0]
     assert option["label"] != "조회하지 않기"
     return path, {"question_id": question["question_id"], "option_id": option["id"]}
+
+
+@pytest.mark.runtime_db
+def test_queued_document_resumes_once_without_changing_loop_or_runtime(postgres, api, monkeypatch):
+    pages = Pages(monkeypatch, [{}], [])
+    body = tools(runtime="7a")
+    with local_client() as client:
+        path, answer = clarify(client, api[1], body)
+        assert begin(client, body) == path
+        assert client.post(QUEUE, json=body | {"agent_loop": "7c"}).status_code == 409
+        direct = {key: value for key, value in body.items() if key != "runtime"}
+        assert client.post(TOOLS, json=direct).status_code == 409
+        assert not pages.commands
+        assert client.post(path + "/answer", json=answer).status_code == 200
+        assert client.post(path + "/answer", json=answer).status_code == 409
+        view = wait_for_run(client, path, "completed", timeout=10)
+        assert view["agent_loop"] == "7c-tools" and view["runtime"] == "7a"
+        assert "Installation" in view["message"] and begin(client, body) == path
+        assert stream_result(client.get(path + "/events").text) == view
+    assert len(api[0]) == 1 and pages.commands == ["open"]
+    assert_completed_turns(postgres, body, 2)
 
 
 def test_cancel_after_clarification_clears_browser_preview(client, api, monkeypatch):
@@ -238,6 +263,15 @@ def test_unavailable_or_unregistered_requests_never_reach_the_model(client, api,
     monkeypatch.setenv("HEARTS_BROWSER", "1")
     assert client.get("/config").json()["read_tools"] == {"browser": True, "calendar": False}
     body = tools()
+    queued = body | {"runtime": "7a"}
+    assert client.post(TOOLS, json=queued).status_code == 422
+    assert client.post(QUEUE, json=queued).status_code == 503
+    for change in (
+        {"mode": "mock"},
+        {"mode": "bedrock", "llm_gateway": "hybrid"},
+        {"previous_run_id": str(uuid4())},
+    ):
+        assert client.post(QUEUE, json=queued | change).status_code == 422
     for field in ("agent_loop", "mode", "request_id", "message"):
         missing = body.copy()
         del missing[field]
@@ -265,8 +299,9 @@ def test_unavailable_or_unregistered_requests_never_reach_the_model(client, api,
 
 
 @pytest.mark.runtime_db
+@pytest.mark.parametrize("queued", [False, True])
 def test_personal_calendar_uses_web_scope_without_exposing_titles_to_models(
-    proxy, engine, reopen, api, monkeypatch, run_logs
+    proxy, engine, postgres, api, monkeypatch, run_logs, queued, budget_path
 ):
     pages = Pages(monkeypatch, [{}], [])
     sent, replies = api
@@ -285,9 +320,15 @@ def test_personal_calendar_uses_web_scope_without_exposing_titles_to_models(
         login(client, me)
         assert client.get("/config").json()["read_tools"] == {"browser": True, "calendar": True}
         body = tools(f"{DOCUMENT} 문서 제목과 내일 내 일정 알려줘")
-        replies.append(response(call("ReadPlan", **plan(body, "문서 제목", "내일 내 일정"))))
+        if queued:
+            body.update(runtime="7a", llm_gateway="hybrid")
+        read = call("ReadPlan", **plan(body, "문서 제목", "내일 내 일정"))
+        replies.append(response(read, model=LUNA if queued else TERRA))
         path = begin(client, body, SESSION)
         view = wait_for_run(client, path, "completed")
+        if queued:
+            assert view["runtime"] == "7a" and view["llm_gateway"] == "hybrid"
+            assert sent[0]["model"] == LUNA and begin(client, body, SESSION) == path
         assert "Installation" in view["message"] and '01:45 마감 · "비공개 회의"' in view["message"]
         assert view["summary"]["tool_calls"] == 2 and view["summary"]["model_calls"] == 1
         assert pages.commands == ["open"] and "일정" not in pages.driver.planner.goal
@@ -315,3 +356,7 @@ def test_personal_calendar_uses_web_scope_without_exposing_titles_to_models(
         assert len(sent) == 3
         outside = str((sent, timeline["events"], run_logs()))
         assert all(title not in outside for title in ("비공개 회의", "타인 회의", "앱 전용 회의"))
+    if queued:
+        assert_completed_turns(postgres, body, 1)
+        stored = str(turns(postgres))
+        assert DOCUMENT not in stored and "비공개 회의" not in stored

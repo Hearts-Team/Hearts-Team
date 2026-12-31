@@ -74,6 +74,13 @@
       <footer>
         <div class="run-options">
           <div class="loop-bar">
+            <span id="runtimeLabel">Runtime</span>
+            <div class="loop-options" role="radiogroup" aria-labelledby="runtimeLabel">
+              <label><input type="radio" name="runtime" value="default" id="defaultRuntime" autocomplete="off" checked><span>기존</span></label>
+              <label><input type="radio" name="runtime" value="7a" id="queueRuntime" autocomplete="off" disabled><span>7a · 큐 + Worker</span></label>
+            </div>
+          </div>
+          <div class="loop-bar">
             <span id="loopLabel">Agent Loop</span>
             <div class="loop-options" role="radiogroup" aria-labelledby="loopLabel">
               <label><input type="radio" name="loop" value="default" id="defaultLoop" autocomplete="off" checked><span>기존</span></label>

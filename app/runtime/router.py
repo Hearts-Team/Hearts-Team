@@ -32,6 +32,7 @@ from app.contracts import (
     BookingDecision,
     ClarificationAnswer,
     ProposalCheck,
+    Scope,
 )
 from app.contracts.files import MAX_FILES, FileProblem
 from app.contracts.mobile_use import (
@@ -89,10 +90,18 @@ from .check_openapi import (
 from .check_requests import CheckRequests
 from .check_state import ClosedCheck
 from .check_store import CheckConflict
-from .checkpoint import RUNS, decode_run_entry, memory_storage, open_storage, runtime_owner
+from .checkpoint import (
+    RUNS,
+    decode_run_entry,
+    memory_storage,
+    open_storage,
+    queue_identity,
+    runtime_owner,
+)
 from .file_tools import NO_TEXT
 from .queue.commands import Rejected
 from .queue.receipts import Intake, Status
+from .queued_turn import QueueFull, QueueUnavailable, TurnQueue
 from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacity
 
 MAX_RUNS = 50
@@ -551,8 +560,34 @@ class StartGateway(BaseModel):
     previous_run_id: UUID | None = None
 
 
+class StartQueue(BaseModel):
+    """Playground에서만 큐에 보낼 텍스트 실행을 명시한다."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    message: str = Field(min_length=1, max_length=4000)
+    mode: Mode
+    request_id: UUID
+    runtime: Literal["7a"]
+    agent_loop: Literal["7c", "7c-tools"] | None = None
+    previous_run_id: UUID | None = None
+    llm_gateway: GatewayPolicy | None = None
+
+
+async def start_queue(body: StartQueue, request: Request) -> RunView:
+    if body.llm_gateway is not None and body.mode != "openai":
+        raise HTTPException(422, "Gateway는 OpenAI 모드에서만 선택할 수 있습니다.")
+    return await _start_selected(body, request)
+
+
 async def start_gateway(body: StartGateway, request: Request) -> RunView:
-    read_loop = body.agent_loop == "7c"
+    return await _start_selected(body, request)
+
+
+async def _start_selected(body: StartGateway | StartQueue, request: Request) -> RunView:
+    read_loop = body.agent_loop is not None
+    real_tools = body.agent_loop == "7c-tools"
+    if real_tools and body.mode not in ("openai", "bedrock"):
+        raise HTTPException(422, "7c 실제 조회에는 OpenAI 또는 Bedrock이 필요합니다.")
     if body.llm_gateway == "hybrid" and not read_loop:
         raise HTTPException(422, "혼합 정책은 7c 조회에서만 사용할 수 있습니다.")
     if read_loop and body.previous_run_id is not None:
@@ -564,7 +599,13 @@ async def start_gateway(body: StartGateway, request: Request) -> RunView:
         previous_run_id=body.previous_run_id,
     )
     return await begin_run(
-        start, request, learn=not read_loop, read_loop=read_loop, llm_gateway=body.llm_gateway
+        start,
+        request,
+        learn=not read_loop,
+        read_loop=read_loop,
+        real_tools=real_tools,
+        llm_gateway=body.llm_gateway,
+        queued=isinstance(body, StartQueue),
     )
 
 
@@ -586,6 +627,17 @@ async def _send_files(body: StartRun, request: Request) -> dict[UUID, str] | HTT
     return {file.file_id: file.revision for file in sent}
 
 
+async def _prepare_queue(turns: TurnQueue | None, scope: Scope) -> None:
+    if turns is None:
+        raise HTTPException(503, "7a 실행에는 Runtime PostgreSQL이 필요합니다.")
+    try:
+        await turns.prepare(scope)
+    except QueueFull:
+        raise HTTPException(429, "7a 큐가 가득 찼습니다. 잠시 후 다시 시도하세요.") from None
+    except QueueUnavailable:
+        raise HTTPException(503, "7a 큐를 준비하지 못했습니다.") from None
+
+
 async def begin_run(
     body: StartRun,
     request: Request,
@@ -594,6 +646,7 @@ async def begin_run(
     read_loop: bool = False,
     real_tools: bool = False,
     llm_gateway: GatewayPolicy | None = None,
+    queued: bool = False,
     chat_round: UUID | None = None,
     chat_reply_hash: int | None = None,
 ) -> RunView:
@@ -630,8 +683,19 @@ async def begin_run(
             return None
         # 저장 응답과 직후 조회를 모두 잃으면 실행 객체가 없어도 첫 선택은 유지한다.
         pending = request.state.storage.unconfirmed.get((request.state.scope, body.request_id))
-        if pending and pending.llm_gateway != llm_gateway:
-            raise HTTPException(409, "다른 요청에 사용한 request_id입니다.")
+        if pending:
+            identity = (
+                queue_identity(
+                    body.message,
+                    body.mode,
+                    body.previous_run_id,
+                    getattr(request.state, "usage_key_id", None),
+                )
+                if queued
+                else None
+            )
+            if pending.llm_gateway != llm_gateway or pending.queued != identity:
+                raise HTTPException(409, "다른 요청에 사용한 request_id입니다.")
         for run in runs.values():
             if (
                 run.checks is not None
@@ -647,6 +711,14 @@ async def begin_run(
             if (
                 run.read_loop != read_loop
                 or (run.tool_read is not None) != real_tools
+                or run.queued != queued
+                or (
+                    queued
+                    and (
+                        run.previous_run_id != body.previous_run_id
+                        or run.usage_key_id != getattr(request.state, "usage_key_id", None)
+                    )
+                )
                 or (run.routes.llm_gateway if run.routes else None) != llm_gateway
                 or (run.mobile is None) != (session is None)
                 or (
@@ -668,6 +740,15 @@ async def begin_run(
 
     # 재전송이면 그사이 파일이 지워졌어도 처음 접수한 실행을 돌려준다.
     run = accepted_before()
+    if run is None and queued:
+        try:
+            await _prepare_queue(request.state.storage.turns, request.state.scope)
+        except HTTPException:
+            if run := accepted_before():
+                return await accepted_view(await get_run(request, run.id))
+            raise
+        # 최초 스키마 준비·Worker 기동 중 다른 요청이 먼저 등록될 수 있다.
+        run = accepted_before()
     file_revisions = {}
     if run is None and body.files:
         sent = await _send_files(body, request)
@@ -779,6 +860,7 @@ async def begin_run(
         mobile=session,
         read_loop=read_loop,
         tool_read=tool_read,
+        queued=queued,
         gateway_routes=gateway_routes,
         log_key_id=getattr(request.state, "log_key_id", None),
         usage_key_id=getattr(request.state, "usage_key_id", None),
@@ -1160,6 +1242,8 @@ async def decide_run(
         body = DecideRun.model_validate(raw)
     except ValidationError:
         raise HTTPException(422, "일반 도구 승인 형식을 확인하세요.") from None
+    if run.queued and run.waiting and not run.pending_question:
+        await _prepare_queue(run.storage.turns, run.task.scope)
     approval = run.approval
     if (
         not run.waiting
@@ -1199,6 +1283,8 @@ async def answer_run(
     run: ConversationRun,
     v2: BookingV2,
 ) -> RunView:
+    if run.queued and run.pending_question and not run.submitting_answer:
+        await _prepare_queue(run.storage.turns, run.task.scope)
     if run.answer_unconfirmed:
         raise HTTPException(503, ANSWER_UNCONFIRMED)
     question = run.pending_question
