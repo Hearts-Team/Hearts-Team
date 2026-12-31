@@ -70,10 +70,11 @@ p,small { color:var(--muted); word-break:keep-all }
 .answer-model { padding:3px 8px; border-radius:7px; background:#eef1f7; color:#394866; font-weight:600 }
 .failed,#hint.error { color:#c43247 }
 footer { padding:14px 0 22px; text-align:center }
-.run-options { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr)); gap:6px 24px; margin-bottom:10px }
+.run-options { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr)); gap:6px 24px; margin-bottom:10px }
 .loop-bar,.loop-options,.loop-options span { display:flex; align-items:center }
 .loop-bar { justify-content:space-between; gap:10px; font-size:13px; color:var(--muted); font-weight:600 }
 .loop-options,.gateway-picker { width:64% }
+.loop-options:has(#toolsLoop) { width:auto; min-width:64% }
 .gateway-picker { font-size:inherit; color:var(--ink) }
 #llmGateway { width:100%; padding-left:12px }
 .loop-options { padding:3px; border-radius:11px; background:#f1f3f7 }
@@ -84,10 +85,11 @@ footer { padding:14px 0 22px; text-align:center }
 .loop-options input:focus-visible + span { outline:3px solid #ffbec7 }
 .loop-options input:disabled { cursor:default }
 .loop-options input:disabled:not(:checked) + span { opacity:.52 }
-#queueRuntime:checked + span,#readLoop:checked + span,#wsTransport:checked + span { color:#b7233a }
+#queueRuntime:checked + span,#readLoop:checked + span,#toolsLoop:checked + span,#wsTransport:checked + span { color:#b7233a }
 #transportNotice:not(:empty) { margin-bottom:8px; font-size:13px; color:#884109; text-align:left }
 .answer.read-loop::before { content:"Hearts · 7c · 가상 조회" }
-#chat:has(#readLoop:checked) #hint { line-height:1.45 }
+.answer.tools-loop::before { content:"Hearts · 7c · 실제 조회" }
+#chat:has(#readLoop:checked,#toolsLoop:checked) #hint { line-height:1.45 }
 @media (max-height:790px) {
   .run-options { margin-bottom:6px }
   .loop-options span { height:27px }
@@ -238,6 +240,8 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#eef1f6; border-r
 }
 @media (max-width:380px) {
   header { gap:8px }
+  .loop-bar:has(#toolsLoop) { font-size:12px; gap:4px }
+  .loop-options:has(#toolsLoop) span { padding-inline:4px }
   .prompts { width:94% }
   #modeNote { display:none }
   h1 { font-size:12px }

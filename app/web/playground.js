@@ -8,6 +8,7 @@ const queueRuntime = $("#queueRuntime");
 const llmGateway = $("#llmGateway");
 const hybridGateway = $("#llmGateway option[value=hybrid]");
 const readLoop = $("#readLoop");
+const toolsLoop = $("#toolsLoop");
 const defaultLoop = $("#defaultLoop");
 const sseTransport = $("#sseTransport");
 const wsTransport = $("#wsTransport");
@@ -24,12 +25,44 @@ const readPrompts = [
   "일정 알려줘",
 ];
 
+const readTools = [
+  {key:"calendar", name:"Hearts에 저장된 내 일정", example:"내일 내 일정 알려줘"},
+  {key:"browser", name:"공개 HTTPS 문서의 제목과 설치 명령(실행 안 함)", example:"https://example.com/ 문서 제목 알려줘"},
+];
+
+function toolEnabled(tool) {
+  return config?.read_tools?.[tool.key] === true;
+}
+
+function toolsUnavailable() {
+  if (!readTools.some(toolEnabled)) return "서버에 실제 조회 도구가 없습니다.";
+  if (mode.value !== "openai" && mode.value !== "bedrock") {
+    return "실제 조회는 설정된 OpenAI 또는 Bedrock을 선택하세요.";
+  }
+  if (!selectedModel()) return modelHint();
+  return "";
+}
+
+function toolsScope() {
+  return readTools.filter(toolEnabled).map(tool => tool.name).join(" · ");
+}
+
 function showLoop() {
   const read = readLoop.checked;
-  const labels = read ? readPrompts : originalPrompts;
+  const tools = toolsLoop.checked;
+  let labels = read ? readPrompts : originalPrompts;
+  if (tools) labels = toolsUnavailable() ? [] : readTools.map(tool => toolEnabled(tool) && tool.example);
   promptButtons.forEach((button, i) => {
-    button.querySelector("svg").nextSibling.textContent = labels[i];
+    button.hidden = !labels[i];
+    button.querySelector("svg").nextSibling.textContent = labels[i] || "";
   });
+  promptButtons[1].querySelector("use").setAttribute("href", tools ? "#external" : "#clock");
+  if (tools) {
+    const example = labels.find(Boolean);
+    intro.textContent = toolsUnavailable() || toolsScope();
+    input.placeholder = example ? "예) " + example : originalPlaceholder;
+    return;
+  }
   intro.textContent = read ? "가상 일정과 날씨를 조회하고 조건에 따라 카페를 찾아보세요." : defaultIntro;
   input.placeholder = read ? "예) 월요일 일정과 그 장소의 날씨 알려줘" : originalPlaceholder;
 }
@@ -96,6 +129,11 @@ function showHint(error = "") {
     hint.textContent = "화면을 닫아도 이미 연결된 통화는 계속됩니다.";
     return;
   }
+  if (!error && toolsLoop.checked) {
+    hint.className = "";
+    hint.textContent = toolsUnavailable() || modelHint();
+    return;
+  }
   if (!error && readLoop.checked) {
     hint.className = "";
     const model = mode.value === "mock" ? "오프라인" : modelHint();
@@ -108,27 +146,34 @@ function showHint(error = "") {
 
 function updateControls() {
   mode.disabled = busy;
+  const unavailable = toolsUnavailable();
+  $("#mode option[value=mock]").disabled = toolsLoop.checked;
+  $("#mode option[value=openai]").disabled = toolsLoop.checked && !config?.openai_model;
+  $("#mode option[value=bedrock]").disabled = toolsLoop.checked && !config?.bedrock_model;
   const queueReady = config?.runtime_7a === true;
   defaultRuntime.disabled = busy || phoneActive;
   queueRuntime.disabled = busy || phoneActive || !queueReady;
   queueRuntime.title = queueReady ? "" : "7a를 사용하려면 서버에 PostgreSQL 설정이 필요합니다.";
   const gatewayReady = mode.value === "openai" && !!config?.openai_model;
   llmGateway.disabled = busy || phoneActive || !gatewayReady;
-  hybridGateway.disabled = !gatewayReady || !readLoop.checked;
+  hybridGateway.disabled = !gatewayReady || defaultLoop.checked;
   if (!busy && (!gatewayReady || (hybridGateway.disabled && hybridGateway.selected))) {
     llmGateway.value = "";
   }
   llmGateway.options[0].textContent = mode.value !== "openai" ? "OpenAI 전용" :
     gatewayReady ? "서버 기본" : "OpenAI 설정 필요";
   defaultLoop.disabled = readLoop.disabled = busy || phoneActive;
+  toolsLoop.disabled = busy || phoneActive || !!unavailable;
+  toolsLoop.parentElement.title = unavailable;
   sseTransport.disabled = wsTransport.disabled = busy || phoneActive;
-  $("#phone").hidden = readLoop.checked || !config?.phone_enabled;
+  $("#phone").hidden = !defaultLoop.checked || !config?.phone_enabled;
   $("#reset").disabled = busy || phoneActive;
   $("#phone").disabled = busy || phoneActive;
   input.disabled = busy || phoneActive;
   send.classList.toggle("stop", busy);
   send.setAttribute("aria-label", busy ? "실행 중지" : "전송");
-  send.disabled = busy ? !current?.path : phoneActive || !input.value.trim();
+  send.disabled = busy ? !current?.path :
+    phoneActive || !input.value.trim() || (toolsLoop.checked && !!unavailable);
   $("#modeNote").textContent = mode.value === "mock" ? "오프라인" : selectedModel() || "설정 필요";
   $("#openaiKey").hidden = !config || config.shared || mode.value !== "openai";
   $("#openaiKey").disabled = busy;
@@ -606,6 +651,8 @@ function questionNotice(view) {
   let destination;
   if (view.agent_loop === "7c") {
     destination = "선택한 범위에서만 가상 일정을 조회해요. 이전 대화에는 연결되지 않아요.";
+  } else if (view.agent_loop === "7c-tools") {
+    destination = "선택한 항목만 실제로 조회해요. 이전 대화에는 연결되지 않아요.";
   } else if (view.mode === "mock") {
     destination = "모의 실행에서는 외부 AI 서비스로 답변을 보내지 않아요.";
   } else if (view.task_preview?.source === "proactive") {
@@ -1031,7 +1078,7 @@ function confirmEnd(run, result) {
 function finish(run, result, applied) {
   if (current !== run || !busy) return;
   if (result.run_id) forgetRun(result.run_id);
-  if (result.status === "completed" && !run.read) answered = run.id;
+  if (result.status === "completed" && run.loop === "default") answered = run.id;
   clearTimeout(run.refreshTimer);
   clearTimeout(run.endTimer);
   if (run.confirmed) {
@@ -1270,14 +1317,22 @@ function modelHint() {
   }
   let gateway = "";
   if (openai && hybridGateway.selected) {
-    gateway = "첫 계획은 Luna가 세웁니다. 서버가 심층 계획이 필요하다고 판단할 때만 Terra를 최대 한 번 호출합니다. "
-      + "가상 자료로 ‘월요일 면접 시간과 장소를 교차 확인해 줘’를 시도해 보세요. ";
+    gateway = "첫 계획은 Luna가 세웁니다. 서버가 심층 계획이 필요하다고 판단할 때만 Terra를 최대 한 번 호출합니다. ";
+    if (readLoop.checked) gateway += "가상 자료로 ‘월요일 면접 시간과 장소를 교차 확인해 줘’를 시도해 보세요. ";
   } else if (openai && llmGateway.value) {
     gateway = llmGateway.value === "auto" ? "역할에 따라 상위 모델을 자동 선택합니다. "
       : "상위 모델을 고정합니다. 역할별 서버 설정은 유지합니다. ";
   }
   if (readLoop.checked) {
     return gateway + "질문을 " + provider + "에 전송하며 요금이 발생합니다. 개인 정보와 비공개 링크는 입력하지 마세요.";
+  }
+  if (toolsLoop.checked) {
+    const browser = config.read_tools?.browser === true
+      ? "탐색 판단이 필요하면 서버 설정에 따라 공개 주소와 조회 항목, 화면을 AWS Bedrock 또는 OpenAI에 보냅니다. " : "";
+    const calendar = config.read_tools?.calendar === true ? "내 일정 결과는 모델에 보내지 않습니다. " : "";
+    return "실제 조회만 가능 · 로그인, 변경, 파일, 이전 대화 미지원 · 서버 재시작 시 종료 · " +
+      gateway + "질문을 " + provider + "에 전송하며 요금이 발생합니다. " +
+      browser + calendar + "개인 정보와 비공개 링크는 입력하지 마세요.";
   }
   const memory = config.memory_enabled ? "기억을 다음 대화에도 씁니다. '잊어 줘'라고 하면 지웁니다. " : "";
   const browser = config.browser ? "브라우저 판단에는 AWS를 사용합니다. " : "";
@@ -1297,8 +1352,9 @@ function beginRun(message) {
   const overview = append($("#history"), "div", "", "run-previews");
   const answer = append($("#history"), "div", "실행 중…", "answer");
   answer.classList.toggle("read-loop", readLoop.checked);
+  answer.classList.toggle("tools-loop", toolsLoop.checked);
   const run = {
-    read:readLoop.checked, webSocket:wsTransport.checked,
+    loop:$("input[name=loop]:checked").value, webSocket:wsTransport.checked,
     overview, viewVersion:0, waitVersion:0, answered:new Set(),
     answer, mode:mode.value, rows:new Map(), events:[], retries:0, approvals:new Set(), calls:new Set(),
   };
@@ -1322,7 +1378,7 @@ function attachRun(run, state) {
   else subscribe(run);
 }
 
-// HTTP 개발 환경에서도 7a와 Gateway 요청에는 재접수를 구분할 UUID가 필요하다.
+// HTTP 개발 환경에서도 7a, Gateway, 실제 조회 요청에는 재접수를 구분할 UUID가 필요하다.
 function requiredRequestId() {
   if (crypto.randomUUID) return crypto.randomUUID();
   const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -1338,6 +1394,7 @@ async function start(message) {
     showHint("7a를 사용할 수 없습니다. 기존 Runtime을 선택하거나 서버 설정을 확인하세요.");
     return;
   }
+  if (toolsLoop.checked && toolsUnavailable()) return showHint();
   if (mode.value !== "mock" && !selectedModel()) {
     showHint(modelHint());
     return;
@@ -1346,17 +1403,20 @@ async function start(message) {
   const retry = current?.retryStart;
   const runtime = queueRuntime.checked ? "7a" : undefined;
   const gateway = (mode.value === "openai" && llmGateway.value) || undefined;
-  const body = retry?.message === message && retry.mode === mode.value && current.read === readLoop.checked
+  const loop = $("input[name=loop]:checked").value;
+  const body = retry?.message === message && retry.mode === mode.value && current.loop === loop
     && retry.runtime === runtime && retry.llm_gateway === gateway
     ? retry : {
       message, mode:mode.value, runtime,
-      request_id:(runtime || gateway) ? requiredRequestId() : crypto.randomUUID?.(),
-      previous_run_id:readLoop.checked ? undefined : answered,
-      llm_gateway:gateway, agent_loop:(runtime || gateway) && readLoop.checked ? "7c" : undefined,
+      request_id:(runtime || gateway || toolsLoop.checked) ? requiredRequestId() : crypto.randomUUID?.(),
+      previous_run_id:defaultLoop.checked ? answered : undefined,
+      llm_gateway:gateway,
+      agent_loop:toolsLoop.checked || ((runtime || gateway) && readLoop.checked) ? loop : undefined,
     };
   const run = beginRun(message);
   try {
-    const path = runtime ? "/runs/queue" : gateway ? "/runs/gateway" : run.read ? "/runs/read" : "/runs";
+    const path = runtime ? "/runs/queue" : toolsLoop.checked ? "/runs/tools" :
+      gateway ? "/runs/gateway" : readLoop.checked ? "/runs/read" : "/runs";
     const data = await api(path, {
       method:"POST", headers:{"Content-Type":"application/json"},
       body:JSON.stringify(body),
@@ -1407,10 +1467,11 @@ for (const button of document.querySelectorAll(".prompts button")) {
 }
 defaultRuntime.onchange = queueRuntime.onchange = mode.onchange = llmGateway.onchange = () => {
   updateControls();
+  showLoop();
   showHint();
 };
 sseTransport.onchange = wsTransport.onchange = () => { transportNotice.textContent = ""; };
-defaultLoop.onchange = readLoop.onchange = () => {
+defaultLoop.onchange = readLoop.onchange = toolsLoop.onchange = () => {
   answered = undefined;
   showLoop();
   updateControls();
@@ -2315,6 +2376,11 @@ $("#settings").onclick = () => {
   };
   section("선택한 모델", mode.value === "mock" ? "Mock · 오프라인 가상 일정" :
     selectedModel() || modelHint());
+  if (toolsLoop.checked) {
+    section("7c · 실제 조회", toolsScope() || toolsUnavailable());
+    section("조회 범위와 비용", toolsUnavailable() || modelHint());
+    return;
+  }
   section("시스템 프롬프트", config.system_prompt);
   section("조회 도구", config.tools.map(t => t.name + " · " + t.description).join("\n"));
   if (config.browser) section("웹 탐색 1회 한도", "행동 " + config.browser.max_steps + "단계 · 내부 모델 " + config.browser.max_model_calls + "회 · " + config.browser.timeout + "초");
@@ -2327,6 +2393,7 @@ $("#settings").onclick = () => {
 addEventListener("hearts:config", async () => {
   try {
     config = await api("/config");
+    showLoop();
     showHint();
     updateControls();
   } catch (err) {
@@ -2355,6 +2422,7 @@ $("#openaiKey").onclick = () => {
     try {
       await api("/openai-key", options);
       config = await api("/config");
+      showLoop();
       showHint();
       updateControls();
       if (root.isConnected) $("dialog").close();
@@ -2508,7 +2576,8 @@ async function restoreRun(id) {
   mode.value = state.mode;
   llmGateway.value = state.llm_gateway ?? "";
   (state.runtime === "7a" ? queueRuntime : defaultRuntime).checked = true;
-  (state.agent_loop === "7c" ? readLoop : defaultLoop).checked = true;
+  const loop = state.agent_loop === "7c-tools" ? toolsLoop : state.agent_loop === "7c" ? readLoop : defaultLoop;
+  loop.checked = true;
   // 새로고침 전에 끝난 실행은 기존처럼 구독하지 않고 결과와 진행 중인 통화를 바로 복구한다.
   if (activeStatuses.includes(state.status) && storedId(savedRun) === id && storedId(savedTransport) === "7b") {
     wsTransport.checked = true;

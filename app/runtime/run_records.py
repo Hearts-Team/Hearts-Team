@@ -140,6 +140,7 @@ class _Row:
     skill: str | None
     guide: str | None
     data: dict[str, Any]
+    started_at: datetime | None = None
 
 
 class RunRecords:
@@ -152,8 +153,11 @@ class RunRecords:
         # 동의하지 않은 사용자의 원문은 대기열에도 넣지 않는다. 저장 여부는 쓰는 SQL이 다시 확인한다.
         self._agreed: set[str] = set()
 
-    def bind(self, scope: Scope, run_id: UUID) -> Callable[..., None] | None:
-        if consent_prefix(scope) not in self._agreed:
+    def bind(
+        self, scope: Scope, run_id: UUID, *, started_at: datetime | None = None
+    ) -> Callable[..., None] | None:
+        owner = consent_prefix(scope)
+        if owner not in self._agreed:
             return None
 
         def record(
@@ -164,6 +168,8 @@ class RunRecords:
             guide: str | None = None,
             **data: Any,
         ) -> None:
+            if started_at is not None and owner not in self._agreed:
+                return
             if self._queue.full():
                 logger.warning("실행 원문 저장이 밀려 한 건을 버렸습니다.")
                 return
@@ -173,7 +179,7 @@ class RunRecords:
                 logger.warning("실행 원문 복사 실패 (%s)", type(exc).__name__)
                 return
             self._queue.put_nowait(
-                _Row(scope, run_id, datetime.now(UTC), kind, role, skill, guide, kept)
+                _Row(scope, run_id, datetime.now(UTC), kind, role, skill, guide, kept, started_at)
             )
 
         return record
@@ -198,7 +204,8 @@ class RunRecords:
                 (
                     consent_prefix(row.scope),
                     CONSENT_KEY,
-                    row.at,
+                    # 실제 조회 도중 철회한 뒤 다시 동의해도 이전 실행의 원문은 저장하지 않는다.
+                    row.started_at or row.at,
                     row.run_id,
                     row.scope.user_id,
                     row.scope.assistant_id,
