@@ -6,7 +6,7 @@
 
 ## 사용 조건
 
-[공용 서버](developer-api.md)에 개인 API 키로 인증하면 Android에서 모바일 탐색을 사용할 수 있다. iPhone은 기본적으로 꺼져 있다. 별도 개발 서버에서만 `HEARTS_IPHONE_USE=1`로 검사한다. 아래는 이미지 입력까지 지원하는 개발 서버의 예다. 앱에서 사용자가 대상을 선택하고 화면 문구의 [외부 전송](privacy.md#외부로-보내는-정보)에 동의한 후 시작한다. 웹 세션과 일반 채팅은 화면을 전송하지 않는다. 서버에 설정된 모델과 키별 예산을 사용한다.
+[공용 서버](developer-api.md)에 개인 API 키로 인증하면 Android와 iPhone 개발 빌드에서 모바일 탐색을 사용할 수 있다. iPhone은 `/api/config`, 작업 분류, 실행 시작, 화면 전송, 지시 수정에 `X-Hearts-Platform: ios`와 `X-Hearts-Mobile-Use: 1`을 함께 보낸다. 이 표시는 기능 지원을 알린다. API 키와 실행별 토큰 검증은 그대로 적용한다. 일반 iOS 빌드에는 기능을 알리지 않는다. 공용 서버에서는 네이티브 앱의 글과 버튼만 지원하며 `web:` 세션과 이미지 요청은 404로 거절한다. 이미지와 기존 실험 앱은 별도 개발 서버에서만 `HEARTS_IPHONE_USE=1`로 검사한다. 아래는 이미지 입력까지 지원하는 개발 서버의 예다. 앱에서 사용자가 대상을 선택하고 화면 문구의 [외부 전송](privacy.md#외부로-보내는-정보)에 동의한 후 시작한다. 웹 세션과 일반 채팅은 화면을 전송하지 않는다. 서버에 설정된 모델과 키별 예산을 사용한다.
 
 ```json
 {"mobile_use":{"version":1,"routing":true,"vision":true,"capabilities":["elements","tap","scroll","type"]}}
