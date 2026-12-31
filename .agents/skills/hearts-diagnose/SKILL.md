@@ -1,6 +1,6 @@
 ---
 name: hearts-diagnose
-description: Diagnose a wrong, missing, intermittent or unsafe Hearts result. Use when an E2E check fails or a proposed fix assumes a cause. Skip routine checks that pass.
+description: Diagnose a wrong, missing, intermittent or unsafe Hearts result. Use when a check fails, when the user asks how to classify or resolve failures, or before proposing a fix for a symptom.
 ---
 
 # Find the first difference in one Hearts request
@@ -12,6 +12,28 @@ Use the [task setup](../hearts-task/SKILL.md#find-the-path-before-changing-it) a
 1. Compare the expected outcome and forbidden effects with what the user saw. Name the source that can settle the difference. Keep a reported failure even if the next attempt succeeds.
 2. Follow the actual entry point. Join [events](../../../docs/interfaces.md#agent-실행-이벤트) and [diagnostics](../../../docs/run-logging.md#실행-흐름-읽기) by `run_id`. Separate restored segments, parent and child calls, steps and attempts. Inspect the first attempt before recovery. Before a run exists, check the client and request handler separately. Time alone cannot join two records.
 3. Find the first decision that went wrong. List the facts and actions that this decision needed, including conditions that change the answer, such as the year or unit. Trace each one. Compare what its producer returned with what the next consumer actually received. Follow it through the first choice, validation, execution, fresh observation and final report. Mark skipped stages separately from missing evidence. Check the next consumer even when a tool reports success.
+
+## Classify Browser Use and Mobile Use failures
+
+When asked how to group failures, identify this existing Hearts classification and apply it, even for advice alone. Use the user's analogy to explain the categories, not to replace them.
+
+For each request, compare the actual screen, the device or worker output, the model input (including allowed actions and any Skill or Playbook), the choice, the execution result and the next observation. Check the final answer against **all** requested conditions. A `completed` status or a matching phrase alone does not prove success. Keep past examples separate from the reported run. Cite the case and success criterion for each count or omit the count.
+
+Pick one primary cause at the **first difference that affected the outcome**. Note later problems separately.
+
+| Cause | Evidence required |
+| --- | --- |
+| 도구 | An allowed action was necessary. Hearts could not express or execute it with the available tools. If a tool exists, check whether the model received it. A forbidden action is not a missing tool. |
+| 관찰 | A necessary fact was visible on the screen but missing from the extracted data or the model input. Identify where it disappeared. |
+| 업무 지식 | The model received all necessary facts and actions but misread a task condition or a service cue. Check which guidance reached that decision before changing its content. Missing guidance alone does not prove this cause. |
+| 기타 또는 미확인 | Identify a different cause such as routing, permission, service limits, validation or termination. If evidence is missing or two causes still fit, mark the cause `미확인`. |
+
+Finish each diagnosis with the category, the first observed difference and the evidence from that request. Separate what you could verify from whether Hearts met the goal.
+
+- **Unknown:** State the missing evidence and one check that would distinguish the alternatives. Do not prescribe a fix yet.
+- **Known:** Name one change to test and the result that would rule it out.
+
+See [examples and comparison rules](../../../docs/agent-use-validation.md#실패했다면-무엇이-부족한가).
 
 ## Check only the boundaries on that path
 
