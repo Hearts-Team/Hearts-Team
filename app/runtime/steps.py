@@ -82,15 +82,16 @@ async def _call_tool(
     """인자가 틀린 조회는 실행하지 않고 모델이 고쳐 다시 요청하게 한다. 도구 안의 실패와 구분한다."""
     if request.tool is None:
         return await execute(request)
+    trace: RunTrace = request.runtime.context
     try:
         validate_arguments(request.tool, request.tool_call["args"])
     except ValidationError as exc:
+        trace.keep("refused", name=request.tool.name, reason="invalid_arguments", by="server")
         return ToolMessage(
             argument_error(exc),
             tool_call_id=request.tool_call["id"],
             name=request.tool_call["name"],
         )
-    trace: RunTrace = request.runtime.context
     trace.raise_if_stopped()
     # ToolNode의 주입·검증 과정에서 모델 메시지와 체크포인트의 인자가 바뀌지 않게 한다.
     execution = request.override(tool_call=deepcopy(request.tool_call))
@@ -268,6 +269,7 @@ class ToolDispatcher:
             args = checked.model_dump(mode="json")
         except ValidationError as exc:
             # 실행 전 인자 오류는 실제 도구 호출로 집계하지 않는다.
+            trace.keep("refused", name=call["name"], reason="invalid_arguments", by="server")
             if not reopen:
                 message = ToolMessage(
                     argument_error(exc), tool_call_id=call["id"], name=call["name"]
@@ -294,9 +296,7 @@ class ToolDispatcher:
         try:
             session.driver = policy.create(args, step["steps"], step["model_calls"])
         except Exception as exc:
-            await trace.close_step(
-                AgentEventType.TOOL_FAILED, result=f"{type(exc).__name__}: {exc}"
-            )
+            await trace.close_step(AgentEventType.TOOL_FAILED, result=type(exc).__name__)
             return self.error(call, exc)
         if reopen:
             trace.log.event(
@@ -346,9 +346,7 @@ class ToolDispatcher:
                     observer=self.observer,
                 )
         except Exception as exc:
-            await trace.close_step(
-                AgentEventType.TOOL_FAILED, result=f"{type(exc).__name__}: {exc}"
-            )
+            await trace.close_step(AgentEventType.TOOL_FAILED, result=type(exc).__name__)
             return self.error(call, exc)
 
         if isinstance(result, dict):

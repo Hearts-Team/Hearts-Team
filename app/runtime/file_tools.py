@@ -31,6 +31,7 @@ from app.contracts import (
 )
 from app.contracts._base import Contract
 from app.contracts.files import (
+    FILE_TYPES,
     MAX_FILES,
     MAX_PDF_PAGES,
     RETENTION_DAYS,
@@ -45,7 +46,7 @@ from app.core import gateway
 from app.core.bedrock_limiter import EvidenceChanged, WaitBudget
 from app.core.budget import content_tokens
 from app.core.config import ModelRole
-from app.core.usage import active_usage
+from app.core.usage import active_usage, keep_event
 from app.memory.extraction import SECRET, SEOUL
 
 logger = logging.getLogger(__name__)
@@ -149,6 +150,53 @@ def _dump(value: object) -> str:
 
 def _day(file: StoredFile) -> datetime:
     return file.uploaded_at.astimezone(SEOUL)
+
+
+def _attachment(
+    file_id: UUID,
+    file: StoredFile | None = None,
+    *,
+    op: str = "attach",
+    content: FileContent | None = None,
+    reason: str | None = None,
+    blocked: bool = False,
+) -> None:
+    """본문을 모델 입력에 구성했는지 기록한다. 실제 전송 여부는 별도 전송 기록에 있다."""
+    tracker = active_usage.get()
+    if tracker is None or tracker.record is None:
+        return
+    facts = {
+        "op": op,
+        "by": "server",
+        "file_id": str(file_id),
+        "input_type": "image" if file and file.kind == FileKind.IMAGE else "file",
+    }
+    if file:
+        facts["size"] = file.size
+        if file.media_type in FILE_TYPES:
+            facts["media_type"] = file.media_type
+        if file.pages is not None:
+            facts["pages"] = file.pages
+    if blocked:
+        keep_event("attachment", stage="verify", status="blocked", reason=reason, **facts)
+        return
+    included = content is not None and reason is None
+    truncated = content is not None and content.truncated
+    if included and content.file.kind == FileKind.DOCUMENT:
+        if not content.text:
+            included, reason = False, "empty_text"
+        elif op == "describe" and len(content.text) > DESCRIBE_CHARS:
+            truncated = True
+    keep_event(
+        "attachment",
+        stage="model_input",
+        status="included" if included else "omitted",
+        reason=reason or ("text_limit" if truncated else None),
+        read=content is not None,
+        included=included,
+        truncated=truncated,
+        **facts,
+    )
 
 
 def file_blocks(content: FileContent, label: str, *, detail: str = "high") -> list[dict]:
@@ -341,16 +389,20 @@ class FileInput:
             file = self.known.get(file_id)
             if file is None:
                 missing[file_id] = GONE
+                _attachment(file_id, reason="missing")
                 continue
             extra = 0 if file.kind == FileKind.DOCUMENT else file.size
             # 사진과 PDF는 기록만으로 양을 안다. 넘치면 원본을 가져오지 않는다.
-            full = bool(contents) and (
-                len(contents) == MAX_FILES
-                or size + extra > MAX_ATTACHED_BYTES
-                or tokens + self._cost(FileContent(file)) > MAX_ATTACHED_TOKENS
-            )
-            cost = 0
-            if not full:
+            limit = None
+            if contents:
+                if len(contents) == MAX_FILES:
+                    limit = "file_count_limit"
+                elif size + extra > MAX_ATTACHED_BYTES:
+                    limit = "byte_limit"
+                elif tokens + self._cost(FileContent(file)) > MAX_ATTACHED_TOKENS:
+                    limit = "token_limit"
+            content = None
+            if not limit:
                 try:
                     content = await self.files.open(file_id)
                     if content.file.blob != file.blob:
@@ -360,11 +412,15 @@ class FileInput:
                     if not isinstance(exc, FileProblem) or exc.code != "missing":
                         logger.warning("파일 읽기 실패 (%s)", type(exc).__name__)
                         missing[file_id] = BROKEN
+                    reason = exc.code if isinstance(exc, FileProblem) else "read_failed"
+                    _attachment(file_id, file, reason=reason)
                     continue
                 # 문서에서 뽑은 글의 양은 읽어야 안다.
                 cost = self._cost(content)
-                full = bool(contents) and tokens + cost > MAX_ATTACHED_TOKENS
-            if full:
+                if contents and tokens + cost > MAX_ATTACHED_TOKENS:
+                    limit = "token_limit"
+            _attachment(file_id, file, content=content, reason=limit)
+            if limit:
                 missing[file_id] = FULL if file_id in self.opened else OVER
                 continue
             tokens, size = tokens + cost, size + extra
@@ -399,6 +455,7 @@ class FileInput:
         notes = []
         for file_id in order:
             if not ready:
+                _attachment(file_id, reason="unavailable")
                 notes.append(f"- {self._origin(file_id)}: {UNAVAILABLE}")
             elif reason := missing.get(file_id):
                 name = ""
@@ -435,8 +492,15 @@ class FileInput:
         """예산 대기 및 SDK 준비가 끝날 때마다 첨부를 다시 대조한다."""
         if self._unsent is None:
             return
-        if self._unsent and (not await self.refresh() or not self._unsent <= self.known.keys()):
-            raise EvidenceChanged("보내기 전에 파일을 다시 확인할 수 없습니다.")
+        if self._unsent:
+            prepared = self.known
+            ready = await self.refresh()
+            if not ready or not self._unsent <= self.known.keys():
+                for file_id in self._unsent:
+                    if not ready or file_id not in self.known:
+                        reason = "missing" if ready else "unavailable"
+                        _attachment(file_id, prepared.get(file_id), reason=reason, blocked=True)
+                raise EvidenceChanged("보내기 전에 파일을 다시 확인할 수 없습니다.")
         # 답변의 비용을 먼저 잡아야 설명 때문에 답을 못 하는 일이 없다.
         file_ids, self._undescribed = self._undescribed, []
         if file_ids and self._description is None:
@@ -614,9 +678,14 @@ async def _describe(
     revisions: dict[UUID, str] = {}
     pages = size = 0
     for file_id in file_ids:
+        file = None
         try:
             file = await files.get(file_id)
-            if file.summary or (versions is not None and versions.get(file_id) != file.revision):
+            if versions is not None and versions.get(file_id) != file.revision:
+                _attachment(file_id, op="describe", reason="revision_changed")
+                continue
+            if file.summary:
+                _attachment(file_id, file, op="describe", reason="already_described")
                 continue
             number = len(numbers) + 1
             label = f"[파일 {number}] {_quoted(file.name)} · {KINDS[file.kind]}"
@@ -626,16 +695,21 @@ async def _describe(
             if pages + count > DESCRIBE_PAGES or size + file.size > MAX_ATTACHED_BYTES:
                 label += "\n내용은 붙이지 않았다. 이름과 함께 쓴 글로만 적는다."
                 blocks.append({"type": "text", "text": label})
+                limit = "page_limit" if pages + count > DESCRIBE_PAGES else "byte_limit"
+                _attachment(file_id, file, op="describe", reason=limit)
             else:
                 content = await files.open(file_id)
                 if content.file.blob != file.blob:
+                    _attachment(file_id, file, op="describe", reason="revision_changed")
                     continue
+                _attachment(file_id, file, op="describe", content=content)
                 if content.text is not None:
                     text = content.text[:DESCRIBE_CHARS]
                     content = replace(content, text=text, truncated=False)
                 blocks += file_blocks(content, label, detail="low")
                 pages, size = pages + count, size + file.size
-        except FileProblem:
+        except FileProblem as exc:
+            _attachment(file_id, file, op="describe", reason=exc.code)
             continue  # 그사이 지웠거나 읽지 못한 파일은 다음에 이어 말할 때 다시 시도한다.
         numbers[number] = file_id
         revisions[file_id] = file.revision
@@ -649,8 +723,12 @@ async def _describe(
     async def verify_files():
         # 별도로 시작한 설명 요청도 대기 중 삭제된 파일을 보내지 않는다.
         for file_id, revision in revisions.items():
-            if (await files.get(file_id)).revision != revision:
-                raise FileProblem("missing")
+            try:
+                if (await files.get(file_id)).revision != revision:
+                    raise FileProblem("missing")
+            except FileProblem as exc:
+                _attachment(file_id, op="describe", reason=exc.code, blocked=True)
+                raise
 
     notes = await gateway.structured(
         role=role,

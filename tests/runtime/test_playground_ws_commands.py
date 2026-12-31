@@ -9,11 +9,12 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from app.contracts import ApprovalField, ApprovalInput, ApprovalPreview
 from app.interaction import account
 from app.playground import install_playground
-from app.runtime.checkpoint import RuntimeStore
+from app.runtime.checkpoint import RUNS, RuntimeStore
 from app.runtime.runs import AnswerSaveError
 
 from .api_helpers import issue, login, shared_client, stream_result, wait_for_run, web
@@ -369,9 +370,20 @@ def test_receipt_outage_reports_unknown_and_keeps_http_stop_available(reopen, mo
         assert client.post(path + "/cancel").raise_for_status().json()["status"] == "cancelled"
 
 
+def unsubscribe_after_decision(socket, ids):
+    # HTTP로 다음 승인을 확인하는 동안 쌓인 알림을 읽고 서버의 정상 종료까지 기다린다.
+    socket.send_json({"type": "unsubscribe", **ids})
+    with pytest.raises(WebSocketDisconnect) as closed:
+        for seq in range(1, 66):  # 미반영 알림 최대 64개와 종료 프레임
+            update = socket.receive_json()
+            assert update["type"] == "event" and update["seq"] == seq
+            assert ids.items() <= update.items() and update["kind"] in ("agent", "approval")
+    assert closed.value.code == 1000
+
+
 @pytest.mark.runtime_db
 def test_new_server_reads_first_receipt_without_repeating_or_approving_next_action(
-    reopen, monkeypatch
+    reopen, monkeypatch, request
 ):
     def fresh_server():
         # 매번 앱을 다시 만들어 이전 소켓의 메모리 대조표는 재사용하지 않는다.
@@ -386,51 +398,67 @@ def test_new_server_reads_first_receipt_without_repeating_or_approving_next_acti
     use(monkeypatch, model, pay, refund)
     with fresh_server() as client:
         body = {"mode": "mock", "message": "가상 이체 후 일부 환불", "request_id": str(uuid4())}
-        path = "/runs/" + client.post("/runs", json=body).raise_for_status().json()["run_id"]
-        first = wait_for_run(client, path, "waiting_approval", timeout=10)
-        request = command(
-            "decision",
-            approval_id=first["approval"]["approval_id"],
-            intent="approve_with_edits",
-            edits={"memo": "영수증에 남기지 않는 가상 문구"},
-        )
-        with connect(client) as socket:
-            expect(socket, session(socket, first), request, "accepted")
-            second = wait_for_run(client, path, "waiting_approval", timeout=10)
-            assert second["approval"]["action"]["tool_name"] == "refund"
-            assert [a.tool_name for a in bank.sent] == ["pay"]
-        with connect(client) as socket:
-            ids = session(socket, second)
-            expect(socket, ids, status(request), "accepted")
-            expect(socket, ids, request, "accepted")
-            changed = request | {"data": request["data"] | {"edits": {"memo": "변경"}}}
-            expect(socket, ids, changed, "conflict")
-            assert [a.tool_name for a in bank.sent] == ["pay"]
-            unsubscribe(socket, ids)
-        scope = client.app_state["runs"][UUID(first["run_id"])].task.scope
-    with fresh_server() as client:
-        store = client.app_state["storage"].store
-        assert isinstance(store, RuntimeStore)
+        run_id = client.post("/runs", json=body).raise_for_status().json()["run_id"]
+        path = "/runs/" + run_id
+        scope = client.app_state["runs"][UUID(run_id)].task.scope
         namespace = (
             "ws_commands_v1",
             str(scope.user_id),
             str(scope.assistant_id),
             str(scope.account_id),
         )
-        record = client.portal.call(store.aget, namespace, request["command_id"])
+        command_ids = []
+
+        async def cleanup():
+            # 두 서버가 닫힌 뒤에만 정리한다. 중간 실패도 다음 시험의 복원 목록에 남기지 않는다.
+            async with reopen() as storage:
+                await storage.saver.adelete_thread(run_id)
+                await storage.store.adelete(RUNS, run_id)
+                for key in command_ids:
+                    await storage.store.adelete(namespace, key)
+
+        request.addfinalizer(lambda: asyncio.run(cleanup()))
+        first = wait_for_run(client, path, "waiting_approval", timeout=10)
+        decision = command(
+            "decision",
+            approval_id=first["approval"]["approval_id"],
+            intent="approve_with_edits",
+            edits={"memo": "영수증에 남기지 않는 가상 문구"},
+        )
+        command_ids.append(decision["command_id"])
+        with connect(client) as socket:
+            ids = session(socket, first)
+            expect(socket, ids, decision, "accepted")
+            second = wait_for_run(client, path, "waiting_approval", timeout=10)
+            assert second["approval"]["action"]["tool_name"] == "refund"
+            assert [a.tool_name for a in bank.sent] == ["pay"]
+            unsubscribe_after_decision(socket, ids)
+        with connect(client) as socket:
+            ids = session(socket, second)
+            expect(socket, ids, status(decision), "accepted")
+            expect(socket, ids, decision, "accepted")
+            changed = decision | {"data": decision["data"] | {"edits": {"memo": "변경"}}}
+            expect(socket, ids, changed, "conflict")
+            assert [a.tool_name for a in bank.sent] == ["pay"]
+            unsubscribe(socket, ids)
+    with fresh_server() as client:
+        store = client.app_state["storage"].store
+        assert isinstance(store, RuntimeStore)
+        record = client.portal.call(store.aget, namespace, decision["command_id"])
         assert record.value == {"run_id": first["run_id"], "code": "accepted"}
         resumed = wait_for_run(client, path, "waiting_approval", timeout=10)
         assert resumed["approval"] == second["approval"]
         with connect(client) as socket:
             ids = session(socket, resumed)
-            expect(socket, ids, status(request), "accepted")
+            expect(socket, ids, status(decision), "accepted")
             # 재기동하면 원문 대조 근거가 없으므로 본문을 다시 보내도 접수하지 않는다.
-            expect(socket, ids, request, "unknown_outcome")
+            expect(socket, ids, decision, "unknown_outcome")
             assert [a.tool_name for a in bank.sent] == ["pay"] and model.ainvoke.await_count == 2
             approve = command(
                 "decision", approval_id=resumed["approval"]["approval_id"], intent="approve"
             )
+            command_ids.append(approve["command_id"])
             expect(socket, ids, approve, "accepted")
             result(socket, ids, "completed")
         assert [a.tool_name for a in bank.sent] == ["pay", "refund"]
-        assert bank.sent[0].arguments["memo"] == request["data"]["edits"]["memo"]
+        assert bank.sent[0].arguments["memo"] == decision["data"]["edits"]["memo"]

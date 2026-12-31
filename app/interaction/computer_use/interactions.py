@@ -257,6 +257,8 @@ def search_url(host: str, text: str) -> str:
         return "https://search.dcinside.com/combine/q/" + term.replace("%", ".")
     if host == "map.naver.com":
         return "https://map.naver.com/p/search/" + term
+    if host == "www.google.com":
+        return "https://www.google.com/maps/search/?api=1&query=" + term
     raise ValueError("unregistered search")
 
 
