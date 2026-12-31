@@ -98,6 +98,308 @@ def reload_playground(page):
     page.locator("#connection.ready").wait_for()
 
 
+@pytest.fixture
+def websocket(playground):
+    page, view, decisions = playground
+    view["mode"] = "mock"
+    events, requests = [], []
+
+    def timeline(route):
+        after = int(urlsplit(route.request.url).query.removeprefix("after="))
+        route.fulfill(json={"view": view, "events": [e for e in events if e["sequence"] > after]})
+
+    def track(request):
+        path = request.url.removeprefix("https://playground.example.invalid")
+        if "/runs" in path:
+            requests.append((request.method, path))
+
+    page.on("request", track)
+    page.route("**/runs/read", lambda route: route.fulfill(json=view))
+    page.route("**/runs/r1/timeline**", timeline)
+    page.add_init_script("""
+        window.WebSocket = class {
+          constructor(url, protocol) {
+            this.url = String(url);
+            this.protocol = protocol;
+            this.sent = [];
+            window.socket = this;
+          }
+          send(data) {
+            if (this.closed) throw new Error('closed');
+            this.sent.push(JSON.parse(data));
+          }
+          close() { this.closed = true; }
+          receive(frame) { this.onmessage(new MessageEvent('message', {data:JSON.stringify(frame)})); }
+        };
+    """)
+    reload_playground(page)
+    return page, view, decisions, events, requests
+
+
+def start_socket(page):
+    page.locator("#wsTransport").check()
+    page.locator("#question").fill("일정 알려줘")
+    page.locator("#send").click()
+
+
+def socket_hello(page, base=""):
+    page.wait_for_function("() => !!window.socket")
+    assert page.evaluate("[socket.url, socket.protocol, socket.sent]") == [
+        f"wss://playground.example.invalid{base}/runs/ws",
+        "hearts.v1",
+        [],
+    ]
+    page.evaluate("""socket.receive({
+        type:'hello', connection_id:'c', features:['playground.timeline'],
+        limits:{subscriptions:1, unapplied_per_run:64},
+    })""")
+    [message] = page.evaluate("socket.sent")
+    subscription = {"run_id": "r1", "sub_id": message["sub_id"]}
+    assert message["sub_id"] and message == {"type": "subscribe", **subscription}
+    return subscription
+
+
+def apply_frame(page, subscription, view, seq=0, kind=None):
+    status = {"status": view["status"]}
+    if not seq:
+        frame = {"type": "sync", "mode": "snapshot", "view_id": "v", "through": 0, "view": status}
+    else:
+        if kind == "result":
+            data = {
+                **status,
+                "result_status": "available",
+                "result_id": view["run_id"],
+                "result_version": 1,
+            }
+        else:
+            key = "question_id" if kind == "clarification" else "approval_id"
+            data = {field: view[kind][field] for field in (key, "expires_at")}
+        frame = {"type": "event", "seq": seq, "kind": kind, "data": data}
+    page.evaluate("frame => socket.receive(frame)", {**subscription, **frame, "revision": seq + 1})
+    page.wait_for_function("n => socket.sent.at(-1).seq === n", arg=seq)
+    assert page.evaluate("socket.sent.at(-1)") == {"type": "applied", **subscription, "seq": seq}
+
+
+@pytest.mark.parametrize(("base", "read"), [("", False), ("/admin", True)])
+def test_websocket_hydrates_trace_resumes_and_answers_once(websocket, base, read):
+    from playwright.sync_api import expect
+
+    page, view, answers, events, requests = websocket
+    if base:
+        page.goto(page.url + "admin/")
+        page.locator("#connection.ready").wait_for()
+    expect(page.locator("#sseTransport")).to_be_checked()
+    view["progress_preview"] = {"stage": "preparing", "title": "준비 중"}
+    if read:
+        view["agent_loop"] = "7c"
+        page.locator("#readLoop").check()
+    with page.expect_request("**/runs/read" if read else "**/runs") as start_request:
+        start_socket(page)
+    body = start_request.value.post_data_json
+    assert set(body) == {"message", "mode", "request_id"} and UUID(body["request_id"]).version == 4
+    sub = socket_hello(page, base)
+    expect(page.locator("#sseTransport")).to_be_disabled()
+    # 추적 번호는 WS 알림의 순번이나 배열 길이와 다를 수 있다.
+    events.extend(
+        [
+            {"event_type": "task_started", "sequence": 1},
+            {"event_type": "model_started", "sequence": 3, "call_index": 1},
+        ]
+    )
+    view["search"] = {"status": "searching", "acknowledgement": "찾고 있어요"}
+    apply_frame(page, sub, view)
+    expect(page.locator(".search-state")).to_have_text("찾고 있어요")
+    expect(page.locator("#steps li")).to_have_count(2)
+    view.update(
+        status="waiting_clarification",
+        clarification={
+            "question_id": "q1",
+            "expires_at": "2030-04-08T12:00:00Z",
+            "preview": {"title": "어느 요일인가요?", "kind": "text", "submit_label": "답변"},
+        },
+    )
+    apply_frame(page, sub, view, 1, "clarification")
+    expect(page.locator(".clarification-preview")).to_have_count(1)
+    assert page.evaluate("({...localStorage})") == {"hearts-run" + base: "r1"}
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    reload_playground(page)
+    resumed = socket_hello(page, base)
+    assert resumed != sub
+    expect(page.locator("#wsTransport")).to_be_checked()
+    expect(page.locator("#wsTransport")).to_be_disabled()
+    expect(page.locator("#readLoop" if read else "#defaultLoop")).to_be_checked()
+    apply_frame(page, resumed, view)
+    card = page.locator(".clarification-preview")
+    card.get_by_label("추가 질문 답변").fill("월요일")
+    card.get_by_role("button", name="답변").click()
+    expect(card).to_have_count(0)
+    assert answers == [{"question_id": "q1", "text": "월요일"}]
+    events.extend(
+        [
+            {"event_type": "model_completed", "sequence": 4, "call_index": 1},
+            {"event_type": "task_completed", "sequence": 5},
+        ]
+    )
+    view.update(
+        status="completed",
+        message="월요일 회의",
+        progress_preview=None,
+        summary={"model_calls": 1, "tool_calls": 0, "duration_ms": 25},
+        sources=[{"title": "자료", "url": "https://source.invalid/"}],
+    )
+    apply_frame(page, resumed, view, 1, "result")
+    expect(page.locator(".answer")).to_contain_text("월요일 회의")
+    expect(page.locator(".answer-usage")).to_contain_text("25 ms")
+    expect(page.locator(".sources a")).to_have_count(1)
+    expect(page.locator(".search-state")).to_have_count(0)
+    expect(page.locator("#steps li.completed")).to_have_count(2)
+    expect(page.locator("#sseTransport")).to_be_enabled()
+    assert page.evaluate("socket.closed && subscriptions.length === 0")
+    assert page.evaluate("({...sessionStorage, ...localStorage})") == {}
+    run = base + "/runs/r1"
+    assert requests == [
+        ("POST", base + ("/runs/read" if read else "/runs")),
+        ("GET", run + "/timeline?after=0"),
+        ("GET", run + "/timeline?after=3"),
+        ("GET", run),
+        ("GET", run + "/timeline?after=0"),
+        ("POST", run + "/answer"),
+        ("GET", run + "/timeline?after=3"),
+    ]
+    reload_playground(page)
+    expect(page.locator("#sseTransport")).to_be_checked()
+    assert page.evaluate("!window.socket")
+
+
+def test_websocket_initial_snapshot_can_already_be_final(websocket):
+    from playwright.sync_api import expect
+
+    page, view, _, events, requests = websocket
+    start_socket(page)
+    sub = socket_hello(page)
+    view.update(status="completed", message="즉시 완료")
+    events.append({"sequence": 1, "event_type": "task_completed"})
+    apply_frame(page, sub, view)
+    expect(page.locator(".answer")).to_have_text("즉시 완료")
+    expect(page.locator("#steps li.completed")).to_have_count(1)
+    assert requests == [("POST", "/runs"), ("GET", "/runs/r1/timeline?after=0")]
+    assert page.evaluate("socket.closed && !subscriptions.length")
+
+
+def test_websocket_approval_and_cancel_use_http_once_and_wait_for_trace(websocket):
+    from playwright.sync_api import expect
+
+    page, view, decisions, events, requests = websocket
+    start_socket(page)
+    sub = socket_hello(page)
+    apply_frame(page, sub, view)
+    view.update(
+        status="waiting_approval",
+        approval={
+            "approval_id": "a1",
+            "expires_at": "2030-04-08T12:00:00Z",
+            "status": "pending",
+            "action": {"tool_name": "move_room", "arguments": {}},
+            "preview": {
+                "title": "회의실 변경",
+                "approve_label": "변경 승인",
+                "reject_label": "거절",
+            },
+        },
+    )
+    apply_frame(page, sub, view, 1, "approval")
+    card = page.locator(".approval-preview")
+    card.get_by_role("button", name="변경 승인").click()
+    expect(card).to_contain_text("승인함")
+    assert decisions == [{"approval_id": "a1", "approve": True}]
+    view.update(status="cancelled", message="실행 중지", progress_preview=None)
+    page.route("**/runs/r1/cancel", lambda route: route.fulfill(json=view))
+    with page.expect_response("**/runs/r1/cancel"):
+        page.get_by_role("button", name="실행 중지").click()
+    assert not page.evaluate("socket.closed")
+    events.append({"sequence": 1, "event_type": "task_cancelled"})
+    apply_frame(page, sub, view, 2, "result")
+    expect(page.locator("#steps li.cancelled")).to_have_count(1)
+    expect(page.locator(".answer")).to_have_text("실행 중지")
+    assert page.evaluate("socket.closed && !subscriptions.length")
+    assert [path for method, path in requests if method == "POST"] == [
+        "/runs",
+        "/runs/r1/decision",
+        "/runs/r1/cancel",
+    ]
+
+
+def test_websocket_coalesces_updates_and_acknowledges_after_display(websocket):
+    page, view, _, events, requests = websocket
+    start_socket(page)
+    sub = socket_hello(page)
+    apply_frame(page, sub, view)
+    events.append({"event_type": "task_started", "sequence": 1})
+    # 한 번의 화면 갱신 도중 미확인 한도만큼 알림을 받아도 조회를 동시에 시작하지 않는다.
+    before = page.evaluate(
+        """sub => {
+            for (let seq = 1; seq <= 64; seq++) {
+                socket.receive({...sub, type:'event', seq, revision:seq+1, kind:'agent', data:{status:'running'}});
+            }
+            return socket.sent.at(-1).seq;
+        }""",
+        sub,
+    )
+    assert before == 0
+    page.wait_for_function("() => socket.sent.at(-1).seq === 64")
+    assert page.evaluate("socket.sent.slice(1).map(frame => frame.seq)") == [0, 1, 64]
+    assert page.locator("#steps li").count() == 1
+    assert requests == [
+        ("POST", "/runs"),
+        ("GET", "/runs/r1/timeline?after=0"),
+        ("GET", "/runs/r1/timeline?after=0"),
+        ("GET", "/runs/r1/timeline?after=1"),
+    ]
+
+
+@pytest.mark.parametrize("failure", ["unsupported", "no_sync", "error", "gap", "disconnect"])
+def test_websocket_falls_back_to_same_sse_run_once(websocket, failure):
+    from playwright.sync_api import expect
+
+    page, view, _, events, requests = websocket
+    page.clock.install()
+    if failure == "unsupported":
+        page.evaluate("window.WebSocket = undefined")
+    start_socket(page)
+    if failure != "unsupported":
+        sub = socket_hello(page)
+        if failure == "no_sync":
+            page.clock.fast_forward(12000)
+        elif failure == "error":
+            page.evaluate("socket.receive({type:'error', code:'unsupported', retryable:false})")
+        else:
+            events.append({"sequence": 3, "event_type": "task_started"})
+            apply_frame(page, sub, view)
+            page.clock.fast_forward(60000)
+            assert page.evaluate("!socket.closed && !subscriptions.length")
+            if failure == "gap":
+                page.evaluate(
+                    "sub => socket.receive({...sub,type:'event',seq:2,revision:2,kind:'agent',data:{status:'running'}})",
+                    sub,
+                )
+            else:
+                page.evaluate("socket.onerror()")
+        # 이미 닫힌 연결의 뒤늦은 알림과 close로 구독을 추가하면 안 된다.
+        assert page.evaluate("socket.closed")
+        page.evaluate("socket.onclose(); socket.receive({type:'hello'})")
+    expect(page.locator("#transportNotice")).to_contain_text("SSE")
+    expect(page.locator("#sseTransport")).to_be_checked()
+    assert page.evaluate("subscriptions") == ["/runs/r1/events"]
+    assert page.evaluate("({...sessionStorage})") == {"hearts-run": "r1"}
+    emit(page, "message", {"sequence": 3, "event_type": "task_started"})
+    emit(page, "result", {"run_id": "r1", "status": "completed", "message": "이어진 답변"})
+    expect(page.locator(".answer")).to_have_text(["이어진 답변"])
+    page.locator("#openTrace").click()
+    page.locator("#json").click()
+    assert page.locator("#detail pre").inner_text().count("task_started") == 1
+    assert [path for method, path in requests if method == "POST"] == ["/runs"]
+
+
 @pytest.mark.parametrize("failed", ["disconnect", "503"])
 def test_retry_start_reuses_request_id_only_after_unconfirmed_response(playground, failed):
     from playwright.sync_api import expect
@@ -835,6 +1137,7 @@ def test_reload_follows_an_active_call_once_after_run_cancellation(playground, r
     page.route("**/phone-calls/**", respond)
     reload_playground(page)
     expect(page.get_by_role("button", name="전화 끊기")).to_have_count(1)
+    expect(page.locator("#wsTransport")).to_be_disabled()
     assert requests == [("GET", "/phone-calls/c1")]
     assert not decisions
 

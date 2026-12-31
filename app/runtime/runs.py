@@ -111,6 +111,7 @@ from .demo import DemoModel, schedule_answer, schedule_day, schedule_tool
 from .events import (
     EventHistory,
     LiveFrame,
+    RunChanges,
     RunEvent,
     VoiceKind,
     read_events,
@@ -666,7 +667,7 @@ class Run:
         self.search: web_search.SearchPreview | None = None
         self.sources: list[web_search.SearchSource] | None = None
         self.preview_url: str | None = None
-        self.changed = asyncio.Event()
+        self.changed = RunChanges()
         self.worker: asyncio.Task | None = None
         self._slot: asyncio.Event | None = None
         self._save_lock = asyncio.Lock()

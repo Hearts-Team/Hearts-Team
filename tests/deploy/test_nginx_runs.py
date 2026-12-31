@@ -148,3 +148,27 @@ def test_deleting_an_uploaded_file_uses_the_api_key_group():
     group = matching("/api/config")
     assert matching(f"/api/runs/files/{RUN_ID}") == group
     assert not matching(f"/api/files/{RUN_ID}")
+
+
+def test_only_the_two_playground_sockets_forward_upgrade():
+    assert TEXT.count("proxy_set_header Upgrade") == 2
+    assert "proxy_http_version 1.1;" in TEXT
+    for prefix in ("", "/admin"):
+        block = TEXT.split(f"location = {prefix}/runs/ws {{", 1)[1].split("\n    }", 1)[0]
+        assert 'if ($http_upgrade !~* "^websocket$") { return 404; }' in block
+        assert "if ($is_args) { return 404; }" in block
+        assert "proxy_set_header Upgrade $http_upgrade;" in block
+        assert 'proxy_set_header Connection "upgrade";' in block
+        assert "include /etc/nginx/hearts-proxy-key.conf;" in block
+        assert 'proxy_set_header X-API-Key "";' in block
+        assert 'proxy_set_header Authorization "";' in block
+        assert matching(f"{prefix}/runs/{RUN_ID}/timeline") == matching(prefix + "/runs")
+        if prefix:
+            assert 'auth_basic "Hearts dev";' in block
+            assert block.index("if ($http_upgrade") < block.index("rewrite ^/admin(/.*)$ $1 break;")
+            assert "proxy_set_header X-Hearts-User $remote_user;" in block
+            assert 'proxy_set_header Cookie "";' in block
+        else:
+            assert "auth_basic off;" in block
+            assert 'proxy_set_header X-Hearts-User "";' in block
+            assert "proxy_set_header Cookie" not in block

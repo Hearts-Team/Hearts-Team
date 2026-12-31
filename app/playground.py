@@ -4,6 +4,7 @@ import asyncio
 import os
 import re
 import secrets
+from collections import Counter
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from functools import cache
@@ -13,7 +14,7 @@ from typing import Annotated
 from uuid import UUID, uuid5
 
 import httpx
-from fastapi import APIRouter, Body, FastAPI, HTTPException, Request
+from fastapi import APIRouter, Body, FastAPI, HTTPException, Request, WebSocket
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
@@ -22,6 +23,7 @@ from pydantic import Field, SecretStr
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.requests import HTTPConnection
 
 from app.contracts import Scope
 from app.contracts.files import FileSupport
@@ -79,6 +81,8 @@ from app.runtime.clarification import QUESTION_RULES, ask_user
 from app.runtime.demo import get_schedule
 from app.runtime.graph import ACTION_PROMPTS, READ_PROMPTS
 from app.runtime.router import check_router, lifespan, mobile_router, router, start_read
+from app.websocket_v1 import PROTOCOL
+from app.websocket_v1.playground import follow_run, timeline
 
 WEB = Path(__file__).with_name("web")
 SCOPES = UUID("7d0f5c1e-5a0b-4f0e-9b57-3c1d6d1f2a84")
@@ -98,7 +102,7 @@ class WebConfig(Config):
     team_usage: bool
 
 
-def shared_access() -> Callable[[Request, bool], bool]:
+def shared_access() -> Callable[[HTTPConnection, bool], bool]:
     """시작할 때 설정을 검증하고, 인증 프록시가 덮어쓴 헤더만 사용한다."""
     try:
         host = str(IPv4Address(os.getenv("PLAYGROUND_HOST", "")))
@@ -108,7 +112,7 @@ def shared_access() -> Callable[[Request, bool], bool]:
     if not re.fullmatch(r"[0-9a-f]{64}", key):
         raise RuntimeError("PLAYGROUND_PROXY_KEY에는 32바이트 난수의 소문자 hex 값이 필요합니다.")
 
-    def trusted(request: Request, api: bool) -> bool:
+    def trusted(request: HTTPConnection, api: bool) -> bool:
         headers = request.headers
         if headers.get("host") != host or headers.get("x-forwarded-proto") != "https":
             return False
@@ -116,7 +120,7 @@ def shared_access() -> Callable[[Request, bool], bool]:
             return False
         # Basic 인증과 세션 쿠키는 브라우저가 자동으로 보내므로 상태 변경 요청에는 Origin도 필요하다.
         origins = headers.getlist("origin")
-        if origins or (not api and request.method not in {"GET", "HEAD"}):
+        if origins or (not api and request.scope.get("method") not in {"GET", "HEAD"}):
             return origins == [f"https://{host}"]
         return True
 
@@ -242,6 +246,13 @@ def install_playground(
         return await request_validation_exception_handler(request, exc)
 
     sessions = PlaygroundSessions()
+    sockets: Counter[Scope] = Counter()
+
+    async def session_user(request: HTTPConnection, key_id: UUID | None) -> str | None:
+        if engine is None or key_id is None or sessions.key_id(request) != key_id:
+            return None
+        owner = await run_in_threadpool(session_owner, engine, key_id)
+        return owner if sessions.key_id(request) == key_id else None
 
     async def shared_request(request: Request, call_next):
         path = request.url.path
@@ -286,7 +297,7 @@ def install_playground(
             if path.startswith("/developer/keys") or engine is None:
                 return JSONResponse({"detail": "팀원 인증이 필요합니다."}, status_code=403)
             key_id = sessions.key_id(request)
-            owner = await run_in_threadpool(session_owner, engine, key_id) if key_id else None
+            owner = await session_user(request, key_id)
             if owner is None:
                 if path in {"/", "/index.html"} and request.method in {"GET", "HEAD"}:
                     return FileResponse(WEB / "login.html")
@@ -542,6 +553,74 @@ def install_playground(
     routes = APIRouter(lifespan=playground_lifespan)
     routes.get("/config", response_model=WebConfig, tags=["설정"], summary="서버 설정 조회")(config)
     routes.post("/runs/read", status_code=202, include_in_schema=False)(start_read)
+    routes.get("/runs/{run_id}/timeline", include_in_schema=False)(timeline)
+
+    @routes.websocket("/runs/ws")
+    async def watch(socket: WebSocket):
+        # HTTP 미들웨어는 소켓에 적용되지 않는다. 수락 전에 웹과 같은 신원을 확인한다.
+        headers = socket.headers
+        if (
+            socket.scope.get("query_string")
+            or socket.scope.get("subprotocols") != [PROTOCOL]
+            or len(headers.getlist("origin")) != 1
+            or len(headers.getlist("host")) != 1
+            or any(key in headers for key in ("x-api-key", "authorization", "x-mobile-token"))
+        ):
+            return await socket.close(code=1008)
+
+        key_id = None
+        if trusted is None:
+            scheme = "https" if socket.url.scheme == "wss" else "http"
+            if (
+                not socket.client
+                or socket.client.host not in {"127.0.0.1", "::1"}
+                or headers["origin"] != f"{scheme}://{headers['host']}"
+            ):
+                return await socket.close(code=1008)
+            identity = ("local", "local")
+        elif (
+            len(headers.getlist("x-forwarded-proto")) != 1
+            or len(headers.getlist("x-hearts-proxy-key")) != 1
+            or not trusted(socket, False)
+        ):
+            return await socket.close(code=1008)
+        elif user := headers.get("x-hearts-user"):
+            if (
+                headers.getlist("x-hearts-user") != [user]
+                or not re.fullmatch(r"[a-zA-Z0-9._@+-]{1,128}", user)
+                or "cookie" in headers
+            ):
+                return await socket.close(code=1008)
+            identity = ("basic", user)
+        else:
+            key_id = sessions.key_id(socket)
+            try:
+                owner = await session_user(socket, key_id)
+            except SQLAlchemyError:
+                owner = None
+            if not owner:
+                return await socket.close(code=1008)
+            identity = ("session", owner)
+
+        scope = scope_for(*identity)
+        if sockets[scope] >= 8 or sockets.total() >= 128:
+            return await socket.close(code=1013)
+
+        async def allowed():
+            if key_id is None:
+                return True
+            with accounts.enter(identity[1], False):
+                return await session_user(socket, key_id) == identity[1]
+
+        sockets[scope] += 1
+        try:
+            socket.state.scope = scope
+            await follow_run(socket, allowed)
+        finally:
+            sockets[scope] -= 1
+            if not sockets[scope]:
+                del sockets[scope]
+
     routes.include_router(endpoints)
     if not shared:
         install_openai_key(routes)
@@ -578,6 +657,11 @@ def install_playground(
         @routes.api_route(SCHEMA_PATH, methods=["GET", "HEAD"], include_in_schema=False)
         async def openapi_document():
             return schema
+
+    @routes.websocket("/{path:path}")
+    async def unsupported_socket(socket: WebSocket):
+        # 정적 파일 처리기는 HTTP만 받는다. 앱 API 등에는 구독 경로를 열지 않는다.
+        await socket.close(code=1008)
 
     app.include_router(routes)
     app.mount("/", StaticFiles(directory=WEB, html=True), name="web")

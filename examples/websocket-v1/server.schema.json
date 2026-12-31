@@ -1,0 +1,2825 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "hearts.v1 server",
+  "$defs": {
+    "AcceptedFeatures": {
+      "additionalProperties": false,
+      "properties": {
+        "features": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "title": "Features",
+          "type": "array"
+        },
+        "type": {
+          "const": "features.accepted",
+          "title": "Type",
+          "type": "string"
+        },
+        "features_id": {
+          "pattern": "\\S",
+          "title": "Features Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "features",
+        "type",
+        "features_id"
+      ],
+      "title": "AcceptedFeatures",
+      "type": "object"
+    },
+    "Ack": {
+      "additionalProperties": false,
+      "properties": {
+        "command_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Command Id",
+          "type": "string"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Run Id"
+        },
+        "sub_id": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sub Id"
+        },
+        "conversation_id": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Conversation Id"
+        },
+        "type": {
+          "const": "ack",
+          "title": "Type",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "accepted",
+            "already_ended"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "committed_seq": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Committed Seq"
+        }
+      },
+      "required": [
+        "command_id",
+        "type",
+        "status"
+      ],
+      "title": "Ack",
+      "type": "object"
+    },
+    "Action": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ControlAction"
+        },
+        {
+          "enum": [
+            "answer",
+            "decision",
+            "cost_continue"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "AgentEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "event",
+          "title": "Type",
+          "type": "string"
+        },
+        "seq": {
+          "exclusiveMinimum": 0,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "revision": {
+          "exclusiveMinimum": 0,
+          "title": "Revision",
+          "type": "integer"
+        },
+        "kind": {
+          "const": "agent",
+          "title": "Kind",
+          "type": "string"
+        },
+        "data": {
+          "$ref": "#/$defs/Progress"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type",
+        "seq",
+        "revision",
+        "kind",
+        "data"
+      ],
+      "title": "AgentEvent",
+      "type": "object"
+    },
+    "Approval": {
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "anyOf": [
+            {
+              "const": "pending",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Status"
+        },
+        "expires_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?(?:Z|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expires At"
+        },
+        "approval_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Approval Id",
+          "type": "string"
+        },
+        "preview": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalTitle"
+            },
+            {
+              "$ref": "#/$defs/ApprovalPreview"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Preview"
+        }
+      },
+      "required": [
+        "approval_id"
+      ],
+      "title": "Approval",
+      "type": "object"
+    },
+    "ApprovalEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "event",
+          "title": "Type",
+          "type": "string"
+        },
+        "seq": {
+          "exclusiveMinimum": 0,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "revision": {
+          "exclusiveMinimum": 0,
+          "title": "Revision",
+          "type": "integer"
+        },
+        "kind": {
+          "const": "approval",
+          "title": "Kind",
+          "type": "string"
+        },
+        "data": {
+          "$ref": "#/$defs/PendingApproval"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type",
+        "seq",
+        "revision",
+        "kind",
+        "data"
+      ],
+      "title": "ApprovalEvent",
+      "type": "object"
+    },
+    "ApprovalField": {
+      "additionalProperties": false,
+      "description": "읽기 전용 표시 행. 변경이면 before와 새 값인 value를 함께 보여준다.",
+      "properties": {
+        "label": {
+          "maxLength": 80,
+          "pattern": "\\S",
+          "title": "Label",
+          "type": "string"
+        },
+        "value": {
+          "maxLength": 4000,
+          "pattern": "\\S",
+          "title": "Value",
+          "type": "string"
+        },
+        "before": {
+          "anyOf": [
+            {
+              "maxLength": 4000,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Before"
+        }
+      },
+      "required": [
+        "label",
+        "value"
+      ],
+      "title": "ApprovalField",
+      "type": "object"
+    },
+    "ApprovalInput": {
+      "additionalProperties": false,
+      "description": "편집할 문자열 인자. 초안과 확정값 모두 Action.arguments[key]에서 읽는다.",
+      "properties": {
+        "key": {
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_]*$",
+          "title": "Key",
+          "type": "string"
+        },
+        "label": {
+          "maxLength": 80,
+          "pattern": "\\S",
+          "title": "Label",
+          "type": "string"
+        },
+        "max_length": {
+          "maximum": 4000,
+          "minimum": 1,
+          "title": "Max Length",
+          "type": "integer"
+        },
+        "required": {
+          "default": false,
+          "title": "Required",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "key",
+        "label",
+        "max_length"
+      ],
+      "title": "ApprovalInput",
+      "type": "object"
+    },
+    "ApprovalPreview": {
+      "additionalProperties": false,
+      "description": "서버가 만든 승인 카드. 표시용 텍스트를 실행 인자에 합치지 않는다.",
+      "properties": {
+        "title": {
+          "maxLength": 100,
+          "pattern": "\\S",
+          "title": "Title",
+          "type": "string"
+        },
+        "fields": {
+          "items": {
+            "$ref": "#/$defs/ApprovalField"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "title": "Fields",
+          "type": "array"
+        },
+        "inputs": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ApprovalInput"
+          },
+          "maxItems": 16,
+          "title": "Inputs",
+          "type": "array"
+        },
+        "notice": {
+          "anyOf": [
+            {
+              "maxLength": 1000,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Notice"
+        },
+        "approve_label": {
+          "default": "승인하고 실행",
+          "maxLength": 40,
+          "pattern": "\\S",
+          "title": "Approve Label",
+          "type": "string"
+        },
+        "reject_label": {
+          "default": "거절",
+          "maxLength": 40,
+          "pattern": "\\S",
+          "title": "Reject Label",
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "fields"
+      ],
+      "title": "ApprovalPreview",
+      "type": "object"
+    },
+    "ApprovalResolved": {
+      "additionalProperties": false,
+      "properties": {
+        "allowed_actions": {
+          "items": {
+            "$ref": "#/$defs/Action"
+          },
+          "maxItems": 0,
+          "title": "Allowed Actions",
+          "type": "array"
+        },
+        "approval_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Approval Id",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "approved",
+            "rejected",
+            "edited",
+            "cancelled",
+            "expired"
+          ],
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "approval_id",
+        "status"
+      ],
+      "title": "ApprovalResolved",
+      "type": "object"
+    },
+    "ApprovalTitle": {
+      "additionalProperties": false,
+      "description": "전체 승인 카드 대신 제목만 공개할 수 있는 화면.",
+      "properties": {
+        "kind": {
+          "const": "text",
+          "title": "Kind",
+          "type": "string"
+        },
+        "title": {
+          "pattern": "\\S",
+          "title": "Title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "title"
+      ],
+      "title": "ApprovalTitle",
+      "type": "object"
+    },
+    "BrowserClosed": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "stream_id": {
+          "pattern": "\\S",
+          "title": "Stream Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "browser.closed",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "stream_id",
+        "type"
+      ],
+      "title": "BrowserClosed",
+      "type": "object"
+    },
+    "BrowserOwner": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "stream_id": {
+          "pattern": "\\S",
+          "title": "Stream Id",
+          "type": "string"
+        },
+        "control_epoch": {
+          "exclusiveMinimum": 0,
+          "title": "Control Epoch",
+          "type": "integer"
+        },
+        "type": {
+          "const": "browser.owner",
+          "title": "Type",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/OwnerState"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "stream_id",
+        "control_epoch",
+        "type",
+        "state"
+      ],
+      "title": "BrowserOwner",
+      "type": "object"
+    },
+    "BrowserProgress": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "stream_id": {
+          "pattern": "\\S",
+          "title": "Stream Id",
+          "type": "string"
+        },
+        "control_epoch": {
+          "exclusiveMinimum": 0,
+          "title": "Control Epoch",
+          "type": "integer"
+        },
+        "observation_version": {
+          "exclusiveMinimum": 0,
+          "title": "Observation Version",
+          "type": "integer"
+        },
+        "type": {
+          "const": "browser.progress",
+          "title": "Type",
+          "type": "string"
+        },
+        "message": {
+          "pattern": "\\S",
+          "title": "Message",
+          "type": "string"
+        },
+        "frame_state": {
+          "anyOf": [
+            {
+              "const": "none",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Frame State"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "stream_id",
+        "control_epoch",
+        "observation_version",
+        "type",
+        "message"
+      ],
+      "title": "BrowserProgress",
+      "type": "object"
+    },
+    "ClarificationOption": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 64,
+          "pattern": "\\S",
+          "title": "Id",
+          "type": "string"
+        },
+        "label": {
+          "maxLength": 160,
+          "pattern": "\\S",
+          "title": "Label",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "maxLength": 400,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ],
+      "title": "ClarificationOption",
+      "type": "object"
+    },
+    "ClarificationPreview": {
+      "additionalProperties": false,
+      "properties": {
+        "title": {
+          "maxLength": 300,
+          "pattern": "\\S",
+          "title": "Title",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "single_choice",
+            "text"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "fields": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PreviewField"
+          },
+          "maxItems": 8,
+          "title": "Fields",
+          "type": "array"
+        },
+        "options": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ClarificationOption"
+          },
+          "maxItems": 8,
+          "title": "Options",
+          "type": "array"
+        },
+        "placeholder": {
+          "anyOf": [
+            {
+              "maxLength": 120,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Placeholder"
+        },
+        "notice": {
+          "anyOf": [
+            {
+              "maxLength": 500,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Notice"
+        },
+        "submit_label": {
+          "default": "답변",
+          "maxLength": 24,
+          "pattern": "\\S",
+          "title": "Submit Label",
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "kind"
+      ],
+      "title": "ClarificationPreview",
+      "type": "object"
+    },
+    "ControlAction": {
+      "enum": [
+        "cancel",
+        "revise",
+        "voice.stop",
+        "voice.takeover",
+        "browser.takeover",
+        "browser.release"
+      ],
+      "type": "string"
+    },
+    "CostEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "event",
+          "title": "Type",
+          "type": "string"
+        },
+        "seq": {
+          "exclusiveMinimum": 0,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "revision": {
+          "exclusiveMinimum": 0,
+          "title": "Revision",
+          "type": "integer"
+        },
+        "kind": {
+          "const": "cost_wait",
+          "title": "Kind",
+          "type": "string"
+        },
+        "data": {
+          "$ref": "#/$defs/PendingCost"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type",
+        "seq",
+        "revision",
+        "kind",
+        "data"
+      ],
+      "title": "CostEvent",
+      "type": "object"
+    },
+    "CostResolved": {
+      "additionalProperties": false,
+      "properties": {
+        "allowed_actions": {
+          "items": {
+            "$ref": "#/$defs/Action"
+          },
+          "maxItems": 0,
+          "title": "Allowed Actions",
+          "type": "array"
+        },
+        "wait_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Wait Id",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "continued",
+            "cancelled",
+            "expired"
+          ],
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "wait_id",
+        "status"
+      ],
+      "title": "CostResolved",
+      "type": "object"
+    },
+    "CostWait": {
+      "additionalProperties": false,
+      "properties": {
+        "wait_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Wait Id",
+          "type": "string"
+        },
+        "expires_at": {
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?(?:Z|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$",
+          "title": "Expires At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "wait_id",
+        "expires_at"
+      ],
+      "title": "CostWait",
+      "type": "object"
+    },
+    "Draining": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "draining",
+          "title": "Type",
+          "type": "string"
+        },
+        "retry_after_ms": {
+          "minimum": 0,
+          "title": "Retry After Ms",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "retry_after_ms"
+      ],
+      "title": "Draining",
+      "type": "object"
+    },
+    "Error": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "error",
+          "title": "Type",
+          "type": "string"
+        },
+        "code": {
+          "pattern": "\\S",
+          "title": "Code",
+          "type": "string"
+        },
+        "retryable": {
+          "title": "Retryable",
+          "type": "boolean"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Run Id"
+        },
+        "sub_id": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sub Id"
+        },
+        "conversation_id": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Conversation Id"
+        },
+        "command_id": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Command Id"
+        }
+      },
+      "required": [
+        "type",
+        "code",
+        "retryable"
+      ],
+      "title": "Error",
+      "type": "object"
+    },
+    "Event": {
+      "discriminator": {
+        "mapping": {
+          "agent": "#/$defs/AgentEvent",
+          "approval": "#/$defs/ApprovalEvent",
+          "clarification": "#/$defs/QuestionEvent",
+          "cost_wait": "#/$defs/CostEvent",
+          "result": "#/$defs/ResultEvent",
+          "search": "#/$defs/SearchEvent",
+          "wait_resolved": "#/$defs/WaitResolved"
+        },
+        "propertyName": "kind"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/AgentEvent"
+        },
+        {
+          "$ref": "#/$defs/SearchEvent"
+        },
+        {
+          "$ref": "#/$defs/QuestionEvent"
+        },
+        {
+          "$ref": "#/$defs/ApprovalEvent"
+        },
+        {
+          "$ref": "#/$defs/CostEvent"
+        },
+        {
+          "$ref": "#/$defs/WaitResolved"
+        },
+        {
+          "$ref": "#/$defs/ResultEvent"
+        }
+      ]
+    },
+    "Final": {
+      "additionalProperties": false,
+      "properties": {
+        "result_id": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Result Id"
+        },
+        "result_version": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Result Version"
+        },
+        "result_status": {
+          "enum": [
+            "available",
+            "unavailable"
+          ],
+          "title": "Result Status",
+          "type": "string"
+        },
+        "message": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Message"
+        },
+        "status": {
+          "$ref": "#/$defs/Terminal"
+        },
+        "replaced_by": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Replaced By"
+        }
+      },
+      "required": [
+        "result_status",
+        "status"
+      ],
+      "title": "Final",
+      "type": "object"
+    },
+    "FrameInvalidation": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "stream_id": {
+          "pattern": "\\S",
+          "title": "Stream Id",
+          "type": "string"
+        },
+        "control_epoch": {
+          "exclusiveMinimum": 0,
+          "title": "Control Epoch",
+          "type": "integer"
+        },
+        "observation_version": {
+          "exclusiveMinimum": 0,
+          "title": "Observation Version",
+          "type": "integer"
+        },
+        "frame_id": {
+          "exclusiveMinimum": 0,
+          "title": "Frame Id",
+          "type": "integer"
+        },
+        "type": {
+          "const": "browser.invalidate",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "stream_id",
+        "control_epoch",
+        "observation_version",
+        "frame_id",
+        "type"
+      ],
+      "title": "FrameInvalidation",
+      "type": "object"
+    },
+    "FrameReady": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "stream_id": {
+          "pattern": "\\S",
+          "title": "Stream Id",
+          "type": "string"
+        },
+        "control_epoch": {
+          "exclusiveMinimum": 0,
+          "title": "Control Epoch",
+          "type": "integer"
+        },
+        "observation_version": {
+          "exclusiveMinimum": 0,
+          "title": "Observation Version",
+          "type": "integer"
+        },
+        "frame_id": {
+          "exclusiveMinimum": 0,
+          "title": "Frame Id",
+          "type": "integer"
+        },
+        "type": {
+          "const": "browser.frame_ready",
+          "title": "Type",
+          "type": "string"
+        },
+        "media_ref": {
+          "pattern": "^[A-Za-z0-9_~-][A-Za-z0-9._~-]*$",
+          "title": "Media Ref",
+          "type": "string"
+        },
+        "expires_at": {
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?(?:Z|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$",
+          "title": "Expires At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "stream_id",
+        "control_epoch",
+        "observation_version",
+        "frame_id",
+        "type",
+        "media_ref",
+        "expires_at"
+      ],
+      "title": "FrameReady",
+      "type": "object"
+    },
+    "Hello": {
+      "additionalProperties": false,
+      "properties": {
+        "features": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "title": "Features",
+          "type": "array"
+        },
+        "type": {
+          "const": "hello",
+          "title": "Type",
+          "type": "string"
+        },
+        "connection_id": {
+          "pattern": "\\S",
+          "title": "Connection Id",
+          "type": "string"
+        },
+        "feature_negotiation": {
+          "default": false,
+          "title": "Feature Negotiation",
+          "type": "boolean"
+        },
+        "limits": {
+          "additionalProperties": false,
+          "patternProperties": {
+            "\\S": {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            }
+          },
+          "title": "Limits",
+          "type": "object"
+        }
+      },
+      "required": [
+        "features",
+        "type",
+        "connection_id",
+        "limits"
+      ],
+      "title": "Hello",
+      "type": "object"
+    },
+    "InputResult": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "stream_id": {
+          "pattern": "\\S",
+          "title": "Stream Id",
+          "type": "string"
+        },
+        "control_epoch": {
+          "exclusiveMinimum": 0,
+          "title": "Control Epoch",
+          "type": "integer"
+        },
+        "type": {
+          "const": "browser.input_result",
+          "title": "Type",
+          "type": "string"
+        },
+        "input_id": {
+          "pattern": "\\S",
+          "title": "Input Id",
+          "type": "string"
+        },
+        "input_seq": {
+          "exclusiveMinimum": 0,
+          "title": "Input Seq",
+          "type": "integer"
+        },
+        "status": {
+          "enum": [
+            "applied",
+            "discarded",
+            "unknown"
+          ],
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "stream_id",
+        "control_epoch",
+        "type",
+        "input_id",
+        "input_seq",
+        "status"
+      ],
+      "title": "InputResult",
+      "type": "object"
+    },
+    "Invalidate": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "view_id": {
+          "pattern": "\\S",
+          "title": "View Id",
+          "type": "string"
+        },
+        "result_id": {
+          "pattern": "\\S",
+          "title": "Result Id",
+          "type": "string"
+        },
+        "result_version": {
+          "exclusiveMinimum": 0,
+          "title": "Result Version",
+          "type": "integer"
+        },
+        "invalidation_id": {
+          "pattern": "\\S",
+          "title": "Invalidation Id",
+          "type": "string"
+        },
+        "scope": {
+          "items": {
+            "enum": [
+              "text",
+              "audio",
+              "preview"
+            ],
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Scope",
+          "type": "array"
+        },
+        "type": {
+          "const": "invalidate",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "view_id",
+        "result_id",
+        "result_version",
+        "invalidation_id",
+        "scope",
+        "type"
+      ],
+      "title": "Invalidate",
+      "type": "object"
+    },
+    "OwnerState": {
+      "enum": [
+        "active",
+        "inactive",
+        "transferring",
+        "held"
+      ],
+      "type": "string"
+    },
+    "PendingApproval": {
+      "additionalProperties": false,
+      "properties": {
+        "allowed_actions": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ControlAction"
+                  },
+                  {
+                    "const": "decision",
+                    "type": "string"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Allowed Actions"
+        },
+        "target_ref": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target Ref"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "const": "pending",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Status"
+        },
+        "expires_at": {
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?(?:Z|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$",
+          "title": "Expires At",
+          "type": "string"
+        },
+        "approval_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Approval Id",
+          "type": "string"
+        },
+        "preview": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalTitle"
+            },
+            {
+              "$ref": "#/$defs/ApprovalPreview"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Preview"
+        }
+      },
+      "required": [
+        "expires_at",
+        "approval_id"
+      ],
+      "title": "PendingApproval",
+      "type": "object"
+    },
+    "PendingCost": {
+      "additionalProperties": false,
+      "properties": {
+        "allowed_actions": {
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ControlAction"
+              },
+              {
+                "const": "cost_continue",
+                "type": "string"
+              }
+            ]
+          },
+          "title": "Allowed Actions",
+          "type": "array"
+        },
+        "target_ref": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target Ref"
+        },
+        "wait_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Wait Id",
+          "type": "string"
+        },
+        "expires_at": {
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?(?:Z|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$",
+          "title": "Expires At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "allowed_actions",
+        "wait_id",
+        "expires_at"
+      ],
+      "title": "PendingCost",
+      "type": "object"
+    },
+    "PendingQuestion": {
+      "additionalProperties": false,
+      "properties": {
+        "allowed_actions": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ControlAction"
+                  },
+                  {
+                    "const": "answer",
+                    "type": "string"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Allowed Actions"
+        },
+        "target_ref": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target Ref"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "const": "pending",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Status"
+        },
+        "expires_at": {
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?(?:Z|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$",
+          "title": "Expires At",
+          "type": "string"
+        },
+        "question_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Question Id",
+          "type": "string"
+        },
+        "preview": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClarificationPreview"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "expires_at",
+        "question_id"
+      ],
+      "title": "PendingQuestion",
+      "type": "object"
+    },
+    "PreviewField": {
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "maxLength": 80,
+          "pattern": "\\S",
+          "title": "Label",
+          "type": "string"
+        },
+        "value": {
+          "maxLength": 4000,
+          "pattern": "\\S",
+          "title": "Value",
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "value"
+      ],
+      "title": "PreviewField",
+      "type": "object"
+    },
+    "Progress": {
+      "additionalProperties": false,
+      "properties": {
+        "result_id": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Result Id"
+        },
+        "result_version": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Result Version"
+        },
+        "result_status": {
+          "anyOf": [
+            {
+              "enum": [
+                "available",
+                "unavailable"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Result Status"
+        },
+        "message": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Message"
+        },
+        "sequence": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sequence"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Status"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "tool_outcome": {
+          "anyOf": [
+            {
+              "enum": [
+                "succeeded",
+                "partial",
+                "failed",
+                "unknown"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tool Outcome"
+        }
+      },
+      "title": "Progress",
+      "type": "object"
+    },
+    "Question": {
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "anyOf": [
+            {
+              "const": "pending",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Status"
+        },
+        "expires_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?(?:Z|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expires At"
+        },
+        "question_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Question Id",
+          "type": "string"
+        },
+        "preview": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClarificationPreview"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "question_id"
+      ],
+      "title": "Question",
+      "type": "object"
+    },
+    "QuestionEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "event",
+          "title": "Type",
+          "type": "string"
+        },
+        "seq": {
+          "exclusiveMinimum": 0,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "revision": {
+          "exclusiveMinimum": 0,
+          "title": "Revision",
+          "type": "integer"
+        },
+        "kind": {
+          "const": "clarification",
+          "title": "Kind",
+          "type": "string"
+        },
+        "data": {
+          "$ref": "#/$defs/PendingQuestion"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type",
+        "seq",
+        "revision",
+        "kind",
+        "data"
+      ],
+      "title": "QuestionEvent",
+      "type": "object"
+    },
+    "QuestionResolved": {
+      "additionalProperties": false,
+      "properties": {
+        "allowed_actions": {
+          "items": {
+            "$ref": "#/$defs/Action"
+          },
+          "maxItems": 0,
+          "title": "Allowed Actions",
+          "type": "array"
+        },
+        "question_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Question Id",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "answered",
+            "cancelled",
+            "expired"
+          ],
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "question_id",
+        "status"
+      ],
+      "title": "QuestionResolved",
+      "type": "object"
+    },
+    "ResultEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "event",
+          "title": "Type",
+          "type": "string"
+        },
+        "seq": {
+          "exclusiveMinimum": 0,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "revision": {
+          "exclusiveMinimum": 0,
+          "title": "Revision",
+          "type": "integer"
+        },
+        "kind": {
+          "const": "result",
+          "title": "Kind",
+          "type": "string"
+        },
+        "data": {
+          "$ref": "#/$defs/Final"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type",
+        "seq",
+        "revision",
+        "kind",
+        "data"
+      ],
+      "title": "ResultEvent",
+      "type": "object"
+    },
+    "Search": {
+      "additionalProperties": false,
+      "properties": {
+        "query": {
+          "pattern": "\\S",
+          "title": "Query",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "searching",
+            "ready",
+            "empty",
+            "failed"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/Source"
+          },
+          "title": "Sources",
+          "type": "array"
+        },
+        "acknowledgement": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Acknowledgement"
+        }
+      },
+      "required": [
+        "query",
+        "status",
+        "sources"
+      ],
+      "title": "Search",
+      "type": "object"
+    },
+    "SearchEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "event",
+          "title": "Type",
+          "type": "string"
+        },
+        "seq": {
+          "exclusiveMinimum": 0,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "revision": {
+          "exclusiveMinimum": 0,
+          "title": "Revision",
+          "type": "integer"
+        },
+        "kind": {
+          "const": "search",
+          "title": "Kind",
+          "type": "string"
+        },
+        "data": {
+          "$ref": "#/$defs/Search"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type",
+        "seq",
+        "revision",
+        "kind",
+        "data"
+      ],
+      "title": "SearchEvent",
+      "type": "object"
+    },
+    "Source": {
+      "additionalProperties": false,
+      "properties": {
+        "title": {
+          "pattern": "\\S",
+          "title": "Title",
+          "type": "string"
+        },
+        "url": {
+          "pattern": "\\S",
+          "title": "Url",
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "url"
+      ],
+      "title": "Source",
+      "type": "object"
+    },
+    "Status": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Terminal"
+        },
+        {
+          "enum": [
+            "pending",
+            "running",
+            "waiting_approval",
+            "waiting_clarification",
+            "verifying",
+            "verification_pending"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "StopStatus": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "stop_status",
+          "title": "Type",
+          "type": "string"
+        },
+        "command_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Command Id",
+          "type": "string"
+        },
+        "version": {
+          "exclusiveMinimum": 0,
+          "title": "Version",
+          "type": "integer"
+        },
+        "new_starts": {
+          "enum": [
+            "blocked",
+            "unconfirmed"
+          ],
+          "title": "New Starts",
+          "type": "string"
+        },
+        "enforcement": {
+          "enum": [
+            "confirmed",
+            "unconfirmed"
+          ],
+          "title": "Enforcement",
+          "type": "string"
+        },
+        "provider_end": {
+          "enum": [
+            "confirmed",
+            "unknown",
+            "not_applicable"
+          ],
+          "title": "Provider End",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type",
+        "command_id",
+        "version",
+        "new_starts",
+        "enforcement",
+        "provider_end"
+      ],
+      "title": "StopStatus",
+      "type": "object"
+    },
+    "Sync": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "sync",
+          "title": "Type",
+          "type": "string"
+        },
+        "view_id": {
+          "pattern": "\\S",
+          "title": "View Id",
+          "type": "string"
+        },
+        "through": {
+          "minimum": 0,
+          "title": "Through",
+          "type": "integer"
+        },
+        "mode": {
+          "enum": [
+            "snapshot",
+            "replay"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "revision": {
+          "exclusiveMinimum": 0,
+          "title": "Revision",
+          "type": "integer"
+        },
+        "view": {
+          "$ref": "#/$defs/View"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type",
+        "view_id",
+        "through",
+        "mode",
+        "revision",
+        "view"
+      ],
+      "title": "Sync",
+      "type": "object"
+    },
+    "Terminal": {
+      "enum": [
+        "completed",
+        "partial_failed",
+        "failed",
+        "cancelled"
+      ],
+      "type": "string"
+    },
+    "View": {
+      "additionalProperties": false,
+      "properties": {
+        "allowed_actions": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/Action"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Allowed Actions"
+        },
+        "target_ref": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target Ref"
+        },
+        "result_id": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Result Id"
+        },
+        "result_version": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Result Version"
+        },
+        "result_status": {
+          "anyOf": [
+            {
+              "enum": [
+                "available",
+                "unavailable"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Result Status"
+        },
+        "message": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Message"
+        },
+        "status": {
+          "$ref": "#/$defs/Status"
+        },
+        "clarification": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Question"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "approval": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Approval"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "cost_wait": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CostWait"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "replaces": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Replaces"
+        },
+        "replaced_by": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Replaced By"
+        },
+        "search": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Search"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "title": "View",
+      "type": "object"
+    },
+    "VoiceError": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "stream_id": {
+          "pattern": "\\S",
+          "title": "Stream Id",
+          "type": "string"
+        },
+        "control_epoch": {
+          "exclusiveMinimum": 0,
+          "title": "Control Epoch",
+          "type": "integer"
+        },
+        "generation": {
+          "exclusiveMinimum": 0,
+          "title": "Generation",
+          "type": "integer"
+        },
+        "type": {
+          "const": "voice.error",
+          "title": "Type",
+          "type": "string"
+        },
+        "code": {
+          "pattern": "\\S",
+          "title": "Code",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "stream_id",
+        "control_epoch",
+        "generation",
+        "type",
+        "code"
+      ],
+      "title": "VoiceError",
+      "type": "object"
+    },
+    "VoiceOwner": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "voice.owner",
+          "title": "Type",
+          "type": "string"
+        },
+        "selection_epoch": {
+          "exclusiveMinimum": 0,
+          "title": "Selection Epoch",
+          "type": "integer"
+        },
+        "control_epoch": {
+          "exclusiveMinimum": 0,
+          "title": "Control Epoch",
+          "type": "integer"
+        },
+        "state": {
+          "$ref": "#/$defs/OwnerState"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type",
+        "selection_epoch",
+        "control_epoch",
+        "state"
+      ],
+      "title": "VoiceOwner",
+      "type": "object"
+    },
+    "VoicePending": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "stream_id": {
+          "pattern": "\\S",
+          "title": "Stream Id",
+          "type": "string"
+        },
+        "control_epoch": {
+          "exclusiveMinimum": 0,
+          "title": "Control Epoch",
+          "type": "integer"
+        },
+        "generation": {
+          "exclusiveMinimum": 0,
+          "title": "Generation",
+          "type": "integer"
+        },
+        "type": {
+          "const": "voice.pending",
+          "title": "Type",
+          "type": "string"
+        },
+        "revision": {
+          "exclusiveMinimum": 0,
+          "title": "Revision",
+          "type": "integer"
+        },
+        "request_id": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Request Id"
+        },
+        "command_id": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Command Id"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "stream_id",
+        "control_epoch",
+        "generation",
+        "type",
+        "revision"
+      ],
+      "title": "VoicePending",
+      "type": "object"
+    },
+    "VoiceReady": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "stream_id": {
+          "pattern": "\\S",
+          "title": "Stream Id",
+          "type": "string"
+        },
+        "control_epoch": {
+          "exclusiveMinimum": 0,
+          "title": "Control Epoch",
+          "type": "integer"
+        },
+        "generation": {
+          "exclusiveMinimum": 0,
+          "title": "Generation",
+          "type": "integer"
+        },
+        "type": {
+          "const": "voice.ready",
+          "title": "Type",
+          "type": "string"
+        },
+        "revision": {
+          "exclusiveMinimum": 0,
+          "title": "Revision",
+          "type": "integer"
+        },
+        "result_id": {
+          "pattern": "\\S",
+          "title": "Result Id",
+          "type": "string"
+        },
+        "result_version": {
+          "exclusiveMinimum": 0,
+          "title": "Result Version",
+          "type": "integer"
+        },
+        "media_ref": {
+          "pattern": "^[A-Za-z0-9_~-][A-Za-z0-9._~-]*$",
+          "title": "Media Ref",
+          "type": "string"
+        },
+        "expires_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?(?:Z|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expires At"
+        },
+        "download_expires_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?(?:Z|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Download Expires At"
+        },
+        "playback_expires_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?(?:Z|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Playback Expires At"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "stream_id",
+        "control_epoch",
+        "generation",
+        "type",
+        "revision",
+        "result_id",
+        "result_version",
+        "media_ref"
+      ],
+      "title": "VoiceReady",
+      "type": "object"
+    },
+    "VoiceSelection": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "voice.selection",
+          "title": "Type",
+          "type": "string"
+        },
+        "conversation_id": {
+          "pattern": "\\S",
+          "title": "Conversation Id",
+          "type": "string"
+        },
+        "selection_epoch": {
+          "exclusiveMinimum": 0,
+          "title": "Selection Epoch",
+          "type": "integer"
+        },
+        "enabled": {
+          "title": "Enabled",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "conversation_id",
+        "selection_epoch",
+        "enabled"
+      ],
+      "title": "VoiceSelection",
+      "type": "object"
+    },
+    "WaitResolved": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "format": "uuid",
+          "pattern": "^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "sub_id": {
+          "pattern": "\\S",
+          "title": "Sub Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "event",
+          "title": "Type",
+          "type": "string"
+        },
+        "seq": {
+          "exclusiveMinimum": 0,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "revision": {
+          "exclusiveMinimum": 0,
+          "title": "Revision",
+          "type": "integer"
+        },
+        "kind": {
+          "const": "wait_resolved",
+          "title": "Kind",
+          "type": "string"
+        },
+        "data": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuestionResolved"
+            },
+            {
+              "$ref": "#/$defs/ApprovalResolved"
+            },
+            {
+              "$ref": "#/$defs/CostResolved"
+            }
+          ],
+          "title": "Data"
+        }
+      },
+      "required": [
+        "run_id",
+        "sub_id",
+        "type",
+        "seq",
+        "revision",
+        "kind",
+        "data"
+      ],
+      "title": "WaitResolved",
+      "type": "object"
+    }
+  },
+  "discriminator": {
+    "mapping": {
+      "ack": "#/$defs/Ack",
+      "browser.closed": "#/$defs/BrowserClosed",
+      "browser.frame_ready": "#/$defs/FrameReady",
+      "browser.input_result": "#/$defs/InputResult",
+      "browser.invalidate": "#/$defs/FrameInvalidation",
+      "browser.owner": "#/$defs/BrowserOwner",
+      "browser.progress": "#/$defs/BrowserProgress",
+      "draining": "#/$defs/Draining",
+      "error": "#/$defs/Error",
+      "event": "#/$defs/Event",
+      "features.accepted": "#/$defs/AcceptedFeatures",
+      "hello": "#/$defs/Hello",
+      "invalidate": "#/$defs/Invalidate",
+      "stop_status": "#/$defs/StopStatus",
+      "sync": "#/$defs/Sync",
+      "voice.error": "#/$defs/VoiceError",
+      "voice.owner": "#/$defs/VoiceOwner",
+      "voice.pending": "#/$defs/VoicePending",
+      "voice.ready": "#/$defs/VoiceReady",
+      "voice.selection": "#/$defs/VoiceSelection"
+    },
+    "propertyName": "type"
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/Hello"
+    },
+    {
+      "$ref": "#/$defs/AcceptedFeatures"
+    },
+    {
+      "$ref": "#/$defs/Event"
+    },
+    {
+      "$ref": "#/$defs/Sync"
+    },
+    {
+      "$ref": "#/$defs/Ack"
+    },
+    {
+      "$ref": "#/$defs/StopStatus"
+    },
+    {
+      "$ref": "#/$defs/Invalidate"
+    },
+    {
+      "$ref": "#/$defs/Error"
+    },
+    {
+      "$ref": "#/$defs/Draining"
+    },
+    {
+      "$ref": "#/$defs/VoiceSelection"
+    },
+    {
+      "$ref": "#/$defs/VoiceOwner"
+    },
+    {
+      "$ref": "#/$defs/VoicePending"
+    },
+    {
+      "$ref": "#/$defs/VoiceReady"
+    },
+    {
+      "$ref": "#/$defs/VoiceError"
+    },
+    {
+      "$ref": "#/$defs/BrowserOwner"
+    },
+    {
+      "$ref": "#/$defs/BrowserProgress"
+    },
+    {
+      "$ref": "#/$defs/FrameReady"
+    },
+    {
+      "$ref": "#/$defs/FrameInvalidation"
+    },
+    {
+      "$ref": "#/$defs/BrowserClosed"
+    },
+    {
+      "$ref": "#/$defs/InputResult"
+    }
+  ]
+}
