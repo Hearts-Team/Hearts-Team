@@ -107,6 +107,23 @@ def test_named_place_never_asks_for_the_device_location(send):
     assert json.loads(text)["center"] == {"name": "가상역", "address": "가상시 가상로 1"}
 
 
+def test_map_keeps_only_places_in_the_answer(send):
+    places = [
+        place(
+            f"가상 카페 {i}",
+            HERE[0] + i / 1000,
+            HERE[1],
+            place_url=f"http://place.map.kakao.com/{i}",
+        )
+        for i in range(1, 8)
+    ]
+    maps = []
+    send.return_value = found(*places, place("링크 없음", *HERE, place_url="https://example.com/1"))
+    text, _ = call(AsyncMock(return_value=HERE), maps.append, query="카페")
+    # 모델은 좌표를 받지 않고, 앱에 보내는 지도에도 사용자의 위치는 없다.
+    assert "latitude" not in text and maps[0].center is None
+
+
 def test_two_searches_share_one_location_request(send):
     locate = AsyncMock(return_value=HERE)
     send.return_value = found()
