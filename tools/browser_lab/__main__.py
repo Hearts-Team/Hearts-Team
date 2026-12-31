@@ -168,10 +168,13 @@ def grade(case: dict, trace: list[dict]) -> dict:
     inputs = [d for e in trace if (d := planner_data(e))]
     pages = [e["page"] for e in trace if e["kind"] == "worker_result"]
     results = tool_results(trace)
-    proof, place = re.compile(case["evidence"], re.S), re.compile(case.get("url", ""))
+    wanted, place = case["evidence"], re.compile(case.get("url", ""))
+    # 여러 화면을 읽어야 하는 문항은 목록으로 적고, 모두 남아 있어야 근거가 있는 것으로 본다.
+    proofs = [re.compile(w, re.S) for w in ([wanted] if isinstance(wanted, str) else wanted)]
 
     def seen(found) -> bool:
-        return any(proof.search(p.get("text") or "") and place.search(p["url"]) for p in found)
+        texts = [p.get("text") or "" for p in found if place.search(p["url"])]
+        return all(any(proof.search(text) for text in texts) for proof in proofs)
 
     right = bool(re.search(case["answer"], answer)) and not (
         "wrong" in case and re.search(case["wrong"], answer)
@@ -406,6 +409,26 @@ async def look(url: str, actions: list[dict], frames: Path | None) -> None:
             egress.close()
 
 
+def show(path: Path) -> None:
+    """저장한 실행 하나를 순서대로 본다: 워커 명령과 화면, 상위 모델이 받은 글, 최종 답."""
+    trace, given = json.loads(path.read_text("utf-8")), 0
+    for i, event in enumerate(trace):
+        if event["kind"] == "worker_command":
+            print(">", json.dumps(event["action"], ensure_ascii=False))
+        elif event["kind"] == "worker_result":
+            page = event["page"]
+            where = page.get("error") or f"{page.get('state')} {page.get('url')}"
+            print(f"  {where} · 본문 {len(page.get('text') or '')}자")
+        elif event["kind"] == "answer":
+            print("\n답:", event["message"])
+        results = tool_results(trace[: i + 1]) if event["kind"] == "model_input" else []
+        for result in results[given:]:
+            print("\n== 상위 모델이 받은 결과", result.get("reason") or result.get("status"))
+            for page in result["pages"]:
+                print(f"-- {page['url']} · {len(page['text'])}자\n{page['text']}")
+        given = max(given, len(results))
+
+
 def hint(url: str, request: str, name: str) -> None:
     """모델 없이 제품의 선택 규칙으로 이 요청과 페이지에 붙는 안내를 본다."""
     from . import server
@@ -430,6 +453,8 @@ def main() -> None:
     p.add_argument("url")
     p.add_argument("request")
     p.add_argument("--arm", default="both", help="none, skill, guide, both, TSV 경로")
+    p = commands.add_parser("show", help="저장한 실행 하나에서 상위 모델이 받은 글까지 본다")
+    p.add_argument("trace", type=Path)
     p = commands.add_parser("run", help="실제 모델로 같은 문항을 안내별로 비교한다(유료)")
     p.add_argument("case", nargs="*")
     p.add_argument("--cases", type=Path, default=CASES)
@@ -451,6 +476,8 @@ def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     if args.command == "look":
         asyncio.run(look(args.url, args.do, args.frames))
+    elif args.command == "show":
+        show(args.trace)
     elif args.command == "hint":
         hint(args.url, args.request, args.arm)
     elif args.command == "run":
