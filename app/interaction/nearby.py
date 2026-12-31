@@ -165,6 +165,9 @@ def map_tool(found: Callable[[Found], None] | None = None):
         results = await asyncio.gather(*map(kakao_local.search, names))
         if all(result is None for result in results):
             return "장소 검색에 실패했습니다. 확인할 수 없습니다.", ToolOutcome.FAILED
+        results = [
+            result and _wanted(name, result) for name, result in zip(names, results, strict=True)
+        ]
         matched = [(name, result[0]) for name, result in zip(names, results, strict=True) if result]
         if found:
             places_found = _candidates([(None, place) for _, place in matched])

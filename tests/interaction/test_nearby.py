@@ -272,6 +272,14 @@ def test_two_names_of_one_place_make_one_pin(send):
     assert [p.name for p in maps[0].places] == ["가상역 2호선"]
 
 
+def test_shows_the_place_not_its_parking_lot(send):
+    lot = place("가상궁 주차장", *HERE, category_name="교통,수송 > 교통시설 > 주차장")
+    send.side_effect = [found(lot, place("가상궁", *HERE)), found(lot), found(lot)]
+    assert json.loads(show("가상궁")[0])["shown"][0]["name"] == "가상궁"
+    assert json.loads(show("가상궁")[0])["not_found"] == ["가상궁"]
+    assert json.loads(show("가상궁 주차장")[0])["shown"][0]["name"] == "가상궁 주차장"
+
+
 def test_two_searches_share_one_location_request(send):
     locate = AsyncMock(return_value=HERE)
     send.return_value = found()
