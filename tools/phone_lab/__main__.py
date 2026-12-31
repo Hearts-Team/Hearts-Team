@@ -45,7 +45,8 @@ def _serve(
     mobile_detail: bool,
     trace: str | None,
     compare_guide: str | None,
-    live_voice: bool,
+    android_7a: bool = False,
+    live_voice: bool = False,
 ) -> None:
     from app.core import gateway
     from app.core.database import key_database
@@ -81,6 +82,10 @@ def _serve(
             HEARTS_LLM_DAILY_USD=budget,
             HEARTS_LLM_BUDGET_PATH=str(directory.resolve() / "phone-lab-budget.sqlite"),
         )
+    if android_7a:
+        from app.playground import scope_for
+
+        os.environ["HEARTS_ANDROID_7A_USER_ID"] = str(scope_for("api", OWNER).user_id)
     if live_voice:
         from fastapi import FastAPI
 
@@ -142,6 +147,9 @@ def main() -> None:
     parser.add_argument("command", choices=["up"])
     parser.add_argument("--state", type=Path)
     parser.add_argument("--port", type=int, default=18081)
+    parser.add_argument(
+        "--android-7a", action="store_true", help="시험 계정의 Android 일반 채팅에 7a 큐 사용"
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--scripted", action="store_true")
     mode.add_argument(
@@ -229,7 +237,8 @@ def main() -> None:
                 args.mobile_detail,
                 args.trace,
                 args.compare_guide,
-                args.live_voice,
+                android_7a=args.android_7a,
+                live_voice=args.live_voice,
             )
     finally:
         for number in db.STOP_SIGNALS:
