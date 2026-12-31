@@ -59,6 +59,7 @@ class GitHub:
             "body": "**Door:** two-way",
             "mergeStateStatus": "CLEAN",
             "reviewDecision": None,
+            "reviewRequests": {"totalCount": 0},
             "latestOpinionatedReviews": {"pageInfo": {"hasNextPage": False}, "nodes": []},
             "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
             "commits": {"nodes": [{"commit": self.commit}]},
@@ -129,6 +130,7 @@ def test_either_check_can_finish_last_and_duplicate_events_do_not_redeploy(first
         {"mergeStateStatus": "BEHIND"},
         {"mergeStateStatus": "DIRTY"},
         {"reviewDecision": "CHANGES_REQUESTED"},
+        {"reviewRequests": {"totalCount": 1}},
         {
             "latestOpinionatedReviews": {
                 "pageInfo": {"hasNextPage": False},
@@ -213,6 +215,30 @@ def test_recheck_the_pr_and_the_ci_after_waiting(monkeypatch):
     monkeypatch.setattr(merge.time, "sleep", finish)
     merge.auto_merge(gh.ci, gh.api)
     assert not gh.writes
+
+
+@pytest.mark.parametrize("new_review", [True, False])
+def test_late_verdict_rechecks_reviews_after_the_last_ci_read(monkeypatch, new_review):
+    gh = GitHub()
+    verdict = gh.commit.pop("status")
+    gh.commit["status"] = None
+    waited = 0
+
+    def wait(seconds):
+        nonlocal waited
+        waited += seconds
+        if waited >= 600:
+            gh.commit["status"] = verdict
+
+    def api(path, *args):
+        if path == f"git/commits/{TESTED}" and waited and new_review:
+            gh.pr["reviewRequests"]["totalCount"] = 1
+        return gh.api(path, *args)
+
+    monkeypatch.setattr(merge.time, "sleep", wait)
+    merge.auto_merge(gh.ci, api)
+    assert waited >= 600
+    assert len(gh.writes) == (0 if new_review else 2)
 
 
 def test_rejected_merge_never_dispatches():

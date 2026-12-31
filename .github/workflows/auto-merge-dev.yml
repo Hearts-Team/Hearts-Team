@@ -24,7 +24,7 @@ jobs:
       pull-requests: read
       statuses: read
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 15
     steps:
       # workflow_run의 github.sha는 기본 브랜치의 커밋이다. PR 코드와 아티팩트는 실행하지 않는다.
       - uses: actions/checkout@v7

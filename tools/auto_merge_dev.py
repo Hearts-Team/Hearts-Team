@@ -19,6 +19,7 @@ query($number: Int!) {
       author { ... on User { databaseId } }
       headRepository { nameWithOwner }
       mergeStateStatus reviewDecision
+      reviewRequests(first: 1) { totalCount }
       latestOpinionatedReviews(first: 100) { pageInfo { hasNextPage } nodes { state } }
       reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved } }
       commits(last: 1) { nodes { commit {
@@ -87,6 +88,7 @@ def decision(pr, source, base):
     reviews, threads = pr["latestOpinionatedReviews"], pr["reviewThreads"]
     if (
         pr["reviewDecision"] not in (None, "APPROVED")
+        or pr["reviewRequests"]["totalCount"] != 0
         or any(page["pageInfo"]["hasNextPage"] for page in (reviews, threads))
         or any(r["state"] == "CHANGES_REQUESTED" for r in reviews["nodes"])
         or any(not t["isResolved"] for t in threads["nodes"])
@@ -141,18 +143,26 @@ def auto_merge(source, request=api):
         print("같은 버전의 Backend CI와 Door 성공을 확인하지 못했습니다.")
         return
     number, base = checked
-    for attempt in range(13):
-        if attempt:
-            time.sleep(10)
+
+    def current_decision():
         data = request("graphql", "-f", f"query={PR_QUERY}", "-F", f"number={number}")
-        result = decision(data["data"]["repository"]["pullRequest"], source, base)
-        if result != "wait":
-            break
+        return decision(data["data"]["repository"]["pullRequest"], source, base)
+
+    result = current_decision()
+    if result == "wait":
+        # One-way 작업 자체의 제한은 10분이다. 두 워크플로의 완료 순서는 보장되지 않는다.
+        for _ in range(44):
+            time.sleep(15)
+            result = current_decision()
+            if result != "wait":
+                break
+        if result == "merge":
+            if checked_pr(source, request) != checked:
+                print("기다리는 동안 검사 결과가 변경됐습니다.")
+                return
+            result = current_decision()
     if result != "merge":
         print(f"PR #{number}: 자동 머지 보류 ({result})")
-        return
-    if attempt and checked_pr(source, request) != checked:
-        print("기다리는 동안 검사 결과가 변경됐습니다.")
         return
 
     # head 변경은 GitHub가 거절하고 dev 최신화와 필수 검사는 저장소 규칙이 강제한다.
