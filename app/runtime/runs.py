@@ -558,7 +558,7 @@ class Run:
         task = Task(task_id=uuid4(), scope=scope, source="user", goal=message)
         # 응답과 재조회가 모두 끊긴 시도는 모델 호출 전이다. 다시 써도 한 행만 남긴다.
         prior = storage.unconfirmed.get((scope, request_id)) if storage and request_id else None
-        run_id = prior[0] if prior else uuid4()
+        run_id = prior.run_id if prior else uuid4()
         self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
         self.read_loop = read_loop
         self.request_id = request_id
@@ -1274,7 +1274,9 @@ class Run:
                     if confirmed:
                         return
                     if confirmed is None and self.request_id is not None:
-                        self.storage.remember_unconfirmed(self.task.scope, self.request_id, self.id)
+                        self.storage.remember_unconfirmed(
+                            self.task.scope, self.request_id, self.id, self.routes.llm_gateway
+                        )
                 if self.trace:
                     self.trace.log.event("checkpoint", "failed", error_code="SAVE_FAILED")
                 raise

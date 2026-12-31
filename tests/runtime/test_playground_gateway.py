@@ -8,6 +8,7 @@ import pytest
 from app.core.config import LUNA_MODEL_ID as LUNA
 from app.core.config import OPENAI_MODEL_ID as TERRA
 from app.developer_openapi import SCHEMA_PATH
+from app.runtime.checkpoint import RUNS
 
 from .api_helpers import HOST, issue, login, shared_client, stream_result, wait_for_run
 from .openai_helpers import call, message, response
@@ -90,6 +91,46 @@ def test_gateway_preserves_conversation_and_request_identity(client, api, monkey
     wait_for_run(client, begin(client, follow), "completed")
     assert [r["model"] for r in sent] == [LUNA, TERRA]
     assert first["message"] in json.dumps(sent[1]["input"], ensure_ascii=False)
+
+
+@pytest.mark.parametrize("policy", [None, "luna"])
+def test_unconfirmed_start_keeps_the_first_gateway_choice(client, api, monkeypatch, policy):
+    body = request()
+    path = GATEWAY if policy else "/runs"
+    original = body | {"llm_gateway": policy} if policy else body
+    store = type(client.app_state["storage"].store)
+    put, get = store.aput, store.aget
+    saved = []
+
+    async def lose_reply(self, namespace, key, *args, **kwargs):
+        result = await put(self, namespace, key, *args, **kwargs)
+        if namespace == RUNS:
+            saved.append(key)
+            raise TimeoutError
+        return result
+
+    async def offline(self, namespace, key, *args, **kwargs):
+        if namespace == RUNS:
+            raise TimeoutError
+        return await get(self, namespace, key, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "aput", lose_reply)
+        patch.setattr(store, "aget", offline)
+        assert client.post(path, json=original).status_code == 503
+
+    sent, replies = api
+    assert client.post(GATEWAY, json=body | {"llm_gateway": "terra"}).status_code == 409
+    if policy:
+        assert client.post("/runs", json=body).status_code == 409
+    assert not sent and not client.app_state["runs"]
+    model = LUNA if policy else TERRA
+    replies.append(response(message("한 번만 실행"), model=model))
+    retry = client.post(path, json=original)
+    assert retry.status_code == 202 and saved == [retry.json()["run_id"]]
+    wait_for_run(client, "/runs/" + saved[0], "completed")
+    assert [r["model"] for r in sent] == [model]
+    assert not client.app_state["storage"].unconfirmed
 
 
 def test_gateway_read_loop_charges_the_web_session_once(proxy, engine, api, budget_path):

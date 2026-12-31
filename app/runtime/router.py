@@ -593,6 +593,10 @@ async def begin_run(
         """같은 요청으로 이미 접수한 실행. 재전송은 실행 자리를 추가로 쓰지 않는다."""
         if body.request_id is None:
             return None
+        # 저장 응답과 직후 조회를 모두 잃으면 실행 객체가 없어도 첫 선택은 유지한다.
+        pending = request.state.storage.unconfirmed.get((request.state.scope, body.request_id))
+        if pending and pending.llm_gateway != llm_gateway:
+            raise HTTPException(409, "다른 요청에 사용한 request_id입니다.")
         for run in runs.values():
             if (
                 run.checks is not None
