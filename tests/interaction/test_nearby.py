@@ -140,6 +140,13 @@ def test_provider_failure_is_not_an_empty_result(send, reply):
     assert outcome == ToolOutcome.FAILED and "37" not in text
 
 
+def test_off_without_a_key(client, monkeypatch):
+    monkeypatch.delenv("KAKAO_REST_API_KEY", raising=False)
+    config = client.get("/config").json()
+    assert config["location_requests"] is False
+    assert "find_nearby_places" not in [t["name"] for t in config["tools"]]
+
+
 def begin(client, monkeypatch, *replies, **body):
     model = Script(*replies)
     monkeypatch.setattr(runs, "build_model", lambda mode: model)
