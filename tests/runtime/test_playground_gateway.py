@@ -187,3 +187,65 @@ def test_gateway_rejects_unsupported_requests_before_starting(client, api, monke
     monkeypatch.delenv("OPENAI_API_KEY")
     assert client.post(GATEWAY, json=body).status_code == 422
     assert not client.app_state["runs"] and not api[0]
+
+
+def test_hybrid_requires_7c_and_a_compatible_ledger(client, api, monkeypatch, budget_path):
+    body = request("월요일 일정", llm_gateway="hybrid")
+    assert client.post(GATEWAY, json=body).status_code == 422
+    body["agent_loop"] = "7c"
+    for invalid in (
+        {"mode": "mock"},
+        {"mode": "bedrock"},
+        {"previous_run_id": str(uuid4())},
+        {"review": {"code": "dependent_constraints"}},
+        {"model_id": TERRA},
+        {"voice": True},
+    ):
+        assert client.post(GATEWAY, json=body | invalid).status_code == 422
+    with monkeypatch.context() as context:
+        context.setenv("HEARTS_LLM_MODELS", '{"reason":"luna"}')
+        assert client.post(GATEWAY, json=body).status_code == 422
+    monkeypatch.delenv("HEARTS_LLM_BUDGET_PATH")
+    assert client.post(GATEWAY, json=body).status_code == 422
+    assert not client.app_state["runs"] and not api[0]
+    # 혼합 전용 접수가 막혀도 같은 요청 ID로 원래의 7c 실행을 시작할 수 있다.
+    part = {"text": body["message"], "choices": ["월요일 일정"], "remainder": "none"}
+    api[1].append(response(call("ReadPlan", parts=[part]), model=LUNA))
+    path = begin(client, body | {"llm_gateway": "luna"})
+    assert "면접" in wait_for_run(client, path, "completed")["message"]
+    assert len(api[0]) == 1
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_hybrid_clarification_stays_in_the_same_run(client, api, budget_path, cancel):
+    sent, replies = api
+    body = request("일정 알려줘", llm_gateway="hybrid", agent_loop="7c")
+    part = {"text": body["message"], "choices": [], "remainder": "unclear"}
+    plan = call("ReadPlan", parts=[part], review={"code": "none", "targets": []})
+    replies.append(response(plan, model=LUNA))
+    path = begin(client, body)
+    pending = wait_for_run(client, path, "waiting_clarification")
+    assert begin(client, body) == path and pending["llm_gateway"] == "hybrid"
+    question = pending["clarification"]
+    option = next(o for o in question["preview"]["options"] if "화요일" in o["label"])
+    answer = {"question_id": question["question_id"], "option_id": option["id"]}
+    if cancel:
+        result = client.post(path + "/cancel").json()
+        assert result["status"] == "cancelled" and result["summary"]["tool_calls"] == 0
+    else:
+        assert client.post(path + "/answer", json=answer).status_code == 200
+        result = wait_for_run(client, path, "completed")
+        assert "팀 회의" in result["message"]
+        assert result["summary"]["tool_calls"] == 1
+    assert client.post(path + "/answer", json=answer).status_code == 409
+    assert result["run_id"] == pending["run_id"] and result["llm_gateway"] == "hybrid"
+    assert [r["model"] for r in sent] == [LUNA]
+
+
+def test_hybrid_wont_retry_or_switch_model_on_provider_error(client, api, budget_path):
+    sent, replies = api
+    body = request("월요일 일정", llm_gateway="hybrid", agent_loop="7c")
+    replies.append({"status_code": 503, "json": {"error": {"message": "offline"}}})
+    result = wait_for_run(client, begin(client, body), "failed")
+    assert result["summary"]["tool_calls"] == 0
+    assert [r["model"] for r in sent] == [LUNA]
