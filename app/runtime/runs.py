@@ -584,6 +584,11 @@ class Run:
         self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
         self.read_loop = read_loop
         self.tool_read = tool_read
+        if tool_read and self.storage.records is not None:
+            # 질문 대기 중에 한 동의를 이미 시작한 실제 조회에 소급하지 않는다.
+            self._tool_recorder = self.storage.records.bind(
+                scope, run_id, started_at=datetime.now(UTC)
+            )
         self.queued = queued
         self.request_id = request_id
         self.files = list(files)
@@ -633,6 +638,7 @@ class Run:
     ) -> None:
         self.read_loop = False
         self.tool_read: PlaygroundRead | None = None
+        self._tool_recorder: Callable[..., None] | None = None
         self.queued = False
         self._turn_key: UUID | None = None
         self._turn_task: asyncio.Task | None = None
@@ -844,6 +850,8 @@ class Run:
         records = self.storage.records
         if records is None or self.mode == "mock":
             return None
+        if self.tool_read:
+            return self._tool_recorder
         return records.bind(self.task.scope, self.id)
 
     def _keep(self, kind: str, **data) -> None:

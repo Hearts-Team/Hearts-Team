@@ -131,10 +131,10 @@ def test_cancel_during_planning_stops_before_opening_and_notifies_7b(client, mon
     assert len(sent) == 1 and not pages.commands
 
 
-def clarify(client, replies, body):
+def clarify(client, replies, body, headers=None):
     part = {"text": body["message"], "choices": [], "remainder": "unclear"}
     replies.append(response(call("ReadPlan", parts=[part])))
-    path = begin(client, body)
+    path = begin(client, body, headers)
     question = wait_for_run(client, path, "waiting_clarification")["clarification"]
     option = question["preview"]["options"][0]
     assert option["label"] != "조회하지 않기"
@@ -204,6 +204,48 @@ def cancel_browser_after_answer(client, api, monkeypatch, **options):
     assert stopped.wait(5) and pages.commands == ["open"]
     assert client.get(path + "?after=0").json()["jpeg"] is None and listeners == before
     assert "private-frame" not in client.get(path + "/events").text
+
+
+@pytest.mark.runtime_db
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("consent", ["late", "renewed", "continuous"])
+def test_record_consent_must_cover_the_whole_calendar_read(
+    postgres, proxy, engine, api, queued, consent
+):
+    with shared_client(proxy) as client:
+        me = issue(client, uuid4().hex)
+        login(client, me)
+        storage = client.app_state["storage"]
+        owner = scope_for("session", me["developer"])
+        item = AgendaWrite(title="합성 회의", deadline="2034-04-15T16:45:00Z")
+        client.portal.call(Agenda(storage.store, owner).put, uuid4(), item)
+
+        def decide(agreed):
+            reply = client.put("/runs/record-consent", headers=SESSION, json={"agreed": agreed})
+            assert reply.raise_for_status().json()["agreed"] is agreed
+
+        if consent != "late":
+            decide(True)
+        body = tools("2034-04-16 내 일정 알려줘")
+        if queued:
+            body["runtime"] = "7a"
+        path, answer = clarify(client, api[1], body, SESSION)
+        if consent == "renewed":
+            decide(False)
+        if consent != "continuous":
+            decide(True)
+        assert client.post(path + "/answer", json=answer, headers=SESSION).status_code == 200
+        view = wait_for_run(client, path, "completed", timeout=10)
+        assert "합성 회의" in view["message"]
+        run_id = UUID(view["run_id"])
+        rows = client.portal.call(record_rows, storage, run_id)
+        if consent == "continuous":
+            assert rows[0]["kind"] == "request" and rows[-1]["kind"] == "end"
+            assert rows[-1]["data"]["message"] == view["message"]
+        else:
+            assert rows == []
+        decide(False)
+        assert client.portal.call(record_rows, storage, run_id) == []
 
 
 @pytest.mark.runtime_db
