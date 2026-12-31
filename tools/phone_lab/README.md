@@ -23,6 +23,36 @@
 
 4. 서버 터미널에서 `Ctrl-C`를 누르면 서버가 종료되고 임시 DB, 키 파일과 첨부한 파일이 지워져요. `adb reverse --remove tcp:18081`로 연결도 해제하세요.
 
+[Android 테스트 가게의 상세 보기 한 번](../../docs/mobile-use-v2.md#테스트-가게로-한-번-비교하기)은 `--mobile-detail`을 사용합니다. `--scripted`와 함께 쓸 수 없으며 실제 OpenAI 모델 비용이 듭니다.
+
+## 실제 앱에서 한 실행을 대조하기
+
+실제 앱의 화면 글이 OpenAI로 전송되고 비용이 들어요. 기기 소유자에게 앱, 전송, 비용을 먼저 승인받으세요. `OPENAI_API_KEY`가 필요해요.
+
+```sh
+uv run --locked python -m tools.phone_lab up --state "$HOME/.local/state/hearts/mobile-trace" \
+  --budget-usd 0.20 --trace '새우버거,Shrimp Burger,Add to cart,장바구니'
+```
+
+`--budget-usd`에는 승인받은 한국 날짜별 상한을 넣어요. 같은 `--state`를 계속 써야 하루 사용액이 이어져요.
+
+1. `curl http://127.0.0.1:18081/health`가 `ok`를 돌려줄 때까지 기다려요. 키 파일 경로가 먼저 출력되고 몇 초 뒤에 서버가 열려요.
+2. 서버를 다시 켜면 앱의 키가 만료돼요. QA 앱을 앞으로 가져온 뒤 로그인 화면이 나오면 **Google로 계속하기**를 다시 눌러요.
+3. [`chat-draft.sh`](https://github.com/Hearts-Team/hearts-client/blob/feature/mobile-use-v2/android/qa-tools/chat-draft.sh)로 요청을 입력해요. QA 채팅을 앞에 두고 `ADB=<adb 경로> bash chat-draft.sh "<요청 문장>"`을 실행하면 입력만 해요. `javac`(JDK 17)와 Android SDK가 필요해요. **보내기**는 직접 눌러요. 확인 창의 앱, 목표, 수량을 대조하고 탐색을 시작해요. 그 뒤에는 기기를 만지지 않아요.
+4. 출력은 한 줄에 사건 하나예요. `input`, `choice`, `llm`은 `call`이 같으면 같은 판단이에요. `rejected`와 `command`에는 `call`이 없고 바로 앞 `choice`의 결과예요. 분류(`route`)의 `run`은 탐색의 `run`과 다르고 `start`에는 `run`이 없어요. 요청을 한 번에 하나만 보내고 `route`, `start`, 첫 `observe` 순서로 이으세요. `start`의 `goal_from_route`가 참이면 바로 앞 분류의 목표예요.
+
+| `stage` | 볼 것 |
+| --- | --- |
+| `route`, `start` | 요청 분류, 목표가 원문과 같은지, 담을 수량 |
+| `observe` | 기기가 보낸 항목 수, 직전 명령의 결과(`receipt`)와 같은 명령인지(`receipt_matches`), 화면이 바뀌었는지(`page`). `rev`는 이 실행의 화면 순번 |
+| `input` | 실제 전송한 값. `same_text`는 기기의 글과 같은지, `actions_removed`는 서버가 동작을 뺀 항목, `app_guide`는 전달된 안내, `retry`는 거절 뒤 다시 물은 요청 |
+| `choice`, `rejected`, `command` | 모델의 선택, 거절 이유, 기기로 보낸 명령. `label`, `context`, `message`에는 지정한 낱말만 나옴 |
+| `end` | 끝낸 쪽(`model` 또는 `server`)과 이유, 명령 수, 시간 |
+
+`same_text`는 기기가 읽은 글과 전송한 글의 비교예요. 실제 화면과 같은지는 기기 화면으로 확인하세요. `words`는 지정한 낱말이 있는 항목 번호예요. `10c`는 주변 글에만 있다는 뜻이고 `-`가 붙으면 누를 수 없어요.
+
+앱 안내 하나의 효과는 `--compare-guide product/add`를 더해 비교해요. 실행마다 그 안내를 뺀 A와 넣은 B가 번갈아 나와요. 서버를 다시 켜면 A부터 시작해요. `start`의 `arm`과 `input`의 `app_guide`를 확인하세요. ID를 잘못 적어도 오류가 나지 않고 A와 B가 같아져요. 출력에 `completed`가 있어도 성공은 기기 화면으로 판정해요.
+
 ## 제안함 실험
 
 시험용 정보만 사용하세요. `--scripted`에서는 상점, 결제사, 택배사, 전화, 예약처와 모델이 모두 로컬에서 동작해요. 모델을 실제로 쓰려면 `--scripted`를 빼고 `--state`에 본인만 접근하는 디렉터리를 지정하세요. 합성 사진과 대화가 OpenAI에 전송돼요. `--budget-usd`는 한국 날짜별 예산이며 기본값은 0.70달러예요. 같은 디렉터리를 쓰면 재시작해도 예산 파일이 남아요. 실제 네이버 계정, 결제 수단, 환자 정보는 입력하지 마세요.
