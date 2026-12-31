@@ -9,6 +9,7 @@ const readLoop = $("#readLoop");
 const defaultLoop = $("#defaultLoop");
 const sseTransport = $("#sseTransport");
 const wsTransport = $("#wsTransport");
+const commandTransport = $("#commandTransport");
 const transportNotice = $("#transportNotice");
 const originalPlaceholder = input.placeholder;
 const intro = $("#welcome p");
@@ -125,6 +126,8 @@ function updateControls() {
   send.disabled = busy ? !current?.path : phoneActive || !input.value.trim();
   $("#modeNote").textContent = mode.value === "mock" ? "오프라인" : selectedModel() || "설정 필요";
   $("#openaiKey").hidden = !config || config.shared || mode.value !== "openai";
+  commandTransport.disabled = wsTransport.disabled;
+  if (busy && current?.commands && !current.commandsReady) send.disabled = true;
   $("#openaiKey").disabled = busy;
   $("#openaiKey").textContent = config?.openai_model ? "OpenAI 키 변경" : "OpenAI 키 입력";
 }
@@ -524,7 +527,7 @@ const previousRun = storedId(savedRun) || storedId(savedRun, true);
 function rememberRun(run, waiting = false) {
   try {
     sessionStorage.setItem(savedRun, run.id);
-    if (run.webSocket) sessionStorage.setItem(savedTransport, "7b");
+    if (run.webSocket) sessionStorage.setItem(savedTransport, run.commands ? "7b-commands" : "7b");
     else sessionStorage.removeItem(savedTransport);
     if (waiting) localStorage.setItem(savedRun, run.id);
   } catch { /* 저장소를 사용할 수 없어도 이미 접수한 실행을 계속 구독한다. */ }
@@ -690,6 +693,10 @@ function showQuestion(run, view) {
     sync();
     note.textContent = "답변을 보내고 있어요…";
     try {
+      if (run.commands) {
+        await run.stream.command("answer", body);
+        return check();
+      }
       received(await api(run.path + "/answer", {
         method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body),
       }));
@@ -750,7 +757,8 @@ function showApproval(run, approval) {
   }
   const note = append(card, "small", "");
   const buttons = append(card, "div", "", "phone-actions");
-  const approve = append(buttons, "button", preview.approve_label, "outline dial");
+  const approveLabel = run.commands && editor ? "수정 내용 승인 · " + preview.approve_label : preview.approve_label;
+  const approve = append(buttons, "button", approveLabel, "outline dial");
   const decline = append(buttons, "button", preview.reject_label, "outline");
   const settle = (text, approved) => {
     run.pendingCard = null;
@@ -783,7 +791,10 @@ function showApproval(run, approval) {
         if (view.status === "waiting_approval" && next) showApproval(run, next);
         return;
       }
-      if (next.status !== "pending") return run.settleApproval(next);
+      if (next.status !== "pending") {
+        if (run.commands) setStatus(view.status);
+        return run.settleApproval(next);
+      }
       note.textContent = "아직 처리되지 않았습니다. 내용을 다시 확인해 주세요.";
       editor?.disable(false);
       approve.disabled = decline.disabled = false;
@@ -801,6 +812,14 @@ function showApproval(run, approval) {
     editor?.disable(true);
     approve.disabled = decline.disabled = true;
     try {
+      if (run.commands) {
+        const edit = approved && body.edits && Object.keys(body.edits).length;
+        const intent = edit ? "approve_with_edits" : approved ? "approve" : "reject";
+        await run.stream.command("decision", {
+          approval_id:body.approval_id, intent, edits:edit ? body.edits : undefined,
+        });
+        return checkDecision();
+      }
       const next = await api(run.path + "/decision", {
         method:"POST", headers:{"Content-Type":"application/json"},
         body:JSON.stringify(body),
@@ -1067,7 +1086,11 @@ function showLiveView(run, view) {
   if (view.approval) showApproval(run, view.approval);
 }
 
-// 7b는 실행의 변경만 알린다. 카드와 추적은 같은 실행의 최신 공개 화면에서 함께 읽는다.
+commandTransport.onchange = () => {
+  transportNotice.textContent = "실행은 HTTP로 시작하고 답변·승인·거절·취소는 WebSocket으로 보냅니다.";
+};
+
+// 구독 알림과 명령 접수에는 본문이 없다. 카드와 추적은 같은 실행의 공개 화면에서 읽는다.
 function subscribeWebSocket(run) {
   const protocol = "hearts.v1";
   const scheme = location.protocol === "https:" ? "wss://" : "ws://";
@@ -1075,10 +1098,14 @@ function subscribeWebSocket(run) {
   const {signal} = controller;
   let socket, timer, subscription;
   let sequence = -1, revision = 0, loading = false, ended = false;
+  let negotiating = false, appliedRevision = 0;
+  const pending = new Map();
   const stream = {
+    command,
     close() {
       clearTimeout(timer);
       controller.abort();
+      for (const receipt of pending.values()) receipt("unknown_outcome");
       socket?.close();
     },
   };
@@ -1088,8 +1115,11 @@ function subscribeWebSocket(run) {
     if (!active()) return;
     if (run.confirmed) return finish(run, run.confirmed);
     stream.close();
+    const connecting = run.commands && !run.commandsReady;
     run.webSocket = false;
+    run.commands = false;
     sseTransport.checked = true;
+    if (connecting) updateControls();
     rememberRun(run);
     transportNotice.textContent = "WebSocket 연결에 문제가 있어 같은 실행을 SSE로 이어봅니다.";
     replaySse(run);
@@ -1097,12 +1127,44 @@ function subscribeWebSocket(run) {
   const sendFrame = message => socket.send(JSON.stringify({...subscription, ...message}));
   const validStatus = status => typeof status === "string" && status !== "idle" && Object.hasOwn(statusText, status);
 
+  // 접수 결과를 잃어도 같은 명령을 다시 보내지 않는다. 본문 없이 한 번만 확인한다.
+  function command(action, data) {
+    return new Promise((resolve, reject) => {
+      const command_id = crypto.randomUUID?.() ?? randomUuidFallback();
+      let deadline;
+      const receipt = code => {
+        clearTimeout(deadline);
+        pending.delete(command_id);
+        if (!code) return resolve();
+        const status = code === "busy" ? 429 : code === "invalid_input" ? 422 : code === "conflict" ? 409 : 503;
+        const message = status === 429 ? "실행이 많습니다. 잠시 후 다시 시도하세요." : "입력 내용을 확인해 주세요.";
+        reject(Object.assign(new Error(message), {status}));
+      };
+      if (!active() || !appliedRevision || ended) return receipt("unknown_outcome");
+      pending.set(command_id, receipt);
+      deadline = setTimeout(() => {
+        try {
+          sendFrame({type:"command.status", command_id});
+          deadline = setTimeout(fallback, 10000);
+        } catch {
+          fallback();
+        }
+      }, 10000);
+      try {
+        sendFrame({type:"command", command_id, action, data, expected_revision:appliedRevision});
+      } catch {
+        fallback();
+      }
+    });
+  }
+
   // WS 순번은 적용 확인에만 쓴다. 추적 번호는 별도이며 한 번의 조회로 여러 알림을 처리할 수 있다.
   async function refresh() {
     loading = true;
     try {
       while (active()) {
         const seq = sequence;
+        const displayedRevision = revision;
         const version = run.viewVersion;
         const after = lastSequence(run);
         timer = setTimeout(fallback, 10000);
@@ -1127,6 +1189,11 @@ function subscribeWebSocket(run) {
           showLiveView(run, view);
         }
         sendFrame({type:"applied", seq});
+        appliedRevision = displayedRevision;
+        if (run.commands && !run.commandsReady) {
+          run.commandsReady = true;
+          updateControls();
+        }
         if (seq === sequence) break;
       }
     } catch {
@@ -1144,10 +1211,33 @@ function subscribeWebSocket(run) {
         if (socket.protocol !== protocol || frame.type !== "hello") return fallback();
         const sub_id = crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join("-");
         subscription = {run_id:run.id, sub_id};
+        if (run.commands) {
+          if (frame.feature_negotiation !== true || !Array.isArray(frame.features) ||
+              !frame.features.includes("playground.timeline")) return fallback();
+          negotiating = true;
+          return socket.send(JSON.stringify({type:"client.features", features:["playground.commands"]}));
+        }
         return sendFrame({type:"subscribe"});
       }
-      if (ended || frame.run_id !== run.id || frame.sub_id !== subscription.sub_id ||
-          !Number.isSafeInteger(frame.revision) || frame.revision < 1 || frame.revision < revision) {
+      if (negotiating) {
+        if (frame.type !== "features.accepted" || !Array.isArray(frame.features) ||
+            !frame.features.includes("playground.commands") ||
+            typeof frame.features_id !== "string" || !frame.features_id.trim()) return fallback();
+        negotiating = false;
+        return sendFrame({type:"subscribe", features_id:frame.features_id});
+      }
+      if (frame.run_id !== run.id || frame.sub_id !== subscription.sub_id) return fallback();
+      if (run.commands && (frame.type === "ack" || frame.type === "error")) {
+        if (typeof frame.command_id !== "string" || !frame.command_id || sequence < 0) return fallback();
+        const receipt = pending.get(frame.command_id);
+        // 상태 조회와 원 응답이 교차하면 처음 받은 결과만 처리한다.
+        if (!receipt) return;
+        if (frame.type === "ack" && ["accepted", "already_ended"].includes(frame.status)) return receipt();
+        if (frame.type === "error" && frame.retryable === false && frame.code) return receipt(frame.code);
+        return fallback();
+      }
+      if (ended || !Number.isSafeInteger(frame.revision) || frame.revision < 1 ||
+          frame.revision < revision || (run.commands && frame.revision !== 1)) {
         return fallback();
       }
       if (sequence < 0) {
@@ -1296,6 +1386,8 @@ function beginRun(message) {
     overview, viewVersion:0, waitVersion:0, answered:new Set(),
     answer, mode:mode.value, rows:new Map(), events:[], retries:0, approvals:new Set(), calls:new Set(),
   };
+  run.commands = commandTransport.checked;
+  run.webSocket ||= run.commands;
   current = run;
   input.value = "";
   input.style.height = "";
@@ -1310,7 +1402,8 @@ function attachRun(run, state) {
   // 이전 접수의 최종 결과가 이미 왔다면 재조회 실패로 그 결과를 잃지 않는다.
   if (!activeStatuses.includes(state.status)) return finish(run, state);
   rememberRun(run, state.status !== "running");
-  showLiveView(run, state);
+  // 양방향은 현재 구독의 화면을 받은 뒤에만 명령을 보낼 수 있다.
+  if (!run.commands) showLiveView(run, state);
   updateControls();
   if (run.webSocket) subscribeWebSocket(run);
   else subscribe(run);
@@ -1319,6 +1412,10 @@ function attachRun(run, state) {
 // HTTP 개발 환경에서도 Gateway 요청에는 재접수를 구분할 UUID가 필요하다.
 function gatewayRequestId() {
   if (crypto.randomUUID) return crypto.randomUUID();
+  return randomUuidFallback();
+}
+
+function randomUuidFallback() {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   bytes[6] = (bytes[6] & 0x0f) | 0x40;
   bytes[8] = (bytes[8] & 0x3f) | 0x80;
@@ -1367,7 +1464,19 @@ form.onsubmit = async event => {
   if (!run.path || send.disabled || run.confirmed) return;
   send.disabled = true;
   try {
-    const result = await api(run.path + "/cancel", {method:"POST"});
+    let result;
+    if (run.commands) {
+      try {
+        await run.stream.command("cancel", {});
+      } catch (err) {
+        if (err.status !== 503 && err.status !== 409) throw err;
+      }
+      if (current !== run || !busy || run.confirmed) return;
+      result = await api(run.path);
+      if (activeStatuses.includes(result.status)) throw Object.assign(new Error(), {status:503});
+    } else {
+      result = await api(run.path + "/cancel", {method:"POST"});
+    }
     // 구독으로 마지막 취소 이벤트까지 받은 다음 화면을 마무리한다.
     if (run.webSocket || run.stream.readyState !== EventSource.OPEN) confirmEnd(run, result);
   } catch (err) {
@@ -2494,8 +2603,10 @@ async function restoreRun(id) {
   llmGateway.value = state.llm_gateway ?? "";
   (state.agent_loop === "7c" ? readLoop : defaultLoop).checked = true;
   // 새로고침 전에 끝난 실행은 기존처럼 구독하지 않고 결과와 진행 중인 통화를 바로 복구한다.
-  if (activeStatuses.includes(state.status) && storedId(savedRun) === id && storedId(savedTransport) === "7b") {
-    wsTransport.checked = true;
+  if (activeStatuses.includes(state.status) && storedId(savedRun) === id) {
+    const transport = storedId(savedTransport);
+    if (transport === "7b") wsTransport.checked = true;
+    if (transport === "7b-commands") commandTransport.checked = true;
   }
   showLoop();
   attachRun(beginRun(), state);

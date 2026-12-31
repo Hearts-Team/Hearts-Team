@@ -56,7 +56,8 @@ def playground_url(monkeypatch):
 
 
 @pytest.mark.parametrize("start_path", ["/runs", "/runs/read"])
-def test_websocket_mock_question_to_result(browser, playground_url, start_path):
+@pytest.mark.parametrize("commands", [False, True])
+def test_websocket_mock_question_to_result(browser, playground_url, start_path, commands):
     from playwright.sync_api import expect
 
     sockets, sent, received, requests, errors = [], [], [], [], []
@@ -77,7 +78,8 @@ def test_websocket_mock_question_to_result(browser, playground_url, start_path):
         page.locator("#mode").select_option("mock")
         if start_path == "/runs/read":
             page.locator("#readLoop").check()
-        page.locator("#wsTransport").check()
+        transport = page.locator("#commandTransport" if commands else "#wsTransport")
+        transport.check()
         page.locator("#question").fill("일정 알려줘")
         with page.expect_response(
             lambda res: urlsplit(res.url).path.endswith("/timeline")
@@ -92,11 +94,24 @@ def test_websocket_mock_question_to_result(browser, playground_url, start_path):
         expect(page.locator(".answer")).to_contain_text("오전 10시 팀 회의")
         expect(page.locator(".answer-usage")).to_have_count(1)
         expect(page.locator("#steps li.completed").first).to_be_visible()
-        expect(page.locator("#wsTransport")).to_be_checked()
+        expect(transport).to_be_checked()
         expect(page.locator("#transportNotice")).to_be_empty()
 
     assert not errors
     assert sockets == [playground_url.replace("http:", "ws:") + "/runs/ws"]
+    if commands:
+        assert [f["type"] for f in received[:3]] == ["hello", "features.accepted", "sync"]
+        assert sent[0] == {"type": "client.features", "features": ["playground.commands"]}
+        assert sent[1]["features_id"] == received[1]["features_id"]
+        (answer,) = [f for f in sent if f["type"] == "command"]
+        assert answer["action"] == "answer" and answer["expected_revision"] == 1
+        assert set(answer["data"]) == {"option_id", "question_id"}
+        (ack,) = [f for f in received if f["type"] == "ack"]
+        assert ack["command_id"] == answer["command_id"] and ack["status"] == "accepted"
+        assert ack["run_id"] == answer["run_id"] == sent[1]["run_id"]
+        assert ack["sub_id"] == answer["sub_id"] == sent[1]["sub_id"]
+        sent.remove(answer)
+        del sent[0], received[1]
     assert [f["type"] for f in received[:2]] == ["hello", "sync"]
     assert any(f["type"] == "event" for f in received)
     assert sent[0]["type"] == "subscribe"
@@ -107,6 +122,7 @@ def test_websocket_mock_question_to_result(browser, playground_url, start_path):
         (frame["run_id"], frame["sub_id"]) == (sent[0]["run_id"], sent[0]["sub_id"])
         for frame in received[1:] + sent[1:]
     )
-    assert [path for method, path in requests if method == "POST"] == [start_path, run + "/answer"]
+    posts = [start_path] if commands else [start_path, run + "/answer"]
+    assert [path for method, path in requests if method == "POST"] == posts
     assert requests.count(("GET", run + "/timeline")) >= 2
     assert not any(path.endswith("/events") for _, path in requests)

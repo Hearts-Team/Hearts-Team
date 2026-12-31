@@ -1,8 +1,8 @@
-"""기존 Playground 실행 하나의 변경만 알린다. 실행·답변·결정·취소는 원 HTTP 경로가 담당한다."""
+"""한 연결에서 한 웹 실행을 구독한다. 명령은 기능을 합의한 연결에서만 받는다."""
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from contextlib import AbstractContextManager, suppress
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -13,6 +13,8 @@ from app.runtime.router import CurrentRun
 from app.runtime.runs import Run, RunView
 
 from . import PROTOCOL, InvalidMessage
+from .commands import Answer, Cancel, Decision
+from .control import FEATURE, REVISION, CommandBook
 from .events import (
     AgentEvent,
     ApprovalEvent,
@@ -25,13 +27,23 @@ from .events import (
     Sync,
     View,
 )
-from .messages import Applied, Error, Hello, Subscribe, Unsubscribe
+from .messages import (
+    AcceptedFeatures,
+    Applied,
+    ClientFeatures,
+    CommandStatus,
+    Error,
+    Hello,
+    Subscribe,
+    Unsubscribe,
+)
 from .transport import TransportClosed, WebSocketTransport
 
 WINDOW = 64
 RECHECK = 15
 APPLY_TIMEOUT = 30
 type CheckAccess = Callable[[], Awaitable[bool]]
+type CommandAccess = Callable[[], AbstractContextManager]
 
 
 class Timeline(BaseModel):
@@ -70,7 +82,8 @@ async def timeline(run: CurrentRun, after: int = Query(0, ge=0)) -> Timeline:
 
 
 def _update(run: Run, view: RunView, sub: Subscribe, seq: int):
-    fields = dict(type="event", run_id=sub.run_id, sub_id=sub.sub_id, seq=seq, revision=seq + 1)
+    revision = REVISION if sub.features_id else seq + 1
+    fields = dict(type="event", run_id=sub.run_id, sub_id=sub.sub_id, seq=seq, revision=revision)
     status = view.status.value
     if run.result is not None:
         return ResultEvent(
@@ -124,16 +137,25 @@ async def _authorized(socket: WebSocket, run: Run, allowed: CheckAccess) -> bool
 
 
 async def _watch(
-    socket: WebSocket, transport: WebSocketTransport, allowed: CheckAccess, sub: Subscribe
+    socket: WebSocket,
+    transport: WebSocketTransport,
+    allowed: CheckAccess,
+    sub: Subscribe,
+    commands: CommandBook,
+    access: CommandAccess,
 ):
     run = socket.state.runs.get(UUID(sub.run_id))
     if run is None or run.task.scope != socket.state.scope or not _eligible(run):
         raise HTTPException(404)
+
+    async def authorized():
+        return await _authorized(socket, run, allowed)
+
     # 한 연결에 한 화면만 연다. 이전 연결의 순번이나 SSE 위치를 재사용하지 않는다.
     sent = applied = 0
     clock = asyncio.get_running_loop().time
     with run.changed.watch() as dirty:
-        if not await _authorized(socket, run, allowed):
+        if not await authorized():
             raise HTTPException(404)
         dirty.clear()
         view = run.view()
@@ -161,7 +183,7 @@ async def _watch(
                     raise TimeoutError
                 publish = not terminal and sent - applied < WINDOW and dirty.is_set()
                 if publish or clock() >= recheck:
-                    if not await _authorized(socket, run, allowed):
+                    if not await authorized():
                         return
                     recheck = clock() + RECHECK
                 if publish:
@@ -190,6 +212,22 @@ async def _watch(
                 if incoming not in done:
                     continue
                 data = incoming.result()
+                if sub.features_id and isinstance(data, (Answer, Decision, Cancel, CommandStatus)):
+                    if data.run_id != sub.run_id or data.sub_id != sub.sub_id:
+                        raise InvalidMessage("invalid_subscription")
+                    # 계정 삭제와 경합하지 않는다. 권한 확인과 실제 실행 사이에도
+                    # 저장 대기가 있으므로, 명령 처리기에서 전달 직전에 다시 검사한다.
+                    with access():
+                        if not await authorized():
+                            return
+                        reply = await commands.reply(
+                            socket.state.storage.store, run, data, authorized
+                        )
+                        if reply is None or not await authorized():
+                            return
+                    await transport.send(reply)
+                    incoming = asyncio.create_task(transport.receive())
+                    continue
                 if (
                     not isinstance(data, (Applied, Unsubscribe))
                     or data.run_id != sub.run_id
@@ -217,7 +255,9 @@ async def _watch(
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def follow_run(socket: WebSocket, allowed: CheckAccess) -> None:
+async def follow_run(
+    socket: WebSocket, allowed: CheckAccess, commands: CommandBook, access: CommandAccess
+) -> None:
     await socket.accept(subprotocol=PROTOCOL)
     transport = WebSocketTransport(socket, max_receive_bytes=4096)
     try:
@@ -226,14 +266,29 @@ async def follow_run(socket: WebSocket, allowed: CheckAccess) -> None:
                 type="hello",
                 connection_id=str(uuid4()),
                 features=["playground.timeline"],
+                feature_negotiation=True,
                 limits={"subscriptions": 1, "unapplied_per_run": WINDOW},
             )
         )
+        grant = None
         async with asyncio.timeout(10):
             sub = await transport.receive()
-        if not isinstance(sub, Subscribe) or sub.features_id is not None or len(sub.sub_id) > 80:
+            if isinstance(sub, ClientFeatures):
+                if sub.features != [FEATURE] or not await allowed():
+                    raise InvalidMessage("unsupported_features")
+                grant = str(uuid4())
+                await transport.send(
+                    AcceptedFeatures(
+                        type="features.accepted", features=[FEATURE], features_id=grant
+                    )
+                )
+                sub = await transport.receive()
+        if not isinstance(sub, Subscribe) or sub.features_id != grant or len(sub.sub_id) > 80:
             raise InvalidMessage("expected_subscription")
-        await _watch(socket, transport, allowed, sub)
+        if grant:
+            # 수정 후 승인에는 공개 입력 16개(각 최대 4,000자)가 들어갈 수 있다.
+            transport.set_receive_limit(512 * 1024)
+        await _watch(socket, transport, allowed, sub, commands, access)
     except (InvalidMessage, HTTPException, SQLAlchemyError):
         with suppress(TransportClosed):
             await transport.send(

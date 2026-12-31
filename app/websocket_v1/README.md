@@ -1,6 +1,6 @@
 # hearts.v1 메시지 검증
 
-앱과 서버가 주고받는 WebSocket 텍스트 한 건을 연결 없이 검사한다. [Playground 7b](../../docs/interfaces.md#playground에서-실시간-수신-고르기)는 이 규격 중 실행 구독만 지원한다. 나머지 메시지는 개발용 예시로, HTTP·SSE 경로와 앱은 그대로 동작한다.
+앱과 서버가 주고받는 WebSocket 텍스트 한 건을 연결 없이 검사한다. [Playground 7b](../../docs/interfaces.md#playground에서-실시간-수신-고르기)는 이 규격 중 실행 구독과 선택한 양방향 명령을 지원한다. 나머지 메시지는 개발용 예시로, HTTP·SSE 경로와 앱은 그대로 동작한다.
 
 ## 앱 연동에 쓰는 파일
 
@@ -43,8 +43,16 @@ wire = encode_message(notice, sender="server")
 [MessageTransport](transport.py)는 한 연결에서 `receive()`, `send(message)`, `close()`를 제공한다. 연결을 수락한 쪽에서 인증을 마친 FastAPI 또는 Starlette 소켓마다 `WebSocketTransport(socket)` 하나를 생성한다. 이후 같은 소켓의 입출력은 이 객체를 통해서만 처리한다. [Playground 연결](playground.py)은 `/runs/ws`에서 `hearts.v1` 하위 프로토콜만 수락한다.
 
 - 첫 메시지 `hello`의 기능은 `playground.timeline`이다. 10초 안에 `subscribe` 하나를 받고 새 `view_id`와 `through=0`인 현재 상태를 준다. 이전 위치가 있어도 새 화면부터 시작한다.
-- 알림은 해당 실행의 `agent`, `clarification`, `approval`, `result` 중 하나다. 한 화면에 아직 반영하지 않은 알림이 64개면 발송을 멈춘다. 30초 안에 반영 순번이 진전하지 않으면 연결을 닫는다. `unsubscribe`도 구독만 종료한다. 명령과 미디어는 받지 않는다.
-- 연결 한도는 소유자별 8개, 프로세스 전체 128개다. 수신 텍스트는 메시지당 UTF-8 4 KiB까지 처리한다. 이 한도는 ASGI가 조립한 메시지에 적용된다.
+- 알림은 해당 실행의 `agent`, `clarification`, `approval`, `result` 중 하나다. 한 화면에 아직 반영하지 않은 알림이 64개면 발송을 멈춘다. 30초 안에 반영 순번이 진전하지 않으면 연결을 닫는다. `unsubscribe`도 구독만 종료한다. 기본 구독에서는 명령과 미디어를 받지 않는다.
+- 연결 한도는 소유자별 8개, 프로세스 전체 128개다. 수신 텍스트는 메시지당 UTF-8 4 KiB, 양방향 협상과 구독이 끝난 뒤에는 수정 입력을 위해 512 KiB까지 처리한다. 이 한도는 ASGI가 조립한 메시지에 적용된다.
+
+### 양방향을 선택한 연결
+
+1. `hello.feature_negotiation`이 참이면 `client.features`의 `features`에 `["playground.commands"]`를 보낸다. `features.accepted`에서 받은 `features_id`로 같은 연결에서 구독한다. 협상과 구독을 합쳐 10초까지 기다린다.
+2. 동기화 후 `command`로 `answer`, `decision`, `cancel`만 받는다. [웹 명령 처리](control.py)에서 목표 버전과 대기 ID를 확인한다. `approve`, `approve_with_edits`, `reject`를 구분한다. 단순 수정, 목표 변경, 비용 대기 해제, 음성과 브라우저 조작은 지원하지 않는다.
+3. `command.status`는 같은 소유자·실행의 원래 `command_id`만 조회한다. 같은 ID의 처리는 직렬화하고 판정이 불명확하면 재개하지 않는다. DB를 쓰면 처리 전 ID 선점과 처리 후 결과 기록 사이에 서버가 중단돼도 미확정으로 남긴다. [보관과 삭제](../../docs/privacy.md#실행-이어보기)를 따른다. 서버 기동 중 한 실행에서 명령 ID 128건까지 대조하고 취소 한 자리를 추가로 둔다.
+
+### 전송 계층 사용 예시
 
 ```python
 from app.websocket_v1.transport import WebSocketTransport

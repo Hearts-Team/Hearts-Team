@@ -6,7 +6,7 @@ import re
 import secrets
 from collections import Counter
 from collections.abc import Callable
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from functools import cache
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -89,6 +89,7 @@ from app.runtime.router import (
     start_read,
 )
 from app.websocket_v1 import PROTOCOL
+from app.websocket_v1.control import CommandBook
 from app.websocket_v1.playground import follow_run, timeline
 
 WEB = Path(__file__).with_name("web")
@@ -526,7 +527,7 @@ def install_playground(
                     stack.callback(watching.cancel)
                 # 저장소와 사용량 원장을 닫기 전에 진행 중인 확인을 멈춘다.
                 stack.push_async_callback(proposals.close)
-                state = {**state, "memory_proposals": proposals}
+                state = {**state, "memory_proposals": proposals, "ws_commands": CommandBook()}
                 state["operations"] = state["booking"].operations if state["booking"] else None
                 if state["booking"] and not getattr(app.state, "journey_lab", None):
                     if binding := Partner.configured():
@@ -624,10 +625,14 @@ def install_playground(
             with accounts.enter(identity[1], False):
                 return await session_user(socket, key_id) == identity[1]
 
+        def command_access():
+            # HTTP와 같이 명령 처리와 계정 삭제가 겹치지 않게 한다. 구독 중에는 점유하지 않는다.
+            return accounts.enter(identity[1], False) if key_id is not None else nullcontext()
+
         sockets[scope] += 1
         try:
             socket.state.scope = scope
-            await follow_run(socket, allowed)
+            await follow_run(socket, allowed, socket.state.ws_commands, command_access)
         finally:
             sockets[scope] -= 1
             if not sockets[scope]:

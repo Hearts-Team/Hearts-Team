@@ -536,7 +536,17 @@ Hearts 자체 할 일을 [서버 DB](../app/integration/widget_store.py)에 저�
 
 ### Playground에서 실시간 수신 고르기
 
-기본값은 SSE입니다. 실행 전에 **7b · WebSocket**을 선택하면 기존 Agent Loop와 7c 모두 같은 방식으로 구독합니다. 시작·답변·승인·취소는 기존 HTTP 경로로 한 번씩 보냅니다. 수신 방식을 바꿔도 대화나 모델은 바뀌지 않습니다.
+Playground의 **전송 방식**은 기존 Agent Loop와 7c, Gateway 선택과 독립적입니다. 새 실행은 세 방식 모두 기존 HTTP 경로로 한 번만 만듭니다.
+
+| 선택 | 상태 변경 수신 | 질문 답변·승인·수정 후 승인·거절·실행 취소 |
+| --- | --- | --- |
+| SSE (기본) | SSE | HTTP |
+| 7b · WebSocket | WebSocket | HTTP |
+| 7b · 양방향 | WebSocket | 기능 협상과 동기화를 마친 같은 WebSocket |
+
+양방향에서 서버가 `playground.commands`를 수락하면 해당 연결의 `features_id`를 구독에 넣습니다. 서버는 원 실행의 대기 대상·기한·수정 가능 항목과 저장 결과를 HTTP와 같은 처리기로 확인합니다. 수정 제안(`edit`)은 실행하지 않습니다. 사용자가 수정 후 승인하면 `approve_with_edits`를 보냅니다. 명령은 실행·구독·명령 ID와 목표 버전(`expected_revision=1`)을 포함합니다. 이 모드에서는 목표를 바꾸지 않으므로 알림 순번이 늘어도 버전은 그대로입니다.
+
+`ack`는 명령 접수 또는 이미 종료된 실행의 취소를 확인합니다. 실행 결과는 같은 화면에서 따로 확인합니다. 10초 동안 응답을 받지 못하면 원 명령 ID로 `command.status`를 한 번만 보내고, 10초 더 지나도 확인되지 않으면 같은 실행의 SSE로 전환합니다. 같은 ID로 내용을 바꾸면 충돌로 거절합니다. 서버 재시작 후에는 복원 가능한 실행에서 [접수 기록](privacy.md#실행-이어보기)만 조회할 수 있습니다. 판정 근거가 없으면 `unknown_outcome`을 돌려주며 자동으로 다시 제출하지 않습니다.
 
 - 웹 전용 `/runs/ws`에서 [hearts.v1](../app/websocket_v1/README.md)로 연결합니다. `hello` 뒤에 실행 ID와 구독 ID로 `subscribe`하면 새 화면의 현재 상태(`sync`)를 받고, 이후 `event`로 변경을 알립니다. 여러 변경이 알림 하나에 합쳐질 수 있습니다.
 - 알림을 받으면 같은 소유자의 `GET /runs/{run_id}/timeline?after=0`에서 현재 화면과 공개 추적을 함께 읽습니다. 이후 `after`에는 마지막으로 표시한 AgentEvent의 `sequence`를 넣습니다. 화면을 갱신한 뒤 보내는 `applied.seq`는 구독 안의 알림 번호입니다. 두 번호 모두 SSE의 `Last-Event-ID`와 구별합니다.
