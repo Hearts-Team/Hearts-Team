@@ -1,0 +1,31 @@
+"""서버가 필요할 때만 앱에 요청하는 현재 위치. 좌표는 저장하거나 모델에 보내지 않는다."""
+
+from typing import Self
+from uuid import UUID
+
+from pydantic import AwareDatetime, Field, model_validator
+
+from ._base import Contract
+
+
+class LocationRequest(Contract, frozen=True):
+    request_id: UUID
+    expires_at: AwareDatetime
+
+
+class LocationReply(Contract, frozen=True):
+    """위도와 경도를 함께 보낸다. 거부했거나 읽지 못했으면 둘 다 생략한다."""
+
+    request_id: UUID
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+
+    @model_validator(mode="after")
+    def check_pair(self) -> Self:
+        if (self.latitude is None) != (self.longitude is None):
+            raise ValueError("위도와 경도를 함께 보내세요.")
+        return self
+
+    @property
+    def point(self) -> tuple[float, float] | None:
+        return None if self.latitude is None else (self.latitude, self.longitude)
