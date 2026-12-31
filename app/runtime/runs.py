@@ -293,6 +293,8 @@ class RunRecord(BaseModel):
     file_revisions: dict[UUID, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
     # 요청을 받은 시각. 재시작한 뒤에도 "이번 주"를 말한 날로 계산한다. 이전 기록에는 없다.
     received_at: datetime | None = None
+    # 기기의 위치 사용 허용 여부만 저장한다. 받은 좌표는 저장하지 않는다.
+    location: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     search: web_search.SearchPreview | None = None
     # 기존 승인 대기 기록에는 표시 정보가 없다.
     previews: RunPreviews = Field(default_factory=RunPreviews)
@@ -546,6 +548,7 @@ class Run:
         previous_run_id: UUID | None = None,
         previous_visit: tuple[UUID, str] | None = None,
         chat_round: UUID | None = None,
+        location: bool = False,
     ):
         task = Task(task_id=uuid4(), scope=scope, source="user", goal=message)
         # 응답과 재조회가 모두 끊긴 시도는 모델 호출 전이다. 다시 써도 한 행만 남긴다.
@@ -554,6 +557,7 @@ class Run:
         self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
         self.read_loop = read_loop
         self.request_id = request_id
+        self.location = location
         self.files = list(files)
         self.file_revisions = dict(file_revisions or {})
         self.file_tools_pending = bool(files or any(previous_files))
@@ -645,6 +649,7 @@ class Run:
         self.venue_calendar: CalendarPlan | None = None
         self.venue_follow_up = False
         self.received_at: datetime | None = None
+        self.location = False
         self.voice_character = voice_character
         self.lookups: list[Lookup] = []
         self.approval: Approval | None = None
@@ -757,6 +762,7 @@ class Run:
         run.search = record.search
         run.approval = record.approval
         run.clarification = record.clarification
+        run.location = record.location
         run.answer = record.answer
         run.waiting = record.waiting
         run.memory_note = conversation.safe_note(record.memory_note)
@@ -1312,6 +1318,7 @@ class Run:
             events=self.events.saved,
             last_sse_id=self.events.last_sse_id,
             lookups=self.lookups,
+            location=self.location,
             search=self.search,
             trace=self.trace.snapshot() if self.trace else None,
             log_key_id=self.log_key_id,
