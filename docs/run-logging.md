@@ -139,6 +139,8 @@ uv run --locked pytest -q -m 'not runtime_db' tests/runtime/test_logging.py --lo
 3. 같은 `call_id`로 시작과 종료를 짝짓고 `parent_call_id`로 상위 호출을 찾습니다. 승인 ID는 해당 도구의 상위 ID입니다. 단계형 도구는 `plan`, `action`, `verify`와 단계 번호 `step`을 남깁니다. 다음 동작을 정하는 모델 요청의 상위는 도구가 아니라 그 `plan`입니다. 재관찰은 `tool.reopened`입니다. 브라우저의 구체적인 중단 사유는 같은 상위 ID의 [browser_use 요약](development.md#브라우저-실행과-진단)에서 확인합니다.
 4. `duration_ms`와 `error_code`로 지연·실패 지점을 확인합니다. 도구 반환과 외부 반영 여부는 각각 `status`와 `tool_outcome`으로 구분합니다. 실행 중 프로세스가 강제로 종료되면 마지막 저장 이후 순번이 반복될 수 있습니다. 복원마다 새로 발급하는 `segment_id`와 시각을 함께 보세요. 종료 로그가 없으면 결과는 미확인입니다.
 
+Android의 `decision_policy=7c`는 배정을 나타냅니다. 같은 실행의 API 진단 로그 `decision_7c.completed`는 조회 요청이나 계획을 실제로 판단한 기록이며 `decision_7c.stopped`는 연속 중복 조회를 생략한 기록입니다. 도구 실행 횟수는 `tool` 단계로 확인합니다. 전송기 교체 전에는 새 단계가 CloudWatch에서 빠질 수 있습니다.
+
 `llm` 로그의 `attempt`는 같은 모델 판단 안의 전송 순번입니다. 예를 들어 첫 전송이 일시적인 429로 끝나면 `attempt=1`, `status=throttled`와 `OPENAI_THROTTLED` 또는 `BEDROCK_THROTTLED`가 남습니다. 상위 대화와 기억 판단은 이 요청을 자동으로 다시 보내지 않습니다. OpenAI의 결제 한도는 `OPENAI_QUOTA`로 구분합니다. 두 경우 모두 조각의 임시 사용량이나 0원을 기록하지 않고 토큰과 비용을 미확인으로 둡니다.
 
 503은 `MODEL_UNAVAILABLE`입니다. [메일·예약 알림](development.md#모델-장애-후-메일-처리)과 [브라우저 행동 계획·미리보기](development.md#브라우저-실행과-진단)에서는 같은 판단의 다음 `attempt`가 없습니다. 새 화면에서 계획하면 별도 `call_id`를 씁니다. [공통 분류](../app/core/throttling.py)에 대응하는 코드가 없는 실패는 `unknown`으로 기록합니다. 제공자의 오류 원문은 저장하지 않습니다.

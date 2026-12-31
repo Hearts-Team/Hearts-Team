@@ -64,7 +64,7 @@ from app.core.throttling import failure_code
 from app.core.usage import active_usage
 from app.memory.evidence import MemoryChanged, MemoryInput
 
-from . import planner
+from . import chat_decision, planner
 from .check_approval import SavedCandidate
 from .check_execution import CheckExecution
 from .check_interrupt import (
@@ -260,6 +260,7 @@ class AgentRuntime:
         files: FileInput | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
         allow_clarification: bool = False,
+        decision_7c: bool = False,
         check_selection: CheckSelection | None = None,
         check_execution: "CheckExecution | None" = None,
         check_review: Callable[[], ReviewState] | None = None,
@@ -338,6 +339,7 @@ class AgentRuntime:
             and max_tool_calls >= 2
             and max_model_calls >= 3
         )
+        self.decision_7c = decision_7c and self.planning
         if self.planning:
             if planner.plan_task.name in self.specs:
                 raise ValueError("계획 도구 이름이 중복됩니다.")
@@ -990,6 +992,12 @@ class AgentRuntime:
             prompt = messages[0].text + planner.RULES
             if progress := planner.guidance(state):
                 prompt += "\n" + progress
+            if self.decision_7c and (
+                review := chat_decision.review(
+                    state, self.specs, trace, budget=self._followup_budget(state, trace)
+                )
+            ):
+                prompt += "\n" + review.guidance
             messages = [SystemMessage(prompt), *messages[1:]]
         if correction := state.get("choice_retry"):
             messages = [SystemMessage(f"{messages[0].text}\n{correction}"), *messages[1:]]
@@ -1419,6 +1427,10 @@ class AgentRuntime:
             update["retry_plan"] = False
         if self.planning and reply.tool_calls:
             control = planner.intercept(state, reply.tool_calls, self.specs)
+            if self.decision_7c and not control:
+                control = chat_decision.intercept(
+                    state, reply.tool_calls, self.specs, runtime.context
+                )
             if control:
                 update["messages"].extend(control.pop("messages"))
                 update.update(control)
@@ -1429,6 +1441,13 @@ class AgentRuntime:
             and planner.needs_repair(state)
             and not (self.memory and self.memory.changed)
             and self._followup_budget({**state, "model_calls": model_calls}, runtime.context)
+            and (
+                not self.decision_7c
+                or not (
+                    review := chat_decision.review(state, self.specs, runtime.context, budget=True)
+                )
+                or review.repair
+            )
         ):
             # 잘못된 완료 문장을 이력에 넣지 않는다. 시도 횟수는 복원 후에도 유지한다.
             update["messages"] = []

@@ -47,6 +47,7 @@ class Step(NamedTuple):
 STEPS = {
     "task": Step("실행 전체", "Runtime"),
     "model": Step("다음 행동 판단", "Runtime"),
+    "decision_7c": Step("채팅 조회 판단", "Runtime", internal=True),
     "checkpoint": Step("실행 상태 저장", "Runtime", failures_only=True),
     "cleanup": Step("끝난 실행 정리", "Runtime", failures_only=True),
     "activity": Step("내 활동 저장", "Runtime", failures_only=True),
