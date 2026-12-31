@@ -232,6 +232,70 @@ def test_map_lookup_failure_is_not_a_missing_place(send):
     assert json.loads(text)["not_found"] == ["없는 곳"] and outcome == ToolOutcome.FAILED
 
 
+def test_looking_again_removes_the_wrong_place(send):
+    maps = []
+    replies = [
+        found(place(name, *HERE, place_url=f"https://place.map.kakao.com/{number}"))
+        for number, name in enumerate(("가상빵집 첫째점", "가상빵집 둘째점"), 1)
+    ]
+    send.side_effect = [*replies, found()]
+    for name in ("가상빵집", "둘째 가상빵집", "셋째 가상빵집"):
+        show(name, found=maps.append)
+    again = maps[0].merged(maps[1])
+    assert [p.name for p in again.shown("둘째점이에요.").places] == ["가상빵집 둘째점"]
+    assert again.merged(maps[2]).shown("찾지 못했어요.") is None
+
+
+def test_nothing_around_a_shown_place_keeps_the_place(send):
+    maps = []
+    palace = place("가상궁", *HERE)
+    send.side_effect = [found(palace), found(palace), found()]
+    show("가상궁", found=maps.append)
+    call(None, maps.append, query="약국", near="가상궁", radius_m=500)
+    assert maps[0].merged(maps[1]) is maps[0]
+
+
+def test_one_failed_lookup_keeps_the_other_places(send):
+    maps = []
+    send.side_effect = [found(place("가상역", *HERE)), httpx.Response(500)]
+    text, outcome = show("가상역", "가상궁", found=maps.append)
+    result = json.loads(text)
+    assert outcome == ToolOutcome.SUCCEEDED
+    assert result["failed"] == ["가상궁"] and result["not_found"] == []
+    assert [p.name for p in maps[0].places] == ["가상역"]
+
+
+def test_two_names_of_one_place_make_one_pin(send):
+    maps = []
+    send.return_value = found(place("가상역 2호선", *HERE))
+    show("가상역", "가상역 2호선", found=maps.append)
+    assert [p.name for p in maps[0].places] == ["가상역 2호선"]
+
+
+def test_shows_the_place_not_its_parking_lot(send):
+    lot = place("가상궁 주차장", *HERE, category_name="교통,수송 > 교통시설 > 주차장")
+    send.side_effect = [found(lot, place("가상궁", *HERE)), found(lot), found(lot)]
+    assert json.loads(show("가상궁")[0])["shown"][0]["name"] == "가상궁"
+    assert json.loads(show("가상궁")[0])["not_found"] == ["가상궁"]
+    assert json.loads(show("가상궁 주차장")[0])["shown"][0]["name"] == "가상궁 주차장"
+
+
+def test_tells_the_model_about_places_with_the_same_name(send):
+    markets = [
+        place(
+            "가상시장",
+            *HERE,
+            place_url=f"https://place.map.kakao.com/{number}",
+            road_address_name=f"가상{number}시",
+        )
+        for number in range(1, 7)
+    ]
+    send.return_value = found(*markets, place("가상시장 약국", *HERE))
+    shown = json.loads(show("가상시장")[0])["shown"]
+    assert shown[0]["address"] == "가상1시"
+    assert shown[0]["same_name"] == ["가상2시", "가상3시", "가상4시"]
+
+
 def test_two_searches_share_one_location_request(send):
     locate = AsyncMock(return_value=HERE)
     send.return_value = found()
@@ -351,6 +415,34 @@ def test_device_without_permission_is_never_asked(client, send, monkeypatch):
     wait_for_run(client, path, "waiting_clarification")
     assert nearby.ASK_RULES in str(model.calls) and nearby.HERE_RULES not in str(model.calls)
     assert "location_request" not in client.get(path).json()
+
+
+def test_chat_that_needs_no_map_gets_none(client, send, monkeypatch):
+    _, path = begin(client, monkeypatch, AIMessage(content="푹 쉬세요."), location=True)
+    result = wait_for_run(client, path, "completed")
+    assert "nearby_map" not in result
+    assert "event: location_request\n" not in client.get(path + "/events").text
+    send.assert_not_awaited()
+
+
+def test_shown_place_and_the_search_around_it_share_one_run(client, send, monkeypatch):
+    palace = place("가상궁", *HERE, place_url="https://place.map.kakao.com/1")
+    pharmacy = place(
+        "가상약국", HERE[0] + 0.001, HERE[1], place_url="https://place.map.kakao.com/2"
+    )
+    send.side_effect = [found(palace), found(palace), found(pharmacy)]
+    _, path = begin(
+        client,
+        monkeypatch,
+        tool("show_on_map", places=["가상궁"]),
+        tool("find_nearby_places", query="약국", near="가상궁"),
+        AIMessage(content="가상궁에서 110m 거리에 가상약국이 있어요."),
+        location=True,
+    )
+    result = wait_for_run(client, path, "completed")
+    assert result["nearby_map"]["center"]["name"] == "가상궁"
+    assert [p["name"] for p in result["nearby_map"]["places"]] == ["가상약국"]
+    assert "event: location_request\n" not in client.get(path + "/events").text
 
 
 def test_kakao_categories_are_known_codes():
