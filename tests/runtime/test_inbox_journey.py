@@ -13,7 +13,7 @@ from app.contracts import Memory
 from app.core import gateway
 from app.memory.store import MemoryStore
 from app.playground import scope_for
-from tools.phone_lab import appointments, journey, photos
+from tools.phone_lab import appointments, fakes, journey, photos
 from tools.phone_lab.fakes import Google, Kat, ScriptedModel, install_transports
 from tools.phone_lab.orders import Case
 from tools.phone_lab.photos import sample
@@ -22,7 +22,7 @@ from .api_helpers import issue, shared_client, wait_for_run
 from .test_booking_inquiries import live as live
 from .test_notice_proposals import contact, period
 
-pytestmark = pytest.mark.runtime_db
+pytestmark = [pytest.mark.runtime_db, pytest.mark.booking_phone_db]
 INBOX = "/api/runs/inbox"
 MEMORY = "/api/runs/memory"
 SPEECH = "나 모르는 데 전화하는 거 진짜 싫어. 네가 대신 해 주면 몰라도 ㅋㅋ"
@@ -69,7 +69,7 @@ class Trial:
             if found := find(page, action):
                 return found
             assert time.monotonic() < until, (action, page)
-            time.sleep(0.04)
+            time.sleep(0.01)
 
     def photo(self, *, broken=True):
         return {
@@ -129,6 +129,8 @@ def trial(monkeypatch, live, proxy):
     monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
     monkeypatch.setenv("HEARTS_MEMORY", "1")
     monkeypatch.setenv("KAT_RESULT_URL", "https://kat.invalid/kat/result")
+    monkeypatch.setattr(fakes, "RING_DELAY", 0.02)
+    monkeypatch.setattr(fakes, "TALK_DELAY", 0.02)
     monkeypatch.setattr(gateway, "build", lambda *a, **kw: ScriptedModel())
     client = shared_client(proxy)
     assert isinstance(client.app, FastAPI)
@@ -211,7 +213,7 @@ def test_delivery_without_a_request_reaches_existing_outbox(trial, monkeypatch):
     until = time.monotonic() + 5
     while UUID(delivery["id"]) not in trial.lab.sent:
         assert time.monotonic() < until
-        time.sleep(0.02)
+        time.sleep(0.01)
     assert trial.case().delivery_id == UUID(delivery["id"])
     assert not trial.outbound
 

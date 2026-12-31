@@ -12,10 +12,11 @@ import pytest
 import sqlalchemy as sa
 from fastapi import FastAPI
 
-from app.interaction import booking
+from app.interaction import booking, phone
 from app.interaction.apns import APNs
 from app.proactivity.booking_store import BookingStore
 from app.proactivity.store import metadata
+from app.runtime import check_execution, check_store
 from app.runtime.router import BOOKING_HEADER
 from tests.interaction.test_phone import FakeKat, sample_report
 
@@ -51,7 +52,7 @@ def _outcome(client, path, headers, expected):
         response = client.get(path, headers=headers)
         # 결정 저장과 종료 저장 중에는 중간 화면 대신 503을 준다. 승인 제출은 반복하지 않는다.
         if response.status_code == 503 and time.monotonic() < deadline:
-            time.sleep(0.05)
+            time.sleep(0.01)
             continue
         response.raise_for_status()
         assert response.headers[BOOKING_HEADER] == "2"
@@ -59,7 +60,7 @@ def _outcome(client, path, headers, expected):
         if (view.get("booking_result") or {}).get("outcome") == expected:
             return view
         assert time.monotonic() < deadline, view
-        time.sleep(0.05)
+        time.sleep(0.01)
 
 
 def _calling(client, path, headers):
@@ -73,7 +74,13 @@ def _calling(client, path, headers):
             if view["message"] == "전화를 걸었고 답을 기다리고 있어요.":
                 return view
         assert time.monotonic() < deadline, reply.text
-        time.sleep(0.05)
+        time.sleep(0.01)
+
+
+def _polled(client, kat, count=2):
+    """발신부가 최소 조회 간격을 지나 상태 조회를 count회 이상 보낼 때까지 기다린다."""
+    status = f"/group/1/ai-outbound/calls/{kat.request_id}"
+    client.portal.call(until, lambda: kat.events.count(("GET", status)) >= count)
 
 
 def _ended(client, path, headers):
@@ -89,11 +96,11 @@ def _ended(client, path, headers):
         ):
             return reply.json()
         assert time.monotonic() < deadline, reply.text
-        time.sleep(0.05)
+        time.sleep(0.01)
 
 
 @pytest.fixture
-def live(monkeypatch, proxy, engine, reopen, api, check_records):
+def live(request, monkeypatch, proxy, engine, reopen, api, check_records):
     # CI용 DB 계정은 runtime 스키마만 소유한다. 동일한 PostgreSQL에서 기존 표를 쓴다.
     address = sa.make_url(os.environ["HEARTS_TEST_DATABASE_URL"]).set(
         drivername="postgresql+psycopg"
@@ -108,6 +115,35 @@ def live(monkeypatch, proxy, engine, reopen, api, check_records):
     monkeypatch.setenv("KAT_API_KEY", "fake")
     monkeypatch.setenv("KAT_RESULT_URL", "https://example.org/kat/result")
     monkeypatch.setenv("KAT_RESULT_SECRET", "z" * 40)
+    if request.node.get_closest_marker("booking_phone_db") is not None:
+        monkeypatch.setattr(phone, "POLL_SECONDS", 0.02)
+        offset = timedelta(0)
+        real_now = booking.now
+        real_sleep = check_execution.sleep
+        real_get = check_store._Rows.get
+
+        def clock():
+            return real_now() + offset
+
+        async def shifted_get(rows, namespace, key):
+            before = rows.now
+            value = await real_get(rows, namespace, key)
+            if booking.now is clock and offset and rows.now != before:
+                rows.now = rows.now + offset
+            return value
+
+        async def fast_sleep(seconds):
+            nonlocal offset
+            if seconds > 0 and booking.now is clock:
+                # 호스트와 Docker PostgreSQL clock_timestamp() 간 미세한 시계 차이를 흡수한다.
+                offset += timedelta(seconds=seconds + 0.2)
+                await real_sleep(0.01)
+            else:
+                await real_sleep(seconds)
+
+        monkeypatch.setattr(booking, "now", clock)
+        monkeypatch.setattr(check_store._Rows, "get", shifted_get)
+        monkeypatch.setattr(check_execution, "sleep", fast_sleep)
     sink, kat = PushSink(), FakeKat()
     original = BookingStore.register_device
 
@@ -220,6 +256,7 @@ def _assert_allowed_windows(approval, windows):
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 @pytest.mark.parametrize("answer,slot", [("ANSWERED", 0), ("ALTERNATIVE", 1), ("DECLINED", None)])
 def test_checkup_only_relays_the_answer_to_the_approved_inquiry(
     proxy, live, monkeypatch, answer, slot
@@ -283,6 +320,7 @@ def test_checkup_only_relays_the_answer_to_the_approved_inquiry(
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 @pytest.mark.parametrize("keyword,deadline", [("도예 수업", False), ("기술 교육 신청", True)])
 @pytest.mark.parametrize(
     "route,single,requests", [("openai", False, 2), ("auto", True, 0), ("auto", False, 0)]
@@ -380,8 +418,8 @@ def test_shared_inquiry_from_notification_to_recovered_result(
         assert accepted.status_code == 200, accepted.text
         assert accepted.headers[BOOKING_HEADER] == "2"
         _calling(client, path, owner)
-        # 발신부의 최소 조회 간격(2초)이 지나도 통화 중에는 결과를 알리지 않는다.
-        time.sleep(3)
+        # 발신부의 최소 조회 간격이 지나 여러 번 조회해도 통화 중에는 결과를 알리지 않는다.
+        _polled(client, kat, 2)
         _calling(client, path, owner)
         assert ("result", run_id) not in sink.messages
         (dial,) = kat.dials
@@ -421,6 +459,7 @@ def test_shared_inquiry_from_notification_to_recovered_result(
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 @pytest.mark.parametrize(
     "route,slots,requests",
     [("auto", "one", 0), ("openai", "one", 2), ("auto", "both", 0), ("auto", "narrowed", 2)],
@@ -467,6 +506,7 @@ def test_restored_inquiry_keeps_original_approval_until_cancel(
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_delayed_notification_replay_after_restart_and_decline(proxy, live, api):
     sink, kat = live
     body = {
@@ -535,6 +575,7 @@ def test_shared_booking_schema_always_exists_without_storage(monkeypatch, proxy,
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_owner_linking_empty_ambiguous_changed_or_deleted_data(proxy, live):
     sink, kat = live
     with shared_client(proxy) as client:
@@ -591,6 +632,7 @@ def test_owner_linking_empty_ambiguous_changed_or_deleted_data(proxy, live):
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_bedrock_config_matches_check_acceptance_and_retry(proxy, live, aws_client, monkeypatch):
     monkeypatch.setenv("HEARTS_MAIN_MODEL", "nova")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -637,6 +679,7 @@ def test_bedrock_config_matches_check_acceptance_and_retry(proxy, live, aws_clie
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_missing_phone_or_push_still_lists_real_proposals(proxy, live, monkeypatch):
     monkeypatch.setattr(APNs, "from_env", classmethod(lambda cls: None))
     for key in ("KAT_API_KEY", "KAT_RESULT_URL", "KAT_RESULT_SECRET"):
@@ -676,6 +719,7 @@ def test_missing_phone_or_push_still_lists_real_proposals(proxy, live, monkeypat
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_booking_store_outage_is_not_blamed_on_the_key_store(proxy, live, monkeypatch):
     def down(*_, **__):
         raise sa.exc.OperationalError("select 1", {}, ConnectionError())
@@ -698,6 +742,7 @@ def test_booking_store_outage_is_not_blamed_on_the_key_store(proxy, live, monkey
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 @pytest.mark.parametrize(
     "change,by", [("title", "pending"), ("windows", "pending"), ("title", "decision")]
 )
@@ -741,6 +786,7 @@ def test_own_edit_while_waiting_is_not_told_as_lost_access(
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 @pytest.mark.parametrize(
     "change,single",
     [
@@ -822,6 +868,7 @@ def test_recheck_between_approval_and_final_dial_blocks_changed_source(
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_without_token_and_later_review_after_restart(proxy, live, monkeypatch):
     start = datetime.now(UTC).replace(microsecond=0)
     clock = start
@@ -878,6 +925,7 @@ def test_without_token_and_later_review_after_restart(proxy, live, monkeypatch):
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_late_registration_does_not_undo_logout(proxy, live):
     with shared_client(proxy) as client:
         owner, other = ({"X-API-Key": issue(client, uuid4().hex)["api_key"]} for _ in range(2))
@@ -921,6 +969,7 @@ def test_late_registration_does_not_undo_logout(proxy, live):
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_same_request_and_title_deliver_only_to_own_devices(proxy, live):
     sink, kat = live
     with shared_client(proxy) as client:
@@ -958,6 +1007,7 @@ def test_same_request_and_title_deliver_only_to_own_devices(proxy, live):
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_deferred_offer_freezes_only_still_available_slots(proxy, live, monkeypatch):
     start = datetime.now(UTC).replace(microsecond=0)
     clock = start

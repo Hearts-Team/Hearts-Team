@@ -211,6 +211,7 @@ def journey(proxy, live, monkeypatch):
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 @pytest.mark.parametrize("deadline", [False, True])
 def test_booking_and_calendar_need_separate_approvals(journey, deadline):
     with journey(deadline=deadline) as j:
@@ -249,6 +250,7 @@ def test_booking_and_calendar_need_separate_approvals(journey, deadline):
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_skipping_the_calendar_keeps_the_confirmed_booking(journey):
     with journey() as j:
         before = j.events()
@@ -262,6 +264,7 @@ def test_skipping_the_calendar_keeps_the_confirmed_booking(journey):
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_declining_the_offer_never_reaches_the_clinic(journey):
     with journey() as j:
         (offer,) = j.cards()
@@ -271,12 +274,14 @@ def test_declining_the_offer_never_reaches_the_clinic(journey):
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_a_declined_inquiry_offers_nothing_to_book(journey):
     with journey(answer=False) as j:
         assert j.cards() == []
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 @pytest.mark.parametrize("change", ["collision", "revision", "deleted"])
 @pytest.mark.parametrize("booked", [False, True])
 def test_changed_calendar_blocks_the_old_button(journey, change, booked):
@@ -303,6 +308,7 @@ def test_changed_calendar_blocks_the_old_button(journey, change, booked):
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 @pytest.mark.parametrize("change", ["collision", "revision", "deleted"])
 def test_calendar_edit_during_the_claim_stops_the_booking(journey, monkeypatch, change):
     with journey() as j:
@@ -329,6 +335,7 @@ def test_calendar_edit_during_the_claim_stops_the_booking(journey, monkeypatch, 
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_store_failure_asks_to_try_again_without_losing_the_offer(journey, monkeypatch):
     class Broken:
         @asynccontextmanager
@@ -347,6 +354,7 @@ def test_store_failure_asks_to_try_again_without_losing_the_offer(journey, monke
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_server_without_the_store_never_books_or_hides_the_clinic(journey, monkeypatch):
     with journey() as j:
         (offer,) = j.cards()
@@ -364,6 +372,7 @@ def test_server_without_the_store_never_books_or_hides_the_clinic(journey, monke
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_calendar_writers_wait_until_the_clinic_answers(journey, monkeypatch):
     with journey() as j:
         (offer,) = j.cards()
@@ -388,6 +397,7 @@ def test_calendar_writers_wait_until_the_clinic_answers(journey, monkeypatch):
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 @pytest.mark.parametrize("sent", [False, True])
 def test_lost_calendar_lock_keeps_what_really_happened(journey, monkeypatch, sent):
     with journey() as j:
@@ -416,6 +426,7 @@ def test_lost_calendar_lock_keeps_what_really_happened(journey, monkeypatch, sen
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 @pytest.mark.parametrize("deadline", [False, True])
 @pytest.mark.parametrize("written", [False, True])
 def test_lost_calendar_response_is_resolved_from_the_saved_event(
@@ -451,6 +462,7 @@ def test_lost_calendar_response_is_resolved_from_the_saved_event(
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 def test_lost_clinic_response_reads_the_receipt_and_never_books_again(journey, monkeypatch):
     with journey() as j:
         (offer,) = j.cards()
@@ -506,6 +518,7 @@ def test_clinic_keeps_owned_receipts_and_refuses_a_second_move():
 
 
 @pytest.mark.runtime_db
+@pytest.mark.booking_phone_db
 @pytest.mark.parametrize("case", ["move", "new", "changed", "lost", "write_failed"])
 def test_partner_through_public_inbox(journey, monkeypatch, case):
     deadline = case == "new"

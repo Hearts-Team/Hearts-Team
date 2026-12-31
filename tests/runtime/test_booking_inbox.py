@@ -40,7 +40,7 @@ from .test_notice_proposals import (
     spoken,
 )
 
-pytestmark = pytest.mark.runtime_db
+pytestmark = [pytest.mark.runtime_db, pytest.mark.booking_phone_db]
 _URL = "/api/runs/inbox"
 _CENTER = "01000000000"
 _SEOUL = ZoneInfo("Asia/Seoul")
@@ -80,7 +80,7 @@ def _wait(client, owner, action):
             if action in _actions(card):
                 return card
         assert page["refresh_after"] and time.monotonic() < deadline, page
-        time.sleep(0.05)
+        time.sleep(0.01)
 
 
 def _offer(client, owner, *, single=True):
@@ -478,7 +478,7 @@ def _wait_stage(client, owner, run_id, stage):
                 assert "checkup_call" not in card
                 return
         assert time.monotonic() < deadline, page
-        time.sleep(0.1)
+        time.sleep(0.01)
 
 
 @pytest.mark.parametrize(

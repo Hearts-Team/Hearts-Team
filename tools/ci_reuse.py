@@ -6,6 +6,7 @@ import re
 import subprocess
 
 CHECKS = {"check", "Memory DB", "Runtime DB", "Playground UI", "Gitleaks", "Docker"}
+BOOKING_PHONE = "Booking Phone DB"
 SHA = r"[0-9a-f]{40}"
 
 
@@ -109,6 +110,7 @@ def reuse(repo, branch, sha, before, get=None, *, event="push"):
         "attempt": str(attempt),
         "tested": tested,
         "same_range": "true" if same_range else "false",
+        "booking_phone_passed": "true" if BOOKING_PHONE in passed else "false",
         "image_sha": image[1] if image else "",
         "openapi_sha": image[2] if image else "",
     }

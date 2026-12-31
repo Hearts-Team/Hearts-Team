@@ -249,6 +249,30 @@ def test_rejected_merge_never_dispatches():
     assert len(gh.writes) == 1
 
 
+def test_booking_phone_db_skipped_allows_auto_merge_but_failure_blocks_it():
+    gh = GitHub()
+    gh.jobs["Booking Phone DB"] = {
+        "name": "Booking Phone DB",
+        "run_attempt": 2,
+        "conclusion": "skipped",
+        "steps": [],
+    }
+    merge.auto_merge(gh.ci, gh.api)
+    assert len(gh.writes) == 2
+
+    failed = GitHub()
+    failed.jobs["Booking Phone DB"] = {
+        "name": "Booking Phone DB",
+        "run_attempt": 2,
+        "conclusion": "failure",
+        "steps": [],
+    }
+    failed.ci["conclusion"] = "failure"
+    failed.commit["statusCheckRollup"]["state"] = "FAILURE"
+    merge.auto_merge(failed.ci, failed.api)
+    assert not failed.writes
+
+
 @pytest.mark.parametrize("path", ["pulls/7/merge", "actions/workflows/ci.yml/dispatches"])
 def test_ambiguous_write_is_not_repeated_after_restart(path):
     gh = GitHub()
