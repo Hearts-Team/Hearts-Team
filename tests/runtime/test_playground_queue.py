@@ -189,12 +189,8 @@ def test_one_worker_turn_per_question_and_answer_across_transports(postgres, rea
     assert_completed_turns(postgres, body, 2)
 
 
-@pytest.mark.runtime_db
-def test_queue_preserves_pending_approval_over_restart(postgres, monkeypatch):
-    bank = Bank()
-    use(monkeypatch, script([call(amount=3)], "처리 완료"), bank.spec())
-    body = request("가상 이체")
-    # 대기를 공개한 직후 서버를 닫아도 원 실행의 결과 참조를 잃지 않는다.
+def delay_settlement_until_shutdown(monkeypatch):
+    # 대기 카드나 최종 답이 먼저 보이고 서버 종료가 정산보다 앞서는 순서를 만든다.
     settle = JobQueue.settle
     settling = Event()
     stopping = Event()
@@ -205,6 +201,7 @@ def test_queue_preserves_pending_approval_over_restart(postgres, monkeypatch):
         async with asyncio.timeout(5):
             while not stopping.is_set():
                 await asyncio.sleep(0.01)
+        await asyncio.sleep(0.2)
         return await settle(self, ticket, result)
 
     async def signal_stop(self):
@@ -213,6 +210,27 @@ def test_queue_preserves_pending_approval_over_restart(postgres, monkeypatch):
 
     monkeypatch.setattr(JobQueue, "settle", delayed)
     monkeypatch.setattr(runs.Run, "suspend", signal_stop)
+    return settling
+
+
+@pytest.mark.runtime_db
+def test_shutdown_after_completion_keeps_worker_result(postgres, monkeypatch):
+    settling = delay_settlement_until_shutdown(monkeypatch)
+    body = request()
+    with local_client() as client:
+        path = begin(client, body)
+        final = wait_for_run(client, path, "completed", timeout=10)
+        assert settling.wait(5)
+    assert_completed_turns(postgres, body, 1)
+    assert turns(postgres)[0]["result_id"] == UUID(final["run_id"])
+
+
+@pytest.mark.runtime_db
+def test_queue_preserves_pending_approval_over_restart(postgres, monkeypatch):
+    bank = Bank()
+    use(monkeypatch, script([call(amount=3)], "처리 완료"), bank.spec())
+    body = request("가상 이체")
+    settling = delay_settlement_until_shutdown(monkeypatch)
     with local_client() as client:
         path = begin(client, body)
         approval = wait_for_run(client, path, "waiting_approval", timeout=10)["approval"]

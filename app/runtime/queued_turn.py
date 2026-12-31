@@ -325,7 +325,8 @@ class TurnQueue:
         # 시간 제한을 적용한다. 실행 중에는 추가 DB 조회 없이 완료 신호를 기다린다.
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 120
-        while self.available:
+        # 새 접수가 닫혀도 이미 끝난 실행의 정산은 Worker 종료까지 허용한다.
+        while not self._driver.done():
             try:
                 async with asyncio.timeout(1):
                     await turn.finished.wait()
@@ -336,7 +337,7 @@ class TurnQueue:
                     break
             if turn.finished.is_set():
                 async with asyncio.timeout(10):
-                    while self.available:
+                    while not self._driver.done():
                         snapshot = await self._jobs.snapshot(turn.scope, turn.queue_id)
                         if snapshot.state == "ended":
                             if turn.error is not None or snapshot.result_id == turn.run_id:

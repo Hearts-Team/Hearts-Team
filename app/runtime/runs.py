@@ -3242,6 +3242,9 @@ class Run:
             return
         if self._ending is not None:
             await self._commit_end()
+            # 원 결과가 공개된 뒤에도 7a Worker의 정산이 남아 있을 수 있다.
+            if self.queued and self.worker is not None:
+                await asyncio.gather(self.worker, return_exceptions=True)
             return
         if self.expiry:
             self.expiry.cancel()
