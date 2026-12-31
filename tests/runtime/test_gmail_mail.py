@@ -407,6 +407,11 @@ def test_worthwhile_mail_reaches_only_its_owners_android_phone_once(phone, trial
     assert signal(client, google.latest) == 204
     sent = pushed(phone, 2)
     assert len({p.reference_id for _, p in sent}) == len(sent) == 2
+    # iPhone도 등록했지만 보낼 기기가 아니므로 기다리지 않는다.
+    deadline = time.monotonic() + 5
+    while phone.outbox.store.unsent_pushes():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
 
     assert client.delete(CONNECT, headers=me).status_code == 200
     assert client.get(path, headers=me).status_code == 404
