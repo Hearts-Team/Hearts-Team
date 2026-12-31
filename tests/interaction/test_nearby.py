@@ -130,6 +130,7 @@ def test_map_keeps_only_places_in_the_answer(send):
     assert [p.name for p in maps[0].shown("다섯 곳을 찾았어요.").places] == [
         f"가상 카페 {i}" for i in range(1, 6)
     ]
+    assert nearby.Found(center=None, places=[]).shown("없어요.") is None
 
 
 def test_two_searches_share_one_location_request(send):
