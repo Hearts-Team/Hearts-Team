@@ -58,7 +58,7 @@ def test_route_uses_current_text_and_optional_previous_request(routing, api, mon
         replies.append(response(call("RouteChoice", device_basis=basis, **result)))
         routed = client.post(PATH, headers=headers, json=body)
         assert routed.status_code == 200, routed.text
-        assert routed.json() == result
+        assert routed.json() == result | {"app_names": []}
         assert json.loads(sent[-1]["input"][-1]["content"]) == body
     assert len(sent) == 3
     usage = client.get("/api/runs/usage", headers=headers).json()["total"]
@@ -95,7 +95,7 @@ def test_route_distinguishes_hearts_tools_and_external_apps(routing, api, monkey
     )
     body = {"message": text}
     routed = client.post(PATH, headers=headers, json=body)
-    assert routed.raise_for_status().json() == result
+    assert routed.raise_for_status().json() == result | {"app_names": []}
     (request,) = sent
     assert json.loads(request["input"][-1]["content"]) == body
     rules = json.dumps(request["input"][:-1], ensure_ascii=False)
@@ -137,7 +137,9 @@ def test_missing_device_basis_defers_to_chat(
         )
     )
     result = client.post(PATH, headers=headers, json=body).raise_for_status().json()
-    assert result == dict(kind="chat", app="", goal="", cart_quantity=None, message="")
+    assert result == dict(
+        kind="chat", app="", app_names=[], goal="", cart_quantity=None, message=""
+    )
     (request,) = sent
     assert json.loads(request["input"][-1]["content"]) == body
     assert "기기 작업과의 연결" in json.dumps(request["input"][:-1], ensure_ascii=False)
@@ -212,3 +214,21 @@ def test_non_device_decisions_never_return_actions(kind, message):
     ).route(RouteRequest(message="가상 상점에서 담아 줘"))
     assert result.kind == kind and result.message == message
     assert result.app == result.goal == "" and result.cart_quantity is None
+
+
+def test_other_app_names_reach_the_phone_only_for_a_device_task():
+    names = ["네이버 지도", " NAVER Maps ", "네이버 맵", "네이버 지도", "", "a\nb", "x" * 121]
+    choice = mobile_route.RouteChoice(
+        device_basis="current",
+        kind="device",
+        app="네이버 맵",
+        app_names=names + [f"지도 {i}" for i in range(20)],
+        goal="네이버 맵에서 강남역 찾아줘",
+        cart_quantity=None,
+        message="",
+    )
+    request = RouteRequest(message="네이버 맵에서 강남역 찾아줘")
+    route = choice.route(request)
+    assert route.app == "네이버 맵" and route.app_names[:2] == ["네이버 지도", "NAVER Maps"]
+    assert len(route.app_names) == 10
+    assert choice.model_copy(update={"kind": "chat"}).route(request).app_names == []
