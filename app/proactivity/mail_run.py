@@ -30,6 +30,7 @@ from app.core import gateway
 from app.core.config import ModelRole, ModelRoutes
 from app.core.usage import UsageTracker
 from app.integration import gmail_mail as gmail
+from app.integration.connections import TokenUnavailable
 from app.integration.connectors import schedule
 from app.integration.connectors.gmail import GmailError
 from app.integration.mail_notices import SavedNotice
@@ -46,6 +47,9 @@ MAX_BODY = 8_000
 
 # 늦게 켠 휴대폰에 지난 소식을 띄우지 않는다(임시값).
 NOTICE_FOR = timedelta(hours=2)
+
+# DB나 KMS가 잠깐 멈춰도 알림을 잃지 않게, 저장에 실패하면 이만큼(초) 기다렸다가 다시 한다(임시값).
+RETRY_AFTER = (1, 5, 30, 120, 600)
 
 type Queue = Callable[[sa.Connection], object]
 type Announce = Callable[[Scope, PushNotification, Callable[[Queue], bool]], Awaitable[bool]]
@@ -272,15 +276,27 @@ class MailRuns:
         def record(queue: Queue) -> bool:
             return self._mail.notices.add(event.scope, item._connection, saved, queue)
 
-        try:
-            queued = await self._announce(event.scope, push, record)
-        except Exception as error:
-            queued = False
-            logger.warning("mail_notice status=failed reason=%s", type(error).__name__)
-        else:
-            logger.info("mail_notice status=%s", "queued" if queued else "disconnected")
-        if not queued:
+        if not await self._save(partial(self._announce, event.scope, push, record)):
             judgment.notice_id = None
+
+    @staticmethod
+    async def _save(announce: Callable[[], Awaitable[bool]]) -> bool:
+        """저장했는지 모른 채 끊겨도 번호가 같아 두 번 저장되지 않는다. 기다리는 동안 서버가 꺼지면 잃는다."""
+        for wait in (*RETRY_AFTER, None):
+            try:
+                queued = await announce()
+            except (TokenUnavailable, sa.exc.SQLAlchemyError) as error:
+                status = "failed" if wait is None else "retry"
+                logger.warning("mail_notice status=%s reason=%s", status, type(error).__name__)
+                if wait is not None:
+                    await asyncio.sleep(wait)
+            except Exception as error:
+                logger.warning("mail_notice status=failed reason=%s", type(error).__name__)
+                return False
+            else:
+                logger.info("mail_notice status=%s", "queued" if queued else "disconnected")
+                return queued
+        return False
 
     async def close(self) -> None:
         self._mail.on_mail = None

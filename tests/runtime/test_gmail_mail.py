@@ -34,6 +34,7 @@ from app.integration.connectors.gmail import API
 from app.interaction import booking
 from app.interaction.booking_outbox import BookingOutbox
 from app.playground import scope_for
+from app.proactivity import mail_run
 from app.proactivity.booking_store import BookingStore
 from tests.integration.test_connections import FakeKms, error
 
@@ -454,6 +455,42 @@ def test_notice_survives_a_restart_and_a_full_inbox(phone, trial, google, mail, 
         stored = repr(tuple(conn.execute(sa.select(mail_notices)).one()))
     for secret in ("B홀", "비밀 제목", "friend@example.com", BODY):
         assert secret not in stored
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_failed_save_is_retried_and_sent_once(
+    phone, trial, google, kms, engine, monkeypatch, caplog, recovers
+):
+    caplog.set_level(logging.INFO)
+    client, me, model = trial
+    model.responses = [AIMessage(content="장소가 C홀로 정정됐어요.")]
+    connect(client, me)
+    monkeypatch.setattr(mail_run, "RETRY_AFTER", (0.01, 0.01, 0.01))
+    attempts = []
+
+    def encrypt(**kwargs):
+        attempts.append(1)
+        if not recovers or len(attempts) < 3:
+            raise error("ThrottlingException", "Encrypt")
+        return FakeKms.encrypt(kms, **kwargs)
+
+    monkeypatch.setattr(kms, "encrypt", encrypt)
+    google.deliver(MARK)
+    assert signal(client, google.latest) == 204
+    deadline = time.monotonic() + 5
+    last = "status=queued" if recovers else "status=failed"
+    while not any(last in r.getMessage() for r in caplog.records if r.name == mail_run.__name__):
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    with engine.connect() as conn:
+        saved = conn.execute(sa.select(mail_notices)).all()
+    if recovers:
+        ((_, push),) = pushed(phone, 1)
+        assert [row.notice_id for row in saved] == [push.reference_id] and len(attempts) == 3
+    else:
+        assert saved == [] and phone.sent == [] and len(attempts) == 4
+        assert judged(client, me)["notice_id"] is None
+    assert "C홀" not in caplog.text
 
 
 def test_kms_outage_is_not_reported_as_a_missing_notice(phone, trial, google, kms):
