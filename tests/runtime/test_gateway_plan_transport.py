@@ -254,6 +254,24 @@ def test_plan_preserves_daily_budget_alerts(ledger, wire, monkeypatch, stage):
     assert not query(ledger, "SELECT * FROM open_reservations")
 
 
+def test_removed_server_run_limit_stops_sdk_and_refunds(ledger, wire, monkeypatch):
+    case = example(ledger)
+
+    def remove_limit(snapshot, texts, body):
+        if body is not None:
+            monkeypatch.delenv("HEARTS_LLM_RUN_USD", raising=False)
+        return True
+
+    case.binding = replace(case.binding, allow_input=remove_limit)
+    with pytest.raises(PlanBlocked, match="policy_unavailable"):
+        asyncio.run(invoke(case))
+    assert not wire.sent and not case.accepted
+    assert case.tracker.summary() is None
+    assert query(ledger, "SELECT state FROM plan_calls") == [("closed",)]
+    assert not query(ledger, "SELECT * FROM open_reservations")
+    assert not query(ledger, "SELECT * FROM spend WHERE amount<>0")
+
+
 def test_owner_change_before_dispatch_refunds_only_original_hold(ledger, wire):
     person = uuid4()
     manager = replace(ledger.manager, person_of=lambda _: person)

@@ -367,14 +367,16 @@ class PlanLedger:
             )
             return Result("queued", "admitted", model)
         if step == "dispatch":
-            hold = previous.check_dispatch(run_limit, daily, _db=db)
+            # 혼합 한도는 _run_cap이 같은 거래에서 합산한다. 예약에는 서버 한도
+            # 자체를 전달해야 설정이 도중에 사라진 경우도 감지할 수 있다.
+            hold = previous.check_dispatch(settings.run, daily, _db=db)
             state = "dispatch"
         else:
             hold = Reservation.reserve(
                 self.path,
                 pos.run_id,
                 amount,
-                run_limit=run_limit,
+                run_limit=settings.run,
                 background=self.background,
                 daily=daily,
                 previous=previous,

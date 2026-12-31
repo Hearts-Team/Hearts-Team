@@ -1,6 +1,8 @@
 """Playground의 7c 혼합 실행을 HTTP 접수부터 SDK 요청과 사용량까지 대조한다."""
 
+import asyncio
 import json
+from threading import Event
 
 import httpx
 import pytest
@@ -38,7 +40,7 @@ def wire(monkeypatch, budget_path):
     async def send(req):
         body = json.loads(req.content)
         sent.append(body)
-        model, choices, review = replies.pop(0)
+        model, choices, review, *pause = replies.pop(0)
         text = json.loads(body["input"][1]["content"])["request"]
         part = {"text": text, "choices": choices, "remainder": "none"}
         args = {"parts": [part]}
@@ -46,6 +48,10 @@ def wire(monkeypatch, budget_path):
             args["review"] = review
         item = call("ReadPlan", **args)
         item.update(call_id=f"call_{len(sent)}", id=f"fc_{len(sent)}")
+        if pause:
+            started, resume = pause
+            started.set()
+            await asyncio.wait_for(resume.wait(), timeout=10)
         return httpx.Response(request=req, **response(item, model=model))
 
     monkeypatch.setattr(
@@ -212,3 +218,60 @@ def test_hybrid_runs_do_not_share_proposals_or_verified_fields(wire, client, mon
     assert second["summary"]["bedrock"]["total_requests"] == 1
     assert TIME not in second["message"] and PLACE not in second["message"]
     assert [p["model"] for p in sent] == [LUNA, TERRA, LUNA]
+
+
+@pytest.mark.parametrize(
+    "choices, review",
+    [
+        ([f"면접 시간 · {NOTICE}"], None),
+        ([f"면접 시간 · {NOTICE}", f"면접 시간 · {PORTAL}"], None),
+        ([f"면접 시간 · {NOTICE}", f"면접 장소 · {PORTAL}"], NONE),
+        ([f"면접 시간 · {NOTICE}", "면접 장소 · 미등록 조회"], None),
+    ],
+)
+def test_hybrid_rejects_incomplete_or_unregistered_followup(wire, client, choices, review):
+    sent, replies = wire
+    replies.extend([(LUNA, FIELDS, REVIEW), (TERRA, choices, review)])
+    result = wait_for_run(client, begin(client, hybrid()), "failed")
+    assert [p["model"] for p in sent] == [LUNA, TERRA]
+    assert result["summary"]["bedrock"]["total_requests"] == 2
+    assert result["summary"]["tool_calls"] == 1
+    assert TIME not in result["message"] and PLACE not in result["message"]
+
+
+def test_hybrid_preserves_the_original_budget_before_terra(wire, client, monkeypatch):
+    sent, replies = wire
+    monkeypatch.setenv("HEARTS_LLM_RUN_USD", "0.006")
+    replies.append((LUNA, FIELDS, REVIEW))
+    result = wait_for_run(client, begin(client, hybrid()), "failed")
+    assert [p["model"] for p in sent] == [LUNA]
+    assert result["summary"]["tool_calls"] == 1
+    assert result["summary"]["bedrock"]["total_requests"] == 1
+    assert TIME not in result["message"] and PLACE not in result["message"]
+
+
+def test_hybrid_run_keeps_its_own_review_while_another_run_finishes(client, wire):
+    sent, replies = wire
+    started, resume = Event(), asyncio.Event()
+    replies.extend(
+        [
+            (LUNA, FIELDS, REVIEW, started, resume),
+            (LUNA, FIELDS, NONE),
+            (TERRA, [f"{f} · {NOTICE}" for f in FIELDS], None),
+        ]
+    )
+    first = hybrid()
+    path = begin(client, first)
+    try:
+        assert started.wait(5)
+        assert begin(client, first) == path
+        other = wait_for_run(client, begin(client, hybrid()), "failed")
+        assert other["summary"]["bedrock"]["total_requests"] == 1
+        assert TIME not in other["message"] and PLACE not in other["message"]
+    finally:
+        client.portal.call(resume.set)
+    result = wait_for_run(client, path, "completed")
+    assert result["run_id"] != other["run_id"]
+    assert result["message"] == f"{TIME}\n{PLACE}"
+    assert result["summary"]["bedrock"]["total_requests"] == 2
+    assert [p["model"] for p in sent] == [LUNA, LUNA, TERRA]

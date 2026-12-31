@@ -233,6 +233,29 @@ def test_limit_lowered_at_dispatch(ledger, monkeypatch, key):
     assert ledger.withdraw(data.evidence.call, attempt_id=started.attempt_id)
 
 
+@pytest.mark.parametrize("removed_before", ["start", "dispatch", None])
+def test_keep_run_limit_presence_separate_from_plan_cap(ledger, monkeypatch, removed_before):
+    key = "HEARTS_LLM_RUN_USD"
+    if removed_before is None:
+        monkeypatch.delenv(key)
+    data = plan(cost_nano=10)
+    assert move(ledger, data).action == "queued"
+    hold = move(ledger, data, "prepare").reservation
+    for step, expected in [("start", "started"), ("dispatch", "dispatch")]:
+        if step == removed_before:
+            monkeypatch.delenv(key)
+            result = move(ledger, data, step, hold)
+            assert (result.action, result.reason) == ("hold", "policy_unavailable")
+            assert ledger.withdraw(data.evidence.call, attempt_id=hold.attempt_id)
+            assert not query(ledger, "SELECT * FROM open_reservations")
+            return
+        result = move(ledger, data, step, hold)
+        assert result.action == expected
+        hold = result.reservation
+    hold.settle(10)
+    assert move(ledger, another(data)).reason == "cost"
+
+
 def test_ticket_cancel_deadline_and_inflight_change(ledger, monkeypatch):
     data = plan()
     assert move(ledger, data).action == "queued"
