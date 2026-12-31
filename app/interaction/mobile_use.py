@@ -71,6 +71,10 @@ class UnknownTarget(ValueError):
     """화면에 없는 번호이거나 번호를 여러 개 적은 답. 화면 내용은 담지 않는다."""
 
 
+class WrongAction(ValueError):
+    """항목은 맞지만 그 항목에서 할 수 없는 동작. 가능한 동작을 알려 주고 항목은 막지 않는다."""
+
+
 class Choice(BaseModel):
     model_config = ConfigDict(extra="forbid")
     goal_status: Literal["pending", "met", "blocked"] = "pending"
@@ -263,7 +267,14 @@ def validate(
         if choice.target or choice.text or choice.direction not in ("up", "down"):
             raise ValueError("스크롤 방향을 확인하세요.")
         return {"direction": choice.direction}
-    if not target or choice.op not in target.actions or choice.direction:
+    if target and choice.op not in target.actions:
+        raise WrongAction(
+            f"그 항목에서는 {choice.op}이 아니라 {target.actions[0]}만 할 수 있습니다. "
+            "검색 버튼이면 먼저 눌러 입력란을 엽니다."
+            if target.actions
+            else "그 항목은 읽기 전용입니다. actions가 있는 항목을 고릅니다."
+        )
+    if not target or choice.direction:
         raise ValueError("대상과 동작이 맞지 않습니다.")
     kind = cart_control(target.label, native) if choice.op == "tap" else None
     writes = mobile_native_buttons.commits(target) if native else WRITE.search(target.label)

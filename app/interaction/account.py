@@ -17,6 +17,7 @@ from app.core.developer_keys import digest
 from app.integration.widget_store import owner_key
 from app.interaction.widget_provider import HeartsWidgets
 from app.runtime.checkpoint import RuntimeStore
+from app.runtime.queued_turn import erase_turns
 from app.runtime.run_records import consent_prefix
 
 router = APIRouter(tags=["계정"])
@@ -64,6 +65,8 @@ class AccountAccess:
 
 async def erase_scope(conn, scope: Scope):
     # 계정 전체 탈퇴이므로 해당 사용자·비서에 연결된 모든 하위 account_id가 대상이다.
+    if not await erase_turns(conn, scope):
+        raise busy()
     u, a = scope.user_id, scope.assistant_id
     pair = f"{u}.{a}"
     # 원문을 쓰는 작업은 동의 행을 잠근다. 동의부터 지워야 뒤이어 지운 원문이 다시 생기지 않는다.

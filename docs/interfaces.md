@@ -518,9 +518,18 @@ Hearts 자체 할 일을 [서버 DB](../app/integration/widget_store.py)에 저�
 
 ## Playground 실행 API
 
+### Playground에서 Runtime 고르기
+
+기본값은 기존 Runtime입니다. 웹 설정 `GET /config`의 `runtime_7a`가 참일 때 **7a · 큐 + Worker**를 선택할 수 있습니다. 선택한 텍스트 요청만 `POST /runs/queue`로 보냅니다. 앱과 개발자 API는 기존 경로를 사용합니다.
+
+- `runtime`은 `7a`로 지정하고 `message`, `mode`(mock, openai, bedrock), `request_id`(UUID)를 함께 보냅니다. 기존 루프는 `previous_run_id`로 대화를 이어갈 수 있습니다. `agent_loop`가 `7c`이면 이전 대화를 받지 않습니다. `llm_gateway`는 OpenAI에서만 선택하며 혼합 정책은 7c에서만 사용합니다. 첨부·음성·기기 제어용 필드는 받지 않습니다.
+- 원 실행이 있는 동안 같은 접수의 재전송은 같은 실행을 반환합니다. 같은 요청 ID로 Runtime이나 입력을 바꾸면 409입니다. PostgreSQL 미설정이나 Worker 기동 실패 시 503을 반환합니다. 큐 포화가 확인되면 입력을 소비하지 않고 429를 반환합니다. 확인 직후에 큐가 찬 경우에는 미접수가 확실할 때만 같은 턴으로 최대 2분 기다립니다. 큐 처리가 불확실해도 기존 경로로 다시 보내지 않습니다.
+- 7a 실행에만 `runtime` 값 `7a`가 표시됩니다. 최초 실행과 승인·답변 뒤의 재개를 각각 한 번씩 큐에 넣고 사용자 입력 대기 중에는 Worker를 반납합니다. 조회·SSE·7b·답변·승인·취소는 모두 원래 `run_id`를 씁니다. 실행 제한과 비용 집계는 기존 경로와 공유합니다.
+- 일반 루프의 저장된 질문·승인은 재기동 후에도 7a로 이어집니다. 진행 중 끊긴 턴은 처리 여부를 확정할 수 없어 실패로 표시하고 자동 재실행하지 않습니다. 7c의 대화 상태는 이전과 같이 서버를 재시작하면 사라집니다.
+
 ### Playground에서 Agent Loop 고르기
 
-기본값은 기존 Agent Loop입니다. Gateway가 서버 기본일 때 웹에서 **7c · 읽기 전용**을 선택하면 새 요청을 `POST /runs/read`로 보냅니다. 이 경로는 Playground 전용이며 개발자 API에 추가하지 않습니다. 기존 `POST /runs`의 본문과 동작은 유지합니다.
+기본값은 기존 Agent Loop입니다. Runtime과 Gateway가 모두 기본일 때 웹에서 **7c · 읽기 전용**을 선택하면 새 요청을 `POST /runs/read`로 보냅니다. 이 경로는 Playground 전용이며 개발자 API에 추가하지 않습니다. 기존 `POST /runs`의 본문과 동작은 유지합니다.
 
 - 요청은 `message`, `mode`(mock, openai, bedrock), `request_id`만 받습니다. 같은 소유자의 같은 요청 ID로 실행 방식이나 입력을 바꾸면 409를 반환합니다. 같은 프로세스가 실행을 보관하는 동안에만 재접수를 구분합니다.
 - 7c 실행에만 `agent_loop` 값 `7c`가 표시됩니다. 실행 ID로 기존 조회, SSE, 추가 질문 답변과 취소 경로를 사용합니다. 선택을 바꾸면 이전 대화를 연결하지 않습니다. 미지원 요청을 기존 그래프에 넘기지 않습니다.
@@ -529,7 +538,9 @@ Hearts 자체 할 일을 [서버 DB](../app/integration/widget_store.py)에 저�
 
 ### Playground에서 LLM Gateway 고르기
 
-**서버 기본**에서는 기존 루프는 `POST /runs`, 7c는 `POST /runs/read`로 보냅니다. 둘 다 기존 공통 Gateway를 사용합니다. OpenAI가 설정돼 있으면 **자동 · Luna / Terra**, **Luna 고정**, **Terra 고정** 중 하나로 새 실행의 [모델 선택 방식](development.md#llm-gateway)을 바꿀 수 있습니다. 7c에서는 **혼합 · 7c**도 선택할 수 있습니다. 수신 방식은 SSE와 7b 중에서 따로 고릅니다.
+[7a Runtime](#playground에서-runtime-고르기)에서는 Gateway 선택도 `POST /runs/queue`에 함께 보냅니다. 아래 경로는 기존 Runtime을 선택한 경우에 적용합니다.
+
+Gateway가 **서버 기본**이면 기존 루프는 `POST /runs`, 7c는 `POST /runs/read`로 보냅니다. 둘 다 기존 공통 Gateway를 사용합니다. OpenAI가 설정돼 있으면 **자동 · Luna / Terra**, **Luna 고정**, **Terra 고정** 중 하나로 새 실행의 [모델 선택 방식](development.md#llm-gateway)을 바꿀 수 있습니다. 7c에서는 **혼합 · 7c**도 선택할 수 있습니다. 수신 방식은 SSE와 7b 중에서 따로 고릅니다.
 
 - 직접 고르면 웹 전용 `POST /runs/gateway`에 `message`, `mode` 값 `openai`, `request_id`와 `llm_gateway` 값 `auto`, `luna`, `terra` 중 하나를 보냅니다. 기존 루프에서는 `previous_run_id`로 같은 제공자의 대화를 이을 수 있습니다. 7c는 `agent_loop` 값 `7c`를 보내고 이전 대화를 받지 않습니다.
 - 혼합은 같은 경로에 `agent_loop` 값 `7c`와 `llm_gateway` 값 `hybrid`를 함께 보냅니다. 기존 루프에서는 422를 반환합니다. 앱과 개발자 API 및 서버 기본 설정은 그대로입니다.
@@ -956,10 +967,10 @@ data: {"run_id":"…","search":{"query":"서울 날씨","sources":[{"title":"예
 
 ## 공통 Runtime 대기열
 
-[명령](../app/runtime/queue/commands.py)과 [PostgreSQL 저장소](../app/runtime/queue/store.py)는 별도 실행부용 Python 경계입니다. 현재 앱의 HTTP·SSE 처리와 Proactivity 실행을 자동으로 전환하지 않습니다. 배포 시 한 쪽만 쓰도록 소유권을 옮기기 전까지는 격리한 시험 DB와 합성 참조를 씁니다.
+[명령](../app/runtime/queue/commands.py)과 [PostgreSQL 저장소](../app/runtime/queue/store.py)는 별도 실행부용 Python 경계입니다. 현재 앱의 HTTP·SSE 처리와 Proactivity 실행을 자동으로 전환하지 않습니다. 웹에서 [7a를 직접 선택한 경우](#playground에서-runtime-고르기)에만 [실행 턴 처리기](../app/runtime/queued_turn.py)를 등록합니다. 이 처리기는 같은 프로세스의 원 실행만 호출합니다. 다른 처리기는 격리한 시험 DB와 합성 참조를 씁니다.
 
 1. 서버가 인증한 `Scope`와 논리적 제출자를 확인합니다. [Handler](../app/runtime/queue/commands.py)에 명령 이름, 버전, 허용 제출자, 범위별 참조 검증 함수, 실행 함수, 도구 그룹, 변경과 모델 호출 권한을 등록합니다. 입력·체크포인트·선택·결과는 처리기별 형식과 버전, 소유자, 현재 권한을 검증할 수 있는 불변 UUID 참조입니다. 검증 함수는 DB 잠금 중에도 호출하므로 외부 통신을 하지 않습니다. 처리기는 신뢰하는 서버 코드이며 주입한 권한만 사용하고 자식 호출을 모두 기다려야 합니다.
-2. Runtime 소유 스키마의 쓰기 연결 풀로 `Commands(pool, registry)`를 만듭니다. 배포 준비 때 `await commands.setup()`으로 [테이블](../app/runtime/queue/schema.sql)을 한 번 준비합니다. 접수와 조회에서는 Worker를 시작하지 않습니다. 실행 프로세스는 같은 DB와 지원 버전 목록으로 `WorkerPool(JobQueue(pool, registry))`을 만들고 `await workers.run()`을 한 번 호출합니다. 알림용 autocommit 연결 하나 외에 짧은 거래용 연결이 필요합니다. 정상 종료 시 `workers.stop()` 후 실행 종료까지 기다립니다. 기본 30초 안에 정리가 끝나지 않으면 취소를 전달하고 미확정 티켓을 보존합니다. 취소에 응답하지 않는 프로세스는 외부 감독자가 종료합니다. [실제 조립과 대역](../tests/runtime/queue/test_pool.py)을 참고합니다.
+2. Runtime 소유 스키마의 쓰기 연결 풀로 `Commands(pool, registry)`를 만듭니다. 배포 준비 때 `await commands.setup()`으로 [테이블](../app/runtime/queue/schema.sql)을 한 번 준비합니다. 공통 접수·조회 함수는 Worker를 시작하지 않습니다. Playground의 7a는 웹에서 처음 선택한 요청을 접수하기 전에 실행부를 준비합니다. 실행 프로세스는 같은 DB와 지원 버전 목록으로 `WorkerPool(JobQueue(pool, registry))`을 만들고 `await workers.run()`을 한 번 호출합니다. 알림용 autocommit 연결 하나 외에 짧은 거래용 연결이 필요합니다. 정상 종료 시 `workers.stop()` 후 실행 종료까지 기다립니다. 기본 30초 안에 정리가 끝나지 않으면 취소를 전달하고 미확정 티켓을 보존합니다. 취소에 응답하지 않는 프로세스는 외부 감독자가 종료합니다. [실제 조립과 대역](../tests/runtime/queue/test_pool.py)을 참고합니다.
 3. `direct(scope, request, request_id)`, `scheduled(scope, request, schedule_id, due)`, `read(scope, request, collection_id)`가 각각 직접 요청, UTC 예약 한 회차, 계정을 지정한 독립 조회를 접수합니다. 직접 요청 ID 생략 시 재전송을 구별하지 못합니다. 최초 입력·출처·처리기 버전을 고정하며 지원하지 않는 버전은 호환 기동이 올 때까지 기다립니다. 독립 조회에는 모델·승인·변경 권한을 주지 않습니다. 결과와 원본 이벤트, 다음 커서를 함께 확정합니다.
 4. 접수 영수증에는 Task·Run·등록 버전·저장 순번이 있습니다. `decide(scope, run_id, decision)`은 명령 ID와 대기 ID, 선택한 질문 응답 또는 승인안 참조를 검사합니다. 직접 입력형 질문은 선택지를 비우고 `authorize_answer`를 등록합니다. 이 함수는 결정 저장과 처리기 진입 때 소유 범위·대기 ID·체크포인트와 답변 참조의 관계를 확인합니다. 거절은 승인 대기를 종료합니다. 취소는 해당 Run의 추가 진입과 결과 저장을 막습니다. 동일 명령은 최초 영수증으로 합류합니다. `request_status`와 `status`는 각각 원 요청과 결정 영수증을 조회합니다. 저장소에서 조회할 수 없으면 503과 `LOOKUP_UNAVAILABLE`을 반환합니다. 정상 조회 결과가 비어도 미접수가 확정되지는 않습니다.
 5. 권한 밖 Run은 404, 키 충돌·소비된 대기는 409, 입력 오류는 422, 개인 포화는 429입니다. 503에서는 전체·배경 포화와 저장 미확정(`SUBMIT_UNCONFIRMED`, `DECISION_UNCONFIRMED`)을 구분합니다. 후자는 원래 키로 먼저 대조합니다. `snapshot`과 `events(after=...)`는 현재 권한의 소유자에게 상태와 큐 변경 이력만 돌려줍니다. 알림에는 본문이 없고 순번으로 다시 조회합니다.

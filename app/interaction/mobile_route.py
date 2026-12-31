@@ -5,7 +5,7 @@ from typing import Any, Literal
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
-from app.contracts.mobile_use import MobileRoute, RouteRequest
+from app.contracts.mobile_use import MAX_APP_NAMES, MobileRoute, RouteRequest
 from app.core import gateway
 from app.core.config import ModelRole
 from app.core.usage import UsageTracker
@@ -29,8 +29,13 @@ Hearts에서 처리하는 본인 일정 조회, 예약 확인과 후속 계획, 
 매장 후보 선택과 예약 요청은 외부 앱 조작을 요청하거나 그 작업을 이어가는 경우에만 기기 작업이다.
 매장 이름은 앱 지정이 아니다. 장소·시각·인원 등 예약 조건을 말하면 chat에서 처리하고
 예약 앱을 묻지 않는다. 조건이 일부 빠져도 같다.
-device: 특정 외부 앱에서 실제로 작업하라는 지시다. 앱만 특정되면 세부 화면이나 상품을 몰라도
-반드시 device다. previous는 같은 사용자의 직전 기기 요청이다. 지시가 이어지면 여기에서
+device: 특정 외부 앱에서 실제로 작업하라는 지시다. 앱이나 그 앱의 서비스 이름에 '에서', '로'를 붙여
+찾기, 비교, 길 안내, 소요 시간 등을 부탁하면 '앱'이나 '열어'라는 말이 없고 질문으로 끝나도 device다.
+앱의 사용법을 물으면 아니다. 인터넷 주소나 도메인, 홈페이지, 사이트를 말했거나 기관, 백과사전, 뉴스,
+공식 기록처럼 주로 웹에서 읽는 자료의 출처를 말한 조회는 none과 chat이다. app에 주소를 넣지 않는다.
+다만 '백과사전 앱에서 찾아줘'처럼 '앱에서'라고 분명히 말했으면 출처의 종류와 관계없이 current와
+device다. '지도 앱'처럼 종류만 말해도 device이고 app에 그 종류를 넣는다. 어느 앱인지는 기기가 설치된
+앱에서 고르게 한다. 앱만 특정되면 세부 화면이나 상품을 몰라도 반드시 device다. previous는 같은 사용자의 직전 기기 요청이다. 지시가 이어지면 여기에서
 생략된 앱이나 검색 대상을 이어받는다. 이전 작업 자체를 다시 실행하지 않는다.
 주문서를 열어 보거나 결제 직전 화면까지만 확인하는 것은 조회다. 주문 확정이나 결제 실행과
 구분한다. 담기도 함께 요청했다면 조회할 마지막 단계까지 goal에 유지한다.
@@ -51,8 +56,10 @@ app은 "SSG.com"이다. 가격 상한, 용량 등 조건은 goal에 유지한다
 cart_quantity에는 담기 요청의 개수(생략한 단품은 1)만 넣는다. 조회, 검색 등은 null이다.
 app에는 기기에서 찾을 앱 표시 이름만 넣는다. 이름 뒤에 별도로 붙인 일반 명사 '앱'과
 조사는 빼고, 이름 자체에 들어 있는 단어와 띄어쓰기는 유지한다. 예를 들어 '동네 소식 앱에서'
-라면 app은 '동네 소식'이다. goal에는 현재 message를 그대로 복사한다. 앱 이름과 조사,
-문장 끝 표현도 바꾸지 않는다. 후속 지시일 때만 previous에서 확인한 앱이나 상품을 보충한다.
+라면 app은 '동네 소식'이다. app_names에는 휴대폰에 표시될 수 있는 같은 앱의 정식 한국어 이름과 영어 이름을
+넣는다. 줄임말, 음역, 회사 이름만 말한 경우에도 요청한 일에 맞는 앱의 정식 이름을 넣는다. 종류만
+말했으면 그 종류의 널리 쓰이는 앱 이름을 넣는다. 다른 앱을 대신 권하지 않고, 모르는 앱이면 비운다.
+goal에는 현재 message를 그대로 복사한다. 앱 이름과 조사, 문장 끝 표현도 바꾸지 않는다. 후속 지시일 때만 previous에서 확인한 앱이나 상품을 보충한다.
 사용하지 않는 문자열은 빈 문자열, 수량은 null이다."""
 
 # 장바구니 담기를 미리 허용받은 내부 호출에만 붙인다. 일반 경로의 판단은 바꾸지 않는다.
@@ -75,9 +82,18 @@ class RouteChoice(BaseModel):
     )
     kind: Literal["chat", "clarify", "device"]
     app: str
+    app_names: list[str] = Field(
+        default_factory=list, description="휴대폰에 표시될 수 있는 정식 앱 이름. 한국어와 영어"
+    )
     goal: str
     cart_quantity: StrictInt | None
     message: str
+
+    def _names(self) -> list[str]:
+        """형식이 틀린 이름 하나 때문에 요청 전체를 거절하지 않는다."""
+        names = (name.strip() for name in self.app_names)
+        usable = (n for n in names if n and n != self.app and len(n) <= 120 and n.isprintable())
+        return list(dict.fromkeys(usable))[:MAX_APP_NAMES]
 
     def route(self, request: RouteRequest) -> MobileRoute:
         # 기기 질문도 앱의 대화 연결을 끊는다. 근거가 없으면 이전 실행을 아는 채팅에 맡긴다.
@@ -91,6 +107,7 @@ class RouteChoice(BaseModel):
         return MobileRoute(
             kind=kind,
             app=self.app if device else "",
+            app_names=self._names() if device else [],
             goal=self.goal if device else "",
             cart_quantity=self.cart_quantity if device else None,
             message=self.message if kind == "clarify" else "",

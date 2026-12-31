@@ -156,6 +156,20 @@ def test_a_malformed_number_is_asked_again(phone):
     assert phone(quantity=None).sees(*names, choose=wrong).kind == "handoff"
 
 
+def test_a_wrong_action_names_the_right_one_and_keeps_the_item(phone):
+    """검색 버튼에 바로 입력하려 하면 버튼을 막지 않고 먼저 누르게 한다."""
+    device = phone(quantity=None)
+    page = (text("지도 안내"), button("검색"))
+    reply = device.sees(*page, choose=[("type", "검색", ""), "검색"])
+    assert reply.op == "tap"
+    rules, shown = device.asked[1]
+    assert "tap만 할 수 있습니다" in rules
+    assert [e["actions"] for e in shown["screen"]["elements"]] == [[], ["tap"]]
+    device = phone(quantity=None)
+    device.sees(*page, choose=["지도 안내", "검색"])
+    assert "읽기 전용" in device.asked[1][0]
+
+
 def test_a_number_beside_a_scroll_does_not_waste_the_choice(phone):
     """스크롤은 화면 전체를 움직이므로 함께 적힌 번호를 쓰지 않는다."""
     for number in ("치즈버거", "1,2"):
