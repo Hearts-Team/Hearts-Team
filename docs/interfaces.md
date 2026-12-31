@@ -522,7 +522,7 @@ Hearts 자체 할 일을 [서버 DB](../app/integration/widget_store.py)에 저�
 
 기본값은 기존 Runtime입니다. 웹 설정 `GET /config`의 `runtime_7a`가 참일 때 **7a · 큐 + Worker**를 선택할 수 있습니다. 선택한 텍스트 요청만 `POST /runs/queue`로 보냅니다. 앱과 개발자 API는 기존 경로를 사용합니다.
 
-- `runtime`은 `7a`로 지정하고 `message`, `mode`(mock, openai, bedrock), `request_id`(UUID)를 함께 보냅니다. 기존 루프는 `previous_run_id`로 대화를 이어갈 수 있습니다. `agent_loop`가 `7c`이면 이전 대화를 받지 않습니다. `llm_gateway`는 OpenAI에서만 선택하며 혼합 정책은 7c에서만 사용합니다. 첨부·음성·기기 제어용 필드는 받지 않습니다.
+- `runtime`은 `7a`로 지정하고 `message`, `mode`(mock, openai, bedrock), `request_id`(UUID)를 함께 보냅니다. 기존 루프는 `previous_run_id`로 대화를 이어갈 수 있습니다. `agent_loop`가 `7c`(가상 조회) 또는 `7c-tools`(실제 조회)이면 이전 대화를 받지 않습니다. 실제 조회는 OpenAI와 Bedrock에서만 가능합니다. `llm_gateway`는 OpenAI에서만 선택하며 혼합 정책은 7c에서만 사용합니다. 첨부·음성·기기 제어용 필드는 받지 않습니다.
 - 원 실행이 있는 동안 같은 접수의 재전송은 같은 실행을 반환합니다. 같은 요청 ID로 Runtime이나 입력을 바꾸면 409입니다. PostgreSQL 미설정이나 Worker 기동 실패 시 503을 반환합니다. 큐 포화가 확인되면 입력을 소비하지 않고 429를 반환합니다. 확인 직후에 큐가 찬 경우에는 미접수가 확실할 때만 같은 턴으로 최대 2분 기다립니다. 큐 처리가 불확실해도 기존 경로로 다시 보내지 않습니다.
 - 7a 실행에만 `runtime` 값 `7a`가 표시됩니다. 최초 실행과 승인·답변 뒤의 재개를 각각 한 번씩 큐에 넣고 사용자 입력 대기 중에는 Worker를 반납합니다. 조회·SSE·7b·답변·승인·취소는 모두 원래 `run_id`를 씁니다. 실행 제한과 비용 집계는 기존 경로와 공유합니다.
 - 일반 루프의 저장된 질문·승인은 재기동 후에도 7a로 이어집니다. 진행 중 끊긴 턴은 처리 여부를 확정할 수 없어 실패로 표시하고 자동 재실행하지 않습니다. 7c의 대화 상태는 이전과 같이 서버를 재시작하면 사라집니다.
@@ -532,18 +532,28 @@ Hearts 자체 할 일을 [서버 DB](../app/integration/widget_store.py)에 저�
 기본값은 기존 Agent Loop입니다. Runtime과 Gateway가 모두 기본일 때 웹에서 **7c · 읽기 전용**을 선택하면 새 요청을 `POST /runs/read`로 보냅니다. 이 경로는 Playground 전용이며 개발자 API에 추가하지 않습니다. 기존 `POST /runs`의 본문과 동작은 유지합니다.
 
 - 요청은 `message`, `mode`(mock, openai, bedrock), `request_id`만 받습니다. 같은 소유자의 같은 요청 ID로 실행 방식이나 입력을 바꾸면 409를 반환합니다. 같은 프로세스가 실행을 보관하는 동안에만 재접수를 구분합니다.
-- 7c 실행에만 `agent_loop` 값 `7c`가 표시됩니다. 실행 ID로 기존 조회, SSE, 추가 질문 답변과 취소 경로를 사용합니다. 선택을 바꾸면 이전 대화를 연결하지 않습니다. 미지원 요청을 기존 그래프에 넘기지 않습니다.
+- 가상 조회 실행에는 `agent_loop` 값 `7c`가 표시됩니다. 실행 ID로 기존 조회, SSE, 추가 질문 답변과 취소 경로를 사용합니다. 선택을 바꾸면 이전 대화를 연결하지 않습니다. 미지원 요청을 기존 그래프에 넘기지 않습니다.
 - [가상 일정·날씨·카페](tool-framework.md#개발용-조회-그래프)만 조회합니다. 도구는 가상이고 모델은 선택한 설정을 따릅니다. 명시하지 않은 요일은 선택지로 확인합니다. 파일, 음성, 실제 변경과 발신은 받지 않습니다.
 - 같은 서버 프로세스에서 새로고침하면 원래 실행을 조회합니다. 서버가 재시작하면 7c 질문·결과를 복원하거나 다시 실행하지 않습니다. 기존 실행의 체크포인트와 분리하고 공통 동시 실행 한도, 사용량 원장과 비용 대상을 유지합니다.
+
+#### 7c · 실제 조회
+
+OpenAI 또는 Bedrock을 선택한 뒤 **7c · 실제 조회**를 고릅니다. 웹 `GET /config`의 `read_tools.browser`와 `read_tools.calendar` 중 켜진 도구만 예시로 표시합니다. Mock에서 유료 모델로 자동 전환하지 않습니다.
+
+- “https://example.com/ 문서 제목 알려줘”처럼 공개 HTTPS 주소 하나를 공백으로 구분합니다. [공개 브라우저](tool-framework.md#공개-문서와-본인-일정-조회)가 원 주소에서 확인한 제목이나 단일 패키지 설치 명령을 표시합니다. 로그인, 쿼리·조각이 붙은 URL, 명령 실행은 지원하지 않습니다.
+- “내일 내 일정 알려줘”처럼 날짜와 본인을 지정합니다. 접수 시점의 한국 날짜를 기준으로 현재 Playground 소유자의 Hearts 일정과 마감을 조회합니다. 앱의 일정과는 분리합니다. 두 도구가 켜져 있으면 “https://example.com/ 문서 제목과 내일 내 일정 알려줘”로 함께 요청할 수 있습니다.
+- 기존 Runtime에서는 웹 전용 `POST /runs/tools`에 `message`, `mode`(`openai` 또는 `bedrock`), UUID `request_id`, `agent_loop` 값 `7c-tools`를 보냅니다. OpenAI에서는 선택한 경우에만 `llm_gateway`에 `auto`, `luna`, `terra`, `hybrid` 중 하나를 추가합니다. 7a에서는 같은 본문에 `runtime` 값 `7a`를 추가해 `POST /runs/queue`로 보냅니다. Gateway 선택은 이 두 경로를 바꾸지 않습니다.
+- 실행 조회의 `agent_loop`도 `7c-tools`입니다. 기존 조회·중지·SSE·7b 구독을 사용합니다. 같은 소유자의 같은 요청 ID로 가상 조회와 실제 조회를 바꾸면 409입니다. 등록 가능한 도구가 없으면 503, 허용 범위를 확인하지 못하면 422로 거절합니다. 모델·도구 실패 시 가상 데이터로 대체하지 않습니다.
+- 파일, 음성, 이전 대화, 쓰기와 발신은 받지 않습니다. 7c의 실행 상태는 메모리에서만 관리하므로 서버 재시작 후 복구하지 않습니다. 별도 동의가 필요한 [개선용 사용 기록](privacy.md#개선용-사용-기록)은 복구에 사용하지 않습니다.
 
 ### Playground에서 LLM Gateway 고르기
 
 [7a Runtime](#playground에서-runtime-고르기)에서는 Gateway 선택도 `POST /runs/queue`에 함께 보냅니다. 아래 경로는 기존 Runtime을 선택한 경우에 적용합니다.
 
-Gateway가 **서버 기본**이면 기존 루프는 `POST /runs`, 7c는 `POST /runs/read`로 보냅니다. 둘 다 기존 공통 Gateway를 사용합니다. OpenAI가 설정돼 있으면 **자동 · Luna / Terra**, **Luna 고정**, **Terra 고정** 중 하나로 새 실행의 [모델 선택 방식](development.md#llm-gateway)을 바꿀 수 있습니다. 7c에서는 **혼합 · 7c**도 선택할 수 있습니다. 수신 방식은 SSE와 7b 중에서 따로 고릅니다.
+Gateway가 **서버 기본**이면 기존 루프는 `POST /runs`, 7c 가상 조회는 `POST /runs/read`로 보냅니다. 둘 다 기존 공통 Gateway를 사용합니다. OpenAI가 설정돼 있으면 **자동 · Luna / Terra**, **Luna 고정**, **Terra 고정** 중 하나로 새 실행의 [모델 선택 방식](development.md#llm-gateway)을 바꿀 수 있습니다. 7c에서는 **혼합 · 7c**도 선택할 수 있습니다. 수신 방식은 SSE와 7b 중에서 따로 고릅니다.
 
-- 직접 고르면 웹 전용 `POST /runs/gateway`에 `message`, `mode` 값 `openai`, `request_id`와 `llm_gateway` 값 `auto`, `luna`, `terra` 중 하나를 보냅니다. 기존 루프에서는 `previous_run_id`로 같은 제공자의 대화를 이을 수 있습니다. 7c는 `agent_loop` 값 `7c`를 보내고 이전 대화를 받지 않습니다.
-- 혼합은 같은 경로에 `agent_loop` 값 `7c`와 `llm_gateway` 값 `hybrid`를 함께 보냅니다. 기존 루프에서는 422를 반환합니다. 앱과 개발자 API 및 서버 기본 설정은 그대로입니다.
+- 기존 루프나 가상 조회에서 직접 고르면 웹 전용 `POST /runs/gateway`에 `message`, `mode` 값 `openai`, `request_id`와 `llm_gateway` 값 `auto`, `luna`, `terra` 중 하나를 보냅니다. 기존 루프에서는 `previous_run_id`로 같은 제공자의 대화를 이을 수 있습니다. 7c 가상 조회는 `agent_loop` 값 `7c`를 보내고 이전 대화를 받지 않습니다.
+- 가상 조회의 혼합은 같은 경로에 `agent_loop` 값 `7c`와 `llm_gateway` 값 `hybrid`를 함께 보냅니다. 기존 루프에서는 422를 반환합니다. 앱과 개발자 API 및 서버 기본 설정은 그대로입니다.
 - 실행 조회와 결과에는 직접 고른 경우에만 `llm_gateway`가 포함됩니다. 실제 사용한 모델과 호출 수는 실행 요약에서 확인합니다. 같은 실행을 다시 구독하거나 질문에 답할 때는 모델을 다시 선택하지 않습니다.
 - 같은 소유자의 같은 요청 ID로 선택 방식을 바꾸면 409를 반환합니다. 서버 기본과 같은 모델을 직접 골라도 다른 선택입니다. OpenAI 키가 없거나 자동 선택과 역할 설정이 충돌하면 새 실행 전에 422를 반환합니다. 다른 모델이나 루프로 자동 전환하지 않습니다.
 

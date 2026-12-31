@@ -74,6 +74,11 @@ def requested_day(goal: str) -> str | None:
     return match[1] if match else None
 
 
+def personal_days(goal: str) -> tuple[str, ...]:
+    """복합 조회의 후보만 추린다. 요청 전체의 허용 여부는 등록부가 별도로 대조한다."""
+    return tuple(dict.fromkeys(re.findall(rf"{_DAY} (?:내|제) 일정", goal)))
+
+
 def is_bare_day_query(goal: str) -> bool:
     """소유자를 생략한 하루 조회는 직접 조회하지 않는다."""
     return _BARE_DAY.fullmatch(goal.strip()) is not None
