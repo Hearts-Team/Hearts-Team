@@ -161,6 +161,21 @@ def test_queued_document_resumes_once_without_changing_loop_or_runtime(postgres,
 
 
 def test_cancel_after_clarification_clears_browser_preview(client, api, monkeypatch):
+    cancel_browser_after_answer(client, api, monkeypatch)
+
+
+@pytest.mark.runtime_db
+def test_queued_browser_cancellation_clears_preview_and_releases_both_turns(
+    postgres, api, monkeypatch
+):
+    with local_client() as client:
+        cancel_browser_after_answer(client, api, monkeypatch, runtime="7a")
+    rows = turns(postgres)
+    assert len({row["task_id"] for row in rows}) == len(rows) == 2
+    assert all(row["entry_id"] and row["state"] == "ended" and row["released"] for row in rows)
+
+
+def cancel_browser_after_answer(client, api, monkeypatch, **options):
     started, stopped = Event(), Event()
     pages = Pages(monkeypatch, [{"links": []}], [])
 
@@ -172,7 +187,7 @@ def test_cancel_after_clarification_clears_browser_preview(client, api, monkeypa
             stopped.set()
 
     pages.choose.side_effect = pause
-    body = tools(f"{DOCUMENT} 설치 명령")
+    body = tools(f"{DOCUMENT} 설치 명령", **options)
     listeners = client.app_state["storage"].evidence_listeners
     before = list(listeners)
     path, answer = clarify(client, api[1], body)
@@ -181,7 +196,9 @@ def test_cancel_after_clarification_clears_browser_preview(client, api, monkeypa
     preview = client.get(path + "?after=0").json()
     assert preview["jpeg"] == "private-frame" and preview["frame"] == 1
     assert client.get(path + "?after=1").json()["jpeg"] is None
-    assert client.post(path + "/cancel").json()["status"] == "cancelled"
+    cancelled = client.post(path + "/cancel").raise_for_status().json()
+    assert cancelled["status"] == "cancelled" and cancelled["agent_loop"] == "7c-tools"
+    assert cancelled.get("runtime") == body.get("runtime")
     assert stopped.wait(5) and pages.commands == ["open"]
     assert client.get(path + "?after=0").json()["jpeg"] is None and listeners == before
     assert "private-frame" not in client.get(path + "/events").text
