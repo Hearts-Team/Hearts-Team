@@ -583,3 +583,283 @@ export function operations(view, report, usage, ctx = {}) {
 }
 
 export { escape, number, time, table, section, note, toggle, line, statusNames };
+
+// These are independent server aggregates. One run can contribute many calls and failures.
+function diagnosticLink(row) {
+  const text = escape(row.label || row.step);
+  return (
+    '<button type="button" class="text" data-diagnostic-step="' +
+    escape(row.step) +
+    '" aria-label="' +
+    text +
+    ' 진단 기록 보기">' +
+    text +
+    "</button>"
+  );
+}
+
+function byFailures(a, b) {
+  return b.failed - a.failed || (b.share ?? 0) - (a.share ?? 0) || (b.calls ?? 0) - (a.calls ?? 0);
+}
+
+// API dates already name Korean calendar days. UTC arithmetic keeps the labels independent
+// of the browser time zone, including when a date is missing from every series.
+function calendar(report) {
+  const start = Date.parse(report.start_date);
+  const end = Date.parse(report.end_date);
+  const day = 86400000;
+  const n = (end - start) / day + 1;
+  if (!Number.isInteger(n) || n < 1 || n > 90) return [];
+  return Array.from({ length: n }, (_, i) => new Date(end - day * i).toISOString().slice(0, 10));
+}
+
+function heatValue(what, value, peak, volume) {
+  if (!Number.isFinite(value)) return "<span>—</span>";
+  const level = peak > 0 ? Math.ceil((5 * value) / peak) : 0;
+  const cls = (volume ? "volume v" : "l") + level;
+  return (
+    '<span class="' + cls + '" title="' + what + " " + number(value) + '건">' + number(value) + "</span>"
+  );
+}
+
+function dayCell(day, maxCalls, maxFailed) {
+  if (!day) return '<td class="day-pair" aria-label="기록 없음">—</td>';
+  const calls = day.calls == null ? "종료 수 미확인" : "종료 " + number(day.calls) + "건";
+  const description = calls + ", 실패 " + number(day.failed) + "건, 중앙값 " + time(day.p50_ms);
+  return (
+    '<td class="day-pair" aria-label="' +
+    description +
+    '" title="' +
+    description +
+    '">' +
+    heatValue("종료", day.calls, maxCalls, true) +
+    heatValue("실패", day.failed, maxFailed, false) +
+    "</td>"
+  );
+}
+
+const diagnose = "단계 이름을 누르면 최근 CloudWatch 진단 기록을 확인할 수 있습니다.";
+const unavailable = note("서버 단계 지표를 불러오지 못했습니다. 조회 권한과 집계 설정을 확인하세요.");
+const noSteps = note("선택한 기간에 기록된 서버 단계가 없습니다.");
+
+// Group measured steps only. The ledger has no task IDs for distinct counts per group.
+function workArea({ step, area }) {
+  if (/^llm\.(shopping|mobile_.*)$/.test(step)) return "기기 조작·상품 비교";
+  if (["plan", "action", "verify", "tool.browser_use", "tool.web_search", "llm.browser_plan"].includes(step))
+    return "웹 탐색·검색";
+  if (
+    ["phone_dial", "speech", "llm.phone_draft", "tool.make_phone_call"].includes(step) ||
+    /booking|venue/.test(step)
+  )
+    return "전화·예약";
+  if (["approval", "clarification"].includes(step)) return "승인·추가 질문";
+  if (step.includes("memory") || area === "Memory") return "기억";
+  if (/mail|notice/.test(step) || area === "Proactivity") return "메일·선제 알림";
+  if (area === "Integration") return "연동·조회";
+  if (step.startsWith("llm.") || step === "model" || step === "decision_7c") return "대화·판단";
+  return "기타 실행 단계";
+}
+
+export function workMatrix(report, focus = "") {
+  const title = "서버 전체 · 일별 호출과 실패";
+  const steps = report?.steps;
+  if (!steps?.length) return '<div class="ops">' + section(title, steps ? noSteps : unavailable) + "</div>";
+
+  const days = calendar(report);
+  const dates = new Set(days);
+  const all = steps.flatMap((s) => s.daily ?? []).filter((d) => dates.has(d.day));
+  const peak = (key) => all.reduce((max, d) => Math.max(max, d[key] ?? 0), 0);
+  const maxCalls = peak("calls"),
+    maxFailed = peak("failed");
+  const columns = days
+    .map(
+      (day) =>
+        '<th scope="col"><time datetime="' +
+        day +
+        '" aria-label="' +
+        day +
+        '">' +
+        day.slice(5).replace("-", "/") +
+        "</time></th>",
+    )
+    .join("");
+  const areas = [...new Set(steps.filter((s) => s.step !== "task").map(workArea))];
+  const selected = areas.includes(focus) ? focus : "";
+  const choose =
+    '<label>업무 <select id="work-area"><option value="">전체 업무</option>' +
+    areas
+      .map((area) => "<option" + (area === selected ? " selected" : "") + ">" + escape(area) + "</option>")
+      .join("") +
+    "</select></label>";
+  const sorted = steps
+    .filter((s) => !selected || s.step === "task" || workArea(s) === selected)
+    .sort((a, b) => Number(b.step === "task") - Number(a.step === "task") || byFailures(a, b));
+  const rows = sorted
+    .map((s) => {
+      const cells = new Map((s.daily ?? []).map((d) => [d.day, d]));
+      const kind = s.step.startsWith("llm.")
+        ? "모델"
+        : s.step.startsWith("tool.")
+          ? "도구"
+          : human(s)
+            ? "사용자 대기"
+            : s.step === "task"
+              ? "전체"
+              : "처리 단계";
+      return (
+        '<tr><th scope="row">' +
+        line(diagnosticLink(s), kind) +
+        "</th><td>" +
+        number(s.calls) +
+        "</td><td>" +
+        line(warning(s.failed), rate(s.failed, s.calls)) +
+        "</td><td>" +
+        time(s.p95_ms) +
+        "</td>" +
+        days.map((day) => dayCell(cells.get(day), maxCalls, maxFailed)).join("") +
+        "</tr>"
+      );
+    })
+    .join("");
+  const matrix =
+    '<div class="table-scroll" role="region" aria-label="서버 단계별 일간 종료와 실패 건수" tabindex="0">' +
+    '<table class="daily-matrix"><thead><tr><th scope="col">단계</th><th scope="col">종료</th>' +
+    '<th scope="col">실패 · 비율</th><th scope="col">P95</th>' +
+    columns +
+    "</tr></thead><tbody>" +
+    rows +
+    "</tbody></table></div>";
+  return (
+    '<div class="ops">' +
+    section(
+      title,
+      '<div class="row">' +
+        choose +
+        note(period(report) + " · 실행 전체는 모든 업무 기준입니다. " + diagnose) +
+        "</div>" +
+        note(
+          "날짜별 위쪽은 종료 수, 아래쪽은 실패 수입니다. 각 색은 표 전체에서 해당 건수가 많을수록 진합니다. —는 집계값이 없다는 뜻입니다.",
+        ) +
+        matrix +
+        note(
+          "왼쪽 세 수치는 조회 기간 전체 기준입니다. 한 실행에 같은 단계가 여러 번 포함될 수 있습니다. 실패만 기록하는 단계는 종료 수와 실패율을 계산하지 않습니다.",
+        ),
+    ) +
+    "</div>"
+  );
+}
+
+function rolesTable(roles) {
+  const ranked = [...roles].sort(
+    (a, b) => b.usage.known_cost_usd - a.usage.known_cost_usd || byFailures(a, b),
+  );
+  const rows = ranked.map((s) => {
+    const u = s.usage;
+    return [
+      line(diagnosticLink(s), escape(s.step)),
+      counts(u.models),
+      line(number(u.sent), "재시도 " + number(u.retries)),
+      warning(s.failed),
+      time(s.p95_ms),
+      line(
+        number(u.input_tokens) + " / " + number(u.output_tokens),
+        u.missing_usage ? "미확인 " + number(u.missing_usage) + "건" : "",
+      ),
+      subtotal(u.known_cost_usd, u.missing_cost),
+    ];
+  });
+  return section(
+    "서버 전체 · 모델 역할별 사용량",
+    table(["모델 역할", "모델별 전송", "전체 전송", "실패", "P95", "입력 / 출력 토큰", "추정 비용"], rows) +
+      note(
+        "확인된 비용이 큰 순입니다. 전송에는 재시도가 포함됩니다. 한 역할에서 여러 모델을 썼다면 비용과 토큰은 역할 합계입니다.",
+      ),
+  );
+}
+
+function executionTable(title, steps, isTool) {
+  const rows = [...steps]
+    .sort(byFailures)
+    .map((s) => [
+      line(diagnosticLink(s), escape(s.step)),
+      number(s.calls),
+      line(warning(s.failed), rate(s.failed, s.calls)),
+      pair(s.p50_ms, s.p95_ms),
+      meter(s.share) + percent(s.share),
+      counts(isTool ? s.outcomes : s.statuses, statusNames),
+      counts(s.errors),
+    ]);
+  return section(
+    title,
+    table(
+      [
+        "단계",
+        "종료",
+        "실패 · 비율",
+        "중앙값 / P95",
+        "자체 시간 비중",
+        isTool ? "업무 결과" : "상태",
+        "오류 코드",
+      ],
+      rows,
+    ) +
+      note(
+        isTool
+          ? "실패가 많은 순입니다. 업무 결과는 호출을 완료한 도구가 보고한 작업의 성공 여부입니다."
+          : "실패가 많은 순입니다. 자체 시간은 하위 호출을 뺀 시간이며 사용자 응답 대기는 비중 계산에서 제외합니다.",
+      ),
+  );
+}
+
+// Per-model spend is available only for requests attributed to issued keys. Do not split
+// role totals proportionally across models or combine them with this second ledger.
+function modelCosts(usage) {
+  const models = [...usage.models].sort((a, b) => b.known_cost_usd - a.known_cost_usd);
+  return section(
+    "개인 키 사용분 · 모델별 비용",
+    note(
+      period(usage) + " · 개인 키로 시작한 웹·API 요청만 포함합니다. 서버 전체 비용과 중복될 수 있습니다.",
+    ) +
+      table(
+        [
+          "모델과 리전",
+          "전송",
+          "재시도",
+          "입력 토큰",
+          "출력 토큰",
+          "토큰 미확인",
+          "캐시 절감 추정액",
+          "추정 비용",
+        ],
+        models.map((m) => [
+          line(escape(m.model_id), escape(m.region)),
+          number(m.requests),
+          number(m.retries),
+          number(m.input_tokens),
+          number(m.output_tokens),
+          warning(m.missing_usage_requests),
+          usd(m.cache_savings_usd),
+          subtotal(m.known_cost_usd, m.unpriced_requests),
+        ]),
+      ),
+  );
+}
+
+export function modelCatalog(report, usage) {
+  const steps = report?.steps;
+  const sections = [];
+  if (steps?.length) {
+    const roles = steps.filter((s) => s.usage);
+    const tools = steps.filter((s) => s.step.startsWith("tool."));
+    const workflow = steps.filter((s) => !s.usage && !s.step.startsWith("tool."));
+    sections.push(note(period(report) + " · " + diagnose));
+    if (roles.length) sections.push(rolesTable(roles));
+    if (tools.length) sections.push(executionTable("도구별 처리 결과", tools, true));
+    if (workflow.length) sections.push(executionTable("실행 단계별 상태", workflow, false));
+  } else {
+    sections.push(steps ? noSteps : unavailable);
+  }
+  if (usage?.models?.length) sections.push(modelCosts(usage));
+  else if (usage?.models) sections.push(note("이 기간에 개인 키로 전송한 모델 요청이 없습니다."));
+  return '<div class="ops">' + sections.join("") + "</div>";
+}

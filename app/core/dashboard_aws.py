@@ -2,10 +2,13 @@
 
 import os
 import re
+import secrets
 from contextlib import closing
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from math import isfinite
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
+from time import monotonic
 from uuid import UUID
 
 import boto3
@@ -21,6 +24,8 @@ from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from . import logging as run_log
+from .budget import KST
+from .metrics import ANSWERS, STEPS
 
 router = APIRouter()
 # deploy/runtime_logs.py가 쓰는 한 스트림만 조회한다.
@@ -35,8 +40,60 @@ _SLOTS = BoundedSemaphore(2)
 class _Query(BaseModel):
     model_config = ConfigDict(extra="forbid")
     hours: int = Field(default=6, ge=1, le=24)
+    days: int | None = None
+    step: str | None = None
     run_id: UUID | None = None
     errors_only: bool = False
+    cursor: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{32}$")
+
+
+# 한 프로세스의 제한된 메모리에만 보관한다. 이벤트나 요청 원문은 넣지 않는다.
+type _Binding = tuple[UUID, str, int, UUID | None, bool, str | None]
+
+
+@dataclass(frozen=True, slots=True)
+class _Cursor:
+    binding: _Binding
+    observed_at: datetime
+    expires: float
+    token: str = field(repr=False)
+
+
+_CURSOR_TTL = 300
+_CURSOR_LIMIT = 256
+_cursors: dict[str, _Cursor] = {}
+_cursor_lock = Lock()
+
+
+def _prune(now: float):
+    # 삽입 순서가 만료 순서다. 다시 읽어도 만료 시각은 연장하지 않는다.
+    while _cursors:
+        oldest = next(iter(_cursors))
+        if _cursors[oldest].expires > now:
+            break
+        del _cursors[oldest]
+
+
+def _remember(binding: _Binding, observed_at: datetime, token: str) -> str:
+    with _cursor_lock:
+        now = monotonic()
+        _prune(now)
+        if len(_cursors) >= _CURSOR_LIMIT:
+            del _cursors[next(iter(_cursors))]
+        handle = secrets.token_urlsafe(24)
+        _cursors[handle] = _Cursor(binding, observed_at, now + _CURSOR_TTL, token)
+        return handle
+
+
+def _resume(binding: _Binding, handle: str) -> _Cursor | None:
+    with _cursor_lock:
+        _prune(monotonic())
+        item = _cursors.get(handle)
+        return item if item and item.binding == binding else None
+
+
+def _expired():
+    return JSONResponse({"detail": "처음부터 다시 조회해 주세요."}, 410, headers=_HEADERS)
 
 
 class _Event(run_log._Fields):
@@ -84,6 +141,19 @@ _ERRORS = (
     "interrupted",
 )
 _TOOL_ERRORS = ("failed", "partial")
+_ROLES = {step: role for (role, _), step in ANSWERS.items()}
+
+
+def _step_fields(step: str | None) -> dict[str, str]:
+    """진단 기록에는 응답 형식과 상세 도구명이 없어 집계보다 넓은 범위가 될 수 있다."""
+    if step is None:
+        return {}
+    stage, _, name = step.partition(".")
+    if stage == "llm":
+        return {"stage": stage, "role": _ROLES.get(step, name)}
+    if stage == "tool":
+        return {"stage": stage, "tool_name": name if name in _LABELS["tool_name"] else "other"}
+    return {"stage": stage}
 
 
 def _event(message, query):
@@ -131,8 +201,14 @@ def _failure(error):
     return "unavailable"
 
 
-def _logs(session, query, now):
+def _logs(session, query, now, fields, token=None):
+    if query.days:
+        midnight = now.astimezone(KST).replace(hour=0, minute=0, second=0, microsecond=0)
+        start = midnight - timedelta(days=query.days - 1)
+    else:
+        start = now - timedelta(hours=query.hours)
     conditions = [f'$.schema = "{run_log.SCHEMA}"']
+    conditions.extend(f'$.{key} = "{value}"' for key, value in fields.items())
     if query.run_id:
         conditions.append(f'$.run_id = "{query.run_id}"')
     if query.errors_only:
@@ -142,7 +218,7 @@ def _logs(session, query, now):
     params = dict(
         logGroupName=_GROUP,
         logStreamNames=[_STREAM],
-        startTime=int((now - timedelta(hours=query.hours)).timestamp() * 1000),
+        startTime=int(start.timestamp() * 1000),
         endTime=int(now.timestamp() * 1000),
         filterPattern="{ " + " && ".join(conditions) + " }",
         startFromHead=False,
@@ -152,13 +228,21 @@ def _logs(session, query, now):
     events = {}
     status = "ok"
     truncated = False
+    used = set()
     try:
         with closing(session.client("logs", config=_CONFIG)) as client:
             for _ in range(3):
+                if token:
+                    used.add(token)
+                    params["nextToken"] = token
                 page = client.filter_log_events(**params)
-                for row in page.get("events", []):
-                    event = _event(row.get("message"), query)
-                    if event is None:
+                rows = page.get("events", [])
+                if not isinstance(rows, list):
+                    status, token = "partial", None
+                    break
+                for row in rows[: params["limit"]]:
+                    event = _event(row.get("message"), query) if isinstance(row, dict) else None
+                    if event is None or any(event.get(k) != v for k, v in fields.items()):
                         status = "partial"
                         continue
                     key = event["run_id"], event["segment_id"], event["sequence"]
@@ -166,12 +250,25 @@ def _logs(session, query, now):
                 # 빈 페이지에도 다음 토큰이 올 수 있다. 마지막 페이지의 토큰으로 잘림을 표시한다.
                 token = page.get("nextToken")
                 truncated = bool(token)
-                if not token or token == params.get("nextToken"):
+                if not token:
+                    token = None
                     break
-                params["nextToken"] = token
+                if not isinstance(token, str) or len(token) > 8192 or token in used:
+                    status, token = "partial", None
+                    break
     except (BotoCoreError, ClientError) as error:
+        if query.cursor and not truncated and isinstance(error, ClientError):
+            if error.response.get("Error", {}).get("Code") == "InvalidParameterException":
+                raise _ExpiredCursor from None
         status = "partial" if events else _failure(error)
-    return {"status": status, "truncated": truncated, "events": list(events.values())}
+        # 같은 요청의 다음 쪽이 실패했을 때만 마지막 성공 지점부터 이어서 읽는다.
+        if not truncated:
+            token = None
+    return {"status": status, "truncated": truncated, "events": list(events.values())}, token
+
+
+class _ExpiredCursor(Exception):
+    pass
 
 
 # CloudWatch가 돌려주는 Label, 차원값, 오류 본문은 응답에 포함하지 않는다.
@@ -320,6 +417,16 @@ def dashboard_aws(request: Request):
         if len(request.query_params) != len(request.query_params.multi_items()):
             raise ValueError
         query = _Query.model_validate(dict(request.query_params))
+        if "days" in request.query_params:
+            if (
+                request.query_params["days"] not in {"1", "7", "14", "30"}
+                or "hours" in request.query_params
+            ):
+                raise ValueError
+            if query.step is not None and (query.step not in STEPS or query.run_id):
+                raise ValueError
+        elif query.cursor or query.step is not None:
+            raise ValueError
     except ValueError:
         return JSONResponse({"detail": "조회 조건을 확인해 주세요."}, 422, headers=_HEADERS)
 
@@ -330,29 +437,42 @@ def dashboard_aws(request: Request):
     if not re.fullmatch(r"[a-z]{2}(?:-[a-z]+){1,3}-[0-9]", region):
         region = ""
         status = "unconfigured" if enabled else "disabled"
+    token = None
+    fields = _step_fields(query.step)
+    if query.days:
+        actor = getattr(getattr(request.state, "scope", None), "user_id", None)
+        if not isinstance(actor, UUID):
+            return JSONResponse({"detail": "대시보드 인증이 필요합니다."}, 403, headers=_HEADERS)
+        binding = (actor, region, query.days, query.run_id, query.errors_only, query.step)
+        if query.cursor:
+            previous = _resume(binding, query.cursor)
+            if not previous:
+                return _expired()
+            now, token = previous.observed_at, previous.token
     if enabled and region:
         if not _SLOTS.acquire(blocking=False):
             return JSONResponse({"detail": "잠시 후 다시 조회하세요."}, 429, headers=_HEADERS)
         try:
             session = boto3.Session(region_name=region)
-            metrics = _metrics(session, query, now)
-            logs = _logs(session, query, now)
+            if not query.days:
+                metrics = _metrics(session, query, now)
+            logs, token = _logs(session, query, now, fields, token)
             status = "ok"
+        except _ExpiredCursor:
+            return _expired()
         except BotoCoreError as error:
             status = _failure(error)
         finally:
             _SLOTS.release()
     if status != "ok":
+        token = None
         metrics = {"status": status, "series": []}
         logs = {"status": status, "truncated": False, "events": []}
-    return JSONResponse(
-        dict(
-            enabled=enabled,
-            region=region,
-            hours=query.hours,
-            observed_at=now.isoformat(),
-            metrics=metrics,
-            logs=logs,
-        ),
-        headers=_HEADERS,
-    )
+    body = dict(enabled=enabled, region=region, observed_at=now.isoformat(), logs=logs)
+    if query.days:
+        logs["cursor"] = _remember(binding, now, token) if token else None
+        logs["step"] = ".".join(fields.values()) or None
+        body["days"] = query.days
+    else:
+        body.update(hours=query.hours, metrics=metrics)
+    return JSONResponse(body, headers=_HEADERS)

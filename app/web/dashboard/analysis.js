@@ -257,14 +257,14 @@ export function serverSummary(report, error, expanded) {
     ? `<dl class="kpis">
     ${kpi("종료된 실행", num(root.calls), "취소 " + num(root.cancelled) + "건 포함")}
     ${kpi("완료율", pct(root.statuses.completed ?? 0, root.calls), "완료 " + num(root.statuses.completed ?? 0) + "건")}
-    ${kpi("실패", num(root.failed), root.calls ? "실패율 " + pct(root.failed, root.calls) : "종료 기록 없음", root.failed ? "bad" : "")}
+    ${kpi("실패", root.failed ? `<button class="plain bad" data-diagnostic-step="task" data-failures aria-label="실패 ${num(root.failed)}건 · 실행 오류와 경고 보기">${num(root.failed)} ↗</button>` : num(root.failed), root.calls ? "실패율 " + pct(root.failed, root.calls) : "종료 기록 없음", root.failed ? "bad" : "")}
     ${kpi("종료 미확인", num(root.unfinished), "종료 건수에서 제외")}
     ${kpi("소요 시간 P95", ms(root.p95_ms), "중앙값 " + ms(root.p50_ms))}</dl>`
     : '<p class="server-note">이 기간에 전체 실행 지표가 수집되지 않았습니다.</p>';
   const rows = top
     .map(
       (s) =>
-        `<tr><th scope="row">${esc(s.label)}</th><td>${bar(s.share, 1, pct(s.share, 1), "blue")}</td><td>${num(s.calls)}</td><td>${ms(s.self_p95_ms)}</td></tr>`,
+        `<tr><th scope="row"><button class="text" data-diagnostic-step="${esc(s.step)}">${esc(s.label)}</button></th><td>${bar(s.share, 1, pct(s.share, 1), "blue")}</td><td>${num(s.calls)}</td><td>${ms(s.self_p95_ms)}</td></tr>`,
     )
     .join("");
   const details = `<div class="server-grid">
@@ -274,10 +274,13 @@ export function serverSummary(report, error, expanded) {
     <div class="server-failures"><h2>단계별 실패</h2>${
       byFailure
         .slice(0, 5)
-        .map((s) => `<span>${esc(s.label)} <b class="bad">${num(s.failed)}건</b></span>`)
+        .map(
+          (s) =>
+            `<button class="text" data-diagnostic-step="${esc(s.step)}" data-failures>${esc(s.label)} <b class="bad">${num(s.failed)}건</b></button>`,
+        )
         .join("") || "관측된 실패 없음"
     }</div>
-    <small>한 번의 실행에서 여러 단계가 실패할 수 있습니다. 자체 시간은 하위 호출과 사용자 응답 대기를 뺀 시간입니다.</small>`;
+    <small>단계 이름을 누르면 해당 단계의 진단 로그를 볼 수 있습니다. 한 번의 실행에서 여러 단계가 실패할 수 있습니다. 자체 시간은 하위 호출과 사용자 응답 대기를 뺀 시간입니다.</small>`;
   return `<section class="server-summary"><div class="row"><h2>서버 전체</h2><small>${period}</small></div>${data}
     ${expanded ? details : "<details><summary>종료 결과와 병목 보기</summary>" + details + "</details>"}</section>`;
 }
