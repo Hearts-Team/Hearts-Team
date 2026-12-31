@@ -148,6 +148,13 @@ def test_map_marks_the_named_place_and_merges_the_same_center(send):
     assert maps[0].merged(other) is other
 
 
+def test_widens_only_when_nothing_is_close(send):
+    send.side_effect = [found(), found(place("먼 모텔", HERE[0] + 0.02, HERE[1]))]
+    text, outcome = call(AsyncMock(return_value=HERE), query="모텔")
+    assert [c.args[0].url.params["radius"] for c in send.await_args_list] == ["1000", "3000"]
+    assert outcome == ToolOutcome.SUCCEEDED and json.loads(text)["radius_m"] == 3000
+
+
 def test_two_searches_share_one_location_request(send):
     locate = AsyncMock(return_value=HERE)
     send.return_value = found()
