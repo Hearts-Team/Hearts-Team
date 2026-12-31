@@ -520,7 +520,7 @@ Hearts 자체 할 일을 [서버 DB](../app/integration/widget_store.py)에 저�
 
 ### Playground에서 Runtime 고르기
 
-기본값은 기존 Runtime입니다. 웹 설정 `GET /config`의 `runtime_7a`가 참일 때 **7a · 큐 + Worker**를 선택할 수 있습니다. 선택한 텍스트 요청만 `POST /runs/queue`로 보냅니다. 앱과 개발자 API는 기존 `POST /api/runs`를 사용합니다. [Android 시험 계정](#android-일반-채팅에서-7a-시험하기)도 웹 전용 경로를 호출하지 않습니다.
+기본값은 기존 Runtime입니다. 웹 설정 `GET /config`의 `runtime_7a`가 참일 때 **7a · 큐 + Worker**를 선택할 수 있습니다. 선택한 텍스트 요청만 `POST /runs/queue`로 보냅니다. 앱과 개발자 API는 기존 `POST /api/runs`를 사용합니다. [Android 일반 채팅](#android-일반-채팅에서-7a-시험하기)도 웹 전용 경로를 호출하지 않습니다.
 
 - `runtime`은 `7a`로 지정하고 `message`, `mode`(mock, openai, bedrock), `request_id`(UUID)를 함께 보냅니다. 기존 루프는 `previous_run_id`로 대화를 이어갈 수 있습니다. `agent_loop`가 `7c`(가상 조회) 또는 `7c-tools`(실제 조회)이면 이전 대화를 받지 않습니다. 실제 조회는 OpenAI와 Bedrock에서만 가능합니다. `llm_gateway`는 OpenAI에서만 선택하며 혼합 정책은 7c에서만 사용합니다. 첨부·음성·기기 제어용 필드는 받지 않습니다.
 - 원 실행이 있는 동안 같은 접수의 재전송은 같은 실행을 반환합니다. 같은 요청 ID로 Runtime이나 입력을 바꾸면 409입니다. PostgreSQL 미설정이나 Worker 기동 실패 시 503을 반환합니다. 큐 포화가 확인되면 입력을 소비하지 않고 429를 반환합니다. 확인 직후에 큐가 찬 경우에는 미접수가 확실할 때만 같은 턴으로 최대 2분 기다립니다. 큐 처리가 불확실해도 기존 경로로 다시 보내지 않습니다.
@@ -529,9 +529,9 @@ Hearts 자체 할 일을 [서버 DB](../app/integration/widget_store.py)에 저�
 
 ### Android 일반 채팅에서 7a 시험하기
 
-[서버에서 지정한 계정](development.md#android-채팅의-7a-배정)만 대상입니다. 인증한 API 사용자와 일치하고 `X-Hearts-Platform: android` 헤더가 하나일 때, `message`와 유효한 `request_id`만 보내거나 `previous_run_id`를 함께 보내는 일반 채팅을 7a로 시작합니다. 플랫폼 표시는 기기 인증 수단이 아닙니다. 같은 계정의 다른 키로도 이 요청 형식을 보내면 대상입니다.
+[서버 설정](development.md#android-채팅의-7a-배정)에 따라 인증된 API 사용자 전체 또는 한 계정에 적용합니다. 대상 사용자가 보낸 요청에 `X-Hearts-Platform: android` 헤더가 하나일 때, `message`와 유효한 `request_id`만 보내거나 `previous_run_id`를 함께 보내는 일반 채팅을 7a로 시작합니다. 플랫폼 표시는 기기 인증 수단이 아닙니다. 같은 계정의 다른 키로도 이 요청 형식을 보내면 대상입니다.
 
-- 7a도 서버 기본 모델을 따릅니다. 예외로 서버에서 같은 계정에 [Gateway 정책](development.md#android-채팅의-7a-배정)을 지정하면 새 OpenAI 일반 채팅의 응답에 `runtime`과 `llm_gateway`(`auto`, `luna`, `terra`)가 함께 표시됩니다. 이때 OpenAI 키가 없거나 역할 설정과 충돌하면 새 실행을 만들지 않고 422를 반환합니다. Bedrock과 다른 계정에는 적용하지 않습니다.
+- 전체 적용 시 새 OpenAI 일반 채팅의 응답에 `runtime=7a`와 `llm_gateway=auto`가 함께 표시됩니다. 한 계정만 지정한 경우 해당 사용자의 [Gateway 정책](development.md#android-채팅의-7a-배정)이 설정됐을 때만 `llm_gateway`(`auto`, `luna`, `terra`)를 표시합니다. 정책 적용에 필요한 OpenAI 키가 없거나 역할 설정이 충돌하면 새 실행을 만들지 않고 422를 반환합니다. Bedrock은 7a만 적용합니다.
 - 앱은 기존 Agent Loop, SSE, 조회·답변·승인·취소 API를 사용합니다. 파일, 음성, 기기 작업, 명시적 모델 지정과 제안 처리는 기존 경로를 유지합니다. `/api/runs` 본문에서 Runtime·Agent Loop·Gateway를 고를 수 없습니다.
 - 응답의 `runtime`이 `7a`인 실행에만 위 큐 규칙을 적용합니다. 원 실행이 남아 있는 동안 같은 입력과 키로 같은 접수를 다시 보내면 서버의 배정 설정이 바뀌어도 원 실행을 반환합니다. 중복 여부는 최초 실행의 규칙을 따릅니다. 7a는 키와 이전 실행 ID까지 대조하고, 기존 일반 경로는 이전 실행 ID를 별도로 저장하거나 비교하지 않습니다. 미확정 접수와 충돌하면 409로 중단합니다. 설정 변경 뒤에도 기존 대기의 답변과 승인은 원 실행을 이어갑니다.
 
@@ -562,7 +562,7 @@ Gateway가 **서버 기본**이면 기존 루프는 `POST /runs`, 7c 가상 조�
 
 - 기존 루프나 가상 조회에서 직접 고르면 웹 전용 `POST /runs/gateway`에 `message`, `mode` 값 `openai`, `request_id`와 `llm_gateway` 값 `auto`, `luna`, `terra` 중 하나를 보냅니다. 기존 루프에서는 `previous_run_id`로 같은 제공자의 대화를 이을 수 있습니다. 7c 가상 조회는 `agent_loop` 값 `7c`를 보내고 이전 대화를 받지 않습니다.
 - 가상 조회의 혼합은 같은 경로에 `agent_loop` 값 `7c`와 `llm_gateway` 값 `hybrid`를 함께 보냅니다. 기존 루프에서는 422를 반환합니다. 앱과 개발자 API 및 서버 기본 설정은 그대로입니다.
-- 실행 조회와 결과에는 웹에서 직접 고르거나 [Android 시험 계정](#android-일반-채팅에서-7a-시험하기)에 별도 정책을 적용했을 때만 `llm_gateway`가 포함됩니다. 실제 사용한 모델과 호출 수는 실행 요약에서 확인합니다. 같은 실행을 다시 구독하거나 질문에 답할 때는 모델 정책을 다시 선택하지 않습니다.
+- 실행 조회와 결과에는 웹에서 직접 고르거나 [Android 일반 채팅](#android-일반-채팅에서-7a-시험하기)에 별도 정책을 적용했을 때만 `llm_gateway`가 포함됩니다. 실제 사용한 모델과 호출 수는 실행 요약에서 확인합니다. 같은 실행을 다시 구독하거나 질문에 답할 때는 모델 정책을 다시 선택하지 않습니다.
 - 같은 소유자의 같은 요청 ID로 선택 방식을 바꾸면 409를 반환합니다. 서버 기본과 같은 모델을 직접 골라도 다른 선택입니다. OpenAI 키가 없거나 자동 선택과 역할 설정이 충돌하면 새 실행 전에 422를 반환합니다. 다른 모델이나 루프로 자동 전환하지 않습니다.
 
 ### Playground에서 실시간 수신 고르기
@@ -995,7 +995,7 @@ data: {"run_id":"…","search":{"query":"서울 날씨","sources":[{"title":"예
 
 ## 공통 Runtime 대기열
 
-[명령](../app/runtime/queue/commands.py)과 [PostgreSQL 저장소](../app/runtime/queue/store.py)는 별도 실행부용 Python 경계입니다. 웹에서 [7a를 선택한 실행](#playground에서-runtime-고르기)과 [Android 시험 계정의 일반 채팅](#android-일반-채팅에서-7a-시험하기)이 [실행 턴 처리기](../app/runtime/queued_turn.py)를 공유합니다. 앱의 HTTP·SSE 처리와 Proactivity 실행은 유지합니다. 이 처리기는 같은 프로세스의 원 실행만 호출합니다. 다른 처리기는 격리한 시험 DB와 합성 참조를 씁니다.
+[명령](../app/runtime/queue/commands.py)과 [PostgreSQL 저장소](../app/runtime/queue/store.py)는 별도 실행부용 Python 경계입니다. 웹에서 [7a를 선택한 실행](#playground에서-runtime-고르기)과 [Android 일반 채팅](#android-일반-채팅에서-7a-시험하기)이 [실행 턴 처리기](../app/runtime/queued_turn.py)를 공유합니다. 앱의 HTTP·SSE 처리와 Proactivity 실행은 유지합니다. 이 처리기는 같은 프로세스의 원 실행만 호출합니다. 다른 처리기는 격리한 시험 DB와 합성 참조를 씁니다.
 
 1. 서버가 인증한 `Scope`와 논리적 제출자를 확인합니다. [Handler](../app/runtime/queue/commands.py)에 명령 이름, 버전, 허용 제출자, 범위별 참조 검증 함수, 실행 함수, 도구 그룹, 변경과 모델 호출 권한을 등록합니다. 입력·체크포인트·선택·결과는 처리기별 형식과 버전, 소유자, 현재 권한을 검증할 수 있는 불변 UUID 참조입니다. 검증 함수는 DB 잠금 중에도 호출하므로 외부 통신을 하지 않습니다. 처리기는 신뢰하는 서버 코드이며 주입한 권한만 사용하고 자식 호출을 모두 기다려야 합니다.
 2. Runtime 소유 스키마의 쓰기 연결 풀로 `Commands(pool, registry)`를 만듭니다. 배포 준비 때 `await commands.setup()`으로 [테이블](../app/runtime/queue/schema.sql)을 한 번 준비합니다. 공통 접수·조회 함수는 Worker를 시작하지 않습니다. 서버는 웹과 앱의 첫 7a 요청을 접수하거나 저장된 7a 질문·승인을 재개하기 전에 실행부를 준비합니다. 실행 프로세스는 같은 DB와 지원 버전 목록으로 `WorkerPool(JobQueue(pool, registry))`을 만들고 `await workers.run()`을 한 번 호출합니다. 알림용 autocommit 연결 하나 외에 짧은 거래용 연결이 필요합니다. 정상 종료 시 `workers.stop()` 후 실행 종료까지 기다립니다. 기본 30초 안에 정리가 끝나지 않으면 취소를 전달하고 미확정 티켓을 보존합니다. 취소에 응답하지 않는 프로세스는 외부 감독자가 종료합니다. [실제 조립과 대역](../tests/runtime/queue/test_pool.py)을 참고합니다.

@@ -188,11 +188,14 @@ def install_playground(
     app.state.person_of = KeyPeople(engine) if engine is not None else None
     admin = os.getenv("DEVELOPER_KEYS_ADMIN", "").strip() if engine is not None else ""
     team_usage_key_id = os.getenv("HEARTS_TEAM_USAGE_KEY_ID", "").strip().lower()
+    android_all = os.getenv("HEARTS_ANDROID_7A_ALL") == "1"
     android_queue_user = os.getenv("HEARTS_ANDROID_7A_USER_ID", "").strip().lower()
     android_gateway_user = os.getenv("HEARTS_ANDROID_GATEWAY_USER_ID", "").strip().lower()
     android_gateway = os.getenv("HEARTS_ANDROID_GATEWAY_POLICY", "").strip().lower()
-    # 7a 시험 대상을 바꿔도 이전 계정의 Gateway 정책은 따라가지 않는다.
-    if android_gateway_user != android_queue_user or android_gateway not in (
+    # 전체 적용 시 한 계정에만 지정한 고정 모델을 다른 사용자에게 전파하지 않는다.
+    if android_all:
+        android_gateway = "auto"
+    elif android_gateway_user != android_queue_user or android_gateway not in (
         "auto",
         "luna",
         "terra",
@@ -364,9 +367,9 @@ def install_playground(
             and str(session_key_id) == team_usage_key_id
         )
         request.state.scope = scope_for(*identity)
-        # 플랫폼 표시는 클라이언트 구분용이다. 실험 계정은 인증한 API 범위로만 판정한다.
-        request.state.android_queue = (
-            identity[0] == "api" and str(request.state.scope.user_id) == android_queue_user
+        # 인증된 API 사용자만 대상이다. 플랫폼과 일반 채팅 형식은 실행 접수 시 확인한다.
+        request.state.android_queue = identity[0] == "api" and (
+            android_all or str(request.state.scope.user_id) == android_queue_user
         )
         request.state.android_gateway = android_gateway if request.state.android_queue else None
         # 앱에서 연결한 Gmail은 API 소유 범위에 있다. 같은 키로 로그인한 웹 화면은 조회에만 쓴다.
