@@ -119,6 +119,7 @@ class SearchFields:
     charset: str = "utf-8"
     own: list[tuple[str, str]] = field(default_factory=list)
     buttons: list[tuple[str, str]] = field(default_factory=list)
+    address: str = ""  # The address of the page just before Hearts typed.
 
     @classmethod
     async def read(cls, ref: Target):
@@ -126,7 +127,7 @@ class SearchFields:
             f"(s,i) => ({FORM_FIELDS})(s.controls[i].query)", ref.position
         )
         own, buttons = ([tuple(pair) for pair in data[key]] for key in ("sent", "buttons"))
-        return cls(data["name"], data["charset"], own, buttons)
+        return cls(data["name"], data["charset"], own, buttons, ref.frame.url)
 
     async def edited(self, node: ElementHandle):
         """Hearts changed this one field, so its new value is expected in the request."""
@@ -146,6 +147,16 @@ class SearchFields:
                     max_num_fields=64,
                 )
 
+    def _asks_more(self, sent: list[tuple[str, str]]) -> bool:
+        """A second search word makes the results answer another question. A search within
+        results repeats the word that is already in the address of the page."""
+        shown = [pair for pairs in self._read(urlsplit(self.address).query) for pair in pairs]
+        return any(
+            value and unquote(name).casefold() in QUERY_NAMES
+            for name, value in sent
+            if (name, value) not in self.buttons + shown
+        )
+
     def declared(self, url: str, term: str, dates: dict, *, submit: bool) -> bool:
         """A request to the address that the form names: the term and the form's own values.
 
@@ -160,7 +171,7 @@ class SearchFields:
                 continue
             others = [pair for pair in sent if pair[0] != self.name]
             added = [pair for pair in others if pair not in self.own + self.buttons]
-            if any(_asks_more(pair) for pair in others if pair not in self.buttons):
+            if self._asks_more(others):
                 continue
             if not added:
                 return True
@@ -199,17 +210,11 @@ class SearchFields:
                 not any(name in known and (name, value) not in page for name, value in others)
                 and not (self.name and any(name == self.name for name, _ in others))
                 and set(dates.values()) <= {value for _, value in others}
-                and not any(_asks_more(pair) for pair in others if pair not in self.buttons)
+                and not self._asks_more(others)
                 and _harmless(others, term)
             ):
                 return True
         return False
-
-
-def _asks_more(pair: tuple[str, str]) -> bool:
-    """A second search word makes the results answer another question."""
-    name, value = pair
-    return bool(value) and unquote(name).casefold() in QUERY_NAMES
 
 
 def _harmless(added: list[tuple[str, str]], term: str) -> bool:

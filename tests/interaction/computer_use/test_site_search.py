@@ -450,6 +450,69 @@ def test_changed_search_is_refused_and_nothing_leaves(html):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("first, sent", [("ink", True), ("paper", False)])
+@pytest.mark.parametrize("form", [True, False])
+def test_a_search_within_results_keeps_only_the_word_of_the_page(first, sent, form):
+    refine = '<input type="search" name="again" aria-label="결과 내 재검색">'
+    # A real results page names the search that it answers.
+    shown = "<p id='shown'></p><script>shown.textContent = '결과 ' + location.search;</script>"
+    results = shown + (
+        f'<form action="/search"><input type="hidden" name="q" value="{first}">{refine}</form>'
+        if form
+        else refine
+        + """<script>const box = document.querySelector("input"); box.onkeydown = e => {
+          if (e.key === "Enter") location.href = "/search?q=%s&again=" + box.value; };</script>"""
+        % first
+    )
+
+    async def scenario():
+        async with site(FORM, {HOME + "search": results}) as (session, view, requests):
+            _, view = await search(session, view)
+            requests.clear()
+            _, view = await search(session, view, "blue")
+            if sent:
+                assert view["state"] == "ready"
+                assert fields(requests[0][1]) == {"q": "ink", "again": "blue"}
+            else:
+                assert view == {"error": "invalid_action"} and not requests
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("now, allowed", [("ink", True), ("paper", False)])
+def test_a_filter_that_changes_the_address_changes_the_word_of_the_page(now, allowed):
+    results = f"""<p id="shown"></p><form action="/search"><input type="hidden" name="q" value="ink">
+      <select name="sort" aria-label="정렬"><option>정확도순</option><option>가격순</option></select>
+      <input type="search" name="again" aria-label="결과 내 재검색"><button>검색</button></form>
+      <script>shown.textContent = "결과 " + location.search;
+      document.querySelector("select").onchange = () =>
+        history.replaceState(null, "", "/search?q={now}");</script>"""
+
+    async def scenario():
+        async with site(FORM, {HOME + "search": results}) as (session, view, requests):
+            _, view = await search(session, view)
+            requests.clear()
+            (index,) = offered(view, "select")
+            view = await session.step(
+                {
+                    "action": "select",
+                    "index": index,
+                    "value": "가격순",
+                    "revision": view["revision"],
+                }
+            )
+            assert view["state"] == "editing", view
+            assert session.page.url == HOME + f"search?q={now}"
+            _, view = await search(session, view, "blue")
+            if allowed:
+                assert view["state"] == "ready"
+                assert fields(requests[0][1]) == {"q": "ink", "sort": "가격순", "again": "blue"}
+            else:
+                assert view == {"error": "invalid_action"} and not requests
+
+    asyncio.run(scenario())
+
+
 def test_hosts_that_share_only_a_public_suffix_are_two_sites():
     from playwright.async_api import async_playwright
 
