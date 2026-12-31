@@ -64,6 +64,9 @@ class Found(BaseModel):
     places: list[MapPlace]
 
     def merged(self, later: "Found") -> "Found":
+        """같은 기준으로 여러 업종을 찾으면 한 지도에 모으고, 기준이 바뀌면 나중 것만 쓴다."""
+        if self.center != later.center:
+            return later
         return Found(center=self.center, places=self.places + later.places)
 
     def shown(self, answer: str) -> NearbyMap | None:
