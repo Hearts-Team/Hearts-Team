@@ -1,14 +1,23 @@
 """새 메일로 이미 알린 내용을 대화에서 다시 본다. 메일 본문은 읽지 않는다."""
 
+import asyncio
 import json
+import logging
 from collections.abc import Callable
 
+import sqlalchemy as sa
 from langchain_core.tools import tool
 
 from app.contracts import ToolOutcome
 from app.contracts.interfaces import ToolSpec
+from app.integration.connections import TokenUnavailable
 from app.integration.connectors.schedule import SEOUL
-from app.integration.gmail_mail import RecentMail
+from app.integration.mail_notices import SavedNotice
+
+logger = logging.getLogger(__name__)
+
+# 최신순 알림과, 많아서 뺀 건수.
+type Read = Callable[[], tuple[list[SavedNotice], int]]
 
 NAME = "get_mail_notices"
 RULES = (
@@ -22,31 +31,40 @@ RULES = (
 )
 
 
-def mail_notices_tool(read: Callable[[], list[RecentMail]]) -> ToolSpec:
+def mail_notices_tool(read: Read) -> ToolSpec:
     @tool(
         NAME,
         response_format="content_and_artifact",
-        description="Hearts가 새 메일을 보고 이 사용자에게 알린 내용을 최신순으로 조회한다. "
-        "정정되어 바뀐 옛 알림은 빠진다. 메일 본문은 읽을 수 없다.",
+        description="Hearts가 새 메일을 보고 최근 30일 동안 이 사용자에게 알린 내용을 최신순으로 "
+        "조회한다. 정정되어 바뀐 옛 알림은 빠진다. 메일 본문은 읽을 수 없다.",
     )
     async def get_mail_notices() -> tuple[str, ToolOutcome]:
-        notices = [
-            {
-                "notice": judgment.message,
-                "subject": mail.subject,
-                "from": mail.sender,
-                "received_at": mail.received_at.astimezone(SEOUL).isoformat(),
-            }
-            for mail in sorted(read(), key=lambda mail: mail.received_at, reverse=True)
-            # 조회한 직후 연결을 끊으면 판단이 비워진다.
-            if (judgment := mail.judgment)
-        ]
-        if not notices:
-            # 서버를 다시 시작해도 비워지므로 알린 적이 없다고 단정하지 않는다.
+        try:
+            saved, omitted = await asyncio.to_thread(read)
+        except (TokenUnavailable, sa.exc.SQLAlchemyError) as error:
+            logger.warning("mail_notice_lookup_failed reason=%s", type(error).__name__)
+            return (
+                "지금은 메일 알림을 확인하지 못했습니다. 알림이 없다고 말하거나 내용을 추측하지 마세요.",
+                ToolOutcome.FAILED,
+            )
+        if not saved:
+            # 30일이 지났거나 알리지 않기로 한 메일일 수 있으므로 메일이 없었다고 단정하지 않는다.
             return (
                 "지금 확인할 수 있는 메일 알림이 없습니다. 내용을 추측하지 마세요.",
                 ToolOutcome.SUCCEEDED,
             )
-        return json.dumps(notices, ensure_ascii=False), ToolOutcome.SUCCEEDED
+        found = {
+            "notices": [
+                {
+                    "notice": mail.message,
+                    "subject": mail.subject,
+                    "from": mail.sender,
+                    "received_at": mail.received_at.astimezone(SEOUL).isoformat(),
+                }
+                for mail in saved
+            ],
+            "older_omitted": omitted,
+        }
+        return json.dumps(found, ensure_ascii=False), ToolOutcome.SUCCEEDED
 
     return ToolSpec(tool=get_mail_notices, needs_approval=False, display_name="메일 알림 확인")

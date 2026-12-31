@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 
+from app.core.config import LUNA_MODEL_ID, OPENAI_MODEL_ID
 from app.runtime import mobile
 from tools.phone_lab.mobile_detail import APP, GOAL, ROW, TITLE, DetailTrial
 
@@ -38,6 +39,7 @@ def answer(op, number=""):
 def lab(proxy, engine, api, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
     monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.setenv("HEARTS_LLM_MODELS", '{"browser_plan":"openai"}')
     monkeypatch.setattr(mobile, "WAIT_SECONDS", 5)
     sent, replies = api
     with shared_client(proxy) as client:
@@ -154,7 +156,12 @@ def test_detail_cycle(lab, order, number, capsys):
     assert [e["receipt_matches"] for e in log if e["stage"] == "observe"] == [None, True]
     assert [e["title_matches"] for e in log if e["stage"] == "evidence"] == [True]
     assert len({e["trial_id"] for e in log}) == 1 and log[0]["run_id"] is None
-    assert [e["attempt"] for e in log if e["stage"] == "llm"] == [1, 1, 1, 1]
+    attempts = [e for e in log if e["stage"] == "llm"]
+    assert [e["attempt"] for e in attempts] == [1, 1, 1, 1]
+    assert [req["model"] for req in sent] == [LUNA_MODEL_ID] + [OPENAI_MODEL_ID] * 3
+    assert [e["role"] for e in attempts] == ["tool_select"] + ["mobile_plan"] * 3
+    assert [e["model_id"] for e in attempts] == [req["model"] for req in sent]
+    assert all(e["cost_nano_usd"] > 0 for e in attempts)
     assert log[-1]["kind"] == "done" and log[-1]["source"] == "synthetic"
 
 

@@ -34,6 +34,16 @@ class Edit(Record):
     edits: dict[Text, str] = Field(min_length=1, json_schema_extra={"additionalProperties": False})
 
 
+class ApproveWithEdits(Record):
+    """웹의 명시적인 수정 후 승인. edit만으로는 실행하지 않는다."""
+
+    approval_id: Id
+    intent: Literal["approve_with_edits"]
+    edits: dict[Text, str] = Field(
+        min_length=1, max_length=16, json_schema_extra={"additionalProperties": False}
+    )
+
+
 class Approve(Record):
     approval_id: Id
     intent: Literal["approve"]
@@ -47,7 +57,7 @@ class Reject(Record):
 
 class Decision(RunCommand):
     action: Literal["decision"]
-    data: Edit | Approve | Reject = Field(discriminator="intent")
+    data: Edit | Approve | ApproveWithEdits | Reject = Field(discriminator="intent")
 
 
 class Cancel(RunCommand):

@@ -1,4 +1,4 @@
-"""별도 Runtime 프로세스에서만 시작하는 Dispatcher와 고정 실행부."""
+"""Runtime 소유자가 명시적으로 시작하는 Dispatcher와 고정 실행부."""
 
 import asyncio
 from contextvars import Context

@@ -52,7 +52,7 @@ NATIVE_CHOICES = 3
 
 
 def iphone_enabled() -> bool:
-    # iPhone 제어를 개발 환경에서만 명시적으로 다시 켤 수 있다.
+    # 전용 개발 서버에서만 이미지와 기존 실험 클라이언트를 지원한다.
     return os.getenv("HEARTS_IPHONE_USE", "") == "1"
 
 
@@ -64,6 +64,13 @@ def enabled(request: Request, platform: str | None = None) -> bool:
     # 실행 시에는 본문의 플랫폼을 우선한다. 그 전에는 기존 Android 앱의
     # OkHttp 기본 헤더도 지원한다. 플랫폼 표시는 인증이나 작업 승인을 대신하지 않는다.
     client = request.headers.get("x-hearts-platform")
+    if client is not None and client.lower() == "ios":
+        # 기능 협상일 뿐이다. API 키, 작업 토큰 및 기존 실행의 기기 검증은 별도다.
+        return (
+            platform in (None, "ios")
+            and len(request.headers.getlist("x-hearts-platform")) == 1
+            and request.headers.getlist("x-hearts-mobile-use") == ["1"]
+        )
     if client is not None and client.lower() != "android":
         return False
     if platform is not None:
@@ -276,19 +283,26 @@ class MobileSession:
             except mobile_use.UnknownTarget as error:
                 choice = None
                 refused[""] = str(error)
+                self.trace.keep("refused", reason=str(error))
                 continue
             except Exception as error:
                 # 모델·파서 예외에 화면 내용이 포함될 수 있어 본문과 예외를 노출하지 않는다.
                 # 비용 한도처럼 분류된 원인만 고정 문구로 알린다.
                 self.undecided = model_failure(error, UNDECIDED)
+                self.trace.keep("refused", reason=f"{type(error).__name__}: {error}")
                 return None
             if choice is None or not self.native:
                 break
             try:
                 self._arguments(choice, screen)
                 break
+            except mobile_use.WrongAction as error:
+                # 검색 버튼에 입력하려 한 경우처럼 다른 동작은 할 수 있으므로 항목을 막지 않는다.
+                refused[""] = str(error)
+                self.trace.keep("refused", op=choice.op, reason=str(error))
             except ValueError as error:
                 refused[choice.target] = str(error)
+                self.trace.keep("refused", op=choice.op, reason=str(error))
         return choice
 
     async def _choose(self, screen, instructions, previous, refused) -> mobile_use.Choice | None:
@@ -381,7 +395,8 @@ class MobileSession:
             )
         except Repeated:
             return self._handoff(LOOP)
-        except ValueError:
+        except ValueError as error:
+            self.trace.keep("refused", op=choice.op, reason=str(error))
             return self._handoff(self._unconfirmed() or STOP)
         if (
             choice.op == "tap"
@@ -405,6 +420,8 @@ class MobileSession:
         self.previous = {"op": choice.op, "screen_rev": screen.screen_rev, "args": prior_args}
         if isinstance(choice, mobile_use.VisualChoice):
             self.previous.update(scene=choice.scene, route=choice.route)
+        # 기기가 실행한 결과는 다음 판단의 입력에 previous.status로 남는다.
+        self.trace.keep("command", op=choice.op, app=screen.app_key, args=prior_args)
         return command
 
     def _unconfirmed(self) -> str:

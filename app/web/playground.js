@@ -3,11 +3,16 @@ const form = $("form");
 const base = location.pathname === "/admin/" ? "/admin" : "";
 const input = $("#question");
 const mode = $("#mode");
+const defaultRuntime = $("#defaultRuntime");
+const queueRuntime = $("#queueRuntime");
 const llmGateway = $("#llmGateway");
+const hybridGateway = $("#llmGateway option[value=hybrid]");
 const readLoop = $("#readLoop");
+const toolsLoop = $("#toolsLoop");
 const defaultLoop = $("#defaultLoop");
 const sseTransport = $("#sseTransport");
 const wsTransport = $("#wsTransport");
+const commandTransport = $("#commandTransport");
 const transportNotice = $("#transportNotice");
 const originalPlaceholder = input.placeholder;
 const intro = $("#welcome p");
@@ -21,12 +26,44 @@ const readPrompts = [
   "일정 알려줘",
 ];
 
+const readTools = [
+  {key:"calendar", name:"Hearts에 저장된 내 일정", example:"내일 내 일정 알려줘"},
+  {key:"browser", name:"공개 HTTPS 문서의 제목과 설치 명령(실행 안 함)", example:"https://example.com/ 문서 제목 알려줘"},
+];
+
+function toolEnabled(tool) {
+  return config?.read_tools?.[tool.key] === true;
+}
+
+function toolsUnavailable() {
+  if (!readTools.some(toolEnabled)) return "서버에 실제 조회 도구가 없습니다.";
+  if (mode.value !== "openai" && mode.value !== "bedrock") {
+    return "실제 조회는 설정된 OpenAI 또는 Bedrock을 선택하세요.";
+  }
+  if (!selectedModel()) return modelHint();
+  return "";
+}
+
+function toolsScope() {
+  return readTools.filter(toolEnabled).map(tool => tool.name).join(" · ");
+}
+
 function showLoop() {
   const read = readLoop.checked;
-  const labels = read ? readPrompts : originalPrompts;
+  const tools = toolsLoop.checked;
+  let labels = read ? readPrompts : originalPrompts;
+  if (tools) labels = toolsUnavailable() ? [] : readTools.map(tool => toolEnabled(tool) && tool.example);
   promptButtons.forEach((button, i) => {
-    button.querySelector("svg").nextSibling.textContent = labels[i];
+    button.hidden = !labels[i];
+    button.querySelector("svg").nextSibling.textContent = labels[i] || "";
   });
+  promptButtons[1].querySelector("use").setAttribute("href", tools ? "#external" : "#clock");
+  if (tools) {
+    const example = labels.find(Boolean);
+    intro.textContent = toolsUnavailable() || toolsScope();
+    input.placeholder = example ? "예) " + example : originalPlaceholder;
+    return;
+  }
   intro.textContent = read ? "가상 일정과 날씨를 조회하고 조건에 따라 카페를 찾아보세요." : defaultIntro;
   input.placeholder = read ? "예) 월요일 일정과 그 장소의 날씨 알려줘" : originalPlaceholder;
 }
@@ -93,6 +130,11 @@ function showHint(error = "") {
     hint.textContent = "화면을 닫아도 이미 연결된 통화는 계속됩니다.";
     return;
   }
+  if (!error && toolsLoop.checked) {
+    hint.className = "";
+    hint.textContent = toolsUnavailable() || modelHint();
+    return;
+  }
   if (!error && readLoop.checked) {
     hint.className = "";
     const model = mode.value === "mock" ? "오프라인" : modelHint();
@@ -105,22 +147,38 @@ function showHint(error = "") {
 
 function updateControls() {
   mode.disabled = busy;
+  const unavailable = toolsUnavailable();
+  $("#mode option[value=mock]").disabled = toolsLoop.checked;
+  $("#mode option[value=openai]").disabled = toolsLoop.checked && !config?.openai_model;
+  $("#mode option[value=bedrock]").disabled = toolsLoop.checked && !config?.bedrock_model;
+  const queueReady = config?.runtime_7a === true;
+  defaultRuntime.disabled = busy || phoneActive;
+  queueRuntime.disabled = busy || phoneActive || !queueReady;
+  queueRuntime.title = queueReady ? "" : "7a를 사용하려면 서버에 PostgreSQL 설정이 필요합니다.";
   const gatewayReady = mode.value === "openai" && !!config?.openai_model;
   llmGateway.disabled = busy || phoneActive || !gatewayReady;
-  if (!gatewayReady && !busy) llmGateway.value = "";
+  hybridGateway.disabled = !gatewayReady || defaultLoop.checked;
+  if (!busy && (!gatewayReady || (hybridGateway.disabled && hybridGateway.selected))) {
+    llmGateway.value = "";
+  }
   llmGateway.options[0].textContent = mode.value !== "openai" ? "OpenAI 전용" :
     gatewayReady ? "서버 기본" : "OpenAI 설정 필요";
   defaultLoop.disabled = readLoop.disabled = busy || phoneActive;
+  toolsLoop.disabled = busy || phoneActive || !!unavailable;
+  toolsLoop.parentElement.title = unavailable;
   sseTransport.disabled = wsTransport.disabled = busy || phoneActive;
-  $("#phone").hidden = readLoop.checked || !config?.phone_enabled;
+  $("#phone").hidden = !defaultLoop.checked || !config?.phone_enabled;
   $("#reset").disabled = busy || phoneActive;
   $("#phone").disabled = busy || phoneActive;
   input.disabled = busy || phoneActive;
   send.classList.toggle("stop", busy);
   send.setAttribute("aria-label", busy ? "실행 중지" : "전송");
-  send.disabled = busy ? !current?.path : phoneActive || !input.value.trim();
+  send.disabled = busy ? !current?.path :
+    phoneActive || !input.value.trim() || (toolsLoop.checked && !!unavailable);
   $("#modeNote").textContent = mode.value === "mock" ? "오프라인" : selectedModel() || "설정 필요";
   $("#openaiKey").hidden = !config || config.shared || mode.value !== "openai";
+  commandTransport.disabled = wsTransport.disabled;
+  if (busy && current?.commands && !current.commandsReady) send.disabled = true;
   $("#openaiKey").disabled = busy;
   $("#openaiKey").textContent = config?.openai_model ? "OpenAI 키 변경" : "OpenAI 키 입력";
 }
@@ -520,7 +578,7 @@ const previousRun = storedId(savedRun) || storedId(savedRun, true);
 function rememberRun(run, waiting = false) {
   try {
     sessionStorage.setItem(savedRun, run.id);
-    if (run.webSocket) sessionStorage.setItem(savedTransport, "7b");
+    if (run.webSocket) sessionStorage.setItem(savedTransport, run.commands ? "7b-commands" : "7b");
     else sessionStorage.removeItem(savedTransport);
     if (waiting) localStorage.setItem(savedRun, run.id);
   } catch { /* 저장소를 사용할 수 없어도 이미 접수한 실행을 계속 구독한다. */ }
@@ -596,6 +654,8 @@ function questionNotice(view) {
   let destination;
   if (view.agent_loop === "7c") {
     destination = "선택한 범위에서만 가상 일정을 조회해요. 이전 대화에는 연결되지 않아요.";
+  } else if (view.agent_loop === "7c-tools") {
+    destination = "선택한 항목만 실제로 조회해요. 이전 대화에는 연결되지 않아요.";
   } else if (view.mode === "mock") {
     destination = "모의 실행에서는 외부 AI 서비스로 답변을 보내지 않아요.";
   } else if (view.task_preview?.source === "proactive") {
@@ -686,6 +746,10 @@ function showQuestion(run, view) {
     sync();
     note.textContent = "답변을 보내고 있어요…";
     try {
+      if (run.commands) {
+        await run.stream.command("answer", body);
+        return check();
+      }
       received(await api(run.path + "/answer", {
         method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body),
       }));
@@ -746,7 +810,8 @@ function showApproval(run, approval) {
   }
   const note = append(card, "small", "");
   const buttons = append(card, "div", "", "phone-actions");
-  const approve = append(buttons, "button", preview.approve_label, "outline dial");
+  const approveLabel = run.commands && editor ? "수정 내용 승인 · " + preview.approve_label : preview.approve_label;
+  const approve = append(buttons, "button", approveLabel, "outline dial");
   const decline = append(buttons, "button", preview.reject_label, "outline");
   const settle = (text, approved) => {
     run.pendingCard = null;
@@ -779,7 +844,10 @@ function showApproval(run, approval) {
         if (view.status === "waiting_approval" && next) showApproval(run, next);
         return;
       }
-      if (next.status !== "pending") return run.settleApproval(next);
+      if (next.status !== "pending") {
+        if (run.commands) setStatus(view.status);
+        return run.settleApproval(next);
+      }
       note.textContent = "아직 처리되지 않았습니다. 내용을 다시 확인해 주세요.";
       editor?.disable(false);
       approve.disabled = decline.disabled = false;
@@ -797,6 +865,14 @@ function showApproval(run, approval) {
     editor?.disable(true);
     approve.disabled = decline.disabled = true;
     try {
+      if (run.commands) {
+        const edit = approved && body.edits && Object.keys(body.edits).length;
+        const intent = edit ? "approve_with_edits" : approved ? "approve" : "reject";
+        await run.stream.command("decision", {
+          approval_id:body.approval_id, intent, edits:edit ? body.edits : undefined,
+        });
+        return checkDecision();
+      }
       const next = await api(run.path + "/decision", {
         method:"POST", headers:{"Content-Type":"application/json"},
         body:JSON.stringify(body),
@@ -1021,9 +1097,10 @@ function confirmEnd(run, result) {
 function finish(run, result, applied) {
   if (current !== run || !busy) return;
   if (result.run_id) forgetRun(result.run_id);
-  if (result.status === "completed" && !run.read) answered = run.id;
+  if (result.status === "completed" && run.loop === "default") answered = run.id;
   clearTimeout(run.refreshTimer);
   clearTimeout(run.endTimer);
+  if (run.stopHint) transportNotice.textContent = "";
   if (run.confirmed) {
     if (run.pendingCard) run.pendingCard.inert = false;
     transportNotice.textContent = applied ? "" : "최종 결과를 표시했습니다. 마지막 실행 기록은 일부 누락될 수 있습니다.";
@@ -1063,7 +1140,11 @@ function showLiveView(run, view) {
   if (view.approval) showApproval(run, view.approval);
 }
 
-// 7b는 실행의 변경만 알린다. 카드와 추적은 같은 실행의 최신 공개 화면에서 함께 읽는다.
+commandTransport.onchange = () => {
+  transportNotice.textContent = "실행은 HTTP로 시작하고 답변·승인·거절·취소는 WebSocket으로 보냅니다.";
+};
+
+// 구독 알림과 명령 접수에는 본문이 없다. 카드와 추적은 같은 실행의 공개 화면에서 읽는다.
 function subscribeWebSocket(run) {
   const protocol = "hearts.v1";
   const scheme = location.protocol === "https:" ? "wss://" : "ws://";
@@ -1071,10 +1152,15 @@ function subscribeWebSocket(run) {
   const {signal} = controller;
   let socket, timer, subscription;
   let sequence = -1, revision = 0, loading = false, ended = false;
+  let negotiating = false, appliedRevision = 0;
+  const pending = new Map();
   const stream = {
+    command,
+    switchToSse() { fallback(); },
     close() {
       clearTimeout(timer);
       controller.abort();
+      for (const receipt of pending.values()) receipt("unknown_outcome");
       socket?.close();
     },
   };
@@ -1084,8 +1170,11 @@ function subscribeWebSocket(run) {
     if (!active()) return;
     if (run.confirmed) return finish(run, run.confirmed);
     stream.close();
+    const connecting = run.commands && !run.commandsReady;
     run.webSocket = false;
+    run.commands = false;
     sseTransport.checked = true;
+    if (connecting) updateControls();
     rememberRun(run);
     transportNotice.textContent = "WebSocket 연결에 문제가 있어 같은 실행을 SSE로 이어봅니다.";
     replaySse(run);
@@ -1093,12 +1182,44 @@ function subscribeWebSocket(run) {
   const sendFrame = message => socket.send(JSON.stringify({...subscription, ...message}));
   const validStatus = status => typeof status === "string" && status !== "idle" && Object.hasOwn(statusText, status);
 
+  // 접수 결과를 잃어도 같은 명령을 다시 보내지 않는다. 본문 없이 한 번만 확인한다.
+  function command(action, data) {
+    return new Promise((resolve, reject) => {
+      const command_id = crypto.randomUUID?.() ?? randomUuidFallback();
+      let deadline;
+      const receipt = code => {
+        clearTimeout(deadline);
+        pending.delete(command_id);
+        if (!code) return resolve();
+        const status = code === "busy" ? 429 : code === "invalid_input" ? 422 : code === "conflict" ? 409 : 503;
+        const message = status === 429 ? "실행이 많습니다. 잠시 후 다시 시도하세요." : "입력 내용을 확인해 주세요.";
+        reject(Object.assign(new Error(message), {status}));
+      };
+      if (!active() || !appliedRevision || ended) return receipt("unknown_outcome");
+      pending.set(command_id, receipt);
+      deadline = setTimeout(() => {
+        try {
+          sendFrame({type:"command.status", command_id});
+          deadline = setTimeout(fallback, 10000);
+        } catch {
+          fallback();
+        }
+      }, 10000);
+      try {
+        sendFrame({type:"command", command_id, action, data, expected_revision:appliedRevision});
+      } catch {
+        fallback();
+      }
+    });
+  }
+
   // WS 순번은 적용 확인에만 쓴다. 추적 번호는 별도이며 한 번의 조회로 여러 알림을 처리할 수 있다.
   async function refresh() {
     loading = true;
     try {
       while (active()) {
         const seq = sequence;
+        const displayedRevision = revision;
         const version = run.viewVersion;
         const after = lastSequence(run);
         timer = setTimeout(fallback, 10000);
@@ -1123,6 +1244,11 @@ function subscribeWebSocket(run) {
           showLiveView(run, view);
         }
         sendFrame({type:"applied", seq});
+        appliedRevision = displayedRevision;
+        if (run.commands && !run.commandsReady) {
+          run.commandsReady = true;
+          updateControls();
+        }
         if (seq === sequence) break;
       }
     } catch {
@@ -1140,10 +1266,33 @@ function subscribeWebSocket(run) {
         if (socket.protocol !== protocol || frame.type !== "hello") return fallback();
         const sub_id = crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join("-");
         subscription = {run_id:run.id, sub_id};
+        if (run.commands) {
+          if (frame.feature_negotiation !== true || !Array.isArray(frame.features) ||
+              !frame.features.includes("playground.timeline")) return fallback();
+          negotiating = true;
+          return socket.send(JSON.stringify({type:"client.features", features:["playground.commands"]}));
+        }
         return sendFrame({type:"subscribe"});
       }
-      if (ended || frame.run_id !== run.id || frame.sub_id !== subscription.sub_id ||
-          !Number.isSafeInteger(frame.revision) || frame.revision < 1 || frame.revision < revision) {
+      if (negotiating) {
+        if (frame.type !== "features.accepted" || !Array.isArray(frame.features) ||
+            !frame.features.includes("playground.commands") ||
+            typeof frame.features_id !== "string" || !frame.features_id.trim()) return fallback();
+        negotiating = false;
+        return sendFrame({type:"subscribe", features_id:frame.features_id});
+      }
+      if (frame.run_id !== run.id || frame.sub_id !== subscription.sub_id) return fallback();
+      if (run.commands && (frame.type === "ack" || frame.type === "error")) {
+        if (typeof frame.command_id !== "string" || !frame.command_id || sequence < 0) return fallback();
+        const receipt = pending.get(frame.command_id);
+        // 상태 조회와 원 응답이 교차하면 처음 받은 결과만 처리한다.
+        if (!receipt) return;
+        if (frame.type === "ack" && ["accepted", "already_ended"].includes(frame.status)) return receipt();
+        if (frame.type === "error" && frame.retryable === false && frame.code) return receipt(frame.code);
+        return fallback();
+      }
+      if (ended || !Number.isSafeInteger(frame.revision) || frame.revision < 1 ||
+          frame.revision < revision || (run.commands && frame.revision !== 1)) {
         return fallback();
       }
       if (sequence < 0) {
@@ -1212,7 +1361,11 @@ function subscribe(run) {
   stream.addEventListener("approval", onWaiting);
   stream.addEventListener("clarification", onWaiting);
   stream.addEventListener("result", event => finish(run, JSON.parse(event.data)));
-  stream.onopen = () => { run.retries = 0; showHint(); };
+  stream.onopen = () => {
+    if (current !== run || !busy || run.stream !== stream) return;
+    run.retries = 0;
+    showHint(run.stopHint);
+  };
   stream.onerror = async () => {
     if (current !== run || !busy || run.stream !== stream) return;
     // 서버가 재시작되는 동안에는 연결이 거절된다. 이벤트를 처음부터 다시 받고 POST는 반복하지 않는다.
@@ -1259,12 +1412,23 @@ function modelHint() {
       : ".env에서 BEDROCK_PROJECT_ID와 모델 설정을 확인하고 서버를 다시 시작하세요.";
   }
   let gateway = "";
-  if (openai && llmGateway.value) {
+  if (openai && hybridGateway.selected) {
+    gateway = "첫 계획은 Luna가 세웁니다. 서버가 심층 계획이 필요하다고 판단할 때만 Terra를 최대 한 번 호출합니다. ";
+    if (readLoop.checked) gateway += "가상 자료로 ‘월요일 면접 시간과 장소를 교차 확인해 줘’를 시도해 보세요. ";
+  } else if (openai && llmGateway.value) {
     gateway = llmGateway.value === "auto" ? "역할에 따라 상위 모델을 자동 선택합니다. "
       : "상위 모델을 고정합니다. 역할별 서버 설정은 유지합니다. ";
   }
   if (readLoop.checked) {
     return gateway + "질문을 " + provider + "에 전송하며 요금이 발생합니다. 개인 정보와 비공개 링크는 입력하지 마세요.";
+  }
+  if (toolsLoop.checked) {
+    const browser = config.read_tools?.browser === true
+      ? "탐색 판단이 필요하면 서버 설정에 따라 공개 주소와 조회 항목, 화면을 AWS Bedrock 또는 OpenAI에 보냅니다. " : "";
+    const calendar = config.read_tools?.calendar === true ? "내 일정 결과는 모델에 보내지 않습니다. " : "";
+    return "실제 조회만 가능 · 로그인, 변경, 파일, 이전 대화 미지원 · 서버 재시작 시 종료 · " +
+      gateway + "질문을 " + provider + "에 전송하며 요금이 발생합니다. " +
+      browser + calendar + "개인 정보와 비공개 링크는 입력하지 마세요.";
   }
   const memory = config.memory_enabled ? "기억을 다음 대화에도 씁니다. '잊어 줘'라고 하면 지웁니다. " : "";
   const browser = config.browser ? "브라우저 판단에는 AWS를 사용합니다. " : "";
@@ -1284,11 +1448,14 @@ function beginRun(message) {
   const overview = append($("#history"), "div", "", "run-previews");
   const answer = append($("#history"), "div", "실행 중…", "answer");
   answer.classList.toggle("read-loop", readLoop.checked);
+  answer.classList.toggle("tools-loop", toolsLoop.checked);
   const run = {
-    read:readLoop.checked, webSocket:wsTransport.checked,
+    loop:$("input[name=loop]:checked").value, webSocket:wsTransport.checked,
     overview, viewVersion:0, waitVersion:0, answered:new Set(),
     answer, mode:mode.value, rows:new Map(), events:[], retries:0, approvals:new Set(), calls:new Set(),
   };
+  run.commands = commandTransport.checked;
+  run.webSocket ||= run.commands;
   current = run;
   input.value = "";
   input.style.height = "";
@@ -1303,15 +1470,20 @@ function attachRun(run, state) {
   // 이전 접수의 최종 결과가 이미 왔다면 재조회 실패로 그 결과를 잃지 않는다.
   if (!activeStatuses.includes(state.status)) return finish(run, state);
   rememberRun(run, state.status !== "running");
-  showLiveView(run, state);
+  // 양방향은 현재 구독의 화면을 받은 뒤에만 명령을 보낼 수 있다.
+  if (!run.commands) showLiveView(run, state);
   updateControls();
   if (run.webSocket) subscribeWebSocket(run);
   else subscribe(run);
 }
 
-// HTTP 개발 환경에서도 Gateway 요청에는 재접수를 구분할 UUID가 필요하다.
-function gatewayRequestId() {
+// HTTP 개발 환경에서도 7a, Gateway, 실제 조회 요청에는 재접수를 구분할 UUID가 필요하다.
+function requiredRequestId() {
   if (crypto.randomUUID) return crypto.randomUUID();
+  return randomUuidFallback();
+}
+
+function randomUuidFallback() {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   bytes[6] = (bytes[6] & 0x0f) | 0x40;
   bytes[8] = (bytes[8] & 0x3f) | 0x80;
@@ -1321,23 +1493,33 @@ function gatewayRequestId() {
 
 async function start(message) {
   if (!message || busy || phoneActive) return;
+  if (queueRuntime.checked && config?.runtime_7a !== true) {
+    showHint("7a를 사용할 수 없습니다. 기존 Runtime을 선택하거나 서버 설정을 확인하세요.");
+    return;
+  }
+  if (toolsLoop.checked && toolsUnavailable()) return showHint();
   if (mode.value !== "mock" && !selectedModel()) {
     showHint(modelHint());
     return;
   }
   // 접수 응답이 끊긴 뒤 사용자가 같은 요청을 다시 보낼 때만 ID를 유지한다.
   const retry = current?.retryStart;
+  const runtime = queueRuntime.checked ? "7a" : undefined;
   const gateway = (mode.value === "openai" && llmGateway.value) || undefined;
-  const body = retry?.message === message && retry.mode === mode.value && current.read === readLoop.checked
-    && retry.llm_gateway === gateway
+  const loop = $("input[name=loop]:checked").value;
+  const body = retry?.message === message && retry.mode === mode.value && current.loop === loop
+    && retry.runtime === runtime && retry.llm_gateway === gateway
     ? retry : {
-      message, mode:mode.value, request_id:gateway ? gatewayRequestId() : crypto.randomUUID?.(),
-      previous_run_id:readLoop.checked ? undefined : answered,
-      llm_gateway:gateway, agent_loop:gateway && readLoop.checked ? "7c" : undefined,
+      message, mode:mode.value, runtime,
+      request_id:(runtime || gateway || toolsLoop.checked) ? requiredRequestId() : crypto.randomUUID?.(),
+      previous_run_id:defaultLoop.checked ? answered : undefined,
+      llm_gateway:gateway,
+      agent_loop:toolsLoop.checked || ((runtime || gateway) && readLoop.checked) ? loop : undefined,
     };
   const run = beginRun(message);
   try {
-    const path = gateway ? "/runs/gateway" : run.read ? "/runs/read" : "/runs";
+    const path = runtime ? "/runs/queue" : toolsLoop.checked ? "/runs/tools" :
+      gateway ? "/runs/gateway" : readLoop.checked ? "/runs/read" : "/runs";
     const data = await api(path, {
       method:"POST", headers:{"Content-Type":"application/json"},
       body:JSON.stringify(body),
@@ -1359,15 +1541,40 @@ form.onsubmit = async event => {
   const run = current;
   if (!run.path || send.disabled || run.confirmed) return;
   send.disabled = true;
+  const commandStream = run.commands ? run.stream : null;
   try {
-    const result = await api(run.path + "/cancel", {method:"POST"});
+    let result;
+    if (commandStream) {
+      await commandStream.command("cancel", {});
+      if (current !== run || !busy || run.confirmed) return;
+      // 접수 응답을 받은 뒤에도 결과 조회가 멈추면 수동 중지를 다시 열어 둔다.
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3000);
+      try {
+        result = await api(run.path, {signal:controller.signal, cache:"no-store"});
+      } finally {
+        clearTimeout(timer);
+      }
+      if (current !== run || !busy || run.confirmed) return;
+      if (activeStatuses.includes(result.status)) throw Object.assign(new Error(), {status:503});
+    } else {
+      result = await api(run.path + "/cancel", {method:"POST"});
+    }
     // 구독으로 마지막 취소 이벤트까지 받은 다음 화면을 마무리한다.
     if (run.webSocket || run.stream.readyState !== EventSource.OPEN) confirmEnd(run, result);
   } catch (err) {
     if (busy && run === current && !run.confirmed) {
-      showHint(err.status === 503
+      // 명령 저장소에 장애가 있어도 다음 사용자 중지는 기존 HTTP로 보낼 수 있다.
+      // 이번 동작을 HTTP로 자동 재제출하지 않는다.
+      if (commandStream) {
+        commandStream.switchToSse();
+        transportNotice.textContent = "같은 실행을 SSE로 이어봅니다. 다시 중지를 누르면 HTTP로 요청합니다.";
+      }
+      const notice = commandStream || err.status === 503
         ? "실행 중지 여부를 확인하지 못했습니다. 실행 상태를 확인한 뒤 필요하면 다시 중지해 주세요."
-        : "중지하지 못했습니다. 다시 시도하세요.");
+        : "중지하지 못했습니다. 다시 시도하세요.";
+      if (commandStream || run.stopHint) run.stopHint = notice;
+      showHint(notice);
       updateControls();
     }
   }
@@ -1386,13 +1593,17 @@ input.onkeydown = event => {
 for (const button of document.querySelectorAll(".prompts button")) {
   button.onclick = () => start(button.textContent.trim());
 }
-mode.onchange = llmGateway.onchange = () => { updateControls(); showHint(); };
-sseTransport.onchange = wsTransport.onchange = () => { transportNotice.textContent = ""; };
-defaultLoop.onchange = readLoop.onchange = () => {
-  answered = undefined;
+defaultRuntime.onchange = queueRuntime.onchange = mode.onchange = llmGateway.onchange = () => {
+  updateControls();
   showLoop();
   showHint();
+};
+sseTransport.onchange = wsTransport.onchange = () => { transportNotice.textContent = ""; };
+defaultLoop.onchange = readLoop.onchange = toolsLoop.onchange = () => {
+  answered = undefined;
+  showLoop();
   updateControls();
+  showHint();
 };
 $("#reset").onclick = () => {
   forgetRun(current?.id ?? previousRun);
@@ -2295,6 +2506,11 @@ $("#settings").onclick = () => {
   };
   section("선택한 모델", mode.value === "mock" ? "Mock · 오프라인 가상 일정" :
     selectedModel() || modelHint());
+  if (toolsLoop.checked) {
+    section("7c · 실제 조회", toolsScope() || toolsUnavailable());
+    section("조회 범위와 비용", toolsUnavailable() || modelHint());
+    return;
+  }
   section("시스템 프롬프트", config.system_prompt);
   section("조회 도구", config.tools.map(t => t.name + " · " + t.description).join("\n"));
   if (config.browser) section("웹 탐색 1회 한도", "행동 " + config.browser.max_steps + "단계 · 내부 모델 " + config.browser.max_model_calls + "회 · " + config.browser.timeout + "초");
@@ -2307,6 +2523,7 @@ $("#settings").onclick = () => {
 addEventListener("hearts:config", async () => {
   try {
     config = await api("/config");
+    showLoop();
     showHint();
     updateControls();
   } catch (err) {
@@ -2335,6 +2552,7 @@ $("#openaiKey").onclick = () => {
     try {
       await api("/openai-key", options);
       config = await api("/config");
+      showLoop();
       showHint();
       updateControls();
       if (root.isConnected) $("dialog").close();
@@ -2487,10 +2705,14 @@ async function restoreRun(id) {
   if (busy || phoneActive) return;
   mode.value = state.mode;
   llmGateway.value = state.llm_gateway ?? "";
-  (state.agent_loop === "7c" ? readLoop : defaultLoop).checked = true;
+  (state.runtime === "7a" ? queueRuntime : defaultRuntime).checked = true;
+  const loop = state.agent_loop === "7c-tools" ? toolsLoop : state.agent_loop === "7c" ? readLoop : defaultLoop;
+  loop.checked = true;
   // 새로고침 전에 끝난 실행은 기존처럼 구독하지 않고 결과와 진행 중인 통화를 바로 복구한다.
-  if (activeStatuses.includes(state.status) && storedId(savedRun) === id && storedId(savedTransport) === "7b") {
-    wsTransport.checked = true;
+  if (activeStatuses.includes(state.status) && storedId(savedRun) === id) {
+    const transport = storedId(savedTransport);
+    if (transport === "7b") wsTransport.checked = true;
+    if (transport === "7b-commands") commandTransport.checked = true;
   }
   showLoop();
   attachRun(beginRun(), state);

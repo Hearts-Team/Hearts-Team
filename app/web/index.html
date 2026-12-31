@@ -74,17 +74,26 @@
       <footer>
         <div class="run-options">
           <div class="loop-bar">
+            <span id="runtimeLabel">Runtime</span>
+            <div class="loop-options" role="radiogroup" aria-labelledby="runtimeLabel">
+              <label><input type="radio" name="runtime" value="default" id="defaultRuntime" autocomplete="off" checked><span>기존</span></label>
+              <label><input type="radio" name="runtime" value="7a" id="queueRuntime" autocomplete="off" disabled><span>7a · 큐 + Worker</span></label>
+            </div>
+          </div>
+          <div class="loop-bar">
             <span id="loopLabel">Agent Loop</span>
             <div class="loop-options" role="radiogroup" aria-labelledby="loopLabel">
               <label><input type="radio" name="loop" value="default" id="defaultLoop" autocomplete="off" checked><span>기존</span></label>
               <label><input type="radio" name="loop" value="7c" id="readLoop" autocomplete="off"><span>7c · 읽기 전용</span></label>
+              <label><input type="radio" name="loop" value="7c-tools" id="toolsLoop" autocomplete="off" disabled><span>7c · 실제 조회</span></label>
             </div>
           </div>
           <div class="loop-bar">
-            <span id="transportLabel">수신 방식</span>
+            <span id="transportLabel">전송 방식</span>
             <div class="loop-options" role="radiogroup" aria-labelledby="transportLabel">
               <label><input type="radio" name="transport" value="sse" id="sseTransport" autocomplete="off" checked><span>SSE</span></label>
               <label><input type="radio" name="transport" value="7b" id="wsTransport" autocomplete="off"><span>7b · WebSocket</span></label>
+              <label title="답변·승인·거절·취소도 WebSocket으로 전송"><input type="radio" name="transport" value="7b-commands" id="commandTransport" autocomplete="off"><span>7b · 양방향</span></label>
             </div>
           </div>
           <div class="loop-bar">
@@ -95,6 +104,7 @@
                 <option value="auto">자동 · Luna / Terra</option>
                 <option value="luna">Luna 고정</option>
                 <option value="terra">Terra 고정</option>
+                <option value="hybrid" disabled>혼합 · 7c</option>
               </select>
               <svg aria-hidden="true"><use href="#down"/></svg>
             </div>

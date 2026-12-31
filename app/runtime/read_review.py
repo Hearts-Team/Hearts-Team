@@ -41,6 +41,11 @@ REPLANNABLE = frozenset(
 
 
 @dataclass(frozen=True)
+class ConflictingEvidence:
+    """등록된 검증자가 정상 조회한 출처들의 값이 서로 다름을 확인했다."""
+
+
+@dataclass(frozen=True)
 class NoMatch:
     """정상 조회의 검증자가 조건에 맞는 결과가 없음을 확인했다."""
 

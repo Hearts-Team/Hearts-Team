@@ -136,6 +136,7 @@ class ModelRole(StrEnum):
     MEMORY_SELECT = "memory_select"
     MEMORY_EXTRACT = "memory_extract"
     BROWSER_PLAN = "browser_plan"
+    MOBILE_PLAN = "mobile_plan"
     MAIL_CLASSIFY = "mail_classify"
     MAIL_GROUP = "mail_group"
     MAIL_COMPARE = "mail_compare"
@@ -147,7 +148,7 @@ class ModelRole(StrEnum):
 
 MAIL_ROLES = frozenset(role for role in ModelRole if role.value.startswith("mail_"))
 type ModelChoice = Literal["openai", "luna", "ergo", "nova"]
-type GatewayPolicy = Literal["auto", "luna", "terra"]
+type GatewayPolicy = Literal["auto", "luna", "terra", "hybrid"]
 
 
 class ModelRoutes(BaseModel):
@@ -205,14 +206,17 @@ class ModelRoutes(BaseModel):
             if llm_gateway is not None
             else mode == "openai" and not legacy and automatic_routing()
         )
+        if llm_gateway == "hybrid" and overrides.setdefault(ModelRole.REASON, "openai") != "openai":
+            raise ValueError("혼합 정책의 심층 계획은 openai로 고정됩니다.")
         if automatic:
-            # 상위 대화는 OpenAI 안에서만 전환한다. 기억과 전화는 별도 검증 전까지 Terra.
+            # 상위 대화의 추론·종합은 고정하고, 나머지 전문 역할은 명시한 모델을 우선한다.
             for role in (ModelRole.REASON, ModelRole.SYNTHESIZE):
                 if overrides.setdefault(role, "openai") != "openai":
                     raise ValueError(f"auto의 {role} 모델은 openai로 고정됩니다.")
             for role in (
                 ModelRole.MEMORY_SELECT,
                 ModelRole.MEMORY_EXTRACT,
+                ModelRole.MOBILE_PLAN,
                 ModelRole.PHONE_DRAFT,
                 ModelRole.PROPOSE,
                 ModelRole.NOTICE_READ,

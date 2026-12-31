@@ -59,6 +59,12 @@ class WebSocketTransport:
         self._closed = False
         self._closing: asyncio.Task[bool] | None = None
 
+    def set_receive_limit(self, size: int) -> None:
+        """기능 협상을 마치고 다음 수신 전에만 크기 상한을 바꾼다."""
+        if self._reading or type(size) is not int or size <= 0:
+            raise ValueError("invalid_transport_limits")
+        self._max_receive_bytes = size
+
     @property
     def closed(self) -> bool:
         return self._closed

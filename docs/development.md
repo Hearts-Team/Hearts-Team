@@ -22,6 +22,35 @@ git switch -c feature/reschedule-interview
 
 앱에서 시작하면 [클라이언트 작업 규칙](https://github.com/Hearts-Team/hearts-client/blob/dev/AGENTS.md)도 확인합니다. 각 저장소에서 `gh pr list --base dev`로 겹치는 작업을 찾습니다. 작업 브랜치에서 `dev`로 PR을 열고 통합한 뒤 `dev`에서 `main`으로 반영합니다. 머지 절차는 각 저장소의 규칙을 따릅니다.
 
+### 개인 PR 자동 머지
+
+[Auto-merge personal dev PR](../.github/workflows/auto-merge-dev.yml)은 같은 저장소에서
+`kimhyungwang` 계정이 작성한 `dev` 대상 PR만 자동 머지합니다. [판정 코드](../tools/auto_merge_dev.py)는
+PR 작성자의 GitHub 계정 ID를 확인합니다. 다른 팀원의 머지 절차는 그대로입니다.
+자동 머지를 보류하려면 PR을 초안으로 열어 두세요. 준비가 끝나면 **Ready for review**로 전환합니다.
+
+- `Backend CI` 또는 `PR body`가 성공하면 두 워크플로의 최신 실행을 대조합니다.
+  같은 PR과 커밋의 `CI plan`, [여섯 검사](#테스트), `Door`가 모두 성공해야 합니다.
+  CI에서 검사한 임시 머지 커밋의 두 부모가 현재 `dev`와 PR 브랜치 끝에 일치해야 합니다.
+- PR 본문과 `One-way` 상태가 둘 다 `two-way`이고, 전체 검사와 저장소 머지 조건을 충족해야 합니다.
+  리뷰 요청, 변경 요청, 미해결 리뷰 대화가 있으면 보류합니다. 분류와 상태 갱신은 약 11분까지 기다립니다.
+  보류 후 리뷰나 판정이 정리되면 해당 PR의 `PR body` 작업을 다시 실행해 판정을 요청할 수 있습니다.
+  최신 회차에서 필수 검사 결과가 빠졌다면 `Backend CI`를 다시 실행합니다. `dev`가 앞서면 브랜치를 먼저 동기화합니다.
+- 자동 머지 작업은 기본 브랜치의 코드만 실행합니다. 검사와 PR을 조회하고 머지 커밋을 만들고
+  배포를 요청하는 권한은 이 작업의 `GITHUB_TOKEN`에만 부여합니다. 개인 토큰은 필요 없습니다.
+
+이 토큰으로 머지하면 `push` 워크플로가 시작되지 않으므로 `Backend CI`를 `dev`에서 직접 호출합니다.
+`auto_merge_sha`와 실행 커밋이 다르면 중단합니다. 일치하면 [CI plan](../tools/ci_reuse.py)으로
+같은 트리를 검사한 PR의 여섯 검사 결과와 검증된 Docker 이미지를 재사용해
+[개발 서버에 배포](#개발-서버-배포)합니다. PR에서 검사한 두 부모 커밋(`[base, head]`)과 실제
+머지 커밋의 부모가 정확히 같지 않으면 `Gitleaks`를 다시 실행하고, `auto_merge_sha`가 비어 있는
+수동 실행은 여섯 검사를 모두 다시 실행합니다. 별도의 의존성 캐시 갱신은 다음 일반 푸시 때 실행됩니다.
+
+자동 머지 작업의 성공만으로 배포가 끝났다고 판단하지 않습니다. 머지 커밋의 `Backend CI`에서
+마지막 배포 작업까지 확인하세요. 머지 직후 중단되거나 응답이 끊기면 같은 쓰기 요청을 자동 반복하지 않습니다.
+이미 머지됐다면 기존 배포 실행과 서버 반영 여부부터 확인합니다. 최신 `dev`에 미배포 상태이고
+진행 중인 배포가 없을 때만 `Backend CI`를 `dev`에서 수동 실행합니다.
+
 ## Python으로 실행
 
 Python 3.12 이상과 uv를 사용합니다. CI에서는 Python 3.13으로 검사합니다.
@@ -72,13 +101,14 @@ uv run --locked python -m tools.memory_lab db test --workers 4 -- -m "memory_db 
 
 Ubuntu 러너에서 AppArmor가 사용자 네임스페이스 생성을 제한하면 `Playground UI` 작업은 [Chromium 안내](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)에 따라 설치한 Headless Shell 실행 파일 하나에만 생성 권한을 부여합니다. 워커는 Linux 샌드박스를 켠 채로 실행합니다.
 
-PR과 수동 실행에서는 여섯 검사를 모두 실행합니다. `dev`·`main`에 머지하면 [CI plan](../tools/ci_reuse.py)이
+PR과 `auto_merge_sha`를 비운 수동 실행에서는 여섯 검사를 모두 실행합니다. `dev`·`main`에 머지하거나
+`dev`에서 [개인 PR 자동 머지](#개인-pr-자동-머지)로 호출되면 [CI plan](../tools/ci_reuse.py)이
 같은 저장소의 해당 PR에서 마지막으로 실행한 Backend CI를 확인합니다. 여섯 검사가 모두 성공했고
 PR에서 검사한 임시 머지 커밋과 실제 머지 커밋의 Git 트리가 같으면 결과를 재사용합니다.
 커밋 SHA가 달라도 전체 파일 내용과 경로, 파일 모드가 같으면 됩니다. 재사용한 실행은 작업 요약에서 확인할 수 있습니다.
 
 - 트리가 다르거나 성공 기록을 확인할 수 없으면 여섯 검사를 다시 실행합니다. 직접 푸시와 포크 PR도 이 경로를 따릅니다.
-- 트리가 같아도 스쿼시 머지 등으로 커밋 범위가 달라지면 `Gitleaks`는 다시 실행합니다.
+- 트리가 같아도 스쿼시 머지나 부모 커밋 불일치 등으로 커밋 범위가 달라지면 `Gitleaks`는 다시 실행합니다.
 - `dev` 배포용 이미지를 가져오거나 검증할 수 없으면 [Docker 검사](#개발-서버-배포)만 다시 실행합니다.
 
 화면 오류를 로컬에서 재현할 때만 Chromium을 설치하고 해당 테스트를 지정합니다.
@@ -93,7 +123,7 @@ HEARTS_CHROMIUM_TESTS=1 uv run --locked --extra browser pytest -q tests/interact
 `dev`와 `main`에는 직접 푸시할 수 없습니다. PR에서 `check`, `Gitleaks`, `Docker`가 모두 통과해야
 머지할 수 있고, `dev`로 가는 PR은 최신 `dev`도 합쳐져 있어야 합니다.
 작성자가 one-way로 적은 PR에서 팀원을 지목하면 Slack에 PR 번호와 멘션만 보냅니다. PR 하나에서 한 사람은 한 번만 부르며, 부른 기록은 `refs/slack/<PR 번호>/<로그인>`에 남습니다. one-way의 기준은 [PR 스킬](../.agents/skills/pr/SKILL.md)의 Merge Danger에 있습니다.
-Bedrock의 Ergo 1.0도 커밋마다 바뀐 내용을 판정해 PR 검사 목록의 `One-way`에 남깁니다. 참고용이라 Slack에 보내지 않고 머지도 막지 않습니다.
+Bedrock의 Ergo 1.0도 커밋마다 바뀐 내용을 판정해 PR 검사 목록의 `One-way`에 남깁니다. Slack에 보내지 않으며 수동 머지에서는 참고용입니다. [개인 PR 자동 머지](#개인-pr-자동-머지)는 이 판정도 확인합니다.
 `dev`로 가는 PR이 마이그레이션을 더하면 [서버 DB에 먼저 적용](../migrations/README.md)하고 본문에 `**서버 DB:** <리비전> 적용함`을 적습니다. 없으면 필수 검사 `Door`가 실패합니다. 적용하지 않고 머지하면 그 뒤의 `dev` 배포가 모두 멈춥니다.
 `Docker`는 빌드한 이미지와 일회용 PostgreSQL에서 [배포 전 저장소 검사](#배포-전-저장소-검사)를 실행합니다.
 테스트용 전용 계정으로 빈 키 테이블을 사용하고, 기동 후에는 사용 시각 갱신 권한을 회수해 검사 실패도 확인합니다.
@@ -128,6 +158,7 @@ CREATE SCHEMA runtime AUTHORIZATION hearts_runtime;
 3. 공용 서버는 [DB 변경 순서](../migrations/README.md)에 따라 `0005_device_claims`까지 적용하고 `public.proactivity_*` 6개 표에 실행 계정의 읽기와 쓰기를 허용합니다.
 4. 서버를 시작하면 LangGraph가 `runtime` 스키마에 테이블을 만들고 갱신합니다. 일정 변경의 중복을 막는 [`runtime.operation_store`](runtime-actions.md#memory)도 같은 계정이 이때 만듭니다. Alembic으로 관리하지 않으며 직접 만들거나 권한을 줄 필요가 없습니다.
 
+- Playground 또는 [Android 일반 채팅](#android-채팅의-7a-배정)에서 [7a · 큐 + Worker](interfaces.md#playground에서-runtime-고르기)로 처음 보내면 같은 DB 계정으로 `runtime.rt_*` 표를 준비합니다. API 프로세스 안에서 전용 연결을 최대 3개(LISTEN 포함) 열고 Worker 8개를 시작합니다. 별도 Worker 서버는 필요하지 않습니다. PostgreSQL이 없으면 웹에서 선택할 수 없고 대상 앱의 새 7a 요청은 503으로 중단됩니다. 서버 교체 전에 7a 실행도 마쳐 주세요. 처리 도중 중단된 요청을 자동으로 재실행하지 않습니다. 강제 종료 후 미반납 티켓은 작업 프로세스 종료를 직접 확인한 감독자가 [confirm_exit](../app/runtime/queue/jobs.py)에 종료 근거를 남기고 임대까지 만료돼야 회수됩니다. 현재 API는 이 근거를 자동으로 만들지 않습니다. 근거 없이 남은 티켓은 사용자당 4개, 전체 8개 한도에 계속 포함됩니다.
 - 저장하는 값에는 대화, 도구 결과, 전화번호와 통화 요약이 포함됩니다. 실행 상태는 실행이 끝나면 지우고, 통화 기록은 마지막 변경 후 2시간이 지나면 조회할 수 없고 다음 정리 때 삭제합니다. `HEARTS_MEMORY=1`이면 사용자가 말한 기억도 저장하며, 사용자가 잊어 달라고 하거나 [목록에서 지우거나](interfaces.md#저장된-기억-보기-고치기-지우기) 유효 기간이 끝날 때까지 남습니다. 개별 삭제 시에는 [삭제 표시](privacy.md#기억)가 남습니다. 기간이 끝난 기억은 즉시 조회에서 제외하고 아래 주기에 따라 삭제합니다.
 - [RuntimeStore](../app/runtime/checkpoint.py)는 마지막 쓰기부터 2시간이 지난 실행·통화를 조회와 복원에서 제외합니다. 읽어도 기한은 연장되지 않습니다. 복원 대기 중 만료될 수 있으므로 실행 자리를 받은 뒤 다시 확인합니다. 통화는 별도 기록의 만료 시각을 따릅니다. 서버를 시작할 때 기존 실행과 통화 기록도 마지막 저장 후 2시간 이내로 기한을 줄입니다. 이미 만료된 기록은 되살리지 않습니다.
 - PostgreSQL 16 이상에서 기본 5분 간격으로 만료 항목을 정리합니다. 일반 항목, 기억, 실행을 각각 100건씩 최대 10묶음 처리합니다. 잠긴 행은 건너뛰고 한 종류의 실패가 다른 종류의 정리를 막지 않게 합니다. 남은 행은 다음 주기에 다시 확인합니다. 형식이나 시간대가 잘못된 기억의 만료 시각은 추측해 지우지 않습니다. 실행은 묶음마다 같은 DB 연결에서 `adelete_thread`로 대화·블롭·쓰기 기록을 지운 뒤 해당 실행 행을 삭제합니다. 실패하면 그 묶음은 롤백합니다. 실행 ID를 대조할 수 없는 구버전의 잔여 그래프는 일괄 삭제하지 않습니다. 통화와 활동은 각각의 만료 시각에 따라 별도로 정리합니다.
@@ -273,7 +304,7 @@ Nginx의 업로드 블록은 마지막에 지웁니다. 남겨 두어도 업로�
 [저장소를 분리한 이유와 전송 범위](run-logging.md#저장소를-분리한-이유) · [개인정보와 삭제](privacy.md#실행-로그)
 
 1. 서울의 기존 개발 스택에서 [템플릿](../deploy/dev.yml)의 `RuntimeLogGroup`, `RuntimeLogStream`, `RuntimeLogWriter`를 확인합니다. 이 세 리소스만 추가하면 그룹 보관 기간은 30일이고 호스트 역할에는 `api` 스트림의 `logs:PutLogEvents`만 추가됩니다. 기존 파라미터를 유지하고 변경 세트에 호스트 교체나 관련 없는 권한 변경이 있으면 분리하세요. 스택 삭제 시에도 그룹과 스트림을 유지하므로 같은 이름으로 재생성하기 전에 기존 리소스를 확인합니다.
-2. 호스트에서 Docker Compose 프로젝트가 `hearts`, 서비스가 `api`인지 확인합니다. 키 가명 설정은 끕니다. [전송기](../deploy/runtime_logs.py)와 [systemd 서비스](../deploy/hearts-diagnostics.service)를 검토해 서버에 복사합니다. 앱 자동 배포는 이 두 파일을 호스트에 설치하지 않습니다. 아래 명령은 두 파일이 있는 디렉터리에서 실행합니다. Python 3.12와 AWS CLI v2가 필요합니다. 서비스의 PATH는 Ubuntu의 AWS CLI 설치 경로에 맞춥니다.
+2. 새 역할을 추가할 때는 해당 역할을 허용하는 전송기를 API보다 먼저 반영합니다. 이전 전송기는 `mobile_plan` 등 모르는 역할의 로그를 제외합니다. 호스트에서 Docker Compose 프로젝트가 `hearts`, 서비스가 `api`인지 확인합니다. 키 가명 설정은 끕니다. [전송기](../deploy/runtime_logs.py)와 [systemd 서비스](../deploy/hearts-diagnostics.service)를 검토해 서버에 복사합니다. 앱 자동 배포는 이 두 파일을 호스트에 설치하지 않습니다. 아래 명령은 두 파일이 있는 디렉터리에서 실행합니다. Python 3.12와 AWS CLI v2가 필요합니다. 서비스의 PATH는 Ubuntu의 AWS CLI 설치 경로에 맞춥니다.
 
 ```bash
 sudo install -o root -g root -m 0644 runtime_logs.py /usr/local/lib/hearts-diagnostics.py
@@ -341,6 +372,23 @@ uv run --locked python -m tools.phone_lab up --scripted
 - `127.0.0.1:18081`에서 [Nginx 예시](../deploy/playground.nginx.conf.example)와 같은 경로만 엽니다. Android `qa` 빌드를 연결하는 방법은 [휴대폰 시험 서버](../tools/phone_lab/README.md)에 있습니다.
 - `--scripted`를 빼면 `OPENAI_API_KEY`로 실제 모델을 호출하고 요금이 듭니다. 가상 정보만 입력합니다.
 - 프록시의 인증 헤더와 스트리밍은 `uv run --locked pytest -q tests/test_phone_lab.py`로 확인합니다.
+
+#### Android 채팅의 7a 배정
+
+공용 API에서 [인증된 Android 일반 채팅](interfaces.md#android-일반-채팅에서-7a-시험하기)에 적용합니다. 기본은 꺼짐입니다. [실행 상태 저장](#실행-상태-저장)에 필요한 PostgreSQL을 먼저 준비하세요. 로컬 [휴대폰 시험 서버](../tools/phone_lab/README.md)에서는 `--scripted --android-7a`를 사용합니다.
+
+| 적용 범위 | 설정 | 새 일반 채팅 |
+| --- | --- | --- |
+| 전체 | `HEARTS_ANDROID_7A_ALL=1` | 기존 계정별 설정과 관계없이 모든 인증 사용자에게 7a를 배정합니다. OpenAI 모드에서 [Gateway 자동 선택](#llm-gateway)을 사용합니다. |
+| 한 계정 | 전체 설정이 정확히 `1`이 아니고 `HEARTS_ANDROID_7A_USER_ID`에 앱의 `GET /api/config`가 반환한 `user_id` UUID 한 개를 지정 | 해당 사용자만 7a를 사용합니다. 이메일, API 키, 키 발급 ID, 웹 사용자 ID와 `*`는 대상이 아닙니다. |
+| 해제 | 전체 설정을 끄고 대상 UUID를 비움 | 기존 기본 경로를 사용합니다. |
+
+한 계정에만 모델 정책도 지정하려면 `HEARTS_ANDROID_GATEWAY_USER_ID`에 같은 UUID를 넣고 `HEARTS_ANDROID_GATEWAY_POLICY`를 `auto`, `luna`, `terra` 중 하나로 설정합니다. 두 UUID가 다르거나 정책이 유효하지 않으면 서버 기본 모델을 씁니다. 전체 적용 중에도 Bedrock과 전역 `HEARTS_MAIN_MODEL`은 변경하지 않습니다.
+
+1. 진행 중인 턴이 끝나면 설정을 반영해 API를 교체합니다. 전체 적용 시 서로 다른 두 계정에서 일반 채팅을 보내고 OpenAI 응답의 `runtime=7a`, `llm_gateway=auto`와 실행 요약의 역할·모델을 대조합니다. 서버 기본도 자동이면 모델만으로는 구분할 수 없습니다.
+2. 추가 질문에 답한 경우 같은 실행 ID에 대해 `runtime.rt_run.result_id`가 일치하는 두 턴과 각 턴의 `runtime.rt_ticket.released`를 확인합니다.
+3. 이전 한 계정으로 되돌리려면 기존 UUID와 정책을 유지하고 `HEARTS_ANDROID_7A_ALL=0`으로 API를 교체합니다. 완전히 끌 때는 계정별 설정도 비웁니다. 이미 접수한 실행과 저장된 질문·승인은 최초 배정을 유지합니다. 처리 중 API가 종료된 요청은 처리 여부를 확인하기 전에 다시 보내지 않습니다.
+
 
 #### 공용 서버에서 Android 시연 준비하기
 
@@ -687,10 +735,14 @@ Actions 아티팩트로 하루 동안 보관합니다. [PR 검사 결과를 재�
 `api.tar`만 꺼내 PR의 Docker 작업에 기록된 SHA-256과 대조한 뒤 이미지를 불러와 머지 커밋으로 태그합니다.
 이 경로에서는 머지 후 `Docker` 작업과 이미지 재업로드를 생략합니다.
 
-이미지 검증 기록이 없으면 `Docker`가 새로 빌드합니다. 다운로드, 해시 대조 또는 이미지 복원에 실패하면
-배포 권한이 없는 `Rebuild and test Docker image` 작업에서 같은 빌드와 기동·OpenAPI 검사를 한 번 실행합니다.
-성공하면 `Deploy rebuilt image to dev`가 새 이미지와 그 이미지의 명세 해시를 사용합니다.
-이 경우에는 마지막 작업까지 성공해야 배포가 완료됩니다.
+이미지 검증 기록이 없으면 `Docker`가 새로 빌드합니다. `Deploy dev`는 PR 이미지와 새로 빌드한 이미지
+모두 다운로드를 최대 3분까지 기다립니다. 시간이 초과되거나 다운로드가 실패하면 부분 파일을 사용하지 않고
+배포 권한이 없는 `Rebuild and test Docker image` 작업에서 빌드와 기동·OpenAPI 검사를 한 번 더 실행합니다.
+PR 이미지의 해시 대조나 복원에 실패해도 같은 절차를 따릅니다. 실행을 취소하면 재빌드하지 않습니다.
+
+재빌드가 성공하면 `Deploy rebuilt image to dev`가 해당 빌드의 아티팩트와 명세 해시를 사용합니다.
+이 다운로드에도 3분 제한이 적용됩니다. 다시 실패하면 추가 재빌드나 AWS 인증 없이 배포가 실패합니다.
+재빌드 경로에서는 마지막 배포 작업까지 성공해야 배포가 완료됩니다.
 
 배포 작업은 이미지를 불러온 후에도 대상 커밋이 최신 `dev`인지 다시 확인한 뒤 AWS 인증을 진행합니다.
 인증 단계가 반환한 계정 ID로 서울 리전의 비공개 ECR에 로그인합니다.
@@ -705,7 +757,7 @@ Compose만 바뀌어도 이 절차를 거치며 SSM 문서를 매번 수정할 �
 백업 스크립트나 일정·보관 정책을 변경하면 백업 스택도 갱신합니다.
 첫 적용 전에는 [GitHub Actions 권한 설정](postgres-backup.md#github-actions-권한-설정)을 완료합니다.
 백업 정책과 PR 판정 역할은 `hearts-dev-ci`에서 관리하며 앱 배포로 갱신되지 않습니다.
-수동 재배포 때도 백업 구성을 확인합니다.
+`auto_merge_sha`를 비운 수동 재배포 때도 백업 구성을 확인합니다.
 
 EC2에서 파일 해시와 Compose 구성, API 이미지 일치 여부를 확인하고 `/opt/hearts/docker-compose.yml`을 교체합니다.
 환경 변수는 서버의 `/opt/hearts/.env`에서 읽습니다. 이 파일과 Nginx 설정은 배포 대상에서 제외합니다.
@@ -719,7 +771,7 @@ PostgreSQL은 교체하지 않습니다. 볼륨은 같은 서버에서 유지되
 
 Backend CI의 배포 작업을 열면 이미지 다운로드, 검증·로드, AWS 인증, ECR 로그인·업로드·다이제스트 조회,
 SSM 명령 전송, 완료 대기, 외부 명세 검증에 걸린 시간을 단계별로 볼 수 있습니다.
-PR 이미지 복원에 실패한 경우에는 재빌드와 후속 배포 작업도 함께 확인하세요.
+이미지 다운로드나 PR 이미지 복원에 실패한 경우에는 재빌드와 후속 배포 작업도 함께 확인하세요.
 
 [완료 대기 단계](../deploy/wait_for_deploy.py)는 조회에 걸린 시간을 포함해 2초 간격으로
 최대 450초 동안 상태를 확인합니다. SSM이 성공을 반환해야 외부 명세 검증으로 넘어갑니다.
@@ -1057,12 +1109,20 @@ Runtime, Memory, Browser Use, Proactivity는 [공통 Gateway](../app/core/gatewa
 
 [Playground의 LLM Gateway](interfaces.md#playground에서-llm-gateway-고르기)에서 새 OpenAI 실행의 메인 모델을 고를 수 있습니다. 서버 기본은 아래 설정을 따릅니다. Luna·Terra 고정과 자동 선택은 해당 실행에서만 각각 `HEARTS_MAIN_MODEL`을 `luna`·`openai`·`auto`로 설정한 것과 같습니다. 서버 환경, 다른 실행, 역할별 명시 설정, 공통 대기열과 비용 한도는 바꾸지 않습니다.
 
+[7c 실제 조회](interfaces.md#7c--실제-조회)는 웹에서 설정된 상위 모델을 선택하고 공개 브라우저(`HEARTS_BROWSER=1`과 브라우저 워커)나 일정 저장소(`RUNTIME_DATABASE_URL`의 PostgreSQL)를 사용할 때 고를 수 있습니다. 서버 기본값과 앱 설정은 바뀌지 않습니다.
+
+**혼합 · 7c**는 OpenAI와 7c 읽기 전용 또는 7c 실제 조회를 고른 실행에서 사용할 수 있습니다. 최초 계획은 Luna가 세우고 검토가 필요한 항목을 함께 제안합니다. 별도 분류 호출은 없습니다. “월요일과 화요일 일정 알려줘”처럼 여러 건을 읽어도 확인이 끝나면 그대로 마칩니다.
+
+- “월요일 면접 시간과 장소를 교차 확인해 줘”는 혼합 전용 가상 예시입니다. 일정과 초대장을 대조해 시간과 장소가 모두 다르고, Luna가 두 항목을 함께 검토하자고 제안했을 때만 Terra에 확정 자료 선택을 한 번 요청합니다. 제안이 없거나 일부만 다르면 확인된 결과만 남깁니다. Terra에는 검토할 항목과 허용된 조회 방법을 전달합니다. 원문이나 도구 결과는 다시 보내지 않습니다.
+- 두 모델의 전송에는 비용이 발생합니다. 혼합에서는 `HEARTS_LLM_BUDGET_PATH`에 공통 비용 원장의 절대 경로가 필요합니다. 키나 원장 경로 설정이 없거나 `reason`을 `openai` 이외의 값으로 지정하면 새 혼합 요청은 422로 거절됩니다. 혼합 계획의 접수와 전송 이력도 같은 원장에 기록하며, 서버 재시작 후 7c 실행을 다시 시작하지 않습니다.
+
 | 고정 모델 모드의 호출 역할 | 역할 설정을 생략하면 |
 | --- | --- |
 | `agent` (도구 선택과 채팅 답변) | `HEARTS_MAIN_MODEL`로 지정합니다. 기본은 OpenAI Terra입니다. |
 | `answer` (음성 최종 답변), `memory_select`, `memory_extract` | 실행의 메인 모델 |
 | `propose` ([기억으로 만든 제안](interfaces.md#기억으로-만든-제안)) | 서버의 기본 모델 |
 | `notice_read` ([다른 앱의 알림](../app/integration/notices.py)에서 업무명과 시각을 뽑고, 알릴 일인지와 이미 알린 일인지 판단하기) | 서버의 기본 모델 |
+| `mobile_plan` (현재 화면 조작과 상품 비교의 다음 행동) | 실행의 메인 모델 |
 | `browser_plan` | `BEDROCK_BROWSER_MODEL_ID`의 Nova 2 Lite |
 | `mail_classify`, `mail_group`, `mail_compare` | `BEDROCK_MODEL_ID`의 Ergo |
 
@@ -1085,7 +1145,8 @@ HEARTS_LLM_MODELS='{"memory_select":"luna","memory_extract":"luna"}'
 | 판단 시점 | 역할 | 기본 모델 |
 | --- | --- | --- |
 | 일반 대화 | `chat` | Luna |
-| 일정·검색 등 조회 요청, 추가 질문에 답변을 받은 후의 도구 선택 | `tool_select` | Luna |
+| 일정·검색 등 조회 요청, 추가 질문에 답변을 받은 후의 도구 선택, 채팅과 기기 작업 구분 | `tool_select` | Luna |
+| 모바일 화면이나 상품 목록에서 다음 행동을 고를 때 | `mobile_plan` | Terra |
 | 일반 조회 한 건 이후 답변 또는 다음 도구 결정 | `answer` | Luna |
 | 심층 분석·비교·장단점 등 명시적인 추론 요청 | `reason` | Terra |
 | 전화·통화 관련 초안 | `phone_draft` | Terra |
@@ -1094,6 +1155,7 @@ HEARTS_LLM_MODELS='{"memory_select":"luna","memory_extract":"luna"}'
 | 다른 앱의 알림에서 업무명과 시각을 뽑고 알릴지 판단할 때 | `notice_read` | Terra |
 
 - 상위 판단에서 Terra를 한 번 사용하면 그 실행의 남은 판단과 음성 최종 답변은 Terra가 맡습니다. Luna에서 Terra로의 전환은 최대 한 번입니다. 승인·추가 질문 후 재개할 때도 전환 지점을 유지합니다. 요청 제한이나 오류를 이유로 모델을 교체하지 않습니다.
+- 화면 판단은 `tool_select` 설정을 상속하지 않습니다. 기존에 이 역할로 화면의 수신처를 지정했다면 배포 전에 `HEARTS_LLM_MODELS`에 `mobile_plan`도 지정하세요. 예를 들어 기존 설정에 `"mobile_plan":"luna"`를 추가하면 화면 판단만 Luna로 바뀝니다. iPhone 화면 이미지는 `mobile_plan`이 OpenAI일 때만 보냅니다.
 - `HEARTS_LLM_MODELS`에서 `chat`, `tool_select`, `answer`, `phone_draft`는 `luna` 또는 `openai`로 지정할 수 있습니다. `reason`과 `synthesize`는 `openai`로 고정합니다. 역할 설정이 없으면 기억 선택·추출은 Terra, 브라우저 판단은 Nova 2 Lite, 메일 판단은 기존 Bedrock 모델을 유지합니다.
 - 별도 제약이 없는 새 텍스트 요청 전체가 아래 형식 중 하나면 기억 저장·삭제 판단과 공공데이터 후보 검색을 생략합니다. [앞의 답에 이어 말한 요청](interfaces.md#앞의-답에-이어-말하기), 중단 후 재개, 승인·추가 답변, 다른 부탁이나 사실이 섞인 문장은 해당하지 않습니다.
   - `17 × 0 = ?`처럼 0 이상 12자리 이하 정수 두 개의 덧셈·뺄셈·곱셈.

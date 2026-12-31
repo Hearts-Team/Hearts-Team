@@ -49,6 +49,7 @@ class StepSession:
     call_id: str
     index: int
     started: float
+    args: dict[str, Any] | None = None
     driver: StepDriver | None = None
 
 
@@ -179,6 +180,11 @@ class RunTrace:
             "log_sequence": self.log.sequence,
         }
 
+    def keep(self, kind: str, **data) -> None:
+        """로그와 이벤트에 넣지 않는 원문은 동의를 확인하는 저장소에만 넘긴다."""
+        if self.usage and self.usage.record:
+            self.usage.record(kind, **data)
+
     def emit(self, event_type: AgentEventType, *, started: float | None = None, **fields) -> None:
         elapsed = round((monotonic() - started) * 1000, 3) if started is not None else None
         stage, status = event_type.value.split("_", 1)
@@ -274,7 +280,9 @@ class RunTrace:
         )
         return reply
 
-    def open_step(self, name: str, step: StepState) -> StepSession:
+    def open_step(
+        self, name: str, step: StepState, args: dict[str, Any] | None = None
+    ) -> StepSession:
         # 정상 중단 후 복원한 경우 기존 시작 이벤트와 순번을 그대로 사용한다.
         index = step["call_index"]
         if self.tool_calls < index:
@@ -282,11 +290,15 @@ class RunTrace:
             self.tool_calls = index
             self.emit(AgentEventType.TOOL_STARTED, call_index=index, tool_name=name)
         started = monotonic() - max(0, time() - step["started_at"])
-        self.session = StepSession(name, step["call_id"], index, started)
+        self.session = StepSession(name, step["call_id"], index, started, args)
         return self.session
 
     async def close_step(
-        self, event_type: AgentEventType, *, tool_outcome: ToolOutcome = ToolOutcome.UNKNOWN
+        self,
+        event_type: AgentEventType,
+        *,
+        tool_outcome: ToolOutcome = ToolOutcome.UNKNOWN,
+        result: str | None = None,
     ) -> None:
         session, self.session = self.session, None
         if session is None:
@@ -312,8 +324,18 @@ class RunTrace:
                     tool_name=session.name,
                     tool_outcome=tool_outcome,
                 )
+                self.keep(
+                    "tool",
+                    name=session.name,
+                    status=event_type.value,
+                    outcome=tool_outcome.value,
+                    args=session.args,
+                    result=result,
+                )
 
-    async def invoke_tool(self, name: str, call: Awaitable[Result]) -> Result:
+    async def invoke_tool(
+        self, name: str, call: Awaitable[Result], args: dict[str, Any] | None = None
+    ) -> Result:
         """정상 반환과 업무 성공을 따로 기록한다. 본문에서 결과를 추측하지 않는다."""
         self.tool_calls += 1
         fields = {"call_index": self.tool_calls, "tool_name": name}
@@ -321,9 +343,10 @@ class RunTrace:
         self.emit(AgentEventType.TOOL_STARTED, **fields)
         event_type = AgentEventType.TOOL_FAILED
         outcome = ToolOutcome.UNKNOWN
+        kept: Any = None
         try:
             with self.log.call("tool", fields["call_index"]):
-                result = await call
+                result = kept = await call
             if isinstance(result, ToolMessage) and result.status == "error":
                 # ToolNode가 실행 예외를 오류 메시지로 변환한 경우다.
                 return result
@@ -336,5 +359,16 @@ class RunTrace:
         except asyncio.CancelledError:
             event_type = AgentEventType.TOOL_CANCELLED
             raise
+        except Exception as exc:
+            kept = f"{type(exc).__name__}: {exc}"
+            raise
         finally:
             self.emit(event_type, started=started, tool_outcome=outcome, **fields)
+            self.keep(
+                "tool",
+                name=name,
+                status=event_type.value,
+                outcome=outcome.value,
+                args=args,
+                result=kept,
+            )

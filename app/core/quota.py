@@ -144,10 +144,15 @@ class QuotaManager:
     person_of: Callable[[UUID], UUID | None] | None = field(default=None, repr=False)
     # 배포별로 인증한 원 시도 증빙의 최신 상태를 제공한다. 현재는 등록한 업체가 없다.
     charge_lookup: Callable[[UUID], VerifiedCharge | None] | None = field(default=None, repr=False)
+    # 혼합 실행은 첫 일반 호출부터 같은 원장에 기록한다. 기능별로 새 잔액을 만들지 않는다.
+    plan_path: Path | None = field(default=None, repr=False)
 
     def _settings(self, *, for_user: bool) -> QuotaSettings | None:
         try:
-            return QuotaSettings.load(require_path=for_user)
+            settings = QuotaSettings.load(require_path=for_user or self.plan_path is not None)
+            if self.plan_path is not None and (settings is None or settings.path != self.plan_path):
+                raise BudgetExceeded("policy_unavailable")
+            return settings
         except ValueError:
             raise BudgetExceeded("policy_unavailable") from None
 
@@ -270,7 +275,7 @@ class QuotaManager:
 
         def book():
             daily = self._caps(settings, subject, background)
-            if not daily and settings.run is None:
+            if not daily and settings.run is None and self.plan_path is None:
                 if previous:
                     raise BudgetExceeded("policy_unavailable")
                 return None
@@ -334,7 +339,7 @@ class QuotaManager:
             return None, None
         daily = self._caps(settings, subject, background)
         if hold is None:
-            if daily or settings.run is not None:
+            if daily or settings.run is not None or self.plan_path is not None:
                 raise BudgetExceeded("policy_unavailable")
         else:
             if settings.path != hold.path:

@@ -24,6 +24,7 @@ from fastapi import (
 from fastapi.responses import StreamingResponse
 from psycopg import Error as DatabaseError
 from psycopg.types.json import Jsonb
+from psycopg_pool import PoolTimeout
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.contracts import (
@@ -33,6 +34,7 @@ from app.contracts import (
     BookingDecision,
     ClarificationAnswer,
     ProposalCheck,
+    Scope,
 )
 from app.contracts.files import MAX_FILES, FileProblem
 from app.contracts.mobile_use import (
@@ -47,14 +49,20 @@ from app.contracts.mobile_use import (
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import StaleProblem
 from app.contracts.shopping import ShoppingAction, ShoppingTurn
-from app.core.config import GatewayPolicy, ModelRoutes, default_mode, openai_api_key
+from app.core.config import (
+    BedrockConfig,
+    GatewayPolicy,
+    ModelRoutes,
+    bedrock_preset,
+    default_mode,
+    openai_api_key,
+)
 from app.core.key_usage import today
 from app.core.metrics import RETENTION_DAYS
 from app.core.metrics_report import MetricsReport, build
 from app.core.quota import QuotaManager, QuotaSettings, QuotaSubject
 from app.core.usage import UsageTracker
 from app.integration.files import files_for
-from app.integration.gmail_mail import RecentMail
 from app.integration.venues import (
     Book,
     CalendarPlan,
@@ -69,7 +77,7 @@ from app.interaction.computer_use import transport
 from app.interaction.voice import VoiceCharacter
 from app.memory.conversation import own_words
 
-from . import mobile
+from . import mail_notices, mobile
 from .activity import ActivityPage
 from .check_decision import DecisionBusy, InvalidChoice
 from .check_openapi import (
@@ -84,10 +92,19 @@ from .check_openapi import (
 from .check_requests import CheckRequests
 from .check_state import ClosedCheck
 from .check_store import CheckConflict
-from .checkpoint import RUNS, decode_run_entry, memory_storage, open_storage, runtime_owner
+from .checkpoint import (
+    RUNS,
+    decode_run_entry,
+    memory_storage,
+    open_storage,
+    queue_identity,
+    runtime_owner,
+)
 from .file_tools import NO_TEXT
 from .queue.commands import Rejected
 from .queue.receipts import Intake, Status
+from .queued_turn import QueueFull, QueueUnavailable, TurnQueue
+from .run_records import RecordConsent, RecordFilter, RunRecords
 from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacity
 
 MAX_RUNS = 50
@@ -126,7 +143,9 @@ async def lifespan(app: FastAPI):
             if booking:
                 providers = booking.providers
         checks = CheckRequests(storage, providers, require_room) if providers is not None else None
-        runs = await restore_runs(storage, phone, checks=checks)
+        runs = await restore_runs(
+            storage, phone, checks=checks, mail_notices_for=partial(_mail_notices, app)
+        )
         try:
             if checks:
                 checks.start()
@@ -371,12 +390,11 @@ def check_capacity() -> None:
         )
 
 
-def _mail_notices(request: Request) -> Callable[[], list[RecentMail]] | None:
+def _mail_notices(app: FastAPI, scope: Scope) -> mail_notices.Read | None:
     """메일 판단 시험의 대상에게만 알림을 대화에서 다시 보여 준다."""
-    mail = getattr(request.app.state, "gmail_mail", None)
-    owner = getattr(request.app.state, "mail_notices_owner", None)
-    scope = request.state.scope
-    return partial(mail.standing, scope) if mail and owner and scope == owner else None
+    mail = getattr(app.state, "gmail_mail", None)
+    owner = getattr(app.state, "mail_notices_owner", None)
+    return partial(mail.notices.recent, scope) if mail and owner and scope == owner else None
 
 
 def require_room(runs: dict[UUID, Run], pending: int) -> None:
@@ -505,7 +523,14 @@ async def start_run(body: StartRun, request: Request) -> RunView:
 
         if reply := await text_request(request, body):
             return reply
-    return await begin_run(body, request)
+    # 설치된 Android 앱의 일반 채팅 모양만 받는다. 제안·음성·파일·기기 작업은 그대로 둔다.
+    android_chat = (
+        getattr(request.state, "mobile_api", False)
+        and request.headers.getlist("x-hearts-platform") == ["android"]
+        and body.request_id is not None
+        and body.model_fields_set <= {"message", "request_id", "previous_run_id"}
+    )
+    return await begin_run(body, request, android_chat=android_chat)
 
 
 class StartRead(BaseModel):
@@ -521,6 +546,27 @@ async def start_read(body: StartRead, request: Request) -> RunView:
     return await begin_run(StartRun(**body.model_dump()), request, learn=False, read_loop=True)
 
 
+class StartTools(StartRead):
+    """공개 문서와 본인 일정 전용. 가상 조회는 기존 요청으로만 받는다."""
+
+    mode: Literal["openai", "bedrock"]
+    agent_loop: Literal["7c-tools"]
+    llm_gateway: GatewayPolicy | None = None
+
+
+async def start_tools(body: StartTools, request: Request) -> RunView:
+    if body.llm_gateway is not None and body.mode != "openai":
+        raise HTTPException(422, "Gateway 선택에는 OpenAI가 필요합니다.")
+    return await begin_run(
+        StartRun(message=body.message, mode=body.mode, request_id=body.request_id),
+        request,
+        learn=False,
+        read_loop=True,
+        real_tools=True,
+        llm_gateway=body.llm_gateway,
+    )
+
+
 class StartGateway(BaseModel):
     """웹에서만 OpenAI 상위 모델의 선택 방식을 바꾼다."""
 
@@ -533,8 +579,36 @@ class StartGateway(BaseModel):
     previous_run_id: UUID | None = None
 
 
+class StartQueue(BaseModel):
+    """Playground에서만 큐에 보낼 텍스트 실행을 명시한다."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    message: str = Field(min_length=1, max_length=4000)
+    mode: Mode
+    request_id: UUID
+    runtime: Literal["7a"]
+    agent_loop: Literal["7c", "7c-tools"] | None = None
+    previous_run_id: UUID | None = None
+    llm_gateway: GatewayPolicy | None = None
+
+
+async def start_queue(body: StartQueue, request: Request) -> RunView:
+    if body.llm_gateway is not None and body.mode != "openai":
+        raise HTTPException(422, "Gateway는 OpenAI 모드에서만 선택할 수 있습니다.")
+    return await _start_selected(body, request)
+
+
 async def start_gateway(body: StartGateway, request: Request) -> RunView:
-    read_loop = body.agent_loop == "7c"
+    return await _start_selected(body, request)
+
+
+async def _start_selected(body: StartGateway | StartQueue, request: Request) -> RunView:
+    read_loop = body.agent_loop is not None
+    real_tools = body.agent_loop == "7c-tools"
+    if real_tools and body.mode not in ("openai", "bedrock"):
+        raise HTTPException(422, "7c 실제 조회에는 OpenAI 또는 Bedrock이 필요합니다.")
+    if body.llm_gateway == "hybrid" and not read_loop:
+        raise HTTPException(422, "혼합 정책은 7c 조회에서만 사용할 수 있습니다.")
     if read_loop and body.previous_run_id is not None:
         raise HTTPException(422, "7c는 이전 대화를 이어갈 수 없습니다.")
     start = StartRun(
@@ -544,7 +618,13 @@ async def start_gateway(body: StartGateway, request: Request) -> RunView:
         previous_run_id=body.previous_run_id,
     )
     return await begin_run(
-        start, request, learn=not read_loop, read_loop=read_loop, llm_gateway=body.llm_gateway
+        start,
+        request,
+        learn=not read_loop,
+        read_loop=read_loop,
+        real_tools=real_tools,
+        llm_gateway=body.llm_gateway,
+        queued=isinstance(body, StartQueue),
     )
 
 
@@ -566,13 +646,27 @@ async def _send_files(body: StartRun, request: Request) -> dict[UUID, str] | HTT
     return {file.file_id: file.revision for file in sent}
 
 
+async def _prepare_queue(turns: TurnQueue | None, scope: Scope) -> None:
+    if turns is None:
+        raise HTTPException(503, "7a 실행에는 Runtime PostgreSQL이 필요합니다.")
+    try:
+        await turns.prepare(scope)
+    except QueueFull:
+        raise HTTPException(429, "7a 큐가 가득 찼습니다. 잠시 후 다시 시도하세요.") from None
+    except QueueUnavailable:
+        raise HTTPException(503, "7a 큐를 준비하지 못했습니다.") from None
+
+
 async def begin_run(
     body: StartRun,
     request: Request,
     *,
     learn: bool = True,
     read_loop: bool = False,
+    real_tools: bool = False,
     llm_gateway: GatewayPolicy | None = None,
+    queued: bool = False,
+    android_chat: bool = False,
     chat_round: UUID | None = None,
     chat_reply_hash: int | None = None,
 ) -> RunView:
@@ -581,7 +675,11 @@ async def begin_run(
         raise HTTPException(422, "파일은 OpenAI 모드의 텍스트 대화에만 첨부할 수 있습니다.")
     session = None
     if body.mobile is not None:
-        if not mobile.enabled(request, body.mobile.platform):
+        if not mobile.enabled(request, body.mobile.platform) or (
+            body.mobile.platform == "ios"
+            and not mobile.iphone_enabled()
+            and (body.mobile.vision or body.mobile.allowed_apps[0].startswith("web:"))
+        ):
             raise HTTPException(404, "모바일 탐색을 사용할 수 없습니다.")
         digest = mobile.token_digest(request)
         if not digest:
@@ -594,6 +692,10 @@ async def begin_run(
         session = session_factory(body.mobile, digest, body.message)
     elif "x-mobile-token" in request.headers:
         raise HTTPException(422, "모바일 실행 정보가 필요합니다.")
+    if android_chat:
+        queued = getattr(request.state, "android_queue", False)
+        if queued and body.mode == "openai":
+            llm_gateway = request.state.android_gateway
     runs: dict[UUID, Run] = request.state.runs
     checks = getattr(request.state, "checks", None)
     if checks and len(runs) + checks.pending_count >= MAX_RUNS:
@@ -605,8 +707,19 @@ async def begin_run(
             return None
         # 저장 응답과 직후 조회를 모두 잃으면 실행 객체가 없어도 첫 선택은 유지한다.
         pending = request.state.storage.unconfirmed.get((request.state.scope, body.request_id))
-        if pending and pending.llm_gateway != llm_gateway:
-            raise HTTPException(409, "다른 요청에 사용한 request_id입니다.")
+        if pending:
+            identity = (
+                queue_identity(
+                    body.message,
+                    body.mode,
+                    body.previous_run_id,
+                    getattr(request.state, "usage_key_id", None),
+                )
+                if queued
+                else None
+            )
+            if pending.llm_gateway != llm_gateway or pending.queued != identity:
+                raise HTTPException(409, "다른 요청에 사용한 request_id입니다.")
         for run in runs.values():
             if (
                 run.checks is not None
@@ -621,7 +734,23 @@ async def begin_run(
                 raise HTTPException(409, "현재 요청과 다른 실행입니다.")
             if (
                 run.read_loop != read_loop
-                or (run.routes.llm_gateway if run.routes else None) != llm_gateway
+                or (run.tool_read is not None) != real_tools
+                # Android는 큐와 모델 정책을 지정하지 않는다. 재전송에는 최초 배정을 유지한다.
+                or (
+                    not android_chat
+                    and (
+                        run.queued != queued
+                        or (run.routes.llm_gateway if run.routes else None) != llm_gateway
+                    )
+                )
+                or (
+                    # 이전 실행 ID는 7a만 복원한다. 최초 경로의 중복 판정을 그대로 따른다.
+                    run.queued
+                    and (
+                        run.previous_run_id != body.previous_run_id
+                        or run.usage_key_id != getattr(request.state, "usage_key_id", None)
+                    )
+                )
                 or (run.mobile is None) != (session is None)
                 or (
                     run.mobile is not None
@@ -642,6 +771,15 @@ async def begin_run(
 
     # 재전송이면 그사이 파일이 지워졌어도 처음 접수한 실행을 돌려준다.
     run = accepted_before()
+    if run is None and queued:
+        try:
+            await _prepare_queue(request.state.storage.turns, request.state.scope)
+        except HTTPException:
+            if run := accepted_before():
+                return await accepted_view(await get_run(request, run.id))
+            raise
+        # 최초 스키마 준비·Worker 기동 중 다른 요청이 먼저 등록될 수 있다.
+        run = accepted_before()
     file_revisions = {}
     if run is None and body.files:
         sent = await _send_files(body, request)
@@ -662,11 +800,41 @@ async def begin_run(
         try:
             openai_api_key()
             gateway_routes = ModelRoutes.load(body.mode, llm_gateway=llm_gateway)
+            if llm_gateway == "hybrid":
+                # 이 실행만 혼합 접수와 일반 호출에 같은 비용 원장을 사용한다.
+                settings = QuotaSettings.load(require_path=True)
+                storage = replace(storage, quotas=replace(storage.quotas, plan_path=settings.path))
         except ValueError:
+            if llm_gateway == "hybrid":
+                raise HTTPException(
+                    422, "OpenAI 키와 혼합 정책의 모델·비용 원장 설정을 확인하세요."
+                ) from None
             raise HTTPException(422, "OpenAI 키와 Gateway 역할별 모델 설정을 확인하세요.") from None
+    tool_read = None
     if read_loop:
         if (request.state.scope, body.request_id) in storage.unconfirmed:
             raise HTTPException(409, "기존 실행의 접수 여부를 확인할 수 없습니다.")
+        if real_tools:
+            from .playground_read import PlaygroundRead
+
+            # 본인 일정은 원 저장소에서 읽되 실행 기록은 다른 7c와 같이 분리한다.
+            try:
+                tool_read = PlaygroundRead(request.state.scope, body.message, storage)
+            except LookupError:
+                raise HTTPException(503, "공개 브라우저나 일정 저장소가 필요합니다.") from None
+            except (ValueError, OverflowError):
+                raise HTTPException(
+                    422,
+                    "공개 HTTPS 문서의 제목·설치 명령 또는 날짜를 지정한 내 일정만 조회할 수 있습니다.",
+                ) from None
+            if llm_gateway is None:
+                try:
+                    if body.mode == "openai":
+                        openai_api_key()
+                    else:
+                        BedrockConfig.from_env(preset=bedrock_preset())
+                except ValueError:
+                    raise HTTPException(422, "선택한 모델의 서버 설정을 확인하세요.") from None
         # 조회 세션은 현재 프로세스에서만 유효하다. 재기동 때 일반 그래프로
         # 복원하지 않도록 실행 기록만 분리하고 할당량과 사용량 원장은 공유한다.
         local = memory_storage()
@@ -722,6 +890,8 @@ async def begin_run(
         request_id=body.request_id,
         mobile=session,
         read_loop=read_loop,
+        tool_read=tool_read,
+        queued=queued,
         gateway_routes=gateway_routes,
         log_key_id=getattr(request.state, "log_key_id", None),
         usage_key_id=getattr(request.state, "usage_key_id", None),
@@ -734,7 +904,7 @@ async def begin_run(
         previous_run_id=body.previous_run_id,
         previous_visit=previous_visit,
         chat_round=chat_round,
-        read_mail_notices=_mail_notices(request),
+        read_mail_notices=_mail_notices(request.app, request.state.scope),
     )
     if chat_round and body.request_id and chat_reply_hash is not None:
         # 제안 수락 기록을 저장하기 전에 연결이 끊겨도 재전송을 새 질문에 적용하지 않는다.
@@ -843,7 +1013,11 @@ async def venue_calendar(request: Request, run_id: UUID) -> CalendarPlan:
 
 
 async def _mobile_decision[T, R](
-    request: Request, body: T, decide: Callable[[T, UsageTracker], Awaitable[R]], failure: str
+    request: Request,
+    body: T,
+    decide: Callable[[T, UsageTracker], Awaitable[R]],
+    failure: str,
+    source: Literal["mobile-route", "shopping-step"],
 ) -> R:
     """실행을 만들지 않는 모델 판단 한 번. 실행과 동일한 한도와 사용량 집계를 적용한다."""
     if not mobile.enabled(request):
@@ -851,6 +1025,7 @@ async def _mobile_decision[T, R](
     check_capacity()
     capacity = run_capacity()
     slot = capacity.reserve()
+    record = None
     try:
         await slot.wait()
         tracker = UsageTracker()
@@ -859,9 +1034,19 @@ async def _mobile_decision[T, R](
         key_id = request.state.usage_key_id
         tracker.quota_subject = QuotaSubject.key(key_id)
         tracker.meter = request.state.storage.usage, key_id
+        if records := request.state.storage.records:
+            # 실행을 만들지 않고 끝나도 분류가 잘못된 사례를 찾을 수 있어야 한다.
+            record = tracker.record = records.bind(request.state.scope, tracker.run_id)
+        if record:
+            record("request", message=getattr(body, "message", None) or body.goal, source=source)
         async with asyncio.timeout(MOBILE_DECISION_SECONDS):
-            return await decide(body, tracker)
-    except Exception:
+            decided = await decide(body, tracker)
+        if record:
+            record("end", status="completed", message=decided)
+        return decided
+    except Exception as exc:
+        if record:
+            record("end", status="failed", message=f"{type(exc).__name__}: {exc}")
         # 모델 또는 검증 오류에 들어 있는 요청 내용을 반환하지 않는다.
         raise HTTPException(503, failure) from None
     finally:
@@ -871,7 +1056,11 @@ async def _mobile_decision[T, R](
 @mobile_router.post("/mobile-route", summary="기기 작업 여부 판단")
 async def route_mobile(request: Request, body: RouteRequest) -> MobileRoute:
     return await _mobile_decision(
-        request, body, mobile_route.classify, "모바일 요청을 구분하지 못했습니다."
+        request,
+        body,
+        mobile_route.classify,
+        "모바일 요청을 구분하지 못했습니다.",
+        "mobile-route",
     )
 
 
@@ -889,7 +1078,11 @@ async def route_mobile(request: Request, body: RouteRequest) -> MobileRoute:
 )
 async def shopping_step(request: Request, body: ShoppingTurn) -> ShoppingAction:
     return await _mobile_decision(
-        request, body, shopping.choose, "다음 쇼핑 동작을 정하지 못했습니다."
+        request,
+        body,
+        shopping.choose,
+        "다음 쇼핑 동작을 정하지 못했습니다.",
+        "shopping-step",
     )
 
 
@@ -937,6 +1130,83 @@ async def delete_activity(request: Request, activity_id: UUID) -> Response:
     if not deleted:
         raise HTTPException(404, "활동 내역이 없거나 만료되었습니다.")
     request.state.storage.refresh_widgets(request.state.scope)
+    return Response(status_code=204)
+
+
+def _records(request: Request) -> RunRecords:
+    if records := request.state.storage.records:
+        return records
+    raise HTTPException(404, "이 서버에서는 사용 기록을 남기지 않습니다.")
+
+
+class RecordChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    agreed: bool = Field(strict=True)
+
+
+@router.get("/record-consent", summary="개선용 사용 기록 동의 조회")
+async def read_record_consent(request: Request) -> RecordConsent:
+    """decided_at이 null이면 아직 고르지 않은 것이며 동의하지 않은 것으로 처리합니다."""
+    try:
+        return await _records(request).consent(request.state.scope)
+    except (DatabaseError, PoolTimeout):
+        raise HTTPException(503, "사용 기록 동의를 확인하지 못했습니다.") from None
+
+
+@router.put("/record-consent", summary="개선용 사용 기록 동의 또는 철회")
+async def decide_record_consent(request: Request, choice: RecordChoice) -> RecordConsent:
+    """목적, 항목, 30일 보관, 거부할 권리를 알린 뒤에만 동의를 보냅니다.
+
+    동의하지 않으면 이미 남긴 기록도 지우며 되돌릴 수 없습니다.
+    """
+    try:
+        return await _records(request).decide(request.state.scope, choice.agreed)
+    except (DatabaseError, PoolTimeout):
+        raise HTTPException(503, "사용 기록 동의를 바꾸지 못했습니다. 다시 요청하세요.") from None
+
+
+class RecordNote(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    text: str = Field(min_length=1, max_length=2000)
+
+
+def _operator_records(request: Request, response: Response) -> RunRecords:
+    if not getattr(request.state, "can_manage_keys", False):
+        raise HTTPException(403, "관리자 권한이 필요합니다.")
+    response.headers["Cache-Control"] = "no-store"
+    return _records(request)
+
+
+OperatorRecords = Annotated[RunRecords, Depends(_operator_records)]
+
+
+@router.get("/records", include_in_schema=False)
+async def search_records(records: OperatorRecords, wanted: Annotated[RecordFilter, Query()]):
+    try:
+        return await records.search(wanted)
+    except (DatabaseError, PoolTimeout):
+        raise HTTPException(503, "사용 기록을 불러오지 못했습니다.") from None
+
+
+@router.get("/records/{run_id}", include_in_schema=False)
+async def read_record(records: OperatorRecords, run_id: UUID):
+    try:
+        rows = await records.read(run_id)
+    except (DatabaseError, PoolTimeout):
+        raise HTTPException(503, "사용 기록을 불러오지 못했습니다.") from None
+    if not rows:
+        raise HTTPException(404, "사용 기록이 없거나 만료되었습니다.")
+    return rows
+
+
+@router.post("/records/{run_id}/note", status_code=204, include_in_schema=False)
+async def note_record(records: OperatorRecords, run_id: UUID, note: RecordNote) -> Response:
+    try:
+        found = await records.annotate(run_id, note.text)
+    except (DatabaseError, PoolTimeout):
+        raise HTTPException(503, "메모를 저장하지 못했습니다.") from None
+    if not found:
+        raise HTTPException(404, "사용 기록이 없거나 만료되었습니다.")
     return Response(status_code=204)
 
 
@@ -1104,6 +1374,8 @@ async def decide_run(
         body = DecideRun.model_validate(raw)
     except ValidationError:
         raise HTTPException(422, "일반 도구 승인 형식을 확인하세요.") from None
+    if run.queued and run.waiting and not run.pending_question:
+        await _prepare_queue(run.storage.turns, run.task.scope)
     approval = run.approval
     if (
         not run.waiting
@@ -1143,6 +1415,8 @@ async def answer_run(
     run: ConversationRun,
     v2: BookingV2,
 ) -> RunView:
+    if run.queued and run.pending_question and not run.submitting_answer:
+        await _prepare_queue(run.storage.turns, run.task.scope)
     if run.answer_unconfirmed:
         raise HTTPException(503, ANSWER_UNCONFIRMED)
     question = run.pending_question
