@@ -42,7 +42,8 @@ class MapPoint(Contract, frozen=True):
 
 class MapPlace(MapPoint, frozen=True):
     address: str = ""
-    distance_m: int = Field(ge=0)
+    # 이름으로 찾은 장소에는 거리를 잴 기준이 없다.
+    distance_m: int | None = Field(default=None, ge=0)
     url: str = Field(pattern=r"^https://place\.map\.kakao\.com/\d+$")
 
 
