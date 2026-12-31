@@ -126,6 +126,10 @@ def test_map_keeps_only_places_in_the_answer(send):
     assert [p.name for p in shown.places] == ["가상 카페 1", "가상 카페 3"]
     assert shown.places[0].url == "https://place.map.kakao.com/1"
     assert shown.places[0].distance_m == 110
+    # 답변에 이름이 없으면 가까운 5곳을 보여 준다. 카카오맵 장소가 아닌 링크는 보내지 않는다.
+    assert [p.name for p in maps[0].shown("다섯 곳을 찾았어요.").places] == [
+        f"가상 카페 {i}" for i in range(1, 6)
+    ]
 
 
 def test_two_searches_share_one_location_request(send):
