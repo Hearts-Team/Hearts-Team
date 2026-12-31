@@ -16,6 +16,7 @@ from .web_search import PRIVATE, SECRET
 Point = tuple[float, float]  # 위도, 경도
 PLACE_LIMIT = 8
 MAP_LIMIT = 5
+SAME_NAME_LIMIT = 3
 # 가까운 곳에 하나도 없을 때만 다음 반경(m)으로 넓혀 찾는다.
 RADII = (1000, 3000, 10_000)
 EARTH_RADIUS = 6_371_000
@@ -37,6 +38,7 @@ SHOW_RULES = (
     "평판이나 분위기가 중요한 추천은 web_search로 찾은 뒤 답변에 넣을 실제 장소 이름을 show_on_map에 넘기세요. "
     "보여 줄 장소는 한 번에 모두 넣으세요. 다시 부르면 지도가 새 장소로 바뀝니다. "
     "failed는 조회에 실패한 이름입니다. 없는 곳이라고 말하지 말고 확인하지 못했다고 하세요. "
+    "same_name은 이름이 같은 다른 곳의 주소입니다. 대화에서 어느 곳인지 알 수 없으면 물으세요. "
     "같은 이름이 여러 곳이면 지역을 붙이세요. 찾은 이름과 주소가 대화의 장소와 다르면 그대로 답하지 말고 "
     "지역을 붙여 다시 찾거나 어느 곳인지 물으세요. 사용자의 집이나 기억, 일정에서만 알게 된 장소는 넣지 마세요. "
 )
@@ -95,6 +97,16 @@ def _wanted(query: str, places: list[kakao_local.Place]) -> list[kakao_local.Pla
     if "주차" in query:
         return places
     return [place for place in places if not place.category_name.endswith("주차장")]
+
+
+def _same_name(places: list[kakao_local.Place]) -> list[str]:
+    """첫 결과와 이름이 같은 다른 곳의 주소. 모델이 어느 곳인지 물을지 판단하는 데 쓴다."""
+    first = places[0]
+    return [
+        place.road_address_name or place.address_name
+        for place in places[1:]
+        if place.place_name == first.place_name and place.place_url != first.place_url
+    ][:SAME_NAME_LIMIT]
 
 
 def _link(url: str) -> str:
@@ -168,9 +180,9 @@ def map_tool(found: Callable[[Found], None] | None = None):
         results = [
             result and _wanted(name, result) for name, result in zip(names, results, strict=True)
         ]
-        matched = [(name, result[0]) for name, result in zip(names, results, strict=True) if result]
+        matched = [(name, result) for name, result in zip(names, results, strict=True) if result]
         if found:
-            places_found = _candidates([(None, place) for _, place in matched])
+            places_found = _candidates([(None, result[0]) for _, result in matched])
             found(Found(center=None, places=places_found, chosen=True))
         text = json.dumps(
             {
@@ -181,8 +193,10 @@ def map_tool(found: Callable[[Found], None] | None = None):
                         "category": place.category_name,
                         "address": place.road_address_name or place.address_name,
                         "url": _link(place.place_url),
+                        "same_name": _same_name(result),
                     }
-                    for name, place in matched
+                    for name, result in matched
+                    for place in result[:1]
                 ],
                 "not_found": [
                     name for name, result in zip(names, results, strict=True) if result == []

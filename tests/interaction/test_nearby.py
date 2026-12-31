@@ -280,6 +280,22 @@ def test_shows_the_place_not_its_parking_lot(send):
     assert json.loads(show("가상궁 주차장")[0])["shown"][0]["name"] == "가상궁 주차장"
 
 
+def test_tells_the_model_about_places_with_the_same_name(send):
+    markets = [
+        place(
+            "가상시장",
+            *HERE,
+            place_url=f"https://place.map.kakao.com/{number}",
+            road_address_name=f"가상{number}시",
+        )
+        for number in range(1, 7)
+    ]
+    send.return_value = found(*markets, place("가상시장 약국", *HERE))
+    shown = json.loads(show("가상시장")[0])["shown"]
+    assert shown[0]["address"] == "가상1시"
+    assert shown[0]["same_name"] == ["가상2시", "가상3시", "가상4시"]
+
+
 def test_two_searches_share_one_location_request(send):
     locate = AsyncMock(return_value=HERE)
     send.return_value = found()
