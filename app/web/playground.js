@@ -1491,9 +1491,9 @@ form.onsubmit = async event => {
       // 이번 동작을 HTTP로 자동 재제출하지 않는다.
       if (commandStream) {
         commandStream.switchToSse();
-        transportNotice.textContent = "중지 여부가 확인되지 않아 SSE로 전환했습니다. 다시 중지를 누르면 HTTP로 요청합니다.";
+        transportNotice.textContent = "같은 실행을 SSE로 이어봅니다. 다시 중지를 누르면 HTTP로 요청합니다.";
       }
-      showHint(err.status === 503
+      showHint(commandStream || err.status === 503
         ? "실행 중지 여부를 확인하지 못했습니다. 실행 상태를 확인한 뒤 필요하면 다시 중지해 주세요."
         : "중지하지 못했습니다. 다시 시도하세요.");
       updateControls();

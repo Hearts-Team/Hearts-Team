@@ -11,12 +11,13 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.contracts import ApprovalField, ApprovalInput, ApprovalPreview
+from app.interaction import account
 from app.playground import install_playground
 from app.runtime.checkpoint import RuntimeStore
 from app.runtime.runs import AnswerSaveError
 
 from .api_helpers import issue, login, shared_client, stream_result, wait_for_run, web
-from .run_helpers import Bank, call, script, until, use
+from .run_helpers import Bank, call, new_scope, script, until, use
 from .test_playground_websocket import SESSION, SHARED, connect, result, start, unsubscribe
 
 
@@ -315,6 +316,35 @@ def test_save_failure_never_acknowledges_or_submits_the_same_command_again(clien
         expect(other, current, command("cancel"), "accepted")
         result(other, current, "cancelled")
     assert client.get(path).json()["status"] == "cancelled"
+
+
+@pytest.mark.runtime_db
+def test_erasure_removes_only_the_owners_websocket_receipts(reopen, monkeypatch):
+    # 이 일회용 DB에는 가입·외부 연동 테이블이 없다. runtime.store 삭제 범위만 대조한다.
+    monkeypatch.setattr(account, "TABLES", ())
+
+    async def scenario():
+        target, other = new_scope(), new_scope()
+        key = str(uuid4())
+        async with reopen() as storage, storage.store.conn.connection() as conn:
+            async with conn.transaction(force_rollback=True):
+                for scope in (target, other):
+                    prefix = (
+                        f"ws_commands_v1.{scope.user_id}.{scope.assistant_id}.{scope.account_id}"
+                    )
+                    await conn.execute(
+                        "INSERT INTO runtime.store(prefix, key, value) VALUES (%s, %s, '{}')",
+                        (prefix, key),
+                    )
+                await account.erase_scope(conn, target)
+                rows = await conn.execute("SELECT prefix FROM runtime.store WHERE key=%s", (key,))
+                assert await rows.fetchall() == [
+                    {
+                        "prefix": f"ws_commands_v1.{other.user_id}.{other.assistant_id}.{other.account_id}"
+                    }
+                ]
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.runtime_db

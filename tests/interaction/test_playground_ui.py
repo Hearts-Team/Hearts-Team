@@ -499,6 +499,7 @@ def test_websocket_unconfirmed_stop_offers_manual_http_stop_only(websocket, caus
             ids,
         )
     expect(page.locator("#transportNotice")).to_contain_text("다시 중지")
+    expect(page.locator("#hint")).to_contain_text("실행 중지 여부를 확인하지 못했습니다")
     expect(page.locator("#send")).to_be_enabled()
     assert len(held) == int(cause == "stalled_lookup")
     expect(page.locator("#sseTransport")).to_be_checked()
