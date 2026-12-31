@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4, uuid5
 
 from langchain_core.messages import BaseMessage, BaseMessageChunk
 from psycopg import AsyncConnection
@@ -63,6 +63,16 @@ SCHEMA = (
     "CREATE INDEX IF NOT EXISTS run_records_at ON runtime.run_records (at)",
     "CREATE INDEX IF NOT EXISTS run_records_run ON runtime.run_records (run_id, record_id)",
     "CREATE INDEX IF NOT EXISTS run_records_owner ON runtime.run_records (user_id, assistant_id)",
+    # 검색도 원문을 반환한다. 검색어는 남기지 않고 열람한 실행의 첫 행과 수명을 같이한다.
+    """
+    CREATE TABLE IF NOT EXISTS runtime.run_record_access (
+        record_id bigint NOT NULL REFERENCES runtime.run_records(record_id) ON DELETE CASCADE,
+        accessed_at timestamptz NOT NULL DEFAULT now(),
+        actor text NOT NULL,
+        operation text NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS run_record_access_row ON runtime.run_record_access(record_id)",
 )
 
 
@@ -140,7 +150,20 @@ class _Row:
     skill: str | None
     guide: str | None
     data: dict[str, Any]
-    started_at: datetime | None = None
+    started_at: datetime
+
+
+def _stored(row: _Row) -> Jsonb:
+    data = masked(row.data)
+    # UUID도 토큰 형식과 닮았다. 서버가 정한 최상위 연결 키만 보존한다.
+    for name in ("segment", "request_key", "parent_call_id", "previous_run_id", "file_id"):
+        if value := row.data.get(name):
+            data[name] = str(UUID(value))
+    if row.kind in ("command", "receipt") and row.data.get("command_id"):
+        data["command_id"] = str(UUID(row.data["command_id"]))
+    if row.kind == "request" and row.data.get("file_ids"):
+        data["file_ids"] = [str(UUID(value)) for value in row.data["file_ids"]]
+    return Jsonb(data)
 
 
 class RunRecords:
@@ -151,14 +174,25 @@ class RunRecords:
         self._queue: asyncio.Queue[_Row] = asyncio.Queue(MAX_PENDING)
         self._release = os.getenv("HEARTS_RELEASE", "") or "unknown"
         # 동의하지 않은 사용자의 원문은 대기열에도 넣지 않는다. 저장 여부는 쓰는 SQL이 다시 확인한다.
-        self._agreed: set[str] = set()
+        self._agreed: dict[str, datetime] = {}
 
     def bind(
-        self, scope: Scope, run_id: UUID, *, started_at: datetime | None = None
+        self,
+        scope: Scope,
+        run_id: UUID,
+        *,
+        started_at: datetime | None = None,
+        request_id: UUID | None = None,
     ) -> Callable[..., None] | None:
         owner = consent_prefix(scope)
-        if owner not in self._agreed:
+        agreed_at = self._agreed.get(owner)
+        start = started_at or datetime.now(UTC)
+        if not agreed_at or start.tzinfo is None or start < agreed_at:
             return None
+        # 서로 다른 소유자의 같은 요청 ID를 합치지 않는다. 권한이나 중복 판단에는 쓰지 않는다.
+        key = uuid5(scope.user_id, f"{scope.assistant_id}:{request_id}") if request_id else None
+        segment = uuid4()
+        sequence = 0
 
         def record(
             kind: str,
@@ -168,25 +202,32 @@ class RunRecords:
             guide: str | None = None,
             **data: Any,
         ) -> None:
-            if started_at is not None and owner not in self._agreed:
+            nonlocal sequence
+            if self._agreed.get(owner) != agreed_at:
                 return
+            # 복사·대기열·쓰기 중 어디서 빠져도 다음 행의 순번이 건너뛴다.
+            sequence += 1
             if self._queue.full():
                 logger.warning("실행 원문 저장이 밀려 한 건을 버렸습니다.")
                 return
             try:
                 kept = snapshot(data)
+                kept["segment"] = str(segment)
+                kept["seq"] = sequence
+                if key:
+                    kept["request_key"] = str(key)
             except Exception as exc:
                 logger.warning("실행 원문 복사 실패 (%s)", type(exc).__name__)
                 return
             self._queue.put_nowait(
-                _Row(scope, run_id, datetime.now(UTC), kind, role, skill, guide, kept, started_at)
+                _Row(scope, run_id, datetime.now(UTC), kind, role, skill, guide, kept, start)
             )
 
         return record
 
     async def _write(self, row: _Row) -> None:
         # 긴 화면 글을 가리는 동안 다른 요청의 이벤트 루프를 막지 않는다.
-        data = Jsonb(await asyncio.to_thread(masked, row.data))
+        data = await asyncio.to_thread(_stored, row)
         async with self._pool.connection() as conn:
             # 철회와 탈퇴는 이 행을 고치거나 지운 뒤에 원문을 지운다. 같은 행을 잠가 그 뒤에는
             # 쓰지 않고, 철회했다가 다시 동의해도 동의하기 전의 원문은 버린다.
@@ -205,7 +246,7 @@ class RunRecords:
                     consent_prefix(row.scope),
                     CONSENT_KEY,
                     # 실제 조회 도중 철회한 뒤 다시 동의해도 이전 실행의 원문은 저장하지 않는다.
-                    row.started_at or row.at,
+                    row.started_at,
                     row.run_id,
                     row.scope.user_id,
                     row.scope.assistant_id,
@@ -234,11 +275,12 @@ class RunRecords:
     async def writing(self) -> AsyncGenerator[None]:
         async with self._pool.connection() as conn:
             rows = await conn.execute(
-                "SELECT prefix FROM runtime.store WHERE starts_with(prefix,'record_consent.') "
+                "SELECT prefix, (value->>'decided_at')::timestamptz AS decided_at "
+                "FROM runtime.store WHERE starts_with(prefix,'record_consent.') "
                 "AND key=%s AND value->'agreed'='true'::jsonb",
                 (CONSENT_KEY,),
             )
-            self._agreed = {row["prefix"] for row in await rows.fetchall()}
+            self._agreed = {row["prefix"]: row["decided_at"] for row in await rows.fetchall()}
         worker = asyncio.create_task(self._drain())
         try:
             yield
@@ -264,7 +306,7 @@ class RunRecords:
         """동의하지 않으면 이미 남긴 원문도 같은 트랜잭션에서 지운다."""
         prefix = consent_prefix(scope)
         if not agreed:
-            self._agreed.discard(prefix)
+            self._agreed.pop(prefix, None)
         decided = RecordConsent(agreed=agreed, decided_at=datetime.now(UTC))
         async with self._pool.connection() as conn, conn.transaction():
             await conn.execute(
@@ -279,17 +321,20 @@ class RunRecords:
                     "DELETE FROM runtime.run_records WHERE user_id=%s AND assistant_id=%s",
                     (scope.user_id, scope.assistant_id),
                 )
-        if agreed:
-            self._agreed.add(prefix)
-        return await self.consent(scope)
+        current = await self.consent(scope)
+        if current.agreed and current.decided_at:
+            self._agreed[prefix] = current.decided_at
+        else:
+            self._agreed.pop(prefix, None)
+        return current
 
-    async def search(self, wanted: "RecordFilter") -> list[dict[str, Any]]:
+    async def search(self, wanted: "RecordFilter", *, actor: UUID) -> list[dict[str, Any]]:
         async with self._pool.connection() as conn:
-            return await search_records(conn, wanted)
+            return await search_records(conn, wanted, actor=actor)
 
-    async def read(self, run_id: UUID) -> list[dict[str, Any]]:
+    async def read(self, run_id: UUID, *, actor: UUID | None = None) -> list[dict[str, Any]]:
         async with self._pool.connection() as conn:
-            return await read_record(conn, run_id)
+            return await read_record(conn, run_id, actor=actor)
 
     async def annotate(self, run_id: UUID, text: str) -> bool:
         async with self._pool.connection() as conn:
@@ -305,14 +350,41 @@ class RecordFilter(BaseModel):
     skill: str | None = None
     guide: str | None = None
     status: str | None = None
+    input_type: str | None = None
+    feature: str | None = None
+    tool: str | None = None
+    app: str | None = None
+    reason: str | None = None
+    request_key: UUID | None = None
+    file_id: UUID | None = None
     limit: int = Field(default=30, ge=1, le=200)
 
 
-async def search_records(conn: AsyncConnection[dict[str, Any]], wanted: RecordFilter):
-    """실행마다 한 행. 판정하지 않고 요청, 붙은 태그와 결말만 모은다."""
+async def search_records(
+    conn: AsyncConnection[dict[str, Any]], wanted: RecordFilter, *, actor: UUID | None = None
+):
+    """실행마다 한 행. 검색 결과와 열람 이력은 같은 SQL에서만 반환한다."""
     rows = await conn.execute(
         """
-        SELECT run_id, left(user_id::text, 8) AS owner, min(at) AS started_at,
+        WITH events AS (
+            SELECT *, COALESCE(data->>'feature', CASE
+                WHEN kind='browser' OR role='browser_plan' OR
+                     kind='tool' AND data->>'name'='browser_use' THEN 'browser'
+                WHEN role='mobile_plan' OR kind IN ('command','observation','receipt')
+                     OR data->>'source' IN ('mobile-route','shopping-step') THEN 'mobile'
+                WHEN kind='api' OR kind='tool' AND
+                     (data->>'name' IN ('get_schedule','web_search')
+                      OR starts_with(data->>'name','kr_')) THEN 'api'
+                WHEN role='chat' THEN 'chat' END) AS feature,
+                data->>'input_type' AS input_type,
+                data->>'reason' AS reason
+            FROM runtime.run_records WHERE at > now() - %(age)s
+        ), matches AS (
+        SELECT min(record_id) AS anchor, run_id, left(user_id::text, 8) AS owner, min(at) AS started_at,
+               min(data->>'request_key') AS request_key,
+               array_agg(DISTINCT feature) FILTER (WHERE feature IS NOT NULL) AS features,
+               array_agg(DISTINCT input_type) FILTER (WHERE input_type IS NOT NULL) AS inputs,
+               array_agg(DISTINCT reason) FILTER (WHERE reason IS NOT NULL) AS reasons,
                max(at) AS last_at, min(release) AS release,
                (array_agg(data->>'message' ORDER BY record_id)
                    FILTER (WHERE kind='request'))[1] AS request,
@@ -325,26 +397,48 @@ async def search_records(conn: AsyncConnection[dict[str, Any]], wanted: RecordFi
                (array_agg(data->>'message' ORDER BY record_id DESC)
                    FILTER (WHERE kind='end'))[1] AS answer,
                array_agg(data->>'text' ORDER BY record_id) FILTER (WHERE kind='note') AS notes
-          FROM runtime.run_records
-         WHERE at > now() - %(age)s
-         GROUP BY run_id, user_id
+          FROM events
+         GROUP BY run_id, user_id, assistant_id
         HAVING (%(role)s::text IS NULL OR bool_or(role=%(role)s))
            AND (%(skill)s::text IS NULL OR bool_or(skill=%(skill)s))
            AND (%(guide)s::text IS NULL OR bool_or(guide=%(guide)s))
            AND (%(status)s::text IS NULL OR bool_or(kind='end' AND data->>'status'=%(status)s))
+           AND (%(input_type)s::text IS NULL OR bool_or(input_type=%(input_type)s))
+           AND (%(feature)s::text IS NULL OR bool_or(feature=%(feature)s))
+           AND (%(tool)s::text IS NULL OR bool_or(kind='tool' AND data->>'name'=%(tool)s))
+           AND (%(reason)s::text IS NULL OR bool_or(reason=%(reason)s))
+           AND (%(app)s::text IS NULL OR bool_or(data->>'app'=%(app)s OR data->'mobile' ? %(app)s))
+           AND (%(request_key)s::text IS NULL OR bool_or(data->>'request_key'=%(request_key)s::text))
+           AND (%(file_id)s::text IS NULL OR bool_or(data->>'file_id'=%(file_id)s::text
+                OR data->'file_ids' ? %(file_id)s::text))
            AND (%(text)s::text IS NULL OR bool_or(strpos(lower(data::text), lower(%(text)s)) > 0))
          ORDER BY started_at DESC LIMIT %(limit)s
+        ), audit AS (
+            INSERT INTO runtime.run_record_access(record_id, actor, operation)
+            SELECT anchor, COALESCE(%(actor)s::text, 'db:' || current_user), 'find' FROM matches
+        )
+        SELECT * FROM matches ORDER BY started_at DESC
         """,
-        wanted.model_dump() | {"age": timedelta(days=wanted.days)},
+        wanted.model_dump() | {"age": timedelta(days=wanted.days), "actor": actor},
     )
     return await rows.fetchall()
 
 
-async def read_record(conn: AsyncConnection[dict[str, Any]], run_id: UUID):
+async def read_record(
+    conn: AsyncConnection[dict[str, Any]], run_id: UUID, *, actor: UUID | None = None
+):
     rows = await conn.execute(
-        "SELECT at,kind,role,skill,guide,release,data FROM runtime.run_records "
-        "WHERE run_id=%s ORDER BY record_id",
-        (run_id,),
+        """
+        WITH audit AS (
+            INSERT INTO runtime.run_record_access(record_id, actor, operation)
+            SELECT record_id, COALESCE(%s::text, 'db:' || current_user), 'show'
+              FROM runtime.run_records WHERE run_id=%s AND at > now()-interval '30 days'
+             ORDER BY record_id LIMIT 1
+        )
+        SELECT at,kind,role,skill,guide,release,data FROM runtime.run_records
+        WHERE run_id=%s AND at > now()-interval '30 days' ORDER BY record_id
+        """,
+        (actor, run_id, run_id),
     )
     return await rows.fetchall()
 

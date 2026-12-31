@@ -104,6 +104,7 @@ class RunTrace:
         self.usage = UsageTracker(log=self.log) if saved is None else None
         self.throttle_wait = 0.0
         self.model_failure_code: str | None = None
+        self.termination: tuple[str, str] | None = None
         self.started_at = datetime.now(UTC)
         self.started = monotonic()
         if saved is None:
@@ -327,6 +328,8 @@ class RunTrace:
                 self.keep(
                     "tool",
                     name=session.name,
+                    call_id=self.log.call_id("tool", session.index),
+                    duration_ms=round(1000 * (monotonic() - session.started)),
                     status=event_type.value,
                     outcome=tool_outcome.value,
                     args=session.args,
@@ -360,13 +363,15 @@ class RunTrace:
             event_type = AgentEventType.TOOL_CANCELLED
             raise
         except Exception as exc:
-            kept = f"{type(exc).__name__}: {exc}"
+            kept = {"error": type(exc).__name__}
             raise
         finally:
             self.emit(event_type, started=started, tool_outcome=outcome, **fields)
             self.keep(
                 "tool",
                 name=name,
+                call_id=self.log.call_id("tool", fields["call_index"]),
+                duration_ms=round(1000 * (monotonic() - started)),
                 status=event_type.value,
                 outcome=outcome.value,
                 args=args,

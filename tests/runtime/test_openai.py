@@ -104,7 +104,7 @@ def test_default_model_reads_requested_public_pages_once_with_row_limit(client, 
     monkeypatch.setenv("PUBLIC_DATA_SERVICE_KEY", "fixture-only+key")
     pages = []
 
-    def fetch(path, params):
+    def fetch(path, params, *, attempt):
         pages.append(int(params["pageNo"]))
         start = (pages[-1] - 1) * 5
         return [{"floor": str(start + n + 1), "private": "ignored"} for n in range(7)]

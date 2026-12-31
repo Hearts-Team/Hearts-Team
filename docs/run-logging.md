@@ -21,10 +21,13 @@ Playground 상단의 **내 활동**에서 종료된 실행을 최신순으로 �
 | --- | --- | --- |
 | `request` | 실행이나 기기 작업 분류를 시작할 때 | 사용자가 한 말, 앞 대화 |
 | `model` | 모델에 한 번 보낼 때마다 | 입력, 답, 역할(`role`), 업무별 Skill(`skill`), 플레이북(`guide`), 모델, 오류 코드, 시간 |
-| `tool` | 도구가 끝날 때 | 인자, 결과나 오류 |
-| `command`, `refused` | 휴대폰에 명령을 보내거나 서버가 선택을 거절할 때 | 동작과 대상, 거절 이유. 명령의 실행 결과는 다음 `model` 입력의 `previous.status` |
+| `attachment` | 업로드, 모델 입력 준비, 전송 전 재검사 | 파일 ID, 형식, 크기, 거절·생략·잘림 이유. `included`는 입력 준비일 뿐 실제 전송 확인은 아님 |
+| `tool`, `refused` | 도구가 끝나거나 잘못된 인자를 거절할 때 | 호출 ID, 인자, 결과, 소요 시간 또는 거절 이유 |
+| `api` | 검색, 공공데이터, Hearts 일정, Google Calendar를 호출할 때 | 제공자, 동작, 소요 시간, 받은 HTTP 상태와 실패 이유. 재시도와 검증은 시도마다 한 행 |
+| `browser` | 워커에 보낸 동작, 응답, 종료 | 동작을 고른 주체, 대상 순번, 필터 전 링크와 조작 항목 수, 화면 상태나 실패 이유. 모델에 준 항목은 `model`에서 대조 |
+| `observation`, `command`, `receipt`, `refused` | 기기 화면을 받거나 명령을 발급·거절하고 결과를 받을 때 | 화면 순번과 항목 수, 제외한 동작 수, 선택 대상, 명령 ID, 기기 처리 결과와 다음 화면. 처리 성공과 목표 달성은 별개 |
 | `wait`, `decision` | 승인이나 질문을 기다리고 답을 받을 때 | 승인안, 질문, 사용자의 결정 |
-| `end` | 끝날 때 | 상태와 마지막 답 |
+| `end` | 끝날 때 | 상태, 종료 주체(`by`), 이유(`reason`), 마지막 답. 근거가 없으면 주체는 `unknown` |
 | `note` | 개발자가 덧붙일 때 | 확인한 원인, 고친 PR |
 
 `skill`과 `guide`는 그 판단의 입력에 실제로 넣은 ID입니다. 한 실행에서도 화면마다 달라집니다. 배포한 버전은 `release`에 남습니다. 서버는 실패 원인을 판정하지 않습니다. `completed`여도 답이 틀릴 수 있으므로 원문을 읽고 `note`로 남기세요.
@@ -36,12 +39,22 @@ read -rs HEARTS_ADMIN_PASSWORD && export HEARTS_ADMIN_PASSWORD
 
 uv run --locked python -m tools.run_records find "바나나우유" --days 2
 uv run --locked python -m tools.run_records find --role mobile_plan --guide product/add --status failed
+uv run --locked python -m tools.run_records find --input-type image --feature chat
+uv run --locked python -m tools.run_records find --feature api --tool web_search --reason timeout
+uv run --locked python -m tools.run_records find --feature mobile --app org.example.shop
+uv run --locked python -m tools.run_records find --feature browser
+uv run --locked python -m tools.run_records find --request-key <연결 키>
+uv run --locked python -m tools.run_records find --file-id <파일 ID>
 uv run --locked python -m tools.run_records show <run_id>
 uv run --locked python -m tools.run_records show <run_id> --full   # 모델 입력 전체
 uv run --locked python -m tools.run_records note <run_id> "목록의 담기를 두고 상세 화면을 엶. PR #000에서 수정"
 ```
 
-로컬 DB는 위 세 값 대신 `RUNTIME_DATABASE_URL`로 읽습니다. 휴대폰의 요청은 기기 작업 분류와 탐색이 서로 다른 실행 ID로 남습니다. 같은 말로 찾으면 둘 다 나옵니다.
+로컬 DB는 위 세 값 대신 `RUNTIME_DATABASE_URL`로 읽습니다. `find` 조건은 한 실행 안에서 각각 맞으면 됩니다. 예를 들어 `--reason timeout`은 실행이 성공했어도 도중에 시간 초과가 있었다면 찾습니다. `--status`는 실행의 마지막 상태만 봅니다.
+
+- 분류와 후속 실행의 ID는 다릅니다. 앱이 분류에 [같은 요청 ID](interfaces.md)를 보내야 `--request-key`로 함께 찾을 수 있습니다. 예전 기록이나 헤더가 없는 요청은 문장이나 시간으로 연결하지 않습니다.
+- 업로드는 별도 기록이라 `end`가 없습니다. 유효한 파일 ID가 있으면 `--file-id`로 첨부 실행과 함께 찾습니다. 파일을 읽지 못해 형식을 모르면 `file`로 표시합니다.
+- `show`는 같은 기록 구간에서 순번이 건너뛰면 누락 수를 표시합니다. 마지막 행이 빠졌거나 구간 전체가 없으면 개수를 알 수 없습니다. 종료 행이 없다고 실패한 것은 아닙니다.
 
 - 쓰기는 실행과 분리돼 있습니다. DB가 느리거나 멈추면 기록만 빠지고 실행은 계속됩니다. 서버가 강제로 종료되면 저장을 기다리던 마지막 기록이 없을 수 있습니다.
 - 비밀번호, 인증번호, 카드번호, 토큰처럼 [형식으로 알아볼 수 있는 값](../app/memory/extraction.py)은 가리고 이미지와 파일은 저장하지 않습니다. 이름, 메일, 주문 내용은 그대로 남습니다. 출력을 Git, PR, 다른 외부 서비스에 붙이지 마세요.

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import sys
 from collections.abc import Callable
 from contextlib import suppress
 from copy import deepcopy
@@ -11,6 +12,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
 from app.contracts import Task, ToolOutcome
+from app.core.usage import active_usage
 
 from .actions import NextStep, explicit_filter, google_maps, requested_search, site_names
 from .metrics import BrowserTimings
@@ -122,14 +124,42 @@ class BrowserDriver:
         self._prepared = None
         self.forced = None
         self.reason = "cancelled"
+        self._chosen_by = "server"
+
+    def _record(self, status: str, **data) -> None:
+        usage = active_usage.get()
+        if usage and usage.task_id == self.task.task_id and usage.record:
+            usage.record("browser", status=status, step=self.timings.steps, **data)
+
+    def _observe_worker(self, op: str, response: dict) -> None:
+        # Record the worker's counts before any planner filtering, never the candidates.
+        if "error" in response:
+            code = response["error"]
+            reason = code if isinstance(code, str) and code in REASONS else "navigation_failed"
+            self._record("error", op=op, by="external", reason=reason)
+            return
+        state = response.get("state", "ready")
+        if state not in ("ready", "empty", "editing", "loading", "stale"):
+            state = "unknown"
+        self._record(
+            "observed",
+            op=op,
+            by="external",
+            state=state,
+            **{
+                key: len(response[key]) if isinstance(response.get(key), list) else 0
+                for key in ("links", "controls", "frames")
+            },
+        )
 
     @property
     def model_calls(self) -> int:
         return self.planner.calls
 
     async def plan_one(self) -> str | None:
-        """Keep the actual command local, including any form values and indices."""
+        """Keep the actual command local. Only its operation goes into the checkpoint."""
         self._prepared = None
+        self._chosen_by = "server"
         if self.page is None:
             try:
                 self.action = initial_action(self.target, self.task.goal)
@@ -162,6 +192,8 @@ class BrowserDriver:
             return NextStep(action="follow", index=index).command(page)
         if self.planner.pending:
             action = self.planner.resume(page)
+            if action:
+                self._chosen_by = "model"
         else:
             action = explicit_filter(page, self.task.goal, self.action)
         if action:
@@ -172,6 +204,7 @@ class BrowserDriver:
                 move = {"action": "follow", "index": i}
                 if label == self.failed_link[1] and move not in self.evidence.attempted:
                     self.evidence.remember(move)
+        self._chosen_by = "model"
         with self.timings.measure("plan"):
             return await self.planner.choose(
                 page,
@@ -197,11 +230,14 @@ class BrowserDriver:
             self.timings.steps += 1
             self.evidence.before(self.action["action"], self.url)
             self.writer.write(json.dumps(self.action, ensure_ascii=False).encode() + b"\n")
+            op = self.action["action"]
+            self._record("sent", op=op, by=self._chosen_by, index=self.action.get("index"))
             await self.writer.drain()
             while True:
                 response = json.loads(await self.reader.readline())
                 if "queue" not in response:
                     self.timings.record(response)
+                    self._observe_worker(op, response)
                     self.response = response
                     return
                 self.queued = response["queue"] == "waiting"
@@ -285,6 +321,13 @@ class BrowserDriver:
         return self.evidence.result(self.reason, self.report)
 
     async def close(self) -> None:
+        # Runtime also closes the session on cancellation or an exception, without finish().
+        reason = self.reason
+        if reason == "cancelled" and isinstance(sys.exception(), Exception):
+            reason = "driver_error"
+        elif reason not in (None, "cancelled") and reason not in REASONS:
+            reason = "unknown"
+        self._record("stopped", by="server", reason=reason)
         if self.writer:
             self.writer.close()
             with suppress(OSError):

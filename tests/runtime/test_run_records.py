@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -167,10 +168,106 @@ def test_a_storage_failure_drops_only_that_row(reopen, monkeypatch, caplog):
             await storage.records._queue.join()
             monkeypatch.setattr(run_records, "masked", real)
             record("end", status="completed")
-            assert [r["kind"] for r in await rows(storage, run_id)] == ["end"]
+            events = await rows(storage, run_id)
+            assert [r["kind"] for r in events] == ["end"]
+            assert "기록 누락: 1건" in timeline(events)
             assert "합성 비공개" not in caplog.text and "ZeroDivisionError" in caplog.text
 
     asyncio.run(scenario())
+
+
+@pytest.mark.runtime_db
+def test_consent_generation_and_audit_share_record_lifetime(reopen):
+    async def scenario():
+        async with reopen() as storage:
+            records, owner, actor = storage.records, new_scope(), uuid4()
+            old = datetime.now(UTC) - timedelta(minutes=1)
+            await records.decide(owner, True)
+            assert records.bind(owner, uuid4(), started_at=old) is None
+            run_id, file_id = uuid4(), uuid4()
+            record = records.bind(owner, run_id)
+            record("request", message="합성 비밀번호는 hunter2", file_ids=[file_id])
+            record("attachment", file_id=str(file_id), input_type="image", status="included")
+            record("tool", name="web_search", args={}, result={}, status="done", outcome="failed")
+            record("api", name="exa", reason="timeout")
+            await records._queue.join()
+            found = await records.search(
+                run_records.RecordFilter(
+                    input_type="image",
+                    file_id=file_id,
+                    tool="web_search",
+                    feature="api",
+                    reason="timeout",
+                ),
+                actor=actor,
+            )
+            assert [r["run_id"] for r in found] == [run_id]
+            assert "hunter2" not in str(await records.read(run_id, actor=actor))
+
+            async def accesses():
+                async with storage.store.conn.connection() as conn:
+                    cur = await conn.execute(
+                        "SELECT operation FROM runtime.run_record_access WHERE actor=%s "
+                        "ORDER BY operation",
+                        (str(actor),),
+                    )
+                    return [row["operation"] for row in await cur.fetchall()]
+
+            assert await accesses() == ["find", "show"]
+            await records.decide(owner, False)
+            await records.decide(owner, True)
+            record("end", message="합성 이전 실행의 답")
+            assert records._queue.empty()
+            assert await rows(storage, run_id) == []
+            assert await accesses() == []
+
+    asyncio.run(scenario())
+
+
+def test_show_keeps_hidden_target_and_reason_before_long_text():
+    def event(kind, **data):
+        return dict(
+            kind=kind,
+            data=data,
+            at=datetime.now(UTC),
+            release="test",
+            role="mobile_plan" if kind == "model" else None,
+            skill=None,
+            guide=None,
+        )
+
+    view = {
+        "goal": "가" * 500,
+        "previous": {"status": "applied"},
+        "cart_verified": True,
+        "screen": {"elements": [{"id": "13", "label": "합성 대상"}]},
+    }
+    model = event(
+        "model",
+        messages=[{"content": json.dumps(view)}],
+        status="ok",
+        model="test",
+        reply=[{"tool_calls": [{"name": "Choice", "args": {"target": "13"}}]}],
+        duration_ms=5,
+    )
+    tool = event(
+        "tool",
+        name="browser_use",
+        status="done",
+        outcome="failed",
+        args={},
+        result=json.dumps({"pages": [{"text": "가" * 500}], "reason": "not_found"}),
+    )
+    shown = timeline([model, tool])
+    for clue in (
+        "applied",
+        "합성 대상",
+        "cart_verified=True",
+        "not_found",
+        "skill=없음",
+        "종료 기록 없음",
+    ):
+        assert clue in shown
 
 
 @pytest.fixture
@@ -205,10 +302,29 @@ def test_phone_run_keeps_each_choice_with_its_playbook(records_client, monkeypat
     monkeypatch.setattr(
         mobile_use.mobile_guides, "app_guide", lambda *a, **k: {"id": "product/add", "hint": "g"}
     )
-    picked = {"goal_status": "pending", "op": "tap", "target": "1"}
-    replies.append(response(call("Choice", **picked, text="", direction="", message="")))
     headers = key | {"X-Mobile-Token": str(uuid4())}
     scene["start"]["request_id"] = str(uuid4())
+    for request_id in (str(uuid4()), scene["start"]["request_id"]):
+        replies.append(
+            response(
+                call(
+                    "RouteChoice",
+                    device_basis="current",
+                    kind="device",
+                    app="가상마켓",
+                    goal=scene["start"]["message"],
+                    cart_quantity=None,
+                    message="",
+                )
+            )
+        )
+        client.post(
+            "/api/runs/mobile-route",
+            headers=key | {"X-Hearts-Platform": "android", "X-Hearts-Request-Id": request_id},
+            json={"message": "합성 마켓에서 찾아줘"},
+        ).raise_for_status()
+    picked = {"goal_status": "pending", "op": "tap", "target": "1"}
+    replies.append(response(call("Choice", **picked, text="", direction="", message="")))
     # 앱 플레이북은 웹이 아닌 설치된 앱에만 붙는다.
     scene["start"]["mobile"]["allowed_apps"] = ["org.example.shop"]
     scene["first"]["screen"]["app_key"] = "org.example.shop"
@@ -221,8 +337,24 @@ def test_phone_run_keeps_each_choice_with_its_playbook(records_client, monkeypat
     assert client.post(path + "/cancel", headers=headers, json={}).status_code == 200
 
     history = saved(client, run_id)
-    assert [r["kind"] for r in history] == ["request", "model", "command", "end"]
-    model = history[1]
+    kinds = [r["kind"] for r in history]
+    assert kinds.index("observation") < kinds.index("model") < kinds.index("command")
+    command = next(r["data"] for r in history if r["kind"] == "command")
+    assert command["command_id"] == first.json()["command_id"]
+    assert history[-1]["data"]["by"] == "user"
+    linked = (
+        client.get(
+            "/runs/records",
+            headers=web(),
+            params={"request_key": history[0]["data"]["request_key"], "feature": "mobile"},
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert sorted(r["request"] for r in linked) == sorted(
+        ["합성 마켓에서 찾아줘", scene["start"]["message"]]
+    )
+    model = next(r for r in history if r["kind"] == "model")
     assert (model["role"], model["skill"], model["guide"]) == (
         "mobile_plan",
         "shopping/cart",
@@ -241,7 +373,15 @@ def test_phone_run_keeps_each_choice_with_its_playbook(records_client, monkeypat
         == 204
     )
     found = client.get(
-        "/runs/records", headers=web(), params={"guide": "product/add", "status": "cancelled"}
+        "/runs/records",
+        headers=web(),
+        params={
+            "guide": "product/add",
+            "status": "cancelled",
+            "input_type": "text",
+            "app": "org.example.shop",
+            "reason": "cancelled",
+        },
     ).json()
     (row,) = [r for r in found if r["run_id"] == run_id]
     assert row["notes"] == ["합성 원인"] and "합성 원인" in listing([row])

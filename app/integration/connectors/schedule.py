@@ -15,6 +15,8 @@ from app.contracts.agenda import AgendaEntry
 from app.contracts.operations import ResourceReadError
 from app.integration.agenda import Agenda
 
+from ._api import ApiAttempt
+
 SEOUL = ZoneInfo("Asia/Seoul")
 _WEEKDAYS = "월화수목금토일"
 _DAY = (
@@ -127,7 +129,9 @@ def schedule_tool(
         except (ValueError, OverflowError):
             return "조회할 날짜를 YYYY-MM-DD로 확인하세요.", ToolOutcome.FAILED
         try:
-            entries = await Agenda(store, owner).entries(period)
+            with ApiAttempt("hearts_agenda", "list") as attempt:
+                entries = await Agenda(store, owner).entries(period)
+                attempt.empty = not entries
         except ResourceReadError:
             if for_user:
                 return "본인 일정을 읽지 못했습니다. 다시 시도해 주세요.", ToolOutcome.FAILED

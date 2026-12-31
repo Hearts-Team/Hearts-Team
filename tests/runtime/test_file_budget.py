@@ -417,6 +417,73 @@ def test_a_file_that_cannot_be_read_becomes_a_note_without_its_name(why):
     asyncio.run(scenario())
 
 
+def test_attachment_records_distinguish_read_omission_and_recheck(monkeypatch):
+    files = FakeFiles(ME)
+    photo = files.put(stored("PRIVATE-NAME.jpg", summary="PRIVATE-SUMMARY"), b"PRIVATE-BODY")
+    large = files.put(stored("PRIVATE-LARGE.pdf", FileKind.PDF))
+    broken = files.put(stored("PRIVATE-BROKEN.txt", FileKind.DOCUMENT))
+    missing = uuid4()
+    del files.bodies[broken.file_id]
+    monkeypatch.setattr(file_tools, "MAX_ATTACHED_BYTES", photo.size)
+    found = FileInput(files, [photo.file_id, large.file_id, broken.file_id, missing])
+    events = []
+    usage = UsageTracker()
+    usage.record = lambda kind, **data: events.append((kind, data))
+
+    async def scenario():
+        with using(usage):
+            prepared = await found.attach(ASK, ASK)
+            assert parts(prepared)[1] == ["image_url"]
+            assert files.opens == [photo.file_id, broken.file_id]
+            await files.delete(photo.file_id)
+            with pytest.raises(EvidenceChanged):
+                await found.verify()
+            refreshed = await found.attach(ASK, ASK)
+            assert parts(refreshed)[1] == ["file"]
+
+    asyncio.run(scenario())
+    assert all(kind == "attachment" for kind, _ in events)
+    assert "PRIVATE" not in str(events) and photo.blob not in str(events)
+    first, over, failed, gone, blocked, retry = [data for _, data in events[:6]]
+    assert first["input_type"] == "image" and first["read"] and first["included"]
+    assert over["reason"] == "byte_limit" and not over["read"] and not over["included"]
+    assert failed["reason"] == "read_failed" and gone["reason"] == "missing"
+    assert blocked["stage"] == "verify" and blocked["status"] == "blocked"
+    assert first["file_id"] == blocked["file_id"] == retry["file_id"] == str(photo.file_id)
+    assert retry["reason"] == "missing" and not retry["included"]
+
+
+def test_content_read_but_omitted_or_truncated_is_not_a_failed_read(monkeypatch):
+    files = FakeFiles(ME)
+    photo = files.put(stored())
+    text = files.put(stored("PRIVATE.txt", FileKind.DOCUMENT), "PRIVATE-TEXT" * 500)
+    empty = files.put(stored("empty.txt", FileKind.DOCUMENT), "")
+    pdf = files.put(stored("PRIVATE.pdf", FileKind.PDF, pages=30, said="PRIVATE-QUESTION"))
+    events = []
+    usage = UsageTracker()
+    usage.record = lambda kind, **data: events.append(data)
+
+    async def notes(**kwargs):
+        return FileNotes(files=[])
+
+    async def scenario():
+        found = FileInput(files, [photo.file_id, text.file_id, empty.file_id])
+        monkeypatch.setattr(file_tools, "MAX_ATTACHED_TOKENS", IMAGE_TOKENS["high"] + 2_000)
+        monkeypatch.setattr(gateway, "structured", notes)
+        with using(usage):
+            await found.attach(ASK, ASK)
+            await describe(files, [text.file_id, pdf.file_id], None)
+
+    asyncio.run(scenario())
+    _, over, blank, short, omitted = events
+    assert over["reason"] == "token_limit" and over["read"] and not over["included"]
+    assert blank["reason"] == "empty_text" and blank["read"] and not blank["included"]
+    assert short["op"] == "describe" and short["included"] and short["truncated"]
+    assert short["reason"] == "text_limit" and short["input_type"] == "file"
+    assert omitted["reason"] == "page_limit" and not omitted["read"] and not omitted["included"]
+    assert "PRIVATE" not in str(events)
+
+
 def test_opened_files_survive_as_ids_and_take_priority():
     async def scenario():
         files = FakeFiles(ME)

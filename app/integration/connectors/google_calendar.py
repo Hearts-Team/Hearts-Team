@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from inspect import isawaitable
+from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -24,6 +25,8 @@ import httpx
 from app.contracts import Action, Scope, ToolOutcome, ToolResult, Verdict, Verification
 from app.contracts.notification import CalendarEvent, CalendarSnapshot, TimeWindow
 from app.contracts.operations import ResourceReadError
+
+from ._api import ApiAttempt
 
 EVENTS = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
 READ_SCOPE = "https://www.googleapis.com/auth/calendar.events.readonly"
@@ -115,45 +118,51 @@ async def list_primary_events(
         "fields": f"kind,nextPageToken,items({fields})",
     }
     found: dict[str, ListedEvent] = {}
-    for _ in range(MAX_PAGES):
+    for index in range(MAX_PAGES):
         # 공유 클라이언트의 다른 계정 쿠키·인증 헤더를 요청에 합치지 않는다.
         request = httpx.Request(
             "GET", EVENTS, params=params, headers={"Authorization": f"Bearer {token}"}
         )
-        try:
-            response = await http.send(request, auth=None, follow_redirects=False)
-        except httpx.HTTPError:
-            raise ResourceReadError("unavailable") from None
-        if response.status_code == 401 or (
-            response.status_code == 403 and not _throttled(response)
-        ):
-            raise ResourceReadError("revoked")
-        if response.status_code == 404:
-            raise ResourceReadError("not_found")
-        if response.status_code != 200:
-            raise ResourceReadError("unavailable")
-        try:
-            data = response.json()
-            # 빈 컬렉션과 불완전한 성공 응답을 구분한다.
-            if data.get("kind", "calendar#events") != "calendar#events":
-                raise ResourceReadError("incomplete")
-            items = data.get("items", [] if data.get("kind") else None)
-            if not isinstance(items, list):
-                raise ResourceReadError("incomplete")
-            for item in items:
-                if item.get("status") == "cancelled":
-                    found.pop(item.get("id"), None)
-                    continue
-                row = _listed(item, zone, details)
-                found[row.event.event_id] = row
-            page = data.get("nextPageToken")
-            if page is None or page == "":
-                return tuple(found.values())
-            if not isinstance(page, str) or page == params.get("pageToken"):
-                raise ResourceReadError("incomplete")
-            params["pageToken"] = page
-        except (ValueError, KeyError, TypeError, AttributeError):
-            raise ResourceReadError("incomplete") from None
+        with ApiAttempt("google_calendar", "list") as attempt:
+            try:
+                response = await http.send(request, auth=None, follow_redirects=False)
+            except httpx.HTTPError:
+                raise ResourceReadError("unavailable") from None
+            attempt.http_status = response.status_code
+            if response.status_code == 401 or (
+                response.status_code == 403 and not _throttled(response)
+            ):
+                raise ResourceReadError("revoked")
+            if response.status_code == 404:
+                raise ResourceReadError("not_found")
+            if response.status_code != 200:
+                raise ResourceReadError("unavailable")
+            try:
+                data = response.json()
+                # 빈 컬렉션과 불완전한 성공 응답을 구분한다.
+                if data.get("kind", "calendar#events") != "calendar#events":
+                    raise ResourceReadError("incomplete")
+                items = data.get("items", [] if data.get("kind") else None)
+                if not isinstance(items, list):
+                    raise ResourceReadError("incomplete")
+                attempt.empty = True
+                for item in items:
+                    if item.get("status") == "cancelled":
+                        found.pop(item.get("id"), None)
+                        continue
+                    row = _listed(item, zone, details)
+                    found[row.event.event_id] = row
+                    attempt.empty = False
+                page = data.get("nextPageToken")
+                if page is None or page == "":
+                    return tuple(found.values())
+                if not isinstance(page, str) or page == params.get("pageToken"):
+                    raise ResourceReadError("incomplete")
+                params["pageToken"] = page
+                if index + 1 == MAX_PAGES:
+                    attempt.reason = "page_limit"
+            except (ValueError, KeyError, TypeError, AttributeError):
+                raise ResourceReadError("incomplete") from None
     raise ResourceReadError("incomplete")
 
 
@@ -183,6 +192,26 @@ class GoogleCalendar:
             events=tuple(row.event for row in rows),
         )
 
+    async def _read_event(
+        self, url: str, headers: dict[str, str], op: Literal["read", "verify"]
+    ) -> dict | None:
+        try:
+            with ApiAttempt("google_calendar", op) as attempt:
+                response = await self._http.get(url, headers=headers)
+                attempt.http_status = response.status_code
+                if response.status_code != 200:
+                    return None
+                try:
+                    body = response.json()
+                except ValueError:
+                    body = None
+                if isinstance(body, dict):
+                    return body
+                attempt.reason = "parse_error"
+                return None
+        except httpx.HTTPError:
+            return None
+
     async def update(self, action: Action) -> ToolResult:
         def result(outcome: ToolOutcome, error: str | None = None, data=None) -> ToolResult:
             return ToolResult(
@@ -197,15 +226,8 @@ class GoogleCalendar:
         url = f"{EVENTS}/{event_id}"
         headers = {"Authorization": f"Bearer {token}"}
         # 1) 승인 당시 버전인지 먼저 읽는다. 다르면 쓰지 않는다.
-        try:
-            current = await self._http.get(url, headers=headers)
-        except httpx.HTTPError:
-            return result(ToolOutcome.FAILED, "원본 조회 실패")
-        try:
-            body = current.json() if current.status_code == 200 else None
-        except ValueError:
-            body = None
-        if not isinstance(body, dict):
+        body = await self._read_event(url, headers, "read")
+        if body is None:
             return result(ToolOutcome.FAILED, "원본 조회 실패")
         if body.get("etag") != action.expected_revision:
             return result(ToolOutcome.FAILED, "승인 이후 일정이 바뀜")
@@ -219,18 +241,22 @@ class GoogleCalendar:
         body["extendedProperties"] = extended
         # 2) 쓰기 요청 자체에도 같은 버전 조건을 건다. 사이에 바뀌면 Google이 412로 거절한다.
         try:
-            response = await self._http.put(
-                url, json=body, headers=headers | {"If-Match": action.expected_revision}
-            )
+            with ApiAttempt("google_calendar", "update") as attempt:
+                response = await self._http.put(
+                    url, json=body, headers=headers | {"If-Match": action.expected_revision}
+                )
+                attempt.http_status = response.status_code
+                if response.status_code == 200:
+                    try:
+                        evidence = self._evidence(action, response.json())
+                    except ValueError:
+                        attempt.reason = "parse_error"
+                        return result(ToolOutcome.UNKNOWN, "응답 해석 실패")
+                    return result(ToolOutcome.SUCCEEDED, data=evidence)
         except (httpx.ConnectError, httpx.ConnectTimeout):
             return result(ToolOutcome.FAILED, "전송 전 연결 실패")
         except httpx.HTTPError:
             return result(ToolOutcome.UNKNOWN, "응답 유실")
-        if response.status_code == 200:
-            try:
-                return result(ToolOutcome.SUCCEEDED, data=self._evidence(action, response.json()))
-            except ValueError:
-                return result(ToolOutcome.UNKNOWN, "응답 해석 실패")
         if response.status_code == 412:
             return result(ToolOutcome.FAILED, "승인 이후 일정이 바뀜")
         if response.status_code < 500:
@@ -252,17 +278,10 @@ class GoogleCalendar:
             token = await self._account_token(action.scope)
         except (ValueError, ResourceReadError):
             return result(Verdict.UNKNOWN, "원본을 조회할 수 없음")
-        try:
-            response = await self._http.get(
-                f"{EVENTS}/{event_id}", headers={"Authorization": f"Bearer {token}"}
-            )
-        except httpx.HTTPError:
-            return result(Verdict.UNKNOWN, "원본 조회 실패")
-        try:
-            body = response.json() if response.status_code == 200 else None
-        except ValueError:
-            body = None
-        if not isinstance(body, dict):
+        body = await self._read_event(
+            f"{EVENTS}/{event_id}", {"Authorization": f"Bearer {token}"}, "verify"
+        )
+        if body is None:
             return result(Verdict.UNKNOWN, "원본 조회 실패")
         evidence = self._evidence(action, body)
         if "start" not in evidence or "end" not in evidence:

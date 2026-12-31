@@ -7,7 +7,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal, Self
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import (
     APIRouter,
@@ -74,6 +74,7 @@ from app.integration.venues import (
 from app.interaction import mobile_route, shopping
 from app.interaction.computer_use import transport
 from app.interaction.voice import VoiceCharacter
+from app.memory import conversation
 from app.memory.conversation import own_words
 
 from . import mobile
@@ -661,7 +662,26 @@ async def begin_run(
     chat_reply_hash: int | None = None,
 ) -> RunView:
     """learn이 False면 서버가 쓴 부탁이다. 실행은 같고, 그 문장에서 기억을 저장하거나 지우지 않는다."""
+    started = conversation.now()
+
+    def refused_files(reason: str) -> None:
+        records = request.state.storage.records
+        if body.mode != "mock" and records:
+            record = records.bind(
+                request.state.scope, uuid4(), started_at=started, request_id=body.request_id
+            )
+            if record:
+                record(
+                    "request",
+                    source="attachment",
+                    feature="chat",
+                    input_type="file",
+                    file_ids=body.files,
+                )
+                record("end", by="server", status="failed", reason=reason)
+
     if body.files and (body.mobile is not None or body.voice or body.mode != "openai"):
+        refused_files("unsupported_mode")
         raise HTTPException(422, "파일은 OpenAI 모드의 텍스트 대화에만 첨부할 수 있습니다.")
     session = None
     if body.mobile is not None:
@@ -777,6 +797,7 @@ async def begin_run(
         run = accepted_before()
         if isinstance(sent, HTTPException):
             if run is None:
+                refused_files("file_unavailable")
                 raise sent
         else:
             file_revisions = sent
@@ -878,6 +899,7 @@ async def begin_run(
         phone=getattr(request.app.state, "phone", None),
         storage=storage,
         request_id=body.request_id,
+        record_start=started,
         mobile=session,
         read_loop=read_loop,
         tool_read=tool_read,
@@ -1014,6 +1036,7 @@ async def _mobile_decision[T, R](
     check_capacity()
     capacity = run_capacity()
     slot = capacity.reserve()
+    started = datetime.now(UTC)
     record = None
     try:
         await slot.wait()
@@ -1025,17 +1048,34 @@ async def _mobile_decision[T, R](
         tracker.meter = request.state.storage.usage, key_id
         if records := request.state.storage.records:
             # 실행을 만들지 않고 끝나도 분류가 잘못된 사례를 찾을 수 있어야 한다.
-            record = tracker.record = records.bind(request.state.scope, tracker.run_id)
+            # 구형 앱에는 이 헤더가 없다. 문장이나 시간으로 추측해 연결하지 않는다.
+            try:
+                request_id = UUID(request.headers.get("X-Hearts-Request-Id", ""))
+            except ValueError:
+                request_id = None
+            record = tracker.record = records.bind(
+                request.state.scope, tracker.run_id, started_at=started, request_id=request_id
+            )
         if record:
-            record("request", message=getattr(body, "message", None) or body.goal, source=source)
+            record(
+                "request",
+                message=getattr(body, "message", None) or body.goal,
+                source=source,
+                input_type="text",
+            )
         async with asyncio.timeout(MOBILE_DECISION_SECONDS):
             decided = await decide(body, tracker)
         if record:
-            record("end", status="completed", message=decided)
+            record("end", status="completed", message=decided, by="model", reason="completed")
         return decided
     except Exception as exc:
         if record:
-            record("end", status="failed", message=f"{type(exc).__name__}: {exc}")
+            record(
+                "end",
+                status="failed",
+                by="system",
+                reason="timeout" if isinstance(exc, TimeoutError) else "decision_failed",
+            )
         # 모델 또는 검증 오류에 들어 있는 요청 내용을 반환하지 않는다.
         raise HTTPException(503, failure) from None
     finally:
@@ -1170,17 +1210,19 @@ OperatorRecords = Annotated[RunRecords, Depends(_operator_records)]
 
 
 @router.get("/records", include_in_schema=False)
-async def search_records(records: OperatorRecords, wanted: Annotated[RecordFilter, Query()]):
+async def search_records(
+    request: Request, records: OperatorRecords, wanted: Annotated[RecordFilter, Query()]
+):
     try:
-        return await records.search(wanted)
+        return await records.search(wanted, actor=request.state.scope.user_id)
     except (DatabaseError, PoolTimeout):
         raise HTTPException(503, "사용 기록을 불러오지 못했습니다.") from None
 
 
 @router.get("/records/{run_id}", include_in_schema=False)
-async def read_record(records: OperatorRecords, run_id: UUID):
+async def read_record(request: Request, records: OperatorRecords, run_id: UUID):
     try:
-        rows = await records.read(run_id)
+        rows = await records.read(run_id, actor=request.state.scope.user_id)
     except (DatabaseError, PoolTimeout):
         raise HTTPException(503, "사용 기록을 불러오지 못했습니다.") from None
     if not rows:
@@ -1439,6 +1481,8 @@ async def answer_run(
 async def cancel_run(run: Annotated[Run, Depends(owned_run)], v2: BookingV2) -> RunView:
     # DB 조회 장애 중에도 모델과 도구를 먼저 중단한다.
     active_check = run.checks is not None and run.result is None
+    if run.trace and run.result is None and not run.trace.termination:
+        run.trace.termination = ("user", "cancelled")
     await run.cancel()
     if active_check:
         # 중단 신호와 종료 저장이 경합했으면 메모리의 이전 판정 대신 저장된 결과를 사용한다.
