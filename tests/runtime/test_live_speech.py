@@ -49,6 +49,38 @@ def test_waits_for_late_split_text_and_releases_original_pcm_once():
     assert not gate.feed({}, 3)
 
 
+def test_approximate_caption_edges_only_release_the_covered_portion_after_a_pause():
+    gate = SpeechGate()
+    assert not gate.feed(audio(0, 400), 0)
+    assert not gate.feed(transcript(40, 360, "안녕하세요."), 0.2)
+    [speech] = gate.feed(audio(400, 800, 0), 0.8)
+    assert speech["type"] == "speech"
+    assert speech["pcm"] == audio(40, 360)["delta"]
+
+
+def test_spacing_and_punctuation_deltas_do_not_discard_a_complete_reply():
+    gate = SpeechGate()
+    assert not gate.feed(audio(0, 400), 0)
+    for start, end, text in [
+        (0, 180, "네,"),
+        (180, 220, " "),
+        (220, 400, "좋아요"),
+        (400, 400, "."),
+    ]:
+        assert not gate.feed(transcript(start, end, text), 0.1)
+    [speech] = gate.feed(audio(400, 800, 0), 0.8)
+    assert speech["type"] == "speech"
+    assert speech["text"] == "네, 좋아요."
+
+
+def test_incomplete_text_and_false_claims_still_block_with_approximate_timing():
+    for text in ("플레이리스트를", "음악을 틀었어요.", " "):
+        gate = SpeechGate()
+        assert not gate.feed(audio(0, 400), 0)
+        assert not gate.feed(transcript(40, 360, text), 0.2)
+        assert gate.feed(audio(400, 800, 0), 0.8) + gate.feed({}, 2) == [{"type": "blocked"}]
+
+
 def test_quiet_stream_is_not_speech_and_a_short_pause_preserves_original_samples():
     gate = SpeechGate()
     for i in range(20):

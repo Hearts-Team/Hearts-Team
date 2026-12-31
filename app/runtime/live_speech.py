@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 _BYTES_MS = 24 * 2  # 24 kHz, mono PCM16LE
 _FRAME_MS = 20
 _PAUSE_MS = 300
+_EDGE_MS = 100  # Captions use approximate boundaries. Never play the uncovered edges.
 _MAX_MS = 6_000
 _WAIT = 1.5  # 마지막 말소리 이후 자막을 기다리는 최대 초
 _MAX_AGE = _MAX_MS / 1000 + _WAIT
@@ -61,20 +62,41 @@ class _Segment:
         self.voiced.append((start, end))
         self.last_at = now
 
-    def covered(self, parts: list[tuple[int, int, str]]) -> bool:
-        # 자막 사이의 빈 시간은 무음일 때만 허용한다. 일부만 겹치는 자막은 근거가 아니다.
+    def covered(self, parts: list[tuple[int, int, str]], paused: bool) -> tuple[int, int] | None:
+        # Only trim after observing trailing silence, never on network delay alone.
+        first = last = None
+        for a, b, text in parts:
+            if any(ch.isalnum() for ch in text):
+                if first is None:
+                    first = a
+                last = b
+        if first is None or last is None:
+            return None
+        left = max(self.start, first)
+        right = min(self.end, last)
+        trim = _EDGE_MS if paused else 0
+        if (
+            left >= right
+            or left - self.start > trim
+            or self.end - right > trim
+            or left >= self.voiced[0][1]
+            or right <= self.voiced[-1][0]
+        ):
+            return None
         index = 0
         for start, end in self.voiced:
-            while start < end:
+            start = max(start, left)
+            while start < min(end, right):
                 while index < len(parts) and parts[index][1] <= start:
                     index += 1
                 if index == len(parts):
-                    return False
-                left, right, text = parts[index]
-                if left > start or not any(ch.isalnum() for ch in text):
-                    return False
-                start = right
-        return True
+                    return None
+                a, b, text = parts[index]
+                # A short separator between words belongs to the same utterance.
+                if a > start or (b - a > _EDGE_MS and not any(ch.isalnum() for ch in text)):
+                    return None
+                start = b
+        return left, right
 
 
 class SpeechGate:
@@ -109,11 +131,13 @@ class SpeechGate:
                 if not (
                     type(start) is int
                     and type(end) is int
-                    and 0 <= start < end
+                    and 0 <= start <= end
                     and end - start <= _MAX_MS
                     and isinstance(data, str)
                     and data
                 ):
+                    raise ValueError
+                if start == end and (kind != _TEXT or not re.fullmatch(r"[ ,.!?~\n]+", data)):
                     raise ValueError
                 if end <= self._retired or (kind == _AUDIO and end <= self._audio_end):
                     return self._drain(now)
@@ -183,10 +207,8 @@ class SpeechGate:
                 self.interrupt()
                 events.append({"type": "blocked"})
                 break
-            if (
-                self._audio_end - segment.end < _PAUSE_MS
-                and now - segment.last_at < _PAUSE_MS / 1000
-            ):
+            paused = self._audio_end - segment.end >= _PAUSE_MS
+            if not paused and now - segment.last_at < _PAUSE_MS / 1000:
                 break
             expired = now - segment.last_at >= _WAIT
             parts = []
@@ -196,18 +218,20 @@ class SpeechGate:
                     for (start, end), (text, _) in self._parts.items()
                     if start < segment.end + _PAUSE_MS and end > segment.start - _PAUSE_MS
                 )
-            if not expired and (not segment.covered(parts) or parts[-1][1] > self._audio_end):
+            bounds = segment.covered(parts, paused)
+            if not expired and (bounds is None or parts[-1][1] > self._audio_end):
                 break
             text = "".join(part for _, _, part in parts)
             if (
-                not expired
-                and parts[0][1] > segment.start
-                and parts[-1][0] < segment.end
+                bounds is not None
                 and segment.start - parts[0][0] < _PAUSE_MS
                 and parts[-1][1] <= segment.end + _PAUSE_MS
                 and _conversation(text)
             ):
-                original = memoryview(segment.pcm)[: (segment.end - segment.start) * _BYTES_MS]
+                left, right = bounds
+                original = memoryview(segment.pcm)[
+                    (left - segment.start) * _BYTES_MS : (right - segment.start) * _BYTES_MS
+                ]
                 events.append(
                     {
                         "type": "speech",

@@ -123,7 +123,7 @@ def transport(monkeypatch):
     return transport
 
 
-def test_qa_stream_never_forwards_mic_or_executes_delegation(app, engine, transport):
+def test_qa_stream_never_forwards_mic_or_executes_delegation(app, engine, transport, caplog):
     transport.emit("session.started")
     transport.emit("session.input_audio.append", audio="private")
     transport.emit("session.input_transcript.delta", delta="시험")
@@ -139,6 +139,10 @@ def test_qa_stream_never_forwards_mic_or_executes_delegation(app, engine, transp
             {"type": "end", "reason": "closed"},
         ]
         assert client.post(live_voice.PATH, json=payload).status_code == 409
+    assert (
+        "live_trial input_parts=1 output_parts=0 audio_chunks=0 released=0 blocked=0" in caplog.text
+    )
+    assert "private" not in caplog.text and "시험" not in caplog.text
     (sent,) = transport.requests
     assert sent["session"]["store"] is False
     assert sent["session"]["delegation"] == {"type": "client"}

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import math
 import re
 import sqlite3
@@ -65,6 +66,8 @@ class Conversation:
         self.deadline = deadline
         self.seconds: int | None = None
         self.closed = False
+        self.input_parts = self.output_parts = self.audio_chunks = 0
+        self.released = self.blocked = 0
 
     def _closed(self, event: dict) -> bool:
         if event.get("type") != "session.closed":
@@ -117,6 +120,10 @@ class Conversation:
                 yield _line(type="ready")
             if not started:
                 continue
+            if kind == "session.output_audio.delta":
+                self.audio_chunks += 1
+            elif kind == "session.output_transcript.delta":
+                self.output_parts += 1
             if kind == "session.input_transcript.delta":
                 text = event.get("delta")
                 if not isinstance(text, str) or not text:
@@ -126,6 +133,7 @@ class Conversation:
                 phrase = (phrase + text)[-128:]
                 last_word = now
                 if text.strip():
+                    self.input_parts += 1
                     gate.interrupt()
                     expires = now + LOST_CLIENT_SECONDS
                 yield _line(type="user", text=text)
@@ -141,8 +149,10 @@ class Conversation:
                 )
             for chunk in gate.feed(event, now):
                 if chunk["type"] == "speech":
+                    self.released += 1
                     expires = now + LOST_CLIENT_SECONDS
                 else:
+                    self.blocked += 1
                     await socket.session.instructions.append(
                         delegation_id=None, content=UNAVAILABLE
                     )
@@ -202,6 +212,14 @@ class _TrialStream(StreamingResponse):
         except CONNECTION_ERRORS:
             await send({"type": "http.response.body", "body": _line(type="end", reason="error")})
         finally:
+            logging.getLogger("uvicorn.error").warning(
+                "live_trial input_parts=%d output_parts=%d audio_chunks=%d released=%d blocked=%d",
+                self.call.input_parts,
+                self.call.output_parts,
+                self.call.audio_chunks,
+                self.call.released,
+                self.call.blocked,
+            )
             if self.call.seconds is not None:
                 with anyio.CancelScope(shield=True):
                     await asyncio.to_thread(self.clock.finish, self.call.seconds)
