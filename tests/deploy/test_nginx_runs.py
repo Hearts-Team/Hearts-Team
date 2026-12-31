@@ -4,11 +4,14 @@ import re
 from pathlib import Path
 
 import pytest
+from fastapi import Request
 
 from app.contracts.files import MAX_FILE_BYTES
+from app.core import dashboard_access
 
 CONFIG = Path(__file__).resolve().parents[2] / "deploy" / "playground.nginx.conf.example"
 TEXT = CONFIG.read_text(encoding="utf-8")
+DASHBOARD = CONFIG.with_name("dashboard.nginx.conf.example").read_text(encoding="utf-8")
 LOCATIONS = re.findall(r'location ~ "([^"]+)" \{', TEXT)
 RUN_ID = "00000000-0000-4000-8000-000000000001"
 
@@ -122,6 +125,105 @@ def test_iris_account_and_report_roles():
 def directives(start):
     block = TEXT.split(start, 1)[1].split("\n    }\n", 1)[0]
     return {line.strip() for line in block.splitlines()[1:]}
+
+
+def test_dashboard_has_an_isolated_loopback_listener_and_no_legacy_ui():
+    assert "/admin/dashboard" not in TEXT
+    for prefix in ("", "/admin", "/api"):
+        assert not matching(prefix + "/dashboard/index.html")
+
+    _, default, site = DASHBOARD.split("\nserver {")
+    assert "listen 127.0.0.1:8789 default_server;" in default
+    assert "return 404;" in default and "proxy_pass" not in default
+    assert DASHBOARD.count("listen ") == 2
+    for server in (default, site):
+        assert "access_log off;" in server and "error_log /dev/null crit;" in server
+
+    settings, locations = site.split("    location", 1)
+    host = dashboard_access.HOST
+    assert {
+        "listen 127.0.0.1:8789;",
+        f"server_name {host};",
+        f"if ($http_host != {host}) {{ return 404; }}",
+        "client_max_body_size 64k;",
+        f"proxy_set_header Host {host};",
+        "proxy_set_header X-Forwarded-Proto https;",
+        "include /etc/nginx/hearts-proxy-key.conf;",
+        'proxy_set_header Cf-Access-Authenticated-User-Email "";',
+        'proxy_set_header X-Hearts-User "";',
+        'proxy_set_header X-API-Key "";',
+        'proxy_set_header Cookie "";',
+        'proxy_set_header Authorization "";',
+    } <= {line.strip() for line in settings.splitlines()}
+    # 브라우저가 보낸 인증 헤더를 지우고 Access JWT는 원본 그대로 서버가 검증한다.
+    assert "proxy_set_header" not in locations
+    assert "proxy_pass_request_headers off" not in site
+    assert "proxy_set_header cf-access-jwt-assertion" not in site.lower()
+    assert "auth_basic" not in site
+    assert "location / { return 404; }" in site
+
+
+def test_dashboard_proxy_only_allows_the_servers_read_and_annotation_paths():
+    blocks = re.findall(r'    location (?:= (/)|~ "([^"]+)") \{\n(.*?)\n    \}', DASHBOARD, re.S)
+    assert len(blocks) == DASHBOARD.count("proxy_pass ") == 4
+    assets = CONFIG.parents[1] / "app" / "web" / "dashboard"
+    files = [p.name for p in assets.iterdir() if not p.name.startswith(".") and p.is_file()]
+    read = {
+        "/": "/dashboard/index.html",
+        **{f"/{name}": f"/dashboard/{name}" for name in files},
+        **{
+            "/admin" + path: path
+            for path in (
+                "/runs/dashboard",
+                "/runs/dashboard/aws",
+                "/runs/dashboard/usage",
+                "/runs/metrics",
+                f"/runs/records/{RUN_ID}",
+                "/developer/answer-reports",
+            )
+        },
+    }
+    write = [
+        "/runs/records/search",
+        f"/runs/records/{RUN_ID}/note",
+        f"/runs/records/{RUN_ID}/review",
+    ]
+    for path, upstream in read.items() | {("/admin" + path, path) for path in write}:
+        [body] = [b for literal, regex, b in blocks if path == literal or re.fullmatch(regex, path)]
+        if path == "/":
+            assert "proxy_pass http://127.0.0.1:8000/dashboard/index.html;" in body
+        else:
+            assert "proxy_pass http://127.0.0.1:8000;" in body
+            rewrite = "^/admin(/.*)$ $1" if path.startswith("/admin/") else "^/(.*)$ /dashboard/$1"
+            assert f"rewrite {rewrite} break;" in body
+        allow = "GET" if path in read else "POST"
+        assert f"limit_except {allow} {{ deny all; }}" in body
+        for method in ("GET", "HEAD", "POST", "PATCH", "PUT", "DELETE"):
+            request = Request({"type": "http", "method": method, "path": upstream})
+            # Nginx에서 GET을 허용하면 HEAD도 허용된다.
+            assert dashboard_access.permitted(request) == (
+                method == allow or (method == "HEAD" and allow == "GET")
+            )
+    for path in (
+        "/admin/",
+        "/admin/dashboard/",
+        "/admin/dashboard/index.html",
+        "/dashboard/",
+        "/api/runs/dashboard",
+        "/runs/dashboard",
+        "/admin/developer/keys",
+        "/admin/runs/usage/team",
+        "/admin/runs/records",
+        "/admin/runs/records/invalid/review",
+        f"/admin/runs/records/{RUN_ID}/delete",
+        "/admin/runs/dashboard/aws/extra",
+        "/demo.js",
+        "/dashboard.js.map",
+        "/playground.js",
+        "/.env",
+        "/nested/cloud.js",
+    ):
+        assert not any(path == literal or re.fullmatch(regex, path) for literal, regex, _ in blocks)
 
 
 def test_only_file_uploads_may_exceed_the_shared_body_limit():

@@ -4,12 +4,13 @@ import hashlib
 import re
 import secrets
 import sqlite3
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from uuid import UUID, uuid4, uuid5
 
 import sqlalchemy as sa
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .budget import BudgetExceeded, DailyBudget
@@ -68,18 +69,28 @@ class UsagePeriod(BaseModel):
     )
 
 
-class KeySummary(BaseModel):
-    id: UUID | Annotated[str, Field(pattern=r"^[0-9a-f]{8}$")]
-    developer: str
+class DashboardKeyUsage(BaseModel):
     usage: UsageTotals
     daily_budget: DailyBudget | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
-class TeamUsage(UsageReport):
-    keys: list[KeySummary]
+class KeySummary(DashboardKeyUsage):
+    id: UUID | Annotated[str, Field(pattern=r"^[0-9a-f]{8}$")]
+    developer: str
+
+
+class _UsageWithBudgets(UsageReport):
     background_daily_budget: DailyBudget | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
+
+
+class TeamUsage(_UsageWithBudgets):
+    keys: list[KeySummary]
+
+
+class DashboardUsage(_UsageWithBudgets):
+    keys: list[DashboardKeyUsage]
 
 
 def generate_key() -> str:
@@ -159,37 +170,74 @@ def personal_usage(request: Request, period: Annotated[UsagePeriod, Query()]) ->
     return report
 
 
-def _team_usage(request: Request, engine: sa.Engine, days: int) -> TeamUsage:
-    # 집계에는 발급 ID와 표시 이름만 필요하다. 폐기·만료된 키도 기간 내 사용량에 포함한다.
-    with engine.connect() as conn:
-        items = conn.execute(
-            sa.select(keys.c.id, keys.c.owner).order_by(keys.c.created_at.desc())
-        ).all()
+def _usage_by_key(
+    request: Request, days: int, key_ids: Iterable[UUID], *, include_budgets: bool
+) -> tuple[_UsageWithBudgets, dict[UUID, DashboardKeyUsage]]:
     report, amounts = _report(request, days, None)
-    subjects = {key_id: QuotaSubject.key(usage_id(key_id)) for key_id, _ in items}
-    # 팀 사용량 읽기 권한은 서버·타인 예산에 대한 조회 권한을 포함하지 않는다.
+    subjects = {key_id: QuotaSubject.key(usage_id(key_id)) for key_id in key_ids}
     budgets = {}
-    if request.state.can_manage_keys:
+    if include_budgets:
         budgets = _budgets(request, [None, "background", *subjects.values()])
-        report.daily_budget = budgets.get(None)
+    summary = _UsageWithBudgets(
+        **report.model_dump(exclude={"daily_budget"}),
+        daily_budget=budgets.get(None),
+        background_daily_budget=budgets.get("background"),
+    )
+    rows = {
+        key_id: DashboardKeyUsage(
+            usage=amounts.get(subject.id, Counts()).totals(),
+            daily_budget=budgets.get(subject),
+        )
+        for key_id, subject in subjects.items()
+    }
+    return summary, rows
+
+
+def _team_usage(request: Request, engine: sa.Engine, days: int) -> TeamUsage:
+    # 폐기·만료된 키도 기간 내 사용량에 포함한다.
+    with engine.connect() as conn:
+        owners = dict(
+            conn.execute(
+                sa.select(keys.c.id, keys.c.owner).order_by(keys.c.created_at.desc())
+            ).all()
+        )
+    # 팀 사용량 읽기 권한은 서버·타인 예산에 대한 조회 권한을 포함하지 않는다.
+    admin = request.state.can_manage_keys
+    report, rows = _usage_by_key(request, days, owners, include_budgets=admin)
     summaries = [
         KeySummary(
-            id=key_id if request.state.can_manage_keys else key_id.hex[:8],
-            developer=owner,
-            usage=amounts.get(subjects[key_id].id, Counts()).totals(),
-            daily_budget=budgets.get(subjects[key_id]),
+            id=key_id if admin else key_id.hex[:8],
+            developer=owners[key_id],
+            usage=row.usage,
+            daily_budget=row.daily_budget,
         )
-        for key_id, owner in items
+        for key_id, row in rows.items()
     ]
     return TeamUsage(
         **report.model_dump(),
-        background_daily_budget=budgets.get("background"),
         keys=sorted(summaries, key=lambda row: row.usage.known_cost_usd, reverse=True),
     )
 
 
 def install_team_usage(app: FastAPI, engine: sa.Engine) -> None:
-    # 웹 세션 전용이다. /api와 공유하는 실행 라우터에 등록하지 않는다.
+    # 웹 전용이다. /api와 공유하는 실행 라우터에 등록하지 않는다.
+    @app.get("/runs/dashboard/usage", include_in_schema=False)
+    def dashboard_usage(
+        request: Request, response: Response, period: Annotated[UsagePeriod, Query()]
+    ) -> DashboardUsage:
+        if getattr(request.state, "can_view_dashboard", False) is not True:
+            raise HTTPException(403, "대시보드 조회 권한이 필요합니다.")
+        response.headers["Cache-Control"] = "no-store"
+        # 집계에 필요한 키 ID는 서버 안에서만 쓰고, 이름은 조회하지 않는다.
+        # 대시보드는 응답 배열에서 비용순으로 번호만 붙인다.
+        with engine.connect() as conn:
+            ids = conn.scalars(sa.select(keys.c.id).order_by(keys.c.created_at.desc())).all()
+        report, rows = _usage_by_key(request, period.days, ids, include_budgets=True)
+        return DashboardUsage(
+            **report.model_dump(),
+            keys=sorted(rows.values(), key=lambda row: row.usage.known_cost_usd, reverse=True),
+        )
+
     @app.get("/runs/usage/team", include_in_schema=False)
     def team_usage(request: Request, period: Annotated[UsagePeriod, Query()]) -> TeamUsage:
         if not request.state.can_view_team_usage:
