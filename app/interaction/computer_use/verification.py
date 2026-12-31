@@ -39,6 +39,9 @@ REASONS = {
 }
 
 
+RESULT_CHARS = 12_000
+
+
 class StopBrowsing(StepStop):
     pass
 
@@ -153,8 +156,13 @@ class Evidence:
 
     def result(self, reason: str | None, report) -> tuple[str, ToolOutcome]:
         reason = self.conclude(reason)
-        for page in self.pages[:-1]:
-            page["text"] = page["text"][:900]
+        # An answer can need two pages. Every page keeps its first 900 characters, and
+        # the newest pages share what is left.
+        room = RESULT_CHARS - sum(min(900, len(page["text"])) for page in self.pages)
+        for page in reversed(self.pages):
+            extra = min(max(0, room), max(0, len(page["text"]) - 900))
+            page["text"] = page["text"][: 900 + extra]
+            room -= extra
         # 명시적인 빈 결과도 조회 자체는 성공한 것이다.
         outcome = ToolOutcome.SUCCEEDED
         data = {"pages": self.pages, "status": "empty" if self.empty else "observed"}

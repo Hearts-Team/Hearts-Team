@@ -17,7 +17,7 @@ from .transport import https, source
 _DOM = Path(__file__).with_name("snapshot.js").read_text(encoding="utf-8")
 _WIDGETS = Path(__file__).with_name("widgets.js").read_text(encoding="utf-8")
 _READING = Path(__file__).with_name("reading.js").read_text(encoding="utf-8")
-SNAPSHOT = f"([enhance, line]) => ({_DOM})(enhance, {_WIDGETS}, ({_READING})(), line)"
+SNAPSHOT = f"([enhance, line, open]) => ({_DOM})(enhance, {_WIDGETS}, ({_READING})(), line, open)"
 FIND = f"([term, last, again]) => ({_READING})().find(term, last, again)"
 PLACE = f"(place, move) => (r => move ? r.go(place) : r.top(place))(({_READING})())"
 
@@ -158,7 +158,8 @@ class Observation:
         url = frame.url
         writable = bool(origin and urlsplit(self.url).netloc == urlsplit(url).netloc == origin)
         line = self.reading.line if main else None
-        handle = await frame.evaluate_handle(SNAPSHOT, [writable, line])
+        # Only a public visit has an origin. An account page keeps its choices to itself.
+        handle = await frame.evaluate_handle(SNAPSHOT, [writable, line, bool(origin)])
         self.handles.append(handle)
         view = await handle.evaluate("s => s.view")
         if frame.url != url:

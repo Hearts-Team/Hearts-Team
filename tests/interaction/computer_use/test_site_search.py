@@ -645,6 +645,25 @@ def test_text_around_a_link_leaves_out_what_the_page_view_leaves_out(extra):
     asyncio.run(scenario())
 
 
+def test_the_current_choice_of_a_public_select_is_part_of_the_page():
+    choice = "<select{}><option>{}</option><option selected>{}</option></select>"
+    html = (
+        "<h1>선수 기록</h1>"
+        + choice.format("", "2025", "2026")
+        + "<table><tr><td>구자욱 0.371</td></tr></table>"
+        + choice.format(" hidden", "숨김1", "숨김2")
+        + choice.format(' aria-label="생년"', "1990", "1991")
+        + choice.format(' autocomplete="bday-year"', "1992", "1993")
+        + f"<form>{choice.format('', '서울', '부산')}<input type='password'></form>"
+    )
+
+    async def scenario():
+        async with site(html) as (_, view, _):
+            assert view["text"] == "선수 기록 [선택: 2026] 구자욱 0.371"
+
+    asyncio.run(scenario())
+
+
 def test_back_returns_from_an_anchor_and_is_not_offered_on_the_first_page():
     html = '<title>목록</title><a href="#part">절</a><h2 id="part">내용</h2>'
 
