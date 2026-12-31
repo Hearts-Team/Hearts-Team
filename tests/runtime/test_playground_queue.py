@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from uuid import UUID, uuid4
 
@@ -555,6 +556,41 @@ def test_android_queue_preserves_context_model_and_usage_when_changing_platform(
         assert client.get("/api/runs/usage", headers=auth).json()["total"]["requests"] == 2
     assert [r["model"] for r in sent] == [OPENAI_MODEL_ID, model]
     assert detail["message"] in json.dumps(sent[1]["input"], ensure_ascii=False)
+    assert_completed_turns(postgres, body, 1)
+
+
+@pytest.mark.runtime_db
+def test_android_auto_matches_server_default_and_concurrent_retry_only_runs_once(
+    postgres, proxy, engine, monkeypatch, gateway_api, budget_path
+):
+    monkeypatch.setenv("HEARTS_MAIN_MODEL", "auto")
+    monkeypatch.setenv(ANDROID_USER, str(scope_for("api", "dev1").user_id))
+    android_gateway(monkeypatch, "auto")
+    sent, replies = gateway_api
+    replies.append(response(message("정상 응답"), model=LUNA_MODEL_ID))
+    body = android_request()
+    # 두 접수가 모두 최초 중복 검사를 지난 뒤 같은 요청을 한 번만 등록해야 한다.
+    prepared = asyncio.Barrier(2)
+    prepare = queued_turn.TurnQueue.prepare
+
+    async def prepare_together(queue, scope):
+        await prepare(queue, scope)
+        await asyncio.wait_for(prepared.wait(), timeout=10)
+
+    monkeypatch.setattr(queued_turn.TurnQueue, "prepare", prepare_together)
+    with shared_client(proxy) as client:
+        auth = ANDROID | {"X-API-Key": issue(client)["api_key"]}
+        with ThreadPoolExecutor(2) as pool:
+            submissions = [
+                pool.submit(client.post, "/api/runs", headers=auth, json=body) for _ in range(2)
+            ]
+            first, retry = [job.result().raise_for_status().json() for job in submissions]
+        assert first["run_id"] == retry["run_id"]
+        for view in (first, retry):
+            assert view["runtime"] == "7a" and view["llm_gateway"] == "auto"
+        wait_for_run(client, "/api/runs/" + first["run_id"], "completed", headers=auth, timeout=10)
+        assert client.get("/api/runs/usage", headers=auth).json()["total"]["requests"] == 1
+    assert [r["model"] for r in sent] == [LUNA_MODEL_ID]
     assert_completed_turns(postgres, body, 1)
 
 
