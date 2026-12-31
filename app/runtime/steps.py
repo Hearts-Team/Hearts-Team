@@ -103,7 +103,9 @@ async def _call_tool(
             tool_call_id=request.tool_call["id"],
             name=request.tool.name,
         )
-    result = await trace.invoke_tool(request.tool.name, execute(execution))
+    result = await trace.invoke_tool(
+        request.tool.name, execute(execution), request.tool_call["args"]
+    )
     if isinstance(result, ToolMessage) and isinstance(result.artifact, ToolOutcome):
         # 분류는 이벤트에 기록했다. 체크포인트에 사용자 정의 열거형을 저장하지 않는다.
         clean = result.model_copy(
@@ -271,13 +273,13 @@ class ToolDispatcher:
                     argument_error(exc), tool_call_id=call["id"], name=call["name"]
                 )
                 return {"step": None, "messages": [message]}
-            trace.open_step(call["name"], step)
-            await trace.close_step(AgentEventType.TOOL_FAILED)
+            trace.open_step(call["name"], step, call["args"])
+            await trace.close_step(AgentEventType.TOOL_FAILED, result=argument_error(exc))
             return self.error(call, exc)
 
         if self.observer is not None and not self.observer.allowed(call["id"], trace.task):
             return self.error(call)
-        session = trace.open_step(call["name"], step)
+        session = trace.open_step(call["name"], step, args)
         if reopen:
             # 세션 유실 시 미확인 명령을 다시 보내지 않는다. 허용된 조회만 새로 관찰한다.
             if not policy.allow_reopen or step["reopened"]:
@@ -292,7 +294,9 @@ class ToolDispatcher:
         try:
             session.driver = policy.create(args, step["steps"], step["model_calls"])
         except Exception as exc:
-            await trace.close_step(AgentEventType.TOOL_FAILED)
+            await trace.close_step(
+                AgentEventType.TOOL_FAILED, result=f"{type(exc).__name__}: {exc}"
+            )
             return self.error(call, exc)
         if reopen:
             trace.log.event(
@@ -342,7 +346,9 @@ class ToolDispatcher:
                     observer=self.observer,
                 )
         except Exception as exc:
-            await trace.close_step(AgentEventType.TOOL_FAILED)
+            await trace.close_step(
+                AgentEventType.TOOL_FAILED, result=f"{type(exc).__name__}: {exc}"
+            )
             return self.error(call, exc)
 
         if isinstance(result, dict):
@@ -357,7 +363,7 @@ class ToolDispatcher:
         )
         if self.observer is not None:
             self.observer.completed(call["id"], outcome)
-        await trace.close_step(AgentEventType.TOOL_COMPLETED, tool_outcome=outcome)
+        await trace.close_step(AgentEventType.TOOL_COMPLETED, tool_outcome=outcome, result=content)
         return {"step": None, "messages": [message]}
 
     @staticmethod

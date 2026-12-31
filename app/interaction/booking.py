@@ -799,7 +799,7 @@ class Booking:
             if saved.digest != digest:
                 raise HTTPException(409, "이미 다른 문의처를 등록했습니다.")
             if saved.review_at:
-                with using(self._usage(usage_key_id, log_key_id)):
+                with using(self._usage(owner, usage_key_id, log_key_id)):
                     await self._review_once(owner, saved, announce=False)
             rows = await asyncio.to_thread(self.store.sources, owner, (saved.event_id,))
             if not rows:
@@ -1077,7 +1077,7 @@ class Booking:
             raise ResourceReadError("not_found")
         nid = uuid5(account_id(owner), str(notice.request_id))
         digest = hashlib.sha256(notice.model_dump_json().encode()).hexdigest()
-        with using(self._usage(usage_key_id, log_key_id)):
+        with using(self._usage(owner, usage_key_id, log_key_id)):
             # 같은 접수의 동시 재요청만 기다린다. 다른 알림의 모델 대기는 서로 독립이다.
             async with self._reading_locks.setdefault((owner, nid), asyncio.Lock()):
                 receipts = await asyncio.to_thread(self.store.receive, owner, nid)
@@ -1132,7 +1132,9 @@ class Booking:
             )
             return Received(event_id=nid, proposal_ids=[row.proposal_id for row in rows])
 
-    def _usage(self, usage_key_id: UUID | None = None, log_key_id: UUID | None = None):
+    def _usage(
+        self, owner: Scope, usage_key_id: UUID | None = None, log_key_id: UUID | None = None
+    ):
         """서버와 키의 하루 한도에 이 호출도 센다. 요청 없이 다시 볼 때는 백그라운드 한도를 쓴다."""
         call = uuid4()
         tracker = UsageTracker(
@@ -1140,6 +1142,8 @@ class Booking:
             quotas=self.storage.quotas,
             background=usage_key_id is None,
         )
+        if self.storage.records:
+            tracker.record = self.storage.records.bind(owner, call)
         if usage_key_id is not None:
             tracker.quota_subject = QuotaSubject.key(usage_key_id)
             tracker.meter = self.storage.usage, usage_key_id
@@ -1202,7 +1206,7 @@ class Booking:
                     )
                     if receipt not in saved:
                         continue
-                    with using(self._usage()):
+                    with using(self._usage(owner)):
                         await self._review_once(owner, receipt)
             except _REVIEW_ERRORS:
                 if (

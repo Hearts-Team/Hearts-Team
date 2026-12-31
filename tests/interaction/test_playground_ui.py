@@ -98,6 +98,16 @@ def reload_playground(page):
     page.locator("#connection.ready").wait_for()
 
 
+def enable_queue(page):
+    config = {
+        "default_mode": "mock",
+        "openai_model": "gpt-6-luna",
+        "bedrock_model": "test",
+        "runtime_7a": True,
+    }
+    page.route("**/config", lambda route: route.fulfill(json=config))
+
+
 @pytest.fixture
 def websocket(playground):
     page, view, decisions = playground
@@ -2947,26 +2957,40 @@ def test_hybrid_gateway_requires_openai_and_read_loop(playground):
 
 
 @pytest.mark.parametrize(
-    ("selection", "hint"), [("auto", "역할에 따라"), ("hybrid", "첫 계획은 Luna")]
+    ("selection", "hint", "queued"),
+    [
+        ("auto", "역할에 따라", False),
+        ("hybrid", "첫 계획은 Luna", False),
+        ("hybrid", "첫 계획은 Luna", True),
+    ],
 )
-def test_gateway_read_loop_restores_websocket_without_resubmitting(websocket, selection, hint):
+def test_gateway_read_loop_restores_websocket_without_resubmitting(
+    websocket, selection, hint, queued
+):
     from playwright.sync_api import expect
 
     page, view, _, _, requests = websocket
+    enable_queue(page)
     page.goto(page.url + "admin/")
     page.locator("#connection.ready").wait_for()
     view.update(mode="openai", llm_gateway=selection, agent_loop="7c")
-    page.route("**/runs/gateway", lambda route: route.fulfill(json=view))
+    path = "/admin/runs/queue" if queued else "/admin/runs/gateway"
+    if queued:
+        page.locator("#queueRuntime").check()
+        view["runtime"] = "7a"
+    page.route("**" + path, lambda route: route.fulfill(json=view))
     page.locator("#mode").select_option("openai")
     page.locator("#readLoop").check()
     gateway = page.locator("#llmGateway")
     gateway.select_option(selection)
     expect(page.locator("#hint")).to_contain_text(hint)
     expect(page.locator("#hint")).to_contain_text("가상 조회")
-    with page.expect_request("**/admin/runs/gateway") as request:
+    with page.expect_request("**" + path) as request:
         start_socket(page)
     body = request.value.post_data_json
     assert UUID(body.pop("request_id")).version == 4
+    if queued:
+        assert body.pop("runtime") == "7a"
     assert body == {
         "message": "일정 알려줘",
         "mode": "openai",
@@ -2981,12 +3005,14 @@ def test_gateway_read_loop_restores_websocket_without_resubmitting(websocket, se
     expect(gateway).to_be_disabled()
     expect(page.locator("#readLoop")).to_be_checked()
     expect(page.locator("#wsTransport")).to_be_checked()
+    expect(page.locator("#queueRuntime" if queued else "#defaultRuntime")).to_be_checked()
+    expect(page.locator("#queueRuntime")).to_be_disabled()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     view.update(status="completed", message="가상 조회 완료")
     apply_frame(page, subscription, view)
     expect(gateway).to_be_enabled()
     expect(page.locator(".answer")).to_have_text("가상 조회 완료")
-    assert [url for method, url in requests if method == "POST"] == ["/admin/runs/gateway"]
+    assert [url for method, url in requests if method == "POST"] == [path]
 
 
 @pytest.mark.parametrize(("first", "changed"), [("luna", "terra"), ("hybrid", "auto")])
@@ -3018,3 +3044,122 @@ def test_gateway_retries_keep_id_only_for_same_selection(playground, first, chan
     assert posts[2]["llm_gateway"] == changed
     assert UUID(posts[0]["request_id"]).version == UUID(posts[2]["request_id"]).version == 4
     assert posts[0]["request_id"] != posts[2]["request_id"]
+
+
+def test_queue_requires_server_support_and_never_falls_back_silently(playground):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    queue = page.get_by_role("radiogroup", name="Runtime").get_by_role(
+        "radio", name="7a · 큐 + Worker"
+    )
+    expect(page.locator("#defaultRuntime")).to_be_checked()
+    expect(queue).to_be_disabled()
+    enable_queue(page)
+    reload_playground(page)
+    queue.check()
+    page.route("**/config", lambda route: route.fulfill(json={"runtime_7a": False}))
+    page.evaluate("dispatchEvent(new Event('hearts:config'))")
+    expect(queue).to_be_disabled()
+    expect(queue).to_be_checked()
+    page.locator("#question").fill("월요일 일정")
+    page.locator("#send").click()
+    expect(page.locator("#hint")).to_contain_text("7a를 사용할 수 없습니다")
+    assert page.evaluate("subscriptions") == []
+    page.locator("#defaultRuntime").check()
+    with page.expect_request("**/runs") as request:
+        start(page, "월요일 일정")
+    assert set(request.value.post_data_json) == {"message", "mode", "request_id"}
+
+
+def test_queue_preserves_conversation_and_resumes_question_over_sse(playground):
+    from playwright.sync_api import expect
+
+    page, view, answers = playground
+    enable_queue(page)
+    reload_playground(page)
+    queue = page.locator("#queueRuntime")
+    default = page.locator("#defaultRuntime")
+    expect(queue).to_be_enabled()
+    expect(default).to_be_checked()
+    page.locator("#mode").select_option("bedrock")
+    view.update(run_id="r0", mode="bedrock")
+    with page.expect_request("**/runs") as first:
+        start(page, "일정 조회")
+    assert set(first.value.post_data_json) == {"message", "mode", "request_id"}
+    emit(page, "result", {**view, "status": "completed", "message": "조회 완료"})
+
+    page.evaluate("() => { Object.defineProperty(crypto, 'randomUUID', {value:undefined}); }")
+    queue.check()
+    view.update(run_id="r1", runtime="7a")
+    page.route("**/runs/queue", lambda route: route.fulfill(json=view))
+    with page.expect_request("**/runs/queue") as queued:
+        start(page, "다음 일정")
+    body = queued.value.post_data_json
+    assert UUID(body.pop("request_id")).version == 4
+    assert body == {
+        "message": "다음 일정",
+        "mode": "bedrock",
+        "runtime": "7a",
+        "previous_run_id": "r0",
+    }
+    expect(default).to_be_disabled()
+    expect(queue).to_be_disabled()
+    view.update(
+        status="waiting_clarification",
+        clarification={
+            "question_id": "q1",
+            "expires_at": "2030-04-08T12:00:00Z",
+            "preview": {"title": "어느 요일인가요?", "kind": "text", "submit_label": "답변"},
+        },
+    )
+    emit(page, "clarification", {"run_id": "r1", "question_id": "q1"})
+    card = page.locator(".clarification-preview")
+    expect(card).to_have_count(1)
+    reload_playground(page)
+    assert page.evaluate("subscriptions") == ["/runs/r1/events"]
+    expect(queue).to_be_checked()
+    expect(default).to_be_disabled()
+    expect(page.locator("#mode")).to_have_value("bedrock")
+    card.get_by_label("추가 질문 답변").fill("월요일")
+    card.get_by_role("button", name="답변").click()
+    expect(card).to_have_count(0)
+    assert answers == [{"question_id": "q1", "text": "월요일"}]
+    emit(page, "result", {**view, "status": "completed", "message": "월요일 회의"})
+    expect(page.locator(".answer")).to_have_text("월요일 회의")
+    default.check()
+    view.pop("runtime")
+    view.update(run_id="r2")
+    with page.expect_request("**/runs") as legacy:
+        start(page, "회의 시간")
+    body = legacy.value.post_data_json
+    assert "runtime" not in body and body["previous_run_id"] == "r1"
+
+
+def test_queue_retries_reuse_id_only_for_the_same_runtime(playground):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    enable_queue(page)
+    reload_playground(page)
+    page.locator("#readLoop").check()
+    posts = []
+
+    def fail(route):
+        posts.append((urlsplit(route.request.url).path, route.request.post_data_json))
+        route.abort()
+
+    page.route("**/runs/queue", fail)
+    page.route("**/runs/read", fail)
+    for index, runtime in enumerate(["#queueRuntime", "#queueRuntime", "#defaultRuntime"]):
+        page.locator(runtime).check()
+        page.locator("#question").fill("같은 질문")
+        page.locator("#send").click()
+        expect(page.locator(".answer").nth(index)).to_contain_text("접수 여부")
+    assert posts[0] == posts[1]
+    (path, body), _, (legacy, default) = posts
+    assert path == "/runs/queue"
+    assert body["request_id"] != default["request_id"]
+    assert UUID(body.pop("request_id")).version == UUID(default.pop("request_id")).version == 4
+    assert body == {"message": "같은 질문", "mode": "mock", "runtime": "7a", "agent_loop": "7c"}
+    assert legacy == "/runs/read" and default == {"message": "같은 질문", "mode": "mock"}
