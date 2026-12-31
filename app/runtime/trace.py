@@ -17,7 +17,7 @@ from app.core.logging import RunLog
 from app.core.throttling import failure_code
 from app.core.usage import UsageTracker
 
-from .state import RunProgress, StepState
+from .state import GoalStep, RunProgress, StepState
 
 logger = logging.getLogger(__name__)
 EventHandler = Callable[[AgentEvent], None]
@@ -34,6 +34,8 @@ COUNTERS = (
 
 
 class ProgressHandler(Protocol):
+    def show_plan(self, plan: list[GoalStep]) -> None: ...
+
     def capture_progress(self) -> RunProgress: ...
 
     def restore_progress(self, progress: RunProgress) -> None: ...
@@ -140,6 +142,8 @@ class RunTrace:
         # 단계형 도구의 중간 동작은 step에 저장한다. 결과가 나온 뒤에만 집계를 덧붙인다.
         if self.progress is None or (isinstance(update, dict) and update.get("step")):
             return update
+        if isinstance(update, dict) and update.get("plan"):
+            self.progress.show_plan(update["plan"])
         extra = {"progress": self.progress.capture_progress()}
         if isinstance(update, list):
             return [*update, extra]

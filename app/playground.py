@@ -72,7 +72,7 @@ from app.memory.router import router as memory_router
 from app.proactivity.mail_run import MailRuns
 from app.proactivity.memory_proposals import MemoryProposals
 from app.proactivity.router import router as proposal_router
-from app.runtime import file_api, mobile
+from app.runtime import file_api, mobile, planner
 from app.runtime.check_requests import CheckProviders
 from app.runtime.checkpoint import RuntimeStore
 from app.runtime.clarification import QUESTION_RULES, ask_user
@@ -407,7 +407,8 @@ def install_playground(
             tools.append({"name": "web_search", "description": web_search.DESCRIPTION})
         if transport.enabled():
             tools.append({"name": "browser_use", "description": WEB_DESCRIPTION})
-        tools.append({"name": ask_user.name, "description": ask_user.description})
+        for tool in (ask_user, planner.plan_task):
+            tools.append({"name": tool.name, "description": tool.description})
         service = (
             getattr(request.state, "booking", None) if request.url.path == "/api/config" else None
         )
@@ -434,7 +435,9 @@ def install_playground(
             "openai_auto": automatic_routing(),
             "openai_model": openai_model_id() if os.getenv("OPENAI_API_KEY", "").strip() else None,
             "bedrock_model": model_id,
-            "system_prompt": (ACTION_PROMPTS if settings else READ_PROMPTS).system + QUESTION_RULES,
+            "system_prompt": (ACTION_PROMPTS if settings else READ_PROMPTS).system
+            + QUESTION_RULES
+            + planner.RULES,
             "tools": tools,
             "mobile_use": MobileConfig(
                 **mobile.SUPPORT.model_dump(),

@@ -586,6 +586,7 @@ class FileInput:
             tool=delete_files,
             needs_approval=True,
             display_name="파일 삭제",
+            target_key=lambda args: ",".join(sorted(args["file_ids"])),
             prepare=prepare,
             preview=preview,
             recover=recover,

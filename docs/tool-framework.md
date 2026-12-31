@@ -191,6 +191,8 @@ def reservation_spec(service):
 3. **실행** · Runtime이 모델에게 보이지 않는 `action`을 주입합니다. 서비스는 `action.scope`와 `action.arguments`를 확인하고 `action.operation_id`로 중복 실행을 막습니다. 실제 서비스의 멱등 키 또는 영속적인 중복 확인이 필요합니다. Runtime이 ID를 전달하는 것만으로 외부 서비스의 중복 방지까지 보장되지는 않습니다.
 4. **확인과 복구** · 원본 조회나 확정 응답으로 결과를 확인하고 같은 `operation_id`의 `ToolResult`를 반환합니다. `recover`에서는 결과만 조회하세요. 실행 여부가 불확실하면 [외부 작업 재확인](interfaces.md#외부-작업-재확인) 규칙을 따릅니다.
 
+[여러 도구를 잇는 계획](interfaces.md#일반-실행의-계획과-완료-판정)에서 한 단계의 성공은 도구가 반환한 정형 결과로 확인합니다. 승인 도구에는 정규화한 대상만 반환하는 순수 함수 `target_key`를 등록하세요. 예를 들어 초안 문구가 바뀌어도 같은 문서라면 문서 ID를 반환합니다. 접수 후 비동기로 끝나는 서비스는 `execution_confirmed=True`와 `outcome="unknown"`을 반환하고 읽기 전용 `recover`를 구현합니다. 알림이 있다면 `wait_result`로 조회 시점을 알려 주세요. [결과 대기와 재확인](interfaces.md#외부-작업-재확인)
+
 ## 4. 단계형 조회의 종료와 복구
 
 | 담당 코드 | 지켜야 하는 조건 |

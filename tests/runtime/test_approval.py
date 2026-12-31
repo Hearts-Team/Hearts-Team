@@ -248,7 +248,9 @@ def test_restart_during_execution_never_repeats_it(reopen, monkeypatch, bank, re
                 assert "private-detail" not in restored.view().model_dump_json()
                 assert restored.decide(ApprovalStatus.REJECTED)
             await restored.worker
-            assert restored.result.status == TaskStatus.COMPLETED
+            assert restored.result.status == (
+                TaskStatus.COMPLETED if recover == "succeeded" else TaskStatus.PARTIAL_FAILED
+            )
             if recover not in {"succeeded", "failed"}:
                 assert "이전 요청" in restored.view().result_preview.notice
 
@@ -284,7 +286,7 @@ def test_restart_during_approved_retry_never_offers_a_third_send(reopen, monkeyp
         async with reopen() as storage:
             restored = (await runs.restore_runs(storage, None))[run.id]
             await restored.worker
-            assert restored.view().status == TaskStatus.COMPLETED
+            assert restored.view().status == TaskStatus.PARTIAL_FAILED
             assert not restored.decide(ApprovalStatus.APPROVED)
             assert bank.sent == [action, action]
             assert tool_result(model)["outcome"] == "unknown"
@@ -561,7 +563,7 @@ def test_invalid_arguments_and_unverified_result(monkeypatch, bank, wrong_operat
         assert bank.sent == [original.action] and model.ainvoke.await_count == 2
         assert run.decide(ApprovalStatus.EXPIRED)
         await run.worker
-        assert run.result.status == TaskStatus.COMPLETED
+        assert run.result.status == TaskStatus.PARTIAL_FAILED
         events = [json.loads(e[6:]) for e in run.events if e.startswith("data: ")]
         assert [(e["event_type"], e["tool_outcome"]) for e in events if "tool_outcome" in e] == [
             ("tool_failed", "unknown")
