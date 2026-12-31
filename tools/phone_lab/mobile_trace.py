@@ -16,6 +16,11 @@ from app.runtime.mobile import MobileSession
 SCHEMAS = {"Choice", "VisualChoice", "RouteChoice"}
 
 
+def element_number(screen, target) -> int | None:
+    """기기 항목 ID가 이 화면에서 몇 번째인지. 모델도 1부터 센다."""
+    return next((i for i, e in enumerate(screen.elements, 1) if e.id == target), None)
+
+
 def compare(observed: list[Element], sent: list[dict]) -> dict:
     """기기가 보낸 항목과 전송된 항목. 서버가 동작만 뺀 항목은 글이 사라진 것과 구분한다."""
 
@@ -71,9 +76,9 @@ class Trace:
                     hooks.append(self.received)
             return model
 
-        def guide(screen, skill_id):
+        def guide(*args, **kwargs):
             hidden = self.compare_guide if self.arm == "A" else None
-            found = mobile_guides.candidates(screen, skill_id)
+            found = mobile_guides.candidates(*args, **kwargs)
             return next((g for g in found if g["id"] != hidden), None)
 
         if self.compare_guide:
@@ -210,25 +215,25 @@ class TracedSession(MobileSession):
         self.model_message = choice and choice.message
         reply = super()._issue(screen, choice)
         if reply.kind == "command":
-            target = getattr(reply, "target", None)
             self.lab.emit(
                 "command",
                 self.run,
                 op=reply.op,
-                number=next((i for i, e in enumerate(screen.elements, 1) if e.id == target), None),
+                number=element_number(screen, getattr(reply, "target", None)),
                 id=str(reply.command_id)[:8],
             )
         return reply
 
     def end(self, status, message):
         if not self.closed.is_set():
+            from_model = message == self.model_message
             self.lab.emit(
                 "end",
                 self.run,
                 status=status.value,
-                by="model" if message == self.model_message else "server",
+                by="model" if from_model else "server",
                 # 모델의 답에는 화면 내용이 있을 수 있다. 서버의 고정 문구만 그대로 출력한다.
-                message=self.lab.named(message) if message == self.model_message else message,
+                message=self.lab.named(message) if from_model else message,
                 commands=len(self.issued),
                 model_calls=self.trace.model_calls if self.run else 0,
                 seconds=round(monotonic() - self.started, 1),

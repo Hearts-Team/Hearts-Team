@@ -82,12 +82,10 @@ def test_browser_decision_cycle(monkeypatch, proxy, sdk_client, run_logs, case, 
     monkeypatch.setenv("WEB_SEARCH_PROVIDER", "exa")
     monkeypatch.setenv("EXA_API_KEY", "fixture-only")
     body = {"request_id": str(uuid4()), "message": GOAL}
-    # A rejected choice is asked for once more before the run gives up on it.
-    attempts = 2 if expected == "invalid_action" else 1
     replies = iter(
         [
             tool_use("browser_use", target=URL),
-            *[tool_use("NextStep", action="follow", index=index)] * attempts,
+            tool_use("NextStep", action="follow", index=index),
             {"text": "합성 응답"},  # The answer itself is not evidence.
         ]
     )
@@ -108,8 +106,7 @@ def test_browser_decision_cycle(monkeypatch, proxy, sdk_client, run_logs, case, 
             return await asyncio.to_thread(submit, proxy, body), steps
 
     (run_id, tool, result), steps = asyncio.run(scenario())
-    (outer, selection), (plan, original), *retries, (answer, _) = calls
-    assert len(retries) == attempts - 1
+    (outer, selection), (plan, original), (answer, _) = calls
     offered = [t["toolSpec"]["name"] for t in outer["toolConfig"]["tools"]]
     assert {"browser_use", "web_search"} <= set(offered)
     assert GOAL in outer["messages"][-1]["content"][0]["text"]
@@ -144,9 +141,7 @@ def test_browser_decision_cycle(monkeypatch, proxy, sdk_client, run_logs, case, 
     ]
     trace = [(e["step"], e["stage"], e["status"]) for e in phases]
     assert trace[:3] == [(1, stage, "completed") for stage in ("plan", "action", "verify")]
-    planners = [e for e in logs if e.get("role") == "browser_plan"]
-    assert len(planners) == attempts
-    planner = planners[0]
+    (planner,) = [e for e in logs if e.get("role") == "browser_plan"]
     assert planner["parent_call_id"] == phases[3]["call_id"] and planner["attempt"] == 1
     assert result["frame"] == len(steps) and result["jpeg"] is None
     assert previews == [(run_id, i) for i in range(1, len(steps) + 1)]

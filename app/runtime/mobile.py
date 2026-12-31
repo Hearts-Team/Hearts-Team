@@ -29,7 +29,7 @@ from app.contracts.mobile_use import (
     SteerReply,
     Update,
 )
-from app.interaction import mobile_android, mobile_use
+from app.interaction import mobile_native, mobile_use
 from app.interaction.mobile_navigation import Navigation, controls_key, page_key
 
 from .graph import model_failure
@@ -47,8 +47,8 @@ COMMAND = TypeAdapter(MobileCommand)
 STOP = "이 화면은 직접 확인해 주세요."
 UNDECIDED = "다음 동작을 판단할 수 없습니다. 직접 확인해 주세요."
 LOOP = "같은 경로로 돌아왔어요. 원하는 화면을 직접 연 뒤 다시 요청해 주세요."
-# Android에서 모델이 누를 수 없는 항목을 고르면 그 항목을 빼고 다시 묻는 횟수까지 센다.
-ANDROID_CHOICES = 3
+# 네이티브 앱에서 모델이 누를 수 없는 항목을 고르면 그 항목을 빼고 다시 묻는 횟수까지 센다.
+NATIVE_CHOICES = 3
 
 
 def iphone_enabled() -> bool:
@@ -105,9 +105,11 @@ class MobileSession:
             capabilities=[c for c in SUPPORT.capabilities if c in offer.capabilities],
         )
         self.instructions = [goal]
-        # 웹 화면은 두 기기가 같은 규칙을 쓴다.
-        native = offer.platform == "android" and not offer.allowed_apps[0].startswith("web:")
-        self.android = mobile_android.Notes() if native else None
+        # 웹만 별도 규칙을 쓴다. 네이티브 앱의 판단과 기기별 실행 한도를 분리한다.
+        web = offer.allowed_apps[0].startswith("web:")
+        self.native = None if web else mobile_native.Notes(offer.platform)
+        extended = not web and offer.platform == "android"
+        self.max_commands = ANDROID_MAX_COMMANDS if extended else MAX_COMMANDS
         self.turn_id = 0
         self.paused = False
         self.controls: dict[UUID, tuple[bytes, SteerReply]] = {}
@@ -126,7 +128,7 @@ class MobileSession:
         self.pending: asyncio.Task | None = None
         self.screen: Screen | None = None
         self.closed = asyncio.Event()
-        self.deadline = monotonic() + (ANDROID_TIMEOUT if self.android else TIMEOUT)
+        self.deadline = monotonic() + (ANDROID_TIMEOUT if extended else TIMEOUT)
         self.trace: RunTrace
         self.publish: Callable[[TaskStatus, str], None]
 
@@ -156,8 +158,8 @@ class MobileSession:
         self.controls.clear()
         self.issued.clear()
         self.instructions.clear()
-        if self.android:
-            self.android = mobile_android.Notes()
+        if self.native:
+            self.native = mobile_native.Notes(self.offer.platform)
         self.closed.set()
         self.publish(status, message)
 
@@ -186,8 +188,8 @@ class MobileSession:
         if event.kind == "pause" and not self.paused:
             self.paused = True
             self.grant.intent_rev += 1
-            if self.android:
-                self.android.cart_verified = False
+            if self.native:
+                self.native.cart_verified = False
             self._discard()
         elif event.kind in ("resume", "update") and self.paused:
             if isinstance(event, Update):
@@ -243,25 +245,22 @@ class MobileSession:
             for part in (element.label, element.context or "")
         ):
             return self._handoff()
-        if self.android:
+        if self.native:
+            screen = self.native.normalize(screen)
             just_added = receipt is not None and receipt.command_id == self.cart_command
             # 담기지 않았다는 근거가 보일 때만 담기를 한 번 더 허용한다.
             if (
                 self.cart_applied
                 and not self.cart_retried
-                and (just_added and self.android.refused(screen) or self.android.missing(screen))
+                and (just_added and self.native.refused(screen) or self.native.missing(screen))
             ):
                 self.cart_command = None
                 self.cart_applied = False
                 self.cart_retried = True
-                self.android.cart_verified = False
-            self.android.see(screen, self.previous)
-            if (
-                self.cart_applied
-                and self.cart_quantity
-                and self.issued.get(self.cart_command) == self.grant.intent_rev
-            ):
-                self.android.observe_cart(screen, self.cart_quantity)
+                self.native.cart_verified = False
+            self.native.see(screen, self.previous)
+            if self.cart_quantity and self._cart_applied_now():
+                self.native.observe_cart(screen, self.cart_quantity)
         self.screen = screen
         self.pending = asyncio.create_task(
             self._plan(screen, self.instructions.copy(), self.previous)
@@ -271,14 +270,19 @@ class MobileSession:
     async def _plan(self, screen: Screen, instructions: list[str], previous: dict | None):
         refused: dict[str, str] = {}
         choice = None
-        for _ in range(ANDROID_CHOICES if self.android else 1):
+        for _ in range(NATIVE_CHOICES if self.native else 1):
             try:
                 choice = await self._choose(screen, instructions, previous, refused)
             except mobile_use.UnknownTarget as error:
                 choice = None
                 refused[""] = str(error)
                 continue
-            if choice is None or not self.android:
+            except Exception as error:
+                # 모델·파서 예외에 화면 내용이 포함될 수 있어 본문과 예외를 노출하지 않는다.
+                # 비용 한도처럼 분류된 원인만 고정 문구로 알린다.
+                self.undecided = model_failure(error, UNDECIDED)
+                return None
+            if choice is None or not self.native:
                 break
             try:
                 self._arguments(choice, screen)
@@ -288,30 +292,26 @@ class MobileSession:
         return choice
 
     async def _choose(self, screen, instructions, previous, refused) -> mobile_use.Choice | None:
-        try:
-            tracker = self.trace.usage
-            if tracker is None or tracker.routes is None:
-                return None
-            call = mobile_use.choose(
-                tracker,
-                instructions,
-                self.grant.capabilities,
-                screen,
-                previous,
-                self.cart_quantity,
-                self.navigation,
-                android=self.android,
-                added=self.cart_command is not None,
-                refused=refused,
-            )
-            return await self.trace.invoke_model(call)
-        except mobile_use.UnknownTarget:
-            raise
-        except Exception as error:
-            # 모델·파서 예외에 화면 내용이 포함될 수 있어 본문과 예외를 노출하지 않는다.
-            # 비용 한도처럼 분류된 원인만 고정 문구로 알린다.
-            self.undecided = model_failure(error, UNDECIDED)
+        tracker = self.trace.usage
+        if tracker is None or tracker.routes is None:
             return None
+        call = mobile_use.choose(
+            tracker,
+            instructions,
+            self.grant.capabilities,
+            screen,
+            previous,
+            self.cart_quantity,
+            self.navigation,
+            native=self.native,
+            added=self.cart_command is not None,
+            refused=refused,
+        )
+        return await self.trace.invoke_model(call)
+
+    def _cart_applied_now(self) -> bool:
+        """담기가 지금 지시에서 실행됐는지. 지시가 바뀌면 이전 담기는 근거가 아니다."""
+        return self.cart_applied and self.issued.get(self.cart_command) == self.grant.intent_rev
 
     def _same(self, screen: Screen) -> bool:
         """직전 동작 뒤에도 화면이 그대로인지. 기기가 다시 읽으면 화면 버전과 항목 ID가 모두 바뀔 수 있다."""
@@ -327,10 +327,9 @@ class MobileSession:
             self.grant.capabilities,
             self.instructions,
             cart_sent=self.cart_command is not None,
-            cart_applied=self.cart_applied
-            and self.issued.get(self.cart_command) == self.grant.intent_rev,
+            cart_applied=self._cart_applied_now(),
             cart_quantity=self.cart_quantity,
-            android=self.android,
+            native=self.native,
         )
         # 이전 화면의 항목 ID는 새 화면과 비교하거나 다음 모델 요청에 보내지 않는다.
         prior = {k: v for k, v in args.items() if k != "target"}
@@ -365,7 +364,7 @@ class MobileSession:
             if choice.op == "done":
                 self.end(TaskStatus.COMPLETED, choice.message)
                 return Done(**self._envelope(), kind="done")
-            if len(self.issued) >= (ANDROID_MAX_COMMANDS if self.android else MAX_COMMANDS):
+            if len(self.issued) >= self.max_commands:
                 return self._handoff("탐색 횟수 제한에 도달했어요.")
             command = COMMAND.validate_python(
                 {
@@ -386,12 +385,12 @@ class MobileSession:
             return self._handoff(self._unconfirmed() or STOP)
         if (
             choice.op == "tap"
-            and mobile_use.cart_control(prior_args["item"]["label"], self.android) == "add"
+            and mobile_use.cart_control(prior_args["item"]["label"], self.native) == "add"
         ):
             self.cart_command = command.command_id
-        if self.android and choice.op == "tap":
+        if self.native and choice.op == "tap":
             target = next(e for e in screen.elements if e.id == choice.target)
-            self.android.tap(target, screen)
+            self.native.tap(target, screen)
         self.last_screen = page_key(screen)
         # 수량처럼 텍스트만 바뀌어도 탭이 더 필요한 동작에는 유사 화면 비교를 쓰지 않는다.
         self.last_controls = (
@@ -409,8 +408,8 @@ class MobileSession:
         return command
 
     def _unconfirmed(self) -> str:
-        """Android에서 담기를 누른 뒤 멈추면 장바구니를 직접 보도록 알린다."""
-        if not self.android or self.cart_command is None:
+        """네이티브 앱에서 담기를 누른 뒤 멈추면 장바구니를 직접 보도록 알린다."""
+        if not self.native or self.cart_command is None:
             return ""
         return "담기를 눌렀지만 담겼는지 확인하지 못했어요. 장바구니를 확인해 주세요."
 

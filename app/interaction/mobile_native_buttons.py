@@ -1,7 +1,7 @@
-"""Android 앱의 버튼이 하는 일을 적힌 글로 판정한다.
+"""네이티브 앱의 버튼이 하는 일을 적힌 글로 판정한다.
 
-기기의 MobileAccessibilityPolicy.kt가 같은 기준으로 먼저 거른다. 여기서는 기기의 판단이 빠졌을 때를 막는다.
-한쪽의 말을 고치면 다른 쪽과 두 테스트의 문구도 함께 고친다."""
+Android의 MobileAccessibilityPolicy.kt와 iPhone의 DeviceActions.swift가 먼저 거른다. 여기서는 기기의 판단이 빠졌을 때를 막는다.
+버튼 문구를 바꾸면 두 기기의 필터와 테스트도 확인한다."""
 
 import re
 import unicodedata
@@ -115,6 +115,11 @@ _CART_WORD = re.compile(r"(?<![a-z])(?:cart|basket)(?![a-z])|장바구니|담기
 def _cut(label: str) -> bool:
     """이름이 길면 기기가 UTF-16 100자에서 자르고, 들어가지 않은 글은 context에 이어 적는다."""
     return len(label.encode("utf-16-le")) >= 198
+
+
+def row_commits(context: str) -> bool:
+    """같은 줄에만 적힌 결제나 주문 확정도 동작으로 본다. 최소 주문 금액은 제외한다."""
+    return any(map(_acts, _parts(context)))
 
 
 def commits(element: Element) -> bool:

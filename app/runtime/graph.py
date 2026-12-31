@@ -245,6 +245,9 @@ class AgentRuntime:
     checkpointer가 있으면 단계마다 상태를 저장하고, 같은 run_id로 다시 부르면 이어서 실행한다.
     """
 
+    _reserve_answer_call = True
+    _supports_task_plans = True
+
     def __init__(
         self,
         model: BaseChatModel,
@@ -328,7 +331,8 @@ class AgentRuntime:
             bindings.append(ask_check_user if check_selection is not None else ask_user)
         # 계획을 등록한 뒤 도구를 실행하고 그 결과를 읽을 여유가 있어야 한다.
         self.planning = (
-            bool(tools)
+            self._supports_task_plans
+            and bool(tools)
             and check_selection is None
             and check_review is None
             and max_tool_calls >= 2
@@ -340,8 +344,11 @@ class AgentRuntime:
             bindings.append(planner.plan_task)
         self.bindings = gateway.ToolBindings(bindings)
         self.checkpointer = checkpointer
-        self.dispatcher = ToolDispatcher(self.specs, memory=memory)
+        self.dispatcher = self._build_dispatcher()
         self.graph = self._build_graph()
+
+    def _build_dispatcher(self) -> ToolDispatcher:
+        return ToolDispatcher(self.specs, memory=self.memory)
 
     def _build_graph(self) -> CompiledStateGraph:
         """조회는 tools에서 처리한다. 단계형 조회는 step_plan과 step_execute를 거친다.
@@ -515,6 +522,19 @@ class AgentRuntime:
         )
         return Command(resume={execution.interrupt_id: receipt})
 
+    def _recursion_limit(self) -> int:
+        # 모델·승인 경로에 더해 단계형 조회의 계획과 실행 노드도 별도 단계로 센다.
+        return (
+            (5 + MAX_RESULT_READS) * self.max_model_calls
+            + self.max_tool_calls * self.dispatcher.extra_steps
+            + (
+                2
+                if self.check_execution or self.check_findings
+                else int(self.check_review is not None)
+            )
+            + 1
+        )
+
     async def _invoke(
         self,
         initial_state: AgentState,
@@ -524,17 +544,7 @@ class AgentRuntime:
         check_reply: CheckReply | None = None,
         check_discard: CheckDiscard | None = None,
     ) -> dict:
-        # 모델·승인 경로에 더해 단계형 조회의 계획과 실행 노드도 별도 단계로 센다.
-        config: RunnableConfig = {
-            "recursion_limit": (5 + MAX_RESULT_READS) * self.max_model_calls
-            + self.max_tool_calls * self.dispatcher.extra_steps
-            + (
-                2
-                if self.check_execution or self.check_findings
-                else int(self.check_review is not None)
-            )
-            + 1
-        }
+        config: RunnableConfig = {"recursion_limit": self._recursion_limit()}
         if self.checkpointer is None:
             return await self.graph.ainvoke(initial_state, config=config, context=trace)
 
@@ -804,7 +814,10 @@ class AgentRuntime:
             failure = final_state.get("failure")
             unfinished = (
                 planner.incomplete(final_state, self.specs)
-                if self.check_selection is None and self.check_review is None and not failure
+                if self._supports_task_plans
+                and self.check_selection is None
+                and self.check_review is None
+                and not failure
                 else None
             )
             # 확인 실행의 사용자용 결과는 Run에서 저장된 근거로만 만든다.
@@ -927,6 +940,11 @@ class AgentRuntime:
         ):
             raise CheckExpired
 
+    def _before_model_send(self, trace: RunTrace):
+        if self.check_findings and self.check_execution is None:
+            return self._check_model_deadline
+        return None
+
     async def _reply(
         self,
         trace: RunTrace,
@@ -1034,9 +1052,7 @@ class AgentRuntime:
             limit=min(BEDROCK_QUEUE_TIMEOUT, MAX_THROTTLE_WAIT - trace.throttle_wait),
             verify_send=self.memory.verify if self.memory else None,
             verify_input=self.files.verify if self.files else None,
-            before_send=self._check_model_deadline
-            if self.check_findings and self.check_execution is None
-            else None,
+            before_send=self._before_model_send(trace),
         )
         chunks = []
 
@@ -2019,8 +2035,9 @@ class AgentRuntime:
         self, calls: list[ToolCall], model_calls: int, tool_calls: int
     ) -> str | None:
         """이번 응답이 요청한 도구들을 실행하기 전에 한도와 호출 정보를 확인한다."""
-        # 도구 결과를 읽고 답할 모델 호출이 한 번 더 남아 있어야 한다.
-        if model_calls >= self.max_model_calls or max(tool_calls, len(calls)) > self.max_tool_calls:
+        # 기본 그래프는 조회 결과를 설명할 판단 한 번을 남겨 둔다.
+        required = model_calls + int(self._reserve_answer_call)
+        if required > self.max_model_calls or max(tool_calls, len(calls)) > self.max_tool_calls:
             return "호출 한도에 도달해 추가 도구를 실행하지 않았습니다."
 
         for call in calls:

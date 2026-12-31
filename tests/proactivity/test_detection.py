@@ -12,12 +12,13 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError, RateLimi
 from pydantic import ValidationError
 
 from app.contracts import Event, Scope
+from app.core import structured_gateway as gateway
 from app.core.bedrock_limiter import BedrockQueueTimeout
+from app.core.config import ModelRole
 from app.proactivity import detection
 from app.proactivity.detection import (
     MAX_TEXT,
     MAX_VALUE,
-    PROBE,
     Meaning,
     ModelUnavailable,
     Mute,
@@ -293,53 +294,83 @@ OUTAGES = [
     openai_error(429, "rate_limit_exceeded"),
     openai_error(503),
     APIConnectionError(request=httpx.Request("POST", "https://example.invalid")),
-    BedrockQueueTimeout(),
     EndpointConnectionError(endpoint_url="https://example.com"),
 ]
 
 
 @pytest.mark.parametrize(
-    ("results", "waits"),
-    [
-        ([OK], []),
-        ([aws_error("ThrottlingException"), OK], [1]),
-        ([TIMEOUT, aws_error("ServiceUnavailableException"), TIMEOUT, OK], [1, 2, 4]),
-        ([BedrockQueueTimeout(), HTTP_429, OK], [1, 2]),
-        ([MODEL_ERROR, OK], [1]),
-        ([BROKEN, OK], []),
-    ],
-)
-def test_recoverable_failure_is_retried(results, waits):
-    model, slept = ScriptedModel(*results), []
-
-    async def sleep(delay):
-        slept.append(delay)
-
-    assert ask_about(read(make_event({"status": "반송 예정"})), model, sleep) == GOOD
-    assert slept == waits
-    assert "반송 예정" in model.prompts[-1][1][1]
-
-
-@pytest.mark.parametrize(
-    ("results", "calls", "reason"),
+    ("results", "previous_calls", "reason"),
     [
         ([BROKEN] * 9, 2, "답의 형식이 틀림"),
         ([(None, "max_tokens")] * 9, 1, "답이 출력 한도에서 끊김"),
         ([(GOOD, "max_tokens")] * 9, 1, "답이 출력 한도에서 끊김"),
-        ([REJECTED, OK], 2, "모델이 입력을 거절함"),
-        ([openai_error(400, "context_length_exceeded"), OK], 2, "모델이 입력을 거절함"),
-        ([http_error(413, wrapped=True), OK], 2, "모델이 입력을 거절함"),
-        ([REJECTED, BROKEN], 2, "모델이 입력을 거절함"),
-        ([REJECTED, HTTP_429, OK], 3, "모델이 입력을 거절함"),
+        ([REJECTED, OK], 2, "모델 요청이 거절됨"),
+        ([openai_error(400, "context_length_exceeded"), OK], 2, "모델 요청이 거절됨"),
+        ([http_error(413, wrapped=True), OK], 2, "요청 크기 한도 초과"),
+        ([REJECTED, BROKEN], 2, "모델 요청이 거절됨"),
+        ([REJECTED, HTTP_429, OK], 3, "모델 요청이 거절됨"),
         ([MODEL_ERROR] * 4 + [OK], 5, "모델이 응답하지 않음"),
         ([aws_error("InternalServerException")] * 4 + [OK], 5, "모델이 응답하지 않음"),
         ([TIMEOUT] * 4 + [THROTTLED, OK], 6, "모델이 응답하지 않음"),
     ],
 )
-def test_failure_ends_as_unknown_after_limited_calls(results, calls, reason):
+def test_failure_ends_as_unknown_after_limited_calls(results, previous_calls, reason):
     model, notice = ScriptedModel(*results), read(make_event({"n": 1}))
-    assert ask_about(notice, model) == Unknown(notice, reason)
-    assert len(model.prompts) == calls
+
+    async def no_retry(_):
+        pytest.fail("실패 후 해당 판단을 다시 전송하면 안 된다.")
+
+    assert ask_about(notice, model, no_retry) == Unknown(notice, reason)
+    # T-02의 동일 입력과 이전 정책 전송 횟수를 보존해 다음 비교에서도 같은 사례를 찾는다.
+    assert len(model.prompts) == 1 <= previous_calls
+    assert len(model.results) == len(results) - 1
+
+
+@pytest.mark.parametrize(
+    "metadata,parsed,expected",
+    [
+        ({"status": "incomplete"}, GOOD, UnknownReason.CUT_OFF),
+        ({"status": "failed"}, GOOD, UnknownReason.NO_RESPONSE),
+        ({}, GOOD, UnknownReason.NO_RESPONSE),
+        ({"status": "completed"}, object(), UnknownReason.BAD_FORMAT),
+        ({"status": "completed"}, GOOD, UnknownReason.BAD_FORMAT),
+    ],
+)
+def test_termination_and_parsing_must_both_be_valid(metadata, parsed, expected):
+    class Model(ScriptedModel):
+        async def ainvoke(self, prompt):
+            self.prompts.append(prompt)
+            return {
+                "raw": AIMessage("", response_metadata=metadata),
+                "parsed": parsed,
+                "parsing_error": ValueError("private") if parsed is GOOD else None,
+            }
+
+    model, notice = Model(), read(make_event({"n": 1}))
+    assert ask_about(notice, model) == Unknown(notice, expected)
+    assert len(model.prompts) == 1
+
+
+def test_unregistered_role_cannot_select_another_receiver():
+    model = ScriptedModel(OK)
+    with pytest.raises(ValueError, match="등록되지 않은"):
+        asyncio.run(detection.ask(model, Meaning, [], role=ModelRole.MAIL_GROUP))
+    with pytest.raises(TypeError, match="output"):
+        detection._gateway().structured_once(
+            role=ModelRole.MAIL_CLASSIFY,
+            schema=Meaning,
+            messages=[],
+            model=model,
+            output="notice_extract",
+        )
+    assert not model.prompts
+
+
+def test_cancellation_propagates_without_fallback():
+    model = ScriptedModel(asyncio.CancelledError(), OK)
+    with pytest.raises(asyncio.CancelledError):
+        ask_about(read(make_event({"n": 1})), model)
+    assert len(model.prompts) == 1
 
 
 @pytest.mark.parametrize("code", ["AccessDeniedException", "ExpiredTokenException"])
@@ -361,33 +392,24 @@ def test_openai_access_or_billing_error_does_not_probe_or_leak(error):
 
 @pytest.mark.parametrize("error", OUTAGES)
 def test_outage_is_not_blamed_on_the_notice(error):
-    model = ScriptedModel(*[error] * 9)
-    with pytest.raises(ModelUnavailable):
+    model = ScriptedModel(error, OK)
+    with pytest.raises(ModelUnavailable) as caught:
         ask_about(read(make_event({"n": 1})), model)
-    assert len(model.prompts) == 4
-    assert PROBE not in model.prompts
+    assert not caught.value.unsent and len(model.prompts) == 1
 
 
-@pytest.mark.parametrize(
-    ("results", "calls"),
-    [
-        ([REJECTED, REJECTED], 2),
-        ([REJECTED, HTTP_429, REJECTED], 3),
-        ([REJECTED, aws_error("AccessDeniedException")], 2),
-        ([REJECTED] + [HTTP_429] * 4, 5),
-        ([TIMEOUT] * 8, 8),
-        ([APITimeoutError(httpx.Request("POST", "https://example.invalid"))] * 8, 8),
-        ([MODEL_ERROR] * 8, 8),
-    ],
-)
-def test_failure_is_not_blamed_on_the_notice_when_a_short_input_fails_too(results, calls):
-    """짧은 입력까지 실패하면 소식이 아니라 설정이 틀렸거나 장애가 난 것이다."""
-    model = ScriptedModel(*results)
-    with pytest.raises(ModelUnavailable, match="짧은 입력도 실패함"):
-        ask_about(read(make_event({"비밀": 1})), model)
-    assert len(model.prompts) == calls
-    assert model.prompts[-1] == PROBE
-    assert "비밀" not in str(PROBE)
+def test_pre_send_queue_timeout_keeps_first_opportunity():
+    model = ScriptedModel(BedrockQueueTimeout(), OK)
+    with pytest.raises(ModelUnavailable) as caught:
+        ask_about(read(make_event({"n": 1})), model)
+    assert caught.value.unsent and len(model.prompts) == 1
+
+
+def test_openai_timeout_is_never_probed():
+    error = APITimeoutError(httpx.Request("POST", "https://example.invalid"))
+    model, notice = ScriptedModel(error, OK), read(make_event({"n": 1}))
+    assert ask_about(notice, model) == Unknown(notice, UnknownReason.NO_RESPONSE)
+    assert len(model.prompts) == 1
 
 
 def test_no_notice_disappears_when_the_model_becomes_unavailable(caplog):
@@ -397,9 +419,10 @@ def test_no_notice_disappears_when_the_model_becomes_unavailable(caplog):
     understood, unknown, pending = asyncio.run(understand_all(notices, model, no_wait))
 
     assert [item.notice for item in understood] == notices[:1]
-    assert [item.notice for item in unknown] == notices[1:2]
-    assert pending == notices[2:]
-    assert "소식 2개를 남겨 둠: ExpiredTokenException" in caplog.text
+    assert [item.notice for item in unknown] == notices[1:3]
+    assert unknown[-1].reason is UnknownReason.UNAVAILABLE
+    assert pending == notices[3:]
+    assert "소식 1개를 남겨 둠: ExpiredTokenException" in caplog.text
     assert "비밀" not in caplog.text
 
 
@@ -476,12 +499,6 @@ def test_unread_part_is_never_assumed_to_be_unneeded(body, meaning, kept):
     assert result == (meaning if kept else Unknown(notice, "길어서 다 읽지 못함"))
 
 
-def test_only_failures_that_asking_again_can_fix_are_retryable():
-    notice = read(make_event({"n": 1}))
-    retryable = {reason for reason in UnknownReason if Unknown(notice, reason).retryable}
-    assert retryable == {"모델이 응답하지 않음", "답의 형식이 틀림"}
-
-
 def test_wrong_format_is_logged_without_the_content(caplog):
     with pytest.raises(ValidationError) as caught:
         Meaning(steering=False, needed=True, what="비밀", deadline="비밀")
@@ -500,5 +517,5 @@ def test_untrusted_model_error_fields_are_not_diagnostic_codes():
     error = ValidationError.from_exception_data(
         "Meaning", [{"type": "extra_forbidden", "loc": (private,), "input": private}]
     )
-    assert detection._format_problem(error, Meaning) == "전체=extra_forbidden"
-    assert detection._error_code(aws_error(private)) == "ClientError"
+    assert gateway._format_problem(error, Meaning) == "전체=extra_forbidden"
+    assert gateway._error_code(aws_error(private)) == "ClientError"

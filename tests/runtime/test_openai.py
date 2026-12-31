@@ -257,10 +257,10 @@ def test_openai_outage_after_tool_stops_without_repeating_the_answer(
     assert usage["estimated_cost_usd"] is None  # 503은 과금 여부를 모른다.
 
 
-def test_openai_mail_retry_uses_same_role_and_respects_server_delay(client, api, monkeypatch):
+def test_openai_mail_outage_does_not_repeat_or_change_the_next_request(client, api, monkeypatch):
     from unittest.mock import AsyncMock
 
-    from app.proactivity.detection import Meaning, ask, track_usage
+    from app.proactivity.detection import Meaning, ModelUnavailable, ask, track_usage
 
     monkeypatch.setenv("HEARTS_LLM_MODELS", '{"mail_classify":"luna"}')
     sent, responses = api
@@ -272,9 +272,6 @@ def test_openai_mail_retry_uses_same_role_and_respects_server_delay(client, api,
                 "json": {"error": {"message": "offline-test"}},
             },
             response(
-                call("Meaning", steering=False, needed=True, what="일정", clues="", deadline=None)
-            ),
-            response(
                 call("Meaning", steering=False, needed=False, what="광고", clues="", deadline=None)
             ),
         ]
@@ -283,19 +280,62 @@ def test_openai_mail_retry_uses_same_role_and_respects_server_delay(client, api,
 
     async def batch():
         with track_usage() as usage:
-            first = await ask(None, Meaning, [("human", "일정")], wait)
+            with pytest.raises(ModelUnavailable) as failed:
+                await ask(None, Meaning, [("human", "일정")], wait)
+            assert "offline-test" not in str(failed.value)
+            assert len(sent) == 1 and len(responses) == 1
             second = await ask(None, Meaning, [("human", "광고")], wait)
-            assert first.what == "일정" and first.needed
             assert second.what == "광고" and not second.needed
         return usage.summary()
 
     summary = asyncio.run(batch())
-    wait.assert_awaited_once_with(2.5)
-    assert [r["model"] for r in sent] == ["gpt-6-luna"] * 3
-    assert sent[0]["input"] == sent[1]["input"] != sent[2]["input"]
-    assert sent[0]["tools"] == sent[1]["tools"] == sent[2]["tools"]
+    wait.assert_not_awaited()
+    assert [r["model"] for r in sent] == ["gpt-6-luna"] * 2
+    assert all(r["max_output_tokens"] == 8192 for r in sent)
+    assert sent[0]["input"] != sent[1]["input"]
+    assert sent[0]["tools"] == sent[1]["tools"]
     assert summary.roles[0].role == "mail_classify"
-    assert (summary.agent_calls, summary.total_requests, summary.retries) == (2, 3, 1)
+    assert (summary.agent_calls, summary.total_requests, summary.retries) == (2, 2, 0)
+    assert summary.estimated_cost_usd is None
+
+
+@pytest.mark.parametrize(
+    "fault", ["envelope", "incomplete", "in_progress", "details", "refusal", "duplicate", "invalid"]
+)
+def test_incomplete_mail_rejects_a_parseable_answer_but_counts_usage(
+    client, api, monkeypatch, fault
+):
+    from app.proactivity.detection import Meaning, UnknownReason, ask, track_usage
+
+    monkeypatch.setenv("HEARTS_LLM_MODELS", '{"mail_classify":"openai"}')
+    sent, responses = api
+    choice = call("Meaning", steering=False, needed=True, what="일정", clues="", deadline=None)
+    if fault in ("envelope", "details"):
+        status = "incomplete" if fault == "envelope" else "completed"
+        reply = response(choice, status=status, incomplete_details={"reason": "max_output_tokens"})
+    elif fault == "refusal":
+        refused = message("") | {"content": [{"type": "refusal", "refusal": "offline"}]}
+        reply = response(refused, choice)
+    elif fault in ("duplicate", "invalid"):
+        other = choice | {"id": "fc_2", "call_id": "call_2"}
+        if fault == "invalid":
+            other["arguments"] = "{"
+        reply = response(choice, other)
+    else:
+        reply = response(choice | {"status": fault})
+    responses.append(reply)
+
+    async def classify():
+        with track_usage() as usage:
+            result = await ask(None, Meaning, [("human", "일정")])
+            expected = UnknownReason.CUT_OFF if fault == "envelope" else UnknownReason.NO_RESPONSE
+            assert result is expected
+        return usage.summary()
+
+    summary = asyncio.run(classify())
+    assert len(sent) == 1 and sent[0]["tools"][0]["name"] == "Meaning"
+    assert (summary.agent_calls, summary.total_requests, summary.retries) == (1, 1, 0)
+    assert (summary.input_tokens, summary.output_tokens) == (12, 4)
 
 
 def test_truncated_tool_is_never_executed(client, api):

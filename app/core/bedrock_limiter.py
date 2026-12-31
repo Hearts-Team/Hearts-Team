@@ -1,15 +1,17 @@
 """공용 API의 모델 호출 수, 모델별 시작 간격과 429 대기를 관리한다."""
 
 import asyncio
+import os
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from threading import get_ident
 
+from .budget import BudgetExceeded
 from .config import (
     BEDROCK_CONCURRENCY,
-    BEDROCK_FIRST_BURST,
     BEDROCK_IDLE_RESET,
     BEDROCK_MIN_INTERVAL,
     BEDROCK_QUEUE_TIMEOUT,
@@ -17,6 +19,8 @@ from .config import (
 )
 from .llm_recovery import is_throttled as is_throttled
 from .llm_recovery import retry_after as retry_after
+from .model_queue import Allocation, Choice, FairQueue, Lane, Policy, Work
+from .quota import QuotaSubject
 
 
 class BedrockQueueTimeout(TimeoutError):
@@ -66,6 +70,7 @@ class WaitBudget:
 
 
 _current: ContextVar[WaitBudget | None] = ContextVar("bedrock_wait", default=None)
+_guards: ContextVar[tuple[Callable[[], None], ...]] = ContextVar("send_guards", default=())
 _receiving: ContextVar[Callable | None] = ContextVar("openai_response", default=None)
 
 
@@ -84,8 +89,57 @@ async def verify_evidence(*, before_send: bool = False) -> None:
         await budget.verify_input()
 
 
+def on_owner_loop(check: Callable[[], None]) -> Callable[[], None]:
+    """Bedrock SDK 스레드의 마지막 송신 검사도 원 이벤트 루프에서 실행한다."""
+    loop = asyncio.get_running_loop()
+    owner = get_ident()
+
+    async def check_on_loop():
+        check()
+
+    def verify():
+        if not loop.is_running():
+            raise EvidenceChanged("원 실행을 확인할 수 없습니다.")
+        if get_ident() == owner:
+            check()
+            return
+        request = check_on_loop()
+        try:
+            pending = asyncio.run_coroutine_threadsafe(request, loop)
+        except RuntimeError:
+            request.close()
+            raise EvidenceChanged("원 실행을 확인할 수 없습니다.") from None
+        try:
+            pending.result(timeout=60)
+        except TimeoutError:
+            pending.cancel()
+            raise
+
+    return verify
+
+
+@contextmanager
+def guard_sends(check: Callable[[], None]):
+    """하위 판단이 독립적인 대기 한도를 열어도 상위 실행 조건을 함께 적용한다."""
+    active = True
+
+    def require_active() -> None:
+        if not active:
+            raise EvidenceChanged("상위 실행 구간이 끝났습니다.")
+        check()
+
+    token = _guards.set((*_guards.get(), on_owner_loop(require_active)))
+    try:
+        yield
+    finally:
+        active = False
+        _guards.reset(token)
+
+
 def check_before_send() -> None:
     """모델 준비·재시도·할당량 예약을 기다린 뒤에도 이 판단을 전송할 수 있는지 확인한다."""
+    for guard in _guards.get():
+        guard()
     budget = _current.get()
     if budget and budget.before_send:
         budget.before_send()
@@ -126,7 +180,6 @@ class _Model:
     failures: int = 0
     last_finish: float | None = None
     active: int = 0
-    first_streak: int = 0
 
     def start(self, now: float, interval: float) -> None:
         if (
@@ -162,6 +215,8 @@ class _Ticket:
     retry_at: float
     deadline: float
     jitter: float
+    work: Work = Work()
+    passed: int = 0
 
     @property
     def retry_ready_at(self) -> float:
@@ -174,7 +229,16 @@ class _Ticket:
 
 
 class BedrockLimiter:
-    def __init__(self, *, interval=BEDROCK_MIN_INTERVAL, timeout=BEDROCK_QUEUE_TIMEOUT):
+    def __init__(
+        self,
+        *,
+        interval=BEDROCK_MIN_INTERVAL,
+        timeout=BEDROCK_QUEUE_TIMEOUT,
+        policy: Policy = Policy(),
+        capacity: int | None = None,
+    ):
+        self.queue = FairQueue(policy)
+        self.capacity = capacity
         self._models: dict[str, _Model] = defaultdict(_Model)
         self._pending: list[_Ticket] = []
         self._active = 0
@@ -182,38 +246,54 @@ class BedrockLimiter:
         self.interval = interval
         self.timeout = timeout
 
+    def _choice(self, now: float) -> Choice | None:
+        capacity = BEDROCK_CONCURRENCY if self.capacity is None else self.capacity
+        return self.queue.choose(self._pending, now, self._active, capacity, self.interval)
+
     def _next(self, now: float) -> _Ticket | None:
-        # 준비된 가장 오래된 요청의 모델 안에서만 우선순위를 바꾼다.
-        pending = iter(self._pending)
-        for oldest in pending:
-            if oldest.ready_at <= now < oldest.deadline:
-                break
-        else:
-            return None
+        choice = self._choice(now)
+        return choice.ticket if choice else None
 
-        prefer_retry = oldest.model.first_streak >= BEDROCK_FIRST_BURST
-        if oldest.retry == prefer_retry:
-            return oldest
-        for ticket in pending:
-            if (
-                ticket.model is oldest.model
-                and ticket.retry == prefer_retry
-                and ticket.ready_at <= now < ticket.deadline
-            ):
-                return ticket
-        return oldest
-
-    async def _acquire(self, model: _Model, timing: RequestTiming | None) -> float:
+    async def _acquire(
+        self,
+        model: _Model,
+        timing: RequestTiming | None,
+        work: Work,
+        identify: Callable[[], Awaitable[QuotaSubject]] | None,
+    ) -> tuple[float, Work, bool]:
         loop = asyncio.get_running_loop()
         budget = _current.get() or WaitBudget(limit=self.timeout)
         entered = loop.time()
         budget.limit = min(self.timeout, budget.limit)
         deadline = entered + budget.remaining
-        ticket = _Ticket(model, budget.sent > 0, budget.retry_at, deadline, budget.retry_jitter)
         if timing is not None:
             timing.observed = True
-        self._pending.append(ticket)
+        if work.lane is Lane.SHORT and (budget.sent or work.owner is None):
+            work = Work(Lane.DIRECT, work.owner)
+        if deadline <= entered or not self.queue.admit(work.lane):
+            raise BedrockQueueTimeout
+        ticket = None
+        acquired = False
         try:
+            # Limit outstanding lookups by class. DB resolution must not take a
+            # model slot or extend the caller's original queue deadline.
+            if identify is not None:
+                cooldown = model.cooldown_until
+                retry = max(budget.retry_at, cooldown) + budget.retry_jitter
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        work = Work(work.lane, await identify())
+                except TimeoutError:
+                    raise BedrockQueueTimeout from None
+                finally:
+                    if timing is not None:
+                        timing.record_wait(entered, loop.time(), cooldown, retry)
+            if not self.queue.enqueue(work):
+                raise BedrockQueueTimeout
+            ticket = _Ticket(
+                model, budget.sent > 0, budget.retry_at, deadline, budget.retry_jitter, work
+            )
+            self._pending.append(ticket)
             while True:
                 now = loop.time()
                 ready_at = ticket.ready_at
@@ -221,28 +301,21 @@ class BedrockLimiter:
                     # 이미 마감 안에 전송할 수 없으면 남은 시간 동안 줄을 막지 않는다.
                     raise BedrockQueueTimeout
                 # 단일 이벤트 루프. 순서 확인과 자리 확보 사이에는 양보하지 않는다.
-                if (
-                    ready_at <= now
-                    and self._active < BEDROCK_CONCURRENCY
-                    and self._next(now) is ticket
-                ):
+                choice = self._choice(now) if ready_at <= now else None
+                if choice is not None and choice.ticket is ticket:
                     check_before_send()
+                    self.queue.start(choice, now, self._pending)
+                    acquired = True
                     self._active += 1
                     model.start(now, self.interval)
-                    # 재시도가 실제로 전송 가능한 동안에만 연속 우선권을 센다.
-                    if not ticket.retry and any(
-                        t.model is model and t.retry and t.ready_at <= now < t.deadline
-                        for t in self._pending
-                    ):
-                        model.first_streak += 1
-                    else:
-                        model.first_streak = 0
                     budget.sent += 1
                     budget.retry_at = budget.retry_jitter = 0
-                    return now
+                    return now, work, choice.turn is Lane.SHORT
                 # 다른 요청의 종료·취소 또는 내 전송 가능 시각 중 먼저 온 쪽에서 다시 판단한다.
                 self._changed.clear()
                 wake = ready_at if ready_at > now else deadline
+                if now < self.queue.warm_until:
+                    wake = min(wake, self.queue.warm_until)
                 # 깨어났을 때는 다른 요청의 429로 대기 종료 시각이 바뀌었을 수 있다.
                 cooldown, retry = model.cooldown_until, ticket.retry_ready_at
                 try:
@@ -255,16 +328,28 @@ class BedrockLimiter:
                         timing.record_wait(now, loop.time(), cooldown, retry)
         finally:
             budget.waited += loop.time() - entered
-            self._pending.remove(ticket)
+            if ticket is None:
+                self.queue.outstanding[work.lane] -= 1
+            else:
+                self._pending.remove(ticket)
+                self.queue.dequeue(work)
+                if not acquired:
+                    self.queue.finish(work)
             self._changed.set()
 
     @asynccontextmanager
     async def request(
-        self, model_id: str, *, timing: RequestTiming | None = None, cancellable: bool = False
+        self,
+        model_id: str,
+        *,
+        timing: RequestTiming | None = None,
+        cancellable: bool = False,
+        work: Work = Work(),
+        identify: Callable[[], Awaitable[QuotaSubject]] | None = None,
     ):
         """비동기 전송만 취소할 수 있다. 전송이 실제로 끝나야 자리를 돌려준다."""
         model = self._models[model_id]
-        started = await self._acquire(model, timing)
+        started, work, protected = await self._acquire(model, timing, work, identify)
         loop = asyncio.get_running_loop()
         pending: asyncio.Future | None = None
         interrupted: asyncio.Future | None = None
@@ -317,6 +402,7 @@ class BedrockLimiter:
 
         def release(task: asyncio.Future | None) -> None:
             self._active -= 1
+            self.queue.finish(work, running=True, protected=protected)
             completed = task is not None and not task.cancelled()
             error = task.exception() if completed else None
             if interrupted is not None:
@@ -341,6 +427,11 @@ def shared_limiter() -> BedrockLimiter:
     loop = asyncio.get_running_loop()
     limiter = getattr(loop, "_hearts_bedrock_limiter", None)
     if limiter is None:
-        limiter = BedrockLimiter()
+        try:
+            mode = Allocation(os.getenv("HEARTS_LLM_ALLOCATION", "shared"))
+        except ValueError:
+            # 잘못된 배정 설정은 모델 요청을 만들기 전의 정책 보류다.
+            raise BudgetExceeded("policy_unavailable") from None
+        limiter = BedrockLimiter(policy=Policy(mode))
         setattr(loop, "_hearts_bedrock_limiter", limiter)
     return limiter

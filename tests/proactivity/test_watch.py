@@ -7,14 +7,15 @@ import pytest
 import sqlalchemy as sa
 
 from app.contracts import Scope
+from app.core.bedrock_limiter import BedrockQueueTimeout
 from app.proactivity.detection import Meaning
 from app.proactivity.inbox import (
     DEFAULT_WAIT,
-    MAX_ATTEMPTS,
     OPEN_FOR,
     PAYLOAD_RETENTION,
     STALE_AFTER,
     Record,
+    notices,
     signals,
 )
 from app.proactivity.watch import (
@@ -29,8 +30,8 @@ from app.proactivity.watch import (
 )
 
 from .conftest import NOW
-from .test_detection import BROKEN, THROTTLED, ScriptedModel, no_wait
-from .test_grouping import NEW, add, answer, shown
+from .test_detection import BROKEN, REJECTED, THROTTLED, TIMEOUT, ScriptedModel, http_error, no_wait
+from .test_grouping import NEW, add, answer, group, shown
 from .test_inbox import SCOPE, Clock, judge, make_event, says
 
 HOUR = timedelta(hours=1)
@@ -249,26 +250,106 @@ def test_past_plans_and_other_users_are_not_compared(inbox, watcher, clock):
     assert compare(watcher) == []
 
 
-def test_unanswered_comparison_is_kept_as_unsure(inbox, watcher):
+@pytest.mark.parametrize(
+    "result,reason",
+    [
+        (BROKEN, "답의 형식이 틀림"),
+        (http_error(413, wrapped=True), "요청 크기 한도 초과"),
+        (TIMEOUT, "모델이 응답하지 않음"),
+    ],
+)
+def test_unanswered_comparison_is_kept_as_unsure(inbox, watcher, result, reason):
     plan("가", TOMORROW)(inbox)
     plan("나", TOMORROW, NEW)(inbox)
-    for _ in range(MAX_ATTEMPTS):
-        assert found(watcher) == []
-        compare(watcher, BROKEN, BROKEN)
+    plan("다", TOMORROW + DAY, NEW)(inbox)
+    plan("라", TOMORROW + DAY, NEW)(inbox)
+    assert len(compare(watcher, result, clash("fine"))) == 2
     assert compare(watcher) == []
     [signal] = watcher.open(SCOPE.user_id, SCOPE.assistant_id)
     assert signal.verdict is Verdict.UNSURE
-    assert "시간이 겹침" in signal.reason
+    assert "시간이 겹침" in signal.reason and reason in signal.reason
 
 
-def test_outage_leaves_the_comparison_for_later(inbox, watcher, caplog):
-    plan("비밀", TOMORROW)(inbox)
-    plan("비밀", TOMORROW, NEW)(inbox)
-    for _ in range(MAX_ATTEMPTS + 1):
-        compare(watcher, *[THROTTLED] * 4)
-    assert "일정 비교를 멈춤" in caplog.text and "비밀" not in caplog.text
+@pytest.mark.parametrize(
+    "error,reason",
+    [(THROTTLED, "모델 서비스 사용 불가"), (REJECTED, "모델 요청이 거절됨")],
+)
+def test_stopped_batch_defers_only_unstarted_comparisons(inbox, watcher, caplog, error, reason):
+    plan("비밀 가", TOMORROW)(inbox)
+    plan("비밀 나", TOMORROW, NEW)(inbox)
+    plan("비밀 다", TOMORROW + DAY, NEW)(inbox)
+    plan("비밀 라", TOMORROW + DAY, NEW)(inbox)
+    [first] = compare(watcher, error)
+    if error is THROTTLED:
+        assert "일정 비교를 멈춤: ThrottlingException" in caplog.text
+    assert "비밀" not in caplog.text
+    [signal] = watcher.open(SCOPE.user_id, SCOPE.assistant_id)
+    assert signal.verdict is Verdict.UNSURE and reason in signal.reason
+    [second] = compare(watcher, clash())
+    assert first != second
+    assert {verdict for _, verdict, *_ in found(watcher)} == {Verdict.UNSURE, Verdict.RAISED}
+    assert compare(watcher) == []
+
+
+def test_queue_timeout_leaves_the_unsent_comparison_for_later(inbox, watcher):
+    plan("가", TOMORROW)(inbox)
+    plan("나", TOMORROW, NEW)(inbox)
+    [waiting] = compare(watcher, BedrockQueueTimeout())
+    assert found(watcher) == []
+    assert compare(watcher, clash()) == [waiting]
+    assert compare(watcher) == []
+
+
+def test_legacy_pending_group_and_comparison_stay_unchanged(inbox, watcher):
+    plan("가", TOMORROW)(inbox)
+    plan("나", TOMORROW, NEW)(inbox)
     compare(watcher, clash())
-    assert len(found(watcher)) == 1
+    old = make_event("구버전")
+    inbox.receive([old])
+    assert judge(inbox, says("구버전")) == 1
+    pending = sa.select(notices).where(notices.c.event_id == old.event_id)
+    with inbox._engine.begin() as conn:
+        conn.execute(signals.update().values(verdict=None, attempts=1, reason=None))
+        conn.execute(
+            notices.update().where(notices.c.event_id == old.event_id).values(group_attempts=1)
+        )
+        before = conn.execute(pending).one(), conn.execute(sa.select(signals)).one()
+    assert not group(inbox) and not compare(watcher)
+    with inbox._engine.connect() as conn:
+        assert before == (conn.execute(pending).one(), conn.execute(sa.select(signals)).one())
+
+
+def test_compare_write_failure_does_not_repeat_the_judgment(inbox, watcher, monkeypatch):
+    plan("가", TOMORROW)(inbox)
+    plan("나", TOMORROW, NEW)(inbox)
+
+    def fail(*args, **kwargs):
+        raise sa.exc.OperationalError("write", {}, Exception())
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(watcher, "_save", fail)
+        with pytest.raises(sa.exc.OperationalError):
+            compare(watcher, THROTTLED)
+    assert not found(watcher) and not compare(watcher)
+    assert [verdict for _, verdict, *_ in found(watcher)] == [Verdict.UNSURE]
+
+
+def test_group_write_failure_keeps_a_separate_case_without_resending(inbox):
+    inbox.receive([make_event()])
+    assert judge(inbox, says("견적서")) == 1
+
+    def fail_update(conn, cursor, statement, params, context, many):
+        if context.isupdate:
+            raise sa.exc.OperationalError("write", {}, Exception())
+
+    sa.event.listen(inbox._engine, "before_cursor_execute", fail_update)
+    try:
+        with pytest.raises(sa.exc.OperationalError):
+            group(inbox, THROTTLED)
+    finally:
+        sa.event.remove(inbox._engine, "before_cursor_execute", fail_update)
+    assert group(inbox) == []
+    assert len(inbox.cases(SCOPE.user_id, SCOPE.assistant_id)) == 1
 
 
 def test_account_removed_while_waiting_leaves_nothing(inbox, watcher, url):
@@ -446,6 +527,33 @@ def test_nothing_is_missing_until_every_notice_is_read(inbox, watcher, clock):
     judge(inbox, says("견적서"))
     check_time(watcher)
     assert found(watcher) == []
+
+
+@pytest.mark.parametrize("stage", ["judge", "group"])
+@pytest.mark.parametrize("already_shown", [False, True])
+def test_unconfirmed_reply_does_not_prove_it_was_missing(
+    inbox, watcher, clock, stage, already_shown
+):
+    add(inbox, "견적 부탁", at=NOW, facts=WAITING)
+    if already_shown:
+        clock.now = NOW + 2 * DAY
+        check_time(watcher)
+        assert found(watcher) == [(Kind.MISSING, Verdict.RAISED, "견적 부탁", None)]
+    inbox.receive([make_event("견적서", at=NOW + DAY)])
+    if stage == "judge":
+        assert judge(inbox, THROTTLED) == 1
+    else:
+        assert judge(inbox, says("견적서")) == 1
+        assert len(group(inbox, THROTTLED)) == 1
+    assert judge(inbox) == 0 and not group(inbox)
+    clock.now = NOW + 3 * DAY
+    check_time(watcher)
+    assert found(watcher) == []
+
+    # 이후에 시작한 다른 대기는 과거의 미확인 소식과 무관하다.
+    add(inbox, "서류 요청", NEW, at=NOW + DAY + HOUR, facts=WAITING)
+    check_time(watcher)
+    assert found(watcher) == [(Kind.MISSING, Verdict.RAISED, "서류 요청", None)]
 
 
 # 저장
@@ -721,7 +829,7 @@ def test_outage_does_not_hold_back_problems_that_need_no_model(inbox, watcher):
     add(inbox, "청구 3만 원", NEW, scope=stranger)
     wrong = answer("same", 1, mismatch="금액이 다름")
     add(inbox, "청구 5만 원", wrong, scope=stranger, at=NOW + HOUR)
-    compare(watcher, *[THROTTLED] * 4)
+    compare(watcher, THROTTLED)
     assert [kind for kind, *_ in found(watcher, stranger)] == [Kind.MISMATCH]
 
 

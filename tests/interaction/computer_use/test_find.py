@@ -230,5 +230,8 @@ def test_model_sees_which_word_was_not_found():
     assert sent["page"]["found"] is False and sent["tried"] == [move]
     assert "find" in agent.INSTRUCTIONS
 
-    failed, actions, _ = exercise([screen, dict(screen, found=False)], move, move, move)
-    assert failed["reason"] == "repeated" and len(actions) == 2
+    spare = tool("NextStep", action="done")
+    repeated = Script(tool("NextStep", **move), tool("NextStep", **move), spare)
+    failed, actions, _ = exercise([screen, dict(screen, found=False), screen], model=repeated)
+    assert failed["reason"] == "invalid_action" and actions[1:] == [move]
+    assert repeated.replies == [spare]

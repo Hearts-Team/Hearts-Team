@@ -188,6 +188,15 @@ class QuotaManager:
             raise BudgetExceeded("policy_unavailable")
         return person
 
+    async def queue_owner(self, subject: QuotaSubject) -> QuotaSubject:
+        """Use the same verified owner across keys without blocking the event loop."""
+        if subject.kind == "key" and self.person_of is not None:
+            person = await asyncio.to_thread(self._person, subject.id)
+            if person is None:
+                raise BudgetExceeded("policy_unavailable")
+            return QuotaSubject.user(person)
+        return subject
+
     def daily_budgets(self, subjects: Iterable[BudgetTarget]) -> dict[BudgetTarget, DailyBudget]:
         """동기 조회. 서버 합계(None)와 백그라운드는 관리자만 함께 조회한다."""
         unique = dict.fromkeys(subjects)

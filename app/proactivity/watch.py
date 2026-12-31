@@ -23,10 +23,10 @@ from pydantic import BaseModel, Field
 
 from app.contracts import Scope
 from app.core.config import ModelRole
+from app.core.structured_gateway import observe_submission
 from app.core.usage import UsageTracker, log_phase
 
 from .detection import (
-    RETRYABLE,
     ModelUnavailable,
     Mute,
     Sleep,
@@ -35,11 +35,12 @@ from .detection import (
     track_usage,
 )
 from .inbox import (
+    GROUP_UNCONFIRMED,
     GROUPED,
-    MAX_ATTEMPTS,
     STALE_AFTER,
     Case,
     Inbox,
+    Outcome,
     Record,
     notices,
     signals,
@@ -85,6 +86,7 @@ class Problem:
     detail: str
     at: datetime | None = None
     sure: bool = True
+    waiting_since: datetime | None = None
 
     @property
     def basis(self) -> str:
@@ -182,7 +184,16 @@ def _find(
             things = ", ".join(wait.awaiting for wait in waits)
             key = _key(Kind.MISSING, case.case_id, until)
             detail = f"{local(until)}까지 와야 함: {things}"
-            yield Problem(key, Kind.MISSING, own, waits[-1], None, detail, until)
+            yield Problem(
+                key,
+                Kind.MISSING,
+                own,
+                waits[-1],
+                None,
+                detail,
+                until,
+                waiting_since=min(w.occurred_at for w in waits),
+            )
     if not planned:
         return
     planned.sort(key=lambda plan: (plan[0], plan[1].starts))
@@ -229,6 +240,8 @@ class Watcher:
         self._engine = engine
         self._now = now
         self._inbox = Inbox(engine, now)
+        self._comparing = asyncio.Lock()
+        self._unsaved_comparisons: set[tuple[str, str]] = set()
 
     def _people(self, *conditions) -> Sequence[tuple[UUID, UUID]]:
         query = sa.select(notices.c.user_id, notices.c.assistant_id).distinct()
@@ -263,6 +276,10 @@ class Watcher:
         self, model: BaseChatModel | None, sleep: Sleep = asyncio.sleep
     ) -> UsageTracker:
         """서로 맞지 않는 소식과 함께 할 수 없는 일정을 찾아 한 번씩만 남긴다."""
+        async with self._comparing:
+            return await self._compare_pending(model, sleep)
+
+    async def _compare_pending(self, model, sleep) -> UsageTracker:
         now = self._now()
         recent = now - STALE_AFTER
         people = self._people(
@@ -279,37 +296,71 @@ class Watcher:
                 if problem.kind is Kind.CONFLICT:
                     # 끝나는 시각이나 장소를 나중에 알게 되면 괜찮다고 했던 것도 달라질 수 있다.
                     stale = row and row["basis"] != problem.basis
+                    if row and not stale and not row["verdict"] and row["attempts"]:
+                        # 구버전 비교는 자동으로 다시 보내거나 미확인으로 덮어쓰지 않는다.
+                        continue
                     if (
                         not row
                         or not row["verdict"]
                         or (stale and row["verdict"] != Verdict.RAISED)
                     ):
-                        clashes.append((person, problem, None if stale else row))
+                        clashes.append((person, problem))
                 elif not row:
                     verdict = Verdict.RAISED if problem.sure else Verdict.UNSURE
                     self._save(problem, verdict=verdict, reason=problem.detail, attempts=0)
         # 모델을 부를 수 없어도 위의 문제는 모두 남도록 LLM이 필요한 것은 나중에 한다.
+        self._unsaved_comparisons.intersection_update((p.key, p.basis) for _, p in clashes)
         with track_usage() as usage:
-            for person, problem, row in clashes:
+            for person, problem in clashes:
+                identity = (problem.key, problem.basis)
+                cancelled = None
                 try:
-                    result = await self._judge(problem, row, model, sleep)
+                    with observe_submission() as submitted:
+                        if identity in self._unsaved_comparisons:
+                            result = self._unsure(problem, UnknownReason.NO_RESPONSE)
+                        else:
+                            result = await self._judge(problem, model, sleep)
+                    stop = submitted.rejected
+                except asyncio.CancelledError as error:
+                    if not submitted.attempted:
+                        raise
+                    cancelled = error
+                    result = self._unsure(problem, UnknownReason.NO_RESPONSE)
+                    stop = True
                 except ModelUnavailable as error:
                     logger.error("모델을 부를 수 없어 일정 비교를 멈춤: %s", error)
-                    break
+                    if error.unsent:
+                        break
+                    result = self._unsure(problem, UnknownReason.UNAVAILABLE)
+                    stop = True
+                if submitted.attempted:
+                    self._unsaved_comparisons.add(identity)
                 left = _find(self._inbox.cases(*person), now, mode="untimed")
                 # 분 단위 키가 겹치면 open과 같이 마지막 문제를 쓴다.
                 current = None
                 for candidate in left:
                     if candidate.key == problem.key:
                         current = candidate
-                if current is None or current.basis != problem.basis:
-                    # LLM의 답을 기다리는 동안 계정 연결을 끊었거나 일정이 바뀌었다.
-                    continue
-                self._save(problem, **result)
+                # 기다리는 동안 계정 연결을 끊었거나 일정이 바뀌었으면 저장하지 않는다.
+                if current is not None and current.basis == problem.basis:
+                    self._save(problem, **result)
+                self._unsaved_comparisons.discard(identity)
+                if cancelled is not None:
+                    raise cancelled
+                if stop:
+                    break
         return usage
 
-    async def _judge(self, problem: Problem, row, model, sleep) -> dict[str, object]:
-        attempts = (row["attempts"] if row else 0) + 1
+    @staticmethod
+    def _unsure(problem: Problem, reason: UnknownReason, attempts: int = 1) -> dict[str, object]:
+        # 시간이 부딪히는 것은 계산으로 확인했으므로 버리지 않는다.
+        return {
+            "attempts": attempts,
+            "verdict": Verdict.UNSURE,
+            "reason": f"{problem.detail} (확인하지 못함: {reason.value})",
+        }
+
+    async def _judge(self, problem: Problem, model, sleep) -> dict[str, object]:
         human = "\n".join(
             [_plan(problem.record), _plan(problem.other), f"계산한 결과: {problem.detail}"]
         )
@@ -317,18 +368,14 @@ class Watcher:
             model, Clash, [("system", RULES), ("human", human)], sleep, role=ModelRole.MAIL_COMPARE
         )
         if isinstance(answer, UnknownReason):
-            if answer in RETRYABLE and attempts < MAX_ATTEMPTS:
-                return {"attempts": attempts, "verdict": None, "reason": None}
-            # 시간이 부딪히는 것은 계산으로 확인했으므로 버리지 않는다.
-            reason = f"{problem.detail} (확인하지 못함: {answer.value})"
-            return {"attempts": attempts, "verdict": Verdict.UNSURE, "reason": reason}
+            return self._unsure(problem, answer)
         verdict = {
             "clash": Verdict.RAISED,
             "unsure": Verdict.UNSURE,
             "fine": Verdict.DISMISSED,
         }[answer.verdict]
         reason = f"{problem.detail}. {answer.reason}"
-        return {"attempts": attempts, "verdict": verdict, "reason": reason}
+        return {"attempts": 1, "verdict": verdict, "reason": reason}
 
     def check_time(self, collected_until: CollectedUntil) -> None:
         """시각이 되어 문제가 된 것을 한 번씩만 남긴다. 모델은 부르지 않는다.
@@ -347,17 +394,43 @@ class Watcher:
             problems = [p for p in timed if p.at and p.at <= now]
             saved = self._saved(problems)
             collected = None
+            last_unknown = None
             if any(p.kind is Kind.MISSING and p.key not in saved for p in problems):
                 collected = collected_until(*person)
                 if self.unfinished(person):
                     collected = None
+                elif collected is not None:
+                    last_unknown = self._last_unknown(*person, now)
             for problem in problems:
                 if problem.key in saved:
                     continue
-                if problem.kind is Kind.MISSING and (collected is None or collected < problem.at):
+                if problem.kind is Kind.MISSING and (
+                    collected is None
+                    or collected < problem.at
+                    or (last_unknown is not None and last_unknown >= problem.waiting_since)
+                ):
                     logger.info("소식을 모두 확인하지 못해 오지 않았다는 판단을 미룸")
                     continue
                 self._save(problem, verdict=Verdict.RAISED, reason=problem.detail, attempts=0)
+
+    def _last_unknown(self, user_id: UUID, assistant_id: UUID, now: datetime) -> datetime | None:
+        """전송 후 미확인으로 닫힌 소식도 기다리던 답장일 수 있다."""
+        with self._engine.connect() as conn:
+            return conn.scalar(
+                sa.select(sa.func.max(notices.c.occurred_at)).where(
+                    notices.c.user_id == user_id,
+                    notices.c.assistant_id == assistant_id,
+                    notices.c.occurred_at <= now,
+                    (notices.c.outcome == Outcome.UNKNOWN)
+                    | (notices.c.reason == GROUP_UNCONFIRMED)
+                    | (notices.c.outcome.is_(None) & (notices.c.attempts > 0))
+                    | (
+                        notices.c.outcome.in_(GROUPED)
+                        & notices.c.case_id.is_(None)
+                        & (notices.c.group_attempts > 0)
+                    ),
+                )
+            )
 
     def unfinished(self, person: tuple[UUID, UUID]) -> bool:
         """받았지만 아직 판단하거나 묶지 않은 소식이 있는가."""
@@ -367,15 +440,28 @@ class Watcher:
                     sa.exists().where(
                         notices.c.user_id == person[0],
                         notices.c.assistant_id == person[1],
-                        notices.c.outcome.is_(None)
-                        | (notices.c.outcome.in_(GROUPED) & notices.c.case_id.is_(None)),
+                        (notices.c.outcome.is_(None) & (notices.c.attempts == 0))
+                        | (
+                            notices.c.outcome.in_(GROUPED)
+                            & notices.c.case_id.is_(None)
+                            & (notices.c.group_attempts == 0)
+                        ),
                     )
                 )
             )
 
     def open(self, user_id: UUID, assistant_id: UUID) -> list[Signal]:
         """찾은 문제 가운데 지금도 남아 있는 것. 해결됐거나 바뀐 것은 나오지 않는다."""
-        problems = {p.key: p for p in find(self._inbox.cases(user_id, assistant_id), self._now())}
+        now = self._now()
+        problems = {p.key: p for p in find(self._inbox.cases(user_id, assistant_id), now)}
+        if any(p.kind is Kind.MISSING for p in problems.values()):
+            # 이전에 표시했어도 이후에 늦게 받은 소식으로 미수신 근거가 달라진다.
+            if last_unknown := self._last_unknown(user_id, assistant_id, now):
+                problems = {
+                    key: p
+                    for key, p in problems.items()
+                    if p.kind is not Kind.MISSING or p.waiting_since > last_unknown
+                }
         found = [
             Signal(
                 kind=problems[key].kind,

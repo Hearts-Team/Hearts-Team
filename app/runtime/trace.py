@@ -88,6 +88,8 @@ class RunTrace:
         # 서버 종료로 멈춘 실행은 끝난 것이 아니므로 종료 이벤트를 보내지 않는다.
         self.suspended = False
         self.session: StepSession | None = None
+        # 취소 이벤트만으로 해당 도구가 자원을 반환했는지 확인할 수 없다.
+        self.step_cleanup_failed = False
         # 계획 도중 정상 종료하면 마지막 체크포인트 이후 요청한 모델 호출도 보존한다.
         self.step_model_calls = saved.get("step_model_calls", 0) if saved else 0
         self.on_event = on_event
@@ -294,7 +296,11 @@ class RunTrace:
                 self.step_model_calls = session.driver.model_calls if self.suspended else 0
                 with self.log.call("tool", session.index):
                     await session.driver.close()
+        except asyncio.CancelledError:
+            self.step_cleanup_failed = True
+            raise
         except Exception as exc:
+            self.step_cleanup_failed = True
             # 정리 중 발생한 예외가 원래 취소 신호나 실패 원인을 가리지 않게 한다.
             logger.warning("단계 도구 세션 정리 실패 (%s)", type(exc).__name__)
         finally:

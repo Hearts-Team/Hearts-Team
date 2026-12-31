@@ -35,8 +35,11 @@ class RunProgress(TypedDict):
     """그래프가 실행 기록보다 먼저 저장한 호출 집계와 화면 복원 정보."""
 
     trace: dict[str, Any]
-    event_offset: int
-    events: list[str]
+    # 기존 서버의 재개를 위해 시작 위치와 SSE 문자열을 함께 기록한다.
+    event_offset: NotRequired[int]
+    last_sse_id: NotRequired[int]
+    sse_ids: NotRequired[list[int]]
+    events: list[dict[str, JsonValue]] | list[str]
     previews: dict[str, JsonValue]
     lookups: list[dict[str, JsonValue]]
     search: dict[str, JsonValue] | None

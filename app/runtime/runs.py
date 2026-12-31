@@ -7,11 +7,11 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID, uuid4
 from weakref import WeakKeyDictionary
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_serializer, model_validator
 
 from app.contracts import (
     AgentEvent,
@@ -108,6 +108,16 @@ from .checkpoint import RUNS, RuntimeStore, Storage, decode_run_entry, memory_st
 from .checks import ProposalNotRegistered, read_deadline
 from .clarification import public_check_question
 from .demo import DemoModel, schedule_answer, schedule_day, schedule_tool
+from .events import (
+    EventHistory,
+    LiveFrame,
+    RunChanges,
+    RunEvent,
+    VoiceKind,
+    read_events,
+    sse_frame,
+    storage_events,
+)
 from .grants import select_option
 from .graph import MEMORY_FAILED, AgentRuntime, CheckExpired, model_failure
 from .mobile import MobileSession
@@ -218,6 +228,7 @@ class Lookup(BaseModel):
 
 
 class RunView(BaseModel):
+    agent_loop: Literal["7c"] | None = Field(default=None, exclude_if=lambda v: v is None)
     venue_calendar: CalendarPlan | None = Field(default=None, exclude_if=lambda v: v is None)
     venue_follow_up: bool = Field(default=False, exclude_if=lambda v: not v)
     run_id: UUID
@@ -261,7 +272,8 @@ class RunRecord(BaseModel):
     clarification: Clarification | None = None
     answer: ClarificationAnswer | None = None
     waiting: bool = Field(strict=True)
-    events: list[str]
+    events: list[RunEvent]
+    last_sse_id: int | None = Field(default=None, strict=True, ge=0, exclude_if=lambda v: v is None)
     lookups: list[Lookup]
     trace: dict[str, Any] | None
     log_key_id: UUID | None = None
@@ -289,6 +301,24 @@ class RunRecord(BaseModel):
     view_version: int | None = Field(
         default=None, strict=True, gt=0, exclude_if=lambda v: v is None
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _read_events(cls, value):
+        if isinstance(value, dict):
+            items = value.get("events")
+            if "sse_ids" in value or (
+                isinstance(items, list) and items and isinstance(items[0], str)
+            ):
+                return {**value, "events": read_events(items, sse_ids=value.get("sse_ids"))}
+        return value
+
+    @model_serializer(mode="wrap", when_used="json")
+    def _serialize(self, handler):
+        data = handler(self)
+        if "events" in data:
+            data.update(storage_events(self.events))
+        return data
 
     def check_model_digest(self) -> str | None:
         """접수 때 고른 모델과 비용 주체를 한 묶음으로 대조한다. 환경은 다시 읽지 않는다."""
@@ -508,6 +538,7 @@ class Run:
         usage_key_id: UUID | None = None,
         mobile: MobileSession | None = None,
         learn: bool = True,
+        read_loop: bool = False,
         files: Sequence[UUID] = (),
         file_revisions: dict[UUID, str] | None = None,
         previous: conversation.Exchange | None = None,
@@ -522,6 +553,7 @@ class Run:
         prior = storage.unconfirmed.get((scope, request_id)) if storage and request_id else None
         run_id = prior[0] if prior else uuid4()
         self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
+        self.read_loop = read_loop
         self.request_id = request_id
         self.files = list(files)
         self.file_revisions = dict(file_revisions or {})
@@ -559,6 +591,8 @@ class Run:
         phone: PhoneService | None,
         storage: Storage | None,
     ) -> None:
+        self.read_loop = False
+        self._pending_read = None
         self.mobile: MobileSession | None = None
         self.check: CheckState | None = None
         self.checks: CheckRequests | None = None
@@ -578,8 +612,9 @@ class Run:
         self.phone = phone
         self.storage = storage or memory_storage()
         self.mode = mode
-        self.events: list[str] = []
+        self.events = EventHistory(run_id, task.task_id)
         self._event_offset = 0
+        self._restored_sse_id = 0
         self.summary: AgentEvent | None = None
         self.previews = RunPreviews()
         self.trace: RunTrace | None = None
@@ -617,6 +652,7 @@ class Run:
         self.clarification: Clarification | None = None
         self.answer: ClarificationAnswer | None = None
         self._submitting: ClarificationAnswer | None = None
+        self._saving_wait = False
         self.waiting = False
         self.restored = False
         self._reconfirm_phone = False
@@ -632,7 +668,7 @@ class Run:
         self.search: web_search.SearchPreview | None = None
         self.sources: list[web_search.SearchSource] | None = None
         self.preview_url: str | None = None
-        self.changed = asyncio.Event()
+        self.changed = RunChanges()
         self.worker: asyncio.Task | None = None
         self._slot: asyncio.Event | None = None
         self._save_lock = asyncio.Lock()
@@ -713,7 +749,11 @@ class Run:
             record.bedrock_preset or record.mode, legacy=True
         )
         run.restored = True
-        run.events = record.events
+        run.events.extend(
+            record.events,
+            last_sse_id=record.last_sse_id,
+            trace_sequence=(record.trace or {}).get("sequence", 0),
+        )
         run.previews = record.previews
         run.lookups = record.lookups
         run.search = record.search
@@ -775,6 +815,19 @@ class Run:
             tracker = self.trace.usage or UsageTracker(log=self.trace.log)
             tracker.routes = self.routes
             tracker.quotas = self.storage.quotas
+            tracker.direct_request = self.task.source == "user"
+            tracker.short_candidate = (
+                tracker.direct_request
+                and not restoring
+                and self._can_answer_directly()
+                and not self.previous
+                and self.mobile is None
+                and self.venues is None
+            )
+            # First-turn chat still has these standard capabilities. Never remove
+            # tools or skip evidence checks just to qualify for a shorter wait.
+            if tracker.short_candidate:
+                tracker.default_chat_tools = frozenset({"ask_user", "get_schedule"})
             if self.usage_key_id is not None:
                 tracker.quota_subject = QuotaSubject.key(self.usage_key_id)
                 tracker.meter = self.storage.usage, self.usage_key_id
@@ -915,7 +968,7 @@ class Run:
         if self.voice_character is None:
             preview = preview.model_copy(update={"acknowledgement": "찾아볼게요"})
         self.search = preview
-        self._output("search", search=preview.model_dump())
+        self._publish(self.events.next_event("search", search=preview.model_dump(mode="json")))
 
     def _browser_progress(self, progress, jpeg, url):
         self.browser_progress = progress
@@ -1056,6 +1109,7 @@ class Run:
                 unknown=bool(self.approval and self.approval.recovery_reason == "unknown_outcome"),
             )
         return RunView(
+            agent_loop="7c" if self.read_loop else None,
             mobile=self.mobile.grant if self.mobile else None,
             approval=self.approval if self.checks is None else None,
             booking_approval=current.approval if current else None,
@@ -1091,16 +1145,17 @@ class Run:
         self.summary = event
         if event.tool_name:
             self.storage.refresh_widgets(self.task.scope)
-        self.events.append(f"data: {event.model_dump_json(exclude_none=True)}")
+        data = event.model_dump(mode="json", exclude_none=True)
+        self._publish(self.events.next_event("agent", **data))
+
+    def _publish(self, event: RunEvent) -> None:
+        self.events.extend([event])
         self.changed.set()
 
-    def _event(self, name: str, **fields) -> str:
-        data = json.dumps({"run_id": str(self.id), **fields}, ensure_ascii=False)
-        return f"event: {name}\ndata: {data}"
-
-    def _output(self, name: str, **fields) -> None:
-        # 검색 미리보기, 답변과 음성은 실행 추적(AgentEvent)에 넣지 않는다.
-        self.events.append(self._event(name, **fields))
+    def _voice(self, name: VoiceKind, **fields) -> None:
+        self.events.live(
+            LiveFrame(self.events.last_sse_id + 1, name, {"run_id": str(self.id), **fields})
+        )
         self.changed.set()
 
     def _lookup(self, day: str, result: str) -> None:
@@ -1114,8 +1169,9 @@ class Run:
         # 마지막 실행 기록 이후의 추적·검색 이벤트만 남긴다. 음성·화면은 제외한다.
         progress = RunProgress(
             trace=self.trace.snapshot(),
+            last_sse_id=self.events.last_sse_id,
             event_offset=self._event_offset,
-            events=self._saved_events(self._event_offset),
+            **storage_events(self.events.saved[self._event_offset :]),
             previews=self.previews.model_dump(mode="json"),
             lookups=[item.model_dump(mode="json") for item in self.lookups],
             search=self.search.model_dump(mode="json") if self.search else None,
@@ -1127,17 +1183,43 @@ class Run:
         return progress
 
     def restore_progress(self, progress: RunProgress) -> None:
+        offset = progress.get("event_offset", 0)
+        # 구형 예약 제안은 대기를 먼저 저장하고 승인 알림은 메모리에서만 보냈다.
+        # 직후 결정·실행은 그 행을 갱신하므로 구형 체크포인트에만 알림 한 자리가 남는다.
+        omitted_notice = bool(
+            self.check
+            and (self.check.decision or self.check.discards)
+            and "last_sse_id" not in progress
+            and offset == len(self.events.saved) + 1
+        )
+        events = read_events(
+            progress["events"],
+            legacy_offset=offset,
+            omitted_notice=omitted_notice,
+            sse_ids=progress.get("sse_ids"),
+        )
+        venues = None
         if "venues" in progress:
             if not self.venues:
                 raise ValueError("매장 도구가 없는 실행입니다.")
-            self.venues.restore(VenueTools.model_validate(progress["venues"]))
-        # 이미 기록한 이벤트는 다시 보내지 않는다. 화면 정보는 같은 시점의 값으로 교체한다.
-        offset = max(0, len(self.events) - progress["event_offset"])
-        self.events.extend(progress["events"][offset:])
-        self.previews.restore(progress["previews"])
-        self.lookups = [Lookup.model_validate(item) for item in progress["lookups"]]
+            venues = VenueTools.model_validate(progress["venues"])
+        previews = RunPreviews.model_validate(progress["previews"])
+        lookups = [Lookup.model_validate(item) for item in progress["lookups"]]
         search = progress["search"]
-        self.search = web_search.SearchPreview.model_validate(search) if search else None
+        preview = web_search.SearchPreview.model_validate(search) if search else None
+        # 겹치는 사건이 다르면 조회·표시 정보도 바꾸지 않는다.
+        position = {
+            "last_sse_id": progress.get("last_sse_id"),
+            "trace_sequence": progress["trace"]["sequence"],
+        }
+        if venues:
+            self.events.validate_batch(events, **position)
+            self.venues.restore(venues)
+        self.events.extend(events, **position)
+        self._restored_sse_id = self.events.last_sse_id
+        self.previews.restore(previews)
+        self.lookups = lookups
+        self.search = preview
         self.changed.set()
 
     async def _stored(self, expected: dict) -> bool | None:
@@ -1236,15 +1318,6 @@ class Run:
         self._stored_view_version = record.view_version
         self._pending_check_write = None
 
-    def _saved_events(self, start: int = 0) -> list[str]:
-        # 재시작하면 최종 답변을 처음부터 다시 만들므로 전송하던 음성은 저장하지 않는다.
-        voice = (
-            i
-            for i in range(start, len(self.events))
-            if self.events[i].startswith("event: sentence\n")
-        )
-        return self.events[start : next(voice, None)]
-
     def _recovery_record(self) -> RunRecord:
         return RunRecord(
             run_id=self.id,
@@ -1261,7 +1334,8 @@ class Run:
             answer=self.answer,
             waiting=self.waiting,
             previews=self.previews,
-            events=self._saved_events(),
+            events=self.events.saved,
+            last_sse_id=self.events.last_sse_id,
             lookups=self.lookups,
             search=self.search,
             trace=self.trace.snapshot() if self.trace else None,
@@ -1329,6 +1403,10 @@ class Run:
         self.waiting = False
         self.answer = None
         self._submitting = None
+        self._saving_wait = False
+        if self._pending_read is not None:
+            self._pending_read.cancel()
+            self._pending_read = None
         if self.expiry:
             self.expiry.cancel()
         if self.search and self.voice_character is None and result.status == TaskStatus.COMPLETED:
@@ -1586,7 +1664,7 @@ class Run:
         if self.voice_character is None:
             return None
         return VoiceOutput(
-            self._output, synthesize=self.mode != "mock", character=self.voice_character
+            self._voice, synthesize=self.mode != "mock", character=self.voice_character
         )
 
     async def _finish_local_answer(self, text: str) -> None:
@@ -1945,11 +2023,38 @@ class Run:
             return found
         return None
 
+    async def _execute_read(self) -> None:
+        """기존 실행의 수명·이벤트·비용 대상을 유지하고 등록한 조회만 실행한다."""
+        from .demo import read_schedule
+
+        self.trace.raise_if_stopped()
+        if self.answer is not None:
+            pending, self._pending_read = self._pending_read, None
+            report = await pending.answer(self.task, self.id, self.answer)
+            self.answer = None
+        else:
+            model = None if self.mode == "mock" else await self._model()
+            report = await read_schedule(
+                self.task, model=model, trace=self.trace, routes=self.routes, lookup=self._lookup
+            )
+        self.trace.raise_if_stopped()
+        if report.pending:
+            self._pending_read = report.pending
+            await self._save_input_wait(report.pending.question)
+        else:
+            await self._complete(report.result)
+
     async def _execute(self) -> None:
         try:
             if self.accepted and not await self._can_resume():
                 return
-            if not self.accepted and self.mode != "mock" and not self.check and not self.mobile:
+            if (
+                not self.accepted
+                and not self.read_loop
+                and self.mode != "mock"
+                and not self.check
+                and not self.mobile
+            ):
                 await self._load_venues()
             # 신규 실행과 승인 결정, 답변 모두 복원할 수 있는 상태에서만 접수를 알린다.
             if self._submitting is not None:
@@ -1975,6 +2080,9 @@ class Run:
             self.accepted = True
             self.storage.refresh_widgets(self.task.scope)
             if self.suspending:
+                return
+            if self.read_loop:
+                await self._execute_read()
                 return
             if self._restored_stop is not None:
                 stop, self._restored_stop = self._restored_stop, None
@@ -2201,7 +2309,7 @@ class Run:
             output = self._voice_output()
             finished = False
             try:
-                self._event_offset = len(self.events)
+                self._event_offset = len(self.events.saved)
                 result = await agent.run(
                     self.task.model_copy(update={"constraints": [*self.task.constraints, *rules]}),
                     trace=self.trace,
@@ -2243,22 +2351,14 @@ class Run:
             if result.status == TaskStatus.WAITING_CLARIFICATION:
                 question = await agent.pending_clarification(self.id)
                 self.trace.raise_if_stopped()
-                self.clarification = question
-                self._output("clarification", question_id=str(question.question_id))
-                self._wait_for_input()
-                await self._save()
+                await self._save_input_wait(question)
                 return
             if result.status == TaskStatus.WAITING_APPROVAL:
                 approval = await agent.pending_approval(self.id)
                 self.trace.raise_if_stopped()
-                self.clarification = None
-                self.approval = approval
                 if not approval.recovery_reason:
                     self.previews.propose(approval.action.tool_name)
-                # 승인 내용은 소유권을 검사하는 조회 API에서만 가져온다.
-                self._output("approval", approval_id=str(approval.approval_id))
-                self._wait_for_input()
-                await self._save()
+                await self._save_input_wait(approval)
                 return
             if self.check and result.status in (TaskStatus.COMPLETED, TaskStatus.FAILED):
                 # 모델이 확인 여부나 실행 성공을 단정해도 검증된 후보가 없으면 완료로 알리지 않는다.
@@ -2404,7 +2504,7 @@ class Run:
             check_execution=engine,
             throttle_delays=BEDROCK_THROTTLE_DELAYS if self.mode != "mock" else (),
         )
-        self._event_offset = len(self.events)
+        self._event_offset = len(self.events.saved)
         result = await agent.run(
             self.task,
             trace=self.trace,
@@ -2547,6 +2647,42 @@ class Run:
         self._restored_stop = stop
         self.answer = None
 
+    def _wait_event(self, pending: Approval | Clarification) -> RunEvent:
+        # 질문·승인 내용은 소유권을 확인하는 조회 API에서만 제공한다.
+        if isinstance(pending, Clarification):
+            return self.events.next_event("clarification", question_id=str(pending.question_id))
+        return self.events.next_event("approval", approval_id=str(pending.approval_id))
+
+    async def _save_input_wait(self, pending: Approval | Clarification) -> None:
+        event = self._wait_event(pending)
+        question = pending if isinstance(pending, Clarification) else None
+        approval = self.approval if question else pending
+        record = self._recovery_record().model_copy(
+            update={
+                "waiting": True,
+                "clarification": question,
+                "approval": approval,
+                "events": [*self.events.saved, event],
+                "last_sse_id": event.sse_id,
+            }
+        )
+        self.events.validate_batch([event])
+        self._saving_wait = True
+        try:
+            await self._save(record)
+        except (Exception, asyncio.CancelledError):
+            if asyncio.current_task().cancelling():
+                raise
+            if not await self._check_input_write(record):
+                self._saving_wait = False
+                raise
+        if self._cancellation or self._ending or self.expired or self.suspending:
+            return
+        self._saving_wait = False
+        self.clarification, self.approval = question, approval
+        self._wait_for_input()
+        self._publish(event)
+
     async def _save_wait(self, *, stop: CheckInterrupt, approval: Approval | None) -> None:
         """그래프의 원래 중단만 저장하고 확인 뒤 한 번 공개한다."""
         question = stop.clarification
@@ -2569,11 +2705,13 @@ class Run:
                 else None,
             }
         )
+        notice = self._wait_event(question or approval)
         record = self._recovery_record().model_copy(
             update={
                 "waiting": True,
                 "clarification": question,
                 "approval": approval,
+                "last_sse_id": notice.sse_id,
                 "check": state,
                 "answer": None,
                 "view_version": self.view_version + 1,
@@ -2597,10 +2735,9 @@ class Run:
         self._wait_for_input()
         if approval and self.checks.delivery:
             self.checks.delivery.wake()
-        if question:
-            self._output("clarification", question_id=str(question.question_id))
-        else:
-            self._output("approval", approval_id=str(approval.approval_id))
+        # 재기동하면 최신 대기는 조회로만 제공한다. 승인 뒤 첫 체크포인트에 공백을 만들지 않는다.
+        self.events.live(LiveFrame(notice.sse_id, notice.kind, notice.data))
+        self.changed.set()
 
     async def _valid_wait(self, record: RunRecord) -> bool:
         """외부 조회 중에는 저장 잠금을 잡지 않는다. 불명확하면 같은 후보만 재검사한다."""
@@ -2712,13 +2849,14 @@ class Run:
         """요청에는 이미 저장 미확인을 알렸고, DB에서 결과를 확인 중이다."""
         return self.submitting_answer and self._saved.done()
 
-    async def _check_answer_write(self, record: RunRecord) -> bool:
+    async def _check_input_write(self, record: RunRecord) -> bool:
         expected = record.model_dump(mode="json")
         confirmed = await self._stored(expected)
         if confirmed is not None:
             return confirmed
-        # 쓰기와 조회 모두 응답이 없으면 HTTP는 503으로 끝내고 읽기만 재시도한다.
-        self._saved.set_result(False)
+        # 쓰기·조회 응답이 모두 없으면 답변 접수는 503으로 끝내고 읽기만 재시도한다.
+        if self._submitting is not None:
+            self._saved.set_result(False)
         self._release(self._slot)
         while confirmed is None:
             await asyncio.sleep(ANSWER_RECHECK_SECONDS)
@@ -2743,7 +2881,7 @@ class Run:
         except (Exception, asyncio.CancelledError):
             if asyncio.current_task().cancelling():
                 raise
-            if self.check is not None or not await self._check_answer_write(record):
+            if self.check is not None or not await self._check_input_write(record):
                 self._submitting = None
                 if self._cancellation is None and not self.suspending and not self.expired:
                     self._wait_for_input()  # 원래 expires_at이 지났으면 즉시 만료된다.
@@ -2969,7 +3107,7 @@ class Run:
     async def suspend(self) -> None:
         """서버를 종료할 때 결과를 확정하지 않고 멈춘다. 다음 시작 때 restore로 이어 간다."""
         self.suspending = True
-        if self.mobile:
+        if self.mobile or self.read_loop:
             await self.cancel()
             await asyncio.gather(self.worker, return_exceptions=True)
             return
@@ -2998,8 +3136,10 @@ class Run:
             except Exception as exc:
                 self._recovery_only = True
                 logger.warning("실행 중단 저장 미확정 (%s)", type(exc).__name__)
-        if self.check is not None or self._submitting is not None or not await self.retained():
-            # 저장 응답을 받기 전 종료하면 기존 DB 행으로 복원한다. 질문으로 덮어쓰지 않는다.
+        if self.check is not None or self._submitting is not None or self._saving_wait:
+            # 대기나 답변을 쓰던 worker가 멈춘 경우 확정한 DB 행을 이전 상태로 덮지 않는다.
+            return
+        if not await self.retained():
             return
         if self.trace:
             self.trace.log.event("task", "suspended")
@@ -3008,21 +3148,29 @@ class Run:
         except Exception as exc:
             logger.warning("실행 상태를 저장하지 못함 (%s)", type(exc).__name__)
 
-    async def stream(self, offset: int, *, booking_v2: bool = False) -> AsyncIterator[str]:
+    def stream(self, offset: int, *, booking_v2: bool = False) -> AsyncIterator[str]:
+        # 구독 시점의 위치를 고정한다. 초과 번호를 보내도 이후의 실시간 사건은 전달한다.
+        return self._stream(self.events.after(offset), offset, booking_v2)
+
+    async def _stream(
+        self, offset: int, last_event_id: int, booking_v2: bool
+    ) -> AsyncIterator[str]:
         while not self.expired:
             while offset < len(self.events) and not self.closed_check:
-                event = self.events[offset]
+                event = self.events.frames[offset]
                 offset += 1
-                if self.checks and event.startswith("event: approval\n"):
+                # 구독 이후에 그래프에서 보충한 사건 중 이미 받은 것만 건너뛴다.
+                if event.sse_id <= self._restored_sse_id and event.sse_id <= last_event_id:
+                    continue
+                if self.checks and event.kind == "approval":
                     view = self.booking_view
                     if (
                         not view
                         or (not booking_v2 and requires_v2(view))
-                        or event
-                        != self._event("approval", approval_id=str(view.approval.approval_id))
+                        or event.data["approval_id"] != str(view.approval.approval_id)
                     ):
                         continue
-                yield f"id: {offset}\n{event}\n\n"
+                yield f"id: {event.sse_id}\n{sse_frame(event)}\n\n"
             if self.result is not None:
                 latest = self
                 if self.checks:

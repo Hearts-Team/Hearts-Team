@@ -27,6 +27,19 @@ def test_only_the_observed_package_matches(app):
     assert app_guide(screen(CART, TAB, app=app), "shopping/cart") is None
 
 
+@pytest.mark.parametrize(
+    "platform, app",
+    [
+        ("ios", "com.sampleapp"),
+        ("android", "com.jawebs.baedal"),
+        ("ios", "com.jawebs.baedal.other"),
+        ("ios", "web:com.jawebs.baedal"),
+    ],
+)
+def test_guides_require_the_platform_and_exact_app_id(platform, app):
+    assert app_guide(screen(CART, TAB, app=app), "shopping/cart", platform=platform) is None
+
+
 @pytest.mark.parametrize("skill", ["", "maps/route", "shopping/unknown"])
 def test_cart_does_not_supply_a_task(skill):
     assert app_guide(screen(CART, TAB), skill) is None
