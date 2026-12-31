@@ -375,7 +375,13 @@ uv run --locked python -m tools.phone_lab up --scripted
 
 1. 먼저 PostgreSQL 연결과 [실행 상태 저장](#실행-상태-저장)을 확인합니다. 로컬에서는 [휴대폰 시험 서버](../tools/phone_lab/README.md)에 `--scripted --android-7a`를 함께 사용합니다.
 2. 진행 중인 턴을 마치고 설정을 적용해 API를 새로 기동합니다. 대상과 비대상에서 일반 채팅을 한 번씩 보냅니다. 대상 실행의 응답에만 `runtime`이 `7a`로 표시됩니다. 추가 질문에 답하면 같은 실행 ID에 대해 `runtime.rt_run.result_id`가 일치하는 두 턴과 각 턴의 `runtime.rt_ticket.released`를 확인합니다.
-3. 중단할 때는 설정을 비우고 같은 절차로 API를 교체합니다. 새 요청은 기본 경로를 사용하며 저장된 7a 질문과 승인은 원 경로에서 재개합니다. API가 실행 도중 종료된 건은 처리 여부를 확인하기 전 다시 보내지 않습니다.
+3. 7a를 중단할 때는 대상과 아래 Gateway 설정을 비우고 같은 절차로 API를 교체합니다. 새 요청은 기본 경로를 사용하며 저장된 7a 질문과 승인은 원 경로에서 재개합니다. API가 실행 도중 종료된 건은 처리 여부를 확인하기 전 다시 보내지 않습니다.
+
+**7a를 유지하고 한 계정의 모델 정책만 지정하기**
+
+공용 API의 `HEARTS_ANDROID_GATEWAY_USER_ID`에 위와 같은 API 사용자 UUID를 넣고 `HEARTS_ANDROID_GATEWAY_POLICY`에 `auto`, `luna`, `terra` 중 하나를 지정합니다. 두 사용자 ID가 다르거나 정책이 비어 있거나 유효하지 않으면 7a 배정은 유지하고 서버 기본 모델을 씁니다. 서버 기본이 Bedrock이면 제공자를 바꾸지 않습니다. [자동 선택과 역할별 설정](#llm-gateway)은 Playground와 같습니다. 전역 `HEARTS_MAIN_MODEL`은 변경하지 않습니다.
+
+진행 중인 턴이 끝나면 API를 교체합니다. 새 일반 채팅의 응답에 `runtime: "7a"`와 `llm_gateway`가 함께 표시되는지 확인합니다. 서버 기본도 자동이면 모델이 같을 수 있으므로 정책 표시와 실행 요약의 실제 모델을 구분합니다. 모델 선택만 해제하려면 두 Gateway 설정만 비우고 API를 교체합니다. 이미 접수한 실행은 처음 선택을 유지합니다.
 
 #### 공용 서버에서 Android 시연 준비하기
 
