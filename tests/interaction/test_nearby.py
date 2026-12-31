@@ -320,6 +320,7 @@ def test_location_is_requested_once_and_leaves_no_trace(client, send, monkeypatc
     for shown in (timeless, str(model.calls), json.dumps(result)):
         assert "37.12" not in shown and "127.65" not in shown
     assert nearby.HERE_RULES in str(model.calls)
+    assert nearby.MAP_RULES in str(model.calls) and nearby.SHOW_RULES in str(model.calls)
 
 
 @pytest.mark.parametrize("declined", [True, False])
