@@ -94,7 +94,7 @@ class Found(BaseModel):
         return NearbyMap(center=self.center, places=tuple(places)) if places else None
 
 
-def _candidates(ranked: list[tuple[int, kakao_local.Place]]) -> list[MapPlace]:
+def _candidates(ranked: list[tuple[int | None, kakao_local.Place]]) -> list[MapPlace]:
     places = []
     for distance, place in ranked:
         try:
