@@ -1,5 +1,5 @@
 // Evaluated in Chromium. The worker keeps the handles and sends only the public view.
-(enhance, widgets, reading, line) => {
+(enhance, widgets, reading, line, open) => {
   const clean = s => (s || "").replace(/\s+/g, " ").trim().slice(0, 100);
   const visible = el => {
     if (!el) return false;
@@ -97,7 +97,20 @@
   const rank = (el, bottom, from) => moved && reading.pinned(el) ? PINNED
     : moved && bottom <= from ? ABOVE : results?.contains(el) ? RESULT : FLOW;
   const parts = [], shown = new Map();
-  for (const node of reading.texts()) {
+  // A table often names its season only in a select. Show the current choice, never the
+  // other options, and nothing from a form that asks for personal data.
+  const publicChoice = el => open && !el.multiple && visible(el) && !el.closest(reading.SKIP.replace("select,", "")) &&
+    // A site names a personal field in autocomplete, such as bday-year.
+    /^(?:|on|off)$/i.test(el.getAttribute("autocomplete") || "") && !PRIVATE.test(hints(el)) && !(el.form && [...own(el.form, "elements")].some(n =>
+      n.matches("input:is([type=password],[type=email],[type=tel])")));
+  for (const node of reading.texts(publicChoice)) {
+    if (node.localName === "select") {
+      const data = clean(node.selectedOptions[0]?.label), {top, bottom} = node.getBoundingClientRect();
+      if (!data) continue;
+      const part = {node, data:`[선택: ${data}]`, top, bottom, rank:rank(node, bottom, line - scrollY - reading.CONTEXT)};
+      part.order = parts.push(part);
+      continue;
+    }
     if (!/\S/.test(node.data ?? "")) continue;
     const el = reading.holder(node);
     if (!shown.has(el)) shown.set(el, visible(el));
@@ -110,7 +123,7 @@
   const taken = [];
   let size = 0, unread = null;
   for (const part of [...parts].sort((a,b) => a.rank-b.rank || a.top-b.top || a.order-b.order)) {
-    const text = part.node.data.slice(part.from, part.to).replace(/\s+/g, " ");
+    const text = (part.data ?? part.node.data.slice(part.from, part.to)).replace(/\s+/g, " ");
     if (size + text.length + 1 > 4800 && size) {
       if (part.rank < PINNED) unread = part;
       break;
@@ -204,8 +217,11 @@
     if (next.y <= line) next.y = line + innerHeight / 2;
     else {
       next.at = document.createRange();
-      next.at.setStart(unread.node, unread.from);
-      next.at.setEnd(unread.node, unread.to);
+      if (unread.data) next.at.selectNode(unread.node);
+      else {
+        next.at.setStart(unread.node, unread.from);
+        next.at.setEnd(unread.node, unread.to);
+      }
     }
   } else {
     const boxes = [...parts.filter(p => p.rank !== PINNED),

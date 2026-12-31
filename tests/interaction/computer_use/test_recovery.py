@@ -343,6 +343,20 @@ def test_an_app_that_shows_only_buttons_is_read_once_more_before_the_end():
     assert [a["action"] for a in actions] == ["open"]
 
 
+def test_an_earlier_page_reaches_the_answer_whole_until_the_result_is_long():
+    def lengths(*sizes):
+        evidence = Evidence()
+        for i, size in enumerate(sizes):
+            view = dict(page(controls=[], text=str(i) * size), url=f"{URL}{i}")
+            evidence.observe(view, "follow")
+        result, _ = evidence.result(None, lambda *_: None)
+        return [len(p["text"]) for p in json.loads(result)["pages"]]
+
+    assert lengths(1500, 2000) == [1500, 2000]
+    assert lengths(4000, 4000, 4000, 4000, 4000) == [900, 900, 2200, 4000, 4000]
+    assert lengths(*[1000] * 15) == [900] * 15
+
+
 def test_the_same_search_result_is_kept_once_and_ends_only_when_it_repeats():
     evidence = Evidence()
     home, typed = page(controls=[], text="홈"), page("editing", text="", controls=[])

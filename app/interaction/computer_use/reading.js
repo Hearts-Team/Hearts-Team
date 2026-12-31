@@ -9,10 +9,12 @@
   const holder = node => node.parentElement || node.getRootNode().host;
 
   // Text nodes and line breaks in document order, including open shadow roots.
-  const texts = () => {
+  // The page view also takes the selects that it may show.
+  const texts = (select = () => false) => {
     const out = [];
     const visit = node => {
       if (node.nodeType === Node.TEXT_NODE || node.localName === "br") out.push(node);
+      else if (node.localName === "select" && select(node)) out.push(node);
       else if (node.nodeType === Node.ELEMENT_NODE && !node.matches(SKIP)) {
         node.shadowRoot?.childNodes.forEach(visit);
         // Text directly inside a closed <details> still reports a box.

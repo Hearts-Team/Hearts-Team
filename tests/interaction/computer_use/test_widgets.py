@@ -315,6 +315,18 @@ def test_custom_calendar_and_dropdown():
 
 
 @chromium
+def test_the_current_choice_is_read_only_on_a_public_visit():
+    async def scenario():
+        html = "<h1>기록</h1><select><option>2025</option><option selected>2026</option></select>"
+        async with session({HOME: html}) as (_, view):
+            assert view["text"] == "기록 [선택: 2026]"
+        async with session({HOME: html}, public=False) as (_, view):
+            assert view["text"] == "기록"
+
+    asyncio.run(scenario())
+
+
+@chromium
 def test_overlay_focus_is_bound_to_query():
     async def scenario():
         html = (
