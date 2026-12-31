@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from weakref import WeakKeyDictionary
 
 from pydantic import BaseModel, Field, model_serializer, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from app.contracts import (
     AgentEvent,
@@ -47,6 +48,7 @@ from app.core.config import (
     MEMORY_ANSWER_MAX_TOKENS,
     BedrockConfigError,
     BedrockPreset,
+    GatewayPolicy,
     ModelRole,
     ModelRoutes,
     OpenAIConfigError,
@@ -229,6 +231,10 @@ class Lookup(BaseModel):
 
 
 class RunView(BaseModel):
+    # Playground 전용 응답이다. 같은 모델을 쓰는 개발자 API의 스키마에는 싣지 않는다.
+    llm_gateway: SkipJsonSchema[GatewayPolicy | None] = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     agent_loop: Literal["7c"] | None = Field(default=None, exclude_if=lambda v: v is None)
     venue_calendar: CalendarPlan | None = Field(default=None, exclude_if=lambda v: v is None)
     venue_follow_up: bool = Field(default=False, exclude_if=lambda v: not v)
@@ -540,6 +546,7 @@ class Run:
         mobile: MobileSession | None = None,
         learn: bool = True,
         read_loop: bool = False,
+        gateway_routes: ModelRoutes | None = None,
         files: Sequence[UUID] = (),
         file_revisions: dict[UUID, str] | None = None,
         previous: conversation.Exchange | None = None,
@@ -553,7 +560,7 @@ class Run:
         task = Task(task_id=uuid4(), scope=scope, source="user", goal=message)
         # 응답과 재조회가 모두 끊긴 시도는 모델 호출 전이다. 다시 써도 한 행만 남긴다.
         prior = storage.unconfirmed.get((scope, request_id)) if storage and request_id else None
-        run_id = prior[0] if prior else uuid4()
+        run_id = prior.run_id if prior else uuid4()
         self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
         self.read_loop = read_loop
         self.read_mail_notices = read_mail_notices
@@ -582,7 +589,7 @@ class Run:
         self.log_key_id = log_key_id
         self.usage_key_id = usage_key_id
         self.bedrock_preset = bedrock_preset() if mode == "bedrock" else None
-        self.routes = ModelRoutes.load(self.bedrock_preset or self.mode)
+        self.routes = gateway_routes or ModelRoutes.load(self.bedrock_preset or self.mode)
         self._launch()
 
     def _setup(
@@ -1117,6 +1124,7 @@ class Run:
                 unknown=bool(self.approval and self.approval.recovery_reason == "unknown_outcome"),
             )
         return RunView(
+            llm_gateway=self.routes.llm_gateway if self.routes else None,
             agent_loop="7c" if self.read_loop else None,
             mobile=self.mobile.grant if self.mobile else None,
             approval=self.approval if self.checks is None else None,
@@ -1271,7 +1279,9 @@ class Run:
                     if confirmed:
                         return
                     if confirmed is None and self.request_id is not None:
-                        self.storage.remember_unconfirmed(self.task.scope, self.request_id, self.id)
+                        self.storage.remember_unconfirmed(
+                            self.task.scope, self.request_id, self.id, self.routes.llm_gateway
+                        )
                 if self.trace:
                     self.trace.log.event("checkpoint", "failed", error_code="SAVE_FAILED")
                 raise

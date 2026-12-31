@@ -7,7 +7,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from fastapi import (
@@ -47,7 +47,7 @@ from app.contracts.mobile_use import (
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import StaleProblem
 from app.contracts.shopping import ShoppingAction, ShoppingTurn
-from app.core.config import ModelRoutes, default_mode
+from app.core.config import GatewayPolicy, ModelRoutes, default_mode, openai_api_key
 from app.core.key_usage import today
 from app.core.metrics import RETENTION_DAYS
 from app.core.metrics_report import MetricsReport, build
@@ -521,6 +521,33 @@ async def start_read(body: StartRead, request: Request) -> RunView:
     return await begin_run(StartRun(**body.model_dump()), request, learn=False, read_loop=True)
 
 
+class StartGateway(BaseModel):
+    """웹에서만 OpenAI 상위 모델의 선택 방식을 바꾼다."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    message: str = Field(min_length=1, max_length=4000)
+    mode: Literal["openai"]
+    request_id: UUID
+    llm_gateway: GatewayPolicy
+    agent_loop: Literal["7c"] | None = None
+    previous_run_id: UUID | None = None
+
+
+async def start_gateway(body: StartGateway, request: Request) -> RunView:
+    read_loop = body.agent_loop == "7c"
+    if read_loop and body.previous_run_id is not None:
+        raise HTTPException(422, "7c는 이전 대화를 이어갈 수 없습니다.")
+    start = StartRun(
+        message=body.message,
+        mode=body.mode,
+        request_id=body.request_id,
+        previous_run_id=body.previous_run_id,
+    )
+    return await begin_run(
+        start, request, learn=not read_loop, read_loop=read_loop, llm_gateway=body.llm_gateway
+    )
+
+
 async def _send_files(body: StartRun, request: Request) -> dict[UUID, str] | HTTPException:
     """첨부한 파일을 보낸 것으로 바꾼다. 실패는 돌려주기만 하고 먼저 접수한 실행이 있는지 호출자가 본다."""
     check_capacity()  # 실행하지 못할 요청의 파일을 오래 보관하지 않는다.
@@ -545,6 +572,7 @@ async def begin_run(
     *,
     learn: bool = True,
     read_loop: bool = False,
+    llm_gateway: GatewayPolicy | None = None,
     chat_round: UUID | None = None,
     chat_reply_hash: int | None = None,
 ) -> RunView:
@@ -575,6 +603,10 @@ async def begin_run(
         """같은 요청으로 이미 접수한 실행. 재전송은 실행 자리를 추가로 쓰지 않는다."""
         if body.request_id is None:
             return None
+        # 저장 응답과 직후 조회를 모두 잃으면 실행 객체가 없어도 첫 선택은 유지한다.
+        pending = request.state.storage.unconfirmed.get((request.state.scope, body.request_id))
+        if pending and pending.llm_gateway != llm_gateway:
+            raise HTTPException(409, "다른 요청에 사용한 request_id입니다.")
         for run in runs.values():
             if (
                 run.checks is not None
@@ -589,6 +621,7 @@ async def begin_run(
                 raise HTTPException(409, "현재 요청과 다른 실행입니다.")
             if (
                 run.read_loop != read_loop
+                or (run.routes.llm_gateway if run.routes else None) != llm_gateway
                 or (run.mobile is None) != (session is None)
                 or (
                     run.mobile is not None
@@ -623,6 +656,14 @@ async def begin_run(
         return await accepted_view(await get_run(request, run.id))
     # 위의 마지막 조회부터 등록까지 양보하지 않는다.
     storage = request.state.storage
+    gateway_routes = None
+    if llm_gateway is not None:
+        # 기존 실행을 찾은 뒤 새 접수에만 현재 설정을 적용한다. 실패해도 실행 자리를 쓰지 않는다.
+        try:
+            openai_api_key()
+            gateway_routes = ModelRoutes.load(body.mode, llm_gateway=llm_gateway)
+        except ValueError:
+            raise HTTPException(422, "OpenAI 키와 Gateway 역할별 모델 설정을 확인하세요.") from None
     if read_loop:
         if (request.state.scope, body.request_id) in storage.unconfirmed:
             raise HTTPException(409, "기존 실행의 접수 여부를 확인할 수 없습니다.")
@@ -681,6 +722,7 @@ async def begin_run(
         request_id=body.request_id,
         mobile=session,
         read_loop=read_loop,
+        gateway_routes=gateway_routes,
         log_key_id=getattr(request.state, "log_key_id", None),
         usage_key_id=getattr(request.state, "usage_key_id", None),
         learn=learn,

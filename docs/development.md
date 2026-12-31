@@ -1055,6 +1055,8 @@ Nginx는 CI/CD 배포 대상에서 제외되어 있습니다. 기존 설정으�
 
 Runtime, Memory, Browser Use, Proactivity는 [공통 Gateway](../app/core/gateway.py)를 사용합니다. 모델은 다음 행동을 제안하고 도구 실행과 승인·복구는 Runtime이 담당합니다. 메일 분류나 기억 추출을 위해 새 Agent를 띄우지 않습니다.
 
+[Playground의 LLM Gateway](interfaces.md#playground에서-llm-gateway-고르기)에서 새 OpenAI 실행의 메인 모델을 고를 수 있습니다. 서버 기본은 아래 설정을 따릅니다. Luna·Terra 고정과 자동 선택은 해당 실행에서만 각각 `HEARTS_MAIN_MODEL`을 `luna`·`openai`·`auto`로 설정한 것과 같습니다. 서버 환경, 다른 실행, 역할별 명시 설정, 공통 대기열과 비용 한도는 바꾸지 않습니다.
+
 | 고정 모델 모드의 호출 역할 | 역할 설정을 생략하면 |
 | --- | --- |
 | `agent` (도구 선택과 채팅 답변) | `HEARTS_MAIN_MODEL`로 지정합니다. 기본은 OpenAI Terra입니다. |
@@ -1076,7 +1078,7 @@ HEARTS_LLM_MODELS='{"memory_select":"luna","memory_extract":"luna"}'
 
 #### 자동 선택
 
-서버 `.env`에 `HEARTS_MAIN_MODEL=auto`를 지정하고 API를 다시 시작하세요. OpenAI에서 두 모델 모두 호출할 수 있어야 합니다. API의 `mode`는 기존 `openai`를 사용합니다. `bedrock`과 `mock`에는 이 정책을 적용하지 않습니다. 이전 설정으로 되돌리려면 `HEARTS_MAIN_MODEL`을 원래 값으로 돌리고 재시작하세요. 대기 중인 실행은 처음 저장한 정책을 유지합니다.
+서버 기본값을 자동으로 바꾸려면 `.env`에 `HEARTS_MAIN_MODEL=auto`를 지정하고 API를 다시 시작하세요. OpenAI에서 두 모델 모두 호출할 수 있어야 합니다. API의 `mode`는 기존 `openai`를 사용합니다. `bedrock`과 `mock`에는 이 정책을 적용하지 않습니다. 이전 설정으로 되돌리려면 `HEARTS_MAIN_MODEL`을 원래 값으로 돌리고 재시작하세요. 대기 중인 실행은 처음 저장한 정책을 유지합니다.
 
 [판단 기준](../app/runtime/routing.py)은 사용자 요청의 표현과 현재 실행 상태를 사용합니다. 별도의 분류 요청은 보내지 않습니다. 표현에 따른 분류에는 오차가 있을 수 있으며 모델이 실제로 제안한 도구와 인자는 기존 Runtime이 검증합니다.
 

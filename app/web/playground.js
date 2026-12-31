@@ -3,6 +3,7 @@ const form = $("form");
 const base = location.pathname === "/admin/" ? "/admin" : "";
 const input = $("#question");
 const mode = $("#mode");
+const llmGateway = $("#llmGateway");
 const readLoop = $("#readLoop");
 const defaultLoop = $("#defaultLoop");
 const sseTransport = $("#sseTransport");
@@ -104,6 +105,11 @@ function showHint(error = "") {
 
 function updateControls() {
   mode.disabled = busy;
+  const gatewayReady = mode.value === "openai" && !!config?.openai_model;
+  llmGateway.disabled = busy || phoneActive || !gatewayReady;
+  if (!gatewayReady && !busy) llmGateway.value = "";
+  llmGateway.options[0].textContent = mode.value !== "openai" ? "OpenAI 전용" :
+    gatewayReady ? "서버 기본" : "OpenAI 설정 필요";
   defaultLoop.disabled = readLoop.disabled = busy || phoneActive;
   sseTransport.disabled = wsTransport.disabled = busy || phoneActive;
   $("#phone").hidden = readLoop.checked || !config?.phone_enabled;
@@ -1238,7 +1244,9 @@ function subscribe(run) {
 
 function selectedModel() {
   if (mode.value !== "openai") return config?.bedrock_model;
-  return config?.openai_auto && config.openai_model ? "Luna · Terra 자동 선택" : config?.openai_model;
+  if (!config?.openai_model) return;
+  if (llmGateway.value) return "상위 모델 · " + llmGateway.selectedOptions[0].text;
+  return config.openai_auto ? "Luna · Terra 자동 선택" : config.openai_model;
 }
 
 function modelHint() {
@@ -1250,12 +1258,17 @@ function modelHint() {
     return openai ? "위의 'OpenAI 키 입력'을 눌러 키를 넣으세요."
       : ".env에서 BEDROCK_PROJECT_ID와 모델 설정을 확인하고 서버를 다시 시작하세요.";
   }
+  let gateway = "";
+  if (openai && llmGateway.value) {
+    gateway = llmGateway.value === "auto" ? "역할에 따라 상위 모델을 자동 선택합니다. "
+      : "상위 모델을 고정합니다. 역할별 서버 설정은 유지합니다. ";
+  }
   if (readLoop.checked) {
-    return "질문을 " + provider + "에 전송하며 요금이 발생합니다. 개인 정보와 비공개 링크는 입력하지 마세요.";
+    return gateway + "질문을 " + provider + "에 전송하며 요금이 발생합니다. 개인 정보와 비공개 링크는 입력하지 마세요.";
   }
   const memory = config.memory_enabled ? "기억을 다음 대화에도 씁니다. '잊어 줘'라고 하면 지웁니다. " : "";
   const browser = config.browser ? "브라우저 판단에는 AWS를 사용합니다. " : "";
-  return memory + "질문과 도구 결과" + (config.memory_enabled ? ", 기억이 " : "가 ") + provider +
+  return gateway + memory + "질문과 도구 결과" + (config.memory_enabled ? ", 기억이 " : "가 ") + provider +
     "에 전송되며 요금이 발생합니다. " + browser + "개인 정보와 비공개 링크는 입력하지 마세요.";
 }
 
@@ -1296,6 +1309,16 @@ function attachRun(run, state) {
   else subscribe(run);
 }
 
+// HTTP 개발 환경에서도 Gateway 요청에는 재접수를 구분할 UUID가 필요하다.
+function gatewayRequestId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
 async function start(message) {
   if (!message || busy || phoneActive) return;
   if (mode.value !== "mock" && !selectedModel()) {
@@ -1304,13 +1327,18 @@ async function start(message) {
   }
   // 접수 응답이 끊긴 뒤 사용자가 같은 요청을 다시 보낼 때만 ID를 유지한다.
   const retry = current?.retryStart;
+  const gateway = (mode.value === "openai" && llmGateway.value) || undefined;
   const body = retry?.message === message && retry.mode === mode.value && current.read === readLoop.checked
+    && retry.llm_gateway === gateway
     ? retry : {
-      message, mode:mode.value, request_id:crypto.randomUUID?.(), previous_run_id:readLoop.checked ? undefined : answered,
+      message, mode:mode.value, request_id:gateway ? gatewayRequestId() : crypto.randomUUID?.(),
+      previous_run_id:readLoop.checked ? undefined : answered,
+      llm_gateway:gateway, agent_loop:gateway && readLoop.checked ? "7c" : undefined,
     };
   const run = beginRun(message);
   try {
-    const data = await api(run.read ? "/runs/read" : "/runs", {
+    const path = gateway ? "/runs/gateway" : run.read ? "/runs/read" : "/runs";
+    const data = await api(path, {
       method:"POST", headers:{"Content-Type":"application/json"},
       body:JSON.stringify(body),
     });
@@ -1318,7 +1346,7 @@ async function start(message) {
   } catch (err) {
     if (!run.id && body.request_id && (!err.status || err.status >= 500)) {
       run.retryStart = body;
-      finish(run, {status:"failed", message:"접수 여부를 확인하지 못했습니다. 같은 모델로 같은 내용을 다시 보내면 기존 실행 기록을 먼저 확인합니다."});
+      finish(run, {status:"failed", message:"접수 여부를 확인하지 못했습니다. 모델과 실행 설정을 유지하고 같은 내용을 다시 보내면 기존 실행 기록을 먼저 확인합니다."});
       return;
     }
     finish(run, {status:"failed", message:err.message});
@@ -1358,7 +1386,7 @@ input.onkeydown = event => {
 for (const button of document.querySelectorAll(".prompts button")) {
   button.onclick = () => start(button.textContent.trim());
 }
-mode.onchange = () => { showHint(); updateControls(); };
+mode.onchange = llmGateway.onchange = () => { updateControls(); showHint(); };
 sseTransport.onchange = wsTransport.onchange = () => { transportNotice.textContent = ""; };
 defaultLoop.onchange = readLoop.onchange = () => {
   answered = undefined;
@@ -2458,6 +2486,7 @@ async function restoreRun(id) {
   }
   if (busy || phoneActive) return;
   mode.value = state.mode;
+  llmGateway.value = state.llm_gateway ?? "";
   (state.agent_loop === "7c" ? readLoop : defaultLoop).checked = true;
   // 새로고침 전에 끝난 실행은 기존처럼 구독하지 않고 결과와 진행 중인 통화를 바로 복구한다.
   if (activeStatuses.includes(state.status) && storedId(savedRun) === id && storedId(savedTransport) === "7b") {
