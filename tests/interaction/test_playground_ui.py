@@ -2112,8 +2112,16 @@ def test_new_gmail_is_listed_as_plain_text(playground):
             ],
         ),
     )
+    corrected = [
+        mail | {"judgment": dict(status="notify", steps=[], **notice)}
+        for notice in (
+            dict(message="C홀로 정정됐어요.", notice_id="new", replaces=["old"]),
+            dict(message="B홀로 바뀌었어요.", notice_id="old", replaces=[]),
+        )
+    ]
     replies = [
         dict(json=dict(status="watching", mails=[mail])),
+        dict(json=dict(status="watching", mails=corrected)),
         dict(json=dict(status="not_connected", mails=[])),
         dict(status=503, json={"detail": "조회 실패"}),
     ]
@@ -2140,6 +2148,10 @@ def test_new_gmail_is_listed_as_plain_text(playground):
     expect(panel.locator("img")).to_have_count(0)
     assert panel.evaluate("element => element.scrollWidth <= element.clientWidth")
     refresh = panel.get_by_role("button", name="새로 고침")
+    refresh.click()
+    expect(panel.locator(".usage-item")).to_contain_text(
+        ["알림 필요 · C홀로 정정됐어요.", "새 알림으로 바뀜 · B홀로 바뀌었어요."]
+    )
     refresh.click()
     expect(panel).to_contain_text("연결한 Gmail이 없습니다")
     expect(panel.locator(".usage-item")).to_have_count(0)

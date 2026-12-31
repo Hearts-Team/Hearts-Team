@@ -39,8 +39,8 @@ class BookingOutbox:
         self.senders = senders
         self.current: Callable[[Scope, UUID], Awaitable[bool]] | None = None
         self.pending_views = None
-        # 메일 알림의 문구. 서버 메모리에만 있어 재시작하거나 연결을 끊으면 없다.
-        self.mail_notice: Callable[[Scope, UUID], str | None] | None = None
+        # 메일 알림의 내용. 서버 메모리에만 있어 재시작하거나 연결을 끊으면 없다. 새 알림이 대신해도 없다.
+        self.mail_notice: Callable[[Scope, UUID], object | None] | None = None
         self.changed = asyncio.Event()
         # 설정이 잘못된 플랫폼을 다시 시도할 시각. 키를 고치고 서버를 켜면 바로 보내도록 저장하지 않는다.
         self._paused: dict[str, float] = {}

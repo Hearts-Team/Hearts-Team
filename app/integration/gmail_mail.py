@@ -19,7 +19,7 @@ import re
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
@@ -29,7 +29,7 @@ import jwt
 import sqlalchemy as sa
 from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, JsonValue, PrivateAttr
+from pydantic import BaseModel, Field, JsonValue, PrivateAttr
 
 from app.contracts import AgentEventType, ClarificationPreview, Event, Scope, ToolOutcome
 
@@ -111,6 +111,8 @@ class MailJudgment(BaseModel):
     steps: list[MailStep] = []
     # 사용자에게 알리기로 했을 때만 있다. 앱은 푸시로 받은 이 번호로 문구를 조회한다.
     notice_id: UUID | None = None
+    # 이 알림이 대신하는 이전 알림. 앱은 새 알림을 띄우고 휴대폰에 남은 이 알림들을 지운다.
+    replaces: list[UUID] = []
 
 
 class RecentMail(BaseModel):
@@ -138,8 +140,19 @@ class RecentMail(BaseModel):
         self.judgment = None
 
 
+def standing(mails: Iterable[RecentMail]) -> list[RecentMail]:
+    """알리기로 한 메일 중 뒤에 온 메일이 대신하지 않은 것."""
+    told = [mail for mail in mails if mail.judgment and mail.judgment.notice_id]
+    replaced = {notice for mail in told for notice in mail.judgment.replaces}
+    return [mail for mail in told if mail.judgment.notice_id not in replaced]
+
+
 class MailNotice(BaseModel):
     message: str
+    replaces: list[UUID] = Field(
+        default=[],
+        description="이 알림이 대신하는 이전 알림의 notice_id. 화면에 남아 있으면 지웁니다.",
+    )
 
 
 class RecentMails(BaseModel):
@@ -388,12 +401,16 @@ class GmailMail:
                     # 위치를 이미 옮겼다. 판단 실패로 Google에 재전송을 요청하지 않는다.
                     logger.warning("gmail_hook_failed reason=%s", type(error).__name__)
 
-    def notice(self, scope: Scope, notice_id: UUID) -> str | None:
-        """알리기로 한 문구. 연결을 끊었거나 메일이 목록에서 밀려났으면 없다."""
+    def standing(self, scope: Scope) -> list[RecentMail]:
         with self._lock:
-            for mail in self._recent.get(_owner(scope), ()):
-                if mail.judgment and mail.judgment.notice_id == notice_id:
-                    return mail.judgment.message
+            return standing(self._recent.get(_owner(scope), ()))
+
+    def notice(self, scope: Scope, notice_id: UUID) -> MailNotice | None:
+        """알릴 내용. 연결을 끊었거나 메일이 목록에서 밀려났거나 새 알림이 대신하면 없다."""
+        for mail in self.standing(scope):
+            judgment = mail.judgment
+            if judgment and judgment.notice_id == notice_id:
+                return MailNotice(message=judgment.message, replaces=judgment.replaces)
         return None
 
     def recent(self, scope: Scope) -> RecentMails:
@@ -469,10 +486,10 @@ router = APIRouter(prefix="/runs/mail-notices", tags=["외부 계정 연결"])
 )
 def notice(request: Request, notice_id: UUID) -> MailNotice:
     mail: GmailMail | None = request.app.state.gmail_mail
-    message = mail.notice(request.state.scope, notice_id) if mail else None
-    if message is None:
+    found = mail.notice(request.state.scope, notice_id) if mail else None
+    if found is None:
         raise HTTPException(404, "알림을 찾을 수 없습니다.")
-    return MailNotice(message=message)
+    return found
 
 
 def install_recent(app: FastAPI) -> None:

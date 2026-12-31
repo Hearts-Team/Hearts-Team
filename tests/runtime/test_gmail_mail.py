@@ -7,6 +7,7 @@ import logging
 import threading
 import time
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -19,7 +20,7 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage
 
 from app import deploy_check
-from app.contracts import DeviceRegistration
+from app.contracts import DeviceRegistration, Event
 from app.contracts.agenda import AgendaEntry
 from app.core import gateway
 from app.integration import gmail_connection, gmail_mail
@@ -30,6 +31,7 @@ from app.interaction import booking
 from app.interaction.booking_outbox import BookingOutbox
 from app.playground import scope_for
 from app.proactivity.booking_store import BookingStore
+from app.proactivity.mail_run import told_before
 from app.proactivity.store import metadata
 from tests.integration.test_connections import FakeKms, error
 
@@ -397,7 +399,10 @@ def test_worthwhile_mail_reaches_only_its_owners_android_phone_once(phone, trial
     # Google에는 번호만 가고 문구는 본인 키로만 읽는다.
     assert "발표" not in push.model_dump_json()
     path = f"/api/runs/mail-notices/{push.reference_id}"
-    assert client.get(path, headers=me).json() == {"message": "회의가 발표와 겹쳐요."}
+    assert client.get(path, headers=me).json() == {
+        "message": "회의가 발표와 겹쳐요.",
+        "replaces": [],
+    }
     other = {"X-API-Key": issue(client, "dev2")["api_key"]}
     assert client.get(path, headers=other).status_code == 404
 
@@ -410,6 +415,115 @@ def test_worthwhile_mail_reaches_only_its_owners_android_phone_once(phone, trial
 
     assert client.delete(CONNECT, headers=me).status_code == 200
     assert client.get(path, headers=me).status_code == 404
+
+
+def test_correction_replaces_the_earlier_notice(phone, trial, google):
+    client, me, model = trial
+    model.responses = [
+        AIMessage(content="장소가 B홀로 바뀌었어요."),
+        choose("replace_notice", number=1),
+        AIMessage(content="장소가 C홀로 정정됐어요."),
+        choose("replace_notice", number=1),
+        AIMessage(content="장소가 다시 A홀이에요."),
+    ]
+    connect(client, me)
+    notices = []
+    for count, subject in enumerate(("변경", "정정", "재정정"), 1):
+        google.deliver(f"{subject} {MARK}")
+        assert signal(client, google.latest) == 204
+        pushed(phone, count)
+        notices.append(judged(client, me)["notice_id"])
+
+    assert len(set(notices)) == 3
+    assert "이미 보낸 알림" not in str(model.seen[0])
+    assert "장소가 B홀로 바뀌었어요." in str(model.seen[1])
+    # 세 번째 메일에는 남아 있는 알림만 보여 준다.
+    assert "장소가 C홀로 정정됐어요." in str(model.seen[3])
+    assert "B홀" not in str(model.seen[3])
+
+    def read(notice):
+        return client.get(f"/api/runs/mail-notices/{notice}", headers=me)
+
+    assert [read(notice).status_code for notice in notices] == [404, 404, 200]
+    assert read(notices[2]).json() == {
+        "message": "장소가 다시 A홀이에요.",
+        "replaces": notices[:2],
+    }
+
+
+def test_replaced_notice_that_was_not_sent_yet_is_dropped(phone, trial, google):
+    client, me, model = trial
+    model.responses = [
+        AIMessage(content="장소가 B홀로 바뀌었어요."),
+        choose("replace_notice", number=1),
+        AIMessage(content="장소가 C홀로 정정됐어요."),
+    ]
+    phone.outbox.senders = {}
+    connect(client, me)
+    # 두 통이 신호 하나로 함께 와도 온 순서대로 판단한다.
+    google.deliver(f"변경 {MARK}")
+    google.deliver(f"정정 {MARK}")
+    assert signal(client, google.latest) == 204
+    latest = judged(client, me)["notice_id"]
+    deadline = time.monotonic() + 5
+    while len(waiting := phone.outbox.store.unsent_pushes()) < 2:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    sendable = {
+        str(item.push.reference_id): asyncio.run(phone.outbox._deliverable(item))
+        for item in waiting
+    }
+    assert sendable.pop(latest) is True
+    assert list(sendable.values()) == [False]
+
+
+@pytest.mark.parametrize(
+    ("answers", "left"),
+    [
+        # 고르고도 알리지 않기로 하면 옛 알림을 지우지 않는다.
+        ([choose("replace_notice", number=1), AIMessage(content="알리지 않음: 같은 내용")], 1),
+        ([choose("replace_notice", number=2), AIMessage(content="새 소식이에요.")], 2),
+        ([AIMessage(content="다른 일이에요.")], 2),
+    ],
+)
+def test_earlier_notice_stays_unless_it_is_replaced(trial, google, answers, left):
+    client, me, model = trial
+    model.responses = [AIMessage(content="장소가 B홀로 바뀌었어요."), *answers]
+    connect(client, me)
+    for subject in ("변경", "다음"):
+        google.deliver(f"{subject} {MARK}")
+        assert signal(client, google.latest) == 204
+        judged(client, me)
+    mails = web(client, me)["mails"]
+    assert mails[0]["judgment"]["replaces"] == []
+    assert len([m for m in mails if m["judgment"]["notice_id"]]) == left
+
+
+def test_only_the_same_address_can_replace_a_notice():
+    scope = scope_for("api", "dev1")
+    judgment = gmail_mail.MailJudgment(status="notify", message="B홀", notice_id=uuid4())
+    now = datetime.now(UTC)
+    told = gmail_mail.RecentMail(
+        subject="변경", sender="운영팀 <Staff@meetup.example>", received_at=now, judgment=judgment
+    )
+
+    def before(sender):
+        event = Event(
+            event_id=uuid4(),
+            scope=scope,
+            source="gmail",
+            event_type="message_added",
+            resource_id="next",
+            revision="1",
+            occurred_at=now,
+            payload={"subject": "정정", "from": sender},
+        )
+        return told_before(event, [told])
+
+    assert [t.message for t in before("다른 이름 <staff@meetup.example>")] == ["B홀"]
+    assert before("운영팀 <staff@other.example>") == []
+    assert before('"staff@meetup.example" <ad@other.example>') == []
+    assert before("") == []
 
 
 def test_notice_is_not_sent_after_the_mail_is_forgotten(phone, trial, google):

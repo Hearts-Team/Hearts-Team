@@ -1973,9 +1973,10 @@ function openMetrics() {
   tabs.children[1].click();
 }
 
-function showMailJudgment(item, judgment) {
+function showMailJudgment(item, judgment, replaced) {
   const states = {running:"판단 중", notify:"알림 필요", quiet:"알리지 않음", question:"추가 질문", failed:"판단 실패"};
-  append(item, "p", [states[judgment.status], judgment.message].filter(Boolean).join(" · "));
+  const state = replaced.has(judgment.notice_id) ? "새 알림으로 바뀜" : states[judgment.status];
+  append(item, "p", [state, judgment.message].filter(Boolean).join(" · "));
   const details = append(item, "details", "");
   append(details, "summary", `판단 과정 (${judgment.steps.length}단계)`);
   const list = append(details, "ol", "");
@@ -2025,12 +2026,13 @@ function openGmail() {
       const data = await api("/runs/gmail");
       body.replaceChildren();
       append(body, "p", states[data.status]);
+      const replaced = new Set(data.mails.flatMap((mail) => mail.judgment?.replaces ?? []));
       for (const mail of data.mails) {
         const item = append(body, "div", "", "usage-item");
         append(item, "strong", mail.subject || "(제목 없음)");
         append(item, "small", mail.sender);
         append(item, "small", new Date(mail.received_at).toLocaleString("ko-KR", {dateStyle:"medium", timeStyle:"medium"}) + " 도착");
-        if (mail.judgment) showMailJudgment(item, mail.judgment);
+        if (mail.judgment) showMailJudgment(item, mail.judgment, replaced);
       }
       append(body, "small", "최근 20건과 시험 메일의 판단 과정(조회한 본문·일정 포함)은 서버 메모리에만 둡니다. 연결을 끊거나 다시 연결하면 지워지고 서버를 다시 시작해도 비워집니다.");
     } catch (err) {
