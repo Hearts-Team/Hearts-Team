@@ -87,6 +87,7 @@ from app.runtime.router import (
     router,
     start_gateway,
     start_read,
+    start_tools,
 )
 from app.websocket_v1 import PROTOCOL
 from app.websocket_v1.playground import follow_run, timeline
@@ -107,6 +108,7 @@ class Config(ServerConfig):
 
 class WebConfig(Config):
     team_usage: bool
+    read_tools: dict[str, bool]
 
 
 def shared_access() -> Callable[[HTTPConnection, bool], bool]:
@@ -225,6 +227,7 @@ def install_playground(
             "/api/answer-reports",
             "/api/account",
             "/runs/read",
+            "/runs/tools",
             "/runs/gateway",
             "/runs/status",
             "/api/runs/status",
@@ -456,6 +459,10 @@ def install_playground(
             "web_session": request.state.web_session,
             "developer_keys": request.state.can_manage_keys,
             "team_usage": request.state.can_view_team_usage,
+            "read_tools": {
+                "browser": transport.enabled() and request.state.scope.account_id is None,
+                "calendar": isinstance(request.state.storage.store, RuntimeStore),
+            },
             "default_mode": default_mode(),
             "openai_auto": automatic_routing(),
             "openai_model": openai_model_id() if os.getenv("OPENAI_API_KEY", "").strip() else None,
@@ -564,6 +571,7 @@ def install_playground(
     routes = APIRouter(lifespan=playground_lifespan)
     routes.get("/config", response_model=WebConfig, tags=["설정"], summary="서버 설정 조회")(config)
     routes.post("/runs/read", status_code=202, include_in_schema=False)(start_read)
+    routes.post("/runs/tools", status_code=202, include_in_schema=False)(start_tools)
     routes.post("/runs/gateway", status_code=202, include_in_schema=False)(start_gateway)
     routes.get("/runs/{run_id}/timeline", include_in_schema=False)(timeline)
 

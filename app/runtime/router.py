@@ -46,7 +46,14 @@ from app.contracts.mobile_use import (
 from app.contracts.operations import ResourceReadError
 from app.contracts.proactivity import StaleProblem
 from app.contracts.shopping import ShoppingAction, ShoppingTurn
-from app.core.config import GatewayPolicy, ModelRoutes, default_mode, openai_api_key
+from app.core.config import (
+    BedrockConfig,
+    GatewayPolicy,
+    ModelRoutes,
+    bedrock_preset,
+    default_mode,
+    openai_api_key,
+)
 from app.core.key_usage import today
 from app.core.metrics import RETENTION_DAYS
 from app.core.metrics_report import MetricsReport, build
@@ -511,6 +518,27 @@ async def start_read(body: StartRead, request: Request) -> RunView:
     return await begin_run(StartRun(**body.model_dump()), request, learn=False, read_loop=True)
 
 
+class StartTools(StartRead):
+    """공개 문서와 본인 일정 전용. 가상 조회는 기존 요청으로만 받는다."""
+
+    mode: Literal["openai", "bedrock"]
+    agent_loop: Literal["7c-tools"]
+    llm_gateway: GatewayPolicy | None = None
+
+
+async def start_tools(body: StartTools, request: Request) -> RunView:
+    if body.llm_gateway is not None and body.mode != "openai":
+        raise HTTPException(422, "Gateway 선택에는 OpenAI가 필요합니다.")
+    return await begin_run(
+        StartRun(message=body.message, mode=body.mode, request_id=body.request_id),
+        request,
+        learn=False,
+        read_loop=True,
+        real_tools=True,
+        llm_gateway=body.llm_gateway,
+    )
+
+
 class StartGateway(BaseModel):
     """웹에서만 OpenAI 상위 모델의 선택 방식을 바꾼다."""
 
@@ -564,6 +592,7 @@ async def begin_run(
     *,
     learn: bool = True,
     read_loop: bool = False,
+    real_tools: bool = False,
     llm_gateway: GatewayPolicy | None = None,
     chat_round: UUID | None = None,
     chat_reply_hash: int | None = None,
@@ -617,6 +646,7 @@ async def begin_run(
                 raise HTTPException(409, "현재 요청과 다른 실행입니다.")
             if (
                 run.read_loop != read_loop
+                or (run.tool_read is not None) != real_tools
                 or (run.routes.llm_gateway if run.routes else None) != llm_gateway
                 or (run.mobile is None) != (session is None)
                 or (
@@ -668,9 +698,31 @@ async def begin_run(
                     422, "OpenAI 키와 혼합 정책의 모델·비용 원장 설정을 확인하세요."
                 ) from None
             raise HTTPException(422, "OpenAI 키와 Gateway 역할별 모델 설정을 확인하세요.") from None
+    tool_read = None
     if read_loop:
         if (request.state.scope, body.request_id) in storage.unconfirmed:
             raise HTTPException(409, "기존 실행의 접수 여부를 확인할 수 없습니다.")
+        if real_tools:
+            from .playground_read import PlaygroundRead
+
+            # 본인 일정은 원 저장소에서 읽되 실행 기록은 다른 7c와 같이 분리한다.
+            try:
+                tool_read = PlaygroundRead(request.state.scope, body.message, storage)
+            except LookupError:
+                raise HTTPException(503, "공개 브라우저나 일정 저장소가 필요합니다.") from None
+            except (ValueError, OverflowError):
+                raise HTTPException(
+                    422,
+                    "공개 HTTPS 문서의 제목·설치 명령 또는 날짜를 지정한 내 일정만 조회할 수 있습니다.",
+                ) from None
+            if llm_gateway is None:
+                try:
+                    if body.mode == "openai":
+                        openai_api_key()
+                    else:
+                        BedrockConfig.from_env(preset=bedrock_preset())
+                except ValueError:
+                    raise HTTPException(422, "선택한 모델의 서버 설정을 확인하세요.") from None
         # 조회 세션은 현재 프로세스에서만 유효하다. 재기동 때 일반 그래프로
         # 복원하지 않도록 실행 기록만 분리하고 할당량과 사용량 원장은 공유한다.
         local = memory_storage()
@@ -726,6 +778,7 @@ async def begin_run(
         request_id=body.request_id,
         mobile=session,
         read_loop=read_loop,
+        tool_read=tool_read,
         gateway_routes=gateway_routes,
         log_key_id=getattr(request.state, "log_key_id", None),
         usage_key_id=getattr(request.state, "usage_key_id", None),

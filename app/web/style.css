@@ -83,10 +83,11 @@ footer { padding:14px 0 22px; text-align:center }
 .loop-options input:focus-visible + span { outline:3px solid #ffbec7 }
 .loop-options input:disabled { cursor:default }
 .loop-options input:disabled:not(:checked) + span { opacity:.52 }
-#readLoop:checked + span,#wsTransport:checked + span { color:#b7233a }
+#readLoop:checked + span,#toolsLoop:checked + span,#wsTransport:checked + span { color:#b7233a }
 #transportNotice:not(:empty) { margin-bottom:8px; font-size:13px; color:#884109; text-align:left }
 .answer.read-loop::before { content:"Hearts · 7c · 가상 조회" }
-#chat:has(#readLoop:checked) #hint { line-height:1.45 }
+.answer.tools-loop::before { content:"Hearts · 7c · 실제 조회" }
+#chat:has(#readLoop:checked,#toolsLoop:checked) #hint { line-height:1.45 }
 @media (max-height:790px) {
   .run-options { margin-bottom:6px }
   .loop-options span { height:27px }
@@ -232,6 +233,7 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#eef1f6; border-r
   header h1 { display:none }
   .loop-bar { width:100%; justify-content:space-between }
   .loop-options,.gateway-picker { width:64% }
+  .loop-options:has(#toolsLoop) { width:auto; min-width:64% }
   .loop-options label { flex:1 0 auto }
   .loop-options span { justify-content:center; padding:0 6px }
   /* 키 버튼이 보이면 모델 이름을 빼고 새 대화는 아이콘만 남긴다. */
@@ -241,6 +243,8 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#eef1f6; border-r
 }
 @media (max-width:380px) {
   header { gap:8px }
+  .loop-bar:has(#toolsLoop) { font-size:12px; gap:4px }
+  .loop-options:has(#toolsLoop) span { padding-inline:4px }
   .prompts { width:94% }
   #modeNote { display:none }
   h1 { font-size:12px }

@@ -141,6 +141,7 @@ from .venue_tools import RULES as VENUE_RULES
 if TYPE_CHECKING:
     from .check_decision import DecisionSubmission
     from .check_requests import CheckInputs, CheckRequests
+    from .playground_read import PlaygroundRead
 
 logger = logging.getLogger(__name__)
 MAX_ACTIVE = 8
@@ -234,7 +235,9 @@ class RunView(BaseModel):
     llm_gateway: SkipJsonSchema[GatewayPolicy | None] = Field(
         default=None, exclude_if=lambda v: v is None
     )
-    agent_loop: Literal["7c"] | None = Field(default=None, exclude_if=lambda v: v is None)
+    agent_loop: Literal["7c"] | SkipJsonSchema[Literal["7c-tools"]] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     venue_calendar: CalendarPlan | None = Field(default=None, exclude_if=lambda v: v is None)
     venue_follow_up: bool = Field(default=False, exclude_if=lambda v: not v)
     run_id: UUID
@@ -545,6 +548,7 @@ class Run:
         mobile: MobileSession | None = None,
         learn: bool = True,
         read_loop: bool = False,
+        tool_read: "PlaygroundRead | None" = None,
         gateway_routes: ModelRoutes | None = None,
         files: Sequence[UUID] = (),
         file_revisions: dict[UUID, str] | None = None,
@@ -555,12 +559,17 @@ class Run:
         previous_visit: tuple[UUID, str] | None = None,
         chat_round: UUID | None = None,
     ):
-        task = Task(task_id=uuid4(), scope=scope, source="user", goal=message)
+        task = (
+            tool_read.task
+            if tool_read
+            else Task(task_id=uuid4(), scope=scope, source="user", goal=message)
+        )
         # 응답과 재조회가 모두 끊긴 시도는 모델 호출 전이다. 다시 써도 한 행만 남긴다.
         prior = storage.unconfirmed.get((scope, request_id)) if storage and request_id else None
         run_id = prior.run_id if prior else uuid4()
         self._setup(run_id, task, mode, voice_character if voice else None, phone, storage)
         self.read_loop = read_loop
+        self.tool_read = tool_read
         self.request_id = request_id
         self.files = list(files)
         self.file_revisions = dict(file_revisions or {})
@@ -573,7 +582,7 @@ class Run:
         if chat_round:
             self.venues = VenueTools(round_id=chat_round, chat_only=True)
             self._sealed = chat_preferences.has_preference_block(message)
-        self.received_at = conversation.now()
+        self.received_at = tool_read.received_at if tool_read else conversation.now()
         if not learn:
             # 서버가 쓴 문장을 사용자의 말로 기억하지 않는다. 기억을 골라 쓰는 일은 그대로 한다.
             self.memory_note = ""
@@ -599,6 +608,7 @@ class Run:
         storage: Storage | None,
     ) -> None:
         self.read_loop = False
+        self.tool_read: PlaygroundRead | None = None
         self._pending_read = None
         self.mobile: MobileSession | None = None
         self.check: CheckState | None = None
@@ -1120,7 +1130,7 @@ class Run:
             )
         return RunView(
             llm_gateway=self.routes.llm_gateway if self.routes else None,
-            agent_loop="7c" if self.read_loop else None,
+            agent_loop="7c-tools" if self.tool_read else "7c" if self.read_loop else None,
             mobile=self.mobile.grant if self.mobile else None,
             approval=self.approval if self.checks is None else None,
             booking_approval=current.approval if current else None,
@@ -2047,9 +2057,19 @@ class Run:
             self.answer = None
         else:
             model = None if self.mode == "mock" else await self._model()
-            report = await read_schedule(
-                self.task, model=model, trace=self.trace, routes=self.routes, lookup=self._lookup
-            )
+            if self.tool_read:
+                self.previews.register(list(self.tool_read.catalog.tools))
+                report = await self.tool_read.run(
+                    model, self.trace, self.routes, self._browser_progress
+                )
+            else:
+                report = await read_schedule(
+                    self.task,
+                    model=model,
+                    trace=self.trace,
+                    routes=self.routes,
+                    lookup=self._lookup,
+                )
         self.trace.raise_if_stopped()
         if report.pending:
             self._pending_read = report.pending

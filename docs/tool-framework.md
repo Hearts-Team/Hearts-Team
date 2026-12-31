@@ -48,7 +48,7 @@ reason ←─────────────── 도구별 ToolMessage �
 
 ### 개발용 조회 그래프
 
-[Playground의 7c 선택](interfaces.md#playground에서-agent-loop-고르기)은 등록한 가상 일정 조회를 `run_read_request`로 실행합니다. “화요일 일정과 그 장소의 날씨를 확인하고 흐리면 근처 카페도 찾아줘”로 선행 결과와 조건 분기를, “일정 알려줘”로 추가 질문을 확인할 수 있습니다. 아래 공개 문서·본인 일정 등의 별도 Python 등록 예시는 이 화면의 도구에 포함하지 않습니다.
+[Playground의 7c 선택](interfaces.md#playground에서-agent-loop-고르기)은 등록한 가상 일정 조회를 `run_read_request`로 실행합니다. “화요일 일정과 그 장소의 날씨를 확인하고 흐리면 근처 카페도 찾아줘”로 선행 결과와 조건 분기를, “일정 알려줘”로 추가 질문을 확인할 수 있습니다. **7c · 실제 조회**를 선택하면 [웹 등록부](../app/runtime/playground_read.py)가 아래 공개 문서와 본인 일정 중 요청에 명시한 항목을 등록합니다. 기존 `Run`의 실행 추적과 비용 대상을 유지하며 같은 `run_read_request`에 전달합니다. [웹 경로 테스트](../tests/runtime/test_playground_tools.py)에서 실행 범위와 도구 호출을 확인합니다.
 
 오프라인 예시는 `uv run --locked python -m app.runtime.demo --read-loop "월요일 일정과 그 장소의 날씨 알려줘"`로 실행합니다. 월요일과 화요일의 가상 일정과 가상 날씨를 사용합니다. [등록된 조건](#조건부-조회) 밖의 요청이나 장소가 모호한 요청은 보류합니다. 옵션을 생략하면 기존 그래프입니다. 이 옵션은 실제 업체 선택 옵션과 함께 사용할 수 없습니다.
 

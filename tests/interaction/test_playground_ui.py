@@ -2772,3 +2772,151 @@ def test_gateway_retries_keep_id_only_for_same_selection(playground, first, chan
     assert posts[2]["llm_gateway"] == changed
     assert UUID(posts[0]["request_id"]).version == UUID(posts[2]["request_id"]).version == 4
     assert posts[0]["request_id"] != posts[2]["request_id"]
+
+
+def test_tools_loop_requires_current_web_capability_and_configured_model(playground):
+    from playwright.sync_api import expect
+
+    page, _, _ = playground
+    tools = page.get_by_role("radio", name="7c · 실제 조회")
+    mode = page.locator("#mode")
+    mode.select_option("openai")
+    expect(tools).to_be_disabled()  # 이전 서버에는 read_tools가 없다.
+    config = {
+        "default_mode": "mock",
+        "openai_model": "gpt-6-luna",
+        "read_tools": {"browser": True, "calendar": True},
+        "phone_enabled": True,
+    }
+    page.route("**/config", lambda route: route.fulfill(json=config))
+    reload_playground(page)
+    expect(tools).to_be_disabled()
+    mode.select_option("bedrock")
+    expect(tools).to_be_disabled()
+    mode.select_option("openai")
+    tools.check()
+    expect(mode.locator("option[value=mock]")).to_be_disabled()
+    expect(mode.locator("option[value=bedrock]")).to_be_disabled()
+    expect(page.locator("#phone")).to_be_hidden()
+    expect(page.locator(".prompts button:visible")).to_have_count(2)
+    page.locator("#question").fill("내일 내 일정 알려줘")
+    expect(page.locator("#send")).to_be_enabled()
+
+    config["read_tools"] = {"browser": False, "calendar": False}
+    page.evaluate("dispatchEvent(new Event('hearts:config'))")
+    expect(tools).to_be_disabled()
+    expect(tools).to_be_checked()
+    expect(page.locator("#send")).to_be_disabled()
+    expect(page.locator(".prompts button:visible")).to_have_count(0)
+    page.locator("#question").press("Enter")
+    expect(page.locator(".answer")).to_have_count(0)
+    page.locator("#defaultLoop").check()
+    expect(page.locator("#phone")).to_be_visible()
+    expect(mode.locator("option[value=mock]")).to_be_enabled()
+    expect(page.locator(".prompts button:visible")).to_have_count(4)
+
+
+@pytest.mark.parametrize(
+    ("mode", "tool", "example", "notice"),
+    [
+        ("openai", "browser", "https://example.com/ 문서 제목 알려줘", "AWS Bedrock 또는 OpenAI"),
+        ("bedrock", "calendar", "내일 내 일정 알려줘", "내 일정 결과는 모델에 보내지 않습니다"),
+    ],
+)
+def test_tools_loop_sends_only_available_example_and_restores_sse(
+    playground, mode, tool, example, notice
+):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    config = {"default_mode": mode, f"{mode}_model": "test", "read_tools": {tool: True}}
+    posts = []
+
+    def accept(route):
+        posts.append(route.request.post_data_json)
+        route.fulfill(status=202, json=view)
+
+    page.route("**/config", lambda route: route.fulfill(json=config))
+    page.route("**/runs/tools", accept)
+    view.update(mode=mode, agent_loop="7c-tools")
+    reload_playground(page)
+    tools = page.locator("#toolsLoop")
+    tools.check()
+    hint = page.locator("#hint")
+    expect(hint).to_contain_text("로그인, 변경, 파일, 이전 대화 미지원")
+    expect(hint).to_contain_text("요금이 발생합니다")
+    expect(hint).to_contain_text(notice)
+    if mode == "bedrock":
+        expect(page.locator("#llmGateway")).to_be_disabled()
+    prompt = page.locator(".prompts button:visible")
+    expect(prompt).to_have_text([example])
+    page.evaluate("() => { Object.defineProperty(crypto, 'randomUUID', {value:undefined}); }")
+    prompt.click()
+    page.wait_for_function("() => !!window.stream")
+    [body] = posts
+    assert UUID(body.pop("request_id")).version == 4
+    assert body == {"message": example, "mode": mode, "agent_loop": "7c-tools"}
+    expect(page.locator("#readLoop")).to_be_disabled()
+    reload_playground(page)
+    expect(tools).to_be_checked()
+    expect(tools).to_be_disabled()
+    expect(page.locator("#mode")).to_have_value(mode)
+    assert len(posts) == 1 and page.evaluate("subscriptions") == ["/runs/r1/events"]
+    emit(page, "result", {**view, "status": "completed", "message": "조회 완료"})
+    expect(page.locator(".answer.tools-loop")).to_have_text("조회 완료")
+    page.locator("#defaultLoop").check()
+    with page.expect_request("**/runs") as new_run:
+        start(page, example)
+    assert set(new_run.value.post_data_json) == {"message", "mode", "request_id"}
+
+
+def test_tools_loop_gateway_retries_and_restores_websocket(websocket):
+    from playwright.sync_api import expect
+
+    page, view, _, _, requests = websocket
+    config = {"default_mode": "openai", "openai_model": "test", "read_tools": {"calendar": True}}
+    posts = []
+
+    def accept(route):
+        posts.append(route.request.post_data_json)
+        if len(posts) < 3:
+            route.abort()
+        else:
+            route.fulfill(status=202, json=view)
+
+    page.route("**/config", lambda route: route.fulfill(json=config))
+    page.route("**/runs/tools", accept)
+    page.route("**/runs/gateway", accept)
+    view.update(mode="openai", llm_gateway="hybrid", agent_loop="7c-tools")
+    page.goto(page.url + "admin/")
+    page.locator("#connection.ready").wait_for()
+    page.locator("#wsTransport").check()
+    gateway = page.locator("#llmGateway")
+    for index, loop in enumerate(["#readLoop", "#toolsLoop", "#toolsLoop"]):
+        page.locator(loop).check()
+        gateway.select_option("hybrid")
+        page.locator("#question").fill("내일 내 일정 알려줘")
+        page.locator("#send").click()
+        if index < 2:
+            expect(page.locator(".answer").nth(index)).to_contain_text("접수 여부")
+    apply_frame(page, socket_hello(page, "/admin"), view)
+    assert posts[0]["request_id"] != posts[1]["request_id"]
+    assert posts[1] == posts[2] and UUID(posts[2]["request_id"]).version == 4
+    assert posts[2]["agent_loop"] == "7c-tools" and posts[2]["llm_gateway"] == "hybrid"
+    reload_playground(page)
+    subscription = socket_hello(page, "/admin")
+    expect(page.locator("#toolsLoop")).to_be_checked()
+    expect(page.locator("#wsTransport")).to_be_checked()
+    expect(gateway).to_have_value("hybrid")
+    expect(gateway).to_be_disabled()
+    expect(page.locator("#hint")).not_to_contain_text("가상")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    view.update(status="completed", message="조회 완료")
+    apply_frame(page, subscription, view)
+    expect(page.locator(".answer")).to_have_text("조회 완료")
+    expect(gateway).to_be_enabled()
+    assert [url for method, url in requests if method == "POST"] == [
+        "/admin/runs/gateway",
+        "/admin/runs/tools",
+        "/admin/runs/tools",
+    ]

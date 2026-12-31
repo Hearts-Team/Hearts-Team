@@ -96,6 +96,7 @@ class ReadTools:
     owner: Scope
     document: PublicDocument | None = None
     calendar: CalendarDays | None = None
+    report: Callable[[str, str | None, str | None], None] | None = None
 
     def __call__(self, task: Task) -> ReadCatalog:
         if task.scope != self.owner or task.source != TaskSource.USER or task.constraints:
@@ -149,7 +150,12 @@ class ReadTools:
                     deep=True, update={"goal": f"{doc.start} {' '.join(fields)}"}
                 )
                 tools.append(
-                    browser_spec(build_browser_model, public, lambda *_: None, transport.SOCKET_DIR)
+                    browser_spec(
+                        build_browser_model,
+                        public,
+                        self.report or (lambda *_: None),
+                        transport.SOCKET_DIR,
+                    )
                 )
                 for label in fields:
                     goal = _FIELDS[label](public, start=doc.start, destination=doc.destination)
