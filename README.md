@@ -38,7 +38,7 @@ docker compose up --build api
 
 - [모듈 경계와 면접 일정 변경 예시](docs/architecture.md)
 - [새 도구 만들기 · 공통 Tool 실행 프레임워크](docs/tool-framework.md)
-- [내 활동 조회·삭제와 개발자 진단 로그](docs/run-logging.md) · [키별 모델 사용량](docs/run-logging.md#키별-모델-사용량)
+- [내 활동 조회·삭제와 개발자 진단 로그](docs/run-logging.md) · [개선용 사용 기록 찾기](docs/run-logging.md#개선용-사용-기록) · [키별 모델 사용량](docs/run-logging.md#키별-모델-사용량)
 - [모바일 탐색 v1 · 서버 설정과 앱 연동 예시](docs/mobile-use.md) · [Android 배민 담기 목표](docs/intent/android-mobile-use.md)와 [명세](docs/spec/SPEC-android-mobile-use.md)
 - [Agent Loop 개발 제안 · 모델이 업무에 숙련되려면 무엇이 필요한가](docs/agent-loop.md)
 - [Mobile Use 세션 인계 · Note20에서 앱별 업무 지식 검증하기](docs/mobile-use-handoff.md)

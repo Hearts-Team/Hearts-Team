@@ -6,11 +6,46 @@ Playground 상단의 **내 활동**에서 종료된 실행을 최신순으로 �
 | --- | --- | --- | --- |
 | 사용자가 한 일 확인 | 내 활동 · [목록과 삭제 API](interfaces.md#내-활동) | PostgreSQL · 저장 후 30일 | 종료 시각, 요청 출처, 실행 상태, 마지막 승인 상태, 고정 업무명과 도구별 결과 |
 | 팀이 병목과 배포 전후 변화 확인 | [기능별 병목](team-metrics.md) | SQLite · 한국 날짜 기준 90일 | 단계별 횟수, 시간, 실패, 토큰과 예상 비용의 합계. 실행이나 사람을 구분하지 않음 |
+| 개발자가 프롬프트, Skill, 플레이북, 코드를 개선 | [개선용 사용 기록](#개선용-사용-기록) | PostgreSQL · 기록 시각부터 30일 | 동의한 사용자의 요청, 모델 입력과 답, 도구 인자와 결과, 기기 명령, 결말의 원문 |
 | 담당자가 장애 분석 | CloudWatch Logs · `/hearts/dev/runtime` 그룹의 `api` 스트림 | CloudWatch Logs · 이벤트 시각부터 30일 | 실행·호출 관계, 단계, 소요 시간, 허용한 오류 코드, 모델 사용량 |
 
 활동 내역은 [완료된 실행의 미리보기](../app/runtime/activity.py)에서 정해진 값만 골라 만듭니다. 개발자 로그를 읽어 복원하지 않습니다. 업무명을 추가하려면 고정된 표시 이름인지 확인하고 `ActivityKind`에 등록합니다. 미등록 이름은 ‘도구’로 표시합니다. 사용자 입력이나 외부 서비스 응답에서 표시 이름을 만들지 마세요.
 
 새 대화는 화면을 비웁니다. 내 활동에서 항목을 삭제하면 그 항목만 없어집니다. [정보별 보관과 삭제 범위](privacy.md#내-활동)를 참고하세요.
+
+## 개선용 사용 기록
+
+동의한 사용자의 실행을 요청부터 결말까지 원문으로 남깁니다. "어제 담기가 이상했다"는 말만으로 그 실행을 찾아, 모델이 무엇을 보고 무엇을 골랐는지 읽을 때 씁니다. [저장하는 코드](../app/runtime/run_records.py)는 진단 로그와 분리돼 있고 CloudWatch로 보내지 않습니다. `RUNTIME_DATABASE_URL`이 없는 서버와 Mock 실행에서는 남기지 않습니다.
+
+| `kind` | 남기는 때 | 볼 것 |
+| --- | --- | --- |
+| `request` | 실행이나 기기 작업 분류를 시작할 때 | 사용자가 한 말, 앞 대화 |
+| `model` | 모델에 한 번 보낼 때마다 | 입력, 답, 역할(`role`), 업무별 Skill(`skill`), 플레이북(`guide`), 모델, 오류 코드, 시간 |
+| `tool` | 도구가 끝날 때 | 인자, 결과나 오류 |
+| `command`, `refused` | 휴대폰에 명령을 보내거나 서버가 선택을 거절할 때 | 동작과 대상, 거절 이유. 명령의 실행 결과는 다음 `model` 입력의 `previous.status` |
+| `wait`, `decision` | 승인이나 질문을 기다리고 답을 받을 때 | 승인안, 질문, 사용자의 결정 |
+| `end` | 끝날 때 | 상태와 마지막 답 |
+| `note` | 개발자가 덧붙일 때 | 확인한 원인, 고친 PR |
+
+`skill`과 `guide`는 그 판단의 입력에 실제로 넣은 ID입니다. 한 실행에서도 화면마다 달라집니다. 배포한 버전은 `release`에 남습니다. 서버는 실패 원인을 판정하지 않습니다. `completed`여도 답이 틀릴 수 있으므로 원문을 읽고 `note`로 남기세요.
+
+```bash
+# 공용 서버. 비밀번호를 명령 기록에 남기지 않는다.
+export HEARTS_URL=https://<서버 주소> HEARTS_ADMIN_USER=<키 관리자>
+read -rs HEARTS_ADMIN_PASSWORD && export HEARTS_ADMIN_PASSWORD
+
+uv run --locked python -m tools.run_records find "바나나우유" --days 2
+uv run --locked python -m tools.run_records find --role mobile_plan --guide product/add --status failed
+uv run --locked python -m tools.run_records show <run_id>
+uv run --locked python -m tools.run_records show <run_id> --full   # 모델 입력 전체
+uv run --locked python -m tools.run_records note <run_id> "목록의 담기를 두고 상세 화면을 엶. PR #000에서 수정"
+```
+
+로컬 DB는 위 세 값 대신 `RUNTIME_DATABASE_URL`로 읽습니다. 휴대폰의 요청은 기기 작업 분류와 탐색이 서로 다른 실행 ID로 남습니다. 같은 말로 찾으면 둘 다 나옵니다.
+
+- 쓰기는 실행과 분리돼 있습니다. DB가 느리거나 멈추면 기록만 빠지고 실행은 계속됩니다. 서버가 강제로 종료되면 저장을 기다리던 마지막 기록이 없을 수 있습니다.
+- 비밀번호, 인증번호, 카드번호, 토큰처럼 [형식으로 알아볼 수 있는 값](../app/memory/extraction.py)은 가리고 이미지와 파일은 저장하지 않습니다. 이름, 메일, 주문 내용은 그대로 남습니다. 출력을 Git, PR, 다른 외부 서비스에 붙이지 마세요.
+- 동의, 철회, 열람 권한과 삭제는 [개인정보 처리 현황](privacy.md#개선용-사용-기록)을 따릅니다.
 
 ## 저장소를 분리한 이유
 

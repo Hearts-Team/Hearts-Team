@@ -18,6 +18,7 @@ from app.integration.widget_store import owner_key
 from app.interaction.widget_provider import HeartsWidgets
 from app.runtime.checkpoint import RuntimeStore
 from app.runtime.queued_turn import erase_turns
+from app.runtime.run_records import consent_prefix
 
 router = APIRouter(tags=["계정"])
 TABLES = (
@@ -30,6 +31,7 @@ TABLES = (
     "public.proactivity_devices",
     "runtime.operation_store",
     "runtime.answer_reports",
+    "runtime.run_records",
 )
 
 
@@ -67,6 +69,8 @@ async def erase_scope(conn, scope: Scope):
         raise busy()
     u, a = scope.user_id, scope.assistant_id
     pair = f"{u}.{a}"
+    # 원문을 쓰는 작업은 동의 행을 잠근다. 동의부터 지워야 뒤이어 지운 원문이 다시 생기지 않는다.
+    await conn.execute("DELETE FROM runtime.store WHERE prefix=%s", (consent_prefix(scope),))
     for qualified in TABLES:
         table = sql.Identifier(*qualified.split("."))
         await conn.execute(
