@@ -11,7 +11,7 @@ Use the [task setup](../hearts-task/SKILL.md#find-the-path-before-changing-it) a
 
 1. Compare the expected outcome and forbidden effects with what the user saw. Name the source that can settle the difference. Keep a reported failure even if the next attempt succeeds.
 2. Follow the actual entry point. Join [events](../../../docs/interfaces.md#agent-실행-이벤트) and [diagnostics](../../../docs/run-logging.md#실행-흐름-읽기) by `run_id`. Separate restored segments, parent and child calls, steps and attempts. Inspect the first attempt before recovery. Before a run exists, check the client and request handler separately. Time alone cannot join two records.
-3. Pick one fact or action that could change the outcome. Compare what its producer returned with what the next consumer actually received. Follow it through the first choice, validation, execution, fresh observation and final report. Mark skipped stages separately from missing evidence. Check the next consumer even when a tool reports success.
+3. Find the first decision that went wrong. List the facts and actions that this decision needed, including conditions that change the answer, such as the year or unit. Trace each one. Compare what its producer returned with what the next consumer actually received. Follow it through the first choice, validation, execution, fresh observation and final report. Mark skipped stages separately from missing evidence. Check the next consumer even when a tool reports success.
 
 ## Check only the boundaries on that path
 
