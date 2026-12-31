@@ -12,6 +12,7 @@ from .clarification import (
 )
 from .context import Context, Memory
 from .event import Event
+from .location import LocationReply, LocationRequest
 from .notification import (
     BookingApproval,
     BookingDecision,
@@ -56,6 +57,8 @@ __all__ = [
     "DeviceRegistration",
     "Event",
     "IncomingNotification",
+    "LocationReply",
+    "LocationRequest",
     "Memory",
     "NotificationFacts",
     "PreferenceAnswer",
