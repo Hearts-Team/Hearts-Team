@@ -27,6 +27,7 @@ from app.contracts import (
     Context,
     LocationReply,
     LocationRequest,
+    NearbyMap,
     ProgressPreview,
     ResultPreview,
     Scope,
@@ -251,6 +252,7 @@ class RunView(BaseModel):
     result_version: int | None = Field(default=None, exclude_if=lambda v: v is None)
     clarification: Clarification | None = None
     location_request: LocationRequest | None = Field(default=None, exclude_if=lambda v: v is None)
+    nearby_map: NearbyMap | None = Field(default=None, exclude_if=lambda v: v is None)
     frame: int = 0
     jpeg: str | None = None
     browser_progress: str | None = None
