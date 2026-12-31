@@ -988,7 +988,7 @@ class Run:
             self.location_request = self._location = None
 
     def _nearby_found(self, found: nearby.Found) -> None:
-        self.nearby = found
+        self.nearby = self.nearby.merged(found) if self.nearby else found
 
     def submit_location(self, reply: LocationReply) -> bool:
         request = self.location_request
