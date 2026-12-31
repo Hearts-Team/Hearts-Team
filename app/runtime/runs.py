@@ -25,6 +25,8 @@ from app.contracts import (
     Clarification,
     ClarificationAnswer,
     Context,
+    LocationReply,
+    LocationRequest,
     ProgressPreview,
     ResultPreview,
     Scope,
@@ -44,6 +46,7 @@ from app.core.config import (
     BEDROCK_PRESETS,
     BEDROCK_THROTTLE_DELAYS,
     CLARIFICATION_TTL,
+    LOCATION_TTL,
     MEMORY_ANSWER_MAX_TOKENS,
     BedrockConfigError,
     BedrockPreset,
@@ -61,7 +64,7 @@ from app.integration.connectors import schedule
 from app.integration.connectors import search as search_provider
 from app.integration.files import files_for
 from app.integration.venues import Book, CalendarPlan, Changed
-from app.interaction import web_search
+from app.interaction import nearby, web_search
 from app.interaction.computer_use import transport
 from app.interaction.computer_use.agent import WEB_RULES, browser_spec, build_browser_model
 from app.interaction.phone import PHONE_RULES, PhoneService, phone_tool
@@ -247,6 +250,7 @@ class RunView(BaseModel):
     booking_result: BookingResult | None = Field(default=None, exclude_if=lambda v: v is None)
     result_version: int | None = Field(default=None, exclude_if=lambda v: v is None)
     clarification: Clarification | None = None
+    location_request: LocationRequest | None = Field(default=None, exclude_if=lambda v: v is None)
     frame: int = 0
     jpeg: str | None = None
     browser_progress: str | None = None
@@ -650,6 +654,8 @@ class Run:
         self.venue_follow_up = False
         self.received_at: datetime | None = None
         self.location = False
+        self.location_request: LocationRequest | None = None
+        self._location: asyncio.Future[LocationReply] | None = None
         self.voice_character = voice_character
         self.lookups: list[Lookup] = []
         self.approval: Approval | None = None
@@ -959,6 +965,31 @@ class Run:
         self.search = preview
         self._publish(self.events.next_event("search", search=preview.model_dump(mode="json")))
 
+    async def _locate(self) -> nearby.Point | None:
+        """앱에 현재 위치를 한 번 요청한다. 좌표는 반환만 하고 이벤트와 실행 기록에 넣지 않는다."""
+        self._location = asyncio.get_running_loop().create_future()
+        self.location_request = LocationRequest(
+            request_id=uuid4(), expires_at=datetime.now(UTC) + LOCATION_TTL
+        )
+        try:
+            # 복원한 실행은 새로 요청하므로 지난 요청을 저장하지 않는다.
+            data = {"run_id": str(self.id), **self.location_request.model_dump(mode="json")}
+            self.events.live(LiveFrame(self.events.last_sse_id + 1, "location_request", data))
+            self.changed.set()
+            async with asyncio.timeout(LOCATION_TTL.total_seconds()):
+                return (await self._location).point
+        except TimeoutError:
+            return None
+        finally:
+            self.location_request = self._location = None
+
+    def submit_location(self, reply: LocationReply) -> bool:
+        request = self.location_request
+        if not request or request.request_id != reply.request_id or self._location.done():
+            return False
+        self._location.set_result(reply)
+        return True
+
     def _browser_progress(self, progress, jpeg, url):
         self.browser_progress = progress
         if jpeg:
@@ -1102,6 +1133,7 @@ class Run:
             clarification=public_check_question(self.pending_question)
             if self.check
             else self.pending_question,
+            location_request=self.location_request,
             task_preview=self.previews.task(self.task.source),
             progress_preview=progress,
             result_preview=result,
