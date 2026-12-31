@@ -990,6 +990,11 @@ class Run:
     def _nearby_found(self, found: nearby.Found) -> None:
         self.nearby = self.nearby.merged(found) if self.nearby else found
 
+    def _nearby_map(self) -> NearbyMap | None:
+        if not self.nearby or not self.result or self.result.status != TaskStatus.COMPLETED:
+            return None
+        return self.nearby.shown(self.result.message)
+
     def submit_location(self, reply: LocationReply) -> bool:
         request = self.location_request
         if not request or request.request_id != reply.request_id or self._location.done():
