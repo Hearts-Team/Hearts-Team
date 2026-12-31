@@ -32,7 +32,7 @@ class _LimitedModel:
                 if (self.max_tokens or 0) < SEARCH_ANSWER_MAX_TOKENS:
                     kwargs.setdefault("max_tokens", SEARCH_ANSWER_MAX_TOKENS)
                 break
-            if message.name == "web_search":
+            if message.name in ("web_search", "find_nearby_places"):
                 kwargs.setdefault("max_tokens", SEARCH_ANSWER_MAX_TOKENS)
                 break
         async with transmission(self, messages, kwargs, guarded_sdk=True) as (wait, usage):

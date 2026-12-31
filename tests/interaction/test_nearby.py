@@ -2,14 +2,24 @@
 
 import asyncio
 import json
+import time
+from datetime import timedelta
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage
 
 from app.contracts import ToolOutcome
 from app.integration.connectors import kakao_local
 from app.interaction import nearby
+from app.playground import app
+from app.runtime import runs
+from tests.runtime.api_helpers import wait_for_run
+
+from .computer_use.test_preview import Script, tool
 
 # 실제 사용자와 무관한 가상 좌표
 HERE = 37.123456, 127.654321
@@ -42,6 +52,12 @@ def send(monkeypatch):
     mock = AsyncMock()
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", mock)
     return mock
+
+
+@pytest.fixture
+def client():
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1234)) as client:
+        yield client
 
 
 def call(locate=None, **args):
@@ -122,6 +138,79 @@ def test_provider_failure_is_not_an_empty_result(send, reply):
     send.side_effect = [reply]
     text, outcome = call(AsyncMock(return_value=HERE), query="카페")
     assert outcome == ToolOutcome.FAILED and "37" not in text
+
+
+def begin(client, monkeypatch, *replies, **body):
+    model = Script(*replies)
+    monkeypatch.setattr(runs, "build_model", lambda mode: model)
+    run = client.post("/runs", json={"message": "근처 카페 알려줘", **body}).json()
+    return model, "/runs/" + run["run_id"]
+
+
+def wait_for_request(client, path):
+    for _ in range(300):
+        if request := client.get(path).json().get("location_request"):
+            return request
+        time.sleep(0.01)
+    raise AssertionError("위치 요청이 없습니다.")
+
+
+def test_location_is_requested_once_and_leaves_no_trace(client, send, monkeypatch):
+    send.return_value = found(place("가상 카페", *HERE))
+    model, path = begin(
+        client,
+        monkeypatch,
+        tool("find_nearby_places", query="카페"),
+        AIMessage(content="가상 카페가 있어요."),
+        location=True,
+    )
+    request = wait_for_request(client, path)
+    body = {"request_id": request["request_id"], "latitude": HERE[0], "longitude": HERE[1]}
+    assert (
+        client.post(path + "/location", json=body | {"request_id": str(uuid4())}).status_code == 409
+    )
+    assert client.post(path + "/location", json=body | {"latitude": 91}).status_code == 422
+    half = {k: v for k, v in body.items() if k != "longitude"}
+    assert client.post(path + "/location", json=half).status_code == 422
+    assert client.post(path + "/location", json=body).status_code == 204
+    result = wait_for_run(client, path, "completed")
+    assert result["message"] == "가상 카페가 있어요." and "location_request" not in result
+    assert client.post(path + "/location", json=body).status_code == 409
+    events = client.get(path + "/events").text
+    assert events.count("event: location_request\n") == 1
+    for shown in (events, str(model.calls), json.dumps(result)):
+        assert "37.12" not in shown and "127.65" not in shown
+    assert nearby.HERE_RULES in str(model.calls)
+
+
+@pytest.mark.parametrize("declined", [True, False])
+def test_declined_or_late_location_lets_the_model_ask(client, send, monkeypatch, declined):
+    if not declined:
+        monkeypatch.setattr(runs, "LOCATION_TTL", timedelta(milliseconds=200))
+    model, path = begin(
+        client,
+        monkeypatch,
+        tool("find_nearby_places", query="카페"),
+        tool("ask_user", question="어느 지역인가요?", options=[]),
+        location=True,
+    )
+    if declined:
+        request = wait_for_request(client, path)
+        body = {"request_id": request["request_id"]}
+        assert client.post(path + "/location", json=body).status_code == 204
+    result = wait_for_run(client, path, "waiting_clarification")
+    assert result["clarification"]["preview"]["title"] == "어느 지역인가요?"
+    assert nearby.NO_LOCATION in str(model.calls)
+    send.assert_not_awaited()
+
+
+def test_device_without_permission_is_never_asked(client, send, monkeypatch):
+    model, path = begin(
+        client, monkeypatch, tool("ask_user", question="어느 지역인가요?", options=[])
+    )
+    wait_for_run(client, path, "waiting_clarification")
+    assert nearby.ASK_RULES in str(model.calls) and nearby.HERE_RULES not in str(model.calls)
+    assert "location_request" not in client.get(path).json()
 
 
 def test_kakao_categories_are_known_codes():

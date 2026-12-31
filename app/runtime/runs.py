@@ -60,7 +60,7 @@ from app.core.quota import QuotaSubject
 from app.core.throttling import failure_code
 from app.core.usage import UsageTracker, active_usage, using
 from app.integration import public_tools
-from app.integration.connectors import schedule
+from app.integration.connectors import kakao_local, schedule
 from app.integration.connectors import search as search_provider
 from app.integration.files import files_for
 from app.integration.venues import Book, CalendarPlan, Changed
@@ -1818,6 +1818,15 @@ class Run:
                 already_searched=self._search_finished,
             )
             tools.append(ToolSpec(tool=tool, needs_approval=False, display_name="웹 검색"))
+        if self.mode != "mock" and self.task.scope.account_id is None and kakao_local.enabled():
+            rules.append(nearby.RULES + (nearby.HERE_RULES if self.location else nearby.ASK_RULES))
+            tools.append(
+                ToolSpec(
+                    tool=nearby.nearby_tool(self._locate if self.location else None),
+                    needs_approval=False,
+                    display_name="주변 장소 찾기",
+                )
+            )
         if self.mode != "mock" and transport.enabled():
             rules.append(web_search.BROWSER_RULES if search else WEB_RULES)
             tools.append(
