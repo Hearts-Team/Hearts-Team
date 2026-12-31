@@ -11,7 +11,8 @@ from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 
 from app.contracts.mobile_use import MobileOffer
 from app.interaction import account, mobile_use
-from app.runtime import mobile, run_records, runs
+from app.runtime import mobile, router, run_records, runs
+from app.runtime.demo import DemoModel
 from app.runtime.run_records import masked, snapshot
 from tools.run_records import listing, timeline
 
@@ -291,6 +292,38 @@ def saved(client, run_id):
             return found.json()
         client.portal.call(asyncio.sleep, 0.05)
     raise AssertionError(found.text)
+
+
+def test_shutdown_during_user_cancellation_does_not_change_the_cause(monkeypatch):
+    async def scenario():
+        ready, saving, resume = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def block(*args, **kwargs):
+            ready.set()
+            await asyncio.Future()
+
+        monkeypatch.setattr(DemoModel, "ainvoke", block)
+        run = runs.Run("월요일 일정", "mock", new_scope())
+        events = []
+        run.recorder = lambda kind, **data: events.append((kind, data))
+        persist = run._persist_end
+
+        async def paused(result):
+            saving.set()
+            await resume.wait()
+            await persist(result)
+
+        monkeypatch.setattr(run, "_persist_end", paused)
+        await ready.wait()
+        cancel = asyncio.create_task(router.cancel_run(run, v2=False))
+        await saving.wait()
+        asyncio.get_running_loop().call_soon(resume.set)
+        await run.suspend()
+        await cancel
+        (end,) = [data for kind, data in events if kind == "end"]
+        assert (end["by"], end["reason"]) == ("user", "cancelled")
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=5))
 
 
 @pytest.mark.runtime_db

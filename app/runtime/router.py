@@ -1481,7 +1481,13 @@ async def answer_run(
 async def cancel_run(run: Annotated[Run, Depends(owned_run)], v2: BookingV2) -> RunView:
     # DB 조회 장애 중에도 모델과 도구를 먼저 중단한다.
     active_check = run.checks is not None and run.result is None
-    if run.trace and run.result is None and run._ending is None and not run.trace.termination:
+    if (
+        run.trace
+        and not run.trace.termination
+        and not run.suspending
+        and run.result is None
+        and run._ending is None
+    ):
         run.trace.termination = ("user", "cancelled")
     await run.cancel()
     if active_check:
