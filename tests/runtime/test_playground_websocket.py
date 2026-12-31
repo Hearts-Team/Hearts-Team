@@ -188,6 +188,38 @@ def test_shared_auth_scope_and_connection_limit(proxy):
                 }
 
 
+def test_unapplied_window_pauses_then_sends_latest_and_timeout_only_ends_watch(client, monkeypatch):
+    from app.websocket_v1 import playground
+
+    monkeypatch.setattr(playground, "WINDOW", 1)
+    path, view, _ = start(client)
+    run_id = view["run_id"]
+    run = client.app_state["runs"][UUID(run_id)]
+    with connect(client) as socket:
+        ids, _ = snapshot(socket, run_id, "waiting_clarification")
+        client.portal.call(run.changed.set)
+        first = socket.receive_json()
+        assert first["seq"] == 1 and first["kind"] == "clarification"
+        # 첫 알림을 확인하기 전에는 같은 대기 알림이 더 쌓이지 않는다.
+        client.portal.call(run.changed.set)
+        assert client.post(path + "/cancel").status_code == 200
+        socket.send_json({"type": "applied", **ids, "seq": 1})
+        last = socket.receive_json()
+        assert last["seq"] == 2 and last["kind"] == "result"
+        assert last["data"]["status"] == "cancelled"
+        socket.send_json({"type": "applied", **ids, "seq": 2})
+
+    monkeypatch.setattr(playground, "APPLY_TIMEOUT", 0.1)
+    path, view, _ = start(client)
+    run_id = view["run_id"]
+    with connect(client) as socket:
+        snapshot(socket, run_id, "waiting_clarification")
+        client.portal.call(client.app_state["runs"][UUID(run_id)].changed.set)
+        assert socket.receive_json()["seq"] == 1
+        assert socket.receive()["type"] == "websocket.close"
+    assert client.get(path).json() == view
+
+
 def test_logout_ends_open_subscription_before_next_event(proxy, engine):
     with shared_client(proxy) as client:
         login(client, issue(client))

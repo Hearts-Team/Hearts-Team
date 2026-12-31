@@ -8,6 +8,7 @@ FastAPI 앱 한 개에서 다섯 모듈을 연결합니다. 진입점은 [app/ma
 직접 API 호출의 실행 기록을 분리하고 각 범위 안에서 사용자별로 Scope를 발급합니다.
 [웹 UI](../app/web/) → [실행 API](../app/runtime/router.py) → [실행 관리](../app/runtime/runs.py) → [Agent Loop](../app/runtime/graph.py) 순으로 연결합니다.
 [개발용 조회 그래프](tool-framework.md#개발용-조회-그래프)는 Playground에서 7c를 선택하거나 별도 개발 진입점에서 사용합니다. 기존 실행과 체크포인트는 계속 기존 그래프에서 처리합니다.
+[실시간 수신](interfaces.md#playground에서-실시간-수신-고르기)은 두 그래프 모두 SSE가 기본입니다. Playground에서 선택한 [7b WebSocket 구독](../app/websocket_v1/playground.py)은 같은 실행의 변경을 알리며, 명령은 기존 HTTP 경로에서 처리합니다.
 [모바일 탐색](mobile-use.md)은 공용 실행 API에서 [기기 세션](../app/runtime/mobile.py)과 [화면 판단](../app/interaction/mobile_use.py)을 연결합니다.
 [일정 조회 데모](../app/runtime/demo.py)의 모델과 가상 일정 도구를 CLI와 Playground에서 공유합니다.
 데모는 기본적으로 오프라인에서 실행하며 `--openai` 또는 `--bedrock`을 지정하면 실제 모델과 가상 일정 도구를 연결합니다.

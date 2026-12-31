@@ -271,6 +271,29 @@ def test_websocket_hydrates_trace_resumes_and_answers_once(websocket, base, read
     assert page.evaluate("!window.socket")
 
 
+def test_websocket_manual_retry_keeps_finished_post_without_reconnecting(websocket):
+    from playwright.sync_api import expect
+
+    page, view, _, _, requests = websocket
+    bodies = []
+
+    def accept(route):
+        bodies.append(route.request.post_data_json)
+        if len(bodies) == 1:
+            route.abort()
+        else:
+            route.fulfill(json={**view, "status": "completed", "message": "기존 실행 완료"})
+
+    page.route("**/runs", accept)
+    start_socket(page)
+    expect(page.locator(".answer")).to_contain_text("접수 여부를 확인하지 못했습니다")
+    start_socket(page)
+    expect(page.locator(".answer.completed")).to_have_text("기존 실행 완료")
+    assert requests == [("POST", "/runs")] * 2
+    assert bodies[0] == bodies[1] and bodies[0]["request_id"]
+    assert page.evaluate("!window.socket && !subscriptions.length && !sessionStorage.length")
+
+
 def test_websocket_initial_snapshot_can_already_be_final(websocket):
     from playwright.sync_api import expect
 
@@ -329,6 +352,30 @@ def test_websocket_approval_and_cancel_use_http_once_and_wait_for_trace(websocke
     ]
 
 
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_websocket_confirmed_cancel_does_not_wait_forever(websocket, disconnect):
+    from playwright.sync_api import expect
+
+    page, view, _, _, requests = websocket
+    page.clock.install()
+    start_socket(page)
+    sub = socket_hello(page)
+    apply_frame(page, sub, view)
+    view.update(status="cancelled", message="중지 확인")
+    page.route("**/runs/r1/cancel", lambda route: route.fulfill(json=view))
+    with page.expect_response("**/runs/r1/cancel"):
+        page.get_by_role("button", name="실행 중지").click()
+    expect(page.locator("#transportNotice")).to_contain_text("불러오고 있습니다")
+    if disconnect:
+        page.evaluate("socket.onclose()")
+    else:
+        page.clock.fast_forward(4000)
+    expect(page.locator(".answer.cancelled")).to_have_text("중지 확인")
+    expect(page.locator("#wsTransport")).to_be_enabled()
+    assert page.evaluate("socket.closed && !subscriptions.length")
+    assert [path for method, path in requests if method == "POST"] == ["/runs", "/runs/r1/cancel"]
+
+
 def test_websocket_coalesces_updates_and_acknowledges_after_display(websocket):
     page, view, _, events, requests = websocket
     start_socket(page)
@@ -373,8 +420,14 @@ def test_websocket_falls_back_to_same_sse_run_once(websocket, failure):
         elif failure == "error":
             page.evaluate("socket.receive({type:'error', code:'unsupported', retryable:false})")
         else:
-            events.append({"sequence": 3, "event_type": "task_started"})
+            events.extend(
+                [
+                    {"sequence": 1, "event_type": "task_started"},
+                    {"sequence": 2, "event_type": "model_started", "call_index": 1},
+                ]
+            )
             apply_frame(page, sub, view)
+            expect(page.locator("#steps li.running")).to_have_count(1)
             page.clock.fast_forward(60000)
             assert page.evaluate("!socket.closed && !subscriptions.length")
             if failure == "gap":
@@ -391,7 +444,10 @@ def test_websocket_falls_back_to_same_sse_run_once(websocket, failure):
     expect(page.locator("#sseTransport")).to_be_checked()
     assert page.evaluate("subscriptions") == ["/runs/r1/events"]
     assert page.evaluate("({...sessionStorage})") == {"hearts-run": "r1"}
-    emit(page, "message", {"sequence": 3, "event_type": "task_started"})
+    emit(page, "message", {"sequence": 1, "event_type": "task_started"})
+    emit(page, "message", {"sequence": 2, "event_type": "model_completed", "call_index": 1})
+    expect(page.locator("#steps li.running")).to_have_count(0)
+    expect(page.locator("#steps li.completed")).to_have_count(1)
     emit(page, "result", {"run_id": "r1", "status": "completed", "message": "이어진 답변"})
     expect(page.locator(".answer")).to_have_text(["이어진 답변"])
     page.locator("#openTrace").click()

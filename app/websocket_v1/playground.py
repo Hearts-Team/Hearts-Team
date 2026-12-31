@@ -132,7 +132,6 @@ async def _watch(
     # 한 연결에 한 화면만 연다. 이전 연결의 순번이나 SSE 위치를 재사용하지 않는다.
     sent = applied = 0
     clock = asyncio.get_running_loop().time
-    deadline = None
     with run.changed.watch() as dirty:
         if not await _authorized(socket, run, allowed):
             raise HTTPException(404)
@@ -152,6 +151,7 @@ async def _watch(
             )
         )
         # 소켓에 쓰는 동안 바뀐 상태는 다음 순번으로 보낸다. 수신 대기는 계속 하나만 둔다.
+        deadline = clock() + APPLY_TIMEOUT if terminal else None
         incoming = asyncio.create_task(transport.receive())
         wake = None
         recheck = clock() + RECHECK
@@ -161,7 +161,7 @@ async def _watch(
                     raise TimeoutError
                 publish = not terminal and sent - applied < WINDOW and dirty.is_set()
                 if publish or clock() >= recheck:
-                    if terminal or not await _authorized(socket, run, allowed):
+                    if not await _authorized(socket, run, allowed):
                         return
                     recheck = clock() + RECHECK
                 if publish:

@@ -660,7 +660,7 @@ function showQuestion(run, view) {
     }
     showPreviews(run, view);
     if (view.status === "waiting_approval" && view.approval) showApproval(run, view.approval);
-    if (!run.webSocket && !activeStatuses.includes(view.status)) finish(run, view);
+    if (!activeStatuses.includes(view.status)) confirmEnd(run, view);
   };
   const check = async () => {
     if (current !== run || !busy || run.question?.card !== card) return;
@@ -765,10 +765,7 @@ function showApproval(run, approval) {
     try {
       const view = await api(run.path);
       if (!active()) return;
-      if (!activeStatuses.includes(view.status)) {
-        if (!run.webSocket) finish(run, view);
-        return;
-      }
+      if (!activeStatuses.includes(view.status)) return confirmEnd(run, view);
       showPreviews(run, view);
       const next = view.approval;
       if (next?.approval_id !== approval.approval_id) {
@@ -799,6 +796,7 @@ function showApproval(run, approval) {
       });
       if (!active()) return;
       run.settleApproval(next.approval);
+      if (run.webSocket && !activeStatuses.includes(next.status)) return confirmEnd(run, next);
       showPreviews(run, next);
       setStatus("running");
       run.answer.textContent = phone && approved && approval.recovery_reason !== "unknown_outcome"
@@ -1000,11 +998,23 @@ $("#phone").onclick = () => {
   };
 };
 
+function confirmEnd(run, result) {
+  if (current !== run || !busy) return;
+  if (!run.webSocket) return finish(run, result);
+  // 마지막 추적까지 받을 시간을 주되, 조용히 끊긴 소켓 때문에 확정 결과를 잃지 않는다.
+  if (run.confirmed) return;
+  run.confirmed = result;
+  transportNotice.textContent = "마지막 실행 기록을 불러오고 있습니다.";
+  run.endTimer = setTimeout(() => finish(run, result), 3000);
+}
+
 function finish(run, result, applied) {
   if (current !== run || !busy) return;
   if (result.run_id) forgetRun(result.run_id);
   if (result.status === "completed" && !run.read) answered = run.id;
   clearTimeout(run.refreshTimer);
+  clearTimeout(run.endTimer);
+  if (run.confirmed) transportNotice.textContent = applied ? "" : "최종 결과를 표시했습니다. 마지막 실행 기록은 일부 누락될 수 있습니다.";
   run.result = result;
   run.closePreview?.();
   run.closePreview = null;
@@ -1059,12 +1069,13 @@ function subscribeWebSocket(run) {
   const active = () => !signal.aborted && current === run && busy && run.stream === stream;
   const fallback = () => {
     if (!active()) return;
+    if (run.confirmed) return finish(run, run.confirmed);
     stream.close();
     run.webSocket = false;
     sseTransport.checked = true;
     rememberRun(run);
     transportNotice.textContent = "WebSocket 연결에 문제가 있어 같은 실행을 SSE로 이어봅니다.";
-    subscribe(run);
+    replaySse(run);
   };
   const sendFrame = message => socket.send(JSON.stringify({...subscription, ...message}));
   const validStatus = status => typeof status === "string" && status !== "idle" && Object.hasOwn(statusText, status);
@@ -1149,6 +1160,14 @@ function subscribeWebSocket(run) {
   }
 }
 
+// 서버가 이전 체크포인트로 복구됐을 수 있으므로 처음부터 보내는 추적은 새로 그린다.
+function replaySse(run) {
+  run.events = [];
+  run.rows.clear();
+  $("#steps").replaceChildren();
+  subscribe(run);
+}
+
 function subscribe(run) {
   const stream = new EventSource(base + run.path + "/events");
   run.stream = stream;
@@ -1203,10 +1222,7 @@ function subscribe(run) {
     }
     setTimeout(() => {
       if (current !== run || !busy) return;
-      run.events = [];
-      run.rows.clear();
-      $("#steps").replaceChildren();
-      subscribe(run);
+      replaySse(run);
     }, 3000);
   };
 }
@@ -1262,10 +1278,10 @@ function beginRun(message) {
 function attachRun(run, state) {
   run.id = state.run_id;
   run.path = "/runs/" + run.id;
-  if (activeStatuses.includes(state.status)) {
-    rememberRun(run, state.status !== "running");
-    showLiveView(run, state);
-  } else if (!run.webSocket) return finish(run, state);
+  // 이전 접수의 최종 결과가 이미 왔다면 재조회 실패로 그 결과를 잃지 않는다.
+  if (!activeStatuses.includes(state.status)) return finish(run, state);
+  rememberRun(run, state.status !== "running");
+  showLiveView(run, state);
   updateControls();
   if (run.webSocket) subscribeWebSocket(run);
   else subscribe(run);
@@ -1309,7 +1325,7 @@ form.onsubmit = async event => {
   try {
     const result = await api(run.path + "/cancel", {method:"POST"});
     // 구독으로 마지막 취소 이벤트까지 받은 다음 화면을 마무리한다.
-    if (!run.webSocket && run.stream.readyState !== EventSource.OPEN) finish(run, result);
+    if (run.webSocket || run.stream.readyState !== EventSource.OPEN) confirmEnd(run, result);
   } catch (err) {
     if (busy && run === current) {
       showHint(err.status === 503
