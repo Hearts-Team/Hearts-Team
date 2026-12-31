@@ -165,7 +165,7 @@ def nearby_tool(
             places = await kakao_local.search(query, point, radius)
             if places is None:
                 return "장소 검색에 실패했습니다. 확인할 수 없습니다.", ToolOutcome.FAILED
-            if places:
+            if places := _wanted(query, places):
                 break
         # 업체에는 줄인 좌표를 보냈으므로 거리와 순서는 원래 지점에서 다시 계산한다.
         ranked = sorted(
