@@ -297,6 +297,14 @@ def test_new_server_reads_first_receipt_without_repeating_or_approving_next_acti
             second = wait_for_run(client, path, "waiting_approval", timeout=10)
             assert second["approval"]["action"]["tool_name"] == "refund"
             assert [a.tool_name for a in bank.sent] == ["pay"]
+        with connect(client) as socket:
+            ids = session(socket, second)
+            expect(socket, ids, status(request), "accepted")
+            expect(socket, ids, request, "accepted")
+            changed = request | {"data": request["data"] | {"edits": {"memo": "변경"}}}
+            expect(socket, ids, changed, "conflict")
+            assert [a.tool_name for a in bank.sent] == ["pay"]
+            unsubscribe(socket, ids)
         scope = client.app_state["runs"][UUID(first["run_id"])].task.scope
     with fresh_server() as client:
         store = client.app_state["storage"].store

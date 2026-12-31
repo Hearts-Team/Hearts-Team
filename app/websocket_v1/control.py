@@ -115,7 +115,9 @@ class CommandBook:
                 return "conflict"
             if not durable:
                 return code
-        if any(other.task.scope == scope and key in table for other, table in self._local.items()):
+        elif any(
+            other.task.scope == scope and key in table for other, table in self._local.items()
+        ):
             return _UNKNOWN if lookup else "conflict"
 
         namespace = (
