@@ -46,6 +46,7 @@ def _serve(
     trace: str | None,
     compare_guide: str | None,
     android_7a: bool = False,
+    live_voice: bool = False,
 ) -> None:
     from app.core import gateway
     from app.core.database import key_database
@@ -85,7 +86,20 @@ def _serve(
         from app.playground import scope_for
 
         os.environ["HEARTS_ANDROID_7A_USER_ID"] = str(scope_for("api", OWNER).user_id)
-    app = create_app()
+    if live_voice:
+        from fastapi import FastAPI
+
+        from app.main import health
+        from app.playground import install_playground
+        from app.runtime import live_voice as voice
+
+        # Register before the static mount. The normal shared API never serves this trial.
+        app = FastAPI(title="Hearts")
+        app.get("/health")(health)
+        voice.install(app, directory)
+        install_playground(app, shared=True)
+    else:
+        app = create_app()
     install_transports(app, google, live_model=not scripted)
     if mobile_detail:
         from .mobile_detail import DetailTrial
@@ -97,6 +111,8 @@ def _serve(
         words = [word.strip() for word in trace.split(",") if word.strip()]
         Trace(words, compare_guide).install(app)
     proxy = PhoneProxy(app, secret, google.id_token, google.calendar_token)
+    if live_voice:
+        proxy.exact.add(voice.PATH)
     with tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix="api-key-") as file:
         os.fchmod(file.fileno(), 0o600)
         engine = key_database()
@@ -137,6 +153,9 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--scripted", action="store_true")
     mode.add_argument(
+        "--live-voice", action="store_true", help="Android QA 전용 GPT-Live 유료 음성 대화"
+    )
+    mode.add_argument(
         "--mobile-detail", action="store_true", help="Android 테스트 가게의 상세 보기 한 번만 허용"
     )
     mode.add_argument(
@@ -157,7 +176,13 @@ def main() -> None:
     key = os.environ.pop("OPENAI_API_KEY", "").strip()
     if args.compare_guide and args.trace is None:
         parser.error("--compare-guide는 --trace와 함께 사용합니다.")
-    if args.mobile_detail:
+    if args.live_voice:
+        if args.state is None:
+            parser.error("--live-voice에는 하루 사용 시간을 보존할 --state가 필요합니다.")
+        if args.budget_usd not in (None, "0"):
+            parser.error("--live-voice에서는 실행 모델을 사용하지 않습니다.")
+        args.budget_usd = "0"
+    elif args.mobile_detail:
         if args.state is None:
             parser.error("--mobile-detail에는 예산을 보존할 --state가 필요합니다.")
         if args.budget_usd not in (None, "0.10"):
@@ -213,6 +238,7 @@ def main() -> None:
                 args.trace,
                 args.compare_guide,
                 android_7a=args.android_7a,
+                live_voice=args.live_voice,
             )
     finally:
         for number in db.STOP_SIGNALS:
