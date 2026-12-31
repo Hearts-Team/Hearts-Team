@@ -113,6 +113,8 @@ class Found(BaseModel):
 
         이름으로 다시 찾는 것은 앞의 장소가 틀렸다는 뜻일 수 있어 모으지 않는다.
         """
+        if self.chosen and not later.chosen and not later.places:
+            return self  # 보여 준 장소 주변에 찾는 곳이 없어도 그 장소는 남긴다.
         if later.chosen or (self.center, self.chosen) != (later.center, later.chosen):
             return later
         known = {place.url for place in self.places}

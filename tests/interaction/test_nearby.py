@@ -246,6 +246,15 @@ def test_looking_again_removes_the_wrong_place(send):
     assert again.merged(maps[2]).shown("찾지 못했어요.") is None
 
 
+def test_nothing_around_a_shown_place_keeps_the_place(send):
+    maps = []
+    palace = place("가상궁", *HERE)
+    send.side_effect = [found(palace), found(palace), found()]
+    show("가상궁", found=maps.append)
+    call(None, maps.append, query="약국", near="가상궁", radius_m=500)
+    assert maps[0].merged(maps[1]) is maps[0]
+
+
 def test_two_searches_share_one_location_request(send):
     locate = AsyncMock(return_value=HERE)
     send.return_value = found()
