@@ -60,8 +60,8 @@ def client():
         yield client
 
 
-def call(locate=None, **args):
-    spec = nearby.nearby_tool(locate)
+def call(locate=None, found=None, **args):
+    spec = nearby.nearby_tool(locate, found)
     result = asyncio.run(
         spec.ainvoke({"name": spec.name, "args": args, "type": "tool_call", "id": "1"})
     )
