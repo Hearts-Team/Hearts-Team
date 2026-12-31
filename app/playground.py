@@ -264,6 +264,8 @@ def install_playground(
                 {"detail": "일정·알림·제안 또는 기기 입력을 확인하세요."}, status_code=422
             )
         if request.url.path.startswith(file_api.UPLOAD_PATHS):
+            if request.method == "POST" and request.url.path in file_api.UPLOAD_PATHS:
+                file_api.record_upload_refusal(request, 422)
             return JSONResponse({"detail": "첨부 파일의 번호를 확인하세요."}, status_code=422)
         if request.url.path.startswith(("/runs/memory", "/api/runs/memory")):
             # 기본 응답에는 사용자가 쓴 글이 들어간다.
@@ -381,6 +383,7 @@ def install_playground(
         if request.method == "POST" and path in file_api.UPLOAD_PATHS:
             if refusal := file_api.refused_size(request):
                 status, detail = refusal
+                file_api.record_upload_refusal(request, status)
                 return JSONResponse({"detail": detail}, status_code=status)
             return await call_next(request)
         mobile_body = request.method == "POST" and (

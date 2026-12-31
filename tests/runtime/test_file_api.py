@@ -2,6 +2,8 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from urllib.parse import quote
 from uuid import uuid4
@@ -15,6 +17,7 @@ from app.contracts import Scope
 from app.contracts.files import MAX_FILE_BYTES, FileProblem, FileSupport
 from app.integration.files import NAMESPACE, BlobError, LocalBlobs, files_for
 from app.runtime import file_api
+from app.runtime.run_records import RunRecords, consent_prefix
 
 TOO_LARGE = FileProblem("too_large").detail
 
@@ -265,6 +268,63 @@ def test_playground_registers_the_routes_and_reports_support(local, monkeypatch,
     reply = local.post("/runs/files", headers=headers("private-id"), content=b"hello")
     assert reply.status_code == 422 and isinstance(reply.json()["detail"], str)
     assert "private-id" not in reply.text
+
+
+def test_upload_records_only_allowed_metadata_including_early_refusals(local):
+    from app.playground import scope_for
+
+    records = RunRecords(None)
+    local.app_state["storage"] = replace(local.app_state["storage"], records=records)
+    file_id = uuid4()
+    sent = headers(file_id, "PRIVATE-NAME.txt")
+    path = "/runs/files"
+    body = b"PRIVATE-BODY"
+    assert local.post(path, headers=sent, content=body).status_code == 201
+    assert records._queue.empty()
+
+    records._agreed[consent_prefix(scope_for("local", "local"))] = datetime.now(UTC)
+    assert local.post(path, headers=sent, content=body).status_code == 201
+    assert local.post(path, headers=sent, content=b"PRIVATE-OTHER").status_code == 409
+    assert local.post(path, headers=sent, content=iter([body])).status_code == 411
+    invalid = headers("PRIVATE-ID", media_type="PRIVATE-TYPE")
+    assert local.post(path, headers=invalid, content=body).status_code == 422
+    assert local.delete(f"{path}/{file_id}").status_code == 204
+
+    rows = records._queue._queue
+    saved, conflict, length, invalid = rows
+    assert all(row.kind == "attachment" and row.started_at <= row.at for row in rows)
+    assert len({row.run_id for row in rows}) == 4
+    assert saved.data["status"] == "stored" and saved.data["size"] == len(body)
+    assert saved.data["media_type"] == "text/plain" and saved.data["input_type"] == "file"
+    assert all(row.data["file_id"] == str(file_id) for row in (saved, conflict, length))
+    assert conflict.data["reason"] == "conflict" and length.data["reason"] == "length_required"
+    assert invalid.data["reason"] == "invalid_file_id" and invalid.data["file_id"] is None
+    assert "PRIVATE" not in str(rows)
+
+
+def test_upload_never_picks_up_consent_granted_while_reading(tmp_path):
+    async def scenario():
+        async with router_client(LocalBlobs(tmp_path)) as (client, current):
+            records = current.storage.records = RunRecords(None)
+            owner = consent_prefix(current.scope)
+
+            async def change_consent(agree):
+                if agree:
+                    records._agreed[owner] = datetime.now(UTC)
+                else:
+                    records._agreed.pop(owner, None)
+                yield b"hello"
+
+            for agree in (True, False):
+                reply = await client.post(
+                    "/runs/files",
+                    headers=headers(**{"Content-Length": "5"}),
+                    content=change_consent(agree),
+                )
+                assert reply.status_code == 201
+                assert records._queue.empty()
+
+    asyncio.run(scenario())
 
 
 def test_playground_without_a_blob_store(client):
