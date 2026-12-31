@@ -15,7 +15,6 @@ from .driver import BrowserDriver
 from .transport import https, source
 from .verification import REASONS
 
-
 _INSTALL = re.compile(
     r"(?:(?:python3? -m )?pip3?|npm) install [A-Za-z0-9](?:[A-Za-z0-9_.-]{0,126}[A-Za-z0-9])?"
 )

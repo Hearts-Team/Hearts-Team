@@ -144,6 +144,7 @@ def test_owner_closes_unanswered_question_once(action, monkeypatch):
 
     async def scenario():
         from datetime import timedelta
+
         from app.runtime import clarification
 
         if action == "expired":

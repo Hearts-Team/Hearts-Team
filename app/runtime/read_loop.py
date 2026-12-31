@@ -62,7 +62,6 @@ from .state import AgentState
 from .steps import ToolDispatcher, add_leaf, validate_arguments
 from .trace import EventHandler, RunTrace
 
-
 Answer = Callable[[str], str | ReadValue | NoMatch | None]
 
 
