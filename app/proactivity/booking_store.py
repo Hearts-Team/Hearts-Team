@@ -380,12 +380,17 @@ class BookingStore(Store):
                     devices.update().where(_registered(item.scope, device)).values(push_token=None)
                 )
 
-    def mark_delivered(self, item: StoredPush) -> None:
-        """전송 도중 추가된 기기까지 모두 접수한 경우에만 대기열에서 뺀다."""
+    def mark_delivered(self, item: StoredPush, platform: str | None = None) -> None:
+        """전송 도중 추가된 기기까지 모두 접수한 경우에만 대기열에서 뺀다.
+
+        platform을 주면 그 플랫폼의 기기만 기다린다.
+        """
         key = _push_key(item)
         registered = sa.select(devices.c.device_id).where(
             _owned(devices, item.scope), devices.c.push_token.is_not(None)
         )
+        if platform is not None:
+            registered = registered.where(devices.c.platform == platform)
         accepted = sa.select(accepted_devices.c.device_id).filter_by(**key)
         missing = registered.where(devices.c.device_id.not_in(accepted))
         with self._turn(item.scope) as conn:
