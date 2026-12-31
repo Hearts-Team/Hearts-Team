@@ -62,6 +62,13 @@ def _meters(a: Point, b: Point) -> int:
     return round(EARTH_RADIUS * hypot(north, east) / 10) * 10
 
 
+def _wanted(query: str, places: list[kakao_local.Place]) -> list[kakao_local.Place]:
+    """상호로 찾으면 '가상모텔 주차장'처럼 딸린 주차장이 먼저 나올 수 있다."""
+    if "주차" in query:
+        return places
+    return [place for place in places if not place.category_name.endswith("주차장")]
+
+
 def _link(url: str) -> str:
     return url.replace("http://", "https://", 1)
 
