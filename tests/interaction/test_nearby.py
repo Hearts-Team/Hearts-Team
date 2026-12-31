@@ -227,6 +227,7 @@ def test_location_is_requested_once_and_leaves_no_trace(client, send, monkeypatc
     shown = result.pop("nearby_map")
     assert "center" not in shown or shown["center"] is None
     assert [p["name"] for p in shown["places"]] == ["가상 카페"]
+    assert "nearby_map" not in client.get(path + "/events").text.split("event: result\n")[0]
     assert client.post(path + "/location", json=body).status_code == 409
     events = client.get(path + "/events").text
     assert events.count("event: location_request\n") == 1
