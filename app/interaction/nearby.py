@@ -36,6 +36,7 @@ SHOW_RULES = (
     "이름이 정해진 장소의 위치를 물었거나, 앞에서 말한 장소를 지도로 보고 싶어 하면 show_on_map을 쓰세요. "
     "평판이나 분위기가 중요한 추천은 web_search로 찾은 뒤 답변에 넣을 실제 장소 이름을 show_on_map에 넘기세요. "
     "보여 줄 장소는 한 번에 모두 넣으세요. 다시 부르면 지도가 새 장소로 바뀝니다. "
+    "failed는 조회에 실패한 이름입니다. 없는 곳이라고 말하지 말고 확인하지 못했다고 하세요. "
     "같은 이름이 여러 곳이면 지역을 붙이세요. 찾은 이름과 주소가 대화의 장소와 다르면 그대로 답하지 말고 "
     "지역을 붙여 다시 찾거나 어느 곳인지 물으세요. 사용자의 집이나 기억, 일정에서만 알게 된 장소는 넣지 마세요. "
 )
@@ -162,7 +163,7 @@ def map_tool(found: Callable[[Found], None] | None = None):
                 ToolOutcome.FAILED,
             )
         results = await asyncio.gather(*map(kakao_local.search, names))
-        if None in results:
+        if all(result is None for result in results):
             return "장소 검색에 실패했습니다. 확인할 수 없습니다.", ToolOutcome.FAILED
         matched = [(name, result[0]) for name, result in zip(names, results, strict=True) if result]
         if found:
@@ -181,7 +182,10 @@ def map_tool(found: Callable[[Found], None] | None = None):
                     for name, place in matched
                 ],
                 "not_found": [
-                    name for name, result in zip(names, results, strict=True) if not result
+                    name for name, result in zip(names, results, strict=True) if result == []
+                ],
+                "failed": [
+                    name for name, result in zip(names, results, strict=True) if result is None
                 ],
             },
             ensure_ascii=False,

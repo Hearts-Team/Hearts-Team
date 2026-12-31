@@ -255,6 +255,16 @@ def test_nothing_around_a_shown_place_keeps_the_place(send):
     assert maps[0].merged(maps[1]) is maps[0]
 
 
+def test_one_failed_lookup_keeps_the_other_places(send):
+    maps = []
+    send.side_effect = [found(place("가상역", *HERE)), httpx.Response(500)]
+    text, outcome = show("가상역", "가상궁", found=maps.append)
+    result = json.loads(text)
+    assert outcome == ToolOutcome.SUCCEEDED
+    assert result["failed"] == ["가상궁"] and result["not_found"] == []
+    assert [p.name for p in maps[0].places] == ["가상역"]
+
+
 def test_two_searches_share_one_location_request(send):
     locate = AsyncMock(return_value=HERE)
     send.return_value = found()
