@@ -726,7 +726,8 @@ async def begin_run(
                 # Android는 경로를 지정하지 않는다. 설정이 바뀌어도 같은 접수는 원 실행을 돌려준다.
                 or (run.queued != queued and not android_chat)
                 or (
-                    (run.queued or queued)
+                    # 이전 실행 ID는 7a만 복원한다. 최초 경로의 중복 판정을 그대로 따른다.
+                    run.queued
                     and (
                         run.previous_run_id != body.previous_run_id
                         or run.usage_key_id != getattr(request.state, "usage_key_id", None)

@@ -426,6 +426,47 @@ def test_android_queue_reuses_the_original_run_and_sse_after_switch_off(
 
 
 @pytest.mark.runtime_db
+def test_enabling_android_queue_does_not_move_a_restored_direct_followup(
+    postgres, proxy, engine, monkeypatch, gateway_api, budget_path
+):
+    sent, replies = gateway_api
+    replies.extend(
+        [
+            response(message("평일에 이용할 수 있습니다.")),
+            response(model_call("ask_user", question="어느 요일인가요?", options=[])),
+            response(message("월요일에 방문하세요.")),
+        ]
+    )
+    monkeypatch.delenv(ANDROID_USER, raising=False)
+    with shared_client(proxy) as client:
+        auth = ANDROID | {"X-API-Key": issue(client)["api_key"]}
+        first = (
+            client.post("/api/runs", headers=auth, json=android_request()).raise_for_status().json()
+        )
+        wait_for_run(client, "/api/runs/" + first["run_id"], "completed", headers=auth)
+        body = android_request(message="언제 갈까요?", previous_run_id=first["run_id"])
+        start = client.post("/api/runs", headers=auth, json=body).raise_for_status().json()
+        path = "/api/runs/" + start["run_id"]
+        waiting = wait_for_run(client, path, "waiting_clarification", headers=auth)
+        assert "runtime" not in waiting
+
+    monkeypatch.setenv(ANDROID_USER, str(scope_for("api", "dev1").user_id))
+    with shared_client(proxy) as client:
+        retry = client.post("/api/runs", headers=auth, json=body)
+        assert retry.status_code == 202 and retry.json()["run_id"] == start["run_id"]
+        assert (
+            "runtime" not in retry.json()
+            and retry.json()["clarification"] == waiting["clarification"]
+        )
+        answer = {"question_id": waiting["clarification"]["question_id"], "text": "월요일"}
+        assert client.post(path + "/answer", headers=auth, json=answer).status_code == 200
+        final = wait_for_run(client, path, "completed", headers=auth)
+        assert final["message"] == "월요일에 방문하세요." and "runtime" not in final
+    assert len(sent) == 3
+    assert not has_queue(postgres) or not turns(postgres)
+
+
+@pytest.mark.runtime_db
 def test_android_queue_preserves_context_model_and_usage_when_changing_platform(
     postgres, proxy, engine, monkeypatch, gateway_api, budget_path
 ):
