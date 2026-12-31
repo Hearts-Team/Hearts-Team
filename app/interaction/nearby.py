@@ -86,6 +86,7 @@ def _candidates(ranked: list[tuple[int, kakao_local.Place]]) -> list[MapPlace]:
                 name=place.place_name,
                 latitude=place.latitude,
                 longitude=place.longitude,
+                address=place.road_address_name or place.address_name,
                 distance_m=distance,
                 url=_link(place.place_url),
             )
