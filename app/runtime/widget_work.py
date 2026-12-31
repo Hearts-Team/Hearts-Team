@@ -79,7 +79,7 @@ async def work_items(
             WidgetCandidate(
                 id=f"run_{run.id.hex}",
                 kind="work",
-                revision=str(len(run.events) + 1),
+                revision=str(run.events.last_sse_id + 1),
                 title=title,
                 short=f"{title} · {state}",
                 subtitle=state,
