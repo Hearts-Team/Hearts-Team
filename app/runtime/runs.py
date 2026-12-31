@@ -239,7 +239,7 @@ class Lookup(BaseModel):
 
 
 class RunView(BaseModel):
-    # 웹 선택과 Android 시험 계정의 7a 실행에만 표시한다. 개발자 API의 스키마에는 싣지 않는다.
+    # 웹과 Android의 7a 실행에만 표시한다. 개발자 API의 스키마에는 싣지 않는다.
     runtime: SkipJsonSchema[Literal["7a"] | None] = Field(
         default=None, exclude_if=lambda v: v is None
     )
