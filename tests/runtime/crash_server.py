@@ -110,11 +110,11 @@ def decision_app(pipe, calls, cut):
         method = "_save" if cut == "before" else "_unsafe_checkpoint"
         original = getattr(runs.Run, method)
 
-        async def stop_at_decision(run):
+        async def stop_at_decision(run, *args, **kwargs):
             if run.approval and run.approval.status in {"approved", "rejected"}:
                 pipe.send(cut)
                 await asyncio.Future()  # worker만 멈추고 HTTP 응답은 막지 않는다.
-            return await original(run)
+            return await original(run, *args, **kwargs)
 
         patch.setattr(runs.Run, method, stop_at_decision)
     return app

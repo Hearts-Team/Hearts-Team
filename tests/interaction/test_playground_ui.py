@@ -2146,3 +2146,39 @@ def test_new_gmail_is_listed_as_plain_text(playground):
     refresh.click()
     expect(panel).to_contain_text("조회 실패")
     assert errors == []
+
+
+def test_playground_loop_picker_is_explicit_and_restores_the_same_run(playground):
+    from playwright.sync_api import expect
+
+    page, view, _ = playground
+    sent = []
+
+    def accept(route):
+        sent.append((urlsplit(route.request.url).path, route.request.post_data_json))
+        route.fulfill(status=202, json=view)
+
+    page.route("**/runs/read", accept)
+    page.route("**/runs", accept)
+    expect(page.locator("#defaultLoop")).to_be_checked()
+    start(page, "월요일 일정")
+    emit(page, "result", {"run_id": "r1", "status": "completed", "message": "기존 답변"})
+    assert sent[0][0] == "/runs"
+    page.locator("#readLoop").check()
+    expect(page.locator("#hint")).to_contain_text("가상 조회")
+    expect(page.locator("#mode")).to_have_value("mock")
+    view.update(run_id="95e64916-558d-4857-8e85-8d859767a6d2", agent_loop="7c", mode="mock")
+    page.route("**/runs/" + view["run_id"], lambda route: route.fulfill(json=view))
+    start(page, "월요일 일정")
+    assert sent[1][0] == "/runs/read" and "previous_run_id" not in sent[1][1]
+    assert sent[0][1]["request_id"] != sent[1][1]["request_id"]
+    expect(page.locator("#defaultLoop")).to_be_disabled()
+    reload_playground(page)
+    expect(page.locator("#readLoop")).to_be_checked()
+    expect(page.locator("#readLoop")).to_be_disabled()
+    assert len(sent) == 2
+    emit(page, "result", {**view, "status": "completed", "message": "가상 조회 답변"})
+    page.locator("#defaultLoop").check()
+    start(page, "월요일 일정")
+    assert sent[2][0] == "/runs" and "previous_run_id" not in sent[2][1]
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")

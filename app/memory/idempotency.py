@@ -5,11 +5,12 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from uuid import uuid4
+from uuid import UUID, uuid4
 from weakref import WeakSet
 
 from psycopg import AsyncConnection
 from psycopg import Error as DatabaseError
+from psycopg.pq import TransactionStatus
 from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
@@ -31,11 +32,16 @@ def _digest(action: Action) -> bytes:
     return hashlib.sha256(raw.encode()).digest()
 
 
-async def _lock_operation(conn: AsyncConnection, action: Action) -> None:
+def action_digest(action: Action) -> bytes:
+    """승인한 최종안과 실제 요청을 실행권 저장소와 같은 형식으로 대조한다."""
+    return _digest(action)
+
+
+async def _lock_operation(conn: AsyncConnection, operation_id: UUID) -> None:
     # FOR UPDATE만으로는 다른 트랜잭션이 생성 중인 행을 기다릴 수 없다.
     await conn.execute(
         "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-        (f"operation:{action.operation_id}",),
+        (f"operation:{operation_id}",),
     )
 
 
@@ -77,10 +83,20 @@ async def delete_expired_operations(conn: AsyncConnection) -> int:
         if (await cursor.fetchone())[0] is None:
             return 0
 
+        # 독립 큐를 설치한 DB에서만 미결 실행권의 영속 참조를 확인한다.
+        await cursor.execute("""SELECT EXISTS(SELECT FROM information_schema.columns
+            WHERE table_schema='runtime' AND table_name='rt_wait' AND column_name='operation_id')""")
+        linked_queue = (await cursor.fetchone())[0]
+
     # Runtime이 먼저 만료된 실행을 지운다. 잠금이나 롤백으로 남은 행은 다음에 대조한다.
     # 종료 뒤에만 생성하는 예약처·일정 선택은 원래 종료 행보다 먼저 만료되지 않는다.
     active = [owner.operation_id for owner in _owners]
     removed = 0
+    queue_refs = (
+        "UNION ALL SELECT operation_id::text FROM runtime.rt_wait WHERE operation_id IS NOT NULL"
+        if linked_queue
+        else ""
+    )
     for _ in range(10):
         rows = await conn.execute(
             """
@@ -93,6 +109,7 @@ async def delete_expired_operations(conn: AsyncConnection) -> int:
                     value #>> '{closed_check,execution,calendar,action,operation_id}',
                     value #>> '{closed_check,recheck,operation_id}'
                 ]) AS id FROM runtime.store WHERE prefix = 'runs'
+                {queue_refs}
             ), expired AS (
                 SELECT operation_id FROM runtime.operation_store AS op
                 WHERE updated_at <= now() - make_interval(mins => %s)
@@ -106,7 +123,7 @@ async def delete_expired_operations(conn: AsyncConnection) -> int:
               AND pg_try_advisory_xact_lock(
                   hashtextextended('operation:' || expired.operation_id::text, 0)
               )
-            """,
+            """.replace("{queue_refs}", queue_refs),
             (RUNTIME_RETENTION_MINUTES, active),
         )
         removed += rows.rowcount
@@ -161,36 +178,61 @@ class PersistentOperationStore:
             """)
 
     async def try_claim(self, action: Action) -> ExecutionClaim | StoredOperation:
+        async with self._connection() as conn, conn.transaction():
+            return await self.try_claim_in_tx(conn, action)
+
+    @staticmethod
+    async def has_claim_in_tx(conn: AsyncConnection, operation_id: UUID, expected: bytes) -> bool:
+        """원 거래가 닫힌 뒤 일치 여부만 대조한다. 권한이나 결과 본문은 반환하지 않는다."""
+        if conn.info.transaction_status != TransactionStatus.INTRANS:
+            raise RuntimeError("active write transaction required")
+        await _lock_operation(conn, operation_id)
+        async with conn.cursor(row_factory=tuple_row) as cur:
+            await cur.execute(
+                "SELECT digest_version,action_digest FROM runtime.operation_store WHERE operation_id=%s FOR UPDATE",
+                (operation_id,),
+            )
+            row = await cur.fetchone()
+        if row and row != (1, expected):
+            raise ActionConflict("다른 실행 내용입니다.")
+        return row is not None
+
+    @staticmethod
+    async def try_claim_in_tx(
+        conn: AsyncConnection, action: Action
+    ) -> ExecutionClaim | StoredOperation:
+        """호출자의 쓰기 거래에 참여한다. 커밋 성공 확인 전에는 전송할 수 없다."""
+        if conn.info.transaction_status != TransactionStatus.INTRANS:
+            raise RuntimeError("active write transaction required")
         claim = ExecutionClaim(operation_id=action.operation_id, claim_id=uuid4())
         scope = action.scope
-        async with self._connection() as conn, conn.transaction():
-            # 아직 행이 없는 최초 선점과 원본 검증도 같은 순서로 처리한다.
-            await _lock_operation(conn, action)
-            cur = await conn.execute(
-                """
-                INSERT INTO runtime.operation_store
-                    (operation_id, user_id, assistant_id, account_id, digest_version,
-                     action_digest, claim_id)
-                VALUES (%s, %s, %s, %s, 1, %s, %s)
-                ON CONFLICT (operation_id) DO NOTHING RETURNING operation_id
-                """,
-                (
-                    action.operation_id,
-                    scope.user_id,
-                    scope.assistant_id,
-                    scope.account_id,
-                    _digest(action),
-                    claim.claim_id,
-                ),
-            )
-            if await cur.fetchone():
-                _owners.add(claim)
-                return claim
-            # 동시 삽입이 커밋된 뒤의 상태를 보려면 별도 문장으로 읽어야 한다.
-            saved = await _read(conn, action)
-            if saved is None:
-                raise ActionConflict("이미 선점한 작업을 확인할 수 없습니다.")
-            return saved
+        # 아직 행이 없는 최초 선점과 원본 검증도 같은 순서로 처리한다.
+        await _lock_operation(conn, action.operation_id)
+        cur = await conn.execute(
+            """
+            INSERT INTO runtime.operation_store
+                (operation_id, user_id, assistant_id, account_id, digest_version,
+                 action_digest, claim_id)
+            VALUES (%s, %s, %s, %s, 1, %s, %s)
+            ON CONFLICT (operation_id) DO NOTHING RETURNING operation_id
+            """,
+            (
+                action.operation_id,
+                scope.user_id,
+                scope.assistant_id,
+                scope.account_id,
+                _digest(action),
+                claim.claim_id,
+            ),
+        )
+        if await cur.fetchone():
+            _owners.add(claim)
+            return claim
+        # 동시 삽입이 커밋된 뒤의 상태를 보려면 별도 문장으로 읽어야 한다.
+        saved = await _read(conn, action)
+        if saved is None:
+            raise ActionConflict("이미 선점한 작업을 확인할 수 없습니다.")
+        return saved
 
     async def lookup(self, action: Action) -> StoredOperation | None:
         async with self._connection() as conn:
@@ -244,7 +286,7 @@ class PersistentOperationStore:
         if action.operation_id != verification.operation_id:
             raise ActionConflict("다른 작업의 검증 결과입니다.")
         async with self._connection() as conn, conn.transaction():
-            await _lock_operation(conn, action)
+            await _lock_operation(conn, action.operation_id)
             saved = await _read(conn, action, lock=True)
             if saved is None:
                 raise ActionConflict("검증할 작업이 없습니다.")

@@ -82,8 +82,10 @@ from .check_openapi import (
 from .check_requests import CheckRequests
 from .check_state import ClosedCheck
 from .check_store import CheckConflict
-from .checkpoint import RUNS, decode_run_entry, open_storage, runtime_owner
+from .checkpoint import RUNS, decode_run_entry, memory_storage, open_storage, runtime_owner
 from .file_tools import NO_TEXT
+from .queue.commands import Rejected
+from .queue.receipts import Intake, Status
 from .runs import AnswerSaveError, Mode, Run, RunView, restore_runs, run_capacity
 
 MAX_RUNS = 50
@@ -278,6 +280,11 @@ async def check_proposal(
     return CheckAccepted(run_id=run_id)
 
 
+class RequestLookup(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: UUID
+
+
 class StartRun(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     message: str = Field(min_length=1, max_length=4000)
@@ -441,6 +448,30 @@ ConversationRun = Annotated[Run, Depends(conversation_run)]
 
 
 @router.post(
+    "/status",
+    summary="생성 요청의 접수 여부 조회",
+    response_model_exclude_none=True,
+    responses={403: {"description": "현재 접수 기록을 확인할 권한이 없습니다."}},
+)
+async def request_status(body: RequestLookup, request: Request) -> Status:
+    """서버가 발급한 요청 ID만 조회합니다. 확인 불가는 미접수나 재실행 허가를 뜻하지 않습니다."""
+    if request.query_params:
+        raise HTTPException(422, "요청 형식을 확인하세요.")
+    # 과거 실행의 request_id는 접수 근거가 아니다. 기존 Run을 열거나 다시 생성하지 않는다.
+    intake = getattr(request.app.state, "runtime_intake", None)
+    if not isinstance(intake, Intake):
+        return Status(state="unknown_outcome")
+    try:
+        return await intake.request_status(request.state.scope, body.request_id)
+    except Rejected as error:
+        if error.status == 403:
+            raise HTTPException(403, "요청의 접수 여부를 확인할 권한이 없습니다.") from None
+        return Status(state="unknown_outcome")
+    except (DatabaseError, TimeoutError, ValidationError):
+        return Status(state="unknown_outcome")
+
+
+@router.post(
     "",
     status_code=202,
     summary="Agent Loop 실행",
@@ -467,6 +498,19 @@ async def start_run(body: StartRun, request: Request) -> RunView:
     return await begin_run(body, request)
 
 
+class StartRead(BaseModel):
+    """Playground 전용. 파일·음성·앱 작업·이전 대화는 이 경로에 받지 않는다."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    message: str = Field(min_length=1, max_length=4000)
+    mode: Mode
+    request_id: UUID
+
+
+async def start_read(body: StartRead, request: Request) -> RunView:
+    return await begin_run(StartRun(**body.model_dump()), request, learn=False, read_loop=True)
+
+
 async def _send_files(body: StartRun, request: Request) -> dict[UUID, str] | HTTPException:
     """첨부한 파일을 보낸 것으로 바꾼다. 실패는 돌려주기만 하고 먼저 접수한 실행이 있는지 호출자가 본다."""
     check_capacity()  # 실행하지 못할 요청의 파일을 오래 보관하지 않는다.
@@ -490,6 +534,7 @@ async def begin_run(
     request: Request,
     *,
     learn: bool = True,
+    read_loop: bool = False,
     chat_round: UUID | None = None,
     chat_reply_hash: int | None = None,
 ) -> RunView:
@@ -532,7 +577,8 @@ async def begin_run(
             ):
                 raise HTTPException(409, "현재 요청과 다른 실행입니다.")
             if (
-                (run.mobile is None) != (session is None)
+                run.read_loop != read_loop
+                or (run.mobile is None) != (session is None)
                 or (
                     run.mobile is not None
                     and (
@@ -565,6 +611,14 @@ async def begin_run(
     if run is not None:
         return await accepted_view(await get_run(request, run.id))
     # 위의 마지막 조회부터 등록까지 양보하지 않는다.
+    storage = request.state.storage
+    if read_loop:
+        if (request.state.scope, body.request_id) in storage.unconfirmed:
+            raise HTTPException(409, "기존 실행의 접수 여부를 확인할 수 없습니다.")
+        # 조회 세션은 현재 프로세스에서만 유효하다. 재기동 때 일반 그래프로
+        # 복원하지 않도록 실행 기록만 분리하고 할당량과 사용량 원장은 공유한다.
+        local = memory_storage()
+        storage = replace(storage, store=local.store, saver=local.saver, unconfirmed={})
     if session:
         if (request.state.scope, body.request_id) in request.state.storage.unconfirmed:
             raise mobile.conflict()
@@ -612,9 +666,10 @@ async def begin_run(
         voice=body.voice,
         voice_character=body.voice_character,
         phone=getattr(request.app.state, "phone", None),
-        storage=request.state.storage,
+        storage=storage,
         request_id=body.request_id,
         mobile=session,
+        read_loop=read_loop,
         log_key_id=getattr(request.state, "log_key_id", None),
         usage_key_id=getattr(request.state, "usage_key_id", None),
         learn=learn,
@@ -919,10 +974,10 @@ async def events(
     v2: BookingV2 = False,
     request: Request = None,
 ):
-    if not run.closed_check and last_event_id > len(run.events) and not run.restored:
+    if not run.closed_check and last_event_id > run.events.last_sse_id and not run.restored:
         raise HTTPException(400, "실행 이벤트 범위를 벗어났습니다.")
-    # 갑자기 재시작되면 마지막 저장 이후의 이벤트가 없을 수 있다. 남은 지점부터 이어 보낸다.
-    stream = run.stream(min(last_event_id, len(run.events)), booking_v2=v2)
+    # 실행 행보다 그래프가 최신일 수 있다. 늦게 복원한 사건에도 원래 수신 위치를 적용한다.
+    stream = run.stream(last_event_id, booking_v2=v2)
     if run.chat_only:
         from .chat_transport import text_stream
 

@@ -51,7 +51,14 @@ def test_bad_records_preserve_original_and_do_not_block_recovery(
             ):
                 other = str(uuid4())
                 invalid.append(other)
-                value = original | {"run_id": other} | changes
+                # 타 실행 이벤트 검사와 별개로 각 손상 조건 자체를 검증한다.
+                events = [
+                    event | {"data": event["data"] | {"run_id": other}}
+                    for event in (
+                        e.model_dump(mode="json") for e in runs.read_events(original["events"])
+                    )
+                ]
+                value = original | {"run_id": other, "events": events} | changes
                 await storage.store.aput(runs.RUNS, other, value)
             before = [await storage.store.aget(runs.RUNS, k) for k in [*invalid, private]]
             paused = start(storage)
