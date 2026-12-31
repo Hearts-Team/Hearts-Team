@@ -636,14 +636,14 @@ def test_conflicting_recovery_blocks_even_an_explicit_retry(monkeypatch, bank, m
 def test_cancel_while_waiting(reopen, monkeypatch, bank):
     model = script([call(amount=3)])
     use(monkeypatch, model, bank.spec())
-    save = runs.Run._save
+    # 대기 저장·공개까지 끝낸 worker가 아직 반환하지 않은 시점에 취소한다.
+    save_wait = runs.Run._save_input_wait
 
-    async def slow_save(run):
-        await save(run)
-        if run.waiting:
-            await asyncio.Future()
+    async def slow_return(run, pending):
+        await save_wait(run, pending)
+        await asyncio.Future()
 
-    monkeypatch.setattr(runs.Run, "_save", slow_save)
+    monkeypatch.setattr(runs.Run, "_save_input_wait", slow_return)
 
     async def scenario():
         async with reopen() as storage:
