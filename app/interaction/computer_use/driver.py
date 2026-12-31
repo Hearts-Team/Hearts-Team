@@ -36,7 +36,8 @@ def initial_action(target: str, question: str) -> dict:
                 raise ValueError("expected one search term")
             target = terms[0].strip()
         elif target.rstrip("/") not in question and (parts.path not in {"", "/"} or parts.query):
-            raise ValueError("only requested deep links are allowed")
+            # The user named the site, not this address. Send none of the model's path or query.
+            return {"action": "open", "url": f"https://{parts.hostname}/"}
         else:
             return {"action": "open", "url": target}
     if not target or len(target) > 200 or "://" in target:

@@ -43,7 +43,7 @@ def page(state="ready", text="old", controls=FORM):
     )
 
 
-def exercise(responses, *choices, model=None):
+def exercise(responses, *choices, model=None, target=URL):
     actions = []
     updates = []
     model = model or Script(*(tool("NextStep", **choice) for choice in choices))
@@ -70,7 +70,7 @@ def exercise(responses, *choices, model=None):
                 task().model_copy(update={"goal": GOAL}),
                 lambda msg, *_: updates.append(msg),
                 directory,
-            ).ainvoke({"target": URL})
+            ).ainvoke({"target": target})
             return json.loads(answer), actions, updates
 
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
@@ -235,11 +235,15 @@ def test_new_target_after_stale_and_no_old_result_on_model_failure():
     assert not result["pages"] and result["reason"] == "model_error"
 
 
-def test_unrequested_deep_link_is_explained_without_opening_worker(tmp_path):
-    browser = agent.browser_tool(lambda: None, task(), lambda *_: None, tmp_path)
-    result = asyncio.run(browser.ainvoke({"target": URL + "not-requested"}))
-    assert json.loads(result)["reason"] == "invalid_target"
-    assert "not-requested" not in result
+def test_unrequested_deep_link_reaches_the_worker_only_as_the_site_home():
+    result, actions, _ = exercise(
+        [page(text="450원", controls=[])],
+        {"action": "done"},
+        target=URL + "not-requested?memo=private",
+    )
+    assert actions[0] == {"action": "open", "url": URL}
+    assert "not-requested" not in str(actions) and "private" not in str(actions)
+    assert result["pages"][0]["text"] == "450원"
 
 
 def test_worker_queue_timeout_and_refusal_are_distinct(monkeypatch):
